@@ -74,10 +74,13 @@ static AXTEST_DISK_PROTECTED_REGIONS: OnceLock<Vec<(usize, Option<Vec<BlockRegio
 /// Root selected before publishing the first task's filesystem context.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RootKind {
+    /// Root is served by an in-memory filesystem.
     Memory,
+    /// Root is mounted from a physical block device.
     Block,
 }
 
+/// Returns the currently published root kind, or `None` before publication.
 pub fn root_kind() -> Option<RootKind> {
     match &*ROOT_STAGE.lock_irqsave() {
         RootStage::Uninitialized => None,
@@ -301,8 +304,13 @@ impl PreparedRoot {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum AutomaticFilesystems {
     #[default]
+    /// Allow every registered block filesystem backend.
     All,
-    Only(BlockFilesystemType),
+    /// Restrict automatic selection to one filesystem backend.
+    Only(
+        /// The only block filesystem type eligible for automatic selection.
+        BlockFilesystemType,
+    ),
 }
 
 impl AutomaticFilesystems {
@@ -317,7 +325,9 @@ impl AutomaticFilesystems {
 /// Boot assembly policy supplied by the embedding OS.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RootInitPolicy {
+    /// Keep the memory root initially and prepare the block root later.
     pub defer: bool,
+    /// Filesystem backends eligible for implicit selection and automounting.
     pub automatic_filesystems: AutomaticFilesystems,
 }
 
@@ -333,11 +343,41 @@ pub fn prepare_block_root(bootargs: Option<&str>) -> axfs_ng_vfs::VfsResult<Prep
 
 /// A physical disk or partition that can be exposed by an OS device filesystem.
 pub struct BlockDeviceNode {
+    /// Registered block family name, absent for unassigned generic identities.
+    pub registration_name: Option<&'static str>,
+    /// Path at which the OS should expose this device node.
     pub path: String,
+    /// Virtual filesystem device identifier for the node.
     pub device: axfs_ng_vfs::DeviceId,
+    /// Live handle to the underlying installed block device.
     pub handle: Arc<DeviceRef>,
+    /// Logical block range represented by this node.
     pub region: BlockRegion,
+    /// Validated volume descriptor for opening or mounting the region.
     pub descriptor: ax_block::VolumeDescriptor,
+    /// Partition metadata, absent for the whole disk.
+    pub partition: Option<BlockPartitionNode>,
+}
+
+/// Partition metadata from the same layout observation as its device number.
+pub struct BlockPartitionNode {
+    /// Device identifier of the containing disk.
+    pub disk: axfs_ng_vfs::DeviceId,
+    /// Partition identifier reported by the layout scan.
+    pub number: u32,
+    /// Partition label, if provided by the partition table.
+    pub name: Option<String>,
+    /// Partition UUID, independent of the filesystem UUID.
+    pub uuid: Option<String>,
+}
+
+impl BlockDeviceNode {
+    /// Reads bytes from this disk or partition using its validated layout.
+    pub fn read_at(&self, offset: u64, buffer: &mut [u8]) -> axfs_ng_vfs::VfsResult<usize> {
+        self.handle
+            .read_volume_at(&self.descriptor, offset, buffer)
+            .map_err(crate::block_error_to_vfs_error)
+    }
 }
 
 /// Describes device nodes from cached validated layout, without filesystem I/O.
@@ -360,12 +400,16 @@ pub fn block_device_nodes() -> axfs_ng_vfs::VfsResult<Vec<BlockDeviceNode>> {
                 continue;
             }
         };
+        let disk = identity.device_id(None)?;
+        let registration_name = BlockFamily::from_info(handle.device_info()).registration_name();
         nodes.push(BlockDeviceNode {
+            registration_name,
             path: default_root_source(&identity, None),
-            device: identity.device_id(None)?,
+            device: disk,
             region: layout.region(),
             descriptor: layout.clone(),
             handle: handle.clone(),
+            partition: None,
         });
         for volume in &scan.volumes {
             if volume.table_kind == VolumeTableKind::Raw {
@@ -376,11 +420,18 @@ pub fn block_device_nodes() -> axfs_ng_vfs::VfsResult<Vec<BlockDeviceNode>> {
                 .subregion(info.region)
                 .map_err(crate::block_error_to_vfs_error)?;
             nodes.push(BlockDeviceNode {
+                registration_name,
                 path: default_root_source(&identity, Some(info.index)),
                 device: identity.device_id(Some(info.index))?,
                 handle: handle.clone(),
                 region: info.region,
                 descriptor,
+                partition: Some(BlockPartitionNode {
+                    disk,
+                    number: volume.partition_id.0,
+                    name: info.name,
+                    uuid: info.part_uuid,
+                }),
             });
         }
     }
@@ -498,8 +549,16 @@ fn prepare_root(
 
 /// A RAM root prepared by the embedding runtime before disk discovery.
 pub enum BootMemory {
-    Empty(axfs_ng_vfs::Filesystem),
-    Archive(axfs_ng_vfs::Filesystem),
+    /// An empty in-memory root filesystem without unpacked initramfs content.
+    Empty(
+        /// The empty memory-backed filesystem.
+        axfs_ng_vfs::Filesystem,
+    ),
+    /// An in-memory root filesystem populated from initramfs archives.
+    Archive(
+        /// The populated memory-backed filesystem.
+        axfs_ng_vfs::Filesystem,
+    ),
 }
 
 impl BootMemory {
@@ -727,6 +786,16 @@ impl BlockFamily {
                 | "phytium-mci",
             ) => Self::Mmc,
             _ => Self::Generic,
+        }
+    }
+
+    fn registration_name(self) -> Option<&'static str> {
+        match self {
+            Self::Nvme => Some("blkext"),
+            Self::Ahci => Some("sd"),
+            Self::Mmc => Some("mmc"),
+            Self::Virtio => Some("virtblk"),
+            Self::Generic => None,
         }
     }
 
@@ -1406,9 +1475,8 @@ mod tests {
                 _domain: &Arc<VfsDomain>,
                 _device: Box<dyn FsBlockDevice>,
                 _region: BlockRegion,
-                _readonly: bool,
+                _access: crate::block_filesystem::BlockFilesystemAccess,
                 _cache: Arc<dyn CacheHost>,
-                _permissions: Option<ax_block::VolumePermissions>,
             ) -> VfsResult<Filesystem> {
                 Err(VfsError::OperationNotSupported)
             }

@@ -5,10 +5,15 @@ use bitflags::bitflags;
 /// 芯片匹配类型 — `V4L2_CHIP_MATCH_*`。
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ChipMatch(pub u32);
+pub struct ChipMatch(
+    /// Raw `V4L2_CHIP_MATCH_*` chip-matching selector.
+    pub u32,
+);
 
 impl ChipMatch {
+    /// Match a chip identifier on the bridge device.
     pub const BRIDGE: Self = Self(0);
+    /// Match a subdevice by its subdevice index.
     pub const SUBDEV: Self = Self(4);
 }
 
@@ -27,7 +32,9 @@ impl ChipMatch {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub union DbgMatchValue {
+    /// Numeric chip address used when the match type selects an address.
     pub addr: u32,
+    /// Null-terminated driver or chip name bytes.
     pub name: [u8; 32],
 }
 
@@ -43,7 +50,9 @@ impl core::fmt::Debug for DbgMatchValue {
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 pub struct DbgMatch {
+    /// Matching strategy used to identify the target chip.
     pub ty: ChipMatch, // [in] 匹配类型
+    /// Address or name selected by `ty`.
     pub value: DbgMatchValue,
 }
 
@@ -63,10 +72,14 @@ impl core::fmt::Debug for DbgMatch {
 #[repr(C, packed)]
 #[derive(Debug, Clone, Copy)]
 pub struct DbgRegister {
+    /// Chip selector identifying the target device.
     pub match_: DbgMatch, // [in] 芯片匹配
-    pub size: u32,        // [in] 寄存器大小（字节）
-    pub reg: u64,         // [in] 寄存器地址
-    pub val: u64,         // [inout] 寄存器值
+    /// Register width, in bytes.
+    pub size: u32, // [in] 寄存器大小（字节）
+    /// Register address or offset within the chip.
+    pub reg: u64, // [in] 寄存器地址
+    /// Register value returned by a read or supplied to a write.
+    pub val: u64, // [inout] 寄存器值
 }
 
 bitflags! {
@@ -74,7 +87,9 @@ bitflags! {
     #[repr(C)]
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct ChipFlags: u32 {
+        /// Register reads are permitted.
         const READABLE  = 1 << 0;
+        /// Register writes are permitted.
         const WRITABLE  = 1 << 1;
     }
 }
@@ -83,8 +98,12 @@ bitflags! {
 #[repr(C, packed)]
 #[derive(Debug, Clone, Copy)]
 pub struct DbgChipInfo {
+    /// Chip selector used to identify the reported device.
     pub match_: DbgMatch, // [in] 芯片匹配
-    pub name: [u8; 32],   // [out] 芯片名称
+    /// Null-terminated chip or driver name.
+    pub name: [u8; 32], // [out] 芯片名称
+    /// Register-access capabilities of the chip.
     pub flags: ChipFlags, // [out] 芯片能力
+    /// Reserved for future ABI extensions; callers should zero this field.
     pub reserved: [u32; 32],
 }

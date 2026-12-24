@@ -1,9 +1,8 @@
 use alloc::{borrow::Cow, sync::Arc};
-use core::mem::size_of;
+use core::{mem::size_of, num::NonZeroUsize};
 
-use ax_alloc::{UsageKind, global_allocator};
+use ax_alloc::{OwnedPages, PageRequest, UsageKind, global_allocator};
 use ax_memory_addr::{PAGE_SIZE_4K, PhysAddr, PhysAddrRange, VirtAddr, align_up_4k};
-use ax_runtime::hal::mem::virt_to_phys;
 use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
 use linux_raw_sys::io_uring::{
@@ -63,24 +62,32 @@ struct RingMemory {
     vaddr: VirtAddr,
     paddr: PhysAddr,
     size: usize,
-    pages: usize,
+    /// Keeps the pages allocated for as long as the ring buffer is reachable,
+    /// including through a shared user mapping. Releasing them is its own duty.
+    _pages: OwnedPages,
 }
 
 impl RingMemory {
     fn new(size: usize) -> StarryResult<Self> {
         let size = align_up_4k(size);
-        let pages = size / PAGE_SIZE_4K;
-        let vaddr = VirtAddr::from(
-            global_allocator()
-                .alloc_pages(pages, PAGE_SIZE_4K, UsageKind::VirtMem)
-                .map_err(|_| StarryError::NoMemory)?,
-        );
-        unsafe { core::ptr::write_bytes(vaddr.as_mut_ptr(), 0, size) };
+        // Only a zero-length ring has no pages to request: any positive size was
+        // just rounded up to at least one page, so this is the empty request the
+        // allocator has always refused.
+        let page_count = NonZeroUsize::new(size / PAGE_SIZE_4K).ok_or(StarryError::NoMemory)?;
+        let mut pages = global_allocator()
+            .allocate_pages(PageRequest::contiguous(page_count, UsageKind::VirtMem))
+            .map_err(|_| StarryError::NoMemory)?;
+        // Zero while this owner is still the only writer; the ring is published
+        // to userspace through `mmap_region` only after `IoUringRings::init`.
+        pages.zero();
+        // A contiguous request is served by one block, so a single segment
+        // describes the whole buffer.
+        let segment = pages.contiguous_segment().ok_or(StarryError::BadState)?;
         Ok(Self {
-            vaddr,
-            paddr: virt_to_phys(vaddr),
+            vaddr: segment.virtual_start,
+            paddr: segment.physical_start,
             size,
-            pages,
+            _pages: pages,
         })
     }
 
@@ -116,12 +123,6 @@ impl RingMemory {
                 cqe,
             )
         }
-    }
-}
-
-impl Drop for RingMemory {
-    fn drop(&mut self) {
-        global_allocator().dealloc_pages(self.vaddr.as_usize(), self.pages, UsageKind::VirtMem);
     }
 }
 

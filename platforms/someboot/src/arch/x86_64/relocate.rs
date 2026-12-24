@@ -4,11 +4,13 @@ use super::{addrspace::KERNEL_BASE, head::_head};
 
 const R_X86_64_RELATIVE: u32 = 8;
 
+/// Applies x86_64 relative relocations to the loaded kernel image.
+///
+/// Panics if the linker relocation table is malformed.
 unsafe extern "C" {
     fn __rela_dyn_begin();
     fn __rela_dyn_end();
 }
-
 pub fn relocate() {
     assert!(try_relocate(), "invalid kernel relocation table");
 }

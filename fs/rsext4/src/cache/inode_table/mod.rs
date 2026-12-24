@@ -28,17 +28,27 @@ pub type InodeCacheKey = InodeNumber;
 /// Cached inode payload.
 #[derive(Debug, Clone)]
 pub struct CachedInode {
+    /// Decoded view of the cached on-disk inode.
     pub inode: Ext4Inode,
     raw_inode: Arc<Vec<u8>>,
+    /// Whether the cached inode has modifications not yet flushed.
     pub dirty: bool,
+    /// Physical block containing the inode-table record.
     pub block_num: AbsoluteBN,
+    /// Byte offset of the inode record within `block_num`.
     pub offset_in_block: usize,
+    /// Global inode number identifying this entry.
     pub inode_num: InodeNumber,
+    /// Access counter value used for least-recently-used eviction.
     pub last_access: u64,
+    /// Counter incremented whenever the cached entry is accessed or modified.
     pub generation: u64,
 }
 
 impl CachedInode {
+    /// Creates a clean cached inode from decoded and raw inode bytes.
+    ///
+    /// `last_access` and `generation` start at zero.
     pub fn new(
         inode: Ext4Inode,
         raw_inode: Vec<u8>,
@@ -58,10 +68,12 @@ impl CachedInode {
         }
     }
 
+    /// Marks the cached inode as having unflushed modifications.
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
     }
 
+    /// Returns a lightweight handle identifying this cached inode.
     pub fn handle(&self) -> InodeHandle {
         InodeHandle {
             inode_num: self.inode_num,
@@ -76,6 +88,7 @@ impl CachedInode {
 /// Lightweight cached inode handle.
 #[derive(Debug, Clone, Copy)]
 pub struct InodeHandle {
+    /// Global inode number referenced by this handle.
     pub inode_num: InodeNumber,
 }
 
@@ -89,6 +102,9 @@ pub struct InodeCache {
 }
 
 impl InodeCache {
+    /// Creates an inode cache with at most `max_entries` resident records.
+    ///
+    /// Each cached record decodes `inode_size` bytes from the inode table.
     pub fn new(max_entries: usize, inode_size: usize) -> Self {
         Self {
             cache: Arc::new(SharedInodes::new(BTreeMap::new())),
@@ -99,10 +115,16 @@ impl InodeCache {
         }
     }
 
+    /// Creates an inode cache using [`crate::config::INODE_CACHE_MAX`].
     pub fn default(inode_size: u16) -> Self {
         Self::new(INODE_CACHE_MAX, inode_size as usize)
     }
 
+    /// Calculates the physical location of `inode_num`.
+    ///
+    /// Returns the inode-table block number, the byte offset within that block,
+    /// and the owning block-group index. Invalid inode geometry or address
+    /// overflow is reported as an [`Ext4Error`].
     pub fn calc_inode_location(
         &self,
         inode_num: InodeNumber,
@@ -137,6 +159,10 @@ impl InodeCache {
         Ok((Ext4Inode::decode_checked(&raw_inode)?, raw_inode))
     }
 
+    /// Returns a clone of the cached inode, loading it when absent.
+    ///
+    /// The access updates the LRU timestamp and generation. Returns an error
+    /// when reading or decoding the inode fails or the entry is still absent.
     pub fn get_or_load<B: BlockIo>(
         &mut self,
         block_dev: &mut Jbd2Dev<B>,
@@ -255,15 +281,24 @@ impl InodeCache {
         }
     }
 
+    /// Returns a copy of the cached inode without loading it or updating LRU
+    /// state.
     pub fn get(&self, inode_num: InodeNumber) -> Option<CachedInode> {
         self.cache.entries.lock().get(&inode_num).cloned()
     }
 
+    /// Updates LRU state and returns a copy of a resident cached inode.
+    ///
+    /// Returns `None` when the inode is not cached; this method never loads it.
     pub fn get_mut(&mut self, inode_num: InodeNumber) -> Option<CachedInode> {
         self.touch(inode_num);
         self.cache.entries.lock().get(&inode_num).cloned()
     }
 
+    /// Invalidates active read handles and marks a resident inode dirty.
+    ///
+    /// The resident entry's generation is incremented; missing entries are not
+    /// inserted.
     pub fn mark_dirty(&mut self, inode_num: InodeNumber) {
         self.invalidate_read(inode_num);
         if let Some(cached) = self.cache.entries.lock().get_mut(&inode_num) {
@@ -272,6 +307,13 @@ impl InodeCache {
         }
     }
 
+    /// Loads an inode, applies `f` to its decoded and raw forms, and marks it
+    /// dirty.
+    ///
+    /// The closure must keep the decoded inode and raw inode bytes consistent.
+    /// A closure error does not replace the cached record. When
+    /// [`crate::config::USE_MULTILEVEL_CACHE`] is disabled, the updated record
+    /// is written through immediately and left clean.
     pub fn modify<B, F>(
         &mut self,
         block_dev: &mut Jbd2Dev<B>,
@@ -317,6 +359,7 @@ impl InodeCache {
         Ok(())
     }
 
+    /// Applies [`Self::modify`] using the inode number carried by `handle`.
     pub fn modify_by_handle<B, F>(
         &mut self,
         block_dev: &mut Jbd2Dev<B>,
@@ -332,6 +375,10 @@ impl InodeCache {
         self.modify(block_dev, handle.inode_num, block_num, offset, f)
     }
 
+    /// Writes a dirty cached inode and removes it from the cache.
+    ///
+    /// Clean entries are removed without I/O. Returns any write error before
+    /// removing the entry.
     pub fn evict<B: BlockIo>(
         &mut self,
         block_dev: &mut Jbd2Dev<B>,
@@ -353,6 +400,7 @@ impl InodeCache {
         Ok(())
     }
 
+    /// Writes every dirty cached inode to `block_dev` and marks it clean.
     pub fn flush_all<B: BlockIo>(&mut self, block_dev: &mut Jbd2Dev<B>) -> Ext4Result<()> {
         self.flush_selected(block_dev, None)
     }
@@ -420,6 +468,9 @@ impl InodeCache {
         Ok(())
     }
 
+    /// Writes a specific dirty inode to `block_dev` and marks it clean.
+    ///
+    /// Does nothing when the inode is absent or already clean.
     pub fn flush<B: BlockIo>(
         &mut self,
         block_dev: &mut Jbd2Dev<B>,
@@ -443,12 +494,16 @@ impl InodeCache {
         Ok(())
     }
 
+    /// Drops every cached inode and invalidates active read handles.
+    ///
+    /// Pending dirty data is discarded without being written.
     pub fn clear(&mut self) {
         self.invalidate_all_reads();
         let previous = core::mem::take(&mut *self.cache.entries.lock());
         drop(previous);
     }
 
+    /// Returns a snapshot of the current cache occupancy and dirty count.
     pub fn stats(&self) -> InodeCacheStats {
         let entries = self.cache.entries.lock();
         InodeCacheStats {
@@ -459,10 +514,14 @@ impl InodeCache {
     }
 }
 
+/// Snapshot of inode-cache occupancy.
 #[derive(Debug, Clone, Copy)]
 pub struct InodeCacheStats {
+    /// Number of inode records currently resident in the cache.
     pub total_entries: usize,
+    /// Number of resident inode records with unflushed modifications.
     pub dirty_entries: usize,
+    /// Configured maximum number of resident inode records.
     pub max_entries: usize,
 }
 

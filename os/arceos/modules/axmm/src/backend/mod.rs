@@ -11,6 +11,8 @@ mod linear;
 pub(crate) use alloc::dealloc_frame;
 pub use alloc::{KernelVirtualAllocationBackend, KernelVirtualAllocationId};
 
+use linear::LinearLeafPolicy;
+
 /// A unified enum type for different memory mapping backends.
 ///
 /// Currently, two backends are implemented:
@@ -40,6 +42,10 @@ pub(crate) enum Backend {
     BootLinear {
         /// `vaddr as i128 - paddr as i128`.
         pa_to_va_delta: i128,
+        /// Largest block descriptor this area may install, in bytes.
+        ///
+        /// `None` keeps the architecture's block level as the only bound.
+        max_leaf_size: Option<usize>,
     },
     /// Allocation mapping backend.
     ///
@@ -77,12 +83,28 @@ impl MappingBackend for Backend {
         pt: &mut PageTable,
     ) -> bool {
         match *self {
-            Self::Linear { pa_to_va_delta } => {
-                self.map_linear(start, size, flags, pt, pa_to_va_delta, false)
-            }
-            Self::BootLinear { pa_to_va_delta } => {
-                self.map_linear(start, size, flags, pt, pa_to_va_delta, true)
-            }
+            Self::Linear { pa_to_va_delta } => self.map_linear(
+                start,
+                size,
+                flags,
+                pt,
+                pa_to_va_delta,
+                LinearLeafPolicy::BasePages,
+            ),
+            Self::BootLinear {
+                pa_to_va_delta,
+                max_leaf_size,
+            } => self.map_linear(
+                start,
+                size,
+                flags,
+                pt,
+                pa_to_va_delta,
+                match max_leaf_size {
+                    Some(max_leaf_size) => LinearLeafPolicy::MaxLeaf(max_leaf_size),
+                    None => LinearLeafPolicy::ArchitectureBlocks,
+                },
+            ),
             Self::Alloc { populate } => self.map_alloc(start, size, flags, context, pt, populate),
             // Virtual allocations reserve metadata first and install prepared
             // page-table deposits outside the generic map path.
@@ -98,7 +120,7 @@ impl MappingBackend for Backend {
         pt: &mut PageTable,
     ) -> bool {
         match *self {
-            Self::Linear { pa_to_va_delta } | Self::BootLinear { pa_to_va_delta } => {
+            Self::Linear { pa_to_va_delta } | Self::BootLinear { pa_to_va_delta, .. } => {
                 self.unmap_linear(start, size, context, pt, pa_to_va_delta)
             }
             Self::Alloc { populate } => self.unmap_alloc(start, size, context, pt, populate),

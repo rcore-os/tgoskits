@@ -5,7 +5,7 @@ sidebar_label: "概览"
 
 # 文件系统概览
 
-TGOSKits 的文件系统由两个公共 crate 和若干系统适配层组成：`axfs-ng-vfs` 维护节点、路径位置和挂载拓扑等 Virtual Filesystem（虚拟文件系统，VFS）语义，`ax-fs-ng` 负责文件句柄、页缓存、卷发现、具体磁盘文件系统和 IRQ 驱动的块设备运行时。ArceOS 提供任务、内存、DMA、IRQ 和时间能力，StarryOS 在公共边界之上实现 Linux syscall、伪文件系统和 mount ABI。
+TGOSKits 的文件系统分为公共组件和系统适配层。`axfs-ng-vfs` 维护节点、路径位置和挂载拓扑等 Virtual Filesystem（虚拟文件系统，VFS）语义，`ax-fs-ng` 负责文件句柄和页缓存，`ax-block` 负责卷发现和块设备运行时，`axfs-backends` 将 `rsext4` 和 `starry-fatfs` 接入 VFS。ArceOS 提供任务、内存、DMA、IRQ 和时间能力，StarryOS 在公共边界之上实现 Linux syscall、伪文件系统和 mount ABI。
 
 `Filesystem`、`DirEntry`、`Location`、`FsContext`、`CachedFileShared` 和 `DeviceRef` 分别持有文件系统实例、节点名字、命名空间位置、任务视图、缓存内容和设备运行时。理解这些对象之间的所有权关系，是判断路径、挂载、缓存或块 I/O 改动影响范围的基础。
 
@@ -50,7 +50,9 @@ flowchart TB
 | Crate | 负责的事实 | 不负责的事实 |
 | --- | --- | --- |
 | `fs/axfs-ng-vfs` | `VfsError`、节点 trait、`DirEntry`、`Location`、目录项缓存、挂载树、传播关系、卸载事务 | 页缓存、块 I/O、root 选择、OS 任务上下文、Linux errno |
-| `fs/ax-fs-ng` | `FsContext`、文件打开与游标、buffered/direct I/O、页缓存、ext4/FAT adapter、根请求、文件镜像与 VFS 错误适配 | 平台 probe、具体硬件寄存器、StarryOS syscall 编解码 |
+| `fs/ax-fs-ng` | `FsContext`、文件打开与游标、buffered/direct I/O、页缓存、根请求、文件镜像与 VFS 错误适配 | 平台 probe、具体硬件寄存器、StarryOS syscall 编解码 |
+| `fs/axfs-backends` | ext4 和 FAT 格式探测、挂载、VFS 节点适配 | 设备发现、根卷选择 |
+| `fs/rsext4`、`fs/fatfs` | 磁盘格式、空间分配、目录及文件读写 | VFS 挂载策略、设备驱动 |
 | `fs/ax-block` | 物理块运行时、块缓存、卷扫描与块 OS capability 接口 | VFS 节点、路径、文件镜像、文件系统格式 |
 
 `axfs-ng-vfs` 是纯 `no_std` 机制层。`ax-fs-ng` 同样默认 `no_std`，但通过 `os/` 下的小能力接口取得页、DMA、时间、任务通知和 IRQ 注册能力。ArceOS 的适配位于 `os/arceos/modules/axruntime/src/fs/`，因此公共文件系统 crate 不依赖 `ax-hal`、`ax-task` 或 `ax-alloc`。

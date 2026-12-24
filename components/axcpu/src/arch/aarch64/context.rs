@@ -237,9 +237,20 @@ impl TaskContext {
         Self::default()
     }
 
-    /// Initializes the context for a new task, with the given entry point and
-    /// kernel stack.
-    pub fn init(&mut self, entry: usize, kstack_top: VirtAddr, kernel_tls: KernelTlsBase) {
+    /// [`Self::init`] sets the entry point in a register and reserves no stack bytes.
+    pub const INITIAL_STACK_SIZE: usize = 0;
+
+    /// Initializes a new task with its entry point, stack and kernel TLS base.
+    ///
+    /// # Safety
+    ///
+    /// `kstack_top` must be the 16-byte-aligned end of a writable kernel
+    /// stack allocation with at least [`Self::INITIAL_STACK_SIZE`] bytes
+    /// available immediately below it. This size covers initialization only.
+    /// The caller must also provide enough stack space for `entry` and its
+    /// callees. Keep the stack live and exclusively reserved for this task
+    /// until its context can no longer run.
+    pub unsafe fn init(&mut self, entry: usize, kstack_top: VirtAddr, kernel_tls: KernelTlsBase) {
         self.sp = kstack_top.as_usize() as u64;
         self.lr = entry as u64;
         self.task_local.set_kernel_tls(kernel_tls);
@@ -271,6 +282,37 @@ impl TaskContext {
             "FP clone child must be unpublished"
         );
         child.fp_state.save();
+    }
+
+    /// Snapshots the running task's hardware FP/SIMD image.
+    ///
+    /// The runtime must exclude preemption while calling this method. Eager
+    /// task switching keeps the running task's user register image in the
+    /// hardware, so `fp_state` only holds the image saved at the last switch.
+    #[cfg(all(feature = "fp-simd", feature = "uspace"))]
+    pub fn capture_user_fp_state(&self) -> FpState {
+        assert!(
+            self.task_anchor().is_some(),
+            "FP snapshot requires a bound execution context"
+        );
+        let mut snapshot = FpState::default();
+        snapshot.save();
+        snapshot
+    }
+
+    /// Installs a user FP/SIMD image into the running task and its hardware.
+    ///
+    /// The runtime must exclude preemption while calling this method: the task
+    /// image and the live hardware registers must change in one transaction so
+    /// a switch-out cannot save a partially installed image.
+    #[cfg(all(feature = "fp-simd", feature = "uspace"))]
+    pub fn replace_user_fp_state(&mut self, state: FpState) {
+        assert!(
+            self.task_anchor().is_some(),
+            "FP replacement requires a bound execution context"
+        );
+        self.fp_state = state;
+        self.fp_state.restore();
     }
 
     /// Completes FP/SIMD work before current-context publication.

@@ -32,6 +32,9 @@
 #ifndef STATX_ATIME
 #define STATX_ATIME 0x00000020U
 #endif
+#ifndef STATX_CTIME
+#define STATX_CTIME 0x00000080U
+#endif
 #ifndef STATX_MTIME
 #define STATX_MTIME 0x00000040U
 #endif
@@ -74,7 +77,7 @@ static int create_tmpfile(const char *path)
 		perror("creat");
 		exit(1);
 	}
-	write(fd, "x", 1);
+	CHECK_RET(write(fd, "x", 1), 1, "write tmpfile");
 	close(fd);
 	return fd;
 }
@@ -92,6 +95,99 @@ static int create_tmpfile(const char *path)
 	} while (0)
 
 /* ================================================================ */
+
+/* New inodes must start at their creation time, before any read, write,
+ * close or explicit timestamp update can conceal an uninitialized value. */
+static void check_initial_times(int dirfd, const char *name, int flags,
+				const struct timespec *before,
+				const struct timespec *after)
+{
+	struct statx_abi stx;
+	memset(&stx, 0, sizeof(stx));
+	long ret = syscall(SYS_statx, dirfd, name, flags,
+			   STATX_ATIME | STATX_MTIME | STATX_CTIME, &stx);
+	int saved_errno = errno;
+	if (ret != 0) {
+		FAIL_CALL("statx new inode", ret, saved_errno);
+		return;
+	}
+	printf("  initial %s atime %lld.%09u mtime %lld.%09u ctime %lld.%09u\n",
+	       name[0] ? name : "anonymous",
+	       (long long)stx.stx_atime.tv_sec, stx.stx_atime.tv_nsec,
+	       (long long)stx.stx_mtime.tv_sec, stx.stx_mtime.tv_nsec,
+	       (long long)stx.stx_ctime.tv_sec, stx.stx_ctime.tv_nsec);
+	CHECK((stx.stx_mask & (STATX_ATIME | STATX_MTIME | STATX_CTIME)) ==
+		(STATX_ATIME | STATX_MTIME | STATX_CTIME),
+	      "new inode timestamp mask incomplete");
+	CHECK(stx.stx_atime.tv_sec == stx.stx_mtime.tv_sec &&
+	      stx.stx_atime.tv_nsec == stx.stx_mtime.tv_nsec &&
+	      stx.stx_atime.tv_sec == stx.stx_ctime.tv_sec &&
+	      stx.stx_atime.tv_nsec == stx.stx_ctime.tv_nsec,
+	      "new inode timestamps do not share one initial value");
+	/* Linux may use a coarse realtime sample for inode timestamps. Compare
+	 * the inclusive seconds enclosing creation, without waiting for a tick. */
+	CHECK(stx.stx_ctime.tv_sec >= before->tv_sec &&
+	      stx.stx_ctime.tv_sec <= after->tv_sec,
+	      "new inode timestamp lies outside its creation interval");
+	CHECK(stx.stx_ctime.tv_nsec < 1000000000,
+	      "new inode timestamp nanoseconds out of range");
+}
+
+void test_initial_inode_times(void)
+{
+	TEST_START("initial_inode_times");
+	char directory[] = "/tmp/test-inode-times-XXXXXX";
+	if (!mkdtemp(directory)) {
+		perror("mkdtemp inode times");
+		exit(1);
+	}
+	int dirfd = open(directory, O_RDONLY | O_DIRECTORY);
+	if (dirfd < 0) {
+		perror("open inode times directory");
+		exit(1);
+	}
+	struct timespec before, after;
+	long ret = syscall(SYS_clock_gettime, CLOCK_REALTIME_COARSE, &before);
+	int saved_errno = errno;
+	if (ret != 0 || before.tv_sec <= 0) {
+		FAIL_CALL("positive creation clock", ret, saved_errno);
+		goto cleanup;
+	}
+	int fd = (int)syscall(SYS_openat, dirfd, "file",
+			     O_CREAT | O_EXCL | O_RDWR, 0600);
+	int anonymous = (int)syscall(SYS_memfd_create, "inode-times", 0);
+	if (fd < 0 || anonymous < 0 ||
+	    syscall(SYS_mkdirat, dirfd, "directory", 0700) != 0 ||
+	    syscall(SYS_symlinkat, "missing-target", dirfd, "symlink") != 0 ||
+	    syscall(SYS_mknodat, dirfd, "fifo", S_IFIFO | 0600, 0) != 0) {
+		FAIL_CALL("create fresh inodes", -1, errno);
+		goto close_files;
+	}
+	ret = syscall(SYS_clock_gettime, CLOCK_REALTIME, &after);
+	saved_errno = errno;
+	if (ret != 0) {
+		FAIL_CALL("creation clock end", ret, saved_errno);
+		goto close_files;
+	}
+	check_initial_times(dirfd, "file", AT_SYMLINK_NOFOLLOW, &before, &after);
+	check_initial_times(dirfd, "directory", AT_SYMLINK_NOFOLLOW, &before, &after);
+	check_initial_times(dirfd, "symlink", AT_SYMLINK_NOFOLLOW, &before, &after);
+	check_initial_times(dirfd, "fifo", AT_SYMLINK_NOFOLLOW, &before, &after);
+	check_initial_times(anonymous, "", AT_EMPTY_PATH, &before, &after);
+close_files:
+	if (anonymous >= 0)
+		close(anonymous);
+	if (fd >= 0)
+		close(fd);
+cleanup:
+	unlinkat(dirfd, "file", 0);
+	unlinkat(dirfd, "directory", AT_REMOVEDIR);
+	unlinkat(dirfd, "symlink", 0);
+	unlinkat(dirfd, "fifo", 0);
+	close(dirfd);
+	rmdir(directory);
+	TEST_DONE();
+}
 
 void test_set_specific_times(void)
 {
@@ -377,7 +473,7 @@ void test_empty_path(void)
 	unlink(TMPFILE);
 	int fd = open(TMPFILE, O_CREAT | O_RDWR, 0644);
 	CHECK(fd >= 0, "open tmpfile");
-	write(fd, "x", 1);
+	CHECK_RET(write(fd, "x", 1), 1, "write tmpfile");
 
 	struct timespec ts[2];
 	ts[0].tv_sec  = 1700000000;
@@ -470,10 +566,78 @@ void test_ebadf(void)
 
 /* ================================================================ */
 
+/* Backdate mtime so even operations in the same clock tick are observable. */
+static void backdate_dir(const char *path)
+{
+	struct timespec times[2] = {{.tv_nsec = UTIME_OMIT}, {.tv_sec = 1}};
+	CHECK_RET(syscall(SYS_utimensat, AT_FDCWD, path, times, 0), 0, path);
+}
+
+static void check_dir_times(const char *path, const char *operation)
+{
+	struct statx_abi st;
+	long ret = syscall(SYS_statx, AT_FDCWD, path, 0,
+			   STATX_MTIME | STATX_CTIME, &st);
+	if (ret != 0) {
+		FAIL_CALL(path, ret, errno);
+		return;
+	}
+	CHECK(st.stx_mtime.tv_sec > 1 &&
+	      st.stx_mtime.tv_sec == st.stx_ctime.tv_sec &&
+	      st.stx_mtime.tv_nsec == st.stx_ctime.tv_nsec, operation);
+}
+
+static void test_directory_times(void)
+{
+	TEST_START("directory_times");
+	const char *src = "/tmp/utimensat-src";
+	const char *dst = "/tmp/utimensat-dst";
+	const char *file = "/tmp/utimensat-src/file";
+	const char *alias = "/tmp/utimensat-src/alias";
+	const char *moved = "/tmp/utimensat-dst/file";
+
+	CHECK_RET(syscall(SYS_mkdirat, AT_FDCWD, src, 0700), 0, src);
+	CHECK_RET(syscall(SYS_mkdirat, AT_FDCWD, dst, 0700), 0, dst);
+	backdate_dir(src);
+	int fd = syscall(SYS_openat, AT_FDCWD, file, O_CREAT | O_EXCL | O_RDWR, 0600);
+	CHECK(fd >= 0, "create file");
+	if (fd >= 0)
+		close(fd);
+	check_dir_times(src, "create");
+
+	backdate_dir(src);
+	CHECK_RET(syscall(SYS_linkat, AT_FDCWD, file, AT_FDCWD, alias, 0), 0, "link");
+	check_dir_times(src, "hard link");
+
+	backdate_dir(src);
+	CHECK_ERR(syscall(SYS_linkat, AT_FDCWD, file, AT_FDCWD, alias, 0), EEXIST, "duplicate link");
+	CHECK_RET(syscall(SYS_renameat2, AT_FDCWD, file, AT_FDCWD, alias, 0), 0, "same inode");
+	struct stat st;
+	if (stat(src, &st) == 0)
+		CHECK(st.st_mtime == 1, "failed link or no-op rename changed parent mtime");
+	else
+		FAIL_CALL(src, -1, errno);
+
+	backdate_dir(dst);
+	CHECK_RET(syscall(SYS_renameat2, AT_FDCWD, file, AT_FDCWD, moved, 0), 0, "rename");
+	check_dir_times(src, "rename source");
+	check_dir_times(dst, "rename target");
+
+	backdate_dir(src);
+	CHECK_RET(syscall(SYS_unlinkat, AT_FDCWD, alias, 0), 0, "unlink");
+	check_dir_times(src, "unlink");
+	CHECK_RET(unlink(moved), 0, moved);
+	CHECK_RET(rmdir(src), 0, src);
+	CHECK_RET(rmdir(dst), 0, dst);
+	TEST_DONE();
+}
+
 int main(void)
 {
 	printf("STARRY_GROUPED_TEST_START\n");
+	test_directory_times();
 
+	test_initial_inode_times();
 	test_set_specific_times();
 	test_ext4_whole_times();
 	test_utime_now();

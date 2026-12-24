@@ -32,6 +32,13 @@ impl HartTopology {
             .collect()
     }
 
+    /// Whether every guest hart fits in a single legacy SBI mask word.
+    pub(super) fn fits_legacy_mask_word(&self) -> bool {
+        self.entries
+            .iter()
+            .all(|(_, hart)| *hart < usize::BITS as usize)
+    }
+
     /// Resolves one guest hart id to its VM-local vCPU id.
     pub(crate) fn resolve_hart(&self, guest_hart_id: usize) -> Option<usize> {
         self.entries

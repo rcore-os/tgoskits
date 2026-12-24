@@ -1,3 +1,5 @@
+//! Lazy and one-time initialization primitives for `no_std` static values.
+
 #![cfg_attr(not(test), no_std)]
 #![doc = include_str!("../README.md")]
 

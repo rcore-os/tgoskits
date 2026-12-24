@@ -1,6 +1,8 @@
 use alloc::{boxed::Box, vec::Vec};
 use core::time::Duration;
 
+use dma_api::DeviceDma;
+
 use crate::{
     BlkError, CompletedRequest, DeviceInfo, HardIrqHandler, OwnedRequestBatch, QueueInfo, RequestId,
 };
@@ -74,6 +76,17 @@ pub trait HardwareQueue: Send + 'static {
 
     /// Returns immutable device and queue constraints.
     fn info(&self) -> QueueInfo;
+
+    /// Returns the DMA capability this queue accepts request backing under.
+    ///
+    /// The capability is received once from the real controller or host that
+    /// programs the queue and stays stable for the queue's lifetime. It is
+    /// never minted from the [`QueueLimits`](crate::QueueLimits) metadata this
+    /// queue publishes. Queues of one logical device share the same device
+    /// scope and may each narrow it with [`DeviceDma::with_constraints`]. The
+    /// runtime uses it to reject a request whose prepared backing belongs to a
+    /// different capability before queue ownership moves to hardware.
+    fn dma(&self) -> &DeviceDma;
 
     /// Stages an ordered prefix of validated requests for hardware submission.
     ///
@@ -179,19 +192,31 @@ impl ControlEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControllerEvent {
     /// Starts the bootstrap controller and requests at least one I/O queue.
-    Start { target_queues: usize },
+    Start {
+        /// Number of hardware queues requested for bootstrap.
+        target_queues: usize,
+    },
     /// Retries a register-only transition before the shared deadline.
     RegisterRetry,
     /// Delivers state acknowledged by a hard IRQ handler.
     Irq(ControlEvent),
     /// Requests additional hardware queues after SMP becomes fully online.
-    OnlineSmp { target_queues: usize },
+    OnlineSmp {
+        /// Updated target number of hardware queues.
+        target_queues: usize,
+    },
     /// Rearms a source previously returned as masked.
-    Rearm { source_id: usize },
+    Rearm {
+        /// Controller-local IRQ source identifier to rearm.
+        source_id: usize,
+    },
     /// Masks device interrupt generation before registrations are disabled.
     QuiesceIrqs,
     /// Reports a queue whose request deadline expired without an IRQ.
-    Watchdog { queue_id: usize },
+    Watchdog {
+        /// Driver-local queue identifier whose request timed out.
+        queue_id: usize,
+    },
     /// Stops DMA after IRQs and queue mutation are quiesced.
     ///
     /// The controller may return [`ControllerState::RegisterPending`] until
@@ -208,7 +233,10 @@ pub enum ControllerState {
     /// The runtime owns the shared transition deadline and sleeps on its
     /// notification object until this delay expires. Acknowledged IRQ and
     /// shutdown events take priority over the retry.
-    RegisterPending { retry_after: Duration },
+    RegisterPending {
+        /// Delay before the runtime retries the register-only transition.
+        retry_after: Duration,
+    },
     /// Further progress requires a matching acknowledged IRQ event.
     WaitingForIrq,
     /// The requested bootstrap or SMP queue target is operational.

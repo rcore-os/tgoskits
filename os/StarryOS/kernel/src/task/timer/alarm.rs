@@ -62,6 +62,20 @@ impl AlarmSlot {
         self.id() == token.slot_id() && token.is_current_generation()
     }
 
+    /// Whether the current generation requests a physical alarm.
+    pub(crate) fn is_armed(&self) -> bool {
+        self.state.generation_and_armed.load(Ordering::Acquire) & 1 != 0
+    }
+
+    #[cfg(all(test, axtest))]
+    pub(crate) fn is_queued_for_test(&self) -> bool {
+        ALARM_LIST
+            .lock()
+            .entries
+            .iter()
+            .any(|entry| entry.token.slot_id() == self.id())
+    }
+
     pub(super) fn id(&self) -> u64 {
         self.state.id
     }

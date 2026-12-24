@@ -124,22 +124,27 @@ impl Cv181xSdhci {
         this
     }
 
+    /// Returns the normalized board and controller configuration in use.
     pub const fn config(&self) -> Cv181xConfig {
         self.config
     }
 
+    /// Borrows the generic SDHCI backend for controller inspection or commands.
     pub fn inner(&self) -> &Sdhci {
         &self.inner
     }
 
+    /// Mutably borrows the generic SDHCI backend for protocol-level operations.
     pub fn inner_mut(&mut self) -> &mut Sdhci {
         &mut self.inner
     }
 
+    /// Consumes the CV181x wrapper and returns the generic SDHCI backend.
     pub fn into_inner(self) -> Sdhci {
         self.inner
     }
 
+    /// Installs the device-scoped DMA capability used by SDHCI transactions.
     pub fn configure_dma(&mut self, dma: DeviceDma) -> Result<(), ProtocolError> {
         self.inner.configure_dma(dma)
     }

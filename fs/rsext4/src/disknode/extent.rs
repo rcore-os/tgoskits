@@ -2,10 +2,16 @@
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct Ext4ExtentHeader {
+    /// Extent-tree magic value, always [`Ext4ExtentHeader::EXT4_EXT_MAGIC`] on
+    /// disk.
     pub eh_magic: u16,
+    /// Number of valid index or leaf entries in this node.
     pub eh_entries: u16,
+    /// Maximum number of entries that fit in this node.
     pub eh_max: u16,
+    /// Tree depth; zero denotes a leaf node and larger values denote indexes.
     pub eh_depth: u16,
+    /// Generation number stored for this extent-tree node.
     pub eh_generation: u32,
 }
 
@@ -16,8 +22,11 @@ impl Default for Ext4ExtentHeader {
 }
 
 impl Ext4ExtentHeader {
+    /// Magic value identifying an ext4 extent-tree header (`0xF30A`).
     pub const EXT4_EXT_MAGIC: u16 = 0xF30A;
 
+    /// Creates an empty, depth-zero extent-tree header with capacity for four
+    /// entries.
     pub fn new() -> Self {
         Self {
             eh_magic: Self::EXT4_EXT_MAGIC,
@@ -33,9 +42,13 @@ impl Ext4ExtentHeader {
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct Ext4ExtentIdx {
+    /// First logical block covered by the referenced child subtree.
     pub ei_block: u32,
+    /// Low 32 bits of the child block number.
     pub ei_leaf_lo: u32,
+    /// High 16 bits of the child block number.
     pub ei_leaf_hi: u16,
+    /// Reserved field that must be zero.
     pub ei_unused: u16,
 }
 
@@ -43,9 +56,14 @@ pub struct Ext4ExtentIdx {
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct Ext4Extent {
+    /// First logical block covered by this extent.
     pub ee_block: u32,
+    /// Encoded length in blocks; values greater than `0x8000` denote
+    /// unwritten extents with the low 15 bits holding the length.
     pub ee_len: u16,
+    /// High 16 bits of the first physical block.
     pub ee_start_hi: u16,
+    /// Low 32 bits of the first physical block.
     pub ee_start_lo: u32,
 }
 
@@ -61,10 +79,20 @@ impl Default for Ext4Extent {
 }
 
 impl Ext4Extent {
+    /// Maximum initialized extent length in filesystem blocks.
     pub const EXT_INIT_MAX_LEN: u16 = 32768;
+    /// Maximum unwritten extent length in filesystem blocks.
     pub const EXT_UNINIT_MAX_LEN: u16 = 32767;
+    /// High-bit marker added to unwritten lengths. The value `0x8000` itself
+    /// encodes an initialized extent of 32768 blocks.
     pub const EXT_UNWRITTEN_FLAG: u16 = 0x8000;
 
+    /// Constructs an extent record packing `len` blocks starting at
+    /// `logic_start` and mapping to `start_phy_block`.
+    ///
+    /// `len` is stored as the raw `ee_len` encoding. Use [`Self::encode_len`]
+    /// or [`Self::new_unwritten`] when length bounds and written state must be
+    /// validated.
     pub fn new(logic_start: u32, start_phy_block: u64, len: u16) -> Self {
         let high = (start_phy_block >> 32) as u16;
         let low = (start_phy_block & 0xffff_ffff) as u32;
@@ -76,12 +104,15 @@ impl Ext4Extent {
         }
     }
 
+    /// Creates an unwritten extent of `len` blocks, returning `None` when the
+    /// length is zero or exceeds [`Self::EXT_UNINIT_MAX_LEN`].
     pub fn new_unwritten(logic_start: u32, start_phy_block: u64, len: u32) -> Option<Self> {
         let mut extent = Self::new(logic_start, start_phy_block, 1);
         extent.ee_len = Self::encode_len(len, true)?;
         Some(extent)
     }
 
+    /// Returns the 48-bit physical block number where this extent starts.
     pub fn start_block(&self) -> u64 {
         (self.ee_start_hi as u64) << 32 | self.ee_start_lo as u64
     }
@@ -91,18 +122,25 @@ impl Ext4Extent {
         Self::decode_len(self.ee_len)
     }
 
+    /// Returns whether the extent length decodes to zero.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
+    /// Returns whether this extent is marked unwritten.
     pub fn is_unwritten(&self) -> bool {
         self.ee_len > Self::EXT_UNWRITTEN_FLAG
     }
 
+    /// Returns whether the encoded length is not marked unwritten.
     pub fn is_initialized(&self) -> bool {
         !self.is_unwritten()
     }
 
+    /// Encodes a logical block count into an ext4 extent length field.
+    ///
+    /// Returns `None` when `len` is zero or exceeds the maximum for the selected
+    /// initialization state.
     pub fn encode_len(len: u32, unwritten: bool) -> Option<u16> {
         if len == 0 {
             return None;
@@ -125,6 +163,7 @@ impl Ext4Extent {
         }
     }
 
+    /// Decodes an ext4 extent length field into a logical block count.
     pub fn decode_len(raw_len: u16) -> u32 {
         if raw_len == Self::EXT_INIT_MAX_LEN {
             Self::EXT_INIT_MAX_LEN as u32
@@ -133,6 +172,7 @@ impl Ext4Extent {
         }
     }
 
+    /// Encodes a new length using this extent's initialized or unwritten state.
     pub fn build_len_like(&self, len: u32) -> Option<u16> {
         Self::encode_len(len, self.is_unwritten())
     }

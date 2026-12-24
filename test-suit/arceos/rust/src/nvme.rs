@@ -11,7 +11,7 @@ pub fn run() -> TestResult {
     Ok(())
 }
 
-fn verify_nvme_io() -> TestResult {
+pub(crate) fn verify_nvme_io() -> TestResult {
     // Each word carries its file offset. A periodic pattern would miss
     // duplicated or reordered DMA pages and MDTS-sized chunks.
     let expected = (0..NVME_BYTES / 8)

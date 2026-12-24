@@ -267,6 +267,7 @@ impl NodeOps for ProcFileNode {
 
 #[inherit_methods(from = "self.inner")]
 impl RegularFileOps for ProcFileNode {
+    fn open(&self, access: axfs_ng_vfs::OpenAccess) -> VfsResult<Option<axfs_ng_vfs::FileNode>>;
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize>;
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)>;

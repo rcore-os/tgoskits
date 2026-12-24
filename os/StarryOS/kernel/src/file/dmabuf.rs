@@ -1,150 +1,204 @@
-//! A minimal contiguous dma-buf file backing the `/dev/dma_heap` allocator.
-//!
-//! Each [`DmaBufFile`] owns one physically-contiguous, DMA-coherent allocation
-//! (via `dma-api`). It is handed to userspace as a file descriptor; `mmap` maps
-//! the buffer's physical pages, and the physical base is what the
-//! `/dev/mpp_service` node programs into the JPEG decoder. The allocation lives
-//! in an inner `Arc` so that an active `mmap` keeps the pages alive even if the
-//! fd is closed first; it is freed only when both the fd and every mmap drop.
+//! Contiguous dma-buf storage shared by heap fds, VMA anchors and importers.
 
 use alloc::{borrow::Cow, boxed::Box, sync::Arc};
 #[cfg(any(feature = "jpeg", feature = "rknpu", feature = "rga"))]
 use core::ffi::c_int;
-use core::{any::Any, ffi::c_void, mem::size_of, ptr};
+use core::{borrow::Borrow, ffi::c_void, mem::ManuallyDrop, num::NonZeroUsize, ptr};
 
-use ax_memory_addr::{PAGE_SIZE_4K, PhysAddr, PhysAddrRange};
+#[cfg(feature = "rknpu")]
+use ax_alloc::PageSegment;
+use ax_alloc::{PageRequest, Placement, UsageKind};
+use ax_memory_addr::PAGE_SIZE_4K;
+use ax_mm::{CpuSyncPhase, MmError, SharedBuffer};
 use axpoll::{IoEvents, Pollable};
-use dma_api::{CoherentArray, DmaError};
-use drm_kapi::{
-    config::{GFP_KERNEL, err_ptr, is_err},
-    memory::{kfree, kmalloc},
-    shmem::{self, File as LinuxKpiFile},
-    types::{Scatterlist, SgTable},
-};
-use kdrm_core::{
-    drm_dma_buf_upstream::dma_buf_export,
-    drm_prime_upstream::{DmaBuf, DmaBufAttachment, DmaBufExportInfo, DmaBufOps},
-};
-use linux_raw_sys::general::{DMA_BUF_MAGIC, O_RDWR};
+use dma_api::{CpuMemoryType, DeviceDma, DmaDirection, DmaMapping};
+use linux_raw_sys::general::DMA_BUF_MAGIC;
 
 use super::{FileLike, Kstat, StatfsIdentity, dma_buf_seek};
-use crate::{StarryError, StarryResult, mm::SharedMapping, sync::Mutex};
+use crate::{
+    StarryError, StarryResult,
+    compat::drm::{
+        buffer::{
+            dma_buf::BufferRef,
+            prime::{
+                DmaBuf, DmaBufAttachment, DmaBufExportInfo, DmaBufOps, attachment_errno,
+                unmap_direct,
+            },
+        },
+        session::anon_file::File as AnonymousFile,
+    },
+    mm::SharedMapping,
+    sync::Mutex,
+};
 
-const DMA_BUF_MASK: u64 = u32::MAX as u64;
-
-/// The owned contiguous allocation. Freed when the last reference (the fd's
-/// `DmaBufFile` and any mmap retainer) drops.
 struct DmaBufAlloc {
-    dma: CoherentArray<u8>,
-    size: usize,
+    buffer: ManuallyDrop<Arc<SharedBuffer>>,
+    #[cfg(feature = "rknpu")]
+    segment: PageSegment,
+    #[cfg(feature = "rknpu")]
+    _quota: Option<ax_driver::rknpu::GemReservation>,
 }
 
-/// A contiguous, DMA-coherent buffer exposed as a dma-buf file.
+impl Borrow<SharedBuffer> for DmaBufAlloc {
+    fn borrow(&self) -> &SharedBuffer {
+        &self.buffer
+    }
+}
+
+impl Drop for DmaBufAlloc {
+    fn drop(&mut self) {
+        // SAFETY: this private owner is retained by every VMA, PRIME export
+        // and accelerator job until its mappings and accesses are retired.
+        // Only the final Arc runs Drop, and the field is taken exactly once.
+        let buffer = unsafe { ManuallyDrop::take(&mut self.buffer) };
+        let Ok(buffer) = Arc::try_unwrap(buffer) else {
+            // An unretired attachment still owns this run. Its last drop
+            // quarantines NC memory instead of restoring active translations.
+            return;
+        };
+        // SAFETY: same final-owner invariant. ax-mm quarantines failed restores.
+        if let Err(error) = unsafe { buffer.release_after_retirement() } {
+            error!("dma-buf retirement failed: {error}");
+        }
+    }
+}
+
 pub struct DmaBufFile {
     alloc: Arc<DmaBufAlloc>,
-    /// Root LinuxKPI file reference for the common DRM DMA-BUF identity.
+    access: u32,
+    /// Repeated imports of this heap file share one DMA-BUF identity.
     /// The exported private owner retains the allocation, never this wrapper,
     /// so the VFS fd and the DMA-BUF file do not form an ownership cycle.
-    drm_file: Mutex<usize>,
+    export: Mutex<Option<BufferRef>>,
 }
 
 impl DmaBufFile {
-    /// Allocate a page-aligned contiguous buffer of at least `len` bytes.
-    pub fn alloc(len: usize) -> StarryResult<Self> {
-        Self::alloc_with_device(
-            len,
-            &axklib::dma::device(dma_api::DmaDeviceInfo::new(
-                dma_api::DmaDomainId::Direct,
-                dma_api::DmaCoherency::NonCoherent,
-                dma_api::DmaConstraints::new(DMA_BUF_MASK),
-            )),
-        )
-    }
-
-    fn alloc_with_device(len: usize, dma: &dma_api::DeviceDma) -> StarryResult<Self> {
-        let align = PAGE_SIZE_4K;
+    pub(crate) fn alloc(
+        len: usize,
+        placement: Placement,
+        memory_type: CpuMemoryType,
+        access: u32,
+    ) -> StarryResult<Self> {
         let size = len
-            .checked_next_multiple_of(align)
-            .ok_or(StarryError::InvalidInput)?
-            .max(align);
-        // The accelerators that consume these buffers (JPU/RGA/NPU) run with the
-        // IOMMU bypassed and program raw 32-bit physical DMA addresses, so the
-        // backing pages must live below 4 GiB. Plain `alloc_coherent_pages` draws
-        // from anywhere in RAM and returns >4 GiB pages on large-memory boards,
-        // which the 32-bit address registers cannot reach.
-        let dma = dma
-            .coherent_array_zero_with_align::<u8>(size, align)
-            .map_err(|err| match err {
-                DmaError::LayoutError(_) => StarryError::InvalidInput,
-                _ => StarryError::NoMemory,
+            .checked_next_multiple_of(PAGE_SIZE_4K)
+            .and_then(NonZeroUsize::new)
+            .ok_or(StarryError::InvalidInput)?;
+        let count =
+            NonZeroUsize::new(size.get() / PAGE_SIZE_4K).ok_or(StarryError::InvalidInput)?;
+        let mut request = PageRequest::contiguous(count, UsageKind::Dma);
+        request.placement = placement;
+        let buffer =
+            SharedBuffer::allocate(request, size, memory_type).map_err(|error| match error {
+                MmError::NoMemory => StarryError::NoMemory,
+                MmError::Unsupported => StarryError::OperationNotSupported,
+                MmError::InvalidInput(_) => StarryError::InvalidInput,
+                _ => StarryError::BadState,
             })?;
+        let Some(segment) = buffer.contiguous_segment() else {
+            // SAFETY: the rejected allocation was never published.
+            unsafe { buffer.release_after_retirement() }.map_err(|_| StarryError::BadState)?;
+            return Err(StarryError::BadState);
+        };
+        #[cfg(not(feature = "rknpu"))]
+        let _ = segment;
+        let alloc = Arc::try_new(DmaBufAlloc {
+            buffer: ManuallyDrop::new(Arc::new(buffer)),
+            #[cfg(feature = "rknpu")]
+            segment,
+            #[cfg(feature = "rknpu")]
+            _quota: None,
+        })
+        .map_err(|_| StarryError::NoMemory)?;
         Ok(Self {
-            alloc: Arc::new(DmaBufAlloc { dma, size }),
-            drm_file: Mutex::new(0),
+            alloc,
+            access,
+            export: Mutex::new(None),
         })
     }
 
-    /// Returns a new reference to the shared LinuxKPI DMA-BUF file.
-    ///
-    /// The cached reference is one per Starry DmaBufFile object, so repeated
-    /// PRIME imports of the same heap fd see the same dma_buf identity.
-    pub(crate) fn get_drm_file(&self) -> *mut LinuxKpiFile {
-        let mut cached = self.drm_file.lock();
-        if *cached == 0 {
-            let Ok(owner) = Box::try_new(StarryDmaBufExport {
-                alloc: self.alloc.clone(),
-            }) else {
-                return ptr::null_mut();
-            };
-            let owner = Box::into_raw(owner);
-            let info = DmaBufExportInfo {
-                exp_name: c"starry-dma-heap".as_ptr(),
-                owner: ptr::null_mut(),
-                ops: &STARRY_DMABUF_OPS,
-                size: self.alloc.size,
-                flags: 0,
-                resv: ptr::null_mut(),
-                r#priv: owner.cast::<c_void>(),
-            };
-            // SAFETY: `info` points to a stack-allocated `DmaBufExportInfo` whose fields and ops are initialized and live.
-            let dma_buf = unsafe { dma_buf_export(&info) };
-            if dma_buf.is_null() || is_err(dma_buf) {
-                // Export did not take ownership unless it returned a live
-                // dma_buf; its release callback therefore has not run.
-                // SAFETY: `dma_buf_export` failed and did not take ownership; restoring `Box` frees the allocated owner.
-                unsafe { drop(Box::from_raw(owner)) };
-                return ptr::null_mut();
-            }
-            // SAFETY: `dma_buf` is a valid, live `DmaBuf` pointer returned by `dma_buf_export`.
-            let file = unsafe { (*dma_buf).file.cast::<LinuxKpiFile>() };
-            if file.is_null() || is_err(file) {
-                // SAFETY: `dma_buf` is valid; drops our reference since `file` extraction failed.
-                unsafe { kdrm_core::drm_dma_buf_upstream::dma_buf_put(dma_buf) };
-                return ptr::null_mut();
-            }
-            *cached = file as usize;
-        }
-        // SAFETY: `cached` stores a valid, non-null pointer to a live `LinuxKpiFile`; increments file reference count.
-        unsafe { shmem::get_file_file(*cached as *mut LinuxKpiFile) }
+    #[cfg(feature = "rknpu")]
+    pub(crate) fn for_npu(
+        quota: ax_driver::rknpu::GemReservation,
+        memory_type: CpuMemoryType,
+    ) -> StarryResult<Self> {
+        use ax_memory_addr::{PhysAddr, PhysAddrRange};
+        let placement = Placement::Within(PhysAddrRange::new(
+            PhysAddr::from_usize(0),
+            PhysAddr::from_usize(1usize << 32),
+        ));
+        let mut file = Self::alloc(
+            quota.bytes(),
+            placement,
+            memory_type,
+            linux_raw_sys::general::O_RDWR,
+        )?;
+        Arc::get_mut(&mut file.alloc)
+            .ok_or(StarryError::BadState)?
+            ._quota = Some(quota);
+        Ok(file)
     }
 
-    /// Physical address range of the buffer.
-    pub fn phys_range(&self) -> PhysAddrRange {
-        PhysAddrRange::from_start_size(
-            PhysAddr::from(self.alloc.dma.dma_addr().as_u64() as usize),
-            self.alloc.size,
-        )
+    #[cfg(feature = "rknpu")]
+    pub(crate) fn gem_mapping(&self) -> SharedMapping {
+        SharedMapping::shared_buffer(self.alloc.clone(), crate::mm::OffsetMode::Resolved)
+    }
+
+    /// Transfer a new reference to the descriptor lookup caller.
+    pub(crate) fn get_drm_file(&self) -> *mut AnonymousFile {
+        self.export_buffer()
+            .map_or(ptr::null_mut(), BufferRef::into_file)
+    }
+
+    fn export_buffer(&self) -> StarryResult<BufferRef> {
+        let mut cached = self.export.lock();
+        if let Some(buffer) = cached.as_ref() {
+            return Ok(buffer.clone());
+        }
+        let owner = Box::try_new(StarryDmaBufExport {
+            alloc: self.alloc.clone(),
+        })
+        .map_err(|_| StarryError::NoMemory)?;
+        let owner = Box::into_raw(owner);
+        let info = DmaBufExportInfo {
+            exp_name: c"starry-dma-heap".as_ptr(),
+            owner: ptr::null_mut(),
+            ops: &STARRY_DMABUF_OPS,
+            size: self.alloc.buffer.mapped_len(),
+            flags: 0,
+            resv: ptr::null_mut(),
+            r#priv: owner.cast::<c_void>(),
+        };
+        // SAFETY: The static operations retain the allocation through the
+        // private owner and support release by the final importing task.
+        let buffer = unsafe { BufferRef::export(&info) }.map_err(|error| {
+            // SAFETY: Failed export leaves the private owner with the caller.
+            unsafe { drop(Box::from_raw(owner)) };
+            crate::Errno::new(error.saturating_neg())
+        })?;
+        *cached = Some(buffer.clone());
+        Ok(buffer)
+    }
+
+    /// Import into the same device pool that will validate and execute the blit.
+    #[cfg(feature = "rga")]
+    pub(crate) fn map_for_blit(
+        &self,
+        device: &mut rockchip_rga::RockchipRga,
+        direction: dma_api::DmaDirection,
+    ) -> StarryResult<dma_api::DmaMapping> {
+        self.alloc
+            .buffer
+            .attach_with_owner(device.dma(), direction, self.alloc.clone())
+            .map_err(|error| match error {
+                dma_api::DmaAccessError::Dma(dma_api::DmaError::NoMemory) => StarryError::NoMemory,
+                _ => StarryError::InvalidInput,
+            })
     }
 
     /// Physical base address.
-    #[cfg(any(
-        feature = "jpeg",
-        feature = "rknpu",
-        feature = "rga",
-        all(test, not(axtest))
-    ))]
+    #[cfg(feature = "rknpu")]
     pub fn phys_base(&self) -> usize {
-        self.alloc.dma.dma_addr().as_u64() as usize
+        self.alloc.segment.physical_start.as_usize()
     }
 
     /// Size of the allocation in bytes (page-rounded up from the request).
@@ -153,7 +207,97 @@ impl DmaBufFile {
     /// an MMU-off DMA (a plane must not address past its buffer).
     #[cfg(any(feature = "jpeg", feature = "rknpu", feature = "rga"))]
     pub fn size(&self) -> usize {
-        self.alloc.size
+        self.alloc.buffer.mapped_len()
+    }
+}
+
+#[cfg(any(feature = "jpeg", feature = "rknpu"))]
+pub(crate) use access::DmaBufAccess;
+
+#[cfg(any(feature = "jpeg", feature = "rknpu"))]
+mod access {
+    use alloc::vec::Vec;
+
+    use dma_api::{DmaAccessError, DmaAccessId, DmaAccessPool};
+
+    use super::*;
+
+    /// One hardware submission. The controller retains this object until
+    /// completion or a confirmed reset, including after the waiting fd closes.
+    pub(crate) struct DmaBufAccess {
+        dma: DeviceDma,
+        pool: DmaAccessPool,
+        owners: Vec<(Arc<DmaBufAlloc>, DmaAccessId)>,
+    }
+
+    impl DmaBufAccess {
+        pub(crate) fn new(dma: &DeviceDma, capacity: usize) -> StarryResult<Self> {
+            let capacity = NonZeroUsize::new(capacity).ok_or(StarryError::InvalidInput)?;
+            let pool =
+                DmaAccessPool::new(dma.clone(), capacity).map_err(|_| StarryError::NoMemory)?;
+            let mut owners = Vec::new();
+            owners
+                .try_reserve_exact(capacity.get())
+                .map_err(|_| StarryError::NoMemory)?;
+            Ok(Self {
+                dma: dma.clone(),
+                pool,
+                owners,
+            })
+        }
+
+        /// Multiple planes or registers may name the same backing. Reserve
+        /// it once for the whole command, including in-place operations.
+        pub(crate) fn attach(&mut self, file: &DmaBufFile) -> StarryResult<u64> {
+            let id = if let Some((_, id)) = self
+                .owners
+                .iter()
+                .find(|(owner, _)| Arc::ptr_eq(owner, &file.alloc))
+            {
+                id
+            } else {
+                let direction = DmaDirection::Bidirectional;
+                let mapping = file
+                    .alloc
+                    .buffer
+                    .attach_with_owner(&self.dma, direction, file.alloc.clone())
+                    .map_err(access_error)?;
+                let id = self
+                    .pool
+                    .begin_access(&mapping, direction)
+                    .map_err(access_error)?;
+                self.owners.push((file.alloc.clone(), id));
+                &self.owners.last().expect("just reserved access").1
+            };
+            let [segment] = self.pool.segments(id).map_err(access_error)? else {
+                return Err(StarryError::InvalidInput);
+            };
+            if segment.len.get() != file.size() {
+                return Err(StarryError::InvalidInput);
+            }
+            Ok(segment.addr.as_u64())
+        }
+    }
+
+    fn access_error(error: DmaAccessError) -> StarryError {
+        match error {
+            DmaAccessError::Busy | DmaAccessError::Full => StarryError::ResourceBusy,
+            DmaAccessError::Dma(dma_api::DmaError::NoMemory) => StarryError::NoMemory,
+            _ => StarryError::InvalidInput,
+        }
+    }
+
+    impl Drop for DmaBufAccess {
+        fn drop(&mut self) {
+            for (_, id) in &self.owners {
+                // SAFETY: before publication the device cannot see these
+                // addresses. After publication the controller owns the batch
+                // until hardware completion or a verified stop.
+                if let Err(error) = unsafe { self.pool.retire_after_stop(id) } {
+                    error!("dma-buf access retirement failed: {error}");
+                }
+            }
+        }
     }
 }
 
@@ -167,87 +311,36 @@ static STARRY_DMABUF_OPS: DmaBufOps = DmaBufOps {
     pin: None,
     unpin: None,
     map_dma_buf: Some(starry_dmabuf_map),
-    unmap_dma_buf: Some(starry_dmabuf_unmap),
+    unmap_dma_buf: Some(unmap_direct),
     release: Some(starry_dmabuf_release),
-    // CoherentArray uses the DMA API coherent-allocation contract. No
-    // streaming synchronization is required for this exporter.
     begin_cpu_access: None,
     end_cpu_access: None,
-    mmap: None,
-    vmap: None,
-    vunmap: None,
 };
 
 /// # Safety
 /// If non-null, `attachment` must point to a live `DmaBufAttachment` initialized by the DMA-BUF subsystem.
-unsafe extern "C" fn starry_dmabuf_map(
+unsafe fn starry_dmabuf_map(
     attachment: *mut DmaBufAttachment,
-    _direction: i32,
-) -> *mut SgTable {
+    dma: &DeviceDma,
+    direction: DmaDirection,
+) -> Result<DmaMapping, i32> {
     if attachment.is_null() {
-        return err_ptr(-drm_kapi::config::EINVAL);
+        return Err(-crate::compat::drm::runtime::config::EINVAL);
     }
     // SAFETY: dma_buf_map_attachment invokes this callback with a live
     // DmaBufAttachment owned by the DMA-BUF core.
     let dma_buf = unsafe { (*attachment).dmabuf };
     // SAFETY: `dma_buf` is non-null and valid, accessing `r#priv` field.
     if dma_buf.is_null() || unsafe { (*dma_buf).r#priv.is_null() } {
-        return err_ptr(-drm_kapi::config::EINVAL);
+        return Err(-crate::compat::drm::runtime::config::EINVAL);
     }
     // SAFETY: `r#priv` was verified non-null and points to the live `StarryDmaBufExport` installed during export.
     let owner = unsafe { &*(*dma_buf).r#priv.cast::<StarryDmaBufExport>() };
-    let Ok(length) = u32::try_from(owner.alloc.size) else {
-        return err_ptr(-drm_kapi::config::EOPNOTSUPP);
-    };
-    let Some(total) = size_of::<SgTable>().checked_add(size_of::<Scatterlist>()) else {
-        return err_ptr(-drm_kapi::config::ENOMEM);
-    };
-    let allocation = kmalloc(total, GFP_KERNEL);
-    if allocation.is_null() {
-        return err_ptr(-drm_kapi::config::ENOMEM);
-    }
-    let table = allocation.cast::<SgTable>();
-    // SAFETY: `allocation` was checked non-null with size >= size_of::<SgTable>() + size_of::<Scatterlist>();
-    // pointer arithmetic stays strictly within the allocated bounds.
-    let scatterlist = unsafe {
-        allocation
-            .cast::<u8>()
-            .add(size_of::<SgTable>())
-            .cast::<Scatterlist>()
-    };
-    let dma_address = owner.alloc.dma.dma_addr().as_u64();
-    // SAFETY: `table` and `scatterlist` point to properly aligned, non-overlapping allocated memory within `allocation`.
-    unsafe {
-        table.write(SgTable {
-            sgl: scatterlist,
-            nents: 1,
-            orig_nents: 1,
-        });
-        scatterlist.write(Scatterlist {
-            // This exporter is one physically-contiguous DMA segment.
-            // Importers must consume DMA-address semantics, not page_link.
-            page_link: 0,
-            offset: 0,
-            length,
-            dma_address,
-            dma_length: length,
-            _dma_flags_or_padding: 0,
-        });
-    }
-    table
-}
-
-/// # Safety
-/// If non-null, `table` must point to an `SgTable` previously returned by `starry_dmabuf_map`.
-unsafe extern "C" fn starry_dmabuf_unmap(
-    _attachment: *mut kdrm_core::drm_prime_upstream::DmaBufAttachment,
-    table: *mut SgTable,
-    _direction: i32,
-) {
-    if !table.is_null() && !is_err(table) {
-        // SAFETY: `table` was allocated via `kmalloc` in `starry_dmabuf_map` and has not been freed.
-        unsafe { kfree(table.cast::<c_void>()) };
-    }
+    owner
+        .alloc
+        .buffer
+        .attach_with_owner(dma, direction, owner.alloc.clone())
+        .map_err(attachment_errno)
 }
 
 /// # Safety
@@ -264,56 +357,39 @@ unsafe extern "C" fn starry_dmabuf_release(dma_buf: *mut DmaBuf) {
     drop(owner);
 }
 
-impl Drop for DmaBufFile {
-    fn drop(&mut self) {
-        // Drop already has exclusive access, so do not acquire the sleepable
-        // mutex here. A buffer that was never PRIME-exported may be destroyed
-        // before the task runtime (and its mutex provider) is initialized.
-        let raw = core::mem::replace(self.drm_file.get_mut(), 0);
-        if raw != 0 {
-            // SAFETY: `raw` was stored from a valid `LinuxKpiFile` reference and is dropped here.
-            unsafe { shmem::fput_file(raw as *mut LinuxKpiFile) };
+#[cfg(feature = "rknpu")]
+// SAFETY: both addresses and the mapping policy come from the retained
+// shared owner. Access revalidates the actual NPU scope and bypass address.
+unsafe impl ax_driver::rknpu::GemImport for DmaBufFile {
+    fn info(&self) -> ax_driver::rknpu::GemBufferInfo {
+        ax_driver::rknpu::GemBufferInfo {
+            obj_addr: self.alloc.segment.virtual_start.as_usize(),
+            dma_addr: self.phys_base() as u64,
+            size: self.size(),
         }
     }
-}
 
-/// A physically-contiguous, device-reachable DMA buffer that the accelerator
-/// dev-nodes (JPU / RGA / NPU) can share by fd for zero-copy. The RK3588 engines
-/// run IOMMU-bypassed, so the physical base is exactly what they program into
-/// their address registers.
-///
-/// Consumed by the NPU import path (card1 `PRIME_FD_TO_HANDLE`), which needs the
-/// CPU base and a lifetime retainer; the jpeg-only `/dev/mpp_service` path uses
-/// the inherent [`DmaBufFile::phys_base`] instead, so this is gated on `rknpu`.
-#[cfg(feature = "rknpu")]
-pub trait ContiguousDmaBuf {
-    /// Device-reachable physical/bus base address.
-    fn dma_phys_base(&self) -> usize;
-    /// Allocation length in bytes.
-    fn dma_size(&self) -> usize;
-    /// Kernel CPU virtual base, if the buffer is CPU-mapped (the coherent heap is).
-    fn dma_cpu_base(&self) -> Option<usize>;
-    /// A type-erased owner whose lifetime keeps the pages alive; an importer
-    /// stores it so the buffer cannot be freed while another engine references it.
-    fn dma_retainer(&self) -> Arc<dyn Any + Send + Sync>;
-}
-
-#[cfg(feature = "rknpu")]
-impl ContiguousDmaBuf for DmaBufFile {
-    fn dma_phys_base(&self) -> usize {
-        self.phys_base()
+    fn begin_access(
+        &self,
+        dma: &dma_api::DeviceDma,
+    ) -> Result<Box<dyn Send + Sync>, ax_driver::rknpu::RknpuError> {
+        use ax_driver::rknpu::RknpuError;
+        let mut access = DmaBufAccess::new(dma, 1).map_err(|_| RknpuError::OutOfMemory)?;
+        let address = access.attach(self).map_err(|error| match error {
+            StarryError::ResourceBusy => RknpuError::DeviceBusy,
+            _ => RknpuError::DmaError,
+        })?;
+        if address != self.phys_base() as u64 {
+            return Err(RknpuError::IommuError);
+        }
+        Ok(Box::try_new(access).map_err(|_| RknpuError::OutOfMemory)?)
     }
 
-    fn dma_size(&self) -> usize {
-        self.size()
-    }
-
-    fn dma_cpu_base(&self) -> Option<usize> {
-        Some(self.alloc.dma.as_ptr().as_ptr() as usize)
-    }
-
-    fn dma_retainer(&self) -> Arc<dyn Any + Send + Sync> {
-        self.alloc.clone()
+    fn sync_cpu(&self, end: bool) {
+        self.alloc.buffer.sync_cpu_mapping(
+            if end { CpuSyncPhase::End } else { CpuSyncPhase::Start },
+            dma_api::DmaDirection::Bidirectional,
+        );
     }
 }
 
@@ -345,12 +421,64 @@ impl Pollable for DmaBufFile {
 }
 
 impl FileLike for DmaBufFile {
+    fn ioctl(
+        &self,
+        current: &crate::task::UserTaskRef,
+        cmd: u32,
+        arg: usize,
+    ) -> StarryResult<usize> {
+        if cmd != linux_raw_sys::ioctl::DMA_BUF_IOCTL_SYNC {
+            return Err(StarryError::NotATty);
+        }
+        const READ: u64 = 1;
+        const WRITE: u64 = 2;
+        const RW: u64 = READ | WRITE;
+        const END: u64 = 4;
+        let flags = crate::mm::UserConstPtr::<u64>::from(arg).read(current)?;
+        if flags & !(RW | END) != 0 {
+            return Err(StarryError::InvalidInput);
+        }
+        let (direction, dma_direction) = match flags & RW {
+            READ => (2, dma_api::DmaDirection::FromDevice),
+            WRITE => (1, dma_api::DmaDirection::ToDevice),
+            RW => (0, dma_api::DmaDirection::Bidirectional),
+            _ => return Err(StarryError::InvalidInput),
+        };
+        let end = flags & END != 0;
+        // PRIME importers publish fences on this same reservation object.
+        // No file or allocator lock is held across an interruptible wait.
+        let owner = self.export_buffer()?;
+        use crate::compat::drm::buffer::dma_buf::{
+            dma_buf_begin_cpu_access, dma_buf_end_cpu_access,
+        };
+        // SAFETY: This reference retains the same export used by PRIME
+        // throughout the wait, with the cache mutex already released.
+        let result = unsafe {
+            if end {
+                self.alloc.buffer.sync_cpu_mapping(CpuSyncPhase::End, dma_direction);
+                dma_buf_end_cpu_access(owner.buffer().as_ptr(), direction)
+            } else {
+                dma_buf_begin_cpu_access(owner.buffer().as_ptr(), direction)
+            }
+        };
+        if result == -crate::compat::drm::runtime::config::ERESTARTSYS {
+            return Err(StarryError::Interrupted);
+        }
+        if result < 0 {
+            return Err(crate::Errno::new(result.saturating_neg()).into());
+        }
+        if !end {
+            self.alloc.buffer.sync_cpu_mapping(CpuSyncPhase::Start, dma_direction);
+        }
+        Ok(0)
+    }
+
     fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
         Some(StatfsIdentity::Pseudo(DMA_BUF_MAGIC))
     }
 
     fn seek(&self, pos: ax_io::SeekFrom) -> StarryResult<u64> {
-        dma_buf_seek(self.alloc.size as u64, pos)
+        dma_buf_seek(self.alloc.buffer.mapped_len() as u64, pos)
     }
 
     fn validate_write_access(&self) -> StarryResult {
@@ -359,7 +487,7 @@ impl FileLike for DmaBufFile {
 
     fn stat(&self) -> StarryResult<Kstat> {
         Ok(Kstat {
-            size: self.alloc.size as u64,
+            size: self.alloc.buffer.mapped_len() as u64,
             ..Default::default()
         })
     }
@@ -372,133 +500,15 @@ impl FileLike for DmaBufFile {
     /// `fcntl(fd, F_GETFL) & O_RDWR`, and it writes the stream and table buffers
     /// through the mapping, so the dma-buf fd must report read-write access.
     fn open_flags(&self) -> u32 {
-        O_RDWR
+        self.access
     }
 
     fn shared_mapping(&self, _offset: u64, _length: u64) -> StarryResult<Option<SharedMapping>> {
         // Retain the allocation for the lifetime of the mapping so the pages are
         // not freed if userspace closes the fd while it is still mapped.
-        let retainer: Arc<dyn Any + Send + Sync> = self.alloc.clone();
-        Ok(Some(SharedMapping::linear(
-            self.phys_range(),
-            Some(retainer),
+        Ok(Some(SharedMapping::shared_buffer(
+            self.alloc.clone(),
             crate::mm::OffsetMode::Bytes,
-            true,
         )))
-    }
-}
-
-#[cfg(all(test, not(axtest)))]
-mod tests {
-    extern crate std;
-
-    use core::{
-        alloc::Layout,
-        num::NonZeroUsize,
-        ptr::NonNull,
-        sync::atomic::{AtomicU64, AtomicUsize, Ordering},
-    };
-
-    use dma_api::{
-        DeviceDma, DmaAllocHandle, DmaConstraints, DmaDirection, DmaError, DmaMapHandle, DmaOp,
-    };
-
-    use self::std::alloc::{alloc_zeroed, dealloc};
-    use super::*;
-
-    struct TestDma;
-
-    static TEST_DMA: TestDma = TestDma;
-    static ALLOC_MASK: AtomicU64 = AtomicU64::new(0);
-    static RELEASES: AtomicUsize = AtomicUsize::new(0);
-
-    impl DmaOp for TestDma {
-        fn page_size(&self) -> usize {
-            PAGE_SIZE_4K
-        }
-
-        /// # Safety
-        /// Test stub implementation.
-        unsafe fn alloc_contiguous(
-            &self,
-            _constraints: DmaConstraints,
-            _layout: Layout,
-        ) -> Option<DmaAllocHandle> {
-            None
-        }
-
-        /// # Safety
-        /// Test stub implementation.
-        unsafe fn dealloc_contiguous(&self, _handle: DmaAllocHandle) {}
-
-        /// # Safety
-        /// Caller must ensure `layout` has non-zero size.
-        unsafe fn alloc_coherent(
-            &self,
-            constraints: DmaConstraints,
-            layout: Layout,
-        ) -> Option<DmaAllocHandle> {
-            ALLOC_MASK.store(constraints.addr_mask, Ordering::SeqCst);
-            // SAFETY: `layout` has non-zero size per test configuration.
-            let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
-            // SAFETY: `ptr` is non-null and points to `layout`-sized zeroed memory.
-            Some(unsafe { DmaAllocHandle::new(ptr, ptr, 0x2000_u64.into(), layout) })
-        }
-
-        /// # Safety
-        /// `handle` must be an allocation returned by `alloc_coherent`.
-        unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
-            RELEASES.fetch_add(1, Ordering::SeqCst);
-            // SAFETY: `handle` was allocated with `alloc_zeroed(layout)` and is freed with matching layout.
-            unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
-            Ok(())
-        }
-
-        /// # Safety
-        /// Test stub implementation.
-        unsafe fn map_streaming(
-            &self,
-            _constraints: DmaConstraints,
-            _addr: NonNull<u8>,
-            _size: NonZeroUsize,
-            _direction: DmaDirection,
-        ) -> Result<DmaMapHandle, DmaError> {
-            Err(DmaError::NoMemory)
-        }
-
-        /// # Safety
-        /// Test stub implementation.
-        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
-    }
-
-    #[test]
-    fn dma_buf_preserves_dma32_size_address_and_arc_lifetime() {
-        RELEASES.store(0, Ordering::SeqCst);
-        ALLOC_MASK.store(0, Ordering::SeqCst);
-        let device = DeviceDma::new(
-            dma_api::DmaDeviceInfo::new(
-                dma_api::DmaDomainId::Direct,
-                dma_api::DmaCoherency::NonCoherent,
-                dma_api::DmaConstraints::new(DMA_BUF_MASK),
-            ),
-            &TEST_DMA,
-        );
-        let file = DmaBufFile::alloc_with_device(1, &device).unwrap();
-
-        assert_eq!(file.alloc.size, PAGE_SIZE_4K);
-        assert_eq!(file.phys_base(), 0x2000);
-        assert_eq!(ALLOC_MASK.load(Ordering::SeqCst), DMA_BUF_MASK);
-        assert_eq!(file.seek(ax_io::SeekFrom::Start(0)).unwrap(), 0);
-        assert_eq!(
-            file.seek(ax_io::SeekFrom::End(0)).unwrap(),
-            PAGE_SIZE_4K as u64
-        );
-        assert!(file.seek(ax_io::SeekFrom::Current(0)).is_err());
-
-        let mmap_owner = file.alloc.clone();
-        drop(file);
-        assert_eq!(RELEASES.load(Ordering::SeqCst), 0);
-        drop(mmap_owner);
-        assert_eq!(RELEASES.load(Ordering::SeqCst), 1);
     }
 }

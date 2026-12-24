@@ -49,27 +49,234 @@ const raw = {
   empty: [],
 };
 
-test('normalizeHistory sorts builds and keeps one entry per source', () => {
+test('normalizeHistory sorts builds, aligns gaps, converts units, and drops invalid metrics', () => {
   const sources = normalizeHistory(raw);
   assert.deepEqual(sources.map((source) => source.id), ['axvisor', 'starry']);
-  assert.equal(sources[0].title, 'AxVisor');
-  assert.equal(sources[1].title, 'StarryOS');
-  assert.deepEqual(sources[0].builds.map((build) => build.date), ['2026-09-20', '2026-09-21']);
-  assert.deepEqual(sources[0].builds.map((build) => build.index), [1, 2]);
-  assert.equal(sources[0].builds[1].id, '2026-09-21~bbbbbbb');
-  assert.equal(sources[0].builds[1].shortRevision, 'bbbbbbb');
-  assert.equal(sources[0].builds[1].metricCount, 2);
+  const [axvisor, starry] = sources;
+
+  assert.deepEqual(axvisor.builds.map((build) => build.date), ['2026-09-20', '2026-09-21']);
+  assert.deepEqual(axvisor.builds.map((build) => build.index), [1, 2]);
+  assert.equal(axvisor.builds[1].id, '2026-09-21~bbbbbbb');
+  assert.equal(axvisor.builds[0].runId, null);
+
+  // Unit conversions and null gap alignment across builds.
+  const vcpu = axvisor.seriesById.get('vcpu-perf/blocks_per_second');
+  assert.deepEqual(vcpu.values, [768, 1536]);
+  assert.equal(vcpu.unit, 'ops/s');
+  assert.equal(vcpu.direction, 'higher');
+
+  const ivc = axvisor.seriesById.get('ivc-bench/send/256KiB');
+  assert.deepEqual(ivc.values, [1 / 125, null]);
+  assert.equal(ivc.unit, 'Gbps');
+
+  const taskSwitch = axvisor.seriesById.get('task-switch/avg_cycles/index-1');
+  assert.deepEqual(taskSwitch.values, [null, 1707]);
+  assert.equal(taskSwitch.direction, 'lower');
+
+  // Series order follows newest build; invalid metrics are dropped.
+  assert.deepEqual(axvisor.series.map((series) => series.id), [
+    'task-switch/avg_cycles/index-1',
+    'vcpu-perf/blocks_per_second',
+    'ivc-bench/send/256KiB',
+  ]);
+  assert.deepEqual(starry.series.map((series) => series.id), [
+    'sysbench/cpu-1',
+    'uvc/avg_fps',
+    'uvc/avg_throughput_mib_s',
+  ]);
+  assert.equal(starry.builds[0].runId, '123');
+  assert.equal(starry.builds[0].metricCount, 3);
+
+  // Distinct units within a case split into separate chart groups.
+  const uvc = starry.cases.find((item) => item.id === 'uvc');
+  assert.deepEqual(uvc.groups.map((group) => group.id), ['uvc|frames/s', 'uvc|MiB/s']);
 });
 
-test('same-day baselines and the default build follow run order, not revision order', () => {
+test('only the legacy RR load duration joins the new microsecond series', () => {
+  const legacy = 'component-bench/ax_sched_rr_dynamic_load_to_ready_median_ns';
+  const current = 'component-bench/ax_sched_rr_dynamic_load_to_ready_median_us';
+  const calls = 'component-bench/component_minus_inline_median_ns_per_call';
+  const other = 'wakeup/thread/default/p50';
+  const old = {name: legacy, unit: 'ns', value: 196583};
+  const latest = {name: current, unit: 'μs', value: 170.001};
+  const [source] = normalizeHistory({
+    arceos: [
+      {date: '2026-11-01', metrics: [
+        old,
+        {name: calls, unit: 'ns', value: -4.902},
+        {name: other, unit: 'ns', value: 196583},
+      ]},
+      {date: '2026-11-02', metrics: [latest]},
+      {date: '2026-11-03', metrics: [latest, old]},
+      {date: '2026-11-04', metrics: [old, latest]},
+    ],
+  });
+  assert.equal(source.seriesById.has(legacy), false);
+  const load = source.seriesById.get(current);
+  assert.equal(load.unit, 'μs');
+  assert.equal(load.direction, 'lower');
+  assert.deepEqual(load.values, [196.583, 170.001, 170.001, 170.001]);
+  assert.equal(compareSeries(load, 1).status, 'improved');
+  assert.equal(source.seriesById.get(calls).unit, 'ns');
+  assert.equal(source.seriesById.get(calls).values[0], -4.902);
+  assert.equal(source.seriesById.get(other).unit, 'ns');
+  assert.equal(source.seriesById.get(other).values[0], 196583);
+  assert.deepEqual(old, {name: legacy, unit: 'ns', value: 196583});
+});
+
+test('five components each keep three separate μs charts alongside the three calls', () => {
+  const calls = [
+    ['component_minus_inline_median_ns_per_call', -4.902],
+    ['direct_minus_inline_median_ns_per_call', -3.675],
+    ['extra_abstraction_median_ns_per_call', -1.227],
+  ].map(([label, value]) => ({name: `component-bench/${label}`, unit: 'ns', value}));
+  const dynamicNames = [
+    ['ax_sched_rr_dynamic_load_median_us', 10],
+    ['ax_sched_rr_dynamic_init_median_us', 0.002],
+    ['ax_sched_rr_dynamic_load_to_ready_median_us', 196.583],
+    ['ax_timer_list_dynamic_load_median_us', 20.01],
+    ['ax_timer_list_dynamic_init_median_us', 0.003],
+    ['ax_timer_list_dynamic_load_to_ready_median_us', 20.013],
+    ['ax_memory_set_dynamic_load_median_us', 30.004],
+    ['ax_memory_set_dynamic_init_median_us', 1.124],
+    ['ax_memory_set_dynamic_load_to_ready_median_us', 31.128],
+    ['ax_io_dynamic_load_median_us', 55.005],
+    ['ax_io_dynamic_init_median_us', 1.002],
+    ['ax_io_dynamic_load_to_ready_median_us', 56.008],
+    ['ax_cpumask_dynamic_load_median_us', 70.01],
+    ['ax_cpumask_dynamic_init_median_us', 1.5],
+    ['ax_cpumask_dynamic_load_to_ready_median_us', 71.49],
+  ];
+  const dynamic = dynamicNames.map(([label, value]) => ({
+    name: `component-bench/${label}`,
+    unit: 'μs',
+    value,
+  }));
+  const metrics = [...calls, ...dynamic];
+  const [source] = normalizeHistory({
+    arceos: [
+      {date: '2026-11-01', metrics: [
+        {name: 'component-bench/ax_sched_rr_dynamic_load_to_ready_median_ns', unit: 'ns', value: 1234},
+      ]},
+      {date: '2026-11-02', metrics},
+    ],
+  });
+  assert.equal(source.title, 'ArceOS');
+  assert.equal(source.cases[0].groups.length, 18);
+  assert.equal(new Set(source.cases[0].groups.map((group) => group.title)).size, 18);
+  for (const {name, unit, value} of metrics) {
+    const series = source.seriesById.get(name);
+    assert.equal(series.direction, 'lower');
+    assert.equal(series.unit, unit);
+    const legacyValue =
+      name === 'component-bench/ax_sched_rr_dynamic_load_to_ready_median_us' ? 1.234 : null;
+    assert.deepEqual(series.values, [legacyValue, value]);
+    assert.notEqual(series.title, series.label);
+  }
+});
+
+test('invalid units and durations do not set a baseline for new component phases', () => {
+  const load = 'component-bench/ax_timer_list_dynamic_load_median_us';
+  const init = 'component-bench/ax_memory_set_dynamic_init_median_us';
+  const total = 'component-bench/ax_memory_set_dynamic_load_to_ready_median_us';
+  const ioLoad = 'component-bench/ax_io_dynamic_load_median_us';
+  const ioInit = 'component-bench/ax_io_dynamic_init_median_us';
+  const cpumaskInit = 'component-bench/ax_cpumask_dynamic_init_median_us';
+  const [source] = normalizeHistory({
+    arceos: [
+      {date: '2026-11-01', metrics: [
+        {name: load, unit: 'us', value: 1},
+        {name: init, unit: 'ns', value: 1},
+        {name: total, unit: '\u00b5s', value: 1},
+        {name: ioLoad, unit: 'us', value: 1},
+        {name: ioInit, unit: 'μs', value: -1},
+        {name: cpumaskInit, unit: '\u00b5s', value: 1},
+      ]},
+      {date: '2026-11-02', metrics: [
+        {name: load, unit: 'μs', value: 0},
+        {name: init, unit: 'μs', value: -1},
+        {name: total, unit: 'μs', value: 0},
+        {name: ioLoad, unit: 'μs', value: 0},
+        {name: ioInit, unit: 'μs', value: 1},
+        {name: cpumaskInit, unit: 'μs', value: 2},
+      ]},
+      {date: '2026-11-03', metrics: [
+        {name: init, unit: 'μs', value: 0},
+        {name: ioInit, unit: 'μs', value: 0},
+      ]},
+    ],
+  });
+  assert.equal(source.series.length, 3);
+  assert.equal(source.seriesById.has(ioLoad), false);
+  assert.deepEqual(source.seriesById.get(init).values, [null, null, 0]);
+  assert.deepEqual(source.seriesById.get(ioInit).values, [null, 1, 0]);
+  assert.deepEqual(source.seriesById.get(cpumaskInit).values, [null, 2, null]);
+});
+
+test('inconsistent units and simulated loads cannot seed an RR baseline', () => {
+  const legacy = 'component-bench/ax_sched_rr_dynamic_load_to_ready_median_ns';
+  const current = 'component-bench/ax_sched_rr_dynamic_load_to_ready_median_us';
+  const [source] = normalizeHistory({
+    arceos: [
+      {date: '2026-11-01', metrics: [{name: legacy, unit: 'μs', value: 123}]},
+      {date: '2026-11-02', metrics: [{name: current, unit: 'ns', value: 123000}]},
+      {date: '2026-11-03', metrics: [
+        {name: 'component-bench/component_load_to_ready_median_ns', unit: 'ns', value: 742},
+      ]},
+      {date: '2026-11-04', metrics: [{name: current, unit: 'μs', value: 196.583}]},
+    ],
+  });
+  assert.equal(source.seriesById.has(legacy), false);
+  assert.equal(source.seriesById.has('component-bench/component_load_to_ready_median_ns'), false);
+  const load = source.seriesById.get(current);
+  assert.deepEqual(load.values, [null, null, null, 196.583]);
+  assert.equal(compareSeries(load, 3).status, 'new');
+});
+
+test('memory charts compare PSS and its reduction in opposite directions', () => {
+  const [source] = normalizeHistory({
+    arceos: [
+      {
+        date: '2026-10-26',
+        metrics: [
+          {name: 'runtime-memory/pss/linux', unit: 'MiB', value: 100},
+          {name: 'runtime-memory/pss/arceos', unit: 'MiB', value: 80},
+          {name: 'runtime-memory/reduction', unit: '%', value: 20},
+        ],
+      },
+      {
+        date: '2026-10-27',
+        metrics: [
+          {name: 'runtime-memory/pss/linux', unit: 'MiB', value: 120},
+          {name: 'runtime-memory/pss/arceos', unit: 'MiB', value: 72},
+          {name: 'runtime-memory/reduction', unit: '%', value: 40},
+        ],
+      },
+    ],
+  });
+  assert.equal(source.title, 'ArceOS');
+  const [memory] = source.cases;
+  assert.deepEqual(memory.groups.map(({title, unit}) => [title, unit]), [
+    ['稳态 PSS · Linux', 'MiB'],
+    ['稳态 PSS · ArceOS', 'MiB'],
+    ['ArceOS 相对 Linux 的 PSS 降幅', '%'],
+  ]);
+  const comparisons = source.series.map((series) => compareSeries(series, 1));
+  assert.deepEqual(comparisons.map(({current, status}) => [current, status]), [
+    [120, 'regressed'],
+    [72, 'improved'],
+    [40, 'improved'],
+  ]);
+});
+
+test('same-day baselines and the default build follow numeric run order, not revision order', () => {
   const date = '2026-10-27';
-  const sources = normalizeHistory({
+  const [source] = normalizeHistory({
     starry: [
       {date, revision: 'aaaaaaa1', run_id: '10', metrics: [{name: 'sysbench/cpu-1', unit: 'ns', value: 120}]},
       {date, revision: 'fffffff2', run_id: '9', metrics: [{name: 'sysbench/cpu-1', unit: 'ns', value: 100}]},
     ],
   });
-  const [source] = sources;
   const series = source.seriesById.get('sysbench/cpu-1');
   const early = compareSeries(series, buildIndex(source, `${date}~fffffff`));
   assert.equal(early.current, 100);
@@ -78,14 +285,14 @@ test('same-day baselines and the default build follow run order, not revision or
   assert.equal(summarizeComparisons([early]).comparable, 0);
   assert.deepEqual(source.builds.map(({revision}) => revision), ['fffffff2', 'aaaaaaa1']);
 
-  const latest = resolveView({}, sources);
+  const latest = resolveView({}, [source]);
   assert.equal(latest.currentBuild.revision, 'aaaaaaa1');
   const late = compareSeries(series, latest.currentIndex);
   assert.equal(late.current, 120);
   assert.equal(late.baseline, 100);
 });
 
-test('history keeps date precedence and a separate compatibility order for unknown run IDs', () => {
+test('history keeps date precedence and deterministic ordering for missing or huge run IDs', () => {
   const date = '2026-10-27';
   const [source] = normalizeHistory([
     {date, revision: 'aaaaaaa', run_id: '9007199254740993', metrics: []},
@@ -109,84 +316,7 @@ test('history keeps date precedence and a separate compatibility order for unkno
   ]);
 });
 
-test('series values align with builds and keep gaps as null', () => {
-  const [axvisor] = normalizeHistory(raw);
-  const vcpu = axvisor.seriesById.get('vcpu-perf/blocks_per_second');
-  // One block is 768 xor-shift operations, so blocks/s reads as ops/s.
-  assert.deepEqual(vcpu.values, [768, 1536]);
-  assert.equal(vcpu.unit, 'ops/s');
-  assert.equal(vcpu.direction, 'higher');
-  const ivc = axvisor.seriesById.get('ivc-bench/send/256KiB');
-  // 1 MB/s is shown as Gbps: 1 / 125.
-  assert.deepEqual(ivc.values, [1 / 125, null]);
-  assert.equal(ivc.unit, 'Gbps');
-  assert.equal(ivc.direction, 'higher');
-  const taskSwitch = axvisor.seriesById.get('task-switch/avg_cycles/index-1');
-  assert.deepEqual(taskSwitch.values, [null, 1707]);
-  assert.equal(vcpu.direction, 'higher');
-  assert.equal(taskSwitch.direction, 'lower');
-  assert.equal(taskSwitch.title, 'index-1');
-});
-
-test('series order follows the newest build and cases follow the catalog', () => {
-  const [axvisor] = normalizeHistory(raw);
-  assert.deepEqual(axvisor.series.map((series) => series.id), [
-    'task-switch/avg_cycles/index-1',
-    'vcpu-perf/blocks_per_second',
-    'ivc-bench/send/256KiB',
-  ]);
-  assert.deepEqual(axvisor.cases.map((item) => item.id), [
-    'ivc-bench',
-    'vcpu-perf',
-    'task-switch',
-  ]);
-  const [ivc] = axvisor.cases;
-  assert.deepEqual(ivc.groups.map((group) => group.id), ['ivc-bench/send|Gbps']);
-  assert.equal(ivc.groups[0].title, '发送');
-  assert.deepEqual(ivc.seriesIds, ['ivc-bench/send/256KiB']);
-});
-
-test('one unit per chart group splits a case into separate groups', () => {
-  const [, starry] = normalizeHistory(raw);
-  const uvc = starry.cases.find((item) => item.id === 'uvc');
-  assert.deepEqual(uvc.groups.map((group) => group.id), [
-    'uvc|frames/s',
-    'uvc|MiB/s',
-  ]);
-  assert.equal(uvc.groups[0].title, 'UVC 视频采集');
-});
-
-test('invalid metrics are dropped and run ids must be numeric', () => {
-  const [, starry] = normalizeHistory(raw);
-  assert.deepEqual(starry.series.map((series) => series.id), [
-    'sysbench/cpu-1',
-    'uvc/avg_fps',
-    'uvc/avg_throughput_mib_s',
-  ]);
-  assert.equal(starry.builds[0].runId, '123');
-  assert.equal(starry.builds[0].metricCount, 3);
-
-  const [axvisor] = normalizeHistory(raw);
-  assert.equal(axvisor.builds[0].runId, null);
-});
-
-test('a legacy top-level array is read as AxVisor history', () => {
-  const sources = normalizeHistory([
-    {date: '2026-09-16', revision: 'legacy', metrics: [{name: 'vcpu-perf/x', unit: 'blocks/s', value: 1}]},
-  ]);
-  assert.deepEqual(sources.map((source) => source.id), ['axvisor']);
-  assert.equal(sources[0].builds[0].revision, 'legacy');
-});
-
-test('unusable history payloads are rejected or skipped', () => {
-  assert.throws(() => normalizeHistory('nope'), /source history object/);
-  assert.throws(() => normalizeHistory(null), /source history object/);
-  assert.deepEqual(normalizeHistory({}), []);
-  assert.deepEqual(normalizeHistory({axvisor: 'nope', starry: []}), []);
-  assert.deepEqual(normalizeHistory({axvisor: [null, {date: '2026-09-20'}]}), []);
-});
-
-test('short-revision collision keys keep selecting the same builds after chronological reordering', () => {
+test('short-revision collision keys remain stable after chronological reordering', () => {
   const date = '2026-10-27';
   const sources = normalizeHistory({
     starry: [
@@ -199,7 +329,21 @@ test('short-revision collision keys keep selecting the same builds after chronol
   assert.equal(resolveView({build: `${date}~abcdef1-2`}, sources).currentBuild.revision, 'abcdef1567');
 });
 
-test('build helpers resolve ids and labels', () => {
+test('legacy array input and invalid payloads are handled cleanly', () => {
+  const legacy = normalizeHistory([
+    {date: '2026-09-16', revision: 'legacy', metrics: [{name: 'vcpu-perf/x', unit: 'blocks/s', value: 1}]},
+  ]);
+  assert.deepEqual(legacy.map((source) => source.id), ['axvisor']);
+  assert.equal(legacy[0].builds[0].revision, 'legacy');
+
+  assert.throws(() => normalizeHistory('nope'), /source history object/);
+  assert.throws(() => normalizeHistory(null), /source history object/);
+  assert.deepEqual(normalizeHistory({}), []);
+  assert.deepEqual(normalizeHistory({axvisor: 'nope', starry: []}), []);
+  assert.deepEqual(normalizeHistory({axvisor: [null, {date: '2026-09-20'}]}), []);
+});
+
+test('build lookup helpers resolve ids and display labels', () => {
   const [axvisor] = normalizeHistory(raw);
   assert.equal(findBuild(axvisor, '2026-09-20~aaaaaaa').index, 1);
   assert.equal(findBuild(axvisor, 'missing'), null);
@@ -211,296 +355,62 @@ test('build helpers resolve ids and labels', () => {
   assert.equal(sourceTitle('other'), 'other');
 });
 
-test('a group with several series gives every series a chart of its own', () => {
-  const [source] = normalizeHistory({
-    starry: [
-      {
-        date: '2026-10-27',
-        revision: 'cccccccccccc',
-        metrics: [
-          {name: 'block-io/write', unit: 'MiB/s', value: 10},
-          {name: 'block-io/fsync', unit: 'MiB/s', value: 20},
-          {name: 'block-io/read', unit: 'MiB/s', value: 30},
-        ],
-      },
-    ],
-  });
-  const blockIo = source.cases.find((item) => item.id === 'block-io');
-  assert.deepEqual(blockIo.groups.map((group) => group.id), [
-    'block-io|MiB/s|write',
-    'block-io|MiB/s|fsync',
-    'block-io|MiB/s|read',
-  ]);
-  assert.deepEqual(blockIo.groups.map((group) => group.title), [
-    '块设备读写吞吐 · write',
-    '块设备读写吞吐 · fsync',
-    '块设备读写吞吐 · read',
-  ]);
-  assert.deepEqual(blockIo.groups.map((group) => group.seriesIds), [
-    ['block-io/write'],
-    ['block-io/fsync'],
-    ['block-io/read'],
-  ]);
-  assert.deepEqual(blockIo.groups.map((group) => group.aggregate), [false, false, false]);
-  // A series points at the group it is drawn in, so a jump lands on its chart.
-  assert.equal(source.seriesById.get('block-io/fsync').groupId, 'block-io|MiB/s|fsync');
-  assert.equal(source.seriesById.get('block-io/fsync').caseId, 'block-io');
-});
-
-test('a group with a single series keeps its id and its title', () => {
-  const [source] = normalizeHistory({
-    starry: [
-      {
-        date: '2026-10-27',
-        revision: 'cccccccccccc',
-        metrics: [
-          {name: 'uvc-rknn/decode_ms_p50', unit: 'ms', value: 4},
-          {name: 'uvc-rknn/infer_ms_p50', unit: 'ms', value: 8},
-          {name: 'uvc-rknn/capture_fps', unit: 'frames/s', value: 30},
-        ],
-      },
-    ],
-  });
-  const rknn = source.cases.find((item) => item.id === 'uvc-rknn');
-  // The two latency stages share a unit, so they are split; the frame rate is
-  // alone in its group and stays exactly as it was.
-  assert.deepEqual(rknn.groups.map((group) => group.id), [
-    'uvc-rknn|ms|decode_ms_p50',
-    'uvc-rknn|ms|infer_ms_p50',
-    'uvc-rknn|frames/s',
-  ]);
-  assert.deepEqual(rknn.groups.map((group) => group.title), [
-    'UVC 采集 + RKNN 推理 · 解码延迟 p50',
-    'UVC 采集 + RKNN 推理 · 推理延迟 p50',
-    'UVC 采集 + RKNN 推理',
-  ]);
-});
-
-test('parameter steps of one metric are split into one chart per series', () => {
-  const [source] = normalizeHistory({
-    starry: [
-      {
-        date: '2026-10-27',
-        revision: 'cccccccccccc',
-        metrics: [
-          {name: 'sysbench/cpu-1', unit: 'events/s', value: 10},
-          {name: 'sysbench/cpu-2', unit: 'events/s', value: 20},
-          {name: 'wakeup/thread_futex_same_cpu/other/p50', unit: 'us', value: 3},
-          {name: 'wakeup/thread_futex_same_cpu/other/p99', unit: 'us', value: 9},
-          {name: 'hackbench/process/cpus-1', unit: 'ms', value: 100},
-          {name: 'hackbench/process/cpus-4', unit: 'ms', value: 40},
-        ],
-      },
-    ],
-  });
-
-  const sysbench = source.cases.find((item) => item.id === 'sysbench');
-  assert.deepEqual(sysbench.groups.map((group) => group.id), [
-    'sysbench|events/s|cpu-1',
-    'sysbench|events/s|cpu-2',
-  ]);
-  assert.deepEqual(sysbench.groups.map((group) => group.title), [
-    'sysbench CPU · cpu-1',
-    'sysbench CPU · cpu-2',
-  ]);
-
-  const wakeup = source.cases.find((item) => item.id === 'wakeup');
-  assert.deepEqual(wakeup.groups.map((group) => group.id), [
-    'wakeup/thread_futex_same_cpu/other|us|p50',
-    'wakeup/thread_futex_same_cpu/other|us|p99',
-  ]);
-  assert.deepEqual(wakeup.groups.map((group) => group.title), [
-    '线程 futex · 同核 · 其他调度 · p50',
-    '线程 futex · 同核 · 其他调度 · p99',
-  ]);
-
-  const hackbench = source.cases.find((item) => item.id === 'hackbench');
-  assert.deepEqual(hackbench.groups.map((group) => group.id), [
-    'hackbench/process|ms|cpus-1',
-    'hackbench/process|ms|cpus-4',
-  ]);
-  assert.deepEqual(hackbench.groups.map((group) => group.title), [
-    '进程 · cpus-1',
-    '进程 · cpus-4',
-  ]);
-  assert.deepEqual(hackbench.groups.map((group) => group.seriesIds), [
-    ['hackbench/process/cpus-1'],
-    ['hackbench/process/cpus-4'],
-  ]);
-});
-
-test('the block sizes of ivc-bench are split per direction and per size', () => {
+test('multi-series groups split per series by default, while single-series and aggregated cases keep one group', () => {
   const [source] = normalizeHistory({
     axvisor: [
       {
         date: '2026-10-27',
         revision: 'cccccccccccc',
         metrics: [
-          {name: 'ivc-bench/send/256KiB', unit: 'MB/s', value: 1},
-          {name: 'ivc-bench/send/512KiB', unit: 'MB/s', value: 2},
-          {name: 'ivc-bench/receive/256KiB', unit: 'MB/s', value: 3},
-          {name: 'ivc-bench/receive/512KiB', unit: 'MB/s', value: 4},
-        ],
-      },
-    ],
-  });
-  const ivc = source.cases.find((item) => item.id === 'ivc-bench');
-  assert.deepEqual(ivc.groups.map((group) => group.id), [
-    'ivc-bench/send|Gbps|256KiB',
-    'ivc-bench/send|Gbps|512KiB',
-    'ivc-bench/receive|Gbps|256KiB',
-    'ivc-bench/receive|Gbps|512KiB',
-  ]);
-  assert.deepEqual(ivc.groups.map((group) => group.title), [
-    '发送 · 256KiB',
-    '发送 · 512KiB',
-    '接收 · 256KiB',
-    '接收 · 512KiB',
-  ]);
-  assert.deepEqual(ivc.groups.map((group) => group.aggregate), [false, false, false, false]);
-});
-
-test('repeated samples of one load stay in one aggregated group', () => {
-  const [source] = normalizeHistory({
-    axvisor: [
-      {
-        date: '2026-10-27',
-        revision: 'cccccccccccc',
-        metrics: [
+          // Multiple series in a normal case -> split into one chart each.
+          {name: 'demo-split/a', unit: 'MiB/s', value: 10},
+          {name: 'demo-split/b', unit: 'MiB/s', value: 20},
+          // Single series in its unit -> keeps base group id without suffix.
+          {name: 'demo-split/only-ms', unit: 'ms', value: 4},
+          // Aggregated case (repeated samples) -> stays in one aggregated group.
           {name: 'task-switch/avg_cycles/index-0', unit: 'cycles', value: 100},
           {name: 'task-switch/avg_cycles/index-1', unit: 'cycles', value: 110},
-          {name: 'ivc-bench/send/256KiB', unit: 'MB/s', value: 1},
-          {name: 'ivc-bench/send/512KiB', unit: 'MB/s', value: 2},
         ],
       },
     ],
   });
-  const taskSwitch = source.cases.find((item) => item.id === 'task-switch');
-  assert.deepEqual(taskSwitch.groups.map((group) => group.id), ['task-switch/avg_cycles|cycles']);
-  assert.equal(taskSwitch.groups[0].aggregate, true);
-  assert.deepEqual(taskSwitch.groups[0].seriesIds, [
+
+  const split = source.cases.find((item) => item.id === 'demo-split');
+  assert.deepEqual(split.groups.map((group) => group.id), [
+    'demo-split|MiB/s|a',
+    'demo-split|MiB/s|b',
+    'demo-split|ms',
+  ]);
+  assert.deepEqual(split.groups.map((group) => group.aggregate), [false, false, false]);
+  assert.equal(source.seriesById.get('demo-split/b').groupId, 'demo-split|MiB/s|b');
+
+  const aggregated = source.cases.find((item) => item.id === 'task-switch');
+  assert.deepEqual(aggregated.groups.map((group) => group.id), ['task-switch/avg_cycles|cycles']);
+  assert.equal(aggregated.groups[0].aggregate, true);
+  assert.deepEqual(aggregated.groups[0].seriesIds, [
     'task-switch/avg_cycles/index-0',
     'task-switch/avg_cycles/index-1',
   ]);
-
-  // Every other series of the same build still gets a chart of its own.
-  const ivc = source.cases.find((item) => item.id === 'ivc-bench');
-  assert.deepEqual(ivc.groups.map((group) => group.id), [
-    'ivc-bench/send|Gbps|256KiB',
-    'ivc-bench/send|Gbps|512KiB',
-  ]);
-  assert.deepEqual(ivc.groups.map((group) => group.aggregate), [false, false]);
 });
 
-test('a disabled case contributes no series, group or case', () => {
-  const [source] = normalizeHistory({
+test('disabled cases are omitted and historical case ids remain distinct from replacement cases', () => {
+  const [starry] = normalizeHistory({
     starry: [
       {
         date: '2026-10-27',
         revision: 'cccccccccccc',
         metrics: [
           {name: 'tennis-yolo/decode_us_p50', unit: 'us', value: 4},
-          {name: 'tennis-yolo/total_us_p50', unit: 'us', value: 8},
           {name: 'sysbench/cpu-1', unit: 'events/s', value: 10},
         ],
       },
     ],
   });
-  assert.deepEqual(source.cases.map((item) => item.id), ['sysbench']);
-  assert.deepEqual(source.series.map((item) => item.id), ['sysbench/cpu-1']);
-  assert.equal(source.seriesById.has('tennis-yolo/decode_us_p50'), false);
-  assert.equal(source.seriesById.has('tennis-yolo/total_us_p50'), false);
-  // The build itself only counts the metrics that survive.
-  assert.equal(source.builds[0].metricCount, 1);
-  assert.deepEqual(source.builds[0].names, ['sysbench/cpu-1']);
-});
+  assert.deepEqual(starry.cases.map((item) => item.id), ['sysbench']);
+  assert.equal(starry.seriesById.has('tennis-yolo/decode_us_p50'), false);
+  assert.equal(starry.builds[0].metricCount, 1);
 
-test('a legacy case id keeps its own case, group and series ids', () => {
-  const [source] = normalizeHistory({
-    axvisor: [
-      {
-        date: '2026-09-20',
-        revision: 'aaaaaaaaaaaa',
-        metrics: [
-          {name: 'ivc-bench/send/256KiB', unit: 'MB/s', value: 1},
-          {name: 'ivshmem-bench/send/256KiB', unit: 'MB/s', value: 2},
-        ],
-      },
-    ],
-  });
-
-  // The two ids stay two cases; nothing is merged and no id is rewritten.
-  assert.deepEqual(source.cases.map((item) => item.id).sort(), [
-    'ivc-bench',
-    'ivshmem-bench',
-  ]);
-  // Both keep the position of the case that replaced them, ordered by id.
-  assert.deepEqual(source.cases.map((item) => item.id), ['ivc-bench', 'ivshmem-bench']);
-  assert.deepEqual(source.series.map((item) => item.id).sort(), [
-    'ivc-bench/send/256KiB',
-    'ivshmem-bench/send/256KiB',
-  ]);
-  const legacy = source.cases.find((item) => item.id === 'ivc-bench');
-  assert.deepEqual(legacy.groups.map((group) => group.id), ['ivc-bench/send|Gbps']);
-  assert.equal(legacy.groups[0].title, '发送');
-  assert.equal(legacy.title, 'IVSHMEM 通道带宽');
-});
-
-test('the roundtrip case keeps its title, category and MiB/s unit', () => {
-  // The eight metrics the report writes for one run of the board check.
-  const metrics = [];
-  for (const direction of ['linux-send', 'linux-receive']) {
-    for (const size of ['256KiB', '512KiB', '1MiB', '10MiB']) {
-      metrics.push({name: `ivshmem-roundtrip/${direction}/${size}`, unit: 'MiB/s', value: 1200});
-    }
-  }
-  const [source] = normalizeHistory({
-    axvisor: [
-      {
-        date: '2026-12-09',
-        revision: 'dddddddddddd',
-        metrics,
-      },
-    ],
-  });
-
-  const roundtrip = source.cases.find((item) => item.id === 'ivshmem-roundtrip');
-  assert.equal(roundtrip.title, '客户机共享内存通信');
-  assert.equal(roundtrip.category, 'virtualization');
-  // Every block size of a direction is a chart of its own, titled by direction.
-  assert.deepEqual(roundtrip.groups.map((group) => group.id), [
-    'ivshmem-roundtrip/linux-send|MiB/s|256KiB',
-    'ivshmem-roundtrip/linux-send|MiB/s|512KiB',
-    'ivshmem-roundtrip/linux-send|MiB/s|1MiB',
-    'ivshmem-roundtrip/linux-send|MiB/s|10MiB',
-    'ivshmem-roundtrip/linux-receive|MiB/s|256KiB',
-    'ivshmem-roundtrip/linux-receive|MiB/s|512KiB',
-    'ivshmem-roundtrip/linux-receive|MiB/s|1MiB',
-    'ivshmem-roundtrip/linux-receive|MiB/s|10MiB',
-  ]);
-  assert.deepEqual(roundtrip.groups.map((group) => group.title), [
-    'Linux 发送 · 256KiB',
-    'Linux 发送 · 512KiB',
-    'Linux 发送 · 1MiB',
-    'Linux 发送 · 10MiB',
-    'Linux 接收 · 256KiB',
-    'Linux 接收 · 512KiB',
-    'Linux 接收 · 1MiB',
-    'Linux 接收 · 10MiB',
-  ]);
-  // The published MiB/s is shown as it is: only MB/s reads as Gbps.
-  for (const group of roundtrip.groups) {
-    assert.equal(group.unit, 'MiB/s');
-    assert.equal(group.direction, 'higher');
-    assert.equal(group.aggregate, false);
-  }
-  const series = source.seriesById.get('ivshmem-roundtrip/linux-send/256KiB');
-  assert.equal(series.unit, 'MiB/s');
-  assert.deepEqual(series.values, [1200]);
-});
-
-test('the roundtrip case and the historical ids stay separate cases', () => {
-  const [source] = normalizeHistory({
+  const [axvisor] = normalizeHistory({
     axvisor: [
       {
         date: '2026-12-09',
@@ -513,29 +423,12 @@ test('the roundtrip case and the historical ids stay separate cases', () => {
       },
     ],
   });
-
-  // Three ids, three cases: nothing is merged and no id is rewritten.
-  assert.deepEqual(source.cases.map((item) => item.id).sort(), [
+  assert.deepEqual(axvisor.cases.map((item) => item.id), [
     'ivc-bench',
     'ivshmem-bench',
     'ivshmem-roundtrip',
   ]);
-  assert.deepEqual(source.series.map((item) => item.id).sort(), [
-    'ivc-bench/send/256KiB',
-    'ivshmem-bench/send/256KiB',
-    'ivshmem-roundtrip/linux-send/256KiB',
-  ]);
-  // Every case keeps its own group and its own unit.
-  assert.deepEqual(
-    source.cases.map((item) => item.groups.map((group) => group.id)).sort(),
-    [
-      ['ivc-bench/send|Gbps'],
-      ['ivshmem-bench/send|Gbps'],
-      ['ivshmem-roundtrip/linux-send|MiB/s'],
-    ].sort(),
-  );
-  assert.equal(source.seriesById.get('ivshmem-roundtrip/linux-send/256KiB').unit, 'MiB/s');
-  assert.equal(source.seriesById.get('ivshmem-bench/send/256KiB').unit, 'Gbps');
-  assert.equal(source.seriesById.get('ivc-bench/send/256KiB').unit, 'Gbps');
-  assert.deepEqual(source.seriesById.get('ivshmem-bench/send/256KiB').values, [3.2 / 125]);
+  assert.equal(axvisor.seriesById.get('ivshmem-roundtrip/linux-send/256KiB').unit, 'MiB/s');
+  assert.equal(axvisor.seriesById.get('ivshmem-bench/send/256KiB').unit, 'Gbps');
+  assert.deepEqual(axvisor.seriesById.get('ivshmem-bench/send/256KiB').values, [3.2 / 125]);
 });

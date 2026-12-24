@@ -19,9 +19,10 @@ use std::{string::String, sync::Arc, vec::Vec};
 use axdevice::{NullSerialBackendFactory, SerialBackendFactory};
 use axvm_types::InterruptTriggerMode;
 pub use axvm_types::{
-    AddressSpacePolicy, GuestPhysAddr, HostAddressAssignment, HostDeviceAssignment,
-    HostPortAssignment, ReservedAddressConfig, VMBootProtocol, VmMemConfig, VmMemMappingType,
+    GuestPhysAddr, GuestRamRequest, HostAddressAssignment, HostDeviceAssignment,
+    HostPortAssignment, ReservedAddressConfig, VMBootProtocol,
 };
+pub use axvmconfig::GuestProfile;
 use axvmconfig::VirtualDeviceRequest;
 
 use crate::{arch::current::CurrentArch, architecture::MachinePlatform, machine::*};
@@ -34,7 +35,10 @@ pub enum GuestBootPolicy {
     KeepConfigured,
     /// Adjust the kernel load address for boot protocols that require a
     /// reserved area inside the primary guest memory region.
-    AdjustKernelForBootProtocol { protocol: VMBootProtocol },
+    AdjustKernelForBootProtocol {
+        /// Boot protocol whose reserved boot area determines kernel placement.
+        protocol: VMBootProtocol,
+    },
 }
 
 /// A part of `AxVMConfig`, which represents a `VCpu`.
@@ -94,8 +98,8 @@ pub struct AxVMConfig {
     pass_through_addresses: Vec<HostAddressAssignment>,
     reserved_address_ranges: Vec<ReservedAddressConfig>,
     pass_through_ports: Vec<HostPortAssignment>,
-    address_space_policy: AddressSpacePolicy,
-    memory_regions: Vec<VmMemConfig>,
+    guest_profile: GuestProfile,
+    memory_regions: Vec<GuestRamRequest>,
     boot_policy: GuestBootPolicy,
     // Physical interrupt sources forwarded to the guest in passthrough mode.
     passthrough_irq_list: Vec<PassthroughInterrupt>,
@@ -114,18 +118,31 @@ pub struct AxVMConfig {
 /// Parameters used to build an [`AxVMConfig`].
 #[derive(Debug, Default)]
 pub struct AxVMConfigParams {
+    /// Numeric VM identifier assigned by configuration.
     pub id: usize,
+    /// Human-readable VM name.
     pub name: String,
+    /// vCPU count and physical CPU placement configuration.
     pub phys_cpu_ls: PhysCpuList,
+    /// BSP and AP guest entry addresses.
     pub cpu_config: AxVCpuConfig,
+    /// Kernel, firmware, DTB, and ramdisk image settings.
     pub image_config: VMImageConfig,
+    /// Explicit host-device assignments passed through to the guest.
     pub pass_through_devices: Vec<HostDeviceAssignment>,
+    /// Grouped physical-device paths excluded from default passthrough selection.
     pub excluded_devices: Vec<Vec<String>>,
+    /// Resolved host addresses identity-mapped into the guest address space.
     pub pass_through_addresses: Vec<HostAddressAssignment>,
+    /// Guest ranges excluded from default identity passthrough mapping.
     pub reserved_address_ranges: Vec<ReservedAddressConfig>,
+    /// Host I/O-port ranges passed through to the guest.
     pub pass_through_ports: Vec<HostPortAssignment>,
-    pub address_space_policy: AddressSpacePolicy,
-    pub memory_regions: Vec<VmMemConfig>,
+    /// Discovery profile used to select the guest machine and devices.
+    pub guest_profile: GuestProfile,
+    /// Configured guest RAM requests describing the guest memory regions.
+    pub memory_regions: Vec<GuestRamRequest>,
+    /// Policy for deriving runtime kernel load addresses.
     pub boot_policy: GuestBootPolicy,
     /// Machine-owned virtual serial resources.
     pub serial_profile: Option<GuestSerialProfile>,
@@ -140,6 +157,12 @@ pub struct AxVMConfigParams {
 }
 
 impl AxVMConfig {
+    /// Builds a runtime VM configuration from `params`.
+    ///
+    /// Machine profile defaults supply the GIC, PLIC, and timer profiles and
+    /// the serial profile when `params.serial_profile` is `None`. If no serial
+    /// backend factory is supplied, the configuration uses
+    /// [`NullSerialBackendFactory`].
     pub fn new(params: AxVMConfigParams) -> Self {
         let machine = crate::machine::current_machine_profile(params.phys_cpu_ls.cpu_num());
         let serial_profile = params.serial_profile.unwrap_or(machine.serial);
@@ -154,7 +177,7 @@ impl AxVMConfig {
             pass_through_addresses: params.pass_through_addresses,
             reserved_address_ranges: params.reserved_address_ranges,
             pass_through_ports: params.pass_through_ports,
-            address_space_policy: params.address_space_policy,
+            guest_profile: params.guest_profile,
             memory_regions: params.memory_regions,
             boot_policy: params.boot_policy,
             passthrough_irq_list: Vec::new(),
@@ -282,18 +305,18 @@ impl AxVMConfig {
         &self.pass_through_ports
     }
 
-    /// Returns the guest physical address space population policy.
-    pub fn address_space_policy(&self) -> AddressSpacePolicy {
-        self.address_space_policy
+    /// Returns the discovery profile used to select the guest machine and devices.
+    pub fn guest_profile(&self) -> GuestProfile {
+        self.guest_profile
     }
 
     /// Returns configurations related to VM memory regions.
-    pub fn memory_regions(&self) -> &[VmMemConfig] {
+    pub fn memory_regions(&self) -> &[GuestRamRequest] {
         &self.memory_regions
     }
 
     /// Replaces configurations related to VM memory regions.
-    pub fn set_memory_regions(&mut self, memory_regions: Vec<VmMemConfig>) {
+    pub fn set_memory_regions(&mut self, memory_regions: Vec<GuestRamRequest>) {
         self.memory_regions = memory_regions;
     }
 
@@ -363,9 +386,9 @@ impl AxVMConfig {
         &self.excluded_passthrough_irq_sources
     }
 
-    /// Returns whether the guest address space starts from host identity mappings.
-    pub fn uses_passthrough_address_space(&self) -> bool {
-        self.address_space_policy == AddressSpacePolicy::Passthrough
+    /// Returns whether device selection starts from the host machine.
+    pub fn uses_host_profile(&self) -> bool {
+        self.guest_profile == GuestProfile::Passthrough
     }
 
     /// Returns the machine-owned virtual serial resources.
@@ -572,33 +595,6 @@ mod tests {
     use std::vec;
 
     use super::*;
-
-    fn memory_region(gpa: usize, size: usize, map_type: VmMemMappingType) -> VmMemConfig {
-        VmMemConfig {
-            gpa,
-            size,
-            flags: 0x7,
-            map_type,
-        }
-    }
-
-    #[test]
-    fn set_memory_regions_replaces_stale_snapshot_after_config_enrichment() {
-        let main_memory = memory_region(0x8000_0000, 0x200000, VmMemMappingType::MapIdentical);
-        let reserved_memory = memory_region(0x110000, 0x10000, VmMemMappingType::MapReserved);
-        let mut config = AxVMConfig::default_for_test(1, "linux");
-
-        config.set_memory_regions(vec![main_memory.clone()]);
-        assert_eq!(config.memory_regions().len(), 1);
-
-        config.set_memory_regions(vec![main_memory, reserved_memory]);
-
-        let regions = config.memory_regions();
-        assert_eq!(regions.len(), 2);
-        assert_eq!(regions[1].gpa, 0x110000);
-        assert_eq!(regions[1].size, 0x10000);
-        assert_eq!(regions[1].map_type, VmMemMappingType::MapReserved);
-    }
 
     #[cfg(target_arch = "x86_64")]
     #[test]

@@ -40,6 +40,7 @@ int main(void)
 #else
     TEST_START("set_mempolicy single-node acceptance");
 
+    /* These policies belong to the calling task and are released at exit. */
     unsigned long node0 = 1;
     CHECK_RET(call_set_mempolicy(MPOL_DEFAULT, NULL, 0), 0,
               "MPOL_DEFAULT without nodemask succeeds");

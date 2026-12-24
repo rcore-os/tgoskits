@@ -10,8 +10,11 @@ use tock_registers::{
     registers::{ReadOnly, ReadWrite},
 };
 
+/// Clock ID for the CV181x PWM functional clock gate.
 pub const PWM: usize = 51;
+/// Clock ID for the CV181x PWM source clock accepted by rate and enable operations.
 pub const PWM_SRC: usize = 143;
+/// Minimum MMIO aperture size in bytes required to map the CV181x clock registers.
 pub const MMIO_SIZE: usize = 0x1000;
 register_structs! {
     Registers {

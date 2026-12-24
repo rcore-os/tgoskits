@@ -49,10 +49,12 @@ impl DrainWake {
 
 impl RwSemaphoreBackend {
     /// Creates a sleeping reader/writer semaphore with ordinary task waits.
+    #[track_caller]
     pub const fn new() -> Self {
         Self::with_wait_state(false)
     }
 
+    #[track_caller]
     pub(super) const fn with_wait_state(rt_lock: bool) -> Self {
         Self {
             gate: Mutex::const_new(
