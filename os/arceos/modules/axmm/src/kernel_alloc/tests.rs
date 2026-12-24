@@ -1,69 +1,77 @@
 use core::cell::{Cell, RefCell};
-use std::{
-    sync::{Mutex, MutexGuard},
-    thread_local,
-};
+use std::sync::{Mutex, MutexGuard};
 
 use super::*;
 use crate::backend::{KernelVirtualAllocationState, alloc::test_frames};
 
 static TEST_GUARD: Mutex<()> = Mutex::new(());
-static AFTER_MARK_HOOK: Mutex<Option<fn()>> = Mutex::new(None);
-static INJECTED_PREPARE_ERROR: Mutex<Option<&'static str>> = Mutex::new(None);
-static INJECTED_FLUSH_TLB_ERROR: Mutex<Option<TlbShootdownError>> = Mutex::new(None);
-static INJECTED_RETIRE_ERROR: Mutex<Option<&'static str>> = Mutex::new(None);
 
-thread_local! {
-    static OBSERVED_CONCURRENT_RETRY: Cell<Option<KernelVirtualQuarantineRetry>> =
-        const { Cell::new(None) };
+struct HostRetireOps {
+    prepare_error: Option<MmError>,
+    flush_tlb_error: Option<TlbShootdownError>,
+    retire_error: Option<MmError>,
 }
 
-pub(super) fn after_mark_retiring_hook() {
-    let hook = *AFTER_MARK_HOOK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    if let Some(hook) = hook {
-        hook();
+impl HostRetireOps {
+    const fn ok() -> Self {
+        Self {
+            prepare_error: None,
+            flush_tlb_error: None,
+            retire_error: None,
+        }
     }
 }
 
-pub(super) fn take_injected_prepare_error() -> Option<MmError> {
-    INJECTED_PREPARE_ERROR
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .take()
-        .map(MmError::BadState)
+impl KernelVirtualRetireOps for HostRetireOps {
+    fn prepare_release(
+        &self,
+        id: KernelVirtualAllocationId,
+        start: VirtAddr,
+        size: usize,
+    ) -> MmResult<VirtAddrRange> {
+        if let Some(error) = self.prepare_error {
+            return Err(error);
+        }
+        kernel_aspace()
+            .lock()
+            .prepare_kernel_virtual_release(id, start, size)
+    }
+
+    fn flush_tlb(&self, _start: VirtAddr, _size: usize) -> Result<(), TlbShootdownError> {
+        if let Some(error) = self.flush_tlb_error {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn retire_allocation(
+        &self,
+        id: KernelVirtualAllocationId,
+        start: VirtAddr,
+        size: usize,
+    ) -> MmResult<MemoryArea<Backend>> {
+        if let Some(error) = self.retire_error {
+            return Err(error);
+        }
+        kernel_aspace()
+            .lock()
+            .retire_kernel_virtual_allocation(id, start, size)
+    }
 }
 
-pub(super) fn take_injected_flush_tlb_error() -> Option<TlbShootdownError> {
-    INJECTED_FLUSH_TLB_ERROR
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .take()
+struct PreemptingHostRetireOps<'a> {
+    observed_retry: &'a Cell<Option<KernelVirtualQuarantineRetry>>,
 }
 
-pub(super) fn take_injected_retire_error() -> Option<MmError> {
-    INJECTED_RETIRE_ERROR
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .take()
-        .map(MmError::BadState)
-}
+impl KernelVirtualRetireOps for PreemptingHostRetireOps<'_> {
+    fn after_mark_retiring(&self) {
+        let report = retry_kernel_virtual_quarantines_with_ops(16, &HostRetireOps::ok());
+        self.observed_retry.set(Some(report));
+    }
 
-fn clear_hooks() {
-    *AFTER_MARK_HOOK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner()) = None;
-    *INJECTED_PREPARE_ERROR
-        .lock()
-        .unwrap_or_else(|error| error.into_inner()) = None;
-    *INJECTED_FLUSH_TLB_ERROR
-        .lock()
-        .unwrap_or_else(|error| error.into_inner()) = None;
-    *INJECTED_RETIRE_ERROR
-        .lock()
-        .unwrap_or_else(|error| error.into_inner()) = None;
-    OBSERVED_CONCURRENT_RETRY.set(None);
+    fn flush_tlb(&self, _start: VirtAddr, _size: usize) -> Result<(), TlbShootdownError> {
+        Ok(())
+    }
 }
 
 struct KernelAspaceFixture {
@@ -74,8 +82,7 @@ struct KernelAspaceFixture {
 impl KernelAspaceFixture {
     fn setup() -> Self {
         let guard = TEST_GUARD.lock().unwrap_or_else(|error| error.into_inner());
-        clear_hooks();
-        let _ = retry_kernel_virtual_quarantines(usize::MAX);
+        let _ = retry_kernel_virtual_quarantines_with_ops(usize::MAX, &HostRetireOps::ok());
         let baseline_task_stack_bytes = test_frames::live_task_stack_bytes();
         Self {
             _guard: guard,
@@ -92,7 +99,7 @@ impl KernelAspaceFixture {
         .unwrap()
         .with_leading_guard_pages(1)
         .unwrap();
-        let allocation = KernelVirtualAllocation::allocate(layout)
+        let allocation = KernelVirtualAllocation::allocate_with(layout, |_, _, _| Ok(()))
             .expect("real kernel virtual allocation must succeed on host fixture");
         assert!(allocation.active);
         assert_eq!(
@@ -164,8 +171,7 @@ impl KernelAspaceFixture {
 
 impl Drop for KernelAspaceFixture {
     fn drop(&mut self) {
-        clear_hooks();
-        let _ = retry_kernel_virtual_quarantines(usize::MAX);
+        let _ = retry_kernel_virtual_quarantines_with_ops(usize::MAX, &HostRetireOps::ok());
     }
 }
 
@@ -298,14 +304,13 @@ fn release_does_not_lose_allocation_to_concurrent_quarantine_reclaimer() {
     let id = allocation.id;
     let reservation = allocation.reservation;
 
-    OBSERVED_CONCURRENT_RETRY.set(None);
-    *AFTER_MARK_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(|| {
-        let report = retry_kernel_virtual_quarantines(16);
-        OBSERVED_CONCURRENT_RETRY.set(Some(report));
-    });
+    let observed_retry = Cell::new(None);
+    let ops = PreemptingHostRetireOps {
+        observed_retry: &observed_retry,
+    };
 
-    assert_eq!(allocation.release(), Ok(()));
-    let concurrent_report = OBSERVED_CONCURRENT_RETRY
+    assert_eq!(allocation.release_with(&ops), Ok(()));
+    let concurrent_report = observed_retry
         .take()
         .expect("post-mark hook must run during release");
     assert_eq!(
@@ -345,7 +350,7 @@ fn busy_release_drops_into_retiring_and_background_reclaimer_retires_it() {
 
     drop(held_lease);
 
-    let report = retry_kernel_virtual_quarantines(16);
+    let report = retry_kernel_virtual_quarantines_with_ops(16, &HostRetireOps::ok());
     assert_eq!(report.attempted(), 1);
     assert_eq!(report.reclaimed(), 1);
     assert_eq!(report.failed(), 0);
@@ -367,12 +372,13 @@ fn post_mark_errors_preserve_quarantine_state_until_retry_releases() {
         let id = allocation.id;
         let reservation = allocation.reservation;
         observed_frames.replace(test_frames::live_task_stack_bytes());
-        *INJECTED_PREPARE_ERROR
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some("injected prepare error");
+        let ops = HostRetireOps {
+            prepare_error: Some(MmError::BadState("injected prepare error")),
+            ..HostRetireOps::ok()
+        };
 
         assert_eq!(
-            allocation.release(),
+            allocation.release_with(&ops),
             Err(KernelVirtualReleaseError::Mapping(MmError::BadState(
                 "injected prepare error"
             )))
@@ -388,7 +394,7 @@ fn post_mark_errors_preserve_quarantine_state_until_retry_releases() {
             *observed_frames.borrow()
         );
 
-        let report = retry_kernel_virtual_quarantines(16);
+        let report = retry_kernel_virtual_quarantines_with_ops(16, &HostRetireOps::ok());
         assert_eq!(report.attempted(), 1);
         assert_eq!(report.reclaimed(), 1);
         assert_eq!(report.first_error(), None);
@@ -404,12 +410,13 @@ fn post_mark_errors_preserve_quarantine_state_until_retry_releases() {
         let id = allocation.id;
         let reservation = allocation.reservation;
         observed_frames.replace(test_frames::live_task_stack_bytes());
-        *INJECTED_FLUSH_TLB_ERROR
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(TlbShootdownError::Timeout);
+        let ops = HostRetireOps {
+            flush_tlb_error: Some(TlbShootdownError::Timeout),
+            ..HostRetireOps::ok()
+        };
 
         assert_eq!(
-            allocation.release(),
+            allocation.release_with(&ops),
             Err(KernelVirtualReleaseError::Tlb(TlbShootdownError::Timeout))
         );
         fixture.assert_state(
@@ -423,7 +430,7 @@ fn post_mark_errors_preserve_quarantine_state_until_retry_releases() {
             *observed_frames.borrow()
         );
 
-        let report = retry_kernel_virtual_quarantines(16);
+        let report = retry_kernel_virtual_quarantines_with_ops(16, &HostRetireOps::ok());
         assert_eq!(report.attempted(), 1);
         assert_eq!(report.reclaimed(), 1);
         assert_eq!(report.first_error(), None);
@@ -439,12 +446,13 @@ fn post_mark_errors_preserve_quarantine_state_until_retry_releases() {
         let id = allocation.id;
         let reservation = allocation.reservation;
         observed_frames.replace(test_frames::live_task_stack_bytes());
-        *INJECTED_RETIRE_ERROR
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some("injected retire error");
+        let ops = HostRetireOps {
+            retire_error: Some(MmError::BadState("injected retire error")),
+            ..HostRetireOps::ok()
+        };
 
         assert_eq!(
-            allocation.release(),
+            allocation.release_with(&ops),
             Err(KernelVirtualReleaseError::Mapping(MmError::BadState(
                 "injected retire error"
             )))
@@ -460,7 +468,7 @@ fn post_mark_errors_preserve_quarantine_state_until_retry_releases() {
             *observed_frames.borrow()
         );
 
-        let report = retry_kernel_virtual_quarantines(16);
+        let report = retry_kernel_virtual_quarantines_with_ops(16, &HostRetireOps::ok());
         assert_eq!(report.attempted(), 1);
         assert_eq!(report.reclaimed(), 1);
         assert_eq!(report.first_error(), None);

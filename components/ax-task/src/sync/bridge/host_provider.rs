@@ -7,6 +7,12 @@
 //! Spin and read-write lock algorithms delegate directly to
 //! `ax_task::runtime::sync`; only execution-context callbacks use minimal
 //! no-op host stand-ins.
+//!
+//! `ax-crate-interface::impl_interface` exports global interface symbols, so a
+//! binary must link at most one `ax-sync` provider. Do not build a target that
+//! enables `ax-task/host-sync-provider` in the same binary as `ax-runtime` (for
+//! example a workspace-wide `cargo test --workspace` run); run host tests per
+//! package via `cargo xtask test` or `cargo test -p <package>`.
 
 use core::{
     panic::Location,

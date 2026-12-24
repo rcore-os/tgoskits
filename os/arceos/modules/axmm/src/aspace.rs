@@ -265,8 +265,18 @@ fn linear_physical_interval(area: &MemoryArea<Backend>) -> Option<(i128, i128)> 
 #[cfg(not(test))]
 type PageTableSlot = PageTable;
 
+#[cfg(not(test))]
+const fn new_page_table_slot(pt: PageTable) -> PageTableSlot {
+    pt
+}
+
 #[cfg(test)]
 struct PageTableSlot(Option<PageTable>);
+
+#[cfg(test)]
+fn new_page_table_slot(pt: PageTable) -> PageTableSlot {
+    PageTableSlot(Some(pt))
+}
 
 #[cfg(test)]
 impl PageTableSlot {
@@ -575,18 +585,21 @@ impl AddrSpace {
 
     /// Creates a new empty address space.
     pub(crate) fn new_empty(base: VirtAddr, size: usize) -> MmResult<Self> {
-        Ok(Self {
-            va_range: VirtAddrRange::from_start_size(base, size),
+        let pt = PageTable::new(PagingAllocator).map_err(|_| MmError::NoMemory)?;
+        Ok(Self::from_parts(
+            VirtAddrRange::from_start_size(base, size),
+            new_page_table_slot(pt),
+        ))
+    }
+
+    fn from_parts(va_range: VirtAddrRange, pt: PageTableSlot) -> Self {
+        Self {
+            va_range,
             areas: MemorySet::new(),
-            #[cfg(not(test))]
-            pt: PageTable::new(PagingAllocator).map_err(|_| MmError::NoMemory)?,
-            #[cfg(test)]
-            pt: PageTableSlot(Some(
-                PageTable::new(PagingAllocator).map_err(|_| MmError::NoMemory)?,
-            )),
+            pt,
             tlb_quarantine: TlbQuarantine::new(),
             direct_map_records: DirectMapTable::default(),
-        })
+        }
     }
 
     #[cfg(test)]
@@ -598,11 +611,6 @@ impl AddrSpace {
             tlb_quarantine: TlbQuarantine::new(),
             direct_map_records: DirectMapTable::default(),
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn page_table_is_empty_for_test(&self) -> bool {
-        self.pt.is_empty_for_test()
     }
 
     /// Rejects a mapping or permission change that would touch a registered
@@ -1097,17 +1105,7 @@ impl AddrSpace {
         // as Linux vunmap_pte_range does. This also accepts the holes left by
         // a failed allocation. The metadata still owns every data frame until
         // the later shootdown acknowledges the entire usable range.
-        #[cfg(test)]
-        let detach_leaves = !self.pt.is_empty_for_test();
-        #[cfg(not(test))]
-        let detach_leaves = true;
-        if detach_leaves
-            && !Backend::KernelVirtualAllocation(allocation).unmap_kernel_virtual_allocation(
-                start,
-                size,
-                &mut self.pt,
-            )
-        {
+        if !self.detach_kernel_virtual_leaves(allocation, start, size) {
             return Err(MmError::BadState("failed to detach kernel virtual leaves"));
         }
         Ok(VirtAddrRange::from_start_size(mapped_start, mapped_size))
@@ -1125,7 +1123,62 @@ impl AddrSpace {
                 "kernel virtual allocation was not quarantined",
             ));
         }
+        #[cfg(not(test))]
+        {
+            self.unmap_kernel_virtual_area(start, size)
+        }
         #[cfg(test)]
+        {
+            self.unmap_kernel_virtual_area(start, size, allocation)
+        }
+    }
+
+    #[cfg(not(test))]
+    fn detach_kernel_virtual_leaves(
+        &mut self,
+        allocation: KernelVirtualAllocationBackend,
+        start: VirtAddr,
+        size: usize,
+    ) -> bool {
+        Backend::KernelVirtualAllocation(allocation).unmap_kernel_virtual_allocation(
+            start,
+            size,
+            &mut self.pt,
+        )
+    }
+
+    #[cfg(test)]
+    fn detach_kernel_virtual_leaves(
+        &mut self,
+        _allocation: KernelVirtualAllocationBackend,
+        _start: VirtAddr,
+        _size: usize,
+    ) -> bool {
+        if self.pt.is_empty_for_test() {
+            return true;
+        }
+        unreachable!("test address space has no hardware page table to detach")
+    }
+
+    #[cfg(not(test))]
+    fn unmap_kernel_virtual_area(
+        &mut self,
+        start: VirtAddr,
+        size: usize,
+    ) -> MmResult<MemoryArea<Backend>> {
+        let mut gather = TlbGather::new();
+        self.areas
+            .unmap_exact(start, size, &mut gather, &mut self.pt)
+            .map_err(Into::into)
+    }
+
+    #[cfg(test)]
+    fn unmap_kernel_virtual_area(
+        &mut self,
+        start: VirtAddr,
+        size: usize,
+        allocation: KernelVirtualAllocationBackend,
+    ) -> MmResult<MemoryArea<Backend>> {
         if self.pt.is_empty_for_test() {
             // Remove the exact area from `MemorySet` and return a clone holding the
             // final `Arc<KernelVirtualFrameSet>` reference so the caller releases
@@ -1358,22 +1411,16 @@ impl AddrSpace {
     }
 }
 
-impl fmt::Debug for AddrSpace {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let mut s = f.debug_struct("AddrSpace");
-        s.field("va_range", &self.va_range);
+impl AddrSpace {
+    fn page_table_root_if_present(&self) -> Option<PhysAddr> {
         #[cfg(test)]
-        if !self.pt.is_empty_for_test() {
-            s.field("page_table_root", &self.pt.root_paddr());
+        if self.pt.is_empty_for_test() {
+            return None;
         }
-        #[cfg(not(test))]
-        s.field("page_table_root", &self.pt.root_paddr());
-        s.field("areas", &self.areas).finish()
+        Some(self.pt.root_paddr())
     }
-}
 
-impl Drop for AddrSpace {
-    fn drop(&mut self) {
+    fn clear_without_page_table(&mut self) -> bool {
         #[cfg(test)]
         if self.pt.is_empty_for_test() {
             let ranges: Vec<_> = self
@@ -1384,6 +1431,26 @@ impl Drop for AddrSpace {
             for (start, size) in ranges {
                 let _ = self.areas.unmap_metadata(start, size);
             }
+            return true;
+        }
+        false
+    }
+}
+
+impl fmt::Debug for AddrSpace {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let mut s = f.debug_struct("AddrSpace");
+        s.field("va_range", &self.va_range);
+        if let Some(root) = self.page_table_root_if_present() {
+            s.field("page_table_root", &root);
+        }
+        s.field("areas", &self.areas).finish()
+    }
+}
+
+impl Drop for AddrSpace {
+    fn drop(&mut self) {
+        if self.clear_without_page_table() {
             return;
         }
         if let Err(error) = self.clear() {

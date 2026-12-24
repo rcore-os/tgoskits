@@ -8,10 +8,11 @@ use ax_hal::{
     paging::{MappingFlags, PagingError},
 };
 use ax_memory_addr::{PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
+use ax_memory_set::MemoryArea;
 
 use crate::{
     MmError, MmResult,
-    backend::{KernelVirtualAllocationBackend, KernelVirtualAllocationId},
+    backend::{Backend, KernelVirtualAllocationBackend, KernelVirtualAllocationId},
     kernel_aspace,
 };
 
@@ -145,6 +146,13 @@ pub struct KernelVirtualAllocation {
 impl KernelVirtualAllocation {
     /// Allocates and publishes a new kernel virtual range.
     pub fn allocate(layout: KernelVirtualAllocationLayout) -> MmResult<Self> {
+        Self::allocate_with(layout, install_kernel_virtual_pages)
+    }
+
+    fn allocate_with(
+        layout: KernelVirtualAllocationLayout,
+        install_pages: impl FnOnce(&KernelVirtualAllocationBackend, VirtAddr, MappingFlags) -> MmResult,
+    ) -> MmResult<Self> {
         let total_size = layout.total_size()?;
         let guard_size =
             layout
@@ -186,16 +194,7 @@ impl KernelVirtualAllocation {
         // From this point every error queues the reserved owner for retirement,
         // including a partially installed prefix. No mapped frame can escape
         // through the local builder's Drop.
-        #[cfg(test)]
-        if kernel_aspace().lock().page_table_is_empty_for_test() {
-            return Ok(token);
-        }
-        for index in 0..allocation.frame_count() {
-            let frame = allocation.expected_frame(index).ok_or(MmError::BadState(
-                "kernel virtual allocation lost a reserved frame",
-            ))?;
-            install_kernel_virtual_page(usable_start + index * PAGE_SIZE_4K, frame, layout.flags)?;
-        }
+        install_pages(&allocation, usable_start, layout.flags)?;
         Ok(token)
     }
 
@@ -233,6 +232,13 @@ impl KernelVirtualAllocation {
     }
 
     fn release_inner(&mut self) -> Result<(), KernelVirtualReleaseError> {
+        self.release_inner_with(&HardwareKernelVirtualRetireOps)
+    }
+
+    fn release_inner_with<O: KernelVirtualRetireOps>(
+        &mut self,
+        ops: &O,
+    ) -> Result<(), KernelVirtualReleaseError> {
         if !self.active {
             return Ok(());
         }
@@ -253,15 +259,39 @@ impl KernelVirtualAllocation {
             // disappear after any later error without exposing or freeing it.
             self.active = false;
         }
-        #[cfg(test)]
-        tests::after_mark_retiring_hook();
-        retry_kernel_virtual_quarantine((self.id, self.reservation.start, self.reservation.size()))
+        ops.after_mark_retiring();
+        retry_kernel_virtual_quarantine_with(
+            (self.id, self.reservation.start, self.reservation.size()),
+            ops,
+        )
     }
 
     /// Explicitly releases the mapping and reports any quarantine condition.
     pub fn release(mut self) -> Result<(), KernelVirtualReleaseError> {
         self.release_inner()
     }
+
+    #[cfg(test)]
+    fn release_with<O: KernelVirtualRetireOps>(
+        mut self,
+        ops: &O,
+    ) -> Result<(), KernelVirtualReleaseError> {
+        self.release_inner_with(ops)
+    }
+}
+
+fn install_kernel_virtual_pages(
+    allocation: &KernelVirtualAllocationBackend,
+    usable_start: VirtAddr,
+    flags: MappingFlags,
+) -> MmResult {
+    for index in 0..allocation.frame_count() {
+        let frame = allocation.expected_frame(index).ok_or(MmError::BadState(
+            "kernel virtual allocation lost a reserved frame",
+        ))?;
+        install_kernel_virtual_page(usable_start + index * PAGE_SIZE_4K, frame, flags)?;
+    }
+    Ok(())
 }
 
 fn install_kernel_virtual_page(
@@ -398,38 +428,47 @@ fn retry_kernel_virtual_quarantines_with(
     report
 }
 
-fn retry_kernel_virtual_quarantine(
-    (id, start, size): KernelVirtualRetireCandidate,
-) -> Result<(), KernelVirtualReleaseError> {
-    let mapped = {
-        #[cfg(test)]
-        if let Some(error) = tests::take_injected_prepare_error() {
-            return Err(KernelVirtualReleaseError::Mapping(error));
-        }
+trait KernelVirtualRetireOps {
+    fn after_mark_retiring(&self) {}
+
+    fn prepare_release(
+        &self,
+        id: KernelVirtualAllocationId,
+        start: VirtAddr,
+        size: usize,
+    ) -> MmResult<VirtAddrRange> {
         kernel_aspace()
             .lock()
-            .prepare_kernel_virtual_release(id, start, size)?
-    };
-    {
-        #[cfg(test)]
-        {
-            if let Some(error) = tests::take_injected_flush_tlb_error() {
-                return Err(KernelVirtualReleaseError::Tlb(error));
-            }
-            let _ = (mapped.start, mapped.size());
-        }
-        #[cfg(not(test))]
-        ax_hal::cache::flush_tlb_range_all_cpus(mapped.start, mapped.size())?;
+            .prepare_kernel_virtual_release(id, start, size)
     }
-    let retired = {
-        #[cfg(test)]
-        if let Some(error) = tests::take_injected_retire_error() {
-            return Err(KernelVirtualReleaseError::Mapping(error));
-        }
+
+    fn flush_tlb(&self, start: VirtAddr, size: usize) -> Result<(), TlbShootdownError> {
+        ax_hal::cache::flush_tlb_range_all_cpus(start, size)
+    }
+
+    fn retire_allocation(
+        &self,
+        id: KernelVirtualAllocationId,
+        start: VirtAddr,
+        size: usize,
+    ) -> MmResult<MemoryArea<Backend>> {
         kernel_aspace()
             .lock()
-            .retire_kernel_virtual_allocation(id, start, size)?
-    };
+            .retire_kernel_virtual_allocation(id, start, size)
+    }
+}
+
+struct HardwareKernelVirtualRetireOps;
+
+impl KernelVirtualRetireOps for HardwareKernelVirtualRetireOps {}
+
+fn retry_kernel_virtual_quarantine_with<O: KernelVirtualRetireOps>(
+    (id, start, size): KernelVirtualRetireCandidate,
+    ops: &O,
+) -> Result<(), KernelVirtualReleaseError> {
+    let mapped = ops.prepare_release(id, start, size)?;
+    ops.flush_tlb(mapped.start, mapped.size())?;
+    let retired = ops.retire_allocation(id, start, size)?;
     drop(retired);
     Ok(())
 }
@@ -440,6 +479,13 @@ fn retry_kernel_virtual_quarantine(
 /// range therefore cannot starve later independent ranges; failures remain
 /// published in their current state for the next pass.
 pub fn retry_kernel_virtual_quarantines(limit: usize) -> KernelVirtualQuarantineRetry {
+    retry_kernel_virtual_quarantines_with_ops(limit, &HardwareKernelVirtualRetireOps)
+}
+
+fn retry_kernel_virtual_quarantines_with_ops<O: KernelVirtualRetireOps>(
+    limit: usize,
+    ops: &O,
+) -> KernelVirtualQuarantineRetry {
     let Some(_retire_lease) = KernelVirtualRetireLease::try_acquire() else {
         return KernelVirtualQuarantineRetry {
             attempted: 0,
@@ -454,7 +500,7 @@ pub fn retry_kernel_virtual_quarantines(limit: usize) -> KernelVirtualQuarantine
                 .lock()
                 .next_kernel_virtual_retire_after(cursor)
         },
-        retry_kernel_virtual_quarantine,
+        |candidate| retry_kernel_virtual_quarantine_with(candidate, ops),
     )
 }
 
