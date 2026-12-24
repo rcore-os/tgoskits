@@ -53,6 +53,21 @@ pub open spec fn restore_events_cover<B: MappingBackend>(
                 && events[i].4
 }
 
+pub open spec fn restore_events_covered<B: MappingBackend>(
+    old_areas: Map<B::Addr, MemoryArea<B>>,
+    events: Seq<(int, B::Addr, int, int, bool)>,
+    start_v: int,
+    end_v: int,
+) -> bool {
+    forall|k: B::Addr|
+        #[trigger] old_areas.dom().contains(k)
+            && area_overlaps_range(&old_areas[k], start_v, end_v)
+        ==> exists|i: int|
+            0 <= i < events.len()
+                && events[i].1 == k
+                && events[i].4
+}
+
 pub open spec fn restore_remaining_safe<B: MappingBackend>(
     old_areas: Map<B::Addr, MemoryArea<B>>,
     remaining: Seq<(&B::Addr, &MemoryArea<B>)>,
@@ -74,6 +89,50 @@ pub open spec fn restore_remaining_increasing<B: MappingBackend>(
                 < addr_to_usize(*remaining[j].0)
 }
 
+pub open spec fn restore_event_ranges_ok<B: MappingBackend>(
+    old_areas: Map<B::Addr, MemoryArea<B>>,
+    events: Seq<(int, B::Addr, int, int, bool)>,
+    start_v: int,
+    end_v: int,
+) -> bool {
+    forall|i: int| #![trigger events[i].1] 0 <= i && i < events.len() ==> {
+        let key = events[i].1;
+        let clipped_start = vstd::math::max(
+            area_start_value(&old_areas[key]),
+            start_v,
+        );
+        let clipped_end = vstd::math::min(
+            area_end_value(&old_areas[key]),
+            end_v,
+        );
+        &&& old_areas.dom().contains(key)
+        &&& area_overlaps_range(&old_areas[key], start_v, end_v)
+        &&& events[i].2 == clipped_start
+        &&& events[i].2 + events[i].3 == clipped_end
+        &&& events[i].2 < clipped_end
+    }
+}
+
+pub open spec fn restore_event_order_ok<B: MappingBackend>(
+    events: Seq<(int, B::Addr, int, int, bool)>,
+) -> bool {
+    forall|i: int, j: int|
+        0 <= i && i < j && j < events.len()
+            ==> addr_to_usize(events[i].1)
+                < addr_to_usize(events[j].1)
+}
+
+pub open spec fn restore_events_before_remaining<B: MappingBackend>(
+    events: Seq<(int, B::Addr, int, int, bool)>,
+    remaining: Seq<(&B::Addr, &MemoryArea<B>)>,
+) -> bool {
+    forall|i: int, j: int|
+        0 <= i && i < events.len()
+            && 0 <= j && j < remaining.len()
+            ==> addr_to_usize(events[i].1)
+                < addr_to_usize(*remaining[j].0)
+}
+
 pub proof fn lemma_restore_remaining_drop<B: MappingBackend>(
     remaining: Seq<(&B::Addr, &MemoryArea<B>)>,
 )
@@ -91,6 +150,26 @@ pub proof fn lemma_restore_remaining_drop<B: MappingBackend>(
         assert(remaining.drop_first()[i] == remaining[i + 1]);
         assert(remaining.drop_first()[j] == remaining[j + 1]);
         assert(0 <= i + 1 && i + 1 < j + 1 && j + 1 < remaining.len());
+    };
+}
+
+pub proof fn lemma_restore_events_before_drop<B: MappingBackend>(
+    events: Seq<(int, B::Addr, int, int, bool)>,
+    remaining: Seq<(&B::Addr, &MemoryArea<B>)>,
+)
+    requires
+        remaining.len() > 0,
+        restore_events_before_remaining::<B>(events, remaining),
+    ensures
+        restore_events_before_remaining::<B>(events, remaining.drop_first()),
+{
+    assert forall|i: int, j: int|
+        0 <= i && i < events.len()
+            && 0 <= j && j < remaining.drop_first().len()
+        implies addr_to_usize(events[i].1)
+            < addr_to_usize(*remaining.drop_first()[j].0)
+    by {
+        assert(remaining.drop_first()[j] == remaining[j + 1]);
     };
 }
 
@@ -132,7 +211,8 @@ ensures
 #[cfg_attr(
     feature = "verus",
     verus_spec(
-        ret => requires
+        ret =>
+        requires
             ax_memory_addr::verification::addr_laws::<B::Addr>(),
             vstd::laws_cmp::obeys_cmp::<B::Addr>(),
             vstd::std_specs::btree::key_obeys_cmp_spec::<B::Addr>(),
@@ -158,6 +238,7 @@ fn restore_overlapped_mappings<B: MappingBackend>(
     context: &mut B::MutationContext,
     page_table: &mut B::PageTable,
 ) -> bool {
+    let mut restored = true;
     #[cfg(verus_only)]
     proof_decl! {
         let ghost start_v: int = addr_to_usize(range.start);
@@ -212,6 +293,17 @@ fn restore_overlapped_mappings<B: MappingBackend>(
             };
         };
         assert(restore_event_sequence_ok::<B>(restore_events));
+        assert(restore_event_ranges_ok::<B>(
+            old@,
+            restore_events,
+            start_v,
+            end_v,
+        ));
+        assert(restore_event_order_ok::<B>(restore_events));
+        assert(restore_events_before_remaining::<B>(
+            restore_events,
+            iter.remaining(),
+        ));
         assert(restore_events_cover(
             old@,
             iter.remaining(),
@@ -250,13 +342,16 @@ fn restore_overlapped_mappings<B: MappingBackend>(
                         && old@[*iter.remaining()[i].0]
                             == *iter.remaining()[i].1
                 ),
-                restore_event_sequence_ok::<B>(restore_events),
-                restore_events_cover(
+                restore_event_ranges_ok::<B>(
                     old@,
-                    iter.remaining(),
                     restore_events,
                     start_v,
                     end_v,
+                ),
+                restore_event_order_ok::<B>(restore_events),
+                restore_events_before_remaining::<B>(
+                    restore_events,
+                    iter.remaining(),
                 ),
                 remaining_safe ==> restore_remaining_safe(
                     old@,
@@ -264,11 +359,8 @@ fn restore_overlapped_mappings<B: MappingBackend>(
                     start_v,
                     end_v,
                 ),
-                restore_remaining_increasing::<B>(iter.remaining()),
-            ensures
-                remaining_safe,
-                start_v == addr_to_usize(range.start),
-                end_v == addr_to_usize(range.end),
+            invariant_except_break
+                restored,
                 restore_event_sequence_ok::<B>(restore_events),
                 restore_events_cover(
                     old@,
@@ -277,13 +369,40 @@ fn restore_overlapped_mappings<B: MappingBackend>(
                     start_v,
                     end_v,
                 ),
-                restore_remaining_safe(
+                restore_remaining_increasing::<B>(iter.remaining()),
+            ensures
+                restored ==> remaining_safe,
+                (forall|key: B::Addr|
+                    old@.dom().contains(key)
+                        ==> !area_overlaps_range(&old@[key], start_v, end_v)
+                ) ==> restored,
+                start_v == addr_to_usize(range.start),
+                end_v == addr_to_usize(range.end),
+                restored ==> restore_event_sequence_ok::<B>(restore_events),
+                restore_event_ranges_ok::<B>(
+                    old@,
+                    restore_events,
+                    start_v,
+                    end_v,
+                ),
+                restore_event_order_ok::<B>(restore_events),
+                restored ==> restore_events_cover(
+                    old@,
+                    iter.remaining(),
+                    restore_events,
+                    start_v,
+                    end_v,
+                ),
+                restored ==> restore_remaining_safe(
                     old@,
                     iter.remaining(),
                     start_v,
                     end_v,
                 ),
-                restore_remaining_increasing::<B>(iter.remaining()),
+                restored ==> restore_remaining_increasing::<B>(iter.remaining()),
+                !restored ==> exists|i: int|
+                    0 <= i < restore_events.len()
+                        && !restore_events[i].4,
             decreases
                 iter.remaining().len(),
         )
@@ -303,6 +422,17 @@ fn restore_overlapped_mappings<B: MappingBackend>(
                     && old@[*before_remaining[i].0] == *before_remaining[i].1
             ) by {};
             assert(restore_event_sequence_ok::<B>(before_events));
+            assert(restore_event_ranges_ok::<B>(
+                old@,
+                before_events,
+                start_v,
+                end_v,
+            ));
+            assert(restore_event_order_ok::<B>(before_events));
+            assert(restore_events_before_remaining::<B>(
+                before_events,
+                before_remaining,
+            ));
             assert(restore_events_cover(
                 old@,
                 before_remaining,
@@ -320,6 +450,17 @@ fn restore_overlapped_mappings<B: MappingBackend>(
                     assert(iter.remaining().len() == 0);
                     remaining_safe = true;
                     assert(restore_remaining_increasing::<B>(
+                        iter.remaining(),
+                    ));
+                    assert(restore_event_ranges_ok::<B>(
+                        old@,
+                        restore_events,
+                        start_v,
+                        end_v,
+                    ));
+                    assert(restore_event_order_ok::<B>(restore_events));
+                    assert(restore_events_before_remaining::<B>(
+                        restore_events,
                         iter.remaining(),
                     ));
                     assert(restore_remaining_safe(
@@ -430,7 +571,22 @@ fn restore_overlapped_mappings<B: MappingBackend>(
                             &old@[*key], start_v, end_v,
                         ));
                         lemma_restore_remaining_drop::<B>(before_remaining);
+                        lemma_restore_events_before_drop::<B>(
+                            before_events,
+                            before_remaining,
+                        );
                         assert(restore_remaining_increasing::<B>(
+                            iter.remaining(),
+                        ));
+                        assert(restore_event_ranges_ok::<B>(
+                            old@,
+                            restore_events,
+                            start_v,
+                            end_v,
+                        ));
+                        assert(restore_event_order_ok::<B>(restore_events));
+                        assert(restore_events_before_remaining::<B>(
+                            restore_events,
                             iter.remaining(),
                         ));
                         assert(restore_events_cover(
@@ -523,7 +679,22 @@ fn restore_overlapped_mappings<B: MappingBackend>(
                             ) <= area_end_value(&old@[*key]));
                         };
                         lemma_restore_remaining_drop::<B>(before_remaining);
+                        lemma_restore_events_before_drop::<B>(
+                            before_events,
+                            before_remaining,
+                        );
                         assert(restore_remaining_increasing::<B>(
+                            iter.remaining(),
+                        ));
+                        assert(restore_event_ranges_ok::<B>(
+                            old@,
+                            restore_events,
+                            start_v,
+                            end_v,
+                        ));
+                        assert(restore_event_order_ok::<B>(restore_events));
+                        assert(restore_events_before_remaining::<B>(
+                            restore_events,
                             iter.remaining(),
                         ));
                         assert(restore_events_cover(
@@ -634,8 +805,34 @@ fn restore_overlapped_mappings<B: MappingBackend>(
                     proof! {
                         assert(false);
                     }
-                    return false;
+                    restored = false;
+                    break;
                 };
+                #[cfg(verus_only)]
+                proof! {
+                    assert(fragment.start == start);
+                    assert(fragment.end == end);
+                    assert(start_v == addr_to_usize(range.start));
+                    assert(end_v == addr_to_usize(range.end));
+                    assert(area_start_value(&old@[*key]) == area_start_value(area));
+                    assert(area_end_value(&old@[*key]) == area_end_value(area));
+                    assert(area_start_value(area)
+                        == addr_to_usize(current_start));
+                    assert(area_end_value(area)
+                        == addr_to_usize(current_end));
+                    assert(addr_to_usize(fragment.start)
+                        == vstd::math::max(
+                            area_start_value(&old@[*key]),
+                            start_v,
+                        ));
+                    assert(addr_to_usize(fragment.end)
+                        == vstd::math::min(
+                            area_end_value(&old@[*key]),
+                            end_v,
+                        ));
+                    assert(addr_to_usize(fragment.start)
+                        < addr_to_usize(fragment.end));
+                }
                 let map_result = area.backend().map(
                     fragment.start,
                     fragment.size(),
@@ -655,6 +852,103 @@ fn restore_overlapped_mappings<B: MappingBackend>(
                     ));
                     assert(restore_events.len() == before_events.len() + 1);
                     assert(restore_events[before_events.len() as int].1 == *key);
+                    assert(restore_event_ranges_ok::<B>(
+                        old@,
+                        restore_events,
+                        start_v,
+                        end_v,
+                    )) by {
+                        assert forall|i: int| #![trigger restore_events[i].1]
+                            0 <= i && i < restore_events.len()
+                            implies {
+                                let key = restore_events[i].1;
+                                let clipped_start = vstd::math::max(
+                                    area_start_value(&old@[key]),
+                                    start_v,
+                                );
+                                let clipped_end = vstd::math::min(
+                                    area_end_value(&old@[key]),
+                                    end_v,
+                                );
+                                &&& old@.dom().contains(key)
+                                &&& area_overlaps_range(
+                                    &old@[key], start_v, end_v,
+                                )
+                                &&& restore_events[i].2 == clipped_start
+                                &&& restore_events[i].2
+                                    + restore_events[i].3 == clipped_end
+                                &&& restore_events[i].2 < clipped_end
+                            }
+                        by {
+                            if i < before_events.len() {
+                                assert(restore_events[i] == before_events[i]);
+                            } else {
+                                assert(i == before_events.len());
+                                assert(restore_events[i].1 == *key);
+                                assert(restore_events[i].2
+                                    == addr_to_usize(fragment.start));
+                                assert(restore_events[i].3
+                                    == addr_to_usize(fragment.end)
+                                        - addr_to_usize(fragment.start));
+                            }
+                        };
+                    };
+                    assert(restore_event_order_ok::<B>(restore_events)) by {
+                        assert forall|i: int, j: int|
+                            0 <= i && i < j && j < restore_events.len()
+                            implies addr_to_usize(restore_events[i].1)
+                                < addr_to_usize(restore_events[j].1)
+                        by {
+                            if j < before_events.len() {
+                                assert(restore_events[i] == before_events[i]);
+                                assert(restore_events[j] == before_events[j]);
+                            } else {
+                                assert(j == before_events.len());
+                                assert(i < before_events.len());
+                                assert(restore_events[i] == before_events[i]);
+                                assert(restore_events[j].1 == *key);
+                                assert(restore_events_before_remaining::<B>(
+                                    before_events,
+                                    before_remaining,
+                                ));
+                                assert(*before_remaining[0].0 == *key);
+                            }
+                        };
+                    };
+                    assert(restore_events_before_remaining::<B>(
+                        restore_events,
+                        iter.remaining(),
+                    )) by {
+                        assert forall|i: int, j: int|
+                            0 <= i && i < restore_events.len()
+                                && 0 <= j && j < iter.remaining().len()
+                            implies addr_to_usize(restore_events[i].1)
+                                < addr_to_usize(*iter.remaining()[j].0)
+                        by {
+                            assert(iter.remaining()[j]
+                                == before_remaining[j + 1]);
+                            if i < before_events.len() {
+                                assert(restore_events[i] == before_events[i]);
+                                assert(restore_events_before_remaining::<B>(
+                                    before_events,
+                                    before_remaining,
+                                ));
+                            } else {
+                                assert(i == before_events.len());
+                                assert(restore_events[i].1 == *key);
+                                assert(restore_events[i].1
+                                    == *before_remaining[0].0);
+                                assert(restore_remaining_increasing::<B>(
+                                    before_remaining,
+                                ));
+                                assert(0 < j + 1 < before_remaining.len());
+                                assert(addr_to_usize(*before_remaining[0].0)
+                                    < addr_to_usize(
+                                        *before_remaining[j + 1].0,
+                                    ));
+                            }
+                        };
+                    };
                 }
                 if !map_result {
                     #[cfg(verus_only)]
@@ -664,7 +958,8 @@ fn restore_overlapped_mappings<B: MappingBackend>(
                             0 <= i < restore_events.len()
                                 && !restore_events[i].4);
                     }
-                    return false;
+                    restored = false;
+                    break;
                 }
                 #[cfg(verus_only)]
                 proof! {
@@ -744,36 +1039,55 @@ fn restore_overlapped_mappings<B: MappingBackend>(
     }
     #[cfg(verus_only)]
     proof! {
-        assert(remaining_safe);
-        assert(restore_event_sequence_ok::<B>(restore_events));
-        assert(restore_events_cover(
+        assert(restore_event_ranges_ok::<B>(
             old@,
-            iter.remaining(),
             restore_events,
             start_v,
             end_v,
         ));
-        assert(restore_remaining_safe(
-            old@,
-            iter.remaining(),
-            start_v,
-            end_v,
-        ));
-        assert forall|k: B::Addr|
-            old@.dom().contains(k)
-                && area_overlaps_range(&old@[k], start_v, end_v)
-            implies exists|i: int|
-                0 <= i < restore_events.len()
-                    && restore_events[i].1 == k
-                    && restore_events[i].4
-        by {
-            if remaining_has_key(iter.remaining(), k) {
-                assert(!area_overlaps_range(&old@[k], start_v, end_v));
-                assert(false);
-            }
-        };
+        assert(restore_event_order_ok::<B>(restore_events));
+        if restored {
+            assert(remaining_safe);
+            assert(restore_event_sequence_ok::<B>(restore_events));
+            assert(restore_events_cover(
+                old@,
+                iter.remaining(),
+                restore_events,
+                start_v,
+                end_v,
+            ));
+            assert(restore_remaining_safe(
+                old@,
+                iter.remaining(),
+                start_v,
+                end_v,
+            ));
+            assert(restore_events_before_remaining::<B>(
+                restore_events,
+                iter.remaining(),
+            ));
+            assert forall|k: B::Addr|
+                old@.dom().contains(k)
+                    && area_overlaps_range(&old@[k], start_v, end_v)
+                implies exists|i: int|
+                    0 <= i < restore_events.len()
+                        && restore_events[i].1 == k
+                        && restore_events[i].4
+            by {
+                if remaining_has_key(iter.remaining(), k) {
+                    assert(!area_overlaps_range(&old@[k], start_v, end_v));
+                    assert(false);
+                }
+            };
+            assert(restore_events_covered::<B>(
+                old@,
+                restore_events,
+                start_v,
+                end_v,
+            ));
+        }
     }
-    true
+    restored
 }
 
 #[cfg_attr(
@@ -1706,11 +2020,18 @@ impl<B: MappingBackend> MemorySet<B> {
                     final(self).view_gap_free(x) <==> old(self).view_gap_free(x)
                 ) by {};
             }
-            return Err(if needs_repair {
+            let outcome = if needs_repair {
                 MappingError::NeedsRepair
             } else {
                 error
-            });
+            };
+            #[cfg(verus_only)]
+            proof! {
+                assert(needs_repair <==> (!reverted_new || !restored_old));
+                assert(outcome == MappingError::NeedsRepair <==> needs_repair);
+                assert(outcome == MappingError::BadState <==> !needs_repair);
+            }
+            return Err(outcome);
         }
         #[cfg(verus_only)]
         proof! {
@@ -1822,11 +2143,18 @@ impl<B: MappingBackend> MemorySet<B> {
             };
             let needs_repair = !(reverted_new && restored_old);
             restore_map_backup(self, backup);
-            return Err(if needs_repair {
+            let outcome = if needs_repair {
                 MappingError::NeedsRepair
             } else {
                 MappingError::BadState
-            });
+            };
+            #[cfg(verus_only)]
+            proof! {
+                assert(needs_repair <==> (!reverted_new || !restored_old));
+                assert(outcome == MappingError::NeedsRepair <==> needs_repair);
+                assert(outcome == MappingError::BadState <==> !needs_repair);
+            }
+            return Err(outcome);
         }
         #[cfg(verus_only)]
         proof! {

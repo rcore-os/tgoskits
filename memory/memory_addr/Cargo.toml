@@ -259,6 +259,9 @@ proofs = [
     "ax_memory_addr::verification::phys_addr_value",
     "ax_memory_addr::verification::make_virt_addr",
     "ax_memory_addr::verification::make_phys_addr",
+    "ax_memory_addr::verification::lemma_virt_addr_numeric",
+    "ax_memory_addr::verification::lemma_phys_addr_laws",
+    "ax_memory_addr::verification::lemma_virt_addr_laws",
 ]
 note = "addr_wrapper_conversion_matches_view"
 witnesses = [
@@ -329,6 +332,7 @@ proofs = [
 note = "addr_alignment_matches_numeric_view"
 witnesses = [
     "ax_memory_addr::verification::witness_virt_addr_alignment",
+    "ax_memory_addr::verification::witness_phys_addr_alignment",
 ]
 
 [[package.metadata.tgoskits.verification.properties]]

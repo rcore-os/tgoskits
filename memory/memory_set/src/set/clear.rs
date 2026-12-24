@@ -602,17 +602,23 @@ impl<B: MappingBackend> MemorySet<B> {
                     assert(error == MappingError::BadState);
                 }
                 if !completed_any {
+                    let outcome = error;
                     #[cfg(verus_only)]
                     proof! {
+                        assert(!completed_any);
+                        assert(outcome == MappingError::BadState);
                         assert(final(self).view_areas() == old(self).view_areas());
                         assert(final(self).view_ok());
                         assert forall|x: int| final(self).view_gap_free(x)
                             <==> old(self).view_gap_free(x) by {};
                     }
-                    return Err(error);
+                    return Err(outcome);
                 }
+                let outcome = MappingError::NeedsRepair;
                 #[cfg(verus_only)]
                 proof! {
+                    assert(completed_any);
+                    assert(outcome == MappingError::NeedsRepair);
                     assert(visited.len() > 0);
                     let ghost first_key: B::Addr = visited[0];
                     let ghost current_key: B::Addr = key;
@@ -635,7 +641,7 @@ impl<B: MappingBackend> MemorySet<B> {
                     assert forall|x: int| final(self).view_gap_free(x)
                         <==> old(self).view_gap_free(x) by {};
                 }
-                return Err(MappingError::NeedsRepair);
+                return Err(outcome);
             }
             let successor = successor_gt_key_audit(&self.areas, key);
             #[cfg(verus_only)]

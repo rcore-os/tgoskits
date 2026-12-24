@@ -332,6 +332,18 @@ witnesses = [
 ]
 
 [[package.metadata.tgoskits.verification.properties]]
+id = "memory_set_concrete_virt_addr_contracts"
+production = ["ax_memory_set::set::MemorySet::new"]
+proofs = [
+    "ax_memory_set::verification::virt_addr_memory_set_contracts",
+    "ax_memory_set::verification::lemma_virt_addr_memory_set_laws",
+]
+note = "memory_set_concrete_virt_addr_contracts"
+witnesses = [
+    "ax_memory_set::verification::witness_virt_addr_memory_set_laws",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
 id = "memory_set_restore_preimage"
 production = ["ax_memory_set::set::MemorySet::restore_metadata_preimage"]
 proofs = [
@@ -413,7 +425,10 @@ proofs = [
     "ax_memory_set::gaps::GapIndex::new",
 ]
 note = "memory_set_clear_transaction_outcome"
-witnesses = ["ax_memory_set::verification::witness_clear_success_empty"]
+witnesses = [
+    "ax_memory_set::verification::witness_clear_success_empty",
+    "ax_memory_set::verification::witness_virt_addr_memory_set_laws",
+]
 
 [[package.metadata.tgoskits.verification.properties]]
 id = "memory_set_containing_area_lookup"
@@ -440,7 +455,10 @@ proofs = [
     "ax_memory_set::set::MemorySet::view_ok",
 ]
 note = "memory_set_extend_area_transaction"
-witnesses = ["ax_memory_set::verification::witness_extend_rollback_boundary"]
+witnesses = [
+    "ax_memory_set::verification::witness_extend_rollback_boundary",
+    "ax_memory_set::verification::witness_virt_addr_memory_set_laws",
+]
 
 [[package.metadata.tgoskits.verification.properties]]
 id = "memory_set_rollback_extend_area_transaction"
@@ -454,7 +472,10 @@ proofs = [
     "ax_memory_set::set::MemorySet::view_ok",
 ]
 note = "memory_set_rollback_extend_area_transaction"
-witnesses = ["ax_memory_set::verification::witness_extend_rollback_boundary"]
+witnesses = [
+    "ax_memory_set::verification::witness_extend_rollback_boundary",
+    "ax_memory_set::verification::witness_virt_addr_memory_set_laws",
+]
 
 [[package.metadata.tgoskits.verification.properties]]
 id = "memory_set_restore_overlapped_mappings"
@@ -463,6 +484,10 @@ proofs = [
     "ax_memory_set::set::map::remaining_has_key",
     "ax_memory_set::set::map::lemma_distinct_key_numeric",
     "ax_memory_set::set::map::restore_event_sequence_ok",
+    "ax_memory_set::set::map::restore_event_ranges_ok",
+    "ax_memory_set::set::map::restore_event_order_ok",
+    "ax_memory_set::set::map::restore_events_before_remaining",
+    "ax_memory_set::set::map::lemma_restore_events_before_drop",
     "ax_memory_set::set::map::restore_events_cover",
     "ax_memory_set::set::map::restore_remaining_safe",
     "ax_memory_set::set::map::restore_remaining_increasing",
@@ -502,6 +527,7 @@ id = "memory_set_map_transactional_metadata"
 production = ["ax_memory_set::set::MemorySet::map"]
 proofs = [
     "ax_memory_set::set::map::lemma_distinct_key_numeric",
+    "ax_memory_set::set::unmap::lemma_unmap_areas_result_no_overlap",
     "ax_memory_set::set::map::restore_overlapped_mappings",
     "ax_memory_set::set::map::rebuild_gaps_from_areas",
     "ax_memory_set::set::map::restore_map_backup",
@@ -517,7 +543,10 @@ proofs = [
     "ax_memory_set::set::MemorySet::view_gap_free",
 ]
 note = "memory_set_map_transactional_metadata"
-witnesses = ["ax_memory_set::verification::witness_map_rejects_overlap_without_force"]
+witnesses = [
+    "ax_memory_set::verification::witness_map_rejects_overlap_without_force",
+    "ax_memory_set::verification::witness_virt_addr_memory_set_laws",
+]
 
 [[package.metadata.tgoskits.verification.properties]]
 id = "metadata_replacement_remove_exact_key"
@@ -593,7 +622,10 @@ proofs = [
     "ax_memory_set::set::MemorySet::view_ok",
 ]
 note = "memory_set_metadata_replacement_partition_and_rollback"
-witnesses = ["ax_memory_set::verification::witness_metadata_middle_replacement"]
+witnesses = [
+    "ax_memory_set::verification::witness_metadata_middle_replacement",
+    "ax_memory_set::verification::witness_virt_addr_memory_set_laws",
+]
 
 [[package.metadata.tgoskits.verification.properties]]
 id = "memory_set_protect_remove_entry"
@@ -643,6 +675,21 @@ proofs = [
     "ax_memory_set::set::protect::protect_result_areas",
     "ax_memory_set::set::protect::protect_op_valid",
     "ax_memory_set::set::protect::protect_ok_relation",
+    "ax_memory_set::set::protect::protect_callback_relation",
+    "ax_memory_set::set::protect::protect_single_callback_relation",
+    "ax_memory_set::set::protect::protect_callback_updates",
+    "ax_memory_set::set::protect::protect_callback_map_ok",
+    "ax_memory_set::set::protect::protect_callbacks_subset_visited",
+    "ax_memory_set::set::protect::protect_callbacks_cover_visited",
+    "ax_memory_set::set::protect::protect_callbacks_cover_all",
+    "ax_memory_set::set::protect::protect_ops_callbacks_link",
+    "ax_memory_set::set::protect::protect_callbacks_some_in_ops",
+    "ax_memory_set::set::protect::protect_single_callback_updates",
+    "ax_memory_set::set::protect::applied_keys_prefix",
+    "ax_memory_set::set::protect::lemma_applied_keys_prefix_step",
+    "ax_memory_set::set::protect::lemma_visited_covers_overlaps",
+    "ax_memory_set::set::protect::lemma_protect_callback_final",
+    "ax_memory_set::verification::lemma_virt_addr_memory_set_laws",
     "ax_memory_set::set::protect::distinct_key_values",
     "ax_memory_set::set::protect::lemma_btree_inv_distinct_values",
     "ax_memory_set::set::protect::lemma_protect_piece_bounds",
@@ -671,7 +718,10 @@ proofs = [
     "ax_memory_set::set::MemorySet::view_ok",
 ]
 note = "memory_set_protect_transaction"
-witnesses = ["ax_memory_set::verification::witness_protect_intersection_clips"]
+witnesses = [
+    "ax_memory_set::verification::witness_protect_intersection_clips",
+    "ax_memory_set::verification::witness_virt_addr_memory_set_laws",
+]
 
 [[package.metadata.tgoskits.verification.properties]]
 id = "memory_set_protect_with_reported_flags_transaction"
@@ -703,6 +753,21 @@ proofs = [
     "ax_memory_set::set::protect::protect_result_areas",
     "ax_memory_set::set::protect::protect_op_valid",
     "ax_memory_set::set::protect::protect_ok_relation",
+    "ax_memory_set::set::protect::protect_callback_relation",
+    "ax_memory_set::set::protect::protect_single_callback_relation",
+    "ax_memory_set::set::protect::protect_callback_updates",
+    "ax_memory_set::set::protect::protect_callback_map_ok",
+    "ax_memory_set::set::protect::protect_callbacks_subset_visited",
+    "ax_memory_set::set::protect::protect_callbacks_cover_visited",
+    "ax_memory_set::set::protect::protect_callbacks_cover_all",
+    "ax_memory_set::set::protect::protect_ops_callbacks_link",
+    "ax_memory_set::set::protect::protect_callbacks_some_in_ops",
+    "ax_memory_set::set::protect::protect_single_callback_updates",
+    "ax_memory_set::set::protect::applied_keys_prefix",
+    "ax_memory_set::set::protect::lemma_applied_keys_prefix_step",
+    "ax_memory_set::set::protect::lemma_visited_covers_overlaps",
+    "ax_memory_set::set::protect::lemma_protect_callback_final",
+    "ax_memory_set::verification::lemma_virt_addr_memory_set_laws",
     "ax_memory_set::set::protect::distinct_key_values",
     "ax_memory_set::set::protect::lemma_btree_inv_distinct_values",
     "ax_memory_set::set::protect::lemma_protect_piece_bounds",
@@ -730,7 +795,10 @@ proofs = [
     "ax_memory_set::set::MemorySet::view_ok",
 ]
 note = "memory_set_protect_with_reported_flags_transaction"
-witnesses = ["ax_memory_set::verification::witness_protect_intersection_clips"]
+witnesses = [
+    "ax_memory_set::verification::witness_protect_intersection_clips",
+    "ax_memory_set::verification::witness_virt_addr_memory_set_laws",
+]
 
 [[package.metadata.tgoskits.verification.properties]]
 id = "memory_set_unmap_exact_owner_and_coverage"
@@ -785,7 +853,10 @@ proofs = [
     "ax_memory_set::set::MemorySet::view_ok",
 ]
 note = "memory_set_unmap_exact_transaction"
-witnesses = ["ax_memory_set::verification::witness_unmap_crosses_gap_contiguous"]
+witnesses = [
+    "ax_memory_set::verification::witness_unmap_crosses_gap_contiguous",
+    "ax_memory_set::verification::witness_virt_addr_memory_set_laws",
+]
 
 [[package.metadata.tgoskits.verification.properties]]
 id = "memory_set_validate_unmap_preflight_only"

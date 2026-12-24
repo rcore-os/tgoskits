@@ -512,6 +512,8 @@ where
         && <usize as vstd::std_specs::convert::IntoSpec<A>>::obeys_into_spec()
         && forall|v: usize|
             #[trigger] addr_to_usize(usize_to_addr::<A>(v)) == v as int
+        && forall|a: A|
+            #[trigger] usize_to_addr::<A>(addr_usize(a)) == a
 }
 
 pub open spec fn addr_laws<A>() -> bool
@@ -926,6 +928,11 @@ pub proof fn lemma_usize_addr_laws()
         assert forall|v: usize|
             #[trigger] addr_to_usize(usize_to_addr::<usize>(v)) == v as int by {
             assert(usize_to_addr::<usize>(v) == v);
+        }
+        assert forall|a: usize|
+            #[trigger] usize_to_addr::<usize>(addr_usize(a)) == a by {
+            assert(addr_usize(a) == a);
+            assert(usize_to_addr::<usize>(a) == a);
         }
     }
     assert(addr_ordering_consistent::<usize>()) by {
@@ -1361,6 +1368,12 @@ pub proof fn lemma_virt_addr_laws()
             assert(usize_to_addr::<crate::VirtAddr>(v) == make_virt_addr(v));
             assert(addr_to_usize(make_virt_addr(v)) == v as int);
         }
+        assert forall|a: crate::VirtAddr|
+            #[trigger] usize_to_addr::<crate::VirtAddr>(addr_usize(a)) == a by {
+            assert(addr_usize(a) == a.0);
+            assert(usize_to_addr::<crate::VirtAddr>(a.0) == make_virt_addr(a.0));
+            assert(make_virt_addr(a.0) == a);
+        }
     }
     assert(addr_ordering_consistent::<crate::VirtAddr>()) by {
         assert forall|a: crate::VirtAddr, b: crate::VirtAddr|
@@ -1404,6 +1417,12 @@ pub proof fn lemma_phys_addr_laws()
             #[trigger] addr_to_usize(usize_to_addr::<crate::PhysAddr>(v)) == v as int by {
             assert(usize_to_addr::<crate::PhysAddr>(v) == make_phys_addr(v));
             assert(addr_to_usize(make_phys_addr(v)) == v as int);
+        }
+        assert forall|a: crate::PhysAddr|
+            #[trigger] usize_to_addr::<crate::PhysAddr>(addr_usize(a)) == a by {
+            assert(addr_usize(a) == a.0);
+            assert(usize_to_addr::<crate::PhysAddr>(a.0) == make_phys_addr(a.0));
+            assert(make_phys_addr(a.0) == a);
         }
     }
     assert(addr_ordering_consistent::<crate::PhysAddr>()) by {
@@ -1458,6 +1477,13 @@ pub proof fn witness_virt_addr_checked_arithmetic() {
     assert(sub_addr_matches(max, zero, usize::MAX));
     assert(wrapping_sub_addr_matches(zero, one, usize::MAX));
     assert(wrapping_sub_addr_matches(make_virt_addr(5), one, 4));
+    assert(checked_sub_addr_matches(make_virt_addr(5), one, Some(4)));
+    assert(sub_addr_matches(make_virt_addr(5), one, 4));
+    assert(addr_range_size_matches(
+        make_virt_addr(1),
+        make_virt_addr(5),
+        4,
+    ));
 }
 
 pub proof fn witness_virt_addr_alignment() {
@@ -1468,6 +1494,18 @@ pub proof fn witness_virt_addr_alignment() {
     assert(addr_align_offset_matches(unaligned, page, 0x234));
     assert(addr_align_down_matches(unaligned, page, make_virt_addr(0x1000)));
     assert(addr_align_up_matches(unaligned, page, make_virt_addr(0x2000)));
+    assert(addr_is_aligned_matches(aligned, page, true));
+    assert(addr_is_aligned_matches(unaligned, page, false));
+}
+
+pub proof fn witness_phys_addr_alignment() {
+    let page: usize = crate::PAGE_SIZE_4K;
+    let aligned = make_phys_addr(0x1000);
+    let unaligned = make_phys_addr(0x1234);
+    lemma_is_power_of_two_4k();
+    assert(addr_align_offset_matches(unaligned, page, 0x234));
+    assert(addr_align_down_matches(unaligned, page, make_phys_addr(0x1000)));
+    assert(addr_align_up_matches(unaligned, page, make_phys_addr(0x2000)));
     assert(addr_is_aligned_matches(aligned, page, true));
     assert(addr_is_aligned_matches(unaligned, page, false));
 }

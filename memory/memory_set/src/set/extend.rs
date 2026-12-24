@@ -644,7 +644,12 @@ impl<B: MappingBackend> MemorySet<B> {
                     assert(self.view_areas() == before_areas);
                     assert(self.view_ok());
                 }
-                return Err(MappingError::BadState);
+                let outcome = MappingError::BadState;
+                #[cfg(verus_only)]
+                proof! {
+                    assert(outcome == MappingError::BadState);
+                }
+                return Err(outcome);
             }
         };
         #[cfg(verus_only)]
@@ -893,7 +898,12 @@ impl<B: MappingBackend> MemorySet<B> {
                     };
                     assert(self.view_ok());
                 }
-                Err(error)
+                let outcome = error;
+                #[cfg(verus_only)]
+                proof! {
+                    assert(outcome == error);
+                }
+                Err(outcome)
             }
         }
     }
@@ -1170,11 +1180,18 @@ impl<B: MappingBackend> MemorySet<B> {
                 assert(areas_metadata_preserved(before_areas, self.view_areas()));
                 assert(self.view_ok());
             }
-            return Err(MappingError::BadState);
-        }
-        if !backend.unmap(suffix_start, additional_size, context, page_table) {
+            let outcome = MappingError::BadState;
             #[cfg(verus_only)]
             proof! {
+                assert(outcome == MappingError::BadState);
+            }
+            return Err(outcome);
+        }
+        if !backend.unmap(suffix_start, additional_size, context, page_table) {
+            let outcome = MappingError::NeedsRepair;
+            #[cfg(verus_only)]
+            proof! {
+                assert(outcome == MappingError::NeedsRepair);
                 assert(self.view_areas() == before_areas);
                 assert(additional_size > 0);
                 assert(additional_size < area_size(&before_areas[area_start]));
@@ -1185,7 +1202,7 @@ impl<B: MappingBackend> MemorySet<B> {
                 assert(self.gaps.tail_start == before_gaps.tail_start);
                 assert(self.view_ok());
             }
-            return Err(MappingError::NeedsRepair);
+            return Err(outcome);
         }
         let area = match self.areas.get_mut(&area_start) {
             Some(area) => area,
@@ -1203,7 +1220,12 @@ impl<B: MappingBackend> MemorySet<B> {
                     assert(areas_metadata_preserved(before_areas, self.view_areas()));
                     assert(self.view_ok());
                 }
-                return Err(MappingError::BadState);
+                let outcome = MappingError::BadState;
+                #[cfg(verus_only)]
+                proof! {
+                    assert(outcome == MappingError::BadState);
+                }
+                return Err(outcome);
             }
         };
         #[cfg(verus_only)]

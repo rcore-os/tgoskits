@@ -9,6 +9,28 @@ use vstd::prelude::*;
 /// mappings, the target physical address is known when it is added to the page
 /// table. For lazy mappings, an empty mapping needs to be added to the page
 /// table to trigger a page fault.
+///
+/// # Verification assumptions
+///
+/// The Verus contracts verify `MemorySet` metadata transitions and the
+/// proof-time sequence of calls made to this backend, but treat backend
+/// internals as trusted obligations:
+///
+/// - `map`, `unmap`, and `protect` may return `false` after partial writes;
+///   the backend must implement the compensating inverse operations used by
+///   `MemorySet` (`map` and `protect` failure recovery, `unmap` rollback, and
+///   `clear` cleanup) and report whether cleanup succeeded.
+/// - `split`, `shrink_left`, `shrink_right`, and `Clone` must preserve
+///   ownership and the address correspondence of retained subranges. Verus
+///   proves the surrounding metadata ranges and flags, not backend-internal
+///   ownership transfer.
+/// - `validate_map`, `validate_unmap`, and `validate_protect` must be
+///   read-only with respect to page tables and shared mutation context.
+///   `MemorySet::map` invokes `validate_map` only on the non-overlapping path;
+///   overlapping replacement runs the unmap preflight/commit path instead.
+/// - `MutationContext` is shared by all backend calls in one logical
+///   transaction; its consistency and resource cleanup are backend
+///   responsibilities.
 #[cfg_attr(feature = "verus", verus_verify)]
 pub trait MappingBackend: Clone {
     /// The address type used in the memory area.
@@ -31,11 +53,12 @@ pub trait MappingBackend: Clone {
         page_table: &mut Self::PageTable,
     ) -> bool;
 
-    /// Read-only validation for a mapping operation.  Backends that can
-    /// inspect conflicts or allocation requirements should override this
-    /// hook.  `MemorySet` invokes it before an overlapping `MAP_FIXED`
-    /// operation removes the old mapping, so a rejected request has no
-    /// externally visible side effect.
+    /// Read-only validation for a fresh mapping operation. Backends that can
+    /// inspect conflicts or allocation requirements should override this hook.
+    /// `MemorySet::map` invokes it on the non-overlapping path before writing
+    /// page-table entries; overlapping replacements intentionally skip it and
+    /// use the unmap preflight/commit path, matching the documented production
+    /// branch.
     fn validate_map(
         &self,
         _start: Self::Addr,

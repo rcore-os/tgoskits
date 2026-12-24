@@ -10,7 +10,94 @@ use ax_memory_addr::verification::addr_to_usize;
 use vstd::map::Map;
 use vstd::std_specs::cmp::{OrdSpec, PartialEqSpec, PartialOrdSpec};
 
+broadcast use {
+    vstd::map::group_map_lemmas,
+    vstd::set::group_set_lemmas,
+};
+
 pub use crate::{area_end_value, area_start_value};
+
+/// Minimal proof-only backend used to instantiate specification-level
+/// scenarios without claiming any page-table behavior.
+#[derive(Clone)]
+pub struct WitnessBackend;
+
+impl MappingBackend for WitnessBackend {
+    type Addr = usize;
+    type Flags = usize;
+    type MutationContext = ();
+    type PageTable = ();
+
+    fn map(
+        &self,
+        _start: usize,
+        _size: usize,
+        _flags: usize,
+        _context: &mut (),
+        _page_table: &mut (),
+    ) -> bool {
+        false
+    }
+
+    fn unmap(
+        &self,
+        _start: usize,
+        _size: usize,
+        _context: &mut (),
+        _page_table: &mut (),
+    ) -> bool {
+        false
+    }
+
+    fn protect(
+        &self,
+        _start: usize,
+        _size: usize,
+        _new_flags: usize,
+        _context: &mut (),
+        _page_table: &mut (),
+    ) -> bool {
+        false
+    }
+
+    fn split(&mut self, _align_diff: usize) -> Option<Self> {
+        None
+    }
+}
+
+pub open spec fn witness_area(start: usize, end: usize) -> MemoryArea<WitnessBackend> {
+    crate::area::memory_area_spec(
+        ax_memory_addr::AddrRange { start, end },
+        0usize,
+        0usize,
+        0usize,
+        WitnessBackend,
+    )
+}
+
+proof fn lemma_witness_area_props(start: usize, end: usize)
+    ensures
+        area_start_value(&witness_area(start, end)) == start as int,
+        area_end_value(&witness_area(start, end)) == end as int,
+        crate::area_flags(&witness_area(start, end)) == 0usize,
+        crate::area_reported_flags(&witness_area(start, end)) == 0usize,
+        crate::area_max_flags(&witness_area(start, end)) == 0usize,
+{
+    crate::area::lemma_memory_area_spec(
+        ax_memory_addr::AddrRange { start, end },
+        0usize,
+        0usize,
+        0usize,
+        WitnessBackend,
+    );
+    assert(witness_area(start, end) == crate::area::memory_area_spec(
+        ax_memory_addr::AddrRange { start, end },
+        0usize,
+        0usize,
+        0usize,
+        WitnessBackend,
+    ));
+}
 
 pub open spec fn area_nonempty<B: MappingBackend>(area: &MemoryArea<B>) -> bool {
     area_start_value(area) < area_end_value(area)
@@ -126,63 +213,165 @@ pub open spec fn witness_interval_covers(start: int, end: int, x: int) -> bool {
 }
 
 pub proof fn witness_unmap_crosses_gap_contiguous() {
-    let _left_start: int = 1;
-    let _left_end: int = 5;
-    let _right_start: int = 7;
-    let _right_end: int = 10;
-    let unmap_start: int = 3;
-    let unmap_end: int = 8;
-    assert(witness_interval_covers(_left_start, _left_end, 1));
-    assert(witness_interval_covers(_right_start, _right_end, 9));
-    assert(witness_interval_covers(unmap_start, unmap_end, 5));
-    assert(witness_interval_covers(unmap_start, unmap_end, 7));
-    assert(!witness_interval_covers(unmap_start, unmap_end, unmap_end));
-    assert(unmap_end - unmap_start == 5);
+    lemma_witness_area_props(1, 5);
+    lemma_witness_area_props(7, 10);
+    lemma_witness_area_props(1, 3);
+    lemma_witness_area_props(8, 10);
+    let a1 = witness_area(1, 5);
+    let a7 = witness_area(7, 10);
+    let b1 = witness_area(1, 3);
+    let b8 = witness_area(8, 10);
+    let m1 = Map::<usize, MemoryArea<WitnessBackend>>::empty().insert(1usize, a1);
+    let old = m1.insert(7usize, a7);
+    let m2 = Map::<usize, MemoryArea<WitnessBackend>>::empty().insert(1usize, b1);
+    let new = m2.insert(8usize, b8);
+    assert(old.dom().contains(1usize));
+    assert(old.dom().contains(7usize));
+    assert(old[1usize] == a1);
+    assert(old[7usize] == a7);
+    assert(new.dom().contains(1usize));
+    assert(new.dom().contains(8usize));
+    assert(new[1usize] == b1);
+    assert(new[8usize] == b8);
+    assert(area_start_value(&old[1usize]) == 1);
+    assert(area_end_value(&old[1usize]) == 5);
+    assert(area_start_value(&old[7usize]) == 7);
+    assert(area_end_value(&old[7usize]) == 10);
+    assert(area_start_value(&new[1usize]) == 1);
+    assert(area_end_value(&new[1usize]) == 3);
+    assert(area_start_value(&new[8usize]) == 8);
+    assert(area_end_value(&new[8usize]) == 10);
+    assert(areas_well_formed(old));
+    assert(areas_well_formed(new));
+    assert(areas_cover(old, 4)) by {
+        assert(old.dom().contains(1usize));
+        assert(area_covers_value(&old[1usize], 4));
+    };
+    assert(!areas_cover(new, 4));
+    assert(areas_cover(new, 1)) by {
+        assert(new.dom().contains(1usize));
+        assert(area_covers_value(&new[1usize], 1));
+    };
+    assert(areas_cover(new, 9)) by {
+        assert(new.dom().contains(8usize));
+        assert(area_covers_value(&new[8usize], 9));
+    };
+    assert(crate::set::unmap_areas_result(old, new, 3, 8));
+    assert(witness_interval_covers(1, 3, 1));
+    assert(witness_interval_covers(8, 10, 9));
 }
 
 pub proof fn witness_extend_rollback_boundary() {
-    let old_end: int = 3;
-    let additional: int = 2;
-    let new_end: int = old_end + additional;
-    let next_start: int = 5;
-    assert(new_end == next_start);
-    assert(witness_interval_covers(old_end, new_end, old_end));
-    assert(!witness_interval_covers(old_end, new_end, new_end));
-    assert(witness_interval_covers(next_start, 7, next_start));
-    assert(!witness_interval_covers(old_end, new_end, next_start));
+    lemma_witness_area_props(0x1000, 0x3000);
+    lemma_witness_area_props(0x5000, 0x7000);
+    lemma_witness_area_props(0x1000, 0x5000);
+    let a1 = witness_area(0x1000, 0x3000);
+    let a5 = witness_area(0x5000, 0x7000);
+    let e1 = witness_area(0x1000, 0x5000);
+    let b1 = Map::<usize, MemoryArea<WitnessBackend>>::empty().insert(0x1000usize, a1);
+    let before = b1.insert(0x5000usize, a5);
+    let e_map = Map::<usize, MemoryArea<WitnessBackend>>::empty().insert(0x1000usize, e1);
+    let extended = e_map.insert(0x5000usize, a5);
+    let rb1 = Map::<usize, MemoryArea<WitnessBackend>>::empty().insert(0x1000usize, a1);
+    let rolled_back = rb1.insert(0x5000usize, a5);
+    assert(before.dom().contains(0x1000usize));
+    assert(before[0x1000usize] == a1);
+    assert(extended.dom().contains(0x1000usize));
+    assert(extended[0x1000usize] == e1);
+    assert(rolled_back.dom().contains(0x1000usize));
+    assert(rolled_back[0x1000usize] == a1);
+    assert(area_end_value(&a1) == 0x3000);
+    assert(area_end_value(&e1) == 0x5000);
+    assert(crate::area_size(&a1) == 0x2000);
+    assert(crate::area_size(&e1) == 0x4000);
+    assert(crate::set::extend_area_applied(
+        before,
+        extended,
+        0x1000usize,
+        0x2000,
+    ));
+    assert(crate::set::rollback_extend_applied(
+        extended,
+        rolled_back,
+        0x1000usize,
+        0x2000,
+    ));
+    assert(areas_well_formed(before));
+    assert(areas_well_formed(extended));
+    assert(areas_well_formed(rolled_back));
 }
 
 pub proof fn witness_metadata_middle_replacement() {
-    let old_start: int = 1;
-    let old_end: int = 7;
-    let middle_start: int = 3;
-    let middle_end: int = 5;
-    assert(old_start <= middle_start && middle_start < middle_end
-        && middle_end <= old_end);
-    assert(witness_interval_covers(old_start, middle_start, 2));
-    assert(witness_interval_covers(middle_end, old_end, 6));
-    assert(!witness_interval_covers(middle_start, middle_end, 1));
-    assert(witness_interval_covers(middle_start, middle_end, 4));
+    lemma_witness_area_props(1, 7);
+    lemma_witness_area_props(3, 5);
+    lemma_witness_area_props(1, 3);
+    lemma_witness_area_props(5, 7);
+    let before = Map::<usize, MemoryArea<WitnessBackend>>::empty()
+        .insert(1usize, witness_area(1, 7));
+    let replacement = witness_area(3, 5);
+    let after = Map::<usize, MemoryArea<WitnessBackend>>::empty()
+        .insert(1usize, witness_area(1, 3))
+        .insert(3usize, witness_area(3, 5))
+        .insert(5usize, witness_area(5, 7));
+    assert(crate::set::metadata_replacement_result(
+        before, after, replacement, 1usize,
+    ));
+    assert(areas_well_formed(before));
+    assert(areas_well_formed(after));
+    assert(witness_interval_covers(1, 3, 1));
+    assert(witness_interval_covers(5, 7, 6));
 }
 
 pub proof fn witness_protect_intersection_clips() {
-    let area_start: int = 1;
-    let area_end: int = 7;
-    let range_start: int = 3;
-    let range_end: int = 5;
-    assert(vstd::math::max(area_start, range_start) == 3);
-    assert(vstd::math::min(area_end, range_end) == 5);
+    lemma_witness_area_props(1, 7);
+    let old = Map::<usize, MemoryArea<WitnessBackend>>::empty()
+        .insert(1usize, witness_area(1, 7));
+    assert(crate::set::protect_op_valid(
+        old,
+        1usize,
+        1usize,
+        7usize,
+        0usize,
+        0,
+        10,
+    ));
+    assert(crate::set::protect_op_valid(
+        old,
+        1usize,
+        3usize,
+        5usize,
+        0usize,
+        3,
+        5,
+    ));
     assert(witness_interval_covers(3, 5, 4));
     assert(!witness_interval_covers(3, 5, 5));
 }
 
 pub proof fn witness_clear_success_empty() {
-    let empty: Map<int, int> = Map::empty();
+    let empty = Map::<usize, MemoryArea<WitnessBackend>>::empty();
     assert(empty.dom().len() == 0);
     assert(empty.dom().is_empty());
+    assert(!areas_cover(empty, 0));
+    assert(!areas_cover(empty, 0x1000));
 }
 
 pub proof fn witness_map_rejects_overlap_without_force() {
+    lemma_witness_area_props(1, 5);
+    let a1 = witness_area(1, 5);
+    let old = Map::<usize, MemoryArea<WitnessBackend>>::empty().insert(1usize, a1);
+    assert(old.dom().contains(1usize));
+    assert(old[1usize] == a1);
+    assert(area_start_value(&old[1usize]) == 1);
+    assert(area_end_value(&old[1usize]) == 5);
+    assert(areas_overlap_range(old, 3, 8)) by {
+        assert(old.dom().contains(1usize));
+        assert(area_overlaps_range(&old[1usize], 3, 8));
+    };
+    assert(areas_overlap_range(old, 1, 5)) by {
+        assert(old.dom().contains(1usize));
+        assert(area_overlaps_range(&old[1usize], 1, 5));
+    };
     assert(witness_interval_covers(1, 5, 3));
     assert(witness_interval_covers(3, 8, 4));
     assert(witness_interval_covers(1, 5, 4));
@@ -277,12 +466,19 @@ pub proof fn witness_virt_addr_memory_set_laws()
     assert(page.cmp_spec(&max) == core::cmp::Ordering::Less);
 }
 
-pub proof fn witness_empty_coverage_complement() {
-    let empty = Map::<int, int>::empty();
-    assert(empty.dom().is_empty());
-    assert(forall|x: int| !empty.dom().contains(x));
-    let areas = Map::<int, int>::empty();
+pub proof fn witness_empty_coverage_complement<B: MappingBackend>() {
+    let areas = Map::<B::Addr, MemoryArea<B>>::empty();
+    assert(areas.dom().is_empty());
     assert(areas.dom().len() == 0);
+    assert forall|x: int| !areas_cover(areas, x) by {
+        if areas_cover(areas, x) {
+            let key = choose|key: B::Addr|
+                areas.dom().contains(key)
+                    && area_covers_value(&areas[key], x);
+            assert(areas.dom().contains(key));
+            assert(false);
+        }
+    };
 }
 
 } // verus!

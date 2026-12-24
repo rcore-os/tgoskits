@@ -5125,11 +5125,27 @@ impl<B: MappingBackend> MemorySet<B> {
                 }
                 let mut restored = true;
                 let mut rollback_index: usize = index + 1;
+                #[cfg(verus_only)]
+                proof_decl! {
+                    let ghost mut rollback_attempts: int = 0;
+                    let ghost mut rollback_failures: int = 0;
+                }
+                #[cfg(verus_only)]
+                proof! {
+                    assert(rollback_attempts + rollback_index as int
+                        == index as int + 1);
+                    assert(restored <==> rollback_failures == 0);
+                }
                 #[cfg_attr(
                     verus_only,
                     verus_spec(
                         invariant
                             rollback_index <= index + 1,
+                            rollback_attempts + rollback_index as int
+                                == index as int + 1,
+                            rollback_attempts >= 0,
+                            rollback_failures >= 0,
+                            restored <==> rollback_failures == 0,
                             self.view_ok(),
                             self.view_areas() == old_areas,
                             addr_laws::<B::Addr>(),
@@ -5148,6 +5164,11 @@ impl<B: MappingBackend> MemorySet<B> {
                                     start_v,
                                     end_v,
                                 ),
+                        ensures
+                            rollback_index == 0,
+                            rollback_attempts == index as int + 1,
+                            rollback_failures >= 0,
+                            restored <==> rollback_failures == 0,
                         decreases rollback_index as int,
                     )
                 )]
@@ -5238,20 +5259,49 @@ impl<B: MappingBackend> MemorySet<B> {
                             Err(MappingError::BadState)
                         }
                     };
-                    restored &= rollback_result.is_ok();
+                    let rollback_ok = rollback_result.is_ok();
+                    let before_restored = restored;
+                    restored = before_restored && rollback_ok;
+                    #[cfg(verus_only)]
+                    proof! {
+                        rollback_attempts = rollback_attempts + 1;
+                        if rollback_ok {
+                            assert(restored == before_restored);
+                            assert(restored <==> rollback_failures == 0) by {
+                                if restored {
+                                    assert(rollback_failures == 0);
+                                } else {
+                                    assert(rollback_failures > 0);
+                                }
+                            };
+                        } else {
+                            rollback_failures = rollback_failures + 1;
+                            assert(!restored);
+                            assert(rollback_failures > 0);
+                        };
+                        assert(restored <==> rollback_failures == 0);
+                        assert(rollback_attempts + rollback_index as int
+                            == index as int + 1);
+                    }
                 }
+                let result_error = if restored {
+                    error
+                } else {
+                    MappingError::NeedsRepair
+                };
                 #[cfg(verus_only)]
                 proof! {
+                    assert(rollback_index == 0);
+                    assert(rollback_attempts == index as int + 1);
+                    assert(restored <==> rollback_failures == 0);
+                    assert(result_error == MappingError::BadState <==> restored);
+                    assert(result_error == MappingError::NeedsRepair <==> !restored);
                     assert(final(self).view_areas() == old(self).view_areas());
                     assert(final(self).view_ok());
                     assert forall|x: int| final(self).view_gap_free(x)
                         <==> old(self).view_gap_free(x) by {};
                 }
-                return Err(if restored {
-                    error
-                } else {
-                    MappingError::NeedsRepair
-                });
+                return Err(result_error);
             }
             index += 1;
         }

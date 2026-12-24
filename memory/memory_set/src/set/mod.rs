@@ -21,6 +21,13 @@ pub(crate) use self::lookup::{
     clone_areas_audit, first_in_range_key_audit, first_key_audit, predecessor_le_key_audit,
     predecessor_lt_key_audit, successor_ge_key_audit, successor_gt_key_audit,
 };
+#[cfg(verus_only)]
+pub(crate) use self::{
+    extend::{extend_area_applied, rollback_extend_applied},
+    meta::{metadata_areas_contain, metadata_replacement_result},
+    protect::{protect_op_valid, protect_result_areas, protect_updates_valid},
+    unmap::unmap_areas_result,
+};
 
 #[cfg(verus_only)]
 verus! {
@@ -167,6 +174,7 @@ impl<B: MappingBackend> MemorySet<B> {
             ensures
                 #[verifier::proof_note("memory_set_new_publishes_empty")]
                 new_set_contract(&ret),
+                #[verifier::proof_note("memory_set_concrete_virt_addr_contracts")]
                 crate::verification::virt_addr_memory_set_contracts(),
         )
     )]

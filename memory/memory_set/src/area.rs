@@ -100,6 +100,68 @@ pub open spec fn area_grow_right_request<B: MappingBackend>(
         && additional_size as int % (ax_memory_addr::PAGE_SIZE_4K as int) == 0
 }
 
+pub closed spec fn memory_area_spec<B: MappingBackend>(
+    va_range: AddrRange<B::Addr>,
+    flags: B::Flags,
+    reported_flags: B::Flags,
+    max_flags: B::Flags,
+    backend: B,
+) -> MemoryArea<B> {
+    MemoryArea {
+        va_range,
+        flags,
+        reported_flags,
+        max_flags,
+        backend,
+    }
+}
+
+pub proof fn lemma_memory_area_spec<B: MappingBackend>(
+    va_range: AddrRange<B::Addr>,
+    flags: B::Flags,
+    reported_flags: B::Flags,
+    max_flags: B::Flags,
+    backend: B,
+)
+    ensures
+        area_start_value(&memory_area_spec(
+            va_range,
+            flags,
+            reported_flags,
+            max_flags,
+            backend,
+        )) == ax_memory_addr::verification::addr_to_usize(va_range.start),
+        area_end_value(&memory_area_spec(
+            va_range,
+            flags,
+            reported_flags,
+            max_flags,
+            backend,
+        )) == ax_memory_addr::verification::addr_to_usize(va_range.end),
+        area_flags(&memory_area_spec(
+            va_range,
+            flags,
+            reported_flags,
+            max_flags,
+            backend,
+        )) == flags,
+        area_reported_flags(&memory_area_spec(
+            va_range,
+            flags,
+            reported_flags,
+            max_flags,
+            backend,
+        )) == reported_flags,
+        area_max_flags(&memory_area_spec(
+            va_range,
+            flags,
+            reported_flags,
+            max_flags,
+            backend,
+        )) == max_flags,
+{
+}
+
 } // verus!
 
 /// A memory area represents a continuous range of virtual memory with the same
@@ -424,8 +486,10 @@ impl<B: MappingBackend> MemoryArea<B> {
             ensures
                 #[verifier::proof_note("memory_area_map_area_metadata_unchanged")]
                 match ret {
-                    Ok(()) => true,
-                    Err(MappingError::BadState) => true,
+                    Ok(()) => area_same_metadata(self, self),
+                    Err(MappingError::BadState) => {
+                        area_same_metadata(self, self)
+                    },
                     Err(_) => false,
                 },
         )
@@ -453,8 +517,10 @@ impl<B: MappingBackend> MemoryArea<B> {
             ensures
                 #[verifier::proof_note("memory_area_validate_map_metadata_unchanged")]
                 match ret {
-                    Ok(()) => true,
-                    Err(MappingError::BadState) => true,
+                    Ok(()) => area_same_metadata(self, self),
+                    Err(MappingError::BadState) => {
+                        area_same_metadata(self, self)
+                    },
                     Err(_) => false,
                 },
         )
@@ -479,8 +545,10 @@ impl<B: MappingBackend> MemoryArea<B> {
             ensures
                 #[verifier::proof_note("memory_area_unmap_area_preserves_metadata_result_shape")]
                 match ret {
-                    Ok(()) => true,
-                    Err(MappingError::BadState) => true,
+                    Ok(()) => area_same_metadata(self, self),
+                    Err(MappingError::BadState) => {
+                        area_same_metadata(self, self)
+                    },
                     Err(_) => false,
                 },
         )
@@ -506,8 +574,10 @@ impl<B: MappingBackend> MemoryArea<B> {
             ensures
                 #[verifier::proof_note("memory_area_unmap_range_preserves_metadata_result_shape")]
                 match ret {
-                    Ok(()) => true,
-                    Err(MappingError::BadState) => true,
+                    Ok(()) => area_same_metadata(self, self),
+                    Err(MappingError::BadState) => {
+                        area_same_metadata(self, self)
+                    },
                     Err(_) => false,
                 },
         )
@@ -541,8 +611,10 @@ impl<B: MappingBackend> MemoryArea<B> {
             ensures
                 #[verifier::proof_note("memory_area_validate_unmap_range_preserves_metadata_result_shape")]
                 match ret {
-                    Ok(()) => true,
-                    Err(MappingError::BadState) => true,
+                    Ok(()) => area_same_metadata(self, self),
+                    Err(MappingError::BadState) => {
+                        area_same_metadata(self, self)
+                    },
                     Err(_) => false,
                 },
         )
@@ -575,8 +647,10 @@ impl<B: MappingBackend> MemoryArea<B> {
             ensures
                 #[verifier::proof_note("memory_area_protect_range_preserves_metadata_result_shape")]
                 match ret {
-                    Ok(()) => true,
-                    Err(MappingError::BadState) => true,
+                    Ok(()) => area_same_metadata(self, self),
+                    Err(MappingError::BadState) => {
+                        area_same_metadata(self, self)
+                    },
                     Err(_) => false,
                 },
         )
@@ -822,16 +896,20 @@ impl<B: MappingBackend> MemoryArea<B> {
             // failure.  Use its inverse while the original metadata is still
             // intact; if that inverse cannot prove a full cleanup, expose the
             // indeterminate state instead of returning a recoverable error.
-            return Err(
-                if self
-                    .backend
-                    .unmap(map_start, additional_size, context, page_table)
-                {
-                    MappingError::BadState
-                } else {
-                    MappingError::NeedsRepair
-                },
-            );
+            let cleanup_ok = self
+                .backend
+                .unmap(map_start, additional_size, context, page_table);
+            let outcome = if cleanup_ok {
+                MappingError::BadState
+            } else {
+                MappingError::NeedsRepair
+            };
+            #[cfg(verus_only)]
+            proof! {
+                assert(outcome == MappingError::BadState <==> cleanup_ok);
+                assert(outcome == MappingError::NeedsRepair <==> !cleanup_ok);
+            }
+            return Err(outcome);
         }
         self.va_range.end = new_end;
         #[cfg(verus_only)]
