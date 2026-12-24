@@ -1034,6 +1034,7 @@ impl Mountpoint {
         namespace: Option<&MountNamespace>,
     ) -> VfsResult<()> {
         self.check_domain(new_location.mountpoint())?;
+        let _publication = self.domain().admit_mount(None)?;
         let mut topology = TopologyUpdate::publication(self.domain());
         if namespace.is_some_and(|ns| {
             !ns.contains_mountpoint_locked(self)
@@ -1088,6 +1089,7 @@ impl Mountpoint {
     /// is published.
     pub fn attach_detached(self: &Arc<Self>, new_location: &Location) -> VfsResult<()> {
         self.check_domain(new_location.mountpoint())?;
+        let _publication = self.domain().admit_mount(None)?;
         self.attach_child(new_location, None, None)
     }
 }
@@ -1659,6 +1661,7 @@ impl Location {
         if !Arc::ptr_eq(self.mountpoint.domain(), &fs.mount_state.domain) {
             return Err(VfsError::CrossesDevices);
         }
+        let _publication = self.mountpoint.domain().admit_mount(Some(fs))?;
         Mountpoint::mount_fresh(self, namespace, || {
             Mountpoint::new_with_device_source(fs, device, source, options)
         })
@@ -1734,6 +1737,7 @@ impl Location {
         namespace: Option<&MountNamespace>,
     ) -> VfsResult<Arc<Mountpoint>> {
         self.mountpoint.check_domain(source.mountpoint())?;
+        let _publication = self.mountpoint.domain().admit_mount(None)?;
         let mut topology = TopologyUpdate::publication(self.mountpoint.domain());
         if namespace.is_some_and(|ns| {
             !ns.contains_mountpoint_locked(self.mountpoint())

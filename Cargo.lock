@@ -1972,6 +1972,7 @@ dependencies = [
  "paste",
  "raw-cpuid 11.6.0",
  "rdif-clk",
+ "rdif-cpufreq",
  "rdif-intc",
  "rdrive",
  "riscv",
@@ -7152,6 +7153,7 @@ name = "rdif-cpufreq"
 version = "0.1.0"
 dependencies = [
  "rdif-base",
+ "spin",
  "thiserror 2.0.24",
 ]
 
@@ -8591,6 +8593,12 @@ dependencies = [
  "quote",
  "syn 3.0.10",
 ]
+
+[[package]]
+name = "spin"
+version = "0.9.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 
 [[package]]
 name = "spinning_top"

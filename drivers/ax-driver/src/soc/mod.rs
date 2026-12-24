@@ -16,7 +16,7 @@
 mod fixed_regulator;
 #[cfg(feature = "rockchip-soc")]
 pub(crate) mod rockchip;
-#[cfg(any(feature = "rk3588-cpufreq", feature = "rockchip-dwmmc"))]
+#[cfg(feature = "rockchip-scmi")]
 /// Rockchip SCMI clock protocol and clock-control helpers.
 pub mod scmi;
 #[cfg(feature = "starfive-soc")]

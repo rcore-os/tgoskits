@@ -77,13 +77,14 @@ impl InodeLifetime {
     /// caller owns the VFS writer and its canonical slots across pressure
     /// recovery. Local topology/directory and state guards are dropped before
     /// recovery; retain any installed inode before releasing mount state.
+    /// Return admission to the caller for orphan processing and commit.
     pub(crate) fn mutate_namespace<T>(
         &self,
         scope: NamespaceChange,
         mut operation: impl FnMut(&mut Ext4State) -> rsext4::Ext4Result<T>,
-    ) -> VfsResult<T> {
+    ) -> VfsResult<(super::OperationGuard<'_>, T)> {
         let filesystem = &self.filesystem;
-        let _admission = filesystem.admission.enter().map_err(into_vfs_err)?;
+        let admission = filesystem.admit_operation()?;
         loop {
             let attempt = {
                 let _namespace = filesystem.namespace.change(self.number, scope)?;
@@ -98,7 +99,7 @@ impl InodeLifetime {
                 .finish_mutation_attempt(attempt)
                 .map_err(into_vfs_err)?
             {
-                return Ok(value);
+                return Ok((admission, value));
             }
         }
     }
