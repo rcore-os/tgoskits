@@ -3,17 +3,7 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
-
-/// Number of registered `/dev/input/event*` nodes. Populated by
-/// [`input_devices`] at boot and read by sysfs so
-/// `/sys/class/input/event<N>` matches reality.
-static EVENT_DEVICE_COUNT: AtomicU32 = AtomicU32::new(0);
-
-/// Returns the number of `/dev/input/event*` devices currently exposed.
-pub fn input_device_count() -> u32 {
-    EVENT_DEVICE_COUNT.load(Ordering::Acquire)
-}
+use core::sync::atomic::{AtomicU8, Ordering};
 
 use ax_input::{ErasedInputDevice, EventType, InputDevice, InputError};
 use ax_lazyinit::OnceLock;
@@ -42,8 +32,11 @@ const KEY_CNT: usize = EventType::Key.bits_count();
 const READ_AHEAD_CAP: usize = 256;
 
 mod client;
+mod info;
 mod ioctl;
+
 use client::{EventClient, EventTimes};
+pub(crate) use info::InputDeviceInfo;
 
 const IRQ_SERVICE_STOPPED: u8 = 0;
 const IRQ_SERVICE_STARTING: u8 = 1;
@@ -97,15 +90,6 @@ impl Inner {
     }
 }
 
-/// Linux `INPUT_PROP_CNT` — the property bitmap is 4 bytes (32 properties).
-const INPUT_PROP_CNT: usize = 0x20;
-/// Linux `INPUT_PROP_POINTER` — emulates a relative pointer or maps absolute
-/// coordinates to screen space. libinput hides the cursor on absolute-axis
-/// devices that do not advertise this until proximity is reported.
-const INPUT_PROP_POINTER: usize = 0x00;
-/// Linux `INPUT_PROP_DIRECT` — direct-mapped axes (touchscreens).
-const INPUT_PROP_DIRECT: usize = 0x01;
-
 /// Linux uapi `struct input_absinfo` — six `i32`s returned by
 /// `EVIOCGABS(axis)`.
 #[repr(C)]
@@ -119,9 +103,6 @@ struct InputAbsInfo {
     resolution: i32,
 }
 
-/// Maximum number of absolute axes Linux's EVIOCGABS encodes (0..0x3F).
-const ABS_MAX: usize = 0x40;
-
 struct EventDevice {
     inner: RawSpinLock<Inner>,
     /// IRQ domain id the runtime resolved for the underlying driver.
@@ -130,57 +111,11 @@ struct EventDevice {
     irq_notify: IrqWaitCell,
     irq_service_park: WaitQueue,
     irq_service_state: AtomicU8,
-    ev_bits: Bitmap<{ EventType::COUNT as usize }>,
-    /// Cached `EVIOCGPROP` bitmap. Computed once at probe from the driver's
-    /// raw bits with a synthesized `INPUT_PROP_POINTER` for absolute or
-    /// relative pointing devices that aren't touchscreens. QEMU's
-    /// virtio-mouse / virtio-tablet do not set the bit themselves, so
-    /// libinput would otherwise classify the tablet as a graphics tablet
-    /// and suppress the cursor pending a never-firing `BTN_TOOL_PEN`.
-    prop_bits: [u8; INPUT_PROP_CNT.div_ceil(8)],
-    /// Cached `EV_ABS` bitmap. Used by `EVIOCGABS` to refuse axes the
-    /// device doesn't advertise with `EINVAL`, matching Linux's
-    /// `evdev_handle_get_val` behavior. virtio-drivers reports the
-    /// underlying `Error::IoError` when the AbsInfo selector has size 0,
-    /// which would otherwise surface as EIO and confuse libinput.
-    abs_bits: [u8; ABS_MAX.div_ceil(8)],
+    info: Arc<InputDeviceInfo>,
 }
 
 impl EventDevice {
-    pub fn new(mut device: ErasedInputDevice) -> Self {
-        let mut ev_bits = Bitmap::new();
-        for i in 0..EventType::COUNT {
-            let Some(ty) = EventType::from_repr(i) else {
-                continue;
-            };
-            if device
-                .get_event_bits(ty, &mut [])
-                .is_ok_and(|success| success)
-            {
-                ev_bits.set(i as usize, true);
-            }
-        }
-
-        let mut prop_bits = [0u8; INPUT_PROP_CNT.div_ceil(8)];
-        let prop_bits_reliable = match device.get_prop_bits(&mut prop_bits) {
-            Ok(_) => true,
-            Err(err) => {
-                warn!("Failed to get input property bits: {err:?}");
-                false
-            }
-        };
-        let is_touchscreen = prop_bits[INPUT_PROP_DIRECT / 8] & (1 << (INPUT_PROP_DIRECT % 8)) != 0;
-        let has_axes =
-            ev_bits.get(EventType::Relative as usize) || ev_bits.get(EventType::Absolute as usize);
-        if prop_bits_reliable && has_axes && !is_touchscreen {
-            prop_bits[INPUT_PROP_POINTER / 8] |= 1 << (INPUT_PROP_POINTER % 8);
-        }
-
-        let mut abs_bits = [0u8; ABS_MAX.div_ceil(8)];
-        if ev_bits.get(EventType::Absolute as usize) {
-            let _ = device.get_event_bits(EventType::Absolute, &mut abs_bits);
-        }
-
+    fn new(device: ErasedInputDevice, info: Arc<InputDeviceInfo>) -> Self {
         let irq = device.irq_id();
         Self {
             inner: RawSpinLock::new(Inner {
@@ -194,18 +129,8 @@ impl EventDevice {
             irq_notify: IrqWaitCell::new(),
             irq_service_park: WaitQueue::new(),
             irq_service_state: AtomicU8::new(IRQ_SERVICE_STOPPED),
-            ev_bits,
-            prop_bits,
-            abs_bits,
+            info,
         }
-    }
-
-    fn axis_supported(&self, axis: u8) -> bool {
-        let bit = axis as usize;
-        if bit >= ABS_MAX {
-            return false;
-        }
-        self.abs_bits[bit / 8] & (1 << (bit % 8)) != 0
     }
 
     fn register_irq(self: &Arc<Self>) {
@@ -372,49 +297,58 @@ impl DeviceDriver for EventDev {
     }
 }
 
+static INPUTS: OnceLock<Vec<Arc<InputDeviceInfo>>> = OnceLock::new();
+
+pub(crate) fn registered_inputs() -> &'static [Arc<InputDeviceInfo>] {
+    INPUTS.get().map(Vec::as_slice).unwrap_or_default()
+}
+
 pub fn input_devices(fs: Arc<SimpleFs>) -> DirSchema {
     let mut inputs = DirSchema::new();
-    let mut mice_alias: Option<Arc<EventDevice>> = None;
-    let mut input_id: u32 = 0;
-    let input_devices = ax_input::take_inputs();
-    for mut device in input_devices.into_iter() {
-        let mut keys = [0; 0x300usize.div_ceil(8)];
-        assert!(device.get_event_bits(EventType::Key, &mut keys).unwrap());
-
-        const BTN_MOUSE: usize = 0x110;
-        let is_mouse = keys[BTN_MOUSE / 8] & (1 << (BTN_MOUSE % 8)) != 0;
-
-        let event_dev = Arc::new(EventDevice::new(device));
-        event_dev.register_irq();
-        let dev = DeviceNode::new(
-            fs.clone(),
-            SpecialNodeKind::CharacterDevice,
-            INPUT_FAMILY.register().device_id(64 + input_id),
-            Arc::new(EventDev {
-                device: event_dev.clone(),
-            }),
-        );
-        inputs.add(format!("event{input_id}"), dev.into_ops());
-        input_id += 1;
-
-        if is_mouse && mice_alias.is_none() {
-            mice_alias = Some(event_dev);
+    let mut mice_alias = None;
+    let mut registered = Vec::new();
+    let family = INPUT_FAMILY.register();
+    for mut device in ax_input::take_inputs() {
+        let index = registered.len();
+        let dev_id = family.device_id(64 + index as u32);
+        let info = match InputDeviceInfo::probe(&mut device, dev_id) {
+            Ok(info) => Arc::new(info),
+            Err(err) => {
+                warn!(
+                    "Cannot probe input capabilities for {}: {err:?}",
+                    device.name()
+                );
+                continue;
+            }
+        };
+        let event = Arc::new(EventDevice::new(device, info.clone()));
+        event.register_irq();
+        if info.is_mouse() && mice_alias.is_none() {
+            mice_alias = Some(event.clone());
         }
-    }
-
-    if let Some(event_dev) = mice_alias {
         inputs.add(
-            "mice",
-            DeviceNode::new(
-                fs,
-                SpecialNodeKind::CharacterDevice,
-                INPUT_FAMILY.register().device_id(63),
-                Arc::new(EventDev { device: event_dev }),
-            )
-            .into_ops(),
+            format!("event{index}"),
+            input_node(fs.clone(), dev_id, event),
         );
+        registered.push(info);
     }
-
-    EVENT_DEVICE_COUNT.store(input_id, Ordering::Release);
+    if let Some(event) = mice_alias {
+        inputs.add("mice", input_node(fs, family.device_id(63), event));
+    }
+    INPUTS.call_once(|| registered);
     inputs
+}
+
+fn input_node(
+    fs: Arc<SimpleFs>,
+    dev_id: axfs_ng_vfs::DeviceId,
+    device: Arc<EventDevice>,
+) -> crate::pseudofs::NodeOpsMux {
+    DeviceNode::new(
+        fs,
+        SpecialNodeKind::CharacterDevice,
+        dev_id,
+        Arc::new(EventDev { device }),
+    )
+    .into_ops()
 }

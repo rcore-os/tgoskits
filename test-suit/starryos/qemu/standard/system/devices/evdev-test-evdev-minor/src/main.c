@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "test_framework.h"
 #include "test_control.h"
+#include <dirent.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -33,7 +34,32 @@ struct input_id {
 #define EVIOCREVOKE _IOW('E', 0x91, int)
 #define EVIOCSCLOCKID _IOW('E', 0xa0, int)
 
-static const char *timestamp_device = "/dev/input/event0";
+#define KEY_F10 68
+#define EVIOCGBIT_KEY(len) _IOC(_IOC_READ, 'E', 0x21, len)
+
+/* Enumeration order depends on the bus. Route the QMP check to a keyboard. */
+static int find_keyboard(char *path, size_t size)
+{
+    DIR *dir = opendir("/dev/input");
+    if (!dir) return -1;
+    struct dirent *entry;
+    int found = -1;
+    while ((entry = readdir(dir))) {
+        if (strncmp(entry->d_name, "event", 5)) continue;
+        snprintf(path, size, "/dev/input/%s", entry->d_name);
+        int fd = open(path, O_RDONLY | O_NONBLOCK);
+        if (fd < 0) continue;
+        unsigned char keys[KEY_F10 / 8 + 1] = {0};
+        long n = syscall(SYS_ioctl, fd, EVIOCGBIT_KEY(sizeof(keys)), keys);
+        CHECK(close(fd) == 0, "close keyboard probe");
+        if (n == (long)sizeof(keys) && (keys[KEY_F10 / 8] & (1U << (KEY_F10 % 8)))) {
+            found = 0;
+            break;
+        }
+    }
+    CHECK(closedir(dir) == 0, "close input directory");
+    return found;
+}
 
 static int64_t clock_nanoseconds(int clock)
 {
@@ -44,7 +70,7 @@ static int64_t clock_nanoseconds(int clock)
 }
 
 /* A ready marker lets the host inject one real F10 press through QMP. */
-static void check_event_timestamps(void)
+static void check_event_timestamps(const char *timestamp_device)
 {
     int clocks[4] = {CLOCK_REALTIME, CLOCK_MONOTONIC, CLOCK_BOOTTIME, CLOCK_MONOTONIC};
     struct pollfd clients[4];
@@ -93,7 +119,7 @@ static void check_event_timestamps(void)
             if (bytes <= 0) continue;
             int64_t after = clock_nanoseconds(clocks[i]);
             for (size_t j = 0; j < (size_t)bytes / sizeof(events[0]); ++j) {
-                if (events[j].type != 1 || events[j].code != 68 || events[j].value != 1)
+                if (events[j].type != 1 || events[j].code != KEY_F10 || events[j].value != 1)
                     continue;
                 int64_t timestamp = (int64_t)events[j].time.tv_sec * 1000000000 +
                                     events[j].time.tv_usec * 1000;
@@ -193,9 +219,8 @@ static void check_open_clients(int first)
 int main(int argc, char **argv)
 {
     if (argc == 3 && strcmp(argv[1], "--clock-events-only") == 0) {
-        timestamp_device = argv[2];
         TEST_START("evdev-clock-events");
-        check_event_timestamps();
+        check_event_timestamps(argv[2]);
         TEST_DONE();
     }
 
@@ -220,7 +245,10 @@ int main(int argc, char **argv)
     CHECK(fd >= 0, "/dev/input/event0 可用 O_RDONLY|O_NONBLOCK 打开");
     if (fd >= 0) {
         check_clock_selection(fd);
-        check_event_timestamps();
+        char keyboard[64];
+        int selected = find_keyboard(keyboard, sizeof(keyboard));
+        CHECK(selected == 0, "find an input device advertising F10");
+        if (selected == 0) check_event_timestamps(keyboard);
         check_open_clients(fd);
         close(fd);
     }

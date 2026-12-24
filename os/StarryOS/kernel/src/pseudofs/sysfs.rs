@@ -40,6 +40,7 @@ use crate::{
 };
 
 mod block;
+mod input;
 mod network;
 mod uevent;
 
@@ -93,16 +94,6 @@ fn sysfs_directory<C: Send + Sync + 'static>(
 const DRM_MAJOR: u32 = 226;
 /// Framebuffer major. Matches Linux's FB_MAJOR (29).
 const FB_MAJOR: u32 = 29;
-/// Input-event major. Matches Linux's INPUT_MAJOR (13).
-const INPUT_MAJOR: u32 = 13;
-/// First minor number for `/dev/input/event*`. Matches Linux's
-/// `EVDEV_MINOR_BASE`.
-const EVDEV_MINOR_BASE: u32 = 64;
-
-/// Compatibility properties for evdev consumers that start without udev.
-/// libinput cross-checks the properties against the device's EVIOCGBIT capabilities.
-const EVDEV_TAGS: &[&str] = &["ID_INPUT", "ID_INPUT_KEYBOARD", "ID_INPUT_MOUSE"];
-
 fn gpu_identity() -> Option<GpuIdentity> {
     let id = ax_graphics::default_render_id()?;
     ax_graphics::registered_gpu_devices()
@@ -237,10 +228,11 @@ impl SimpleDirOps for DevCharDir {
         if framebuffer_present() {
             v.push(Cow::Owned(format!("{FB_MAJOR}:0")));
         }
-        for i in 0..input_device_count() {
+        for info in input::registered_inputs() {
             v.push(Cow::Owned(format!(
-                "{INPUT_MAJOR}:{}",
-                EVDEV_MINOR_BASE + i
+                "{}:{}",
+                info.dev_id.major(),
+                info.dev_id.minor()
             )));
         }
         Box::new(v.into_iter())
@@ -257,13 +249,7 @@ impl SimpleDirOps for DevCharDir {
             (FB_MAJOR, 0) if framebuffer_present() => {
                 "../../devices/virtual/graphics/fb0".to_owned()
             }
-            (INPUT_MAJOR, m)
-                if m >= EVDEV_MINOR_BASE && (m - EVDEV_MINOR_BASE) < input_device_count() =>
-            {
-                let n = m - EVDEV_MINOR_BASE;
-                format!("../../devices/virtual/input/input{n}/event{n}")
-            }
-            _ => return Err(VfsError::NotFound),
+            _ => input::event_path(maj, min)?,
         };
         Ok(sysfs_link(self.fs.clone(), move || Ok(target.clone())).into())
     }
@@ -295,11 +281,7 @@ const CLASS_ENTRIES: &[StaticEntry<SysfsDirs>] = &[
         GRAPHICS_CLASS
     )
     .into())),
-    sysfs_entry!("input", |ctx| Ok(SimpleDir::new_maker(
-        ctx.fs.clone(),
-        Arc::new(InputClassDir { fs: ctx.fs.clone() }),
-    )
-    .into())),
+    sysfs_entry!("input", |ctx| Ok(input::class(&ctx.fs).into())),
     sysfs_entry!("pwm", |ctx| Ok(
         crate::pseudofs::dev::pwm::pwm_class_dir_maker(ctx.fs.clone()).into()
     )),
@@ -328,39 +310,6 @@ fn class_link(fs: &Arc<SimpleFs>, available: bool, device: &'static str) -> VfsR
         Ok(format!("../../devices/virtual/{device}"))
     })
     .into())
-}
-
-/// `/sys/class/input/event<N>` — symlinks based on how many evdev devices
-/// are registered.  Each points at
-/// `/sys/devices/virtual/input/input<N>/event<N>` so libinput's walk
-/// up through the parent `input<N>` container resolves correctly.
-struct InputClassDir {
-    fs: Arc<SimpleFs>,
-}
-
-impl SimpleDirOps for InputClassDir {
-    fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
-        let names: Vec<_> = (0..input_device_count())
-            .map(|i| Cow::Owned(format!("event{i}")))
-            .collect();
-        Box::new(names.into_iter())
-    }
-
-    fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
-        let n = name
-            .strip_prefix("event")
-            .and_then(|s| s.parse::<u32>().ok())
-            .ok_or(VfsError::NotFound)?;
-        if n >= input_device_count() {
-            return Err(VfsError::NotFound);
-        }
-        let target = format!("../../devices/virtual/input/input{n}/event{n}");
-        Ok(sysfs_link(self.fs.clone(), move || Ok(target.clone())).into())
-    }
-}
-
-fn input_device_count() -> u32 {
-    crate::pseudofs::dev::event::input_device_count()
 }
 
 // ========================================================================
@@ -791,11 +740,7 @@ const VIRTUAL_ENTRIES: &[StaticEntry<SysfsDirs>] = &[
         )
         .into())
     }),
-    sysfs_entry!("input", |ctx| Ok(SimpleDir::new_maker(
-        ctx.fs.clone(),
-        Arc::new(InputDevicesDir { fs: ctx.fs.clone() }),
-    )
-    .into())),
+    sysfs_entry!("input", |ctx| Ok(input::devices(&ctx.fs).into())),
 ];
 
 /// Per-subsystem container under `/sys/devices/virtual/<subsystem>/`
@@ -847,107 +792,11 @@ impl SimpleDirOps for DeviceContainer {
     }
 }
 
-/// `/sys/devices/virtual/input/` — one `input<N>` parent per evdev
-/// device, with an `event<N>` child underneath.  Matches Linux's
-/// nesting so `udev_device_get_parent()` on an event node returns the
-/// `inputN` container.
-struct InputDevicesDir {
-    fs: Arc<SimpleFs>,
-}
-
-impl SimpleDirOps for InputDevicesDir {
-    fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
-        let names: Vec<_> = (0..input_device_count())
-            .map(|i| Cow::Owned(format!("input{i}")))
-            .collect();
-        Box::new(names.into_iter())
-    }
-
-    fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
-        let n = name
-            .strip_prefix("input")
-            .and_then(|s| s.parse::<u32>().ok())
-            .ok_or(VfsError::NotFound)?;
-        if n >= input_device_count() {
-            return Err(VfsError::NotFound);
-        }
-        Ok(NodeOpsMux::Dir(SimpleDir::new_maker(
-            self.fs.clone(),
-            Arc::new(InputParentDir {
-                fs: self.fs.clone(),
-                index: n,
-            }),
-        )))
-    }
-}
-
-/// `/sys/devices/virtual/input/input<N>/` — the parent container for an
-/// evdev device.  Holds its own `uevent` + `subsystem` so `udevadm info`
-/// can walk through it, plus the `event<N>` child dir.
-struct InputParentDir {
-    fs: Arc<SimpleFs>,
-    index: u32,
-}
-
-impl SimpleDirOps for InputParentDir {
-    fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
-        let event = format!("event{}", self.index);
-        Box::new(
-            [
-                Cow::Borrowed("uevent"),
-                Cow::Borrowed("name"),
-                Cow::Borrowed("subsystem"),
-                Cow::Owned(event),
-            ]
-            .into_iter(),
-        )
-    }
-
-    fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
-        let fs = self.fs.clone();
-        let n = self.index;
-        Ok(match name {
-            "uevent" => {
-                let mut body = alloc::vec![
-                    "PRODUCT=0/0/0/0".to_owned(),
-                    format!("NAME=\"starry-input{n}\""),
-                ];
-                body.extend(EVDEV_TAGS.iter().map(|tag| format!("{tag}=1")));
-                uevent::UeventFile::new_node(
-                    fs,
-                    format!("/devices/virtual/input/input{n}"),
-                    "input",
-                    body,
-                )
-                .into()
-            }
-            "name" => {
-                let body = format!("starry-input{n}\n");
-                sysfs_file(fs, move || Ok(body.clone())).into()
-            }
-            "subsystem" => sysfs_link(fs, || Ok("../../../../class/input".to_owned())).into(),
-            _ if name == format!("event{n}") => NodeOpsMux::Dir(sysfs_directory(
-                &self.fs,
-                DeviceAttributesDir {
-                    fs: self.fs.clone(),
-                    subsystem: "input",
-                    name: name.to_owned(),
-                    dev: (INPUT_MAJOR, EVDEV_MINOR_BASE + n),
-                    devname: format!("input/event{n}"),
-                    parent_kind: ParentKind::InputInputN,
-                },
-                DEVICE_ATTRIBUTES,
-            )),
-            _ => return Err(VfsError::NotFound),
-        })
-    }
-}
-
 /// Where does this device's `device` symlink / parent-chain point?
 #[derive(Clone, Copy, Debug)]
 enum ParentKind {
     ClassRoot,
-    InputInputN,
+    Input(usize),
 }
 
 /// The attribute directory for a single device.
@@ -977,16 +826,12 @@ const DEVICE_ATTRIBUTES: &[StaticEntry<DeviceAttributesDir>] = &[
                 body.push(format!("DRIVER={}", identity.driver_name));
             }
         }
-        if subsystem == "input" && devname.starts_with("input/event") {
-            body.extend(EVDEV_TAGS.iter().map(|tag| format!("{tag}=1")));
-        }
         let path = match device.parent_kind {
             ParentKind::ClassRoot => format!("/devices/virtual/{subsystem}/{}", device.name),
-            ParentKind::InputInputN => format!(
-                "/devices/virtual/input/input{}/{}",
-                minor - EVDEV_MINOR_BASE,
-                device.name
-            ),
+            ParentKind::Input(index) => {
+                input::add_tags(&mut body, &input::registered_inputs()[index]);
+                format!("/devices/virtual/input/input{index}/{}", device.name)
+            }
         };
         Ok(uevent::UeventFile::new_node(device.fs.clone(), path, subsystem, body).into())
     }),
@@ -1001,10 +846,10 @@ const DEVICE_ATTRIBUTES: &[StaticEntry<DeviceAttributesDir>] = &[
     sysfs_entry!("subsystem", |device| {
         // /sys/class/<subsystem>, relative from the real devpath.
         // ClassRoot   depth: devices/virtual/<subsystem>/<name>          → 3 ups.
-        // InputInputN depth: devices/virtual/input/inputN/eventN         → 4 ups.
+        // Input depth: devices/virtual/input/inputN/eventN         → 4 ups.
         let ups = match device.parent_kind {
             ParentKind::ClassRoot => "../../../..",
-            ParentKind::InputInputN => "../../../../..",
+            ParentKind::Input(_) => "../../../../..",
         };
         let target = format!("{}/class/{}", ups, device.subsystem);
         Ok(sysfs_link(device.fs.clone(), move || Ok(target.clone())).into())
@@ -1017,8 +862,7 @@ const DEVICE_ATTRIBUTES: &[StaticEntry<DeviceAttributesDir>] = &[
                 let identity = gpu_identity().ok_or(VfsError::NotFound)?;
                 format!("../../../../devices/platform/{}", identity.device_name)
             }
-            (ParentKind::ClassRoot, _) => "..".to_owned(),
-            (ParentKind::InputInputN, _) => "..".to_owned(),
+            _ => "..".to_owned(),
         };
         Ok(sysfs_link(device.fs.clone(), move || Ok(target.clone())).into())
     }),

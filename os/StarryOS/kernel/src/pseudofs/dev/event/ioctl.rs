@@ -1,5 +1,5 @@
-use alloc::{string::ToString, vec, vec::Vec};
-use core::mem::offset_of;
+use alloc::{vec, vec::Vec};
+use core::{ffi::CStr, mem::offset_of};
 
 use ax_input::{EventType, InputDevice, InputDeviceId};
 use axfs_ng_vfs::{VfsError, VfsResult};
@@ -24,9 +24,9 @@ fn return_str(
     current: &crate::task::UserTaskRef,
     arg: usize,
     size: usize,
-    s: &str,
+    s: &CStr,
 ) -> VfsResult<usize> {
-    write_user_bytes(current, arg, size, s.as_bytes())
+    write_user_bytes(current, arg, size, s.to_bytes_with_nul())
 }
 
 fn return_zero_bits(
@@ -49,25 +49,12 @@ impl EventDevice {
         ty: u8,
     ) -> VfsResult<usize> {
         if ty == 0 {
-            write_user_bytes(current, arg, size, self.ev_bits.as_bytes())
-        } else {
-            let ty = EventType::from_repr(ty).ok_or(VfsError::InvalidInput)?;
-            let mut kernel_bits = vec![0; size];
-            {
-                let mut inner = self.inner.lock_irqsave();
-                match inner.device.get_event_bits(ty, &mut kernel_bits) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        debug!("No events for {ty:?}");
-                    }
-                    Err(err) => {
-                        warn!("Failed to get event bits: {err:?}");
-                    }
-                }
-            }
-            let bytes = size.min(ty.bits_count().div_ceil(8));
-            UserPtr::<u8>::from(arg).write_slice(current, &kernel_bits[..bytes])?;
-            Ok(bytes)
+            return write_user_bytes(current, arg, size, &self.info.events.to_ne_bytes());
+        }
+        let ty = EventType::from_repr(ty).ok_or(VfsError::InvalidInput)?;
+        match self.info.codes(ty) {
+            Some(bits) => write_user_bytes(current, arg, size, bits),
+            None => return_zero_bits(current, arg, size, ty.bits_count()),
         }
     }
 
@@ -83,7 +70,7 @@ impl EventDevice {
                 Ok(0)
             }
             EVIOCGID => {
-                let device_id = self.inner.lock_irqsave().device.device_id();
+                let device_id = self.info.product;
                 let user = UserPtr::<InputDeviceId>::from(arg);
                 user.write_field(
                     current,
@@ -126,34 +113,12 @@ impl EventDevice {
                     2 => {
                         #[allow(clippy::single_match)]
                         match nr {
-                            // EVIOCGNAME
-                            0x06 => {
-                                let name = self.inner.lock_irqsave().device.name().to_string();
-                                return return_str(current, arg, size, &name);
-                            }
-                            // EVIOCGPHYS
-                            0x07 => {
-                                let location = self
-                                    .inner
-                                    .lock_irqsave()
-                                    .device
-                                    .physical_location()
-                                    .to_string();
-                                return return_str(current, arg, size, &location);
-                            }
-                            // EVIOCGUNIQ
-                            0x08 => {
-                                let unique_id =
-                                    self.inner.lock_irqsave().device.unique_id().to_string();
-                                return return_str(current, arg, size, &unique_id);
-                            }
-                            // EVIOCGPROP — device property bitmap. libinput
-                            // uses INPUT_PROP_POINTER to keep the cursor
-                            // visible on absolute-axis pointing devices like
-                            // virtio-tablet; we synthesize the bit at probe
-                            // for any non-touchscreen with REL/ABS axes.
+                            // EVIOCGNAME, EVIOCGPHYS, EVIOCGUNIQ and EVIOCGPROP.
+                            0x06 => return return_str(current, arg, size, &self.info.name),
+                            0x07 => return return_str(current, arg, size, &self.info.phys),
+                            0x08 => return return_str(current, arg, size, &self.info.uniq),
                             0x09 => {
-                                return write_user_bytes(current, arg, size, &self.prop_bits);
+                                return write_user_bytes(current, arg, size, &self.info.properties);
                             }
                             // EVIOCGKEY
                             0x18 => {
@@ -214,7 +179,7 @@ impl EventDevice {
                             // virtio-drivers surfaces the same as Error::IoError
                             // (size==0 selector), so without this pre-check
                             // userspace would see EIO and reject the device.
-                            if !self.axis_supported(axis) {
+                            if !self.info.supports(EventType::Absolute, axis as usize) {
                                 return Err(VfsError::InvalidInput);
                             }
                             let info = match self.inner.lock_irqsave().device.get_abs_info(axis) {
