@@ -45,9 +45,9 @@ Type 'help' to see available commands
 axvisor:/$
 ```
 
-这时输入`echo AXVISOR_HOST_READY`应看到同名输出，输入 `vm list` 应看到 `No virtual machines found.`。默认`qemu-aarch64` 的 `vm_configs`为空，QEMU 配置也没有 `axvisor.vm_start`。
+这时输入 `echo AXVISOR_HOST_READY` 应看到同名输出，输入 `vm list` 应看到 `No virtual machines found.`。默认 `qemu-aarch64` 的 `vm_configs` 为空，QEMU 配置也没有 `axvisor.vm_start`。
 
-看到`axvisor:/$`只说明 AxVisor 宿主启动成功，还不能说明客户机启动成功。按 `Ctrl+A`，松开后再按 `x` 可以退出 QEMU。
+看到 `axvisor:/$` 只说明 AxVisor 宿主启动成功，还不能说明客户机启动成功。按 `Ctrl+A`，松开后再按 `x` 可以退出 QEMU。
 
 ### 1.2 RISC-V 64
 
@@ -83,7 +83,9 @@ cargo axvisor qemu
 
 ## 2. 客户机启动实验
 
-阶段一没有配置客户机，所以不会自动创建 VM。下面运行仓库已经维护的 AArch64 客户机用例：它的 `guest-builds.toml` 会先构建 ArceOS 客户机，用例的构建配置包含 `vm_configs`，QEMU 配置的`-append`包含 `axvisor.vm_start=1`，运行时还会自动进入`vm console 1`并检查完成标志。
+构建配置里的 `vm_configs` 只负责准备客户机资源，实际开机启动哪些客户机由宿主启动参数 `axvisor.vm_start` 决定。例如，如果构建配置的 `vm_configs` 列出了 VM 1 和 VM 2 的配置，在 QEMU 宿主 `-append` 或等效 `cmdline` 中加入 `axvisor.vm_start=1,2`，开机时才会创建并启动这两台客户机；只写 `axvisor.vm_start=1` 时只启动 VM 1；完全不写时保持零个客户机。
+
+阶段一没有配置客户机，所以不会自动创建 VM。下面运行仓库已经维护的 AArch64 客户机用例：它的 `guest-builds.toml` 会先构建 ArceOS 客户机，用例的构建配置包含 `vm_configs`，QEMU 配置的 `-append` 包含 `axvisor.vm_start=1`，运行时还会自动进入 `vm console 1` 并检查完成标志。
 
 ```bash
 cargo xtask axvisor test qemu \
@@ -141,7 +143,7 @@ picocom -b 1500000 /dev/ttyUSB0
 
 加入 `dialout` 组后要重新进入 WSL 会话才会生效。看到 U-Boot 输出和 `=>` 后，按 `Ctrl+A`，松开后按 `Ctrl+X` 退出 `picocom`；运行 `test uboot` 前必须关闭串口终端，否则会争用同一个串口。
 
-`test uboot` 用 `--uboot-config` 读取串口和网络配置。不传时使用仓库根目录的 `.uboot.toml`；文件不存在时自动生成，默认	只有 `/dev/ttyUSB0`、波特率 `115200`和串口传输。OrangePi 示例需要自己的波特率和网络设置，可在 `tmp/orangepi-5-plus-uboot.toml` 创建配置：
+`test uboot` 用 `--uboot-config` 读取串口和网络配置。不传时使用仓库根目录的 `.uboot.toml`；文件不存在时自动生成，默认只有 `/dev/ttyUSB0`、波特率 `115200` 和串口传输。OrangePi 示例需要自己的波特率和网络设置，可在 `tmp/orangepi-5-plus-uboot.toml` 创建配置：
 
 ```toml
 serial = "/dev/ttyUSB0"
@@ -167,7 +169,14 @@ tftpboot ${loadaddr} tftp-smoke.txt
 
 ### 3.2 运行与分阶段判定
 
-确认前面的准备步骤后，在仓库根目录运行：
+OrangePi 的 Linux VM 配置 `os/axvisor/configs/vms/orangepi-5-plus/linux-smp1.toml` 至少需要两项客户机资源：`${AXVISOR_GUEST_ASSETS}/linux/orangepi-5-plus` 是 Linux 客户机内核，`${AXVISOR_GUEST_ASSETS}/linux/initramfs.cpio` 是客户机 initramfs。运行命令前，要把这些资源放在构建环境能够读取的资产根目录下；如果使用的官方板卡镜像已经把它们放在板端 `/guest/linux/`，可以将资产根设为 `/guest`。
+
+```bash
+test -s "$AXVISOR_GUEST_ASSETS/linux/orangepi-5-plus"
+test -s "$AXVISOR_GUEST_ASSETS/linux/initramfs.cpio"
+```
+
+准备好资产后，在仓库根目录运行：
 
 ```bash
 export AXVISOR_GUEST_ASSETS="<已准备好的资产根>"
