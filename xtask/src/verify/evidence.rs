@@ -301,6 +301,61 @@ fn token_attribute_has_path(tokens: TokenStream) -> bool {
     idents.iter().any(|ident| ident == "path")
 }
 
+fn forwarded_attribute_trust_argument(tokens: &[TokenTree]) -> Option<&'static str> {
+    let mut segment: Vec<&TokenTree> = Vec::new();
+    for token in tokens {
+        if matches!(token, TokenTree::Punct(punct) if punct.as_char() == ',') {
+            if segment.len() == 1
+                && let TokenTree::Ident(ident) = segment[0]
+                && (ident == "trusted" || ident == "external")
+            {
+                return Some(if ident == "trusted" {
+                    "trusted"
+                } else {
+                    "external"
+                });
+            }
+            segment.clear();
+        } else {
+            segment.push(token);
+        }
+    }
+    if segment.len() == 1
+        && let TokenTree::Ident(ident) = segment[0]
+        && (ident == "trusted" || ident == "external")
+    {
+        return Some(if ident == "trusted" {
+            "trusted"
+        } else {
+            "external"
+        });
+    }
+    None
+}
+
+fn forwarded_path_argument(tokens: &[TokenTree]) -> bool {
+    let mut segment: Vec<&TokenTree> = Vec::new();
+    for token in tokens {
+        if matches!(token, TokenTree::Punct(punct) if punct.as_char() == ',') {
+            if matches!(
+                segment.as_slice(),
+                [TokenTree::Ident(ident), TokenTree::Punct(punct), ..]
+                    if *ident == "path" && punct.as_char() == '='
+            ) {
+                return true;
+            }
+            segment.clear();
+        } else {
+            segment.push(token);
+        }
+    }
+    matches!(
+        segment.as_slice(),
+        [TokenTree::Ident(ident), TokenTree::Punct(punct), ..]
+            if *ident == "path" && punct.as_char() == '='
+    )
+}
+
 fn qualified_trust_after(tokens: &[TokenTree], index: usize) -> Option<&'static str> {
     let TokenTree::Ident(ident) = &tokens[index] else {
         return None;
@@ -721,6 +776,24 @@ impl WalkContext<'_> {
 
     fn scan_macro_tokens(&mut self, tokens: TokenStream) {
         let tokens = tokens.into_iter().collect::<Vec<_>>();
+        if let Some(kind) = forwarded_attribute_trust_argument(&tokens) {
+            record_trust_attribute(
+                kind,
+                None,
+                self.relative,
+                self.audit,
+                self.allowed_external_traits,
+            );
+        }
+        if forwarded_path_argument(&tokens) {
+            self.audit.findings.push(Finding::new(
+                "incomplete",
+                format!(
+                    "cannot resolve #[path] forwarded through macro tokens in {}",
+                    self.relative.display()
+                ),
+            ));
+        }
         let mut index = 0;
         while index < tokens.len() {
             match &tokens[index] {
@@ -768,7 +841,7 @@ impl WalkContext<'_> {
                     }
                 }
                 TokenTree::Group(group) => self.scan_macro_tokens(group.stream()),
-                TokenTree::Ident(ident) => {
+                TokenTree::Ident(_) => {
                     if let Some(kind) = qualified_trust_after(&tokens, index) {
                         record_trust_attribute(
                             kind,
@@ -777,31 +850,6 @@ impl WalkContext<'_> {
                             self.audit,
                             self.allowed_external_traits,
                         );
-                    } else if ident == "trusted" || ident == "external" {
-                        record_trust_attribute(
-                            if ident == "trusted" {
-                                "trusted"
-                            } else {
-                                "external"
-                            },
-                            None,
-                            self.relative,
-                            self.audit,
-                            self.allowed_external_traits,
-                        );
-                    } else if ident == "path"
-                        && matches!(
-                            tokens.get(index + 1),
-                            Some(TokenTree::Punct(punct)) if punct.as_char() == '='
-                        )
-                    {
-                        self.audit.findings.push(Finding::new(
-                            "incomplete",
-                            format!(
-                                "cannot resolve #[path] forwarded through macro tokens in {}",
-                                self.relative.display()
-                            ),
-                        ));
                     }
                 }
                 TokenTree::Punct(_) | TokenTree::Literal(_) => {}
@@ -1823,6 +1871,21 @@ mod tests {
             "{:?}",
             audit.findings
         );
+    }
+
+    #[test]
+    fn source_audit_ignores_ordinary_external_macro_identifiers() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("src")).unwrap();
+        std::fs::write(
+            temp.path().join("src/lib.rs"),
+            "fn f() { assert_eq!(external.entries.len(), 1); }\n",
+        )
+        .unwrap();
+        let mut pkg = package(&["pkg::f"], &["pkg::proof"], &[]);
+        pkg.manifest_dir = temp.path().to_path_buf();
+        let audit = audit_source(&pkg);
+        assert!(audit.findings.is_empty(), "{:?}", audit.findings);
     }
 
     #[test]
