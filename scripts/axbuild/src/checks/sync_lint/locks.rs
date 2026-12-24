@@ -71,6 +71,10 @@ impl Policy {
                 }
                 let names = match dep.name.as_str() {
                     "lock_api" => &mut deps.lock_api,
+                    "spinning_top" => anyhow::bail!(
+                        "{}: spinning_top wraps lock_api outside the adapter boundary                          [foreign_lock_boundary]",
+                        package.manifest_path
+                    ),
                     "spin" => &mut deps.spin,
                     _ => continue,
                 };

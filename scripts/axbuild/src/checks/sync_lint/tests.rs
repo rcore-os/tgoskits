@@ -217,6 +217,10 @@ use crate::spin::Mutex;
     // A manifest-only change must fail even with an empty incremental source set.
     let unregistered = serde_json::json!({"axbuild": {"sync-lint": {"lock-adapters": {}}}});
     assert!(Policy::load(&unregistered, root, &packages).is_err());
+
+    let [mut wrapped] = packages;
+    wrapped.dependencies[0].name = "spinning_top".into();
+    assert!(Policy::load(&config, root, &[wrapped]).is_err());
 }
 
 #[test]
