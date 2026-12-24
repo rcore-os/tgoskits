@@ -37,6 +37,7 @@ mod irq;
 mod npt;
 mod policy;
 mod resource_pools;
+mod rfence;
 mod vm;
 pub(crate) use vm::RiscvVmPlan;
 
@@ -122,6 +123,7 @@ impl RiscvEntry {
                 context_id: arg as usize,
             },
             RiscvVmExit::SbiCall(call) => RiscvExit::SbiCall(call),
+            RiscvVmExit::RemoteFence(call) => RiscvExit::RemoteFence(call),
             RiscvVmExit::CpuDown => RiscvExit::CpuOff,
             RiscvVmExit::SbiStandby => RiscvExit::SbiStandby,
             RiscvVmExit::SystemDown => RiscvExit::SystemDown,
@@ -282,20 +284,36 @@ impl ArchOps for Riscv64Arch {
             .ok()
             .map(Vec::into_boxed_slice);
         }
-        if let RiscvExit::SbiCall(call) = exit
-            && !console::is_console_call(call)
-        {
-            let result = vcpu.forward_task_sbi(call).map_err(|error| {
-                crate::vcpu::map_vcpu_backend_error(
-                    "forward RISC-V SBI call",
-                    riscv_error_to_backend(error),
-                )
-            })?;
-            exit = RiscvExit::SbiResult {
-                error: result.error,
-                value: result.value,
-            };
-        }
+        let result = match exit {
+            RiscvExit::RemoteFence(call) => {
+                let mut result = rfence::handle(
+                    call,
+                    &entry.topology,
+                    crate::percpu::enabled_cpu_mask(),
+                    rfence::execute,
+                );
+                if result.is_ok() {
+                    vcpu.backend.record_remote_fence(call.function);
+                }
+                if let Some(a1) = call.legacy_a1 {
+                    result.value = a1;
+                }
+                result
+            }
+            RiscvExit::SbiCall(call) if !console::is_console_call(call) => {
+                vcpu.forward_task_sbi(call).map_err(|error| {
+                    crate::vcpu::map_vcpu_backend_error(
+                        "forward RISC-V SBI call",
+                        riscv_error_to_backend(error),
+                    )
+                })?
+            }
+            _ => return Ok(exit),
+        };
+        exit = RiscvExit::SbiResult {
+            error: result.error,
+            value: result.value,
+        };
         Ok(exit)
     }
 
@@ -356,7 +374,8 @@ impl ArchOps for Riscv64Arch {
                     width: riscv_access_width_to_ax(width),
                     data,
                 };
-                if !try_handle_mmio_write(services, vcpu_id, access)? {
+                let written = try_handle_mmio_write(services, vcpu_id, access)?;
+                if matches!(written, axdevice::DeviceWriteOutcome::Unmapped) {
                     // No device accepted the decoded store; report the
                     // original nested page fault with the instruction pointer
                     // still parked on the store.
@@ -370,9 +389,25 @@ impl ArchOps for Riscv64Arch {
                 }
                 // Retire the completed store by stepping over it; it has no
                 // destination register.
-                Ok(VcpuAction::Reenter(
-                    RiscvCompletion::default().retire(advance),
-                ))
+                let completion = RiscvCompletion::default().retire(advance);
+                match written {
+                    axdevice::DeviceWriteOutcome::Complete => Ok(VcpuAction::Reenter(completion)),
+                    // The store is not guest-visible yet: the vCPU holds this
+                    // architecture's retirement until the control owner
+                    // confirms that exact transition was published.
+                    axdevice::DeviceWriteOutcome::OwnedConfig(pending) => {
+                        Ok(VcpuAction::ControlPending {
+                            request: GuestRequest::OwnedConfigWrite(pending),
+                            completion,
+                        })
+                    }
+                    axdevice::DeviceWriteOutcome::Unmapped => {
+                        Ok(VcpuAction::Control(GuestRequest::NestedFault {
+                            addr: riscv_guest_phys_addr_to_ax(addr),
+                            access_flags: MappingFlags::WRITE,
+                        }))
+                    }
+                }
             }
             RiscvExit::NestedPageFault { addr, access_flags } => {
                 Ok(VcpuAction::Control(GuestRequest::NestedFault {
@@ -422,6 +457,10 @@ impl ArchOps for Riscv64Arch {
                 abi: HyperCallAbi::native(),
             })),
             RiscvExit::SbiCall(call) => Ok(VcpuAction::Reenter(console::handle(call, services))),
+            RiscvExit::RemoteFence(_) => Err(AxVmError::invalid_state(
+                "handle RISC-V exit",
+                "remote fence was not completed by the vCPU owner",
+            )),
             RiscvExit::SbiResult { error, value } => {
                 Ok(VcpuAction::Reenter(RiscvCompletion::SbiRet {
                     error,
@@ -737,6 +776,7 @@ fn riscv_result<T>(result: RiscvVcpuResult<T>) -> BackendResult<T> {
 
 fn riscv_error_to_backend(err: RiscvVcpuError) -> BackendError {
     match err {
+        RiscvVcpuError::OutOfMemory => BackendError::OutOfMemory,
         RiscvVcpuError::InvalidInput => BackendError::InvalidInput,
         RiscvVcpuError::Unsupported => BackendError::Unsupported,
         RiscvVcpuError::BadState => BackendError::InvalidState,
@@ -839,9 +879,9 @@ mod tests {
 fn cpu_virtualization_error(error: ax_cpu::virtualization::VirtualizationError) -> BackendError {
     use ax_cpu::virtualization::VirtualizationError;
     match error {
-        VirtualizationError::InvalidRoot | VirtualizationError::InvalidVector => {
-            BackendError::InvalidInput
-        }
+        VirtualizationError::InvalidRoot
+        | VirtualizationError::InvalidVector
+        | VirtualizationError::InvalidVectorState => BackendError::InvalidInput,
         VirtualizationError::Unavailable
         | VirtualizationError::UnsupportedPaging
         | VirtualizationError::UnsupportedTimer => BackendError::Unsupported,

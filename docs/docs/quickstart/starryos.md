@@ -6,6 +6,8 @@ title: "StarryOS 快速上手"
 
 # StarryOS 快速上手
 
+先完成[环境准备](./overview.md)，并确认当前目录是 TGOSKits 仓库根目录（其中包含 `Cargo.toml` 和 `.cargo/config.toml`）。本页以下命令都在仓库根目录执行。
+
 StarryOS 通过板卡配置确定目标架构、平台 feature 和运行参数。`cargo starry config ls` 列出配置名称，`cargo starry defconfig BOARD_NAME` 将选中配置写入默认构建配置和命令快照，后续 `build`、`qemu`、`uboot` 或 `board` 命令沿用该配置。
 
 ```mermaid
@@ -34,9 +36,44 @@ cargo starry defconfig qemu-riscv64
 
 完成 `defconfig` 后，后续命令通常不需要再重复传 `--config`、`--target` 或 `--arch`。`quick-start` 是旧的便捷入口，后续会废弃；新的快速上手路径请使用 `config ls`、`defconfig` 和常规 `cargo starry` 子命令。
 
+### 1.1 手动构建工具检查（Ubuntu / WSL）
+
+使用预构建容器时可以跳过本节。直接在 Ubuntu 或 WSL 中构建时，按目标选择检查所需工具。
+
+**QEMU 预设**
+
+QEMU 预设（如 `qemu-riscv64`）构建时会把 ELF 转成 `.bin`，需要 `rust-objcopy`：
+
+```bash
+rust-objcopy --version
+```
+
+`rust-toolchain.toml` 已声明 `llvm-tools` 组件，进入仓库目录时 rustup 会自动安装。若 `rust-objcopy` 仍不可用，执行 `rustup component add llvm-tools` 和 `cargo install cargo-binutils --locked`。
+
+**LicheeRV-Nano-SG2002 等声明了 `fit_its` 的板卡预设**
+
+这些预设构建时会生成 FIT 镜像，需要 `mkimage` 和 `dtc`。`mkimage -f` 生成 FIT 时会调用 `dtc`，两者都要安装：
+
+```bash
+sudo apt install -y u-boot-tools device-tree-compiler
+mkimage -V
+dtc --version
+```
+
+`riscv64-linux-musl-gcc` 不是 `cargo starry build` 的必需工具，本页的 QEMU 和 SG2002 构建都不需要它；只有进行本机交叉编译 C 应用或 `cargo starry perf` 等额外场景时才需要准备 RISC-V musl 工具链，或改用预构建容器。
+
+不要用 `sudo` 运行 `cargo starry` 命令。
+
 ## 2. QEMU 快速启动
 
-StarryOS 的 QEMU 启动通常包含 rootfs。当前 `qemu` 路径会在缺少 rootfs 时自动补齐，也可以显式先执行 `rootfs`。
+StarryOS 的 QEMU 启动需要两部分产物：
+
+- **rootfs**：用户态使用的根文件系统镜像。`cargo starry rootfs --arch <arch>` 会下载并准备默认的 Alpine rootfs；`cargo starry qemu` 在缺少 rootfs 时会自动准备，因此通常不需要单独执行它。
+- **内核镜像**：`cargo starry build` 编译 StarryOS 内核。`cargo starry qemu` 也会自动构建，只有在需要单独检查构建结果时才显式执行 `build`。
+
+因此最简单的启动路径是 `cargo starry defconfig <预设>` 加 `cargo starry qemu`；想观察每一步时，再按下文的分步命令依次执行 `rootfs`、`build`、`qemu`。
+
+启动成功时，串口会先输出内核日志，随后出现 shell 提示符 `root@starry:~#`，此时已进入系统，可以输入 `ls` 等命令。按 `Ctrl+A`、松开后再按 `x` 可以退出 QEMU 回到终端；`Ctrl+A` 后按 `h` 查看快捷键。
 
 ### 2.1 RISC-V 64
 
@@ -113,6 +150,23 @@ cargo starry qemu
 > `starry rootfs` 当前使用 `--arch`，不是 `--target`。  
 > `starry qemu` 的 `--target` 可接受完整 target triple，也可接受简写架构名。
 
+### 2.5 离线启动
+
+如果 `cargo starry qemu` 在同步镜像索引或下载 rootfs 时提示 `failed to request`，可以先在能访问 GitHub 的机器上准备同架构镜像。以 RISC-V 64 为例，在已配置好工具链的 TGOSKits 仓库根目录执行以下命令，等待 `rootfs ready at` 输出镜像路径。
+
+```bash
+cargo starry rootfs --arch riscv64
+```
+
+将该路径下已解压的 `rootfs-riscv64-alpine.img` 复制到离线机器的仓库根目录。离线机器需要提前装好 QEMU、工具链和构建依赖。选好相同架构的预设后，使用带目录前缀的路径启动。
+
+```bash
+cargo starry defconfig qemu-riscv64
+cargo starry qemu --rootfs ./rootfs-riscv64-alpine.img --rootfs-write-policy discard
+```
+
+保留文件名前的 `./`。单独传文件名或 `alpine` 会按[托管镜像](../rootfs/overview.md)解析，仍需访问镜像索引。自备镜像应放在 `target/axbuild/rootfs` 和自定义的 `TGOS_IMAGE_EXTRACT_DIR` 之外。`discard` 将本次写入留在临时快照中，省略该选项时，显式指定的镜像会保留客户机写入。
+
 ## 3. 开发板快速启动
 
 开发板路径复用 `cargo starry defconfig BOARD_NAME` 选择构建配置，但 rootfs 来源、镜像传输方式和启动固件由具体硬件决定。以下三种板卡分别覆盖 LoongArch64 SATA、RISC-V SD 卡和 ostool-server 管理路径，不能互换 U-Boot 地址或根设备参数。
@@ -149,7 +203,7 @@ cargo starry defconfig ls2k1000
 cargo starry build
 ```
 
-也可以不修改默认配置，直接显式指定配置文件：
+也可以不修改默认配置，直接选择内置构建预设：
 
 ```bash
 cargo starry build \
@@ -272,7 +326,7 @@ cargo starry defconfig licheerv-nano-sg2002
 cargo starry build
 ```
 
-也可以不修改默认配置，直接显式指定配置文件：
+也可以不修改默认配置，直接选择内置构建预设：
 
 ```bash
 cargo starry build \
@@ -360,3 +414,30 @@ cargo starry test board --board visionfive2 --server "${OSTOOL_SERVER:?set OSTOO
 ```
 
 详细说明见：[StarryOS 测试套件设计](/docs/build/starry/test)
+
+## 5. 常见问题
+
+### 5.1 `Compiling` 阶段提示无法删除旧文件
+
+通常是因为之前用 `root` 或 `sudo` 运行过构建，`target/` 里留下了属于 `root` 的文件。先检查：
+
+```bash
+find target -user root -print
+```
+
+再把这些文件的所有者改回当前用户：
+
+```bash
+sudo chown -R "$(id -u):$(id -g)" target
+```
+
+### 5.2 已经出现 `Running ... defconfig` 才报错
+
+`defconfig` 阶段会写默认配置和命令快照。此时检查 `tmp/` 和 `tmp/axbuild/` 中是否有属于 `root` 的条目：
+
+```bash
+find tmp -user root -print
+sudo chown -R "$(id -u):$(id -g)" tmp
+```
+
+修正后重新执行原命令。不要用 `sudo` 运行 `cargo starry`，以免再次产生归属为 `root` 的构建产物。

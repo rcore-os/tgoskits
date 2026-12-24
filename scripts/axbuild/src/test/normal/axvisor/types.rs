@@ -3,7 +3,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use ostool::{build::config::Cargo, run::qemu::QemuConfig};
+use ostool::{
+    build::config::Cargo,
+    run::{ShellCheckStep, qemu::QemuConfig},
+};
 use serde::Deserialize;
 
 use crate::{
@@ -54,6 +57,47 @@ impl board_test::BoardTestGroupInfo for BoardTestGroup {
     fn board_name(&self) -> &str {
         &self.board_name
     }
+}
+
+/// AxVisor runtime fields that do not belong to the native QEMU configuration.
+#[derive(Deserialize)]
+pub(super) struct AxvisorCheckConfig {
+    pub(super) host_http_probe: Option<AxvisorHttpProbeConfig>,
+    #[serde(default)]
+    pub(super) case_cleanup_steps: Vec<CaseCleanupStep>,
+    #[serde(default = "default_cleanup_timeout")]
+    pub(super) cleanup_timeout: u64,
+}
+
+pub(super) struct CaseCleanupStep {
+    pub(super) step: ShellCheckStep,
+    pub(super) after_shell_cmd: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for CaseCleanupStep {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+
+        let mut fields = toml::Table::deserialize(deserializer)?;
+        let after_shell_cmd = fields
+            .remove("after_shell_cmd")
+            .map(toml::Value::try_into)
+            .transpose()
+            .map_err(D::Error::custom)?;
+        let step = toml::Value::Table(fields)
+            .try_into()
+            .map_err(D::Error::custom)?;
+        Ok(Self {
+            step,
+            after_shell_cmd,
+        })
+    }
+}
+
+pub(super) const CLEANUP_FIELDS: [&str; 2] = ["case_cleanup_steps", "cleanup_timeout"];
+
+fn default_cleanup_timeout() -> u64 {
+    5
 }
 
 /// Host-side probe configuration for the AxVisor management HTTP control plane.

@@ -5,22 +5,34 @@ use super::*;
 /// Stable directory-entry type independent from VFS or Linux ABI enums.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DirectoryEntryType {
+    /// Entry has no recorded file type (on-disk code `0`).
     Unknown,
+    /// Entry refers to a regular file.
     RegularFile,
+    /// Entry refers to a directory.
     Directory,
+    /// Entry refers to a character device.
     CharacterDevice,
+    /// Entry refers to a block device.
     BlockDevice,
+    /// Entry refers to a FIFO.
     Fifo,
+    /// Entry refers to a Unix-domain socket.
     Socket,
+    /// Entry refers to a symbolic link.
     Symlink,
 }
 
 /// Special inode kind accepted by the portable core.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpecialInodeKind {
+    /// Character device identified by the supplied device number.
     CharacterDevice(DeviceNumber),
+    /// Block device identified by the supplied device number.
     BlockDevice(DeviceNumber),
+    /// Named pipe that carries no device number payload.
     Fifo,
+    /// Unix-domain socket that carries no device number payload.
     Socket,
 }
 
@@ -72,8 +84,11 @@ impl DirectoryEntryType {
 /// One directory record returned by [`Ext4::read_directory`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectoryEntry {
+    /// Inode referenced by this directory entry.
     pub inode: InodeNumber,
+    /// Stable file type decoded from the on-disk entry.
     pub file_type: DirectoryEntryType,
+    /// Raw entry name bytes without trailing NUL padding.
     pub name: Vec<u8>,
     /// Cursor of the next record.
     pub next_cursor: DirectoryCursor,
@@ -89,11 +104,17 @@ pub enum DirectoryCursor {
     /// Begin enumeration from the first visible record.
     Start,
     /// Resume a linear directory at an on-disk byte offset.
-    Linear { offset: u64 },
+    Linear {
+        /// Byte offset in the directory data where the next record scan begins.
+        offset: u64,
+    },
     /// Resume an indexed directory at a hash and exact-collision ordinal.
     HTree {
+        /// Major portion of the ext4 directory hash, which must be even.
         major: u32,
+        /// Minor portion of the ext4 directory hash.
         minor: u32,
+        /// Zero-based ordinal among entries that share the same hash.
         collision: u32,
     },
     /// Enumeration has reached end of directory.
@@ -127,6 +148,7 @@ impl DirectoryReader {
         }
     }
 
+    /// Returns the inode number of the directory this reader enumerates.
     pub const fn directory(&self) -> InodeNumber {
         self.directory
     }

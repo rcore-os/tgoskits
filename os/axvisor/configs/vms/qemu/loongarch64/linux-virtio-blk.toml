@@ -12,8 +12,8 @@ ramdisk_load_addr = 0x0800_0000
 boot_protocol = "direct"
 cmdline = "console=ttyS0,115200 earlycon=uart8250,mmio,0x1fe001e0,115200 rdinit=/init devtmpfs.mount=1 nokaslr swiotlb=1024 pci=nomsi"
 memory_regions = [
-    [0x0000_0000, 0x1000_0000, 0x7, 0],
-    [0x8000_0000, 0x3000_0000, 0x7, 0],
+    { gpa = 0x0000_0000, size = 0x1000_0000 },
+    { gpa = 0x8000_0000, size = 0x3000_0000 },
 ]
 
 [devices]

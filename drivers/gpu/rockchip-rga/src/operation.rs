@@ -1,22 +1,39 @@
 //! Typed, validated RGA operations (PR-1 scope: Copy and Fill on a single contiguous plane).
+use rdif_image::{
+    FourCc, ImageFormat, LayoutError, PlaneLayout, RowPadding, Size, linear_plane_range,
+};
+
 use crate::error::{Result, RgaError};
 
+/// Minimum accepted image width or height in pixels.
 pub const MIN_DIMENSION: u32 = 2;
+/// Maximum accepted image plane width or height in pixels.
 pub const MAX_DIMENSION: u32 = 8192;
 /// RGA2 destination max (smaller than src's 8192 — the DST_ACT_INFO field is 12-bit). CONFIRM ON BOARD.
 pub const DST_MAX_DIMENSION: u32 = 4096;
 
+/// Pixel layout of one RGA image plane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelFormat {
+    /// Packed 32-bit RGBA in byte order R, G, B, A.
     Rgba8888,
+    /// Packed 32-bit RGBX in byte order R, G, B, unused.
     Rgbx8888,
+    /// Packed 32-bit BGRA in byte order B, G, R, A.
     Bgra8888,
+    /// Packed 32-bit ABGR in byte order A, B, G, R.
     Abgr8888,
+    /// Packed 24-bit RGB in byte order R, G, B.
     Rgb888,
+    /// Packed 24-bit BGR in byte order B, G, R.
     Bgr888,
+    /// Packed 16-bit RGB565 with 5:6:5 channel bits.
     Rgb565,
+    /// Semiplanar 4:2:0 YCbCr with an interleaved Cb/Cr chroma plane.
     Nv12,
+    /// Semiplanar 4:2:0 YCrCb with an interleaved Cr/Cb chroma plane.
     Nv21,
+    /// Semiplanar 4:2:2 YCbCr with a full-height interleaved Cb/Cr plane.
     Nv16,
     /// Packed YUV 4:2:2, byte order Y0:Cb0:Y1:Cr0. Single-plane, interleaved.
     /// RGA2 hw format 0x7, cbcr_swp=0, rb_swp=1 (kernel rga2_reg_info.c:268).
@@ -26,6 +43,26 @@ pub enum PixelFormat {
 }
 
 impl PixelFormat {
+    /// The equivalent FourCC in memory byte order.
+    pub const fn storage_format(self) -> FourCc {
+        // RGA names the bytes in memory order, whereas FourCC RGB formats
+        // name the components from the most to the least significant bits.
+        match self {
+            Self::Rgba8888 => FourCc::ABGR8888,
+            Self::Rgbx8888 => FourCc::XBGR8888,
+            Self::Bgra8888 => FourCc::ARGB8888,
+            Self::Abgr8888 => FourCc::RGBA8888,
+            Self::Rgb888 => FourCc::BGR888,
+            Self::Bgr888 => FourCc::RGB888,
+            Self::Rgb565 => FourCc::RGB565,
+            Self::Nv12 => FourCc::NV12,
+            Self::Nv21 => FourCc::NV21,
+            Self::Nv16 => FourCc::NV16,
+            Self::Yuyv422 => FourCc::YUYV,
+            Self::Uyvy422 => FourCc::UYVY,
+        }
+    }
+
     /// Bytes per pixel of the luma/packed plane (row-stride + base-offset math).
     /// Semiplanar YUV reports its Y-plane bpp (1).
     pub const fn bytes_per_pixel(self) -> u32 {
@@ -37,6 +74,7 @@ impl PixelFormat {
         }
     }
 
+    /// Returns `true` for semiplanar or packed YUV formats.
     pub const fn is_yuv(self) -> bool {
         matches!(
             self,
@@ -69,27 +107,33 @@ impl PixelFormat {
 /// A windowed region within a surface (mirrors librga `im_rect`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rect {
+    /// Horizontal pixel offset of the rectangle's left edge within the surface.
     pub x: u32,
+    /// Vertical pixel offset of the rectangle's top edge within the surface.
     pub y: u32,
+    /// Rectangle width in pixels; must be non-zero.
     pub width: u32,
+    /// Rectangle height in pixels; must be non-zero.
     pub height: u32,
 }
 
-/// YUV↔RGB colour-space standard. Maps to RGA2 SRC_INFO.csc_mode 1/2/3.
-/// CONFIRM ON BOARD: the csc_mode value↔standard map (vendor/TRM ambiguous).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CscStandard {
-    Bt601Limited,
-    Bt601Full,
-    Bt709Limited,
-}
+/// YUV↔RGB colour-space standard, re-exported from the portable blit interface.
+///
+/// The RGA2 backend encodes it in `SRC_INFO.csc_mode`; the exact
+/// value↔standard map is confirmed on board, since the vendor documentation is
+/// ambiguous.
+pub use rdif_blit::CscStandard;
 
 /// One contiguous image plane backed by a DMA buffer (physical base supplied at submit time).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageDesc {
+    /// Visible width of the plane in pixels.
     pub width: u32,
+    /// Visible height of the plane in pixels.
     pub height: u32,
+    /// Row pitch in bytes; at least `width * bytes_per_pixel` and 4-byte aligned.
     pub stride_bytes: u32,
+    /// Pixel layout used to interpret the plane bytes.
     pub format: PixelFormat,
     /// Device (bus) physical address of the plane. 32-bit reachable (DMA mask = u32::MAX in PR-1).
     pub phys_addr: u64,
@@ -138,77 +182,70 @@ impl ImageDesc {
         }
     }
 
+    /// Validates dimensions, stride, plane layout, and 32-bit DMA reachability.
+    ///
+    /// The width and height must be in [`MIN_DIMENSION`]`..=[`MAX_DIMENSION`], the stride must
+    /// hold one row and be a multiple of four bytes, and luma/RGB and chroma extents must end at
+    /// or below `u32::MAX`. Non-semiplanar formats must not set `uv_phys_addr`; semiplanar
+    /// formats require it, and 4:2:0 formats require an even height. Returns [`RgaError::Invalid`]
+    /// for violations and [`RgaError::Overflow`] if checked extent arithmetic overflows.
     pub fn validate(self) -> Result<()> {
         if !(MIN_DIMENSION..=MAX_DIMENSION).contains(&self.width)
             || !(MIN_DIMENSION..=MAX_DIMENSION).contains(&self.height)
         {
             return Err(RgaError::Invalid);
         }
-        let min_stride = self
-            .width
-            .checked_mul(self.format.bytes_per_pixel())
-            .ok_or(RgaError::Overflow)?;
-        if self.stride_bytes < min_stride || !self.stride_bytes.is_multiple_of(4) {
+        if !self.stride_bytes.is_multiple_of(4) {
             return Err(RgaError::Invalid);
         }
-        // Total byte extent must not overflow 32-bit reachable space (PR-1 contiguous + 32-bit mask).
-        let extent = (self.stride_bytes as u64)
-            .checked_mul(self.height as u64)
-            .ok_or(RgaError::Overflow)?;
-        let end = self
-            .phys_addr
-            .checked_add(extent)
-            .ok_or(RgaError::Overflow)?;
-        if end > u32::MAX as u64 {
-            return Err(RgaError::Invalid);
-        }
-
-        // Packed YUV: single-plane, no UV base required.
-        if self.format.is_packed_yuv() && self.uv_phys_addr.is_some() {
-            return Err(RgaError::Invalid); // packed format must not carry a UV base
-        }
-
-        // Semiplanar YUV requires a chroma plane base; its extent must also fit 32-bit.
-        if self.format.is_semiplanar() {
-            let uv = self.uv_phys_addr.ok_or(RgaError::Invalid)?;
-            // 4:2:0 chroma is half-height; height must be even so chroma rows are exact.
-            if !matches!(self.format, PixelFormat::Nv16) && !self.height.is_multiple_of(2) {
+        let extents = self.plane_extents()?;
+        let check_bus_range = |base: u64, extent| {
+            let end = base.checked_add(extent).ok_or(RgaError::Overflow)?;
+            if end > u64::from(u32::MAX) {
                 return Err(RgaError::Invalid);
             }
-            let uv_rows = self.height / self.format.chroma_v_subsampling();
-            let uv_extent = (self.stride_bytes as u64)
-                .checked_mul(uv_rows as u64)
-                .ok_or(RgaError::Overflow)?;
-            let uv_end = uv.checked_add(uv_extent).ok_or(RgaError::Overflow)?;
-            if uv_end > u32::MAX as u64 {
-                return Err(RgaError::Invalid);
-            }
-        } else if self.uv_phys_addr.is_some() {
-            return Err(RgaError::Invalid); // packed format must not carry a UV base
+            Ok(())
+        };
+        check_bus_range(self.phys_addr, extents.y)?;
+        match (self.uv_phys_addr, extents.uv) {
+            (Some(base), Some(extent)) => check_bus_range(base, extent)?,
+            (None, None) => {}
+            _ => return Err(RgaError::Invalid),
         }
-
         Ok(())
     }
 
-    /// Byte extents the engine may address from each plane base — the full virtual plane
-    /// (`stride_bytes * height` for luma/RGB, `stride_bytes * chroma_rows` for semiplanar
-    /// chroma). The caller checks these against the imported buffer length so a plane cannot
-    /// DMA past its buffer. Uses the same formulas as [`Self::validate`].
+    /// Byte extents the engine may address from each plane base, including
+    /// end-of-row padding. These must fit inside the imported buffer.
     pub fn plane_extents(&self) -> Result<PlaneExtents> {
-        let y = (self.stride_bytes as u64)
-            .checked_mul(self.height as u64)
-            .ok_or(RgaError::Overflow)?;
-        let uv = if self.format.is_semiplanar() {
-            let uv_rows = self.height / self.format.chroma_v_subsampling();
-            Some(
-                (self.stride_bytes as u64)
-                    .checked_mul(uv_rows as u64)
-                    .ok_or(RgaError::Overflow)?,
-            )
-        } else {
-            None
+        if !self
+            .height
+            .is_multiple_of(self.format.chroma_v_subsampling())
+        {
+            return Err(RgaError::Invalid);
+        }
+        let size = Size {
+            width: self.width,
+            height: self.height,
         };
-        Ok(PlaneExtents { y, uv })
+        let format = ImageFormat::linear(self.format.storage_format());
+        let plane = PlaneLayout {
+            stride: self.stride_bytes,
+            offset: 0,
+            memory_index: 0,
+        };
+        let extent = |index| {
+            linear_plane_range(size, format, index, plane, RowPadding::FullStride)
+                .map(|range| range.end)
+                .map_err(|error| match error {
+                    LayoutError::Overflow => RgaError::Overflow,
+                    _ => RgaError::Invalid,
+                })
+        };
+        Ok(PlaneExtents {
+            y: extent(0)?,
+            uv: self.format.is_semiplanar().then(|| extent(1)).transpose()?,
+        })
     }
 }
 
@@ -234,15 +271,23 @@ fn check_scale(src_dim: u32, dst_dim: u32) -> Result<()> {
 /// General single-pass blit: crop (`src_rect`) → scale → place (`dst_rect`), with optional CSC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Blit {
+    /// Source image whose `src_rect` window is read.
     pub src: ImageDesc,
+    /// Destination image into which the scaled result is written at `dst_rect`.
     pub dst: ImageDesc,
+    /// Source crop window in pixels; must lie inside `src`.
     pub src_rect: Rect,
+    /// Destination placement window in pixels; must lie inside `dst`.
     pub dst_rect: Rect,
     /// `Some` only when the format pair crosses YUV↔RGB.
     pub csc: Option<CscStandard>,
 }
 
 impl Blit {
+    /// Creates a blit from explicit source/destination windows and an optional CSC standard.
+    ///
+    /// This constructor does not validate its inputs; call [`Self::validate`] or submit the
+    /// operation through [`crate::RgaCore::start`].
     pub fn new(
         src: ImageDesc,
         dst: ImageDesc,
@@ -296,6 +341,13 @@ impl Blit {
         )
     }
 
+    /// Validates both images, rectangles, scaling bounds, and color-space compatibility.
+    ///
+    /// Destination dimensions may not exceed [`DST_MAX_DIMENSION`], and each scaled axis must
+    /// stay within a 16x ratio. Packed YUV destinations are unsupported. A YUV/RGB format
+    /// crossing requires `csc`, while RGB-to-RGB and YUV-to-YUV operations must omit it. Returns
+    /// [`RgaError::Unsupported`] for disallowed format pairs or scale ratios, and
+    /// [`RgaError::Invalid`] or [`RgaError::Overflow`] for invalid geometry.
     pub fn validate(&self) -> Result<()> {
         self.src.validate()?;
         self.dst.validate()?;
@@ -332,17 +384,36 @@ impl Blit {
     }
 }
 
+/// A 2D image operation submitted to an RGA core.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RgaOperation {
     /// Same-size, same-format blit.
-    Copy { src: ImageDesc, dst: ImageDesc },
+    Copy {
+        /// Source image; dimensions and format must match `dst`.
+        src: ImageDesc,
+        /// Destination image; dimensions and format must match `src`.
+        dst: ImageDesc,
+    },
     /// Solid-color rectangle fill of the whole destination. `color` is packed in dst format order.
-    Fill { dst: ImageDesc, color: u32 },
+    Fill {
+        /// Destination surface filled across its full width and height.
+        dst: ImageDesc,
+        /// Packed color in destination channel order, written to every destination pixel.
+        color: u32,
+    },
     /// General blit: crop/scale/place with optional CSC (encoding implemented in Phase D Task D4).
-    Blit(Blit),
+    Blit(
+        /// Crop, scale, placement, and optional color-space conversion parameters.
+        Blit,
+    ),
 }
 
 impl RgaOperation {
+    /// Validates the operation against its shape-specific constraints.
+    ///
+    /// Copy requires identical dimensions and formats; fill validates only its destination; blit
+    /// delegates to [`Blit::validate`]. Returns [`RgaError::Invalid`] or [`RgaError::Overflow`]
+    /// for invalid geometry and [`RgaError::Unsupported`] for unsupported format conversions.
     pub fn validate(&self) -> Result<()> {
         match self {
             RgaOperation::Copy { src, dst } => {

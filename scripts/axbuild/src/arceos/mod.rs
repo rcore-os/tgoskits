@@ -212,6 +212,13 @@ impl ArceOS {
     fn config(&mut self, args: ArgsConfig) -> anyhow::Result<()> {
         match args.command {
             ConfigCommand::Ls => {
+                if std::env::var_os("TG_CATALOG_JSON").is_some() {
+                    let presets=config::presets::PRESETS.iter().map(|p|serde_json::json!({
+                        "name": p.name,"board":p.common.board.id,"target":p.common.board.target
+                    })).collect::<Vec<_>>();
+                    println!("{}", serde_json::to_string(&presets)?);
+                    return Ok(());
+                }
                 for preset in config::presets::PRESETS {
                     println!(
                         "{} {} {}",
@@ -442,7 +449,23 @@ impl ArceOS {
         // Keep this distinct from the image-managed rootfs used by StarryOS and
         // Axvisor until their runtime filesystem contracts are unified.
         crate::execution::qemu::apply_smp_qemu_arg(&mut qemu, request.smp);
+        if let Some(case_dir) = request.qemu_config.as_deref().and_then(Path::parent) {
+            crate::execution::qemu::prepare_host_initramfs(
+                self.app.workspace_root(),
+                self.app.target_dir(),
+                case_dir,
+                &request.arch,
+                &mut qemu,
+            )?;
+        }
         rootfs::prepare_default_qemu_fat32_rootfs(self.app.workspace_root(), &qemu)?;
+        rootfs::ensure_managed_qemu_rootfs_images(
+            self.app.workspace_root(),
+            self.app.target_dir(),
+            &request.arch,
+            &qemu,
+        )
+        .await?;
         let _host_http_server = start_qemu_host_http_server(&request)?;
         self.app
             .qemu(

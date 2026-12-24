@@ -4,14 +4,22 @@ bitflags! {
     /// Stable event classes exchanged between a UART and its runtime.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct SerialEventSet: u32 {
+        /// Receive data is available in the UART FIFO.
         const RX_DATA      = 1 << 0;
+        /// The receive FIFO did not fill and a receive timeout expired.
         const RX_TIMEOUT   = 1 << 1;
+        /// A receive line error or break condition is available.
         const RX_STATUS    = 1 << 2;
+        /// The transmitter FIFO has room for more data.
         const TX_SPACE     = 1 << 3;
+        /// A modem status input changed.
         const MODEM_STATUS = 1 << 4;
+        /// Busy-detect logic observed line activity.
         const BUSY_DETECT  = 1 << 5;
+        /// The UART reported an internal or line fault.
         const FAULT        = 1 << 6;
 
+        /// Any receive-side source (`RX_DATA`, `RX_TIMEOUT`, or `RX_STATUS`).
         const RX = Self::RX_DATA.bits() | Self::RX_TIMEOUT.bits() | Self::RX_STATUS.bits();
     }
 }
@@ -32,9 +40,13 @@ bitflags! {
     /// RX error state reported by the IRQ endpoint while buffering samples.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct RxErrorFlags: u32 {
+        /// A break condition was detected on the receive line.
         const BREAK   = 1 << 0;
+        /// A parity error was detected in a received frame.
         const PARITY  = 1 << 1;
+        /// A framing error was detected in a received frame.
         const FRAMING = 1 << 2;
+        /// Receive data was lost because the FIFO was full.
         const OVERRUN = 1 << 3;
     }
 }
@@ -42,26 +54,36 @@ bitflags! {
 /// Stable event produced by an IRQ-owned UART endpoint.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SerialIrqEvent {
+    /// Event classes reported by the UART for this interrupt.
     pub events: SerialEventSet,
+    /// Receive error conditions observed during this interrupt.
     pub rx_errors: RxErrorFlags,
     /// Sources masked by the IRQ endpoint and awaiting task-side rearm.
     pub rearm: SerialEventSet,
 }
 
+/// Primary error classification for one normalized receive sample.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RxFlag {
+    /// The sample is a valid byte with no line error.
     #[default]
     Normal,
+    /// The sample represents a break condition.
     Break,
+    /// The sample had a parity error.
     Parity,
+    /// The sample had a framing error.
     Framing,
 }
 
 /// One hardware receive sample. Runtime channel policy is intentionally absent.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RxSample {
+    /// Received byte, or `None` when no byte accompanies an error.
     pub byte: Option<u8>,
+    /// Primary receive error classification.
     pub flag: RxFlag,
+    /// Whether receive overrun occurred while obtaining this sample.
     pub overrun: bool,
 }
 
@@ -133,7 +155,9 @@ impl Default for IrqRxBatch {
 /// Complete value returned by one UART hard-IRQ pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SerialIrqReport {
+    /// Event classes and rearm state for the interrupt.
     pub event: SerialIrqEvent,
+    /// Bounded receive samples extracted during the pass.
     pub rx: IrqRxBatch,
 }
 

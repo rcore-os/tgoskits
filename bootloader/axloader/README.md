@@ -62,6 +62,16 @@ move 后核对一次长度和摘要，任务只向 backend 借用不可变文件
 只有文件和 handoff 准备成功、`202 ready_to_handoff` 完整写出后，才停止控制面并
 进入内核；202 写失败会析构本次 execution，原 ready 事务仍可再次 start。
 
+原生 UEFI TCP4 接收内核和 initramfs 时，每次最多把 64 KiB 写入已分配的最终缓冲区。
+短读从实际接收位置继续。I/O 未完成时先连续轮询，再从 50 微秒逐步退避到 10 毫秒，
+按累计等待时间保留 30 秒的超时预算。超时后仍需确认固件已完成取消才释放缓冲区。
+
+固件屏幕和已绑定的串口分别显示 `kernel` 和 `initramfs` 的接收进度。每跨过一个
+10% 区间显示当前百分比，短文件可能跳过中间值。若串口已是固件控制台，只输出一次。
+`received kernel 100%, verifying SHA-256` 表示已收齐内核字节，随后出现
+`kernel verified` 才表示摘要匹配。`preparing kernel handoff` 表示开始准备内核交接。
+进度按每个文件单独计算，沿用原有 v7 接口和文件格式，更新板上的 axloader 后生效。
+
 两个 frontend 的顺序固定为版本、epoch/trial、当前 ID/failed、长度/摘要、body
 读取与分配，最后才进入 route。旧 epoch 不因 failed 事务改成 422；当前 failed
 PUT/start 则在检查新长度或分配恢复缓冲前重放首错。真实 QEMU 构建启用默认关闭的

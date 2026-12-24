@@ -15,7 +15,7 @@ use rdif_iommu::{Iommu, IommuDomain, StreamId};
 pub use rdif_pcie::{DriverGeneric, PciAddress, PciIommuMap, PciMem32, PciMem64, PcieController};
 
 use crate::{
-    Descriptor, Device, PlatformDevice, ProbeError, get_list,
+    Descriptor, Device, DeviceId, FdtNodeIdentity, PlatformDevice, ProbeError, get_list,
     probe::OnProbeError,
     register::{DriverRegister, ProbeKind},
 };
@@ -38,8 +38,20 @@ pub fn bound_iommu_domain(address: PciAddress) -> Option<Arc<dyn IommuDomain>> {
     bound_domains().lock().get(&address).cloned()
 }
 
+/// Callback invoked for each enumerated PCI endpoint.
+///
+/// The callback receives a [`ProbePci`] context that exposes endpoint metadata
+/// and allows the driver to take ownership of the endpoint.
 pub type FnOnProbe = fn(ProbePci<'_>) -> Result<(), OnProbeError>;
 
+/// Creates a generic PCIe controller over an MMIO configuration window.
+///
+/// `mmio_base` and `mmio_size` identify the configuration space window, and
+/// `mmio_op` supplies the architecture-specific MMIO access operations.
+///
+/// # Errors
+///
+/// Returns [`MapError`] if the configuration window cannot be mapped.
 pub fn new_driver_generic(
     mmio_base: usize,
     mmio_size: usize,
@@ -74,6 +86,10 @@ pub(crate) fn probe_with(
     Ok(())
 }
 
+/// Optionally owned PCI endpoint passed to a probe callback.
+///
+/// The wrapper allows a probe to keep borrowing the endpoint while matching,
+/// or transfer ownership to the driver with [`EndpointRc::take`].
 pub struct EndpointRc(Option<Endpoint>);
 
 impl EndpointRc {
@@ -81,24 +97,39 @@ impl EndpointRc {
         Self(Some(ep))
     }
 
+    /// Takes ownership of the endpoint.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the endpoint was already taken.
     pub fn take(&mut self) -> Endpoint {
         self.0.take().unwrap()
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// IOMMU route discovered for a PCI endpoint.
 pub struct PciIommuRoute {
+    /// Device ID of the registered IOMMU provider.
     pub provider: crate::DeviceId,
+    /// IOMMU stream ID associated with the endpoint's requester ID.
     pub stream_id: StreamId,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Firmware and routing metadata for one enumerated PCI endpoint.
 pub struct PciInfo {
+    /// Segment, bus, device, and function address of the endpoint.
     pub address: PciAddress,
+    /// PCI interrupt pin encoded by the endpoint (INTA through INTD).
     pub interrupt_pin: u8,
+    /// Legacy interrupt line value programmed by firmware.
     pub interrupt_line: u8,
+    /// Firmware-provided INTx route to the root controller, when available.
     pub intx_route: Option<PciIntxRoute>,
+    /// Whether the PCI controller advertises coherent DMA.
     pub dma_coherent: bool,
+    /// IOMMU provider and stream ID assigned to this endpoint, when routed.
     pub iommu: Option<PciIommuRoute>,
 }
 
@@ -120,10 +151,77 @@ impl PciInfo {
     }
 }
 
+/// Identity of the root controller that enumerated a PCI endpoint.
+///
+/// [`ProbePci::root`] returns exactly that root device: its stable
+/// [`DeviceId`] plus the firmware node identity already published for it when
+/// the root came from a device tree. Roots discovered through another firmware
+/// description report no node identity instead of a synthesized one.
+///
+/// The identity says nothing about the endpoint's bridge path, address windows
+/// or exclusive ownership; those stay with the code that enumerates deeper.
+#[derive(Debug, Clone, Copy)]
+pub struct PciRoot<'a> {
+    device_id: DeviceId,
+    fdt_node: Option<&'a FdtNodeIdentity>,
+}
+
+impl<'a> PciRoot<'a> {
+    fn of<T: 'static>(device: &'a Device<T>) -> Self {
+        let descriptor = device.descriptor();
+        Self {
+            device_id: descriptor.device_id(),
+            fdt_node: descriptor.fdt_node(),
+        }
+    }
+
+    /// Returns the stable identifier of the root controller device.
+    pub fn device_id(&self) -> DeviceId {
+        self.device_id
+    }
+
+    /// Returns the firmware node identity of the root controller, when it was
+    /// enumerated from a device tree.
+    pub fn fdt_node(&self) -> Option<&'a FdtNodeIdentity> {
+        self.fdt_node
+    }
+}
+
+/// The DMA route one endpoint was enumerated through.
+///
+/// The enumerating controller is the only source of these facts: its own
+/// [`PciRoot`] identity and the bridge distance the enumeration walked. The
+/// fields stay private and every constructor is private to this module, so code
+/// outside PCI discovery can read a route it was handed but cannot assemble one
+/// for a requester it never saw.
+#[derive(Debug, Clone, Copy)]
+pub struct PciProbeRoute<'a> {
+    root: PciRoot<'a>,
+    bridge_depth: u8,
+}
+
+impl<'a> PciProbeRoute<'a> {
+    fn new(root: PciRoot<'a>, bridge_depth: u8) -> Self {
+        Self { root, bridge_depth }
+    }
+
+    /// Returns the controller that enumerated this endpoint.
+    pub fn root(&self) -> PciRoot<'a> {
+        self.root
+    }
+
+    /// Returns the number of PCI-to-PCI bridges the enumeration crossed.
+    pub fn bridge_depth(&self) -> u8 {
+        self.bridge_depth
+    }
+}
+
+/// Context for probing one enumerated PCI endpoint.
 pub struct ProbePci<'a> {
     info: PciInfo,
     endpoint: &'a mut EndpointRc,
     platform: PlatformDevice,
+    route: PciProbeRoute<'a>,
 }
 
 impl<'a> ProbePci<'a> {
@@ -131,34 +229,61 @@ impl<'a> ProbePci<'a> {
         info: PciInfo,
         endpoint: &'a mut EndpointRc,
         platform: PlatformDevice,
+        route: PciProbeRoute<'a>,
     ) -> Self {
         Self {
             info,
             endpoint,
             platform,
+            route,
         }
     }
 
+    /// Returns a copy of the endpoint's discovery metadata.
     pub const fn info(&self) -> PciInfo {
         self.info
     }
 
+    /// Returns the identity of the root controller that enumerated this
+    /// endpoint.
+    pub fn root(&self) -> PciRoot<'a> {
+        self.route.root()
+    }
+
+    /// Returns the route this endpoint was enumerated through.
+    ///
+    /// A caller that needs firmware facts about the requester itself takes this
+    /// route instead of naming a root or a depth of its own.
+    pub fn route(&self) -> PciProbeRoute<'a> {
+        self.route
+    }
+
+    /// Borrows the endpoint for inspection without taking ownership.
     pub fn endpoint(&self) -> &Endpoint {
         self.endpoint
     }
 
+    /// Mutably borrows the endpoint wrapper for configuration changes.
     pub fn endpoint_mut(&mut self) -> &mut EndpointRc {
         self.endpoint
     }
 
+    /// Transfers ownership of the endpoint to the driver.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the endpoint was already taken.
     pub fn take_endpoint(&mut self) -> Endpoint {
         self.endpoint.take()
     }
 
+    /// Consumes the probe context and returns the platform device.
     pub fn into_platform_device(self) -> PlatformDevice {
         self.platform
     }
 
+    /// Consumes the probe context and returns its discovery info, endpoint
+    /// wrapper, and platform device.
     pub fn into_parts(self) -> (PciInfo, &'a mut EndpointRc, PlatformDevice) {
         (self.info, self.endpoint, self.platform)
     }
@@ -226,11 +351,16 @@ impl PcieEnumterator {
         iommu_map: Option<&PciIommuMap>,
     ) -> Result<(), ProbeError> {
         let intx_route = endpoint.intx_route;
+        let bridge_depth = endpoint.bridge_depth;
         let endpoint = endpoint.endpoint;
         let address = endpoint.address();
         if self.probed.contains(&address) {
             return Ok(());
         }
+        // The enumerated endpoint and its root are the same controller, so the
+        // identity comes from this controller's own descriptor rather than from
+        // the endpoint or another registered root.
+        let route = PciProbeRoute::new(PciRoot::of(&self.ctrl), bridge_depth);
 
         let mut endpoint = EndpointRc::new(endpoint);
         if iommu_map.is_some() {
@@ -313,7 +443,7 @@ impl PcieEnumterator {
 
             let info = PciInfo::from_endpoint(&endpoint, intx_route, dma_coherent, iommu);
             let plat_dev = PlatformDevice::new(desc);
-            match (pci_probe)(ProbePci::new(info, &mut endpoint, plat_dev)) {
+            match (pci_probe)(ProbePci::new(info, &mut endpoint, plat_dev, route)) {
                 Ok(_) => {
                     self.probed.insert(address);
                     return Ok(());

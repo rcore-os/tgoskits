@@ -78,6 +78,26 @@ pub trait InterruptibleMutexExt<T: ?Sized> {
     ) -> Result<MutexGuard<'_, T>, PiWaitError>;
 }
 
+/// Acquisition of a PI mutex with a finite absolute monotonic deadline.
+pub trait TimedMutexExt<T: ?Sized> {
+    /// Acquires the mutex immediately if available, even if `deadline` has
+    /// elapsed. A contended acquisition keeps the same deadline across wakes.
+    /// A handoff selected before cancellation wins over timeout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PiWaitError::TimedOut`] if the deadline wins, or
+    /// [`PiWaitError::Task`] if the runtime cannot complete the wait.
+    fn lock_until(&self, deadline: MonotonicDeadline) -> Result<MutexGuard<'_, T>, PiWaitError>;
+}
+
+impl<T: ?Sized> TimedMutexExt<T> for Mutex<T> {
+    #[track_caller]
+    fn lock_until(&self, deadline: MonotonicDeadline) -> Result<MutexGuard<'_, T>, PiWaitError> {
+        self.lock_interruptible_until(Some(deadline), || false)
+    }
+}
+
 #[cfg(not(feature = "lockdep"))]
 /// A lockdep subclass identifier when lockdep is disabled.
 pub type LockSubclass = u32;
@@ -113,6 +133,7 @@ impl<T: ?Sized> LockdepMutexExt<T> for Mutex<T> {
 
 impl MutexBackend {
     /// Creates an unlocked PI mutex.
+    #[track_caller]
     pub const fn new() -> Self {
         Self {
             rt_lock: false,
@@ -123,6 +144,7 @@ impl MutexBackend {
         }
     }
 
+    #[track_caller]
     pub(crate) const fn new_rt_lock() -> Self {
         let mut lock = Self::new();
         lock.rt_lock = true;

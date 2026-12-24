@@ -17,7 +17,7 @@ use crate::{
     AxVmError, AxVmResult, ax_err,
     config::*,
     vm::{
-        prepare::{device_plan::*, devices::*, vcpus::*, *},
+        prepare::{address_space::HostMappingInstall, device_plan::*, devices::*, vcpus::*, *},
         *,
     },
 };
@@ -40,6 +40,9 @@ impl LoongArch64Arch {
         fw_cfg_payload: Arc<axdevice::FwCfgPayloadSlot>,
         vcpu_mappings: &[(usize, Option<usize>, usize)],
     ) -> AxVmResult<AxVMResources> {
+        // Firmware flash sizing and ACPI passthrough occupancy need a
+        // configured GPA, so reject an identity placement before the plan.
+        crate::vm::memory::require_fixed_ram(config.memory_regions(), "LoongArch")?;
         super::boot::probe::apply_host_serial(config)?;
         let device_plan = plan_devices(config, fw_cfg_payload)?;
         let levels = guest_page_table_levels(vcpu_mappings)?;
@@ -60,7 +63,8 @@ impl LoongArch64Arch {
     }
 
     pub(crate) fn init_vm(vm: &mut AxVM) -> AxVmResult {
-        let vm_id = vm.id();
+        let key = vm.key();
+        let vm_id = key.vm_id();
         let ports = vm.device_access_ports();
         vm.prepare_resources_with(|resources, config| {
             let placements = &resources.vcpu_placements;
@@ -86,15 +90,11 @@ impl LoongArch64Arch {
                 .devices()
                 .interrupt_controller(axdevice_base::InterruptControllerId::new(0))?;
             resources.prepare_guest_address_space(
-                vm_id,
+                key,
                 config,
                 &[],
-                &devices
-                    .devices()
-                    .direct_mappings()
-                    .iter()
-                    .map(|(_, mapping)| *mapping)
-                    .collect::<std::vec::Vec<_>>(),
+                devices.devices(),
+                HostMappingInstall::Immediate,
             )?;
             vcpus.setup(resources, config, build_vcpu_setup_config)?;
 

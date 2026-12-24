@@ -57,7 +57,7 @@ shell_cmd = "ls -l /k"
 success_regex = ["(?m)^-r\\S+\\s+\\d+\\s+/k\\s*$"]
 
 [[shell_check_steps]]
-shell_cmd = "echo 'kernel = {entry_point = 0x80200000, kernel_path = \"/k\", kernel_load_addr = 0x80200000, dtb_load_addr = 0x80000000, memory_regions = [[0x80000000, 0x40000000, 0x7, 1]]}' > /pool/boot.toml"
+shell_cmd = "echo 'kernel = {entry_point = 0x80200000, kernel_path = \"/k\", kernel_load_addr = 0x80200000, dtb_load_addr = 0x80000000, memory_regions = [{ size = 0x40000000, placement = \"identity\" }]}' > /pool/boot.toml"
 
 [[shell_check_steps]]
 shell_cmd = "vm pool"
@@ -201,8 +201,26 @@ shell_cmd = "vm delete --force 12"
 success_regex = ['(?m)^✓ VM\[12\] deleted completely\s*$']
 timeout = 120
 
+# Verify cleanup before sharing this boot with another case. On failure the
+# batch stops and QEMU discards its private snapshot and VM registry; there
+# are no case-owned resources outside the QEMU process.
 [[shell_check_steps]]
-shell_cmd = "rm -f /pool/pool-guest-1.toml /pool/pool-guest-2.toml"
+shell_cmd = "rm -f /k /pool/boot.toml /pool/a.toml /pool/b.toml /pool/broken.toml /pool/empty.toml /pool/notes.txt /pool/pool-guest.toml /pool/pool-guest-1.toml /pool/pool-guest-2.toml"
+
+# Require both directory headers and completion at the untouched source asset.
+# Use operand boundaries, not blank lines, to scope each residue check.
+[[shell_check_steps]]
+shell_cmd = "ls -a /pool / /usr/bin/vm-pool-entry.toml"
+success_regex = ['(?ms)^/pool:\r?\n.*?^/:\r?\n.*?^/usr/bin/vm-pool-entry\.toml\r?$']
+fail_regex = [
+    '(?m)^ls:',
+    '(?ms)^/pool:\r?\n.*?^(?:(?:boot|a|b|broken|empty|pool-guest(?:-[12])?)\.toml|notes\.txt)\r?\n.*?^/:\r?$',
+    '(?ms)^/:\r?\n.*?^k\r?\n.*?^/usr/bin/vm-pool-entry\.toml\r?$',
+]
+
+[[shell_check_steps]]
+shell_cmd = "vm list"
+success_regex = ['(?m)^No virtual machines found\.\s*$']
 
 [[shell_check_steps]]
 shell_cmd = "echo AXVISOR_VM_POOL_PASSED"
@@ -210,4 +228,3 @@ success_regex = ["(?m)^AXVISOR_VM_POOL_PASSED\\s*$"]
 
 [axbuild]
 id = "qemu/aarch64/general/pool"
-requires = ["../tests/reset-guests.toml"]

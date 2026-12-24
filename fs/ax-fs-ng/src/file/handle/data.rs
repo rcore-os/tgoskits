@@ -136,7 +136,12 @@ impl FileDataHandle {
     /// its mount and writer lease, and participates in write protection.
     pub fn with_layer_origin(mut self, file: &File) -> VfsResult<Self> {
         let backend = file.backend()?;
-        if backend.location().node_type() != NodeType::RegularFile {
+        if backend.location().node_type() != NodeType::RegularFile
+            || matches!(
+                backend,
+                FileBackend::OpenedRegular { .. } | FileBackend::Opened { .. }
+            )
+        {
             return Err(VfsError::OperationNotSupported);
         }
         let access = file.flags() & (FileFlags::READ | FileFlags::WRITE);
@@ -213,7 +218,9 @@ impl FileDataHandle {
         }
         Ok(match &self.backend {
             FileBackend::Cached(cache) => Some(cache.clone()),
-            FileBackend::Direct(_) | FileBackend::Opened { .. } => None,
+            FileBackend::Direct(_)
+            | FileBackend::OpenedRegular { .. }
+            | FileBackend::Opened { .. } => None,
         })
     }
 
@@ -340,7 +347,9 @@ fn qualify(backend: &FileBackend) -> VfsResult<()> {
         // In particular, holding DeviceOpen alone is not evidence that its
         // driver already has an immutable binding. Do not call it to find out
         // from data I/O, and do not silently replace it with a cached Location.
-        FileBackend::Opened { .. } => return Err(VfsError::OperationNotSupported),
+        FileBackend::OpenedRegular { .. } | FileBackend::Opened { .. } => {
+            return Err(VfsError::OperationNotSupported);
+        }
     };
     require_same_owner(file, file.inner().clone().pin_data()?)
 }

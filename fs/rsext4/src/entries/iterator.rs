@@ -3,8 +3,11 @@
 /// Parsed directory entry view.
 #[derive(Debug)]
 pub struct Ext4DirEntryInfo<'a> {
+    /// Inode number referenced by this directory entry.
     pub inode: u32,
+    /// Raw `EXT4_FT_*` file-type code or zero when the type is unknown.
     pub file_type: u8,
+    /// Entry name bytes without the terminating NUL padding.
     pub name: &'a [u8],
 }
 

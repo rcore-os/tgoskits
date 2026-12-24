@@ -249,11 +249,17 @@ pub struct EndpointRouteToken {
     pub(super) binding_generation: EndpointBindingGeneration,
     pub(super) admission_epoch: RoutedAdmissionEpoch,
     pub(super) delayed_config_commit: bool,
+    pub(super) control_config_commit: bool,
     pub(super) admission: Arc<EndpointAdmission>,
     pub(super) grant: RoutedDeviceGrant,
 }
 
 impl EndpointRouteToken {
+    pub(crate) fn is_drained(&self) -> bool {
+        let state = self.admission.state.lock();
+        !state.open && state.leases == 0 && state.permits == 0
+    }
+
     /// Returns the final device selected by this route.
     pub const fn device_id(&self) -> DeviceId {
         self.device
@@ -273,6 +279,12 @@ impl EndpointRouteToken {
         self.delayed_config_commit
     }
 
+    /// Returns whether the VM control owner publishes this route's delayed
+    /// config transitions.
+    pub(crate) const fn defers_commit_to_control(&self) -> bool {
+        self.control_config_commit
+    }
+
     pub(super) fn grant(&self, dma_enabled: bool) -> RoutedDeviceGrant {
         self.grant.with_dma_enabled(dma_enabled)
     }
@@ -289,6 +301,7 @@ impl PartialEq for EndpointRouteToken {
             && self.binding_generation == other.binding_generation
             && self.admission_epoch == other.admission_epoch
             && self.delayed_config_commit == other.delayed_config_commit
+            && self.control_config_commit == other.control_config_commit
             && Arc::ptr_eq(&self.admission, &other.admission)
     }
 }
@@ -361,6 +374,21 @@ impl EndpointRouter {
         function: Arc<dyn PciFunction>,
     ) -> DeviceManagerResult<EndpointRouteToken> {
         let delayed_config_commit = function.requires_delayed_config_commit();
+        let control_config_commit = function.defers_config_commit_to_control();
+        if control_config_commit && !delayed_config_commit {
+            // A transition the root publishes immediately has already mutated
+            // before any callback sees it, so it cannot be handed to the
+            // control owner. Refuse the incoherent opt-in at bind time instead
+            // of accepting transitions this route can never own.
+            return Err(DeviceManagerError::InvalidConfig {
+                operation: "bind PCI endpoint route",
+                detail: alloc::format!(
+                    "device {} defers config publication to the control owner without delaying \
+                     its config commit",
+                    device.as_u32()
+                ),
+            });
+        }
         let mut state = self.state.lock();
         if state.endpoints.contains_key(&device) {
             return Err(DeviceManagerError::ResourceConflict {
@@ -391,6 +419,7 @@ impl EndpointRouter {
             binding_generation: generation,
             admission_epoch: epoch,
             delayed_config_commit,
+            control_config_commit,
             admission: admission.clone(),
             grant,
         };
@@ -655,6 +684,7 @@ impl EndpointRouter {
                     binding_generation: old.binding_generation,
                     admission_epoch: RoutedAdmissionEpoch(epoch),
                     delayed_config_commit: old.delayed_config_commit,
+                    control_config_commit: old.control_config_commit,
                     admission,
                     grant,
                 };

@@ -26,9 +26,15 @@ bitflags::bitflags! {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IomapDecision {
     /// The platform already provided a valid virtual address.
-    Mapped(VirtAddr),
+    Mapped(
+        /// Virtual address of the existing platform-managed mapping.
+        VirtAddr,
+    ),
     /// Use the generic page-table-backed mapper with this physical address.
-    UseGeneric(PhysAddr),
+    UseGeneric(
+        /// Physical address that the generic mapper should map.
+        PhysAddr,
+    ),
 }
 
 /// Platform error for an MMIO mapping request.
@@ -306,15 +312,6 @@ pub trait MemIf {
 
     /// Maintains a CPU data-cache range for non-coherent DMA ownership changes.
     fn dcache_range(op: DCacheOp, addr: VirtAddr, size: usize);
-
-    /// Prepares cached pages before the kernel creates an uncached DMA alias.
-    fn dma_coherent_before_map_uncached(addr: VirtAddr, size: usize);
-
-    /// Orders accesses before the kernel removes an uncached DMA alias.
-    fn dma_coherent_before_unmap_uncached(addr: VirtAddr, size: usize);
-
-    /// Completes platform ordering after a DMA coherent alias update.
-    fn dma_coherent_after_mapping_update();
 }
 
 /// Projects allocator RAM, including directly mapped initramfs pages that

@@ -20,3 +20,18 @@ mod tools;
 
 pub(crate) use cli::{ClippyArgs, SyncLintArgs};
 pub use cli::{run, run_from};
+
+/// Return the accepted input schema without resolving files or starting a target.
+pub fn input_schema(kind: &str) -> anyhow::Result<serde_json::Value> {
+    let schema = match kind {
+        "arceos" => arceos::config::ArceosConfig::input_schema()?,
+        "starry" => starry::config::StarryConfig::input_schema()?,
+        "axvisor" => axvisor::config::AxvisorConfig::input_schema()?,
+        "board" => schemars::schema_for!(ostool::board::config::BoardRunConfig),
+        "qemu" => schemars::schema_for!(ostool::run::qemu::QemuConfig),
+        _ => anyhow::bail!("unknown configuration type {kind}"),
+    };
+    Ok(schema.to_value())
+}
+
+mod progress;

@@ -237,7 +237,7 @@ backend 额外状态：常数
 
 这两个 backend 的 backing ownership 不同：`Linear` 只删除页表项，`Alloc` 才按 `UsageKind::VirtMem` 归还自己取得的 frame。
 
-页帧使用 `global_allocator().alloc_pages(..., UsageKind::VirtMem)`。释放时传回原页数和用途；DMA32 这类低地址选择不参与普通虚拟内存页释放路由。
+页帧使用 `global_allocator().allocate_pages(PageRequest)`，用途为 `UsageKind::VirtMem`。`OwnedPages` 负责释放，只有明确接收裸页的边界才需要按原用途显式归还；PA 放置条件不改变释放路由。
 
 ### 7.2 StarryOS
 

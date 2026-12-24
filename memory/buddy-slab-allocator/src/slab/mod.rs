@@ -6,8 +6,11 @@
 //!
 //! Cross-CPU frees go through the lock-free [`SlabPageHeader::remote_free`] path.
 
+/// Per-size-class caches of partially used, full, and empty slab pages.
 pub mod cache;
+/// Slab page headers, local bitmaps, and lock-free remote-free queues.
 pub mod page;
+/// Fixed object-size classes and page-count selection for slab pages.
 pub mod size_class;
 
 use core::{
@@ -26,11 +29,19 @@ use crate::error::{AllocError, AllocResult};
 /// Result of a slab allocation attempt.
 pub enum SlabAllocResult {
     /// Object successfully allocated.
-    Allocated(NonNull<u8>),
+    Allocated(
+        /// Pointer to the allocated object.
+        NonNull<u8>,
+    ),
     /// The slab cache for this size class has no free objects.
     /// The caller should allocate `pages` pages from the buddy allocator,
     /// call [`SlabAllocator::add_slab`], and retry.
-    NeedsSlab { size_class: SizeClass, pages: usize },
+    NeedsSlab {
+        /// Size class whose cache exhausted its available slabs.
+        size_class: SizeClass,
+        /// Number of consecutive pages required for one slab of `size_class`.
+        pages: usize,
+    },
 }
 
 /// Result of a slab deallocation.
@@ -38,7 +49,12 @@ pub enum SlabDeallocResult {
     /// Object freed, nothing else to do.
     Done,
     /// The slab page at `base` became empty and should be returned to the buddy.
-    FreeSlab { base: usize, pages: usize },
+    FreeSlab {
+        /// Virtual base address of the empty slab page or page run.
+        base: usize,
+        /// Number of consecutive pages occupied by the slab.
+        pages: usize,
+    },
 }
 
 /// Result of a pool-mediated slab deallocation.
@@ -48,7 +64,12 @@ pub enum SlabPoolDeallocResult {
     /// Object was queued onto the owner's remote-free list.
     RemoteQueued,
     /// The slab page at `base` became empty and should be returned to the buddy.
-    FreeSlab { base: usize, pages: usize },
+    FreeSlab {
+        /// Virtual base address of the empty slab page or page run.
+        base: usize,
+        /// Number of consecutive pages occupied by the slab.
+        pages: usize,
+    },
 }
 
 /// Size classes that took a cross-CPU free since the owner last walked their

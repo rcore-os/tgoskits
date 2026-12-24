@@ -18,8 +18,8 @@ bitflags::bitflags! {
         const ATTR =        0b1111 << 2;
         const S2AP_RO =     1 << 6;
         const S2AP_WO =     1 << 7;
-        const INNER =       1 << 8;
-        const SHAREABLE =   1 << 9;
+        const SH_INNER =    0b11 << 8;
+        const SH_OUTER =    0b10 << 8;
         const AF =          1 << 10;
         const NG =          1 << 11;
         const CONTIGUOUS =  1 << 52;
@@ -53,9 +53,9 @@ impl DescriptorAttr {
 
     const fn from_mem_type(mem_type: MemType) -> Self {
         let bits = match mem_type {
-            MemType::Normal => Self::NORMAL_BIT | Self::SHAREABLE.bits(),
-            MemType::NormalNonCache => Self::NORMAL_NON_CACHEABLE | Self::SHAREABLE.bits(),
-            MemType::Device => Self::SHAREABLE.bits(),
+            MemType::Normal => Self::NORMAL_BIT | Self::SH_INNER.bits(),
+            MemType::NormalNonCache => Self::NORMAL_NON_CACHEABLE | Self::SH_INNER.bits(),
+            MemType::Device => Self::SH_OUTER.bits(),
         };
         Self::from_bits_retain(bits)
     }
@@ -127,6 +127,11 @@ pub struct Stage2Pte(u64);
 
 impl Stage2Pte {
     const PHYS_ADDR_MASK: u64 = 0x0000_ffff_ffff_f000;
+
+    /// Returns the architectural descriptor written to the stage-two table.
+    pub const fn bits(self) -> u64 {
+        self.0
+    }
 
     fn paddr(&self) -> HostPhysAddr {
         HostPhysAddr::from((self.0 & Self::PHYS_ADDR_MASK) as usize)

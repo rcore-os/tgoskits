@@ -47,7 +47,14 @@ fn mount_single_partition(
             return;
         }
     };
-    match fs::new_from_handle_with_kind(disk.handle.clone(), &descriptor, kind) {
+    let filesystem = disk
+        .identity
+        .device_id(Some(partition.info.index))
+        .and_then(|device| {
+            fs::new_from_handle_with_kind(disk.handle.clone(), &descriptor, kind)?
+                .with_device(device)
+        });
+    match filesystem {
         Ok(fs) => {
             info!("  mounting partition {} at {}", description, mount_path);
             let Some(mountpoint) = ensure_mountpoint_dir(root, &mount_path) else {

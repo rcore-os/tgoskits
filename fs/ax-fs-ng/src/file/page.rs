@@ -14,6 +14,11 @@ use crate::os::{
     sync::{Mutex, MutexGuard},
 };
 
+/// One page-cache frame and its dirty/writeback bookkeeping.
+///
+/// The frame holds a single OS-allocated page shared with retained
+/// [`CachedPageBacking`] handles, and kernel byte access is serialized through
+/// [`data`](Self::data) or the backing lock.
 pub struct PageCache {
     frame: Arc<CachedPageFrame>,
     #[cfg(test)]

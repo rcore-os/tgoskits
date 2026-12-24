@@ -39,7 +39,7 @@ use hashbrown::HashMap;
 use smoltcp::{
     iface::{SocketHandle, SocketSet},
     socket::tcp::{self, SocketBuffer, State},
-    wire::{IpEndpoint, IpListenEndpoint},
+    wire::{IpAddress, IpEndpoint, IpListenEndpoint},
 };
 
 use crate::{
@@ -339,6 +339,37 @@ impl ListenTable {
         }
     }
 
+    /// Projects the live IPv4 TTL only into children that have not become ready.
+    ///
+    /// The caller holds SOCKET_SET and freezes ready snapshots before changing
+    /// the owner. Pending SYNACKs use the current listener policy; established
+    /// children keep the policy they inherited at handshake completion.
+    pub(crate) fn sync_pending_ipv4_ttl(
+        &self,
+        options: &Arc<TcpIpOptions>,
+        sockets: &mut SocketSet<'_>,
+    ) {
+        let ttl = options.ttl().map(core::num::NonZeroU8::get);
+        let ports = self.tcp.lock();
+        for entries in ports.values() {
+            let mut entries = entries.lock();
+            for entry in entries
+                .iter_mut()
+                .filter(|entry| Arc::ptr_eq(&entry.ip_options, options))
+            {
+                for pending in &mut entry.syn_queue {
+                    if pending.ip_options.is_none()
+                        && matches!(pending.remote_endpoint.addr, IpAddress::Ipv4(_))
+                        && !is_acceptable(sockets, pending.handle)
+                    {
+                        let socket: &mut tcp::Socket = sockets.get_mut(pending.handle);
+                        socket.set_hop_limit(ttl);
+                    }
+                }
+            }
+        }
+    }
+
     /// Returns the listener readiness poll set for lock-free registration.
     pub fn accept_poll(&self, listen_endpoint: IpListenEndpoint) -> Option<Arc<PollSet>> {
         let entries = self.listen_entry(listen_endpoint.port)?;
@@ -415,6 +446,9 @@ impl ListenTable {
                 SocketBuffer::new(vec![0; TCP_RX_BUF_LEN]),
                 SocketBuffer::new(vec![0; TCP_TX_BUF_LEN]),
             );
+            if matches!(dst.addr, IpAddress::Ipv4(_)) {
+                socket.set_hop_limit(entry.ip_options.ttl().map(core::num::NonZeroU8::get));
+            }
             if let Err(err) = socket.listen(IpListenEndpoint {
                 addr: None,
                 port: dst.port,

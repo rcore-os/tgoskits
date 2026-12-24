@@ -66,6 +66,11 @@ impl SimpleFs {
         Self::new_with_mount_lease(domain, name, fs_type, None, root)
     }
 
+    /// Creates a simple filesystem that retains an optional external mount lease.
+    ///
+    /// `lease` stays alive while mounts of the returned filesystem survive, and
+    /// `root` builds the root directory operations after the filesystem handle
+    /// is created.
     pub fn new_with_mount_lease(
         domain: &Arc<VfsDomain>,
         name: String,

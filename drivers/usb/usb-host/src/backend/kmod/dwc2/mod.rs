@@ -58,10 +58,14 @@ use crate::{
     err::Result,
 };
 
+/// UTMI data-interface width for the DWC2 USB2 PHY connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dwc2UtmiWidth {
+    /// Use an 8-bit UTMI PHY interface.
     Eight,
+    /// Use a 16-bit UTMI+ (UTMIW) PHY interface.
     Sixteen,
+    /// Read the configured width from the controller's `GHWCFG4` capability register.
     Auto,
 }
 
@@ -72,14 +76,22 @@ pub enum Dwc2SoftResetCompletion {
     DoneBitSet,
 }
 
+/// FIFO depth allocation for the DWC2 host controller, in 32-bit words.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Dwc2FifoSizes {
+    /// Receive FIFO depth in 32-bit words.
     pub rx_depth: u16,
+    /// Non-periodic transmit FIFO depth in 32-bit words.
     pub non_periodic_tx_depth: u16,
+    /// Periodic transmit FIFO depth in 32-bit words.
     pub periodic_tx_depth: u16,
 }
 
 impl Dwc2FifoSizes {
+    /// Returns the FIFO split used by the SG2002 DWC2 configuration.
+    ///
+    /// The preset uses 536 RX words, 32 non-periodic TX words, and 768
+    /// periodic TX words.
     pub const fn sg2002_default() -> Self {
         Self {
             rx_depth: 536,
@@ -89,22 +101,32 @@ impl Dwc2FifoSizes {
     }
 }
 
+/// Board-specific DWC2 workaround switches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Dwc2Quirks {
+    /// Force host session valid overrides in `GOTGCTL`.
     pub otg_host_session_override: bool,
+    /// Clear the controller's UTMI override during initialization.
     pub clear_utmi_override: bool,
 }
 
+/// Hardware and FIFO configuration for a DWC2 host controller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Dwc2HostParams {
+    /// Maximum DMA address mask; `Dwc2::new` currently accepts only a 32-bit mask.
     pub dma_mask: u64,
+    /// Receive and transmit FIFO depth allocation.
     pub fifo: Dwc2FifoSizes,
+    /// UTMI PHY data-width selection.
     pub utmi: Dwc2UtmiWidth,
+    /// Hardware signal used to detect core soft-reset completion.
     pub soft_reset_completion: Dwc2SoftResetCompletion,
+    /// Board-specific initialization workarounds.
     pub quirks: Dwc2Quirks,
 }
 
 impl Dwc2HostParams {
+    /// Returns the known-good SG2002 DWC2 host configuration preset.
     pub const fn sg2002() -> Self {
         Self {
             dma_mask: DWC2_DMA_MASK_32,
@@ -121,11 +143,16 @@ impl Dwc2HostParams {
     }
 }
 
+/// Construction parameters for a DWC2 USB host controller.
 #[derive(Clone)]
 pub struct Dwc2NewParams {
+    /// Memory-mapped DWC2 controller register window.
     pub mmio: Mmio,
+    /// DMA device used for descriptors and transfer buffers.
     pub dma: DeviceDma,
+    /// Operating-system hooks used for timing and waiting during controller setup.
     pub kernel: &'static dyn KernelOp,
+    /// Controller hardware, FIFO, and quirk configuration.
     pub params: Dwc2HostParams,
 }
 

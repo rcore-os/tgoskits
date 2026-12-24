@@ -11,6 +11,7 @@ const routes = {
   oss: '/oss',
   components: '/components',
   apps: '/apps',
+  agent: '/agent',
   benchmark: '/benchmark',
   blog: '/blog',
   community: '/community/introduction',
@@ -122,6 +123,7 @@ const config = {
         src: 'images/site/logo.svg',
       },
       items: [
+        {to: routes.agent, activeBasePath: 'agent', label: 'Studio', position: 'left'},
         {to: routes.components, activeBasePath: 'components', label: 'Components', position: 'left'},
         {to: routes.oss, activeBasePath: 'oss', label: 'OSs', position: 'left'},
         {to: routes.apps, activeBasePath: 'apps', label: 'Showcase', position: 'left'},
@@ -159,6 +161,7 @@ const config = {
           items: [
             {label: '项目概览', to: routes.docsOverview},
             {label: '快速开始', to: routes.quickstart},
+            {label: 'Studio 快速开始', to: routes.agent},
             {label: '架构设计', to: routes.architecture},
             {label: '构建与运行', to: routes.build},
           ],

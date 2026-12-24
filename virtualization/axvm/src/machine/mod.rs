@@ -213,9 +213,13 @@ fn loongarch64_profile() -> MachineProfile {
 /// Architecture identity used by host tools that inspect machine profiles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MachineArchitecture {
+    /// x86-64 profile with its default 16550 serial port.
     X86_64,
+    /// AArch64 profile with PL011, GICv3, and architectural timer resources.
     Aarch64,
+    /// RISC-V 64-bit profile with a PLIC and MMIO 16550 serial port.
     Riscv64,
+    /// LoongArch 64-bit profile with an MMIO 16550 serial port.
     LoongArch64,
 }
 
