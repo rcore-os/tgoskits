@@ -24,8 +24,8 @@ block = ["dep:ax-sync", "dep:rdif-block"]
 net = ["dep:ax-sync", "dep:rd-net"]
 audio = ["dep:rdif-audio"]
 intel-hda = ["audio", "pci", "dep:intel-hda", "intel-hda/rdif"]
-sg200x-audio = ["audio", "dep:sg200x-audio"]
-virtio-snd = ["audio", "pci", "virtio", "dep:virtio-snd"]
+sg200x-audio = ["audio", "dep:sg200x-audio", "ax-sync/sleep"]
+virtio-snd = ["audio", "pci", "virtio", "dep:virtio-snd", "ax-sync/sleep"]
 # Use a weak feature edge to select the managed types without enabling the
 # same-named local feature that registers VirtIO GPU probes.
 display = ["dep:rdif-display", "dep:virtio-gpu", "virtio-gpu?/render"]

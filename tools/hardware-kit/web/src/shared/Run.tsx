@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Link } from "react-router-dom";
+import { api } from "./model";
 import { ChevronRight, Play, Square } from "lucide-react";
 import {
   type Run,
@@ -9,6 +10,7 @@ import {
   title,
   useLaunch,
   useRuns,
+  useJobs,
 } from "./data";
 
 export function RunRow({ run: r }: { run: Run }) {
@@ -51,9 +53,20 @@ export function Start({
 }) {
   const { data = [] } = useRuns(),
     launch = useLaunch();
+  const jobs = useJobs(x.preset === "ubuntu-desktop");
+  const desktop = jobs.data?.find(
+    (j) => j.project.experiment === x.name && j.job.phase === "running",
+  );
   const run = data.find(
     (r) => r.active && r.args[0] === "experiment" && r.args[2] === x.name,
   );
+  if (desktop)
+    return (
+      <>
+        <Link to={"/console/" + desktop.job.id}>查看</Link>
+        <StopJob id={desktop.job.id} />
+      </>
+    );
   if (run)
     return (
       <>
@@ -101,5 +114,20 @@ export function Stop({ run }: { run: Run }) {
         {sent ? "停止中" : "停止"}
       </button>
     </>
+  );
+}
+
+export function StopJob({ id }: { id: string }) {
+  return (
+    <button
+      className="danger"
+      onClick={() => {
+        if (confirm("停止当前设备作业？"))
+          api("jobs/" + id + "/cancel", {}).catch((e) => alert(e.message));
+      }}
+    >
+      <Square />
+      停止
+    </button>
   );
 }

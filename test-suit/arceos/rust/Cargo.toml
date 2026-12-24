@@ -109,6 +109,7 @@ eventfd-epoll = ["ax-std", "ax-std/fd", "dep:libc"]
 exception-breakpoint = ["ax-std"]
 lockdep-baseline = ["ax-std", "dep:axfs-ramfs", "dep:axfs-ng-vfs", "ax-std/alloc"]
 lockdep-detect = [
+    "dep:ax-lock-api",
     "ax-std",
     "dep:ax-sync",
     "ax-std/alloc",
@@ -116,6 +117,7 @@ lockdep-detect = [
 ]
 
 [dependencies]
+ax-lock-api = { workspace = true, optional = true }
 cpu-tests = { package = "arceos-cpu-tests", path = "../cpu", optional = true }
 ax-alloc = { workspace = true, optional = true }
 axklib = { workspace = true, optional = true }

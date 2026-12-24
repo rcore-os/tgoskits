@@ -1,6 +1,6 @@
 [package]
 name = "ax-sync"
-version = "0.6.0"
+version = "0.7.0"
 repository = "https://github.com/rcore-os/tgoskits"
 edition.workspace = true
 authors = ["Yuekai Jia <equation618@gmail.com>"]
@@ -10,18 +10,7 @@ license.workspace = true
 [features]
 host-test = []
 sleep = []
-lock-api = ["dep:lock_api"]
 default = []
 
 [dependencies]
 ax-crate-interface.workspace = true
-lock_api = { workspace = true, optional = true }
-
-[target.'cfg(target_has_atomic = "64")'.dependencies]
-ax-atomic.workspace = true
-
-[target.'cfg(all(not(target_has_atomic = "64"), any(target_os = "linux", target_os = "android")))'.dependencies]
-ax-atomic = { workspace = true, features = ["fallback"] }
-
-[target.'cfg(all(not(target_has_atomic = "64"), not(any(target_os = "linux", target_os = "android"))))'.dependencies]
-ax-atomic.workspace = true

@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Workspace, output, parse, query, read, system, xtask};
+use super::{Workspace, desktop, output, parse, query, read, system, xtask};
 
 #[derive(Deserialize)]
 struct Preset {
@@ -33,7 +33,19 @@ impl Preset {
 }
 
 pub(super) fn templates(ws: &Workspace, os: &str) -> Result<Value> {
-    let presets = catalog(ws, os)?;
+    let mut presets = catalog(ws, os)?;
+    if os == "starry"
+        && ws
+            .root
+            .join("apps/starry/ubuntu-desktop/qemu-x86_64.toml")
+            .is_file()
+    {
+        presets.push(Preset {
+            name: desktop::NAME.into(),
+            board: "qemu-x86_64".into(),
+            target: "x86_64-unknown-none".into(),
+        });
+    }
     let preferred = (os == "starry").then(|| preferred_qemu(&presets)).flatten();
     Ok(Value::Array(
         presets
@@ -49,6 +61,9 @@ pub(super) fn templates(ws: &Workspace, os: &str) -> Result<Value> {
 }
 
 pub(super) fn generate(ws: &Workspace, dir: &Path, os: &str, name: &str) -> Result<()> {
+    if os == "starry" && name == desktop::NAME {
+        return desktop::create(ws, dir);
+    }
     let preset = catalog(ws, os)?
         .into_iter()
         .find(|p| p.name == name)

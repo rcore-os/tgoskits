@@ -16,20 +16,18 @@ pub type LockSubclass = u32;
 
 /// Native ownership and opaque wait-queue storage backing a [`Mutex`].
 #[repr(C)]
-pub struct MutexBackend {
+struct MutexBackend {
     storage: MutexStorage,
     next_waiter_sequence: AtomicU64,
     metadata: LockMetadata,
 }
 
 impl MutexBackend {
-    /// Creates an unlocked raw mutex.
-    #[track_caller]
-    pub const fn new() -> Self {
+    const fn new(site: &'static Location<'static>) -> Self {
         Self {
             storage: MutexStorage::new(),
             next_waiter_sequence: AtomicU64::new(0),
-            metadata: LockMetadata::new(),
+            metadata: LockMetadata::with_class(site),
         }
     }
 
@@ -109,12 +107,6 @@ impl MutexBackend {
     }
 }
 
-impl Default for MutexBackend {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Drop for MutexBackend {
     fn drop(&mut self) {
         assert!(!self.is_locked(), "dropping a locked mutex");
@@ -135,8 +127,14 @@ impl<T> Mutex<T> {
     /// Creates an unlocked mutex.
     #[track_caller]
     pub const fn new(value: T) -> Self {
+        Self::new_with_class(value, Location::caller())
+    }
+
+    /// Creates a mutex for a foreign constructor with a fixed initialization
+    /// constant. Use a stable site per logical role, shared by all instances.
+    pub const fn new_with_class(value: T, site: &'static Location<'static>) -> Self {
         Self {
-            raw: MutexBackend::new(),
+            raw: MutexBackend::new(site),
             data: UnsafeCell::new(value),
         }
     }
@@ -190,15 +188,11 @@ impl<T: ?Sized> Mutex<T> {
         self.data.get_mut()
     }
 
-    /// Returns the raw ownership state.
-    ///
-    /// # Safety
-    ///
-    /// Callers must not invalidate a live guard or mutate ownership state
-    /// without satisfying the raw mutex contract.
-    #[doc(hidden)]
-    pub unsafe fn raw(&self) -> &MutexBackend {
-        &self.raw
+    /// Locks a structurally nested instance using its declared subclass.
+    #[track_caller]
+    pub fn lock_nested(&self, subclass: LockSubclass) -> MutexGuard<'_, T> {
+        self.raw.lock_nested(subclass);
+        MutexGuard::new(self)
     }
 }
 
@@ -249,19 +243,5 @@ impl<T: ?Sized> Drop for MutexGuard<'_, T> {
     fn drop(&mut self) {
         // SAFETY: this guard represents the matching acquisition.
         unsafe { self.mutex.raw.unlock() };
-    }
-}
-
-/// Lockdep extension for structurally nested mutex acquisitions.
-pub trait LockdepMutexExt<T: ?Sized> {
-    /// Acquires this mutex using `subclass` for lock-order validation.
-    fn lock_nested(&self, subclass: LockSubclass) -> MutexGuard<'_, T>;
-}
-
-impl<T: ?Sized> LockdepMutexExt<T> for Mutex<T> {
-    #[track_caller]
-    fn lock_nested(&self, subclass: LockSubclass) -> MutexGuard<'_, T> {
-        self.raw.lock_nested(subclass);
-        MutexGuard::new(self)
     }
 }

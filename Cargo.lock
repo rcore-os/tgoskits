@@ -510,6 +510,7 @@ dependencies = [
  "ax-graphics",
  "ax-hal",
  "ax-ipi",
+ "ax-lock-api",
  "ax-memory-addr",
  "ax-mm",
  "ax-runtime",
@@ -876,7 +877,7 @@ dependencies = [
 
 [[package]]
 name = "ax-api"
-version = "0.8.6"
+version = "0.9.0"
 dependencies = [
  "ax-alloc",
  "ax-cpumask",
@@ -1234,6 +1235,14 @@ name = "ax-linked-list-r4l"
 version = "0.5.7"
 
 [[package]]
+name = "ax-lock-api"
+version = "0.1.0"
+dependencies = [
+ "ax-sync",
+ "lock_api",
+]
+
+[[package]]
 name = "ax-log"
 version = "0.6.1"
 dependencies = [
@@ -1476,22 +1485,19 @@ dependencies = [
 
 [[package]]
 name = "ax-sync"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
- "ax-atomic",
  "ax-crate-interface",
- "lock_api",
 ]
 
 [[package]]
 name = "ax-task"
-version = "0.8.4"
+version = "0.9.0"
 dependencies = [
  "ax-atomic",
  "ax-sched",
  "axpanic",
  "intrusive-collections",
- "lock_api",
  "loom",
  "sbi-rt",
  "thiserror 2.0.24",
@@ -7098,7 +7104,7 @@ dependencies = [
 
 [[package]]
 name = "rdif-audio"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "rdif-base",
  "thiserror 2.0.24",
@@ -7647,10 +7653,10 @@ dependencies = [
 
 [[package]]
 name = "rsext4"
-version = "0.9.2"
+version = "0.10.0"
 dependencies = [
+ "ax-sync",
  "bitflags 2.13.2",
- "spinning_top",
  "thiserror 2.0.24",
 ]
 
@@ -8264,13 +8270,12 @@ dependencies = [
 
 [[package]]
 name = "sg200x-audio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dma-api",
  "mbarrier",
  "mmio-api",
  "rdif-audio",
- "spin",
 ]
 
 [[package]]
@@ -8587,12 +8592,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "spin"
-version = "0.9.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
-
-[[package]]
 name = "spinning_top"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8763,7 +8762,6 @@ dependencies = [
  "slab",
  "some-serial",
  "somehal",
- "spin",
  "starry-signal",
  "starry-vm",
  "static-keys",
@@ -9266,6 +9264,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-tungstenite 0.29.0",
  "toml",
  "toml_edit",
  "uuid",
@@ -10274,12 +10273,11 @@ dependencies = [
 
 [[package]]
 name = "virtio-snd"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mbarrier",
  "mmio-api",
  "rdif-audio",
- "spin",
  "virtio-drivers",
  "zerocopy",
 ]
