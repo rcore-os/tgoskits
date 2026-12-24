@@ -53,6 +53,22 @@ pub open spec fn record_len_at(data: Seq<u8>, offset: int) -> int {
     le_u16_at(data, offset + 4) as int
 }
 
+/// Whether `offset` starts a complete, parseable directory record.
+pub open spec fn valid_record_at(data: Seq<u8>, offset: int) -> bool {
+    &&& 0 <= offset
+    &&& offset + 8 <= data.len()
+    &&& record_len_at(data, offset) >= 8
+    &&& record_len_at(data, offset) <= data.len() - offset
+    &&& entry_parse_ok(data.subrange(offset, offset + record_len_at(data, offset)))
+}
+
+pub open spec fn next_entry_offset(ret: Option<(Ext4DirEntryInfo, usize)>) -> int {
+    match ret {
+        Some(pair) => pair.1 as int,
+        None => -1,
+    }
+}
+
 /// Contract of `DirEntryIterator::next`: the iterator consumes whole records,
 /// every accepted record and name lies inside the block, and the cursor only
 /// moves forward within the block.
@@ -67,6 +83,10 @@ pub open spec fn next_post<'a>(
     &&& old_offset <= new_offset
     &&& (old_offset <= old_data.len() ==> new_offset <= old_data.len())
     &&& (old_offset > old_data.len() ==> new_offset == old_offset)
+    &&& (valid_record_at(old_data, old_offset) ==> {
+        &&& ret is Some
+        &&& next_entry_offset(ret) == old_offset
+    })
     &&& ret is Some ==> {
         let pair = ret->0;
         let entry = pair.0;
@@ -201,10 +221,20 @@ pub proof fn directory_block_walk_ends_inside_its_block(
 pub proof fn witness_walk_yields_multiple_entries()
     ensures
         witness_two_twelve_block().len() == 24,
+        valid_record_at(witness_two_twelve_block(), 0),
+        valid_record_at(witness_two_twelve_block(), 12),
         entry_parse_ok(witness_two_twelve_block().subrange(0, 12)),
         entry_parse_ok(witness_two_twelve_block().subrange(12, 24)),
+        forall|ret: Option<(Ext4DirEntryInfo, usize)>|
+            next_post(witness_two_twelve_block(), 0, witness_two_twelve_block(), 12, ret)
+                ==> ret is Some && next_entry_offset(ret) == 0,
+        forall|ret: Option<(Ext4DirEntryInfo, usize)>|
+            next_post(witness_two_twelve_block(), 12, witness_two_twelve_block(), 24, ret)
+                ==> ret is Some && next_entry_offset(ret) == 12,
 {
     assert(witness_two_twelve_block().len() == 24) by (compute_only);
+    assert(valid_record_at(witness_two_twelve_block(), 0)) by (compute_only);
+    assert(valid_record_at(witness_two_twelve_block(), 12)) by (compute_only);
     assert(entry_parse_ok(witness_two_twelve_block().subrange(0, 12))) by (compute_only);
     assert(entry_parse_ok(witness_two_twelve_block().subrange(12, 24))) by (compute_only);
 }
@@ -216,14 +246,24 @@ pub proof fn witness_two_twelve_byte_records()
         le_u16_at(witness_two_twelve_block(), 16) == 12,
         witness_two_twelve_block()[6] == 1,
         witness_two_twelve_block()[18] == 1,
+        valid_record_at(witness_two_twelve_block(), 0),
+        valid_record_at(witness_two_twelve_block(), 12),
         entry_parse_ok(witness_two_twelve_block().subrange(0, 12)),
         entry_parse_ok(witness_two_twelve_block().subrange(12, 24)),
+        forall|ret: Option<(Ext4DirEntryInfo, usize)>|
+            next_post(witness_two_twelve_block(), 0, witness_two_twelve_block(), 12, ret)
+                ==> ret is Some && next_entry_offset(ret) == 0,
+        forall|ret: Option<(Ext4DirEntryInfo, usize)>|
+            next_post(witness_two_twelve_block(), 12, witness_two_twelve_block(), 24, ret)
+                ==> ret is Some && next_entry_offset(ret) == 12,
 {
     assert(witness_two_twelve_block().len() == 24) by (compute_only);
     assert(le_u16_at(witness_two_twelve_block(), 4) == 12) by (compute_only);
     assert(le_u16_at(witness_two_twelve_block(), 16) == 12) by (compute_only);
     assert(witness_two_twelve_block()[6] == 1) by (compute_only);
     assert(witness_two_twelve_block()[18] == 1) by (compute_only);
+    assert(valid_record_at(witness_two_twelve_block(), 0)) by (compute_only);
+    assert(valid_record_at(witness_two_twelve_block(), 12)) by (compute_only);
     assert(entry_parse_ok(witness_two_twelve_block().subrange(0, 12))) by (compute_only);
     assert(entry_parse_ok(witness_two_twelve_block().subrange(12, 24))) by (compute_only);
 }
@@ -242,9 +282,19 @@ pub proof fn directory_block_yields_two_twelve_byte_records(
     ensures
         entry_parse_ok(block.subrange(0, 12)),
         entry_parse_ok(block.subrange(12, 24)),
+        valid_record_at(block, 0),
+        valid_record_at(block, 12),
+        forall|ret: Option<(Ext4DirEntryInfo, usize)>|
+            next_post(block, 0, block, 12, ret)
+                ==> ret is Some && next_entry_offset(ret) == 0,
+        forall|ret: Option<(Ext4DirEntryInfo, usize)>|
+            next_post(block, 12, block, 24, ret)
+                ==> ret is Some && next_entry_offset(ret) == 12,
 {
     assert(entry_parse_ok(block.subrange(0, 12)));
     assert(entry_parse_ok(block.subrange(12, 24)));
+    assert(valid_record_at(block, 0));
+    assert(valid_record_at(block, 12));
 }
 
 } // verus!

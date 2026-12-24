@@ -99,6 +99,8 @@ struct VerificationMetadata {
     properties: Vec<PropertyMetadata>,
     #[serde(default)]
     exclusions: Vec<String>,
+    #[serde(default)]
+    external_trait_specifications: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -130,6 +132,7 @@ pub struct VerifiedPackage {
     pub features: Vec<String>,
     pub properties: Vec<PropertySpec>,
     pub exclusions: Vec<String>,
+    pub external_trait_specifications: Vec<String>,
     pub dependencies: Vec<String>,
 }
 
@@ -145,6 +148,7 @@ pub struct Workspace {
     pub packages: BTreeMap<String, VerifiedPackage>,
     pub package_info: Vec<PackageInfo>,
     pub reverse_dependencies: BTreeMap<String, BTreeSet<String>>,
+    pub verus_capable: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -190,6 +194,38 @@ fn validate_exclusions(
         }
         if used.contains(target) {
             bail!("exclusion `{target}` conflicts with a required production or proof symbol");
+        }
+    }
+    Ok(())
+}
+
+fn validate_registered_dependencies(
+    packages: &BTreeMap<String, VerifiedPackage>,
+    raw_features: &BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    verus_capable: &BTreeSet<String>,
+) -> anyhow::Result<()> {
+    for (name, package) in packages {
+        let verus_features = raw_features
+            .get(name)
+            .and_then(|features| features.get("verus"))
+            .cloned()
+            .unwrap_or_default();
+        for dependency in &package.dependencies {
+            if packages.contains_key(dependency) {
+                continue;
+            }
+            let enables_dependency = verus_features
+                .iter()
+                .any(|feature| feature == &format!("{dependency}/verus"));
+            if verus_capable.contains(dependency)
+                || enables_dependency
+                || REQUIRED_PACKAGES.contains(&dependency.as_str())
+            {
+                bail!(
+                    "package `{name}` depends on unregistered Verus verification package \
+                     `{dependency}`"
+                );
+            }
         }
     }
     Ok(())
@@ -364,6 +400,13 @@ fn parse_registered_package(raw: &RawPackage) -> anyhow::Result<Option<VerifiedP
         });
     }
     validate_exclusions(&config.exclusions, &crate_name, &used)?;
+    if !config.external_trait_specifications.is_empty() {
+        validate_names(
+            &config.external_trait_specifications,
+            "external_trait_specifications",
+            &crate_name,
+        )?;
+    }
     Ok(Some(VerifiedPackage {
         name: raw.name.clone(),
         version: raw.version.clone(),
@@ -372,6 +415,7 @@ fn parse_registered_package(raw: &RawPackage) -> anyhow::Result<Option<VerifiedP
         features: config.features,
         properties,
         exclusions: config.exclusions,
+        external_trait_specifications: config.external_trait_specifications,
         dependencies: Vec::new(),
     }))
 }
@@ -418,6 +462,7 @@ impl Workspace {
         let mut packages = BTreeMap::new();
         let mut package_info = Vec::new();
         let mut raw_features = BTreeMap::new();
+        let mut verus_capable = BTreeSet::new();
         let mut seen_package_names = BTreeSet::new();
         for raw_package in &raw.packages {
             if !members.contains(raw_package.id.as_str()) {
@@ -439,8 +484,18 @@ impl Workspace {
                 name: raw_package.name.clone(),
                 root: relative.to_string_lossy().replace('\\', "/"),
             });
+            raw_features.insert(raw_package.name.clone(), raw_package.features.clone());
+            let declares_verus = raw_package.features.contains_key("verus")
+                || raw_package
+                    .metadata
+                    .get("verus")
+                    .and_then(|value| value.get("verify"))
+                    .and_then(Value::as_bool)
+                    == Some(true);
+            if declares_verus {
+                verus_capable.insert(raw_package.name.clone());
+            }
             if let Some(package) = parse_registered_package(raw_package)? {
-                raw_features.insert(package.name.clone(), raw_package.features.clone());
                 packages.insert(package.name.clone(), package);
             }
         }
@@ -484,6 +539,7 @@ impl Workspace {
         for package in packages.values_mut() {
             package.dependencies = dependencies.get(&package.name).cloned().unwrap_or_default();
         }
+        validate_registered_dependencies(&packages, &raw_features, &verus_capable)?;
         for (name, package) in &packages {
             let features = raw_features
                 .get(name)
@@ -515,6 +571,7 @@ impl Workspace {
             packages,
             package_info,
             reverse_dependencies,
+            verus_capable,
         })
     }
 
@@ -604,12 +661,22 @@ impl Workspace {
         let mut affected = BTreeSet::new();
         for path in paths {
             if is_global_verification_input(&path) {
+                self.require_expected_set()?;
                 return Ok((
                     self.all_registered().into_iter().collect(),
                     Some(format!("global verification input `{path}` changed")),
                 ));
             }
             if let Some(package) = self.package_for_path(&path) {
+                if !self.packages.contains_key(&package)
+                    && (self.verus_capable.contains(&package)
+                        || REQUIRED_PACKAGES.contains(&package.as_str()))
+                {
+                    bail!(
+                        "affected verification package `{package}` lacks verification metadata \
+                         (`{path}`)"
+                    );
+                }
                 affected.insert(package);
             }
         }
@@ -788,6 +855,7 @@ mod tests {
                 witnesses: Vec::new(),
             }],
             exclusions: Vec::new(),
+            external_trait_specifications: Vec::new(),
             dependencies: dependencies
                 .iter()
                 .map(|value| (*value).to_string())
@@ -805,7 +873,83 @@ mod tests {
             packages: map,
             package_info: Vec::new(),
             reverse_dependencies: BTreeMap::new(),
+            verus_capable: BTreeSet::new(),
         }
+    }
+
+    #[test]
+    fn unregistered_verus_dependency_is_rejected() {
+        let packages = BTreeMap::from([(
+            "ax-memory-set".to_string(),
+            package("ax-memory-set", &["ax-memory-addr"]),
+        )]);
+        let raw_features = BTreeMap::from([
+            (
+                "ax-memory-set".to_string(),
+                BTreeMap::from([(
+                    "verus".to_string(),
+                    vec!["dep:vstd".to_string(), "ax-memory-addr/verus".to_string()],
+                )]),
+            ),
+            (
+                "ax-memory-addr".to_string(),
+                BTreeMap::from([("verus".to_string(), vec!["dep:vstd".to_string()])]),
+            ),
+        ]);
+        let verus_capable = BTreeSet::from(["ax-memory-addr".to_string()]);
+        let error =
+            validate_registered_dependencies(&packages, &raw_features, &verus_capable).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unregistered Verus verification package"),
+            "{error}"
+        );
+
+        let packages = BTreeMap::from([
+            ("ax-memory-addr".to_string(), package("ax-memory-addr", &[])),
+            (
+                "ax-memory-set".to_string(),
+                package("ax-memory-set", &["ax-memory-addr"]),
+            ),
+        ]);
+        assert!(validate_registered_dependencies(&packages, &raw_features, &verus_capable).is_ok());
+    }
+
+    #[test]
+    fn since_rejects_missing_metadata_and_global_missing_required() {
+        let temp = tempfile::tempdir().unwrap();
+        git(temp.path(), &["init", "-q"]);
+        git(temp.path(), &["config", "user.name", "Verify Test"]);
+        git(
+            temp.path(),
+            &["config", "user.email", "verify@example.invalid"],
+        );
+        commit_file(temp.path(), "README.md", "initial\n");
+
+        let mut ws = workspace(vec![package("ax-memory-set", &["ax-memory-addr"])]);
+        ws.root = temp.path().to_path_buf();
+        ws.package_info = vec![PackageInfo {
+            name: "ax-memory-addr".to_string(),
+            root: "memory/memory_addr".to_string(),
+        }];
+        ws.verus_capable.insert("ax-memory-addr".to_string());
+        commit_file(
+            temp.path(),
+            "memory/memory_addr/src/lib.rs",
+            "pub fn f() {}\n",
+        );
+        let error = ws.selected_since("HEAD~1").unwrap_err().to_string();
+        assert!(error.contains("lacks verification metadata"), "{error}");
+
+        let mut ws = workspace(vec![
+            package("ax-memory-addr", &[]),
+            package("ax-memory-set", &["ax-memory-addr"]),
+        ]);
+        ws.root = temp.path().to_path_buf();
+        commit_file(temp.path(), "Cargo.lock", "# lock\n");
+        let error = ws.selected_since("HEAD~1").unwrap_err().to_string();
+        assert!(error.contains("rsext4"), "{error}");
     }
 
     #[test]
