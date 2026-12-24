@@ -7,9 +7,9 @@ sidebar_label: "概述"
 
 `scripts/axbuild` 是 TGOSKits 的统一构建、运行和测试引擎。用户通过 `cargo xtask` 选择 ArceOS、StarryOS 或 Axvisor，axbuild 负责解析请求、装配 Cargo/ostool 配置、准备镜像和测试资产，再调用 ostool 执行 Cargo、QEMU、U-Boot 或远程板卡流程。
 
-可以把 axbuild 理解成命令和底层工具之间的调度器：它把用户通过 `cargo xtask` 做出的选择整理成 Cargo 和 ostool 能理解的参数，再启动编译、QEMU、U-Boot 或板卡流程。日常使用只需要先分清“构建配置决定编译什么”和“运行配置决定怎样启动”。
+可以把 axbuild 理解成命令和底层工具之间的调度器：它把用户通过 `cargo xtask` 做出的选择整理成 Cargo 和 ostool 能理解的参数，再启动编译、QEMU、U-Boot 或板卡流程。第一次上手可以先分清“构建配置决定编译什么”和“运行配置决定怎样启动”。
 
-它不是简单的 shell 命令集合。当前实现将“构建什么”“启用什么能力”“如何启动”“如何验证”拆成独立契约，从而使命令行、板卡配置和测试用例能够复用同一执行路径。
+它不是简单的 shell 命令集合。axbuild 把“构建什么、启用哪些能力、如何启动、如何验证”交给不同配置分别描述，因此命令行、板卡配置和测试用例可以复用同一执行路径：同一个应用可以换目标重新构建，同一次编译结果也可以换一种方式运行。
 
 ## 1. 命令执行链
 
@@ -30,6 +30,7 @@ flowchart LR
     AXVISOR --> OSTOOL
     OSTOOL --> RUNTIME["Cargo / QEMU / U-Boot / 远程板卡"]
 ```
+
 以 RISC-V 上的 ArceOS Hello World 为例，完成[环境准备](../quickstart/overview.md)后，在仓库根目录执行：
 
 ```bash
@@ -53,7 +54,7 @@ cargo xtask arceos qemu --target riscv64gc-unknown-none-elf
 
 ### 2.2 启动语义
 
-选中的 `qemu-*.toml` 定义 arch 相关参数、CPU flags、firmware、UEFI 和 ELF/BIN 启动格式。`execution/qemu/boot.rs` 处理 QEMU 启动参数、SMP 和 timeout 等运行控制；rootfs drive 路径与写入策略由系统运行层通过 `rootfs/qemu` 补丁处理。
+选中的 `qemu-*.toml` 定义 arch 相关参数、CPU flags、firmware、UEFI 和 ELF/BIN 启动格式。`execution/qemu/boot.rs` 只追加 `--smp` 和 timeout 缩放等显式运行控制，不负责选择 QEMU 机器、CPU 或固件；rootfs drive 路径与写入策略由系统运行层通过 `rootfs/qemu` 补丁处理。
 
 ### 2.3 特性所有权
 
@@ -102,7 +103,7 @@ scripts/axbuild/src/
 - `context/resolve.rs` 是 CLI、Snapshot 和配置选择器的合并入口。
 - `build/config_source.rs` 负责确定配置来源并只解析一次；`build/info.rs` 使用 `CommonConfig` 中的公共字段生成 Cargo 配置。
 - `build/std_build.rs` 准备 musl PIE JSON target、交叉 C 环境、占位库和 linker wrapper。
-- `execution/qemu/boot.rs` 处理 QEMU 启动参数、SMP、timeout 等运行控制。
+- `execution/qemu/boot.rs` 只追加 `--smp`、timeout 缩放等显式运行控制。
 - `rootfs/qemu` 处理 QEMU rootfs drive 选择与 `RootfsWritePolicy` 写入策略。
 - `image/storage.rs` 是 managed rootfs 的统一存储和拉取入口。
 
