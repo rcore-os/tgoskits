@@ -11,71 +11,57 @@ use crate::{
     task::current_user_task,
 };
 
-/// Adapter policy captured at context creation, independently of later callers.
-struct FsMountPolicy {
-    context_owner: UserNamespaceRef,
+/// The context authorizes creation. The instance owner governs later reconfiguration.
+pub(crate) struct StarryMountContext {
+    backend: Box<dyn MountConfigContext>,
+    pub(crate) context_owner: UserNamespaceRef,
     instance_owner: UserNamespaceRef,
 }
 
-struct StarryMountConfig {
-    backend: Box<dyn MountConfigContext>,
-    policy: FsMountPolicy,
-}
-
-impl MountConfigContext for StarryMountConfig {
-    fn metadata(&self) -> Option<&(dyn core::any::Any + Send + Sync)> {
-        Some(&self.policy)
+impl StarryMountContext {
+    pub(super) fn new(
+        backend: Box<dyn MountConfigContext>,
+        context_owner: UserNamespaceRef,
+        instance_owner: UserNamespaceRef,
+    ) -> Self {
+        Self {
+            backend,
+            context_owner,
+            instance_owner,
+        }
     }
 
-    fn configure(&mut self, parameter: MountParameter<'_>) -> VfsResult<()> {
+    pub(super) fn initial(backend: Box<dyn MountConfigContext>) -> Self {
+        Self::new(backend, ROOT_USER_NS.clone(), ROOT_USER_NS.clone())
+    }
+
+    pub(super) fn local(backend: Box<dyn MountConfigContext>) -> Self {
+        let owner = current_user_task()
+            .as_thread()
+            .cred()
+            .user_namespace()
+            .clone();
+        Self::new(backend, owner.clone(), owner)
+    }
+
+    pub(crate) fn configure(&mut self, parameter: MountParameter<'_>) -> VfsResult<()> {
         self.backend.configure(parameter)
     }
 
-    fn create(self: Box<Self>, request: MountRequest<'_>) -> VfsResult<Filesystem> {
+    pub(crate) fn configure_legacy(&mut self, options: &str) -> VfsResult<()> {
+        self.backend.configure_legacy(options)
+    }
+
+    pub(crate) fn create(self, request: MountRequest<'_>) -> VfsResult<Filesystem> {
         let filesystem = self.backend.create(request)?;
         let installed = filesystem.extension(|| FsAuthority {
-            owner: self.policy.instance_owner.clone(),
+            owner: self.instance_owner.clone(),
         });
-        if !Arc::ptr_eq(&installed.owner, &self.policy.instance_owner) {
+        if !Arc::ptr_eq(&installed.owner, &self.instance_owner) {
             return Err(VfsError::OperationNotPermitted);
         }
         Ok(filesystem)
     }
-}
-
-pub(crate) fn wrap_context(
-    backend: Box<dyn MountConfigContext>,
-    context_owner: UserNamespaceRef,
-    instance_owner: UserNamespaceRef,
-) -> Box<dyn MountConfigContext> {
-    Box::new(StarryMountConfig {
-        backend,
-        policy: FsMountPolicy {
-            context_owner,
-            instance_owner,
-        },
-    })
-}
-
-pub(crate) fn local_context(
-    backend: Box<dyn MountConfigContext>,
-) -> VfsResult<Box<dyn MountConfigContext>> {
-    let owner = current_user_task()
-        .as_thread()
-        .cred()
-        .user_namespace()
-        .clone();
-    Ok(wrap_context(backend, owner.clone(), owner))
-}
-
-pub(crate) fn context_owner(backend: &dyn MountConfigContext) -> UserNamespaceRef {
-    backend
-        .metadata()
-        .and_then(|metadata| metadata.downcast_ref::<FsMountPolicy>())
-        .map_or_else(
-            || ROOT_USER_NS.clone(),
-            |policy| policy.context_owner.clone(),
-        )
 }
 
 struct FsAuthority {

@@ -2386,7 +2386,16 @@ mod tests {
         assert!(!peer_target.is_mountpoint());
         assert!(!peer.is_shared());
 
-        peer.join_shared_group(&source).unwrap();
+        // A new receiver can also join after reservation, while the backend
+        // is preparing the mount. Publishing only to the source would lose it.
+        let changed = Mountpoint::mount_fresh(&source_target, None, || {
+            peer.join_shared_group(&source).unwrap();
+            Mountpoint::new_root(&fs)
+        });
+        assert!(matches!(changed, Err(VfsError::ResourceBusy)));
+        assert!(!source_target.is_mountpoint());
+        assert!(!peer_target.is_mountpoint());
+
         let child = source_target.mount(&fs).expect("retry with fresh graph");
         assert!(
             source_target

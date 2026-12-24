@@ -8,28 +8,24 @@ impl Mountpoint {
         namespace: Option<&MountNamespace>,
         prepare_backend: impl FnOnce() -> Arc<Self>,
     ) -> VfsResult<Arc<Self>> {
-        let domain = target.mountpoint().domain();
         target.check_is_dir()?;
         let reservation = MountReservation::prepare(target)?;
         let mount = prepare_backend();
-        if !reservation.destinations.is_empty() && !mount.root.is_dir() {
-            return Err(VfsError::NotADirectory);
-        }
+        reservation.validate_backend(&mount)?;
+
+        // Retain route owners until after the topology guard drops, including on error.
         let current_route;
-        let mut topology = TopologyUpdate::publication(domain);
-        current_route = PropagationSnapshot::capture_locked(target, &mut topology)?;
-        if !PropagationSnapshot::same_route(reservation.snapshot.as_ref(), current_route.as_ref())
-            || !reservation.sites().all(AttachmentSite::still_vacant_locked)
         {
-            return Err(VfsError::ResourceBusy);
+            let mut topology = TopologyUpdate::publication(target.mountpoint().domain());
+            current_route = PropagationSnapshot::capture_locked(target, &mut topology)?;
+            reservation.revalidate(current_route.as_ref())?;
+            mount.admit_publication(target, namespace, &reservation.destinations, &mut topology)?;
+            mount.publish_sites_locked(
+                &reservation.source,
+                &reservation.destinations,
+                &mut topology,
+            );
         }
-        mount.admit_publication(target, namespace, &reservation.destinations, &mut topology)?;
-        mount.publish_sites_locked(
-            &reservation.source,
-            &reservation.destinations,
-            &mut topology,
-        );
-        drop(topology);
         Ok(mount)
     }
 }
@@ -100,6 +96,22 @@ impl MountReservation {
             _targets: targets,
             snapshot,
         })
+    }
+
+    fn validate_backend(&self, mount: &Mountpoint) -> VfsResult<()> {
+        if !self.destinations.is_empty() && !mount.root.is_dir() {
+            return Err(VfsError::NotADirectory);
+        }
+        Ok(())
+    }
+
+    fn revalidate(&self, current: Option<&PropagationSnapshot>) -> VfsResult<()> {
+        if !PropagationSnapshot::same_route(self.snapshot.as_ref(), current)
+            || !self.sites().all(AttachmentSite::still_vacant_locked)
+        {
+            return Err(VfsError::ResourceBusy);
+        }
+        Ok(())
     }
 
     fn sites(&self) -> impl Iterator<Item = &AttachmentSite> {

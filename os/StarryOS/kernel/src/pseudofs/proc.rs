@@ -301,7 +301,7 @@ fn builder(fs: Arc<SimpleFs>, observer: PidNamespaceRef) -> DirMaker {
         "filesystems",
         proc_file(fs.clone(), 0o444, || {
             let mut output = String::new();
-            for filesystem in ax_fs_ng::filesystem_domain().filesystem_types().list() {
+            for filesystem in super::mount_types::registry().list() {
                 if !filesystem.requires_block() {
                     output.push_str("nodev");
                 }

@@ -1,9 +1,9 @@
-use alloc::{borrow::Cow, boxed::Box, string::String, sync::Arc};
+use alloc::{borrow::Cow, string::String, sync::Arc};
 use core::ffi::{c_char, c_void};
 
 use axfs_ng_vfs::{
-    AtimePolicy, DetachedMount, Filesystem, Location, MountConfigContext, MountFlags, MountOptions,
-    MountParameter, MountRequest, Mountpoint,
+    AtimePolicy, DetachedMount, Filesystem, Location, MountFlags, MountOptions, MountParameter,
+    MountRequest, Mountpoint,
 };
 use axpoll::{IoEvents, Pollable};
 use linux_raw_sys::general::{
@@ -18,7 +18,10 @@ use crate::{
     file::{Directory, File, FileLike, StatfsIdentity, add_file_like, get_file_like, resolve_at},
     mm::{VmPtr, vm_load_string},
     namespace::{UserNamespaceRef, may_change_mount, may_mount},
-    pseudofs::{cgroup, mount_types::CgroupMountOptions},
+    pseudofs::{
+        cgroup,
+        mount_types::{self, CgroupMountOptions, StarryMountContext},
+    },
     sync::Mutex,
 };
 
@@ -121,7 +124,7 @@ fn mount_legacy(
 
 enum MountPhase {
     Configuring {
-        backend: Box<dyn MountConfigContext>,
+        backend: StarryMountContext,
         source: Option<String>,
         readonly: bool,
     },
@@ -250,12 +253,11 @@ pub fn sys_fsopen(
     may_mount(&current.as_thread().cred(), &namespace)?;
 
     let name = vm_load_string(current, fs_name)?;
-    let filesystem = ax_fs_ng::filesystem_domain()
-        .filesystem_types()
+    let filesystem = mount_types::registry()
         .find(&name)
         .ok_or(StarryError::NoSuchDevice)?;
     let backend = filesystem.create_context()?;
-    let owner = crate::pseudofs::mount_types::context_owner(backend.as_ref());
+    let owner = backend.context_owner.clone();
     MountContext {
         phase: Mutex::new(MountPhase::Configuring {
             backend,
@@ -688,14 +690,15 @@ pub fn sys_mount(
     } else {
         Some(vm_load_string(current, data.cast())?)
     };
-    let filesystem = ax_fs_ng::filesystem_domain()
-        .filesystem_types()
+    let filesystem = mount_types::registry()
         .find(&fs_type)
         .ok_or(StarryError::NoSuchDevice)?;
     let target = fs_context.resolve_checked(target, |dir| cred.check_search(dir))?;
     let mut backend = filesystem.create_context()?;
-    let owner = crate::pseudofs::mount_types::context_owner(backend.as_ref());
-    if !cred.has_cap_in(&owner, linux_raw_sys::general::CAP_SYS_ADMIN) {
+    if !cred.has_cap_in(
+        &backend.context_owner,
+        linux_raw_sys::general::CAP_SYS_ADMIN,
+    ) {
         return Err(StarryError::OperationNotPermitted);
     }
     if let Some(parameters) = parameters {

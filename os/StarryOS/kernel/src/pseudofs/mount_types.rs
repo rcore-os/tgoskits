@@ -4,8 +4,8 @@ use ax_cgroup::CgroupPin;
 use ax_lazyinit::LazyInit;
 use axfs_backends::overlay::OverlayMount;
 use axfs_ng_vfs::{
-    Filesystem, FilesystemType, MountConfigContext, MountParameter, MountRequest, NodePermission,
-    VfsError, VfsResult,
+    Filesystem, FilesystemRegistry, FilesystemType, MountConfigContext, MountParameter,
+    MountRequest, NodePermission, VfsError, VfsResult,
 };
 
 use super::{
@@ -21,8 +21,7 @@ use crate::{
 mod authority;
 mod memory;
 
-pub(crate) use authority::{context_owner, filesystem_owner, mounted_filesystem_owner};
-use authority::{local_context, wrap_context};
+pub(crate) use authority::{StarryMountContext, filesystem_owner, mounted_filesystem_owner};
 pub(super) use authority::{proc_instance, sysfs_instance};
 
 use self::memory::MemoryMount;
@@ -32,7 +31,7 @@ struct SysfsMount {
 }
 
 impl SysfsMount {
-    fn open() -> VfsResult<Box<dyn MountConfigContext>> {
+    fn open() -> VfsResult<StarryMountContext> {
         let task = current_user_task();
         let namespace = task
             .as_thread()
@@ -48,7 +47,7 @@ impl SysfsMount {
         {
             return Err(VfsError::OperationNotPermitted);
         }
-        Ok(wrap_context(
+        Ok(StarryMountContext::new(
             Box::new(Self { namespace }),
             owner,
             ROOT_USER_NS.clone(),
@@ -68,15 +67,15 @@ impl MountConfigContext for SysfsMount {
 
 struct PseudoFilesystemType {
     name: &'static str,
-    create_context: fn() -> VfsResult<Box<dyn MountConfigContext>>,
+    create_context: fn() -> VfsResult<StarryMountContext>,
 }
 
-impl FilesystemType for PseudoFilesystemType {
+impl FilesystemType<StarryMountContext> for PseudoFilesystemType {
     fn name(&self) -> &'static str {
         self.name
     }
 
-    fn create_context(&self) -> VfsResult<Box<dyn MountConfigContext>> {
+    fn create_context(&self) -> VfsResult<StarryMountContext> {
         (self.create_context)()
     }
 }
@@ -84,15 +83,19 @@ impl FilesystemType for PseudoFilesystemType {
 static PSEUDO_FILESYSTEMS: &[PseudoFilesystemType] = &[
     PseudoFilesystemType {
         name: "tmpfs",
-        create_context: || local_context(Box::new(MemoryMount::tmpfs())),
+        create_context: || Ok(StarryMountContext::local(Box::new(MemoryMount::tmpfs()))),
     },
     PseudoFilesystemType {
         name: "ramfs",
-        create_context: || local_context(Box::new(MemoryMount::ramfs())),
+        create_context: || Ok(StarryMountContext::local(Box::new(MemoryMount::ramfs()))),
     },
     PseudoFilesystemType {
         name: "devpts",
-        create_context: || local_context(Box::new(DevPtsMount(DevPtsOptions::mounted()))),
+        create_context: || {
+            Ok(StarryMountContext::local(Box::new(DevPtsMount(
+                DevPtsOptions::mounted(),
+            ))))
+        },
     },
     PseudoFilesystemType {
         name: "devtmpfs",
@@ -107,7 +110,7 @@ static PSEUDO_FILESYSTEMS: &[PseudoFilesystemType] = &[
         create_context: || {
             let pid_namespace = current_user_task().as_thread().active_pid_namespace();
             let owner = pid_namespace.user_namespace().clone();
-            Ok(wrap_context(
+            Ok(StarryMountContext::new(
                 Box::new(NamespaceMount::Proc(pid_namespace)),
                 owner.clone(),
                 owner,
@@ -120,21 +123,23 @@ static PSEUDO_FILESYSTEMS: &[PseudoFilesystemType] = &[
             let task = current_user_task();
             let snapshot = task.as_thread().proc_data.namespace_snapshot();
             let root = snapshot.cgroup_ns.lock_irqsave().pin_root();
-            Ok(Box::new(NamespaceMount::Cgroup {
-                root,
-                initial_namespaces: task.as_thread().cred().in_initial_user_namespace()
-                    && Arc::ptr_eq(&snapshot.cgroup_ns, &ROOT_CGROUP_NS),
-                options: CgroupMountOptions::default(),
-            }))
+            Ok(StarryMountContext::initial(Box::new(
+                NamespaceMount::Cgroup {
+                    root,
+                    initial_namespaces: task.as_thread().cred().in_initial_user_namespace()
+                        && Arc::ptr_eq(&snapshot.cgroup_ns, &ROOT_CGROUP_NS),
+                    options: CgroupMountOptions::default(),
+                },
+            )))
         },
     },
     PseudoFilesystemType {
         name: "overlay",
         create_context: || {
-            Ok(Box::new(OverlayMount::new(
+            Ok(StarryMountContext::initial(Box::new(OverlayMount::new(
                 ax_fs_ng::filesystem_domain().clone(),
                 resolve_mount_path,
-            )))
+            ))))
         },
     },
     PseudoFilesystemType {
@@ -156,6 +161,10 @@ fn resolve_mount_path(path: &str) -> VfsResult<axfs_ng_vfs::Location> {
     crate::file::current_fs_snapshot().resolve_checked(path, |dir| cred.check_search(dir))
 }
 
+pub(crate) fn registry() -> Arc<FilesystemRegistry<StarryMountContext>> {
+    ax_fs_ng::filesystem_domain().extension()
+}
+
 pub(super) fn register(
     devtmpfs: Filesystem,
     mqueue: Filesystem,
@@ -164,7 +173,7 @@ pub(super) fn register(
     DEVTMPFS.init_once(devtmpfs);
     MQUEUE.init_once(mqueue);
     DEBUGFS.init_once(debugfs);
-    let registry = ax_fs_ng::filesystem_domain().filesystem_types();
+    let registry = registry();
     for filesystem in PSEUDO_FILESYSTEMS {
         registry.register(filesystem)?;
     }
@@ -197,7 +206,7 @@ static BLOCK_FILESYSTEMS: &[BlockMountType] = &[
     },
 ];
 
-impl FilesystemType for BlockMountType {
+impl FilesystemType<StarryMountContext> for BlockMountType {
     fn name(&self) -> &'static str {
         self.kind.name()
     }
@@ -206,8 +215,8 @@ impl FilesystemType for BlockMountType {
         true
     }
 
-    fn create_context(&self) -> VfsResult<Box<dyn MountConfigContext>> {
-        Ok(Box::new(BlockMount(self.kind)))
+    fn create_context(&self) -> VfsResult<StarryMountContext> {
+        Ok(StarryMountContext::initial(Box::new(BlockMount(self.kind))))
     }
 }
 
@@ -310,9 +319,11 @@ impl MountConfigContext for NamespaceMount {
 struct SharedMount(Filesystem);
 
 impl SharedMount {
-    fn open(instance: &LazyInit<Filesystem>) -> VfsResult<Box<dyn MountConfigContext>> {
+    fn open(instance: &LazyInit<Filesystem>) -> VfsResult<StarryMountContext> {
         let filesystem = instance.get().ok_or(VfsError::BadState)?;
-        Ok(Box::new(Self(filesystem.clone())))
+        Ok(StarryMountContext::initial(Box::new(Self(
+            filesystem.clone(),
+        ))))
     }
 }
 
