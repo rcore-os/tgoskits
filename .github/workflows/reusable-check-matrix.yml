@@ -144,6 +144,14 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends qemu-system-misc
           command -v qemu-system-riscv32
+          firmware_dir="${QEMU_BIOS_DIR:-/usr/share/qemu}"
+          firmware="${firmware_dir}/opensbi-riscv32-generic-fw_dynamic.bin"
+          if [ ! -f "${firmware}" ]; then
+            mkdir -p "${firmware_dir}"
+            curl --proto '=https' --tlsv1.2 -fsSL \
+              https://raw.githubusercontent.com/qemu/qemu/v8.2.2/pc-bios/opensbi-riscv32-generic-fw_dynamic.bin \
+              -o "${firmware}"
+          fi
 
       - name: Run command
         env:
