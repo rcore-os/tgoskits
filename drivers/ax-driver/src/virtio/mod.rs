@@ -1,6 +1,7 @@
-use core::{marker::PhantomData, ptr::NonNull};
+use core::{marker::PhantomData, num::NonZeroUsize, ptr::NonNull};
 
-use ax_alloc::{UsageKind, global_allocator};
+use ax_alloc::{PageRequest, PageSegment, UsageKind, global_allocator};
+use axklib::{PhysAddr, VirtAddr};
 #[cfg(feature = "virtio-net")]
 use virtio_drivers::Error as VirtIoError;
 use virtio_drivers::{
@@ -13,12 +14,15 @@ pub mod block;
 #[cfg(feature = "virtio-gpu")]
 pub mod display;
 #[cfg(feature = "virtio-input")]
+/// Virtio input device discovery and registration.
 pub mod input;
 #[cfg(feature = "virtio-net")]
+/// Virtio network device discovery and registration.
 pub mod net;
 #[cfg(feature = "virtio-socket")]
 pub mod vsock;
 
+/// Stable name used for VirtIO MMIO registrations and diagnostics.
 pub const MMIO_DEVICE_NAME: &str = "virtio-mmio";
 
 #[cfg(any(
@@ -50,7 +54,10 @@ fn probe_fdt(probe: rdrive::register::ProbeFdt<'_>) -> Result<(), rdrive::probe:
     let (device_type, transport) = probe_fdt_mmio_device(&info)?;
     #[cfg(feature = "virtio-blk")]
     if device_type == DeviceType::Block {
-        return block::register_fdt_transport(&info, platform_device, transport);
+        // SAFETY: This registration owns the current FDT probe. The live block
+        // transport above came from this exact node and is moved to the sole
+        // driver that can publish queues for the successful registration.
+        return unsafe { block::register_fdt_transport(&info, platform_device, transport) };
     }
     #[cfg(feature = "virtio-net")]
     if device_type == DeviceType::Network {
@@ -73,8 +80,10 @@ fn probe_fdt(probe: rdrive::register::ProbeFdt<'_>) -> Result<(), rdrive::probe:
     register_static_transport(platform_device, device_type, transport)
 }
 
+/// Virtio HAL implementation backed by the kernel's DMA and MMIO services.
 pub struct VirtIoHalImpl(PhantomData<()>);
 
+/// Returns whether any VirtIO MMIO device driver is enabled in this build.
 pub const fn has_static_mmio_drivers() -> bool {
     cfg!(any(
         feature = "virtio-blk",
@@ -87,19 +96,72 @@ pub const fn has_static_mmio_drivers() -> bool {
 
 unsafe impl VirtIoHal for VirtIoHalImpl {
     fn dma_alloc(pages: usize, _direction: BufferDirection) -> (VirtIoPhysAddr, NonNull<u8>) {
-        let Ok(vaddr) = global_allocator().alloc_pages(pages, 0x1000, UsageKind::Dma) else {
+        // The HAL carries a bare page count in and bare addresses out, so a
+        // zero-page request has no owner to describe and is refused the same
+        // way a failed allocation is: a zero physical start.
+        let Some(count) = NonZeroUsize::new(pages) else {
             return (0, NonNull::dangling());
         };
-        unsafe {
-            core::ptr::write_bytes(vaddr as *mut u8, 0, pages * 0x1000);
+        // The transport reads one physically contiguous run, and the request
+        // keeps both alignments at one base page, which is the `PAGE_SIZE`
+        // alignment the returned pointer has to carry.
+        let request = PageRequest::contiguous(count, UsageKind::Dma);
+        let Ok(mut owned) = global_allocator().allocate_pages(request) else {
+            return (0, NonNull::dangling());
+        };
+        // The pages published to the device must be zeroed, and the owner is
+        // still the sole writer here, so this is the initialization step before
+        // the hand-off. No cache maintenance follows for this run: it rests on
+        // the existing coherent identity transport precondition, and this
+        // package does not establish that proof by publishing these pages.
+        owned.zero();
+        // The block moves into its segment: a `Hal` implementation cannot keep
+        // the owner, so the release obligation travels with the values below.
+        let Ok(segment) = owned.into_raw_contiguous() else {
+            return (0, NonNull::dangling());
+        };
+        let paddr = segment.physical_start.as_usize() as VirtIoPhysAddr;
+        let ptr = NonNull::new(segment.virtual_start.as_usize() as *mut u8);
+        // `Dma::new` reads a zero physical start as a failed allocation and
+        // never frees it, so a segment without a publishable device address or
+        // CPU pointer goes back to the allocator instead of being handed out.
+        match ptr {
+            Some(ptr) if paddr != 0 => (paddr, ptr),
+            _ => {
+                // SAFETY: `segment` is the live allocation `into_raw_contiguous`
+                // just transferred out of a `UsageKind::Dma` request, and no
+                // other agent references its pages yet.
+                unsafe { global_allocator().release_raw_contiguous(segment, UsageKind::Dma) };
+                (0, NonNull::dangling())
+            }
         }
-        let paddr = axklib::mem::virt_to_phys(vaddr.into()).as_usize() as VirtIoPhysAddr;
-        let ptr = NonNull::new(vaddr as _).expect("DMA allocator returned null");
-        (paddr, ptr)
     }
 
-    unsafe fn dma_dealloc(_paddr: VirtIoPhysAddr, vaddr: NonNull<u8>, pages: usize) -> i32 {
-        global_allocator().dealloc_pages(vaddr.as_ptr() as usize, pages, UsageKind::Dma);
+    unsafe fn dma_dealloc(paddr: VirtIoPhysAddr, vaddr: NonNull<u8>, pages: usize) -> i32 {
+        // `Dma::drop` passes back exactly the values `dma_alloc` returned for
+        // this region, and asserts this status. A zero-page request never
+        // produced a region, so there is nothing to release and nothing to
+        // report.
+        let Some(page_count) = NonZeroUsize::new(pages) else {
+            return 0;
+        };
+        // The allocator only releases the segment it produced, so the block is
+        // rebuilt from the values the HAL carried instead of from an address
+        // guess: the physical start and the CPU pointer are the ones handed
+        // out, and the page count is the one the segment kept.
+        let segment = PageSegment {
+            physical_start: PhysAddr::from_usize(paddr as usize),
+            virtual_start: VirtAddr::from_usize(vaddr.as_ptr() as usize),
+            page_count,
+        };
+        // SAFETY: `segment` reproduces the allocation `dma_alloc` transferred
+        // out of a `UsageKind::Dma` request: the rebuild copies the three
+        // recorded values, and `Dma::drop` only sends those values back, so the
+        // parameters alone say nothing about device state. The caller has to
+        // confirm the device can no longer access these pages before it hands
+        // them back. Under that guarantee no reference into the pages is live,
+        // and the request's usage is restored with its own count.
+        unsafe { global_allocator().release_raw_contiguous(segment, UsageKind::Dma) };
         0
     }
 
@@ -118,6 +180,12 @@ unsafe impl VirtIoHal for VirtIoHalImpl {
     }
 }
 
+/// Probes a mapped VirtIO MMIO register window.
+///
+/// Returns the discovered device type and an MMIO transport, or `None` when
+/// the pointer is null, the size is zero, or the header is not a valid VirtIO
+/// MMIO device. The caller must ensure the register window is valid and
+/// remains mapped for the returned transport's lifetime.
 pub fn probe_mmio_device(
     reg_base: *mut u8,
     reg_size: usize,
@@ -131,6 +199,15 @@ pub fn probe_mmio_device(
     Some((transport.device_type(), transport))
 }
 
+/// Maps and registers a static VirtIO MMIO device.
+///
+/// `base` and `size` describe the MMIO register window in bytes.
+///
+/// # Errors
+///
+/// Returns [`rdrive::probe::OnProbeError::NotMatch`] when no static VirtIO
+/// MMIO driver is enabled or the window is not a VirtIO MMIO device, and an
+/// error when the window cannot be mapped or the device cannot be registered.
 pub fn register_static_mmio(
     plat_dev: rdrive::PlatformDevice,
     base: usize,
@@ -158,6 +235,17 @@ pub fn register_static_mmio(
     feature = "virtio-input",
     feature = "virtio-socket",
 ))]
+/// Registers a VirtIO MMIO transport according to its device type.
+///
+/// Block and socket devices require an explicit IRQ binding and are rejected
+/// here; network, GPU, and input devices are dispatched to their module
+/// registration helpers.
+///
+/// # Errors
+///
+/// Returns [`rdrive::probe::OnProbeError::NotMatch`] for unsupported device
+/// types and an error for device types that cannot use static registration or
+/// fail to initialize.
 pub fn register_static_transport<T: Transport + Send + 'static>(
     _plat_dev: rdrive::PlatformDevice,
     ty: DeviceType,
@@ -169,7 +257,9 @@ pub fn register_static_transport<T: Transport + Send + 'static>(
             "virtio-blk requires a resolved FDT IRQ binding",
         )),
         #[cfg(feature = "virtio-net")]
-        DeviceType::Network => net::register_transport(_plat_dev, _transport),
+        DeviceType::Network => Err(rdrive::probe::OnProbeError::other(
+            "virtio-net requires a resolved IRQ binding",
+        )),
         #[cfg(feature = "virtio-gpu")]
         DeviceType::GPU => display::register_transport(_plat_dev, _transport),
         #[cfg(feature = "virtio-input")]
@@ -189,6 +279,12 @@ pub fn register_static_transport<T: Transport + Send + 'static>(
     feature = "virtio-input",
     feature = "virtio-socket",
 )))]
+/// Rejects static VirtIO MMIO transport registration in builds without VirtIO
+/// device support.
+///
+/// # Errors
+///
+/// Always returns [`rdrive::probe::OnProbeError::NotMatch`].
 pub fn register_static_transport<T: Transport + 'static>(
     _plat_dev: rdrive::PlatformDevice,
     _ty: DeviceType,
@@ -197,6 +293,15 @@ pub fn register_static_transport<T: Transport + 'static>(
     Err(rdrive::probe::OnProbeError::NotMatch)
 }
 
+/// Maps and probes the first MMIO region of an FDT VirtIO device node.
+///
+/// A missing `reg` size defaults to 4 KiB.
+///
+/// # Errors
+///
+/// Returns [`rdrive::probe::OnProbeError`] if the node has no `reg` property,
+/// the window cannot be mapped, or the header is not a valid VirtIO MMIO
+/// device.
 pub fn probe_fdt_mmio_device(
     info: &rdrive::register::FdtInfo<'_>,
 ) -> Result<(DeviceType, MmioTransport<'static>), rdrive::probe::OnProbeError> {
@@ -217,6 +322,7 @@ pub fn probe_fdt_mmio_device(
 }
 
 #[cfg(feature = "virtio-net")]
+/// Converts a VirtIO driver error into a static diagnostic message.
 pub fn map_virtio_error(err: VirtIoError) -> &'static str {
     match err {
         VirtIoError::QueueFull => "virtio queue full",
@@ -233,8 +339,14 @@ pub fn map_virtio_error(err: VirtIoError) -> &'static str {
     }
 }
 
-#[cfg(feature = "virtio-net")]
-pub trait VirtIoTransport: Transport + 'static {}
-
-#[cfg(feature = "virtio-net")]
-impl<T: Transport + 'static> VirtIoTransport for T {}
+/// Binds a coherent VirtIO device after it has declined ACCESS_PLATFORM.
+/// Callers must reject conflicting firmware routes and noncoherent devices.
+#[cfg(any(feature = "virtio-net", feature = "virtio-gpu"))]
+fn bind_guest_dma(name: &str) -> Result<dma_api::DeviceDma, rdrive::probe::OnProbeError> {
+    let windows = crate::platform_dma::guest_ram_windows(name)?;
+    let constraints = crate::binding_resolver::window_constraint_ceiling(&windows);
+    // SAFETY: without ACCESS_PLATFORM, VirtIO 1.2 section 6.1 guarantees
+    // untranslated access to guest physical RAM. Only bind that RAM.
+    unsafe { axklib::dma::bind_direct(windows, dma_api::DmaCoherency::Coherent, constraints) }
+        .map_err(|error| rdrive::probe::OnProbeError::other(alloc::format!("{name} DMA: {error}")))
+}

@@ -14,14 +14,12 @@ use linux_raw_sys::{
     net::{AF_PACKET, sockaddr},
 };
 
-use super::{
-    FileLike, Kstat, StatfsIdentity,
-    net::{ARPHRD_ETHER, first_visible_ethernet, in_root_net_ns, visible_interface_by_id},
-};
+use super::{FileLike, InodeKey, Kstat, StatfsIdentity, allocate_socket_inode, link::ARPHRD_ETHER};
 use crate::{
     Errno, StarryError, StarryResult,
     file::{IoDst, IoSrc, get_file_like},
     mm::{vm_read_slice, vm_write_slice},
+    namespace::NetNamespaceView,
     sync::Mutex,
     task::{
         current_user_task,
@@ -108,9 +106,12 @@ impl SockAddrLl {
 struct PacketSocketState {
     bound: SockAddrLl,
     pending: Option<(Vec<u8>, SockAddrLl)>,
+    broadcast: bool,
 }
 
 pub struct PacketSocket {
+    network: NetNamespaceView,
+    inode: u64,
     state: Mutex<PacketSocketState>,
     non_blocking: AtomicBool,
     poll_rx: PollSet,
@@ -118,14 +119,18 @@ pub struct PacketSocket {
 
 impl PacketSocket {
     pub fn new(protocol: u16) -> StarryResult<Self> {
-        if !in_root_net_ns() {
+        let network = NetNamespaceView::current();
+        if !network.is_root() {
             return Err(StarryError::PermissionDenied);
         }
-        let info = first_visible_ethernet()?;
+        let info = first_ethernet(&network)?;
         Ok(Self {
+            network,
+            inode: allocate_socket_inode(),
             state: Mutex::new(PacketSocketState {
                 bound: SockAddrLl::from_interface(&info, protocol)?,
                 pending: None,
+                broadcast: false,
             }),
             non_blocking: AtomicBool::new(false),
             poll_rx: PollSet::new(),
@@ -133,15 +138,14 @@ impl PacketSocket {
     }
 
     pub fn bind_ll(&self, addr: SockAddrLl) -> StarryResult<()> {
-        if !in_root_net_ns() {
-            return Err(StarryError::NoSuchDevice);
-        }
         let info = if addr.sll_ifindex == 0 {
-            first_visible_ethernet()?
+            first_ethernet(&self.network)?
         } else {
             let id = InterfaceId::from_linux_ifindex(addr.sll_ifindex)
                 .ok_or(StarryError::InvalidInput)?;
-            visible_interface_by_id(id)?
+            self.network
+                .interface_by_id(id)
+                .ok_or(StarryError::NoSuchDevice)?
         };
         // from_interface checks kind, no need to check again
         let mut state = self.state.lock();
@@ -153,10 +157,17 @@ impl PacketSocket {
         self.state.lock().bound
     }
 
+    /// Returns the generic socket policy; raw link-layer sends do not use it.
+    pub fn broadcast(&self) -> bool {
+        self.state.lock().broadcast
+    }
+
+    /// Stores SO_BROADCAST without changing packet socket transmission rules.
+    pub fn set_broadcast(&self, enabled: bool) {
+        self.state.lock().broadcast = enabled;
+    }
+
     pub fn send_packet(&self, src: &mut IoSrc) -> StarryResult<usize> {
-        if !in_root_net_ns() {
-            return Err(StarryError::NoSuchDevice);
-        }
         let len = src.remaining();
         if len == 0 {
             return Ok(0);
@@ -166,7 +177,7 @@ impl PacketSocket {
         data.truncate(read);
 
         let bound = self.state.lock().bound;
-        if let Some(reply) = build_arp_reply(&data, bound) {
+        if let Some(reply) = build_arp_reply(&self.network, &data, bound) {
             {
                 self.state.lock().pending = Some(reply);
             }
@@ -199,9 +210,20 @@ impl PacketSocket {
     }
 }
 
-fn build_arp_reply(request: &[u8], bound: SockAddrLl) -> Option<(Vec<u8>, SockAddrLl)> {
+fn first_ethernet(network: &NetNamespaceView) -> StarryResult<InterfaceInfo> {
+    network
+        .interfaces()
+        .find(|info| info.kind == InterfaceKind::Ethernet)
+        .ok_or(StarryError::NoSuchDevice)
+}
+
+fn build_arp_reply(
+    network: &NetNamespaceView,
+    request: &[u8],
+    bound: SockAddrLl,
+) -> Option<(Vec<u8>, SockAddrLl)> {
     let id = InterfaceId::from_linux_ifindex(bound.sll_ifindex)?;
-    let info = visible_interface_by_id(id).ok()?;
+    let info = network.interface_by_id(id)?;
     let mac = info.mac?;
     if request.len() < 28
         || u16::from_be_bytes([request[0], request[1]]) != ARPHRD_ETHER
@@ -258,14 +280,19 @@ impl FileLike for PacketSocket {
 
     fn stat(&self) -> StarryResult<Kstat> {
         Ok(Kstat {
+            ino: self.inode,
             mode: S_IFSOCK | 0o777u32,
             blksize: 4096,
             ..Default::default()
         })
     }
 
+    fn inode_key(&self) -> Option<InodeKey> {
+        Some(InodeKey::Socket(self.inode))
+    }
+
     fn path(&self) -> Cow<'_, str> {
-        format!("packet:[{}]", self as *const _ as usize).into()
+        format!("socket:[{}]", self.inode).into()
     }
 
     fn open_flags(&self) -> u32 {
@@ -291,7 +318,7 @@ impl FileLike for PacketSocket {
         // dev_ioctl, so AF_PACKET answers them through the same shared helper as
         // the other socket families. Interface visibility (and thus netns
         // scoping) is enforced by device_ioctl's own lookups.
-        if let Some(result) = crate::file::net::device_ioctl(current, cmd, arg) {
+        if let Some(result) = crate::file::net::device_ioctl(&self.network, current, cmd, arg) {
             return result;
         }
         Err(StarryError::NotATty)

@@ -37,6 +37,8 @@ use crate::{
 pub enum EnqueueReason {
     /// Newly ready or awakened work joins the class tail.
     Wake,
+    /// A reserved remote delivery is making this task runnable for the first time.
+    InitialActivation,
     /// An explicit yield joins the class tail.
     Yield,
     /// Higher-class preemption preserves FIFO/RR position.
@@ -50,6 +52,10 @@ pub enum EnqueueReason {
 }
 
 impl EnqueueReason {
+    pub(crate) const fn is_activation(self) -> bool {
+        matches!(self, Self::Wake | Self::InitialActivation)
+    }
+
     /// Returns whether this enqueue is allowed to challenge `rq->curr`.
     ///
     /// Linux runs `check_preempt_curr()` for a wakeup, replenishment,
@@ -60,7 +66,11 @@ impl EnqueueReason {
     pub(crate) const fn checks_preemption_after_enqueue(self) -> bool {
         matches!(
             self,
-            Self::Wake | Self::Replenished | Self::Migrated | Self::PolicyChanged
+            Self::Wake
+                | Self::InitialActivation
+                | Self::Replenished
+                | Self::Migrated
+                | Self::PolicyChanged
         )
     }
 }

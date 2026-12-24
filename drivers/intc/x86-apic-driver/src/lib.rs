@@ -97,7 +97,10 @@ impl From<*mut u8> for VirtAddr {
 pub enum ApicError {
     /// The APIC id cannot be encoded in the 8-bit xAPIC destination field.
     #[error("APIC id {0:#x} exceeds the 8-bit xAPIC destination field")]
-    XapicDestinationOverflow(u32),
+    XapicDestinationOverflow(
+        /// APIC identifier that does not fit in the eight-bit destination field.
+        u32,
+    ),
 
     /// The xAPIC ICR delivery-status bit stayed set past the polling budget.
     ///
@@ -122,9 +125,15 @@ pub enum ApicError {
 
     /// The I/O APIC input pin is outside this chip's redirection table.
     #[error("I/O APIC input {0} is outside the redirection table")]
-    InvalidIoApicInput(u8),
+    InvalidIoApicInput(
+        /// Redirection-table input index that exceeded the reported entry count.
+        u8,
+    ),
 
     /// The CPU does not expose a usable local APIC.
     #[error("local APIC unsupported: {0}")]
-    ApicUnsupported(&'static str),
+    ApicUnsupported(
+        /// Static explanation of the unsupported local APIC configuration.
+        &'static str,
+    ),
 }

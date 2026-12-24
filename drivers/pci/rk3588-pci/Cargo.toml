@@ -13,4 +13,4 @@ repository.workspace = true
 log.workspace = true
 mmio-api.workspace = true
 rdif-pcie.workspace = true
-thiserror = { version = "2", default-features = false }
+thiserror.workspace = true

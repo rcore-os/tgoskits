@@ -24,6 +24,8 @@ root 权限。
 
 ## Rootfs 准备
 
+Debian rootfs 默认使用 `tgosimages v0.0.18`；旧版 `v0.0.5` 的下载地址返回 HTTP 404。可通过 `MYSQL_ROOTFS_RELEASE` 选择其他已发布版本。
+
 `prebuild.sh` 在宿主机或容器中、QEMU 启动前执行：
 
 1. 使用 `wget --no-check-certificate` 准备 `target/axbuild/rootfs/rootfs-x86_64-debian.img.tar.xz`。
@@ -51,6 +53,8 @@ cargo xtask starry app qemu -t mysql --arch x86_64 \
 ```
 
 该配置通过 `shell_check_steps` 执行 `/usr/bin/mysql-test.sh`，匹配 `MYSQL_TEST_PASSED` 后退出；遇到 `MYSQL_TEST_FAILED` 或内核错误则失败，整体超时为 2400 秒。
+
+两个 QEMU 配置均等待 Debian 的 `# ` 提示符后执行 `/usr/bin/mysql-test.sh`。
 
 ## Guest 测试流程
 

@@ -62,7 +62,7 @@ fn resolve_path(
 ) -> StarryResult<Location> {
     let path = vm_load_path_string(current, path)?;
     let flags = if nofollow { AT_SYMLINK_NOFOLLOW } else { 0 };
-    resolve_at(AT_FDCWD, Some(&path), flags)?
+    resolve_at(AT_FDCWD, Some(&path), flags, &current.as_thread().cred())?
         .into_file()
         .ok_or(StarryError::BadFileDescriptor)
 }
@@ -79,7 +79,7 @@ fn resolve_xattrat(
         return Err(StarryError::InvalidInput);
     }
     let path = vm_load_path_string(current, path)?;
-    resolve_at(dirfd, Some(&path), at_flags)?
+    resolve_at(dirfd, Some(&path), at_flags, &current.as_thread().cred())?
         .into_file()
         .ok_or(StarryError::BadFileDescriptor)
 }

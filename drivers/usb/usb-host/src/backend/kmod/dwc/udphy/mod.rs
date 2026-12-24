@@ -40,7 +40,9 @@ bitflags::bitflags! {
 /// USBDP PHY 寄存器偏移
 pub const UDPHY_PMA: usize = 0x8000;
 
+/// Configuration for the RK3588 USBDP combo PHY and its lane muxing.
 pub struct UdphyParam<'a> {
+    /// PHY instance identifier used to select lane and register configuration.
     pub id: usize,
     /// prop `rockchip,usb2phy-grf`
     pub u2phy_grf: Mmio,
@@ -52,6 +54,7 @@ pub struct UdphyParam<'a> {
     pub vo_grf: Mmio,
     /// prop `rockchip,dp-lane-mux`
     pub dp_lane_mux: &'a [u32],
+    /// Named reset lines used to reset and release the combo PHY.
     pub rst_list: &'a [NamedResetLine],
 }
 

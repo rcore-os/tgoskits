@@ -10,7 +10,6 @@ license.workspace = true
 [features]
 default = []
 global-allocator = []
-tlsf = ["dep:rlsf"]
 buddy-slab = [
   "dep:ax-crate-interface",
   "dep:buddy-slab-allocator",
@@ -27,7 +26,6 @@ all-features = true
 rustdoc-args = ["--cfg", "doc_cfg"]
 
 [dependencies]
-rlsf = { version = "0.2", optional = true }
 ax-crate-interface = { workspace = true, optional = true }
 ax-sync.workspace = true
 ax-memory-addr.workspace = true
@@ -37,5 +35,5 @@ axbacktrace = { workspace = true, optional = true }
 buddy-slab-allocator = { workspace = true, optional = true }
 cfg-if.workspace = true
 log.workspace = true
-strum = { version = "0.27.2", default-features = false, features = ["derive"] }
+strum = { workspace = true, features = ["derive"] }
 thiserror.workspace = true

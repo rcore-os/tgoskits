@@ -35,11 +35,16 @@ pub(crate) struct DentryReplacement {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
 pub struct UnlinkOutcome {
+    /// Inode whose directory entry was removed.
     pub inode: InodeNumber,
+    /// Hard-link count remaining after removal; zero means the inode must be
+    /// reaped once its final live reference is dropped.
     pub remaining_links: u16,
 }
 
 impl UnlinkOutcome {
+    /// Returns whether the removed inode has no remaining links and requires
+    /// deferred reaping.
     pub const fn requires_reap(self) -> bool {
         self.remaining_links == 0
     }
@@ -304,12 +309,68 @@ pub fn reap_unlinked_inode<B: BlockIo>(
     })
 }
 
+/// Effect on the named slot, independent from later orphan cleanup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoveEffect {
+    /// No directory entry was removed from the slot.
+    Unchanged,
+    /// The selected name was removed; the outcome records the inode and its
+    /// remaining link count.
+    Removed(UnlinkOutcome),
+    /// Editing began, but a journal abort makes rollback unprovable, so the
+    /// slot state is unknown.
+    Indeterminate,
+}
+
+impl NamespaceOutcome<RemoveEffect> {
+    pub(crate) fn into_unlink_result(self) -> Ext4Result<UnlinkOutcome> {
+        self.completion?;
+        match self.effect {
+            RemoveEffect::Removed(outcome) => Ok(outcome),
+            _ => Err(Ext4Error::corrupted().with_operation("unlink:missing_effect")),
+        }
+    }
+}
+
+pub(crate) fn unlink_inode_at_with_effect<B: BlockIo>(
+    fs: &mut Ext4FileSystem,
+    device: &mut Jbd2Dev<B>,
+    parent: InodeNumber,
+    name: FileName<'_>,
+) -> NamespaceOutcome<RemoveEffect> {
+    NamespaceOutcome::from_atomic_attempt(
+        device,
+        RemoveEffect::Unchanged,
+        RemoveEffect::Indeterminate,
+        |device, editing| {
+            unlink_inode_at(fs, device, parent, name, editing).map(RemoveEffect::Removed)
+        },
+    )
+}
+
+pub(crate) fn unlink_empty_directory_at_with_effect<B: BlockIo>(
+    fs: &mut Ext4FileSystem,
+    device: &mut Jbd2Dev<B>,
+    parent: InodeNumber,
+    name: FileName<'_>,
+) -> NamespaceOutcome<RemoveEffect> {
+    NamespaceOutcome::from_atomic_attempt(
+        device,
+        RemoveEffect::Unchanged,
+        RemoveEffect::Indeterminate,
+        |device, editing| {
+            unlink_empty_directory_at(fs, device, parent, name, editing).map(RemoveEffect::Removed)
+        },
+    )
+}
+
 /// Removes one raw name below an already resolved parent directory.
-pub(crate) fn unlink_inode_at<B: BlockIo>(
+fn unlink_inode_at<B: BlockIo>(
     fs: &mut Ext4FileSystem,
     block_dev: &mut Jbd2Dev<B>,
     parent: InodeNumber,
     name: FileName<'_>,
+    editing: &mut bool,
 ) -> Ext4Result<UnlinkOutcome> {
     if name.is_reserved() {
         return Err(Ext4Error::invalid_input().with_operation("unlink:reserved_name"));
@@ -326,6 +387,7 @@ pub(crate) fn unlink_inode_at<B: BlockIo>(
         preflight_inode_free(fs, block_dev, entry.ino, &target_inode)?;
     }
     fs.with_metadata_transaction(block_dev, UNLINK_TRANSACTION_CREDITS, |fs, block_dev| {
+        *editing = true;
         remove_named_entry_at(fs, block_dev, parent, &parent_inode, entry, name.as_bytes())?;
         fs.touch_parent_dir_for_entry_change(block_dev, parent)?;
         fs.set_inode_links_count(block_dev, entry.ino, new_links)?;
@@ -347,11 +409,12 @@ pub(crate) fn unlink_inode_at<B: BlockIo>(
 
 /// Removes an empty directory name while retaining its zero-link inode on the
 /// orphan chain until the embedding VFS releases its final live reference.
-pub(crate) fn unlink_empty_directory_at<B: BlockIo>(
+fn unlink_empty_directory_at<B: BlockIo>(
     fs: &mut Ext4FileSystem,
     block_dev: &mut Jbd2Dev<B>,
     parent: InodeNumber,
     name: FileName<'_>,
+    editing: &mut bool,
 ) -> Ext4Result<UnlinkOutcome> {
     if name.is_reserved() {
         return Err(Ext4Error::invalid_input().with_operation("rmdir:reserved_name"));
@@ -373,6 +436,7 @@ pub(crate) fn unlink_empty_directory_at<B: BlockIo>(
     let parent_new_links = parent_inode.links_count_after_removing_directories(1)?;
 
     fs.with_metadata_transaction(block_dev, UNLINK_TRANSACTION_CREDITS, |fs, block_dev| {
+        *editing = true;
         remove_named_entry_at(fs, block_dev, parent, &parent_inode, entry, name.as_bytes())?;
         let mut unlinked_target = target_inode;
         unlinked_target.i_links_count = 0;
@@ -423,12 +487,13 @@ pub fn unlink<B: BlockIo>(
         Some(v) => v,
         None => return Err(Ext4Error::not_found()),
     };
-    unlink_inode_at(
+    unlink_inode_at_with_effect(
         fs,
         block_dev,
         parent_ino,
         FileName::new(child_name.as_bytes())?,
     )
+    .into_unlink_result()
 }
 
 fn remove_dentry_in_dir_block(
@@ -892,6 +957,11 @@ fn checked_directory_record(
     Ok((inode, &data[offset + HEADER_LEN..name_end], record_end))
 }
 
+/// Returns whether a directory contains only `.` and `..` entries.
+///
+/// Validates directory-block checksums and the leading `.` and `..`
+/// records. Returns false on the first other live entry, and errors when
+/// `inode_num` is not a directory or its metadata is corrupted.
 pub fn is_dir_empty<B: BlockIo>(
     fs: &mut Ext4FileSystem,
     block_dev: &mut Jbd2Dev<B>,

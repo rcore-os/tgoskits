@@ -1,0 +1,15 @@
+args = [
+  "-nographic", "-machine", "virt,gic-version=3,its=on",
+  "-cpu", "cortex-a53", "-m", "512M", "-smp", "4",
+  "-device", "nvme,serial=deadbeef,drive=nvm,max_ioqpairs=64,msix_qsize=65",
+  "-drive", "id=nvm,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-aarch64-alpine.img",
+]
+uefi = false
+to_bin = true
+timeout = 120
+fail_regex = ['(?i)\bpanic(?:ked)?\b', '(?m)^AFFINITY_FAILED', '(?m)^lockdep fatal violation']
+
+[[shell_check_steps]]
+shell_prefix = "root@starry:"
+shell_cmd = "/usr/bin/exclusive-affinity || echo AFFINITY_FAILED"
+success_regex = ['(?m)^AFFINITY_PASSED\s*$']

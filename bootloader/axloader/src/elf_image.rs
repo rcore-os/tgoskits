@@ -1,3 +1,5 @@
+//! Host-side ELF inspection and flat-binary conversion helpers.
+
 use std::{fs, path::Path};
 
 use anyhow::{Context, anyhow, bail};
@@ -6,29 +8,46 @@ use object::{
     read::elf::{FileHeader, ProgramHeader},
 };
 
+/// A loadable ELF program segment included in an image report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SegmentInfo {
+    /// Zero-based program-header index of the segment in the ELF file.
     pub index: usize,
+    /// Link-time virtual address of the segment.
     pub vaddr: u64,
+    /// Physical address declared for the segment.
     pub paddr: u64,
+    /// Number of bytes backed by the ELF file (`p_filesz`).
     pub file_size: u64,
+    /// In-memory size of the segment, including zero-filled tail bytes (`p_memsz`).
     pub mem_size: u64,
 }
 
+/// Summary of the loadable layout of an ELF image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ElfImageReport {
+    /// ELF entry-point virtual address (`e_entry`).
     pub entry: u64,
+    /// Lowest physical address among the loadable segments.
     pub load_addr: u64,
+    /// Span in bytes from `load_addr` to the highest file-backed segment end.
     pub image_file_size: u64,
+    /// Memory span in bytes from `load_addr` through the highest segment memory end.
     pub image_mem_size: u64,
+    /// Entry address relative to the lowest-physical load segment's virtual address.
     pub entry_offset: u64,
+    /// Entry address translated into physical space by the lowest-physical segment.
     pub entry_paddr: u64,
+    /// Address of the `_start` symbol, when the ELF symbol tables define it.
     pub start_symbol: Option<u64>,
+    /// Address of the `main` symbol, when the ELF symbol tables define it.
     pub main_symbol: Option<u64>,
+    /// Loadable segments with nonzero memory size, sorted by physical address.
     pub load_segments: Vec<SegmentInfo>,
 }
 
 impl ElfImageReport {
+    /// Prints this report as HTTP boot diagnostics, identifying the source as `elf_path`.
     pub fn print_httpboot_report(&self, elf_path: &Path) {
         println!("=== Axvisor HTTP Boot ===");
         println!("elf: {}", elf_path.display());
@@ -55,11 +74,22 @@ impl ElfImageReport {
     }
 }
 
+/// Reads and inspects the ELF64 image at `path`.
+///
+/// Fails if the file cannot be read, is not a valid ELF64 image, has no loadable
+/// segments, or has an entry point or segment range that cannot be translated.
 pub fn inspect_elf(path: &Path) -> anyhow::Result<ElfImageReport> {
     let bytes = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
     inspect_elf_bytes(path, &bytes)
 }
 
+/// Writes a flat binary image derived from the ELF at `elf_path` to `output_path`.
+///
+/// The flat image uses `report.load_addr` as its base and `report.image_mem_size`
+/// as its length, so `report` should have been produced from the same ELF.
+/// File-backed bytes are copied to their physical offsets and zero-filled tails
+/// remain zeros. Missing parent directories are created. Fails if a segment lies
+/// outside the reported span, an offset overflows, or a file operation fails.
 pub fn write_flat_binary_from_elf(
     elf_path: &Path,
     report: &ElfImageReport,
@@ -70,6 +100,10 @@ pub fn write_flat_binary_from_elf(
     write_flat_binary_from_elf_bytes(elf_path, &bytes, report, output_path)
 }
 
+/// Parses a hexadecimal `u64`, ignoring surrounding whitespace.
+///
+/// An optional `0x` or `0X` prefix is accepted. Returns an error for empty input,
+/// non-hexadecimal digits, or values that do not fit in `u64`.
 pub fn parse_hex_u64(value: &str) -> anyhow::Result<u64> {
     let value = value.trim();
     let value = value
@@ -79,6 +113,10 @@ pub fn parse_hex_u64(value: &str) -> anyhow::Result<u64> {
     u64::from_str_radix(value, 16).with_context(|| format!("invalid hex value `{value}`"))
 }
 
+/// Verifies that the hexadecimal manifest value `actual` equals `expected`.
+///
+/// `name` identifies the checked field in mismatch diagnostics. Returns an error
+/// if `actual` is not valid hexadecimal or its value differs from `expected`.
 pub fn validate_manifest_address(name: &str, actual: &str, expected: u64) -> anyhow::Result<()> {
     let actual_value = parse_hex_u64(actual)?;
     if actual_value != expected {
@@ -90,6 +128,7 @@ pub fn validate_manifest_address(name: &str, actual: &str, expected: u64) -> any
     Ok(())
 }
 
+/// Formats `value` as a lowercase hexadecimal string prefixed with `0x`.
 pub fn hex(value: u64) -> String {
     format!("{value:#x}")
 }

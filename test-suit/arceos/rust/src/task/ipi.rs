@@ -130,23 +130,24 @@ fn exercise_irq_masked_idle_wake(target_cpu: usize, sender_cpu: usize) {
         );
         IDLE_TARGET_MASKED.store(true, Ordering::Release);
 
-        while !IDLE_IPI_ACKNOWLEDGED.load(Ordering::Acquire) {
-            // The target is deliberately IRQ-masked. A pure spin here can
-            // monopolize single-thread TCG and prevent the sender vCPU from
-            // publishing the IPI that releases this wait. WFI keeps the
-            // interrupt-masked boundary while allowing the emulator to run
-            // another vCPU.
-            ax_cpu::interrupt::wait_for_irqs_disabled();
-            if !IDLE_IPI_ACKNOWLEDGED.load(Ordering::Acquire) {
-                ax_cpu::interrupt::disable_irqs();
+        loop {
+            // Only the target CPU's IPI callback sets the acknowledgement.
+            // Keep IRQs masked between checking it and entering the wait.
+            if IDLE_IPI_ACKNOWLEDGED.load(Ordering::Acquire) {
+                break;
             }
+            ax_cpu::interrupt::wait_for_irqs_disabled();
+            // Contract under test: the masked wait returns with IRQs enabled.
+            assert!(
+                ax_cpu::interrupt::irqs_enabled(),
+                "IRQ-masked idle wait must return with IRQ delivery enabled"
+            );
+            ax_cpu::interrupt::disable_irqs();
         }
 
+        // Restore the timer line before unmasking local IRQ delivery.
         set_idle_test_timer_irq_enabled(true);
-        assert!(
-            ax_cpu::interrupt::irqs_enabled(),
-            "IRQ-masked idle wait must return with IRQ delivery enabled"
-        );
+        ax_cpu::interrupt::enable_irqs();
     });
 
     let sender = thread::spawn(move || {

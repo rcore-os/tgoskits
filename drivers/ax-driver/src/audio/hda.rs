@@ -47,7 +47,7 @@ fn probe_pci(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
     if !info.dma_coherent {
         return Err(OnProbeError::other("HDA requires coherent PCI DMA"));
     }
-    let dma = crate::pci::device_dma(info, u64::MAX)?;
+    let dma = crate::pci::device_dma(&probe, u64::MAX)?;
     let (base, size) = super::pci::probe_memory_bars(probe.endpoint_mut())?[0]
         .ok_or_else(|| OnProbeError::other("HDA BAR0 missing"))?;
     let base =

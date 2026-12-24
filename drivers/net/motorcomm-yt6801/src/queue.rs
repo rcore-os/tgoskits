@@ -204,7 +204,6 @@ impl IRxQueue for RxQueue {
         let valid = status & (1 << 29 | 1 << 28 | 1 << 15) == (1 << 29 | 1 << 28)
             && (4..=BUFFER_SIZE).contains(&length);
         let packet_len = if valid { length - 4 } else { 0 };
-        buffer.complete_for_cpu(packet_len);
-        Some(RxCompletion { buffer, packet_len })
+        Some(RxCompletion::from_dma(buffer, packet_len))
     }
 }

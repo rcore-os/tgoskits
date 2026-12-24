@@ -1,3 +1,5 @@
+//! Minimal loadable kernel module that prints a greeting during load and unload.
+
 #![no_std]
 extern crate alloc;
 use alloc::vec;
@@ -19,6 +21,9 @@ impl core::fmt::Write for Writer {
     }
 }
 
+/// Initializes the module and prints a greeting and a sample vector.
+///
+/// Returns `0` to indicate successful initialization.
 #[init_fn]
 pub fn hello_init() -> i32 {
     let mut writer = Writer;
