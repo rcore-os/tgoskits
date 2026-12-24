@@ -16,7 +16,7 @@ use axpoll_set::PollSet;
 use linux_raw_sys::{
     general::{
         IN_ALL_EVENTS, IN_CLOSE_WRITE, IN_CREATE, IN_DELETE, IN_DELETE_SELF, IN_IGNORED, IN_ISDIR,
-        IN_MODIFY,
+        IN_MASK_ADD, IN_MASK_CREATE, IN_MODIFY,
     },
     ioctl::FIONREAD,
 };
@@ -72,23 +72,37 @@ impl Inotify {
     }
 
     pub fn add_watch(&self, path: String, mask: u32) -> StarryResult<i32> {
-        if mask == 0 {
+        if mask == 0 || (mask & IN_MASK_ADD != 0 && mask & IN_MASK_CREATE != 0) {
             return Err(StarryError::InvalidInput);
         }
 
+        let stored_mask = mask & !(IN_MASK_ADD | IN_MASK_CREATE);
         let mut state = self.state.lock();
         if let Some((wd, watch)) = state
             .watches
             .iter_mut()
             .find(|(_, watch)| watch.path == path)
         {
-            watch.mask = mask;
+            if mask & IN_MASK_CREATE != 0 {
+                return Err(StarryError::AlreadyExists);
+            }
+            if mask & IN_MASK_ADD != 0 {
+                watch.mask |= stored_mask;
+            } else {
+                watch.mask = stored_mask;
+            }
             return Ok(*wd);
         }
 
         let wd = state.next_wd;
         state.next_wd = state.next_wd.checked_add(1).ok_or(StarryError::NoMemory)?;
-        state.watches.insert(wd, Watch { path, mask });
+        state.watches.insert(
+            wd,
+            Watch {
+                path,
+                mask: stored_mask,
+            },
+        );
         Ok(wd)
     }
 

@@ -1,7 +1,10 @@
 use alloc::string::ToString;
 use core::ffi::{c_char, c_int};
 
-use linux_raw_sys::general::{AT_FDCWD, IN_CLOEXEC, IN_NONBLOCK};
+use linux_raw_sys::general::{
+    AT_FDCWD, AT_SYMLINK_NOFOLLOW, IN_CLOEXEC, IN_DONT_FOLLOW, IN_MASK_ADD, IN_MASK_CREATE,
+    IN_NONBLOCK, IN_ONLYDIR,
+};
 
 use crate::{
     StarryError, StarryResult,
@@ -31,14 +34,37 @@ pub fn sys_inotify_add_watch(
     let path = vm_load_path_string(current, path)?;
     debug!("sys_inotify_add_watch <= fd: {fd}, path: {path}, mask: {mask}");
 
-    let resolved_path = resolve_at(AT_FDCWD, Some(&path), 0, &current.as_thread().cred())?
-        .into_file()
-        .and_then(|loc| loc.absolute_path().ok().map(|path| path.to_string()))
-        .ok_or(StarryError::InvalidInput)?;
+    if mask == 0 || (mask & IN_MASK_ADD != 0 && mask & IN_MASK_CREATE != 0) {
+        return Err(StarryError::InvalidInput);
+    }
 
     let inotify = get_file_like(fd)?
         .downcast_arc::<Inotify>()
         .map_err(|_| StarryError::InvalidInput)?;
+
+    let lookup_flags = if mask & IN_DONT_FOLLOW != 0 {
+        AT_SYMLINK_NOFOLLOW
+    } else {
+        0
+    };
+    let location = resolve_at(
+        AT_FDCWD,
+        Some(&path),
+        lookup_flags,
+        &current.as_thread().cred(),
+    )?
+    .into_file()
+    .ok_or(StarryError::InvalidInput)?;
+
+    if mask & IN_ONLYDIR != 0 {
+        location.check_is_dir()?;
+    }
+
+    let resolved_path = location
+        .absolute_path()
+        .map(|path| path.to_string())
+        .map_err(|_| StarryError::InvalidInput)?;
+
     inotify.add_watch(resolved_path, mask).map(|wd| wd as isize)
 }
 
