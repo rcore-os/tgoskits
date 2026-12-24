@@ -301,6 +301,45 @@ fn token_attribute_has_path(tokens: TokenStream) -> bool {
     idents.iter().any(|ident| ident == "path")
 }
 
+fn token_stream_has_dollar(tokens: TokenStream) -> bool {
+    tokens.into_iter().any(|token| match token {
+        TokenTree::Punct(punct) => punct.as_char() == '$',
+        TokenTree::Group(group) => token_stream_has_dollar(group.stream()),
+        TokenTree::Ident(_) | TokenTree::Literal(_) => false,
+    })
+}
+
+fn qualified_trust_after(tokens: &[TokenTree], index: usize) -> Option<&'static str> {
+    let TokenTree::Ident(ident) = &tokens[index] else {
+        return None;
+    };
+    if ident != "verifier" && ident != "verus_verify" {
+        return None;
+    }
+    let colon_one = tokens.get(index + 1)?;
+    let colon_two = tokens.get(index + 2)?;
+    let name = match tokens.get(index + 3)? {
+        TokenTree::Ident(name) => name.to_string(),
+        _ => return None,
+    };
+    if !matches!(colon_one, TokenTree::Punct(punct) if punct.as_char() == ':')
+        || !matches!(colon_two, TokenTree::Punct(punct) if punct.as_char() == ':')
+    {
+        return None;
+    }
+    if matches!(name.as_str(), "external" | "trusted") {
+        return Some(if name == "external" {
+            "external"
+        } else {
+            "trusted"
+        });
+    }
+    EXTERNAL_TRAIT_MARKERS
+        .iter()
+        .copied()
+        .find(|marker| *marker == name)
+}
+
 fn token_attribute_trust(tokens: TokenStream) -> Option<&'static str> {
     let mut idents = Vec::new();
     fn collect(tokens: TokenStream, idents: &mut Vec<String>) {
@@ -700,45 +739,77 @@ impl WalkContext<'_> {
                         next += 1;
                     }
                     if let Some(TokenTree::Group(group)) = tokens.get(next) {
-                        if group.delimiter() == Delimiter::Bracket
-                            && token_attribute_has_path(group.stream())
-                        {
-                            self.audit.findings.push(Finding::new(
-                                "incomplete",
-                                format!(
-                                    "cannot resolve #[path] in macro tokens in {}",
-                                    self.relative.display()
-                                ),
-                            ));
+                        if group.delimiter() == Delimiter::Bracket {
+                            if token_attribute_has_path(group.stream()) {
+                                self.audit.findings.push(Finding::new(
+                                    "incomplete",
+                                    format!(
+                                        "cannot resolve #[path] in macro tokens in {}",
+                                        self.relative.display()
+                                    ),
+                                ));
+                            }
+                            if token_stream_has_dollar(group.stream()) {
+                                self.audit.findings.push(Finding::new(
+                                    "incomplete",
+                                    format!(
+                                        "cannot resolve forwarded macro attribute in {}",
+                                        self.relative.display()
+                                    ),
+                                ));
+                            }
+                            if let Some(kind) = token_attribute_trust(group.stream()) {
+                                let target = if matches!(
+                                    kind,
+                                    "external_trait_specification" | "external_trait_extension"
+                                ) {
+                                    trait_name_after(&tokens, next + 1).map(|name| {
+                                        qualified_name(self.crate_name, &self.module_path, &name)
+                                    })
+                                } else {
+                                    None
+                                };
+                                record_trust_attribute(
+                                    kind,
+                                    target.as_deref(),
+                                    self.relative,
+                                    self.audit,
+                                    self.allowed_external_traits,
+                                );
+                            }
+                        } else {
+                            self.scan_macro_tokens(group.stream());
                         }
-                        if group.delimiter() == Delimiter::Bracket
-                            && let Some(kind) = token_attribute_trust(group.stream())
-                        {
-                            let target = if matches!(
-                                kind,
-                                "external_trait_specification" | "external_trait_extension"
-                            ) {
-                                trait_name_after(&tokens, next + 1).map(|name| {
-                                    qualified_name(self.crate_name, &self.module_path, &name)
-                                })
-                            } else {
-                                None
-                            };
-                            record_trust_attribute(
-                                kind,
-                                target.as_deref(),
-                                self.relative,
-                                self.audit,
-                                self.allowed_external_traits,
-                            );
-                        }
-                        self.scan_macro_tokens(group.stream());
                         index = next + 1;
                         continue;
                     }
                 }
                 TokenTree::Group(group) => self.scan_macro_tokens(group.stream()),
-                TokenTree::Ident(_) | TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+                TokenTree::Ident(ident) => {
+                    if let Some(kind) = qualified_trust_after(&tokens, index) {
+                        record_trust_attribute(
+                            kind,
+                            None,
+                            self.relative,
+                            self.audit,
+                            self.allowed_external_traits,
+                        );
+                    } else if ident == "path"
+                        && matches!(
+                            tokens.get(index + 1),
+                            Some(TokenTree::Punct(punct)) if punct.as_char() == '='
+                        )
+                    {
+                        self.audit.findings.push(Finding::new(
+                            "incomplete",
+                            format!(
+                                "cannot resolve #[path] forwarded through macro tokens in {}",
+                                self.relative.display()
+                            ),
+                        ));
+                    }
+                }
+                TokenTree::Punct(_) | TokenTree::Literal(_) => {}
             }
             index += 1;
         }
@@ -1754,6 +1825,48 @@ mod tests {
                 .findings
                 .iter()
                 .any(|finding| finding.category == "trust"),
+            "{:?}",
+            audit.findings
+        );
+    }
+
+    #[test]
+    fn source_audit_rejects_forwarded_macro_attributes() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("src")).unwrap();
+        std::fs::write(
+            temp.path().join("src/lib.rs"),
+            "macro_rules! hide_attr { ($a:meta) => { #[$a] fn hidden() {} }; \
+             }\nhide_attr!(verifier::external);\nmacro_rules! hide_path { ($a:meta) => { #[$a] \
+             mod hidden; }; }\nhide_path!(path = \"../outside.rs\");\n",
+        )
+        .unwrap();
+        let mut pkg = package(&["pkg::f"], &["pkg::proof"], &[]);
+        pkg.manifest_dir = temp.path().to_path_buf();
+        let audit = audit_source(&pkg);
+        assert!(
+            audit
+                .findings
+                .iter()
+                .any(|finding| finding.category == "trust"),
+            "{:?}",
+            audit.findings
+        );
+        assert!(
+            audit
+                .findings
+                .iter()
+                .any(|finding| finding.category == "incomplete"
+                    && finding.message.contains("forwarded macro attribute")),
+            "{:?}",
+            audit.findings
+        );
+        assert!(
+            audit
+                .findings
+                .iter()
+                .any(|finding| finding.category == "incomplete"
+                    && finding.message.contains("#[path] forwarded")),
             "{:?}",
             audit.findings
         );
