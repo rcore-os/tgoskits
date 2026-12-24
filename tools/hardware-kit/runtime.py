@@ -79,7 +79,10 @@ def build(versions, devices):
         if devices:
             version = next(line.split('"')[1] for line in (ROOT / "Cargo.toml").read_text().splitlines()
                            if line.startswith('ostool = "'))
-            cached = CACHE / ("ostool-" + version)
+            override = os.environ.get("TG_STUDIO_OSTOOL")
+            cached = Path(override).resolve() if override else CACHE / ("ostool-" + version)
+            if override and not cached.is_file():
+                raise SystemExit("TG_STUDIO_OSTOOL must point to an executable ostool binary")
             if not cached.is_file():
                 run("cargo", "install", "--locked", "--debug", "--version", "="+version,
                     "--root", package, "--bin", "ostool", "ostool", env=env)

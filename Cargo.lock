@@ -8904,6 +8904,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-tungstenite 0.29.0",
  "toml",
  "toml_edit",
  "uuid",
