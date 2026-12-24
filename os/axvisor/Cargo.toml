@@ -59,6 +59,9 @@ targets = ["aarch64-unknown-none-softfloat"]
 default = ["ax-std/net"]
 host-xtask = []
 axtest = []
+# Exposes `vm test-ram-aperture`, the opt-in owned-RAM aperture probe the
+# AArch64 pool QEMU case drives against a real running guest.
+ram-aperture-test = ["axvm/ram-aperture-test"]
 sstc = ["axvm/sstc"]
 rt-trace = ["axvm/rt-trace"]
 # Web control plane: HTTP API, browser console, and the optional dashboard.

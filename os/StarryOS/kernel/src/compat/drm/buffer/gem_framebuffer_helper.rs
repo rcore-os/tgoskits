@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: MIT
+// Copyright 2026 TheKernel contributors.
+//! GEM-backed framebuffers.
+
+use core::ptr::null_mut;
+
+use linux_drm_uapi::uapi_drm_mode_types::DrmModeFbCmd2;
+
+use crate::compat::drm::{
+    buffer::{
+        fourcc_types::DrmFormatInfo,
+        framebuffer_types::{DRM_FORMAT_MAX_PLANES, DrmFramebuffer},
+        gem::drm_gem_handle_create,
+        gem_types::DrmGemObject,
+    },
+    runtime::assert::warn_on,
+    session::{device_types::DrmDevice, file_types::DrmFile},
+};
+
+/// Returns the GEM object backing `plane` of `fb`, or null (with a warning) if
+/// the plane index is out of range or no object is attached.
+///
+/// # Safety
+/// `fb` must be null or point at a valid framebuffer.
+pub unsafe extern "C" fn drm_gem_fb_get_obj(
+    fb: *mut DrmFramebuffer,
+    plane: u32,
+) -> *mut DrmGemObject {
+    if fb.is_null() {
+        return null_mut();
+    }
+    // SAFETY: `fb` is non-null and valid per the caller contract.
+    let framebuffer = unsafe { &*fb };
+    if warn_on(framebuffer.dev.is_null() || plane as usize >= DRM_FORMAT_MAX_PLANES) {
+        return null_mut();
+    }
+    let obj = framebuffer.object(plane as usize);
+    if warn_on(obj.is_null()) {
+        return null_mut();
+    }
+    obj
+}
+
+/// Exposes the first plane's GEM object as a handle on `file`.
+///
+/// # Safety
+/// `fb` must be a valid framebuffer, `file` a live DRM file, and `handle`
+/// writable.
+pub unsafe extern "C" fn drm_gem_fb_create_handle(
+    fb: *mut DrmFramebuffer,
+    file: *mut DrmFile,
+    handle: *mut u32,
+) -> i32 {
+    // SAFETY: the caller contract above covers `fb`, `file`, and `handle`.
+    unsafe { drm_gem_handle_create(file, (*fb).object(0), handle) }
+}
+
+/// # Safety
+/// - `fb` must be non-null, properly aligned, and point to writable memory with capacity for `DrmFramebuffer`.
+///   The memory must be already initialized or zeroed to satisfy Rust reference validity rules for `&mut DrmFramebuffer`.
+/// - `mode_cmd` must be non-null, properly aligned, point to an initialized `DrmModeFbCmd2`, and not be mutated concurrently.
+/// - `dev` and `info` are stored directly into `fb`; if non-null, they must remain valid for the lifetime of `fb`.
+/// - No concurrent access to `fb` may occur during this call.
+pub unsafe fn drm_helper_mode_fill_fb_struct(
+    dev: *mut DrmDevice,
+    fb: *mut DrmFramebuffer,
+    info: *const DrmFormatInfo,
+    mode_cmd: *const DrmModeFbCmd2,
+) {
+    // SAFETY: `fb` is non-null, properly aligned, and points to unaliased writable memory for `DrmFramebuffer`
+    // with no concurrent access for the duration of the mutable borrow.
+    let fb = unsafe { &mut *fb };
+    // SAFETY: `mode_cmd` is non-null, properly aligned, points to an initialized `DrmModeFbCmd2`, and is not
+    // concurrently modified.
+    let mode_cmd = unsafe { &*mode_cmd };
+
+    fb.dev = dev;
+    fb.format = info;
+    fb.width = mode_cmd.width;
+    fb.height = mode_cmd.height;
+    fb.pitches = mode_cmd.pitches;
+    fb.offsets = mode_cmd.offsets;
+    fb.modifier = mode_cmd.modifier[0];
+    fb.flags = mode_cmd.flags as i32;
+}

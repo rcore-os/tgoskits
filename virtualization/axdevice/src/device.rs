@@ -190,6 +190,78 @@ fn validate_bundle_grant_indices<T>(
     Ok(())
 }
 
+/// Result of one dispatched device write.
+///
+/// [`DeviceWriteOutcome::OwnedConfig`] is produced by the device this access
+/// selected, for the one registered slot type that can prepare such a
+/// transition; every other slot reports [`Self::Complete`].
+#[derive(Debug)]
+pub enum DeviceWriteOutcome {
+    /// No registered device owns the accessed address.
+    Unmapped,
+    /// The device consumed the write completely.
+    Complete,
+    /// A PCI endpoint owns this config transition and no layer has published
+    /// it.
+    ///
+    /// The guest still observes the previous committed config, decode route
+    /// and stage-2 effects, and the endpoint has not been notified. Whoever
+    /// receives this value owns the publication decision; dropping it cancels
+    /// the root reservation and leaves the previous state in effect.
+    OwnedConfig(PciOwnedConfigWrite),
+}
+
+impl DeviceWriteOutcome {
+    /// Reports whether a device consumed this write.
+    ///
+    /// Every path that cannot carry an unpublished transition to its control
+    /// owner calls this, so a write that prepared one is never mistaken for a
+    /// completed store.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DeviceManagerError::InvalidState`] when a PCI endpoint owns
+    /// this transition and no layer published it. Reporting the store as
+    /// complete would show the guest an effect that never happened.
+    pub fn require_complete(self) -> DeviceManagerResult<bool> {
+        match self {
+            Self::Unmapped => Ok(false),
+            Self::Complete => Ok(true),
+            Self::OwnedConfig(pending) => Err(DeviceManagerError::InvalidState {
+                operation: "publish PCI configuration transition",
+                detail: alloc::format!(
+                    "function {} owns a transition this access path cannot publish",
+                    pending.bdf()
+                ),
+            }),
+        }
+    }
+}
+
+/// One registered device slot.
+///
+/// The runtime chooses the dispatch shape once, at registration. An ordinary
+/// device consumes its writes; the PCI ECAM config frontend is kept concrete so
+/// a write that prepared an owned config transition returns that value directly
+/// from the target this access already selected, without any address, name or
+/// identifier lookup.
+enum RuntimeDevice {
+    /// An ordinary device: its write consumes the access.
+    Device(Arc<dyn Device>),
+    /// The PCI ECAM config frontend of one host bundle.
+    PciEcam(Arc<PciEcamConfigFrontend>),
+}
+
+impl RuntimeDevice {
+    /// Returns this slot as the device it registers.
+    fn as_device(&self) -> &dyn Device {
+        match self {
+            Self::Device(device) => device.as_ref(),
+            Self::PciEcam(frontend) => frontend.as_ref(),
+        }
+    }
+}
+
 /// Per-VM runtime that owns the static emulated-device topology.
 ///
 /// Construction mutates the registry through [`DeviceRegistry`]. Once shared
@@ -199,7 +271,7 @@ fn validate_bundle_grant_indices<T>(
 /// registration.
 pub struct DeviceRuntime {
     /// Registered devices (append-only; index is the DeviceId).
-    devices: Vec<Arc<dyn Device>>,
+    devices: Vec<RuntimeDevice>,
     /// MMIO base address → range entry (slot, size).
     mmio_index: BTreeMap<u64, RangeEntry>,
     /// Port I/O base address → range entry (slot, size).
@@ -561,6 +633,12 @@ impl DeviceContext for RuntimeDeviceContext<'_, '_> {
 }
 
 impl DeviceRuntime {
+    /// Whether a software device can initiate guest RAM accesses. A routed
+    /// device can enable bus mastering later, so check the binding itself.
+    pub fn requires_guest_ram(&self) -> bool {
+        !self.dma_grants.is_empty() || !self.routed_grants.is_empty()
+    }
+
     pub(crate) fn empty() -> Self {
         Self {
             devices: Vec::new(),
@@ -730,11 +808,34 @@ impl DeviceRuntime {
         self.services.validate_merge(&bundle.services)?;
         self.planned.validate_bundle(&bundle.planned)?;
 
+        let pci_ecam_config = bundle.pci_ecam_config.clone();
+        if let Some((ecam_index, _)) = &pci_ecam_config
+            && *ecam_index >= bundle.devices.len()
+        {
+            return Err(DeviceManagerError::InvalidConfig {
+                operation: "register PCI ECAM config target",
+                detail: alloc::format!(
+                    "bundle index {ecam_index} is outside its {} devices",
+                    bundle.devices.len()
+                ),
+            });
+        }
         let saved_len = self.devices.len();
-        for device in &bundle.devices {
-            if let Err(error) = self.register(device.clone()) {
+        for (index, device) in bundle.devices.iter().enumerate() {
+            // The dispatch shape is chosen once here, from the bundle's own
+            // declaration: this index becomes the owned-config target, every
+            // other index stays an ordinary device.
+            let registered = match &pci_ecam_config {
+                Some((ecam_index, frontend)) if *ecam_index == index => {
+                    self.register_pci_ecam_config(frontend.clone())
+                }
+                _ => self
+                    .register(device.clone())
+                    .map_err(DeviceManagerError::from),
+            };
+            if let Err(error) = registered {
                 self.truncate_devices(saved_len);
-                return Err(error.into());
+                return Err(error);
             }
         }
         self.dma_grants.extend(
@@ -928,7 +1029,7 @@ impl DeviceRuntime {
                 .devices
                 .pop()
                 .expect("device length was checked before rollback");
-            self.remove_resources(device.resources());
+            self.remove_resources(device.as_device().resources());
         }
     }
 
@@ -1223,12 +1324,38 @@ impl DeviceRuntime {
 
     /// Returns an iterator over all currently registered devices.
     pub fn devices(&self) -> impl Iterator<Item = &dyn Device> {
-        self.devices.iter().map(|slot| &**slot)
+        self.devices.iter().map(RuntimeDevice::as_device)
     }
 
     /// Returns the number of currently registered devices.
     pub fn device_count(&self) -> usize {
         self.devices.len()
+    }
+
+    /// Registers the PCI ECAM config frontend as this runtime's owned config
+    /// target.
+    ///
+    /// Registration is the same transaction every other device goes through:
+    /// the frontend's resources are validated, inserted into the access routing
+    /// structures, and the frontend receives the same access context as any
+    /// other device. Only the dispatch shape is specialised, and it is chosen
+    /// here once, so a config write to this device returns the transition it
+    /// owns instead of reducing every write to "consumed".
+    ///
+    /// # Errors
+    ///
+    /// Returns the same registration errors [`DeviceRegistry::register`]
+    /// returns, including a sealed topology or a resource conflict.
+    pub fn register_pci_ecam_config(
+        &mut self,
+        frontend: Arc<PciEcamConfigFrontend>,
+    ) -> DeviceManagerResult<DeviceId> {
+        let id = self
+            .register(frontend.clone())
+            .map_err(DeviceManagerError::from)?;
+        let index = id.as_u32() as usize;
+        self.devices[index] = RuntimeDevice::PciEcam(frontend);
+        Ok(id)
     }
 
     /// Returns the guest-memory grant registered for a device in host tests.
@@ -1238,6 +1365,13 @@ impl DeviceRuntime {
             .iter()
             .find(|(registered_id, _)| *registered_id == device_id)
             .map(|(_, grant)| grant.clone())
+    }
+
+    /// Returns the routed endpoint grants this runtime admits, for tests that
+    /// bind an endpoint exactly as graph registration does.
+    #[cfg(test)]
+    pub(crate) fn routed_grants_for_test(&mut self) -> &mut Vec<RoutedDeviceGrant> {
+        &mut self.routed_grants
     }
 
     // ─── Iterator helpers ───────────────────────────────────────────
@@ -1321,6 +1455,14 @@ impl DeviceRuntime {
             lifecycle.reset()?;
         }
         Ok(())
+    }
+
+    /// Resolve the pending write against this VM's suspended endpoint routes.
+    pub fn prepare_pci_write(
+        &self,
+        write: PciOwnedConfigWrite,
+    ) -> DeviceResult<crate::PausedPciWrite> {
+        write.prepare(&self.pci_roots)
     }
 
     /// Suspends lifecycle-capable devices in reverse registration order.
@@ -1438,6 +1580,7 @@ impl DeviceRuntime {
         };
         let mut context = self.context_for(index, None);
         self.devices[index]
+            .as_device()
             .read(access, &mut context)
             .map(Some)
             .map_err(|source| access_error("read", access, source))
@@ -1447,23 +1590,37 @@ impl DeviceRuntime {
     ///
     /// `memory` is an optional VM-owned guest-memory port. Devices still need
     /// their matching [`DmaGrant`] before the context delegates to this port.
+    ///
+    /// A PCI config write to an endpoint that publishes its delayed transitions
+    /// through the VM control owner comes back as
+    /// [`DeviceWriteOutcome::OwnedConfig`], returned directly by the device this
+    /// access selected. The transition is prepared and unpublished, and the
+    /// value borrows neither the guest memory nor the device, so the caller
+    /// carries it out of this call without keeping either admitted.
     pub fn try_write(
         &self,
         access: &DeviceAccess,
         value: u64,
         memory: Option<&mut dyn GuestMemoryAccess>,
-    ) -> DeviceManagerResult<bool> {
+    ) -> DeviceManagerResult<DeviceWriteOutcome> {
         let Some(index) = self
             .lookup_access(access)
             .map_err(|source| access_error("write", access, source))?
         else {
-            return Ok(false);
+            return Ok(DeviceWriteOutcome::Unmapped);
         };
         let mut context = self.context_for(index, memory);
-        self.devices[index]
-            .write(access, value, &mut context)
-            .map(|()| true)
-            .map_err(|source| access_error("write", access, source))
+        match &self.devices[index] {
+            RuntimeDevice::Device(device) => {
+                device
+                    .write(access, value, &mut context)
+                    .map_err(|source| access_error("write", access, source))?;
+                Ok(DeviceWriteOutcome::Complete)
+            }
+            RuntimeDevice::PciEcam(frontend) => frontend
+                .write_owned(access, value, &mut context)
+                .map_err(|source| access_error("write", access, source)),
+        }
     }
 
     fn lookup_access(&self, access: &DeviceAccess) -> DeviceResult<Option<usize>> {
@@ -1552,7 +1709,7 @@ impl DeviceRegistry for DeviceRuntime {
         let idx = self.devices.len();
         self.validate_resources(device.resources())?;
         self.insert_resources(idx, device.resources());
-        self.devices.push(device);
+        self.devices.push(RuntimeDevice::Device(device));
         info!("DeviceRuntime: registered device id={}", idx);
         Ok(DeviceId::new(idx as u32))
     }
@@ -2473,7 +2630,7 @@ mod tests {
             .unwrap();
         let mut memory = TestMemoryPort;
 
-        assert!(
+        assert!(matches!(
             devices
                 .try_write(
                     &DeviceAccess::new(
@@ -2485,8 +2642,9 @@ mod tests {
                     0,
                     Some(&mut memory),
                 )
-                .unwrap()
-        );
+                .unwrap(),
+            crate::DeviceWriteOutcome::Complete
+        ));
     }
 
     #[test]
@@ -2847,14 +3005,15 @@ mod tests {
         m.register(Arc::new(D::new_mmio(0x1000, 0x8, "small")))
             .unwrap();
         let vcpu = DeviceVcpuId::new(0);
-        assert!(
-            !m.try_write(
+        assert!(matches!(
+            m.try_write(
                 &DeviceAccess::new(vcpu, BusKind::Mmio, 0x1004, AccessWidth::Qword),
                 0,
                 None,
             )
-            .unwrap()
-        );
+            .unwrap(),
+            crate::DeviceWriteOutcome::Unmapped
+        ));
         // 0x1008 == base + size — NotFound.
         assert_eq!(
             m.try_read(&DeviceAccess::new(

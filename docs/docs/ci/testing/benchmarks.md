@@ -11,6 +11,13 @@ TGOSKits 的三条日常验证入口分别承担应用 smoke、AxVisor 功能 ni
 
 性能 check 的唯一定义位置是共享清单 `.github/ci/checks/benchmarks.toml`。`load_catalog()` 在文件名识别为 `benchmarks.toml` 时自动为每个 check 设置 `nightly_only` 与 `performance_report`，因此单项不再重复声明这两个字段；`group` 仍由每个 check 覆盖，用来选择矩阵和报告前缀。
 
+非性能测量的 benchmark host 检查由 `benchmark-prepare.toml` 登记在已有 Prepare job。
+它在普通 `ubuntu-base` 上构建 tg-xtask，验证 task-switch 数据转换和 block-rw-bench
+板卡包装器，并运行 `arceos-component-bench` 的装载器宿主机测试（`cargo test -p arceos-component-bench --no-default-features --lib`）
+与独立 `module/` 工作区的组件测试（`cargo test --manifest-path apps/arceos/component-bench/module/Cargo.toml --locked --bins`）；
+不占据板卡 runner、不输出性能报告。`module/` 不在 `scripts/test/std_crates.csv` 白名单中，由该显式 manifest 路径发现和执行。
+prepare 失败仍使 Benchmark Result 失败并阻止依赖该 artifact 的 Starry 性能行。
+
 ### 1.1 三条入口
 
 三条入口都使用 `cron` 和 `workflow_dispatch`，并各自维护独立的并发组。定时运行固定读取 `dev`，手动运行则测试派发时选择的 revision；只有定时运行会把结果发布到 `dev` 性能历史。下表说明工作流边界，具体命令仍以检查清单为准。
@@ -19,9 +26,9 @@ TGOSKits 的三条日常验证入口分别承担应用 smoke、AxVisor 功能 ni
 | --- | --- | --- |
 | `starry-apps.yml` | 四架构应用 smoke、NixOS、可选完整 Clippy | `build_starry_apps_plan()` |
 | `axvisor-nightly.yml` | `phase = "nightly"` 的 AxVisor 功能场景 | `build_axvisor_nightly_plan()` |
-| `benchmarks.yml` | `benchmarks.toml` 中全部 AxVisor 与 Starry 性能 check | `build_benchmarks_plan()` |
+| `benchmarks.yml` | `benchmarks.toml` 中全部 ArceOS、AxVisor 与 Starry 性能 check | `build_benchmarks_plan()` |
 
-`benchmarks.yml` 的 `plan` job 在定时运行读取 `dev`，手动运行固定触发该次派发的 revision，并把 `prepare_matrix`、`axvisor_performance_matrix`、`starry_performance_matrix` 和 `starry_board_performance_matrix` 传给后续 caller。手动运行只验证指定 revision，不进入性能历史发布链路；定时运行才以 `dev revision` 标签整理并发布历史。`prepare_matrix` 只构建 Starry 性能行消费的 `tg-xtask` artifact，AxVisor 性能行不被这个 artifact 门禁耦合。
+`benchmarks.yml` 的 `plan` job 在定时运行读取 `dev`，手动运行固定触发该次派发的 revision，并把 `prepare_matrix`、`arceos_performance_matrix`、`axvisor_performance_matrix`、`starry_performance_matrix` 和 `starry_board_performance_matrix` 传给后续 caller。手动运行只验证指定 revision，不进入性能历史发布链路；定时运行固定以 `dev revision` 汇总结果，其中 AxVisor 与 Starry 继续更新既有性能历史，ArceOS 只执行并展示报告。`prepare_matrix` 只构建 Starry 性能行消费的 `tg-xtask` artifact；AxVisor 与 ArceOS 性能行不被这个 artifact 门禁耦合。
 
 ### 1.2 基准调度
 
@@ -31,19 +38,31 @@ TGOSKits 的三条日常验证入口分别承担应用 smoke、AxVisor 功能 ni
 
 ## 2. 清单与矩阵
 
-统一清单只定义检查，不控制执行入口。`build_benchmarks_plan()` 通过 `BENCHMARK_GROUPS` 明确接受 `AxVisor` 与 `Starry Apps` 两组，遇到未知组会返回 `PlanError`，避免新增性能 check 被静默遗漏。
+统一清单只定义检查，不控制执行入口。`build_benchmarks_plan()` 通过 `BENCHMARK_GROUPS` 明确接受 `ArceOS`、`AxVisor` 与 `Starry Apps` 三组，遇到未知组会返回 `PlanError`，避免新增性能 check 被静默遗漏。
 
 ### 2.1 矩阵分组
 
-`build_benchmarks_plan()` 在启用检查后按 `group` 和 `runs_on` 拆分矩阵。AxVisor 性能 check 进入 `axvisor_performance_matrix`；Starry Apps 中不含 `board` 的行进入 `starry_performance_matrix`，含 `board` 的行进入 `starry_board_performance_matrix`。当前清单因此规划为 3 个 AxVisor、6 个 Starry QEMU 和 5 个 Starry 板卡 check。
+`build_benchmarks_plan()` 在启用检查后按 `group` 和 `runs_on` 拆分矩阵。ArceOS 性能 check 进入单一 `arceos_performance_matrix`；AxVisor 性能 check 进入 `axvisor_performance_matrix`；Starry Apps 中不含 `board` 的行进入 `starry_performance_matrix`，含 `board` 的行进入 `starry_board_performance_matrix`。当前清单因此规划为 2 个 ArceOS 板卡、3 个 AxVisor、6 个 Starry QEMU 和 4 个 Starry 板卡 check。
 
 | `group` | 矩阵 | 运行环境 | 报告前缀 |
 | --- | --- | --- | --- |
+| `ArceOS` | `arceos_performance_matrix` | 板卡 profile | `arceos-nightly-performance` |
 | `AxVisor` | `axvisor_performance_matrix` | 板卡 profile | `axvisor-nightly-performance` |
 | `Starry Apps` | `starry_performance_matrix` | QCS 自托管 profile | `starry-apps-nightly-performance` |
 | `Starry Apps` | `starry_board_performance_matrix` | 板卡 profile | `starry-apps-nightly-performance` |
 
-Starry 板卡矩阵不设置额外的 `max_parallel` 限制，每个矩阵项使用独立的 concurrency group。`resource_group` 继续记录板卡资源类型，但不把同组矩阵项合并到同一个 GitHub 锁中；拥有多个相同标签的空闲板卡时，runner 池可以同时分发同组任务。板卡会话服务负责每个会话的资源分配和隔离。QEMU 矩阵保持并行；AxVisor 性能矩阵保持原有 `fail_fast: false`，一个板卡场景失败不会取消其他性能用例。
+ArceOS 矩阵中的两个 check 各自构建并运行一次 OrangePi 5 Plus 单核基准（`--smp 1`）。两者都使用 `board` profile、`resource_group = "orangepi-5-plus"` 和 `arceos-nightly-performance` 报告前缀。CI 显式传入 `--raw`，让 `reusable-command.log` 保留 `cargo xtask arceos board` 的板端原始协议行。
+
+| Check ID | 命令 | 构建配置 / 板卡配置 |
+| --- | --- | --- |
+| `arceos-performance-component-load-orangepi-5-plus` | `apps/arceos/component-bench/run.sh board load --raw` | `build-aarch64-unknown-none-softfloat.toml` / `board-orangepi-5-plus.toml` |
+| `arceos-performance-component-call-orangepi-5-plus` | `apps/arceos/component-bench/run.sh board call --raw` | `call-build.toml` / `call-board.toml` |
+
+两套配置都在 `apps/arceos/component-bench/` 下，两条 check 以 `arceos-app-board` 注册各自的 `cases`；套件路由按最深路径匹配，各配置只对应所属 check，共享的 `run.sh` 对应两者。命中 `apps/arceos/component-bench` 的 PR 改动会保留在 CI 影响面统计中并进入套件路由；这些 check 只在基准工作流的定时或手动入口运行。`call` 启用 `call-only` feature，不构建动态模块。它对同一 `u64` 操作比较内联、直接调用和组件接口调用，预热后执行 31 轮，每条路径每轮 100,000 次；对每轮批耗时配对求差、折算到单次调用，再取中位数。
+
+动态加载基准使用 `ax-sched-rr`、`ax-timer-list`、`ax-memory-set`、`ax-io` 和 `ax-cpumask` 五个独立编译的 AArch64 ELF。每轮各加载一次，第 r 轮从第 `(r-1) mod 5` 个模块开始（第一轮按上述顺序，第二轮从 `ax-timer-list` 开始，第三轮从 `ax-memory-set` 开始，第四轮从 `ax-io` 开始，第五轮从 `ax-cpumask` 开始，此后循环），共 31 轮、155 条样本。每次从读取内存中的 ELF 开始，先完成段装载、重定位、页权限设置和指令缓存同步，再执行初始化和首次功能验证。每次测量后卸载；固件传输、系统启动、物理磁盘 I/O 和卸载均不计时。
+
+Starry 板卡矩阵不设置额外的 `max_parallel` 限制，每个矩阵项使用独立的 concurrency group。`resource_group` 继续记录板卡资源类型，但不把同组矩阵项合并到同一个 GitHub 锁中；拥有多个相同标签的空闲板卡时，runner 池可以同时分发同组任务。板卡会话服务负责每个会话的资源分配和隔离。QEMU 矩阵保持并行；ArceOS 性能矩阵与 AxVisor 性能矩阵保持 `fail_fast: false`，一个场景失败不会取消其他性能用例。
 
 AxVisor 板卡性能用例位于 `benchmarks/axvisor`；`board_test_group_roots()` 将该目录纳入默认 `.` 组，因此 `--board` 和 `--test-case` 仍通过原入口选择用例。`vm_configs` 是宿主 initramfs 的打包输入，客户机启动资源由 `prepare_guest_payload()` 放到 `/guest/builtin`，不再嵌入宿主内核。无宿主块设备的 VCPU 用例直接保留内存根。
 
@@ -59,31 +78,64 @@ OrangePi 网络吞吐检查选择 `benchmark/network-throughput` 并显式传入
 flowchart TD
     manifest[benchmarks.toml] --> plan[build_benchmarks_plan]
     plan --> prepare[prepare_matrix]
+    plan --> arceos[arceos_performance_matrix]
     plan --> axvisor[axvisor_performance_matrix]
     plan --> starryqemu[starry_performance_matrix]
     plan --> starryboard[starry_board_performance_matrix]
     prepare --> reusable[reusable-check-matrix]
+    arceos --> reusable
     axvisor --> reusable
     starryqemu --> reusable
     starryboard --> reusable
-    reusable --> updates[benchmark-updates]
+    reusable -->|AxVisor / Starry 报告| updates[benchmark-updates]
     updates --> artifact[benchmark-updates artifact]
     artifact --> docs[docs.yml]
 ```
 
-`benchmark-updates` 只在定时运行且 `plan`、`axvisor_performance`、`starry_performance` 与 `starry_board_performance` 全部成功时运行。手动派发的性能检查不会写入 dev 历史，也不会触发 docs 发布。任一性能矩阵失败时，该 job 不收集报告，也不上传 `benchmark-updates` artifact 或 dispatch `docs.yml`。
+`benchmark-updates` 只在定时运行且 `plan`、`axvisor_performance`、`starry_performance` 与 `starry_board_performance` 全部成功时运行。手动派发的性能检查不会写入 dev 历史，也不会触发 docs 发布。任一被纳入历史发布的性能矩阵失败时，该 job 不收集报告，也不上传 `benchmark-updates` artifact 或 dispatch `docs.yml`。
+
+ArceOS 性能矩阵的每个 check 独立生成并上传 Markdown/JSON artifact，其 Markdown 进入 `result` 汇总；这些报告不进入 `benchmark-updates` 或 Pages 历史发布，也不改变其他组的发布条件。
 
 ## 3. 报告与历史
 
-`reusable-check-matrix.yml` 仍负责单个 check 的报告渲染和 artifact 上传：`matrix.performance_report` 为真时，它调用 `scripts/test/ci_perf_report.py` 生成 Markdown 与 JSON，并把 artifact 命名为 `${performance_artifact_prefix}-${check_id}`。前缀由 `_normalize_check()` 根据解析后的 `group` 推导，因此统一清单中的两个性能组不会混用历史来源。
+`reusable-check-matrix.yml` 仍负责单个 check 的报告渲染和 artifact 上传：`matrix.performance_report` 为真时，它调用 `scripts/test/ci_perf_report.py` 生成 Markdown 与 JSON，并把 artifact 命名为 `${performance_artifact_prefix}-${check_id}`。前缀由 `_normalize_check()` 根据解析后的 `group` 推导，因此各性能组的报告 artifact 前缀互不混用。
+
+对于 ArceOS，`ci_perf_report.py` 根据 check ID 只校验对应模式，混有另一模式记录的日志无效。每个 check 的 Markdown 只含本模式的指标表，JSON 仍在 `component-bench/` 下保留原指标名、数值和独立单位字段。
+
+**调用开销（`call`）**：`component_bench` 头后是三个有符号的每次调用净耗时（单位 `ns`），最后是 `COMPONENT_BENCH_OK`。`Call overhead (median, ns/call)` 表将 `component_minus_inline_median_ns_per_call`、`direct_minus_inline_median_ns_per_call`、`extra_abstraction_median_ns_per_call` 依次显示为 `Component - inline`、`Direct - inline` 和 `Component - direct`。
+
+**动态加载（`load`）**：按固定顺序输出五个 `component_dynamic_load` 头（`format=elf64-aarch64`、正字节数、`rounds=31`）、按轮换顺序输出 155 条样本，再按固定模块顺序各输出三项中位数，最后仅一次 `COMPONENT_DYNAMIC_LOAD_OK`。样本示例：
+
+```text
+component_dynamic_sample module=ax-sched-rr round=1 load_us=123.456 init_us=0.001 us=123.457 unit=μs base=0x1000 entry=0x1abc relocations=3 ready=1
+```
+
+每条样本的基址和入口地址须非零，入口不得低于基址，重定位数须为正且 `ready=1`。耗时固定三位小数，`μ` 为 U+03BC。装载耗时与总耗时须为正，初始化允许为零。报告按整数纳秒逐条校验 `load_us + init_us = us`，并对以下三列**分别**取第 16 个顺序统计量（排序后的中位数），不将两个分段中位数相加来推算总耗时。
+
+| 样本字段 | 中位数指标后缀 | 计时范围 |
+| --- | --- | --- |
+| `load_us` | `_dynamic_load_median_us` | 读取 ELF 到装载完成 |
+| `init_us` | `_dynamic_init_median_us` | 初始化和首次功能验证 |
+| `us` | `_dynamic_load_to_ready_median_us` | 从开始装载到就绪 |
+
+依次使用 `ax_sched_rr`、`ax_timer_list`、`ax_memory_set`、`ax_io`、`ax_cpumask` 作为指标前缀，共 15 项，例如 `ax_sched_rr_dynamic_load_to_ready_median_us=196.583 μs`。`Dynamic loading (median, μs)` 表每个组件一行，列出 `ELF load`、`Init + check` 和加粗的总耗时 `To ready`。缺项（包括旧的四个模块日志）、重复、模块名错配（例如 `ax-net`）、顺序错误、分段和不符、单位混用、中位数不符、旧单模块日志或模拟镜像加载结果均不能生成有效报告。
+
+**本地复核**：从仓库根目录运行 `apps/arceos/component-bench/run.sh board load` 或 `apps/arceos/component-bench/run.sh board call`。每次只能选一项；缺少模式或模式未知时只提示用法并以非零状态退出。省略 `--raw` 时，脚本用 `mktemp` 新建唯一日志 `target/arceos-component-bench/board.<模式>.XXXXXXXX.log`，实时显示构建、板卡分配、U-Boot、内核、ArceOS 启动和诊断，只在终端隐藏基准机器记录、成功标记和样本。结束后脚本校验原始日志并打印本模式的摘要与路径。也可直接复核之前保存的日志（替换示例文件名）：
+
+```bash
+python3 scripts/test/ci_perf_report.py --summary --mode load --log target/arceos-component-bench/board.load.4Fh2xQ9a.log
+python3 scripts/test/ci_perf_report.py --summary --mode call --log target/arceos-component-bench/board.call.F5q7Na2p.log
+```
+
+校验通过后才打印 `PASS`，数值固定三位小数。若 xtask、`tee`、终端过滤或日志校验失败，脚本输出失败原因、日志末尾 10 行和本次日志路径，保持非零退出码（优先保留 `cargo` 的退出码）。CI 使用 `--raw`，不走本地过滤与摘要路径。
 
 ### 3.1 汇总结果
 
-`benchmarks.yml` 的 `result` job 同时下载两个报告前缀，把每个 check 的 Markdown 合并到 workflow summary，并报告四个阶段的结果。它不负责发布历史，也不替代矩阵 job 里的详细日志；失败检查的原始输出仍在对应 Actions job。
+`benchmarks.yml` 的 `result` job 同时下载 `arceos-nightly-performance-*`、`axvisor-nightly-performance-*` 和 `starry-apps-nightly-performance-*` 三个报告前缀，把每个 check 的 Markdown 合并到 workflow summary，并报告各阶段的结果。它不负责发布历史，也不替代矩阵 job 里的详细日志；失败检查的原始输出仍在对应 Actions job。
 
 ### 3.2 历史发布
 
-`benchmark-updates` 从报告 artifact 中收集本次数据，并且只在 `plan`、`axvisor_performance`、`starry_performance` 与 `starry_board_performance` 全部成功时运行。AxVisor 只有在 `axvisor_performance` 成功时下载并纳入，Starry 只有在 QEMU 与 board 矩阵都成功时才下载并纳入。只要任一被纳入来源有 metric，job 就把本次增量写成 `axvisor.json` / `starry.json`，上传为保留 30 天的 `benchmark-updates` artifact，为 docs-pages 排队或短暂部署故障保留恢复窗口，并执行 `gh workflow run docs.yml --ref dev`，携带 benchmark run ID、固定 revision 和 UTC 日期。任一性能矩阵失败或没有任何新 metric 时，都不上传 artifact 且不触发 docs。
+`benchmark-updates` 从报告 artifact 中收集本次数据，并且只在 `plan`、`axvisor_performance`、`starry_performance` 与 `starry_board_performance` 全部成功时运行。AxVisor 只有在 `axvisor_performance` 成功时下载并纳入，Starry 只有在 QEMU 与 board 矩阵都成功时才下载并纳入；ArceOS 报告不纳入该增量。只要任一被纳入来源有 metric，job 就把本次增量写成 `axvisor.json` / `starry.json`，上传为保留 30 天的 `benchmark-updates` artifact，为 docs-pages 排队或短暂部署故障保留恢复窗口，并执行 `gh workflow run docs.yml --ref dev`，携带 benchmark run ID、固定 revision 和 UTC 日期。任一被纳入性能矩阵失败或没有任何新 metric 时，都不上传 artifact 且不触发 docs。
 
 `docs.yml` 是唯一 Pages publisher。`Prepare performance dashboard` 步骤只准备环境变量并调用 `scripts/test/ci_perf_pages.py`，该脚本通过 `actions/configure-pages` 的 `base_url` 读取线上 `benchmark/history.json`，并在脚本内复用 `ci_perf_dashboard.py` 的 `load_history`/`update_history` 合并增量。页面本身属于 Docusaurus 站点（`docs/src/pages/benchmark/`），由同一次 `yarn build` 生成，脚本只维护 `benchmark/history.json`，不再写出 `index.html`。history 存在时只使用 Pages 内容；仅当它返回 404 时，才一次性只读 `perf-data` 分支中的 `history.json` 作为 bootstrap。该 bootstrap 必须完整成功，普通文档发布才复制遗留 history；fetch 失败、文件缺失或为空都会阻止 Pages 部署。benchmark dispatch 还必须拿到线上或遗留 history 作为 seed，否则构建失败，避免空历史覆盖累计数据。随后脚本按原 schema 合并本次增量，并为新增条目记录产生它的 benchmark run ID，生成的 `history.json` 仍经现有 Pages artifact 与 deploy job 发布。线上读取使用 `Cache-Control: no-cache` 请求头和 cache-buster；线上读取的网络错误或非预期状态会阻止部署。首次 Pages 发布成功后，唯一持久历史是 Pages，`perf-data` 分支冻结且不再被任何 workflow 写入、推送或部署。
 
@@ -102,6 +154,8 @@ flowchart TD
 拆图规则：一个指标一张图。同一路径与单位下只要有不止一条折线，就每条折线单独成一张图，标题为「原分组标题 · 折线标题」，分组 id 为「指标路径 + 单位 + 折线标签」，便于以后把同一参数的不同系统放进同一张图；只有一条折线的分组保持原有 id 与标题。唯一的例外是同一负载的重复采样轮次，它们聚合成一条均值线加最小–最大带，由 `docs/src/lib/benchmark/catalog.js` 用例定义里的 `aggregate` 标记，目前只有 task-switch（index-0..29 共 30 轮重复采样）。组件不硬编码用例 id。用例定义里标记 `disabled` 的用例（目前是 tennis-yolo，CI check 已停用）不进入归一化后的数据，源页面、总览看板和 CSV 导出都不显示它。
 
 单位换算：页面统一用标准单位显示，图表、表格、告警与 CSV 导出都用换算后的单位；换算表在 `catalog.js` 的 `UNIT_CONVERSIONS`。目前有三项：发布的速率 `MB/s` 换算成 `Gbps`（1 Gbps = 125 MB/s）；加速比 `x1000`（比值 ×1000）换算成比值本身 `×`；vCPU 负载的 `blocks/s` 换算成 `ops/s`（1 块 = 256 轮 × 3 次异或移位 = 768 次基本运算）。
+
+若历史文件包含组件基准数据，页面分别绘制三项调用延迟（ns）和十五项动态加载耗时（μs，越低越好，包括 `ax-cpumask` 的三项）。仅将旧的 `component-bench/ax_sched_rr_dynamic_load_to_ready_median_ns`（单位 `ns`）在读取时除以 1000，并入 `component-bench/ax_sched_rr_dynamic_load_to_ready_median_us`。同一构建优先使用新记录；其余十四项不从旧数据推算，不展示模拟加载结果，也不换算调用延迟或其他纳秒指标。这不改变历史发布范围。
 
 跨系统对比：其他系统对同一参数的测量结果画成图里的一条横向实线（紫色，带数值标签和图例项），数值与来源写在 `catalog.js` 的 `COMPARISONS` 里。目前只有 rust-shyper：任务调度的 10 组最大切换开销平均值 256 cycles，以及共享内存读写在 256KiB / 512KiB / 1MiB / 10MiB 四档下的平均速率（写对应 `send`、读对应 `receive`）。要新增系统或参数，在 `COMPARISONS` 里加一条即可。
 

@@ -79,6 +79,15 @@ export const CASES = {
     // index-0..29 are 30 rounds of the same measurement, not 30 metrics.
     aggregate: true,
   },
+  'component-bench': {
+    title: '组件调用与动态加载延迟',
+    origin: 'custom',
+    description:
+      'ArceOS 单核环境下的组件调用延迟对比（ns）。ax-sched-rr、ax-timer-list、ax-memory-set、ax-io 和 ax-cpumask 各加载 31 轮（合计 155 次），分别统计 ELF 装载、初始化与首次功能验证、加载至就绪的耗时中位数（μs），不含磁盘读取和卸载。',
+    category: 'cpu',
+    suite: {kind: 'arceos-app-board', board: 'orangepi-5-plus'},
+    source: 'apps/arceos/component-bench',
+  },
   sysbench: {
     title: 'sysbench CPU',
     origin: 'suite',
@@ -240,7 +249,7 @@ const HIGHER_IS_BETTER = new Set([
   'x1000',
 ]);
 
-const LOWER_IS_BETTER = new Set(['ns', 'us', 'ms', 's', 'cycles']);
+const LOWER_IS_BETTER = new Set(['ns', 'us', 'μs', 'ms', 's', 'cycles']);
 
 /**
  * Units the page shows instead of the published one, with the factor that
@@ -386,6 +395,24 @@ export function comparisonsFor(key) {
 }
 
 const SERIES_LABELS = {
+  component_minus_inline_median_ns_per_call: '组件调用相对内联',
+  direct_minus_inline_median_ns_per_call: '直接调用相对内联',
+  extra_abstraction_median_ns_per_call: '组件调用相对直接调用',
+  ax_sched_rr_dynamic_load_median_us: 'ax-sched-rr · ELF 装载',
+  ax_sched_rr_dynamic_init_median_us: 'ax-sched-rr · 初始化与验证',
+  ax_sched_rr_dynamic_load_to_ready_median_us: 'ax-sched-rr · 加载至就绪',
+  ax_timer_list_dynamic_load_median_us: 'ax-timer-list · ELF 装载',
+  ax_timer_list_dynamic_init_median_us: 'ax-timer-list · 初始化与验证',
+  ax_timer_list_dynamic_load_to_ready_median_us: 'ax-timer-list · 加载至就绪',
+  ax_memory_set_dynamic_load_median_us: 'ax-memory-set · ELF 装载',
+  ax_memory_set_dynamic_init_median_us: 'ax-memory-set · 初始化与验证',
+  ax_memory_set_dynamic_load_to_ready_median_us: 'ax-memory-set · 加载至就绪',
+  ax_io_dynamic_load_median_us: 'ax-io · ELF 装载',
+  ax_io_dynamic_init_median_us: 'ax-io · 初始化与验证',
+  ax_io_dynamic_load_to_ready_median_us: 'ax-io · 加载至就绪',
+  ax_cpumask_dynamic_load_median_us: 'ax-cpumask · ELF 装载',
+  ax_cpumask_dynamic_init_median_us: 'ax-cpumask · 初始化与验证',
+  ax_cpumask_dynamic_load_to_ready_median_us: 'ax-cpumask · 加载至就绪',
   blocks_per_second: '整数运算吞吐',
   write_mib_s: '写入',
   read_mib_s: '读取',
@@ -442,8 +469,9 @@ export function caseTitle(caseId) {
 export const ORIGIN_LABELS = {suite: '通用', custom: '自研'};
 
 /**
- * Whether a case is a common benchmark suite or a measurement AxVisor or
- * StarryOS implemented itself. A case the catalog does not know has none.
+ * Whether a case is a common benchmark suite or a measurement AxVisor,
+ * StarryOS or ArceOS implemented itself. A case the catalog does not know has
+ * none.
  */
 export function caseOrigin(caseId) {
   return definitionOf(caseId)?.origin ?? '';

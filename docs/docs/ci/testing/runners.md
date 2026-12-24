@@ -48,7 +48,7 @@ QEMU 的目标架构不等于 runner 的宿主架构。例如 AArch64 测试可�
 | `ci.yml / plan_ci` | 去重、清理旧 run、配置校验和规划 | 主 CI 矩阵之前执行；跨仓 PR 不分配 |
 | `starry-apps.yml / plan` | 定时或手动应用矩阵规划 | 应用矩阵之前执行 |
 | `axvisor-nightly.yml / plan` | AxVisor 非性能 nightly 矩阵规划 | nightly 矩阵之前执行 |
-| `benchmarks.yml / plan` | 统一性能清单的 AxVisor、Starry QEMU 和 Starry 板卡矩阵规划 | 性能矩阵之前执行 |
+| `benchmarks.yml / plan` | 统一性能清单的 ArceOS、AxVisor、Starry QEMU 和 Starry 板卡矩阵规划 | 性能矩阵之前执行 |
 | `container-publish.yml / publish` | 构建并发布测试容器 | 独立工作流，不是主 CI 的前置 job |
 | `docs.yml / build` | 构建文档并上传 Pages artifact | 文档工作流的构建阶段 |
 | `docs.yml / deploy` | 部署 Pages artifact | 等待文档构建成功 |
@@ -88,11 +88,11 @@ Starry 的四个架构 QEMU 套件使用托管 base 环境，并在普通 QEMU �
 RGA 与 kernel-TLS 配置，不会退回默认无 RGA 的 kernel 构建。不能因为它们运行内核就推断
 必须申请自托管 runner。
 
-Benchmarks 清单中的六个 Starry QEMU 性能 check 显式选择 `qcs`，直接使用自托管 host 环境；Starry 板卡性能 check 继续使用 `board` profile。
+Benchmarks 清单中的六个 Starry QEMU 性能 check 显式选择 `qcs`，直接使用自托管 host 环境；ArceOS、AxVisor 与 Starry 的板卡性能 check 继续使用 `board` profile。
 
 ### 2.3 KVM 任务
 
-Intel 和 AMD 使用不同标签，测试命令也分别选择 VMX 或 SVM 场景。`axvisor.toml` 中的实际检查分配如下。
+Intel 和 AMD 使用不同标签，测试命令也分别选择 VMX 或 SVM 场景。`axvisor.toml` 与跨 OS 的 `boot.toml` 中的实际检查分配如下。
 
 | Profile | Check ID | 主要内容 |
 | --- | --- | --- |
@@ -131,9 +131,14 @@ FT232 传输通道由 board TOML 固定：原生 Starry 与 AxVisor + Starry 显
 都只消费人工同版部署到固定目录的包，CI 不自动打包或部署。
 
 五个真机用例使用已注册的 `OrangePi-5-Plus-Robot-UART6` 板型，普通 CI 和 nightly 共用
-`orangepi-5-plus-robot-uart6` 资源组。普通 CI 单独调度 AxVisor + StarryOS 单客户机，
-两个双客户机用例按同一入口依次运行。AxVisor + Linux 单客户机和原生 StarryOS 由
-AxVisor Nightly 调度。
+`orangepi-5-plus-robot-uart6` 资源组。matrix job 的 GitHub concurrency group 按
+`run_id + matrix.id` 隔离，各 job 可以并行编译准备；单块 UART6 物理夹具的独占由
+板卡服务的 lease 保证。axbuild 构造板卡运行请求时，默认由板卡服务等待资源 30 分钟，
+超过等待时间返回 `wait_timeout`；交互式板卡连接仍使用 ostool 原有等待行为。
+等待时间计入 job timeout，等待中的 job 仍占用 runner。
+普通 CI 单独调度 AxVisor + StarryOS 单客户机，两个双客户机用例按同一入口依次运行，
+分别申请板卡会话。DualGuest job 的总超时为 90 分钟，为两次独立的资源等待、编译准备及板测
+保留时间。AxVisor + Linux 单客户机和原生 StarryOS 由 AxVisor Nightly 调度。
 
 单客户机在 `/home/orangepi/robot-ci/0.3.0/single` 执行
 `./run_single_pick_ci.sh --pick-park 28.0`，由当前系统直接访问 UART6（`/dev/ttyS6`）。

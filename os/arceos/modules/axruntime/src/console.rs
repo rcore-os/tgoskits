@@ -186,24 +186,28 @@ fn select_candidate(
     if candidates.is_empty() {
         return Err(ConsoleUnavailable::NoSerialDevice);
     }
-    match selected {
-        Ok(device_id) => candidates
-            .iter()
-            .position(|(candidate, _)| *candidate == device_id)
-            .and_then(|index| Some((index, candidates[index].1?)))
-            .ok_or(ConsoleUnavailable::SelectedDeviceNotFound),
-        Err(ax_hal::console::ConsoleDeviceIdError::NotSpecified) => candidates
-            .iter()
-            .position(|(_, number)| *number == Some(0))
-            .map(|index| (index, 0))
-            .ok_or(ConsoleUnavailable::NoTtyS0Fallback),
-        Err(ax_hal::console::ConsoleDeviceIdError::NoHardwareDevice) => {
-            Err(ConsoleUnavailable::NoHardwareSelected)
-        }
-        Err(ax_hal::console::ConsoleDeviceIdError::DeviceNotFound) => {
-            Err(ConsoleUnavailable::SelectedDeviceNotFound)
-        }
-    }
+    use ax_hal::console::{ConsoleDeviceIdError as Error, ConsoleSelection};
+    let (selection, missing) = match selected {
+        Ok(selection) => (selection, ConsoleUnavailable::SelectedDeviceNotFound),
+        Err(Error::NotSpecified) => (
+            ConsoleSelection::TtyS(0),
+            ConsoleUnavailable::NoTtyS0Fallback,
+        ),
+        Err(Error::NoHardwareDevice) => return Err(ConsoleUnavailable::NoHardwareSelected),
+        Err(Error::DeviceNotFound) => return Err(ConsoleUnavailable::SelectedDeviceNotFound),
+    };
+    candidates
+        .iter()
+        .enumerate()
+        .find_map(|(index, &(id, number))| {
+            let number = number?;
+            let matches = match selection {
+                ConsoleSelection::Device(target) => id == target,
+                ConsoleSelection::TtyS(target) => number == target,
+            };
+            matches.then_some((index, number))
+        })
+        .ok_or(missing)
 }
 
 /// Returns the Linux-compatible `ttyS` number assigned to a serial runtime.
@@ -773,7 +777,7 @@ fn assign_tty_numbers(alias_indices: &[Option<usize>]) -> alloc::vec::Vec<Option
 
 #[cfg(test)]
 mod tests {
-    use ax_hal::console::{ConsoleDeviceIdError, SerialAddress};
+    use ax_hal::console::{ConsoleDeviceIdError, ConsoleSelection, SerialAddress};
 
     use super::{
         ACTIVATION, ConsoleActivation, ConsoleStart, ConsoleUnavailable, assign_tty_numbers,
@@ -798,9 +802,21 @@ mod tests {
     fn firmware_device_id_wins_over_ttys0() {
         let tty_s0 = rdrive::DeviceId::from(10);
         let tty_s1 = rdrive::DeviceId::from(11);
+        let numbers = assign_tty_numbers(&[Some(1), None]);
+        let candidates = [(tty_s1, numbers[0]), (tty_s0, numbers[1])];
         assert_eq!(
-            select_candidate(&[(tty_s0, Some(0)), (tty_s1, Some(1))], Ok(tty_s1)),
-            Ok((1, 1))
+            select_candidate(&candidates, Ok(ConsoleSelection::Device(tty_s1))),
+            Ok((0, 1))
+        );
+        for (number, index) in [(0, 1), (1, 0)] {
+            assert_eq!(
+                select_candidate(&candidates, Ok(ConsoleSelection::TtyS(number))),
+                Ok((index, number))
+            );
+        }
+        assert_eq!(
+            select_candidate(&candidates, Ok(ConsoleSelection::TtyS(9))),
+            Err(ConsoleUnavailable::SelectedDeviceNotFound)
         );
     }
 

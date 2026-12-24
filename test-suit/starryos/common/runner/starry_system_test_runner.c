@@ -17,20 +17,26 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "starry_cgroup_fixture.h"
+#include "test_status.h"
+
 #define TEST_DIRECTORY "/usr/bin/starry-test-suit"
+#define CASE_PATH_CAPACITY 512
+#define CASE_WORKSPACE_TEMPLATE "/tmp/starry-case-XXXXXX"
+#define CASE_WORKSPACE_ENV "STARRY_TEST_TMPDIR"
 #define LTP_SYSCALLS_PREFIX "ltp-syscalls-"
 #define DEFAULT_CASE_TIMEOUT_SECONDS 120
 #define EXT4_INODE_UNIQUE_TIMEOUT_SECONDS 240
 #define NAMESPACE_CLEANUP_TIMEOUT_SECONDS 30
-#define RUNNER_TIMEOUT_STATUS 124
-#define RUNNER_ERROR_STATUS 125
 #define NAMESPACE_WAIT_NO_CHILD (-2)
 #define SUPERVISOR_STACK_SIZE (64U * 1024U)
 #define WAIT_POLL_NANOSECONDS (10L * 1000L * 1000L)
 
 struct case_args {
     const char *path;
+    const char *workspace;
     int output_fd;
+    int live_control;
 };
 
 enum test_phase {
@@ -104,7 +110,7 @@ static int wait_for_namespace_init(pid_t namespace_init, int *status,
 static int kill_and_reap_namespace_init(pid_t namespace_init)
 {
     if (kill(namespace_init, SIGKILL) != 0 && errno != ESRCH) {
-        perror("kill timed out system test PID namespace");
+        perror("kill system test PID namespace");
         return -1;
     }
 
@@ -112,35 +118,67 @@ static int kill_and_reap_namespace_init(pid_t namespace_init)
     int wait_result =
         wait_for_namespace_init(namespace_init, &status,
                                 NAMESPACE_CLEANUP_TIMEOUT_SECONDS);
-    if (wait_result == 1 || wait_result == NAMESPACE_WAIT_NO_CHILD) {
+    if (wait_result == 1) {
         return 0;
     }
     if (wait_result == 0) {
         fprintf(stderr,
                 "STARRY_SYSTEM_TEST_CLEANUP_TIMEOUT: namespace_pid=%d timeout_s=%u\n",
                 namespace_init, NAMESPACE_CLEANUP_TIMEOUT_SECONDS);
+    } else if (wait_result == NAMESPACE_WAIT_NO_CHILD) {
+        fprintf(stderr, "cannot confirm PID namespace %d was reaped: %s\n",
+                namespace_init, strerror(ECHILD));
     }
     return -1;
 }
 
-static void redirect_output(int output_fd)
+static int redirect_output(int output_fd)
 {
     if (output_fd < 0) {
-        return;
+        return 0;
     }
     /* Keep the source distinct from stdout/stderr even if the runner started
      * with a closed standard descriptor. dup2 must also clear CLOEXEC. */
     int fd = fcntl(output_fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
     if (fd < 0) {
         perror("duplicate system test output");
-        _exit(RUNNER_ERROR_STATUS);
+        return -1;
     }
     if (dup2(fd, STDOUT_FILENO) < 0 || dup2(fd, STDERR_FILENO) < 0) {
         perror("redirect system test output");
         close(fd);
-        _exit(RUNNER_ERROR_STATUS);
+        return -1;
     }
     close(fd);
+    return 0;
+}
+
+/* Only an explicitly selected child inherits this channel. Its normal output
+ * remains captured, while protocol messages retain the original stdout. */
+static int prepare_live_control(int enabled)
+{
+    if (unsetenv("STARRY_TEST_CONTROL_FD") != 0) {
+        perror("clear inherited system test control channel");
+        _exit(STARRY_TEST_STATUS_CLEANUP_FAILED);
+    }
+    if (!enabled) return -1;
+    int fd = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+    if (fd < 0) {
+        perror("duplicate system test control channel");
+        _exit(STARRY_TEST_STATUS_CLEANUP_FAILED);
+    }
+    char value[32];
+    int length = snprintf(value, sizeof(value), "%d", fd);
+    if (length < 0 || (size_t)length >= sizeof(value) ||
+        setenv("STARRY_TEST_CONTROL_FD", value, 1) != 0 ||
+        fcntl(fd, F_SETFD, 0) != 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        perror("prepare system test control channel");
+        _exit(STARRY_TEST_STATUS_CLEANUP_FAILED);
+    }
+    return fd;
 }
 
 static int supervise_case_namespace(void *opaque)
@@ -148,31 +186,42 @@ static int supervise_case_namespace(void *opaque)
     const struct case_args *args = opaque;
     if (setsid() < 0) {
         perror("setsid system test namespace");
-        return RUNNER_ERROR_STATUS;
+        return STARRY_TEST_STATUS_CLEANUP_FAILED;
     }
     if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) {
         perror("make system test mounts private");
-        return RUNNER_ERROR_STATUS;
+        return STARRY_TEST_STATUS_CLEANUP_FAILED;
     }
     if (umount2("/proc", MNT_DETACH) != 0) {
         perror("detach inherited system test procfs");
-        return RUNNER_ERROR_STATUS;
+        return STARRY_TEST_STATUS_CLEANUP_FAILED;
     }
     if (mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) != 0) {
         perror("mount system test procfs");
-        return RUNNER_ERROR_STATUS;
+        return STARRY_TEST_STATUS_CLEANUP_FAILED;
     }
 
     pid_t child = fork();
     if (child < 0) {
         perror("fork system test");
-        return RUNNER_ERROR_STATUS;
+        return STARRY_TEST_STATUS_CLEANUP_FAILED;
     }
     if (child == 0) {
-        redirect_output(args->output_fd);
+        int control_fd = prepare_live_control(args->live_control);
+        if (redirect_output(args->output_fd) != 0) {
+            if (control_fd >= 0) close(control_fd);
+            _exit(STARRY_TEST_STATUS_CLEANUP_FAILED);
+        }
+        if (setenv(CASE_WORKSPACE_ENV, args->workspace, 1) != 0) {
+            perror("set system test workspace");
+            _exit(STARRY_TEST_STATUS_CLEANUP_FAILED);
+        }
         execl(args->path, args->path, (char *)NULL);
+        int saved = errno;
+        if (control_fd >= 0) close(control_fd);
+        errno = saved;
         perror("exec system test");
-        _exit(127);
+        _exit(STARRY_TEST_STATUS_EXEC_FAILED);
     }
 
     int status;
@@ -185,7 +234,7 @@ static int supervise_case_namespace(void *opaque)
             continue;
         }
         perror("wait system test");
-        return RUNNER_ERROR_STATUS;
+        return STARRY_TEST_STATUS_CLEANUP_FAILED;
     }
 }
 
@@ -195,60 +244,80 @@ static int exit_status_from_wait_status(int status)
         return WEXITSTATUS(status);
     }
     if (WIFSIGNALED(status)) {
-        return 128 + WTERMSIG(status);
+        return STARRY_TEST_STATUS_SIGNAL_BASE + WTERMSIG(status);
     }
-    return RUNNER_ERROR_STATUS;
+    return STARRY_TEST_STATUS_CLEANUP_FAILED;
 }
 
 static int run_isolated_case(const char *path, int output_fd,
-                             unsigned timeout_seconds)
+                             unsigned timeout_seconds, int live_control)
 {
-    /* Reset before namespace creation so setup failures cannot replay the
-     * previous program's output. The case and runner share this description. */
-    if (output_fd >= 0 &&
-        (ftruncate(output_fd, 0) != 0 || lseek(output_fd, 0, SEEK_SET) < 0)) {
-        perror("reset system test output");
-        return RUNNER_ERROR_STATUS;
-    }
     void *case_stack = malloc(SUPERVISOR_STACK_SIZE);
     if (case_stack == NULL) {
         perror("allocate system test namespace-init stack");
-        return RUNNER_ERROR_STATUS;
+        return STARRY_TEST_STATUS_CLEANUP_FAILED;
+    }
+    char workspace[] = CASE_WORKSPACE_TEMPLATE;
+    if (mkdtemp(workspace) == NULL) {
+        perror("create system test workspace");
+        free(case_stack);
+        return STARRY_TEST_STATUS_CLEANUP_FAILED;
     }
     struct case_args args = {
         .path = path,
+        .workspace = workspace,
         .output_fd = output_fd,
+        .live_control = live_control,
     };
     pid_t namespace_init = clone(supervise_case_namespace,
                                  (char *)case_stack + SUPERVISOR_STACK_SIZE,
                                  CLONE_NEWPID | CLONE_NEWNS | SIGCHLD, &args);
+    int result = STARRY_TEST_STATUS_CLEANUP_FAILED;
+    int namespace_gone = 1;
     if (namespace_init < 0) {
         perror("clone system test PID namespace");
-        free(case_stack);
-        return RUNNER_ERROR_STATUS;
-    }
-
-    int status;
-    int wait_result =
-        wait_for_namespace_init(namespace_init, &status, timeout_seconds);
-    if (wait_result == NAMESPACE_WAIT_NO_CHILD) {
-        free(case_stack);
-        return RUNNER_ERROR_STATUS;
-    }
-    if (wait_result < 0) {
-        (void)kill_and_reap_namespace_init(namespace_init);
-        free(case_stack);
-        return RUNNER_ERROR_STATUS;
-    }
-    if (wait_result == 0) {
-        fprintf(stderr, "STARRY_SYSTEM_TEST_TIMEOUT: %s timeout_s=%u\n", path,
-                timeout_seconds);
-        int cleanup_result = kill_and_reap_namespace_init(namespace_init);
-        free(case_stack);
-        return cleanup_result == 0 ? RUNNER_TIMEOUT_STATUS : RUNNER_ERROR_STATUS;
+    } else {
+        int status;
+        int wait_result =
+            wait_for_namespace_init(namespace_init, &status, timeout_seconds);
+        if (wait_result == 1) {
+            result = exit_status_from_wait_status(status);
+        } else if (wait_result == NAMESPACE_WAIT_NO_CHILD) {
+            /* Do not signal a PID we no longer know to be our child. */
+            namespace_gone = 0;
+            fprintf(stderr, "cannot confirm PID namespace %d was reaped: %s\n",
+                    namespace_init, strerror(ECHILD));
+        } else {
+            if (wait_result == 0) {
+                result = STARRY_TEST_STATUS_TIMEOUT;
+                fprintf(stderr,
+                        "STARRY_SYSTEM_TEST_TIMEOUT: %s timeout_s=%u case_cleanup=unconfirmed\n",
+                        path, timeout_seconds);
+            }
+            namespace_gone = kill_and_reap_namespace_init(namespace_init) == 0;
+        }
     }
     free(case_stack);
-    return exit_status_from_wait_status(status);
+
+    /* The suite owns the directory, but the case owns its contents. Do not
+     * recursively delete leaked files or touch a directory still in use by
+     * an unreaped namespace. A residual is evidence, not successful cleanup. */
+    if (!namespace_gone) {
+        fprintf(stderr,
+                "STARRY_SYSTEM_TEST_CLEANUP_FAILED: %s workspace=%s status=%d "
+                "namespace_pid=%d operation=reap error=namespace exit unconfirmed\n",
+                path, workspace, result, namespace_init);
+        return STARRY_TEST_STATUS_CLEANUP_FAILED;
+    }
+    if (rmdir(workspace) != 0) {
+        int saved_errno = errno;
+        fprintf(stderr,
+                "STARRY_SYSTEM_TEST_CLEANUP_FAILED: %s workspace=%s status=%d "
+                "operation=rmdir errno=%d (%s)\n",
+                path, workspace, result, saved_errno, strerror(saved_errno));
+        return STARRY_TEST_STATUS_CLEANUP_FAILED;
+    }
+    return result;
 }
 
 static int compare_names(const void *left, const void *right)
@@ -321,6 +390,21 @@ static int collect_test_names(char ***collected_names, size_t *count)
         if (entry->d_name[0] == '.') {
             continue;
         }
+        /* Only executable regular files are members of the batch. Use the
+         * same set for fixture selection, execution and the aborted count. */
+        char path[CASE_PATH_CAPACITY];
+        int length = snprintf(path, sizeof(path), "%s/%s", TEST_DIRECTORY,
+                              entry->d_name);
+        if (length < 0 || (size_t)length >= sizeof(path)) {
+            fprintf(stderr, "system test path is too long: %s\n", entry->d_name);
+            errno = ENAMETOOLONG;
+            goto fail;
+        }
+        struct stat metadata;
+        if (stat(path, &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
+            access(path, X_OK) != 0) {
+            continue;
+        }
         if (*count == capacity) {
             size_t next_capacity = capacity == 0 ? 16 : capacity * 2;
             if (next_capacity < capacity ||
@@ -391,13 +475,18 @@ static double elapsed_seconds(struct timespec start)
 
 static int replay_output(int output_fd)
 {
-    if (lseek(output_fd, 0, SEEK_SET) < 0) {
-        perror("seek captured system test output");
+    struct stat metadata;
+    if (fstat(output_fd, &metadata) != 0) {
+        perror("size captured system test output");
         return -1;
     }
+    /* If namespace reaping failed, a surviving writer may still share the
+     * file offset. Replay a fixed snapshot without changing that offset. */
     char buffer[4096];
-    for (;;) {
-        ssize_t length = read(output_fd, buffer, sizeof(buffer));
+    for (off_t offset = 0; offset < metadata.st_size;) {
+        off_t remaining = metadata.st_size - offset;
+        size_t chunk = remaining < (off_t)sizeof(buffer) ? (size_t)remaining : sizeof(buffer);
+        ssize_t length = pread(output_fd, buffer, chunk, offset);
         if (length < 0) {
             if (errno == EINTR) {
                 continue;
@@ -406,27 +495,40 @@ static int replay_output(int output_fd)
             return -1;
         }
         if (length == 0) {
-            if (fflush(stdout) == EOF) {
-                perror("flush captured system test output");
-                return -1;
-            }
-            return 0;
+            fprintf(stderr, "captured system test output truncated during replay\n");
+            return -1;
         }
         if (fwrite(buffer, 1, (size_t)length, stdout) != (size_t)length) {
             perror("replay captured system test output");
             return -1;
         }
+        offset += length;
     }
+    if (fflush(stdout) == EOF) {
+        perror("flush captured system test output");
+        return -1;
+    }
+    return 0;
 }
 
 int main(int argc, char **argv)
 {
     int capture_failures = 0;
-    if (argc == 2 && strcmp(argv[1], "--capture-failures") == 0) {
-        capture_failures = 1;
-    } else if (argc != 1) {
-        fprintf(stderr, "usage: %s [--capture-failures]\n", argv[0]);
-        return 2;
+    const char *control_case = NULL;
+    for (int index = 1; index < argc; ++index) {
+        if (strcmp(argv[index], "--capture-failures") == 0 && !capture_failures) {
+            capture_failures = 1;
+        } else if (strcmp(argv[index], "--live-control") == 0 &&
+                   control_case == NULL && index + 1 < argc) {
+            control_case = argv[++index];
+            if (*control_case != '\0' && strchr(control_case, '/') == NULL)
+                continue;
+            fprintf(stderr, "live control requires a system test program name\n");
+            return 2;
+        } else {
+            fprintf(stderr, "usage: %s [--capture-failures] [--live-control program]\n", argv[0]);
+            return 2;
+        }
     }
     int output_fd = -1;
     if (capture_failures != 0) {
@@ -435,7 +537,8 @@ int main(int argc, char **argv)
         output_fd = memfd_create("starry-system-test-output", MFD_CLOEXEC);
         if (output_fd < 0) {
             perror("create system test output");
-            return RUNNER_ERROR_STATUS;
+            printf("STARRY_GROUPED_TEST_FAILED: unable to capture system test output\n");
+            return STARRY_TEST_STATUS_CLEANUP_FAILED;
         }
     }
 
@@ -445,7 +548,8 @@ int main(int argc, char **argv)
         if (output_fd >= 0) {
             close(output_fd);
         }
-        return RUNNER_ERROR_STATUS;
+        printf("STARRY_GROUPED_TEST_FAILED: unable to collect system tests\n");
+        return STARRY_TEST_STATUS_CLEANUP_FAILED;
     }
     int total = 0;
     int passed = 0;
@@ -453,23 +557,13 @@ int main(int argc, char **argv)
     enum test_phase current_phase = TEST_PHASE_NONE;
     struct timespec suite_start = monotonic_now();
 
-    for (size_t index = 0; index < name_count; ++index) {
-        char path[512];
-        int path_length = snprintf(path, sizeof(path), "%s/%s", TEST_DIRECTORY,
-                                   names[index]);
-        if (path_length < 0 || (size_t)path_length >= sizeof(path)) {
-            fprintf(stderr, "system test path is too long: %s\n", names[index]);
-            failed += 1;
-            free(names[index]);
-            continue;
-        }
-
-        struct stat metadata;
-        if (stat(path, &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
-            access(path, X_OK) != 0) {
-            free(names[index]);
-            continue;
-        }
+    int fixture_failed = prepare_cgroup_fixture(names, name_count) != 0;
+    int suite_status = fixture_failed ? STARRY_TEST_STATUS_CLEANUP_FAILED :
+                                       STARRY_TEST_STATUS_PASS;
+    for (size_t index = 0; index < name_count && !fixture_failed; ++index) {
+        char path[CASE_PATH_CAPACITY];
+        /* The path length was checked during discovery. */
+        snprintf(path, sizeof(path), "%s/%s", TEST_DIRECTORY, names[index]);
 
         enum test_phase next_phase = test_phase_for_name(names[index]);
         if (next_phase != current_phase) {
@@ -488,17 +582,32 @@ int main(int argc, char **argv)
         printf("STARRY_SYSTEM_TEST_BEGIN: %s\n", path);
         fflush(stdout);
         unsigned timeout_seconds = case_timeout_seconds(names[index]);
-        int exit_status = run_isolated_case(path, output_fd, timeout_seconds);
+        int live_control = control_case != NULL && strcmp(names[index], control_case) == 0;
+        int exit_status = STARRY_TEST_STATUS_CLEANUP_FAILED;
+        /* Do not replay stale output if resetting capture failed. */
+        int output_ready = output_fd < 0 ||
+                           (ftruncate(output_fd, 0) == 0 &&
+                            lseek(output_fd, 0, SEEK_SET) >= 0);
+        if (output_ready) {
+            exit_status = run_isolated_case(path, output_fd, timeout_seconds, live_control);
+        } else {
+            perror("reset system test output");
+        }
         double elapsed = elapsed_seconds(start);
 
-        /* LTP completion contracts need TPASS evidence even for successful tests. */
-        if (capture_failures != 0 &&
-            (exit_status != 0 || current_phase == TEST_PHASE_LTP_SYSCALLS)) {
+        /* The wrapper owns LTP skip/completion policy; preserve its exit
+         * status and replay TPASS evidence even for successful LTP tests. */
+        if (output_fd >= 0 && output_ready &&
+            (exit_status != STARRY_TEST_STATUS_PASS ||
+             current_phase == TEST_PHASE_LTP_SYSCALLS)) {
             if (replay_output(output_fd) != 0) {
-                exit_status = RUNNER_ERROR_STATUS;
+                fprintf(stderr,
+                        "STARRY_SYSTEM_TEST_CLEANUP_FAILED: %s status=%d operation=replay_output\n",
+                        path, exit_status);
+                exit_status = STARRY_TEST_STATUS_CLEANUP_FAILED;
             }
         }
-        if (exit_status == 0) {
+        if (exit_status == STARRY_TEST_STATUS_PASS) {
             passed += 1;
             printf("STARRY_SYSTEM_TEST_PASSED: %s elapsed_s=%.3f\n", path,
                    elapsed);
@@ -508,16 +617,14 @@ int main(int argc, char **argv)
                    path, exit_status, elapsed);
         }
         fflush(stdout);
-        free(names[index]);
-        if (exit_status == RUNNER_ERROR_STATUS) {
-            for (size_t remaining = index + 1; remaining < name_count;
-                 ++remaining) {
-                free(names[remaining]);
-            }
+        if (exit_status != STARRY_TEST_STATUS_PASS) {
+            /* Namespace/workspace cleanup does not prove that global kernel
+             * state was restored. Do not start another case on this boot. */
+            suite_status = exit_status;
             break;
         }
     }
-    free(names);
+    free_test_names(names, name_count);
     if (current_phase != TEST_PHASE_NONE) {
         printf("STARRY_SYSTEM_PHASE_END: %s\n", test_phase_name(current_phase));
     }
@@ -525,16 +632,23 @@ int main(int argc, char **argv)
         close(output_fd);
     }
 
+    if (suite_status != STARRY_TEST_STATUS_PASS) {
+        printf("STARRY_SYSTEM_TEST_ABORTED: status=%d not_run=%zu reason=%s\n",
+               suite_status, name_count - (size_t)total,
+               fixture_failed ? "fixture preparation failed" : "case failed");
+    }
     printf("STARRY_SYSTEM_TEST_SUMMARY: total=%d passed=%d failed=%d elapsed_s=%.3f\n",
            total, passed, failed, elapsed_seconds(suite_start));
+    if (suite_status != STARRY_TEST_STATUS_PASS) {
+        printf("STARRY_GROUPED_TEST_FAILED: %s\n",
+               fixture_failed ? "cgroup fixture preparation failed" :
+                                "one or more system tests failed");
+        return suite_status;
+    }
     if (total == 0) {
         printf("STARRY_GROUPED_TEST_FAILED: no system tests found\n");
-        return 1;
-    }
-    if (failed != 0) {
-        printf("STARRY_GROUPED_TEST_FAILED: one or more system tests failed\n");
-        return 1;
+        return STARRY_TEST_STATUS_FAIL;
     }
     printf("STARRY_GROUPED_TESTS_PASSED\n");
-    return 0;
+    return STARRY_TEST_STATUS_PASS;
 }

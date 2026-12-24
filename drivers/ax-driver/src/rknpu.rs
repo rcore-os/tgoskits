@@ -6,13 +6,13 @@ use rdrive::{
     DriverGeneric,
     probe::{
         OnProbeError,
-        fdt::{FdtInfo, ResetLine, ResourcePrepareConfig},
+        fdt::{FdtInfo, ResourcePrepareConfig},
     },
     register::ProbeFdt,
 };
 pub use rockchip_npu::{
-    GemBufferInfo, GemCachePolicy, GemOwner, RKNPU_CORE0_MASK, RKNPU_CORE1_MASK, RKNPU_CORE2_MASK,
-    RknpuAction, RknpuTask,
+    GemBufferInfo, GemImport, GemOwner, GemReservation, RKNPU_CORE0_MASK, RKNPU_CORE1_MASK,
+    RKNPU_CORE2_MASK, RknpuAction, RknpuError, RknpuTask,
     ioctrl::{RknpuMemCreate, RknpuMemDestroy, RknpuMemMap, RknpuMemSync, RknpuSubmit},
 };
 use rockchip_npu::{Rknpu, RknpuConfig, RknpuType};
@@ -37,9 +37,9 @@ pub enum Error {
     #[error("Rockchip NPU request timed out")]
     /// A submitted task did not complete before the driver deadline.
     TimedOut,
-    #[error("Rockchip NPU reset failed after a timed-out submission; the device is quarantined")]
-    /// Timeout recovery failed to reset the hardware, so the device was
-    /// quarantined and remains unavailable.
+    #[error("Rockchip NPU DMA completion is unconfirmed")]
+    /// A previous submission's completion could not be confirmed, so the device
+    /// is quarantined and remains unavailable.
     Quarantined,
     #[error("Rockchip NPU request contains invalid data")]
     /// The request failed validation or the hardware rejected its parameters.
@@ -66,70 +66,16 @@ crate::model_register!(
 
 struct RknpuDevice {
     core: Rknpu,
-    resets: Vec<ResetLine>,
-    state: DeviceState,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DeviceState {
-    Operational,
-    Quarantined,
-}
-
-impl DeviceState {
-    fn ensure_operational(self) -> Result<(), Error> {
-        if matches!(self, Self::Quarantined) {
-            Err(Error::Quarantined)
-        } else {
-            Ok(())
-        }
+fn submission_error(error: RknpuError) -> Error {
+    match error {
+        RknpuError::DeviceBusy => Error::Busy,
+        RknpuError::OutOfMemory => Error::NoMemory,
+        RknpuError::Timeout => Error::TimedOut,
+        RknpuError::TaskError => Error::Quarantined,
+        _ => Error::InvalidData,
     }
-}
-
-impl RknpuDevice {
-    fn ensure_available(&self) -> Result<(), Error> {
-        self.state.ensure_operational()
-    }
-
-    fn recover_timeout(&mut self) -> Result<(), Error> {
-        recover_after_timeout(&mut self.state, || {
-            for reset in &self.resets {
-                reset.reset().map_err(|err| {
-                    log::error!(
-                        "RKNPU reset {:?} ({:#x}) failed after timeout: {err}",
-                        reset.name(),
-                        reset.id().raw()
-                    );
-                    Error::Quarantined
-                })?;
-            }
-            Ok(())
-        })
-    }
-
-    fn destroy_gem(&mut self, handle: u32) -> Result<(), Error> {
-        cleanup_gem_if_safe(self.state, || self.core.destroy(handle))
-    }
-}
-
-fn recover_after_timeout(
-    state: &mut DeviceState,
-    reset_all_cores: impl FnOnce() -> Result<(), Error>,
-) -> Result<(), Error> {
-    if let Err(err) = reset_all_cores() {
-        quarantine_device(state);
-        return Err(err);
-    }
-    Ok(())
-}
-
-fn quarantine_device(state: &mut DeviceState) {
-    *state = DeviceState::Quarantined;
-}
-
-fn cleanup_gem_if_safe<T>(state: DeviceState, cleanup: impl FnOnce() -> T) -> Result<T, Error> {
-    state.ensure_operational()?;
-    Ok(cleanup())
 }
 
 impl DriverGeneric for RknpuDevice {
@@ -148,37 +94,43 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         rknpu_type: RknpuType::Rk3588,
     };
 
+    // RK3588 exposes four MMU banks inside the three NPU register
+    // windows. An inherited translation must not be treated as bypass.
+    if regs.len() != 3
+        || regs.iter().enumerate().any(|(i, reg)| {
+            reg.address != 0xfdab_0000 + i as u64 * 0x10000 || reg.size != Some(0x10000)
+        })
+    {
+        return Err(OnProbeError::other("unexpected RK3588 NPU register layout"));
+    }
     let mut base_regs = Vec::new();
-    let page_size = 0x1000;
     for reg in &regs {
-        let start_raw = reg.address as usize;
-        let end = start_raw + reg.size.unwrap_or(0x1000) as usize;
-
-        let start = start_raw & !(page_size - 1);
-        let offset = start_raw - start;
-        let end = (end + page_size - 1) & !(page_size - 1);
-        let size = end - start;
-
-        base_regs.push(unsafe { iomap(start, size)?.add(offset) });
+        // The three distinct, page-aligned RK3588 windows above
+        // belong to this powered device and remain mapped while bound.
+        base_regs.push(iomap(reg.address as usize, 0x10000)?);
     }
-
-    let dma = axklib::dma::device(dma_api::DmaDeviceInfo::new(
-        dma_api::DmaDomainId::Direct,
-        crate::binding_resolver::dma_coherency_from_fdt(&info),
-        dma_api::DmaConstraints::new(u32::MAX as u64),
-    ));
-    let resets = info.reset_lines()?;
-    if resets.is_empty() {
-        return Err(OnProbeError::other("RKNPU node has no reset line"));
+    for (core, offset) in [(0, 0x9000), (0, 0xa000), (1, 0xa000), (2, 0xa000)] {
+        // SAFETY: the powered, mapped register windows were checked above.
+        // RK_MMU_STATUS is a read-only 32-bit register at bank offset 4.
+        let status = unsafe {
+            base_regs[core]
+                .as_ptr()
+                .add(offset + 4)
+                .cast::<u32>()
+                .read_volatile()
+        };
+        if status & 1 != 0 {
+            return Err(OnProbeError::other("NPU MMU paging remains enabled"));
+        }
     }
-    let core = Rknpu::new(&base_regs, config, dma).map_err(|error| {
+    let dma = crate::platform_dma::fdt_direct_dma(&info)?
+        .ok_or_else(|| OnProbeError::other("no verified RK3588 DMA window"))?;
+    // SAFETY: the checked windows are powered, exclusively mapped and
+    // retained for this binding. The device lock serializes submissions.
+    let core = unsafe { Rknpu::new(&base_regs, config, dma) }.map_err(|error| {
         OnProbeError::other(format!("failed to initialize RK3588 NPU: {error}"))
     })?;
-    let npu = RknpuDevice {
-        core,
-        resets,
-        state: DeviceState::Operational,
-    };
+    let npu = RknpuDevice { core };
     plat_dev.register(npu);
     info!("NPU registered successfully");
     Ok(())
@@ -271,48 +223,28 @@ pub fn buffer_retainer(handle: u32) -> Result<Arc<dyn Any + Send + Sync>, Error>
 /// and may return [`Error::NotFound`], [`Error::Busy`], [`Error::Quarantined`],
 /// or [`Error::InvalidData`] for driver and request failures.
 pub fn submit(args: &mut RknpuSubmit, tasks: &mut [RknpuTask]) -> Result<(), Error> {
-    let mut npu = rdrive::get_one::<RknpuDevice>()
-        .ok_or(Error::NotFound)?
-        .try_lock()
-        .map_err(|_| Error::Busy)?;
-    npu.ensure_available()?;
-    if !npu.core.user_submit_supported() {
-        return Err(Error::NotSupported);
-    }
-    let mut clock = axklib::time::monotonic_nanos;
-    match npu.core.submit_ioctrl(args, tasks, &mut clock) {
-        Ok(()) => Ok(()),
-        Err(rockchip_npu::RknpuError::Timeout) => {
-            npu.recover_timeout()?;
-            Err(Error::TimedOut)
+    with_npu(|npu| {
+        if !npu.user_submit_supported() {
+            return Err(Error::NotSupported);
         }
-        Err(_) => Err(Error::InvalidData),
-    }
+        npu.submit_ioctrl(args, tasks, &mut axklib::time::monotonic_nanos)
+            .map_err(submission_error)
+    })
 }
 
 /// Submit a task snapshot for a producer authorized to issue raw DMA commands.
 ///
 /// # Safety
 /// The caller must check raw-I/O authority for the current submitting process
-/// and keep its command/data buffers pinned until this synchronous operation
-/// returns. The producer is trusted to access physical memory on Direct DMA.
+/// and keep any storage outside the GEM pool pinned until DMA has stopped,
+/// including after a timeout. Direct DMA trusts the producer with physical memory.
 pub unsafe fn submit_rawio(args: &mut RknpuSubmit, tasks: &mut [RknpuTask]) -> Result<(), Error> {
-    let mut npu = rdrive::get_one::<RknpuDevice>()
-        .ok_or(Error::NotFound)?
-        .try_lock()
-        .map_err(|_| Error::Busy)?;
-    npu.ensure_available()?;
-    let mut clock = axklib::time::monotonic_nanos;
-    // SAFETY: authorization and buffer lifetime are the caller's documented
-    // contract; this lock serializes the entire submission and recovery.
-    match unsafe { npu.core.submit_rawio(args, tasks, &mut clock) } {
-        Ok(()) => Ok(()),
-        Err(rockchip_npu::RknpuError::Timeout) => {
-            npu.recover_timeout()?;
-            Err(Error::TimedOut)
-        }
-        Err(_) => Err(Error::InvalidData),
-    }
+    with_npu(|npu| {
+        // SAFETY: the caller authorizes this producer. The core reserves
+        // imported buffers until all published chunks have completed.
+        unsafe { npu.submit_rawio(args, tasks, &mut axklib::time::monotonic_nanos) }
+            .map_err(submission_error)
+    })
 }
 
 /// Reports whether the current RKNPU instance can safely accept user tasks.
@@ -336,35 +268,25 @@ pub fn normalize_core_mask(requested_mask: u32) -> Result<u32, Error> {
     })
 }
 
-/// Creates a GEM object for `owner` and fills in the resulting handle and
-/// addresses in `args`.
+/// Reserves GEM quota for `owner` and returns the reservation charged against it.
 ///
 /// # Errors
 ///
-/// Returns [`Error::NoMemory`] when allocation or the owner/device quota is
-/// exhausted, and [`Error::InvalidData`] for invalid parameters or driver
-/// failures. Device lookup, locking, and quarantine errors are also returned.
-pub fn mem_create(owner: &GemOwner, args: &mut RknpuMemCreate) -> Result<(), Error> {
+/// Returns [`Error::NoMemory`] when the owner or device quota is exhausted, and
+/// [`Error::InvalidData`] for invalid parameters or driver failures. Device
+/// lookup, locking, and quarantine errors are also returned.
+pub fn reserve_gem(owner: &GemOwner, size: usize) -> Result<GemReservation, Error> {
     with_npu(|npu| {
-        npu.create(owner, args).map_err(|error| match error {
+        npu.reserve(owner, size).map_err(|error| match error {
             rockchip_npu::RknpuError::OutOfMemory => Error::NoMemory,
             _ => Error::InvalidData,
         })
     })
 }
 
-/// Import an externally-owned, physically-contiguous buffer (resolved from a
-/// dma-buf fd) into the GEM pool, returning a handle the rest of the NPU ABI
-/// (`MemMap`/`mmap`/submit) resolves like any other. `retainer` keeps the
-/// exporter's allocation alive for the handle's lifetime.
-pub fn mem_import(
-    dma_addr: u64,
-    obj_addr: usize,
-    size: usize,
-    flags: u32,
-    retainer: Arc<dyn Any + Send + Sync>,
-) -> Result<u32, Error> {
-    with_npu(|npu| Ok(npu.import(dma_addr, obj_addr, size, flags, retainer)))
+/// Retain the same dma-buf owner through GEM import, mappings and submission.
+pub fn mem_import(owner: Arc<dyn GemImport>) -> Result<u32, Error> {
+    with_npu(|npu| Ok(npu.import(owner)))
 }
 
 /// Synchronizes a GEM buffer range between CPU and NPU caches.
@@ -385,11 +307,10 @@ pub fn mem_sync(args: &mut RknpuMemSync) -> Result<(), Error> {
 /// this returns [`Error::Quarantined`] and keeps the handle because the device may
 /// still be accessing its backing allocation.
 pub fn mem_destroy(handle: u32) -> Result<(), Error> {
-    let mut npu = rdrive::get_one::<RknpuDevice>()
-        .ok_or(Error::NotFound)?
-        .try_lock()
-        .map_err(|_| Error::Busy)?;
-    npu.destroy_gem(handle)
+    with_npu(|npu| {
+        npu.destroy(handle);
+        Ok(())
+    })
 }
 
 /// Returns the 4 KiB-aligned mmap byte offset for a GEM handle.
@@ -429,59 +350,6 @@ where
         .ok_or(Error::NotFound)?
         .try_lock()
         .map_err(|_| Error::Busy)?;
-    npu.ensure_available()?;
+    npu.core.reap_submission().map_err(|_| Error::Quarantined)?;
     f(&mut npu.core)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn failed_timeout_recovery_quarantines_the_device() {
-        let mut state = DeviceState::Operational;
-        let mut reset_attempted = false;
-
-        assert_eq!(
-            recover_after_timeout(&mut state, || {
-                reset_attempted = true;
-                Err(Error::Quarantined)
-            }),
-            Err(Error::Quarantined)
-        );
-
-        assert!(reset_attempted);
-        assert_eq!(state, DeviceState::Quarantined);
-        assert_eq!(state.ensure_operational(), Err(Error::Quarantined));
-    }
-
-    #[test]
-    fn failed_reset_keeps_gem_backing_for_deferred_cleanup() {
-        use core::sync::atomic::{AtomicBool, Ordering};
-
-        struct DropSpy(Arc<AtomicBool>);
-
-        impl Drop for DropSpy {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::SeqCst);
-            }
-        }
-
-        let mut state = DeviceState::Operational;
-        assert_eq!(
-            recover_after_timeout(&mut state, || Err(Error::Quarantined)),
-            Err(Error::Quarantined)
-        );
-
-        let released = Arc::new(AtomicBool::new(false));
-        let mut backing = Some(DropSpy(released.clone()));
-        let result = cleanup_gem_if_safe(state, || backing.take());
-
-        assert!(matches!(result, Err(Error::Quarantined)));
-        assert!(backing.is_some());
-        assert!(!released.load(Ordering::SeqCst));
-
-        drop(backing);
-        assert!(released.load(Ordering::SeqCst));
-    }
 }

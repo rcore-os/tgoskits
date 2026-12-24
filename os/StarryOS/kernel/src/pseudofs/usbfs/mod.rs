@@ -28,13 +28,14 @@ use crab_usb::usb_if::endpoint::{
 };
 #[cfg(feature = "uvc")]
 pub(crate) use manager::{SubmittedTransfer, SubmittedTransferInner};
+pub(super) use tree::DevNamespace;
 
-use self::{irq::manager, manager::UsbFsManager, tree::UsbRootDir};
+use self::{irq::manager, manager::UsbFsManager};
 use crate::{
     Errno, StarryError, StarryResult,
     file::{File as KernelFile, FileLike, IoDst, IoSrc, Kstat, StatfsIdentity},
     mm::{VmMutPtr, VmPtr, vm_load, vm_write_slice},
-    pseudofs::{DirMaker, SimpleDir, SimpleFs},
+    pseudofs::{DirMaker, SimpleFs},
     sync::{Mutex, RawSpinLock},
 };
 
@@ -94,14 +95,10 @@ pub(crate) fn start_event_pump() {
     irq::start_event_pump();
 }
 
-/// Builds the live USB subtree directly in each mounted devtmpfs instance.
-pub(super) fn devtmpfs_directory(fs: Arc<SimpleFs>) -> Option<DirMaker> {
+/// Creates the USB node publisher for the shared writable device namespace.
+pub(super) fn devtmpfs_namespace(fs: Arc<SimpleFs>) -> Option<DevNamespace> {
     let manager = manager().filter(|manager| manager.has_hosts())?;
-    Some(devtmpfs_tree(fs, manager))
-}
-
-fn devtmpfs_tree(fs: Arc<SimpleFs>, manager: Arc<UsbFsManager>) -> DirMaker {
-    SimpleDir::new_maker(fs.clone(), Arc::new(UsbRootDir { fs, manager }))
+    Some(DevNamespace::new(fs, manager))
 }
 
 /// Builds USB enumeration nodes as part of sysfs.
@@ -2194,13 +2191,9 @@ mod reap_tests {
 
     use super::*;
     use crate::{
-        file::{FD_TABLE, FileTable, add_file_like, new_file_table_scope},
-        sync::RawSpinRwLock,
+        file::{FD_TABLE, FileTableScope, add_file_like},
         syscall::{sys_close, sys_ioctl, sys_mmap, sys_munmap},
-        task::{
-            self, PidReservation, PidReservationKind, Process, ProcessData, ProcessDataInit,
-            ProcessImage, Tgid, Thread, Tid, TidNumber, UserThreadOptions,
-        },
+        task::{self, UserThreadOptions},
     };
 
     // Only the controller result is synthetic. The file, fd table, user MM,
@@ -2214,15 +2207,24 @@ mod reap_tests {
             next_device_num: 2,
             stable_id_to_device_num: Default::default(),
         }]));
-        let fs = SimpleFs::new_with(
+        let mut publisher = None;
+        let _seed = SimpleFs::new_with(
             ax_fs_ng::filesystem_domain(),
-            "devtmpfs".into(),
+            "device-seed".into(),
             0x0102_1994,
-            |fs| devtmpfs_tree(fs, manager.clone()),
+            |fs| {
+                publisher = Some(DevNamespace::new(fs.clone(), manager.clone()));
+                crate::pseudofs::SimpleDir::new_maker(
+                    fs,
+                    Arc::new(crate::pseudofs::DirSchema::new()),
+                )
+            },
         );
+        let (fs, memory) = axfs_backends::memory::devtmpfs_with_handle();
+        publisher.unwrap().sync(&memory, &fs.root_dir());
         let context = FsContext::new(Mountpoint::new_root(&fs).root_location()).unwrap();
         let base = KernelFile::open_device(
-            ax_fs_ng::File::open(&context, "/001/001").unwrap(),
+            ax_fs_ng::File::open(&context, "/bus/usb/001/001").unwrap(),
             O_RDONLY,
         )
         .unwrap();
@@ -2391,42 +2393,9 @@ mod reap_tests {
 
     #[axtest::axtest]
     fn iso_reap_writes_packet_results_to_user_memory_once() {
-        let reservation =
-            PidReservation::reserve(&task::ROOT_PID_NS, PidReservationKind::ProcessLeader).unwrap();
-        let identity = reservation.identity();
-        let tid = identity.acquire_role::<Tid>().unwrap();
-        let tgid = identity.acquire_role::<Tgid>().unwrap();
-        let mut aspace = crate::mm::new_user_aspace_empty().unwrap();
-        // This thread actually installs its MM, unlike metadata-only host tests.
-        crate::mm::copy_from_kernel(&mut aspace).unwrap();
-        let mm = crate::mm::MmHandle::from_arc(Arc::new(Mutex::new(aspace))).unwrap();
-        let process = ProcessData::new(
-            Process::new_for_axtest(identity.clone()),
-            identity.clone(),
-            tgid,
-            ProcessDataInit::new(
-                ProcessImage::new(
-                    Default::default(),
-                    Arc::default(),
-                    Arc::default(),
-                    Default::default(),
-                    Default::default(),
-                    Default::default(),
-                ),
-                mm,
-                Arc::default(),
-                crate::namespace::NsProxy::new_root(),
-                None,
-                TidNumber::from(identity.root_number()),
-            ),
-        );
         let mut scope = scope_local::Scope::new();
-        FD_TABLE
-            .scope_mut(&mut scope)
-            .clone_from(&new_file_table_scope(Arc::new(RawSpinRwLock::new(
-                FileTable::new(),
-            ))));
-        let thread = Thread::new(identity, tid, process, None, Default::default(), scope).unwrap();
+        *FD_TABLE.scope_mut(&mut scope) = Some(FileTableScope::try_new().unwrap());
+        let (reservation, thread) = task::new_test_user_thread(scope);
         let prepared = task::prepare_user_thread(
             check_reap_writeback,
             thread,

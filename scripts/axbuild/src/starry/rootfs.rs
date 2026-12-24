@@ -23,7 +23,7 @@ use crate::{
     execution::qemu as qemu_test,
     image::{config::ImageConfig, spec::ImageSpecRef, storage::Storage},
     rootfs::inject,
-    support::download::{PathLock, acquire_path_lock},
+    support::download::{PathLock, acquire_path_lock, is_download_error},
 };
 
 #[derive(Args)]
@@ -251,7 +251,19 @@ pub(crate) async fn ensure_qemu_rootfs_ready(
 ) -> anyhow::Result<()> {
     if explicit_rootfs.is_none() {
         ensure_rootfs_in_tmp_dir(workspace_root, target_dir, &request.arch, &request.target)
-            .await?;
+            .await
+            .map_err(|err| {
+                if is_download_error(&err)
+                    && let Some(image) = crate::image::storage::default_rootfs_image(&request.arch)
+                {
+                    return err.context(format!(
+                        "Could not download the StarryOS rootfs. To boot offline, place the \
+                         extracted {image} in the workspace root and run `cargo xtask starry qemu \
+                         --rootfs ./{image} --rootfs-write-policy discard`"
+                    ));
+                }
+                err
+            })?;
         return Ok(());
     }
     let rootfs_path = qemu_rootfs_path(request, workspace_root, target_dir, explicit_rootfs)?;
@@ -444,6 +456,47 @@ mod tests {
             extract_dir: root.join(".tgos-images"),
         };
         crate::image::config::ImageConfig::write_config(root, &config).unwrap();
+    }
+
+    #[tokio::test]
+    async fn unavailable_registry_points_to_an_offline_qemu_image() {
+        use crate::support::download::test_support::{
+            MockRangeMode, register_download_with_failures,
+        };
+
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let registry = register_download_with_failures(
+            "registry.toml",
+            Vec::new(),
+            MockRangeMode::Ignore,
+            vec![reqwest::StatusCode::FORBIDDEN],
+        );
+        let mut config = ImageConfig::new_default(&target_dir(root));
+        config.registry = registry.url().to_owned();
+        config.download_dir = root.join("downloads");
+        ImageConfig::write_config(root, &config).unwrap();
+        let request = crate::starry::test_request(
+            &root.join("build.toml"),
+            "riscv64",
+            "riscv64gc-unknown-none-elf",
+        );
+        let error = ensure_qemu_rootfs_ready(&request, root, &target_dir(root), None)
+            .await
+            .unwrap_err();
+        assert!(error.root_cause().to_string().contains("HTTP 403"));
+        assert!(
+            error
+                .to_string()
+                .contains("--rootfs ./rootfs-riscv64-alpine.img")
+        );
+
+        let local = root.join("rootfs-riscv64-alpine.img");
+        fs::write(&local, []).unwrap();
+        ensure_qemu_rootfs_ready(&request, root, &target_dir(root), Some(&local))
+            .await
+            .unwrap();
+        assert_eq!(registry.request_count(), 1);
     }
 
     #[tokio::test]

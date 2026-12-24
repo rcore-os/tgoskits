@@ -83,7 +83,7 @@ x86 直接启动 Linux 时，修改内核命令行策略前核验：
 
 Q35 的 PCI ECAM 地址和几何必须由同一个已解析设备图同时驱动运行时映射、PCIEXBAR、MCFG 与资源保留。MCFG 和根级 `PNP0C02` `_CRS` 描述 ECAM；不要把 ECAM 加入 `PCI0._CRS` 的转发窗口。直接 Linux 启动还需在 E820 保留同一区间。验证时让 direct、fw_cfg/OVMF 与 PCI 枚举断言确认 MCFG 可读且 Linux `/proc/iomem` 登记相同的 `PCI MMCONFIG` 范围。细节见 [x86 Q35 ECAM 设计](../../../../docs/design/axvisor-x86-q35-ecam.md)。
 
-x86 Q35 上，OVMF 使用[固件内置的 ECAM 基址](https://github.com/tianocore/edk2/blob/master/OvmfPkg/OvmfPkgX64.dsc) `0xe0000000`。UEFI 客户机在这里使用同一虚拟 PCI 根的别名窗口，MCFG 与 PCIEXBAR 仍指向 `0xb0000000`。[固件探测的 TPM 窗口](https://github.com/tianocore/edk2/blob/master/OvmfPkg/Library/PlatformInitLib/Platform.c) `0xfed40000..0xfed50000` 按未安装设备处理。两者均由客户机设备图占用。验证时确认固件探测没有触发宿主直通映射，另用实际读写隐式窗口的客户机确认缺少 DMA 停稳证明时删除被拒绝。
+x86 Q35 上，虚拟 PCI 根的 ECAM 窗口放在 OVMF [固件内置的 ECAM 基址](https://github.com/tianocore/edk2/blob/master/OvmfPkg/OvmfPkgX64.dsc) `0xe0000000`，MCFG 与 PCIEXBAR 指向同一地址，各启动模式共用一个 ECAM 前端。[固件探测的 TPM 窗口](https://github.com/tianocore/edk2/blob/master/OvmfPkg/Library/PlatformInitLib/Platform.c) `0xfed40000..0xfed50000` 按未安装设备处理。两者均由客户机设备图占用。验证时确认固件探测没有触发宿主直通映射，另用实际读写隐式窗口的客户机确认缺少 DMA 停稳证明时删除被拒绝。
 
 x86 OVMF 或基本输入输出系统启动时，核验设备图固定的端口窗口 `0x510..0x512` 与 `0x514..0x51c` 已陷入，并确认 fw_cfg 发布 `etc/acpi/tables`、`etc/acpi/rsdp` 和 `etc/table-loader`。选择器读取成功不能证明表已安装；检查表加载器的直接内存访问操作，并确认 Linux 通过扩展系统描述表发现 `DSDT`、`APIC`、`FACP`、`SPCR`。Linux 的 `/sys/firmware/acpi/tables` 不导出根扩展系统描述表。
 
@@ -268,6 +268,8 @@ VM reset 和 stop/start 复用 RAM，分配时的发布不能覆盖上一轮运�
 
 早期启动停在 `Memory Map` 后时，先通过宿主暂停客户机并读取保存的 PC，区分 UART 轮询、异常和停机等待。运行时 CPU 本地状态尚未绑定时，panic 路径本身可能提前停机，串口没有 panic 文本不能证明未发生 panic。对照当前 MPIDR、CPU 元数据和保存的 DTB；在唯一客户机 CPU 已静默、DTB 不再写入且没有 DMA 写入时，比较失效缓存前后的 DTB 副本，以区分实际数据损坏与陈旧缓存。诊断插桩和缓存预读只能用于定位，正式测试前必须移除。
 
+数据侧交接之后还有一次指令侧交接。镜像字节是客户机要执行的指令，而 D-cache 的 CleanAndInvalidate 不维护指令缓存：上一轮在同一宿主物理页执行过的处理器可能留下仍然有效的 I-cache 行，Stage-2 内存属性也不使其失效。`Aarch64Arch::prepare_entry()` 在镜像与设备准备、`bind_run` 成功后，且任何 vCPU 进入客户机之前执行一次 `ax_cpu::cache::flush_icache_all()`（`ic ialluis; dsb ish; isb`）。失效广播的覆盖范围仅限宿主 Inner Shareable 域：要覆盖该轮的所有 vCPU，允许它们运行的处理器必须处在该域内。客户机入口的异常返回提供远端处理器所需的 context synchronization。该步骤只说明启动镜像的交接顺序，不证明已分配未归还的旧页表根、域外处理器或真实 DIC/FWB 行为；不得把它下放到每次写入的通用发布钩子，也不以逐 vCPU 自旋或全局开关替代。QEMU 只覆盖该路径能否执行，不作为实板 I-cache 红绿证据。
+
 遇到仅虚拟机启动不稳定、早期低地址 MMIO 错误或首次分配器初始化异常时，先核对镜像缓存发布以及实际进入阶段。对照必须保持客户机镜像与负载一致，不把带插桩或缺少宿主竞争负载的成功运行计入性能基准。
 
 ## 动态统一可扩展固件接口平台
@@ -377,7 +379,7 @@ RISC-V 退出 Boot Services 前核对最终内存图。读取 EFI 描述符时�
 RISC-V EFI 在退出启动服务前确认启动 hart 对应逻辑 CPU 0；没有固件拓扑时，单核回退使用实际启动 hart ID。入口切换私有栈时短暂屏蔽中断，调用固件启动服务时启用 SIE，保留固件陷阱向量和 sscratch。退出服务成功后立即屏蔽本地中断，并使用 PC 相对地址把 stvec 指向内核的启动异常向量，再写入内核 sscratch。进入链接虚址后重新安装虚址形式的 stvec。退出前核对内核和逐处理器虚址与 RAM 映射的区间；映像装载地址偏离平坦链接地址时，链接地址可能已被 RAM 的恒等映射占用。启动服务仍可用时，载荷或静态资源准备失败应通过原 `FirmwareBootContext` 释放此前取得的 EFI 页，并将错误返回加载器。每次预检以该次原始 EFI 描述符核对 `earlycon` 的设备所有权。确认的 UART 页先记入候选内存图，再计算拆分后的 RAM 映射和 UART 别名的页表预算。UART 映射无法放入预算时，在退出服务前回退到保留原内存图的 SBI 方案。退出后才访问已选设备，实际建表消费已验证的映射序列。
 
 使用 `cargo xtask axloader test qemu --target riscv64-unknown-uefi` 复现
-`.github/ci/checks/axvisor.toml` 中的 `test-axloader-riscv64-efi`。
+`.github/ci/checks/boot.toml` 中的 `test-axloader-riscv64-efi`。
 默认使用 ostool 缓存的 RISC-V EDK II，可成对传入 `--firmware-code` 和
 `--firmware-vars` 复核其他固件。若内核在解析固件设备树时返回
 `EFI_COMPROMISED_DATA`，在 `efi_pe_entry` 对照 `sp` 与设备树物理范围。
@@ -1474,3 +1476,31 @@ SMP 的 `task-stack-guard-page` 保留跨核创建与迁移，但按 QEMU profil
 所有权在主核 0 触发故障。先用 `ax_console_flush()` 排空说明输出，再屏蔽该核
 本地 IRQ，使普通 worker/IRQ 不能与紧急接管竞争；同步 page fault 仍可发生。
 紧急输出允许有界接管失败，不能靠增加重试预算、睡眠或放宽正则稳定该用例。
+
+
+## RK3588 共享 DMA 与动态 NC
+
+核对 DTB 上启用的 `/reserved-memory` 节点和每个静态 `reg` 区间。
+`someboot` 将禁映要求记为 `MemoryMapping::NoMap`，`axplat-dyn` 发布
+`RESERVED | NO_MAP`。分别核对启动映射、最终直映和分配器，确保三者
+都排除这些页。LoongArch DMW 的硬件访问能力不能由页表证明。
+
+不声明板级固定 DMA32 池。诊断时对照真实 DTB、固件保留区、someboot
+启动映射清单和 ax-mm 最终直映。AArch64 的启动页表只用于过渡，
+为次核保留的最小页表和 EL1 空低地址页表也要计入启动内存预算。
+使用 4 KiB 页时，最终直映中可分配和可回收的 RAM 叶最大为 2 MiB。
+普通共享页保持 WB，非一致设备用实际
+缓存维护。只有完整独占的受管直映叶可动态转换为 Normal-NC。核对所有仍可
+使用 kernel root 的 CPU、缓存 PoC、BBM/TLB 确认，以及 NC 到 WB 恢复后
+才返还 Buddy 的顺序。验收还要分别确认设备可达性和真实停机，不以缓存属性、
+QEMU 或实际分配到低地址作为替代证明。见
+[共享 DMA 设计](../../../../docs/design/dma-coherent-remap.md)。
+
+排查 AArch64 次核在开启 MMU 后挂起时，先看启动记录中的过渡根/最终根及低 PC、
+高 PC、低栈、高栈、每 CPU metadata 的实际可达范围。过渡根只映射永久镜像和
+每 CPU 区，两者都有终跳所需的低、高入口；EL1 在过渡时两个寄存器共享一个根，
+因此四个窗口的低 48 位页表索引不能重叠。高地址入口先切到最终内核根与 EL1
+空下根，再调用通用启动逻辑；EL2 只有内核根。不要为恢复日志而向次核根添加 UART、
+普通 RAM 或固件表。验证要覆盖 EL1 和 EL2 SMP、EFI 与设备树启动、晚启动次核
+首次访问每 CPU 数据；`POST_PAGING` 发布旧启动根退役只是一项前提，不替代后续
+跨核失效确认。

@@ -11,7 +11,11 @@ pub enum Ptmx {
 }
 
 impl Ptmx {
-    pub(crate) fn open_pty(&self, location: &Location) -> StarryResult<Location> {
+    pub(crate) fn open_pty(
+        &self,
+        location: &Location,
+        owner: (u32, u32),
+    ) -> StarryResult<Location> {
         let pts = match self {
             Self::Devfs => location
                 .parent()
@@ -27,7 +31,7 @@ impl Ptmx {
             .entry()
             .downcast::<SimpleDir<PtsDir>>()
             .map_err(|_| StarryError::NoSuchDevice)?;
-        directory.operations().open_pty(&pts)
+        directory.operations().open_pty(&pts, owner)
     }
 }
 
@@ -36,11 +40,15 @@ impl Ptmx {
 impl DeviceDriver for Ptmx {
     fn open_file(
         &self,
-        _current: &crate::task::UserTaskRef,
+        current: &crate::task::UserTaskRef,
         file: ax_fs_ng::File,
         _flags: u32,
     ) -> crate::StarryResult<crate::device::DeviceOpenAction> {
-        let location = self.open_pty(file.location())?;
+        let owner = {
+            let cred = current.as_thread().cred();
+            (cred.fsuid, cred.fsgid)
+        };
+        let location = self.open_pty(file.location(), owner)?;
         Ok(crate::device::DeviceOpenAction::Redirect(
             ax_fs_ng::File::new(ax_fs_ng::vfs::FileBackend::Direct(location), file.flags()),
         ))

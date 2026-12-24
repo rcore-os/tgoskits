@@ -80,6 +80,7 @@ pub struct OpenOptions {
     write: bool,
     append: bool,
     truncate: bool,
+    truncate_with: Option<fn(&FileBackend) -> VfsResult<()>>,
     create: bool,
     create_new: bool,
     directory: bool,
@@ -101,6 +102,7 @@ impl OpenOptions {
             write: false,
             append: false,
             truncate: false,
+            truncate_with: None,
             create: false,
             create_new: false,
             directory: false,
@@ -135,6 +137,16 @@ impl OpenOptions {
     /// Sets the option for truncating a previous file.
     pub fn truncate(&mut self, truncate: bool) -> &mut Self {
         self.truncate = truncate;
+        self
+    }
+
+    /// Replaces truncation on an admitted regular file with an owner operation.
+    ///
+    /// The operation must truncate to zero or return an error. This lets an
+    /// inode policy serialize its checks and the resize under the same lock.
+    /// Only [`Self::truncate`] requests truncation.
+    pub fn truncate_with(&mut self, truncate: fn(&FileBackend) -> VfsResult<()>) -> &mut Self {
+        self.truncate_with = Some(truncate);
         self
     }
 
@@ -223,8 +235,7 @@ impl OpenOptions {
             && !self.path
             && loc
                 .mountpoint()
-                .mount_options()
-                .flags
+                .effective_mount_flags()
                 .contains(MountFlags::NO_DEV)
         {
             return Err(VfsError::PermissionDenied);
@@ -289,7 +300,10 @@ impl OpenOptions {
                 self.regular_backend(loc, flags)?
             };
             if self.truncate && !self.path && node_type == NodeType::RegularFile {
-                backend.set_len(0)?;
+                match self.truncate_with {
+                    Some(truncate) => truncate(&backend)?,
+                    None => backend.set_len(0)?,
+                }
             }
             let mut file = File::from_admitted(backend, flags, pin);
             if flags.contains(FileFlags::WRITE) {

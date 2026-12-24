@@ -32,8 +32,7 @@ impl FatFileNode {
 }
 
 fn grow_file(fs: &FatFilesystemInner, file: &mut ff::File<'static>, len: u64) -> VfsResult<()> {
-    // rust-fatfs does not support growing files directly. We need to
-    // pad with zeros manually.
+    // FAT seeks stop at EOF, so extend the file by writing zeroes.
     let mut pos = file.seek(SeekFrom::End(0)).map_err(into_vfs_err)?;
     let block_size = fs.inner.bytes_per_sector() as usize;
     let block = vec![0; block_size];

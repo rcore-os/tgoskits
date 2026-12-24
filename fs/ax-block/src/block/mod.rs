@@ -2,11 +2,9 @@
 
 #[cfg(feature = "cache")]
 use alloc::sync::Weak;
-use alloc::{boxed::Box, sync::Arc};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 
-#[cfg(feature = "cache")]
-use crate::BlockError;
-use crate::BlockResult;
+use crate::{BlockError, BlockResult};
 
 pub mod runtime;
 
@@ -56,6 +54,76 @@ impl BlockRegion {
     pub const fn num_blocks(self) -> u64 {
         self.end_lba.saturating_sub(self.start_lba)
     }
+
+    /// Reads relative to this region through an already authorized device.
+    ///
+    /// Reads stop at the region end. If a later transfer fails, only the
+    /// completed prefix is returned. An exact reader must check the count.
+    /// Whole blocks go directly into the destination; both edges share at
+    /// most one block of scratch space.
+    pub fn read_at(
+        self,
+        device: &mut dyn BlockDevice,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> BlockResult<usize> {
+        let block_size = device.block_size();
+        if block_size == 0 {
+            return Err(BlockError::InvalidState);
+        }
+        if self.start_lba > self.end_lba || self.end_lba > device.num_blocks() {
+            return Err(BlockError::InvalidRequest);
+        }
+        let bytes = self
+            .num_blocks()
+            .checked_mul(block_size as u64)
+            .ok_or(BlockError::InvalidState)?;
+        let len = dst
+            .len()
+            .min(usize::try_from(bytes.saturating_sub(offset)).unwrap_or(usize::MAX));
+        let mut scratch = Vec::new();
+        let mut done = 0;
+        while done < len {
+            let pos = offset + done as u64;
+            let lba = self.start_lba + pos / block_size as u64;
+            let within = (pos % block_size as u64) as usize;
+            let remaining = &mut dst[done..len];
+            let result = if within == 0 && remaining.len() >= block_size {
+                let aligned = remaining.len() - remaining.len() % block_size;
+                device
+                    .read_block(lba, &mut remaining[..aligned])
+                    .map(|()| aligned)
+            } else {
+                read_partial_block(device, lba, block_size, within, remaining, &mut scratch)
+            };
+            match result {
+                Ok(count) => done += count,
+                Err(error) if done == 0 => return Err(error),
+                Err(_) => break,
+            }
+        }
+        Ok(done)
+    }
+}
+
+fn read_partial_block(
+    device: &mut dyn BlockDevice,
+    lba: u64,
+    block_size: usize,
+    within: usize,
+    dst: &mut [u8],
+    scratch: &mut Vec<u8>,
+) -> BlockResult<usize> {
+    if scratch.is_empty() {
+        scratch
+            .try_reserve_exact(block_size)
+            .map_err(|_| BlockError::NoMemory)?;
+        scratch.resize(block_size, 0);
+    }
+    device.read_block(lba, scratch)?;
+    let count = dst.len().min(scratch.len() - within);
+    dst[..count].copy_from_slice(&scratch[within..within + count]);
+    Ok(count)
 }
 
 /// Validates the complete zeroing request before mutation and returns its

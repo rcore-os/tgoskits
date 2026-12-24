@@ -8,23 +8,22 @@ use core::{
     sync::atomic::AtomicUsize,
 };
 
+#[cfg(feature = "lockdep")]
+use super::lockdep::Lockdep as LockdepAcquire;
 use crate::sync::context::GuardState;
 #[cfg(feature = "lockdep")]
 use crate::sync::context::IrqSaveGuard;
 
-#[cfg(feature = "lockdep")]
-type LockdepAcquire = super::lockdep::Lockdep;
-
 #[cfg(not(feature = "lockdep"))]
 #[derive(Clone, Copy)]
-struct LockdepAcquire;
+struct LockdepAcquire<'map>(PhantomData<&'map ()>);
 
 #[cfg(not(feature = "lockdep"))]
-impl LockdepAcquire {
+impl LockdepAcquire<'_> {
     #[inline(always)]
     #[track_caller]
     fn prepare<G: GuardState, T: ?Sized>(_lock: &BaseSpinRwLock<G, T>, _is_try: bool) -> Self {
-        Self
+        Self(PhantomData)
     }
 
     #[inline(always)]
@@ -108,7 +107,7 @@ impl<G: GuardState, T: ?Sized> BaseSpinRwLock<G, T> {
 
     #[inline(always)]
     #[track_caller]
-    fn prepare_lockdep(&self, is_try: bool, track_task_lock: bool) -> LockdepAcquire {
+    fn prepare_lockdep(&self, is_try: bool, track_task_lock: bool) -> LockdepAcquire<'_> {
         #[cfg(not(feature = "lockdep"))]
         let _ = track_task_lock;
 
