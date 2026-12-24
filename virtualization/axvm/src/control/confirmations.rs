@@ -59,6 +59,13 @@ mod tests {
             (instance, old),
             (
                 VcpuInstance {
+                    vcpu_id: 1,
+                    ..instance
+                },
+                current,
+            ),
+            (
+                VcpuInstance {
                     activation: 1,
                     ..instance
                 },
@@ -84,5 +91,15 @@ mod tests {
             Poll::Ready(Ok(()))
         );
         assert!(!receipt.accept(instance, current));
+
+        // A reused receipt must discard the previous success, even on the same vCPU.
+        let next = OperationId::new(key, 3);
+        receipt.request(instance, next);
+        assert!(!receipt.completed(instance, next));
+        assert!(!receipt.accept(instance, current));
+        assert!(!receipt.completed(instance, next));
+        assert!(receipt.accept(instance, next));
+        assert!(!receipt.completed(instance, current));
+        assert!(receipt.completed(instance, next));
     }
 }

@@ -21,6 +21,8 @@ mod fb;
 pub mod ion;
 mod irq_service;
 mod kmsg;
+#[cfg(all(target_arch = "x86_64", feature = "kvm"))]
+mod kvm;
 #[cfg(feature = "k230-kpu")]
 mod kpu;
 #[cfg(feature = "dev-log")]
@@ -594,6 +596,19 @@ fn builder(
         )
         .into_ops(),
     );
+    #[cfg(all(target_arch = "x86_64", feature = "kvm"))]
+    if kvm::available() {
+        root.add(
+            "kvm",
+            DeviceNode::new(
+                fs.clone(),
+                SpecialNodeKind::CharacterDevice,
+                DeviceId::new(10, 232),
+                Arc::new(kvm::Kvm),
+            )
+            .into_ops(),
+        );
+    }
     root.add(
         "rtc0",
         DeviceNode::new(

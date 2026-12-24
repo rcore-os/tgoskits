@@ -23,7 +23,11 @@ ax-memory-set = { workspace = true }
 axvm-types = { workspace = true }
 thiserror = { workspace = true }
 
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+ax-cpu = { workspace = true, features = ["virtualization"] }
+page-table-generic.workspace = true
+
 [dev-dependencies]
+page-table-generic.workspace = true
 lazy_static = "1.5"
 assert_matches = "1.5.0"
-page-table-generic = { path = "../../memory/page-table-generic" }

@@ -40,6 +40,10 @@ fn complete_page_fault_with(
 
 mod accounting;
 mod swap;
+#[cfg(all(target_arch = "x86_64", feature = "kvm"))]
+mod secondary;
+#[cfg(all(target_arch = "x86_64", feature = "kvm"))]
+pub(crate) use secondary::{SecondaryMappings, SecondaryPage, SecondaryRetired};
 pub(crate) use swap::{swap_free_bytes, swap_usage};
 mod advice;
 mod backend;
@@ -841,6 +845,10 @@ pub struct AddrSpace {
     /// backends still perform the hardware write, then this index publishes
     /// the corresponding `MappingSlot`/rmap record in the same mutation path.
     mapping_slots: BTreeMap<MappingSlotKey, Arc<MappingSlot>>,
+    #[cfg(all(target_arch = "x86_64", feature = "kvm"))]
+    secondary: Vec<alloc::sync::Weak<SecondaryExecution>>,
+    #[cfg(all(target_arch = "x86_64", feature = "kvm"))]
+    secondary_retired: SecondaryRetired,
     swapped_pages: BTreeMap<VirtAddr, Arc<swap::SwapPage>>,
     swap_scan_cursor: Option<MappingSlotKey>,
     recent_fault_pages: swap::RecentFaultWindow,
@@ -1698,6 +1706,10 @@ impl AddrSpace {
             tlb_quarantine: TlbQuarantine::default(),
             tlb_targets: Arc::new(AtomicUsize::new(0)),
             mapping_slots: BTreeMap::new(),
+            #[cfg(all(target_arch = "x86_64", feature = "kvm"))]
+            secondary: Vec::new(),
+            #[cfg(all(target_arch = "x86_64", feature = "kvm"))]
+            secondary_retired: SecondaryRetired::default(),
             swapped_pages: BTreeMap::new(),
             swap_scan_cursor: None,
             recent_fault_pages: swap::RecentFaultWindow::new(),
@@ -1736,6 +1748,10 @@ impl AddrSpace {
         next_resident
             .checked_apply(mutation.receipt().resident_delta)
             .map_err(CommitMutationError::Unpublished)?;
+        // A failed publication may conservatively evict a cached translation.
+        // Refaulting is safe, but retaining a replaced writable mapping is not.
+        #[cfg(all(target_arch = "x86_64", feature = "kvm"))]
+        self.revoke_secondary(&mutation.receipt().tlb_obligation);
         match self.mutation_gate.commit(mutation) {
             Ok(receipt) => {
                 self.resident_pages = next_resident;
@@ -7704,6 +7720,11 @@ impl Drop for AddrSpace {
         // its frame bookkeeping, while any remaining mapping ownership stays
         // visible to the repair/leak detector instead of being half-freed.
         let has_retired_batches = self.pending_retired_mapping_batches() != 0;
+        #[cfg(all(target_arch = "x86_64", feature = "kvm"))]
+        if self.pending_tlb_obligations() != 0 || self.mutation_gate.needs_repair() {
+            // No later unlock can certify this quarantine at destruction.
+            core::mem::forget(core::mem::take(&mut self.secondary_retired));
+        }
         if !self.vma_root.is_empty() || !self.mapping_slots.is_empty() || has_retired_batches {
             warn!(
                 "address space {} dropped before retire/reclaim; mappings intentionally retained",

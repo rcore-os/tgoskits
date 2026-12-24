@@ -8,15 +8,7 @@ bios=$(dirname "$qemu")/../share/qemu/opensbi-riscv64-generic-fw_dynamic.bin
 mkdir -p "$dst/lib"
 install -m755 "$qemu" "$dst/qemu-system-riscv64"
 # Keep the host QEMU's loader and libraries private to this application.
-deps=$(ldd "$qemu")
-if grep -q '=> not found' <<<"$deps"; then
-    printf '%s\n' "$deps" >&2
-    exit 1
-fi
-mapfile -t libs < <(awk '$2=="=>" && $3 ~ /^\// {print $3} $1 ~ /^\// {print $1}' <<<"$deps")
-for lib in "${libs[@]}"; do
-    install -m755 "$lib" "$dst/lib/"
-done
+bash "$app/copy-libs.sh" "$qemu" "$dst/lib"
 test -x "$dst/lib/ld-linux-x86-64.so.2"
 install -m644 "$bios" "$dst/opensbi.bin"
 install -m644 "$assets"/{inner.bin,boot-id,init.cpio} "$dst/"

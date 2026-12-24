@@ -1694,4 +1694,31 @@ mod tests {
             DeviceError::AccessDenied { .. } | DeviceError::NotFound
         ));
     }
+    #[test]
+    fn closing_memory_keeps_backing_until_access_and_decode_leases_retire() {
+        let address = GuestPhysAddr::from(BASE);
+        let mapping = allocated(BASE, MappingFlags::READ | MappingFlags::WRITE);
+        let backing = Arc::downgrade(&mapping.backing);
+        let decode = DecodeMemory::new(vec![mapping.clone()]);
+        let boot = CommittedMappings::from_leases(revision(1), &[mapping]).unwrap();
+        let port = GuestMemoryPort::new(&boot, || {});
+        drop(boot);
+        port.write_bytes(address, &[0x5a]).unwrap();
+
+        port.with_access(|reader| {
+            port.close();
+            assert!(port.write_bytes(address, &[0xff]).is_err());
+            assert!(port.retire().is_err());
+            let mut byte = [0];
+            reader.read(address, &mut byte).unwrap();
+            assert_eq!(byte, [0x5a]);
+        })
+        .unwrap();
+
+        // Retiring the port must not invalidate a separately held decode view.
+        port.retire().unwrap();
+        assert_eq!(decode.read_byte(address).unwrap(), 0x5a);
+        drop(decode);
+        assert!(backing.upgrade().is_none());
+    }
 }

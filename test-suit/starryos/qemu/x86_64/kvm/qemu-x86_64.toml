@@ -1,0 +1,16 @@
+# Keep kvm enabled in the kernel, but hide VMX in QEMU.
+args = [
+    "-machine", "q35,accel=tcg", "-cpu", "max,-vmx,-la57",
+    "-nographic", "-m", "1G", "-smp", "1",
+    "-device", "nvme,serial=starry,drive=nvm,max_ioqpairs=64,msix_qsize=65",
+    "-drive", "id=nvm,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-x86_64-alpine.img",
+]
+uefi = true
+to_bin = true
+fail_regex = ['(?i)panicked at', '(?m)^KVM_TEST_FAILED', '(?i)segmentation fault']
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "root@starry:"
+shell_cmd = "/usr/bin/kvm-no-vmx || printf 'KVM_TEST_%s\\n' FAILED"
+success_regex = ['(?m)^KVM_NO_VMX_PASSED\s*$']

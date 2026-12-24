@@ -45,3 +45,52 @@ bash apps/starry/nested-qemu/run.sh --codex
 | `NESTED_RETURNED` | 外层核对了唯一且匹配的内层成功标记 |
 | `NESTED_BOOT_PASSED` | 外层脚本全部检查通过 |
 | `NESTED_CODEX_PASSED` | Codex 模式下宿主服务已确认工具返回的结果 |
+
+上述标记用于内层 StarryOS 的启动测试。下方的 FreeRTOS 实验另行检查保护模式、队列传递和模拟器退出值。
+
+## 3. x86 硬件虚拟化
+
+仅在可信的 x86_64 Linux 环境中运行。确保 `/dev/kvm` 可读写、允许嵌套 VMX，
+开发容器需传入 `--device /dev/kvm`。内层由 StarryOS 自己的 `/dev/kvm` 执行。
+本演示验证指定负载。共享页和运行中撤权由[接口回归](../../../test-suit/starryos/qemu/x86_64/kvm/README.md)单独验证。
+
+### 3.1 准备镜像
+
+先在独立的 Ubuntu 22.04 x86_64 环境安装发行版的 `qemu-system-x86`。
+[打包脚本](kvm/bundle.sh) 与原有场景共用[加载器与动态库收集逻辑](copy-libs.sh)，
+另为 x86_64 复制同版本的 TCG 模块和 `kvmvapic.bin`。实测版本为 `1:6.2+dfsg-2ubuntu6.32`。
+从仓库根目录执行，输出目录需为空。
+
+```bash
+bash apps/starry/nested-qemu/kvm/bundle.sh /tmp/qemu62
+curl -fL https://codeload.github.com/FreeRTOS/FreeRTOS-Kernel/tar.gz/refs/tags/V11.2.0 -o /tmp/freertos.tar.gz
+```
+
+把整个 `qemu62` 目录和压缩包带到开发容器。构建需要 `gcc`、`objcopy`、
+`x86_64-linux-musl-gcc`、`debugfs` 和项目工具链。BusyBox 镜像使用 tgosimages 下载缓存。
+
+### 3.2 启动与判定
+
+从仓库根目录执行下方命令，按实际情况替换三个路径。[启动脚本](kvm/run.sh)
+校验 FreeRTOS 源码 SHA-256，编译原版 `tasks.c`、`queue.c`、`list.c` 和
+[IA-32 移植](kvm/port/kernel.c)，生成 64 KiB 固件。默认执行 100 万次队列传递。
+
+```bash
+bash apps/starry/nested-qemu/run.sh --kvm /tmp/qemu62 /tmp/freertos.tar.gz \
+    "$TGOS_IMAGE_DOWNLOAD_DIR/rootfs-x86_64-busybox.img.tar.xz"
+```
+
+脚本在临时磁盘中注入并回读核对文件，使用 `cargo xtask starry test qemu` 的外部配置入口
+指定[启用 KVM 的构建配置](kvm/build-x86_64-unknown-none.toml)和[运行参数](kvm/run.toml)。
+这样能保持普通 RISC-V 应用的构建不变，也无需将固件或 QEMU 放进常规系统用例。
+
+1. [简易 VMM](kvm/boot.c) 读取 `FQK` 和退出值 42，再检查保护模式下的段状态，
+   成功时输出 `FREERTOS_VMM_PASSED`。F 表示创建好任务和队列，Q 表示队列序号通过，
+   K 表示整数运算校验通过。
+2. [QEMU 检查](kvm/check.c) 分别使用 `-enable-kvm` 和 `-accel tcg` 启动同一份固件。
+   [启动和校验函数](kvm/qemu.c) 要求标准输出恰好是 `FQK`，进程退出值为 85。
+   KVM 使用用户态中断控制器，初始化失败直接报错，禁止回退。
+
+全部通过才输出 `QEMU_NESTED_KVM_PASSED`。需要测量耗时时使用
+[独立基准](../../../benchmarks/starry/qemu/nested-qemu/README.md)。
+硬件接口的正确性由[直接测试](../../../test-suit/starryos/qemu/x86_64/kvm/README.md)单独判断。

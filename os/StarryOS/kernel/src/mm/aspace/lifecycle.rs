@@ -28,6 +28,13 @@ use super::{
 };
 use crate::sync::{Mutex, RawSpinLock};
 
+#[cfg(all(target_arch = "x86_64", feature = "kvm"))]
+mod secondary;
+#[cfg(all(target_arch = "x86_64", feature = "kvm"))]
+pub use secondary::MappingAccess;
+#[cfg(all(target_arch = "x86_64", feature = "kvm"))]
+pub(crate) use secondary::{SecondaryExecution, SecondaryInterval};
+
 #[cfg(all(test, axtest, target_arch = "aarch64"))]
 mod lazy_reclaim_axtest;
 
@@ -336,7 +343,10 @@ impl MmState {
 }
 
 struct MmInner {
+    #[cfg(not(all(target_arch = "x86_64", feature = "kvm")))]
     aspace: Arc<Mutex<AddrSpace>>,
+    #[cfg(all(target_arch = "x86_64", feature = "kvm"))]
+    aspace: MappingAccess,
     id: AddressSpaceId,
     root: AtomicUsize,
     epoch: Arc<AtomicU64>,
@@ -787,7 +797,10 @@ impl MmHandle {
         };
         let handle = Self {
             inner: Arc::new(MmInner {
+                #[cfg(not(all(target_arch = "x86_64", feature = "kvm")))]
                 aspace,
+                #[cfg(all(target_arch = "x86_64", feature = "kvm"))]
+                aspace: MappingAccess::new(aspace),
                 id,
                 root: AtomicUsize::new(root),
                 epoch: epoch_source,
@@ -994,6 +1007,15 @@ impl Drop for MmHandle {
 pub struct MmPin(Arc<MmInner>);
 
 impl MmPin {
+    pub(crate) fn mapping_lock_held(&self) -> bool {
+        #[cfg(all(target_arch = "x86_64", feature = "kvm"))]
+        { self.0.aspace.owned_by_current() }
+        #[cfg(not(all(target_arch = "x86_64", feature = "kvm")))]
+        // SAFETY: the pin keeps the lock live. Only read the ownership
+        // predicate so a user-copy fault never reacquires its own lock.
+        { unsafe { self.0.aspace.raw() }.is_owned_by_current() }
+    }
+
     pub fn id(&self) -> AddressSpaceId {
         self.0.id
     }
@@ -1248,7 +1270,10 @@ impl MmPin {
 }
 
 impl Deref for MmPin {
+    #[cfg(not(all(target_arch = "x86_64", feature = "kvm")))]
     type Target = Mutex<AddrSpace>;
+    #[cfg(all(target_arch = "x86_64", feature = "kvm"))]
+    type Target = MappingAccess;
 
     fn deref(&self) -> &Self::Target {
         &self.0.aspace
