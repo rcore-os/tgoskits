@@ -240,7 +240,7 @@ build_kernel() {
 }
 
 publish_artifact() {
-    built_artifact="$SOURCE_DIR/target/x86_64-unknown-linux-musl/release/starryos"
+    built_artifact="$SOURCE_DIR/target/x86_64-unknown-none/release/starryos"
     [ -s "$built_artifact" ] || fail "x86_64 kernel artifact is missing: $built_artifact"
 
     cp "$built_artifact" "$ARTIFACT"
