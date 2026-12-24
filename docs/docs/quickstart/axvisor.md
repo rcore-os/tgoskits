@@ -6,7 +6,7 @@ title: "Axvisor 快速上手"
 
 # Axvisor 快速上手
 
-命令写法说明：本文中的 `cargo axvisor ...` 是仓库根目录下的 `Makefile` 提供的快捷别名，等效于 `cargo xtask axvisor ...`。简介页使用完整写法、本文使用短写法，两者调用同一个 tg-xtask 程序。
+命令写法说明：在仓库根目录执行时，本文中的 `cargo axvisor ...` 是 `.cargo/config.toml` 的 `[alias]` 提供的快捷写法，等效于 `cargo xtask axvisor ...`；两者调用同一个 `tg-xtask` 程序。本文保留下面的短写法。
 
 Axvisor 通过板卡配置确定目标架构和平台特性。Build TOML 的 `vm_configs` 只把客户机资源打包到 `/guest/builtin` 并建立启动索引；宿主启动参数 `axvisor.vm_start=<id>[,<id>...]` 决定开机创建哪些客户机，缺少该参数时保持零个 VM。`cargo axvisor config ls` 列出配置名称，`cargo axvisor defconfig BOARD_NAME` 写入默认构建配置，后续 `cargo axvisor qemu` 沿用该配置。
 
@@ -28,25 +28,26 @@ flowchart LR
 
 ### 1.1 AArch64
 
-`qemu-aarch64` 使用 `aarch64-unknown-none-softfloat target`，默认启用 `ax-driver/nvme`。
+`qemu-aarch64` 使用 `aarch64-unknown-none-softfloat` target，默认启用 `ax-driver/nvme`。
 
 ```bash
 cargo axvisor config ls
 cargo axvisor defconfig qemu-aarch64
 cargo axvisor qemu
 ```
+
 启动成功后，QEMU 控制台会在内核日志和 AxVisor banner 之后显示管理台欢迎信息：
 
-```bash
-Welcome to AxVisor!
+```text
+Welcome to AxVisor Shell!
 Type 'help' to see available commands
 ...
 axvisor:/$
 ```
 
-这时输入 `echo AXVISOR_HOST_READY `应看到同名输出，输入 `vm list` 应看到 `No virtual machines found.`。默认 `qemu-aarch64 的 vm_configs` 为空，QEMU 配置也没有 `axvisor.vm_start`。
+这时输入`echo AXVISOR_HOST_READY`应看到同名输出，输入 `vm list` 应看到 `No virtual machines found.`。默认`qemu-aarch64` 的 `vm_configs`为空，QEMU 配置也没有 `axvisor.vm_start`。
 
-看到 `axvisor:/$ `只说明 AxVisor 宿主启动成功，还不能说明客户机启动成功。按` Ctrl+A`，松开后再按 `x` 可以退出 QEMU。
+看到`axvisor:/$`只说明 AxVisor 宿主启动成功，还不能说明客户机启动成功。按 `Ctrl+A`，松开后再按 `x` 可以退出 QEMU。
 
 ### 1.2 RISC-V 64
 
@@ -60,7 +61,7 @@ cargo axvisor qemu
 
 ### 1.3 x86_64
 
-`qemu-x86_64` 使用 `x86_64-unknown-none` target，默认启用 `web-ui、ax-driver/nvme` 和 `ax-driver/intel-net`。
+`qemu-x86_64` 使用 `x86_64-unknown-none` target，默认启用 `web-ui`、`ax-driver/nvme` 和 `ax-driver/intel-net`。
 
 ```bash
 cargo axvisor config ls
@@ -82,7 +83,7 @@ cargo axvisor qemu
 
 ## 2. 客户机启动实验
 
-阶段一没有配置客户机，所以不会自动创建 VM。下面运行仓库已经维护的 AArch64 客户机用例：它的 `guest-builds.toml` 会先构建 ArceOS 客户机，用例的构建配置包含 `vm_configs`，QEMU 配置的 `-append `包含 `axvisor.vm_start=1`，运行时还会自动进入` vm console 1` 并检查完成标志。
+阶段一没有配置客户机，所以不会自动创建 VM。下面运行仓库已经维护的 AArch64 客户机用例：它的 `guest-builds.toml` 会先构建 ArceOS 客户机，用例的构建配置包含 `vm_configs`，QEMU 配置的`-append`包含 `axvisor.vm_start=1`，运行时还会自动进入`vm console 1`并检查完成标志。
 
 ```bash
 cargo xtask axvisor test qemu \
@@ -92,7 +93,7 @@ cargo xtask axvisor test qemu \
 
 首次运行需要准备或下载依赖与镜像，耗时可能较长。成功时关键输出包含：
 
-```bash
+```text
 prepare source guest: arceos-virtio-blk-test
 ...
 ARCEOS_VIRTIO_BLK_PASS
@@ -118,10 +119,10 @@ cargo xtask axvisor test uboot --board roc-rk3568-pc --guest linux
 
 以 OrangePi 5 Plus 的 Linux 客户机为例。运行前需要板卡供电、UART0 串口连接、连接板卡与宿主机的网线、能够进入的 U-Boot，以及板卡可访问的 TFTP 服务。项目示例中的串口为 `/dev/ttyUSB0`、波特率为 `1500000`；设备路径只是示例，要按自己的电脑确认。
 
-遇到Windows 用户能直接在 PuTTY 看见 U-Boot，但 WSL 看不到 /dev/ttyUSB0问题时，解决USB 串口通过 USBIPD 交给 WSL
+如果 Windows 用户能在 PuTTY 中看到 U-Boot，但 WSL 中找不到 `/dev/ttyUSB0`，需要通过 USBIPD 把 USB 串口交给 WSL。先在管理员 PowerShell 中查看并绑定设备，再附加到 WSL：
 
-```powerShell
- #管理员 PowerShell：查看设备并绑定，BUSID 必须是 usbipd list 显示的实际值
+```powershell
+# 管理员 PowerShell：查看设备并绑定，BUSID 必须是 usbipd list 显示的实际值
 usbipd list
 usbipd bind --busid <BUSID>
 
@@ -129,18 +130,20 @@ usbipd bind --busid <BUSID>
 usbipd attach --wsl --busid <BUSID>
 ```
 
+完成附加后，在 WSL 中确认串口设备、检查访问权限并打开串口：
+
 ```bash
-#WSL
+# WSL
 ls -l /dev/ttyUSB*
 sudo usermod -aG dialout "$USER"
 picocom -b 1500000 /dev/ttyUSB0
 ```
 
-修改组后要重新进入 WSL 会话。看到 U-Boot 输出和 => 后，按 Ctrl+A、松开后按 Ctrl+X 退出 picocom；运行 test uboot 前必须关闭串口终端，否则会争用同一个串口。
+加入 `dialout` 组后要重新进入 WSL 会话才会生效。看到 U-Boot 输出和 `=>` 后，按 `Ctrl+A`，松开后按 `Ctrl+X` 退出 `picocom`；运行 `test uboot` 前必须关闭串口终端，否则会争用同一个串口。
 
-`test uboot` 用 `--uboot-config` 读取串口和网络配置。不传时使用仓库根目录` .uboot.toml`；文件不存在时自动生成，默认只有` /dev/ttyUSB0`、波特率 `115200 `和串口传输。OrangePi 示例需要自己的波特率和网络设置，可在 tmp/ 下创建配置：
+`test uboot` 用 `--uboot-config` 读取串口和网络配置。不传时使用仓库根目录的 `.uboot.toml`；文件不存在时自动生成，默认	只有 `/dev/ttyUSB0`、波特率 `115200`和串口传输。OrangePi 示例需要自己的波特率和网络设置，可在 `tmp/orangepi-5-plus-uboot.toml` 创建配置：
 
-```bash
+```toml
 serial = "/dev/ttyUSB0"
 baud_rate = "1500000"
 
@@ -150,7 +153,7 @@ interface = "<运行 xtask 的宿主机上能访问板卡的网卡名>"
 
 完整启动前，可以先验证板卡能否下载文件。把一个非空的小文件 `tftp-smoke.txt` 放到 TFTP 服务实际读取的根目录，在 U-Boot 的 `=>` 中执行：
 
-```bash
+```text
 printenv ipaddr
 setenv serverip <板卡可达的宿主机地址>
 tftpboot ${loadaddr} tftp-smoke.txt
@@ -160,30 +163,32 @@ tftpboot ${loadaddr} tftp-smoke.txt
 
 排错说明：
 1. U-Boot 地址和 Linux 地址不要混用。 DHCP 在不同启动阶段可能给出不同 IP。测 TFTP 用 U-Boot 当前的 `ipaddr`；SSH 登录 Linux 客户机用它自己启动后显示的地址，不能直接把 Windows、WSL 或 U-Boot 的地址套过去。
-2. WSL 的 TFTP 服务可能收不到板卡的请求。 如果板卡的 `serverip` 指向 Windows 的 WLAN 地址，而 TFTP 服务只在 WSL 内启动，Windows 不会自动把局域网进入的 UDP 流量转到 WSL。可以把 TFTP 服务运行在 Windows 主机，或者配置正确的转发。`tftpboot` 超时不应直接归因于 StarryOS 或客户机内核
+2. WSL 的 TFTP 服务可能收不到板卡的请求。如果板卡的 `serverip` 指向 Windows 的 WLAN 地址，而 TFTP 服务只在 WSL 内启动，Windows 不会自动把局域网进入的 UDP 流量转到 WSL。可以把 TFTP 服务运行在 Windows 主机，或者配置正确的转发。`tftpboot` 超时不应直接归因于 AxVisor 或 Linux 客户机内核。
 
 ### 3.2 运行与分阶段判定
 
-运行：
+确认前面的准备步骤后，在仓库根目录运行：
+
 ```bash
 export AXVISOR_GUEST_ASSETS="<已准备好的资产根>"
 cargo xtask axvisor test uboot \
   --board orangepi-5-plus \
   --guest linux \
   --uboot-config tmp/orangepi-5-plus-uboot.toml
-  ```
+```
 
-  --uboot-config 指向刚才创建的本地串口和网络配置；用例本身使用
+`--uboot-config` 指向刚才创建的本地串口和网络配置；用例本身使用 `test-suit/axvisor/board/orangepi-5-plus/linux/board-orangepi-5-plus-linux.toml`，由其中的 `cmdline`、`shell_check_steps` 等字段驱动启动与检查。
 
-  判断依据：
-  | 观察到的结果 | 说明了哪个阶段 |
+判断依据如下：
+
+| 观察到的结果 | 说明了哪个阶段 |
 | --- | --- |
 | 宿主编译成功，客户机内核和 initramfs 已准备 | 构建和打包成功 |
 | TFTP 传输完成，或串口 `loady` 完成 | 镜像已传输到板卡，还不能证明 AxVisor 已运行 |
-| 出现 AxVisor 的 banner、`Welcome to AxVisor Shell!` 和 `axvisor:/$/` | AxVisor 宿主启动成功 |
+| 出现 AxVisor 的 banner、`Welcome to AxVisor Shell!` 和 `axvisor:/$` | AxVisor 宿主启动成功 |
 | 出现 `orangepi@orangepi5plus:~`，执行 `pwd && echo 'test pass'` 后输出独立一行 `test pass` | U-Boot、AxVisor 和 Linux 客户机完整链路成功 |
 
-中间的 warning 不能单项判定成功，但 fail_regex、检查超时或最终 test pass 没出现仍然算失败，最终以用例检查结果和命令退出码为准。
+中间的 warning 不能单项判定成功。若匹配 `fail_regex`、检查超时或最终 `test pass` 没有出现，仍然算失败；最终以用例检查结果和命令退出码为准。
 
 ## 4. Board 测试
 
