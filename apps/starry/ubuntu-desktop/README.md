@@ -23,8 +23,7 @@ apps/starry/ubuntu-desktop/prepare.sh install
 脚本从 [Ubuntu 24.04 发布目录](https://releases.ubuntu.com/24.04/) 下载 `ubuntu-24.04.5.1-desktop-amd64.iso`（约 5.8 GiB）。本地已有 ISO 时跳过下载，两种情况都按固定的 SHA-256 校验。校验失败会停止并保留已有文件。只准备 ISO 可用 `prepare.sh iso`。已有同版 ISO 可直接指定：
 
 ```bash
-UBUNTU_DESKTOP_ISO=/path/to/ubuntu-24.04.5.1-desktop-amd64.iso \\
-  apps/starry/ubuntu-desktop/prepare.sh install
+UBUNTU_DESKTOP_ISO=/path/to/ubuntu-24.04.5.1-desktop-amd64.iso apps/starry/ubuntu-desktop/prepare.sh install
 ```
 
 两条安装命令任选一条。安装器在无网络的 KVM 虚拟机里自动安装精简桌面，只能看到新建的 40 GiB 稀疏系统盘和两张只读光盘。安装完成后自动关机，脚本打印系统盘路径。默认目录是 `${XDG_CACHE_HOME:-$HOME/.cache}/tgoskits/ubuntu-desktop`。可先 `export UBUNTU_DESKTOP_DIR=/absolute/path` 指定其他目录，后续命令沿用该设置。已有 `vm` 目录时拒绝重装，另建测试盘请换目录。需要长期保留的盘请放在缓存目录以外。
