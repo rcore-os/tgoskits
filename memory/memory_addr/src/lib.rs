@@ -24,12 +24,15 @@ pub use self::{
 };
 
 /// The size of a 4K page (4096 bytes).
+#[cfg_attr(feature = "verus", verus_verify)]
 pub const PAGE_SIZE_4K: usize = 0x1000;
 
 /// The size of a 2M page (2097152 bytes).
+#[cfg_attr(feature = "verus", verus_verify)]
 pub const PAGE_SIZE_2M: usize = 0x20_0000;
 
 /// The size of a 1G page (1073741824 bytes).
+#[cfg_attr(feature = "verus", verus_verify)]
 pub const PAGE_SIZE_1G: usize = 0x4000_0000;
 
 /// A [`PageIter`] for 4K pages.

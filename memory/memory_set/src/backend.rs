@@ -1,4 +1,6 @@
 use ax_memory_addr::MemoryAddr;
+#[cfg(feature = "verus")]
+use vstd::prelude::*;
 
 /// Underlying operations to do when manipulating mappings within the specific
 /// [`MemoryArea`](crate::MemoryArea).
@@ -7,6 +9,7 @@ use ax_memory_addr::MemoryAddr;
 /// mappings, the target physical address is known when it is added to the page
 /// table. For lazy mappings, an empty mapping needs to be added to the page
 /// table to trigger a page fault.
+#[cfg_attr(feature = "verus", verus_verify)]
 pub trait MappingBackend: Clone {
     /// The address type used in the memory area.
     type Addr: MemoryAddr;

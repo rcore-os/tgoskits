@@ -10,7 +10,7 @@ use vstd::prelude::*;
 use self::index_verification as iv;
 
 #[cfg(verus_only)]
-mod index_verification;
+pub(crate) mod index_verification;
 mod search;
 mod tree;
 #[cfg(feature = "verus")]
@@ -25,6 +25,17 @@ pub(super) struct GapIndex {
     pub(crate) root: Link,
     // The unbounded free suffix needs no allocation, including for new sets.
     pub(crate) tail_start: usize,
+}
+
+#[cfg(verus_only)]
+verus! {
+pub(crate) open spec fn gap_index_ok(index: &GapIndex) -> bool {
+    iv::index_ok(&index.root, index.tail_start)
+}
+
+pub(crate) open spec fn gap_index_free(index: &GapIndex, x: int) -> bool {
+    iv::index_free(&index.root, index.tail_start, x)
+}
 }
 
 #[cfg_attr(feature = "verus", verus_verify)]
