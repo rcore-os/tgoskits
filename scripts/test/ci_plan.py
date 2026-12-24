@@ -56,14 +56,19 @@ RUNNER_PROFILES_MANIFEST = CHECKS_ROOT.parent / "runner-profiles.toml"
 # Performance measurements live in one scope-clear `benchmarks.toml` manifest.
 # Loading a manifest with this file name is the single authority that makes
 # every check inside it a nightly benchmark that produces a performance report.
-# AxVisor and Starry benchmarks share the file, but only `build_benchmarks_plan`
-# owns their execution; each check's `group` selects the result matrix and
-# report artifact prefix.
+# ArceOS, AxVisor and Starry benchmarks share the file, but only
+# `build_benchmarks_plan` owns their execution; each check's `group` selects
+# the result matrix and report artifact prefix.
 BENCHMARK_MANIFEST = CHECKS_ROOT / "benchmarks.toml"
 BENCHMARK_PREPARE_MANIFEST = CHECKS_ROOT / "benchmark-prepare.toml"
+ARCEOS_BENCHMARK_GROUP = "ArceOS"
 AXVISOR_BENCHMARK_GROUP = "AxVisor"
 STARRY_APPS_BENCHMARK_GROUP = "Starry Apps"
-BENCHMARK_GROUPS = {AXVISOR_BENCHMARK_GROUP, STARRY_APPS_BENCHMARK_GROUP}
+BENCHMARK_GROUPS = {
+    ARCEOS_BENCHMARK_GROUP,
+    AXVISOR_BENCHMARK_GROUP,
+    STARRY_APPS_BENCHMARK_GROUP,
+}
 # AxVisor scenarios that only run on the nightly schedule but produce no
 # performance report. Keeping them in their own manifest stops the default main
 # CI matrix from treating every `axvisor.toml` check as nightly coverage.
@@ -402,6 +407,9 @@ def build_benchmarks_plan(context: PlanContext) -> dict[str, Any]:
             "Benchmarks contain unsupported groups: " + ", ".join(unknown_groups)
         )
 
+    arceos_rows = [
+        row for row in rows if row["group"] == ARCEOS_BENCHMARK_GROUP
+    ]
     axvisor_rows = [
         row for row in rows if row["group"] == AXVISOR_BENCHMARK_GROUP
     ]
@@ -414,9 +422,14 @@ def build_benchmarks_plan(context: PlanContext) -> dict[str, Any]:
     starry_board_rows = [
         row for row in starry_rows if "board" in row["runs_on"]
     ]
-    if not axvisor_rows or not starry_qemu_rows or not starry_board_rows:
+    if (
+        not arceos_rows
+        or not axvisor_rows
+        or not starry_qemu_rows
+        or not starry_board_rows
+    ):
         raise PlanError(
-            "Benchmarks must resolve to non-empty AxVisor, Starry QEMU "
+            "Benchmarks must resolve to non-empty ArceOS, AxVisor, Starry QEMU "
             "and Starry board matrices"
         )
 
@@ -436,6 +449,7 @@ def build_benchmarks_plan(context: PlanContext) -> dict[str, Any]:
         raise PlanError("benchmark check consumes an unknown preparation artifact")
     return {
         "prepare_matrix": {"include": [prepare]},
+        "arceos_performance_matrix": {"include": arceos_rows},
         "axvisor_performance_matrix": {"include": axvisor_rows},
         "starry_performance_matrix": {"include": starry_qemu_rows},
         "starry_board_performance_matrix": {"include": starry_board_rows},

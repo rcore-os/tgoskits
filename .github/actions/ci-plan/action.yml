@@ -80,6 +80,9 @@ outputs:
   prepare_matrix:
     description: Benchmark preparation matrix JSON.
     value: ${{ steps.plan.outputs.prepare_matrix }}
+  arceos_performance_matrix:
+    description: ArceOS performance matrix JSON.
+    value: ${{ steps.plan.outputs.arceos_performance_matrix }}
   axvisor_performance_matrix:
     description: AxVisor performance matrix JSON.
     value: ${{ steps.plan.outputs.axvisor_performance_matrix }}

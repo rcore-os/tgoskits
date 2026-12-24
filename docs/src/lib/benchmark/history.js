@@ -30,7 +30,7 @@ import {
   seriesLabel,
 } from './catalog.js';
 
-export const SOURCE_TITLES = {axvisor: 'AxVisor', starry: 'StarryOS'};
+export const SOURCE_TITLES = {axvisor: 'AxVisor', starry: 'StarryOS', arceos: 'ArceOS'};
 
 const isFiniteNumber = (value) => typeof value === 'number' && Number.isFinite(value);
 
@@ -69,14 +69,33 @@ function isEntry(entry) {
   );
 }
 
+const RR_LOAD_NS = 'component-bench/ax_sched_rr_dynamic_load_to_ready_median_ns';
+const RR_LOAD_US = 'component-bench/ax_sched_rr_dynamic_load_to_ready_median_us';
+const COMPONENT_DYNAMIC_US =
+  /^component-bench\/ax_(sched_rr|timer_list|memory_set|io|cpumask)_dynamic_(load|init|load_to_ready)_median_us$/;
+
 function readMetrics(entry) {
   const values = new Map();
   const units = new Map();
   const names = [];
   for (const metric of entry.metrics) {
     if (metric === null || typeof metric !== 'object') continue;
-    const {name, unit, value} = metric;
+    let {name, unit, value} = metric;
     if (typeof name !== 'string' || name === '' || !isFiniteNumber(value)) continue;
+    // Merge only the old RR load metric, before grouping by name across builds.
+    // A native μs record takes precedence over its legacy alias in the same build.
+    if (name === RR_LOAD_NS) {
+      if (unit !== 'ns' || !Number.isSafeInteger(value) || value <= 0 || values.has(RR_LOAD_US)) continue;
+      name = RR_LOAD_US;
+      unit = 'μs';
+      value /= 1000;
+    } else if (COMPONENT_DYNAMIC_US.test(name)) {
+      // Zero initialization time is valid at the clock's resolution.
+      if (unit !== 'μs' || value < 0 || (value === 0 && !name.endsWith('_init_median_us'))) continue;
+    } else if (name === 'component-bench/component_load_to_ready_median_ns') {
+      // Simulated loads did not execute a component.
+      continue;
+    }
     // A disabled case is not measured any more, so its metrics never enter the
     // normalized data: no series, no group, no case, no CSV row.
     if (caseDefinition(name.split('/')[0])?.disabled === true) continue;
