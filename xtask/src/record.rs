@@ -10,6 +10,7 @@ use std::{
 };
 
 use anyhow::Result;
+use rustix::pty::{OpenptFlags, ioctl_tiocgptpeer, openpt, unlockpt};
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use uuid::Uuid;
@@ -68,6 +69,25 @@ async fn forward(
     }
 }
 
+fn interactive_output(args: &[String]) -> Option<std::io::Result<(Stdio, fs::File)>> {
+    if !args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "board" | "uboot"))
+        || !std::io::stdin().is_terminal()
+        || !std::io::stdout().is_terminal()
+    {
+        return None;
+    }
+    Some(open_pty_stdout())
+}
+
+fn open_pty_stdout() -> std::io::Result<(Stdio, fs::File)> {
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::CLOEXEC | OpenptFlags::NOCTTY)?;
+    unlockpt(&master)?;
+    let slave = ioctl_tiocgptpeer(&master, OpenptFlags::RDWR | OpenptFlags::CLOEXEC)?;
+    Ok((Stdio::from(slave), fs::File::from(master)))
+}
+
 /// Return an error only before launching a child, so recording failures never repeat a command.
 pub async fn execute(root: &Path, args: &[String]) -> Result<i32> {
     let id = env::var("TG_RUN_ID")
@@ -82,11 +102,25 @@ pub async fn execute(root: &Path, args: &[String]) -> Result<i32> {
         .create(dir.parent().unwrap())?;
     fs::create_dir(&dir)?;
     let log = Arc::new(Mutex::new(fs::File::create(dir.join("output.log"))?));
+    let gui = env::var("TG_RUN_SOURCE").as_deref() == Ok("gui");
+    let managed = gui || env::var_os("TG_STUDIO_MANAGED").is_some();
+    let (stdout_stdio, pty_reader) = if managed {
+        (Stdio::piped(), None)
+    } else {
+        match interactive_output(args) {
+            None => (Stdio::piped(), None),
+            Some(Ok((stdout, reader))) => (stdout, Some(reader)),
+            Some(Err(error)) => {
+                eprintln!("无法创建交互串口 PTY，串口键盘输入将不可用: {error}");
+                (Stdio::piped(), None)
+            }
+        }
+    };
     let mut command = tokio::process::Command::new(env::current_exe()?);
     command
         .args(env::args_os().skip(1))
         .env("TG_EXECUTION_DIR", &dir)
-        .stdout(Stdio::piped())
+        .stdout(stdout_stdio)
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     if args.iter().any(|s| s == "qemu")
@@ -95,8 +129,6 @@ pub async fn execute(root: &Path, args: &[String]) -> Result<i32> {
     {
         command.env("OSTOOL_SERVICE_DIR", dir.join("service"));
     }
-    let gui = env::var("TG_RUN_SOURCE").as_deref() == Ok("gui");
-    let managed = gui || env::var_os("TG_STUDIO_MANAGED").is_some();
     command.env_remove("AXBUILD_QEMU_KEYBOARD");
     if !managed && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
         command.env("AXBUILD_QEMU_KEYBOARD", "1");
@@ -150,11 +182,22 @@ pub async fn execute(root: &Path, args: &[String]) -> Result<i32> {
             return Ok(1);
         }
     };
-    let stdout = tokio::spawn(forward(
-        child.stdout.take().expect("piped stdout"),
-        tokio::io::stdout(),
-        log.clone(),
-    ));
+    // Drop the command's parent-side PTY slave so the master reader observes
+    // EOF when the child exits instead of keeping the interactive session open.
+    drop(command);
+    let stdout = if let Some(reader) = pty_reader {
+        tokio::spawn(forward(
+            tokio::fs::File::from_std(reader),
+            tokio::io::stdout(),
+            log.clone(),
+        ))
+    } else {
+        tokio::spawn(forward(
+            child.stdout.take().expect("piped stdout"),
+            tokio::io::stdout(),
+            log.clone(),
+        ))
+    };
     let stderr = tokio::spawn(forward(
         child.stderr.take().expect("piped stderr"),
         tokio::io::stderr(),

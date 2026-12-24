@@ -16,4 +16,4 @@ tokio = { workspace = true, features = ["full"] }
 ostool-service = { workspace = true, features = ["client", "server"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["process", "pty"] }
