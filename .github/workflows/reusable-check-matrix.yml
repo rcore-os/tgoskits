@@ -133,6 +133,18 @@ jobs:
         with:
           node-version: ${{ matrix.node_version }}
 
+      - name: Bootstrap riscv32 QEMU
+        if: matrix.require_qemu_riscv32 && matrix.container_image != ''
+        run: |
+          set -euo pipefail
+          if command -v qemu-system-riscv32 >/dev/null 2>&1; then
+            echo "qemu-system-riscv32 is already available; skipping bootstrap" >&2
+            exit 0
+          fi
+          apt-get update
+          apt-get install -y --no-install-recommends qemu-system-misc
+          command -v qemu-system-riscv32
+
       - name: Run command
         env:
           MATRIX_APK_REGION: ${{ matrix.apk_region }}

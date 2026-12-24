@@ -293,6 +293,30 @@ class CiImpactTests(unittest.TestCase):
             self.assertEqual(unrelated.input_selections, ())
             self.assertNotIn("axvisor:aarch64", unrelated.targets)
 
+    def test_riscv32_suite_path_routes_to_arceos_riscv32(self) -> None:
+        self.assertEqual(ci_impact.ARCH_TARGETS["riscv32"], "riscv32imac-unknown-none-elf")
+        self.assertEqual(
+            ci_impact._arch_hints(Path("test-suit/arceos/rust/qemu-riscv32.toml")),
+            {"riscv32"},
+        )
+        self.assertEqual(
+            ci_impact._arch_hints(
+                Path("test-suit/arceos/rust/build-riscv32imac-unknown-none-elf.toml")
+            ),
+            {"riscv32"},
+        )
+        impact = ci_impact.analyze_changed_paths(
+            self.workspace_root,
+            [Path("test-suit/arceos/rust/qemu-riscv32.toml")],
+            self.metadata_by_arch,
+        )
+        self.assertFalse(impact.full)
+        self.assertTrue(impact.exclusive)
+        self.assertEqual(
+            impact.test_suite_paths,
+            ("test-suit/arceos/rust/qemu-riscv32.toml",),
+        )
+
     def test_os_specific_config_without_arch_hint_selects_all_os_arches(self) -> None:
         impact = ci_impact.analyze_changed_paths(
             self.workspace_root,

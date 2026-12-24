@@ -56,6 +56,70 @@ class ContainerPublishTests(unittest.TestCase):
             with self.subTest(filters=filters):
                 self.assert_targets(expected, **filters)
 
+    def test_container_provides_and_bootstraps_riscv32_qemu(self) -> None:
+        dockerfile = (WORKSPACE_ROOT / "container/Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("riscv32-softmmu", dockerfile)
+        check_env = (WORKSPACE_ROOT / "container/check-env.sh").read_text(encoding="utf-8")
+        self.assertIn("command -v qemu-system-riscv32", check_env)
+
+        workflow = (
+            WORKSPACE_ROOT / ".github/workflows/reusable-check-matrix.yml"
+        ).read_text(encoding="utf-8")
+        step = named_step_block(workflow, "Bootstrap riscv32 QEMU")
+        self.assertIn("matrix.require_qemu_riscv32", step)
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+
+        with tempfile.TemporaryDirectory() as temporary:
+            binaries = Path(temporary) / "bin"
+            binaries.mkdir()
+            for tool in ("qemu-system-riscv32",):
+                path = binaries / tool
+                path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                path.chmod(0o755)
+            calls = Path(temporary) / "apt-calls"
+            apt = binaries / "apt-get"
+            apt.write_text(
+                f'#!/bin/sh\necho "$*" >> "{calls}"\nexit 91\n',
+                encoding="utf-8",
+            )
+            apt.chmod(0o755)
+            result = subprocess.run(
+                ["/bin/bash", "-euo", "pipefail", "-c", script],
+                env={**os.environ, "PATH": str(binaries)},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(calls.exists())
+
+        with tempfile.TemporaryDirectory() as temporary:
+            binaries = Path(temporary) / "bin"
+            binaries.mkdir()
+            calls = Path(temporary) / "apt-calls"
+            apt = binaries / "apt-get"
+            apt.write_text(
+                "#!/bin/sh\n"
+                f'echo "$*" >> "{calls}"\n'
+                'if [ "${1:-}" = "install" ]; then\n'
+                f'  printf "#!/bin/sh\\nexit 0\\n" > "{binaries / "qemu-system-riscv32"}"\n'
+                f'  chmod +x "{binaries / "qemu-system-riscv32"}"\n'
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            apt.chmod(0o755)
+            result = subprocess.run(
+                ["/bin/bash", "-euo", "pipefail", "-c", script],
+                env={**os.environ, "PATH": str(binaries)},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                calls.read_text(encoding="utf-8").splitlines(),
+                ["update", "install -y --no-install-recommends qemu-system-misc"],
+            )
+
     def test_manual_selection_preserves_explicit_targets_and_branch_gate(self) -> None:
         for target, expected in (
             ("base", {"base"}),

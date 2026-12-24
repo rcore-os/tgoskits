@@ -17,6 +17,18 @@ kind = "arceos-qemu"
 arch = "x86_64"
 
 [[check]]
+id = "test-arceos-riscv32-qemu"
+impact_targets = ["arceos:riscv32"]
+name = "QEMU riscv32 · Suites"
+runner = "ubuntu-base"
+require_qemu_riscv32 = true
+command = "cargo xtask arceos test qemu --arch riscv32 --test-group rust"
+
+[[check.suite]]
+kind = "arceos-qemu"
+arch = "riscv32"
+
+[[check]]
 id = "test-arceos-riscv64-qemu"
 impact_targets = ["arceos:riscv64"]
 name = "QEMU riscv64 · Suites + CPU contracts + task IPI"
