@@ -16,10 +16,15 @@ use vstd::prelude::*;
 /// proof-time sequence of calls made to this backend, but treat backend
 /// internals as trusted obligations:
 ///
-/// - `map`, `unmap`, and `protect` may return `false` after partial writes;
-///   the backend must implement the compensating inverse operations used by
-///   `MemorySet` (`map` and `protect` failure recovery, `unmap` rollback, and
-///   `clear` cleanup) and report whether cleanup succeeded.
+/// - `map`, `unmap`, and `protect` may return `false` after partial writes.
+///   The backend must provide the inverse operations used on compensation
+///   paths: `unmap` after a failed `map`/`extend_area`/rollback install,
+///   `protect` with the previous flags during reverse-order protection
+///   rollback, and `map` when restoring clipped old areas after an
+///   overlapping `map` failure. `clear` and `unmap` failures are not
+///   compensated by `MemorySet`: they retain the authoritative metadata and
+///   report `BadState`/`NeedsRepair`, so the caller may need external
+///   quarantine or repair.
 /// - `split`, `shrink_left`, `shrink_right`, and `Clone` must preserve
 ///   ownership and the address correspondence of retained subranges. Verus
 ///   proves the surrounding metadata ranges and flags, not backend-internal

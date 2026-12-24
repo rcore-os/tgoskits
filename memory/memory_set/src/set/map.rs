@@ -122,6 +122,22 @@ pub open spec fn restore_event_order_ok<B: MappingBackend>(
                 < addr_to_usize(events[j].1)
 }
 
+pub open spec fn restore_outcome_trace_ok<B: MappingBackend>(
+    old_areas: Map<B::Addr, MemoryArea<B>>,
+    restored: bool,
+    events: Seq<(int, B::Addr, int, int, bool)>,
+    start_v: int,
+    end_v: int,
+) -> bool {
+    &&& restore_event_ranges_ok::<B>(old_areas, events, start_v, end_v)
+    &&& restore_event_order_ok::<B>(events)
+    &&& (restored ==> (
+        restore_event_sequence_ok::<B>(events)
+        && restore_events_covered::<B>(old_areas, events, start_v, end_v)
+    ))
+    &&& (!restored ==> exists|i: int| 0 <= i < events.len() && !events[i].4)
+}
+
 pub open spec fn restore_events_before_remaining<B: MappingBackend>(
     events: Seq<(int, B::Addr, int, int, bool)>,
     remaining: Seq<(&B::Addr, &MemoryArea<B>)>,
@@ -208,6 +224,11 @@ ensures
 /// that physical pages are contiguous or that a page-table clone is
 /// available.  A `false` result means the materialized state is indeterminate
 /// and callers must quarantine/repair the range.
+///
+/// The loop-level `restore_events` sequence is a proof-internal obligation:
+/// its range, ordering and coverage facts are checked in this function and
+/// bound through the package verification metadata. The executable signature
+/// returns only the boolean outcome and does not expose the trace.
 #[cfg_attr(
     feature = "verus",
     verus_spec(
@@ -1086,6 +1107,17 @@ fn restore_overlapped_mappings<B: MappingBackend>(
                 end_v,
             ));
         }
+        if !restored {
+            assert(exists|i: int|
+                0 <= i < restore_events.len() && !restore_events[i].4);
+        }
+        assert(restore_outcome_trace_ok::<B>(
+            old@,
+            restored,
+            restore_events,
+            start_v,
+            end_v,
+        ));
     }
     restored
 }
@@ -1567,6 +1599,14 @@ impl<B: MappingBackend> MemorySet<B> {
     /// determined by the `unmap_overlap` parameter. If it is `true`, the
     /// overlapped regions will be unmapped first. Otherwise, it returns an
     /// error.
+    ///
+    /// Failure boundary: on `Err(BadState)` the published metadata is kept,
+    /// but `BadState` may come from a preflight rejection or from a partial
+    /// backend attempt whose compensation succeeded; on `Err(NeedsRepair)` at
+    /// least one compensating call failed. Event traces remain proof-internal
+    /// obligations rather than returned values, so callers must isolate the
+    /// range on `NeedsRepair` and must not infer physical state from metadata
+    /// alone after a partial failure.
     #[cfg_attr(
         feature = "verus",
         verus_spec(

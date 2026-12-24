@@ -75,6 +75,54 @@ pub open spec fn witness_area(start: usize, end: usize) -> MemoryArea<WitnessBac
     )
 }
 
+/// Minimal proof-only backend whose address type is the concrete 64-bit
+/// `ax_memory_addr::VirtAddr` instance used by the transaction contracts.
+#[derive(Clone)]
+pub struct VirtAddrWitnessBackend;
+
+impl MappingBackend for VirtAddrWitnessBackend {
+    type Addr = ax_memory_addr::VirtAddr;
+    type Flags = usize;
+    type MutationContext = ();
+    type PageTable = ();
+
+    fn map(
+        &self,
+        _start: ax_memory_addr::VirtAddr,
+        _size: usize,
+        _flags: usize,
+        _context: &mut (),
+        _page_table: &mut (),
+    ) -> bool {
+        false
+    }
+
+    fn unmap(
+        &self,
+        _start: ax_memory_addr::VirtAddr,
+        _size: usize,
+        _context: &mut (),
+        _page_table: &mut (),
+    ) -> bool {
+        false
+    }
+
+    fn protect(
+        &self,
+        _start: ax_memory_addr::VirtAddr,
+        _size: usize,
+        _new_flags: usize,
+        _context: &mut (),
+        _page_table: &mut (),
+    ) -> bool {
+        false
+    }
+
+    fn split(&mut self, _align_diff: usize) -> Option<Self> {
+        None
+    }
+}
+
 proof fn lemma_witness_area_props(start: usize, end: usize)
     ensures
         area_start_value(&witness_area(start, end)) == start as int,
@@ -466,6 +514,25 @@ pub proof fn witness_virt_addr_memory_set_laws()
     assert(page.cmp_spec(&max) == core::cmp::Ordering::Less);
 }
 
+/// The configured verification target is 64-bit `x86_64-unknown-linux-gnu`,
+/// where `usize::MAX == 2^64 - 1`.  The concrete address instance also
+/// supplies the alignment and checked arithmetic witnesses consumed through
+/// the generic `MemoryAddr` contracts by `MemorySet`.
+pub proof fn witness_concrete_virt_addr_memory_set_contracts()
+    ensures
+        virt_addr_memory_set_contracts(),
+        ax_memory_addr::verification::addr_laws::<ax_memory_addr::VirtAddr>(),
+        vstd::laws_cmp::obeys_cmp::<ax_memory_addr::VirtAddr>(),
+        vstd::std_specs::btree::key_obeys_cmp_spec::<ax_memory_addr::VirtAddr>(),
+        vstd::pervasive::obeys_clone_eq::<ax_memory_addr::VirtAddr>(),
+{
+    let _backend = VirtAddrWitnessBackend;
+    lemma_virt_addr_memory_set_laws();
+    ax_memory_addr::verification::witness_virt_addr_checked_arithmetic();
+    ax_memory_addr::verification::witness_virt_addr_alignment();
+    assert(virt_addr_memory_set_contracts());
+}
+
 pub proof fn witness_empty_coverage_complement<B: MappingBackend>() {
     let areas = Map::<B::Addr, MemoryArea<B>>::empty();
     assert(areas.dom().is_empty());
@@ -482,3 +549,41 @@ pub proof fn witness_empty_coverage_complement<B: MappingBackend>() {
 }
 
 } // verus!
+
+/// Executable witness for the concrete `VirtAddr` address instance: it
+/// instantiates `MemorySet` with a backend whose `Addr` is `VirtAddr`, calls
+/// the real constructor, and exercises the metadata-only publication entry.
+#[cfg(verus_only)]
+#[cfg_attr(feature = "verus", verus_verify)]
+pub fn witness_concrete_virt_addr_memory_set_instance() {
+    proof! {
+        lemma_virt_addr_memory_set_laws();
+        ax_memory_addr::verification::witness_virt_addr_checked_arithmetic();
+        ax_memory_addr::verification::witness_virt_addr_alignment();
+        assert(virt_addr_memory_set_contracts());
+        assert(ax_memory_addr::verification::addr_laws::<ax_memory_addr::VirtAddr>());
+        assert(vstd::laws_cmp::obeys_cmp::<ax_memory_addr::VirtAddr>());
+        assert(vstd::std_specs::btree::key_obeys_cmp_spec::<ax_memory_addr::VirtAddr>());
+        assert(vstd::pervasive::obeys_clone_eq::<ax_memory_addr::VirtAddr>());
+        assert(vstd::pervasive::obeys_clone_eq::<usize>());
+        assert(vstd::pervasive::obeys_clone_eq::<ax_memory_addr::AddrRange<ax_memory_addr::VirtAddr>>());
+        assert(vstd::pervasive::obeys_clone_eq::<VirtAddrWitnessBackend>()) by {
+            assert forall|a: VirtAddrWitnessBackend, b: VirtAddrWitnessBackend|
+                #[trigger] vstd::pervasive::cloned(a, b) implies a == b
+            by {};
+        };
+        crate::area::lemma_memory_area_obeys_clone_eq::<VirtAddrWitnessBackend>();
+    }
+    let set = crate::set::MemorySet::<VirtAddrWitnessBackend>::new();
+    proof! {
+        crate::set::lemma_new_set_contract_view_ok(&set);
+        assert(set.view_ok());
+        assert(set.view_is_empty());
+    }
+    let hint = ax_memory_addr::VirtAddr::from_usize(0x1000);
+    let limit = ax_memory_addr::AddrRange {
+        start: hint,
+        end: ax_memory_addr::VirtAddr::from_usize(0x2000),
+    };
+    let _ = set.find_free_area(hint, 0x1000, limit, 0x1000);
+}

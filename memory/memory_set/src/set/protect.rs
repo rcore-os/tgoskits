@@ -3064,6 +3064,20 @@ proof fn lemma_protect_callback_final<B: MappingBackend, F>(
     };
 }
 
+pub open spec fn protect_rollback_trace_ok<B: MappingBackend>(
+    old_areas: Map<B::Addr, MemoryArea<B>>,
+    trace: Seq<(B::Addr, int, int, bool)>,
+    start_v: int,
+    end_v: int,
+) -> bool {
+    forall|i: int| #![trigger trace[i]] 0 <= i < trace.len() ==> {
+        let key = trace[i].0;
+        &&& old_areas.dom().contains(key)
+        &&& area_overlaps_range(&old_areas[key], start_v, end_v)
+        &&& trace[i].1 < trace[i].2
+    }
+}
+
 pub fn protect_single_callback<'a, B: MappingBackend + 'a, F>(
     update_flags: &'a F,
 ) -> (adapter: impl Fn(B::Flags, B::Flags) -> Option<(B::Flags, B::Flags)> + 'a)
@@ -3120,6 +3134,14 @@ impl<B: MappingBackend> MemorySet<B> {
     /// Memory areas will be skipped according to `update_flags`. Memory areas
     /// that are fully contained in the range or contains the range or
     /// intersects with the boundary will be handled similarly to `munmap`.
+    ///
+    /// Failure boundary: `BadState` leaves published metadata unchanged but
+    /// may represent either a preflight rejection or a partially executed
+    /// update whose reverse-order protection rollback succeeded; `NeedsRepair`
+    /// means at least one rollback segment failed. The rollback event trace is
+    /// a proof-internal obligation bound to this package's verification
+    /// metadata, not a returned value; callers must isolate the range on
+    /// `NeedsRepair`.
     #[cfg_attr(
         feature = "verus",
         verus_spec(
@@ -3191,6 +3213,11 @@ impl<B: MappingBackend> MemorySet<B> {
     }
 
     /// Change backend/page-table flags and reported flags within the given range.
+    ///
+    /// `BadState` may be a preflight rejection or a compensated backend
+    /// failure with unchanged metadata; `NeedsRepair` records a failed
+    /// reverse-order rollback obligation in the internal proof trace. The
+    /// public result only exposes the conservative error code.
     #[cfg_attr(
         feature = "verus",
         verus_spec(
@@ -5129,12 +5156,19 @@ impl<B: MappingBackend> MemorySet<B> {
                 proof_decl! {
                     let ghost mut rollback_attempts: int = 0;
                     let ghost mut rollback_failures: int = 0;
+                    let ghost mut rollback_trace: Seq<(B::Addr, int, int, bool)>
+                        = Seq::empty();
                 }
                 #[cfg(verus_only)]
                 proof! {
                     assert(rollback_attempts + rollback_index as int
                         == index as int + 1);
                     assert(restored <==> rollback_failures == 0);
+                    assert(rollback_trace.len() == 0);
+                    assert(rollback_failures == 0 ==> forall|i: int|
+                        0 <= i < rollback_trace.len() ==> rollback_trace[i].3);
+                    assert(rollback_failures > 0 ==> exists|i: int|
+                        0 <= i < rollback_trace.len() && !rollback_trace[i].3);
                 }
                 #[cfg_attr(
                     verus_only,
@@ -5146,6 +5180,22 @@ impl<B: MappingBackend> MemorySet<B> {
                             rollback_attempts >= 0,
                             rollback_failures >= 0,
                             restored <==> rollback_failures == 0,
+                            rollback_trace.len() == rollback_attempts,
+                            forall|i: int| #![trigger rollback_trace[i]]
+                                0 <= i < rollback_trace.len() ==> {
+                                let event = rollback_trace[i];
+                                &&& old_areas.dom().contains(event.0)
+                                &&& area_overlaps_range(
+                                    &old_areas[event.0], start_v, end_v,
+                                )
+                                &&& event.1 < event.2
+                            },
+                            rollback_failures == 0 ==> forall|i: int|
+                                0 <= i < rollback_trace.len()
+                                    ==> rollback_trace[i].3,
+                            rollback_failures > 0 ==> exists|i: int|
+                                0 <= i < rollback_trace.len()
+                                    && !rollback_trace[i].3,
                             self.view_ok(),
                             self.view_areas() == old_areas,
                             addr_laws::<B::Addr>(),
@@ -5169,6 +5219,22 @@ impl<B: MappingBackend> MemorySet<B> {
                             rollback_attempts == index as int + 1,
                             rollback_failures >= 0,
                             restored <==> rollback_failures == 0,
+                            rollback_trace.len() == rollback_attempts,
+                            forall|i: int| #![trigger rollback_trace[i]]
+                                0 <= i < rollback_trace.len() ==> {
+                                let event = rollback_trace[i];
+                                &&& old_areas.dom().contains(event.0)
+                                &&& area_overlaps_range(
+                                    &old_areas[event.0], start_v, end_v,
+                                )
+                                &&& event.1 < event.2
+                            },
+                            rollback_failures == 0 ==> forall|i: int|
+                                0 <= i < rollback_trace.len()
+                                    ==> rollback_trace[i].3,
+                            rollback_failures > 0 ==> exists|i: int|
+                                0 <= i < rollback_trace.len()
+                                    && !rollback_trace[i].3,
                         decreases rollback_index as int,
                     )
                 )]
@@ -5264,6 +5330,44 @@ impl<B: MappingBackend> MemorySet<B> {
                     restored = before_restored && rollback_ok;
                     #[cfg(verus_only)]
                     proof! {
+                        let ghost prev_trace = rollback_trace;
+                        let ghost prev_len: int = prev_trace.len() as int;
+                        let ghost event = (
+                            rollback_area_start,
+                            addr_to_usize(rollback_start),
+                            addr_to_usize(rollback_end),
+                            rollback_ok,
+                        );
+                        assert(old_areas.dom().contains(rollback_area_start));
+                        assert(area_overlaps_range(
+                            &old_areas[rollback_area_start], start_v, end_v,
+                        ));
+                        assert(event.1 < event.2);
+                        rollback_trace = prev_trace.push(event);
+                        assert(rollback_trace.len() == prev_trace.len() + 1);
+                        assert(rollback_trace.len() as int == prev_len + 1);
+                        assert(rollback_trace[prev_len] == event);
+                        assert forall|i: int|
+                            #![trigger rollback_trace[i]]
+                            0 <= i < rollback_trace.len() implies {
+                                let ev = rollback_trace[i];
+                                &&& old_areas.dom().contains(ev.0)
+                                &&& area_overlaps_range(
+                                    &old_areas[ev.0], start_v, end_v,
+                                )
+                                &&& ev.1 < ev.2
+                            }
+                        by {
+                            assert(0 <= i && i < rollback_trace.len());
+                            assert(rollback_trace.len() as int == prev_len + 1);
+                            if i < prev_len {
+                                assert(rollback_trace[i] == prev_trace[i]);
+                            } else {
+                                assert(i >= prev_len);
+                                assert(i < prev_len + 1);
+                                assert(i == prev_len);
+                            }
+                        };
                         rollback_attempts = rollback_attempts + 1;
                         if rollback_ok {
                             assert(restored == before_restored);
@@ -5274,10 +5378,36 @@ impl<B: MappingBackend> MemorySet<B> {
                                     assert(rollback_failures > 0);
                                 }
                             };
+                            if rollback_failures == 0 {
+                                assert forall|i: int|
+                                    #![trigger rollback_trace[i]]
+                                    0 <= i < rollback_trace.len()
+                                    implies rollback_trace[i].3
+                                by {
+                                    if i < prev_len {
+                                        assert(prev_trace[i].3);
+                                    } else {
+                                        assert(i == prev_len);
+                                    }
+                                };
+                            } else {
+                                let ghost i = choose|i: int|
+                                    0 <= i < prev_len && !prev_trace[i].3;
+                                assert(0 <= i < rollback_trace.len()
+                                    && !rollback_trace[i].3);
+                                assert(exists|j: int|
+                                    0 <= j < rollback_trace.len()
+                                        && !rollback_trace[j].3);
+                            }
                         } else {
                             rollback_failures = rollback_failures + 1;
                             assert(!restored);
                             assert(rollback_failures > 0);
+                            assert(0 <= prev_len < rollback_trace.len()
+                                && !rollback_trace[prev_len].3);
+                            assert(exists|i: int|
+                                0 <= i < rollback_trace.len()
+                                    && !rollback_trace[i].3);
                         };
                         assert(restored <==> rollback_failures == 0);
                         assert(rollback_attempts + rollback_index as int
@@ -5300,6 +5430,54 @@ impl<B: MappingBackend> MemorySet<B> {
                     assert(final(self).view_ok());
                     assert forall|x: int| final(self).view_gap_free(x)
                         <==> old(self).view_gap_free(x) by {};
+                    if !restored {
+                        assert(exists|i: int|
+                            0 <= i < rollback_trace.len()
+                                && !rollback_trace[i].3);
+                        assert(protect_rollback_trace_ok::<B>(
+                            old_areas,
+                            rollback_trace,
+                            start_v,
+                            end_v,
+                        )) by {
+                            assert forall|i: int|
+                                #![trigger rollback_trace[i]]
+                                0 <= i < rollback_trace.len()
+                                implies {
+                                    let ev = rollback_trace[i];
+                                    &&& old_areas.dom().contains(ev.0)
+                                    &&& area_overlaps_range(
+                                        &old_areas[ev.0], start_v, end_v,
+                                    )
+                                    &&& ev.1 < ev.2
+                                }
+                            by {};
+                        };
+                        assert(exists|trace: Seq<(B::Addr, int, int, bool)>|
+                            #[trigger] protect_rollback_trace_ok::<B>(
+                                old_areas,
+                                trace,
+                                start_v,
+                                end_v,
+                            )
+                            && exists|i: int|
+                                0 <= i < trace.len() && !trace[i].3);
+                        assert(start_v == addr_to_usize(start));
+                        assert(end_v == addr_to_usize(end));
+                        assert(checked_add_matches(start, size, Some(end)));
+                        assert(exists|end_addr: B::Addr,
+                            trace: Seq<(B::Addr, int, int, bool)>| {
+                            &&& checked_add_matches(start, size, Some(end_addr))
+                            &&& #[trigger] protect_rollback_trace_ok::<B>(
+                                old_areas,
+                                trace,
+                                addr_to_usize(start),
+                                addr_to_usize(end_addr),
+                            )
+                            &&& exists|i: int|
+                                0 <= i < trace.len() && !trace[i].3
+                        });
+                    }
                 }
                 return Err(result_error);
             }

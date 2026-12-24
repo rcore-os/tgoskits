@@ -114,6 +114,15 @@ pub closed spec fn new_set_contract<B: MappingBackend>(set: &MemorySet<B>) -> bo
     &&& forall|x: int| 0 <= x && x < usize::MAX as int ==> set.view_gap_free(x)
 }
 
+pub proof fn lemma_new_set_contract_view_ok<B: MappingBackend>(set: &MemorySet<B>)
+    requires
+        new_set_contract(set),
+    ensures
+        set.view_ok(),
+        set.view_is_empty(),
+{
+}
+
 } // verus!
 
 /// Audited boundary for the unsupported `BTreeMap::range` primitive used to

@@ -223,19 +223,28 @@ note = "memory_area_set_flags_updates_both_flag_views"
 [[package.metadata.tgoskits.verification.properties]]
 id = "memory_area_map_area_metadata_unchanged"
 production = ["ax_memory_set::area::MemoryArea::map_area"]
-proofs = ["ax_memory_set::area::area_valid"]
+proofs = [
+    "ax_memory_set::area::area_valid",
+    "ax_memory_set::area::area_same_metadata",
+]
 note = "memory_area_map_area_metadata_unchanged"
 
 [[package.metadata.tgoskits.verification.properties]]
 id = "memory_area_validate_map_metadata_unchanged"
 production = ["ax_memory_set::area::MemoryArea::validate_map"]
-proofs = ["ax_memory_set::area::area_valid"]
+proofs = [
+    "ax_memory_set::area::area_valid",
+    "ax_memory_set::area::area_same_metadata",
+]
 note = "memory_area_validate_map_metadata_unchanged"
 
 [[package.metadata.tgoskits.verification.properties]]
 id = "memory_area_unmap_area_preserves_metadata_result_shape"
 production = ["ax_memory_set::area::MemoryArea::unmap_area"]
-proofs = ["ax_memory_set::area::area_valid"]
+proofs = [
+    "ax_memory_set::area::area_valid",
+    "ax_memory_set::area::area_same_metadata",
+]
 note = "memory_area_unmap_area_preserves_metadata_result_shape"
 
 [[package.metadata.tgoskits.verification.properties]]
@@ -244,6 +253,7 @@ production = ["ax_memory_set::area::MemoryArea::unmap_range"]
 proofs = [
     "ax_memory_set::area::area_valid",
     "ax_memory_set::area::area_subrange",
+    "ax_memory_set::area::area_same_metadata",
 ]
 note = "memory_area_unmap_range_preserves_metadata_result_shape"
 
@@ -253,6 +263,7 @@ production = ["ax_memory_set::area::MemoryArea::validate_unmap_range"]
 proofs = [
     "ax_memory_set::area::area_valid",
     "ax_memory_set::area::area_subrange",
+    "ax_memory_set::area::area_same_metadata",
 ]
 note = "memory_area_validate_unmap_range_preserves_metadata_result_shape"
 
@@ -277,7 +288,10 @@ note = "memory_area_grow_right_commits_only_after_backend_map"
 [[package.metadata.tgoskits.verification.properties]]
 id = "memory_area_protect_range_preserves_metadata_result_shape"
 production = ["ax_memory_set::area::MemoryArea::protect_range"]
-proofs = ["ax_memory_set::area::area_subrange"]
+proofs = [
+    "ax_memory_set::area::area_subrange",
+    "ax_memory_set::area::area_same_metadata",
+]
 note = "memory_area_protect_range_preserves_metadata_result_shape"
 
 [[package.metadata.tgoskits.verification.properties]]
@@ -337,10 +351,15 @@ production = ["ax_memory_set::set::MemorySet::new"]
 proofs = [
     "ax_memory_set::verification::virt_addr_memory_set_contracts",
     "ax_memory_set::verification::lemma_virt_addr_memory_set_laws",
+    "ax_memory_set::verification::witness_concrete_virt_addr_memory_set_contracts",
+    "ax_memory_set::area::lemma_memory_area_obeys_clone_eq",
+    "ax_memory_set::set::lemma_new_set_contract_view_ok",
 ]
 note = "memory_set_concrete_virt_addr_contracts"
 witnesses = [
     "ax_memory_set::verification::witness_virt_addr_memory_set_laws",
+    "ax_memory_set::verification::witness_concrete_virt_addr_memory_set_contracts",
+    "ax_memory_set::verification::witness_concrete_virt_addr_memory_set_instance",
 ]
 
 [[package.metadata.tgoskits.verification.properties]]
@@ -427,7 +446,6 @@ proofs = [
 note = "memory_set_clear_transaction_outcome"
 witnesses = [
     "ax_memory_set::verification::witness_clear_success_empty",
-    "ax_memory_set::verification::witness_virt_addr_memory_set_laws",
 ]
 
 [[package.metadata.tgoskits.verification.properties]]
@@ -457,7 +475,6 @@ proofs = [
 note = "memory_set_extend_area_transaction"
 witnesses = [
     "ax_memory_set::verification::witness_extend_rollback_boundary",
-    "ax_memory_set::verification::witness_virt_addr_memory_set_laws",
 ]
 
 [[package.metadata.tgoskits.verification.properties]]
@@ -474,7 +491,6 @@ proofs = [
 note = "memory_set_rollback_extend_area_transaction"
 witnesses = [
     "ax_memory_set::verification::witness_extend_rollback_boundary",
-    "ax_memory_set::verification::witness_virt_addr_memory_set_laws",
 ]
 
 [[package.metadata.tgoskits.verification.properties]]
@@ -545,7 +561,6 @@ proofs = [
 note = "memory_set_map_transactional_metadata"
 witnesses = [
     "ax_memory_set::verification::witness_map_rejects_overlap_without_force",
-    "ax_memory_set::verification::witness_virt_addr_memory_set_laws",
 ]
 
 [[package.metadata.tgoskits.verification.properties]]
@@ -624,7 +639,6 @@ proofs = [
 note = "memory_set_metadata_replacement_partition_and_rollback"
 witnesses = [
     "ax_memory_set::verification::witness_metadata_middle_replacement",
-    "ax_memory_set::verification::witness_virt_addr_memory_set_laws",
 ]
 
 [[package.metadata.tgoskits.verification.properties]]
@@ -720,7 +734,6 @@ proofs = [
 note = "memory_set_protect_transaction"
 witnesses = [
     "ax_memory_set::verification::witness_protect_intersection_clips",
-    "ax_memory_set::verification::witness_virt_addr_memory_set_laws",
 ]
 
 [[package.metadata.tgoskits.verification.properties]]
@@ -797,7 +810,6 @@ proofs = [
 note = "memory_set_protect_with_reported_flags_transaction"
 witnesses = [
     "ax_memory_set::verification::witness_protect_intersection_clips",
-    "ax_memory_set::verification::witness_virt_addr_memory_set_laws",
 ]
 
 [[package.metadata.tgoskits.verification.properties]]
@@ -855,7 +867,6 @@ proofs = [
 note = "memory_set_unmap_exact_transaction"
 witnesses = [
     "ax_memory_set::verification::witness_unmap_crosses_gap_contiguous",
-    "ax_memory_set::verification::witness_virt_addr_memory_set_laws",
 ]
 
 [[package.metadata.tgoskits.verification.properties]]

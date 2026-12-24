@@ -100,6 +100,38 @@ pub open spec fn area_grow_right_request<B: MappingBackend>(
         && additional_size as int % (ax_memory_addr::PAGE_SIZE_4K as int) == 0
 }
 
+pub proof fn lemma_memory_area_obeys_clone_eq<B: MappingBackend>()
+    requires
+        vstd::pervasive::obeys_clone_eq::<B::Addr>(),
+        vstd::pervasive::obeys_clone_eq::<B::Flags>(),
+        vstd::pervasive::obeys_clone_eq::<B>(),
+        vstd::pervasive::obeys_clone_eq::<AddrRange<B::Addr>>(),
+    ensures
+        vstd::pervasive::obeys_clone_eq::<MemoryArea<B>>(),
+{
+    assert forall|a: MemoryArea<B>, b: MemoryArea<B>|
+        #[trigger] vstd::pervasive::cloned(a, b) implies a == b
+    by {
+        if vstd::pervasive::strictly_cloned(a, b) {
+            assert(vstd::prelude::call_ensures(
+                <MemoryArea<B> as Clone>::clone,
+                (&a,),
+                b,
+            ));
+            assert(vstd::pervasive::cloned(a.va_range, b.va_range));
+            assert(vstd::pervasive::cloned(a.flags, b.flags));
+            assert(vstd::pervasive::cloned(a.reported_flags, b.reported_flags));
+            assert(vstd::pervasive::cloned(a.max_flags, b.max_flags));
+            assert(vstd::pervasive::cloned(a.backend, b.backend));
+            assert(a.va_range == b.va_range);
+            assert(a.flags == b.flags);
+            assert(a.reported_flags == b.reported_flags);
+            assert(a.max_flags == b.max_flags);
+            assert(a.backend == b.backend);
+        }
+    };
+}
+
 pub closed spec fn memory_area_spec<B: MappingBackend>(
     va_range: AddrRange<B::Addr>,
     flags: B::Flags,
