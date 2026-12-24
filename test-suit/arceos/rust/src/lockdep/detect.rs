@@ -1,11 +1,12 @@
 use ax_std::os::arceos::{
     modules::{ax_hal::cpu::interrupt::irqs_enabled, ax_runtime::emergency_console},
-    sync::{InterruptibleMutexExt, Mutex, RawSpinLock, RawSpinRwLock},
+    sync::{InterruptibleMutexExt, Mutex, RawSpinLock, RawSpinRwLock, RwSemaphore},
 };
 
 pub fn run() -> crate::TestResult {
     failed_attempts_preserve_the_owner();
     mutex_initialization_sites_are_distinct();
+    rwsem_lifetime();
     spin_single_task_abba();
     panic!("lockdep did not report an expected lock order inversion");
 }
@@ -68,4 +69,15 @@ fn spin_single_task_abba() {
     // Synchronous output is required immediately before the terminal check.
     emergency_console::write_fmt(format_args!("LOCKDEP_TRYLOCK_OK\n"));
     let _guard_a = lock_a.lock();
+}
+
+fn rwsem_lifetime() {
+    let a = RwSemaphore::new(());
+    let b = RwSemaphore::new(());
+    for _ in 0..2 {
+        let _outer = a.write();
+        let _inner = b.write();
+    }
+    let _reader = a.read();
+    assert!(a.try_write().is_none());
 }

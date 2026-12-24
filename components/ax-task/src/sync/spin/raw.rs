@@ -123,3 +123,22 @@ unsafe impl<G: GuardState + Send + Sync + 'static> lock_api::RawMutex for BaseRa
 /// mirroring [`RawSpinLock::lock_irqsave`](super::RawSpinLock::lock_irqsave) but exposed as a
 /// [`lock_api::RawMutex`] for use with foreign generic code.
 pub type RawSpinLockIrqSaveBackend = BaseRawSpinLock<PreemptIrqSaveState>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sync::context::RawState;
+    use lock_api::RawMutex;
+
+    #[test]
+    fn failed_try_preserves_exclusive_owner_on_every_cpu_count() {
+        let lock = BaseRawSpinLock::<RawState>::new();
+        lock.lock();
+        assert!(!lock.try_lock(), "a second owner would overwrite the saved context");
+        // SAFETY: the only successful acquisition belongs to this thread.
+        unsafe { lock.unlock() };
+        assert!(lock.try_lock());
+        // SAFETY: release the successful retry above.
+        unsafe { lock.unlock() };
+    }
+}
