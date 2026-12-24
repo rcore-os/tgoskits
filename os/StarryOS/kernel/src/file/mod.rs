@@ -86,7 +86,7 @@ pub struct InodeKey {
 }
 
 impl InodeKey {
-    fn for_location(location: &Location) -> Self {
+    pub(crate) fn for_location(location: &Location) -> Self {
         Self {
             filesystem: location.mountpoint().filesystem_id(),
             inode: location.entry().inode(),
@@ -1110,15 +1110,19 @@ fn fd_tables_contain_file(file: &Arc<dyn FileLike>) -> bool {
 
 fn notify_close_write(fd: &FileDescriptor) {
     let access = fd.inner.open_flags() & O_ACCMODE;
-    let filesystem_backed = fd.inner.is::<File>()
-        || fd
-            .inner
+    if access != O_WRONLY && access != O_RDWR {
+        return;
+    }
+    let location = if let Some(file) = fd.inner.downcast_ref::<File>() {
+        Some(file.inner().location())
+    } else {
+        fd.inner
             .downcast_ref::<Pipe>()
             .and_then(Pipe::named_file)
-            .is_some();
-    if (access == O_WRONLY || access == O_RDWR) && filesystem_backed {
-        let path = fd.inner.path();
-        inotify::notify_close_write_path(path.as_ref());
+            .map(|file| file.inner().location())
+    };
+    if let Some(loc) = location {
+        inotify::notify_close_write_location(loc);
     }
 }
 
