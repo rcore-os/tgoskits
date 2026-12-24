@@ -169,17 +169,47 @@ tftpboot ${loadaddr} tftp-smoke.txt
 
 ### 3.2 运行与分阶段判定
 
-OrangePi 的 Linux VM 配置 `os/axvisor/configs/vms/orangepi-5-plus/linux-smp1.toml` 至少需要两项客户机资源：`${env:AXVISOR_GUEST_ASSETS}/linux/orangepi-5-plus` 是 Linux 客户机内核，`${env:AXVISOR_GUEST_ASSETS}/linux/initramfs.cpio` 是客户机 initramfs。运行命令前，要把这些资源放在构建环境能够读取的资产根目录下；如果使用的官方板卡镜像已经把它们放在板端 `/guest/linux/`，可以将资产根设为 `/guest`。
+OrangePi 的 Linux VM 配置 `os/axvisor/configs/vms/orangepi-5-plus/linux-smp1.toml` 至少需要两项客户机资源：
+
+- `${env:AXVISOR_GUEST_ASSETS}/linux/orangepi-5-plus`：Linux 客户机内核；
+- `${env:AXVISOR_GUEST_ASSETS}/linux/initramfs.cpio`：客户机 initramfs。
+
+根据这两个文件所在的位置，选择下面两种准备方式中的一种。
+
+#### 3.2.1 使用构建机上的资产
+
+如果两个文件放在运行 `cargo xtask` 的构建机上，先把 `AXVISOR_GUEST_ASSETS` 设置为包含 `linux/` 的本地绝对目录，再检查文件：
 
 ```bash
+export AXVISOR_GUEST_ASSETS="/absolute/path/to/orangepi-assets"
 test -s "$AXVISOR_GUEST_ASSETS/linux/orangepi-5-plus"
 test -s "$AXVISOR_GUEST_ASSETS/linux/initramfs.cpio"
 ```
 
-准备好资产后，在仓库根目录运行：
+两条检查都应成功。打包时，工具会读取这两个本地文件并把它们放入宿主 initramfs 的 `/guest/builtin` 资源包；如果文件缺失，构建会报错。
+
+#### 3.2.2 使用板端 rootfs 已预置的资产
+
+如果官方板卡镜像或板端 rootfs 已经包含这两个文件，应在板卡 Linux 或镜像准备环境中确认它们存在且非空：
 
 ```bash
-export AXVISOR_GUEST_ASSETS="<已准备好的资产根>"
+test -s /guest/linux/orangepi-5-plus
+test -s /guest/linux/initramfs.cpio
+```
+
+在构建机上只需设置资产根：
+
+```bash
+export AXVISOR_GUEST_ASSETS=/guest
+```
+
+这种情况下不要在构建机上执行 `test -s "$AXVISOR_GUEST_ASSETS/linux/..."`。`/guest` 位于板端磁盘，通常不存在于构建机；工具会保留这个绝对路径，并在板端准备 rootfs 时校验文件。文件缺失时构建流程会明确报错。
+
+#### 3.2.3 运行测试
+
+按上面一种方式设置好 `AXVISOR_GUEST_ASSETS` 后，在仓库根目录运行：
+
+```bash
 cargo xtask axvisor test uboot \
   --board orangepi-5-plus \
   --guest linux \
