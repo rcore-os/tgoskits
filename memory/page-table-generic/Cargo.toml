@@ -69,6 +69,24 @@ witnesses = [
 ]
 
 [[package.metadata.tgoskits.verification.properties]]
+id = "recursive_leaf_coverage"
+production = ["page_table_generic::plan::for_each_recursive_leaf"]
+proofs = [
+    "page_table_generic::verification::recursive_leaf_coverage_contract",
+    "page_table_generic::verification::recursive_leaf_plan",
+    "page_table_generic::verification::leaf_view",
+    "page_table_generic::verification::leaf_views",
+    "page_table_generic::verification::lemma_level1_leaf_plan_matches_log",
+    "page_table_generic::verification::lemma_chunk_covered_props",
+    "page_table_generic::verification::lemma_entry_boundary",
+    "page_table_generic::verification::lemma_boundary_page_aligned",
+]
+note = "recursive_leaf_coverage"
+witnesses = [
+    "page_table_generic::verification::witness_recursive_leaf_plan_splits_edges",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
 id = "chunk_walk_ordered_coverage"
 production = ["page_table_generic::plan::for_each_planned_chunk"]
 proofs = [
@@ -124,7 +142,7 @@ witnesses = [
 ]
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)', 'cfg(verus_keep_ghost_body)'] }
 
 [dependencies]
 ax-memory-addr.workspace = true

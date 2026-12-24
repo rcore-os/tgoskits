@@ -16,20 +16,26 @@ use vstd::{
 use crate::verification::{
     align_up_page, approved_geometry, bits_sum, chunk_advance, chunk_covered,
     chunk_decision_contract, chunk_huge, chunk_next_paddr, chunk_next_vaddr, entry_boundary,
-    geometry_level_span_contract, level_span, mapping_request_acceptance_contract,
-    mapping_request_valid, planned_chunk_valid, rounded_page_size, table_count,
+    geometry_level_span_contract, leaf_view, leaf_views, level_span,
+    mapping_request_acceptance_contract, mapping_request_valid, planned_chunk_valid,
+    recursive_leaf_coverage_contract, recursive_leaf_plan, rounded_page_size, table_count,
     table_frames_counts_contract, table_frames_error_contract, trace_end_paddr, trace_end_vaddr,
-    trace_ordered, traced_child_ranges_compose, walk_error_trace_contract,
-    walk_ordered_coverage_contract, walk_outcome_is_callback,
+    trace_ordered, traced_child_ranges_compose, walk_complete_log_contract,
+    walk_error_trace_contract, walk_ordered_coverage_contract, walk_outcome_is_callback,
 };
 #[cfg(verus_only)]
 use crate::verification::{
     lemma_aligned_ceiling, lemma_approved_bit_bound, lemma_approved_bits_sum_bound,
     lemma_approved_level_span, lemma_approved_shift_bounds, lemma_bits_sum_snoc,
     lemma_boundary_page_aligned, lemma_chunk_covered_props, lemma_entry_boundary,
-    lemma_level_span_levels, lemma_level_span_multiple, lemma_page_step_within_rounded_end,
-    lemma_table_count_step, lemma_table_count_zero,
+    lemma_level_span_levels, lemma_level_span_multiple, lemma_level1_leaf_plan_matches_log,
+    lemma_page_step_within_rounded_end, lemma_table_count_step, lemma_table_count_zero,
 };
+
+#[cfg(not(feature = "verus"))]
+macro_rules! proof_with {
+    ($($tt:tt)*) => {};
+}
 
 /// Error returned while validating a mapping request before any chunk is visited.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +117,52 @@ pub enum WalkOutcome {
     },
 }
 
+/// Outcome returned by the recursive leaf-planning walker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "verus", verus_verify)]
+pub enum LeafWalkOutcome {
+    Complete,
+    Callback,
+    VirtualAddressOverflow { base: usize, advance: usize },
+    PhysicalAddressOverflow { base: usize, advance: usize },
+}
+
+/// Visitor receiving the leaf/table recursion of the planning walker.
+#[cfg_attr(feature = "verus", verus_verify)]
+pub(crate) trait RecursiveLeafVisitor<E> {
+    type Parent;
+
+    fn visit_leaf(&mut self, level: usize, chunk: PlannedChunk) -> Result<(), E>;
+    fn enter_table(&mut self, level: usize, chunk: PlannedChunk) -> Result<Self::Parent, E>;
+    fn leave_table(&mut self, parent: Self::Parent);
+}
+
+/// Single-level walker result together with the proof-only emitted chunk log.
+#[cfg_attr(feature = "verus", verus_verify)]
+pub(crate) struct PlannedWalkResult {
+    pub outcome: WalkOutcome,
+    #[cfg(verus_keep_ghost_body)]
+    pub log: Ghost<Seq<PlannedChunk>>,
+}
+
+/// Recursive leaf walker result together with the proof-only emitted leaf log.
+#[cfg_attr(feature = "verus", verus_verify)]
+pub(crate) struct LeafWalkResult {
+    pub outcome: LeafWalkOutcome,
+    #[cfg(verus_keep_ghost_body)]
+    pub leaves: Ghost<Seq<(int, int, int, int, int, bool)>>,
+}
+
+/// Child range and decreased level produced by one non-leaf chunk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "verus", verus_verify)]
+pub(crate) struct ChildWalk {
+    pub level: usize,
+    pub start_vaddr: usize,
+    pub start_paddr: usize,
+    pub end_vaddr: usize,
+}
+
 /// Error returned by structural frame counting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "verus", verus_verify)]
@@ -118,6 +170,36 @@ pub enum FrameCountError {
     VirtualAddress { base: usize, advance: usize },
     PhysicalAddress { base: usize, advance: usize },
     TooManyFrames { frames: usize, additional: usize },
+}
+
+/// Derives the unique child range and descended level of a non-leaf chunk.
+#[cfg_attr(feature = "verus", verus_verify)]
+#[cfg_attr(
+    feature = "verus",
+    verus_spec(
+        ret => requires
+            1 < level && level <= usize::BITS,
+            start_vaddr <= end_vaddr,
+        ensures
+            #[verifier::proof_note("recursive_leaf_coverage")]
+            ret.level == level - 1,
+            ret.start_vaddr == start_vaddr,
+            ret.start_paddr == start_paddr,
+            ret.end_vaddr == end_vaddr,
+    )
+)]
+pub(crate) fn child_transition(
+    level: usize,
+    start_vaddr: usize,
+    start_paddr: usize,
+    end_vaddr: usize,
+) -> ChildWalk {
+    ChildWalk {
+        level: level - 1,
+        start_vaddr,
+        start_paddr,
+        end_vaddr,
+    }
 }
 
 /// Computes the byte span represented by `level` for the supplied geometry.
@@ -354,7 +436,6 @@ pub(crate) fn decide_chunk(
             1 <= level && level <= level_bits@.len(),
             range.start_vaddr <= range.end_vaddr,
             range.start_vaddr % page_size == 0,
-            forall|chunk: PlannedChunk| call_requires(visit, (chunk,)),
             (*callback_error) is None,
         ensures
             #[verifier::proof_note("chunk_walk_ordered_coverage")]
@@ -367,7 +448,7 @@ pub(crate) fn decide_chunk(
                 range.start_vaddr as int,
                 range.start_paddr as int,
                 range.end_vaddr as int,
-                ret,
+                ret.outcome,
             ),
             #[verifier::proof_note("chunk_walk_stops_on_error")]
             walk_error_trace_contract(
@@ -379,10 +460,21 @@ pub(crate) fn decide_chunk(
                 range.start_vaddr as int,
                 range.start_paddr as int,
                 range.end_vaddr as int,
-                ret,
+                ret.outcome,
             ),
-            walk_outcome_is_callback(ret) ==> (*final(callback_error)) is Some,
-            !walk_outcome_is_callback(ret) ==> (*final(callback_error)) is None,
+            ret.outcome == WalkOutcome::Complete ==> walk_complete_log_contract(
+                page_size as int,
+                level as int,
+                level_span(page_size as int, level as int),
+                policy.max_block_level as int,
+                policy.allow_huge,
+                range.start_vaddr as int,
+                range.start_paddr as int,
+                range.end_vaddr as int,
+                ret.log@,
+            ),
+            walk_outcome_is_callback(ret.outcome) ==> (*final(callback_error)) is Some,
+            !walk_outcome_is_callback(ret.outcome) ==> (*final(callback_error)) is None,
     )
 )]
 pub(crate) fn for_each_planned_chunk<E>(
@@ -392,8 +484,8 @@ pub(crate) fn for_each_planned_chunk<E>(
     policy: WalkPolicy,
     range: WalkRange,
     callback_error: &mut Option<E>,
-    mut visit: impl FnMut(PlannedChunk) -> Result<(), E>,
-) -> WalkOutcome {
+    visitor: &mut impl RecursiveLeafVisitor<E>,
+) -> PlannedWalkResult {
     let WalkRange {
         start_vaddr,
         start_paddr,
@@ -460,7 +552,6 @@ pub(crate) fn for_each_planned_chunk<E>(
                 level_size > 0,
                 level_size as int == level_span(page_size as int, level as int),
                 level_size as int % page_size as int == 0,
-                forall|chunk: PlannedChunk| call_requires(visit, (chunk,)),
                 trace_ordered(
                     page_size as int,
                     level as int,
@@ -547,10 +638,15 @@ pub(crate) fn for_each_planned_chunk<E>(
                             && trace.len() == completed as int
                         ));
                     }
-                    return WalkOutcome::VirtualAddressOverflow {
-                        completed,
-                        base: vaddr,
-                        advance: decision.covered,
+                    return {
+                        proof_with! { log: Ghost(log) }
+                        PlannedWalkResult {
+                            outcome: WalkOutcome::VirtualAddressOverflow {
+                                completed,
+                                base: vaddr,
+                                advance: decision.covered,
+                            },
+                        }
                     };
                 }
             }
@@ -689,7 +785,7 @@ pub(crate) fn for_each_planned_chunk<E>(
                     == chunk.start_vaddr as int - start_vaddr as int
             ));
         }
-        match visit(chunk) {
+        match visitor.visit_leaf(level, chunk) {
             Ok(()) => {}
             Err(error) => {
                 #[cfg(verus_only)]
@@ -725,9 +821,14 @@ pub(crate) fn for_each_planned_chunk<E>(
                     ));
                 }
                 *callback_error = Some(error);
-                return WalkOutcome::Callback {
-                    completed,
-                    attempted: chunk,
+                return {
+                    proof_with! { log: Ghost(log) }
+                    PlannedWalkResult {
+                        outcome: WalkOutcome::Callback {
+                            completed,
+                            attempted: chunk,
+                        },
+                    }
                 };
             }
         }
@@ -777,10 +878,15 @@ pub(crate) fn for_each_planned_chunk<E>(
                             && trace.len() == completed as int
                         ));
                     }
-                    return WalkOutcome::VirtualAddressOverflow {
-                        completed,
-                        base: vaddr,
-                        advance: level_size,
+                    return {
+                        proof_with! { log: Ghost(log) }
+                        PlannedWalkResult {
+                            outcome: WalkOutcome::VirtualAddressOverflow {
+                                completed,
+                                base: vaddr,
+                                advance: level_size,
+                            },
+                        }
                     };
                 }
             }
@@ -805,10 +911,15 @@ pub(crate) fn for_each_planned_chunk<E>(
                             && trace.len() == completed as int
                         ));
                     }
-                    return WalkOutcome::PhysicalAddressOverflow {
-                        completed,
-                        base: paddr,
-                        advance: level_size,
+                    return {
+                        proof_with! { log: Ghost(log) }
+                        PlannedWalkResult {
+                            outcome: WalkOutcome::PhysicalAddressOverflow {
+                                completed,
+                                base: paddr,
+                                advance: level_size,
+                            },
+                        }
                     };
                 }
             }
@@ -835,10 +946,15 @@ pub(crate) fn for_each_planned_chunk<E>(
                             && trace.len() == completed as int
                         ));
                     }
-                    return WalkOutcome::PhysicalAddressOverflow {
-                        completed,
-                        base: paddr,
-                        advance: decision.covered,
+                    return {
+                        proof_with! { log: Ghost(log) }
+                        PlannedWalkResult {
+                            outcome: WalkOutcome::PhysicalAddressOverflow {
+                                completed,
+                                base: paddr,
+                                advance: decision.covered,
+                            },
+                        }
                     };
                 }
             }
@@ -1035,7 +1151,712 @@ pub(crate) fn for_each_planned_chunk<E>(
             )
         ));
     }
-    WalkOutcome::Complete
+    {
+        proof_with! { log: Ghost(log) }
+        PlannedWalkResult {
+            outcome: WalkOutcome::Complete,
+        }
+    }
+}
+
+/// Walks the complete recursive mapping plan and reports its leaf sequence.
+#[cfg_attr(feature = "verus", verus_verify)]
+#[cfg_attr(
+    feature = "verus",
+    verus_spec(
+        ret =>
+        requires
+            approved_geometry(page_size as int, level_bits@),
+            usize::BITS == 64,
+            1 <= level && level <= level_bits@.len(),
+            range.start_vaddr <= range.end_vaddr,
+            range.start_vaddr % page_size == 0,
+            (*callback_error) is None,
+        ensures
+            #[verifier::proof_note("recursive_leaf_coverage")]
+            recursive_leaf_coverage_contract(
+                page_size as int,
+                level as int,
+                level_bits@,
+                policy.max_block_level as int,
+                policy.allow_huge,
+                range.start_vaddr as int,
+                range.start_paddr as int,
+                range.end_vaddr as int,
+                ret.outcome,
+                (*final(callback_error)) is Some,
+                ret.leaves@,
+            ),
+        decreases
+            level,
+    )
+)]
+pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
+    level: usize,
+    page_size: usize,
+    level_bits: &[usize],
+    policy: WalkPolicy,
+    range: WalkRange,
+    callback_error: &mut Option<E>,
+    visitor: &mut V,
+) -> LeafWalkResult {
+    let WalkRange {
+        start_vaddr,
+        start_paddr,
+        end_vaddr,
+    } = range;
+    let WalkPolicy {
+        max_block_level,
+        allow_huge,
+    } = policy;
+    #[cfg(verus_only)]
+    proof! {
+        assert(start_vaddr == range.start_vaddr);
+        assert(start_paddr == range.start_paddr);
+        assert(end_vaddr == range.end_vaddr);
+        assert(max_block_level == policy.max_block_level);
+        assert(allow_huge == policy.allow_huge);
+    }
+    if level == 1 {
+        let planned = for_each_planned_chunk(
+            level,
+            page_size,
+            level_bits,
+            policy,
+            range,
+            callback_error,
+            visitor,
+        );
+        #[cfg(verus_only)]
+        proof_decl! {
+            let ghost level1_leaves = leaf_views(level as int, planned.log@);
+        }
+        let outcome = match planned.outcome {
+            WalkOutcome::Complete => LeafWalkOutcome::Complete,
+            WalkOutcome::Callback { .. } => LeafWalkOutcome::Callback,
+            WalkOutcome::VirtualAddressOverflow { base, advance, .. } => {
+                LeafWalkOutcome::VirtualAddressOverflow { base, advance }
+            }
+            WalkOutcome::PhysicalAddressOverflow { base, advance, .. } => {
+                LeafWalkOutcome::PhysicalAddressOverflow { base, advance }
+            }
+        };
+        #[cfg(verus_only)]
+        proof! {
+            crate::verification::lemma_level_span_levels(
+                page_size as int,
+                level_bits@,
+                level as int,
+            );
+            assert(level_span(page_size as int, level as int) == page_size as int);
+            assert(start_vaddr >= 0);
+            assert(start_paddr >= 0);
+            assert(end_vaddr >= 0);
+            assert(page_size > 0);
+            assert(start_vaddr % page_size == 0);
+            if planned.outcome == WalkOutcome::Complete {
+                assert(walk_complete_log_contract(
+                    page_size as int,
+                    level as int,
+                    level_span(page_size as int, level as int),
+                    max_block_level as int,
+                    allow_huge,
+                    start_vaddr as int,
+                    start_paddr as int,
+                    end_vaddr as int,
+                    planned.log@,
+                ));
+                lemma_level1_leaf_plan_matches_log(
+                    page_size as int,
+                    level_bits@,
+                    max_block_level as int,
+                    allow_huge,
+                    start_vaddr as int,
+                    start_paddr as int,
+                    end_vaddr as int,
+                    planned.log@,
+                );
+                assert(level1_leaves == recursive_leaf_plan(
+                    level as int,
+                    page_size as int,
+                    level_bits@,
+                    max_block_level as int,
+                    allow_huge,
+                    start_vaddr as int,
+                    start_paddr as int,
+                    end_vaddr as int,
+                ));
+            } else {
+                match planned.outcome {
+                    WalkOutcome::Complete => {}
+                    WalkOutcome::Callback { .. } => {
+                        assert((*callback_error) is Some);
+                    }
+                    WalkOutcome::VirtualAddressOverflow { base, advance, .. } => {
+                        assert((*callback_error) is None);
+                        assert(base as int + advance as int > usize::MAX as int);
+                    }
+                    WalkOutcome::PhysicalAddressOverflow { base, advance, .. } => {
+                        assert((*callback_error) is None);
+                        assert(base as int + advance as int > usize::MAX as int);
+                    }
+                }
+            }
+            assert(recursive_leaf_coverage_contract(
+                page_size as int,
+                level as int,
+                level_bits@,
+                max_block_level as int,
+                allow_huge,
+                start_vaddr as int,
+                start_paddr as int,
+                end_vaddr as int,
+                outcome,
+                (*callback_error) is Some,
+                level1_leaves,
+            ));
+        }
+        return {
+            proof_with! { leaves: Ghost(level1_leaves) }
+            LeafWalkResult { outcome }
+        };
+    }
+    let level_size = level_size(page_size, level_bits, level);
+    #[cfg(verus_only)]
+    proof! {
+        crate::verification::lemma_approved_level_span(
+            page_size as int,
+            level_bits@,
+            level as int,
+        );
+        crate::verification::lemma_level_span_levels(
+            page_size as int,
+            level_bits@,
+            level as int,
+        );
+        crate::verification::lemma_level_span_multiple(
+            page_size as int,
+            level_bits@,
+            level as int,
+        );
+        assert(level_size as int == level_span(page_size as int, level as int));
+        assert(level_size as int % page_size as int == 0);
+        assert(level > 1);
+    }
+    let mut vaddr = start_vaddr;
+    let mut paddr = start_paddr;
+    #[cfg(verus_only)]
+    proof_decl! {
+        let ghost mut leaves: Seq<(int, int, int, int, int, bool)> = Seq::empty();
+    }
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(
+            invariant
+                approved_geometry(page_size as int, level_bits@),
+                usize::BITS == 64,
+                1 <= level && level <= level_bits@.len(),
+                start_vaddr == range.start_vaddr,
+                start_paddr == range.start_paddr,
+                end_vaddr == range.end_vaddr,
+                max_block_level == policy.max_block_level,
+                allow_huge == policy.allow_huge,
+                (*callback_error) is None,
+                page_size > 0,
+                level > 1,
+                level_size > 0,
+                level_size as int == level_span(page_size as int, level as int),
+                level_size as int % page_size as int == 0,
+                vaddr <= end_vaddr,
+                vaddr as int - start_vaddr as int == paddr as int - start_paddr as int,
+                vaddr < end_vaddr ==> vaddr % page_size == 0,
+                leaves.add(recursive_leaf_plan(
+                    level as int,
+                    page_size as int,
+                    level_bits@,
+                    max_block_level as int,
+                    allow_huge,
+                    vaddr as int,
+                    paddr as int,
+                    end_vaddr as int,
+                )) == recursive_leaf_plan(
+                    level as int,
+                    page_size as int,
+                    level_bits@,
+                    max_block_level as int,
+                    allow_huge,
+                    start_vaddr as int,
+                    start_paddr as int,
+                    end_vaddr as int,
+                ),
+            decreases
+                if vaddr < end_vaddr {
+                    end_vaddr - vaddr
+                } else {
+                    0
+                },
+        )
+    )]
+    while vaddr < end_vaddr {
+        let decision = decide_chunk(
+            level,
+            level_size,
+            max_block_level,
+            allow_huge,
+            vaddr,
+            paddr,
+            end_vaddr,
+        );
+        #[cfg(verus_only)]
+        proof! {
+            crate::verification::lemma_chunk_covered_props(
+                level_size as int,
+                vaddr as int,
+                end_vaddr as int,
+            );
+            assert(decision.covered as int == chunk_covered(
+                level_size as int,
+                vaddr as int,
+                end_vaddr as int,
+            ));
+            assert(decision.covered as int > 0);
+            assert(decision.covered as int <= end_vaddr as int - vaddr as int);
+            assert(decision.covered as int <= level_size as int - vaddr as int % level_size as int);
+            assert(decision.huge == chunk_huge(
+                level as int,
+                level_size as int,
+                max_block_level as int,
+                allow_huge,
+                vaddr as int,
+                paddr as int,
+                end_vaddr as int,
+            ));
+            assert(decision.leaf == (level == 1 || decision.huge));
+            if decision.huge {
+                assert(decision.covered == level_size);
+                assert(vaddr % level_size == 0);
+            }
+        }
+        if decision.leaf {
+            let chunk = PlannedChunk {
+                start_vaddr: vaddr,
+                start_paddr: paddr,
+                level_size,
+                covered: decision.covered,
+                huge: decision.huge,
+                leaf: decision.leaf,
+                table_end_vaddr: vaddr,
+            };
+            if let Err(error) = visitor.visit_leaf(level, chunk) {
+                *callback_error = Some(error);
+                #[cfg(verus_only)]
+                proof! {
+                    assert(recursive_leaf_coverage_contract(
+                        page_size as int,
+                        level as int,
+                        level_bits@,
+                        max_block_level as int,
+                        allow_huge,
+                        start_vaddr as int,
+                        start_paddr as int,
+                        end_vaddr as int,
+                        LeafWalkOutcome::Callback,
+                        (*callback_error) is Some,
+                        leaves,
+                    ));
+                }
+                return {
+                    proof_with! { leaves: Ghost(leaves) }
+                    LeafWalkResult {
+                        outcome: LeafWalkOutcome::Callback,
+                    }
+                };
+            }
+            let next_vaddr = match vaddr.checked_add(level_size) {
+                Some(next) => next,
+                None => {
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(vaddr as int + level_size as int > usize::MAX as int);
+                        assert(recursive_leaf_coverage_contract(
+                            page_size as int,
+                            level as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            start_vaddr as int,
+                            start_paddr as int,
+                            end_vaddr as int,
+                            LeafWalkOutcome::VirtualAddressOverflow {
+                                base: vaddr,
+                                advance: level_size,
+                            },
+                            (*callback_error) is Some,
+                            leaves,
+                        ));
+                    }
+                    return {
+                        proof_with! { leaves: Ghost(leaves) }
+                        LeafWalkResult {
+                            outcome: LeafWalkOutcome::VirtualAddressOverflow {
+                                base: vaddr,
+                                advance: level_size,
+                            },
+                        }
+                    };
+                }
+            };
+            let next_paddr = match paddr.checked_add(level_size) {
+                Some(next) => next,
+                None => {
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(paddr as int + level_size as int > usize::MAX as int);
+                        assert(recursive_leaf_coverage_contract(
+                            page_size as int,
+                            level as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            start_vaddr as int,
+                            start_paddr as int,
+                            end_vaddr as int,
+                            LeafWalkOutcome::PhysicalAddressOverflow {
+                                base: paddr,
+                                advance: level_size,
+                            },
+                            (*callback_error) is Some,
+                            leaves,
+                        ));
+                    }
+                    return {
+                        proof_with! { leaves: Ghost(leaves) }
+                        LeafWalkResult {
+                            outcome: LeafWalkOutcome::PhysicalAddressOverflow {
+                                base: paddr,
+                                advance: level_size,
+                            },
+                        }
+                    };
+                }
+            };
+            vaddr = next_vaddr;
+            paddr = next_paddr;
+            #[cfg(verus_only)]
+            proof! {
+                let head = seq![leaf_view(level as int, chunk)];
+                let plan_next = recursive_leaf_plan(
+                    level as int,
+                    page_size as int,
+                    level_bits@,
+                    max_block_level as int,
+                    allow_huge,
+                    vaddr as int,
+                    paddr as int,
+                    end_vaddr as int,
+                );
+                assert(vaddr as int == chunk.start_vaddr as int + level_size as int);
+                assert(paddr as int == chunk.start_paddr as int + level_size as int);
+                assert(recursive_leaf_plan(
+                    level as int,
+                    page_size as int,
+                    level_bits@,
+                    max_block_level as int,
+                    allow_huge,
+                    chunk.start_vaddr as int,
+                    chunk.start_paddr as int,
+                    end_vaddr as int,
+                ) == head.add(plan_next));
+                let old_leaves = leaves;
+                leaves = leaves.add(head);
+                vstd::seq_lib::lemma_concat_associative(old_leaves, head, plan_next);
+                assert(leaves.add(plan_next) == recursive_leaf_plan(
+                    level as int,
+                    page_size as int,
+                    level_bits@,
+                    max_block_level as int,
+                    allow_huge,
+                    start_vaddr as int,
+                    start_paddr as int,
+                    end_vaddr as int,
+                ));
+                assert(vaddr <= end_vaddr);
+                assert(vaddr as int - start_vaddr as int == paddr as int - start_paddr as int);
+                if vaddr < end_vaddr {
+                    assert(chunk.start_vaddr as int % page_size as int == 0);
+                    lemma_mod_adds(
+                        chunk.start_vaddr as int,
+                        level_size as int,
+                        page_size as int,
+                    );
+                    assert(vaddr as int
+                        == chunk.start_vaddr as int + level_size as int);
+                    assert(vaddr % page_size == 0);
+                }
+            }
+        } else {
+            let table_end_vaddr = match vaddr.checked_add(decision.covered) {
+                Some(end) => end,
+                None => {
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(vaddr as int + decision.covered as int > usize::MAX as int);
+                        assert(recursive_leaf_coverage_contract(
+                            page_size as int,
+                            level as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            start_vaddr as int,
+                            start_paddr as int,
+                            end_vaddr as int,
+                            LeafWalkOutcome::VirtualAddressOverflow {
+                                base: vaddr,
+                                advance: decision.covered,
+                            },
+                            (*callback_error) is Some,
+                            leaves,
+                        ));
+                    }
+                    return {
+                        proof_with! { leaves: Ghost(leaves) }
+                        LeafWalkResult {
+                            outcome: LeafWalkOutcome::VirtualAddressOverflow {
+                                base: vaddr,
+                                advance: decision.covered,
+                            },
+                        }
+                    };
+                }
+            };
+            let chunk = PlannedChunk {
+                start_vaddr: vaddr,
+                start_paddr: paddr,
+                level_size,
+                covered: decision.covered,
+                huge: decision.huge,
+                leaf: decision.leaf,
+                table_end_vaddr,
+            };
+            let child = child_transition(level, vaddr, paddr, table_end_vaddr);
+            let parent = match visitor.enter_table(level, chunk) {
+                Ok(parent) => parent,
+                Err(error) => {
+                    *callback_error = Some(error);
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(recursive_leaf_coverage_contract(
+                            page_size as int,
+                            level as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            start_vaddr as int,
+                            start_paddr as int,
+                            end_vaddr as int,
+                            LeafWalkOutcome::Callback,
+                            (*callback_error) is Some,
+                            leaves,
+                        ));
+                    }
+                    return {
+                        proof_with! { leaves: Ghost(leaves) }
+                        LeafWalkResult {
+                            outcome: LeafWalkOutcome::Callback,
+                        }
+                    };
+                }
+            };
+            let child_result = for_each_recursive_leaf(
+                child.level,
+                page_size,
+                level_bits,
+                policy,
+                WalkRange {
+                    start_vaddr: child.start_vaddr,
+                    start_paddr: child.start_paddr,
+                    end_vaddr: child.end_vaddr,
+                },
+                callback_error,
+                visitor,
+            );
+            visitor.leave_table(parent);
+            match child_result.outcome {
+                LeafWalkOutcome::Complete => {
+                    let next_paddr = match paddr.checked_add(decision.covered) {
+                        Some(next) => next,
+                        None => {
+                            #[cfg(verus_only)]
+                            proof! {
+                                assert(paddr as int + decision.covered as int > usize::MAX as int);
+                                assert(recursive_leaf_coverage_contract(
+                                    page_size as int,
+                                    level as int,
+                                    level_bits@,
+                                    max_block_level as int,
+                                    allow_huge,
+                                    start_vaddr as int,
+                                    start_paddr as int,
+                                    end_vaddr as int,
+                                    LeafWalkOutcome::PhysicalAddressOverflow {
+                                        base: paddr,
+                                        advance: decision.covered,
+                                    },
+                                    (*callback_error) is Some,
+                                    leaves,
+                                ));
+                            }
+                            return {
+                                proof_with! { leaves: Ghost(leaves) }
+                                LeafWalkResult {
+                                    outcome: LeafWalkOutcome::PhysicalAddressOverflow {
+                                        base: paddr,
+                                        advance: decision.covered,
+                                    },
+                                }
+                            };
+                        }
+                    };
+                    vaddr = table_end_vaddr;
+                    paddr = next_paddr;
+                    #[cfg(verus_only)]
+                    proof! {
+                        let child_plan = recursive_leaf_plan(
+                            child.level as int,
+                            page_size as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            child.start_vaddr as int,
+                            child.start_paddr as int,
+                            child.end_vaddr as int,
+                        );
+                        assert(child_result.leaves@ == child_plan);
+                        let rest_plan = recursive_leaf_plan(
+                            level as int,
+                            page_size as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            vaddr as int,
+                            paddr as int,
+                            end_vaddr as int,
+                        );
+                        assert(vaddr as int == chunk.start_vaddr as int + decision.covered as int);
+                        assert(paddr as int == chunk.start_paddr as int + decision.covered as int);
+                        assert(recursive_leaf_plan(
+                            level as int,
+                            page_size as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            chunk.start_vaddr as int,
+                            chunk.start_paddr as int,
+                            end_vaddr as int,
+                        ) == child_plan.add(rest_plan));
+                        let old_leaves = leaves;
+                        leaves = leaves.add(child_result.leaves@);
+                        vstd::seq_lib::lemma_concat_associative(old_leaves, child_plan, rest_plan);
+                        assert(leaves.add(rest_plan) == recursive_leaf_plan(
+                            level as int,
+                            page_size as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            start_vaddr as int,
+                            start_paddr as int,
+                            end_vaddr as int,
+                        ));
+                        assert(vaddr <= end_vaddr);
+                        assert(vaddr as int - start_vaddr as int == paddr as int - start_paddr as int);
+                        if vaddr < end_vaddr {
+                            assert(chunk.start_vaddr as int % page_size as int == 0);
+                            lemma_chunk_covered_props(
+                                level_size as int,
+                                chunk.start_vaddr as int,
+                                end_vaddr as int,
+                            );
+                            assert(decision.covered as int
+                                == level_size as int - chunk.start_vaddr as int % level_size as int);
+                            assert(vaddr as int
+                                == entry_boundary(chunk.start_vaddr as int, level_size as int));
+                            lemma_boundary_page_aligned(
+                                chunk.start_vaddr as int,
+                                level_size as int,
+                                page_size as int,
+                            );
+                            assert(vaddr % page_size == 0);
+                        }
+                    }
+                }
+                other => {
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(recursive_leaf_coverage_contract(
+                            page_size as int,
+                            level as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            start_vaddr as int,
+                            start_paddr as int,
+                            end_vaddr as int,
+                            other,
+                            (*callback_error) is Some,
+                            leaves,
+                        ));
+                    }
+                    return {
+                        proof_with! { leaves: Ghost(leaves) }
+                        LeafWalkResult { outcome: other }
+                    };
+                }
+            }
+        }
+    }
+    #[cfg(verus_only)]
+    proof! {
+        assert(vaddr == end_vaddr);
+        assert(recursive_leaf_plan(
+            level as int,
+            page_size as int,
+            level_bits@,
+            max_block_level as int,
+            allow_huge,
+            vaddr as int,
+            paddr as int,
+            end_vaddr as int,
+        ) == Seq::empty());
+        assert(leaves == recursive_leaf_plan(
+            level as int,
+            page_size as int,
+            level_bits@,
+            max_block_level as int,
+            allow_huge,
+            start_vaddr as int,
+            start_paddr as int,
+            end_vaddr as int,
+        ));
+        assert(recursive_leaf_coverage_contract(
+            page_size as int,
+            level as int,
+            level_bits@,
+            max_block_level as int,
+            allow_huge,
+            start_vaddr as int,
+            start_paddr as int,
+            end_vaddr as int,
+            LeafWalkOutcome::Complete,
+            (*callback_error) is Some,
+            leaves,
+        ));
+    }
+    {
+        proof_with! { leaves: Ghost(leaves) }
+        LeafWalkResult {
+            outcome: LeafWalkOutcome::Complete,
+        }
+    }
 }
 
 /// Counts one new child-table frame per descended chunk, including descendants.
@@ -1085,6 +1906,10 @@ pub(crate) fn table_frames(
         allow_huge,
     } = policy;
     #[cfg(verus_only)]
+    proof_decl! {
+        let ghost bits = level_bits@;
+    }
+    #[cfg(verus_only)]
     proof! {
         assert(start_vaddr == range.start_vaddr);
         assert(start_paddr == range.start_paddr);
@@ -1098,7 +1923,7 @@ pub(crate) fn table_frames(
             crate::verification::lemma_table_count_zero(
                 level as int,
                 page_size as int,
-                level_bits@,
+                bits,
                 max_block_level as int,
                 allow_huge,
                 start_vaddr as int,
@@ -1113,7 +1938,7 @@ pub(crate) fn table_frames(
         assert(level > 1);
         crate::verification::lemma_approved_level_span(
             page_size as int,
-            level_bits@,
+            bits,
             level as int,
         );
     }
@@ -1126,9 +1951,10 @@ pub(crate) fn table_frames(
         feature = "verus",
         verus_spec(
             invariant
-                approved_geometry(page_size as int, level_bits@),
+                bits == level_bits@,
+                approved_geometry(page_size as int, bits),
                 usize::BITS == 64,
-                1 <= level && level <= level_bits@.len(),
+                1 <= level && level <= bits.len(),
                 start_vaddr == range.start_vaddr,
                 start_paddr == range.start_paddr,
                 end_vaddr == range.end_vaddr,
@@ -1145,7 +1971,7 @@ pub(crate) fn table_frames(
                 frames as int + table_count(
                     level as int,
                     page_size as int,
-                    level_bits@,
+                    bits,
                     max_block_level as int,
                     allow_huge,
                     vaddr as int,
@@ -1154,7 +1980,7 @@ pub(crate) fn table_frames(
                 ) == table_count(
                     level as int,
                     page_size as int,
-                    level_bits@,
+                    bits,
                     max_block_level as int,
                     allow_huge,
                     start_vaddr as int,
@@ -1196,7 +2022,7 @@ pub(crate) fn table_frames(
             crate::verification::lemma_table_count_step(
                 level as int,
                 page_size as int,
-                level_bits@,
+                bits,
                 max_block_level as int,
                 allow_huge,
                 vaddr as int,
@@ -1220,7 +2046,7 @@ pub(crate) fn table_frames(
                 assert(table_count(
                     level as int,
                     page_size as int,
-                    level_bits@,
+                    bits,
                     max_block_level as int,
                     allow_huge,
                     vaddr as int,
@@ -1229,7 +2055,7 @@ pub(crate) fn table_frames(
                 ) == table_count(
                     level as int,
                     page_size as int,
-                    level_bits@,
+                    bits,
                     max_block_level as int,
                     allow_huge,
                     vaddr as int + level_size as int,
@@ -1246,7 +2072,7 @@ pub(crate) fn table_frames(
                 assert(table_count(
                     level as int,
                     page_size as int,
-                    level_bits@,
+                    bits,
                     max_block_level as int,
                     allow_huge,
                     vaddr as int,
@@ -1255,7 +2081,7 @@ pub(crate) fn table_frames(
                 ) == 1 + table_count(
                     level as int - 1,
                     page_size as int,
-                    level_bits@,
+                    bits,
                     max_block_level as int,
                     allow_huge,
                     vaddr as int,
@@ -1264,7 +2090,7 @@ pub(crate) fn table_frames(
                 ) + table_count(
                     level as int,
                     page_size as int,
-                    level_bits@,
+                    bits,
                     max_block_level as int,
                     allow_huge,
                     vaddr as int + decision.covered as int,
@@ -1319,20 +2145,29 @@ pub(crate) fn table_frames(
             proof! {
                 assert(level > 1);
                 assert(level - 1 >= 1);
-                assert(level - 1 <= level_bits@.len());
+                assert(level - 1 <= bits.len());
+                assert(level <= usize::BITS);
                 assert(vaddr <= child_end);
                 assert(child_end <= end_vaddr);
                 assert(vaddr % page_size == 0);
             }
+            let child = child_transition(level, vaddr, paddr, child_end);
+            #[cfg(verus_only)]
+            proof! {
+                assert(child.level == level - 1);
+                assert(child.start_vaddr == vaddr);
+                assert(child.start_paddr == paddr);
+                assert(child.end_vaddr == child_end);
+            }
             let descendants = table_frames(
-                level - 1,
+                child.level,
                 page_size,
                 level_bits,
                 policy,
                 WalkRange {
-                    start_vaddr: vaddr,
-                    start_paddr: paddr,
-                    end_vaddr: child_end,
+                    start_vaddr: child.start_vaddr,
+                    start_paddr: child.start_paddr,
+                    end_vaddr: child.end_vaddr,
                 },
             )?;
             #[cfg(verus_only)]
@@ -1340,7 +2175,7 @@ pub(crate) fn table_frames(
                 assert(descendants as int == table_count(
                     level as int - 1,
                     page_size as int,
-                    level_bits@,
+                    bits,
                     max_block_level as int,
                     allow_huge,
                     vaddr as int,
@@ -1415,7 +2250,7 @@ pub(crate) fn table_frames(
                 assert(frames as int + table_count(
                     level as int,
                     page_size as int,
-                    level_bits@,
+                    bits,
                     max_block_level as int,
                     allow_huge,
                     vaddr as int,
@@ -1424,7 +2259,7 @@ pub(crate) fn table_frames(
                 ) == table_count(
                     level as int,
                     page_size as int,
-                    level_bits@,
+                    bits,
                     max_block_level as int,
                     allow_huge,
                     start_vaddr as int,
@@ -1440,7 +2275,7 @@ pub(crate) fn table_frames(
         crate::verification::lemma_table_count_zero(
             level as int,
             page_size as int,
-            level_bits@,
+            bits,
             max_block_level as int,
             allow_huge,
             vaddr as int,
@@ -1450,7 +2285,7 @@ pub(crate) fn table_frames(
         assert(table_count(
             level as int,
             page_size as int,
-            level_bits@,
+            bits,
             max_block_level as int,
             allow_huge,
             vaddr as int,
@@ -1460,7 +2295,7 @@ pub(crate) fn table_frames(
         assert(frames as int == table_count(
             level as int,
             page_size as int,
-            level_bits@,
+            bits,
             max_block_level as int,
             allow_huge,
             start_vaddr as int,
