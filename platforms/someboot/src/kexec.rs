@@ -34,6 +34,7 @@ mod memory;
 
 use core::mem::size_of;
 
+/// Completes the handoff by retiring validated ranges into the allocator.
 pub use memory::complete_boot_takeover;
 
 use crate::{
@@ -47,8 +48,11 @@ pub const WINDOW_SIZE: usize = 8192;
 /// Required alignment of the handoff window.
 pub const WINDOW_ALIGN: usize = 4096;
 
+/// Magic identifying a StarryOS kexec handoff record.
 pub const RECORD_MAGIC: u64 = 0x5342_4B45_5845_4331; // "SBKEXEC1"
+/// Version of the handoff record wire format.
 pub const RECORD_VERSION: u32 = 1;
+/// Version of the [`KexecBootInfo`] handoff ABI.
 pub const RECORD_ABI: u32 = 1;
 
 const HEADER_SIZE: usize = 104;
@@ -67,54 +71,83 @@ pub const MAX_CMDLINE: usize = 4095;
 pub const NOTE_NAME: &[u8] = b"StarryOS\0";
 /// The link-time load base; hot relocations convert `r_offset` with it.
 pub const VM_LOAD_ADDRESS: usize = crate::consts::VM_LOAD_ADDRESS;
+/// ELF note type for the StarryOS hot-entry declaration.
 pub const NOTE_TYPE: u32 = 0x5354_4B58;
+/// Version encoded in the StarryOS hot-entry ELF note.
 pub const NOTE_VERSION: u16 = 1;
+/// Size of the payload in the StarryOS hot-entry ELF note.
 pub const NOTE_DESC_SIZE: u16 = 24;
+/// Magic value in the StarryOS hot-entry ELF note payload.
 pub const NOTE_MAGIC: u32 = 0x4B45_5843;
+/// Flag marking a hot-entry declaration in the StarryOS ELF note.
 pub const NOTE_FLAG_HOT_ENTRY: u16 = 1;
+/// ELF machine identifier for AArch64.
 pub const MACHINE_AARCH64: u16 = 183;
+/// ELF machine identifier for RISC-V64.
 pub const MACHINE_RISCV64: u16 = 243;
 
 /// Memory descriptor kinds in [`KexecBootInfo::map`].
 pub mod map_kind {
+    /// Unused or free physical memory.
     pub const FREE: u32 = 0;
+    /// General-purpose RAM.
     pub const RAM: u32 = 1;
+    /// Range covered by the running kernel image.
     pub const KIMAGE: u32 = 2;
+    /// Firmware-reserved or unavailable memory.
     pub const RESERVED: u32 = 3;
+    /// Memory-mapped device registers.
     pub const MMIO: u32 = 4;
+    /// Per-CPU runtime data.
     pub const PER_CPU: u32 = 5;
+    /// Boot data that must stay pinned until handoff completes.
     pub const BOOT_DATA: u32 = 6;
+    /// Boot memory that can be reclaimed after handoff.
     pub const RECLAIMABLE: u32 = 7;
 }
 
 /// Reasons a hot record is rejected before any state is published.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum KexecError {
+    /// The handoff window is not aligned to [`WINDOW_ALIGN`].
     #[error("kexec handoff window is not aligned")]
     UnalignedWindow,
+    /// The record magic does not match [`RECORD_MAGIC`].
     #[error("kexec handoff record magic is invalid")]
     InvalidMagic,
+    /// The record wire version does not match [`RECORD_VERSION`].
     #[error("kexec handoff record version is unsupported")]
     UnsupportedVersion,
+    /// The record ABI version does not match [`RECORD_ABI`].
     #[error("kexec handoff ABI is unsupported")]
     UnsupportedAbi,
+    /// The record is shorter than its header.
     #[error("kexec handoff record is truncated")]
     Truncated,
+    /// The encoded size is inconsistent with the fixed window layout.
     #[error("kexec handoff record size is invalid")]
     InvalidSize,
+    /// A record field is outside its accepted range.
     #[error("kexec handoff field is out of range")]
     InvalidField,
+    /// The command line bytes are invalid.
     #[error("kexec handoff command line is invalid")]
     InvalidCommandLine,
+    /// The memory map or reclaim list exceeds its fixed capacity.
     #[error("kexec handoff memory map capacity is exceeded")]
     Capacity,
 }
 
+/// One physical memory range and its [`map_kind`] classification.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MapEntry {
+    /// Physical start address of the range.
     pub start: u64,
+    /// Length of the range in bytes.
     pub len: u64,
+    /// One of the [`map_kind`] constants.
     pub kind: u32,
+    /// Reserved for future use; must be zero.
     pub reserved: u32,
 }
 
@@ -131,9 +164,12 @@ impl MapEntry {
     };
 }
 
+/// A physical range owned by the outgoing kernel that the receiver may retire.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReclaimRange {
+    /// Physical start address of the range.
     pub start: u64,
+    /// Length of the range in bytes.
     pub len: u64,
 }
 
@@ -144,20 +180,32 @@ impl ReclaimRange {
 /// Decoded, validated hot-handoff record.
 #[derive(Clone, Debug)]
 pub struct KexecBootInfo {
+    /// Physical range of the loaded target image.
     pub image: PhysicalRange,
+    /// Physical address of the hot entry point.
     pub entry: u64,
+    /// Physical range of the relative relocation table.
     pub rela: PhysicalRange,
+    /// Physical range of the saved FDT.
     pub fdt: PhysicalRange,
+    /// Physical range of the optional initramfs archive.
     pub initrd: PhysicalRange,
+    /// Number of valid command-line bytes in [`Self::cmdline`].
     pub cmdline_len: u32,
+    /// Number of valid entries in [`Self::map`].
     pub map_len: u32,
+    /// Number of valid entries in [`Self::reclaim`].
     pub reclaim_len: u32,
+    /// NUL-padded command-line bytes.
     pub cmdline: [u8; MAX_CMDLINE],
+    /// Memory map entries that describe the receiver's boot memory.
     pub map: [MapEntry; MAX_MAP_ENTRIES],
+    /// Ranges the outgoing kernel is retiring for later reclamation.
     pub reclaim: [ReclaimRange; MAX_RECLAIM_RANGES],
 }
 
 impl KexecBootInfo {
+    /// Returns an empty record with zeroed lengths and ranges.
     pub const fn empty() -> Self {
         Self {
             image: PhysicalRange::new(0, 0),
@@ -174,6 +222,7 @@ impl KexecBootInfo {
         }
     }
 
+    /// Replaces the record's command line after validating printable bytes.
     pub fn set_cmdline(&mut self, cmdline: &[u8]) -> Result<(), KexecError> {
         if cmdline.len() > MAX_CMDLINE || cmdline.iter().any(|byte| !valid_cmdline_byte(*byte)) {
             return Err(KexecError::InvalidCommandLine);
@@ -186,6 +235,7 @@ impl KexecBootInfo {
         Ok(())
     }
 
+    /// Returns the validated command line as UTF-8 text.
     pub fn cmdline(&self) -> Result<&str, KexecError> {
         let bytes = self
             .cmdline
@@ -194,6 +244,7 @@ impl KexecBootInfo {
         core::str::from_utf8(bytes).map_err(|_| KexecError::InvalidCommandLine)
     }
 
+    /// Appends a memory-map entry if the record has capacity.
     pub fn push_map(&mut self, entry: MapEntry) -> Result<(), KexecError> {
         if entry.len == 0 || entry.start.checked_add(entry.len).is_none() {
             return Err(KexecError::InvalidField);
@@ -206,6 +257,7 @@ impl KexecBootInfo {
         Ok(())
     }
 
+    /// Appends a reclaim range if the record has capacity.
     pub fn push_reclaim(&mut self, range: PhysicalRange) -> Result<(), KexecError> {
         if range.len == 0 || range.start.checked_add(range.len).is_none() {
             return Err(KexecError::InvalidField);
@@ -221,6 +273,7 @@ impl KexecBootInfo {
         Ok(())
     }
 
+    /// Returns the encoded record size in bytes, including its header and payload.
     pub fn encoded_len(&self) -> Result<usize, KexecError> {
         if self.map_len as usize > MAX_MAP_ENTRIES
             || self.reclaim_len as usize > MAX_RECLAIM_RANGES
@@ -555,10 +608,12 @@ pub fn cmdline() -> Option<&'static str> {
     record().and_then(|record| record.cmdline().ok())
 }
 
+/// Returns the physical range of the initramfs inherited from the previous kernel.
 pub fn initrd() -> PhysicalRange {
     record().map_or(PhysicalRange::new(0, 0), |record| record.initrd)
 }
 
+/// Returns the physical range of the FDT saved for this kernel.
 pub fn fdt() -> PhysicalRange {
     record().map_or(PhysicalRange::new(0, 0), |record| record.fdt)
 }
