@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(starry-system-qemu C)
 
-include("${CMAKE_CURRENT_LIST_DIR}/../../../common/cmake/starry_system_test_runner.cmake")
+include("${AXBUILD_HOST_ASSETS}/cmake/starry_system_test_runner.cmake")
 
 file(GLOB_RECURSE STARRY_SYSTEM_PROJECTS
     RELATIVE "${CMAKE_CURRENT_LIST_DIR}"
@@ -47,6 +47,8 @@ foreach(STARRY_SYSTEM_SUBCASE IN LISTS STARRY_SYSTEM_SELECTED_SUBCASES)
     if(NOT STARRY_SYSTEM_SUBCASE IN_LIST STARRY_SYSTEM_SUBCASES)
         message(FATAL_ERROR "unknown grouped C subcase: ${STARRY_SYSTEM_SUBCASE}")
     endif()
+    # The runner derives fixture requirements from the installed binaries,
+    # so a single selected project uses the same setup as the full suite.
     add_subdirectory("${STARRY_SYSTEM_SOURCE_${STARRY_SYSTEM_SUBCASE}}"
                      "${STARRY_SYSTEM_SUBCASE}")
 endforeach()

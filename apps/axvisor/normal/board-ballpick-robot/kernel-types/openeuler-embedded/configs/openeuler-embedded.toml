@@ -12,7 +12,7 @@ kernel_load_addr = 0x8020_0000
 kernel_path = "/guest/openeuler/openEuler-24.03-LTS-SP3"
 dtb_load_addr = 0x8000_0000
 cmdline = "console=ttyAMA0 earlycon=pl011,0x09000000 root=/dev/vda rw rootwait rootfstype=ext4 devtmpfs.mount=1 loglevel=7"
-memory_regions = [[0x8000_0000, 0x4000_0000, 0x7, 0]]
+memory_regions = [{ gpa = 0x8000_0000, size = 0x4000_0000 }]
 
 [devices]
 passthrough = []

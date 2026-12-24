@@ -7,6 +7,7 @@ publish = false
 
 [features]
 default = ["arceos"]
+debugcon-smoke = ["arceos", "dep:some-serial"]
 arceos = ["dep:ax-std", "ax-std/arceos"]
 loong-efi-cmdline-smoke = ["cmdline-smoke", "ax-std/efi", "dep:someboot"]
 loong-efi-initramfs-smoke = ["loong-efi-cmdline-smoke", "initramfs-smoke"]
@@ -29,3 +30,11 @@ ax-alloc = { workspace = true, optional = true }
 name = "loongarch64-efi-reclaim"
 target = "loongarch64-unknown-linux-musl"
 features = ["loong-efi-smoke"]
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+some-serial = { workspace = true, optional = true }
+
+[[package.metadata.clippy.configurations]]
+name = "x86_64-debugcon"
+target = "x86_64-unknown-linux-musl"
+features = ["debugcon-smoke"]

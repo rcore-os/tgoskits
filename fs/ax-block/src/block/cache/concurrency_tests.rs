@@ -15,29 +15,38 @@ use crate::{BlockError, BlockResult, block::BlockDevice};
 
 #[test]
 fn blocked_writeback_allows_other_folios_and_keeps_redirty() {
+    for (pages, slots) in [(1, 1), (3, 8)] {
+        check_redirty_during_writeback(pages, slots);
+    }
+}
+
+fn check_redirty_during_writeback(pages: usize, slots: usize) {
     let tree = Arc::new(BlockAddressSpace::with_capacity(
         FolioGeometry::new(512).unwrap(),
-        4,
+        pages * 2 + 1,
     ));
     let mut device = Device::new();
-    tree.write_buffered(&mut device, 0, 1, &[0x11; 512])
+    for page in 0..pages {
+        tree.write_buffered(
+            &mut device,
+            page as u64 * 8,
+            slots as u64,
+            &[0x11; 4096][..slots * 512],
+        )
         .unwrap();
+    }
     let (mut paused, entered, resume) = device.paused_write(false);
     let worker_tree = Arc::clone(&tree);
     let worker = thread::spawn(move || worker_tree.writeback_dirty(&mut paused, None));
-    entered.recv_timeout(Duration::from_secs(2)).unwrap();
-    assert_eq!(
-        tree.allocated_frames(),
-        2,
-        "resident and snapshot both consume budget"
-    );
+    let submitted = entered.recv_timeout(Duration::from_secs(2)).unwrap();
+    let used = tree.allocated_frames();
 
     let (finished, progress) = mpsc::sync_channel(1);
     let change_tree = Arc::clone(&tree);
     let mut change_device = device.clone();
     let changer = thread::spawn(move || {
         change_tree
-            .write_buffered(&mut change_device, 8, 1, &[0x22; 512])
+            .write_buffered(&mut change_device, pages as u64 * 8, 1, &[0x22; 512])
             .unwrap();
         change_tree
             .write_buffered(&mut change_device, 0, 1, &[0x33; 512])
@@ -55,6 +64,12 @@ fn blocked_writeback_allows_other_folios_and_keeps_redirty() {
     resume.send(()).unwrap();
     worker.join().unwrap().unwrap();
     changer.join().unwrap();
+    assert_eq!(
+        submitted,
+        pages * slots * 512,
+        "expected a single contiguous write"
+    );
+    assert_eq!(used, pages * 2, "resident and snapshot both consume budget");
     assert!(
         progressed.is_ok(),
         "unrelated writes and redirty must finish during I/O"
@@ -66,7 +81,7 @@ fn blocked_writeback_allows_other_folios_and_keeps_redirty() {
     tree.writeback_dirty(&mut device, None).unwrap();
     assert_eq!(&device.storage.lock().unwrap()[..512], &[0x33; 512]);
     assert!(!tree.has_dirty());
-    assert_eq!(tree.allocated_frames(), 2);
+    assert_eq!(tree.allocated_frames(), pages + 1);
 }
 
 #[test]
@@ -129,7 +144,7 @@ struct Device {
 }
 
 struct Pause {
-    entered: SyncSender<()>,
+    entered: SyncSender<usize>,
     resume: Mutex<Receiver<()>>,
     fail: bool,
 }
@@ -142,7 +157,7 @@ impl Device {
         }
     }
 
-    fn paused_write(&self, fail: bool) -> (Self, Receiver<()>, SyncSender<()>) {
+    fn paused_write(&self, fail: bool) -> (Self, Receiver<usize>, SyncSender<()>) {
         let (entered, observation) = mpsc::sync_channel(1);
         let (resume, wait) = mpsc::sync_channel(1);
         (
@@ -179,7 +194,7 @@ impl BlockDevice for Device {
 
     fn write_block(&mut self, block: u64, src: &[u8]) -> BlockResult<()> {
         if let Some(pause) = self.pause.take() {
-            pause.entered.send(()).unwrap();
+            pause.entered.send(src.len()).unwrap();
             pause.resume.lock().unwrap().recv().unwrap();
             if pause.fail {
                 return Err(BlockError::Io);

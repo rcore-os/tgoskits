@@ -1,6 +1,7 @@
 //! Task-context wait and notification helpers for the block runtime.
 
 use alloc::{sync::Arc, vec::Vec};
+use core::time::Duration;
 
 use crate::{
     BlockError, BlockResult,
@@ -37,6 +38,15 @@ impl TaskWaiters {
     /// This function is task-context only. `should_wait` must only observe the
     /// state whose publisher calls [`notify_all`](Self::notify_all).
     pub fn wait_while(&self, should_wait: impl FnOnce() -> bool) -> BlockResult {
+        self.wait_while_until(None, should_wait)
+    }
+
+    /// Like `wait_while`, with an optional absolute monotonic deadline.
+    pub(crate) fn wait_while_until(
+        &self,
+        deadline: Option<Duration>,
+        should_wait: impl FnOnce() -> bool,
+    ) -> BlockResult {
         let runtime = runtime_ops()?;
         if !runtime.can_block() {
             return Err(BlockError::WouldBlock);
@@ -63,7 +73,15 @@ impl TaskWaiters {
                     hook();
                 }
             }
-            notification.wait();
+            if let Some(deadline) = deadline {
+                let remaining = deadline.saturating_sub(crate::os::monotonic_time());
+                if remaining.is_zero() || notification.wait_timeout(remaining) {
+                    self.remove(&notification);
+                    return Err(BlockError::TimedOut);
+                }
+            } else {
+                notification.wait();
+            }
         }
         self.remove(&notification);
         Ok(())

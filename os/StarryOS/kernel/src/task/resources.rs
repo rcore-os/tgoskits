@@ -7,8 +7,12 @@ use linux_raw_sys::general::{
     RLIMIT_STACK,
 };
 
-/// The maximum number of open files
+/// Default soft `RLIMIT_NOFILE` for a new process (Linux `INR_OPEN_CUR`).
 pub const AX_FILE_LIMIT: usize = 1024;
+
+/// System-wide hard ceiling on `RLIMIT_NOFILE` and descriptor table capacity,
+/// matching Linux `sysctl_nr_open` (`1024 * 1024`).
+pub const NR_OPEN: usize = 1024 * 1024;
 
 /// Default (and hard) `RLIMIT_MSGQUEUE`: the per-user byte ceiling on POSIX
 /// message queues, matching Linux `MQ_BYTES_MAX` (`include/uapi/linux/mqueue.h`,
@@ -58,7 +62,8 @@ impl Default for Rlimits {
         // get a consistent answer. USER_STACK_SIZE is kept in sync so the
         // advertised limit matches the mapped stack VMA.
         result[RLIMIT_STACK] = (crate::config::USER_STACK_SIZE as u64).into();
-        result[RLIMIT_NOFILE] = (AX_FILE_LIMIT as u64).into();
+        // Linux INIT_RLIMITS uses INR_OPEN_CUR and INR_OPEN_MAX respectively.
+        result[RLIMIT_NOFILE] = Rlimit::new(AX_FILE_LIMIT as u64, 4096);
         // Linux default: RLIMIT_DATA is unlimited
         result[RLIMIT_DATA] = Rlimit::new(u64::MAX, u64::MAX);
         result[RLIMIT_MEMLOCK] = Rlimit::new(MLOCK_LIMIT, MLOCK_LIMIT);
@@ -87,6 +92,7 @@ impl IndexMut<u32> for Rlimits {
 #[cfg(all(test, not(axtest)))]
 fn resource_limit_defaults_hold_for_test() -> bool {
     let mut limits = Rlimits::default();
+    let default_nofile = limits[RLIMIT_NOFILE];
     limits[RLIMIT_NOFILE] = Rlimit::new(7, 9);
 
     limits[RLIMIT_STACK].current == crate::config::USER_STACK_SIZE as u64
@@ -95,6 +101,8 @@ fn resource_limit_defaults_hold_for_test() -> bool {
         && limits[RLIMIT_DATA].max == u64::MAX
         && limits[RLIMIT_MEMLOCK].current == MLOCK_LIMIT
         && limits[RLIMIT_MEMLOCK].max == MLOCK_LIMIT
+        && default_nofile.current == 1024
+        && default_nofile.max == 4096
         && limits[RLIMIT_NOFILE].current == 7
         && limits[RLIMIT_NOFILE].max == 9
         && Rlimit::from(11).current == 11

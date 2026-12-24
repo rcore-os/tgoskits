@@ -10,22 +10,34 @@ use crate::{
     AxVmError, AxVmResult, OperationId, VmStatus,
     arch::current::{ArchNestedPageTable, CurrentArch},
     architecture::ArchOps,
-    guest_memory::{DecodeMemory, GuestRange, MappingLease, MemoryRevision, MemoryUpdate},
+    guest_memory::{
+        CommittedMappings, DecodeMemory, GuestRange, MemoryRevision, MemoryUpdate, OwnedRamUpdate,
+    },
     runtime::vcpus::VcpuCommand,
+    vm::stage2::Stage2Transaction,
 };
 
 /// Installation may have reached only some owners when it fails. This value
 /// remains attached to the run, preserving its root and all new backing leases.
 pub(super) struct PreparedMemoryUpdate {
     space: AddrSpace<ArchNestedPageTable>,
-    leases: Vec<MappingLease>,
     decode: Arc<DecodeMemory>,
-    revision: MemoryRevision,
     root: NestedPagingConfig,
+    pub(super) candidate: CommittedMappings,
+}
+
+enum TranslationChange<'a> {
+    Ram(&'a MemoryUpdate),
+    Bar,
+    HostWindows,
 }
 
 impl Owner {
-    fn prepare_memory_update(&self, update: MemoryUpdate) -> AxVmResult<PreparedMemoryUpdate> {
+    fn prepare_memory_update(
+        &self,
+        change: TranslationChange<'_>,
+        transaction: &Stage2Transaction,
+    ) -> AxVmResult<PreparedMemoryUpdate> {
         let run = self
             .run
             .as_ref()
@@ -36,136 +48,207 @@ impl Owner {
                 "an installed translation transaction still needs cleanup",
             ));
         }
-        let mut mappings = self
-            .vm
-            .resources
+        // Replay guard: the request must describe the run's published revision.
+        // A rejected request never reaches the translation table.
+        let committed = &run.committed;
+        let current = committed.revision();
+        if current != transaction.base {
+            return Err(AxVmError::StaleRevision {
+                expected: transaction.base,
+                current,
+            });
+        }
+        let revision = MemoryRevision {
+            run: run.id,
+            sequence: current.sequence.checked_add(1).ok_or_else(|| {
+                AxVmError::resource_unavailable("memory revision", "revision generation exhausted")
+            })?,
+        };
+        let candidate = match change {
+            TranslationChange::Ram(update) => committed.commit(update, revision)?,
+            TranslationChange::Bar => {
+                let mut candidate = committed.with_revision(revision);
+                let (owner, plan) = transaction
+                    .pci
+                    .as_ref()
+                    .expect("staged PCI write")
+                    .mapping();
+                candidate.set_bar(owner, plan)?;
+                candidate
+            }
+            TranslationChange::HostWindows => {
+                let mut candidate = committed.with_revision(revision);
+                candidate.activate_host_windows();
+                candidate
+            }
+        };
+        // The live table is evidence only. Both roots describe owner snapshots.
+        let mut expected: Vec<LinearMapping> = committed.translations().collect();
+        expected.sort_unstable_by_key(|entry| entry.guest);
+        let resources = &self.vm.resources;
+        let live = resources
             .address_space
             .lock_irqsave()
             .linear_mappings()
             .map_err(|error| AxVmError::from_addrspace("snapshot guest translations", error))?;
-        let mut leases = self.vm.resources.memory_leases.clone();
-        match update {
-            MemoryUpdate::Map(lease) => {
-                require_page_range(lease.range)?;
-                if self
-                    .vm
-                    .resources
-                    .host_access
-                    .as_ref()
-                    .is_some_and(|access| {
-                        access.overlaps_pending(lease.range.start, lease.range.length)
-                    })
-                    || mappings.iter().any(|mapping| {
-                        overlaps(mapping.guest.as_usize(), mapping.size, lease.range)
-                    })
-                {
-                    return Err(AxVmError::resource_conflict(
-                        "guest mapping",
-                        "new lease overlaps existing translations",
-                    ));
-                }
-                mappings.push(LinearMapping {
-                    guest: lease.range.start,
-                    host: lease.host,
-                    size: lease.range.length,
-                    flags: lease.flags,
-                });
-                leases.push(lease);
-            }
-            MemoryUpdate::Unmap(range) => {
-                require_page_range(range)?;
-                let end = range.start.as_usize() + range.length;
-                let covered = leases
-                    .iter()
-                    .filter(|lease| {
-                        overlaps(lease.range.start.as_usize(), lease.range.length, range)
-                    })
-                    .map(|lease| {
-                        let start = lease.range.start.as_usize().max(range.start.as_usize());
-                        let stop = (lease.range.start.as_usize() + lease.range.length).min(end);
-                        stop - start
-                    })
-                    .sum::<usize>();
-                if covered != range.length {
-                    return Err(AxVmError::invalid_config(
-                        "unmap range must be fully backed by owned RAM leases",
-                    ));
-                }
-                mappings = mappings
-                    .into_iter()
-                    .flat_map(|mapping| trim_mapping(mapping, range))
-                    .collect();
-                let mut retained = Vec::new();
-                for lease in leases {
-                    if !overlaps(lease.range.start.as_usize(), lease.range.length, range) {
-                        retained.push(lease);
-                        continue;
-                    }
-                    let start = lease.range.start.as_usize();
-                    let stop = start + lease.range.length;
-                    if start < range.start.as_usize() {
-                        retained.push(lease.subrange(GuestRange::new(
-                            start.into(),
-                            range.start.as_usize() - start,
-                        )?)?);
-                    }
-                    if stop > end {
-                        retained.push(lease.subrange(GuestRange::new(end.into(), stop - end)?)?);
-                    }
-                }
-                leases = retained;
-            }
+        if live != expected {
+            return Err(AxVmError::invalid_state(
+                "update guest memory",
+                "guest translations disagree with the retained RAM and device mappings",
+            ));
         }
-        let old = self.vm.resources.nested_paging;
-        let table = ArchNestedPageTable::new(old.levels)?;
-        let address_space = self.vm.resources.address_space.lock_irqsave();
-        let mut space = AddrSpace::new_empty(table, address_space.base(), address_space.size())
-            .map_err(|error| AxVmError::from_addrspace("prepare translation root", error))?;
-        drop(address_space);
-        for mapping in mappings {
-            space
-                .map_linear(mapping.guest, mapping.host, mapping.size, mapping.flags)
-                .map_err(|error| AxVmError::from_addrspace("prepare guest mapping", error))?;
-        }
-        let revision = MemoryRevision {
-            run: run.id,
-            sequence: run.revision.sequence.checked_add(1).ok_or_else(|| {
-                AxVmError::resource_unavailable("memory revision", "revision generation exhausted")
-            })?,
-        };
+        let old = resources.nested_paging;
+        let space = resources
+            .stage2_remap
+            .prepare_root(old.levels, candidate.translations())?;
         let root = NestedPagingConfig {
             root_paddr: space.page_table_root(),
             ..old
         };
         Ok(PreparedMemoryUpdate {
             space,
-            decode: Arc::new(DecodeMemory::new(leases.clone())),
-            leases,
-            revision,
+            decode: Arc::new(DecodeMemory::new(candidate.host_leases())),
             root,
+            candidate,
         })
     }
 
-    pub(super) fn update_memory(
+    /// Replay one sealed change against its exact run revision.
+    pub(super) fn update_owned_ram(
+        &mut self,
+        operation: OperationId,
+        update: OwnedRamUpdate,
+    ) -> AxVmResult<MemoryRevision> {
+        self.require_free_aperture(update.range())?;
+        let expected = update.expected();
+        self.apply_memory_update(operation, update.into_memory_update(), expected)
+    }
+
+    /// Rejects an owner aperture that overlaps the final prepared VM's resources.
+    fn require_free_aperture(&self, range: GuestRange) -> AxVmResult<()> {
+        if self
+            .run
+            .as_ref()
+            .expect("aperture owner")
+            .committed
+            .overlaps_device_window(range)
+        {
+            return Err(AxVmError::resource_conflict(
+                "guest aperture",
+                "the requested guest range overlaps a reserved or committed device window",
+            ));
+        }
+        let graph = self.vm.resources.planned_devices().graph();
+        for node in graph.nodes() {
+            for (_, base, size) in graph.resources_for(node.id())?.mmio_ranges() {
+                if overlaps(base as usize, size as usize, range) {
+                    return Err(AxVmError::resource_conflict(
+                        "guest aperture",
+                        "the requested guest range overlaps a planned device window",
+                    ));
+                }
+            }
+        }
+        if let Some(layout) = self.vm.resources.address_layout.as_ref()
+            && layout
+                .owned_regions()
+                .any(|region| overlaps(region.gpa.as_usize(), region.size, range))
+        {
+            return Err(AxVmError::resource_conflict(
+                "guest aperture",
+                "the requested guest range overlaps a planned guest mapping",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The issuing vCPU is waiting for a reply but still processes park and
+    /// root commands. No device lock crosses a control-owner rendezvous.
+    pub(super) fn publish_pci_write(
+        &mut self,
+        operation: OperationId,
+        write: axdevice::PciOwnedConfigWrite,
+    ) -> AxVmResult {
+        let running = self.state == VmStatus::Running;
+        if running {
+            // The shared BAR's storage stays owned by its link, even with
+            // decoding disabled. These writes change CPU translations only.
+            self.pause_run(operation)?;
+        } else if self.state != VmStatus::Paused {
+            return Err(self.transition_error(VmStatus::Paused, "publish PCI configuration"));
+        }
+        let result = (|| {
+            let run = self.run.as_ref().expect("paused PCI owner");
+            let pending = run
+                .services
+                .devices()
+                .prepare_pci_write(write)
+                .map_err(|error| AxVmError::device("prepare PCI configuration", error))?;
+            let mut transaction = Stage2Transaction::new(&run.committed);
+            if !transaction.stage(&self.vm.resources.stage2_remap, &run.committed, pending)? {
+                // With decoding disabled (or unchanged), only PCI config changes.
+                return transaction.confirm_pci();
+            }
+            let prepared = self.prepare_memory_update(TranslationChange::Bar, &transaction)?;
+            self.install_memory_update(operation, prepared, transaction)?;
+            Ok(())
+        })();
+        if running
+            && self.state == VmStatus::Paused
+            && self.run.as_ref().is_some_and(|run| run.failure.is_none())
+        {
+            self.resume(operation)?;
+        }
+        self.publish();
+        result
+    }
+
+    fn apply_memory_update(
         &mut self,
         operation: OperationId,
         update: MemoryUpdate,
+        expected: MemoryRevision,
     ) -> AxVmResult<MemoryRevision> {
         // Adding a nonoverlapping lease preserves every existing translation
         // and backing owner. Physical DMA can keep using those addresses while
         // the CPU owners install the new root. Revocation still needs a driver
         // or IOMMU quiescence capability; CPU stop is not evidence of DMA stop.
         if matches!(&update, MemoryUpdate::Unmap(_))
-            && let Some(blocker) = self.vm.host_dma_blocker()
+            && let Some(blocker) = self.prepared_host_dma().revoke_blocker()
         {
             return Err(blocker.into_error("update guest memory"));
         }
-        let prepared = self.prepare_memory_update(update)?;
+        let committed = &self.run.as_ref().expect("memory transaction run").committed;
+        let transaction = Stage2Transaction::new(committed);
+        if expected != transaction.base {
+            return Err(AxVmError::StaleRevision {
+                expected,
+                current: transaction.base,
+            });
+        }
+        let prepared = self.prepare_memory_update(TranslationChange::Ram(&update), &transaction)?;
+        self.apply_prepared_memory(operation, prepared, transaction)
+    }
+
+    pub(super) fn activate_host_windows(&mut self, operation: OperationId) -> AxVmResult {
+        let committed = &self.run.as_ref().expect("host window owner").committed;
+        let transaction = Stage2Transaction::new(committed);
+        let prepared = self.prepare_memory_update(TranslationChange::HostWindows, &transaction)?;
+        self.apply_prepared_memory(operation, prepared, transaction)
+            .map(|_| ())
+    }
+
+    fn apply_prepared_memory(
+        &mut self,
+        operation: OperationId,
+        prepared: PreparedMemoryUpdate,
+        transaction: Stage2Transaction,
+    ) -> AxVmResult<MemoryRevision> {
         self.run
             .as_mut()
             .expect("prepared memory transaction")
             .memory_operation = Some(operation);
-        let result = self.install_memory_update(operation, prepared);
+        let result = self.install_memory_update(operation, prepared, transaction);
         if let Some(run) = &mut self.run {
             run.memory_operation = None;
         }
@@ -179,21 +262,19 @@ impl Owner {
         &mut self,
         operation: OperationId,
         prepared: PreparedMemoryUpdate,
+        transaction: Stage2Transaction,
     ) -> AxVmResult<MemoryRevision> {
         let was_ready = self.state == VmStatus::Ready;
         let was_running = self.state == VmStatus::Running;
-        let stopping = self.state == VmStatus::Stopping;
-        if !stopping
-            && !matches!(
-                self.state,
-                VmStatus::Running | VmStatus::Paused | VmStatus::Ready
-            )
-        {
+        if !matches!(
+            self.state,
+            VmStatus::Running | VmStatus::Paused | VmStatus::Ready
+        ) {
             return Err(self.transition_error(VmStatus::Paused, "update memory"));
         }
         if was_running {
-            // update_memory rejected physical revocation before this point;
-            // additive mappings retain all translations and backing used by DMA.
+            // Physical revocation was rejected before this point; additive
+            // mappings preserve all translations and backing used by DMA.
             self.pause_run(operation)?;
         } else if was_ready {
             let run = self.run.as_ref().expect("quiesce prepared devices");
@@ -249,7 +330,7 @@ impl Owner {
                 participant.port.send(VcpuCommand::InstallRoot {
                     operation,
                     root: prepared.root,
-                    revision: prepared.revision,
+                    revision: prepared.candidate.revision(),
                     decode: prepared.decode.clone(),
                 })?;
             }
@@ -260,9 +341,11 @@ impl Owner {
                 .pending_memory
                 .as_ref()
                 .expect("translation installation confirmed");
-            run.services
-                .memory()
-                .publish(prepared.revision, prepared.leases.clone())?;
+            run.services.memory().publish_after(
+                prepared.candidate.revision(),
+                prepared.candidate.host_leases(),
+                || transaction.confirm_pci(),
+            )?;
             let prepared = run
                 .pending_memory
                 .take()
@@ -271,18 +354,18 @@ impl Owner {
                 let mut address_space = self.vm.resources.address_space.lock_irqsave();
                 std::mem::replace(&mut *address_space, prepared.space)
             };
-            let old_leases =
-                std::mem::replace(&mut self.vm.resources.memory_leases, prepared.leases);
             self.vm.resources.nested_paging = prepared.root;
-            run.revision = prepared.revision;
+            let old_owner = std::mem::replace(&mut run.committed, prepared.candidate);
             let old_decode = std::mem::replace(&mut run.decode, prepared.decode);
+            self.vm
+                .resources
+                .stage2_remap
+                .publish_committed(&run.committed);
             // All owners use the new root and every enabled host CPU retired its
             // old translations. The old decode views retired with owner acks.
-            drop((old_space, old_leases, old_decode));
-            if !stopping {
-                run.services.memory().reopen(run.revision)?;
-            }
-            Ok(run.revision)
+            drop((old_space, old_owner, old_decode));
+            run.services.memory().reopen(run.committed.revision())?;
+            Ok(run.committed.revision())
         })();
         match result {
             Ok(revision) => {
@@ -378,41 +461,6 @@ impl Owner {
     }
 }
 
-fn require_page_range(range: GuestRange) -> AxVmResult {
-    if !range.start.as_usize().is_multiple_of(0x1000) || !range.length.is_multiple_of(0x1000) {
-        return Err(AxVmError::invalid_config(
-            "translation changes must use whole guest pages",
-        ));
-    }
-    Ok(())
-}
-
 fn overlaps(start: usize, length: usize, range: GuestRange) -> bool {
     start < range.start.as_usize() + range.length && range.start.as_usize() < start + length
-}
-
-fn trim_mapping(mapping: LinearMapping, range: GuestRange) -> Vec<LinearMapping> {
-    if !overlaps(mapping.guest.as_usize(), mapping.size, range) {
-        return vec![mapping];
-    }
-    let start = mapping.guest.as_usize();
-    let end = start + mapping.size;
-    let cut_start = range.start.as_usize();
-    let cut_end = cut_start + range.length;
-    let mut kept = Vec::with_capacity(2);
-    if start < cut_start {
-        kept.push(LinearMapping {
-            size: cut_start - start,
-            ..mapping
-        });
-    }
-    if cut_end < end {
-        kept.push(LinearMapping {
-            guest: cut_end.into(),
-            host: mapping.host + (cut_end - start),
-            size: end - cut_end,
-            ..mapping
-        });
-    }
-    kept
 }

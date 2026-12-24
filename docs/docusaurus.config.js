@@ -11,6 +11,7 @@ const routes = {
   oss: '/oss',
   components: '/components',
   apps: '/apps',
+  agent: '/agent',
   benchmark: '/benchmark',
   blog: '/blog',
   community: '/community/introduction',
@@ -159,6 +160,7 @@ const config = {
           items: [
             {label: '项目概览', to: routes.docsOverview},
             {label: '快速开始', to: routes.quickstart},
+            {label: 'AI Agent 使用', to: routes.agent},
             {label: '架构设计', to: routes.architecture},
             {label: '构建与运行', to: routes.build},
           ],

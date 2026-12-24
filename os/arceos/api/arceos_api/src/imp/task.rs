@@ -23,7 +23,8 @@ pub fn ax_exit(exit_code: i32) -> ! {
 
 cfg_task! {
     use core::time::Duration;
-    use {ax_runtime::task::sched::CpuId, ax_runtime::task::sched::CpuSet};
+    pub use ax_runtime::task::sched::{RtPriority, SchedulePolicy};
+    use ax_runtime::task::sched::{CpuId, CpuSet};
 
     /// A handle to a task.
     pub struct AxTaskHandle {
@@ -72,12 +73,32 @@ cfg_task! {
     where
         F: FnOnce() + Send + 'static,
     {
-        let inner = ax_runtime::thread::builder(name).stack_size(stack_size).spawn(f)
-            .unwrap_or_else(|error| panic!("failed to spawn task: {error}"));
-        AxTaskHandle {
+        ax_spawn_with_policy(f, name, stack_size, SchedulePolicy::default(), None)
+            .unwrap_or_else(|error| panic!("failed to spawn task: {error}"))
+    }
+
+    pub fn ax_spawn_with_policy<F>(
+        f: F,
+        name: alloc::string::String,
+        stack_size: usize,
+        policy: SchedulePolicy,
+        affinity: Option<AxCpuMask>,
+    ) -> crate::ApiResult<AxTaskHandle>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        check_app_policy(policy)?;
+        let mut builder = ax_runtime::thread::builder(name)
+            .stack_size(stack_size)
+            .policy(policy);
+        if let Some(mask) = affinity {
+            builder = builder.affinity(task_affinity(mask)?);
+        }
+        let inner = builder.spawn(f)?;
+        Ok(AxTaskHandle {
             id: inner.id().as_u64(),
             inner,
-        }
+        })
     }
 
     #[track_caller]
@@ -87,7 +108,7 @@ cfg_task! {
     }
 
     pub fn ax_set_current_priority(prio: isize) -> crate::ApiResult {
-        use {ax_runtime::task::sched::Nice, ax_runtime::task::sched::SchedulePolicy};
+        use ax_runtime::task::sched::Nice;
 
         let nice = i8::try_from(prio)
             .ok()
@@ -107,13 +128,25 @@ cfg_task! {
         )
     }
 
+    fn check_app_policy(policy: SchedulePolicy) -> crate::ApiResult {
+        if policy == SchedulePolicy::KernelStop {
+            return Err(crate::ApiError::OperationNotSupported);
+        }
+        Ok(())
+    }
+
+    pub fn ax_set_current_policy(policy: SchedulePolicy) -> crate::ApiResult {
+        check_app_policy(policy)?;
+        let thread = task_result(
+            ax_runtime::task::thread::current::current_thread_handle(),
+            "read current task handle",
+        )?;
+        task_result(thread.set_policy(policy), "set current task policy")
+    }
+
     #[track_caller]
     pub fn ax_set_current_affinity(cpumask: AxCpuMask) -> crate::ApiResult {
-        let topology_len = task_result(
-            ax_runtime::task::sched::cpu_topology_len(),
-            "read task CPU topology",
-        )?;
-        let affinity = cpu_set_from_mask(cpumask, topology_len)?;
+        let affinity = task_affinity(cpumask)?;
         task_result(
             ax_runtime::task::thread::current::set_current_thread_affinity(affinity),
             "set current task affinity",
@@ -188,6 +221,14 @@ cfg_task! {
             ax_log::warn!("{operation} failed: {error}");
             error.into()
         })
+    }
+
+    fn task_affinity(cpumask: AxCpuMask) -> crate::ApiResult<CpuSet> {
+        let topology_len = task_result(
+            ax_runtime::task::sched::cpu_topology_len(),
+            "read task CPU topology",
+        )?;
+        cpu_set_from_mask(cpumask, topology_len)
     }
 
     fn cpu_set_from_mask(cpumask: AxCpuMask, topology_len: usize) -> crate::ApiResult<CpuSet> {
