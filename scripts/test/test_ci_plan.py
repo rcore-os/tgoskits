@@ -217,7 +217,6 @@ command = "cargo xtask clippy --all"
         self.assertEqual(
             set(plan),
             {
-                "prepare_matrix",
                 "arceos_performance_matrix",
                 "axvisor_performance_matrix",
                 "starry_performance_matrix",
@@ -266,7 +265,6 @@ command = "cargo xtask clippy --all"
             self.assertEqual(row["group"], "ArceOS")
             self.assertEqual(row["performance_artifact_prefix"], "arceos-nightly-performance")
             self.assertEqual(row["cache_key"], "")
-            self.assertFalse(row["download_xtask_bin_artifact"])
         for row in component_rows.values():
             self.assertIn("board", row["runs_on"])
             self.assertTrue(row["resource_group"])
@@ -292,9 +290,9 @@ command = "cargo xtask clippy --all"
         self.assertTrue(
             all("board" in row["runs_on"] for row in starry_board_rows)
         )
-        self.assertTrue(
-            all(row["download_xtask_bin_artifact"] for row in starry_rows)
-        )
+        for row in rows:
+            self.assertFalse(row["download_xtask_bin_artifact"], row["id"])
+            self.assertFalse(row["upload_xtask_bin_artifact"], row["id"])
         self.assertTrue(
             all(
                 row["performance_artifact_prefix"] == "axvisor-nightly-performance"
@@ -314,25 +312,6 @@ command = "cargo xtask clippy --all"
                 for row in starry_rows
             )
         )
-        producer, = plan["prepare_matrix"]["include"]
-        self.assertTrue(producer["upload_xtask_bin_artifact"])
-        self.assertFalse(producer["performance_report"])
-        self.assertEqual(producer["source"], str(ci_plan.BENCHMARK_PREPARE_MANIFEST.relative_to(ci_plan.WORKSPACE_ROOT)))
-        self.assertTrue(producer["command"].startswith("cargo build -p tg-xtask"))
-        self.assertIn(
-            "cargo test -p arceos-component-bench --no-default-features --lib",
-            producer["command"],
-        )
-        self.assertIn(
-            "cargo test --manifest-path apps/arceos/component-bench/module/Cargo.toml --locked --bins",
-            producer["command"],
-        )
-        for row in starry_rows:
-            self.assertEqual(
-                row["xtask_bin_artifact_name"],
-                producer["xtask_bin_artifact_name"],
-            )
-
         with self.assertRaises(ci_plan.PlanError):
             ci_plan.build_benchmarks_plan(
                 ci_plan.replace(context, event_name="pull_request")

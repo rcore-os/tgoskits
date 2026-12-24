@@ -11,13 +11,6 @@ TGOSKits 的三条日常验证入口分别承担应用 smoke、AxVisor 功能 ni
 
 性能 check 的唯一定义位置是共享清单 `.github/ci/checks/benchmarks.toml`。`load_catalog()` 在文件名识别为 `benchmarks.toml` 时自动为每个 check 设置 `nightly_only` 与 `performance_report`，因此单项不再重复声明这两个字段；`group` 仍由每个 check 覆盖，用来选择矩阵和报告前缀。
 
-非性能测量的 benchmark host 检查由 `benchmark-prepare.toml` 登记在已有 Prepare job。
-它在普通 `ubuntu-base` 上构建 tg-xtask，验证 task-switch 数据转换和 block-rw-bench
-板卡包装器，并运行 `arceos-component-bench` 的装载器宿主机测试（`cargo test -p arceos-component-bench --no-default-features --lib`）
-与独立 `module/` 工作区的组件测试（`cargo test --manifest-path apps/arceos/component-bench/module/Cargo.toml --locked --bins`）；
-不占据板卡 runner、不输出性能报告。`module/` 不在 `scripts/test/std_crates.csv` 白名单中，由该显式 manifest 路径发现和执行。
-prepare 失败仍使 Benchmark Result 失败并阻止依赖该 artifact 的 Starry 性能行。
-
 ### 1.1 三条入口
 
 三条入口都使用 `cron` 和 `workflow_dispatch`，并各自维护独立的并发组。定时运行固定读取 `dev`，手动运行则测试派发时选择的 revision；只有定时运行会把结果发布到 `dev` 性能历史。下表说明工作流边界，具体命令仍以检查清单为准。
@@ -28,7 +21,7 @@ prepare 失败仍使 Benchmark Result 失败并阻止依赖该 artifact 的 Star
 | `axvisor-nightly.yml` | `phase = "nightly"` 的 AxVisor 功能场景 | `build_axvisor_nightly_plan()` |
 | `benchmarks.yml` | `benchmarks.toml` 中全部 ArceOS、AxVisor 与 Starry 性能 check | `build_benchmarks_plan()` |
 
-`benchmarks.yml` 的 `plan` job 在定时运行读取 `dev`，手动运行固定触发该次派发的 revision，并把 `prepare_matrix`、`arceos_performance_matrix`、`axvisor_performance_matrix`、`starry_performance_matrix` 和 `starry_board_performance_matrix` 传给后续 caller。手动运行只验证指定 revision，不进入性能历史发布链路；定时运行固定以 `dev revision` 汇总结果，三个性能来源都更新同一份按来源索引的 Pages 历史。`prepare_matrix` 只构建 Starry 性能行消费的 `tg-xtask` artifact；AxVisor 与 ArceOS 性能行不被这个 artifact 门禁耦合。
+`benchmarks.yml` 的 `plan` job 在定时运行读取 `dev`，手动运行固定触发该次派发的 revision，并把 `arceos_performance_matrix`、`axvisor_performance_matrix`、`starry_performance_matrix` 和 `starry_board_performance_matrix` 传给后续 caller。手动运行只验证指定 revision，不进入性能历史发布链路；定时运行固定以 `dev revision` 汇总结果，三个性能来源都更新同一份按来源索引的 Pages 历史。各性能任务在自己的 runner 上通过 `cargo xtask` 构建并运行当前版本的工具，四个矩阵均只依赖 `plan`。
 
 ### 1.2 基准调度
 
@@ -93,13 +86,11 @@ OrangePi 网络吞吐检查选择 `benchmark/network-throughput` 并显式传入
 ```mermaid
 flowchart TD
     manifest[benchmarks.toml] --> plan[build_benchmarks_plan]
-    plan --> prepare[prepare_matrix]
     plan --> arceos[arceos_performance_matrix]
     plan --> axvisor[axvisor_performance_matrix]
     plan --> starryqemu[starry_performance_matrix]
     plan --> starryboard[starry_board_performance_matrix]
-    prepare --> reusable[reusable-check-matrix]
-    arceos --> reusable
+    arceos --> reusable[reusable-check-matrix]
     axvisor --> reusable
     starryqemu --> reusable
     starryboard --> reusable
@@ -145,7 +136,7 @@ python3 scripts/test/ci_perf_report.py --summary --mode call --log target/arceos
 
 ### 3.1 汇总结果
 
-`benchmarks.yml` 的 `result` job 同时下载 `arceos-nightly-performance-*`、`axvisor-nightly-performance-*` 和 `starry-apps-nightly-performance-*` 三个报告前缀，把每个 check 的 Markdown 合并到 workflow summary，并检查 `plan`、`prepare` 与四个性能矩阵的结果。它不负责发布历史，也不替代矩阵 job 里的详细日志；失败检查的原始输出仍在对应 Actions job。
+`benchmarks.yml` 的 `result` job 同时下载 `arceos-nightly-performance-*`、`axvisor-nightly-performance-*` 和 `starry-apps-nightly-performance-*` 三个报告前缀，把每个 check 的 Markdown 合并到 workflow summary，并检查 `plan` 与四个性能矩阵的结果。它不负责发布历史，也不替代矩阵 job 里的详细日志；失败检查的原始输出仍在对应 Actions job。
 
 ### 3.2 历史发布
 

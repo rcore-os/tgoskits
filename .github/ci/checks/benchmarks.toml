@@ -151,7 +151,6 @@ id = "starry-performance-block-io-x86-64"
 group = "Starry Apps"
 name = "Starry performance · block I/O"
 timeout_minutes = 35
-download_xtask_bin_artifact = true
 command = "cargo xtask starry app qemu -t benchmark/block-io-bench --arch x86_64"
 
 [[check.suite]]
@@ -164,7 +163,6 @@ id = "starry-performance-compile-sim"
 group = "Starry Apps"
 name = "Starry performance · compile simulation"
 timeout_minutes = 35
-download_xtask_bin_artifact = true
 command = '''
 cargo xtask starry app qemu \
   -t benchmark/qemu/compile-sim-bench \
@@ -182,7 +180,6 @@ id = "starry-performance-ltp-hackbench"
 group = "Starry Apps"
 name = "Starry performance · LTP hackbench"
 timeout_minutes = 60
-download_xtask_bin_artifact = true
 command = '''
 cargo xtask starry app qemu \
   -t benchmark/qemu/ltp-hackbench \
@@ -200,7 +197,6 @@ id = "starry-performance-ltp-netstress"
 group = "Starry Apps"
 name = "Starry performance · LTP netstress"
 timeout_minutes = 45
-download_xtask_bin_artifact = true
 command = '''
 cargo xtask starry app qemu \
   -t benchmark/qemu/ltp-netstress \
@@ -218,7 +214,6 @@ id = "starry-performance-wakeup-latency"
 group = "Starry Apps"
 name = "Starry performance · wakeup latency"
 timeout_minutes = 35
-download_xtask_bin_artifact = true
 command = "cargo xtask starry app qemu -t benchmark/wakeup-latency-bench --arch x86_64"
 
 [[check.suite]]
@@ -231,7 +226,6 @@ id = "starry-performance-sysbench"
 group = "Starry Apps"
 name = "Starry performance · sysbench matrix"
 timeout_minutes = 25
-download_xtask_bin_artifact = true
 command = '''
 cargo xtask starry app qemu \
   -t benchmark/sysbench \
@@ -251,7 +245,6 @@ name = "Starry performance · OrangePi block I/O"
 runner = "board"
 resource_group = "orangepi-5-plus"
 timeout_minutes = 45
-download_xtask_bin_artifact = true
 command = '''
 cargo xtask starry app board \
   -t benchmark/block-rw-bench \
@@ -271,7 +264,6 @@ name = "Starry performance · OrangePi HTTP network throughput"
 runner = "board"
 resource_group = "orangepi-5-plus"
 timeout_minutes = 60
-download_xtask_bin_artifact = true
 command = '''
 cargo xtask starry app board \
   -t benchmark/network-throughput \
@@ -291,7 +283,6 @@ name = "Starry performance · OrangePi UVC"
 runner = "board"
 resource_group = "orangepi-5-plus"
 timeout_minutes = 30
-download_xtask_bin_artifact = true
 command = "cargo xtask starry app board -t benchmark/orangepi-5-plus-uvc -b OrangePi-5-Plus"
 
 [[check.suite]]
@@ -306,7 +297,6 @@ name = "Starry performance · OrangePi UVC + RKNN"
 runner = "board"
 resource_group = "orangepi-5-plus"
 timeout_minutes = 90
-download_xtask_bin_artifact = true
 command = '''
 # `prepare.toml` invokes `build-image-runner.sh` before CMake packs the deploy
 # archive into the board session upload root (local runs may set

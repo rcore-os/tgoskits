@@ -60,7 +60,6 @@ RUNNER_PROFILES_MANIFEST = CHECKS_ROOT.parent / "runner-profiles.toml"
 # `build_benchmarks_plan` owns their execution; each check's `group` selects
 # the result matrix and report artifact prefix.
 BENCHMARK_MANIFEST = CHECKS_ROOT / "benchmarks.toml"
-BENCHMARK_PREPARE_MANIFEST = CHECKS_ROOT / "benchmark-prepare.toml"
 ARCEOS_BENCHMARK_GROUP = "ArceOS"
 AXVISOR_BENCHMARK_GROUP = "AxVisor"
 STARRY_APPS_BENCHMARK_GROUP = "Starry Apps"
@@ -435,22 +434,7 @@ def build_benchmarks_plan(context: PlanContext) -> dict[str, Any]:
             "and Starry board matrices"
         )
 
-    # Keep host-only checks in the existing preparation job, not in a board
-    # runner or performance-report row. The preparation manifest is separate
-    # from MAIN_PLAN_MANIFESTS and has its own single artifact producer.
-    preparation = load_catalog((BENCHMARK_PREPARE_MANIFEST,))
-    producer = next(
-        check for check in preparation if check.get("upload_xtask_bin_artifact")
-    )
-    prepare = _normalize_check(producer, context)
-    if any(
-        row["xtask_bin_artifact_name"] != prepare["xtask_bin_artifact_name"]
-        for row in rows
-        if row["download_xtask_bin_artifact"]
-    ):
-        raise PlanError("benchmark check consumes an unknown preparation artifact")
     return {
-        "prepare_matrix": {"include": [prepare]},
         "arceos_performance_matrix": {"include": arceos_rows},
         "axvisor_performance_matrix": {"include": axvisor_rows},
         "starry_performance_matrix": {"include": starry_qemu_rows},
