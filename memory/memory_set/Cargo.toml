@@ -172,6 +172,121 @@ proofs = [
 note = "gap_tree_operations_preserve_order_balance_and_coverage"
 
 [[package.metadata.tgoskits.verification.properties]]
+id = "memory_area_metadata_getters_match_fields"
+production = [
+    "ax_memory_set::area::MemoryArea::flags",
+    "ax_memory_set::area::MemoryArea::reported_flags",
+    "ax_memory_set::area::MemoryArea::max_flags",
+    "ax_memory_set::area::MemoryArea::start",
+    "ax_memory_set::area::MemoryArea::end",
+    "ax_memory_set::area::MemoryArea::backend",
+]
+proofs = [
+    "ax_memory_set::area::area_start",
+    "ax_memory_set::area::area_end",
+    "ax_memory_set::area::area_flags",
+    "ax_memory_set::area::area_reported_flags",
+    "ax_memory_set::area::area_max_flags",
+    "ax_memory_set::area::area_backend",
+]
+note = "memory_area_metadata_getters_match_fields"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_area_size_matches_address_view"
+production = ["ax_memory_set::area::MemoryArea::size"]
+proofs = [
+    "ax_memory_set::area::area_size",
+    "ax_memory_set::area::area_start_value",
+    "ax_memory_set::area::area_end_value",
+]
+note = "memory_area_size_matches_address_view"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_area_replace_backend_preserves_metadata"
+production = ["ax_memory_set::area::MemoryArea::replace_backend"]
+proofs = [
+    "ax_memory_set::area::area_backend",
+    "ax_memory_set::area::area_same_metadata",
+]
+note = "memory_area_replace_backend_preserves_metadata"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_area_set_flags_updates_both_flag_views"
+production = ["ax_memory_set::area::MemoryArea::set_flags_with_reported_flags"]
+proofs = [
+    "ax_memory_set::area::area_flags",
+    "ax_memory_set::area::area_reported_flags",
+    "ax_memory_set::area::area_max_flags",
+]
+note = "memory_area_set_flags_updates_both_flag_views"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_area_map_area_metadata_unchanged"
+production = ["ax_memory_set::area::MemoryArea::map_area"]
+proofs = ["ax_memory_set::area::area_valid"]
+note = "memory_area_map_area_metadata_unchanged"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_area_validate_map_metadata_unchanged"
+production = ["ax_memory_set::area::MemoryArea::validate_map"]
+proofs = ["ax_memory_set::area::area_valid"]
+note = "memory_area_validate_map_metadata_unchanged"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_area_unmap_area_preserves_metadata_result_shape"
+production = ["ax_memory_set::area::MemoryArea::unmap_area"]
+proofs = ["ax_memory_set::area::area_valid"]
+note = "memory_area_unmap_area_preserves_metadata_result_shape"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_area_unmap_range_preserves_metadata_result_shape"
+production = ["ax_memory_set::area::MemoryArea::unmap_range"]
+proofs = [
+    "ax_memory_set::area::area_valid",
+    "ax_memory_set::area::area_subrange",
+]
+note = "memory_area_unmap_range_preserves_metadata_result_shape"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_area_validate_unmap_range_preserves_metadata_result_shape"
+production = ["ax_memory_set::area::MemoryArea::validate_unmap_range"]
+proofs = [
+    "ax_memory_set::area::area_valid",
+    "ax_memory_set::area::area_subrange",
+]
+note = "memory_area_validate_unmap_range_preserves_metadata_result_shape"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_area_shrink_left_metadata_preserves_right_subrange"
+production = ["ax_memory_set::area::MemoryArea::shrink_left_metadata"]
+proofs = ["ax_memory_set::area::area_same_metadata"]
+note = "memory_area_shrink_left_metadata_preserves_right_subrange"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_area_shrink_right_metadata_preserves_left_subrange"
+production = ["ax_memory_set::area::MemoryArea::shrink_right_metadata"]
+proofs = ["ax_memory_set::area::area_same_metadata"]
+note = "memory_area_shrink_right_metadata_preserves_left_subrange"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_area_grow_right_commits_only_after_backend_map"
+production = ["ax_memory_set::area::MemoryArea::grow_right"]
+proofs = ["ax_memory_set::area::area_grow_right_request"]
+note = "memory_area_grow_right_commits_only_after_backend_map"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_area_protect_range_preserves_metadata_result_shape"
+production = ["ax_memory_set::area::MemoryArea::protect_range"]
+proofs = ["ax_memory_set::area::area_subrange"]
+note = "memory_area_protect_range_preserves_metadata_result_shape"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_area_split_preserves_subrange_mapping"
+production = ["ax_memory_set::area::MemoryArea::split"]
+proofs = ["ax_memory_set::area::area_same_metadata"]
+note = "memory_area_split_preserves_subrange_mapping"
+
+[[package.metadata.tgoskits.verification.properties]]
 id = "memory_set_metadata_view"
 production = [
     "ax_memory_set::set::MemorySet::len",
@@ -196,6 +311,25 @@ proofs = [
     "ax_memory_set::set::lookup::first_in_range_key_audit",
 ]
 note = "memory_set_metadata_view"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_set_empty_initial_state"
+production = ["ax_memory_set::set::MemorySet::new"]
+proofs = [
+    "ax_memory_set::verification::areas_well_formed",
+    "ax_memory_set::verification::areas_cover",
+    "ax_memory_set::verification::area_covers_value",
+    "ax_memory_set::verification::lemma_virt_addr_memory_set_laws",
+    "ax_memory_set::set::new_set_contract",
+    "ax_memory_set::set::MemorySet::view_ok",
+    "ax_memory_set::set::MemorySet::view_areas",
+    "ax_memory_set::set::MemorySet::view_gap_free",
+]
+note = "memory_set_new_publishes_empty"
+witnesses = [
+    "ax_memory_set::verification::witness_empty_coverage_complement",
+    "ax_memory_set::verification::witness_virt_addr_memory_set_laws",
+]
 
 [[package.metadata.tgoskits.verification.properties]]
 id = "memory_set_restore_preimage"
@@ -328,6 +462,11 @@ production = ["ax_memory_set::set::map::restore_overlapped_mappings"]
 proofs = [
     "ax_memory_set::set::map::remaining_has_key",
     "ax_memory_set::set::map::lemma_distinct_key_numeric",
+    "ax_memory_set::set::map::restore_event_sequence_ok",
+    "ax_memory_set::set::map::restore_events_cover",
+    "ax_memory_set::set::map::restore_remaining_safe",
+    "ax_memory_set::set::map::restore_remaining_increasing",
+    "ax_memory_set::set::map::lemma_restore_remaining_drop",
     "ax_memory_set::verification::areas_well_formed",
     "ax_memory_set::verification::area_overlaps_range",
 ]

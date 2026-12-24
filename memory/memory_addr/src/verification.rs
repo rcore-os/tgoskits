@@ -1383,6 +1383,16 @@ pub proof fn lemma_virt_addr_laws()
     assert(addr_laws::<crate::VirtAddr>());
 }
 
+pub proof fn lemma_virt_addr_numeric(v: usize)
+    ensures
+        virt_addr_value(make_virt_addr(v)) == v as int,
+        addr_to_usize(make_virt_addr(v)) == v as int,
+{
+    lemma_virt_addr_laws();
+    assert(usize_to_addr::<crate::VirtAddr>(v) == make_virt_addr(v));
+    assert(addr_to_usize(make_virt_addr(v)) == v as int);
+}
+
 pub proof fn lemma_phys_addr_laws()
     ensures
         addr_conversion_consistent::<crate::PhysAddr>(),

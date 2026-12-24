@@ -430,6 +430,50 @@ pub open spec fn unmap_areas_result<B: MappingBackend>(
         ==> unmap_new_entry_ok(old_areas, new_areas, k, s, e)
 }
 
+pub proof fn lemma_unmap_areas_result_no_overlap<B: MappingBackend>(
+    old_areas: Map<B::Addr, MemoryArea<B>>,
+    s: int,
+    e: int,
+)
+    requires
+        s < e,
+        areas_well_formed(old_areas),
+        !areas_overlap_range(old_areas, s, e),
+    ensures
+        unmap_areas_result(old_areas, old_areas, s, e),
+{
+    assert forall|k: B::Addr| #[trigger] old_areas.dom().contains(k)
+        implies unmap_old_entry_ok(old_areas, old_areas, k, s, e)
+    by {
+        let area = old_areas[k];
+        assert(area_start_value(&area) < area_end_value(&area));
+        assert(!area_intersects_unmap_range(&area, s, e));
+        if !(area_end_value(&area) <= s || e <= area_start_value(&area)) {
+            assert(area_start_value(&area) < e);
+            assert(s < area_end_value(&area));
+            assert(area_overlaps_range(&area, s, e));
+            assert(areas_overlap_range(old_areas, s, e));
+            assert(false);
+        }
+        assert(area_end_value(&area) <= s || e <= area_start_value(&area));
+    };
+    assert forall|k: B::Addr| #[trigger] old_areas.dom().contains(k)
+        implies unmap_new_entry_ok(old_areas, old_areas, k, s, e)
+    by {
+        let area = old_areas[k];
+        assert(area_start_value(&area) < area_end_value(&area));
+        assert(!area_intersects_unmap_range(&area, s, e));
+        if !(area_end_value(&area) <= s || e <= area_start_value(&area)) {
+            assert(area_start_value(&area) < e);
+            assert(s < area_end_value(&area));
+            assert(area_overlaps_range(&area, s, e));
+            assert(areas_overlap_range(old_areas, s, e));
+            assert(false);
+        }
+        assert(area_end_value(&area) <= s || e <= area_start_value(&area));
+    };
+}
+
 proof fn lemma_unmap_old_entry_cover<B: MappingBackend>(
     old_areas: Map<B::Addr, MemoryArea<B>>,
     new_areas: Map<B::Addr, MemoryArea<B>>,
@@ -734,6 +778,7 @@ impl<B: MappingBackend> MemorySet<B> {
                             )
                     },
                     Err(MappingError::InvalidParam) => {
+                        &&& final(self).view_ok()
                         &&& final(self).view_areas() == old(self).view_areas()
                         &&& forall|x: int|
                             final(self).view_gap_free(x)
@@ -753,6 +798,7 @@ impl<B: MappingBackend> MemorySet<B> {
                         )
                     },
                     Err(MappingError::BadState) => {
+                        &&& final(self).view_ok()
                         &&& final(self).view_areas() == old(self).view_areas()
                         &&& forall|x: int|
                             final(self).view_gap_free(x)

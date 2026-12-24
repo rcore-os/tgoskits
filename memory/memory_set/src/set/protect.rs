@@ -682,12 +682,234 @@ pub open spec fn protect_ok_relation<B: MappingBackend>(
     }
 }
 
+#[verifier::prophetic]
+pub open spec fn protect_callback_updates<
+    B: MappingBackend,
+    F: Fn(B::Flags, B::Flags) -> Option<(B::Flags, B::Flags)>,
+>(
+    old_areas: Map<B::Addr, MemoryArea<B>>,
+    updates: Map<B::Addr, (B::Flags, B::Flags)>,
+    start_v: int,
+    end_v: int,
+    update_flags: F,
+) -> bool {
+    forall|k: B::Addr|
+        #[trigger] old_areas.dom().contains(k)
+            && area_overlaps_range(&old_areas[k], start_v, end_v)
+        ==> if updates.dom().contains(k) {
+            update_flags.ensures(
+                (
+                    area_flags(&old_areas[k]),
+                    area_reported_flags(&old_areas[k]),
+                ),
+                Some((updates[k].0, updates[k].1)),
+            )
+        } else {
+            update_flags.ensures(
+                (
+                    area_flags(&old_areas[k]),
+                    area_reported_flags(&old_areas[k]),
+                ),
+                None::<(B::Flags, B::Flags)>,
+            )
+        }
+}
+
+#[verifier::prophetic]
+pub open spec fn protect_callback_map_ok<
+    B: MappingBackend,
+    F: Fn(B::Flags, B::Flags) -> Option<(B::Flags, B::Flags)>,
+>(
+    old_areas: Map<B::Addr, MemoryArea<B>>,
+    callbacks: Map<B::Addr, Option<(B::Flags, B::Flags)>>,
+    start_v: int,
+    end_v: int,
+    update_flags: F,
+) -> bool {
+    forall|k: B::Addr| #[trigger] callbacks.dom().contains(k) ==> {
+        &&& old_areas.dom().contains(k)
+        &&& area_overlaps_range(&old_areas[k], start_v, end_v)
+        &&& update_flags.requires((
+            area_flags(&old_areas[k]),
+            area_reported_flags(&old_areas[k]),
+        ))
+        &&& update_flags.ensures(
+            (
+                area_flags(&old_areas[k]),
+                area_reported_flags(&old_areas[k]),
+            ),
+            callbacks[k],
+        )
+    }
+}
+
+pub open spec fn protect_callbacks_subset_visited<B: MappingBackend>(
+    callbacks: Map<B::Addr, Option<(B::Flags, B::Flags)>>,
+    visited: Seq<B::Addr>,
+) -> bool {
+    forall|k: B::Addr| #[trigger] callbacks.dom().contains(k)
+        ==> visited.contains(k)
+}
+
+pub open spec fn protect_callbacks_cover_visited<B: MappingBackend>(
+    old_areas: Map<B::Addr, MemoryArea<B>>,
+    callbacks: Map<B::Addr, Option<(B::Flags, B::Flags)>>,
+    visited: Seq<B::Addr>,
+    start_v: int,
+    end_v: int,
+) -> bool {
+    forall|k: B::Addr|
+        #[trigger] old_areas.dom().contains(k)
+            && area_overlaps_range(&old_areas[k], start_v, end_v)
+            && visited.contains(k)
+        ==> callbacks.dom().contains(k)
+}
+
+pub open spec fn protect_callbacks_cover_all<B: MappingBackend>(
+    old_areas: Map<B::Addr, MemoryArea<B>>,
+    callbacks: Map<B::Addr, Option<(B::Flags, B::Flags)>>,
+    start_v: int,
+    end_v: int,
+) -> bool {
+    forall|k: B::Addr|
+        #[trigger] old_areas.dom().contains(k)
+            && area_overlaps_range(&old_areas[k], start_v, end_v)
+        ==> callbacks.dom().contains(k)
+}
+
+pub open spec fn protect_ops_callbacks_link<B: MappingBackend>(
+    operations: Seq<(
+        B::Addr,
+        B::Addr,
+        B::Addr,
+        B::Flags,
+        B::Flags,
+        B::Flags,
+    )>,
+    callbacks: Map<B::Addr, Option<(B::Flags, B::Flags)>>,
+) -> bool {
+    forall|i: int| 0 <= i < operations.len() ==> {
+        &&& callbacks.dom().contains(operations[i].0)
+        &&& callbacks[operations[i].0]
+            == Some((operations[i].4, operations[i].5))
+    }
+}
+
+pub open spec fn protect_callbacks_some_in_ops<B: MappingBackend>(
+    operations: Seq<(
+        B::Addr,
+        B::Addr,
+        B::Addr,
+        B::Flags,
+        B::Flags,
+        B::Flags,
+    )>,
+    callbacks: Map<B::Addr, Option<(B::Flags, B::Flags)>>,
+) -> bool {
+    forall|k: B::Addr| #[trigger] callbacks.dom().contains(k)
+        && callbacks[k] is Some
+        ==> exists|i: int|
+            0 <= i < operations.len()
+                && operations[i].0 == k
+                && callbacks[k] == Some((operations[i].4, operations[i].5))
+}
+
+#[verifier::prophetic]
+pub open spec fn protect_callback_relation<
+    B: MappingBackend,
+    F: Fn(B::Flags, B::Flags) -> Option<(B::Flags, B::Flags)>,
+>(
+    old_areas: Map<B::Addr, MemoryArea<B>>,
+    new_areas: Map<B::Addr, MemoryArea<B>>,
+    start: B::Addr,
+    size: usize,
+    update_flags: F,
+) -> bool {
+    exists|end_addr: B::Addr, updates: Map<B::Addr, (B::Flags, B::Flags)>| {
+        &&& checked_add_matches(start, size, Some(end_addr))
+        &&& protect_result_areas(
+            old_areas,
+            new_areas,
+            addr_to_usize(start),
+            addr_to_usize(end_addr),
+            updates,
+        )
+        &&& protect_callback_updates(
+            old_areas,
+            updates,
+            addr_to_usize(start),
+            addr_to_usize(end_addr),
+            update_flags,
+        )
+    }
+}
+
+#[verifier::prophetic]
+pub open spec fn protect_single_callback_updates<
+    B: MappingBackend,
+    F: Fn(B::Flags) -> Option<B::Flags>,
+>(
+    old_areas: Map<B::Addr, MemoryArea<B>>,
+    updates: Map<B::Addr, (B::Flags, B::Flags)>,
+    start_v: int,
+    end_v: int,
+    update_flags: F,
+) -> bool {
+    forall|k: B::Addr|
+        #[trigger] old_areas.dom().contains(k)
+            && area_overlaps_range(&old_areas[k], start_v, end_v)
+        ==> if updates.dom().contains(k) {
+            &&& updates[k].0 == updates[k].1
+            &&& update_flags.ensures(
+                (area_flags(&old_areas[k]),),
+                Some(updates[k].0),
+            )
+        } else {
+            update_flags.ensures(
+                (area_flags(&old_areas[k]),),
+                None::<B::Flags>,
+            )
+        }
+}
+
+#[verifier::prophetic]
+pub open spec fn protect_single_callback_relation<
+    B: MappingBackend,
+    F: Fn(B::Flags) -> Option<B::Flags>,
+>(
+    old_areas: Map<B::Addr, MemoryArea<B>>,
+    new_areas: Map<B::Addr, MemoryArea<B>>,
+    start: B::Addr,
+    size: usize,
+    update_flags: F,
+) -> bool {
+    exists|end_addr: B::Addr, updates: Map<B::Addr, (B::Flags, B::Flags)>| {
+        &&& checked_add_matches(start, size, Some(end_addr))
+        &&& protect_result_areas(
+            old_areas,
+            new_areas,
+            addr_to_usize(start),
+            addr_to_usize(end_addr),
+            updates,
+        )
+        &&& protect_single_callback_updates(
+            old_areas,
+            updates,
+            addr_to_usize(start),
+            addr_to_usize(end_addr),
+            update_flags,
+        )
+    }
+}
+
 /// Distinct map keys denote distinct numeric addresses.
 pub open spec fn distinct_key_values<B: MappingBackend>(
     areas: Map<B::Addr, MemoryArea<B>>,
 ) -> bool {
     forall|k1: B::Addr, k2: B::Addr|
-        areas.dom().contains(k1) && areas.dom().contains(k2) && k1 != k2
+        #[trigger] areas.dom().contains(k1)
+            && #[trigger] areas.dom().contains(k2)
+            && k1 != k2
         ==> addr_to_usize(k1) != addr_to_usize(k2)
 }
 
@@ -2625,6 +2847,269 @@ fn insert_area_map_entry<B: MappingBackend>(
     inserted
 }
 
+#[cfg(verus_only)]
+verus! {
+
+pub open spec fn applied_keys_prefix<B: MappingBackend>(
+    operations: Seq<(
+        B::Addr,
+        B::Addr,
+        B::Addr,
+        B::Flags,
+        B::Flags,
+        B::Flags,
+    )>,
+    applied: Map<B::Addr, (B::Flags, B::Flags)>,
+    op_index: int,
+) -> bool {
+    forall|q: B::Addr| #[trigger] applied.dom().contains(q)
+        ==> exists|i: int|
+            0 <= i < op_index && operations[i].0 == q
+}
+
+proof fn lemma_applied_keys_prefix_step<B: MappingBackend>(
+    operations: Seq<(
+        B::Addr,
+        B::Addr,
+        B::Addr,
+        B::Flags,
+        B::Flags,
+        B::Flags,
+    )>,
+    prev_applied: Map<B::Addr, (B::Flags, B::Flags)>,
+    applied: Map<B::Addr, (B::Flags, B::Flags)>,
+    op_index: int,
+    k: B::Addr,
+    flags: B::Flags,
+    reported_flags: B::Flags,
+)
+    requires
+        0 <= op_index < operations.len(),
+        operations[op_index].0 == k,
+        applied == prev_applied.insert(k, (flags, reported_flags)),
+        applied_keys_prefix::<B>(operations, prev_applied, op_index),
+    ensures
+        applied_keys_prefix::<B>(operations, applied, op_index + 1),
+{
+    assert forall|q: B::Addr| applied.dom().contains(q)
+        implies exists|i: int|
+            0 <= i < op_index + 1 && operations[i].0 == q
+    by {
+        if q == k {
+            assert(operations[op_index].0 == q);
+        } else {
+            assert(prev_applied.dom().contains(q));
+            let i = choose|i: int|
+                0 <= i < op_index && operations[i].0 == q;
+            assert(0 <= i < op_index + 1);
+        }
+    };
+}
+
+proof fn lemma_visited_covers_overlaps<B: MappingBackend>(
+    old_areas: Map<B::Addr, MemoryArea<B>>,
+    visited: Seq<B::Addr>,
+    next: Option<B::Addr>,
+    stopped_at_end: bool,
+    start_v: int,
+    end_v: int,
+)
+    requires
+        areas_well_formed(old_areas),
+        protect_traversal_ok(old_areas, visited, next),
+        stopped_at_end ==> match next {
+            Some(bound) => addr_to_usize(bound) >= end_v,
+            None => false,
+        },
+        next is Some ==> stopped_at_end,
+    ensures
+        forall|q: B::Addr|
+            #[trigger] old_areas.dom().contains(q)
+                && area_overlaps_range(&old_areas[q], start_v, end_v)
+            ==> visited.contains(q),
+{
+    assert forall|q: B::Addr|
+        old_areas.dom().contains(q)
+            && area_overlaps_range(&old_areas[q], start_v, end_v)
+        implies visited.contains(q)
+    by {
+        if next is Some {
+            assert(stopped_at_end);
+            let bound = next->0;
+            assert(addr_to_usize(bound) >= end_v);
+            assert(old_areas.dom().contains(q));
+            assert(area_start_value(&old_areas[q]) == addr_to_usize(q));
+            assert(vstd::math::max(
+                area_start_value(&old_areas[q]), start_v,
+            ) < vstd::math::min(
+                area_end_value(&old_areas[q]), end_v,
+            ));
+            assert(area_start_value(&old_areas[q])
+                <= vstd::math::max(
+                    area_start_value(&old_areas[q]), start_v,
+                ));
+            assert(vstd::math::min(
+                area_end_value(&old_areas[q]), end_v,
+            ) <= end_v);
+            assert(area_start_value(&old_areas[q]) < end_v);
+            assert(addr_to_usize(q) < addr_to_usize(bound));
+            assert(visited.contains(q));
+        } else {
+            assert(forall|k: B::Addr|
+                #[trigger] old_areas.dom().contains(k)
+                ==> visited.contains(k));
+        }
+    };
+}
+
+proof fn lemma_protect_callback_final<B: MappingBackend, F>(
+    old_areas: Map<B::Addr, MemoryArea<B>>,
+    start_v: int,
+    end_v: int,
+    update_flags: F,
+    callbacks: Map<B::Addr, Option<(B::Flags, B::Flags)>>,
+    operations: Seq<(
+        B::Addr,
+        B::Addr,
+        B::Addr,
+        B::Flags,
+        B::Flags,
+        B::Flags,
+    )>,
+    applied: Map<B::Addr, (B::Flags, B::Flags)>,
+)
+    where
+        F: Fn(B::Flags, B::Flags) -> Option<(B::Flags, B::Flags)>,
+    requires
+        protect_callback_map_ok(
+            old_areas,
+            callbacks,
+            start_v,
+            end_v,
+            update_flags,
+        ),
+        protect_callbacks_cover_all::<B>(
+            old_areas,
+            callbacks,
+            start_v,
+            end_v,
+        ),
+        protect_ops_callbacks_link::<B>(operations, callbacks),
+        protect_callbacks_some_in_ops::<B>(operations, callbacks),
+        forall|i: int| 0 <= i < operations.len() ==> {
+            &&& applied.dom().contains(operations[i].0)
+            &&& applied[operations[i].0]
+                == (operations[i].4, operations[i].5)
+        },
+        applied_keys_prefix::<B>(operations, applied, operations.len() as int),
+    ensures
+        protect_callback_updates(old_areas, applied, start_v, end_v, update_flags),
+{
+    assert forall|q: B::Addr|
+        old_areas.dom().contains(q)
+            && area_overlaps_range(&old_areas[q], start_v, end_v)
+        implies if applied.dom().contains(q) {
+            update_flags.ensures(
+                (
+                    area_flags(&old_areas[q]),
+                    area_reported_flags(&old_areas[q]),
+                ),
+                Some((applied[q].0, applied[q].1)),
+            )
+        } else {
+            update_flags.ensures(
+                (
+                    area_flags(&old_areas[q]),
+                    area_reported_flags(&old_areas[q]),
+                ),
+                None::<(B::Flags, B::Flags)>,
+            )
+        }
+    by {
+        assert(callbacks.dom().contains(q));
+        assert(update_flags.requires((
+            area_flags(&old_areas[q]),
+            area_reported_flags(&old_areas[q]),
+        )));
+        assert(update_flags.ensures(
+            (
+                area_flags(&old_areas[q]),
+                area_reported_flags(&old_areas[q]),
+            ),
+            callbacks[q],
+        ));
+        if applied.dom().contains(q) {
+            let i = choose|i: int|
+                0 <= i < operations.len() && operations[i].0 == q;
+            assert(operations[i].0 == q);
+            assert(applied[operations[i].0]
+                == (operations[i].4, operations[i].5));
+            assert(applied[q] == (operations[i].4, operations[i].5));
+            assert(callbacks[q]
+                == Some((operations[i].4, operations[i].5)));
+            assert(callbacks[q] == Some((applied[q].0, applied[q].1)));
+        } else {
+            if callbacks[q] is Some {
+                let i = choose|i: int|
+                    0 <= i < operations.len()
+                        && operations[i].0 == q
+                        && callbacks[q]
+                            == Some((operations[i].4, operations[i].5));
+                assert(operations[i].0 == q);
+                assert(applied.dom().contains(q));
+                assert(false);
+            }
+            assert(callbacks[q] == None::<(B::Flags, B::Flags)>);
+        }
+    };
+}
+
+pub fn protect_single_callback<'a, B: MappingBackend + 'a, F>(
+    update_flags: &'a F,
+) -> (adapter: impl Fn(B::Flags, B::Flags) -> Option<(B::Flags, B::Flags)> + 'a)
+where
+    F: Fn(B::Flags) -> Option<B::Flags>,
+    requires
+        forall|flags: B::Flags| update_flags.requires((flags,)),
+    ensures
+        forall|flags: B::Flags, reported_flags: B::Flags|
+            adapter.requires((flags, reported_flags)),
+        forall|flags: B::Flags,
+            reported_flags: B::Flags,
+            output: Option<(B::Flags, B::Flags)>|
+            adapter.ensures((flags, reported_flags), output)
+                ==> match output {
+                    Some((new_flags, new_reported_flags)) => {
+                        &&& new_flags == new_reported_flags
+                        &&& update_flags.ensures((flags,), Some(new_flags))
+                    },
+                    None => update_flags.ensures((flags,), None),
+                },
+{
+    move |flags: B::Flags, _reported_flags: B::Flags| -> (result: Option<(
+        B::Flags,
+        B::Flags,
+    )>)
+        requires
+            update_flags.requires((flags,)),
+        ensures
+            match result {
+                Some((new_flags, new_reported_flags)) => {
+                    &&& new_flags == new_reported_flags
+                    &&& update_flags.ensures((flags,), Some(new_flags))
+                },
+                None => update_flags.ensures((flags,), None),
+            },
+    {
+        match update_flags(flags) {
+            Some(new_flags) => Some((new_flags, new_flags)),
+            None => None,
+        }
+    }
+}
+
+} // verus!
+
 impl<B: MappingBackend> MemorySet<B> {
     /// Change the flags of memory mappings within the given address range.
     ///
@@ -2651,6 +3136,13 @@ impl<B: MappingBackend> MemorySet<B> {
                             final(self).view_areas(),
                             start,
                             size,
+                        )
+                        &&& protect_single_callback_relation(
+                            old(self).view_areas(),
+                            final(self).view_areas(),
+                            start,
+                            size,
+                            update_flags,
                         )
                         &&& forall|x: int|
                             final(self).view_gap_free(x)
@@ -2690,13 +3182,12 @@ impl<B: MappingBackend> MemorySet<B> {
         context: &mut B::MutationContext,
         page_table: &mut B::PageTable,
     ) -> MappingResult {
-        self.protect_with_reported_flags(
-            start,
-            size,
-            |flags, _reported_flags| update_flags(flags).map(|new_flags| (new_flags, new_flags)),
-            context,
-            page_table,
-        )
+        #[cfg(verus_only)]
+        let adapter = protect_single_callback::<B, _>(&update_flags);
+        #[cfg(not(verus_only))]
+        let adapter =
+            |flags, _reported_flags| update_flags(flags).map(|new_flags| (new_flags, new_flags));
+        self.protect_with_reported_flags(start, size, adapter, context, page_table)
     }
 
     /// Change backend/page-table flags and reported flags within the given range.
@@ -2717,6 +3208,13 @@ impl<B: MappingBackend> MemorySet<B> {
                             final(self).view_areas(),
                             start,
                             size,
+                        )
+                        &&& protect_callback_relation(
+                            old(self).view_areas(),
+                            final(self).view_areas(),
+                            start,
+                            size,
+                            update_flags,
                         )
                         &&& forall|x: int|
                             final(self).view_gap_free(x)
@@ -2784,6 +3282,30 @@ impl<B: MappingBackend> MemorySet<B> {
                     start,
                     size,
                 ));
+                let s = addr_to_usize(start);
+                assert(s == addr_to_usize(end));
+                assert forall|k: B::Addr|
+                    old_areas.dom().contains(k)
+                        && area_overlaps_range(&old_areas[k], s, s)
+                    implies false
+                by {
+                    assert(vstd::math::max(area_start_value(&old_areas[k]), s) >= s);
+                    assert(vstd::math::min(area_end_value(&old_areas[k]), s) <= s);
+                };
+                assert(protect_callback_updates(
+                    old_areas,
+                    empty,
+                    s,
+                    s,
+                    update_flags,
+                ));
+                assert(protect_callback_relation(
+                    old_areas,
+                    old_areas,
+                    start,
+                    size,
+                    update_flags,
+                ));
             }
             return Ok(());
         }
@@ -2793,12 +3315,15 @@ impl<B: MappingBackend> MemorySet<B> {
             let ghost old_areas: Map<B::Addr, MemoryArea<B>> = self.view_areas();
             let ghost start_v: int = addr_to_usize(start);
             let ghost end_v: int = addr_to_usize(end);
+            let ghost mut callbacks:
+                Map<B::Addr, Option<(B::Flags, B::Flags)>> = Map::empty();
         }
         let mut operations: Vec<ProtectOperation<B::Addr, B::Flags>> = Vec::new();
         let mut next = first_key_audit(&self.areas);
         #[cfg(verus_only)]
         proof_decl! {
             let ghost mut visited: Seq<B::Addr> = Seq::empty();
+            let ghost mut stopped_at_end: bool = false;
         }
         #[cfg(verus_only)]
         proof! {
@@ -2811,6 +3336,23 @@ impl<B: MappingBackend> MemorySet<B> {
             assert(protect_traversal_first_contract(&self.areas, next));
             lemma_protect_traversal_start(&self.areas, next);
             assert(operations@.len() == 0);
+            assert(protect_callback_map_ok(
+                old_areas,
+                callbacks,
+                start_v,
+                end_v,
+                update_flags,
+            ));
+            assert(protect_callbacks_subset_visited::<B>(callbacks, visited));
+            assert(protect_callbacks_cover_visited(
+                old_areas,
+                callbacks,
+                visited,
+                start_v,
+                end_v,
+            ));
+            assert(protect_ops_callbacks_link::<B>(operations@, callbacks));
+            assert(protect_callbacks_some_in_ops::<B>(operations@, callbacks));
         }
         #[cfg_attr(
             verus_only,
@@ -2846,12 +3388,57 @@ impl<B: MappingBackend> MemorySet<B> {
                             < addr_to_usize(operations@[j].0),
                     forall|i: int| 0 <= i < operations@.len()
                         ==> visited.contains(operations@[i].0),
+                    protect_traversal_ok(self.view_areas(), visited, next),
+                    protect_callback_map_ok(
+                        old_areas,
+                        callbacks,
+                        start_v,
+                        end_v,
+                        update_flags,
+                    ),
+                    protect_callbacks_subset_visited::<B>(callbacks, visited),
+                    protect_callbacks_cover_visited(
+                        old_areas,
+                        callbacks,
+                        visited,
+                        start_v,
+                        end_v,
+                    ),
+                    protect_ops_callbacks_link::<B>(operations@, callbacks),
+                    protect_callbacks_some_in_ops::<B>(operations@, callbacks),
+                    stopped_at_end ==> match next {
+                        Some(bound) => addr_to_usize(bound) >= end_v,
+                        None => false,
+                    },
                 ensures
                     self.view_ok(),
                     self.view_areas() == old_areas,
                     start_v == addr_to_usize(start),
                     end_v == addr_to_usize(end),
                     checked_add_matches(start, size, Some(end)),
+                    protect_traversal_ok(self.view_areas(), visited, next),
+                    protect_callback_map_ok(
+                        old_areas,
+                        callbacks,
+                        start_v,
+                        end_v,
+                        update_flags,
+                    ),
+                    protect_callbacks_subset_visited::<B>(callbacks, visited),
+                    protect_callbacks_cover_visited(
+                        old_areas,
+                        callbacks,
+                        visited,
+                        start_v,
+                        end_v,
+                    ),
+                    protect_ops_callbacks_link::<B>(operations@, callbacks),
+                    protect_callbacks_some_in_ops::<B>(operations@, callbacks),
+                    stopped_at_end ==> match next {
+                        Some(bound) => addr_to_usize(bound) >= end_v,
+                        None => false,
+                    },
+                    next is Some ==> stopped_at_end,
                     forall|i: int| 0 <= i < operations@.len()
                         ==> protect_op_valid(
                             old_areas,
@@ -2892,9 +3479,32 @@ impl<B: MappingBackend> MemorySet<B> {
                     B::Flags,
                 )> = operations@;
                 let ghost mut pushed_op: bool = false;
+                let ghost mut callback_attempted: bool = false;
+                let ghost prev_callbacks:
+                    Map<B::Addr, Option<(B::Flags, B::Flags)>> = callbacks;
             }
             #[cfg(verus_only)]
             proof! {
+                assert(callbacks == prev_callbacks);
+                assert(protect_callback_map_ok(
+                    old_areas,
+                    prev_callbacks,
+                    start_v,
+                    end_v,
+                    update_flags,
+                ));
+                assert(protect_callbacks_subset_visited::<B>(
+                    prev_callbacks, visited,
+                ));
+                assert(protect_callbacks_cover_visited(
+                    old_areas,
+                    prev_callbacks,
+                    visited,
+                    start_v,
+                    end_v,
+                ));
+                assert(protect_ops_callbacks_link::<B>(loop_ops, prev_callbacks));
+                assert(protect_callbacks_some_in_ops::<B>(loop_ops, prev_callbacks));
                 assert forall|i: int| 0 <= i < loop_ops.len()
                     implies protect_op_valid(
                         old_areas,
@@ -2920,6 +3530,15 @@ impl<B: MappingBackend> MemorySet<B> {
             proof! {
                 assert(next == Some(key));
                 assert(self.view_areas().dom().contains(key));
+                assert(!visited.contains(key)) by {
+                    if visited.contains(key) {
+                        let i = choose|i: int|
+                            0 <= i < visited.len() && visited[i] == key;
+                        assert(addr_to_usize(visited[i]) < addr_to_usize(key));
+                        assert(addr_to_usize(key) < addr_to_usize(key));
+                        assert(false);
+                    }
+                };
             }
             let area_opt = self.areas.get(&key);
             #[cfg(verus_only)]
@@ -2946,10 +3565,41 @@ impl<B: MappingBackend> MemorySet<B> {
             let area_end = area.end();
             let at_or_after_end = key >= end;
             if at_or_after_end {
+                #[cfg(verus_only)]
+                proof! {
+                    stopped_at_end = true;
+                    assert(next == Some(key));
+                    lemma_addr_le_matches(end, key);
+                    assert(ordering_is_le(end.partial_cmp_spec(&key)));
+                    assert(end_v <= addr_to_usize(key));
+                    assert(match next {
+                        Some(bound) => addr_to_usize(bound) >= end_v,
+                        None => false,
+                    });
+                }
                 break;
             }
             let before_start = area_end <= start;
             if before_start {
+                #[cfg(verus_only)]
+                proof! {
+                    assert(area_end == crate::area_end(area));
+                    assert(addr_to_usize(area_end)
+                        == area_end_value(&old_areas[key]));
+                    lemma_addr_le_matches(area_end, start);
+                    assert(area_end_value(&old_areas[key]) <= start_v);
+                    assert(vstd::math::max(
+                        area_start_value(&old_areas[key]), start_v,
+                    ) >= start_v);
+                    assert(vstd::math::min(
+                        area_end_value(&old_areas[key]), end_v,
+                    ) <= area_end_value(&old_areas[key]));
+                    assert(!area_overlaps_range(
+                        &old_areas[key], start_v, end_v,
+                    ));
+                    assert(!callback_attempted);
+                    assert(callbacks == prev_callbacks);
+                }
             } else {
                 let old_flags = area.flags();
                 let old_reported_flags = area.reported_flags();
@@ -2973,9 +3623,25 @@ impl<B: MappingBackend> MemorySet<B> {
                 proof! {
                     assert(update_flags.requires((old_flags, old_reported_flags)));
                 }
-                if let Some((new_flags, new_reported_flags)) =
-                    update_flags(old_flags, old_reported_flags)
-                {
+                let callback_result = update_flags(old_flags, old_reported_flags);
+                #[cfg(verus_only)]
+                proof_decl! {
+                    let ghost callback_output:
+                        Option<(B::Flags, B::Flags)> = callback_result;
+                }
+                #[cfg(verus_only)]
+                proof! {
+                    assert(callback_attempted == false);
+                    callback_attempted = true;
+                    assert(area_flags(&old_areas[key]) == old_flags);
+                    assert(area_reported_flags(&old_areas[key])
+                        == old_reported_flags);
+                    assert(update_flags.ensures(
+                        (old_flags, old_reported_flags),
+                        callback_result,
+                    ));
+                }
+                if let Some((new_flags, new_reported_flags)) = callback_result {
                     let protect_start = key.max(start);
                     let protect_end = area_end.min(end);
                     #[cfg(verus_only)]
@@ -3108,8 +3774,190 @@ impl<B: MappingBackend> MemorySet<B> {
                                 assert(j < n);
                             }
                         };
+                        assert(callback_output
+                            == Some((new_flags, new_reported_flags)));
+                        let last = operations@.len() - 1;
+                        assert(operations@[last].4 == new_flags);
+                        assert(operations@[last].5 == new_reported_flags);
+                    }
+                } else {
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(callback_output == callback_result);
+                        assert(callback_output is None);
+                        assert(!pushed_op);
                     }
                 }
+                #[cfg(verus_only)]
+                proof! {
+                    assert(callback_output == callback_result);
+                    let new_callbacks = prev_callbacks.insert(key, callback_output);
+                    assert(new_callbacks.dom().contains(key));
+                    assert(new_callbacks[key] == callback_output);
+                    assert(area_overlaps_range(&old_areas[key], start_v, end_v));
+                    assert(area_flags(&old_areas[key]) == old_flags);
+                    assert(area_reported_flags(&old_areas[key])
+                        == old_reported_flags);
+                    assert(update_flags.requires((old_flags, old_reported_flags)));
+                    assert(update_flags.ensures(
+                        (old_flags, old_reported_flags),
+                        callback_output,
+                    ));
+                    assert(protect_callback_map_ok(
+                        old_areas,
+                        new_callbacks,
+                        start_v,
+                        end_v,
+                        update_flags,
+                    )) by {
+                        assert forall|q: B::Addr|
+                            new_callbacks.dom().contains(q)
+                            implies {
+                                &&& old_areas.dom().contains(q)
+                                &&& area_overlaps_range(
+                                    &old_areas[q], start_v, end_v,
+                                )
+                                &&& update_flags.requires((
+                                    area_flags(&old_areas[q]),
+                                    area_reported_flags(&old_areas[q]),
+                                ))
+                                &&& update_flags.ensures(
+                                    (
+                                        area_flags(&old_areas[q]),
+                                        area_reported_flags(&old_areas[q]),
+                                    ),
+                                    new_callbacks[q],
+                                )
+                            }
+                        by {
+                            if q == key {
+                                assert(new_callbacks[q] == callback_output);
+                            } else {
+                                assert(prev_callbacks.dom().contains(q));
+                                assert(new_callbacks[q] == prev_callbacks[q]);
+                            }
+                        };
+                    };
+                    assert(protect_ops_callbacks_link::<B>(
+                        operations@, new_callbacks,
+                    )) by {
+                        assert forall|i: int|
+                            0 <= i < operations@.len()
+                            implies {
+                                &&& new_callbacks.dom().contains(
+                                    operations@[i].0,
+                                )
+                                &&& new_callbacks[operations@[i].0]
+                                    == Some((
+                                        operations@[i].4,
+                                        operations@[i].5,
+                                    ))
+                            }
+                        by {
+                            if i < loop_ops.len() {
+                                assert(operations@[i] == loop_ops[i]);
+                                assert(prev_callbacks.dom().contains(
+                                    loop_ops[i].0,
+                                ));
+                                assert(prev_callbacks[loop_ops[i].0]
+                                    == Some((
+                                        loop_ops[i].4,
+                                        loop_ops[i].5,
+                                    )));
+                                assert(loop_ops[i].0 != key) by {
+                                    if loop_ops[i].0 == key {
+                                        assert(visited.contains(key));
+                                        assert(false);
+                                    }
+                                };
+                                assert(new_callbacks[loop_ops[i].0]
+                                    == prev_callbacks[loop_ops[i].0]);
+                            } else {
+                                assert(i == loop_ops.len());
+                                assert(pushed_op);
+                                assert(callback_output
+                                    == Some((
+                                        operations@[i].4,
+                                        operations@[i].5,
+                                    )));
+                                assert(operations@[i].0 == key);
+                                assert(new_callbacks[key] == callback_output);
+                            }
+                        };
+                    };
+                    assert(protect_callbacks_some_in_ops::<B>(
+                        operations@, new_callbacks,
+                    )) by {
+                        assert forall|q: B::Addr|
+                            new_callbacks.dom().contains(q)
+                                && new_callbacks[q] is Some
+                            implies exists|i: int|
+                                0 <= i < operations@.len()
+                                    && operations@[i].0 == q
+                                    && new_callbacks[q]
+                                        == Some((
+                                            operations@[i].4,
+                                            operations@[i].5,
+                                        ))
+                        by {
+                            if q == key {
+                                assert(pushed_op);
+                                let i: int = loop_ops.len() as int;
+                                assert(0 <= i < operations@.len());
+                                assert(operations@[i].0 == key);
+                                assert(callback_output
+                                    == Some((
+                                        operations@[i].4,
+                                        operations@[i].5,
+                                    )));
+                                assert(new_callbacks[q] == callback_output);
+                                assert(new_callbacks[q]
+                                    == Some((
+                                        operations@[i].4,
+                                        operations@[i].5,
+                                    )));
+                            } else {
+                                assert(prev_callbacks.dom().contains(q));
+                                assert(prev_callbacks[q] is Some);
+                                let i = choose|i: int|
+                                    0 <= i < loop_ops.len()
+                                        && loop_ops[i].0 == q
+                                        && prev_callbacks[q]
+                                            == Some((
+                                                loop_ops[i].4,
+                                                loop_ops[i].5,
+                                            ));
+                                assert(operations@[i] == loop_ops[i]);
+                                assert(new_callbacks[q] == prev_callbacks[q]);
+                                assert(0 <= i < operations@.len());
+                                assert(operations@[i].0 == q);
+                                assert(new_callbacks[q]
+                                    == Some((
+                                        operations@[i].4,
+                                        operations@[i].5,
+                                    )));
+                            }
+                        };
+                    };
+                    callbacks = new_callbacks;
+                    assert(callbacks.dom().contains(key));
+                    assert(callback_attempted);
+                    assert forall|q: B::Addr| q != key implies (
+                        callbacks.dom().contains(q)
+                            <==> prev_callbacks.dom().contains(q)
+                    ) && (
+                        callbacks.dom().contains(q)
+                            ==> callbacks[q] == prev_callbacks[q]
+                    ) by {};
+                }
+            }
+            #[cfg(verus_only)]
+            proof! {
+                assert(callback_attempted ==> callbacks.dom().contains(key));
+                assert(!callback_attempted ==> !area_overlaps_range(
+                    &old_areas[key], start_v, end_v,
+                ));
+                assert(!callback_attempted ==> callbacks == prev_callbacks);
             }
             let successor = successor_gt_key_audit(&self.areas, key);
             #[cfg(verus_only)]
@@ -3157,6 +4005,45 @@ impl<B: MappingBackend> MemorySet<B> {
                 };
                 visited = prev_visited.push(key);
                 assert(protect_traversal_ok(self.view_areas(), visited, successor));
+                assert(protect_callbacks_subset_visited::<B>(callbacks, visited)) by {
+                    assert forall|q: B::Addr|
+                        callbacks.dom().contains(q)
+                        implies visited.contains(q)
+                    by {
+                        if q == key {
+                            vstd::seq_lib::lemma_seq_contains_after_push(
+                                prev_visited, key, key,
+                            );
+                            assert(visited.contains(q));
+                        } else {
+                            assert(prev_callbacks.dom().contains(q));
+                            assert(prev_visited.contains(q));
+                            vstd::seq_lib::lemma_seq_contains_after_push(
+                                prev_visited, key, q,
+                            );
+                            assert(visited.contains(q));
+                        }
+                    };
+                };
+                assert(protect_callbacks_cover_visited(
+                    old_areas, callbacks, visited, start_v, end_v,
+                )) by {
+                    assert forall|q: B::Addr|
+                        old_areas.dom().contains(q)
+                            && area_overlaps_range(&old_areas[q], start_v, end_v)
+                            && visited.contains(q)
+                        implies callbacks.dom().contains(q)
+                    by {
+                        if q == key {
+                            assert(callback_attempted);
+                            assert(callbacks.dom().contains(key));
+                        } else {
+                            assert(prev_visited.contains(q));
+                            assert(prev_callbacks.dom().contains(q));
+                            assert(callbacks.dom().contains(q));
+                        }
+                    };
+                };
             }
             next = successor;
         }
@@ -3246,6 +4133,9 @@ impl<B: MappingBackend> MemorySet<B> {
                                 == (operations@[i].4, operations@[i].5),
                     forall|i: int| op_index <= i < operations@.len()
                         ==> !applied.dom().contains(operations@[i].0),
+                    applied_keys_prefix::<B>(
+                        operations@, applied, op_index as int,
+                    ),
                 ensures
                     self.view_ok(),
                     self.view_areas() == old_areas,
@@ -3272,6 +4162,15 @@ impl<B: MappingBackend> MemorySet<B> {
                         0 <= i < j < operations@.len()
                         ==> addr_to_usize(operations@[i].0)
                             < addr_to_usize(operations@[j].0),
+                    forall|i: int| 0 <= i < operations@.len()
+                        ==> {
+                            &&& applied.dom().contains(operations@[i].0)
+                            &&& applied[operations@[i].0]
+                                == (operations@[i].4, operations@[i].5)
+                        },
+                    applied_keys_prefix::<B>(
+                        operations@, applied, operations@.len() as int,
+                    ),
                 decreases operations@.len() - op_index as int,
             )
         )]
@@ -3930,6 +4829,15 @@ impl<B: MappingBackend> MemorySet<B> {
                     area_start,
                     (new_flags, new_reported_flags),
                 ));
+                lemma_applied_keys_prefix_step::<B>(
+                    operations@,
+                    prev_applied,
+                    applied,
+                    op_index as int,
+                    area_start,
+                    new_flags,
+                    new_reported_flags,
+                );
                 assert(operations@[op_index as int].0 == area_start);
                 assert(operations@[op_index as int].4 == new_flags);
                 assert(operations@[op_index as int].5 == new_reported_flags);
@@ -3979,6 +4887,54 @@ impl<B: MappingBackend> MemorySet<B> {
             );
             assert(areas_well_formed(prepared@));
         }
+        #[cfg(verus_only)]
+        proof! {
+            assert(self.view_areas() == old_areas);
+            assert(areas_well_formed(old_areas));
+            assert(protect_traversal_ok(self.view_areas(), visited, next));
+            assert(protect_callback_map_ok(
+                old_areas,
+                callbacks,
+                start_v,
+                end_v,
+                update_flags,
+            ));
+            assert(protect_callbacks_cover_visited::<B>(
+                old_areas,
+                callbacks,
+                visited,
+                start_v,
+                end_v,
+            ));
+            assert(protect_ops_callbacks_link::<B>(operations@, callbacks));
+            assert(protect_callbacks_some_in_ops::<B>(operations@, callbacks));
+            lemma_visited_covers_overlaps::<B>(
+                old_areas,
+                visited,
+                next,
+                stopped_at_end,
+                start_v,
+                end_v,
+            );
+            assert(protect_callbacks_cover_all::<B>(
+                old_areas,
+                callbacks,
+                start_v,
+                end_v,
+            )) by {};
+            assert forall|i: int| 0 <= i < operations@.len()
+                implies {
+                    &&& applied.dom().contains(operations@[i].0)
+                    &&& applied[operations@[i].0]
+                        == (operations@[i].4, operations@[i].5)
+                }
+            by {};
+            assert(applied_keys_prefix::<B>(
+                operations@,
+                applied,
+                operations@.len() as int,
+            ));
+        }
         let mut index: usize = 0;
         #[cfg_attr(
             verus_only,
@@ -4013,6 +4969,32 @@ impl<B: MappingBackend> MemorySet<B> {
                         0 <= i < j < operations@.len()
                         ==> addr_to_usize(operations@[i].0)
                             < addr_to_usize(operations@[j].0),
+                    protect_callback_map_ok(
+                        old_areas,
+                        callbacks,
+                        start_v,
+                        end_v,
+                        update_flags,
+                    ),
+                    protect_callbacks_cover_all::<B>(
+                        old_areas,
+                        callbacks,
+                        start_v,
+                        end_v,
+                    ),
+                    protect_ops_callbacks_link::<B>(operations@, callbacks),
+                    protect_callbacks_some_in_ops::<B>(operations@, callbacks),
+                    forall|i: int| 0 <= i < operations@.len()
+                        ==> {
+                            &&& applied.dom().contains(operations@[i].0)
+                            &&& applied[operations@[i].0]
+                                == (operations@[i].4, operations@[i].5)
+                        },
+                    applied_keys_prefix::<B>(
+                        operations@,
+                        applied,
+                        operations@.len() as int,
+                    ),
                 ensures
                     self.view_ok(),
                     self.view_areas() == old_areas,
@@ -4027,6 +5009,32 @@ impl<B: MappingBackend> MemorySet<B> {
                     areas_well_formed(prepared@),
                     protect_result_areas(
                         old_areas, prepared@, start_v, end_v, applied,
+                    ),
+                    protect_callback_map_ok(
+                        old_areas,
+                        callbacks,
+                        start_v,
+                        end_v,
+                        update_flags,
+                    ),
+                    protect_callbacks_cover_all::<B>(
+                        old_areas,
+                        callbacks,
+                        start_v,
+                        end_v,
+                    ),
+                    protect_ops_callbacks_link::<B>(operations@, callbacks),
+                    protect_callbacks_some_in_ops::<B>(operations@, callbacks),
+                    forall|i: int| 0 <= i < operations@.len()
+                        ==> {
+                            &&& applied.dom().contains(operations@[i].0)
+                            &&& applied[operations@[i].0]
+                                == (operations@[i].4, operations@[i].5)
+                        },
+                    applied_keys_prefix::<B>(
+                        operations@,
+                        applied,
+                        operations@.len() as int,
                     ),
                 decreases operations@.len() - index as int,
             )
@@ -4290,6 +5298,22 @@ impl<B: MappingBackend> MemorySet<B> {
                 final(self).view_areas(),
                 start,
                 size,
+            ));
+            lemma_protect_callback_final::<B, _>(
+                old_areas,
+                start_v,
+                end_v,
+                update_flags,
+                callbacks,
+                operations@,
+                applied,
+            );
+            assert(protect_callback_relation(
+                old_areas,
+                self.view_areas(),
+                start,
+                size,
+                update_flags,
             ));
             assert forall|x: int|
                 final(self).view_gap_free(x)

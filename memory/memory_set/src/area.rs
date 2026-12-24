@@ -248,7 +248,9 @@ impl<B: MappingBackend> MemoryArea<B> {
         verus_spec(
             ret => ensures
                 #[verifier::proof_note("memory_area_metadata_getters_match_fields")]
-                ret == area_flags(self),
+                match ret {
+                    result => result == area_flags(self),
+                },
         )
     )]
     pub const fn flags(&self) -> B::Flags {
@@ -261,7 +263,9 @@ impl<B: MappingBackend> MemoryArea<B> {
         verus_spec(
             ret => ensures
                 #[verifier::proof_note("memory_area_metadata_getters_match_fields")]
-                ret == area_reported_flags(self),
+                match ret {
+                    result => result == area_reported_flags(self),
+                },
         )
     )]
     pub const fn reported_flags(&self) -> B::Flags {
@@ -274,7 +278,9 @@ impl<B: MappingBackend> MemoryArea<B> {
         verus_spec(
             ret => ensures
                 #[verifier::proof_note("memory_area_metadata_getters_match_fields")]
-                ret == area_max_flags(self),
+                match ret {
+                    result => result == area_max_flags(self),
+                },
         )
     )]
     pub const fn max_flags(&self) -> B::Flags {
@@ -287,7 +293,9 @@ impl<B: MappingBackend> MemoryArea<B> {
         verus_spec(
             ret => ensures
                 #[verifier::proof_note("memory_area_metadata_getters_match_fields")]
-                ret == area_start(self),
+                match ret {
+                    result => result == area_start(self),
+                },
         )
     )]
     pub const fn start(&self) -> B::Addr {
@@ -300,7 +308,9 @@ impl<B: MappingBackend> MemoryArea<B> {
         verus_spec(
             ret => ensures
                 #[verifier::proof_note("memory_area_metadata_getters_match_fields")]
-                ret == area_end(self),
+                match ret {
+                    result => result == area_end(self),
+                },
         )
     )]
     pub const fn end(&self) -> B::Addr {
@@ -316,8 +326,13 @@ impl<B: MappingBackend> MemoryArea<B> {
                 area_start_value(self) <= area_end_value(self),
             ensures
                 #[verifier::proof_note("memory_area_size_matches_address_view")]
-                ret == area_size(self),
-                ret as int == area_end_value(self) - area_start_value(self),
+                match ret {
+                    result => {
+                        &&& result == area_size(self)
+                        &&& result as int
+                            == area_end_value(self) - area_start_value(self)
+                    },
+                },
         )
     )]
     pub fn size(&self) -> usize {
@@ -330,7 +345,9 @@ impl<B: MappingBackend> MemoryArea<B> {
         verus_spec(
             ret => ensures
                 #[verifier::proof_note("memory_area_metadata_getters_match_fields")]
-                *ret == area_backend(self),
+                match ret {
+                    result => *result == area_backend(self),
+                },
         )
     )]
     pub const fn backend(&self) -> &B {
@@ -346,13 +363,21 @@ impl<B: MappingBackend> MemoryArea<B> {
                 ax_memory_addr::verification::addr_laws::<B::Addr>(),
             ensures
                 #[verifier::proof_note("memory_area_replace_backend_preserves_metadata")]
-                ret == area_backend(&old(self)),
-                area_backend(final(self)) == backend,
-                area_start_value(final(self)) == area_start_value(&old(self)),
-                area_end_value(final(self)) == area_end_value(&old(self)),
-                area_flags(final(self)) == area_flags(&old(self)),
-                area_reported_flags(final(self)) == area_reported_flags(&old(self)),
-                area_max_flags(final(self)) == area_max_flags(&old(self)),
+                match ret {
+                    result => {
+                        &&& result == area_backend(&old(self))
+                        &&& area_backend(final(self)) == backend
+                        &&& area_start_value(final(self))
+                            == area_start_value(&old(self))
+                        &&& area_end_value(final(self))
+                            == area_end_value(&old(self))
+                        &&& area_flags(final(self)) == area_flags(&old(self))
+                        &&& area_reported_flags(final(self))
+                            == area_reported_flags(&old(self))
+                        &&& area_max_flags(final(self))
+                            == area_max_flags(&old(self))
+                    },
+                },
         )
     )]
     pub(crate) fn replace_backend(&mut self, mut backend: B) -> B {
@@ -368,11 +393,17 @@ impl<B: MappingBackend> MemoryArea<B> {
                 ax_memory_addr::verification::addr_laws::<B::Addr>(),
             ensures
                 #[verifier::proof_note("memory_area_set_flags_updates_both_flag_views")]
-                area_flags(final(self)) == new_flags,
-                area_reported_flags(final(self)) == new_reported_flags,
-                area_start_value(final(self)) == area_start_value(&old(self)),
-                area_end_value(final(self)) == area_end_value(&old(self)),
-                area_max_flags(final(self)) == area_max_flags(&old(self)),
+                match () {
+                    () => {
+                        &&& area_flags(final(self)) == new_flags
+                        &&& area_reported_flags(final(self)) == new_reported_flags
+                        &&& area_start_value(final(self))
+                            == area_start_value(&old(self))
+                        &&& area_end_value(final(self))
+                            == area_end_value(&old(self))
+                        &&& area_max_flags(final(self)) == area_max_flags(&old(self))
+                    },
+                },
         )
     )]
     pub(crate) fn set_flags_with_reported_flags(

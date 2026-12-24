@@ -99,6 +99,14 @@ impl<B: MappingBackend> MemorySet<B> {
     }
 }
 
+#[verifier::prophetic]
+pub closed spec fn new_set_contract<B: MappingBackend>(set: &MemorySet<B>) -> bool {
+    &&& set.view_ok()
+    &&& set.view_areas() == Map::<B::Addr, MemoryArea<B>>::empty()
+    &&& set.view_is_empty()
+    &&& forall|x: int| 0 <= x && x < usize::MAX as int ==> set.view_gap_free(x)
+}
+
 } // verus!
 
 /// Audited boundary for the unsupported `BTreeMap::range` primitive used to
@@ -144,15 +152,79 @@ pub struct MemorySet<B: MappingBackend> {
     gaps: GapIndex,
 }
 
+#[cfg_attr(feature = "verus", verus_verify)]
 impl<B: MappingBackend> MemorySet<B> {
     /// Creates a new memory set.
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(
+            ret => requires
+                ax_memory_addr::verification::addr_laws::<B::Addr>(),
+                vstd::laws_cmp::obeys_cmp::<B::Addr>(),
+                vstd::std_specs::btree::key_obeys_cmp_spec::<B::Addr>(),
+                vstd::pervasive::obeys_clone_eq::<B::Addr>(),
+                vstd::pervasive::obeys_clone_eq::<MemoryArea<B>>(),
+            ensures
+                #[verifier::proof_note("memory_set_new_publishes_empty")]
+                new_set_contract(&ret),
+                crate::verification::virt_addr_memory_set_contracts(),
+        )
+    )]
     pub const fn new() -> Self {
-        Self {
+        let result = Self {
             areas: BTreeMap::new(),
             gaps: GapIndex::new(),
+        };
+        #[cfg(verus_only)]
+        proof! {
+            crate::verification::lemma_virt_addr_memory_set_laws();
+            let empty_areas = Map::<B::Addr, MemoryArea<B>>::empty();
+            assert(result.view_areas() == empty_areas);
+            assert(vstd::std_specs::btree::btree_map_wf(&result.areas));
+            assert(vstd::std_specs::btree::btree_map_inv(&result.areas));
+            assert(areas_well_formed(empty_areas)) by {
+                assert forall|key: B::Addr|
+                    #[trigger] empty_areas.dom().contains(key)
+                    implies {
+                        &&& area_start_value(&empty_areas[key]) == addr_to_usize(key)
+                        &&& area_nonempty(&empty_areas[key])
+                    }
+                by {};
+                assert forall|left: B::Addr, right: B::Addr|
+                    #[trigger] empty_areas.dom().contains(left)
+                        && #[trigger] empty_areas.dom().contains(right)
+                        && addr_to_usize(left) < addr_to_usize(right)
+                    implies area_end_value(&empty_areas[left])
+                        <= area_start_value(&empty_areas[right])
+                by {};
+            };
+            assert(crate::gaps::gap_index_ok(&result.gaps));
+            assert forall|x: int| 0 <= x && x < usize::MAX as int implies (
+                crate::gaps::gap_index_free(&result.gaps, x)
+                    <==> !areas_cover(empty_areas, x)
+            ) by {
+                assert(!areas_cover(empty_areas, x)) by {
+                    if areas_cover(empty_areas, x) {
+                        let k = choose|k: B::Addr|
+                            empty_areas.dom().contains(k)
+                                && area_covers_value(&empty_areas[k], x);
+                        assert(false);
+                    }
+                };
+            };
+            assert(result.view_ok());
+            assert(result.view_is_empty());
+            assert forall|x: int| 0 <= x && x < usize::MAX as int
+                implies result.view_gap_free(x)
+            by {};
+            assert(new_set_contract(&result));
+            assert(crate::verification::virt_addr_memory_set_contracts());
         }
+        result
     }
+}
 
+impl<B: MappingBackend> MemorySet<B> {
     /// Returns the number of memory areas in the memory set.
     #[cfg_attr(
         feature = "verus",
@@ -437,20 +509,36 @@ impl<B: MappingBackend> MemorySet<B> {
                 #[verifier::proof_note("memory_set_insert_prepared_area")]
                 match ret {
                     Ok(()) => {
+                        let s: int = area_start_value(&area);
+                        let e: int = area_end_value(&area);
                         &&& final(self).view_ok()
+                        &&& s < e
+                        &&& !areas_overlap_range(
+                            old(self).view_areas(),
+                            s,
+                            e,
+                        )
                         &&& final(self).view_areas()
                             == old(self).view_areas().insert(
                                 crate::area_start(&area),
                                 area,
                             )
+                        &&& forall|x: int| 0 <= x && x < usize::MAX as int ==> (
+                            final(self).view_gap_free(x) <==> (
+                                old(self).view_gap_free(x)
+                                    && !area_covers_value(&area, x)
+                            )
+                        )
                     },
                     Err(MappingError::InvalidParam) => {
+                        &&& final(self).view_ok()
                         &&& area_start_value(&area) >= area_end_value(&area)
                         &&& final(self).view_areas() == old(self).view_areas()
                         &&& forall|x: int|
                             final(self).view_gap_free(x) <==> old(self).view_gap_free(x)
                     },
                     Err(MappingError::AlreadyExists) => {
+                        &&& final(self).view_ok()
                         &&& area_start_value(&area) < area_end_value(&area)
                         &&& areas_overlap_range(
                             old(self).view_areas(),
@@ -776,6 +864,7 @@ impl<B: MappingBackend> MemorySet<B> {
                                 <==> old(self).view_gap_free(x)
                     },
                     Err(MappingError::InvalidParam) => {
+                        &&& final(self).view_ok()
                         &&& final(self).view_areas() == old(self).view_areas()
                         &&& forall|x: int|
                             final(self).view_gap_free(x)
@@ -798,7 +887,14 @@ impl<B: MappingBackend> MemorySet<B> {
         let end = start.checked_add(size).ok_or(MappingError::InvalidParam)?;
         let area = match self.areas.get_mut(&start) {
             Some(area) if area.end() == end => area,
-            _ => return Err(MappingError::InvalidParam),
+            _ => {
+                #[cfg(verus_only)]
+                proof! {
+                    assert(self.view_areas() == before_areas);
+                    assert(final(self).view_ok());
+                }
+                return Err(MappingError::InvalidParam);
+            }
         };
         #[cfg(verus_only)]
         proof_decl! {

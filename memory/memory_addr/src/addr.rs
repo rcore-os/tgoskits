@@ -813,7 +813,10 @@ macro_rules! def_usize_addr {
                 feature = "verus",
                 verus_spec(ret => ensures
                     #[verifier::proof_note("addr_wrapper_conversion_matches_view")]
-                    ret == <$name as vstd::std_specs::convert::FromSpec<usize>>::from_spec(addr)
+                    match ret {
+                        result => result
+                            == <$name as vstd::std_specs::convert::FromSpec<usize>>::from_spec(addr),
+                    }
                 )
             )]
             pub const fn from_usize(addr: usize) -> Self {
@@ -826,7 +829,10 @@ macro_rules! def_usize_addr {
                 feature = "verus",
                 verus_spec(ret => ensures
                     #[verifier::proof_note("addr_wrapper_conversion_matches_view")]
-                    ret == <usize as vstd::std_specs::convert::FromSpec<$name>>::from_spec(self)
+                    match ret {
+                        result => result
+                            == <usize as vstd::std_specs::convert::FromSpec<$name>>::from_spec(self),
+                    }
                 )
             )]
             pub const fn as_usize(self) -> usize {

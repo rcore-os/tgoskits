@@ -247,6 +247,26 @@ witnesses = [
 ]
 
 [[package.metadata.tgoskits.verification.properties]]
+id = "addr_wrapper_conversion_matches_view"
+production = [
+    "ax_memory_addr::addr::VirtAddr::from_usize",
+    "ax_memory_addr::addr::VirtAddr::as_usize",
+    "ax_memory_addr::addr::PhysAddr::from_usize",
+    "ax_memory_addr::addr::PhysAddr::as_usize",
+]
+proofs = [
+    "ax_memory_addr::verification::virt_addr_value",
+    "ax_memory_addr::verification::phys_addr_value",
+    "ax_memory_addr::verification::make_virt_addr",
+    "ax_memory_addr::verification::make_phys_addr",
+]
+note = "addr_wrapper_conversion_matches_view"
+witnesses = [
+    "ax_memory_addr::verification::witness_virt_addr_view_and_order",
+    "ax_memory_addr::verification::witness_phys_addr_view_and_order",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
 id = "addr_view_and_order_matches_numeric_view"
 production = [
     "ax_memory_addr::range::AddrRange::is_empty",

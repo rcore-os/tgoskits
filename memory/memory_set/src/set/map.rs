@@ -7,12 +7,15 @@ use crate::verification::{
     area_covers_value, area_end_value, area_nonempty, area_overlaps_range, area_start_value,
     areas_cover, areas_overlap_range, areas_well_formed,
 };
-use ax_memory_addr::verification::addr_to_usize;
+use ax_memory_addr::verification::{
+    addr_to_usize, lemma_addr_le_matches, ordering_is_le,
+};
 use vstd::map::Map;
 use vstd::seq::Seq;
+use vstd::std_specs::btree::increasing_seq;
 use vstd::std_specs::cmp::{OrdSpec, PartialOrdSpec};
 use vstd::std_specs::iter::IteratorSpec;
-use super::unmap::unmap_range_covers;
+use super::unmap::{lemma_unmap_areas_result_no_overlap, unmap_areas_result, unmap_range_covers};
 
 broadcast use {
     vstd::std_specs::btree::group_btree_axioms,
@@ -25,6 +28,70 @@ pub open spec fn remaining_has_key<B: MappingBackend>(
 ) -> bool {
     exists|i: int|
         0 <= i && i < remaining.len() && *remaining[i].0 == key
+}
+
+pub open spec fn restore_event_sequence_ok<B: MappingBackend>(
+    events: Seq<(int, B::Addr, int, int, bool)>,
+) -> bool {
+    forall|i: int| 0 <= i < events.len() ==> events[i].4
+}
+
+pub open spec fn restore_events_cover<B: MappingBackend>(
+    old_areas: Map<B::Addr, MemoryArea<B>>,
+    remaining: Seq<(&B::Addr, &MemoryArea<B>)>,
+    events: Seq<(int, B::Addr, int, int, bool)>,
+    start_v: int,
+    end_v: int,
+) -> bool {
+    forall|k: B::Addr|
+        #[trigger] old_areas.dom().contains(k)
+            && area_overlaps_range(&old_areas[k], start_v, end_v)
+            && !remaining_has_key(remaining, k)
+        ==> exists|i: int|
+            0 <= i < events.len()
+                && events[i].1 == k
+                && events[i].4
+}
+
+pub open spec fn restore_remaining_safe<B: MappingBackend>(
+    old_areas: Map<B::Addr, MemoryArea<B>>,
+    remaining: Seq<(&B::Addr, &MemoryArea<B>)>,
+    start_v: int,
+    end_v: int,
+) -> bool {
+    forall|k: B::Addr|
+        #[trigger] old_areas.dom().contains(k)
+            && remaining_has_key(remaining, k)
+        ==> !area_overlaps_range(&old_areas[k], start_v, end_v)
+}
+
+pub open spec fn restore_remaining_increasing<B: MappingBackend>(
+    remaining: Seq<(&B::Addr, &MemoryArea<B>)>,
+) -> bool {
+    forall|i: int, j: int|
+        0 <= i && i < j && j < remaining.len()
+            ==> addr_to_usize(*remaining[i].0)
+                < addr_to_usize(*remaining[j].0)
+}
+
+pub proof fn lemma_restore_remaining_drop<B: MappingBackend>(
+    remaining: Seq<(&B::Addr, &MemoryArea<B>)>,
+)
+    requires
+        remaining.len() > 0,
+        restore_remaining_increasing::<B>(remaining),
+    ensures
+        restore_remaining_increasing::<B>(remaining.drop_first()),
+{
+    assert forall|i: int, j: int|
+        0 <= i && i < j && j < remaining.drop_first().len()
+        implies addr_to_usize(*remaining.drop_first()[i].0)
+            < addr_to_usize(*remaining.drop_first()[j].0)
+    by {
+        assert(remaining.drop_first()[i] == remaining[i + 1]);
+        assert(remaining.drop_first()[j] == remaining[j + 1]);
+        assert(0 <= i + 1 && i + 1 < j + 1 && j + 1 < remaining.len());
+    };
 }
 
 pub proof fn lemma_distinct_key_numeric<B: MappingBackend>(
@@ -92,6 +159,14 @@ fn restore_overlapped_mappings<B: MappingBackend>(
     page_table: &mut B::PageTable,
 ) -> bool {
     #[cfg(verus_only)]
+    proof_decl! {
+        let ghost start_v: int = addr_to_usize(range.start);
+        let ghost end_v: int = addr_to_usize(range.end);
+        let ghost mut restore_events:
+            Seq<(int, B::Addr, int, int, bool)> = Seq::empty();
+        let ghost mut remaining_safe: bool = false;
+    }
+    #[cfg(verus_only)]
     proof! {
         assert(ax_memory_addr::verification::addr_ordering_consistent::<B::Addr>());
         assert(ax_memory_addr::verification::addr_laws::<B::Addr>());
@@ -99,8 +174,65 @@ fn restore_overlapped_mappings<B: MappingBackend>(
         assert(vstd::std_specs::btree::key_obeys_cmp_spec::<B::Addr>());
         assert(vstd::std_specs::btree::btree_map_inv(old));
         assert(areas_well_formed(old@));
+        assert(start_v == addr_to_usize(range.start));
+        assert(end_v == addr_to_usize(range.end));
     }
     let mut iter = old.iter();
+    #[cfg(verus_only)]
+    proof! {
+        assert(iter.remaining().len() == old@.dom().len());
+        assert(iter.remaining().no_duplicates());
+        assert forall|k: B::Addr| old@.dom().contains(k)
+            implies remaining_has_key(iter.remaining(), k)
+        by {
+            assert(iter.remaining().contains((&k, &old@[k])));
+        };
+        assert(restore_remaining_increasing::<B>(iter.remaining())) by {
+            let keys = iter.remaining().map_values(
+                |kv: (&B::Addr, &MemoryArea<B>)| *kv.0,
+            );
+            assert(keys.len() == iter.remaining().len());
+            assert(increasing_seq(keys));
+            assert forall|i: int, j: int|
+                0 <= i && i < j && j < keys.len()
+                implies keys[i].cmp_spec(&keys[j])
+                    == core::cmp::Ordering::Less
+            by {};
+            assert forall|i: int, j: int|
+                0 <= i && i < j && j < iter.remaining().len()
+                implies addr_to_usize(*iter.remaining()[i].0)
+                    < addr_to_usize(*iter.remaining()[j].0)
+            by {
+                assert(0 <= i < j < keys.len());
+                assert(keys[i].cmp_spec(&keys[j])
+                    == core::cmp::Ordering::Less);
+                assert(keys[i] == *iter.remaining()[i].0);
+                assert(keys[j] == *iter.remaining()[j].0);
+                assert(ax_memory_addr::verification::addr_ordering_consistent::<B::Addr>());
+            };
+        };
+        assert(restore_event_sequence_ok::<B>(restore_events));
+        assert(restore_events_cover(
+            old@,
+            iter.remaining(),
+            restore_events,
+            start_v,
+            end_v,
+        )) by {
+            assert forall|k: B::Addr|
+                old@.dom().contains(k)
+                    && area_overlaps_range(&old@[k], start_v, end_v)
+                    && !remaining_has_key(iter.remaining(), k)
+                implies exists|i: int|
+                    0 <= i < restore_events.len()
+                        && restore_events[i].1 == k
+                        && restore_events[i].4
+            by {
+                assert(remaining_has_key(iter.remaining(), k));
+                assert(false);
+            };
+        };
+    }
     #[cfg_attr(
         verus_only,
         verus_spec(
@@ -111,11 +243,47 @@ fn restore_overlapped_mappings<B: MappingBackend>(
                 vstd::laws_cmp::obeys_cmp::<B::Addr>(),
                 areas_well_formed(old@),
                 addr_to_usize(range.start) < addr_to_usize(range.end),
+                start_v == addr_to_usize(range.start),
+                end_v == addr_to_usize(range.end),
                 forall|i: int| 0 <= i && i < iter.remaining().len() ==> (
                     old@.dom().contains(*iter.remaining()[i].0)
                         && old@[*iter.remaining()[i].0]
                             == *iter.remaining()[i].1
                 ),
+                restore_event_sequence_ok::<B>(restore_events),
+                restore_events_cover(
+                    old@,
+                    iter.remaining(),
+                    restore_events,
+                    start_v,
+                    end_v,
+                ),
+                remaining_safe ==> restore_remaining_safe(
+                    old@,
+                    iter.remaining(),
+                    start_v,
+                    end_v,
+                ),
+                restore_remaining_increasing::<B>(iter.remaining()),
+            ensures
+                remaining_safe,
+                start_v == addr_to_usize(range.start),
+                end_v == addr_to_usize(range.end),
+                restore_event_sequence_ok::<B>(restore_events),
+                restore_events_cover(
+                    old@,
+                    iter.remaining(),
+                    restore_events,
+                    start_v,
+                    end_v,
+                ),
+                restore_remaining_safe(
+                    old@,
+                    iter.remaining(),
+                    start_v,
+                    end_v,
+                ),
+                restore_remaining_increasing::<B>(iter.remaining()),
             decreases
                 iter.remaining().len(),
         )
@@ -124,6 +292,7 @@ fn restore_overlapped_mappings<B: MappingBackend>(
         #[cfg(verus_only)]
         proof_decl! {
             let ghost before_remaining = iter.remaining();
+            let ghost before_events = restore_events;
         }
         #[cfg(verus_only)]
         proof! {
@@ -133,10 +302,35 @@ fn restore_overlapped_mappings<B: MappingBackend>(
                 old@.dom().contains(*before_remaining[i].0)
                     && old@[*before_remaining[i].0] == *before_remaining[i].1
             ) by {};
+            assert(restore_event_sequence_ok::<B>(before_events));
+            assert(restore_events_cover(
+                old@,
+                before_remaining,
+                before_events,
+                start_v,
+                end_v,
+            ));
+            assert(restore_remaining_increasing::<B>(before_remaining));
         }
         let next = iter.next();
         match next {
-            None => break,
+            None => {
+                #[cfg(verus_only)]
+                proof! {
+                    assert(iter.remaining().len() == 0);
+                    remaining_safe = true;
+                    assert(restore_remaining_increasing::<B>(
+                        iter.remaining(),
+                    ));
+                    assert(restore_remaining_safe(
+                        old@,
+                        iter.remaining(),
+                        start_v,
+                        end_v,
+                    ));
+                }
+                break;
+            }
             Some((key, area)) => {
                 let _ = key;
                 #[cfg(verus_only)]
@@ -148,14 +342,247 @@ fn restore_overlapped_mappings<B: MappingBackend>(
                     assert(old@[*key] == *area);
                     assert(iter.obeys_prophetic_iter_laws());
                 }
-                if area.start() >= range.end {
+                let current_start = area.start();
+                let current_end = area.end();
+                #[cfg(verus_only)]
+                proof! {
+                    assert(current_start == crate::area_start(area));
+                    assert(current_end == crate::area_end(area));
+                }
+                if range.end <= current_start {
+                    #[cfg(verus_only)]
+                    proof! {
+                        remaining_safe = true;
+                        assert(iter.remaining()
+                            == before_remaining.drop_first());
+                        assert(before_remaining.len() > 0);
+                        assert(*key == *before_remaining[0].0);
+                        assert(area_start_value(area)
+                            == addr_to_usize(current_start));
+                        assert(area_start_value(&old@[*key])
+                            == addr_to_usize(*key));
+                        assert(area_start_value(area)
+                            == area_start_value(&old@[*key]));
+                        assert(addr_to_usize(current_start)
+                            == addr_to_usize(*key));
+                        lemma_addr_le_matches(range.end, current_start);
+                        assert(ordering_is_le(
+                            range.end.partial_cmp_spec(&current_start),
+                        ));
+                        assert(addr_to_usize(range.end)
+                            <= addr_to_usize(current_start)) by {
+                            lemma_addr_le_matches(range.end, current_start);
+                        };
+                        assert(end_v == addr_to_usize(range.end));
+                        assert(ordering_is_le(
+                            range.end.partial_cmp_spec(&current_start),
+                        ));
+                        lemma_addr_le_matches(range.end, current_start);
+                        assert(addr_to_usize(range.end)
+                            <= addr_to_usize(current_start));
+                        assert(end_v <= addr_to_usize(current_start));
+                        assert(end_v <= addr_to_usize(*key));
+                        assert(restore_remaining_increasing::<B>(
+                            before_remaining,
+                        ));
+                        assert forall|k: B::Addr|
+                            old@.dom().contains(k)
+                                && remaining_has_key(iter.remaining(), k)
+                            implies !area_overlaps_range(
+                                &old@[k], start_v, end_v,
+                            )
+                        by {
+                            let j = choose|j: int|
+                                0 <= j < iter.remaining().len()
+                                    && *iter.remaining()[j].0 == k;
+                            assert(iter.remaining()[j]
+                                == before_remaining[j + 1]);
+                            assert(*before_remaining[0].0 == *key);
+                            assert(*before_remaining[j + 1].0 == k);
+                            assert(0 < j + 1 < before_remaining.len());
+                            assert(addr_to_usize(*before_remaining[0].0)
+                                < addr_to_usize(
+                                    *before_remaining[j + 1].0,
+                                ));
+                            assert(addr_to_usize(*key)
+                                < addr_to_usize(k));
+                            assert(addr_to_usize(k) > end_v);
+                            assert(area_start_value(&old@[k])
+                                == addr_to_usize(k));
+                            assert(!area_overlaps_range(
+                                &old@[k], start_v, end_v,
+                            )) by {
+                                assert(vstd::math::max(
+                                    area_start_value(&old@[k]), start_v,
+                                ) >= area_start_value(&old@[k]));
+                                assert(vstd::math::min(
+                                    area_end_value(&old@[k]), end_v,
+                                ) <= end_v);
+                            };
+                        };
+                        assert(restore_remaining_safe(
+                            old@,
+                            iter.remaining(),
+                            start_v,
+                            end_v,
+                        ));
+                        assert(!area_overlaps_range(
+                            &old@[*key], start_v, end_v,
+                        ));
+                        lemma_restore_remaining_drop::<B>(before_remaining);
+                        assert(restore_remaining_increasing::<B>(
+                            iter.remaining(),
+                        ));
+                        assert(restore_events_cover(
+                            old@,
+                            iter.remaining(),
+                            restore_events,
+                            start_v,
+                            end_v,
+                        )) by {
+                            assert forall|k: B::Addr|
+                                old@.dom().contains(k)
+                                    && area_overlaps_range(
+                                        &old@[k], start_v, end_v,
+                                    )
+                                    && !remaining_has_key(
+                                        iter.remaining(), k,
+                                    )
+                                implies exists|i: int|
+                                    0 <= i < restore_events.len()
+                                        && restore_events[i].1 == k
+                                        && restore_events[i].4
+                            by {
+                                if k == *key {
+                                    assert(false);
+                                } else {
+                                    assert(!remaining_has_key(
+                                        before_remaining, k,
+                                    )) by {
+                                        if remaining_has_key(
+                                            before_remaining, k,
+                                        ) {
+                                            let idx = choose|idx: int|
+                                                0 <= idx
+                                                    < before_remaining.len()
+                                                    && *before_remaining[idx].0
+                                                        == k;
+                                            assert(idx > 0);
+                                            assert(iter.remaining()[idx - 1]
+                                                == before_remaining[idx]);
+                                            assert(remaining_has_key(
+                                                iter.remaining(), k,
+                                            ));
+                                            assert(false);
+                                        }
+                                    };
+                                    let i = choose|i: int|
+                                        0 <= i < before_events.len()
+                                            && before_events[i].1 == k
+                                            && before_events[i].4;
+                                    assert(restore_events[i]
+                                        == before_events[i]);
+                                }
+                            };
+                        };
+                    }
                     break;
                 }
-                if area.end() <= range.start {
+                if current_end <= range.start {
+                    #[cfg(verus_only)]
+                    proof! {
+                        lemma_addr_le_matches(current_end, range.start);
+                        assert(ordering_is_le(
+                            current_end.partial_cmp_spec(&range.start),
+                        ));
+                        assert(addr_to_usize(current_end)
+                            <= addr_to_usize(range.start)) by {
+                            lemma_addr_le_matches(current_end, range.start);
+                        };
+                        assert(area_end_value(area)
+                            == addr_to_usize(current_end));
+                        assert(start_v == addr_to_usize(range.start));
+                        assert(area_end_value(area)
+                            == addr_to_usize(current_end));
+                        assert(ordering_is_le(
+                            current_end.partial_cmp_spec(&range.start),
+                        ));
+                        lemma_addr_le_matches(current_end, range.start);
+                        assert(addr_to_usize(current_end)
+                            <= addr_to_usize(range.start));
+                        assert(area_end_value(area) <= start_v);
+                        assert(area_end_value(&old@[*key]) <= start_v);
+                        assert(!area_overlaps_range(
+                            &old@[*key], start_v, end_v,
+                        )) by {
+                            assert(vstd::math::max(
+                                area_start_value(&old@[*key]), start_v,
+                            ) >= start_v);
+                            assert(vstd::math::min(
+                                area_end_value(&old@[*key]), end_v,
+                            ) <= area_end_value(&old@[*key]));
+                        };
+                        lemma_restore_remaining_drop::<B>(before_remaining);
+                        assert(restore_remaining_increasing::<B>(
+                            iter.remaining(),
+                        ));
+                        assert(restore_events_cover(
+                            old@,
+                            iter.remaining(),
+                            restore_events,
+                            start_v,
+                            end_v,
+                        )) by {
+                            assert forall|k: B::Addr|
+                                old@.dom().contains(k)
+                                    && area_overlaps_range(
+                                        &old@[k], start_v, end_v,
+                                    )
+                                    && !remaining_has_key(
+                                        iter.remaining(), k,
+                                    )
+                                implies exists|i: int|
+                                    0 <= i < restore_events.len()
+                                        && restore_events[i].1 == k
+                                        && restore_events[i].4
+                            by {
+                                if k == *key {
+                                    assert(false);
+                                } else {
+                                    assert(!remaining_has_key(
+                                        before_remaining, k,
+                                    )) by {
+                                        if remaining_has_key(
+                                            before_remaining, k,
+                                        ) {
+                                            let idx = choose|idx: int|
+                                                0 <= idx
+                                                    < before_remaining.len()
+                                                    && *before_remaining[idx].0
+                                                        == k;
+                                            assert(idx > 0);
+                                            assert(iter.remaining()[idx - 1]
+                                                == before_remaining[idx]);
+                                            assert(remaining_has_key(
+                                                iter.remaining(), k,
+                                            ));
+                                            assert(false);
+                                        }
+                                    };
+                                    let i = choose|i: int|
+                                        0 <= i < before_events.len()
+                                            && before_events[i].1 == k
+                                            && before_events[i].4;
+                                    assert(restore_events[i]
+                                        == before_events[i]);
+                                }
+                            };
+                        };
+                    }
                     continue;
                 }
-                let start = area.start().max(range.start);
-                let end = area.end().min(range.end);
+                let start = current_start.max(range.start);
+                let end = current_end.min(range.end);
                 #[cfg(verus_only)]
                 proof! {
                     assert(crate::area_start(area).partial_cmp_spec(&range.end)
@@ -203,19 +630,148 @@ fn restore_overlapped_mappings<B: MappingBackend>(
                         ));
                 }
                 let Some(fragment) = AddrRange::try_new(start, end) else {
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(false);
+                    }
                     return false;
                 };
-                if !area.backend().map(
+                let map_result = area.backend().map(
                     fragment.start,
                     fragment.size(),
                     area.flags(),
                     context,
                     page_table,
-                ) {
+                );
+                #[cfg(verus_only)]
+                proof! {
+                    restore_events = before_events.push((
+                        1,
+                        *key,
+                            addr_to_usize(fragment.start),
+                            addr_to_usize(fragment.end)
+                                - addr_to_usize(fragment.start),
+                            map_result,
+                    ));
+                    assert(restore_events.len() == before_events.len() + 1);
+                    assert(restore_events[before_events.len() as int].1 == *key);
+                }
+                if !map_result {
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(!restore_events[(restore_events.len() - 1) as int].4);
+                        assert(exists|i: int|
+                            0 <= i < restore_events.len()
+                                && !restore_events[i].4);
+                    }
                     return false;
+                }
+                #[cfg(verus_only)]
+                proof! {
+                    assert(restore_events[(restore_events.len() - 1) as int].4);
+                    assert(restore_event_sequence_ok::<B>(restore_events));
+                    assert(restore_events_cover(
+                        old@,
+                        iter.remaining(),
+                        restore_events,
+                        start_v,
+                        end_v,
+                    )) by {
+                        assert forall|k: B::Addr|
+                            old@.dom().contains(k)
+                                && area_overlaps_range(
+                                    &old@[k], start_v, end_v,
+                                )
+                                && !remaining_has_key(iter.remaining(), k)
+                            implies exists|i: int|
+                                0 <= i < restore_events.len()
+                                    && restore_events[i].1 == k
+                                    && restore_events[i].4
+                        by {
+                            if k == *key {
+                                let i = (restore_events.len() - 1) as int;
+                                assert(0 <= i < restore_events.len());
+                                assert(restore_events[i].1 == k);
+                                assert(restore_events[i].4);
+                            } else {
+                                assert(!remaining_has_key(
+                                    before_remaining, k,
+                                )) by {
+                                    if remaining_has_key(
+                                        before_remaining, k,
+                                    ) {
+                                        let idx = choose|idx: int|
+                                            0 <= idx
+                                                < before_remaining.len()
+                                                && *before_remaining[idx].0
+                                                    == k;
+                                        assert(idx > 0);
+                                        assert(iter.remaining()[idx - 1]
+                                            == before_remaining[idx]);
+                                        assert(remaining_has_key(
+                                            iter.remaining(), k,
+                                        ));
+                                        assert(false);
+                                    }
+                                };
+                                assert(restore_events_cover(
+                                    old@,
+                                    before_remaining,
+                                    before_events,
+                                    start_v,
+                                    end_v,
+                                ));
+                                assert(exists|i: int|
+                                    0 <= i < before_events.len()
+                                        && before_events[i].1 == k
+                                        && before_events[i].4
+                                );
+                                let i = choose|i: int|
+                                    0 <= i < before_events.len()
+                                        && before_events[i].1 == k
+                                        && before_events[i].4;
+                                assert(restore_events[i] == before_events[i]);
+                            }
+                        };
+                    };
+                    lemma_restore_remaining_drop::<B>(before_remaining);
+                    assert(restore_remaining_increasing::<B>(
+                        iter.remaining(),
+                    ));
                 }
             }
         }
+    }
+    #[cfg(verus_only)]
+    proof! {
+        assert(remaining_safe);
+        assert(restore_event_sequence_ok::<B>(restore_events));
+        assert(restore_events_cover(
+            old@,
+            iter.remaining(),
+            restore_events,
+            start_v,
+            end_v,
+        ));
+        assert(restore_remaining_safe(
+            old@,
+            iter.remaining(),
+            start_v,
+            end_v,
+        ));
+        assert forall|k: B::Addr|
+            old@.dom().contains(k)
+                && area_overlaps_range(&old@[k], start_v, end_v)
+            implies exists|i: int|
+                0 <= i < restore_events.len()
+                    && restore_events[i].1 == k
+                    && restore_events[i].4
+        by {
+            if remaining_has_key(iter.remaining(), k) {
+                assert(!area_overlaps_range(&old@[k], start_v, end_v));
+                assert(false);
+            }
+        };
     }
     true
 }
@@ -712,6 +1268,15 @@ impl<B: MappingBackend> MemorySet<B> {
                         &&& final(self).view_ok()
                         &&& new_areas.dom().contains(new_key)
                         &&& new_areas[new_key] == area
+                        &&& exists|mid: Map<B::Addr, MemoryArea<B>>| {
+                            &&& unmap_areas_result(
+                                old_areas,
+                                mid,
+                                crate::area_start_value(&area),
+                                crate::area_end_value(&area),
+                            )
+                            &&& new_areas == mid.insert(new_key, area)
+                        }
                         &&& forall|x: int| 0 <= x && x < usize::MAX as int ==> (
                             areas_cover(new_areas, x) <==> (
                                 areas_cover(old_areas, x)
@@ -786,6 +1351,7 @@ impl<B: MappingBackend> MemorySet<B> {
         proof_decl! {
             let ghost old_areas: Map<B::Addr, MemoryArea<B>> = self.view_areas();
             let ghost old_gaps: GapIndex = self.gaps;
+            let ghost mut unmapped_areas: Map<B::Addr, MemoryArea<B>> = old_areas;
         }
         #[cfg(verus_only)]
         proof! {
@@ -858,8 +1424,10 @@ impl<B: MappingBackend> MemorySet<B> {
                 self.unmap(area_start, area_size, context, page_table)?;
                 #[cfg(verus_only)]
                 proof! {
+                    unmapped_areas = self.view_areas();
                     let ghost s = addr_to_usize(area_start);
                     let ghost e = s + area_size as int;
+                    assert(unmap_areas_result(old_areas, unmapped_areas, s, e));
                     assert(s == area_start_value(&area));
                     assert(e == area_end_value(&area));
                     assert(s < e);
@@ -1046,6 +1614,17 @@ impl<B: MappingBackend> MemorySet<B> {
 
         #[cfg(verus_only)]
         proof! {
+            let s = area_start_value(&area);
+            let e = area_end_value(&area);
+            assert(s < e);
+            if overlaps {
+                assert(unmap_areas_result(old_areas, unmapped_areas, s, e));
+            } else {
+                assert(unmapped_areas == old_areas);
+                assert(areas_well_formed(old_areas));
+                lemma_unmap_areas_result_no_overlap::<B>(old_areas, s, e);
+                assert(unmap_areas_result(old_areas, old_areas, s, e));
+            }
             assert(self.view_ok());
             assert(!areas_overlap_range(
                 self.view_areas(),
@@ -1135,6 +1714,17 @@ impl<B: MappingBackend> MemorySet<B> {
         }
         #[cfg(verus_only)]
         proof! {
+            let s = area_start_value(&area);
+            let e = area_end_value(&area);
+            assert(s < e);
+            if overlaps {
+                assert(unmap_areas_result(old_areas, unmapped_areas, s, e));
+            } else {
+                assert(unmapped_areas == old_areas);
+                assert(areas_well_formed(old_areas));
+                lemma_unmap_areas_result_no_overlap::<B>(old_areas, s, e);
+                assert(unmap_areas_result(old_areas, old_areas, s, e));
+            }
             assert(self.view_ok());
             assert(!areas_overlap_range(
                 self.view_areas(),
@@ -1444,6 +2034,23 @@ impl<B: MappingBackend> MemorySet<B> {
             };
             assert(final_areas.dom().contains(crate::area_start(&area)));
             assert(final_areas[crate::area_start(&area)] == area);
+            assert(pre_insert_areas == unmapped_areas);
+            assert(final_areas == unmapped_areas.insert(area_start, area));
+            assert(unmap_areas_result(
+                old_areas,
+                unmapped_areas,
+                area_start_value(&area),
+                area_end_value(&area),
+            ));
+            assert(exists|mid: Map<B::Addr, MemoryArea<B>>| {
+                &&& unmap_areas_result(
+                    old_areas,
+                    mid,
+                    area_start_value(&area),
+                    area_end_value(&area),
+                )
+                &&& final_areas == mid.insert(area_start, area)
+            });
         }
         Ok(())
     }

@@ -647,6 +647,7 @@ impl<B: MappingBackend> MemorySet<B> {
                                 <==> areas_cover(old(self).view_areas(), x)
                     },
                     Err(_) => {
+                        &&& final(self).view_ok()
                         &&& final(self).view_areas() == old(self).view_areas()
                         &&& forall|x: int|
                             final(self).view_gap_free(x)
@@ -709,6 +710,11 @@ impl<B: MappingBackend> MemorySet<B> {
             #[cfg(verus_only)]
             proof! {
                 assert(self.view_areas() == old(self).view_areas());
+                assert(old(self).view_ok());
+                assert(final(self).view_areas() == old(self).view_areas());
+                assert(vstd::std_specs::btree::btree_map_inv(&self.areas));
+                assert(areas_well_formed(self.view_areas()));
+                assert(crate::gaps::gap_index_ok(&self.gaps));
                 assert forall|x: int|
                     final(self).view_gap_free(x)
                         <==> old(self).view_gap_free(x)
@@ -716,6 +722,23 @@ impl<B: MappingBackend> MemorySet<B> {
                     assert(final(self).view_gap_free(x)
                         <==> old(self).view_gap_free(x));
                 };
+                assert forall|x: int| 0 <= x && x < usize::MAX as int
+                    implies (
+                        crate::gaps::gap_index_free(&self.gaps, x)
+                            <==> !areas_cover(self.view_areas(), x)
+                    )
+                by {
+                    assert(crate::gaps::gap_index_free(
+                        &old(self).gaps,
+                        x,
+                    ) <==> !areas_cover(old(self).view_areas(), x));
+                    assert(crate::gaps::gap_index_free(&self.gaps, x)
+                        <==> crate::gaps::gap_index_free(
+                            &old(self).gaps,
+                            x,
+                        ));
+                };
+                assert(final(self).view_ok());
             }
         }
         result
@@ -733,6 +756,10 @@ impl<B: MappingBackend> MemorySet<B> {
                 forall|x: int|
                     final(self).view_gap_free(x)
                         <==> old(self).view_gap_free(x),
+                forall|x: int|
+                    crate::gaps::gap_index_free(&final(self).gaps, x)
+                        <==> crate::gaps::gap_index_free(&old(self).gaps, x),
+                crate::gaps::gap_index_ok(&final(self).gaps),
                 match ret {
                     Ok(()) => {
                         &&& final(self).view_ok()
