@@ -46,11 +46,10 @@ pub(super) fn run() -> crate::TestResult {
         vec::Vec,
     };
 
-    use ax_std::os::arceos::{
-        api::task::{AxCpuMask, ax_set_current_affinity},
-        task::sched::{CpuId, CpuSet, RtPriority, SchedulePolicy},
-    };
+    use ax_std::os::arceos::api::task::{AxCpuMask, ax_set_current_affinity};
     ax_set_current_affinity(AxCpuMask::one_shot(0)).unwrap();
+    let policy = SchedulePolicy::round_robin_with_quantum(RtPriority::new(50).unwrap(), 10_000_000)
+        .expect("application RR quantum must be nonzero");
     let ready = Arc::new(AtomicUsize::new(0));
     let go = Arc::new(AtomicBool::new(false));
     let seen = Arc::new(AtomicUsize::new(0));
@@ -61,15 +60,19 @@ pub(super) fn run() -> crate::TestResult {
         let go = Arc::clone(&go);
         let seen = Arc::clone(&seen);
         let failed = Arc::clone(&failed);
-        let mut affinity =
-            CpuSet::empty(ax_std::os::arceos::task::sched::cpu_topology_len().unwrap());
-        assert!(affinity.insert(CpuId::new(1)));
         workers.push(
-            ax_std::os::arceos::thread::builder(std::format!("rr-gated-{index}"))
-                .policy(SchedulePolicy::round_robin(RtPriority::new(50).unwrap()))
-                .affinity(affinity)
+            ax_std::thread::Builder::new()
+                .name(std::format!("rr-gated-{index}"))
+                .policy(policy)
                 .spawn(move || {
+                    ax_set_current_affinity(AxCpuMask::one_shot(1)).unwrap();
                     assert!(ax_cpu::interrupt::irqs_enabled());
+                    let current = ThreadHandle::lookup(current_thread_id().unwrap()).unwrap();
+                    assert_eq!(
+                        current.base_policy(),
+                        policy,
+                        "application RR policy was lost"
+                    );
                     ready.fetch_or(1 << index, Ordering::Release);
                     // Voluntary yielding belongs only to test preparation. Both
                     // equal-priority RR tasks must exist before measuring rotation.
@@ -102,7 +105,7 @@ pub(super) fn run() -> crate::TestResult {
         worker.join().unwrap();
     }
     println!(
-        "RR_GATED_READY={} SEEN={} FAILED={}",
+        "RR_APP_ROTATION quantum_ns=10000000 cpu=1 RR_GATED_READY={} SEEN={} FAILED={}",
         ready.load(Ordering::Acquire),
         seen.load(Ordering::Acquire),
         failed.load(Ordering::Acquire)
