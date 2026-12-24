@@ -144,6 +144,14 @@ impl BarState {
         (self.address as u32 & 0xffff_fff0) | self.attributes()
     }
 
+    /// Returns the committed decode address.
+    ///
+    /// A pending probe or relocation only reserves a marker; it never changes
+    /// this address before the owning transition is published.
+    pub(crate) const fn committed_address(&self) -> u64 {
+        self.address
+    }
+
     pub(crate) const fn candidate_address(dword: u32) -> u64 {
         (dword & 0xffff_fff0) as u64
     }

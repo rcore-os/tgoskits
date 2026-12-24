@@ -1,4 +1,7 @@
 //! Block group descriptor definition and descriptor-local helpers.
+#[cfg(feature = "verus")]
+use vstd::prelude::*;
+
 use crate::{
     checksum::{ext4_block_bitmap_csum32, ext4_group_desc_csum16_zeroed, ext4_inode_bitmap_csum32},
     crc32c::crc32c::ext4_superblock_has_metadata_csum,
@@ -8,6 +11,7 @@ use crate::{
 
 /// On-disk ext4 block group descriptor.
 #[repr(C)]
+#[cfg_attr(feature = "verus", verus_verify)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Ext4GroupDesc {
     /// Low 32 bits of the block-bitmap block number.

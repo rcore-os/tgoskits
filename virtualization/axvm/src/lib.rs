@@ -54,8 +54,8 @@ pub use ax_cpumask::CpuMask;
 pub use ax_std::os::arceos::task::sched::{RtPriority, SchedulePolicy};
 pub use axdevice::{IvshmemLinkRegistry, PollableDeviceOps, SerialBackend, SerialBackendFactory};
 pub use axvm_types::{
-    AccessWidth, GuestPhysAddr, HostPhysAddr, InterruptTriggerMode, MappingFlags, Port, SysRegAddr,
-    VMId, VmBackendError, VmVcpuState,
+    AccessWidth, GuestPhysAddr, GuestRamAccess, HostPhysAddr, InterruptTriggerMode, MappingFlags,
+    Port, SysRegAddr, VMId, VmBackendError, VmVcpuState,
 };
 pub use configured::{
     ConfiguredDeviceCatalog, ConfiguredDeviceError, ConfiguredModelConstructor,
@@ -67,7 +67,7 @@ pub use configured::{
 };
 pub use error::{AxVmError, AxVmResult};
 pub(crate) use error::{ax_err, ax_err_type};
-pub use guest_memory::{GuestMemoryPort, GuestRange, MappingLease, MemoryRevision, MemoryUpdate};
+pub use guest_memory::{GuestMemoryPort, GuestRange, MemoryRevision, OwnedRamUpdate};
 pub(crate) use host::{
     paging::HostPagingHandler,
     task::{ThreadHandle, WaitQueueHandle as HostWaitQueueHandle},

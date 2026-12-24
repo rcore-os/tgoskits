@@ -23,8 +23,6 @@ impl DmaSegment {
 /// CPU-owned contiguous DMA buffer that can be prepared for one async request.
 pub struct CpuDmaBuffer {
     backing: ContiguousArray<u8>,
-    direction: DmaDirection,
-    domain: DmaDomainId,
 }
 
 impl CpuDmaBuffer {
@@ -54,13 +52,7 @@ impl CpuDmaBuffer {
             !backing.is_empty(),
             "CpuDmaBuffer backing must be non-empty"
         );
-        let direction = backing.direction();
-        let domain = backing.domain_id();
-        Self {
-            backing,
-            direction,
-            domain,
-        }
+        Self { backing }
     }
 
     /// Returns the buffer length in bytes.
@@ -76,17 +68,23 @@ impl CpuDmaBuffer {
 
     /// Returns the transfer direction fixed for this buffer.
     pub const fn direction(&self) -> DmaDirection {
-        self.direction
+        self.backing.direction()
     }
 
     /// Returns the address domain of the bound DMA device.
     pub const fn domain_id(&self) -> DmaDomainId {
-        self.domain
+        self.backing.domain_id()
     }
 
     /// Returns the device's cache-coherency property.
     pub fn coherency(&self) -> DmaCoherency {
         self.backing.coherency()
+    }
+
+    /// Returns whether the retained backing belongs to the same DMA capability
+    /// instance as `device`.
+    pub fn belongs_to(&self, device: &DeviceDma) -> bool {
+        self.backing.belongs_to(device)
     }
 
     /// Returns the CPU-visible base pointer.
@@ -159,6 +157,15 @@ impl PreparedDma {
     /// Returns the device's cache-coherency property.
     pub fn coherency(&self) -> DmaCoherency {
         self.buffer.coherency()
+    }
+
+    /// Returns whether the retained backing belongs to the same DMA capability
+    /// instance as `device`.
+    ///
+    /// This reads the owner carried through request preparation; it never mints
+    /// a new capability from the request metadata.
+    pub fn belongs_to(&self, device: &DeviceDma) -> bool {
+        self.buffer.belongs_to(device)
     }
 
     /// Returns the CPU-visible base pointer.

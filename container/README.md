@@ -1,6 +1,6 @@
 # CI 容器环境
 
-`Dockerfile` 提供 ArceOS、StarryOS、AxVisor 及宿主检查使用的公共环境，不含形式化验证器。`Dockerfile.axvisor-lvz` 和 `formal-verification/Dockerfile` 分别从公共镜像派生，按需提供 LoongArch LVZ 模拟器或 Kani、Verus。完整发布条件见[容器发布说明](../docs/docs/ci/publishing/containers.md)。
+`Dockerfile` 提供 ArceOS、StarryOS、AxVisor 及宿主检查使用的公共环境，不含形式化验证器。`Dockerfile.axvisor-lvz` 和 `formal-verification/Dockerfile` 分别从公共镜像派生，按需提供 LoongArch LVZ 模拟器或 Verus。完整发布条件见[容器发布说明](../docs/docs/ci/publishing/containers.md)。
 
 ## 1. 镜像准备
 
@@ -80,13 +80,9 @@ docker run --rm --user "$(id -u):$(id -g)" \
   -v "$repo:$repo:ro" -v "$common:$common:ro" -v "$reports:$reports" \
   -w "$repo" -e HOME=/tmp -e GIT_OPTIONAL_LOCKS=0 \
   -e CARGO_HOME=/tmp/cargo -e CARGO_TARGET_DIR=/tmp/target \
-  "$image" bash -ec '
-    python3 scripts/test/check_kani.py -p ax-memory-addr
-    python3 scripts/test/check_kani.py -p rsext4
-    python3 scripts/test/check_verus.py -p ax-memory-set
-  '
+  "$image" bash -ec 'cargo xtask verify --all'
 ```
 
-示例在原路径只读挂载源码和 Git 公共目录，用宿主用户身份读取工作树，避免修改 Git 的全局信任设置。使用无根 Podman 时，改用 `podman run --userns=keep-id` 保持用户映射。依赖缓存和编译目录随容器删除；宿主的 `target/formal-verification/` 保留各次运行的 `report.json` 和工具日志。
+示例在原路径只读挂载源码和 Git 公共目录，用宿主用户身份读取工作树，避免修改 Git 的全局信任设置。`cargo xtask verify` 为每个包使用独立构建目录，并将报告写入挂载的 `target/formal-verification/`。使用无根 Podman 时，改用 `podman run --userns=keep-id` 保持用户映射。依赖缓存和编译目录随容器删除；宿主的 `target/formal-verification/` 保留各次运行的 `report.json` 和工具日志。
 
-按包运行时只保留对应命令。脚本核对当次报告，成功时输出 `KANI_CHECK_PASSED` 或 `VERUS_CHECK_PASSED`；缺少必需证明、覆盖条件未满足或验证未完成时返回非零。
+也可以用 `cargo xtask verify -p ax-memory-addr`、`-p ax-memory-set`、`-p rsext4` 或 `--since <ref>` 缩小范围。命令在任一必需证明缺失、验证未完成、源码变化或配置校验失败时返回非零。
