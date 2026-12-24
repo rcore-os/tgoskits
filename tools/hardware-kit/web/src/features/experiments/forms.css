@@ -40,7 +40,7 @@
     monospace;
   border-radius: 10px;
   padding: 16px;
-  background: #090f19;
+  background: var(--bg);
   white-space: pre-wrap;
   overflow: auto;
   max-height: 48vh;
@@ -48,39 +48,6 @@
 }
 .bench textarea {
   height: 47vh;
-}
-.bench .pass,
-.bench .live {
-  color: var(--mint);
-}
-.bench .live {
-  color: #84beff;
-}
-.bench .fail,
-.bench [role="alert"] {
-  color: #ff9d92;
-}
-.runlist {
-  max-height: 32vh;
-  overflow: auto;
-}
-.runrow {
-  width: 100%;
-  display: grid;
-  grid-template-columns: 62px 54px 1fr auto;
-  text-align: left;
-  border: 0;
-  background: transparent;
-  margin: 3px 0;
-}
-.runrow code {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.steps {
-  padding: 8px 0;
 }
 .configForm {
   max-height: 55vh;
@@ -93,7 +60,7 @@
 }
 .configForm label {
   display: block;
-  color: #b1c4e0;
+  color: var(--muted);
   font-size: 14px;
 }
 .configForm input:not([type="checkbox"]),
@@ -112,24 +79,35 @@
 .configForm td button {
   display: inline-flex;
 }
-nav {
-  overflow: auto;
+.bench section {
+  margin-bottom: 14px;
 }
-@media (max-width: 850px) {
-  nav button {
-    min-width: 68px;
-  }
-  .runrow {
-    grid-template-columns: 48px 42px 1fr;
-    font-size: 12px;
-  }
-  .runrow time {
-    display: none;
-  }
-  .bench section {
-    padding: 8px;
-  }
-  .benchline {
-    gap: 5px;
-  }
+.benchTabs {
+  background: var(--soft);
+  padding: 3px;
+  border-radius: 10px;
+  gap: 2px;
+}
+.benchTabs button {
+  border: 0;
+  background: none;
+}
+.benchTabs button[aria-pressed="true"] {
+  background: var(--panel);
+  color: var(--ink);
+  box-shadow: 0 1px 4px #0001;
+}
+.benchline > .primary:last-child {
+  margin-left: auto;
+}
+.bench > fieldset {
+  padding: 0;
+  border: none;
+  min-width: 0;
+}
+.bench .pass {
+  color: var(--green);
+}
+.bench .fail {
+  color: var(--danger);
 }

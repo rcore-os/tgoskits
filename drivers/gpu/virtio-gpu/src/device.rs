@@ -605,15 +605,8 @@ impl<T: Transport> VirtIoGpu<T> {
         resource_id: u32,
         segments: &[BlobMemory],
     ) -> Result<(), Error> {
-        let (nr_entries, data) = encode_backing_segments(segments)?;
-        let token =
-            self.enqueue_display_fenced(Command::RESOURCE_ATTACH_BACKING, Some(&data), |header| {
-                ResourceAttachBacking {
-                    header,
-                    resource_id,
-                    nr_entries,
-                }
-            })?;
+        // SAFETY: the caller retains all ranges through teardown.
+        let token = unsafe { self.enqueue_display_attach(resource_id, segments) }?;
         self.wait_display_resource(token)
     }
 
@@ -637,28 +630,21 @@ impl<T: Transport> VirtIoGpu<T> {
 
     /// # Safety
     ///
-    /// This exact guest range must be retained, device-readable and excluded
-    /// from CPU access until a confirmed detach or device stop.
-    #[cfg(feature = "render")]
+    /// Retain all registered ranges through detach, unref or reset.
+    /// Coordinate conflicting access as in resource_attach_backing_segments.
     pub(crate) unsafe fn enqueue_display_attach(
         &mut self,
         resource_id: u32,
-        memory: BlobMemory,
+        segments: &[BlobMemory],
     ) -> Result<crate::ControlToken, Error> {
-        let entry = MemEntry {
-            addr: memory.paddr,
-            length: memory.length,
-            padding: 0,
-        };
-        self.enqueue_display_fenced(
-            Command::RESOURCE_ATTACH_BACKING,
-            Some(entry.as_bytes()),
-            |header| ResourceAttachBacking {
+        let (nr_entries, data) = encode_backing_segments(segments)?;
+        self.enqueue_display_fenced(Command::RESOURCE_ATTACH_BACKING, Some(&data), |header| {
+            ResourceAttachBacking {
                 header,
                 resource_id,
-                nr_entries: 1,
-            },
-        )
+                nr_entries,
+            }
+        })
     }
 
     #[cfg(feature = "render")]
