@@ -14,13 +14,23 @@ use vstd::{
 
 #[cfg(verus_only)]
 use crate::verification::{
-    align_up_page, approved_geometry, bits_sum, callback_results_all_ok,
+    align_up_page, approved_geometry, bits_sum, callback_event, callback_event_leaf_view,
+    callback_events_leaves, callback_events_of_log, callback_results_all_ok,
     callback_results_ends_with_failure, chunk_advance, chunk_covered, chunk_decision_contract,
     chunk_huge, chunk_next_paddr, chunk_next_vaddr, entry_boundary, geometry_level_span_contract,
-    is_leaf_plan_prefix, leaf_view, leaf_views, lemma_callback_results_all_ok_append,
+    is_callback_plan_prefix, is_leaf_plan_prefix, leaf_view, leaf_views,
+    lemma_align_up_page_at_least, lemma_align_up_page_divisible,
+    lemma_callback_events_leaves_append, lemma_callback_events_leaves_singleton,
+    lemma_callback_events_of_log_leaves, lemma_callback_events_of_log_len,
+    lemma_callback_plan_prefix_from_append, lemma_callback_results_all_ok_append,
     lemma_callback_results_ends_with_failure_append, lemma_leaf_plan_prefix_from_append,
-    lemma_leaf_views_len, lemma_level1_leaf_plan_prefix_after_trace, level_span,
-    mapping_request_acceptance_contract, mapping_request_valid, planned_chunk_valid,
+    lemma_leaf_views_len, lemma_level1_callback_events_prefix_after_trace,
+    lemma_level1_leaf_plan_prefix_after_trace, lemma_level1_leaf_views_next_vaddr,
+    lemma_level1_trace_log_all_leaf, lemma_next_leaf_vaddr_after_append,
+    lemma_next_leaf_vaddr_after_nonempty_ignores_start, lemma_recursive_leaf_plan_next_aligned,
+    lemma_recursive_leaf_plan_nonempty, lemma_seq_concat4, lemma_trace_end_paddr_offset,
+    lemma_trace_end_vaddr_ge_start, level_span, mapping_request_acceptance_contract,
+    mapping_request_valid, next_leaf_vaddr_after, planned_chunk_valid, recursive_callback_plan,
     recursive_leaf_coverage_contract, recursive_leaf_plan, recursive_leaf_trace_contract,
     rounded_page_size, table_count, table_frames_counts_contract, table_frames_error_contract,
     trace_end_paddr, trace_end_vaddr, trace_ordered, traced_child_ranges_compose,
@@ -157,6 +167,8 @@ pub(crate) struct LeafWalkResult {
     pub outcome: LeafWalkOutcome,
     #[cfg(verus_keep_ghost_body)]
     pub leaves: Ghost<Seq<(int, int, int, int, int, bool)>>,
+    #[cfg(verus_keep_ghost_body)]
+    pub callback_events: Ghost<Seq<(int, int, int, int, int, bool, bool, int, int)>>,
     #[cfg(verus_keep_ghost_body)]
     pub visit_results: Ghost<Seq<bool>>,
     #[cfg(verus_keep_ghost_body)]
@@ -1198,6 +1210,7 @@ pub(crate) fn for_each_planned_chunk<E>(
 }
 
 /// Walks the complete recursive mapping plan and reports its leaf sequence.
+#[cfg_attr(all(feature = "verus", verus_only), verifier::rlimit(200))]
 #[cfg_attr(feature = "verus", verus_verify)]
 #[cfg_attr(
     feature = "verus",
@@ -1238,6 +1251,7 @@ pub(crate) fn for_each_planned_chunk<E>(
                 ret.outcome,
                 (*final(callback_error)) is Some,
                 ret.leaves@,
+                ret.callback_events@,
                 ret.visit_results@,
                 ret.attempted_callback@,
             ),
@@ -1284,6 +1298,8 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
         #[cfg(verus_only)]
         proof_decl! {
             let ghost level1_leaves = leaf_views(level as int, planned.log@);
+            let ghost mut level1_events =
+                callback_events_of_log(1, planned.log@, end_vaddr as int);
             let ghost level1_visit_results = planned.visit_results@;
             let ghost mut level1_attempted: Option<(int, PlannedChunk, int)> = None;
         }
@@ -1313,6 +1329,7 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
             assert(level == 1);
             crate::verification::lemma_leaf_views_len(level as int, planned.log@);
             assert(level1_leaves.len() == planned.log@.len());
+            lemma_callback_events_of_log_len(1, planned.log@, end_vaddr as int);
             assert(walk_visit_results_contract(
                 planned.log@.len() as int,
                 level1_visit_results,
@@ -1321,6 +1338,11 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
             match planned.outcome {
                 WalkOutcome::Callback { attempted, .. } => {
                     level1_attempted = Some((1int, attempted, end_vaddr as int));
+                    level1_events = level1_events.push(callback_event(
+                        1,
+                        attempted,
+                        end_vaddr as int,
+                    ));
                 }
                 _ => {}
             }
@@ -1336,6 +1358,27 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                     end_vaddr as int,
                     planned.log@,
                 ));
+                assert(trace_ordered(
+                    page_size as int,
+                    1,
+                    page_size as int,
+                    max_block_level as int,
+                    allow_huge,
+                    start_vaddr as int,
+                    start_paddr as int,
+                    end_vaddr as int,
+                    planned.log@,
+                ));
+                lemma_level1_trace_log_all_leaf(
+                    page_size as int,
+                    level_bits@,
+                    max_block_level as int,
+                    allow_huge,
+                    start_vaddr as int,
+                    start_paddr as int,
+                    end_vaddr as int,
+                    planned.log@,
+                );
                 lemma_level1_leaf_plan_matches_log(
                     page_size as int,
                     level_bits@,
@@ -1358,6 +1401,67 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                 ));
                 assert(callback_results_all_ok(level1_visit_results));
                 assert(level1_attempted is None);
+                lemma_level1_callback_events_prefix_after_trace(
+                    page_size as int,
+                    level_bits@,
+                    max_block_level as int,
+                    allow_huge,
+                    start_vaddr as int,
+                    start_paddr as int,
+                    end_vaddr as int,
+                    planned.log@,
+                );
+                lemma_align_up_page_at_least(end_vaddr as int, page_size as int);
+                assert(trace_end_vaddr(planned.log@, start_vaddr as int)
+                    == align_up_page(end_vaddr as int, page_size as int));
+                assert(trace_end_vaddr(planned.log@, start_vaddr as int)
+                    >= end_vaddr as int);
+                let callback_tail = recursive_callback_plan(
+                    1,
+                    page_size as int,
+                    level_bits@,
+                    max_block_level as int,
+                    allow_huge,
+                    trace_end_vaddr(planned.log@, start_vaddr as int),
+                    start_paddr as int
+                        + (trace_end_vaddr(planned.log@, start_vaddr as int)
+                            - start_vaddr as int),
+                    end_vaddr as int,
+                );
+                assert(callback_tail == Seq::empty());
+                assert(level1_events
+                    == callback_events_of_log(1, planned.log@, end_vaddr as int));
+                assert(level1_events.add(callback_tail)
+                    == recursive_callback_plan(
+                        level as int,
+                        page_size as int,
+                        level_bits@,
+                        max_block_level as int,
+                        allow_huge,
+                        start_vaddr as int,
+                        start_paddr as int,
+                        end_vaddr as int,
+                    ));
+                assert(level1_events == recursive_callback_plan(
+                    level as int,
+                    page_size as int,
+                    level_bits@,
+                    max_block_level as int,
+                    allow_huge,
+                    start_vaddr as int,
+                    start_paddr as int,
+                    end_vaddr as int,
+                ));
+                assert(level1_events.len() == level1_visit_results.len());
+                lemma_callback_events_of_log_leaves(
+                    planned.log@,
+                    end_vaddr as int,
+                    level1_visit_results,
+                );
+                assert(callback_events_leaves(
+                    level1_events,
+                    level1_visit_results,
+                ) == level1_leaves);
             } else {
                 assert(walk_error_trace_contract(
                     page_size as int,
@@ -1371,6 +1475,27 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                     planned.log@,
                     planned.outcome,
                 ));
+                assert(trace_ordered(
+                    page_size as int,
+                    1,
+                    page_size as int,
+                    max_block_level as int,
+                    allow_huge,
+                    start_vaddr as int,
+                    start_paddr as int,
+                    end_vaddr as int,
+                    planned.log@,
+                ));
+                lemma_level1_trace_log_all_leaf(
+                    page_size as int,
+                    level_bits@,
+                    max_block_level as int,
+                    allow_huge,
+                    start_vaddr as int,
+                    start_paddr as int,
+                    end_vaddr as int,
+                    planned.log@,
+                );
                 lemma_level1_leaf_plan_prefix_after_trace(
                     page_size as int,
                     level_bits@,
@@ -1404,6 +1529,54 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                     start_paddr as int,
                     end_vaddr as int,
                 ));
+                lemma_level1_callback_events_prefix_after_trace(
+                    page_size as int,
+                    level_bits@,
+                    max_block_level as int,
+                    allow_huge,
+                    start_vaddr as int,
+                    start_paddr as int,
+                    end_vaddr as int,
+                    planned.log@,
+                );
+                lemma_trace_end_paddr_offset(
+                    page_size as int,
+                    level as int,
+                    level_span(page_size as int, level as int),
+                    max_block_level as int,
+                    allow_huge,
+                    start_vaddr as int,
+                    start_paddr as int,
+                    end_vaddr as int,
+                    planned.log@,
+                );
+                assert(trace_end_paddr(planned.log@, start_paddr as int)
+                    == start_paddr as int
+                        + (trace_end_vaddr(planned.log@, start_vaddr as int)
+                            - start_vaddr as int));
+                let callback_tail = recursive_callback_plan(
+                    1,
+                    page_size as int,
+                    level_bits@,
+                    max_block_level as int,
+                    allow_huge,
+                    trace_end_vaddr(planned.log@, start_vaddr as int),
+                    start_paddr as int
+                        + (trace_end_vaddr(planned.log@, start_vaddr as int)
+                            - start_vaddr as int),
+                    end_vaddr as int,
+                );
+                assert(callback_events_of_log(1, planned.log@, end_vaddr as int)
+                    .add(callback_tail) == recursive_callback_plan(
+                        level as int,
+                        page_size as int,
+                        level_bits@,
+                        max_block_level as int,
+                        allow_huge,
+                        start_vaddr as int,
+                        start_paddr as int,
+                        end_vaddr as int,
+                    ));
                 match planned.outcome {
                     WalkOutcome::Complete => {}
                     WalkOutcome::Callback { completed, attempted } => {
@@ -1427,18 +1600,177 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                         ));
                         assert(!level1_visit_results[completed as int]);
                         assert(callback_results_ends_with_failure(level1_visit_results));
+                        let failed_event = callback_event(1, attempted, end_vaddr as int);
+                        assert(level1_events == callback_events_of_log(
+                            1,
+                            planned.log@,
+                            end_vaddr as int,
+                        ).add(seq![failed_event]));
+                        assert(level1_events.len() > 0);
+                        assert(level1_events[level1_events.len() - 1]
+                            == failed_event);
+                        assert(attempted.start_vaddr as int
+                            == trace_end_vaddr(planned.log@, start_vaddr as int));
+                        assert(attempted.start_paddr as int
+                            == trace_end_paddr(planned.log@, start_paddr as int));
+                        assert(level_span(page_size as int, 1) == page_size as int);
+                        assert(attempted.level_size as int == page_size as int);
+                        assert(attempted.covered as int == chunk_covered(
+                            page_size as int,
+                            attempted.start_vaddr as int,
+                            end_vaddr as int,
+                        ));
+                        assert(!attempted.huge);
+                        assert(attempted.table_end_vaddr as int
+                            == attempted.start_vaddr as int);
+                        let after_failed = recursive_callback_plan(
+                            1,
+                            page_size as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            attempted.start_vaddr as int + page_size as int,
+                            attempted.start_paddr as int + page_size as int,
+                            end_vaddr as int,
+                        );
+                        assert(callback_tail == seq![failed_event].add(after_failed));
+                        assert(callback_events_of_log(
+                            1,
+                            planned.log@,
+                            end_vaddr as int,
+                        ).add(callback_tail) == level1_events.add(after_failed));
+                        lemma_callback_plan_prefix_from_append(level1_events, after_failed);
+                        lemma_level1_leaf_views_next_vaddr(
+                            page_size as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            start_vaddr as int,
+                            start_paddr as int,
+                            end_vaddr as int,
+                            planned.log@,
+                        );
+                        lemma_trace_end_vaddr_ge_start(
+                            page_size as int,
+                            level as int,
+                            level_span(page_size as int, level as int),
+                            max_block_level as int,
+                            allow_huge,
+                            start_vaddr as int,
+                            start_paddr as int,
+                            end_vaddr as int,
+                            planned.log@,
+                        );
+                        assert(next_leaf_vaddr_after(
+                            level1_leaves,
+                            start_vaddr as int,
+                        ) == attempted.start_vaddr as int);
+                        assert(start_vaddr as int <= attempted.start_vaddr as int);
+                        let completed_results = level1_visit_results.subrange(
+                            0,
+                            completed as int,
+                        );
+                        assert(completed as int == planned.log@.len());
+                        assert(completed_results.len() == planned.log@.len());
+                        assert(callback_results_all_ok(completed_results));
+                        lemma_callback_events_of_log_leaves(
+                            planned.log@,
+                            end_vaddr as int,
+                            completed_results,
+                        );
+                        assert(callback_events_leaves(
+                            callback_events_of_log(1, planned.log@, end_vaddr as int),
+                            completed_results,
+                        ) == level1_leaves);
+                        assert(level1_visit_results == completed_results.add(seq![false]));
+                        lemma_callback_events_leaves_append(
+                            callback_events_of_log(1, planned.log@, end_vaddr as int),
+                            completed_results,
+                            seq![failed_event],
+                            seq![false],
+                        );
+                        assert(attempted.leaf);
+                        lemma_callback_events_leaves_singleton(
+                            failed_event,
+                            false,
+                        );
+                        assert(callback_events_leaves(
+                            seq![failed_event],
+                            seq![false],
+                        ) == Seq::empty());
+                        assert(level1_events == callback_events_of_log(
+                            1,
+                            planned.log@,
+                            end_vaddr as int,
+                        ).add(seq![failed_event]));
+                        assert(callback_events_leaves(
+                            level1_events,
+                            level1_visit_results,
+                        ) == level1_leaves);
                     }
-                    WalkOutcome::VirtualAddressOverflow { base, advance, .. } => {
+                    WalkOutcome::VirtualAddressOverflow { completed, base, advance } => {
                         assert((*callback_error) is None);
                         assert(base as int + advance as int > usize::MAX as int);
                         assert(callback_results_all_ok(level1_visit_results));
                         assert(level1_attempted is None);
+                        assert(level1_events
+                            == callback_events_of_log(1, planned.log@, end_vaddr as int));
+                        assert(level1_events.add(callback_tail)
+                            == recursive_callback_plan(
+                                level as int,
+                                page_size as int,
+                                level_bits@,
+                                max_block_level as int,
+                                allow_huge,
+                                start_vaddr as int,
+                                start_paddr as int,
+                                end_vaddr as int,
+                            ));
+                        lemma_callback_plan_prefix_from_append(level1_events, callback_tail);
+                        assert(planned.log@.len() == completed as int);
+                        assert(level1_visit_results.len() == completed as int);
+                        assert(level1_events.len() == level1_visit_results.len());
+                        lemma_callback_events_of_log_leaves(
+                            planned.log@,
+                            end_vaddr as int,
+                            level1_visit_results,
+                        );
+                        assert(callback_events_leaves(
+                            level1_events,
+                            level1_visit_results,
+                        ) == level1_leaves);
                     }
-                    WalkOutcome::PhysicalAddressOverflow { base, advance, .. } => {
+                    WalkOutcome::PhysicalAddressOverflow { completed, base, advance } => {
                         assert((*callback_error) is None);
                         assert(base as int + advance as int > usize::MAX as int);
                         assert(callback_results_all_ok(level1_visit_results));
                         assert(level1_attempted is None);
+                        assert(level1_events
+                            == callback_events_of_log(1, planned.log@, end_vaddr as int));
+                        assert(level1_events.add(callback_tail)
+                            == recursive_callback_plan(
+                                level as int,
+                                page_size as int,
+                                level_bits@,
+                                max_block_level as int,
+                                allow_huge,
+                                start_vaddr as int,
+                                start_paddr as int,
+                                end_vaddr as int,
+                            ));
+                        lemma_callback_plan_prefix_from_append(level1_events, callback_tail);
+                        assert(planned.log@.len() == completed as int);
+                        assert(level1_visit_results.len() == completed as int);
+                        assert(level1_events.len() == level1_visit_results.len());
+                        lemma_callback_events_of_log_leaves(
+                            planned.log@,
+                            end_vaddr as int,
+                            level1_visit_results,
+                        );
+                        assert(callback_events_leaves(
+                            level1_events,
+                            level1_visit_results,
+                        ) == level1_leaves);
                     }
                 }
             }
@@ -1467,6 +1799,7 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                 outcome,
                 (*callback_error) is Some,
                 level1_leaves,
+                level1_events,
                 level1_visit_results,
                 level1_attempted,
             ));
@@ -1474,6 +1807,7 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
         return {
             proof_with! {
                 leaves: Ghost(level1_leaves),
+                callback_events: Ghost(level1_events),
                 visit_results: Ghost(level1_visit_results),
                 attempted_callback: Ghost(level1_attempted)
             }
@@ -1507,8 +1841,48 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
     #[cfg(verus_only)]
     proof_decl! {
         let ghost mut leaves: Seq<(int, int, int, int, int, bool)> = Seq::empty();
+        let ghost mut callback_events: Seq<(
+            int,
+            int,
+            int,
+            int,
+            int,
+            bool,
+            bool,
+            int,
+            int,
+        )> = Seq::empty();
         let ghost mut visit_results: Seq<bool> = Seq::empty();
         let ghost mut attempted_callback: Option<(int, PlannedChunk, int)> = None;
+    }
+    #[cfg(verus_only)]
+    proof! {
+        assert(callback_events == Seq::empty());
+        assert(leaves == Seq::empty());
+        assert(visit_results == Seq::empty());
+        assert(callback_events.add(recursive_callback_plan(
+            level as int,
+            page_size as int,
+            level_bits@,
+            max_block_level as int,
+            allow_huge,
+            vaddr as int,
+            paddr as int,
+            end_vaddr as int,
+        )) == recursive_callback_plan(
+            level as int,
+            page_size as int,
+            level_bits@,
+            max_block_level as int,
+            allow_huge,
+            start_vaddr as int,
+            start_paddr as int,
+            end_vaddr as int,
+        ));
+        assert(callback_events.len() == visit_results.len());
+        assert(leaves == callback_events_leaves(callback_events, visit_results));
+        assert(vaddr < end_vaddr ==> vaddr as int
+            == next_leaf_vaddr_after(leaves, start_vaddr as int));
     }
     #[cfg_attr(
         feature = "verus",
@@ -1528,9 +1902,33 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                 level_size > 0,
                 level_size as int == level_span(page_size as int, level as int),
                 level_size as int % page_size as int == 0,
+                start_vaddr <= vaddr,
                 vaddr <= end_vaddr,
                 vaddr as int - start_vaddr as int == paddr as int - start_paddr as int,
                 vaddr < end_vaddr ==> vaddr % page_size == 0,
+                vaddr < end_vaddr ==> vaddr as int
+                    == next_leaf_vaddr_after(leaves, start_vaddr as int),
+                callback_events.add(recursive_callback_plan(
+                    level as int,
+                    page_size as int,
+                    level_bits@,
+                    max_block_level as int,
+                    allow_huge,
+                    vaddr as int,
+                    paddr as int,
+                    end_vaddr as int,
+                )) == recursive_callback_plan(
+                    level as int,
+                    page_size as int,
+                    level_bits@,
+                    max_block_level as int,
+                    allow_huge,
+                    start_vaddr as int,
+                    start_paddr as int,
+                    end_vaddr as int,
+                ),
+                callback_events.len() == visit_results.len(),
+                leaves == callback_events_leaves(callback_events, visit_results),
                 leaves.add(recursive_leaf_plan(
                     level as int,
                     page_size as int,
@@ -1666,10 +2064,33 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                             paddr as int,
                             end_vaddr as int,
                         ) == head.add(plan_next));
+                        let event = callback_event(level as int, chunk, end_vaddr as int);
+                        let callback_tail = recursive_callback_plan(
+                            level as int,
+                            page_size as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            vaddr as int + level_size as int,
+                            paddr as int + level_size as int,
+                            end_vaddr as int,
+                        );
+                        assert(recursive_callback_plan(
+                            level as int,
+                            page_size as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            vaddr as int,
+                            paddr as int,
+                            end_vaddr as int,
+                        ) == seq![event].add(callback_tail));
                         let old_leaves = leaves;
+                        let old_events = callback_events;
                         let old_visit_results = visit_results;
                         leaves = leaves.add(head);
-                        visit_results = visit_results.push(true);
+                        callback_events = old_events.add(seq![event]);
+                        visit_results = old_visit_results.add(seq![true]);
                         assert(visit_results.subrange(0, old_visit_results.len() as int)
                             == old_visit_results);
                         assert(callback_results_all_ok(visit_results));
@@ -1688,14 +2109,99 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                             start_paddr as int,
                             end_vaddr as int,
                         ));
+                        assert(old_events.add(recursive_callback_plan(
+                            level as int,
+                            page_size as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            vaddr as int,
+                            paddr as int,
+                            end_vaddr as int,
+                        )) == recursive_callback_plan(
+                            level as int,
+                            page_size as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            start_vaddr as int,
+                            start_paddr as int,
+                            end_vaddr as int,
+                        ));
+                        vstd::seq_lib::lemma_concat_associative(
+                            old_events,
+                            seq![event],
+                            callback_tail,
+                        );
+                        assert(callback_events.add(callback_tail)
+                            == recursive_callback_plan(
+                                level as int,
+                                page_size as int,
+                                level_bits@,
+                                max_block_level as int,
+                                allow_huge,
+                                start_vaddr as int,
+                                start_paddr as int,
+                                end_vaddr as int,
+                            ));
+                        assert(old_events.len() == old_visit_results.len());
+                        assert(callback_events.len() == visit_results.len());
+                        lemma_callback_events_leaves_append(
+                            old_events,
+                            old_visit_results,
+                            seq![event],
+                            seq![true],
+                        );
+                        assert(chunk.leaf);
+                        assert(event.6);
+                        lemma_callback_events_leaves_singleton(event, true);
+                        assert(callback_event_leaf_view(event)
+                            == leaf_view(level as int, chunk));
+                        assert(callback_events_leaves(seq![event], seq![true]) == head);
+                        assert(callback_events_leaves(callback_events, visit_results)
+                            == leaves);
+                        lemma_next_leaf_vaddr_after_append(
+                            old_leaves,
+                            head,
+                            start_vaddr as int,
+                        );
+                        assert(next_leaf_vaddr_after(leaves, start_vaddr as int)
+                            == vaddr as int + level_size as int);
+                        if (vaddr as int) + (level_size as int) < (end_vaddr as int) {
+                            assert(next_leaf_vaddr_after(leaves, start_vaddr as int)
+                                == vaddr as int + level_size as int);
+                        }
                     }
                 }
                 Err(error) => {
                     *callback_error = Some(error);
                     #[cfg(verus_only)]
                     proof! {
+                        let old_events = callback_events;
                         let old_visit_results = visit_results;
-                        visit_results = visit_results.push(false);
+                        let event = callback_event(level as int, chunk, end_vaddr as int);
+                        let callback_tail = recursive_callback_plan(
+                            level as int,
+                            page_size as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            vaddr as int + level_size as int,
+                            paddr as int + level_size as int,
+                            end_vaddr as int,
+                        );
+                        assert(recursive_callback_plan(
+                            level as int,
+                            page_size as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            vaddr as int,
+                            paddr as int,
+                            end_vaddr as int,
+                        ) == seq![event].add(callback_tail));
+                        callback_events = old_events.add(seq![event]);
+                        visit_results = old_visit_results.add(seq![false]);
                         attempted_callback = Some((level as int, chunk, end_vaddr as int));
                         let plan_tail = recursive_leaf_plan(
                             level as int,
@@ -1740,6 +2246,83 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                         assert(chunk.start_vaddr as int % page_size as int == 0);
                         assert(chunk.start_paddr as int - start_paddr as int
                             == chunk.start_vaddr as int - start_vaddr as int);
+                        assert(old_events.add(recursive_callback_plan(
+                            level as int,
+                            page_size as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            vaddr as int,
+                            paddr as int,
+                            end_vaddr as int,
+                        )) == recursive_callback_plan(
+                            level as int,
+                            page_size as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            start_vaddr as int,
+                            start_paddr as int,
+                            end_vaddr as int,
+                        ));
+                        vstd::seq_lib::lemma_concat_associative(
+                            old_events,
+                            seq![event],
+                            callback_tail,
+                        );
+                        assert(callback_events.add(callback_tail)
+                            == recursive_callback_plan(
+                                level as int,
+                                page_size as int,
+                                level_bits@,
+                                max_block_level as int,
+                                allow_huge,
+                                start_vaddr as int,
+                                start_paddr as int,
+                                end_vaddr as int,
+                            ));
+                        lemma_callback_plan_prefix_from_append(
+                            callback_events,
+                            callback_tail,
+                        );
+                        assert(is_callback_plan_prefix(
+                            callback_events,
+                            recursive_callback_plan(
+                                level as int,
+                                page_size as int,
+                                level_bits@,
+                                max_block_level as int,
+                                allow_huge,
+                                start_vaddr as int,
+                                start_paddr as int,
+                                end_vaddr as int,
+                            ),
+                        ));
+                        assert(old_events.len() == old_visit_results.len());
+                        assert(callback_events.len() == visit_results.len());
+                        lemma_callback_events_leaves_append(
+                            old_events,
+                            old_visit_results,
+                            seq![event],
+                            seq![false],
+                        );
+                        lemma_callback_events_leaves_singleton(event, false);
+                        assert(callback_events_leaves(
+                            seq![event],
+                            seq![false],
+                        ) == Seq::empty());
+                        assert(callback_events_leaves(
+                            callback_events,
+                            visit_results,
+                        ) == leaves);
+                        assert(vaddr as int
+                            == next_leaf_vaddr_after(leaves, start_vaddr as int));
+                        assert(vaddr as int <= end_vaddr as int);
+                        assert(chunk.start_vaddr as int == vaddr as int);
+                        assert(start_vaddr as int <= chunk.start_vaddr as int);
+                        assert(callback_events.len() > 0);
+                        assert(callback_event(level as int, chunk, end_vaddr as int)
+                            == callback_events[callback_events.len() - 1]);
                         assert(recursive_leaf_coverage_contract(
                             page_size as int,
                             level as int,
@@ -1765,6 +2348,7 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                             LeafWalkOutcome::Callback,
                             (*callback_error) is Some,
                             leaves,
+                            callback_events,
                             visit_results,
                             attempted_callback,
                         ));
@@ -1772,6 +2356,7 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                     return {
                         proof_with! {
                             leaves: Ghost(leaves),
+                            callback_events: Ghost(callback_events),
                             visit_results: Ghost(visit_results),
                             attempted_callback: Ghost(attempted_callback)
                         }
@@ -1824,6 +2409,49 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                             end_vaddr as int,
                         ));
                         lemma_leaf_plan_prefix_from_append(leaves, tail);
+                        let callback_tail = recursive_callback_plan(
+                            level as int,
+                            page_size as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            vaddr as int + level_size as int,
+                            paddr as int + level_size as int,
+                            end_vaddr as int,
+                        );
+                        assert(callback_events.add(callback_tail)
+                            == recursive_callback_plan(
+                                level as int,
+                                page_size as int,
+                                level_bits@,
+                                max_block_level as int,
+                                allow_huge,
+                                start_vaddr as int,
+                                start_paddr as int,
+                                end_vaddr as int,
+                            ));
+                        lemma_callback_plan_prefix_from_append(
+                            callback_events,
+                            callback_tail,
+                        );
+                        assert(is_callback_plan_prefix(
+                            callback_events,
+                            recursive_callback_plan(
+                                level as int,
+                                page_size as int,
+                                level_bits@,
+                                max_block_level as int,
+                                allow_huge,
+                                start_vaddr as int,
+                                start_paddr as int,
+                                end_vaddr as int,
+                            ),
+                        ));
+                        assert(callback_events.len() == visit_results.len());
+                        assert(callback_events_leaves(
+                            callback_events,
+                            visit_results,
+                        ) == leaves);
                         assert(callback_results_all_ok(visit_results));
                         assert(attempted_callback is None);
                         assert(recursive_leaf_trace_contract(
@@ -1841,6 +2469,7 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                             },
                             (*callback_error) is Some,
                             leaves,
+                            callback_events,
                             visit_results,
                             attempted_callback,
                         ));
@@ -1848,6 +2477,7 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                     return {
                         proof_with! {
                             leaves: Ghost(leaves),
+                            callback_events: Ghost(callback_events),
                             visit_results: Ghost(visit_results),
                             attempted_callback: Ghost(attempted_callback)
                         }
@@ -1903,6 +2533,49 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                             end_vaddr as int,
                         ));
                         lemma_leaf_plan_prefix_from_append(leaves, tail);
+                        let callback_tail = recursive_callback_plan(
+                            level as int,
+                            page_size as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            vaddr as int + level_size as int,
+                            paddr as int + level_size as int,
+                            end_vaddr as int,
+                        );
+                        assert(callback_events.add(callback_tail)
+                            == recursive_callback_plan(
+                                level as int,
+                                page_size as int,
+                                level_bits@,
+                                max_block_level as int,
+                                allow_huge,
+                                start_vaddr as int,
+                                start_paddr as int,
+                                end_vaddr as int,
+                            ));
+                        lemma_callback_plan_prefix_from_append(
+                            callback_events,
+                            callback_tail,
+                        );
+                        assert(is_callback_plan_prefix(
+                            callback_events,
+                            recursive_callback_plan(
+                                level as int,
+                                page_size as int,
+                                level_bits@,
+                                max_block_level as int,
+                                allow_huge,
+                                start_vaddr as int,
+                                start_paddr as int,
+                                end_vaddr as int,
+                            ),
+                        ));
+                        assert(callback_events.len() == visit_results.len());
+                        assert(callback_events_leaves(
+                            callback_events,
+                            visit_results,
+                        ) == leaves);
                         assert(callback_results_all_ok(visit_results));
                         assert(attempted_callback is None);
                         assert(recursive_leaf_trace_contract(
@@ -1920,6 +2593,7 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                             },
                             (*callback_error) is Some,
                             leaves,
+                            callback_events,
                             visit_results,
                             attempted_callback,
                         ));
@@ -1927,6 +2601,7 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                     return {
                         proof_with! {
                             leaves: Ghost(leaves),
+                            callback_events: Ghost(callback_events),
                             visit_results: Ghost(visit_results),
                             attempted_callback: Ghost(attempted_callback)
                         }
@@ -1966,7 +2641,29 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                     end_vaddr as int,
                 ));
                 assert(vaddr <= end_vaddr);
+                assert(start_vaddr <= vaddr);
                 assert(vaddr as int - start_vaddr as int == paddr as int - start_paddr as int);
+                assert(callback_events.add(recursive_callback_plan(
+                    level as int,
+                    page_size as int,
+                    level_bits@,
+                    max_block_level as int,
+                    allow_huge,
+                    vaddr as int,
+                    paddr as int,
+                    end_vaddr as int,
+                )) == recursive_callback_plan(
+                    level as int,
+                    page_size as int,
+                    level_bits@,
+                    max_block_level as int,
+                    allow_huge,
+                    start_vaddr as int,
+                    start_paddr as int,
+                    end_vaddr as int,
+                ));
+                assert(callback_events.len() == visit_results.len());
+                assert(callback_events_leaves(callback_events, visit_results) == leaves);
                 assert(callback_results_all_ok(visit_results));
                 assert(attempted_callback is None);
                 if vaddr < end_vaddr {
@@ -1979,6 +2676,8 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                     assert(vaddr as int
                         == chunk.start_vaddr as int + level_size as int);
                     assert(vaddr % page_size == 0);
+                    assert(next_leaf_vaddr_after(leaves, start_vaddr as int)
+                        == vaddr as int);
                 }
             }
         } else {
@@ -2025,6 +2724,49 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                             end_vaddr as int,
                         ));
                         lemma_leaf_plan_prefix_from_append(leaves, tail);
+                        let callback_tail = recursive_callback_plan(
+                            level as int,
+                            page_size as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            vaddr as int,
+                            paddr as int,
+                            end_vaddr as int,
+                        );
+                        assert(callback_events.add(callback_tail)
+                            == recursive_callback_plan(
+                                level as int,
+                                page_size as int,
+                                level_bits@,
+                                max_block_level as int,
+                                allow_huge,
+                                start_vaddr as int,
+                                start_paddr as int,
+                                end_vaddr as int,
+                            ));
+                        lemma_callback_plan_prefix_from_append(
+                            callback_events,
+                            callback_tail,
+                        );
+                        assert(is_callback_plan_prefix(
+                            callback_events,
+                            recursive_callback_plan(
+                                level as int,
+                                page_size as int,
+                                level_bits@,
+                                max_block_level as int,
+                                allow_huge,
+                                start_vaddr as int,
+                                start_paddr as int,
+                                end_vaddr as int,
+                            ),
+                        ));
+                        assert(callback_events.len() == visit_results.len());
+                        assert(callback_events_leaves(
+                            callback_events,
+                            visit_results,
+                        ) == leaves);
                         assert(callback_results_all_ok(visit_results));
                         assert(attempted_callback is None);
                         assert(recursive_leaf_trace_contract(
@@ -2042,6 +2784,7 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                             },
                             (*callback_error) is Some,
                             leaves,
+                            callback_events,
                             visit_results,
                             attempted_callback,
                         ));
@@ -2049,6 +2792,7 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                     return {
                         proof_with! {
                             leaves: Ghost(leaves),
+                            callback_events: Ghost(callback_events),
                             visit_results: Ghost(visit_results),
                             attempted_callback: Ghost(attempted_callback)
                         }
@@ -2104,24 +2848,50 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
             }
             let child = child_transition(level, vaddr, paddr, table_end_vaddr);
             let parent = match visitor.enter_table(level, chunk) {
-                Ok(parent) => {
-                    #[cfg(verus_only)]
-                    proof! {
-                        let old_visit_results = visit_results;
-                        visit_results = visit_results.push(true);
-                        assert(visit_results.subrange(0, old_visit_results.len() as int)
-                            == old_visit_results);
-                        assert(callback_results_all_ok(visit_results));
-                        assert(attempted_callback is None);
-                    }
-                    parent
-                }
+                Ok(parent) => parent,
                 Err(error) => {
                     *callback_error = Some(error);
                     #[cfg(verus_only)]
                     proof! {
+                        assert(!chunk.huge);
+                        assert(!chunk.leaf);
+                        assert(level > 1);
+                        let old_events = callback_events;
                         let old_visit_results = visit_results;
-                        visit_results = visit_results.push(false);
+                        let event = callback_event(level as int, chunk, end_vaddr as int);
+                        let child_callback_plan = recursive_callback_plan(
+                            level as int - 1,
+                            page_size as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            vaddr as int,
+                            paddr as int,
+                            table_end_vaddr as int,
+                        );
+                        let rest_callback_plan = recursive_callback_plan(
+                            level as int,
+                            page_size as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            table_end_vaddr as int,
+                            paddr as int + decision.covered as int,
+                            end_vaddr as int,
+                        );
+                        assert(recursive_callback_plan(
+                            level as int,
+                            page_size as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            vaddr as int,
+                            paddr as int,
+                            end_vaddr as int,
+                        ) == (seq![event].add(child_callback_plan))
+                            .add(rest_callback_plan));
+                        callback_events = old_events.add(seq![event]);
+                        visit_results = old_visit_results.add(seq![false]);
                         attempted_callback = Some((level as int, chunk, end_vaddr as int));
                         let plan_tail = recursive_leaf_plan(
                             level as int,
@@ -2165,6 +2935,105 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                         assert((chunk.start_vaddr as int) < (end_vaddr as int));
                         assert(chunk.start_paddr as int - start_paddr as int
                             == chunk.start_vaddr as int - start_vaddr as int);
+                        assert(old_events.add(recursive_callback_plan(
+                            level as int,
+                            page_size as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            vaddr as int,
+                            paddr as int,
+                            end_vaddr as int,
+                        )) == recursive_callback_plan(
+                            level as int,
+                            page_size as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            start_vaddr as int,
+                            start_paddr as int,
+                            end_vaddr as int,
+                        ));
+                        vstd::seq_lib::lemma_concat_associative(
+                            seq![event],
+                            child_callback_plan,
+                            rest_callback_plan,
+                        );
+                        vstd::seq_lib::lemma_concat_associative(
+                            old_events,
+                            seq![event].add(child_callback_plan),
+                            rest_callback_plan,
+                        );
+                        vstd::seq_lib::lemma_concat_associative(
+                            old_events,
+                            seq![event],
+                            child_callback_plan.add(rest_callback_plan),
+                        );
+                        assert(old_events.add(
+                            (seq![event].add(child_callback_plan))
+                                .add(rest_callback_plan),
+                        ) == recursive_callback_plan(
+                            level as int,
+                            page_size as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            start_vaddr as int,
+                            start_paddr as int,
+                            end_vaddr as int,
+                        ));
+                        assert(callback_events.add(
+                            child_callback_plan.add(rest_callback_plan),
+                        ) == recursive_callback_plan(
+                            level as int,
+                            page_size as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            start_vaddr as int,
+                            start_paddr as int,
+                            end_vaddr as int,
+                        ));
+                        lemma_callback_plan_prefix_from_append(
+                            callback_events,
+                            child_callback_plan.add(rest_callback_plan),
+                        );
+                        assert(is_callback_plan_prefix(
+                            callback_events,
+                            recursive_callback_plan(
+                                level as int,
+                                page_size as int,
+                                level_bits@,
+                                max_block_level as int,
+                                allow_huge,
+                                start_vaddr as int,
+                                start_paddr as int,
+                                end_vaddr as int,
+                            ),
+                        ));
+                        assert(old_events.len() == old_visit_results.len());
+                        assert(callback_events.len() == visit_results.len());
+                        lemma_callback_events_leaves_append(
+                            old_events,
+                            old_visit_results,
+                            seq![event],
+                            seq![false],
+                        );
+                        lemma_callback_events_leaves_singleton(event, false);
+                        assert(callback_events_leaves(
+                            seq![event],
+                            seq![false],
+                        ) == Seq::empty());
+                        assert(callback_events_leaves(
+                            callback_events,
+                            visit_results,
+                        ) == leaves);
+                        assert(vaddr as int
+                            == next_leaf_vaddr_after(leaves, start_vaddr as int));
+                        assert(start_vaddr as int <= chunk.start_vaddr as int);
+                        assert(callback_events.len() > 0);
+                        assert(callback_event(level as int, chunk, end_vaddr as int)
+                            == callback_events[callback_events.len() - 1]);
                         assert(recursive_leaf_coverage_contract(
                             page_size as int,
                             level as int,
@@ -2190,6 +3059,7 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                             LeafWalkOutcome::Callback,
                             (*callback_error) is Some,
                             leaves,
+                            callback_events,
                             visit_results,
                             attempted_callback,
                         ));
@@ -2197,6 +3067,7 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                     return {
                         proof_with! {
                             leaves: Ghost(leaves),
+                            callback_events: Ghost(callback_events),
                             visit_results: Ghost(visit_results),
                             attempted_callback: Ghost(attempted_callback)
                         }
@@ -2259,12 +3130,30 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                             LeafWalkOutcome::Complete,
                             (*callback_error) is Some,
                             child_result.leaves@,
+                            child_result.callback_events@,
                             child_result.visit_results@,
                             child_result.attempted_callback@,
                         ));
                         assert(child_result.leaves@ == child_plan);
                         assert(callback_results_all_ok(child_result.visit_results@));
                         assert(child_result.attempted_callback@ is None);
+                        let child_callback_plan = recursive_callback_plan(
+                            child.level as int,
+                            page_size as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            child.start_vaddr as int,
+                            child.start_paddr as int,
+                            child.end_vaddr as int,
+                        );
+                        assert(child_result.callback_events@ == child_callback_plan);
+                        assert(child_result.callback_events@.len()
+                            == child_result.visit_results@.len());
+                        assert(child_result.leaves@ == callback_events_leaves(
+                            child_result.callback_events@,
+                            child_result.visit_results@,
+                        ));
                         let rest_plan = recursive_leaf_plan(
                             level as int,
                             page_size as int,
@@ -2275,6 +3164,28 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                             paddr as int + decision.covered as int,
                             end_vaddr as int,
                         );
+                        let rest_callback_plan = recursive_callback_plan(
+                            level as int,
+                            page_size as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            table_end_vaddr as int,
+                            paddr as int + decision.covered as int,
+                            end_vaddr as int,
+                        );
+                        let event = callback_event(level as int, chunk, end_vaddr as int);
+                        assert(recursive_callback_plan(
+                            level as int,
+                            page_size as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            vaddr as int,
+                            paddr as int,
+                            end_vaddr as int,
+                        ) == (seq![event].add(child_callback_plan))
+                            .add(rest_callback_plan));
                         assert(recursive_leaf_plan(
                             level as int,
                             page_size as int,
@@ -2286,14 +3197,100 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                             end_vaddr as int,
                         ) == child_plan.add(rest_plan));
                         let old_leaves = leaves;
+                        let old_events = callback_events;
                         let old_visit_results = visit_results;
-                        leaves = leaves.add(child_result.leaves@);
-                        visit_results = visit_results.add(child_result.visit_results@);
+                        leaves = old_leaves.add(child_result.leaves@);
+                        callback_events = old_events.add(seq![event])
+                            .add(child_result.callback_events@);
+                        visit_results = old_visit_results.add(seq![true])
+                            .add(child_result.visit_results@);
+                        assert(callback_results_all_ok(seq![true]));
                         lemma_callback_results_all_ok_append(
                             old_visit_results,
+                            seq![true],
+                        );
+                        lemma_callback_results_all_ok_append(
+                            old_visit_results.add(seq![true]),
                             child_result.visit_results@,
                         );
                         assert(callback_results_all_ok(visit_results));
+                        assert(old_visit_results.len() == old_events.len());
+                        assert(visit_results.len() == callback_events.len());
+                        assert(old_events.add(recursive_callback_plan(
+                            level as int,
+                            page_size as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            vaddr as int,
+                            paddr as int,
+                            end_vaddr as int,
+                        )) == recursive_callback_plan(
+                            level as int,
+                            page_size as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            start_vaddr as int,
+                            start_paddr as int,
+                            end_vaddr as int,
+                        ));
+                        vstd::seq_lib::lemma_concat_associative(
+                            seq![event],
+                            child_callback_plan,
+                            rest_callback_plan,
+                        );
+                        vstd::seq_lib::lemma_concat_associative(
+                            old_events,
+                            seq![event].add(child_callback_plan),
+                            rest_callback_plan,
+                        );
+                        vstd::seq_lib::lemma_concat_associative(
+                            old_events,
+                            seq![event],
+                            child_callback_plan.add(rest_callback_plan),
+                        );
+                        assert(callback_events.add(rest_callback_plan)
+                            == recursive_callback_plan(
+                                level as int,
+                                page_size as int,
+                                level_bits@,
+                                max_block_level as int,
+                                allow_huge,
+                                start_vaddr as int,
+                                start_paddr as int,
+                                end_vaddr as int,
+                            ));
+                        assert(old_leaves == callback_events_leaves(
+                            old_events,
+                            old_visit_results,
+                        ));
+                        lemma_callback_events_leaves_append(
+                            old_events,
+                            old_visit_results,
+                            seq![event],
+                            seq![true],
+                        );
+                        assert(!event.6);
+                        lemma_callback_events_leaves_singleton(event, true);
+                        assert(callback_events_leaves(
+                            seq![event],
+                            seq![true],
+                        ) == Seq::empty());
+                        assert(callback_events_leaves(
+                            old_events.add(seq![event]),
+                            old_visit_results.add(seq![true]),
+                        ) == old_leaves);
+                        lemma_callback_events_leaves_append(
+                            old_events.add(seq![event]),
+                            old_visit_results.add(seq![true]),
+                            child_result.callback_events@,
+                            child_result.visit_results@,
+                        );
+                        assert(callback_events_leaves(
+                            callback_events,
+                            visit_results,
+                        ) == leaves);
                         vstd::seq_lib::lemma_concat_associative(old_leaves, child_plan, rest_plan);
                         assert(leaves.add(rest_plan) == recursive_leaf_plan(
                             level as int,
@@ -2305,6 +3302,69 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                             start_paddr as int,
                             end_vaddr as int,
                         ));
+                        if (table_end_vaddr as int) < (end_vaddr as int) {
+                            lemma_chunk_covered_props(
+                                level_size as int,
+                                vaddr as int,
+                                end_vaddr as int,
+                            );
+                            assert(decision.covered as int
+                                == level_size as int - vaddr as int % level_size as int);
+                            assert(table_end_vaddr as int
+                                == entry_boundary(vaddr as int, level_size as int));
+                            lemma_boundary_page_aligned(
+                                vaddr as int,
+                                level_size as int,
+                                page_size as int,
+                            );
+                            assert(table_end_vaddr as int % page_size as int == 0);
+                            lemma_align_up_page_divisible(
+                                table_end_vaddr as int,
+                                page_size as int,
+                            );
+                            assert(child.start_vaddr as int == vaddr as int);
+                            assert(child.end_vaddr as int == table_end_vaddr as int);
+                            assert(child.start_vaddr as int % page_size as int == 0);
+                            lemma_recursive_leaf_plan_next_aligned(
+                                page_size as int,
+                                level_bits@,
+                                max_block_level as int,
+                                allow_huge,
+                                child.level as int,
+                                child.start_vaddr as int,
+                                child.start_paddr as int,
+                                child.end_vaddr as int,
+                            );
+                            assert(next_leaf_vaddr_after(
+                                child_result.leaves@,
+                                child.start_vaddr as int,
+                            ) == table_end_vaddr as int);
+                            lemma_recursive_leaf_plan_nonempty(
+                                page_size as int,
+                                level_bits@,
+                                max_block_level as int,
+                                allow_huge,
+                                child.level as int,
+                                child.start_vaddr as int,
+                                child.start_paddr as int,
+                                child.end_vaddr as int,
+                            );
+                            assert(child_result.leaves@.len() > 0);
+                            lemma_next_leaf_vaddr_after_append(
+                                old_leaves,
+                                child_result.leaves@,
+                                start_vaddr as int,
+                            );
+                            lemma_next_leaf_vaddr_after_nonempty_ignores_start(
+                                child_result.leaves@,
+                                start_vaddr as int,
+                                child.start_vaddr as int,
+                            );
+                            assert(next_leaf_vaddr_after(
+                                leaves,
+                                start_vaddr as int,
+                            ) == table_end_vaddr as int);
+                        }
                     }
                     let next_paddr = match paddr.checked_add(decision.covered) {
                         Some(next) => next,
@@ -2323,6 +3383,51 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                                     end_vaddr as int,
                                 );
                                 lemma_leaf_plan_prefix_from_append(leaves, rest_plan);
+                                let rest_callback_plan = recursive_callback_plan(
+                                    level as int,
+                                    page_size as int,
+                                    level_bits@,
+                                    max_block_level as int,
+                                    allow_huge,
+                                    table_end_vaddr as int,
+                                    paddr as int + decision.covered as int,
+                                    end_vaddr as int,
+                                );
+                                assert(callback_events.add(rest_callback_plan)
+                                    == recursive_callback_plan(
+                                        level as int,
+                                        page_size as int,
+                                        level_bits@,
+                                        max_block_level as int,
+                                        allow_huge,
+                                        start_vaddr as int,
+                                        start_paddr as int,
+                                        end_vaddr as int,
+                                    ));
+                                lemma_callback_plan_prefix_from_append(
+                                    callback_events,
+                                    rest_callback_plan,
+                                );
+                                assert(is_callback_plan_prefix(
+                                    callback_events,
+                                    recursive_callback_plan(
+                                        level as int,
+                                        page_size as int,
+                                        level_bits@,
+                                        max_block_level as int,
+                                        allow_huge,
+                                        start_vaddr as int,
+                                        start_paddr as int,
+                                        end_vaddr as int,
+                                    ),
+                                ));
+                                assert(callback_events.len() == visit_results.len());
+                                assert(callback_events_leaves(
+                                    callback_events,
+                                    visit_results,
+                                ) == leaves);
+                                assert(callback_results_all_ok(visit_results));
+                                assert(attempted_callback is None);
                                 assert(recursive_leaf_coverage_contract(
                                     page_size as int,
                                     level as int,
@@ -2354,6 +3459,7 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                                     },
                                     (*callback_error) is Some,
                                     leaves,
+                                    callback_events,
                                     visit_results,
                                     attempted_callback,
                                 ));
@@ -2361,6 +3467,7 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                             return {
                                 proof_with! {
                                     leaves: Ghost(leaves),
+                                    callback_events: Ghost(callback_events),
                                     visit_results: Ghost(visit_results),
                                     attempted_callback: Ghost(attempted_callback)
                                 }
@@ -2399,8 +3506,30 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                             start_paddr as int,
                             end_vaddr as int,
                         ));
+                        assert(callback_events.add(recursive_callback_plan(
+                            level as int,
+                            page_size as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            vaddr as int,
+                            paddr as int,
+                            end_vaddr as int,
+                        )) == recursive_callback_plan(
+                            level as int,
+                            page_size as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            start_vaddr as int,
+                            start_paddr as int,
+                            end_vaddr as int,
+                        ));
+                        assert(callback_events.len() == visit_results.len());
+                        assert(callback_events_leaves(callback_events, visit_results) == leaves);
                         assert(callback_results_all_ok(visit_results));
                         assert(attempted_callback is None);
+                        assert(start_vaddr <= vaddr);
                         assert(vaddr <= end_vaddr);
                         assert(vaddr as int - start_vaddr as int == paddr as int - start_paddr as int);
                         if vaddr < end_vaddr {
@@ -2420,6 +3549,10 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                                 page_size as int,
                             );
                             assert(vaddr % page_size == 0);
+                            assert(next_leaf_vaddr_after(
+                                leaves,
+                                start_vaddr as int,
+                            ) == vaddr as int);
                         }
                     }
                 }
@@ -2461,10 +3594,74 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                             other,
                             (*callback_error) is Some,
                             child_result.leaves@,
+                            child_result.callback_events@,
                             child_result.visit_results@,
                             child_result.attempted_callback@,
                         ));
                         assert(is_leaf_plan_prefix(child_result.leaves@, child_plan));
+                        assert(is_callback_plan_prefix(
+                            child_result.callback_events@,
+                            recursive_callback_plan(
+                                child.level as int,
+                                page_size as int,
+                                level_bits@,
+                                max_block_level as int,
+                                allow_huge,
+                                child.start_vaddr as int,
+                                child.start_paddr as int,
+                                child.end_vaddr as int,
+                            ),
+                        ));
+                        assert(child_result.leaves@ == callback_events_leaves(
+                            child_result.callback_events@,
+                            child_result.visit_results@,
+                        ));
+                        assert(child_result.callback_events@.len()
+                            == child_result.visit_results@.len());
+                        let child_callback_plan = recursive_callback_plan(
+                            child.level as int,
+                            page_size as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            child.start_vaddr as int,
+                            child.start_paddr as int,
+                            child.end_vaddr as int,
+                        );
+                        let child_callback_tail = choose|tail: Seq<(
+                            int,
+                            int,
+                            int,
+                            int,
+                            int,
+                            bool,
+                            bool,
+                            int,
+                            int,
+                        )>| child_callback_plan
+                            == child_result.callback_events@.add(tail);
+                        let rest_callback_plan = recursive_callback_plan(
+                            level as int,
+                            page_size as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            table_end_vaddr as int,
+                            paddr as int + decision.covered as int,
+                            end_vaddr as int,
+                        );
+                        let event = callback_event(level as int, chunk, end_vaddr as int);
+                        assert(recursive_callback_plan(
+                            level as int,
+                            page_size as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            vaddr as int,
+                            paddr as int,
+                            end_vaddr as int,
+                        ) == (seq![event].add(child_callback_plan))
+                            .add(rest_callback_plan));
                         let child_tail = choose|tail: Seq<(int, int, int, int, int, bool)>|
                             child_plan == child_result.leaves@.add(tail);
                         let rest_plan = recursive_leaf_plan(
@@ -2488,9 +3685,13 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                             end_vaddr as int,
                         ) == child_plan.add(rest_plan));
                         let old_leaves = leaves;
+                        let old_events = callback_events;
                         let old_visit_results = visit_results;
-                        leaves = leaves.add(child_result.leaves@);
-                        visit_results = visit_results.add(child_result.visit_results@);
+                        leaves = old_leaves.add(child_result.leaves@);
+                        callback_events = old_events.add(seq![event])
+                            .add(child_result.callback_events@);
+                        visit_results = old_visit_results.add(seq![true])
+                            .add(child_result.visit_results@);
                         attempted_callback = child_result.attempted_callback@;
                         let full_tail = child_tail.add(rest_plan);
                         assert(old_leaves.add(recursive_leaf_plan(
@@ -2545,40 +3746,209 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                             start_paddr as int,
                             end_vaddr as int,
                         )));
+                        let full_callback_plan = recursive_callback_plan(
+                            level as int,
+                            page_size as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            start_vaddr as int,
+                            start_paddr as int,
+                            end_vaddr as int,
+                        );
+                        let callback_plan_tail = child_callback_tail.add(rest_callback_plan);
+                        assert(child_callback_plan
+                            == child_result.callback_events@.add(child_callback_tail));
+                        vstd::seq_lib::lemma_concat_associative(
+                            child_result.callback_events@,
+                            child_callback_tail,
+                            rest_callback_plan,
+                        );
+                        assert(child_callback_plan.add(rest_callback_plan)
+                            == child_result.callback_events@.add(callback_plan_tail));
+                        vstd::seq_lib::lemma_concat_associative(
+                            seq![event],
+                            child_callback_plan,
+                            rest_callback_plan,
+                        );
+                        assert(recursive_callback_plan(
+                            level as int,
+                            page_size as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            vaddr as int,
+                            paddr as int,
+                            end_vaddr as int,
+                        ) == seq![event].add(
+                            child_result.callback_events@.add(callback_plan_tail),
+                        ));
+                        assert(old_events.add(recursive_callback_plan(
+                            level as int,
+                            page_size as int,
+                            level_bits@,
+                            max_block_level as int,
+                            allow_huge,
+                            vaddr as int,
+                            paddr as int,
+                            end_vaddr as int,
+                        )) == full_callback_plan);
+                        assert(full_callback_plan == old_events.add(
+                            seq![event].add(
+                                child_result.callback_events@.add(callback_plan_tail),
+                            ),
+                        ));
+                        lemma_seq_concat4(
+                            old_events,
+                            seq![event],
+                            child_result.callback_events@,
+                            callback_plan_tail,
+                        );
+                        assert(callback_events.add(callback_plan_tail)
+                            == full_callback_plan);
+                        lemma_callback_plan_prefix_from_append(
+                            callback_events,
+                            callback_plan_tail,
+                        );
+                        assert(is_callback_plan_prefix(
+                            callback_events,
+                            full_callback_plan,
+                        ));
+                        assert(old_events.len() == old_visit_results.len());
+                        assert(callback_events.len() == visit_results.len());
+                        assert(old_leaves == callback_events_leaves(
+                            old_events,
+                            old_visit_results,
+                        ));
+                        assert(!chunk.leaf);
+                        lemma_callback_events_leaves_append(
+                            old_events,
+                            old_visit_results,
+                            seq![event],
+                            seq![true],
+                        );
+                        assert(!event.6);
+                        lemma_callback_events_leaves_singleton(event, true);
+                        assert(callback_events_leaves(
+                            seq![event],
+                            seq![true],
+                        ) == Seq::empty());
+                        assert(callback_events_leaves(
+                            old_events.add(seq![event]),
+                            old_visit_results.add(seq![true]),
+                        ) == old_leaves);
+                        lemma_callback_events_leaves_append(
+                            old_events.add(seq![event]),
+                            old_visit_results.add(seq![true]),
+                            child_result.callback_events@,
+                            child_result.visit_results@,
+                        );
+                        assert(callback_events_leaves(
+                            callback_events,
+                            visit_results,
+                        ) == leaves);
+                        assert(callback_results_all_ok(old_visit_results));
+                        assert(callback_results_all_ok(seq![true]));
+                        lemma_callback_results_all_ok_append(
+                            old_visit_results,
+                            seq![true],
+                        );
                         match other {
                             LeafWalkOutcome::Complete => {}
                             LeafWalkOutcome::Callback => {
                                 assert((*callback_error) is Some);
+                                assert(callback_results_ends_with_failure(
+                                    child_result.visit_results@,
+                                ));
                                 lemma_callback_results_ends_with_failure_append(
-                                    old_visit_results,
+                                    old_visit_results.add(seq![true]),
                                     child_result.visit_results@,
                                 );
                                 assert(callback_results_ends_with_failure(visit_results));
                                 assert(attempted_callback is Some);
                                 assert(child.level as int == level as int - 1);
-                                // Child prefix and validity follow from the child contract.
-                                assert(recursive_leaf_trace_contract(
-                                    page_size as int,
-                                    level as int,
-                                    level_bits@,
-                                    max_block_level as int,
-                                    allow_huge,
-                                    start_vaddr as int,
-                                    start_paddr as int,
-                                    end_vaddr as int,
-                                    other,
-                                    (*callback_error) is Some,
-                                    leaves,
-                                    visit_results,
-                                    attempted_callback,
-                                ));
+                                assert(child_result.callback_events@.len() > 0);
+                                assert(callback_events.len() > 0);
+                                assert(callback_events[callback_events.len() - 1]
+                                    == child_result.callback_events@[
+                                        child_result.callback_events@.len() - 1
+                                    ]);
+                                match attempted_callback {
+                                    Some((att_level, att_chunk, att_end)) => {
+                                        assert(att_chunk.start_vaddr as int
+                                            == next_leaf_vaddr_after(
+                                                child_result.leaves@,
+                                                child.start_vaddr as int,
+                                            ));
+                                        assert(child.start_vaddr as int
+                                            <= att_chunk.start_vaddr as int);
+                                        assert(start_vaddr as int
+                                            <= att_chunk.start_vaddr as int);
+                                        if child_result.leaves@.len() > 0 {
+                                            lemma_next_leaf_vaddr_after_append(
+                                                old_leaves,
+                                                child_result.leaves@,
+                                                start_vaddr as int,
+                                            );
+                                            lemma_next_leaf_vaddr_after_nonempty_ignores_start(
+                                                child_result.leaves@,
+                                                start_vaddr as int,
+                                                child.start_vaddr as int,
+                                            );
+                                            assert(next_leaf_vaddr_after(
+                                                leaves,
+                                                start_vaddr as int,
+                                            ) == att_chunk.start_vaddr as int);
+                                        } else {
+                                            lemma_next_leaf_vaddr_after_append(
+                                                old_leaves,
+                                                child_result.leaves@,
+                                                start_vaddr as int,
+                                            );
+                                            assert(next_leaf_vaddr_after(
+                                                leaves,
+                                                start_vaddr as int,
+                                            ) == next_leaf_vaddr_after(
+                                                old_leaves,
+                                                start_vaddr as int,
+                                            ));
+                                            assert(vaddr as int
+                                                == next_leaf_vaddr_after(
+                                                    old_leaves,
+                                                    start_vaddr as int,
+                                                ));
+                                            assert(child.start_vaddr as int == vaddr as int);
+                                            assert(next_leaf_vaddr_after(
+                                                child_result.leaves@,
+                                                child.start_vaddr as int,
+                                            ) == child.start_vaddr as int);
+                                            assert(att_chunk.start_vaddr as int
+                                                == child.start_vaddr as int);
+                                            assert(next_leaf_vaddr_after(
+                                                leaves,
+                                                start_vaddr as int,
+                                            ) == att_chunk.start_vaddr as int);
+                                        }
+                                        assert(callback_event(att_level, att_chunk, att_end)
+                                            == child_result.callback_events@[
+                                                child_result.callback_events@.len() - 1
+                                            ]);
+                                        assert(callback_event(att_level, att_chunk, att_end)
+                                            == callback_events[
+                                                callback_events.len() - 1
+                                            ]);
+                                    }
+                                    None => {
+                                        assert(false);
+                                    }
+                                }
                             }
                             LeafWalkOutcome::VirtualAddressOverflow { base, advance } => {
                                 assert((*callback_error) is None);
                                 assert(base as int + advance as int > usize::MAX as int);
                                 assert(callback_results_all_ok(child_result.visit_results@));
                                 lemma_callback_results_all_ok_append(
-                                    old_visit_results,
+                                    old_visit_results.add(seq![true]),
                                     child_result.visit_results@,
                                 );
                                 assert(callback_results_all_ok(visit_results));
@@ -2590,7 +3960,7 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                                 assert(base as int + advance as int > usize::MAX as int);
                                 assert(callback_results_all_ok(child_result.visit_results@));
                                 lemma_callback_results_all_ok_append(
-                                    old_visit_results,
+                                    old_visit_results.add(seq![true]),
                                     child_result.visit_results@,
                                 );
                                 assert(callback_results_all_ok(visit_results));
@@ -2623,6 +3993,7 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                             other,
                             (*callback_error) is Some,
                             leaves,
+                            callback_events,
                             visit_results,
                             attempted_callback,
                         ));
@@ -2630,6 +4001,7 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
                     return {
                         proof_with! {
                             leaves: Ghost(leaves),
+                            callback_events: Ghost(callback_events),
                             visit_results: Ghost(visit_results),
                             attempted_callback: Ghost(attempted_callback)
                         }
@@ -2662,6 +4034,28 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
             start_paddr as int,
             end_vaddr as int,
         ));
+        assert(recursive_callback_plan(
+            level as int,
+            page_size as int,
+            level_bits@,
+            max_block_level as int,
+            allow_huge,
+            vaddr as int,
+            paddr as int,
+            end_vaddr as int,
+        ) == Seq::empty());
+        assert(callback_events == recursive_callback_plan(
+            level as int,
+            page_size as int,
+            level_bits@,
+            max_block_level as int,
+            allow_huge,
+            start_vaddr as int,
+            start_paddr as int,
+            end_vaddr as int,
+        ));
+        assert(callback_events.len() == visit_results.len());
+        assert(callback_events_leaves(callback_events, visit_results) == leaves);
         assert(callback_results_all_ok(visit_results));
         assert(attempted_callback is None);
         assert(recursive_leaf_coverage_contract(
@@ -2689,6 +4083,7 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
             LeafWalkOutcome::Complete,
             (*callback_error) is Some,
             leaves,
+            callback_events,
             visit_results,
             attempted_callback,
         ));
@@ -2696,6 +4091,7 @@ pub(crate) fn for_each_recursive_leaf<E, V: RecursiveLeafVisitor<E>>(
     {
         proof_with! {
             leaves: Ghost(leaves),
+            callback_events: Ghost(callback_events),
             visit_results: Ghost(visit_results),
             attempted_callback: Ghost(attempted_callback)
         }

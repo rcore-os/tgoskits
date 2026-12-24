@@ -669,6 +669,629 @@ pub open spec fn recursive_leaf_plan(
     }
 }
 
+pub open spec fn callback_event(
+    level: int,
+    chunk: PlannedChunk,
+    end_vaddr: int,
+) -> (int, int, int, int, int, bool, bool, int, int) {
+    (
+        level,
+        chunk.start_vaddr as int,
+        chunk.start_paddr as int,
+        chunk.level_size as int,
+        chunk.covered as int,
+        chunk.huge,
+        chunk.leaf,
+        chunk.table_end_vaddr as int,
+        end_vaddr,
+    )
+}
+
+pub open spec fn callback_event_leaf_view(
+    event: (int, int, int, int, int, bool, bool, int, int),
+) -> (int, int, int, int, int, bool) {
+    (event.0, event.1, event.2, event.3, event.4, event.5)
+}
+
+pub open spec fn recursive_callback_plan(
+    level: int,
+    page_size: int,
+    level_bits: Seq<usize>,
+    max_block_level: int,
+    allow_huge: bool,
+    start_vaddr: int,
+    start_paddr: int,
+    end_vaddr: int,
+) -> Seq<(int, int, int, int, int, bool, bool, int, int)>
+    decreases
+        level,
+        if start_vaddr < end_vaddr { end_vaddr - start_vaddr } else { 0 },
+{
+    if level < 1 || level > level_bits.len()
+        || !approved_geometry(page_size, level_bits)
+        || start_vaddr < 0
+        || start_paddr < 0
+    {
+        Seq::empty()
+    } else if start_vaddr >= end_vaddr {
+        Seq::empty()
+    } else {
+        let level_size = level_span(page_size, level);
+        let covered = chunk_covered(level_size, start_vaddr, end_vaddr);
+        let huge = chunk_huge(
+            level,
+            level_size,
+            max_block_level,
+            allow_huge,
+            start_vaddr,
+            start_paddr,
+            end_vaddr,
+        );
+        if level_size <= 0 || covered <= 0 {
+            Seq::empty()
+        } else if level == 1 || huge {
+            seq![(
+                level,
+                start_vaddr,
+                start_paddr,
+                level_size,
+                covered,
+                huge,
+                true,
+                start_vaddr,
+                end_vaddr,
+            )].add(recursive_callback_plan(
+                level,
+                page_size,
+                level_bits,
+                max_block_level,
+                allow_huge,
+                start_vaddr + level_size,
+                start_paddr + level_size,
+                end_vaddr,
+            ))
+        } else {
+            let child_end = start_vaddr + covered;
+            seq![(
+                level,
+                start_vaddr,
+                start_paddr,
+                level_size,
+                covered,
+                huge,
+                false,
+                child_end,
+                end_vaddr,
+            )].add(recursive_callback_plan(
+                level - 1,
+                page_size,
+                level_bits,
+                max_block_level,
+                allow_huge,
+                start_vaddr,
+                start_paddr,
+                child_end,
+            )).add(recursive_callback_plan(
+                level,
+                page_size,
+                level_bits,
+                max_block_level,
+                allow_huge,
+                child_end,
+                start_paddr + covered,
+                end_vaddr,
+            ))
+        }
+    }
+}
+
+pub open spec fn callback_events_of_log(
+    level: int,
+    log: Seq<PlannedChunk>,
+    end_vaddr: int,
+) -> Seq<(int, int, int, int, int, bool, bool, int, int)>
+    decreases log.len(),
+{
+    if log.len() == 0 {
+        Seq::empty()
+    } else {
+        seq![callback_event(level, log[0], end_vaddr)].add(
+            callback_events_of_log(
+                level,
+                log.subrange(1, log.len() as int),
+                end_vaddr,
+            ),
+        )
+    }
+}
+
+pub open spec fn callback_events_leaves(
+    events: Seq<(int, int, int, int, int, bool, bool, int, int)>,
+    results: Seq<bool>,
+) -> Seq<(int, int, int, int, int, bool)>
+    decreases events.len(),
+{
+    if events.len() == 0 || results.len() == 0 {
+        Seq::empty()
+    } else {
+        let rest = callback_events_leaves(
+            events.subrange(1, events.len() as int),
+            results.subrange(1, results.len() as int),
+        );
+        if events[0].6 && results[0] {
+            seq![callback_event_leaf_view(events[0])].add(rest)
+        } else {
+            rest
+        }
+    }
+}
+
+pub open spec fn next_leaf_vaddr_after(
+    leaves: Seq<(int, int, int, int, int, bool)>,
+    start_vaddr: int,
+) -> int {
+    if leaves.len() == 0 {
+        start_vaddr
+    } else {
+        let last = leaves[leaves.len() - 1];
+        last.1 + last.3
+    }
+}
+
+pub proof fn lemma_seq_concat4<A>(
+    first: Seq<A>,
+    second: Seq<A>,
+    third: Seq<A>,
+    fourth: Seq<A>,
+)
+    ensures
+        first.add(second.add(third.add(fourth)))
+            == ((first.add(second)).add(third)).add(fourth),
+{
+    vstd::seq_lib::lemma_concat_associative(second, third, fourth);
+    vstd::seq_lib::lemma_concat_associative(first, second, third.add(fourth));
+    vstd::seq_lib::lemma_concat_associative(first.add(second), third, fourth);
+    vstd::seq_lib::lemma_concat_associative(first, second.add(third), fourth);
+    vstd::seq_lib::lemma_concat_associative(first, second, third);
+    assert(first.add(second.add(third.add(fourth)))
+        == first.add((second.add(third)).add(fourth)));
+    assert(first.add(second.add(third.add(fourth)))
+        == (first.add(second.add(third))).add(fourth));
+    assert(first.add(second.add(third))
+        == (first.add(second)).add(third));
+    assert(first.add(second.add(third.add(fourth)))
+        == ((first.add(second)).add(third)).add(fourth));
+}
+
+pub proof fn lemma_next_leaf_vaddr_after_append(
+    prefix: Seq<(int, int, int, int, int, bool)>,
+    suffix: Seq<(int, int, int, int, int, bool)>,
+    start_vaddr: int,
+)
+    ensures
+        next_leaf_vaddr_after(prefix.add(suffix), start_vaddr)
+            == if suffix.len() > 0 {
+                next_leaf_vaddr_after(suffix, start_vaddr)
+            } else {
+                next_leaf_vaddr_after(prefix, start_vaddr)
+            },
+{
+    if suffix.len() == 0 {
+        assert(prefix.add(suffix) == prefix);
+    } else {
+        let combined = prefix.add(suffix);
+        assert(combined.len() == prefix.len() + suffix.len());
+        assert(combined[combined.len() - 1]
+            == suffix[suffix.len() - 1]);
+        assert(next_leaf_vaddr_after(combined, start_vaddr)
+            == next_leaf_vaddr_after(suffix, start_vaddr));
+    }
+}
+
+pub proof fn lemma_next_leaf_vaddr_after_nonempty_ignores_start(
+    leaves: Seq<(int, int, int, int, int, bool)>,
+    first_start: int,
+    second_start: int,
+)
+    requires
+        leaves.len() > 0,
+    ensures
+        next_leaf_vaddr_after(leaves, first_start)
+            == next_leaf_vaddr_after(leaves, second_start),
+{
+    let last = leaves[leaves.len() - 1];
+    assert(next_leaf_vaddr_after(leaves, first_start) == last.1 + last.3);
+    assert(next_leaf_vaddr_after(leaves, second_start) == last.1 + last.3);
+}
+
+pub proof fn lemma_recursive_leaf_plan_nonempty(
+    page_size: int,
+    level_bits: Seq<usize>,
+    max_block_level: int,
+    allow_huge: bool,
+    level: int,
+    start_vaddr: int,
+    start_paddr: int,
+    end_vaddr: int,
+)
+    requires
+        approved_geometry(page_size, level_bits),
+        1 <= level && level <= level_bits.len(),
+        page_size > 0,
+        start_vaddr >= 0,
+        start_paddr >= 0,
+        end_vaddr >= 0,
+        start_vaddr < end_vaddr,
+    ensures
+        recursive_leaf_plan(
+            level,
+            page_size,
+            level_bits,
+            max_block_level,
+            allow_huge,
+            start_vaddr,
+            start_paddr,
+            end_vaddr,
+        ).len() > 0,
+    decreases level,
+{
+    lemma_level_span_multiple(page_size, level_bits, level);
+    let level_size = level_span(page_size, level);
+    assert(level_size > 0);
+    lemma_chunk_covered_props(level_size, start_vaddr, end_vaddr);
+    let covered = chunk_covered(level_size, start_vaddr, end_vaddr);
+    let huge = chunk_huge(
+        level,
+        level_size,
+        max_block_level,
+        allow_huge,
+        start_vaddr,
+        start_paddr,
+        end_vaddr,
+    );
+    assert(level_span(page_size, level) == level_size);
+    assert(covered > 0);
+    if level == 1 || huge {
+        assert(recursive_leaf_plan(
+            level,
+            page_size,
+            level_bits,
+            max_block_level,
+            allow_huge,
+            start_vaddr,
+            start_paddr,
+            end_vaddr,
+        ) == seq![(
+            level,
+            start_vaddr,
+            start_paddr,
+            level_size,
+            covered,
+            huge,
+        )].add(recursive_leaf_plan(
+            level,
+            page_size,
+            level_bits,
+            max_block_level,
+            allow_huge,
+            start_vaddr + level_size,
+            start_paddr + level_size,
+            end_vaddr,
+        )));
+    } else {
+        assert(level > 1);
+        assert(1 <= level - 1 && level - 1 <= level_bits.len());
+        let child_end = start_vaddr + covered;
+        assert(start_vaddr < child_end);
+        assert(child_end <= end_vaddr);
+        lemma_recursive_leaf_plan_nonempty(
+            page_size,
+            level_bits,
+            max_block_level,
+            allow_huge,
+            level - 1,
+            start_vaddr,
+            start_paddr,
+            child_end,
+        );
+        let child_plan = recursive_leaf_plan(
+            level - 1,
+            page_size,
+            level_bits,
+            max_block_level,
+            allow_huge,
+            start_vaddr,
+            start_paddr,
+            child_end,
+        );
+        assert(child_plan.len() > 0);
+        assert(recursive_leaf_plan(
+            level,
+            page_size,
+            level_bits,
+            max_block_level,
+            allow_huge,
+            start_vaddr,
+            start_paddr,
+            end_vaddr,
+        ) == child_plan.add(recursive_leaf_plan(
+            level,
+            page_size,
+            level_bits,
+            max_block_level,
+            allow_huge,
+            child_end,
+            start_paddr + covered,
+            end_vaddr,
+        )));
+    }
+}
+
+#[cfg_attr(all(feature = "verus", verus_only), verifier::rlimit(200))]
+pub proof fn lemma_recursive_leaf_plan_next_aligned(
+    page_size: int,
+    level_bits: Seq<usize>,
+    max_block_level: int,
+    allow_huge: bool,
+    level: int,
+    start_vaddr: int,
+    start_paddr: int,
+    end_vaddr: int,
+)
+    requires
+        approved_geometry(page_size, level_bits),
+        1 <= level && level <= level_bits.len(),
+        page_size > 0,
+        start_vaddr >= 0,
+        start_paddr >= 0,
+        end_vaddr >= 0,
+        start_vaddr % page_size == 0,
+        start_vaddr <= end_vaddr,
+    ensures
+        next_leaf_vaddr_after(
+            recursive_leaf_plan(
+                level,
+                page_size,
+                level_bits,
+                max_block_level,
+                allow_huge,
+                start_vaddr,
+                start_paddr,
+                end_vaddr,
+            ),
+            start_vaddr,
+        ) == align_up_page(end_vaddr, page_size),
+    decreases level, if start_vaddr < end_vaddr { end_vaddr - start_vaddr } else { 0 },
+{
+    if start_vaddr == end_vaddr {
+        assert(recursive_leaf_plan(
+            level,
+            page_size,
+            level_bits,
+            max_block_level,
+            allow_huge,
+            start_vaddr,
+            start_paddr,
+            end_vaddr,
+        ) == Seq::empty());
+        lemma_align_up_page_divisible(start_vaddr, page_size);
+        assert(next_leaf_vaddr_after(Seq::empty(), start_vaddr)
+            == align_up_page(end_vaddr, page_size));
+        return;
+    }
+    assert(start_vaddr < end_vaddr);
+    lemma_level_span_multiple(page_size, level_bits, level);
+    let level_size = level_span(page_size, level);
+    assert(level_size > 0);
+    assert(level_size % page_size == 0);
+    lemma_chunk_covered_props(level_size, start_vaddr, end_vaddr);
+    let covered = chunk_covered(level_size, start_vaddr, end_vaddr);
+    let huge = chunk_huge(
+        level,
+        level_size,
+        max_block_level,
+        allow_huge,
+        start_vaddr,
+        start_paddr,
+        end_vaddr,
+    );
+    assert(covered > 0);
+    assert(level_span(page_size, level) == level_size);
+    if level == 1 || huge {
+        let leaf = (
+            level,
+            start_vaddr,
+            start_paddr,
+            level_size,
+            covered,
+            huge,
+        );
+        let next_vaddr = start_vaddr + level_size;
+        let next_paddr = start_paddr + level_size;
+        let rest = recursive_leaf_plan(
+            level,
+            page_size,
+            level_bits,
+            max_block_level,
+            allow_huge,
+            next_vaddr,
+            next_paddr,
+            end_vaddr,
+        );
+        assert(recursive_leaf_plan(
+            level,
+            page_size,
+            level_bits,
+            max_block_level,
+            allow_huge,
+            start_vaddr,
+            start_paddr,
+            end_vaddr,
+        ) == seq![leaf].add(rest));
+        if next_vaddr < end_vaddr {
+            assert(next_vaddr % page_size == 0);
+            lemma_recursive_leaf_plan_next_aligned(
+                page_size,
+                level_bits,
+                max_block_level,
+                allow_huge,
+                level,
+                next_vaddr,
+                next_paddr,
+                end_vaddr,
+            );
+            assert(rest.len() > 0);
+            lemma_next_leaf_vaddr_after_append(seq![leaf], rest, start_vaddr);
+            lemma_next_leaf_vaddr_after_nonempty_ignores_start(
+                rest,
+                start_vaddr,
+                next_vaddr,
+            );
+            assert(next_leaf_vaddr_after(seq![leaf].add(rest), start_vaddr)
+                == align_up_page(end_vaddr, page_size));
+        } else {
+            assert(rest == Seq::empty());
+            assert(seq![leaf].add(rest) == seq![leaf]);
+            if level == 1 {
+                assert(level_size == page_size);
+                assert(start_vaddr < end_vaddr);
+                assert(end_vaddr <= start_vaddr + page_size);
+                lemma_aligned_ceiling(start_vaddr, end_vaddr, page_size);
+                assert(next_leaf_vaddr_after(seq![leaf], start_vaddr)
+                    == start_vaddr + page_size);
+            } else {
+                assert(huge);
+                assert(chunk_huge(
+                    level,
+                    level_size,
+                    max_block_level,
+                    allow_huge,
+                    start_vaddr,
+                    start_paddr,
+                    end_vaddr,
+                ));
+                assert(covered == level_size);
+                assert(start_vaddr + level_size <= end_vaddr);
+                assert(next_vaddr == end_vaddr);
+                lemma_align_up_page_divisible(end_vaddr, page_size);
+                assert(next_leaf_vaddr_after(seq![leaf], start_vaddr)
+                    == end_vaddr);
+            }
+        }
+    } else {
+        assert(level > 1);
+        let child_end = start_vaddr + covered;
+        assert(start_vaddr < child_end);
+        assert(child_end <= end_vaddr);
+        assert(1 <= level - 1 && level - 1 <= level_bits.len());
+        let child_plan = recursive_leaf_plan(
+            level - 1,
+            page_size,
+            level_bits,
+            max_block_level,
+            allow_huge,
+            start_vaddr,
+            start_paddr,
+            child_end,
+        );
+        let rest = recursive_leaf_plan(
+            level,
+            page_size,
+            level_bits,
+            max_block_level,
+            allow_huge,
+            child_end,
+            start_paddr + covered,
+            end_vaddr,
+        );
+        assert(recursive_leaf_plan(
+            level,
+            page_size,
+            level_bits,
+            max_block_level,
+            allow_huge,
+            start_vaddr,
+            start_paddr,
+            end_vaddr,
+        ) == child_plan.add(rest));
+        lemma_recursive_leaf_plan_next_aligned(
+            page_size,
+            level_bits,
+            max_block_level,
+            allow_huge,
+            level - 1,
+            start_vaddr,
+            start_paddr,
+            child_end,
+        );
+        assert(next_leaf_vaddr_after(child_plan, start_vaddr)
+            == align_up_page(child_end, page_size));
+        if child_end < end_vaddr {
+            assert(covered < end_vaddr - start_vaddr);
+            assert(covered == level_size - start_vaddr % level_size);
+            assert(child_end
+                == entry_boundary(start_vaddr, level_size));
+            lemma_boundary_page_aligned(start_vaddr, level_size, page_size);
+            assert(child_end % page_size == 0);
+            assert(child_end < end_vaddr);
+            lemma_recursive_leaf_plan_next_aligned(
+                page_size,
+                level_bits,
+                max_block_level,
+                allow_huge,
+                level,
+                child_end,
+                start_paddr + covered,
+                end_vaddr,
+            );
+            lemma_recursive_leaf_plan_nonempty(
+                page_size,
+                level_bits,
+                max_block_level,
+                allow_huge,
+                level,
+                child_end,
+                start_paddr + covered,
+                end_vaddr,
+            );
+            assert(rest.len() > 0);
+            lemma_next_leaf_vaddr_after_append(child_plan, rest, start_vaddr);
+            lemma_next_leaf_vaddr_after_nonempty_ignores_start(
+                rest,
+                start_vaddr,
+                child_end,
+            );
+            assert(next_leaf_vaddr_after(child_plan.add(rest), start_vaddr)
+                == align_up_page(end_vaddr, page_size));
+        } else {
+            assert(child_end == end_vaddr);
+            assert(rest == Seq::empty());
+            assert(child_plan.add(rest) == child_plan);
+            assert(align_up_page(child_end, page_size)
+                == align_up_page(end_vaddr, page_size));
+            assert(next_leaf_vaddr_after(child_plan.add(rest), start_vaddr)
+                == align_up_page(end_vaddr, page_size));
+        }
+    }
+}
+
+pub open spec fn is_callback_plan_prefix(
+    prefix: Seq<(int, int, int, int, int, bool, bool, int, int)>,
+    whole: Seq<(int, int, int, int, int, bool, bool, int, int)>,
+) -> bool {
+    exists|tail: Seq<(int, int, int, int, int, bool, bool, int, int)>| whole == prefix.add(tail)
+}
+
+pub proof fn lemma_callback_plan_prefix_from_append(
+    prefix: Seq<(int, int, int, int, int, bool, bool, int, int)>,
+    tail: Seq<(int, int, int, int, int, bool, bool, int, int)>,
+)
+    ensures
+        is_callback_plan_prefix(prefix, prefix.add(tail)),
+{
+    assert(prefix.add(tail) == prefix.add(tail));
+}
+
 pub open spec fn recursive_leaf_coverage_contract(
     page_size: int,
     level: int,
@@ -768,37 +1391,6 @@ pub proof fn lemma_callback_results_ends_with_failure_append(
     }
 }
 
-pub open spec fn recursive_callback_attempt_valid(
-    page_size: int,
-    level: int,
-    max_block_level: int,
-    allow_huge: bool,
-    start_vaddr: int,
-    start_paddr: int,
-    end_vaddr: int,
-    attempted: Option<(int, PlannedChunk, int)>,
-) -> bool {
-    match attempted {
-        None => false,
-        Some((attempted_level, chunk, attempted_end)) => {
-            &&& 1 <= attempted_level && attempted_level <= level
-            &&& (chunk.start_vaddr as int) < attempted_end
-            &&& attempted_end <= end_vaddr
-            &&& chunk.start_paddr as int - start_paddr
-                == chunk.start_vaddr as int - start_vaddr
-            &&& planned_chunk_valid(
-                page_size,
-                attempted_level,
-                level_span(page_size, attempted_level),
-                max_block_level,
-                allow_huge,
-                attempted_end,
-                chunk,
-            )
-        }
-    }
-}
-
 pub open spec fn recursive_leaf_trace_contract(
     page_size: int,
     level: int,
@@ -811,6 +1403,7 @@ pub open spec fn recursive_leaf_trace_contract(
     outcome: LeafWalkOutcome,
     callback_error_present: bool,
     leaves: Seq<(int, int, int, int, int, bool)>,
+    events: Seq<(int, int, int, int, int, bool, bool, int, int)>,
     visit_results: Seq<bool>,
     attempted: Option<(int, PlannedChunk, int)>,
 ) -> bool {
@@ -824,34 +1417,53 @@ pub open spec fn recursive_leaf_trace_contract(
         start_paddr,
         end_vaddr,
     );
+    let callback_plan = recursive_callback_plan(
+        level,
+        page_size,
+        level_bits,
+        max_block_level,
+        allow_huge,
+        start_vaddr,
+        start_paddr,
+        end_vaddr,
+    );
     match outcome {
         LeafWalkOutcome::Complete => {
             &&& !callback_error_present
             &&& leaves == plan
+            &&& events == callback_plan
+            &&& events.len() == visit_results.len()
             &&& callback_results_all_ok(visit_results)
+            &&& leaves == callback_events_leaves(events, visit_results)
             &&& attempted is None
         }
         LeafWalkOutcome::Callback => {
             &&& callback_error_present
             &&& is_leaf_plan_prefix(leaves, plan)
+            &&& is_callback_plan_prefix(events, callback_plan)
+            &&& events.len() == visit_results.len()
             &&& callback_results_ends_with_failure(visit_results)
-            &&& recursive_callback_attempt_valid(
-                page_size,
-                level,
-                max_block_level,
-                allow_huge,
-                start_vaddr,
-                start_paddr,
-                end_vaddr,
-                attempted,
-            )
+            &&& leaves == callback_events_leaves(events, visit_results)
+            &&& match attempted {
+                None => false,
+                Some((attempted_level, chunk, attempted_end)) => {
+                    &&& start_vaddr <= chunk.start_vaddr as int
+                    &&& chunk.start_vaddr as int
+                        == next_leaf_vaddr_after(leaves, start_vaddr)
+                    &&& callback_event(attempted_level, chunk, attempted_end)
+                        == events[events.len() - 1]
+                }
+            }
         }
         LeafWalkOutcome::VirtualAddressOverflow { base, advance }
         | LeafWalkOutcome::PhysicalAddressOverflow { base, advance } => {
             &&& !callback_error_present
             &&& base as int + advance as int > usize::MAX as int
             &&& is_leaf_plan_prefix(leaves, plan)
+            &&& is_callback_plan_prefix(events, callback_plan)
+            &&& events.len() == visit_results.len()
             &&& callback_results_all_ok(visit_results)
+            &&& leaves == callback_events_leaves(events, visit_results)
             &&& attempted is None
         }
     }
@@ -1049,6 +1661,7 @@ pub proof fn lemma_align_up_page_at_least(value: int, page_size: int)
     }
 }
 
+#[cfg_attr(all(feature = "verus", verus_only), verifier::rlimit(100))]
 pub proof fn lemma_level1_leaf_plan_matches_log(
     page_size: int,
     level_bits: Seq<usize>,
@@ -1186,6 +1799,8 @@ pub proof fn lemma_level1_leaf_plan_matches_log(
             assert(trace_end_paddr(tail, start_paddr + page_size)
                 == trace_end_paddr(log, start_paddr));
         }
+        lemma_mod_adds(start_vaddr, page_size, page_size);
+        assert((start_vaddr + page_size) % page_size == 0);
         lemma_level1_leaf_plan_matches_log(
             page_size,
             level_bits,
@@ -1209,6 +1824,630 @@ pub proof fn lemma_level1_leaf_plan_matches_log(
     }
 }
 
+pub proof fn lemma_callback_events_leaves_singleton(
+    event: (int, int, int, int, int, bool, bool, int, int),
+    result: bool,
+)
+    ensures
+        callback_events_leaves(seq![event], seq![result])
+            == if event.6 && result {
+                seq![callback_event_leaf_view(event)]
+            } else {
+                Seq::empty()
+            },
+{
+    assert(seq![event].len() == 1);
+    assert(seq![result].len() == 1);
+    assert(seq![event][0] == event);
+    assert(seq![result][0] == result);
+    assert(seq![event].subrange(1, 1) == Seq::empty());
+    assert(seq![result].subrange(1, 1) == Seq::empty());
+    assert(callback_events_leaves(Seq::empty(), Seq::empty())
+        == Seq::empty());
+}
+
+pub proof fn lemma_level1_trace_log_all_leaf(
+    page_size: int,
+    level_bits: Seq<usize>,
+    max_block_level: int,
+    allow_huge: bool,
+    start_vaddr: int,
+    start_paddr: int,
+    end_vaddr: int,
+    log: Seq<PlannedChunk>,
+)
+    requires
+        approved_geometry(page_size, level_bits),
+        page_size > 0,
+        trace_ordered(
+            page_size,
+            1,
+            page_size,
+            max_block_level,
+            allow_huge,
+            start_vaddr,
+            start_paddr,
+            end_vaddr,
+            log,
+        ),
+    ensures
+        forall|i: int| 0 <= i && i < log.len() ==> log[i].leaf,
+{
+    assert forall|i: int| 0 <= i && i < log.len() implies log[i].leaf by {
+        assert(planned_chunk_valid(
+            page_size,
+            1,
+            page_size,
+            max_block_level,
+            allow_huge,
+            end_vaddr,
+            log[i],
+        ));
+        assert(log[i].leaf == (1 == 1 || log[i].huge));
+    }
+}
+
+pub proof fn lemma_callback_events_leaves_append(
+    events_a: Seq<(int, int, int, int, int, bool, bool, int, int)>,
+    results_a: Seq<bool>,
+    events_b: Seq<(int, int, int, int, int, bool, bool, int, int)>,
+    results_b: Seq<bool>,
+)
+    requires
+        events_a.len() == results_a.len(),
+        events_b.len() == results_b.len(),
+    ensures
+        callback_events_leaves(events_a.add(events_b), results_a.add(results_b))
+            == callback_events_leaves(events_a, results_a)
+                .add(callback_events_leaves(events_b, results_b)),
+    decreases events_a.len(),
+{
+    if events_a.len() == 0 {
+        assert(events_a == Seq::empty());
+        assert(results_a == Seq::empty());
+        assert(callback_events_leaves(events_a, results_a) == Seq::empty());
+    } else {
+        let event = events_a[0];
+        let result = results_a[0];
+        let tail_events = events_a.subrange(1, events_a.len() as int);
+        let tail_results = results_a.subrange(1, results_a.len() as int);
+        assert(tail_events.len() == tail_results.len());
+        lemma_callback_events_leaves_append(
+            tail_events,
+            tail_results,
+            events_b,
+            results_b,
+        );
+        assert(events_a.add(events_b)
+            == seq![event].add(tail_events.add(events_b)));
+        assert(results_a.add(results_b)
+            == seq![result].add(tail_results.add(results_b)));
+        assert(events_a.add(events_b).len() > 0);
+        assert(results_a.add(results_b).len() > 0);
+        assert(events_a.add(events_b)[0] == event);
+        assert(results_a.add(results_b)[0] == result);
+        assert(events_a.add(events_b).subrange(
+            1,
+            events_a.add(events_b).len() as int,
+        ) == tail_events.add(events_b));
+        assert(results_a.add(results_b).subrange(
+            1,
+            results_a.add(results_b).len() as int,
+        ) == tail_results.add(results_b));
+        assert(callback_events_leaves(events_a, results_a)
+            == if event.6 && result {
+                seq![callback_event_leaf_view(event)]
+                    .add(callback_events_leaves(tail_events, tail_results))
+            } else {
+                callback_events_leaves(tail_events, tail_results)
+            });
+        assert(callback_events_leaves(events_a.add(events_b), results_a.add(results_b))
+            == if event.6 && result {
+                seq![callback_event_leaf_view(event)].add(
+                    callback_events_leaves(
+                        tail_events.add(events_b),
+                        tail_results.add(results_b),
+                    ),
+                )
+            } else {
+                callback_events_leaves(
+                    tail_events.add(events_b),
+                    tail_results.add(results_b),
+                )
+            });
+        if event.6 && result {
+            vstd::seq_lib::lemma_concat_associative(
+                seq![callback_event_leaf_view(event)],
+                callback_events_leaves(tail_events, tail_results),
+                callback_events_leaves(events_b, results_b),
+            );
+        }
+    }
+}
+
+pub proof fn lemma_callback_events_of_log_len(
+    level: int,
+    log: Seq<PlannedChunk>,
+    end_vaddr: int,
+)
+    ensures
+        callback_events_of_log(level, log, end_vaddr).len() == log.len(),
+    decreases log.len(),
+{
+    if log.len() == 0 {
+    } else {
+        let tail = log.subrange(1, log.len() as int);
+        lemma_callback_events_of_log_len(level, tail, end_vaddr);
+        assert(callback_events_of_log(level, log, end_vaddr)
+            == seq![callback_event(level, log[0], end_vaddr)]
+                .add(callback_events_of_log(level, tail, end_vaddr)));
+    }
+}
+
+pub proof fn lemma_trace_end_vaddr_ge_start(
+    page_size: int,
+    level: int,
+    level_size: int,
+    max_block_level: int,
+    allow_huge: bool,
+    start_vaddr: int,
+    start_paddr: int,
+    end_vaddr: int,
+    log: Seq<PlannedChunk>,
+)
+    requires
+        page_size > 0,
+        start_vaddr >= 0,
+        start_paddr >= 0,
+        end_vaddr >= 0,
+        trace_ordered(
+            page_size,
+            level,
+            level_size,
+            max_block_level,
+            allow_huge,
+            start_vaddr,
+            start_paddr,
+            end_vaddr,
+            log,
+        ),
+    ensures
+        trace_end_vaddr(log, start_vaddr) >= start_vaddr,
+    decreases log.len(),
+{
+    if log.len() == 0 {
+        assert(trace_end_vaddr(log, start_vaddr) == start_vaddr);
+    } else {
+        let chunk = log[0];
+        assert(planned_chunk_valid(
+            page_size,
+            level,
+            level_size,
+            max_block_level,
+            allow_huge,
+            end_vaddr,
+            chunk,
+        ));
+        assert(chunk.start_vaddr as int == start_vaddr);
+        assert(chunk_advance(chunk) >= 1);
+        let tail = log.subrange(1, log.len() as int);
+        if tail.len() == 0 {
+            assert(trace_end_vaddr(log, start_vaddr)
+                == chunk_next_vaddr(chunk));
+            assert(chunk_next_vaddr(chunk) > start_vaddr);
+        } else {
+            assert(trace_ordered(
+                page_size,
+                level,
+                level_size,
+                max_block_level,
+                allow_huge,
+                chunk_next_vaddr(chunk),
+                chunk_next_paddr(chunk),
+                end_vaddr,
+                tail,
+            ));
+            lemma_trace_end_vaddr_ge_start(
+                page_size,
+                level,
+                level_size,
+                max_block_level,
+                allow_huge,
+                chunk_next_vaddr(chunk),
+                chunk_next_paddr(chunk),
+                end_vaddr,
+                tail,
+            );
+            assert(trace_end_vaddr(tail, chunk_next_vaddr(chunk))
+                == trace_end_vaddr(log, start_vaddr));
+            assert(chunk_next_vaddr(chunk) > start_vaddr);
+        }
+    }
+}
+
+pub proof fn lemma_trace_end_paddr_offset(
+    page_size: int,
+    level: int,
+    level_size: int,
+    max_block_level: int,
+    allow_huge: bool,
+    start_vaddr: int,
+    start_paddr: int,
+    end_vaddr: int,
+    log: Seq<PlannedChunk>,
+)
+    requires
+        trace_ordered(
+            page_size,
+            level,
+            level_size,
+            max_block_level,
+            allow_huge,
+            start_vaddr,
+            start_paddr,
+            end_vaddr,
+            log,
+        ),
+    ensures
+        trace_end_paddr(log, start_paddr) - start_paddr
+            == trace_end_vaddr(log, start_vaddr) - start_vaddr,
+{
+    if log.len() == 0 {
+        assert(trace_end_paddr(log, start_paddr) == start_paddr);
+        assert(trace_end_vaddr(log, start_vaddr) == start_vaddr);
+    } else {
+        let last = log[log.len() - 1];
+        assert(trace_end_vaddr(log, start_vaddr) == chunk_next_vaddr(last));
+        assert(trace_end_paddr(log, start_paddr) == chunk_next_paddr(last));
+    }
+}
+
+pub proof fn lemma_callback_events_of_log_leaves(
+    log: Seq<PlannedChunk>,
+    end_vaddr: int,
+    results: Seq<bool>,
+)
+    requires
+        results.len() == log.len(),
+        callback_results_all_ok(results),
+        forall|i: int| 0 <= i && i < log.len() ==> log[i].leaf,
+    ensures
+        callback_events_leaves(callback_events_of_log(1, log, end_vaddr), results)
+            == leaf_views(1, log),
+    decreases log.len(),
+{
+    if log.len() == 0 {
+        assert(callback_events_of_log(1, log, end_vaddr) == Seq::empty());
+        assert(leaf_views(1, log) == Seq::empty());
+    } else {
+        let tail = log.subrange(1, log.len() as int);
+        let tail_results = results.subrange(1, results.len() as int);
+        assert(tail_results.len() == tail.len());
+        assert(callback_results_all_ok(tail_results));
+        assert(results[0]);
+        assert(log[0].leaf);
+        assert(callback_event(1, log[0], end_vaddr).6);
+        assert forall|i: int| 0 <= i && i < tail.len() implies tail[i].leaf by {
+            assert(tail[i] == log[i + 1]);
+        }
+        lemma_callback_events_of_log_leaves(tail, end_vaddr, tail_results);
+        assert(callback_events_of_log(1, log, end_vaddr)
+            == seq![callback_event(1, log[0], end_vaddr)]
+                .add(callback_events_of_log(1, tail, end_vaddr)));
+        assert(results == seq![results[0]].add(tail_results));
+        assert(callback_events_of_log(1, log, end_vaddr).len() > 0);
+        assert(results.len() > 0);
+        assert(callback_events_of_log(1, log, end_vaddr)[0]
+            == callback_event(1, log[0], end_vaddr));
+        assert(results[0] == results[0]);
+        assert(callback_events_of_log(1, log, end_vaddr).subrange(
+            1,
+            callback_events_of_log(1, log, end_vaddr).len() as int,
+        ) == callback_events_of_log(1, tail, end_vaddr));
+        assert(results.subrange(1, results.len() as int) == tail_results);
+        assert(callback_event_leaf_view(callback_event(1, log[0], end_vaddr))
+            == leaf_view(1, log[0]));
+        assert(callback_events_leaves(
+            callback_events_of_log(1, log, end_vaddr),
+            results,
+        ) == seq![leaf_view(1, log[0])].add(leaf_views(1, tail)));
+        assert(leaf_views(1, log)
+            == seq![leaf_view(1, log[0])].add(leaf_views(1, tail)));
+    }
+}
+
+pub proof fn lemma_level1_leaf_views_next_vaddr(
+    page_size: int,
+    level_bits: Seq<usize>,
+    max_block_level: int,
+    allow_huge: bool,
+    start_vaddr: int,
+    start_paddr: int,
+    end_vaddr: int,
+    log: Seq<PlannedChunk>,
+)
+    requires
+        approved_geometry(page_size, level_bits),
+        page_size > 0,
+        start_vaddr >= 0,
+        start_paddr >= 0,
+        end_vaddr >= 0,
+        start_vaddr % page_size == 0,
+        trace_ordered(
+            page_size,
+            1,
+            page_size,
+            max_block_level,
+            allow_huge,
+            start_vaddr,
+            start_paddr,
+            end_vaddr,
+            log,
+        ),
+    ensures
+        next_leaf_vaddr_after(leaf_views(1, log), start_vaddr)
+            == trace_end_vaddr(log, start_vaddr),
+    decreases log.len(),
+{
+    if log.len() == 0 {
+        assert(leaf_views(1, log) == Seq::empty());
+        assert(trace_end_vaddr(log, start_vaddr) == start_vaddr);
+    } else {
+        let chunk = log[0];
+        assert(planned_chunk_valid(
+            page_size,
+            1,
+            page_size,
+            max_block_level,
+            allow_huge,
+            end_vaddr,
+            chunk,
+        ));
+        assert(chunk.start_vaddr as int == start_vaddr);
+        assert(chunk.start_paddr as int == start_paddr);
+        assert(chunk.level_size as int == page_size);
+        assert(chunk.leaf);
+        assert(chunk_advance(chunk) == page_size);
+        let tail = log.subrange(1, log.len() as int);
+        assert(leaf_views(1, log)
+            == seq![leaf_view(1, chunk)].add(leaf_views(1, tail)));
+        assert(trace_ordered(
+            page_size,
+            1,
+            page_size,
+            max_block_level,
+            allow_huge,
+            start_vaddr + page_size,
+            start_paddr + page_size,
+            end_vaddr,
+            tail,
+        ));
+        if tail.len() == 0 {
+            assert(leaf_views(1, log) == seq![leaf_view(1, chunk)]);
+            assert(trace_end_vaddr(log, start_vaddr)
+                == chunk_next_vaddr(chunk));
+            assert(chunk_next_vaddr(chunk) == start_vaddr + page_size);
+            assert(next_leaf_vaddr_after(leaf_views(1, log), start_vaddr)
+                == start_vaddr + page_size);
+        } else {
+            lemma_mod_adds(start_vaddr, page_size, page_size);
+            assert((start_vaddr + page_size) % page_size == 0);
+            lemma_level1_leaf_views_next_vaddr(
+                page_size,
+                level_bits,
+                max_block_level,
+                allow_huge,
+                start_vaddr + page_size,
+                start_paddr + page_size,
+                end_vaddr,
+                tail,
+            );
+            assert(trace_end_vaddr(tail, start_vaddr + page_size)
+                == trace_end_vaddr(log, start_vaddr));
+            assert(leaf_views(1, tail).len() > 0);
+            assert(next_leaf_vaddr_after(leaf_views(1, log), start_vaddr)
+                == next_leaf_vaddr_after(leaf_views(1, tail), start_vaddr + page_size));
+        }
+    }
+}
+
+#[cfg_attr(all(feature = "verus", verus_only), verifier::rlimit(100))]
+pub proof fn lemma_level1_callback_events_prefix_after_trace(
+    page_size: int,
+    level_bits: Seq<usize>,
+    max_block_level: int,
+    allow_huge: bool,
+    start_vaddr: int,
+    start_paddr: int,
+    end_vaddr: int,
+    log: Seq<PlannedChunk>,
+)
+    requires
+        approved_geometry(page_size, level_bits),
+        page_size > 0,
+        start_vaddr >= 0,
+        start_paddr >= 0,
+        end_vaddr >= 0,
+        start_vaddr % page_size == 0,
+        trace_ordered(
+            page_size,
+            1,
+            page_size,
+            max_block_level,
+            allow_huge,
+            start_vaddr,
+            start_paddr,
+            end_vaddr,
+            log,
+        ),
+    ensures
+        callback_events_of_log(1, log, end_vaddr).add(recursive_callback_plan(
+            1,
+            page_size,
+            level_bits,
+            max_block_level,
+            allow_huge,
+            trace_end_vaddr(log, start_vaddr),
+            start_paddr + (trace_end_vaddr(log, start_vaddr) - start_vaddr),
+            end_vaddr,
+        )) == recursive_callback_plan(
+            1,
+            page_size,
+            level_bits,
+            max_block_level,
+            allow_huge,
+            start_vaddr,
+            start_paddr,
+            end_vaddr,
+        ),
+    decreases log.len(),
+{
+    if log.len() == 0 {
+        assert(trace_end_vaddr(log, start_vaddr) == start_vaddr);
+        assert(start_paddr + (start_vaddr - start_vaddr) == start_paddr);
+        assert(callback_events_of_log(1, log, end_vaddr) == Seq::empty());
+        assert(Seq::empty().add(recursive_callback_plan(
+            1,
+            page_size,
+            level_bits,
+            max_block_level,
+            allow_huge,
+            start_vaddr,
+            start_paddr,
+            end_vaddr,
+        )) == recursive_callback_plan(
+            1,
+            page_size,
+            level_bits,
+            max_block_level,
+            allow_huge,
+            start_vaddr,
+            start_paddr,
+            end_vaddr,
+        ));
+    } else {
+        let chunk = log[0];
+        assert(planned_chunk_valid(
+            page_size,
+            1,
+            page_size,
+            max_block_level,
+            allow_huge,
+            end_vaddr,
+            chunk,
+        ));
+        assert(chunk.start_vaddr as int == start_vaddr);
+        assert(chunk.start_paddr as int == start_paddr);
+        assert(chunk.level_size as int == page_size);
+        assert(chunk.covered as int == chunk_covered(
+            page_size,
+            start_vaddr,
+            end_vaddr,
+        ));
+        assert(!chunk.huge);
+        assert(chunk.leaf);
+        assert(chunk.table_end_vaddr as int == start_vaddr);
+        assert(chunk_advance(chunk) == page_size);
+        assert(callback_event(1, chunk, end_vaddr) == (
+            1,
+            start_vaddr,
+            start_paddr,
+            page_size,
+            chunk_covered(page_size, start_vaddr, end_vaddr),
+            false,
+            true,
+            start_vaddr,
+            end_vaddr,
+        ));
+        assert(recursive_callback_plan(
+            1,
+            page_size,
+            level_bits,
+            max_block_level,
+            allow_huge,
+            start_vaddr,
+            start_paddr,
+            end_vaddr,
+        ) == seq![(
+            1,
+            start_vaddr,
+            start_paddr,
+            page_size,
+            chunk_covered(page_size, start_vaddr, end_vaddr),
+            false,
+            true,
+            start_vaddr,
+            end_vaddr,
+        )].add(recursive_callback_plan(
+            1,
+            page_size,
+            level_bits,
+            max_block_level,
+            allow_huge,
+            start_vaddr + page_size,
+            start_paddr + page_size,
+            end_vaddr,
+        )));
+        let tail = log.subrange(1, log.len() as int);
+        assert(trace_ordered(
+            page_size,
+            1,
+            page_size,
+            max_block_level,
+            allow_huge,
+            start_vaddr + page_size,
+            start_paddr + page_size,
+            end_vaddr,
+            tail,
+        ));
+        assert((start_vaddr + page_size) % page_size == 0);
+        if log.len() == 1 {
+            assert(tail.len() == 0);
+            assert(trace_end_vaddr(tail, start_vaddr + page_size)
+                == start_vaddr + page_size);
+            assert(trace_end_vaddr(log, start_vaddr) == start_vaddr + page_size);
+            assert(trace_end_paddr(tail, start_paddr + page_size)
+                == start_paddr + page_size);
+        } else {
+            assert(trace_end_vaddr(tail, start_vaddr + page_size)
+                == trace_end_vaddr(log, start_vaddr));
+            assert(trace_end_paddr(tail, start_paddr + page_size)
+                == trace_end_paddr(log, start_paddr));
+        }
+        lemma_level1_callback_events_prefix_after_trace(
+            page_size,
+            level_bits,
+            max_block_level,
+            allow_huge,
+            start_vaddr + page_size,
+            start_paddr + page_size,
+            end_vaddr,
+            tail,
+        );
+        assert(callback_events_of_log(1, log, end_vaddr)
+            == seq![callback_event(1, chunk, end_vaddr)]
+                .add(callback_events_of_log(1, tail, end_vaddr)));
+        assert(start_paddr + page_size + (trace_end_vaddr(tail, start_vaddr + page_size)
+            - (start_vaddr + page_size)) == start_paddr
+            + (trace_end_vaddr(log, start_vaddr) - start_vaddr));
+        vstd::seq_lib::lemma_concat_associative(
+            seq![callback_event(1, chunk, end_vaddr)],
+            callback_events_of_log(1, tail, end_vaddr),
+            recursive_callback_plan(
+                1,
+                page_size,
+                level_bits,
+                max_block_level,
+                allow_huge,
+                trace_end_vaddr(log, start_vaddr),
+                start_paddr + (trace_end_vaddr(log, start_vaddr) - start_vaddr),
+                end_vaddr,
+            ),
+        );
+    }
+}
+
+#[cfg_attr(all(feature = "verus", verus_only), verifier::rlimit(100))]
 pub proof fn lemma_level1_leaf_plan_prefix_after_trace(
     page_size: int,
     level_bits: Seq<usize>,
@@ -2771,19 +4010,194 @@ pub proof fn witness_recursive_leaf_callback_failure_stops() {
         4194305,
         attempted,
     ));
-    let visit_results: Seq<bool> = seq![true, true, false];
-    assert(callback_results_ends_with_failure(visit_results));
-    let attempted_callback = Some((2int, attempted, 4194305int));
-    assert(recursive_callback_attempt_valid(
-        4096,
+    let table_chunk = PlannedChunk {
+        start_vaddr: 2093056usize,
+        start_paddr: 2093056usize,
+        level_size: 2097152usize,
+        covered: 4096usize,
+        huge: false,
+        leaf: false,
+        table_end_vaddr: 2097152usize,
+    };
+    let leaf_chunk = PlannedChunk {
+        start_vaddr: 2093056usize,
+        start_paddr: 2093056usize,
+        level_size: 4096usize,
+        covered: 4096usize,
+        huge: false,
+        leaf: true,
+        table_end_vaddr: 2093056usize,
+    };
+    assert(callback_event(2, table_chunk, 4194305)
+        == (2int, 2093056int, 2093056int, 2097152int, 4096int, false, false, 2097152int, 4194305int));
+    assert(callback_event(1, leaf_chunk, 2097152)
+        == (1int, 2093056int, 2093056int, 4096int, 4096int, false, true, 2093056int, 2097152int));
+    let table_event = callback_event(2, table_chunk, 4194305);
+    let child_event = callback_event(1, leaf_chunk, 2097152);
+    let huge_event = callback_event(2, attempted, 4194305);
+    let events: Seq<(int, int, int, int, int, bool, bool, int, int)> =
+        seq![table_event].add(seq![child_event]).add(seq![huge_event]);
+    let tail = recursive_callback_plan(
         2,
+        4096,
+        bits,
+        2,
+        true,
+        4194304,
+        4194304,
+        4194305,
+    );
+    let child_callback_plan = recursive_callback_plan(
+        1,
+        4096,
+        bits,
+        2,
+        true,
+        2093056,
+        2093056,
+        2097152,
+    );
+    assert(level_span(4096, 1) == 4096);
+    assert(chunk_covered(4096, 2093056, 2097152) == 4096);
+    assert(!chunk_huge(1, 4096, 2, true, 2093056, 2093056, 2097152));
+    assert(recursive_callback_plan(
+        1,
+        4096,
+        bits,
+        2,
+        true,
+        2097152,
+        2097152,
+        2097152,
+    ) == Seq::empty());
+    assert(child_callback_plan == seq![(
+        1int,
+        2093056int,
+        2093056int,
+        4096int,
+        4096int,
+        false,
+        true,
+        2093056int,
+        2097152int,
+    )]);
+    assert(child_callback_plan == seq![child_event]);
+    let rest_callback_plan = recursive_callback_plan(
+        2,
+        4096,
+        bits,
+        2,
+        true,
+        2097152,
+        2097152,
+        4194305,
+    );
+    assert(rest_callback_plan == seq![huge_event].add(tail));
+    assert(recursive_callback_plan(
+        2,
+        4096,
+        bits,
         2,
         true,
         2093056,
         2093056,
         4194305,
-        attempted_callback,
+    ) == (seq![table_event].add(child_callback_plan)).add(rest_callback_plan));
+    vstd::seq_lib::lemma_concat_associative(
+        seq![table_event],
+        child_callback_plan,
+        rest_callback_plan,
+    );
+    assert(recursive_callback_plan(
+        2,
+        4096,
+        bits,
+        2,
+        true,
+        2093056,
+        2093056,
+        4194305,
+    ) == seq![table_event].add(seq![child_event].add(seq![huge_event].add(tail))));
+    lemma_seq_concat4(
+        seq![table_event],
+        seq![child_event],
+        seq![huge_event],
+        tail,
+    );
+    assert(events == (seq![table_event].add(seq![child_event])).add(seq![huge_event]));
+    assert(recursive_callback_plan(
+        2,
+        4096,
+        bits,
+        2,
+        true,
+        2093056,
+        2093056,
+        4194305,
+    ) == events.add(tail));
+    assert(is_callback_plan_prefix(events, recursive_callback_plan(
+        2,
+        4096,
+        bits,
+        2,
+        true,
+        2093056,
+        2093056,
+        4194305,
+    )));
+    let visit_results: Seq<bool> =
+        seq![true].add(seq![true]).add(seq![false]);
+    assert(callback_results_ends_with_failure(visit_results));
+    assert(events.len() == visit_results.len());
+    assert(leaf_view(1, leaf_chunk) == first);
+    lemma_callback_events_leaves_singleton(table_event, true);
+    assert(!table_event.6);
+    assert(callback_events_leaves(seq![table_event], seq![true])
+        == Seq::empty());
+    lemma_callback_events_leaves_singleton(child_event, true);
+    assert(child_event.6);
+    assert(callback_events_leaves(seq![child_event], seq![true])
+        == seq![first]);
+    lemma_callback_events_leaves_singleton(huge_event, false);
+    assert(callback_events_leaves(seq![huge_event], seq![false])
+        == Seq::empty());
+    vstd::seq_lib::lemma_concat_associative(
+        seq![table_event],
+        seq![child_event],
+        seq![huge_event],
+    );
+    vstd::seq_lib::lemma_concat_associative(
+        seq![true],
+        seq![true],
+        seq![false],
+    );
+    lemma_callback_events_leaves_append(
+        seq![table_event],
+        seq![true],
+        seq![child_event].add(seq![huge_event]),
+        seq![true].add(seq![false]),
+    );
+    lemma_callback_events_leaves_append(
+        seq![child_event],
+        seq![true],
+        seq![huge_event],
+        seq![false],
+    );
+    assert(events == seq![table_event].add(
+        seq![child_event].add(seq![huge_event]),
     ));
+    assert(visit_results == seq![true].add(
+        seq![true].add(seq![false]),
+    ));
+    assert(callback_events_leaves(
+        seq![child_event].add(seq![huge_event]),
+        seq![true].add(seq![false]),
+    ) == prefix);
+    assert(callback_events_leaves(events, visit_results) == prefix);
+    assert(next_leaf_vaddr_after(prefix, 2093056) == 2097152);
+    assert(2093056 <= 2097152);
+    assert(callback_event(2, attempted, 4194305) == events[events.len() - 1]);
+    let attempted_callback = Some((2int, attempted, 4194305int));
     assert(recursive_leaf_trace_contract(
         4096,
         2,
@@ -2796,8 +4210,50 @@ pub proof fn witness_recursive_leaf_callback_failure_stops() {
         LeafWalkOutcome::Callback,
         true,
         prefix,
+        events,
         visit_results,
         attempted_callback,
+    ));
+    let wrong_slice = PlannedChunk {
+        start_vaddr: 4194304usize,
+        start_paddr: 4194304usize,
+        level_size: 2097152usize,
+        covered: 1usize,
+        huge: false,
+        leaf: false,
+        table_end_vaddr: 4194305usize,
+    };
+    assert(!recursive_leaf_trace_contract(
+        4096,
+        2,
+        bits,
+        2,
+        true,
+        2093056,
+        2093056,
+        4194305,
+        LeafWalkOutcome::Callback,
+        true,
+        prefix,
+        events,
+        visit_results,
+        Some((2int, wrong_slice, 4194305int)),
+    ));
+    assert(!recursive_leaf_trace_contract(
+        4096,
+        2,
+        bits,
+        2,
+        true,
+        2093056,
+        2093056,
+        4194305,
+        LeafWalkOutcome::Callback,
+        true,
+        prefix,
+        events,
+        visit_results,
+        Some((2int, attempted, 4194304int)),
     ));
 }
 
