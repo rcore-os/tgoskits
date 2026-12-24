@@ -35,12 +35,26 @@
 
 #define TGOS_IVSHMEM_FRAME_FLAG_PREPARED 0x01U
 #define TGOS_IVSHMEM_FRAME_FLAG_ROUNDTRIP 0x02U
+#define TGOS_IVSHMEM_FRAME_FLAG_LATENCY 0x04U
 #define TGOS_IVSHMEM_PREPARED_MARKER_MAGIC 0x4c454731U
 #define TGOS_IVSHMEM_PREPARED_MARKER_BYTES 16U
 #define TGOS_IVSHMEM_PREPARED_MAX_BYTES (10U * 1024U * 1024U)
 
 #ifndef IVSHMEM_BENCH_ITERATIONS
 #define IVSHMEM_BENCH_ITERATIONS 100U
+#endif
+
+/*
+ * Latency mode sends one 48 byte probe record and waits for the peer to echo
+ * the same record back, so both images must use the same iteration and warmup
+ * counts. The defaults are the values the board benchmark publishes.
+ */
+#ifndef TGOS_IVSHMEM_LATENCY_ITERATIONS
+#define TGOS_IVSHMEM_LATENCY_ITERATIONS 1000U
+#endif
+
+#ifndef TGOS_IVSHMEM_LATENCY_WARMUP
+#define TGOS_IVSHMEM_LATENCY_WARMUP 200U
 #endif
 
 #define TGOS_IVSHMEM_DEMO_CASE_COUNT 4U
@@ -80,6 +94,8 @@ _Static_assert(sizeof(struct tgos_ivshmem_frame) == TGOS_IVSHMEM_FRAME_BYTES,
                "application frame must fit one Message V1 fragment");
 _Static_assert(IVSHMEM_BENCH_ITERATIONS > 0U,
                "benchmark iteration count must be positive");
+_Static_assert(TGOS_IVSHMEM_LATENCY_ITERATIONS > 0U,
+               "latency iteration count must be positive");
 
 static inline size_t tgos_ivshmem_bench_size_at(uint32_t case_index) {
   switch (case_index) {
@@ -352,6 +368,81 @@ static inline void tgos_ivshmem_roundtrip_done(struct tgos_ivshmem_frame *frame,
   frame->flags = TGOS_IVSHMEM_FRAME_FLAG_ROUNDTRIP;
 }
 #endif
+
+/*
+ * Latency frames stay available in every build: the probe path never carries a
+ * payload and must not depend on the prepared-payload switch. A probe keeps the
+ * sequence number in both `iteration` and `value`, and its checksum repeats the
+ * sequence so a stale echo cannot satisfy a later probe.
+ */
+/*
+ * Latency frames have their own validator and ACK matcher. The throughput
+ * validators above stay byte-for-byte as they were so no existing caller
+ * changes behaviour: they still reject the latency flag, and only these
+ * functions accept a frame whose flags equal TGOS_IVSHMEM_FRAME_FLAG_LATENCY.
+ */
+static inline int
+tgos_ivshmem_latency_frame_is_valid(const struct tgos_ivshmem_frame *frame) {
+  return frame->magic == TGOS_IVSHMEM_FRAME_MAGIC &&
+         frame->version == TGOS_IVSHMEM_FRAME_VERSION &&
+         frame->flags == TGOS_IVSHMEM_FRAME_FLAG_LATENCY &&
+         frame->chunk_size == TGOS_IVSHMEM_CHUNK_SIZE;
+}
+
+static inline int
+tgos_ivshmem_latency_ack_matches(const struct tgos_ivshmem_frame *request,
+                                 const struct tgos_ivshmem_frame *ack) {
+  return tgos_ivshmem_latency_frame_is_valid(ack) &&
+         ack->type == TGOS_IVSHMEM_FRAME_ACK && ack->flags == request->flags &&
+         ack->value == request->type && ack->case_index == request->case_index &&
+         ack->iteration == request->iteration &&
+         ack->payload_len == request->payload_len &&
+         ack->checksum == request->checksum &&
+         ack->total_bytes == request->total_bytes;
+}
+
+static inline uint64_t tgos_ivshmem_latency_checksum(uint32_t seq) {
+  uint64_t mixed = (uint64_t)seq * 0xbf58476d1ce4e5b9ULL;
+
+  return (mixed ^ (mixed >> 29U)) ^ 0x94d049bb133111ebULL;
+}
+
+static inline void tgos_ivshmem_latency_probe(struct tgos_ivshmem_frame *frame,
+                                              uint32_t seq) {
+  tgos_ivshmem_frame_init(frame, TGOS_IVSHMEM_FRAME_DATA, 0U, seq, 0U,
+                          tgos_ivshmem_latency_checksum(seq), 0U, (uint64_t)seq);
+  frame->flags = TGOS_IVSHMEM_FRAME_FLAG_LATENCY;
+}
+
+static inline void tgos_ivshmem_latency_hello(struct tgos_ivshmem_frame *frame) {
+  tgos_ivshmem_frame_init(frame, TGOS_IVSHMEM_FRAME_PREPARED_HELLO, 0U, 0U, 0U,
+                          0U, 0U, 0U);
+  frame->flags = TGOS_IVSHMEM_FRAME_FLAG_LATENCY;
+}
+
+static inline void tgos_ivshmem_latency_done(struct tgos_ivshmem_frame *frame,
+                                             uint32_t iterations,
+                                             uint64_t roundtrips) {
+  tgos_ivshmem_frame_init(frame, TGOS_IVSHMEM_FRAME_DONE, 0U, iterations, 0U, 0U,
+                          roundtrips, (uint64_t)iterations);
+  frame->flags = TGOS_IVSHMEM_FRAME_FLAG_LATENCY;
+}
+
+/*
+ * A verified echo carries every probe field back unchanged. Comparing fields
+ * instead of raw bytes keeps the check explicit about what the peer returned.
+ */
+static inline int
+tgos_ivshmem_latency_echo_matches(const struct tgos_ivshmem_frame *probe,
+                                  const struct tgos_ivshmem_frame *echo) {
+  return tgos_ivshmem_latency_frame_is_valid(echo) &&
+         echo->type == TGOS_IVSHMEM_FRAME_DATA && echo->flags == probe->flags &&
+         echo->case_index == probe->case_index &&
+         echo->iteration == probe->iteration &&
+         echo->payload_len == probe->payload_len &&
+         echo->checksum == probe->checksum &&
+         echo->total_bytes == probe->total_bytes && echo->value == probe->value;
+}
 
 static inline uint64_t tgos_ivshmem_bandwidth_centi_mib(uint64_t elapsed_us,
                                                     uint64_t bytes) {

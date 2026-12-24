@@ -9,22 +9,25 @@ default_runner = "qcs"
 # ---------------------------------------------------------------------------
 
 [[check]]
-id = "test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem-benchmark"
+id = "test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem"
 group = "AxVisor"
 impact_targets = ["axvisor:aarch64"]
-name = "Board OrangePi 5 Plus · IVSHMEM Linux-Zephyr roundtrip"
+name = "Board OrangePi 5 Plus · IVSHMEM Linux-Zephyr roundtrip and latency"
 runner = "board"
 resource_group = "orangepi-5-plus"
-timeout_minutes = 90
+timeout_minutes = 135
 command = '''
-# The board archive provides the guest artifacts. Linux boots from the SD-card root filesystem.
-echo "==> axvisor OrangePi 5 Plus IVSHMEM Linux-Zephyr roundtrip"
-cargo xtask axvisor test board --board orangepi-5-plus-ivshmem-benchmark
+echo "==> axvisor OrangePi 5 Plus IVSHMEM Linux-Zephyr roundtrip and latency"
+cargo xtask axvisor test board --board orangepi-5-plus-ivshmem-benchmark,orangepi-5-plus-ivshmem-latency
 '''
 
 [[check.suite]]
 kind = "axvisor-board"
 board = "orangepi-5-plus-ivshmem-benchmark"
+
+[[check.suite]]
+kind = "axvisor-board"
+board = "orangepi-5-plus-ivshmem-latency"
 
 [[check]]
 id = "test-axvisor-self-hosted-board-orangepi-5-plus-vcpu-perf"

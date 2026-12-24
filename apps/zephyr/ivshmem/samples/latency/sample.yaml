@@ -1,0 +1,6 @@
+sample:
+  name: TGOS IVSHMEM latency echo
+tests:
+  sample.tgos_ivshmem.latency:
+    tags: ivshmem
+    platform_allow: orangepi_5_plus_rk3588
