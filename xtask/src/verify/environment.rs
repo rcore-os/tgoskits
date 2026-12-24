@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     env,
     ffi::OsStr,
-    fs,
+    fmt, fs,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -20,6 +20,82 @@ pub struct SourceSnapshot {
     pub revision: String,
     pub dirty: bool,
     pub changes: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug)]
+pub struct ToolDiscoveryError {
+    pub category: &'static str,
+    pub message: String,
+}
+
+impl fmt::Display for ToolDiscoveryError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ToolDiscoveryError {}
+
+fn tool_missing(message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(ToolDiscoveryError {
+        category: "tool-missing",
+        message: message.into(),
+    })
+}
+
+fn tool_invalid(message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(ToolDiscoveryError {
+        category: "invalid",
+        message: message.into(),
+    })
+}
+
+pub fn tool_error_category(error: &anyhow::Error) -> &'static str {
+    error
+        .downcast_ref::<ToolDiscoveryError>()
+        .map(|error| error.category)
+        .unwrap_or("invalid")
+}
+
+fn validate_verus_version(text: &str) -> anyhow::Result<()> {
+    let mut version = None;
+    let mut commit = None;
+    for line in text.lines().map(str::trim) {
+        if let Some(value) = line.strip_prefix("Version:") {
+            version = Some(value.trim());
+        } else if let Some(value) = line.strip_prefix("Commit:") {
+            commit = Some(value.trim());
+        }
+    }
+    if version != Some(VERUS_VERSION) {
+        bail!("expected Verus {VERUS_VERSION}, got: {}", text.trim());
+    }
+    if let Some(commit) = commit
+        && commit != VERUS_COMMIT
+    {
+        bail!("expected Verus commit {VERUS_COMMIT}, got: {}", text.trim());
+    }
+    Ok(())
+}
+
+fn validate_z3_version(text: &str) -> anyhow::Result<()> {
+    let line = text.trim();
+    let expected = format!("Z3 version {Z3_VERSION}");
+    if line != expected && line != format!("{expected} - 64 bit") {
+        bail!("expected {expected}, got: {line}");
+    }
+    Ok(())
+}
+
+fn validate_rustc_version(text: &str) -> anyhow::Result<()> {
+    let line = text.trim();
+    let observed = line
+        .strip_prefix("rustc ")
+        .and_then(|rest| rest.split_whitespace().next());
+    if observed != Some(VERUS_TOOLCHAIN) {
+        bail!("expected rustc {VERUS_TOOLCHAIN}, got: {line}");
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -254,36 +330,42 @@ fn command_output(
 }
 
 pub fn discover_tools(root: &Path) -> anyhow::Result<ToolEnvironment> {
-    let cargo_verus = find_in_path("cargo-verus").context("cargo-verus was not found in PATH")?;
+    let cargo_verus = find_in_path("cargo-verus")
+        .ok_or_else(|| tool_missing("cargo-verus was not found in PATH"))?;
     let verus = {
         let sibling = cargo_verus
             .parent()
             .map(|directory| directory.join("verus"));
         match sibling {
-            Some(candidate) if candidate.is_file() => candidate
-                .canonicalize()
-                .context("cannot canonicalize verus binary")?,
+            Some(candidate) if candidate.is_file() => {
+                candidate.canonicalize().map_err(|error| {
+                    tool_invalid(format!("cannot canonicalize verus binary: {error:#}"))
+                })?
+            }
             _ => find_in_path("verus")
-                .context("verus was not found beside cargo-verus or in PATH")?,
+                .ok_or_else(|| tool_missing("verus was not found beside cargo-verus or in PATH"))?,
         }
     };
     let z3 = match env::var_os("VERUS_Z3_PATH") {
         Some(value) => {
             if value.is_empty() {
-                bail!("VERUS_Z3_PATH is empty");
+                return Err(tool_invalid("VERUS_Z3_PATH is empty"));
             }
             let path = PathBuf::from(value);
             if path.components().count() == 1 && !path.is_absolute() {
                 find_in_path(&path.to_string_lossy())
-                    .context("VERUS_Z3_PATH was not found in PATH")?
+                    .ok_or_else(|| tool_missing("VERUS_Z3_PATH was not found in PATH"))?
             } else {
                 let resolved = if path.is_absolute() {
                     path
                 } else {
                     root.join(path)
                 };
-                resolved.canonicalize().with_context(|| {
-                    format!("cannot canonicalize VERUS_Z3_PATH {}", resolved.display())
+                resolved.canonicalize().map_err(|error| {
+                    tool_invalid(format!(
+                        "cannot canonicalize VERUS_Z3_PATH {}: {error:#}",
+                        resolved.display()
+                    ))
                 })?
             }
         }
@@ -291,47 +373,28 @@ pub fn discover_tools(root: &Path) -> anyhow::Result<ToolEnvironment> {
             let path = verus
                 .parent()
                 .map(|directory| directory.join("z3"))
-                .context("verus binary has no parent directory")?;
-            path.canonicalize().with_context(|| {
-                format!(
-                    "z3 was not found next to verus at {}; set VERUS_Z3_PATH",
+                .ok_or_else(|| tool_invalid("verus binary has no parent directory"))?;
+            path.canonicalize().map_err(|error| {
+                tool_missing(format!(
+                    "z3 was not found next to verus at {}; set VERUS_Z3_PATH: {error:#}",
                     path.display()
-                )
+                ))
             })?
         }
     };
-    let verus_version = command_output(&verus, &["--version"], &[])?;
-    if !verus_version.contains(&format!("Version: {VERUS_VERSION}")) {
-        bail!(
-            "expected Verus {VERUS_VERSION}, got: {}",
-            verus_version.trim()
-        );
-    }
-    if verus_version.contains("Commit:") && !verus_version.contains(VERUS_COMMIT) {
-        bail!(
-            "expected Verus commit {VERUS_COMMIT}, got: {}",
-            verus_version.trim()
-        );
-    }
-    let z3_version = command_output(&z3, &["--version"], &[])?;
-    let expected = format!("Z3 version {Z3_VERSION}");
-    if !z3_version.trim().starts_with(&expected) {
-        bail!("expected {expected}, got: {}", z3_version.trim());
-    }
+    let verus_version = command_output(&verus, &["--version"], &[])
+        .map_err(|error| tool_invalid(format!("cannot read Verus version: {error:#}")))?;
+    validate_verus_version(&verus_version).map_err(|error| tool_invalid(error.to_string()))?;
+    let z3_version = command_output(&z3, &["--version"], &[])
+        .map_err(|error| tool_invalid(format!("cannot read Z3 version: {error:#}")))?;
+    validate_z3_version(&z3_version).map_err(|error| tool_invalid(error.to_string()))?;
     let rustc_version = command_output(
         Path::new("rustc"),
         &["--version"],
         &[("RUSTUP_TOOLCHAIN", OsStr::new(VERUS_TOOLCHAIN))],
-    )?;
-    if !rustc_version
-        .trim()
-        .starts_with(&format!("rustc {VERUS_TOOLCHAIN}"))
-    {
-        bail!(
-            "expected rustc {VERUS_TOOLCHAIN}, got: {}",
-            rustc_version.trim()
-        );
-    }
+    )
+    .map_err(|error| tool_invalid(format!("cannot read rustc version: {error:#}")))?;
+    validate_rustc_version(&rustc_version).map_err(|error| tool_invalid(error.to_string()))?;
     Ok(ToolEnvironment {
         verus,
         z3,
@@ -344,6 +407,23 @@ pub fn discover_tools(root: &Path) -> anyhow::Result<ToolEnvironment> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_versions_require_exact_pinned_tokens() {
+        assert!(validate_verus_version(&format!("Verus\n  Version: {VERUS_VERSION}\n")).is_ok());
+        assert!(validate_verus_version(&format!("Verus\n  Version: {VERUS_VERSION}0\n")).is_err());
+        assert!(
+            validate_verus_version(&format!(
+                "Verus\n  Version: {VERUS_VERSION}\n  Commit: {VERUS_COMMIT}\n"
+            ))
+            .is_ok()
+        );
+        assert!(validate_z3_version(&format!("Z3 version {Z3_VERSION} - 64 bit")).is_ok());
+        assert!(validate_z3_version("Z3 version 4.16.01 - 64 bit").is_err());
+        assert!(validate_z3_version("Z3 version 4.16.0.1 - 64 bit").is_err());
+        assert!(validate_rustc_version("rustc 1.100.1 (20ddd0171 2026-11-25)").is_ok());
+        assert!(validate_rustc_version("rustc 1.100.10 (20ddd0171 2026-11-25)").is_err());
+    }
 
     fn git(root: &Path, args: &[&str]) -> String {
         let output = Command::new("git")

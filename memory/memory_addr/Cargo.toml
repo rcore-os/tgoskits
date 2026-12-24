@@ -25,6 +25,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
 
 [package.metadata.tgoskits.verification]
 features = ["verus"]
+external_trait_specifications = ["ax_memory_addr::verification::ExMemoryAddr"]
 
 [[package.metadata.tgoskits.verification.properties]]
 id = "alignment_helpers_match_u128_quotient_and_remainder"

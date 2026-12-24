@@ -114,6 +114,7 @@ impl<'a> Iterator for DirEntryIterator<'a> {
                 let cur_offset = self.offset as int;
                 assert(self.data@ == old_data);
                 assert(old_offset == cur_offset);
+                assert(!super::verification::valid_record_at(old_data, old_offset));
                 assert(super::verification::next_post(
                     old_data, old_offset, old_data, cur_offset, None
                 ));
@@ -130,6 +131,11 @@ impl<'a> Iterator for DirEntryIterator<'a> {
                     self.data@ == old(self).data@,
                     old(self).offset <= self.offset,
                     self.offset <= self.data@.len(),
+                    old(self).offset as int == self.offset as int
+                        || !super::verification::valid_record_at(
+                            old(self).data@,
+                            old(self).offset as int,
+                        ),
                 decreases self.data@.len() - self.offset
             )
         )]
@@ -144,6 +150,7 @@ impl<'a> Iterator for DirEntryIterator<'a> {
                     assert(self.data@ == old_data);
                     assert(old_offset <= cur_offset);
                     assert(cur_offset <= old_data.len());
+                    assert(!super::verification::valid_record_at(old_data, old_offset));
                     assert(super::verification::next_post(
                         old_data, old_offset, old_data, cur_offset, None
                     ));
@@ -164,6 +171,7 @@ impl<'a> Iterator for DirEntryIterator<'a> {
                     assert(self.data@ == old_data);
                     assert(old_offset <= cur_offset);
                     assert(cur_offset <= old_data.len());
+                    assert(!super::verification::valid_record_at(old_data, old_offset));
                     assert(super::verification::next_post(
                         old_data, old_offset, old_data, cur_offset, None
                     ));
@@ -178,7 +186,8 @@ impl<'a> Iterator for DirEntryIterator<'a> {
             let entry_data = &remaining[..rec_len as usize];
             self.offset += rec_len as usize;
 
-            if let Some(entry_info) = Ext4DirEntryInfo::parse_from_bytes(entry_data) {
+            let parsed = Ext4DirEntryInfo::parse_from_bytes(entry_data);
+            if let Some(entry_info) = &parsed {
                 #[cfg(verus_only)]
                 proof! {
                     let old_data = old(self).data@;
@@ -199,19 +208,50 @@ impl<'a> Iterator for DirEntryIterator<'a> {
                         old_offset,
                         self.data@,
                         self.offset as int,
-                        Some((entry_info, entry_offset)),
+                        Some((
+                            Ext4DirEntryInfo {
+                                inode: entry_info.inode,
+                                file_type: entry_info.file_type,
+                                name: entry_info.name,
+                            },
+                            entry_offset,
+                        )),
                     ));
                     super::verification::lemma_next_ensures(
                         old(self),
                         self,
-                        Some((entry_info, entry_offset)),
+                        Some((
+                            Ext4DirEntryInfo {
+                                inode: entry_info.inode,
+                                file_type: entry_info.file_type,
+                                name: entry_info.name,
+                            },
+                            entry_offset,
+                        )),
                         old_data,
                         old_offset,
                         self.data@,
                         self.offset as int,
                     );
                 }
-                return Some((entry_info, entry_offset));
+                return Some((
+                    Ext4DirEntryInfo {
+                        inode: entry_info.inode,
+                        file_type: entry_info.file_type,
+                        name: entry_info.name,
+                    },
+                    entry_offset,
+                ));
+            }
+            #[cfg(verus_only)]
+            proof! {
+                let old_data = old(self).data@;
+                let old_offset = old(self).offset as int;
+                let entry_offset_i = entry_offset as int;
+                assert(!super::verification::entry_parse_ok(entry_data@));
+                if entry_offset_i == old_offset {
+                    assert(!super::verification::valid_record_at(old_data, old_offset));
+                }
             }
         }
 
@@ -223,6 +263,7 @@ impl<'a> Iterator for DirEntryIterator<'a> {
             assert(self.data@ == old_data);
             assert(old_offset <= cur_offset);
             assert(cur_offset <= old_data.len());
+            assert(!super::verification::valid_record_at(old_data, old_offset));
             assert(super::verification::next_post(
                 old_data, old_offset, old_data, cur_offset, None
             ));

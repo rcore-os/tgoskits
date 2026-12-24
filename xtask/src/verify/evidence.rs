@@ -7,12 +7,12 @@ use std::{
     str::FromStr,
 };
 
-use proc_macro2::{TokenStream, TokenTree};
+use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use serde::{
     Deserialize, Deserializer, Serialize,
     de::{self, MapAccess, SeqAccess, Visitor},
 };
-use syn::{Attribute, ImplItem, Item, Meta, TraitItem};
+use syn::{Attribute, ImplItem, Item, Meta, TraitItem, visit::Visit};
 
 use super::manifest::{TARGET, VERUS_COMMIT, VERUS_TOOLCHAIN, VERUS_VERSION, VerifiedPackage};
 
@@ -238,6 +238,7 @@ impl Finding {
 #[derive(Debug, Clone, Default)]
 pub struct SourceAudit {
     pub trust_uses: Vec<String>,
+    pub authorized_trusts: Vec<String>,
     pub exclusions: Vec<String>,
     pub findings: Vec<Finding>,
 }
@@ -256,6 +257,8 @@ const STRONG_TRUST_MARKERS: &[&str] = &[
     "external_fn_specification",
     "external_type_specification",
 ];
+const EXTERNAL_TRAIT_MARKERS: &[&str] =
+    &["external_trait_specification", "external_trait_extension"];
 
 fn collect_tokens(
     tokens: TokenStream,
@@ -283,7 +286,7 @@ fn collect_tokens(
     }
 }
 
-fn tokens_have_external_attr(tokens: TokenStream) -> bool {
+fn token_attribute_trust(tokens: TokenStream) -> Option<&'static str> {
     let mut idents = Vec::new();
     fn collect(tokens: TokenStream, idents: &mut Vec<String>) {
         for token in tokens {
@@ -295,42 +298,74 @@ fn tokens_have_external_attr(tokens: TokenStream) -> bool {
         }
     }
     collect(tokens, &mut idents);
-    idents.windows(2).any(|pair| {
-        pair[0] == "external" && matches!(pair[1].as_str(), "verifier" | "verus_verify")
-            || pair[1] == "external" && matches!(pair[0].as_str(), "verifier" | "verus_verify")
-    })
+    if idents.iter().any(|ident| ident == "trusted") {
+        return Some("trusted");
+    }
+    if idents.iter().any(|ident| ident == "external") {
+        return Some("external");
+    }
+    STRONG_TRUST_MARKERS
+        .iter()
+        .chain(EXTERNAL_TRAIT_MARKERS)
+        .copied()
+        .find(|marker| idents.iter().any(|ident| ident == marker))
 }
 
-fn scan_macro_invocations(tokens: TokenStream, relative: &Path, audit: &mut SourceAudit) {
-    let mut iter = tokens.into_iter().peekable();
-    while let Some(token) = iter.next() {
-        match token {
-            TokenTree::Ident(ident) => {
-                let name = ident.to_string();
-                if (name == "verus" || name == "proof")
-                    && matches!(iter.peek(), Some(TokenTree::Punct(punct)) if punct.as_char() == '!')
-                {
-                    let _ = iter.next();
-                    if let Some(TokenTree::Group(group)) = iter.next() {
-                        if tokens_have_external_attr(group.stream()) {
-                            audit.findings.push(Finding::new(
-                                "trust",
-                                format!(
-                                    "unresolved Verus exclusion inside `{name}!` in {}",
-                                    relative.display()
-                                ),
-                            ));
-                        }
-                        scan_macro_invocations(group.stream(), relative, audit);
-                    }
-                }
-            }
-            TokenTree::Group(group) => {
-                scan_macro_invocations(group.stream(), relative, audit);
-            }
-            TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+fn qualified_name(crate_name: &str, module_path: &[String], name: &str) -> String {
+    let mut parts = vec![crate_name.to_string()];
+    parts.extend(module_path.iter().cloned());
+    parts.push(name.to_string());
+    parts.join("::")
+}
+
+fn trait_name_after(tokens: &[TokenTree], start: usize) -> Option<String> {
+    let mut index = start;
+    while index < tokens.len() {
+        if let TokenTree::Ident(ident) = &tokens[index]
+            && ident == "trait"
+            && let Some(TokenTree::Ident(name)) = tokens.get(index + 1)
+        {
+            return Some(name.to_string());
         }
+        index += 1;
     }
+    None
+}
+
+fn record_trust_attribute(
+    kind: &str,
+    target: Option<&str>,
+    relative: &Path,
+    audit: &mut SourceAudit,
+    allowed_external_traits: &BTreeSet<String>,
+) {
+    if matches!(
+        kind,
+        "external_trait_specification" | "external_trait_extension"
+    ) && target.is_some_and(|target| allowed_external_traits.contains(target))
+    {
+        let target = target.unwrap_or_default();
+        audit
+            .authorized_trusts
+            .push(format!("{}: {kind} at {target}", relative.display()));
+        return;
+    }
+    audit
+        .trust_uses
+        .push(format!("{}: {kind}", relative.display()));
+    audit.findings.push(Finding::new(
+        "trust",
+        match target {
+            Some(target) => format!(
+                "unresolved Verus trust attribute `{kind}` at {target} in {}",
+                relative.display()
+            ),
+            None => format!(
+                "unresolved Verus trust attribute `{kind}` in {}",
+                relative.display()
+            ),
+        },
+    ));
 }
 
 fn scan_tokens_for_trust(source: &str, relative: &Path, audit: &mut SourceAudit) {
@@ -341,7 +376,6 @@ fn scan_tokens_for_trust(source: &str, relative: &Path, audit: &mut SourceAudit)
         ));
         return;
     };
-    scan_macro_invocations(tokens.clone(), relative, audit);
     let mut idents = BTreeSet::new();
     let mut include_macros = BTreeSet::new();
     collect_tokens(tokens, &mut idents, &mut include_macros);
@@ -402,7 +436,7 @@ fn attribute_trust_kind(attr: &Attribute) -> Option<(&'static str, bool)> {
         return None;
     }
     let has_verifier = idents.contains("verifier") || idents.contains("verus_verify");
-    for marker in STRONG_TRUST_MARKERS {
+    for marker in STRONG_TRUST_MARKERS.iter().chain(EXTERNAL_TRAIT_MARKERS) {
         if idents.contains(*marker) {
             return Some((marker, false));
         }
@@ -451,6 +485,7 @@ struct WalkContext<'a> {
     module_path: Vec<String>,
     impl_stack: Vec<String>,
     allowed_exclusions: &'a BTreeSet<String>,
+    allowed_external_traits: &'a BTreeSet<String>,
     audit: &'a mut SourceAudit,
     relative: &'a Path,
 }
@@ -477,13 +512,10 @@ impl WalkContext<'_> {
             let Some((kind, is_exclusion)) = attribute_trust_kind(attr) else {
                 continue;
             };
+            let target = self.target_path(function);
             if is_exclusion {
-                let target = match function {
-                    Some(name) => self.target_path(Some(name)),
-                    None => "<unknown>".to_string(),
-                };
                 let site = format!("{}: {} -> {target}", self.relative.display(), kind);
-                if target != "<unknown>" && self.allowed_exclusions.contains(&target) {
+                if self.allowed_exclusions.contains(&target) {
                     self.audit.exclusions.push(target);
                 } else {
                     self.audit.exclusions.push(site.clone());
@@ -493,21 +525,13 @@ impl WalkContext<'_> {
                     ));
                 }
             } else {
-                let site = match function {
-                    Some(name) => format!(
-                        "{}: {kind} at {}",
-                        self.relative.display(),
-                        self.target_path(Some(name))
-                    ),
-                    None => format!("{}: {kind}", self.relative.display()),
-                };
-                self.audit
-                    .trust_uses
-                    .push(format!("{}: {kind}", self.relative.display()));
-                self.audit.findings.push(Finding::new(
-                    "trust",
-                    format!("unauthorized explicit trust: {site}"),
-                ));
+                record_trust_attribute(
+                    kind,
+                    Some(&target),
+                    self.relative,
+                    self.audit,
+                    self.allowed_external_traits,
+                );
             }
         }
     }
@@ -548,8 +572,8 @@ impl WalkContext<'_> {
                     self.impl_stack.pop();
                 }
                 Item::Trait(tr) => {
-                    self.check_attrs(&tr.attrs, None);
                     self.impl_stack.push(tr.ident.to_string());
+                    self.check_attrs(&tr.attrs, None);
                     for associated in &tr.items {
                         match associated {
                             TraitItem::Fn(function) => {
@@ -574,7 +598,10 @@ impl WalkContext<'_> {
                 Item::Enum(item) => self.check_attrs(&item.attrs, None),
                 Item::Union(item) => self.check_attrs(&item.attrs, None),
                 Item::ForeignMod(item) => self.check_attrs(&item.attrs, None),
-                Item::Macro(item) => self.check_attrs(&item.attrs, None),
+                Item::Macro(item) => {
+                    self.check_attrs(&item.attrs, None);
+                    self.scan_macro_tokens(item.mac.tokens.clone());
+                }
                 Item::ExternCrate(item) => self.check_attrs(&item.attrs, None),
                 Item::Use(item) => self.check_attrs(&item.attrs, None),
                 _ => {}
@@ -582,12 +609,75 @@ impl WalkContext<'_> {
         }
     }
 
+    fn scan_macro_tokens(&mut self, tokens: TokenStream) {
+        let tokens = tokens.into_iter().collect::<Vec<_>>();
+        let mut index = 0;
+        while index < tokens.len() {
+            match &tokens[index] {
+                TokenTree::Punct(punct) if punct.as_char() == '#' => {
+                    let mut next = index + 1;
+                    if matches!(tokens.get(next), Some(TokenTree::Punct(punct)) if punct.as_char() == '!')
+                    {
+                        next += 1;
+                    }
+                    if let Some(TokenTree::Group(group)) = tokens.get(next) {
+                        if group.delimiter() == Delimiter::Bracket
+                            && let Some(kind) = token_attribute_trust(group.stream())
+                        {
+                            let target = if matches!(
+                                kind,
+                                "external_trait_specification" | "external_trait_extension"
+                            ) {
+                                trait_name_after(&tokens, next + 1).map(|name| {
+                                    qualified_name(self.crate_name, &self.module_path, &name)
+                                })
+                            } else {
+                                None
+                            };
+                            record_trust_attribute(
+                                kind,
+                                target.as_deref(),
+                                self.relative,
+                                self.audit,
+                                self.allowed_external_traits,
+                            );
+                        }
+                        self.scan_macro_tokens(group.stream());
+                        index = next + 1;
+                        continue;
+                    }
+                }
+                TokenTree::Group(group) => self.scan_macro_tokens(group.stream()),
+                TokenTree::Ident(_) | TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+            }
+            index += 1;
+        }
+    }
+
     fn walk_block_items(&mut self, block: &syn::Block) {
         for statement in &block.stmts {
             if let syn::Stmt::Item(item) = statement {
                 self.walk_items(std::slice::from_ref(item));
+            } else {
+                let mut visitor = NestedItemVisitor { context: self };
+                visitor.visit_stmt(statement);
             }
         }
+    }
+}
+
+struct NestedItemVisitor<'a, 'b> {
+    context: &'a mut WalkContext<'b>,
+}
+
+impl<'ast> Visit<'ast> for NestedItemVisitor<'_, '_> {
+    fn visit_item(&mut self, item: &'ast Item) {
+        self.context.walk_items(std::slice::from_ref(item));
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        self.context.scan_macro_tokens(mac.tokens.clone());
+        syn::visit::visit_macro(self, mac);
     }
 }
 
@@ -660,6 +750,11 @@ fn module_from_source_path(path: &Path) -> Vec<String> {
 pub fn audit_source(package: &VerifiedPackage) -> SourceAudit {
     let mut audit = SourceAudit::default();
     let allowed = package.exclusions.iter().cloned().collect::<BTreeSet<_>>();
+    let allowed_external_traits = package
+        .external_trait_specifications
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>();
     let src = package.manifest_dir.join("src");
     let mut files = Vec::new();
     collect_rust_sources(&src, &mut audit, &mut files);
@@ -698,13 +793,17 @@ pub fn audit_source(package: &VerifiedPackage) -> SourceAudit {
             module_path,
             impl_stack: Vec::new(),
             allowed_exclusions: &allowed,
+            allowed_external_traits: &allowed_external_traits,
             audit: &mut audit,
             relative: &relative,
         };
+        context.check_attrs(&parsed.attrs, None);
         context.walk_items(&parsed.items);
     }
     audit.trust_uses.sort();
     audit.trust_uses.dedup();
+    audit.authorized_trusts.sort();
+    audit.authorized_trusts.dedup();
     audit.exclusions.sort();
     audit.exclusions.dedup();
     audit.findings.sort();
@@ -743,16 +842,21 @@ const COMPILE_ERROR_MARKERS: &[&str] =
     &["could not compile", "error: expected", "mismatched types"];
 
 fn classify_diagnostics(text: &str) -> Option<(&'static str, String)> {
-    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        let lower = line.to_lowercase();
-        for (category, markers) in [
-            ("incomplete", INCOMPLETE_MARKERS),
-            ("counterexample", COUNTEREXAMPLE_MARKERS),
-            ("unproved", COMPILE_ERROR_MARKERS),
-        ] {
-            if markers.iter().any(|marker| lower.contains(marker)) {
-                return Some((category, line.to_string()));
-            }
+    let lines = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>();
+    for (category, markers) in [
+        ("incomplete", INCOMPLETE_MARKERS),
+        ("counterexample", COUNTEREXAMPLE_MARKERS),
+        ("unproved", COMPILE_ERROR_MARKERS),
+    ] {
+        if let Some(line) = lines.iter().find(|line| {
+            let lower = line.to_lowercase();
+            markers.iter().any(|marker| lower.contains(marker))
+        }) {
+            return Some((category, (*line).to_string()));
         }
     }
     None
@@ -1006,6 +1110,14 @@ fn evaluate_functions(
     functions
 }
 
+fn reported_trust_uses(audit: &SourceAudit) -> Vec<String> {
+    let mut uses = audit.trust_uses.clone();
+    uses.extend(audit.authorized_trusts.clone());
+    uses.sort();
+    uses.dedup();
+    uses
+}
+
 pub fn evaluate(
     package: &VerifiedPackage,
     audit: &SourceAudit,
@@ -1085,7 +1197,7 @@ pub fn evaluate(
             findings,
             properties,
             verified_functions: Vec::new(),
-            trust_uses: audit.trust_uses.clone(),
+            trust_uses: reported_trust_uses(audit),
             exclusion_sites: audit.exclusions.clone(),
         };
     }
@@ -1171,7 +1283,7 @@ pub fn evaluate(
         findings,
         properties,
         verified_functions: functions.keys().cloned().collect(),
-        trust_uses: audit.trust_uses.clone(),
+        trust_uses: reported_trust_uses(audit),
         exclusion_sites: audit.exclusions.clone(),
     }
 }
@@ -1201,6 +1313,7 @@ mod tests {
                 witnesses: witnesses.iter().map(|value| (*value).to_string()).collect(),
             }],
             exclusions: Vec::new(),
+            external_trait_specifications: Vec::new(),
             dependencies: Vec::new(),
         }
     }
@@ -1339,6 +1452,20 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_categories_follow_priority_over_line_order() {
+        let text = "error: assertion failed\nresource limit exceeded";
+        assert_eq!(
+            classify_diagnostics(text).map(|(category, _)| category),
+            Some("incomplete")
+        );
+        let text = "error: could not compile `pkg`\nerror: postcondition not satisfied";
+        assert_eq!(
+            classify_diagnostics(text).map(|(category, _)| category),
+            Some("counterexample")
+        );
+    }
+
+    #[test]
     fn report_symbol_names_do_not_trigger_diagnostics() {
         let package = package(&["pkg::f"], &["pkg::proof"], &[]);
         let json = valid_report_json().replacen(
@@ -1357,6 +1484,64 @@ mod tests {
         let json = valid_report_json();
         let broken = json.replacen("\"version\":", "\"version\":\"duplicate\",\"version\":", 1);
         assert!(parse_root_report(&broken).is_err());
+    }
+
+    #[test]
+    fn source_audit_rejects_hidden_trust_in_macros_and_nested_items() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("src")).unwrap();
+        std::fs::write(
+            temp.path().join("src/lib.rs"),
+            "#![verifier::trusted]\nmacro_rules! hide { () => { #[verifier::external] fn hidden() \
+             {} }; }\nfn outer() { if true { #[verifier::trusted] fn nested() {} } }\n",
+        )
+        .unwrap();
+        let mut package = package(&["pkg::f"], &["pkg::proof"], &[]);
+        package.manifest_dir = temp.path().to_path_buf();
+        let audit = audit_source(&package);
+        assert!(
+            audit
+                .findings
+                .iter()
+                .any(|finding| finding.category == "trust"),
+            "{:?}",
+            audit.findings
+        );
+        assert!(!audit.trust_uses.is_empty(), "{:?}", audit.trust_uses);
+    }
+
+    #[test]
+    fn source_audit_rejects_external_trait_specification() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("src")).unwrap();
+        std::fs::write(
+            temp.path().join("src/lib.rs"),
+            "#[verifier::external_trait_specification]\npub trait Trusted {}\n",
+        )
+        .unwrap();
+        let mut package = package(&["pkg::f"], &["pkg::proof"], &[]);
+        package.manifest_dir = temp.path().to_path_buf();
+        let audit = audit_source(&package);
+        assert!(
+            audit
+                .findings
+                .iter()
+                .any(|finding| finding.category == "trust"),
+            "{:?}",
+            audit.findings
+        );
+
+        package.external_trait_specifications = vec!["pkg::Trusted".to_string()];
+        let audit = audit_source(&package);
+        assert!(audit.findings.is_empty(), "{:?}", audit.findings);
+        assert!(
+            audit
+                .authorized_trusts
+                .iter()
+                .any(|entry| entry.contains("external_trait_specification")),
+            "{:?}",
+            audit.authorized_trusts
+        );
     }
 
     #[test]
@@ -1425,8 +1610,9 @@ mod tests {
             audit
                 .findings
                 .iter()
-                .any(|finding| finding.category == "trust"
-                    && finding.message.contains("unresolved Verus exclusion"))
+                .any(|finding| finding.category == "trust" && finding.message.contains("external")),
+            "{:?}",
+            audit.findings
         );
     }
 
