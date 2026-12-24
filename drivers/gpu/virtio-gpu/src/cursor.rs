@@ -6,6 +6,8 @@ use core::{
     sync::atomic::fence,
 };
 
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt;
 use ax_atomic::{AtomicU64, Ordering};
 use virtio_drivers::{PAGE_SIZE, transport::Transport};
 use zerocopy::{

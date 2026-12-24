@@ -1139,6 +1139,7 @@ dependencies = [
 name = "ax-graphics"
 version = "0.1.0"
 dependencies = [
+ "ax-atomic",
  "ax-driver",
  "ax-hal",
  "ax-lazyinit",

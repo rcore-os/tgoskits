@@ -8,6 +8,8 @@ use alloc::{
 };
 use core::num::NonZeroU64;
 
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt;
 use ax_atomic::{AtomicU64, Ordering};
 use dma_api::{
     DmaAccessError, DmaAccessId, DmaAccessPool, DmaDirection, DmaError, DmaMapping, DmaSegment,

@@ -9,6 +9,8 @@
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 use core::{hint::spin_loop, mem::size_of};
 
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt;
 use ax_atomic::{AtomicU64, Ordering};
 use ax_virtio_queue::{Buffer, DESCRIPTOR_SIZE, SplitRing};
 use dma_api::{ContiguousArray, DeviceDma, DmaDirection};
