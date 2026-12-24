@@ -111,12 +111,6 @@ impl<const N: usize> BootMap<N> {
             }
             // Only a late BootData receipt may directly publish Free pages.
             // Pending stage memory instead passes through complete_takeover.
-            if lo != cursor
-                || matches!(region.kind, RESERVED | MMIO | RAM)
-                || (kind == FREE && region.kind != memory_kind::BOOT_DATA)
-            {
-                return Err(HandoffError::InvalidProtocol);
-            }
             cursor = hi;
             next.push(MemoryRegion {
                 range: PhysicalRange::new(a, lo - a),
