@@ -10,18 +10,34 @@
 
 宿主需要 x86_64、可访问的 `/dev/kvm`、QEMU 的 GTK 显示支持，以及仓库固定的 Rust 工具链。`qemu-x86_64.toml` 明确选择 KVM、4 个虚拟处理器和 8 GiB 内存；KVM 不可用时启动应报错。命令窗口显示串口日志，另一个 QEMU 窗口显示虚拟机画面。
 
-### 1.2 发行版系统盘
+### 1.2 从零准备系统盘
 
-使用已完成用户和桌面配置的 Ubuntu ext4 系统盘。当前验收资产是 Ubuntu 24.04.5 LTS、GPT 第二分区为 ext4，预装桌面和媒体依赖并配置了 DNS。启动配置通过 `RootSelector` 的 `/dev/nvme0n1p2` 选择该分区；使用其他分区布局时，应按实际布局修改 `cmdline` 的 `root=`。原始、无分区的 ext4 镜像对应 `/dev/nvme0n1`。
+已有 GPT 第二分区为 ext4 根分区的 Ubuntu Desktop raw 盘，可直接跳到第 2 节，使用原账号登录。其他分区布局要同步调整 `qemu-x86_64.toml` 的 `root=`。例如无分区的 ext4 镜像使用 `/dev/nvme0n1`。
 
-已有符合上述布局的系统盘可直接进入第 2 节。从零安装时可以使用以下流程，安装和更新操作都在准备阶段完成。
+在 Ubuntu 宿主机安装 `curl`、`openssl`、`p7zip-full`、`genisoimage`、`qemu-utils`、`qemu-system-x86`、`qemu-system-gui` 和 `ovmf`。默认使用 `/usr/share/OVMF` 下的 `OVMF_CODE_4M.fd` 与 `OVMF_VARS_4M.fd`，其他位置可用 `OVMF_DIR` 指定。从仓库根目录运行：
 
-1. 从 [Ubuntu 24.04 发布目录](https://releases.ubuntu.com/24.04/) 下载 Desktop amd64 ISO，按同目录的 SHA256SUMS 校验。为安装虚拟机创建一个新的空白 raw 盘，例如在不存在同名文件的目录运行 `qemu-img create -f raw ubuntu-desktop.raw 40G`。40 GiB 是为桌面、浏览器和更新预留的示例容量。实测使用已有的 30 GiB 盘。
-2. 在支持 UEFI 的 x86_64 虚拟机中只连接这个空白盘和 ISO。用 Ubuntu 安装器手动创建 GPT，第一分区为 1 GiB FAT32 EFI 系统分区，挂载到 `/boot/efi`，其余容量作为第二分区，格式化为 ext4 并挂载到 `/`。使用普通桌面安装，保留 GDM 和 Wayland，创建带密码的测试账号，关闭自动登录和磁盘加密。
-3. 卸载 ISO，用 Ubuntu 自带内核启动一次。确认 `lsblk -f` 所示的根分区位置、账号登录和锁屏恢复正常。网卡采用 DHCP 和自动 DNS，用 `getent hosts www.mozilla.org` 检查解析。如果使用在线媒体，在此阶段准备相应媒体依赖。
-4. 从 [Mozilla](https://www.mozilla.org/firefox/all/) 取得 Linux x86_64 发行包，解压到测试用户可读写的目录，运行 `"$FIREFOX_DIR/firefox" --version` 确认路径。完整关机后再把 raw 盘交给 StarryOS，避免两个虚拟机同时写盘。
+```bash
+apps/starry/ubuntu-desktop/prepare.sh install
+```
 
-镜像、测试账号密码和 Firefox 二进制均由运行者保存在仓库外。本应用需要外部磁盘、KVM 和人工交互，已从 `starry app qemu --all` 排除。
+脚本从 [Ubuntu 24.04 发布目录](https://releases.ubuntu.com/24.04/) 下载 `ubuntu-24.04.5.1-desktop-amd64.iso`（约 5.8 GiB）。本地已有 ISO 时跳过下载，两种情况都按固定的 SHA-256 校验。校验失败会停止并保留已有文件。只准备 ISO 可用 `prepare.sh iso`。已有同版 ISO 可直接指定：
+
+```bash
+UBUNTU_DESKTOP_ISO=/path/to/ubuntu-24.04.5.1-desktop-amd64.iso \\
+  apps/starry/ubuntu-desktop/prepare.sh install
+```
+
+两条安装命令任选一条。安装器在无网络的 KVM 虚拟机里自动安装精简桌面，只能看到新建的 40 GiB 稀疏系统盘和两张只读光盘。安装完成后自动关机，脚本打印系统盘路径。默认目录是 `${XDG_CACHE_HOME:-$HOME/.cache}/tgoskits/ubuntu-desktop`。可先 `export UBUNTU_DESKTOP_DIR=/absolute/path` 指定其他目录，后续命令沿用该设置。已有 `vm` 目录时拒绝重装，另建测试盘请换目录。需要长期保留的盘请放在缓存目录以外。
+
+**新盘登录和解锁使用同一账号。** 登录界面显示 Desktop Test，用户名为 `desktop`，默认密码为 `Starry-Desktop-24`。这个公开密码仅供本机临时测试。要自定义密码，可在安装前用 `read -rs UBUNTU_DESKTOP_PASSWORD` 输入并执行 `export UBUNTU_DESKTOP_PASSWORD`，安装后执行 `unset UBUNTU_DESKTOP_PASSWORD`。这不会修改已有系统盘的密码。
+
+### 1.3 用 Ubuntu 自带内核完成首次登录
+
+```bash
+apps/starry/ubuntu-desktop/prepare.sh linux
+```
+
+该命令直接启动新盘的 Ubuntu 引导器，修改会写回系统盘。首次登录后确认 `lsblk -f` 中 `nvme0n1p2` 挂载到 `/`。如需复测 Firefox，从 [Mozilla](https://www.mozilla.org/firefox/all/) 下载 Linux x86_64 发行包，在客户机解压到用户主目录，运行 `~/firefox/firefox --version` 确认。脚本不预装 Mozilla 解压版。在线媒体还需检查 DNS 和媒体依赖。通过桌面菜单正常关机，待 QEMU 退出后再切换内核。
 
 ## 2. 启动与验收
 
@@ -29,12 +45,13 @@
 
 当前 VirtIO 驱动尚未实现硬件光标队列。此软件图形配置通过 `systemd.setenv=MUTTER_DEBUG_DISABLE_HW_CURSORS=1` 选择 Mutter 46.2 已有的软件光标路径，使图像提交不依赖硬件光标操作；内核仍保留不支持该操作时的错误返回。该变量需要在 greeter 和用户 GNOME Shell 启动前传入，运行时应核对实际环境。它是 Mutter 的版本相关选项，更换发行版或 Mutter 版本后需要重新验证，源码依据为 [Mutter 46.2](https://github.com/GNOME/mutter/blob/46.2/src/backends/native/meta-cursor-renderer-native.c#L1266)。
 
-### 2.1 启动命令
+### 2.1 切换到 StarryOS 内核
 
-先把 `UBUNTU_DESKTOP_DISK` 设置为实际系统盘的绝对路径，再从仓库根目录执行命令。默认配置用 GTK 展示画面，串口日志留在命令窗口。
+从仓库根目录运行以下命令。使用自备盘时将第二行改成实际系统盘的绝对路径。默认配置用 GTK 展示画面，串口日志留在命令窗口。
 
 ```bash
-UBUNTU_DESKTOP_DISK=/absolute/path/to/ubuntu-desktop.raw
+dir=${UBUNTU_DESKTOP_DIR:-"${XDG_CACHE_HOME:-$HOME/.cache}/tgoskits/ubuntu-desktop"}
+UBUNTU_DESKTOP_DISK="$dir/vm/rootfs.raw"
 cargo xtask starry qemu --arch x86_64 \
   --config apps/starry/ubuntu-desktop/build-x86_64-unknown-none.toml \
   --qemu-config apps/starry/ubuntu-desktop/qemu-x86_64.toml \
@@ -42,11 +59,13 @@ cargo xtask starry qemu --arch x86_64 \
   --rootfs-write-policy discard
 ```
 
-宿主没有图形会话时，可以在该配置的副本中选择 QEMU VNC 显示，保留其余客户机参数和根盘写入策略。录制应同时包含启动命令、串口日志和虚拟机画面。
+切换发生在虚拟机启动时，Ubuntu 盘上的 Linux 内核和 GRUB 保持原样。修改 StarryOS 源码后退出 QEMU，重新执行上面的命令，xtask 会按当前工作树构建并启动内核。要换回 Ubuntu 内核，退出 QEMU 后再次运行第 1.3 节的 `linux` 命令。自备盘则使用原来的虚拟机启动。不要让两个虚拟机同时使用同一个盘。
+
+本应用需要外部磁盘、KVM 和人工交互，已从 `starry app qemu --all` 排除。宿主没有图形会话时，可以在该配置的副本中选择 QEMU VNC 显示，保留其余客户机参数和根盘写入策略。录制应同时包含启动命令、串口日志和虚拟机画面。
 
 ### 2.2 实际客户机操作
 
-通过 GDM 正常登录，确认 `loginctl` 的图形会话类型是 `wayland`；首次欢迎页可以正常关闭，再打开终端执行 `echo OK`，同时检查输出和新的命令提示符。Firefox 使用 Mozilla 官方原始发行文件，按其解压位置设置 `FIREFOX_DIR`，通过 `MOZ_ENABLE_WAYLAND=1 "$FIREFOX_DIR/firefox"` 启动。
+通过 GDM 正常登录，确认 `loginctl` 的图形会话类型是 `wayland`；首次欢迎页可以正常关闭，再打开终端执行 `echo OK`，同时检查输出和新的命令提示符。Firefox 使用 Mozilla 官方原始发行文件，按其解压位置设置 `FIREFOX_DIR="$HOME/firefox"`，通过 `MOZ_ENABLE_WAYLAND=1 "$FIREFOX_DIR/firefox"` 启动。
 
 播放带时间码的本地静音 WebM 测试视频，观察图案与时间码是否同步变化。可用 QEMU 用户网络从客户机访问宿主回环 HTTP 服务，例如 `http://10.0.2.2:18736/`。首次启动需先完成欢迎页，确认播放器可见后再采样。Bilibili 等在线站点需单独验证。播放证据记录 `requestVideoFrameCallback`、媒体时间和 `getVideoPlaybackQuality()` 的原始值；`totalVideoFrames` 包含丢弃帧，不能当作成功解码或显示的帧数。等待以页面、画面、服务状态或进程退出为条件；测试预算是故障截止时间，不作为固定启动延时。
 
