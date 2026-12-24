@@ -172,6 +172,7 @@ pub(crate) struct DeclaredDeviceNode {
     pub(crate) model: Option<alloc::sync::Arc<dyn crate::DeviceModel>>,
     pub(crate) requirements: DeviceRequirements,
     pub(crate) host_mapping: Option<super::HostPassthroughMapping>,
+    pub(crate) host_mapping_owners: Vec<super::HostMappingOwner>,
 }
 
 impl DeviceNodeSpec {
@@ -236,6 +237,7 @@ impl DeviceNodeSpec {
             model: self.model.clone(),
             requirements,
             host_mapping: self.host_mapping,
+            host_mapping_owners: self.host_mapping_owners.clone(),
         }
     }
 }

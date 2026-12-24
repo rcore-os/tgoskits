@@ -195,7 +195,11 @@ fn rsext4_inode_extent_timestamp_rules_hold() {
     assert_eq!(inode.permissions(), 0o0755);
     inode.set_mode_full(Ext4Inode::S_IFREG | Ext4Inode::S_ISUID | Ext4Inode::S_ISGID | 0o644);
     inode.clear_setid_bits_for_content_change();
-    assert_eq!(inode.permissions(), 0o2644);
+    assert_eq!(inode.permissions(), 0o0644);
+    inode.set_mode_full(Ext4Inode::S_IFDIR | Ext4Inode::S_ISGID | 0o755);
+    inode.clear_setid_bits_for_content_change();
+    assert_eq!(inode.permissions(), 0o2755);
+    inode.set_mode_full(Ext4Inode::S_IFREG | Ext4Inode::S_ISUID | Ext4Inode::S_ISGID | 0o644);
     inode.clear_setid_bits_for_chown();
     assert_eq!(inode.permissions(), 0o0644);
     inode.set_mode_preserve_type(0o640);

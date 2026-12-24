@@ -24,9 +24,11 @@ use alloc::{
     ffi::CString,
     string::{String, ToString},
 };
+#[cfg(target_arch = "loongarch64")]
+use core::num::NonZeroUsize;
 
 #[cfg(target_arch = "loongarch64")]
-use ax_alloc::{UsageKind, global_allocator};
+use ax_alloc::{OwnedPages, PageRequest, UsageKind, global_allocator};
 #[cfg(not(target_arch = "loongarch64"))]
 use ax_memory_addr::MemoryAddr;
 use ax_memory_addr::{PAGE_SIZE_4K, VirtAddr};
@@ -60,6 +62,10 @@ fn section_perms_to_mapping_flags(perms: kmod_loader::SectionPerm) -> MappingFla
 /// data into the section and later re-protect it.
 struct KmodMemSection {
     vaddr: VirtAddr,
+    /// Page count of the page-table-backed section. The direct-map backend does
+    /// not need it: its page owner already knows how many pages it holds and
+    /// releases exactly those.
+    #[cfg(not(target_arch = "loongarch64"))]
     num_pages: usize,
     backend: KmodMemBackend,
 }
@@ -67,8 +73,11 @@ struct KmodMemSection {
 enum KmodMemBackend {
     #[cfg(not(target_arch = "loongarch64"))]
     KernelAspace,
+    /// LoongArch sections are served straight from the page allocator and are
+    /// reached through the DMW window, so the section owns the pages itself and
+    /// releases them when it is dropped.
     #[cfg(target_arch = "loongarch64")]
-    DirectMap,
+    DirectMap(OwnedPages),
 }
 
 impl SectionMemOps for KmodMemSection {
@@ -81,7 +90,7 @@ impl SectionMemOps for KmodMemSection {
     }
 
     fn change_perms(&mut self, perms: kmod_loader::SectionPerm) -> bool {
-        match self.backend {
+        match &self.backend {
             #[cfg(not(target_arch = "loongarch64"))]
             KmodMemBackend::KernelAspace => {
                 let mapping_flags = section_perms_to_mapping_flags(perms);
@@ -93,7 +102,7 @@ impl SectionMemOps for KmodMemSection {
                 .is_ok()
             }
             #[cfg(target_arch = "loongarch64")]
-            KmodMemBackend::DirectMap => {
+            KmodMemBackend::DirectMap(_pages) => {
                 // LoongArch module text is allocated from the DMW direct-map
                 // window so PCALA relocations can reach DMW-linked kernel
                 // symbols. DMW translations do not consult the page table, so
@@ -109,7 +118,7 @@ impl SectionMemOps for KmodMemSection {
 
 impl Drop for KmodMemSection {
     fn drop(&mut self) {
-        match self.backend {
+        match &self.backend {
             #[cfg(not(target_arch = "loongarch64"))]
             KmodMemBackend::KernelAspace => {
                 let total = PAGE_SIZE_4K * self.num_pages;
@@ -124,12 +133,9 @@ impl Drop for KmodMemSection {
                 );
             }
             #[cfg(target_arch = "loongarch64")]
-            KmodMemBackend::DirectMap => {
-                global_allocator().dealloc_pages(
-                    self.vaddr.as_usize(),
-                    self.num_pages,
-                    UsageKind::VirtMem,
-                );
+            KmodMemBackend::DirectMap(_pages) => {
+                // The owner releases the frames itself; syncing the instruction
+                // cache is all that is left before that happens.
                 ax_cpu::cache::flush_icache_all();
             }
         }
@@ -163,20 +169,23 @@ fn alloc_kmod_frames(num_pages: usize) -> StarryResult<VirtAddr> {
 }
 
 #[cfg(target_arch = "loongarch64")]
-fn alloc_kmod_dmw_frames(num_pages: usize) -> StarryResult<VirtAddr> {
+fn alloc_kmod_dmw_frames(num_pages: usize) -> StarryResult<(VirtAddr, OwnedPages)> {
     // LoongArch kernel symbols are exported from the DMW address window
     // (0x9000...). If module sections live in the page-table-backed
     // 0xffff8... kernel space, PCALA relocations against kernel symbols can
     // reconstruct a wrong high-half alias. Allocate physical pages through the
     // global allocator and use the returned direct-map VA so module code and
     // DMW-linked kernel code share the same PC-relative address class.
-    let vaddr = VirtAddr::from_usize(
-        global_allocator()
-            .alloc_pages(num_pages, PAGE_SIZE_4K, UsageKind::VirtMem)
-            .map_err(|_| StarryError::NoMemory)?,
-    );
-    unsafe { core::ptr::write_bytes(vaddr.as_mut_ptr(), 0, PAGE_SIZE_4K * num_pages) };
-    Ok(vaddr)
+    let page_count = NonZeroUsize::new(num_pages).ok_or(StarryError::NoMemory)?;
+    let mut pages = global_allocator()
+        .allocate_pages(PageRequest::contiguous(page_count, UsageKind::VirtMem))
+        .map_err(|_| StarryError::NoMemory)?;
+    // Zero before the section is reachable through the DMW alias or executable.
+    pages.zero();
+    // A contiguous request is served by one block, so a single segment carries
+    // the direct-map address the loader relocates and executes through.
+    let segment = pages.contiguous_segment().ok_or(StarryError::BadState)?;
+    Ok((segment.virtual_start, pages))
 }
 
 fn linux_code_to_starry_error(code: i32) -> StarryError {
@@ -196,10 +205,11 @@ impl KernelModuleHelper for KmodHelper {
         );
         let num_pages = size / PAGE_SIZE_4K;
         #[cfg(target_arch = "loongarch64")]
-        let (vaddr, backend) = (
-            alloc_kmod_dmw_frames(num_pages).expect("kmod vmalloc: out of memory"),
-            KmodMemBackend::DirectMap,
-        );
+        let (vaddr, backend) = {
+            let (vaddr, pages) =
+                alloc_kmod_dmw_frames(num_pages).expect("kmod vmalloc: out of memory");
+            (vaddr, KmodMemBackend::DirectMap(pages))
+        };
         #[cfg(not(target_arch = "loongarch64"))]
         let (vaddr, backend) = (
             alloc_kmod_frames(num_pages).expect("kmod vmalloc: out of memory"),
@@ -207,6 +217,7 @@ impl KernelModuleHelper for KmodHelper {
         );
         Box::new(KmodMemSection {
             vaddr,
+            #[cfg(not(target_arch = "loongarch64"))]
             num_pages,
             backend,
         })

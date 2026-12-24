@@ -15,6 +15,7 @@ pub struct ResolvedDeviceNode {
     firmware_spec: DeviceFirmwareSpec,
     model: Option<Arc<dyn DeviceModel>>,
     host_mapping: Option<HostPassthroughMapping>,
+    host_mapping_owners: Vec<HostMappingOwner>,
     pci_host_topology: Option<Arc<ResolvedPciTopology>>,
     pci_endpoint: Option<ResolvedPciEndpoint>,
 }
@@ -40,6 +41,7 @@ impl ResolvedDeviceNode {
             firmware_spec: node.firmware_spec,
             model: node.model,
             host_mapping: node.host_mapping,
+            host_mapping_owners: node.host_mapping_owners,
             pci_host_topology: None,
             pci_endpoint: None,
         }
@@ -83,6 +85,11 @@ impl ResolvedDeviceNode {
     /// Returns the normalized host mapping retained for a passthrough node.
     pub const fn host_mapping(&self) -> Option<HostPassthroughMapping> {
         self.host_mapping
+    }
+
+    /// Returns the assignments covered by this node's normalized host mapping.
+    pub fn host_mapping_owners(&self) -> &[HostMappingOwner] {
+        &self.host_mapping_owners
     }
 
     pub(crate) const fn builds_at_runtime(&self) -> bool {
@@ -159,6 +166,15 @@ impl ResolvedDeviceGraph {
         self.nodes
             .iter()
             .filter_map(ResolvedDeviceNode::host_mapping)
+    }
+
+    /// Returns whether this graph can require owner-managed direct mappings.
+    ///
+    /// Ivshmem endpoints bind to a PCI host and produce BAR plans. Host
+    /// passthrough ranges come from the graph itself. The graph cannot publish
+    /// translations; this predicate only describes the planned assembly.
+    pub fn declares_runtime_direct_mapping_writer(&self) -> bool {
+        self.host_mappings().next().is_some() || !self.pci_topologies.is_empty()
     }
 
     /// Returns the resolved resources for one node.

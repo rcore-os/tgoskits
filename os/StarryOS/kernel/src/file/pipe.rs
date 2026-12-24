@@ -691,15 +691,15 @@ impl PipeReadiness {
 }
 
 impl PipeState {
-    fn empty() -> Self {
-        Self {
-            buffer: HeapRb::new(RING_BUFFER_INIT_SIZE),
+    fn try_empty() -> Result<Self, alloc::collections::TryReserveError> {
+        Ok(Self {
+            buffer: HeapRb::try_new(RING_BUFFER_INIT_SIZE)?,
             buffers: VecDeque::new(),
             readers: 0,
             writers: 0,
             reader_generation: 0,
             writer_generation: 0,
-        }
+        })
     }
 
     fn add_endpoint(&mut self, access: PipeAccess) {
@@ -910,11 +910,13 @@ impl Drop for Pipe {
 impl Pipe {
     #[cfg(test)]
     pub fn new() -> (Pipe, Pipe) {
-        Self::new_owned((0, 0))
+        Self::new_owned((0, 0)).expect("test pipe allocation failed")
     }
 
-    pub(crate) fn new_owned((uid, gid): (u32, u32)) -> (Pipe, Pipe) {
-        let mut state = PipeState::empty();
+    pub(crate) fn new_owned((uid, gid): (u32, u32)) -> StarryResult<(Pipe, Pipe)> {
+        // Linux create_pipe_files() reports ENFILE if get_pipe_inode()
+        // cannot allocate the pipe. No descriptor has been installed yet.
+        let mut state = PipeState::try_empty().map_err(|_| crate::Errno::ENFILE)?;
         state.add_endpoint(PipeAccess::ReadWrite);
         let inode = AnonymousPipeInode {
             ino: NEXT_PIPE_INODE.fetch_add(1, Ordering::Relaxed),
@@ -939,7 +941,7 @@ impl Pipe {
             named: None,
             initial_writer_generation: None,
         };
-        (read_end, write_end)
+        Ok((read_end, write_end))
     }
 
     pub(crate) fn anonymous_path(&self) -> AnonymousPipePath {
@@ -2335,4 +2337,15 @@ mod tests {
         assert!(reader.poll().contains(IoEvents::HUP));
         assert!(matches!(read_bytes(&reader, &mut buf), Ok(0)));
     }
+}
+
+#[cfg(all(test, not(axtest)))]
+#[test]
+fn anonymous_pipe_reports_enfile_on_ring_allocation_failure() {
+    let layout = core::alloc::Layout::array::<u8>(RING_BUFFER_INIT_SIZE).unwrap();
+    let (result, rejected, balance) =
+        crate::host_alloc::with_allocation_failure(layout, || Pipe::new_owned((0, 0)));
+    assert!(rejected, "the initial ring allocation must actually fail");
+    assert!(matches!(result, Err(error) if error.linux_errno() == crate::Errno::ENFILE));
+    assert_eq!(balance, 0, "failed pipe creation leaked an allocation");
 }

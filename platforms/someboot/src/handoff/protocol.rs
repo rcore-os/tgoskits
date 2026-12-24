@@ -288,19 +288,11 @@ impl HandoffRecord {
         }
         let allocations = self.allocation_slice()?;
         for (i, allocation) in allocations.iter().enumerate() {
-            if allocation.resource_id == 0
-                || !allocation.range.valid()
-                || !allocation.range.start.is_multiple_of(4096)
-                || !allocation.range.len.is_multiple_of(4096)
+            if !allocation.valid_for(resources)
+                || allocation.range.overlaps(self.caller_image)
                 || allocations[..i]
                     .iter()
                     .any(|a| a.range.overlaps(allocation.range))
-            {
-                return Err(HandoffError::InvalidProtocol);
-            }
-            if let Some(resource) = resources.iter().find(|r| r.id == allocation.resource_id)
-                && resource.range.overlaps(allocation.range)
-                && allocation.range.start < resource.range.start + resource.initialized
             {
                 return Err(HandoffError::InvalidProtocol);
             }
@@ -324,32 +316,15 @@ impl HandoffRecord {
         if regions.is_empty() {
             return Err(HandoffError::InvalidProtocol);
         }
-        for (i, region) in regions.iter().enumerate() {
-            // Physical address zero is valid in a memory map, unlike an allocation.
-            if region.range.len == 0
-                || region.range.end().is_none()
-                || !region.range.start.is_multiple_of(4096)
-                || !region.range.len.is_multiple_of(4096)
-                || region.kind > memory_kind::RECLAIMABLE
-                || region.reserved != 0
-            {
-                return Err(HandoffError::InvalidProtocol);
-            }
-            let end = region.range.end().unwrap();
-            if regions[..i]
-                .iter()
-                .any(|v| v.range.start < end && region.range.start < v.range.end().unwrap())
-            {
-                return Err(HandoffError::InvalidProtocol);
-            }
-        }
-        // Every reserved byte, including unallocated arena capacity, must stay
-        // outside the inheritor's general allocator. Current code may occupy
-        // part of an arena. Firmware Reserved is not stage-owned memory.
-        for range in resources
+        // BootMap checks the source intervals before projecting any ownership
+        // changes. Check coverage against the original kinds, not the projection.
+        let receiver = self.receiver_map(&[])?;
+        // The caller can execute inside an arena, but only BootData may back
+        // a transferred allocation, including padding reclaimed with an archive.
+        for (range, live) in resources
             .iter()
-            .map(|r| r.range)
-            .chain(allocations.iter().map(|a| a.range))
+            .map(|r| (r.range, false))
+            .chain(allocations.iter().map(|a| (a.range, true)))
         {
             let mut cursor = range.start;
             let end = range.end().unwrap();
@@ -358,11 +333,10 @@ impl HandoffRecord {
                     .iter()
                     .find(|r| r.range.start <= cursor && cursor < r.range.end().unwrap())
                     .ok_or(HandoffError::InvalidProtocol)?;
-                if !matches!(
-                    region.kind,
-                    memory_kind::KIMAGE | memory_kind::BOOT_DATA | memory_kind::RECLAIMABLE
-                ) {
-                    return Err(HandoffError::InvalidProtocol);
+                match region.kind {
+                    memory_kind::BOOT_DATA => {}
+                    memory_kind::KIMAGE | memory_kind::RECLAIMABLE if !live => {}
+                    _ => return Err(HandoffError::InvalidProtocol),
                 }
                 cursor = end.min(region.range.end().unwrap());
             }
@@ -376,7 +350,6 @@ impl HandoffRecord {
         // Every receiver plan is a set of prefixes of these capacities. Each
         // prefix introduces at most two boundaries. Reserve that space before
         // publishing so a valid target plan cannot overflow during restoration.
-        let receiver = self.receiver_map(&[])?;
         if receiver.len + 2 * resources.len() > MAX_REGIONS {
             return Err(HandoffError::InvalidProtocol);
         }
@@ -483,6 +456,10 @@ mod tests {
         r.image.len = 8192;
         assert_eq!(r.validate(), Err(HandoffError::InvalidTarget));
         r.image.len = 4096;
+        let owner = r.allocations[0].resource_id;
+        r.allocations[0].resource_id = owner + 1;
+        assert_eq!(r.validate(), Err(HandoffError::InvalidProtocol));
+        r.allocations[0].resource_id = owner;
         r.resources[0].initialized = 4096;
         assert_eq!(r.validate(), Err(HandoffError::InvalidProtocol));
         r.image.start += 4096;
@@ -510,6 +487,36 @@ mod tests {
         firmware.resource_count = 0;
         firmware.boot_services_exited = 2;
         assert_eq!(firmware.validate(), Err(HandoffError::InvalidProtocol));
+    }
+    #[test]
+    fn archive_allocation_cannot_claim_caller_execution_pages() {
+        let mut r = record();
+        r.resources[0].range.len += 4096;
+        r.archive = PhysicalRange::new(0x201000, 100);
+        r.allocation_count = 2;
+        r.allocations[1] = AllocationSnapshot {
+            resource_id: r.resources[0].id,
+            range: PhysicalRange::new(r.archive.start, 4096),
+        };
+        r.caller_image = PhysicalRange::new(0x202000, 4096);
+        r.memory_map_len = 2;
+        r.memory_map[1] = MemoryRegion {
+            range: r.caller_image,
+            kind: memory_kind::KIMAGE,
+            reserved: 0,
+        };
+        // The caller can occupy unused capacity next to the archive.
+        assert_eq!(r.validate(), Ok(()));
+
+        // Only the allocation's padding overlaps, not the archive bytes.
+        r.allocations[1].range.len += 4096;
+        r.memory_map[1].kind = memory_kind::BOOT_DATA;
+        assert_eq!(r.validate(), Err(HandoffError::InvalidProtocol));
+        r.caller_image.start = 0x300000;
+        for kind in [memory_kind::KIMAGE, memory_kind::RECLAIMABLE] {
+            r.memory_map[1].kind = kind;
+            assert_eq!(r.validate(), Err(HandoffError::InvalidProtocol));
+        }
     }
     #[test]
     fn metadata_and_command_line_are_bounded() {

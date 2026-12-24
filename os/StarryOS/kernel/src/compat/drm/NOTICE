@@ -1,0 +1,20 @@
+StarryOS DRM compatibility modules
+
+The MIT copyright notices for the DRM algorithms and runtime helpers are
+preserved in LICENSE-MIT.
+
+Correspondence with Linux:
+
+- Function modules in display, buffer and session are named after the Linux DRM source
+  file whose behavior they implement. `// upstream:` comments name the
+  corresponding Linux function so that semantics can be reviewed against
+  Linux v7.2.3.
+- Internal object and driver types follow the ownership and callback
+  requirements of their Rust consumers. User-visible layouts and ioctl
+  numbers are maintained separately in linux-drm-uapi.
+- Connector fallback timings in display/probe_helper.rs come from the
+  VESA DMT modes in Linux drm_edid.c. The virtual output supplies the native
+  mode list directly and does not read EDID over DDC.
+
+Not part of this component: firmware framebuffer and fbdev, Intel display
+and GT drivers, DRM bridge, and DP MST.

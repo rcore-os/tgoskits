@@ -23,8 +23,8 @@ pub struct PageIter<const PAGE_SIZE: usize, A>
 where
     A: MemoryAddr,
 {
-    start: A,
-    end: A,
+    pub(super) start: A,
+    pub(super) end: A,
 }
 
 impl<A, const PAGE_SIZE: usize> PageIter<PAGE_SIZE, A>
@@ -85,9 +85,9 @@ pub struct DynPageIter<A>
 where
     A: MemoryAddr,
 {
-    start: A,
-    end: A,
-    page_size: usize,
+    pub(super) start: A,
+    pub(super) end: A,
+    pub(super) page_size: usize,
 }
 
 impl<A> DynPageIter<A>
