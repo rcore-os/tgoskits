@@ -5,15 +5,32 @@ const zigros = @import("zigros");
 // frame and publishes the detection set. Built as one static riscv64-linux-musl
 // binary so it can be dropped into the StarryOS rootfs like ros2-crossproc.
 //
-// ncnn lives outside the zigros tree: the same libncnn.a that yolo-detect was
-// built against (~/ncnn-build/build-riscv64/src), so the two apps share one
-// engine build instead of compiling ncnn twice.
-const ncnn_src = "/home/zheng/ncnn-build/ncnn-master/src";
-const ncnn_build = "/home/zheng/ncnn-build/build-riscv64/src";
+// ncnn and ZigROS live outside this directory (they are not part of tgoskits).
+// Their locations come from build options or environment variables -- no
+// absolute path is baked into the source tree:
+//   -Dncnn-src=<ncnn source dir, contains net.h>       (or NCNN_SRC)
+//   -Dncnn-build=<ncnn riscv64 build dir, contains libncnn.a and layer_registry.h>
+//                                                       (or NCNN_BUILD)
+// The ZigROS checkout is supplied by build.zig.zon (path dependency). The
+// supported way to build is ./build-node.sh, which stages this directory inside
+// a ZigROS checkout and forwards both options; see README "构建与重建".
+
+fn envOrOption(b: *std.Build, opt_name: []const u8, env_name: []const u8, what: []const u8) []const u8 {
+    if (b.option([]const u8, opt_name, what)) |p| return p;
+    if (std.process.getEnvVarOwned(b.allocator, env_name)) |p| {
+        return p;
+    } else |_| {}
+    std.debug.panic(
+        "yolo-ros2: {s} is missing -- pass -D{s}=<path> or set {s} (see README 构建)",
+        .{ what, opt_name, env_name },
+    );
+}
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const ncnn_src = envOrOption(b, "ncnn-src", "NCNN_SRC", "ncnn source tree (contains net.h)");
+    const ncnn_build = envOrOption(b, "ncnn-build", "NCNN_BUILD", "ncnn riscv64 build dir (contains libncnn.a)");
     const linkage = b.option(
         std.builtin.LinkMode,
         "linkage",
@@ -70,7 +87,6 @@ pub fn build(b: *std.Build) void {
     node.addLibraryPath(.{ .cwd_relative = ncnn_build });
     node.linkSystemLibrary("ncnn");
 
-    node.addIncludePath(b.path("include"));
     node.addCSourceFiles(.{
         .root = b.path("src"),
         .files = &.{

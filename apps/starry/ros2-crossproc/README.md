@@ -1,6 +1,6 @@
 # ros2-crossproc —— StarryOS 上的跨进程 ROS2 节点发现（1C 硬化版）
 
-> 交付文档（项目总结、端到端演示、兼容问题清单 38 条、1D 勘察与实验日志）：https://github.com/zcr-133/oscamp-2026fall-project3-starryos
+> 适配记录（兼容问题清单 39 条、张量契约）在同一 PR 的 [`../ros2-yolo-notes/`](../ros2-yolo-notes/)（文中 `清单 N` 指其中 `compat-issues.md` 第 N 条）；项目总结、端到端演示与实验日志在交付文档仓，链接见 PR 说明与进度 Issue。
 
 `ros2-minimal` 证明的是「**同进程**三节点 + intra-process comms 的话题/服务闭环」。
 本 app 要证明的是它的反面：**同一个二进制的独立进程**能否靠 DDS 发现彼此。
@@ -162,7 +162,7 @@ CROSSPROC_SKIP_BASE=1 CROSSPROC_SKIP_PROBE=1 CROSSPROC_LOGDIR=/tmp sh ./validate
 | `auto_index` | rx=18 |
 
 `ROS2_CROSSPROC_TEST_PASSED`，`[axbuild] qemu run ... done (267.27s)`，`EXIT=0`。
-日志：`适配记录/日志/ros2-crossproc-qos-riscv64-20261201-run{1,2}*.log`。
+日志：交付文档仓 `适配记录/日志/ros2-crossproc-qos-riscv64-20261201-run{1,2}*.log`（链接见 PR 说明）。
 
 **两轮之间唯一的变量是启动时序**：三个 listener 同时启动时，第三个的 SPDP 握手要到窗口末尾才完成；
 错开 2 s 后三者在各自启动后 2 s 内全部匹配。因此「四节点上限」不成立，真实约束是

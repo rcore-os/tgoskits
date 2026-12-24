@@ -2,7 +2,7 @@
 # Single source of truth for the CycloneDDS unicast configuration that makes
 # cross-process node discovery work on StarryOS.
 #
-# Each line of the profile answers one measured failure (see 兼容问题清单 13-16):
+# Each line of the profile answers one measured failure (see apps/starry/ros2-yolo-notes/compat-issues.md items 13-16):
 #   - AllowMulticast=false: StarryOS has no IP_MULTICAST_* socket options.
 #   - Interfaces pinned to lo: the LOCALHOST profile leaves the interface
 #     automatic and picks eth0, which cannot carry 127.0.0.1 traffic in QEMU.

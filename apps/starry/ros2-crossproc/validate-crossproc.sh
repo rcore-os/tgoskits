@@ -7,7 +7,7 @@
 #   qos   - the 1C hardening set: reliability, QoS-policy mismatch, deadline,
 #           participant-index scaling and auto index assignment.
 #
-# Measured facts behind the configuration live in 兼容问题清单 13-21 and the
+# Measured facts behind the configuration live in apps/starry/ros2-yolo-notes/compat-issues.md (13-21) and the
 # template's own comments; this script only consumes the template.
 set -u
 
@@ -231,11 +231,16 @@ case_qos_incompatible() {
     _rx=$(count_rx "$_ll")
     _iq=$(count_incompat "$_ll")
     say "ROS2_CROSSPROC_CASE qos_incompatible rx=$_rx incompat_events=$_iq duration=${QOS_DURATION}s"
-    if [ "${_rx:-0}" -eq 0 ]; then
+    # rx=0 alone is not evidence: discovery could have failed, or the listener
+    # could have failed to create its subscription, and the case would still
+    # "pass" without exercising QoS at all. The INCOMPATIBLE_QOS event is what
+    # proves the requested policy reached the middleware (policy id 16).
+    if [ "${_rx:-0}" -eq 0 ] && [ "${_iq:-0}" -ge 1 ]; then
         dump "listener" "$_ll"
         return 0
     fi
     dump "listener" "$_ll"
+    dump "talker" "$_tl"
     return 1
 }
 

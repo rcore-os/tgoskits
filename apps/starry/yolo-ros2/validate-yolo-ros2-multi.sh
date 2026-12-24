@@ -17,13 +17,13 @@
 # The backlog case starts its source with --start-delay-ms: publishing the first
 # 2.6 MB sample before the endpoints have matched sends the reliable writer into
 # retransmission (measured publish 3.5 s instead of 0.3 s, and zero deliveries
-# when the source finished before SEDP) -- 兼容问题清单 32. The delay is two SPDP
+# when the source finished before SEDP) -- apps/starry/ros2-yolo-notes/compat-issues.md 32. The delay is two SPDP
 # intervals, not a fixed guess at inference speed.
 #
 # Latency / throughput are NOT judged here: the script only checks functional
 # lines and prints the raw SOURCE_PUB / RESULT_FRAME stamps. Cross-process
 # arithmetic on CLOCK_MONOTONIC belongs in the log analysis, not in a pass/fail
-# line that would flap whenever the guest slows down (see 清单 31).
+# line that would flap whenever the guest slows down (see compat-issues.md 31).
 #
 # Tunables (all optional):
 #   YOLO_ROS2_READY_TIMEOUT  seconds to wait for *_READY (default 600)
@@ -37,10 +37,10 @@
 #   YOLO_ROS2_BACKLOG        1 = run the backlog case, 0 = skip it (default 0).
 #                            It is a probe, not an acceptance criterion: on
 #                            StarryOS a burst of 2.6 MB samples (500 ms apart)
-#                            stalls the pipeline for >10 min, so 清单 32 keeps it
+#                            stalls the pipeline for >10 min, so compat-issues.md 32 keeps it
 #                            out of the pass/fail path until the cause is known.
 #   YOLO_ROS2_BACKLOG_DELAY  source start delay in ms for the backlog case
-#                            (default 12000 = two SPDP intervals, see 清单 32)
+#                            (default 12000 = two SPDP intervals, see compat-issues.md 32)
 #   YOLO_ROS2_BACKLOG_WINDOW seconds to wait for the backlog case (default 600)
 set -u
 
@@ -92,11 +92,16 @@ wait_log() {
 }
 
 kill_all() {
-    for _p in "$1" "$2" "$3"; do
+    # 0 is used as a placeholder for "not started yet", but kill -TERM 0 signals
+    # the caller's whole process group (it would kill this script and its
+    # parent shell before any FAILED line is printed). Skip non-PIDs.
+    for _p in "$@"; do
+        [ "${_p:-0}" -gt 0 ] 2>/dev/null || continue
         kill -TERM "$_p" 2>/dev/null
     done
     sleep 1
-    for _p in "$1" "$2" "$3"; do
+    for _p in "$@"; do
+        [ "${_p:-0}" -gt 0 ] 2>/dev/null || continue
         kill -KILL "$_p" 2>/dev/null
     done
 }
@@ -160,7 +165,7 @@ run_case() {
     }
 
     # A publish can block (2.6 MB payload into a deeper queue hangs the source on
-    # StarryOS, 清单 32). Without this guard the case would sit in the window loop
+    # StarryOS, compat-issues.md 32). Without this guard the case would sit in the window loop
     # for the full timeout, which is indistinguishable from "slow inference".
     wait_log "$_S" SOURCE_PUB 180 || {
         bad "$_name: source never published, publish blocked"
@@ -248,7 +253,7 @@ run_case multi "$MF_FRAMES" "$MF_PERIOD" "$MF_DEPTH" "$MF_WINDOW" 0 0
 if [ "$BP_ENABLE" = "1" ]; then
     run_case backlog "$BP_FRAMES" "$BP_PERIOD" "$BP_DEPTH" "$BP_WINDOW" 3 "$BP_DELAY"
 else
-    echo "backlog case skipped (YOLO_ROS2_BACKLOG=1 to run the burst probe, 清单 32)"
+    echo "backlog case skipped (YOLO_ROS2_BACKLOG=1 to run the burst probe, compat-issues.md 32)"
 fi
 
 echo "===== links ====="

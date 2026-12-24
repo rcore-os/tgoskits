@@ -1,5 +1,5 @@
 #!/bin/sh
-# Container-side entry for the yolo-detect app (see 兼容问题清单 19/20).
+# Container-side entry for the yolo-detect app (see apps/starry/ros2-yolo-notes/compat-issues.md 19/20).
 # Same three environment facts as ros2-crossproc: CARGO_HOME is /opt/cargo,
 # the image ships no crate registry, and rootfs archives are re-downloaded
 # unless TGOS_IMAGE_DOWNLOAD_DIR points at a persistent mount.

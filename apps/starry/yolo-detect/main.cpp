@@ -1,7 +1,7 @@
 // yolo-detect: minimal YOLO11n inference node for StarryOS.
 //
 // Model: yolo11n_320.onnx converted to ncnn (param + bin), static input 320x320.
-// Every numeric step below is fixed by 适配记录/张量契约.md:
+// Every numeric step below is fixed by apps/starry/ros2-yolo-notes/tensor-contract.md:
 //   letterbox(scale-in-pad-114) -> RGB -> /255 -> ncnn -> [84,2100] -> conf 0.25
 //   -> NMS IoU 0.45 -> un-letterbox back to source pixels.
 //
@@ -63,6 +63,11 @@ static bool load_ppm(const char *path, Image &img) {
     if (fscanf(f, "%d", &maxv) != 1 || maxv != 255) {
         printf("error: unsupported ppm maxval %d\n", maxv); fclose(f); return false;
     }
+    // P6 spec: a single whitespace byte separates maxval from the raster.
+    // fscanf stops before it, so consume it explicitly -- otherwise the pixel
+    // buffer starts one byte early (channels rotate, last byte cut).
+    int ws = fgetc(f);
+    if (ws == EOF) { printf("error: truncated ppm header\n"); fclose(f); return false; }
     img.w = vals[0];
     img.h = vals[1];
     img.rgb.resize((size_t)img.w * img.h * 3);

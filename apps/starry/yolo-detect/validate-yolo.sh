@@ -7,7 +7,7 @@
 #   2. running the same frame twice gives byte-identical detection lines, which
 #      is what "detection results are repeatable" (M3) means here.
 #
-# The host baseline lives in 适配记录/张量契约.md; this script only asserts the
+# The host baseline lives in apps/starry/ros2-yolo-notes/tensor-contract.md; this only asserts the
 # shape of the result, the exact boxes are compared offline against ORT.
 set -u
 
@@ -41,7 +41,7 @@ echo "CHECK best_score=$best (expect >=0.80)"
 
 [ "${n1:-0}" -eq 5 ] || { echo "FAIL: expected 5 detections, got ${n1:-0}"; fail=1; }
 [ "${nbus:-0}" -eq 1 ] || { echo "FAIL: expected exactly one class-5 (bus) detection"; fail=1; }
-# The absolute score (0.8352 host-side) is compared against the ORT baseline
+# The absolute score (0.8451 host-side) is compared against the ORT baseline
 # offline; the guest-side criterion is the detection set above, which already
 # pins down the whole pipeline.
 

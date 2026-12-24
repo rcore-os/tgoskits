@@ -1,6 +1,6 @@
 # ros2-minimal — ROS2 (rclcpp + CycloneDDS) 节点在 StarryOS 上的最小运行链路
 
-> 交付文档（项目总结、端到端演示、兼容问题清单 38 条、1D 勘察与实验日志）：https://github.com/zcr-133/oscamp-2026fall-project3-starryos
+> 适配记录（兼容问题清单 39 条、张量契约）在同一 PR 的 [`../ros2-yolo-notes/`](../ros2-yolo-notes/)（文中 `清单 N` 指其中 `compat-issues.md` 第 N 条）；项目总结、端到端演示与实验日志在交付文档仓，链接见 PR 说明与进度 Issue。
 
 项目三 1A 的落地 app。目标不是演示某个话题内容，而是证明 **ROS2 的 C++ 运行时链路能在 StarryOS 用户态跑起来**：
 `rclcpp` 初始化 → DDS 参与者/节点建立 → 发布订阅投递 → 服务请求/响应 → 信号处理与退出。
@@ -55,7 +55,7 @@ EXIT=0（44.41 s）
 2. 二进制必须用 **ReleaseFast**（或任何定义 `NDEBUG` 的优化档）编译：ReleaseSafe 下
    CycloneDDS `q_thread.c:257` 的 `assert(thrst->state == THREAD_STATE_INIT)` 会在新线程里
    偶发失败，被 zig 编成 `unimp` → `Illegal instruction`。详见
-   `适配记录/兼容问题清单.md` 第 10 条。
+   `../ros2-yolo-notes/compat-issues.md` 第 10 条。
 
 ## 已知限制（留给 M2 / 1C）
 
@@ -63,4 +63,4 @@ EXIT=0（44.41 s）
   `Peers` 配置，届时还要验证 StarryOS 侧的源地址选择与 `SO_BINDTODEVICE`。
 - CycloneDDS 只启用单 typesupport（ZigROS 静态链接限制），`rosidl` 动态加载型特性不可用。
 - 二进制来自 `~/zigros/examples/example_node`（zigros `37a16f2`，release 0.3.0）；
-  源码不在本仓库内，重建方法见 `适配记录/日志/` 对应记录。
+  源码不在本仓库内（上游 zigros），重建方法见交付文档仓 `适配记录/日志/` 的对应记录（链接见 PR 说明）。

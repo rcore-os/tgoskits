@@ -1,6 +1,6 @@
 # yolo-detect —— StarryOS 上的 YOLO11n 检测节点（ncnn，单文件静态）
 
-> 交付文档（项目总结、端到端演示、兼容问题清单 38 条、1D 勘察与实验日志）：https://github.com/zcr-133/oscamp-2026fall-project3-starryos
+> 适配记录（兼容问题清单 39 条、张量契约）在同一 PR 的 [`../ros2-yolo-notes/`](../ros2-yolo-notes/)（文中 `清单 N` 指其中 `compat-issues.md` 第 N 条）；项目总结、端到端演示与实验日志在交付文档仓，链接见 PR 说明与进度 Issue。
 
 方向二（AI 推理模型移植）M3 的第一条证据：**检测结果在 StarryOS 上可观测、可重复**。
 一张 810×1080 的 `bus.jpg` 在 QEMU 里跑出与宿主逐位一致的 5 个目标（1 bus + 4 person）。
@@ -19,7 +19,7 @@
 
 ncnn 用 zig c++ 直接编成 **1.42 MB 静态 riscv64-musl 单文件**（`readelf -d` 无 `NEEDED`），形态与 ROS2 节点一致，于是改走这条。
 
-## 链路（与 `适配记录/张量契约.md` 一一对应）
+## 链路（与同仓 `../ros2-yolo-notes/tensor-contract.md` 一一对应）
 
 ```text
 PPM(810x1080) → letterbox(scale 0.2963, pad 40,0, 填充 114) → RGB /255 → NCHW

@@ -96,6 +96,15 @@ bool load_ppm(const char * path, Image & img)
     fclose(f);
     return false;
   }
+  // P6 spec: a single whitespace byte separates maxval from the raster.
+  // fscanf stops before it, so consume it explicitly -- otherwise the pixel
+  // buffer starts one byte early (channels rotate, last byte cut).
+  int ws = fgetc(f);
+  if (ws == EOF) {
+    printf("error: truncated ppm header\n");
+    fclose(f);
+    return false;
+  }
   img.w = vals[0];
   img.h = vals[1];
   img.rgb.resize((size_t)img.w * img.h * 3);
@@ -294,6 +303,7 @@ struct Cli
   int depth = 1;
   int frames = 2;
   int period_ms = 3000;
+  int start_delay_ms = 0;
   float conf = CONF;
   float iou = IOU;
   bool qos_events = false;
@@ -356,6 +366,10 @@ Cli parse_args(int argc, char * argv[], std::vector<char *> & passthrough)
       cli.period_ms = atoi(v.c_str());
       continue;
     }
+    if (take_value(argc, argv, i, "--start-delay-ms", v)) {
+      cli.start_delay_ms = atoi(v.c_str());
+      continue;
+    }
     if (take_value(argc, argv, i, "--conf", v)) {
       cli.conf = (float)atof(v.c_str());
       continue;
@@ -395,8 +409,9 @@ int main(int argc, char * argv[])
   args.push_back(nullptr);
 
   printf(
-    "YOLO_NODE_CONFIG role=%s frames=%d period_ms=%d conf=%.2f iou=%.2f reliability=%s depth=%d\n",
-    cli.role.c_str(), cli.frames, cli.period_ms, cli.conf, cli.iou,
+    "YOLO_NODE_CONFIG role=%s frames=%d period_ms=%d start_delay_ms=%d conf=%.2f iou=%.2f "
+    "reliability=%s depth=%d\n",
+    cli.role.c_str(), cli.frames, cli.period_ms, cli.start_delay_ms, cli.conf, cli.iou,
     cli.reliability.c_str(), cli.depth);
   fflush(stdout);
 
@@ -424,10 +439,15 @@ int main(int argc, char * argv[])
     fflush(stdout);
     auto node = std::make_shared<rclcpp::Node>("camera_source", node_options);
     auto pub = node->create_publisher<yolo_interface::msg::ImageFrame>("camera", qos);
+    const double t_start = now_ms();
     auto timer = rclcpp::create_timer(
       node.get(), node->get_clock(),
       rclcpp::Duration::from_seconds(static_cast<double>(cli.period_ms) / 1000.0),
-      [&, node, pub]() {
+      [&, node, pub, t_start]() {
+        // Publishing before the participants have matched turns a 2.6 MB
+        // reliable sample into tens of seconds of retransmission on StarryOS
+        // (清单 32). Hold the timer until discovery has had its window.
+        if (now_ms() - t_start < static_cast<double>(cli.start_delay_ms)) { return; }
         static int sent = 0;
         if (sent >= cli.frames) {
           printf("SOURCE_DONE frames=%d\n", sent);
@@ -442,8 +462,10 @@ int main(int argc, char * argv[])
         msg.data = img.rgb;
         const double t = now_ms();
         pub->publish(msg);
-        printf("SOURCE_PUB frame_id=%d bytes=%d pub_ms=%.1f\n",
-          sent, (int)msg.data.size(), now_ms() - t);
+        // ts is CLOCK_MONOTONIC, so it is comparable with the detector/monitor
+        // stamps: end-to-end latency is cross-process arithmetic, not a guess.
+        printf("SOURCE_PUB frame_id=%d bytes=%d pub_ms=%.1f ts=%.1f\n",
+          sent, (int)msg.data.size(), now_ms() - t, t);
         fflush(stdout);
         sent++;
       });
@@ -558,7 +580,8 @@ int main(int argc, char * argv[])
           printf("RESULT frame_id=%u cls=%d score=%.4f x1=%.2f y1=%.2f x2=%.2f y2=%.2f\n",
             msg->frame_id, d.cls, d.score, d.x1, d.y1, d.x2, d.y2);
         }
-        printf("RESULT_FRAME frame_id=%u dets=%d\n", msg->frame_id, (int)msg->detections.size());
+        printf("RESULT_FRAME frame_id=%u dets=%d ts=%.1f\n",
+          msg->frame_id, (int)msg->detections.size(), now_ms());
         fflush(stdout);
         done_frames++;
         if (done_frames >= cli.frames) {

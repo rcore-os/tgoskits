@@ -3,8 +3,11 @@
 # StarryOS rootfs overlay.
 #
 # Source binary: built with
-#   ~/zigros/examples/example_node$ zig build -Dtarget=riscv64-linux-musl -Doptimize=ReleaseSafe
-# with `pub_sub_node.want_lto = false` in build.zig (LTO trips a target-abi
+#   ~/zigros/examples/example_node$ zig build -Dtarget=riscv64-linux-musl -Doptimize=ReleaseFast
+# ReleaseFast (NDEBUG) is required, not ReleaseSafe: ReleaseSafe keeps the
+# CycloneDDS q_thread.c:257 assert, which fires intermittently on riscv64
+# (清单 10 in apps/starry/ros2-yolo-notes/compat-issues.md).
+# `pub_sub_node.want_lto = false` in build.zig (LTO trips a target-abi
 # module-flag conflict in ld.lld). The same file is archived in the project at
 # 工作/输出/zigros/ros2_node_riscv64_static.
 set -euo pipefail

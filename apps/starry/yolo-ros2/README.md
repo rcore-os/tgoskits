@@ -1,6 +1,6 @@
 # yolo-ros2 —— 图像话题 → YOLO11n 推理 → 检测结果的跨进程链路
 
-> 交付文档（项目总结、端到端演示、兼容问题清单 38 条、1D 勘察与实验日志）：https://github.com/zcr-133/oscamp-2026fall-project3-starryos
+> 适配记录（兼容问题清单 39 条、张量契约）在同一 PR 的 [`../ros2-yolo-notes/`](../ros2-yolo-notes/)（文中 `清单 N` 指其中 `compat-issues.md` 第 N 条）；项目总结、端到端演示与实验日志在交付文档仓，链接见 PR 说明与进度 Issue。
 
 方向一（ROS2）与方向二（AI 推理）的汇合点：`ros2-crossproc` 证明了「多个 rclcpp 进程能在
 StarryOS 上互相发现并交换话题」，`yolo-detect` 证明了「ncnn 能在 StarryOS 上跑完一张图的
@@ -40,25 +40,33 @@ source (role=source)                detector (role=detector)          monitor (r
 留在 detector 里，推理段才与 `yolo-detect` 的代码路径完全一致（同一份 `resize_bilinear`、
 同一组 `pad_x/pad_y/scale`）。代价是单条消息 2.6 MB —— 见清单 29 的分片实测。
 
-## 构建
+## 构建与重建
 
-ncnn 静态库直接复用 `~/ncnn-build/build-riscv64/src/libncnn.a`（6 分钟编一次，两个 app 共用），
-在 `build.zig` 里以普通系统库接入：
+源码与二进制同源：`src/main.cpp` + `msg/` + `build.zig` + `build.zig.zon`。有两个不在 tgoskits
+仓库内的依赖，路径一律由参数或环境变量给出（源码里没有绝对路径）：
 
-```zig
-node.addIncludePath(.{ .cwd_relative = ncnn_src });     // ncnn-master/src
-node.addIncludePath(.{ .cwd_relative = ncnn_build });   // 生成的 layer_registry.h 等
-node.addLibraryPath(.{ .cwd_relative = ncnn_build });
-node.linkSystemLibrary("ncnn");
-```
+| 依赖 | 获取方式 | 变量 |
+|---|---|---|
+| ZigROS（rclcpp + CycloneDDS） | `git clone https://github.com/zig-robotics/zigros`，`37a16f2`（release 0.3.0） | `ZIGROS_ROOT`（默认 `~/zigros`） |
+| ncnn 静态库（riscv64） | 按 `../yolo-detect/README.md` 的 ncnn 静态库一节构建（zig cc + cmake + ninja） | `NCNN_SRC`（`ncnn-master/src`）、`NCNN_BUILD`（`build-riscv64/src`，含 `libncnn.a` 与 `layer_registry.h`） |
+
+`build.zig` 以普通系统库接入 ncnn（`linkSystemLibrary("ncnn")` + 两条 include path），
+并把 `-Dncnn-src` / `-Dncnn-build`（或对应环境变量）读作路径；`build.zig.zon` 用 path 依赖
+引用 ZigROS。`build-node.sh` 把本目录暂存到 `$ZIGROS_ROOT/examples/` 下的临时目录（这样
+`../../` 才能解析到 ZigROS 根）再编译并 strip：
 
 ```bash
-cd ~/zigros/examples/yolo_node
-zig build -Dtarget=riscv64-linux-musl -Doptimize=ReleaseFast -j8   # 全量 ~3 分钟，增量 ~1 分钟
-riscv64-linux-gnu-strip -o node zig-out/bin/yolo_node              # 119 MB → 5.5 MB
+cd apps/starry/yolo-ros2
+ZIG=/path/to/zig-0.15.1 ./build-node.sh        # → ./node，5.5 MB，readelf -d 无 NEEDED
 ```
 
+等价的手工命令（在暂存目录内）：
+`zig build -Dtarget=riscv64-linux-musl -Doptimize=ReleaseFast -Dncnn-src=$NCNN_SRC -Dncnn-build=$NCNN_BUILD`。
 `-Doptimize=ReleaseFast` 与 ROS2 侧同因（关掉 CycloneDDS 的 `q_thread.c` 断言，清单 10）。
+`prebuild.sh` 会再以 `readelf -d | grep NEEDED` 拒绝动态链接产物。
+
+> 2026-12-25：P6 PPM 头解析修正（`compat-issues.md` 第 39 条）后重新构建了 `node` 与 `yolo`，
+> 并重新生成 `data/expected_det.txt`；`expected_det.txt` 现在是修正后的 5 行（最高 0.8451）。
 
 ## 一个只在「多角色单进程」之外才暴露的坑
 
@@ -125,4 +133,4 @@ StarryOS 一轮的三段时延（`YOLO_TIMING` 来自 detector 进程）：
 进一步印证时延只作量级参考。日志里启动阶段会刷几十条 `user exception ... kind=IllegalInstruction`，
 是 ncnn 的 ruapu CPU 探测（清单 24），不是缺陷，也不影响判据。
 
-日志：`适配记录/日志/yolo-ros2-riscv64-20261202-run1.log` / `…-run2-slow-failed.log` / `…-run3.log`。
+日志：交付文档仓 `适配记录/日志/yolo-ros2-riscv64-20261202-run1.log` / `…-run2-slow-failed.log` / `…-run3.log`（链接见 PR 说明）。
