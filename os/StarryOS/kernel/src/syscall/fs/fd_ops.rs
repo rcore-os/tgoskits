@@ -966,7 +966,8 @@ mod tests {
     #[cfg(axtest)]
     #[axtest::axtest]
     fn proc_pipe_reopen_permission_checks_match_linux() {
-        let (read_end, _write_end) = Pipe::new_owned((1234, 1235));
+        let (read_end, _write_end) =
+            Pipe::new_owned((1234, 1235)).expect("test pipe allocation failed");
         let path = read_end.anonymous_path();
         let stat = path.stat();
 
