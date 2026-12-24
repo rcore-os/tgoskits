@@ -270,12 +270,12 @@ function useInput(id: string, enabled: boolean, stream: boolean) {
       await queue.current;
       if (stamp !== epoch.current) return false;
       const connection = stream
-        ? await openControl(id, () => {
+        ? await openControl(id, (reason) => {
             if (stamp === epoch.current) {
               link.current = null;
               token.current = null;
               setOwned(false);
-              fail("输入连接已断开");
+              fail(reason);
             }
           })
         : null;
@@ -292,8 +292,9 @@ function useInput(id: string, enabled: boolean, stream: boolean) {
       setOwned(true);
       fail("");
       return true;
-    } catch {
-      fail("输入暂不可用");
+    } catch (error) {
+      if (stamp === epoch.current)
+        fail(stream && error instanceof Error ? error.message : "输入暂不可用");
       return false;
     } finally {
       wait(false);

@@ -157,24 +157,42 @@ function receive(
   };
 }
 
-export function openControl(id: string, lost: () => void) {
+const controlErrors: Record<string, string> = {
+  control_busy: "其他人正在控制，请稍后再接管",
+  display_not_ready: "等待画面就绪后再接管",
+  control_lost: "控制权已过期，请重新接管",
+  display_changed: "画面尺寸已变化，请重新接管",
+  input_busy: "输入繁忙，请稍后重试",
+  invalid_input: "设备不支持此输入",
+  session_ended: "设备已停止",
+};
+
+export function openControl(id: string, lost: (reason: string) => void) {
   return new Promise<{ token: string; socket: WebSocket }>(
     (resolve, reject) => {
       const socket = new WebSocket(channel(id, "input"), protocols());
-      const timeout = setTimeout(() => socket.close(), 5000);
+      let claimed = false;
+      const timeout = setTimeout(() => end("接管超时，请重试"), 5000);
+
+      function end(reason: string) {
+        clearTimeout(timeout);
+        socket.onclose = socket.onmessage = null;
+        socket.close();
+        if (claimed) lost(reason);
+        else reject(new Error(reason));
+      }
+
       socket.onopen = () => socket.send(JSON.stringify({ type: "claim" }));
       socket.onmessage = ({ data }) => {
-        const { token } = JSON.parse(data);
+        const { token, error } = JSON.parse(data);
+        if (error) return end(controlErrors[error] ?? "输入暂不可用");
         if (token) {
           clearTimeout(timeout);
+          claimed = true;
           resolve({ token, socket });
         }
       };
-      socket.onclose = () => {
-        clearTimeout(timeout);
-        reject();
-        lost();
-      };
+      socket.onclose = () => end("输入连接已断开，请重新接管");
     },
   );
 }
