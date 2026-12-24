@@ -74,6 +74,7 @@
 //! pmic_spi::set_uv_stepped_verified(750_000);   // verified OPP voltage
 //! ```
 
+use alloc::{format, sync::Arc};
 use core::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -92,9 +93,41 @@ use core::{
 // IRQs enabled; the lock is never taken from an interrupt handler.
 use ax_sync::RawSpinLock;
 use log::{info, warn};
+use rdif_cpufreq::native::{ScmiProxyError, VoltageDomainProxy, install_voltage_domain_proxy};
 use rdif_pinctrl::PinctrlDevice;
+use rdrive::{probe::OnProbeError, register::ProbeFdt};
 
 use crate::mmio::iomap;
+
+crate::model_register!(
+    name: "RK806 SD voltage domain",
+    level: ProbeLevel::PostKernel,
+    priority: ProbePriority::DEFAULT,
+    probe_kinds: &[
+        ProbeKind::Fdt {
+            compatibles: &["rockchip,rk3066-spi"],
+            on_probe: probe
+        }
+    ],
+);
+
+fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
+    let (info, _platform) = probe.into_parts();
+    let is_rk3588_spi2 = info.node.regs().into_iter().any(|reg| {
+        reg.address == RK3588_SPI2_BASE as u64 && reg.size == Some(RK3588_SPI2_SIZE as u64)
+    });
+    if !is_rk3588_spi2 {
+        return Ok(());
+    }
+    if !init() {
+        warn!("pmic_spi: RK806 probe could not bind SPI2; SD voltage mediation unavailable");
+        return Ok(());
+    }
+    if !initialize_voltage_domain() {
+        warn!("pmic_spi: RK806 SD voltage-domain initialization failed");
+    }
+    Ok(())
+}
 
 // ---------------------------------------------------------------------------
 // SPI2 controller (rockchip,rk3066-spi) — spi@feb20000
@@ -186,6 +219,16 @@ const RK806_CMD_READ: u8 = 0x00;
 
 /// RK806 buck-2 (`vdd_cpu_lit_s0`) running-voltage selector register.
 const RK806_BUCK2_ON_VSEL: u8 = 0x1B;
+/// RK806 PLDO5 (`vccio_sd_s0`) running-voltage selector and enable registers.
+const RK806_PLDO5_ON_VSEL: u8 = 0x52;
+const RK806_POWER_EN5: u8 = 0x05;
+/// RK806 `POWER_EN5` uses write-masked bits: the high nibble masks and the low
+/// nibble carries the value. Mainline `ENABLE_MASK(1)` stores the write value
+/// `BIT(5) | BIT(1)` (mask bit 5, value bit 1) for PLDO5.
+const RK806_PLDO5_ENABLE_WRITE: u8 = (1 << 5) | (1 << 1);
+/// Hardware reads back only the low-nibble output enables, so PLDO5 is enabled
+/// when bit 1 reads back set (mask bits 7:4 read as zero).
+const RK806_PLDO5_ENABLED: u8 = 1 << 1;
 
 /// RK806 chip-name / chip-version registers (`rk806-core.c`). They encode
 /// `RK806` as name-high `0x80` and name-low high nibble `0x6`.
@@ -242,6 +285,13 @@ const RK806_VSEL_R2_STEP_UV: u32 = 25_000;
 const RK806_VSEL_R2_MAX_SEL: u8 = 235;
 /// Range-3: selector 236..=255 is a fixed 3_400_000 uV.
 const RK806_VSEL_R3_UV: u32 = 3_400_000;
+/// PLDO/nLDO selector encoding: selector 0 == 500 mV, 12.5 mV per step.
+const RK806_LDO_VSEL_BASE_UV: u32 = 500_000;
+const RK806_LDO_VSEL_STEP_UV: u32 = 12_500;
+const RK806_LDO_VSEL_MAX_SEL: u8 = 231;
+/// SD IO supply (`vccio_sd_s0`) mediated voltage domain and its exact levels.
+pub(crate) const SD_VCCIO_UV: u32 = 3_300_000;
+pub(crate) const SD_VCCIO_LEVELS: [u32; 2] = [1_800_000, SD_VCCIO_UV];
 
 // ---------------------------------------------------------------------------
 // Safety envelope for the A55 rail
@@ -252,9 +302,11 @@ const RK806_VSEL_R3_UV: u32 = 3_400_000;
 /// low OPPs sit at 750 mV; a boot read of ~750 is expected there and is fine.
 pub const A55_MIN_UV: u32 = 675_000;
 /// Maximum single-step magnitude for [`set_uv_stepped_verified`] (25 mV == 4 selectors).
+#[cfg(feature = "rk3588-cpufreq")]
 pub const MAX_STEP_UV: u32 = 25_000;
 /// Settle delay between stepped-lowering writes (>> the 25 mV ramp time at the
 /// DT `regulator-ramp-delay = 12500` uV/us => ~2 us).
+#[cfg(feature = "rk3588-cpufreq")]
 const STEP_SETTLE_US: u64 = 150;
 
 // ---------------------------------------------------------------------------
@@ -460,6 +512,7 @@ impl Rk806Spi {
     }
 
     /// Read the A55 rail only when the same bus still identifies as an RK806.
+    #[cfg(feature = "rk3588-cpufreq")]
     fn verified_buck2_selector(&self) -> Option<u8> {
         let name = self.rk806_read(RK806_CHIP_NAME)?;
         let version = self.rk806_read(RK806_CHIP_VER)?;
@@ -496,12 +549,37 @@ fn vsel_to_uv(sel: u8) -> u32 {
     }
 }
 
+/// Decode an RK806 PLDO/nLDO selector byte to microvolts.
+fn ldo_vsel_to_uv(sel: u8) -> u32 {
+    if sel <= RK806_LDO_VSEL_MAX_SEL {
+        RK806_LDO_VSEL_BASE_UV + u32::from(sel) * RK806_LDO_VSEL_STEP_UV
+    } else {
+        3_400_000
+    }
+}
+
+/// Encode an exact RK806 PLDO/nLDO voltage to its selector byte.
+fn ldo_uv_to_vsel(uv: u32) -> Option<u8> {
+    if uv < RK806_LDO_VSEL_BASE_UV {
+        return None;
+    }
+    let offset = uv - RK806_LDO_VSEL_BASE_UV;
+    if !offset.is_multiple_of(RK806_LDO_VSEL_STEP_UV) {
+        return None;
+    }
+    let selector = offset / RK806_LDO_VSEL_STEP_UV;
+    (selector <= u32::from(RK806_LDO_VSEL_MAX_SEL)).then_some(selector as u8)
+}
+
+/// Recognize the RK806 chip identity from its name/version registers.
+fn valid_rk806_identity(name: u8, version: u8) -> bool {
+    name == 0x80 && (version & 0xf0) == 0x60
+}
+
 /// Recognize an RK806 and an A55 rail selector within this board's OPP window.
 /// A floating/looped-back MISO must never become a plausible voltage read.
 fn valid_identity_and_selector(name: u8, version: u8, selector: u8) -> bool {
-    name == 0x80
-        && (version & 0xf0) == 0x60
-        && (A55_MIN_UV..=950_000).contains(&vsel_to_uv(selector))
+    valid_rk806_identity(name, version) && (A55_MIN_UV..=950_000).contains(&vsel_to_uv(selector))
 }
 
 /// Encode microvolts to an RK806 buck selector byte, range 1 only (500 mV..
@@ -510,6 +588,7 @@ fn valid_identity_and_selector(name: u8, version: u8, selector: u8) -> bool {
 /// range 1 or for any input that does not land exactly on a selector step, so
 /// we never program an approximated voltage. Our OPP nominals (675/750/800 mV)
 /// are all aligned.
+#[cfg(feature = "rk3588-cpufreq")]
 fn uv_to_vsel(uv: u32) -> Option<u8> {
     let r1_max_uv = RK806_VSEL_BASE_UV + u32::from(RK806_VSEL_R1_MAX_SEL) * RK806_VSEL_STEP_UV;
     if uv < RK806_VSEL_BASE_UV || uv > r1_max_uv {
@@ -791,6 +870,7 @@ pub fn init() -> bool {
 
 /// Read the current `vdd_cpu_lit` (A55 rail) voltage in microvolts, or `None`
 /// if the controller is not initialized or the SPI read timed out.
+#[cfg(feature = "rk3588-cpufreq")]
 pub fn get_uv() -> Option<u32> {
     let bus = BusGuard::claim()?;
     let sel = bus.verified_buck2_selector()?;
@@ -805,6 +885,7 @@ pub fn get_uv() -> Option<u32> {
 /// the first write. Each step is at most 25 mV and is followed by a fresh
 /// identity plus selector read-back. A failed step aborts immediately, so the
 /// caller must treat the rail as unknown and keep the clock at a safe setting.
+#[cfg(feature = "rk3588-cpufreq")]
 pub fn set_uv_stepped_verified(target_uv: u32) -> bool {
     if !(A55_MIN_UV..=950_000).contains(&target_uv) {
         warn!("pmic_spi: target {target_uv} uV outside A55 OPP rail window");
@@ -840,7 +921,169 @@ pub fn set_uv_stepped_verified(target_uv: u32) -> bool {
     true
 }
 
+/// Configure the RK806 PLDO5 (`vccio_sd_s0`) SD IO rail to one of its exact
+/// supported levels and confirm enable state and selector through the same SPI
+/// bus and identity checks used for the CPU rail.
+fn set_sd_vccio_verified(target_uv: u32) -> bool {
+    if !SD_VCCIO_LEVELS.contains(&target_uv) {
+        warn!("pmic_spi: SD vccio target {target_uv} uV is not a supported level");
+        return false;
+    }
+    let Some(target_sel) = ldo_uv_to_vsel(target_uv) else {
+        warn!("pmic_spi: SD vccio target {target_uv} uV has no exact selector");
+        return false;
+    };
+    if ldo_vsel_to_uv(target_sel) != target_uv {
+        warn!("pmic_spi: SD vccio selector {target_sel:#x} does not encode {target_uv} uV");
+        return false;
+    }
+    let Some(bus) = BusGuard::claim() else {
+        warn!("pmic_spi: cannot program SD vccio before init or while bus busy");
+        return false;
+    };
+    let dev = &*bus;
+    let (name, version) = (
+        dev.rk806_read(RK806_CHIP_NAME),
+        dev.rk806_read(RK806_CHIP_VER),
+    );
+    match (name, version) {
+        (Some(name), Some(version)) if valid_rk806_identity(name, version) => {}
+        other => {
+            warn!("pmic_spi: RK806 identity read failed before SD vccio setup: {other:?}");
+            return false;
+        }
+    }
+    let Some(current_enable) = dev.rk806_read(RK806_POWER_EN5) else {
+        warn!("pmic_spi: RK806 POWER_EN5 read failed before SD vccio setup");
+        return false;
+    };
+    if !pldo5_enabled(current_enable) && !dev.rk806_write(RK806_POWER_EN5, RK806_PLDO5_ENABLE_WRITE)
+    {
+        warn!("pmic_spi: RK806 POWER_EN5 write timed out for SD vccio setup");
+        return false;
+    }
+    let current_vsel = dev.rk806_read(RK806_PLDO5_ON_VSEL);
+    if current_vsel != Some(target_sel) && !dev.rk806_write(RK806_PLDO5_ON_VSEL, target_sel) {
+        warn!("pmic_spi: RK806 PLDO5 write timed out for SD vccio setup");
+        return false;
+    }
+    let (enable_rb, vsel_rb) = (
+        dev.rk806_read(RK806_POWER_EN5),
+        dev.rk806_read(RK806_PLDO5_ON_VSEL),
+    );
+    match (enable_rb, vsel_rb) {
+        (Some(enable), Some(vsel)) if pldo5_enabled(enable) && vsel == target_sel => {
+            info!(
+                "pmic_spi: SD vccio_sd_s0 = {target_uv} uV (vsel {vsel:#04x}, POWER_EN5 \
+                 {enable:#04x})"
+            );
+            true
+        }
+        other => {
+            warn!(
+                "pmic_spi: SD vccio read-back mismatch (want vsel {target_sel:#04x}, enabled \
+                 PLDO5; got {other:?})"
+            );
+            false
+        }
+    }
+}
+
+/// Read the confirmed current PLDO5 voltage when enabled and in the allowed
+/// mediated level set.
+fn sd_vccio_voltage_verified() -> Option<u32> {
+    let bus = BusGuard::claim()?;
+    let dev = &*bus;
+    let (name, version) = (
+        dev.rk806_read(RK806_CHIP_NAME),
+        dev.rk806_read(RK806_CHIP_VER),
+    );
+    let (name, version) = (name?, version?);
+    if !valid_rk806_identity(name, version) {
+        return None;
+    }
+    let enable = dev.rk806_read(RK806_POWER_EN5)?;
+    if !pldo5_enabled(enable) {
+        return None;
+    }
+    let vsel = dev.rk806_read(RK806_PLDO5_ON_VSEL)?;
+    let voltage = ldo_vsel_to_uv(vsel);
+    SD_VCCIO_LEVELS.contains(&voltage).then_some(voltage)
+}
+
+struct SdVccioVoltageDomainProxy;
+
+impl SdVccioVoltageDomainProxy {
+    fn validate_domain(domain_id: u32) -> Result<(), ScmiProxyError> {
+        if domain_id != 0 {
+            return Err(ScmiProxyError::Denied(format!(
+                "RK806 SD vccio domain {domain_id} is not owned by this host"
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl VoltageDomainProxy for SdVccioVoltageDomainProxy {
+    fn voltage(&self, domain_id: u32) -> Result<u32, ScmiProxyError> {
+        Self::validate_domain(domain_id)?;
+        sd_vccio_voltage_verified()
+            .ok_or_else(|| ScmiProxyError::Firmware("RK806 SD vccio read-back failed".into()))
+    }
+
+    fn set_voltage(&self, domain_id: u32, microvolt: u32) -> Result<u32, ScmiProxyError> {
+        Self::validate_domain(domain_id)?;
+        if !SD_VCCIO_LEVELS.contains(&microvolt) {
+            return Err(ScmiProxyError::Denied(format!(
+                "RK806 SD vccio voltage {microvolt} uV is not in {:?}",
+                SD_VCCIO_LEVELS
+            )));
+        }
+        if !set_sd_vccio_verified(microvolt) {
+            return Err(ScmiProxyError::Firmware(format!(
+                "RK806 SD vccio could not be confirmed at {microvolt} uV"
+            )));
+        }
+        Ok(microvolt)
+    }
+
+    fn restore_default(&self, domain_id: u32) -> Result<(), ScmiProxyError> {
+        Self::validate_domain(domain_id)?;
+        if !set_sd_vccio_verified(SD_VCCIO_UV) {
+            return Err(ScmiProxyError::Firmware(
+                "RK806 SD vccio could not be restored to 3300 mV".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Initialize the real SD IO rail at the safe 3.3 V default and publish the
+/// mediated voltage-domain capability for AxVM guests. Runtime guest requests
+/// use the installed proxy; this function itself runs once during boot probe.
+pub(crate) fn initialize_voltage_domain() -> bool {
+    let rail_ok = set_sd_vccio_verified(SD_VCCIO_UV);
+    let proxy_ok = if rdif_cpufreq::native::voltage_domain_proxy().is_some() {
+        true
+    } else {
+        match install_voltage_domain_proxy(Arc::new(SdVccioVoltageDomainProxy)) {
+            Ok(()) => true,
+            Err(error) => {
+                warn!("pmic_spi: SD vccio voltage-domain proxy installation failed: {error}");
+                false
+            }
+        }
+    };
+    rail_ok && proxy_ok
+}
+
+/// Returns whether `POWER_EN5` readback reports PLDO5 enabled.
+fn pldo5_enabled(enable_readback: u8) -> bool {
+    enable_readback & RK806_PLDO5_ENABLED != 0
+}
+
 /// Write buck-2 `ON_VSEL` and confirm the read-back selector matches.
+#[cfg(feature = "rk3588-cpufreq")]
 fn write_and_verify(dev: &Rk806Spi, sel: u8) -> bool {
     if !dev.rk806_write(RK806_BUCK2_ON_VSEL, sel) {
         warn!("pmic_spi: buck2 vsel write timed out (sel {sel:#04x})");
@@ -862,6 +1105,27 @@ fn write_and_verify(dev: &Rk806Spi, sel: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ldo_vsel_encodes_sd_vccio_working_voltage() {
+        assert_eq!(ldo_vsel_to_uv(0), 500_000);
+        assert_eq!(ldo_vsel_to_uv(0xE0), SD_VCCIO_UV);
+        assert_eq!(ldo_vsel_to_uv(224), SD_VCCIO_UV);
+        assert_eq!(ldo_uv_to_vsel(1_800_000), Some(0x68));
+        assert_eq!(ldo_uv_to_vsel(SD_VCCIO_UV), Some(0xE0));
+        assert_eq!(ldo_vsel_to_uv(0x68), 1_800_000);
+        assert_eq!(SD_VCCIO_LEVELS, [1_800_000, 3_300_000]);
+        assert_eq!(ldo_uv_to_vsel(1_800_001), None);
+        assert_eq!(ldo_uv_to_vsel(0), None);
+        assert_eq!(ldo_vsel_to_uv(0xff), 3_400_000);
+        assert!(valid_rk806_identity(0x80, 0x60));
+        assert!(!valid_rk806_identity(0x81, 0x60));
+        // Board readback reports only the low-nibble output enables.
+        assert!(pldo5_enabled(0x07));
+        assert!(!pldo5_enabled(0x05));
+        assert_eq!(RK806_PLDO5_ENABLE_WRITE, 0x22);
+        assert_eq!(RK806_PLDO5_ENABLED, 0x02);
+    }
 
     #[test]
     fn vsel_decodes_known_opp_nominals() {
@@ -892,6 +1156,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "rk3588-cpufreq")]
     fn uv_encodes_opp_nominals_exactly() {
         assert_eq!(uv_to_vsel(675_000), Some(0x1c));
         assert_eq!(uv_to_vsel(750_000), Some(0x28));
@@ -899,6 +1164,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "rk3588-cpufreq")]
     fn uv_encode_roundtrips_within_range1() {
         for sel in 0..=RK806_VSEL_R1_MAX_SEL {
             let uv = vsel_to_uv(sel);
@@ -907,12 +1173,14 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "rk3588-cpufreq")]
     fn uv_encode_rejects_out_of_range1() {
         assert_eq!(uv_to_vsel(499_000), None);
         assert_eq!(uv_to_vsel(1_600_000), None);
     }
 
     #[test]
+    #[cfg(feature = "rk3588-cpufreq")]
     fn uv_encode_rejects_unaligned_steps() {
         // In-range but not on a 6.25 mV boundary: reject rather than approximate.
         assert_eq!(uv_to_vsel(675_000 + 1), None);
@@ -940,6 +1208,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "rk3588-cpufreq")]
     fn step_size_is_four_selectors() {
         assert_eq!(MAX_STEP_UV / RK806_VSEL_STEP_UV, 4); // 25 mV / 6.25 mV
     }
