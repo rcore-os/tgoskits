@@ -54,6 +54,12 @@ $h='dev-box';$c='/home/user/tgoskits';$p=55900;$j=(ssh -T -o BatchMode=yes $h "c
 
 每个 checkout 或 worktree 有独立的 Studio 实例和工作区 UUID。实例登记、配对状态和 SQLite 数据位于 `.tgos/studio/`。实验配置位于 `.tgos/experiments/NAME/`，运行记录位于 `.tgos/runs/<id>/`。实验目录只保存该实验的独立配置，不应覆盖项目原始 TOML 或其他实验目录。
 
+在「实验配置」中运行交互式 QEMU 实验，进入「运行记录」的 Web Shell 后点击终端即可输入。刷新页面会重新接入正在运行的客户机，并回放最近 256 KiB 串口输出。每次只允许一个页面操作，关闭页面后可以从其他页面重新连接。点击「停止」结束运行。配置了 `shell_check_steps` 的自动检查独占输入。
+
+从真实终端直接运行 `cargo xtask starry qemu --arch x86_64` 时，键盘由本地终端接管。退出后再从网页运行会启动新的客户机。两种入口都将输出保存在运行目录下的 `output.log`。
+
+![刷新页面后，Web Shell 仍能读取 StarryOS 中设置的变量，运行输出也记录了命令结果](web-shell.png)
+
 运行记录中的 `run.json` 保存实际命令、来源、时间、目标和退出状态。页面引用使用 `tgos://workspace/<workspace-uuid>/run/<run-id>` 或计划节点引用，必须先通过 `cargo xtask hardware context` 在当前工作区核对。
 
 ## 计划与证据契约

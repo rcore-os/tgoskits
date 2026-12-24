@@ -98,16 +98,7 @@ pub fn spin_force_release(locked: &AtomicBool, lock_addr: usize, context: u8) {
 
 /// Returns a diagnostic snapshot of an external spin lock word.
 pub fn spin_is_locked(locked: &AtomicBool) -> bool {
-    #[cfg(feature = "smp")]
-    {
-        atomic::spin_is_locked(locked)
-    }
-
-    #[cfg(not(feature = "smp"))]
-    {
-        let _ = locked;
-        false
-    }
+    atomic::spin_is_locked(locked)
 }
 
 /// Acquires an external spin read-write lock through the native state machine.
@@ -190,11 +181,11 @@ impl Drop for PendingContext<'_> {
 }
 
 #[cfg(feature = "lockdep")]
-type LockdepAcquire = lockdep::Lockdep;
+use lockdep::Lockdep as LockdepAcquire;
 
 #[cfg(not(feature = "lockdep"))]
 #[derive(Clone, Copy)]
-struct LockdepAcquire;
+struct LockdepAcquire<'lock>(core::marker::PhantomData<&'lock ()>);
 
 #[derive(Clone, Copy)]
 enum AcquireKind {
@@ -215,10 +206,10 @@ struct BridgeLockdepRequest<'lock> {
     track_task_lock: bool,
 }
 
-fn prepare_spin_lockdep(
-    request: &SpinAcquireRequest<'_>,
+fn prepare_spin_lockdep<'lock>(
+    request: &SpinAcquireRequest<'lock>,
     acquire_kind: AcquireKind,
-) -> LockdepAcquire {
+) -> LockdepAcquire<'lock> {
     #[cfg(feature = "lockdep")]
     {
         prepare_lockdep(BridgeLockdepRequest {
@@ -237,14 +228,14 @@ fn prepare_spin_lockdep(
     #[cfg(not(feature = "lockdep"))]
     {
         let _ = (request, acquire_kind);
-        LockdepAcquire
+        LockdepAcquire(core::marker::PhantomData)
     }
 }
 
-fn prepare_rwlock_lockdep(
-    request: &RwLockAcquireRequest<'_>,
+fn prepare_rwlock_lockdep<'lock>(
+    request: &RwLockAcquireRequest<'lock>,
     acquire_kind: AcquireKind,
-) -> LockdepAcquire {
+) -> LockdepAcquire<'lock> {
     let track_task_lock = match request.mode {
         LOCK_MODE_READ => false,
         LOCK_MODE_WRITE => true,
@@ -268,12 +259,12 @@ fn prepare_rwlock_lockdep(
     #[cfg(not(feature = "lockdep"))]
     {
         let _ = (request, acquire_kind, track_task_lock);
-        LockdepAcquire
+        LockdepAcquire(core::marker::PhantomData)
     }
 }
 
 #[cfg(feature = "lockdep")]
-fn prepare_lockdep(request: BridgeLockdepRequest<'_>) -> LockdepAcquire {
+fn prepare_lockdep(request: BridgeLockdepRequest<'_>) -> LockdepAcquire<'_> {
     LockdepAcquire::prepare_view(LockdepAcquireRequest {
         map: LockdepMapView::new(request.class.class_id, request.class.class_key),
         lock_kind: request.lock_kind,
@@ -288,39 +279,19 @@ fn prepare_lockdep(request: BridgeLockdepRequest<'_>) -> LockdepAcquire {
 }
 
 fn acquire_spin_state(locked: &AtomicBool, lockdep: LockdepAcquire) {
-    #[cfg(feature = "smp")]
-    {
-        atomic::spin_acquire(locked, || {
-            spin_acquire_once_weak_with_lockdep(locked, lockdep)
-        });
-    }
-
-    #[cfg(not(feature = "smp"))]
-    {
-        let _ = locked;
-        finish_lockdep_with_irqsave(lockdep, true);
-    }
+    atomic::spin_acquire(locked, || {
+        spin_acquire_once_weak_with_lockdep(locked, lockdep)
+    });
 }
 
 fn try_acquire_spin_state(locked: &AtomicBool, lockdep: LockdepAcquire) -> bool {
-    #[cfg(feature = "smp")]
-    {
-        let acquired = spin_try_acquire_with_lockdep(locked, lockdep);
-        if !acquired {
-            finish_spin_try_failure(lockdep);
-        }
+    with_lockdep_irqsave(|| {
+        let acquired = atomic::spin_try_acquire_strong(locked);
+        finish_lockdep(lockdep, acquired);
         acquired
-    }
-
-    #[cfg(not(feature = "smp"))]
-    {
-        let _ = locked;
-        finish_lockdep_with_irqsave(lockdep, true);
-        true
-    }
+    })
 }
 
-#[cfg(feature = "smp")]
 fn spin_acquire_once_weak_with_lockdep(locked: &AtomicBool, lockdep: LockdepAcquire) -> bool {
     with_lockdep_irqsave(|| {
         let acquired = atomic::spin_try_acquire_weak(locked);
@@ -331,34 +302,17 @@ fn spin_acquire_once_weak_with_lockdep(locked: &AtomicBool, lockdep: LockdepAcqu
     })
 }
 
-#[cfg(feature = "smp")]
-fn spin_try_acquire_with_lockdep(locked: &AtomicBool, lockdep: LockdepAcquire) -> bool {
-    with_lockdep_irqsave(|| {
-        let acquired = atomic::spin_try_acquire_strong(locked);
-        if acquired {
-            finish_lockdep(lockdep, true);
-        }
-        acquired
-    })
-}
-
 fn release_spin_state(locked: &AtomicBool, lock_addr: usize, context: u8) {
     with_lockdep_irqsave(|| {
         release_spin_lockdep(lock_addr, context, false);
-        #[cfg(feature = "smp")]
         atomic::spin_release(locked);
-        #[cfg(not(feature = "smp"))]
-        let _ = locked;
     });
 }
 
 fn force_release_spin_state(locked: &AtomicBool, lock_addr: usize, context: u8) {
     with_lockdep_irqsave(|| {
         release_spin_lockdep(lock_addr, context, true);
-        #[cfg(feature = "smp")]
         atomic::spin_release(locked);
-        #[cfg(not(feature = "smp"))]
-        let _ = locked;
     });
 }
 
@@ -410,11 +364,6 @@ fn finish_lockdep(lockdep: LockdepAcquire, acquired: bool) {
 
     #[cfg(not(feature = "lockdep"))]
     let _ = (lockdep, acquired);
-}
-
-#[cfg(feature = "smp")]
-fn finish_spin_try_failure(lockdep: LockdepAcquire) {
-    finish_lockdep(lockdep, false);
 }
 
 fn release_spin_lockdep(lock_addr: usize, context: u8, force: bool) {
