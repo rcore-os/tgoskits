@@ -62,6 +62,7 @@ pub trait InterruptibleMutexExt<T: ?Sized> {
     /// `signal_wake_up_state()` sets `TIF_SIGPENDING` and wakes
     /// `TASK_INTERRUPTIBLE`; this predicate is not polled while the task is
     /// asleep.
+    #[track_caller]
     fn lock_interruptible<F>(&self, should_interrupt: F) -> Result<MutexGuard<'_, T>, PiWaitError>
     where
         F: FnMut() -> bool,
@@ -549,6 +550,7 @@ impl MutexBackend {
 }
 
 impl Default for MutexBackend {
+    #[track_caller]
     fn default() -> Self {
         Self::new()
     }
@@ -618,8 +620,71 @@ where
     result.unwrap_or_else(|error| panic!("{operation} failed: {error}"))
 }
 
-/// A safe PI mutex using [`MutexBackend`].
-pub type Mutex<T> = lock_api::Mutex<MutexBackend, T>;
+/// A sleeping PI mutex whose lock class belongs to its initialization site.
+///
+/// The inner mutex owns the data and guard protocol. Using its generic
+/// `new` would initialize every backend at the single `RawMutex::INIT`
+/// definition, merging unrelated lock classes.
+pub struct Mutex<T: ?Sized>(lock_api::Mutex<MutexBackend, T>);
+
+impl<T> Mutex<T> {
+    /// Creates an unlocked mutex, sharing a class across calls at this site.
+    #[track_caller]
+    pub const fn new(value: T) -> Self {
+        Self::from_raw(MutexBackend::new(), value)
+    }
+
+    /// Preserves the lock class and wait mode of an existing backend.
+    pub const fn from_raw(raw: MutexBackend, value: T) -> Self {
+        Self(lock_api::Mutex::from_raw(raw, value))
+    }
+
+    /// Creates a mutex with an explicitly initialized backend.
+    pub const fn const_new(raw: MutexBackend, value: T) -> Self {
+        Self::from_raw(raw, value)
+    }
+
+    /// Returns the protected value through exclusive ownership.
+    pub fn into_inner(self) -> T {
+        self.0.into_inner()
+    }
+}
+
+impl<T: ?Sized> Mutex<T> {
+    /// Returns exclusive access without acquiring the lock.
+    pub fn get_mut(&mut self) -> &mut T {
+        self.0.get_mut()
+    }
+}
+
+impl<T: ?Sized> core::ops::Deref for Mutex<T> {
+    type Target = lock_api::Mutex<MutexBackend, T>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T: Default> Default for Mutex<T> {
+    #[track_caller]
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+
+impl<T> From<T> for Mutex<T> {
+    #[track_caller]
+    fn from(value: T) -> Self {
+        Self::new(value)
+    }
+}
+
+impl<T: ?Sized + core::fmt::Debug> core::fmt::Debug for Mutex<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// A non-send guard returned by [`Mutex`].
 pub type MutexGuard<'a, T> = lock_api::MutexGuard<'a, MutexBackend, T>;
 

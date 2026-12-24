@@ -8,7 +8,12 @@ import {
   SquareTerminal,
 } from "lucide-react";
 import { type State, status } from "../shared/model";
-import { useExperiments, useRuns, time } from "../shared/data";
+import {
+  describeExperiment,
+  useExperiments,
+  useRuns,
+  time,
+} from "../shared/data";
 import { RunRow, Start } from "../shared/Run";
 
 export default function Home({ s }: { s: State }) {
@@ -55,9 +60,7 @@ export default function Home({ s }: { s: State }) {
                 <Link className="grow" to={"/experiments/" + x.name}>
                   {x.name}
                 </Link>
-                <small>
-                  {x.app ?? x.preset} {x.arch}
-                </small>
+                <small>{describeExperiment(x)}</small>
                 {x.error ? (
                   <span role="alert">{x.error}</span>
                 ) : (

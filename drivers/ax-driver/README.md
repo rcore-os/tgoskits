@@ -1,36 +1,17 @@
 # ax-driver
 
-## VirtIO GPU：按部署实例开启事务光标
+## VirtIO GPU 光标探测
 
-默认不公布事务光标层。仅掌握内核构建和虚拟机启动配置的部署方，在确认指定 PCI
-实例的完成语义后，才可在该部署专用的 axbuild 构建配置中加入：
+现有 `ax-driver/virtio-gpu` 默认包含 `virtio-gpu-cursor`。只需主画面的配置可改选
+`ax-driver/virtio-gpu-base`。Cargo 会合并依赖的功能，精简构建还需确认其他依赖
+没有启用完整驱动。原有的编译期 PCI 地址配置已移除。
 
-```toml
-[env]
-TGOS_VIRTIO_GPU_CURSOR_COPY_PCI = "0000:00:08.0"
-```
+PCI 和设备树 MMIO 沿用已有设备枚举。驱动检查一致性 DMA、中断、现代 VirtIO
+布局、输出数量与 queue 1，PCI 还要校验通知地址。缺少光标队列或通知条件时
+只公布主平面。没有可靠 DMA 的设备仍按原规则拒绝初始化。固件无需声明宿主的
+光标复制行为，资源隔离由 [VirtIO GPU 显示事务](../gpu/virtio-gpu/README.md) 保证。
 
-这是编译期承诺，不从 guest 用户环境、内核命令行、PCI ID 或特征位读取。格式为十六进制
-`ssss:bb:dd.f`，只绑定一个完整的 PCI segment/bus/device/function。未设置、空值、格式无效、
-地址不匹配、非 PCI 设备或 cursorq 不可用都不会开启事务光标。不要把启用此选项的内核作为
-可用于任意宿主或拓扑的通用镜像。
-
-部署方必须核实并固定实际 QEMU 构建和设备模型：同一实例在归还 cursorq 描述符前已经处理
-命令，Set 已复制新图，替换或 Hide 已结束对旧图的光标访问。禁止会使此保证失效的迁移、
-热替换或同地址复用。[QEMU v10.2.0 内置 2D 实现][qemu-gpu]可作为源码核对起点；
-`-device` 的名称、地址或版本字符串本身都不是证明。
-
-例如，x86 Q35 可在空闲根总线槽位使用 `-device virtio-gpu-pci,bus=pcie.0,addr=0x08`
-（替换原设备项，不重复添加）。从可信宿主的 QMP `query-pci` 核对总线号、槽位和功能号；
-单 segment 0 的该拓扑对应 `0000:00:08.0`。其他拓扑以实际 segment/BDF 为准，不猜测地址。
-在具备 `lspci` 的 guest 可用 `lspci -Dnn -s 0000:00:08.0` 交叉核对位置。探测成功会记录
-`virtio-gpu: cursor-copy contract bound for PCI …`；这条日志不是事务完成或显示呈现证据。
-
-仅做编译期静态检查时，可用同一个项目命令覆盖未配置和已配置两种构建（不启动 QEMU）：
-
-```sh
-env -u TGOS_VIRTIO_GPU_CURSOR_COPY_PCI cargo xtask clippy --package ax-driver
-TGOS_VIRTIO_GPU_CURSOR_COPY_PCI=0000:00:08.0 cargo xtask clippy --package ax-driver
-```
-
-[qemu-gpu]: https://github.com/qemu/qemu/blob/v10.2.0/hw/display/virtio-gpu.c
+QEMU 可加 `-trace enable=virtio_gpu_*,file=gpu.trace`。在静止桌面内移动鼠标，
+检查 `virtio_gpu_update_cursor` 的 move 记录，并分别统计同一段内的
+`res_xfer_toh_2d`、`set_scanout` 和 `res_flush`。切换指针形状会上传新的
+64×64 图像，需按资源编号与主画面区分。

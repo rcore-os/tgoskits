@@ -38,6 +38,7 @@ const config = {
   },
   themes: ['@docusaurus/theme-mermaid'],
   plugins: [
+    './plugins/clean-html',
     './plugins/catalog',
     './plugins/benchmark',
     [

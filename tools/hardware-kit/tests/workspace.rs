@@ -277,7 +277,7 @@ fn ordinary_execution_links_to_a_node_without_a_device_receipt() {
 }
 
 #[test]
-fn app_selection_is_inert_until_run_and_keeps_its_own_qemu_config() {
+fn interactive_presets_and_application_checks_keep_separate_run_configs() {
     use std::os::unix::fs::PermissionsExt;
 
     let temp = tempfile::tempdir().unwrap();
@@ -287,14 +287,34 @@ fn app_selection_is_inert_until_run_and_keeps_its_own_qemu_config() {
     fs::create_dir_all(&case).unwrap();
     let original = case.join("qemu-x86_64.toml");
     fs::write(&original, "timeout=30").unwrap();
+    let templates = root.join("os/StarryOS/configs/qemu");
+    fs::create_dir_all(&templates).unwrap();
+    let system = templates.join("qemu-x86_64.toml");
+    let settings = r#"args=["-nographic"]
+uefi=true
+timeout=60
+fail_regex=["panic"]
+[[shell_check_steps]]
+shell_cmd="run"
+success_regex=["done"]
+"#;
+    fs::write(&system, settings).unwrap();
     let task = root.join("task");
     fs::write(
         &task,
         r#"#!/bin/sh
 set -eu
 case "$*" in
+  'starry config ls') echo '[{"board":"qemu-x86_64","name":"qemu-x86_64","target":"x86_64-unknown-none"}]' ;;
+  'starry defconfig qemu-x86_64 --output '*) echo 'target="x86_64-unknown-none"' > "$5" ;;
+  'starry qemu --config '*)
+    test "$AXBUILD_NO_SNAPSHOT" = 1
+    grep -q x86_64 "$4"
+    cat "$6" > executed ;;
   'starry app list --kind qemu') printf 'qemu\tqemu/example prebuild\n' ;;
-  'starry app qemu -t qemu/example --arch x86_64 --qemu-config '*) cat "$9" > executed ;;
+  'starry app qemu -t qemu/example --arch x86_64 --qemu-config '*)
+    test "$AXBUILD_NO_SNAPSHOT" = 1
+    cat "$9" > executed ;;
   *) exit 1 ;;
 esac
 "#,
@@ -304,6 +324,7 @@ esac
     let execute = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_tg-studio"))
             .env("TG_XTASK", &task)
+            .env_remove("AXBUILD_NO_SNAPSHOT")
             .env_remove("TG_EXECUTION_DIR")
             .current_dir(root)
             .arg("experiment")
@@ -325,7 +346,30 @@ esac
     };
     assert!(!create("wrong", "aarch64").status.success());
     assert!(create("demo", "x86_64").status.success());
+    let shell = execute(&[
+        "create",
+        "shell",
+        "--os",
+        "starry",
+        "--preset",
+        "qemu-x86_64",
+    ]);
+    assert!(
+        shell.status.success(),
+        "{}",
+        String::from_utf8_lossy(&shell.stderr)
+    );
     assert!(!root.join("executed").exists());
+    assert!(execute(&["run", "shell"]).status.success());
+    let qemu: toml::Table =
+        toml::from_str(&fs::read_to_string(root.join("executed")).unwrap()).unwrap();
+    assert_eq!(
+        serde_json::to_value(qemu).unwrap(),
+        serde_json::json!({
+            "args": ["-nographic", "-snapshot"], "uefi": true, "fail_regex": []
+        })
+    );
+    assert_eq!(fs::read_to_string(system).unwrap(), settings);
     fs::write(root.join(".tgos/experiments/demo/qemu.toml"), "timeout=42").unwrap();
     let run = execute(&["run", "demo"]);
     assert!(
