@@ -46,6 +46,13 @@ x86_64 报告优先级越界 `TCONF`，未接入。
 `/tmp/pr3537-newmain-<用例>-x86_64.log`，其他三架构的 ioprio 日志为
 `/tmp/pr3537-ioprio-group-<架构>.log`。
 
+基于 `dev 5459375dc3` 的最终迁移版本，x86_64 完整 `qemu/system` 通过
+454 项 system 检查，另通过物理读错配置；282 个正式 LTP 条目逐项比对
+无缺漏、额外或重复。日志为 `/tmp/pr3537-system-final-x86_64.log`。
+随后合入 `dev 968bfc55c7`，新增主线 Studio 和 someboot 模块更新。
+合入后 `user-ns-permissions-depth` 在 x86_64 定向 QEMU 通过；日志为
+`/tmp/pr3537-final-userns-latest-main.log`。
+
 主线新增的 `test-user-namespace-ids` 侧重用户命名空间中凭据、proc 映射、
 socket 凭据与 exec 的系统交互；`user-ns-permissions-depth` 则检查映射
 授权与嵌套深度限制。两者的系统交互和限制场景不同，继续分别运行。
