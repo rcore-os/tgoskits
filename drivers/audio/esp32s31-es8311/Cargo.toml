@@ -3,5 +3,3 @@ name = "esp32s31-es8311"
 version = "0.1.0"
 edition = "2024"
 publish = false
-
-[workspace]
