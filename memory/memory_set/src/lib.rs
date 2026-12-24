@@ -1,5 +1,6 @@
 //! Contiguous memory-area bookkeeping and page-table mapping composition.
 #![cfg_attr(not(test), no_std)]
+#![cfg_attr(verus_only, feature(proc_macro_hygiene))]
 #![doc = include_str!("../README.md")]
 
 extern crate alloc;

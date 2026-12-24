@@ -24,7 +24,6 @@ verify = true
 
 [package.metadata.tgoskits.verification]
 features = ["verus"]
-exclusions = ["ax_memory_set::gaps::search::GapSearch::in_tree"]
 
 [[package.metadata.tgoskits.verification.properties]]
 id = "gap_search_request_validation"
@@ -54,6 +53,123 @@ proofs = [
     "ax_memory_set::gaps::verification::in_gap_candidate",
 ]
 note = "gap_search_none_implies_no_candidate"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "gap_tree_search_returns_lowest_candidate"
+production = ["ax_memory_set::gaps::search::GapSearch::in_tree"]
+proofs = [
+    "ax_memory_set::gaps::index_verification::gap_tree_search_returns_lowest_candidate",
+    "ax_memory_set::gaps::index_verification::lemma_link_candidate_width",
+    "ax_memory_set::gaps::index_verification::lemma_link_candidate_lt",
+    "ax_memory_set::gaps::index_verification::lemma_link_candidate_ge",
+    "ax_memory_set::gaps::index_verification::lemma_node_candidate_bounds",
+]
+note = "gap_tree_search_returns_lowest_candidate"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "gap_tree_search_none_implies_no_candidate"
+production = ["ax_memory_set::gaps::search::GapSearch::in_tree"]
+proofs = [
+    "ax_memory_set::gaps::index_verification::gap_tree_search_none_implies_no_candidate",
+    "ax_memory_set::gaps::index_verification::lemma_link_candidate_width",
+    "ax_memory_set::gaps::index_verification::lemma_link_candidate_lt_upper",
+    "ax_memory_set::gaps::index_verification::lemma_node_candidate_false_if_end_le_lower",
+    "ax_memory_set::gaps::index_verification::lemma_node_candidate_false_if_start_ge_upper",
+]
+note = "gap_tree_search_none_implies_no_candidate"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "gap_index_find_returns_lowest_candidate"
+production = ["ax_memory_set::gaps::GapIndex::find"]
+proofs = [
+    "ax_memory_set::gaps::index_verification::gap_index_find_returns_lowest_candidate",
+    "ax_memory_set::gaps::index_verification::gap_tree_search_returns_lowest_candidate",
+    "ax_memory_set::gaps::index_verification::gap_tree_search_none_implies_no_candidate",
+    "ax_memory_set::gaps::index_verification::lemma_index_ok_tree_covers_lt_tail",
+    "ax_memory_set::gaps::index_verification::lemma_in_gap_candidate_bounds",
+    "ax_memory_set::gaps::index_verification::lemma_link_candidate_lt",
+]
+note = "gap_index_find_returns_lowest_candidate"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "gap_index_new_covers_domain"
+production = ["ax_memory_set::gaps::GapIndex::new"]
+proofs = [
+    "ax_memory_set::gaps::index_verification::index_ok",
+    "ax_memory_set::gaps::index_verification::index_free",
+    "ax_memory_set::gaps::index_verification::link_is_none",
+]
+note = "gap_index_new_covers_domain"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "gap_index_occupy_updates_coverage"
+production = ["ax_memory_set::gaps::GapIndex::occupy"]
+proofs = [
+    "ax_memory_set::gaps::index_verification::occupy_updates_coverage",
+    "ax_memory_set::gaps::index_verification::occupy_range_is_free",
+    "ax_memory_set::gaps::index_verification::lemma_covering_interval",
+    "ax_memory_set::gaps::index_verification::lemma_interval_at_start_from_contained",
+    "ax_memory_set::gaps::index_verification::lemma_removed_gap_disjoint",
+    "ax_memory_set::gaps::index_verification::lemma_after_removed_interval_disjoint",
+    "ax_memory_set::gaps::index_verification::lemma_points_below_union",
+    "ax_memory_set::gaps::index_verification::lemma_points_below_subset",
+]
+note = "gap_index_occupy_updates_coverage"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "gap_index_release_updates_coverage"
+production = ["ax_memory_set::gaps::GapIndex::release"]
+proofs = [
+    "ax_memory_set::gaps::index_verification::release_updates_coverage",
+    "ax_memory_set::gaps::index_verification::lemma_release_union_step",
+    "ax_memory_set::gaps::index_verification::lemma_hull_range_covers",
+    "ax_memory_set::gaps::index_verification::lemma_disjoint_from_intervals",
+    "ax_memory_set::gaps::index_verification::lemma_interval_start_exists_option",
+    "ax_memory_set::gaps::index_verification::lemma_new_interval_within_old",
+    "ax_memory_set::gaps::index_verification::lemma_interval_at_start_from_contained",
+    "ax_memory_set::gaps::index_verification::lemma_points_below_union",
+    "ax_memory_set::gaps::index_verification::lemma_points_below_subset",
+]
+note = "gap_index_release_updates_coverage"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "gap_tree_operations_preserve_order_balance_and_coverage"
+production = [
+    "ax_memory_set::gaps::tree::GapNode::insert",
+    "ax_memory_set::gaps::tree::GapNode::remove",
+    "ax_memory_set::gaps::tree::GapNode::take_first",
+    "ax_memory_set::gaps::tree::GapNode::balance",
+    "ax_memory_set::gaps::tree::GapNode::rotate_left",
+    "ax_memory_set::gaps::tree::GapNode::rotate_right",
+    "ax_memory_set::gaps::tree::GapNode::refresh",
+    "ax_memory_set::gaps::tree::GapNode::predecessor",
+    "ax_memory_set::gaps::tree::GapNode::successor",
+    "ax_memory_set::gaps::GapIndex::insert",
+]
+proofs = [
+    "ax_memory_set::gaps::index_verification::insert_ok",
+    "ax_memory_set::gaps::index_verification::insert_root_ok",
+    "ax_memory_set::gaps::index_verification::remove_call_ok",
+    "ax_memory_set::gaps::index_verification::remove_count_ok",
+    "ax_memory_set::gaps::index_verification::take_first_ok",
+    "ax_memory_set::gaps::index_verification::predecessor_ok",
+    "ax_memory_set::gaps::index_verification::successor_ok",
+    "ax_memory_set::gaps::index_verification::node_ordered",
+    "ax_memory_set::gaps::index_verification::node_summary_ok",
+    "ax_memory_set::gaps::index_verification::node_balanced",
+    "ax_memory_set::gaps::index_verification::lemma_points_below_union",
+    "ax_memory_set::gaps::index_verification::lemma_points_above_union",
+    "ax_memory_set::gaps::index_verification::lemma_points_below_subset",
+    "ax_memory_set::gaps::index_verification::lemma_points_below_disjoint",
+    "ax_memory_set::gaps::index_verification::lemma_new_interval_within_old",
+    "ax_memory_set::gaps::index_verification::lemma_interval_at_start_from_contained",
+    "ax_memory_set::gaps::index_verification::lemma_interval_start_exists_option",
+    "ax_memory_set::gaps::index_verification::lemma_height_bound_node",
+    "ax_memory_set::gaps::index_verification::lemma_height_bound_link",
+    "ax_memory_set::gaps::index_verification::lemma_avl_count_lower_node",
+    "ax_memory_set::gaps::index_verification::lemma_count_bound_node",
+]
+note = "gap_tree_operations_preserve_order_balance_and_coverage"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
