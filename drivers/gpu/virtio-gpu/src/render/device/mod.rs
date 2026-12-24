@@ -131,7 +131,6 @@ pub struct VirtIoGpuDevice<T: Transport> {
     outputs: Vec<OutputSnapshot>,
     irq_endpoint: Option<Box<dyn GpuIrqEndpoint>>,
     lost: bool,
-    cursor_copy_completion: bool,
     transactions: Option<transaction::Engine>,
     display_dma: DmaAccessPool,
     render_dma: DmaAccessPool,
@@ -184,7 +183,6 @@ impl<T: Transport> VirtIoGpuDevice<T> {
             outputs,
             irq_endpoint,
             lost: false,
-            cursor_copy_completion: false,
             transactions: None,
             display_dma,
             render_dma,
@@ -263,7 +261,7 @@ impl<T: Transport> VirtIoGpuDevice<T> {
         // command that can use the mapping obtains a coordinated lease.
         let segments = unsafe { self.render_dma.registration_segments(&mapping, direction) }
             .map_err(map_render_dma_error)?;
-        let entries = Self::backing_entries(segments, size)?;
+        let entries = backing_entries(segments, size)?;
         let access = GuestAccess::Commands(None);
         Ok((GuestBacking { mapping, access }, entries))
     }
@@ -282,7 +280,7 @@ impl<T: Transport> VirtIoGpuDevice<T> {
             .render_dma
             .segments(&access)
             .map_err(map_render_dma_error)
-            .and_then(|segments| Self::backing_entries(segments, size));
+            .and_then(|segments| backing_entries(segments, size));
         match entries {
             Ok(entries) => Ok((
                 GuestBacking {
@@ -309,37 +307,6 @@ impl<T: Transport> VirtIoGpuDevice<T> {
             return Err(GpuError::Unsupported);
         }
         Ok(())
-    }
-
-    fn backing_entries(segments: &[DmaSegment], size: usize) -> Result<Vec<BlobMemory>, GpuError> {
-        let mut remaining = size;
-        let mut entries = Vec::new();
-        for segment in segments {
-            if remaining == 0 {
-                break;
-            }
-            let mut address = segment.addr.as_u64();
-            let mut length = segment.len.get().min(remaining);
-            while length > 0 {
-                let part = length.min(u32::MAX as usize);
-                let part_u32 = u32::try_from(part).map_err(|_| GpuError::InvalidArgument)?;
-                let next_address = address
-                    .checked_add(u64::from(part_u32))
-                    .ok_or(GpuError::InvalidArgument)?;
-                entries.try_reserve(1).map_err(|_| GpuError::OutOfMemory)?;
-                entries.push(BlobMemory {
-                    paddr: address,
-                    length: part_u32,
-                });
-                address = next_address;
-                length -= part;
-                remaining -= part;
-            }
-        }
-        if remaining != 0 {
-            return Err(GpuError::InvalidArgument);
-        }
-        Ok(entries)
     }
 
     /// # Safety
@@ -441,6 +408,37 @@ pub(super) fn retire_stopped_pool<T: Transport>(raw: &VirtIoGpu<T>, pool: &mut D
         // SAFETY: Confirmed reset stops every access tracked by this pool.
         unsafe { pool.retire_after_stop(&access) }.expect("lease read from this pool");
     }
+}
+
+fn backing_entries(segments: &[DmaSegment], size: usize) -> Result<Vec<BlobMemory>, GpuError> {
+    let mut remaining = size;
+    let mut entries = Vec::new();
+    for segment in segments {
+        if remaining == 0 {
+            break;
+        }
+        let mut address = segment.addr.as_u64();
+        let mut length = segment.len.get().min(remaining);
+        while length > 0 {
+            let part = length.min(u32::MAX as usize);
+            let part_u32 = u32::try_from(part).map_err(|_| GpuError::InvalidArgument)?;
+            let next_address = address
+                .checked_add(u64::from(part_u32))
+                .ok_or(GpuError::InvalidArgument)?;
+            entries.try_reserve(1).map_err(|_| GpuError::OutOfMemory)?;
+            entries.push(BlobMemory {
+                paddr: address,
+                length: part_u32,
+            });
+            address = next_address;
+            length -= part;
+            remaining -= part;
+        }
+    }
+    if remaining != 0 {
+        return Err(GpuError::InvalidArgument);
+    }
+    Ok(entries)
 }
 
 fn map_render_dma_error(error: DmaAccessError) -> GpuError {
