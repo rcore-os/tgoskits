@@ -69,6 +69,10 @@ impl Shmem {
         }
     }
 
+    /// Resets the shared-memory header to its free, empty state.
+    ///
+    /// Payload bytes are left unchanged; only channel status, flags, length,
+    /// and message header are cleared.
     pub fn reset(&mut self) {
         trace!("Reset SHMEM at {:p}", self.address);
         self.header()
@@ -82,6 +86,11 @@ impl Shmem {
     pub(crate) fn header(&mut self) -> &mut ShmemHeader {
         unsafe { &mut *(self.address.as_ptr() as *mut ShmemHeader) }
     }
+    /// Prepares the shared-memory header and payload for transmittal of `xfer`.
+    ///
+    /// Programs the total length and message header, then copies any TX
+    /// payload. Returns [`ScmiError::ProtocolError`] when the payload does not
+    /// fit in the mapped window.
     pub fn tx_prepare(&mut self, xfer: &Xfer) -> Result<(), ScmiError> {
         self.header().channel_status.set(0);
         self.header().flags.set(0);
@@ -145,10 +154,15 @@ impl Shmem {
         Ok(self.read_payload_u32(offset)? as i32)
     }
 
+    /// Returns a pointer to the payload area following the shared-memory header.
     pub fn payload_ptr(&mut self) -> *mut u8 {
         unsafe { self.address.as_ptr().add(Self::PAYLOAD_OFFSET) }
     }
 
+    /// Copies `buff` into the payload area with volatile writes and a write barrier.
+    ///
+    /// Returns [`ScmiError::ProtocolError`] if the payload would extend beyond
+    /// the mapped shared-memory window.
     pub fn write_payload(&mut self, buff: &[u8]) -> Result<(), ScmiError> {
         self.check_payload_range(0, buff.len())?;
         unsafe {
@@ -161,6 +175,10 @@ impl Shmem {
         Ok(())
     }
 
+    /// Reads payload bytes starting at `skip` into `buff` with volatile reads.
+    ///
+    /// Applies a read barrier after copying. Returns
+    /// [`ScmiError::ProtocolError`] if the requested window is out of range.
     pub fn read_payload(&mut self, buff: &mut [u8], skip: usize) -> Result<(), ScmiError> {
         self.check_payload_range(skip, buff.len())?;
         unsafe {
@@ -196,6 +214,7 @@ impl Shmem {
 }
 
 impl Shmem {
+    /// Device-tree compatible string for ARM SCMI shared-memory nodes.
     pub const COMPATIBLE: &str = "arm,scmi-shmem";
 }
 

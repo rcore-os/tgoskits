@@ -1,8 +1,12 @@
+//! x86_64 boot architecture implementation.
+
 #[macro_use]
 mod _macros;
 
 mod addrspace;
 pub(crate) mod console;
+#[cfg(efi)]
+mod efi;
 pub(crate) mod entry;
 mod head;
 pub(crate) mod irq;
@@ -11,18 +15,19 @@ pub(crate) mod power;
 pub(crate) mod relocate;
 pub(crate) mod trap;
 
-use core::{num::NonZeroU64, ptr::null};
+use core::num::NonZeroU64;
 
 pub(crate) use entry::_secondary_entry;
 pub use paging::Entry;
+pub(crate) use paging::{LOW_RAM, lapic_address, reserve_fixed_resources, visit_boot_mappings};
 pub use relocate::relocate;
 
-use crate::{
-    ArchTrait, DCacheOp,
-    mem::{self, PageTableInfo},
-    power::CpuOnError,
-};
+use crate::{ArchTrait, DCacheOp, mem::PageTableInfo, power::CpuOnError};
 
+#[cfg(efi)]
+pub(crate) const SUPPORTS_UNCACHED_RAM: bool = true;
+
+/// x86_64 implementation of the boot architecture operations.
 pub struct Arch;
 
 impl ArchTrait for Arch {
@@ -30,11 +35,9 @@ impl ArchTrait for Arch {
     type Console = console::Console;
 
     fn _va(paddr: usize) -> *mut u8 {
-        if mem::mmu::is_kernel_relocated() {
-            paddr.wrapping_add(addrspace::PHYS_VIRT_OFFSET) as *mut u8
-        } else {
-            paddr as *mut u8
-        }
+        // EFI computes its final virtual map before CR3 is replaced.
+        // phys_to_virt() selects the live identity mapping during that phase.
+        paddr.wrapping_add(addrspace::PHYS_VIRT_OFFSET) as *mut u8
     }
 
     fn _io(paddr: usize) -> *mut u8 {
@@ -143,9 +146,11 @@ impl ArchTrait for Arch {
         ax_cpu::barrier::data_fence();
     }
 
-    // Safety: `system_table` is forwarded from the EFI stub and must satisfy
-    // the `ArchTrait::efi_enter_kernel` contract.
-    unsafe fn efi_enter_kernel(system_table: *const ::core::ffi::c_void) -> bool {
-        crate::arch::entry::kernel_entry(1, null(), system_table)
+    // The EFI stub has already installed the boot state and exited firmware.
+    unsafe fn efi_enter_kernel(_system_table: *const ::core::ffi::c_void) -> bool {
+        #[cfg(efi)]
+        entry::enter_with_boot_state(crate::source::efi::entry::take_primary_plan());
+        #[cfg(not(efi))]
+        false
     }
 }

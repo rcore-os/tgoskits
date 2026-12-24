@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: MIT
+// Copyright 2026 TheKernel contributors. See ../LICENSE-MIT.
+//! Linux DRM type definitions. Source headers:
+//! `include/drm/drm_device.h`
+
+use core::{
+    ffi::{c_char, c_void},
+    mem::size_of,
+    sync::atomic::AtomicBool,
+};
+
+use crate::compat::drm::{
+    buffer::gem_mapping::Offsets,
+    display::{mode_config_types::DrmModeConfig, vblank_types::DrmVblankCrtc},
+    runtime::types::{Kref, ListHead, Mutex, RawLock, TaskSpinLock},
+    session::{auth_types::DrmMaster, drv_types::DrmDriver, file_types::DrmMinor},
+};
+
+#[repr(C)]
+pub struct DrmWedgeTaskInfo {
+    pub pid: i32,
+    pub comm: [c_char; 16],
+}
+
+#[repr(C, align(8))]
+pub struct DrmDeviceManaged {
+    pub resources: ListHead,
+    pub final_kfree: *mut c_void,
+    pub lock: TaskSpinLock,
+}
+
+#[repr(C, align(8))]
+pub struct DrmDevice {
+    pub r#ref: Kref,
+    pub dev: *mut c_void,
+    pub dma_dev: *mut c_void,
+    pub managed: DrmDeviceManaged,
+    pub driver: *mut DrmDriver,
+    pub dev_private: *mut c_void,
+    pub primary: *mut DrmMinor,
+    pub render: *mut DrmMinor,
+    pub accel: *mut DrmMinor,
+    pub registered: bool,
+    pub master: *mut DrmMaster,
+    pub huge_mnt: *mut c_void,
+    pub driver_features: u32,
+    pub unplugged: AtomicBool,
+    pub master_mutex: Mutex,
+    pub filelist_mutex: Mutex,
+    pub filelist: ListHead,
+    pub vblank_disable_immediate: bool,
+    pub vblank: *mut DrmVblankCrtc,
+    pub vblank_time_lock: RawLock,
+    pub vbl_lock: RawLock,
+    pub max_vblank_count: u32,
+    pub vblank_event_list: ListHead,
+    pub event_lock: RawLock,
+    pub num_crtcs: u32,
+    pub mode_config: DrmModeConfig,
+    pub object_name_lock: Mutex,
+    pub(crate) object_names: crate::compat::drm::session::registry::Registry<
+        crate::compat::drm::buffer::gem_types::DrmGemObject,
+    >,
+    pub(crate) offsets: Option<alloc::boxed::Box<Offsets>>,
+    pub vram_mm: *mut c_void,
+    pub switch_power_state: SwitchPowerState,
+    pub debugfs_root: *mut c_void,
+}
+
+pub type SwitchPowerState = u32;
+
+const _: () = assert!(size_of::<DrmWedgeTaskInfo>() == 20);
+const _: () = assert!(core::mem::offset_of!(DrmWedgeTaskInfo, pid) == 0);
+const _: () = assert!(core::mem::offset_of!(DrmWedgeTaskInfo, comm) == 4);
+const _: () = assert!(size_of::<[c_char; 16]>() == 16);
+
+const _: () = assert!(size_of::<Kref>() == 4);
+
+const _: () = assert!(size_of::<ListHead>() == 16);
+
+const _: () = assert!(size_of::<ListHead>() == 16);
+
+const _: () = assert!(size_of::<ListHead>() == 16);
+
+const _: () = assert!(size_of::<ListHead>() == 16);
+
+const _: () = assert!(size_of::<ListHead>() == 16);
+
+const _: () = assert!(size_of::<SwitchPowerState>() == 4);

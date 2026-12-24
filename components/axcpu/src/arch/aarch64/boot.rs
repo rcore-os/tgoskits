@@ -18,11 +18,17 @@ pub unsafe extern "C" fn jump_to(_entry: crate::VirtAddr, _stack: crate::VirtAdd
 }
 
 impl super::mmu::El1 {
-    /// Installs native EL1 vectors and removes the boot lower-address mapping.
+    /// Installs native EL1 vectors and leaves the active address space alone.
+    ///
+    /// The caller owns the active roots. A boot handoff keeps its dedicated
+    /// empty lower root until the runtime installs a user address space, so
+    /// this must neither retire nor replace either root.
     ///
     /// # Safety
     /// Execute at EL1 with IRQs masked, a valid kernel stack and kernel CPU
-    /// anchor installed. No live mapping may depend on the boot TTBR0_EL1 root.
+    /// anchor installed. The caller must own an address space that keeps the
+    /// CPU-local anchor, the active stack and the vector text mapped; this only
+    /// publishes the runtime vector.
     pub unsafe fn init_trap() {
         #[cfg(feature = "uspace")]
         CNTKCTL_EL1.modify(CNTKCTL_EL1::EL0VCTEN::TrappedNone + CNTKCTL_EL1::EL0PCTEN::TrappedNone);
@@ -30,7 +36,8 @@ impl super::mmu::El1 {
             fn __ax_cpu_vector_el1();
         }
         VBAR_EL1.set(__ax_cpu_vector_el1 as *const () as u64);
-        TTBR0_EL1.set(0);
+        // A vector-base write needs a context synchronization event before the
+        // next exception can use the new base.
         barrier::isb(barrier::SY);
     }
 }

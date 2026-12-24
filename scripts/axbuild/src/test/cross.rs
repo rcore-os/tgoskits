@@ -1,14 +1,11 @@
 use std::{ffi::OsString, path::Path, process::Command};
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use clap::Args;
 
 use crate::{
     context::cross_compile_spec_for_arch_checked,
-    support::{
-        process::{ProcessExt, find_host_binary_candidates},
-        rustup,
-    },
+    support::{process::find_host_binary_candidates, rustup},
 };
 
 const STATIC_RUSTFLAGS: &str = "-C target-feature=+crt-static";
@@ -96,11 +93,41 @@ pub(crate) fn run(args: CrossTestArgs) -> anyhow::Result<()> {
             .iter()
             .map(|(key, value)| (key.as_str(), value.as_os_str())),
     );
-    command.exec().with_context(|| {
+    let output = command.output().with_context(|| {
         format!(
             "failed to run workspace crate tests for `{}` through {}",
             args.arch,
             qemu_runner.display()
         )
-    })
+    })?;
+    print!("{}", String::from_utf8_lossy(&output.stdout));
+    eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    verify_cross_test_output(&args.arch, output.status.success(), &output.stdout)
+}
+
+fn verify_cross_test_output(arch: &str, success: bool, stdout: &[u8]) -> anyhow::Result<()> {
+    if !success {
+        bail!("workspace crate cross-test failed for `{arch}`");
+    }
+    let tests_run = super::std::count_test_cases(stdout);
+    if tests_run == 0 {
+        bail!("cross-test matched no tests for `{arch}`");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cross_test_rejects_zero_matched_tests() {
+        let error = verify_cross_test_output("aarch64", true, b"running 0 tests\n").unwrap_err();
+        assert!(error.to_string().contains("matched no tests"));
+    }
+
+    #[test]
+    fn cross_test_accepts_passing_run_with_executed_tests() {
+        verify_cross_test_output("aarch64", true, b"running 4 tests\n").unwrap();
+    }
 }

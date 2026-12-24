@@ -1,3 +1,9 @@
+//! Realtek RTL8125 PCI Ethernet controller driver.
+//!
+//! The driver initializes RTL8125A/B hardware and exposes link diagnostics,
+//! serialized receive-filter control, and portable RDIF poll groups with
+//! isolated TX and RX queues.
+
 #![no_std]
 
 extern crate alloc;
@@ -122,52 +128,103 @@ impl RxFilter {
     }
 }
 
+/// Silicon revision decoded from the RTL8125 transmit-configuration XID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChipVersion {
+    /// First-generation RTL8125A silicon.
     Rtl8125A,
+    /// Second-generation RTL8125B silicon.
     Rtl8125B,
-    Unknown(u16),
+    /// Unrecognized XID value reported by the controller.
+    Unknown(
+        /// Raw XID value extracted from the transmit configuration register.
+        u16,
+    ),
 }
 
+/// Snapshot of the RTL8125 hardware registers used for status and debugging.
 #[derive(Debug, Clone, Copy)]
 pub struct Rtl8125Status {
+    /// Raw PHY status register; bit 1 reports that the link is up.
     pub phy_status: u8,
+    /// Raw chip-command register containing reset, TX, and RX enable state.
     pub chip_cmd: u8,
+    /// Raw MCU status flags covering OOB, queue-empty, and link-list state.
     pub mcu: u8,
+    /// Pending interrupt status bits.
     pub intr_status: u32,
+    /// Currently enabled interrupt mask bits.
     pub intr_mask: u32,
+    /// Raw receive configuration, including DMA burst and accept filters.
     pub rx_config: u32,
+    /// Raw transmit configuration, including DMA burst and inter-frame gap.
     pub tx_config: u32,
+    /// Raw CPLUS command register with PCI/DMA and checksum options.
     pub cplus_cmd: u16,
+    /// DMA address currently programmed as the receive descriptor base.
     pub rx_desc_base: u64,
 }
 
 impl Rtl8125Status {
+    /// Returns whether the PHY status snapshot reports an active link.
     pub const fn link_up(&self) -> bool {
         phy_status_link_up(self.phy_status)
     }
 }
 
+/// Errors returned while mapping, initializing, or configuring an RTL8125.
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
+    /// The PCI vendor/device pair does not identify an RTL8125 controller.
     #[error("unsupported PCI id {vendor:#06x}:{device:#06x}")]
-    UnsupportedPciId { vendor: u16, device: u16 },
+    UnsupportedPciId {
+        /// PCI vendor identifier read from configuration space.
+        vendor: u16,
+        /// PCI device identifier read from configuration space.
+        device: u16,
+    },
+    /// Mapping the controller register aperture failed.
     #[error("MMIO map failed")]
-    MmioMap(#[from] mmio_api::MapError),
+    MmioMap(
+        /// Underlying MMIO mapping error.
+        #[from]
+        mmio_api::MapError,
+    ),
+    /// A DMA allocation or constraint request failed.
     #[error("DMA allocation failed")]
-    Dma(#[from] dma_api::DmaError),
+    Dma(
+        /// Underlying DMA API error.
+        #[from]
+        dma_api::DmaError,
+    ),
+    /// Neither the backup nor primary MAC register held a valid address.
     #[error("invalid MAC address")]
     InvalidMacAddress,
+    /// The controller reset bit did not clear within its polling budget.
     #[error("hardware reset timed out")]
     ResetTimeout,
+    /// A bounded wait for a hardware transition expired.
     #[error("wait for {operation} timed out")]
-    HardwareTimeout { operation: &'static str },
+    HardwareTimeout {
+        /// Short description of the hardware operation being awaited.
+        operation: &'static str,
+    },
+    /// An OCP transaction was requested for an invalid register address.
     #[error("invalid OCP register address {reg:#x}")]
-    InvalidOcpAddress { reg: u32 },
+    InvalidOcpAddress {
+        /// Rejected 32-bit OCP register address.
+        reg: u32,
+    },
 }
 
+/// Result type returned by RTL8125 operations.
 pub type Result<T> = core::result::Result<T, Error>;
 
+/// An initialized Realtek RTL8125 controller.
+///
+/// The value owns the mapped register window, DMA capability, detected chip
+/// revision, cached link state, and the instance-wide receive-filter guard.
+/// `NetDevice::into_parts` consumes it to publish RDIF control and queue parts.
 pub struct Rtl8125 {
     regs: Regs,
     _mmio: Arc<Mmio>,
@@ -181,10 +238,25 @@ pub struct Rtl8125 {
 }
 
 impl Rtl8125 {
+    /// Returns whether `(vendor, device)` identifies an RTL8125 controller.
+    ///
+    /// The accepted PCI identity is vendor `0x10ec` and device `0x8125`.
     pub fn check_vid_did(vendor: u16, device: u16) -> bool {
         vendor == VENDOR_ID && device == DEVICE_ID_RTL8125
     }
 
+    /// Maps, identifies, and initializes an RTL8125 controller.
+    ///
+    /// `bar_addr` and `bar_size` describe the MMIO aperture; at least the
+    /// complete RTL8125 register window is mapped regardless of smaller
+    /// caller-supplied sizes. Initialization masks interrupts, resets the
+    /// controller, loads a valid MAC address, programs receive/transmit
+    /// defaults, configures the PHY, and caches the initial link state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::MmioMap`] if the register aperture cannot be mapped,
+    /// or any error produced by [`Self::init`].
     pub fn new(
         bar_addr: impl Into<MmioAddr>,
         bar_size: usize,
@@ -229,6 +301,20 @@ impl Rtl8125 {
         Ok(dev)
     }
 
+    /// Resets and programs the controller into a running state.
+    ///
+    /// This masks and acknowledges interrupts, resets the MAC, applies chip
+    /// initialization, loads the primary MAC address, enables DMA addressing,
+    /// programs RX/TX defaults and the receive buffer limit, disables interrupt
+    /// mitigation, starts the MAC, and configures the PHY.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::ResetTimeout`] if reset never completes,
+    /// [`Error::InvalidMacAddress`] if no usable MAC is present,
+    /// [`Error::HardwareTimeout`] if a bounded PHY wait expires, or
+    /// [`Error::InvalidOcpAddress`] if PHY configuration uses a bad OCP
+    /// address.
     pub fn init(&mut self) -> Result<()> {
         self.regs.write_interrupt_mask(0);
         self.ack_events(u32::MAX);
@@ -248,18 +334,22 @@ impl Rtl8125 {
         Ok(())
     }
 
+    /// Returns the six-byte Ethernet MAC address assigned to this controller.
     pub fn mac_address(&self) -> [u8; 6] {
         self.mac
     }
 
+    /// Returns the silicon revision detected during initialization.
     pub fn chip_version(&self) -> ChipVersion {
         self.chip
     }
 
+    /// Reads the PHY status register and returns whether the link is up.
     pub fn poll_link(&self) -> bool {
         self.status().link_up()
     }
 
+    /// Reads and returns a diagnostic snapshot of the hardware registers.
     pub fn status(&self) -> Rtl8125Status {
         read_status(self.regs)
     }

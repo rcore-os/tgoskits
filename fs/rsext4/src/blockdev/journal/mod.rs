@@ -24,7 +24,9 @@ use crate::{
 
 /// Runtime state of the journal proxy.
 pub enum Jbd2RunState {
+    /// Journal proxy is operating in normal commit mode.
     Commit,
+    /// Journal proxy is operating in journal replay mode.
     Replay,
 }
 
@@ -285,6 +287,7 @@ impl<B: BlockIo> Jbd2Dev<B> {
         )
     }
 
+    /// Consumes this journal proxy and returns the underlying block device.
     pub fn into_inner(self) -> B {
         self.inner.into_inner()
     }

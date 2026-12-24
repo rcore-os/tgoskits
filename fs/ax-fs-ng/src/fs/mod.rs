@@ -43,26 +43,30 @@ pub fn new_from_handle(
     new_from_handle_with_kind_readonly(dev, descriptor, kind, readonly)
 }
 
-/// Creates a filesystem using on-demand file I/O.
+/// Creates a filesystem from one prepared immutable file data owner.
 ///
-/// A device backend must retain its own open reference so the source remains
-/// bound until the final filesystem I/O owner has released it.
-/// I/O and flush errors propagate through the filesystem's block-I/O boundary.
+/// Prepare outside namespace/topology/device binding locks. The handle must
+/// retain its actual opened-device lease as well as the native backing owner.
+/// `source_name` is diagnostic text captured by the caller, never an I/O path.
+/// `source_access` must reflect the same binding as `data`, including later
+/// restrictions imposed on the underlying device.
 #[cfg(all(feature = "native-block", feature = "vfs"))]
 pub fn new_from_file(
-    backend: crate::file::FileBackend,
+    data: crate::file::FileDataHandle,
+    source_name: alloc::string::String,
     kind: BlockFilesystemType,
+    source_access: Arc<dyn crate::block_filesystem::BlockSourceAccess>,
     read_only: bool,
 ) -> VfsResult<Filesystem> {
-    let device = crate::block::file_image::FileImageDevice::new(backend, read_only)?;
+    let access = crate::block_filesystem::BlockFilesystemAccess::file(read_only, source_access)?;
+    let device = crate::block::file_image::FileImageDevice::new(data, source_name, read_only)?;
     let region = BlockRegion::from_num_blocks(device.num_blocks());
     block_backend(kind)?.mount(
         crate::filesystem_domain(),
         Box::new(device),
         region,
-        read_only,
+        access,
         crate::block_filesystem::page_cache_host(),
-        None,
     )
 }
 
@@ -100,7 +104,7 @@ pub(crate) fn new_from_handle_with_kind_readonly(
         mounted.and_then(|(kind, mounted)| mounted.upgrade().map(|fs| (kind, fs)))
     {
         if mounted_kind != kind {
-            return Err(axfs_ng_vfs::VfsError::InvalidInput);
+            return Err(axfs_ng_vfs::VfsError::ResourceBusy);
         }
         // Remount updates this shared superblock state. A construction-time
         // snapshot would accept or reject later mounts using stale policy.
@@ -119,17 +123,17 @@ pub(crate) fn new_from_handle_with_kind_readonly(
     let lease = dev
         .open_volume(descriptor, preparation_access)
         .map_err(block_error_to_vfs_error)?;
-    let permissions = lease.permissions();
+    let access =
+        crate::block_filesystem::BlockFilesystemAccess::volume(readonly, lease.permissions())?;
     let backend: Box<dyn FsBlockDevice> = Box::new(lease);
     let filesystem = block_backend(kind)?.mount(
         crate::filesystem_domain(),
         backend,
         region,
-        readonly,
+        access,
         crate::block_filesystem::page_cache_host(),
-        Some(permissions),
     )?;
-    filesystem.set_readonly(readonly || filesystem.is_readonly());
+    filesystem.set_readonly(readonly || filesystem.is_readonly())?;
     let mut registry = NATIVE_FILESYSTEMS.lock();
     registry.push(NativeFilesystem {
         device,

@@ -19,8 +19,9 @@ mod layout;
 mod link;
 mod plan;
 mod registers;
+mod shared_memory;
 
-pub use backing::{BackingAllocation, SharedBackingAllocator, SharedBarBacking};
+pub use backing::SharedBarBacking;
 pub use doorbell::{Doorbell, DoorbellEvent, IvshmemEventSink};
 pub use error::IvshmemError;
 pub use layout::{
@@ -37,6 +38,9 @@ pub use registers::{
     DOORBELL_SOURCE_BITMAP_WORDS, EVENT_STATUS_DOORBELL, EVENT_STATUS_OFFSET,
     EVENT_STATUS_PEER_EPOCH, ID_OFFSET, INTERRUPT_CONTROL_OFFSET, IvshmemRegisters,
     MAXIMUM_PEERS_OFFSET, OUTPUT_SIZE_OFFSET, REGISTER_PAGE_SIZE, STATE_OFFSET,
+};
+pub use shared_memory::{
+    SharedMemory, SharedMemoryGrant, SharedMemoryProvider, SharedMemoryRequest, SharedMemoryType,
 };
 
 /// Shared-memory BAR size of the current device profile.

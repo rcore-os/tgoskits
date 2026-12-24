@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Optional local shortcut for users with a checkout on the browser host.
+set -euo pipefail
+host=${1:?Usage: studio-ssh HOST /absolute/checkout [LOCAL_PORT]}
+root=${2:?Missing checkout path}
+port=${3:-$((20000 + RANDOM % 30000))}
+[[ $host != -* && $root == /* && $root != *$'\n'* ]] || exit 2
+[[ $port =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$port <= 65535 )) || exit 2
+quoted=$(printf '%s' "$root" | sed "s/'/'\\\\''/g")
+studio='"${XDG_DATA_HOME:-$HOME/.local/share}/tgos-studio/current/tg-studio"'
+remote="cd '$quoted' && $studio studio"
+info=$(ssh -T -o BatchMode=yes "$host" "$remote start --json")
+read -r target id < <(printf '%s' "$info" | python3 -c '
+import json,sys,uuid
+data=json.load(sys.stdin)
+print(int(data["port"]),uuid.UUID(data["id"]))')
+url=$(ssh -T -o BatchMode=yes "$host" "$remote ticket --workspace $id --port $target --browser 127.0.0.1:$port")
+ssh -NT -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \
+  -L "127.0.0.1:$port:127.0.0.1:$target" "$host" &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || :' EXIT
+for ((i=0; i<60; i++)); do
+  kill -0 "$pid"
+  if [[ $(curl --noproxy '*' -fs --max-time 2 "http://127.0.0.1:$port/identity") == "$id" ]]; then
+    if [[ $OSTYPE == darwin* ]]; then open "$url"; else xdg-open "$url"; fi
+    wait "$pid"
+    exit 0
+  fi
+  sleep .15
+done
+exit 1

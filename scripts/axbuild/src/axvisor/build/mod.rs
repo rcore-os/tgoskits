@@ -13,8 +13,11 @@ pub use super::config::AxvisorConfig;
 pub const AXVISOR_PACKAGE: &str = "axvisor";
 use ostool::build::config::Cargo;
 
-pub(crate) use self::features::reject_unsupported_nested_platform_features;
 use self::metadata::platform_feature_names;
+pub(crate) use self::{
+    features::reject_unsupported_nested_platform_features,
+    vm_config::expand_env_default_placeholders,
+};
 pub use crate::build::LogLevel;
 use crate::context::{ResolvedAxvisorRequest, WorkspaceContext};
 

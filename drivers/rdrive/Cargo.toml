@@ -18,10 +18,10 @@ ax-sync = { workspace = true }
 ax-lazyinit.workspace = true
 fdt-edit.workspace = true
 fdt-raw.workspace = true
-log = "0.4"
+log.workspace = true
 mmio-api.workspace = true
-paste = "1"
-thiserror = { version = "2", default-features = false }
+paste.workspace = true
+thiserror.workspace = true
 
 pcie.workspace = true
 

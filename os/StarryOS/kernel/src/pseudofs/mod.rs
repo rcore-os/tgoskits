@@ -4,22 +4,24 @@ pub(crate) mod cgroup;
 pub mod debug;
 pub mod dev;
 mod dyn_debug;
-mod mount_types;
+pub(crate) mod mount_types;
 mod mqueue;
 pub(crate) mod proc;
+pub(crate) use proc::{ProcTerminal, StarryLinkResolver, starry_link_resolver};
 pub(crate) mod proc_mountinfo;
+mod static_dir;
 mod sysfs;
 pub(crate) mod usbfs;
 
 use alloc::sync::Arc;
 
-use ax_fs_ng::vfs::{FsContext, current_fs_context};
+use ax_fs_ng::vfs::FsContext;
 pub use axfs_ng_vfs::tree::{
     DirMaker, DirSchema, DirectRwFsFileOps, NodeOpsMux, RwFile, SeqObject, SimpleDir, SimpleDirOps,
     SimpleFile, SimpleFileOperation, SimpleFileOps, SimpleFs, SimpleFsNode, SimpleSymlink,
     SpecialFsFile,
 };
-use axfs_ng_vfs::{AllowAllPolicy, DirEntry, Filesystem, NodePermission};
+use axfs_ng_vfs::{AllowAllPolicy, DirEntry, Filesystem, MetadataUpdate, NodePermission};
 
 pub(crate) use self::mount_types::mqueue_device;
 use crate::StarryResult;
@@ -45,19 +47,36 @@ fn mount_at(fs: &FsContext, path: &str, mount_fs: Filesystem) -> StarryResult<()
     Ok(())
 }
 
+fn shared_tmpfs() -> StarryResult<Filesystem> {
+    let filesystem = axfs_backends::memory::tmpfs();
+    // Configure boot-owned shared directories before publishing their mounts.
+    // Generic RAM filesystems retain their own root-directory policy.
+    filesystem.root_dir().update_metadata(MetadataUpdate {
+        mode: Some(NodePermission::from_bits_truncate(0o1777)),
+        owner: Some((0, 0)),
+        ..Default::default()
+    })?;
+    Ok(filesystem)
+}
+
 /// Mount all filesystems
 pub fn mount_all() -> StarryResult<()> {
     info!("Initialize pseudofs...");
 
-    let fs_context = current_fs_context();
-    let fs = fs_context.lock();
+    let fs = crate::file::fs_snapshot(linux_raw_sys::general::AT_FDCWD)?;
     usbfs::init();
     let root_mount_device = fs.root_dir().mountpoint().device();
     let devtmpfs = dev::new_devfs(root_mount_device)?;
     mount_at(&fs, "/dev", devtmpfs.clone())?;
+    // PTY allocation and slave lookup belong to the mounted devpts instance.
+    mount_at(
+        &fs,
+        "/dev/pts",
+        dev::new_devptsfs(dev::tty::DevPtsOptions::root()),
+    )?;
 
-    mount_at(&fs, "/dev/shm", axfs_backends::memory::tmpfs())?;
-    mount_at(&fs, "/tmp", axfs_backends::memory::tmpfs())?;
+    mount_at(&fs, "/dev/shm", shared_tmpfs()?)?;
+    mount_at(&fs, "/tmp", shared_tmpfs()?)?;
 
     let mqueue = mqueue::new_mqueuefs();
     mount_at(&fs, "/dev/mqueue", mqueue.clone())?;
@@ -75,7 +94,7 @@ pub fn mount_all() -> StarryResult<()> {
     mount_at(&fs, "/sys/kernel/debug", debugfs.clone())?;
 
     drop(fs);
-    mount_types::register(devtmpfs, sysfs, mqueue, debugfs)?;
+    mount_types::register(devtmpfs, mqueue, debugfs)?;
 
     #[cfg(feature = "dev-log")]
     dev::bind_dev_log().expect("Failed to bind /dev/log");

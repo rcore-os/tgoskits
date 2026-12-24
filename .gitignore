@@ -85,3 +85,10 @@ loongarch64-axvisor-guest-tests.md
 /logs/offline-monitor/
 /images/linux-qemu/
 offline-monitor-analysis*.html
+
+/.tgos/studio/
+
+/.tgos/runs/
+/.tgos/experiments/
+/.tgos/plans/
+/tools/hardware-kit/web/test-results/

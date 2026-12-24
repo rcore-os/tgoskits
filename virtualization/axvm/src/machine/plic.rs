@@ -54,5 +54,10 @@ pub enum GuestPlicProfileError {
     WindowSizeOverflow,
     /// The host window does not contain all guest-visible contexts.
     #[error("RISC-V PLIC window {length:#x} is smaller than required size {minimum:#x}")]
-    WindowTooSmall { length: usize, minimum: usize },
+    WindowTooSmall {
+        /// Configured PLIC register window length in bytes.
+        length: usize,
+        /// Minimum window length required for two contexts per vCPU, in bytes.
+        minimum: usize,
+    },
 }

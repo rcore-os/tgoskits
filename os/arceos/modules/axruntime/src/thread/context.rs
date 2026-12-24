@@ -379,11 +379,18 @@ fn create_runtime_context_parts(
     let stack = unsafe { &*ptr::with_exposed_provenance::<RuntimeStack>(stack_handle.into_raw()) };
     let tls_pointer = runtime_tls_pointer(tls_handle);
     let mut context = ax_hal::context::TaskContext::new();
-    context.init(
-        entry as usize,
-        ax_memory_addr::VirtAddr::from(stack.usable_top),
-        ax_hal::context::KernelTlsBase::new(tls_pointer),
-    );
+    // SAFETY: the unpublished task exclusively owns this stack until context
+    // teardown. Heap stacks reserve the initial frame and align both ends to
+    // 16 bytes. Virtual stacks have at least one writable, page-aligned page
+    // above any guard, including when reused from the cache. The runtime
+    // relies on the requested stack size to cover entry and its callees.
+    unsafe {
+        context.init(
+            entry as usize,
+            ax_memory_addr::VirtAddr::from(stack.usable_top),
+            ax_hal::context::KernelTlsBase::new(tls_pointer),
+        );
+    }
     match RuntimeContext::allocate(context, stack_handle, InitialPreemptionState::Enabled) {
         Ok(context) => RuntimeHandleResult::success(context.expose_provenance()),
         Err(status) => RuntimeHandleResult::failure(status),
@@ -549,6 +556,53 @@ pub(super) fn replace_current_user_fp_state(
     // SAFETY: local IRQ exclusion pins the runtime context and CPU-local FPU
     // owner through the task-memory replacement, hardware restore, and owner
     // publication transaction.
+    let result = unsafe {
+        with_current_cpu_pin(|cpu_pin| {
+            let context = current_runtime_context(cpu_pin).map_err(runtime_status_error)?;
+            // SAFETY: this is the current architecture context and IRQ
+            // exclusion prevents concurrent scheduler mutation.
+            let architecture_context = &mut *context.inner.get();
+            architecture_context.replace_user_fp_state(state);
+            Ok(())
+        })
+    };
+    ax_cpu::interrupt::enable_irqs();
+    result
+}
+
+#[cfg(all(target_arch = "aarch64", feature = "fp-simd", feature = "uspace"))]
+pub(super) fn capture_current_user_fp_state() -> Result<ax_hal::cpu::registers::FpState, TaskError>
+{
+    if !ax_cpu::interrupt::irqs_enabled() || ax_hal::irq::in_irq_context() {
+        return Err(TaskError::UnsafeContext);
+    }
+    ax_cpu::interrupt::disable_irqs();
+    // SAFETY: local IRQ exclusion pins the runtime context while the running
+    // task's live hardware FP/SIMD image is copied into a task-owned value.
+    let result = unsafe {
+        with_current_cpu_pin(|cpu_pin| {
+            let context = current_runtime_context(cpu_pin).map_err(runtime_status_error)?;
+            // SAFETY: this is the current architecture context and the IRQ-off
+            // CPU pin excludes scheduler and remote context mutation.
+            let architecture_context = &*context.inner.get();
+            Ok(architecture_context.capture_user_fp_state())
+        })
+    };
+    ax_cpu::interrupt::enable_irqs();
+    result
+}
+
+#[cfg(all(target_arch = "aarch64", feature = "fp-simd", feature = "uspace"))]
+pub(super) fn replace_current_user_fp_state(
+    state: ax_hal::cpu::registers::FpState,
+) -> Result<(), TaskError> {
+    if !ax_cpu::interrupt::irqs_enabled() || ax_hal::irq::in_irq_context() {
+        return Err(TaskError::UnsafeContext);
+    }
+    ax_cpu::interrupt::disable_irqs();
+    // SAFETY: local IRQ exclusion pins the runtime context through the
+    // task-image replacement and the hardware restore, so a switch-out cannot
+    // observe or save a half-installed user FP/SIMD image.
     let result = unsafe {
         with_current_cpu_pin(|cpu_pin| {
             let context = current_runtime_context(cpu_pin).map_err(runtime_status_error)?;

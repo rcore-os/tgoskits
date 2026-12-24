@@ -46,7 +46,7 @@ for a in x86_64 aarch64 riscv64 loongarch64; do
     printf '/lib\n/usr/lib\n' > "/etc/ld-musl-$a.path" 2>/dev/null || true
 done
 # Alpine's llvm22 package installs the canonical unversioned tools under /usr/lib/llvm22/bin;
-# clang/clang++ and the lld linkers land in /usr/bin.
+# clang/clang++ live there too; only the lld linkers land in /usr/bin.
 LLVMBIN=/usr/lib/llvm22/bin
 export PATH=$LLVMBIN:/usr/bin:/bin:/usr/sbin:/sbin
 export HOME=/root

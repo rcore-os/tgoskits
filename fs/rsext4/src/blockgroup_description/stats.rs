@@ -6,11 +6,17 @@ use crate::bmalloc::BGIndex;
 /// Derived statistics for one block group descriptor.
 #[derive(Debug, Clone, Copy)]
 pub struct BlockGroupStats {
+    /// Zero-based index of the block group within the filesystem.
     pub group_idx: BGIndex,
+    /// Number of currently free data blocks in the group.
     pub free_blocks: u32,
+    /// Number of currently free inodes in the group.
     pub free_inodes: u32,
+    /// Number of directory inodes allocated in the group.
     pub used_dirs: u32,
+    /// Number of inode-table entries that remain unused.
     pub itable_unused: u32,
+    /// Raw `bg_flags` initialization and status bits from the descriptor.
     pub flags: u16,
 }
 

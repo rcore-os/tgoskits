@@ -4,9 +4,16 @@ mod multi;
 use core::num::NonZero;
 
 use ax_api::task as api;
+pub use ax_api::task::{AxCpuMask, RtPriority, SchedulePolicy};
 pub use multi::*;
 
 pub use crate::time::periodic::{PeriodicSleepError, PeriodicSleepOutcome, sleep_periodic};
+/// Sets the scheduling policy and parameters of the current thread.
+///
+/// See [`ax_api::task::ax_set_current_policy`] for context and error semantics.
+pub fn set_current_policy(policy: api::SchedulePolicy) -> crate::StdResult {
+    Ok(api::ax_set_current_policy(policy)?)
+}
 
 /// Current thread gives up the CPU time voluntarily, and switches to another
 /// ready thread.
@@ -31,7 +38,7 @@ pub fn sleep(dur: core::time::Duration) {
 /// The deadline is measured against the monotonic clock.
 #[track_caller]
 pub fn sleep_until(deadline: ax_api::time::AxTimeValue) {
-    api::ax_sleep_until(deadline);
+    api::ax_sleep_until(deadline).expect("invalid sleep deadline or scheduler context");
 }
 
 /// Returns an estimate of the default amount of parallelism a program should use.

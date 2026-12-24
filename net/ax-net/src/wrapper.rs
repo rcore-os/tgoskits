@@ -23,7 +23,7 @@
 //! scoped to direct socket access and avoid waking tasks or acquiring the outer
 //! service lock while it is held.
 
-use alloc::{vec, vec::Vec};
+use alloc::{sync::Arc, vec, vec::Vec};
 
 use ax_sync::Mutex;
 use hashbrown::HashMap;
@@ -33,7 +33,7 @@ use smoltcp::{
     wire::IpAddress,
 };
 
-use crate::{NetError, NetResult, addr::listen_addrs_conflict};
+use crate::{NetError, NetResult, addr::listen_addrs_conflict, udp::receive::UdpIngress};
 
 /// One UDP bind ownership record. Several records share a port only when every
 /// binder requested SO_REUSEPORT on the identical local address, mirroring
@@ -50,6 +50,8 @@ struct UdpBoundEntry {
 pub(crate) struct SocketSetWrapper<'a> {
     /// The shared smoltcp socket set.
     pub inner: Mutex<SocketSet<'a>>,
+    /// Private UDP ingress handoff owned by this socket-set handle space.
+    pub udp_ingress: Arc<UdpIngress>,
     /// UDP bind ownership tracked with Linux-style wildcard/reuseport conflicts.
     udp_binds: Mutex<HashMap<u16, Vec<UdpBoundEntry>>>,
 }
@@ -59,6 +61,7 @@ impl<'a> SocketSetWrapper<'a> {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(SocketSet::new(vec![])),
+            udp_ingress: Arc::new(UdpIngress::new()),
             udp_binds: Mutex::new(HashMap::new()),
         }
     }

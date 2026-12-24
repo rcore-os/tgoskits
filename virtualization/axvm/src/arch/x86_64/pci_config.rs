@@ -6,7 +6,9 @@ use axdevice::*;
 use axdevice_base::{ControllerInputId, InterruptControllerId, InterruptSharing, InterruptTrigger};
 
 pub(super) const PCI_HOST_NODE: &str = "pci-host";
-pub(super) const PCI_ECAM_BASE: u64 = 0xb000_0000;
+// OVMF uses PcdPciExpressBaseAddress before a guest OS can read MCFG.
+// Keep the sole virtual ECAM frontend at that address for every boot mode.
+pub(super) const PCI_ECAM_BASE: u64 = 0xe000_0000;
 pub(super) const PCI_ECAM_SIZE: u64 = 0x1000_0000;
 pub(super) const PCI_MEMORY_BASE: u64 = 0xc000_0000;
 pub(super) const PCI_MEMORY_SIZE: u64 = 0x1000_0000;
@@ -54,7 +56,7 @@ struct X86PciHostModel {
 
 impl DeviceModel for X86PciHostModel {
     fn requirements(&self) -> DeviceManagerResult<DeviceRequirements> {
-        DeviceRequirements::new()
+        let requirements = DeviceRequirements::new()
             .with_pio(
                 ResourceSlot::new(CONFIG_SLOT)?,
                 X86PciConfigFrontend::PORT_SIZE,
@@ -72,7 +74,8 @@ impl DeviceModel for X86PciHostModel {
                 PCI_MEMORY_SIZE,
                 PCI_MEMORY_SIZE,
                 ResourceRequest::Fixed(PCI_MEMORY_BASE),
-            )
+            )?;
+        Ok(requirements)
     }
 
     fn firmware(&self) -> DeviceFirmwareSpec {
@@ -231,7 +234,13 @@ mod tests {
             runtime.try_read(&ecam_access).unwrap(),
             Some(PCIEXBAR_VALUE)
         );
-        assert!(runtime.try_write(&ecam_access, 0, None).unwrap());
+        assert!(
+            runtime
+                .try_write(&ecam_access, 0, None)
+                .unwrap()
+                .require_complete()
+                .unwrap()
+        );
         assert_eq!(
             runtime.try_read(&ecam_access).unwrap(),
             Some(PCIEXBAR_VALUE)

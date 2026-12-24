@@ -194,13 +194,6 @@ pub(crate) fn resolve_published_mutation<R>(
     operation_result
 }
 
-pub(crate) fn resolve_confirmed_mutation<R>(
-    operation_result: crate::MmResult<R>,
-    shootdown_result: crate::MmResult,
-) -> crate::MmResult<R> {
-    shootdown_result.and(operation_result)
-}
-
 #[cfg(test)]
 mod tests {
     use alloc::{rc::Rc, vec, vec::Vec};
@@ -292,18 +285,5 @@ mod tests {
         );
 
         assert_eq!(result, Ok(17));
-    }
-
-    #[test]
-    fn confirmed_mutation_reports_failed_confirmation() {
-        let result = resolve_confirmed_mutation(
-            Ok(17usize),
-            Err(crate::MmError::TlbShootdown(TlbShootdownError::Timeout)),
-        );
-
-        assert_eq!(
-            result,
-            Err(crate::MmError::TlbShootdown(TlbShootdownError::Timeout))
-        );
     }
 }

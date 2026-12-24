@@ -457,6 +457,15 @@ impl RunSignals {
 
     /// Wakes one registered vCPU from ordinary task context.
     pub(crate) fn kick(&self, vcpu_id: usize) -> Result<(), SignalError> {
+        #[cfg(all(target_arch = "aarch64", feature = "rt-trace"))]
+        {
+            use ax_std::os::arceos::modules::ax_runtime::rt_trace::{Event, record};
+            record(
+                Event::VcpuKick,
+                self.run_id().vm().vm_id() as u64,
+                vcpu_id as u64,
+            );
+        }
         let Some(slot) = self.slot(vcpu_id) else {
             return Err(SignalError::InvalidTarget);
         };

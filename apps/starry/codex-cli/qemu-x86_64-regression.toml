@@ -1,0 +1,28 @@
+# Opt-in mock API suite. The selected scenarios share one guest and one server.
+args = [
+    "-machine", "q35",
+    "-nographic",
+    "-m", "2G",
+    "-device", "nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",
+    "-drive", "id=disk0,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-x86_64-alpine.img",
+    "-device", "virtio-net-pci,netdev=net0",
+    "-netdev", "user,id=net0",
+]
+uefi = true
+to_bin = true
+fail_regex = [
+    "(?m)^CODEX_REGRESSION_WORKSPACE_FAILED\\s*$",
+    "(?i)\\bpanic(?:ked)?\\b",
+    "(?i)page fault",
+    "(?i)segmentation fault",
+    "(?i)codex.*fatal",
+    "No such process",
+    "sys_prctl: unsupported option 23",
+]
+timeout = 420
+
+[[shell_check_steps]]
+shell_prefix = "root@starry:"
+# Keep the failure marker out of the echoed command on the serial console.
+shell_cmd = "(. /etc/codex-test-env && sh /usr/libexec/codex-cli/suite.sh) || printf 'CODEX_REGRESSION_WORKSPACE_%s\\n' FAILED"
+success_regex = ["(?m)^CODEX_REGRESSION_WORKSPACE_PASSED\\s*$"]

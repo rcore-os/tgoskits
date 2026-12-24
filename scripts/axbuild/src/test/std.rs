@@ -12,6 +12,9 @@ pub(crate) struct StdTestArgs {
     /// Run std tests only for workspace packages affected since the git ref
     #[arg(long, value_name = "REF")]
     pub(crate) since: Option<String>,
+    /// Fall back to the full std test whitelist when `--since` is empty or unavailable
+    #[arg(long)]
+    pub(crate) fallback_full: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -48,13 +51,26 @@ const AX_DRIVER_FEATURE_PROFILES: &[PackageFeatureProfile] = &[
         no_default_features: false,
         features: &["host-test", "rockchip-sdhci"],
     },
+    // Exercises the instance-DMA VirtIO block queue and its protocol tests.
+    PackageFeatureProfile {
+        name: "host-test+virtio-blk",
+        no_default_features: false,
+        features: &["host-test", "virtio-blk"],
+    },
+    // Exercises the VirtIO network consumer and its protocol
+    // tests.
+    PackageFeatureProfile {
+        name: "host-test+virtio-net",
+        no_default_features: false,
+        features: &["host-test", "virtio-net"],
+    },
 ];
 
-// Exercise the rdif implementation under its real feature profile.
+// Exercise the managed VirtIO GPU implementation under its real feature profile.
 const VIRTIO_GPU_FEATURE_PROFILES: &[PackageFeatureProfile] = &[PackageFeatureProfile {
-    name: "rdif",
+    name: "render",
     no_default_features: false,
-    features: &["rdif"],
+    features: &["render"],
 }];
 
 const ACPICA_FEATURE_PROFILES: &[PackageFeatureProfile] = &[PackageFeatureProfile {
@@ -242,16 +258,23 @@ pub(crate) fn run_std_test_command(args: &StdTestArgs) -> anyhow::Result<()> {
     let packages = match args.since.as_deref() {
         None => all_packages,
         Some(since) => {
-            let workspace_packages = workspace_packages(&metadata);
-            let selection = crate::support::git::select_incremental_packages(
-                &workspace_root,
-                &metadata,
-                &workspace_packages,
-                since,
-            )
-            .unwrap_or_else(|error| IncrementalPackageSelection::Full {
-                reason: format!("incremental std test selection failed: {error:#}"),
-            });
+            let since = since.trim();
+            let selection = if since.is_empty() && args.fallback_full {
+                IncrementalPackageSelection::Full {
+                    reason: "incremental base ref is empty".to_string(),
+                }
+            } else {
+                let workspace_packages = workspace_packages(&metadata);
+                crate::support::git::select_incremental_packages(
+                    &workspace_root,
+                    &metadata,
+                    &workspace_packages,
+                    since,
+                )
+                .unwrap_or_else(|error| IncrementalPackageSelection::Full {
+                    reason: format!("incremental std test selection failed: {error:#}"),
+                })
+            };
             match &selection {
                 IncrementalPackageSelection::Packages { changed, affected } => println!(
                     "incremental std tests since {since}: changed [{}], affected [{}]",
@@ -419,11 +442,10 @@ fn package_feature_profiles(package: &str) -> Option<&'static [PackageFeaturePro
         | "axfs-ng-vfs"
         | "scope-local"
         | "ax-sync"
-        | "ax-display"
-        | "ax-drm"
         | "ax-input"
         | "ax-ipi"
         | "ax-log"
+        | "ax-task"
         | "ax-runtime"
         | "ax-std"
         | "ax-api"
@@ -431,7 +453,8 @@ fn package_feature_profiles(package: &str) -> Option<&'static [PackageFeaturePro
         | "rdrive"
         | "ax-net"
         | "dma-api"
-        | "buddy-slab-allocator" => Some(HOST_TEST_FEATURE_PROFILES),
+        | "buddy-slab-allocator"
+        | "ax-graphics" => Some(HOST_TEST_FEATURE_PROFILES),
         "axvm" => Some(AXVM_FEATURE_PROFILES),
         "rsext4" => Some(RSEXT4_FEATURE_PROFILES),
         "ax-fs-ng" => Some(AX_FS_NG_FEATURE_PROFILES),
@@ -513,7 +536,7 @@ impl CargoRunner for ProcessCargoRunner {
     }
 }
 
-fn count_test_cases(output: &[u8]) -> usize {
+pub(crate) fn count_test_cases(output: &[u8]) -> usize {
     String::from_utf8_lossy(output)
         .lines()
         .filter_map(|line| {
@@ -630,9 +653,9 @@ mod tests {
     #[test]
     fn profile_invocation_contains_only_real_feature_selection() {
         let profile = PackageFeatureProfile {
-            name: "rdif",
+            name: "render",
             no_default_features: true,
-            features: &["rdif"],
+            features: &["render"],
         };
 
         assert_eq!(
@@ -643,7 +666,7 @@ mod tests {
                 "alpha",
                 "--no-default-features",
                 "--features",
-                "rdif"
+                "render"
             ]
         );
     }

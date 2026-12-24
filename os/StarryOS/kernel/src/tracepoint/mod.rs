@@ -905,38 +905,8 @@ pub fn init_tracing_dir(fs: Arc<SimpleFs>) -> DirMaker {
 
 #[cfg(all(test, not(axtest)))]
 mod tests {
-    use std::{
-        alloc::{GlobalAlloc, Layout, System},
-        cell::Cell,
-    };
-
     use super::*;
-
-    #[global_allocator]
-    static ALLOCATOR: AuditAllocator = AuditAllocator;
-
-    std::thread_local! {
-        static AUDIT_ENABLED: Cell<bool> = const { Cell::new(false) };
-        static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
-    }
-
-    struct AuditAllocator;
-
-    // SAFETY: every operation delegates to the system allocator with the
-    // original pointer and layout. Thread-local counters are observational.
-    unsafe impl GlobalAlloc for AuditAllocator {
-        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            let pointer = unsafe { System.alloc(layout) };
-            if !pointer.is_null() {
-                count_allocation();
-            }
-            pointer
-        }
-
-        unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-            unsafe { System.dealloc(pointer, layout) };
-        }
-    }
+    use crate::host_alloc::audit_allocations;
 
     #[test]
     fn trace_ingress_is_bounded_fifo_and_preserves_payload() {
@@ -970,24 +940,5 @@ mod tests {
         });
 
         assert_eq!(allocations, 0);
-    }
-
-    fn audit_allocations(operation: impl FnOnce()) -> usize {
-        AUDIT_ENABLED.with(|enabled| {
-            assert!(!enabled.replace(true));
-            ALLOCATIONS.with(|allocations| allocations.set(0));
-            operation();
-            enabled.set(false);
-            ALLOCATIONS.with(Cell::get)
-        })
-    }
-
-    fn count_allocation() {
-        let enabled = AUDIT_ENABLED.try_with(Cell::get).unwrap_or(false);
-        if enabled {
-            let _ = ALLOCATIONS.try_with(|allocations| {
-                allocations.set(allocations.get() + 1);
-            });
-        }
     }
 }

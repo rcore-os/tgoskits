@@ -6,8 +6,9 @@
 
 - `integration_test.rs`
   常规集成测试，覆盖全局分配器、Buddy、Slab 以及多模块协同行为。
-- `dma32_pages_test.rs`
-  低地址页分配相关测试。
+- `page_constraints_test.rs`
+  受限页分配测试：半开物理范围、相互独立并可能互相矛盾的物理/虚拟对齐、
+  多个区段的放置偏好，以及释放后的合并恢复。
 - `stress_test.rs`
   长时间随机、耗尽恢复、碎片化恢复，以及真实多线程跨 CPU 压力测试。
   这些测试默认使用 `#[ignore]`，不会进入常规 `cargo test` 路径。
