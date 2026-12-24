@@ -342,13 +342,28 @@ static void check_threads_and_groups(void)
     void *result = NULL;
     CHECK(pthread_join(sibling, &result) == 0 && !result, "sibling completes without affecting leader context");
     close(commands[0]); close(commands[1]); close(replies[0]); close(replies[1]);
-    CHECK_RET(io_set(WHO_THREAD, 0, 0), 0, "reset priority before scheduler-derived class query");
+}
+
+/* Only the leader remains in this private process group. Query both the
+ * raw thread setting and the class derived for group selection. */
+static void check_scheduler_defaults(void)
+{
+    CHECK_RET(io_set(WHO_THREAD, 0, 0), 0, "clear explicit priority before policy changes");
     struct sched_param parameter = {0};
     CHECK_RET(syscall(SYS_sched_setscheduler, 0, SCHED_IDLE, &parameter), 0,
               "prepare idle CPU policy for default I/O class");
     CHECK_RET(io_get(WHO_GROUP, 0), IO_VALUE(CLASS_IDLE, 4), "effective I/O class follows idle CPU policy");
+
+    parameter.sched_priority = 1;
+    CHECK_RET(syscall(SYS_sched_setscheduler, 0, SCHED_FIFO, &parameter), 0,
+              "switch to realtime CPU scheduling");
+    CHECK_RET(io_get(WHO_THREAD, 0), 0, "realtime policy leaves raw I/O priority unset");
+    CHECK_RET(io_get(WHO_GROUP, 0), IO_VALUE(CLASS_RT, 4), "group derives realtime I/O class");
+
+    parameter.sched_priority = 0;
     CHECK_RET(syscall(SYS_sched_setscheduler, 0, SCHED_OTHER, &parameter), 0,
               "restore normal CPU policy after default class query");
+    CHECK_RET(io_get(WHO_GROUP, 0), IO_VALUE(CLASS_BE, 4), "normal policy restores best-effort I/O class");
 }
 
 static int set_caps(uint64_t permitted)
@@ -560,6 +575,7 @@ static int isolated_suite(void *unused)
     CHECK_RET(io_set(WHO_THREAD, 0, 0), 0, "prepare fork with no inherited context");
     fork_check(no_context_child, "absent-context CLONE_IO behavior is isolated");
     check_threads_and_groups();
+    check_scheduler_defaults();
     fork_check(inherited_group_namespace_child, "PGRP membership and USER PID visibility remain distinct");
     fork_check(unprivileged_checks, "ordinary user permissions and USER selection match Linux");
     fork_check(capability_checks, "capability subset permission remains enforced");
