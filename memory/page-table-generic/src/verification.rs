@@ -1510,4 +1510,261 @@ pub proof fn lemma_level_span_levels(page_size: int, level_bits: Seq<usize>, lev
     }
 }
 
+pub proof fn witness_mapping_accepts_partial_page() {
+    assert(mapping_request_valid(4096, 0, 0, 4097));
+    assert(rounded_page_size(4097, 4096) == 8192);
+    assert(mapping_request_valid(4096, 4096, 8192, 4097));
+    assert(mapping_request_valid(16384, 0, 0, 16385));
+    assert(rounded_page_size(16385, 16384) == 32768);
+}
+
+pub proof fn witness_mapping_rounded_size_overflow() {
+    let size = usize::MAX as int;
+    assert(rounded_page_size(size, 4096) > usize::MAX as int);
+    assert(!mapping_request_valid(4096, 0, 0, size));
+    assert(rounded_page_size(size, 16384) > usize::MAX as int);
+    assert(!mapping_request_valid(16384, 0, 0, size));
+}
+
+pub proof fn witness_mapping_rounded_end_overflow() {
+    let high4k = usize::MAX as int - 4095;
+    assert(high4k % 4096 == 0);
+    assert(high4k + 1 <= usize::MAX as int);
+    assert(rounded_page_size(1, 4096) == 4096);
+    assert(!mapping_request_valid(4096, high4k, 0, 1));
+    assert(!mapping_request_valid(4096, 0, high4k, 1));
+    let high16k = usize::MAX as int - 16383;
+    assert(high16k % 16384 == 0);
+    assert(high16k + 1 <= usize::MAX as int);
+    assert(!mapping_request_valid(16384, high16k, 0, 1));
+    assert(!mapping_request_valid(16384, 0, high16k, 1));
+}
+
+pub proof fn witness_chunk_selection_huge_when_exact_and_aligned() {
+    assert(approved_geometry(4096, seq![9usize, 9usize, 9usize]));
+    assert(level_span(4096, 2) == 2097152);
+    assert(chunk_covered(2097152, 2097152, 4194304) == 2097152);
+    assert(chunk_huge(2, 2097152, 2, true, 2097152, 2097152, 4194304));
+    assert(approved_geometry(
+        16384,
+        seq![11usize, 11usize, 11usize, 11usize],
+    ));
+    assert(level_span(16384, 2) == 33554432);
+    assert(chunk_covered(33554432, 33554432, 67108864) == 33554432);
+    assert(chunk_huge(2, 33554432, 3, true, 33554432, 33554432, 67108864));
+}
+
+pub proof fn witness_chunk_selection_short_request_not_huge() {
+    assert(level_span(4096, 2) == 2097152);
+    assert(chunk_covered(2097152, 0, 2097151) == 2097151);
+    assert(!chunk_huge(2, 2097152, 2, true, 0, 0, 2097151));
+    assert(level_span(16384, 2) == 33554432);
+    assert(chunk_covered(33554432, 0, 33554431) == 33554431);
+    assert(!chunk_huge(2, 33554432, 3, true, 0, 0, 33554431));
+}
+
+pub proof fn witness_chunk_selection_physical_misaligned_not_promoted() {
+    assert(level_span(4096, 2) == 2097152);
+    assert(chunk_covered(2097152, 0, 2097152) == 2097152);
+    assert(!chunk_huge(2, 2097152, 2, true, 0, 4096, 2097152));
+    assert(level_span(16384, 2) == 33554432);
+    assert(chunk_covered(33554432, 0, 33554432) == 33554432);
+    assert(!chunk_huge(2, 33554432, 3, true, 0, 16384, 33554432));
+}
+
+pub proof fn witness_chunk_selection_huge_disabled_not_promoted() {
+    assert(!chunk_huge(2, 2097152, 2, false, 0, 0, 2097152));
+    assert(!chunk_huge(2, 33554432, 3, false, 0, 0, 33554432));
+}
+
+pub proof fn witness_chunk_walk_crosses_entry() {
+    let first = PlannedChunk {
+        start_vaddr: 2093056usize,
+        start_paddr: 2093056usize,
+        level_size: 2097152usize,
+        covered: 4096usize,
+        huge: false,
+        leaf: false,
+        table_end_vaddr: 2097152usize,
+    };
+    let second = PlannedChunk {
+        start_vaddr: 2097152usize,
+        start_paddr: 2097152usize,
+        level_size: 2097152usize,
+        covered: 4096usize,
+        huge: false,
+        leaf: false,
+        table_end_vaddr: 2101248usize,
+    };
+    let log: Seq<PlannedChunk> = seq![first, second];
+    assert(trace_ordered(
+        4096,
+        2,
+        2097152,
+        2,
+        true,
+        2093056,
+        2093056,
+        2101248,
+        log,
+    ));
+    assert(trace_end_vaddr(log, 2093056) == 2101248);
+    assert(trace_end_paddr(log, 2093056) - 2093056 == 8192);
+    assert(traced_child_ranges_compose(4096, 2093056, 2093056, 2101248, log));
+}
+
+pub proof fn witness_chunk_walk_covers_partial_tail() {
+    let first = PlannedChunk {
+        start_vaddr: 0usize,
+        start_paddr: 0usize,
+        level_size: 4096usize,
+        covered: 4096usize,
+        huge: false,
+        leaf: true,
+        table_end_vaddr: 0usize,
+    };
+    let second = PlannedChunk {
+        start_vaddr: 4096usize,
+        start_paddr: 4096usize,
+        level_size: 4096usize,
+        covered: 1usize,
+        huge: false,
+        leaf: true,
+        table_end_vaddr: 4096usize,
+    };
+    let log: Seq<PlannedChunk> = seq![first, second];
+    assert(trace_ordered(4096, 1, 4096, 2, false, 0, 0, 4097, log));
+    assert(trace_end_vaddr(log, 0) == 8192);
+    assert(align_up_page(4097, 4096) == 8192);
+    assert(trace_end_paddr(log, 0) == 8192);
+    assert(traced_child_ranges_compose(4096, 0, 0, 4097, log));
+}
+
+pub proof fn witness_chunk_walk_callback_failure_stops() {
+    let first = PlannedChunk {
+        start_vaddr: 2093056usize,
+        start_paddr: 2093056usize,
+        level_size: 2097152usize,
+        covered: 4096usize,
+        huge: false,
+        leaf: false,
+        table_end_vaddr: 2097152usize,
+    };
+    let attempted = PlannedChunk {
+        start_vaddr: 2097152usize,
+        start_paddr: 2097152usize,
+        level_size: 2097152usize,
+        covered: 4096usize,
+        huge: false,
+        leaf: false,
+        table_end_vaddr: 2101248usize,
+    };
+    let log: Seq<PlannedChunk> = seq![first];
+    let outcome = WalkOutcome::Callback {
+        completed: 1,
+        attempted,
+    };
+    assert(trace_ordered(
+        4096,
+        2,
+        2097152,
+        2,
+        true,
+        2093056,
+        2093056,
+        2101248,
+        log,
+    ));
+    assert(planned_chunk_valid(
+        4096,
+        2,
+        2097152,
+        2,
+        true,
+        2101248,
+        attempted,
+    ));
+    assert(walk_error_trace_contract(
+        4096,
+        2,
+        2097152,
+        2,
+        true,
+        2093056,
+        2093056,
+        2101248,
+        outcome,
+    ));
+    assert(walk_outcome_is_callback(outcome));
+}
+
+pub proof fn witness_table_frames_budget_depends_on_huge() {
+    let bits = seq![9usize, 9usize, 9usize];
+    reveal(table_count);
+    assert(level_span(4096, 2) == 2097152);
+    assert(level_span(4096, 3) == 1073741824);
+    assert(chunk_covered(1073741824, 0, 2097152) == 2097152);
+    assert(!chunk_huge(3, 1073741824, 2, true, 0, 0, 2097152));
+    lemma_table_count_step(
+        3,
+        4096,
+        bits,
+        2,
+        true,
+        0,
+        0,
+        2097152,
+        false,
+        2097152,
+    );
+    lemma_table_count_zero(3, 4096, bits, 2, true, 2097152, 2097152, 2097152);
+    assert(chunk_covered(2097152, 0, 2097152) == 2097152);
+    assert(chunk_huge(2, 2097152, 2, true, 0, 0, 2097152));
+    lemma_table_count_step(
+        2,
+        4096,
+        bits,
+        2,
+        true,
+        0,
+        0,
+        2097152,
+        true,
+        2097152,
+    );
+    lemma_table_count_zero(2, 4096, bits, 2, true, 2097152, 2097152, 2097152);
+    assert(table_count(3, 4096, bits, 2, true, 0, 0, 2097152) == 1);
+
+    assert(!chunk_huge(3, 1073741824, 2, false, 0, 0, 2097152));
+    lemma_table_count_step(
+        3,
+        4096,
+        bits,
+        2,
+        false,
+        0,
+        0,
+        2097152,
+        false,
+        2097152,
+    );
+    lemma_table_count_zero(3, 4096, bits, 2, false, 2097152, 2097152, 2097152);
+    assert(!chunk_huge(2, 2097152, 2, false, 0, 0, 2097152));
+    lemma_table_count_step(
+        2,
+        4096,
+        bits,
+        2,
+        false,
+        0,
+        0,
+        2097152,
+        false,
+        2097152,
+    );
+    lemma_table_count_zero(1, 4096, bits, 2, false, 0, 0, 2097152);
+    lemma_table_count_zero(2, 4096, bits, 2, false, 2097152, 2097152, 2097152);
+    assert(table_count(3, 4096, bits, 2, false, 0, 0, 2097152) == 2);
+}
+
 } // verus!

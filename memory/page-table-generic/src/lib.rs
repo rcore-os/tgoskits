@@ -18,8 +18,6 @@ mod def;
 /// Page-table frame allocation, traversal, protection, and reclamation
 /// primitives.
 pub mod frame;
-#[cfg(kani)]
-mod kani_verification;
 mod map;
 mod plan;
 mod table;

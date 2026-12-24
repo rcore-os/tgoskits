@@ -1,8 +1,8 @@
 //! Pure numeric mapping-planning helpers shared by the live page-table walkers.
 //!
 //! Keeping the arithmetic independent of address newtypes, table metadata, and
-//! allocation lets the same production steps be audited by bounded model
-//! checking and SMT proofs without introducing a second traversal.
+//! allocation lets the same production steps be verified with Verus proofs
+//! without introducing a second traversal.
 
 #[cfg(feature = "verus")]
 use vstd::prelude::*;
