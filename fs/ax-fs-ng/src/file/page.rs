@@ -38,8 +38,14 @@ enum WritebackState {
     Redirtied,
 }
 
-struct CachedPageFrame {
+/// One allocation, exclusively borrowed until moved into a shared frame.
+/// Request-local I/O buffers never need a lock or a cache identity.
+pub(super) struct OwnedPage {
     page: Option<FsPage>,
+}
+
+struct CachedPageFrame {
+    storage: OwnedPage,
     bytes: Mutex<()>,
 }
 
@@ -54,22 +60,58 @@ pub struct CachedPageBacking {
 
 /// Serializes kernel byte access to one retained allocation.
 ///
-/// Do not retain a published page's guard across callbacks, mapping operations,
-/// I/O, or faultable user access. Unpublished loading pages may hold it for I/O.
+/// Do not retain the guard across callbacks, mapping operations, I/O, or
+/// faultable user access. Prepare new contents in private storage first.
 pub struct CachedPageBytes<'a> {
     frame: &'a CachedPageFrame,
     _guard: MutexGuard<'a, ()>,
 }
 
-impl PageCache {
-    pub(super) fn new() -> VfsResult<Self> {
-        let page = crate::os::alloc_page().map_err(|err| {
+impl OwnedPage {
+    pub(super) fn zeroed() -> VfsResult<Self> {
+        Self::from_bytes(&[0; PAGE_SIZE])
+    }
+
+    pub(super) fn from_bytes(source: &[u8; PAGE_SIZE]) -> VfsResult<Self> {
+        let mut page = crate::os::alloc_page().map_err(|err| {
             warn!("Failed to allocate page cache: {:?}", err);
             VfsError::NoMemory
         })?;
-        Ok(Self {
+        // SAFETY: the provider returned a fresh, exclusively owned writable
+        // frame disjoint from the live source. Initialize the entire frame
+        // before forming any byte slice, including on non-zeroing allocators.
+        unsafe {
+            page.as_mut_ptr()
+                .copy_from_nonoverlapping(source.as_ptr(), PAGE_SIZE)
+        };
+        Ok(Self { page: Some(page) })
+    }
+
+    pub(super) fn bytes_mut(&mut self) -> &mut [u8] {
+        self.page
+            .as_mut()
+            .expect("owned page is live")
+            .as_mut_slice()
+    }
+}
+
+impl Drop for OwnedPage {
+    fn drop(&mut self) {
+        if let Some(page) = self.page.take() {
+            crate::os::memory::dealloc_page(page);
+        }
+    }
+}
+
+impl PageCache {
+    pub(super) fn new() -> VfsResult<Self> {
+        Ok(Self::from_page(OwnedPage::zeroed()?))
+    }
+
+    pub(super) fn from_page(storage: OwnedPage) -> Self {
+        Self {
             frame: Arc::new(CachedPageFrame {
-                page: Some(page),
+                storage,
                 bytes: Mutex::new(()),
             }),
             #[cfg(test)]
@@ -78,27 +120,17 @@ impl PageCache {
             dirty: false,
             dirty_generation: 0,
             writeback: WritebackState::Idle,
-        })
+        }
     }
 
     #[cfg(all(test, feature = "vfs"))]
     pub(super) fn detached_for_test() -> Self {
-        Self {
-            frame: Arc::new(CachedPageFrame {
-                page: None,
-                bytes: Mutex::new(()),
-            }),
-            dirty_drop_observer: None,
-            pins: 0,
-            dirty: false,
-            dirty_generation: 0,
-            writeback: WritebackState::Idle,
-        }
+        Self::from_page(OwnedPage { page: None })
     }
 
     /// Returns the physical address of this page.
     pub fn paddr(&self) -> VfsResult<usize> {
-        let page = self.frame.page.as_ref().ok_or(VfsError::BadState)?;
+        let page = self.frame.storage.page.as_ref().ok_or(VfsError::BadState)?;
         crate::os::virt_to_phys(page.addr()).ok_or(VfsError::BadState)
     }
 
@@ -213,7 +245,8 @@ impl fmt::Debug for CachedPageBacking {
 
 impl CachedPageFrame {
     fn address(&self) -> usize {
-        self.page
+        self.storage
+            .page
             .as_ref()
             .expect("live cache backing owns its allocation")
             .addr()
@@ -223,14 +256,6 @@ impl CachedPageFrame {
         CachedPageBytes {
             frame: self,
             _guard: self.bytes.lock(),
-        }
-    }
-}
-
-impl Drop for CachedPageFrame {
-    fn drop(&mut self) {
-        if let Some(page) = self.page.take() {
-            crate::os::memory::dealloc_page(page);
         }
     }
 }
