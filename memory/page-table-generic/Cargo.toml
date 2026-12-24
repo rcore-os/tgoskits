@@ -73,6 +73,16 @@ id = "recursive_leaf_coverage"
 production = ["page_table_generic::plan::for_each_recursive_leaf"]
 proofs = [
     "page_table_generic::verification::recursive_leaf_coverage_contract",
+    "page_table_generic::verification::recursive_leaf_trace_contract",
+    "page_table_generic::verification::recursive_callback_attempt_valid",
+    "page_table_generic::verification::callback_results_all_ok",
+    "page_table_generic::verification::callback_results_ends_with_failure",
+    "page_table_generic::verification::is_leaf_plan_prefix",
+    "page_table_generic::verification::lemma_leaf_plan_prefix_from_append",
+    "page_table_generic::verification::lemma_callback_results_all_ok_append",
+    "page_table_generic::verification::lemma_callback_results_ends_with_failure_append",
+    "page_table_generic::verification::lemma_leaf_views_len",
+    "page_table_generic::verification::lemma_level1_leaf_plan_prefix_after_trace",
     "page_table_generic::verification::recursive_leaf_plan",
     "page_table_generic::verification::leaf_view",
     "page_table_generic::verification::leaf_views",
@@ -84,6 +94,7 @@ proofs = [
 note = "recursive_leaf_coverage"
 witnesses = [
     "page_table_generic::verification::witness_recursive_leaf_plan_splits_edges",
+    "page_table_generic::verification::witness_recursive_leaf_callback_failure_stops",
 ]
 
 [[package.metadata.tgoskits.verification.properties]]
@@ -116,6 +127,9 @@ id = "chunk_walk_stops_on_error"
 production = ["page_table_generic::plan::for_each_planned_chunk"]
 proofs = [
     "page_table_generic::verification::walk_error_trace_contract",
+    "page_table_generic::verification::walk_visit_results_contract",
+    "page_table_generic::verification::callback_results_all_ok",
+    "page_table_generic::verification::callback_results_ends_with_failure",
     "page_table_generic::verification::walk_outcome_is_callback",
     "page_table_generic::verification::trace_ordered",
     "page_table_generic::verification::planned_chunk_valid",
