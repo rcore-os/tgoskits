@@ -7152,6 +7152,7 @@ dependencies = [
 name = "rdif-cpufreq"
 version = "0.1.0"
 dependencies = [
+ "ax-atomic",
  "rdif-base",
  "spin",
  "thiserror 2.0.24",
