@@ -62,7 +62,7 @@ studio="${XDG_DATA_HOME:-$HOME/.local/share}/tgos-studio/current/tg-studio"
 
 ### 1.3 体验 Ubuntu Desktop
 
-在 x86_64 Linux 主机上准备 KVM、QEMU、qemu-img 和 [Ubuntu 系统盘](../../apps/starry/ubuntu-desktop/README.md)。使用支持 `manual_desktop_v1` 的 ostool。该能力发布前，可从 [ostool 配套分支](https://github.com/drivercraft/ostool/pull/242) 构建二进制，执行 `TG_STUDIO_OSTOOL=/绝对路径/ostool cargo xtask studio upgrade --with-ostool`。升级会把二进制复制进带校验的运行包，已经启动的进程继续运行原版本。
+在 x86_64 Linux 主机上准备 KVM、QEMU、qemu-img 和 [Ubuntu 系统盘](../../apps/starry/ubuntu-desktop/README.md)。首次运行 `cargo xtask studio prepare --with-ostool`，Studio 会按工作区指定的版本安装 ostool。已有旧版运行包时执行 `cargo xtask studio upgrade --with-ostool`。确认没有正在使用的设备后再重启本地服务和 Studio，用 `cargo xtask hardware doctor --json` 检查返回的 `manual_desktop_v1` 能力。
 
 在「实验」选择 StarryOS 下的「Ubuntu Desktop」，创建后点「运行」。也可以用命令行启动。
 

@@ -128,7 +128,7 @@ cargo xtask board ls --server board-host.local --port 1234
 
 在 Linux 交互终端直接运行 `cargo xtask <os> board` 或 `cargo xtask <os> uboot` 时，记录器为本次启动保留本地键盘，串口输出仍写入 `.tgos/runs/<id>/output.log`。按 Ctrl+A，松开后按 x 退出。自动检查、重定向输出、`test board` 和 Studio 受管运行不接管本地键盘。
 
-这项功能需要编译 `tg-xtask` 时链接的 `ostool` 库支持 `OSTOOL_BOARD_KEYBOARD`。版本 `0.33.2` 尚不支持这个开关。单独更换 Studio 中的命令行程序不会改变已编译的记录器。
+工作区从 `ostool 0.33.3` 起通过 `OSTOOL_BOARD_KEYBOARD` 保留录制时的键盘输入。运行 `cargo xtask` 时 Cargo 会自动重新链接新版库。使用旧版独立 Studio 的用户可执行 `cargo xtask studio upgrade --with-ostool`。这项改动无需升级远端 `ostool-server 0.11.0`。
 
 板卡相关的物理操作（如 U-Boot fsck 修复、Linux 侧 rootfs 部署）属于更专门的运维流程，详见相关技能文档。
 

@@ -396,8 +396,8 @@ spinning_top = { version = "0.3", default-features = false }
 log = "0.4.21"
 loom = "0.7.2"
 # Remote U-Boot sessions use the WebSocket endpoint in ostool-server 0.11.
-ostool = "0.33.2"
-ostool-service = "0.1.1"
+ostool = "0.33.3"
+ostool-service = "0.1.2"
 riscv = { version = "0.16.1", default-features = false }
 sbi-rt = { version = "0.0.4", default-features = false }
 uefi = "0.37.0"
