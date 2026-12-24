@@ -11,15 +11,14 @@ from pathlib import Path
 ARCH_TARGETS = {
     "aarch64": "aarch64-unknown-none-softfloat",
     "x86_64": "x86_64-unknown-none",
-    "riscv32": "riscv32imac-unknown-none-elf",
     "riscv64": "riscv64gc-unknown-none-elf",
     "loongarch64": "loongarch64-unknown-none-softfloat",
     "riscv32": "riscv32imac-unknown-none-elf",
 }
-# Architectures with registered CI checks for each OS. ArceOS RV32 has no CI
-# check yet and AxVisor does not support RV32; Starry registers RV32 QEMU.
+# Architectures with registered CI checks for each OS. AxVisor does not
+# support RV32, so it has no axvisor:riscv32 target.
 CI_IMPACT_ARCHES = {
-    "arceos": tuple(arch for arch in ARCH_TARGETS if arch != "riscv32"),
+    "arceos": tuple(ARCH_TARGETS),
     "starry": tuple(ARCH_TARGETS),
     "axvisor": tuple(arch for arch in ARCH_TARGETS if arch != "riscv32"),
 }
