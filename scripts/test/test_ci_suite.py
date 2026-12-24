@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for the ktest suite registrations of `ci_suite.py`.
+"""Unit tests for the suite registrations of `ci_suite.py`.
 
 Every fixture is synthetic: the temporary workspace declares its own package,
 test target and config files, so the tests protect the routing and validation
@@ -336,6 +336,43 @@ class KtestQemuSuiteTests(unittest.TestCase):
         self.assertEqual(len(selections), 1)
         self.assertEqual(selections[0].template_id, DEMO_CHECK_ID)
 
+
+
+class BenchmarkSuiteTests(unittest.TestCase):
+    def test_script_case_routes_only_its_own_files_and_requires_a_matching_build(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            case = Path("benchmarks/arceos/demo")
+            (root / case).mkdir(parents=True)
+            script = case / "benchmark.sh"
+            build = root / case / "arceos-build.toml"
+            build.write_text('target = "aarch64-unknown-none-softfloat"\n')
+            check = {
+                "id": "demo",
+                "command": f"bash {script}",
+                "suite": [{
+                    "kind": "arceos-benchmark-qemu",
+                    "arch": "aarch64",
+                    "cases": ["demo"],
+                }],
+            }
+            with self.assertRaisesRegex(ci_suite.SuiteRouteError, "benchmark.sh"):
+                ci_suite.validate_suite_catalog(root, [check])
+
+            (root / script).touch()
+            ci_suite.validate_suite_catalog(root, [check])
+            selection, = ci_suite.resolve_suite_selections(
+                root, [check], [script.as_posix(), (case / "guest/src/main.rs").as_posix()]
+            )
+            self.assertEqual(selection.command, check["command"])
+            self.assertFalse(ci_suite.check_matches_input(check, "arceos:qemu:aarch64"))
+            self.assertFalse(ci_suite.check_matches_input(check, "arceos:all"))
+            with self.assertRaisesRegex(ci_suite.SuiteRouteError, "not registered"):
+                ci_suite.resolve_suite_selections(root, [check], ["benchmarks/starry/demo/run.py"])
+
+            build.write_text('target = "x86_64-unknown-none"\n')
+            with self.assertRaisesRegex(ci_suite.SuiteRouteError, "x86_64-unknown-none"):
+                ci_suite.validate_suite_catalog(root, [check])
 
 
 class CpuManifestRoutingTests(unittest.TestCase):

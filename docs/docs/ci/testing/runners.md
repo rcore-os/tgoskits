@@ -67,13 +67,13 @@ QEMU 的目标架构不等于 runner 的宿主架构。例如 AArch64 测试可�
 
 | Profile | 主 CI | Starry Apps | AxVisor Nightly | Benchmarks | 任务范围 |
 | --- | --- | --- | --- | --- | --- |
-| `qcs` | 12 | 0 | 1 | 6 | Formatting/publish 预检，Workspace Clippy/std，ArceOS 四架构套件，AxVisor AArch64/RISC-V 场景，Starry QEMU 性能 |
+| `qcs` | 12 | 0 | 1 | 7 | Formatting/publish 预检，Workspace Clippy/std，ArceOS 四架构套件，AxVisor AArch64/RISC-V 场景，ArceOS 运行时内存与 Starry QEMU 性能 |
 | `ubuntu-base` | 6 | 5 | 0 | 0 | sync-lint、ArceOS AArch64 应用套件、Starry 四架构套件；应用 smoke/完整 Clippy |
 | `ubuntu-host` | 0 | 1 | 0 | 0 | Starry NixOS x86_64 Stage-2 |
 | `ubuntu-axvisor-lvz` | 2 | 0 | 0 | 0 | ArceOS/AxVisor LoongArch QEMU 套件 |
 | `kvm-intel` | 3 | 0 | 0 | 0 | VMX、ACPI/MP/OVMF、Web UI 和 AxLoader UEFI HTTP 启动 |
 | `kvm-amd` | 1 | 0 | 0 | 0 | SVM smoke、direct/OVMF ACPI、PCI 枚举和 PCI block RW/RO |
-| `board` | 9 | 0 | 3 | 8 | 主 CI、AxVisor nightly 和性能清单中的板卡场景 |
+| `board` | 9 | 0 | 3 | 9 | 主 CI、AxVisor nightly 和性能清单中的 ArceOS 组件、AxVisor 与 Starry 板卡场景 |
 
 修改清单时应同步更新这张表。`qcs` 在普通外部 fork 上回退为托管环境，表中仍按声明的 profile 分类；它不表示外部 fork 可以使用组织的 QCS 机器。
 
@@ -88,7 +88,7 @@ Starry 的四个架构 QEMU 套件使用托管 base 环境，并在普通 QEMU �
 RGA 与 kernel-TLS 配置，不会退回默认无 RGA 的 kernel 构建。不能因为它们运行内核就推断
 必须申请自托管 runner。
 
-Benchmarks 清单中的六个 Starry QEMU 性能 check 显式选择 `qcs`，直接使用自托管 host 环境；ArceOS、AxVisor 与 Starry 的板卡性能 check 继续使用 `board` profile。
+Benchmarks 清单中的 ArceOS 运行时内存对照和六个 Starry QEMU 性能 check 使用 `qcs`，直接使用自托管 host 环境；ArceOS 组件、AxVisor 与 Starry 的九个板卡性能 check 继续使用 `board` profile。
 
 ### 2.3 KVM 任务
 
