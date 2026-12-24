@@ -111,7 +111,7 @@ class CiImpactTests(unittest.TestCase):
         }
         self.assertEqual(set(impact.targets), expected)
         self.assertIn("starry:riscv32", impact.targets)
-        self.assertNotIn("arceos:riscv32", impact.targets)
+        self.assertIn("arceos:riscv32", impact.targets)
         self.assertNotIn("axvisor:riscv32", impact.targets)
 
     def test_markdown_does_not_expand_a_mixed_code_change(self) -> None:
@@ -325,7 +325,7 @@ class CiImpactTests(unittest.TestCase):
         )
         self.assertEqual(
             ci_impact._input_selection_targets("arceos:qemu:riscv32"),
-            set(),
+            {"arceos:riscv32"},
         )
         self.assertEqual(
             ci_impact._input_selection_targets("axvisor:qemu:riscv32"),

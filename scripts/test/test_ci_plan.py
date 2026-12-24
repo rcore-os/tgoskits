@@ -991,30 +991,11 @@ upload_xtask_bin_artifact = true
         self.assertTrue(declared)
         self.assertLessEqual(declared, ci_plan.SUPPORTED_IMPACT_TARGETS)
         self.assertIn("starry:riscv32", declared)
-        self.assertNotIn("arceos:riscv32", ci_plan.SUPPORTED_IMPACT_TARGETS)
+        self.assertIn("arceos:riscv32", declared)
         self.assertNotIn("axvisor:riscv32", ci_plan.SUPPORTED_IMPACT_TARGETS)
 
-    def test_arceos_riscv32_suite_paths_fall_back_to_registered_qemu_checks(self) -> None:
-        catalog = ci_plan.load_catalog(ci_plan.MAIN_PLAN_MANIFESTS)
-        expected_ids = {
-            check["id"]
-            for check in catalog
-            if check.get("group") == "ArceOS"
-            and any(
-                registration.get("kind") == "arceos-qemu"
-                and registration.get("group") is None
-                for registration in check.get("suite", ())
-            )
-        }
-        self.assertEqual(
-            expected_ids,
-            {
-                "test-arceos-x86-64-qemu",
-                "test-arceos-riscv64-qemu",
-                "test-arceos-aarch64-qemu-app-suites",
-                "test-arceos-loongarch64-qemu",
-            },
-        )
+    def test_arceos_riscv32_suite_paths_select_registered_qemu_check(self) -> None:
+        expected_ids = {"test-arceos-riscv32-qemu"}
         for path in (
             "test-suit/arceos/rust/qemu-riscv32.toml",
             "test-suit/arceos/rust/build-riscv32imac-unknown-none-elf.toml",
