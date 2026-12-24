@@ -418,5 +418,9 @@ kmod-tools = "0.3"
 kprobe = "0.6"
 
 [workspace.metadata.axbuild.sync-lint]
-lock-adapters = { "components/ax-lock-api/src/lib.rs" = ["SleepingMutexAdapter"], "os/StarryOS/kernel/src/compat/probe_locks.rs" = ["KprobeLock", "BpfMapLock"] }
 private-lock-types = ["KprobeLock", "BpfMapLock", "MutexBackend", "RwSemaphoreBackend"]
+
+[workspace.metadata.axbuild.sync-lint.lock-adapters]
+"components/ax-lock-api/src/lib.rs" = ["SleepingMutexAdapter"]
+"os/StarryOS/kernel/src/compat/probe_locks.rs" = ["KprobeLock", "BpfMapLock"]
+"test-suit/arceos/rust/src/lockdep/detect.rs" = []

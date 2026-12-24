@@ -29,6 +29,7 @@ pub(super) struct Policy {
 #[derive(Default)]
 struct Dependencies {
     lock_api: BTreeSet<String>,
+    adapter: BTreeSet<String>,
     spin: BTreeSet<String>,
 }
 
@@ -48,10 +49,8 @@ impl Policy {
                 path.components()
                     .all(|part| matches!(part, Component::Normal(_)))
                     && path.extension().is_some_and(|ext| ext == "rs")
-                    && root.join(&path).is_file()
-                    && !types.is_empty(),
-                "lock adapter {} must name an existing workspace-relative Rust file and its \
-                 backend types",
+                    && root.join(&path).is_file(),
+                "lock adapter {} must name an existing workspace-relative Rust file",
                 path.display()
             );
             policy.lock_adapters.insert(root.join(path), types);
@@ -71,8 +70,10 @@ impl Policy {
                 }
                 let names = match dep.name.as_str() {
                     "lock_api" => &mut deps.lock_api,
+                    "ax-lock-api" => &mut deps.adapter,
                     "spinning_top" => anyhow::bail!(
-                        "{}: spinning_top wraps lock_api outside the adapter boundary [foreign_lock_boundary]",
+                        "{}: spinning_top wraps lock_api outside the adapter boundary \
+                         [foreign_lock_boundary]",
                         package.manifest_path
                     ),
                     "spin" => &mut deps.spin,
@@ -82,14 +83,26 @@ impl Policy {
             }
         }
         for (dir, deps) in &policy.dependencies {
+            // An empty list registers a client only. It may pass the sleeping
+            // adapter to a library, but cannot use lock_api or implement traits.
+            let owns = |path: &Path| {
+                path.ancestors()
+                    .find(|p| policy.dependencies.contains_key(*p))
+                    == Some(dir.as_path())
+            };
             ensure!(
                 deps.lock_api.is_empty()
-                    || policy.lock_adapters.keys().any(|path| {
-                        path.ancestors()
-                            .find(|p| policy.dependencies.contains_key(*p))
-                            == Some(dir.as_path())
-                    }),
+                    || policy
+                        .lock_adapters
+                        .iter()
+                        .any(|(path, types)| !types.is_empty() && owns(path)),
                 "{}: lock_api dependency outside registered adapter packages \
+                 [foreign_lock_boundary]",
+                dir.join("Cargo.toml").display()
+            );
+            ensure!(
+                deps.adapter.is_empty() || policy.lock_adapters.keys().any(|path| owns(path)),
+                "{}: ax-lock-api dependency outside registered third-party integrations \
                  [foreign_lock_boundary]",
                 dir.join("Cargo.toml").display()
             );
@@ -139,7 +152,9 @@ impl LockCheck<'_> {
     }
 
     fn check_root(&mut self, ident: &Ident) {
-        if self.allowed.is_none() && self.is_lock_api(ident) {
+        if (self.allowed.is_none_or(<[String]>::is_empty) && self.is_lock_api(ident))
+            || (self.allowed.is_none() && self.deps.adapter.iter().any(|name| ident == name))
+        {
             self.report(
                 ident,
                 "use native locks outside registered third-party adapters",

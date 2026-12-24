@@ -154,6 +154,7 @@ type Device = busy::Mutex<()>;
 use busy::{Once, RwLock as ReadWrite};
 use crate::spin::Mutex;
 #[cfg(test)] use test_locks::Mutex;
+use sleeping::Mutex;
 "#,
     )
     .unwrap();
@@ -163,6 +164,7 @@ use crate::spin::Mutex;
         ("lock_api", "foreign", "normal"),
         ("spin", "busy", "normal"),
         ("spin", "test_locks", "dev"),
+        ("ax-lock-api", "sleeping", "normal"),
     ] {
         alpha.dependencies.push(
             serde_json::from_value(serde_json::json!({
@@ -211,6 +213,7 @@ use crate::spin::Mutex;
             ("lib.rs", 2),
             ("lib.rs", 3),
             ("lib.rs", 4),
+            ("lib.rs", 7),
         ]
     );
 
@@ -218,9 +221,22 @@ use crate::spin::Mutex;
     let unregistered = serde_json::json!({"axbuild": {"sync-lint": {"lock-adapters": {}}}});
     assert!(Policy::load(&unregistered, root, &packages).is_err());
 
+    let client = serde_json::json!({"axbuild": {"sync-lint": {
+        "lock-adapters": {"crates/alpha/src/lib.rs": []}
+    }}});
+    assert!(Policy::load(&client, root, &packages).is_err());
     let [mut wrapped] = packages;
     wrapped.dependencies[0].name = "spinning_top".into();
-    assert!(Policy::load(&config, root, &[wrapped]).is_err());
+    assert!(Policy::load(&config, root, std::slice::from_ref(&wrapped)).is_err());
+    wrapped.dependencies.remove(0);
+    let policy = Policy::load(&client, root, &[wrapped]).unwrap();
+    let lib = src.join("lib.rs");
+    fs::write(&lib, "use sleeping::SleepingMutexAdapter;").unwrap();
+    assert!(
+        files_findings(vec![lib], policy.as_ref())
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
