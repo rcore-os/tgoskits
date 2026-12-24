@@ -1187,6 +1187,9 @@ dependencies = [
 [[package]]
 name = "ax-memory-addr"
 version = "0.7.1"
+dependencies = [
+ "vstd",
+]
 
 [[package]]
 name = "ax-memory-set"
@@ -7389,6 +7392,7 @@ dependencies = [
  "bitflags 2.13.2",
  "spinning_top",
  "thiserror 2.0.21",
+ "vstd",
 ]
 
 [[package]]
@@ -8916,9 +8920,15 @@ version = "0.5.11"
 dependencies = [
  "anyhow",
  "axbuild",
+ "clap",
  "ostool-service",
+ "proc-macro2",
  "rustix",
+ "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "syn 3.0.10",
+ "tempfile",
  "tokio",
  "uuid",
 ]

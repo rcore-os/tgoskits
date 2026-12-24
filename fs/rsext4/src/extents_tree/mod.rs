@@ -11,7 +11,7 @@ mod parse;
 mod remove;
 mod root;
 mod split;
-#[cfg(kani)]
+#[cfg(feature = "verus")]
 mod verification;
 
 pub use node::ExtentNode;

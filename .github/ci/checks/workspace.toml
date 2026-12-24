@@ -20,6 +20,12 @@ command = "cargo xtask test"
 pull_request_command = 'cargo xtask test --since "$SINCE_REF" --fallback-full'
 
 [[check]]
+id = "test-xtask"
+name = "xtask host tests"
+impact_paths = ["xtask"]
+command = "cargo test --locked -p tg-xtask"
+
+[[check]]
 id = "test-qperf"
 name = "qperf host regression and prebuild"
 impact_paths = ["tools/qperf", "apps/qperf"]
