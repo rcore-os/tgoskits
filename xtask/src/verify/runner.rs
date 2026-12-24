@@ -477,7 +477,7 @@ pub fn run_package(
                 exclusion_sites: &evaluation.exclusion_sites,
                 source_before: None,
                 source_after: None,
-                stale_source: false,
+                stale_source: true,
                 elapsed_seconds: started.elapsed().as_secs_f64(),
                 command: &command,
                 environment: json!({}),
@@ -493,7 +493,7 @@ pub fn run_package(
     let tools = environment::discover_tools(&workspace.root);
     if let Err(error) = &tools {
         evaluation.findings.push(Finding::new(
-            "tool-missing",
+            environment::tool_error_category(error),
             format!("Verus toolchain unavailable: {error:#}"),
         ));
     }
@@ -504,10 +504,16 @@ pub fn run_package(
             .as_ref()
             .map(environment_json)
             .unwrap_or_else(|_| json!({}));
-        let reason = if !audit.findings.is_empty() || !audit.trust_uses.is_empty() {
+        let reason = if evaluation
+            .findings
+            .iter()
+            .any(|finding| finding.category == "tool-missing")
+        {
+            "tool-missing"
+        } else if !audit.findings.is_empty() || !audit.trust_uses.is_empty() {
             "source audit failed"
         } else {
-            "tool-missing"
+            "configuration"
         };
         let value = build_report(ReportParts {
             package,
@@ -558,10 +564,36 @@ pub fn run_package(
         }
     };
 
-    let target_dir = tempfile::Builder::new()
+    let target_dir = match tempfile::Builder::new()
         .prefix("tg-verify-target-")
         .tempdir()
-        .context("cannot create isolated Cargo target directory")?;
+    {
+        Ok(directory) => directory,
+        Err(error) => {
+            evaluation.findings.push(Finding::new(
+                "incomplete",
+                format!("cannot create isolated Cargo target directory: {error:#}"),
+            ));
+            let value = build_report(ReportParts {
+                package,
+                ok: false,
+                findings: evaluation.findings.clone(),
+                properties: &evaluation.properties,
+                verified_functions: &evaluation.verified_functions,
+                trust_uses: &evaluation.trust_uses,
+                exclusion_sites: &evaluation.exclusion_sites,
+                source_before: source_before.as_ref(),
+                source_after: source_before.as_ref(),
+                stale_source: false,
+                elapsed_seconds: started.elapsed().as_secs_f64(),
+                command: &command,
+                environment: environment_json(&tools),
+                observed: json!({"executed": false, "reason": "target-dir-failed"}),
+            });
+            write_report(&package_dir, &value)?;
+            return Ok(value);
+        }
+    };
     let execution =
         match execute_verus(workspace, &tools, &package_dir, target_dir.path(), &command) {
             Ok(execution) => execution,
@@ -672,6 +704,7 @@ pub fn run_package(
             Some(snapshot)
         }
         Err(error) => {
+            stale_source = true;
             results_evaluation.findings.push(Finding::new(
                 "incomplete",
                 format!("cannot capture source snapshot after verification: {error:#}"),
