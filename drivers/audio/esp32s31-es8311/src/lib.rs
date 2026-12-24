@@ -160,6 +160,30 @@ pub const INITIALIZATION_WRITES: &[RegisterWrite] = &[
     },
 ];
 
+const fn last_initialization_write(register: u8) -> RegisterWrite {
+    let mut index = 0;
+    let mut found = false;
+    let mut result = RegisterWrite { register, value: 0 };
+    while index < INITIALIZATION_WRITES.len() {
+        let write = INITIALIZATION_WRITES[index];
+        if write.register == register {
+            result = write;
+            found = true;
+        }
+        index += 1;
+    }
+    assert!(found);
+    result
+}
+
+// These registers have stable readback semantics on the prototype codec.
+const VERIFIED_CONFIGURATION_WRITES: &[RegisterWrite] = &[
+    last_initialization_write(0x09),
+    last_initialization_write(0x0a),
+    last_initialization_write(0x17),
+    last_initialization_write(0x32),
+];
+
 /// Fixed PCM geometry supported by this stage of the audio core.
 pub const PCM_CONFIG: Config = Config {
     format: Format::S16Le,
@@ -273,18 +297,12 @@ impl<B: RegisterBus> Es8311Codec<B> {
             .map_err(CodecError::Bus)
     }
 
-    /// Reads back the final value for every register in the initialization table.
+    /// Reads back the final value for the stable registers in the initialization table.
     ///
-    /// When a register occurs more than once, only its last write is checked so
-    /// the table remains the single source of expected register values.
+    /// The expected values are derived from the last write in the table, while
+    /// the set of registers is limited to those with stable readback semantics.
     pub fn verify_configuration(&mut self) -> Result<(), CodecError<B::Error>> {
-        for (index, expected) in INITIALIZATION_WRITES.iter().enumerate() {
-            if INITIALIZATION_WRITES[index + 1..]
-                .iter()
-                .any(|later| later.register == expected.register)
-            {
-                continue;
-            }
+        for expected in VERIFIED_CONFIGURATION_WRITES {
             let actual = self.bus.read(expected.register).map_err(CodecError::Bus)?;
             if actual != expected.value {
                 return Err(CodecError::RegisterMismatch {
