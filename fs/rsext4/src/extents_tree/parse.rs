@@ -5,6 +5,7 @@ use super::*;
 use crate::blockdev::MetadataBlockRead;
 
 /// Contiguous mapping of logical blocks to an initialized physical run.
+#[cfg_attr(feature = "verus", verus_verify)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ExtentRun {
     /// First logical block covered by this run.
@@ -16,6 +17,7 @@ pub struct ExtentRun {
 }
 
 /// Result of resolving one logical block through an extent tree.
+#[cfg_attr(feature = "verus", verus_verify)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExtentBlockMapping {
     /// No extent maps the logical block, so it is a sparse hole.
@@ -24,6 +26,271 @@ pub enum ExtentBlockMapping {
     Initialized(AbsoluteBN),
     /// The logical block is allocated but unwritten at this physical block.
     Unwritten(AbsoluteBN),
+}
+
+/// Finds the first leaf entry whose logical range contains `lblock`.
+#[cfg_attr(
+    feature = "verus",
+    verus_spec(ret => ensures
+        #[verifier::proof_note("extent_leaf_lookup")]
+        crate::verification::find_in_leaf_result(entries@, lblock, ret)
+    )
+)]
+fn find_in_leaf_entries(entries: &[Ext4Extent], lblock: u32) -> Ext4Result<Option<Ext4Extent>> {
+    let mut index = 0usize;
+    #[cfg_attr(
+        all(feature = "verus", verus_only),
+        verus_spec(
+            invariant
+                0 <= index <= entries@.len(),
+                forall|j: int|
+                    0 <= j < index ==> crate::verification::extent_end_representable(entries@[j])
+                        && !crate::verification::extent_maps_block(entries@[j], lblock),
+            decreases entries@.len() - index,
+        )
+    )]
+    while index < entries.len() {
+        let extent = entries[index];
+        let start = extent.ee_block;
+        let len = extent.len();
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| Ext4Error::corrupted().with_operation("extent:logical_overflow"))?;
+        if lblock >= start && lblock < end {
+            return Ok(Some(extent));
+        }
+        index += 1;
+    }
+    Ok(None)
+}
+
+/// Selects the last ordered child key not after `lblock`, or the first child before all keys.
+#[cfg_attr(
+    feature = "verus",
+    verus_spec(
+        ret => requires
+            entries@.len() > 0,
+            crate::verification::index_entries_strictly_increasing(entries@),
+        ensures
+            #[verifier::proof_note("extent_child_selection")]
+            crate::verification::select_child_index_result(entries@, lblock, ret),
+    )
+)]
+fn select_child_index(entries: &[Ext4ExtentIdx], lblock: u32) -> usize {
+    let mut chosen = 0usize;
+    let mut index = 1usize;
+    #[cfg_attr(
+        all(feature = "verus", verus_only),
+        verus_spec(
+            invariant
+                entries@.len() > 0,
+                crate::verification::index_entries_strictly_increasing(entries@),
+                1 <= index <= entries@.len(),
+                chosen + 1 == index,
+                chosen < entries@.len(),
+                chosen == 0 || entries@[chosen as int].ei_block <= lblock,
+            decreases entries@.len() - index,
+        )
+    )]
+    while index < entries.len() && entries[index].ei_block <= lblock {
+        chosen = index;
+        index += 1;
+    }
+    chosen
+}
+
+/// Maps a covering leaf extent and logical block to the physical block and state.
+#[cfg_attr(
+    feature = "verus",
+    verus_spec(
+        ret => requires crate::verification::extent_maps_block(*extent, lblock),
+        ensures
+            #[verifier::proof_note("extent_block_mapping")]
+            crate::verification::map_extent_result(*extent, lblock, ret)
+    )
+)]
+fn map_extent_block(extent: &Ext4Extent, lblock: u32) -> Ext4Result<ExtentBlockMapping> {
+    let offset = lblock
+        .checked_sub(extent.ee_block)
+        .ok_or_else(|| Ext4Error::corrupted().with_operation("extent:mapping_offset"))?;
+    let physical = AbsoluteBN::from_raw(extent.start_block()).checked_add_inner(offset)?;
+    Ok(if extent.is_unwritten() {
+        ExtentBlockMapping::Unwritten(physical)
+    } else {
+        ExtentBlockMapping::Initialized(physical)
+    })
+}
+
+/// Clips one initialized leaf extent to the inclusive query range.
+#[cfg_attr(
+    feature = "verus",
+    verus_spec(
+        ret => requires start_lbn <= end_lbn,
+        ensures
+            #[verifier::proof_note("extent_run_clipping")]
+            crate::verification::initialized_run_result(
+                *ext,
+                start_lbn,
+                end_lbn,
+                ret,
+            ),
+    )
+)]
+fn clip_initialized_run(
+    ext: &Ext4Extent,
+    start_lbn: u32,
+    end_lbn: u32,
+) -> Ext4Result<Option<ExtentRun>> {
+    let len = ext.len();
+    if len == 0 || ext.is_unwritten() {
+        #[cfg(verus_only)]
+        proof! {
+            assert(len == crate::verification::extent_len(*ext));
+        }
+        return Ok(None);
+    }
+    let ext_start = ext.ee_block;
+    let Some(exclusive_end) = ext_start.checked_add(len) else {
+        #[cfg(verus_only)]
+        proof! {
+            crate::verification::lemma_extent_len_bound(*ext);
+            assert(len == crate::verification::extent_len(*ext));
+            assert(crate::verification::extent_logical_end(*ext)
+                == ext_start as int + len as int);
+            assert(!crate::verification::extent_end_representable(*ext));
+        }
+        return Err(Ext4Error::corrupted().with_operation("extent:logical_overflow"));
+    };
+    #[cfg(verus_only)]
+    proof! {
+        crate::verification::lemma_extent_len_bound(*ext);
+        assert(len == crate::verification::extent_len(*ext));
+        assert(exclusive_end as int == ext_start as int + len as int);
+        assert(exclusive_end as int == crate::verification::extent_logical_end(*ext));
+        assert(crate::verification::extent_end_representable(*ext));
+        assert(len <= 32768u32);
+        assert(exclusive_end >= 1u32);
+    }
+    let ext_end = exclusive_end - 1;
+    #[cfg(verus_only)]
+    proof! {
+        assert(ext_end as int == crate::verification::extent_logical_end(*ext) - 1);
+    }
+    if ext_end < start_lbn {
+        #[cfg(verus_only)]
+        proof! {
+            assert(crate::verification::extent_end_representable(*ext));
+            assert(crate::verification::extent_logical_end(*ext) - 1 < start_lbn as int);
+        }
+        return Ok(None);
+    }
+    if ext_start > end_lbn {
+        #[cfg(verus_only)]
+        proof! {
+            assert(crate::verification::extent_end_representable(*ext));
+            assert(ext_start > end_lbn);
+        }
+        return Ok(None);
+    }
+    let logical_start = if ext_start > start_lbn {
+        ext_start
+    } else {
+        start_lbn
+    };
+    let logical_end = if ext_end < end_lbn { ext_end } else { end_lbn };
+    #[cfg(verus_only)]
+    proof! {
+        assert(ext_start <= ext_end);
+        assert(logical_start <= logical_end);
+        assert(logical_start >= ext_start);
+        assert(logical_end <= ext_end);
+        assert(crate::verification::extent_logical_end(*ext) - 1 >= start_lbn as int);
+        assert(ext_start <= end_lbn);
+    }
+    let physical_offset = logical_start - ext_start;
+    let raw_start = ext.start_block();
+    #[cfg(verus_only)]
+    proof! {
+        crate::verification::lemma_extent_physical_start_bound(*ext);
+        assert(physical_offset as int == logical_start as int - ext_start as int);
+        assert(raw_start == crate::verification::extent_physical_raw(*ext));
+        assert(raw_start as nat == crate::verification::extent_physical_start(*ext));
+        assert(raw_start as nat + physical_offset as nat <= u64::MAX as nat);
+    }
+    let physical_start = AbsoluteBN::from_raw(raw_start).checked_add_inner(physical_offset)?;
+    #[cfg(verus_only)]
+    proof! {
+        assert(crate::verification::absolute_bn_raw(physical_start)
+            == crate::verification::extent_physical_start(*ext) + physical_offset as nat);
+        assert(logical_start as int - ext_start as int + 1
+            <= crate::verification::extent_len(*ext) as int);
+        assert(logical_start as int - ext_start as int
+            <= crate::verification::extent_len(*ext) as int - 1);
+        assert(logical_end as int - logical_start as int + 1
+            <= crate::verification::extent_len(*ext) as int);
+        assert(logical_end as int - logical_start as int + 1 <= 32768);
+    }
+    let run_len = logical_end - logical_start + 1;
+    #[cfg(verus_only)]
+    proof! {
+        assert(run_len == (logical_end as int - logical_start as int + 1) as u32);
+    }
+    let run = ExtentRun {
+        logical_start,
+        physical_start,
+        len: run_len,
+    };
+    #[cfg(verus_only)]
+    proof! {
+        assert(run.logical_start == if ext.ee_block > start_lbn {
+            ext.ee_block
+        } else {
+            start_lbn
+        });
+        assert(run.len == (logical_end as int - logical_start as int + 1) as u32);
+        assert(crate::verification::absolute_bn_raw(run.physical_start)
+            == crate::verification::extent_physical_start(*ext)
+                + (logical_start as int - ext.ee_block as int) as nat);
+    }
+    Ok(Some(run))
+}
+
+/// Normalizes an inclusive run query, treating a reversed range as empty.
+#[cfg_attr(
+    feature = "verus",
+    verus_spec(
+        ret => ensures
+            #[verifier::proof_note("extent_run_clipping")]
+            crate::verification::normalize_run_range_result(start_lbn, end_lbn, ret),
+    )
+)]
+fn normalize_run_range(start_lbn: u32, end_lbn: u32) -> Option<(u32, u32)> {
+    if start_lbn > end_lbn {
+        None
+    } else {
+        Some((start_lbn, end_lbn))
+    }
+}
+
+/// Returns the logical range owned by one ordered index entry.
+#[cfg_attr(
+    feature = "verus",
+    verus_spec(
+        ret => requires
+            index < entries@.len(),
+            crate::verification::index_entries_strictly_increasing(entries@),
+        ensures
+            #[verifier::proof_note("extent_child_range")]
+            crate::verification::child_index_range_result(entries@, index, ret.0, ret.1),
+    )
+)]
+fn child_index_range(entries: &[Ext4ExtentIdx], index: usize) -> (u32, u32) {
+    let start = entries[index].ei_block;
+    let end = match entries.get(index + 1) {
+        Some(next) => next.ei_block - 1,
+        None => u32::MAX,
+    };
+    (start, end)
 }
 
 #[cfg_attr(feature = "verus", verus_verify)]
@@ -164,67 +431,215 @@ impl<'a> ExtentTree<'a> {
         }
     }
 
-    #[cfg_attr(feature = "verus", verus_spec(ret => ensures true))]
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret => ensures
+            #[verifier::proof_note("extent_leaf_index_validation")]
+            super::verification::leaf_validation_ensures(entries@, ret)
+        )
+    )]
     pub(super) fn validate_leaf_entries(entries: &[Ext4Extent]) -> Ext4Result<()> {
         let mut previous_end: Option<u32> = None;
         let mut i = 0usize;
         #[cfg_attr(
-                all(feature = "verus", verus_only),
-                verus_spec(
-                    invariant
-                        0 <= i <= entries@.len(),
-                    decreases entries@.len() - i
-                )
-            )]
+            all(feature = "verus", verus_only),
+            verus_spec(
+                invariant
+                    0 <= i <= entries@.len(),
+                    crate::verification::leaf_prefix_ordered(entries@, i as int),
+                    crate::verification::leaf_previous_end_matches(
+                        entries@,
+                        i as int,
+                        previous_end,
+                    ),
+                decreases entries@.len() - i
+            )
+        )]
         while i < entries.len() {
             let extent = &entries[i];
             let len = extent.len();
+            #[cfg(verus_only)]
+            proof! {
+                assert(0 <= i < entries@.len());
+                assert(entries@[i as int] == *extent);
+                assert(len == crate::verification::extent_len(entries@[i as int]));
+            }
             if len == 0 {
+                #[cfg(verus_only)]
+                proof! {
+                    assert(!crate::verification::leaf_entry_valid(entries@[i as int]));
+                    crate::verification::lemma_leaf_entry_invalid_breaks_order(
+                        entries@,
+                        i as int,
+                    );
+                }
                 return Err(Ext4Error::corrupted().with_operation("extent:zero_length"));
             }
             let logical_end = match extent.ee_block.checked_add(len) {
-                Some(value) => value,
+                Some(value) => {
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(value as int
+                            == entries@[i as int].ee_block as int
+                                + crate::verification::extent_len(entries@[i as int]) as int);
+                    }
+                    value
+                }
                 None => {
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(entries@[i as int].ee_block as int
+                            + crate::verification::extent_len(entries@[i as int]) as int
+                            > u32::MAX as int);
+                        assert(!crate::verification::leaf_entry_valid(entries@[i as int]));
+                        crate::verification::lemma_leaf_entry_invalid_breaks_order(
+                            entries@,
+                            i as int,
+                        );
+                    }
                     return Err(Ext4Error::corrupted().with_operation("extent:logical_overflow"));
                 }
             };
-            if extent.start_block().checked_add(len as u64).is_none() {
+            let start_block = extent.start_block();
+            if start_block.checked_add(len as u64).is_none() {
+                #[cfg(verus_only)]
+                proof! {
+                    crate::verification::lemma_extent_physical_start_bound(*extent);
+                    assert(start_block
+                        == crate::verification::extent_physical_raw(*extent));
+                    assert(start_block as nat
+                        == crate::verification::extent_physical_start(*extent));
+                    assert(start_block as nat <= 0x0000_FFFF_FFFF_FFFF);
+                    assert(len <= 32768u32);
+                    assert(start_block as nat + len as nat
+                        <= 0x0000_FFFF_FFFF_FFFF + 32768);
+                    assert(0x0000_FFFF_FFFF_FFFF + 32768 <= u64::MAX as nat);
+                    assert(false);
+                }
                 return Err(Ext4Error::corrupted().with_operation("extent:physical_overflow"));
             }
-            match previous_end {
-                Some(end) if extent.ee_block < end => {
+            if let Some(end) = previous_end {
+                if extent.ee_block < end {
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(i > 0);
+                        assert(crate::verification::leaf_previous_end_matches(
+                            entries@,
+                            i as int,
+                            previous_end,
+                        ));
+                        assert(end as int
+                            == entries@[i as int - 1].ee_block as int
+                                + crate::verification::extent_len(
+                                    entries@[i as int - 1],
+                                ) as int);
+                        assert(entries@[i as int - 1].ee_block as int
+                                + crate::verification::extent_len(
+                                    entries@[i as int - 1],
+                                ) as int
+                            > entries@[i as int].ee_block as int);
+                        crate::verification::lemma_leaf_pair_overlap_breaks_order(
+                            entries@,
+                            i as int - 1,
+                            i as int,
+                        );
+                    }
                     return Err(Ext4Error::corrupted().with_operation("extent:overlap_or_order"));
                 }
-                _ => {}
+                #[cfg(verus_only)]
+                proof! {
+                    assert(end as int
+                        == entries@[i as int - 1].ee_block as int
+                            + crate::verification::extent_len(entries@[i as int - 1]) as int);
+                    assert(entries@[i as int - 1].ee_block as int
+                            + crate::verification::extent_len(entries@[i as int - 1]) as int
+                        <= entries@[i as int].ee_block as int);
+                }
+            }
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::verification::leaf_entry_valid(entries@[i as int]));
+                crate::verification::lemma_leaf_prefix_extend(entries@, i as int);
             }
             previous_end = Some(logical_end);
             i += 1;
         }
+        #[cfg(verus_only)]
+        proof! {
+            assert(crate::verification::leaf_entries_ordered_nonoverlapping(entries@));
+        }
         Ok(())
     }
 
-    #[cfg_attr(feature = "verus", verus_spec(ret => ensures true))]
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret => ensures
+            #[verifier::proof_note("extent_leaf_index_validation")]
+            super::verification::index_validation_ensures(entries@, ret)
+        )
+    )]
     pub(super) fn validate_index_entries(entries: &[Ext4ExtentIdx]) -> Ext4Result<()> {
         let mut previous_key: Option<u32> = None;
         let mut i = 0usize;
         #[cfg_attr(
-                all(feature = "verus", verus_only),
-                verus_spec(
-                    invariant
-                        0 <= i <= entries@.len(),
-                    decreases entries@.len() - i
-                )
-            )]
+            all(feature = "verus", verus_only),
+            verus_spec(
+                invariant
+                    0 <= i <= entries@.len(),
+                    crate::verification::index_prefix_ordered(entries@, i as int),
+                    crate::verification::index_previous_key_matches(
+                        entries@,
+                        i as int,
+                        previous_key,
+                    ),
+                decreases entries@.len() - i
+            )
+        )]
         while i < entries.len() {
             let index = &entries[i];
-            match previous_key {
-                Some(key) if index.ei_block <= key => {
+            #[cfg(verus_only)]
+            proof! {
+                assert(0 <= i < entries@.len());
+                assert(entries@[i as int] == *index);
+            }
+            if let Some(key) = previous_key {
+                if index.ei_block <= key {
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(i > 0);
+                        assert(crate::verification::index_previous_key_matches(
+                            entries@,
+                            i as int,
+                            previous_key,
+                        ));
+                        assert(key == entries@[i as int - 1].ei_block);
+                        assert(entries@[i as int - 1].ei_block
+                            >= entries@[i as int].ei_block);
+                        crate::verification::lemma_index_order_breaks(
+                            entries@,
+                            i as int - 1,
+                            i as int,
+                        );
+                    }
                     return Err(Ext4Error::corrupted().with_operation("extent:index_order"));
                 }
-                _ => {}
+                #[cfg(verus_only)]
+                proof! {
+                    assert(key == entries@[i as int - 1].ei_block);
+                    assert(entries@[i as int - 1].ei_block
+                        < entries@[i as int].ei_block);
+                }
+            }
+            #[cfg(verus_only)]
+            proof! {
+                crate::verification::lemma_index_prefix_extend(entries@, i as int);
             }
             previous_key = Some(index.ei_block);
             i += 1;
+        }
+        #[cfg(verus_only)]
+        proof! {
+            assert(crate::verification::index_entries_strictly_increasing(entries@));
         }
         Ok(())
     }
@@ -293,15 +708,7 @@ impl<'a> ExtentTree<'a> {
         let Some(extent) = self.find_extent_with_reader(dev, lblock)? else {
             return Ok(ExtentBlockMapping::Hole);
         };
-        let offset = lblock
-            .checked_sub(extent.ee_block)
-            .ok_or_else(|| Ext4Error::corrupted().with_operation("extent:mapping_offset"))?;
-        let physical = AbsoluteBN::new(extent.start_block()).checked_add(offset)?;
-        Ok(if extent.is_unwritten() {
-            ExtentBlockMapping::Unwritten(physical)
-        } else {
-            ExtentBlockMapping::Initialized(physical)
-        })
+        map_extent_block(&extent, lblock)
     }
 
     /// Returns initialized extents intersecting the inclusive logical range
@@ -326,9 +733,9 @@ impl<'a> ExtentTree<'a> {
         start_lbn: u32,
         end_lbn: u32,
     ) -> Ext4Result<Vec<ExtentRun>> {
-        if start_lbn > end_lbn {
+        let Some((start_lbn, end_lbn)) = normalize_run_range(start_lbn, end_lbn) else {
             return Ok(Vec::new());
-        }
+        };
         let root = self.load_root_from_inode()?;
         self.validate_node(&root, None, None, dev.total_blocks(), true)?;
         let mut runs = Vec::new();
@@ -369,38 +776,18 @@ impl<'a> ExtentTree<'a> {
 
     /// Recursively searches one node for the extent covering `lblock`.
     #[allow(clippy::only_used_in_recursion)]
-    fn find_in_node<R: MetadataBlockRead>(
+    pub(super) fn find_in_node<R: MetadataBlockRead>(
         &mut self,
         dev: &mut R,
         node: &ExtentNode,
         lblock: u32,
     ) -> Ext4Result<Option<Ext4Extent>> {
         match node {
-            ExtentNode::Leaf { entries, .. } => {
-                for et in entries {
-                    let start = et.ee_block;
-                    let len = et.len();
-                    let end = start.checked_add(len).ok_or_else(|| {
-                        Ext4Error::corrupted().with_operation("extent:logical_overflow")
-                    })?; // half-open range [start, end)
-                    if lblock >= start && lblock < end {
-                        return Ok(Some(*et));
-                    }
-                }
-                Ok(None)
-            }
+            ExtentNode::Leaf { entries, .. } => find_in_leaf_entries(entries, lblock),
             ExtentNode::Index { header, entries } => {
                 // Descend through the last child whose key is <= target.
-                let mut chosen = &entries[0];
-                for idx in entries {
-                    if idx.ei_block <= lblock {
-                        chosen = idx;
-                    } else {
-                        break;
-                    }
-                }
-
-                let child = self.read_child_node(dev, chosen, header.eh_depth - 1)?;
+                let chosen = select_child_index(entries, lblock);
+                let child = self.read_child_node(dev, &entries[chosen], header.eh_depth - 1)?;
 
                 self.find_in_node(dev, &child, lblock)
             }
@@ -473,7 +860,7 @@ impl<'a> ExtentTree<'a> {
         }
     }
 
-    fn collect_runs_in_node<R: MetadataBlockRead>(
+    pub(super) fn collect_runs_in_node<R: MetadataBlockRead>(
         &self,
         dev: &mut R,
         node: &ExtentNode,
@@ -481,46 +868,21 @@ impl<'a> ExtentTree<'a> {
         end_lbn: u32,
         out: &mut Vec<ExtentRun>,
     ) -> Ext4Result<()> {
+        if start_lbn > end_lbn {
+            return Ok(());
+        }
         match node {
             ExtentNode::Leaf { entries, .. } => {
                 for ext in entries {
-                    let len = ext.len();
-                    if len == 0 || ext.is_unwritten() {
-                        continue;
+                    if let Some(run) = clip_initialized_run(ext, start_lbn, end_lbn)? {
+                        out.push(run);
                     }
-                    let ext_start = ext.ee_block;
-                    let ext_end = ext_start
-                        .checked_add(len)
-                        .and_then(|end| end.checked_sub(1))
-                        .ok_or_else(|| {
-                            Ext4Error::corrupted().with_operation("extent:logical_overflow")
-                        })?;
-                    if ext_end < start_lbn || ext_start > end_lbn {
-                        continue;
-                    }
-                    let logical_start = ext_start.max(start_lbn);
-                    let logical_end = ext_end.min(end_lbn);
-                    let physical_offset = logical_start.saturating_sub(ext_start);
-                    let physical_start =
-                        AbsoluteBN::new(ext.start_block()).checked_add(physical_offset)?;
-                    out.push(ExtentRun {
-                        logical_start,
-                        physical_start,
-                        len: logical_end
-                            .checked_sub(logical_start)
-                            .and_then(|len| len.checked_add(1))
-                            .ok_or_else(Ext4Error::overflow)?,
-                    });
                 }
                 Ok(())
             }
             ExtentNode::Index { header, entries } => {
                 for (idx, entry) in entries.iter().enumerate() {
-                    let child_start = entry.ei_block;
-                    let child_end = entries
-                        .get(idx + 1)
-                        .map(|next| next.ei_block - 1)
-                        .unwrap_or(u32::MAX);
+                    let (child_start, child_end) = child_index_range(entries, idx);
                     if child_end < start_lbn || child_start > end_lbn {
                         continue;
                     }

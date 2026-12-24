@@ -1,3 +1,6 @@
+#[cfg(feature = "verus")]
+use vstd::prelude::*;
+
 use super::{split::SplitInfo, *};
 use crate::blockdev::{TransactionCredits, TransactionHandleExtension};
 
@@ -125,44 +128,6 @@ impl<'a> ExtentTree<'a> {
         self.collapse_external_root_child(fs, block_dev, child_block, child)
     }
 
-    fn merged_leaf_extent_len(left: Ext4Extent, right: Ext4Extent) -> Ext4Result<Option<u16>> {
-        if left.is_unwritten() != right.is_unwritten() {
-            return Ok(None);
-        }
-
-        let left_len = left.len();
-        let right_len = right.len();
-        let Some(logical_end) = left.ee_block.checked_add(left_len) else {
-            return Ok(None);
-        };
-        if logical_end != right.ee_block {
-            return Ok(None);
-        }
-
-        let Some(physical_end) = left.start_block().checked_add(u64::from(left_len)) else {
-            return Ok(None);
-        };
-        if physical_end != right.start_block() {
-            return Ok(None);
-        }
-
-        let Some(merged_len) = left_len.checked_add(right_len) else {
-            return Ok(None);
-        };
-        let max_len = if left.is_unwritten() {
-            u32::from(Ext4Extent::EXT_UNINIT_MAX_LEN)
-        } else {
-            u32::from(Ext4Extent::EXT_INIT_MAX_LEN)
-        };
-        if merged_len > max_len {
-            return Ok(None);
-        }
-
-        left.build_len_like(merged_len)
-            .map(Some)
-            .ok_or_else(|| Ext4Error::corrupted().with_operation("extent:merge_length"))
-    }
-
     fn merge_leaf_extent_right(
         entries: &mut Vec<Ext4Extent>,
         left_index: usize,
@@ -173,13 +138,12 @@ impl<'a> ExtentTree<'a> {
         else {
             return Ok(false);
         };
-        let Some(merged_len) =
-            Self::merged_leaf_extent_len(entries[left_index], entries[right_index])?
+        let Some(merged_len) = merged_leaf_extent_len(entries[left_index], entries[right_index])?
         else {
             return Ok(false);
         };
 
-        entries[left_index].ee_len = merged_len;
+        entries[left_index] = merged_leaf_extent(entries[left_index], merged_len);
         entries.remove(right_index);
         Ok(true)
     }
@@ -205,11 +169,10 @@ impl<'a> ExtentTree<'a> {
     ) -> Ext4Result<()> {
         let merge_index = if inserted_index > 0 {
             let left_index = inserted_index - 1;
-            if let Some(merged_len) = Self::merged_leaf_extent_len(entries[left_index], new_extent)?
-            {
+            if let Some(merged_len) = merged_leaf_extent_len(entries[left_index], new_extent)? {
                 // Sequential append is the common path. Merge it in place so
                 // normalization does not insert and immediately remove a tail.
-                entries[left_index].ee_len = merged_len;
+                entries[left_index] = merged_leaf_extent(entries[left_index], merged_len);
                 left_index
             } else {
                 entries.insert(inserted_index, new_extent);
@@ -423,4 +386,166 @@ impl<'a> ExtentTree<'a> {
             }
         }
     }
+}
+
+#[cfg_attr(
+    feature = "verus",
+    verus_spec(
+        ret => requires
+            crate::verification::extent_len(left) > 0,
+            crate::verification::extent_len(right) > 0,
+            crate::verification::extent_end_representable(left),
+            crate::verification::extent_end_representable(right),
+        ensures
+            #[verifier::proof_note("extent_adjacent_merge")]
+            crate::verification::merged_leaf_result(left, right, ret),
+    )
+)]
+fn merged_leaf_extent_len(left: Ext4Extent, right: Ext4Extent) -> Ext4Result<Option<u16>> {
+    let left_unwritten = left.is_unwritten();
+    let right_unwritten = right.is_unwritten();
+    if left_unwritten != right_unwritten {
+        #[cfg(verus_only)]
+        proof! {
+            assert(crate::verification::extent_is_unwritten(left) == left_unwritten);
+            assert(crate::verification::extent_is_unwritten(right) == right_unwritten);
+            assert(!crate::verification::merge_conditions(left, right));
+        }
+        return Ok(None);
+    }
+
+    let left_len = left.len();
+    let right_len = right.len();
+    #[cfg(verus_only)]
+    proof! {
+        crate::verification::lemma_extent_len_bound(left);
+        crate::verification::lemma_extent_len_bound(right);
+        assert(left_len == crate::verification::extent_len(left));
+        assert(right_len == crate::verification::extent_len(right));
+        assert(crate::verification::extent_is_unwritten(left) == left_unwritten);
+        assert(crate::verification::extent_is_unwritten(right) == right_unwritten);
+    }
+    let Some(logical_end) = left.ee_block.checked_add(left_len) else {
+        #[cfg(verus_only)]
+        proof! {
+            assert(!crate::verification::merge_conditions(left, right));
+        }
+        return Ok(None);
+    };
+    if logical_end != right.ee_block {
+        #[cfg(verus_only)]
+        proof! {
+            assert(!crate::verification::merge_conditions(left, right));
+        }
+        return Ok(None);
+    }
+
+    let left_physical_start = left.start_block();
+    let right_physical_start = right.start_block();
+    #[cfg(verus_only)]
+    proof! {
+        crate::verification::lemma_extent_physical_start_bound(left);
+        crate::verification::lemma_extent_physical_start_bound(right);
+        assert(left_physical_start == crate::verification::extent_physical_raw(left));
+        assert(right_physical_start == crate::verification::extent_physical_raw(right));
+        assert(left_physical_start as nat
+            == crate::verification::extent_physical_start(left));
+        assert(right_physical_start as nat
+            == crate::verification::extent_physical_start(right));
+        assert(left_physical_start as nat + left_len as nat <= u64::MAX as nat);
+        assert(right_physical_start as nat + right_len as nat <= u64::MAX as nat);
+    }
+    let physical_end = left_physical_start + u64::from(left_len);
+    if physical_end != right_physical_start {
+        #[cfg(verus_only)]
+        proof! {
+            assert(!crate::verification::merge_conditions(left, right));
+        }
+        return Ok(None);
+    }
+
+    #[cfg(verus_only)]
+    proof! {
+        assert(left_len as nat + right_len as nat <= u32::MAX as nat);
+        assert(left_len + right_len <= 65536u32);
+    }
+    let merged_len = left_len + right_len;
+    let max_len = if left_unwritten {
+        u32::from(Ext4Extent::EXT_UNINIT_MAX_LEN)
+    } else {
+        u32::from(Ext4Extent::EXT_INIT_MAX_LEN)
+    };
+    if merged_len > max_len {
+        #[cfg(verus_only)]
+        proof! {
+            assert(!crate::verification::merge_conditions(left, right));
+        }
+        return Ok(None);
+    }
+
+    #[cfg(verus_only)]
+    proof! {
+        assert(crate::verification::merge_conditions(left, right));
+    }
+    match left.build_len_like(merged_len) {
+        Some(raw_len) => {
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::verification::extent_raw_is_unwritten(left.ee_len)
+                    == left_unwritten);
+                crate::verification::lemma_encode_len_properties(
+                    merged_len,
+                    left_unwritten,
+                    Some(raw_len),
+                );
+                crate::verification::lemma_merge_raw_len(
+                    left_len,
+                    right_len,
+                    left_unwritten,
+                    raw_len,
+                );
+                assert(crate::verification::decode_extent_len(raw_len)
+                    == crate::verification::extent_len(left)
+                        + crate::verification::extent_len(right));
+                crate::verification::lemma_merge_mapping_preserved(
+                    left,
+                    right,
+                    raw_len,
+                );
+            }
+            Ok(Some(raw_len))
+        }
+        None => {
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::verification::extent_raw_is_unwritten(left.ee_len)
+                    == left_unwritten);
+                crate::verification::lemma_encode_len_properties(
+                    merged_len,
+                    left_unwritten,
+                    None,
+                );
+                assert(crate::verification::extent_length_codec_accepts(
+                    merged_len,
+                    left_unwritten,
+                ));
+                assert(false);
+            }
+            Err(Ext4Error::corrupted().with_operation("extent:merge_length"))
+        }
+    }
+}
+
+/// Rewrites only the encoded length of `left`, keeping its block and physical start.
+#[cfg_attr(
+    feature = "verus",
+    verus_spec(ret => ensures
+        #[verifier::proof_note("extent_adjacent_merge")]
+        (ret == crate::verification::merged_extent_from(left, raw_len))
+    )
+)]
+fn merged_leaf_extent(left: Ext4Extent, raw_len: u16) -> Ext4Extent {
+    let mut merged = left;
+    merged.ee_len = raw_len;
+    merged
 }
