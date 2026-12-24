@@ -1487,6 +1487,7 @@ dependencies = [
 name = "ax-sync"
 version = "0.7.0"
 dependencies = [
+ "ax-atomic",
  "ax-crate-interface",
 ]
 
