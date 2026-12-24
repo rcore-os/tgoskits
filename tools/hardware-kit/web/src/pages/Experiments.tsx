@@ -9,7 +9,12 @@ import {
   systems,
 } from "../features/experiments/forms";
 import { Connection } from "../features/experiments/Connection";
-import { useLaunch, useExperiments } from "../shared/data";
+import {
+  describeExperiment,
+  type Experiment as ExperimentData,
+  useLaunch,
+  useExperiments,
+} from "../shared/data";
 import { Link, useParams, useNavigate } from "react-router-dom";
 const Editor = lazy(() => import("../features/experiments/Editor"));
 import { Start } from "../shared/Run";
@@ -108,8 +113,17 @@ function NewExperiment({
 }) {
   const { rows, error } = useData("templates", { os });
   const apps = useData(os === "starry" ? "applications" : "");
-  const [preset, pick] = useState(""),
+  const [choice, pick] = useState<string>(),
     [name, write] = useState("");
+  const preset = choice ?? rows.find((t) => t.recommended)?.name ?? "";
+  const templates = (kind: string) =>
+    rows
+      .filter((t) => t.kind === kind)
+      .map((t) => (
+        <option key={t.name} value={t.name}>
+          {t.name} · {t.target.split("-")[0]}
+        </option>
+      ));
   return (
     <>
       <Warning text={error} />
@@ -120,16 +134,22 @@ function NewExperiment({
           onChange={(e) => pick(e.target.value)}
         >
           <option value="">选择基础模板</option>
-          {apps.rows.map((a) => (
-            <option key={a.app + a.arch} value={"app:" + a.app + ":" + a.arch}>
-              {a.app} · {a.arch}
-            </option>
-          ))}
-          {rows.map((t) => (
-            <option key={t.name} value={t.name}>
-              {t.name} · {t.target.split("-")[0]}
-            </option>
-          ))}
+          <optgroup label={os === "starry" ? "交互体验" : "QEMU"}>
+            {templates("qemu")}
+          </optgroup>
+          {apps.rows.length > 0 && (
+            <optgroup label="应用测试">
+              {apps.rows.map((a) => (
+                <option
+                  key={a.app + a.arch}
+                  value={"app:" + a.app + ":" + a.arch}
+                >
+                  {a.app} · {a.arch}
+                </option>
+              ))}
+            </optgroup>
+          )}
+          <optgroup label="实体板">{templates("board")}</optgroup>
         </select>
         <input
           placeholder="实验名"
@@ -165,12 +185,12 @@ function Experiment({
   start,
   clone,
 }: {
-  row: Data;
+  row: ExperimentData;
   edit: (t: Data) => void;
   start: (a: string, p: Data) => void;
   clone: (v: Data) => void;
 }) {
-  const { name, kind, os, preset } = row;
+  const { name, kind, os } = row;
   const { id } = useParams();
   const files = useData("files", { name }).rows as unknown as string[];
   const [open, toggle] = useState(id === name),
@@ -181,7 +201,7 @@ function Experiment({
         <div>
           <b>{name}</b>
           <small>
-            {systems[os]} · {row.app ?? preset} {row.arch}
+            {systems[os]} · {describeExperiment(row)}
           </small>
         </div>
         {row.error ? (
