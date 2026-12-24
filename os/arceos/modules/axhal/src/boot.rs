@@ -109,7 +109,20 @@ impl Initramfs {
         }
     }
 }
+/// Failure while committing an accepted initramfs transfer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum InitramfsReclaimError {
+    /// The inherited resource-pool allocation could not be retired.
+    #[error("inherited archive allocation could not be retired from the boot resource pool")]
+    ResourcePoolRetirement,
+}
+
 /// One-shot transfer of complete archive pages to the general allocator.
+///
+/// The value is the unique pending credential. Call [`Self::complete`] once
+/// the allocator accepts the range, or [`Self::retain`] when the allocator
+/// declines it. The boot stage does not retry a retained transfer.
+#[must_use = "call complete() after allocator acceptance or retain() to record terminal retention"]
 #[derive(Debug)]
 pub struct InitramfsReclaim {
     #[cfg(not(any(test, feature = "host-test")))]
@@ -132,15 +145,42 @@ impl InitramfsReclaim {
             }
         }
     }
+    /// Commits an accepted archive transfer to the ordinary allocator.
+    ///
+    /// Returns an error without publishing a terminal receipt if retiring the
+    /// inherited resource-pool allocation fails. That failure is an
+    /// unrecoverable internal invariant violation and the caller must not
+    /// continue boot with ambiguous ownership.
+    ///
     /// # Safety
-    /// The complete range must have been successfully transferred to the allocator.
-    pub unsafe fn complete(self) {
+    /// The allocator must have accepted the entire range and returned `managed`
+    /// bytes of capacity for it, excluding any in-range metadata and padding.
+    pub unsafe fn complete(
+        self,
+        managed: core::num::NonZeroUsize,
+    ) -> Result<(), InitramfsReclaimError> {
         cfg_select! {
-            any(test, feature = "host-test") => match self.unavailable {},
+            any(test, feature = "host-test") => {
+                let _ = managed;
+                match self.unavailable {}
+            }
             _ => {
                 // SAFETY: forwarded from the caller's successful transfer proof.
-                unsafe { self.inner.complete() };
+                unsafe { self.inner.complete(managed) }
+                    .map_err(|_| InitramfsReclaimError::ResourcePoolRetirement)
             }
+        }
+    }
+    /// Consumes the pending credential after the allocator declined the range.
+    ///
+    /// Any inherited resource-pool allocation stays live as an ownership
+    /// record rather than a retry credential, and this boot stage does not
+    /// retry the transfer. The terminal retained state is recorded with no
+    /// public reclaimed receipt.
+    pub fn retain(self) {
+        cfg_select! {
+            any(test, feature = "host-test") => match self.unavailable {},
+            _ => self.inner.retain(),
         }
     }
 }
