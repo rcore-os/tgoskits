@@ -7,7 +7,10 @@
 //! device-tree properties.
 
 use alloc::{format, string::String, sync::Arc, vec::Vec};
-use core::fmt;
+use core::{
+    fmt,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use spin::Mutex;
 
@@ -884,12 +887,19 @@ pub fn validate_manifest(resources: &NativePowerResources) -> Result<(), NativeP
     resources.validate().map_err(NativePowerError::Unsupported)
 }
 
+struct VoltageDomainOwner {
+    domain_id: u32,
+    owner_vm: usize,
+    token: u64,
+}
+
 struct HostNativeState {
     policy: NativePowerOwner,
     resources: Option<NativePowerResources>,
     policy_locked: bool,
     scmi_proxy: Option<Arc<dyn ScmiProxy>>,
     voltage_domain_proxy: Option<Arc<dyn VoltageDomainProxy>>,
+    voltage_domain_owners: Vec<VoltageDomainOwner>,
     reservations: Vec<DriverResourceReservation>,
 }
 
@@ -901,12 +911,93 @@ impl HostNativeState {
             policy_locked: false,
             scmi_proxy: None,
             voltage_domain_proxy: None,
+            voltage_domain_owners: Vec::new(),
             reservations: Vec::new(),
         }
     }
 }
 
 static HOST_STATE: Mutex<HostNativeState> = Mutex::new(HostNativeState::new());
+static NEXT_VOLTAGE_DOMAIN_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+/// Exclusive consumer ownership claim for one host-mediated physical voltage
+/// domain.
+///
+/// The claim is issued against the published host resource manifest and is
+/// released when the owning mediated device completes its confirmed stop. A
+/// dropped claim only acts as cleanup for a device that was never published or
+/// whose owner was dropped without teardown; it never substitutes for the
+/// device lifecycle's hardware confirmation.
+pub struct VoltageDomainClaim {
+    domain_id: u32,
+    token: u64,
+}
+
+impl VoltageDomainClaim {
+    /// Returns the physical host domain owned by this claim.
+    pub const fn domain_id(&self) -> u32 {
+        self.domain_id
+    }
+}
+
+impl Drop for VoltageDomainClaim {
+    fn drop(&mut self) {
+        release_voltage_domain_owner(self.domain_id, self.token);
+    }
+}
+
+/// Claims exclusive host-resource ownership of one mediated physical voltage
+/// domain for `owner_vm`.
+///
+/// Returns `ResourceConflict` when the manifest does not describe the domain
+/// or another live consumer already owns it. The returned claim must be held
+/// until the owning device has completed a confirmed stop.
+pub fn claim_voltage_domain(
+    owner_vm: usize,
+    domain_id: u32,
+) -> Result<VoltageDomainClaim, NativePowerError> {
+    let mut state = HOST_STATE.lock();
+    let Some(resources) = state.resources.as_ref() else {
+        return Err(NativePowerError::MissingManifest);
+    };
+    if !resources
+        .voltage_domains
+        .iter()
+        .any(|domain| domain.domain_id == domain_id)
+    {
+        return Err(NativePowerError::ResourceConflict(format!(
+            "voltage domain {domain_id} is not described by the published native power manifest"
+        )));
+    }
+    if let Some(owner) = state
+        .voltage_domain_owners
+        .iter()
+        .find(|owner| owner.domain_id == domain_id)
+    {
+        return Err(NativePowerError::ResourceConflict(format!(
+            "voltage domain {domain_id} is already owned by VM {}",
+            owner.owner_vm
+        )));
+    }
+    let token = NEXT_VOLTAGE_DOMAIN_TOKEN.fetch_add(1, Ordering::Relaxed);
+    state.voltage_domain_owners.push(VoltageDomainOwner {
+        domain_id,
+        owner_vm,
+        token,
+    });
+    Ok(VoltageDomainClaim { domain_id, token })
+}
+
+fn release_voltage_domain_owner(domain_id: u32, token: u64) {
+    let mut state = HOST_STATE.lock();
+    if let Some(index) = state
+        .voltage_domain_owners
+        .iter()
+        .position(|owner| owner.domain_id == domain_id && owner.token == token)
+    {
+        state.voltage_domain_owners.remove(index);
+    }
+}
 
 /// Installs the host policy from the trusted command line. Subsequent policy
 /// changes are rejected so the driver probe cannot observe a changed owner.
@@ -1063,6 +1154,8 @@ mod tests {
 
     use super::*;
 
+    static HOST_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     fn manifest() -> NativePowerResources {
         let reference = NativeProviderRef::new("clocks", 10, vec![1]);
         let channel = NativeFirmwareChannel {
@@ -1218,6 +1311,7 @@ mod tests {
 
     #[test]
     fn early_policy_reserves_driver_cpu_dvfs_before_manifest() {
+        let _guard = HOST_TEST_LOCK.lock();
         reset_host_state_for_test();
         assert!(!cpu_dvfs_driver_reserved());
         install_host_policy(NativePowerOwner::DelegatedTo { builtin_vm_id: 1 }).unwrap();
@@ -1225,5 +1319,39 @@ mod tests {
         assert!(is_delegated());
         reset_host_state_for_test();
         assert!(!is_delegated());
+    }
+
+    #[test]
+    fn voltage_domain_claim_is_exclusive_until_released() {
+        let _guard = HOST_TEST_LOCK.lock();
+        reset_host_state_for_test();
+        assert_eq!(
+            claim_voltage_domain(1, 0).err(),
+            Some(NativePowerError::MissingManifest)
+        );
+        let mut resources = manifest();
+        resources.voltage_domains.push(NativeVoltageDomainResource {
+            domain_id: 0,
+            name: "vccio_sd_s0".into(),
+            provider_phandle: 0x44,
+            provider_path: "/pmic".into(),
+            levels_uv: vec![1_800_000, 3_300_000],
+        });
+        publish_native_power_resources(resources).unwrap();
+        assert!(matches!(
+            claim_voltage_domain(1, 7),
+            Err(NativePowerError::ResourceConflict(_))
+        ));
+        let claim = claim_voltage_domain(1, 0).unwrap();
+        assert_eq!(claim.domain_id(), 0);
+        assert!(matches!(
+            claim_voltage_domain(2, 0),
+            Err(NativePowerError::ResourceConflict(_))
+        ));
+        drop(claim);
+        let replacement = claim_voltage_domain(2, 0).unwrap();
+        assert_eq!(replacement.domain_id(), 0);
+        drop(replacement);
+        reset_host_state_for_test();
     }
 }

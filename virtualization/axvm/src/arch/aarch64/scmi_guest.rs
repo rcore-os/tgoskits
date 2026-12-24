@@ -98,6 +98,7 @@ impl ScmiGuestBootstrap {
                         domain.clone(),
                         proxy.clone(),
                         mediated_regulator_gpio_base(index),
+                        config.id(),
                     )),
                 ));
             }

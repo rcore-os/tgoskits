@@ -153,17 +153,13 @@ impl ScmiGuestState {
         Ok(())
     }
 
-    fn transact(&self) -> FirmwareCallOutcome {
+    fn transact_locked(&self, buffer: &mut [u8]) -> FirmwareCallOutcome {
         use rdif_cpufreq::native::{
             ScmiMessage, ScmiProxyError, validate_scmi_clock_message, validate_scmi_request_header,
         };
 
-        let mut buffer = self
-            .buffer
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
         let window = buffer.len();
-        let (header, payload) = match rdif_cpufreq::native::validate_scmi_request(&buffer) {
+        let (header, payload) = match rdif_cpufreq::native::validate_scmi_request(buffer) {
             Ok(value) => value,
             Err(_) => return FirmwareCallOutcome::InvalidParameter,
         };
@@ -274,10 +270,14 @@ impl ScmiGuestState {
         buffer[0x14..0x18].copy_from_slice(&(total as u32).to_le_bytes());
         buffer[0x18..0x1c].copy_from_slice(&header.to_le_bytes());
         buffer[0x1c..0x1c + response.payload.len()].copy_from_slice(&response.payload);
+        FirmwareCallOutcome::Return([0, 0, 0, 0])
+    }
+
+    fn complete_locked(buffer: &mut [u8], outcome: FirmwareCallOutcome) -> FirmwareCallOutcome {
         if buffer.len() >= 8 {
             buffer[4..8].copy_from_slice(&1u32.to_le_bytes());
         }
-        FirmwareCallOutcome::Return([0, 0, 0, 0])
+        outcome
     }
 }
 
@@ -300,17 +300,12 @@ impl FirmwareCallPort for ScmiGuestState {
         {
             return FirmwareCallOutcome::Denied;
         }
-        let outcome = self.transact();
-        if !matches!(outcome, FirmwareCallOutcome::Return(_)) {
-            let mut buffer = self
-                .buffer
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            if buffer.len() >= 8 {
-                buffer[4..8].copy_from_slice(&1u32.to_le_bytes());
-            }
-        }
-        outcome
+        let mut buffer = self
+            .buffer
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let outcome = self.transact_locked(&mut buffer);
+        Self::complete_locked(&mut buffer, outcome)
     }
 }
 
@@ -346,6 +341,7 @@ mod tests {
         calls: AtomicUsize,
         active: AtomicUsize,
         max_active: AtomicUsize,
+        fail_next: std::sync::atomic::AtomicBool,
     }
 
     impl FakeProxy {
@@ -356,6 +352,7 @@ mod tests {
                 calls: AtomicUsize::new(0),
                 active: AtomicUsize::new(0),
                 max_active: AtomicUsize::new(0),
+                fail_next: std::sync::atomic::AtomicBool::new(false),
             })
         }
 
@@ -382,10 +379,15 @@ mod tests {
             self.max_active.fetch_max(now, Ordering::SeqCst);
             self.calls.fetch_add(1, Ordering::SeqCst);
             std::thread::sleep(std::time::Duration::from_millis(5));
-            let result = Ok(ScmiResponse {
-                header: message.header,
-                payload: self.response.clone(),
-            });
+            let fail = self.fail_next.swap(false, Ordering::SeqCst);
+            let result = if fail {
+                Err(ScmiProxyError::Firmware("injected failure".into()))
+            } else {
+                Ok(ScmiResponse {
+                    header: message.header,
+                    payload: self.response.clone(),
+                })
+            };
             self.active.fetch_sub(1, Ordering::SeqCst);
             result
         }
@@ -637,5 +639,102 @@ mod tests {
         }
         assert_eq!(proxy.calls.load(Ordering::SeqCst), 4);
         assert_eq!(proxy.max_active.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn scmi_failure_completion_and_following_request_keep_channel_window() {
+        let _guard = test_serial_guard();
+        rdif_cpufreq::native::reset_host_state_for_test();
+        let proxy = FakeProxy::status_only();
+        proxy.fail_next.store(true, Ordering::SeqCst);
+        let state = ScmiGuestState::new(1, channel(), proxy.clone(), std::vec![0x17]);
+        let owner = run(1, 1, 1);
+
+        state.write(0x4, 4, 0).unwrap();
+        write_request(&state, 0x14, 7, &[0x17, 1]);
+        assert_eq!(
+            state.call(owner, 0, FUNCTION_ID, [FUNCTION_ID; 8]),
+            FirmwareCallOutcome::Denied
+        );
+        assert_eq!(state.read(0x4, 4).unwrap(), 1);
+        assert_eq!(proxy.calls.load(Ordering::SeqCst), 1);
+
+        // The failed transaction finished its channel release before this
+        // request began, so the new response and channel status survive.
+        state.write(0x4, 4, 0).unwrap();
+        write_request(&state, 0x14, 7, &[0x17, 1]);
+        assert_eq!(
+            state.call(owner, 0, FUNCTION_ID, [FUNCTION_ID; 8]),
+            FirmwareCallOutcome::Return([0, 0, 0, 0])
+        );
+        assert_eq!(state.read(0x4, 4).unwrap(), 1);
+        assert_eq!(state.read(0x14, 4).unwrap(), 8);
+        assert_eq!(
+            state.read(0x18, 4).unwrap(),
+            u64::from(message_header(0x14, 7))
+        );
+        assert_eq!(state.read(0x1c, 4).unwrap(), 0);
+        assert_eq!(proxy.calls.load(Ordering::SeqCst), 2);
+
+        // A malformed request also releases the channel under the same lock
+        // and leaves the next valid transaction intact.
+        state.write(0x4, 4, 0).unwrap();
+        state.write(0x14, 4, 4).unwrap();
+        state
+            .write(0x18, 4, u64::from(message_header(0x14, 7)))
+            .unwrap();
+        assert_eq!(
+            state.call(owner, 0, FUNCTION_ID, [FUNCTION_ID; 8]),
+            FirmwareCallOutcome::InvalidParameter
+        );
+        assert_eq!(state.read(0x4, 4).unwrap(), 1);
+        assert_eq!(proxy.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn scmi_failed_and_following_calls_are_serialized_by_one_transaction() {
+        let _guard = test_serial_guard();
+        rdif_cpufreq::native::reset_host_state_for_test();
+        let proxy = FakeProxy::status_only();
+        proxy.fail_next.store(true, Ordering::SeqCst);
+        let state = Arc::new(ScmiGuestState::new(
+            1,
+            channel(),
+            proxy.clone(),
+            std::vec![0x17],
+        ));
+        let owner = run(1, 1, 1);
+        state.write(0x4, 4, 0).unwrap();
+        write_request(&state, 0x14, 7, &[0x17, 1]);
+        let gate = Arc::new(std::sync::Barrier::new(3));
+        let threads: Vec<_> = (0..2)
+            .map(|_| {
+                let state = state.clone();
+                let gate = gate.clone();
+                std::thread::spawn(move || {
+                    gate.wait();
+                    state.call(owner, 0, FUNCTION_ID, [FUNCTION_ID; 8])
+                })
+            })
+            .collect();
+        gate.wait();
+        let mut failed = 0;
+        let mut succeeded = 0;
+        for thread in threads {
+            match thread.join().unwrap() {
+                FirmwareCallOutcome::Denied => failed += 1,
+                FirmwareCallOutcome::Return(registers) => {
+                    assert_eq!(registers, [0, 0, 0, 0]);
+                    succeeded += 1;
+                }
+                other => panic!("unexpected outcome: {other:?}"),
+            }
+        }
+        assert_eq!((failed, succeeded), (1, 1));
+        assert_eq!(proxy.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(proxy.max_active.load(Ordering::SeqCst), 1);
+        assert_eq!(state.read(0x4, 4).unwrap(), 1);
+        assert_eq!(state.read(0x14, 4).unwrap(), 8);
+        assert_eq!(state.read(0x1c, 4).unwrap(), 0);
     }
 }
