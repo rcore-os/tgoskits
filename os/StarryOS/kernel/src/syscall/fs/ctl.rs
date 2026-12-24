@@ -910,6 +910,35 @@ fn chmod_location(current: &UserTaskRef, loc: Location, mode: u32) -> StarryResu
     Ok(0)
 }
 
+/// Linux requires file ownership or CAP_FOWNER to set explicit timestamps;
+/// a "set to now" update from a non-owner only needs write permission.
+fn check_time_update_permission(
+    current: &UserTaskRef,
+    loc: &Location,
+    write_permission_suffices: bool,
+) -> StarryResult<()> {
+    let cred = current.as_thread().cred();
+    if !cred.has_cap_fowner() {
+        let meta = loc.metadata()?;
+        if cred.fsuid != meta.uid {
+            if !write_permission_suffices {
+                return Err(StarryError::OperationNotPermitted);
+            }
+            let has_write = if cred.has_cap_dac_override() {
+                true
+            } else if cred.in_group(meta.gid) {
+                meta.mode.contains(NodePermission::GROUP_WRITE)
+            } else {
+                meta.mode.contains(NodePermission::OTHER_WRITE)
+            };
+            if !has_write {
+                return Err(StarryError::PermissionDenied);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(target_arch = "x86_64")]
 fn update_times(
     current: &UserTaskRef,
@@ -918,19 +947,21 @@ fn update_times(
     atime: Option<Duration>,
     mtime: Option<Duration>,
     flags: u32,
+    write_permission_suffices: bool,
 ) -> StarryResult<()> {
     let path = path
         .nullable()
         .map(|path| vm_load_string(current, path))
         .transpose()?;
-    resolve_at(dirfd, path.as_deref(), flags, &current.as_thread().cred())?
+    let loc = resolve_at(dirfd, path.as_deref(), flags, &current.as_thread().cred())?
         .into_file()
-        .ok_or(StarryError::BadFileDescriptor)?
-        .update_metadata(MetadataUpdate {
-            atime,
-            mtime,
-            ..Default::default()
-        })?;
+        .ok_or(StarryError::BadFileDescriptor)?;
+    check_time_update_permission(current, &loc, write_permission_suffices)?;
+    loc.update_metadata(MetadataUpdate {
+        atime,
+        mtime,
+        ..Default::default()
+    })?;
     Ok(())
 }
 
@@ -961,7 +992,15 @@ pub fn sys_utime(
         let time = wall_time();
         (time, time)
     };
-    update_times(current, AT_FDCWD, path, Some(atime), Some(mtime), 0)?;
+    update_times(
+        current,
+        AT_FDCWD,
+        path,
+        Some(atime),
+        Some(mtime),
+        0,
+        times.is_null(),
+    )?;
     Ok(0)
 }
 
@@ -980,7 +1019,52 @@ pub fn sys_utimes(
         let time = wall_time();
         (time, time)
     };
-    update_times(current, AT_FDCWD, path, Some(atime), Some(mtime), 0)?;
+    update_times(
+        current,
+        AT_FDCWD,
+        path,
+        Some(atime),
+        Some(mtime),
+        0,
+        times.is_null(),
+    )?;
+    Ok(0)
+}
+
+#[cfg(target_arch = "x86_64")]
+pub fn sys_futimesat(
+    current: &UserTaskRef,
+    dirfd: i32,
+    path: *const c_char,
+    times: *const [linux_raw_sys::general::timeval; 2],
+) -> StarryResult<isize> {
+    let (atime, mtime) = if let Some(times) = times.nullable() {
+        // SAFETY: `timeval` is #[repr(C)] with only integer fields;
+        // any bit pattern is a valid value.
+        let [atime, mtime] = unsafe { times.vm_read_uninit(current)?.assume_init() };
+        (atime.try_into_time_value()?, mtime.try_into_time_value()?)
+    } else {
+        let time = wall_time();
+        (time, time)
+    };
+    // Linux validates both timeval values before resolving the pathname.
+    let flags = if path.is_null() {
+        if dirfd == AT_FDCWD {
+            return Err(StarryError::BadAddress);
+        }
+        AT_EMPTY_PATH
+    } else {
+        0
+    };
+    update_times(
+        current,
+        dirfd,
+        path,
+        Some(atime),
+        Some(mtime),
+        flags,
+        times.is_null(),
+    )?;
     Ok(0)
 }
 
@@ -1039,24 +1123,7 @@ pub fn sys_utimensat(
         .into_file()
         .ok_or(StarryError::BadFileDescriptor)?;
 
-    if !cred.has_cap_fowner() {
-        let meta = loc.metadata()?;
-        if cred.fsuid != meta.uid {
-            if !write_permission_suffices {
-                return Err(StarryError::OperationNotPermitted);
-            }
-            let has_write = if cred.has_cap_dac_override() {
-                true
-            } else if cred.in_group(meta.gid) {
-                meta.mode.contains(NodePermission::GROUP_WRITE)
-            } else {
-                meta.mode.contains(NodePermission::OTHER_WRITE)
-            };
-            if !has_write {
-                return Err(StarryError::PermissionDenied);
-            }
-        }
-    }
+    check_time_update_permission(current, &loc, write_permission_suffices)?;
 
     loc.update_metadata(MetadataUpdate {
         atime,
