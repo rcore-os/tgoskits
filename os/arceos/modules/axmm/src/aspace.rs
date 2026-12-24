@@ -1360,11 +1360,15 @@ impl AddrSpace {
 
 impl fmt::Debug for AddrSpace {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.debug_struct("AddrSpace")
-            .field("va_range", &self.va_range)
-            .field("page_table_root", &self.pt.root_paddr())
-            .field("areas", &self.areas)
-            .finish()
+        let mut s = f.debug_struct("AddrSpace");
+        s.field("va_range", &self.va_range);
+        #[cfg(test)]
+        if !self.pt.is_empty_for_test() {
+            s.field("page_table_root", &self.pt.root_paddr());
+        }
+        #[cfg(not(test))]
+        s.field("page_table_root", &self.pt.root_paddr());
+        s.field("areas", &self.areas).finish()
     }
 }
 

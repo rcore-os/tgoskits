@@ -146,10 +146,9 @@ impl KernelAspaceFixture {
     fn assert_va_reusable(&self, start: VirtAddr, size: usize) {
         let aspace = kernel_aspace().lock();
         let limit = VirtAddrRange::new(aspace.base(), aspace.end());
-        assert!(
-            aspace
-                .find_free_area_aligned(start, size, limit, PAGE_SIZE_4K)
-                .is_some_and(|found| found <= start),
+        assert_eq!(
+            aspace.find_free_area_aligned(start, size, limit, PAGE_SIZE_4K),
+            Some(start),
             "retired virtual address range must be returned to the kernel VA gap index"
         );
     }
