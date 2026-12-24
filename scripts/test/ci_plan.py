@@ -173,6 +173,15 @@ class PlanContext:
         )
 
 
+def _workspace_package_roots() -> dict[str, Path]:
+    # Configuration tests run on the same checkout as the planner. Temporary
+    # fixture workspaces must still resolve their own package identities.
+    packages = os.environ.get("CI_TEST_WORKSPACE_PACKAGES")
+    if packages and WORKSPACE_ROOT == Path(__file__).resolve().parents[2]:
+        return {name: Path(path) for name, path in json.loads(packages).items()}
+    return load_workspace_package_roots(WORKSPACE_ROOT)
+
+
 def load_catalog(
     manifests: Iterable[Path],
     *,
@@ -726,7 +735,7 @@ def _validate_impact_contract(
         impact_packages = check.get("impact_packages", ())
         if impact_packages:
             if workspace_packages is None:
-                workspace_packages = load_workspace_package_roots(WORKSPACE_ROOT)
+                workspace_packages = _workspace_package_roots()
             unknown_packages = set(impact_packages) - workspace_packages.keys()
             if unknown_packages:
                 raise PlanError(
@@ -1175,7 +1184,7 @@ def main() -> int:
     )
     try:
         if args.mode == "main":
-            workspace_packages = load_workspace_package_roots(WORKSPACE_ROOT)
+            workspace_packages = _workspace_package_roots()
             checks = load_catalog(
                 MAIN_PLAN_MANIFESTS, workspace_packages=workspace_packages
             )
@@ -1206,6 +1215,10 @@ def main() -> int:
         return 1
 
     if args.output_file is not None:
+        if args.mode == "main":
+            outputs["workspace_packages"] = {
+                name: path.as_posix() for name, path in workspace_packages.items()
+            }
         write_github_outputs(outputs, args.output_file)
     else:
         print(json.dumps(outputs, indent=2))
