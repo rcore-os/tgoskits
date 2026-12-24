@@ -910,10 +910,9 @@ fn chmod_location(current: &UserTaskRef, loc: Location, mode: u32) -> StarryResu
     Ok(0)
 }
 
-/// Linux requires file ownership or CAP_FOWNER to set explicit timestamps;
-/// a "set to now" update from a non-owner only needs write permission.
-/// Linux requires ownership or CAP_FOWNER for explicit timestamps;
-/// when `times == NULL`, a non-owner only needs write permission.
+/// Linux requires ownership or CAP_FOWNER to set explicit timestamps.
+/// When `write_permission_suffices` is true ("set to now" updates), a
+/// non-owner with write permission on the file is allowed instead.
 fn check_time_update_permission(
     current: &UserTaskRef,
     loc: &Location,
@@ -953,7 +952,7 @@ fn update_times(
 ) -> StarryResult<()> {
     let path = path
         .nullable()
-        .map(|path| vm_load_string(current, path))
+        .map(|path| vm_load_path_string(current, path))
         .transpose()?;
     let loc = resolve_at(dirfd, path.as_deref(), flags, &current.as_thread().cred())?
         .into_file()
@@ -1044,6 +1043,9 @@ pub fn sys_futimesat(
         // SAFETY: `timeval` is #[repr(C)] with only integer fields;
         // any bit pattern is a valid value.
         let [atime, mtime] = unsafe { times.vm_read_uninit(current)?.assume_init() };
+        // Known difference from Linux: `try_into_time_value` rejects negative
+        // `tv_sec` with EINVAL, while Linux clamps it to zero. Shared with
+        // `sys_utimes` and `sys_utimensat`.
         (atime.try_into_time_value()?, mtime.try_into_time_value()?)
     } else {
         let time = wall_time();
