@@ -683,9 +683,11 @@ __asm__(
     "fp_clobber_handler:\n"
     "adrp x9, :got:handler_ran\n"
     "ldr  x9, [x9, #:got_lo12:handler_ran]\n"
-    "ldr  w10, [x9]\n"
+    "1:\n"
+    "ldaxr w10, [x9]\n"
     "add  w10, w10, #1\n"
-    "str  w10, [x9]\n"
+    "stlxr w11, w10, [x9]\n"
+    "cbnz w11,1b\n"
     "adrp x0, :got:pattern_b\n"
     "ldr  x0, [x0, #:got_lo12:pattern_b]\n"
     "ldp  q0, q1, [x0, #0]\n"
@@ -810,6 +812,10 @@ static void *thread_roundtrip(void *arg)
 
 int main(int argc, char **argv)
 {
+    /* Samples at the first statement of main, before any other work. The
+     * zero check presumes the loader and CRT startup path leave FP/SIMD
+     * untouched, which holds on this -neon softfloat target where ordinary
+     * startup code cannot emit vector loads/stores. */
     if (argc > 1 && strcmp(argv[1], "--fp-init-check") == 0) {
         unsigned char live[FPBUF_BYTES];
         fp_read_all(live);
@@ -1013,18 +1019,21 @@ int main(int argc, char **argv)
               "parent FP state is non-initial before execve");
 
         pid_t child = fork();
-        if (child == 0) {
+        if (child < 0) {
+            CHECK(0, "fork for execve initial-state check");
+        } else if (child == 0) {
             execl(self_exe(), "t-fp-init", "--fp-init-check", (char *)NULL);
             _exit(91);
+        } else {
+            int status = 0;
+            pid_t reaped = waitpid(child, &status, 0);
+            CHECK(reaped == child, "execve child reaped by waitpid");
+            CHECK(WIFEXITED(status), "execve child exited normally");
+            CHECK(!(WIFEXITED(status) && WEXITSTATUS(status) == 91),
+                  "execve child did not fail to exec");
+            CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                  "execve child starts with zeroed FP/SIMD + FPCR/FPSR");
         }
-        int status = 0;
-        pid_t reaped = waitpid(child, &status, 0);
-        CHECK(reaped == child, "execve child reaped by waitpid");
-        CHECK(WIFEXITED(status), "execve child exited normally");
-        CHECK(!(WIFEXITED(status) && WEXITSTATUS(status) == 91),
-              "execve child did not fail to exec");
-        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0,
-              "execve child starts with zeroed FP/SIMD + FPCR/FPSR");
     }
 
     TEST_DONE();

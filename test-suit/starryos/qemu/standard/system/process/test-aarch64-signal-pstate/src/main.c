@@ -17,6 +17,9 @@
 static volatile sig_atomic_t signal_pstate_matches;
 static volatile sig_atomic_t invalid_bits;
 static volatile sig_atomic_t marker_fd;
+/* Set by the resume-path handlers inside the child; the child refuses to
+ * exit0 unless the handler truly ran, so a lost delivery cannot pass. */
+static volatile sig_atomic_t resume_handler_ran;
 
 static void signal_pstate_handler(int signo, siginfo_t *info, void *opaque)
 {
@@ -128,6 +131,7 @@ static void legal_state_handler(int signo, siginfo_t *info, void *opaque)
     (void)signo;
     (void)info;
     (void)opaque;
+    resume_handler_ran = 1;
 }
 
 static void res0_state_handler(int signo, siginfo_t *info, void *opaque)
@@ -135,6 +139,7 @@ static void res0_state_handler(int signo, siginfo_t *info, void *opaque)
     (void)signo;
     (void)info;
     ucontext_t *ctx = opaque;
+    resume_handler_ran = 1;
     /* Bit20 sits inside the architecturally reserved SPSR range 20:13; only a
      * kernel that clears RES0 bits before `eret` can resume the child. */
     ctx->uc_mcontext.pstate |= UINT64_C(1) << 20;
@@ -145,6 +150,10 @@ static void check_resume_child(void (*handler)(int, siginfo_t *, void *),
 {
     char message[192];
     pid_t child = fork();
+    if (child < 0) {
+        CHECK(0, "fork for resume-child check");
+        return;
+    }
     if (child == 0) {
         struct sigaction action = {0};
         action.sa_sigaction = handler;
@@ -152,8 +161,13 @@ static void check_resume_child(void (*handler)(int, siginfo_t *, void *),
         sigemptyset(&action.sa_mask);
         if (sigaction(SIGUSR1, &action, NULL) != 0)
             _exit(2);
+        resume_handler_ran = 0;
         if (syscall(SYS_tgkill, getpid(), gettid(), SIGUSR1) != 0)
             _exit(3);
+        /* A lost or undelivered signal must not look like a pass: only a
+         * child whose handler actually ran may exit0. */
+        if (!resume_handler_ran)
+            _exit(4);
         _exit(0); /* rt_sigreturn resumed the interrupted code. */
     }
     int status = 0;
