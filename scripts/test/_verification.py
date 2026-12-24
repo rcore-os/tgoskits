@@ -55,6 +55,20 @@ def source_snapshot(root: Path) -> dict:
     top, _, revision = git("rev-parse", "--show-toplevel", "HEAD").strip().partition(b"\n")
     if Path(os.fsdecode(top)) != root or not re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", revision):
         raise CheckError("incomplete", "cannot establish workspace root and source revision")
+    index = git("ls-files", "-v", "-z")
+    special = []
+    for entry in index.split(b"\0"):
+        if not entry:
+            continue
+        flag, _, name = entry.partition(b" ")
+        if flag in {b"S", b"s", b"h"}:
+            special.append(os.fsdecode(name))
+    if special:
+        raise CheckError(
+            "incomplete",
+            "cannot verify a worktree with assume-unchanged or skip-worktree paths: "
+            + ", ".join(sorted(special)),
+        )
     status = git("status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all",
                  "--ignore-submodules=none")
     paths = {os.fsdecode(entry[3:]) for entry in status.split(b"\0") if entry}
