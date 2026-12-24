@@ -164,11 +164,6 @@ impl ShmidDs {
             __unused5: 0,
         }
     }
-
-    /// Records the wall-clock time of the last change by `shmctl()`.
-    pub(crate) fn set_ctime(&mut self, secs: u64) {
-        self.shm_ctime = shmid_time_from_secs(secs);
-    }
 }
 
 const SHM_DEST: __kernel_mode_t = 0o1000;
