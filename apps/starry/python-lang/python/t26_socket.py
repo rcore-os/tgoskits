@@ -43,6 +43,17 @@ def check_basic_options():
         s.close()
 
 
+def _recv_exact(sock, size):
+    """Collect exactly size bytes unless EOF or the socket deadline fires."""
+    buf = b""
+    while len(buf) < size:
+        chunk = sock.recv(size - len(buf))
+        if not chunk:
+            break
+        buf += chunk
+    return buf
+
+
 def check_tcp_loopback():
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
@@ -61,6 +72,8 @@ def check_tcp_loopback():
 
         server.listen(1)
         ok(True, "listen succeeded")
+        # Bound accept() so a lost handshake cannot hang the suite.
+        server.settimeout(3)
 
         client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
@@ -69,16 +82,34 @@ def check_tcp_loopback():
             ok(True, "client connected to the loopback server")
             conn, addr = server.accept()
             try:
+                # Bound every server-side recv: a missing FIN must surface
+                # as a timeout here, not as an app-level watchdog kill.
+                conn.settimeout(3)
                 ok(addr[0] == "127.0.0.1", "accept reports the peer address")
                 client.sendall(b"ping")
-                data = conn.recv(16)
+                data = _recv_exact(conn, 4)
                 ok(data == b"ping", "stream data survived the roundtrip")
                 conn.sendall(b"pong")
-                ok(client.recv(16) == b"pong", "reverse direction works")
+                ok(_recv_exact(client, 4) == b"pong",
+                   "reverse direction works")
+
+                # Negative probe: with the write end still open no EOF may
+                # arrive; the bounded recv must fail by deadline instead.
+                try:
+                    conn.recv(16)
+                    ok(False, "half-open connection times out instead of EOF")
+                except socket.timeout:
+                    ok(True,
+                       "half-open connection times out instead of EOF")
 
                 client.shutdown(socket.SHUT_WR)
-                ok(conn.recv(16) == b"",
-                   "shutdown(SHUT_WR) surfaces as EOF to the peer")
+                try:
+                    eof = conn.recv(16)
+                    ok(eof == b"",
+                       "shutdown(SHUT_WR) surfaces as EOF to the peer")
+                except socket.timeout:
+                    ok(False,
+                       "EOF after shutdown(SHUT_WR) (FIN not delivered)")
             finally:
                 conn.close()
         finally:
