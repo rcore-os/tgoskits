@@ -723,7 +723,11 @@ pub fn sys_getgroups(
 }
 
 /// Linux limits supplementary groups to 65536 (`NGROUPS_MAX`).
-const NGROUPS_MAX: u32 = 65536;
+///
+/// Published read-only through `/proc/sys/kernel/ngroups_max`, which formats
+/// this value at read time; keep the two in sync by reusing this constant
+/// rather than hardcoding the value in procfs.
+pub(crate) const NGROUPS_MAX: u32 = 65536;
 
 pub fn sys_setgroups(
     current: &crate::task::UserTaskRef,
