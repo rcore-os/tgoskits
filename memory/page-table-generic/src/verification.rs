@@ -121,7 +121,6 @@ pub open spec fn chunk_decision_contract(
 
 pub open spec fn walk_ordered_coverage_contract(
     page_size: int,
-    level_bits: Seq<usize>,
     level: int,
     level_size: int,
     max_block_level: int,
@@ -151,15 +150,13 @@ pub open spec fn walk_ordered_coverage_contract(
             }
             && trace_end_paddr(log, start_paddr) - start_paddr
                 == trace_end_vaddr(log, start_vaddr) - start_vaddr
-        ) && leaf_plan_covers(
-            level,
-            page_size,
-            level_bits,
-            max_block_level,
-            allow_huge,
-            start_vaddr,
-            start_paddr,
-            end_vaddr,
+            && traced_child_ranges_compose(
+                page_size,
+                start_vaddr,
+                start_paddr,
+                end_vaddr,
+                log,
+            )
         ),
         _ => true,
     }
@@ -364,87 +361,6 @@ pub open spec fn chunk_huge(
         && paddr % level_size == 0
 }
 
-/// Proof view of the leaf sequence produced by recursively planning one level.
-///
-/// A leaf chunk advances by its full level span; a non-leaf chunk first
-/// descends one level over its entry-bounded child range and then continues at
-/// the same level. The recursion strictly shrinks either the level or the
-/// remaining byte range.
-pub open spec fn leaf_plan_covers(
-    level: int,
-    page_size: int,
-    level_bits: Seq<usize>,
-    max_block_level: int,
-    allow_huge: bool,
-    start_vaddr: int,
-    start_paddr: int,
-    end_vaddr: int,
-) -> bool
-    decreases
-        level,
-        if start_vaddr < end_vaddr { end_vaddr - start_vaddr } else { 0 },
-{
-    if !approved_geometry(page_size, level_bits)
-        || level < 1
-        || level > level_bits.len()
-        || start_vaddr < 0
-    {
-        false
-    } else if start_vaddr >= end_vaddr {
-        true
-    } else if start_vaddr % page_size != 0 {
-        false
-    } else {
-        let level_size = level_span(page_size, level);
-        let covered = chunk_covered(level_size, start_vaddr, end_vaddr);
-        let huge = chunk_huge(
-            level,
-            level_size,
-            max_block_level,
-            allow_huge,
-            start_vaddr,
-            start_paddr,
-            end_vaddr,
-        );
-        if level_size <= 0 || covered <= 0 {
-            false
-        } else if level == 1 || huge {
-            leaf_plan_covers(
-                level,
-                page_size,
-                level_bits,
-                max_block_level,
-                allow_huge,
-                start_vaddr + level_size,
-                start_paddr + level_size,
-                end_vaddr,
-            )
-        } else if covered <= end_vaddr - start_vaddr {
-            leaf_plan_covers(
-                level - 1,
-                page_size,
-                level_bits,
-                max_block_level,
-                allow_huge,
-                start_vaddr,
-                start_paddr,
-                start_vaddr + covered,
-            ) && leaf_plan_covers(
-                level,
-                page_size,
-                level_bits,
-                max_block_level,
-                allow_huge,
-                start_vaddr + covered,
-                start_paddr + covered,
-                end_vaddr,
-            )
-        } else {
-            false
-        }
-    }
-}
-
 pub open spec fn chunk_advance(chunk: PlannedChunk) -> int {
     if chunk.leaf {
         chunk.level_size as int
@@ -507,10 +423,11 @@ pub open spec fn trace_ordered(
             log[i],
         )
     &&& (log.len() > 0 ==> log[0].start_vaddr as int == start_vaddr)
+    &&& (log.len() > 0 ==> log[0].start_paddr as int == start_paddr)
     &&& (forall|i: int|
-        0 < i && i < log.len() ==> log[i].start_vaddr as int == #[trigger] chunk_next_vaddr(
-            log[i - 1],
-        ) && log[i].start_paddr as int == chunk_next_paddr(log[i - 1]))
+        0 <= i && i + 1 < log.len() ==> log[i + 1].start_vaddr as int == #[trigger] chunk_next_vaddr(
+            log[i],
+        ) && log[i + 1].start_paddr as int == chunk_next_paddr(log[i]))
     &&& (forall|i: int|
         0 <= i && i < log.len() ==> chunk_next_paddr(log[i]) - start_paddr == #[trigger] chunk_next_vaddr(
             log[i],
@@ -536,6 +453,46 @@ pub open spec fn trace_end_paddr(log: Seq<PlannedChunk>, start_paddr: int) -> in
         start_paddr
     } else {
         chunk_next_paddr(log[log.len() - 1])
+    }
+}
+
+/// Rounded virtual end covered by a traced chunk together with its child range.
+pub open spec fn chunk_rounded_vaddr_end(chunk: PlannedChunk, page_size: int) -> int {
+    if chunk.leaf {
+        chunk_next_vaddr(chunk)
+    } else {
+        align_up_page(chunk_next_vaddr(chunk), page_size)
+    }
+}
+
+/// Parent/child composition relation on the chunks actually emitted by a walk.
+///
+/// For every emitted chunk, the next chunk starts at the rounded child end of
+/// the previous chunk; the final chunk ends at the rounded request end. The
+/// physical offset is preserved through the rounded child end.
+pub open spec fn traced_child_ranges_compose(
+    page_size: int,
+    start_vaddr: int,
+    start_paddr: int,
+    end_vaddr: int,
+    log: Seq<PlannedChunk>,
+) -> bool {
+    forall|i: int| 0 <= i && i < log.len() ==> {
+        let chunk = log[i];
+        let rounded_end = chunk_rounded_vaddr_end(chunk, page_size);
+        let rounded_paddr_end = chunk.start_paddr as int + (rounded_end - chunk.start_vaddr as int);
+        &&& #[trigger] chunk_rounded_vaddr_end(log[i], page_size) == rounded_end
+        &&& rounded_end == if i + 1 < log.len() {
+            log[i + 1].start_vaddr as int
+        } else {
+            align_up_page(end_vaddr, page_size)
+        }
+        &&& rounded_paddr_end == if i + 1 < log.len() {
+            log[i + 1].start_paddr as int
+        } else {
+            start_paddr + (align_up_page(end_vaddr, page_size) - start_vaddr)
+        }
+        &&& chunk.start_paddr as int - start_paddr == chunk.start_vaddr as int - start_vaddr
     }
 }
 
@@ -995,53 +952,61 @@ pub proof fn lemma_level_span_multiple(page_size: int, level_bits: Seq<usize>, l
     }
 }
 
-pub proof fn lemma_leaf_plan_covers(
-    level: int,
+pub proof fn lemma_divisible_by_product(x: int, multiple: int, divisor: int)
+    requires
+        0 <= x,
+        multiple > 0,
+        divisor > 0,
+        x % multiple == 0,
+        multiple % divisor == 0,
+    ensures
+        x % divisor == 0,
+{
+    lemma_fundamental_div_mod(x, multiple);
+    let q = x / multiple;
+    assert(x == multiple * q);
+    lemma_fundamental_div_mod(multiple, divisor);
+    let k = multiple / divisor;
+    assert(multiple == divisor * k);
+    assert(x == divisor * (q * k)) by (nonlinear_arith)
+        requires
+            x == multiple * q,
+            multiple == divisor * k,
+    ;
+    lemma_mod_multiples_basic(q * k, divisor);
+    lemma_mul_is_commutative(q * k, divisor);
+    assert(x % divisor == 0);
+}
+
+pub proof fn lemma_align_up_page_divisible(value: int, page_size: int)
+    requires
+        page_size > 0,
+        value >= 0,
+        value % page_size == 0,
+    ensures
+        align_up_page(value, page_size) == value,
+{
+    assert(align_up_page(value, page_size) == value);
+}
+
+pub proof fn lemma_traced_child_ranges_compose(
     page_size: int,
-    level_bits: Seq<usize>,
+    level: int,
+    level_size: int,
     max_block_level: int,
     allow_huge: bool,
     start_vaddr: int,
     start_paddr: int,
     end_vaddr: int,
+    log: Seq<PlannedChunk>,
 )
     requires
-        approved_geometry(page_size, level_bits),
-        1 <= level && level <= level_bits.len(),
-        start_vaddr >= 0,
-        start_vaddr % page_size == 0,
-    ensures
-        leaf_plan_covers(
-            level,
+        page_size > 0,
+        1 <= level,
+        level_size > 0,
+        level_size % page_size == 0,
+        trace_ordered(
             page_size,
-            level_bits,
-            max_block_level,
-            allow_huge,
-            start_vaddr,
-            start_paddr,
-            end_vaddr,
-        ),
-    decreases
-        level,
-        if start_vaddr < end_vaddr { end_vaddr - start_vaddr } else { 0 },
-{
-    if start_vaddr >= end_vaddr {
-        assert(leaf_plan_covers(
-            level,
-            page_size,
-            level_bits,
-            max_block_level,
-            allow_huge,
-            start_vaddr,
-            start_paddr,
-            end_vaddr,
-        ));
-    } else {
-        let level_size = level_span(page_size, level);
-        lemma_approved_level_span(page_size, level_bits, level);
-        lemma_chunk_covered_props(level_size, start_vaddr, end_vaddr);
-        let covered = chunk_covered(level_size, start_vaddr, end_vaddr);
-        let huge = chunk_huge(
             level,
             level_size,
             max_block_level,
@@ -1049,102 +1014,140 @@ pub proof fn lemma_leaf_plan_covers(
             start_vaddr,
             start_paddr,
             end_vaddr,
-        );
-        if level == 1 || huge {
-            let next_vaddr = start_vaddr + level_size;
-            let next_paddr = start_paddr + level_size;
-            if next_vaddr < end_vaddr {
-                lemma_level_span_multiple(page_size, level_bits, level);
-                lemma_mod_adds(start_vaddr, level_size, page_size);
-                assert(next_vaddr % page_size == 0);
-                lemma_leaf_plan_covers(
-                    level,
-                    page_size,
-                    level_bits,
-                    max_block_level,
-                    allow_huge,
-                    next_vaddr,
-                    next_paddr,
-                    end_vaddr,
-                );
-            } else {
-                assert(leaf_plan_covers(
-                    level,
-                    page_size,
-                    level_bits,
-                    max_block_level,
-                    allow_huge,
-                    next_vaddr,
-                    next_paddr,
-                    end_vaddr,
-                ));
-            }
-            assert(leaf_plan_covers(
-                level,
-                page_size,
-                level_bits,
-                max_block_level,
-                allow_huge,
-                start_vaddr,
-                start_paddr,
-                end_vaddr,
-            ));
+            log,
+        ),
+        trace_end_vaddr(log, start_vaddr) == if level == 1 {
+            align_up_page(end_vaddr, page_size)
         } else {
-            assert(level > 1);
-            let child_end = start_vaddr + covered;
-            assert(covered > 0);
-            assert(covered <= end_vaddr - start_vaddr);
-            lemma_leaf_plan_covers(
-                level - 1,
-                page_size,
-                level_bits,
-                max_block_level,
-                allow_huge,
-                start_vaddr,
-                start_paddr,
-                child_end,
-            );
-            if child_end < end_vaddr {
-                assert(covered < end_vaddr - start_vaddr);
-                assert(covered == level_size - start_vaddr % level_size);
-                assert(child_end == entry_boundary(start_vaddr, level_size));
-                lemma_level_span_multiple(page_size, level_bits, level);
-                lemma_boundary_page_aligned(start_vaddr, level_size, page_size);
-                assert(child_end % page_size == 0);
-                lemma_leaf_plan_covers(
-                    level,
-                    page_size,
-                    level_bits,
-                    max_block_level,
-                    allow_huge,
-                    child_end,
-                    start_paddr + covered,
-                    end_vaddr,
-                );
-            } else {
-                assert(leaf_plan_covers(
-                    level,
-                    page_size,
-                    level_bits,
-                    max_block_level,
-                    allow_huge,
-                    child_end,
-                    start_paddr + covered,
-                    end_vaddr,
-                ));
-            }
-            assert(leaf_plan_covers(
-                level,
-                page_size,
-                level_bits,
-                max_block_level,
-                allow_huge,
-                start_vaddr,
-                start_paddr,
-                end_vaddr,
-            ));
+            end_vaddr
+        },
+        trace_end_paddr(log, start_paddr) - start_paddr
+            == trace_end_vaddr(log, start_vaddr) - start_vaddr,
+    ensures
+        traced_child_ranges_compose(page_size, start_vaddr, start_paddr, end_vaddr, log),
+{
+    assert forall|i: int| 0 <= i && i < log.len() implies {
+        let chunk = log[i];
+        let rounded_end = chunk_rounded_vaddr_end(chunk, page_size);
+        let rounded_paddr_end = chunk.start_paddr as int
+            + (rounded_end - chunk.start_vaddr as int);
+        &&& #[trigger] chunk_rounded_vaddr_end(log[i], page_size) == rounded_end
+        &&& rounded_end == if i + 1 < log.len() {
+            log[i + 1].start_vaddr as int
+        } else {
+            align_up_page(end_vaddr, page_size)
         }
-    }
+        &&& rounded_paddr_end == if i + 1 < log.len() {
+            log[i + 1].start_paddr as int
+        } else {
+            start_paddr + (align_up_page(end_vaddr, page_size) - start_vaddr)
+        }
+        &&& chunk.start_paddr as int - start_paddr
+            == chunk.start_vaddr as int - start_vaddr
+    } by {
+        let chunk = log[i];
+        assert(planned_chunk_valid(
+            page_size,
+            level,
+            level_size,
+            max_block_level,
+            allow_huge,
+            end_vaddr,
+            chunk,
+        ));
+        if i == 0 {
+            assert(chunk.start_vaddr as int == start_vaddr);
+            assert(chunk.start_paddr as int == start_paddr);
+        } else {
+            assert(chunk.start_vaddr as int == chunk_next_vaddr(log[i - 1]));
+            assert(chunk.start_paddr as int == chunk_next_paddr(log[i - 1]));
+            assert(chunk_next_paddr(log[i - 1]) - start_paddr
+                == chunk_next_vaddr(log[i - 1]) - start_vaddr);
+        }
+        let rounded_end = chunk_rounded_vaddr_end(chunk, page_size);
+        let rounded_paddr_end = chunk.start_paddr as int
+            + (rounded_end - chunk.start_vaddr as int);
+        assert(rounded_paddr_end == start_paddr + (rounded_end - start_vaddr))
+            by (nonlinear_arith)
+            requires
+                chunk.start_paddr as int - start_paddr
+                    == chunk.start_vaddr as int - start_vaddr,
+                rounded_paddr_end == chunk.start_paddr as int
+                    + (rounded_end - chunk.start_vaddr as int),
+        ;
+        if i + 1 < log.len() {
+            assert(chunk == log[i]);
+            assert(chunk_next_vaddr(log[i]) < end_vaddr);
+            assert(log[i + 1].start_vaddr as int == chunk_next_vaddr(log[i]));
+            assert(log[i + 1].start_paddr as int == chunk_next_paddr(log[i]));
+            assert(log[i + 1].start_vaddr as int == chunk_next_vaddr(chunk));
+            assert(log[i + 1].start_paddr as int == chunk_next_paddr(chunk));
+            if chunk.leaf {
+                assert(chunk.covered as int == level_size);
+                assert(chunk_advance(chunk) == level_size);
+                assert(rounded_end == chunk_next_vaddr(chunk));
+                assert(rounded_end == log[i + 1].start_vaddr as int);
+                assert(rounded_paddr_end == chunk_next_paddr(chunk));
+                assert(rounded_paddr_end == log[i + 1].start_paddr as int);
+            } else {
+                assert(chunk.table_end_vaddr as int % level_size == 0);
+                lemma_divisible_by_product(
+                    chunk.table_end_vaddr as int,
+                    level_size,
+                    page_size,
+                );
+                assert(chunk.table_end_vaddr as int % page_size == 0);
+                assert(chunk_next_vaddr(chunk) == chunk.table_end_vaddr as int);
+                lemma_align_up_page_divisible(chunk_next_vaddr(chunk), page_size);
+                assert(rounded_end == chunk_next_vaddr(chunk));
+                assert(rounded_end == log[i + 1].start_vaddr as int);
+                assert(rounded_paddr_end == chunk_next_paddr(chunk));
+                assert(rounded_paddr_end == log[i + 1].start_paddr as int);
+            }
+        } else {
+            assert(i == log.len() - 1);
+            assert(chunk_next_vaddr(chunk) == trace_end_vaddr(log, start_vaddr));
+            assert(chunk_next_paddr(chunk) == trace_end_paddr(log, start_paddr));
+            if chunk.leaf {
+                assert(rounded_end == chunk_next_vaddr(chunk));
+                if level == 1 {
+                    assert(rounded_end == align_up_page(end_vaddr, page_size));
+                } else {
+                    assert(level != 1);
+                    assert(chunk.leaf == (level == 1 || chunk.huge));
+                    assert(chunk.huge);
+                    assert(chunk.covered as int == level_size);
+                    assert(chunk.start_vaddr as int % level_size == 0);
+                    assert(chunk_next_vaddr(chunk) == end_vaddr);
+                    lemma_divisible_by_product(
+                        chunk.start_vaddr as int,
+                        level_size,
+                        page_size,
+                    );
+                    assert(chunk.start_vaddr as int % page_size == 0);
+                    assert(end_vaddr == chunk.start_vaddr as int + level_size);
+                    lemma_mod_adds(
+                        chunk.start_vaddr as int,
+                        level_size,
+                        page_size,
+                    );
+                    assert(end_vaddr % page_size == 0);
+                    lemma_align_up_page_divisible(end_vaddr, page_size);
+                    assert(rounded_end == end_vaddr);
+                    assert(rounded_end == align_up_page(end_vaddr, page_size));
+                }
+                assert(rounded_paddr_end
+                    == start_paddr + (align_up_page(end_vaddr, page_size) - start_vaddr));
+            } else {
+                assert(level > 1);
+                assert(trace_end_vaddr(log, start_vaddr) == end_vaddr);
+                assert(chunk_next_vaddr(chunk) == end_vaddr);
+                assert(rounded_end == align_up_page(end_vaddr, page_size));
+                assert(rounded_paddr_end
+                    == start_paddr + (align_up_page(end_vaddr, page_size) - start_vaddr));
+            }
+        }
+    };
 }
 
 pub proof fn lemma_boundary_page_aligned(

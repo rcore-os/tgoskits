@@ -19,8 +19,8 @@ use crate::verification::{
     geometry_level_span_contract, level_span, mapping_request_acceptance_contract,
     mapping_request_valid, planned_chunk_valid, rounded_page_size, table_count,
     table_frames_counts_contract, table_frames_error_contract, trace_end_paddr, trace_end_vaddr,
-    trace_ordered, walk_error_trace_contract, walk_ordered_coverage_contract,
-    walk_outcome_is_callback,
+    trace_ordered, traced_child_ranges_compose, walk_error_trace_contract,
+    walk_ordered_coverage_contract, walk_outcome_is_callback,
 };
 #[cfg(verus_only)]
 use crate::verification::{
@@ -360,7 +360,6 @@ pub(crate) fn decide_chunk(
             #[verifier::proof_note("chunk_walk_ordered_coverage")]
             walk_ordered_coverage_contract(
                 page_size as int,
-                level_bits@,
                 level as int,
                 level_span(page_size as int, level as int),
                 policy.max_block_level as int,
@@ -989,6 +988,25 @@ pub(crate) fn for_each_planned_chunk<E>(
             assert(trace_end_paddr(log, start_paddr as int) - start_paddr as int
                 == trace_end_vaddr(log, start_vaddr as int) - start_vaddr as int);
         }
+        assert(trace_end_vaddr(log, start_vaddr as int)
+            == if level == 1 {
+                align_up_page(end_vaddr as int, page_size as int)
+            } else {
+                end_vaddr as int
+            });
+        assert(trace_end_paddr(log, start_paddr as int) - start_paddr as int
+            == trace_end_vaddr(log, start_vaddr as int) - start_vaddr as int);
+        crate::verification::lemma_traced_child_ranges_compose(
+            page_size as int,
+            level as int,
+            level_size as int,
+            max_block_level as int,
+            allow_huge,
+            start_vaddr as int,
+            start_paddr as int,
+            end_vaddr as int,
+            log,
+        );
         assert(exists|trace: Seq<PlannedChunk>| (
             trace_ordered(
                 page_size as int,
@@ -1008,17 +1026,14 @@ pub(crate) fn for_each_planned_chunk<E>(
             }
             && trace_end_paddr(trace, start_paddr as int) - start_paddr as int
                 == trace_end_vaddr(trace, start_vaddr as int) - start_vaddr as int
+            && traced_child_ranges_compose(
+                page_size as int,
+                start_vaddr as int,
+                start_paddr as int,
+                end_vaddr as int,
+                trace,
+            )
         ));
-        crate::verification::lemma_leaf_plan_covers(
-            level as int,
-            page_size as int,
-            level_bits@,
-            max_block_level as int,
-            allow_huge,
-            start_vaddr as int,
-            start_paddr as int,
-            end_vaddr as int,
-        );
     }
     WalkOutcome::Complete
 }
