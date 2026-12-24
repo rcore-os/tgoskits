@@ -26,7 +26,7 @@ import {
   CheckSquare,
 } from "lucide-react";
 import { Evidence } from "./Evidence";
-import { status, type Plan, type State } from "./model";
+import { status, type Plan, type State } from "../../shared/model";
 const elk = new ELK({ workerUrl });
 const types = {
   step: ({ data }: { data: Record<string, unknown> }) => (
@@ -393,7 +393,7 @@ export default function Flow({ p, s, selected, set, device }: Props) {
               nodesConnectable={false}
               minZoom={0.04}
               maxZoom={2}
-              colorMode="dark"
+              colorMode="system"
               onNodeClick={(e, n) =>
                 choose(n.id, e.shiftKey || e.ctrlKey || e.metaKey)
               }

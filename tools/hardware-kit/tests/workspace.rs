@@ -238,3 +238,104 @@ fn experiment_clones_and_endpoint_overrides_are_per_run() {
         .success()
     );
 }
+
+#[test]
+fn ordinary_execution_links_to_a_node_without_a_device_receipt() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    setup(root);
+    let id = uuid::Uuid::new_v4().to_string();
+    let dir = root.join(".tgos/runs").join(&id);
+    fs::create_dir_all(&dir).unwrap();
+    let args = [
+        "node",
+        "attach",
+        "--plan",
+        "qemu-input",
+        "--node",
+        "inspect",
+        "--run",
+        &id,
+    ];
+    let publish = |workspace: Value| {
+        fs::write(
+            dir.join("run.json"),
+            json!({"id":id,"workspace":workspace,"ended":1,"exit":0}).to_string(),
+        )
+        .unwrap()
+    };
+    publish(json!(uuid::Uuid::new_v4()));
+    assert!(!cli(root, &args).output().unwrap().status.success());
+    publish(run(root, &["plan", "list"])["workspace"].clone());
+    run(root, &args);
+    run(root, &args);
+    let state = run(root, &["plan", "list"]);
+    assert_eq!(state["links"].as_array().unwrap().len(), 1);
+    assert_eq!(state["links"][0]["run"], id);
+    assert!(state["links"][0]["job"].is_null());
+    assert_eq!(state["events"][0]["kind"], "attach");
+}
+
+#[test]
+fn app_selection_is_inert_until_run_and_keeps_its_own_qemu_config() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir_all(root.join("tools/hardware-kit")).unwrap();
+    let case = root.join("apps/starry/qemu/example");
+    fs::create_dir_all(&case).unwrap();
+    let original = case.join("qemu-x86_64.toml");
+    fs::write(&original, "timeout=30").unwrap();
+    let task = root.join("task");
+    fs::write(
+        &task,
+        r#"#!/bin/sh
+set -eu
+case "$*" in
+  'starry app list --kind qemu') printf 'qemu\tqemu/example prebuild\n' ;;
+  'starry app qemu -t qemu/example --arch x86_64 --qemu-config '*) cat "$9" > executed ;;
+  *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&task, fs::Permissions::from_mode(0o700)).unwrap();
+    let execute = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_tg-studio"))
+            .env("TG_XTASK", &task)
+            .env_remove("TG_EXECUTION_DIR")
+            .current_dir(root)
+            .arg("experiment")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let create = |name, arch| {
+        execute(&[
+            "create",
+            name,
+            "--os",
+            "starry",
+            "--app",
+            "qemu/example",
+            "--arch",
+            arch,
+        ])
+    };
+    assert!(!create("wrong", "aarch64").status.success());
+    assert!(create("demo", "x86_64").status.success());
+    assert!(!root.join("executed").exists());
+    fs::write(root.join(".tgos/experiments/demo/qemu.toml"), "timeout=42").unwrap();
+    let run = execute(&["run", "demo"]);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("executed")).unwrap(),
+        "timeout=42"
+    );
+    assert_eq!(fs::read_to_string(original).unwrap(), "timeout=30");
+}

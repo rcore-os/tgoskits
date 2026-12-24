@@ -1,7 +1,7 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import { useState } from "react";
 import { FileDown, Paperclip, X, Monitor, ChevronRight } from "lucide-react";
-import { api, download, status, type State } from "./model";
+import { api, download, status, type State } from "../../shared/model";
 
 type Props = {
   s: State;
@@ -22,9 +22,13 @@ export function Evidence({ s, plan, node, device }: Props) {
   return (
     <div className="proof">
       {runs.map((l) => (
-        <button key={l.run} onClick={() => device(l.job)} title={l.run}>
+        <button
+          key={l.run}
+          onClick={() => device(l.job ?? l.run)}
+          title={l.run}
+        >
           <Monitor />
-          作业 {l.job.slice(0, 8)}
+          运行 {(l.job ?? l.run).slice(0, 8)}
         </button>
       ))}
       {files.map((f) => (
