@@ -21,6 +21,15 @@ import {
   seriesLabel,
 } from './catalog.js';
 
+const ivshmemBoardSuite = {
+  kind: 'axvisor-board',
+  board: 'orangepi-5-plus',
+  cases: [
+    'board-orangepi-5-plus/ivshmem-benchmark',
+    'board-orangepi-5-plus/ivshmem-latency',
+  ],
+};
+
 const checks = [
   {
     id: 'starry-performance-block-io-x86-64',
@@ -35,10 +44,10 @@ const checks = [
     suites: [{kind: 'starry-app-board', board: 'orangepi-5-plus', cases: ['block-rw-bench']}],
   },
   {
-    id: 'test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem-benchmark',
-    name: 'Board OrangePi 5 Plus · IVSHMEM Linux-Zephyr roundtrip',
+    id: 'test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem',
+    name: 'Board OrangePi 5 Plus · IVSHMEM Linux-Zephyr roundtrip and latency',
     runner: 'board',
-    suites: [{kind: 'axvisor-board', board: 'orangepi-5-plus', cases: ['board-orangepi-5-plus/ivshmem-benchmark']}],
+    suites: [ivshmemBoardSuite],
   },
   {
     id: 'test-axvisor-self-hosted-board-orangepi-5-plus-vcpu-perf',
@@ -133,6 +142,17 @@ test('matchChecks requires every declared suite field to match', () => {
     matchChecks({kind: 'ktest-board', package: 'axvm', test: 'vcpu_perf'}, checks).map((c) => c.id),
     ['test-axvisor-self-hosted-board-orangepi-5-plus-vcpu-perf'],
   );
+  // Both IVSHMEM cases resolve through the one suite on the one check that runs them.
+  for (const caseId of ['ivshmem-roundtrip', 'ivshmem-latency']) {
+    const definition = caseDefinition(caseId);
+    assert.ok(definition, caseId);
+    assert.deepEqual(definition.suite, ivshmemBoardSuite, caseId);
+    assert.deepEqual(
+      matchChecks(definition.suite, checks).map((c) => c.id),
+      ['test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem'],
+      caseId,
+    );
+  }
   assert.deepEqual(matchChecks({kind: 'starry-app-qemu', cases: ['sysbench']}, checks), []);
   assert.deepEqual(matchChecks(null, checks), []);
   assert.deepEqual(matchChecks({kind: 'starry-app-qemu'}, []), []);
@@ -193,10 +213,23 @@ test('describeProvenance resolves checks, physical environments, and source dire
   assert.equal(blockIo.source, 'tests/benchmarks/starry/block-io-bench');
 
   // Board-specific suite names map to the canonical physical board environment.
-  assert.deepEqual(
-    describeProvenance('ivshmem-roundtrip', checks).environments.map((env) => env.id),
-    ['board:orangepi-5-plus'],
-  );
+  for (const [caseId, source] of [
+    ['ivshmem-roundtrip', 'benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark'],
+    ['ivshmem-latency', 'benchmarks/axvisor/board-orangepi-5-plus/ivshmem-latency'],
+  ]) {
+    const provenance = describeProvenance(caseId, checks);
+    assert.deepEqual(
+      provenance.checks.map((check) => check.id),
+      ['test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem'],
+      caseId,
+    );
+    assert.deepEqual(
+      provenance.environments.map((env) => env.id),
+      ['board:orangepi-5-plus'],
+      caseId,
+    );
+    assert.equal(provenance.source, source, caseId);
+  }
   assert.deepEqual(describeProvenance('brand-new', checks), {checks: [], environments: [], source: null});
   assert.deepEqual(describeProvenance('block-io', null).checks, []);
 });
