@@ -3,7 +3,9 @@
 这组用例直接访问 `/dev/kvm`。无 VMX 时检查设备注册，有嵌套 VMX 时实际运行客机并核对寄存器和用户内存。
 完整启动演示见 [nested-qemu](../../../../../apps/starry/nested-qemu/README.md)，
 计时见[嵌套虚拟化基准](../../../../../benchmarks/starry/qemu/nested-qemu/README.md)。
-[设计草案](../../../../../docs/design/starry-kvm.md) 中的共享内存与共用执行机制仍待领域确认。
+当前按[首版验证范围](https://github.com/rcore-os/tgoskits/issues/3462#issuecomment-8015800439)测试共享内存。
+撤销映射时可能暂停同一地址空间的其他 VM。硬件卸载持续失败会停止宿主，
+详见[执行与故障处理](../../../../../docs/design/starry-kvm.md)。
 
 ## 1. 普通环境
 
