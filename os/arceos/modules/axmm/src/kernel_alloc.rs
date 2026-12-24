@@ -232,43 +232,70 @@ impl KernelVirtualAllocation {
         if !self.active {
             return Ok(());
         }
-        {
-            let mut aspace = kernel_aspace().lock();
-            aspace.mark_kernel_virtual_retiring(
-                self.id,
-                self.reservation.start,
-                self.reservation.size(),
-            )?;
-
-            // The address-space metadata now owns the frame set. The token can
-            // disappear after any later error without exposing or freeing it.
-            self.active = false;
-        }
-
-        let _retire_lease =
-            KernelVirtualRetireLease::try_acquire().ok_or(KernelVirtualReleaseError::Busy)?;
-        let mapped = kernel_aspace().lock().prepare_kernel_virtual_release(
+        let mut marked_retiring = false;
+        let result = release_kernel_virtual_with(
             self.id,
             self.reservation.start,
             self.reservation.size(),
-        )?;
-
-        ax_hal::cache::flush_tlb_range_all_cpus(mapped.start, mapped.size())?;
-        let retired = {
-            kernel_aspace().lock().retire_kernel_virtual_allocation(
-                self.id,
-                self.reservation.start,
-                self.reservation.size(),
-            )?
-        };
-        drop(retired);
-        Ok(())
+            |id, start, size| {
+                let mut aspace = kernel_aspace().lock();
+                aspace.mark_kernel_virtual_retiring(id, start, size)?;
+                // The address-space metadata now owns the frame set. The token
+                // can disappear after any later error without exposing or
+                // freeing it.
+                marked_retiring = true;
+                Ok(())
+            },
+            |id, start, size| {
+                kernel_aspace()
+                    .lock()
+                    .prepare_kernel_virtual_release(id, start, size)
+            },
+            ax_hal::cache::flush_tlb_range_all_cpus,
+            |id, start, size| {
+                let retired = kernel_aspace()
+                    .lock()
+                    .retire_kernel_virtual_allocation(id, start, size)?;
+                drop(retired);
+                Ok(())
+            },
+        );
+        if marked_retiring {
+            self.active = false;
+        }
+        result
     }
 
     /// Explicitly releases the mapping and reports any quarantine condition.
     pub fn release(mut self) -> Result<(), KernelVirtualReleaseError> {
         self.release_inner()
     }
+}
+
+fn release_kernel_virtual_with(
+    id: KernelVirtualAllocationId,
+    start: VirtAddr,
+    size: usize,
+    mut mark_retiring: impl FnMut(KernelVirtualAllocationId, VirtAddr, usize) -> MmResult,
+    mut prepare_release: impl FnMut(
+        KernelVirtualAllocationId,
+        VirtAddr,
+        usize,
+    ) -> MmResult<VirtAddrRange>,
+    mut flush_tlb: impl FnMut(VirtAddr, usize) -> Result<(), TlbShootdownError>,
+    mut retire: impl FnMut(KernelVirtualAllocationId, VirtAddr, usize) -> MmResult,
+) -> Result<(), KernelVirtualReleaseError> {
+    // Hold the global retire lease before publishing `Retiring`, so a concurrent
+    // `retry_kernel_virtual_quarantines` pass cannot steal and retire this
+    // allocation between `mark_kernel_virtual_retiring` and
+    // `prepare_kernel_virtual_release`.
+    let _retire_lease =
+        KernelVirtualRetireLease::try_acquire().ok_or(KernelVirtualReleaseError::Busy)?;
+    mark_retiring(id, start, size)?;
+    let mapped = prepare_release(id, start, size)?;
+    flush_tlb(mapped.start, mapped.size())?;
+    retire(id, start, size)?;
+    Ok(())
 }
 
 fn install_kernel_virtual_page(
@@ -448,6 +475,15 @@ pub fn retry_kernel_virtual_quarantines(limit: usize) -> KernelVirtualQuarantine
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::KernelVirtualAllocationState;
+
+    static RETIRE_LEASE_TEST_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_retire_lease_for_test() -> std::sync::MutexGuard<'static, ()> {
+        RETIRE_LEASE_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
 
     #[test]
     fn layout_rejects_empty_unaligned_and_user_ranges() {
@@ -572,5 +608,114 @@ mod tests {
         assert_eq!(report.attempted(), 2);
         assert_eq!(report.reclaimed(), 1);
         assert_eq!(report.failed(), 1);
+    }
+
+    #[test]
+    fn release_does_not_lose_allocation_to_concurrent_quarantine_reclaimer() {
+        use core::cell::Cell;
+
+        let _guard = lock_retire_lease_for_test();
+        let id = KernelVirtualAllocationId::for_test(10);
+        let start = VirtAddr::from(0x1_0000);
+        let size = 4 * PAGE_SIZE_4K;
+        let usable = VirtAddrRange::from_start_size(start + PAGE_SIZE_4K, 3 * PAGE_SIZE_4K);
+        let state = Cell::new(Some(KernelVirtualAllocationState::Live));
+        let observed_retry = Cell::new(None);
+
+        let try_reclaim = || {
+            let Some(_lease) = KernelVirtualRetireLease::try_acquire() else {
+                return KernelVirtualQuarantineRetry {
+                    attempted: 0,
+                    reclaimed: 0,
+                    first_error: None,
+                };
+            };
+            retry_kernel_virtual_quarantines_with(
+                16,
+                |cursor| {
+                    (cursor.is_none_or(|prev| start > prev)
+                        && matches!(
+                            state.get(),
+                            Some(KernelVirtualAllocationState::Retiring)
+                                | Some(KernelVirtualAllocationState::Quarantined)
+                        ))
+                    .then_some((id, start, size))
+                },
+                |(..)| {
+                    state.set(None);
+                    Ok(())
+                },
+            )
+        };
+
+        let result = release_kernel_virtual_with(
+            id,
+            start,
+            size,
+            |_, _, _| {
+                assert_eq!(state.get(), Some(KernelVirtualAllocationState::Live));
+                state.set(Some(KernelVirtualAllocationState::Retiring));
+                // Simulate starry-mm-reclaimer running right after mark_kernel_virtual_retiring
+                // releases kernel_aspace while release_inner is still in flight.
+                observed_retry.set(Some(try_reclaim()));
+                Ok(())
+            },
+            |_, _, _| match state.get() {
+                Some(KernelVirtualAllocationState::Retiring) => {
+                    state.set(Some(KernelVirtualAllocationState::Quarantined));
+                    Ok(usable)
+                }
+                Some(KernelVirtualAllocationState::Quarantined) => Ok(usable),
+                _ => Err(MmError::BadAddress),
+            },
+            |_, _| Ok(()),
+            |_, _, _| {
+                if state.get() != Some(KernelVirtualAllocationState::Quarantined) {
+                    return Err(MmError::BadState(
+                        "kernel virtual allocation was not quarantined",
+                    ));
+                }
+                state.set(None);
+                Ok(())
+            },
+        );
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            observed_retry
+                .get()
+                .map(KernelVirtualQuarantineRetry::attempted),
+            Some(0),
+            "concurrent quarantine reclaimer must not steal the allocation during release"
+        );
+        assert_eq!(state.get(), None);
+    }
+
+    #[test]
+    fn release_returns_busy_without_marking_retiring_when_lease_held() {
+        let _guard = lock_retire_lease_for_test();
+        let id = KernelVirtualAllocationId::for_test(11);
+        let start = VirtAddr::from(0x2_0000);
+        let size = 4 * PAGE_SIZE_4K;
+        let mut marked = false;
+
+        {
+            let _held_lease = KernelVirtualRetireLease::try_acquire()
+                .expect("test lease must be free before acquiring");
+            let result = release_kernel_virtual_with(
+                id,
+                start,
+                size,
+                |_, _, _| {
+                    marked = true;
+                    Ok(())
+                },
+                |_, _, _| unreachable!("prepare_release must not run when busy"),
+                |_, _| unreachable!("flush_tlb must not run when busy"),
+                |_, _, _| unreachable!("retire must not run when busy"),
+            );
+            assert_eq!(result, Err(KernelVirtualReleaseError::Busy));
+            assert!(!marked);
+        }
     }
 }

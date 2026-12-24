@@ -9,6 +9,152 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+#[cfg(test)]
+mod test_sync {
+    use core::{
+        panic::Location,
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    use ax_sync::interface::{
+        AcquireResult, ContextOps, ContextState, LOCK_MODE_READ, LockMetadata, RwLockOps, SpinOps,
+    };
+
+    struct HostContextOps;
+
+    #[ax_crate_interface::impl_interface]
+    impl ContextOps for HostContextOps {
+        fn enter(_context: u8) -> ContextState {
+            ContextState::new(0, 0)
+        }
+
+        fn exit(_context: u8, _state: ContextState) {}
+
+        fn irq_return_preempt_enter() -> usize {
+            0
+        }
+
+        fn irq_return_preempt_exit(_state: usize) {}
+
+        fn hardirq_enter() {}
+
+        fn hardirq_exit() {}
+    }
+
+    struct HostSpinLocks;
+
+    #[ax_crate_interface::impl_interface]
+    impl SpinOps for HostSpinLocks {
+        fn acquire(
+            locked: &AtomicBool,
+            _metadata: &LockMetadata,
+            _lock_addr: usize,
+            _context: u8,
+            _subclass: u32,
+            _caller: &'static Location<'static>,
+        ) -> ContextState {
+            while locked
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                core::hint::spin_loop();
+            }
+            ContextState::new(0, 0)
+        }
+
+        fn try_acquire(
+            locked: &AtomicBool,
+            _metadata: &LockMetadata,
+            _lock_addr: usize,
+            _context: u8,
+            _subclass: u32,
+            _caller: &'static Location<'static>,
+        ) -> AcquireResult {
+            AcquireResult::new(
+                locked
+                    .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok(),
+                ContextState::new(0, 0),
+            )
+        }
+
+        fn release(locked: &AtomicBool, _lock_addr: usize, _context: u8, _state: ContextState) {
+            locked.store(false, Ordering::Release);
+        }
+
+        fn force_release(locked: &AtomicBool, _lock_addr: usize, _context: u8) {
+            locked.store(false, Ordering::Release);
+        }
+
+        fn is_locked(locked: &AtomicBool) -> bool {
+            locked.load(Ordering::Acquire)
+        }
+    }
+
+    const WRITER: usize = 1 << (usize::BITS - 1);
+
+    fn try_rwlock(state: &AtomicUsize, mode: u8) -> bool {
+        if mode != LOCK_MODE_READ {
+            return state
+                .compare_exchange(0, WRITER, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok();
+        }
+        state
+            .try_update(Ordering::Acquire, Ordering::Relaxed, |readers| {
+                (readers < WRITER - 1).then(|| readers + 1)
+            })
+            .is_ok()
+    }
+
+    struct HostRwLocks;
+
+    #[ax_crate_interface::impl_interface]
+    impl RwLockOps for HostRwLocks {
+        fn acquire(
+            state: &AtomicUsize,
+            _metadata: &LockMetadata,
+            _lock_addr: usize,
+            _context: u8,
+            mode: u8,
+            _caller: &'static Location<'static>,
+        ) -> ContextState {
+            while !try_rwlock(state, mode) {
+                core::hint::spin_loop();
+            }
+            ContextState::new(0, 0)
+        }
+
+        fn try_acquire(
+            state: &AtomicUsize,
+            _metadata: &LockMetadata,
+            _lock_addr: usize,
+            _context: u8,
+            mode: u8,
+            _caller: &'static Location<'static>,
+        ) -> AcquireResult {
+            AcquireResult::new(try_rwlock(state, mode), ContextState::new(0, 0))
+        }
+
+        fn release(
+            state: &AtomicUsize,
+            _lock_addr: usize,
+            _context: u8,
+            _context_state: ContextState,
+            mode: u8,
+        ) {
+            if mode == LOCK_MODE_READ {
+                state.fetch_sub(1, Ordering::Release);
+            } else {
+                state.store(0, Ordering::Release);
+            }
+        }
+
+        fn force_read_decrement(state: &AtomicUsize, _lock_addr: usize, _context: u8) {
+            state.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
 mod aspace;
 mod backend;
 mod dma_memory;
