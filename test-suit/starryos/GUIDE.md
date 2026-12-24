@@ -37,6 +37,8 @@ feature，等待客户机写入测试专用 `/proc/starry-test-coverage`，由�
 
 手工排查 Linux → StarryOS kexec 接收流程时，使用 [apps/starry/linux-kexec](../../apps/starry/linux-kexec/README.md)（列入 `apps/.ignore`，不参与主 CI 与夜间任务）。主 CI 通过 `platforms/someboot/tests/direct_boot_handoff_contract.rs`、`scripts/axbuild/src/starry/build.rs` 的 AArch64 `Image` 头校验以及 `qemu/standard/host-initramfs`（AArch64 与 RISC-V）等效覆盖对应交接不变量。
 
+StarryOS 主动发起 AArch64 kexec 时，使用[独立的交接回归](qemu/kexec-aarch64/README.md)核对新内核的 PID 1 与 initramfs。
+
 ## 发现规则与当前目录
 
 当前目录职责、命令、CI范围和增删改约束见[README](README.md)。实体目录按QEMU/板端和功能分类，公开测试ID保持稳定：`qemu/system`对应`qemu/standard/system`，`qemu/<subcase>`对应分类内的同名项目；原AHCI、timer、E1000选择保持。旧TTY选择进入OpenRC/TTY复合case。

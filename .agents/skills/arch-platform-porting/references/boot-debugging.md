@@ -492,6 +492,12 @@ BUSY/TXFF，且 entry/exit 仍增长，先核对重复初始化及发送使能�
 
 AArch64 的 `_head` 必须用 `__kernel_code_end - _head` 填写 Linux `Image` 头的 `image_size`，让内核段覆盖 `.bss`、CPU0 启动栈和页对齐末端。Linux arm64 kexec 把 initrd 放在 `kernel + image_size`；若该字段像基线一样止于 `_edata`，initrd 会落入新内核的 BSS 或启动栈，接收端在建立内存图时冲突。`__kernel_code_end` 由 `platforms/someboot/src/ld/bss.ld` 在 `.bss` 的 CPU0 栈和页对齐之后定义，字段位于 `platforms/someboot/src/arch/aarch64/head.rs`，与 Linux `arch/arm64/kernel/image.h` 的 `_end - _text` 内核大小约定一致。主 CI 通过 `platforms/someboot/tests/direct_boot_handoff_contract.rs` 与 `scripts/axbuild/src/starry/build.rs` 中的 `validate_aarch64_image_artifact()` 自动校验该头部契约。
 
+## StarryOS AArch64 主动 kexec
+
+首个运行路径在单核 EL1 的 QEMU virt 中使用 `starry.kexec=1`，由测试环境保证无活动 DMA 设备。发送端把 Image 的声明内存范围、可选 initramfs 和更新后的 FDT 放在仍由旧内核独占的页中。切换时保持装载状态独占，把当前 CPU 的低地址页表换成只含跳板的恒等映射，在跳板中关闭 MMU 并以 x0 传入 FDT 物理地址。
+
+用同一个带 `-no-reboot` 的 QEMU 串口日志验证交接。日志须依次记录旧内核的执行请求和新内核 PID 1 读到的同一轮启动标记。接收端冷启动日志只验证接收夹具。需要扩展至多核或使用可发起 DMA 的设备时，先实现对应 CPU 停机与设备停稳协议。
+
 ## GICv3 ITS 挂起表
 
 `somehal::arch::gic::its::GicItsProvider::new` 必须为每个 redistributor 分配独立且按 64 KiB 对齐的 LPI pending table。`GICR_PENDBASER` 只保存物理地址位 `[51:16]`；即使 16 位 INTID 只需要 8 KiB 位图，也不能采用 8 KiB 步长。只对齐整个分配会让多个 CPU 的挂起表地址被截断为同一地址。按 [Linux v7.1 的 `LPI_PENDBASE_SZ`](https://github.com/torvalds/linux/blob/v7.1/drivers/irqchip/irq-gic-v3-its.c) 将每张表向上对齐，并检查总分配长度的乘法溢出。
