@@ -301,19 +301,29 @@ fn token_attribute_has_path(tokens: TokenStream) -> bool {
     idents.iter().any(|ident| ident == "path")
 }
 
+fn standalone_trust_marker(ident: &proc_macro2::Ident) -> Option<&'static str> {
+    if ident == "trusted" {
+        return Some("trusted");
+    }
+    if ident == "external" {
+        return Some("external");
+    }
+    let name = ident.to_string();
+    EXTERNAL_TRAIT_MARKERS
+        .iter()
+        .copied()
+        .find(|marker| *marker == name)
+}
+
 fn forwarded_attribute_trust_argument(tokens: &[TokenTree]) -> Option<&'static str> {
     let mut segment: Vec<&TokenTree> = Vec::new();
     for token in tokens {
         if matches!(token, TokenTree::Punct(punct) if punct.as_char() == ',') {
             if segment.len() == 1
                 && let TokenTree::Ident(ident) = segment[0]
-                && (ident == "trusted" || ident == "external")
+                && let Some(kind) = standalone_trust_marker(ident)
             {
-                return Some(if ident == "trusted" {
-                    "trusted"
-                } else {
-                    "external"
-                });
+                return Some(kind);
             }
             segment.clear();
         } else {
@@ -322,13 +332,8 @@ fn forwarded_attribute_trust_argument(tokens: &[TokenTree]) -> Option<&'static s
     }
     if segment.len() == 1
         && let TokenTree::Ident(ident) = segment[0]
-        && (ident == "trusted" || ident == "external")
     {
-        return Some(if ident == "trusted" {
-            "trusted"
-        } else {
-            "external"
-        });
+        return standalone_trust_marker(ident);
     }
     None
 }
@@ -1894,9 +1899,14 @@ mod tests {
         std::fs::create_dir_all(temp.path().join("src")).unwrap();
         std::fs::write(
             temp.path().join("src/lib.rs"),
-            "macro_rules! hide_attr { ($a:meta) => { #[$a] fn hidden() {} }; \
-             }\nhide_attr!(verifier::external);\nmacro_rules! hide_path { ($a:meta) => { #[$a] \
-             mod hidden; }; }\nhide_path!(path = \"../outside.rs\");\n",
+            r#"macro_rules! hide_attr { ($a:meta) => { #[$a] fn hidden() {} }; }
+hide_attr!(verifier::external);
+macro_rules! hide_path { ($a:meta) => { #[$a] mod hidden; }; }
+hide_path!(path = "../outside.rs");
+macro_rules! hide_trait { ($a:ident) => { #[verifier::$a] trait Evil {} }; }
+hide_trait!(external_trait_specification);
+verus_verify!(external_trait_extension);
+"#,
         )
         .unwrap();
         let mut pkg = package(&["pkg::f"], &["pkg::proof"], &[]);
@@ -1916,6 +1926,22 @@ mod tests {
                 .iter()
                 .any(|finding| finding.category == "incomplete"
                     && finding.message.contains("#[path] forwarded")),
+            "{:?}",
+            audit.findings
+        );
+        assert!(
+            audit
+                .findings
+                .iter()
+                .any(|finding| finding.message.contains("external_trait_specification")),
+            "{:?}",
+            audit.findings
+        );
+        assert!(
+            audit
+                .findings
+                .iter()
+                .any(|finding| finding.message.contains("external_trait_extension")),
             "{:?}",
             audit.findings
         );
