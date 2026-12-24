@@ -172,7 +172,7 @@ impl DeviceRef {
     ) -> BlockResult<usize> {
         let owner = self.access_domain().open_raw_reader(descriptor)?;
         let mut backend = crate::block::boxed_native_handle_block_device(self.clone(), owner)?;
-        read_volume_bytes(&mut *backend, descriptor.region, offset, buffer)
+        descriptor.region.read_at(&mut *backend, offset, buffer)
     }
 
     /// Reserves the disk, then drains its shared cache outside admission locks.
@@ -198,63 +198,6 @@ impl DeviceRef {
             },
         })
     }
-}
-
-fn read_volume_bytes(
-    backend: &mut dyn BlockDevice,
-    region: BlockRegion,
-    offset: u64,
-    buffer: &mut [u8],
-) -> BlockResult<usize> {
-    let block_size = backend.block_size();
-    if block_size == 0 {
-        return Err(BlockError::InvalidState);
-    }
-    let bytes = region
-        .num_blocks()
-        .checked_mul(block_size as u64)
-        .ok_or(BlockError::InvalidState)?;
-    let size = usize::try_from(bytes.saturating_sub(offset))
-        .unwrap_or(usize::MAX)
-        .min(buffer.len());
-    let mut buffer = &mut buffer[..size];
-    let mut block = region.start_lba + offset.min(bytes) / block_size as u64;
-    let mut within = (offset % block_size as u64) as usize;
-    let mut scratch = Vec::new();
-
-    while !buffer.is_empty() {
-        let read: BlockResult<usize> = (|| {
-            let count = if within == 0 && buffer.len() >= block_size {
-                let aligned = buffer.len() - buffer.len() % block_size;
-                backend.read_block(block, &mut buffer[..aligned])?;
-                block += (aligned / block_size) as u64;
-                aligned
-            } else {
-                if scratch.is_empty() {
-                    scratch
-                        .try_reserve_exact(block_size)
-                        .map_err(|_| BlockError::NoMemory)?;
-                    scratch.resize(block_size, 0);
-                }
-                backend.read_block(block, &mut scratch)?;
-                let count = (block_size - within).min(buffer.len());
-                buffer[..count].copy_from_slice(&scratch[within..within + count]);
-                within = 0;
-                block += 1;
-                count
-            };
-            Ok(count)
-        })();
-        let count = match read {
-            Ok(count) => count,
-            // A failed operation may have touched kernel storage, but only
-            // previously completed operations are known to be deliverable.
-            Err(_) if buffer.len() < size => return Ok(size - buffer.len()),
-            Err(error) => return Err(error),
-        };
-        buffer = &mut buffer[count..];
-    }
-    Ok(size)
 }
 
 impl VolumeLease {
