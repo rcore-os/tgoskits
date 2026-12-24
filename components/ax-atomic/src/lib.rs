@@ -1,28 +1,60 @@
 //! Atomic types for targets without native 64-bit atomics.
 //!
 //! On targets with `target_has_atomic = "64"`, this re-exports `core`.
-//! On RV32, `portable-atomic` provides the 64-bit atomics; the fallback
-//! implementation is selected by exactly one of `single-core` or `smp`.
+//! On hosted Linux/Android targets, `portable-atomic` provides the lock-based
+//! fallback. On bare-metal targets, `portable-atomic` provides the 64-bit
+//! atomics; the implementation is selected by exactly one of `single-core` or
+//! `smp`, either through the corresponding Cargo feature or the equivalent
+//! `portable_atomic_unsafe_assume_*` cfgs injected by axbuild.
 
 #![no_std]
 
 #[cfg(target_has_atomic = "64")]
 pub use core::sync::atomic::*;
 
-#[cfg(not(target_has_atomic = "64"))]
+#[cfg(all(
+    not(target_has_atomic = "64"),
+    not(any(target_os = "linux", target_os = "android"))
+))]
+pub use ax_atomic_bare::*;
+#[cfg(all(
+    not(target_has_atomic = "64"),
+    any(target_os = "linux", target_os = "android")
+))]
 pub use portable_atomic::*;
 
 #[cfg(all(feature = "single-core", feature = "smp"))]
 compile_error!("ax-atomic features `single-core` and `smp` are mutually exclusive");
 
+#[cfg(any(
+    all(feature = "single-core", portable_atomic_unsafe_assume_privileged),
+    all(feature = "smp", portable_atomic_unsafe_assume_single_core),
+    all(
+        portable_atomic_unsafe_assume_single_core,
+        portable_atomic_unsafe_assume_privileged
+    ),
+))]
+compile_error!("ax-atomic selects more than one bare-metal atomic backend");
+
 #[cfg(all(
     not(target_has_atomic = "64"),
-    not(feature = "single-core"),
-    not(feature = "smp"),
+    any(target_os = "linux", target_os = "android"),
     not(feature = "fallback")
 ))]
+compile_error!("on Linux/Android targets without native 64-bit atomics, enable `fallback`");
+
+#[cfg(all(
+    not(target_has_atomic = "64"),
+    not(any(target_os = "linux", target_os = "android")),
+    not(feature = "single-core"),
+    not(feature = "smp"),
+    not(feature = "fallback"),
+    not(portable_atomic_unsafe_assume_single_core),
+    not(portable_atomic_unsafe_assume_privileged)
+))]
 compile_error!(
-    "on targets without native 64-bit atomics, enable `single-core`, `smp`, or `fallback`"
+    "on bare-metal targets without native 64-bit atomics, enable `smp` for multi-hart kernels, \
+     `single-core` for single-hart kernels, or let axbuild select the backend"
 );
 
 /// Compatibility extension for atomic read-modify-write updates.

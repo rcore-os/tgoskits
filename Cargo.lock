@@ -908,6 +908,14 @@ dependencies = [
 name = "ax-atomic"
 version = "0.1.0"
 dependencies = [
+ "ax-atomic-bare",
+ "portable-atomic",
+]
+
+[[package]]
+name = "ax-atomic-bare"
+version = "0.1.0"
+dependencies = [
  "portable-atomic",
 ]
 

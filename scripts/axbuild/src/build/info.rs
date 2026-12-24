@@ -74,11 +74,12 @@ fn dependency_package_name(
     })
 }
 
-fn feature_resolution_has_mmu(
+fn feature_resolution_reaches(
     package: &str,
     metadata: &Metadata,
     requested_features: &[String],
     include_default_features: bool,
+    mut matches: impl FnMut(&str, &str) -> bool,
 ) -> anyhow::Result<bool> {
     let mut events = VecDeque::from([FeatureResolutionEvent::ActivatePackage {
         package: package.to_string(),
@@ -171,11 +172,11 @@ fn feature_resolution_has_mmu(
                 }
             }
             FeatureResolutionEvent::EnableFeature { package, feature } => {
+                if matches(&package, &feature) {
+                    return Ok(true);
+                }
                 if !visited_features.insert((package.clone(), feature.clone())) {
                     continue;
-                }
-                if package == "ax-runtime" && feature == "paging" {
-                    return Ok(true);
                 }
                 let package_info = workspace_package(metadata, &package)?;
                 let Some(values) = package_info.features.get(&feature) else {
@@ -230,11 +231,33 @@ pub(crate) fn package_enables_mmu_with_defaults(
     requested_features: &[String],
     include_default_features: bool,
 ) -> anyhow::Result<bool> {
-    feature_resolution_has_mmu(
+    package_enables_feature(
         package,
         metadata,
         requested_features,
         include_default_features,
+        "ax-runtime",
+        "paging",
+    )
+}
+
+/// Returns whether the resolved package feature graph enables `package/feature`.
+pub(crate) fn package_enables_feature(
+    package: &str,
+    metadata: &Metadata,
+    requested_features: &[String],
+    include_default_features: bool,
+    target_package: &str,
+    target_feature: &str,
+) -> anyhow::Result<bool> {
+    feature_resolution_reaches(
+        package,
+        metadata,
+        requested_features,
+        include_default_features,
+        |candidate_package, candidate_feature| {
+            candidate_package == target_package && candidate_feature == target_feature
+        },
     )
 }
 
@@ -898,6 +921,14 @@ pub(crate) fn into_prepared_no_std_cargo_config_with_metadata_and_defaults(
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
     let mut rustflags = toolchain_rustflags_for_mmu(&build_env, mmu_enabled);
+    apply_bare_atomic_backend(
+        &config,
+        package,
+        target,
+        metadata,
+        include_default_features,
+        &mut rustflags,
+    )?;
     rustflags.extend(link_mode.rustflags(target));
     let bare_target = freestanding_build_target_for(target);
     let args = build_cargo_args(target, &rustflags);
@@ -922,6 +953,70 @@ pub(crate) fn into_prepared_no_std_cargo_config_with_metadata_and_defaults(
             .collect::<Vec<_>>(),
     );
     Ok(cargo)
+}
+
+/// Selects the atomic backend for bare targets without native 64-bit atomics.
+///
+/// Cargo feature resolution activates the `smp` backend when any crate in the
+/// feature graph forwards `ax-atomic/smp`. When no SMP backend is active,
+/// single-hart builds receive portable-atomic's documented single-core cfgs,
+/// while multi-hart builds are rejected instead of silently using single-core
+/// atomics on multiple harts.
+fn apply_bare_atomic_backend(
+    config: &CommonConfig,
+    package: &str,
+    target: &str,
+    metadata: &Metadata,
+    include_default_features: bool,
+    rustflags: &mut Vec<String>,
+) -> anyhow::Result<()> {
+    if !target.starts_with("riscv32") {
+        return Ok(());
+    }
+    let selects_smp = package_enables_feature(
+        package,
+        metadata,
+        &config.features,
+        include_default_features,
+        "ax-atomic",
+        "smp",
+    )?;
+    let selects_single_core = package_enables_feature(
+        package,
+        metadata,
+        &config.features,
+        include_default_features,
+        "ax-atomic",
+        "single-core",
+    )?;
+    if selects_smp && selects_single_core {
+        bail!(
+            "target `{target}` selects both `ax-atomic/smp` and `ax-atomic/single-core`; the \
+             backends are mutually exclusive"
+        );
+    }
+    if selects_smp {
+        return Ok(());
+    }
+    if config
+        .max_cpu_num
+        .is_some_and(|max_cpu_num| max_cpu_num > 1)
+    {
+        bail!(
+            "target `{target}` lacks native 64-bit atomics and max_cpu_num={} requires the `smp` \
+             atomic backend; enable a crate `smp` feature that forwards `ax-atomic/smp` or use a \
+             single-hart configuration",
+            config.max_cpu_num.unwrap_or_default()
+        );
+    }
+    if selects_single_core {
+        return Ok(());
+    }
+    rustflags.push("--cfg".to_string());
+    rustflags.push("portable_atomic_unsafe_assume_single_core".to_string());
+    rustflags.push("--cfg".to_string());
+    rustflags.push("portable_atomic_s_mode".to_string());
+    Ok(())
 }
 
 fn reject_freestanding_std_compat(config: &CommonConfig) -> anyhow::Result<()> {

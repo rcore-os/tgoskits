@@ -39,7 +39,7 @@ host-test = [
 std-compat = ["ax-alloc/global-allocator", "ax-runtime/std-compat"]
 
 # Multicore
-smp = ["ax-runtime/smp", "ax-posix-api/smp"]
+smp = ["ax-atomic/smp", "ax-runtime/smp", "ax-posix-api/smp"]
 
 # Floating point/SIMD
 fp-simd = ["ax-hal/fp-simd", "ax-runtime/fp-simd"]
@@ -144,4 +144,4 @@ ax-atomic.workspace = true
 ax-atomic = { workspace = true, features = ["fallback"] }
 
 [target.'cfg(all(not(target_has_atomic = "64"), not(any(target_os = "linux", target_os = "android"))))'.dependencies]
-ax-atomic = { workspace = true, features = ["single-core"] }
+ax-atomic.workspace = true

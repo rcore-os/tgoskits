@@ -35,7 +35,7 @@ paging = ["ax-hal/paging", "dep:ax-mm"]
 rtc = ["ax-hal/rtc", "ax-driver/rtc"]
 efi = ["ax-hal/efi"]
 efi-handoff = ["ax-hal/efi-handoff"]
-smp = ["ax-hal/smp", "ax-task/smp", "wake-ipi"]
+smp = ["ax-atomic/smp", "ax-hal/smp", "ax-task/smp", "wake-ipi"]
 # Enable userspace support without kernel TLS, including when `tls` is enabled.
 # User-space TLS remains available through the userspace context APIs.
 uspace = ["paging", "ax-hal/uspace"]
@@ -127,4 +127,4 @@ ax-atomic.workspace = true
 ax-atomic = { workspace = true, features = ["fallback"] }
 
 [target.'cfg(all(not(target_has_atomic = "64"), not(any(target_os = "linux", target_os = "android"))))'.dependencies]
-ax-atomic = { workspace = true, features = ["single-core"] }
+ax-atomic.workspace = true

@@ -14,7 +14,7 @@ fault-injection = []
 current-thread-exit-hook = []
 host-test = ["smp"]
 lockdep = ["dep:axpanic"]
-smp = []
+smp = ["ax-atomic/smp"]
 
 [dependencies]
 ax-sched.workspace = true
@@ -40,4 +40,4 @@ ax-atomic.workspace = true
 ax-atomic = { workspace = true, features = ["fallback"] }
 
 [target.'cfg(all(not(target_has_atomic = "64"), not(any(target_os = "linux", target_os = "android"))))'.dependencies]
-ax-atomic = { workspace = true, features = ["single-core"] }
+ax-atomic.workspace = true
