@@ -42,7 +42,7 @@ apps/starry/ubuntu-desktop/prepare.sh linux
 
 `build-x86_64-unknown-none.toml` 开启 UEFI、NVMe、VirtIO 网络、图形和输入。启动工具会追加一个含 StarryOS 的 EFI 系统分区，QEMU 将它连接为 `ide0-hd0`。`ide-hd.bootindex=0` 让固件优先加载该分区，随后由 StarryOS 挂载 NVMe 上的 Ubuntu 根分区。显式传入 `--rootfs-write-policy discard`，避免交互测试更改保留到原始系统盘。
 
-当前 VirtIO 驱动尚未实现硬件光标队列。此软件图形配置通过 `systemd.setenv=MUTTER_DEBUG_DISABLE_HW_CURSORS=1` 选择 Mutter 46.2 已有的软件光标路径，使图像提交不依赖硬件光标操作；内核仍保留不支持该操作时的错误返回。该变量需要在 greeter 和用户 GNOME Shell 启动前传入，运行时应核对实际环境。它是 Mutter 的版本相关选项，更换发行版或 Mutter 版本后需要重新验证，源码依据为 [Mutter 46.2](https://github.com/GNOME/mutter/blob/46.2/src/backends/native/meta-cursor-renderer-native.c#L1266)。
+VirtIO GPU 驱动默认探测独立的光标队列，GNOME 使用 Mutter 的默认光标策略。验收时在登录界面和桌面移动指针，检查位置、形状和点击目标是否一致。需要确认硬件光标是否生效时，可在 QEMU 配置副本的 `args` 中加入 `"-trace", "enable=virtio_gpu_update_cursor"`，观察移动时是否出现对应坐标的光标队列事件。仅凭屏幕上能看到指针无法区分硬件和软件光标。
 
 ### 2.1 切换到 StarryOS 内核
 
