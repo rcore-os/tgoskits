@@ -217,7 +217,7 @@ pub(crate) fn chain_coherency<'a>(
     feature = "realtek-rtl8125",
     feature = "virtio-blk",
     feature = "virtio-net",
-    feature = "virtio-gpu",
+    feature = "virtio-gpu-base",
     feature = "xhci-pci",
 ))]
 pub(crate) fn window_constraint_ceiling(
