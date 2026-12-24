@@ -77,6 +77,11 @@ enum Hardware {
         #[arg(long)]
         text: String,
     },
+    /// Request cancellation of a managed run. Inspect its final state separately.
+    Stop {
+        #[arg(long)]
+        run: Uuid,
+    },
     Release {
         #[arg(long)]
         run: Uuid,
@@ -222,6 +227,7 @@ fn hardware(action: Hardware) -> Result<Value> {
             run,
             socket: socket.canonicalize()?,
         }),
+        Stop { run } => runs::cancel(&Workspace::open()?, &run.to_string()),
         Doctor => jobs::doctor(),
         Inspect { preset } => jobs::inspect(&Workspace::open()?, &preset),
         Run { plan, profile, .. } => jobs::run(&Workspace::open()?, &plan, &profile),

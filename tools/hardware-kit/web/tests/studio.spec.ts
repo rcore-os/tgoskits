@@ -42,6 +42,8 @@ test("pair once, navigate freely, share one guest and recover without Cargo", as
   page.on("pageerror", (e) => errors.push(e.message));
   try {
     const instance = JSON.parse(call("studio", "start", "--json"));
+    rmSync(cwd + "/tools/hardware-kit", { recursive: true });
+    expect(JSON.parse(call("studio", "status", "--json")).id).toBe(instance.id);
     const id = randomUUID(),
       dir = cwd + "/.tgos/runs/" + id;
     mkdirSync(dir, { recursive: true });
@@ -155,6 +157,7 @@ test("pair once, navigate freely, share one guest and recover without Cargo", as
     }
   } finally {
     try {
+      mkdirSync(cwd + "/tools/hardware-kit", { recursive: true });
       call("studio", "stop");
     } finally {
       bridge.close();
