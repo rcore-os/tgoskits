@@ -54,7 +54,7 @@ cargo axvisor qemu
 
 ### 1.4 LoongArch64
 
-LoongArch64 路径依赖 LVZ 虚拟化扩展，必须使用专用的 [QEMU-LVZ](https://github.com/Hengyu-Yu/QEMU-LVZ)，不能使用标准 `qemu-system-loongarch64`。
+LoongArch64 路径依赖 LVZ 虚拟化扩展，必须使用专用的 [QEMU-LVZ](https://github.com/Hengyu-Yu/QEMU-LVZ)，不能使用标准 `qemu-system-loongarch64`。执行以下命令前，请先确认当前环境已安装并指向 QEMU-LVZ，否则 `cargo axvisor qemu` 可能直接失败。
 
 ```bash
 cargo axvisor config ls
