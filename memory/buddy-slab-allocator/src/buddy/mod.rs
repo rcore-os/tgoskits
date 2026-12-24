@@ -21,7 +21,6 @@ use page_meta::{free_list_remove, link_free_head};
 pub use request::{AllocatedBlock, PageConstraints, PhysicalBoundary, PlacementPreference};
 use request::{PagePlan, SectionPlan};
 
-#[cfg(target_pointer_width = "64")]
 use crate::interface;
 use crate::{
     align_up,
