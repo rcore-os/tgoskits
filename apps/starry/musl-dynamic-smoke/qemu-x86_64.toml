@@ -11,7 +11,7 @@ uefi = true
 to_bin = true
 fail_regex = [
     "(?m)^DYNAMIC_MUSL_TEST_DONE\\s+RC=[^0]",
-    "(?i)not found",
+    "(?m)^FAIL:",
     "(?i)no such file",
     "(?i)segmentation fault",
     "(?i)kernel panic",

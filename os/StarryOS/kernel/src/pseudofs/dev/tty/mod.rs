@@ -188,6 +188,33 @@ impl<R: TtyRead, W: TtyWrite> Tty<R, W> {
             Some(location),
         )
     }
+
+    /// Implements Linux `tiocgsid()`: slave/hardware TTYs must be the caller's
+    /// controlling terminal, whereas PTY masters query the slave's owning
+    /// session directly and format the result in the caller's PID namespace.
+    fn query_session_id(&self, current: &crate::task::UserTaskRef) -> StarryResult<u32> {
+        if !self.is_ptm {
+            let binding = current
+                .as_thread()
+                .proc_data
+                .controlling_terminal()
+                .ok_or(StarryError::NotATty)?;
+            let Some(bound) = binding.downcast_ref::<BoundTty<R, W>>() else {
+                return Err(StarryError::NotATty);
+            };
+            if !Arc::ptr_eq(&bound.tty.terminal, &self.terminal) {
+                return Err(StarryError::NotATty);
+            }
+        }
+        let session = self
+            .terminal
+            .job_control
+            .session()
+            .ok_or(StarryError::NotATty)?;
+        Ok(caller_view(current)
+            .visible_session_number(&session.identity())
+            .map_or(0, |sid| sid.get()))
+    }
 }
 
 pub(crate) fn bind_pty_at_location(location: Location) -> Option<StarryResult<usize>> {
@@ -375,9 +402,29 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                     }
                     _ => return Err(StarryError::InvalidInput),
                 },
-                TIOCSPTLCK => {}
+                TIOCSPTLCK => {
+                    if !self.is_ptm {
+                        return Err(StarryError::NotATty);
+                    }
+                    let locked: i32 = (arg as *const i32).vm_read(current)?;
+                    self.writer.set_pty_lock(locked != 0)?;
+                }
+                TIOCGPTLCK => {
+                    if !self.is_ptm {
+                        return Err(StarryError::NotATty);
+                    }
+                    let locked = i32::from(self.writer.pty_lock()?);
+                    (arg as *mut i32).vm_write(current, locked)?;
+                }
                 TIOCGPTN => {
+                    if !self.is_ptm {
+                        return Err(StarryError::NotATty);
+                    }
                     (arg as *mut u32).vm_write(current, self.pty_number())?;
+                }
+                TIOCGSID => {
+                    let sid = self.query_session_id(current)?;
+                    (arg as *mut u32).vm_write(current, sid)?;
                 }
                 TIOCSCTTY => {
                     self.this

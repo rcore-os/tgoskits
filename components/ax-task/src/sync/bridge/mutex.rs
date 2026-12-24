@@ -123,7 +123,10 @@ pub fn mutex_destroy(storage: MutexStorageMut<'_>) {
 }
 
 #[cfg(feature = "lockdep")]
-fn prepare_lockdep(request: &MutexAcquireRequest<'_>, is_try: bool) -> LockdepAcquire {
+fn prepare_lockdep<'lock>(
+    request: &MutexAcquireRequest<'lock>,
+    is_try: bool,
+) -> LockdepAcquire<'lock> {
     LockdepAcquire::prepare_view(LockdepAcquireRequest {
         map: LockdepMapView::new(request.class.class_id, request.class.class_key),
         addr: request.lock_addr,

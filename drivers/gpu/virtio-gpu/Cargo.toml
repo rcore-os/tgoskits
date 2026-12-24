@@ -11,8 +11,11 @@ categories = ["hardware-support", "no-std"]
 
 [dependencies]
 bitflags.workspace = true
+dma-api.workspace = true
+ax-virtio-queue.workspace = true
 rdif-display = { workspace = true, optional = true }
-rdif-gpu = { workspace = true, optional = true }
+rdif-base = { workspace = true, optional = true }
+rdif-image = { workspace = true, optional = true }
 log.workspace = true
 thiserror.workspace = true
 virtio-drivers = { workspace = true, features = ["alloc"] }
@@ -20,4 +23,4 @@ zerocopy = { workspace = true, features = ["derive"] }
 
 [features]
 default = []
-rdif = ["dep:rdif-display", "dep:rdif-gpu"]
+render = ["dep:rdif-base", "dep:rdif-display", "dep:rdif-image"]

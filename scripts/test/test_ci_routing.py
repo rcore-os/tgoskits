@@ -10,7 +10,9 @@ import unittest
 from pathlib import Path
 
 from scripts.test.check_ci_routing import (
+    REGISTRATION_ONLY_BENCHMARK_JOBS,
     check_mirrored_payload_consistency,
+    list_items_in_order,
     mapping_block,
     named_step_block,
 )
@@ -18,6 +20,7 @@ WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
 CI_WORKFLOW = WORKSPACE_ROOT / ".github/workflows/ci.yml"
 STARRY_APPS_WORKFLOW = WORKSPACE_ROOT / ".github/workflows/starry-apps.yml"
 AXVISOR_NIGHTLY_WORKFLOW = WORKSPACE_ROOT / ".github/workflows/axvisor-nightly.yml"
+BENCHMARKS_WORKFLOW = WORKSPACE_ROOT / ".github/workflows/benchmarks.yml"
 REUSABLE_CHECK_MATRIX = (
     WORKSPACE_ROOT / ".github/workflows/reusable-check-matrix.yml"
 )
@@ -330,6 +333,80 @@ class NightlyResultPropagationTests(unittest.TestCase):
             with self.subTest(workflow=label):
                 completed = run_result_summary_step(script)
                 self.assertEqual(completed.returncode, 0)
+
+
+class RegistrationOnlyBenchmarkTests(unittest.TestCase):
+    """ArceOS component benchmarks report results but publish no history."""
+
+    # job id -> (result stage title, performance report artifact prefix)
+    EXPECTED_PRODUCERS = {
+        "arceos_performance": ("ArceOS performance", "arceos-nightly-performance"),
+    }
+
+    def _jobs(self) -> str:
+        return mapping_block(
+            BENCHMARKS_WORKFLOW.read_text(encoding="utf-8"),
+            "jobs",
+            0,
+        )
+
+    def test_registration_only_jobs_are_performance_matrix_producers(self) -> None:
+        jobs = self._jobs()
+        job_ids = re.findall(r"^  ([a-z0-9_-]+):$", jobs, re.M)
+        performance_jobs = {
+            job_id
+            for job_id in job_ids
+            if re.search(
+                r"matrix_json: \$\{\{ needs\.plan\.outputs\.[a-z0-9_-]*performance_matrix \}\}",
+                mapping_block(jobs, job_id, 2),
+            )
+        }
+        self.assertTrue(REGISTRATION_ONLY_BENCHMARK_JOBS <= performance_jobs)
+        self.assertEqual(
+            REGISTRATION_ONLY_BENCHMARK_JOBS,
+            frozenset(self.EXPECTED_PRODUCERS),
+        )
+        for job_id in sorted(REGISTRATION_ONLY_BENCHMARK_JOBS):
+            with self.subTest(job_id=job_id):
+                job = mapping_block(jobs, job_id, 2)
+                self.assertIn("uses: ./.github/workflows/reusable-check-matrix.yml", job)
+                self.assertIn(
+                    f"matrix_json: ${{{{ needs.plan.outputs.{job_id}_matrix }}}}",
+                    job,
+                )
+                self.assertIn("fail_fast: false", job)
+
+    def test_registration_only_producers_report_without_gating_history(self) -> None:
+        jobs = self._jobs()
+        result_job = mapping_block(jobs, "result", 2)
+        self.assertTrue(result_job)
+        result_needs = list_items_in_order(result_job, "needs", 4)
+
+        benchmark_updates = mapping_block(jobs, "benchmark-updates", 2)
+        self.assertTrue(benchmark_updates)
+        update_needs = set(list_items_in_order(benchmark_updates, "needs", 4))
+        benchmark_updates_condition = mapping_block(
+            benchmark_updates.replace("if: >-", "if:"),
+            "if",
+            4,
+        )
+
+        for job_id, (stage, artifact_prefix) in sorted(self.EXPECTED_PRODUCERS.items()):
+            with self.subTest(job_id=job_id):
+                self.assertIn(job_id, result_needs)
+                self.assertIn(f"pattern: {artifact_prefix}-*", result_job)
+                self.assertIn(
+                    f"{stage}=${{{{ needs.{job_id}.result }}}}",
+                    result_job,
+                )
+                self.assertIn(f"            {stage}", result_job)
+                self.assertNotIn(job_id, update_needs)
+                self.assertNotIn(
+                    f"needs.{job_id}.result",
+                    benchmark_updates_condition,
+                )
+                # Registration-only reports stay out of the published history.
+                self.assertNotIn(artifact_prefix, benchmark_updates)
 
 
 class CommandEnvironmentRoutingTests(unittest.TestCase):

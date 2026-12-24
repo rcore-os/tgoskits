@@ -83,7 +83,7 @@ fi
 # Stream progress to the host log even if QEMU terminates before the guest exits.
 timeout -k 5 120 "$codex_bin" exec --dangerously-bypass-approvals-and-sandbox \
     --color never --json -C "$test_root/repo" \
-    'Read and search input.txt, edit it, create and run hello.sh, commit the changes, and fetch the test resource. Follow the test model instructions.' \
+    'Read and search input.txt, edit it, create hello.sh, handle an invalid invocation, rerun it successfully, commit the changes, and fetch the test resource. Follow the test model instructions.' \
     2> "$test_root/stderr.log" || {
     status=$?
     cat "$test_root/stderr.log"
@@ -95,7 +95,7 @@ timeout -k 5 120 "$codex_bin" exec --dangerously-bypass-approvals-and-sandbox \
 printf 'CODEX_EDITED_%s\n' "$token" > "$test_root/expected.txt"
 cmp input.txt "$test_root/expected.txt"
 test -f hello.sh
-test "$(sh hello.sh)" = "CODEX_RUN_$token"
+test "$(sh hello.sh --run)" = "CODEX_RUN_$token"
 test "$(git rev-list --count HEAD)" = 2
 test "$(git log -1 --format=%s)" = 'Codex noninteractive fixture'
 test -z "$(git status --porcelain)"

@@ -272,7 +272,7 @@ export default function TrendChart({
                 y={yAt(tick)}
                 textAnchor="end"
                 dominantBaseline="middle">
-                {formatTick(tick)}
+                {formatTick(tick, unit)}
               </text>
             </g>
           ))}

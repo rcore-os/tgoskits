@@ -26,12 +26,15 @@ pub(crate) struct QemuChecks {
     monitor: Option<SerialMonitor>,
     worker: Option<JoinHandle<Result<Vec<u8>>>>,
     stop: Arc<AtomicBool>,
+    check_stop: Arc<AtomicBool>,
+    has_cleanup: bool,
     _directory: tempfile::TempDir,
 }
 
 impl QemuChecks {
     pub(crate) fn start(
         qemu: &mut QemuConfig,
+        cleanup_seconds: u64,
         run: impl FnOnce(&mut SerialChecks, Instant, Arc<AtomicBool>) -> Result<Vec<u8>>
         + Send
         + 'static,
@@ -41,6 +44,20 @@ impl QemuChecks {
                 .filter(|s| *s > 0)
                 .context("ordered checks require a finite group timeout")?,
         );
+        let has_cleanup = cleanup_seconds != 0;
+        let outer_timeout = if has_cleanup {
+            // Leave time for cleanup after a group deadline and for the QMP
+            // shutdown retries. Neither changes the worker's check deadline.
+            Some(
+                budget
+                    .as_secs()
+                    .checked_add(cleanup_seconds)
+                    .and_then(|seconds| seconds.checked_add(25))
+                    .context("QEMU cleanup allowance overflow")?,
+            )
+        } else {
+            qemu.timeout
+        };
         let directory = tempfile::tempdir()?;
         let socket = directory.path().join("serial.sock");
         let qmp: PathBuf = directory.path().join("qmp.sock");
@@ -58,15 +75,27 @@ impl QemuChecks {
             format!("unix:{},server=on,wait=off", qmp.display()),
         ]);
         let stop = Arc::new(AtomicBool::new(false));
+        let check_stop = if has_cleanup {
+            Arc::new(AtomicBool::new(false))
+        } else {
+            stop.clone()
+        };
         let (monitor, mut serial) = SerialMonitor::start(
             &socket,
             &qemu.fail_regex,
             stop.clone(),
             budget,
+            has_cleanup.then(|| check_stop.clone()),
             std::io::stdout(),
         )?;
+        if has_cleanup {
+            // The serial monitor owns global failures so a match cannot cause
+            // the process runner to kill QEMU before the case unwinds.
+            qemu.fail_regex.clear();
+            qemu.timeout = outer_timeout;
+        }
         qemu.shell_check_steps.clear();
-        let worker_stop = stop.clone();
+        let worker_stop = check_stop.clone();
         let worker = thread::spawn(move || {
             let result = (|| {
                 let start = serial.connected_at()?;
@@ -84,11 +113,14 @@ impl QemuChecks {
             monitor: Some(monitor),
             worker: Some(worker),
             stop,
+            check_stop,
+            has_cleanup,
             _directory: directory,
         })
     }
 
     pub(crate) fn finish(mut self) -> Result<Vec<u8>> {
+        self.check_stop.store(true, Ordering::Release);
         self.stop.store(true, Ordering::Release);
         let result = self
             .worker
@@ -96,16 +128,23 @@ impl QemuChecks {
             .context("missing check worker")?
             .join()
             .map_err(|_| anyhow::anyhow!("check worker panicked"))?;
-        self.monitor
+        let serial_result = self
+            .monitor
             .take()
             .context("missing serial monitor")?
-            .finish()?;
-        result
+            .finish();
+        if self.has_cleanup {
+            result.and_then(|output| serial_result.map(|()| output))
+        } else {
+            serial_result?;
+            result
+        }
     }
 }
 
 impl Drop for QemuChecks {
     fn drop(&mut self) {
+        self.check_stop.store(true, Ordering::Release);
         self.stop.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -157,6 +196,7 @@ pub(crate) fn prepare_serial_groups(
     );
     Ok(Some(QemuChecks::start(
         qemu,
+        0,
         move |serial, group_deadline, _stop| {
             for (index, (name, budget, steps)) in members.into_iter().enumerate() {
                 let start = if index == 0 {

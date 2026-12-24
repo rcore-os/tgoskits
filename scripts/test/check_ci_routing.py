@@ -9,6 +9,8 @@ Specifically:
    runners in `reusable-check-matrix.yml`, and public container images avoid
    injecting registry login credentials.
 4. `benchmarks.yml` `benchmark-updates` depends on every performance producer.
+5. Registration-only performance producers run and report, but never gate the
+   history updates job.
 """
 
 from pathlib import Path
@@ -20,6 +22,9 @@ WORKSPACE_MANIFEST = WORKSPACE_ROOT / "Cargo.toml"
 CI_WORKFLOW = WORKSPACE_ROOT / ".github/workflows/ci.yml"
 REUSABLE_MATRIX_WORKFLOW = WORKSPACE_ROOT / ".github/workflows/reusable-check-matrix.yml"
 BENCHMARKS_WORKFLOW = WORKSPACE_ROOT / ".github/workflows/benchmarks.yml"
+# Performance jobs that run and report in `benchmarks.yml` but publish no
+# history increment. `benchmark-updates` must not wait on them.
+REGISTRATION_ONLY_BENCHMARK_JOBS = frozenset({"arceos_performance"})
 
 
 def main() -> int:
@@ -81,7 +86,7 @@ def main() -> int:
             "reusable-check-matrix container credentials must omit password for public GHCR images"
         )
 
-    # 4. benchmarks.yml updates job depends on every performance producer
+    # 4. benchmarks.yml updates job depends on every history performance producer
     updates_job = mapping_block(benchmarks_text, "benchmark-updates", 2)
     updates_needs = set(list_items_in_order(updates_job, "needs", 4))
     for required_producer in (
@@ -93,6 +98,28 @@ def main() -> int:
         if required_producer not in updates_needs:
             errors.append(
                 f"benchmarks.yml benchmark-updates must depend on '{required_producer}'"
+            )
+
+    # 5. Registration-only producers report in the result job without gating
+    # the history updates job.
+    result_job = mapping_block(benchmarks_text, "result", 2)
+    result_needs = set(list_items_in_order(result_job, "needs", 4))
+    for job_id in sorted(REGISTRATION_ONLY_BENCHMARK_JOBS):
+        job = mapping_block(benchmarks_text, job_id, 2)
+        if not job:
+            errors.append(f"benchmarks.yml is missing the '{job_id}' job")
+        else:
+            require_contains(
+                errors,
+                job,
+                f"${{{{ needs.plan.outputs.{job_id}_matrix }}}}",
+                f"benchmarks.yml '{job_id}' must consume its own performance matrix",
+            )
+        if job_id not in result_needs:
+            errors.append(f"benchmarks.yml result must depend on '{job_id}'")
+        if job_id in updates_needs or f"needs.{job_id}.result" in updates_job:
+            errors.append(
+                f"benchmarks.yml benchmark-updates must not gate history updates on '{job_id}'"
             )
 
     return report(errors)

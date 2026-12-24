@@ -647,13 +647,19 @@ fn load_uefi_firmware_image(loader: &mut ImageLoaderCore<'_>, firmware: &[u8]) -
     let load_gpa = loader
         .bios_load_gpa
         .ok_or_else(|| ax_err_type!(NotFound, "LoongArch UEFI firmware load addr is missed"))?;
-    let flash_len = loader
-        .config
-        .kernel
-        .memory_regions
-        .iter()
-        .find(|region| region.gpa == load_gpa.as_usize())
-        .map_or(firmware.len(), |region| region.size);
+    let mut flash_len = None;
+    for region in &loader.config.kernel.memory_regions {
+        let Some(gpa) = region.fixed_gpa() else {
+            continue;
+        };
+        let base = gpa.as_usize();
+        let size = region.size_bytes();
+        if base == load_gpa.as_usize() {
+            flash_len = Some(size);
+            break;
+        }
+    }
+    let flash_len = flash_len.unwrap_or(firmware.len());
     fill_vm_region(load_gpa, flash_len, 0xff, &mut *loader.vm)?;
     load_vm_image_from_memory(firmware, load_gpa, &mut *loader.vm)
 }

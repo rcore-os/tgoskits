@@ -50,10 +50,19 @@ impl Aarch64Arch {
             let host_irq_config = super::gic::host_irq_config()
                 .map_err(|error| AxVmError::interrupt("discover host IRQ CPU interface", error))?;
             let dtb_addr = config.image_config().dtb_load_gpa.unwrap_or_default();
+            let scmi_smc = if config.pass_through_devices().is_empty() {
+                None
+            } else {
+                use crate::boot::fdt::core::{assigned_scmi_smc, try_get_host_fdt};
+                try_get_host_fdt()
+                    .and_then(|bytes| fdt_edit::Fdt::from_bytes(bytes).ok())
+                    .and_then(|host| assigned_scmi_smc(&host, config.pass_through_devices()))
+            };
             let mut vcpus = PreparedVcpus::create(vm_id, placements, |placement| {
                 Ok(ArmVcpuCreateConfig {
                     mpidr_el1: placement.phys_cpu_id as _,
                     dtb_addr: dtb_addr.as_usize(),
+                    scmi_smc,
                 })
             })?;
             let devices = PreparedDevices::build_planned(resources, ports)?;

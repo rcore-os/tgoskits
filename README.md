@@ -13,6 +13,10 @@
 
 English | [中文](README_CN.md)
 
+## Quick start
+
+For Studio, remote workspaces, test discovery, experiment configuration, QEMU runs, or physical-board tests, use the `hardware-adaptation` skill and describe the target system, architecture, board, and acceptance goal. You can also open the [AI Agent guide](https://rcore-os.cn/tgoskits/agent) and copy its prompt.
+
 ## 1. Introduction
 
 TGOSKits is an integrated repository for operating system and virtualization development. It brings together ArceOS, StarryOS, Axvisor, shared components, platform crates, and driver infrastructure in one workspace. A unified `cargo xtask` entry point is used for build, run, debug, and test workflows, making the repository suitable for component development, cross-system integration, and system-level validation.

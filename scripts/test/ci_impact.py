@@ -53,6 +53,9 @@ TEST_SUITE_PATHS = (
     # Starry nightly performance apps live under `benchmarks/starry`; their
     # paths must route to the same nightly checks instead of being ignored.
     (Path("benchmarks/starry"), "starry"),
+    # ArceOS component benchmark apps live under `apps/arceos`; their paths
+    # must reach suite routing instead of being ignored as ordinary apps.
+    (Path("apps/arceos/component-bench"), "arceos"),
 )
 KNOWN_OS_CONFIG_PATHS = (
     (Path("os/arceos/configs"), "arceos"),

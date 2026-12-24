@@ -48,6 +48,9 @@ pub(super) fn build_cmake_configure_command_with_source_dir(
             config.script_env.staging_root,
             layout.staging_root.display()
         ));
+    if let Some(assets) = &layout.host_assets_dir {
+        command.arg_option_value("-DAXBUILD_HOST_ASSETS:PATH", assets.as_os_str());
+    }
 
     for (key, value) in &build_env.command_envs {
         command.env(key, value);

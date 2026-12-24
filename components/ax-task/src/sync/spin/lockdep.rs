@@ -1,19 +1,17 @@
 use core::{any::type_name, panic::Location};
 
 use super::base::BaseSpinLock;
-pub use crate::sync::lockdep::{
-    DEFAULT_LOCK_SUBCLASS, LockdepMap, PreparedAcquire, current_task_held_lock_snapshot,
-};
+pub use crate::sync::lockdep::{DEFAULT_LOCK_SUBCLASS, LockdepMap};
 use crate::sync::{
     context::GuardState,
-    lockdep::{LockdepMapView, prepare_acquire_with_snapshot_view_nested_with_sleep},
+    lockdep::{LockdepMapView, PreparedAcquire, prepare_acquire},
 };
 
 #[derive(Clone, Copy)]
-pub(crate) struct Lockdep {
+pub(crate) struct Lockdep<'map> {
     addr: usize,
     inner: crate::sync::lockdep::Lockdep,
-    prepared: Option<PreparedAcquire>,
+    prepared: Option<PreparedAcquire<'map>>,
 }
 
 pub(crate) struct LockdepAcquireRequest<'map> {
@@ -28,11 +26,11 @@ pub(crate) struct LockdepAcquireRequest<'map> {
     pub track_task_lock: bool,
 }
 
-impl Lockdep {
+impl<'map> Lockdep<'map> {
     #[inline(always)]
     #[track_caller]
     pub(crate) fn prepare<G: GuardState, T: ?Sized>(
-        lock: &BaseSpinLock<G, T>,
+        lock: &'map BaseSpinLock<G, T>,
         is_try: bool,
     ) -> Self {
         Self::prepare_nested(lock, is_try, DEFAULT_LOCK_SUBCLASS)
@@ -41,7 +39,7 @@ impl Lockdep {
     #[inline(always)]
     #[track_caller]
     pub(crate) fn prepare_nested<G: GuardState, T: ?Sized>(
-        lock: &BaseSpinLock<G, T>,
+        lock: &'map BaseSpinLock<G, T>,
         is_try: bool,
         subclass: u32,
     ) -> Self {
@@ -60,7 +58,7 @@ impl Lockdep {
     #[inline(always)]
     #[track_caller]
     pub(crate) fn prepare_map<G: GuardState>(
-        map: &LockdepMap,
+        map: &'map LockdepMap,
         lock_kind: &'static str,
         trace_kind: &'static str,
         addr: usize,
@@ -82,15 +80,15 @@ impl Lockdep {
     }
 
     #[inline(always)]
-    pub(crate) fn prepare_view(request: LockdepAcquireRequest<'_>) -> Self {
+    pub(crate) fn prepare_view(request: LockdepAcquireRequest<'map>) -> Self {
         let prepared = request.track_task_lock.then(|| {
-            prepare_acquire_with_snapshot_view_nested_with_sleep(
+            prepare_acquire(
                 request.map,
                 request.lock_kind,
                 request.addr,
                 request.caller,
-                current_task_held_lock_snapshot(),
                 request.subclass,
+                request.is_try,
                 true,
             )
         });
@@ -109,8 +107,8 @@ impl Lockdep {
     #[inline(always)]
     pub(crate) fn finish(&self, acquired: bool) {
         self.inner.finish(acquired);
-        if let (true, Some(prepared)) = (acquired, self.prepared) {
-            crate::sync::lockdep::finish_acquire_task(prepared, self.addr);
+        if let (true, Some(prepared)) = (acquired, &self.prepared) {
+            crate::sync::lockdep::finish_acquire_task(prepared);
         }
     }
 
