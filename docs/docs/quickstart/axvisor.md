@@ -10,7 +10,7 @@ Axvisor 通过板卡配置确定目标架构和平台特性。Build TOML 的 `vm
 
 ```mermaid
 flowchart LR
-  A[cargo axvisor config ls] --> B[cargo axvisor defconfig board]
+  A[cargo axvisor config ls] --> B[cargo axvisor defconfig BOARD_NAME]
   B --> C[cargo axvisor qemu]
   C --> D{单次启动通过?}
   D -- 是 --> E[测试套件]
@@ -54,7 +54,7 @@ cargo axvisor qemu
 
 ### 1.4 LoongArch64
 
-LoongArch64 路径依赖 LVZ 虚拟化扩展，必须使用专用的 [QEMU-LVZ](https://github.com/Hengyu-Yu/QEMU-LVZ)，不能使用标准 `qemu-system-loongarch64`。
+LoongArch64 路径依赖 LVZ 虚拟化扩展，必须使用专用的 [QEMU-LVZ](https://github.com/Hengyu-Yu/QEMU-LVZ)，不能使用标准 `qemu-system-loongarch64`。执行以下命令前，请先确认当前环境已安装并指向 QEMU-LVZ，否则 `cargo axvisor qemu` 可能直接失败。
 
 ```bash
 cargo axvisor config ls
@@ -62,11 +62,10 @@ cargo axvisor defconfig qemu-loongarch64
 cargo axvisor qemu
 ```
 
-完成 `defconfig` 后，后续命令通常不需要重复传入 `--target` 或 `--arch`。切换架构时重新执行以上三步即可。
-
+完成上述 `defconfig` 步骤后，后续命令通常不需要重复传入 `--target` 或 `--arch`。切换架构时重新执行以上三步即可。
 ## 2. U-Boot 测试
 
-需要验证 U-Boot 启动链路时，使用 `test uboot`。它沿用默认板测发现范围，并根据 `--board` 和 `--guest` 选择对应的 `board-<板卡>-<客户机>.toml`。例如 OrangePi 5 Plus 上的 Linux 启动配置名为 `board-orangepi-5-plus-linux.toml`。
+需要验证 U-Boot 启动链路时，使用 `cargo xtask axvisor test uboot`（下文简写为 `test uboot`）。它沿用默认板测发现范围，并根据 `--board` 和 `--guest` 选择对应的 `board-<板卡>-<客户机>.toml`。例如 OrangePi 5 Plus 上的 Linux 启动配置名为 `board-orangepi-5-plus-linux.toml`。
 
 当前 `test uboot` 已维护的板型组合示例：
 
@@ -80,9 +79,7 @@ cargo xtask axvisor test uboot --board roc-rk3568-pc --guest linux
 
 `test board` 依赖已有板级环境或 self-hosted runner。这里的命令按
 test-suit 中的板卡名选择平台；指定 `--board` 后，会依次运行测试命名空间中匹配的
-`board-*.toml` 测例。`test board` 不再扫描 `apps/axvisor/`，因此下面的 OrangePi
-命令只运行测试套件中的匹配用例，不包含 PCIe 网卡直通应用。
-
+`board-*.toml` 测例。注意：`test board` 不扫描 `apps/axvisor/`。因此下面的 OrangePi 命令只运行测试套件中的匹配用例，不包含 PCIe 网卡直通应用。
 当前 `test board` 使用板卡名：
 
 ```bash
