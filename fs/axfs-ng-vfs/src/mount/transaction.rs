@@ -5,9 +5,8 @@ use alloc::sync::Arc;
 use super::{DOT, DOTDOT, Location};
 use crate::{
     AccessPolicy, AllowAllPolicy, CreateAttr, CreateSpec, DentryPosition, FilesystemId, InodeId,
-    InstallEffect,
-    NamespaceAccess, NamespaceOutcome, NamespaceWrite, NodePermission, NodeType, RemoveEffect,
-    RenameEffect, RenameOptions, VfsError, VfsResult, namespace::BindingCheck,
+    InstallEffect, NamespaceAccess, NamespaceOutcome, NamespaceWrite, NodePermission, NodeType,
+    RemoveEffect, RenameEffect, RenameOptions, VfsError, VfsResult, namespace::BindingCheck,
 };
 
 /// Generic snapshot of a directory entry selected for removal before mutation.
