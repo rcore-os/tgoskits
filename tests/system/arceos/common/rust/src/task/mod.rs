@@ -12,6 +12,8 @@ pub mod ipi;
 pub mod irq;
 #[cfg(feature = "task-kernel-timer")]
 pub mod kernel_timer;
+#[cfg(feature = "task-message-queue")]
+pub mod message_queue;
 #[cfg(feature = "task-mutex")]
 pub mod mutex;
 #[cfg(feature = "task-nohz-full")]
@@ -24,6 +26,8 @@ pub mod preempt_guard;
 pub mod priority;
 #[cfg(feature = "task-rt-policy")]
 pub mod rt_policy;
+#[cfg(any(feature = "task-message-queue", feature = "task-pi-mutex"))]
+mod rt_support;
 #[cfg(feature = "task-scheduler-irq-window")]
 pub mod scheduler_irq_window;
 #[cfg(feature = "task-scheduler-tick-pause")]

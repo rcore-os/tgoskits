@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    super::rt_support::{PROGRESS_TIMEOUT, cpu_mask, pin_current_to_cpu, wait_until},
+    *,
+};
 
 pub(super) fn run() {
     pi_boost_checks_current_priority();
@@ -350,13 +353,6 @@ fn rt_lock_preserves_outer_timeout() {
     owner.join().unwrap();
     helper.join().unwrap();
     current::set_current_thread_affinity(original).unwrap();
-}
-
-fn cpu_mask(cpu: u32) -> ax_std::os::arceos::task::sched::CpuSet {
-    use ax_std::os::arceos::task::sched::{CpuId, CpuSet};
-    let mut mask = CpuSet::empty(ax_percpu::cpu_num());
-    mask.insert(CpuId::new(cpu));
-    mask
 }
 
 fn reader_drain_uses_lock_wake() {

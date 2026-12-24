@@ -11,10 +11,7 @@ use std::{
 
 use ax_percpu::this_cpu_id;
 use ax_std::os::arceos::{
-    api::{
-        task as api,
-        task::{AxCpuMask, AxWaitQueueHandle, ax_set_current_affinity},
-    },
+    api::{task as api, task::AxWaitQueueHandle},
     sync::Mutex,
     task::{
         sched::{FairMode, Nice, RtPriority, SchedulePolicy},
@@ -22,26 +19,7 @@ use ax_std::os::arceos::{
     },
 };
 
-const PROGRESS_TIMEOUT: Duration = Duration::from_secs(2);
-
-fn pin_current_to_cpu(cpu: usize) {
-    assert!(
-        ax_set_current_affinity(AxCpuMask::one_shot(cpu)).is_ok(),
-        "failed to pin PI mutex test task to CPU {cpu}"
-    );
-    wait_until(
-        || this_cpu_id() == cpu,
-        "PI mutex test task did not migrate",
-    );
-}
-
-fn wait_until(mut condition: impl FnMut() -> bool, message: &'static str) {
-    let started = Instant::now();
-    while !condition() {
-        assert!(started.elapsed() < PROGRESS_TIMEOUT, "{message}");
-        thread::yield_now();
-    }
-}
+use super::rt_support::{PROGRESS_TIMEOUT, pin_current_to_cpu, wait_until};
 
 fn ownerless_lock_rekey_wakes_new_top() {
     // Donation through native M must rekey the waiter on runtime-bound L.
