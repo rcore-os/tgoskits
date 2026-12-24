@@ -21,11 +21,10 @@ use page_meta::{free_list_remove, link_free_head};
 pub use request::{AllocatedBlock, PageConstraints, PhysicalBoundary, PlacementPreference};
 use request::{PagePlan, SectionPlan};
 
-use crate::interface;
 use crate::{
     align_up,
     error::{AllocError, AllocResult},
-    is_aligned,
+    interface, is_aligned,
 };
 
 /// Maximum buddy order. With 4 KiB pages this gives 2^20 × 4 KiB = 4 GiB blocks.
