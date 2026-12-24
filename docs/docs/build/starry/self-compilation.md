@@ -42,14 +42,22 @@ app runner 检测到成功标记后可安全结束 QEMU。来宾还会把当前�
 
 ### 1.2 前置条件
 
-- Linux x86_64 host，并可读写 `/dev/kvm`；app runner 检测到后会自动加入 `-accel kvm`，
-  上述长时间构建实际启用了 KVM；
+- Linux x86_64 host，并可读写 `/dev/kvm`；本应用依赖 `qemu-x86_64.toml` 中成对配置的
+  `-accel kvm` 与 `-cpu host`，app runner 不会自动加入 KVM 加速参数；
 - `qemu-system-x86_64`、`debugfs` 和 ext4 resize 工具；OVMF 由 `cargo xtask ovmf`
   下载并校验，首次运行需要网络；
 - host 和 QEMU guest 都可访问网络。
 
 正常流程不需要 sudo。第一次运行需要下载 Rust 官方组件、Alpine 包和 Cargo crates，后续运行
 复用 app rootfs 中的系统包、Rust 和 Cargo 缓存。
+
+检查当前加速器配置需要 Python 3.11+ 和 QEMU 10.2+，不会启动客机：
+
+```bash
+python3 apps/starry/selfhost/selfhost-full-kernel/test-kvm.py
+```
+
+脚本通过 QMP 查询当前启用的加速器，仅 `enabled` 为 `kvm` 时成功；`/dev/kvm` 不存在或不可读写时退出 77（SKIP）。
 
 ### 1.3 检查并启动自编译产物
 

@@ -8,12 +8,8 @@ static BOOTARG: OnceLock<usize> = OnceLock::new();
 
 /// Returns the physical address to probe for DTB.
 fn dtb_paddr_from_boot_context() -> Option<usize> {
-    let arg = get_bootarg();
-    if arg != 0 {
-        return Some(arg);
-    }
-
-    None
+    let arg = try_get_bootarg()?;
+    (arg != 0).then_some(arg)
 }
 
 /// Initializes the boot argument.
@@ -21,13 +17,15 @@ pub fn init(arg: usize) {
     BOOTARG.call_once(|| arg);
 }
 
+/// Returns the boot argument when the bootloader has initialized it.
+pub fn try_get_bootarg() -> Option<usize> {
+    BOOTARG.get().copied()
+}
+
 /// Returns the boot argument.
 /// This is typically the device tree blob address passed from the bootloader.
 pub fn get_bootarg() -> usize {
-    BOOTARG
-        .get()
-        .copied()
-        .expect("Boot argument not initialized")
+    try_get_bootarg().expect("Boot argument not initialized")
 }
 
 /// Get the FDT.
