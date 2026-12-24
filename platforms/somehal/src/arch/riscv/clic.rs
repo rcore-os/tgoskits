@@ -5,11 +5,15 @@
 //! embedded FDT and hands it over.
 
 /// Maps the CLIC window and switches the local trap vector into CLIC mode.
+///
+/// someboot marks the hart CLIC-only before handing off so trap decoding and
+/// IRQ control avoid `sie`/`sip`; that flag does not mean the window is mapped.
+/// Only a completed [`ax_cpu::boot::init_clic`] makes the window ready.
 pub(crate) fn init() {
-    if ax_cpu::boot::clic_active() {
+    if ax_cpu::boot::clic_initialized() {
         return;
     }
-    let Some(reg) = someboot::fdt_compatible_reg(&["riscv,clic"]) else {
+    let Some(reg) = someboot::fdt_compatible_reg(&["riscv,clic", "esp,esp32s31-clic"]) else {
         return;
     };
     match crate::common::ioremap(reg.start as u64, reg.len()) {
