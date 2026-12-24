@@ -30,7 +30,7 @@ ITS 允许多实例。`its::install_registers()` 先按 profile 路径绑定；�
 
 宿主 CPU 的硬件身份以 `reg` 为准，节点名称只用于定位。`tree::cpu_reg_address()` 为默认亲和解析、`need_cpu_node()` 过滤及 `ensure_guest_cpu_nodes()` 补齐提供同一解释，避免把固件的 `cpu@10` 标签误当成硬件编号 `0x10`，或者为已有的硬件线程重复生成 CPU 节点。若补齐的虚拟 CPU 与已保留的 CPU 节点路径同名，生成器会拒绝该配置并报告冲突路径。配置仍使用硬件线程标识，再由运行时拓扑转换为宿主逻辑 CPU；显式 `phys_cpu_sets` 的客户机身份与宿主亲和分离规则保持不变。
 
-在启用 `native-power-protection` 能力的构建中，AxVisor 不再转发原始 SCMI mailbox 或未经授权的 SMC。PSCI 生命周期保持虚拟实现；Host 模式的 SCMI SMC doorbell 由 runtime 经 `FirmwareCallPort` 路由到每 VM 私有 shmem 的有界协议代理，native owner 仅按精确通道 function ID、当前 live generation 与严格 SMC 参数转发门铃。未经路由或未授权的 SMC 返回规范的 `NOT_SUPPORTED`/`DENIED` 及正确寄存器/PC。未编译该能力的既有平台构建保留由编译期 capability 门控的兼容 SMC 行为，以避免破坏未启用受保护 SCMI 路径的板卡。
+在启用 `native-power-protection` 能力的构建中，AxVisor 不再转发原始 SCMI mailbox 或未经授权的 SMC。PSCI 生命周期保持虚拟实现；Host 模式的 SCMI SMC doorbell 由 runtime 经 `FirmwareCallPort` 路由到每 VM 私有 shmem 的有界协议代理，native owner 仅按精确通道 function ID、当前 live generation 与严格 SMC 参数转发门铃。未经路由或未授权的 SMC 返回规范的 `NOT_SUPPORTED`/`DENIED` 及正确寄存器/PC。未编译该能力的既有平台构建保留由编译期 capability 门控的基线兼容白名单行为：仅虚拟 PSCI/SMCCC 只读探测并转发宿主分配给该 VM 的 SCMI doorbell（零参数），其余 SMC 返回 `SMCCC_RET_NOT_SUPPORTED`，避免扩大既有平台的 guest→EL3 访问面。
 
 #### 客户机原生 CPU DVFS
 

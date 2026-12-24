@@ -32,6 +32,29 @@ impl ServiceKey for FirmwareCallServiceKey {
 pub(crate) struct FirmwareCallExit {
     pub(crate) function_id: u64,
     pub(crate) args: [u64; 8],
+    /// Host-assigned SCMI SMC doorbell for this VM, used only by builds that
+    /// do not compile the protected SCMI mediation path.
+    pub(crate) assigned_scmi_smc: Option<u32>,
+}
+
+/// Result of the legacy whitelist check used by builds without the protected
+/// SCMI mediation capability.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LegacySmcRoute {
+    /// Forward this exact assigned SCMI doorbell with zero arguments.
+    Forward(u64),
+    /// Every other SMC stays inside AxVisor as `SMCCC_RET_NOT_SUPPORTED`.
+    NotSupported,
+}
+
+fn legacy_smc_route(function_id: u64, assigned_scmi_smc: Option<u32>) -> LegacySmcRoute {
+    if function_id <= u64::from(u32::MAX)
+        && assigned_scmi_smc.is_some_and(|assigned| function_id == u64::from(assigned))
+    {
+        LegacySmcRoute::Forward(function_id)
+    } else {
+        LegacySmcRoute::NotSupported
+    }
 }
 
 pub(crate) fn handle(
@@ -44,15 +67,24 @@ pub(crate) fn handle(
         return Ok(values);
     }
     if !rdif_cpufreq::native::native_power_protection_compiled() {
-        // Builds that do not compile the protected SCMI mediation path retain
-        // the legacy guest firmware passthrough required by existing boards
-        // (for example RK3568 and Phytium Pi SCMI clock consumers). Every build
-        // that compiles native power protection always uses the owned route
-        // below and never forwards a guest SMC directly to EL3.
-        // SAFETY: the guest runs on this CPU, the call is a non-PSCI SMC from
-        // lower EL, and this compatibility path is compiled only when no native
-        // power protection capability exists in the image.
-        let result = unsafe { smc_call(function_id, exit.args[1], exit.args[2], exit.args[3]) };
+        // Builds that do not compile the protected SCMI mediation path keep the
+        // baseline whitelist required by existing boards (for example RK3568
+        // and Phytium Pi SCMI clock consumers): architectural PSCI/SMCCC
+        // queries stay virtual above, only the host-assigned SCMI doorbell is
+        // forwarded with zero arguments, and every other SMC returns
+        // SMCCC_RET_NOT_SUPPORTED. Vendor SIP calls and unassigned doorbells
+        // must not gain access to EL3. Builds that compile native power
+        // protection always use the owned route below.
+        let LegacySmcRoute::Forward(function_id) =
+            legacy_smc_route(function_id, exit.assigned_scmi_smc)
+        else {
+            return Ok(FirmwareCallOutcome::NotSupported.into_registers());
+        };
+        // SAFETY: the guest runs on this CPU, the call is the exact assigned
+        // SCMI doorbell from lower EL with zero arguments, and this
+        // compatibility path is compiled only when no native power protection
+        // capability exists in the image.
+        let result = unsafe { smc_call(function_id, 0, 0, 0) };
         return Ok([result.0, result.1, result.2, result.3]);
     }
 
@@ -278,5 +310,61 @@ impl axdevice::DeviceModel for NativeFirmwarePortModel {
         let mut bundle = axdevice::DeviceBundle::new();
         bundle.provide_service::<FirmwareCallServiceKey>(service)?;
         Ok(bundle)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ASSIGNED_SCMI: u32 = 0x8200_0010;
+
+    #[test]
+    fn legacy_route_forwards_only_the_assigned_scmi_doorbell() {
+        assert_eq!(
+            legacy_smc_route(u64::from(ASSIGNED_SCMI), Some(ASSIGNED_SCMI)),
+            LegacySmcRoute::Forward(0x8200_0010)
+        );
+        for rejected in [
+            0x8200_0008, // Rockchip SIP_DRAM_CONFIG
+            0x8200_0009, // Rockchip SIP_SHARE_MEM
+            0x8200_000a, // Rockchip SIP_SIP_VERSION
+            0x8200_0011,
+            0x8000_0001,
+            0x8000_0002,
+            0xc400_0001,
+        ] {
+            assert_eq!(
+                legacy_smc_route(rejected, Some(ASSIGNED_SCMI)),
+                LegacySmcRoute::NotSupported,
+                "SMC {rejected:#x} must not reach EL3"
+            );
+        }
+        assert_eq!(
+            legacy_smc_route(u64::from(ASSIGNED_SCMI), None),
+            LegacySmcRoute::NotSupported
+        );
+        assert_eq!(
+            legacy_smc_route(0x1_0000_0010, Some(ASSIGNED_SCMI)),
+            LegacySmcRoute::NotSupported
+        );
+    }
+
+    #[test]
+    fn legacy_route_never_forwards_smccc_read_only_queries() {
+        for function_id in [
+            crate::guest_firmware::SMCCC_VERSION_FUNCTION,
+            crate::guest_firmware::SMCCC_ARCH_FEATURES_FUNCTION,
+            crate::guest_firmware::SMCCC_ARCH_SOC_ID_FUNCTION,
+        ] {
+            assert!(
+                smccc_query(function_id, [function_id; 8]).is_some(),
+                "SMCCC query {function_id:#x} is answered virtually"
+            );
+            assert_eq!(
+                legacy_smc_route(function_id, Some(ASSIGNED_SCMI)),
+                LegacySmcRoute::NotSupported
+            );
+        }
     }
 }

@@ -332,7 +332,11 @@ impl ArchOps for Aarch64Arch {
         Ok(match exit {
             ArmVmExit::Hypercall { nr, args } => Aarch64Exit::Hypercall(HypercallExit { nr, args }),
             ArmVmExit::FirmwareCall { function_id, args } => {
-                Aarch64Exit::FirmwareCall(FirmwareCallExit { function_id, args })
+                Aarch64Exit::FirmwareCall(FirmwareCallExit {
+                    function_id,
+                    args,
+                    assigned_scmi_smc: vcpu.inner.assigned_scmi_smc(),
+                })
             }
             ArmVmExit::MmioRead {
                 addr,
