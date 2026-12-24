@@ -92,6 +92,7 @@ acpica-interpreter
 alsa-pcm-uapi
 ax-media
 media-uvc
+esp32s31-es8311
 sg2002-tpu
 sg200x-jpu
 intel-itco-watchdog
