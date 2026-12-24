@@ -58,6 +58,231 @@ pub open spec fn set_range_bits(
     }
 }
 
+/// Applies a bit mask update to one byte.
+pub open spec fn apply_byte_mask(value: u8, mask: u8, set: bool) -> u8 {
+    if set {
+        value | mask
+    } else {
+        value & !mask
+    }
+}
+
+/// Distinct in-byte bit positions produce disjoint masks.
+pub proof fn lemma_bit_mask_disjoint(left_shift: u8, right_shift: u8)
+    requires
+        left_shift < 8,
+        right_shift < 8,
+        left_shift != right_shift,
+    ensures
+        ((1u8 << left_shift) & (1u8 << right_shift)) == 0,
+{
+    assert(
+        left_shift < 8u8 && right_shift < 8u8 && left_shift != right_shift
+            ==> (((1u8 << left_shift) & (1u8 << right_shift)) == 0u8)
+    ) by (bit_vector);
+}
+
+/// Byte mask updates to disjoint bits commute.
+pub proof fn lemma_byte_mask_commute(
+    old: u8,
+    left_mask: u8,
+    right_mask: u8,
+    left_set: bool,
+    right_set: bool,
+)
+    requires
+        (left_mask & right_mask) == 0,
+    ensures
+        apply_byte_mask(
+            apply_byte_mask(old, left_mask, left_set),
+            right_mask,
+            right_set,
+        ) == apply_byte_mask(
+            apply_byte_mask(old, right_mask, right_set),
+            left_mask,
+            left_set,
+        ),
+{
+    if left_set {
+        if right_set {
+            assert(((old | left_mask) | right_mask) == ((old | right_mask) | left_mask))
+                by (bit_vector);
+        } else {
+            assert(
+                ((left_mask & right_mask) == 0)
+                    ==> (((old | left_mask) & !right_mask)
+                        == ((old & !right_mask) | left_mask))
+            ) by (bit_vector);
+            assert(((old | left_mask) & !right_mask) == ((old & !right_mask) | left_mask));
+        }
+    } else {
+        if right_set {
+            assert(
+                ((left_mask & right_mask) == 0)
+                    ==> (((old & !left_mask) | right_mask)
+                        == ((old | right_mask) & !left_mask))
+            ) by (bit_vector);
+            assert(((old & !left_mask) | right_mask) == ((old | right_mask) & !left_mask));
+        } else {
+            assert(
+                ((old & !left_mask) & !right_mask)
+                    == ((old & !right_mask) & !left_mask)
+            ) by (bit_vector);
+        }
+    }
+}
+
+/// Updating one readable bit sets its state to `allocate`.
+pub proof fn lemma_bitmap_with_bit_same_bit(
+    data: Seq<u8>,
+    idx: int,
+    allocate: bool,
+)
+    requires
+        0 <= idx < data.len() * 8,
+    ensures
+        bit_at(bitmap_with_bit(data, idx, allocate), idx) == allocate,
+{
+    let byte_idx = idx / 8;
+    let shift = (idx % 8) as u8;
+    let old = data[byte_idx];
+    let mask = 1u8 << shift;
+    assert(bitmap_with_bit(data, idx, allocate)[byte_idx] == apply_byte_mask(old, mask, allocate));
+    assert(shift < 8);
+    if allocate {
+        assert(
+            (shift < 8u8)
+                ==> (((old | (1u8 << shift)) & (1u8 << shift)) != 0)
+        ) by (bit_vector);
+        assert(((old | (1u8 << shift)) & (1u8 << shift)) != 0);
+    } else {
+        assert(
+            (shift < 8u8)
+                ==> (((old & !(1u8 << shift)) & (1u8 << shift)) == 0)
+        ) by (bit_vector);
+        assert(((old & !(1u8 << shift)) & (1u8 << shift)) == 0);
+    }
+}
+
+/// Updating one readable bit leaves every other readable bit unchanged.
+pub proof fn lemma_bitmap_with_bit_other_bit(
+    data: Seq<u8>,
+    idx: int,
+    other: int,
+    allocate: bool,
+)
+    requires
+        0 <= idx < data.len() * 8,
+        0 <= other < data.len() * 8,
+        idx != other,
+    ensures
+        bit_at(bitmap_with_bit(data, idx, allocate), other) == bit_at(data, other),
+{
+    let byte_idx = idx / 8;
+    let other_byte = other / 8;
+    if byte_idx != other_byte {
+        assert(bitmap_with_bit(data, idx, allocate)[other_byte] == data[other_byte]);
+    } else {
+        let left_shift = (idx % 8) as u8;
+        let right_shift = (other % 8) as u8;
+        let old = data[byte_idx];
+        let left_mask = 1u8 << left_shift;
+        let right_mask = 1u8 << right_shift;
+        assert(left_shift < 8 && right_shift < 8 && left_shift != right_shift);
+        lemma_bit_mask_disjoint(left_shift, right_shift);
+        assert((left_mask & right_mask) == 0);
+        if allocate {
+            assert(
+                ((left_mask & right_mask) == 0)
+                    ==> (((old | left_mask) & right_mask) == (old & right_mask))
+            ) by (bit_vector);
+            assert(((old | left_mask) & right_mask) == (old & right_mask));
+        } else {
+            assert(
+                ((left_mask & right_mask) == 0)
+                    ==> (((old & !left_mask) & right_mask) == (old & right_mask))
+            ) by (bit_vector);
+            assert(((old & !left_mask) & right_mask) == (old & right_mask));
+        }
+    }
+}
+
+/// Single-bit updates at distinct readable positions commute.
+pub proof fn lemma_bitmap_with_bit_commute(
+    data: Seq<u8>,
+    left: int,
+    right: int,
+    left_allocate: bool,
+    right_allocate: bool,
+)
+    requires
+        0 <= left < data.len() * 8,
+        0 <= right < data.len() * 8,
+        left != right,
+    ensures
+        bitmap_with_bit(
+            bitmap_with_bit(data, left, left_allocate),
+            right,
+            right_allocate,
+        ) == bitmap_with_bit(
+            bitmap_with_bit(data, right, right_allocate),
+            left,
+            left_allocate,
+        ),
+{
+    let left_byte = left / 8;
+    let right_byte = right / 8;
+    let left_mask = 1u8 << ((left % 8) as u8);
+    let right_mask = 1u8 << ((right % 8) as u8);
+    let mid_left = bitmap_with_bit(data, left, left_allocate);
+    let mid_right = bitmap_with_bit(data, right, right_allocate);
+    let result_left = bitmap_with_bit(mid_left, right, right_allocate);
+    let result_right = bitmap_with_bit(mid_right, left, left_allocate);
+    assert(mid_left.len() == data.len() && mid_right.len() == data.len());
+    assert(result_left.len() == data.len() && result_right.len() == data.len());
+    assert(result_left =~= result_right) by {
+        assert forall|byte_idx: int| 0 <= byte_idx < data.len() implies
+            result_left[byte_idx] == result_right[byte_idx] by {
+            let old = data[byte_idx];
+            if byte_idx == left_byte && byte_idx == right_byte {
+                let left_shift = (left % 8) as u8;
+                let right_shift = (right % 8) as u8;
+                assert(left_shift < 8 && right_shift < 8 && left_shift != right_shift);
+                lemma_bit_mask_disjoint(left_shift, right_shift);
+                assert((left_mask & right_mask) == 0);
+                assert(result_left[byte_idx] == apply_byte_mask(
+                    apply_byte_mask(old, left_mask, left_allocate),
+                    right_mask,
+                    right_allocate,
+                ));
+                assert(result_right[byte_idx] == apply_byte_mask(
+                    apply_byte_mask(old, right_mask, right_allocate),
+                    left_mask,
+                    left_allocate,
+                ));
+                lemma_byte_mask_commute(
+                    old,
+                    left_mask,
+                    right_mask,
+                    left_allocate,
+                    right_allocate,
+                );
+            } else if byte_idx == left_byte {
+                assert(byte_idx != right_byte);
+                assert(result_left[byte_idx] == apply_byte_mask(old, left_mask, left_allocate));
+                assert(result_right[byte_idx] == apply_byte_mask(old, left_mask, left_allocate));
+            } else if byte_idx == right_byte {
+                assert(byte_idx != left_byte);
+                assert(result_left[byte_idx] == apply_byte_mask(old, right_mask, right_allocate));
+                assert(result_right[byte_idx] == apply_byte_mask(old, right_mask, right_allocate));
+            } else {
+                assert(result_left[byte_idx] == old);
+                assert(result_right[byte_idx] == old);
+            }
+        }
+    }
+}
+
 /// Expected result of `BlockBitmap::is_allocated` on the independent bit view.
 pub open spec fn expected_allocated(
     data: Seq<u8>,
@@ -508,6 +733,176 @@ pub proof fn lemma_set_range_step(
 {
 }
 
+/// A complete range update of disjoint bits commutes with a higher-index bit update.
+pub proof fn lemma_set_range_bits_commute_outside_high(
+    data: Seq<u8>,
+    start: int,
+    count: int,
+    allocate: bool,
+    idx: int,
+    bit_allocate: bool,
+)
+    requires
+        0 <= start,
+        0 <= count,
+        start + count <= idx,
+        0 <= idx < data.len() * 8,
+    ensures
+        set_range_bits(bitmap_with_bit(data, idx, bit_allocate), start, count, allocate)
+            == bitmap_with_bit(
+                set_range_bits(data, start, count, allocate),
+                idx,
+                bit_allocate,
+            ),
+    decreases count,
+{
+    if count == 0 {
+        assert(set_range_bits(bitmap_with_bit(data, idx, bit_allocate), start, 0, allocate)
+            == bitmap_with_bit(data, idx, bit_allocate));
+        assert(set_range_bits(data, start, 0, allocate) == data);
+    } else {
+        let last = start + count - 1;
+        assert(last < idx);
+        assert(start + count <= data.len() * 8);
+        assert(bitmap_with_bit(data, idx, bit_allocate).len() == data.len());
+        lemma_set_range_bits_commute_outside_high(
+            data,
+            start,
+            count - 1,
+            allocate,
+            idx,
+            bit_allocate,
+        );
+        let mid = set_range_bits(data, start, count - 1, allocate);
+        lemma_set_range_bits_len(data, start, count - 1, allocate);
+        assert(mid.len() == data.len());
+        assert(set_range_bits(
+            bitmap_with_bit(data, idx, bit_allocate),
+            start,
+            count,
+            allocate,
+        ) == bitmap_with_bit(
+            bitmap_with_bit(mid, idx, bit_allocate),
+            last,
+            allocate,
+        ));
+        assert(set_range_bits(data, start, count, allocate)
+            == bitmap_with_bit(mid, last, allocate));
+        lemma_bitmap_with_bit_commute(mid, last, idx, allocate, bit_allocate);
+    }
+}
+
+/// Every bit written by a successful range update receives the requested state.
+pub proof fn lemma_set_range_bits_inside(
+    data: Seq<u8>,
+    start: int,
+    count: int,
+    allocate: bool,
+)
+    requires
+        0 <= start,
+        0 <= count,
+        start + count <= data.len() * 8,
+    ensures
+        forall|j: int| start <= j && j < start + count
+            ==> bit_at(set_range_bits(data, start, count, allocate), j) == allocate,
+    decreases count,
+{
+    if count == 0 {
+    } else {
+        let last = start + count - 1;
+        let mid = set_range_bits(data, start, count - 1, allocate);
+        lemma_set_range_bits_len(data, start, count - 1, allocate);
+        lemma_set_range_bits_inside(data, start, count - 1, allocate);
+        assert(mid.len() == data.len());
+        assert(set_range_bits(data, start, count, allocate)
+            == bitmap_with_bit(mid, last, allocate));
+        assert(0 <= last < mid.len() * 8);
+        assert forall|j: int| start <= j && j < start + count implies
+            bit_at(set_range_bits(data, start, count, allocate), j) == allocate by {
+            if j == last {
+                lemma_bitmap_with_bit_same_bit(mid, last, allocate);
+            } else {
+                assert(j < last);
+                assert(0 <= j < mid.len() * 8);
+                lemma_bitmap_with_bit_other_bit(mid, last, j, allocate);
+                assert(bit_at(mid, j) == allocate);
+            }
+        }
+    }
+}
+
+/// Reversing a successful range update restores the original bytes, including
+/// the zero-length case.
+pub proof fn lemma_set_range_bits_inverse(
+    data: Seq<u8>,
+    start: int,
+    count: int,
+    allocate: bool,
+)
+    requires
+        0 <= start,
+        0 <= count,
+        start + count <= data.len() * 8,
+        forall|j: int| start <= j && j < start + count
+            ==> bit_at(data, j) == !allocate,
+    ensures
+        set_range_bits(
+            set_range_bits(data, start, count, allocate),
+            start,
+            count,
+            !allocate,
+        ) == data,
+    decreases count,
+{
+    if count == 0 {
+        assert(set_range_bits(data, start, 0, allocate) == data);
+        assert(set_range_bits(data, start, 0, !allocate) == data);
+    } else {
+        let last = start + count - 1;
+        let mid = set_range_bits(data, start, count - 1, allocate);
+        lemma_set_range_bits_len(data, start, count - 1, allocate);
+        assert(mid.len() == data.len());
+        lemma_set_range_bits_inverse(data, start, count - 1, allocate);
+        assert(set_range_bits(mid, start, count - 1, !allocate) == data);
+        assert(start + (count - 1) <= last);
+        assert(0 <= last < mid.len() * 8);
+        lemma_set_range_bits_commute_outside_high(
+            mid,
+            start,
+            count - 1,
+            !allocate,
+            last,
+            allocate,
+        );
+        assert(set_range_bits(data, start, count, allocate)
+            == bitmap_with_bit(mid, last, allocate));
+        lemma_set_range_bits_len(data, start, count, allocate);
+        assert(set_range_bits(
+            set_range_bits(data, start, count, allocate),
+            start,
+            count,
+            !allocate,
+        ) == bitmap_with_bit(
+            bitmap_with_bit(
+                set_range_bits(mid, start, count - 1, !allocate),
+                last,
+                allocate,
+            ),
+            last,
+            !allocate,
+        ));
+        assert(bit_at(data, last) == !allocate);
+        lemma_bitmap_with_bit_inverse(data, last, allocate);
+        assert(set_range_bits(
+            set_range_bits(data, start, count, allocate),
+            start,
+            count,
+            !allocate,
+        ) == data);
+    }
+}
+
 /// Range updates never change the stored byte length.
 pub proof fn lemma_set_range_bits_len(
     data: Seq<u8>,
@@ -527,6 +922,81 @@ pub proof fn lemma_set_range_bits_len(
             start + count - 1,
             allocate,
         ).len() == data.len());
+    }
+}
+
+/// A successful single-bit update is reversed by toggling the same bit.
+pub proof fn lemma_bitmap_with_bit_inverse(
+    data: Seq<u8>,
+    idx: int,
+    allocate: bool,
+)
+    requires
+        0 <= idx < data.len() * 8,
+        bit_at(data, idx) == !allocate,
+    ensures
+        bitmap_with_bit(bitmap_with_bit(data, idx, allocate), idx, !allocate) == data,
+{
+    let byte_idx = idx / 8;
+    let shift = (idx % 8) as u8;
+    let bit = 1u8 << shift;
+    let old = data[byte_idx];
+    assert(bit_at(data, idx) == ((old & bit) != 0));
+    if allocate {
+        assert((old & (1u8 << shift)) == 0);
+        assert(
+            ((old & (1u8 << shift)) == 0)
+                ==> (((old | (1u8 << shift)) & !(1u8 << shift)) == old)
+        ) by (bit_vector);
+    } else {
+        assert((old & (1u8 << shift)) != 0);
+        assert(
+            ((old & (1u8 << shift)) != 0)
+                ==> (((old & !(1u8 << shift)) | (1u8 << shift)) == old)
+        ) by (bit_vector);
+    }
+    assert(bitmap_with_bit(data, idx, allocate).len() == data.len());
+    assert(bitmap_with_bit(bitmap_with_bit(data, idx, allocate), idx, !allocate).len() == data.len());
+    assert(bitmap_with_bit(bitmap_with_bit(data, idx, allocate), idx, !allocate) =~= data) by {
+        let after = bitmap_with_bit(bitmap_with_bit(data, idx, allocate), idx, !allocate);
+        assert(after[byte_idx] == data[byte_idx]);
+        assert forall|j: int| 0 <= j < data.len() implies after[j] == data[j] by {
+            if j == byte_idx {
+            } else {
+            }
+        }
+    }
+}
+
+/// A complete `None` first-conflict scan means no position conflicts.
+pub proof fn lemma_first_conflict_none_implies_no_conflict(
+    data: Seq<u8>,
+    idx: int,
+    remaining: nat,
+    allocate: bool,
+)
+    requires
+        first_conflict_from(data, idx, remaining, allocate) is None,
+    ensures
+        forall|j: int| idx <= j && j < idx + remaining as int
+            ==> !conflict_at(data, j, allocate),
+    decreases remaining,
+{
+    if remaining == 0 {
+    } else {
+        assert(!conflict_at(data, idx, allocate));
+        lemma_first_conflict_none_implies_no_conflict(
+            data,
+            idx + 1,
+            (remaining - 1) as nat,
+            allocate,
+        );
+        assert forall|j: int| idx <= j && j < idx + remaining as int implies
+            !conflict_at(data, j, allocate) by {
+            if j != idx {
+                assert(idx + 1 <= j);
+            }
+        }
     }
 }
 
@@ -960,7 +1430,8 @@ pub proof fn block_bitmap_queries_match_readable_view(
     lemma_scan_run_correct(data, limit, count);
 }
 
-/// Single-block updates leave every byte unchanged on failure and keep the length on success.
+/// Single-block updates leave every byte unchanged on failure and restore the
+/// original bytes when reversed on success.
 pub proof fn block_bitmap_single_updates_commit_or_leave_bytes(
     data: Seq<u8>,
     capacity: u32,
@@ -973,12 +1444,35 @@ pub proof fn block_bitmap_single_updates_commit_or_leave_bytes(
     ensures
         match expected_single_update(data, capacity, block_idx, allocate) {
             (Err(_), after) => after == data,
-            (Ok(()), after) => after.len() == data.len(),
+            (Ok(()), after) => {
+                &&& after.len() == data.len()
+                &&& expected_single_update(after, capacity, block_idx, !allocate)
+                    == (Ok(()), data)
+            }
         },
 {
+    let idx = block_idx as int;
+    let limit = readable_bits(data.len() as int, capacity);
+    if idx < limit {
+        if !conflict_at(data, idx, allocate) {
+            assert(0 <= idx < data.len() * 8);
+            assert(bit_at(data, idx) == !allocate);
+            let after = bitmap_with_bit(data, idx, allocate);
+            assert(after.len() == data.len());
+            lemma_bitmap_with_bit_same_bit(data, idx, allocate);
+            assert(idx < readable_bits(after.len() as int, capacity));
+            assert(!conflict_at(after, idx, !allocate));
+            lemma_bitmap_with_bit_inverse(data, idx, allocate);
+            assert(expected_single_update(data, capacity, block_idx, allocate)
+                == (Ok(()), after));
+            assert(expected_single_update(after, capacity, block_idx, !allocate)
+                == (Ok(()), data));
+        }
+    }
 }
 
-/// Batch updates leave every byte unchanged on failure and keep the length on success.
+/// Batch updates leave every byte unchanged on failure and restore the
+/// original bytes when reversed on success, including zero-length updates.
 pub proof fn block_bitmap_batch_updates_commit_or_leave_bytes(
     data: Seq<u8>,
     capacity: u32,
@@ -992,10 +1486,66 @@ pub proof fn block_bitmap_batch_updates_commit_or_leave_bytes(
     ensures
         match expected_batch_update(data, capacity, start_idx, count, allocate) {
             (Err(_), after) => after == data,
-            (Ok(()), after) => after.len() == data.len(),
+            (Ok(()), after) => {
+                &&& after.len() == data.len()
+                &&& expected_batch_update(after, capacity, start_idx, count, !allocate)
+                    == (Ok(()), data)
+            }
         },
 {
-    lemma_set_range_bits_len(data, start_idx as int, count as int, allocate);
+    let start = start_idx as int;
+    let count_int = count as int;
+    let readable = readable_bits(data.len() as int, capacity);
+    let end = start + count_int;
+    lemma_set_range_bits_len(data, start, count_int, allocate);
+    if count_int > 0 && end <= readable {
+        if first_conflict(data, start, end, allocate) is None {
+            assert(start + count_int <= data.len() * 8);
+            lemma_first_conflict_none_implies_no_conflict(
+                data,
+                start,
+                (end - start) as nat,
+                allocate,
+            );
+            assert forall|j: int| start <= j && j < end implies
+                bit_at(data, j) == !allocate by {
+                assert(!conflict_at(data, j, allocate));
+                if allocate {
+                    assert(bit_at(data, j) == false);
+                } else {
+                    assert(bit_at(data, j) == true);
+                }
+            }
+            lemma_set_range_bits_inverse(data, start, count_int, allocate);
+            lemma_set_range_bits_inside(data, start, count_int, allocate);
+            let after = set_range_bits(data, start, count_int, allocate);
+            assert(after.len() == data.len());
+            assert(readable_bits(after.len() as int, capacity) == readable);
+            let inverse_allocate = !allocate;
+            assert forall|j: int| start <= j && j < end implies
+                #[trigger] conflict_at(after, j, inverse_allocate) == false by {
+                assert(bit_at(after, j) == allocate);
+                if allocate {
+                    assert(bit_at(after, j) == true);
+                } else {
+                    assert(bit_at(after, j) == false);
+                }
+            }
+            lemma_first_conflict_none(after, start, count as nat, !allocate);
+            assert(first_conflict(after, start, end, !allocate) is None);
+            assert(expected_batch_update(after, capacity, start_idx, count, !allocate)
+                == (Ok(()), set_range_bits(after, start, count_int, !allocate)));
+            assert(set_range_bits(after, start, count_int, !allocate) == data);
+            assert(expected_batch_update(after, capacity, start_idx, count, !allocate)
+                == (Ok(()), data));
+        }
+    }
+    if count_int == 0 {
+        assert(expected_batch_update(data, capacity, start_idx, 0, allocate)
+            == (Ok(()), data));
+        assert(expected_batch_update(data, capacity, start_idx, 0, !allocate)
+            == (Ok(()), data));
+    }
 }
 
 /// A witness that a no-solution query exists in the declared input domain.
