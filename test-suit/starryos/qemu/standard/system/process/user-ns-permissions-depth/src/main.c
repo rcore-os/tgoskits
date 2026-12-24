@@ -250,6 +250,10 @@ static void in_child(const char *name, void (*body)(void))
     fflush(stdout);
     int failed_before = __fail;
     pid_t child = fork();
+    if (child < 0) {
+        CHECK(0, "fork child process");
+        return;
+    }
     if (child == 0) {
         body();
         fflush(stdout);
