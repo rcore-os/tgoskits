@@ -6,10 +6,7 @@ use alloc::{
     sync::Arc,
     vec::Vec,
 };
-use core::{
-    any::Any,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use core::any::Any;
 
 use ax_sync::Mutex;
 use axfs_ng_vfs::{
@@ -21,7 +18,7 @@ use axfs_ng_vfs::{
 
 use super::{
     OPAQUE_MARKER_NAME, OverlayFs, WHITEOUT_DEVICE,
-    backing::{NativeInode, OverlayBacking, OverlayFile, OverlayIdentity},
+    backing::{OverlayBacking, OverlayFile, OverlayIdentity},
 };
 
 pub(super) struct OverlayDir {
@@ -29,7 +26,6 @@ pub(super) struct OverlayDir {
     pub(super) this: WeakDirEntry,
     pub(super) backing: Mutex<OverlayBacking>,
     pub(super) identity: Arc<OverlayIdentity>,
-    removed: AtomicBool,
 }
 
 pub(super) fn lookup_native(
@@ -64,11 +60,9 @@ impl OverlayDir {
         reference: Reference,
     ) -> DirEntry {
         let identity = if let Some(upper) = &upper {
-            fs.identities
-                .get_or_create(&fs, NativeInode::of(upper, true))
+            fs.identities.get_or_create_for_dir(&fs, upper, true)
         } else if let Some(lower) = lowers.first() {
-            fs.identities
-                .get_or_create(&fs, NativeInode::of(lower, false))
+            fs.identities.get_or_create_for_dir(&fs, lower, false)
         } else {
             fs.identities.create_unindexed(&fs)
         };
@@ -79,7 +73,6 @@ impl OverlayDir {
                     fs,
                     this,
                     backing: Mutex::new(OverlayBacking::Directory { upper, lowers }),
-                    removed: AtomicBool::new(false),
                 }))
             },
             reference,
@@ -406,14 +399,13 @@ impl DirNodeOps for OverlayDir {
 
 impl OverlayDir {
     pub(super) fn mark_removed(&self) {
-        self.removed.store(true, Ordering::Release);
-        self.identity.detach(&self.fs);
+        self.identity.mark_retired_and_detach(&self.fs);
     }
 }
 
 impl Drop for OverlayDir {
     fn drop(&mut self) {
-        if *self.removed.get_mut() {
+        if self.identity.claim_retirement_notification() {
             self.fs.notify_inode_retired(self.identity.inode());
         }
     }

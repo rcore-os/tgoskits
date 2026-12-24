@@ -210,9 +210,8 @@ impl OverlayDir {
         if name == OPAQUE_MARKER_NAME {
             return Err(VfsError::OperationNotSupported);
         }
-        let source = source
-            .downcast::<OverlayFile>()?
-            .ensure_upper_in(txn, false)?;
+        let overlay_source = source.downcast::<OverlayFile>()?;
+        let source = overlay_source.ensure_upper_in(txn, false)?;
         let upper = self.ensure_upper_in(txn)?;
         let result = match lookup_native(txn.access(), &upper, name)? {
             Some(marker) if is_whiteout(&marker)? => {
@@ -226,6 +225,9 @@ impl OverlayDir {
         };
         if matches!(result.effect, InstallEffect::Unchanged) {
             return Ok(self.rescan_install(txn.access(), name, result.status));
+        }
+        if matches!(result.effect, InstallEffect::Installed(_)) {
+            overlay_source.owner.record_upper_link_created(&source);
         }
         Ok(self.publish_install(txn.access(), &upper, name, result))
     }
@@ -490,9 +492,8 @@ fn retire_removed_overlay_entry(entry: &DirEntry) {
             dir.mark_removed();
         }
     } else if let Ok(file) = entry.downcast::<OverlayFile>() {
-        let was_upper_binding = file.binding.lock().upper().is_some();
-        file.owner
-            .record_binding_removed(&file.fs, was_upper_binding);
+        let binding = file.binding.lock().clone();
+        file.owner.record_binding_removed(&file.fs, &binding);
     }
 }
 

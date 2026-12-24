@@ -379,7 +379,7 @@ impl SeekableDiskState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use alloc::{sync::Arc, vec::Vec};
     use std::sync::Mutex;
 
@@ -753,5 +753,38 @@ mod tests {
             "identity token alone must not block FAT unmount / device release"
         );
         drop(kept_token);
+    }
+
+    pub(crate) fn test_memory_fat_filesystem(
+        domain: &Arc<axfs_ng_vfs::VfsDomain>,
+    ) -> (axfs_ng_vfs::Filesystem, Arc<Mutex<Vec<u8>>>) {
+        let storage = Arc::new(Mutex::new(vec![0; 2 * 1024 * 1024]));
+        let region = BlockRegion::from_num_blocks(4096);
+        let mut disk = SeekableDisk::new(
+            Box::new(MemoryBlockDevice {
+                storage: storage.clone(),
+                fail_flush: false,
+                fail_write_once: false,
+                read_only: false,
+            }),
+            region,
+        );
+        fatfs::format_volume(&mut disk, fatfs::FormatVolumeOptions::new()).unwrap();
+        drop(disk);
+
+        let filesystem = super::super::FatFilesystem::mount(
+            domain,
+            Box::new(MemoryBlockDevice {
+                storage: storage.clone(),
+                fail_flush: false,
+                fail_write_once: false,
+                read_only: false,
+            }),
+            region,
+            ax_fs_ng::block_filesystem::page_cache_host(),
+            None,
+        )
+        .unwrap();
+        (filesystem, storage)
     }
 }

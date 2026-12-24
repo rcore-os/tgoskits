@@ -993,6 +993,52 @@ static void test_read_insufficient_buffer_and_copy_fault(const char *dir)
     require(rmdir(cf_dir) == 0, "rmdir copyfault_dir");
 }
 
+static void test_retire_without_delete_self_still_emits_ignored(const char *dir)
+{
+    char closed_path[256];
+    char open_path[256];
+    snprintf(closed_path, sizeof(closed_path), "%s/modify_only_closed.txt", dir);
+    snprintf(open_path, sizeof(open_path), "%s/modify_only_open.txt", dir);
+
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    require(fd >= 0, "inotify_init1 for IN_MODIFY-only retirement test");
+
+    /* 1. Closed single-link file watched with IN_MODIFY only (no IN_DELETE_SELF)
+     *    must still retire and deliver IN_IGNORED on unlink. */
+    int cfd = open(closed_path, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0644);
+    require(cfd >= 0, "create modify_only_closed.txt");
+    require(close(cfd) == 0, "close modify_only_closed.txt");
+    long wd_closed = raw_inotify_add_watch(fd, closed_path, IN_MODIFY);
+    require(wd_closed >= 0, "watch modify_only_closed.txt with IN_MODIFY only");
+
+    require(unlink(closed_path) == 0, "unlink modify_only_closed.txt");
+    read_expected_event(fd, (int)wd_closed, IN_IGNORED, NULL,
+                        "IN_MODIFY-only watch emits IN_IGNORED on final unlink");
+    assert_no_events(fd, "no IN_DELETE_SELF when not subscribed");
+    errno = 0;
+    require(inotify_rm_watch(fd, (int)wd_closed) == -1 && errno == EINVAL,
+            "retired IN_MODIFY-only wd is removed from watch table");
+
+    /* 2. Open single-link file watched with IN_MODIFY only defers IN_IGNORED until
+     *    final close and continues delivering IN_MODIFY while open. */
+    int ofd = open(open_path, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0644);
+    require(ofd >= 0, "create modify_only_open.txt");
+    long wd_open = raw_inotify_add_watch(fd, open_path, IN_MODIFY);
+    require(wd_open >= 0, "watch modify_only_open.txt with IN_MODIFY only");
+
+    require(unlink(open_path) == 0, "unlink open modify_only_open.txt");
+    assert_no_events(fd, "open IN_MODIFY-only watch does not emit IN_IGNORED on unlink");
+    require(write(ofd, "hi", 2) == 2, "write to unlinked open modify_only_open.txt");
+    read_expected_event(fd, (int)wd_open, IN_MODIFY, NULL,
+                        "unlinked open file still delivers IN_MODIFY before close");
+    require(close(ofd) == 0, "close unlinked modify_only_open.txt");
+    read_expected_event(fd, (int)wd_open, IN_IGNORED, NULL,
+                        "final close of IN_MODIFY-only watch emits IN_IGNORED");
+    assert_no_events(fd, "no extra events after IN_IGNORED on close");
+
+    require(close(fd) == 0, "close IN_MODIFY-only retirement inotify fd");
+}
+
 int main(void)
 {
     const char *dir = "/tmp/starry_bugfix_inotify_add_watch";
@@ -1010,6 +1056,7 @@ int main(void)
     test_rename_write_and_name_reuse_excl_unlink(dir);
     test_single_fd_unlink_event_order(dir);
     test_read_insufficient_buffer_and_copy_fault(dir);
+    test_retire_without_delete_self_still_emits_ignored(dir);
 
     require(rmdir(dir) == 0, "rmdir /tmp/starry_bugfix_inotify_add_watch");
     printf("PASS: bugfix-inotify-add-watch\n");

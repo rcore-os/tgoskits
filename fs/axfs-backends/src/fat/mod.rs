@@ -17,6 +17,8 @@ use ax_fs_ng::{
 use axfs_ng_vfs::{CacheHost, Filesystem, VfsDomain, VfsResult};
 use fatfs::SeekFrom;
 
+#[cfg(all(test, feature = "host-test"))]
+pub(crate) use self::disk::tests::test_memory_fat_filesystem;
 pub use self::fs::FatFilesystem;
 use self::{disk::SeekableDisk, fs::FatFilesystemInner};
 
