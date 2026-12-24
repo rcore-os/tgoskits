@@ -33,10 +33,12 @@ use alloc::{
 use core::{
     cell::UnsafeCell,
     ffi::c_int,
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
 
+use ax_atomic::{AtomicU64, AtomicUsize, Ordering};
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt as _;
 use ax_fs_ng::vfs::{FileBackend, FileFlags, FsContext, OpenOptions};
 use ax_io::prelude::*;
 use ax_std::os::arceos::task::thread::ThreadState;
