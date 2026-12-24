@@ -10,4 +10,7 @@ pub use ax_runtime::task::sync::{dump_lockdep_trace, set_lockdep_trace_enabled};
 
 mod mutex;
 
+#[cfg(feature = "alloc")]
+pub use ax_runtime::task::sync::{MessageQueue, TryReserveError};
+
 pub use self::mutex::{Mutex, MutexGuard}; // never used in IRQ context

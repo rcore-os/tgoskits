@@ -48,6 +48,20 @@ cargo xtask arceos test qemu --test-group rust --arch riscv64 --test-case task-m
 
 `task-priority` 在同一CPU竞争并核对Fair权重的完成顺序；`task-rt-policy` 包含两个已就绪RR线程不主动yield的轮转检查；`task-yield` 强制两线程的真实FP状态重叠后比较硬件寄存器。`mem-stage1-transition` 同时检查远端写保护、TLB失效、重映射和未映射页故障恢复。网络组 `net-http` 在同一次启动验证真实HTTP与UDP往返。UDP临时端口及固定5555端口均发送两个不同数据报，核对回显来源、长度和二进制内容；POSIX poll等待读写事件、非阻塞收发，3秒期限到达即失败，不用send_to返回长度冒充送达。四架构原QEMU配置显式启用通用host_udp_echo夹具，与HTTP使用相同端口号的不同传输协议；退出或失败时停止回显线程并释放端口。该用例不声称DNS覆盖。
 
+`task-message-queue` 验证 Rust 原生 `ax_std::sync::MessageQueue`。容量 1 时先观察发送者
+因满队列进入真实 `Blocked`，接收后才允许其完成；空队列接收者也必须先阻塞，再由发送
+唤醒。用例同时验证消息 FIFO、满时所有权返还、缓冲消息析构和 MPMC 无丢失无重复。
+它加入既有 `general` 批次，不增加默认启动；定向运行使用下面的入口。
+
+```bash
+cargo xtask arceos test qemu --test-group rust --arch aarch64 --test-case task-message-queue
+```
+
+通过时必须看到 `MESSAGE_QUEUE_FULL_WAKE_OK`、`MESSAGE_QUEUE_EMPTY_WAKE_OK`、
+`MESSAGE_QUEUE_FIFO_OK`、`MESSAGE_QUEUE_MPMC_OK`、`MESSAGE_QUEUE_OWNERSHIP_OK`，
+以及对应 `ARCEOS_TEST_END` 的 `status=pass` 和外层退出码 0。这个测试不证明硬实时延迟、
+FromISR 或超时/关闭语义；接口限制见[设计说明](../../../docs/design/arceos-message-queue.md)。
+
 ### 2.2 回归证据
 
 `runner.rs` 为每项测试输出 `ARCEOS_TEST_BEGIN` 和 `ARCEOS_TEST_END`，全部成功后输出 `ArceOS test suite run OK!`。测试失败或 panic 必须传播为最外层 `xtask` 的非零退出码，预期异常和 lockdep 检测则使用发现器配置的专用判定规则。panic仅接受本用例预期正文、panic回溯及符号/行号；终止式诊断可能在普通BEGIN送出前结束，按专用诊断和外层PASS验收。

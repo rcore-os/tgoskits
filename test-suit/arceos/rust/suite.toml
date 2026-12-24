@@ -124,6 +124,12 @@ entry = "crate::task::kernel_timer::run"
 category = "task"
 
 [[batches.general.tests]]
+id = "task-message-queue"
+name = "bounded message queue ownership and blocking wakeup"
+entry = "crate::task::message_queue::run"
+category = "task"
+
+[[batches.general.tests]]
 id = "task-mutex"
 name = "mutex contention and wakeup"
 entry = "crate::task::mutex::run"
