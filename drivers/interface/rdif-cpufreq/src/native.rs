@@ -891,6 +891,16 @@ struct VoltageDomainOwner {
     domain_id: u32,
     owner_vm: usize,
     token: u64,
+    state: VoltageDomainOwnerState,
+    recovery: Arc<dyn VoltageDomainProxy>,
+    default_uv: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum VoltageDomainOwnerState {
+    Reserved,
+    Touched,
+    RecoveryRequired,
 }
 
 struct HostNativeState {
@@ -923,14 +933,14 @@ static NEXT_VOLTAGE_DOMAIN_TOKEN: AtomicU64 = AtomicU64::new(1);
 /// Exclusive consumer ownership claim for one host-mediated physical voltage
 /// domain.
 ///
-/// The claim is issued against the published host resource manifest and is
-/// released when the owning mediated device completes its confirmed stop. A
-/// dropped claim only acts as cleanup for a device that was never published or
-/// whose owner was dropped without teardown; it never substitutes for the
-/// device lifecycle's hardware confirmation.
+/// The claim is issued against the published host resource manifest and moves
+/// from `Reserved` to `Touched` before hardware access. Only a confirmed
+/// restore to the default voltage may release a touched claim; abnormal drops
+/// retain an isolated owner record so another consumer cannot acquire a rail
+/// whose state is unknown or non-default.
 pub struct VoltageDomainClaim {
     domain_id: u32,
-    token: u64,
+    token: Option<u64>,
 }
 
 impl VoltageDomainClaim {
@@ -938,64 +948,272 @@ impl VoltageDomainClaim {
     pub const fn domain_id(&self) -> u32 {
         self.domain_id
     }
+
+    /// Marks this claim as having touched the physical domain.
+    ///
+    /// This must be called before any `restore_default` or `set_voltage`
+    /// operation. Dropping a touched claim without a confirmed release keeps
+    /// the domain isolated for host recovery.
+    pub fn mark_touched(&self) -> Result<(), NativePowerError> {
+        let token = self.active_token()?;
+        let mut state = HOST_STATE.lock();
+        let Some(owner) = state
+            .voltage_domain_owners
+            .iter_mut()
+            .find(|owner| owner.domain_id == self.domain_id && owner.token == token)
+        else {
+            return Err(NativePowerError::ResourceConflict(format!(
+                "voltage domain {} claim is no longer active",
+                self.domain_id
+            )));
+        };
+        match owner.state {
+            VoltageDomainOwnerState::Reserved => {
+                owner.state = VoltageDomainOwnerState::Touched;
+                Ok(())
+            }
+            VoltageDomainOwnerState::Touched => Ok(()),
+            VoltageDomainOwnerState::RecoveryRequired => {
+                Err(NativePowerError::ResourceConflict(format!(
+                    "voltage domain {} is isolated pending confirmed recovery",
+                    self.domain_id
+                )))
+            }
+        }
+    }
+
+    /// Releases the claim after the caller has confirmed the default voltage.
+    ///
+    /// This is only valid for a touched, active claim. Any other state is kept
+    /// intact and reported as a conflict instead of being silently discarded.
+    pub fn release_confirmed(&mut self) -> Result<(), NativePowerError> {
+        let token = self.active_token()?;
+        release_voltage_domain_owner_confirmed(self.domain_id, token)?;
+        self.token = None;
+        Ok(())
+    }
+
+    /// Removes this claim's ability to release its owner record while keeping
+    /// the domain isolated for trusted host recovery.
+    pub fn isolate(&mut self) -> Result<(), NativePowerError> {
+        let token = self.active_token()?;
+        isolate_voltage_domain_owner(self.domain_id, token)?;
+        self.token = None;
+        Ok(())
+    }
+
+    fn active_token(&self) -> Result<u64, NativePowerError> {
+        self.token.ok_or_else(|| {
+            NativePowerError::ResourceConflict(format!(
+                "voltage domain {} claim is no longer active",
+                self.domain_id
+            ))
+        })
+    }
 }
 
 impl Drop for VoltageDomainClaim {
     fn drop(&mut self) {
-        release_voltage_domain_owner(self.domain_id, self.token);
+        if let Some(token) = self.token.take() {
+            abandon_voltage_domain_owner(self.domain_id, token);
+        }
     }
 }
 
 /// Claims exclusive host-resource ownership of one mediated physical voltage
 /// domain for `owner_vm`.
 ///
-/// Returns `ResourceConflict` when the manifest does not describe the domain
-/// or another live consumer already owns it. The returned claim must be held
-/// until the owning device has completed a confirmed stop.
+/// Returns `ResourceConflict` when the manifest does not describe the domain,
+/// does not define a default voltage level, or another consumer owns/isolates
+/// it. The returned claim stores the recovery capability in the host owner
+/// record until the owning device completes a confirmed stop.
 pub fn claim_voltage_domain(
     owner_vm: usize,
     domain_id: u32,
+    recovery: Arc<dyn VoltageDomainProxy>,
 ) -> Result<VoltageDomainClaim, NativePowerError> {
     let mut state = HOST_STATE.lock();
-    let Some(resources) = state.resources.as_ref() else {
-        return Err(NativePowerError::MissingManifest);
+    let default_uv = {
+        let Some(resources) = state.resources.as_ref() else {
+            return Err(NativePowerError::MissingManifest);
+        };
+        let Some(domain) = resources
+            .voltage_domains
+            .iter()
+            .find(|domain| domain.domain_id == domain_id)
+        else {
+            return Err(NativePowerError::ResourceConflict(format!(
+                "voltage domain {domain_id} is not described by the published native power \
+                 manifest"
+            )));
+        };
+        domain.levels_uv.get(1).copied().ok_or_else(|| {
+            NativePowerError::ResourceConflict(format!(
+                "voltage domain {domain_id} does not define a default voltage level"
+            ))
+        })?
     };
-    if !resources
-        .voltage_domains
-        .iter()
-        .any(|domain| domain.domain_id == domain_id)
-    {
-        return Err(NativePowerError::ResourceConflict(format!(
-            "voltage domain {domain_id} is not described by the published native power manifest"
-        )));
-    }
     if let Some(owner) = state
         .voltage_domain_owners
         .iter()
         .find(|owner| owner.domain_id == domain_id)
     {
-        return Err(NativePowerError::ResourceConflict(format!(
-            "voltage domain {domain_id} is already owned by VM {}",
-            owner.owner_vm
-        )));
+        let reason = match owner.state {
+            VoltageDomainOwnerState::Reserved | VoltageDomainOwnerState::Touched => format!(
+                "voltage domain {domain_id} is already owned by VM {}",
+                owner.owner_vm
+            ),
+            VoltageDomainOwnerState::RecoveryRequired => format!(
+                "voltage domain {domain_id} is isolated pending confirmed default-voltage \
+                 recovery (last owner VM {})",
+                owner.owner_vm
+            ),
+        };
+        return Err(NativePowerError::ResourceConflict(reason));
     }
     let token = NEXT_VOLTAGE_DOMAIN_TOKEN.fetch_add(1, Ordering::Relaxed);
     state.voltage_domain_owners.push(VoltageDomainOwner {
         domain_id,
         owner_vm,
         token,
+        state: VoltageDomainOwnerState::Reserved,
+        recovery,
+        default_uv,
     });
-    Ok(VoltageDomainClaim { domain_id, token })
+    Ok(VoltageDomainClaim {
+        domain_id,
+        token: Some(token),
+    })
 }
 
-fn release_voltage_domain_owner(domain_id: u32, token: u64) {
+fn release_voltage_domain_owner_confirmed(
+    domain_id: u32,
+    token: u64,
+) -> Result<(), NativePowerError> {
     let mut state = HOST_STATE.lock();
-    if let Some(index) = state
+    let Some(index) = state
         .voltage_domain_owners
         .iter()
         .position(|owner| owner.domain_id == domain_id && owner.token == token)
-    {
+    else {
+        return Err(NativePowerError::ResourceConflict(format!(
+            "voltage domain {domain_id} claim is no longer active"
+        )));
+    };
+    match state.voltage_domain_owners[index].state {
+        VoltageDomainOwnerState::Touched => {
+            state.voltage_domain_owners.remove(index);
+            Ok(())
+        }
+        VoltageDomainOwnerState::Reserved => Err(NativePowerError::ResourceConflict(format!(
+            "voltage domain {domain_id} claim was not marked touched before release"
+        ))),
+        VoltageDomainOwnerState::RecoveryRequired => {
+            Err(NativePowerError::ResourceConflict(format!(
+                "voltage domain {domain_id} is isolated pending confirmed recovery and cannot be \
+                 released by a VM claim"
+            )))
+        }
+    }
+}
+
+fn isolate_voltage_domain_owner(domain_id: u32, token: u64) -> Result<(), NativePowerError> {
+    let mut state = HOST_STATE.lock();
+    let Some(owner) = state
+        .voltage_domain_owners
+        .iter_mut()
+        .find(|owner| owner.domain_id == domain_id && owner.token == token)
+    else {
+        return Err(NativePowerError::ResourceConflict(format!(
+            "voltage domain {domain_id} claim is no longer active"
+        )));
+    };
+    owner.state = VoltageDomainOwnerState::RecoveryRequired;
+    Ok(())
+}
+
+fn abandon_voltage_domain_owner(domain_id: u32, token: u64) {
+    let mut state = HOST_STATE.lock();
+    let Some(index) = state
+        .voltage_domain_owners
+        .iter()
+        .position(|owner| owner.domain_id == domain_id && owner.token == token)
+    else {
+        return;
+    };
+    if state.voltage_domain_owners[index].state == VoltageDomainOwnerState::Reserved {
         state.voltage_domain_owners.remove(index);
+    } else {
+        state.voltage_domain_owners[index].state = VoltageDomainOwnerState::RecoveryRequired;
+    }
+}
+
+/// Retries recovery of an isolated host voltage domain through its stored
+/// [`VoltageDomainProxy`].
+///
+/// Only a domain isolated by a failed prepare or abnormal drop is eligible.
+/// The proxy calls intentionally run outside the host spin lock; the owner
+/// record is removed only after a fresh read-back confirms the manifest default
+/// voltage. Any failure keeps the domain isolated for a later retry.
+pub fn recover_voltage_domain(domain_id: u32) -> Result<(), NativePowerError> {
+    let (token, recovery, default_uv, owner_vm) = {
+        let state = HOST_STATE.lock();
+        let Some(owner) = state
+            .voltage_domain_owners
+            .iter()
+            .find(|owner| owner.domain_id == domain_id)
+        else {
+            return Err(NativePowerError::ResourceConflict(format!(
+                "voltage domain {domain_id} has no claimed owner to recover"
+            )));
+        };
+        if owner.state != VoltageDomainOwnerState::RecoveryRequired {
+            return Err(NativePowerError::ResourceConflict(format!(
+                "voltage domain {domain_id} is not isolated for host recovery (state={:?}, owner \
+                 VM {})",
+                owner.state, owner.owner_vm
+            )));
+        }
+        (
+            owner.token,
+            owner.recovery.clone(),
+            owner.default_uv,
+            owner.owner_vm,
+        )
+    };
+    let restore_result = recovery.restore_default(domain_id);
+    let confirm_result = recovery.voltage(domain_id);
+    match confirm_result {
+        Ok(confirmed) if confirmed == default_uv => {
+            let mut state = HOST_STATE.lock();
+            let Some(index) = state
+                .voltage_domain_owners
+                .iter()
+                .position(|owner| owner.domain_id == domain_id && owner.token == token)
+            else {
+                return Err(NativePowerError::ResourceConflict(format!(
+                    "voltage domain {domain_id} recovery ownership changed before release"
+                )));
+            };
+            if state.voltage_domain_owners[index].state != VoltageDomainOwnerState::RecoveryRequired
+            {
+                return Err(NativePowerError::ResourceConflict(format!(
+                    "voltage domain {domain_id} recovery state changed before release"
+                )));
+            }
+            state.voltage_domain_owners.remove(index);
+            Ok(())
+        }
+        Ok(confirmed) => Err(NativePowerError::ResourceConflict(format!(
+            "voltage domain {domain_id} recovery for VM {owner_vm} confirmed {confirmed} uV \
+             instead of default {default_uv} uV (restore result: {restore_result:?}); domain \
+             remains isolated"
+        ))),
+        Err(error) => Err(NativePowerError::ResourceConflict(format!(
+            "voltage domain {domain_id} recovery for VM {owner_vm} could not confirm default \
+             {default_uv} uV (restore result: {restore_result:?}, read-back error: {error}); \
+             domain remains isolated"
+        ))),
     }
 }
 
@@ -1321,14 +1539,52 @@ mod tests {
         assert!(!is_delegated());
     }
 
-    #[test]
-    fn voltage_domain_claim_is_exclusive_until_released() {
-        let _guard = HOST_TEST_LOCK.lock();
-        reset_host_state_for_test();
-        assert_eq!(
-            claim_voltage_domain(1, 0).err(),
-            Some(NativePowerError::MissingManifest)
-        );
+    struct TestVoltageProxy {
+        actual_uv: core::sync::atomic::AtomicU32,
+        restore_calls: core::sync::atomic::AtomicUsize,
+        voltage_fails: core::sync::atomic::AtomicBool,
+    }
+
+    impl TestVoltageProxy {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                actual_uv: core::sync::atomic::AtomicU32::new(3_300_000),
+                restore_calls: core::sync::atomic::AtomicUsize::new(0),
+                voltage_fails: core::sync::atomic::AtomicBool::new(false),
+            })
+        }
+    }
+
+    impl VoltageDomainProxy for TestVoltageProxy {
+        fn voltage(&self, domain_id: u32) -> Result<u32, ScmiProxyError> {
+            if domain_id != 0 {
+                return Err(ScmiProxyError::Denied("unknown domain".into()));
+            }
+            if self.voltage_fails.load(Ordering::SeqCst) {
+                return Err(ScmiProxyError::Firmware("injected read failure".into()));
+            }
+            Ok(self.actual_uv.load(Ordering::SeqCst))
+        }
+
+        fn set_voltage(&self, domain_id: u32, microvolt: u32) -> Result<u32, ScmiProxyError> {
+            if domain_id != 0 {
+                return Err(ScmiProxyError::Denied("unknown domain".into()));
+            }
+            self.actual_uv.store(microvolt, Ordering::SeqCst);
+            Ok(microvolt)
+        }
+
+        fn restore_default(&self, domain_id: u32) -> Result<(), ScmiProxyError> {
+            if domain_id != 0 {
+                return Err(ScmiProxyError::Denied("unknown domain".into()));
+            }
+            self.restore_calls.fetch_add(1, Ordering::SeqCst);
+            self.actual_uv.store(3_300_000, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn voltage_domain_manifest() -> NativePowerResources {
         let mut resources = manifest();
         resources.voltage_domains.push(NativeVoltageDomainResource {
             domain_id: 0,
@@ -1337,20 +1593,87 @@ mod tests {
             provider_path: "/pmic".into(),
             levels_uv: vec![1_800_000, 3_300_000],
         });
-        publish_native_power_resources(resources).unwrap();
+        resources
+    }
+
+    #[test]
+    fn voltage_domain_claim_is_exclusive_until_released() {
+        let _guard = HOST_TEST_LOCK.lock();
+        reset_host_state_for_test();
+        let proxy = TestVoltageProxy::new();
+        assert_eq!(
+            claim_voltage_domain(1, 0, proxy.clone()).err(),
+            Some(NativePowerError::MissingManifest)
+        );
+        publish_native_power_resources(voltage_domain_manifest()).unwrap();
         assert!(matches!(
-            claim_voltage_domain(1, 7),
+            claim_voltage_domain(1, 7, proxy.clone()),
             Err(NativePowerError::ResourceConflict(_))
         ));
-        let claim = claim_voltage_domain(1, 0).unwrap();
+        let claim = claim_voltage_domain(1, 0, proxy.clone()).unwrap();
         assert_eq!(claim.domain_id(), 0);
         assert!(matches!(
-            claim_voltage_domain(2, 0),
+            claim_voltage_domain(2, 0, proxy.clone()),
             Err(NativePowerError::ResourceConflict(_))
         ));
         drop(claim);
-        let replacement = claim_voltage_domain(2, 0).unwrap();
+        let replacement = claim_voltage_domain(2, 0, proxy.clone()).unwrap();
         assert_eq!(replacement.domain_id(), 0);
+        drop(replacement);
+        reset_host_state_for_test();
+    }
+
+    #[test]
+    fn touched_claim_drop_isolates_domain_until_confirmed_recovery() {
+        let _guard = HOST_TEST_LOCK.lock();
+        reset_host_state_for_test();
+        let proxy = TestVoltageProxy::new();
+        publish_native_power_resources(voltage_domain_manifest()).unwrap();
+
+        let claim = claim_voltage_domain(1, 0, proxy.clone()).unwrap();
+        claim.mark_touched().unwrap();
+        // Active ownership is not eligible for host recovery.
+        assert!(recover_voltage_domain(0).is_err());
+        drop(claim);
+
+        // An abnormal drop of a touched claim keeps the domain isolated.
+        assert!(matches!(
+            claim_voltage_domain(2, 0, proxy.clone()),
+            Err(NativePowerError::ResourceConflict(_))
+        ));
+        proxy.voltage_fails.store(true, Ordering::SeqCst);
+        assert!(recover_voltage_domain(0).is_err());
+        assert!(matches!(
+            claim_voltage_domain(2, 0, proxy.clone()),
+            Err(NativePowerError::ResourceConflict(_))
+        ));
+
+        proxy.voltage_fails.store(false, Ordering::SeqCst);
+        recover_voltage_domain(0).unwrap();
+        assert_eq!(proxy.restore_calls.load(Ordering::SeqCst), 2);
+        let replacement = claim_voltage_domain(2, 0, proxy.clone()).unwrap();
+        drop(replacement);
+        reset_host_state_for_test();
+    }
+
+    #[test]
+    fn confirmed_release_requires_touched_claim_and_allows_next_owner() {
+        let _guard = HOST_TEST_LOCK.lock();
+        reset_host_state_for_test();
+        let proxy = TestVoltageProxy::new();
+        publish_native_power_resources(voltage_domain_manifest()).unwrap();
+
+        let mut untouched = claim_voltage_domain(1, 0, proxy.clone()).unwrap();
+        assert!(untouched.release_confirmed().is_err());
+        drop(untouched);
+        assert!(claim_voltage_domain(1, 0, proxy.clone()).is_ok());
+
+        reset_host_state_for_test();
+        publish_native_power_resources(voltage_domain_manifest()).unwrap();
+        let mut claim = claim_voltage_domain(1, 0, proxy.clone()).unwrap();
+        claim.mark_touched().unwrap();
+        claim.release_confirmed().unwrap();
+        let replacement = claim_voltage_domain(2, 0, proxy.clone()).unwrap();
         drop(replacement);
         reset_host_state_for_test();
     }

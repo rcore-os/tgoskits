@@ -94,6 +94,8 @@ pub(crate) struct ScmiGuestState {
     proxy: Arc<dyn rdif_cpufreq::native::ScmiProxy>,
     allowed_clock_ids: Vec<u32>,
     buffer: Mutex<Vec<u8>>,
+    #[cfg(test)]
+    after_transaction_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl ScmiGuestState {
@@ -115,6 +117,33 @@ impl ScmiGuestState {
             proxy,
             allowed_clock_ids,
             buffer: Mutex::new(buffer),
+            #[cfg(test)]
+            after_transaction_hook: Mutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_after_transaction_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self
+            .after_transaction_hook
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_buffer_locked(&self) -> bool {
+        self.buffer.try_lock().is_err()
+    }
+
+    #[cfg(test)]
+    fn run_after_transaction_hook(&self) {
+        let hook = self
+            .after_transaction_hook
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook();
         }
     }
 
@@ -305,6 +334,8 @@ impl FirmwareCallPort for ScmiGuestState {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let outcome = self.transact_locked(&mut buffer);
+        #[cfg(test)]
+        self.run_after_transaction_hook();
         Self::complete_locked(&mut buffer, outcome)
     }
 }
@@ -736,5 +767,64 @@ mod tests {
         assert_eq!(state.read(0x4, 4).unwrap(), 1);
         assert_eq!(state.read(0x14, 4).unwrap(), 8);
         assert_eq!(state.read(0x1c, 4).unwrap(), 0);
+    }
+
+    #[test]
+    fn scmi_failed_completion_blocks_next_request_window_rewrite() {
+        let _guard = test_serial_guard();
+        rdif_cpufreq::native::reset_host_state_for_test();
+        let proxy = FakeProxy::status_only();
+        proxy.fail_next.store(true, Ordering::SeqCst);
+        let state = Arc::new(ScmiGuestState::new(
+            1,
+            channel(),
+            proxy.clone(),
+            std::vec![0x17],
+        ));
+        let owner = run(1, 1, 1);
+        state.write(0x4, 4, 0).unwrap();
+        write_request(&state, 0x14, 7, &[0x17, 1]);
+
+        let hook_entered = Arc::new(std::sync::Barrier::new(2));
+        let hook_release = Arc::new(std::sync::Barrier::new(2));
+        let entered_thread = hook_entered.clone();
+        let release_thread = hook_release.clone();
+        state.set_after_transaction_hook(Some(Arc::new(move || {
+            entered_thread.wait();
+            release_thread.wait();
+        })));
+
+        let failing_state = state.clone();
+        let failing =
+            std::thread::spawn(move || failing_state.call(owner, 0, FUNCTION_ID, [FUNCTION_ID; 8]));
+        hook_entered.wait();
+        assert!(
+            state.is_buffer_locked(),
+            "failed completion must still hold the buffer lock"
+        );
+        state.set_after_transaction_hook(None);
+
+        let next_state = state.clone();
+        let next_request = std::thread::spawn(move || {
+            next_state.write(0x4, 4, 0).unwrap();
+            write_request(&next_state, 0x10, 0, &[]);
+            next_state.call(owner, 0, FUNCTION_ID, [FUNCTION_ID; 8])
+        });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        hook_release.wait();
+
+        assert_eq!(failing.join().unwrap(), FirmwareCallOutcome::Denied);
+        assert_eq!(
+            next_request.join().unwrap(),
+            FirmwareCallOutcome::Return([0, 0, 0, 0])
+        );
+        assert_eq!(state.read(0x4, 4).unwrap(), 1);
+        assert_eq!(state.read(0x14, 4).unwrap(), 8);
+        assert_eq!(
+            state.read(0x18, 4).unwrap(),
+            u64::from(message_header(0x10, 0))
+        );
+        assert_eq!(state.read(0x1c, 4).unwrap(), 0);
+        assert_eq!(proxy.calls.load(Ordering::SeqCst), 2);
     }
 }

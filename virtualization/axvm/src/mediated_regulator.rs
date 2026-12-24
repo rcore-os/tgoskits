@@ -18,8 +18,8 @@ use axdevice::{DeviceManagerError, DeviceManagerResult};
 use axdevice_base::{DeviceAccess, DeviceContext, DeviceError, Resource};
 #[cfg(any(target_arch = "aarch64", test))]
 use rdif_cpufreq::native::{
-    NativeVoltageDomainResource, ScmiProxyError, VoltageDomainClaim, VoltageDomainProxy,
-    claim_voltage_domain,
+    NativePowerError, NativeVoltageDomainResource, ScmiProxyError, VoltageDomainClaim,
+    VoltageDomainProxy, claim_voltage_domain,
 };
 
 #[cfg(any(target_arch = "aarch64", test))]
@@ -103,15 +103,22 @@ impl axdevice::DeviceModel for MediatedGpioRegulatorModel {
                 ),
             });
         }
-        let claim =
-            claim_voltage_domain(self.owner_vm, self.domain.domain_id).map_err(|error| {
-                DeviceManagerError::ResourceConflict {
-                    operation: "claim mediated voltage domain",
-                    detail: format!(
-                        "VM {} could not claim host voltage domain {}: {error}",
-                        self.owner_vm, self.domain.domain_id
-                    ),
-                }
+        let claim = claim_voltage_domain(self.owner_vm, self.domain.domain_id, self.proxy.clone())
+            .map_err(|error| DeviceManagerError::ResourceConflict {
+                operation: "claim mediated voltage domain",
+                detail: format!(
+                    "VM {} could not claim host voltage domain {}: {error}",
+                    self.owner_vm, self.domain.domain_id
+                ),
+            })?;
+        claim
+            .mark_touched()
+            .map_err(|error| DeviceManagerError::InvalidState {
+                operation: "mark mediated voltage-domain GPIO touched",
+                detail: format!(
+                    "VM {} could not mark host voltage domain {} touched: {error}",
+                    self.owner_vm, self.domain.domain_id
+                ),
             })?;
         let device = Arc::new(MediatedGpioRegulatorDevice::new(
             self.domain.clone(),
@@ -120,7 +127,15 @@ impl axdevice::DeviceModel for MediatedGpioRegulatorModel {
             1,
             claim,
         ));
-        device.initialize()?;
+        if let Err(error) = device.initialize() {
+            if let Err(settle_error) = device.settle_failed_initialize() {
+                return Err(DeviceManagerError::InvalidState {
+                    operation: "settle failed mediated voltage-domain initialization",
+                    detail: format!("{error}; could not settle domain claim: {settle_error}"),
+                });
+            }
+            return Err(error);
+        }
         let mut bundle = axdevice::DeviceBundle::new();
         bundle.add_device(device.clone());
         let lifecycle: Arc<dyn axdevice::DeviceLifecycle> = device;
@@ -320,6 +335,21 @@ impl MediatedGpioRegulatorDevice {
         }
         self.restore_default_locked(&mut state, "initialize mediated voltage-domain GPIO")
     }
+
+    fn settle_failed_initialize(&self) -> Result<(), NativePowerError> {
+        let mut state = self.state.lock_unpoisoned();
+        let confirmed_default = state.voltage == VerifiedVoltage::Confirmed(self.default_state);
+        let Some(claim) = state.claim.as_mut() else {
+            return Ok(());
+        };
+        if confirmed_default {
+            claim.release_confirmed()?;
+        } else {
+            claim.isolate()?;
+        }
+        state.claim = None;
+        Ok(())
+    }
 }
 
 #[cfg(any(target_arch = "aarch64", test))]
@@ -391,10 +421,27 @@ impl axdevice::DeviceLifecycle for MediatedGpioRegulatorDevice {
             RegulatorLifecycleState::Stopped => Ok(()),
             RegulatorLifecycleState::Running | RegulatorLifecycleState::Suspended => {
                 self.restore_default_locked(&mut state, "stop mediated voltage-domain GPIO")?;
+                let Some(claim) = state.claim.as_mut() else {
+                    return Err(DeviceManagerError::InvalidState {
+                        operation: "stop mediated voltage-domain GPIO",
+                        detail: format!(
+                            "domain {} has no active ownership claim to release",
+                            self.domain.domain_id
+                        ),
+                    });
+                };
+                claim
+                    .release_confirmed()
+                    .map_err(|error| DeviceManagerError::InvalidState {
+                        operation: "release mediated voltage-domain claim",
+                        detail: format!(
+                            "default voltage is confirmed for domain {} but claim release failed: \
+                             {error}",
+                            self.domain.domain_id
+                        ),
+                    })?;
+                state.claim = None;
                 state.lifecycle = RegulatorLifecycleState::Stopped;
-                let claim = state.claim.take();
-                drop(state);
-                drop(claim);
                 Ok(())
             }
         }
@@ -505,7 +552,7 @@ mod tests {
     use axdevice_base::{AccessWidth, BusKind, Device, DeviceVcpuId};
     use rdif_cpufreq::native::{
         NativePowerResources, claim_voltage_domain, publish_native_power_resources,
-        reset_host_state_for_test,
+        recover_voltage_domain, reset_host_state_for_test,
     };
 
     use super::*;
@@ -631,8 +678,41 @@ mod tests {
         base: u64,
         owner_vm: usize,
     ) -> MediatedGpioRegulatorDevice {
-        let claim = claim_voltage_domain(owner_vm, 0).unwrap();
+        let claim = claim_voltage_domain(owner_vm, 0, proxy.clone()).unwrap();
+        claim.mark_touched().unwrap();
         MediatedGpioRegulatorDevice::new(domain(), proxy, base, 1, claim)
+    }
+
+    struct FailingModel {
+        base: u64,
+    }
+
+    impl axdevice::DeviceModel for FailingModel {
+        fn requirements(&self) -> axdevice::DeviceManagerResult<axdevice::DeviceRequirements> {
+            let slot = axdevice::ResourceSlot::new("registers")?;
+            axdevice::DeviceRequirements::new().with_mmio(
+                slot,
+                MEDIATED_REGULATOR_GPIO_SIZE,
+                4,
+                axdevice::ResourceRequest::Fixed(self.base),
+            )
+        }
+
+        fn firmware(&self) -> axdevice::DeviceFirmwareSpec {
+            axdevice::DeviceFirmwareSpec::None
+        }
+
+        fn build(
+            &self,
+            context: &mut axdevice::DeviceBuildContext<'_>,
+        ) -> axdevice::DeviceManagerResult<axdevice::DeviceBundle> {
+            let slot = axdevice::ResourceSlot::new("registers")?;
+            let _ = context.mmio(&slot)?;
+            Err(DeviceManagerError::InvalidState {
+                operation: "inject later device build failure",
+                detail: "intentional later device failure".into(),
+            })
+        }
     }
 
     fn build_model_runtime(
@@ -653,9 +733,38 @@ mod tests {
             .unwrap();
         let graph = builder.declare().unwrap().resolve(pools).unwrap();
         let mut runtime_builder = DeviceRuntimeBuilder::new(RuntimeAccessPorts::new());
-        for node in graph.nodes() {
-            runtime_builder.build_graph_node(node, graph.resource_plan())?;
-        }
+        runtime_builder.build_graph_nodes(graph.nodes(), graph.resource_plan())?;
+        runtime_builder.finish(graph.resource_plan())
+    }
+
+    fn build_model_with_later_failure(
+        proxy: Arc<FakeVoltageProxy>,
+    ) -> Result<DeviceRuntime, DeviceManagerError> {
+        let base = mediated_regulator_gpio_base(0);
+        let failing_base = mediated_regulator_gpio_base(1);
+        let mut builder = DeviceGraphBuilder::new();
+        builder
+            .add(DeviceNodeSpec::virtual_device(
+                DeviceNodeId::new("a-mediated-vccio").unwrap(),
+                Arc::new(MediatedGpioRegulatorModel::new(domain(), proxy, base, 1)),
+            ))
+            .unwrap();
+        builder
+            .add(DeviceNodeSpec::virtual_device(
+                DeviceNodeId::new("z-failing-device").unwrap(),
+                Arc::new(FailingModel { base: failing_base }),
+            ))
+            .unwrap();
+        let mut pools = ResourcePools::new();
+        pools
+            .allow_fixed_mmio(base..base + MEDIATED_REGULATOR_GPIO_SIZE)
+            .unwrap();
+        pools
+            .allow_fixed_mmio(failing_base..failing_base + MEDIATED_REGULATOR_GPIO_SIZE)
+            .unwrap();
+        let graph = builder.declare().unwrap().resolve(pools).unwrap();
+        let mut runtime_builder = DeviceRuntimeBuilder::new(RuntimeAccessPorts::new());
+        runtime_builder.build_graph_nodes(graph.nodes(), graph.resource_plan())?;
         runtime_builder.finish(graph.resource_plan())
     }
 
@@ -825,7 +934,7 @@ mod tests {
         ));
         // Successful stop released the domain claim while the device remains
         // alive for the runtime's lifecycle bookkeeping.
-        let replacement = claim_voltage_domain(2, 0).unwrap();
+        let replacement = claim_voltage_domain(2, 0, proxy.clone()).unwrap();
         let restore_before_drop = proxy.restore_calls();
         drop(device);
         assert_eq!(proxy.restore_calls(), restore_before_drop);
@@ -855,14 +964,14 @@ mod tests {
         assert_eq!(proxy.actual_uv(), 1_800_000);
         assert_eq!(device.read(&access(base), &mut context).unwrap(), 0);
         assert!(matches!(
-            claim_voltage_domain(2, 0),
+            claim_voltage_domain(2, 0, proxy.clone()),
             Err(rdif_cpufreq::native::NativePowerError::ResourceConflict(_))
         ));
 
         axdevice::DeviceLifecycle::stop(&device).unwrap();
         assert_eq!(proxy.restore_calls(), 3);
         assert_eq!(proxy.actual_uv(), 3_300_000);
-        let replacement = claim_voltage_domain(2, 0).unwrap();
+        let replacement = claim_voltage_domain(2, 0, proxy.clone()).unwrap();
         drop(replacement);
         drop(device);
     }
@@ -894,7 +1003,7 @@ mod tests {
             Err(DeviceError::InvalidState { .. })
         ));
         assert!(matches!(
-            claim_voltage_domain(2, 0),
+            claim_voltage_domain(2, 0, proxy.clone()),
             Err(rdif_cpufreq::native::NativePowerError::ResourceConflict(_))
         ));
 
@@ -902,7 +1011,7 @@ mod tests {
         axdevice::DeviceLifecycle::stop(&device).unwrap();
         assert_eq!(proxy.restore_calls(), 3);
         assert_eq!(proxy.actual_uv(), 3_300_000);
-        let replacement = claim_voltage_domain(2, 0).unwrap();
+        let replacement = claim_voltage_domain(2, 0, proxy.clone()).unwrap();
         drop(replacement);
         drop(device);
     }
@@ -980,11 +1089,14 @@ mod tests {
     }
 
     #[test]
-    fn model_build_failure_returns_prepare_error_and_releases_unpublished_claim() {
+    fn prepare_failure_with_confirmed_default_releases_claim() {
         let _guard = test_serial_guard();
         setup_host();
         let proxy = FakeVoltageProxy::new();
-        proxy.fail_restore_before.store(true, Ordering::SeqCst);
+        // Restore writes the default rail but reports failure; the fresh
+        // read-back still proves the default level, so the claim is safe to
+        // release while the prepare error is propagated.
+        proxy.fail_restore_after_write.store(true, Ordering::SeqCst);
         assert!(matches!(
             build_model_runtime(proxy.clone()),
             Err(DeviceManagerError::InvalidState {
@@ -993,10 +1105,113 @@ mod tests {
             })
         ));
         assert_eq!(proxy.restore_calls(), 1);
+        assert_eq!(proxy.actual_uv(), 3_300_000);
 
         let runtime = build_model_runtime(proxy.clone()).unwrap();
         assert_eq!(proxy.restore_calls(), 2);
         runtime.stop_lifecycle_devices().unwrap();
         assert_eq!(proxy.restore_calls(), 3);
+    }
+
+    #[test]
+    fn prepare_failure_without_readback_isolates_until_host_recovery() {
+        let _guard = test_serial_guard();
+        setup_host();
+        let proxy = FakeVoltageProxy::new();
+        proxy.fail_restore_after_write.store(true, Ordering::SeqCst);
+        proxy.fail_voltage.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            build_model_runtime(proxy.clone()),
+            Err(DeviceManagerError::InvalidState {
+                operation: "initialize mediated voltage-domain GPIO",
+                ..
+            })
+        ));
+        assert_eq!(proxy.restore_calls(), 1);
+        assert_eq!(proxy.actual_uv(), 3_300_000);
+
+        // The failed prepare left the rail unconfirmed; another VM must not
+        // be allowed to claim the domain as idle.
+        assert!(matches!(
+            build_model_runtime(proxy.clone()),
+            Err(DeviceManagerError::ResourceConflict {
+                operation: "claim mediated voltage domain",
+                ..
+            })
+        ));
+        assert_eq!(proxy.restore_calls(), 1);
+
+        proxy.fail_voltage.store(false, Ordering::SeqCst);
+        recover_voltage_domain(0).unwrap();
+        assert_eq!(proxy.restore_calls(), 2);
+        assert_eq!(proxy.actual_uv(), 3_300_000);
+
+        let runtime = build_model_runtime(proxy.clone()).unwrap();
+        assert_eq!(proxy.restore_calls(), 3);
+        runtime.stop_lifecycle_devices().unwrap();
+        assert_eq!(proxy.restore_calls(), 4);
+    }
+
+    #[test]
+    fn stop_failure_then_abnormal_drop_isolates_until_host_recovery() {
+        let _guard = test_serial_guard();
+        setup_host();
+        let proxy = FakeVoltageProxy::new();
+        let base = mediated_regulator_gpio_base(0);
+        let device = new_device(proxy.clone(), base, 1);
+        let mut context = NullContext;
+        device.initialize().unwrap();
+        device.write(&access(base), 0, &mut context).unwrap();
+
+        proxy.fail_restore_after_write.store(true, Ordering::SeqCst);
+        proxy.fail_voltage.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            axdevice::DeviceLifecycle::stop(&device),
+            Err(DeviceManagerError::InvalidState {
+                operation: "stop mediated voltage-domain GPIO",
+                ..
+            })
+        ));
+        assert_eq!(proxy.restore_calls(), 2);
+        assert_eq!(proxy.actual_uv(), 3_300_000);
+        assert!(matches!(
+            device.read(&access(base), &mut context),
+            Err(DeviceError::InvalidState { .. })
+        ));
+
+        let restore_before_drop = proxy.restore_calls();
+        drop(device);
+        assert_eq!(proxy.restore_calls(), restore_before_drop);
+        assert!(matches!(
+            claim_voltage_domain(2, 0, proxy.clone()),
+            Err(rdif_cpufreq::native::NativePowerError::ResourceConflict(_))
+        ));
+
+        proxy.fail_voltage.store(false, Ordering::SeqCst);
+        recover_voltage_domain(0).unwrap();
+        assert_eq!(proxy.restore_calls(), 3);
+        let replacement = claim_voltage_domain(2, 0, proxy.clone()).unwrap();
+        drop(replacement);
+    }
+
+    #[test]
+    fn later_device_build_failure_rolls_back_mediated_regulator() {
+        let _guard = test_serial_guard();
+        setup_host();
+        let proxy = FakeVoltageProxy::new();
+        assert!(matches!(
+            build_model_with_later_failure(proxy.clone()),
+            Err(DeviceManagerError::InvalidState {
+                operation: "inject later device build failure",
+                ..
+            })
+        ));
+        assert_eq!(proxy.restore_calls(), 2);
+        assert_eq!(proxy.actual_uv(), 3_300_000);
+
+        let runtime = build_model_runtime(proxy.clone()).unwrap();
+        assert_eq!(proxy.restore_calls(), 3);
+        runtime.stop_lifecycle_devices().unwrap();
+        assert_eq!(proxy.restore_calls(), 4);
     }
 }
