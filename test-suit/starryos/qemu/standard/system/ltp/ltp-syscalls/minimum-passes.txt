@@ -454,3 +454,6 @@ timer_delete02 1
 # pipe12: three nonblocking write scenarios and three pipe byte counts.
 pipe12 6
 kcmp02 6
+ioprio_get01 1
+ioprio_set02 3
+ioprio_set03 3

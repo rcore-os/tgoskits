@@ -33,6 +33,19 @@ LTP 等效覆盖；具体损失逐项追加在迁移账本。
 `/tmp/pr3537-kcmp02-<架构>.log`。合并主线后 `bind05` 重试仍在 UDP-Lite
 报告 `TCONF`，日志为 `/tmp/pr3537-newdev-bind05-x86_64.log`。
 
+主线新增的 `test-ioprio` 与 `test-timer-slack` 按同一规则迁移。共同清单
+新增 `ioprio_get01`、`ioprio_set02` 和 `ioprio_set03`，分别要求至少
+1、3、3 项 TPASS；四架构定向 QEMU 全部达到门槛。它们检查 I/O 优先级
+读取、合法范围和非法值错误，原 `CLONE_IO`、线程及进程组选择、权限、
+调度默认值、exec 与退出生命周期不由这些用例接管。`ioprio_set01` 在
+x86_64 报告优先级越界 `TCONF`，未接入。
+
+`prctl08` 在 x86_64 的基本定时器容差调用得到 10 项 TPASS，但因缺少
+`/proc/self/timerslack_ns` 报 `TCONF`，整体未接入；原 timer slack
+宽参数、线程隔离、fork/exec 和调度策略生命周期断言退出。候选日志为
+`/tmp/pr3537-newmain-<用例>-x86_64.log`，其他三架构的 ioprio 日志为
+`/tmp/pr3537-ioprio-group-<架构>.log`。
+
 主线新增的 `test-user-namespace-ids` 侧重用户命名空间中凭据、proc 映射、
 socket 凭据与 exec 的系统交互；`user-ns-permissions-depth` 则检查映射
 授权与嵌套深度限制。两者的系统交互和限制场景不同，继续分别运行。
