@@ -637,17 +637,9 @@ fn oversized_rx_frame_recycles_token_and_next_frame_remains_receivable() {
     let occupied_bus_addr = occupied.bus_addr();
 
     rx_ready_tx
-        .push(RxCompletion {
-            buffer: oversized,
-            packet_len: 2049,
-        })
+        .push(RxCompletion::from_cpu(oversized, 2049))
         .unwrap();
-    rx_ready_tx
-        .push(RxCompletion {
-            buffer: valid,
-            packet_len: 64,
-        })
-        .unwrap();
+    rx_ready_tx.push(RxCompletion::from_cpu(valid, 64)).unwrap();
     rx_recycle_tx.push(occupied).unwrap();
 
     let shared = Arc::new(group_state(STATE_IDLE));
@@ -678,10 +670,7 @@ fn oversized_rx_frame_recycles_token_and_next_frame_remains_receivable() {
     let invalid_length = dma_buffer(2048, 2048);
     let invalid_length_bus_addr = invalid_length.bus_addr();
     rx_ready_tx
-        .push(RxCompletion {
-            buffer: invalid_length,
-            packet_len: 2049,
-        })
+        .push(RxCompletion::from_cpu(invalid_length, 2049))
         .unwrap();
     assert!(matches!(port.receive(), Err(NetDeviceError::Io)));
     assert_eq!(
@@ -700,10 +689,7 @@ fn direct_rx_consumes_dma_backing_before_recycling_the_token() {
     buffer.write_with_cpu(|packet| packet[..3000].fill(0x5a));
     let bus_addr = buffer.bus_addr();
     rx_ready_tx
-        .push(RxCompletion {
-            buffer,
-            packet_len: 3000,
-        })
+        .push(RxCompletion::from_cpu(buffer, 3000))
         .unwrap();
 
     let shared = Arc::new(group_state(STATE_IDLE));
@@ -737,10 +723,7 @@ fn detached_rx_releases_ring_backpressure_before_recycling_dma() {
     buffer.write_with_cpu(|packet| packet[..3000].fill(0x6b));
     let bus_addr = buffer.bus_addr();
     rx_ready_tx
-        .push(RxCompletion {
-            buffer,
-            packet_len: 3000,
-        })
+        .push(RxCompletion::from_cpu(buffer, 3000))
         .unwrap();
 
     let shared = Arc::new(group_state(STATE_POLLING));

@@ -15,9 +15,13 @@ pub const CID_BASE: u32 = CLASS_ID | 0x900;
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetectMdMode {
+    /// Disables motion detection.
     Disabled      = 0,
+    /// Exposes only a single global motion-detection threshold.
     Global        = 1,
+    /// Uses an explicit threshold grid for motion detection.
     ThresholdGrid = 2,
+    /// Uses region masks and per-region thresholds for motion detection.
     RegionGrid    = 3,
 }
 
@@ -25,8 +29,12 @@ pub enum DetectMdMode {
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetectClassCtrl {
+    /// Menu selecting the motion-detection mode.
     Mode            = CID_BASE + 1,
+    /// Global sensitivity threshold used by the global mode.
     GlobalThreshold = CID_BASE + 2,
+    /// Grid of per-cell motion-detection thresholds.
     ThresholdGrid   = CID_BASE + 3,
+    /// Grid of per-cell motion-detection regions.
     RegionGrid      = CID_BASE + 4,
 }

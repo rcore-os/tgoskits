@@ -8,7 +8,7 @@ use crate::{
     axloader::Axloader,
     axvisor,
     axvisor::Axvisor,
-    checks::{clippy, sync_lint},
+    checks::{ci, clippy, sync_lint},
     image, starry,
     starry::Starry,
     support,
@@ -67,6 +67,11 @@ enum Commands {
     Clippy(ClippyArgs),
     /// Run high-confidence atomic ordering checks for suspicious `Relaxed` synchronization
     SyncLint(SyncLintArgs),
+    /// Run repository CI checks locally
+    Ci {
+        #[command(subcommand)]
+        command: ci::Command,
+    },
     /// Remote board management via ostool-server
     Board {
         #[command(subcommand)]
@@ -153,6 +158,7 @@ async fn run_root_cli(cli: Cli) -> anyhow::Result<()> {
         Commands::Ktest(args) => ktest::run(args).await,
         Commands::Clippy(args) => clippy::run_workspace_clippy_command(&args),
         Commands::SyncLint(args) => sync_lint::run_sync_lint_command(&args),
+        Commands::Ci { command } => ci::run(command),
         Commands::Board { command } => board::execute(command).await,
         Commands::Image(args) => image::run(args).await,
         Commands::Ovmf(args) => support::ovmf::execute(args).await,

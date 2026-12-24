@@ -12,15 +12,13 @@ use core::{
     ops::{Deref, DerefMut},
 };
 
-#[cfg(feature = "smp")]
 use ax_atomic::AtomicBool;
 
+#[cfg(feature = "lockdep")]
+use super::lockdep::Lockdep as LockdepAcquire;
 use crate::sync::context::GuardState;
 #[cfg(feature = "lockdep")]
 use crate::sync::context::IrqSaveGuard;
-
-#[cfg(feature = "lockdep")]
-type LockdepAcquire = super::lockdep::Lockdep;
 
 #[cfg(not(feature = "lockdep"))]
 #[derive(Clone, Copy)]
@@ -44,7 +42,6 @@ impl LockdepAcquire {
         Self
     }
 
-    #[cfg(feature = "smp")]
     #[inline(always)]
     fn finish(&self, _acquired: bool) {}
 }
@@ -56,12 +53,11 @@ impl LockdepAcquire {
 /// parameter `G` that implements [`GuardState`], such as whether to disable
 /// local IRQs or kernel preemption before acquiring the lock.
 ///
-/// For single-core environment (without the "smp" feature), we remove the lock
-/// state, CPU can always get the lock if we follow the proper guard in use.
+/// Even on a single CPU a task can probe a lock it already holds. The lock
+/// word must reject a second guard before it can alias the protected value.
 #[repr(C)]
 pub struct BaseSpinLock<G: GuardState, T: ?Sized> {
     _phantom: PhantomData<G>,
-    #[cfg(feature = "smp")]
     lock: AtomicBool,
     #[cfg(feature = "lockdep")]
     lockdep: super::lockdep::LockdepMap,
@@ -78,7 +74,6 @@ pub struct BaseSpinLockGuard<'a, G: GuardState, T: ?Sized + 'a> {
     #[cfg(feature = "lockdep")]
     lock_addr: usize,
     data: *mut T,
-    #[cfg(feature = "smp")]
     lock: &'a AtomicBool,
 }
 
@@ -94,7 +89,6 @@ impl<G: GuardState, T> BaseSpinLock<G, T> {
         Self {
             _phantom: PhantomData,
             data: UnsafeCell::new(data),
-            #[cfg(feature = "smp")]
             lock: AtomicBool::new(false),
             #[cfg(feature = "lockdep")]
             lockdep: super::lockdep::LockdepMap::new(),
@@ -119,22 +113,6 @@ impl<G: GuardState, T: ?Sized> BaseSpinLock<G, T> {
     }
 
     #[inline(always)]
-    #[cfg(not(feature = "smp"))]
-    fn finish_lockdep_with_irqsave(lockdep: LockdepAcquire) {
-        #[cfg(feature = "lockdep")]
-        {
-            let _lockdep_irq_guard = IrqSaveGuard::new();
-            lockdep.finish(true);
-        }
-
-        #[cfg(not(feature = "lockdep"))]
-        {
-            let _ = lockdep;
-        }
-    }
-
-    #[inline(always)]
-    #[cfg(feature = "smp")]
     fn acquire_once_weak(&self, lockdep: LockdepAcquire) -> bool {
         #[cfg(feature = "lockdep")]
         let _lockdep_irq_guard = IrqSaveGuard::new();
@@ -146,7 +124,6 @@ impl<G: GuardState, T: ?Sized> BaseSpinLock<G, T> {
     }
 
     #[inline(always)]
-    #[cfg(feature = "smp")]
     fn acquire_once_strong(&self, lockdep: LockdepAcquire) -> bool {
         #[cfg(feature = "lockdep")]
         let _lockdep_irq_guard = IrqSaveGuard::new();
@@ -155,33 +132,6 @@ impl<G: GuardState, T: ?Sized> BaseSpinLock<G, T> {
             lockdep.finish(true);
         }
         acquired
-    }
-
-    #[inline(always)]
-    fn blocking_acquire(&self, lockdep: LockdepAcquire) {
-        cfg_if::cfg_if! {
-            if #[cfg(feature = "smp")] {
-                // Can fail to lock even if the spinlock is not locked. May be
-                // more efficient than `try_lock` when called in a loop.
-                super::atomic::spin_acquire(&self.lock, || self.acquire_once_weak(lockdep));
-            } else {
-                Self::finish_lockdep_with_irqsave(lockdep);
-            }
-        }
-    }
-
-    #[inline(always)]
-    fn try_acquire(&self, lockdep: LockdepAcquire) -> bool {
-        cfg_if::cfg_if! {
-            if #[cfg(feature = "smp")] {
-                // The reason for using a strong compare_exchange is explained here:
-                // https://github.com/Amanieu/parking_lot/pull/207#issuecomment-575869107
-                self.acquire_once_strong(lockdep)
-            } else {
-                Self::finish_lockdep_with_irqsave(lockdep);
-                true
-            }
-        }
     }
 
     /// Locks the [`BaseSpinLock`] and returns a guard that permits access to the inner data.
@@ -204,7 +154,7 @@ impl<G: GuardState, T: ?Sized> BaseSpinLock<G, T> {
     pub fn lock_nested(&self, subclass: u32) -> BaseSpinLockGuard<'_, G, T> {
         let irq_state = G::acquire();
         let lockdep = LockdepAcquire::prepare_nested(self, false, subclass);
-        self.blocking_acquire(lockdep);
+        super::atomic::spin_acquire(&self.lock, || self.acquire_once_weak(lockdep));
         BaseSpinLockGuard {
             _phantom: &PhantomData,
             _not_send: PhantomData,
@@ -212,7 +162,6 @@ impl<G: GuardState, T: ?Sized> BaseSpinLock<G, T> {
             #[cfg(feature = "lockdep")]
             lock_addr: lockdep.lock_addr(),
             data: unsafe { &mut *self.data.get() },
-            #[cfg(feature = "smp")]
             lock: &self.lock,
         }
     }
@@ -225,13 +174,7 @@ impl<G: GuardState, T: ?Sized> BaseSpinLock<G, T> {
     /// the instant it is called. Do not use it for synchronization purposes. However, it may be useful as a heuristic.
     #[inline(always)]
     pub fn is_locked(&self) -> bool {
-        cfg_if::cfg_if! {
-            if #[cfg(feature = "smp")] {
-                super::atomic::spin_is_locked(&self.lock)
-            } else {
-                false
-            }
-        }
+        super::atomic::spin_is_locked(&self.lock)
     }
 
     /// Try to lock this [`BaseSpinLock`], returning a lock guard if successful.
@@ -240,7 +183,7 @@ impl<G: GuardState, T: ?Sized> BaseSpinLock<G, T> {
     pub fn try_lock(&self) -> Option<BaseSpinLockGuard<'_, G, T>> {
         let irq_state = G::acquire();
         let lockdep = LockdepAcquire::prepare(self, true);
-        let is_unlocked = self.try_acquire(lockdep);
+        let is_unlocked = self.acquire_once_strong(lockdep);
         #[cfg(feature = "lockdep")]
         if !is_unlocked {
             lockdep.finish(false);
@@ -254,7 +197,6 @@ impl<G: GuardState, T: ?Sized> BaseSpinLock<G, T> {
                 #[cfg(feature = "lockdep")]
                 lock_addr: lockdep.lock_addr(),
                 data: unsafe { &mut *self.data.get() },
-                #[cfg(feature = "smp")]
                 lock: &self.lock,
             })
         } else {
@@ -279,7 +221,6 @@ impl<G: GuardState, T: ?Sized> BaseSpinLock<G, T> {
             let addr = self as *const _ as *const () as usize;
             super::lockdep::force_release::<G>(addr);
         }
-        #[cfg(feature = "smp")]
         super::atomic::spin_release(&self.lock);
     }
 
@@ -348,7 +289,6 @@ impl<G: GuardState, T: ?Sized> Drop for BaseSpinLockGuard<'_, G, T> {
 
             #[cfg(feature = "lockdep")]
             super::lockdep::release::<G>(self.lock_addr);
-            #[cfg(feature = "smp")]
             super::atomic::spin_release(self.lock);
         }
         G::release(self.irq_state);

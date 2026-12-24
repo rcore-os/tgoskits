@@ -1,10 +1,29 @@
 use super::*;
 
+/// Ownership of the controller after its worker exits.
+///
+/// `Stopped` is releasable only after IRQ synchronization and queue
+/// termination. `Unconfirmed` still owns DMA-visible device state and must
+/// always be retained or recovered, never dropped.
+pub(super) enum ControllerOwner {
+    Stopped(Box<dyn BlockController>),
+    Unconfirmed(Box<dyn BlockController>),
+}
+
+impl ControllerOwner {
+    pub(super) fn into_controller(self) -> Box<dyn BlockController> {
+        match self {
+            Self::Stopped(controller) | Self::Unconfirmed(controller) => controller,
+        }
+    }
+}
+
 pub(super) struct ControllerPort {
     pub(super) commands: BoundedChannel<ControllerCommand>,
     pub(super) notification: Arc<dyn BlockNotification>,
     pub(super) irq_latches: RawSpinLock<Vec<Arc<ControllerIrqLatch>>>,
     pub(super) terminal_confirmed: AtomicBool,
+    pub(super) controller_owner: RawSpinLock<Option<ControllerOwner>>,
 }
 
 pub(super) struct ControllerCommand {
@@ -80,6 +99,10 @@ impl ControllerPort {
 
     pub(super) fn terminal_confirmed(&self) -> bool {
         self.terminal_confirmed.load(Ordering::Acquire)
+    }
+
+    pub(super) fn take_controller_owner(&self) -> Option<ControllerOwner> {
+        self.controller_owner.lock_irqsave().take()
     }
 
     pub(super) fn reserve_irq_targets(&self, additional: usize) -> Result<(), BlkError> {
@@ -416,11 +439,17 @@ fn apply_unsolicited_event(
 fn exit_controller(controller: Box<dyn BlockController>, port: &ControllerPort) {
     port.commands.close();
     fail_queued_commands(port);
-    if !port.terminal_confirmed() {
-        // The controller may still own DMA-visible state. Keep it alive until
-        // a later recovery path can prove that hardware no longer accesses it.
-        core::mem::forget(controller);
-    }
+    let owner = if port.terminal_confirmed() {
+        // A terminal reply (including one to QuiesceIrqs) stops DMA, but
+        // IRQ handlers and queues can still borrow the controller's MMIO.
+        // Transfer ownership to teardown, including across failed IRQ sync.
+        ControllerOwner::Stopped(controller)
+    } else {
+        // The controller may still own DMA-visible state. Keep it alive in an
+        // explicit retained owner until teardown can prove hardware stopped.
+        ControllerOwner::Unconfirmed(controller)
+    };
+    *port.controller_owner.lock_irqsave() = Some(owner);
 }
 
 fn schedule_pending(

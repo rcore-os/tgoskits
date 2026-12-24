@@ -60,10 +60,12 @@ mod mp;
 
 mod boot_memory;
 mod bootstrap;
+mod completion;
 pub mod cpufreq;
 mod guard;
 #[cfg(feature = "irq-time-accounting")]
 mod irq_time;
+/// Kernel virtual-address mapping operations synchronized across CPUs.
 #[cfg(feature = "paging")]
 pub mod kernel_mapping;
 mod klib;
@@ -91,6 +93,7 @@ pub mod handoff;
 mod interrupt_bootstrap;
 #[cfg(any(feature = "ipi", feature = "wake-ipi", test))]
 mod ipi_delivery;
+/// IRQ resolution, IPI notification, and coalescing worker-signal utilities.
 pub mod irq;
 mod raw_console;
 mod registers;

@@ -1,3 +1,6 @@
+//! Fixed-worker doorbells carry hard-IRQ work into task context without
+//! touching scheduler wait queues in IRQ mode.
+
 #[cfg(feature = "net")]
 use alloc::string::String;
 

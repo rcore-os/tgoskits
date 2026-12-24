@@ -2,12 +2,18 @@
 
 use crate::Board;
 
+/// Target triple for bare-metal AArch64 boards using the soft-float ABI.
 pub const TARGET_AARCH64: &str = "aarch64-unknown-none-softfloat";
+/// Target triple for 64-bit RISC-V boards with G and C extensions.
 pub const TARGET_RISCV64: &str = "riscv64gc-unknown-none-elf";
+/// Target triple for bare-metal 32-bit RISC-V boards with IMA+C extensions.
 pub const TARGET_RISCV32: &str = "riscv32imac-unknown-none-elf";
+/// Target triple for bare-metal 64-bit LoongArch boards using soft-float.
 pub const TARGET_LOONGARCH64: &str = "loongarch64-unknown-none-softfloat";
+/// Target triple for bare-metal 64-bit x86 boards.
 pub const TARGET_X86_64: &str = "x86_64-unknown-none";
 
+/// Shared cross-OS Cargo feature fragments for board presets.
 pub mod features;
 
 mod aka_00_sg2002;

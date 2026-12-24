@@ -9,7 +9,7 @@ use axfs_ng_vfs::{
 use axpoll::{IoEvents, Pollable};
 use linux_raw_sys::general::{
     __kernel_off_t, FALLOC_FL_COLLAPSE_RANGE, FALLOC_FL_INSERT_RANGE, FALLOC_FL_KEEP_SIZE,
-    FALLOC_FL_PUNCH_HOLE, FALLOC_FL_ZERO_RANGE,
+    FALLOC_FL_PUNCH_HOLE, FALLOC_FL_ZERO_RANGE, O_PATH,
 };
 
 use super::memfd::{
@@ -468,10 +468,12 @@ pub fn sys_fadvise64(
     advice: u32,
 ) -> StarryResult<isize> {
     debug!("sys_fadvise64 <= fd: {fd}, offset: {offset}, len: {len}, advice: {advice}");
-    // Validate fd first: invalid/closed → EBADF, non-file/non-dir → ESPIPE.
-    // Linux fadvise64 accepts regular files, directories, and memfd fds
-    // (advisory hint).
+    // Like Linux fdget(), reject path-only descriptors before checking
+    // the file type or advice.
     let f = get_file_like(fd)?;
+    if f.open_flags() & O_PATH != 0 {
+        return Err(StarryError::BadFileDescriptor);
+    }
     if f.downcast_ref::<File>().is_none()
         && f.downcast_ref::<Directory>().is_none()
         && f.downcast_ref::<Memfd>().is_none()
@@ -500,6 +502,7 @@ pub fn sys_pread64(
         return Err(StarryError::InvalidInput);
     }
     let f = file_or_espipe(fd)?;
+    f.wait_device_readable(current)?;
     let read = f
         .inner()
         .read_at(VmBytesMut::new(current, buf, len), offset as _)?;
@@ -521,6 +524,7 @@ pub fn sys_pwrite64(
     // as they do to seq writes; otherwise `pwrite64` would silently
     // bypass the seal by writing straight to the inner file.
     if let Ok(memfd) = Memfd::from_fd(fd) {
+        memfd.validate_write_access()?;
         if len == 0 {
             return Ok(0);
         }
@@ -607,6 +611,7 @@ pub fn sys_preadv2(
         f.read(&mut destination.into_io()).map(|n| n as _)
     } else {
         let f = file_or_espipe(fd)?;
+        f.wait_device_readable(current)?;
         Ok(f.inner()
             .read_at(destination.into_io(), offset as _)
             .map(|n| n as _)?)
@@ -744,6 +749,7 @@ impl SendFileSource<'_> {
     ) -> StarryResult<(usize, usize)> {
         let read = match self {
             Self::Implicit(input) => {
+                input.wait_device_readable(current)?;
                 let SendFileDestination::Direct(output) = dst else {
                     return Err(StarryError::InvalidInput);
                 };
@@ -774,6 +780,7 @@ impl SendFileSource<'_> {
                 file.read(&mut remaining)?
             }
             Self::Offset { file, position, .. } => {
+                file.wait_device_readable(current)?;
                 if matches!(mode, TransferMode::Sendfile) {
                     file.inner().read_for_io(&mut *buf, **position)?
                 } else {

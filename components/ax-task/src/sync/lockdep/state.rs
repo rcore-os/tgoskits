@@ -362,11 +362,20 @@ impl Default for LockdepMap {
 }
 
 #[derive(Clone, Copy)]
-pub struct PreparedAcquire {
-    state: LockdepState,
-    held_before: HeldLockSnapshot,
+pub(crate) struct PreparedAcquire<'map> {
+    map: LockdepMapView<'map>,
+    subclass: LockSubclass,
+    caller: &'static Location<'static>,
+    addr: usize,
     kind: HeldLockKind,
     sleep_forbidden: bool,
+    blocking: Option<BlockingAcquire>,
+}
+
+#[derive(Clone, Copy)]
+struct BlockingAcquire {
+    class_id: u32,
+    held_before: HeldLockSnapshot,
 }
 
 #[derive(Clone, Copy)]
@@ -695,48 +704,39 @@ pub fn current_task_held_lock_snapshot() -> HeldLockSnapshot {
     snapshot
 }
 
-pub(crate) fn prepare_acquire_with_snapshot_view_nested_with_sleep(
-    map: LockdepMapView<'_>,
+pub(crate) fn prepare_acquire<'map>(
+    map: LockdepMapView<'map>,
     lock_kind: &'static str,
     addr: usize,
     caller: &'static Location<'static>,
-    held_before: HeldLockSnapshot,
     subclass: LockSubclass,
+    is_try: bool,
     sleep_forbidden: bool,
-) -> PreparedAcquire {
-    prepare_acquire_with_snapshot_view_result(
+) -> PreparedAcquire<'map> {
+    // Only blocking requests can wait. For trylocks, defer even class
+    // registration until the physical acquisition succeeds.
+    let blocking = (!is_try).then(|| {
+        let held_before = current_task_held_lock_snapshot();
+        let state = ensure_class(map, caller, subclass);
+        if let Err(err) =
+            with_graph(|graph| graph.check_can_acquire(&held_before, addr, state.class_id))
+        {
+            fatal_on_lockdep_error(err, lock_kind, state, addr, &held_before);
+        }
+        BlockingAcquire {
+            class_id: state.class_id,
+            held_before,
+        }
+    });
+    PreparedAcquire {
         map,
-        lock_kind,
-        addr,
-        caller,
-        held_before,
         subclass,
-        sleep_forbidden,
-    )
-    .unwrap_or_else(|(err, state)| {
-        fatal_on_lockdep_error(err, lock_kind, state, addr, &held_before)
-    })
-}
-
-fn prepare_acquire_with_snapshot_view_result(
-    map: LockdepMapView<'_>,
-    lock_kind: &'static str,
-    addr: usize,
-    caller: &'static Location<'static>,
-    held_before: HeldLockSnapshot,
-    subclass: LockSubclass,
-    sleep_forbidden: bool,
-) -> Result<PreparedAcquire, (LockdepCheckError, LockdepState)> {
-    let class_key = caller as *const Location<'static>;
-    let state = ensure_class(map, class_key, subclass);
-    with_graph(|graph| graph.check_can_acquire(&held_before, addr, state.class_id))
-        .map_err(|err| (err, state))?;
-    Ok(PreparedAcquire {
-        state,
-        held_before,
+        caller,
+        addr,
         kind: HeldLockKind::from_label(lock_kind),
         sleep_forbidden,
-    })
+        blocking,
+    }
 }
 
 fn fatal_on_lockdep_error(
@@ -819,14 +819,21 @@ fn conflicting_held_lock(
     lockdep_fatal(format_args!("{empty_message}"))
 }
 
-pub fn finish_acquire_task(prepared: PreparedAcquire, addr: usize) {
-    with_graph(|graph| graph.record_edges(&prepared.held_before, prepared.state.class_id));
+pub(crate) fn finish_acquire_task(prepared: &PreparedAcquire<'_>) {
+    let class_id = match &prepared.blocking {
+        Some(checked) => {
+            with_graph(|graph| graph.record_edges(&checked.held_before, checked.class_id));
+            checked.class_id
+        }
+        None => ensure_class(prepared.map, prepared.caller, prepared.subclass).class_id,
+    };
+    // Later blocking acquisitions must still see every successful trylock.
     push_current_task_held_lock(HeldLock {
-        class_id: prepared.state.class_id,
+        class_id,
         kind: prepared.kind,
         sleep_forbidden: prepared.sleep_forbidden,
-        addr,
-        caller: prepared.state.caller,
+        addr: prepared.addr,
+        caller: prepared.caller,
     });
 }
 

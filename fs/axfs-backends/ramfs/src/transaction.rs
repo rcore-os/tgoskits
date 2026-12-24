@@ -30,6 +30,7 @@ impl NamespaceDirMutOps for MemoryNode {
             let (entry, native) = self.prepare_link(name, spec, attr)?;
             let retired = dir.entries.lock_irqsave().insert(key, native);
             debug_assert!(retired.is_none());
+            self.record_directory_change(None);
             Ok(entry)
         };
         match install() {
@@ -45,7 +46,10 @@ impl NamespaceDirMutOps for MemoryNode {
         source: &DirEntry,
     ) -> NamespaceOutcome<InstallEffect> {
         match self.install_link(slot.key().as_str(), source) {
-            Ok(entry) => NamespaceOutcome::committed(InstallEffect::Installed(entry)),
+            Ok(entry) => {
+                self.record_directory_change(None);
+                NamespaceOutcome::committed(InstallEffect::Installed(entry))
+            }
             Err(err) => NamespaceOutcome::rejected(InstallEffect::Unchanged, err),
         }
     }
@@ -59,7 +63,10 @@ impl NamespaceDirMutOps for MemoryNode {
             return NamespaceOutcome::rejected(RemoveEffect::Unchanged, VfsError::NotFound);
         };
         match self.remove_link(slot.key().as_str(), entry.is_dir()) {
-            Ok(()) => NamespaceOutcome::committed(RemoveEffect::Removed),
+            Ok(()) => {
+                self.record_directory_change(None);
+                NamespaceOutcome::committed(RemoveEffect::Removed)
+            }
             Err(err) => NamespaceOutcome::rejected(RemoveEffect::Unchanged, err),
         }
     }
@@ -77,6 +84,7 @@ impl NamespaceDirMutOps for MemoryNode {
             }
             let destination = target.directory().downcast::<Self>()?;
             self.move_link(source.key().as_str(), &destination, target.key().as_str())?;
+            self.record_directory_change(Some(&destination));
             Ok(())
         };
         match rename() {
@@ -112,6 +120,24 @@ impl Drop for PreparedInode {
 }
 
 impl MemoryNode {
+    fn record_directory_change(&self, destination: Option<&Self>) {
+        let Some(clock) = self.fs.wall_time else {
+            return;
+        };
+        let now = clock();
+        let update = |inode: &Inode| {
+            let mut metadata = inode.metadata.lock_irqsave();
+            metadata.mtime = now;
+            metadata.ctime = now;
+        };
+        update(&self.inode);
+        if let Some(other) = destination
+            && !Arc::ptr_eq(&self.inode, &other.inode)
+        {
+            update(&other.inode);
+        }
+    }
+
     pub(super) fn prepare_link(
         &self,
         name: &str,

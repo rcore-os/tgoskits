@@ -197,8 +197,12 @@ pub(crate) fn load_selected_runtime_checks(
     if let Some(paths) = &references.checks {
         ensure!(!paths.is_empty(), "empty check list in {}", path.display());
         ensure!(
-            !runtime.contains_key("shell_check_steps") && !runtime.contains_key("host_http_probe"),
-            "{} cannot mix inline checks and external check references",
+            !runtime.contains_key("shell_check_steps")
+                && !runtime.contains_key("host_http_probe")
+                && !super::types::CLEANUP_FIELDS
+                    .iter()
+                    .any(|field| runtime.contains_key(*field)),
+            "{} cannot mix inline checks or cleanup and external check references",
             path.display()
         );
         let mut declared = BTreeSet::new();
@@ -306,6 +310,15 @@ pub(super) fn expand_check(
     let canonical = path
         .canonicalize()
         .with_context(|| format!("resolve check {}", path.display()))?;
+    let document: toml::Table = toml::from_str(&fs::read_to_string(path)?)
+        .with_context(|| format!("read check {}", path.display()))?;
+    if prerequisite && let Some(cleanup) = document.get("case_cleanup_steps") {
+        ensure!(
+            cleanup.as_array().is_some_and(Vec::is_empty),
+            "declare prerequisite case_cleanup_steps on its owning case, not {}",
+            path.display()
+        );
+    }
     if completed.contains(&canonical) {
         return Ok(());
     }
@@ -314,8 +327,6 @@ pub(super) fn expand_check(
         "cyclic check prerequisite {}",
         path.display()
     );
-    let document: toml::Table = toml::from_str(&fs::read_to_string(path)?)
-        .with_context(|| format!("read check {}", path.display()))?;
     for field in document.keys() {
         ensure!(
             [
@@ -327,7 +338,8 @@ pub(super) fn expand_check(
                 "shell_check_steps",
                 "host_http_probe"
             ]
-            .contains(&field.as_str()),
+            .contains(&field.as_str())
+                || super::types::CLEANUP_FIELDS.contains(&field.as_str()),
             "unsupported check field `{field}` in {}",
             path.display()
         );
@@ -393,6 +405,7 @@ pub(super) fn inline_check(path: &Path, runtime: &toml::Table) -> anyhow::Result
         .iter()
         .filter(|(key, _)| {
             ["timeout", "shell_check_steps", "host_http_probe"].contains(&key.as_str())
+                || super::types::CLEANUP_FIELDS.contains(&key.as_str())
         })
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();

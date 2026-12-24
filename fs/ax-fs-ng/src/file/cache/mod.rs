@@ -39,7 +39,7 @@ pub use reclaim::{page_cache_reclaim, sync_all_cached_files, sync_filesystem_cac
 #[cfg(feature = "vfs")]
 pub(crate) use writeback_worker::start_background_writeback;
 
-use super::page::{CachedPageBacking, PageCache};
+use super::page::{CachedPageBacking, OwnedPage, PageCache};
 use crate::os::{
     memory::PAGE_SIZE,
     sync::{Mutex, MutexGuard},
@@ -98,6 +98,7 @@ impl CachedFrameIdentity {
         Self(paddr)
     }
 
+    /// Returns the physical address of the cached frame.
     pub const fn paddr(self) -> usize {
         self.0
     }
@@ -127,18 +128,22 @@ impl CachePageIdentity {
         }
     }
 
+    /// Returns the stable identity of the cached file.
     pub const fn file(self) -> CachedFileIdentity {
         self.file
     }
 
+    /// Returns the file mapping generation at which this page was identified.
     pub const fn file_epoch(self) -> u64 {
         self.file_epoch
     }
 
+    /// Returns the page index within the file.
     pub const fn page_number(self) -> u32 {
         self.page_number
     }
 
+    /// Returns the physical frame identity observed for this page.
     pub const fn frame(self) -> CachedFrameIdentity {
         self.frame
     }
@@ -147,11 +152,20 @@ impl CachePageIdentity {
 /// Mapping operation published after releasing page-cache and cached-I/O locks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheMappingEvent {
-    Evict(CachePageIdentity),
-    WritebackProtect(CachePageIdentity),
+    /// Requests retirement of all mappings for the identified cache page.
+    Evict(
+        /// File, epoch, page, and frame identity to retire.
+        CachePageIdentity,
+    ),
+    /// Requests write protection before the identified page is written back.
+    WritebackProtect(
+        /// File, epoch, page, and frame identity to protect.
+        CachePageIdentity,
+    ),
 }
 
 impl CacheMappingEvent {
+    /// Returns the cached page identity associated with this event.
     pub const fn page(self) -> CachePageIdentity {
         match self {
             Self::Evict(page) | Self::WritebackProtect(page) => page,
@@ -169,8 +183,11 @@ impl CacheMappingEvent {
 /// Completion state returned by the sole mapping owner for a cached file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheMappingResult {
+    /// All mappings were removed and their TLB obligations were completed.
     Retired,
+    /// Writable mappings were protected for a subsequent writeback.
     Protected,
+    /// The mapping owner could not complete the operation immediately.
     Busy,
     /// The PTE was unpublished but its TLB obligation is not acknowledged yet.
     Quarantined,
@@ -186,8 +203,16 @@ pub enum CacheMappingResult {
 /// for metrics, retry policy, and invariant auditing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CachePageoutDeferred {
-    Writeback(VfsError),
-    Eviction(VfsError),
+    /// Writing back a dirty candidate failed, so reclamation was deferred.
+    Writeback(
+        /// Underlying writeback error.
+        VfsError,
+    ),
+    /// Mapping eviction of a clean candidate was deferred.
+    Eviction(
+        /// Underlying eviction error.
+        VfsError,
+    ),
 }
 
 /// Result of one bounded, best-effort pageout request.
@@ -212,10 +237,12 @@ impl CachePageoutResult {
         }
     }
 
+    /// Returns the number of pages successfully reclaimed by this request.
     pub const fn reclaimed(self) -> usize {
         self.reclaimed
     }
 
+    /// Returns the reason reclamation stopped early, if any candidate was deferred.
     pub const fn deferred_reason(self) -> Option<CachePageoutDeferred> {
         self.deferred
     }
@@ -235,6 +262,10 @@ struct InvalidateCleanOutcome {
 /// serialization guard may remain held so buffered I/O cannot republish stale
 /// cache contents before the event either commits or rolls back.
 pub trait CacheMappingEndpoint: Send + Sync {
+    /// Applies `event` to the reverse mappings owned by this endpoint.
+    ///
+    /// The cache invokes this method without holding page-cache, cached-I/O, or
+    /// endpoint-publication locks. Implementations must not perform cached I/O.
     fn publish(&self, event: CacheMappingEvent) -> CacheMappingResult;
 }
 
@@ -267,10 +298,12 @@ impl CachedPagePin {
         }
     }
 
+    /// Returns the physical address of the pinned frame.
     pub const fn paddr(&self) -> usize {
         self.paddr
     }
 
+    /// Returns an independently retained backing handle for this page's bytes.
     pub fn backing(&self) -> CachedPageBacking {
         self.backing.clone()
     }
@@ -1118,6 +1151,13 @@ impl CacheIo {
         first_error.map_or(Ok(InvalidateCleanOutcome { invalidated, busy }), Err)
     }
 
+    /// Invalidates clean, unpinned pages in the half-open range `[start_pn, end_pn)`.
+    ///
+    /// In-memory files keep their pages because the page cache is their backing
+    /// store. Returns the number of pages retired. Candidates already retired
+    /// remain invalidated if a later candidate is dirty, pinned, or refused by
+    /// the mapping endpoint; the encountered conflict is reported as
+    /// [`VfsError::ResourceBusy`] or [`VfsError::BadState`].
     pub fn invalidate_clean_pages(&self, start_pn: u32, end_pn: u32) -> VfsResult<usize> {
         let outcome = self.invalidate_clean_pages_inner(start_pn, end_pn)?;
         if outcome.busy {
@@ -1184,20 +1224,15 @@ impl CacheIo {
         pn: u32,
         read_backing: bool,
     ) -> VfsResult<PageCache> {
-        let mut page = PageCache::new()?;
         if self.in_memory() || !read_backing {
-            page.data().fill(0);
-        } else {
-            // `PageCache::new()` does not zero the freshly allocated frame, and
-            // `RegularFileOps::read_at` short-reads at EOF (rsext4/fat return only the
-            // bytes actually read, leaving the rest of the buffer untouched). Zero the
-            // tail beyond the read length so a partial last page never exposes stale
-            // physical memory past EOF — POSIX/Linux require those bytes to read as 0
-            // (e.g. an mmap of a 100-byte file must see `[100, PAGE_SIZE)` as zero).
-            let read = file.read_at(&mut page.data(), pn as u64 * PAGE_SIZE as u64)?;
-            page.data()[read..].fill(0);
+            return PageCache::new();
         }
-        Ok(page)
+        // Only the returned prefix is valid, even if the backend touched the tail.
+        let mut page = OwnedPage::zeroed()?;
+        let bytes = page.bytes_mut();
+        let read = file.read_at(bytes, pn as u64 * PAGE_SIZE as u64)?;
+        bytes.get_mut(read..).ok_or(VfsError::Io)?.fill(0);
+        Ok(PageCache::from_page(page))
     }
 
     /// Updates an existing page or publishes one fully prepared cache page.
@@ -1417,7 +1452,8 @@ impl CacheIo {
             })?;
         }
 
-        let mut scratch = PageCache::new()?;
+        let mut scratch = OwnedPage::zeroed()?;
+        let bytes = scratch.bytes_mut();
         let mut written = 0;
         let mut current = offset;
         while current < end && buf.remaining() > 0 {
@@ -1427,7 +1463,7 @@ impl CacheIo {
             let chunk_len =
                 ((PAGE_SIZE - page_offset).min(buf.remaining())).min((end - current) as usize);
             let n = buf
-                .read(&mut scratch.data()[..chunk_len])
+                .read(&mut bytes[..chunk_len])
                 .map_err(crate::io_error_to_vfs_error)?;
             if n == 0 {
                 break;
@@ -1436,7 +1472,7 @@ impl CacheIo {
 
             let read_backing = page_start < old_len && !(page_offset == 0 && n == PAGE_SIZE);
             self.with_page_or_insert(file, pn, read_backing, |page, _| {
-                page.data()[page_offset..page_offset + n].copy_from_slice(&scratch.data()[..n]);
+                page.data()[page_offset..page_offset + n].copy_from_slice(&bytes[..n]);
                 if !self.in_memory() {
                     page.mark_dirty();
                 }
@@ -1497,6 +1533,10 @@ impl CacheIo {
         Ok((written, end))
     }
 
+    /// Writes back all dirty pages and flushes the backing file.
+    ///
+    /// Returns the page numbers included in the writeback round. In-memory files
+    /// perform no I/O and return an empty vector.
     pub fn writeback(&self) -> VfsResult<alloc::vec::Vec<u32>> {
         if self.in_memory() {
             return Ok(alloc::vec::Vec::new());
@@ -1504,6 +1544,9 @@ impl CacheIo {
         self.shared.writeback()
     }
 
+    /// Writes back the dirty pages named by `pns` and flushes the backing file.
+    ///
+    /// In-memory files perform no I/O and return `Ok(())`.
     pub fn writeback_pages(&self, pns: &[u32]) -> VfsResult<()> {
         if self.in_memory() {
             return Ok(());
@@ -1511,6 +1554,7 @@ impl CacheIo {
         self.shared.writeback_pages(pns)
     }
 
+    /// Returns the cached pages in `[start_pn, end_pn)` that are currently dirty.
     pub fn dirty_pages_in_range(
         &self,
         start_pn: u32,
@@ -1523,6 +1567,7 @@ impl CacheIo {
         Ok(pages)
     }
 
+    /// Marks the named pages clean and advances their dirty generations.
     pub fn clear_dirty_pages(&self, pns: &[u32]) {
         let _io = self.shared.io_lock.lock();
         let mut guard = self.shared.page_cache.lock();

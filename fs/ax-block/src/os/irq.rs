@@ -1,3 +1,5 @@
+//! Interrupt capability registration for block controllers.
+
 use alloc::{boxed::Box, string::String};
 use core::sync::atomic::{AtomicBool, Ordering};
 

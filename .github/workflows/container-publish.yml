@@ -8,6 +8,7 @@ on:
     paths:
       - "container/Dockerfile"
       - "container/Dockerfile.axvisor-lvz"
+      - "container/formal-verification/**"
       - "container/*.sh"
       - "apps/starry/hdl-lang/setup-hdl-toolchain.sh"
       - ".github/actions/publish-container/action.yml"
@@ -16,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       target:
-        description: Container image(s) to publish.
+        description: Images to publish (both = base and AxVisor LVZ; all includes formal verification).
         required: false
         default: both
         type: choice
@@ -24,6 +25,8 @@ on:
           - base
           - axvisor-lvz
           - both
+          - formal-verification
+          - all
 
 permissions:
   contents: read
@@ -61,6 +64,8 @@ jobs:
             axvisor:
               - "container/Dockerfile.axvisor-lvz"
               - "rust-toolchain.toml"
+            formal:
+              - "container/formal-verification/**"
 
       - name: Resolve publish targets
         id: plan
@@ -70,11 +75,13 @@ jobs:
           MANUAL_TARGET: ${{ inputs.target || 'both' }}
           FILTER_BASE: ${{ steps.filter.outputs.base }}
           FILTER_AXVISOR: ${{ steps.filter.outputs.axvisor }}
+          FILTER_FORMAL: ${{ steps.filter.outputs.formal }}
         run: |
           set -euo pipefail
 
           base=false
           axvisor=false
+          formal=false
 
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             if [ "$REF_NAME" = "main" ] || [ "$REF_NAME" = "dev" ]; then
@@ -89,6 +96,14 @@ jobs:
                   base=true
                   axvisor=true
                   ;;
+                formal-verification)
+                  formal=true
+                  ;;
+                all)
+                  base=true
+                  axvisor=true
+                  formal=true
+                  ;;
                 *)
                   echo "Unexpected container target: $MANUAL_TARGET" >&2
                   exit 1
@@ -98,6 +113,7 @@ jobs:
           else
             base="${FILTER_BASE:-false}"
             axvisor="${FILTER_AXVISOR:-false}"
+            formal="${FILTER_FORMAL:-false}"
             if [ "$base" = "true" ]; then
               axvisor=true
             fi
@@ -105,16 +121,18 @@ jobs:
 
           repository="${GITHUB_REPOSITORY,,}"
           any=false
-          if [ "$base" = "true" ] || [ "$axvisor" = "true" ]; then
+          if [ "$base" = "true" ] || [ "$axvisor" = "true" ] || [ "$formal" = "true" ]; then
             any=true
           fi
 
           {
             echo "base=${base}"
             echo "axvisor=${axvisor}"
+            echo "formal=${formal}"
             echo "any=${any}"
             echo "base_image=ghcr.io/${repository}-container"
             echo "axvisor_image=ghcr.io/${repository}-container-axvisor-lvz"
+            echo "formal_image=ghcr.io/${repository}-container-formal-verification"
           } >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
@@ -145,5 +163,15 @@ jobs:
           image_name: ${{ steps.plan.outputs.axvisor_image }}
           dockerfile: container/Dockerfile.axvisor-lvz
           cache_scope: container-axvisor-lvz
+          build_args: |
+            BASE_IMAGE=${{ steps.base.outputs.image_ref || format('{0}:latest', steps.plan.outputs.base_image) }}
+
+      - name: Publish formal verification container image
+        if: steps.plan.outputs.formal == 'true'
+        uses: ./.github/actions/publish-container
+        with:
+          image_name: ${{ steps.plan.outputs.formal_image }}
+          dockerfile: container/formal-verification/Dockerfile
+          cache_scope: container-formal-verification
           build_args: |
             BASE_IMAGE=${{ steps.base.outputs.image_ref || format('{0}:latest', steps.plan.outputs.base_image) }}

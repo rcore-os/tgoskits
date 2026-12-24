@@ -9,6 +9,7 @@ use uefi::{Status, boot::MemoryDescriptor};
 pub struct MemoryMapBuffer<const N: usize>([u8; N]);
 
 impl<const N: usize> MemoryMapBuffer<N> {
+    /// Creates a zero-initialized, 8-byte-aligned scratch buffer.
     pub const fn new() -> Self {
         Self([0; N])
     }
@@ -47,10 +48,12 @@ pub struct RawBootMemoryMap<'a> {
 }
 
 impl RawBootMemoryMap<'_> {
+    /// Returns the firmware-reported descriptor stride in bytes.
     pub fn descriptor_size(&self) -> usize {
         self.layout.desc_size
     }
 
+    /// Returns the firmware-reported memory-map descriptor version.
     pub fn descriptor_version(&self) -> u32 {
         self.layout.desc_version
     }

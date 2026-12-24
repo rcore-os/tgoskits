@@ -37,45 +37,75 @@ const ELF_RELOCATION_NONE: u32 = 0;
 /// Errors encountered while validating an EFI ELF image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum ElfError {
+    /// The input is shorter than the 64-byte ELF64 header.
     #[error("ELF image is too small")]
     TooSmall,
+    /// The ELF identification bytes do not contain the ELF magic value.
     #[error("invalid ELF magic")]
     BadMagic,
+    /// The image is not 64-bit ELF.
     #[error("only ELF64 is supported")]
     UnsupportedClass,
+    /// The image is not little-endian.
     #[error("only little-endian ELF images are supported")]
     UnsupportedEndian,
+    /// The ELF identification or header version is not the current version.
     #[error("unsupported ELF version")]
     UnsupportedVersion,
+    /// The image targets a different machine than the loader contract.
     #[error(
         "ELF e_machine={actual} does not match the loader target (expected e_machine={expected})"
     )]
-    UnsupportedMachine { actual: u16, expected: u16 },
+    UnsupportedMachine {
+        /// The `e_machine` value found in the ELF header.
+        actual: u16,
+        /// The `e_machine` value required by the loader target.
+        expected: u16,
+    },
+    /// An ELF header offset is outside the range addressable by the host.
     #[error("ELF header offset is outside the image")]
     HeaderRange,
+    /// The program-header table or one of its entries is outside the image.
     #[error("ELF program header table is outside the image")]
     ProgramHeaderRange,
+    /// The image contains no loadable `PT_LOAD` program headers.
     #[error("ELF image has no loadable segments")]
     LoadSegmentMissing,
+    /// A loadable segment has invalid sizes or file bounds, or overlaps another segment.
     #[error("invalid or overlapping ELF load segment")]
     SegmentRange,
+    /// A load-segment address range or page count overflows its representation.
     #[error("ELF load segment address overflows")]
     SegmentAddressOverflow,
+    /// The symbol or string table is outside the image, misaligned, or malformed.
     #[error("ELF symbol table is outside the image or malformed")]
     SymbolTableRange,
+    /// A loadable relocation section or its linker-defined table does not match loaded bytes.
     #[error("ELF relocation section does not match its loaded file range")]
     RelocationSectionRange,
+    /// A relocation target is outside a writable segment, misaligned, or overlaps its table,
+    /// or the layout maps virtual and physical addresses differently.
     #[error(
         "ELF relocation target is not an aligned write within a writable load segment disjoint \
          from relocation records"
     )]
     RelocationTargetRange,
+    /// The image contains a dynamic relocation kind or type unsupported by the target.
     #[error("ELF image uses an unsupported dynamic relocation")]
     UnsupportedRelocation,
+    /// The target's required EFI entry symbol is absent from the ELF symbol tables.
     #[error("required EFI entry symbol `{symbol}` is missing")]
-    EntrySymbolMissing { symbol: &'static str },
+    EntrySymbolMissing {
+        /// Name of the missing entry symbol required by the target.
+        symbol: &'static str,
+    },
+    /// The entry symbol does not resolve to an aligned, file-backed address in an
+    /// executable load segment.
     #[error("EFI entry symbol `{symbol}` is not in an executable load segment")]
-    EntryNotExecutable { symbol: &'static str },
+    EntryNotExecutable {
+        /// Name of the entry symbol that failed executable mapping.
+        symbol: &'static str,
+    },
 }
 
 impl ElfError {
@@ -95,11 +125,17 @@ impl ElfError {
 /// A validated ELF64 PT_LOAD segment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LoadSegment {
+    /// Offset of the segment's file-backed bytes in the ELF file.
     pub file_offset: u64,
+    /// Link-time virtual address at which the segment is mapped.
     pub virtual_address: u64,
+    /// Physical load address declared by the segment header.
     pub physical_address: u64,
+    /// Number of bytes copied from the ELF file into the segment.
     pub file_size: u64,
+    /// In-memory size of the segment, including zero-filled tail bytes.
     pub memory_size: u64,
+    /// ELF program-header permission flags, such as [`ELF_PF_X`].
     pub flags: u32,
 }
 

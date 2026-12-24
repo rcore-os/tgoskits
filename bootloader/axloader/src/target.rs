@@ -66,6 +66,7 @@ pub fn ranges_overlap(start: u64, size: u64, next_start: u64) -> bool {
     start.checked_add(size).is_none_or(|end| end > next_start)
 }
 
+/// x86-64 target contract with no fixed placement and no native relocation policy.
 pub const X86_64: TargetSpec = TargetSpec {
     arch_name: "x86_64",
     machine: 62,
@@ -83,6 +84,9 @@ pub const RISCV64_EFI: TargetSpec = TargetSpec {
     link_address: None,
 };
 
+/// Fixed-placement LoongArch64 EFI target contract used by the `arceos-efi` frontend.
+///
+/// Images link at `0xffff_ffff_8000_0000` and load physically at `0x20_0000`.
 pub const LOONGARCH64_EFI: TargetSpec = TargetSpec {
     arch_name: "loongarch64",
     machine: 258,
@@ -103,18 +107,23 @@ pub const LOONGARCH64_UEFI: TargetSpec = TargetSpec {
     link_address: None,
 };
 
+/// Loader target contract for the current UEFI RISC-V 64 build.
 #[cfg(all(target_os = "uefi", target_arch = "riscv64"))]
 pub const CURRENT: TargetSpec = RISCV64_EFI;
 
+/// Loader target contract for the current UEFI x86-64 build.
 #[cfg(all(target_os = "uefi", target_arch = "x86_64"))]
 pub const CURRENT: TargetSpec = X86_64;
 
+/// Loader target contract for the current UEFI LoongArch64 build.
 #[cfg(all(target_os = "uefi", target_arch = "loongarch64"))]
 pub const CURRENT: TargetSpec = LOONGARCH64_UEFI;
 
+/// Loader target contract for the current non-UEFI LoongArch64 build.
 #[cfg(all(not(target_os = "uefi"), target_arch = "loongarch64"))]
 pub const CURRENT: TargetSpec = LOONGARCH64_EFI;
 
+/// Loader target contract used as the default for unmatched build targets.
 #[cfg(not(any(target_os = "uefi", target_arch = "loongarch64",)))]
 pub const CURRENT: TargetSpec = X86_64;
 

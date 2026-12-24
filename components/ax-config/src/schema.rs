@@ -10,13 +10,20 @@ use crate::{CommonDefaults, ConfigError, LogicalCpuList, RuntimeEnv, resolve_run
 #[serde(default)]
 pub struct CommonConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// Optional target triple or target specification path.
     pub target: Option<String>,
+    /// Ordered Cargo feature names to enable.
     pub features: Vec<String>,
+    /// Complete rustc arguments retained in order.
     pub rustflags: Vec<String>,
+    /// Environment overrides keyed by variable name.
     pub env: BTreeMap<String, String>,
+    /// Logging threshold selected for the final configuration.
     pub log: LogLevel,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// Optional upper bound on logical CPU capacity.
     pub max_cpu_num: Option<usize>,
+    /// Explicit runtime overrides resolved against environment and defaults.
     pub runtime: RuntimeOptions,
 }
 
@@ -46,10 +53,15 @@ pub struct RuntimeOptions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum LogLevel {
+    /// Most verbose diagnostic trace output.
     Trace,
+    /// Developer-oriented diagnostic messages.
     Debug,
+    /// Informational runtime messages.
     Info,
+    /// Warnings and errors; the default threshold.
     Warn,
+    /// Errors only.
     Error,
 }
 

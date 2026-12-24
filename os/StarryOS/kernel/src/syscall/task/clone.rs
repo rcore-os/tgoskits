@@ -10,13 +10,13 @@ use starry_signal::Signo;
 use super::schedule_abi::fork_schedule_policy;
 use crate::{
     StarryError, StarryResult,
-    file::{FD_TABLE, PidFd, PreparedFileDescriptor, prepare_file_like},
+    file::{PidFd, PreparedFileDescriptor, prepare_child_file_table, prepare_file_like},
     mm::{MmHandle, VmMutPtr, copy_from_kernel},
     sync::RawSpinLock,
     task::{
         PidIdentity, PidReservation, PidReservationKind, ProcessData, ProcessDataInit,
-        ProcessImage, Tgid, Thread, Tid, TidNumber, UserThreadInitialSchedulerState,
-        UserThreadOptions, new_user_task, prepare_user_thread,
+        ProcessImage, StagedUserTask, Tgid, Thread, Tid, TidNumber, UserTaskRef,
+        UserThreadInitialSchedulerState, UserThreadOptions, new_user_task, prepare_user_thread,
     },
 };
 
@@ -175,6 +175,11 @@ impl CloneArgs {
         if flags.contains(CloneFlags::NEWNS | CloneFlags::FS) {
             return Err(StarryError::InvalidInput);
         }
+        if flags.contains(CloneFlags::NEWUSER)
+            && flags.intersects(CloneFlags::FS | CloneFlags::THREAD)
+        {
+            return Err(StarryError::InvalidInput);
+        }
         // A thread must remain in the PID namespace of its thread group.
         // CLONE_PARENT only changes parentage, so Linux permits it with
         // CLONE_NEWPID. clone3 separately requires a zero exit signal when
@@ -266,9 +271,28 @@ impl CloneArgs {
         let curr = current;
         let curr_thread = curr.as_thread();
         let old_proc_data = &curr_thread.proc_data;
-        if flags.contains(CloneFlags::NEWCGROUP) && !curr_thread.cred().has_cap_sys_admin() {
+        let parent_cred = curr_thread.cred();
+        let child_cred = if flags.contains(CloneFlags::NEWUSER) {
+            let context = ax_fs_ng::vfs::current_fs_context();
+            let context = context.lock();
+            let namespace_root = context.mount_namespace().pin_root()?;
+            if !context.root_dir().ptr_eq(&namespace_root) {
+                return Err(StarryError::OperationNotPermitted);
+            }
+            drop(context);
+            parent_cred.prepare_new_user_namespace()?
+        } else {
+            parent_cred.clone()
+        };
+        if flags.contains(CloneFlags::NEWCGROUP)
+            && !(parent_cred.has_cap_sys_admin()
+                || (flags.contains(CloneFlags::NEWUSER)
+                    && child_cred.has_local_cap(linux_raw_sys::general::CAP_SYS_ADMIN)))
+        {
             return Err(StarryError::OperationNotPermitted);
         }
+        let scheduling = curr_thread.scheduling_state();
+        let child_timer_slack_ns = scheduling.timer_slack_ns();
         let (child_policy, child_reset_on_fork) =
             fork_schedule_policy(curr.base_policy(), curr.reset_on_fork())?;
         let child_nice = match child_policy {
@@ -282,6 +306,7 @@ impl CloneArgs {
             curr.affinity(),
             child_reset_on_fork,
         );
+        drop(scheduling);
 
         #[cfg(target_arch = "riscv64")]
         let child_fp_state = {
@@ -295,7 +320,10 @@ impl CloneArgs {
         let target_pid_ns = if flags.contains(CloneFlags::THREAD) {
             parent_pid_ns.clone()
         } else if flags.contains(CloneFlags::NEWPID) {
-            crate::namespace::PidNamespace::new_child(parent_pid_ns.clone())
+            crate::namespace::PidNamespace::new_child(
+                parent_pid_ns.clone(),
+                child_cred.user_namespace().clone(),
+            )
         } else {
             old_proc_data
                 .nsproxy
@@ -339,7 +367,7 @@ impl CloneArgs {
         };
         let mut cgroup_guard = match (child_kind, requested_cgroup) {
             (ax_cgroup::CgroupChildKind::Process, Some(target)) => {
-                crate::cgroup::begin_process_at(target, &identity)?
+                crate::cgroup::begin_process_at(current, target, &identity)?
             }
             (kind, None) => crate::cgroup::begin_task(old_proc_data, &identity, kind)?,
             (ax_cgroup::CgroupChildKind::Thread, Some(_)) => {
@@ -352,16 +380,13 @@ impl CloneArgs {
         } else {
             let mut nsproxy = old_proc_data.nsproxy.lock_irqsave().clone_all();
             if flags.contains(CloneFlags::NEWUTS) {
-                nsproxy.unshare_uts();
+                nsproxy.unshare_uts(child_cred.user_namespace().clone());
             }
             if flags.contains(CloneFlags::NEWIPC) {
                 nsproxy.unshare_ipc();
             }
             if flags.contains(CloneFlags::NEWNET) {
-                nsproxy.unshare_net();
-            }
-            if flags.contains(CloneFlags::NEWUSER) {
-                nsproxy.unshare_user(curr_thread.cred().euid)?;
+                nsproxy.unshare_net(child_cred.user_namespace().clone());
             }
             if flags.contains(CloneFlags::NEWCGROUP) {
                 nsproxy.unshare_cgroup(child_cgroup.clone());
@@ -453,42 +478,35 @@ impl CloneArgs {
             proc_data
         };
 
+        // Keep the uninstalled file-table preparation in this syscall frame
+        // until publication, so rollback does not depend on task reaping.
+        let prepared_files = prepare_child_file_table(flags.contains(CloneFlags::FILES))?;
         let mut scope = Scope::new();
-        let current_fd_table = crate::file::current_fd_table();
-        if flags.contains(CloneFlags::FILES) {
-            // Synchronize with close_all_fds: holding a read lock ensures
-            // close_all_fds either observes our strong-count increment or
-            // blocks until the new thread has installed the shared Arc.
-            let _guard = current_fd_table.read();
-            FD_TABLE
-                .scope_mut(&mut scope)
-                .clone_from(&crate::file::new_file_table_scope(current_fd_table.clone()));
-        } else {
-            FD_TABLE
-                .scope_mut(&mut scope)
-                .clone_from(&crate::file::clone_file_table_scope(&current_fd_table));
-        }
 
         if flags.contains(CloneFlags::FS) {
             *FS_CONTEXT.scope_mut(&mut scope) = FS_CONTEXT.clone_current();
         } else {
             let mut fs_context = ax_fs_ng::vfs::current_fs_context().lock().clone();
             if flags.contains(CloneFlags::NEWNS) {
-                fs_context.unshare_mount_namespace()?;
+                crate::namespace::unshare_mount_namespace(
+                    &mut fs_context,
+                    child_cred.user_namespace().clone(),
+                )?;
             }
             *FS_CONTEXT.scope_mut(&mut scope) = Some(FsContextScope::new(fs_context));
         }
 
-        let parent_cred = Some(curr_thread.cred());
         let thr = Thread::new(
             identity.clone(),
             tid_lease,
             new_proc_data.clone(),
-            parent_cred,
+            Some(child_cred),
             curr_thread.signal().blocked(),
             scope,
-        )?;
+        )?
+        .with_inherited_timer_slack(child_timer_slack_ns);
         thr.set_nice(child_nice);
+        thr.inherit_io_priority(curr_thread, flags.contains(CloneFlags::IO))?;
         if flags.contains(CloneFlags::CHILD_CLEARTID) {
             thr.set_clear_child_tid(child_tid);
         }
@@ -551,20 +569,25 @@ impl CloneArgs {
             .map(|prepared| prepared.publish().ok_or(StarryError::WouldBlock))
             .transpose()?;
 
-        staged_task.with_task(|task| {
-            publish_clone(curr_thread, task.as_thread(), || {
+        publish_staged_clone(
+            curr_thread,
+            &staged_task,
+            prepared_files,
+            || {
                 // PID publication is the final fallible visibility edge.
                 let published_identity = reservation.publish()?;
                 debug_assert!(Arc::ptr_eq(&published_identity, &identity));
+                Ok(())
+            },
+            |task| {
                 if let Some(published) = published_fork {
                     let process = published.commit();
                     debug_assert!(Arc::ptr_eq(&process, &new_proc_data.proc));
                 }
                 task.as_thread().attach_pid_task(task);
                 new_proc_data.proc.add_thread(root_tid);
-                Ok(())
-            })
-        })?;
+            },
+        )?;
         if let Some(pidfd) = prepared_pidfd.take() {
             pidfd.install();
         }
@@ -654,6 +677,31 @@ fn publish_clone(
     }
     child.inherit_security(parent)?;
     publish()
+}
+
+/// Publishes a staged task's PID before transferring its prepared file owner.
+///
+/// The fallible PID edge runs under the same thread-group publication guard as
+/// `publish_clone`; only after it succeeds is the owner installed, followed by
+/// non-fallible topology completion and PID-task attachment.
+fn publish_staged_clone(
+    parent: &Thread,
+    staged: &StagedUserTask,
+    owner: crate::file::PreparedFileTable,
+    publish_pid: impl FnOnce() -> StarryResult<()>,
+    finish: impl FnOnce(&UserTaskRef),
+) -> StarryResult<()> {
+    // Keep a failed preparation outside the publication closure. Cancelling
+    // its shared lease can close files and must run after the gate unlocks.
+    let mut owner = Some(owner);
+    staged.with_task(|task| {
+        publish_clone(parent, task.as_thread(), || {
+            publish_pid()?;
+            staged.install_file_table(owner.take().expect("clone file table not yet installed"));
+            finish(task);
+            Ok(())
+        })
+    })
 }
 
 fn map_task_creation_error(error: ax_std::os::arceos::task::thread::TaskError) -> StarryError {
@@ -756,34 +804,17 @@ mod axtests {
     use alloc::sync::Arc;
 
     use super::CloneTransaction;
-    use crate::task::{PidReservation, PidReservationKind, Tgid, Tid};
+    use crate::task::{
+        PidReservation, PidReservationKind, ROOT_PID_NS, Tgid, Tid, new_test_user_thread,
+    };
 
     #[axtest::axtest]
     fn clone_publication_refreshes_security_after_preparation() {
-        use crate::task::{ROOT_PID_NS, Thread};
-        let make_thread = || {
-            let reservation =
-                PidReservation::reserve(&ROOT_PID_NS, PidReservationKind::ProcessLeader).unwrap();
-            let identity = reservation.identity();
-            let tid = identity.acquire_role::<Tid>().unwrap();
-            let tgid = identity.acquire_role::<Tgid>().unwrap();
-            let process = crate::task::new_test_process_data(identity.clone(), tgid);
-            let thread = Thread::new(
-                identity,
-                tid,
-                process,
-                None,
-                Default::default(),
-                scope_local::Scope::new(),
-            )
-            .unwrap();
-            (reservation, thread)
-        };
         // The synthetic parent must not be global init, which rejects SIGKILL.
         let _init_reservation =
             PidReservation::reserve(&ROOT_PID_NS, PidReservationKind::ProcessLeader).unwrap();
-        let (_parent_reservation, parent) = make_thread();
-        let (_child_reservation, child) = make_thread();
+        let (_parent_reservation, parent) = new_test_user_thread(scope_local::Scope::new());
+        let (_child_reservation, child) = new_test_user_thread(scope_local::Scope::new());
         child.set_seccomp_state(parent.seccomp_state());
         // A completed TSYNC may update the parent while clone is preparing
         // private execution resources and the child is absent from its scan.
@@ -830,6 +861,173 @@ mod axtests {
             interrupted.unwrap_err().linux_errno(),
             syscalls::Errno::EINTR
         );
+    }
+
+    #[axtest::axtest]
+    fn failed_clone_publication_releases_prepared_files_with_staged_task_retained() {
+        use axpoll::Pollable;
+
+        use crate::{
+            StarryError,
+            file::{
+                FD_TABLE, FileDescriptor, FileLike, FileTableScope, Pipe, prepare_child_file_table,
+                prepare_private_file_table,
+            },
+            task::{UserThreadOptions, current_user_task, prepare_user_thread},
+        };
+
+        let parent_files = FileTableScope::try_new().unwrap();
+        let parent_table = parent_files.table();
+        let (read_end, write_end) = Pipe::new();
+        let write_end = Arc::new(write_end);
+        let descriptor: Arc<dyn FileLike> = Arc::new(read_end);
+        assert!(
+            parent_table
+                .write()
+                .add(FileDescriptor {
+                    inner: descriptor.clone(),
+                    cloexec: true,
+                })
+                .is_ok()
+        );
+        let mut parent_scope = scope_local::Scope::new();
+        *FD_TABLE.scope_mut(&mut parent_scope) = Some(parent_files);
+        let (parent_reservation, parent_thread) = new_test_user_thread(parent_scope);
+        let parent_task = prepare_user_thread(
+            move || {
+                let parent = current_user_task();
+                let (child_reservation, child) = new_test_user_thread(scope_local::Scope::new());
+                let staged = prepare_user_thread(
+                    || panic!("a failed clone must never activate its staged child"),
+                    child,
+                    UserThreadOptions::new("failed-files-clone").unwrap(),
+                )
+                .unwrap()
+                .stage()
+                .unwrap();
+
+                // This is the CLONE_FILES lease held by the clone syscall
+                // frame. The staged task remains alive after the injected
+                // publication error, just as a retained diagnostic handle may.
+                let prepared_files = prepare_child_file_table(true).unwrap();
+                assert!(Arc::ptr_eq(&parent_table, &prepared_files.table()));
+                let publish_error = super::publish_staged_clone(
+                    parent.as_thread(),
+                    &staged,
+                    prepared_files,
+                    || Err(StarryError::Interrupted),
+                    |_| panic!("failed PID publication must not finish clone topology"),
+                );
+                assert_eq!(
+                    publish_error.unwrap_err().linux_errno(),
+                    StarryError::Interrupted.linux_errno()
+                );
+
+                staged.with_task(|child| {
+                    assert_eq!(
+                        child.state(),
+                        ax_std::os::arceos::task::thread::ThreadState::New
+                    );
+                    assert!(
+                        child.as_thread().fd_table().is_none(),
+                        "failed staged task retained an installed file owner"
+                    );
+                });
+                assert!(
+                    prepare_private_file_table(None).unwrap().is_none(),
+                    "the parent's table must be private after failed clone rollback"
+                );
+                assert!(Arc::ptr_eq(&parent_table, &crate::file::current_fd_table()));
+                let table = parent_table.read();
+                let retained = table
+                    .get(0)
+                    .expect("parent descriptor must remain installed");
+                assert!(Arc::ptr_eq(&retained.inner, &descriptor));
+                assert!(retained.cloexec);
+                drop(table);
+                drop(staged);
+                drop(child_reservation);
+
+                // Reuse the same real task fixture to exercise the exact
+                // close_all_fds hook used by do_exit. A shared sibling may
+                // detach first without closing the parent's descriptor; the
+                // final owner then closes it and the writer observes EPIPE.
+                drop(descriptor);
+                let (sibling_reservation, sibling) =
+                    new_test_user_thread(scope_local::Scope::new());
+                let sibling_table = parent_table.clone();
+                let sibling_write_end = write_end.clone();
+                let staged_sibling = prepare_user_thread(
+                    move || {
+                        let current = current_user_task();
+                        let thread = current.as_thread();
+                        let snapshot = thread
+                            .fd_table()
+                            .expect("shared sibling must start with the inherited table");
+                        assert!(Arc::ptr_eq(&snapshot, &sibling_table));
+                        crate::file::close_all_fds();
+                        assert!(
+                            thread.fd_table().is_none(),
+                            "close_all_fds must detach the exiting task's scope"
+                        );
+                        assert_eq!(snapshot.read().count(), 1);
+                        assert!(
+                            !sibling_write_end.poll().contains(axpoll::IoEvents::ERR),
+                            "a shared sibling close must not close the final pipe reader"
+                        );
+                    },
+                    sibling,
+                    UserThreadOptions::new("fd-owner-exit-sibling").unwrap(),
+                )
+                .unwrap()
+                .stage()
+                .unwrap();
+                let sibling_files = prepare_child_file_table(true).unwrap();
+                assert!(Arc::ptr_eq(&parent_table, &sibling_files.table()));
+                // This fixture does not run the Linux PID exit transaction,
+                // so leave its PID reservation private through task execution.
+                staged_sibling.install_file_table(sibling_files);
+                let sibling_task = staged_sibling.activate();
+                let retained_sibling = sibling_task.clone();
+                assert_eq!(sibling_task.join(), 0);
+                assert!(
+                    retained_sibling.as_thread().fd_table().is_none(),
+                    "a retained exited task must expose no attached fd table"
+                );
+                drop(sibling_reservation);
+                assert!(
+                    prepare_private_file_table(None).unwrap().is_none(),
+                    "the parent's table becomes private after its sibling exits"
+                );
+                assert!(
+                    !write_end.poll().contains(axpoll::IoEvents::ERR),
+                    "the parent remains the final open pipe reader"
+                );
+
+                crate::file::close_all_fds();
+                assert!(
+                    parent.as_thread().fd_table().is_none(),
+                    "the final task's exit hook must detach its fd owner"
+                );
+                assert!(
+                    write_end.poll().contains(axpoll::IoEvents::ERR),
+                    "the last owner close must be visible to the pipe writer"
+                );
+                assert_eq!(
+                    parent_table.read().count(),
+                    0,
+                    "final close must empty the retained table snapshot"
+                );
+            },
+            parent_thread,
+            UserThreadOptions::new("parent-files-clone-test").unwrap(),
+        )
+        .unwrap()
+        .stage()
+        .unwrap()
+        .activate();
+        assert_eq!(parent_task.join(), 0);
+        drop(parent_reservation);
     }
 
     #[axtest::axtest]

@@ -7,7 +7,9 @@ use ax_atomic::{AtomicPtr, AtomicU32};
 /// Borrowed lock-class storage from an external fixed-layout wrapper.
 #[derive(Clone, Copy)]
 pub struct LockClass<'lock> {
+    /// Atomic lock-class identifier assigned when the lock is registered.
     pub class_id: &'lock AtomicU32,
+    /// Atomic source-location key identifying the lock class.
     pub class_key: &'lock AtomicPtr<Location<'static>>,
 }
 

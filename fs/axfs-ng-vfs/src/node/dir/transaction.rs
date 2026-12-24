@@ -16,6 +16,7 @@ impl NameKey {
         Self(name.as_str().into())
     }
 
+    /// Returns the canonical name spelling used to identify the native slot.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -50,14 +51,17 @@ pub struct CanonicalSlot<'a> {
 }
 
 impl CanonicalSlot<'_> {
+    /// Returns the directory node that owns this slot.
     pub fn directory(&self) -> &DirNode {
         self.directory
     }
 
+    /// Returns the parent directory entry that owns this slot.
     pub fn parent(&self) -> &DirEntry {
         &self.parent
     }
 
+    /// Returns the canonical name key of this slot.
     pub fn key(&self) -> &NameKey {
         &self.key
     }
@@ -67,6 +71,7 @@ impl CanonicalSlot<'_> {
         self.spelling
     }
 
+    /// Returns the entry occupying this slot, or `None` if the slot is vacant.
     pub fn entry(&self) -> Option<&DirEntry> {
         self.entry.as_ref()
     }
@@ -77,11 +82,14 @@ impl CanonicalSlot<'_> {
 #[derive(Debug)]
 #[must_use]
 pub struct NamespaceOutcome<E> {
+    /// The native slot mutation observed by this transaction step.
     pub effect: E,
+    /// Completion of the operation; an error does not undo a committed effect.
     pub status: VfsResult<()>,
 }
 
 impl<E> NamespaceOutcome<E> {
+    /// Creates an outcome with the given effect and a failed completion.
     pub const fn rejected(effect: E, error: VfsError) -> Self {
         Self {
             effect,
@@ -89,6 +97,7 @@ impl<E> NamespaceOutcome<E> {
         }
     }
 
+    /// Creates an outcome with the given effect and successful completion.
     pub const fn committed(effect: E) -> Self {
         Self {
             effect,
@@ -100,8 +109,11 @@ impl<E> NamespaceOutcome<E> {
 /// What happened to an initially vacant install slot.
 #[derive(Debug)]
 pub enum InstallEffect {
+    /// No directory entry was installed in the slot.
     Unchanged,
+    /// The exact newly installed entry is bound in the slot.
     Installed(DirEntry),
+    /// The backend could not prove whether an entry is installed in the slot.
     Indeterminate,
 }
 
@@ -119,10 +131,14 @@ impl NamespaceOutcome<InstallEffect> {
 /// What happened to the selected removal slot.
 #[derive(Debug)]
 pub enum RemoveEffect {
+    /// No directory entry was removed from the slot.
     Unchanged,
+    /// The selected binding was removed, leaving the slot vacant.
     Removed,
     /// The removed binding exposed a distinct, proven object at the same slot.
     Revealed(DirEntry),
+    /// The backend could not prove whether the selected binding remains or what
+    /// replaced it.
     Indeterminate,
 }
 
@@ -130,16 +146,24 @@ pub enum RemoveEffect {
 /// to the exact preselected objects, not inode numbers or fresh lookups.
 #[derive(Debug)]
 pub enum SlotAfter {
+    /// The slot is vacant after the rename.
     Absent,
+    /// The slot holds the exact source entry selected before the rename.
     Source,
+    /// The slot holds the exact target entry selected before the rename.
     Target,
+    /// The slot holds a distinct new binding reported by the backend.
     New(DirEntry),
+    /// The backend could not prove the slot's occupant after the rename.
     Indeterminate,
 }
 
+/// Authoritative occupants of the source and target slots after a rename.
 #[derive(Debug)]
 pub struct RenameEffect {
+    /// Occupant of the source slot after the rename.
     pub source: SlotAfter,
+    /// Occupant of the target slot after the rename.
     pub target: SlotAfter,
 }
 
@@ -147,6 +171,9 @@ pub struct RenameEffect {
 /// guard, update the VFS cache directly, or report success for unknown effects.
 /// Return newly installed objects even if later metadata work fails.
 pub trait NamespaceDirMutOps: Send + Sync {
+    /// Creates a new entry in the selected vacant slot.
+    ///
+    /// Report the exact installed entry even when `status` reports a later failure.
     fn create_in(
         &self,
         _txn: &mut NamespaceWrite<'_>,
@@ -157,6 +184,9 @@ pub trait NamespaceDirMutOps: Send + Sync {
         NamespaceOutcome::rejected(InstallEffect::Unchanged, VfsError::OperationNotSupported)
     }
 
+    /// Adds a hard-link binding for `source` in the selected vacant slot.
+    ///
+    /// Report the exact installed entry even when `status` reports a later failure.
     fn link_in(
         &self,
         _txn: &mut NamespaceWrite<'_>,
@@ -166,6 +196,9 @@ pub trait NamespaceDirMutOps: Send + Sync {
         NamespaceOutcome::rejected(InstallEffect::Unchanged, VfsError::OperationNotSupported)
     }
 
+    /// Removes the selected binding from `slot`.
+    ///
+    /// Report the exact effect even when `status` reports a later failure.
     fn unlink_in(
         &self,
         _txn: &mut NamespaceWrite<'_>,
@@ -174,6 +207,9 @@ pub trait NamespaceDirMutOps: Send + Sync {
         NamespaceOutcome::rejected(RemoveEffect::Unchanged, VfsError::OperationNotSupported)
     }
 
+    /// Applies a rename between the preselected source and target slots.
+    ///
+    /// Report the exact final occupants even when `status` reports a later failure.
     fn rename_in(
         &self,
         _txn: &mut NamespaceWrite<'_>,

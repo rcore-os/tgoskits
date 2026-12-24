@@ -25,35 +25,21 @@ use super::{
     },
     mount_table_node,
     schema::{NamespaceEntry, ThreadDirectoryKind, ThreadEntry},
-    status::render_thread_status,
+    status::ProcStatusFile,
+    user_namespace::{IdMapKind, id_map_node},
 };
 use crate::{
-    file::{FD_TABLE, MountTableFormat, PidFd},
+    file::{MountTableFormat, PidFd},
     pseudofs::{
         NodeOpsMux, RwFile, SeqObject, SimpleFile, SimpleFileOperation, SpecialFsFile,
         static_dir::{FIRST_CHILD, make_entry, mode, set_mode},
     },
     task::{
-        AX_FILE_LIMIT, Cred, PidNumber, PidView, Process, ROOT_PID_NS, Thread, Tid, UserTaskRef,
-        WeakUserTaskRef, current_user_task, get_zombie_cred,
+        PidNumber, PidView, Process, ROOT_PID_NS, Tid, UserTaskRef, WeakUserTaskRef,
+        current_user_task, get_zombie_cred,
     },
 };
 
-/// Linux `new_idmap_permitted`: without the capability in the initial user
-/// namespace, a writer may map only its own id.
-fn may_map_id(
-    outside: u32,
-    count: u32,
-    own_id: impl Fn(&Cred) -> u32,
-    privileged: impl Fn(&Cred) -> bool,
-) -> bool {
-    let writer = current_user_task();
-    let thread = writer.as_thread();
-    let cred = thread.cred();
-    let cred: &Cred = &cred;
-    (count == 1 && outside == own_id(cred))
-        || (privileged(cred) && thread.proc_data.namespace_snapshot().in_initial_user_ns())
-}
 struct ProcessTaskDir {
     inodes: Arc<ProcInodes>,
     process: Weak<Process>,
@@ -158,26 +144,30 @@ fn fd_name_batch(
         return Vec::new();
     };
     let limit = limit.min(PROC_DIR_BATCH);
-    if first >= AX_FILE_LIMIT || limit == 0 {
+    if limit == 0 {
         return Vec::new();
     }
     let Ok(Some(task)) = upgrade_proc_task(task) else {
         return Vec::new();
     };
+    let Some(table) = task.as_thread().fd_table() else {
+        return Vec::new();
+    };
     let mut copied = [0usize; PROC_DIR_BATCH];
     let mut count = 0;
     {
-        let table = task.as_thread().clone_scope_item(&FD_TABLE);
         let table = table.read();
-        for fd in first..AX_FILE_LIMIT {
-            if table.get(fd).is_none() {
-                continue;
-            }
+        let Some(last) = table.last_id() else {
+            return Vec::new();
+        };
+        let mut cursor = first;
+        while count < limit && cursor <= last {
+            let Some(fd) = table.next_installed_in_range(cursor, last) else {
+                break;
+            };
             copied[count] = fd;
             count += 1;
-            if count == limit {
-                break;
-            }
+            cursor = fd + 1;
         }
     }
     copied[..count]
@@ -190,7 +180,9 @@ fn fd_end_cookie(task: &WeakUserTaskRef) -> u64 {
     let Ok(Some(task)) = upgrade_proc_task(task) else {
         return FIRST_CHILD;
     };
-    let table = task.as_thread().clone_scope_item(&FD_TABLE);
+    let Some(table) = task.as_thread().fd_table() else {
+        return FIRST_CHILD;
+    };
     table
         .read()
         .last_id()
@@ -248,11 +240,12 @@ impl ProcDirOps for ThreadFdInfoDir {
         let fs = self.inodes.fs.clone();
         let task = require_lookup_task(&self.task, access)?;
         let fd = parse_number(name)? as usize;
-        let fd_table = task.as_thread().clone_scope_item(&FD_TABLE);
+        let fd_table = task.as_thread().fd_table().ok_or(VfsError::NotFound)?;
         // Sampling the file and its installation token happens in one short
         // critical section; the token keeps a closed or reused fd from
         // inheriting the previous installation's identity.
-        let (file, slot) = fd_table.proc_descriptor(fd).ok_or(VfsError::NotFound)?;
+        let (file, slot) =
+            crate::file::sample_proc_descriptor(&fd_table, fd).ok_or(VfsError::NotFound)?;
         let pidfd = file.downcast_ref::<PidFd>().map(PidFd::identity);
         access.defer_drop((file, fd_table));
         let identity_kind = ProcInodeKind::FdInfoSlot(self.kind, fd);
@@ -346,6 +339,21 @@ impl ProcDirOps for NsDir {
     }
 }
 
+fn cgroup_file(
+    fs: Arc<crate::pseudofs::SimpleFs>,
+    group: Arc<crate::task::PidIdentity>,
+) -> Arc<SimpleFile> {
+    SimpleFile::new_regular(fs, move || {
+        let namespaces = current_user_task()
+            .as_thread()
+            .proc_data
+            .namespace_snapshot();
+        let reader_root = namespaces.cgroup_ns.lock_irqsave().root();
+        let membership = group.cgroup_snapshot().ok_or(VfsError::NotFound)?;
+        Ok(membership.proc_line(&reader_root))
+    })
+}
+
 struct ThreadDir {
     inodes: Arc<ProcInodes>,
     task: Option<WeakUserTaskRef>,
@@ -415,7 +423,9 @@ impl ProcDirOps for ThreadDir {
     }
 
     fn child_binding(&self, name: &str) -> Option<ProcBinding> {
-        if name == TASK_ENTRY && matches!(self.kind, ThreadDirectoryKind::Process) {
+        if matches!(name, TASK_ENTRY | "cgroup")
+            && matches!(self.kind, ThreadDirectoryKind::Process)
+        {
             Some(ProcBinding::Group(self.process.clone()))
         } else {
             self.task.map(ProcBinding::Task)
@@ -429,12 +439,29 @@ impl ProcDirOps for ThreadDir {
         access: NamespaceAccess<'_>,
     ) -> VfsResult<DirEntry> {
         let fs = self.inodes.fs.clone();
-        if matches!(self.kind, ThreadDirectoryKind::Process) && name == TASK_ENTRY {
+        if matches!(self.kind, ThreadDirectoryKind::Process)
+            && matches!(name, TASK_ENTRY | "cgroup")
+        {
             let process = self.process.upgrade().ok_or(VfsError::NotFound)?;
             let pid = process.identity();
             let task = pid.live_task();
             let owner = proc_directory_owner(task.as_ref(), &process);
             access.defer_drop((process, task));
+            // Both the task directory and the process membership remain
+            // available while the group is a zombie awaiting reap.
+            if name == "cgroup" {
+                let bits = ThreadEntry::Cgroup.mode();
+                let node = self.inodes.node(
+                    &pid,
+                    ProcInodeKind::ThreadChild(self.kind, ThreadEntry::Cgroup),
+                    NodeType::RegularFile,
+                    bits,
+                    None,
+                )?;
+                let entry = make_entry(node.file(cgroup_file(fs, pid)), reference);
+                set_mode(&entry, bits, owner)?;
+                return Ok(entry);
+            }
             let identity = self.inodes.node(
                 &pid,
                 ProcInodeKind::TaskDirectory,
@@ -481,10 +508,16 @@ impl ProcDirOps for ThreadDir {
             ThreadEntry::Statm => {
                 SimpleFile::new_regular(fs, move || render_thread_statm(&task_ref)).into()
             }
-            ThreadEntry::Status => {
-                let view = self.view.clone();
-                SimpleFile::new_regular(fs, move || render_thread_status(&task_ref, &view)).into()
-            }
+            ThreadEntry::Status => SpecialFsFile::new_regular_with_perm(
+                fs,
+                ProcStatusFile {
+                    task: task_ref,
+                    view: self.view.clone(),
+                    observer: None,
+                },
+                mode(bits),
+            )
+            .into(),
             ThreadEntry::OomScoreAdj => SimpleFile::new_regular(
                 fs,
                 RwFile::new(move |req| match req {
@@ -652,174 +685,10 @@ impl ProcDirOps for ThreadDir {
                 )
                 .into()
             }
-            ThreadEntry::UidMap => SimpleFile::new_regular(
-                fs,
-                RwFile::new(move |req| match req {
-                    SimpleFileOperation::Read => {
-                        let task = require_proc_task(&task_ref)?;
-                        let thr = task.as_thread();
-                        let cred = thr.cred();
-                        let content = if thr.uid_map_written() || cred.euid != 65534 {
-                            format!("         0  {:>10} 4294967295\n", cred.uid)
-                        } else {
-                            "\n".to_string()
-                        };
-                        Ok(Some(content.into_bytes()))
-                    }
-                    SimpleFileOperation::Write(data) => {
-                        let input =
-                            core::str::from_utf8(data).map_err(|_| VfsError::InvalidInput)?;
-                        // Linux uid_map format: <lower_uid> <upper_uid> <count>
-                        // Maps UIDs in the parent namespace (lower_uid..lower_uid+count)
-                        // to UIDs in this namespace (upper_uid..upper_uid+count).
-                        //
-                        // StarryOS simplified semantics: we do not maintain namespace
-                        // UID mappings; instead we directly set the thread's credentials
-                        // to the upper_uid value (the UID this namespace wants to see).
-                        // For the common `0 0 1` case (map root to root) this is correct.
-                        // For non-trivial mappings this is an intentional simplification
-                        // — StarryOS does not implement full user namespacing.
-                        let parts: Vec<&str> = input.split_whitespace().collect();
-                        if parts.len() >= 3 {
-                            let _mapped: u32 =
-                                parts[0].parse().map_err(|_| VfsError::InvalidInput)?;
-                            let orig: u32 = parts[1].parse().map_err(|_| VfsError::InvalidInput)?;
-                            let count: u32 =
-                                parts[2].parse().map_err(|_| VfsError::InvalidInput)?;
-                            if !may_map_id(orig, count, |cred| cred.euid, Cred::has_cap_setuid) {
-                                return Err(VfsError::OperationNotPermitted);
-                            }
-                            let task = require_proc_task(&task_ref)?;
-                            let thr = task.as_thread();
-                            let mut cred = (*thr.cred()).clone();
-                            cred.uid = orig;
-                            cred.euid = orig;
-                            cred.suid = orig;
-                            cred.fsuid = orig;
-                            if orig == 0 {
-                                let mask = Cred::cap_mask();
-                                cred.cap_permitted = mask;
-                                cred.cap_effective = mask;
-                                cred.cap_bounding = mask;
-                            } else {
-                                cred.cap_permitted = 0;
-                                cred.cap_effective = 0;
-                                cred.cap_ambient = 0;
-                            }
-                            cred.sanitize_capabilities();
-                            Thread::set_cred(thr, cred);
-                            thr.set_uid_map_written(true);
-                            // Mark the user namespace as UID-mapped so
-                            // getuid/geteuid/getresuid return the mapped
-                            // value instead of 65534 (nobody).
-                            let proc_data = &thr.proc_data;
-                            let update = proc_data.namespace_update();
-                            let nsproxy = update.snapshot();
-                            nsproxy.user_ns.lock_irqsave().uid_mapped = true;
-                        }
-                        Ok(None)
-                    }
-                }),
-            )
-            .into(),
-            ThreadEntry::GidMap => SimpleFile::new_regular(
-                fs,
-                RwFile::new(move |req| match req {
-                    SimpleFileOperation::Read => {
-                        let task = require_proc_task(&task_ref)?;
-                        let thr = task.as_thread();
-                        let cred = thr.cred();
-                        let content = if thr.gid_map_written() || cred.egid != 65534 {
-                            format!("         0  {:>10} 4294967295\n", cred.gid)
-                        } else {
-                            "\n".to_string()
-                        };
-                        Ok(Some(content.into_bytes()))
-                    }
-                    SimpleFileOperation::Write(data) => {
-                        let input =
-                            core::str::from_utf8(data).map_err(|_| VfsError::InvalidInput)?;
-                        // Linux gid_map format: <lower_gid> <upper_gid> <count>
-                        // Same simplified semantics as uid_map above.
-                        //
-                        // StarryOS does not maintain namespace GID mappings;
-                        // it directly sets the thread's credentials to upper_gid.
-                        let parts: Vec<&str> = input.split_whitespace().collect();
-                        if parts.len() >= 3 {
-                            let _mapped: u32 =
-                                parts[0].parse().map_err(|_| VfsError::InvalidInput)?;
-                            let orig: u32 = parts[1].parse().map_err(|_| VfsError::InvalidInput)?;
-                            let count: u32 =
-                                parts[2].parse().map_err(|_| VfsError::InvalidInput)?;
-                            if !may_map_id(orig, count, |cred| cred.egid, Cred::has_cap_setgid) {
-                                return Err(VfsError::OperationNotPermitted);
-                            }
-                            let task = require_proc_task(&task_ref)?;
-                            let thr = task.as_thread();
-                            let mut cred = (*thr.cred()).clone();
-                            cred.gid = orig;
-                            cred.egid = orig;
-                            cred.sgid = orig;
-                            cred.fsgid = orig;
-                            cred.sanitize_capabilities();
-                            Thread::set_cred(thr, cred);
-                            thr.set_gid_map_written(true);
-                            let proc_data = &thr.proc_data;
-                            let update = proc_data.namespace_update();
-                            let nsproxy = update.snapshot();
-                            nsproxy.user_ns.lock_irqsave().gid_mapped = true;
-                        }
-                        Ok(None)
-                    }
-                }),
-            )
-            .into(),
-            ThreadEntry::Setgroups => SimpleFile::new_regular(
-                fs,
-                RwFile::new(move |req| match req {
-                    SimpleFileOperation::Read => {
-                        let task = require_proc_task(&task_ref)?;
-                        let thr = task.as_thread();
-                        let content = if thr.setgroups_deny() {
-                            "deny\n"
-                        } else {
-                            "allow\n"
-                        };
-                        Ok(Some(content.as_bytes().to_vec()))
-                    }
-                    SimpleFileOperation::Write(data) => {
-                        let input = core::str::from_utf8(data)
-                            .map_err(|_| VfsError::InvalidInput)?
-                            .trim();
-                        if input == "deny" {
-                            require_proc_task(&task_ref)?
-                                .as_thread()
-                                .set_setgroups_deny(true);
-                        } else if input == "allow" {
-                            require_proc_task(&task_ref)?
-                                .as_thread()
-                                .set_setgroups_deny(false);
-                        }
-                        Ok(None)
-                    }
-                }),
-            )
-            .into(),
-            ThreadEntry::Cgroup => SimpleFile::new_regular(fs, move || {
-                let reader = current_user_task();
-                let reader_cgroup_ns = reader
-                    .as_thread()
-                    .proc_data
-                    .namespace_snapshot()
-                    .cgroup_ns
-                    .clone();
-                let reader_root = reader_cgroup_ns.lock().root();
-                let task = require_proc_task(&task_ref)?;
-                let target_membership = task.as_thread().proc_data.cgroup_node();
-                let path = crate::cgroup::relative_path(&reader_root, &target_membership);
-                Ok(format!("0::{path}\n"))
-            })
-            .into(),
+            ThreadEntry::UidMap => id_map_node(fs, task_ref, IdMapKind::Uid, mode(bits)),
+            ThreadEntry::GidMap => id_map_node(fs, task_ref, IdMapKind::Gid, mode(bits)),
+            ThreadEntry::Setgroups => id_map_node(fs, task_ref, IdMapKind::Setgroups, mode(bits)),
+            ThreadEntry::Cgroup => cgroup_file(fs, task.as_thread().proc_data.identity()).into(),
             ThreadEntry::Ns => {
                 let identity = self.inodes.node(
                     &pid,

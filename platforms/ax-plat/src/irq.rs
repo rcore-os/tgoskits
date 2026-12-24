@@ -443,7 +443,10 @@ pub enum IpiTarget {
     /// Send to the current CPU.
     Current,
     /// Send to a specific CPU.
-    Cpu(CpuId),
+    Cpu(
+        /// Logical identifier of the target CPU.
+        CpuId,
+    ),
 }
 
 /// IRQ management interface.

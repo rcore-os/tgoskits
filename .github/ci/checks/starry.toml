@@ -26,21 +26,6 @@ kind = "starry-qemu"
 arch = "riscv64"
 
 [[check]]
-id = "test-starry-riscv64-linux-kexec"
-impact_targets = ["starry:riscv64"]
-name = "QEMU riscv64 · Linux kexec"
-cache_key = "test-starry-riscv64-linux-kexec"
-command = "cargo xtask starry test qemu --arch riscv64 -c linux-kexec"
-
-[[check.suite]]
-kind = "starry-qemu"
-arch = "riscv64"
-paths = [
-    "test-suit/starryos/qemu/linux-kexec",
-    "test-suit/starryos/qemu/linux-kexec/linux-riscv64.config",
-]
-
-[[check]]
 id = "test-starry-aarch64-qemu"
 impact_targets = ["starry:aarch64"]
 name = "QEMU aarch64 · Suites"
@@ -54,21 +39,6 @@ cargo xtask ktest qemu -p starry-kernel --arch aarch64 \
 [[check.suite]]
 kind = "starry-qemu"
 arch = "aarch64"
-
-[[check]]
-id = "test-starry-aarch64-linux-kexec"
-impact_targets = ["starry:aarch64"]
-name = "QEMU aarch64 · Linux kexec"
-cache_key = "test-starry-aarch64-linux-kexec"
-command = "cargo xtask starry test qemu --arch aarch64 -c linux-kexec"
-
-[[check.suite]]
-kind = "starry-qemu"
-arch = "aarch64"
-paths = [
-    "test-suit/starryos/qemu/linux-kexec",
-    "test-suit/starryos/qemu/linux-kexec/linux-arm64.config",
-]
 
 [[check]]
 id = "test-starry-loongarch64-qemu"
@@ -140,3 +110,17 @@ command = "cargo xtask starry test board --board jl-lsgd2k10"
 [[check.suite]]
 kind = "starry-board"
 board = "jl-lsgd2k10"
+[[check]]
+id = "test-starry-self-hosted-board-orangepi-5-plus"
+impact_targets = ["axvisor:aarch64", "starry:aarch64"]
+name = "Board OrangePi 5 Plus · StarryOS board suites"
+runner = "board"
+download_xtask_bin_artifact = false
+apk_region = ""
+resource_group = "orangepi-5-plus"
+timeout_minutes = 90
+command = "cargo xtask starry test board --board orangepi-5-plus"
+
+[[check.suite]]
+kind = "starry-board"
+board = "orangepi-5-plus"

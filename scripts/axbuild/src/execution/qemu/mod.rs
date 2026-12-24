@@ -23,7 +23,6 @@ pub(crate) mod checks;
 mod config;
 pub(crate) mod control;
 mod discovery;
-mod external_kernel;
 mod grouping;
 mod host_initramfs;
 mod summary;
@@ -45,7 +44,6 @@ pub(crate) use discovery::{
     discover_qemu_cases, discover_qemu_cases_allow_empty, nearest_build_wrapper, qemu_config_name,
     validate_selected_case_name,
 };
-pub(crate) use external_kernel::{external_kernel_spec, run_external_kernel_job};
 #[cfg(test)]
 pub(crate) use grouping::group_cases_by_build_config;
 pub(crate) use grouping::{prepare_case_build_groups, preserve_build_artifact};

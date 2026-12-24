@@ -11,9 +11,12 @@ custom_id!(DeviceId, u64);
 custom_id!(DriverId, u64);
 
 #[derive(Default, Debug, Clone)]
+/// Discovery metadata and stable identity assigned to a platform device.
 pub struct Descriptor {
     pub(crate) device_id: DeviceId,
+    /// Human-readable driver or device name used in diagnostics and matching.
     pub name: &'static str,
+    /// Device ID of the interrupt controller that receives this device's IRQs.
     pub irq_parent: Option<DeviceId>,
     pub(crate) fdt_node: Option<FdtNodeIdentity>,
     // pub irqs: Vec<IrqConfig>,
@@ -31,16 +34,19 @@ impl FdtNodeIdentity {
         Self { node_id, path }
     }
 
+    /// Returns the FDT node identifier recorded for this device.
     pub fn node_id(&self) -> NodeId {
         self.node_id
     }
 
+    /// Returns the canonical FDT path recorded for this device.
     pub fn path(&self) -> &str {
         &self.path
     }
 }
 
 impl Descriptor {
+    /// Creates a descriptor with a fresh [`DeviceId`] and no firmware metadata.
     pub fn new() -> Self {
         Self {
             device_id: DeviceId::new(),
@@ -50,10 +56,12 @@ impl Descriptor {
 }
 
 impl Descriptor {
+    /// Returns the stable identifier assigned to this device.
     pub fn device_id(&self) -> DeviceId {
         self.device_id
     }
 
+    /// Returns the FDT identity when this descriptor was created for an FDT node.
     pub fn fdt_node(&self) -> Option<&FdtNodeIdentity> {
         self.fdt_node.as_ref()
     }
@@ -62,6 +70,7 @@ impl Descriptor {
 static ITER: AtomicU64 = AtomicU64::new(0);
 
 impl DeviceId {
+    /// Allocates a process-wide unique device identifier.
     pub fn new() -> Self {
         Self(ITER.fetch_add(1, Ordering::SeqCst))
     }

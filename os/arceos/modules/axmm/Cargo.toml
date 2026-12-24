@@ -19,6 +19,7 @@ ax-lazyinit.workspace = true
 log.workspace = true
 ax-memory-addr.workspace = true
 ax-memory-set.workspace = true
+dma-api.workspace = true
 page-table-generic = { workspace = true, optional = true }
 thiserror.workspace = true
 

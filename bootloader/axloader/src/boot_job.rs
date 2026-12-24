@@ -12,7 +12,9 @@ use crate::integrity;
 /// The file carried by a boot job upload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileKind {
+    /// The kernel image uploaded for the boot job.
     Kernel,
+    /// The optional initramfs image uploaded for the boot job.
     Initramfs,
 }
 

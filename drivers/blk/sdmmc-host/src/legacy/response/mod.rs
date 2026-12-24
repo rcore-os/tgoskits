@@ -1,3 +1,5 @@
+//! Response wire formats and decoded SD/MMC response payloads.
+
 use crate::legacy::error::{CardError, Error, ErrorContext, Phase};
 pub use crate::{RawResponse, ResponseType};
 
@@ -13,14 +15,22 @@ pub enum Response {
     /// avoid lexical confusion with [`ResponseType::None`]; the two now read
     /// at a glance as "no response type configured" vs "no response decoded".
     Empty,
-    R1(R1Response),
-    R1b(R1Response),
-    R2([u8; 16]),
-    R3(OcrResponse),
-    R4(SdioOcrResponse),
-    R5(SdioRwResponse),
-    R6(RcaResponse),
-    R7(IfCondResponse),
+    /// Standard 48-bit R1 response carrying card status.
+    R1(#[doc = "Decoded R1 card status."] R1Response),
+    /// R1 response followed by busy signaling on DAT0.
+    R1b(#[doc = "Decoded R1 status returned before the busy period."] R1Response),
+    /// 136-bit R2 response carrying CID or CSD data.
+    R2(#[doc = "16-byte CID/CSD payload in wire order."] [u8; 16]),
+    /// 48-bit R3 OCR response.
+    R3(#[doc = "Decoded OCR payload."] OcrResponse),
+    /// 48-bit R4 SDIO OCR response.
+    R4(#[doc = "Decoded SDIO OCR payload."] SdioOcrResponse),
+    /// 48-bit R5 SDIO read/write response.
+    R5(#[doc = "Decoded SDIO response payload."] SdioRwResponse),
+    /// 48-bit R6 published relative-card-address response.
+    R6(#[doc = "Decoded RCA payload."] RcaResponse),
+    /// 48-bit R7 interface-condition response.
+    R7(#[doc = "Decoded interface-condition payload."] IfCondResponse),
 }
 
 impl Response {

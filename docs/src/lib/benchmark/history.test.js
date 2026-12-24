@@ -92,6 +92,183 @@ test('normalizeHistory sorts builds, aligns gaps, converts units, and drops inva
   assert.deepEqual(uvc.groups.map((group) => group.id), ['uvc|frames/s', 'uvc|MiB/s']);
 });
 
+test('only the legacy RR load duration joins the new microsecond series', () => {
+  const legacy = 'component-bench/ax_sched_rr_dynamic_load_to_ready_median_ns';
+  const current = 'component-bench/ax_sched_rr_dynamic_load_to_ready_median_us';
+  const calls = 'component-bench/component_minus_inline_median_ns_per_call';
+  const other = 'wakeup/thread/default/p50';
+  const old = {name: legacy, unit: 'ns', value: 196583};
+  const latest = {name: current, unit: 'μs', value: 170.001};
+  const [source] = normalizeHistory({
+    arceos: [
+      {date: '2026-11-01', metrics: [
+        old,
+        {name: calls, unit: 'ns', value: -4.902},
+        {name: other, unit: 'ns', value: 196583},
+      ]},
+      {date: '2026-11-02', metrics: [latest]},
+      {date: '2026-11-03', metrics: [latest, old]},
+      {date: '2026-11-04', metrics: [old, latest]},
+    ],
+  });
+  assert.equal(source.seriesById.has(legacy), false);
+  const load = source.seriesById.get(current);
+  assert.equal(load.unit, 'μs');
+  assert.equal(load.direction, 'lower');
+  assert.deepEqual(load.values, [196.583, 170.001, 170.001, 170.001]);
+  assert.equal(compareSeries(load, 1).status, 'improved');
+  assert.equal(source.seriesById.get(calls).unit, 'ns');
+  assert.equal(source.seriesById.get(calls).values[0], -4.902);
+  assert.equal(source.seriesById.get(other).unit, 'ns');
+  assert.equal(source.seriesById.get(other).values[0], 196583);
+  assert.deepEqual(old, {name: legacy, unit: 'ns', value: 196583});
+});
+
+test('five components each keep three separate μs charts alongside the three calls', () => {
+  const calls = [
+    ['component_minus_inline_median_ns_per_call', -4.902],
+    ['direct_minus_inline_median_ns_per_call', -3.675],
+    ['extra_abstraction_median_ns_per_call', -1.227],
+  ].map(([label, value]) => ({name: `component-bench/${label}`, unit: 'ns', value}));
+  const dynamicNames = [
+    ['ax_sched_rr_dynamic_load_median_us', 10],
+    ['ax_sched_rr_dynamic_init_median_us', 0.002],
+    ['ax_sched_rr_dynamic_load_to_ready_median_us', 196.583],
+    ['ax_timer_list_dynamic_load_median_us', 20.01],
+    ['ax_timer_list_dynamic_init_median_us', 0.003],
+    ['ax_timer_list_dynamic_load_to_ready_median_us', 20.013],
+    ['ax_memory_set_dynamic_load_median_us', 30.004],
+    ['ax_memory_set_dynamic_init_median_us', 1.124],
+    ['ax_memory_set_dynamic_load_to_ready_median_us', 31.128],
+    ['ax_io_dynamic_load_median_us', 55.005],
+    ['ax_io_dynamic_init_median_us', 1.002],
+    ['ax_io_dynamic_load_to_ready_median_us', 56.008],
+    ['ax_cpumask_dynamic_load_median_us', 70.01],
+    ['ax_cpumask_dynamic_init_median_us', 1.5],
+    ['ax_cpumask_dynamic_load_to_ready_median_us', 71.49],
+  ];
+  const dynamic = dynamicNames.map(([label, value]) => ({
+    name: `component-bench/${label}`,
+    unit: 'μs',
+    value,
+  }));
+  const metrics = [...calls, ...dynamic];
+  const [source] = normalizeHistory({
+    arceos: [
+      {date: '2026-11-01', metrics: [
+        {name: 'component-bench/ax_sched_rr_dynamic_load_to_ready_median_ns', unit: 'ns', value: 1234},
+      ]},
+      {date: '2026-11-02', metrics},
+    ],
+  });
+  assert.equal(source.title, 'ArceOS');
+  assert.equal(source.cases[0].groups.length, 18);
+  assert.equal(new Set(source.cases[0].groups.map((group) => group.title)).size, 18);
+  for (const {name, unit, value} of metrics) {
+    const series = source.seriesById.get(name);
+    assert.equal(series.direction, 'lower');
+    assert.equal(series.unit, unit);
+    const legacyValue =
+      name === 'component-bench/ax_sched_rr_dynamic_load_to_ready_median_us' ? 1.234 : null;
+    assert.deepEqual(series.values, [legacyValue, value]);
+    assert.notEqual(series.title, series.label);
+  }
+});
+
+test('invalid units and durations do not set a baseline for new component phases', () => {
+  const load = 'component-bench/ax_timer_list_dynamic_load_median_us';
+  const init = 'component-bench/ax_memory_set_dynamic_init_median_us';
+  const total = 'component-bench/ax_memory_set_dynamic_load_to_ready_median_us';
+  const ioLoad = 'component-bench/ax_io_dynamic_load_median_us';
+  const ioInit = 'component-bench/ax_io_dynamic_init_median_us';
+  const cpumaskInit = 'component-bench/ax_cpumask_dynamic_init_median_us';
+  const [source] = normalizeHistory({
+    arceos: [
+      {date: '2026-11-01', metrics: [
+        {name: load, unit: 'us', value: 1},
+        {name: init, unit: 'ns', value: 1},
+        {name: total, unit: '\u00b5s', value: 1},
+        {name: ioLoad, unit: 'us', value: 1},
+        {name: ioInit, unit: 'μs', value: -1},
+        {name: cpumaskInit, unit: '\u00b5s', value: 1},
+      ]},
+      {date: '2026-11-02', metrics: [
+        {name: load, unit: 'μs', value: 0},
+        {name: init, unit: 'μs', value: -1},
+        {name: total, unit: 'μs', value: 0},
+        {name: ioLoad, unit: 'μs', value: 0},
+        {name: ioInit, unit: 'μs', value: 1},
+        {name: cpumaskInit, unit: 'μs', value: 2},
+      ]},
+      {date: '2026-11-03', metrics: [
+        {name: init, unit: 'μs', value: 0},
+        {name: ioInit, unit: 'μs', value: 0},
+      ]},
+    ],
+  });
+  assert.equal(source.series.length, 3);
+  assert.equal(source.seriesById.has(ioLoad), false);
+  assert.deepEqual(source.seriesById.get(init).values, [null, null, 0]);
+  assert.deepEqual(source.seriesById.get(ioInit).values, [null, 1, 0]);
+  assert.deepEqual(source.seriesById.get(cpumaskInit).values, [null, 2, null]);
+});
+
+test('inconsistent units and simulated loads cannot seed an RR baseline', () => {
+  const legacy = 'component-bench/ax_sched_rr_dynamic_load_to_ready_median_ns';
+  const current = 'component-bench/ax_sched_rr_dynamic_load_to_ready_median_us';
+  const [source] = normalizeHistory({
+    arceos: [
+      {date: '2026-11-01', metrics: [{name: legacy, unit: 'μs', value: 123}]},
+      {date: '2026-11-02', metrics: [{name: current, unit: 'ns', value: 123000}]},
+      {date: '2026-11-03', metrics: [
+        {name: 'component-bench/component_load_to_ready_median_ns', unit: 'ns', value: 742},
+      ]},
+      {date: '2026-11-04', metrics: [{name: current, unit: 'μs', value: 196.583}]},
+    ],
+  });
+  assert.equal(source.seriesById.has(legacy), false);
+  assert.equal(source.seriesById.has('component-bench/component_load_to_ready_median_ns'), false);
+  const load = source.seriesById.get(current);
+  assert.deepEqual(load.values, [null, null, null, 196.583]);
+  assert.equal(compareSeries(load, 3).status, 'new');
+});
+
+test('memory charts compare PSS and its reduction in opposite directions', () => {
+  const [source] = normalizeHistory({
+    arceos: [
+      {
+        date: '2026-10-26',
+        metrics: [
+          {name: 'runtime-memory/pss/linux', unit: 'MiB', value: 100},
+          {name: 'runtime-memory/pss/arceos', unit: 'MiB', value: 80},
+          {name: 'runtime-memory/reduction', unit: '%', value: 20},
+        ],
+      },
+      {
+        date: '2026-10-27',
+        metrics: [
+          {name: 'runtime-memory/pss/linux', unit: 'MiB', value: 120},
+          {name: 'runtime-memory/pss/arceos', unit: 'MiB', value: 72},
+          {name: 'runtime-memory/reduction', unit: '%', value: 40},
+        ],
+      },
+    ],
+  });
+  assert.equal(source.title, 'ArceOS');
+  const [memory] = source.cases;
+  assert.deepEqual(memory.groups.map(({title, unit}) => [title, unit]), [
+    ['稳态 PSS · Linux', 'MiB'],
+    ['稳态 PSS · ArceOS', 'MiB'],
+    ['ArceOS 相对 Linux 的 PSS 降幅', '%'],
+  ]);
+  const comparisons = source.series.map((series) => compareSeries(series, 1));
+  assert.deepEqual(comparisons.map(({current, status}) => [current, status]), [
+    [120, 'regressed'],
+    [72, 'improved'],
+    [40, 'improved'],
+  ]);
+});
+
 test('same-day baselines and the default build follow numeric run order, not revision order', () => {
   const date = '2026-10-27';
   const [source] = normalizeHistory({

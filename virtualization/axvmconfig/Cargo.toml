@@ -23,7 +23,6 @@ path = "src/lib.rs"
 axvm-types = { workspace = true }
 log.workspace = true
 serde = { workspace = true, features = ["alloc", "derive"] }
-serde_repr = "0.1"
 thiserror = { workspace = true }
 toml = { workspace = true, features = ["serde", "parse", "display"] }
 

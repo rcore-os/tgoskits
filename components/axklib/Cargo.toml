@@ -22,5 +22,4 @@ thiserror.workspace = true
 
 [features]
 default = []
-tlsf = ["ax-alloc/tlsf"]
 buddy-slab = ["ax-alloc/buddy-slab"]

@@ -24,7 +24,8 @@ The following shared crates and runtime modules are selected by `axruntime/Cargo
 |-|-|-|
 | [ax-alloc](../../../memory/ax-alloc) | Runtime dependency | ArceOS global memory allocator. |
 | [ax-display](../modules/axdisplay) | `display` (API layer) | Display facade over the shared GPU runtime. |
-| [ax-fs-ng](../../../fs/ax-fs-ng) | `fs`, `ext4fs`, `fatfs` | Filesystem implementation. |
+| [ax-fs-ng](../../../fs/ax-fs-ng) | `fs` | File access, page cache and root volume selection. |
+| [axfs-backends](../../../fs/axfs-backends) | `fs`, `ext4fs`, `fatfs` | Memory, ext4 (`rsext4`) and VFAT (`starry-fatfs`) backends. |
 | [ax-net](../../../net/ax-net) | `net`, `vsock` | Network stack. |
 | [ax-driver](../../../drivers/ax-driver) | `serial` baseline; `block`, `gpu`, `net`, `input`, `rtc`, `vsock` | Device drivers. |
 | [ax-task](../../../components/ax-task) | Runtime dependency; `smp` | OS-independent task scheduling core; ArceOS integration lives in `ax-runtime::task`. |
