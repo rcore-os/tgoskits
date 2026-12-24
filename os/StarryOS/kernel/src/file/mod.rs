@@ -30,24 +30,23 @@ use alloc::{
     borrow::Cow,
     sync::{Arc, Weak},
 };
-use core::{
-    cell::UnsafeCell,
-    ffi::c_int,
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
-};
+use core::{cell::UnsafeCell, ffi::c_int};
 
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt as _;
+use ax_atomic::{AtomicU64, AtomicUsize, Ordering};
 use ax_fs_ng::vfs::{FileBackend, FileFlags, FsContext, OpenOptions};
 use ax_io::prelude::*;
 use ax_std::os::arceos::task::thread::ThreadState;
 use axfs_ng_vfs::{DeviceId, FileTime, FilesystemId, Location};
 use axpoll::Pollable;
 use downcast_rs::{DowncastSync, impl_downcast};
+#[cfg(target_pointer_width = "32")]
+use linux_raw_sys::general::stat64;
 use linux_raw_sys::general::{
     O_ACCMODE, O_PATH, O_RDWR, O_WRONLY, RLIMIT_NOFILE, STATX_ATTR_MOUNT_ROOT, STATX_BASIC_STATS,
     stat, statx, statx_timestamp,
 };
-#[cfg(target_pointer_width = "32")]
-use linux_raw_sys::general::stat64;
 
 #[cfg(feature = "qperf-metrics")]
 pub(crate) use self::pipe::qperf_metrics_snapshot as pipe_qperf_metrics_snapshot;
