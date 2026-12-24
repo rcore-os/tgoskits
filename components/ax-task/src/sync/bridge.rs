@@ -6,6 +6,8 @@
 //! donation chains, and park/wake handshakes. Lockdep state is consumed
 //! directly by the task-owned algorithms and is not a provider surface.
 mod context;
+#[cfg(all(feature = "host-sync-provider", not(target_os = "none")))]
+mod host_provider;
 mod lockdep;
 mod mutex;
 mod spin;

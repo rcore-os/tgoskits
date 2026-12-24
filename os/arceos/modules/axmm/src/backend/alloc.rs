@@ -1,15 +1,17 @@
 use alloc::{sync::Arc, vec::Vec};
+#[cfg(not(test))]
+use core::num::NonZeroUsize;
 use core::{
     fmt,
-    num::NonZeroUsize,
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use ax_alloc::{PageRequest, PageSegment, UsageKind, global_allocator};
-use ax_hal::{
-    mem::phys_to_virt,
-    paging::{MappingFlags, PageTable, PageTableEntry, PagingError},
-};
+use ax_alloc::UsageKind;
+#[cfg(not(test))]
+use ax_alloc::{PageRequest, PageSegment, global_allocator};
+#[cfg(not(test))]
+use ax_hal::mem::phys_to_virt;
+use ax_hal::paging::{MappingFlags, PageTable, PageTableEntry, PagingError};
 use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, PageIter4K, PhysAddr, VirtAddr};
 
 use super::Backend;
@@ -160,20 +162,61 @@ impl KernelVirtualAllocationBackend {
     }
 }
 
-fn alloc_frame(zeroed: bool, usage: UsageKind) -> Option<PhysAddr> {
-    let request = PageRequest::contiguous(NonZeroUsize::MIN, usage);
-    let mut pages = global_allocator().allocate_pages(request).ok()?;
-    if zeroed {
-        pages.zero();
+#[cfg(test)]
+pub(crate) mod test_frames {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    use ax_alloc::UsageKind;
+    use ax_memory_addr::{PAGE_SIZE_4K, PhysAddr};
+
+    static NEXT_TEST_FRAME: AtomicUsize = AtomicUsize::new(0x1000_0000);
+    static LIVE_TASK_STACK_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn alloc(usage: UsageKind) -> PhysAddr {
+        let frame = NEXT_TEST_FRAME.fetch_add(PAGE_SIZE_4K, Ordering::Relaxed);
+        if usage == UsageKind::TaskStack {
+            LIVE_TASK_STACK_BYTES.fetch_add(PAGE_SIZE_4K, Ordering::AcqRel);
+        }
+        PhysAddr::from_usize(frame)
     }
-    // A one-page contiguous request is always served by one real block. The
-    // PTE and `KernelVirtualFrameSet` owners below record only the physical
-    // frame and release it at their existing retirement points, so the block
-    // moves into a raw segment instead of staying an owner here.
-    let Ok(segment) = pages.into_raw_contiguous() else {
-        return None;
-    };
-    Some(segment.physical_start)
+
+    pub(super) fn dealloc(usage: UsageKind) {
+        if usage == UsageKind::TaskStack {
+            let prev = LIVE_TASK_STACK_BYTES.fetch_sub(PAGE_SIZE_4K, Ordering::AcqRel);
+            debug_assert!(
+                prev >= PAGE_SIZE_4K,
+                "test TaskStack frame counter underflow"
+            );
+        }
+    }
+
+    pub(crate) fn live_task_stack_bytes() -> usize {
+        LIVE_TASK_STACK_BYTES.load(Ordering::Acquire)
+    }
+}
+
+fn alloc_frame(zeroed: bool, usage: UsageKind) -> Option<PhysAddr> {
+    #[cfg(test)]
+    {
+        let _ = zeroed;
+        Some(test_frames::alloc(usage))
+    }
+    #[cfg(not(test))]
+    {
+        let request = PageRequest::contiguous(NonZeroUsize::MIN, usage);
+        let mut pages = global_allocator().allocate_pages(request).ok()?;
+        if zeroed {
+            pages.zero();
+        }
+        // A one-page contiguous request is always served by one real block. The
+        // PTE and `KernelVirtualFrameSet` owners below record only the physical
+        // frame and release it at their existing retirement points, so the block
+        // moves into a raw segment instead of staying an owner here.
+        let Ok(segment) = pages.into_raw_contiguous() else {
+            return None;
+        };
+        Some(segment.physical_start)
+    }
 }
 
 pub(crate) fn dealloc_frame(frame: PhysAddr) {
@@ -181,30 +224,38 @@ pub(crate) fn dealloc_frame(frame: PhysAddr) {
 }
 
 fn dealloc_frame_with_usage(frame: PhysAddr, usage: UsageKind) {
-    // `alloc_frame` transfers every frame as a raw single-page segment, so the
-    // original block, its direct-map alias and its requested page count are
-    // restored here rather than guessed from a different allocation.
-    let segment = PageSegment {
-        physical_start: frame,
-        virtual_start: phys_to_virt(frame),
-        page_count: NonZeroUsize::MIN,
-    };
-    // SAFETY: `frame` is the physical start of a one-page segment that
-    // `alloc_frame` handed to this address space, and `phys_to_virt` restores
-    // that segment's permanent direct-map virtual start. `usage` is the usage
-    // of that same request: ordinary anonymous frames, including the ones a
-    // `PageTablePopulate` publishes, are requested and released as
-    // `UsageKind::VirtMem`, while `KernelVirtualFrameSet` carries the usage of
-    // its own allocation and hands it back unchanged. Every caller keeps the
-    // existing retirement order: a never-published frame goes through
-    // `remap_frame_or_dealloc`, published frames are released by `TlbGather`
-    // only after confirmed local and remote invalidation, and
-    // `KernelVirtualFrameSet` releases its frames once the last metadata
-    // reference is gone after the allocation's PTEs were detached. No reference
-    // into the page is live at those points, and the page count stays one,
-    // matching the request in `alloc_frame`.
-    unsafe {
-        global_allocator().release_raw_contiguous(segment, usage);
+    #[cfg(test)]
+    {
+        let _ = frame;
+        test_frames::dealloc(usage);
+    }
+    #[cfg(not(test))]
+    {
+        // `alloc_frame` transfers every frame as a raw single-page segment, so the
+        // original block, its direct-map alias and its requested page count are
+        // restored here rather than guessed from a different allocation.
+        let segment = PageSegment {
+            physical_start: frame,
+            virtual_start: phys_to_virt(frame),
+            page_count: NonZeroUsize::MIN,
+        };
+        // SAFETY: `frame` is the physical start of a one-page segment that
+        // `alloc_frame` handed to this address space, and `phys_to_virt` restores
+        // that segment's permanent direct-map virtual start. `usage` is the usage
+        // of that same request: ordinary anonymous frames, including the ones a
+        // `PageTablePopulate` publishes, are requested and released as
+        // `UsageKind::VirtMem`, while `KernelVirtualFrameSet` carries the usage of
+        // its own allocation and hands it back unchanged. Every caller keeps the
+        // existing retirement order: a never-published frame goes through
+        // `remap_frame_or_dealloc`, published frames are released by `TlbGather`
+        // only after confirmed local and remote invalidation, and
+        // `KernelVirtualFrameSet` releases its frames once the last metadata
+        // reference is gone after the allocation's PTEs were detached. No reference
+        // into the page is live at those points, and the page count stays one,
+        // matching the request in `alloc_frame`.
+        unsafe {
+            global_allocator().release_raw_contiguous(segment, usage);
+        }
     }
 }
 
