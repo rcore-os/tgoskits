@@ -17,8 +17,13 @@ extern crate alloc;
 extern crate core;
 
 pub mod boot_resources;
+#[cfg(not(kani))]
 pub mod handoff;
 
+// Host Kani proofs cover only the firmware-independent boot-resource
+// metadata. Firmware runtime modules and their dependencies stay out of that
+// verifier build; normal target builds are unchanged.
+#[cfg(not(kani))]
 cfg_select! {
     not(target_os = "uefi") => {
         /// Early boot console and UART initialization.

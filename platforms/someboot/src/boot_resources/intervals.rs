@@ -3,6 +3,8 @@ use super::{
     AllocationSnapshot, MAX_ALLOCATIONS, MAX_RESOURCES, PhysicalRange, ResourceError, ResourceId,
     ResourceSnapshot,
 };
+#[cfg(kani)]
+mod verification;
 
 #[derive(Clone, Copy)]
 struct Slot {
@@ -17,7 +19,7 @@ pub struct BootResourceArena {
     generation: u64,
 }
 impl BootResourceArena {
-    #[cfg(any(feature = "boot-resources", test))]
+    #[cfg(any(feature = "boot-resources", test, kani))]
     pub(super) const fn new() -> Self {
         Self {
             resources: [ResourceSnapshot {
@@ -36,7 +38,7 @@ impl BootResourceArena {
         }
     }
 
-    #[cfg(any(test, all(efi, feature = "boot-resources")))]
+    #[cfg(any(test, all(efi, feature = "boot-resources"), kani))]
     pub(super) fn restore(
         &mut self,
         resources: &[ResourceSnapshot],
