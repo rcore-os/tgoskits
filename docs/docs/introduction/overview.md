@@ -8,7 +8,7 @@ TGOSKits 是面向操作系统与虚拟化研发的 Rust 集成工作区。仓�
 
 :::tip 快速开始
 
-在支持项目技能的智能体中打开 TGOSKits 仓库，发送 `$studio 运行 Starry Hello World`。把返回的一行命令粘贴到浏览器所在电脑的终端，打开「运行记录」查看 `TEST PASSED`。[复制提示词或终端命令](/agent)
+在支持项目技能的智能体中打开 TGOSKits 仓库，发送 `$studio 运行 StarryOS`。在浏览器所在电脑的终端执行返回的一行命令，从总览打开运行中的实验。看到 Shell 提示符后点击「接管输入」即可操作。[复制提示词或终端命令](/agent)
 
 :::
 

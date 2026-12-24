@@ -3,8 +3,8 @@ import Link from '@docusaurus/Link';
 import styles from './styles.module.css';
 
 const checkout = 'git clone https://github.com/rcore-os/tgoskits.git\ncd tgoskits';
-const prompt = '$studio 运行 Starry Hello World';
-const command = 'cargo xtask starry app qemu -t qemu/rust-hello --arch x86_64';
+const prompt = '$studio 运行 StarryOS';
+const command = 'cargo xtask starry defconfig qemu-x86_64\ncargo xtask starry qemu';
 
 export default function QuickStart({children}) {
   const [terminal, setTerminal] = useState(false);
@@ -28,7 +28,7 @@ export default function QuickStart({children}) {
             </li>
             {terminal ? (
               <li>
-                <h3>在仓库根目录运行示例</h3>
+                <h3>在仓库根目录启动 StarryOS</h3>
                 <CopyBlock key="terminal" label="运行命令" text={command} />
               </li>
             ) : (
@@ -38,10 +38,11 @@ export default function QuickStart({children}) {
               </li>
             )}
             <li>
-              <h3>{terminal ? '查看终端输出' : '打开 Studio'}</h3>
+              <h3>{terminal ? '进入 Shell' : '接管 Shell'}</h3>
               <p>
-                {!terminal && '在浏览器所在电脑的终端执行智能体发来的一行命令。在「运行记录」中选择本次实验。'}
-                看到 <code>TEST PASSED</code> 即运行成功。
+                {terminal
+                  ? <>看到 <code>root@starry:~#</code> 即可操作。下次启动只需执行 <code>cargo xtask starry qemu</code>。</>
+                  : <>在浏览器所在电脑的终端执行智能体返回的一行命令。从总览打开运行中的实验，看到 Shell 提示符后点击「接管输入」。</>}
               </p>
             </li>
           </ol>

@@ -7,12 +7,14 @@
 在 Linux 开发机上用支持项目技能的智能体打开 TGOSKits 根目录，在对话框中发送一行提示词。
 
 ```text
-$studio 运行 Starry Hello World
+$studio 运行 StarryOS
 ```
 
-智能体会启动工作台并运行示例。按需提供浏览器所在的系统、终端和 SSH 目标。在浏览器所在电脑的终端执行它返回的一行命令，在「运行记录」中打开这次运行，查看 `Hello from Rust on StarryOS!` 和 `TEST PASSED`。示例会自行结束。
+智能体会准备独立实验并用 QEMU 启动 StarryOS。按需提供浏览器所在的系统、终端和 SSH 目标。在浏览器所在电脑的终端执行它返回的一行命令。从总览打开运行中的实验，看到 `root@starry:~#` 后点击「接管输入」即可操作。切换页面或关闭浏览器会保留系统，结束时点击「停止」。
 
-如果想自己操作，发送 `$studio 配置 Starry Hello World`，然后在「实验」中点击「运行」。开发任务可直接说明目标，例如 `$studio 开发 RK3588 网卡驱动`。在「开发计划」中查看进度，打开「控制台」旁观设备启动或接管输入。
+![StarryOS 原生 Shell 等待接管](web-shell.png)
+
+只想先配置时，发送 `$studio 配置 StarryOS`，之后在「实验」中点击「运行」。开发任务可直接说明目标，例如 `$studio 开发 RK3588 网卡驱动`。在「开发计划」中查看进度，打开「控制台」旁观设备启动或接管输入。
 
 ### 1.1 手动打开工作台
 
@@ -37,15 +39,26 @@ cargo xtask studio connect --shell powershell --ssh dev-box
 
 ### 1.2 手动创建实验
 
-在已安装 Studio 的工作区中准备 `starry-hello`，在「实验」中点击「运行」即可启动。已有同名实验时，先用 `experiment show` 检查现有配置。
+在「新建实验」中选择 StarryOS。工作台会优先推荐已安装模拟器的本机架构预设。「交互体验」从基础系统启动，「应用测试」保留应用的自动检查。使用命令行时，先查看模板和现有实验，再使用未占用的名称创建。
 
 ```sh
 studio="${XDG_DATA_HOME:-$HOME/.local/share}/tgos-studio/current/tg-studio"
-"$studio" experiment create starry-hello --os starry --app qemu/rust-hello --arch x86_64
-"$studio" experiment show starry-hello
+"$studio" experiment templates --os starry
+"$studio" experiment list
+"$studio" experiment create starry-shell --os starry --preset qemu-x86_64
+"$studio" experiment show starry-shell
 ```
 
-也可以直接执行 `"$studio" hardware execute -- experiment run starry-hello`。命令返回运行引用，结果见「运行记录」。开发流程参见 [Studio 技能](../../.agents/skills/studio/SKILL.md)。实体板使用单次实验的 `--server` 和 `--board-type`，远程地址不含凭据。
+新建的 StarryOS QEMU 实验使用 `starry defconfig <预设> --output` 将原生构建配置导出到实验目录。运行参数来自系统模板，保留磁盘隔离，关闭串口断言和测试超时。实验的构建和启动不会改写工作区默认选择。已有实验按各自配置运行。
+
+点击「运行」或执行 `"$studio" hardware execute -- experiment run starry-shell` 启动会话。需要自动验证时，单独创建应用测试。
+
+```sh
+"$studio" experiment create rust-hello-test --os starry --app qemu/rust-hello --arch x86_64
+"$studio" hardware execute -- experiment run rust-hello-test
+```
+
+这个测试会执行 `/usr/bin/rust-hello`，匹配 `TEST PASSED` 后结束。开发流程参见 [Studio 技能](../../.agents/skills/studio/SKILL.md)。实体板使用单次实验的 `--server` 和 `--board-type`，远程地址不含凭据。
 
 ## 2. 命令入口
 
@@ -80,8 +93,6 @@ cargo xtask hardware export --format zip --output studio.zip
 每个 checkout 或 worktree 有独立的 Studio 实例和工作区 UUID。工作区身份和 SQLite 数据位于 `.tgos/studio/`，实例登记和配对状态位于用户状态目录的 `tgos-studio/`。实验配置位于 `.tgos/experiments/NAME/`，运行记录位于 `.tgos/runs/<id>/`。实验目录只保存该实验的独立配置，不应覆盖项目原始 TOML 或其他实验目录。
 
 从「实验」运行交互式 QEMU，点击「接管输入」进行操作，点击「交还控制」允许 Agent 继续。其他页面可以同时旁观。刷新页面会重新接入同一个客户机，并回放最近 256 KiB 串口输出。自动检查独占输入。具备视频信号的会话支持切换显示器、Shell、分屏、全屏和独立窗口。视频与串口接入条件见[设备能力](../../.agents/skills/studio/references/devices.md)。
-
-![StarryOS 中的自动输入和用户接管回显](web-shell.png)
 
 图形会话默认铺满主视图。展开副视图后，可以在操作客体的同时查看串口回显。
 
