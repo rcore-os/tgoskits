@@ -205,6 +205,17 @@ pub(crate) fn start(
             "实验正在运行，请查看已有会话"
         );
     }
+    let consoles = match args {
+        [group, action, name, ..] if group == "experiment" => {
+            if action == "run" && crate::experiment::has_shell(ws, name)? {
+                consoles
+            } else {
+                None
+            }
+        }
+        _ if args.get(1).is_some_and(|action| action == "qemu") => consoles,
+        _ => None,
+    };
     let mut command = xtask(ws)?;
     command.env_remove("AXBUILD_QEMU_SOCKET");
     let done = consoles

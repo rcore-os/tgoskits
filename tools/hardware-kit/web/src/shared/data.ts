@@ -32,10 +32,17 @@ export type Experiment = {
   os: string;
   kind: string;
   preset?: string;
+  interactive?: boolean;
   app?: string;
   arch?: string;
   error?: string;
 };
+
+export function describeExperiment(x: Experiment) {
+  const label = [x.app ?? x.preset, x.arch].filter(Boolean).join(" ");
+  if (x.os !== "starry" || x.kind !== "qemu") return label;
+  return label + (x.interactive ? " · 交互体验" : " · 自动测试");
+}
 
 export async function call<T>(
   action: string,

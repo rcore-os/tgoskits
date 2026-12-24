@@ -84,7 +84,7 @@
 }
 .guide h3 { font-size: 1rem; line-height: 1.55; margin: 0 0 .5rem; }
 .guide p { font-size: .95rem; color: var(--site-muted); margin: 0; }
-.guide p code { white-space: nowrap; }
+.guide p code { overflow-wrap: anywhere; }
 .guide footer { padding-top: 1rem; border-top: 1px solid var(--site-border); font-size: .85rem; color: var(--site-muted); }
 .guide footer a { font-weight: 600; }
 .snippet {
