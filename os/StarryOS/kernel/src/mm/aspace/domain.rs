@@ -1,16 +1,16 @@
 //! Address-space page-table concurrency domains.
 //!
 //! VMA publication and page-table mutation have different sleep rules.  The
-//! domain below provides a small, architecture-neutral stripe protocol for the
-//! latter: callers acquire stripes in numeric order and keep the critical
-//! section limited to PTE/structure operations.  It does not own the hardware
+//! domain below allows independent single-stripe mutations and serializes
+//! wider updates without nesting a lock per stripe. It does not own the hardware
 //! page table; [`AddrSpace`](super::AddrSpace) remains the owner of the
 //! materialized root.
 
 use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
+use ax_runtime::task::sync::{RawSpinRwLockIrqSaveReadGuard, RawSpinRwLockIrqSaveWriteGuard};
 use heapless::Vec as InlineVec;
 
-use crate::sync::{RawSpinLock, RawSpinLockIrqSaveGuard};
+use crate::sync::{RawSpinLock, RawSpinLockGuard, RawSpinLockIrqSaveGuard, RawSpinRwLock};
 
 /// Number of fixed PTE stripes.  A power of two keeps the index operation
 /// cheap while making the lock order deterministic across architectures.
@@ -18,6 +18,7 @@ pub const PTE_STRIPE_COUNT: usize = 64;
 
 /// Lock set for PTE updates and page-table structure updates.
 pub struct PageTableDomain {
+    range_gate: RawSpinRwLock<()>,
     stripes: [RawSpinLock<()>; PTE_STRIPE_COUNT],
     structure: RawSpinLock<()>,
 }
@@ -25,6 +26,7 @@ pub struct PageTableDomain {
 impl PageTableDomain {
     pub fn new() -> Self {
         Self {
+            range_gate: RawSpinRwLock::new(()),
             stripes: core::array::from_fn(|_| RawSpinLock::new(())),
             structure: RawSpinLock::new(()),
         }
@@ -69,7 +71,7 @@ impl PageTableDomain {
         result
     }
 
-    /// Acquires all PTE stripes touched by `range` in ascending order.
+    /// Excludes competing PTE updates over `range`.
     ///
     /// The returned cursor is intentionally a capability rather than a page
     /// table reference.  It can be held while a bounded PTE operation runs, but
@@ -78,9 +80,11 @@ impl PageTableDomain {
         self.lock_ranges(core::slice::from_ref(&range))
     }
 
-    /// Acquires the union of several ranges while deduplicating and sorting
-    /// stripe ids.  This is used by move/copy operations that touch source and
-    /// destination ranges and must never lock the same stripe twice.
+    /// Protects the union of all ranges, including both ends of a move.
+    ///
+    /// Take the structure lock first if needed. Decide the mode before
+    /// acquisition: a writer excludes every single-stripe reader and other
+    /// writers without upgrading or taking a second stripe.
     pub fn lock_ranges(&self, ranges: &[VirtAddrRange]) -> PteStripeCursor<'_> {
         let mut indices = InlineVec::<usize, PTE_STRIPE_COUNT>::new();
         for range in ranges {
@@ -91,15 +95,22 @@ impl PageTableDomain {
             }
         }
         indices.sort_unstable();
-        let mut guards = InlineVec::<RawSpinLockIrqSaveGuard<'_, ()>, PTE_STRIPE_COUNT>::new();
-        for index in &indices {
-            if guards.push(self.stripes[*index].lock_irqsave()).is_err() {
-                unreachable!("one guard is acquired per distinct PTE stripe");
+        let guard = match indices.as_slice() {
+            [] => PteGuard::Empty,
+            [index] => {
+                let gate = self.range_gate.read_irqsave();
+                PteGuard::Single {
+                    _stripe: self.stripes[*index].lock(),
+                    _gate: gate,
+                }
             }
-        }
+            _ => PteGuard::Multiple {
+                _gate: self.range_gate.write_irqsave(),
+            },
+        };
         PteStripeCursor {
             indices,
-            _guards: guards,
+            _guard: guard,
         }
     }
 
@@ -118,21 +129,23 @@ impl Default for PageTableDomain {
     }
 }
 
-/// Proof that all PTE stripes for a range are held in lock-order.
+/// Proof that the requested stripes are protected as one operation.
 pub struct PteStripeCursor<'a> {
     indices: InlineVec<usize, PTE_STRIPE_COUNT>,
-    _guards: InlineVec<RawSpinLockIrqSaveGuard<'a, ()>, PTE_STRIPE_COUNT>,
+    _guard: PteGuard<'a>,
 }
 
-impl Drop for PteStripeCursor<'_> {
-    fn drop(&mut self) {
-        // Every IRQ-saving guard records the state observed when that stripe
-        // was acquired. `Vec` drops elements from front to back, which would
-        // restore the first guard's enabled state while later guards still
-        // exist and finally leave IRQs disabled. Pop in strict reverse lock
-        // order so the outermost guard restores the caller's entry state last.
-        while self._guards.pop().is_some() {}
-    }
+enum PteGuard<'a> {
+    Empty,
+    Single {
+        // Fields drop in declaration order. Release the stripe before the
+        // read guard permits a range writer and restores the entry IRQ state.
+        _stripe: RawSpinLockGuard<'a, ()>,
+        _gate: RawSpinRwLockIrqSaveReadGuard<'a, ()>,
+    },
+    Multiple {
+        _gate: RawSpinRwLockIrqSaveWriteGuard<'a, ()>,
+    },
 }
 
 impl PteStripeCursor<'_> {
@@ -169,7 +182,12 @@ mod tests {
         let domain = PageTableDomain::new();
         let range = VirtAddrRange::from_start_size(VirtAddr::from_usize(0x4000), PAGE_SIZE_4K);
         let cursor = domain.lock_range(range);
-        assert_eq!(cursor.stripe_indices().len(), 1);
+        assert_eq!(cursor.stripe_indices(), &[4]);
+        assert!(domain.range_gate.try_write_irqsave().is_none());
+        assert!(domain.stripes[4].try_lock().is_none());
+        assert!(domain.stripes[5].try_lock().is_some());
+        drop(cursor);
+        assert!(domain.range_gate.try_write_irqsave().is_some());
     }
 
     #[test]
@@ -218,11 +236,12 @@ mod axtests {
                 PAGE_SIZE_4K * 2,
             ));
             assert_eq!(cursor.stripe_indices(), &[0, 1]);
+            assert!(domain.range_gate.try_read_irqsave().is_none());
             assert!(!irqs_enabled());
         }
         assert!(
             irqs_enabled(),
-            "dropping an ordered stripe set must restore the entry IRQ state"
+            "dropping a range guard must restore the entry IRQ state"
         );
     }
 }

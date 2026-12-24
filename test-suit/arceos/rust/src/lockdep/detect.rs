@@ -1,10 +1,11 @@
 use ax_std::os::arceos::{
     modules::{ax_hal::cpu::interrupt::irqs_enabled, ax_runtime::emergency_console},
-    sync::{Mutex, RawSpinLock, RawSpinRwLock},
+    sync::{InterruptibleMutexExt, Mutex, RawSpinLock, RawSpinRwLock},
 };
 
 pub fn run() -> crate::TestResult {
     failed_attempts_preserve_the_owner();
+    mutex_initialization_sites_are_distinct();
     spin_single_task_abba();
     panic!("lockdep did not report an expected lock order inversion");
 }
@@ -27,6 +28,21 @@ fn failed_attempts_preserve_the_owner() {
     let rw = RawSpinRwLock::new(());
     let _writer = rw.write();
     assert!(rw.try_write().is_none());
+}
+
+fn mutex_initialization_sites_are_distinct() {
+    fn repeat_order(outer: Mutex<()>, inner: Mutex<()>) {
+        // The first pair records the dependency. If both sites collapsed
+        // into one class, the second acquisition would see a reverse edge.
+        for _ in 0..2 {
+            let _outer = outer.lock_interruptible(|| false).unwrap();
+            let _inner = inner.lock();
+        }
+    }
+
+    repeat_order(Mutex::new(()), Mutex::new(()));
+    repeat_order(Mutex::default(), Mutex::default());
+    repeat_order(Mutex::from(()), Mutex::from(()));
 }
 
 fn spin_single_task_abba() {
