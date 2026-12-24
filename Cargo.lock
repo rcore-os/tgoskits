@@ -7117,8 +7117,9 @@ dependencies = [
 name = "rdif-cpufreq"
 version = "0.1.0"
 dependencies = [
+ "ax-crate-interface",
+ "ax-sync",
  "rdif-base",
- "spin",
  "thiserror 2.0.21",
 ]
 

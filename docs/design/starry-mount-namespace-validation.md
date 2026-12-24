@@ -12,7 +12,7 @@ Linux 基准为本地固定的 Linux 7.1，提交 `8cd9520d35a6c38db6567e97dd93b
 
 以下表格记录逐入口的支持范围和验收缺口。`无法确认` 表示本行全部入口、参数组合、错误优先级或架构证据尚不充分；相关整体功能用例通过不自动证明这一整行都兼容。执行记录只计已经结束的命令，静态复核、主机标准库测试和编译检查分别记录。
 
-当前系统用例以 `test-suit/starryos/qemu/standard/system/` 为根目录。原传播、绑定继承和 tmpfs 归属场景集中到 `fs/test-remount-flags`，对应 `src/propagation.c`、`src/bind_inheritance.c` 和 `src/tmpfs_ownership.c`。挂载属性由 `fs/mount-setattr` 检查。名称迁移仅说明当前入口，未核实的参数与架构仍按表中缺口处理。
+当前系统用例以 `test-suit/starryos/qemu/standard/system/` 为根目录。原传播、绑定继承和 tmpfs 归属场景集中到 `fs/test-remount-flags`，对应 `src/propagation.c`、`src/bind_inheritance.c` 和 `src/tmpfs_ownership.c`。原挂载属性用例 `fs/mount-setattr` 已在 syscall 测试迁移中退出；下表涉及该用例的运行记录均为历史证据，不表示当前仍有该入口。未核实的参数与架构仍按表中缺口处理。
 
 ## 2. 逐入口记录
 
@@ -256,7 +256,7 @@ KVM用例统一使用 `cargo xtask starry test qemu --arch x86_64 -c qemu/system
 
 `bugfix-bug-open-eintr-not-implemented` 与 `test-dup-fcntl` 为检查FIFO数据或文件锁共享，先创建共享ramfs的第二个挂载别名。第二次fsmount返回EBUSY后，既有程序用open_tree复制尚未附加的首个匿名根；原来的membership-only门禁在到达文件操作前返回EINVAL。两例断言均保留，旧3ed已在x86_64/KVM复现同一失败。
 
-`sys_open_tree` 从同一次文件描述符快照取得路径和匿名来源。VFS 在拓扑事务中核对当前命名空间成员或仍未附加的精确匿名根，再执行复制与锁检查。现有 `namespace_copy_enforces_attributes_and_preserves_detached_locked_subtree` 覆盖缺少匿名来源、带锁子树复制、普通子目录项和曾附加句柄。`fs/mount-setattr` 覆盖旧命名空间描述符的 `open_tree` 拒绝路径。
+`sys_open_tree` 从同一次文件描述符快照取得路径和匿名来源。VFS 在拓扑事务中核对当前命名空间成员或仍未附加的精确匿名根，再执行复制与锁检查。现有 `namespace_copy_enforces_attributes_and_preserves_detached_locked_subtree` 覆盖缺少匿名来源、带锁子树复制、普通子目录项和曾附加句柄。原 `fs/mount-setattr` 曾检查旧命名空间描述符的 `open_tree` 拒绝路径；该用例已退出，该路径当前不再由它覆盖。
 
 ### 4.2 全局计数快照
 
