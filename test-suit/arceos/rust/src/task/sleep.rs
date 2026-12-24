@@ -12,7 +12,7 @@ use ax_std::{
         task::thread::{ThreadState, WakeResult},
         thread::builder,
     },
-    thread::{PeriodicSleepOutcome, sleep_periodic},
+    thread::{PeriodicSleepError, PeriodicSleepOutcome, sleep_periodic},
     time::Instant as MonotonicInstant,
 };
 
@@ -48,6 +48,12 @@ fn test_periodic_sleep() {
     let worker = builder("periodic-sleep".into())
         .spawn(move || {
             let mut release = anchor;
+            // The sum fits Instant, but the absolute release is outside the kernel time domain.
+            assert_eq!(
+                sleep_periodic(&mut release, Duration::from_nanos(u64::MAX)),
+                Err(PeriodicSleepError::DeadlineOverflow)
+            );
+            assert_eq!(release - anchor, Duration::ZERO);
             thread::sleep(start_after.saturating_sub(anchor.elapsed()));
             let started = anchor.elapsed();
             assert!(
