@@ -912,6 +912,8 @@ fn chmod_location(current: &UserTaskRef, loc: Location, mode: u32) -> StarryResu
 
 /// Linux requires file ownership or CAP_FOWNER to set explicit timestamps;
 /// a "set to now" update from a non-owner only needs write permission.
+/// Linux requires ownership or CAP_FOWNER for explicit timestamps;
+/// when `times == NULL`, a non-owner only needs write permission.
 fn check_time_update_permission(
     current: &UserTaskRef,
     loc: &Location,
