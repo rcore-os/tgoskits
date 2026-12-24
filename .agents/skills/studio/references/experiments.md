@@ -25,6 +25,12 @@
 
 等待串口出现原生 Shell 提示符（如 `root@starry:~#`），并确认该运行仍活跃、控制台可接入。只观察输出，不主动占用输入。若之前因调试持有输入权，先交还。告诉用户在「控制台」选择本次运行并点击「接管输入」，保留工作台和客体。超时、启动失败或缺少提示符时报告实际阶段和日志，不把运行登记当作就绪。
 
+## Ubuntu Desktop
+
+先检查 x86_64 KVM、系统盘和 `hardware doctor --json` 中的 `manual_desktop_v1` 能力。核实工作区已有实验。需要新建时运行 `"$studio" experiment create desktop --os starry --preset ubuntu-desktop`。仅要求配置时到此为止。要求运行时执行 `"$studio" hardware execute -- experiment run desktop`，用同一个运行 ID 查询 `hardware report` 和截图。首帧表示可以接管，实际交付以图形登录页或已登录桌面为准。不要自动登录、输入测试指令或附加串口断言。
+
+按[桌面使用说明](../../../../tools/hardware-kit/README.md#13-体验-ubuntu-desktop)检查设备服务版本和磁盘位置。默认保留 SSH 无损传输。仅在获准使用宿主渲染设备时指定 `OSTOOL_RENDER_NODE`，仅在用户允许直连时将 `OSTOOL_RTC_IP` 设为指定的单个宿主内网地址。用独立的 `OSTOOL_SERVICE_DIR` 启动新服务，确保 Studio 与该作业使用同一个服务。不要重启无关实例。
+
 ## 具体应用与测试
 
 用户明确指定应用、测试或验证目标时，优先使用系统已有入口。通过 `cargo xtask starry app list --kind qemu` 和案例文件核对应用、启动方式和成功条件。测试目录可用对应系统的列表命令发现，例如 `cargo xtask arceos test qemu --list`。

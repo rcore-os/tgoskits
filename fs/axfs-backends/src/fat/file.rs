@@ -78,7 +78,7 @@ impl NodeOps for FatFileNode {
     }
 
     fn metadata(&self) -> VfsResult<Metadata> {
-        let fs = self.fs.lock();
+        let fs = self.fs.lock_live()?;
         let file = self.inner.borrow(&fs)?;
         Ok(file_metadata(
             &fs,
@@ -91,7 +91,7 @@ impl NodeOps for FatFileNode {
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
         // FatFS has no ownership & permission
 
-        let fs = self.fs.lock();
+        let fs = self.fs.lock_live()?;
         let mut file = self.inner.borrow_mut(&fs)?;
         update_file_metadata(&mut file, update);
         file.flush().map_err(into_vfs_err)
@@ -102,13 +102,13 @@ impl NodeOps for FatFileNode {
     }
 
     fn len(&self) -> VfsResult<u64> {
-        let fs = self.fs.lock();
+        let fs = self.fs.lock_live()?;
         let file = self.inner.borrow(&fs)?;
         Ok(file.size().unwrap_or(0) as u64)
     }
 
     fn sync(&self, _data_only: bool) -> VfsResult<()> {
-        let fs = self.fs.lock();
+        let fs = self.fs.lock_live()?;
         let mut file = self.inner.borrow_mut(&fs)?;
         file.flush().map_err(into_vfs_err)
     }
@@ -128,7 +128,7 @@ impl NodeOps for FatFileNode {
 
 impl RegularFileOps for FatFileNode {
     fn read_at(&self, mut buf: &mut [u8], offset: u64) -> VfsResult<usize> {
-        let fs = self.fs.lock();
+        let fs = self.fs.lock_live()?;
         let mut file = self.inner.borrow_mut(&fs)?;
         file.seek(SeekFrom::Start(offset)).map_err(into_vfs_err)?;
 
@@ -144,7 +144,7 @@ impl RegularFileOps for FatFileNode {
     }
 
     fn write_at(&self, mut buf: &[u8], offset: u64) -> VfsResult<usize> {
-        let fs = self.fs.lock();
+        let fs = self.fs.lock_live()?;
         let mut file = self.inner.borrow_mut(&fs)?;
         if offset > file.size().unwrap_or(0) as u64 {
             grow_file(&fs, &mut file, offset)?;
@@ -167,7 +167,7 @@ impl RegularFileOps for FatFileNode {
     }
 
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
-        let fs = self.fs.lock();
+        let fs = self.fs.lock_live()?;
         let mut file = self.inner.borrow_mut(&fs)?;
         file.seek(SeekFrom::End(0)).map_err(into_vfs_err)?;
         let written = file.write(buf).map_err(into_vfs_err)?;
@@ -178,7 +178,7 @@ impl RegularFileOps for FatFileNode {
     }
 
     fn set_len(&self, len: u64) -> VfsResult<()> {
-        let fs = self.fs.lock();
+        let fs = self.fs.lock_live()?;
         let mut file = self.inner.borrow_mut(&fs)?;
         if len <= file.size().unwrap_or(0) as u64 {
             file.seek(SeekFrom::Start(len)).map_err(into_vfs_err)?;
