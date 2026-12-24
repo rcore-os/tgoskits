@@ -21,7 +21,7 @@ MODULE_PATH = Path(__file__).with_name("ci_plan.py")
 sys.path.insert(0, str(MODULE_PATH.parent))
 
 from ci_impact import analyze_changed_paths
-from ci_suite import SUITE_ROOTS
+from ci_suite import SUITE_ROOTS, _discover_runtime_cases
 from check_ci_routing import mapping_block, named_step_block
 IMPACT_SPEC = importlib.util.spec_from_file_location(
     "ci_impact", MODULE_PATH.with_name("ci_impact.py")
@@ -49,13 +49,14 @@ def main_test_rows(plan: dict) -> list[dict]:
     ]
 
 
-def board_type_by_board_name() -> dict[str, str]:
-    """Map registered board routes to their physical board_type declarations."""
-    board_types: dict[str, str] = {}
-    for suite_root in SUITE_ROOTS.values():
-        for config in (ci_plan.WORKSPACE_ROOT / suite_root).rglob("board-*.toml"):
-            name = config.stem.removeprefix("board-")
-            board_types.setdefault(name, tomllib.loads(config.read_text()).get("board_type", ""))
+def board_types_by_case() -> dict[tuple[str, str, str], str]:
+    """A board model can have different physical fixtures for different cases."""
+    board_types = {}
+    for os_name, suite_root in SUITE_ROOTS.items():
+        for case in _discover_runtime_cases(ci_plan.WORKSPACE_ROOT / suite_root, os_name):
+            if case.board:
+                config = tomllib.loads(case.runtime_config.read_text())
+                board_types[case.kind, case.board, case.case] = config.get("board_type", case.board)
     return board_types
 
 
@@ -1331,37 +1332,25 @@ command = "true"
             for check in catalog.values()
             if check.get("resource_group")
         }
-        board_types = board_type_by_board_name()
+        board_types = board_types_by_case()
         board_groups: dict[str, set[str]] = {}
         for row in (*main_rows, *nightly_rows, *benchmark_rows):
             check = catalog[row["id"]]
             boards = {
-                registration["board"]
+                board_types.get((registration["kind"], registration["board"], case), registration["board"]).lower()
                 for registration in check.get("suite", ())
                 if "board" in registration
+                for case in registration.get("cases", [None])
             }
             if boards:
                 self.assertIn("board", row["runs_on"])
+                possible_groups = declared_groups.copy()
                 for board in boards:
-                    board_groups.setdefault(board, set()).add(
-                        row["resource_group"]
-                    )
-                possible_groups = set.intersection(
-                    *(
-                        {
-                            group
-                            for group in declared_groups
-                            # The suite name can identify a shared runner group
-                            # even when the case leases a registered board alias.
-                            if any(
-                                name.lower() == group.lower()
-                                or name.lower().startswith(f"{group.lower()}-")
-                                for name in (board, board_types.get(board, board))
-                            )
-                        }
-                        for board in boards
-                    )
-                )
+                    board_groups.setdefault(board, set()).add(row["resource_group"])
+                    # Prefer the specific fixture over a shared model prefix.
+                    matches = {group for group in declared_groups
+                               if board == group or board.startswith(f"{group}-")}
+                    possible_groups &= {max(matches, key=len)} if matches else set()
                 if possible_groups:
                     self.assertTrue(
                         row["resource_group"],

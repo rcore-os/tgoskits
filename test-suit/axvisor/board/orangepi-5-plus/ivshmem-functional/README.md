@@ -65,7 +65,7 @@ cp -a <archive-root>/guest/. /guest/
     └── zephyr.dtb
 ```
 
-板卡宿主按 `board-ballpick-robot-ivshmem.toml` 的 `/dev/mmcblk0p2` ext4 bootargs 启动，因此 AxVisor 能通过根文件系统访问上述 `/guest` 路径。功能 guest 不再依赖 host initramfs 中的临时资产。
+板卡宿主按 `board-orangepi-5-plus.toml` 的 `/dev/mmcblk0p2` ext4 bootargs 启动，因此 AxVisor 能通过根文件系统访问上述 `/guest` 路径。功能 guest 不再依赖 host initramfs 中的临时资产。
 
 ### 2.2 镜像内容
 
@@ -95,14 +95,14 @@ Zephyr `.bin` 是 bootable ARM64 Image header，首条指令为 32-bit branch，
 
 ```bash
 cargo xtask axvisor test board \
-  --board ballpick-robot-ivshmem \
+  --board orangepi-5-plus --test-case ivshmem-functional \
   --server <服务地址> --port <端口>
 ```
 
 只有当本地板卡 runner 实际注册了等价物理 UART6 profile 时，才需要显式追加
 `--board-type OrangePi-5-Plus-Robot-UART6` 覆盖默认值。
 
-该入口通过 `build-aarch64-unknown-none-softfloat.toml` 直接引用 `functional/configs/` 下 checked-in 的客户机配置。`board-ballpick-robot-ivshmem.toml` 设置 `axvisor.vm_start=1,2,3`，并使用新的临时日志目录隔离每轮结果。
+该入口通过 `build-aarch64-unknown-none-softfloat.toml` 直接引用 `functional/configs/` 下 checked-in 的客户机配置。`board-orangepi-5-plus.toml` 设置 `axvisor.vm_start=1,2,3`，并使用新的临时日志目录隔离每轮结果。
 
 ### 3.2 交互启动
 
@@ -209,7 +209,7 @@ ivshmem send 1 30000
 | 文件 | 作用 |
 | --- | --- |
 | [build-aarch64-unknown-none-softfloat.toml](build-aarch64-unknown-none-softfloat.toml) | AxVisor 构建特性和 checked-in guest 配置列表 |
-| [board-ballpick-robot-ivshmem.toml](board-ballpick-robot-ivshmem.toml) | UART6 板型、自动启动、命令注入和结果判定 |
+| [board-orangepi-5-plus.toml](board-orangepi-5-plus.toml) | UART6 板型、自动启动、命令注入和结果判定 |
 | [configs/uboot-shell.toml](configs/uboot-shell.toml) | 只启动宿主的手工会话 |
 | [configs/linux-smp1.toml](configs/linux-smp1.toml) | Linux peer 0 与固定 `/guest/ivshmem/ballpick/linux` 路径 |
 | [configs/starry-smp1.toml](configs/starry-smp1.toml) | StarryOS peer 1 与固定 `/guest/ivshmem/ballpick/starry` 路径 |
@@ -217,6 +217,6 @@ ivshmem send 1 30000
 
 ### 5.2 修改约束
 
-修改 guest 资产时保持 Linux/StarryOS initramfs 提示符、Zephyr `ivshmem` 命令名和稳定 marker 不变。自动流程依赖这些文本定位控制台和判断结果；改变任一名称时，应同步更新 `board-ballpick-robot-ivshmem.toml` 以及主代理保存的运行证据，不能用旧日志证明新 fixture 通过。
+修改 guest 资产时保持 Linux/StarryOS initramfs 提示符、Zephyr `ivshmem` 命令名和稳定 marker 不变。自动流程依赖这些文本定位控制台和判断结果；改变任一名称时，应同步更新 `board-orangepi-5-plus.toml` 以及主代理保存的运行证据，不能用旧日志证明新 fixture 通过。
 
 三份配置直接引用固定板端路径，不再包含路径或地址占位符。需要调整 profile 时，三端必须使用完全相同的 link 字段；需要调整 UART6、PL011、guest RAM 或 PCI 窗口时，还要同步 tgosimages 镜像归档中的 Zephyr 编译期 overlay 与 runtime DTB 生成逻辑。
