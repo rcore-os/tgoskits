@@ -87,6 +87,7 @@ jobs:
       should_run: ${{ steps.route.outputs.should_run }}
       since_ref: ${{ steps.since.outputs.since_ref }}
       save_cache: ${{ steps.since.outputs.save_cache }}
+      workspace_packages: ${{ steps.matrix.outputs.workspace_packages }}
       static_matrix: ${{ steps.matrix.outputs.static_matrix }}
       static_required: ${{ steps.matrix.outputs.static_required }}
       workspace_matrix: ${{ steps.matrix.outputs.workspace_matrix }}
@@ -353,6 +354,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           GIT_REF: ${{ github.ref }}
           SINCE_REF: ${{ needs.plan_ci.outputs.since_ref }}
+          CI_TEST_WORKSPACE_PACKAGES: ${{ needs.plan_ci.outputs.workspace_packages }}
         run: |
           set -euo pipefail
           python3 scripts/test/check_ci_routing.py
@@ -370,7 +372,6 @@ jobs:
             run_ci_tests=true
           fi
           if [ "$run_ci_tests" = "true" ]; then
-            source scripts/test/ci_metadata_toolchain.sh
             test_log="$RUNNER_TEMP/ci-tests.log"
             if ! python3 -m unittest discover \
               -s scripts/test -p 'test_ci_*.py' >"$test_log" 2>&1; then
