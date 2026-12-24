@@ -766,6 +766,21 @@ PACKAGE = PackageRequirements(
         self._git("add", "-f", "net", "scripts", ".gitignore")
         self._git("commit", "-qm", "fixture")
 
+    def test_special_git_index_paths_are_rejected_before_verification(self):
+        self._repository()
+        path = self.root / "net/src/lib.rs"
+        self._git("add", "-f", str(path.relative_to(self.root)))
+        for flag in ("--assume-unchanged", "--skip-worktree"):
+            with self.subTest(flag=flag):
+                subprocess.run(["git", "update-index", flag, str(path.relative_to(self.root))],
+                               cwd=self.root, check=True)
+                report = runner._run(self.root, "kani", "sample-net", self.root,
+                                     lambda run: self.fail("unexpected solver"))
+                self.assertFalse(report["ok"])
+                self.assertIn("assume-unchanged or skip-worktree", str(report["findings"]))
+                subprocess.run(["git", "update-index", "--no-assume-unchanged", "--no-skip-worktree",
+                                str(path.relative_to(self.root))], cwd=self.root, check=True)
+
     def test_submodule_checkout_and_dirty_contents_participate_in_snapshot(self):
         self._repository()
         with tempfile.TemporaryDirectory() as repo:
@@ -864,6 +879,15 @@ PACKAGE = PackageRequirements(
         report = runner._run(self.root, "kani", "sample-net", self.root, lambda run: self.fail("unexpected solver"))
         self.assertFalse(report["ok"])
         self.assertIn("cannot identify source", str(report["findings"]))
+
+    def test_special_git_index_paths_never_report_a_clean_snapshot(self):
+        self._repository()
+        path = self.root / "net/src/lib.rs"
+        self._git("add", "-f", str(path.relative_to(self.root)))
+        subprocess.run(["git", "update-index", "--assume-unchanged", str(path.relative_to(self.root))],
+                       cwd=self.root, check=True)
+        with self.assertRaisesRegex(CheckError, "assume-unchanged or skip-worktree"):
+            runner.source_snapshot(self.root)
 
 
 if __name__ == "__main__":
