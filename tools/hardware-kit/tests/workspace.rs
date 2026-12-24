@@ -312,7 +312,9 @@ case "$*" in
     grep -q x86_64 "$4"
     cat "$6" > executed ;;
   'starry app list --kind qemu') printf 'qemu\tqemu/example prebuild\n' ;;
-  'starry app qemu -t qemu/example --arch x86_64 --qemu-config '*) cat "$9" > executed ;;
+  'starry app qemu -t qemu/example --arch x86_64 --qemu-config '*)
+    test "$AXBUILD_NO_SNAPSHOT" = 1
+    cat "$9" > executed ;;
   *) exit 1 ;;
 esac
 "#,
@@ -322,6 +324,7 @@ esac
     let execute = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_tg-studio"))
             .env("TG_XTASK", &task)
+            .env_remove("AXBUILD_NO_SNAPSHOT")
             .env_remove("TG_EXECUTION_DIR")
             .current_dir(root)
             .arg("experiment")

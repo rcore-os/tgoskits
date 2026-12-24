@@ -317,6 +317,9 @@ fn execute(ws: &Workspace, name: &str, build: bool, server: &str, ty: &str) -> R
     {
         cmd.env("OSTOOL_SERVICE_DIR", PathBuf::from(run).join("service"));
     }
+    if meta["os"] == "starry" && meta["kind"] == "qemu" {
+        cmd.env("AXBUILD_NO_SNAPSHOT", "1");
+    }
     if let Some(app) = meta["app"].as_str() {
         ensure!(
             mode == "qemu" && meta["os"] == "starry",
@@ -344,9 +347,6 @@ fn execute(ws: &Workspace, name: &str, build: bool, server: &str, ty: &str) -> R
             .status()?;
         ensure!(status.success(), "应用运行失败");
         return Ok(json!({"name":name}));
-    }
-    if meta["os"] == "starry" && meta["kind"] == "qemu" {
-        cmd.env("AXBUILD_NO_SNAPSHOT", "1");
     }
     let path = snapshot.join("build.toml");
     let mut config = parse(&read(&path)?)?;
