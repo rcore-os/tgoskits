@@ -1,0 +1,34 @@
+[base]
+id = 1
+name = "linux-cyclictest"
+guest_type = "virtualized"
+cpu_num = 1
+phys_cpu_ids = [0x100]
+
+[kernel]
+entry_point = 0x4020_0000
+kernel_load_addr = 0x4020_0000
+kernel_path = "/componentized-kernel/guest/linux/7.1.0-rc2-ivshmem+"
+dtb_load_addr = 0x4000_0000
+cmdline = "root=/dev/vda rw rootwait console=ttyS0,1500000 init=/sbin/init"
+memory_regions = [{ gpa = 0x4000_0000, size = 0x8000_0000 }]
+
+[devices]
+passthrough = []
+disabled = []
+
+[[devices.virtual]]
+id = "console0"
+model = "uart16550-mmio"
+address = 0xfeb50000
+
+[[devices.virtual]]
+id = "rootfs"
+model = "virtio-blk"
+path = "/componentized-kernel/guest/rootfs-aarch64-orangepi-jammy.img"
+filesystem = "ext4"
+
+[[devices.virtual]]
+id = "net0"
+model = "virtio-net"
+guest_mac = [0x52, 0x54, 0x00, 0x23, 0x00, 0x01]
