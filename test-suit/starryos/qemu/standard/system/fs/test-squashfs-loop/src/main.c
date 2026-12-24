@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -20,6 +21,26 @@
 #define LOOP_CLR_FD 0x4C01
 #define SQUASHFS_MAGIC 0x73717368
 
+/* A 32-byte buffer fits exactly one of the fixture's directory records. */
+static int check_directory(int fd)
+{
+    static const char *names[] = {".", "..", "hardlink", "sub", "symlink"};
+    struct dirent entry;
+    off_t resume = 0;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+        long length = syscall(SYS_getdents64, fd, &entry, 32);
+        if (length <= 0 || length != entry.d_reclen || strcmp(entry.d_name, names[i]) != 0)
+            return 20;
+        if (i == 2)
+            resume = entry.d_off;
+    }
+    if (syscall(SYS_getdents64, fd, &entry, 32) != 0 ||
+        lseek(fd, resume, SEEK_SET) != resume ||
+        syscall(SYS_getdents64, fd, &entry, 32) <= 0 || strcmp(entry.d_name, "sub") != 0)
+        return 21;
+    return 0;
+}
+
 static int verify(const char *mountpoint, int source_readonly, int loopfd)
 {
     struct statfs stats;
@@ -30,6 +51,13 @@ static int verify(const char *mountpoint, int source_readonly, int loopfd)
 
     if (statfs(mountpoint, &stats) != 0 || stats.f_type != SQUASHFS_MAGIC)
         return 1;
+    int dirfd = open(mountpoint, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dirfd < 0)
+        return 22;
+    int result = check_directory(dirfd);
+    close(dirfd);
+    if (result != 0)
+        return result;
     snprintf(path, sizeof(path), "%s/sub/data", mountpoint);
     if (stat(path, &file) != 0 || file.st_size != 5000 || file.st_nlink != 2 ||
         getxattr(path, "user.marker", attr, sizeof(attr)) != 6 ||

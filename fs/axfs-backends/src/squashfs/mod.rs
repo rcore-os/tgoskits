@@ -2,6 +2,7 @@ mod image;
 mod source;
 
 use alloc::{
+    boxed::Box,
     string::String,
     sync::{Arc, Weak},
     vec::Vec,
@@ -14,11 +15,11 @@ use ax_fs_ng::{
     block_filesystem::{self, BlockFilesystemAccess, BlockFilesystemBackend},
 };
 use axfs_ng_vfs::{
-    CacheHost, DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileNode, Filesystem,
-    FilesystemCapabilities, FilesystemId, FilesystemMountLease, FilesystemOps, Metadata,
-    MetadataUpdate, NameKey, NamespaceAccess, NodeFlags, NodeOps, NodeType, RawSpinLock, Reference,
-    RegularFileOps, StatFs, SymlinkOps, VfsDomain, VfsError, VfsResult, WeakDirEntry, XattrOps,
-    XattrSetMode,
+    CacheHost, DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, DirectoryReadState,
+    FileNode, Filesystem, FilesystemCapabilities, FilesystemId, FilesystemMountLease,
+    FilesystemOps, Metadata, MetadataUpdate, NameKey, NamespaceAccess, NodeFlags, NodeOps,
+    NodeType, RawSpinLock, Reference, RegularFileOps, StatFs, SymlinkOps, VfsDomain, VfsError,
+    VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
 };
 
 use self::{
@@ -259,14 +260,30 @@ impl NodeOps for SquashNode {
 }
 
 impl DirNodeOps for SquashNode {
+    fn open_directory_read_state(&self) -> VfsResult<Box<dyn DirectoryReadState>> {
+        Ok(Box::new(self.fs.image.directory_reader(&self.inode)?))
+    }
+
     fn read_dir(&self, cursor: DirectoryCursor, sink: &mut dyn DirEntrySink) -> VfsResult<usize> {
+        let mut reader = self.fs.image.directory_reader(&self.inode)?;
+        self.read_dir_with_state(&mut reader, cursor, sink)
+    }
+
+    fn read_dir_with_state(
+        &self,
+        state: &mut dyn DirectoryReadState,
+        cursor: DirectoryCursor,
+        sink: &mut dyn DirEntrySink,
+    ) -> VfsResult<usize> {
+        let reader = state
+            .as_any_mut()
+            .downcast_mut::<image::DirectoryReader>()
+            .ok_or(VfsError::InvalidInput)?;
         let InodeData::Directory { parent, .. } = self.inode.data else {
             return Err(VfsError::NotADirectory);
         };
         let mut count = 0;
-        let mut at = 0;
-        let mut emit = |name: &[u8], inode, kind| {
-            at += 1;
+        let mut emit = |at: u64, name: &[u8], inode, kind| {
             if at <= cursor.offset() {
                 return true;
             }
@@ -286,10 +303,14 @@ impl DirNodeOps for SquashNode {
         } else {
             u64::from(parent)
         };
-        if emit(b".", self.inode(), NodeType::Directory) && emit(b"..", parent, NodeType::Directory)
+        if emit(1, b".", self.inode(), NodeType::Directory)
+            && emit(2, b"..", parent, NodeType::Directory)
         {
-            self.fs.image.directory(&self.inode, |child| {
-                emit(&child.name, u64::from(child.inode), child.kind)
+            let skip = cursor.offset().saturating_sub(2);
+            let mut next = cursor.offset().max(2);
+            reader.visit(&self.fs.image, &self.inode, skip, |child| {
+                next += 1;
+                emit(next, &child.name, u64::from(child.inode), child.kind)
             })?;
         }
         Ok(count)

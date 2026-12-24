@@ -1,8 +1,13 @@
+mod directory;
+mod file;
+
 use alloc::{sync::Arc, vec, vec::Vec};
 use core::{num::NonZeroUsize, time::Duration};
 
 use ax_block::os::sync::Mutex;
 use axfs_ng_vfs::{DeviceId, Metadata, NodePermission, NodeType, VfsError, VfsResult};
+pub(super) use directory::DirectoryReader;
+use file::BlockIndex;
 use lru::LruCache;
 
 use super::source::ImageSource;
@@ -66,6 +71,7 @@ pub(super) enum InodeData {
         fragment: u32,
         offset: u32,
         list: Position,
+        index: Option<Arc<BlockIndex>>,
     },
     Symlink(Arc<[u8]>),
     Special,
@@ -424,6 +430,7 @@ impl Image {
                     fragment: le32(&raw, 4),
                     offset: le32(&raw, 8),
                     list: position,
+                    index: BlockIndex::for_file(metadata.size, self.block_size),
                 }
             }
             9 => {
@@ -441,6 +448,7 @@ impl Image {
                     fragment: le32(&raw, 28),
                     offset: le32(&raw, 32),
                     list: position,
+                    index: BlockIndex::for_file(metadata.size, self.block_size),
                 }
             }
             3 | 10 => {
@@ -487,61 +495,6 @@ impl Image {
 }
 
 impl Image {
-    pub(super) fn directory(
-        &self,
-        inode: &Inode,
-        mut visit: impl FnMut(DirectoryEntry) -> bool,
-    ) -> VfsResult<()> {
-        let InodeData::Directory { block, offset, .. } = inode.data else {
-            return Err(VfsError::NotADirectory);
-        };
-        let reference = u64::from(block) << 16 | u64::from(offset);
-        let mut position = Self::entry_position(self.directory_table, self.id_table, reference)?;
-        let mut remaining = inode.metadata.size.checked_sub(3).ok_or(CORRUPT)?;
-        let mut header = [0; 12];
-        let mut entry = [0; 8];
-        while remaining > 0 {
-            remaining = remaining.checked_sub(header.len() as u64).ok_or(CORRUPT)?;
-            self.metadata(&mut position, &mut header)?;
-            let count = le32(&header, 0);
-            if count >= 256 {
-                return Err(CORRUPT);
-            }
-            let child_block = u64::from(le32(&header, 4)) << 16;
-            let base_inode = le32(&header, 8);
-            for _ in 0..=count {
-                remaining = remaining.checked_sub(entry.len() as u64).ok_or(CORRUPT)?;
-                self.metadata(&mut position, &mut entry)?;
-                let name_len = usize::from(le16(&entry, 6)) + 1;
-                if name_len > 256 {
-                    return Err(CORRUPT);
-                }
-                remaining = remaining.checked_sub(name_len as u64).ok_or(CORRUPT)?;
-                let mut name = vec![0; name_len];
-                self.metadata(&mut position, &mut name)?;
-                if name.iter().any(|byte| matches!(byte, b'/' | 0))
-                    || matches!(name.as_slice(), b"." | b"..")
-                {
-                    return Err(CORRUPT);
-                }
-                let delta = i32::from(le16(&entry, 2) as i16);
-                let number = base_inode.checked_add_signed(delta).ok_or(CORRUPT)?;
-                if number == 0 || number > self.inode_count {
-                    return Err(CORRUPT);
-                }
-                if !visit(DirectoryEntry {
-                    name,
-                    reference: child_block | u64::from(le16(&entry, 0)),
-                    inode: number,
-                    kind: inode_kind(le16(&entry, 4))?,
-                }) {
-                    return Ok(());
-                }
-            }
-        }
-        Ok(())
-    }
-
     fn data_block(&self, start: u64, encoded: u32) -> VfsResult<Arc<[u8]>> {
         if start < 96 || add(start, u64::from(encoded & !UNCOMPRESSED_BLOCK))? > self.inode_table {
             return Err(CORRUPT);
@@ -562,74 +515,6 @@ impl Image {
         let mut entry = [0; 16];
         self.read_table(self.fragment_table, index, &mut entry)?;
         self.data_block(le64(&entry, 0), le32(&entry, 8))
-    }
-
-    pub(super) fn read_file(&self, inode: &Inode, offset: u64, out: &mut [u8]) -> VfsResult<usize> {
-        let size = inode.metadata.size;
-        let wanted = usize::try_from(size.saturating_sub(offset).min(out.len() as u64))
-            .map_err(|_| CORRUPT)?;
-        let out = &mut out[..wanted];
-        if out.is_empty() {
-            return Ok(0);
-        }
-        let InodeData::File {
-            mut start,
-            fragment,
-            offset: fragment_offset,
-            mut list,
-        } = inode.data
-        else {
-            return Err(VfsError::InvalidInput);
-        };
-        let block_size = u64::from(self.block_size);
-        let file_blocks = if fragment == NO_FRAGMENT {
-            size.div_ceil(block_size)
-        } else {
-            size / block_size
-        };
-        let first = offset / block_size;
-        // A metadata block starts with a two-byte header and expands to
-        // at most META_SIZE bytes. Each file block needs a four-byte record.
-        if file_blocks > (list.end - list.block).saturating_mul(META_SIZE as u64 / 8) {
-            return Err(CORRUPT);
-        }
-        let mut encoded = [0; 4];
-        for _ in 0..first.min(file_blocks) {
-            self.metadata(&mut list, &mut encoded)?;
-            start = add(start, u64::from(le32(&encoded, 0) & !UNCOMPRESSED_BLOCK))?;
-        }
-
-        let mut done = 0;
-        while done < wanted {
-            let file_offset = add(offset, done as u64)?;
-            let index = file_offset / block_size;
-            let block_offset = (file_offset % block_size) as usize;
-            let count = (wanted - done).min(block_size as usize - block_offset);
-            let dst = &mut out[done..done + count];
-            if index == file_blocks {
-                let data = self.fragment(fragment)?;
-                let lo = (fragment_offset as usize)
-                    .checked_add(block_offset)
-                    .ok_or(CORRUPT)?;
-                let hi = lo.checked_add(count).ok_or(CORRUPT)?;
-                dst.copy_from_slice(data.get(lo..hi).ok_or(CORRUPT)?);
-            } else {
-                self.metadata(&mut list, &mut encoded)?;
-                let encoded = le32(&encoded, 0);
-                if encoded == 0 {
-                    dst.fill(0);
-                } else {
-                    let data = self.data_block(start, encoded)?;
-                    dst.copy_from_slice(
-                        data.get(block_offset..block_offset + count)
-                            .ok_or(CORRUPT)?,
-                    );
-                    start = add(start, u64::from(encoded & !UNCOMPRESSED_BLOCK))?;
-                }
-            }
-            done += count;
-        }
-        Ok(done)
     }
 
     pub(super) fn find_xattr(&self, inode: &Inode, wanted: &[u8]) -> VfsResult<Vec<u8>> {
