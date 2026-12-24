@@ -5,9 +5,7 @@ use core::{
     ops::{Deref, DerefMut},
 };
 
-use super::{
-    RtCriticalGuard, RwSemaphore, RwSemaphoreBackend, RwSemaphoreReadGuard, RwSemaphoreWriteGuard,
-};
+use super::{RtCriticalGuard, RwSemaphore, RwSemaphoreReadGuard, RwSemaphoreWriteGuard};
 
 /// A preemptible RT reader/writer lock with a single-writer PI gate.
 ///
@@ -33,9 +31,10 @@ pub struct RtSpinRwLockWriteGuard<'a, T: ?Sized> {
 
 impl<T> RtSpinRwLock<T> {
     /// Creates an unlocked RT read/write lock.
+    #[track_caller]
     pub const fn new(value: T) -> Self {
         Self {
-            lock: RwSemaphore::const_new(RwSemaphoreBackend::with_wait_state(true), value),
+            lock: RwSemaphore::new_rt(value),
         }
     }
     /// Returns the protected value through exclusive object ownership.
@@ -46,6 +45,7 @@ impl<T> RtSpinRwLock<T> {
 
 impl<T: ?Sized> RtSpinRwLock<T> {
     /// Acquires shared access in preemptible task context.
+    #[track_caller]
     pub fn read(&self) -> RtSpinRwLockReadGuard<'_, T> {
         crate::thread::current::validate_rt_lock_context()
             .expect("RT rwlock requires task context");
@@ -57,6 +57,7 @@ impl<T: ?Sized> RtSpinRwLock<T> {
         }
     }
     /// Acquires exclusive access, waiting for existing readers to finish.
+    #[track_caller]
     pub fn write(&self) -> RtSpinRwLockWriteGuard<'_, T> {
         crate::thread::current::validate_rt_lock_context()
             .expect("RT rwlock requires task context");
@@ -68,6 +69,7 @@ impl<T: ?Sized> RtSpinRwLock<T> {
         }
     }
     /// Attempts shared access without sleeping.
+    #[track_caller]
     pub fn try_read(&self) -> Option<RtSpinRwLockReadGuard<'_, T>> {
         crate::thread::current::validate_rt_lock_context().ok()?;
         let owner = self.lock.try_read()?;
@@ -78,6 +80,7 @@ impl<T: ?Sized> RtSpinRwLock<T> {
         })
     }
     /// Attempts exclusive access without sleeping.
+    #[track_caller]
     pub fn try_write(&self) -> Option<RtSpinRwLockWriteGuard<'_, T>> {
         crate::thread::current::validate_rt_lock_context().ok()?;
         let owner = self.lock.try_write()?;
@@ -121,6 +124,7 @@ impl<T: ?Sized> Drop for RtSpinRwLockWriteGuard<'_, T> {
     }
 }
 impl<T: Default> Default for RtSpinRwLock<T> {
+    #[track_caller]
     fn default() -> Self {
         Self::new(T::default())
     }

@@ -574,7 +574,7 @@ pub const fn has_pci_endpoint_drivers() -> bool {
         feature = "xhci-pci",
         feature = "ivshmem-pci",
         feature = "virtio-net",
-        feature = "virtio-gpu",
+        feature = "virtio-gpu-base",
         feature = "virtio-input",
         feature = "virtio-socket",
         feature = "list-pci-devices",
@@ -1564,10 +1564,10 @@ pub(crate) fn take_virtio_input_transport(
 }
 
 /// Keeps PCI interrupts masked until the consumer installs its action.
-#[cfg(any(feature = "virtio-input", feature = "virtio-gpu"))]
+#[cfg(any(feature = "virtio-input", feature = "virtio-gpu-base"))]
 pub(crate) struct VirtioPciIntxControl(EndpointConfigAccess);
 
-#[cfg(any(feature = "virtio-input", feature = "virtio-gpu"))]
+#[cfg(any(feature = "virtio-input", feature = "virtio-gpu-base"))]
 impl VirtioPciIntxControl {
     pub(crate) fn enable(&mut self) {
         self.0.update_command(|mut command| {
@@ -1584,7 +1584,7 @@ impl VirtioPciIntxControl {
     }
 }
 
-#[cfg(any(feature = "virtio-input", feature = "virtio-gpu"))]
+#[cfg(any(feature = "virtio-input", feature = "virtio-gpu-base"))]
 impl Drop for VirtioPciIntxControl {
     fn drop(&mut self) {
         self.disable();
@@ -1765,21 +1765,21 @@ pub struct VirtioShmRegion {
 }
 
 /// PCI vendor-capability subtype carrying a shared memory region.
-#[cfg(feature = "virtio-gpu")]
+#[cfg(feature = "virtio-gpu-base")]
 const VIRTIO_PCI_CAP_SHARED_MEMORY_CFG: u8 = 8;
 /// Legacy PCI capability list id for vendor-specific capabilities.
-#[cfg(feature = "virtio-gpu")]
+#[cfg(feature = "virtio-gpu-base")]
 const PCI_CAP_ID_VNDR: u8 = 0x09;
 /// Config-space offset of the first PCI BAR.
-#[cfg(feature = "virtio-gpu")]
+#[cfg(feature = "virtio-gpu-base")]
 const PCI_BAR_OFFSET: u8 = 0x10;
 /// `sizeof(struct virtio_pci_cap64)`: the only capability length Linux
 /// accepts for a `SHARED_MEMORY_CFG` region (`virtio_pci_find_shm_cap`).
-#[cfg(feature = "virtio-gpu")]
+#[cfg(feature = "virtio-gpu-base")]
 const VIRTIO_PCI_CAP64_LEN: u8 = 24;
 
 /// Takes the masked GPU function and resolves hostmem and the cursorq doorbell.
-#[cfg(feature = "virtio-gpu")]
+#[cfg(feature = "virtio-gpu-base")]
 pub(crate) struct TakenVirtioGpu {
     pub transport: PciTransport,
     pub shm: Option<VirtioShmRegion>,
@@ -1787,7 +1787,7 @@ pub(crate) struct TakenVirtioGpu {
     pub intx: VirtioPciIntxControl,
 }
 
-#[cfg(feature = "virtio-gpu")]
+#[cfg(feature = "virtio-gpu-base")]
 pub(crate) fn take_virtio_gpu_transport(
     endpoint: &mut EndpointRc,
 ) -> Result<TakenVirtioGpu, OnProbeError> {
@@ -1795,7 +1795,8 @@ pub(crate) fn take_virtio_gpu_transport(
     let (transport, access) =
         take_virtio_transport_with_intx_policy(endpoint, DeviceType::GPU, true)?;
     let shm = parse_virtio_shm_cap(&access, access.bdf, HOST_VISIBLE_SHM_ID);
-    let cursor_notify = pci_cursor_doorbell_available(&access).is_some();
+    let cursor_notify =
+        cfg!(feature = "virtio-gpu-cursor") && pci_cursor_doorbell_available(&access).is_some();
     Ok(TakenVirtioGpu {
         transport,
         shm,
@@ -1808,7 +1809,7 @@ pub(crate) fn take_virtio_gpu_transport(
 // doorbell slice with unwrap(). Check queue 1 against the same capabilities
 // before allowing that queue to publish work. This runs before the transport
 // is shared with any IRQ endpoint or config/queue selector user.
-#[cfg(feature = "virtio-gpu")]
+#[cfg(feature = "virtio-gpu-base")]
 fn pci_cursor_doorbell_available(access: &EndpointConfigAccess) -> Option<()> {
     use virtio_drivers::transport::pci::{VIRTIO_PCI_CAP_COMMON_CFG, VIRTIO_PCI_CAP_NOTIFY_CFG};
 
@@ -1870,7 +1871,7 @@ fn pci_cursor_doorbell_available(access: &EndpointConfigAccess) -> Option<()> {
 /// Walks the PCI capability list looking for a virtio vendor capability
 /// of subtype `SHARED_MEMORY_CFG` with the given shm id, and resolves it
 /// to a guest-physical address range.
-#[cfg(feature = "virtio-gpu")]
+#[cfg(feature = "virtio-gpu-base")]
 fn parse_virtio_shm_cap(
     access: &EndpointConfigAccess,
     bdf: DeviceFunction,
@@ -1936,7 +1937,7 @@ fn parse_virtio_shm_cap(
 
 /// Reads the assigned base address of a memory BAR from config space,
 /// reconstructing 64-bit bars from their two registers.
-#[cfg(feature = "virtio-gpu")]
+#[cfg(feature = "virtio-gpu-base")]
 fn bar_physical_address(
     access: &EndpointConfigAccess,
     bdf: DeviceFunction,

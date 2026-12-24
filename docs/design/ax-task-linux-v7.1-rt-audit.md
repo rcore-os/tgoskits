@@ -1518,8 +1518,7 @@ metadata 下重新验证。这样不会把可伪造的裸 `ThreadId` 暴露成�
 current-handle/owner snapshot 从 1 降为 0，注册阶段的 task-preempt transaction 从 2 降为
 1；剩余一次属于 PI metadata lock 本身。
 
-解锁权限单独来自 `lock_api::RawMutex::unlock` 的 unsafe owner contract，而不是再次捕获
-current。`PiMutexCore::try_release_owned()` 只能在该 contract 下调用：无争用时直接对 owner
+解锁权限来自当前任务持有的原生 `MutexGuard`。分离式接口通过 `force_unlock` 承接同一份释放责任。`PiMutexCore::try_release_owned()` 只能在该所有权约束下调用：无争用时直接对 owner
 word 做 release-CAS；发现 waiter bit 后返回 owner word 中的 generation-bearing identity，
 调用方从 scheduler deboost、ownerless handoff 到锁外 targeted wake 全程保持 preempt pin。
 这对应 Linux v7.1 `__rt_mutex_unlock()` 的 owner-word fast path，以及 slow path 在

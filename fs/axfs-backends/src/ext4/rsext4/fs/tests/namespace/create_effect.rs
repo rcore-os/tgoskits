@@ -3,9 +3,9 @@
 use core::cell::Cell;
 
 use axfs_ng_vfs::{InstallEffect, NamespaceOutcome};
-use rsext4::{Ext4Error, Ext4Result, InodeFlags, InodeMetadataUpdate};
+use rsext4::{Ext4Error, Ext4Result, InodeFlags};
 
-use super::*;
+use super::{super::sync_policy::set_inode_flags, *};
 
 #[derive(Clone, Copy, Default)]
 struct Failure {
@@ -117,7 +117,7 @@ fn exact_regular_create_retains_the_selected_inode_until_the_entry_is_dropped() 
 #[test]
 fn directory_finish_failure_keeps_installed_identity_and_pin() {
     let (filesystem, root) = fixture();
-    set_directory_sync(&filesystem, &root);
+    set_inode_flags(&filesystem, &root, InodeFlags::DIRECTORY_SYNC);
     let during_flush = filesystem.clone();
     let parent = inode_number(&root);
     let before = filesystem.lock().lifetimes.live_refs.clone();
@@ -180,21 +180,6 @@ fn pin_failure_protects_an_installed_but_unpublishable_name() {
     assert!(matches!(retried.effect, InstallEffect::Unchanged));
     assert_eq!(retried.status, Err(VfsError::Io));
     assert_admission_released(&filesystem);
-}
-
-fn set_directory_sync(filesystem: &Ext4Filesystem, root: &Location) {
-    filesystem
-        .with_writeback_progress(|state| {
-            state.ext4.update_inode_metadata(
-                inode_number(root),
-                InodeMetadataUpdate {
-                    flags: Some(InodeFlags::DIRECTORY_SYNC),
-                    ..Default::default()
-                },
-            )
-        })
-        .unwrap();
-    filesystem.sync_to_disk().unwrap();
 }
 
 #[test]

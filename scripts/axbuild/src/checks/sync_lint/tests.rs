@@ -7,7 +7,8 @@ use cargo_metadata::Package;
 
 use super::{
     git::{SyncLintSelection, select_sync_lint_files_for_paths, workspace_rust_source_files},
-    parser::analyze_file,
+    locks::Policy,
+    parser::{analyze_file, files_findings},
     rules::{Finding, Rule},
 };
 
@@ -126,6 +127,116 @@ fn workspace_source_files_are_deduplicated_for_nested_packages() {
     let files = workspace_rust_source_files(&packages).unwrap();
 
     assert_eq!(files, vec![beta_lib, alpha_lib]);
+}
+
+#[test]
+fn lock_policy_matches_cargo_aliases_and_only_permits_registered_adapters() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let src = root.join("crates/alpha/src");
+    fs::create_dir_all(&src).unwrap();
+    let adapter = src.join("adapter.rs");
+    let lib = src.join("lib.rs");
+    fs::write(
+        &adapter,
+        r#"pub use foreign::RawMutex;
+unsafe impl<C> RawMutex for Sleeping<C> {}
+unsafe impl RawMutex for ArbitrarySpin {}
+unsafe impl foreign::RawRwLock for Sleeping<()> {}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &lib,
+        r#"use foreign::{Mutex as Bypass};
+pub use local::{Internal as External};
+type Device = busy::Mutex<()>;
+use busy::{Once, RwLock as ReadWrite};
+use crate::spin::Mutex;
+#[cfg(test)] use test_locks::Mutex;
+use sleeping::Mutex;
+"#,
+    )
+    .unwrap();
+
+    let mut alpha = package(root, "alpha");
+    for (name, rename, kind) in [
+        ("lock_api", "foreign", "normal"),
+        ("spin", "busy", "normal"),
+        ("spin", "test_locks", "dev"),
+        ("ax-lock-api", "sleeping", "normal"),
+    ] {
+        alpha.dependencies.push(
+            serde_json::from_value(serde_json::json!({
+                "name": name, "rename": rename, "req": "*", "kind": kind,
+                "optional": false, "uses_default_features": true, "features": [],
+            }))
+            .unwrap(),
+        );
+    }
+    let packages = [alpha];
+    let files = vec![adapter, lib];
+    let disabled = Policy::load(&serde_json::Value::Null, root, &packages).unwrap();
+    assert!(
+        files_findings(files.clone(), disabled.as_ref())
+            .unwrap()
+            .is_empty()
+    );
+
+    let config = serde_json::json!({"axbuild": {"sync-lint": {
+        "lock-adapters": {"crates/alpha/src/adapter.rs": ["Sleeping"]},
+        "private-lock-types": ["Internal"]
+    }}});
+    let policy = Policy::load(&config, root, &packages).unwrap();
+    let found = files_findings(files, policy.as_ref()).unwrap();
+    assert!(
+        found
+            .iter()
+            .all(|finding| finding.rule == Rule::LockBoundary)
+    );
+    let mut lines = found
+        .iter()
+        .map(|finding| {
+            (
+                finding.path.file_name().unwrap().to_str().unwrap(),
+                finding.line,
+            )
+        })
+        .collect::<Vec<_>>();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        [
+            ("adapter.rs", 3),
+            ("adapter.rs", 4),
+            ("lib.rs", 1),
+            ("lib.rs", 2),
+            ("lib.rs", 3),
+            ("lib.rs", 4),
+            ("lib.rs", 7),
+        ]
+    );
+
+    // A manifest-only change must fail even with an empty incremental source set.
+    let unregistered = serde_json::json!({"axbuild": {"sync-lint": {"lock-adapters": {}}}});
+    assert!(Policy::load(&unregistered, root, &packages).is_err());
+
+    let client = serde_json::json!({"axbuild": {"sync-lint": {
+        "lock-adapters": {"crates/alpha/src/lib.rs": []}
+    }}});
+    assert!(Policy::load(&client, root, &packages).is_err());
+    let [mut wrapped] = packages;
+    wrapped.dependencies[0].name = "spinning_top".into();
+    assert!(Policy::load(&config, root, std::slice::from_ref(&wrapped)).is_err());
+    wrapped.dependencies.remove(0);
+    let policy = Policy::load(&client, root, &[wrapped]).unwrap();
+    let lib = src.join("lib.rs");
+    fs::write(&lib, "use sleeping::SleepingMutexAdapter;").unwrap();
+    assert!(
+        files_findings(vec![lib], policy.as_ref())
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
