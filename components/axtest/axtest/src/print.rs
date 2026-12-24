@@ -36,6 +36,9 @@ pub fn _println(args: Arguments<'_>) {
     _print(format_args!("\n"));
 }
 
+/// Prints formatted text followed by a newline through the configured printer.
+///
+/// Output is discarded when no printer has been installed with `set_printer`.
 #[macro_export]
 macro_rules! axtest_println {
     () => {

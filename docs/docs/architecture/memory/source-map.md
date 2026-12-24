@@ -20,7 +20,7 @@ sidebar_label: "源码结构"
 | `memory/memory_addr/` | `ax-memory-addr` | 主机物理地址、虚拟地址、区间和页对齐 | `PhysAddr`、`VirtAddr`、`AddrRange` |
 | `components/kernutil/src/memory.rs` | `kernutil::memory` | 启动内存描述符类型与区间覆盖判定 | `MemoryDescriptor`、`MemoryType`、`RangeOp`（`overwritable()`/`mergeable()`） |
 | `memory/ranges-ext/src/lib.rs` | `ranges-ext` | 固定容量区间容器的合并与冲突处理 | `VecOp::merge_add()`、`RangeError` |
-| `memory/ax-alloc/` | `ax-alloc` | 运行时页、内核堆、全局分配器和统计 | `global_init()`、`global_add_memory()`、`alloc_pages()` |
+| `memory/ax-alloc/` | `ax-alloc` | 运行时页、内核堆、全局分配器和统计 | `global_init()`、`allocate_pages(PageRequest)`、`OwnedPages` |
 | `memory/buddy-slab-allocator/` | `buddy-slab-allocator` | 多段 Buddy 与每 CPU Slab 算法 | `GlobalAllocator`，仅供 `ax-alloc` 集成 |
 | `memory/page-table-generic/` | `page-table-generic` | 无架构选择的递归页表遍历和页帧契约 | `FrameAllocator`、`TableMeta`、`PageTable` |
 | `components/axcpu/src/paging.rs`、`src/{aarch64,riscv,x86_64,loongarch64}/paging.rs` | `axcpu` | 主机页表项、几何常量和本 CPU 失效 | `MappingFlags`、`ArchPagingMeta`、`A64Pte`/`Rv64Pte`/`X64Pte`/`La64Pte` |
@@ -40,7 +40,7 @@ sidebar_label: "源码结构"
 | 源码目录 | 所属路径 | 主要职责 |
 | --- | --- | --- |
 | `platforms/someboot/src/fdt/memory.rs` | 动态设备树启动 | 收集全部 RAM bank、reservation block 和 `/reserved-memory` |
-| `platforms/someboot/src/efi_stub/memmap.rs` | UEFI 启动 | 把 UEFI memory type 归一为 `Free`、`Reserved` 或 `Mmio` |
+| `platforms/someboot/src/source/efi/memmap/mod.rs` | UEFI 启动 | 归一描述符的所有权与映射属性，保留 `FirmwareRuntime` 区间 |
 | `platforms/someboot/src/mem/` | 早期启动 | 选择线性分配区、分配启动对象、发布最终内存图 |
 | `platforms/axplat-dyn/src/mem.rs` | 动态平台 | 把启动描述符转换为固定容量平台内存区 |
 | `os/arceos/modules/axhal/src/mem.rs` | ArceOS 硬件抽象 | 扣除保留区并进行基础页对齐 |
@@ -90,20 +90,19 @@ StarryOS 的 Linux 语义留在 Starry kernel `mm/`、syscall 和 procfs 接线�
 
 ```text
 firmware entry
-  -> fdt::memory::init_memory_map() / efi_stub::memmap
-  -> ranges_ext::VecOp::merge_add()（kernutil 描述符）
-  -> mem::early_init()（排序 + 选第一个 > 8 MiB Free 段）
-  -> mem::ram::init()
-  -> boot page tables + saved DTB + per-CPU areas
-  -> mem::memory_map_setup()
-  -> axplat-dyn::mem
+  -> FDT RAM / source::efi / inherited memory
+  -> entry::plan_primary_memory()
+  -> entry::execute_primary()
+  -> BootAllocations::claim_data()
+  -> MappingPlan::build() / mem::finish_table_allocation()
+  -> MemIf::phys_memory_regions()
   -> axhal::mem::memory_regions()
   -> axruntime::init_allocator()
-  -> ax_alloc::global_init() + global_add_memory()
+  -> ax_alloc::global_init() + global_add_memory_compact()
   -> ax_alloc::init_percpu_slab(cpu_id)
 ```
 
-`memory_map_setup()` 是单向交接点。它把线性分配器尚未发布的已用前缀（和 memory-backed debug console 区间）加入保留区；此后 early bump 不再使用，剩余 `Free` 描述符进入 Buddy。当前代码没有强制冻结状态，“交接后不再调用 early allocator”由启动调用顺序约定保证。
+主核在复制 DTB 和初始化逐核区前登记两者，建表后登记已用页表页，再切换页表。后续分配由运行时 allocator 使用 `Free` 区间。
 
 ### 3.2 运行时请求
 
@@ -113,7 +112,7 @@ firmware entry
 | --- | --- | --- |
 | Rust 小对象 | `GlobalAlloc::alloc()` → `ax-alloc` → 当前 CPU Slab | 同一布局进入 Slab；跨 CPU 释放排入 owner 的 remote-free 链 |
 | Rust 大对象 | `GlobalAlloc::alloc()` → `ax-alloc` → Buddy | 根据原 `Layout` 归还 Buddy |
-| 显式页 | `global_allocator().alloc_pages(num, align, UsageKind)` → Buddy section | `GlobalPage::drop()` 固定归还 `UsageKind::Global`；其他 owner 调用对称 `dealloc_pages()` |
+| 显式页 | `global_allocator().allocate_pages(PageRequest)` → Buddy section | `OwnedPages` 以原用途及实际块归还；裸页由接收方显式释放 |
 | 页表页 | 策略层 provider → `ax-alloc` | 页表销毁时由同一 provider 释放 |
 | Starry 匿名页 | 缺页 backend → `ax-alloc` → 页表映射 → RSS 记账 | 解除页表映射、撤销记账、最后归还物理页 |
 | 客户机 RAM | `axaddrspace` backend → `ax-alloc` → 第二阶段页表 | 客户机解除映射或虚拟机销毁 |

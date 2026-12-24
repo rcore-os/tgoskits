@@ -1,3 +1,5 @@
+//! Early boot console and UART initialization.
+
 use core::{fmt, fmt::Write, ops::Range, ptr::NonNull};
 
 use byte_unit::{Byte, UnitType};
@@ -23,41 +25,42 @@ use error::{BootConsoleFailure, EarlyUartRebindError, UartMappingFailure};
 
 type ArchConsole = <crate::arch::Arch as crate::ArchTrait>::Console;
 
+/// Architecture-specific console backend used during early boot.
 pub trait ArchConsoleOps {
+    /// Initializes the architecture console and returns whether the backend
+    /// was configured.
     fn init() -> bool {
         false
     }
 
+    /// Writes a prefix of `bytes` and returns the number of bytes accepted.
     fn write_bytes(bytes: &[u8]) -> usize {
         bytes.len()
     }
 
+    /// Reads one input byte without blocking, or returns `None` if none is
+    /// available.
     fn read_byte() -> Option<u8> {
         None
     }
 
+    /// Enables or disables receive-interrupt delivery for the console.
     fn set_input_irq_enabled(_enabled: bool) {}
 
+    /// Services the console interrupt and returns a mask of
+    /// [`CONSOLE_IRQ_RX_READY`], [`CONSOLE_IRQ_RX_ERROR`], and
+    /// [`CONSOLE_IRQ_OVERRUN`] events.
     fn handle_irq() -> u32 {
         0
     }
 }
 
+/// Console interrupt event bit indicating that received data is available.
 pub const CONSOLE_IRQ_RX_READY: u32 = 1 << 0;
+/// Console interrupt event bit indicating a receive error.
 pub const CONSOLE_IRQ_RX_ERROR: u32 = 1 << 1;
+/// Console interrupt event bit indicating that the receive queue overflowed.
 pub const CONSOLE_IRQ_OVERRUN: u32 = 1 << 2;
-
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-pub(crate) fn early_mmio() -> Option<MemoryDescriptor> {
-    with_boot_console(|console| match console.output {
-        EarlyConsole::Serial {
-            resource: SerialResource::Mmio { paddr, len },
-            ..
-        } => early_mmio_region(paddr, len),
-        _ => None,
-    })
-    .flatten()
-}
 
 pub(crate) fn early_mmio_region(paddr: usize, len: usize) -> Option<MemoryDescriptor> {
     let align = page_size();
@@ -70,6 +73,7 @@ pub(crate) fn early_mmio_region(paddr: usize, len: usize) -> Option<MemoryDescri
 }
 
 #[cfg(not(test))]
+/// Formats and writes output to the runtime console hook or the boot console.
 pub fn _print(args: fmt::Arguments<'_>) {
     if let Some(print) = BOOT_CONSOLE.runtime_print() {
         print(args);
@@ -80,23 +84,30 @@ pub fn _print(args: fmt::Arguments<'_>) {
 
 // Host unit tests render to an unbound console without accessing the boot UART.
 #[cfg(test)]
+/// Formats and writes output to the test boot console.
 pub fn _print(args: fmt::Arguments<'_>) {
     let mut console = BootConsole::NONE;
     write_record(args, |text| console.write_str(text));
 }
 
 #[macro_export]
+/// Writes formatted text to the boot or runtime console without a trailing
+/// newline.
 macro_rules! print {
     ($($arg:tt)*) => ($crate::console::_print(core::format_args!($($arg)*)));
 }
 
 #[macro_export]
+/// Writes formatted text followed by a newline to the boot or runtime console.
 macro_rules! println {
     () => ($crate::print!("\n"));
     ($($arg:tt)*) => ($crate::console::_print(core::format_args!("{}{}", core::format_args!($($arg)*), "\n")));
 }
 
 #[macro_export]
+/// Prints a named half-open physical range and its size in mebibytes.
+///
+/// The optional trailing arguments are formatted after the size.
 macro_rules! pr_range {
     ($name:expr, $b:expr, $s:expr) => {
         $crate::println!(
@@ -119,6 +130,7 @@ macro_rules! pr_range {
     };
 }
 
+/// Prints a named virtual-to-physical mapping and its binary-formatted size.
 pub fn print_mapping(name: &str, virt: usize, phys: usize, size: usize) {
     let fmt = Byte::from(size).get_appropriate_unit(UnitType::Binary);
     println!(

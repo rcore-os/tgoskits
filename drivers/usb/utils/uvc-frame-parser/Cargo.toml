@@ -8,16 +8,16 @@ repository.workspace = true
 version = "0.1.1"
 
 [target.'cfg(not(target_os = "none"))'.dependencies]
-clap = {version = "4", features = ["derive"]}
+clap = { workspace = true, features = ["derive"] }
 crab-uvc = {path = "../../usb-device/uvc"}
 env_logger = "0.11"
 ffmpeg-next = "7.1.0"
 image = "0.24"
-log = "0.4"
-regex = "1.0"
-serde = {version = "1.0", features = ["derive"]}
-tokio = {version = "1", features = ["full"]}
+log.workspace = true
+regex.workspace = true
+serde = { workspace = true, features = ["derive"], default-features = true }
+tokio = { workspace = true, features = ["full"] }
 toml = { workspace = true, features = ["std", "serde", "parse", "display"] }
 
 [dev-dependencies]
-tempfile = "3.8"
+tempfile.workspace = true

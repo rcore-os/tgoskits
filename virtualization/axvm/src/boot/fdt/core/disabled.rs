@@ -15,14 +15,21 @@ pub(super) fn apply(tree: &mut FdtTree, config: &GuestConfig) -> AxVmResult {
     if config.devices.disabled.is_empty() {
         return Ok(());
     }
-    let fdt = tree.inner();
-    let excluded = |path: &str| {
+    remove_matching(tree, |path| {
         config
             .devices
             .disabled
             .iter()
             .any(|d| selector_includes_path(&d.path, path))
-    };
+    })
+}
+
+/// Remove a complete subtree only if no surviving device needs its provider.
+pub(super) fn remove_matching(
+    tree: &mut FdtTree,
+    excluded: impl Fn(&str) -> bool + Copy,
+) -> AxVmResult {
+    let fdt = tree.inner();
     let mut paths = Vec::new();
     let mut removed = BTreeSet::new();
     for id in fdt.iter_node_ids() {
@@ -34,7 +41,8 @@ pub(super) fn apply(tree: &mut FdtTree, config: &GuestConfig) -> AxVmResult {
         if path == "/"
             || path == "/cpus"
             || path.starts_with("/cpus/")
-            || super::interrupt::is_machine_interrupt_provider(node)
+            || (super::interrupt::is_machine_interrupt_provider(node)
+                && !node.compatibles().any(|name| name == "arm,gic-v3-its"))
             || super::timer::is_architectural_timer_node(node)
         {
             return Err(ax_err_type!(
@@ -60,7 +68,7 @@ pub(super) fn apply(tree: &mut FdtTree, config: &GuestConfig) -> AxVmResult {
                     return Err(ax_err_type!(
                         InvalidInput,
                         std::format!(
-                            "{}:{} references explicitly disabled provider {}",
+                            "{}:{} references unavailable provider {}",
                             fdt.path_of(id),
                             property.name(),
                             fdt.path_of(handles[&cells[offset]])

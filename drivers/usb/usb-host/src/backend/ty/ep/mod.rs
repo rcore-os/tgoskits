@@ -54,6 +54,10 @@ struct EndpointInner {
     lifecycle: EndpointLifecycle,
 }
 
+/// Cloneable capability for one USB endpoint in an active interface configuration.
+///
+/// Clones share the underlying endpoint state. Revoking the endpoint or
+/// disconnecting its device invalidates every clone for new submissions.
 #[derive(Clone)]
 pub struct EndpointHandle {
     info: EndpointInfo,
@@ -72,10 +76,16 @@ impl EndpointHandle {
         }
     }
 
+    /// Returns the endpoint's descriptor-derived transfer configuration.
     pub fn info(&self) -> EndpointInfo {
         self.info
     }
 
+    /// Submits a transfer request to the endpoint.
+    ///
+    /// Returns a [`RequestId`] for completion polling, or an error if the
+    /// request type does not match the endpoint, the endpoint was revoked, or
+    /// the device disconnected.
     pub fn submit(&self, request: TransferRequest) -> Result<RequestId, TransferError> {
         self.validate_request(&request)?;
         let mut inner = self.inner.lock();
@@ -86,6 +96,10 @@ impl EndpointHandle {
         }
     }
 
+    /// Claims a completed request without blocking.
+    ///
+    /// Returns `Ok(None)` while the request is still pending, `Ok(Some(_))` once
+    /// complete, or the transfer error reported by the backend.
     pub fn reclaim(&self, id: RequestId) -> Result<Option<TransferCompletion>, TransferError> {
         match self.inner.lock().raw.reclaim_request(id) {
             Some(result) => result.map(Some),
@@ -93,6 +107,10 @@ impl EndpointHandle {
         }
     }
 
+    /// Polls a request for completion and registers `cx`'s waker when it is pending.
+    ///
+    /// Returns `Poll::Ready` with the completion or error, or `Poll::Pending`
+    /// after rechecking the backend following waker registration.
     pub fn poll_request(
         &self,
         id: RequestId,
@@ -111,6 +129,10 @@ impl EndpointHandle {
         }
     }
 
+    /// Requests cancellation of a submitted transfer.
+    ///
+    /// Backends that do not implement cancellation return
+    /// [`TransferError::NotSupported`].
     pub fn cancel(&self, id: RequestId) -> Result<(), TransferError> {
         self.inner.lock().raw.cancel_request(id)
     }
@@ -121,6 +143,10 @@ impl EndpointHandle {
         self.inner.lock().raw.reset()
     }
 
+    /// Submits a transfer and awaits its completion.
+    ///
+    /// Returns the completion record or a submission, completion, or transfer
+    /// error. Dropping the future does not cancel an already submitted request.
     pub async fn wait(
         &self,
         request: TransferRequest,

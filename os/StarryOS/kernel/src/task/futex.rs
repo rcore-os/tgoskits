@@ -27,6 +27,10 @@ use crate::{
     time::{ClockDeadline, ClockSnapshot},
 };
 
+mod observer;
+
+use self::observer::{NoopObserver, WaitObserver};
+
 const NESTED_FUTEX_BUCKET_LOCK_SUBCLASS: u32 = 1;
 const FUTEX_BUCKET_COUNT: usize = 64;
 /// Counts selected wait generations independently of coalesced scheduler wakes.
@@ -154,48 +158,6 @@ fn reserve_waiter_slot<T>(queue: &mut VecDeque<T>, additional: usize) -> Result<
         .map_err(|_| FutexAccessError::Operation(crate::Errno::ENOMEM))
 }
 
-#[cfg(axtest)]
-const FUTEX_PUBLICATION_PROBE_ARMED: u8 = 1;
-#[cfg(axtest)]
-const FUTEX_PUBLICATION_PROBE_GUARDED: u8 = 2;
-#[cfg(axtest)]
-const FUTEX_PUBLICATION_PROBE_UNGUARDED: u8 = 3;
-#[cfg(axtest)]
-const FUTEX_PUBLICATION_PROBE_PASSED: u8 = 4;
-#[cfg(axtest)]
-const FUTEX_PUBLICATION_PROBE_FAILED: u8 = 5;
-
-#[cfg(axtest)]
-static FUTEX_PUBLICATION_PROBE: AtomicU8 = AtomicU8::new(0);
-
-#[cfg(axtest)]
-fn futex_publication_probe(wake: &scheduler::thread::ThreadWakeHandle) {
-    if FUTEX_PUBLICATION_PROBE
-        .compare_exchange(
-            FUTEX_PUBLICATION_PROBE_ARMED,
-            0,
-            AtomicOrdering::AcqRel,
-            AtomicOrdering::Relaxed,
-        )
-        .is_err()
-    {
-        return;
-    }
-    let guarded = scheduler::thread::current::validate_blocking_context().is_err();
-    FUTEX_PUBLICATION_PROBE.store(
-        if guarded {
-            FUTEX_PUBLICATION_PROBE_GUARDED
-        } else {
-            FUTEX_PUBLICATION_PROBE_UNGUARDED
-        },
-        AtomicOrdering::Release,
-    );
-    // Inject the wake before the domain waiter is linked. The scheduler must
-    // retain it as a sticky park notification so the test does not depend on
-    // a timing window or a second task.
-    let _ = wake.wake();
-}
-
 /// Wait queue used by futex.
 #[derive(Default)]
 pub struct WaitQueue {
@@ -292,15 +254,17 @@ impl ThreadWaitState {
                 .is_ok()
     }
 
-    fn mark_cancelled(&self, generation: u64) {
-        if self.is_generation(generation) {
-            let _ = self.phase.compare_exchange(
-                WAIT_QUEUED,
-                WAIT_CANCELLED,
-                AtomicOrdering::AcqRel,
-                AtomicOrdering::Acquire,
-            );
-        }
+    fn mark_cancelled(&self, generation: u64) -> bool {
+        self.is_generation(generation)
+            && self
+                .phase
+                .compare_exchange(
+                    WAIT_QUEUED,
+                    WAIT_CANCELLED,
+                    AtomicOrdering::AcqRel,
+                    AtomicOrdering::Acquire,
+                )
+                .is_ok()
     }
 
     fn finish(&self, generation: u64) {
@@ -469,6 +433,18 @@ impl WaitQueue {
         cleanup: Option<FutexWaitCleanup>,
         condition: impl FnOnce() -> Result<bool, FutexAccessError> + Unpin,
     ) -> Result<bool, FutexWaitError> {
+        self.wait_if_impl(task, bitset, timeout, cleanup, condition, &mut NoopObserver)
+    }
+
+    fn wait_if_impl(
+        &self,
+        task: impl FnOnce() -> UserTaskRef,
+        bitset: u32,
+        timeout: Option<Duration>,
+        cleanup: Option<FutexWaitCleanup>,
+        condition: impl FnOnce() -> Result<bool, FutexAccessError> + Unpin,
+        observer: &mut impl WaitObserver,
+    ) -> Result<bool, FutexWaitError> {
         let deadline = timeout.map(|timeout| scheduler_monotonic_now().deadline_after(timeout));
 
         let (task, generation, mut park) = {
@@ -500,6 +476,17 @@ impl WaitQueue {
                     }
                 };
             }
+            // Check pending task interruption after entering PARKING so a signal
+            // whose scheduler notification was coalesced with or consumed by an
+            // earlier wake cannot strand the thread in Blocked.
+            if task.take_interrupt() {
+                drop(inner);
+                let CurrentParkStart::Prepared(park) = publication.into_start() else {
+                    unreachable!("notified park was handled before waiter publication")
+                };
+                park.cancel().map_err(map_park_error)?;
+                return Err(FutexAccessError::Operation(crate::Errno::EINTR).into());
+            }
             let generation = match task.as_thread().wait_state().begin(cleanup) {
                 Ok(generation) => generation,
                 Err(error) => {
@@ -527,15 +514,16 @@ impl WaitQueue {
             if let Some(deadline) = deadline
                 && let Err(error) = park.arm_deadline(deadline)
             {
-                Self::cancel_waiter(self, &task, generation);
-                park.cancel().map_err(map_park_error)?;
+                let park_result = park.cancel().map_err(map_park_error);
+                let _ = Self::cancel_waiter(self, &task, generation);
+                park_result?;
                 return Err(map_park_error(error).into());
             }
 
             let resume = match park.commit() {
                 Ok(resume) => resume,
                 Err(error) => {
-                    Self::cancel_waiter(self, &task, generation);
+                    let _ = Self::cancel_waiter(self, &task, generation);
                     return Err(map_park_error(error).into());
                 }
             };
@@ -543,20 +531,29 @@ impl WaitQueue {
                 task.as_thread().wait_state().finish(generation);
                 return Ok(true);
             }
-            if task.take_interrupt() {
-                Self::cancel_waiter(self, &task, generation);
+            if task.interrupted() {
+                if !Self::cancel_waiter(self, &task, generation) {
+                    return Ok(true);
+                }
+                let _ = task.take_interrupt();
                 return Err(FutexAccessError::Operation(crate::Errno::EINTR).into());
             }
             if resume.deadline_expired()
                 || deadline.is_some_and(|deadline| scheduler_monotonic_now().reached(deadline))
             {
-                Self::cancel_waiter(self, &task, generation);
+                if !Self::cancel_waiter(self, &task, generation) {
+                    return Ok(true);
+                }
                 return Err(FutexAccessError::Operation(crate::Errno::ETIMEDOUT).into());
             }
             if park_disposition_requires_condition_recheck(resume.disposition()) {
-                Self::cancel_waiter(self, &task, generation);
+                if !Self::cancel_waiter(self, &task, generation) {
+                    return Ok(true);
+                }
                 return Err(FutexWaitError::SchedulerNotification);
             }
+
+            observer.before_repark(&task);
 
             park = match self.begin_repark(&task, generation)? {
                 CurrentParkStart::Notified
@@ -565,12 +562,17 @@ impl WaitQueue {
                     task.as_thread().wait_state().finish(generation);
                     return Ok(true);
                 }
-                CurrentParkStart::Notified if task.take_interrupt() => {
-                    Self::cancel_waiter(self, &task, generation);
+                CurrentParkStart::Notified if task.interrupted() => {
+                    if !Self::cancel_waiter(self, &task, generation) {
+                        return Ok(true);
+                    }
+                    let _ = task.take_interrupt();
                     return Err(FutexAccessError::Operation(crate::Errno::EINTR).into());
                 }
                 CurrentParkStart::Notified => {
-                    Self::cancel_waiter(self, &task, generation);
+                    if !Self::cancel_waiter(self, &task, generation) {
+                        return Ok(true);
+                    }
                     let deadline_expired = deadline
                         .is_some_and(|deadline| scheduler_monotonic_now().reached(deadline));
                     return match classify_park_notification(false, deadline_expired)? {
@@ -579,18 +581,46 @@ impl WaitQueue {
                         }
                     };
                 }
-                CurrentParkStart::Prepared(park) => park,
+                CurrentParkStart::Prepared(park) => {
+                    observer.repark_prepared(&task);
+                    if task.as_thread().wait_state().is_woken(generation) {
+                        let park_result = park.cancel().map_err(map_park_error);
+                        task.as_thread().wait_state().finish(generation);
+                        park_result?;
+                        return Ok(true);
+                    }
+                    if task.interrupted() {
+                        // Leave ThreadState::Parking before acquiring the sleeping
+                        // queue mutex in cancel_waiter, then arbitrate against a
+                        // concurrent wake via the single WAIT_QUEUED CAS.
+                        let park_result = park.cancel().map_err(map_park_error);
+                        if park_result.is_ok() {
+                            observer.before_interrupt_cancel(&task);
+                        }
+                        let cancelled = Self::cancel_waiter(self, &task, generation);
+                        park_result?;
+                        if !cancelled {
+                            return Ok(true);
+                        }
+                        let _ = task.take_interrupt();
+                        return Err(FutexAccessError::Operation(crate::Errno::EINTR).into());
+                    }
+                    park
+                }
             };
         }
     }
 
-    fn cancel_waiter(queue: &Self, task: &UserTaskRef, generation: u64) {
+    /// Cancels a queued waiter and returns `false` if a concurrent wake already
+    /// won the `WAIT_QUEUED -> WAIT_WOKEN` transition.
+    fn cancel_waiter(queue: &Self, task: &UserTaskRef, generation: u64) -> bool {
         let state = task.as_thread().wait_state();
-        state.mark_cancelled(generation);
-        if !state.remove_from_current_queue(task, generation) {
+        let cancelled = state.mark_cancelled(generation);
+        if cancelled && !state.remove_from_current_queue(task, generation) {
             queue.remove_waiter(task, generation);
         }
         state.finish(generation);
+        cancelled
     }
 
     fn begin_repark(
@@ -599,7 +629,7 @@ impl WaitQueue {
         generation: u64,
     ) -> Result<CurrentParkStart, FutexAccessError> {
         Self::begin_repark_with(scheduler::thread::current::begin_current_park, || {
-            Self::cancel_waiter(self, task, generation);
+            let _ = Self::cancel_waiter(self, task, generation);
         })
     }
 
@@ -1018,6 +1048,17 @@ impl ResolvedFutex<'_> {
         deadline: Option<ClockDeadline>,
         condition: impl FnOnce() -> Result<bool, FutexAccessError> + Unpin,
     ) -> Result<bool, FutexWaitError> {
+        self.wait_nofault_until_impl(task, bitset, deadline, condition, &mut NoopObserver)
+    }
+
+    fn wait_nofault_until_impl(
+        &self,
+        task: &UserTaskRef,
+        bitset: u32,
+        deadline: Option<ClockDeadline>,
+        condition: impl FnOnce() -> Result<bool, FutexAccessError> + Unpin,
+        observer: &mut impl WaitObserver,
+    ) -> Result<bool, FutexWaitError> {
         let task = task.clone();
         // Event/waker allocation is restricted to absolute realtime waits and
         // occurs before taking the futex bucket or preparing a scheduler park.
@@ -1053,13 +1094,17 @@ impl ResolvedFutex<'_> {
                     }
                 };
             }
-            #[cfg(axtest)]
-            let publication_wake = match publication.start() {
-                CurrentParkStart::Prepared(park) => park.wake_handle(),
-                CurrentParkStart::Notified => {
+            // Check pending task interruption after entering PARKING so a signal
+            // whose scheduler notification was coalesced with or consumed by an
+            // earlier wake cannot strand the thread in Blocked.
+            if task.take_interrupt() {
+                drop(waiters);
+                let CurrentParkStart::Prepared(park) = publication.into_start() else {
                     unreachable!("notified park was handled before waiter publication")
-                }
-            };
+                };
+                park.cancel().map_err(map_park_error)?;
+                return Err(FutexAccessError::Operation(crate::Errno::EINTR).into());
+            }
             let generation = match task.as_thread().wait_state().begin(Some(self.cleanup())) {
                 Ok(generation) => generation,
                 Err(error) => {
@@ -1071,11 +1116,10 @@ impl ResolvedFutex<'_> {
                     return Err(error.into());
                 }
             };
-            #[cfg(axtest)]
-            {
-                futex_publication_probe(&publication_wake);
-                drop(publication_wake);
-            }
+            let CurrentParkStart::Prepared(prepared_park) = publication.start() else {
+                unreachable!("notified park was handled before waiter publication")
+            };
+            observer.before_publish(prepared_park);
             waiters.push_back(FutexBucketWaiter {
                 key: self.key.clone(),
                 waiter: Waiter {
@@ -1106,15 +1150,16 @@ impl ResolvedFutex<'_> {
             if let Some(deadline) = scheduler_deadline
                 && let Err(error) = park.arm_deadline(deadline)
             {
-                cancel_futex_waiter(&task, generation);
-                park.cancel().map_err(map_park_error)?;
+                let park_result = park.cancel().map_err(map_park_error);
+                let _ = cancel_futex_waiter(&task, generation);
+                park_result?;
                 return Err(map_park_error(error).into());
             }
 
             let resume = match park.commit() {
                 Ok(resume) => resume,
                 Err(error) => {
-                    cancel_futex_waiter(&task, generation);
+                    let _ = cancel_futex_waiter(&task, generation);
                     return Err(map_park_error(error).into());
                 }
             };
@@ -1122,19 +1167,28 @@ impl ResolvedFutex<'_> {
                 task.as_thread().wait_state().finish(generation);
                 return Ok(true);
             }
-            if task.take_interrupt() {
-                cancel_futex_waiter(&task, generation);
+            if task.interrupted() {
+                if !cancel_futex_waiter(&task, generation) {
+                    return Ok(true);
+                }
+                let _ = task.take_interrupt();
                 return Err(FutexAccessError::Operation(crate::Errno::EINTR).into());
             }
             if deadline.is_some_and(|deadline| deadline.lag().is_some()) {
-                cancel_futex_waiter(&task, generation);
+                if !cancel_futex_waiter(&task, generation) {
+                    return Ok(true);
+                }
                 return Err(FutexAccessError::Operation(crate::Errno::ETIMEDOUT).into());
             }
             clock_changed |= clock_waiter.as_mut().is_some_and(WallClockWaiter::refresh);
             if !clock_changed && park_disposition_requires_condition_recheck(resume.disposition()) {
-                cancel_futex_waiter(&task, generation);
+                if !cancel_futex_waiter(&task, generation) {
+                    return Ok(true);
+                }
                 return Err(FutexWaitError::SchedulerNotification);
             }
+
+            observer.before_repark(&task);
 
             park = loop {
                 match scheduler::thread::current::begin_current_park() {
@@ -1144,8 +1198,11 @@ impl ResolvedFutex<'_> {
                         task.as_thread().wait_state().finish(generation);
                         return Ok(true);
                     }
-                    Ok(CurrentParkStart::Notified) if task.take_interrupt() => {
-                        cancel_futex_waiter(&task, generation);
+                    Ok(CurrentParkStart::Notified) if task.interrupted() => {
+                        if !cancel_futex_waiter(&task, generation) {
+                            return Ok(true);
+                        }
+                        let _ = task.take_interrupt();
                         return Err(FutexAccessError::Operation(crate::Errno::EINTR).into());
                     }
                     Ok(CurrentParkStart::Notified) => {
@@ -1159,7 +1216,9 @@ impl ResolvedFutex<'_> {
                             // already queued wait after userspace changed the word.
                             continue;
                         }
-                        cancel_futex_waiter(&task, generation);
+                        if !cancel_futex_waiter(&task, generation) {
+                            return Ok(true);
+                        }
                         let deadline_expired =
                             deadline.is_some_and(|deadline| deadline.lag().is_some());
                         return match classify_park_notification(false, deadline_expired)? {
@@ -1168,9 +1227,34 @@ impl ResolvedFutex<'_> {
                             }
                         };
                     }
-                    Ok(CurrentParkStart::Prepared(park)) => break park,
+                    Ok(CurrentParkStart::Prepared(park)) => {
+                        observer.repark_prepared(&task);
+                        if task.as_thread().wait_state().is_woken(generation) {
+                            let park_result = park.cancel().map_err(map_park_error);
+                            task.as_thread().wait_state().finish(generation);
+                            park_result?;
+                            return Ok(true);
+                        }
+                        if task.interrupted() {
+                            // Leave ThreadState::Parking before acquiring the sleeping
+                            // bucket mutex in cancel_futex_waiter, then arbitrate against
+                            // a concurrent wake via the single WAIT_QUEUED CAS.
+                            let park_result = park.cancel().map_err(map_park_error);
+                            if park_result.is_ok() {
+                                observer.before_interrupt_cancel(&task);
+                            }
+                            let cancelled = cancel_futex_waiter(&task, generation);
+                            park_result?;
+                            if !cancelled {
+                                return Ok(true);
+                            }
+                            let _ = task.take_interrupt();
+                            return Err(FutexAccessError::Operation(crate::Errno::EINTR).into());
+                        }
+                        break park;
+                    }
                     Err(error) => {
-                        cancel_futex_waiter(&task, generation);
+                        let _ = cancel_futex_waiter(&task, generation);
                         return Err(map_park_error(error).into());
                     }
                 }
@@ -1354,11 +1438,16 @@ impl ResolvedFutex<'_> {
     }
 }
 
-fn cancel_futex_waiter(task: &UserTaskRef, generation: u64) {
+/// Cancels a queued futex waiter and returns `false` if a concurrent wake
+/// already won the `WAIT_QUEUED -> WAIT_WOKEN` transition.
+fn cancel_futex_waiter(task: &UserTaskRef, generation: u64) -> bool {
     let state = task.as_thread().wait_state();
-    state.mark_cancelled(generation);
-    let _ = state.remove_from_current_queue(task, generation);
+    let cancelled = state.mark_cancelled(generation);
+    if cancelled {
+        let _ = state.remove_from_current_queue(task, generation);
+    }
     state.finish(generation);
+    cancelled
 }
 
 fn collect_futex_wakes(
@@ -1508,419 +1597,8 @@ pub(crate) fn resolve_futex_for_process_teardown(
     ResolvedFutex { key, domain }
 }
 
-#[cfg(axtest)]
-fn empty_wake_op_leaves_fixed_buckets_empty_for_test() -> bool {
-    let domain = Arc::new(FutexDomain::new_private());
-    let source = ResolvedFutex {
-        key: FutexKey::Private {
-            mm_generation: domain.generation(),
-            address: 0x1000,
-        },
-        domain: FutexDomainAccess::Private(Cow::Owned(domain.clone())),
-    };
-    let target = ResolvedFutex {
-        key: FutexKey::Private {
-            mm_generation: domain.generation(),
-            address: 0x2000,
-        },
-        domain: FutexDomainAccess::Private(Cow::Owned(domain.clone())),
-    };
-    assert_eq!(source.wake_op(0, &target, 0, || Ok(false)), Ok(0));
-    domain
-        .buckets
-        .iter()
-        .all(|bucket| bucket.waiters.lock().is_empty())
-}
-
-#[cfg(axtest)]
-fn futex_nofault_failure_is_transactional_for_test() -> bool {
-    let wait_queue = WaitQueue::new();
-    let wait_result = wait_queue.wait_if_with_cleanup_nofault_with_task(
-        || panic!("a failed nofault condition must not clone a user task"),
-        u32::MAX,
-        None,
-        None,
-        || Err(FutexAccessError::UserFault),
-    );
-    if wait_result != Err(FutexWaitError::Access(FutexAccessError::UserFault))
-        || !wait_queue.inner.lock().queue.is_empty()
-    {
-        return false;
-    }
-
-    let domain = Arc::new(FutexDomain::new_private());
-    let source = ResolvedFutex {
-        key: FutexKey::Private {
-            mm_generation: domain.generation(),
-            address: 0x1000,
-        },
-        domain: FutexDomainAccess::Private(Cow::Owned(domain.clone())),
-    };
-    let target = ResolvedFutex {
-        key: FutexKey::Private {
-            mm_generation: domain.generation(),
-            address: 0x2000,
-        },
-        domain: FutexDomainAccess::Private(Cow::Owned(domain.clone())),
-    };
-
-    if source.wake_op(1, &target, 1, || Err(FutexAccessError::UserFault))
-        != Err(FutexAccessError::UserFault)
-        || source.requeue_to(&target, 1, u32::MAX, 1, || Err(FutexAccessError::Retry))
-            != Err(FutexAccessError::Retry)
-    {
-        return false;
-    }
-
-    domain.buckets.iter().all(|bucket| {
-        bucket
-            .waiters
-            .try_lock()
-            .is_some_and(|waiters| waiters.is_empty())
-    })
-}
-
-#[cfg(axtest)]
-fn futex_keys_follow_mm_and_backing_identity_for_test() -> bool {
-    let first_mm = FutexDomain::new_private();
-    let second_mm = FutexDomain::new_private();
-    let first = FutexKey::Private {
-        mm_generation: first_mm.generation(),
-        address: 0x1000,
-    };
-    let same_mm = FutexKey::Private {
-        mm_generation: first_mm.generation(),
-        address: 0x1000,
-    };
-    let other_mm = FutexKey::Private {
-        mm_generation: second_mm.generation(),
-        address: 0x1000,
-    };
-    let make_shared = || {
-        let start = VirtAddr::from(0x1000);
-        let object = Arc::new(crate::mm::SharedMemoryObject::allocate(0x1000, 0x1000).unwrap());
-        let operation = crate::mm::MappingOperation::new_shared(start, object);
-        FutexKey::Shared {
-            identity: operation.shared_futex_identity(start + 0x20).unwrap(),
-        }
-    };
-    let same_file = make_shared();
-    let alias = same_file.clone();
-    let different_file = make_shared();
-
-    first.same(&same_mm)
-        && !first.same(&other_mm)
-        && same_file.same(&alias)
-        && !same_file.same(&different_file)
-}
-
-#[cfg(axtest)]
-fn false_wait_condition_short_circuits_for_test() -> bool {
-    let queue = WaitQueue::new();
-    queue.wait_if_with_cleanup_nofault_with_task(
-        || panic!("false futex condition attempted to clone a user task"),
-        u32::MAX,
-        None,
-        None,
-        || Ok(false),
-    ) == Ok(false)
-}
-
-#[cfg(axtest)]
-fn park_prepare_error_cleans_waiter_for_test() -> bool {
-    let linked = AtomicUsize::new(1);
-    let result = WaitQueue::begin_repark_with(
-        || Err(scheduler::thread::TaskError::RuntimeFailure(0x4655_5458)),
-        || {
-            linked.store(0, AtomicOrdering::Release);
-        },
-    );
-    result.is_err() && linked.load(AtomicOrdering::Acquire) == 0
-}
-
-#[cfg(axtest)]
-fn waiter_reservation_failure_is_transactional_for_test() -> bool {
-    let bucket = FutexBucket::new();
-    let reservation = bucket.reserve_waiter();
-    let mut waiters = bucket.waiters.lock();
-    let result = reserve_waiter_slot(&mut waiters, usize::MAX);
-    let queue_is_empty = waiters.is_empty();
-    drop(waiters);
-    drop(reservation);
-    result == Err(FutexAccessError::Operation(crate::Errno::ENOMEM))
-        && queue_is_empty
-        && !bucket.has_pending_waiters()
-}
-
-#[cfg(axtest)]
-fn futex_publication_guard_is_transactional_for_test() -> bool {
-    use alloc::{string::String, sync::Arc, vec::Vec};
-
-    use crate::{
-        namespace::NsProxy,
-        task::{
-            PidReservation, PidReservationKind, Process, ProcessData, ProcessDataInit,
-            ProcessImage, ROOT_PID_NS, Tgid, Tid, TidNumber, Thread, UserThreadOptions,
-            prepare_user_thread,
-        },
-    };
-
-    let reservation = PidReservation::reserve(&ROOT_PID_NS, PidReservationKind::ProcessLeader)
-        .expect("futex publication probe must reserve a test identity");
-    let identity = reservation.identity();
-    let tid = identity
-        .acquire_role::<Tid>()
-        .expect("futex publication probe must reserve a TID");
-    let tgid = identity
-        .acquire_role::<Tgid>()
-        .expect("futex publication probe must reserve a TGID");
-    let mut aspace = crate::mm::new_user_aspace_empty().expect("test MM must be allocated");
-    crate::mm::copy_from_kernel(&mut aspace).expect("test MM must retain kernel mappings");
-    let mm = crate::mm::MmHandle::from_arc(Arc::new(crate::sync::Mutex::new(aspace)))
-        .expect("test MM identity must be unique");
-    let parent = TidNumber::from(identity.root_number());
-    let process = ProcessData::new(
-        Process::new_for_axtest(identity.clone()),
-        identity.clone(),
-        tgid,
-        ProcessDataInit::new(
-            ProcessImage::new(
-                String::new(),
-                Arc::new(Vec::new()),
-                Arc::new(Vec::new()),
-                Vec::new(),
-                String::from("/"),
-                String::from("/"),
-            ),
-            mm,
-            Arc::default(),
-            NsProxy::new_root(),
-            None,
-            parent,
-        ),
-    );
-    let thread = Thread::new(
-        identity,
-        tid,
-        process,
-        None,
-        Default::default(),
-        scope_local::Scope::new(),
-    )
-    .expect("futex publication probe must create a test thread");
-
-    FUTEX_PUBLICATION_PROBE.store(FUTEX_PUBLICATION_PROBE_ARMED, AtomicOrdering::Release);
-    let task = prepare_user_thread(
-        || {
-            let task = crate::task::current_user_task();
-            let context = FutexContext::new(&task);
-            let resolved = context.resolve(0x1000, FutexKeyMode::Private);
-            let wait_result = resolved.wait_nofault_until(&task, u32::MAX, None, || Ok(true));
-            let (_, bucket) = resolved.domain.domain().bucket(&resolved.key);
-            let queue_empty = bucket.waiters.lock().is_empty();
-            let probe = FUTEX_PUBLICATION_PROBE.load(AtomicOrdering::Acquire);
-            let clean = !bucket.has_pending_waiters();
-            let passed = probe == FUTEX_PUBLICATION_PROBE_GUARDED
-                && matches!(wait_result, Err(FutexWaitError::SchedulerNotification))
-                && queue_empty
-                && clean;
-            FUTEX_PUBLICATION_PROBE.store(
-                if passed {
-                    FUTEX_PUBLICATION_PROBE_PASSED
-                } else {
-                    FUTEX_PUBLICATION_PROBE_FAILED
-                },
-                AtomicOrdering::Release,
-            );
-        },
-        thread,
-        UserThreadOptions::new("futex-publication-probe")
-            .expect("futex publication probe must create a task name"),
-    )
-    .expect("futex publication probe must prepare a task")
-    .stage()
-    .expect("futex publication probe must stage a task")
-    .activate();
-    let _exit_code = task.join();
-    drop(reservation);
-    FUTEX_PUBLICATION_PROBE.load(AtomicOrdering::Acquire) == FUTEX_PUBLICATION_PROBE_PASSED
-}
-
-#[cfg(axtest)]
-fn park_notification_rechecks_condition_for_test() -> bool {
-    matches!(
-        classify_park_notification(false, false),
-        Ok(ParkNotificationAction::RecheckCondition)
-    ) && classify_park_notification(true, false)
-        == Err(FutexAccessError::Operation(crate::Errno::EINTR))
-        && classify_park_notification(false, true)
-            == Err(FutexAccessError::Operation(crate::Errno::ETIMEDOUT))
-        && matches!(
-            finish_infallible_wait(Err(FutexWaitError::SchedulerNotification)),
-            Ok(false)
-        )
-        && park_disposition_requires_condition_recheck(CurrentParkDisposition::NotifiedBeforeBlock)
-        && !park_disposition_requires_condition_recheck(CurrentParkDisposition::BlockedAndResumed)
-}
-
 #[cfg(all(test, axtest))]
-mod axtests {
-    use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr};
-    use ax_runtime::hal::paging::MappingFlags;
-
-    use super::*;
-    use crate::mm::{MappingOperation, SharedMemoryObject};
-
-    #[axtest::axtest]
-    fn coalesced_scheduler_wake_still_counts_each_selected_wait() {
-        let prepared = ax_runtime::thread::builder("futex-wake-coalescing".into())
-            .prepare(|| panic!("a wake batch must not activate a new thread"))
-            .unwrap();
-        let handle = prepared.thread_handle();
-        let mut first = WakeBatch::new();
-        let mut second = WakeBatch::new();
-        // A task may observe WAIT_WOKEN and begin another generation before
-        // the first selector drains its task-level wake_q node.
-        first.push(handle.wake_handle());
-        second.push(handle.wake_handle());
-        let second_count = wake_batch(second);
-        let first_count = wake_batch(first);
-        drop(prepared);
-        handle.join().unwrap();
-        assert_eq!(first_count, 1);
-        assert_eq!(
-            second_count, 1,
-            "coalescing scheduler delivery must not erase a selected futex wait"
-        );
-    }
-
-    #[axtest::axtest]
-    fn empty_wake_op_leaves_fixed_buckets_empty() {
-        assert!(super::empty_wake_op_leaves_fixed_buckets_empty_for_test());
-    }
-
-    #[axtest::axtest]
-    fn nofault_failure_is_transactional() {
-        assert!(super::futex_nofault_failure_is_transactional_for_test());
-    }
-
-    #[axtest::axtest]
-    fn keys_follow_mm_and_backing_identity() {
-        assert!(super::futex_keys_follow_mm_and_backing_identity_for_test());
-    }
-
-    #[axtest::axtest]
-    fn false_wait_condition_short_circuits() {
-        assert!(super::false_wait_condition_short_circuits_for_test());
-    }
-
-    #[axtest::axtest]
-    fn park_prepare_error_cleans_waiter() {
-        assert!(super::park_prepare_error_cleans_waiter_for_test());
-    }
-
-    #[axtest::axtest]
-    fn waiter_reservation_failure_is_transactional() {
-        assert!(super::waiter_reservation_failure_is_transactional_for_test());
-    }
-
-    #[axtest::axtest]
-    fn futex_publication_guard_is_transactional() {
-        assert!(super::futex_publication_guard_is_transactional_for_test());
-    }
-
-    #[axtest::axtest]
-    fn park_notification_rechecks_condition() {
-        assert!(super::park_notification_rechecks_condition_for_test());
-    }
-    fn shared_offset(key: FutexKey) -> usize {
-        match key {
-            FutexKey::Shared { identity } => identity.offset(),
-            FutexKey::Private { .. } => panic!("shared mapping produced a private futex key"),
-        }
-    }
-
-    #[axtest::axtest]
-    fn shared_futex_key_survives_vma_split() {
-        let start = VirtAddr::from_usize(0x7100_0000);
-        let second_page = start.checked_add(PAGE_SIZE_4K).unwrap();
-        let flags = MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER;
-        let pages = Arc::new(SharedMemoryObject::allocate(PAGE_SIZE_4K * 2, PAGE_SIZE_4K).unwrap());
-        let mut aspace = AddrSpace::new_empty(start, PAGE_SIZE_4K * 2).unwrap();
-        aspace
-            .map(
-                start,
-                PAGE_SIZE_4K * 2,
-                flags,
-                false,
-                MappingOperation::new_shared(start, pages),
-            )
-            .unwrap();
-
-        let before = shared_offset(FutexKey::new(
-            &aspace,
-            0,
-            second_page.as_usize(),
-            FutexKeyMode::Auto,
-        ));
-        aspace
-            .protect(
-                second_page,
-                PAGE_SIZE_4K,
-                MappingFlags::READ | MappingFlags::USER,
-            )
-            .unwrap();
-        let after = shared_offset(FutexKey::new(
-            &aspace,
-            0,
-            second_page.as_usize(),
-            FutexKeyMode::Auto,
-        ));
-
-        aspace.reset_uninstalled_for_loader().unwrap();
-        assert_eq!(before, after, "VMA split changed shared futex identity");
-    }
-}
+mod axtests;
 
 #[cfg(all(test, not(axtest)))]
-mod wake_ordering_tests {
-    use loom::{
-        sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering, fence},
-        },
-        thread,
-    };
-
-    // The wake_q store/load litmus: a coalesced selector must not be paired
-    // with a drainer that misses the state published before that selection.
-    #[test]
-    fn coalesced_wake_observes_published_state() {
-        loom::model(|| {
-            let linked = Arc::new(AtomicBool::new(true));
-            let wakeable = Arc::new(AtomicBool::new(false));
-            let selector = {
-                let linked = linked.clone();
-                let wakeable = wakeable.clone();
-                thread::spawn(move || {
-                    wakeable.store(true, Ordering::Release);
-                    fence(Ordering::SeqCst);
-                    linked
-                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                        .is_err()
-                })
-            };
-            let drainer = thread::spawn(move || {
-                linked.store(false, Ordering::Release);
-                fence(Ordering::SeqCst);
-                wakeable.load(Ordering::Acquire)
-            });
-            let coalesced = selector.join().unwrap();
-            let observed = drainer.join().unwrap();
-            assert!(
-                !coalesced || observed,
-                "coalesced wake missed the published wait state"
-            );
-        });
-    }
-}
+mod tests;

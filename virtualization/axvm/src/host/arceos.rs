@@ -1,17 +1,18 @@
 //! Default private ArceOS host adapter for AxVM.
 
+use core::num::NonZeroUsize;
 use std::{
-    sync::{
-        OnceLock,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, OnceLock},
     thread,
     time::Duration,
+    vec::Vec,
 };
 
 use ax_memory_addr::PAGE_SIZE_4K;
+#[cfg(all(feature = "host-test", not(target_os = "none")))]
+use ax_memory_addr::PhysAddrRange;
 use ax_std::os::arceos::{api, modules, task as runtime_task};
-use axvm_types::{HostPhysAddr, HostVirtAddr};
+use axvm_types::{GuestRamAccess, HostPhysAddr, HostVirtAddr};
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 use crate::host::HostHardTimerAction;
@@ -21,7 +22,10 @@ use crate::{
     AxVmError, AxVmResult,
     arch::current::CurrentArch,
     architecture::ArchOps,
-    host::{HostCpu, HostMemory, HostPlatform, HostTime, HostTimer},
+    host::{
+        HostCpu, HostMemory, HostPlatform, HostTime, HostTimer,
+        traits::{HostRam, HostRamRequest, RamOwner},
+    },
 };
 
 /// Private default host adapter used by [`crate::AxvmRuntime`].
@@ -36,20 +40,74 @@ pub(crate) fn arceos_host() -> &'static ArceOsHost {
     &ARCEOS_HOST
 }
 
+/// Direct device and firmware mappings must never claim pages that can
+/// enter the allocator, including the boot archive after reclamation.
+pub(crate) fn exclude_allocator_ram(base: usize, size: usize) -> AxVmResult<()> {
+    #[cfg(all(feature = "host-test", not(target_os = "none")))]
+    let mut ranges = core::iter::empty::<(usize, usize)>();
+    #[cfg(not(all(feature = "host-test", not(target_os = "none"))))]
+    let mut ranges = modules::ax_hal::mem::phys_ram_ranges();
+    let end = base
+        .checked_add(size)
+        .ok_or_else(|| AxVmError::invalid_config("host range wraps"))?;
+    if ranges.any(|(start, length)| start < end && base < start.saturating_add(length)) {
+        return Err(AxVmError::resource_conflict(
+            "host RAM",
+            "device or reserved mapping intersects allocator memory",
+        ));
+    }
+    Ok(())
+}
+
 impl HostMemory for ArceOsHost {
+    fn allocate_ram(&self, request: HostRamRequest, access: GuestRamAccess) -> Option<HostRam> {
+        // Desktop component tests own real std allocations in an identity
+        // address domain; every other build serves guest RAM from the kernel
+        // page allocator. There is no production fallback.
+        #[cfg(all(feature = "host-test", not(target_os = "none")))]
+        {
+            let _ = access;
+            allocate_host_test_ram(request)
+        }
+        #[cfg(not(all(feature = "host-test", not(target_os = "none"))))]
+        {
+            allocate_arceos_ram(request, access)
+        }
+    }
+
     fn alloc_frame(&self) -> Option<HostPhysAddr> {
-        modules::ax_alloc::global_allocator()
-            .alloc_pages(1, PAGE_SIZE_4K, modules::ax_alloc::UsageKind::PageTable)
-            .map(|vaddr| self.virt_to_phys(vaddr.into()))
-            .ok()
+        let request = modules::ax_alloc::PageRequest::contiguous(
+            NonZeroUsize::MIN,
+            modules::ax_alloc::UsageKind::PageTable,
+        );
+        let pages = modules::ax_alloc::global_allocator()
+            .allocate_pages(request)
+            .ok()?;
+        // One page is one real block, and the host interface can only carry
+        // its address, so the block moves into the segment it was served from.
+        let Ok(segment) = pages.into_raw_contiguous() else {
+            return None;
+        };
+        Some(segment.physical_start)
     }
 
     fn dealloc_frame(&self, paddr: HostPhysAddr) {
-        modules::ax_alloc::global_allocator().dealloc_pages(
-            self.phys_to_virt(paddr).as_usize(),
-            1,
-            modules::ax_alloc::UsageKind::PageTable,
-        );
+        let segment = modules::ax_alloc::PageSegment {
+            physical_start: paddr,
+            virtual_start: self.phys_to_virt(paddr),
+            page_count: NonZeroUsize::MIN,
+        };
+        // SAFETY: `paddr` is the physical start of the one-page segment that
+        // `alloc_frame` transferred, and `phys_to_virt` restores that
+        // segment's permanent host virtual start. Host and nested page-table
+        // callers reach this only through `Frame::deallocate_recursive` or
+        // detached-frame reclaim, whose callers must already have cleared the
+        // parent entry and completed invalidation, so no translation can still
+        // reference the frame. The requested page count stays one.
+        unsafe {
+            modules::ax_alloc::global_allocator()
+                .release_raw_contiguous(segment, modules::ax_alloc::UsageKind::PageTable);
+        }
     }
 
     fn alloc_contiguous_frames(
@@ -57,22 +115,46 @@ impl HostMemory for ArceOsHost {
         num_frames: usize,
         frame_align: usize,
     ) -> Option<HostPhysAddr> {
-        modules::ax_alloc::global_allocator()
-            .alloc_pages(
-                num_frames,
-                frame_align.max(PAGE_SIZE_4K),
-                modules::ax_alloc::UsageKind::Dma,
-            )
-            .map(|vaddr| self.virt_to_phys(vaddr.into()))
-            .ok()
+        let count = NonZeroUsize::new(num_frames)?;
+        // Guest memory and host page-table ranges must stay physically
+        // aligned to the requested size, and the direct map is page-aligned,
+        // so the same byte alignment keeps the virtual view faithful.
+        let alignment = frame_align.max(PAGE_SIZE_4K);
+        let mut request =
+            modules::ax_alloc::PageRequest::contiguous(count, modules::ax_alloc::UsageKind::Dma);
+        request.physical_alignment = alignment;
+        request.virtual_alignment = alignment;
+        let pages = modules::ax_alloc::global_allocator()
+            .allocate_pages(request)
+            .ok()?;
+        // A contiguous request is one real block; the host interface carries
+        // its address only, so the block moves into its segment.
+        let Ok(segment) = pages.into_raw_contiguous() else {
+            return None;
+        };
+        Some(segment.physical_start)
     }
 
     fn dealloc_contiguous_frames(&self, paddr: HostPhysAddr, num_frames: usize) {
-        modules::ax_alloc::global_allocator().dealloc_pages(
-            self.phys_to_virt(paddr).as_usize(),
-            num_frames,
-            modules::ax_alloc::UsageKind::Dma,
-        );
+        let Some(page_count) = NonZeroUsize::new(num_frames) else {
+            return;
+        };
+        let segment = modules::ax_alloc::PageSegment {
+            physical_start: paddr,
+            virtual_start: self.phys_to_virt(paddr),
+            page_count,
+        };
+        // SAFETY: `paddr` and `num_frames` describe exactly the contiguous
+        // block that `alloc_contiguous_frames` transferred: guest control
+        // pages, shared link backing and host page-table frame ranges are
+        // released as one range by their sole owner, and that owner reaches
+        // this point only after the CPU and device accesses it granted have
+        // ceased. The requested page count is the one recorded by the owner,
+        // so the original block and its accounting are restored.
+        unsafe {
+            modules::ax_alloc::global_allocator()
+                .release_raw_contiguous(segment, modules::ax_alloc::UsageKind::Dma);
+        }
     }
 
     fn phys_to_virt(&self, paddr: HostPhysAddr) -> HostVirtAddr {
@@ -86,6 +168,11 @@ impl HostMemory for ArceOsHost {
         modules::ax_hal::mem::phys_to_virt(paddr)
     }
 
+    #[cfg(any(
+        target_arch = "x86_64",
+        target_arch = "loongarch64",
+        target_arch = "riscv64"
+    ))]
     fn virt_to_phys(&self, vaddr: HostVirtAddr) -> HostPhysAddr {
         #[cfg(all(feature = "host-test", not(target_os = "none")))]
         {
@@ -93,6 +180,156 @@ impl HostMemory for ArceOsHost {
         }
         #[cfg(not(all(feature = "host-test", not(target_os = "none"))))]
         modules::ax_hal::mem::virt_to_phys(vaddr)
+    }
+}
+
+impl RamOwner for modules::ax_alloc::OwnedPages {}
+
+#[cfg(all(feature = "host-test", not(target_os = "none")))]
+impl RamOwner for StdRamOwner {}
+
+#[cfg(target_arch = "aarch64")]
+impl RamOwner for std::sync::Mutex<modules::ax_mm::LoanablePages> {
+    fn host_accessible(&self) -> bool {
+        use crate::sync::MutexExt;
+        self.lock_unpoisoned().host_accessible()
+    }
+
+    unsafe fn withdraw(&self) -> AxVmResult {
+        use crate::sync::MutexExt;
+        // SAFETY: the lifecycle owner has closed every host access path.
+        unsafe { self.lock_unpoisoned().withdraw() }
+            .map_err(|error| AxVmError::unsupported("withdraw guest RAM", error))
+    }
+
+    unsafe fn restore(&self) -> AxVmResult {
+        use crate::sync::MutexExt;
+        // SAFETY: the caller has retired all external translations and users.
+        unsafe { self.lock_unpoisoned().restore() }
+            .map_err(|error| AxVmError::unsupported("restore guest RAM", error))
+    }
+}
+
+/// Serves ordinary guest RAM from the kernel page allocator.
+///
+/// A window exactly as large as the request fixes every physical page.
+/// Buddy orders are relative to the section's metadata-adjusted start, so
+/// even an aligned window can span several blocks. Keep them under one
+/// owner and verify both address sequences before publishing one extent.
+#[cfg(not(all(feature = "host-test", not(target_os = "none"))))]
+fn allocate_arceos_ram(request: HostRamRequest, access: GuestRamAccess) -> Option<HostRam> {
+    let mut page_request = modules::ax_alloc::PageRequest::contiguous(
+        request.pages(),
+        // Guest RAM is ordinary memory owned by a guest, not a DMA buffer.
+        modules::ax_alloc::UsageKind::VirtMem,
+    );
+    page_request.physical_alignment = request.physical_alignment();
+    page_request.virtual_alignment = request.virtual_alignment();
+    let length = request.pages().get().checked_mul(PAGE_SIZE_4K)?;
+    if let Some(range) = request.physical_range() {
+        page_request.placement = modules::ax_alloc::Placement::Within(range);
+        if range.size() == length {
+            page_request.layout = modules::ax_alloc::PageLayout::Scatter;
+            // Alignment constrains the start of the extent, not each block.
+            page_request.physical_alignment = PAGE_SIZE_4K;
+            page_request.virtual_alignment = PAGE_SIZE_4K;
+        }
+    }
+    let mut pages = modules::ax_alloc::global_allocator()
+        .allocate_pages(page_request)
+        .ok()?;
+    let segment = pages.linear_extent()?;
+    if !segment
+        .physical_start
+        .as_usize()
+        .is_multiple_of(request.physical_alignment())
+        || !segment
+            .virtual_start
+            .as_usize()
+            .is_multiple_of(request.virtual_alignment())
+        || segment.page_count != request.pages()
+    {
+        return None;
+    }
+    pages.zero();
+    let owner: Box<dyn RamOwner> = match access {
+        GuestRamAccess::HostShared => Box::new(pages),
+        #[cfg(target_arch = "aarch64")]
+        GuestRamAccess::GuestExclusive => Box::new(std::sync::Mutex::new(
+            modules::ax_mm::LoanablePages::new(pages).ok()?,
+        )),
+        #[cfg(not(target_arch = "aarch64"))]
+        GuestRamAccess::GuestExclusive => return None,
+    };
+    // SAFETY: the owned segments cover exactly the checked linear physical
+    // and virtual extents. Zeroing precedes publication and the owner keeps
+    // all blocks, including any unpublished rounding, until retirement.
+    Some(unsafe { HostRam::new(segment.physical_start, segment.virtual_start, length, owner) })
+}
+
+/// Serves guest RAM from a real desktop allocation for host component tests.
+///
+/// This exists only for the `host-test` desktop boundary, where no kernel page
+/// allocator is present and `phys_to_virt` is the identity used by the tests. A
+/// bare-metal build never reaches it.
+#[cfg(all(feature = "host-test", not(target_os = "none")))]
+fn allocate_host_test_ram(request: HostRamRequest) -> Option<HostRam> {
+    use std::alloc::{Layout, alloc_zeroed};
+
+    let length = request.pages().get().checked_mul(PAGE_SIZE_4K)?;
+    let alignment = request
+        .physical_alignment()
+        .max(request.virtual_alignment());
+    let layout = Layout::from_size_align(length, alignment).ok()?;
+    // SAFETY: the layout is non-zero and valid; the returned pointer is the only
+    // owner of this allocation and is either handed to `StdRamOwner` below or
+    // released immediately, never published.
+    let address = unsafe { alloc_zeroed(layout) };
+    if address.is_null() {
+        return None;
+    }
+    let start = HostPhysAddr::from_usize(address as usize);
+    if request.physical_range().is_some_and(|range| {
+        // A desktop allocation cannot move to a requested physical window; the
+        // test domain publishes the address it really owns.
+        !range.contains_range(PhysAddrRange::from_start_size(start, length))
+    }) {
+        // SAFETY: this allocation was never published and is released with the
+        // layout that served it.
+        unsafe { std::alloc::dealloc(address, layout) };
+        return None;
+    }
+    // SAFETY: `start` is the address of the allocation `alloc_zeroed` just
+    // served, and the test domain maps virtual to physical identically, so both
+    // starts cover the same `length` bytes that allocation really holds.
+    // `length` is the requested pages only, and `StdRamOwner` is the sole owner
+    // of the allocation and releases nothing else.
+    Some(unsafe {
+        HostRam::new(
+            start,
+            HostVirtAddr::from_usize(address as usize),
+            length,
+            Box::new(StdRamOwner {
+                address: address as usize,
+                layout,
+            }),
+        )
+    })
+}
+
+/// Releases one desktop test allocation with the layout that served it.
+#[cfg(all(feature = "host-test", not(target_os = "none")))]
+struct StdRamOwner {
+    address: usize,
+    layout: std::alloc::Layout,
+}
+
+#[cfg(all(feature = "host-test", not(target_os = "none")))]
+impl Drop for StdRamOwner {
+    fn drop(&mut self) {
+        // SAFETY: this owner is the only owner of the allocation
+        // `allocate_host_test_ram` made with exactly this address and layout.
+        unsafe { std::alloc::dealloc(self.address as *mut u8, self.layout) };
     }
 }
 
@@ -477,6 +714,31 @@ pub(crate) fn intx_forwarding_trigger(
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+fn enable_exclusive_cpu_virtualization(cpu_id: usize) -> AxVmResult {
+    unsafe fn enable(argument: *mut ()) {
+        // SAFETY: the caller owns this result storage until the synchronous
+        // rendezvous ends. The IPI handler is its only writer.
+        let result = unsafe { &mut *argument.cast::<Option<AxVmResult>>() };
+        let enabled =
+            crate::percpu::init_current_cpu().and_then(|()| crate::percpu::enable_current_cpu());
+        if enabled.is_ok() {
+            crate::percpu::mark_cpu_enabled(arceos_host().this_cpu_id());
+        }
+        *result = Some(enabled);
+    }
+    let mut result = None;
+    run_on_cpu_sync(
+        cpu_id,
+        enable,
+        (&mut result as *mut Option<AxVmResult>).cast(),
+    )
+    .map_err(|error| AxVmError::host("initialize exclusive CPU virtualization", error))?;
+    result.ok_or_else(|| {
+        AxVmError::resource_unavailable("virtualization CPU", "rendezvous returned no result")
+    })?
+}
+
 impl HostPlatform for ArceOsHost {
     fn has_hardware_support(&self) -> bool {
         CurrentArch::has_hardware_support()
@@ -491,11 +753,8 @@ impl HostPlatform for ArceOsHost {
     }
 
     fn enable_virtualization_on_all_cpus(&self) -> AxVmResult {
-        static CORES: AtomicUsize = AtomicUsize::new(0);
-
         crate::arch::current::prepare_host_virtualization()?;
         info!("Enabling hardware virtualization support on all cores...");
-        CORES.store(0, Ordering::Release);
         crate::percpu::reset_enabled_cpu_mask();
 
         let cpu_count = self.cpu_count();
@@ -503,40 +762,60 @@ impl HostPlatform for ArceOsHost {
         info!("Core {current_cpu} is initializing hardware virtualization support...");
         self.enable_virtualization_on_current_cpu()?;
         info!("Hardware virtualization support enabled on core {current_cpu}");
-        CORES.store(1, Ordering::Release);
+        // Each secondary owns a single publication slot. A timed-out task
+        // still retains its Arc until it returns.
+        let results: Arc<[OnceLock<AxVmResult>]> = (0..cpu_count)
+            .map(|_| OnceLock::new())
+            .collect::<Vec<_>>()
+            .into();
+        let _ = results[current_cpu].set(Ok(()));
 
-        for cpu_id in 0..cpu_count {
+        let exclusive_pool = runtime_task::sched::exclusive_cpu_pool()
+            .map_err(|error| AxVmError::host("read virtualization CPU resources", error))?;
+        for (cpu_id, result) in results.iter().enumerate() {
             if cpu_id == current_cpu {
                 continue;
             }
+            #[cfg(target_arch = "aarch64")]
+            if 1u128
+                .checked_shl(cpu_id as u32)
+                .is_some_and(|bit| bit & exclusive_pool != 0)
+            {
+                info!("Core {cpu_id} is initializing hardware virtualization support...");
+                let _ = result.set(enable_exclusive_cpu_virtualization(cpu_id));
+                continue;
+            }
+            let _ = exclusive_pool;
             let affinity = cpu_set_one(cpu_id);
+            let task_results = Arc::clone(&results);
             // SAFETY: no OS extension is transferred and the affinity is
             // validated against the current runtime topology above.
-            let _task = {
-                ax_std::os::arceos::thread::builder(std::format!("axvm-hv-init-{cpu_id}"))
-                    .stack_size(AXVM_KERNEL_STACK_SIZE)
-                    .affinity(affinity)
-                    .spawn(move || {
-                        let host = arceos_host();
-                        info!("Core {cpu_id} is initializing hardware virtualization support...");
-                        host.enable_virtualization_on_current_cpu()
-                            .expect("failed to enable hardware virtualization");
-                        info!("Hardware virtualization support enabled on core {cpu_id}");
-                        let _ = CORES.fetch_add(1, Ordering::Release);
-                    })
-            }
-            .unwrap_or_else(|error| {
-                panic!("failed to spawn AxVM CPU {cpu_id} initialization task: {error}")
-            });
-            if cpu_id != self.this_cpu_id() {
-                send_ipi(cpu_id);
+            match ax_std::os::arceos::thread::builder(std::format!("axvm-hv-init-{cpu_id}"))
+                .stack_size(AXVM_KERNEL_STACK_SIZE)
+                .affinity(affinity)
+                .spawn(move || {
+                    info!("Core {cpu_id} is initializing hardware virtualization support...");
+                    let _ = task_results[cpu_id]
+                        .set(arceos_host().enable_virtualization_on_current_cpu());
+                }) {
+                Ok(_task) => {
+                    if cpu_id != self.this_cpu_id() {
+                        send_ipi(cpu_id);
+                    }
+                }
+                Err(error) => {
+                    let _ = result.set(Err(AxVmError::host(
+                        "spawn virtualization CPU initialization task",
+                        error,
+                    )));
+                }
             }
         }
 
-        info!("Waiting for all cores to enable hardware virtualization...");
+        info!("Waiting for all cores to complete virtualization discovery...");
         let start = self.monotonic_time();
         let mut wait_rounds = 0usize;
-        while CORES.load(Ordering::Acquire) != cpu_count {
+        while results.iter().any(|result| result.get().is_none()) {
             thread::yield_now();
             wait_rounds = wait_rounds.wrapping_add(1);
             if wait_rounds.is_multiple_of(256) {
@@ -546,15 +825,41 @@ impl HostPlatform for ArceOsHost {
                 break;
             }
         }
+        for (cpu_id, result) in results.iter().enumerate() {
+            if cpu_id == current_cpu {
+                continue;
+            }
+            let result = result.get().ok_or_else(|| {
+                AxVmError::resource_unavailable(
+                    "virtualization CPU",
+                    std::format!("core {cpu_id} did not complete virtualization discovery"),
+                )
+            })?;
+            match result {
+                Ok(()) => info!("Hardware virtualization support enabled on core {cpu_id}"),
+                Err(
+                    error @ AxVmError::Backend {
+                        source: axvm_types::VmBackendError::Unsupported,
+                        ..
+                    },
+                ) => warn!("Hardware virtualization unavailable on core {cpu_id}: {error}"),
+                Err(error) => {
+                    warn!(
+                        "Hardware virtualization initialization failed on core {cpu_id}: {error}"
+                    );
+                    return Err(error.clone());
+                }
+            }
+        }
         crate::arch::current::register_platform_irq_injector();
-        let enabled_count = CORES.load(Ordering::Acquire);
+        let enabled_mask = crate::percpu::enabled_cpu_mask();
+        let enabled_count = enabled_mask.count_ones() as usize;
         if enabled_count == cpu_count {
             info!("All cores have enabled hardware virtualization support.");
         } else {
             warn!(
-                "Only {enabled_count}/{cpu_count} cores enabled hardware virtualization before \
-                 timeout; continuing with host CPU mask {:#x}",
-                crate::percpu::enabled_cpu_mask()
+                "Hardware virtualization enabled on {enabled_count}/{cpu_count} cores; available \
+                 host CPU mask {enabled_mask:#x}"
             );
         }
         Ok(())

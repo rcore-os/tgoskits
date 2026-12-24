@@ -21,8 +21,8 @@ Environment (set by the generic runner):
     AXVISOR_HTTP_REQUEST_TIMEOUT seconds per HTTP request
 
 The case boots with no builtin guest selected and a pool directory holding three complete
-guest configs plus one unusable file, all injected into the guest filesystem by
-the `sh/` asset pipeline. The probe drives the whole browser control plane in one
+guest configs plus one unusable file, copied from the `sh/` assets by the
+prepare check. The probe drives the whole browser control plane in one
 boot:
 
     GET    /api/manifest           -> 200 vms + files + host + console + shell panels
@@ -73,7 +73,9 @@ serve, and the event frames must follow the create/remove cycle.
 import base64
 import json
 import os
+import re
 import select
+import signal
 import socket
 import struct
 import sys
@@ -95,6 +97,8 @@ POLL_INTERVAL = 1.0
 # The event watcher samples the registry every 250ms, so a frame can take a
 # moment to arrive; this is far above that and only bounds a broken channel.
 EVENT_TIMEOUT = 60.0
+# One wall-clock budget for all teardown I/O, not a timeout per guest.
+CLEANUP_BUDGET = 8.0
 
 # The prepared pool entries, keyed by profile VM id. The default profile
 # remains standalone-compatible; general supplies its directory, disjoint IDs
@@ -129,7 +133,7 @@ entry_point = 0x8020_0000
 kernel_path = "/guest/arceos/arceos-qemu"
 kernel_load_addr = 0x8020_0000
 dtb_load_addr = 0x8000_0000
-memory_regions = [[0x8000_0000, 0x1000000, 0x7, 0]]
+memory_regions = [{{ gpa = 0x8000_0000, size = 0x1000000 }}]
 """
 
 
@@ -528,6 +532,14 @@ class WebSocket:
             payload = self.recv_exact(length, deadline)
         return opcode, payload
 
+    def send_binary(self, payload):
+        # The cleanup command fits in a short WebSocket frame.
+        if len(payload) >= 126:
+            raise ValueError("cleanup command exceeds the short WebSocket frame limit")
+        mask = os.urandom(4)
+        masked = bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload))
+        self.stream.sendall(bytes([0x82, 0x80 | len(payload)]) + mask + masked)
+
     def close(self):
         self.stream.close()
 
@@ -722,9 +734,12 @@ def poll_vm_gone(vm_id):
         time.sleep(POLL_INTERVAL)
 
 
-def list_report(label):
+def list_report(label, *, retry=True):
     """Fetch `GET /api/vms` and return {id: status} for the registered VMs."""
-    status, body = get("/api/vms", label)
+    if retry:
+        status, body = get("/api/vms", label)
+    else:
+        status, body = request("GET", "/api/vms")
     expect_status(label, status, 200)
     if not isinstance(body, list):
         raise AssertionError("%s did not return a JSON array: %r" % (label, body))
@@ -921,24 +936,157 @@ def check_dashboard():
     print("  pool http probe: GET / -> embedded dashboard shell")
 
 
+def remove_prepared_configs(shell):
+    """Use the browser shell: the file API cannot unlink placed files."""
+    paths = {f"/pool/{name}" for name in (*POOL_ENTRIES.values(), BROKEN_ENTRY)}
+    deadline = time.monotonic() + REQUEST_TIMEOUT
+    opcode, greeting = shell.recv_frame(deadline)
+    if opcode not in (1, 2) or not greeting.startswith(b"Welcome to AxVisor Browser Shell!"):
+        raise AssertionError("missing browser shell greeting: %r" % greeting)
+    shell.send_binary(("rm -f " + " ".join(sorted(paths)) + "\r").encode("ascii"))
+    output = b""
+    while not re.search(rb"\naxvisor:[^\r\n]*\$ ", output):
+        opcode, payload = shell.recv_frame(deadline)
+        if opcode == 8:
+            raise AssertionError("browser shell closed during config cleanup")
+        if opcode in (1, 2):
+            output += payload
+    errors = [line for line in output.splitlines() if line.startswith(b"rm:")]
+    check("browser shell rm errors", errors, [])
+
+    status, body = request("GET", "/api/vms/browse?path=/pool")
+    expect_status("browse after pool cleanup", status, 200)
+    check("browsed folder after pool cleanup", body["path"], "/pool")
+    directory_errors = [issue for issue in body["issues"] if issue["path"] == "/pool"]
+    check("pool directory read errors", directory_errors, [])
+    remaining = {item["path"] for item in body["files"] + body["directories"]}
+    check("prepared configs remaining", sorted(paths & remaining), [])
+
+
+def cleanup_pool(shell, owns_registry_ids):
+    errors = []
+    try:
+        if EVENTS_SOCKET is not None:
+            try:
+                EVENTS_SOCKET.close()
+            except OSError as exc:
+                errors.append("close event socket: %s" % exc)
+
+        # Never sweep the candidate IDs if the registry cannot be read. A
+        # transport failure aborts cleanup rather than retrying on a dead API.
+        if owns_registry_ids:
+            owned_ids = set(POOL_VM_IDS) | set(
+                range(FILLER_ID_BASE, FILLER_ID_BASE + GUEST_CONSOLE_LANES)
+            )
+            try:
+                registered = list_report("registry before cleanup", retry=False)
+            except AssertionError as exc:
+                errors.append("list registry before cleanup: %s" % exc)
+                registered = {}
+            for vm_id in sorted(owned_ids.intersection(registered)):
+                status, _ = request("DELETE", f"/api/vms/{vm_id}")
+                if status not in (204, 404):
+                    errors.append("DELETE /api/vms/%d returned %d" % (vm_id, status))
+
+        # Only general owns copies in /pool. Never unlink source assets in
+        # the standalone profile's /usr/bin.
+        if POOL_DIRECTORY == "/pool":
+            try:
+                if shell is None:
+                    shell = open_websocket("/ws/axvisor")
+                remove_prepared_configs(shell)
+            except AssertionError as exc:
+                errors.append("remove prepared configs: %s" % exc)
+
+        try:
+            registry = list_report("GET /api/vms after pool cleanup", retry=False)
+            check("registry after pool cleanup", registry, {})
+        except AssertionError as exc:
+            errors.append("verify registry after cleanup: %s" % exc)
+    finally:
+        if shell is not None:
+            try:
+                shell.close()
+            except OSError as exc:
+                errors.append("close browser shell: %s" % exc)
+
+    if errors:
+        raise AssertionError("; ".join(errors))
+
+
+def cleanup_timed_out(_signum, _frame):
+    raise RuntimeError(f"shared {CLEANUP_BUDGET:g}s cleanup deadline exceeded")
+
+
+def cleanup_with_budget(shell, owns_registry_ids):
+    # The mixed serial/HTTP runner requires Unix. A real timer also bounds
+    # blocking reads that keep receiving data without hitting a socket timeout.
+    previous_handler = signal.signal(signal.SIGALRM, cleanup_timed_out)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, CLEANUP_BUDGET)
+        cleanup_pool(shell, owns_registry_ids)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous_handler)
+
+
 def main():
-    poll_ready()
-    check_dashboard()
-    check_manifest()
-    expect_websocket("/ws/axvisor")
-    phase_pool()
-    phase_lifecycle()
-    phase_events()
-    phase_lane_limit()
+    shell = None
+    owns_registry_ids = False
+    completed = []
+    stage = "startup"
+    try:
+        poll_ready()
+        check_dashboard()
+        check_manifest()
+        shell = open_websocket("/ws/axvisor")
+        completed.append(stage)
+        stage = "pool inputs"
+        phase_pool()
+        owns_registry_ids = True
+        completed.append(stage)
+        for stage, phase in (
+            ("VM lifecycle", phase_lifecycle),
+            ("WebSocket events", phase_events),
+            ("console lane limit", phase_lane_limit),
+        ):
+            phase()
+            completed.append(stage)
+    except BaseException as exc:
+        verdict = "FAILED" if isinstance(exc, AssertionError) else "ERROR"
+        print(
+            f"  pool http probe: {verdict} during {stage}: {exc}; "
+            f"completed phases: {', '.join(completed) or 'none'}; cleanup not yet verified",
+            file=sys.stderr,
+            flush=True,
+        )
+        sys.stdout.flush()
+        raise
+    finally:
+        # If prepare fails after copying some files, this probe never starts.
+        # Fail-stop discards the QEMU snapshot and registry without running
+        # another member. Once started, the probe owns its sockets and cleanup.
+        probe_failed = sys.exc_info()[0] is not None
+        try:
+            cleanup_with_budget(shell, owns_registry_ids)
+        except Exception as exc:
+            print(
+                f"  pool http probe: CLEANUP INCOMPLETE/UNVERIFIED: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            if not probe_failed:
+                raise
+        else:
+            if probe_failed:
+                print("  pool http probe: cleanup verified after probe failure", flush=True)
     print("  pool http probe: PASS")
 
 
 if __name__ == "__main__":
     try:
         main()
-    except AssertionError as exc:
-        print("  pool http probe: FAILED: %s" % exc, file=sys.stderr)
+    except AssertionError:
         sys.exit(1)
-    except Exception as exc:
-        print("  pool http probe: ERROR: %s" % exc, file=sys.stderr)
+    except Exception:
         sys.exit(2)

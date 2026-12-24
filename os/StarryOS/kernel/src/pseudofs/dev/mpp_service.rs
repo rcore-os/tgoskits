@@ -12,15 +12,18 @@
 //! → physical-address resolution (via the /dev/dma_heap DmaBufFile), and the
 //! hardware run.
 
-use alloc::{sync::Arc, vec::Vec};
-use core::{ffi::c_int, mem::size_of};
+use alloc::sync::Arc;
+use core::{
+    ffi::c_int,
+    mem::{ManuallyDrop, size_of},
+};
 
 use ax_driver::jpeg::{self, ResolvedDmaBuf, mpp, registers};
 use axfs_ng_vfs::{DeviceId, VfsError, VfsResult};
 
 use crate::{
-    device::DeviceDriver,
-    file::dmabuf::resolve_contiguous_dmabuf,
+    device::{DeviceDriver, DeviceOpen, DeviceOpenAction},
+    file::dmabuf::{DmaBufAccess, resolve_contiguous_dmabuf},
     mm::{UserConstPtr, UserPtr},
     sync::Mutex,
 };
@@ -32,36 +35,54 @@ pub const MPP_SERVICE_DEVICE_ID: DeviceId = DeviceId::new(0xF1, 0x10);
 /// bounds the failure case (board completion IRQs may not fire).
 const DECODE_TIMEOUT_NS: u64 = 100_000_000;
 
+/// Register values and readback addresses belong to one open file.
+#[derive(Default)]
 struct TaskState {
     session: mpp::MppSession,
-    /// User pointer from `SET_REG_READ` to copy the register file back into.
     read_dst: usize,
 }
 
-/// The `/dev/mpp_service` device.
+/// A close cannot prove DMA has stopped. All opens serialize access to
+/// the same engine and any one of them can finish a previous reset.
+type Pending = ManuallyDrop<(dma_api::DeviceDma, DmaBufAccess)>;
+
+#[derive(Default)]
 pub struct MppService {
-    state: Mutex<TaskState>,
-}
-
-impl MppService {
-    /// Create the device (one global session; MPP serializes one decode at a time).
-    pub fn new() -> Self {
-        Self {
-            state: Mutex::new(TaskState {
-                session: mpp::MppSession::new(),
-                read_dst: 0,
-            }),
-        }
-    }
-}
-
-impl Default for MppService {
-    fn default() -> Self {
-        Self::new()
-    }
+    engine: Arc<Mutex<Option<Pending>>>,
 }
 
 impl DeviceDriver for MppService {
+    fn open_file(
+        &self,
+        _current: &crate::task::UserTaskRef,
+        file: ax_fs_ng::File,
+        flags: u32,
+    ) -> crate::StarryResult<DeviceOpenAction> {
+        let session = Arc::try_new(MppFile {
+            engine: self.engine.clone(),
+            state: Mutex::new(TaskState::default()),
+        })
+        .map_err(|_| crate::StarryError::NoMemory)?;
+        let device = DeviceOpen::new(session, flags & linux_raw_sys::general::O_EXCL != 0)?;
+        let file = crate::file::File::new_device(file, flags, device)?;
+        Ok(DeviceOpenAction::Session(Arc::new(file)))
+    }
+
+    fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
+        Ok(0)
+    }
+
+    fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
+        Ok(buf.len())
+    }
+}
+
+struct MppFile {
+    engine: Arc<Mutex<Option<Pending>>>,
+    state: Mutex<TaskState>,
+}
+
+impl DeviceDriver for MppFile {
     fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         Ok(0)
     }
@@ -83,13 +104,16 @@ impl DeviceDriver for MppService {
         let mut state = self.state.lock();
         // Walk the chained request records (MULTI_MSG ... LAST_MSG).
         for i in 0..mpp::MAX_MSG_NUM {
-            let req = read_request(current, arg + i * size_of::<mpp::MppRequest>())?;
-            handle_request(current, &mut state, &req)?;
+            let address = arg
+                .checked_add(i * size_of::<mpp::MppRequest>())
+                .ok_or(VfsError::InvalidData)?;
+            let req = read_request(current, address)?;
+            handle_request(current, &mut state, &req, &self.engine)?;
             if req.flag & mpp::flags::LAST_MSG != 0 || req.flag & mpp::flags::MULTI_MSG == 0 {
-                break;
+                return Ok(0);
             }
         }
-        Ok(0)
+        Err(VfsError::InvalidInput)
     }
 }
 
@@ -114,6 +138,7 @@ fn handle_request(
     current: &crate::task::UserTaskRef,
     state: &mut TaskState,
     req: &mpp::MppRequest,
+    engine: &Mutex<Option<Pending>>,
 ) -> VfsResult<()> {
     let data = req.data_ptr as usize;
     match req.cmd {
@@ -121,7 +146,7 @@ fn handle_request(
             write_u32_to_user(current, data, mpp::HW_SUPPORT_JPEG_DEC)?;
         }
         mpp::cmd::QUERY_HW_ID => {
-            write_u32_to_user(current, data, jpeg::read_id().unwrap_or(0))?;
+            write_u32_to_user(current, data, jpeg::read_id().map_err(map_jpeg_err)?)?;
         }
         mpp::cmd::QUERY_CMD_SUPPORT => {
             // No command-support table is offered; write back 0 (rather than
@@ -139,7 +164,10 @@ fn handle_request(
                 .map_err(|_| VfsError::InvalidInput)?;
         }
         mpp::cmd::SET_REG_WRITE => {
-            let n = (req.size as usize / 4).min(registers::REG_COUNT);
+            if req.offset != 0 || req.size as usize != size_of::<[u32; registers::REG_COUNT]>() {
+                return Err(VfsError::InvalidInput);
+            }
+            let n = registers::REG_COUNT;
             let words = UserConstPtr::<u32>::from(data)
                 .read_slice(current, n)
                 .map_err(|_| VfsError::InvalidData)?;
@@ -151,7 +179,10 @@ fn handle_request(
         }
         mpp::cmd::SET_REG_ADDR_OFFSET => {
             let elem = size_of::<mpp::RegOffset>();
-            let cnt = (req.size as usize / elem).min(mpp::MAX_REG_OFFSETS);
+            let cnt = req.size as usize / elem;
+            if cnt > mpp::MAX_REG_OFFSETS || !(req.size as usize).is_multiple_of(elem) {
+                return Err(VfsError::InvalidInput);
+            }
             // SAFETY: `RegOffset` is `repr(C)` with exactly two `u32` fields,
             // so every possible userspace byte pattern is a valid value.
             let elems =
@@ -163,31 +194,57 @@ fn handle_request(
                 .map_err(|_| VfsError::InvalidInput)?;
         }
         mpp::cmd::POLL_HW_FINISH | mpp::cmd::POLL_HW_IRQ => {
-            run_decode(current, state)?;
+            run_decode(current, state, engine)?;
         }
         mpp::cmd::RESET_SESSION => {
             state.session.reset();
             state.read_dst = 0;
         }
-        // TRANS_FD_TO_IOVA / RELEASE_FD / others: fds are translated inline in the
-        // register array at POLL time, so nothing to do here.
-        _ => {}
+        _ => return Err(VfsError::NotATty),
     }
     Ok(())
 }
 
-fn run_decode(current: &crate::task::UserTaskRef, state: &mut TaskState) -> VfsResult<()> {
-    // Keep every imported allocation alive until the synchronous hardware run
-    // has completed. Resolving only to a physical number would allow a concurrent
-    // close of the dma-buf fd to free pages while the JPEG block still owns them.
-    let mut imported = Vec::with_capacity(registers::ADDR_REG_INDICES.len());
-    state
-        .session
-        .resolve_addresses(|fd| resolve_fd(fd, &mut imported))
-        .map_err(|_| VfsError::InvalidInput)?;
-
+fn run_decode(
+    current: &crate::task::UserTaskRef,
+    state: &mut TaskState,
+    engine: &Mutex<Option<Pending>>,
+) -> VfsResult<()> {
+    let mut running = engine.lock();
+    if let Some(pending) = running.as_ref() {
+        jpeg::confirm_stop(&pending.0, DECODE_TIMEOUT_NS).map_err(map_jpeg_err)?;
+        if let Some(retired) = running.take() {
+            drop(ManuallyDrop::into_inner(retired));
+        }
+    }
+    let dma = jpeg::dma().map_err(map_jpeg_err)?;
+    let mut access = DmaBufAccess::new(&dma, registers::ADDR_REG_INDICES.len())?;
+    // Resolve a snapshot. A rejected submission must never turn device
+    // addresses into file descriptors on a subsequent retry.
+    let mut command = state.session.clone();
+    command
+        .resolve_addresses(|fd| {
+            let file = resolve_contiguous_dmabuf(c_int::try_from(fd).ok()?)?;
+            let address = u32::try_from(access.attach(&file).ok()?).ok()?;
+            Some(ResolvedDmaBuf {
+                address,
+                size: file.size(),
+            })
+        })
+        .map_err(|error| {
+            log::debug!("mpp: JPEG submission rejected: {error}");
+            VfsError::InvalidInput
+        })?;
     let mut readback = [0u32; registers::REG_COUNT];
-    jpeg::run_raw(state.session.regs(), &mut readback, DECODE_TIMEOUT_NS).map_err(map_jpeg_err)?;
+    let result = jpeg::run_raw(&dma, command.regs(), &mut readback, DECODE_TIMEOUT_NS);
+    if matches!(result, Err(jpeg::Error::StopUnconfirmed)) {
+        // Keep the access gates and pages pinned while stop is uncertain.
+        *running = Some(ManuallyDrop::new((dma, access)));
+        return Err(VfsError::TimedOut);
+    }
+    drop(running);
+    drop(access);
+    result.map_err(map_jpeg_err)?;
 
     // Copy the requested register window back to the SET_REG_READ destination.
     let (first, count) = state.session.read_window();
@@ -203,37 +260,9 @@ fn run_decode(current: &crate::task::UserTaskRef, state: &mut TaskState) -> VfsR
     Ok(())
 }
 
-/// Resolve a dma-buf fd (as MPP places it in an address register) to the
-/// physical base of its contiguous buffer. MPP allocates these from our
-/// `/dev/dma_heap` ([`DmaBufFile`]).
-fn resolve_fd(
-    fd: u32,
-    imported: &mut Vec<Arc<crate::file::dmabuf::DmaBufFile>>,
-) -> Option<ResolvedDmaBuf> {
-    let Some(buf) = resolve_contiguous_dmabuf(fd as c_int) else {
-        warn!("mpp_service: register fd {fd} is not a resolvable dma-buf");
-        return None;
-    };
-    // The decoder is limited to 32-bit device addresses; reject buffers above
-    // 4 GiB rather than silently truncating the address. /dev/dma_heap buffers
-    // are allocated below 4 GiB (dma32), so this should not trigger.
-    let phys = buf.phys_base();
-    match u32::try_from(phys) {
-        Ok(address) => {
-            let size = buf.size();
-            imported.push(buf);
-            Some(ResolvedDmaBuf { address, size })
-        }
-        Err(_) => {
-            warn!("mpp_service: dma-buf fd {fd} phys {phys:#x} exceeds 32-bit JPU range");
-            None
-        }
-    }
-}
-
 fn map_jpeg_err(err: jpeg::Error) -> VfsError {
     match err {
-        jpeg::Error::Timeout => VfsError::TimedOut,
+        jpeg::Error::Timeout | jpeg::Error::StopUnconfirmed => VfsError::TimedOut,
         _ => VfsError::InvalidData,
     }
 }

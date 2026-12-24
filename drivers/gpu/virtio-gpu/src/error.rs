@@ -16,7 +16,7 @@ pub enum Error {
     /// The device is not in a state that supports the requested operation.
     #[error("the device is not ready")]
     NotReady,
-    /// The device was reset because a command's completion could not be confirmed.
+    /// Command progress was lost. This is not proof of reset or DMA quiescence.
     #[error("the device was lost after an unconfirmed command")]
     DeviceLost,
     /// A parameter supplied by the caller is invalid.
@@ -40,15 +40,14 @@ pub enum Error {
     /// DMA memory could not be allocated.
     #[error("failed to allocate DMA memory")]
     DmaError,
-    /// Every control-queue slot is live (ring full, parking FIFO at cap) and
-    /// the host has not completed anything, so no slot can be reclaimed.
+    /// No submission slot is available on the requested queue.
     ///
     /// Returned instead of blocking: this crate cannot sleep, and its callers
     /// may hold a global lock while calling in. Linux blocks at the same
     /// boundary (`virtio_gpu_queue_ctrl_sgs` waits on `ctrlq.ackq` for free
     /// vbufs), so this error is a deliberate, documented deviation: the
     /// consumer retries once completions have been reclaimed.
-    #[error("control queue is exhausted and the host is not draining; retry")]
+    #[error("queue is exhausted; reclaim completions and retry")]
     QueueBusy,
     /// A waited-for completion did not arrive within the wait timeout.
     ///
@@ -64,7 +63,7 @@ pub enum Error {
     /// so no later completion can ever be reclaimed: the queue rejects all
     /// further operations with this error instead of wedging silently. The
     /// consumer must treat the device as lost and reset it.
-    #[error("control queue is broken: the queue was reset or reported a foreign completion")]
+    #[error("queue was stopped or reported an invalid completion")]
     QueueBroken,
     /// Failure reported by the underlying virtio transport or driver.
     #[error("virtio error: {0}")]

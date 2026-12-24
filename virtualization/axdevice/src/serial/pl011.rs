@@ -2,12 +2,12 @@
 
 use alloc::sync::Arc;
 
-use ax_sync::{Mutex, MutexGuard};
+use ax_sync::{RawSpinLock, RawSpinLockIrqSaveGuard};
 use axdevice_base::{AccessWidth, DeviceError, DeviceResult, IrqLine};
 
 use super::{
     SerialBackend, SerialEndpoint,
-    endpoint::RX_POLL_BUFFER_SIZE,
+    endpoint::{IrqUpdate, RX_POLL_BUFFER_SIZE},
     fifo::{ByteFifo, RxFifo},
 };
 
@@ -47,6 +47,7 @@ const TX_FIFO_CAPACITY: usize = 16;
 struct Pl011State {
     rx_fifo: RxFifo<RX_FIFO_CAPACITY>,
     tx_fifo: ByteFifo<TX_FIFO_CAPACITY>,
+    irq_lowered: bool,
     tx_drain_active: bool,
     integer_baud_rate: u32,
     fractional_baud_rate: u32,
@@ -64,6 +65,7 @@ impl Pl011State {
         Self {
             rx_fifo: RxFifo::new(),
             tx_fifo: ByteFifo::new(),
+            irq_lowered: false,
             tx_drain_active: false,
             integer_baud_rate: 1,
             fractional_baud_rate: 0,
@@ -117,11 +119,15 @@ impl Pl011State {
     fn irq_asserted(&self) -> bool {
         self.raw_interrupts() & self.interrupt_mask != 0
     }
+
+    fn sample_irq(&mut self) -> IrqUpdate {
+        IrqUpdate::sample(self.irq_asserted(), &mut self.irq_lowered)
+    }
 }
 
 /// PL011 UART core with an external byte backend and virtual IRQ.
 pub struct Pl011 {
-    state: Mutex<Pl011State>,
+    state: RawSpinLock<Pl011State>,
     endpoint: SerialEndpoint,
 }
 
@@ -129,18 +135,20 @@ impl Pl011 {
     /// Creates a powered-on PL011 UART.
     pub fn new(backend: Arc<dyn SerialBackend>, irq: IrqLine) -> Self {
         Self {
-            state: Mutex::new(Pl011State::new()),
+            state: RawSpinLock::new(Pl011State::new()),
             endpoint: SerialEndpoint::new(backend, irq, "signal PL011 IRQ"),
         }
     }
 
-    /// Locks the register/FIFO state.
-    ///
-    /// The state is task-sleepable: a vCPU's MMIO/poll entry runs in ordinary
-    /// task context, and every backend/IRQ callback is invoked only after this
-    /// guard is dropped.
-    fn state(&self) -> MutexGuard<'_, Pl011State> {
-        self.state.lock()
+    pub(super) fn attach_work(
+        &mut self,
+        work: Option<(axdevice_base::DeviceId, Arc<dyn crate::WorkAccessPort>)>,
+    ) {
+        self.endpoint.attach_work(work);
+    }
+
+    fn state(&self) -> RawSpinLockIrqSaveGuard<'_, Pl011State> {
+        self.state.lock_irqsave()
     }
 
     fn drain_tx(&self) -> DeviceResult {
@@ -182,16 +190,28 @@ impl Pl011 {
         self.refresh_irq()
     }
 
-    /// Polls backend input into the receive FIFO and refreshes the level IRQ.
-    ///
-    /// Concurrent polls wait for the active backend read. A backend may access
-    /// registers, but must not recursively poll the UART from its read callback.
+    /// Runs one worker batch of TX and RX, then publishes the virtual IRQ.
     pub fn poll(&self) -> DeviceResult {
-        self.drain_tx()?;
-        self.fill_rx(self.endpoint.lock_rx())
+        self.endpoint.while_running(|| {
+            self.refresh_irq()?;
+            self.drain_tx()?;
+            self.fill_rx()
+        })
     }
 
-    fn fill_rx(&self, _read: MutexGuard<'_, ()>) -> DeviceResult {
+    pub(super) fn reset(&self) -> DeviceResult {
+        self.endpoint.reset(|| *self.state() = Pl011State::new())
+    }
+
+    pub(super) fn suspend(&self, stopping: bool) {
+        self.endpoint.suspend(stopping);
+    }
+
+    pub(super) fn resume(&self) -> DeviceResult {
+        self.endpoint.resume()
+    }
+
+    fn fill_rx(&self) -> DeviceResult {
         let capacity = self.state().rx_fifo.begin_read(RX_POLL_BUFFER_SIZE);
         let Some(capacity) = capacity else {
             return self.refresh_irq();
@@ -199,20 +219,20 @@ impl Pl011 {
         self.endpoint.poll_rx(
             capacity,
             |bytes| self.state().rx_fifo.finish_read(bytes),
-            || self.state().irq_asserted(),
+            || self.state().sample_irq(),
         )
     }
 
     fn refresh_irq(&self) -> DeviceResult {
-        self.endpoint.refresh_irq(|| self.state().irq_asserted())
+        self.endpoint.refresh_irq(|| self.state().sample_irq())
     }
 
     /// Reads one PL011 register.
     pub fn read(&self, offset: usize, width: AccessWidth) -> DeviceResult<u64> {
         validate_width(width)?;
-        self.drain_tx()?;
         let (value, refill) = {
             let mut state = self.state();
+            let was_asserted = state.irq_asserted();
             let value = match offset {
                 REG_DR => state.rx_fifo.pop().unwrap_or(0) as u32 | state.receive_error,
                 REG_RSR_ECR => state.receive_error,
@@ -234,12 +254,11 @@ impl Pl011 {
                     });
                 }
             };
+            state.irq_lowered |= was_asserted && !state.irq_asserted();
             (value, offset == REG_DR && state.rx_fifo.is_empty())
         };
-        if refill && let Some(read) = self.endpoint.try_lock_rx() {
-            self.fill_rx(read)?;
-        } else {
-            self.refresh_irq()?;
+        if refill {
+            self.endpoint.notify()?;
         }
         Ok(value as u64)
     }
@@ -250,6 +269,7 @@ impl Pl011 {
         let value = value as u32;
         let (drain_tx, tx_reenable) = {
             let mut state = self.state();
+            let was_asserted = state.irq_asserted();
             let mut drain_tx = false;
             let mut tx_reenable = false;
             match offset {
@@ -292,14 +312,12 @@ impl Pl011 {
                     });
                 }
             }
+            state.irq_lowered |= was_asserted && !state.irq_asserted();
             (drain_tx, tx_reenable)
         };
 
-        self.refresh_irq()?;
-        // A DR write and a disabled-to-enabled control write both resume the
-        // retained FIFO through the same locked-out drain.
-        if drain_tx || tx_reenable {
-            self.drain_tx()?;
+        if drain_tx || tx_reenable || matches!(offset, REG_CR | REG_IMSC | REG_ICR | REG_IFLS) {
+            self.endpoint.notify()?;
         }
         Ok(())
     }

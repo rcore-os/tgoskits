@@ -256,10 +256,8 @@ impl IRxQueue for TestRx {
         if self.initial > 0 {
             self.initial -= 1;
             buffer.write_with_cpu(|packet| packet.fill(self.initial as u8));
-            self.completions.push_back(RxCompletion {
-                buffer,
-                packet_len: 60,
-            });
+            self.completions
+                .push_back(RxCompletion::from_cpu(buffer, 60));
             return Ok(());
         }
         // Model a software queue whose owner cannot accept more buffers
@@ -933,10 +931,8 @@ impl IRxQueue for HardFailingRx {
         if self.initial > 0 {
             self.initial -= 1;
             buffer.write_with_cpu(|packet| packet.fill(self.initial as u8));
-            self.completions.push_back(RxCompletion {
-                buffer,
-                packet_len: 60,
-            });
+            self.completions
+                .push_back(RxCompletion::from_cpu(buffer, 60));
             return Ok(());
         }
         Err(SubmitError::new(buffer, NetError::LinkDown))
@@ -1444,18 +1440,12 @@ fn queue_poll_reports_a_blocked_round() {
         assert!(
             executor
                 .rx_ready
-                .push(RxCompletion {
-                    buffer,
-                    packet_len: 60,
-                })
+                .push(RxCompletion::from_cpu(buffer, 60))
                 .is_ok()
         );
     }
     let buffer = executor.group.rx.allocate_replacement().unwrap();
-    executor.pending_rx = Some(RxCompletion {
-        buffer,
-        packet_len: 60,
-    });
+    executor.pending_rx = Some(RxCompletion::from_cpu(buffer, 60));
 
     let outcome = executor.poll(256);
     assert_eq!(outcome, GroupPollOutcome::Blocked(0));
@@ -1478,10 +1468,7 @@ fn rx_publish_reports_a_frame_retained_by_a_blocked_round() {
     let (_tx, tx_ready) = spsc_ring(2);
     let mut executor = port_test_executor(identity, Arc::clone(&trace), tx_ready);
     let buffer = executor.group.rx.allocate_replacement().unwrap();
-    executor.pending_rx = Some(RxCompletion {
-        buffer,
-        packet_len: 60,
-    });
+    executor.pending_rx = Some(RxCompletion::from_cpu(buffer, 60));
 
     let outcome = executor.poll(256);
     assert_eq!(outcome, GroupPollOutcome::Idle(0));

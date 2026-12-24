@@ -99,5 +99,143 @@ fn enumeration_reaches_each_root_ports_own_endpoint() {
     );
     assert!(writes[1].load(Ordering::Relaxed) > 0);
 }
-use alloc::sync::Arc;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use alloc::{collections::BTreeSet, sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+use fdt_edit::NodeId;
+
+use super::{PcieEnumterator, ProbePci};
+use crate::{
+    Descriptor, DeviceOwner, FdtNodeIdentity,
+    probe::OnProbeError,
+    register::{DriverRegister, ProbeKind, ProbeLevel, ProbePriority},
+};
+
+/// The fixture owns both endpoints, so it is the root of each probed endpoint.
+fn enumerator_for(descriptor: Descriptor) -> (DeviceOwner, PcieEnumterator) {
+    let owner = DeviceOwner::new(descriptor, PcieController::new(TwoRootPorts::default()));
+    let ctrl = owner.weak::<PcieController>().unwrap();
+    let enumerator = PcieEnumterator {
+        ctrl,
+        probed: BTreeSet::new(),
+    };
+    (owner, enumerator)
+}
+
+const FDT_ROOT_PATH: &str = "/soc/pci@8000000";
+const FDT_ROOT_NODE_ID: NodeId = 7;
+
+static FDT_ROOT_DEVICE: AtomicU64 = AtomicU64::new(0);
+static FDT_ROOT_PROBES: AtomicUsize = AtomicUsize::new(0);
+
+fn probe_fdt_root(probe: ProbePci<'_>) -> Result<(), OnProbeError> {
+    let root = probe.root();
+    assert_eq!(
+        u64::from(root.device_id()),
+        FDT_ROOT_DEVICE.load(Ordering::Relaxed),
+        "an endpoint must report the controller that enumerated it"
+    );
+    let node = root
+        .fdt_node()
+        .expect("an FDT root must report the node identity it was registered with");
+    assert_eq!(node.node_id(), FDT_ROOT_NODE_ID);
+    assert_eq!(node.path(), FDT_ROOT_PATH);
+    // The route is the only shape that carries the enumerating controller and the
+    // distance the enumeration walked, and it repeats that same root identity.
+    let route = probe.route();
+    assert_eq!(
+        route.root().fdt_node().map(|node| node.node_id()),
+        Some(FDT_ROOT_NODE_ID)
+    );
+    assert_eq!(
+        route.bridge_depth(),
+        1,
+        "the fixture keeps each endpoint behind one root port"
+    );
+    FDT_ROOT_PROBES.fetch_add(1, Ordering::Relaxed);
+    Ok(())
+}
+
+static FDT_ROOT_REGISTERS: [DriverRegister; 1] = [DriverRegister {
+    name: "probe-fdt-root",
+    level: ProbeLevel::PostKernel,
+    priority: ProbePriority::DEFAULT,
+    probe_kinds: &[ProbeKind::Pci {
+        on_probe: probe_fdt_root,
+    }],
+}];
+
+#[test]
+fn probe_reports_the_enumerating_root_identity() {
+    let mut descriptor = Descriptor::new();
+    descriptor.name = "test-pci-fdt-root";
+    descriptor.fdt_node = Some(FdtNodeIdentity::new(FDT_ROOT_NODE_ID, FDT_ROOT_PATH.into()));
+    FDT_ROOT_DEVICE.store(u64::from(descriptor.device_id()), Ordering::Relaxed);
+
+    let (_owner, mut enumerator) = enumerator_for(descriptor);
+    let mut guard = enumerator.ctrl.lock().unwrap();
+    let endpoints: Vec<_> = enumerate_by_controller_skipping(&mut guard, None, |_| false).collect();
+    assert_eq!(
+        endpoints.len(),
+        2,
+        "the fixture exposes one endpoint per port"
+    );
+
+    // Probing each endpoint separately proves the reported root identity stays
+    // the same controller identity across probe attempts.
+    for endpoint in endpoints {
+        enumerator
+            .probe_one(endpoint, &FDT_ROOT_REGISTERS, true, false, None)
+            .unwrap();
+    }
+    assert_eq!(FDT_ROOT_PROBES.load(Ordering::Relaxed), 2);
+}
+
+static NON_FDT_ROOT_DEVICE: AtomicU64 = AtomicU64::new(0);
+static NON_FDT_ROOT_PROBES: AtomicUsize = AtomicUsize::new(0);
+
+fn probe_non_fdt_root(probe: ProbePci<'_>) -> Result<(), OnProbeError> {
+    let root = probe.root();
+    assert_eq!(
+        u64::from(root.device_id()),
+        NON_FDT_ROOT_DEVICE.load(Ordering::Relaxed)
+    );
+    assert!(
+        root.fdt_node().is_none(),
+        "a root without an FDT node must not report a synthesized identity"
+    );
+    let route = probe.route();
+    assert!(
+        route.root().fdt_node().is_none(),
+        "an ACPI root must not synthesize a node identity in the route either"
+    );
+    assert_eq!(route.bridge_depth(), 1);
+    NON_FDT_ROOT_PROBES.fetch_add(1, Ordering::Relaxed);
+    Ok(())
+}
+
+static NON_FDT_ROOT_REGISTERS: [DriverRegister; 1] = [DriverRegister {
+    name: "probe-non-fdt-root",
+    level: ProbeLevel::PostKernel,
+    priority: ProbePriority::DEFAULT,
+    probe_kinds: &[ProbeKind::Pci {
+        on_probe: probe_non_fdt_root,
+    }],
+}];
+
+#[test]
+fn probe_reports_no_fdt_identity_for_non_fdt_root() {
+    let descriptor = Descriptor::new();
+    NON_FDT_ROOT_DEVICE.store(u64::from(descriptor.device_id()), Ordering::Relaxed);
+
+    let (_owner, mut enumerator) = enumerator_for(descriptor);
+    let mut guard = enumerator.ctrl.lock().unwrap();
+    let endpoint = enumerate_by_controller_skipping(&mut guard, None, |_| false)
+        .next()
+        .expect("the fixture exposes at least one endpoint");
+
+    enumerator
+        .probe_one(endpoint, &NON_FDT_ROOT_REGISTERS, true, false, None)
+        .unwrap();
+    assert_eq!(NON_FDT_ROOT_PROBES.load(Ordering::Relaxed), 1);
+}

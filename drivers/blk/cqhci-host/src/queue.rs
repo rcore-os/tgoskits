@@ -2,7 +2,7 @@
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 
-use dma_api::{DeviceDma, DmaDeviceInfo, DmaDirection, InFlightDma};
+use dma_api::{DeviceDma, DmaDirection, InFlightDma};
 use log::{info, warn};
 use mbarrier::{rmb, wmb};
 use rdif_block::{
@@ -80,7 +80,7 @@ impl DirectOperation {
 /// One CQHCI hardware queue with a single task-context owner.
 pub struct CqhciQueue {
     base: usize,
-    dma_info: DmaDeviceInfo,
+    dma: DeviceDma,
     platform: Box<dyn CqhciPlatform>,
     irq: Arc<IrqState>,
     descriptors: Option<DescriptorTables>,
@@ -126,7 +126,7 @@ impl CqhciQueue {
             .map_err(|_| BlkError::NoMemory)?;
         let queue = Self {
             base: base.as_ptr() as usize,
-            dma_info: dma.info(),
+            dma,
             platform,
             irq: Arc::clone(&irq),
             descriptors: Some(descriptors),
@@ -148,12 +148,13 @@ impl CqhciQueue {
 
     fn validate_activation_config(&self, config: &BlockConfig) -> Result<(), BlkError> {
         let supplied = config.limits.dma;
-        let host = self.dma_info.constraints();
+        let dma_info = self.dma.info();
+        let host = dma_info.constraints();
         let limits = supplied.constraints();
         // Safe activation cannot rebind this physical queue to another DMA
         // domain, change its cache-maintenance contract, or widen capability.
-        if supplied.domain() != self.dma_info.domain()
-            || supplied.coherency() != self.dma_info.coherency()
+        if supplied.domain() != dma_info.domain()
+            || supplied.coherency() != dma_info.coherency()
             || config.device.logical_block_size != 512
             || config.limits.max_blocks_per_request == 0
             || limits.addr_mask & !host.addr_mask != 0
@@ -180,7 +181,7 @@ impl CqhciQueue {
         let Some(mut request) = requests.pop_front() else {
             return Err(BlkError::InvalidRequest);
         };
-        if let Err(error) = validate_owned_request(info, &request) {
+        if let Err(error) = validate_owned_request(info, &self.dma, &request) {
             requests.push_front(request);
             return Err(error);
         }

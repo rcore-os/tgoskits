@@ -130,7 +130,7 @@ fn prepare_vm(policy: SchedulePolicy, bridge: Arc<Bridge>) -> Result<VmCreatePla
             ramdisk: None,
         },
         pass_through_devices: passthrough,
-        address_space_policy: guest.base.guest_type.address_space_policy(),
+        guest_profile: guest.base.guest_type,
         memory_regions: guest.kernel.memory_regions.clone(),
         serial_profile: Some(machine.serial),
         serial_backend_factory: Some(Arc::new(ConsoleFactory(bridge))),

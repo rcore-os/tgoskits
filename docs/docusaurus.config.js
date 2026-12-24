@@ -11,6 +11,8 @@ const routes = {
   oss: '/oss',
   components: '/components',
   apps: '/apps',
+  agent: '/agent',
+  benchmark: '/benchmark',
   blog: '/blog',
   community: '/community/introduction',
   github: 'https://github.com/rcore-os/tgoskits',
@@ -37,6 +39,7 @@ const config = {
   themes: ['@docusaurus/theme-mermaid'],
   plugins: [
     './plugins/catalog',
+    './plugins/benchmark',
     [
       '@docusaurus/plugin-content-docs',
       {
@@ -141,6 +144,7 @@ const config = {
           label: 'Community',
           position: 'left',
         },
+        {to: routes.benchmark, activeBasePath: 'benchmark', label: 'Benchmarks', position: 'left'},
         {
           href: routes.github,
           position: 'right',
@@ -156,6 +160,7 @@ const config = {
           items: [
             {label: '项目概览', to: routes.docsOverview},
             {label: '快速开始', to: routes.quickstart},
+            {label: 'AI Agent 使用', to: routes.agent},
             {label: '架构设计', to: routes.architecture},
             {label: '构建与运行', to: routes.build},
           ],

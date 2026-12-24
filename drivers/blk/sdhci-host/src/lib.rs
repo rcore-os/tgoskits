@@ -86,16 +86,30 @@ pub enum Event {
     CardInterrupt,
     /// A card interrupt arrived together with another controller event.
     Combined {
+        /// Highest-priority non-card event reported with the card interrupt.
         primary: HostEventKind,
+        /// Raw normal interrupt status bits, including the card interrupt.
         normal: u16,
+        /// Raw error interrupt status bits.
         error: u16,
     },
     /// One or more error bits are pending.
-    Error { normal: u16, error: u16 },
+    Error {
+        /// Raw normal interrupt status bits, including the error summary bit.
+        normal: u16,
+        /// Raw error interrupt status bits.
+        error: u16,
+    },
     /// Status bits are pending but do not map to a high-level event yet.
-    Other { normal: u16, error: u16 },
+    Other {
+        /// Raw normal interrupt status bits that did not map to a high-level event.
+        normal: u16,
+        /// Raw error interrupt status bits that did not map to a high-level event.
+        error: u16,
+    },
 }
 
+/// Owned ADMA2 data request tied to the caller's buffer lifetime.
 pub struct DataRequest<'a> {
     id: RequestId,
     request: Option<BlockRequest>,
@@ -103,6 +117,7 @@ pub struct DataRequest<'a> {
     _buffer: PhantomData<&'a [u8]>,
 }
 
+/// Pending command or data transaction with owner and generation tracking.
 pub struct TransactionRequest<'a> {
     owner: usize,
     id: u64,
@@ -146,6 +161,7 @@ impl<'a> TransactionRequest<'a> {
     }
 }
 
+/// Pending SDHCI bus-management operation with owner and generation tracking.
 pub struct BusRequest {
     owner: usize,
     id: u64,

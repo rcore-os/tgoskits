@@ -99,6 +99,7 @@ fn init_raw_input() -> RuntimeResult<Arc<RawInputRuntime>> {
     let irq_runtime = runtime.clone();
     let request =
         ax_hal::irq::IrqRequest::new(move |_| handle_raw_input_irq(&mut producer, &irq_runtime))
+            .hard_handler()
             .share_mode(ax_hal::irq::ShareMode::Shared)
             .affinity(ax_hal::irq::IrqAffinity::Fixed(ax_hal::irq::CpuId(
                 owner_cpu,

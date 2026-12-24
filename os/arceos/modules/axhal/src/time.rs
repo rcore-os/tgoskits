@@ -10,6 +10,12 @@ pub use ax_plat::time::{
     set_wall_time, shutdown_scheduler_clock, ticks_to_nanos, wall_time, wall_time_nanos,
 };
 
+/// Initializes the wall-clock epoch offset from the current epoch time.
+///
+/// `epoch_time_nanos` is nanoseconds since the Unix epoch. The implementation
+/// subtracts elapsed monotonic time to derive the boot offset and installs it
+/// only once. Returns `true` if this call installed the offset and `false` if
+/// it was already initialized or the host-test stub is active.
 pub fn try_init_epoch_offset(epoch_time_nanos: u64) -> bool {
     #[cfg(any(test, feature = "host-test"))]
     {

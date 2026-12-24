@@ -15,7 +15,9 @@ lto = "fat"
 resolver = "3"
 members = [
     "benchmarks/starry/orangepi-5-plus-uvc/rust",
+    "benchmarks/arceos/runtime-memory/guest",
     "bootloader/axloader",
+    "bootloader/axloader/test-payloads/riscv64-efi",
 
     "components/axtest/axtest",
     "components/axtest/axtest_macros",
@@ -34,8 +36,8 @@ members = [
     "components/axpoll-set",
     "components/axsched",
     "components/cpumask",
-    "components/kdrm-core",
-    "components/drm-kapi",
+    "components/linux-drm-uapi",
+    "components/efi-boot",
     "components/crate_interface",
     "components/trait-ffi/trait-ffi",
     "components/trait-ffi/trait-ffi-macros",
@@ -60,6 +62,7 @@ members = [
     "fs/axfs-backends/ramfs",
     "fs/ax-block",
     "fs/axfs-ng-vfs",
+    "fs/fatfs",
     "fs/rsext4",
     "memory/*",
     "virtualization/*",
@@ -69,6 +72,7 @@ members = [
     "components/percpu/percpu_macros",
 
     "drivers/ax-driver",
+    "drivers/virtio-queue",
     "drivers/blk/*",
     "drivers/examples/*",
     "drivers/firmware/*",
@@ -108,8 +112,7 @@ members = [
     "os/StarryOS/vm",
     "os/arceos/api/*",
     "os/arceos/modules/axdisplay",
-    "os/arceos/modules/axdrm",
-    "os/arceos/modules/axgpu",
+    "os/arceos/modules/axgraphics",
     "os/arceos/modules/axhal",
     "os/arceos/modules/axinput",
     "os/arceos/modules/axipi",
@@ -137,6 +140,9 @@ members = [
     "apps/axvisor/normal/board-ballpick-robot/task-switch/zephyr/host",
     "benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/guest",
     "apps/starry/qemu/rust-hello/rust",
+    "tools/hardware-kit",
+    "apps/starry/claude-code/runner",
+    "apps/starry/harness-suite/terminal",
     "tools/qperf",
     "tools/qperf/analyzer",
     "xtask",
@@ -170,12 +176,11 @@ ax-cgroup = { version = "0.3", path = "components/ax-cgroup" }
 ax-ctor-bare = { version = "0.4", path = "components/ctor_bare/ctor_bare" }
 ax-ctor-bare-macros = { version = "0.4", path = "components/ctor_bare/ctor_bare_macros" }
 ax-display = { version = "0.7", path = "os/arceos/modules/axdisplay" }
-ax-gpu = { version = "0.1", path = "os/arceos/modules/axgpu" }
-ax-drm = { version = "0.1", path = "os/arceos/modules/axdrm" }
-kdrm-core = { version = "0.1", path = "components/kdrm-core" }
-drm-kapi = { version = "0.1", path = "components/drm-kapi" }
+ax-graphics = { version = "0.1", path = "os/arceos/modules/axgraphics" }
+linux-drm-uapi = { version = "0.1", path = "components/linux-drm-uapi" }
 ax-driver = { version = "0.18", path = "drivers/ax-driver" }
 virtio-drivers = { version = "0.13.0", default-features = false }
+ax-virtio-queue = { version = "0.1", path = "drivers/virtio-queue" }
 virtio-gpu = { version = "0.1", path = "drivers/gpu/virtio-gpu" }
 ax-block = { version = "0.1", path = "fs/ax-block" }
 ax-fs-ng = { version = "0.11", path = "fs/ax-fs-ng" }
@@ -187,7 +192,7 @@ ax-input = { version = "0.7", path = "os/arceos/modules/axinput" }
 ax-io = { version = "0.7", path = "components/axio" }
 ax-ipi = { version = "0.6", path = "os/arceos/modules/axipi" }
 ax-lazyinit = { version = "0.5", path = "components/ax-lazyinit" }
-libc = { version = "0.2", default-features = false }
+libc = { version = "0.2.18", default-features = false }
 ax-linked-list-r4l = { version = "0.5", path = "components/linked_list_r4l" }
 ax-log = { version = "0.6", path = "os/arceos/modules/axlog" }
 ax-memory-addr = { version = "0.7", path = "memory/memory_addr" }
@@ -231,6 +236,7 @@ cqhci-host = { version = "0.1", path = "drivers/blk/cqhci-host" }
 
 define-simple-traits = { version = "0.3", path = "components/crate_interface/test_crates/define-simple-traits" }
 define-weak-traits = { version = "0.3", path = "components/crate_interface/test_crates/define-weak-traits" }
+fatfs = { package = "starry-fatfs", version = "0.5.0", path = "fs/fatfs", default-features = false, features = ["alloc", "lfn", "log_level_trace", "unicode"] }
 fxmac_rs = { version = "0.7", path = "drivers/net/fxmac_rs" }
 impl-simple-traits = { version = "0.3", path = "components/crate_interface/test_crates/impl-simple-traits" }
 impl-weak-partial = { version = "0.3", path = "components/crate_interface/test_crates/impl-weak-partial" }
@@ -251,12 +257,13 @@ pcie = { version = "0.7", path = "drivers/pci/pcie" }
 rd-net = { version = "0.3", path = "drivers/net/rd-net" }
 rdif-audio = { version = "0.2", path = "drivers/interface/rdif-audio" }
 rdif-base = { version = "0.9", path = "drivers/interface/rdif-base" }
+rdif-blit = { version = "0.1", path = "drivers/interface/rdif-blit" }
 rdif-block = { version = "0.13", path = "drivers/interface/rdif-block" }
 rdif-clk = { version = "0.5", path = "drivers/interface/rdif-clk" }
 rdif-cpufreq = { version = "0.1", path = "drivers/interface/rdif-cpufreq" }
 rdif-def = { version = "0.4", path = "drivers/interface/rdif-def" }
 rdif-display = { version = "0.5", path = "drivers/interface/rdif-display" }
-rdif-gpu = { version = "0.1", path = "drivers/interface/rdif-gpu" }
+rdif-image = { version = "0.1", path = "drivers/interface/rdif-image" }
 rdif-eth = { version = "0.6", path = "drivers/interface/rdif-eth" }
 rdif-input = { version = "0.3", path = "drivers/interface/rdif-input" }
 rdif-intc = { version = "0.16", path = "drivers/interface/rdif-intc" }
@@ -309,6 +316,7 @@ httpboot-protocol = { version = "0.6.0", default-features = false, features = ["
 x86_vlapic = { version = "0.5", path = "virtualization/x86_vlapic" }
 page-table-generic = { version = "0.9", path = "memory/page-table-generic" }
 someboot = { version = "0.7.2", path = "platforms/someboot" }
+efi-boot = { version = "0.1", path = "components/efi-boot" }
 some-serial = { version = "0.7", path = "drivers/serial/some-serial" }
 kernutil = { path = "components/kernutil", version = "0.3" }
 ranges-ext = { version = "0.6", path = "memory/ranges-ext" }
@@ -316,35 +324,64 @@ somehal-macros = { path = "platforms/somehal-macros", version = "0.1" }
 somehal = { version = "0.11.3", path = "platforms/somehal" }
 
 # External crates
+aarch64-cpu = "11.2"
+addr2line = "0.27"
+bit_field = "0.10"
+bitfield-struct = "0.13"
+bitmaps = { version = "3.2.1", default-features = false }
+bytemuck = { version = "1.24", default-features = false }
+clap = "4.6"
+convert_case = "0.12"
+darling = "0.24"
+enum_dispatch = "0.3.13"
+flatten_objects = "0.2.4"
+hashbrown = "0.17"
+inherit-methods-macro = "0.1"
+jkconfig = "0.2.5"
+lru = "0.19"
+nb = "1.1"
+num-align = "0.1"
+object = "0.40"
+paste = "1.0.15"
+regex = "1.12"
+ringbuf = { version = "0.4.8", default-features = false }
+slab = { version = "0.4.9", default-features = false }
+strum = { version = "0.28", default-features = false }
+tempfile = "3.8"
+tokio = "1.37"
+walkdir = "3.1"
 acpi_tables = "0.2.1"
 aes-kw = { version = "0.3.1", default-features = false, features = ["zeroize"] }
 anyhow = { version = "1.0.104", default-features = false }
 atomic-waker = { version = "1.1", default-features = false }
 bincode = "2.0.1"
 bitflags = "2.11"
-zerocopy = { version = "0.8", default-features = false }
+zerocopy = { version = "0.8.26", default-features = false }
 byte-unit = { version = "5", default-features = false, features = ["byte"] }
 derive_more = { version = "2.1", default-features = false, features = ["full"] }
-bindgen = { version = "0.72", default-features = false, features = ["runtime"] }
+bindgen = { version = "0.73", default-features = false, features = ["runtime"] }
 buddy-slab-allocator = { version = "0.6", path = "memory/buddy-slab-allocator" }
 cfg-if = "1.0"
-chrono = { version = "0.4", default-features = false }
+chrono = { version = "0.4.38", default-features = false }
 env_logger = "0.11"
 extern-trait = "0.5.0"
 futures = { version = "0.3", default-features = false }
 figment = { version = "0.10.19", default-features = false }
-getrandom = "0.3.4"
+getrandom = "0.4"
 heapless = "0.9"
 hmac = { version = "0.13.0", default-features = false, features = ["zeroize"] }
 pbkdf2 = { version = "0.13.0", default-features = false, features = ["hmac"] }
 schemars = "1.2.1"
-serde = { version = "1.0", features = ["derive"] }
+serde = { version = "1.0.204", default-features = false }
 shlex = { version = "2.0.1", default-features = false }
 prettyplease = "0.3.0"
 proc-macro2 = "1.0.107"
 quote = "1.0.47"
 rand_chacha = { version = "0.3.1", default-features = false }
 rand_core = { version = "0.6.4", default-features = false }
+
+# Match tungstenite so AxVisor can force software hashing on soft-float targets.
+sha1-websocket = { package = "sha1", version = "0.10" }
 sha1 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
 syn = "3.0.3"
 subtle = { version = "2.6.1", default-features = false }
@@ -355,13 +392,12 @@ mbarrier = "0.1"
 cvi-vdec-uapi = { version = "0.1", path = "drivers/interface/cvi-vdec-uapi" }
 lock_api = { version = "0.4", default-features = false }
 spin = { version = "0.9", default-features = false, features = ["mutex", "spin_mutex", "rwlock", "once", "lazy"] }
-printf-compat = { version = "0.4", default-features = false }
 spinning_top = { version = "0.3", default-features = false }
-log = "0.4"
+log = "0.4.21"
 loom = "0.7.2"
-# FIT ramdisks need a load property for Rockchip U-Boot (drivercraft/ostool#207).
-# HTTP Boot uploads must use the v7 protocol expected by ostool-server 0.10.
-ostool = { version = "0.32.0" }
+# Remote U-Boot sessions use the WebSocket endpoint in ostool-server 0.11.
+ostool = "0.33.2"
+ostool-service = "0.1.1"
 riscv = { version = "0.16.1", default-features = false }
 sbi-rt = { version = "0.0.4", default-features = false }
 uefi = "0.37.0"

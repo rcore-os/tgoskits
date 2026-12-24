@@ -223,6 +223,7 @@ impl sdmmc_host::SdMmcHost for Cv181xSdhci {
     }
 }
 
+/// In-flight SDHCI bus request and its deferred CV181x board action.
 pub struct BusRequest {
     state: BusRequestState,
 }

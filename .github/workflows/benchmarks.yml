@@ -25,6 +25,7 @@ jobs:
     outputs:
       revision: ${{ steps.revision.outputs.sha }}
       prepare_matrix: ${{ steps.matrix.outputs.prepare_matrix }}
+      arceos_performance_matrix: ${{ steps.matrix.outputs.arceos_performance_matrix }}
       axvisor_performance_matrix: ${{ steps.matrix.outputs.axvisor_performance_matrix }}
       starry_performance_matrix: ${{ steps.matrix.outputs.starry_performance_matrix }}
       starry_board_performance_matrix: ${{ steps.matrix.outputs.starry_board_performance_matrix }}
@@ -57,6 +58,17 @@ jobs:
       matrix_json: ${{ needs.plan.outputs.prepare_matrix }}
       save_cache: ${{ github.event_name == 'schedule' }}
 
+  arceos_performance:
+    name: ArceOS Performance
+    needs: [plan]
+    if: always() && needs.plan.result == 'success'
+    uses: ./.github/workflows/reusable-check-matrix.yml
+    with:
+      checkout_ref: ${{ needs.plan.outputs.revision }}
+      matrix_json: ${{ needs.plan.outputs.arceos_performance_matrix }}
+      fail_fast: false
+      save_cache: ${{ github.event_name == 'schedule' }}
+
   axvisor_performance:
     name: AxVisor Performance
     needs: [plan]
@@ -82,7 +94,6 @@ jobs:
       fail_fast: false
       save_cache: ${{ github.event_name == 'schedule' }}
     secrets:
-      CLAW_API_KEY: ${{ secrets.CLAW_API_KEY }}
       STARRY_WIFI_SSID: ${{ secrets.STARRY_WIFI_SSID }}
       STARRY_WIFI_PASSWORD: ${{ secrets.STARRY_WIFI_PASSWORD }}
 
@@ -100,7 +111,6 @@ jobs:
       fail_fast: false
       save_cache: ${{ github.event_name == 'schedule' }}
     secrets:
-      CLAW_API_KEY: ${{ secrets.CLAW_API_KEY }}
       STARRY_WIFI_SSID: ${{ secrets.STARRY_WIFI_SSID }}
       STARRY_WIFI_PASSWORD: ${{ secrets.STARRY_WIFI_PASSWORD }}
 
@@ -110,6 +120,7 @@ jobs:
     needs:
       - plan
       - prepare
+      - arceos_performance
       - axvisor_performance
       - starry_performance
       - starry_board_performance
@@ -119,6 +130,15 @@ jobs:
         uses: actions/checkout@v6
         with:
           ref: ${{ needs.plan.outputs.revision || github.sha }}
+
+      - name: Download ArceOS performance reports
+        if: always()
+        uses: actions/download-artifact@v8
+        with:
+          pattern: arceos-nightly-performance-*
+          path: ${{ runner.temp }}/performance-reports
+          merge-multiple: true
+        continue-on-error: true
 
       - name: Download AxVisor performance reports
         if: always()
@@ -164,12 +184,14 @@ jobs:
           stages: |
             Plan=${{ needs.plan.result }}
             Prepare=${{ needs.prepare.result }}
+            ArceOS performance=${{ needs.arceos_performance.result }}
             AxVisor performance=${{ needs.axvisor_performance.result }}
             Starry performance=${{ needs.starry_performance.result }}
             Starry board performance=${{ needs.starry_board_performance.result }}
           required-stages: |
             Plan
             Prepare
+            ArceOS performance
             AxVisor performance
             Starry performance
             Starry board performance
@@ -181,11 +203,13 @@ jobs:
       github.repository == 'rcore-os/tgoskits' &&
       github.event_name == 'schedule' &&
       needs.plan.result == 'success' &&
+      needs.arceos_performance.result == 'success' &&
       needs.axvisor_performance.result == 'success' &&
       needs.starry_performance.result == 'success' &&
       needs.starry_board_performance.result == 'success'
     needs:
       - plan
+      - arceos_performance
       - axvisor_performance
       - starry_performance
       - starry_board_performance
@@ -198,6 +222,13 @@ jobs:
         uses: actions/checkout@v6
         with:
           ref: ${{ needs.plan.outputs.revision }}
+
+      - name: Download ArceOS performance reports
+        uses: actions/download-artifact@v8
+        with:
+          pattern: arceos-nightly-performance-*
+          path: ${{ runner.temp }}/arceos-performance-reports
+          merge-multiple: true
 
       - name: Download AxVisor performance reports
         if: needs.axvisor_performance.result == 'success'
@@ -227,6 +258,7 @@ jobs:
       - name: Collect benchmark updates
         id: updates
         env:
+          ARCEOS_REPORTS: ${{ runner.temp }}/arceos-performance-reports
           AXVISOR_REPORTS: ${{ runner.temp }}/axvisor-performance-reports
           STARRY_REPORTS: ${{ runner.temp }}/starry-performance-reports
           INCLUDE_AXVISOR: ${{ needs.axvisor_performance.result == 'success' }}
@@ -238,6 +270,7 @@ jobs:
           mkdir -p "${output}"
           args=(
             --output-dir "${output}"
+            --source "arceos=${ARCEOS_REPORTS}"
           )
           if [ "${INCLUDE_AXVISOR}" = "true" ]; then
             args+=(--source "axvisor=${AXVISOR_REPORTS}")
@@ -246,6 +279,7 @@ jobs:
             args+=(--source "starry=${STARRY_REPORTS}")
           fi
           uv run --python 3.13 --no-project python3 scripts/test/ci_perf_updates.py "${args[@]}"
+          test -s "${output}/arceos.json"
 
       - name: Upload benchmark updates
         if: steps.updates.outputs.has_updates == 'true'

@@ -37,6 +37,85 @@ html[data-theme='dark'] {
   --ifm-color-primary-lightest: #ccfbf1;
 }
 
+/* Benchmark page: status colours and chart series colours, per theme. */
+:root {
+  --bench-surface: var(--ifm-background-surface-color);
+  --bench-sunken: #f6f8fa;
+  --bench-border: var(--site-border);
+  --bench-border-strong: var(--ifm-color-emphasis-300);
+  --bench-muted: var(--site-muted);
+  --bench-page: #ffffff;
+  --bench-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 12px 28px -24px rgba(15, 23, 42, 0.3);
+  --bench-accent-soft: color-mix(in srgb, var(--site-accent) 10%, transparent);
+  --bench-grid: #e2e8f0;
+  --bench-improved: #15803d;
+  --bench-improved-soft: #ecfdf5;
+  --bench-improved-border: #a7f3d0;
+  --bench-watch: #b45309;
+  --bench-watch-soft: #fffbeb;
+  --bench-watch-border: #fde68a;
+  --bench-regressed: #b91c1c;
+  --bench-regressed-soft: #fef2f2;
+  --bench-regressed-border: #fecaca;
+  /* "No change" is quiet, so it is a light grey; its text keeps a darker
+     grey so badges and numbers stay readable. "Absent" is the lightest grey:
+     nothing was measured. */
+  --bench-stable: #94a3b8;
+  --bench-stable-text: #64748b;
+  --bench-stable-soft: #f8fafc;
+  --bench-stable-border: #cbd5e1;
+  --bench-neutral: #cbd5e1;
+  --bench-neutral-text: #6b7280;
+  --bench-neutral-soft: #f8fafc;
+  --bench-neutral-border: #cbd5e1;
+  --bench-series-1: #0f766e;
+  /* Reference line of another system, e.g. rust-shyper. */
+  --bench-compare: #7c3aed;
+  --bench-series-2: #4338ca;
+  --bench-series-3: #0284c7;
+  --bench-series-4: #7c3aed;
+  --bench-series-5: #c026d3;
+  --bench-series-6: #ea580c;
+  --bench-series-7: #475569;
+  --bench-series-8: #65a30d;
+}
+
+html[data-theme='dark'] {
+  --bench-sunken: #161b22;
+  --bench-border: #2b313a;
+  --bench-border-strong: #3d4550;
+  --bench-page: #1b1b1d;
+  --bench-shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 14px 30px -24px rgba(0, 0, 0, 0.8);
+  --bench-accent-soft: color-mix(in srgb, var(--site-accent) 16%, transparent);
+  --bench-grid: #262c35;
+  --bench-improved: #4ade80;
+  --bench-improved-soft: rgba(74, 222, 128, 0.12);
+  --bench-improved-border: rgba(74, 222, 128, 0.35);
+  --bench-watch: #fbbf24;
+  --bench-watch-soft: rgba(251, 191, 36, 0.12);
+  --bench-watch-border: rgba(251, 191, 36, 0.35);
+  --bench-regressed: #f87171;
+  --bench-regressed-soft: rgba(248, 113, 113, 0.12);
+  --bench-regressed-border: rgba(248, 113, 113, 0.35);
+  --bench-stable: #8b98a9;
+  --bench-stable-text: #cbd5e1;
+  --bench-stable-soft: rgba(154, 166, 181, 0.14);
+  --bench-stable-border: rgba(154, 166, 181, 0.35);
+  --bench-neutral: #cbd5e1;
+  --bench-neutral-text: #9ca3af;
+  --bench-neutral-soft: rgba(203, 213, 225, 0.12);
+  --bench-neutral-border: rgba(203, 213, 225, 0.3);
+  --bench-series-1: #2dd4bf;
+  --bench-compare: #a78bfa;
+  --bench-series-2: #818cf8;
+  --bench-series-3: #38bdf8;
+  --bench-series-4: #a78bfa;
+  --bench-series-5: #e879f9;
+  --bench-series-6: #fb923c;
+  --bench-series-7: #94a3b8;
+  --bench-series-8: #a3e635;
+}
+
 .navbar__brand {
   gap: 0.5rem;
 }

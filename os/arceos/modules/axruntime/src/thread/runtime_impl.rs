@@ -104,6 +104,7 @@ impl_task_runtime! {
             if cpu != unsafe { Self::current_cpu_id() } {
                 return RuntimeStatus::InvalidArgument;
             }
+            ax_hal::irq::reopen_global_irq_target(ax_hal::irq::CpuId(cpu.as_u32() as usize));
             crate::clock_event_runtime::init_timer();
             RuntimeStatus::Success
         }
@@ -113,6 +114,9 @@ impl_task_runtime! {
             // remote admission has closed.
             if cpu != unsafe { Self::current_cpu_id() } {
                 return RuntimeStatus::InvalidArgument;
+            }
+            if ax_hal::irq::close_global_irq_target(ax_hal::irq::CpuId(cpu.as_u32() as usize)).is_err() {
+                return RuntimeStatus::Busy;
             }
             // Global TLB quarantine retains its own frames until acknowledged.
             // Its retries belong to ordinary MM mutation/reclaim paths: taking

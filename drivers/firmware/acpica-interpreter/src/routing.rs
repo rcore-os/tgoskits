@@ -2,18 +2,28 @@
 use alloc::{format, string::String, vec::Vec};
 
 use crate::{BAD_PARAMETER, Engine, NO_MEMORY, SUPPORT, Status, Value};
+
+/// One decoded PCI interrupt routing entry from an ACPI `_PRT` package.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Route {
+    /// PCI device number in the range `0..=31`.
     pub device: u16,
+    /// PCI function number `0..=7`, or `0xffff` for all functions.
     pub function: u16,
+    /// Zero-based interrupt pin (`0` = INTA through `3` = INTD).
     pub pin: u8,
+    /// Resolved global system interrupt number.
     pub gsi: u32,
+    /// True when the interrupt is active-low; false when active-high.
     pub active_low: bool,
 }
 /// A firmware-described bus; parent is the upstream bridge BDF.
 pub struct Scope {
+    /// PCI bus number described by this routing scope.
     pub number: u8,
+    /// Upstream bridge `(bus, device, function)`, or `None` for a root bus.
     pub parent: Option<(u8, u8, u8)>,
+    /// `_PRT` entries for this bus.
     pub routes: Vec<Route>,
 }
 /// Resolve exact/wildcard functions, then swizzle only across scopes lacking
@@ -56,6 +66,13 @@ pub fn resolve(
     }
     None
 }
+
+/// Parses an AML `_PRT` package into validated PCI routes.
+///
+/// Relative interrupt-link sources are resolved through `link(source, index)`
+/// to `(gsi, active_low)`. Direct sources use the package index as their GSI.
+/// Returns [`BAD_PARAMETER`] for malformed or duplicate entries and
+/// [`NO_MEMORY`] if result allocation fails.
 pub fn parse(
     value: Value,
     mut link: impl FnMut(&str, u32) -> Result<(u32, bool), Status>,
@@ -113,6 +130,10 @@ pub fn parse(
     Ok(routes)
 }
 impl Engine {
+    /// Evaluates `{parent}._PRT` and resolves enabled PCI interrupt links.
+    ///
+    /// Returns `SUPPORT` when an entry selects a nonzero descriptor index or
+    /// references an inactive, unprogrammed, or non-`PNP0C0F` interrupt link.
     pub fn pci_routes(&self, parent: &str) -> Result<Vec<Route>, Status> {
         parse(
             self.evaluate(&format!("{parent}._PRT"), &[])?,

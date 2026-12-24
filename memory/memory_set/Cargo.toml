@@ -13,5 +13,14 @@ license = "Apache-2.0"
 [dependencies]
 ax-memory-addr = { workspace = true }
 thiserror.workspace = true
+vstd = { version = "=0.0.0-2026-12-20-0236", default-features = false, features = ["alloc"], optional = true }
 
 [features]
+default = []
+verus = ["dep:vstd"]
+
+[package.metadata.verus]
+verify = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }

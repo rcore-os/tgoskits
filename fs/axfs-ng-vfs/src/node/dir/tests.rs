@@ -1,233 +1,353 @@
 //! Deterministic backend interleavings exercise the actual DirNode cache.
 
-use alloc::{boxed::Box, string::String, sync::Arc};
+use alloc::{string::String, sync::Arc};
 use core::{
     any::Any,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    mem,
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use hashbrown::HashMap;
 
 use super::*;
-use crate::{FilesystemOps, Metadata, MetadataUpdate, Reference, StatFs};
+use crate::{
+    AccessPolicy, FileNode, Filesystem, FilesystemOps, Location, Metadata, MetadataUpdate,
+    Mountpoint, NamespaceAccess, NamespaceWrite, Reference, VfsDomain,
+    tree::{SimpleFile, SimpleFs},
+};
 
 #[test]
-fn missing_names_are_cached_without_evicting_positive_owners() {
-    let (directory, backend) = fixture();
-    let child = create_directory(&directory, "present");
-    child.user_data().insert(42_u32);
-    assert_missing(&directory, "missing");
-    let before = backend.lookups.load(Ordering::Relaxed);
-    assert_missing(&directory, "missing");
-    assert_eq!(backend.lookups.load(Ordering::Relaxed), before);
-
-    for index in 0..1024 {
-        assert_missing(&directory, &alloc::format!("missing-{index}"));
-    }
-    let before = backend.lookups.load(Ordering::Relaxed);
-    assert_missing(&directory, "missing");
-    assert_eq!(backend.lookups.load(Ordering::Relaxed), before + 1);
-    let cached = directory.lookup("present").unwrap();
-    assert!(cached.ptr_eq(&child));
-    assert_eq!(*cached.user_data().get::<u32>().unwrap(), 42);
-}
-
-#[test]
-fn non_not_found_errors_are_never_cached() {
-    let (directory, backend) = fixture();
-    for error in [
-        VfsError::Io,
-        VfsError::PermissionDenied,
-        VfsError::InvalidData,
-    ] {
-        *backend.lookup_error.lock() = error;
-        let before = backend.lookups.load(Ordering::Relaxed);
-        for _ in 0..2 {
-            assert!(matches!(directory.lookup("missing"), Err(actual) if actual == error));
-        }
-        assert_eq!(backend.lookups.load(Ordering::Relaxed), before + 2);
-    }
-}
-
-#[test]
-fn opted_out_and_uncacheable_directories_revalidate_missing_names() {
-    for policy in [CachePolicy::PositiveOnly, CachePolicy::Disabled] {
-        let backend = Arc::new(ScriptedDirectory {
-            policy,
-            ..Default::default()
-        });
-        let directory = DirNode::new(backend.clone());
-        assert_missing(&directory, "missing");
-        assert_missing(&directory, "missing");
-        assert_eq!(backend.lookups.load(Ordering::Relaxed), 2);
-    }
-}
-
-#[test]
-fn mixed_directory_revalidates_only_dynamic_children() {
-    let backend = Arc::new(ScriptedDirectory {
-        policy: CachePolicy::Mixed,
-        ..Default::default()
-    });
-    let directory = DirNode::new(backend.clone());
-    let stable = create_directory(&directory, "stable");
-    create_directory(&directory, "volatile");
-
-    assert!(directory.lookup("stable").unwrap().ptr_eq(&stable));
-    assert!(directory.lookup("stable").unwrap().ptr_eq(&stable));
-    assert_eq!(backend.lookups.load(Ordering::Relaxed), 0);
-
-    assert!(directory.lookup_cache("volatile").is_none());
-    directory.lookup("volatile").unwrap();
-    directory.lookup("volatile").unwrap();
-    assert_missing(&directory, "volatile-missing");
-    assert_missing(&directory, "volatile-missing");
-    assert_eq!(backend.lookups.load(Ordering::Relaxed), 4);
-}
-
-#[test]
-fn stale_missing_lookup_cannot_hide_a_completed_create() {
-    let (directory, backend) = fixture();
-    let changed = directory.clone();
-    *backend.after_lookup.lock() = Some(Box::new(move || {
-        create_directory(&changed, "created");
-    }));
-    assert_missing(&directory, "created");
-    assert!(directory.lookup("created").is_ok());
-}
-
-#[test]
-fn cache_clear_rejects_an_in_flight_positive_lookup() {
-    let (directory, backend) = fixture();
-    let child = create_directory(&directory, "present");
-    directory.clear_cached_entries();
-    let changed = directory.clone();
-    *backend.after_lookup.lock() = Some(Box::new(move || changed.clear_cached_entries()));
-    assert!(directory.lookup("present").unwrap().ptr_eq(&child));
-    assert!(directory.lookup_cache("present").is_none());
-}
-
-#[test]
-fn cache_clear_rejects_an_in_flight_missing_lookup() {
-    let (directory, backend) = fixture();
-    let changed = directory.clone();
-    *backend.after_lookup.lock() = Some(Box::new(move || changed.clear_cached_entries()));
-    assert_missing(&directory, "missing");
-    assert_missing(&directory, "missing");
-    assert_eq!(backend.lookups.load(Ordering::Relaxed), 2);
-}
-
-#[test]
-fn failed_mutation_invalidates_missing_results_without_losing_positive_owners() {
-    let (directory, backend) = fixture();
-    let preserved = create_directory(&directory, "preserved");
-    assert_missing(&directory, "created");
-    backend.fail_after_create.store(true, Ordering::Relaxed);
+fn readonly_publication_respects_active_namespace_writes() {
+    let fs = scripted_transaction_fs(&VfsDomain::new());
+    let mount = Mountpoint::new_root(&fs);
+    let alias = Mountpoint::new_root(&fs);
+    let writer = mount.reserve_namespace_write().unwrap();
+    assert_eq!(mount.set_readonly(true), Err(VfsError::ResourceBusy));
+    assert_eq!(
+        alias.set_filesystem_readonly(true),
+        Err(VfsError::ResourceBusy)
+    );
+    let before = alias.mount_options();
+    assert_eq!(
+        alias.remount_filesystem(true, |options| options
+            .flags
+            .insert(crate::MountFlags::NO_EXEC)),
+        Err(VfsError::ResourceBusy)
+    );
+    assert_eq!(alias.mount_options(), before);
+    alias.set_readonly(true).unwrap();
+    assert!(!mount.is_readonly());
+    drop(writer);
+    alias.set_filesystem_readonly(true).unwrap();
     assert!(matches!(
-        directory.create(
-            "created",
-            CreateSpec::Directory,
-            CreateAttr::new(NodePermission::default(), 0, 0)
+        mount.reserve_namespace_write(),
+        Err(VfsError::ReadOnlyFilesystem)
+    ));
+}
+
+#[test]
+fn domain_writer_publishes_committed_rename_and_quarantines_uncertain_removal() {
+    struct ProtectEntry<'a>(&'a DirEntry);
+    impl AccessPolicy for ProtectEntry<'_> {
+        fn check_access(&self, _: &Location, _: NodePermission) -> VfsResult {
+            Ok(())
+        }
+
+        fn check_sticky_delete(&self, _: &Location, entry: &Location) -> VfsResult {
+            if entry.entry().ptr_eq(self.0) {
+                Err(VfsError::OperationNotPermitted)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn check_hard_link(&self, _: &Location) -> VfsResult {
+            Ok(())
+        }
+    }
+
+    let domain = VfsDomain::new();
+    let fs = scripted_transaction_fs(&domain);
+    let root = Mountpoint::new_root(&fs).root_location();
+    let attr = CreateAttr::new(NodePermission::default(), 0, 0);
+    let source = root.create("before", CreateSpec::Regular, attr).unwrap();
+    let replaced = root.create("after", CreateSpec::Regular, attr).unwrap();
+    source.user_data().insert(42_u32);
+    let uncertain = root
+        .create("uncertain", CreateSpec::Directory, attr)
+        .unwrap();
+    let held = uncertain
+        .create("held", CreateSpec::Directory, attr)
+        .unwrap();
+    let leaf = held.create("leaf", CreateSpec::Regular, attr).unwrap();
+    let mount = held.mount(&scripted_transaction_fs(&domain)).unwrap();
+    let mounted_root = mount.root_location();
+    let dir = root.entry().as_dir().unwrap();
+    let backend = dir.downcast::<ScriptedDirectory>().unwrap();
+    let before = backend.lookups.load(Ordering::Relaxed);
+
+    let mut txn = domain.write_namespace();
+    assert!(matches!(
+        root.rename_checked_in(
+            &mut txn,
+            "before",
+            (&root, "after"),
+            RenameOptions::REPLACE,
+            &ProtectEntry(replaced.entry()),
         ),
+        Err(VfsError::OperationNotPermitted)
+    ));
+    for (name, original) in [("before", &source), ("after", &replaced)] {
+        assert!(
+            root.lookup_no_follow_in(txn.access(), name)
+                .unwrap()
+                .ptr_eq(original)
+        );
+    }
+    let moved = root
+        .rename_in(&mut txn, "before", &root, "after", RenameOptions::REPLACE)
+        .unwrap();
+    assert_eq!(moved.status, Err(VfsError::StorageFull));
+    assert!(matches!(moved.effect.source, SlotAfter::Absent));
+    assert!(matches!(moved.effect.target, SlotAfter::Source));
+    assert_eq!(
+        backend.lookups.load(Ordering::Relaxed),
+        before,
+        "do not rediscover identity"
+    );
+    assert!(
+        matches!(source.entry().position(), crate::DentryPosition::Linked { name, .. } if name.as_ref() == "after")
+    );
+    assert!(!replaced.entry().is_linked());
+    assert!(matches!(
+        root.lookup_no_follow_in(txn.access(), "before"),
+        Err(VfsError::NotFound)
+    ));
+    dir.clear_cached_entries();
+    assert!(
+        root.lookup_no_follow_in(txn.access(), "after")
+            .unwrap()
+            .ptr_eq(&source)
+    );
+    let removed = root.unlink_in(&mut txn, "after", false);
+    assert!(matches!(removed.effect, RemoveEffect::Indeterminate));
+    assert_eq!(removed.status, Err(VfsError::Io));
+    held.validate_namespace_origin_in(txn.access()).unwrap();
+    mounted_root
+        .validate_namespace_origin_in(txn.access())
+        .unwrap();
+    let removed = root.unlink_in(&mut txn, "uncertain", true);
+    assert!(matches!(removed.effect, RemoveEffect::Indeterminate));
+    assert_eq!(removed.status, Err(VfsError::Io));
+
+    // Deliberately probe the component primitive without authorizing `held`
+    // as a starting point. It can still see a local child, but neither
+    // the origin proof nor final mutation may authorize that ancestry.
+    assert!(
+        held.lookup_no_follow_in(txn.access(), "leaf")
+            .unwrap()
+            .ptr_eq(&leaf)
+    );
+    assert_eq!(
+        held.validate_namespace_origin_in(txn.access()),
+        Err(VfsError::Io)
+    );
+    assert_eq!(
+        mounted_root.validate_namespace_origin_in(txn.access()),
+        Err(VfsError::Io)
+    );
+    for parent in [&held, &mounted_root] {
+        let denied = parent.create_in(&mut txn, "not-created", CreateSpec::Regular, attr);
+        assert!(matches!(denied.effect, InstallEffect::Unchanged));
+        assert_eq!(denied.status, Err(VfsError::Io));
+    }
+    drop(txn);
+
+    dir.clear_cached_entries();
+    assert!(matches!(
+        source.entry().position(),
+        crate::DentryPosition::Indeterminate { .. }
+    ));
+    assert_eq!(source.absolute_path(), Err(VfsError::Io));
+    assert!(matches!(root.lookup_no_follow("after"), Err(VfsError::Io)));
+    assert!(matches!(
+        root.create("after", CreateSpec::Regular, attr),
         Err(VfsError::Io)
     ));
-    assert!(directory.lookup("created").is_ok());
-    assert!(directory.lookup("preserved").unwrap().ptr_eq(&preserved));
+    assert_eq!(*source.user_data().get::<u32>().unwrap(), 42);
+    assert!(matches!(held.lookup_no_follow("leaf"), Err(VfsError::Io)));
+    assert!(matches!(
+        held.entry().as_dir().unwrap().lookup("leaf"),
+        Err(VfsError::Io)
+    ));
+    assert!(matches!(
+        mounted_root.lookup_no_follow("leaf"),
+        Err(VfsError::Io)
+    ));
+    mounted_root.detach_mount().unwrap();
+    for location in [&held, &uncertain, &root] {
+        let backend = location
+            .entry()
+            .as_dir()
+            .unwrap()
+            .downcast::<ScriptedDirectory>()
+            .unwrap();
+        let retired = mem::take(&mut *backend.entries.lock());
+        drop(retired);
+    }
 }
 
+fn scripted_transaction_fs(domain: &Arc<VfsDomain>) -> Filesystem {
+    SimpleFs::new_with(domain, "effects".into(), 0, move |fs| {
+        Arc::new(move |_| ScriptedDirectory::new(&fs))
+    })
+}
 #[test]
-fn successful_create_replaces_a_cached_missing_name() {
-    let (directory, _) = fixture();
-    assert_missing(&directory, "created");
-    let child = create_directory(&directory, "created");
-    assert!(directory.lookup("created").unwrap().ptr_eq(&child));
+fn shared_native_slot_revalidation_retires_only_the_old_view_binding() {
+    let domain = VfsDomain::new();
+    let initial = Arc::new(());
+    let native = Arc::new(RawSpinLock::new(Some(initial.clone())));
+    let view = || {
+        let native = native.clone();
+        let fs = SimpleFs::new_with(&domain, "shared-slot".into(), 0, move |fs| {
+            Arc::new(move |this| {
+                Arc::new(SharedSlotView {
+                    fs: fs.clone(),
+                    this,
+                    native: native.clone(),
+                })
+            })
+        });
+        Mountpoint::new_root(&fs).root_location()
+    };
+    let left = view();
+    let right = view();
+    let left_old = left.lookup_no_follow("slot").unwrap().entry().downgrade();
+    let right_old = right.lookup_no_follow("slot").unwrap();
+    // The root is stable, but a resident native slot still needs its owner.
+    let epoch = domain.stable_epoch();
+    assert!(right.has_stable_origin(&domain, epoch));
+    assert!(!right_old.has_stable_origin(&domain, epoch));
+    assert!(right.lookup_cached_at("slot", epoch).is_none());
+    right.entry().as_dir().unwrap().clear_cached_entries();
+    assert!(right.lookup_no_follow("slot").unwrap().ptr_eq(&right_old));
+
+    // Model a native writer acting through another view of the same slot.
+    {
+        let _txn = domain.write_namespace();
+        assert!(!right.has_stable_origin(&domain, epoch));
+        assert!(!right.has_stable_origin(&domain, domain.namespace_epoch()));
+        let removed = native.lock().take();
+        assert!(Arc::ptr_eq(&removed.unwrap(), &initial));
+    }
+    let read = domain.read_namespace();
+    assert!(matches!(
+        left.lookup_no_follow_in(read.access(), "slot"),
+        Err(VfsError::NotFound)
+    ));
+    assert!(left_old.upgrade().is_some_and(|old| !old.is_linked()));
+    drop(read);
+    assert!(
+        left_old.upgrade().is_none(),
+        "retirement runs after the read gate is released"
+    );
+
+    let replacement = Arc::new(());
+    {
+        let _txn = domain.write_namespace();
+        *native.lock() = Some(replacement.clone());
+    }
+    let read = domain.read_namespace();
+    assert_eq!(
+        right_old.validate_namespace_origin_in(read.access()),
+        Err(VfsError::NotFound)
+    );
+    assert!(!right_old.entry().is_linked());
+    let right_new = right.lookup_no_follow_in(read.access(), "slot").unwrap();
+    assert!(!right_new.ptr_eq(&right_old));
+    assert!(Arc::ptr_eq(
+        &*right_new.user_data().get::<Arc<()>>().unwrap(),
+        &replacement
+    ));
+    assert!(Arc::ptr_eq(
+        &*right_old.user_data().get::<Arc<()>>().unwrap(),
+        &initial
+    ));
 }
 
-#[test]
-fn a_second_directory_alias_invalidates_cached_missing_names() {
-    let (directory, backend) = fixture();
-    let alias = DirNode::new(backend);
-    assert_missing(&directory, "created");
-    let child = create_directory(&alias, "created");
-    assert!(directory.lookup("created").unwrap().ptr_eq(&child));
+struct SharedSlotView {
+    fs: Arc<SimpleFs>,
+    this: crate::WeakDirEntry,
+    native: Arc<RawSpinLock<Option<Arc<()>>>>,
 }
 
-#[test]
-fn unavailable_generation_forces_authoritative_lookup() {
-    let (directory, backend) = fixture();
-    assert_missing(&directory, "missing");
-    *backend.generation.lock() = Ok(None);
-    let before = backend.lookups.load(Ordering::Relaxed);
-    assert_missing(&directory, "missing");
-    assert_missing(&directory, "missing");
-    assert_eq!(backend.lookups.load(Ordering::Relaxed), before + 2);
-    *backend.generation.lock() = Err(VfsError::Io);
-    assert!(matches!(directory.lookup("missing"), Err(VfsError::Io)));
+impl NodeOps for SharedSlotView {
+    fn inode(&self) -> u64 {
+        1
+    }
+    fn metadata(&self) -> VfsResult<Metadata> {
+        Err(VfsError::Unsupported)
+    }
+    fn update_metadata(&self, _: MetadataUpdate) -> VfsResult<()> {
+        Err(VfsError::Unsupported)
+    }
+    fn filesystem(&self) -> &dyn FilesystemOps {
+        self.fs.as_ref()
+    }
+    fn sync(&self, _: bool) -> VfsResult<()> {
+        Ok(())
+    }
+    fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
 }
 
-#[test]
-fn an_alias_mutation_during_lookup_prevents_negative_publication() {
-    let (directory, backend) = fixture();
-    let alias = DirNode::new(backend.clone());
-    *backend.after_lookup.lock() = Some(Box::new(move || {
-        create_directory(&alias, "created");
-    }));
-    assert_missing(&directory, "created");
-    assert!(directory.lookup("created").is_ok());
-}
-
-fn fixture() -> (Arc<DirNode>, Arc<ScriptedDirectory>) {
-    let backend = Arc::new(ScriptedDirectory::default());
-    (Arc::new(DirNode::new(backend.clone())), backend)
-}
-
-fn create_directory(directory: &DirNode, name: &str) -> DirEntry {
-    directory
-        .create(
-            name,
-            CreateSpec::Directory,
-            CreateAttr::new(NodePermission::default(), 0, 0),
-        )
-        .unwrap()
-}
-
-fn assert_missing(directory: &DirNode, name: &str) {
-    assert!(matches!(directory.lookup(name), Err(VfsError::NotFound)));
-}
-
-#[derive(Default)]
-enum CachePolicy {
-    #[default]
-    PositiveAndNegative,
-    PositiveOnly,
-    Disabled,
-    Mixed,
+impl DirNodeOps for SharedSlotView {
+    fn read_dir(&self, _: DirectoryCursor, _: &mut dyn DirEntrySink) -> VfsResult<usize> {
+        Err(VfsError::Unsupported)
+    }
+    fn namespace_lookup_policy(&self, _: &str) -> NamespaceLookupPolicy {
+        NamespaceLookupPolicy::Revalidate
+    }
+    fn lookup_in(&self, _: NamespaceAccess<'_>, key: &NameKey) -> VfsResult<DirEntry> {
+        let owner = self.native.lock().clone().ok_or(VfsError::NotFound)?;
+        let entry = DirEntry::new_file(
+            FileNode::new(SimpleFile::new_regular(self.fs.clone(), || Ok(""))),
+            Reference::new(Some(self.this.upgrade().unwrap()), key.as_str().into()),
+        );
+        entry.user_data().insert(owner);
+        Ok(entry)
+    }
+    fn revalidate_child_in(
+        &self,
+        _: NamespaceAccess<'_>,
+        _: &NameKey,
+        expected: &DirEntry,
+    ) -> VfsResult<bool> {
+        let expected = expected.user_data().get::<Arc<()>>().unwrap();
+        Ok(self
+            .native
+            .lock()
+            .as_ref()
+            .is_some_and(|owner| Arc::ptr_eq(owner, &expected)))
+    }
 }
 
 struct ScriptedDirectory {
+    fs: Arc<SimpleFs>,
     entries: RawSpinLock<HashMap<String, DirEntry>>,
     lookups: AtomicUsize,
-    lookup_error: RawSpinLock<VfsError>,
-    after_lookup: RawSpinLock<Option<Box<dyn FnOnce() + Send>>>,
-    fail_after_create: AtomicBool,
-    policy: CachePolicy,
-    generation: RawSpinLock<VfsResult<Option<u64>>>,
 }
 
-impl Default for ScriptedDirectory {
-    fn default() -> Self {
-        Self {
+impl ScriptedDirectory {
+    fn new(fs: &Arc<SimpleFs>) -> Arc<Self> {
+        Arc::new(Self {
+            fs: fs.clone(),
             entries: RawSpinLock::new(HashMap::new()),
             lookups: AtomicUsize::new(0),
-            lookup_error: RawSpinLock::new(VfsError::NotFound),
-            after_lookup: RawSpinLock::new(None),
-            fail_after_create: AtomicBool::new(false),
-            policy: CachePolicy::default(),
-            generation: RawSpinLock::new(Ok(Some(0))),
-        }
+        })
     }
 }
-
 impl NodeOps for ScriptedDirectory {
     fn inode(&self) -> u64 {
         1
@@ -239,7 +359,7 @@ impl NodeOps for ScriptedDirectory {
         Err(VfsError::Unsupported)
     }
     fn filesystem(&self) -> &dyn FilesystemOps {
-        &ScriptedFilesystem
+        self.fs.as_ref()
     }
     fn sync(&self, _: bool) -> VfsResult<()> {
         Ok(())
@@ -250,94 +370,78 @@ impl NodeOps for ScriptedDirectory {
 }
 
 impl DirNodeOps for ScriptedDirectory {
-    fn is_cacheable(&self) -> bool {
-        !matches!(self.policy, CachePolicy::Disabled)
-    }
-    fn is_cacheable_child(&self, name: &str) -> bool {
-        self.is_cacheable()
-            && !(matches!(self.policy, CachePolicy::Mixed) && name.starts_with("volatile"))
-    }
-    fn negative_cache_generation(&self) -> VfsResult<Option<u64>> {
-        if matches!(self.policy, CachePolicy::PositiveOnly) {
-            Ok(None)
-        } else {
-            *self.generation.lock()
-        }
-    }
-
-    fn lookup(&self, name: crate::path::ValidatedName<'_>) -> VfsResult<DirEntry> {
-        let name = name.as_str();
+    fn lookup_in(&self, _: NamespaceAccess<'_>, key: &NameKey) -> VfsResult<DirEntry> {
         self.lookups.fetch_add(1, Ordering::Relaxed);
-        let result = self
-            .entries
+        self.entries
             .lock()
-            .get(name)
+            .get(key.as_str())
             .cloned()
-            .ok_or(*self.lookup_error.lock());
-        let callback = self.after_lookup.lock().take();
-        if let Some(callback) = callback {
-            callback();
-        }
-        result
+            .ok_or(VfsError::NotFound)
     }
-
+    fn namespace_mut_ops(&self) -> VfsResult<&dyn NamespaceDirMutOps> {
+        Ok(self)
+    }
     fn read_dir(&self, _: DirectoryCursor, _: &mut dyn DirEntrySink) -> VfsResult<usize> {
         Err(VfsError::Unsupported)
     }
-
-    fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
-        Ok(self)
-    }
 }
 
-impl DirMutOps for ScriptedDirectory {
-    fn create(
+impl NamespaceDirMutOps for ScriptedDirectory {
+    fn create_in(
         &self,
-        name: ValidatedName<'_>,
-        _: CreateSpec<'_>,
+        _: &mut NamespaceWrite<'_>,
+        slot: &CanonicalSlot<'_>,
+        spec: CreateSpec<'_>,
         _: CreateAttr,
-    ) -> VfsResult<DirEntry> {
-        let entry = DirEntry::new_dir(
-            |_| DirNode::new(Arc::new(Self::default())),
-            Reference::root(),
+    ) -> NamespaceOutcome<InstallEffect> {
+        let key = slot.key().as_str();
+        let reference = Reference::new(Some(slot.parent().clone()), key.into());
+        let entry = match spec {
+            CreateSpec::Directory => {
+                DirEntry::new_dir(|_| DirNode::new(Self::new(&self.fs)), reference)
+            }
+            CreateSpec::Regular => DirEntry::new_file(
+                FileNode::new(SimpleFile::new_regular(self.fs.clone(), || Ok(""))),
+                reference,
+            ),
+            _ => unreachable!(),
+        };
+        assert!(
+            self.entries
+                .lock()
+                .insert(key.into(), entry.clone())
+                .is_none()
         );
-        self.entries
-            .lock()
-            .insert(name.as_str().into(), entry.clone());
-        if let Ok(Some(generation)) = &mut *self.generation.lock() {
-            *generation += 1;
+        NamespaceOutcome::committed(InstallEffect::Installed(entry))
+    }
+    fn unlink_in(
+        &self,
+        _: &mut NamespaceWrite<'_>,
+        _: &CanonicalSlot<'_>,
+    ) -> NamespaceOutcome<RemoveEffect> {
+        NamespaceOutcome::rejected(RemoveEffect::Indeterminate, VfsError::StorageFull)
+    }
+
+    fn rename_in(
+        &self,
+        txn: &mut NamespaceWrite<'_>,
+        source: &CanonicalSlot<'_>,
+        target: &CanonicalSlot<'_>,
+        _: RenameOptions,
+    ) -> NamespaceOutcome<RenameEffect> {
+        let key = String::from(target.key().as_str());
+        let retired = {
+            let mut entries = self.entries.lock();
+            let previous = entries.remove(source.key().as_str()).unwrap();
+            entries.insert(key, previous)
+        };
+        txn.defer(move || drop(retired));
+        NamespaceOutcome {
+            effect: RenameEffect {
+                source: SlotAfter::Absent,
+                target: SlotAfter::Source,
+            },
+            status: Err(VfsError::StorageFull),
         }
-        if self.fail_after_create.load(Ordering::Relaxed) {
-            Err(VfsError::Io)
-        } else {
-            Ok(entry)
-        }
-    }
-
-    fn link(&self, _: &str, _: &DirEntry) -> VfsResult<DirEntry> {
-        Err(VfsError::Unsupported)
-    }
-
-    fn unlink(&self, _: &str, _: bool) -> VfsResult<()> {
-        Err(VfsError::Unsupported)
-    }
-
-    fn rename(&self, _: &str, _: &DirNode, _: &str, _: RenameOptions) -> VfsResult<()> {
-        Err(VfsError::Unsupported)
-    }
-}
-
-#[derive(Debug)]
-struct ScriptedFilesystem;
-
-impl FilesystemOps for ScriptedFilesystem {
-    fn name(&self) -> &str {
-        "scripted-directory"
-    }
-    fn root_dir(&self) -> DirEntry {
-        panic!("not used by directory cache tests")
-    }
-    fn stat(&self) -> VfsResult<StatFs> {
-        Err(VfsError::Unsupported)
     }
 }

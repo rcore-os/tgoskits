@@ -4,7 +4,7 @@ use std::{format, sync::Arc, vec::Vec};
 
 use axdevice::{FwCfgKernelPayload, FwCfgPlatformConfig, FwCfgRamRegion};
 use axvm_types::GuestPhysAddr;
-use axvmconfig::{VMBootProtocol, VmMemMappingType};
+use axvmconfig::VMBootProtocol;
 
 use super::X86_64Arch;
 use crate::{
@@ -49,17 +49,7 @@ impl BootImagePlatform for X86_64Arch {
             }
         }
 
-        crate::boot::images::fs::load_vm_image(
-            &loader.config.kernel.kernel_path,
-            loader.kernel_load_gpa,
-            &mut *loader.vm,
-            loader.provider,
-        )?;
-        load_boot_image_from_filesystem(loader)?;
-        if let Some(ramdisk_path) = loader.config.kernel.ramdisk_path.clone() {
-            loader.load_ramdisk_from_filesystem(&ramdisk_path)?;
-        }
-        Ok(())
+        loader.load_raw_images(prepare_boot_firmware, |_| Ok(None))
     }
 
     fn guest_boot_policy(
@@ -119,28 +109,33 @@ fn load_linux_from_filesystem(
     Ok(())
 }
 
-fn load_boot_image_from_filesystem(loader: &mut ImageLoaderCore<'_>) -> AxVmResult {
+fn prepare_boot_firmware(loader: &ImageLoaderCore<'_>) -> AxVmResult<std::vec::Vec<BootImage>> {
     if !loader.config.kernel.enable_bios {
-        return Ok(());
+        return Ok(std::vec::Vec::new());
     }
-    if let Some(path) = loader.config.kernel.boot_firmware_path() {
-        let load_gpa = loader
+    let (address, bytes) = if let Some(path) = loader.config.kernel.boot_firmware_path() {
+        let address = loader
             .bios_load_gpa
             .ok_or_else(|| ax_err_type!(NotFound, "boot firmware load address is missing"))?;
-        if should_patch_multiboot_info(&loader.config) {
-            let bios = crate::boot::images::fs::read_full_image(path, loader.provider)?;
-            validate_bios_patch_region(&bios)?;
-            load_vm_image_from_memory(&bios, load_gpa, &mut *loader.vm)?;
-            load_multiboot_info(loader, &bios, load_gpa)
-        } else {
-            crate::boot::images::fs::load_vm_image(path, load_gpa, &mut *loader.vm, loader.provider)
-        }
+        (address, loader.provider.read_file(path)?)
     } else if should_load_default_boot_image(loader) {
-        let load_gpa = builtin_bios_load_gpa(loader.bios_load_gpa)?;
-        load_vm_image_from_memory(multiboot::DEFAULT_BIOS_IMAGE, load_gpa, &mut *loader.vm)?;
-        load_multiboot_info(loader, multiboot::DEFAULT_BIOS_IMAGE, load_gpa)
+        (
+            builtin_bios_load_gpa(loader.bios_load_gpa)?,
+            multiboot::DEFAULT_BIOS_IMAGE.to_vec(),
+        )
     } else {
-        Ok(())
+        return Ok(std::vec::Vec::new());
+    };
+    let mut firmware = BootImage {
+        name: "boot firmware",
+        address,
+        bytes,
+    };
+    if should_patch_multiboot_info(&loader.config) {
+        let [info, mmap] = prepare_multiboot_info(loader, &mut firmware.bytes)?;
+        Ok(std::vec![firmware, info, mmap])
+    } else {
+        Ok(std::vec![firmware])
     }
 }
 
@@ -253,7 +248,7 @@ fn prepare_x86_firmware(
     let (fw_cfg_base, fw_cfg_size) = plan.fw_cfg_range().map_err(|error| {
         AxVmError::invalid_config(format!("invalid resolved x86 fw_cfg resources: {error}"))
     })?;
-    let ram_regions = fw_cfg_ram_regions(loader);
+    let ram_regions = fw_cfg_ram_regions(loader)?;
     loader.vm.add_fw_cfg_device(crate::FwCfgDeviceConfig {
         base: GuestPhysAddr::from(fw_cfg_base),
         size: fw_cfg_size,
@@ -298,18 +293,24 @@ fn x86_passthrough_intx_routes() -> AxVmResult<std::vec::Vec<acpi::X86PciIntxRou
     }
 }
 
-fn fw_cfg_ram_regions(loader: &ImageLoaderCore<'_>) -> Arc<[FwCfgRamRegion]> {
-    let mut regions = loader
-        .config
-        .kernel
-        .memory_regions
-        .iter()
-        .filter(|region| region.map_type == VmMemMappingType::MapAlloc && region.size != 0)
-        .map(|region| FwCfgRamRegion {
-            base: region.gpa as u64,
-            size: region.size as u64,
-        })
-        .collect::<Vec<_>>();
+fn fw_cfg_ram_regions(loader: &ImageLoaderCore<'_>) -> AxVmResult<Arc<[FwCfgRamRegion]>> {
+    // A fixed placement commits exactly the configured GPA during RAM
+    // preparation, so this range is also the final guest physical coordinate of
+    // the region, whatever form described it. Reserved regions are not RAM, and
+    // an identity placement is rejected on this target before the plan runs. A
+    // range that overflows the address width is reported instead of dropped.
+    let mut regions = Vec::new();
+    for region in &loader.config.kernel.memory_regions {
+        let range = region.fixed_range();
+        if let Some((base, end)) = range
+            && end > base
+        {
+            regions.push(FwCfgRamRegion {
+                base,
+                size: end - base,
+            });
+        }
+    }
     if !regions
         .iter()
         .any(|region| region.base == loader.main_memory.gpa.as_usize() as u64)
@@ -320,7 +321,7 @@ fn fw_cfg_ram_regions(loader: &ImageLoaderCore<'_>) -> Arc<[FwCfgRamRegion]> {
         });
     }
     regions.sort_by_key(|region| region.base);
-    regions.into()
+    Ok(regions.into())
 }
 
 fn acpi_build_error(error: crate::boot::acpi::AcpiBuildError) -> AxVmError {
@@ -403,10 +404,18 @@ fn build_boot_params(
         firmware.direct_acpi.load_gpa() as usize,
         firmware.direct_acpi.bytes().len(),
     ));
-    for memory in &loader.config.kernel.memory_regions {
-        if memory.map_type == VmMemMappingType::MapAlloc {
-            builder.add_ram_range(linux::X86LinuxRange::new(memory.gpa, memory.size));
-        }
+    for (base, end) in loader
+        .config
+        .kernel
+        .memory_regions
+        .iter()
+        .filter_map(|region| region.fixed_range())
+    {
+        builder.add_ram_range(linux::X86LinuxRange::new(
+            base as usize,
+            usize::try_from(end - base)
+                .map_err(|_| AxVmError::invalid_config("x86 guest RAM region exceeds usize"))?,
+        ));
     }
     builder.add_reserved_range(linux::X86LinuxRange::new(
         firmware.plan.io_apic_base() as usize,
@@ -426,11 +435,10 @@ fn build_boot_params(
     })
 }
 
-fn load_multiboot_info(
-    loader: &mut ImageLoaderCore<'_>,
-    bios_image: &[u8],
-    bios_load_gpa: GuestPhysAddr,
-) -> AxVmResult {
+fn prepare_multiboot_info(
+    loader: &ImageLoaderCore<'_>,
+    bios_image: &mut [u8],
+) -> AxVmResult<[BootImage; 2]> {
     const INFO_GPA: usize = 0x6000;
     const MMAP_GPA: usize = 0x6040;
     let mem_base = loader.main_memory.gpa.as_usize() as u64;
@@ -451,13 +459,20 @@ fn load_multiboot_info(
     write_u64(&mut mmap, 12, mem_size);
     write_u32(&mut mmap, 20, 1);
     validate_bios_patch_region(bios_image)?;
-    load_vm_image_from_memory(&info, INFO_GPA.into(), &mut *loader.vm)?;
-    load_vm_image_from_memory(&mmap, MMAP_GPA.into(), &mut *loader.vm)?;
-    load_vm_image_from_memory(
-        &(INFO_GPA as u32).to_le_bytes(),
-        (bios_load_gpa.as_usize() + multiboot::AXVM_BIOS_EBX_IMM_OFFSET).into(),
-        &mut *loader.vm,
-    )
+    let patch = multiboot::AXVM_BIOS_EBX_IMM_OFFSET;
+    bios_image[patch..patch + size_of::<u32>()].copy_from_slice(&(INFO_GPA as u32).to_le_bytes());
+    Ok([
+        BootImage {
+            name: "multiboot information",
+            address: INFO_GPA.into(),
+            bytes: info.to_vec(),
+        },
+        BootImage {
+            name: "multiboot memory map",
+            address: MMAP_GPA.into(),
+            bytes: mmap.to_vec(),
+        },
+    ])
 }
 
 fn should_direct_boot_linux(config: &axvmconfig::GuestConfig) -> bool {

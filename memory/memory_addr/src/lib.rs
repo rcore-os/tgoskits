@@ -1,3 +1,5 @@
+//! Architecture-independent memory address types, page iterators, and
+//! alignment helpers.
 #![cfg_attr(not(test), no_std)]
 #![doc = include_str!("../README.md")]
 
@@ -5,11 +7,15 @@
 extern crate alloc;
 
 mod addr;
+mod boundary;
 mod iter;
 mod range;
+#[cfg(kani)]
+mod verification;
 
 pub use self::{
     addr::{MemoryAddr, PhysAddr, VirtAddr},
+    boundary::PhysicalBoundary,
     iter::{DynPageIter, PageIter},
     range::{AddrRange, PhysAddrRange, VirtAddrRange},
 };
@@ -49,7 +55,7 @@ pub const fn align_down(addr: usize, align: usize) -> usize {
 /// The alignment must be a power of two.
 #[inline]
 pub const fn align_up(addr: usize, align: usize) -> usize {
-    (addr + align - 1) & !(align - 1)
+    (addr + (align - 1)) & !(align - 1)
 }
 
 /// Returns the offset of the address within the alignment.

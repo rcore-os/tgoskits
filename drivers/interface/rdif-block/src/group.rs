@@ -159,7 +159,10 @@ pub enum GroupControllerEvent {
     /// Delivers state acknowledged by the shared hard-IRQ handler.
     Irq(ControlEvent),
     /// Rearms shared device interrupt generation after targets are installed.
-    Rearm { source_id: usize },
+    Rearm {
+        /// Group-local physical IRQ source identifier to rearm.
+        source_id: usize,
+    },
     /// Masks interrupt generation before the OS IRQ token is disabled.
     QuiesceIrqs,
     /// Stops every shared hardware resource after members are quiesced.

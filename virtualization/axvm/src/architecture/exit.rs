@@ -1,5 +1,6 @@
 //! Task-context device exits produce owned completion records.
 
+use axdevice::DeviceWriteOutcome;
 use axdevice_base::{BusKind, DeviceAccess, DeviceVcpuId};
 
 use super::{ArchOps, HypercallExit, MmioReadExit, MmioWriteExit, ops::RegisterCompletion};
@@ -73,17 +74,24 @@ pub(crate) fn handle_mmio_write<A: ArchOps>(
     vcpu_id: usize,
     exit: MmioWriteExit,
 ) -> AxVmResult<VcpuAction<A::Completion, GuestRequest>> {
-    if !try_handle_mmio_write(services, vcpu_id, exit)? {
-        return Err(missing_mmio_error("write", exit.addr, exit.width));
+    match try_handle_mmio_write(services, vcpu_id, exit)? {
+        DeviceWriteOutcome::Unmapped => Err(missing_mmio_error("write", exit.addr, exit.width)),
+        DeviceWriteOutcome::Complete => Ok(VcpuAction::Reenter(A::Completion::default())),
+        // The store is not guest-visible yet. The caller attaches this
+        // architecture's own retirement to the held completion, and only the
+        // reply that confirms the published transition commits it.
+        DeviceWriteOutcome::OwnedConfig(pending) => Ok(VcpuAction::ControlPending {
+            request: GuestRequest::OwnedConfigWrite(pending),
+            completion: A::Completion::default(),
+        }),
     }
-    Ok(VcpuAction::Reenter(A::Completion::default()))
 }
 
 pub(crate) fn try_handle_mmio_write(
     services: &RunServices,
     vcpu_id: usize,
     exit: MmioWriteExit,
-) -> AxVmResult<bool> {
+) -> AxVmResult<DeviceWriteOutcome> {
     services.write_device(
         &DeviceAccess::new(
             DeviceVcpuId::new(vcpu_id),

@@ -15,6 +15,12 @@ pub enum DeviceOpenAction {
 
 /// Trait for device operations.
 pub trait DeviceDriver: Send + Sync {
+    /// Captures an already ACTIVE immutable backing, never a future binding.
+    /// The DeviceOpen adapter retains the actual open lease in this snapshot.
+    fn prepare_data(&self) -> VfsResult<ax_fs_ng::file::FileDataHandle> {
+        Err(VfsError::OperationNotSupported)
+    }
+
     /// Returns the addressable byte length, independently of stat's size field.
     fn len(&self) -> VfsResult<u64> {
         Ok(0)
@@ -27,6 +33,11 @@ pub trait DeviceDriver: Send + Sync {
 
     /// Reads data from the device at the specified offset.
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
+    /// Prepares a blocking task read using this opened driver's readiness rules.
+    fn wait_readable(&self, _task: &crate::task::UserTaskRef) -> crate::StarryResult {
+        Ok(())
+    }
+
     /// Writes data to the device at the specified offset.
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize>;
     /// Manipulates the underlying device parameters of special files.

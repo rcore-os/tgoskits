@@ -235,6 +235,7 @@ function HeroBanner() {
   const quickLinks = [
     { label: '项目概览', to: '/docs/introduction/overview' },
     { label: '快速开始', to: '/docs/quickstart/overview' },
+    { label: 'AI Agent 使用', to: '/agent' },
     { label: '构建系统', to: '/docs/build/overview' },
     { label: '架构视图', to: '/docs/architecture/overview' },
     { label: 'Components', to: '/components' },
