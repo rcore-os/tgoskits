@@ -130,6 +130,9 @@ struct Session {
     peer_epoch: Option<PeerEpochTracker>,
     peer_online: bool,
     lost: bool,
+    /// Peer notifications, including the endpoint event registers, are on
+    /// until the application switches this session silent.
+    notify: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -142,6 +145,19 @@ struct SharedWriteReservation {
 struct SharedReadReservation {
     pointer: *const u8,
     metadata: IvshmemPayloadMetadata,
+}
+
+/// Writes the peer doorbell unless this session asked for silent polling.
+///
+/// Every doorbell in this module goes through here, so a session whose
+/// notifications are off performs no BAR0 write at all while it transfers
+/// records: the shared rings are its only progress channel.
+fn ring_peer(target_peer: u16, notify: bool) -> c_int {
+    if !notify {
+        return 0;
+    }
+    // SAFETY: the caller passes the peer of a live, validated session.
+    unsafe { tgos_ivshmem_backend_ring_peer(target_peer) }
 }
 
 impl Session {
@@ -222,7 +238,7 @@ impl Session {
                     Ok(endpoints) => self.endpoints = Some(endpoints.into_parts()),
                     Err(_) => return self.lose(),
                 }
-                if unsafe { tgos_ivshmem_backend_ring_peer(self.target_peer) } < 0 {
+                if ring_peer(self.target_peer, self.notify) < 0 {
                     return self.lose();
                 }
                 0
@@ -233,7 +249,7 @@ impl Session {
             ) => {
                 let progressed = self.previous_session != Some(state);
                 self.previous_session = Some(state);
-                if progressed && unsafe { tgos_ivshmem_backend_ring_peer(self.target_peer) } < 0 {
+                if progressed && ring_peer(self.target_peer, self.notify) < 0 {
                     return self.lose();
                 }
                 -EAGAIN
@@ -256,7 +272,7 @@ impl Session {
             // above, and the public API mutex makes this the sole local
             // protocol access for this session generation.
             unsafe { port.invalidate_session() };
-            let _ = unsafe { tgos_ivshmem_backend_ring_peer(self.target_peer) };
+            let _ = ring_peer(self.target_peer, self.notify);
         }
         -EPIPE
     }
@@ -268,7 +284,7 @@ impl Session {
             // SAFETY: endpoints are dropped above and the public API mutex
             // excludes every other local access to this output section.
             unsafe { port.invalidate_session() };
-            let _ = unsafe { tgos_ivshmem_backend_ring_peer(self.target_peer) };
+            let _ = ring_peer(self.target_peer, self.notify);
         }
     }
 
@@ -296,7 +312,7 @@ impl Session {
 
         match sender.try_write(input) {
             Ok(progress) if progress.is_complete() && progress.consumed() == input.len() => {
-                if unsafe { tgos_ivshmem_backend_ring_peer(self.target_peer) } < 0 {
+                if ring_peer(self.target_peer, self.notify) < 0 {
                     return SendStep::Immediate(self.lose());
                 }
                 SendStep::Complete
@@ -352,7 +368,7 @@ impl Session {
                             Ok(progress)
                                 if progress.is_complete() && progress.written() == length =>
                             {
-                                if unsafe { tgos_ivshmem_backend_ring_peer(self.target_peer) } < 0 {
+                                if ring_peer(self.target_peer, self.notify) < 0 {
                                     ReceiveStep::Immediate(self.lose())
                                 } else {
                                     ReceiveStep::Complete(length)
@@ -521,7 +537,7 @@ impl Session {
         if let Err(error) = writer.commit() {
             return map_payload_error(error);
         }
-        if unsafe { tgos_ivshmem_backend_ring_peer(self.target_peer) } < 0 {
+        if ring_peer(self.target_peer, self.notify) < 0 {
             return self.lose();
         }
         0
@@ -592,7 +608,7 @@ impl Session {
         if let Err(error) = payload.release_payload(port, view) {
             return map_payload_error(error);
         }
-        if unsafe { tgos_ivshmem_backend_ring_peer(self.target_peer) } < 0 {
+        if ring_peer(self.target_peer, self.notify) < 0 {
             return self.lose();
         }
         0
@@ -688,7 +704,23 @@ fn deadline_from(timeout_ms: i32) -> Option<i64> {
     }
 }
 
-fn wait_for_event(deadline: Option<i64>) -> c_int {
+/// Waits one slice for endpoint progress.
+///
+/// A notifying session blocks on the endpoint event semaphore and drains the
+/// event status registers afterwards. A silent session has no interrupt path:
+/// both the wait and the event drain are skipped, so only the deadline is
+/// rechecked and the caller keeps spinning on the shared rings.
+fn wait_for_event(notify: bool, deadline: Option<i64>) -> c_int {
+    if !notify {
+        return match deadline {
+            None => 0,
+            Some(deadline) => {
+                let now = unsafe { tgos_ivshmem_backend_now_ms() };
+                if now >= deadline { -EAGAIN } else { 0 }
+            }
+        };
+    }
+
     let timeout_ms = match deadline {
         None => EVENT_WAIT_SLICE_MS,
         Some(deadline) => {
@@ -709,6 +741,31 @@ fn wait_for_event(deadline: Option<i64>) -> c_int {
     } else {
         -EIO
     }
+}
+
+/// Reports whether the selected session still asks for peer notifications.
+///
+/// A missing session keeps the historical notification behaviour; the
+/// operation that follows reports the session error itself.
+fn session_notify(target_peer: u16) -> bool {
+    with_session_mut(target_peer, |session| session.notify).unwrap_or(true)
+}
+
+/// Drains the endpoint event status for a notifying session and reports that
+/// session's notification mode.
+///
+/// A silent session skips the drain entirely: it never reads the BAR0 event
+/// status register and never writes its write-one-to-clear bits, because no
+/// doorbell or epoch event is expected to be pending for it.
+fn take_events_on(target_peer: u16) -> bool {
+    with_session_mut(target_peer, |session| {
+        if session.notify {
+            // SAFETY: the backend mutex is held and the endpoint is prepared.
+            unsafe { tgos_ivshmem_backend_take_events() };
+        }
+        session.notify
+    })
+    .unwrap_or(true)
 }
 
 fn abort_unsent(session: &mut Session) {
@@ -878,11 +935,13 @@ fn open_peer_locked(slots: &mut [Option<Session>; MAX_PEERS], target_peer: u16) 
     let result = unsafe { tgos_ivshmem_backend_enable_interrupts() };
     if result != 0 {
         unsafe { port.invalidate_session() };
-        let _ = unsafe { tgos_ivshmem_backend_ring_peer(target_peer) };
+        let _ = ring_peer(target_peer, true);
         return result;
     }
 
-    if unsafe { tgos_ivshmem_backend_ring_peer(target_peer) } < 0 {
+    // The session this open publishes is always announced: notifications can
+    // only be switched off once the application holds the connection.
+    if ring_peer(target_peer, true) < 0 {
         unsafe { port.invalidate_session() };
         return -EIO;
     }
@@ -897,6 +956,7 @@ fn open_peer_locked(slots: &mut [Option<Session>; MAX_PEERS], target_peer: u16) 
         peer_epoch: (peer_epoch != 0).then(|| PeerEpochTracker::new(peer_epoch)),
         peer_online: peer_epoch != 0,
         lost: false,
+        notify: true,
     });
     0
 }
@@ -994,6 +1054,8 @@ pub extern "C" fn tgos_ivshmem_open() -> c_int {
 }
 
 fn ensure_ready(target_peer: u16, deadline: Option<i64>) -> c_int {
+    let notify = session_notify(target_peer);
+
     loop {
         let result = match with_session_mut(target_peer, Session::advance) {
             Ok(result) => result,
@@ -1006,7 +1068,7 @@ fn ensure_ready(target_peer: u16, deadline: Option<i64>) -> c_int {
             return result;
         }
 
-        let result = wait_for_event(deadline);
+        let result = wait_for_event(notify, deadline);
         if result != 0 {
             return result;
         }
@@ -1032,7 +1094,7 @@ fn abort_target(target_peer: u16) {
 
 fn send_on(target_peer: u16, input: &[u8], timeout_ms: i32) -> c_int {
     let deadline = deadline_from(timeout_ms);
-    unsafe { tgos_ivshmem_backend_take_events() };
+    let notify = take_events_on(target_peer);
     let mut started = false;
 
     loop {
@@ -1048,7 +1110,7 @@ fn send_on(target_peer: u16, input: &[u8], timeout_ms: i32) -> c_int {
             SendStep::Wait => {}
         }
 
-        let result = wait_for_event(deadline);
+        let result = wait_for_event(notify, deadline);
         if result != 0 {
             abort_target(target_peer);
             return result;
@@ -1125,7 +1187,7 @@ fn receive_on(
     minimum_record_bytes: usize,
 ) -> c_int {
     let deadline = deadline_from(timeout_ms);
-    unsafe { tgos_ivshmem_backend_take_events() };
+    let notify = take_events_on(target_peer);
 
     loop {
         let step = match with_session_mut(target_peer, |session| {
@@ -1140,7 +1202,7 @@ fn receive_on(
             ReceiveStep::Wait => {}
         }
 
-        let result = wait_for_event(deadline);
+        let result = wait_for_event(notify, deadline);
         if result != 0 {
             return result;
         }
@@ -1240,14 +1302,35 @@ pub unsafe extern "C" fn tgos_ivshmem_recv_record(
     }
 }
 
+/// Selects whether one session notifies its peer through the endpoint.
+///
+/// Zero makes every later send, receive, shared-payload and close operation on
+/// this session skip the peer doorbell and the BAR0 event status registers.
+/// The records still travel through the same shared rings, so the application
+/// drives progress itself with timeout_ms == 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn tgos_ivshmem_set_notify_peer(peer_id: u16, enabled: c_int) -> c_int {
+    match with_session_mut(peer_id, |session| {
+        session.notify = enabled != 0;
+    }) {
+        Ok(()) => 0,
+        Err(error) => error,
+    }
+}
+
 fn close_peer_locked(slots: &mut [Option<Session>; MAX_PEERS], target_peer: u16) -> c_int {
     let Some(slot) = slots.get_mut(usize::from(target_peer)) else {
         return -EINVAL;
     };
+    let mut notifications_used = true;
     if let Some(mut session) = slot.take() {
+        notifications_used = session.notify;
         session.shutdown();
     }
-    if slots.iter().all(Option::is_none) {
+    // A silent session never touched the endpoint event registers, so its
+    // teardown leaves them alone as well; the next open resets and re-enables
+    // them on the same path it always used.
+    if notifications_used && slots.iter().all(Option::is_none) {
         unsafe {
             tgos_ivshmem_backend_disable_interrupts();
             tgos_ivshmem_backend_reset_event();
@@ -1422,6 +1505,7 @@ unsafe fn write_shared_on(
         return -EINVAL;
     }
     let deadline = deadline_from(timeout_ms);
+    let notify = session_notify(peer_id);
     let result = ensure_ready(peer_id, deadline);
     if result != 0 {
         return result;
@@ -1436,7 +1520,7 @@ unsafe fn write_shared_on(
         match step {
             SharedWriteStep::Immediate(error) => return error,
             SharedWriteStep::Wait => {
-                let result = wait_for_event(deadline);
+                let result = wait_for_event(notify, deadline);
                 if result != 0 {
                     return result;
                 }
@@ -1497,6 +1581,7 @@ unsafe fn read_shared_on(
         return -EINVAL;
     }
     let deadline = deadline_from(timeout_ms);
+    let notify = session_notify(peer_id);
     let result = ensure_ready(peer_id, deadline);
     if result != 0 {
         return result;
@@ -1510,7 +1595,7 @@ unsafe fn read_shared_on(
         match step {
             SharedReadStep::Immediate(error) => return error,
             SharedReadStep::Wait => {
-                let result = wait_for_event(deadline);
+                let result = wait_for_event(notify, deadline);
                 if result != 0 {
                     return result;
                 }

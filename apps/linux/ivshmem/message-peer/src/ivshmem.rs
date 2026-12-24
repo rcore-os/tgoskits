@@ -11,7 +11,7 @@ use std::{
     ptr::{self, NonNull},
     sync::{
         Arc, Mutex,
-        atomic::{self, Ordering},
+        atomic::{self, AtomicBool, Ordering},
     },
     thread,
     time::Duration,
@@ -294,11 +294,14 @@ impl ExclusiveDevice {
     }
 
     /// Creates the legacy profile's single endpoint for the built-in demo.
+    ///
+    /// The demo speaks the default protocol, so its connection keeps peer
+    /// doorbells enabled for its whole lifetime.
     pub fn take_endpoint(&mut self) -> Result<PendingEndpoint<'_>> {
         let peer = self
             .legacy_remote_peer()
             .ok_or_else(|| anyhow::Error::new(PeerSelectionRequired))?;
-        self.take_peer_endpoint(u32::from(peer))
+        self.take_peer_endpoint(u32::from(peer), Arc::new(AtomicBool::new(true)))
     }
 
     fn message_lanes(&self) -> Result<&IvshmemLaneLayout> {
@@ -336,7 +339,16 @@ impl ExclusiveDevice {
     /// UIO/MSI-X path; WB pairs and message-lane profiles poll so the
     /// managed-guest module needs no interrupt path and one shared vector is
     /// never consumed for only the first lane handle.
-    pub(crate) fn take_peer_endpoint(&self, peer: u32) -> Result<PendingEndpoint<'_>> {
+    ///
+    /// `notify` is the connection's notification switch. The endpoint shares it
+    /// with the handle so closing notifications silences every doorbell this
+    /// session would otherwise write, without changing the shared-memory
+    /// protocol.
+    pub(crate) fn take_peer_endpoint(
+        &self,
+        peer: u32,
+        notify: Arc<AtomicBool>,
+    ) -> Result<PendingEndpoint<'_>> {
         let (local, remote) = self.endpoint_sections(peer)?;
         let local_pointer = self.shared_pointer(local.clone())?;
         let remote_pointer = self.shared_pointer(remote.clone())?;
@@ -349,6 +361,7 @@ impl ExclusiveDevice {
                 .context("ivshmem local peer does not fit u16")?,
             remote_peer_id: u16::try_from(peer).context("ivshmem peer does not fit u16")?,
             register_lock: &self.register_lock,
+            notify,
             _device: PhantomData,
         };
         let local_epoch_value = registers.observe_epoch(registers.local_peer_id)?;
@@ -702,6 +715,8 @@ struct Registers<'a> {
     local_peer_id: u16,
     remote_peer_id: u16,
     register_lock: &'a Mutex<()>,
+    /// Shared with the owning handle: zero silences every peer notification.
+    notify: Arc<AtomicBool>,
     _device: PhantomData<&'a ExclusiveDevice>,
 }
 
@@ -718,6 +733,13 @@ impl Registers<'_> {
 
     /// Publishes all prior shared-memory stores before ringing the peer.
     pub fn ring_peer(&self) -> Result<()> {
+        // A silent connection makes progress through the shared rings alone, so
+        // the doorbell write is skipped before any register is validated or
+        // touched. The flag is stored by the serialized caller of
+        // `ivshmem_set_notify`, which is the only writer.
+        if !self.notify.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let target = u32::from(self.remote_peer_id);
         if target >= self.max_peers || target > u32::from(u16::MAX) {
             bail!(
@@ -1064,5 +1086,25 @@ mod tests {
         assert!(leases.claim(1).unwrap_err().is::<LaneBusy>());
         leases.release(1);
         leases.claim(1).unwrap();
+    }
+
+    #[test]
+    fn a_silent_connection_rings_nothing_and_reads_no_bar0_register() {
+        let register_lock = Mutex::new(());
+        let registers = Registers {
+            // A dangling device handle is never dereferenced: the disabled path
+            // returns before the register range or the BAR0 mapping is used, so
+            // any device access here would fault instead of passing.
+            device: NonNull::dangling(),
+            len: REGISTER_PAGE_SIZE,
+            max_peers: 3,
+            local_peer_id: 0,
+            remote_peer_id: 1,
+            register_lock: &register_lock,
+            notify: Arc::new(AtomicBool::new(false)),
+            _device: PhantomData,
+        };
+
+        assert!(registers.ring_peer().is_ok());
     }
 }

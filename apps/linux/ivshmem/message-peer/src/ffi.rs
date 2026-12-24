@@ -4,7 +4,10 @@ use std::{
     io,
     panic::{AssertUnwindSafe, catch_unwind},
     ptr, slice,
-    sync::{Arc, Mutex, OnceLock, Weak},
+    sync::{
+        Arc, Mutex, OnceLock, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -35,6 +38,8 @@ const _: () = assert!(MAX_RECORD_BYTES <= IVSHMEM_SLOT_FRAGMENT_CAPACITY);
 pub struct LinuxIvshmem {
     session: Option<Session>,
     lost: bool,
+    /// Connection-wide notification switch, shared with the live session.
+    notify: Arc<AtomicBool>,
     _lane: Option<LaneLease>,
 }
 
@@ -63,19 +68,23 @@ enum OwnedReady {
 struct StableDevice(Arc<ExclusiveDevice>);
 
 impl StableDevice {
-    fn take_endpoint(&self, peer: u16) -> Result<PendingEndpoint<'static>> {
+    fn take_endpoint(
+        &self,
+        peer: u16,
+        notify: Arc<AtomicBool>,
+    ) -> Result<PendingEndpoint<'static>> {
         let device = Arc::as_ptr(&self.0);
         // SAFETY: StableDevice owns an Arc clone and is stored beside the
         // returned endpoint, so the allocation cannot drop first. Arc keeps the
         // ExclusiveDevice address stable for the endpoint's phantom lifetime.
         let device: &'static ExclusiveDevice = unsafe { &*device };
-        device.take_peer_endpoint(u32::from(peer))
+        device.take_peer_endpoint(u32::from(peer), notify)
     }
 }
 
 impl OwnedPending {
-    fn open(device: StableDevice, peer: u16) -> Result<Self> {
-        let pending = device.take_endpoint(peer)?;
+    fn open(device: StableDevice, peer: u16, notify: Arc<AtomicBool>) -> Result<Self> {
+        let pending = device.take_endpoint(peer, notify)?;
         Ok(Self {
             pending,
             _device: device,
@@ -136,10 +145,13 @@ impl LinuxIvshmem {
     fn from_device(device: Arc<ExclusiveDevice>, peer: u16) -> Result<Self> {
         let lane = device.claim_lane(u32::from(peer))?;
         let stable = StableDevice(Arc::clone(&device));
-        let pending = OwnedPending::open(stable, peer)?;
+        // Every connection starts with the doorbell notification path enabled.
+        let notify = Arc::new(AtomicBool::new(true));
+        let pending = OwnedPending::open(stable, peer, Arc::clone(&notify))?;
         Ok(Self {
             session: Some(Session::Pending(pending)),
             lost: false,
+            notify,
             _lane: Some(lane),
         })
     }
@@ -832,6 +844,30 @@ pub unsafe extern "C" fn ivshmem_read_shared(
     }
 }
 
+/// Selects whether this connection notifies its peer through the doorbell.
+///
+/// Zero silences the peer doorbell and every other BAR0 access this connection
+/// would perform while transferring records; the shared-memory rings carry the
+/// records unchanged, and the application polls them with `timeout_ms = 0`.
+///
+/// # Safety
+///
+/// `connection` must be a live, exclusively used handle whose calls are
+/// serialized by the caller.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ivshmem_set_notify(
+    connection: *mut LinuxIvshmem,
+    enabled: c_int,
+) -> c_int {
+    if connection.is_null() {
+        return -libc::EINVAL;
+    }
+    // SAFETY: the caller guarantees a live handle and serialized access, so the
+    // shared switch is not written while another operation reads it.
+    unsafe { (&*connection).notify.store(enabled != 0, Ordering::Relaxed) };
+    0
+}
+
 /// Drops one endpoint before its device mappings and invalidates its session.
 ///
 /// # Safety
@@ -1002,6 +1038,7 @@ mod tests {
         let mut handle = LinuxIvshmem {
             session: None,
             lost: true,
+            notify: Arc::new(AtomicBool::new(true)),
             _lane: None,
         };
         let mut output = [0; 1];
@@ -1010,6 +1047,32 @@ mod tests {
         assert_eq!(handle.send(b"x", deadline), -libc::EPIPE);
         assert_eq!(handle.recv(&mut output, deadline), -libc::EPIPE);
         assert_eq!(handle.send(b"x", deadline), -libc::EPIPE);
+    }
+
+    #[test]
+    fn notify_switch_rejects_a_null_handle_and_updates_the_connection() {
+        // SAFETY: a NULL handle returns before any pointer is dereferenced.
+        assert_eq!(
+            unsafe { ivshmem_set_notify(ptr::null_mut(), 0) },
+            -libc::EINVAL
+        );
+
+        let mut handle = LinuxIvshmem {
+            session: None,
+            lost: true,
+            notify: Arc::new(AtomicBool::new(true)),
+            _lane: None,
+        };
+        let shared = Arc::clone(&handle.notify);
+
+        // SAFETY: `handle` is live and used by this thread alone, exactly as the
+        // exported entry point requires.
+        unsafe {
+            assert_eq!(ivshmem_set_notify(&mut handle, 0), 0);
+            assert!(!shared.load(Ordering::Relaxed));
+            assert_eq!(ivshmem_set_notify(&mut handle, 7), 0);
+            assert!(shared.load(Ordering::Relaxed));
+        }
     }
 
     #[test]
