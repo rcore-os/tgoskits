@@ -124,7 +124,6 @@ impl<G: GuardState, T: ?Sized> BaseSpinRwLock<G, T> {
                 self.lock_addr(),
                 is_try,
                 super::lockdep::DEFAULT_LOCK_SUBCLASS,
-                true,
             )
         }
 

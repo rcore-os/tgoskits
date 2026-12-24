@@ -389,13 +389,7 @@ pub(crate) struct PreparedAcquire<'map> {
     addr: usize,
     kind: HeldLockKind,
     sleep_forbidden: bool,
-    blocking: Option<BlockingAcquire>,
-}
-
-#[derive(Clone, Copy)]
-struct BlockingAcquire {
-    class_id: u32,
-    held_before: HeldLockSnapshot,
+    blocking_class: Option<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -762,18 +756,20 @@ pub(crate) fn prepare_acquire<'map>(
 ) -> PreparedAcquire<'map> {
     // Only blocking requests can wait. For trylocks, defer even class
     // registration until the physical acquisition succeeds.
-    let blocking = (!is_try).then(|| {
+    let blocking_class = (!is_try).then(|| {
         let held_before = current_task_held_lock_snapshot();
         let state = ensure_class(map, caller, subclass);
+        // Publish the possible wait before entering the physical lock. Two
+        // CPUs attempting the first ABBA must see one another even if neither
+        // ever acquires its second lock. Cancellation leaves no held entry.
         if let Err(err) = with_graph(|graph| {
-            graph.check_can_acquire(&held_before, addr, state.class_id, lock_kind)
+            graph.check_can_acquire(&held_before, addr, state.class_id, lock_kind)?;
+            graph.record_edges(&held_before, state.class_id, lock_kind);
+            Ok(())
         }) {
             fatal_on_lockdep_error(err, lock_kind, state, addr, &held_before);
         }
-        BlockingAcquire {
-            class_id: state.class_id,
-            held_before,
-        }
+        state.class_id
     });
     PreparedAcquire {
         map,
@@ -782,7 +778,7 @@ pub(crate) fn prepare_acquire<'map>(
         addr,
         kind: lock_kind,
         sleep_forbidden,
-        blocking,
+        blocking_class,
     }
 }
 
@@ -867,15 +863,9 @@ fn conflicting_held_lock(
 }
 
 pub(crate) fn finish_acquire_task(prepared: &PreparedAcquire<'_>) {
-    let class_id = match &prepared.blocking {
-        Some(checked) => {
-            with_graph(|graph| {
-                graph.record_edges(&checked.held_before, checked.class_id, prepared.kind)
-            });
-            checked.class_id
-        }
-        None => ensure_class(prepared.map, prepared.caller, prepared.subclass).class_id,
-    };
+    let class_id = prepared
+        .blocking_class
+        .unwrap_or_else(|| ensure_class(prepared.map, prepared.caller, prepared.subclass).class_id);
     // Later blocking acquisitions must still see every successful trylock.
     push_current_task_held_lock(HeldLock {
         class_id,

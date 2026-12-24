@@ -203,7 +203,6 @@ struct BridgeLockdepRequest<'lock> {
     subclass: u32,
     is_try: bool,
     caller: &'static Location<'static>,
-    track_task_lock: bool,
 }
 
 fn prepare_spin_lockdep<'lock>(
@@ -221,7 +220,6 @@ fn prepare_spin_lockdep<'lock>(
             subclass: request.subclass,
             is_try: matches!(acquire_kind, AcquireKind::Try),
             caller: request.caller,
-            track_task_lock: true,
         })
     }
 
@@ -256,7 +254,6 @@ fn prepare_rwlock_lockdep<'lock>(
             subclass: 0,
             is_try: matches!(acquire_kind, AcquireKind::Try),
             caller: request.caller,
-            track_task_lock: true,
         })
     }
 
@@ -278,7 +275,7 @@ fn prepare_lockdep(request: BridgeLockdepRequest<'_>) -> LockdepAcquire<'_> {
         subclass: request.subclass,
         caller: request.caller,
         detail: context_detail(request.context),
-        track_task_lock: request.track_task_lock && context_tracks_task_locks(request.context),
+        track_task_lock: context_tracks_task_locks(request.context),
     })
 }
 

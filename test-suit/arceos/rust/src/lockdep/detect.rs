@@ -51,6 +51,18 @@ fn spin_single_task_abba() {
     // Both the ax-sync bridge and native locks must use the same graph.
     let lock_a = ax_sync::RawSpinLock::new(());
     let lock_b = RawSpinLock::new(());
+    let shared = RawSpinRwLock::new(());
+    let other = ax_sync::RawSpinRwLock::new(());
+    // Recursive raw readers can pass each other in either order.
+    {
+        let _one = shared.read();
+        let _two = other.read();
+        let _again = shared.read();
+    }
+    {
+        let _one = other.read();
+        let _two = shared.read();
+    }
 
     {
         // A successful try cannot create B -> A.
@@ -58,8 +70,13 @@ fn spin_single_task_abba() {
         let _guard_a = lock_a.try_lock().unwrap();
     }
     {
-        // A is held, so the blocking acquisition must record A -> B.
+        // A successful try is a holder. The writer can wait for readers.
         let _guard_a = lock_a.try_lock().unwrap();
+        let _writer = shared.write();
+    }
+    {
+        // A -> shared -> B requires the reader to remain visible until drop.
+        let _reader = shared.read();
         let _guard_b = lock_b.lock();
     }
 
@@ -82,6 +99,7 @@ fn rwsem_lifetime() {
     let _reader = a.read();
     assert!(a.try_write().is_none());
 }
+
 fn third_party_classes() {
     use core::panic::Location;
 

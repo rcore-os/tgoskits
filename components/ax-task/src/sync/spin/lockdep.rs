@@ -51,7 +51,6 @@ impl<'map> Lockdep<'map> {
             addr,
             is_try,
             subclass,
-            true,
         )
     }
 
@@ -64,7 +63,6 @@ impl<'map> Lockdep<'map> {
         addr: usize,
         is_try: bool,
         subclass: u32,
-        track_task_lock: bool,
     ) -> Self {
         Self::prepare_view(LockdepAcquireRequest {
             map: map.view(),
@@ -75,7 +73,7 @@ impl<'map> Lockdep<'map> {
             subclass,
             caller: Location::caller(),
             detail: type_name::<G>(),
-            track_task_lock: track_task_lock && tracks_task_locks::<G>(),
+            track_task_lock: tracks_task_locks::<G>(),
         })
     }
 

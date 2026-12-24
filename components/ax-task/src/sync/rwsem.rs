@@ -10,6 +10,11 @@ use core::{
 };
 
 use super::{RawSpinLock, mutex::MutexBackend};
+#[cfg(feature = "lockdep")]
+use super::{
+    lockdep::HeldLockKind,
+    mutex::lockdep::{LockdepAcquire, LockdepAcquireRequest},
+};
 use crate::{
     runtime::{context::runtime_task_system, sync::rt_lock::RtLockWaitGuard},
     thread::{
@@ -149,20 +154,24 @@ impl RwSemaphoreBackend {
 
     #[cfg(feature = "lockdep")]
     #[track_caller]
-    fn prepare(
-        &self,
-        kind: super::lockdep::HeldLockKind,
-        is_try: bool,
-    ) -> super::lockdep::PreparedAcquire<'_> {
-        super::lockdep::prepare_acquire(
-            self.gate.lockdep.view(),
+    fn prepare(&self, kind: HeldLockKind, is_try: bool) -> LockdepAcquire<'_> {
+        LockdepAcquire::prepare_sleeping(
+            LockdepAcquireRequest {
+                map: self.gate.lockdep.view(),
+                addr: self.addr(),
+                caller: core::panic::Location::caller(),
+                subclass: 0,
+                is_try,
+            },
             kind,
-            self.addr(),
-            core::panic::Location::caller(),
-            0,
-            is_try,
-            false,
+            "rwsem",
         )
+    }
+
+    #[cfg(feature = "lockdep")]
+    fn release_lockdep(&self) {
+        super::lockdep::release_task(self.addr());
+        super::lockdep::Lockdep::release("rwsem", self.addr(), None);
     }
 
     #[cfg(feature = "lockdep")]
@@ -231,14 +240,12 @@ impl<T: ?Sized> RwSemaphore<T> {
     #[track_caller]
     pub fn read(&self) -> RwSemaphoreReadGuard<'_, T> {
         #[cfg(feature = "lockdep")]
-        let request = self
-            .raw
-            .prepare(super::lockdep::HeldLockKind::RwsemRead, false);
+        let request = self.raw.prepare(HeldLockKind::RwsemRead, false);
         let gate = self.raw.admit();
         self.raw.add_reader();
         drop(gate);
         #[cfg(feature = "lockdep")]
-        super::lockdep::finish_acquire_task(&request);
+        request.finish(true);
         RwSemaphoreReadGuard {
             sem: self,
             _not_send: PhantomData,
@@ -252,11 +259,7 @@ impl<T: ?Sized> RwSemaphore<T> {
         self.raw.add_reader();
         drop(gate);
         #[cfg(feature = "lockdep")]
-        super::lockdep::finish_acquire_task(
-            &self
-                .raw
-                .prepare(super::lockdep::HeldLockKind::RwsemRead, true),
-        );
+        self.raw.prepare(HeldLockKind::RwsemRead, true).finish(true);
         Some(RwSemaphoreReadGuard {
             sem: self,
             _not_send: PhantomData,
@@ -267,13 +270,11 @@ impl<T: ?Sized> RwSemaphore<T> {
     #[track_caller]
     pub fn write(&self) -> RwSemaphoreWriteGuard<'_, T> {
         #[cfg(feature = "lockdep")]
-        let request = self
-            .raw
-            .prepare(super::lockdep::HeldLockKind::RwsemWrite, false);
+        let request = self.raw.prepare(HeldLockKind::RwsemWrite, false);
         let gate = self.raw.admit();
         self.raw.drain_readers();
         #[cfg(feature = "lockdep")]
-        super::lockdep::finish_acquire_task(&request);
+        request.finish(true);
         RwSemaphoreWriteGuard {
             sem: self,
             _admission: gate,
@@ -289,11 +290,9 @@ impl<T: ?Sized> RwSemaphore<T> {
             return None;
         }
         #[cfg(feature = "lockdep")]
-        super::lockdep::finish_acquire_task(
-            &self
-                .raw
-                .prepare(super::lockdep::HeldLockKind::RwsemWrite, true),
-        );
+        self.raw
+            .prepare(HeldLockKind::RwsemWrite, true)
+            .finish(true);
         Some(RwSemaphoreWriteGuard {
             sem: self,
             _admission: gate,
@@ -336,7 +335,7 @@ impl<T: ?Sized> Deref for RwSemaphoreReadGuard<'_, T> {
 impl<T: ?Sized> Drop for RwSemaphoreReadGuard<'_, T> {
     fn drop(&mut self) {
         #[cfg(feature = "lockdep")]
-        super::lockdep::release_task(self.sem.raw.addr());
+        self.sem.raw.release_lockdep();
         self.sem.raw.release_reader();
     }
 }
@@ -359,7 +358,7 @@ impl<T: ?Sized> DerefMut for RwSemaphoreWriteGuard<'_, T> {
 impl<T: ?Sized> Drop for RwSemaphoreWriteGuard<'_, T> {
     fn drop(&mut self) {
         #[cfg(feature = "lockdep")]
-        super::lockdep::release_task(self.sem.raw.addr());
+        self.sem.raw.release_lockdep();
         // Admission drops next, releasing the PI gate.
     }
 }
