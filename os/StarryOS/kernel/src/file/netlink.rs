@@ -47,7 +47,7 @@ use super::{InodeKey, allocate_socket_inode, link, net};
 use crate::{
     Errno, StarryError, StarryResult,
     file::{FileLike, IoDst, IoSrc, Socket, StatfsIdentity},
-    namespace::UserNamespaceRef,
+    namespace::NetNamespaceView,
     sync::Mutex,
     task::{
         current_user_task,
@@ -274,8 +274,7 @@ struct NetlinkState {
 pub struct NetlinkSocket {
     inode: u64,
     protocol: u32,
-    net_namespace: u64,
-    user_namespace: UserNamespaceRef,
+    network: NetNamespaceView,
     socket_type: u32,
     non_blocking: AtomicBool,
     poll_rx: PollSet,
@@ -308,17 +307,10 @@ static NEXT_AUTOBIND_PORT: AtomicU32 = AtomicU32::new(u32::MAX);
 
 impl NetlinkSocket {
     pub fn new(protocol: u32, socket_type: u32) -> Arc<Self> {
-        let task = current_user_task();
-        let namespaces = task.as_thread().proc_data.namespace_snapshot();
-        let (net_namespace, user_namespace) = {
-            let namespace = namespaces.net_ns.lock_irqsave();
-            (namespace.ns_id, namespace.user_namespace().clone())
-        };
         Arc::new(Self {
             inode: allocate_socket_inode(),
             protocol,
-            net_namespace,
-            user_namespace,
+            network: NetNamespaceView::current(),
             socket_type,
             non_blocking: AtomicBool::new(false),
             poll_rx: PollSet::new(),
@@ -354,7 +346,7 @@ impl NetlinkSocket {
                 sockets.iter().filter_map(Weak::upgrade).any(|socket| {
                     !Arc::ptr_eq(&socket, self)
                         && socket.protocol == self.protocol
-                        && socket.net_namespace == self.net_namespace
+                        && socket.network.same_namespace(&self.network)
                         && socket
                             .state
                             .lock()
@@ -595,7 +587,7 @@ impl NetlinkSocket {
             RTM_GETLINK => {
                 let filter = parse_link_filter(request);
                 let mut matched = false;
-                for link in link_infos() {
+                for link in link_infos(&self.network) {
                     if !filter.matches(&link) {
                         continue;
                     }
@@ -613,9 +605,9 @@ impl NetlinkSocket {
                 }
             }
             RTM_GETADDR => {
-                let filter = parse_addr_filter(request);
+                let filter = parse_addr_filter(&request[size_of::<NlMsgHdr>()..message_len]);
                 let mut matched = false;
-                for addr in addr_infos() {
+                for addr in addr_infos(&self.network) {
                     if !filter.matches(&addr) {
                         continue;
                     }
@@ -645,30 +637,21 @@ impl NetlinkSocket {
                     }
                 };
                 if matches!(route.family, AF_UNSPEC | AF_INET) && route.flags & RTM_F_PREFIX == 0 {
-                    let in_root = net::in_root_net_ns();
-                    for route in ax_net::default_routes() {
-                        if !in_root && route.interface_id != InterfaceId::LOOPBACK {
-                            continue;
-                        }
+                    for route in self.network.default_routes() {
                         push_default_route_message(&mut response, header.seq, pid, &route);
                     }
                 }
             }
-            RTM_NEWADDR => {
-                let error = match handle_newaddr_request(request) {
-                    Ok(()) => 0,
-                    Err(err) => -err.linux_errno().into_raw(),
-                };
-                push_nlmsg_error(&mut response, request, pid, error);
-                return Some(response);
-            }
-            RTM_DELADDR => {
-                let error = match handle_deladdr_request(request) {
+            RTM_NEWADDR | RTM_DELADDR => {
+                let payload = &request[size_of::<NlMsgHdr>()..message_len];
+                let error = match update_address(&self.network, header.ty, payload) {
                     Ok(()) => 0,
                     // Linux reports EADDRNOTAVAIL when the requested address
                     // is not assigned; ax-net uses NotFound for that internal
                     // state so translate it explicitly for iproute2.
-                    Err(StarryError::NotFound) => -Errno::EADDRNOTAVAIL.into_raw(),
+                    Err(StarryError::NotFound) if header.ty == RTM_DELADDR => {
+                        -Errno::EADDRNOTAVAIL.into_raw()
+                    }
                     Err(err) => -err.linux_errno().into_raw(),
                 };
                 push_nlmsg_error(&mut response, request, pid, error);
@@ -745,7 +728,7 @@ pub fn broadcast(protocol: u32, group_mask: u32, payload: &[u8]) {
     for weak in sockets.iter() {
         let Some(sock) = weak.upgrade() else { continue };
         if sock.protocol != protocol
-            || (protocol == NETLINK_KOBJECT_UEVENT && sock.net_namespace != 0)
+            || (protocol == NETLINK_KOBJECT_UEVENT && !sock.network.is_root())
         {
             continue;
         }
@@ -779,7 +762,7 @@ impl NetlinkSocket {
         }
         if !thread
             .cred()
-            .has_cap_in(&self.user_namespace, CAP_NET_ADMIN)
+            .has_cap_in(&self.network.owner(), CAP_NET_ADMIN)
         {
             return Err(StarryError::OperationNotPermitted);
         }
@@ -817,7 +800,7 @@ impl NetlinkSocket {
         let sockets = NETLINK_SOCKETS.lock();
         let mut found_unicast = false;
         for socket in sockets.iter().filter_map(Weak::upgrade) {
-            if socket.protocol != self.protocol || socket.net_namespace != self.net_namespace {
+            if socket.protocol != self.protocol || !socket.network.same_namespace(&self.network) {
                 continue;
             }
             let address = socket.local_addr();
@@ -875,7 +858,7 @@ impl FileLike for NetlinkSocket {
     ) -> crate::StarryResult<usize> {
         // Device ioctls (SIOCGIF*) are family-agnostic in Linux sock_ioctl, so a
         // netlink socket answers them too rather than returning ENOTTY.
-        if let Some(result) = crate::file::net::device_ioctl(current, cmd, arg) {
+        if let Some(result) = crate::file::net::device_ioctl(&self.network, current, cmd, arg) {
             return result;
         }
         Err(StarryError::NotATty)
@@ -970,8 +953,8 @@ impl Pollable for NetlinkSocket {
     }
 }
 
-fn link_infos() -> impl Iterator<Item = LinkInfo> {
-    net::visible_interfaces().map(|info| LinkInfo {
+fn link_infos(network: &NetNamespaceView) -> impl Iterator<Item = LinkInfo> + '_ {
+    network.interfaces().map(|info| LinkInfo {
         index: info.id.get() as i32,
         name: info.name,
         ty: link::hardware_type(info.kind),
@@ -998,8 +981,8 @@ fn link_infos() -> impl Iterator<Item = LinkInfo> {
     })
 }
 
-fn addr_infos() -> impl Iterator<Item = AddrInfo> {
-    net::visible_interfaces().filter_map(|info| {
+fn addr_infos(network: &NetNamespaceView) -> impl Iterator<Item = AddrInfo> + '_ {
+    network.interfaces().filter_map(|info| {
         let ipv4 = info.ipv4?;
         let local = ipv4.address.address().octets();
         let broadcast = matches!(info.kind, InterfaceKind::Ethernet | InterfaceKind::Tap)
@@ -1150,62 +1133,23 @@ fn push_nlmsg_error_from_ax(out: &mut Vec<u8>, request_bytes: &[u8], pid: u32, e
     push_nlmsg_error(out, request_bytes, pid, -err.linux_errno().into_raw());
 }
 
-fn handle_newaddr_request(request: &[u8]) -> StarryResult {
-    if request.len() < size_of::<NlMsgHdr>() + size_of::<IfAddrMsg>() {
-        return Err(StarryError::InvalidInput);
-    }
-    let header = unsafe { request.as_ptr().cast::<NlMsgHdr>().read_unaligned() };
-    let msg_len = (header.len as usize).min(request.len());
-    if msg_len < size_of::<NlMsgHdr>() + size_of::<IfAddrMsg>() {
-        return Err(StarryError::InvalidInput);
-    }
-    let addr = unsafe {
-        request
-            .as_ptr()
-            .add(size_of::<NlMsgHdr>())
-            .cast::<IfAddrMsg>()
-            .read_unaligned()
-    };
+fn update_address(network: &NetNamespaceView, ty: u16, payload: &[u8]) -> StarryResult {
+    net::require_net_admin(network, &current_user_task())?;
+    net::require_initial_network_control(network)?;
+    let (addr, attrs) = parse_address(payload).ok_or(StarryError::InvalidInput)?;
     if addr.family != AF_INET {
         return Err(StarryError::from(Errno::EAFNOSUPPORT));
     }
 
-    let attrs = &request[size_of::<NlMsgHdr>() + size_of::<IfAddrMsg>()..msg_len];
     let local = parse_ipv4_attr(attrs, IFA_LOCAL)
         .or_else(|| parse_ipv4_attr(attrs, IFA_ADDRESS))
         .ok_or(StarryError::InvalidInput)?;
-    Ok(ax_net::set_interface_ipv4(
-        InterfaceId::new(addr.index),
-        Ipv4Addr::from(local),
-        addr.prefix_len,
-    )?)
-}
-
-fn handle_deladdr_request(request: &[u8]) -> StarryResult {
-    if request.len() < size_of::<NlMsgHdr>() + size_of::<IfAddrMsg>() {
-        return Err(StarryError::InvalidInput);
-    }
-    let header = unsafe { request.as_ptr().cast::<NlMsgHdr>().read_unaligned() };
-    let msg_len = (header.len as usize).min(request.len());
-    if msg_len < size_of::<NlMsgHdr>() + size_of::<IfAddrMsg>() {
-        return Err(StarryError::InvalidInput);
-    }
-    let addr = unsafe {
-        request
-            .as_ptr()
-            .add(size_of::<NlMsgHdr>())
-            .cast::<IfAddrMsg>()
-            .read_unaligned()
+    let update = if ty == RTM_NEWADDR {
+        ax_net::set_interface_ipv4
+    } else {
+        ax_net::remove_interface_ipv4
     };
-    if addr.family != AF_INET {
-        return Err(StarryError::from(Errno::EAFNOSUPPORT));
-    }
-
-    let attrs = &request[size_of::<NlMsgHdr>() + size_of::<IfAddrMsg>()..msg_len];
-    let local = parse_ipv4_attr(attrs, IFA_LOCAL)
-        .or_else(|| parse_ipv4_attr(attrs, IFA_ADDRESS))
-        .ok_or(StarryError::InvalidInput)?;
-    Ok(ax_net::remove_interface_ipv4(
+    Ok(update(
         InterfaceId::new(addr.index),
         Ipv4Addr::from(local),
         addr.prefix_len,
@@ -1234,23 +1178,17 @@ fn parse_ipv4_attr(mut buf: &[u8], ty: u16) -> Option<[u8; 4]> {
     None
 }
 
-fn parse_addr_filter(request: &[u8]) -> AddrFilter {
-    if request.len() < size_of::<NlMsgHdr>() + size_of::<IfAddrMsg>() {
+fn parse_address(payload: &[u8]) -> Option<(IfAddrMsg, &[u8])> {
+    let (address, attrs) = payload.split_at_checked(size_of::<IfAddrMsg>())?;
+    // SAFETY: The split above covers all integer fields, regardless of alignment.
+    let addr = unsafe { address.as_ptr().cast::<IfAddrMsg>().read_unaligned() };
+    Some((addr, attrs))
+}
+
+fn parse_addr_filter(payload: &[u8]) -> AddrFilter {
+    let Some((info, attrs)) = parse_address(payload) else {
         return AddrFilter::default();
-    }
-    let header = unsafe { request.as_ptr().cast::<NlMsgHdr>().read_unaligned() };
-    let msg_len = (header.len as usize).min(request.len());
-    if msg_len < size_of::<NlMsgHdr>() + size_of::<IfAddrMsg>() {
-        return AddrFilter::default();
-    }
-    let info = unsafe {
-        request
-            .as_ptr()
-            .add(size_of::<NlMsgHdr>())
-            .cast::<IfAddrMsg>()
-            .read_unaligned()
     };
-    let attrs = &request[size_of::<NlMsgHdr>() + size_of::<IfAddrMsg>()..msg_len];
     AddrFilter {
         family: info.family,
         index: (info.index > 0).then_some(info.index),

@@ -1,4 +1,4 @@
-//! Read-only sysfs projection of the interfaces published during boot.
+//! Read-only sysfs projection of the live interfaces in the mounted network view.
 
 use alloc::{borrow::Cow, boxed::Box, format, string::String, sync::Arc};
 use core::time::Duration;
@@ -6,7 +6,7 @@ use core::time::Duration;
 use ax_memory_addr::PAGE_SIZE_4K;
 use ax_net::{InterfaceFlags, InterfaceId, InterfaceInfo, InterfaceKind};
 use axfs_ng_vfs::{
-    NodePermission, VfsError, VfsResult,
+    DirEntry, NamespaceAccess, NodePermission, VfsError, VfsResult,
     tree::{RwFile, SimpleFileOperation},
 };
 
@@ -55,42 +55,88 @@ struct NetworkDirectory {
     namespace: NetNamespaceView,
 }
 
-fn is_boot_interface(interface: &InterfaceInfo) -> bool {
-    matches!(
-        interface.kind,
-        InterfaceKind::Loopback | InterfaceKind::Ethernet
-    )
-}
-
 impl SimpleDirOps for NetworkDirectory {
+    fn is_cacheable(&self) -> bool {
+        false
+    }
+
+    fn revalidate_child_in(
+        &self,
+        _: NamespaceAccess<'_>,
+        name: &str,
+        expected: &DirEntry,
+    ) -> VfsResult<bool> {
+        // Interface indices outlive renames and are never recycled. A new
+        // device with the same name must not validate a held directory.
+        let id = match self.view {
+            NetworkView::Class => expected.user_data().get::<InterfaceId>().map(|id| *id),
+            NetworkView::Devices => expected
+                .downcast::<SimpleDir<InterfaceDirectory>>()
+                .ok()
+                .map(|dir| dir.operations().id),
+        };
+        Ok(id.is_some_and(|id| {
+            self.namespace
+                .interface_by_id(id)
+                .is_some_and(|info| info.name == name)
+        }))
+    }
+
     fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
         Box::new(
             self.namespace
                 .interfaces()
-                .filter(is_boot_interface)
                 .map(|interface| Cow::Owned(interface.name)),
         )
     }
 
     fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
-        // Discover after network publication, rather than snapshotting an empty
-        // control plane when sysfs itself is constructed. These boot interface
-        // names/ids remain stable; changing TUN/TAP names are outside this view.
         let interface = self
             .namespace
             .interface_by_name(name)
-            .filter(is_boot_interface)
             .ok_or(VfsError::NotFound)?;
         Ok(match self.view {
             NetworkView::Class => {
                 let target = format!("../../devices/virtual/net/{}", interface.name);
-                SimpleSymlink::new(self.fs.clone(), move || Ok(target.clone())).into()
+                SimpleSymlink::new_with_data(
+                    self.fs.clone(),
+                    move || Ok(target.clone()),
+                    interface.id,
+                )
+                .into()
             }
             NetworkView::Devices => NodeOpsMux::Dir(SimpleDir::new_maker(
                 self.fs.clone(),
-                Arc::new(attributes(&self.fs, &interface, &self.namespace)),
+                Arc::new(InterfaceDirectory {
+                    id: interface.id,
+                    entries: attributes(&self.fs, &interface, &self.namespace),
+                }),
             )),
         })
+    }
+}
+
+struct InterfaceDirectory {
+    id: InterfaceId,
+    entries: DirSchema,
+}
+
+impl SimpleDirOps for InterfaceDirectory {
+    fn revalidate_child_in(
+        &self,
+        access: NamespaceAccess<'_>,
+        name: &str,
+        expected: &DirEntry,
+    ) -> VfsResult<bool> {
+        self.entries.revalidate_child_in(access, name, expected)
+    }
+
+    fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
+        self.entries.child_names()
+    }
+
+    fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
+        self.entries.lookup_child(name)
     }
 }
 

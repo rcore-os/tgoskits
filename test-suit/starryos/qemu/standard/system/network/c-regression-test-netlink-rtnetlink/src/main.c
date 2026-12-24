@@ -14,7 +14,8 @@
 #include <poll.h>
 #include <sched.h>
 #include <sys/mman.h>
-#include <sys/syscall.h>
+#include <net/if.h>
+#include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -84,6 +85,8 @@ struct rtattr_inl {
 #define NLMSG_ERROR   2
 #define NLMSG_DONE    3
 #define RTM_GETLINK   18
+#define RTM_NEWADDR   20
+#define RTM_GETADDR   22
 #define RTM_NEWLINK   16
 #define RTM_NEWROUTE  24
 #define RTM_GETROUTE  26
@@ -446,11 +449,144 @@ static void test_multicast_membership(void) {
     close(fd);
 }
 
+static int transfer_fd(int socket_fd, int outgoing) {
+    char data = 0;
+    struct iovec io = {&data, sizeof(data)};
+    _Alignas(struct cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {0};
+    struct msghdr message = {
+        .msg_iov = &io, .msg_iovlen = 1,
+        .msg_control = control, .msg_controllen = sizeof(control),
+    };
+    struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+    if (outgoing >= 0) {
+        header->cmsg_level = SOL_SOCKET;
+        header->cmsg_type = SCM_RIGHTS;
+        header->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(header), &outgoing, sizeof(int));
+        return sendmsg(socket_fd, &message, MSG_NOSIGNAL) == 1 ? 0 : -1;
+    }
+    if (recvmsg(socket_fd, &message, 0) != 1)
+        return -1;
+    header = CMSG_FIRSTHDR(&message);
+    if (!header || header->cmsg_level != SOL_SOCKET || header->cmsg_type != SCM_RIGHTS ||
+        header->cmsg_len != CMSG_LEN(sizeof(int)))
+        return -1;
+    int received;
+    memcpy(&received, CMSG_DATA(header), sizeof(int));
+    return received;
+}
+
+static int dump_has_interface(int fd, unsigned short type, int index) {
+    struct {
+        struct nlmsghdr_inl nh;
+        struct ifinfomsg_inl info;
+    } request = {
+        .nh = {.nlmsg_len = sizeof(request), .nlmsg_type = type,
+               .nlmsg_flags = NLMSG_REQUEST | NLMSG_DUMP, .nlmsg_seq = type},
+        .info = {.ifi_family = type == RTM_GETADDR ? AF_INET : AF_UNSPEC},
+    };
+    if (send(fd, &request, sizeof(request), 0) != sizeof(request))
+        return -1;
+    int found = 0;
+    for (;;) {
+        _Alignas(struct nlmsghdr_inl) char buf[8192];
+        struct pollfd ready = {.fd = fd, .events = POLLIN};
+        if (poll(&ready, 1, 2000) != 1)
+            return -1;
+        int len = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+        if (len <= 0)
+            return -1;
+        for (struct nlmsghdr_inl *nh = (void *)buf; NLMSG_OK(nh, len); nh = NLMSG_NEXT(nh, len)) {
+            if (nh->nlmsg_seq != type)
+                return -1;
+            if (nh->nlmsg_type == NLMSG_DONE)
+                return found;
+            if (nh->nlmsg_type != (type == RTM_GETADDR ? RTM_NEWADDR : RTM_NEWLINK) ||
+                nh->nlmsg_len < NLMSG_LENGTH(8))
+                return -1;
+            /* Both ifinfomsg and ifaddrmsg place the interface index at byte 4. */
+            int id;
+            memcpy(&id, (char *)NLMSG_DATA(nh) + 4, sizeof(id));
+            found |= id == index;
+        }
+    }
+}
+
+static void check_route_socket(int fd, int index, int visible) {
+    CHECK(fd >= 0, "obtain route socket");
+    if (fd < 0)
+        return;
+    CHECK_RET(dump_has_interface(fd, RTM_GETLINK, index), visible, "link follows socket namespace");
+    CHECK_RET(dump_has_interface(fd, RTM_GETADDR, index), visible, "address follows socket namespace");
+    struct route_dump_case route = {"socket namespace", sizeof(struct rtmsg_inl), AF_INET, 0, 0, visible};
+    check_getroute_dump(fd, &route);
+}
+
+static void check_socket_namespace(int channel) {
+    int old_ip = socket(AF_INET, SOCK_DGRAM, 0);
+    int old_route = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    struct ifreq addresses[16] = {0};
+    struct ifconf query = {.ifc_len = sizeof(addresses), .ifc_req = addresses};
+    CHECK_RET(ioctl(old_ip, SIOCGIFCONF, &query), 0, "enumerate original IPv4 interfaces");
+    struct ifreq ifr = {0};
+    for (int i = 0; i < query.ifc_len / (int)sizeof(ifr); i++) {
+        if (strcmp(addresses[i].ifr_name, "lo") != 0) {
+            ifr = addresses[i];
+            break;
+        }
+    }
+    CHECK(ifr.ifr_name[0], "original namespace has a non-loopback IPv4 interface");
+    CHECK_RET(syscall(SYS_unshare, CLONE_NEWNET), 0, "enter a new network namespace");
+    if (__fail)
+        return;
+    int new_ip = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK_RET(ioctl(old_ip, SIOCGIFINDEX, &ifr), 0, "old IP socket retains interface");
+    int index = ifr.ifr_ifindex;
+    CHECK_RET(ioctl(old_ip, SIOCGIFADDR, &ifr), 0, "old IP socket retains address");
+    CHECK_ERR(ioctl(new_ip, SIOCGIFINDEX, &ifr), ENODEV, "new IP socket hides interface");
+    CHECK_ERR(ioctl(new_ip, SIOCGIFADDR, &ifr), ENODEV, "new IP socket hides address");
+    check_route_socket(old_route, index, 1);
+    check_route_socket(socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE), index, 0);
+    check_route_socket(transfer_fd(channel, -1), index, 1);
+}
+
+static void test_socket_namespace(void) {
+    int pair[2];
+    int result = socketpair(AF_UNIX, SOCK_STREAM, 0, pair);
+    CHECK_RET(result, 0, "create descriptor channel");
+    if (result != 0)
+        return;
+    fflush(NULL);
+    pid_t child = fork();
+    if (child == 0) {
+        close(pair[0]);
+        __fail = 0;
+        check_socket_namespace(pair[1]);
+        fflush(NULL);
+        _exit(__fail != 0);
+    }
+    close(pair[1]);
+    CHECK(child > 0, "fork network namespace receiver");
+    if (child > 0) {
+        int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+        CHECK(fd >= 0 && transfer_fd(pair[0], fd) == 0, "send parent's route socket");
+        if (fd >= 0)
+            close(fd);
+    }
+    close(pair[0]);
+    if (child > 0) {
+        int status;
+        CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              "old, new and received sockets use their creation namespaces");
+    }
+}
+
 int main(void) {
     TEST_START("netlink rtnetlink");
     check_ancillary_copy_fault(0);
     check_ancillary_copy_fault(1);
     test_multicast_membership();
+    test_socket_namespace();
 
     int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
     CHECK(fd >= 0, "socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE)");

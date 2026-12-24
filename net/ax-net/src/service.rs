@@ -479,8 +479,36 @@ impl NetControl {
             .ok_or(NetError::StorageFull)
     }
 
-    /// Records `IFF_UP` for a TUN or TAP interface and returns its name.
-    pub(crate) fn set_tun_up(&self, interface_id: InterfaceId, up: bool) -> NetResult<String> {
+    pub(crate) fn tun_by_id(&self, id: InterfaceId) -> Option<Arc<TunShared>> {
+        self.state
+            .read()
+            .interfaces
+            .iter()
+            .find(|interface| interface.id == id)?
+            .tun
+            .clone()
+    }
+
+    pub(crate) fn tun_interface(&self, shared: &Arc<TunShared>) -> Option<InterfaceInfo> {
+        self.state
+            .read()
+            .interfaces
+            .iter()
+            .find(|interface| {
+                interface
+                    .tun
+                    .as_ref()
+                    .is_some_and(|tun| Arc::ptr_eq(tun, shared))
+            })
+            .map(NetInterface::to_info)
+    }
+
+    /// Records `IFF_UP` for a TUN or TAP interface and returns its queue.
+    pub(crate) fn set_tun_up(
+        &self,
+        interface_id: InterfaceId,
+        up: bool,
+    ) -> NetResult<Arc<TunShared>> {
         self.update_tun(interface_id, |interface| {
             interface
                 .flags
@@ -488,10 +516,14 @@ impl NetControl {
         })
     }
 
-    /// Records the MTU of a TUN or TAP interface and returns its name. The
+    /// Records the MTU of a TUN or TAP interface and returns its queue. The
     /// shared protocol buffers hold at most a standard frame, so larger values
     /// are refused.
-    pub(crate) fn set_tun_mtu(&self, interface_id: InterfaceId, mtu: usize) -> NetResult<String> {
+    pub(crate) fn set_tun_mtu(
+        &self,
+        interface_id: InterfaceId,
+        mtu: usize,
+    ) -> NetResult<Arc<TunShared>> {
         if !(MIN_MTU..=STANDARD_MTU).contains(&mtu) {
             return Err(NetError::InvalidInput);
         }
@@ -502,18 +534,19 @@ impl NetControl {
         &self,
         interface_id: InterfaceId,
         update: impl FnOnce(&mut NetInterface),
-    ) -> NetResult<String> {
+    ) -> NetResult<Arc<TunShared>> {
         let mut state = self.state.write();
         let interface = state
             .interfaces
             .iter_mut()
             .find(|interface| interface.id == interface_id)
             .ok_or(NetError::NoSuchDevice)?;
-        if !interface.kind.is_tun_tap() {
-            return Err(NetError::OperationNotSupported);
-        }
+        let shared = interface
+            .tun
+            .clone()
+            .ok_or(NetError::OperationNotSupported)?;
         update(interface);
-        Ok(interface.name.clone())
+        Ok(shared)
     }
 }
 
@@ -543,6 +576,7 @@ pub struct Service {
 
 #[derive(Clone)]
 pub(crate) struct NetInterface {
+    pub tun: Option<Arc<TunShared>>,
     pub id: InterfaceId,
     pub name: String,
     pub kind: InterfaceKind,
@@ -793,6 +827,7 @@ impl Service {
         };
         self.router.add_device(id, device);
         self.control.add_interface(NetInterface {
+            tun: Some(shared.clone()),
             id,
             name,
             kind,
@@ -804,6 +839,28 @@ impl Service {
             flags,
         });
         Ok(shared)
+    }
+
+    /// Serialize name selection with registration and removal under the service lock.
+    pub(crate) fn rename_tun(&mut self, id: InterfaceId, requested: &str) -> NetResult {
+        let interface = self
+            .control
+            .interface_by_id(id)
+            .ok_or(NetError::NoSuchDevice)?;
+        if !interface.kind.is_tun_tap() {
+            return Err(NetError::OperationNotSupported);
+        }
+        if requested.is_empty() {
+            return Err(NetError::InvalidInput);
+        }
+        if requested == interface.name {
+            return Ok(());
+        }
+        let name = self.control.allocate_tun_name(requested, interface.kind)?;
+        self.control
+            .update_tun(id, |interface| interface.name.clone_from(&name))?;
+        self.router.rename_device(id, name);
+        Ok(())
     }
 
     /// Unregisters a TUN or TAP interface and everything that refers to its
@@ -1546,6 +1603,7 @@ mod tests {
             (InterfaceId::new(3), InterfaceKind::Ethernet, eth1),
         ] {
             service.control.add_interface(NetInterface {
+                tun: None,
                 id,
                 name: format!("if{}", id.get()),
                 kind,

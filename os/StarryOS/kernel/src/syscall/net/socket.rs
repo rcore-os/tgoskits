@@ -230,7 +230,7 @@ pub fn sys_accept4(
 
     let cloexec = flags & O_CLOEXEC != 0;
     let listener = Socket::from_fd(fd)?;
-    let socket = Socket::new(listener.accept_user(current)?, listener.ip_domain());
+    let socket = listener.accept_user(current)?;
     if flags & O_NONBLOCK != 0 {
         socket.set_nonblocking(true)?;
     }

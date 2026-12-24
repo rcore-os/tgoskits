@@ -20,6 +20,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -408,6 +409,29 @@ cleanup:
     close_test_fd(tap);
 }
 
+static void check_sysfs_removed(const char *name) {
+    char path[96];
+    struct stat st;
+    snprintf(path, sizeof(path), "/sys/class/net/%s", name);
+    CHECK_ERR(lstat(path, &st), ENOENT, "old sysfs class link is gone");
+    snprintf(path, sizeof(path), "/sys/devices/virtual/net/%s", name);
+    CHECK_ERR(lstat(path, &st), ENOENT, "old sysfs device directory is gone");
+}
+
+static int sysfs_value(const char *name, const char *attribute) {
+    char path[96], value[32];
+    snprintf(path, sizeof(path), "/sys/class/net/%s/%s", name, attribute);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return -1;
+    ssize_t count = read(fd, value, sizeof(value) - 1);
+    close_test_fd(fd);
+    if (count <= 0)
+        return -1;
+    value[count] = 0;
+    return atoi(value);
+}
+
 static void test_persist(void) {
     int fd = open_tun();
     if (fd < 0)
@@ -422,6 +446,9 @@ static void test_persist(void) {
     CHECK(ret == 0, "mark this tstper0 with MTU 1400");
     if (ret != 0)
         goto release_first;
+    int first_index = sysfs_value("tstper0", "ifindex");
+    CHECK(first_index > 0, "created TUN appears in sysfs");
+    CHECK_RET(sysfs_value("tstper0", "mtu"), 1400, "sysfs exposes the configured MTU");
     persistent = ioctl(fd, TUNSETPERSIST, 1L) == 0;
     CHECK(persistent, "TUNSETPERSIST 1");
     if (!persistent)
@@ -448,6 +475,7 @@ static void test_persist(void) {
 
 release_first:
     release_persistent_fixture(fd, attached, "tstper0", persistent);
+    check_sysfs_removed("tstper0");
     if (__fail != failed_before)
         return;
 
@@ -459,8 +487,22 @@ release_first:
         return;
     }
     CHECK_RET(get_mtu("tstper0"), 1500, "the new device starts at MTU 1500");
+    int index = sysfs_value("tstper0", "ifindex");
+    CHECK(index > 0 && index != first_index, "recreated TUN has a fresh sysfs identity");
+    CHECK_RET(sysfs_value("tstper0", "mtu"), 1500, "recreated TUN has fresh attributes");
+    struct ifreq rename_req = ifreq_for("tstper0");
+    set_ifname(rename_req.ifr_newname, "tstren0");
+    int renamed = ioctl(ctl, SIOCSIFNAME, &rename_req) == 0;
+    CHECK(renamed, "rename the new TUN");
+    if (renamed) {
+        check_sysfs_removed("tstper0");
+        CHECK_RET(sysfs_value("tstren0", "ifindex"), index, "rename preserves interface identity");
+        CHECK_RET(ioctl(fd, TUNGETIFF, &ifr), 0, "read the renamed device");
+        CHECK(strcmp(ifr.ifr_name, "tstren0") == 0, "open file follows the renamed TUN");
+    }
     close_test_fd(fd);
-    check_device_released("tstper0");
+    check_device_released(renamed ? "tstren0" : "tstper0");
+    check_sysfs_removed("tstren0");
 
     fd = open_tun();
     if (fd < 0)
@@ -469,14 +511,21 @@ release_first:
         close_test_fd(fd);
         return;
     }
+    int tap_index = sysfs_value("tstper1", "ifindex");
+    CHECK(tap_index > 0, "created TAP appears in sysfs");
     close_test_fd(fd);
     check_device_released("tstper1");
+    check_sysfs_removed("tstper1");
     if (__cleanup_failure)
         return;
     fd = open_tun();
     if (fd < 0)
         return;
     int created = create_device(fd, "tstper1", IFF_TAP | IFF_NO_PI, NULL, "the name of a removed TAP is free") == 0;
+    if (created) {
+        int new_index = sysfs_value("tstper1", "ifindex");
+        CHECK(new_index > 0 && new_index != tap_index, "recreated TAP has a fresh sysfs identity");
+    }
     close_test_fd(fd);
     if (created)
         check_device_released("tstper1");

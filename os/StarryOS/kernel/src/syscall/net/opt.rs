@@ -221,6 +221,7 @@ fn normalize_ipv6_tclass(value: i32) -> StarryResult<u8> {
 }
 
 fn read_bind_to_device(
+    socket: &Socket,
     current: &crate::task::UserTaskRef,
     optval: UserConstPtr<u8>,
     optlen: socklen_t,
@@ -237,7 +238,9 @@ fn read_bind_to_device(
         return Ok(None);
     }
     let name = core::str::from_utf8(&buf[..end]).map_err(|_| StarryError::InvalidInput)?;
-    ax_net::interface_by_name(name)
+    socket
+        .network()
+        .interface_by_name(name)
         .map(|info| Some(info.id))
         .ok_or(StarryError::NoSuchDevice)
 }
@@ -251,7 +254,7 @@ fn write_bind_to_device(
     let mut binding = None;
     socket.get_option(GetSocketOption::BindToDevice(&mut binding))?;
     let name = binding
-        .and_then(ax_net::interface_by_id)
+        .and_then(|id| socket.network().interface_by_id(id))
         .map(|info| info.name)
         .unwrap_or_default();
     let bytes = name.as_bytes();
@@ -921,7 +924,7 @@ pub fn sys_setsockopt(
     {
         use linux_raw_sys::net::{SO_BINDTODEVICE, SOL_SOCKET};
         if (level, optname) == (SOL_SOCKET, SO_BINDTODEVICE) {
-            let binding = read_bind_to_device(current, optval, optlen)?;
+            let binding = read_bind_to_device(&socket, current, optval, optlen)?;
             socket.set_option(SetSocketOption::BindToDevice(&binding))?;
             return Ok(0);
         }

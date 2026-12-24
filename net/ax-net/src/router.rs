@@ -635,6 +635,14 @@ impl Router {
         self.devices.len() - 1
     }
 
+    pub(crate) fn rename_device(&mut self, id: InterfaceId, name: String) {
+        if let Some(index) = self.device_index_for_interface_id(id)
+            && let Some(device) = self.devices[index].as_mut()
+        {
+            device.name = name;
+        }
+    }
+
     /// Unregisters the device behind `interface_id` and returns its index.
     pub fn remove_device(&mut self, interface_id: InterfaceId) -> Option<usize> {
         let dev = self.device_index_for_interface_id(interface_id)?;

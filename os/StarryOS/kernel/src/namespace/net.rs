@@ -15,8 +15,7 @@ pub static ROOT_NET_NS: ax_lazyinit::LazyLock<Arc<RawSpinLock<NetNamespace>>> =
 
 /// Network namespace identity shared through `NsProxy`.
 ///
-/// Namespace-aware consumers use `ns_id` to select the calling task's view,
-/// including interface ioctl queries and rtnetlink interface/route dumps.
+/// Sockets and sysfs retain a view of their creating namespace.
 /// Interface and routing control state remains owned by the global `ax_net`
 /// service and control objects.
 pub struct NetNamespace {
@@ -61,26 +60,47 @@ impl NetNamespaceView {
         Self(namespace)
     }
 
-    fn is_root(&self) -> bool {
-        self.0.lock_irqsave().ns_id == 0
+    pub(crate) fn current() -> Self {
+        let task = crate::task::current_user_task();
+        let namespaces = task.as_thread().proc_data.namespace_snapshot();
+        Self::new(namespaces.net_ns.clone())
     }
 
-    pub(crate) fn interfaces(&self) -> impl Iterator<Item = ax_net::InterfaceInfo> + use<> {
-        let root = self.is_root();
+    pub(crate) fn same_namespace(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub(crate) fn is_root(&self) -> bool {
+        Arc::ptr_eq(&self.0, &ROOT_NET_NS)
+    }
+
+    pub(crate) fn owner(&self) -> UserNamespaceRef {
+        self.0.lock_irqsave().user_namespace().clone()
+    }
+
+    fn visible(&self, id: ax_net::InterfaceId) -> bool {
+        self.is_root() || id == ax_net::InterfaceId::LOOPBACK
+    }
+
+    pub(crate) fn interfaces(&self) -> impl Iterator<Item = ax_net::InterfaceInfo> + '_ {
         ax_net::interfaces()
             .into_iter()
-            .filter(move |interface| root || interface.kind == ax_net::InterfaceKind::Loopback)
+            .filter(|info| self.visible(info.id))
     }
 
     pub(crate) fn interface_by_id(&self, id: ax_net::InterfaceId) -> Option<ax_net::InterfaceInfo> {
-        let root = self.is_root();
-        ax_net::interface_by_id(id)
-            .filter(|interface| root || interface.kind == ax_net::InterfaceKind::Loopback)
+        self.visible(id)
+            .then(|| ax_net::interface_by_id(id))
+            .flatten()
     }
 
     pub(crate) fn interface_by_name(&self, name: &str) -> Option<ax_net::InterfaceInfo> {
-        let root = self.is_root();
-        ax_net::interface_by_name(name)
-            .filter(|interface| root || interface.kind == ax_net::InterfaceKind::Loopback)
+        ax_net::interface_by_name(name).filter(|info| self.visible(info.id))
+    }
+
+    pub(crate) fn default_routes(&self) -> impl Iterator<Item = ax_net::RouteInfo> + '_ {
+        ax_net::default_routes()
+            .into_iter()
+            .filter(|route| self.visible(route.interface_id))
     }
 }
