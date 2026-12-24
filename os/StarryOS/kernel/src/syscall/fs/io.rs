@@ -246,7 +246,7 @@ pub fn sys_truncate(
         .write(true)
         .open_loc(location)?
         .into_file()?;
-    file.set_len(length as _)?;
+    file.set_len_with_policy(length as _, cred.as_ref())?;
     Ok(0)
 }
 
@@ -278,7 +278,7 @@ pub fn sys_ftruncate(fd: c_int, length: __kernel_off_t) -> StarryResult<isize> {
     if (length as u64) > u32::MAX as u64 * 4096 {
         return Err(StarryError::from(Errno::EFBIG));
     }
-    f.inner().access(FileFlags::WRITE)?.set_len(length as _)?;
+    super::with_current_cred_policy(|policy| f.inner().set_len_with_policy(length as _, policy))?;
     Ok(0)
 }
 
@@ -347,23 +347,22 @@ pub fn sys_fallocate(
     }
     memfd_check_resize_seals(&f_like, old_len, new_len)?;
 
-    match operation {
+    super::with_current_cred_policy(|policy| match operation {
         0 => {
             if Memfd::from_fd(fd).is_ok() {
                 if keep_size {
                     return Err(StarryError::OperationNotSupported);
                 }
-                if new_len != old_len {
-                    file.set_len(new_len)?;
-                }
+                inner.set_len_with_policy(new_len, policy)?;
             } else {
                 let mode = if keep_size {
                     PreallocationMode::KeepSize
                 } else {
                     PreallocationMode::ExtendSize
                 };
-                file.preallocate(offset as u64, len as u64, mode)?;
+                inner.preallocate_with_policy(offset as u64, len as u64, mode, policy)?;
             }
+            Ok(())
         }
         FALLOC_FL_ZERO_RANGE => {
             let mode = if keep_size {
@@ -371,23 +370,43 @@ pub fn sys_fallocate(
             } else {
                 PreallocationMode::ExtendSize
             };
-            file.operate_range(
+            inner.operate_range_with_policy(
                 offset as u64,
                 len as u64,
                 FileRangeOperation::ZeroRange(mode),
+                policy,
             )?;
+            Ok(())
         }
         FALLOC_FL_PUNCH_HOLE => {
-            file.operate_range(offset as u64, len as u64, FileRangeOperation::PunchHole)?;
+            inner.operate_range_with_policy(
+                offset as u64,
+                len as u64,
+                FileRangeOperation::PunchHole,
+                policy,
+            )?;
+            Ok(())
         }
         FALLOC_FL_COLLAPSE_RANGE => {
-            file.operate_range(offset as u64, len as u64, FileRangeOperation::CollapseRange)?;
+            inner.operate_range_with_policy(
+                offset as u64,
+                len as u64,
+                FileRangeOperation::CollapseRange,
+                policy,
+            )?;
+            Ok(())
         }
         FALLOC_FL_INSERT_RANGE => {
-            file.operate_range(offset as u64, len as u64, FileRangeOperation::InsertRange)?;
+            inner.operate_range_with_policy(
+                offset as u64,
+                len as u64,
+                FileRangeOperation::InsertRange,
+                policy,
+            )?;
+            Ok(())
         }
         _ => unreachable!(),
-    }
+    })?;
     Ok(0)
 }
 
@@ -529,7 +548,8 @@ pub fn sys_pwrite64(
         check_access(buf as usize, len)?;
         memfd.check_write_seal()?;
         let data = copy_user_read_buf(current, buf, len)?;
-        let write = memfd.write_at(data.as_slice(), offset as u64)?;
+        let cred = current.as_thread().cred();
+        let write = memfd.write_at_with_policy(data.as_slice(), offset as u64, cred.as_ref())?;
         return Ok(write as _);
     }
     let f = file_or_espipe_write(fd)?;
@@ -541,7 +561,10 @@ pub fn sys_pwrite64(
     check_access(buf as usize, len)?;
     memfd_checks_before_write_at(&file_like, offset as u64, len as u64)?;
     let data = copy_user_read_buf(current, buf, len)?;
-    let write = f.inner().write_at(data.as_slice(), offset as _)?;
+    let cred = current.as_thread().cred();
+    let write = f
+        .inner()
+        .write_at_with_policy(data.as_slice(), offset as _, cred.as_ref())?;
     Ok(write as _)
 }
 
@@ -651,11 +674,16 @@ pub fn sys_pwritev2(
                 memfd.check_write_seal()?;
             }
             let data = copy_user_iov_read_buf(source)?;
-            Ok(memfd.write_at(data.as_slice(), offset as u64)? as _)
+            let cred = current.as_thread().cred();
+            Ok(memfd.write_at_with_policy(data.as_slice(), offset as u64, cred.as_ref())? as _)
         } else {
             memfd_checks_before_write_at(&file_like, offset as u64, source.byte_len() as u64)?;
             let data = copy_user_iov_read_buf(source)?;
-            Ok(file.inner().write_at(data.as_slice(), offset as _)? as _)
+            let cred = current.as_thread().cred();
+            Ok(file
+                .inner()
+                .write_at_with_policy(data.as_slice(), offset as _, cred.as_ref())?
+                as _)
         }
     }
 }
@@ -800,14 +828,16 @@ impl SendFileDestination {
             SendFileDestination::Offset(file, user, pos) => {
                 let file_like: Arc<dyn FileLike> = file.clone();
                 super::memfd::memfd_checks_before_write_at(&file_like, *pos, buf.len() as u64)?;
-                let bytes_written = file.inner().write_at(buf, *pos)?;
+                let cred = current.as_thread().cred();
+                let bytes_written = file.inner().write_at_with_policy(buf, *pos, cred.as_ref())?;
                 *pos += bytes_written as u64;
                 user.vm_write(current, *pos)?;
                 Ok(bytes_written)
             }
             SendFileDestination::OffsetMemfd(memfd, offset) => {
                 let off = offset.vm_read(current)?;
-                let bytes_written = memfd.write_at(buf, off)?;
+                let cred = current.as_thread().cred();
+                let bytes_written = memfd.write_at_with_policy(buf, off, cred.as_ref())?;
                 offset.vm_write(current, off + bytes_written as u64)?;
                 Ok(bytes_written)
             }

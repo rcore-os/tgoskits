@@ -94,7 +94,13 @@ bitflags::bitflags! {
     }
 }
 
-/// Byte-addressed regular-file operations implemented by filesystem backends.
+/// Byte-addressed regular-file storage operations implemented by filesystem backends.
+///
+/// Data and storage methods (`read_at`, `write_at`, `append`, `set_len`,
+/// `operate_range`, `preallocate`) operate on file storage only: they do not
+/// update logical timestamps (`atime`, `mtime`, `ctime`) or clear set-id
+/// privilege bits. Logical file-modification metadata and credential policy are
+/// owned by the VFS `File` layer.
 pub trait RegularFileOps: NodeOps {
     /// Creates operations for one new open file description after access checks.
     ///
@@ -120,22 +126,49 @@ pub trait RegularFileOps: NodeOps {
         Err(VfsError::OperationNotSupported)
     }
 
-    /// Reads a number of bytes starting from a given offset.
+    /// Reads a number of bytes starting from a given offset without updating `atime`.
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
 
-    /// Writes a number of bytes starting from a given offset.
+    /// Writes a number of bytes starting from a given offset without updating
+    /// logical timestamps or clearing set-id privilege bits.
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize>;
 
-    /// Appends data to the file.
+    /// Appends data to the file without updating logical timestamps or clearing
+    /// set-id privilege bits.
     ///
     /// Returns `(written, offset)` where `written` is the number of bytes
     /// written and `offset` is the new file size.
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)>;
 
-    /// Sets the size of the file.
+    /// Validates whether this backend allows changing the file size to `len`
+    /// without mutating state.
+    ///
+    /// Callers run this read-only preflight before committing logical metadata
+    /// so unsupported or invalid truncations fail without metadata side effects.
+    fn validate_set_len(&self, _len: u64) -> VfsResult<()> {
+        Ok(())
+    }
+
+    /// Sets the size of the file without updating logical timestamps or
+    /// clearing set-id privilege bits.
     fn set_len(&self, len: u64) -> VfsResult<()>;
 
-    /// Applies one storage or mapping operation to a byte range.
+    /// Validates whether this backend supports `operation` on
+    /// `[offset, offset + len)` without mutating state.
+    ///
+    /// Common bounds (`len > 0`, `offset + len` overflow) are validated by the
+    /// VFS caller; backends check backend-specific capabilities and geometry.
+    fn validate_range_operation(
+        &self,
+        _offset: u64,
+        _len: u64,
+        _operation: FileRangeOperation,
+    ) -> VfsResult<()> {
+        Err(VfsError::OperationNotSupported)
+    }
+
+    /// Applies one storage or mapping operation to a byte range without
+    /// updating logical timestamps or clearing set-id privilege bits.
     fn operate_range(
         &self,
         _offset: u64,

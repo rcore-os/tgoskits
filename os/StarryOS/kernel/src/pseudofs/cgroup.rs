@@ -243,6 +243,7 @@ impl NodeOps for CgroupProcsInode {
     fn sync(&self, data_only: bool) -> VfsResult<()>;
     fn len(&self) -> VfsResult<u64>;
     fn flags(&self) -> NodeFlags;
+    fn shared_inode_lock(&self) -> Option<axfs_ng_vfs::InodeLock>;
 
     fn metadata(&self) -> VfsResult<Metadata> {
         let mut metadata = self.file.metadata()?;
@@ -275,6 +276,7 @@ impl RegularFileOps for CgroupProcsInode {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize>;
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)>;
+    fn validate_set_len(&self, len: u64) -> VfsResult<()>;
     fn set_len(&self, len: u64) -> VfsResult<()>;
 }
 
@@ -335,8 +337,20 @@ impl OpenedFileIo for OpenedCgroupControl {
         self.control.write_content(buf)
     }
 
+    fn supports_append(&self) -> bool {
+        true
+    }
+
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
         Ok((self.write_at(buf, 0)?, 0))
+    }
+
+    fn supports_set_len(&self) -> bool {
+        true
+    }
+
+    fn validate_set_len(&self, len: u64) -> VfsResult<()> {
+        self.location.entry().as_file()?.validate_set_len(len)
     }
 
     fn set_len(&self, len: u64) -> VfsResult<()> {
@@ -546,6 +560,8 @@ impl NodeOps for CgroupDir {
     fn filesystem(&self) -> &dyn FilesystemOps;
 
     fn sync(&self, data_only: bool) -> VfsResult<()>;
+
+    fn shared_inode_lock(&self) -> Option<axfs_ng_vfs::InodeLock>;
 
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self

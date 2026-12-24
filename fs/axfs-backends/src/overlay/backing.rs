@@ -12,7 +12,7 @@ use ax_sync::{Mutex, RawSpinLock};
 use axfs_ng_vfs::{
     DirEntry, FileExtentMap, FileExtentTarget, FileNode, FileRangeOperation, FilesystemOps,
     Location, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodeType, Reference, RegularFileOps,
-    SymlinkOps, TypeMap, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
+    SymlinkOps, TypeMap, VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
 };
 
 use super::{
@@ -111,16 +111,16 @@ struct InodeState {
 
 pub(super) struct InodeOwner {
     fs: Weak<OverlayFs>,
-    inode: u64,
-    user_data: RawSpinLock<TypeMap>,
+    pub(super) inode: u64,
+    pub(super) user_data: RawSpinLock<TypeMap>,
     origin: Location,
     origin_key: Option<NativeInode>,
     state: Mutex<InodeState>,
 }
 
 impl InodeOwners {
-    fn select(&self, fs: &Arc<OverlayFs>, binding: &OverlayBacking) -> Arc<InodeOwner> {
-        let location = binding.selected().expect("leaf has a backing");
+    pub(super) fn select(&self, fs: &Arc<OverlayFs>, binding: &OverlayBacking) -> Arc<InodeOwner> {
+        let location = binding.selected().expect("overlay node has a backing");
         let upper = binding.upper().is_some();
         let key = NativeInode::of(location, upper);
         let found = self.0.lock().get(&key).cloned();
@@ -261,6 +261,17 @@ impl NodeOps for OverlayFile {
     }
 
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
+        // Implicit atime-only updates must not force copy-up of lower-only files.
+        if update.mode.is_none()
+            && update.owner.is_none()
+            && update.mtime.is_none()
+            && update.ctime.is_none()
+        {
+            if let Some(upper) = self.owner.upper() {
+                return upper.update_metadata(update);
+            }
+            return Ok(());
+        }
         self.ensure_upper()?.update_metadata(update)
     }
 
@@ -323,19 +334,61 @@ impl SymlinkOps for OverlayFile {
 
 impl RegularFileOps for OverlayFile {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
-        open_read(self.current())?.read_at(buf, offset)
+        open_read(self.current())?.backend()?.read_at(buf, offset)
     }
 
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
-        open_write(self.ensure_upper()?)?.write_at(buf, offset)
+        open_write(self.ensure_upper()?)?
+            .backend()?
+            .write_at(buf, offset)
     }
 
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
         open_write(self.ensure_upper()?)?.backend()?.append(buf)
     }
 
+    fn validate_set_len(&self, len: u64) -> VfsResult<()> {
+        if let Some(upper) = self.owner.upper() {
+            return upper.entry().as_file()?.validate_set_len(len);
+        }
+        if self.current().node_type() != NodeType::RegularFile {
+            return Err(VfsError::InvalidInput);
+        }
+        if self.fs.work_dir.is_none() {
+            return Err(VfsError::ReadOnlyFilesystem);
+        }
+        Ok(())
+    }
+
     fn set_len(&self, len: u64) -> VfsResult<()> {
-        open_write(self.ensure_upper()?)?.set_len(len)
+        open_write(self.ensure_upper()?)?.backend()?.set_len(len)
+    }
+
+    /// Forwards range validation to the upper file so unsupported or invalid
+    /// range operations fail before VFS write preparation mutates metadata.
+    fn validate_range_operation(
+        &self,
+        offset: u64,
+        len: u64,
+        operation: FileRangeOperation,
+    ) -> VfsResult<()> {
+        if self.current().node_type() != NodeType::RegularFile {
+            return Err(VfsError::OperationNotSupported);
+        }
+        if self.fs.work_dir.is_none() {
+            return Err(VfsError::ReadOnlyFilesystem);
+        }
+        if len == 0 {
+            return Err(VfsError::InvalidInput);
+        }
+        offset.checked_add(len).ok_or(VfsError::FileTooLarge)?;
+        // Copy-up preserves mode and timestamps verbatim; validating against the
+        // real upper inode ensures unsupported or misaligned operations abort
+        // before `prepare_file_write_locked` strips set-id bits or advances times.
+        self.ensure_upper()?
+            .entry()
+            .as_file()?
+            .validate_range_operation(offset, len, operation)
     }
 
     fn operate_range(&self, offset: u64, len: u64, operation: FileRangeOperation) -> VfsResult<()> {

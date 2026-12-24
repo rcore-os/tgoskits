@@ -202,6 +202,22 @@ impl Ext4State {
     }
 }
 
+/// Shared per-inode storage-exclusion and VFS-mutation locks owned by every
+/// live [`InodeLifetime`] for one allocated inode on this mount.
+pub(crate) struct InodeAccessState {
+    pub(crate) content: Arc<AccessGate>,
+    pub(crate) mutation: axfs_ng_vfs::InodeLock,
+}
+
+impl InodeAccessState {
+    fn new() -> Self {
+        Self {
+            content: Arc::new(AccessGate::new()),
+            mutation: axfs_ng_vfs::InodeLock::new(),
+        }
+    }
+}
+
 pub struct Ext4Filesystem {
     domain: Arc<VfsDomain>,
     id: FilesystemId,
@@ -214,7 +230,7 @@ pub struct Ext4Filesystem {
     inode_metadata: rsext4::InodeMetadataReader,
     mmp_worker: MountWorker,
     writeback: Writeback,
-    inode_access: Mutex<BTreeMap<InodeNumber, Weak<AccessGate>>>,
+    inode_access: Mutex<BTreeMap<InodeNumber, Weak<InodeAccessState>>>,
     namespace: Namespace,
     admission: Admission,
     cached_writes: Admission,
@@ -398,7 +414,7 @@ impl Ext4Filesystem {
         u64::from(self.inode_metadata.block_size())
     }
 
-    pub(crate) fn inode_access(&self, inode: InodeNumber) -> Arc<AccessGate> {
+    pub(crate) fn inode_access_state(&self, inode: InodeNumber) -> Arc<InodeAccessState> {
         // Registry lookup may nest under ext4 state, but never waits for an
         // inode lock. Content paths take inode exclusion before ext4 state.
         let mut locks = self.inode_access.lock();
@@ -406,9 +422,14 @@ impl Ext4Filesystem {
             return lock;
         }
         locks.retain(|_, lock| lock.strong_count() != 0);
-        let lock = Arc::new(AccessGate::new());
+        let lock = Arc::new(InodeAccessState::new());
         locks.insert(inode, Arc::downgrade(&lock));
         lock
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inode_access(&self, inode: InodeNumber) -> Arc<AccessGate> {
+        Arc::clone(&self.inode_access_state(inode).content)
     }
 
     pub(crate) fn finish_zero_link(&self, transition: ZeroLinkTransition) -> VfsResult<()> {

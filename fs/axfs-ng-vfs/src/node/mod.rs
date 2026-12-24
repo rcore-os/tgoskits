@@ -22,7 +22,7 @@ use inherit_methods_macro::inherit_methods;
 use smallvec::SmallVec;
 
 use crate::{
-    FilesystemOps, Metadata, MetadataUpdate, NamespaceAccess, NodeType, RawSpinLock,
+    FilesystemOps, InodeLock, Metadata, MetadataUpdate, NamespaceAccess, NodeType, RawSpinLock,
     RawSpinLockGuard, VfsError, VfsResult, WritebackPolicy, namespace::BindingCheck, path::PathBuf,
 };
 
@@ -73,6 +73,17 @@ pub trait NodeOps: Send + Sync + 'static {
     fn metadata(&self) -> VfsResult<Metadata>;
 
     /// Updates the metadata of the node.
+    ///
+    /// Fields set to `Some(_)` are applied according to the backend's native
+    /// format capabilities; fields set to `None` must be preserved without
+    /// implicitly synthesizing logical timestamps such as `ctime`. Callers are
+    /// responsible for logical metadata policy (for example, stamping `ctime`
+    /// on mode, owner, content, or explicit timestamp updates).
+    ///
+    /// Backends whose format cannot represent a requested timestamp on the
+    /// target node (such as the FAT root directory, which has no on-disk
+    /// directory entry) should return [`VfsError::OperationNotSupported`]
+    /// rather than reporting an unexecuted timestamp update as success.
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()>;
 
     /// Gets the filesystem
@@ -107,8 +118,21 @@ pub trait NodeOps: Send + Sync + 'static {
     }
 
     /// Returns inode-owned state that survives eviction of directory entries.
-    /// Memory filesystems use this for file contents shared by hard links.
+    ///
+    /// Backends that allow hard links or non-`Permanent` directory lookup
+    /// policies (`Revalidate` / `Ephemeral`), where independent lookups can
+    /// produce distinct live [`DirEntry`] handles for the same inode, must
+    /// expose shared inode state here or supply a lock via
+    /// [`NodeOps::shared_inode_lock`].
     fn inode_user_data(&self) -> Option<&RawSpinLock<TypeMap>> {
+        None
+    }
+
+    /// Returns a backend-owned inode mutation lock shared across independent
+    /// lookups and hard links of the same inode when the backend manages
+    /// shared inode state outside [`NodeOps::inode_user_data`] (for example,
+    /// ext4 `InodeLifetime` or [`crate::tree::SimpleFsNode`]).
+    fn shared_inode_lock(&self) -> Option<InodeLock> {
         None
     }
 }
@@ -529,6 +553,8 @@ impl DirEntry {
 
     /// Applies `update` to the node's metadata.
     pub fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()>;
+
+    pub(crate) fn shared_inode_lock(&self) -> Option<InodeLock>;
 
     /// Returns the node's size in bytes.
     #[allow(clippy::len_without_is_empty)]

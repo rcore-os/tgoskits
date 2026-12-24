@@ -24,7 +24,9 @@ impl SymlinkOps for Inode {
         let _inode = self.content_access().read()?;
         let len = usize::try_from(self.len()?).map_err(|_| VfsError::ValueOverflow)?;
         let mut target = alloc::vec![0; len];
-        let read = self.fs().read_inode(self.number(), 0, &mut target)?;
+        let read = self
+            .fs()
+            .read_inode_without_atime(self.number(), 0, &mut target)?;
         target.truncate(read);
         String::from_utf8(target).map_err(|_| VfsError::InvalidData)
     }
@@ -41,7 +43,8 @@ impl RegularFileOps for Inode {
 
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         let _inode = self.content_access().read()?;
-        self.fs().read_inode(self.number(), offset, buf)
+        self.fs()
+            .read_inode_without_atime(self.number(), offset, buf)
     }
 
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
@@ -79,10 +82,49 @@ impl RegularFileOps for Inode {
         self.require_regular_data()?;
         // An open-unlinked regular file stays alive by inode number, not by a
         // directory entry.
-        let mut resize = rsext4::InodeResize::new(self.number(), len);
+        let mut resize = rsext4::InodeResize::new(self.number(), len).without_timestamps();
         self.mutate(|ext4| ext4.resize_inode(&mut resize))
             .map_err(into_vfs_err)?;
         self.finish_metadata_change()
+    }
+
+    fn validate_range_operation(
+        &self,
+        offset: u64,
+        len: u64,
+        operation: VfsRangeOperation,
+    ) -> VfsResult<()> {
+        self.require_regular_data()?;
+        let end = offset.checked_add(len).ok_or(VfsError::FileTooLarge)?;
+        let block_bytes = self.fs().block_size();
+        let inode = self.lifetime.metadata().map_err(into_vfs_err)?;
+        match operation {
+            VfsRangeOperation::PunchHole => Ok(()),
+            VfsRangeOperation::Allocate(_) | VfsRangeOperation::ZeroRange(_) => {
+                if !inode.flags.contains(rsext4::InodeFlags::EXTENTS) {
+                    return Err(VfsError::OperationNotSupported);
+                }
+                if end.div_ceil(block_bytes) > u64::from(u32::MAX) + 1 {
+                    return Err(VfsError::FileTooLarge);
+                }
+                Ok(())
+            }
+            VfsRangeOperation::CollapseRange | VfsRangeOperation::InsertRange => {
+                if !offset.is_multiple_of(block_bytes) || !len.is_multiple_of(block_bytes) {
+                    return Err(VfsError::InvalidInput);
+                }
+                if !inode.flags.contains(rsext4::InodeFlags::EXTENTS) {
+                    return Err(VfsError::OperationNotSupported);
+                }
+                if matches!(operation, VfsRangeOperation::InsertRange) {
+                    let final_len = inode.size.checked_add(len).ok_or(VfsError::FileTooLarge)?;
+                    if end.max(final_len).div_ceil(block_bytes) > u64::from(u32::MAX) + 1 {
+                        return Err(VfsError::FileTooLarge);
+                    }
+                }
+                Ok(())
+            }
+        }
     }
 
     fn operate_range(&self, offset: u64, len: u64, operation: VfsRangeOperation) -> VfsResult<()> {
@@ -101,8 +143,10 @@ impl RegularFileOps for Inode {
         };
         let _inode = self.content_access().write()?;
         self.require_regular_data()?;
-        self.mutate(|ext4| ext4.operate_inode_range(self.number(), offset, len, operation))
-            .map_err(into_vfs_err)?;
+        self.mutate(|ext4| {
+            ext4.operate_inode_range_without_timestamps(self.number(), offset, len, operation)
+        })
+        .map_err(into_vfs_err)?;
         self.finish_metadata_change()
     }
 

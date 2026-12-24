@@ -266,7 +266,10 @@ pub fn prepare_file_data(file: &File, direct: bool) -> VfsResult<FileDataHandle>
 }
 
 fn open_data_backing(file: &File, overlay: &OverlayFile, direct: bool) -> VfsResult<File> {
-    if matches!(file.backend()?, FileBackend::Opened { .. }) {
+    if matches!(
+        file.backend()?,
+        FileBackend::OpenedRegular { .. } | FileBackend::Opened { .. }
+    ) {
         // An overlay node does not prove that an arbitrary open provider uses
         // its regular-file I/O. Do not substitute a different provider.
         return Err(VfsError::OperationNotSupported);

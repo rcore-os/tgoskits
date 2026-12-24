@@ -4,10 +4,10 @@ use alloc::sync::Arc;
 use core::any::Any;
 
 use axfs_ng_vfs::{
-    DeviceId, FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission,
-    VfsResult, WritebackPolicy, XattrOps,
+    DeviceId, FileTime, FilesystemOps, InodeLock, Metadata, MetadataUpdate, NodeFlags, NodeOps,
+    NodePermission, VfsResult, WritebackPolicy, XattrOps,
 };
-use rsext4::{Ext4Timestamp, FilePermissions, InodeFlags, InodeMetadataUpdate};
+use rsext4::{Ext4TimeSpec, Ext4Timestamp, FilePermissions, InodeFlags, InodeMetadataUpdate};
 
 use super::{super::util::directory_entry_type_to_vfs, Inode, into_vfs_err};
 
@@ -35,14 +35,31 @@ impl NodeOps for Inode {
                 .device_number
                 .map(|device| DeviceId::new(device.major(), device.minor()))
                 .unwrap_or_default(),
-            atime: Self::duration(inode.atime),
-            mtime: Self::duration(inode.mtime),
-            ctime: Self::duration(inode.ctime),
+            atime: Self::file_time(inode.atime),
+            mtime: Self::file_time(inode.mtime),
+            ctime: Self::file_time(inode.ctime),
         })
     }
 
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
         let _inode = self.content_access().write()?;
+        if update.mode.is_none()
+            && update.owner.is_none()
+            && update.mtime.is_none()
+            && update.ctime.is_none()
+        {
+            let Some(atime) = update.atime else {
+                return Ok(());
+            };
+            let atime = Self::timestamp(atime);
+            self.mutate(|ext4| ext4.update_inode_atime(self.number(), atime))
+                .map_err(into_vfs_err)?;
+            return self.finish_metadata_change();
+        }
+        let ctime = match update.ctime {
+            Some(ctime) => Ext4TimeSpec::Set(Self::timestamp(ctime)),
+            None => Ext4TimeSpec::Omit,
+        };
         let metadata = InodeMetadataUpdate {
             permissions: update
                 .mode
@@ -50,8 +67,9 @@ impl NodeOps for Inode {
                 .transpose()
                 .map_err(into_vfs_err)?,
             owner: update.owner,
-            atime: update.atime.map(Self::timestamp).transpose()?,
-            mtime: update.mtime.map(Self::timestamp).transpose()?,
+            atime: update.atime.map(Self::timestamp),
+            mtime: update.mtime.map(Self::timestamp),
+            ctime: Some(ctime),
             ..Default::default()
         };
         self.mutate(|ext4| ext4.update_inode_metadata(self.number(), metadata))
@@ -99,20 +117,21 @@ impl NodeOps for Inode {
     fn xattr_ops(&self) -> Option<&dyn XattrOps> {
         Some(self)
     }
+
+    fn shared_inode_lock(&self) -> Option<InodeLock> {
+        Some(self.lifetime.mutation_lock().clone())
+    }
 }
 
 impl Inode {
-    fn timestamp(value: core::time::Duration) -> VfsResult<Ext4Timestamp> {
-        let seconds = i64::try_from(value.as_secs())
-            .map_err(|_| into_vfs_err(rsext4::Ext4Error::overflow()))?;
-        Ok(Ext4Timestamp::new(seconds, value.subsec_nanos()))
+    fn timestamp(value: FileTime) -> Ext4Timestamp {
+        Ext4Timestamp::new(value.sec(), value.nsec())
     }
 
-    /// Converts an inode time to the VFS's time since the epoch. A `Duration`
-    /// cannot hold a time before 1970, so such a time reads as the epoch.
-    fn duration(value: Ext4Timestamp) -> core::time::Duration {
-        u64::try_from(value.sec).map_or(core::time::Duration::ZERO, |seconds| {
-            core::time::Duration::new(seconds, value.nsec)
-        })
+    const fn file_time(value: Ext4Timestamp) -> FileTime {
+        match FileTime::new(value.sec, value.nsec) {
+            Some(time) => time,
+            None => FileTime::from_secs(value.sec),
+        }
     }
 }

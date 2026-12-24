@@ -6,8 +6,9 @@ use inherit_methods_macro::inherit_methods;
 
 use super::fs::{SimpleFs, SimpleFsNode};
 use crate::{
-    FileNode, FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission,
-    NodeType, OpenAccess, RawSpinLock, RegularFileOps, SymlinkOps, TypeMap, VfsError, VfsResult,
+    FileNode, FilesystemOps, InodeLock, Metadata, MetadataUpdate, NodeFlags, NodeOps,
+    NodePermission, NodeType, OpenAccess, RawSpinLock, RegularFileOps, SymlinkOps, TypeMap,
+    VfsError, VfsResult,
 };
 
 /// Operations for a simple file.
@@ -141,6 +142,7 @@ impl NodeOps for SimpleSymlink {
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()>;
     fn filesystem(&self) -> &dyn FilesystemOps;
     fn sync(&self, data_only: bool) -> VfsResult<()>;
+    fn shared_inode_lock(&self) -> Option<InodeLock>;
 
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self
@@ -204,9 +206,9 @@ impl SimpleFile {
         mode: NodePermission,
         uid: u32,
         gid: u32,
-        atime: core::time::Duration,
-        mtime: core::time::Duration,
-        ctime: core::time::Duration,
+        atime: crate::FileTime,
+        mtime: crate::FileTime,
+        ctime: crate::FileTime,
     ) {
         let mut metadata = self.node.metadata.lock_irqsave();
         metadata.mode = mode;
@@ -241,6 +243,8 @@ impl NodeOps for SimpleFile {
     fn filesystem(&self) -> &dyn FilesystemOps;
 
     fn sync(&self, data_only: bool) -> VfsResult<()>;
+
+    fn shared_inode_lock(&self) -> Option<InodeLock>;
 
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self
@@ -371,6 +375,8 @@ impl<T: DirectRwFsFileOps> NodeOps for SpecialFsFile<T> {
 
     fn sync(&self, data_only: bool) -> VfsResult<()>;
 
+    fn shared_inode_lock(&self) -> Option<InodeLock>;
+
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self
     }
@@ -406,6 +412,14 @@ impl<T: DirectRwFsFileOps> RegularFileOps for SpecialFsFile<T> {
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
         let w = self.ops.write_at(buf, 0)?;
         Ok((w, 0))
+    }
+
+    fn validate_set_len(&self, len: u64) -> VfsResult<()> {
+        if len == 0 {
+            Ok(())
+        } else {
+            Err(VfsError::InvalidInput)
+        }
     }
 
     fn set_len(&self, len: u64) -> VfsResult<()> {

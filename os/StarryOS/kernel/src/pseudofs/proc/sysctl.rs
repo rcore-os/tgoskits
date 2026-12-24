@@ -5,7 +5,7 @@ use core::sync::atomic::Ordering;
 
 use ax_lazyinit::LazyInit;
 use ax_runtime::hal::time::wall_time;
-use axfs_ng_vfs::{NodePermission, VfsError};
+use axfs_ng_vfs::{FileTime, NodePermission, VfsError};
 
 use super::proc_file;
 use crate::{
@@ -21,7 +21,7 @@ fn boot_id_proc_file(fs: Arc<SimpleFs>) -> Option<Arc<SimpleFile>> {
     let generated_boot_id = boot_id_from_entropy(ax_runtime::hal::boot::boot_entropy())?;
     let boot_id = BOOT_ID.get_or_init(|| generated_boot_id).clone();
     let file = SimpleFile::new_regular(fs, move || Ok(boot_id.clone()));
-    let now = wall_time();
+    let now = FileTime::from_duration_saturating(wall_time());
     file.set_attrs(
         NodePermission::from_bits_truncate(0o444),
         0,

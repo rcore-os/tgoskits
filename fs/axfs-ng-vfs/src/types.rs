@@ -84,6 +84,127 @@ impl Default for NodePermission {
     }
 }
 
+/// Validated wall-clock file timestamp relative to the Unix epoch (1970-01-01T00:00:00Z).
+///
+/// `sec` may be negative for pre-1970 timestamps. `nsec` is always normalized to
+/// `0..1_000_000_000`, added forward from `sec` to match POSIX `struct timespec`
+/// and Linux `struct timespec64` (for example, `-0.25s` is `sec = -1, nsec = 750_000_000`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct FileTime {
+    sec: i64,
+    nsec: u32,
+}
+
+impl FileTime {
+    /// Unix epoch (`1970-01-01T00:00:00Z`).
+    pub const ZERO: Self = Self { sec: 0, nsec: 0 };
+
+    /// Number of nanoseconds in one second.
+    pub const NANOS_PER_SEC: u32 = 1_000_000_000;
+
+    /// Creates a validated timestamp, returning `None` if `nsec >= 1_000_000_000`.
+    pub const fn new(sec: i64, nsec: u32) -> Option<Self> {
+        if nsec < Self::NANOS_PER_SEC {
+            Some(Self { sec, nsec })
+        } else {
+            None
+        }
+    }
+
+    /// Creates a timestamp at an exact whole number of seconds from the Unix epoch.
+    pub const fn from_secs(sec: i64) -> Self {
+        Self { sec, nsec: 0 }
+    }
+
+    /// Converts a non-negative duration since the Unix epoch into a [`FileTime`].
+    ///
+    /// Returns `None` if `duration.as_secs()` exceeds `i64::MAX`.
+    pub const fn try_from_duration(duration: Duration) -> Option<Self> {
+        let secs = duration.as_secs();
+        if secs > i64::MAX as u64 {
+            return None;
+        }
+        Some(Self {
+            sec: secs as i64,
+            nsec: duration.subsec_nanos(),
+        })
+    }
+
+    /// Converts a non-negative wall-clock duration since the Unix epoch into a
+    /// [`FileTime`], saturating at `(i64::MAX, 999_999_999)`.
+    pub const fn from_duration_saturating(duration: Duration) -> Self {
+        match Self::try_from_duration(duration) {
+            Some(time) => time,
+            None => Self {
+                sec: i64::MAX,
+                nsec: Self::NANOS_PER_SEC - 1,
+            },
+        }
+    }
+
+    /// Whole seconds relative to the Unix epoch (negative before 1970-01-01).
+    pub const fn sec(self) -> i64 {
+        self.sec
+    }
+
+    /// Normalized sub-second nanoseconds in `0..1_000_000_000`.
+    pub const fn nsec(self) -> u32 {
+        self.nsec
+    }
+
+    /// Returns whole seconds elapsed from `earlier` to `self`, or `None` if
+    /// `self < earlier`.
+    pub const fn checked_elapsed_secs_since(self, earlier: Self) -> Option<u64> {
+        let mut secs = (self.sec as i128) - (earlier.sec as i128);
+        if self.nsec < earlier.nsec {
+            secs -= 1;
+        }
+        if secs < 0 {
+            None
+        } else if secs > u64::MAX as i128 {
+            Some(u64::MAX)
+        } else {
+            Some(secs as u64)
+        }
+    }
+}
+
+impl TryFrom<Duration> for FileTime {
+    type Error = crate::VfsError;
+
+    fn try_from(duration: Duration) -> Result<Self, Self::Error> {
+        Self::try_from_duration(duration).ok_or(crate::VfsError::InvalidInput)
+    }
+}
+
+/// Selector for an explicit file timestamp update (`utimens`-style operations).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TimeUpdate {
+    /// Leave this timestamp unchanged (`UTIME_OMIT`).
+    #[default]
+    Omit,
+    /// Set this timestamp to the current wall clock (`UTIME_NOW`).
+    Now,
+    /// Set this timestamp to an explicit value.
+    Set(FileTime),
+}
+
+impl TimeUpdate {
+    /// Returns whether this selector leaves the timestamp unchanged.
+    pub const fn is_omit(self) -> bool {
+        matches!(self, Self::Omit)
+    }
+
+    /// Resolves this selector against a single sampled wall clock `now`.
+    pub const fn resolve(self, now: FileTime) -> Option<FileTime> {
+        match self {
+            Self::Omit => None,
+            Self::Now => Some(now),
+            Self::Set(time) => Some(time),
+        }
+    }
+}
+
 /// Filesystem node metadata.
 #[derive(Clone, Debug)]
 pub struct Metadata {
@@ -111,14 +232,26 @@ pub struct Metadata {
     pub rdev: DeviceId,
 
     /// Time of last access
-    pub atime: Duration,
+    pub atime: FileTime,
     /// Time of last modification
-    pub mtime: Duration,
+    pub mtime: FileTime,
     /// Time of last status change
-    pub ctime: Duration,
+    pub ctime: FileTime,
 }
 
 /// Filesystem node metadata update.
+///
+/// Each field uses `None` to preserve the existing value and `Some(value)` to
+/// apply an explicit replacement. Backends must not implicitly synthesize
+/// timestamps (such as `ctime`) for omitted (`None`) fields.
+///
+/// Backends persist every requested field supported by their underlying format
+/// at that format's native range and granularity. Format-level limitations
+/// (for example, FAT lacking native Unix permissions, ownership, `ctime`, and
+/// root-directory timestamps, or clamping timestamps to DOS range/precision)
+/// are documented by the respective backend; backends must not forge an
+/// unsupported field by overwriting an unrelated timestamp such as creation
+/// time.
 #[derive(Default, Clone, Debug)]
 pub struct MetadataUpdate {
     /// Permission mode
@@ -126,9 +259,11 @@ pub struct MetadataUpdate {
     /// The owner (uid, gid)
     pub owner: Option<(u32, u32)>,
     /// Time of last access
-    pub atime: Option<Duration>,
+    pub atime: Option<FileTime>,
     /// Time of last modification
-    pub mtime: Option<Duration>,
+    pub mtime: Option<FileTime>,
+    /// Time of last status change
+    pub ctime: Option<FileTime>,
 }
 
 /// Device Id

@@ -1121,6 +1121,7 @@ impl MappingOperation {
         MappingExecution::on_protect(self, range, new_flags, pt)?;
         let pte_flags = match &self.kind {
             MappingOperationKind::Cow(cow) => cow.pte_flags_for_protect(new_flags),
+            MappingOperationKind::File(file) => file.pte_flags_for_protect(new_flags),
             _ => new_flags,
         };
         // VMA metadata may cover an enormous sparse range.  Protect only the
@@ -1391,6 +1392,10 @@ impl MappingOperation {
     /// PTEs before the child address space can be published.
     pub(crate) const fn requires_fork_write_protect(&self) -> bool {
         matches!(&self.kind, MappingOperationKind::Cow(_))
+    }
+
+    pub(super) const fn is_shared_file_mapping(&self) -> bool {
+        matches!(&self.kind, MappingOperationKind::File(_))
     }
 
     pub(crate) fn mapping_id(&self) -> super::vma::MappingId {
@@ -1948,6 +1953,7 @@ impl MappingBackend for MappingOperation {
         }
         let pte_flags = match &self.kind {
             MappingOperationKind::Cow(c) => c.pte_flags_for_protect(new_flags),
+            MappingOperationKind::File(file) => file.pte_flags_for_protect(new_flags),
             _ => new_flags,
         };
         pt.protect_region(start, size, pte_flags).is_ok()

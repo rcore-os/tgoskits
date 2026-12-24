@@ -85,6 +85,24 @@ where
         completed: &'a CompletedInodeRead,
         output_capacity: usize,
     ) -> Ext4Result<Option<ValidatedInodeRead<'a>>> {
+        self.finish_inode_read_inner(completed, output_capacity, true)
+    }
+
+    /// Validates bytes/errors for cache population without touching `atime`.
+    pub fn finish_inode_read_without_atime<'a>(
+        &mut self,
+        completed: &'a CompletedInodeRead,
+        output_capacity: usize,
+    ) -> Ext4Result<Option<ValidatedInodeRead<'a>>> {
+        self.finish_inode_read_inner(completed, output_capacity, false)
+    }
+
+    fn finish_inode_read_inner<'a>(
+        &mut self,
+        completed: &'a CompletedInodeRead,
+        output_capacity: usize,
+        update_atime: bool,
+    ) -> Ext4Result<Option<ValidatedInodeRead<'a>>> {
         if !self.read_snapshot_is_current(&completed.snapshot)? {
             return Ok(None);
         }
@@ -92,7 +110,7 @@ where
         if output_capacity < bytes.len() {
             return Err(Ext4Error::buffer_too_small(output_capacity, bytes.len()));
         }
-        if bytes.len() != 0 && !self.options.readonly {
+        if update_atime && bytes.len() != 0 && !self.options.readonly {
             self.filesystem
                 .touch_inode_atime_if_needed(&mut self.device, bytes.inode())?;
         }

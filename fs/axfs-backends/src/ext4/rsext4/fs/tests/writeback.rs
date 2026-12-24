@@ -1,13 +1,16 @@
 //! Exercise the worker's real page-to-journal boundary without starting tasks.
 
-use core::{cell::Cell, sync::atomic::AtomicBool};
+use core::{cell::Cell, sync::atomic::AtomicBool, time::Duration};
 
 use ax_fs_ng::{
-    file::{CacheMappingEndpoint, CacheMappingEvent, CacheMappingResult, CachedFile},
+    file::{
+        CacheMappingEndpoint, CacheMappingEvent, CacheMappingResult, CachedFile, File, OpenOptions,
+    },
     os::memory::test_support::with_test_page_provider,
 };
 use axfs_ng_vfs::{
-    CachedWriteGuard, FileRangeOperation, Location, Mountpoint, NodePermission, PreallocationMode,
+    AccessPolicy, AtimePolicy, CachedWriteGuard, FileRangeOperation, FileTime, Location, Metadata,
+    MetadataUpdate, MountOptions, Mountpoint, NodePermission, PreallocationMode,
 };
 
 use super::*;
@@ -295,6 +298,511 @@ fn assert_commit_failure_blocks_cached_writes(filesystem: Arc<Ext4Filesystem>, f
     assert_eq!(file.write_at(b"wrong".as_slice(), 0), Err(VfsError::Io));
     filesystem.cached_writes.reopen();
     assert_eq!(file.write_at(b"wrong".as_slice(), 0), Err(VfsError::Io));
+}
+
+#[test]
+fn page_io_and_writeback_preserve_explicit_and_pre_epoch_timestamps() {
+    with_test_page_provider(true, |_| {
+        let (mut filesystem, _flushes) = test_filesystem(false);
+        filesystem
+            .lock()
+            .ext4
+            .enable_background_writeback()
+            .unwrap();
+        filesystem.writeback = Writeback::new(true);
+        let (filesystem, _vfs, file) = cache_on_filesystem(filesystem);
+        let location = file.location().clone();
+        filesystem.sync_to_disk().unwrap();
+
+        let explicit_atime = FileTime::new(-86_400, 123_456_789).unwrap();
+        let explicit_mtime = FileTime::from_secs(1_222_000_000);
+        location
+            .update_metadata(MetadataUpdate {
+                atime: Some(explicit_atime),
+                mtime: Some(explicit_mtime),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut buf = [0; 5];
+        assert_eq!(file.read_at(&mut buf[..], 0), Ok(5));
+        assert_eq!(&buf, b"start");
+        // Cold page-cache population must not touch atime behind VFS policy.
+        assert_eq!(location.metadata().unwrap().atime, explicit_atime);
+
+        // Late/periodic page writeback after setting an explicit mtime (including pre-1970)
+        // must not overwrite mtime or ctime.
+        file.write_at(b"after".as_slice(), 0).unwrap();
+        assert_eq!(file.dirty_pages_in_range(0, 1).unwrap(), [0]);
+        let preserved_mtime = FileTime::new(-123_456, 987_654_321).unwrap();
+        location
+            .update_metadata(MetadataUpdate {
+                mtime: Some(preserved_mtime),
+                ..Default::default()
+            })
+            .unwrap();
+        let ctime_before_writeback = location.metadata().unwrap().ctime;
+        filesystem.periodic_writeback().unwrap();
+        assert!(file.dirty_pages_in_range(0, 1).unwrap().is_empty());
+        assert_backing_bytes(&file, b"after");
+        assert_eq!(location.metadata().unwrap().mtime, preserved_mtime);
+        assert_eq!(location.metadata().unwrap().ctime, ctime_before_writeback);
+
+        // Implicit read atime update must not alter ctime.
+        let new_atime = FileTime::from_secs(1_444_000_000);
+        location.touch_atime(new_atime).unwrap();
+        let meta = location.metadata().unwrap();
+        assert_eq!(meta.atime, new_atime);
+        assert_eq!(meta.mtime, preserved_mtime);
+        assert_eq!(meta.ctime, ctime_before_writeback);
+
+        // MetadataUpdate contract: mode/owner updates with `ctime: None` preserve `ctime`,
+        // explicit `ctime: Some(...)` (including pre-1970) is stored verbatim, and pure
+        // RegularFileOps storage I/O preserves all timestamps.
+        location
+            .update_metadata(MetadataUpdate {
+                mode: Some(NodePermission::from_bits_truncate(0o640)),
+                owner: Some((1000, 1000)),
+                ..Default::default()
+            })
+            .unwrap();
+        let after_mode_owner = location.metadata().unwrap();
+        assert_eq!(after_mode_owner.mode.bits(), 0o640);
+        assert_eq!((after_mode_owner.uid, after_mode_owner.gid), (1000, 1000));
+        assert_eq!(after_mode_owner.ctime, ctime_before_writeback);
+
+        let explicit_ctime = FileTime::new(-43_200, 321_000_000).unwrap();
+        location
+            .update_metadata(MetadataUpdate {
+                ctime: Some(explicit_ctime),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(location.metadata().unwrap().ctime, explicit_ctime);
+
+        let raw = location.entry().as_file().unwrap();
+        assert_eq!(raw.write_at(b"rawio", 0).unwrap(), 5);
+        let mut raw_buf = [0u8; 5];
+        assert_eq!(raw.read_at(&mut raw_buf, 0).unwrap(), 5);
+        assert_eq!(&raw_buf, b"rawio");
+        raw.set_len(5).unwrap();
+        let after_raw = location.metadata().unwrap();
+        assert_eq!(after_raw.atime, new_atime);
+        assert_eq!(after_raw.mtime, preserved_mtime);
+        assert_eq!(after_raw.ctime, explicit_ctime);
+    });
+}
+
+#[test]
+fn direct_ext4_read_honors_mount_atime_policies() {
+    let (storage, flushes) = formatted_test_storage();
+    let (filesystem, _) = mount_test_storage(storage, flushes, false);
+    let (filesystem, vfs) = publish_fixture(filesystem);
+    let mount = Mountpoint::new_root(&vfs);
+    let entry = filesystem
+        .root_dir()
+        .as_dir()
+        .unwrap()
+        .create(
+            "direct-atime",
+            CreateSpec::Regular,
+            CreateAttr::new(NodePermission::default(), 0, 0),
+        )
+        .unwrap();
+    entry.as_file().unwrap().write_at(b"hello", 0).unwrap();
+    let location = Location::new(mount.clone(), entry);
+
+    let fresh_atime = FileTime::from_secs(1_111_000_000);
+    let older_mtime = FileTime::from_secs(100);
+    location
+        .update_metadata(MetadataUpdate {
+            atime: Some(fresh_atime),
+            mtime: Some(older_mtime),
+            ..Default::default()
+        })
+        .unwrap();
+    let ctime_after_utimens = location.metadata().unwrap().ctime;
+
+    let open_direct = || -> File {
+        OpenOptions::new()
+            .read(true)
+            .direct(true)
+            .open_loc(location.clone())
+            .unwrap()
+            .into_file()
+            .unwrap()
+    };
+
+    // Never: direct read must leave atime untouched even when mtime >= atime.
+    mount
+        .set_mount_options(MountOptions {
+            atime: AtimePolicy::Never,
+            ..Default::default()
+        })
+        .unwrap();
+    let mut buf = [0u8; 5];
+    assert_eq!(open_direct().read_at(&mut buf[..], 0).unwrap(), 5);
+    assert_eq!(&buf, b"hello");
+    assert_eq!(location.metadata().unwrap().atime, fresh_atime);
+
+    // Relative with fresh atime (> mtime, > ctime, < 24h old): direct read must skip atime.
+    mount
+        .set_mount_options(MountOptions {
+            atime: AtimePolicy::Relative,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(open_direct().read_at(&mut buf[..], 0).unwrap(), 5);
+    assert_eq!(location.metadata().unwrap().atime, fresh_atime);
+
+    // Strict: direct read updates atime without altering ctime.
+    mount
+        .set_mount_options(MountOptions {
+            atime: AtimePolicy::Strict,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(open_direct().read_at(&mut buf[..], 0).unwrap(), 5);
+    let after_strict = location.metadata().unwrap();
+    assert_ne!(after_strict.atime, fresh_atime);
+    assert_eq!(after_strict.mtime, older_mtime);
+    assert_eq!(after_strict.ctime, ctime_after_utimens);
+}
+
+#[test]
+fn cached_ext4_write_clears_setid_and_mmap_dirty_updates_timestamps() {
+    with_test_page_provider(true, |_| {
+        let (filesystem, _) = test_filesystem(false);
+        let (filesystem, _vfs, cached) = cache_on_filesystem(filesystem);
+        let location = cached.location().clone();
+
+        location
+            .update_metadata(MetadataUpdate {
+                mode: Some(NodePermission::from_bits_truncate(0o6755)),
+                ..Default::default()
+            })
+            .unwrap();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open_loc(location.clone())
+            .unwrap()
+            .into_file()
+            .unwrap();
+        assert_eq!(file.write_at(b"abc".as_slice(), 0).unwrap(), 3);
+        assert_eq!(location.metadata().unwrap().mode.bits(), 0o0755);
+
+        // Non-group-executable SGID (0o2644 and 0o2744) stays intact on both cached and direct writes.
+        for mode in [0o2644, 0o2744] {
+            location
+                .update_metadata(MetadataUpdate {
+                    mode: Some(NodePermission::from_bits_truncate(mode)),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(file.write_at(b"d".as_slice(), 0).unwrap(), 1);
+            assert_eq!(location.metadata().unwrap().mode.bits(), mode);
+            let direct = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .direct(true)
+                .open_loc(location.clone())
+                .unwrap()
+                .into_file()
+                .unwrap();
+            assert_eq!(direct.write_at(b"e".as_slice(), 0).unwrap(), 1);
+            assert_eq!(location.metadata().unwrap().mode.bits(), mode);
+        }
+        filesystem.periodic_writeback().unwrap();
+        assert_eq!(location.metadata().unwrap().mode.bits(), 0o2744);
+
+        // MAP_SHARED dirty fault updates mtime immediately without waiting for writeback.
+        let sentinel_mtime = FileTime::from_secs(1_222_000_000);
+        location
+            .update_metadata(MetadataUpdate {
+                mtime: Some(sentinel_mtime),
+                ..Default::default()
+            })
+            .unwrap();
+        let _pin = cached.pin_page_or_insert(0).unwrap();
+        drop(_pin);
+        cached.mark_mmap_dirty_page(0).unwrap();
+        assert_ne!(location.metadata().unwrap().mtime, sentinel_mtime);
+        assert_eq!(cached.dirty_pages_in_range(0, 1).unwrap(), [0]);
+    });
+}
+
+#[test]
+fn hardlink_entries_share_inode_lock_and_serialize_metadata_and_writes() {
+    with_test_page_provider(true, |_| {
+        let (filesystem, _) = test_filesystem(false);
+        let (_filesystem, vfs) = publish_fixture(filesystem);
+        let mount = Mountpoint::new_root(&vfs);
+        let root = mount.root_location();
+
+        let loc_a = root
+            .create(
+                "a",
+                CreateSpec::Regular,
+                CreateAttr::new(NodePermission::from_bits_truncate(0o6755), 0, 0),
+            )
+            .unwrap();
+        let loc_b = root.link("b", &loc_a).unwrap();
+
+        assert!(!loc_a.entry().ptr_eq(loc_b.entry()));
+        assert_eq!(loc_a.inode(), loc_b.inode());
+        assert!(loc_a.inode_lock().ptr_eq(&loc_b.inode_lock()));
+
+        // Holding loc_a's inode lock must block concurrent update_metadata on loc_b.
+        let lock_a = loc_a.inode_lock();
+        let guard = lock_a.lock();
+        assert!(loc_b.inode_lock().try_lock().is_none());
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let loc_b_bg = loc_b.clone();
+        let updater = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            loc_b_bg
+                .update_metadata(MetadataUpdate {
+                    mode: Some(NodePermission::from_bits_truncate(0o0640)),
+                    ..Default::default()
+                })
+                .unwrap();
+            done_tx.send(()).unwrap();
+        });
+
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(loc_b.inode_lock().try_lock().is_none());
+        assert!(done_rx.try_recv().is_err());
+
+        drop(guard);
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("hardlink update_metadata did not unblock after inode lock release");
+        updater.join().unwrap();
+        assert_eq!(loc_a.metadata().unwrap().mode.bits(), 0o0640);
+        assert_eq!(loc_b.metadata().unwrap().mode.bits(), 0o0640);
+
+        // Re-arm set-id bits and write through /a; /b must observe cleared set-id.
+        loc_a
+            .update_metadata(MetadataUpdate {
+                mode: Some(NodePermission::from_bits_truncate(0o6755)),
+                ..Default::default()
+            })
+            .unwrap();
+        let file_a = OpenOptions::new()
+            .write(true)
+            .open_loc(loc_a.clone())
+            .unwrap()
+            .into_file()
+            .unwrap();
+        assert_eq!(file_a.write_at(b"link-write".as_slice(), 0).unwrap(), 10);
+        assert_eq!(loc_b.metadata().unwrap().mode.bits(), 0o0755);
+    });
+}
+
+#[test]
+fn symlink_read_link_honors_mount_atime_policies() {
+    let (storage, flushes) = formatted_test_storage();
+    let (filesystem, _) = mount_test_storage(storage, flushes, false);
+    let (filesystem, vfs) = publish_fixture(filesystem);
+    let mount = Mountpoint::new_root(&vfs);
+    let entry = filesystem
+        .root_dir()
+        .as_dir()
+        .unwrap()
+        .create(
+            "symbolic",
+            CreateSpec::Symlink { target: "target" },
+            CreateAttr::new(NodePermission::default(), 0, 0),
+        )
+        .unwrap();
+    let location = Location::new(mount.clone(), entry);
+
+    let fresh_atime = FileTime::from_secs(1_111_000_000);
+    let older_mtime = FileTime::from_secs(100);
+    location
+        .update_metadata(MetadataUpdate {
+            atime: Some(fresh_atime),
+            mtime: Some(older_mtime),
+            ..Default::default()
+        })
+        .unwrap();
+    let ctime_after_utimens = location.metadata().unwrap().ctime;
+
+    // Raw backend read_link() must not update on-disk atime behind VFS mount policy.
+    assert_eq!(location.read_link().unwrap(), "target");
+    assert_eq!(location.metadata().unwrap().atime, fresh_atime);
+
+    // Never (noatime): VFS-controlled atime helper must leave atime untouched.
+    mount
+        .set_mount_options(MountOptions {
+            atime: AtimePolicy::Never,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(location.read_link().unwrap(), "target");
+    ax_fs_ng::file::touch_location_atime(&location);
+    assert_eq!(location.metadata().unwrap().atime, fresh_atime);
+
+    // Read-only mount: even under Strict policy, atime must stay untouched.
+    mount
+        .set_mount_options(MountOptions {
+            atime: AtimePolicy::Strict,
+            ..Default::default()
+        })
+        .unwrap();
+    mount.set_readonly(true).unwrap();
+    assert_eq!(location.read_link().unwrap(), "target");
+    ax_fs_ng::file::touch_location_atime(&location);
+    assert_eq!(location.metadata().unwrap().atime, fresh_atime);
+
+    // Writable mount under Strict: VFS-controlled atime helper advances atime without changing ctime.
+    mount.set_readonly(false).unwrap();
+    assert_eq!(location.read_link().unwrap(), "target");
+    ax_fs_ng::file::touch_location_atime(&location);
+    let after_strict = location.metadata().unwrap();
+    assert_ne!(after_strict.atime, fresh_atime);
+    assert_eq!(after_strict.mtime, older_mtime);
+    assert_eq!(after_strict.ctime, ctime_after_utimens);
+}
+
+struct KeepSetIdPolicy;
+
+impl AccessPolicy for KeepSetIdPolicy {
+    fn check_access(&self, _node: &Location, _required: NodePermission) -> VfsResult<()> {
+        Ok(())
+    }
+
+    fn check_sticky_delete(&self, _parent: &Location, _node: &Location) -> VfsResult<()> {
+        Ok(())
+    }
+
+    fn check_hard_link(&self, _node: &Location) -> VfsResult<()> {
+        Ok(())
+    }
+
+    fn mode_after_content_modification(&self, _metadata: &Metadata) -> Option<NodePermission> {
+        None
+    }
+}
+
+#[test]
+fn ext4_preallocate_timestamp_and_setid_semantics() {
+    ax_block::os::task::install_test_runtime_ops();
+    with_test_page_provider(true, |_| {
+        let (filesystem, _) = test_filesystem(false);
+        let (_filesystem, vfs) = publish_fixture(filesystem);
+        let mount = Mountpoint::new_root(&vfs);
+        let root = mount.root_location();
+        let location = root
+            .create(
+                "falloc-meta",
+                CreateSpec::Regular,
+                CreateAttr::new(NodePermission::from_bits_truncate(0o4755), 0, 0),
+            )
+            .unwrap();
+
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open_loc(location.clone())
+            .unwrap()
+            .into_file()
+            .unwrap();
+
+        // Set a known old mtime and sleep briefly so wall-clock ctime progression is observable.
+        let baseline_mtime = FileTime::from_secs(1_111_000_000);
+        let reset_baseline = || {
+            location
+                .update_metadata(MetadataUpdate {
+                    mode: Some(NodePermission::from_bits_truncate(0o4755)),
+                    mtime: Some(baseline_mtime),
+                    ..Default::default()
+                })
+                .unwrap();
+            let ctime = location.metadata().unwrap().ctime;
+            std::thread::sleep(Duration::from_millis(5));
+            ctime
+        };
+
+        // 0. Invalid ranges fail before clearing S_ISUID or modifying timestamps.
+        let ctime_before_invalid = reset_baseline();
+        assert_eq!(
+            file.preallocate(0, 0, PreallocationMode::KeepSize),
+            Err(VfsError::InvalidInput)
+        );
+        assert_eq!(
+            file.preallocate(u64::MAX, 4096, PreallocationMode::ExtendSize),
+            Err(VfsError::FileTooLarge)
+        );
+        let after_invalid = location.metadata().unwrap();
+        assert_eq!(after_invalid.mode.bits(), 0o4755);
+        assert_eq!(after_invalid.size, 0);
+        assert_eq!(after_invalid.mtime, baseline_mtime);
+        assert_eq!(after_invalid.ctime, ctime_before_invalid);
+
+        // 1. KeepSize preallocation clears S_ISUID and updates both mtime and ctime while keeping size.
+        let ctime_before_keep = reset_baseline();
+        file.preallocate(0, 4096, PreallocationMode::KeepSize)
+            .unwrap();
+        let after_keep = location.metadata().unwrap();
+        assert_eq!(after_keep.mode.bits(), 0o0755);
+        assert_eq!(after_keep.size, 0);
+        assert_ne!(after_keep.mtime, baseline_mtime);
+        assert!(after_keep.ctime > ctime_before_keep);
+
+        // 2. Non-extending ExtendSize preallocation clears S_ISUID and updates both mtime and ctime.
+        file.set_len(8192).unwrap();
+        let ctime_before_non_extend = reset_baseline();
+        file.preallocate(0, 4096, PreallocationMode::ExtendSize)
+            .unwrap();
+        let after_non_extend = location.metadata().unwrap();
+        assert_eq!(after_non_extend.mode.bits(), 0o0755);
+        assert_eq!(after_non_extend.size, 8192);
+        assert_ne!(after_non_extend.mtime, baseline_mtime);
+        assert!(after_non_extend.ctime > ctime_before_non_extend);
+
+        // 3. Extending ExtendSize preallocation clears S_ISUID and updates both mtime and ctime.
+        let old_len = after_non_extend.size;
+        let ctime_before_extend = reset_baseline();
+        file.preallocate(old_len, 4096, PreallocationMode::ExtendSize)
+            .unwrap();
+        let after_extend = location.metadata().unwrap();
+        assert_eq!(after_extend.mode.bits(), 0o0755);
+        assert_eq!(after_extend.size, old_len + 4096);
+        assert_ne!(after_extend.mtime, baseline_mtime);
+        assert!(after_extend.ctime > ctime_before_extend);
+
+        // 4. AccessPolicy returning None (e.g. CAP_FSETID) retains S_ISUID while updating mtime and ctime.
+        let ctime_before_priv_keep = reset_baseline();
+        file.operate_range_with_policy(
+            after_extend.size,
+            4096,
+            FileRangeOperation::Allocate(PreallocationMode::KeepSize),
+            &KeepSetIdPolicy,
+        )
+        .unwrap();
+        let after_priv_keep = location.metadata().unwrap();
+        assert_eq!(after_priv_keep.mode.bits(), 0o4755);
+        assert_eq!(after_priv_keep.size, after_extend.size);
+        assert_ne!(after_priv_keep.mtime, baseline_mtime);
+        assert!(after_priv_keep.ctime > ctime_before_priv_keep);
+
+        let ctime_before_priv_extend = reset_baseline();
+        file.operate_range_with_policy(
+            after_priv_keep.size,
+            4096,
+            FileRangeOperation::Allocate(PreallocationMode::ExtendSize),
+            &KeepSetIdPolicy,
+        )
+        .unwrap();
+        let after_priv_extend = location.metadata().unwrap();
+        assert_eq!(after_priv_extend.mode.bits(), 0o4755);
+        assert_eq!(after_priv_extend.size, after_priv_keep.size + 4096);
+        assert_ne!(after_priv_extend.mtime, baseline_mtime);
+        assert!(after_priv_extend.ctime > ctime_before_priv_extend);
+    });
 }
 
 fn cached_test_file() -> (Arc<Ext4Filesystem>, CachedFile) {

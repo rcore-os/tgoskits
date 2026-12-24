@@ -227,7 +227,9 @@ impl FilesystemOps for FatFilesystem {
             let mut inner = self.lock();
             let inode = inner.alloc_inode();
             DirEntry::new_dir(
-                |entry| FatDirNode::into_dir_node(filesystem, inner.inner.root_dir(), inode, entry),
+                |entry| {
+                    FatDirNode::into_root_dir_node(filesystem, inner.inner.root_dir(), inode, entry)
+                },
                 Reference::root(),
             )
         };

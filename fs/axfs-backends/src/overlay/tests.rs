@@ -1203,15 +1203,17 @@ fn borrowed_path_mount_admits_selected_parents_and_atomic_whiteout_replacement()
         .update_metadata(MetadataUpdate {
             mode: Some(NodePermission::from_bits_truncate(0o750)),
             owner: Some((11, 12)),
-            atime: Some(core::time::Duration::from_secs(13)),
-            mtime: Some(core::time::Duration::from_secs(14)),
+            atime: Some(axfs_ng_vfs::FileTime::from_secs(13)),
+            mtime: Some(axfs_ng_vfs::FileTime::from_secs(14)),
+            ctime: None,
         })
         .unwrap();
     deep.update_metadata(MetadataUpdate {
         mode: Some(NodePermission::from_bits_truncate(0o711)),
         owner: Some((21, 22)),
-        atime: Some(core::time::Duration::from_secs(23)),
-        mtime: Some(core::time::Duration::from_secs(24)),
+        atime: Some(axfs_ng_vfs::FileTime::from_secs(23)),
+        mtime: Some(axfs_ng_vfs::FileTime::from_secs(24)),
+        ctime: None,
     })
     .unwrap();
     deep.set_xattr(
@@ -1565,4 +1567,561 @@ fn lower_hard_links_in_distinct_directories_share_copy_up_but_not_bindings() {
     right.rename("alias", &right, "moved").unwrap();
     assert!(right.lookup_no_follow("moved").unwrap().ptr_eq(&alias));
     assert!(left.lookup_no_follow("file").unwrap().ptr_eq(&original));
+}
+
+fn build_setid_overlay_root() -> Location {
+    let domain = VfsDomain::new();
+    let lower_fs = crate::memory::MemoryFs::create(
+        &domain,
+        axfs_ramfs::MemoryKind::Ramfs,
+        ax_fs_ng::file::resident_file,
+    )
+    .0;
+    let lower_root = Mountpoint::new_root(&lower_fs).root_location();
+    let lower_file = lower_root
+        .create(
+            "target",
+            CreateSpec::Regular,
+            CreateAttr::new(NodePermission::from_bits_truncate(0o6755), 0, 0),
+        )
+        .unwrap();
+    let initial = alloc::vec![b'x'; 4096];
+    lower_file
+        .entry()
+        .as_file()
+        .unwrap()
+        .write_at(&initial, 0)
+        .unwrap();
+    lower_file
+        .update_metadata(MetadataUpdate {
+            mode: Some(NodePermission::from_bits_truncate(0o6755)),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let upper_fs = tmpfs_in(&domain, None);
+    let upper_mount = Mountpoint::new_root(&upper_fs).root_location();
+    let upper_dir = upper_mount
+        .create("upper", CreateSpec::Directory, ATTR)
+        .unwrap();
+    let work_dir = upper_mount
+        .create("work", CreateSpec::Directory, ATTR)
+        .unwrap();
+
+    let overlay_fs = new_overlayfs(
+        &domain,
+        OverlayOptions {
+            lower_dirs: alloc::vec![lower_root],
+            upper_dir: Some(upper_dir),
+            work_dir: Some(work_dir),
+        },
+    )
+    .unwrap();
+    Mountpoint::new_root(&overlay_fs).root_location()
+}
+
+#[test]
+fn overlay_set_len_operate_range_and_o_trunc_clear_setid() {
+    use ax_fs_ng::os::memory::test_support::with_test_page_provider;
+    use axfs_ng_vfs::FileRangeOperation;
+
+    with_test_page_provider(true, |_| {
+        let root = build_setid_overlay_root();
+        let loc = root.lookup_no_follow("target").unwrap();
+        let setid = NodePermission::from_bits_truncate(0o6755);
+        let cleared = 0o0755;
+
+        assert_eq!(loc.metadata().unwrap().mode.bits(), setid.bits());
+
+        // Unsupported range operation on a lower-only overlay file must fail
+        // before stripping set-id bits or altering mtime/ctime.
+        let before_unsupported = loc.metadata().unwrap();
+        assert_eq!(
+            open_write(loc.clone()).unwrap().operate_range(
+                0,
+                512,
+                FileRangeOperation::Allocate(axfs_ng_vfs::PreallocationMode::KeepSize),
+            ),
+            Err(VfsError::OperationNotSupported)
+        );
+        let after_unsupported = loc.metadata().unwrap();
+        assert_eq!(after_unsupported.mode.bits(), setid.bits());
+        assert_eq!(after_unsupported.mtime, before_unsupported.mtime);
+        assert_eq!(after_unsupported.ctime, before_unsupported.ctime);
+
+        // set_len must route through upper File::set_len and clear set-id.
+        open_write(loc.clone()).unwrap().set_len(2048).unwrap();
+        assert_eq!(loc.metadata().unwrap().mode.bits(), cleared);
+
+        // Re-arm and verify operate_range(PunchHole) clears set-id.
+        loc.update_metadata(MetadataUpdate {
+            mode: Some(setid),
+            ..Default::default()
+        })
+        .unwrap();
+        open_write(loc.clone())
+            .unwrap()
+            .operate_range(0, 512, FileRangeOperation::PunchHole)
+            .unwrap();
+        assert_eq!(loc.metadata().unwrap().mode.bits(), cleared);
+
+        // Re-arm and verify O_TRUNC clears set-id.
+        loc.update_metadata(MetadataUpdate {
+            mode: Some(setid),
+            ..Default::default()
+        })
+        .unwrap();
+        OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open_loc(loc.clone())
+            .unwrap();
+        assert_eq!(loc.metadata().unwrap().mode.bits(), cleared);
+    });
+}
+
+#[test]
+fn overlay_concurrent_mutations_and_independent_lookup_metadata_updates_do_not_deadlock() {
+    use core::time::Duration;
+    use std::sync::mpsc;
+
+    use ax_fs_ng::os::memory::test_support::with_test_page_provider;
+    use axfs_ng_vfs::FileRangeOperation;
+
+    with_test_page_provider(true, |_| {
+        let root = build_setid_overlay_root();
+        let loc_mut = root.lookup_no_follow("target").unwrap();
+        let loc_meta = root.lookup_no_follow("target").unwrap();
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let tx1 = done_tx.clone();
+        let writer = std::thread::spawn(move || {
+            for i in 0..32u64 {
+                let file = open_write(loc_mut.clone()).unwrap();
+                file.write_at(&b"overlay-data"[..], 0).unwrap();
+                file.set_len(128 + i).unwrap();
+                file.operate_range(0, 64, FileRangeOperation::PunchHole)
+                    .unwrap();
+                OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open_loc(loc_mut.clone())
+                    .unwrap();
+            }
+            tx1.send("writer").unwrap();
+        });
+        let metadata_updater = std::thread::spawn(move || {
+            for _ in 0..64 {
+                loc_meta
+                    .update_metadata(MetadataUpdate {
+                        mode: Some(NodePermission::from_bits_truncate(0o6755)),
+                        ..Default::default()
+                    })
+                    .unwrap();
+            }
+            done_tx.send("metadata").unwrap();
+        });
+
+        let first = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("overlay concurrent mutation/update_metadata deadlocked");
+        let second = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("overlay concurrent mutation/update_metadata deadlocked");
+        assert_ne!(first, second);
+        writer.join().unwrap();
+        metadata_updater.join().unwrap();
+    });
+}
+
+#[test]
+fn overlay_concurrent_o_append_is_atomic_across_independent_opens() {
+    use std::sync::Barrier;
+
+    use ax_fs_ng::os::memory::test_support::with_test_page_provider;
+
+    with_test_page_provider(true, |_| {
+        const THREADS: usize = 4;
+        const RECORDS_PER_THREAD: usize = 32;
+        const RECORD_LEN: usize = 64;
+
+        let root = build_setid_overlay_root();
+        let initial_len = root.lookup_no_follow("target").unwrap().len().unwrap() as usize;
+        assert_eq!(initial_len, 4096);
+
+        let run_wave = |wave: u8, expected_start_len: usize| -> Vec<([u8; RECORD_LEN], usize)> {
+            let barrier = Arc::new(Barrier::new(THREADS));
+            let mut handles = Vec::with_capacity(THREADS);
+            for tid in 0..THREADS {
+                let root = root.clone();
+                let barrier = barrier.clone();
+                handles.push(std::thread::spawn(move || {
+                    let loc = root.lookup_no_follow("target").unwrap();
+                    let file = OpenOptions::new()
+                        .write(true)
+                        .append(true)
+                        .open_loc(loc)
+                        .unwrap()
+                        .into_file()
+                        .unwrap();
+                    let mut records = Vec::with_capacity(RECORDS_PER_THREAD);
+                    barrier.wait();
+                    for seq in 0..RECORDS_PER_THREAD {
+                        let mut rec = [0u8; RECORD_LEN];
+                        rec[0] = wave;
+                        rec[1] = tid as u8;
+                        rec[2] = seq as u8;
+                        for (idx, byte) in rec[3..].iter_mut().enumerate() {
+                            *byte = ((wave as usize * 31 + tid * 17 + seq * 7 + idx) & 0xff) as u8;
+                        }
+                        let written = file.write(&rec[..]).unwrap();
+                        assert_eq!(written, RECORD_LEN);
+                        let new_pos = file.position().unwrap() as usize;
+                        records.push((rec, new_pos));
+                    }
+                    records
+                }));
+            }
+
+            let mut all_records = Vec::with_capacity(THREADS * RECORDS_PER_THREAD);
+            for handle in handles {
+                all_records.extend(handle.join().unwrap());
+            }
+
+            let expected_end_len = expected_start_len + THREADS * RECORDS_PER_THREAD * RECORD_LEN;
+            let mut offsets: Vec<usize> = all_records.iter().map(|(_, pos)| *pos).collect();
+            offsets.sort_unstable();
+            let expected_offsets: Vec<usize> = (1..=(THREADS * RECORDS_PER_THREAD))
+                .map(|idx| expected_start_len + idx * RECORD_LEN)
+                .collect();
+            assert_eq!(
+                offsets, expected_offsets,
+                "concurrent O_APPEND produced colliding or gapped offsets in wave {wave}"
+            );
+
+            let check_loc = root.lookup_no_follow("target").unwrap();
+            assert_eq!(check_loc.len().unwrap() as usize, expected_end_len);
+            all_records
+        };
+
+        // Wave 1: file starts in lower only, exercising concurrent copy-up + O_APPEND.
+        let wave1 = run_wave(1, initial_len);
+        let target_after_wave1 = root.lookup_no_follow("target").unwrap();
+        assert_eq!(target_after_wave1.metadata().unwrap().mode.bits(), 0o0755);
+
+        // Wave 2: file is already materialized in upper across fresh independent opens.
+        let wave1_end = initial_len + THREADS * RECORDS_PER_THREAD * RECORD_LEN;
+        let wave2 = run_wave(2, wave1_end);
+
+        let total_len = wave1_end + THREADS * RECORDS_PER_THREAD * RECORD_LEN;
+        let reader_loc = root.lookup_no_follow("target").unwrap();
+        assert_eq!(reader_loc.len().unwrap() as usize, total_len);
+        let reader = open_read(reader_loc).unwrap();
+        let mut content = alloc::vec![0u8; total_len];
+        let mut read_offset = 0;
+        while read_offset < total_len {
+            let n = reader
+                .read_at(&mut content[read_offset..], read_offset as u64)
+                .unwrap();
+            assert!(n > 0);
+            read_offset += n;
+        }
+
+        assert!(content[..initial_len].iter().all(|&b| b == b'x'));
+        for (rec, end_pos) in wave1.into_iter().chain(wave2) {
+            let start_pos = end_pos - RECORD_LEN;
+            assert_eq!(
+                &content[start_pos..end_pos],
+                &rec[..],
+                "record at offset {start_pos} was overwritten or corrupted"
+            );
+        }
+    });
+}
+
+#[test]
+fn overlay_stale_lower_handle_touches_upper_atime_after_copy_up() {
+    use ax_fs_ng::os::memory::test_support::with_test_page_provider;
+    use axfs_ng_vfs::FileTime;
+
+    with_test_page_provider(true, |_| {
+        let domain = VfsDomain::new();
+        let lower_fs = crate::memory::MemoryFs::create(
+            &domain,
+            axfs_ramfs::MemoryKind::Ramfs,
+            ax_fs_ng::file::resident_file,
+        )
+        .0;
+        let lower_root = Mountpoint::new_root(&lower_fs).root_location();
+        let lower_file = lower_root
+            .create(
+                "target",
+                CreateSpec::Regular,
+                CreateAttr::new(NodePermission::from_bits_truncate(0o644), 0, 0),
+            )
+            .unwrap();
+        lower_file
+            .entry()
+            .as_file()
+            .unwrap()
+            .write_at(b"lower-data", 0)
+            .unwrap();
+        let initial_atime = FileTime::from_secs(1_111_000_000);
+        lower_file
+            .update_metadata(MetadataUpdate {
+                atime: Some(initial_atime),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let upper_fs = tmpfs_in(&domain, None);
+        let upper_mount = Mountpoint::new_root(&upper_fs).root_location();
+        let upper_dir = upper_mount
+            .create("upper", CreateSpec::Directory, ATTR)
+            .unwrap();
+        let work_dir = upper_mount
+            .create("work", CreateSpec::Directory, ATTR)
+            .unwrap();
+
+        let overlay_fs = new_overlayfs(
+            &domain,
+            OverlayOptions {
+                lower_dirs: alloc::vec![lower_root],
+                upper_dir: Some(upper_dir.clone()),
+                work_dir: Some(work_dir),
+            },
+        )
+        .unwrap();
+        let root = Mountpoint::new_root(&overlay_fs).root_location();
+
+        // Open a handle while the file exists only in lower (upper == None).
+        let stale_handle = root.lookup_no_follow("target").unwrap();
+        assert!(upper_dir.lookup_no_follow("target").is_err());
+
+        // Touching atime before copy-up must neither copy up nor modify lower.
+        stale_handle
+            .touch_atime(FileTime::from_secs(1_222_000_000))
+            .unwrap();
+        assert!(upper_dir.lookup_no_follow("target").is_err());
+        assert_eq!(lower_file.metadata().unwrap().atime, initial_atime);
+
+        // Trigger copy-up through the overlay filesystem.
+        let writer_loc = root.lookup_no_follow("target").unwrap();
+        open_write(writer_loc)
+            .unwrap()
+            .write_at(&b"upper-data"[..], 0)
+            .unwrap();
+        let upper_file = upper_dir.lookup_no_follow("target").unwrap();
+
+        // The original pre-copy-up handle must dynamically locate and update upper's atime.
+        let new_atime = FileTime::from_secs(1_700_000_000);
+        stale_handle.touch_atime(new_atime).unwrap();
+        assert_eq!(upper_file.metadata().unwrap().atime, new_atime);
+        assert_eq!(stale_handle.metadata().unwrap().atime, new_atime);
+        assert_eq!(lower_file.metadata().unwrap().atime, initial_atime);
+
+        // Overlay directories use Revalidate and must also share an overlay-owned
+        // InodeLock across independent lookups (including native upper renames)
+        // without aliasing the upper directory's own InodeLock.
+        let native_sub = upper_dir
+            .create("dir_a", CreateSpec::Directory, ATTR)
+            .unwrap();
+        let overlay_dir_a = root.lookup_no_follow("dir_a").unwrap();
+        upper_dir.rename("dir_a", &upper_dir, "dir_b").unwrap();
+        let overlay_dir_b = root.lookup_no_follow("dir_b").unwrap();
+        assert!(!overlay_dir_a.ptr_eq(&overlay_dir_b));
+        assert!(
+            overlay_dir_a
+                .inode_lock()
+                .ptr_eq(&overlay_dir_b.inode_lock())
+        );
+        assert!(!overlay_dir_a.inode_lock().ptr_eq(&native_sub.inode_lock()));
+        overlay_dir_a
+            .update_metadata(MetadataUpdate {
+                mtime: Some(FileTime::from_secs(1234)),
+                ctime: Some(FileTime::from_secs(1234)),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            overlay_dir_b.metadata().unwrap().mtime,
+            FileTime::from_secs(1234)
+        );
+    });
+}
+
+#[test]
+fn overlay_independent_lookups_share_inode_lock_and_serialize_metadata_rmw() {
+    use core::{
+        sync::atomic::{AtomicBool, AtomicUsize},
+        time::Duration,
+    };
+    use std::sync::Barrier;
+
+    use ax_fs_ng::os::memory::test_support::with_test_page_provider;
+
+    with_test_page_provider(true, |_| {
+        let root = build_setid_overlay_root();
+        let loc_a = root.lookup_no_follow("target").unwrap();
+        let loc_b = root.lookup_no_follow("target").unwrap();
+
+        // Two independent lower-only lookups must share the same InodeLock before copy-up.
+        assert!(loc_a.inode_lock().ptr_eq(&loc_b.inode_lock()));
+
+        // Phase 1: serialize concurrent metadata RMW across copy-up without stale mode overwrite.
+        let active = Arc::new(AtomicUsize::new(0));
+        let holder_entered = Arc::new(AtomicBool::new(false));
+        let holder_released = Arc::new(AtomicBool::new(false));
+
+        let loc_a_t1 = loc_a.clone();
+        let active_t1 = active.clone();
+        let entered_t1 = holder_entered.clone();
+        let released_t1 = holder_released.clone();
+        let t1 = std::thread::spawn(move || {
+            loc_a_t1.with_inode_lock(|guard| {
+                assert_eq!(active_t1.fetch_add(1, Ordering::SeqCst), 0);
+                entered_t1.store(true, Ordering::Release);
+                let meta = loc_a_t1.metadata().unwrap();
+                std::thread::sleep(Duration::from_millis(25));
+                // Simulate fchownat RMW: update owner and clear set-id bits, triggering copy-up.
+                let cleared = NodePermission::from_bits_truncate(meta.mode.bits() & !0o6000);
+                loc_a_t1
+                    .update_metadata_locked(
+                        guard,
+                        MetadataUpdate {
+                            owner: Some((1001, 1002)),
+                            mode: Some(cleared),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                released_t1.store(true, Ordering::Release);
+                assert_eq!(active_t1.fetch_sub(1, Ordering::SeqCst), 1);
+            });
+        });
+
+        let loc_b_t2 = loc_b.clone();
+        let active_t2 = active.clone();
+        let entered_t2 = holder_entered.clone();
+        let released_t2 = holder_released.clone();
+        let t2 = std::thread::spawn(move || {
+            while !entered_t2.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            loc_b_t2.with_inode_lock(|guard| {
+                // Must wait until t1 finishes copy-up and releases the shared lock.
+                assert!(released_t2.load(Ordering::Acquire));
+                assert_eq!(active_t2.fetch_add(1, Ordering::SeqCst), 0);
+                let meta = loc_b_t2.metadata().unwrap();
+                // Must observe t1's updated owner and cleared set-id bits.
+                assert_eq!((meta.uid, meta.gid), (1001, 1002));
+                assert_eq!(meta.mode.bits(), 0o0755);
+                let with_sticky = NodePermission::from_bits_truncate(meta.mode.bits() | 0o1000);
+                loc_b_t2
+                    .update_metadata_locked(
+                        guard,
+                        MetadataUpdate {
+                            mode: Some(with_sticky),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(active_t2.fetch_sub(1, Ordering::SeqCst), 1);
+            });
+        });
+
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        // Fresh post-copy-up lookup (backed by upper) must still share the same lock.
+        let loc_c = root.lookup_no_follow("target").unwrap();
+        assert!(loc_a.inode_lock().ptr_eq(&loc_c.inode_lock()));
+        let after_phase1 = loc_c.metadata().unwrap();
+        assert_eq!((after_phase1.uid, after_phase1.gid), (1001, 1002));
+        assert_eq!(after_phase1.mode.bits(), 0o1755);
+
+        // Phase 2: repeated concurrent RMW rounds on already-upper independent lookups
+        // plus content writes must never lose chmod bits to a stale fchownat RMW (Window B).
+        for round in 0..32u32 {
+            loc_c
+                .update_metadata(MetadataUpdate {
+                    owner: Some((0, 0)),
+                    mode: Some(NodePermission::from_bits_truncate(0o0750)),
+                    ..Default::default()
+                })
+                .unwrap();
+
+            let barrier = Arc::new(Barrier::new(3));
+            let active_round = Arc::new(AtomicUsize::new(0));
+
+            let b1 = barrier.clone();
+            let l1 = root.lookup_no_follow("target").unwrap();
+            let a1 = active_round.clone();
+            let chown_thread = std::thread::spawn(move || {
+                b1.wait();
+                l1.with_inode_lock(|guard| {
+                    assert_eq!(a1.fetch_add(1, Ordering::SeqCst), 0);
+                    let meta = l1.metadata().unwrap();
+                    std::thread::yield_now();
+                    l1.update_metadata_locked(
+                        guard,
+                        MetadataUpdate {
+                            owner: Some((2000 + round, 3000 + round)),
+                            mode: Some(meta.mode),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(a1.fetch_sub(1, Ordering::SeqCst), 1);
+                });
+            });
+
+            let b2 = barrier.clone();
+            let l2 = root.lookup_no_follow("target").unwrap();
+            let a2 = active_round.clone();
+            let chmod_thread = std::thread::spawn(move || {
+                b2.wait();
+                l2.with_inode_lock(|guard| {
+                    assert_eq!(a2.fetch_add(1, Ordering::SeqCst), 0);
+                    let meta = l2.metadata().unwrap();
+                    std::thread::yield_now();
+                    let updated = NodePermission::from_bits_truncate(meta.mode.bits() | 0o1000);
+                    l2.update_metadata_locked(
+                        guard,
+                        MetadataUpdate {
+                            mode: Some(updated),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(a2.fetch_sub(1, Ordering::SeqCst), 1);
+                });
+            });
+
+            let b3 = barrier.clone();
+            let l3 = root.lookup_no_follow("target").unwrap();
+            let writer_thread = std::thread::spawn(move || {
+                b3.wait();
+                open_write(l3)
+                    .unwrap()
+                    .write_at(&b"rmw-test"[..], 0)
+                    .unwrap();
+            });
+
+            chown_thread.join().unwrap();
+            chmod_thread.join().unwrap();
+            writer_thread.join().unwrap();
+
+            let final_meta = loc_c.metadata().unwrap();
+            assert_eq!(
+                (final_meta.uid, final_meta.gid),
+                (2000 + round, 3000 + round)
+            );
+            assert_eq!(
+                final_meta.mode.bits() & 0o1000,
+                0o1000,
+                "round {round} lost sticky bit to stale RMW overwrite"
+            );
+        }
+    });
 }

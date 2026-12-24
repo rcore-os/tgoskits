@@ -1,9 +1,9 @@
 use alloc::{string::String, sync::Arc, vec::Vec};
-use core::{any::Any, mem, ops::Deref, time::Duration};
+use core::{any::Any, mem, ops::Deref};
 
 use axfs_ng_vfs::{
     CanonicalSlot, CreateAttr, CreateSpec, DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps,
-    DirectoryCursor, FilesystemOps, InstallEffect, Metadata, MetadataUpdate, NameKey,
+    DirectoryCursor, FileTime, FilesystemOps, InstallEffect, Metadata, MetadataUpdate, NameKey,
     NamespaceAccess, NamespaceDirMutOps, NamespaceOutcome, NamespaceWrite, NativeNameResolver,
     NodeFlags, NodeOps, NodePermission, NodeType, Reference, RemoveEffect, RenameEffect,
     RenameOptions, SlotAfter, VfsError, VfsResult, WeakDirEntry, path::ValidatedName,
@@ -13,31 +13,93 @@ use super::{
     FsRef, ff,
     file::FatFileNode,
     fs::FatFilesystem,
-    util::{file_metadata, into_vfs_err},
+    util::{file_metadata, into_vfs_err, update_file_metadata},
 };
 
 pub struct FatDirNode {
     fs: Arc<FatFilesystem>,
     inner: FsRef<ff::Dir<'static>>,
+    /// Backing directory-entry editor for non-root subdirectories so DOS
+    /// `atime`/`mtime` updates flush to disk and stay visible to `metadata()`.
+    /// Always empty for the FAT root directory, which has no directory entry.
+    meta_file: FsRef<ff::File<'static>>,
     inode: u64,
     this: WeakDirEntry,
 }
 
 impl FatDirNode {
+    pub(super) fn into_root_dir_node(
+        fs: Arc<FatFilesystem>,
+        dir: ff::Dir,
+        inode: u64,
+        this: WeakDirEntry,
+    ) -> DirNode {
+        Self::new_dir_node(fs, dir, inode, this, true)
+    }
+
     pub(super) fn into_dir_node(
         fs: Arc<FatFilesystem>,
         dir: ff::Dir,
         inode: u64,
         this: WeakDirEntry,
     ) -> DirNode {
+        Self::new_dir_node(fs, dir, inode, this, false)
+    }
+
+    fn new_dir_node(
+        fs: Arc<FatFilesystem>,
+        dir: ff::Dir,
+        inode: u64,
+        this: WeakDirEntry,
+        is_root: bool,
+    ) -> DirNode {
+        // SAFETY: The node owns the pinned filesystem through its Arc.
+        // Drop clears both cursors under the filesystem lock before releasing that Arc.
+        let dir = unsafe { mem::transmute::<ff::Dir, ff::Dir>(dir) };
+        let meta_file = if is_root {
+            None
+        } else {
+            dir.as_file().cloned()
+        };
         DirNode::new(Arc::new(Self {
             fs,
-            // SAFETY: The node owns the pinned filesystem through its Arc.
-            // Drop clears the cursor under the filesystem lock before releasing that Arc.
-            inner: FsRef::new(unsafe { mem::transmute::<ff::Dir, ff::Dir>(dir) }),
+            inner: FsRef::new(dir),
+            meta_file: FsRef::from_option(meta_file),
             inode,
             this,
         }))
+    }
+
+    fn replace_cursor(&self, fs: &super::FatFilesystemInner, next: Option<ff::Dir<'static>>) {
+        let meta = next.as_ref().and_then(|dir| dir.as_file().cloned());
+        self.meta_file.replace(fs, meta);
+        self.inner.replace(fs, next);
+    }
+
+    /// Re-persists this subdirectory's authoritative DOS timestamps after
+    /// `starry_fatfs::Dir` mutates the directory stream (which otherwise
+    /// overwrites on-disk `modified` with `NullTimeProvider`'s `1980-01-01`
+    /// and stale `accessed` from `self.inner`'s copy of `DirEntryEditor`).
+    fn persist_cached_timestamps(&self, fs: &super::FatFilesystemInner) -> VfsResult<()> {
+        use fatfs::Write;
+
+        let Ok(file) = self.meta_file.borrow(fs) else {
+            return Ok(());
+        };
+        let mut staged = file.clone();
+        let accessed = staged.accessed();
+        let modified = staged.modified();
+        // `DirEntryEditor::set_accessed` only marks `dirty = true` when the
+        // value differs from its cached field; toggle once to force a write of
+        // the authoritative 32-byte entry back to disk.
+        let toggle = if accessed == fatfs::Date::new(1980, 1, 1) {
+            fatfs::Date::new(1980, 1, 2)
+        } else {
+            fatfs::Date::new(1980, 1, 1)
+        };
+        super::util::restore_file_timestamps(&mut staged, Some(toggle), None);
+        super::util::restore_file_timestamps(&mut staged, Some(accessed), Some(modified));
+        staged.flush().map_err(into_vfs_err)
     }
 
     fn create_entry(
@@ -80,12 +142,12 @@ impl NodeOps for FatDirNode {
 
     fn metadata(&self) -> VfsResult<Metadata> {
         let fs = self.fs.lock();
-        let dir = self.inner.borrow(&fs)?;
-        if let Some(file) = dir.as_file() {
-            return Ok(file_metadata(&fs, file, NodeType::Directory, self.inode));
+        let _dir = self.inner.borrow(&fs)?;
+        if let Ok(file) = self.meta_file.borrow(&fs) {
+            return Ok(file_metadata(&fs, &file, NodeType::Directory, self.inode));
         }
 
-        // root directory
+        // Root directory: FAT has no on-disk directory entry or timestamps for root.
         let block_size = fs.inner.bytes_per_sector() as u64;
         Ok(Metadata {
             inode: self.inode(),
@@ -99,14 +161,50 @@ impl NodeOps for FatDirNode {
             block_size,
             blocks: 1,
             rdev: DeviceId::default(),
-            atime: Duration::default(),
-            mtime: Duration::default(),
-            ctime: Duration::default(),
+            atime: FileTime::ZERO,
+            mtime: FileTime::ZERO,
+            ctime: FileTime::ZERO,
         })
     }
 
-    fn update_metadata(&self, _update: MetadataUpdate) -> VfsResult<()> {
-        // TODO: update metadata on directory
+    fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
+        use fatfs::Write;
+
+        let fs = self.fs.lock();
+        if self.fs.is_readonly() {
+            return Err(VfsError::ReadOnlyFilesystem);
+        }
+        let _dir = self.inner.borrow(&fs)?;
+        if update.atime.is_none() && update.mtime.is_none() {
+            // FAT has no native Unix mode, ownership, or ctime fields.
+            return Ok(());
+        }
+        let mut staged = {
+            let Ok(file) = self.meta_file.borrow(&fs) else {
+                // FAT root directories have no on-disk directory entry to store timestamps.
+                return Err(VfsError::OperationNotSupported);
+            };
+            file.clone()
+        };
+        let old_accessed = staged.accessed();
+        let old_modified = staged.modified();
+        update_file_metadata(&mut staged, update);
+        if let Err(err) = staged
+            .flush()
+            .map_err(into_vfs_err)
+            .and_then(|()| self.fs.flush_metadata_buffer(&fs))
+        {
+            // Restore old timestamps on `staged` before drop so `File::drop`
+            // cannot later flush failed values if storage recovers, and leave
+            // `self.meta_file` untouched.
+            super::util::restore_file_timestamps(
+                &mut staged,
+                Some(old_accessed),
+                Some(old_modified),
+            );
+            return Err(err);
+        }
+        self.meta_file.replace(&fs, Some(staged));
         Ok(())
     }
 
@@ -310,6 +408,7 @@ impl NamespaceDirMutOps for FatDirNode {
             // The actual cursor and exact parent/name selection come from
             // this attempt. Re-read only to verify both names, never to
             // manufacture a substitute for the returned cursor.
+            self.persist_cached_timestamps(&fs)?;
             self.fs.flush_metadata_buffer(&fs)?;
             verify_created_name(&dir, name)?;
             Ok(cursor)
@@ -383,6 +482,7 @@ impl NamespaceDirMutOps for FatDirNode {
             victim.replace(&fs, None)?;
             parent.remove(slot.key().as_str()).map_err(into_vfs_err)?;
             effect = RemoveEffect::Removed;
+            self.persist_cached_timestamps(&fs)?;
             self.fs.flush_metadata_buffer(&fs)
         })();
         if matches!(effect, RemoveEffect::Indeterminate) {
@@ -450,6 +550,10 @@ impl NamespaceDirMutOps for FatDirNode {
             })?;
             effect.source = SlotAfter::Absent;
             effect.target = SlotAfter::Source;
+            self.persist_cached_timestamps(&fs)?;
+            if !Arc::ptr_eq(&destination, &source.parent().downcast::<Self>()?) {
+                destination.persist_cached_timestamps(&fs)?;
+            }
             self.fs.flush_metadata_buffer(&fs)
         })();
         if matches!(effect.target, SlotAfter::Indeterminate) {
@@ -501,7 +605,7 @@ impl Cursor {
                 node.inner.replace(fs, next.map(|entry| entry.to_file()))
             }
             Self::Directory(node) if next.as_ref().is_none_or(ff::DirEntry::is_dir) => {
-                node.inner.replace(fs, next.map(|entry| entry.to_dir()))
+                node.replace_cursor(fs, next.map(|entry| entry.to_dir()))
             }
             _ => return Err(VfsError::Io),
         }
@@ -562,7 +666,7 @@ impl Drop for FatDirNode {
         let mut filesystem = self.fs.lock();
         // fatfs can flush a file-backed cursor during drop. Keep the owner
         // alive and serialize the flush with all other FAT operations.
-        self.inner.replace(&filesystem, None);
+        self.replace_cursor(&filesystem, None);
         filesystem.release_inode(self.inode);
     }
 }

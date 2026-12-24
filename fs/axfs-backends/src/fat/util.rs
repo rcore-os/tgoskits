@@ -1,6 +1,6 @@
-use core::time::Duration;
-
-use axfs_ng_vfs::{DeviceId, Metadata, MetadataUpdate, NodePermission, NodeType, VfsError};
+use axfs_ng_vfs::{
+    DeviceId, FileTime, Metadata, MetadataUpdate, NodePermission, NodeType, VfsError,
+};
 use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Timelike, Utc};
 
 use super::{ff, fs::FatFilesystemInner};
@@ -8,14 +8,13 @@ use super::{ff, fs::FatFilesystemInner};
 const FAT_MIN_YEAR: i32 = 1980;
 const FAT_MAX_YEAR: i32 = 2107;
 
-pub fn dos_to_unix(datetime: fatfs::DateTime) -> Duration {
-    // let date: NaiveDateTime = date.into();
+pub fn dos_to_unix(datetime: fatfs::DateTime) -> FileTime {
     let Some(date) = NaiveDate::from_ymd_opt(
         datetime.date.year as _,
         datetime.date.month as _,
         datetime.date.day as _,
     ) else {
-        return Duration::default();
+        return FileTime::ZERO;
     };
     let Some(date) = date.and_hms_milli_opt(
         datetime.time.hour as _,
@@ -23,33 +22,63 @@ pub fn dos_to_unix(datetime: fatfs::DateTime) -> Duration {
         datetime.time.sec as _,
         datetime.time.millis as _,
     ) else {
-        return Duration::default();
+        return FileTime::ZERO;
     };
     let Some(datetime) = Utc.from_local_datetime(&date).single() else {
-        return Duration::default();
+        return FileTime::ZERO;
     };
-    datetime
-        .signed_duration_since(DateTime::UNIX_EPOCH)
-        .to_std()
-        .unwrap_or_default()
+    FileTime::new(datetime.timestamp(), datetime.timestamp_subsec_nanos()).unwrap_or(FileTime::ZERO)
 }
 
-pub fn unix_to_dos(datetime: Duration) -> fatfs::DateTime {
-    let dt = DateTime::UNIX_EPOCH + datetime;
-    let dt = dt.naive_local();
-    let year = dt.year().clamp(FAT_MIN_YEAR, FAT_MAX_YEAR) as u16;
+pub fn unix_to_dos(datetime: FileTime) -> fatfs::DateTime {
+    let Some(dt) = DateTime::from_timestamp(datetime.sec(), datetime.nsec()) else {
+        return if datetime.sec() < 0 {
+            fatfs::DateTime::new(
+                fatfs::Date::new(FAT_MIN_YEAR as u16, 1, 1),
+                fatfs::Time::new(0, 0, 0, 0),
+            )
+        } else {
+            fatfs::DateTime::new(
+                fatfs::Date::new(FAT_MAX_YEAR as u16, 12, 31),
+                fatfs::Time::new(23, 59, 58, 0),
+            )
+        };
+    };
+    let dt = dt.naive_utc();
+    if dt.year() < FAT_MIN_YEAR {
+        return fatfs::DateTime::new(
+            fatfs::Date::new(FAT_MIN_YEAR as u16, 1, 1),
+            fatfs::Time::new(0, 0, 0, 0),
+        );
+    }
+    if dt.year() > FAT_MAX_YEAR {
+        return fatfs::DateTime::new(
+            fatfs::Date::new(FAT_MAX_YEAR as u16, 12, 31),
+            fatfs::Time::new(23, 59, 58, 0),
+        );
+    }
 
     fatfs::DateTime::new(
-        fatfs::Date::new(year, dt.month() as _, dt.day() as _),
+        fatfs::Date::new(dt.year() as u16, dt.month() as _, dt.day() as _),
         fatfs::Time::new(
             dt.hour() as _,
             dt.minute() as _,
             dt.second() as _,
-            dt.and_utc().timestamp_subsec_millis() as _,
+            (datetime.nsec() / 1_000_000) as _,
         ),
     )
 }
 
+/// Decodes a FAT directory entry's DOS metadata into VFS [`Metadata`].
+///
+/// FAT format limitations:
+/// - No native Unix permissions, ownership (`uid`/`gid`), or `ctime` exist on
+///   disk; `mode` reports the default permission mask and `uid`/`gid` are `0`.
+/// - `atime` has 1-day UTC date granularity (`00:00:00Z`), `mtime` has 2-second
+///   granularity, and both clamp to `1980-01-01..=2107-12-31T23:59:58Z`.
+/// - `ctime` is reported from the DOS creation timestamp as a read-only
+///   approximation; [`update_file_metadata`] never mutates `created` to forge a
+///   POSIX `ctime`.
 pub fn file_metadata(
     fs: &FatFilesystemInner,
     file: &ff::File,
@@ -82,15 +111,32 @@ pub fn file_metadata(
     }
 }
 
+pub fn restore_file_timestamps(
+    file: &mut ff::File,
+    accessed: Option<fatfs::Date>,
+    modified: Option<fatfs::DateTime>,
+) {
+    if let Some(accessed) = accessed {
+        #[allow(deprecated)]
+        file.set_accessed(accessed);
+    }
+    if let Some(modified) = modified {
+        #[allow(deprecated)]
+        file.set_modified(modified);
+    }
+}
+
+/// Applies the FAT-representable timestamp fields (`atime`, `mtime`) from
+/// `update`, preserving omitted (`None`) fields.
+///
+/// Unsupported POSIX fields (`mode`, `owner`, `ctime`) are intentionally not
+/// persisted: in particular, DOS `created` is never overwritten to fake `ctime`.
 pub fn update_file_metadata(file: &mut ff::File, update: MetadataUpdate) {
-    if let Some(atime) = update.atime {
-        #[allow(deprecated)]
-        file.set_accessed(unix_to_dos(atime).date);
-    }
-    if let Some(mtime) = update.mtime {
-        #[allow(deprecated)]
-        file.set_modified(unix_to_dos(mtime));
-    }
+    restore_file_timestamps(
+        file,
+        update.atime.map(|atime| unix_to_dos(atime).date),
+        update.mtime.map(unix_to_dos),
+    );
 }
 
 pub fn into_vfs_err<E>(err: fatfs::Error<E>) -> VfsError {

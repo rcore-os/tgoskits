@@ -232,6 +232,9 @@ impl Ext4Filesystem {
     /// Legacy indirect writes cannot release their rollback owner mid-call.
     /// Drain older detached work, then temporarily use the synchronous core
     /// while holding state exclusion. Extent writes never enter this path.
+    ///
+    /// Logical timestamps and set-id bits are maintained by the VFS `File`
+    /// layer, so all VFS storage writes preserve on-disk timestamps and mode.
     pub(crate) fn write_legacy_inode(
         &self,
         inode: InodeNumber,
@@ -246,7 +249,9 @@ impl Ext4Filesystem {
             state.ext4.disable_background_writeback()?;
         }
         state.dirty = true;
-        let result = state.ext4.write_inode(inode, offset, bytes);
+        let result = state
+            .ext4
+            .write_inode_without_timestamps(inode, offset, bytes);
         if self.writeback.enabled {
             // Re-enable without another mount-time sync. The caller retains
             // exclusion, so no mutation can observe the temporary mode.

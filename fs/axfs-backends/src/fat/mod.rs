@@ -101,6 +101,10 @@ impl<T> FsRef<T> {
         Self(RefCell::new(Some(inner)))
     }
 
+    fn from_option(inner: Option<T>) -> Self {
+        Self(RefCell::new(inner))
+    }
+
     fn borrow<'a>(&'a self, _fs: &'a FatFilesystemInner) -> VfsResult<Ref<'a, T>> {
         Ref::filter_map(self.0.borrow(), Option::as_ref)
             .map_err(|_| axfs_ng_vfs::VfsError::NotFound)

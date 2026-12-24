@@ -41,12 +41,27 @@ pub trait OpenedFileIo: Send + Sync {
     ///
     /// Returns the number of bytes written, which may be less than requested.
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize>;
+    /// Returns whether this opened handle supports [`Self::append`] without
+    /// mutating state.
+    fn supports_append(&self) -> bool {
+        false
+    }
     /// Appends `buf` at the current end of the file.
     ///
     /// Returns the number of bytes written and the resulting end offset.
     /// Providers without append support report [`VfsError::InvalidInput`].
     fn append(&self, _buf: &[u8]) -> VfsResult<(usize, u64)> {
         Err(VfsError::InvalidInput)
+    }
+    /// Returns whether this opened handle supports [`Self::set_len`] without
+    /// mutating state.
+    fn supports_set_len(&self) -> bool {
+        false
+    }
+    /// Validates whether this opened handle allows changing the file size to
+    /// `len` without mutating state.
+    fn validate_set_len(&self, _len: u64) -> VfsResult<()> {
+        Ok(())
     }
     /// Truncates or extends the file to `len` bytes.
     fn set_len(&self, _len: u64) -> VfsResult<()> {
@@ -95,8 +110,20 @@ impl OpenedFileIo for FileNode {
         self.inner().write_at(buf, offset)
     }
 
+    fn supports_append(&self) -> bool {
+        true
+    }
+
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
         self.inner().append(buf)
+    }
+
+    fn supports_set_len(&self) -> bool {
+        true
+    }
+
+    fn validate_set_len(&self, len: u64) -> VfsResult<()> {
+        self.inner().validate_set_len(len)
     }
 
     fn set_len(&self, len: u64) -> VfsResult<()> {
@@ -233,25 +260,51 @@ impl FileBackend {
 
     /// Writes `src` to the file at `offset`.
     pub fn write_at(&self, src: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
+        self.write_at_with_prepare(src, offset, || Ok(()))
+    }
+
+    /// Writes `src` to the file at `offset`, running `prepare` before mutating
+    /// data and inside the single cached-write admission guard for cached files.
+    pub(crate) fn write_at_with_prepare(
+        &self,
+        src: impl Read + IoBuf,
+        offset: u64,
+        prepare: impl FnOnce() -> VfsResult<()>,
+    ) -> VfsResult<usize> {
         match self {
-            Self::Cached(cached) => cached.write_at_with_completion(src, offset, |written| {
+            Self::Cached(cached) => cached.write_at_with_hooks(src, offset, prepare, |written| {
                 Self::finish_cached_write(cached, written)
             }),
-            Self::Direct(location) => Self::write_direct(location, src, offset),
-            Self::OpenedRegular { operations, .. } => Self::write_direct(operations, src, offset),
-            Self::Opened { io, .. } => Self::write_direct(io.as_ref(), src, offset),
+            Self::Direct(_) | Self::OpenedRegular { .. } => {
+                let operations = self.regular_operations()?;
+                let ops = operations.inner().as_ref();
+                if ops.flags().contains(NodeFlags::PACKET) {
+                    let record = Self::stage_record(src)?;
+                    prepare()?;
+                    return RegularFileOps::write_at(ops, &record, offset);
+                }
+                prepare()?;
+                Self::write_direct_with(src, offset, |buf, pos| {
+                    RegularFileOps::write_at(ops, buf, pos)
+                })
+            }
+            Self::Opened { io, .. } => {
+                if io.flags().contains(NodeFlags::PACKET) {
+                    let record = Self::stage_record(src)?;
+                    prepare()?;
+                    return io.write_at(&record, offset);
+                }
+                prepare()?;
+                Self::write_direct_with(src, offset, |buf, pos| io.write_at(buf, pos))
+            }
         }
     }
 
-    fn write_direct(
-        io: &dyn OpenedFileIo,
+    fn write_direct_with(
         mut src: impl Read + IoBuf,
         mut offset: u64,
+        mut write_at: impl FnMut(&[u8], u64) -> VfsResult<usize>,
     ) -> VfsResult<usize> {
-        if io.flags().contains(NodeFlags::PACKET) {
-            let record = Self::stage_record(src)?;
-            return io.write_at(&record, offset);
-        }
         let mut total = 0;
         let mut buf = [0; ax_io::DEFAULT_BUF_SIZE];
         while !src.is_empty() {
@@ -262,7 +315,7 @@ impl FileBackend {
             }
             let mut chunk_written = 0;
             while chunk_written < read {
-                let written = match io.write_at(&buf[chunk_written..read], offset) {
+                let written = match write_at(&buf[chunk_written..read], offset) {
                     Ok(written) => written,
                     Err(VfsError::WouldBlock) if total > 0 => return Ok(total),
                     Err(err) => return Err(err),
@@ -291,19 +344,42 @@ impl FileBackend {
 
     /// Appends `src` to the end of the file. Returns `(bytes_written, new_end)`.
     pub fn append(&self, src: impl Read + IoBuf) -> VfsResult<(usize, u64)> {
+        self.append_with_prepare(src, || Ok(()))
+    }
+
+    /// Appends `src` to the end of the file, running `prepare` before mutating
+    /// data and inside the single cached-write admission guard for cached files.
+    pub(crate) fn append_with_prepare(
+        &self,
+        src: impl Read + IoBuf,
+        prepare: impl FnOnce() -> VfsResult<()>,
+    ) -> VfsResult<(usize, u64)> {
         match self {
-            Self::Cached(cached) => cached
-                .append_with_completion(src, |written| Self::finish_cached_write(cached, written)),
-            Self::Opened { io, .. } => Self::append_direct(io.as_ref(), src, |buf| io.append(buf)),
+            Self::Cached(cached) => cached.append_with_hooks(src, prepare, |written| {
+                Self::finish_cached_write(cached, written)
+            }),
+            Self::Opened { io, .. } => {
+                if !io.supports_append() {
+                    return Err(VfsError::InvalidInput);
+                }
+                if io.flags().contains(NodeFlags::PACKET) {
+                    let record = Self::stage_record(src)?;
+                    prepare()?;
+                    return io.append(&record);
+                }
+                prepare()?;
+                Self::append_direct(io.as_ref(), src, |buf| io.append(buf))
+            }
             Self::Direct(_) | Self::OpenedRegular { .. } => {
                 let operations = self.regular_operations()?;
                 let ops = operations.inner().as_ref();
-                Self::append_staged(
-                    src,
-                    ops.flags().contains(NodeFlags::PACKET),
-                    || ops.len(),
-                    |buf| RegularFileOps::append(ops, buf),
-                )
+                if ops.flags().contains(NodeFlags::PACKET) {
+                    let record = Self::stage_record(src)?;
+                    prepare()?;
+                    return RegularFileOps::append(ops, &record);
+                }
+                prepare()?;
+                Self::append_staged(src, || ops.len(), |buf| RegularFileOps::append(ops, buf))
             }
         }
     }
@@ -314,34 +390,26 @@ impl FileBackend {
         src: impl Read + IoBuf,
         append: impl FnMut(&[u8]) -> VfsResult<(usize, u64)>,
     ) -> VfsResult<(usize, u64)> {
-        Self::append_staged(
-            src,
-            io.flags().contains(NodeFlags::PACKET),
-            || io.len(),
-            append,
-        )
+        Self::append_staged(src, || io.len(), append)
     }
 
-    /// Appends `src` through `append`, staging whole records for packet files.
+    /// Appends `src` through `append`.
     ///
-    /// `packet` selects the record-staging rule, `end` reports the file length
-    /// before the first append, and `append` performs one append step. The
-    /// returned end offset is the one reported by the last successful append.
+    /// `end` reports the file length before the first append, and `append`
+    /// performs one append step. The returned end offset is the one reported
+    /// by the last successful append.
     fn append_staged(
         mut src: impl Read + IoBuf,
-        packet: bool,
         end: impl FnOnce() -> VfsResult<u64>,
         mut append: impl FnMut(&[u8]) -> VfsResult<(usize, u64)>,
     ) -> VfsResult<(usize, u64)> {
-        if packet {
-            return append(&Self::stage_record(src)?);
-        }
         let mut total = 0;
         let mut end = end()?;
         while src.remaining() > 0 {
-            let chunk = src.remaining().min(ax_io::DEFAULT_BUF_SIZE);
+            let mut offered = 0;
             let written = match src
                 .write_to(&mut ax_io::write_fn(|buf| {
+                    offered = buf.len();
                     append(buf)
                         .map_err(vfs_error_to_io_error)
                         .map(|(n, offset)| {
@@ -356,7 +424,7 @@ impl FileBackend {
                 Err(err) => return Err(err),
             };
             total += written;
-            if written == 0 || written < chunk {
+            if written == 0 || written < offered {
                 break;
             }
         }
@@ -404,13 +472,34 @@ impl FileBackend {
 
     /// Truncates or extends the file to `len` bytes.
     pub fn set_len(&self, len: u64) -> VfsResult<()> {
+        self.set_len_with_prepare(len, || Ok(()))
+    }
+
+    /// Truncates or extends the file to `len` bytes, running `prepare` before
+    /// mutating state and inside the single cached-write admission guard for
+    /// cached files.
+    pub(crate) fn set_len_with_prepare(
+        &self,
+        len: u64,
+        prepare: impl FnOnce() -> VfsResult<()>,
+    ) -> VfsResult<()> {
         match self {
-            Self::Cached(cached) => cached.set_len(len),
-            Self::Direct(loc) => loc.entry().as_file()?.set_len(len),
-            Self::OpenedRegular { operations, .. } => {
-                RegularFileOps::set_len(operations.inner().as_ref(), len)
+            Self::Cached(cached) => cached.set_len_with_prepare(len, prepare),
+            Self::Direct(_) | Self::OpenedRegular { .. } => {
+                let operations = self.regular_operations()?;
+                let ops = operations.inner().as_ref();
+                ops.validate_set_len(len)?;
+                prepare()?;
+                RegularFileOps::set_len(ops, len)
             }
-            Self::Opened { io, .. } => io.set_len(len),
+            Self::Opened { io, .. } => {
+                if !io.supports_set_len() {
+                    return Err(VfsError::InvalidInput);
+                }
+                io.validate_set_len(len)?;
+                prepare()?;
+                io.set_len(len)
+            }
         }
     }
 
@@ -426,11 +515,35 @@ impl FileBackend {
         len: u64,
         operation: FileRangeOperation,
     ) -> VfsResult<()> {
+        self.operate_range_with_prepare(offset, len, operation, || Ok(()))
+    }
+
+    /// Applies a storage or mapping operation to a byte range, running `prepare`
+    /// after read-only support and bounds validation and before mutating state.
+    pub(crate) fn operate_range_with_prepare(
+        &self,
+        offset: u64,
+        len: u64,
+        operation: FileRangeOperation,
+        prepare: impl FnOnce() -> VfsResult<()>,
+    ) -> VfsResult<()> {
         match self {
-            Self::Cached(cached) => cached.operate_range(offset, len, operation),
-            Self::Direct(loc) => loc.entry().as_file()?.operate_range(offset, len, operation),
-            Self::OpenedRegular { operations, .. } => {
-                operations.operate_range(offset, len, operation)
+            Self::Cached(cached) => {
+                cached.operate_range_with_prepare(offset, len, operation, prepare)
+            }
+            Self::Direct(_) | Self::OpenedRegular { .. } => {
+                super::validate_range_operation(offset, len, operation, false)?;
+                let operations = self.regular_operations()?;
+                let ops = operations.inner().as_ref();
+                ops.validate_range_operation(offset, len, operation)?;
+                if matches!(
+                    operation,
+                    FileRangeOperation::CollapseRange | FileRangeOperation::InsertRange
+                ) {
+                    super::validate_shift_range_bounds(offset, len, ops.len()?, operation)?;
+                }
+                prepare()?;
+                ops.operate_range(offset, len, operation)
             }
             Self::Opened { .. } => Err(VfsError::OperationNotSupported),
         }

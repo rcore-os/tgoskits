@@ -53,16 +53,43 @@ pub fn operate_inode_range<B: BlockIo>(
     len: u64,
     operation: RangeOperation,
 ) -> Ext4Result<()> {
+    operate_inode_range_with_policy(
+        device,
+        fs,
+        inode_num,
+        offset,
+        len,
+        operation,
+        crate::file::WriteTimestampPolicy::UpdateWriteAccess,
+    )
+}
+
+/// Applies a typed byte-range operation under an explicit timestamp/privilege policy.
+pub(crate) fn operate_inode_range_with_policy<B: BlockIo>(
+    device: &mut Jbd2Dev<B>,
+    fs: &mut Ext4FileSystem,
+    inode_num: InodeNumber,
+    offset: u64,
+    len: u64,
+    operation: RangeOperation,
+    timestamps: crate::file::WriteTimestampPolicy,
+) -> Ext4Result<()> {
     match operation {
         RangeOperation::Allocate(options) => {
-            preallocate_inode(device, fs, inode_num, offset, len, options)
+            preallocate_inode_with_policy(device, fs, inode_num, offset, len, options, timestamps)
         }
-        RangeOperation::PunchHole => punch_hole_inode(device, fs, inode_num, offset, len),
+        RangeOperation::PunchHole => {
+            punch_hole_inode_with_policy(device, fs, inode_num, offset, len, timestamps)
+        }
         RangeOperation::Zero(options) => {
-            zero_range_inode(device, fs, inode_num, offset, len, options)
+            zero_range_inode_with_policy(device, fs, inode_num, offset, len, options, timestamps)
         }
-        RangeOperation::Collapse => collapse_range_inode(device, fs, inode_num, offset, len),
-        RangeOperation::Insert => insert_range_inode(device, fs, inode_num, offset, len),
+        RangeOperation::Collapse => {
+            shift::collapse_range_inode_with_policy(device, fs, inode_num, offset, len, timestamps)
+        }
+        RangeOperation::Insert => {
+            shift::insert_range_inode_with_policy(device, fs, inode_num, offset, len, timestamps)
+        }
     }
 }
 
@@ -73,6 +100,24 @@ pub fn punch_hole_inode<B: BlockIo>(
     inode_num: InodeNumber,
     offset: u64,
     len: u64,
+) -> Ext4Result<()> {
+    punch_hole_inode_with_policy(
+        device,
+        fs,
+        inode_num,
+        offset,
+        len,
+        crate::file::WriteTimestampPolicy::UpdateWriteAccess,
+    )
+}
+
+fn punch_hole_inode_with_policy<B: BlockIo>(
+    device: &mut Jbd2Dev<B>,
+    fs: &mut Ext4FileSystem,
+    inode_num: InodeNumber,
+    offset: u64,
+    len: u64,
+    timestamps: crate::file::WriteTimestampPolicy,
 ) -> Ext4Result<()> {
     let requested_end = checked_range_end(offset, len, "fallocate:punch_zero_length")?;
     let inode = fs.get_inode_by_num(device, inode_num)?;
@@ -101,8 +146,9 @@ pub fn punch_hole_inode<B: BlockIo>(
     };
     let full_start = offset.div_ceil(block_bytes);
     let full_end = end / block_bytes;
+    let metadata_update = timestamps.into_metadata_update();
     if !inode.uses_extents() {
-        return punch_legacy_blocks(device, fs, inode_num, inode, offset, end);
+        return punch_legacy_blocks(device, fs, inode_num, inode, offset, end, metadata_update);
     }
     let removal = if full_start < full_end {
         Some(prepare_extent_mapping_removal(
@@ -119,12 +165,7 @@ pub fn punch_hole_inode<B: BlockIo>(
     };
     zero_partial_mapped_blocks(device, fs, inode_num, &mut inode, offset, end)?;
     match (removal, restart_limit) {
-        (None, _) => fs.finalize_inode_update(
-            device,
-            inode_num,
-            &mut inode,
-            Ext4InodeMetadataUpdate::write_access(),
-        ),
+        (None, _) => fs.finalize_inode_update(device, inode_num, &mut inode, metadata_update),
         (Some(plan), restart_limit) => {
             if let Some(credit_limit) = restart_limit {
                 remove_extent_mapping_with_restarts(
@@ -136,20 +177,14 @@ pub fn punch_hole_inode<B: BlockIo>(
                     full_end,
                     credit_limit,
                 )?;
-                finalize_restarted_inode_update(
-                    device,
-                    fs,
-                    inode_num,
-                    &mut inode,
-                    Ext4InodeMetadataUpdate::write_access(),
-                )
+                finalize_restarted_inode_update(device, fs, inode_num, &mut inode, metadata_update)
             } else {
                 commit_extent_mapping_removal(
                     device,
                     fs,
                     inode_num,
                     &mut inode,
-                    Ext4InodeMetadataUpdate::write_access(),
+                    metadata_update,
                     None,
                     MetadataTransactionStep {
                         start: MetadataTransactionStart::Join,
@@ -170,6 +205,26 @@ pub fn zero_range_inode<B: BlockIo>(
     len: u64,
     options: ZeroRangeOptions,
 ) -> Ext4Result<()> {
+    zero_range_inode_with_policy(
+        device,
+        fs,
+        inode_num,
+        offset,
+        len,
+        options,
+        crate::file::WriteTimestampPolicy::UpdateWriteAccess,
+    )
+}
+
+fn zero_range_inode_with_policy<B: BlockIo>(
+    device: &mut Jbd2Dev<B>,
+    fs: &mut Ext4FileSystem,
+    inode_num: InodeNumber,
+    offset: u64,
+    len: u64,
+    options: ZeroRangeOptions,
+    timestamps: crate::file::WriteTimestampPolicy,
+) -> Ext4Result<()> {
     let end = checked_range_end(offset, len, "fallocate:zero_zero_length")?;
     let inode = fs.get_inode_by_num(device, inode_num)?;
     if !inode.is_file() {
@@ -179,7 +234,7 @@ pub fn zero_range_inode<B: BlockIo>(
         return Err(Ext4Error::unsupported().with_operation("fallocate:zero_legacy_indirect"));
     }
 
-    preallocate_inode(
+    preallocate_inode_with_policy(
         device,
         fs,
         inode_num,
@@ -188,6 +243,7 @@ pub fn zero_range_inode<B: BlockIo>(
         PreallocationOptions {
             keep_size: options.keep_size,
         },
+        timestamps,
     )?;
     let block_bytes = fs.block_size() as u64;
     let full_start = offset.div_ceil(block_bytes);
@@ -196,7 +252,13 @@ pub fn zero_range_inode<B: BlockIo>(
     convert_initialized_range_to_unwritten(
         device, fs, inode_num, &mut inode, full_start, full_end,
     )?;
-    zero_partial_mapped_blocks(device, fs, inode_num, &mut inode, offset, end)
+    zero_partial_mapped_blocks(device, fs, inode_num, &mut inode, offset, end)?;
+    fs.finalize_inode_update(
+        device,
+        inode_num,
+        &mut inode,
+        timestamps.into_metadata_update(),
+    )
 }
 
 pub(super) fn checked_range_end(

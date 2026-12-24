@@ -28,6 +28,9 @@ impl Ext4Filesystem {
     /// The live inode caller holds content exclusion across preparation, data
     /// I/O and all metadata retries. Admission additionally blocks final clean
     /// publication while a receipt remains unaccepted.
+    ///
+    /// Logical timestamps and set-id bits are maintained by the VFS `File`
+    /// layer, so all VFS storage writes preserve on-disk timestamps and mode.
     pub(crate) fn write_extent_inode(
         &self,
         inode: InodeNumber,
@@ -36,7 +39,9 @@ impl Ext4Filesystem {
     ) -> rsext4::Ext4Result<()> {
         let _admission = self.admission.enter()?;
         let prepared = self.with_admitted_writeback_progress(|state| {
-            state.ext4.prepare_inode_write(inode, offset, input)
+            state
+                .ext4
+                .prepare_inode_write_without_timestamps(inode, offset, input)
         })?;
         match prepared {
             Some(prepared) => {
@@ -49,7 +54,9 @@ impl Ext4Filesystem {
                 })
             }
             None => self.with_admitted_writeback_progress(|state| {
-                state.ext4.write_inode(inode, offset, input)
+                state
+                    .ext4
+                    .write_inode_without_timestamps(inode, offset, input)
             }),
         }
     }
