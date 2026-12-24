@@ -15,6 +15,12 @@
 两个历史议题继续保留。候选日志为 `/tmp/pr3537-round2-bind04-x86_64.log`
 和 `/tmp/pr3537-round2-shutdown02-x86_64.log`。
 
+基于 `dev 33ab5505f7`，x86_64 完整 `qemu/system` 的 452 个 system
+条目及物理读错配置通过；282 个正式 LTP 条目逐项核对无遗漏或重复，
+两个退出程序均未运行。日志为 `/tmp/pr3537-round2-system-x86_64.log`。
+主线 someboot 新增错误枚举的 12 项公共说明已补齐，仓库文档覆盖率由
+先前 CI 的 99.96% 恢复到本地检查的 100%。
+
 ## 管道字节计数与 Unix pathname 续迁
 
 基于合入 `dev 5ecaec91ac` 的 PR，新增上游 `pipe12`，验证非阻塞管道的
