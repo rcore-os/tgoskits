@@ -10,6 +10,7 @@
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
@@ -268,8 +269,24 @@ int main(void)
     mounted = rejected == 0;
     REQUIRE(rejected == -1 && errno == ENOTBLK,
             "vfat rejects a regular file as a block source");
+    struct stat block_stat, root;
+    struct statfs stats;
+    REQUIRE(fstat(loop, &block_stat) == 0 && S_ISBLK(block_stat.st_mode) &&
+            block_stat.st_rdev == makedev(7, 15), "alternate loop inode retains device identity");
+    REQUIRE((mounted = mount(block_node, mountpoint, "vfat", MS_RDONLY, NULL) == 0),
+            "mount read-only VFAT");
+    REQUIRE(statfs(mountpoint, &stats) == 0 && stats.f_type == 0x4d44 &&
+            stat(mountpoint, &root) == 0 && root.st_dev == block_stat.st_rdev,
+            "read-only VFAT reports the backing block device");
+    file = open(data_file, O_CREAT | O_WRONLY, 0600);
+    REQUIRE(file == -1 && errno == EROFS, "read-only VFAT rejects file creation");
+    REQUIRE_RELEASE(umount(mountpoint), "unmount read-only VFAT");
+    mounted = 0;
     REQUIRE((mounted = mount(block_node, mountpoint, "vfat", 0, NULL) == 0),
             "mount VFAT through the registered block driver");
+    REQUIRE(statfs(mountpoint, &stats) == 0 && stats.f_type == 0x4d44 &&
+            stat(mountpoint, &root) == 0 && root.st_dev == block_stat.st_rdev,
+            "VFAT reports the backing block device");
     dir = open(mountpoint, O_PATH | O_DIRECTORY | O_CLOEXEC);
     REQUIRE(dir >= 0, "hold the mounted VFAT directory");
     const struct {
@@ -348,6 +365,9 @@ int main(void)
                     MOVE_MOUNT_F_EMPTY_PATH) == 0),
             "attach detached VFAT mount");
     REQUIRE_RELEASE(close_owned(&mountfd), "close mountfd descriptor");
+    REQUIRE(statfs(mountpoint, &stats) == 0 && stats.f_type == 0x4d44 &&
+            stat(mountpoint, &root) == 0 && root.st_dev == block_stat.st_rdev,
+            "VFAT reports the backing block device");
     char buf[5];
     file = open(data_file, O_RDONLY | O_CLOEXEC);
     REQUIRE(file >= 0 && read(file, buf, sizeof buf) == sizeof buf &&

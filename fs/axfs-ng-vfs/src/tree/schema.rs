@@ -19,6 +19,11 @@ use crate::{
 
 /// Operations for a simple directory.
 pub trait SimpleDirOps: Send + Sync + 'static {
+    /// Whether this immutable schema can never contain ordinary entries.
+    fn is_permanently_empty(&self) -> bool {
+        false
+    }
+
     /// Get the names of all children in the directory.
     fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a>;
     /// Looks up a child without resolving another pathname or opening it.
@@ -60,6 +65,10 @@ pub trait SimpleDirOps: Send + Sync + 'static {
 }
 
 impl SimpleDirOps for DirSchema {
+    fn is_permanently_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
     fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
         Box::new(self.map.keys().map(|s| s.as_str().into()))
     }
@@ -201,6 +210,10 @@ impl<O: SimpleDirOps> NodeOps for SimpleDir<O> {
 }
 
 impl<O: SimpleDirOps> DirNodeOps for SimpleDir<O> {
+    fn is_permanently_empty(&self) -> bool {
+        self.ops.is_permanently_empty()
+    }
+
     fn read_dir(&self, cursor: DirectoryCursor, sink: &mut dyn DirEntrySink) -> VfsResult<usize> {
         let children = [DOT, DOTDOT]
             .into_iter()

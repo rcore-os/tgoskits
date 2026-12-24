@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -9,8 +10,12 @@
 #include <sys/syscall.h>
 #include <sys/sysinfo.h>
 #include <sys/vfs.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
+#ifndef SYS_open_tree
+#define SYS_open_tree 428
+#endif
 #ifndef SYS_move_mount
 #define SYS_move_mount 429
 #endif
@@ -32,7 +37,10 @@
 #define FSCONFIG_SET_STRING 1
 #define FSCONFIG_CMD_CREATE 6
 #define MOVE_MOUNT_F_EMPTY_PATH 0x00000004
+#define OPEN_TREE_CLONE 0x00000001
 #define AT_EMPTY_PATH 0x1000
+#define MS_BIND 0x1000
+#define MS_MOVE 0x2000
 
 #define MOUNT_ATTR_NOSUID 0x00000002
 #define MOUNT_ATTR_NODEV 0x00000004
@@ -183,6 +191,95 @@ static void attach_and_verify(int mountfd)
     }
 }
 
+static void check_namespace_attributes(int attached_mountfd)
+{
+    fflush(NULL);
+    pid_t child = fork();
+    check(child >= 0, "fork a mount namespace observer");
+    if (child == 0) {
+        check(syscall(SYS_unshare, CLONE_NEWNS) == 0,
+              "clone the mount namespace");
+        if (failures != 0)
+            _exit(1);
+
+        struct mount_attr clear_nodev = {.attr_clr = MOUNT_ATTR_NODEV};
+        errno = 0;
+        check(syscall(SYS_mount_setattr, attached_mountfd, "", AT_EMPTY_PATH,
+                      &clear_nodev, sizeof(clear_nodev)) == -1 && errno == EINVAL,
+              "an attached parent-namespace mount handle is not anonymous authority");
+
+        errno = 0;
+        int foreign_clone = syscall(SYS_open_tree, attached_mountfd, "",
+                                    OPEN_TREE_CLONE | AT_EMPTY_PATH | O_CLOEXEC);
+        check(foreign_clone == -1 && errno == EINVAL,
+              "open_tree rejects an attached parent-namespace handle");
+        if (foreign_clone >= 0)
+            close(foreign_clone);
+
+        int local_mountfd = open(MOUNT_PATH, O_PATH | O_CLOEXEC);
+        check(local_mountfd >= 0, "open this namespace's cloned mount root");
+        if (local_mountfd >= 0) {
+            check(syscall(SYS_mount_setattr, local_mountfd, "", AT_EMPTY_PATH,
+                          &clear_nodev, sizeof(clear_nodev)) == 0,
+                  "change attributes on this namespace's cloned mount");
+            struct statfs filesystem;
+            int result = syscall(SYS_fstatfs, local_mountfd, &filesystem);
+            check(result == 0 && !(filesystem.f_flags & ST_NODEV),
+                  "the cloned mount exposes its own changed attributes");
+            close(local_mountfd);
+        }
+
+        int anonymous_mountfd = create_detached_ramfs();
+        if (anonymous_mountfd >= 0) {
+            apply_mount_attributes(anonymous_mountfd);
+            struct statfs filesystem;
+            int result = syscall(SYS_fstatfs, anonymous_mountfd, &filesystem);
+            unsigned long required = ST_NOSUID | ST_NODEV;
+            check(result == 0 &&
+                      ((unsigned long)filesystem.f_flags & required) == required,
+                  "a genuine detached mount retains the requested attributes");
+            close(anonymous_mountfd);
+        }
+
+        int local_cwd = open(".", O_PATH | O_CLOEXEC);
+        check(local_cwd >= 0, "retain the current namespace working directory");
+        int changed_cwd = syscall(SYS_fchdir, attached_mountfd);
+        check(changed_cwd == 0, "enter an inherited parent-tree directory");
+        if (changed_cwd == 0) {
+            errno = 0;
+            check(syscall(SYS_mount, "ramfs", ".", "ramfs", 0, NULL) == -1 &&
+                      errno == EINVAL,
+                  "legacy mount rejects a relative target on the parent tree");
+            errno = 0;
+            check(syscall(SYS_mount, MOUNT_PATH, ".", NULL, MS_BIND, NULL) == -1 &&
+                      errno == EINVAL,
+                  "bind mount rejects a relative target on the parent tree");
+            errno = 0;
+            check(syscall(SYS_mount, MOUNT_PATH, ".", NULL, MS_MOVE, NULL) == -1 &&
+                      errno == EINVAL,
+                  "move mount rejects a relative target on the parent tree");
+        }
+        if (local_cwd >= 0) {
+            check(syscall(SYS_fchdir, local_cwd) == 0,
+                  "restore the current namespace working directory");
+            close(local_cwd);
+        }
+        fflush(NULL);
+        _exit(failures ? 1 : 0);
+    }
+    if (child > 0) {
+        int status = 0;
+        check(waitpid(child, &status, 0) == child,
+              "reap the mount namespace observer");
+        check(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              "namespace membership and anonymous mount attributes are enforced");
+        struct statfs filesystem;
+        int result = statfs(MOUNT_PATH, &filesystem);
+        check(result == 0 && (filesystem.f_flags & ST_NODEV),
+              "child namespace attribute changes leave the parent mount intact");
+    }
+}
+
 int main(void)
 {
     check_syscall_availability_probe();
@@ -228,6 +325,9 @@ int main(void)
             apply_mount_attributes(mountfd);
             if (failures == 0) {
                 attach_and_verify(mountfd);
+            }
+            if (failures == 0) {
+                check_namespace_attributes(mountfd);
             }
             close(mountfd);
         }

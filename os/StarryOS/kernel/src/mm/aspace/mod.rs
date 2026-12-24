@@ -49,19 +49,9 @@ pub(crate) mod mutation;
 pub(crate) mod objects;
 pub(crate) mod vma;
 
-pub(crate) use self::{
-    domain::PageTableDomain,
-    objects::{FaultPteGuardError, FaultSlotPublication},
-};
 // These are intentionally exported as the new ownership/transaction surface;
 // they are consumed by the migration work as call sites leave the legacy
 // `MappingOperation` facade.
-pub use self::mutation::{
-    AppliedMutation, EvictionResult, MappingDelta, MutationError, MutationGate, MutationReceipt,
-    MutationState, PreparedMutation, PteDelta, PublishEvent, PublishedMutation,
-    PublishedPendingTlb, QuarantineError, QuarantineFailure, ResidentDelta, TlbQuarantine,
-    TlbRange, TlbRequest, VmaDelta,
-};
 use self::{
     accounting::ResidentWatermark,
     backend::{
@@ -73,11 +63,21 @@ use self::{
 pub use self::{
     backend::*,
     lifecycle::*,
+    mutation::{
+        AppliedMutation, EvictionResult, MappingDelta, MutationError, MutationGate,
+        MutationReceipt, MutationState, PreparedMutation, PteDelta, PublishEvent,
+        PublishedMutation, PublishedPendingTlb, QuarantineError, QuarantineFailure, ResidentDelta,
+        TlbQuarantine, TlbRange, TlbRequest, VmaDelta,
+    },
     objects::{
         EvictionError, EvictionLease, FrameLease, MappingGraphError, MappingSlot, MappingSlotKey,
         PageId, PageObject, PageState, RmapSet, SlotState, WritebackError, WritebackLease,
     },
     vma::*,
+};
+pub(crate) use self::{
+    domain::PageTableDomain,
+    objects::{FaultPteGuardError, FaultSlotPublication},
 };
 
 #[cfg(all(test, axtest))]
@@ -2635,28 +2635,6 @@ impl AddrSpace {
         fragment
     }
 
-    pub(crate) fn validate_mprotect_mapping_capabilities(
-        &self,
-        start: VirtAddr,
-        size: usize,
-        flags: MappingFlags,
-    ) -> StarryResult<Vec<SharedFileMappingLease>> {
-        let range =
-            VirtAddrRange::try_from_start_size(start, size).ok_or(StarryError::InvalidInput)?;
-        let operations = self.mapping_operation_fragments(range, true)?;
-        let mut files = Vec::new();
-        files
-            .try_reserve(operations.len())
-            .map_err(|_| StarryError::NoMemory)?;
-        for (_, operation) in operations {
-            operation.check_mprotect_flags(flags)?;
-            if let Some(file) = operation.shared_file_lease() {
-                files.push(file);
-            }
-        }
-        Ok(files)
-    }
-
     pub(crate) fn shared_futex_identity(&self, address: VirtAddr) -> Option<SharedFutexIdentity> {
         self.vma_root
             .lookup_entry(address)
@@ -4412,7 +4390,7 @@ impl AddrSpace {
         // event before the VMA/PTE apply would make an allocation failure
         // externally visible despite the old mapping being restored.
         let touched_memfds = if replace {
-            crate::syscall::memfd_collect_metas_touching_mprotect_range(self, start, size)
+            crate::syscall::memfd_collect_metas_for_replacement(self, start, size, &backend)
         } else {
             Vec::new()
         };
@@ -5756,7 +5734,7 @@ impl AddrSpace {
             self,
             target,
             target_size,
-            permissions.current,
+            permissions.maximum,
             &target_backend,
         );
         if dontunmap {
@@ -5765,7 +5743,7 @@ impl AddrSpace {
                     self,
                     src,
                     move_size,
-                    permissions.current,
+                    permissions.maximum,
                     replacement,
                 ));
             }
@@ -6708,8 +6686,7 @@ impl AddrSpace {
                 ) {
                     trace!(
                         "retrying page fault preparation for {:?} ({:?}): {cause}",
-                        plan.vaddr,
-                        plan.vma_flags,
+                        plan.vaddr, plan.vma_flags,
                     );
                 } else {
                     report(plan, &cause);
@@ -6769,8 +6746,7 @@ impl AddrSpace {
         plan: &mut PageFaultPlan,
         mm_pin: Option<&MmPin>,
     ) -> Result<(FaultMaterialization, Option<PageTableMapDeposit>), FaultPrepareError> {
-        let mut materialization =
-            Self::prepare_fault_materialization(plan, mm_pin, plan.request)?;
+        let mut materialization = Self::prepare_fault_materialization(plan, mm_pin, plan.request)?;
         let installed_owner = materialization.owner().and_then(|owner| {
             (owner.transition == PteOwnerTransition::Installed).then_some((
                 owner.va,
@@ -6865,9 +6841,7 @@ impl AddrSpace {
                                     owner.va
                                 );
                                 Self::cancel_fault_materialization(plan, materialization)?;
-                                return Err(
-                                    Self::classify_fault_error(false, &error.into()).into(),
-                                );
+                                return Err(Self::classify_fault_error(false, &error.into()).into());
                             }
                         }
                     }
@@ -7585,7 +7559,7 @@ impl AddrSpace {
                 // empty root. No prior child mapping can be replaced here.
                 if let Some(delta) = crate::syscall::memfd_prepare_new_mapping_delta(
                     guard.address_space_id(),
-                    entry.rights(),
+                    entry.max_rights(),
                     &new_backend,
                 ) {
                     child_memfd_deltas.push(delta);

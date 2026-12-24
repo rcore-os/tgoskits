@@ -8,6 +8,7 @@ mod cred;
 pub mod futex;
 pub mod future;
 mod interruption;
+mod io_priority;
 mod job_control;
 mod ops;
 mod pid;
@@ -29,6 +30,7 @@ mod signal;
 mod signal_publication;
 mod stat;
 mod thread;
+mod thread_scheduling;
 mod timer;
 #[cfg(target_arch = "loongarch64")]
 mod unaligned;
@@ -55,16 +57,17 @@ pub use self::{
     process_image::ProcessImage, process_wait::wait_on_pollset, resources::*, scheduler_task::*,
     seccomp::*, signal::*, stat::*, thread::Thread, timer::*, user::*,
 };
+pub(crate) use self::{
+    io_priority::{IoPriority, IoPriorityExit, IoPriorityTarget},
+    pid::*,
+    process_identity::*,
+    process_memory::{PreparedProcessMemory, scheduler_address_space},
+};
 use self::{
     job_control::ProcessJobControl, process_accounting::ProcessAccountingState,
     process_cgroup::ProcessCgroupState, process_image::ProcessImageState,
     process_memory::ProcessMemoryState, process_policy::ProcessPolicyState,
     process_ptrace::ProcessPtraceState, process_wait::ProcessWaitState,
-};
-pub(crate) use self::{
-    pid::*,
-    process_identity::*,
-    process_memory::{PreparedProcessMemory, scheduler_address_space},
 };
 use crate::{
     mm::MmHandle,
@@ -275,6 +278,10 @@ impl ProcessData {
         self.cgroup.current()
     }
 
+    pub(crate) fn cgroup_snapshot(&self) -> crate::cgroup::MembershipSnapshot {
+        self.cgroup.snapshot()
+    }
+
     /// Moves this live process under its per-generation transaction.
     pub(crate) fn migrate_cgroup(
         &self,
@@ -283,6 +290,18 @@ impl ProcessData {
         may_write: impl FnOnce(&ax_cgroup::CgroupNode) -> bool,
     ) -> ax_cgroup::CgroupResult<()> {
         self.cgroup.migrate(target, scopes, may_write)
+    }
+
+    /// Authorize and reserve a process in an explicitly selected target.
+    pub(crate) fn begin_cgroup_process_at(
+        &self,
+        child: ax_cgroup::ProcessId,
+        target: Arc<ax_cgroup::CgroupNode>,
+        scope: Option<&ax_cgroup::CgroupNode>,
+        may_write: impl Fn(&ax_cgroup::CgroupNode) -> bool,
+    ) -> ax_cgroup::CgroupResult<ax_cgroup::CgroupForkGuard> {
+        self.cgroup
+            .begin_process_at(child, target, scope, may_write)
     }
 
     /// Reserve one child task charge under this process transaction.
@@ -299,7 +318,11 @@ impl ProcessData {
         &self,
         task: ax_cgroup::ProcessId,
         transition: impl FnOnce() -> ThreadExit,
-    ) -> (ThreadExit, ax_cgroup::CgroupResult<()>) {
+    ) -> (
+        ThreadExit,
+        ax_cgroup::CgroupResult<()>,
+        Option<crate::cgroup::MembershipSnapshot>,
+    ) {
         self.cgroup.finish_thread_exit(task, transition)
     }
 
@@ -352,7 +375,10 @@ impl ProcessNamespaceUpdate<'_> {
     }
 
     pub(crate) fn publish(self, replacement: NsProxy) {
-        let replacement = Arc::new(replacement);
+        self.publish_prepared(Arc::new(replacement));
+    }
+
+    pub(crate) fn publish_prepared(self, replacement: Arc<NsProxy>) {
         let previous = {
             let mut current = self.publication.lock_irqsave();
             core::mem::replace(&mut *current, replacement)
@@ -446,7 +472,8 @@ pub(crate) mod process_group_probe {
         ARMED.store(true, Ordering::Release);
         ProbeWindow {
             acquisitions: ACQUISITIONS.load(Ordering::Acquire),
-            acquisitions_with_irqs_disabled: ACQUISITIONS_WITH_IRQS_DISABLED.load(Ordering::Acquire),
+            acquisitions_with_irqs_disabled: ACQUISITIONS_WITH_IRQS_DISABLED
+                .load(Ordering::Acquire),
         }
     }
 

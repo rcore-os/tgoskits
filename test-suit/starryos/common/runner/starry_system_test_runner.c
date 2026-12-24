@@ -36,6 +36,7 @@ struct case_args {
     const char *path;
     const char *workspace;
     int output_fd;
+    int live_control;
 };
 
 enum test_phase {
@@ -131,24 +132,53 @@ static int kill_and_reap_namespace_init(pid_t namespace_init)
     return -1;
 }
 
-static void redirect_output(int output_fd)
+static int redirect_output(int output_fd)
 {
     if (output_fd < 0) {
-        return;
+        return 0;
     }
     /* Keep the source distinct from stdout/stderr even if the runner started
      * with a closed standard descriptor. dup2 must also clear CLOEXEC. */
     int fd = fcntl(output_fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
     if (fd < 0) {
         perror("duplicate system test output");
-        _exit(STARRY_TEST_STATUS_CLEANUP_FAILED);
+        return -1;
     }
     if (dup2(fd, STDOUT_FILENO) < 0 || dup2(fd, STDERR_FILENO) < 0) {
         perror("redirect system test output");
         close(fd);
-        _exit(STARRY_TEST_STATUS_CLEANUP_FAILED);
+        return -1;
     }
     close(fd);
+    return 0;
+}
+
+/* Only an explicitly selected child inherits this channel. Its normal output
+ * remains captured, while protocol messages retain the original stdout. */
+static int prepare_live_control(int enabled)
+{
+    if (unsetenv("STARRY_TEST_CONTROL_FD") != 0) {
+        perror("clear inherited system test control channel");
+        _exit(STARRY_TEST_STATUS_CLEANUP_FAILED);
+    }
+    if (!enabled) return -1;
+    int fd = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+    if (fd < 0) {
+        perror("duplicate system test control channel");
+        _exit(STARRY_TEST_STATUS_CLEANUP_FAILED);
+    }
+    char value[32];
+    int length = snprintf(value, sizeof(value), "%d", fd);
+    if (length < 0 || (size_t)length >= sizeof(value) ||
+        setenv("STARRY_TEST_CONTROL_FD", value, 1) != 0 ||
+        fcntl(fd, F_SETFD, 0) != 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        perror("prepare system test control channel");
+        _exit(STARRY_TEST_STATUS_CLEANUP_FAILED);
+    }
+    return fd;
 }
 
 static int supervise_case_namespace(void *opaque)
@@ -177,12 +207,19 @@ static int supervise_case_namespace(void *opaque)
         return STARRY_TEST_STATUS_CLEANUP_FAILED;
     }
     if (child == 0) {
-        redirect_output(args->output_fd);
+        int control_fd = prepare_live_control(args->live_control);
+        if (redirect_output(args->output_fd) != 0) {
+            if (control_fd >= 0) close(control_fd);
+            _exit(STARRY_TEST_STATUS_CLEANUP_FAILED);
+        }
         if (setenv(CASE_WORKSPACE_ENV, args->workspace, 1) != 0) {
             perror("set system test workspace");
             _exit(STARRY_TEST_STATUS_CLEANUP_FAILED);
         }
         execl(args->path, args->path, (char *)NULL);
+        int saved = errno;
+        if (control_fd >= 0) close(control_fd);
+        errno = saved;
         perror("exec system test");
         _exit(STARRY_TEST_STATUS_EXEC_FAILED);
     }
@@ -213,7 +250,7 @@ static int exit_status_from_wait_status(int status)
 }
 
 static int run_isolated_case(const char *path, int output_fd,
-                             unsigned timeout_seconds)
+                             unsigned timeout_seconds, int live_control)
 {
     void *case_stack = malloc(SUPERVISOR_STACK_SIZE);
     if (case_stack == NULL) {
@@ -230,6 +267,7 @@ static int run_isolated_case(const char *path, int output_fd,
         .path = path,
         .workspace = workspace,
         .output_fd = output_fd,
+        .live_control = live_control,
     };
     pid_t namespace_init = clone(supervise_case_namespace,
                                  (char *)case_stack + SUPERVISOR_STACK_SIZE,
@@ -476,11 +514,21 @@ static int replay_output(int output_fd)
 int main(int argc, char **argv)
 {
     int capture_failures = 0;
-    if (argc == 2 && strcmp(argv[1], "--capture-failures") == 0) {
-        capture_failures = 1;
-    } else if (argc != 1) {
-        fprintf(stderr, "usage: %s [--capture-failures]\n", argv[0]);
-        return 2;
+    const char *control_case = NULL;
+    for (int index = 1; index < argc; ++index) {
+        if (strcmp(argv[index], "--capture-failures") == 0 && !capture_failures) {
+            capture_failures = 1;
+        } else if (strcmp(argv[index], "--live-control") == 0 &&
+                   control_case == NULL && index + 1 < argc) {
+            control_case = argv[++index];
+            if (*control_case != '\0' && strchr(control_case, '/') == NULL)
+                continue;
+            fprintf(stderr, "live control requires a system test program name\n");
+            return 2;
+        } else {
+            fprintf(stderr, "usage: %s [--capture-failures] [--live-control program]\n", argv[0]);
+            return 2;
+        }
     }
     int output_fd = -1;
     if (capture_failures != 0) {
@@ -534,13 +582,14 @@ int main(int argc, char **argv)
         printf("STARRY_SYSTEM_TEST_BEGIN: %s\n", path);
         fflush(stdout);
         unsigned timeout_seconds = case_timeout_seconds(names[index]);
+        int live_control = control_case != NULL && strcmp(names[index], control_case) == 0;
         int exit_status = STARRY_TEST_STATUS_CLEANUP_FAILED;
         /* Do not replay stale output if resetting capture failed. */
         int output_ready = output_fd < 0 ||
                            (ftruncate(output_fd, 0) == 0 &&
                             lseek(output_fd, 0, SEEK_SET) >= 0);
         if (output_ready) {
-            exit_status = run_isolated_case(path, output_fd, timeout_seconds);
+            exit_status = run_isolated_case(path, output_fd, timeout_seconds, live_control);
         } else {
             perror("reset system test output");
         }
