@@ -39,7 +39,7 @@ static CLIC_TIMER_IE: AtomicBool = AtomicBool::new(true);
 /// CSRs.
 #[cfg(target_arch = "riscv32")]
 pub unsafe fn mark_clic_only() {
-    CLIC_ONLY.store(true, Ordering::Relaxed);
+    CLIC_ONLY.store(true, Ordering::Release);
 }
 
 /// Adopts the mapped CLIC S-mode window and switches `stvec` into CLIC mode.
@@ -50,8 +50,6 @@ pub unsafe fn mark_clic_only() {
 /// trap vector must be 64-byte aligned.
 #[cfg(target_arch = "riscv32")]
 pub unsafe fn init_clic(base: usize) {
-    CLIC_BASE.store(base, Ordering::Relaxed);
-    CLIC_TRAP_MODE.store(true, Ordering::Relaxed);
     let current: usize;
     unsafe { core::arch::asm!("csrr {}, stvec", out(reg) current) };
     let vector = current & !0b11;
@@ -59,20 +57,40 @@ pub unsafe fn init_clic(base: usize) {
         vector & 0x3f == 0,
         "CLIC trap vector must be 64-byte aligned"
     );
-    unsafe { core::arch::asm!("csrw stvec, {}", in(reg) vector | 0b11) };
+    CLIC_BASE.store(base, Ordering::Relaxed);
     set_clic_input_enabled(CLIC_TIMER_INPUT, CLIC_TIMER_IE.load(Ordering::Relaxed));
+    unsafe { core::arch::asm!("csrw stvec, {}", in(reg) vector | 0b11) };
+    // Publish the mapped window only after it is usable and `stvec` carries
+    // the CLIC mode selector.
+    CLIC_TRAP_MODE.store(true, Ordering::Release);
 }
 
 /// Returns whether traps take the CLIC cause encoding on this CPU.
+///
+/// This is true as soon as the hart is marked CLIC-only, before its window is
+/// mapped; use [`clic_initialized`] to test whether [`init_clic`] has adopted
+/// the window.
 pub fn clic_active() -> bool {
     #[cfg(target_arch = "riscv32")]
     {
-        CLIC_ONLY.load(Ordering::Relaxed) || CLIC_TRAP_MODE.load(Ordering::Relaxed)
+        CLIC_ONLY.load(Ordering::Acquire) || CLIC_TRAP_MODE.load(Ordering::Acquire)
     }
     #[cfg(target_arch = "riscv64")]
     {
         false
     }
+}
+
+/// Returns whether the CLIC S-mode window has been mapped and adopted.
+#[cfg(target_arch = "riscv32")]
+pub fn clic_initialized() -> bool {
+    CLIC_TRAP_MODE.load(Ordering::Acquire)
+}
+
+/// Returns whether the CLIC S-mode window has been mapped and adopted.
+#[cfg(not(target_arch = "riscv32"))]
+pub fn clic_initialized() -> bool {
+    false
 }
 
 /// Clears the pending bit of one CLIC input.
