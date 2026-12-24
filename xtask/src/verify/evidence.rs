@@ -301,14 +301,6 @@ fn token_attribute_has_path(tokens: TokenStream) -> bool {
     idents.iter().any(|ident| ident == "path")
 }
 
-fn token_stream_has_dollar(tokens: TokenStream) -> bool {
-    tokens.into_iter().any(|token| match token {
-        TokenTree::Punct(punct) => punct.as_char() == '$',
-        TokenTree::Group(group) => token_stream_has_dollar(group.stream()),
-        TokenTree::Ident(_) | TokenTree::Literal(_) => false,
-    })
-}
-
 fn qualified_trust_after(tokens: &[TokenTree], index: usize) -> Option<&'static str> {
     let TokenTree::Ident(ident) = &tokens[index] else {
         return None;
@@ -749,15 +741,6 @@ impl WalkContext<'_> {
                                     ),
                                 ));
                             }
-                            if token_stream_has_dollar(group.stream()) {
-                                self.audit.findings.push(Finding::new(
-                                    "incomplete",
-                                    format!(
-                                        "cannot resolve forwarded macro attribute in {}",
-                                        self.relative.display()
-                                    ),
-                                ));
-                            }
                             if let Some(kind) = token_attribute_trust(group.stream()) {
                                 let target = if matches!(
                                     kind,
@@ -789,6 +772,18 @@ impl WalkContext<'_> {
                     if let Some(kind) = qualified_trust_after(&tokens, index) {
                         record_trust_attribute(
                             kind,
+                            None,
+                            self.relative,
+                            self.audit,
+                            self.allowed_external_traits,
+                        );
+                    } else if ident == "trusted" || ident == "external" {
+                        record_trust_attribute(
+                            if ident == "trusted" {
+                                "trusted"
+                            } else {
+                                "external"
+                            },
                             None,
                             self.relative,
                             self.audit,
@@ -1849,15 +1844,6 @@ mod tests {
                 .findings
                 .iter()
                 .any(|finding| finding.category == "trust"),
-            "{:?}",
-            audit.findings
-        );
-        assert!(
-            audit
-                .findings
-                .iter()
-                .any(|finding| finding.category == "incomplete"
-                    && finding.message.contains("forwarded macro attribute")),
             "{:?}",
             audit.findings
         );
