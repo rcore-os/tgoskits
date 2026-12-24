@@ -186,7 +186,7 @@ test -s "$AXVISOR_GUEST_ASSETS/linux/orangepi-5-plus"
 test -s "$AXVISOR_GUEST_ASSETS/linux/initramfs.cpio"
 ```
 
-两条检查都应成功。打包时，工具会读取这两个本地文件并把它们放入宿主 initramfs 的 `/guest/builtin` 资源包；如果文件缺失，构建会报错。
+两条检查都应成功。打包时，工具会读取存在的这两个本地文件并把它们放入宿主 initramfs 的 `/guest/builtin` 资源包。对 `test uboot` 来说，如果缺失的是绝对路径，打包不会立即失败，而会把它当作外部路径保留，直到板端准备 rootfs 校验时才明确报错；因此上面两条 `test -s` 是构建机上提前确认本地资产是否齐全的步骤。
 
 #### 3.2.2 使用板端 rootfs 已预置的资产
 
@@ -203,7 +203,7 @@ test -s /guest/linux/initramfs.cpio
 export AXVISOR_GUEST_ASSETS=/guest
 ```
 
-这种情况下不要在构建机上执行 `test -s "$AXVISOR_GUEST_ASSETS/linux/..."`。`/guest` 位于板端磁盘，通常不存在于构建机；工具会保留这个绝对路径，并在板端准备 rootfs 时校验文件。文件缺失时构建流程会明确报错。
+这种情况下不要在构建机上执行 `test -s "$AXVISOR_GUEST_ASSETS/linux/..."`。`/guest` 位于板端磁盘，通常不存在于构建机；工具会保留这个绝对路径，并在板端准备 rootfs 时校验文件。文件缺失时会在该板端校验阶段明确报错。
 
 #### 3.2.3 运行测试
 
