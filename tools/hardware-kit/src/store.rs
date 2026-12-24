@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::{
     NodeCommand,
     plan::Plan,
-    workspace::{Workspace, load, now, registry},
+    workspace::{Workspace, now, registry},
 };
 
 fn event(db: &Connection, plan: &str, node: Option<&str>, kind: &str, message: &str) -> Result<()> {
@@ -169,17 +169,10 @@ pub(crate) fn change(ws: &Workspace, command: NodeCommand) -> Result<Value> {
                     }
                 } else {
                     let run = source.run.context("缺少运行 ID")?.to_string();
-                    let path = ws.runs().join(&run);
-                    let project = load(path.join("project.json"))?;
-                    ensure!(
-                        project["workspace"] == wid && project["run_id"] == run,
-                        "运行不属于当前工作区"
-                    );
-                    let receipt = load(path.join("project.launch.receipt.json"))?;
-                    let job = receipt["job_id"].as_str().context("缺少作业 ID")?;
+                    let job = crate::runs::attachment(ws, &run)?;
                     if db.execute(
                         "INSERT OR IGNORE INTO runs VALUES(?,?,?,?,?)",
-                        [&wid, pid, node, &run, job],
+                        params![wid, pid, node, run, job],
                     )? != 0
                     {
                         event(db, pid, Some(node), "attach", &run)?;

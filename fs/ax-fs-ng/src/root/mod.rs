@@ -343,6 +343,8 @@ pub fn prepare_block_root(bootargs: Option<&str>) -> axfs_ng_vfs::VfsResult<Prep
 
 /// A physical disk or partition that can be exposed by an OS device filesystem.
 pub struct BlockDeviceNode {
+    /// Registered block family name, absent for unassigned generic identities.
+    pub registration_name: Option<&'static str>,
     /// Path at which the OS should expose this device node.
     pub path: String,
     /// Virtual filesystem device identifier for the node.
@@ -353,6 +355,29 @@ pub struct BlockDeviceNode {
     pub region: BlockRegion,
     /// Validated volume descriptor for opening or mounting the region.
     pub descriptor: ax_block::VolumeDescriptor,
+    /// Partition metadata, absent for the whole disk.
+    pub partition: Option<BlockPartitionNode>,
+}
+
+/// Partition metadata from the same layout observation as its device number.
+pub struct BlockPartitionNode {
+    /// Device identifier of the containing disk.
+    pub disk: axfs_ng_vfs::DeviceId,
+    /// Partition identifier reported by the layout scan.
+    pub number: u32,
+    /// Partition label, if provided by the partition table.
+    pub name: Option<String>,
+    /// Partition UUID, independent of the filesystem UUID.
+    pub uuid: Option<String>,
+}
+
+impl BlockDeviceNode {
+    /// Reads bytes from this disk or partition using its validated layout.
+    pub fn read_at(&self, offset: u64, buffer: &mut [u8]) -> axfs_ng_vfs::VfsResult<usize> {
+        self.handle
+            .read_volume_at(&self.descriptor, offset, buffer)
+            .map_err(crate::block_error_to_vfs_error)
+    }
 }
 
 /// Describes device nodes from cached validated layout, without filesystem I/O.
@@ -375,12 +400,16 @@ pub fn block_device_nodes() -> axfs_ng_vfs::VfsResult<Vec<BlockDeviceNode>> {
                 continue;
             }
         };
+        let disk = identity.device_id(None)?;
+        let registration_name = BlockFamily::from_info(handle.device_info()).registration_name();
         nodes.push(BlockDeviceNode {
+            registration_name,
             path: default_root_source(&identity, None),
-            device: identity.device_id(None)?,
+            device: disk,
             region: layout.region(),
             descriptor: layout.clone(),
             handle: handle.clone(),
+            partition: None,
         });
         for volume in &scan.volumes {
             if volume.table_kind == VolumeTableKind::Raw {
@@ -391,11 +420,18 @@ pub fn block_device_nodes() -> axfs_ng_vfs::VfsResult<Vec<BlockDeviceNode>> {
                 .subregion(info.region)
                 .map_err(crate::block_error_to_vfs_error)?;
             nodes.push(BlockDeviceNode {
+                registration_name,
                 path: default_root_source(&identity, Some(info.index)),
                 device: identity.device_id(Some(info.index))?,
                 handle: handle.clone(),
                 region: info.region,
                 descriptor,
+                partition: Some(BlockPartitionNode {
+                    disk,
+                    number: volume.partition_id.0,
+                    name: info.name,
+                    uuid: info.part_uuid,
+                }),
             });
         }
     }
@@ -750,6 +786,16 @@ impl BlockFamily {
                 | "phytium-mci",
             ) => Self::Mmc,
             _ => Self::Generic,
+        }
+    }
+
+    fn registration_name(self) -> Option<&'static str> {
+        match self {
+            Self::Nvme => Some("blkext"),
+            Self::Ahci => Some("sd"),
+            Self::Mmc => Some("mmc"),
+            Self::Virtio => Some("virtblk"),
+            Self::Generic => None,
         }
     }
 
@@ -1429,9 +1475,8 @@ mod tests {
                 _domain: &Arc<VfsDomain>,
                 _device: Box<dyn FsBlockDevice>,
                 _region: BlockRegion,
-                _readonly: bool,
+                _access: crate::block_filesystem::BlockFilesystemAccess,
                 _cache: Arc<dyn CacheHost>,
-                _permissions: Option<ax_block::VolumePermissions>,
             ) -> VfsResult<Filesystem> {
                 Err(VfsError::OperationNotSupported)
             }

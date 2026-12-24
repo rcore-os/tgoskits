@@ -221,8 +221,7 @@ fn do_epoll_wait(
             task,
             timeout,
             poll_io(epoll.as_ref(), IoEvents::IN, false, || {
-                epoll.register_waiter_wakers()?;
-                let count = epoll.poll_events_with(maxevents, |index, event| {
+                let count = epoll.wait_events_with(maxevents, |index, event| {
                     write_epoll_event(current, events, index, &event)?;
                     Ok(())
                 })?;

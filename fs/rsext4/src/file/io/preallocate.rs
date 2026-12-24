@@ -28,6 +28,26 @@ pub fn preallocate_inode<B: BlockIo>(
     len: u64,
     options: PreallocationOptions,
 ) -> Ext4Result<()> {
+    preallocate_inode_with_policy(
+        device,
+        fs,
+        inode_num,
+        offset,
+        len,
+        options,
+        crate::file::WriteMetadataPolicy::UpdateWriteAccess,
+    )
+}
+
+pub(crate) fn preallocate_inode_with_policy<B: BlockIo>(
+    device: &mut Jbd2Dev<B>,
+    fs: &mut Ext4FileSystem,
+    inode_num: InodeNumber,
+    offset: u64,
+    len: u64,
+    options: PreallocationOptions,
+    policy: crate::file::WriteMetadataPolicy,
+) -> Ext4Result<()> {
     if len == 0 {
         return Err(Ext4Error::invalid_input().with_operation("fallocate:zero_length"));
     }
@@ -48,15 +68,37 @@ pub fn preallocate_inode<B: BlockIo>(
     if !inode.uses_extents() {
         return Err(Ext4Error::unsupported().with_operation("fallocate:legacy_indirect"));
     }
+    if device.device_is_read_only() {
+        return Err(Ext4Error::read_only().with_operation("fallocate:read_only"));
+    }
+    let transaction_credits = preallocation_transaction_credits(fs)?;
     // Allocation skips blocks that are already mapped and may grow the size
     // over them, so an unfinished shrink must unmap the blocks it left past
     // the current size first.
     finish_pending_truncate(device, fs, inode_num)?;
     let mut inode = fs.get_inode_by_num(device, inode_num)?;
+    // Aligned with Linux `ext4_fallocate` (`file_modified` before dispatch):
+    // apply logical write metadata (mtime/ctime and set-id clearing) once up
+    // front before any visible allocation, size growth, or zeroing so partial
+    // failures never leave modified data with stale privileges or timestamps,
+    // and multi-chunk allocations do not advance the clock repeatedly.
+    if policy == crate::file::WriteMetadataPolicy::UpdateWriteAccess {
+        let current_inode = inode;
+        inode = fs.with_metadata_transaction(device, 1, |fs, device| {
+            let mut updated_inode = current_inode;
+            fs.finalize_inode_update(
+                device,
+                inode_num,
+                &mut updated_inode,
+                Ext4InodeMetadataUpdate::write_access(),
+            )?;
+            fs.inodetable_cache.flush(device, inode_num)?;
+            Ok(updated_inode)
+        })?;
+    }
     let huge_file_feature = fs
         .superblock
         .has_feature_ro_compat(Ext4Superblock::EXT4_FEATURE_RO_COMPAT_HUGE_FILE);
-    let transaction_credits = preallocation_transaction_credits(fs)?;
     let old_size = inode.size();
     let mut logical = start_lbn;
     let mut allocation_error = None;
@@ -121,7 +163,7 @@ pub fn preallocate_inode<B: BlockIo>(
                     device,
                     inode_num,
                     &mut updated_inode,
-                    Ext4InodeMetadataUpdate::write_access(),
+                    Ext4InodeMetadataUpdate::preserve_write_metadata(),
                 )?;
                 fs.inodetable_cache.flush(device, inode_num)
             });
@@ -217,7 +259,7 @@ fn allocate_unwritten_extent_chunk<B: BlockIo>(
         device,
         inode_num,
         &mut inode,
-        Ext4InodeMetadataUpdate::write_access(),
+        Ext4InodeMetadataUpdate::preserve_write_metadata(),
     )?;
     fs.inodetable_cache.flush(device, inode_num)?;
     fs.flush_changed_group_metadata(device, counters_before)?;

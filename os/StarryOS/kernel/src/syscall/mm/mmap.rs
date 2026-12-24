@@ -9,12 +9,12 @@ use linux_raw_sys::general::*;
 use super::placement::find_mapping_start;
 use crate::{
     StarryError, StarryResult,
-    file::get_file_like,
+    file::{get_file_like, memfd::MemfdMappingAdmission},
     mm::{
         HugePageAdvice, MappingOperation, MappingPublication, MemlockLimit, PopulateAccess,
         SharedMemoryObject, VmaAccessPattern, VmaAdviceUpdate, VmaLockMode, VmaMremapSource,
     },
-    syscall::fs::{memfd_check_write_seal, memfd_check_write_seal_for_shared_file_backend},
+    syscall::fs::memfd_check_write_seal,
 };
 
 bitflags::bitflags! {
@@ -370,11 +370,15 @@ pub fn sys_mmap(
     let replace_existing =
         map_flags.contains(MmapFlags::FIXED) && !map_flags.contains(MmapFlags::FIXED_NOREPLACE);
     let maximum_mapping_flags = maximum_mapping_flags_for_backend(&backend, mapping_flags);
-    let permissions = crate::mm::MappingPermissions {
-        current: mapping_flags,
-        reported: reported_mapping_flags,
-        maximum: maximum_mapping_flags,
-    };
+    let admission = MemfdMappingAdmission::new(
+        &backend,
+        crate::mm::MappingPermissions {
+            current: mapping_flags,
+            reported: reported_mapping_flags,
+            maximum: maximum_mapping_flags,
+        },
+    )?;
+    let permissions = admission.permissions();
     let appended = anonymous
         && map_type == MmapFlags::PRIVATE
         && page_size == PAGE_SIZE_4K
@@ -391,6 +395,7 @@ pub fn sys_mmap(
             MappingPublication::mmap(replace_existing, lock_mode, mapping_memlock_limit),
         )?;
     }
+    drop(admission);
     drop(aspace);
 
     // perf side-band: an executable, file-backed mapping is (almost always) a
@@ -499,22 +504,14 @@ pub fn sys_mprotect(
         }
         let fragment_start = fragment.range.start;
         let fragment_size = fragment.range.size();
+        // The VMA's captured maximum rights govern this fragment, including
+        // mappings admitted before F_SEAL_FUTURE_WRITE. Later seals do not
+        // revoke that envelope or roll back an already committed prefix.
         let retained_attributes = aspace
             .find_area_snapshot(fragment_start)
             .ok_or(StarryError::BadState)?
             .flags();
         let fragment_flags = new_flags | mapping_attributes(retained_attributes);
-        if permission_flags.contains(MmapProt::WRITE) {
-            // Capability and seal checks precede this fragment's receipt, but
-            // do not roll back already committed Linux-visible prefixes.
-            for file in aspace.validate_mprotect_mapping_capabilities(
-                fragment_start,
-                fragment_size,
-                fragment_flags,
-            )? {
-                memfd_check_write_seal_for_shared_file_backend(&file)?;
-            }
-        }
         aspace.protect_with_reported_flags(
             fragment_start,
             fragment_size,
