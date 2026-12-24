@@ -5,7 +5,7 @@ use super::{
     HandoffError,
     protocol::{MAX_REGIONS, MemoryRegion, memory_kind},
 };
-use crate::boot_resources::PhysicalRange;
+use crate::boot_resources::{PAGE_SIZE, PhysicalRange};
 
 #[derive(Clone)]
 pub(crate) struct BootMap<const N: usize = MAX_REGIONS> {
@@ -26,9 +26,26 @@ impl<const N: usize> BootMap<N> {
     pub fn from_regions(regions: &[MemoryRegion]) -> Result<Self, HandoffError> {
         let mut map = Self::new();
         for region in regions {
+            if region.range.len == 0
+                || region.kind > memory_kind::RECLAIMABLE
+                || region.reserved != 0
+            {
+                return Err(HandoffError::InvalidProtocol);
+            }
             map.push(*region)?;
         }
         map.regions[..map.len].sort_unstable_by_key(|r| r.range.start);
+        // Physical zero is valid in a memory map, unlike an allocation.
+        let mut end = 0;
+        for region in &map.regions[..map.len] {
+            if region.range.start < end
+                || !region.range.start.is_multiple_of(PAGE_SIZE)
+                || !region.range.len.is_multiple_of(PAGE_SIZE)
+            {
+                return Err(HandoffError::InvalidProtocol);
+            }
+            end = region.range.end().ok_or(HandoffError::InvalidProtocol)?;
+        }
         Ok(map)
     }
     fn push(&mut self, region: MemoryRegion) -> Result<(), HandoffError> {
@@ -49,11 +66,14 @@ impl<const N: usize> BootMap<N> {
     /// adds at most two boundaries, even when it spans many existing regions.
     /// Build a candidate first: overflow or a protected overlap leaves self intact.
     pub fn assign(&mut self, range: PhysicalRange, kind: u32) -> Result<(), HandoffError> {
-        if !range.valid() || !range.start.is_multiple_of(4096) || !range.len.is_multiple_of(4096) {
+        if !range.valid()
+            || !range.start.is_multiple_of(PAGE_SIZE)
+            || !range.len.is_multiple_of(PAGE_SIZE)
+        {
             return Err(HandoffError::InvalidProtocol);
         }
         let end = range.end().ok_or(HandoffError::InvalidProtocol)?;
-        let mut covered = 0;
+        let mut cursor = range.start;
         let mut next = Self::new();
         for region in &self.regions[..self.len] {
             let a = region.range.start;
@@ -62,12 +82,17 @@ impl<const N: usize> BootMap<N> {
                 next.push(*region)?;
                 continue;
             }
-            if matches!(region.kind, RESERVED | MMIO | RAM) {
-                return Err(HandoffError::InvalidProtocol);
-            }
             let lo = a.max(range.start);
             let hi = b.min(end);
-            covered += hi - lo;
+            // Only a late BootData receipt may directly publish Free pages.
+            // Pending stage memory instead passes through complete_takeover.
+            if lo != cursor
+                || matches!(region.kind, RESERVED | MMIO | RAM)
+                || (kind == FREE && region.kind != memory_kind::BOOT_DATA)
+            {
+                return Err(HandoffError::InvalidProtocol);
+            }
+            cursor = hi;
             next.push(MemoryRegion {
                 range: PhysicalRange::new(a, lo - a),
                 ..*region
@@ -82,7 +107,7 @@ impl<const N: usize> BootMap<N> {
                 ..*region
             })?;
         }
-        if covered != range.len {
+        if cursor != end {
             return Err(HandoffError::InvalidProtocol);
         }
         next.coalesce();
@@ -157,10 +182,38 @@ mod tests {
             assert_eq!(map.regions[0].range, range);
         }
 
+        for kind in [
+            memory_kind::KIMAGE,
+            memory_kind::PER_CPU,
+            RECLAIMABLE,
+            RESERVED,
+            RAM,
+            MMIO,
+        ] {
+            let mut protected = map.clone();
+            protected.regions[0].kind = kind;
+            assert_eq!(
+                protected.reclaim_initramfs(Some(archive), archive),
+                Err(HandoffError::InvalidProtocol)
+            );
+            assert_eq!(protected.regions[0].kind, kind);
+        }
+
         let returned = PhysicalRange::new(0x4000, 0x1000);
         map.reclaim_initramfs(Some(archive), returned).unwrap();
         assert_eq!(map.regions[1].kind, FREE);
         assert_eq!(map.regions[1].range, returned);
+        // Neither an exact duplicate nor a partially overlapping receipt can
+        // free pages twice or release the still-retained prefix.
+        for duplicate in [returned, archive] {
+            assert_eq!(
+                map.reclaim_initramfs(Some(archive), duplicate),
+                Err(HandoffError::InvalidProtocol)
+            );
+            assert_eq!(map.regions[0].kind, BOOT_DATA);
+            assert_eq!(map.regions[0].range.end(), Some(returned.start));
+            assert_eq!(map.regions[1].range, returned);
+        }
     }
 
     #[test]
@@ -191,6 +244,33 @@ mod tests {
         assert_eq!(map.regions[2].kind, RECLAIMABLE);
         assert_eq!(map.regions[1].kind, BOOT_DATA);
         assert_eq!(map.regions[3].kind, RESERVED);
+        let first = MemoryRegion {
+            range: PhysicalRange::new(0, 8192),
+            kind: BOOT_DATA,
+            reserved: 0,
+        };
+        for range in [
+            PhysicalRange::new(4096, 8192),
+            PhysicalRange::new(8193, 4096),
+            PhysicalRange::new(8192, 4095),
+            PhysicalRange::new(u64::MAX - 4095, 4096),
+        ] {
+            assert!(BootMap::<4>::from_regions(&[MemoryRegion { range, ..first }, first]).is_err());
+        }
+        let mut gap = BootMap::<4>::from_regions(&[
+            MemoryRegion {
+                range: PhysicalRange::new(12288, 4096),
+                ..first
+            },
+            first,
+        ])
+        .unwrap();
+        assert_eq!(
+            gap.assign(PhysicalRange::new(4096, 12288), FREE),
+            Err(HandoffError::InvalidProtocol)
+        );
+        assert_eq!(gap.regions[0].range, first.range);
+        assert_eq!(gap.regions[0].kind, BOOT_DATA);
         // Too many splits fail without publishing a partially modified map.
         let regions: alloc::vec::Vec<_> = (0..MAX_REGIONS)
             .map(|i| MemoryRegion {

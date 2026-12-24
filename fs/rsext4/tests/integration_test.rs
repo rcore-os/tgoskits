@@ -6,8 +6,8 @@
 use std::{
     cell::Cell,
     sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -805,6 +805,534 @@ fn owned_read_only_read_does_not_update_atime() {
     assert_eq!(&output, b"payload");
     let after = filesystem.inode(file.number).expect("inspect after read");
     assert_eq!(after.atime, before.atime);
+}
+
+#[test]
+fn owned_metadata_update_ctime_contract() {
+    let mut filesystem = owned_test_filesystem();
+    let context = MutationContext::new(1000, 1001, 0, 0o022);
+    let file = filesystem
+        .create_regular_file(
+            context,
+            filesystem.root_inode(),
+            FileName::new(b"ctime-contract").expect("valid name"),
+            FilePermissions::new(0o644).expect("valid permissions"),
+        )
+        .expect("create file");
+
+    let explicit_ctime = Ext4Timestamp::new(1_444_000_000, 321);
+    let explicit_mtime = Ext4Timestamp::new(1_222_000_000, 654);
+    let after_set = filesystem
+        .update_inode_metadata(
+            file.number,
+            InodeMetadataUpdate {
+                mtime: Some(explicit_mtime),
+                ctime: Some(Ext4TimeSpec::Set(explicit_ctime)),
+                ..Default::default()
+            },
+        )
+        .expect("set explicit ctime");
+    assert_eq!(after_set.mtime, explicit_mtime);
+    assert_eq!(after_set.ctime, explicit_ctime);
+
+    // Explicit `Omit` preserves `ctime` even when other metadata fields change.
+    let after_omit = filesystem
+        .update_inode_metadata(
+            file.number,
+            InodeMetadataUpdate {
+                permissions: Some(FilePermissions::new(0o600).expect("valid permissions")),
+                ctime: Some(Ext4TimeSpec::Omit),
+                ..Default::default()
+            },
+        )
+        .expect("update mode while omitting ctime");
+    assert_eq!(after_omit.mode & 0o7777, 0o600);
+    assert_eq!(after_omit.ctime, explicit_ctime);
+
+    // `ctime: None` retains backward-compatible default advancement on standalone calls.
+    let after_default = filesystem
+        .update_inode_metadata(
+            file.number,
+            InodeMetadataUpdate {
+                permissions: Some(FilePermissions::new(0o640).expect("valid permissions")),
+                ..Default::default()
+            },
+        )
+        .expect("update mode with default ctime");
+    assert_eq!(after_default.mode & 0o7777, 0o640);
+    assert_ne!(after_default.ctime, explicit_ctime);
+
+    // `ctime: Some(Now)` advances `ctime` even when all other fields are `None`.
+    let before_ctime_now = filesystem.inode(file.number).expect("inspect before now");
+    let after_ctime_now = filesystem
+        .update_inode_metadata(
+            file.number,
+            InodeMetadataUpdate {
+                ctime: Some(Ext4TimeSpec::Now),
+                ..Default::default()
+            },
+        )
+        .expect("advance ctime explicitly with Now");
+    assert_ne!(after_ctime_now.ctime, before_ctime_now.ctime);
+    assert_eq!(after_ctime_now.mtime, before_ctime_now.mtime);
+
+    // A pure `ctime: Some(Omit)` update is a no-op even on a read-only mount.
+    let read_only = MountOptions {
+        readonly: true,
+        ..filesystem.options()
+    };
+    filesystem.remount(read_only).expect("remount read-only");
+    let after_noop = filesystem
+        .update_inode_metadata(
+            file.number,
+            InodeMetadataUpdate {
+                ctime: Some(Ext4TimeSpec::Omit),
+                ..Default::default()
+            },
+        )
+        .expect("omit-only metadata update must be a no-op");
+    assert_eq!(after_noop.ctime, after_ctime_now.ctime);
+}
+
+struct CountingClock(Arc<AtomicI64>);
+
+impl Clock for CountingClock {
+    fn now(&self) -> Ext4Result<Ext4Timestamp> {
+        let seconds = self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(Ext4Timestamp::new(seconds, 0))
+    }
+}
+
+#[derive(Clone)]
+struct SharedFaultDevice {
+    data: Arc<Mutex<Vec<u8>>>,
+    block_size: u32,
+    fail_read_sector: Arc<AtomicU64>,
+}
+
+impl SharedFaultDevice {
+    fn new(size: usize) -> Self {
+        Self {
+            data: Arc::new(Mutex::new(vec![0; size])),
+            block_size: rsext4::BLOCK_SIZE as u32,
+            fail_read_sector: Arc::new(AtomicU64::new(u64::MAX)),
+        }
+    }
+}
+
+impl BlockIo for SharedFaultDevice {
+    fn read(&mut self, buffer: &mut [u8], sector: SectorId, _count: u32) -> Ext4Result<()> {
+        let start_sector = sector.raw();
+        let blocks = (buffer.len() as u64).div_ceil(u64::from(self.block_size));
+        let target = self.fail_read_sector.load(Ordering::SeqCst);
+        if target != u64::MAX && (start_sector..start_sector + blocks).contains(&target) {
+            return Err(Ext4Error::io().with_operation("test:injected_read_failure"));
+        }
+        let start = sector.as_usize()? * self.block_size as usize;
+        let end = start
+            .checked_add(buffer.len())
+            .ok_or_else(Ext4Error::overflow)?;
+        let data = self.data.lock().unwrap();
+        let source = data.get(start..end).ok_or_else(|| {
+            Ext4Error::block_out_of_range(
+                sector.to_u32().unwrap_or(u32::MAX),
+                (data.len() / self.block_size as usize) as u64,
+            )
+        })?;
+        buffer.copy_from_slice(source);
+        Ok(())
+    }
+
+    fn write(&mut self, buffer: &[u8], sector: SectorId, _count: u32) -> Ext4Result<()> {
+        let start = sector.as_usize()? * self.block_size as usize;
+        let end = start
+            .checked_add(buffer.len())
+            .ok_or_else(Ext4Error::overflow)?;
+        let mut data = self.data.lock().unwrap();
+        let block_count = (data.len() / self.block_size as usize) as u64;
+        let destination = data.get_mut(start..end).ok_or_else(|| {
+            Ext4Error::block_out_of_range(sector.to_u32().unwrap_or(u32::MAX), block_count)
+        })?;
+        destination.copy_from_slice(buffer);
+        Ok(())
+    }
+
+    fn geometry(&self) -> DeviceGeometry {
+        let len = self.data.lock().unwrap().len();
+        DeviceGeometry::new(self.block_size, (len / self.block_size as usize) as u64)
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        DeviceCapabilities {
+            flush: true,
+            ..DeviceCapabilities::default()
+        }
+    }
+
+    fn flush(&mut self) -> Ext4Result<()> {
+        Ok(())
+    }
+}
+
+fn owned_counting_clock_filesystem() -> (TestOwnedFilesystem, Arc<AtomicI64>) {
+    let ticks = Arc::new(AtomicI64::new(1_800_000_000));
+    let device = IoOnlyDevice::from(TestBlockDevice::new(100 * 1024 * 1024));
+    let device = format(
+        device,
+        SeparateClock(Cell::new(1_700_000_000)),
+        MkfsOptions::default(),
+    )
+    .expect("mkfs failed");
+    let services = MountServices::new(
+        CountingClock(ticks.clone()),
+        UnavailableCapabilities,
+        RecordingObserver::default(),
+    );
+    let filesystem =
+        Ext4::mount(device, services, MountOptions::read_write()).expect("owned mount failed");
+    (filesystem, ticks)
+}
+
+#[test]
+fn owned_preallocate_and_zero_range_advance_clock_once_and_clear_setid() {
+    let (mut filesystem, ticks) = owned_counting_clock_filesystem();
+    let context = MutationContext::new(1000, 1001, 0, 0);
+    let fixed_mtime = Ext4Timestamp::new(1_200_000_000, 10);
+    let fixed_ctime = Ext4Timestamp::new(1_200_000_000, 20);
+    let seed = |fs: &mut TestOwnedFilesystem, inode_num| {
+        fs.update_inode_metadata(
+            inode_num,
+            InodeMetadataUpdate {
+                permissions: Some(FilePermissions::new(0o6755).expect("valid permissions")),
+                mtime: Some(fixed_mtime),
+                ctime: Some(Ext4TimeSpec::Set(fixed_ctime)),
+                ..Default::default()
+            },
+        )
+        .expect("seed setid and timestamps");
+    };
+
+    // 1. Preallocating an already-allocated range advances the clock exactly once
+    //    and clears set-id bits.
+    let allocated_file = filesystem
+        .create_regular_file(
+            context,
+            filesystem.root_inode(),
+            FileName::new(b"alloc-zero-ts").expect("valid name"),
+            FilePermissions::new(0o6755).expect("valid permissions"),
+        )
+        .expect("create file");
+    filesystem
+        .write_inode(allocated_file.number, 0, &vec![0x33u8; 8192])
+        .expect("allocate 2 blocks");
+    seed(&mut filesystem, allocated_file.number);
+
+    let expected_tick = ticks.load(Ordering::SeqCst);
+    filesystem
+        .operate_inode_range(
+            allocated_file.number,
+            0,
+            4096,
+            RangeOperation::Allocate(PreallocationOptions::KEEP_SIZE),
+        )
+        .expect("preallocate already-allocated block");
+    assert_eq!(ticks.load(Ordering::SeqCst), expected_tick + 1);
+    let after_alloc = filesystem
+        .inode(allocated_file.number)
+        .expect("inspect after alloc");
+    assert_eq!(after_alloc.mode & 0o7777, 0o0755);
+    assert_eq!(after_alloc.mtime, Ext4Timestamp::new(expected_tick, 0));
+    assert_eq!(after_alloc.ctime, Ext4Timestamp::new(expected_tick, 0));
+
+    // 2. Multi-chunk preallocation with size extension spans multiple hole
+    //    allocations plus EOF growth yet advances the clock only once.
+    let sparse_file = filesystem
+        .create_regular_file(
+            context,
+            filesystem.root_inode(),
+            FileName::new(b"multi-chunk-alloc").expect("valid name"),
+            FilePermissions::new(0o6755).expect("valid permissions"),
+        )
+        .expect("create sparse file");
+    for block in [0u64, 2, 4] {
+        filesystem
+            .write_inode(sparse_file.number, block * 4096, &vec![0x44u8; 4096])
+            .expect("write interleaved allocated block");
+    }
+    seed(&mut filesystem, sparse_file.number);
+
+    let expected_tick = ticks.load(Ordering::SeqCst);
+    filesystem
+        .operate_inode_range(
+            sparse_file.number,
+            0,
+            7 * 4096,
+            RangeOperation::Allocate(PreallocationOptions::EXTEND_SIZE),
+        )
+        .expect("preallocate across 3 hole chunks and extend size");
+    assert_eq!(ticks.load(Ordering::SeqCst), expected_tick + 1);
+    let after_multi = filesystem
+        .inode(sparse_file.number)
+        .expect("inspect after multi-chunk alloc");
+    assert_eq!(after_multi.size, 7 * 4096);
+    assert_eq!(after_multi.mode & 0o7777, 0o0755);
+    assert_eq!(after_multi.mtime, Ext4Timestamp::new(expected_tick, 0));
+    assert_eq!(after_multi.ctime, Ext4Timestamp::new(expected_tick, 0));
+
+    // 3. Zeroing an already-allocated range advances the clock once and clears set-id.
+    seed(&mut filesystem, allocated_file.number);
+    let expected_tick = ticks.load(Ordering::SeqCst);
+    filesystem
+        .operate_inode_range(
+            allocated_file.number,
+            0,
+            4096,
+            RangeOperation::Zero(ZeroRangeOptions::KEEP_SIZE),
+        )
+        .expect("zero already-allocated block");
+    assert_eq!(ticks.load(Ordering::SeqCst), expected_tick + 1);
+    let after_zero = filesystem
+        .inode(allocated_file.number)
+        .expect("inspect after zero");
+    assert_eq!(after_zero.mode & 0o7777, 0o0755);
+    assert_eq!(after_zero.mtime, Ext4Timestamp::new(expected_tick, 0));
+    assert_eq!(after_zero.ctime, Ext4Timestamp::new(expected_tick, 0));
+    let mut zeroed = vec![0xffu8; 4096];
+    assert_eq!(
+        filesystem
+            .read_inode(allocated_file.number, 0, &mut zeroed)
+            .expect("read zeroed block"),
+        4096
+    );
+    assert!(zeroed.iter().all(|&b| b == 0));
+
+    // 4. Zeroing a mixed range (partial initialized head + hole + full initialized
+    //    block + EOF extension) advances the clock exactly once.
+    let mixed_file = filesystem
+        .create_regular_file(
+            context,
+            filesystem.root_inode(),
+            FileName::new(b"mixed-zero").expect("valid name"),
+            FilePermissions::new(0o6755).expect("valid permissions"),
+        )
+        .expect("create mixed file");
+    filesystem
+        .write_inode(mixed_file.number, 0, &vec![0x55u8; 4096])
+        .expect("write head block");
+    filesystem
+        .write_inode(mixed_file.number, 2 * 4096, &vec![0x66u8; 4096])
+        .expect("write third block");
+    seed(&mut filesystem, mixed_file.number);
+
+    let expected_tick = ticks.load(Ordering::SeqCst);
+    filesystem
+        .operate_inode_range(
+            mixed_file.number,
+            512,
+            3 * 4096,
+            RangeOperation::Zero(ZeroRangeOptions::EXTEND_SIZE),
+        )
+        .expect("zero mixed range");
+    assert_eq!(ticks.load(Ordering::SeqCst), expected_tick + 1);
+    let after_mixed = filesystem
+        .inode(mixed_file.number)
+        .expect("inspect mixed file");
+    assert_eq!(after_mixed.size, 3 * 4096 + 512);
+    assert_eq!(after_mixed.mode & 0o7777, 0o0755);
+    assert_eq!(after_mixed.mtime, Ext4Timestamp::new(expected_tick, 0));
+    assert_eq!(after_mixed.ctime, Ext4Timestamp::new(expected_tick, 0));
+    let mut mixed_buf = vec![0xffu8; 3 * 4096 + 512];
+    assert_eq!(
+        filesystem
+            .read_inode(mixed_file.number, 0, &mut mixed_buf)
+            .expect("read mixed file"),
+        mixed_buf.len()
+    );
+    assert!(mixed_buf[..512].iter().all(|&b| b == 0x55));
+    assert!(mixed_buf[512..].iter().all(|&b| b == 0));
+}
+
+#[test]
+fn owned_zero_range_mid_operation_failure_persists_cleared_setid_and_timestamps() {
+    let device = SharedFaultDevice::new(100 * 1024 * 1024);
+    let formatted = format(
+        device.clone(),
+        SeparateClock(Cell::new(1_700_000_000)),
+        MkfsOptions::default(),
+    )
+    .expect("mkfs failed");
+
+    let fixed_mtime = Ext4Timestamp::new(1_200_000_000, 10);
+    let fixed_ctime = Ext4Timestamp::new(1_200_000_000, 20);
+    let mut block1 = vec![0xbbu8; 4096];
+    let marker = b"ZERO_RANGE_PARTIAL_FAULT_BLOCK_1";
+    block1[..marker.len()].copy_from_slice(marker);
+
+    let inode_num = {
+        let services = MountServices::new(
+            SeparateClock(Cell::new(1_800_000_000)),
+            UnavailableCapabilities,
+            RecordingObserver::default(),
+        );
+        let mut fs = Ext4::mount(formatted, services, MountOptions::read_write())
+            .expect("initial mount failed");
+        let file = fs
+            .create_regular_file(
+                MutationContext::new(1000, 1001, 0, 0),
+                fs.root_inode(),
+                FileName::new(b"zero-fault").expect("valid name"),
+                FilePermissions::new(0o6755).expect("valid permissions"),
+            )
+            .expect("create file");
+        fs.write_inode(file.number, 0, &vec![0xaau8; 4096])
+            .expect("write block 0");
+        fs.write_inode(file.number, 4096, &block1)
+            .expect("write block 1");
+        fs.update_inode_metadata(
+            file.number,
+            InodeMetadataUpdate {
+                permissions: Some(FilePermissions::new(0o6755).expect("valid permissions")),
+                mtime: Some(fixed_mtime),
+                ctime: Some(Ext4TimeSpec::Set(fixed_ctime)),
+                ..Default::default()
+            },
+        )
+        .expect("seed setid and timestamps");
+        fs.unmount().expect("clean unmount");
+        file.number
+    };
+
+    let block1_sectors: Vec<u64> = {
+        let data = device.data.lock().unwrap();
+        data.as_chunks::<4096>()
+            .0
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, chunk)| {
+                (chunk.as_slice() == block1.as_slice()).then_some(idx as u64)
+            })
+            .collect()
+    };
+    assert_eq!(
+        block1_sectors.len(),
+        1,
+        "expected unique physical block for logical block 1"
+    );
+    let block1_sector = block1_sectors[0];
+
+    let ticks = Arc::new(AtomicI64::new(1_850_000_000));
+    let expected_tick = {
+        let services = MountServices::new(
+            CountingClock(ticks.clone()),
+            UnavailableCapabilities,
+            RecordingObserver::default(),
+        );
+        let mut fs = Ext4::mount(device.clone(), services, MountOptions::read_write())
+            .expect("remount with cold data cache");
+        let expected_tick = ticks.load(Ordering::SeqCst);
+
+        // Block 0 converts to unwritten first; then partial zeroing of block 1
+        // fails while loading block 1 from the device.
+        device
+            .fail_read_sector
+            .store(block1_sector, Ordering::SeqCst);
+        let err = fs
+            .operate_inode_range(
+                inode_num,
+                0,
+                4096 + 512,
+                RangeOperation::Zero(ZeroRangeOptions::KEEP_SIZE),
+            )
+            .expect_err("injected read failure on partial tail must fail zero_range");
+        assert_eq!(err.kind(), Ext4ErrorKind::Io);
+        device.fail_read_sector.store(u64::MAX, Ordering::SeqCst);
+        assert_eq!(ticks.load(Ordering::SeqCst), expected_tick + 1);
+
+        // Block 0 is already visibly zeroed, and the upfront metadata update
+        // must already have cleared set-id and advanced mtime/ctime once.
+        let mut buf = vec![0xffu8; 8192];
+        assert_eq!(
+            fs.read_inode(inode_num, 0, &mut buf).expect("read file"),
+            8192
+        );
+        assert!(buf[..4096].iter().all(|&b| b == 0));
+        assert_eq!(&buf[4096..], block1.as_slice());
+
+        let live = fs.inode(inode_num).expect("inspect live inode");
+        assert_eq!(live.mode & 0o7777, 0o0755);
+        assert_eq!(live.mtime, Ext4Timestamp::new(expected_tick, 0));
+        assert_eq!(live.ctime, Ext4Timestamp::new(expected_tick, 0));
+
+        // Commit the transaction and drop without unmounting to verify the
+        // cleared privileges and updated timestamps survive reopen/replay.
+        fs.sync().expect("sync committed state");
+        expected_tick
+    };
+
+    let services = MountServices::new(
+        SeparateClock(Cell::new(1_900_000_000)),
+        UnavailableCapabilities,
+        RecordingObserver::default(),
+    );
+    let mut reopened =
+        Ext4::mount(device, services, MountOptions::read_write()).expect("reopen after dirty drop");
+    let mut replayed_buf = vec![0xffu8; 8192];
+    assert_eq!(
+        reopened
+            .read_inode(inode_num, 0, &mut replayed_buf)
+            .expect("read after reopen"),
+        8192
+    );
+    assert!(replayed_buf[..4096].iter().all(|&b| b == 0));
+    assert_eq!(&replayed_buf[4096..], block1.as_slice());
+
+    let replayed = reopened.inode(inode_num).expect("inspect replayed inode");
+    assert_eq!(replayed.mode & 0o7777, 0o0755);
+    assert_eq!(replayed.mtime, Ext4Timestamp::new(expected_tick, 0));
+    assert_eq!(replayed.ctime, Ext4Timestamp::new(expected_tick, 0));
+}
+
+#[test]
+fn owned_content_write_conservatively_clears_regular_setid_bits() {
+    let mut filesystem = owned_test_filesystem();
+    let context = MutationContext::new(1000, 1001, 0, 0);
+
+    // Without caller credentials, regular-file writes conservatively clear both
+    // S_ISUID and S_ISGID regardless of whether S_IXGRP or any exec bit is set.
+    for (name, initial_mode, expected_mode) in [
+        (b"setid-no-gexec".as_slice(), 0o6744u16, 0o0744u16),
+        (b"setid-with-gexec".as_slice(), 0o6755u16, 0o0755u16),
+        (b"sgid-no-exec".as_slice(), 0o2644u16, 0o0644u16),
+    ] {
+        let file = filesystem
+            .create_regular_file(
+                context,
+                filesystem.root_inode(),
+                FileName::new(name).expect("valid name"),
+                FilePermissions::new(initial_mode).expect("valid permissions"),
+            )
+            .expect("create file");
+        filesystem
+            .write_inode(file.number, 0, b"x")
+            .expect("write clears set-id conservatively on regular file");
+        let info = filesystem.inode(file.number).expect("inspect file");
+        assert_eq!(
+            info.mode & 0o7777,
+            expected_mode,
+            "unexpected mode for {name:?}"
+        );
+    }
+
+    // Non-regular inodes (such as setgid directories) must retain S_ISGID.
+    let mut dir_inode = rsext4::disknode::Ext4Inode {
+        i_mode: rsext4::disknode::Ext4Inode::S_IFDIR | 0o2755,
+        ..rsext4::disknode::Ext4Inode::default()
+    };
+    dir_inode.clear_setid_bits_for_content_change();
+    assert_eq!(
+        dir_inode.i_mode,
+        rsext4::disknode::Ext4Inode::S_IFDIR | 0o2755
+    );
 }
 
 #[test]

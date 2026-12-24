@@ -19,6 +19,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#ifndef SYS_fchmodat2
+#define SYS_fchmodat2 452
+#endif
+
 #ifndef SYS_openat2
 #define SYS_openat2 437
 #endif
@@ -318,7 +322,7 @@ enum {
 static void *check_thread_proc(void *opaque)
 {
     int *ok = opaque;
-    char thread[128], path[128], wanted[128];
+    char thread[128], path[128], wanted[64];
     long tid = syscall(SYS_gettid);
     snprintf(wanted, sizeof(wanted), "%d/task/%ld", getpid(), tid);
     snprintf(path, sizeof(path), "/proc/%ld/status", tid);
@@ -500,6 +504,14 @@ static int check_magic_target_identity(void)
         snprintf(nested, sizeof(nested), "%d", mode_fd);
         FIXTURE_CHECK(fstatat(procfd, nested, &st, AT_SYMLINK_NOFOLLOW) == 0);
         FIXTURE_CHECK(S_ISLNK(st.st_mode) && (st.st_mode & 0777) == permissions[i] && st.st_size == 64);
+        if (access[i] == O_PATH) {
+            FIXTURE_CHECK(syscall(SYS_fchmod, mode_fd, 0600) == -1 && errno == EBADF);
+            FIXTURE_CHECK(syscall(SYS_fchmodat2, mode_fd, "", 0600, AT_EMPTY_PATH) == 0);
+            FIXTURE_CHECK(fstat(mode_fd, &st) == 0 && (st.st_mode & 0777) == 0600);
+            FIXTURE_CHECK(syscall(SYS_fchmodat2, procfd, nested, 0640, 0) == 0);
+            FIXTURE_CHECK(syscall(SYS_fchmodat2, mode_fd, NULL, 0660, AT_EMPTY_PATH) == -1 && errno == EFAULT);
+            FIXTURE_CHECK(fstat(mode_fd, &st) == 0 && (st.st_mode & 0777) == 0640);
+        }
         FIXTURE_CHECK(close_owned(&mode_fd) == 0);
     }
 
@@ -526,8 +538,26 @@ static int check_magic_target_identity(void)
     FIXTURE_CHECK(close_owned(&restricted_link) == 0);
     /* musl substitutes a one-byte buffer for zero-length readlinkat. */
     FIXTURE_CHECK(syscall(SYS_readlinkat, linkfd, "", text, 0) == -1 && errno == EINVAL);
+    FIXTURE_CHECK(syscall(SYS_readlinkat, -1, NULL, NULL, 0) == -1 && errno == EINVAL);
+    FIXTURE_CHECK(syscall(SYS_readlinkat, -1, NULL, text, sizeof(text)) == -1 && errno == EFAULT);
+    FIXTURE_CHECK(syscall(SYS_readlinkat, -1, "", text, sizeof(text)) == -1 && errno == EBADF);
+    FIXTURE_CHECK(syscall(SYS_readlinkat, linkfd, "child", text, sizeof(text)) == -1 && errno == ENOTDIR);
+    FIXTURE_CHECK(syscall(SYS_readlinkat, held, "", text, sizeof(text)) == -1 && errno == ENOENT);
+    FIXTURE_CHECK(syscall(SYS_readlinkat, AT_FDCWD, "", text, sizeof(text)) == -1 && errno == ENOENT);
+    FIXTURE_CHECK(syscall(SYS_readlinkat, -1, "relative", NULL, sizeof(text)) == -1 && errno == EBADF);
+    FIXTURE_CHECK(syscall(SYS_readlinkat, -1, fdlink, NULL, sizeof(text)) == -1 && errno == EFAULT);
+    FIXTURE_CHECK(syscall(SYS_readlinkat, linkfd, "", NULL, sizeof(text)) == -1 && errno == EFAULT);
+    FIXTURE_CHECK(syscall(SYS_readlinkat, deleted, "", NULL, sizeof(text)) == -1 && errno == ENOENT);
+    FIXTURE_CHECK(syscall(SYS_readlinkat, held, "removed", NULL, sizeof(text)) == -1 && errno == ENOENT);
+    char prefix[5] = {0, 0, 0, 0, 1};
+    FIXTURE_CHECK(syscall(SYS_readlinkat, linkfd, "", prefix, 4) == 4 && prefix[4] == 1);
     ssize_t linklen = syscall(SYS_readlinkat, linkfd, "", text, sizeof(text) - 1);
-    FIXTURE_CHECK(linklen > 0);
+    FIXTURE_CHECK(linklen > 4 && !memcmp(prefix, text, 4));
+#ifdef SYS_readlink
+    FIXTURE_CHECK(syscall(SYS_readlink, "", text, sizeof(text)) == -1 && errno == ENOENT);
+    FIXTURE_CHECK(syscall(SYS_readlink, NULL, NULL, 0) == -1 && errno == EINVAL);
+    FIXTURE_CHECK(syscall(SYS_readlink, fdlink, NULL, sizeof(text)) == -1 && errno == EFAULT);
+#endif
     text[linklen] = '\0';
     if (!strstr(text, "/new/removed (deleted)")) {
         fprintf(stderr, "FAIL: readlinkat after rename and unlink: %s\n", text);

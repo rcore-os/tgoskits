@@ -14,10 +14,13 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
+#include <signal.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -406,6 +409,29 @@ cleanup:
     close_test_fd(tap);
 }
 
+static void check_sysfs_removed(const char *name) {
+    char path[96];
+    struct stat st;
+    snprintf(path, sizeof(path), "/sys/class/net/%s", name);
+    CHECK_ERR(lstat(path, &st), ENOENT, "old sysfs class link is gone");
+    snprintf(path, sizeof(path), "/sys/devices/virtual/net/%s", name);
+    CHECK_ERR(lstat(path, &st), ENOENT, "old sysfs device directory is gone");
+}
+
+static int sysfs_value(const char *name, const char *attribute) {
+    char path[96], value[32];
+    snprintf(path, sizeof(path), "/sys/class/net/%s/%s", name, attribute);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return -1;
+    ssize_t count = read(fd, value, sizeof(value) - 1);
+    close_test_fd(fd);
+    if (count <= 0)
+        return -1;
+    value[count] = 0;
+    return atoi(value);
+}
+
 static void test_persist(void) {
     int fd = open_tun();
     if (fd < 0)
@@ -420,6 +446,9 @@ static void test_persist(void) {
     CHECK(ret == 0, "mark this tstper0 with MTU 1400");
     if (ret != 0)
         goto release_first;
+    int first_index = sysfs_value("tstper0", "ifindex");
+    CHECK(first_index > 0, "created TUN appears in sysfs");
+    CHECK_RET(sysfs_value("tstper0", "mtu"), 1400, "sysfs exposes the configured MTU");
     persistent = ioctl(fd, TUNSETPERSIST, 1L) == 0;
     CHECK(persistent, "TUNSETPERSIST 1");
     if (!persistent)
@@ -446,6 +475,7 @@ static void test_persist(void) {
 
 release_first:
     release_persistent_fixture(fd, attached, "tstper0", persistent);
+    check_sysfs_removed("tstper0");
     if (__fail != failed_before)
         return;
 
@@ -457,8 +487,22 @@ release_first:
         return;
     }
     CHECK_RET(get_mtu("tstper0"), 1500, "the new device starts at MTU 1500");
+    int index = sysfs_value("tstper0", "ifindex");
+    CHECK(index > 0 && index != first_index, "recreated TUN has a fresh sysfs identity");
+    CHECK_RET(sysfs_value("tstper0", "mtu"), 1500, "recreated TUN has fresh attributes");
+    struct ifreq rename_req = ifreq_for("tstper0");
+    set_ifname(rename_req.ifr_newname, "tstren0");
+    int renamed = ioctl(ctl, SIOCSIFNAME, &rename_req) == 0;
+    CHECK(renamed, "rename the new TUN");
+    if (renamed) {
+        check_sysfs_removed("tstper0");
+        CHECK_RET(sysfs_value("tstren0", "ifindex"), index, "rename preserves interface identity");
+        CHECK_RET(ioctl(fd, TUNGETIFF, &ifr), 0, "read the renamed device");
+        CHECK(strcmp(ifr.ifr_name, "tstren0") == 0, "open file follows the renamed TUN");
+    }
     close_test_fd(fd);
-    check_device_released("tstper0");
+    check_device_released(renamed ? "tstren0" : "tstper0");
+    check_sysfs_removed("tstren0");
 
     fd = open_tun();
     if (fd < 0)
@@ -467,14 +511,21 @@ release_first:
         close_test_fd(fd);
         return;
     }
+    int tap_index = sysfs_value("tstper1", "ifindex");
+    CHECK(tap_index > 0, "created TAP appears in sysfs");
     close_test_fd(fd);
     check_device_released("tstper1");
+    check_sysfs_removed("tstper1");
     if (__cleanup_failure)
         return;
     fd = open_tun();
     if (fd < 0)
         return;
     int created = create_device(fd, "tstper1", IFF_TAP | IFF_NO_PI, NULL, "the name of a removed TAP is free") == 0;
+    if (created) {
+        int new_index = sysfs_value("tstper1", "ifindex");
+        CHECK(new_index > 0 && new_index != tap_index, "recreated TAP has a fresh sysfs identity");
+    }
     close_test_fd(fd);
     if (created)
         check_device_released("tstper1");
@@ -631,18 +682,57 @@ cleanup:
     close_test_fd(fd);
 }
 
-struct up_arg {
-    const char *name;
-    int ret;
-    struct timespec at;
-};
+static long long monotonic_millis(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) < 0)
+        return -1;
+    return (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
 
-static void *bring_up(void *p) {
-    struct up_arg *arg = p;
-    usleep(200 * 1000);
-    arg->ret = set_up(arg->name);
-    clock_gettime(CLOCK_MONOTONIC, &arg->at);
-    return NULL;
+static int poller_is_sleeping(pid_t child) {
+    char path[80], content[512];
+    snprintf(path, sizeof(path), "/proc/%ld/stat", (long)child);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return 0;
+    ssize_t length = read(fd, content, sizeof(content) - 1);
+    close(fd);
+    if (length <= 0)
+        return 0;
+    content[length] = 0;
+    char *end = strrchr(content, ')');
+    return end && end[1] == ' ' && end[2] == 'S';
+}
+
+static int read_poller_marker(int fd, char expected) {
+    struct pollfd event = {.fd = fd, .events = POLLIN};
+    char marker;
+    return poll(&event, 1, 3000) == 1 && (event.revents & POLLIN) &&
+           read(fd, &marker, 1) == 1 && marker == expected;
+}
+
+static int poller_is_parked(pid_t child, int completed) {
+    struct pollfd event = {.fd = completed, .events = POLLIN};
+    long long start = monotonic_millis();
+    if (start < 0)
+        return 0;
+    for (;;) {
+        /* Exclude early completion on both sides of the state read. After its
+         * entry marker, the child only calls the blocking device poll. */
+        event.revents = 0;
+        if (poll(&event, 1, 0) != 0)
+            return 0;
+        int sleeping = poller_is_sleeping(child);
+        event.revents = 0;
+        if (poll(&event, 1, 0) != 0)
+            return 0;
+        if (sleeping)
+            return 1;
+        long long now = monotonic_millis();
+        if (now < 0 || now - start >= 3000)
+            return 0;
+        sched_yield();
+    }
 }
 
 /* Linux parks every poller on the socket's wait queue whatever it asked for,
@@ -657,27 +747,47 @@ static void test_writer_wakes_on_up(void) {
         close_test_fd(fd);
         return;
     }
-    static struct up_arg arg = {.name = "tstwup0", .ret = -1};
-    pthread_t thread;
-    int started = pthread_create(&thread, NULL, bring_up, &arg) == 0;
-    CHECK(started, "start the thread that brings tstwup0 up");
-    if (!started)
-        goto release_device;
-    struct pollfd pfd = {.fd = fd, .events = POLLOUT};
-    int ret = poll(&pfd, 1, 3000);
-    struct timespec woke;
-    clock_gettime(CLOCK_MONOTONIC, &woke);
-    int joined = pthread_join(thread, NULL);
-    check_thread_cleanup(joined, "join the TUN writer-wakeup worker");
-    if (joined != 0) {
-        writer_may_use_ctl = 1;
-        goto release_device;
+    int events[2];
+    int pipe_result = pipe(events);
+    CHECK_RET(pipe_result, 0, "create the device-poll entry and completion pipe");
+    if (pipe_result < 0) {
+        close(fd);
+        return;
     }
-    CHECK_RET(arg.ret, 0, "bring tstwup0 up");
-    CHECK(ret == 1 && (pfd.revents & POLLOUT), "a writer waiting on a down device wakes once it is up");
-    long late_ms = (woke.tv_sec - arg.at.tv_sec) * 1000 + (woke.tv_nsec - arg.at.tv_nsec) / 1000000;
-    CHECK(late_ms < 1000, "the wakeup comes from bringing the device up, not from later traffic");
-release_device:
+    pid_t child = fork();
+    if (child == 0) {
+        close(events[0]);
+        struct pollfd pfd = {.fd = fd, .events = POLLOUT};
+        /* Keep the writer open until exit and perform no other blocking call
+         * between the marker and poll, so state S means device contention. */
+        int ok = write(events[1], "r", 1) == 1 && poll(&pfd, 1, -1) == 1 &&
+                 (pfd.revents & POLLOUT) && write(events[1], "a", 1) == 1;
+        _exit(ok ? 0 : 1);
+    }
+    CHECK(child > 0, "fork the device writer poller");
+    if (child < 0) {
+        close(events[0]);
+        close(events[1]);
+        close(fd);
+        return;
+    }
+    close(events[1]);
+    int entered = read_poller_marker(events[0], 'r');
+    CHECK(entered, "device writer announces its blocking poll");
+    int blocked = entered && poller_is_parked(child, events[0]);
+    CHECK(blocked, "the device writer actually parks before the interface is brought up");
+    int up = blocked ? set_up("tstwup0") : -1;
+    CHECK_RET(up, 0, "bring tstwup0 up after its writer is waiting");
+    /* Only an actual completion is success. The finite parent-side poll is a
+     * failure guard; the device poll has no timer that could mask a lost wake. */
+    int completed = blocked && up == 0 && read_poller_marker(events[0], 'a');
+    CHECK(completed, "a writer waiting on a down device wakes once it is up");
+    if (!completed)
+        kill(child, SIGKILL);
+    int status = 0;
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "the device writer acknowledges POLLOUT and exits successfully");
+    close(events[0]);
     close_test_fd(fd);
     check_device_released("tstwup0");
 }
@@ -1202,6 +1312,49 @@ cleanup:
         check_device_released("tstmtu1");
 }
 
+
+static void test_open_description_lifetime(void) {
+    int fd = open_tun();
+    if (fd < 0)
+        return;
+    CHECK_RET(tun_setiff(fd, "tstofd0", IFF_TUN | IFF_NO_PI, NULL), 0,
+              "attach the original open description");
+    int duplicate = dup(fd);
+    CHECK(duplicate >= 0, "duplicate the TUN open description");
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    CHECK_RET(ioctl(duplicate, TUNGETIFF, &ifr), 0, "dup shares the attached queue");
+    CHECK(strcmp(ifr.ifr_name, "tstofd0") == 0, "dup preserves the attached interface");
+
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+    int reopened = open(path, O_RDWR | O_NONBLOCK);
+    CHECK(reopened >= 0, "reopen the same device inode through procfs");
+    if (reopened >= 0) {
+        errno = 0;
+        CHECK(ioctl(reopened, TUNGETIFF, &ifr) == -1 && (errno == EBADFD || errno == EBADF),
+              "a new open of the same inode starts unattached");
+        CHECK_RET(tun_setiff(reopened, "tstofd1", IFF_TUN | IFF_NO_PI, NULL), 0,
+                  "the reopened inode owns an independent queue");
+    }
+    close(fd);
+    memset(&ifr, 0, sizeof(ifr));
+    CHECK_RET(ioctl(duplicate, TUNGETIFF, &ifr), 0,
+              "the queue survives while a duplicated description remains");
+    close(duplicate);
+    errno = 0;
+    CHECK(get_mtu("tstofd0") == -1 && errno == ENODEV,
+          "the last duplicate closes only its own interface");
+    if (reopened >= 0) {
+        memset(&ifr, 0, sizeof(ifr));
+        CHECK_RET(ioctl(reopened, TUNGETIFF, &ifr), 0,
+                  "closing the original description preserves the reopened queue");
+        CHECK(strcmp(ifr.ifr_name, "tstofd1") == 0,
+              "the reopened description retains its own interface");
+        close(reopened);
+    }
+}
+
 int main(void) {
     setbuf(stdout, NULL);
     TEST_START("tun-tap-abi");
@@ -1221,6 +1374,7 @@ int main(void) {
     if (ctl < 0)
         goto restore_ipv6;
 
+    test_open_description_lifetime();
     test_attach();
     if (__cleanup_failure)
         goto close_control;

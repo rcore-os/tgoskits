@@ -4,8 +4,7 @@ use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering;
 
 use ax_lazyinit::LazyInit;
-use ax_runtime::hal::time::wall_time;
-use axfs_ng_vfs::{NodePermission, VfsError};
+use axfs_ng_vfs::VfsError;
 
 use super::proc_file;
 use crate::{
@@ -18,27 +17,19 @@ use crate::{
 
 static BOOT_ID: LazyInit<String> = LazyInit::new();
 fn boot_id_proc_file(fs: Arc<SimpleFs>) -> Option<Arc<SimpleFile>> {
-    let generated_boot_id = boot_id_from_entropy(ax_runtime::hal::boot::boot_entropy())?;
-    let boot_id = BOOT_ID.get_or_init(|| generated_boot_id).clone();
-    let file = SimpleFile::new_regular(fs, move || Ok(boot_id.clone()));
-    let now = wall_time();
-    file.set_attrs(
-        NodePermission::from_bits_truncate(0o444),
-        0,
-        0,
-        now,
-        now,
-        now,
-    );
-    Some(file)
-}
-
-fn boot_id_from_entropy(boot_entropy: Option<[u8; 32]>) -> Option<String> {
-    let boot_entropy = boot_entropy?;
-    let random_bytes = boot_entropy[..16]
-        .try_into()
-        .expect("boot entropy contains 16 UUID bytes");
-    Some(format_boot_id(random_bytes))
+    // Linux `proc_do_uuid()` draws boot_id from the CRNG. An unseeded CRNG
+    // would publish a predictable identifier, so the file stays absent.
+    if !crate::random::rng_is_initialized() {
+        return None;
+    }
+    let boot_id = BOOT_ID
+        .get_or_init(|| {
+            let mut random_bytes = [0; 16];
+            crate::random::get_random_bytes(&mut random_bytes);
+            format_boot_id(random_bytes)
+        })
+        .clone();
+    Some(proc_file(fs, 0o444, move || Ok(boot_id.clone())))
 }
 
 fn format_boot_id(mut random_bytes: [u8; 16]) -> String {

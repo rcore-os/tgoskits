@@ -211,6 +211,12 @@ system runner 即使使用 `--capture-failures`，也会回放 LTP 阶段成功�
 命名空间前清空输出并回绕偏移，防止启动失败时混入前一程序的日志；创建、重置或
 回放失败均使运行器返回错误。
 
+需要宿主交互的原生 C 程序可用 `--live-control <binary-name>` 显式取得实时控制通道；
+该选择只作用于本批次实际包含的同名程序，不改变其他程序的文件描述符。
+运行器在该子进程 exec 前复制原 stdout，通过 `STARRY_TEST_CONTROL_FD` 传递描述符，
+普通 stdout/stderr 仍按原策略写入 memfd。程序调用 `test_control.h` 的
+`test_control_ready()` 发送准备标记并关闭这条一次性通道，使宿主能在程序等待期间响应。
+直接运行时没有该环境变量则使用 stdout；显式但无效的变量会报错，不会退回捕获输出。
 默认 runner 只扫描 `/usr/bin/starry-test-suit/`。`test-io-pgetevents`、
 `test-io-getevents` 和 `test-io-submit` 都是默认成员：前两者在
 `min_nr`/`nr` 与有界完成等待对齐后，已在 x86_64 与 aarch64 客机上全量通过并迁回
@@ -404,6 +410,30 @@ qemu-user 执行 staging root 内的工具，否则使用宿主原生 `<gnu_tool
 | `shell_check_steps[].success_regex` | 当前步骤的成功条件；顶层不支持 `success_regex` |
 | `fail_regex` | 任一匹配即 FAIL |
 | `timeout` | 超时时间，单位秒 |
+
+需要实际按键等宿主输入时，`qmp_steps` 在客户机打印 `ready_regex` 后发送声明的
+QMP 命令，再继续等待原有成功判定。`prepare_configured_checks()` 沿用一个 QEMU
+和串口监视器，输入等待、命令回复和最终结果共用原 `timeout`；QMP 错误、提前断开、
+取消或超时都会失败。`subcase` 指向分组中的真实子用例名，未知名字在启动前拒绝；
+定向运行其他子用例时不执行该输入，也不等待其标记。此配置不能与
+`shell_check_groups` 的独立成员预算混用。交互只配合客户机自行启动、由被动
+`shell_check_steps` 等待结果的用例；主动发送命令或单步超时的配置会在启动前拒绝。
+
+例如输入用例先输出准备标记，宿主才投递按键；测试仍须通过 `read` 验证真实事件，
+不能把 QMP 命令返回成功当作功能通过：
+
+```toml
+[[qmp_steps]]
+subcase = "my-input-test"
+ready_regex = '(?m)^INPUT_READY\s*$'
+
+[[qmp_steps.commands]]
+execute = "input-send-event"
+arguments = { events = [{ type = "key", data = { down = true, key = { type = "qcode", data = "f10" } } }] }
+```
+
+输入交互使用调用方这次 QEMU 的 Unix socket，回复按请求编号匹配并有消息大小上限。
+已有 `fail_regex` 在等待输入和最终结果期间继续生效；未配置输入时沿用原运行路径。
 
 示例：
 
