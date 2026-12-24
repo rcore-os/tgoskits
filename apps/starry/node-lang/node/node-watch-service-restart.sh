@@ -63,7 +63,13 @@ pid_state() {
   [ -n "$p" ] || { echo "unobserved"; return; }
   if [ -d "/proc/$p" ]; then
     st=$(sed 's/.*) //' "/proc/$p/stat" 2>/dev/null | cut -d" " -f1)
-    echo "present:${st:-?}"
+    if [ -n "$st" ]; then
+      echo "present:$st"
+    elif [ ! -d "/proc/$p" ] && ! kill -0 "$p" 2>/dev/null; then
+      echo "gone"
+    else
+      echo "present:?"
+    fi
   elif kill -0 "$p" 2>/dev/null; then
     echo "present:no_proc_entry"
   else
@@ -93,7 +99,8 @@ reap() {
     case "$state" in gone|present:Z*) break ;; esac
     sleep 1
   done
-  say "cleanup: pid $p final_state=$state"
+  REAP_STATE="${state:-unobserved}"
+  say "cleanup: pid $p final_state=$REAP_STATE"
 }
 
 # group_cleanup: end one group — signal only run-owned processes, wait for
@@ -117,10 +124,12 @@ group_cleanup() {
     [ -n "$p" ] || continue
     case "$seen" in *" $p "*) continue ;; esac
     seen="$seen$p "
+    REAP_STATE=""
     reap "$p"
-    state=$(pid_state "$p")
+    state="$REAP_STATE"
     # A zombie (Z) has exited; it only awaits reaping by its parent and
-    # counts as cleaned, exactly like in reap().
+    # counts as cleaned, exactly like in reap(). Any other state (including
+    # present:? or present:no_proc_entry) remains a survivor and fails cleanup.
     case "$state" in
       gone|present:Z*) ;;
       *) survivors="$survivors $p:$state" ;;
