@@ -10,7 +10,7 @@ target_include_directories(
     sigkill-fcntl-race
     PRIVATE
     src
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../../../../common/include
+    "${AXBUILD_HOST_ASSETS}/include"
 )
 target_compile_options(sigkill-fcntl-race PRIVATE -Wall -Wextra -Werror)
 

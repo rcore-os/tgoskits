@@ -176,10 +176,8 @@ fn check_access(current: &UserTaskRef, target: &UserTaskRef) -> VfsResult<()> {
     }
     let from = caller.cred();
     let to = target.cred();
-    let caller_ns = caller.proc_data.namespace_snapshot();
-    let target_ns = target.proc_data.namespace_snapshot();
-    let same_ns = Arc::ptr_eq(&caller_ns.user_ns, &target_ns.user_ns);
-    if from.has_cap_sys_ptrace() && (same_ns || caller_ns.in_initial_user_ns()) {
+    let same_ns = Arc::ptr_eq(from.user_namespace(), to.user_namespace());
+    if from.has_cap_in(to.user_namespace(), linux_raw_sys::general::CAP_SYS_PTRACE) {
         return Ok(());
     }
     if same_ns
@@ -286,7 +284,7 @@ impl ProcMagicLink {
                     }
                     NamespaceEntry::Pid => NsFd::Pid(thread.active_pid_namespace()),
                     NamespaceEntry::Net => NsFd::Net(ns.net_ns.clone()),
-                    NamespaceEntry::User => NsFd::User(ns.user_ns.clone()),
+                    NamespaceEntry::User => NsFd::User(thread.cred().user_namespace().clone()),
                     NamespaceEntry::Cgroup => NsFd::Cgroup(ns.cgroup_ns.clone()),
                 };
                 return Ok(Target::Opaque(ProcTerminal::Namespace(Arc::new(value))));

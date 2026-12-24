@@ -181,15 +181,19 @@ pub(super) fn prepare(qemu: &mut QemuConfig, case: &AxvisorQemuCase) -> Result<H
         .initramfs
         .as_ref()
         .map(|p| PathBuf::from(p).with_extension("configs"));
-    let guard = QemuChecks::start(qemu, cleanup_seconds, move |serial, deadline, stop| {
-        let context = CheckContext {
-            address: address.as_deref(),
-            builtin: builtin.as_deref(),
-            stop,
-            has_cleanup: cleanup_seconds != 0,
-        };
-        run_cases(serial, &members, deadline, &context)
-    })?;
+    let guard = QemuChecks::start(
+        qemu,
+        cleanup_seconds,
+        move |serial, deadline, stop, _qmp| {
+            let context = CheckContext {
+                address: address.as_deref(),
+                builtin: builtin.as_deref(),
+                stop,
+                has_cleanup: cleanup_seconds != 0,
+            };
+            run_cases(serial, &members, deadline, &context)
+        },
+    )?;
     Ok(HostChecks(Some(guard)))
 }
 

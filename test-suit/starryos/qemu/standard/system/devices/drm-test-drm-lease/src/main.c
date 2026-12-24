@@ -608,7 +608,9 @@ int main(void)
     CHECK(object_count.count_objects == 3, "count-only query reports the leased objects");
     /* A zero-capacity query only counts. With capacity, both null and
      * inaccessible arrays must fail without rewriting the input count. */
-    for (uintptr_t address = 0; address <= 1; address++) {
+    const uintptr_t invalid_arrays[] = {0, 1, UINTPTR_MAX - 2};
+    for (size_t i = 0; i < sizeof(invalid_arrays) / sizeof(invalid_arrays[0]); i++) {
+        uintptr_t address = invalid_arrays[i];
         struct drm_mode_list_lessees bad_list = {
             .count_lessees = 4, .lessees_ptr = address,
         };

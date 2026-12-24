@@ -1,5 +1,6 @@
-use core::cell::UnsafeCell;
+use core::{cell::UnsafeCell, num::NonZeroUsize};
 
+use ax_alloc::{OwnedPages, PageRequest, UsageKind, global_allocator};
 use ax_cpu::{
     interrupt,
     registers::{self, FpState},
@@ -198,9 +199,17 @@ fn check_owned_vector_state(bytes: usize) {
 /// Remaps a live VS-stage leaf without rebinding or rewriting VSATP.
 fn check_vsstage_fence() {
     let page = || {
-        let mut page = ax_alloc::GlobalPage::alloc_contiguous(1, 4096).unwrap();
+        let request = PageRequest::contiguous(NonZeroUsize::MIN, UsageKind::Global);
+        let mut page = global_allocator()
+            .allocate_pages(request)
+            .expect("vs-stage test page");
         page.zero();
         page
+    };
+    let block = |pages: &OwnedPages| {
+        pages
+            .contiguous_segment()
+            .expect("a contiguous request is served by one real block")
     };
     let physical =
         |address| ax_hal::mem::virt_to_phys(ax_cpu::VirtAddr::from_usize(address)).as_usize();
@@ -209,28 +218,42 @@ fn check_vsstage_fence() {
     let leaf = page();
     let old = page();
     let new = page();
+    let root_block = block(&root);
+    let middle_block = block(&middle);
+    let leaf_block = block(&leaf);
+    let old_block = block(&old);
+    let new_block = block(&new);
     let mut state: Vcpu = Vcpu::default();
     state.initialize_supervisor();
-    state.vs_csrs.vsatp = (8usize << 60) | (physical(root.start_vaddr().as_usize()) >> 12);
+    state.vs_csrs.vsatp = (8usize << 60) | (physical(root_block.virtual_start.as_usize()) >> 12);
     // SAFETY: all five pages are aligned, zeroed and exclusively owned. HLV
     // only reads the mapped alias. The outer test pins this enabled H owner
     // with IRQs off. The binding is retired, including invalidation, before
     // any page is freed; HSTATUS is restored before checking the result.
     unsafe {
-        old.start_vaddr().as_mut_ptr().cast::<usize>().write(0x123);
-        new.start_vaddr().as_mut_ptr().cast::<usize>().write(0x456);
-        root.start_vaddr()
+        old_block
+            .virtual_start
+            .as_mut_ptr()
+            .cast::<usize>()
+            .write(0x123);
+        new_block
+            .virtual_start
+            .as_mut_ptr()
+            .cast::<usize>()
+            .write(0x456);
+        root_block
+            .virtual_start
             .as_mut_ptr()
             .cast::<usize>()
             .add(1)
-            .write((physical(middle.start_vaddr().as_usize()) >> 2) | 1);
-        middle
-            .start_vaddr()
+            .write((physical(middle_block.virtual_start.as_usize()) >> 2) | 1);
+        middle_block
+            .virtual_start
             .as_mut_ptr()
             .cast::<usize>()
-            .write((physical(leaf.start_vaddr().as_usize()) >> 2) | 1);
-        let pte = leaf.start_vaddr().as_mut_ptr().cast::<usize>();
-        pte.write((physical(old.start_vaddr().as_usize()) >> 2) | 0xc7);
+            .write((physical(leaf_block.virtual_start.as_usize()) >> 2) | 1);
+        let pte = leaf_block.virtual_start.as_mut_ptr().cast::<usize>();
+        pte.write((physical(old_block.virtual_start.as_usize()) >> 2) | 0xc7);
         let binding = GuestBinding::load(&state).unwrap();
         let saved_hstatus: usize;
         let first: usize;
@@ -239,7 +262,7 @@ fn check_vsstage_fence() {
         // avoids QEMU's implicit flushes when switching virtualization mode.
         core::arch::asm!("csrrs {}, hstatus, {}", out(reg) saved_hstatus, in(reg) 1usize << 8, options(nostack));
         core::arch::asm!(".option push", ".option arch, +h", "hlv.d {}, ({})", ".option pop", out(reg) first, in(reg) 0x4000_0000usize, options(nostack));
-        pte.write((physical(new.start_vaddr().as_usize()) >> 2) | 0xc7);
+        pte.write((physical(new_block.virtual_start.as_usize()) >> 2) | 0xc7);
         ax_cpu::virtualization::invalidate_vsstage_translations(0);
         core::arch::asm!(".option push", ".option arch, +h", "hlv.d {}, ({})", ".option pop", out(reg) second, in(reg) 0x4000_0000usize, options(nostack));
         core::arch::asm!("csrw hstatus, {}", in(reg) saved_hstatus, options(nostack));

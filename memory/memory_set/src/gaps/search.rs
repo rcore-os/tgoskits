@@ -10,7 +10,7 @@ use super::tree::GapNode;
 #[inline]
 #[cfg_attr(
     feature = "verus",
-    verus_spec(ret => ensures ret == super::verification::is_power_of_two(value))
+    verus_spec(ret => ensures ret == ax_memory_addr::verification::is_power_of_two(value))
 )]
 fn is_power_of_two(value: usize) -> bool {
     value != 0 && (value & (value - 1)) == 0
@@ -121,7 +121,7 @@ impl GapSearch {
         proof! {
             let l: int = vstd::math::max(self.lower as int, range.start as int);
             assert(0 < self.align as int);
-            assert(super::verification::is_power_of_two(self.align));
+            assert(ax_memory_addr::verification::is_power_of_two(self.align));
             super::verification::lemma_next_multiple_props(l, self.align as int);
         }
         // For a power-of-two alignment, checked_next_multiple_of matches

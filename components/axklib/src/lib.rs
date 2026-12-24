@@ -39,12 +39,18 @@
 //! ```
 
 #![no_std]
+// The DMA backend boxes its release records fallibly: a record that cannot be
+// allocated must fail the request instead of aborting the kernel, and it must be
+// reserved before a platform mapping starts owning pages that only that record can
+// release.
+#![feature(allocator_ext)]
 // #![allow(missing_docs)]
 
 extern crate alloc;
 
-use core::{ptr::NonNull, time::Duration};
+use core::time::Duration;
 
+pub use ax_alloc::PageRequest;
 pub use ax_memory_addr::{PhysAddr, VirtAddr};
 pub use irq_framework::{
     AutoEnable as IrqAutoEnable, BoxedIrqHandler, ConcurrentBoxedIrqHandler, CpuId as IrqCpuId,
@@ -85,30 +91,6 @@ pub fn IrqNumber(raw: usize) -> Result<IrqId, IrqError> {
     legacy_irq(raw)
 }
 
-/// Outcome of mapping newly allocated coherent pages through an uncached alias.
-#[must_use = "the outcome determines whether coherent pages can be reclaimed or must be quarantined"]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DmaCoherentMappingOutcome {
-    /// The non-null CPU alias and required cross-CPU synchronization completed.
-    Mapped(
-        /// Non-null uncached CPU alias for the allocated coherent pages.
-        NonNull<u8>,
-    ),
-    /// The mapping transaction did not start, so the allocated pages remain safe to reclaim.
-    NotStarted(
-        /// Error that occurred before any mapping state changed.
-        KlibError,
-    ),
-    /// The alias transaction started but its final cross-CPU state cannot be proven.
-    ///
-    /// Callers must quarantine the associated pages instead of returning them
-    /// to the allocator.
-    StateUncertain(
-        /// Error observed after the mapping transaction had started.
-        KlibError,
-    ),
-}
-
 /// Kernel DMA operation provider backed by [`Klib`].
 pub mod dma;
 /// Kernel MMIO mapping provider backed by [`Klib`].
@@ -139,38 +121,6 @@ pub trait Klib {
     /// Translates a kernel virtual address to the corresponding physical address.
     fn mem_virt_to_phys(addr: VirtAddr) -> PhysAddr;
 
-    /// Maps newly allocated pages through an independent uncached kernel alias.
-    ///
-    /// This is not a general-purpose memory attribute switching API. Callers
-    /// must only use it for pages that were just allocated for
-    /// `alloc_coherent`, are page-owned by that allocation, and have not been
-    /// exposed to another CPU, mapping, or device.
-    ///
-    /// The cacheable allocator mapping remains installed but must not be used
-    /// while the returned alias is owned by the coherent allocation. The DMA
-    /// address continues to refer to the original physical pages.
-    /// A successful mapping returns a non-null CPU pointer; numerical virtual
-    /// address zero is not a valid CPU mapping capability.
-    ///
-    /// Implementations must perform the required cache maintenance, create a
-    /// distinct virtual mapping, invalidate TLBs, and apply ordering barriers
-    /// internally. They must return
-    /// [`DmaCoherentMappingOutcome::NotStarted`] only when no mapping update
-    /// occurred and the pages remain safe to reclaim. Once an update may have
-    /// started, failures must return
-    /// [`DmaCoherentMappingOutcome::StateUncertain`] so callers quarantine the
-    /// pages.
-    fn mem_map_dma_coherent_uncached(addr: NonNull<u8>, size: usize) -> DmaCoherentMappingOutcome;
-
-    /// Removes an uncached alias created by
-    /// [`Klib::mem_map_dma_coherent_uncached`].
-    ///
-    /// The caller must ensure the device no longer owns or accesses the pages.
-    /// Implementations must perform the required TLB invalidation and ordering
-    /// barriers internally before the original pages are returned to the page
-    /// allocator. On failure, callers quarantine both the alias and the pages.
-    fn mem_unmap_dma_coherent(addr: NonNull<u8>, size: usize) -> KlibResult;
-
     /// Cleans a CPU cache range before device ownership.
     fn dma_cache_clean(_addr: VirtAddr, _size: usize) {}
 
@@ -180,16 +130,30 @@ pub trait Klib {
     /// Cleans and invalidates a CPU cache range for bidirectional DMA.
     fn dma_cache_clean_invalidate(_addr: VirtAddr, _size: usize) {}
 
-    /// Allocates contiguous DMA pages.
+    /// Reports whether the cache maintenance operations of this platform are real.
     ///
-    /// `dma_mask` is the device-visible address mask. Implementations should
-    /// use a DMA32-capable allocator when the mask requires it. A non-empty
-    /// allocation must return a non-null CPU pointer. A zero-page request may
-    /// return [`NonNull::dangling`] and must be a deallocation no-op.
-    fn dma_alloc_pages(dma_mask: u64, num_pages: usize, align: usize) -> KlibResult<NonNull<u8>>;
+    /// [`Klib::dma_cache_clean`], [`Klib::dma_cache_invalidate`] and
+    /// [`Klib::dma_cache_clean_invalidate`] have empty default bodies, so a
+    /// platform that does not implement them answers `false` here. A DMA backend
+    /// then refuses to hand cacheable memory to a non-coherent device instead of
+    /// publishing a buffer whose ownership transition no cache operation can
+    /// enforce.
+    fn dma_has_cache_maintenance() -> bool;
 
-    /// Releases pages previously allocated by [`Klib::dma_alloc_pages`].
-    fn dma_dealloc_pages(addr: NonNull<u8>, num_pages: usize);
+    /// Allocates one contiguous run with canonical non-cacheable CPU attributes.
+    ///
+    /// `request` describes physical placement, independent of any device address.
+    /// A direct backend derives it from its verified bus window; an IOMMU backend
+    /// allocates physical backing before installing its own translations. The run
+    /// must satisfy the request without exposing allocator padding.
+    ///
+    /// The returned owner keeps the actual pages and attributes together. Only
+    /// [`crate::dma::NonCacheableDmaOwner::release`] may return them to the page
+    /// allocator after use; implementations must not add an uncached alias of
+    /// memory that keeps an incompatible cacheable mapping.
+    fn dma_alloc_non_cacheable(
+        request: PageRequest,
+    ) -> KlibResult<alloc::boxed::Box<dyn crate::dma::NonCacheableDmaOwner>>;
 
     /// Busy-wait the current execution context for the provided duration.
     ///
@@ -280,10 +244,7 @@ pub mod cpu {
 
 /// Convenience re-export for memory IO mapping.
 pub mod mem {
-    pub use super::klib::{
-        mem_iomap as iomap, mem_map_dma_coherent_uncached as map_dma_coherent_uncached,
-        mem_unmap_dma_coherent as unmap_dma_coherent, mem_virt_to_phys as virt_to_phys,
-    };
+    pub use super::klib::{mem_iomap as iomap, mem_virt_to_phys as virt_to_phys};
 }
 
 /// Convenience re-export for busy-wait timing.

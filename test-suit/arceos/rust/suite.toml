@@ -7,9 +7,11 @@ run_order = [
     "task-scheduler-tick-pause",
     "task-cpu-lifecycle",
     "iommu-dma",
+    "nvme-direct-dma",
     "x86-devices",
     "serial-rx",
     "virtio-block-lifecycle",
+    "virtio-block-lifecycle-legacy",
     "net-unix-path",
     "debug-panic-path",
     "lockdep-detect",
@@ -223,6 +225,15 @@ name = "SMMUv3 PCI DMA translation and isolation"
 entry = "crate::iommu_dma::run"
 category = "iommu_dma"
 
+[batches.nvme-direct-dma]
+arches = ["aarch64"]
+
+[[batches.nvme-direct-dma.tests]]
+id = "nvme-direct-dma"
+name = "PCI endpoint DMA bound from its own tagged root dma-ranges"
+entry = "crate::nvme_direct_dma::run"
+category = "dma"
+
 [batches.x86-devices]
 arches = ["x86_64"]
 runtime = "x86-devices"
@@ -249,12 +260,21 @@ entry = "crate::serial_rx::run"
 category = "serial_rx"
 
 [batches.virtio-block-lifecycle]
-arches = ["aarch64"]
+arches = ["aarch64", "riscv64"]
 
 [[batches.virtio-block-lifecycle.tests]]
 id = "virtio-block-lifecycle"
 name = "confirmed reset and DMA ownership"
-entry = "crate::virtio_block_lifecycle::run"
+entry = "crate::virtio_block_lifecycle::run_modern"
+category = "virtio_block_lifecycle"
+
+[batches.virtio-block-lifecycle-legacy]
+arches = ["aarch64", "riscv64"]
+
+[[batches.virtio-block-lifecycle-legacy.tests]]
+id = "virtio-block-lifecycle-legacy"
+name = "confirmed reset and DMA ownership on a legacy transport"
+entry = "crate::virtio_block_lifecycle::run_legacy"
 category = "virtio_block_lifecycle"
 
 [batches.net-unix-path]

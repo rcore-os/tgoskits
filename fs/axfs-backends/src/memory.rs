@@ -31,6 +31,11 @@ pub fn tmpfs_with_handle() -> (Filesystem, Arc<MemoryFs>) {
     create_memory_fs(kind)
 }
 
+/// Creates the writable device namespace and its registration handle.
+pub fn devtmpfs_with_handle() -> (Filesystem, Arc<MemoryFs>) {
+    create_memory_fs(MemoryKind::Devtmpfs)
+}
+
 /// Creates an empty ramfs filesystem.
 pub fn ramfs() -> Filesystem {
     create_memory_fs(MemoryKind::Ramfs).0
@@ -41,6 +46,72 @@ mod tests {
     use axfs_ng_vfs::{CreateAttr, CreateSpec, NodePermission, VfsError};
 
     use super::*;
+
+    #[test]
+    fn device_retirement_preserves_renames_and_user_replacements() {
+        let (filesystem, memory) = devtmpfs_with_handle();
+        let root = filesystem.root_dir();
+        let directory = root.as_dir().unwrap();
+        let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o600), 123, 456);
+        let source = directory
+            .create(
+                "source",
+                CreateSpec::CharacterDevice(axfs_ng_vfs::DeviceId::new(1, 3)),
+                attr,
+            )
+            .unwrap();
+        let device = memory
+            .install_special_node(&root, "device", &source)
+            .unwrap();
+        let alias = directory.link("alias", &device).unwrap();
+        directory.rename("device", directory, "renamed").unwrap();
+        let replacement = directory
+            .create("device", CreateSpec::Regular, attr)
+            .unwrap();
+        replacement
+            .as_file()
+            .unwrap()
+            .write_at(b"user payload", 0)
+            .unwrap();
+
+        assert_eq!(
+            memory.retire_device_node(&root, "device", &device),
+            Err(VfsError::NotFound)
+        );
+        let mut bytes = [0; 12];
+        assert_eq!(
+            directory
+                .lookup("device")
+                .unwrap()
+                .as_file()
+                .unwrap()
+                .read_at(&mut bytes, 0),
+            Ok(12)
+        );
+        assert_eq!(&bytes, b"user payload");
+        assert_eq!(directory.lookup("renamed").unwrap().inode(), device.inode());
+        let before = alias.metadata().unwrap();
+        assert_eq!(
+            (before.uid, before.gid, before.mode.bits()),
+            (123, 456, 0o600)
+        );
+        memory
+            .retire_device_node(&root, "renamed", &device)
+            .unwrap();
+        assert!(matches!(
+            directory.lookup("renamed"),
+            Err(VfsError::NotFound)
+        ));
+        let retired = alias.metadata().unwrap();
+        assert_eq!((retired.uid, retired.gid, retired.mode.bits()), (0, 0, 0));
+        assert_eq!(retired.nlink, 1);
+        directory.unlink("alias", false).unwrap();
+        assert_eq!(device.metadata().unwrap().nlink, 0);
+        assert!(matches!(
+            memory.install_special_node(&root, "device", &source),
+            Err(VfsError::AlreadyExists)
+        ));
+    }
 
     #[test]
     fn renamed_directories_and_bound_files_survive_cache_eviction() {
@@ -243,6 +314,17 @@ mod tests {
         let anonymous = handle
             .create_anonymous_file("anonymous", attr.permission, attr.uid, attr.gid)
             .unwrap();
+        {
+            let location = axfs_ng_vfs::Location::new(root.mountpoint().clone(), anonymous.clone());
+            let read = root.mountpoint().domain().read_namespace();
+            location
+                .validate_namespace_object_in(read.access())
+                .unwrap();
+            assert_eq!(
+                location.validate_namespace_origin_in(read.access()),
+                Err(VfsError::NotFound)
+            );
+        }
         let file = anonymous.as_file().unwrap();
         file.write_at(b"private", 0).unwrap();
         assert!(matches!(

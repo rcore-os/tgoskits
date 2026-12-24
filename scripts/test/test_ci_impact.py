@@ -244,6 +244,7 @@ class CiImpactTests(unittest.TestCase):
                 self.assertFalse(impact.full)
                 self.assertTrue(impact.exclusive)
                 self.assertEqual(impact.test_suite_paths, (path.as_posix(),))
+                self.assertEqual(impact.ignored_apps, ())
                 self.assertEqual(impact.targets, ())
 
     def test_ci_owned_app_inputs_select_declared_target(self) -> None:
