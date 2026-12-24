@@ -8,23 +8,22 @@ use core::{
     sync::atomic::AtomicUsize,
 };
 
+#[cfg(feature = "lockdep")]
+use super::lockdep::Lockdep as LockdepAcquire;
 use crate::sync::context::GuardState;
 #[cfg(feature = "lockdep")]
 use crate::sync::context::IrqSaveGuard;
 
-#[cfg(feature = "lockdep")]
-type LockdepAcquire = super::lockdep::Lockdep;
-
 #[cfg(not(feature = "lockdep"))]
 #[derive(Clone, Copy)]
-struct LockdepAcquire;
+struct LockdepAcquire<'map>(PhantomData<&'map ()>);
 
 #[cfg(not(feature = "lockdep"))]
-impl LockdepAcquire {
+impl LockdepAcquire<'_> {
     #[inline(always)]
     #[track_caller]
     fn prepare<G: GuardState, T: ?Sized>(_lock: &BaseSpinRwLock<G, T>, _is_try: bool) -> Self {
-        Self
+        Self(PhantomData)
     }
 
     #[inline(always)]
@@ -108,20 +107,23 @@ impl<G: GuardState, T: ?Sized> BaseSpinRwLock<G, T> {
 
     #[inline(always)]
     #[track_caller]
-    fn prepare_lockdep(&self, is_try: bool, track_task_lock: bool) -> LockdepAcquire {
+    fn prepare_lockdep(&self, is_try: bool, write: bool) -> LockdepAcquire<'_> {
         #[cfg(not(feature = "lockdep"))]
-        let _ = track_task_lock;
+        let _ = write;
 
         #[cfg(feature = "lockdep")]
         {
             LockdepAcquire::prepare_map::<G>(
                 self.lockdep_map(),
-                "spin rwlock",
+                if write {
+                    crate::sync::lockdep::HeldLockKind::SpinRwLock
+                } else {
+                    crate::sync::lockdep::HeldLockKind::SpinRead
+                },
                 "spin-rwlock",
                 self.lock_addr(),
                 is_try,
                 super::lockdep::DEFAULT_LOCK_SUBCLASS,
-                track_task_lock,
             )
         }
 
@@ -258,7 +260,7 @@ impl<G: GuardState, T: ?Sized> BaseSpinRwLock<G, T> {
             #[cfg(feature = "lockdep")]
             {
                 let _lockdep_irq_guard = IrqSaveGuard::new();
-                super::lockdep::release_trace_only::<G>("spin-rwlock", self.lock_addr());
+                super::lockdep::release_kind::<G>("spin-rwlock", self.lock_addr());
             }
         }
     }
@@ -317,7 +319,7 @@ impl<G: GuardState, T: ?Sized> Drop for BaseSpinRwLockReadGuard<'_, G, T> {
         #[cfg(feature = "lockdep")]
         {
             let _lockdep_irq_guard = IrqSaveGuard::new();
-            super::lockdep::release_trace_only::<G>("spin-rwlock", self.lock_addr);
+            super::lockdep::release_kind::<G>("spin-rwlock", self.lock_addr);
         }
         super::atomic::rw_release_read(self.state);
         G::release(self.guard_state);

@@ -7,12 +7,12 @@
 //! payloads are rejected with `ENOEXEC`.
 
 use alloc::{sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::{num::NonZeroUsize, sync::atomic::{AtomicBool, Ordering}};
 
-use ax_alloc::GlobalPage;
+use ax_alloc::{OwnedPages, PageRequest, PageSegment, UsageKind, global_allocator};
 use ax_fs_ng::vfs::ExecutableFile;
 use ax_io::Read;
-use ax_memory_addr::PAGE_SIZE_4K;
+use ax_memory_addr::{PAGE_SIZE_4K, VirtAddr};
 use linux_raw_sys::general::{O_ACCMODE, O_PATH, O_WRONLY};
 
 use crate::{
@@ -101,13 +101,71 @@ impl Drop for Transaction {
     }
 }
 
+/// A contiguous, page-aligned kernel allocation that is zeroed on creation.
+struct KexecPages {
+    _pages: OwnedPages,
+    segment: PageSegment,
+}
+
+impl KexecPages {
+    fn allocate(bytes: u64, alignment: u64) -> StarryResult<Self> {
+        let pages = bytes
+            .checked_next_multiple_of(PAGE_SIZE_4K as u64)
+            .and_then(|bytes| usize::try_from(bytes / PAGE_SIZE_4K as u64).ok())
+            .and_then(NonZeroUsize::new)
+            .ok_or(StarryError::NoMemory)?;
+        let alignment = usize::try_from(alignment).map_err(|_| StarryError::NoMemory)?;
+        let request = PageRequest::contiguous(pages, UsageKind::Global)
+            .with_physical_alignment(alignment);
+        let mut pages = global_allocator()
+            .allocate_pages(request)
+            .map_err(|_| StarryError::NoMemory)?;
+        let segment = pages.contiguous_segment().ok_or(StarryError::NoMemory)?;
+        pages.zero();
+        Ok(Self {
+            _pages: pages,
+            segment,
+        })
+    }
+
+    fn physical_address(&self) -> u64 {
+        self.segment.physical_start.as_usize() as u64
+    }
+
+    fn start_vaddr(&self) -> VirtAddr {
+        self.segment.virtual_start
+    }
+
+    fn size(&self) -> usize {
+        self.segment.page_count.get() * PAGE_SIZE_4K
+    }
+
+    fn zero(&mut self) {
+        self._pages.zero();
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        // SAFETY: allocation zeroed every requested page; this exclusive owner
+        // keeps the pages alive for the lifetime of the borrow.
+        unsafe { core::slice::from_raw_parts(self.segment.virtual_start.as_ptr(), self.size()) }
+    }
+
+    fn as_slice_mut(&mut self) -> &mut [u8] {
+        // SAFETY: `&mut self` excludes overlapping slices, and the allocation
+        // zeroed every requested page before any slice was exposed.
+        unsafe {
+            core::slice::from_raw_parts_mut(self.segment.virtual_start.as_mut_ptr(), self.size())
+        }
+    }
+}
+
 struct KexecImage {
     /// Complete physical span, including BSS, gaps and the boot stack area.
-    _image: GlobalPage,
+    _image: KexecPages,
     entry: u64,
-    initrd: Option<GlobalPage>,
-    boot_window: GlobalPage,
-    trampoline: GlobalPage,
+    initrd: Option<KexecPages>,
+    boot_window: KexecPages,
+    trampoline: KexecPages,
     trampoline_paddr: u64,
     #[cfg(target_arch = "aarch64")]
     identity: Option<ax_mm::KexecIdentityPage>,
@@ -141,8 +199,8 @@ fn reclaimed_initrd() -> Option<someboot::boot_resources::PhysicalRange> {
     None
 }
 
-fn physical_address(page: &GlobalPage) -> u64 {
-    ax_runtime::hal::mem::virt_to_phys(page.start_vaddr()).as_usize() as u64
+fn physical_address(page: &KexecPages) -> u64 {
+    page.physical_address()
 }
 
 fn unsupported() -> StarryError {
@@ -322,13 +380,8 @@ impl image::ImageReader for VfsReader {
     }
 }
 
-fn allocate_pages(bytes: u64, alignment: u64) -> StarryResult<GlobalPage> {
-    let pages = bytes
-        .checked_next_multiple_of(PAGE_SIZE_4K as u64)
-        .and_then(|bytes| usize::try_from(bytes / PAGE_SIZE_4K as u64).ok())
-        .ok_or(StarryError::NoMemory)?;
-    let alignment = usize::try_from(alignment).map_err(|_| StarryError::NoMemory)?;
-    GlobalPage::alloc_contiguous(pages, alignment).map_err(|_| StarryError::NoMemory)
+fn allocate_pages(bytes: u64, alignment: u64) -> StarryResult<KexecPages> {
+    KexecPages::allocate(bytes, alignment)
 }
 
 /// Fills a page-rounded initrd allocation from exactly the file's byte
@@ -352,7 +405,7 @@ fn build_image(
     layout: &Layout,
     spec: image::ArchSpec,
     reader: &impl image::ImageReader,
-    initrd: Option<GlobalPage>,
+    initrd: Option<KexecPages>,
     initrd_range: someboot::boot_resources::PhysicalRange,
     cmdline: Vec<u8>,
     fdt: someboot::boot_resources::PhysicalRange,
@@ -573,11 +626,7 @@ pub fn sys_kexec_file_load(
     // effective capability bits are global here, so a capability acquired in a
     // child user namespace must not authorize the machine-wide image slot.
     if !current.as_thread().cred().has_cap_sys_boot()
-        || !current
-            .as_thread()
-            .proc_data
-            .namespace_snapshot()
-            .in_initial_user_ns()
+        || !current.as_thread().cred().in_initial_user_namespace()
     {
         return Err(StarryError::OperationNotPermitted);
     }

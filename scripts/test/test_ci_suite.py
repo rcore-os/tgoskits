@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for the ktest suite registrations of `ci_suite.py`.
+"""Unit tests for the suite registrations of `ci_suite.py`.
 
 Every fixture is synthetic: the temporary workspace declares its own package,
 test target and config files, so the tests protect the routing and validation
@@ -183,6 +183,135 @@ class KtestBoardSuiteTests(unittest.TestCase):
                 ci_suite.resolve_suite_selections(root, [], [DEMO_BOARD])
 
 
+ARCEOS_APP_ROOT = "apps/arceos"
+
+
+def write_arceos_app(root: Path, name: str = "demo-bench") -> None:
+    """Create the runner, board and build files of an ArceOS board benchmark."""
+    directory = root / ARCEOS_APP_ROOT / name
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "run.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    (directory / "board-demo.toml").write_text(
+        'board_type = "Demo-Board"\n', encoding="utf-8"
+    )
+    (directory / "call-board.toml").write_text(
+        'board_type = "Demo-Board"\n', encoding="utf-8"
+    )
+    (directory / "build-aarch64-unknown-none-softfloat.toml").write_text(
+        'target = "aarch64-unknown-none-softfloat"\n', encoding="utf-8"
+    )
+
+
+def arceos_app_check(check_id: str, command: str, cases: list[str]) -> dict:
+    return {
+        "id": check_id,
+        "name": f"{check_id} benchmark",
+        "command": command,
+        "suite": [
+            {"kind": "arceos-app-board", "board": "orangepi-5-plus", "cases": cases}
+        ],
+    }
+
+
+class ArceosAppSuiteTests(unittest.TestCase):
+    def test_declared_application_paths_route_to_the_owning_check(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_arceos_app(root)
+            check = arceos_app_check(
+                "check-arceos-bench",
+                "apps/arceos/demo-bench/run.sh board --raw",
+                ["demo-bench", "demo-bench/board-demo.toml"],
+            )
+
+            ci_suite.validate_suite_catalog(root, [check])
+            board = ci_suite.resolve_suite_selections(
+                root, [check], ["apps/arceos/demo-bench/board-demo.toml"]
+            )
+            runner = ci_suite.resolve_suite_selections(
+                root, [check], ["apps/arceos/demo-bench/run.sh"]
+            )
+
+        self.assertEqual(
+            [selection.template_id for selection in board], ["check-arceos-bench"]
+        )
+        self.assertEqual(
+            [selection.template_id for selection in runner], ["check-arceos-bench"]
+        )
+        self.assertEqual(board[0].command, "apps/arceos/demo-bench/run.sh board --raw")
+        # Two files of one benchmark produce one row, not one row per declared path.
+        self.assertEqual(board[0].row_id, runner[0].row_id)
+        self.assertEqual(board[0].source_path, "apps/arceos/demo-bench/board-demo.toml")
+
+    def test_shared_case_selects_every_owner_and_the_deepest_case_wins(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_arceos_app(root)
+            checks = [
+                arceos_app_check(
+                    "check-load",
+                    "apps/arceos/demo-bench/run.sh board load --raw",
+                    ["demo-bench", "demo-bench/board-demo.toml"],
+                ),
+                arceos_app_check(
+                    "check-call",
+                    "apps/arceos/demo-bench/run.sh board call --raw",
+                    ["demo-bench", "demo-bench/call-board.toml"],
+                ),
+            ]
+
+            ci_suite.validate_suite_catalog(root, checks)
+            for path, expected in (
+                ("apps/arceos/demo-bench", ["check-load", "check-call"]),
+                ("apps/arceos/demo-bench/run.sh", ["check-load", "check-call"]),
+                ("apps/arceos/demo-bench/board-demo.toml", ["check-load"]),
+                ("apps/arceos/demo-bench/call-board.toml", ["check-call"]),
+            ):
+                with self.subTest(path=path):
+                    selections = ci_suite.resolve_suite_selections(
+                        root, checks, [path]
+                    )
+                    self.assertCountEqual(
+                        [selection.template_id for selection in selections],
+                        expected,
+                    )
+
+    def test_registration_must_declare_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_arceos_app(root)
+            check = arceos_app_check("check-arceos-bench", "fixture", ["demo-bench"])
+            check["suite"][0].pop("cases")
+
+            with self.assertRaises(ci_suite.SuiteRouteError) as caught:
+                ci_suite.validate_suite_catalog(root, [check])
+
+        self.assertIn("must declare cases", str(caught.exception))
+
+    def test_missing_case_path_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_arceos_app(root)
+            check = arceos_app_check(
+                "check-arceos-bench", "fixture", ["demo-bench", "demo-bench/absent.toml"]
+            )
+
+            with self.assertRaises(ci_suite.SuiteRouteError) as caught:
+                ci_suite.validate_suite_catalog(root, [check])
+
+        self.assertIn("demo-bench/absent.toml", str(caught.exception))
+
+    def test_unowned_application_path_fails_instead_of_being_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_arceos_app(root)
+
+            with self.assertRaises(ci_suite.SuiteRouteError):
+                ci_suite.resolve_suite_selections(
+                    root, [], ["apps/arceos/demo-bench/run.sh"]
+                )
+
+
 class KtestQemuSuiteTests(unittest.TestCase):
     def test_arch_must_match_the_build_target(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -207,6 +336,43 @@ class KtestQemuSuiteTests(unittest.TestCase):
         self.assertEqual(len(selections), 1)
         self.assertEqual(selections[0].template_id, DEMO_CHECK_ID)
 
+
+
+class BenchmarkSuiteTests(unittest.TestCase):
+    def test_script_case_routes_only_its_own_files_and_requires_a_matching_build(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            case = Path("benchmarks/arceos/demo")
+            (root / case).mkdir(parents=True)
+            script = case / "benchmark.sh"
+            build = root / case / "arceos-build.toml"
+            build.write_text('target = "aarch64-unknown-none-softfloat"\n')
+            check = {
+                "id": "demo",
+                "command": f"bash {script}",
+                "suite": [{
+                    "kind": "arceos-benchmark-qemu",
+                    "arch": "aarch64",
+                    "cases": ["demo"],
+                }],
+            }
+            with self.assertRaisesRegex(ci_suite.SuiteRouteError, "benchmark.sh"):
+                ci_suite.validate_suite_catalog(root, [check])
+
+            (root / script).touch()
+            ci_suite.validate_suite_catalog(root, [check])
+            selection, = ci_suite.resolve_suite_selections(
+                root, [check], [script.as_posix(), (case / "guest/src/main.rs").as_posix()]
+            )
+            self.assertEqual(selection.command, check["command"])
+            self.assertFalse(ci_suite.check_matches_input(check, "arceos:qemu:aarch64"))
+            self.assertFalse(ci_suite.check_matches_input(check, "arceos:all"))
+            with self.assertRaisesRegex(ci_suite.SuiteRouteError, "not registered"):
+                ci_suite.resolve_suite_selections(root, [check], ["benchmarks/starry/demo/run.py"])
+
+            build.write_text('target = "x86_64-unknown-none"\n')
+            with self.assertRaisesRegex(ci_suite.SuiteRouteError, "x86_64-unknown-none"):
+                ci_suite.validate_suite_catalog(root, [check])
 
 
 class CpuManifestRoutingTests(unittest.TestCase):

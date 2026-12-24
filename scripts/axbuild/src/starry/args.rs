@@ -297,6 +297,10 @@ pub struct ArgsBoard {
 #[derive(Args)]
 pub struct ArgsDefconfig {
     pub board: String,
+
+    /// Write a new TOML file without changing the workspace selection. Fails if it exists.
+    #[arg(long, value_name = "PATH")]
+    pub output: Option<PathBuf>,
 }
 
 #[derive(Args)]

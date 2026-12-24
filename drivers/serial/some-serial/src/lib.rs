@@ -57,6 +57,8 @@
 #[cfg(test)]
 extern crate std;
 
+#[cfg(target_arch = "x86_64")]
+pub mod debugcon;
 pub mod ns16550;
 pub mod pl011;
 

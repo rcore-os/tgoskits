@@ -126,6 +126,8 @@ fn memory_addr_range_unchecked_and_boundary_rules_hold() {
     assert!(!range.overlaps(va_range!(0x2000..0x2800)));
     assert!(range.overlaps(va_range!(0x0fff..0x1001)));
     assert!(range.overlaps(va_range!(0x1fff..0x2001)));
+    assert!(!range.overlaps(va_range!(0x1800..0x1800)));
+    assert!(!va_range!(0x1800..0x1800).overlaps(range));
 
     let converted: VirtAddrRange = (VirtAddr::from(0x10)..VirtAddr::from(0x20))
         .try_into()
@@ -224,6 +226,14 @@ fn memory_addr_align_up_down_edge_cases_hold() {
     assert_eq!(align_up(0, 0x1000), 0);
     assert_eq!(align_offset(0, 0x1000), 0);
     assert!(is_aligned(0, 0x1000));
+    assert_eq!(
+        align_up(usize::MAX & !(PAGE_SIZE_4K - 1), PAGE_SIZE_4K),
+        usize::MAX & !(PAGE_SIZE_4K - 1)
+    );
+    assert_eq!(align_up(usize::MAX, 1), usize::MAX);
+    let widest_align = usize::MAX / 2 + 1;
+    let widest_aligned = usize::MAX & !(widest_align - 1);
+    assert_eq!(align_up(widest_aligned, widest_align), widest_aligned);
 
     // Already-aligned addresses
     assert_eq!(align_down(0x1000, 0x1000), 0x1000);

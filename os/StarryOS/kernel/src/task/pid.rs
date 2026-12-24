@@ -20,9 +20,14 @@ use axpoll::IoEvents;
 use axpoll_set::PollSet;
 
 use super::{
-    Cred, Process, ProcessCpuTime, ProcessData, ProcessGroup, Session, UserTaskRef, WeakUserTaskRef,
+    Cred, IoPriorityExit, IoPriorityTarget, Process, ProcessCpuTime, ProcessData, ProcessGroup,
+    Session, UserTaskRef, WeakUserTaskRef,
 };
-use crate::{StarryError, StarryResult, sync::RawSpinLock};
+use crate::{
+    StarryError, StarryResult,
+    namespace::{ROOT_USER_NS, UserNamespaceRef},
+    sync::RawSpinLock,
+};
 
 static NEXT_IDENTITY_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_NAMESPACE_ID: AtomicU64 = AtomicU64::new(1);
@@ -222,14 +227,9 @@ struct PidNamespaceState {
 /// Immutable namespace topology plus its synchronized number slots.
 pub struct PidNamespace {
     id: PidNamespaceId,
+    owner: UserNamespaceRef,
     level: u32,
     parent: Option<PidNamespaceRef>,
-    /// User namespace fixed when this PID namespace was created.
-    ///
-    /// Linux scopes whole-machine operations to `ns_capable(pid_ns->user_ns)`
-    /// rather than to the caller's current user namespace. The owner must be
-    /// captured here so later `setns`/capability changes cannot retarget it.
-    owner_user_ns: Arc<crate::sync::RawSpinLock<crate::namespace::UserNamespace>>,
     state: RawSpinLock<PidNamespaceState>,
     task_exit_event: PollSet,
 }
@@ -239,17 +239,13 @@ pub static ROOT_PID_NS: LazyLock<PidNamespaceRef> =
 
 impl PidNamespace {
     fn new_root() -> Self {
-        Self::new(
-            None,
-            PidNamespaceLifecycle::Active,
-            crate::namespace::ROOT_USER_NS.clone(),
-        )
+        Self::new(None, ROOT_USER_NS.clone(), PidNamespaceLifecycle::Active)
     }
 
     fn new(
         parent: Option<PidNamespaceRef>,
+        owner: UserNamespaceRef,
         lifecycle: PidNamespaceLifecycle,
-        owner_user_ns: Arc<crate::sync::RawSpinLock<crate::namespace::UserNamespace>>,
     ) -> Self {
         let level = parent.as_ref().map_or(0, |parent| {
             parent
@@ -259,9 +255,9 @@ impl PidNamespace {
         });
         Self {
             id: PidNamespaceId::allocate(),
+            owner,
             level,
             parent,
-            owner_user_ns,
             state: RawSpinLock::new(PidNamespaceState {
                 lifecycle,
                 init_identity: None,
@@ -274,24 +270,11 @@ impl PidNamespace {
         }
     }
 
-    #[cfg(test)]
-    pub fn new_child(parent: PidNamespaceRef) -> PidNamespaceRef {
-        let owner = parent.owner_user_ns.clone();
-        Self::new_child_with_owner(parent, owner)
-    }
-
-    /// Creates a child namespace owned by `owner`.
-    ///
-    /// `clone`/`unshare` with `NEWUSER|NEWPID` must construct the user namespace
-    /// first and pass it here; the caller's previous user namespace is wrong.
-    pub fn new_child_with_owner(
-        parent: PidNamespaceRef,
-        owner: Arc<crate::sync::RawSpinLock<crate::namespace::UserNamespace>>,
-    ) -> PidNamespaceRef {
+    pub(crate) fn new_child(parent: PidNamespaceRef, owner: UserNamespaceRef) -> PidNamespaceRef {
         Arc::new(Self::new(
             Some(parent),
-            PidNamespaceLifecycle::AwaitingInit,
             owner,
+            PidNamespaceLifecycle::AwaitingInit,
         ))
     }
 
@@ -327,13 +310,14 @@ impl PidNamespace {
 
     /// `ns_capable(pid_ns->user_ns, CAP_SYS_BOOT)` for the calling thread.
     pub fn capable_sys_boot(&self, thread: &crate::task::Thread) -> bool {
-        let namespaces = thread.proc_data.namespace_snapshot();
-        crate::namespace::ns_capable(
-            &self.owner_user_ns,
-            &namespaces.user_ns,
-            thread.cred().as_ref(),
-            linux_raw_sys::general::CAP_SYS_BOOT,
-        )
+        thread
+            .cred()
+            .has_cap_in(&self.owner, linux_raw_sys::general::CAP_SYS_BOOT)
+    }
+
+    /// The immutable user namespace governing this PID namespace.
+    pub(crate) fn user_namespace(&self) -> &UserNamespaceRef {
+        &self.owner
     }
 
     pub const fn id(&self) -> PidNamespaceId {
@@ -693,6 +677,7 @@ impl PidReservation {
             state: RawSpinLock::new(PidIdentityState {
                 publication: PidIdentityPublication::Reserved,
                 runtime: RuntimeTaskLink::Reserved,
+                io_priority_exit: None,
                 exit_path_pending: false,
                 thread_pidfd: None,
                 roles: 0,
@@ -780,6 +765,7 @@ struct ThreadPidfdBinding {
 struct PidIdentityState {
     publication: PidIdentityPublication,
     runtime: RuntimeTaskLink,
+    io_priority_exit: Option<IoPriorityExit>,
     /// The task detached its runtime link (early in `do_exit`) but its exit
     /// path has not finished the namespace-visible phases yet (zombie
     /// publication, parent notification, relation close). Modeled after
@@ -819,6 +805,7 @@ impl ProcessLifecycle {
 
 /// Immutable process-exit data retained until one consuming wait reaps it.
 pub(crate) struct ZombieSnapshot {
+    pub(crate) cgroup: crate::cgroup::MembershipSnapshot,
     pub(crate) cred: Arc<Cred>,
     pub(crate) nice: i32,
     pub(crate) ptrace_tracer: Option<PidSnapshot>,
@@ -925,6 +912,10 @@ impl PidIdentity {
         )
     }
 
+    pub(super) fn runtime_task_is_reserved(&self) -> bool {
+        matches!(self.state.lock_irqsave().runtime, RuntimeTaskLink::Reserved)
+    }
+
     pub fn attach_task(&self, task: &UserTaskRef) {
         let mut state = self.state.lock_irqsave();
         assert_eq!(state.publication, PidIdentityPublication::Published);
@@ -1011,6 +1002,24 @@ impl PidIdentity {
         };
     }
 
+    /// Resolves live/retired I/O observations under the runtime publication lock.
+    pub(crate) fn io_priority_target(&self) -> Option<IoPriorityTarget> {
+        let state = self.state.lock_irqsave();
+        if !self.has_role_locked::<Tid>(&state) {
+            return None;
+        }
+        match &state.runtime {
+            RuntimeTaskLink::Live(task) => {
+                task.upgrade().ok().flatten().map(IoPriorityTarget::Live)
+            }
+            RuntimeTaskLink::Exited => state
+                .io_priority_exit
+                .clone()
+                .map(IoPriorityTarget::Retired),
+            RuntimeTaskLink::Reserved => None,
+        }
+    }
+
     pub fn live_task(&self) -> Option<UserTaskRef> {
         let state = self.state.lock_irqsave();
         let RuntimeTaskLink::Live(task) = &state.runtime else {
@@ -1035,7 +1044,14 @@ impl PidIdentity {
     }
 
     pub fn mark_task_exited(self: &Arc<Self>) -> ExitPathLease {
-        {
+        self.mark_task_exited_with_io_priority(None)
+    }
+
+    pub(crate) fn mark_task_exited_with_io_priority(
+        self: &Arc<Self>,
+        io: Option<IoPriorityExit>,
+    ) -> ExitPathLease {
+        let previous = {
             let mut state = self.state.lock_irqsave();
             state.runtime = RuntimeTaskLink::Exited;
             // The runtime link detaches here, but the PID slot stays published
@@ -1044,7 +1060,9 @@ impl PidIdentity {
             // (and shutdown-wait membership) outlives this transition. The
             // returned lease owns that deferred detach.
             state.exit_path_pending = true;
-        }
+            core::mem::replace(&mut state.io_priority_exit, io)
+        };
+        drop(previous);
         ExitPathLease {
             identity: Some(self.clone()),
             tid_lease: None,
@@ -1108,9 +1126,12 @@ impl PidIdentity {
             return false;
         }
         state.runtime = RuntimeTaskLink::Live(task());
+        let previous = state.io_priority_exit.take();
         if let Some(thread_pidfd) = thread_pidfd {
             state.thread_pidfd = Some(thread_pidfd);
         }
+        drop(state);
+        drop(previous);
         true
     }
 
@@ -1183,6 +1204,18 @@ impl PidIdentity {
             return None;
         };
         process_data.upgrade()
+    }
+
+    pub(crate) fn cgroup_snapshot(&self) -> Option<crate::cgroup::MembershipSnapshot> {
+        let live = {
+            let state = self.state.lock_irqsave();
+            match &state.process_lifecycle {
+                ProcessLifecycle::Zombie(zombie) => return Some(zombie.cgroup.clone()),
+                ProcessLifecycle::Live(live) => live.upgrade(),
+                _ => None,
+            }
+        };
+        live.map(|process| process.cgroup_snapshot())
     }
 
     pub(crate) fn is_zombie(&self) -> bool {
@@ -1697,7 +1730,7 @@ fn pid_identity_state_machine_rules_hold_for_test() -> bool {
     let root_init_tid = root_init.acquire_role::<Tid>().unwrap();
     let root_init_tgid = root_init.acquire_role::<Tgid>().unwrap();
 
-    let child = PidNamespace::new_child(root.clone());
+    let child = PidNamespace::new_child(root.clone(), root.user_namespace().clone());
     let first = PidReservation::reserve(&child, PidReservationKind::ProcessLeader).unwrap();
     let first_root_number = first.number_in(&root).unwrap();
     let first_child_number = first.number_in(&child).unwrap();
@@ -2013,7 +2046,7 @@ mod tests {
     #[test]
     fn multi_namespace_reservation_drop_preserves_cyclic_cursors() {
         let (root, _root_init, _root_tid, _root_tgid) = root_process();
-        let child = PidNamespace::new_child(root.clone());
+        let child = PidNamespace::new_child(root.clone(), root.user_namespace().clone());
         let first = PidReservation::reserve(&child, PidReservationKind::ProcessLeader).unwrap();
         let root_number = first.number_in(&root).unwrap();
         let child_number = first.number_in(&child).unwrap();

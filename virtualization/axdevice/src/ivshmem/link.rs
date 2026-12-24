@@ -39,10 +39,10 @@ use ax_sync::RawSpinLock;
 
 use super::{
     SharedBarBacking,
-    backing::SharedBackingAllocator,
     doorbell::{Doorbell, DoorbellEvent, IvshmemEventSink},
     error::IvshmemError,
     layout::{IvshmemMemoryLayout, SectionDesc},
+    shared_memory::{SharedMemoryProvider, SharedMemoryRequest, SharedMemoryType},
 };
 
 /// The only doorbell vector supported by the current link profile.
@@ -133,6 +133,19 @@ pub enum Bar2CachePolicy {
     /// must provision a cache-coherent host and only attach managed guests
     /// that use compatible Normal Write-Back mappings.
     WriteBack,
+}
+
+impl Bar2CachePolicy {
+    /// Returns the shared-memory type this policy asks the provider for.
+    ///
+    /// The value is a request, not a fact: the grant derived from the storage a
+    /// provider hands over confirms what every alias really carries.
+    pub const fn memory_type(self) -> SharedMemoryType {
+        match self {
+            Self::NonCacheable => SharedMemoryType::NonCacheable,
+            Self::WriteBack => SharedMemoryType::WriteBack,
+        }
+    }
 }
 
 /// Layout parameters of one link, identical across all its reservations.
@@ -432,6 +445,19 @@ impl LinkProfile {
     pub const fn message_lanes(self) -> bool {
         self.message_lanes
     }
+
+    /// Returns the shared-memory request this profile submits to its provider.
+    ///
+    /// Only the derived sections are requested: the power-of-two BAR2 size
+    /// exists for address decoding, not for storage, so the reserved tail beyond
+    /// the sections is never allocated and never mapped.
+    pub const fn shared_memory_request(self) -> SharedMemoryRequest {
+        SharedMemoryRequest::new(
+            self.sections_size,
+            0x1000,
+            self.bar2_cache_policy.memory_type(),
+        )
+    }
 }
 
 /// Monotonic lifetime counter of one link object.
@@ -575,7 +601,8 @@ pub struct IvshmemLink {
     /// replacement. The initial nonzero value distinguishes a live observed
     /// generation from never-initialized guest state.
     peer_epochs: RawSpinLock<[u64; PEER_SLOT_CAPACITY]>,
-    allocator: Arc<dyn SharedBackingAllocator>,
+    /// Host memory provider every lifecycle of this link asks for its backing.
+    provider: Arc<dyn SharedMemoryProvider>,
     ignored_doorbell: IgnoredDoorbellCounters,
     /// Registry entry that owns this link; pruning an idle link needs it.
     table: Weak<LinkTable>,
@@ -585,7 +612,7 @@ impl IvshmemLink {
     fn new(
         id: LinkId,
         profile: LinkProfile,
-        allocator: Arc<dyn SharedBackingAllocator>,
+        provider: Arc<dyn SharedMemoryProvider>,
         table: &Arc<LinkTable>,
     ) -> Result<Self, IvshmemError> {
         let layout = IvshmemMemoryLayout::derive(profile.bar2_size(), profile)?;
@@ -597,7 +624,7 @@ impl IvshmemLink {
                 generation: LinkGeneration::initial(),
             }),
             peer_epochs: RawSpinLock::new([1; PEER_SLOT_CAPACITY]),
-            allocator,
+            provider,
             ignored_doorbell: IgnoredDoorbellCounters::default(),
             table: Arc::downgrade(table),
         })
@@ -829,12 +856,13 @@ impl IvshmemLink {
         }
 
         let peers = self.vacant_peers(peer)?;
-        // Only the derived sections are allocated: the power-of-two BAR2 size
+        // Only the derived sections are requested: the power-of-two BAR2 size
         // exists for address decoding, not for storage. A 100-peer message-lane
-        // profile therefore reserves about 154 MiB instead of 256 MiB.
+        // profile therefore reserves about 154 MiB instead of 256 MiB, and the
+        // reserved tail is never allocated.
         let backing = Arc::new(SharedBarBacking::try_new(
-            self.profile.sections_size(),
-            Arc::clone(&self.allocator),
+            self.profile.shared_memory_request(),
+            self.provider.as_ref(),
         )?);
 
         let mut state = self.state.lock_irqsave();
@@ -844,6 +872,11 @@ impl IvshmemLink {
         };
         if let Some(result) = active_result {
             drop(state);
+            // Another caller activated the link meanwhile, so this candidate was
+            // never published: no peer, no stage-2 plan and no doorbell ever saw
+            // its addresses, and retiring it returns the storage instead of
+            // keeping a never-published run quarantined.
+            retire_unpublished(backing, self.id);
             return result;
         }
         let generation = match &*state {
@@ -851,11 +884,21 @@ impl IvshmemLink {
             LinkState::Active { .. } => unreachable!("active state was handled above"),
         };
         let epochs = self.peer_epoch_snapshot();
-        for peer in 0..self.profile.max_peers() {
-            let offset = self
-                .layout
-                .peer_epoch_offset(PeerId::new(peer), self.profile.max_peers())?;
-            backing.write_u64_release(offset, epochs[usize::from(peer)])?;
+        let published = (|| -> Result<(), IvshmemError> {
+            for peer in 0..self.profile.max_peers() {
+                let offset = self
+                    .layout
+                    .peer_epoch_offset(PeerId::new(peer), self.profile.max_peers())?;
+                backing.write_u64_release(offset, epochs[usize::from(peer)])?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = published {
+            // The candidate never became the link's backing, so its storage goes
+            // back before the failure reaches the caller.
+            drop(state);
+            retire_unpublished(backing, self.id);
+            return Err(error);
         }
         *state = LinkState::Active {
             generation,
@@ -1017,7 +1060,7 @@ impl IvshmemLink {
         };
         self.prune_if_idle();
         if let Some(backing) = ended {
-            backing.zero();
+            backing.end_link();
         }
         if let Some((sinks, epoch)) = epoch_change {
             self.notify_epoch_change(sinks, peer, epoch);
@@ -1195,14 +1238,14 @@ impl IvshmemLink {
                 *slot = PeerSlot::Vacant;
             }
             let ended = self.maybe_deactivate(&mut state, &generation);
-            // An ended lifecycle retires its whole backing, so no survivor can
-            // observe this epoch through it.
+            // An ended lifecycle stops publishing to its backing, so no survivor
+            // can observe this epoch through it.
             let epoch_change = if ended.is_some() { None } else { epoch_change };
             (ended, epoch_change)
         };
         self.prune_if_idle();
         if let Some(backing) = ended {
-            backing.zero();
+            backing.end_link();
         }
         if let Some((sinks, epoch)) = epoch_change {
             self.notify_epoch_change(sinks, peer, epoch);
@@ -1218,6 +1261,30 @@ impl IvshmemLink {
             return;
         };
         table.prune_idle_entry(self.id);
+    }
+
+    /// Releases the backing of a link that never became visible in a registry.
+    ///
+    /// Only a configuration candidate that lost the activation race reaches
+    /// this: no peer is attached, no stage-2 plan exists and no doorbell was
+    /// delivered, so the storage may go back instead of being kept behind a link
+    /// object that is about to drop.
+    fn retire_unpublished_backing(&self) {
+        let backing = {
+            let mut state = self.state.lock_irqsave();
+            match core::mem::replace(
+                &mut *state,
+                LinkState::Inactive {
+                    generation: LinkGeneration::initial(),
+                },
+            ) {
+                LinkState::Active { backing, .. } => Some(backing),
+                LinkState::Inactive { .. } => None,
+            }
+        };
+        if let Some(backing) = backing {
+            retire_unpublished(backing, self.id);
+        }
     }
 
     fn advance_epoch(&self, peer: PeerId) -> Result<u64, IvshmemError> {
@@ -1285,6 +1352,9 @@ impl IvshmemLink {
     /// Ends the lifecycle when the last reservation and attachment are gone:
     /// the backing is detached for zeroing outside the lifecycle lock, the
     /// peer table resets for the next lifecycle, and the generation advances.
+    ///
+    /// After detachment, final release waits for the VM's translation pins
+    /// and any outstanding host accessors to leave.
     fn maybe_deactivate(
         &self,
         state: &mut LinkState,
@@ -1314,6 +1384,29 @@ impl IvshmemLink {
         } else {
             None
         }
+    }
+}
+
+/// Returns a link backing candidate that was never published to its provider.
+///
+/// Only a construction failure and the loser of an activation race reach this
+/// path: no peer, no doorbell and no stage-2 plan ever received the candidate's
+/// addresses, so nothing can still reach the bytes and the storage may go back.
+/// A published backing never comes here, because only the control side may give
+/// one back with the retirement evidence for every guest mapping and device
+/// transaction.
+fn retire_unpublished(backing: Arc<SharedBarBacking>, link: LinkId) {
+    let Ok(backing) = Arc::try_unwrap(backing) else {
+        warn!(
+            "ivshmem link {link} kept a never-published backing candidate: another owner still \
+             holds it"
+        );
+        return;
+    };
+    // SAFETY: this call created the candidate and never made it the link's
+    // backing, so no peer, plan, vCPU or device ever reached its bytes.
+    if let Err(error) = unsafe { backing.retire() } {
+        warn!("ivshmem link {link} could not retire a never-published backing candidate: {error}");
     }
 }
 
@@ -1498,7 +1591,7 @@ impl fmt::Debug for PeerAttachment {
 /// `registry -> link` order; runtime BAR access never touches the registry.
 pub struct IvshmemLinkRegistry {
     table: Arc<LinkTable>,
-    allocator: Arc<dyn SharedBackingAllocator>,
+    provider: Arc<dyn SharedMemoryProvider>,
 }
 
 /// One registry-wide link index.
@@ -1533,24 +1626,24 @@ impl LinkTable {
             }
             links.remove(&id)
         };
-        // The entry is released outside the registry lock so its allocator and
+        // The entry is dropped outside the registry lock so its provider and
         // epoch fields cannot run user code while lookups are blocked.
         drop(removed);
     }
 }
 
 impl IvshmemLinkRegistry {
-    /// Creates an empty registry over the given backing allocator.
+    /// Creates an empty registry over the given shared-memory provider.
     ///
-    /// Every link created through this registry reserves its shared memory
-    /// through `allocator`; the allocator must outlive all links, which the
+    /// Every link created through this registry requests its shared memory
+    /// through `provider`; the provider must outlive all links, which the
     /// registry guarantees by holding one clone itself.
-    pub fn new(allocator: Arc<dyn SharedBackingAllocator>) -> Self {
+    pub fn new(provider: Arc<dyn SharedMemoryProvider>) -> Self {
         Self {
             table: Arc::new(LinkTable {
                 links: RawSpinLock::new(BTreeMap::new()),
             }),
-            allocator,
+            provider,
         }
     }
 
@@ -1620,21 +1713,25 @@ impl IvshmemLinkRegistry {
         let candidate = Arc::new(IvshmemLink::new(
             id,
             profile,
-            Arc::clone(&self.allocator),
+            Arc::clone(&self.provider),
             &self.table,
         )?);
         candidate.reserve_peer(peer)?;
-        let (link, already_reserved) = {
+        let (link, lost_candidate) = {
             let mut links = self.table.links.lock_irqsave();
             match links.get(&id).cloned() {
-                Some(link) => (link, false),
+                Some(link) => (link, Some(candidate)),
                 None => {
                     links.insert(id, Arc::clone(&candidate));
-                    (candidate, true)
+                    (candidate, None)
                 }
             }
         };
-        if !already_reserved {
+        if let Some(candidate) = lost_candidate {
+            // This candidate lost the activation race and never becomes visible
+            // in the registry, so its backing was never published to a peer or a
+            // plan: drain it before the profile check may drop the link.
+            candidate.retire_unpublished_backing();
             check_profile(&link)?;
             link.reserve_peer(peer)?;
         }
@@ -1667,13 +1764,13 @@ mod tests {
     use super::*;
     use crate::ivshmem::{
         IvshmemRegisters, SHARED_MEMORY_SIZE,
-        backing::{TestAllocator, test_allocator},
+        backing::{TestMemoryProvider, test_provider},
     };
 
     const MAX_PEERS: u16 = 2;
 
     fn registry() -> IvshmemLinkRegistry {
-        IvshmemLinkRegistry::new(test_allocator())
+        IvshmemLinkRegistry::new(test_provider())
     }
 
     /// Records every delivered event for routing assertions.
@@ -1883,7 +1980,8 @@ mod tests {
 
     #[test]
     fn a_finished_lifecycle_zeroes_its_backing_and_reallocates_it() {
-        let registry = registry();
+        let provider = Arc::new(TestMemoryProvider::default());
+        let registry = IvshmemLinkRegistry::new(provider.clone());
         let peer = registry.reserve(1, 0).unwrap();
         let stale = peer.link().backing().unwrap();
         stale.write(0, 4, 0xa5a5_a5a5).unwrap();
@@ -1897,6 +1995,13 @@ mod tests {
         assert_eq!(fresh.read(0x40, 8).unwrap(), 0);
         fresh.write(0x80, 8, 0x5555_6666_7777_8888).unwrap();
         assert_eq!(stale.read(0x80, 8).unwrap(), 0);
+        assert_eq!(provider.live_allocations(), 2);
+        drop(stale);
+        assert_eq!(provider.live_allocations(), 1);
+        drop(recreated);
+        assert_eq!(provider.live_allocations(), 1);
+        drop(fresh);
+        assert_eq!(provider.live_allocations(), 0);
     }
 
     #[test]
@@ -2178,8 +2283,8 @@ mod tests {
 
     #[test]
     fn an_idle_link_is_pruned_from_the_registry() {
-        let allocator = Arc::new(TestAllocator::default());
-        let registry = IvshmemLinkRegistry::new(allocator.clone());
+        let provider = Arc::new(TestMemoryProvider::default());
+        let registry = IvshmemLinkRegistry::new(provider.clone());
 
         let first = registry.reserve(1, 0).unwrap();
         let first_backing = first.link().backing().unwrap();
@@ -2222,12 +2327,12 @@ mod tests {
         // Every activation allocated the exact section extent of the profile.
         let expected = LinkProfile::baseline().sections_size();
         assert!(
-            allocator
+            provider
                 .allocated_sizes()
                 .iter()
                 .all(|size| *size == expected)
         );
-        assert!(!allocator.allocated_sizes().is_empty());
+        assert!(!provider.allocated_sizes().is_empty());
     }
 
     #[test]
@@ -2840,8 +2945,8 @@ mod tests {
             MAX_RAW_BAR2_SIZE
         );
 
-        let allocator = Arc::new(TestAllocator::default());
-        let registry = IvshmemLinkRegistry::new(allocator.clone());
+        let provider = Arc::new(TestMemoryProvider::default());
+        let registry = IvshmemLinkRegistry::new(provider.clone());
         assert_eq!(
             registry
                 .reserve_with_profile(1, 2, row_fixture)
@@ -2854,14 +2959,38 @@ mod tests {
         assert!(LinkProfile::new(2, 0, 0x0100_0000).is_err());
         assert!(LinkProfile::new(2, u64::MAX - 0xfff, 0x1000).is_err());
         assert!(LinkProfile::new(2, 0, u64::MAX - 0xfff).is_err());
-        assert!(allocator.allocated_sizes().is_empty());
+        assert!(provider.allocated_sizes().is_empty());
+    }
+
+    #[test]
+    fn a_candidate_that_never_becomes_visible_returns_its_backing() {
+        let provider = Arc::new(TestMemoryProvider::default());
+        let table = Arc::new(LinkTable {
+            links: RawSpinLock::new(BTreeMap::new()),
+        });
+        let provider_for_link: Arc<dyn SharedMemoryProvider> = provider.clone();
+        let candidate = IvshmemLink::new(
+            LinkId::new(7),
+            LinkProfile::baseline(),
+            provider_for_link,
+            &table,
+        )
+        .unwrap();
+        candidate.reserve_peer(PeerId::new(0)).unwrap();
+        assert_eq!(provider.live_allocations(), 1);
+
+        // A candidate that lost the registry race is dropped without ever being
+        // visible, so the frames it acquired are never published to a peer and
+        // go back to the provider instead of being kept behind.
+        candidate.retire_unpublished_backing();
+        assert_eq!(provider.live_allocations(), 0);
     }
 
     #[test]
     fn failed_first_allocation_does_not_publish_the_requested_profile() {
-        let allocator = Arc::new(TestAllocator::default());
-        let registry = IvshmemLinkRegistry::new(allocator.clone());
-        allocator.fail_next_allocation();
+        let provider = Arc::new(TestMemoryProvider::default());
+        let registry = IvshmemLinkRegistry::new(provider.clone());
+        provider.fail_next_allocation();
 
         assert!(matches!(
             registry.reserve_with_profile(1, 0, LinkProfile::new(1, 0, 0x1000).unwrap()),
@@ -2873,13 +3002,13 @@ mod tests {
             .unwrap();
         assert_eq!(reservation.link().profile().output_size(), 0x2000);
         // The backing covers the state page plus the single output section.
-        assert_eq!(allocator.allocated_sizes(), vec![0x3000]);
+        assert_eq!(provider.allocated_sizes(), vec![0x3000]);
     }
 
     #[test]
     fn creation_and_reactivation_allocate_the_same_profile_size() {
-        let allocator = Arc::new(TestAllocator::default());
-        let registry = IvshmemLinkRegistry::new(allocator.clone());
+        let provider = Arc::new(TestMemoryProvider::default());
+        let registry = IvshmemLinkRegistry::new(provider.clone());
         let profile = LinkProfile::new(2, 0, 0x7000).unwrap();
 
         let first = registry.reserve_with_profile(1, 0, profile).unwrap();
@@ -2891,7 +3020,7 @@ mod tests {
         assert_eq!(second.link().bar2_size(), profile.bar2_size());
         assert_eq!(second.link().layout().bar2_size(), profile.bar2_size());
         assert_eq!(
-            allocator.allocated_sizes(),
+            provider.allocated_sizes(),
             vec![profile.sections_size(), profile.sections_size()]
         );
         assert_eq!(profile.sections_size(), 0x1000 + 2 * 0x7000);

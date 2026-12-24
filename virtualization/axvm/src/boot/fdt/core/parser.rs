@@ -21,20 +21,20 @@ use std::{
     vec::Vec,
 };
 
-use axvmconfig::{
-    GuestConfig, GuestType, HostDeviceAssignment, ReservedAddressConfig, VmMemConfig,
-    VmMemMappingType,
-};
-use fdt_edit::{Fdt, Node, NodeType, PciRange, PciSpace};
+use axvmconfig::{GuestConfig, GuestProfile, HostDeviceAssignment, ReservedAddressConfig};
+use fdt_edit::{Fdt, Node, PciRange, PciSpace};
 
-use super::policy::DecodedInterrupt;
+use super::{
+    policy::DecodedInterrupt,
+    registers::{cpu_pci_ranges, cpu_registers},
+};
 use crate::{config::*, *};
 
 const PAGE_SIZE_4K: usize = 0x1000;
 
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub fn try_get_host_fdt() -> Option<&'static [u8]> {
-    let bootarg = super::super::host_fdt_bootarg();
+    let bootarg = super::super::host_fdt_bootarg()?;
     if bootarg == 0 {
         warn!("Boot argument does not contain a host FDT pointer");
         return None;
@@ -44,6 +44,49 @@ pub fn try_get_host_fdt() -> Option<&'static [u8]> {
     super::tree::host_fdt_bytes_from_ptr(fdt_vaddr.as_ptr()).inspect(|bytes| {
         trace!("Host FDT size: 0x{:x}", bytes.len());
     })
+}
+
+/// Resolve the single-channel SCMI doorbell from host firmware only. The
+/// matching identity-mapped mailbox must be part of this VM's assignments.
+#[cfg(any(target_arch = "aarch64", test))]
+pub(crate) fn assigned_scmi_smc(host: &Fdt, devices: &[HostDeviceAssignment]) -> Option<u32> {
+    let mut calls = host.iter_node_ids().filter_map(|id| {
+        let node = host.node(id)?;
+        if !super::device::node_enabled(host, id)
+            || !node.compatibles().any(|name| name == "arm,scmi-smc")
+        {
+            return None;
+        }
+        let function = node.get_property("arm,smc-id")?.get_u32()?;
+        let mut channels = node.get_property("shmem")?.get_u32_iter();
+        let mailbox_id = host.get_by_phandle_id(channels.next()?.into())?;
+        let path = host.path_of(mailbox_id);
+        if channels.next().is_some()
+            || !super::device::node_enabled(host, mailbox_id)
+            || !host
+                .node(mailbox_id)?
+                .compatibles()
+                .any(|name| name == "arm,scmi-shmem")
+        {
+            return None;
+        }
+        let registers = cpu_registers(host, mailbox_id).ok()?;
+        let [range] = registers.as_slice() else {
+            return None;
+        };
+        devices
+            .iter()
+            .any(|device| {
+                device.name == path
+                    && device.base_gpa == device.base_hpa
+                    && device.base_hpa as u64 == range.start
+                    && device.length as u64 == range.end - range.start
+                    && device.length != 0
+            })
+            .then_some(function)
+    });
+    let function = calls.next()?;
+    calls.next().is_none().then_some(function)
 }
 
 pub fn setup_guest_fdt_from_vmm(
@@ -81,7 +124,7 @@ pub fn setup_guest_fdt_from_vmm(
         .filter(|name| name.as_str() != "/")
         .cloned()
         .collect::<Vec<_>>();
-    let base_is_root = crate_config.base.guest_type == GuestType::Passthrough
+    let base_is_root = crate_config.base.guest_type == GuestProfile::Passthrough
         && vm_cfg
             .pass_through_devices()
             .iter()
@@ -138,6 +181,12 @@ pub fn setup_guest_fdt_from_vmm(
         Vec::new()
     };
     selected_device_names.extend(appended_device_names);
+    let native_power_grant = vm_cfg.native_power_grant().cloned();
+    let protected_power_providers = if native_power_grant.is_none() {
+        host_owned_power_provider_paths(&fdt)?
+    } else {
+        Vec::new()
+    };
     reserve_excluded_device_ranges(vm_cfg, crate_config, fdt_bytes)?;
     let excluded_device_paths = vm_cfg
         .excluded_devices()
@@ -150,22 +199,254 @@ pub fn setup_guest_fdt_from_vmm(
         &excluded_device_paths,
         &fdt,
     )?;
-    super::create::create_guest_fdt(
+    let mediated_voltage_domains = if native_power_grant.is_none()
+        && vm_cfg.uses_passthrough_address_space()
+        && rdif_cpufreq::native::voltage_domain_proxy().is_some()
+    {
+        rdif_cpufreq::native::native_power_resources()
+            .map(|manifest| manifest.voltage_domains)
+            .filter(|domains| !domains.is_empty())
+    } else {
+        None
+    };
+    let mut assigned_voltage_domains = Vec::new();
+    let dtb = super::create::create_guest_fdt_with_protected_providers(
         &fdt,
         &passthrough_device_names,
         crate_config,
         &excluded_device_paths,
+        native_power_grant.as_ref(),
+        super::create::ProtectedPowerProjection {
+            protected_paths: &protected_power_providers,
+            mediated_voltage_domains: mediated_voltage_domains.as_deref(),
+            assigned_voltage_domains: &mut assigned_voltage_domains,
+        },
+    )?;
+    vm_cfg.set_mediated_voltage_domains(assigned_voltage_domains);
+    if native_power_grant.is_none() {
+        vm_cfg.set_scmi_allowed_clock_ids(collect_scmi_allowed_clock_ids(
+            &fdt,
+            &dtb,
+            &protected_power_providers,
+        )?);
+    }
+    Ok(dtb)
+}
+
+fn host_fdt_has_scmi_channel(fdt: &Fdt) -> bool {
+    fdt.iter_node_ids().any(|node_id| {
+        fdt.node(node_id).is_some_and(|node| {
+            node.compatibles().any(|compatible| {
+                compatible == "arm,scmi-smc"
+                    || compatible.starts_with("arm,scmi")
+                    || compatible == "qcom,scmi-smc"
+            }) || node.get_property("arm,smc-id").is_some()
+        })
+    })
+}
+
+/// Validates the platform native power protection manifest before any guest
+/// firmware or device plan is built. In builds that compile the protected
+/// SCMI mediation path, a host exposing an SCMI firmware channel without a
+/// structurally complete manifest must fail closed instead of falling back to
+/// raw passthrough mappings. Builds that do not compile that capability retain
+/// their legacy unmediated guest firmware behavior.
+pub fn validate_native_power_protection(
+    host_fdt: &Fdt,
+) -> AxVmResult<Option<rdif_cpufreq::native::NativePowerResources>> {
+    validate_native_power_protection_with_capability(
+        host_fdt,
+        rdif_cpufreq::native::native_power_protection_compiled(),
     )
+}
+
+fn validate_native_power_protection_with_capability(
+    host_fdt: &Fdt,
+    protection_compiled: bool,
+) -> AxVmResult<Option<rdif_cpufreq::native::NativePowerResources>> {
+    match rdif_cpufreq::native::native_power_resources() {
+        Some(manifest) => {
+            manifest
+                .validate_structure()
+                .map_err(AxVmError::invalid_config)?;
+            Ok(Some(manifest))
+        }
+        None if protection_compiled && host_fdt_has_scmi_channel(host_fdt) => {
+            Err(AxVmError::unsupported(
+                "native power resource protection",
+                "host SCMI firmware channel has no complete native power resource manifest",
+            ))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Returns host-owned native power provider paths that must remain descriptive
+/// in non-owner guest firmware. Their mutable MMIO windows are punched out of
+/// stage-2 by the AArch64 plan and their firmware resource properties are
+/// stripped before publishing the guest DTB; dependencies on these nodes stay
+/// resolvable without granting guest drivers raw control.
+pub(crate) fn host_owned_power_provider_paths(fdt: &Fdt) -> AxVmResult<Vec<String>> {
+    let Some(manifest) = validate_native_power_protection(fdt)? else {
+        return Ok(Vec::new());
+    };
+    let proxy_available = rdif_cpufreq::native::scmi_proxy().is_some();
+    let mut paths = Vec::new();
+    for provider in &manifest.providers {
+        if provider.firmware_channel.is_some() && proxy_available {
+            // The mediated SCMI provider remains visible; its private shmem
+            // window is supplied by a HostReplacement device.
+            continue;
+        }
+        if fdt.get_by_path_id(&provider.path).is_some() && !paths.contains(&provider.path) {
+            paths.push(provider.path.clone());
+        }
+    }
+    if !proxy_available {
+        for channel in &manifest.firmware_channels {
+            if !channel.node_path.is_empty()
+                && fdt.get_by_path_id(&channel.node_path).is_some()
+                && !paths.contains(&channel.node_path)
+            {
+                paths.push(channel.node_path.clone());
+            }
+            if let Some(node_id) = fdt.get_by_path_id(&channel.node_path)
+                && let Some(shmem_phandle) = fdt
+                    .node(node_id)
+                    .and_then(|node| node.get_property("shmem"))
+                    .and_then(|property| property.get_u32_iter().next())
+                && let Some(shmem_node) = fdt.get_by_phandle(shmem_phandle.into())
+            {
+                let shmem_path = shmem_node.path();
+                if !paths.contains(&shmem_path) {
+                    paths.push(shmem_path);
+                }
+            }
+        }
+    }
+    Ok(paths)
+}
+
+/// Collects SCMI clock resource identifiers referenced by non-CPU guest nodes
+/// in the finalized guest firmware. These identifiers form the per-VM host
+/// proxy whitelist.
+fn collect_scmi_allowed_clock_ids(
+    host_fdt: &Fdt,
+    guest_dtb: &[u8],
+    protected_power_providers: &[String],
+) -> AxVmResult<Vec<u32>> {
+    let guest = Fdt::from_bytes(guest_dtb).map_err(|error| {
+        ax_err_type!(
+            InvalidData,
+            format!("Failed to parse generated guest DTB for SCMI mediation: {error:#?}")
+        )
+    })?;
+    let mut scmi_clock_phandles = Vec::new();
+    for node_id in host_fdt.iter_node_ids() {
+        let Some(node) = host_fdt.node(node_id) else {
+            continue;
+        };
+        let is_scmi = node
+            .compatibles()
+            .any(|compatible| compatible == "arm,scmi-smc" || compatible.starts_with("arm,scmi"));
+        if !is_scmi {
+            continue;
+        }
+        for child in node.children() {
+            let Some(child_node) = host_fdt.node(*child) else {
+                continue;
+            };
+            if child_node
+                .get_property("reg")
+                .and_then(|property| property.get_u32())
+                == Some(0x14)
+                && child_node.get_property("#clock-cells").is_some()
+                && let Some(phandle) = super::tree::checked_node_phandle(child_node)?
+            {
+                scmi_clock_phandles.push(phandle);
+            }
+        }
+    }
+    if scmi_clock_phandles.is_empty() {
+        return Ok(Vec::new());
+    }
+    let guest_handles = super::references::phandle_index(&guest)?;
+    let mut allowed = Vec::new();
+    for node_id in guest.iter_node_ids() {
+        let path = guest.path_of(node_id);
+        if path.starts_with("/cpus/cpu@") || !super::device::node_enabled(&guest, node_id) {
+            continue;
+        }
+        if protected_power_providers.iter().any(|provider| {
+            path == *provider
+                || path
+                    .strip_prefix(provider)
+                    .is_some_and(|suffix| suffix.starts_with('/'))
+        }) {
+            continue;
+        }
+        let Some(view) = guest.view_typed(node_id) else {
+            continue;
+        };
+        let scmi_clock_ids = view
+            .clocks()
+            .into_iter()
+            .filter(|clock| scmi_clock_phandles.contains(&clock.phandle.raw()))
+            .filter_map(|clock| clock.specifier.first().copied())
+            .collect::<Vec<_>>();
+        if scmi_clock_ids.is_empty() {
+            continue;
+        }
+        // A guest node may reference a host-owned provider descriptively (for
+        // example an MMC controller's host-managed slot supply). That does not
+        // transfer ownership of the node's own clocks, which stay bounded by
+        // the per-VM whitelist and the proxy's globally protected clock set.
+        // Still fail closed on malformed references in the guest firmware.
+        if has_unresolved_reference(&guest, &guest_handles, node_id) {
+            continue;
+        }
+        for clock_id in scmi_clock_ids {
+            if !allowed.contains(&clock_id) {
+                allowed.push(clock_id);
+            }
+        }
+    }
+    allowed.sort_unstable();
+    Ok(allowed)
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+pub(crate) fn configure_explicit_scmi_whitelist(
+    host_fdt: &Fdt,
+    guest_dtb: &[u8],
+    vm_cfg: &mut AxVMConfig,
+) -> AxVmResult<()> {
+    if vm_cfg.native_power_grant().is_none() {
+        let protected = host_owned_power_provider_paths(host_fdt)?;
+        let allowed = collect_scmi_allowed_clock_ids(host_fdt, guest_dtb, &protected)?;
+        vm_cfg.set_scmi_allowed_clock_ids(allowed);
+    }
+    Ok(())
+}
+
+fn has_unresolved_reference(
+    guest: &Fdt,
+    handles: &std::collections::BTreeMap<u32, usize>,
+    node_id: usize,
+) -> bool {
+    let Some(node) = guest.node(node_id) else {
+        return false;
+    };
+    for property in node.properties() {
+        if super::references::reference_offsets(guest, handles, node_id, property).is_err() {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_reserved_memory_path(node_path: &str) -> bool {
     node_path == "/reserved-memory" || node_path.starts_with("/reserved-memory/")
-}
-
-fn overlaps_memory_region(lhs_gpa: usize, lhs_size: usize, rhs: &VmMemConfig) -> bool {
-    let lhs_end = lhs_gpa.saturating_add(lhs_size);
-    let rhs_end = rhs.gpa.saturating_add(rhs.size);
-    lhs_gpa < rhs_end && rhs.gpa < lhs_end
 }
 
 fn align_down_4k(value: usize) -> usize {
@@ -191,14 +472,6 @@ fn align_reserved_region_4k(gpa: usize, size: usize) -> Option<(usize, usize)> {
     let aligned_size = aligned_end.saturating_sub(aligned_gpa);
 
     (aligned_size > 0).then_some((aligned_gpa, aligned_size))
-}
-
-fn reserved_memory_regions(crate_cfg: &GuestConfig) -> impl Iterator<Item = &VmMemConfig> {
-    crate_cfg
-        .kernel
-        .memory_regions
-        .iter()
-        .filter(|region| region.map_type == VmMemMappingType::MapReserved)
 }
 
 fn excluded_device_paths(vm_cfg: &AxVMConfig, crate_cfg: &GuestConfig) -> Vec<String> {
@@ -267,19 +540,6 @@ fn push_reserved_address_range(
     ranges.push(merged);
 }
 
-fn node_regs(fdt: &Fdt, node_id: usize) -> Vec<fdt_edit::RegFixed> {
-    fdt.view_typed(node_id)
-        .map(|node| node.regs())
-        .unwrap_or_default()
-}
-
-fn node_pci_ranges(fdt: &Fdt, node_id: usize) -> Vec<PciRange> {
-    match fdt.view_typed(node_id) {
-        Some(NodeType::Pci(pci)) => pci.ranges().unwrap_or_default(),
-        _ => Vec::new(),
-    }
-}
-
 pub fn reserve_excluded_device_ranges(
     vm_cfg: &mut AxVMConfig,
     crate_cfg: &GuestConfig,
@@ -309,15 +569,15 @@ pub fn reserve_excluded_device_ranges(
         }
 
         exclude_node_interrupt_sources(vm_cfg, &fdt, node_id, decode_interrupt);
-        for reg in node_regs(&fdt, node_id) {
+        for reg in cpu_registers(&fdt, node_id)? {
             push_reserved_address_range(
                 &mut reserved_ranges,
                 &node_path,
-                reg.address as usize,
-                reg.size.unwrap_or(0) as usize,
+                reg.start as usize,
+                (reg.end - reg.start) as usize,
             );
         }
-        for range in node_pci_ranges(&fdt, node_id) {
+        for range in cpu_pci_ranges(&fdt, node_id)? {
             push_reserved_address_range(
                 &mut reserved_ranges,
                 &node_path,
@@ -422,47 +682,25 @@ fn is_partition_like_node(node: &Node, node_path: &str) -> bool {
         || node_path.contains("/partitions/")
 }
 
-fn should_skip_passthrough_node(
-    fdt: &Fdt,
-    node_id: usize,
+fn overlaps_guest_memory(
     node: &Node,
-    node_path: &str,
-    reserved_regions: &[VmMemConfig],
+    registers: &[core::ops::Range<u64>],
+    config: &GuestConfig,
 ) -> bool {
-    if !is_memory_like_compatible(node) {
-        return false;
-    }
-
-    for reg in node_regs(fdt, node_id) {
-        let gpa = reg.address as usize;
-        let size = reg.size.unwrap_or(0) as usize;
-        if size == 0 {
-            continue;
-        }
-
-        if let Some(region) = reserved_regions
-            .iter()
-            .find(|region| overlaps_memory_region(gpa, size, region))
-        {
-            debug!(
-                "Skipping passthrough node {} [{:#x}~{:#x}] because memory-like compatible \
-                 overlaps reserved region [{:#x}~{:#x}]",
-                node_path,
-                gpa,
-                gpa + size,
-                region.gpa,
-                region.gpa + region.size
-            );
-            return true;
-        }
-    }
-
-    false
+    is_memory_like_compatible(node)
+        && registers.iter().any(|reg| {
+            config
+                .kernel
+                .memory_regions
+                .iter()
+                .filter_map(|region| region.fixed_range())
+                .any(|(base, end)| reg.start < end && base < reg.end)
+        })
 }
 
-pub fn parse_reserved_memory_regions(crate_cfg: &GuestConfig, dtb: &[u8]) -> AxVmResult {
+pub(super) fn validate_reserved_memory(dtb: &[u8]) -> AxVmResult {
     let tree = super::tree::FdtTree::from_bytes(dtb)?;
-    super::reserved::validate_configured(tree.inner(), crate_cfg)
+    super::reserved::validate(tree.inner())
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
@@ -703,7 +941,6 @@ pub fn parse_passthrough_devices_address(
         .into_iter()
         .collect::<BTreeSet<_>>();
     vm_cfg.clear_pass_through_devices();
-    let reserved_regions: Vec<VmMemConfig> = reserved_memory_regions(crate_cfg).cloned().collect();
 
     for node_id in fdt.iter_node_ids() {
         let Some(node) = fdt.node(node_id) else {
@@ -720,39 +957,27 @@ pub fn parse_passthrough_devices_address(
             continue;
         }
 
-        if is_partition_like_node(node, &node_path)
-            || should_skip_passthrough_node(&fdt, node_id, node, &node_path, &reserved_regions)
-        {
+        if is_partition_like_node(node, &node_path) {
             continue;
         }
-
-        let node_name = node.name();
-        if node_name.starts_with("pcie@") || node_name.contains("pci") {
-            for (index, range) in node_pci_ranges(&fdt, node_id).iter().enumerate() {
+        let registers = cpu_registers(&fdt, node_id)?;
+        if overlaps_guest_memory(node, &registers, crate_cfg) {
+            continue;
+        }
+        if node.is_pci() {
+            for (index, range) in cpu_pci_ranges(&fdt, node_id)?.iter().enumerate() {
                 add_pci_ranges_config(vm_cfg, &node_path, range, index);
             }
-
-            for (index, reg) in node_regs(&fdt, node_id).iter().enumerate() {
-                add_device_address_config(
-                    vm_cfg,
-                    &node_path,
-                    reg.address as usize,
-                    reg.size.unwrap_or(0) as usize,
-                    index,
-                    Some("ecam"),
-                );
-            }
-        } else {
-            for (index, reg) in node_regs(&fdt, node_id).iter().enumerate() {
-                add_device_address_config(
-                    vm_cfg,
-                    &node_path,
-                    reg.address as usize,
-                    reg.size.unwrap_or(0) as usize,
-                    index,
-                    None,
-                );
-            }
+        }
+        for (index, reg) in registers.iter().enumerate() {
+            add_device_address_config(
+                vm_cfg,
+                &node_path,
+                reg.start as usize,
+                (reg.end - reg.start) as usize,
+                index,
+                node.is_pci().then_some("ecam"),
+            );
         }
     }
     Ok(())
@@ -838,20 +1063,337 @@ pub fn update_provided_fdt(
 mod tests {
     use std::{string::ToString, vec, vec::Vec};
 
-    use axvm_types::{AddressSpacePolicy, HostDeviceAssignment};
-    use axvmconfig::{GuestConfig, GuestDevices, GuestType, PhysicalDeviceRef};
+    use axvm_types::HostDeviceAssignment;
+    use axvmconfig::{GuestConfig, GuestDevices, GuestProfile, PhysicalDeviceRef};
     use fdt_edit::{Fdt, Node};
     use fdt_raw::RegInfo;
 
     use super::{
-        align_reserved_region_4k, host_affinity_mask, parse_passthrough_devices_address,
-        parse_vm_interrupt, reserve_excluded_device_ranges, resolve_phys_cpu_sets,
-        setup_guest_fdt_from_vmm,
+        align_reserved_region_4k, collect_scmi_allowed_clock_ids, host_affinity_mask,
+        parse_passthrough_devices_address, parse_vm_interrupt, reserve_excluded_device_ranges,
+        resolve_phys_cpu_sets, setup_guest_fdt_from_vmm,
+        validate_native_power_protection_with_capability,
     };
     use crate::config::{AxVMConfig, AxVMConfigParams, PhysCpuList};
 
     #[test]
-    fn reserved_memory_outside_guest_ram_keeps_firmware_without_adding_mappings() {
+    fn root_baseline_whitelists_guest_storage_scmi_clocks() {
+        let _guard = crate::native_power::test_serial_guard();
+        rdif_cpufreq::native::reset_host_state_for_test();
+        let host = include_bytes!(
+            "../../../../../../test-suit/axvisor/board/orangepi-5-plus/robot/common/\
+             orangepi-5-plus-robot-uart6.dtb"
+        );
+        let mut vm_cfg = AxVMConfig::new(AxVMConfigParams {
+            id: 1,
+            name: "storage".into(),
+            phys_cpu_ls: PhysCpuList::new(1, Some(vec![0]), None),
+            pass_through_devices: vec![HostDeviceAssignment {
+                name: "/".into(),
+                ..Default::default()
+            }],
+            guest_profile: crate::config::GuestProfile::Passthrough,
+            ..Default::default()
+        });
+        let crate_cfg = GuestConfig {
+            base: axvmconfig::VMBaseConfig {
+                guest_type: GuestProfile::Passthrough,
+                phys_cpu_ids: Some(vec![0]),
+                cpu_num: 1,
+                ..Default::default()
+            },
+            devices: GuestDevices::default(),
+            ..Default::default()
+        };
+        let guest_dtb = setup_guest_fdt_from_vmm(host, &mut vm_cfg, &crate_cfg).unwrap();
+        let guest = Fdt::from_bytes(&guest_dtb).unwrap();
+        assert!(guest.get_by_path_id("/mmc@fe2c0000").is_some());
+        let allowed = vm_cfg.scmi_allowed_clock_ids();
+        for id in [0x09, 0x17] {
+            assert!(
+                allowed.contains(&id),
+                "guest-assigned mmc clock {id:#x} missing from whitelist: {allowed:x?}"
+            );
+        }
+        rdif_cpufreq::native::reset_host_state_for_test();
+    }
+
+    #[test]
+    fn protected_supply_reference_keeps_guest_storage_scmi_clocks() {
+        use rdif_cpufreq::native::{
+            NativeCpuResource, NativeDomainResource, NativeMmioRange, NativePowerResources,
+            NativeProviderResource, NativeVoltageDomainResource, ScmiProxyError,
+            VoltageDomainProxy, install_voltage_domain_proxy, publish_native_power_resources,
+        };
+
+        struct FakeVoltageProxy;
+
+        impl VoltageDomainProxy for FakeVoltageProxy {
+            fn voltage(&self, _domain_id: u32) -> Result<u32, ScmiProxyError> {
+                Ok(3_300_000)
+            }
+
+            fn set_voltage(&self, _domain_id: u32, microvolt: u32) -> Result<u32, ScmiProxyError> {
+                Ok(microvolt)
+            }
+
+            fn restore_default(&self, _domain_id: u32) -> Result<(), ScmiProxyError> {
+                Ok(())
+            }
+        }
+
+        let _guard = crate::native_power::test_serial_guard();
+        rdif_cpufreq::native::reset_host_state_for_test();
+        install_voltage_domain_proxy(std::sync::Arc::new(FakeVoltageProxy)).unwrap();
+        publish_native_power_resources(NativePowerResources {
+            domains: vec![NativeDomainResource {
+                id: rdif_cpufreq::DomainId::new(0),
+                hardware_cpu_ids: vec![0],
+                opp_frequencies_hz: vec![1_000_000_000],
+                provider_refs: vec![],
+            }],
+            cpus: vec![NativeCpuResource {
+                hardware_id: 0,
+                domain_index: 0,
+                provider_refs: vec![],
+                opp_frequencies_hz: vec![1_000_000_000],
+            }],
+            providers: vec![
+                NativeProviderResource {
+                    phandle: 1,
+                    path: "/spi@feb20000".into(),
+                    mutable: true,
+                    mmio: vec![NativeMmioRange::new(0xfeb2_0000, 0x1000)],
+                    specifiers: vec![vec![]],
+                    firmware_channel: None,
+                },
+                NativeProviderResource {
+                    phandle: 0x11b,
+                    path: "/spi@feb20000/rk806single@0/regulators/PLDO_REG5".into(),
+                    mutable: false,
+                    mmio: vec![],
+                    specifiers: vec![vec![]],
+                    firmware_channel: None,
+                },
+            ],
+            voltage_domains: vec![NativeVoltageDomainResource {
+                domain_id: 0,
+                name: "vccio_sd_s0".into(),
+                provider_phandle: 0x11b,
+                provider_path: "/spi@feb20000/rk806single@0/regulators/PLDO_REG5".into(),
+                levels_uv: vec![1_800_000, 3_300_000],
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        let host = include_bytes!(
+            "../../../../../../test-suit/axvisor/board/orangepi-5-plus/robot/common/\
+             orangepi-5-plus-robot-uart6.dtb"
+        );
+        let mut vm_cfg = AxVMConfig::new(AxVMConfigParams {
+            id: 1,
+            name: "storage".into(),
+            phys_cpu_ls: PhysCpuList::new(1, Some(vec![0]), None),
+            pass_through_devices: vec![HostDeviceAssignment {
+                name: "/".into(),
+                ..Default::default()
+            }],
+            guest_profile: crate::config::GuestProfile::Passthrough,
+            ..Default::default()
+        });
+        let crate_cfg = GuestConfig {
+            base: axvmconfig::VMBaseConfig {
+                guest_type: GuestProfile::Passthrough,
+                phys_cpu_ids: Some(vec![0]),
+                cpu_num: 1,
+                ..Default::default()
+            },
+            devices: GuestDevices::default(),
+            ..Default::default()
+        };
+        let guest_dtb = setup_guest_fdt_from_vmm(host, &mut vm_cfg, &crate_cfg).unwrap();
+        let guest = Fdt::from_bytes(&guest_dtb).unwrap();
+        let mmc = guest.get_by_path_id("/mmc@fe2c0000").unwrap();
+        let vqmmc = guest
+            .node(mmc)
+            .unwrap()
+            .get_property("vqmmc-supply")
+            .and_then(|property| property.get_u32())
+            .expect("MMC keeps a resolvable vqmmc supply");
+        let regulator_id = guest
+            .get_by_phandle_id(vqmmc.into())
+            .expect("vqmmc proxy node exists");
+        assert_eq!(guest.path_of(regulator_id), "/host-mediated-vqmmc-0");
+        assert!(
+            guest
+                .node(mmc)
+                .unwrap()
+                .get_property("vmmc-supply")
+                .is_some()
+        );
+        assert!(
+            guest
+                .node(mmc)
+                .unwrap()
+                .get_property("sd-uhs-sdr104")
+                .is_some(),
+            "mediated vqmmc must preserve guest UHS capability"
+        );
+        assert!(
+            guest
+                .node(mmc)
+                .unwrap()
+                .get_property("cap-sd-highspeed")
+                .is_some()
+        );
+        assert_eq!(vm_cfg.mediated_voltage_domains().len(), 1);
+        let spi = guest.get_by_path_id("/spi@feb20000").unwrap();
+        assert!(guest.node(spi).unwrap().get_property("reg").is_none());
+        let allowed = vm_cfg.scmi_allowed_clock_ids();
+        for id in [0x09, 0x17] {
+            assert!(
+                allowed.contains(&id),
+                "guest-assigned mmc clock {id:#x} missing from whitelist: {allowed:x?}"
+            );
+        }
+        rdif_cpufreq::native::reset_host_state_for_test();
+    }
+
+    #[test]
+    fn manifest_requirement_depends_on_compiled_protection_capability() {
+        let _guard = crate::native_power::test_serial_guard();
+        rdif_cpufreq::native::reset_host_state_for_test();
+        let mut host = Fdt::new();
+        let root = host.root_id();
+        let firmware = host.add_node(root, Node::new("firmware"));
+        host.node_mut(firmware)
+            .unwrap()
+            .set_property(super::super::tree::prop_string(
+                "compatible",
+                "arm,scmi-smc",
+            ));
+        let bytes = host.encode();
+        let host = Fdt::from_bytes(bytes.as_ref()).unwrap();
+        assert!(
+            validate_native_power_protection_with_capability(&host, false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            validate_native_power_protection_with_capability(&host, true),
+            Err(crate::AxVmError::Unsupported { .. })
+        ));
+        rdif_cpufreq::native::reset_host_state_for_test();
+    }
+
+    #[test]
+    fn scmi_clock_whitelist_skips_consumers_with_unresolved_references() {
+        let mut host = Fdt::new();
+        let root = host.root_id();
+        let firmware = host.add_node(root, Node::new("firmware"));
+        host.node_mut(firmware)
+            .unwrap()
+            .set_property(super::super::tree::prop_string(
+                "compatible",
+                "arm,scmi-smc",
+            ));
+        let protocol = host.add_node(firmware, Node::new("protocol@14"));
+        host.node_mut(protocol)
+            .unwrap()
+            .set_property(prop_u32("reg", 0x14));
+        host.node_mut(protocol)
+            .unwrap()
+            .set_property(prop_u32("#clock-cells", 1));
+        host.node_mut(protocol)
+            .unwrap()
+            .set_property(prop_u32("phandle", 15));
+        let host_bytes = host.encode();
+
+        let mut guest = Fdt::new();
+        let guest_root = guest.root_id();
+        guest
+            .node_mut(guest_root)
+            .unwrap()
+            .set_property(prop_u32("#address-cells", 2));
+        guest
+            .node_mut(guest_root)
+            .unwrap()
+            .set_property(prop_u32("#size-cells", 2));
+        let provider = guest.add_node(guest_root, Node::new("scmi-clock"));
+        guest
+            .node_mut(provider)
+            .unwrap()
+            .set_property(prop_u32("phandle", 15));
+        guest
+            .node_mut(provider)
+            .unwrap()
+            .set_property(prop_u32("#clock-cells", 1));
+        let consumer = guest.add_node(guest_root, Node::new("consumer"));
+        guest
+            .node_mut(consumer)
+            .unwrap()
+            .set_property(super::super::tree::prop_string(
+                "compatible",
+                "test,consumer",
+            ));
+        guest
+            .node_mut(consumer)
+            .unwrap()
+            .set_property(prop_u32_list("clocks", &[15, 9]));
+        guest
+            .node_mut(consumer)
+            .unwrap()
+            .set_property(prop_u32_list("phys", &[0x108]));
+        let dangling = guest.encode();
+        let host = Fdt::from_bytes(host_bytes.as_ref()).unwrap();
+        assert!(
+            collect_scmi_allowed_clock_ids(&host, dangling.as_ref(), &[])
+                .unwrap()
+                .is_empty()
+        );
+        guest.node_mut(consumer).unwrap().remove_property("phys");
+        let valid = guest.encode();
+        assert_eq!(
+            collect_scmi_allowed_clock_ids(&host, valid.as_ref(), &[]).unwrap(),
+            std::vec![9]
+        );
+    }
+
+    #[test]
+    fn scmi_doorbell_requires_the_assigned_host_mailbox() {
+        use super::{super::tree::prop_string, assigned_scmi_smc};
+
+        let mut fdt = Fdt::new();
+        let root = fdt.root_id();
+        let mailbox = fdt.add_node(root, Node::new("mailbox@4000"));
+        fdt.view_typed_mut(mailbox)
+            .unwrap()
+            .set_regs(&[RegInfo::new(0x4000, Some(0x100))]);
+        let node = fdt.node_mut(mailbox).unwrap();
+        node.set_property(prop_string("compatible", "arm,scmi-shmem"));
+        node.set_property(prop_u32("phandle", 3));
+        let service = fdt.add_node(root, Node::new("scmi"));
+        let node = fdt.node_mut(service).unwrap();
+        node.set_property(prop_string("compatible", "arm,scmi-smc"));
+        node.set_property(prop_u32("arm,smc-id", 0x8200_0042));
+        node.set_property(prop_u32("shmem", 3));
+
+        // Parse the published tree so phandles use the same index as boot.
+        let fdt = Fdt::from_bytes(fdt.encode().as_ref()).unwrap();
+        let mut assignments = [HostDeviceAssignment {
+            name: "/mailbox@4000".into(),
+            base_gpa: 0x4000,
+            base_hpa: 0x4000,
+            length: 0x100,
+        }];
+        assert_eq!(assigned_scmi_smc(&fdt, &[]), None);
+        assert_eq!(assigned_scmi_smc(&fdt, &assignments), Some(0x8200_0042));
+        assignments[0].base_hpa = 0x8000;
+        assert_eq!(assigned_scmi_smc(&fdt, &assignments), None);
+    }
+
+    #[test]
+    fn unbacked_reservations_are_removed_without_adding_mappings() {
         let mut fdt = Fdt::new();
         let root = fdt.root_id();
         let reserved = fdt.add_node(root, Node::new("reserved-memory"));
@@ -865,14 +1407,50 @@ mod tests {
         fdt.view_typed_mut(region)
             .unwrap()
             .set_regs(&[RegInfo::new(0x4000, Some(0x1000))]);
+        let dynamic = fdt.add_node(reserved, Node::new("dynamic"));
+        fdt.node_mut(dynamic)
+            .unwrap()
+            .set_property(prop_u32_list("size", &[0, 0x1000]));
+        let shared = fdt.add_node(reserved, Node::new("pool@2000"));
+        fdt.view_typed_mut(shared)
+            .unwrap()
+            .set_regs(&[RegInfo::new(0x2000, Some(0x2000))]);
         let cfg = GuestConfig::default();
         let bytes = super::update_provided_fdt(fdt.encode().as_ref(), None, &cfg).unwrap();
-        super::parse_reserved_memory_regions(&cfg, &bytes).unwrap();
-        let guest = Fdt::from_bytes(&bytes).unwrap();
-        super::super::reserved::validate_allocated(&guest, &[]).unwrap();
-        let retained = guest.get_by_path("/reserved-memory/buffer@4000").unwrap();
-        assert_eq!(retained.regs()[0].address, 0x4000);
-        assert_eq!(retained.regs()[0].size, Some(0x1000));
+        super::validate_reserved_memory(&bytes).unwrap();
+        let mut guest = super::super::tree::FdtTree::from_bytes(&bytes).unwrap();
+        assert!(
+            guest
+                .inner()
+                .get_by_path("/reserved-memory/buffer@4000")
+                .is_some()
+        );
+        let memory = [0x2000usize, 0x3000].map(|base| crate::VMMemoryRegion {
+            access: crate::GuestRamAccess::HostShared,
+            gpa: base.into(),
+            hpa: (base + 0x10000).into(),
+            hva: (base + 0x20000).into(),
+            size: 0x1000,
+        });
+        super::super::reserved::retain_backed(&mut guest, &memory).unwrap();
+        assert!(
+            guest
+                .inner()
+                .get_by_path("/reserved-memory/pool@2000")
+                .is_some()
+        );
+        assert!(
+            guest
+                .inner()
+                .get_by_path("/reserved-memory/dynamic")
+                .is_some()
+        );
+        assert!(
+            guest
+                .inner()
+                .get_by_path("/reserved-memory/buffer@4000")
+                .is_none()
+        );
 
         let mut vm_cfg = AxVMConfig::new(AxVMConfigParams {
             pass_through_devices: vec![HostDeviceAssignment {
@@ -885,8 +1463,18 @@ mod tests {
         assert!(vm_cfg.pass_through_devices().is_empty());
         fdt.node_mut(region)
             .unwrap()
+            .set_property(prop_u32("phandle", 7));
+        let device = fdt.add_node(root, Node::new("consumer"));
+        fdt.node_mut(device)
+            .unwrap()
+            .set_property(prop_u32("memory-region", 7));
+        let mut referenced =
+            super::super::tree::FdtTree::from_bytes(fdt.encode().as_ref()).unwrap();
+        assert!(super::super::reserved::retain_backed(&mut referenced, &memory).is_err());
+        fdt.node_mut(region)
+            .unwrap()
             .set_property(prop_u32_list("reg", &[u32::MAX, u32::MAX, 0, 1]));
-        assert!(super::parse_reserved_memory_regions(&cfg, fdt.encode().as_ref()).is_err());
+        assert!(super::validate_reserved_memory(fdt.encode().as_ref()).is_err());
     }
 
     #[test]
@@ -941,11 +1529,9 @@ mod tests {
             .unwrap()
             .set_property(prop_u32("clocks", 1));
         let error = super::update_provided_fdt(fdt.encode().as_ref(), None, &cfg).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("disabled provider /interrupt-controller@1000")
-        );
+        let message = error.to_string();
+        assert!(message.contains("/interrupt-controller@1000-other:clocks"));
+        assert!(message.contains("provider /interrupt-controller@1000"));
     }
 
     fn prop_u32(name: &str, value: u32) -> fdt_edit::Property {
@@ -1039,6 +1625,12 @@ mod tests {
             .set_property(prop_u32("phandle", 1));
 
         let soc = fdt.add_node(root, Node::new("soc"));
+        fdt.node_mut(soc)
+            .unwrap()
+            .set_property(prop_u32("#address-cells", 2));
+        fdt.node_mut(soc)
+            .unwrap()
+            .set_property(prop_u32("#size-cells", 2));
         fdt.node_mut(soc)
             .unwrap()
             .set_property(prop_u32_list("ranges", &[]));
@@ -1207,6 +1799,28 @@ mod tests {
                 .unwrap()
                 .set_property(prop_u32_list("ranges", &[]));
         }
+
+        fdt.node_mut(console_bus)
+            .unwrap()
+            .set_property(prop_u32_list("ranges", &[]));
+        fdt.node_mut(peripheral_bus)
+            .unwrap()
+            .set_property(prop_u32_list(
+                "ranges",
+                &[0, 0x1000_0000, 0, 0x2000_0000, 0, 0x10000],
+            ));
+        // A child register without a bus mapping is a local offset.
+        let local = fdt.add_node(peripheral_bus, Node::new("syscon"));
+        fdt.node_mut(local)
+            .unwrap()
+            .set_property(prop_u32("#address-cells", 1));
+        fdt.node_mut(local)
+            .unwrap()
+            .set_property(prop_u32("#size-cells", 1));
+        let phy = fdt.add_node(local, Node::new("phy@4000"));
+        fdt.view_typed_mut(phy)
+            .unwrap()
+            .set_regs(&[RegInfo::new(0x4000, Some(0x10))]);
 
         for (parent, name, base, irq) in [
             (console_bus, "serial@10000000", 0x1000_0000, 10),
@@ -1473,7 +2087,7 @@ mod tests {
         let crate_cfg = GuestConfig {
             base: axvmconfig::VMBaseConfig {
                 phys_cpu_ids: Some(vec![0]),
-                guest_type: GuestType::Passthrough,
+                guest_type: GuestProfile::Passthrough,
                 ..Default::default()
             },
             ..Default::default()
@@ -1531,7 +2145,7 @@ mod tests {
             let crate_cfg = GuestConfig {
                 base: axvmconfig::VMBaseConfig {
                     phys_cpu_ids: Some(vec![0]),
-                    guest_type: GuestType::Passthrough,
+                    guest_type: GuestProfile::Passthrough,
                     ..Default::default()
                 },
                 devices: GuestDevices {
@@ -1587,7 +2201,7 @@ mod tests {
         let crate_cfg = GuestConfig {
             base: axvmconfig::VMBaseConfig {
                 phys_cpu_ids: Some(vec![0]),
-                guest_type: GuestType::Passthrough,
+                guest_type: GuestProfile::Passthrough,
                 ..Default::default()
             },
             devices: GuestDevices {
@@ -1631,7 +2245,7 @@ mod tests {
         let dtb = fdt_with_pci_hosts_and_endpoint();
         let base = axvmconfig::VMBaseConfig {
             phys_cpu_ids: Some(vec![0]),
-            guest_type: GuestType::Virtualized,
+            guest_type: GuestProfile::Virtualized,
             ..Default::default()
         };
 
@@ -1676,6 +2290,178 @@ mod tests {
         }
     }
 
+    fn native_manifest_for_bindings() -> rdif_cpufreq::native::NativePowerResources {
+        use rdif_cpufreq::native::*;
+        let refs = vec![
+            NativeProviderRef::new("operating-points-v2", 2, vec![]),
+            NativeProviderRef::new("clocks", 3, vec![]),
+            NativeProviderRef::new("cpu-supply", 4, vec![]),
+        ];
+        NativePowerResources {
+            domains: vec![NativeDomainResource {
+                id: rdif_cpufreq::DomainId::new(0),
+                hardware_cpu_ids: vec![0],
+                opp_frequencies_hz: vec![1_000_000_000, 2_000_000_000],
+                provider_refs: refs.clone(),
+            }],
+            cpus: vec![NativeCpuResource {
+                hardware_id: 0,
+                domain_index: 0,
+                opp_frequencies_hz: vec![1_000_000_000, 2_000_000_000],
+                provider_refs: refs,
+            }],
+            providers: vec![
+                NativeProviderResource {
+                    phandle: 2,
+                    path: "/opp-table".into(),
+                    mutable: false,
+                    mmio: vec![],
+                    specifiers: vec![vec![]],
+                    firmware_channel: None,
+                },
+                NativeProviderResource {
+                    phandle: 3,
+                    path: "/clock".into(),
+                    mutable: false,
+                    mmio: vec![],
+                    specifiers: vec![vec![]],
+                    firmware_channel: None,
+                },
+                NativeProviderResource {
+                    phandle: 4,
+                    path: "/regulator".into(),
+                    mutable: false,
+                    mmio: vec![],
+                    specifiers: vec![vec![]],
+                    firmware_channel: None,
+                },
+            ],
+            firmware_channels: vec![],
+            read_only_refs: vec![],
+            voltage_domains: vec![],
+            thermal_refs: vec![],
+            unsupported: None,
+        }
+    }
+
+    #[test]
+    fn native_dvfs_bindings_require_explicit_grant_and_dependencies() {
+        let mut host = Fdt::from_bytes(&fdt_with_pci_hosts_and_endpoint()).unwrap();
+        let cpu = host.get_by_path_id("/cpus/cpu@0").unwrap();
+        let bindings = [
+            ("operating-points-v2", "opp-table", 2),
+            ("clocks", "clock", 3),
+            ("cpu-supply", "regulator", 4),
+        ];
+        for (property, provider, id) in bindings {
+            let node = host.add_node(host.root_id(), Node::new(provider));
+            host.node_mut(node)
+                .unwrap()
+                .set_property(prop_u32("phandle", id));
+            if property == "clocks" {
+                host.node_mut(node)
+                    .unwrap()
+                    .set_property(prop_u32("#clock-cells", 0));
+            }
+            host.node_mut(cpu)
+                .unwrap()
+                .set_property(prop_u32(property, id));
+        }
+        // Match the test provider paths: Node::new("opp-table") gives /opp-table.
+        let dtb = host.encode();
+
+        let make_config = |selectors: &[&str], grant: bool| {
+            let mut vm_cfg = AxVMConfig::new(AxVMConfigParams {
+                id: 1,
+                name: "native".into(),
+                phys_cpu_ls: PhysCpuList::new(1, Some(vec![0]), Some(vec![1]))
+                    .with_exclusive_vcpus(if grant { vec![0] } else { vec![] }),
+                pass_through_devices: selectors
+                    .iter()
+                    .map(|path| HostDeviceAssignment {
+                        name: (*path).to_string(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            });
+            if grant {
+                vm_cfg.set_native_power_grant(Some(
+                    crate::native_power::NativePowerGrant::for_test(
+                        1,
+                        native_manifest_for_bindings(),
+                    ),
+                ));
+            }
+            vm_cfg
+        };
+        let guest_config = |selectors: &[&str]| GuestConfig {
+            base: axvmconfig::VMBaseConfig {
+                guest_type: GuestProfile::Passthrough,
+                phys_cpu_ids: Some(vec![0]),
+                ..Default::default()
+            },
+            devices: GuestDevices {
+                passthrough: selectors
+                    .iter()
+                    .map(|path| PhysicalDeviceRef {
+                        path: (*path).into(),
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // Without the host grant, the root baseline strips all physical CPU
+        // power bindings.
+        let root_config = guest_config(&["/"]);
+        let mut host_config = make_config(&["/"], false);
+        let bytes = setup_guest_fdt_from_vmm(dtb.as_ref(), &mut host_config, &root_config).unwrap();
+        let guest = Fdt::from_bytes(&bytes).unwrap();
+        let cpu = guest.get_by_path("/cpus/cpu@0").unwrap().as_node();
+        for (property, ..) in bindings {
+            assert!(
+                cpu.get_property(property).is_none(),
+                "host exposed {property}"
+            );
+        }
+
+        // An explicit grant keeps the bindings only when every dependency is
+        // selected and described by the immutable manifest. An explicit
+        // selector that omits one dependency fails instead of widening scope.
+        let mut granted = make_config(&["/"], true);
+        let bytes = setup_guest_fdt_from_vmm(dtb.as_ref(), &mut granted, &root_config).unwrap();
+        let guest = Fdt::from_bytes(&bytes).unwrap();
+        let cpu = guest.get_by_path("/cpus/cpu@0").unwrap().as_node();
+        for (property, provider, _) in bindings {
+            let handle = cpu.get_property(property).unwrap().get_u32().unwrap();
+            assert_eq!(
+                guest.get_by_phandle(handle.into()).unwrap().path(),
+                format!("/{provider}"),
+                "{property}"
+            );
+        }
+
+        let exact_selectors = ["/cpus", "/opp-table", "/clock", "/regulator"];
+        let mut exact = make_config(&exact_selectors, true);
+        setup_guest_fdt_from_vmm(dtb.as_ref(), &mut exact, &guest_config(&exact_selectors))
+            .unwrap();
+
+        let missing_selectors = ["/cpus", "/opp-table", "/clock"];
+        let mut missing = make_config(&missing_selectors, true);
+        let error = setup_guest_fdt_from_vmm(
+            dtb.as_ref(),
+            &mut missing,
+            &guest_config(&missing_selectors),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("provider") || error.to_string().contains("missing"),
+            "{error}"
+        );
+    }
+
     #[test]
     fn explicit_pci_passthrough_is_published() {
         let dtb = fdt_with_pci_hosts_and_endpoint();
@@ -1692,7 +2478,7 @@ mod tests {
         let crate_cfg = GuestConfig {
             base: axvmconfig::VMBaseConfig {
                 phys_cpu_ids: Some(vec![0]),
-                guest_type: GuestType::Passthrough,
+                guest_type: GuestProfile::Passthrough,
                 ..Default::default()
             },
             devices: GuestDevices {
@@ -1855,8 +2641,8 @@ mod tests {
         assert_eq!(vm_cfg.pass_through_devices().len(), 1);
         let uart = &vm_cfg.pass_through_devices()[0];
         assert_eq!(uart.name, "/peripherals/serial@10001000");
-        assert_eq!(uart.base_gpa, 0x1000_1000);
-        assert_eq!(uart.base_hpa, 0x1000_1000);
+        assert_eq!(uart.base_gpa, 0x2000_1000);
+        assert_eq!(uart.base_hpa, 0x2000_1000);
         assert_eq!(uart.length, 0x100);
         assert_eq!(
             vm_cfg
@@ -1943,7 +2729,7 @@ mod tests {
                 name: "/ethernet@10001000".to_string(),
                 ..Default::default()
             }],
-            address_space_policy: AddressSpacePolicy::Virtualized,
+            guest_profile: GuestProfile::Virtualized,
             ..Default::default()
         });
         let crate_cfg = GuestConfig {
@@ -1974,11 +2760,11 @@ mod tests {
                 name: "/".to_string(),
                 ..Default::default()
             }],
-            address_space_policy: AddressSpacePolicy::Passthrough,
+            guest_profile: GuestProfile::Passthrough,
             ..Default::default()
         });
         let mut crate_cfg = GuestConfig::default();
-        crate_cfg.base.guest_type = GuestType::Passthrough;
+        crate_cfg.base.guest_type = GuestProfile::Passthrough;
 
         reserve_excluded_device_ranges(&mut vm_cfg, &crate_cfg, &dtb).unwrap();
         parse_passthrough_devices_address(&mut vm_cfg, &crate_cfg, &dtb).unwrap();
@@ -2008,11 +2794,11 @@ mod tests {
                 name: "/".to_string(),
                 ..Default::default()
             }],
-            address_space_policy: AddressSpacePolicy::Passthrough,
+            guest_profile: GuestProfile::Passthrough,
             ..Default::default()
         });
         let mut crate_cfg = GuestConfig::default();
-        crate_cfg.base.guest_type = GuestType::Passthrough;
+        crate_cfg.base.guest_type = GuestProfile::Passthrough;
 
         reserve_excluded_device_ranges(&mut vm_cfg, &crate_cfg, &dtb).unwrap();
         parse_vm_interrupt(&mut vm_cfg, &crate_cfg, &dtb).unwrap();
@@ -2099,7 +2885,7 @@ mod tests {
                 ..Default::default()
             }],
             excluded_devices: vec![vec!["/virtio_mmio@10001000".to_string()]],
-            address_space_policy: AddressSpacePolicy::Passthrough,
+            guest_profile: GuestProfile::Passthrough,
             ..Default::default()
         });
         let crate_cfg = GuestConfig::default();
@@ -2140,7 +2926,7 @@ mod tests {
         let empty_cfg = GuestConfig {
             base: axvmconfig::VMBaseConfig {
                 phys_cpu_ids: Some(vec![0]),
-                guest_type: GuestType::Passthrough,
+                guest_type: GuestProfile::Passthrough,
                 ..Default::default()
             },
             ..Default::default()
@@ -2148,7 +2934,7 @@ mod tests {
         let root_cfg = GuestConfig {
             base: axvmconfig::VMBaseConfig {
                 phys_cpu_ids: Some(vec![0]),
-                guest_type: GuestType::Passthrough,
+                guest_type: GuestProfile::Passthrough,
                 ..Default::default()
             },
             devices: GuestDevices {
@@ -2168,7 +2954,7 @@ mod tests {
                 name: "/".to_string(),
                 ..Default::default()
             }],
-            address_space_policy: AddressSpacePolicy::Passthrough,
+            guest_profile: GuestProfile::Passthrough,
             ..Default::default()
         });
         let mut root_vm = AxVMConfig::new(AxVMConfigParams {
@@ -2179,7 +2965,7 @@ mod tests {
                 name: "/".to_string(),
                 ..Default::default()
             }],
-            address_space_policy: AddressSpacePolicy::Passthrough,
+            guest_profile: GuestProfile::Passthrough,
             ..Default::default()
         });
 

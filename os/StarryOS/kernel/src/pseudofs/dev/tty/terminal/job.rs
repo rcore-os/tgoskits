@@ -48,6 +48,10 @@ impl JobControl {
         self.state.lock_irqsave().foreground.upgrade()
     }
 
+    pub fn session(&self) -> Option<Arc<Session>> {
+        self.state.lock_irqsave().session.upgrade()
+    }
+
     pub fn set_foreground(&self, pg: &Arc<ProcessGroup>) -> StarryResult<()> {
         if self.publish_foreground(pg)? {
             self.notify_foreground();

@@ -9,6 +9,13 @@ description = "CPU frequency domain driver interface"
 keywords = ["cpu", "frequency", "driver", "no-std"]
 categories = ["embedded", "no-std"]
 
+[features]
+# Compile-time capability for platforms whose build includes a protected SCMI
+# mediation path (for example ax-driver/rockchip-scmi). Builds without this
+# feature preserve the pre-existing unmediated SMC behavior.
+native-power-protection = []
+
 [dependencies]
 rdif-base.workspace = true
 thiserror.workspace = true
+spin.workspace = true

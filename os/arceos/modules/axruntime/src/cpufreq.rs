@@ -4,7 +4,7 @@
 //! owns the only policy worker: it samples scheduler load, refreshes hardware
 //! limits, and serializes all driver access from kernel callers.
 
-use alloc::{collections::VecDeque, string::String, sync::Arc, vec, vec::Vec};
+use alloc::{collections::VecDeque, string::String, vec, vec::Vec};
 use core::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -12,7 +12,10 @@ use core::{
 
 pub use rdif_cpufreq::{DomainId, DomainInfo, FrequencyError, FrequencyLimits, OperatingPoint};
 
-use crate::task::sync::{Mutex, WaitQueue};
+use crate::{
+    completion,
+    task::sync::{Mutex, WaitQueue},
+};
 
 const POLL_PERIOD: Duration = Duration::from_millis(100);
 const UP_THRESHOLD_PCT: u64 = 80;
@@ -39,6 +42,12 @@ enum Policy {
     Fixed(u64),
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum BootPolicy {
+    Governor(Governor),
+    Fixed(Vec<u64>),
+}
+
 /// One coherent view of a domain, acquired by a single worker request.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DomainSnapshot {
@@ -55,42 +64,17 @@ pub struct DomainSnapshot {
     pub limits: FrequencyLimits,
 }
 
-struct Completion<T> {
-    result: Mutex<Option<Result<T, FrequencyError>>>,
-    wait: WaitQueue,
-}
-
-impl<T> Completion<T> {
-    fn new() -> Self {
-        Self {
-            result: Mutex::new(None),
-            wait: WaitQueue::new(),
-        }
-    }
-
-    fn finish(&self, result: Result<T, FrequencyError>) {
-        *self.result.lock() = Some(result);
-        self.wait.notify_all();
-    }
-
-    fn wait(&self) -> Result<T, FrequencyError> {
-        self.wait.wait_until(|| self.result.lock().is_some());
-        self.result
-            .lock()
-            .take()
-            .expect("cpufreq completion disappeared")
-    }
-}
+type Completion<T> = completion::Completion<Result<T, FrequencyError>>;
 
 enum Request {
-    Domains(Arc<Completion<Vec<DomainInfo>>>),
-    Snapshot(DomainId, Arc<Completion<DomainSnapshot>>),
-    AvailableOpps(DomainId, Arc<Completion<Vec<OperatingPoint>>>),
-    AllOpps(DomainId, Arc<Completion<Vec<OperatingPoint>>>),
-    CurrentOpp(DomainId, Arc<Completion<OperatingPoint>>),
-    Limits(DomainId, Arc<Completion<FrequencyLimits>>),
-    SetGovernor(Governor, Arc<Completion<()>>),
-    SetFixed(DomainId, u64, Arc<Completion<()>>),
+    Domains(Completion<Vec<DomainInfo>>),
+    Snapshot(DomainId, Completion<DomainSnapshot>),
+    AvailableOpps(DomainId, Completion<Vec<OperatingPoint>>),
+    AllOpps(DomainId, Completion<Vec<OperatingPoint>>),
+    CurrentOpp(DomainId, Completion<OperatingPoint>),
+    Limits(DomainId, Completion<FrequencyLimits>),
+    SetGovernor(Governor, Completion<()>),
+    SetFixed(DomainId, u64, Completion<()>),
 }
 
 struct DomainState {
@@ -98,6 +82,7 @@ struct DomainState {
     policy: Policy,
     last_error: Option<FrequencyError>,
     last_fixed_adjustment: Option<u64>,
+    last_reported_opp: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -282,19 +267,27 @@ fn with_device<T>(
     operation(&mut driver)
 }
 
-fn submit<T>(
-    make_request: impl FnOnce(Arc<Completion<T>>) -> Request,
-) -> Result<T, FrequencyError> {
+/// Parses and fixes the trusted host native-CPU-DVFS ownership policy before
+/// rdrive probing. Invalid or duplicate host arguments fail closed.
+pub(crate) fn prepare_host_native_power_policy(bootargs: Option<&str>) -> Result<(), String> {
+    let policy = rdif_cpufreq::native::parse_host_policy(bootargs)?;
+    rdif_cpufreq::native::install_host_policy(policy)
+}
+
+fn submit<T>(make_request: impl FnOnce(Completion<T>) -> Request) -> Result<T, FrequencyError> {
+    if rdif_cpufreq::native::is_delegated() {
+        return Err(FrequencyError::OwnershipConflict);
+    }
     if !STARTED.load(Ordering::Acquire) {
         if !rdrive::is_initialized() || rdrive::get_one::<rdif_cpufreq::CpuFreq>().is_none() {
             return Err(FrequencyError::NotSupported);
         }
         return Err(FrequencyError::NotReady);
     }
-    let completion = Arc::new(Completion::new());
-    REQUESTS.lock().push_back(make_request(completion.clone()));
+    let (completion, waiter) = completion::pair();
+    REQUESTS.lock().push_back(make_request(completion));
     WAKE.notify_one();
-    completion.wait()
+    waiter.wait()
 }
 
 /// Enumerates the domains registered by the active platform driver.
@@ -356,6 +349,9 @@ pub fn seed_guest_domain_performance(
     domain: usize,
     performance: u32,
 ) -> Result<(), FrequencyError> {
+    if rdif_cpufreq::native::is_delegated() {
+        return Err(FrequencyError::OwnershipConflict);
+    }
     if !STARTED.load(Ordering::Acquire) {
         return Err(FrequencyError::NotReady);
     }
@@ -382,6 +378,9 @@ pub fn publish_guest_hint(
     domain: usize,
     performance: u32,
 ) -> Result<(), FrequencyError> {
+    if rdif_cpufreq::native::is_delegated() {
+        return Err(FrequencyError::OwnershipConflict);
+    }
     if !STARTED.load(Ordering::Acquire) {
         return Err(FrequencyError::NotReady);
     }
@@ -441,6 +440,9 @@ pub fn guest_hint_performance(
     vcpu_id: usize,
     domain: usize,
 ) -> Result<Option<u32>, FrequencyError> {
+    if rdif_cpufreq::native::is_delegated() {
+        return Err(FrequencyError::OwnershipConflict);
+    }
     if !GUEST_REQUESTS.lock().serves(vm_id, run_generation) {
         return Err(FrequencyError::NotReady);
     }
@@ -454,6 +456,31 @@ pub fn guest_hint_performance(
     // stale device from observing a later generation.
     let _ = vcpu_id;
     Ok(effective)
+}
+
+fn parse_boot_policy(bootargs: Option<&str>) -> BootPolicy {
+    const PREFIX: &str = "cpufreq.fixed_frequency_hz=";
+    if let Some(value) = bootargs.and_then(|args| {
+        args.split_whitespace()
+            .filter_map(|arg| arg.strip_prefix(PREFIX))
+            .next_back()
+    }) {
+        let mut values = Vec::new();
+        let valid = !value.is_empty()
+            && value.split(',').all(|item| match item.parse::<u64>() {
+                Ok(hz) if hz > 0 => {
+                    values.push(hz);
+                    true
+                }
+                _ => false,
+            });
+        if valid {
+            return BootPolicy::Fixed(values);
+        }
+        warn!("cpufreq: invalid cpufreq.fixed_frequency_hz={value}; refusing fixed-frequency OPP");
+        return BootPolicy::Governor(parse_governor(bootargs));
+    }
+    BootPolicy::Governor(parse_governor(bootargs))
 }
 
 fn parse_governor(bootargs: Option<&str>) -> Governor {
@@ -497,23 +524,23 @@ fn handle_request(
     refresh: Result<(), FrequencyError>,
 ) {
     match request {
-        Request::Domains(done) => done.finish(with_device(device, |driver| driver.domains())),
+        Request::Domains(done) => done.complete(with_device(device, |driver| driver.domains())),
         Request::Snapshot(domain, done) => {
-            done.finish(with_device(device, |driver| {
+            done.complete(with_device(device, |driver| {
                 domain_snapshot(driver, domain)
             }));
         }
         Request::AvailableOpps(domain, done) => {
-            done.finish(with_device(device, |driver| driver.available_opps(domain)));
+            done.complete(with_device(device, |driver| driver.available_opps(domain)));
         }
         Request::AllOpps(domain, done) => {
-            done.finish(with_device(device, |driver| driver.all_opps(domain)));
+            done.complete(with_device(device, |driver| driver.all_opps(domain)));
         }
         Request::CurrentOpp(domain, done) => {
-            done.finish(with_device(device, |driver| driver.current_opp(domain)));
+            done.complete(with_device(device, |driver| driver.current_opp(domain)));
         }
         Request::Limits(domain, done) => {
-            done.finish(with_device(device, |driver| driver.limits(domain)));
+            done.complete(with_device(device, |driver| driver.limits(domain)));
         }
         Request::SetGovernor(governor, done) => {
             let result = refresh.and_then(|()| {
@@ -527,7 +554,7 @@ fn handle_request(
                     Ok(())
                 }
             });
-            done.finish(result);
+            done.complete(result);
         }
         Request::SetFixed(domain, hz, done) => {
             let result = refresh.and_then(|()| {
@@ -540,7 +567,7 @@ fn handle_request(
                 state.last_fixed_adjustment = None;
                 Ok(())
             });
-            done.finish(result);
+            done.complete(result);
         }
     }
 }
@@ -766,6 +793,15 @@ fn apply_policies(
         match result {
             Ok((adjustment, current, reference_opps)) => {
                 publish_effective_performance(domain_index, current, &reference_opps);
+                if matches!(state.policy, Policy::Fixed(_))
+                    && state.last_reported_opp != Some(current)
+                {
+                    info!(
+                        "cpufreq: domain {:?} confirmed delivered OPP {} Hz under fixed policy",
+                        state.info.id, current
+                    );
+                    state.last_reported_opp = Some(current);
+                }
                 if let Some((requested, applied)) = adjustment {
                     if state.last_fixed_adjustment != Some(applied) {
                         let limit = if applied > requested {
@@ -840,14 +876,27 @@ fn busy_percent(delta_ns: u64, window_ns: u64) -> u64 {
     (delta_ns.saturating_mul(100) / window_ns.max(1)).min(100)
 }
 
-fn run_worker(device: Device, infos: Vec<DomainInfo>, initial: Governor) {
+fn run_worker(device: Device, infos: Vec<DomainInfo>, initial: BootPolicy) {
     let mut states: Vec<_> = infos
         .into_iter()
-        .map(|info| DomainState {
-            info,
-            policy: Policy::Governor(initial),
-            last_error: None,
-            last_fixed_adjustment: None,
+        .enumerate()
+        .map(|(index, info)| {
+            let policy = match &initial {
+                BootPolicy::Governor(governor) => Policy::Governor(*governor),
+                BootPolicy::Fixed(values) => Policy::Fixed(
+                    values
+                        .get(index)
+                        .copied()
+                        .unwrap_or_else(|| values.first().copied().unwrap_or(0)),
+                ),
+            };
+            DomainState {
+                info,
+                policy,
+                last_error: None,
+                last_fixed_adjustment: None,
+                last_reported_opp: None,
+            }
         })
         .collect();
     let mut busy = Vec::new();
@@ -888,6 +937,13 @@ fn run_worker(device: Device, infos: Vec<DomainInfo>, initial: Governor) {
 /// Starts the shared worker after every host CPU is online, before the OS app.
 /// Only host boot arguments are consulted; guest command lines never reach here.
 pub(crate) fn start_from_host_bootargs(bootargs: Option<&str>) {
+    if rdif_cpufreq::native::is_delegated() {
+        info!(
+            "cpufreq: native CPU DVFS ownership is delegated by host bootargs; host policy \
+             disabled"
+        );
+        return;
+    }
     if !rdrive::is_initialized() {
         return;
     }
@@ -907,18 +963,45 @@ pub(crate) fn start_from_host_bootargs(bootargs: Option<&str>) {
     }
     DOMAIN_COUNT.store(infos.len(), Ordering::Release);
     *GUEST_DOMAIN_EFFECTIVE.lock() = vec![None; infos.len()];
-    let governor = parse_governor(bootargs);
+    let mut policy = parse_boot_policy(bootargs);
+    let domains = infos.iter().map(|info| info.id).collect::<Vec<_>>();
+    if let BootPolicy::Fixed(values) = &policy
+        && values.len() != 1
+        && values.len() != domains.len()
+    {
+        warn!(
+            "cpufreq: fixed_frequency_hz provides {} value(s) for {} domains; using ondemand",
+            values.len(),
+            domains.len()
+        );
+        policy = BootPolicy::Governor(Governor::Ondemand);
+    }
     info!(
-        "cpufreq: starting shared {governor:?} governor for {} domains",
+        "cpufreq: starting shared {policy:?} policy for {} domains",
         infos.len()
     );
+    let worker_policy = policy.clone();
     crate::thread::builder(String::from("cpufreq-gov"))
-        .spawn(move || run_worker(device, infos, governor))
+        .spawn(move || run_worker(device, infos, worker_policy))
         .expect("failed to start cpufreq worker");
-    if governor == Governor::Performance
-        && let Err(error) = set_governor(governor)
-    {
-        warn!("cpufreq: boot performance policy was not fully applied: {error}");
+    match policy {
+        BootPolicy::Governor(governor) if governor == Governor::Performance => {
+            if let Err(error) = set_governor(governor) {
+                warn!("cpufreq: boot performance policy was not fully applied: {error}");
+            }
+        }
+        BootPolicy::Fixed(values) => {
+            for (index, domain) in domains.into_iter().enumerate() {
+                let hz = values.get(index).copied().unwrap_or_else(|| values[0]);
+                if let Err(error) = set_fixed_frequency(domain, hz) {
+                    warn!(
+                        "cpufreq: boot fixed OPP {hz} Hz was not applied to domain {}: {error}",
+                        domain.raw()
+                    );
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -949,6 +1032,60 @@ mod tests {
             parse_governor(Some("cpufreq.default_governor=bad")),
             Governor::Ondemand
         );
+    }
+
+    #[test]
+    fn boot_policy_selects_explicit_fixed_opp_or_governor() {
+        use super::{BootPolicy, parse_boot_policy};
+        assert_eq!(
+            parse_boot_policy(None),
+            BootPolicy::Governor(Governor::Ondemand)
+        );
+        assert_eq!(
+            parse_boot_policy(Some(
+                "cpufreq.default_governor=performance cpufreq.fixed_frequency_hz=816000000"
+            )),
+            BootPolicy::Fixed(vec![816_000_000])
+        );
+        assert_eq!(
+            parse_boot_policy(Some(
+                "cpufreq.fixed_frequency_hz=1800000000,2256000000,2256000000"
+            )),
+            BootPolicy::Fixed(vec![1_800_000_000, 2_256_000_000, 2_256_000_000])
+        );
+        assert_eq!(
+            parse_boot_policy(Some("cpufreq.fixed_frequency_hz=bad")),
+            BootPolicy::Governor(Governor::Ondemand)
+        );
+    }
+
+    #[test]
+    fn delegated_native_owner_rejects_host_policy_and_guest_hint_writes() {
+        use rdif_cpufreq::{
+            DomainId,
+            native::{NativePowerOwner, install_host_policy, reset_host_state_for_test},
+        };
+
+        use super::{
+            domains, publish_guest_hint, seed_guest_domain_performance, set_fixed_frequency,
+        };
+
+        reset_host_state_for_test();
+        install_host_policy(NativePowerOwner::DelegatedTo { builtin_vm_id: 1 }).unwrap();
+        assert_eq!(domains().unwrap_err(), FrequencyError::OwnershipConflict);
+        assert_eq!(
+            set_fixed_frequency(DomainId::new(0), 1_800_000_000).unwrap_err(),
+            FrequencyError::OwnershipConflict
+        );
+        assert_eq!(
+            seed_guest_domain_performance(0, 512).unwrap_err(),
+            FrequencyError::OwnershipConflict
+        );
+        assert_eq!(
+            publish_guest_hint(1, 1, 0, 0, 512).unwrap_err(),
+            FrequencyError::OwnershipConflict
+        );
+        reset_host_state_for_test();
     }
 
     #[test]

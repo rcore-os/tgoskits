@@ -15,10 +15,11 @@ args = [
 ]
 uefi = false
 to_bin = true
-fail_regex = ["(?i)\\bpanic(?:ked)?\\b", "(?m)^Error: ", "(?m)^/bin/sh: .*not found"]
+fail_regex = ['(?i)\bpanic(?:ked)?\b', '(?m)^Error: ', '(?m)^/bin/sh: .*not found', '(?m)^MYTRACE_EVENT_FAILED ']
 timeout = 240
 
 [[shell_check_steps]]
 shell_prefix = "root@starry:"
-shell_cmd = "/usr/bin/mytrace&"
-success_regex = ['(?m)^Waiting for Ctrl-C\.\.\.\s*$']
+shell_cmd = "/usr/bin/mytrace-check-event"
+success_regex = ['(?m)^MYTRACE_EVENT_OK filename=/tmp/mytrace-[a-zA-Z0-9]{6}/input\r?$']
+timeout = 30

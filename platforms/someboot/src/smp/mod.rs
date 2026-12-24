@@ -127,17 +127,24 @@ pub(crate) unsafe fn publish_percpu_layout() {
     unsafe { CPU_AREA_RUNTIME_COUNT.update(|count| *count = cpu_count) };
 }
 
-/// Publishes the page-table facts consumed by secondary boot trampolines.
+/// Publishes the page-table facts consumed by secondary boot trampolines and
+/// reports the boot root's retirement.
 ///
 /// Final-high initialization has already constructed and exposed every
 /// CPU-local Rust value. This late phase may update only the separate boot
 /// metadata records; touching the complete allocation would also invalidate
 /// live CPU data and primary/secondary stacks.
-pub(crate) fn finalize_secondary_boot_metadata() {
+///
+/// The recorded root and the reported fact come from one architecture
+/// decision. A build whose final root is the boot root keeps the boot root and
+/// reports `false`, so its ordinary startup is unchanged.
+pub(crate) fn finalize_secondary_boot_metadata() -> bool {
     let boot_table = crate::mem::mmu::boot_table_addr();
     let primary_table = kernel_page_table_paddr();
+    let transition = Arch::secondary_boot_table_paddr(boot_table, primary_table);
+    let secondary_table = transition.unwrap_or(boot_table);
     for meta in cpu_meta_list_mut() {
-        meta.boot_table_paddr = boot_table;
+        meta.boot_table_paddr = secondary_table;
         meta.primary_table_paddr = primary_table;
         dcache_range(
             DCacheOp::Clean,
@@ -145,6 +152,13 @@ pub(crate) fn finalize_secondary_boot_metadata() {
             size_of::<PerCpuMeta>(),
         );
     }
+    // A single-hart MAE platform has no secondary that could reload the
+    // initial root. The primary must already have installed a different root.
+    #[cfg(all(target_arch = "riscv64", feature = "thead-mae"))]
+    if runtime_cpu_count() == 1 && primary_table != 0 && primary_table != boot_table {
+        return true;
+    }
+    transition.is_some()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -514,8 +528,7 @@ fn set_cpu_area_region(start: usize, size: usize, cpu_count: usize) {
 }
 
 fn initialize_runtime_metadata() {
-    let entry_phys =
-        crate::mem::virt_to_phys(crate::entry::secondary_entry as *const () as *const u8);
+    let entry_phys = crate::mem::virt_to_phys(Arch::secondary_kernel_entry_fn_address().cast());
     let entry_virt = crate::mem::__kimage_va(entry_phys) as usize;
     let cpu_ids = cpu_iter::cpu_id_list();
     let capacities = cpu_ids

@@ -16,13 +16,6 @@ use super::types::{
 
 static CASE_RUN_ID: AtomicU64 = AtomicU64::new(0);
 
-impl CaseAssetLayout {
-    /// Inputs prepared before cache lookup, outside CMake's resettable build tree.
-    pub(crate) fn host_assets_dir(&self) -> PathBuf {
-        self.run_dir.join("host-assets")
-    }
-}
-
 /// Resolves the Cargo target directory used for a test build target.
 pub(crate) fn resolve_target_dir(target_dir: &Path, target: &str) -> anyhow::Result<PathBuf> {
     Ok(target_dir.join(target))
@@ -60,6 +53,7 @@ fn asset_layout(
     let cache_dir = work_dir.join(CASE_CACHE_DIR_NAME);
 
     Ok(CaseAssetLayout {
+        host_assets_dir: None,
         staging_root: run_dir.join(CASE_STAGING_DIR_NAME),
         build_dir: run_dir.join(CASE_BUILD_DIR_NAME),
         overlay_dir: run_dir.join(CASE_OVERLAY_DIR_NAME),

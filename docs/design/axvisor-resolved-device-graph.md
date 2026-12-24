@@ -93,7 +93,7 @@ pub trait DeviceModel: Send + Sync {
 每个节点拥有稳定 `DeviceNodeId`、可选父节点、显式依赖、dyn 模型和固件能力。节点种类为：
 
 - `Virtual`：完全由 Axvisor 实现；
-- `HostPassthrough`：保留规范化 host 固件身份和固定映射；
+- `HostPassthrough`：保留规范化 host 固件身份和固定映射，并携带映射关联的设备 owner 与 [DMA 退休能力](axvisor-stage2-ownership.md#统一映射事务)；
 - `HostReplacement`：沿用 host 地址、中断和固件身份，但运行时由虚拟模型替换，例如 VGIC；
 - `FirmwareOnly`：只参与 FDT/ACPI 的总线、容器或 provider。
 
@@ -138,11 +138,13 @@ PCI topology 在 `ResolvedDeviceGraph` 的同一解析事务内消费已规划�
 
 AArch64 使用同一个 typed provider 和 root binding。没有 endpoint 时，graph 不实例化 host 节点，也不申请 ECAM、memory aperture 或 runtime root service，自动 MMIO 只能使用原 `0x0b00_0000..0x1000_0000` 低窗口。只有现有 typed `PciFunctionRequirement` 引用 AArch64 host key 时，计划才按 `PciHostProvider::node_id()` 将 `0x1000_0000..0x1_0000_0000` 登记为该 owner 的额外自动 MMIO 域；默认低窗口和普通请求的搜索范围保持不变，不会按配置 model 名或固定节点标识启用扩展。`AddressAllocator` 对 `Auto` 请求合并默认域与当前 requester 的 owner 域，按起始地址选择最低可用位置，并继续使用同一份 reserved 和已分配 MMIO 账本，因此跨域重叠、保留区和不连续域都不会被跨越。`Aarch64PciHostModel` 的 ECAM 与 memory aperture 都可由低窗口加 owner 扩展取得；host 的实际低池占用量会随保留区和请求顺序变化，因此原低窗口在 host 分配后不足时，后续普通 `Auto` 请求必须返回资源不足，不能消耗 host 扩展。`reserve_guest_memory()` 将 `AxVMConfig::memory_regions()` 登记为 MMIO 保留区，`VmResourcePlanner::plan()` 先分配固定虚拟 MMIO 和显式直通映射，再为自动请求选择最低可用地址；自动避让覆盖资源池中已登记的保留区和已分配资源。该边界保证普通自动 MMIO 不会越过原低窗口进入 host 专属扩展区，但不新增覆盖全部 provided DTB 静态设备 `reg` 的普通 MMIO 通用冲突检测；其中 CPU-addressable retained `reg` 与 PCI host 窗口的冲突继续由 `install_pci_host()` 检查。
 
-`reserved_address_ranges` 只用于排除默认直通映射，没有单独登记为 MMIO 分配禁区；`GuestRegionPlanner` 允许它与虚拟设备区间在包含关系下重叠。启动描述占用区间也没有单独登记到该资源池。超过默认 64 MiB 的 AArch64 PCI memory aperture 是例外：typed BAR factory 在生成 host provider 时携带 `reserved_address_ranges` 作为 owner-scoped MMIO exclusion，`DeclaredDeviceGraph::resolve()` 只让该 host 的自动 ECAM/aperture 分配避开这些区间；默认小 aperture、普通自动 MMIO 和其他 requester 仍使用原有全局账本，不能把继承保留区全局化或让同一个资源同时进入 emulated 与 direct mapping。`patch_guest_fdt_for_runtime()` 在同一个 `FdtTree` 上先安装普通设备和串口，再由 `install_pci_host()` 检查已有 bridge、节点路径以及 ECAM/memory aperture 的 `reg` 冲突并安装可选 PCI host；全部安装完成后统一执行 disabled、reserved-memory 和 phandle 最终校验。`/reserved-memory` 中由 `memory_regions()` 覆盖的部分随客户机内存被避开，其余 CPU-addressable 静态 `reg` 对 host 窗口的冲突继续由这一步直接失败，不重新分配 PCI 窗口。普通自动 MMIO 不进入 host 专属扩展域，低池不足时直接返回资源不足；无 PCI host 和无扩展域的 VM 继续使用原有低窗口边界。
+GPA 保留区及启动描述是 `GuestLayoutPlanner` 的冲突检查输入，不授予 HPA 映射。模拟设备安排在 trap 区，只有持 grant 的物理资源可映射；保留描述与其所属模拟设备的重合不产生直映。超过默认 64 MiB 的 AArch64 PCI memory aperture 是例外：typed BAR factory 在生成 host provider 时携带 `reserved_address_ranges` 作为 owner-scoped MMIO exclusion，`DeclaredDeviceGraph::resolve()` 只让该 host 的自动 ECAM/aperture 分配避开这些区间；默认小 aperture、普通自动 MMIO 和其他 requester 仍使用原有全局账本，不能把继承保留区全局化或让同一个资源同时进入 emulated 与 direct mapping。`patch_guest_fdt_for_runtime()` 在同一个 `FdtTree` 上先安装普通设备和串口，再由 `install_pci_host()` 检查已有 bridge、节点路径以及 ECAM/memory aperture 的 `reg` 冲突并安装可选 PCI host；全部安装完成后统一执行 disabled、reserved-memory 和 phandle 最终校验。`/reserved-memory` 中由 `memory_regions()` 覆盖的部分随客户机内存被避开，其余 CPU-addressable 静态 `reg` 对 host 窗口的冲突继续由这一步直接失败，不重新分配 PCI 窗口。普通自动 MMIO 不进入 host 专属扩展域，低池不足时直接返回资源不足；无 PCI host 和无扩展域的 VM 继续使用原有低窗口边界。
 
-ECAM frontend 和 aperture frontend 只委托同一 `PciRootState`。host model 显式声明 `FdtContributionSpec::PciHostBridge`，`Aarch64FirmwarePlan` 按贡献类别消费已解析的 ECAM 与 memory aperture，并验证贡献所有者和 PCI topology 一致，不按固定节点 ID 另行发现固件资源。架构固件适配器据此生成 `pci-host-ecam-generic` 节点。`pci::registers::cpu_registers` 将各层总线 `ranges` 逐层转换到根地址空间，再检查整个 MMIO 窗口；空 `ranges` 表示恒等映射，缺失表示该总线没有 CPU 地址映射，畸形、歧义或无法完整映射的窗口明确失败。已有 PCI bridge、冲突 `reg`、无 DTB endpoint、4 GiB 以下无合法窗口或 host range 契约无效时明确失败，不覆盖或猜测 fallback。ArceOS `pci-memory-test` 客户机从 DTB 发现 ECAM、bus-range 和 memory window，并验证私有 64 KiB BAR2 位于该窗口内，不依赖默认分配地址。该端点使用仓库内部 PCI 测试占位身份 `1234:5678`，数值来自现有测试先例，不是 PCI-SIG 正式分配，也不声明 ivshmem 兼容能力；客户机显式拒绝原 `1af4:1110` 身份。
+物理直通、宿主排除和 PCI 窗口冲突检查共用 `registers::cpu_registers()`。逐级应用父总线的 `ranges`，缺少该属性的子设备只有本地偏移，不生成 CPU 映射。空属性表示恒等映射。PCI 桥窗口的父总线地址也要转换到根地址空间。
 
-ivshmem endpoint 复用同一 typed PCI host 和 `ResolvedDeviceGraph`。`IvshmemPciModel` 的 BAR2 由 link reservation 尺寸决定，BAR assignment 或 relocation 通过 `Stage2Remap` 写入客户机 stage-2，不建立第二份 PCI 路由表。单向量 MSI-X 由 endpoint 的 `MsiResourceRequest` 解析；固件计划只在 guest ITS 唯一且可用时向 PCI host 写入 requester `msi-map`，设备语义和 Message V1 协议仍分别归 `axdevice::ivshmem` 与 `axivshmem` 所有。
+ECAM frontend 和 aperture frontend 只委托同一 `PciRootState`。host model 显式声明 `FdtContributionSpec::PciHostBridge`，`Aarch64FirmwarePlan` 按贡献类别消费已解析的 ECAM 与 memory aperture，并验证贡献所有者和 PCI topology 一致，不按固定节点 ID 另行发现固件资源。架构固件适配器据此生成 `pci-host-ecam-generic` 节点。`registers::cpu_registers` 将各层总线 `ranges` 逐层转换到根地址空间，再检查整个 MMIO 窗口；空 `ranges` 表示恒等映射，缺失表示该总线没有 CPU 地址映射，畸形、歧义或无法完整映射的窗口明确失败。已有 PCI bridge、冲突 `reg`、无 DTB endpoint、4 GiB 以下无合法窗口或 host range 契约无效时明确失败，不覆盖或猜测 fallback。ArceOS `pci-memory-test` 客户机从 DTB 发现 ECAM、bus-range 和 memory window，并验证私有 64 KiB BAR2 位于该窗口内，不依赖默认分配地址。该端点使用仓库内部 PCI 测试占位身份 `1234:5678`，数值来自现有测试先例，不是 PCI-SIG 正式分配，也不声明 ivshmem 兼容能力；客户机显式拒绝原 `1af4:1110` 身份。
+
+ivshmem endpoint 复用同一 typed PCI host 和 `ResolvedDeviceGraph`。`IvshmemPciModel` 的 BAR2 由 link reservation 尺寸决定，BAR assignment 或 relocation 通过 `GuestMappingPort` 向 VM control owner 提交 lease 变更，硬件确认后才发布 PCI 状态，不建立第二份映射权威。单向量 MSI-X 由 endpoint 的 `MsiResourceRequest` 解析；固件计划只在 guest ITS 唯一且可用时向 PCI host 写入 requester `msi-map`，设备语义和 Message V1 协议仍分别归 `axdevice::ivshmem` 与 `axivshmem` 所有。
 
 runtime 注册时，host bundle 必须恰好发布一个 `PciRootBinding` 服务，runtime 校验其 host node id 与 `Arc` 身份均匹配本节点 resolved topology；endpoint bundle 声明 bundle-local device index 实现 resolved function，runtime 只沿冻结的 host dependency 取得该 binding，分配最终 endpoint `DeviceId` 并生成不可伪造的 `EndpointRouteToken`。token 同时携带 `DeviceId`、`EndpointBindingGeneration` 和当前 `RoutedAdmissionEpoch` 快照，不携带任何 capability；经 binding 原子写入 root 后把 lease 保存在 runtime 中。缺失、重复、owner 不匹配、来自非 dependency 节点的 root service 或 bind 失败都会回滚整个 bundle 注册。route publication 之前 endpoint、validated contract、routed grant、`DmaGrant` 和 `IrqLine` 均不可达；只有全部资源就绪后才发布 route。
 
@@ -186,3 +188,13 @@ vPLIC 在自己的 `Device::read/write` 成功后发布 VSEIP 状态；LoongArch
 资源/registry 锁不在设备或控制器状态锁内获取；设备模型构建发生在 VM 可运行前。回调、唤醒、IPI 和物理 IRQ 操作遵守具体控制器的锁外执行契约。
 
 测试只保留守住边界的节点：确定性分配、命名空间/共享规则、claim 与 bundle 回滚、catalog 错误，以及一个跨 crate 的配置 → dyn 图 → 固件 → runtime 集成场景。PCI 侧同等保留 typed BDF/BAR 解析、config/BAR 状态机、root binding 与回滚矩阵、x86 CF8/CFC 兼容的边界测试。架构 QEMU 用例继续验证 AArch64 VGIC、x86 ACPI 与四架构启动；x86 `pci-enumeration` VMX/SVM 用例验证 generic vPCI，PCI Block VMX/SVM 用例验证 `1af4:1042` 的 Linux 驱动绑定、BAR/INTx、双向 DMA、read-after-write、只读拒写和 guest-visible flush。
+
+## Native power 资源事实与固件路由
+
+物理 CPU power 控制权由宿主级静态 owner 与 generation lease 决定，不是设备树属性或 per-VM 推断结果。平台 driver 在早期 typed policy 之后发布不可变 `NativePowerResources`；AxVM 只消费通用描述：
+
+- 非 native owner 的 mutable provider MMIO 与 SCMI shmem 范围建模为固定 MMIO 资源的 `HostReplacement` 节点（SCMI shmem 由代理设备提供，其余由拒绝 guest 访问的 protected MMIO 设备承担固定 claim），从 host passthrough 映射中挖除并与显式 passthrough/memory/虚拟设备声明统一检查重叠；禁用或宿主专用 provider 节点不进入客户机固件。在启用 `native-power-protection` 的构建中，清单缺失或结构无效时拒绝 VM 构建；未启用该能力的既有平台构建保持原有未受保护路径。
+- Host SCMI 模式把私有 shmem 建模为固定 MMIO 资源的 `HostReplacement` 设备，并在同一 `DeviceBundle` 注册 per-run `FirmwareCallPort` 服务；SMC exit 通过当前 `RunServices` 的 `DeviceRuntime` 服务路由，trap 层不查全局 VM、不解析 FDT、不等待驱动。
+- 受保护的 MMC `vqmmc-supply` 由平台 manifest 的 `voltage_domains` 声明两级受控电压域时，AxVM 在客户机固件中投影标准 `regulator-gpio` 节点及固定 GPA 的虚拟 `wd,mbl-gpio` 控制页，并在设备图中加入对应固定 MMIO 的虚拟稳压器设备；客户机 GPIO 状态写入经域/电压校验后调用宿主 `VoltageDomainProxy` 执行精确调压和读回确认，设备释放/VM 复位时恢复默认电压，不建立真实 PMIC/SPI 访问映射。
+- Native owner 的固件通道以 service-only 图节点绑定精确 function ID 与 grant，只有当前 generation lease 匹配才允许转发；销毁/失败时设备图与 shmem/MMIO 映射、权限 generation 一并撤销。
+- 所有资源地址、provider specifier、保护规则、固定 claim 与 stage-2 hole 都由同一解析图/资源计划产生，FDT/ACPI 输出和运行时访问路由复用该事实，不另建地址或所有者状态。

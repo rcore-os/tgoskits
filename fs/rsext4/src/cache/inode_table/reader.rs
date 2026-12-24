@@ -1,13 +1,46 @@
-//! Cache-only inspection with no device access or OS synchronization.
+//! Cache-only inspection with no device access or wait on the mount owner.
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use spinning_top::Spinlock;
+// The mount owner may allocate or clone an entire map. Readers only try
+// once and can fall back to serialized lookup after a miss.
+#[cfg(not(all(feature = "std", not(target_os = "none"))))]
+use ax_sync::Mutex;
+#[cfg(all(feature = "std", not(target_os = "none")))]
+use hosted::Mutex;
+
+// Standalone tools and fuzzers have no kernel synchronization provider.
+#[cfg(all(feature = "std", not(target_os = "none")))]
+mod hosted {
+    extern crate std;
+
+    use std::sync::{MutexGuard, TryLockError};
+
+    pub(in crate::cache::inode_table) struct Mutex<T>(std::sync::Mutex<T>);
+
+    impl<T> Mutex<T> {
+        pub(super) fn new(value: T) -> Self {
+            Self(std::sync::Mutex::new(value))
+        }
+
+        pub(in crate::cache::inode_table) fn lock(&self) -> MutexGuard<'_, T> {
+            self.0.lock().expect("inode cache poisoned")
+        }
+
+        pub(super) fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
+            match self.0.try_lock() {
+                Ok(guard) => Some(guard),
+                Err(TryLockError::WouldBlock) => None,
+                Err(TryLockError::Poisoned(_)) => panic!("inode cache poisoned"),
+            }
+        }
+    }
+}
 
 use super::*;
 
 pub(super) struct SharedInodes {
-    pub(super) entries: Spinlock<BTreeMap<InodeCacheKey, CachedInode>>,
+    pub(super) entries: Mutex<BTreeMap<InodeCacheKey, CachedInode>>,
     paused: AtomicUsize,
     alive: AtomicBool,
 }
@@ -15,7 +48,7 @@ pub(super) struct SharedInodes {
 impl SharedInodes {
     pub(super) fn new(entries: BTreeMap<InodeCacheKey, CachedInode>) -> Self {
         Self {
-            entries: Spinlock::new(entries),
+            entries: Mutex::new(entries),
             paused: AtomicUsize::new(0),
             alive: AtomicBool::new(true),
         }

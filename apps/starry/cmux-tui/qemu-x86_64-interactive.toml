@@ -1,0 +1,27 @@
+# Interactive StarryOS x86_64 UEFI session for cmux-tui + Claude Code + Codex CLI.
+# Omits shell_check_steps and timeout so QEMU attaches directly to the host terminal.
+args = [
+    "-machine",
+    "q35",
+    "-cpu",
+    "Haswell",
+    "-smp",
+    "2",
+    "-nographic",
+    "-m",
+    "4G",
+    "-device",
+    "nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",
+    "-drive",
+    "id=disk0,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-x86_64-alpine.img",
+    "-device",
+    "virtio-net-pci,netdev=net0",
+    "-netdev",
+    "user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:7788-:7788",
+]
+uefi = true
+to_bin = true
+fail_regex = ['(?i)\bpanic(?:ked)?\b']
+
+[rootfs_preparation]
+min_free_mib = 512

@@ -85,7 +85,11 @@ pub(super) fn run() -> Status {
         let mut ticks = 200_u16;
         let mut broadcast_failures = 0;
         loop {
-            let mut progress = || {
+            let mut progress = |event: direct::Progress<'_>| {
+                if let direct::Progress::Message(message) = event {
+                    beacon.report(message);
+                    return;
+                }
                 beacon.progress();
                 ticks = ticks.saturating_add(1);
                 if ticks >= 200 {
@@ -103,7 +107,7 @@ pub(super) fn run() -> Status {
                     }
                 }
             };
-            progress();
+            progress(direct::Progress::Tick);
             match listener.poll(&mut ota, &mut server, &mut progress) {
                 direct::Action::None => boot::stall(Duration::from_millis(10)),
                 direct::Action::Reset => {
