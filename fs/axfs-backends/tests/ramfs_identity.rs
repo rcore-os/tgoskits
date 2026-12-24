@@ -2,14 +2,16 @@
 
 use std::sync::{Arc, Weak};
 
+use ax_fs_ng::file::resident_file;
 use ax_runtime as _;
 use ax_sync::Mutex;
 use axfs_backends::memory::tmpfs;
 use axfs_ng_vfs::{
     AllowAllPolicy, CreateAttr, CreateSpec, DentryPosition, FilesystemId, InodeId,
     InodeLifecycleObserver, LocationBinding, Mountpoint, NodePermission, PinnedLocation,
-    RemoveEffect, VfsError,
+    RemoveEffect, VfsDomain, VfsError,
 };
+use axfs_ramfs::{MemoryFs, MemoryKind};
 
 const ATTR: CreateAttr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0);
 
@@ -187,11 +189,19 @@ fn location_position_tracks_linked_renamed_disconnected_and_mount_root() {
 
 #[test]
 fn ramfs_inode_retirement_waits_for_final_link_and_open_reference() {
-    let fs = tmpfs();
+    let domain = VfsDomain::new();
+    let (fs, _) = MemoryFs::create(
+        &domain,
+        MemoryKind::Tmpfs {
+            bytes: None,
+            inodes: None,
+        },
+        resident_file,
+    );
     let fs_id = fs.id();
     let observer = RecordingLifecycleObserver::new();
     let weak = Arc::downgrade(&observer) as Weak<dyn InodeLifecycleObserver>;
-    fs.domain().register_inode_lifecycle_observer(weak);
+    domain.register_inode_lifecycle_observer(weak);
 
     let root = Mountpoint::new_root(&fs).root_location();
     let file = root.create("held.txt", CreateSpec::Regular, ATTR).unwrap();
