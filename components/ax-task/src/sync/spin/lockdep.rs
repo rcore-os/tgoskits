@@ -4,7 +4,7 @@ use super::base::BaseSpinLock;
 pub use crate::sync::lockdep::{DEFAULT_LOCK_SUBCLASS, LockdepMap};
 use crate::sync::{
     context::GuardState,
-    lockdep::{LockdepMapView, PreparedAcquire, prepare_acquire},
+    lockdep::{HeldLockKind, LockdepMapView, PreparedAcquire, prepare_acquire},
 };
 
 #[derive(Clone, Copy)]
@@ -16,7 +16,7 @@ pub(crate) struct Lockdep<'map> {
 
 pub(crate) struct LockdepAcquireRequest<'map> {
     pub map: LockdepMapView<'map>,
-    pub lock_kind: &'static str,
+    pub lock_kind: HeldLockKind,
     pub trace_kind: &'static str,
     pub addr: usize,
     pub is_try: bool,
@@ -46,7 +46,7 @@ impl<'map> Lockdep<'map> {
         let addr = lock as *const _ as *const () as usize;
         Self::prepare_map::<G>(
             lock.lockdep_map(),
-            "spin lock",
+            HeldLockKind::Spin,
             "spin",
             addr,
             is_try,
@@ -59,7 +59,7 @@ impl<'map> Lockdep<'map> {
     #[track_caller]
     pub(crate) fn prepare_map<G: GuardState>(
         map: &'map LockdepMap,
-        lock_kind: &'static str,
+        lock_kind: HeldLockKind,
         trace_kind: &'static str,
         addr: usize,
         is_try: bool,
@@ -126,11 +126,6 @@ pub(crate) fn release<G: GuardState>(addr: usize) {
 #[inline(always)]
 pub(crate) fn release_kind<G: GuardState>(kind: &'static str, addr: usize) {
     release_external(kind, addr, type_name::<G>(), tracks_task_locks::<G>());
-}
-
-#[inline(always)]
-pub(crate) fn release_trace_only<G: GuardState>(kind: &'static str, addr: usize) {
-    release_external(kind, addr, type_name::<G>(), false);
 }
 
 #[inline(always)]

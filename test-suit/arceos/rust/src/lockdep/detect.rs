@@ -1,12 +1,13 @@
 use ax_std::os::arceos::{
     modules::{ax_hal::cpu::interrupt::irqs_enabled, ax_runtime::emergency_console},
-    sync::{InterruptibleMutexExt, Mutex, RawSpinLock, RawSpinRwLock, RwSemaphore},
+    sync::{Mutex, RawSpinLock, RawSpinRwLock, RwSemaphore},
 };
 
 pub fn run() -> crate::TestResult {
     failed_attempts_preserve_the_owner();
     mutex_initialization_sites_are_distinct();
     rwsem_lifetime();
+    third_party_classes();
     spin_single_task_abba();
     panic!("lockdep did not report an expected lock order inversion");
 }
@@ -80,4 +81,27 @@ fn rwsem_lifetime() {
     }
     let _reader = a.read();
     assert!(a.try_write().is_none());
+}
+fn third_party_classes() {
+    use core::panic::Location;
+
+    use ax_lock_api::{Mutex, MutexClass};
+
+    enum Queue {}
+    enum Device {}
+    impl MutexClass for Queue {
+        const SITE: &'static Location<'static> = Location::caller();
+    }
+    impl MutexClass for Device {
+        const SITE: &'static Location<'static> = Location::caller();
+    }
+
+    let queue = Mutex::<Queue, _>::new(());
+    let device = Mutex::<Device, _>::new(());
+    for _ in 0..2 {
+        let _queue = queue.lock();
+        let _device = device.lock();
+        assert!(queue.try_lock().is_none());
+    }
+    assert!(queue.try_lock().is_some());
 }

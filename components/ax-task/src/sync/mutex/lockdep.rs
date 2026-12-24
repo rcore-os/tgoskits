@@ -40,7 +40,7 @@ impl<'lock> LockdepAcquire<'lock> {
     pub(in crate::sync) fn prepare_view(request: LockdepAcquireRequest<'lock>) -> Self {
         let prepared = common::prepare_acquire(
             request.map,
-            "mutex",
+            common::HeldLockKind::Mutex,
             request.addr,
             request.caller,
             request.subclass,

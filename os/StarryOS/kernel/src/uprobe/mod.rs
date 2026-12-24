@@ -20,14 +20,14 @@ use ax_runtime::hal::cpu::context::UserRegisters;
 use kprobe::{ProbeBuilder, Uprobe};
 
 use crate::{
+    compat::probe_locks::KprobeLock,
     kprobe::{KernelKprobeOps, ptregs_write_back, trapframe_to_ptregs},
-    sync::RawSpinLockIrqSaveBackend,
     task::{UserTaskRef, current_user_task},
 };
 
 /// Concrete `kprobe::Uprobe` parameterized on the kernel's raw mutex and
 /// auxiliary ops (the same `L` / `F` the kprobe types use).
-pub type KernelUprobe = Uprobe<RawSpinLockIrqSaveBackend, KernelKprobeOps>;
+pub type KernelUprobe = Uprobe<KprobeLock, KernelKprobeOps>;
 
 /// Register a uprobe into the *current* process' per-process manager.
 pub fn register_uprobe(builder: ProbeBuilder<KernelKprobeOps>) -> Arc<KernelUprobe> {
@@ -50,11 +50,8 @@ pub fn unregister_uprobe(uprobe: Arc<KernelUprobe>) {
 /// Dispatch a breakpoint exception to the current process' uprobe manager.
 /// Returns `Some(())` if a uprobe handled it.
 ///
-/// Runs from exception context (IRQs disabled), so the per-process manager — a
-/// sleeping mutex (see [`crate::task::ProcessData::uprobe_manager`]) — is taken
-/// with `try_lock()`, which is a single CAS and safe here. At fire time the
-/// manager is uncontended (arming happens in syscall context on the same task),
-/// so the lock is always acquired; a contended miss just reports "unhandled".
+/// The manager snapshots its breakpoint list under the IRQ-save probe lock.
+/// Trap dispatch never acquires the sleeping probe-point update mutex.
 pub fn break_uprobe_handler(task: &UserTaskRef, tf: &mut UserRegisters) -> Option<()> {
     let manager = &task.as_thread().proc_data.uprobe_manager;
     let mut pt_regs = trapframe_to_ptregs(tf);
