@@ -12,7 +12,6 @@ use axum::{
 };
 use rust_embed::RustEmbed;
 use serde_json::{Value, json};
-use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
 
 use crate::{
@@ -20,18 +19,19 @@ use crate::{
     device::{Devices, Session},
     instance::{Instance, instances, token},
     report, store,
-    workspace::{Workspace, load, lock, now, registry},
+    workspace::{Workspace, load, now},
 };
 
 #[derive(Clone)]
 pub(crate) struct Actor {
     expires: f64,
+    port: u16,
     pub session: Arc<Mutex<Option<Session>>>,
 }
 
 pub(crate) struct App {
     ws: Workspace,
-    host: String,
+
     name: String,
     branch: String,
     mapped: bool,
@@ -56,15 +56,16 @@ async fn guard(State(app): State<Shared>, mut req: Request, next: Next) -> Resul
     let headers = req.headers();
     let origin = headers.get(header::ORIGIN);
     let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
-    let allowed_host =
-        host.is_some_and(|h| h == app.host || h == app.host.replace("127.0.0.1", "localhost"));
-    let allowed_origin = origin.is_none_or(|o| {
-        o.to_str().ok().is_some_and(|value| {
-            value == format!("http://{}", app.host)
-                || value == format!("http://{}", app.host.replace("127.0.0.1", "localhost"))
-        })
-    });
-    if !allowed_host || (origin.is_some() || req.method() == Method::POST) && !allowed_origin {
+    let host = host.ok_or(Code::FORBIDDEN)?;
+    let port = host
+        .strip_prefix("127.0.0.1:")
+        .or_else(|| host.strip_prefix("localhost:"))
+        .and_then(|v| v.parse::<u16>().ok())
+        .filter(|p| *p != 0)
+        .ok_or(Code::FORBIDDEN)?;
+    if origin.is_some_and(|o| o.to_str().ok() != Some(format!("http://{host}").as_str()))
+        || (req.method() == Method::POST && origin.is_none())
+    {
         return Err(Code::FORBIDDEN);
     }
     let path = app.ws.home.join("workspace.json");
@@ -97,11 +98,12 @@ async fn guard(State(app): State<Shared>, mut req: Request, next: Next) -> Resul
             .lock()
             .await
             .get(key)
-            .filter(|a| a.expires > now())
+            .filter(|a| a.expires > now() && a.port == port)
             .cloned()
             .ok_or(Code::UNAUTHORIZED)?;
         req.extensions_mut().insert(actor);
     }
+    req.extensions_mut().insert(port);
     let mut response = next.run(req).await;
     for (key, value) in [
         ("cache-control", "no-store"),
@@ -115,27 +117,22 @@ async fn guard(State(app): State<Shared>, mut req: Request, next: Next) -> Resul
     Ok(response)
 }
 
-async fn pair(State(app): State<Shared>, body: String) -> Result<Json<String>, Code> {
+async fn window_ticket(
+    State(app): State<Shared>,
+    Extension(actor): Extension<Actor>,
+) -> Result<Json<String>, Code> {
+    blocking(move || crate::instance::mint(app.ws.id, actor.port))
+        .await
+        .map(Json)
+}
+
+async fn pair(
+    State(app): State<Shared>,
+    Extension(port): Extension<u16>,
+    body: String,
+) -> Result<Json<String>, Code> {
     let id = app.ws.id;
-    let valid = blocking(move || {
-        let reg = registry()?;
-        let _guard = lock(&reg, "instances.lock")?;
-        let path = reg.join(format!("{id}.ticket"));
-        if !path.try_exists()? {
-            return Ok(false);
-        }
-        let ticket = load(&path)?;
-        if ticket["expires"].as_f64().is_none_or(|v| v <= now())
-            || !ticket["ticket"]
-                .as_str()
-                .is_some_and(|t| bool::from(t.as_bytes().ct_eq(body.trim().as_bytes())))
-        {
-            return Ok(false);
-        }
-        std::fs::remove_file(path)?;
-        Ok(true)
-    })
-    .await?;
+    let valid = blocking(move || crate::instance::consume(id, port, body.trim())).await?;
     if !valid {
         return Err(Code::UNAUTHORIZED);
     }
@@ -146,6 +143,7 @@ async fn pair(State(app): State<Shared>, body: String) -> Result<Json<String>, C
         format!("Bearer {key}"),
         Actor {
             expires: now() + 28800.0,
+            port,
             session: Arc::default(),
         },
     );
@@ -204,6 +202,11 @@ async fn events(
     Sse::new(stream)
 }
 
+async fn display(State(app): State<Shared>, Path(id): Path<uuid::Uuid>) -> Result<Response, Code> {
+    let bytes = blocking(move || crate::video::frame(&app.ws, id)).await?;
+    Ok(([(header::CONTENT_TYPE, "image/jpeg")], bytes).into_response())
+}
+
 async fn evidence(State(app): State<Shared>, Path(id): Path<i64>) -> Result<Response, Code> {
     use rusqlite::OptionalExtension;
     let bytes = blocking(move || {
@@ -229,7 +232,7 @@ async fn download(State(app): State<Shared>, Path(fmt): Path<String>) -> Result<
 }
 
 #[derive(RustEmbed)]
-#[folder = "web/dist/"]
+#[folder = "$TG_STUDIO_WEB/"]
 #[allow_missing = true]
 struct Web;
 
@@ -239,7 +242,20 @@ pub(crate) fn has_assets() -> bool {
 
 async fn asset(uri: axum::http::Uri) -> Result<Response, Code> {
     let path = match uri.path() {
-        "/" => "index.html",
+        "/" | "/plans" | "/runs" | "/experiments" | "/tests" | "/devices" | "/console"
+        | "/activity" | "/reports" => "index.html",
+        p if [
+            "/plans/",
+            "/runs/",
+            "/experiments/",
+            "/devices/",
+            "/console/",
+        ]
+        .iter()
+        .any(|prefix| p.starts_with(prefix)) =>
+        {
+            "index.html"
+        }
         p if p.starts_with("/assets/") => &p[1..],
         _ => return Err(Code::NOT_FOUND),
     };
@@ -258,7 +274,6 @@ pub(crate) fn router(ws: Workspace, instance: &Instance) -> Result<Router> {
         .args(["branch", "--show-current"])
         .output()?;
     let app = Arc::new(App {
-        host: format!("127.0.0.1:{}", instance.browser),
         name: instance.name.clone(),
         branch: String::from_utf8(branch.stdout)?.trim().to_owned(),
         mapped: instance.mapped,
@@ -267,13 +282,21 @@ pub(crate) fn router(ws: Workspace, instance: &Instance) -> Result<Router> {
         devices: Devices::new(ws.id)?,
         ws,
     });
+    tokio::spawn(crate::jobs::observe(app.ws.clone()));
+    crate::agent::listen(app.ws.clone(), app.consoles.clone())?;
     let router = Router::new()
         .route(
             "/api/workbench",
             post(workbench).layer(DefaultBodyLimit::max(1024 * 1024)),
         )
+        .route(
+            "/identity",
+            get(|State(app): State<Shared>| async move { app.ws.id.to_string() }),
+        )
         .route("/api/pair", post(pair))
+        .route("/api/window", post(window_ticket))
         .route("/api/console/{id}", get(console))
+        .route("/api/display/{id}", get(display))
         .route("/api/state", get(state))
         .route("/api/events", get(events))
         .route("/api/evidence/{id}", get(evidence))
@@ -306,7 +329,7 @@ async fn console(
                 socket,
                 expires: tokio::time::Instant::now() + lifetime,
             };
-            let _ = sender.try_send(client);
+            let _ = sender.try_send(crate::console::Event::Join(Box::new(client)));
         }))
 }
 
