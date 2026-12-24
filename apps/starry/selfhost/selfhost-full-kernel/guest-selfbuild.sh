@@ -235,6 +235,7 @@ build_host_xtask() {
 
 build_kernel() {
     cd "$SOURCE_DIR"
+    configure_host_build
     "$XTASK" starry build \
         -c apps/starry/selfhost/build-x86_64-unknown-none.toml \
         --arch x86_64
@@ -255,6 +256,9 @@ main() {
 
     echo "SELF_COMPILE_START"
     load_run_id
+    script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+    [ -r "$script_dir/host-build-env.sh" ] || fail "host-build-env.sh is missing or unreadable"
+    . "$script_dir/host-build-env.sh"
     export CARGO_BUILD_JOBS="${SELFHOST_CARGO_BUILD_JOBS:-2}"
     unset CARGO_BUILD_TARGET
 
