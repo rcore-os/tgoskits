@@ -11,9 +11,12 @@ categories = ["embedded", "hardware-support", "no-std"]
 publish = false
 
 [[package.metadata.clippy.configurations]]
-# The shared rdif-audio interface currently requires 64-bit atomics.
 name = "x86_64-none"
 target = "x86_64-unknown-none"
+
+[[package.metadata.clippy.configurations]]
+name = "riscv32imac-none"
+target = "riscv32imac-unknown-none-elf"
 
 [dependencies]
 rdif-audio.workspace = true
