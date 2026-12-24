@@ -179,6 +179,7 @@ jobs:
                         -f per_page=100 \
                         --jq '.jobs[] | select(
                           .name != "Plan CI"
+                          and .name != "CI Configuration"
                           and .conclusion != "skipped"
                           and .conclusion != "cancelled"
                         ) | .id' 2>&1
@@ -306,12 +307,6 @@ jobs:
         with:
           fetch-depth: ${{ env.CI_INCREMENTAL_FETCH_DEPTH }}
 
-      - name: Set up uv for CI configuration
-        if: steps.route.outputs.should_run == 'true'
-        uses: astral-sh/setup-uv@v6
-        with:
-          python-version: '3.13'
-
       - name: Resolve incremental base revision
         id: since
         if: steps.route.outputs.should_run == 'true'
@@ -326,15 +321,41 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
         run: bash scripts/test/ci_resolve_since.sh
 
-      - name: Validate CI configuration
+      - name: Plan check matrices
+        id: matrix
         if: steps.route.outputs.should_run == 'true'
+        uses: ./.github/actions/ci-plan
+        with:
+          mode: main
+          git-ref: ${{ github.ref }}
+          repository: ${{ github.repository }}
+          repository-owner: ${{ github.repository_owner }}
+          event-name: ${{ github.event_name }}
+          head-repository: ${{ github.event.pull_request.head.repo.full_name || '' }}
+          base-ref: ${{ github.base_ref }}
+          since-ref: ${{ steps.since.outputs.since_ref }}
+
+  ci_configuration:
+    name: CI Configuration
+    needs: plan_ci
+    if: needs.plan_ci.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: ${{ env.CI_INCREMENTAL_FETCH_DEPTH }}
+
+      - name: Validate CI configuration
         env:
           EVENT_NAME: ${{ github.event_name }}
           GIT_REF: ${{ github.ref }}
-          SINCE_REF: ${{ steps.since.outputs.since_ref }}
+          SINCE_REF: ${{ needs.plan_ci.outputs.since_ref }}
         run: |
           set -euo pipefail
-          uv run --python 3.13 --no-project python3 scripts/test/check_ci_routing.py
+          python3 scripts/test/check_ci_routing.py
           run_ci_tests=false
           if [ "$EVENT_NAME" = "workflow_dispatch" ] \
             || [ "$GIT_REF" = "refs/heads/dev" ] \
@@ -349,8 +370,9 @@ jobs:
             run_ci_tests=true
           fi
           if [ "$run_ci_tests" = "true" ]; then
+            source scripts/test/ci_metadata_toolchain.sh
             test_log="$RUNNER_TEMP/ci-tests.log"
-            if ! uv run --python 3.13 --no-project python3 -m unittest discover \
+            if ! python3 -m unittest discover \
               -s scripts/test -p 'test_ci_*.py' >"$test_log" 2>&1; then
               cat "$test_log"
               exit 1
@@ -361,20 +383,6 @@ jobs:
               exit 1
             }
           fi
-
-      - name: Plan check matrices
-        id: matrix
-        if: steps.route.outputs.should_run == 'true'
-        uses: ./.github/actions/ci-plan
-        with:
-          mode: main
-          git-ref: ${{ github.ref }}
-          repository: ${{ github.repository }}
-          repository-owner: ${{ github.repository_owner }}
-          event-name: ${{ github.event_name }}
-          head-repository: ${{ github.event.pull_request.head.repo.full_name || '' }}
-          base-ref: ${{ github.base_ref }}
-          since-ref: ${{ steps.since.outputs.since_ref }}
 
   static_checks:
     name: Preflight
@@ -393,10 +401,12 @@ jobs:
     name: Workspace
     needs:
       - plan_ci
+      - ci_configuration
       - static_checks
     if: >-
       !cancelled() &&
       needs.plan_ci.result == 'success' &&
+      needs.ci_configuration.result == 'success' &&
       needs.plan_ci.outputs.should_run == 'true' &&
       needs.plan_ci.outputs.workspace_required == 'true' &&
       (needs.static_checks.result == 'success' ||
@@ -412,10 +422,12 @@ jobs:
     name: ArceOS
     needs:
       - plan_ci
+      - ci_configuration
       - static_checks
     if: >-
       !cancelled() &&
       needs.plan_ci.result == 'success' &&
+      needs.ci_configuration.result == 'success' &&
       needs.plan_ci.outputs.should_run == 'true' &&
       needs.plan_ci.outputs.arceos_required == 'true' &&
       (needs.static_checks.result == 'success' ||
@@ -431,10 +443,12 @@ jobs:
     name: Starry
     needs:
       - plan_ci
+      - ci_configuration
       - static_checks
     if: >-
       !cancelled() &&
       needs.plan_ci.result == 'success' &&
+      needs.ci_configuration.result == 'success' &&
       needs.plan_ci.outputs.should_run == 'true' &&
       needs.plan_ci.outputs.starry_required == 'true' &&
       (needs.static_checks.result == 'success' ||
@@ -454,10 +468,12 @@ jobs:
     name: AxVisor
     needs:
       - plan_ci
+      - ci_configuration
       - static_checks
     if: >-
       !cancelled() &&
       needs.plan_ci.result == 'success' &&
+      needs.ci_configuration.result == 'success' &&
       needs.plan_ci.outputs.should_run == 'true' &&
       needs.plan_ci.outputs.axvisor_required == 'true' &&
       (needs.static_checks.result == 'success' ||

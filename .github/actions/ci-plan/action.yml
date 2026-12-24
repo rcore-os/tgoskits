@@ -1,5 +1,5 @@
 name: Plan CI checks
-description: Run the manifest-driven CI planner with the repository's uv Python runtime.
+description: Run the manifest-driven CI planner with Python 3.11 or newer.
 
 inputs:
   mode:
@@ -96,11 +96,6 @@ outputs:
 runs:
   using: composite
   steps:
-    - name: Set up uv
-      uses: astral-sh/setup-uv@v6
-      with:
-        python-version: '3.13'
-
     - name: Run CI planner
       id: plan
       shell: bash
@@ -150,4 +145,7 @@ runs:
         if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
           args+=(--summary-file "$GITHUB_STEP_SUMMARY")
         fi
-        uv run --python 3.13 --no-project python3 scripts/test/ci_plan.py "${args[@]}"
+        if [[ "$MODE" == main ]]; then
+          source scripts/test/ci_metadata_toolchain.sh
+        fi
+        python3 scripts/test/ci_plan.py "${args[@]}"
