@@ -9,7 +9,7 @@ sidebar_label: "配置维护"
 
 ## 1. 检查清单
 
-`load_catalog()` 读取传入的清单列表，展开 profile 后执行字段、影响范围、artifact 和 suite 注册校验。主计划使用 `MAIN_PLAN_MANIFESTS`，它在 `MAIN_MANIFESTS` 之外附加 `starry-apps.toml`、`axvisor-nightly.toml` 与共享的 `benchmarks.toml`，以便把 `benchmarks/{axvisor,starry}/**` 和 AxVisor nightly suite 路径的改动路由到对应 check；这些 check 的 phase 与自动 nightly 语义不会让它们进入静态或常规测试矩阵。仅把新的 TOML 文件放进目录，不会自动进入 `MAIN_MANIFESTS`。跨 OS 的 UEFI/AxLoader 启动检查由 `boot.toml` 登记在 Workspace；原生 Starry 板测归 `starry.toml`。有意的跨 OS 机器人对照场景仍保留其联合 suite 注册。
+`load_catalog()` 读取传入的清单列表，展开 profile 后执行字段、影响范围、artifact 和 suite 注册校验。主计划使用 `MAIN_PLAN_MANIFESTS`，它在 `MAIN_MANIFESTS` 之外附加 `starry-apps.toml`、`axvisor-nightly.toml` 与共享的 `benchmarks.toml`，以便把 `benchmarks/{arceos,axvisor,starry}/**`、`apps/arceos/component-bench/**` 和 AxVisor nightly suite 路径的改动路由到对应 check；这些 check 的 phase 与自动 nightly 语义不会让它们进入静态或常规测试矩阵。仅把新的 TOML 文件放进目录，不会自动进入 `MAIN_MANIFESTS`。跨 OS 的 UEFI/AxLoader 启动检查由 `boot.toml` 登记在 Workspace；原生 Starry 板测归 `starry.toml`。有意的跨 OS 机器人对照场景仍保留其联合 suite 注册。
 
 新增用例优先使用已有 suite 注册和发现机制，不新增 CI 行。相同 runner/profile 与影响域的命令可以合并，例如 AxVisor AArch64 的多个 QEMU 组共用一次调用，按 Cargo identity 复用构建，独立准备各运行环境；ArceOS CPU/driver 套件可与相同 runner 的普通套件同一行运行。KVM/LVZ、时序特殊、物理板卡等不同条件不能强行合并。主 CI 规划器拒绝仅由 `apps/` 或 `benchmarks/` 路径/包触发且没有系统目标的独立检查；应用专属检查和 benchmark host 检查归对应工作流，工具本身的回归仍属 Workspace。
 
@@ -21,7 +21,7 @@ sidebar_label: "配置维护"
 
 manifest 使用 `schema_version = 3`，声明 `phase`、`group` 和非空 `check` 数组。主 CI 使用 `static`、`test`，定时应用 smoke 清单使用 `starry_apps`。性能清单使用 `benchmark`，只由基准工作流读取；AxVisor 非性能 nightly 清单使用 `nightly`，只由 AxVisor Nightly 读取。文件名为 `benchmarks.toml` 的清单是自动 nightly 性能报告语义的唯一权威来源：加载它的每个 check 自动获得 `nightly_only` 与 `performance_report`，因此 check 不再声明这些布尔值；phase 为 `nightly` 的清单则让其中每个 check 自动成为 `nightly_only`。旧 schema 和未知字段会被拒绝。
 
-清单级 `group` 是默认值，单个 check 可以用 `group` 覆盖它。ArceOS、AxVisor 与 Starry 的性能 check 因此能共用一个 `benchmarks.toml`：每个 check 标注自己的 `group`（`ArceOS`、`AxVisor` 或 `Starry Apps`），`build_benchmarks_plan()` 一次读取全部性能 check，再按 `group` 和 `runs_on` 拆成 `arceos_performance_matrix`、`axvisor_performance_matrix`、`starry_performance_matrix` 与 `starry_board_performance_matrix`；`build_starry_apps_plan()` 与 `build_axvisor_nightly_plan()` 只读取各自的非性能清单。解析后的 `group` 仍决定各 check 的性能报告 artifact 前缀（`arceos-nightly-performance`、`axvisor-nightly-performance`、`starry-apps-nightly-performance`）；历史发布仍只收集既有 AxVisor 与 Starry 增量。
+清单级 `group` 是默认值，单个 check 可以用 `group` 覆盖它。ArceOS、AxVisor 与 Starry 的性能 check 因此能共用一个 `benchmarks.toml`：每个 check 标注自己的 `group`（`ArceOS`、`AxVisor` 或 `Starry Apps`），`build_benchmarks_plan()` 一次读取全部性能 check，再按 `group` 和 `runs_on` 拆成 `arceos_performance_matrix`、`axvisor_performance_matrix`、`starry_performance_matrix` 与 `starry_board_performance_matrix`；`build_starry_apps_plan()` 与 `build_axvisor_nightly_plan()` 只读取各自的非性能清单。解析后的 `group` 仍决定各 check 的性能报告 artifact 前缀（`arceos-nightly-performance`、`axvisor-nightly-performance`、`starry-apps-nightly-performance`），三个性能来源的增量共同写入同一份 Pages 历史。
 
 | 字段 | 作用与约束 |
 | --- | --- |
@@ -62,6 +62,8 @@ arch = "x86_64"
 `kind` 必须属于 `ci_suite.py` 的 `SUPPORTED_SUITE_KINDS`。QEMU 注册要求 `arch`，board 注册要求 `board`；`cases` 可以限制覆盖的 case。注册用于把套件路径映射到已有运行能力，不只是给 Actions 增加一个标签。
 
 位于 `apps/axvisor/<组>/` 下、仅由人工发起的用例，可以在用例目录放置 `ci.toml`，内容为 `mode = "manual"`。该声明覆盖目录内的配置和用例文件。CI 优先按已有登记选择任务，只有未命中任何登记的路径才使用这项声明。手工运行仍使用原来的 AxVisor app 入口。
+
+ArceOS 的 QEMU 性能基准使用 `arceos-benchmark-qemu` 注册。`cases` 填写相对 `benchmarks/arceos` 的用例目录，`arch` 必须与目录内 `arceos-build.toml` 的 `target` 匹配。例如 `runtime-memory` 的命令是 `bash benchmarks/arceos/runtime-memory/benchmark.sh`，不会加入普通 PR 的运行矩阵。
 
 Starry 的性能应用通过 `cargo xtask starry app ...` 运行，使用单独的 `starry-app-qemu` 和 `starry-app-board` 注册。此时 `cases` 填写相对 `benchmarks/starry` 的用例目录（例如 `block-rw-bench`、`qemu/ltp-hackbench`），命中该目录的 PR 改动会路由到注册它的性能 check；这些 check 只由基准工作流的定时或手动入口运行，PR 上解析为仅静态检查。
 
