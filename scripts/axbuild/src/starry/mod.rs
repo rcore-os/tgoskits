@@ -129,7 +129,11 @@ impl Starry {
     }
 
     fn defconfig(&mut self, args: ArgsDefconfig) -> anyhow::Result<()> {
-        let path = config::write_defconfig(self.app.workspace_root(), &args.board)?;
+        let path = config::write_defconfig(
+            self.app.workspace_root(),
+            &args.board,
+            args.output.as_deref(),
+        )?;
         println!("Generated {} for board {}", path.display(), args.board);
         Ok(())
     }

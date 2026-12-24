@@ -18,7 +18,9 @@ use core::{fmt, num::NonZeroU64};
 use ax_lazyinit::LazyInit;
 pub use membership::{CgroupChildKind, CgroupForkGuard, CgroupTaskExit, ProcessMembership};
 pub use namespace::CgroupNamespace;
-pub use node::{CgroupNode, CgroupPin, ProcsPermissions};
+pub use node::{CgroupNode, CgroupPermissions, CgroupPin};
+/// Permission metadata for the cgroup.procs control file.
+pub type ProcsPermissions = CgroupPermissions;
 
 /// Stable, non-reusable process generation used by cgroup membership.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]

@@ -617,12 +617,18 @@ static void test_shared_table_cloexec_unshare(void) {
     close(exec_report[1]);
 }
 
+int test_socket_locks(void);
+
+int test_kcmp(void);
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc >= 6 && strcmp(argv[1], "--exec-child") == 0) {
         return run_exec_child(argv);
     }
     TEST_START("dynamic_fd_table");
+    CHECK_RET(test_kcmp(), 0, "kcmp");
+    CHECK_RET(test_socket_locks(), 0, "socket locks");
     test_limits_and_high_fds();
     test_close_range_unshare();
     test_unshare_files();

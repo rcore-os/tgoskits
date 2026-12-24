@@ -314,6 +314,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "arceos-component-bench"
+version = "0.1.0"
+dependencies = [
+ "ax-crate-interface",
+ "ax-hal",
+ "ax-mm",
+ "ax-std",
+ "object 0.40.0",
+]
+
+[[package]]
 name = "arceos-cpu-normal-freestanding"
 version = "0.1.0"
 dependencies = [
@@ -441,6 +452,13 @@ dependencies = [
  "ax-std",
  "someboot",
  "uefi-raw",
+]
+
+[[package]]
+name = "arceos-runtime-memory-bench"
+version = "0.1.0"
+dependencies = [
+ "ax-std",
 ]
 
 [[package]]
@@ -1044,6 +1062,7 @@ dependencies = [
  "lru 0.19.2",
  "miniz_oxide 0.9.1",
  "rdif-block",
+ "ruzstd 0.9.1",
  "scope-local",
 ]
 
@@ -1544,9 +1563,13 @@ dependencies = [
  "axfs-ramfs",
  "chrono",
  "log",
+ "lru 0.19.2",
+ "lzokay",
+ "miniz_oxide 0.9.1",
  "rsext4",
  "slab",
  "starry-fatfs",
+ "xz4rust",
 ]
 
 [[package]]
@@ -2345,6 +2368,7 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.2",
  "rand_core 0.10.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -2426,6 +2450,9 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "claude-code-runner"
 version = "0.1.0"
+dependencies = [
+ "starry-harness-terminal",
+]
 
 [[package]]
 name = "clear-cache"
@@ -3100,6 +3127,27 @@ dependencies = [
  "crypto-common 0.2.2",
  "ctutils",
  "zeroize",
+]
+
+[[package]]
+name = "dirs"
+version = "6.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3e8aa94d75141228480295a7d0e7feb620b1a5ad9f12bc40be62411e38cce4e"
+dependencies = [
+ "dirs-sys",
+]
+
+[[package]]
+name = "dirs-sys"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e01a3366d27ee9890022452ee61b2b63a67e6f13f58900b651ff5665f0bb1fab"
+dependencies = [
+ "libc",
+ "option-ext",
+ "redox_users",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4954,6 +5002,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
+name = "libredox"
+version = "0.1.25"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "61ff90caf6077a803a240f62fdbe88645a890bbca49ef8174c3cb0404362171d"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "libsqlite3-sys"
 version = "0.37.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5160,6 +5217,15 @@ dependencies = [
  "cc",
  "libc",
  "pkg-config",
+]
+
+[[package]]
+name = "lzokay"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "953d350dc065718bb00b61ea2118274ffe2fdf6488f32f720422bcd1c9d6025f"
+dependencies = [
+ "zerocopy",
 ]
 
 [[package]]
@@ -5748,6 +5814,12 @@ name = "openssl-probe"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
+
+[[package]]
+name = "option-ext"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "ordered-float"
@@ -7014,6 +7086,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "redox_users"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60dc65c0ff1a7ae1294b0c67b9f14baf70b644404010370171787bfac1038fc0"
+dependencies = [
+ "libredox",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "ref-cast"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7355,6 +7437,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "rust-embed-utils",
+ "shellexpand",
  "syn 2.0.119",
  "walkdir 2.5.1",
 ]
@@ -7975,6 +8058,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "shellexpand"
+version = "3.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32824fab5e16e6c4d86dc1ba84489390419a39f97699852b66480bb87d297ed8"
+dependencies = [
+ "dirs",
+]
+
+[[package]]
 name = "shlex"
 version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8258,6 +8350,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "starry-harness-terminal"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+]
+
+[[package]]
 name = "starry-kernel"
 version = "0.12.1"
 dependencies = [
@@ -8300,6 +8399,7 @@ dependencies = [
  "bitmaps",
  "bytemuck",
  "cfg-if",
+ "chacha20",
  "chrono",
  "crab-usb",
  "cvi-vdec-uapi",
@@ -8344,6 +8444,7 @@ dependencies = [
  "sg2002-tpu",
  "sg200x-bsp",
  "sg200x-jpu",
+ "sha2 0.10.9",
  "slab",
  "some-serial",
  "somehal",
@@ -8360,6 +8461,7 @@ dependencies = [
  "x86",
  "xmas-elf",
  "zerocopy",
+ "zeroize",
 ]
 
 [[package]]
@@ -8800,7 +8902,6 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
- "subtle",
  "tempfile",
  "tokio",
  "toml",
@@ -10529,6 +10630,12 @@ checksum = "388c44dc09d76f1536602ead6d325eb532f5c122f17782bd57fb47baeeb767e2"
 dependencies = [
  "lzma-sys",
 ]
+
+[[package]]
+name = "xz4rust"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "606930b71bad6379f366994e4e6252a3462fa28bfc3695c33b07bef8f967d6d6"
 
 [[package]]
 name = "yansi"

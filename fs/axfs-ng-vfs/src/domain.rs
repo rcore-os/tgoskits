@@ -40,7 +40,7 @@ impl VfsDomain {
             .expect("VFS domain identity space exhausted");
         Arc::new(Self {
             id,
-            filesystem_types: FilesystemRegistry::new(),
+            filesystem_types: FilesystemRegistry::default(),
             extensions: RawSpinLock::new(TypeMap::new()),
             namespace: Mutex::new(()),
             namespace_epoch: AtomicU64::new(0),

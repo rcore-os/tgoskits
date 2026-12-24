@@ -10,26 +10,39 @@ use crate::{CgroupError, CgroupResult, ProcessId, pids::PidsState, sync::RawSpin
 
 static NEXT_CGROUP_ID: AtomicU64 = AtomicU64::new(2);
 const NESTED_CHILDREN_LOCK_SUBCLASS: u32 = 1;
+const NESTED_MEMBERS_LOCK_SUBCLASS: u32 = 1;
 const PIDS_CONTROLLER: &[&str] = &["pids"];
 const NO_CONTROLLERS: &[&str] = &[];
 
-/// The discretionary access metadata of a cgroup's `cgroup.procs` file.
+/// The discretionary access metadata of a cgroup directory or control file.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ProcsPermissions {
-    /// User ID of the `cgroup.procs` owner.
+pub struct CgroupPermissions {
+    /// User ID of the inode owner.
     pub uid: u32,
-    /// Group ID of the `cgroup.procs` owner.
+    /// Group ID of the inode owner.
     pub gid: u32,
-    /// Permission mode bits of `cgroup.procs`.
+    /// Permission mode bits of the inode.
     pub mode: u16,
 }
 
-impl ProcsPermissions {
+impl CgroupPermissions {
+    const DIRECTORY: Self = Self {
+        mode: 0o755,
+        ..Self::DEFAULT
+    };
     const DEFAULT: Self = Self {
         uid: 0,
         gid: 0,
         mode: 0o644,
     };
+}
+
+enum NodeMembers {
+    Online(BTreeSet<ProcessId>),
+    Offline {
+        // Retain the historical ancestry after the tree releases this node.
+        _parent_owner: Arc<CgroupNode>,
+    },
 }
 
 /// A stable node in the cgroup v2 hierarchy.
@@ -38,8 +51,9 @@ pub struct CgroupNode {
     name: String,
     parent: Option<Weak<Self>>,
     children: RawSpinLock<BTreeMap<String, Arc<Self>>>,
-    members: RawSpinLock<BTreeSet<ProcessId>>,
-    procs_permissions: RawSpinLock<ProcsPermissions>,
+    members: RawSpinLock<NodeMembers>,
+    directory_permissions: RawSpinLock<CgroupPermissions>,
+    procs_permissions: RawSpinLock<CgroupPermissions>,
     pids: PidsState,
     pids_enabled_for_children: AtomicBool,
     pins: AtomicUsize,
@@ -57,8 +71,9 @@ impl CgroupNode {
             name: String::new(),
             parent: None,
             children: RawSpinLock::new(BTreeMap::new()),
-            members: RawSpinLock::new(BTreeSet::new()),
-            procs_permissions: RawSpinLock::new(ProcsPermissions::DEFAULT),
+            members: RawSpinLock::new(NodeMembers::Online(BTreeSet::new())),
+            directory_permissions: RawSpinLock::new(CgroupPermissions::DIRECTORY),
+            procs_permissions: RawSpinLock::new(CgroupPermissions::DEFAULT),
             pids: PidsState::new(),
             pids_enabled_for_children: AtomicBool::new(false),
             pins: AtomicUsize::new(0),
@@ -81,13 +96,31 @@ impl CgroupNode {
     }
 
     /// Read the current permission metadata, shared by all filesystem views.
-    pub fn procs_permissions(&self) -> ProcsPermissions {
+    pub fn procs_permissions(&self) -> CgroupPermissions {
         *self.procs_permissions.lock_irqsave()
     }
 
     /// Apply an already authorized metadata update from the filesystem.
     pub fn update_procs_permissions(&self, mode: Option<u16>, owner: Option<(u32, u32)>) {
-        let mut permissions = self.procs_permissions.lock_irqsave();
+        Self::update_permissions(&self.procs_permissions, mode, owner);
+    }
+
+    /// Return the directory permissions shared by all mounts.
+    pub fn directory_permissions(&self) -> CgroupPermissions {
+        *self.directory_permissions.lock_irqsave()
+    }
+
+    /// Apply an authorized chmod or chown to this directory.
+    pub fn update_directory_permissions(&self, mode: Option<u16>, owner: Option<(u32, u32)>) {
+        Self::update_permissions(&self.directory_permissions, mode, owner);
+    }
+
+    fn update_permissions(
+        target: &RawSpinLock<CgroupPermissions>,
+        mode: Option<u16>,
+        owner: Option<(u32, u32)>,
+    ) {
+        let mut permissions = target.lock_irqsave();
         if let Some(mode) = mode {
             permissions.mode = mode;
         }
@@ -170,11 +203,23 @@ impl CgroupNode {
 
     /// Create a direct child.
     pub fn create_child(self: &Arc<Self>, name: &str) -> CgroupResult<Arc<Self>> {
+        self.create_child_with_permissions(name, CgroupPermissions::DIRECTORY)
+    }
+
+    /// Publish a new child with its creator's directory and control-file ownership.
+    pub fn create_child_with_permissions(
+        self: &Arc<Self>,
+        name: &str,
+        directory: CgroupPermissions,
+    ) -> CgroupResult<Arc<Self>> {
         if name.is_empty() || name == "." || name == ".." || name.contains('/') {
             return Err(CgroupError::InvalidInput);
         }
 
         let mut children = self.children.lock_irqsave();
+        if !self.is_online() {
+            return Err(CgroupError::NotFound);
+        }
         if children.contains_key(name) {
             return Err(CgroupError::AlreadyExists);
         }
@@ -183,8 +228,12 @@ impl CgroupNode {
             name: name.to_string(),
             parent: Some(Arc::downgrade(self)),
             children: RawSpinLock::new(BTreeMap::new()),
-            members: RawSpinLock::new(BTreeSet::new()),
-            procs_permissions: RawSpinLock::new(ProcsPermissions::DEFAULT),
+            members: RawSpinLock::new(NodeMembers::Online(BTreeSet::new())),
+            directory_permissions: RawSpinLock::new(directory),
+            procs_permissions: RawSpinLock::new(CgroupPermissions {
+                mode: CgroupPermissions::DEFAULT.mode,
+                ..directory
+            }),
             pids: PidsState::new(),
             pids_enabled_for_children: AtomicBool::new(false),
             pins: AtomicUsize::new(0),
@@ -211,40 +260,122 @@ impl CgroupNode {
     pub fn remove_child(&self, name: &str) -> CgroupResult<()> {
         let mut children = self.children.lock_irqsave();
         let child = children.get(name).cloned().ok_or(CgroupError::NotFound)?;
-        // Parent and child nodes share the `children` lock class. Hierarchy
-        // removal always acquires the direct child's lock below its parent's.
-        if !child
+        let grandchildren = child
             .children
-            .lock_irqsave_nested(NESTED_CHILDREN_LOCK_SUBCLASS)
-            .is_empty()
-        {
+            .lock_irqsave_nested(NESTED_CHILDREN_LOCK_SUBCLASS);
+        if !grandchildren.is_empty() {
             return Err(CgroupError::DirectoryNotEmpty);
         }
-        if !child.members.lock_irqsave().is_empty() || child.pins.load(Ordering::Acquire) != 0 {
+        if child.pins.load(Ordering::Acquire) != 0 {
             return Err(CgroupError::ResourceBusy);
         }
-        children.remove(name);
+        let mut members = child.members.lock_irqsave();
+        match &*members {
+            NodeMembers::Online(active) if active.is_empty() => {}
+            NodeMembers::Online(_) => return Err(CgroupError::ResourceBusy),
+            NodeMembers::Offline { .. } => return Err(CgroupError::NotFound),
+        }
+        let parent_owner = child.parent().expect("a linked cgroup retains its parent");
+        let removed = children.remove(name);
+        let retired_members = core::mem::replace(
+            &mut *members,
+            NodeMembers::Offline {
+                _parent_owner: parent_owner,
+            },
+        );
+        drop(members);
+        drop(grandchildren);
+        drop(children);
+        // Final references can destroy OS adaptation state; do so outside locks.
+        drop(retired_members);
+        drop(removed);
         Ok(())
     }
 
-    /// Return a sorted snapshot of member process IDs.
-    pub fn members(&self) -> Vec<ProcessId> {
-        self.members.lock_irqsave().iter().copied().collect()
+    /// Returns whether this identity can still accept members or children.
+    /// The result is a snapshot; mutating operations recheck under their locks.
+    pub fn is_online(&self) -> bool {
+        matches!(&*self.members.lock_irqsave(), NodeMembers::Online(_))
     }
 
-    pub(crate) fn add_member(&self, pid: ProcessId) -> bool {
-        self.members.lock_irqsave().insert(pid)
+    /// Returns a sorted snapshot of active process IDs.
+    pub fn members(&self) -> Vec<ProcessId> {
+        match &*self.members.lock_irqsave() {
+            NodeMembers::Online(active) => active.iter().copied().collect(),
+            NodeMembers::Offline { .. } => Vec::new(),
+        }
+    }
+
+    pub(crate) fn add_member(&self, pid: ProcessId) -> CgroupResult<()> {
+        let mut members = self.members.lock_irqsave();
+        let NodeMembers::Online(active) = &mut *members else {
+            return Err(CgroupError::NotFound);
+        };
+        if active.insert(pid) {
+            Ok(())
+        } else {
+            Err(CgroupError::ResourceBusy)
+        }
     }
 
     pub(crate) fn remove_member(&self, pid: ProcessId) -> bool {
-        self.members.lock_irqsave().remove(&pid)
+        match &mut *self.members.lock_irqsave() {
+            NodeMembers::Online(active) => active.remove(&pid),
+            NodeMembers::Offline { .. } => false,
+        }
     }
 
     pub(crate) fn has_member(&self, pid: ProcessId) -> bool {
-        self.members.lock_irqsave().contains(&pid)
+        match &*self.members.lock_irqsave() {
+            NodeMembers::Online(active) => active.contains(&pid),
+            NodeMembers::Offline { .. } => false,
+        }
+    }
+
+    pub(crate) fn move_member_to(&self, target: &Self, pid: ProcessId) -> CgroupResult<()> {
+        if core::ptr::eq(self, target) {
+            return self
+                .has_member(pid)
+                .then_some(())
+                .ok_or(CgroupError::NoSuchProcess);
+        }
+        if self.id == target.id {
+            return Err(CgroupError::InvalidInput);
+        }
+        let source_first = self.id < target.id;
+        let (first, second) = if source_first {
+            (self, target)
+        } else {
+            (target, self)
+        };
+        let mut first_members = first.members.lock_irqsave();
+        let mut second_members = second
+            .members
+            .lock_irqsave_nested(NESTED_MEMBERS_LOCK_SUBCLASS);
+        let (source, destination) = if source_first {
+            (&mut *first_members, &mut *second_members)
+        } else {
+            (&mut *second_members, &mut *first_members)
+        };
+        let (NodeMembers::Online(source), NodeMembers::Online(destination)) = (source, destination)
+        else {
+            return Err(CgroupError::NotFound);
+        };
+        if !source.contains(&pid) {
+            return Err(CgroupError::NoSuchProcess);
+        }
+        if destination.contains(&pid) {
+            return Err(CgroupError::ResourceBusy);
+        }
+        source.remove(&pid);
+        destination.insert(pid);
+        Ok(())
     }
 
     pub(crate) fn try_charge_pids(&self) -> CgroupResult<()> {
+        if !self.is_online() {
+            return Err(CgroupError::NotFound);
+        }
         self.pids.try_charge()
     }
 

@@ -266,9 +266,11 @@ pub(crate) fn alloc_frame(zeroed: bool, size: usize) -> StarryResult<PhysAddr> {
     // physical and the virtual alignment, and the whole range must be one
     // physically contiguous block.
     let pages = global_allocator()
-        .allocate_pages(PageRequest::contiguous(page_count, UsageKind::VirtMem)
-            .with_physical_alignment(size)
-            .with_virtual_alignment(size))
+        .allocate_pages(
+            PageRequest::contiguous(page_count, UsageKind::VirtMem)
+                .with_physical_alignment(size)
+                .with_virtual_alignment(size),
+        )
         .map_err(|_| StarryError::NoMemory)?;
     // A contiguous request is served by one block, so this segment describes the
     // whole frame while `pages` still owns it.

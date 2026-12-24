@@ -4,12 +4,12 @@
  * This is what the page shows before a source is chosen: one card per source
  * and one row per case, each compared against its own baseline with the same
  * rules the source page uses, so drilling into a case shows the same numbers.
- * Cases stay grouped by source, AxVisor before StarryOS, and inside a group
- * they keep the order the source page lists them in.
+ * Cases stay grouped by source and keep the order the source page lists them in.
  */
 
 import {CATEGORIES, categoryTitle} from './catalog.js';
 import {compareSeries, summarizeComparisons} from './compare.js';
+import {SOURCE_TITLES} from './history.js';
 
 /** Builds each case trend covers. */
 export const OVERVIEW_WINDOW = 10;
@@ -82,8 +82,8 @@ function compareText(left, right) {
   return left < right ? -1 : 1;
 }
 
-/** AxVisor first, then StarryOS; a source that is neither goes last, by id. */
-const SOURCE_ORDER = ['axvisor', 'starry'];
+/** Registered sources first, followed by unknown sources in id order. */
+const SOURCE_ORDER = Object.keys(SOURCE_TITLES);
 
 function compareSources(left, right) {
   const rank = (id) => {

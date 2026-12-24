@@ -56,20 +56,25 @@ RUNNER_PROFILES_MANIFEST = CHECKS_ROOT.parent / "runner-profiles.toml"
 # Performance measurements live in one scope-clear `benchmarks.toml` manifest.
 # Loading a manifest with this file name is the single authority that makes
 # every check inside it a nightly benchmark that produces a performance report.
-# AxVisor and Starry benchmarks share the file, but only `build_benchmarks_plan`
-# owns their execution; each check's `group` selects the result matrix and
-# report artifact prefix.
+# ArceOS, AxVisor and Starry benchmarks share the file, but only
+# `build_benchmarks_plan` owns their execution; each check's `group` selects
+# the result matrix and report artifact prefix.
 BENCHMARK_MANIFEST = CHECKS_ROOT / "benchmarks.toml"
 BENCHMARK_PREPARE_MANIFEST = CHECKS_ROOT / "benchmark-prepare.toml"
+ARCEOS_BENCHMARK_GROUP = "ArceOS"
 AXVISOR_BENCHMARK_GROUP = "AxVisor"
 STARRY_APPS_BENCHMARK_GROUP = "Starry Apps"
-BENCHMARK_GROUPS = {AXVISOR_BENCHMARK_GROUP, STARRY_APPS_BENCHMARK_GROUP}
+BENCHMARK_GROUPS = {
+    ARCEOS_BENCHMARK_GROUP,
+    AXVISOR_BENCHMARK_GROUP,
+    STARRY_APPS_BENCHMARK_GROUP,
+}
 # AxVisor scenarios that only run on the nightly schedule but produce no
 # performance report. Keeping them in their own manifest stops the default main
 # CI matrix from treating every `axvisor.toml` check as nightly coverage.
 AXVISOR_NIGHTLY_MANIFEST = CHECKS_ROOT / "axvisor-nightly.toml"
 BENCHMARK_MANIFEST_NAME = "benchmarks.toml"
-# The main plan must resolve `benchmarks/{axvisor,starry}` and AxVisor nightly
+# The main plan must resolve `benchmarks/**` and AxVisor nightly
 # changes to the checks that own those suite paths. Their `benchmark`/`nightly`
 # phases and automatic nightly-only semantics keep them out of the default
 # static/test matrices, so including the manifests only adds suite routing.
@@ -168,6 +173,15 @@ class PlanContext:
         )
 
 
+def _workspace_package_roots() -> dict[str, Path]:
+    # Configuration tests run on the same checkout as the planner. Temporary
+    # fixture workspaces must still resolve their own package identities.
+    packages = os.environ.get("CI_TEST_WORKSPACE_PACKAGES")
+    if packages and WORKSPACE_ROOT == Path(__file__).resolve().parents[2]:
+        return {name: Path(path) for name, path in json.loads(packages).items()}
+    return load_workspace_package_roots(WORKSPACE_ROOT)
+
+
 def load_catalog(
     manifests: Iterable[Path],
     *,
@@ -216,9 +230,7 @@ def load_catalog(
                 raise PlanError(f"duplicate check id '{check_id}' at {location}")
             seen_ids.add(check_id)
             check["phase"] = phase
-            # A check may override the manifest-level group. This lets one
-            # `benchmarks.toml` hold the AxVisor and Starry Apps performance
-            # checks while each workflow plan selects only its own group.
+            # A shared manifest can route checks to different matrix groups.
             check["group"] = check.get("group", group)
             check["source"] = str(manifest.relative_to(WORKSPACE_ROOT))
             if is_benchmark_manifest:
@@ -402,6 +414,9 @@ def build_benchmarks_plan(context: PlanContext) -> dict[str, Any]:
             "Benchmarks contain unsupported groups: " + ", ".join(unknown_groups)
         )
 
+    arceos_rows = [
+        row for row in rows if row["group"] == ARCEOS_BENCHMARK_GROUP
+    ]
     axvisor_rows = [
         row for row in rows if row["group"] == AXVISOR_BENCHMARK_GROUP
     ]
@@ -414,9 +429,9 @@ def build_benchmarks_plan(context: PlanContext) -> dict[str, Any]:
     starry_board_rows = [
         row for row in starry_rows if "board" in row["runs_on"]
     ]
-    if not axvisor_rows or not starry_qemu_rows or not starry_board_rows:
+    if not all((arceos_rows, axvisor_rows, starry_qemu_rows, starry_board_rows)):
         raise PlanError(
-            "Benchmarks must resolve to non-empty AxVisor, Starry QEMU "
+            "Benchmarks must resolve to non-empty ArceOS, AxVisor, Starry QEMU "
             "and Starry board matrices"
         )
 
@@ -436,6 +451,7 @@ def build_benchmarks_plan(context: PlanContext) -> dict[str, Any]:
         raise PlanError("benchmark check consumes an unknown preparation artifact")
     return {
         "prepare_matrix": {"include": [prepare]},
+        "arceos_performance_matrix": {"include": arceos_rows},
         "axvisor_performance_matrix": {"include": axvisor_rows},
         "starry_performance_matrix": {"include": starry_qemu_rows},
         "starry_board_performance_matrix": {"include": starry_board_rows},
@@ -712,7 +728,7 @@ def _validate_impact_contract(
         impact_packages = check.get("impact_packages", ())
         if impact_packages:
             if workspace_packages is None:
-                workspace_packages = load_workspace_package_roots(WORKSPACE_ROOT)
+                workspace_packages = _workspace_package_roots()
             unknown_packages = set(impact_packages) - workspace_packages.keys()
             if unknown_packages:
                 raise PlanError(
@@ -1161,7 +1177,7 @@ def main() -> int:
     )
     try:
         if args.mode == "main":
-            workspace_packages = load_workspace_package_roots(WORKSPACE_ROOT)
+            workspace_packages = _workspace_package_roots()
             checks = load_catalog(
                 MAIN_PLAN_MANIFESTS, workspace_packages=workspace_packages
             )
@@ -1192,6 +1208,10 @@ def main() -> int:
         return 1
 
     if args.output_file is not None:
+        if args.mode == "main":
+            outputs["workspace_packages"] = {
+                name: path.as_posix() for name, path in workspace_packages.items()
+            }
         write_github_outputs(outputs, args.output_file)
     else:
         print(json.dumps(outputs, indent=2))
