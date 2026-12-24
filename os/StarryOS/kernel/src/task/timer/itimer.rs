@@ -101,7 +101,9 @@ impl Default for ITimer {
     }
 }
 
-include!("itimer/manager.rs");
+mod manager;
+pub use manager::ProcessTimerManager;
+pub(crate) use manager::{PendingTimerActions, SetITimerOutcome};
 
 #[derive(Default)]
 struct ITimerUpdate {
@@ -121,4 +123,5 @@ fn bounded_itimer_nanos(value: TimeValue) -> u64 {
     u64::try_from(value.as_nanos().min(u128::from(MAX_ITIMER_NANOS))).unwrap_or(MAX_ITIMER_NANOS)
 }
 
-include!("itimer/tests.rs");
+#[cfg(all(test, not(axtest)))]
+mod tests;

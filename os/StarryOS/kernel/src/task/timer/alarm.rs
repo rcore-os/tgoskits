@@ -181,6 +181,47 @@ static ALARM_LIST: LazyLock<Mutex<AlarmQueue<AlarmTarget>>> =
 static ALARM_WAIT: WaitQueue = WaitQueue::new();
 static ALARM_EPOCH: AtomicU64 = AtomicU64::new(0);
 
-include!("alarm/change.rs");
-include!("alarm/worker.rs");
-include!("alarm/tests.rs");
+mod change;
+#[cfg(all(test, not(axtest)))]
+mod tests;
+mod worker;
+
+pub(crate) use change::AlarmChange;
+pub use change::notify_realtime_clock_changed;
+pub use worker::spawn_alarm_task;
+#[cfg(all(test, not(axtest)))]
+use worker::{AlarmAction, take_alarm_worker_snapshot};
+
+#[cfg(axtest)]
+pub(super) fn stale_alarm_cancellation_preserves_new_generation_for_test() -> bool {
+    let slot = AlarmSlot::new();
+    let mut queue = AlarmQueue::new();
+    let stale_schedule = slot.replace(Some(ClockDeadline::Monotonic(Duration::from_nanos(10))));
+    let AlarmChange::Schedule {
+        deadline: stale_deadline,
+        token: stale_token,
+    } = stale_schedule
+    else {
+        return false;
+    };
+    queue.schedule(stale_deadline, stale_token, ());
+
+    let stale_cancellation = slot.replace(None);
+    let current_schedule = slot.replace(Some(ClockDeadline::Monotonic(Duration::from_nanos(20))));
+    let AlarmChange::Schedule {
+        deadline: current_deadline,
+        token: current_token,
+    } = current_schedule
+    else {
+        return false;
+    };
+    queue.schedule(current_deadline, current_token, ());
+
+    let AlarmChange::Cancel(cancellation_token) = stale_cancellation else {
+        return false;
+    };
+    queue.cancel(&cancellation_token);
+
+    queue.entries.len() == 1
+        && matches!(queue.next_action(ClockSnapshot::new(Duration::ZERO, Duration::ZERO)), AlarmQueueAction::Wait(deadline) if deadline == Duration::from_nanos(20))
+}
