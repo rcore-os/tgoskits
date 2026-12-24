@@ -455,6 +455,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "arceos-runtime-memory-bench"
+version = "0.1.0"
+dependencies = [
+ "ax-std",
+]
+
+[[package]]
 name = "arceos-scheduler-latency-bench"
 version = "0.1.0"
 dependencies = [

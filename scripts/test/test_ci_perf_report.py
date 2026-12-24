@@ -25,6 +25,36 @@ SPEC.loader.exec_module(ci_perf_report)
 
 
 class PerformanceReportTests(unittest.TestCase):
+    def test_runtime_memory_requires_one_complete_formal_result(self):
+        check = "arceos-performance-runtime-memory-aarch64"
+        result = (
+            "ARCEOS_RUNTIME_MEMORY_RESULT linux_pss_mib=200.125 "
+            "arceos_pss_mib=50.03125 reduction_percent=75.0"
+        )
+        log = f"[宿主] 稳态 PSS 采样\n{result}\n"
+        self.assertEqual(
+            ci_perf_report.render_benchmarks(log),
+            [
+                {"name": "runtime-memory/pss/linux", "unit": "MiB", "value": 200.125},
+                {"name": "runtime-memory/pss/arceos", "unit": "MiB", "value": 50.03125},
+                {"name": "runtime-memory/reduction", "unit": "%", "value": 75.0},
+            ],
+        )
+        report = ci_perf_report.render_report(check, "Runtime memory", log)
+        self.assertIn("#### ArceOS benchmark metrics", report)
+        self.assertIn("| runtime-memory/reduction | % | 75.0 |", report)
+        for invalid in (
+            "smoke-ok",
+            log + result,
+            result.replace("linux_pss_mib", "linux_pss_kib"),
+            result.replace("50.03125", "NaN"),
+            result.replace("75.0", "1e999"),
+            result + " reduction_percent=70",
+            log + "[VM 1] VCPU_PERF_RESULT blocks_per_second=1\n",
+        ):
+            with self.subTest(log=invalid), self.assertRaises(ValueError):
+                ci_perf_report.render_report(check, "Runtime memory", invalid)
+
     def test_performance_report_renders_supported_axvisor_results(self):
         log_text = "\n".join(
             [

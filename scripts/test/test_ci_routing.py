@@ -10,7 +10,6 @@ import unittest
 from pathlib import Path
 
 from scripts.test.check_ci_routing import (
-    REGISTRATION_ONLY_BENCHMARK_JOBS,
     check_mirrored_payload_consistency,
     list_items_in_order,
     mapping_block,
@@ -335,12 +334,18 @@ class NightlyResultPropagationTests(unittest.TestCase):
                 self.assertEqual(completed.returncode, 0)
 
 
-class RegistrationOnlyBenchmarkTests(unittest.TestCase):
-    """ArceOS component benchmarks report results but publish no history."""
+class BenchmarkProducerGateTests(unittest.TestCase):
+    """Every benchmark matrix reports its results and gates history updates."""
 
     # job id -> (result stage title, performance report artifact prefix)
     EXPECTED_PRODUCERS = {
         "arceos_performance": ("ArceOS performance", "arceos-nightly-performance"),
+        "axvisor_performance": ("AxVisor performance", "axvisor-nightly-performance"),
+        "starry_performance": ("Starry performance", "starry-apps-nightly-performance"),
+        "starry_board_performance": (
+            "Starry board performance",
+            "starry-apps-nightly-performance",
+        ),
     }
 
     def _jobs(self) -> str:
@@ -350,7 +355,7 @@ class RegistrationOnlyBenchmarkTests(unittest.TestCase):
             0,
         )
 
-    def test_registration_only_jobs_are_performance_matrix_producers(self) -> None:
+    def test_benchmark_jobs_are_performance_matrix_producers(self) -> None:
         jobs = self._jobs()
         job_ids = re.findall(r"^  ([a-z0-9_-]+):$", jobs, re.M)
         performance_jobs = {
@@ -361,12 +366,8 @@ class RegistrationOnlyBenchmarkTests(unittest.TestCase):
                 mapping_block(jobs, job_id, 2),
             )
         }
-        self.assertTrue(REGISTRATION_ONLY_BENCHMARK_JOBS <= performance_jobs)
-        self.assertEqual(
-            REGISTRATION_ONLY_BENCHMARK_JOBS,
-            frozenset(self.EXPECTED_PRODUCERS),
-        )
-        for job_id in sorted(REGISTRATION_ONLY_BENCHMARK_JOBS):
+        self.assertEqual(frozenset(self.EXPECTED_PRODUCERS), performance_jobs)
+        for job_id in sorted(self.EXPECTED_PRODUCERS):
             with self.subTest(job_id=job_id):
                 job = mapping_block(jobs, job_id, 2)
                 self.assertIn("uses: ./.github/workflows/reusable-check-matrix.yml", job)
@@ -376,11 +377,11 @@ class RegistrationOnlyBenchmarkTests(unittest.TestCase):
                 )
                 self.assertIn("fail_fast: false", job)
 
-    def test_registration_only_producers_report_without_gating_history(self) -> None:
+    def test_benchmark_producers_report_and_gate_history(self) -> None:
         jobs = self._jobs()
         result_job = mapping_block(jobs, "result", 2)
         self.assertTrue(result_job)
-        result_needs = list_items_in_order(result_job, "needs", 4)
+        result_needs = set(list_items_in_order(result_job, "needs", 4))
 
         benchmark_updates = mapping_block(jobs, "benchmark-updates", 2)
         self.assertTrue(benchmark_updates)
@@ -400,13 +401,12 @@ class RegistrationOnlyBenchmarkTests(unittest.TestCase):
                     result_job,
                 )
                 self.assertIn(f"            {stage}", result_job)
-                self.assertNotIn(job_id, update_needs)
-                self.assertNotIn(
-                    f"needs.{job_id}.result",
+                self.assertIn(job_id, update_needs)
+                self.assertIn(
+                    f"needs.{job_id}.result == 'success'",
                     benchmark_updates_condition,
                 )
-                # Registration-only reports stay out of the published history.
-                self.assertNotIn(artifact_prefix, benchmark_updates)
+                self.assertIn(artifact_prefix, benchmark_updates)
 
 
 class CommandEnvironmentRoutingTests(unittest.TestCase):

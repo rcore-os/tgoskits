@@ -208,6 +208,10 @@ command = "cargo xtask clippy --all"
         )
 
         plan = ci_plan.build_benchmarks_plan(context)
+        manual = ci_plan.build_benchmarks_plan(
+            ci_plan.replace(context, event_name="workflow_dispatch")
+        )
+        self.assertEqual(manual, plan)
 
         self.assertEqual(
             set(plan),
@@ -228,11 +232,15 @@ command = "cargo xtask clippy --all"
         self.assertTrue(starry_qemu_rows)
         self.assertTrue(starry_board_rows)
 
+        component_rows = {
+            row["id"]: row
+            for row in arceos_rows
+            if row["id"].startswith("arceos-performance-component-")
+        }
         self.assertEqual(
             {
                 row["id"]: (row["command"], row["resource_group"])
-                for row in arceos_rows
-                if row["id"].startswith("arceos-performance-component-")
+                for row in component_rows.values()
             },
             {
                 f"arceos-performance-component-{mode}-orangepi-5-plus": (
@@ -242,22 +250,28 @@ command = "cargo xtask clippy --all"
                 for mode in ("load", "call")
             },
         )
-
+        runtime_rows = [
+            row
+            for row in arceos_rows
+            if row["id"] == "arceos-performance-runtime-memory-aarch64"
+        ]
+        self.assertEqual(len(runtime_rows), 1)
+        runtime_row = runtime_rows[0]
         rows = arceos_rows + axvisor_rows + starry_qemu_rows + starry_board_rows
         self.assertEqual(len(rows), len(expected_ids))
         self.assertEqual({row["id"] for row in rows}, expected_ids)
         self.assertTrue(all(row["performance_report"] for row in rows))
-        self.assertTrue(
-            all(
-                row["group"] == ci_plan.ARCEOS_BENCHMARK_GROUP
-                for row in arceos_rows
-            )
-        )
-        self.assertTrue(all("board" in row["runs_on"] for row in arceos_rows))
-        self.assertTrue(all(row["resource_group"] for row in arceos_rows))
-        self.assertTrue(
-            all(not row["download_xtask_bin_artifact"] for row in arceos_rows)
-        )
+        for row in arceos_rows:
+            self.assertEqual(row["group"], "ArceOS")
+            self.assertEqual(row["performance_artifact_prefix"], "arceos-nightly-performance")
+            self.assertEqual(row["cache_key"], "")
+            self.assertFalse(row["download_xtask_bin_artifact"])
+        for row in component_rows.values():
+            self.assertIn("board", row["runs_on"])
+            self.assertTrue(row["resource_group"])
+        self.assertNotIn("board", runtime_row["runs_on"])
+        self.assertIn("qcs", runtime_row["runs_on"])
+        self.assertEqual(runtime_row["resource_group"], "")
         self.assertTrue(
             all(
                 row["group"] == ci_plan.AXVISOR_BENCHMARK_GROUP
@@ -333,6 +347,7 @@ command = "cargo xtask clippy --all"
             if (
                 check["phase"] != "benchmark"
                 or check["group"] != ci_plan.ARCEOS_BENCHMARK_GROUP
+                or not check["id"].startswith("arceos-performance-component-")
             ):
                 continue
             suite, = check["suite"]
@@ -957,6 +972,21 @@ upload_xtask_bin_artifact = true
 
         with self.assertRaisesRegex(ci_plan.PlanError, "not registered"):
             ci_plan.build_main_plan(context)
+
+    def test_benchmark_script_change_routes_to_static_checks_only_on_pr(self) -> None:
+        checks = ci_plan.load_catalog((ci_plan.BENCHMARK_MANIFEST,))
+        benchmark = next(
+            check
+            for check in checks
+            if check["id"] == "arceos-performance-runtime-memory-aarch64"
+        )
+        script = Path(shlex.split(benchmark["command"])[1])
+        impact = analyze_changed_paths(ci_plan.WORKSPACE_ROOT, [script], {})
+        plan = ci_plan.build_main_plan(ci_plan.replace(self.upstream, impact=impact))
+
+        self.assertTrue(impact.exclusive)
+        self.assertTrue(plan["static_matrix"]["include"])
+        self.assertEqual(main_test_rows(plan), [])
 
     def test_manual_axvisor_app_paths_do_not_require_ci_registration(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

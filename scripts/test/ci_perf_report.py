@@ -19,6 +19,11 @@ IVSHMEM_CASE_PATTERN = re.compile(
     r"testTime\s*=\s*(?P<test_time>\d+)\s*,\s*"
     r"datasize\s*=\s*(?P<datasize>\d+)"
 )
+RUNTIME_MEMORY_MARKER = "ARCEOS_RUNTIME_MEMORY_RESULT"
+RUNTIME_MEMORY_PATTERN = re.compile(
+    r"linux_pss_mib=(?P<linux>\S+) arceos_pss_mib=(?P<arceos>\S+) "
+    r"reduction_percent=(?P<reduction>\S+)"
+)
 STARRY_SYSBENCH_PATTERN = re.compile(
     r"METRIC\s+(?P<case>\S+)\s+events_per_second\s+(?P<value>[-+]?\d+(?:\.\d+)?)"
 )
@@ -374,9 +379,33 @@ def render_component_summary(log_text: str, mode: str) -> str:
     ])
 
 
+def _runtime_memory_metrics(
+    log_text: str,
+    check_id: str,
+    mode: str | None,
+    axvisor_results,
+    starry_metrics: list[dict[str, object]],
+) -> list[dict[str, object]]:
+    metrics = render_arceos_benchmarks(log_text)
+    if mode:
+        if metrics:
+            raise ValueError("mixed ArceOS component and runtime-memory benchmark results")
+        return []
+    if check_id.startswith("arceos-performance-") and not metrics:
+        raise ValueError("missing formal ArceOS benchmark result")
+    if metrics and (any(axvisor_results) or starry_metrics):
+        raise ValueError(
+            "mixed ArceOS runtime-memory benchmark and unrelated performance results"
+        )
+    return metrics
+
+
 def render_report(check_id: str, check_name: str, log_text: str) -> str:
     mode = _component_mode(check_id)
     component_metrics, axvisor_results, starry_metrics = _parse_results(log_text, mode)
+    runtime_metrics = _runtime_memory_metrics(
+        log_text, check_id, mode, axvisor_results, starry_metrics
+    )
     vcpu_samples, vcpu_results, ivshmem_cases, ivshmem_results, task_switch_groups = axvisor_results
     roundtrip_cases = [case for case in ivshmem_cases if case.get("mode") == "roundtrip"]
     legacy_cases = [case for case in ivshmem_cases if "mode" not in case]
@@ -400,11 +429,14 @@ def render_report(check_id: str, check_name: str, log_text: str) -> str:
             else "",
             component_report_section(mode, component_metrics) if mode else "",
             markdown_table(
-                "Starry benchmark metrics",
+                "ArceOS benchmark metrics" if runtime_metrics else "Starry benchmark metrics",
                 ["name", "unit", "value"],
-                [[str(item["name"]), str(item["unit"]), str(item["value"])] for item in starry_metrics],
+                [
+                    [str(item["name"]), str(item["unit"]), str(item["value"])]
+                    for item in runtime_metrics or starry_metrics
+                ],
             )
-            if starry_metrics
+            if runtime_metrics or starry_metrics
             else "",
         )
         if section
@@ -463,9 +495,14 @@ def metric_datasize(datasize: str) -> str:
 
 
 def render_benchmarks(log_text: str, check_id: str = "") -> list[dict[str, object]]:
-    """Metrics in github-action-benchmark's customBiggerIsBetter JSON format."""
+    """Metrics in github-action-benchmark's custom JSON format."""
     mode = _component_mode(check_id)
     component_metrics, axvisor_results, starry_metrics = _parse_results(log_text, mode)
+    runtime_metrics = _runtime_memory_metrics(
+        log_text, check_id, mode, axvisor_results, starry_metrics
+    )
+    if runtime_metrics:
+        return runtime_metrics
     _, vcpu_results, ivshmem_cases, _, task_switch_groups = axvisor_results
     benchmarks: list[dict[str, object]] = []
     for result in vcpu_results:
@@ -523,6 +560,26 @@ def _append_metric(
     if not number == number or number in (float("inf"), float("-inf")):
         return
     metrics.append({"name": name, "unit": unit, "value": number})
+
+
+def render_arceos_benchmarks(log_text: str) -> list[dict[str, object]]:
+    """Accept one complete formal measurement, never a partial set of metrics."""
+    metrics: list[dict[str, object]] = []
+    for raw_line in log_text.splitlines():
+        marker, _, fields = strip_line_prefixes(raw_line).partition(" ")
+        if marker != RUNTIME_MEMORY_MARKER:
+            continue
+        if metrics:
+            raise ValueError("duplicate runtime-memory result")
+        match = RUNTIME_MEMORY_PATTERN.fullmatch(fields)
+        if not match:
+            raise ValueError("invalid runtime-memory fields or units")
+        _append_metric(metrics, "runtime-memory/pss/linux", "MiB", match["linux"])
+        _append_metric(metrics, "runtime-memory/pss/arceos", "MiB", match["arceos"])
+        _append_metric(metrics, "runtime-memory/reduction", "%", match["reduction"])
+        if len(metrics) != 3:
+            raise ValueError("invalid or non-finite runtime-memory value")
+    return metrics
 
 
 def _block_rw_profile(line: str) -> str | None:

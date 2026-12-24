@@ -49,10 +49,10 @@ const checks = [
 ];
 
 test('directionOf maps throughput units to higher, latency units to lower, and unknown to neutral', () => {
-  for (const unit of ['MB/s', 'MiB/s', 'Mbps', 'Gbps', 'blocks/s', 'events/s', 'frames/s', 'inferences/s', '×', 'ops/s']) {
+  for (const unit of ['MB/s', 'MiB/s', 'Mbps', 'Gbps', 'blocks/s', 'events/s', 'frames/s', 'inferences/s', '×', 'ops/s', '%']) {
     assert.equal(directionOf(unit), 'higher', unit);
   }
-  for (const unit of ['ns', 'us', 'μs', 'ms', 's', 'cycles']) {
+  for (const unit of ['ns', 'us', 'μs', 'ms', 's', 'cycles', 'MiB']) {
     assert.equal(directionOf(unit), 'lower', unit);
   }
   assert.equal(directionOf('ops'), 'neutral');
