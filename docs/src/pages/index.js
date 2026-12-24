@@ -1,5 +1,6 @@
 import useVisualHeight from '../hooks/useVisualHeight';
-import { useEffect, useMemo, useState } from 'react';
+import QuickStart from '../components/QuickStart';
+import { useEffect } from 'react';
 import Layout from '@theme/Layout';
 import Link from '@docusaurus/Link';
 import useDocusaurusContext from '@docusaurus/useDocusaurusContext';
@@ -221,208 +222,6 @@ function SectionShell({ id, className, eyebrow, title, description, children }) 
 /* ── Staggered card class helper ─────────────────────────── */
 function staggerClass(index) {
   return `card-reveal stagger-${(index % 6) + 1}`;
-}
-
-/* ── Hero Banner ─────────────────────────────────────────── */
-function HeroBanner() {
-  const heroStats = [
-    { label: '核心系统', value: '3' },
-    { label: '工作区组织', value: 'Cargo' },
-    { label: '目标架构', value: '4' },
-    { label: '统一命令入口', value: 'xtask' },
-  ];
-
-  const quickLinks = [
-    { label: '项目概览', to: '/docs/introduction/overview' },
-    { label: '快速开始', to: '/docs/quickstart/overview' },
-    { label: 'AI Agent 使用', to: '/agent' },
-    { label: '构建系统', to: '/docs/build/overview' },
-    { label: '架构视图', to: '/docs/architecture/overview' },
-    { label: 'Components', to: '/components' },
-    { label: 'Showcase', to: '/apps' },
-  ];
-
-  return (
-    <section className={`hero-banner ${layout.hero}`} id="hero" aria-label="TGOSKits overview banner">
-      <svg className="hero-background-svg" viewBox="0 0 1200 800" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
-        <rect width="1200" height="800" fill="var(--hero-accent)" opacity="0.08" />
-        <path d="M0,100 Q300,50 600,100 T1200,100" stroke="var(--hero-decoration)" strokeWidth="2" fill="none" opacity="0.4" className="hero-wave-top" />
-        <path d="M0,120 Q300,80 600,120 T1200,120" stroke="var(--hero-decoration)" strokeWidth="1" fill="none" opacity="0.2" className="hero-wave-top" />
-        <circle cx="150" cy="250" r="80" fill="none" stroke="var(--hero-decoration)" strokeWidth="2" opacity="0.2" className="hero-circle-anim" />
-        <circle cx="150" cy="250" r="60" fill="none" stroke="var(--hero-decoration)" strokeWidth="1" opacity="0.1" className="hero-circle-anim-delayed" />
-        <circle cx="1100" cy="600" r="100" fill="none" stroke="var(--hero-decoration)" strokeWidth="2" opacity="0.15" className="hero-circle-anim-reverse" />
-        <line x1="100" y1="650" x2="300" y2="700" stroke="var(--hero-decoration)" strokeWidth="1" opacity="0.3" className="hero-line-anim" />
-        <line x1="950" y1="150" x2="1100" y2="200" stroke="var(--hero-decoration)" strokeWidth="1" opacity="0.3" className="hero-line-anim-reverse" />
-        <circle cx="600" cy="150" r="4" fill="var(--hero-decoration)" opacity="0.6" className="hero-dot-pulse" />
-        <circle cx="200" cy="600" r="3" fill="var(--hero-decoration)" opacity="0.5" className="hero-dot-pulse" />
-        <circle cx="1000" cy="400" r="3" fill="var(--hero-decoration)" opacity="0.5" className="hero-dot-pulse-delayed" />
-      </svg>
-
-      <div className={`hero-content ${layout.container} ${layout.split} ${layout.heroInner}`}>
-        <div className={`hero-copy ${layout.copy}`}>
-          <p className={`eyebrow ${layout.eyebrow}`}>Operating Systems and Virtualization Workspace</p>
-          <h1><span>TGOSKits</span><em>面向系统软件研发的一体化工作区</em></h1>
-          <p className="lead">
-            ArceOS、StarryOS、Axvisor 三套系统与它们共享的组件、内存、驱动、虚拟化和平台实现，位于同一个 Cargo workspace 中。
-            cargo xtask 统一承担配置解析、构建、镜像生成、QEMU 与板卡运行以及分层验证，使同一处组件改动可以在多个系统与目标架构上直接复现，而不需要为每套系统维护独立的构建脚本。
-          </p>
-          <div className={`hero-actions ${layout.actions}`}>
-            <Link className={layout.primaryButton} to="/docs/introduction/overview">阅读概览</Link>
-            <Link className={layout.secondaryButton} to="/docs/quickstart/overview">开始上手</Link>
-            <Link className={layout.secondaryButton} to="https://github.com/rcore-os/tgoskits">GitHub</Link>
-          </div>
-          <div className="hero-quicklinks">
-            {quickLinks.map((link) => (
-              <Link key={link.label} className="hero-quicklink" to={link.to}>{link.label}</Link>
-            ))}
-          </div>
-          <div className="hero-stats" role="list">
-            {heroStats.map((stat) => (
-              <div className="stat" role="listitem" key={stat.label}>
-                <span className="stat-value">{stat.value}</span>
-                <span className="stat-label">{stat.label}</span>
-              </div>
-            ))}
-          </div>
-        </div>
-        <div className="hero-visual">
-          <HeroTerminal />
-        </div>
-      </div>
-
-      <svg className="hero-wave-divider" viewBox="0 0 1200 100" preserveAspectRatio="none" aria-hidden="true">
-        <path d="M0,20 Q300,0 600,20 T1200,20 L1200,100 L0,100 Z" fill="var(--hero-wave-color)" />
-        <path d="M0,30 Q300,10 600,30 T1200,30 L1200,100 L0,100 Z" fill="var(--home-base)" opacity="0.68" />
-      </svg>
-    </section>
-  );
-}
-
-function HeroTerminal() {
-  const sessions = useMemo(() => [
-    {
-      os: 'ArceOS',
-      command: 'cargo xtask arceos qemu --package arceos-helloworld --arch aarch64',
-      output: [
-        'Building ArceOS package arceos-helloworld',
-        'Launching qemu-system-aarch64 on the virt platform',
-        'Booting app: arceos-helloworld',
-        'Hello, world!',
-      ],
-    },
-    {
-      os: 'StarryOS',
-      command: 'cargo xtask starry qemu --arch aarch64',
-      output: [
-        'Using rootfs-aarch64-alpine.img',
-        'Booting StarryOS on qemu-aarch64',
-        'Starting init process and user shell',
-        'root@starry:~#',
-      ],
-    },
-    {
-      os: 'Axvisor',
-      command: 'cargo xtask axvisor qemu --arch aarch64',
-      output: [
-        'Static VM configs are empty.',
-        'Now axvisor will entry the shell...',
-        'Starting Axvisor on qemu-aarch64',
-        'Welcome to AxVisor Shell!',
-        'Type \'help\' to see available commands',
-        'axvisor:$',
-      ],
-    },
-  ], []);
-  const [reducedMotion, setReducedMotion] = useState(false);
-  useEffect(() => {
-    const preference = window.matchMedia('(prefers-reduced-motion: reduce)');
-    const update = () => setReducedMotion(preference.matches);
-    update();
-    preference.addEventListener('change', update);
-    return () => preference.removeEventListener('change', update);
-  }, []);
-  const [sessionIndex, setSessionIndex] = useState(0);
-  const [typedCount, setTypedCount] = useState(0);
-  const [visibleOutputCount, setVisibleOutputCount] = useState(0);
-  const session = sessions[sessionIndex];
-  const commandDone = reducedMotion || typedCount >= session.command.length;
-  const outputDone = reducedMotion || visibleOutputCount >= session.output.length;
-
-  const handleSessionSelect = (index) => {
-    setSessionIndex(index);
-    setTypedCount(0);
-    setVisibleOutputCount(0);
-  };
-
-  useEffect(() => {
-    setTypedCount(0);
-    setVisibleOutputCount(0);
-  }, [sessionIndex]);
-
-  useEffect(() => {
-    if (reducedMotion) return undefined;
-    if (typedCount < session.command.length) {
-      const timer = window.setTimeout(() => setTypedCount((count) => count + 1), 28);
-      return () => window.clearTimeout(timer);
-    }
-
-    if (visibleOutputCount < session.output.length) {
-      const timer = window.setTimeout(() => {
-        setVisibleOutputCount((count) => count + 1);
-      }, visibleOutputCount === 0 ? 420 : 520);
-      return () => window.clearTimeout(timer);
-    }
-
-    return undefined;
-  }, [reducedMotion, session.command.length, session.output.length, typedCount, visibleOutputCount]);
-
-  useEffect(() => {
-    if (reducedMotion || !outputDone) return undefined;
-
-    const timer = window.setTimeout(() => {
-      setSessionIndex((index) => (index + 1) % sessions.length);
-    }, 1900);
-    return () => window.clearTimeout(timer);
-  }, [reducedMotion, outputDone, sessions.length]);
-
-  return (
-    <div className="hero-terminal-container">
-      <div className="hero-terminal-header">
-        <div className="hero-terminal-buttons">
-          <span className="htb htb-close" />
-          <span className="htb htb-min" />
-          <span className="htb htb-max" />
-        </div>
-        <span className="hero-terminal-title">运行流程示意 · 非实时日志</span>
-      </div>
-      <div className="hero-terminal-screen" aria-live="polite">
-        <div className="hero-terminal-command">
-          <span className="hero-terminal-prompt">$</span>
-          <span>{reducedMotion ? session.command : session.command.slice(0, typedCount)}</span>
-          {!commandDone && <span className="hero-terminal-cursor" aria-hidden="true" />}
-        </div>
-        <div className="hero-terminal-output">
-          {session.output.slice(0, reducedMotion ? session.output.length : visibleOutputCount).map((line, index) => (
-            <span className={index === session.output.length - 1 ? 'is-success' : undefined} key={line}>{line}</span>
-          ))}
-          {commandDone && !outputDone && <span className="hero-terminal-cursor" aria-hidden="true" />}
-        </div>
-      </div>
-      <div className="hero-terminal-footer">
-        {sessions.map((item, index) => (
-          <button
-            aria-pressed={index === sessionIndex}
-            className={index === sessionIndex ? 'is-active' : undefined}
-            key={item.os}
-            onClick={() => handleSessionSelect(index)}
-            type="button"
-          >
-            {item.os}
-          </button>
-        ))}
-      </div>
-    </div>
-  );
 }
 
 /* ── Capability Section ──────────────────────────────────── */
@@ -912,14 +711,21 @@ export default function Home() {
   return (
     <Layout title={siteConfig.title} description={siteConfig.tagline} wrapperClassName="home site-showcase">
       <main ref={pageRef}>
-      <HeroBanner />
-      <CapabilitySection />
-      <SystemsSection />
-      <ArchitectureSection />
-      <ComponentWorkspaceSection />
-      <HardwareSection />
-      <QualitySection />
-      <DocsSection />
+        <QuickStart>
+          <h1>TGOSKits</h1>
+          <p>在同一个 Rust 工作区开发 ArceOS、StarryOS 和 Axvisor。用 QEMU 启动 StarryOS，直接进入 Shell，无需开发板。</p>
+          <div className={layout.actions}>
+            <Link className={layout.primaryButton} to="/agent">探索 Studio</Link>
+            <Link className={layout.secondaryButton} to="/docs/introduction/overview">项目概览</Link>
+          </div>
+        </QuickStart>
+        <CapabilitySection />
+        <SystemsSection />
+        <ArchitectureSection />
+        <ComponentWorkspaceSection />
+        <HardwareSection />
+        <QualitySection />
+        <DocsSection />
       </main>
     </Layout>
   );

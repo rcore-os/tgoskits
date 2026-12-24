@@ -11,7 +11,6 @@ use core::{
 use ax_sync::RawSpinLock;
 use dma_api::{DmaCoherency, DmaMapping};
 use rdif_display::transaction;
-use rdif_pcie::PciAddress;
 use rdrive::{PlatformDevice, probe::OnProbeError};
 use virtio_drivers::{
     PhysAddr, Result as VirtIoResult,
@@ -122,36 +121,6 @@ impl<T: Transport + Send + 'static> GraphicsOwner for VirtioGraphics<T> {
 struct TransportOptions {
     doorbell: bool,
     intx: Option<crate::pci::VirtioPciIntxControl>,
-    cursor_copy_instance: Option<PciAddress>,
-}
-
-fn configured_cursor_copy_address() -> Option<PciAddress> {
-    let value = option_env!("TGOS_VIRTIO_GPU_CURSOR_COPY_PCI").filter(|s| !s.is_empty())?;
-    let address = parse_pci_address(value);
-    if address.is_none() {
-        log::warn!(
-            "virtio-gpu: ignoring invalid TGOS_VIRTIO_GPU_CURSOR_COPY_PCI; expected ssss:bb:dd.f"
-        );
-    }
-    address
-}
-
-fn parse_pci_address(value: &str) -> Option<PciAddress> {
-    let (segment, bdf) = value.split_once(':')?;
-    let (bus, slot) = bdf.split_once(':')?;
-    let (device, function) = slot.split_once('.')?;
-    if [segment.len(), bus.len(), device.len(), function.len()] != [4, 2, 2, 1]
-        || ![segment, bus, device, function]
-            .iter()
-            .all(|field| field.bytes().all(|byte| byte.is_ascii_hexdigit()))
-    {
-        return None;
-    }
-    let segment = u16::from_str_radix(segment, 16).ok()?;
-    let bus = u8::from_str_radix(bus, 16).ok()?;
-    let device = u8::from_str_radix(device, 16).ok()?;
-    let function = u8::from_str_radix(function, 16).ok()?;
-    (device < 32 && function < 8).then(|| PciAddress::new(segment, bus, device, function))
 }
 
 #[cfg(feature = "pci")]
@@ -207,8 +176,6 @@ fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeE
         TransportOptions {
             doorbell: taken.cursor_notify,
             intx: Some(taken.intx),
-            cursor_copy_instance: configured_cursor_copy_address()
-                .filter(|address| *address == pci_info.address),
         },
     )
 }
@@ -240,7 +207,6 @@ pub fn register_transport<T: Transport + Send + 'static>(
         TransportOptions {
             doorbell: false,
             intx: None,
-            cursor_copy_instance: None,
         },
     )
 }
@@ -273,7 +239,6 @@ pub fn register_transport_with_info<T: Transport + Send + 'static>(
         TransportOptions {
             doorbell: true,
             intx: None,
-            cursor_copy_instance: None,
         },
     )
 }
@@ -303,7 +268,7 @@ fn register_transport_prepared<T: Transport + Send + 'static>(
     let mut raw = VirtIoGpu::<_>::new(
         transport,
         axklib::time::monotonic_nanos,
-        cursor.doorbell && info.irq().is_some(),
+        cfg!(feature = "virtio-gpu-cursor") && cursor.doorbell && info.irq().is_some(),
         || {
             super::bind_guest_dma("virtio-gpu").map_err(|error| {
                 log::error!("virtio-gpu DMA: {error:?}");
@@ -328,22 +293,8 @@ fn register_transport_prepared<T: Transport + Send + 'static>(
     identity.bus = bus;
     identity.modalias = Some("platform:virtio-gpu".to_string());
     let count = raw.output_count();
-    let mut device = VirtIoGpuDevice::new(raw, identity, Some(irq_endpoint))
+    let device = VirtIoGpuDevice::new(raw, identity, Some(irq_endpoint))
         .map_err(|error| OnProbeError::other(format!("virtio-gpu outputs: {error:?}")))?;
-    if let Some(address) = cursor.cursor_copy_instance {
-        // SAFETY: only PCI probe can supply this match. The deployment owner
-        // compiled the assertion for this exact endpoint and must preserve
-        // the audited backend and its cursor-copy completion across the
-        // lifetime of the owner. The address selects it; it is not evidence.
-        match unsafe { device.bind_cursor_copy_completion() } {
-            Ok(()) => log::info!("virtio-gpu: cursor-copy contract bound for PCI {address}"),
-            Err(error) => {
-                log::warn!(
-                    "virtio-gpu: cursor-copy contract unavailable for PCI {address}: {error}"
-                )
-            }
-        }
-    }
     let irq = platform.register_graphics(
         VirtioGraphics {
             device,

@@ -13,12 +13,14 @@ mod transport;
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 
 pub use mmio_api::{MapError, Mmio, MmioAddr};
-pub use rdif_audio::Error;
 use rdif_audio::{
     AudioDevice, DataGroup, Direction, DriverGeneric, GroupId, IrqEndpoint, IrqSourceId, Parts,
     Run, StreamId, StreamInfo,
 };
-use spin::Mutex;
+pub use rdif_audio::{
+    Error,
+    locking::{AudioLocks, TaskMutex},
+};
 pub use virtio_drivers::{
     Hal,
     transport::pci::bus::{ConfigurationAccess, DeviceFunction},
@@ -37,19 +39,24 @@ const PLAYBACK_GROUP: GroupId = GroupId(0);
 const CAPTURE_GROUP: GroupId = GroupId(1);
 
 /// A modern PCI VirtIO-Sound device, ready to transfer its endpoints to the runtime.
-pub struct VirtioSound<H: Hal> {
-    pcm: Pcm<H>,
-    irq: Irq<PciIsr>,
+///
+/// Select an [`AudioLocks`] provider for the stream and transport state. Probe,
+/// control, data and teardown run in sleepable task context. Operations needing
+/// both locks always acquire the stream before the transport. IRQ acknowledgement
+/// is independent of both locks.
+pub struct VirtioSound<H: Hal, L: AudioLocks> {
+    pcm: Pcm<H, L>,
+    irq: Irq<PciIsr, L>,
 }
 
-struct Pcm<H: Hal> {
+struct Pcm<H: Hal, L: AudioLocks> {
     streams: Box<[StreamInfo]>,
-    control: SoundControl<H>,
-    playback: SoundGroup<H>,
-    capture: SoundGroup<H>,
+    control: SoundControl<H, L>,
+    playback: SoundGroup<H, L>,
+    capture: SoundGroup<H, L>,
 }
 
-impl<H: Hal + 'static> VirtioSound<H> {
+impl<H: Hal + 'static, L: AudioLocks> VirtioSound<H, L> {
     /// Resets and probes an assigned modern VirtIO-Sound PCI function.
     /// `bars` gives the assigned memory BAR `(base, size)` pairs indexed by
     /// PCI BAR number. Use `None` for I/O
@@ -82,7 +89,7 @@ impl<H: Hal + 'static> VirtioSound<H> {
         now_ns: fn() -> u64,
     ) -> Result<Self, Error> {
         let (pci, isr) = Pci::new(config, bdf, bars, map)?;
-        let shared = Shared::new(pci);
+        let shared = Shared::<L>::new(pci);
         let pcm = Pcm::new(&shared, now_ns)?;
         let mut irq = Irq { isr, shared };
         // The synchronous probe owns and clears its ISR before the callback is installed.
@@ -91,8 +98,8 @@ impl<H: Hal + 'static> VirtioSound<H> {
     }
 }
 
-impl<H: Hal> Pcm<H> {
-    fn new(shared: &Arc<Shared>, now_ns: fn() -> u64) -> Result<Self, Error> {
+impl<H: Hal, L: AudioLocks> Pcm<H, L> {
+    fn new(shared: &Arc<Shared<L>>, now_ns: fn() -> u64) -> Result<Self, Error> {
         let count = shared.negotiate()? as usize;
         if !(1..=MAX_STREAMS).contains(&count) {
             return Err(Error::Unsupported);
@@ -106,9 +113,9 @@ impl<H: Hal> Pcm<H> {
         let mut playback = Vec::new();
         let mut capture = Vec::new();
         for info in &streams {
-            let stream = Arc::new(Stream {
+            let stream = Arc::new(Stream::<L> {
                 id: info.id,
-                state: Mutex::new(Session::default()),
+                state: L::Mutex::new(Session::default()),
             });
             match info.direction {
                 Direction::Playback => playback.push(Arc::clone(&stream)),
@@ -125,13 +132,13 @@ impl<H: Hal> Pcm<H> {
     }
 }
 
-impl<H: Hal + 'static> DriverGeneric for VirtioSound<H> {
+impl<H: Hal + 'static, L: AudioLocks> DriverGeneric for VirtioSound<H, L> {
     fn name(&self) -> &str {
         "virtio-snd"
     }
 }
 
-impl<H: Hal + 'static> AudioDevice for VirtioSound<H> {
+impl<H: Hal + 'static, L: AudioLocks> AudioDevice for VirtioSound<H, L> {
     fn into_parts(self: Box<Self>) -> Result<Parts, Error> {
         let Self { pcm, irq } = *self;
         let Pcm {
@@ -153,10 +160,10 @@ impl<H: Hal + 'static> AudioDevice for VirtioSound<H> {
     }
 }
 
-struct Stream {
+struct Stream<L: AudioLocks> {
     id: StreamId,
     // One stream's task endpoints serialize state and slot handoff. The IRQ uses atomics only.
-    state: Mutex<Session>,
+    state: L::Mutex<Session>,
 }
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]

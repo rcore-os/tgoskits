@@ -4,6 +4,7 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{cell::Cell, ffi::c_int};
 
+use ax_lazyinit::OnceLock;
 use ax_task::{
     sync::{WaitQueue, WaitQueueRegistration, wait_until_registered_deadline},
     time::MonotonicDeadline,
@@ -38,13 +39,13 @@ enum WaitPoint<'a> {
     Bound(SubmittedPoint),
     Future {
         object: &'a DrmSyncobj,
-        result: Arc<spin::Once<SubmittedPoint>>,
+        result: Arc<OnceLock<SubmittedPoint>>,
     },
 }
 
 struct Subscription {
     point: u64,
-    result: Arc<spin::Once<SubmittedPoint>>,
+    result: Arc<OnceLock<SubmittedPoint>>,
     wake: Option<Arc<SyncobjWaitWake>>,
     next: Option<Box<Subscription>>,
 }
@@ -62,7 +63,7 @@ impl<'a> WaitPoint<'a> {
         if !allow_future {
             return Err(-EINVAL);
         }
-        let result = Arc::try_new(spin::Once::new()).map_err(|_| -ENOMEM)?;
+        let result = Arc::try_new(OnceLock::new()).map_err(|_| -ENOMEM)?;
         let mut node = Box::try_new(Subscription {
             point,
             result: result.clone(),
