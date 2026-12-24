@@ -366,12 +366,12 @@ pub enum ResourceError {
     Unavailable,
     /// An underlying firmware operation failed with the given EFI status code.
     Firmware(
-        /// Raw EFI status code returned by firmware.
+        /// Raw EFI status code returned from firmware.
         usize,
     ),
 }
 
-#[cfg(not(feature = "verus"))]
+#[cfg(not(verus_only))]
 impl core::fmt::Display for ResourceError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -393,7 +393,7 @@ impl core::fmt::Display for ResourceError {
     }
 }
 
-#[cfg(not(feature = "verus"))]
+#[cfg(not(verus_only))]
 impl core::error::Error for ResourceError {}
 
 /// The macro emits one of these records into a retained linker section.

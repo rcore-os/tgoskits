@@ -45,7 +45,7 @@ PACKAGE = PackageRequirements(
                 "boot_resources::PhysicalRange::valid",
             ),
             proof_entries=(
-                "boot_resources::verification::physical_range_valid_nonzero",
+                "boot_resources::verification::physical_range_valid_contract",
             ),
             domain=(
                 "All pairs of u64 range start and length values; valid is true exactly when start and length "
@@ -171,13 +171,15 @@ PACKAGE = PackageRequirements(
                 "boot_resources::intervals::insert_contract",
             ),
             domain=(
-                "Every allocation with valid layout and every arena satisfying the full 8-resource/128-slot "
-                "invariant; insert rejects overlaps, fills the first empty slot, increments generation without "
-                "overflow, preserves unrelated state on failure, and preserves the invariant."
+                "Every allocation whose range respects the initialized prefix of same-identity valid resources "
+                "and every arena satisfying the full 8-resource/128-slot invariant; insert rejects overlaps, fills "
+                "the first empty slot, increments generation without overflow, preserves unrelated state on failure, "
+                "and preserves the invariant."
             ),
             assumptions=(
-                "The caller supplies an allocation with nonzero identity, valid page-aligned range, and an "
-                "initialized arena invariant; no physical memory is modeled."
+                "The internal caller supplies an allocation with nonzero identity, valid page-aligned range, "
+                "respecting same-identity initialized prefixes, and an invariant-held arena; allocate establishes "
+                "that precondition before calling insert; no physical memory is modeled."
             ),
         ),
         PropertyRequirement(

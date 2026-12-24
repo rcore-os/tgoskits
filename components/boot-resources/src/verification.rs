@@ -234,27 +234,6 @@ pub open spec fn resources_slice_unique_disjoint(resources: Seq<ResourceSnapshot
             ==> #[trigger] resource_pair_disjoint(resources[i], resources[j])
 }
 
-pub open spec fn live_slice_layout_valid(live: Seq<AllocationSnapshot>) -> bool {
-    forall|i: int|
-        0 <= i < live.len() ==> #[trigger] allocation_layout_valid(live[i])
-}
-
-pub open spec fn live_slice_prefix_free(
-    resources: Seq<ResourceSnapshot>,
-    live: Seq<AllocationSnapshot>,
-) -> bool {
-    forall|i: int, j: int|
-        0 <= i < live.len() && 0 <= j < resources.len()
-            && resources[j].id == live[i].resource_id
-            ==> #[trigger] live_prefix_compatible(resources[j], live[i])
-}
-
-pub open spec fn live_slice_pairwise_disjoint(live: Seq<AllocationSnapshot>) -> bool {
-    forall|i: int, j: int|
-        0 <= i < live.len() && i < j < live.len()
-            ==> #[trigger] allocation_pair_disjoint(live[i], live[j])
-}
-
 pub open spec fn restore_inputs_acceptable(
     old_generation: u64,
     resources: Seq<ResourceSnapshot>,
@@ -262,122 +241,124 @@ pub open spec fn restore_inputs_acceptable(
 ) -> bool {
     &&& resources.len() <= MAX_RESOURCES
     &&& live.len() <= MAX_ALLOCATIONS
-    &&& resources_slice_valid(resources)
-    &&& resources_slice_unique_disjoint(resources)
-    &&& live_slice_layout_valid(live)
-    &&& live_slice_prefix_free(resources, live)
-    &&& live_slice_pairwise_disjoint(live)
+    &&& resources_prefix_checked(resources, resources.len() as int)
+    &&& live_prefix_checked(resources, live, live.len() as int)
     &&& old_generation as int + live.len() as int <= u64::MAX as int
 }
 
-pub proof fn lemma_not_resources_slice_valid(
+pub open spec fn resources_prefix_checked(
     resources: Seq<ResourceSnapshot>,
-    i: int,
-)
-    requires
-        0 <= i < resources.len(),
-        !resource_snapshot_valid(resources[i]),
-    ensures
-        !resources_slice_valid(resources),
-{
-    if resources_slice_valid(resources) {
-        assert(resource_snapshot_valid(resources[i]));
-        assert(false);
-    }
+    n: int,
+) -> bool {
+    &&& 0 <= n <= resources.len()
+    &&& forall|i: int| #![auto]
+        0 <= i < n ==> resource_snapshot_valid(resources[i])
+    &&& forall|i: int, j: int| #![auto]
+        0 <= i < j < n ==> resource_pair_disjoint(resources[i], resources[j])
 }
 
-pub proof fn lemma_not_resources_unique_disjoint(
-    resources: Seq<ResourceSnapshot>,
-    i: int,
-    j: int,
-)
-    requires
-        0 <= i < resources.len(),
-        0 <= j < resources.len(),
-        i < j,
-        !resource_pair_disjoint(resources[i], resources[j]),
-    ensures
-        !resources_slice_unique_disjoint(resources),
-{
-    if resources_slice_unique_disjoint(resources) {
-        assert(resource_pair_disjoint(resources[i], resources[j]));
-        assert(false);
-    }
-}
-
-pub proof fn lemma_not_live_layout_valid(
-    live: Seq<AllocationSnapshot>,
-    i: int,
-)
-    requires
-        0 <= i < live.len(),
-        !allocation_layout_valid(live[i]),
-    ensures
-        !live_slice_layout_valid(live),
-{
-    if live_slice_layout_valid(live) {
-        assert(allocation_layout_valid(live[i]));
-        assert(false);
-    }
-}
-
-pub proof fn lemma_not_live_prefix_free(
+pub open spec fn live_prefix_checked(
     resources: Seq<ResourceSnapshot>,
     live: Seq<AllocationSnapshot>,
-    i: int,
-    j: int,
-)
-    requires
-        0 <= i < live.len(),
-        0 <= j < resources.len(),
-        resources[j].id == live[i].resource_id,
-        !live_prefix_compatible(resources[j], live[i]),
-    ensures
-        !live_slice_prefix_free(resources, live),
-{
-    if live_slice_prefix_free(resources, live) {
-        assert(live_prefix_compatible(resources[j], live[i]));
-        assert(false);
-    }
+    n: int,
+) -> bool {
+    &&& 0 <= n <= live.len()
+    &&& forall|i: int| #![auto]
+        0 <= i < n ==> allocation_layout_valid(live[i])
+    &&& forall|i: int, r: int| #![auto]
+        0 <= i < n
+            && 0 <= r < resources.len()
+            && resources[r].id == live[i].resource_id
+            ==> live_prefix_compatible(resources[r], live[i])
+    &&& forall|i: int, j: int| #![auto]
+        0 <= i < j < n ==> allocation_pair_disjoint(live[i], live[j])
 }
 
-pub proof fn lemma_not_live_pairwise_disjoint(live: Seq<AllocationSnapshot>, i: int, j: int)
-    requires
-        0 <= i < live.len(),
-        0 <= j < live.len(),
-        i < j,
-        !allocation_pair_disjoint(live[i], live[j]),
-    ensures
-        !live_slice_pairwise_disjoint(live),
-{
-    if live_slice_pairwise_disjoint(live) {
-        assert(allocation_pair_disjoint(live[i], live[j]));
-        assert(false);
-    }
-}
-
-pub proof fn lemma_restore_not_acceptable_capacity(
+pub open spec fn restore_capacity_error(
     old_generation: u64,
     resources: Seq<ResourceSnapshot>,
     live: Seq<AllocationSnapshot>,
-)
-    requires
-        resources.len() > MAX_RESOURCES || live.len() > MAX_ALLOCATIONS,
-    ensures
-        !restore_inputs_acceptable(old_generation, resources, live),
-{
+) -> bool {
+    resources.len() > MAX_RESOURCES
+        || live.len() > MAX_ALLOCATIONS
+        || (resources.len() <= MAX_RESOURCES
+            && live.len() <= MAX_ALLOCATIONS
+            && resources_prefix_checked(resources, resources.len() as int)
+            && exists|k: int| #![trigger live_prefix_checked(resources, live, k + 1)]
+                0 <= k < live.len()
+                    && old_generation as int + k as int == u64::MAX as int
+                    && live_prefix_checked(resources, live, k + 1))
 }
 
-pub proof fn lemma_restore_not_acceptable_generation(
+pub open spec fn restore_invalid_snapshot_error(
     old_generation: u64,
     resources: Seq<ResourceSnapshot>,
     live: Seq<AllocationSnapshot>,
-)
-    requires
-        old_generation as int + live.len() as int > u64::MAX as int,
-    ensures
-        !restore_inputs_acceptable(old_generation, resources, live),
-{
+) -> bool {
+    &&& resources.len() <= MAX_RESOURCES
+    &&& live.len() <= MAX_ALLOCATIONS
+    &&& ((exists|i: int| #![trigger resources_prefix_checked(resources, i)]
+        0 <= i < resources.len()
+            && resources_prefix_checked(resources, i)
+            && !resource_snapshot_valid(resources[i]))
+        || (resources_prefix_checked(resources, resources.len() as int)
+            && ((exists|k: int| #![trigger live_prefix_checked(resources, live, k)]
+                0 <= k < live.len()
+                    && old_generation as int + k as int <= u64::MAX as int
+                    && live_prefix_checked(resources, live, k)
+                    && !allocation_layout_valid(live[k]))
+                || (exists|k: int| #![trigger live_prefix_checked(resources, live, k)]
+                    0 <= k < live.len()
+                        && old_generation as int + k as int
+                            <= u64::MAX as int
+                        && live_prefix_checked(resources, live, k)
+                        && allocation_layout_valid(live[k])
+                        && exists|r: int| #![trigger live_prefix_compatible(resources[r], live[k])]
+                            0 <= r < resources.len()
+                                && resources[r].id == live[k].resource_id
+                                && !live_prefix_compatible(
+                                    resources[r],
+                                    live[k],
+                                )))))
+}
+
+pub open spec fn restore_overlap_error(
+    old_generation: u64,
+    resources: Seq<ResourceSnapshot>,
+    live: Seq<AllocationSnapshot>,
+) -> bool {
+    &&& resources.len() <= MAX_RESOURCES
+    &&& live.len() <= MAX_ALLOCATIONS
+    &&& ((exists|i: int| #![trigger resources_prefix_checked(resources, i)]
+        0 <= i < resources.len()
+            && resources_prefix_checked(resources, i)
+            && resource_snapshot_valid(resources[i])
+            && exists|j: int| #![trigger resource_pair_disjoint(resources[j], resources[i])]
+                0 <= j < i
+                    && !resource_pair_disjoint(
+                        resources[j],
+                        resources[i],
+                    ))
+        || (resources_prefix_checked(resources, resources.len() as int)
+            && exists|k: int| #![trigger live_prefix_checked(resources, live, k)]
+                0 <= k < live.len()
+                    && old_generation as int + k as int
+                        <= u64::MAX as int
+                    && live_prefix_checked(resources, live, k)
+                    && allocation_layout_valid(live[k])
+                    && (forall|r: int| #![auto]
+                        0 <= r < resources.len()
+                            && resources[r].id == live[k].resource_id
+                            ==> live_prefix_compatible(
+                                resources[r],
+                                live[k],
+                            ))
+                    && exists|j: int| #![trigger physical_range_overlaps(live[j].range, live[k].range)]
+                        0 <= j < k
+                            && physical_range_overlaps(
+                                live[j].range,
+                                live[k].range,
+                            )))
 }
 
 pub proof fn lemma_power_of_two_page_multiple(x: u64)

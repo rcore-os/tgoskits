@@ -72,6 +72,15 @@ impl BootResourceArena {
         live: &[AllocationSnapshot],
     ) -> Result<(), ResourceError> {
         if resources.len() > MAX_RESOURCES || live.len() > MAX_ALLOCATIONS {
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::verification::restore_capacity_error(
+                    self.generation,
+                    resources@,
+                    live@,
+                ));
+                assert(same_arena_state(old(self), self));
+            }
             return Err(ResourceError::Capacity);
         }
         let template = Self::new();
@@ -81,6 +90,11 @@ impl BootResourceArena {
         let mut arena_generation = self.generation;
         #[cfg(verus_only)]
         proof! {
+            assert(resources_empty_tail_prefix(next_resources));
+            assert(slots_respect_initialized_prefix(
+                next_resources,
+                next_slots,
+            ));
             assert(arena_parts_invariant(
                 next_resources,
                 next_slots,
@@ -114,22 +128,35 @@ impl BootResourceArena {
             let validation = resource.validate();
             match validation {
                 Ok(()) => {}
-                Err(error) => {
+                Err(_) => {
                     #[cfg(verus_only)]
                     proof! {
-                        reveal(arena_invariant_pub);
-                        assert(!crate::verification::resource_snapshot_valid(resource));
-                        crate::verification::lemma_not_resources_slice_valid(
+                        assert forall|k: int| #![auto]
+                            0 <= k < i as int implies crate::verification::resource_snapshot_valid(
+                                resources@[k],
+                            )
+                        by {
+                        }
+                        assert forall|k: int, l: int| #![auto]
+                            0 <= k < l < i as int implies crate::verification::resource_pair_disjoint(
+                                resources@[k],
+                                resources@[l],
+                            )
+                        by {
+                        }
+                        assert(crate::verification::resources_prefix_checked(
                             resources@,
                             i as int,
-                        );
-                        assert(!crate::verification::restore_inputs_acceptable(
+                        ));
+                        assert(!crate::verification::resource_snapshot_valid(resource));
+                        assert(crate::verification::restore_invalid_snapshot_error(
                             self.generation,
                             resources@,
                             live@,
                         ));
+                        assert(same_arena_state(old(self), self));
                     }
-                    return Err(error);
+                    return Err(ResourceError::InvalidSnapshot);
                 }
             }
             #[cfg(verus_only)]
@@ -175,24 +202,34 @@ impl BootResourceArena {
                 if previous.id == resource.id || previous.range.overlaps(resource.range) {
                     #[cfg(verus_only)]
                     proof! {
-                        assert(!crate::verification::resource_pair_disjoint(
-                            previous,
-                            resource,
+                        assert forall|k: int| #![auto]
+                            0 <= k < i as int implies crate::verification::resource_snapshot_valid(
+                                resources@[k],
+                            )
+                        by {
+                        }
+                        assert forall|k: int, l: int| #![auto]
+                            0 <= k < l < i as int implies crate::verification::resource_pair_disjoint(
+                                resources@[k],
+                                resources@[l],
+                            )
+                        by {
+                        }
+                        assert(crate::verification::resources_prefix_checked(
+                            resources@,
+                            i as int,
                         ));
+                        assert(crate::verification::resource_snapshot_valid(resource));
                         assert(!crate::verification::resource_pair_disjoint(
                             resources@[j as int],
                             resources@[i as int],
                         ));
-                        crate::verification::lemma_not_resources_unique_disjoint(
-                            resources@,
-                            j as int,
-                            i as int,
-                        );
-                        assert(!crate::verification::restore_inputs_acceptable(
+                        assert(crate::verification::restore_overlap_error(
                             self.generation,
                             resources@,
                             live@,
                         ));
+                        assert(same_arena_state(old(self), self));
                     }
                     return Err(ResourceError::Overlap);
                 }
@@ -655,16 +692,62 @@ impl BootResourceArena {
             {
                 #[cfg(verus_only)]
                 proof! {
-                    assert(!crate::verification::allocation_layout_valid(allocation));
-                    crate::verification::lemma_not_live_layout_valid(
+                    assert forall|idx: int| #![auto]
+                        0 <= idx < resources.len() as int implies crate::verification::resource_snapshot_valid(
+                            resources@[idx],
+                        )
+                    by {
+                    }
+                    assert forall|idx: int, q: int| #![auto]
+                        0 <= idx < q < resources.len() as int implies crate::verification::resource_pair_disjoint(
+                            resources@[idx],
+                            resources@[q],
+                        )
+                    by {
+                    }
+                    assert(crate::verification::resources_prefix_checked(
+                        resources@,
+                        resources.len() as int,
+                    ));
+                    assert(arena_generation as int
+                        == self.generation as int + k as int);
+                    assert(self.generation as int + k as int
+                        <= u64::MAX as int);
+                    assert forall|idx: int| #![auto]
+                        0 <= idx < k as int implies crate::verification::allocation_layout_valid(
+                            live@[idx],
+                        )
+                    by {
+                    }
+                    assert forall|idx: int, r: int| #![auto]
+                        0 <= idx < k as int
+                            && 0 <= r < resources.len() as int
+                            && resources@[r].id == live@[idx].resource_id
+                            implies crate::verification::live_prefix_compatible(
+                                resources@[r],
+                                live@[idx],
+                            )
+                    by {
+                    }
+                    assert forall|idx: int, q: int| #![auto]
+                        0 <= idx < q < k as int implies crate::verification::allocation_pair_disjoint(
+                            live@[idx],
+                            live@[q],
+                        )
+                    by {
+                    }
+                    assert(crate::verification::live_prefix_checked(
+                        resources@,
                         live@,
                         k as int,
-                    );
-                    assert(!crate::verification::restore_inputs_acceptable(
+                    ));
+                    assert(!crate::verification::allocation_layout_valid(allocation));
+                    assert(crate::verification::restore_invalid_snapshot_error(
                         self.generation,
                         resources@,
                         live@,
                     ));
+                    assert(same_arena_state(old(self), self));
                 }
                 return Err(ResourceError::InvalidSnapshot);
             }
@@ -724,6 +807,59 @@ impl BootResourceArena {
                 {
                     #[cfg(verus_only)]
                     proof! {
+                        assert forall|idx: int| #![auto]
+                            0 <= idx < resources.len() as int implies crate::verification::resource_snapshot_valid(
+                                resources@[idx],
+                            )
+                        by {
+                        }
+                        assert forall|idx: int, q: int| #![auto]
+                            0 <= idx < q < resources.len() as int implies crate::verification::resource_pair_disjoint(
+                                resources@[idx],
+                                resources@[q],
+                            )
+                        by {
+                        }
+                        assert(crate::verification::resources_prefix_checked(
+                            resources@,
+                            resources.len() as int,
+                        ));
+                        assert(arena_generation as int
+                            == self.generation as int + k as int);
+                        assert(self.generation as int + k as int
+                            <= u64::MAX as int);
+                        assert forall|idx: int| #![auto]
+                            0 <= idx < k as int implies crate::verification::allocation_layout_valid(
+                                live@[idx],
+                            )
+                        by {
+                        }
+                        assert forall|idx: int, r0: int| #![auto]
+                            0 <= idx < k as int
+                                && 0 <= r0 < resources.len() as int
+                                && resources@[r0].id
+                                    == live@[idx].resource_id
+                                implies crate::verification::live_prefix_compatible(
+                                    resources@[r0],
+                                    live@[idx],
+                                )
+                        by {
+                        }
+                        assert forall|idx: int, q: int| #![auto]
+                            0 <= idx < q < k as int implies crate::verification::allocation_pair_disjoint(
+                                live@[idx],
+                                live@[q],
+                            )
+                        by {
+                        }
+                        assert(crate::verification::live_prefix_checked(
+                            resources@,
+                            live@,
+                            k as int,
+                        ));
+                        assert(crate::verification::allocation_layout_valid(
+                            allocation,
+                        ));
                         assert(resources@[r as int] == resource);
                         assert(resource.id == allocation.resource_id);
                         assert(crate::verification::physical_range_overlaps(
@@ -731,28 +867,32 @@ impl BootResourceArena {
                             allocation.range,
                         ));
                         assert(!crate::verification::live_prefix_compatible(
-                            resource,
-                            allocation,
-                        ));
-                        assert(!crate::verification::live_prefix_compatible(
                             resources@[r as int],
                             live@[k as int],
                         ));
-                        crate::verification::lemma_not_live_prefix_free(
-                            resources@,
-                            live@,
-                            k as int,
-                            r as int,
-                        );
-                        assert(!crate::verification::restore_inputs_acceptable(
+                        assert(crate::verification::restore_invalid_snapshot_error(
                             self.generation,
                             resources@,
                             live@,
                         ));
+                        assert(same_arena_state(old(self), self));
                     }
                     return Err(ResourceError::InvalidSnapshot);
                 }
                 r += 1;
+            }
+            #[cfg(verus_only)]
+            proof! {
+                assert(r as int == resources.len() as int);
+                assert forall|q: int| #![auto]
+                    0 <= q < resources.len() as int
+                        && resources@[q].id == allocation.resource_id
+                        implies crate::verification::live_prefix_compatible(
+                            resources@[q],
+                            allocation,
+                        )
+                by {
+                }
             }
             let mut previous_slot = 0usize;
             #[cfg_attr(
@@ -776,7 +916,18 @@ impl BootResourceArena {
                             allocation,
                         )
                         && live@[k as int] == allocation
-                        && forall|p: int| #![auto]
+                        && (forall|q: int| #![auto]
+                            0 <= q < resources.len() as int
+                                && resources@[q].id
+                                    == allocation.resource_id
+                                ==> crate::verification::live_prefix_compatible(
+                                    resources@[q],
+                                    allocation,
+                                ))
+                        && forall|p: int| #![trigger crate::verification::physical_range_overlaps(
+                            next_slots[p].allocation.range,
+                            allocation.range,
+                        )]
                             0 <= p < previous_slot ==> !crate::verification::physical_range_overlaps(
                                 next_slots[p].allocation.range,
                                 allocation.range,
@@ -801,36 +952,123 @@ impl BootResourceArena {
                 if next_allocation.range.overlaps(allocation.range) {
                     #[cfg(verus_only)]
                     proof! {
-                        assert(crate::verification::same_allocation_spec(
-                            next_allocation,
-                            live[previous_slot as int],
+                        assert forall|idx: int| #![auto]
+                            0 <= idx < resources.len() as int implies crate::verification::resource_snapshot_valid(
+                                resources@[idx],
+                            )
+                        by {
+                        }
+                        assert forall|idx: int, q: int| #![auto]
+                            0 <= idx < q < resources.len() as int implies crate::verification::resource_pair_disjoint(
+                                resources@[idx],
+                                resources@[q],
+                            )
+                        by {
+                        }
+                        assert(crate::verification::resources_prefix_checked(
+                            resources@,
+                            resources.len() as int,
                         ));
-                        assert(crate::verification::same_allocation_spec(
-                            live[previous_slot as int],
-                            live[k as int],
-                        ) || previous_slot != k);
-                        assert(crate::verification::physical_range_overlaps(
-                            live[previous_slot as int].range,
-                            live[k as int].range,
-                        ));
-                        assert(!crate::verification::allocation_pair_disjoint(
-                            live[previous_slot as int],
-                            live[k as int],
-                        ));
-                        crate::verification::lemma_not_live_pairwise_disjoint(
+                        assert(arena_generation as int
+                            == self.generation as int + k as int);
+                        assert(self.generation as int + k as int
+                            <= u64::MAX as int);
+                        assert forall|idx: int| #![auto]
+                            0 <= idx < k as int implies crate::verification::allocation_layout_valid(
+                                live@[idx],
+                            )
+                        by {
+                        }
+                        assert forall|idx: int, r0: int| #![auto]
+                            0 <= idx < k as int
+                                && 0 <= r0 < resources.len() as int
+                                && resources@[r0].id
+                                    == live@[idx].resource_id
+                                implies crate::verification::live_prefix_compatible(
+                                    resources@[r0],
+                                    live@[idx],
+                                )
+                        by {
+                        }
+                        assert forall|idx: int, q: int| #![auto]
+                            0 <= idx < q < k as int implies crate::verification::allocation_pair_disjoint(
+                                live@[idx],
+                                live@[q],
+                            )
+                        by {
+                        }
+                        assert(crate::verification::live_prefix_checked(
+                            resources@,
                             live@,
-                            previous_slot as int,
                             k as int,
-                        );
-                        assert(!crate::verification::restore_inputs_acceptable(
+                        ));
+                        assert(crate::verification::allocation_layout_valid(
+                            allocation,
+                        ));
+                        assert forall|q: int| #![auto]
+                            0 <= q < resources.len() as int
+                                && resources@[q].id
+                                    == allocation.resource_id
+                                implies crate::verification::live_prefix_compatible(
+                                    resources@[q],
+                                    allocation,
+                                )
+                        by {
+                        }
+                        assert(previous_slot < k);
+                        assert((k as int) < (live.len() as int));
+                        assert(live@[k as int] == allocation);
+                        assert(live@[k as int].resource_id == allocation.resource_id);
+                        assert(crate::verification::allocation_layout_valid(
+                            live@[k as int],
+                        ));
+                        assert(crate::verification::physical_range_overlaps(
+                            live@[previous_slot as int].range,
+                            live@[k as int].range,
+                        ));
+                        assert(crate::verification::restore_overlap_error(
                             self.generation,
                             resources@,
                             live@,
                         ));
+                        assert(same_arena_state(old(self), self));
                     }
                     return Err(ResourceError::Overlap);
                 }
                 previous_slot += 1;
+            }
+            #[cfg(verus_only)]
+            proof! {
+                assert(previous_slot as int == k as int);
+                assert(restore_live_prefix(
+                    next_resources,
+                    next_slots,
+                    arena_generation,
+                    resources@,
+                    live@,
+                    self.generation,
+                    k,
+                ));
+                assert forall|p: int| #![trigger crate::verification::physical_range_overlaps(
+                    next_slots[p].allocation.range,
+                    allocation.range,
+                )]
+                    0 <= p < previous_slot ==> !crate::verification::physical_range_overlaps(
+                        next_slots[p].allocation.range,
+                        allocation.range,
+                    )
+                by {
+                }
+                assert forall|p: int| #![trigger crate::verification::physical_range_overlaps(
+                    next_slots[p].allocation.range,
+                    allocation.range,
+                )]
+                    0 <= p < k as int implies !crate::verification::physical_range_overlaps(
+                        next_slots[p].allocation.range,
+                        allocation.range,
+                    )
+                by {
+                }
             }
             // Detached or truncated arenas still have live objects. Keep those
             // slots independently of capacity so they can be forwarded/retired.
@@ -843,16 +1081,88 @@ impl BootResourceArena {
                         assert(arena_generation as int
                             == self.generation as int + k as int);
                         assert((k as int) < live.len());
-                        crate::verification::lemma_restore_not_acceptable_generation(
-                            self.generation,
+                        assert(previous_slot as int == k as int);
+                        assert forall|idx: int| #![auto]
+                            0 <= idx < resources.len() as int implies crate::verification::resource_snapshot_valid(
+                                resources@[idx],
+                            )
+                        by {
+                        }
+                        assert forall|idx: int, q: int| #![auto]
+                            0 <= idx < q < resources.len() as int implies crate::verification::resource_pair_disjoint(
+                                resources@[idx],
+                                resources@[q],
+                            )
+                        by {
+                        }
+                        assert(crate::verification::resources_prefix_checked(
+                            resources@,
+                            resources.len() as int,
+                        ));
+                        assert forall|idx: int| #![auto]
+                            0 <= idx <= k as int implies crate::verification::allocation_layout_valid(
+                                live@[idx],
+                            )
+                        by {
+                            if idx < k as int {
+                            } else {
+                                assert(crate::verification::allocation_layout_valid(
+                                    allocation,
+                                ));
+                            }
+                        }
+                        assert forall|idx: int, r0: int| #![auto]
+                            0 <= idx <= k as int
+                                && 0 <= r0 < resources.len() as int
+                                && resources@[r0].id
+                                    == live@[idx].resource_id
+                                implies crate::verification::live_prefix_compatible(
+                                    resources@[r0],
+                                    live@[idx],
+                                )
+                        by {
+                            if idx < k as int {
+                            } else {
+                                assert(crate::verification::live_prefix_compatible(
+                                    resources@[r0],
+                                    allocation,
+                                ));
+                            }
+                        }
+                        assert forall|idx: int, q: int| #![auto]
+                            0 <= idx < q <= k as int implies crate::verification::allocation_pair_disjoint(
+                                live@[idx],
+                                live@[q],
+                            )
+                        by {
+                            if q < k as int {
+                            } else {
+                                assert(q == k as int);
+                                assert(crate::verification::same_allocation_spec(
+                                    next_slots[idx].allocation,
+                                    live[idx],
+                                ));
+                                assert(!crate::verification::physical_range_overlaps(
+                                    next_slots[idx].allocation.range,
+                                    allocation.range,
+                                ));
+                                assert(!crate::verification::physical_range_overlaps(
+                                    live[idx].range,
+                                    live[k as int].range,
+                                ));
+                            }
+                        }
+                        assert(crate::verification::live_prefix_checked(
                             resources@,
                             live@,
-                        );
-                        assert(!crate::verification::restore_inputs_acceptable(
+                            k as int + 1,
+                        ));
+                        assert(crate::verification::restore_capacity_error(
                             self.generation,
                             resources@,
                             live@,
                         ));
+                        assert(same_arena_state(old(self), self));
                     }
                     return Err(ResourceError::Capacity);
                 }
@@ -902,6 +1212,16 @@ impl BootResourceArena {
                         assert(next_slots[k as int].generation as int
                             == self.generation as int + 1 + k as int);
                     }
+                }
+                assert forall|p: int| #![trigger crate::verification::physical_range_overlaps(
+                    next_slots[p].allocation.range,
+                    allocation.range,
+                )]
+                    0 <= p < k as int implies !crate::verification::physical_range_overlaps(
+                        next_slots[p].allocation.range,
+                        allocation.range,
+                    )
+                by {
                 }
                 assert forall|l: int, q: int| #![auto]
                     0 <= l < k + 1
@@ -1132,6 +1452,52 @@ impl BootResourceArena {
             assert(restore_resources_ready(next_resources, resources@));
             assert(arena_generation as int
                 == self.generation as int + live.len() as int);
+            assert(resources_empty_tail_prefix(next_resources));
+            assert forall|slot: int, r: int| #![auto]
+                0 <= slot < MAX_ALLOCATIONS
+                    && 0 <= r < MAX_RESOURCES
+                    && crate::verification::allocation_layout_valid(
+                        next_slots[slot].allocation,
+                    )
+                    && crate::verification::resource_snapshot_valid(
+                        next_resources[r],
+                    )
+                    && next_resources[r].id
+                        == next_slots[slot].allocation.resource_id
+                    implies crate::verification::live_prefix_compatible(
+                        next_resources[r],
+                        next_slots[slot].allocation,
+                    )
+            by {
+                if slot < live.len() as int {
+                    assert(crate::verification::same_resource_spec(
+                        next_resources[r],
+                        resources[r],
+                    ));
+                    assert(crate::verification::resource_snapshot_valid(
+                        resources[r],
+                    ));
+                    assert(crate::verification::same_allocation_spec(
+                        next_slots[slot].allocation,
+                        live[slot],
+                    ));
+                    assert(crate::verification::live_prefix_compatible(
+                        resources[r],
+                        live[slot],
+                    ));
+                } else {
+                    assert(crate::verification::allocation_empty(
+                        next_slots[slot].allocation,
+                    ));
+                    assert(!crate::verification::allocation_layout_valid(
+                        next_slots[slot].allocation,
+                    ));
+                }
+            }
+            assert(slots_respect_initialized_prefix(
+                next_resources,
+                next_slots,
+            ));
             assert forall|l: int| #![auto]
                 0 <= l < MAX_ALLOCATIONS implies next_slots[l].generation <= arena_generation
             by {
@@ -1270,6 +1636,75 @@ impl BootResourceArena {
         };
         #[cfg(verus_only)]
         proof! {
+            assert forall|i: int, j: int| #![auto]
+                0 <= i < j < MAX_RESOURCES
+                    && crate::verification::resource_snapshot_empty(
+                        self.resources[i],
+                    )
+                    implies crate::verification::resource_snapshot_empty(
+                        self.resources[j],
+                    )
+            by {
+                if i < resources.len() as int {
+                    assert(crate::verification::same_resource_spec(
+                        self.resources[i],
+                        resources[i],
+                    ));
+                    assert(crate::verification::resource_snapshot_valid(
+                        resources[i],
+                    ));
+                    assert(!crate::verification::resource_snapshot_empty(
+                        resources[i],
+                    ));
+                } else if j < resources.len() as int {
+                    assert(false);
+                } else {
+                    assert(crate::verification::resource_snapshot_empty(
+                        self.resources[j],
+                    ));
+                }
+            }
+            assert forall|slot: int, r: int| #![auto]
+                0 <= slot < MAX_ALLOCATIONS
+                    && 0 <= r < MAX_RESOURCES
+                    && crate::verification::allocation_layout_valid(
+                        self.slots[slot].allocation,
+                    )
+                    && crate::verification::resource_snapshot_valid(
+                        self.resources[r],
+                    )
+                    && self.resources[r].id
+                        == self.slots[slot].allocation.resource_id
+                    implies crate::verification::live_prefix_compatible(
+                        self.resources[r],
+                        self.slots[slot].allocation,
+                    )
+            by {
+                if slot < live.len() as int {
+                    assert(crate::verification::same_resource_spec(
+                        self.resources[r],
+                        resources[r],
+                    ));
+                    assert(crate::verification::resource_snapshot_valid(
+                        resources[r],
+                    ));
+                    assert(crate::verification::same_allocation_spec(
+                        self.slots[slot].allocation,
+                        live[slot],
+                    ));
+                    assert(crate::verification::live_prefix_compatible(
+                        resources[r],
+                        live[slot],
+                    ));
+                } else {
+                    assert(crate::verification::allocation_empty(
+                        self.slots[slot].allocation,
+                    ));
+                    assert(!crate::verification::allocation_layout_valid(
+                        self.slots[slot].allocation,
+                    ));
+                }
+            }
             assert(crate::verification::restore_inputs_acceptable(
                 old(self).generation,
                 resources@,
@@ -1456,10 +1891,20 @@ impl BootResourceArena {
     #[cfg_attr(
         feature = "verus",
         verus_spec(
-            ret => requires
-                arena_invariant(old(self)),
-                crate::verification::allocation_layout_valid(allocation),
-            ensures
+        ret => requires
+            arena_invariant(old(self)),
+            crate::verification::allocation_layout_valid(allocation),
+            forall|r: int| #![auto]
+                0 <= r < MAX_RESOURCES
+                    && crate::verification::resource_snapshot_valid(
+                        old(self).resources[r],
+                    )
+                    && old(self).resources[r].id == allocation.resource_id
+                    ==> crate::verification::live_prefix_compatible(
+                        old(self).resources[r],
+                        allocation,
+                    ),
+        ensures
                 #[verifier::proof_note("boot_resource_insert")]
                 insert_contract(old(self), final(self), allocation, ret)
         )
@@ -1739,9 +2184,70 @@ impl BootResourceArena {
             }
             assert(resources_well_formed(self.resources));
             assert(resources_pairwise_disjoint(self.resources));
+            assert(resources_empty_tail_prefix(self.resources));
+            assert forall|i: int, j: int| #![auto]
+                0 <= i < j < MAX_RESOURCES
+                    && crate::verification::resource_snapshot_empty(
+                        self.resources[i],
+                    )
+                    implies crate::verification::resource_snapshot_empty(
+                        self.resources[j],
+                    )
+            by {
+                assert(crate::verification::same_resource_spec(
+                    self.resources[i],
+                    old(self).resources[i],
+                ));
+                assert(crate::verification::same_resource_spec(
+                    self.resources[j],
+                    old(self).resources[j],
+                ));
+                assert(crate::verification::resource_snapshot_empty(
+                    old(self).resources[i],
+                ));
+                assert(crate::verification::resource_snapshot_empty(
+                    old(self).resources[j],
+                ));
+            }
             assert(slots_well_formed(self.slots));
             assert(slots_pairwise_disjoint(self.slots));
             assert(slots_generations_bounded(self.slots, self.generation));
+            assert forall|i: int, r: int| #![auto]
+                0 <= i < MAX_ALLOCATIONS
+                    && 0 <= r < MAX_RESOURCES
+                    && crate::verification::allocation_layout_valid(
+                        self.slots[i].allocation,
+                    )
+                    && crate::verification::resource_snapshot_valid(
+                        self.resources[r],
+                    )
+                    && self.resources[r].id
+                        == self.slots[i].allocation.resource_id
+                    implies crate::verification::live_prefix_compatible(
+                        self.resources[r],
+                        self.slots[i].allocation,
+                    )
+            by {
+                assert(crate::verification::same_resource_spec(
+                    self.resources[r],
+                    old(self).resources[r],
+                ));
+                if i == index as int {
+                    assert(crate::verification::same_allocation_spec(
+                        self.slots[i].allocation,
+                        allocation,
+                    ));
+                } else {
+                    assert(crate::verification::same_slot_spec(
+                        self.slots[i],
+                        old(self).slots[i],
+                    ));
+                }
+            }
+            assert(slots_respect_initialized_prefix(
+                self.resources,
+                self.slots,
+            ));
             assert(arena_invariant(self));
         }
         Ok((index, next_generation))
@@ -2402,6 +2908,33 @@ impl BootResourceArena {
                     assert(crate::verification::allocation_layout_valid(
                         allocation,
                     ));
+                    assert(crate::verification::same_resource_spec(
+                        old(self).resources[resource_index as int],
+                        resource,
+                    ));
+                    assert(crate::verification::resource_snapshot_valid(
+                        old(self).resources[resource_index as int],
+                    ));
+                    assert(old(self).resources[resource_index as int].id == id.0);
+                    assert(start as int
+                        >= resource.range.start as int
+                            + resource.initialized as int);
+                    assert forall|r: int| #![auto]
+                        0 <= r < MAX_RESOURCES
+                            && crate::verification::resource_snapshot_valid(
+                                old(self).resources[r],
+                            )
+                            && old(self).resources[r].id == allocation.resource_id
+                            implies crate::verification::live_prefix_compatible(
+                                old(self).resources[r],
+                                allocation,
+                            )
+                    by {
+                        if r != resource_index as int {
+                            assert(old(self).resources[r].id
+                                != old(self).resources[resource_index as int].id);
+                        }
+                    }
                 }
                 match self.insert(allocation) {
                     Ok((index, generation)) => {
@@ -2748,12 +3281,38 @@ pub(crate) open spec fn slots_generations_bounded(
         0 <= i < MAX_ALLOCATIONS ==> slots[i].generation <= generation
 }
 
+pub(crate) open spec fn resources_empty_tail_prefix(
+    resources: [ResourceSnapshot; MAX_RESOURCES],
+) -> bool {
+    forall|i: int, j: int| #![auto]
+        0 <= i < j < MAX_RESOURCES
+            && crate::verification::resource_snapshot_empty(resources[i])
+            ==> crate::verification::resource_snapshot_empty(resources[j])
+}
+
+pub(crate) open spec fn slots_respect_initialized_prefix(
+    resources: [ResourceSnapshot; MAX_RESOURCES],
+    slots: [Slot; MAX_ALLOCATIONS],
+) -> bool {
+    forall|i: int, r: int| #![auto]
+        0 <= i < MAX_ALLOCATIONS
+            && 0 <= r < MAX_RESOURCES
+            && crate::verification::allocation_layout_valid(slots[i].allocation)
+            && crate::verification::resource_snapshot_valid(resources[r])
+            && resources[r].id == slots[i].allocation.resource_id
+            ==> crate::verification::live_prefix_compatible(
+                resources[r],
+                slots[i].allocation,
+            )
+}
+
 #[verifier::inline]
 pub(crate) open spec fn arena_parts_invariant(
     resources: [ResourceSnapshot; MAX_RESOURCES],
     slots: [Slot; MAX_ALLOCATIONS],
     generation: u64,
 ) -> bool {
+    &&& resources_empty_tail_prefix(resources)
     &&& forall|i: int| #![auto]
         0 <= i < MAX_RESOURCES ==> {
             ||| crate::verification::resource_snapshot_empty(resources[i])
@@ -2768,6 +3327,7 @@ pub(crate) open spec fn arena_parts_invariant(
                     resources[i].range,
                     resources[j].range,
                 )
+    &&& slots_respect_initialized_prefix(resources, slots)
     &&& forall|i: int| #![auto]
         0 <= i < MAX_ALLOCATIONS
             ==> crate::verification::allocation_empty(slots[i].allocation)
@@ -3181,6 +3741,81 @@ pub(crate) proof fn lemma_clear_slot_preserves_invariant(
         }
         assert(old_arena.slots[i].generation <= old_arena.generation);
     }
+    assert(arena_invariant(old_arena));
+    assert(resources_array_same(old_arena, new_arena));
+    assert(resources_empty_tail_prefix(old_arena.resources));
+    assert forall|i: int, j: int| #![auto]
+        0 <= i < j < MAX_RESOURCES
+            && crate::verification::resource_snapshot_empty(
+                new_arena.resources[i],
+            )
+            implies crate::verification::resource_snapshot_empty(
+                new_arena.resources[j],
+            )
+    by {
+        assert(crate::verification::same_resource_spec(
+            new_arena.resources[i],
+            old_arena.resources[i],
+        ));
+        assert(crate::verification::same_resource_spec(
+            new_arena.resources[j],
+            old_arena.resources[j],
+        ));
+        assert(crate::verification::resource_snapshot_empty(
+            old_arena.resources[i],
+        ));
+        assert(crate::verification::resource_snapshot_empty(
+            old_arena.resources[j],
+        ));
+    }
+    assert(slots_respect_initialized_prefix(
+        old_arena.resources,
+        old_arena.slots,
+    ));
+    assert forall|i: int, r: int| #![auto]
+        0 <= i < MAX_ALLOCATIONS
+            && 0 <= r < MAX_RESOURCES
+            && crate::verification::allocation_layout_valid(
+                new_arena.slots[i].allocation,
+            )
+            && crate::verification::resource_snapshot_valid(
+                new_arena.resources[r],
+            )
+            && new_arena.resources[r].id
+                == new_arena.slots[i].allocation.resource_id
+            implies crate::verification::live_prefix_compatible(
+                new_arena.resources[r],
+                new_arena.slots[i].allocation,
+            )
+    by {
+        assert(crate::verification::same_resource_spec(
+            new_arena.resources[r],
+            old_arena.resources[r],
+        ));
+        if i == index {
+            assert(crate::verification::allocation_empty(
+                new_arena.slots[i].allocation,
+            ));
+            assert(!crate::verification::allocation_layout_valid(
+                new_arena.slots[i].allocation,
+            ));
+        } else {
+            assert(crate::verification::same_slot_spec(
+                new_arena.slots[i],
+                old_arena.slots[i],
+            ));
+            assert(crate::verification::allocation_layout_valid(
+                old_arena.slots[i].allocation,
+            ));
+            assert(crate::verification::resource_snapshot_valid(
+                old_arena.resources[r],
+            ));
+            assert(crate::verification::live_prefix_compatible(
+                old_arena.resources[r],
+                old_arena.slots[i].allocation,
+            ));
+        }
+    }
     assert(arena_invariant(new_arena));
 }
 
@@ -3391,10 +4026,31 @@ pub closed spec fn restore_contract(
                     &&& new_arena.slots[i].generation == 0
                 }
         }
-        Err(_) => {
-            &&& !acceptable
+        Err(ResourceError::Capacity) => {
             &&& same_arena_state(old_arena, new_arena)
+            &&& crate::verification::restore_capacity_error(
+                old_arena.generation,
+                resources,
+                live,
+            )
         }
+        Err(ResourceError::InvalidSnapshot) => {
+            &&& same_arena_state(old_arena, new_arena)
+            &&& crate::verification::restore_invalid_snapshot_error(
+                old_arena.generation,
+                resources,
+                live,
+            )
+        }
+        Err(ResourceError::Overlap) => {
+            &&& same_arena_state(old_arena, new_arena)
+            &&& crate::verification::restore_overlap_error(
+                old_arena.generation,
+                resources,
+                live,
+            )
+        }
+        Err(_) => false,
     }
 }
 
