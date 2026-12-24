@@ -4,7 +4,8 @@ use alloc::borrow::Cow;
 
 use axfs_ng_vfs::{
     AccessPolicy, CreateAttr, CreateSpec, Location, NamespaceOutcome, NamespaceWrite,
-    NodePermission, RemoveEffect, RenameEffect, RenameOptions, VfsDomain, VfsError, VfsResult,
+    NodePermission, RemoveEffect, RenameEffect, RenameObservation, RenameOptions, VfsDomain,
+    VfsError, VfsResult,
     path::{Path, PathBuf},
 };
 
@@ -33,13 +34,13 @@ fn with_writer<S, T>(
 impl FsContext {
     /// Removes a file from the filesystem.
     pub fn remove_file(&self, path: impl AsRef<Path>, policy: &dyn AccessPolicy) -> VfsResult<()> {
-        self.remove_path(path.as_ref(), false, policy, |_| {})?
+        self.remove_path(path.as_ref(), false, policy, |_| {}, |_, _| {})?
             .status
     }
 
     /// Removes a directory from the filesystem.
     pub fn remove_dir(&self, path: impl AsRef<Path>, policy: &dyn AccessPolicy) -> VfsResult<()> {
-        self.remove_path(path.as_ref(), true, policy, |_| {})?
+        self.remove_path(path.as_ref(), true, policy, |_| {}, |_, _| {})?
             .status
     }
 
@@ -52,18 +53,41 @@ impl FsContext {
         policy: &dyn AccessPolicy,
     ) -> VfsResult<(NamespaceOutcome<RemoveEffect>, Option<PathBuf>)> {
         let mut spelling = None;
-        let outcome = self.remove_path(path, is_dir, policy, |entry| {
-            spelling = entry.absolute_path().ok();
-        })?;
+        let outcome = self.remove_path(
+            path,
+            is_dir,
+            policy,
+            |entry| {
+                spelling = entry.absolute_path().ok();
+            },
+            |_, _| {},
+        )?;
         Ok((outcome, spelling))
     }
 
-    fn remove_path(
+    /// Removes a path while observing the selected entry and committed outcome
+    /// inside the namespace write transaction.
+    ///
+    /// Both callbacks run while the namespace write lock is held and must not
+    /// reenter the VFS domain.
+    pub fn remove_path_with_observer<T>(
         &self,
         path: &Path,
         is_dir: bool,
         policy: &dyn AccessPolicy,
-        observe: impl FnOnce(&Location),
+        observe: impl FnOnce(&Location) -> T,
+        on_committed: impl FnOnce(&NamespaceOutcome<RemoveEffect>, Option<T>),
+    ) -> VfsResult<NamespaceOutcome<RemoveEffect>> {
+        self.remove_path(path, is_dir, policy, observe, on_committed)
+    }
+
+    fn remove_path<T>(
+        &self,
+        path: &Path,
+        is_dir: bool,
+        policy: &dyn AccessPolicy,
+        observe: impl FnOnce(&Location) -> T,
+        on_committed: impl FnOnce(&NamespaceOutcome<RemoveEffect>, Option<T>),
     ) -> VfsResult<NamespaceOutcome<RemoveEffect>> {
         let text = path.as_str();
         if text.is_empty() {
@@ -86,7 +110,19 @@ impl FsContext {
         }
 
         self.with_parent_writer(path, policy, |write, directory, name| {
-            directory.unlink_checked_in(write, name, is_dir, text.ends_with('/'), policy, observe)
+            let mut observed = None;
+            let outcome = directory.unlink_checked_in(
+                write,
+                name,
+                is_dir,
+                text.ends_with('/'),
+                policy,
+                |entry| {
+                    observed = Some(observe(entry));
+                },
+            )?;
+            on_committed(&outcome, observed);
+            Ok(outcome)
         })
     }
 
@@ -123,6 +159,23 @@ impl FsContext {
         options: RenameOptions,
         policy: &dyn AccessPolicy,
     ) -> VfsResult<NamespaceOutcome<RenameEffect>> {
+        self.rename_paths_with_observer(from, destination, options, policy, |_| {}, |_, _| {})
+    }
+
+    /// Renames paths while observing the authorized operands and committed
+    /// outcome inside the namespace write transaction.
+    ///
+    /// Both callbacks run while the namespace write lock is held and must not
+    /// reenter the VFS domain.
+    pub fn rename_paths_with_observer<T>(
+        &self,
+        from: &Path,
+        destination: (&Self, &Path),
+        options: RenameOptions,
+        policy: &dyn AccessPolicy,
+        observe: impl FnOnce(RenameObservation<'_>) -> T,
+        on_committed: impl FnOnce(&NamespaceOutcome<RenameEffect>, Option<T>),
+    ) -> VfsResult<NamespaceOutcome<RenameEffect>> {
         let (target_context, to) = destination;
         let source_start = self.path_start(from);
         let domain = source_start.mountpoint().domain();
@@ -153,7 +206,19 @@ impl FsContext {
                 origin.validate_namespace_origin_in(write.access())?;
             }
         }
-        source.rename_checked_in(&mut write, &name, (&target, &new_name), options, policy)
+        let mut observed = None;
+        let outcome = source.rename_checked_with_observer_in(
+            &mut write,
+            &name,
+            (&target, &new_name),
+            options,
+            policy,
+            |obs| {
+                observed = Some(observe(obs));
+            },
+        )?;
+        on_committed(&outcome, observed);
+        Ok(outcome)
     }
 
     /// Creates a new, empty directory at the provided path.
@@ -451,5 +516,126 @@ mod tests {
         assert!(fs.resolve("source").unwrap().ptr_eq(&original));
         assert!(matches!(fs.resolve("created"), Err(VfsError::NotFound)));
         assert!(matches!(fs.resolve("moved"), Err(VfsError::NotFound)));
+    }
+
+    #[test]
+    fn remove_path_with_observer_runs_under_namespace_writer() {
+        use axfs_ng_vfs::AllowAllPolicy;
+
+        let root = test_memory::isolated_root();
+        let domain = root.mountpoint().domain().clone();
+        let fs = FsContext::new(root).unwrap();
+        let mode = NodePermission::from_bits_truncate(0o755);
+        let created = fs
+            .create_node(
+                "target",
+                CreateSpec::Regular,
+                CreateAttr::new(mode, 0, 0),
+                &AllowAllPolicy,
+            )
+            .unwrap();
+
+        let mut observed_under_writer = false;
+        let mut committed_under_writer = false;
+        let mut committed_inode = None;
+        let outcome = fs
+            .remove_path_with_observer(
+                Path::new("target"),
+                false,
+                &AllowAllPolicy,
+                |entry| {
+                    observed_under_writer = domain.namespace_epoch() & 1 == 1;
+                    entry.inode()
+                },
+                |outcome, observed| {
+                    committed_under_writer = domain.namespace_epoch() & 1 == 1;
+                    if matches!(outcome.effect, RemoveEffect::Removed) {
+                        committed_inode = observed;
+                    }
+                },
+            )
+            .unwrap();
+        outcome.status.unwrap();
+        assert!(observed_under_writer);
+        assert!(committed_under_writer);
+        assert_eq!(committed_inode, Some(created.inode()));
+        assert!(matches!(fs.resolve("target"), Err(VfsError::NotFound)));
+    }
+
+    #[test]
+    fn rename_paths_with_observer_runs_under_namespace_writer() {
+        use axfs_ng_vfs::{AllowAllPolicy, SlotAfter};
+
+        let root = test_memory::isolated_root();
+        let domain = root.mountpoint().domain().clone();
+        let fs = FsContext::new(root).unwrap();
+        let mode = NodePermission::from_bits_truncate(0o755);
+        let src = fs
+            .create_node(
+                "src",
+                CreateSpec::Regular,
+                CreateAttr::new(mode, 0, 0),
+                &AllowAllPolicy,
+            )
+            .unwrap();
+        let dst = fs
+            .create_node(
+                "dst",
+                CreateSpec::Regular,
+                CreateAttr::new(mode, 0, 0),
+                &AllowAllPolicy,
+            )
+            .unwrap();
+
+        let mut rejected_called_commit = false;
+        let rejected = fs.rename_paths_with_observer(
+            Path::new("src"),
+            (&fs, Path::new("dst")),
+            RenameOptions::NO_REPLACE,
+            &AllowAllPolicy,
+            |_| (),
+            |_, _| {
+                rejected_called_commit = true;
+            },
+        );
+        assert!(matches!(rejected, Err(VfsError::AlreadyExists)));
+        assert!(!rejected_called_commit);
+
+        let mut observed_under_writer = false;
+        let mut committed_under_writer = false;
+        let mut committed_pair = None;
+        let outcome = fs
+            .rename_paths_with_observer(
+                Path::new("src"),
+                (&fs, Path::new("dst")),
+                RenameOptions::REPLACE,
+                &AllowAllPolicy,
+                |obs| {
+                    observed_under_writer = domain.namespace_epoch() & 1 == 1;
+                    (
+                        obs.source.inode(),
+                        obs.target.map(Location::inode),
+                        obs.no_op,
+                    )
+                },
+                |outcome, observed| {
+                    committed_under_writer = domain.namespace_epoch() & 1 == 1;
+                    if matches!(outcome.effect.target, SlotAfter::Source)
+                        && !matches!(outcome.effect.source, SlotAfter::Source)
+                    {
+                        committed_pair = observed;
+                    }
+                },
+            )
+            .unwrap();
+        outcome.status.unwrap();
+        assert!(observed_under_writer);
+        assert!(committed_under_writer);
+        assert_eq!(
+            committed_pair,
+            Some((src.inode(), Some(dst.inode()), false))
+        );
+        assert!(fs.resolve("dst").unwrap().ptr_eq(&src));
+        assert!(matches!(fs.resolve("src"), Err(VfsError::NotFound)));
     }
 }

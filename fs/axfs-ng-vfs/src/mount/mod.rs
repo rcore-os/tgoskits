@@ -40,6 +40,7 @@ use anchor::MountAnchor;
 use namespace::TopologyUpdate;
 pub use namespace::{MountEventObserver, MountNamespace, NamespaceId};
 pub use options::{AtimePolicy, MountFlags, MountOptions};
+pub use transaction::RenameObservation;
 pub use unmount::*;
 
 struct SyntheticMountDir {

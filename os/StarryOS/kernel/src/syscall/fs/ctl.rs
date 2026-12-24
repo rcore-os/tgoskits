@@ -9,7 +9,8 @@ use ax_fs_ng::vfs::{current_fs_context, sync_all_cached_files};
 use ax_runtime::hal::time::wall_time;
 use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DeviceId, DirectoryCursor, FileExtentTarget, MetadataUpdate,
-    NodePermission, NodeType, PinnedLocation, RemoveEffect, RenameOptions, VfsError, path::Path,
+    NodePermission, NodeType, PinnedLocation, RemoveEffect, RenameOptions, SlotAfter, VfsError,
+    path::Path,
 };
 use linux_raw_sys::{
     general::*,
@@ -355,9 +356,7 @@ pub fn sys_mkdirat(
         dirfd
     };
     let created = fs_snapshot(resolve_dirfd)?.create_dir(&path, mode, uid, gid, cred.as_ref())?;
-    if let Ok(path) = created.absolute_path() {
-        crate::file::inotify::notify_create_path(path.as_str(), true);
-    }
+    crate::file::inotify::notify_create_location(&created, true);
     Ok(0)
 }
 
@@ -620,16 +619,26 @@ pub fn sys_unlinkat(
         dirfd
     };
     let is_dir = flags & AT_REMOVEDIR as i32 != 0;
-    let (outcome, spelling) = fs_snapshot(resolve_dirfd)?.remove_path_with_effect(
+    let mut woken = Vec::new();
+    let outcome = fs_snapshot(resolve_dirfd)?.remove_path_with_observer(
         Path::new(&path),
         is_dir,
         cred.as_ref(),
+        |entry| {
+            crate::file::inotify::has_live_instances()
+                .then(|| crate::file::inotify::RemovedInotifyTarget::from_location(entry, is_dir))
+        },
+        |outcome, observed| {
+            if matches!(
+                outcome.effect,
+                RemoveEffect::Removed | RemoveEffect::Revealed(_)
+            ) && let Some(Some(target)) = observed
+            {
+                woken = crate::file::inotify::enqueue_delete_target(&target);
+            }
+        },
     )?;
-    if matches!(outcome.effect, RemoveEffect::Removed)
-        && let Some(path) = spelling
-    {
-        crate::file::inotify::notify_delete_path(path.as_str(), is_dir);
-    }
+    crate::file::inotify::wake_instances(woken);
     outcome.status?;
     Ok(0)
 }
@@ -1153,14 +1162,30 @@ pub fn sys_renameat2(
     } else {
         fs_snapshot(new_dirfd)?
     };
-    source
-        .rename_paths_with_effect(
-            Path::new(&old_path),
-            (&destination, Path::new(&new_path)),
-            options,
-            cred.as_ref(),
-        )?
-        .status?;
+    let mut woken = Vec::new();
+    let outcome = source.rename_paths_with_observer(
+        Path::new(&old_path),
+        (&destination, Path::new(&new_path)),
+        options,
+        cred.as_ref(),
+        crate::file::inotify::RenamedInotifyTarget::from_observation,
+        |outcome, observed| {
+            if let Some(Some(target)) = observed {
+                let committed = if target.is_exchange() {
+                    matches!(outcome.effect.source, SlotAfter::Target)
+                        && matches!(outcome.effect.target, SlotAfter::Source)
+                } else {
+                    matches!(outcome.effect.target, SlotAfter::Source)
+                        && !matches!(outcome.effect.source, SlotAfter::Source)
+                };
+                if committed {
+                    woken = crate::file::inotify::enqueue_rename_target(&target);
+                }
+            }
+        },
+    )?;
+    crate::file::inotify::wake_instances(woken);
+    outcome.status?;
     Ok(0)
 }
 
