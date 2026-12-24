@@ -76,10 +76,13 @@ impl Architecture {
 /// Decoding preserves the source's own failures separately from format errors.
 #[derive(Debug, thiserror::Error)]
 pub enum ImageError<E> {
+    /// The image source could not provide the requested bytes.
     #[error("kernel image read failed: {0}")]
     Read(E),
+    /// Memory for image metadata could not be allocated.
     #[error("cannot allocate kernel image metadata")]
     NoMemory,
+    /// The image does not satisfy the structural requirements.
     #[error(transparent)]
     Invalid(#[from] InvalidImage),
 }
@@ -87,22 +90,31 @@ pub enum ImageError<E> {
 /// Structural rejection during probing, finalization or placement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum InvalidImage {
+    /// The input ends before a required structure or range.
     #[error("truncated image")]
     Truncated,
+    /// The ELF header or program header table is unsupported or invalid.
     #[error("unsupported ELF header or program header table")]
     Header,
+    /// The loadable segments do not form a valid image layout.
     #[error("invalid kernel segment layout")]
     Segment,
+    /// The hot-entry note is missing, duplicated or malformed.
     #[error("missing, duplicate or malformed hot-entry note")]
     Note,
+    /// The hot-entry address or instruction is invalid.
     #[error("invalid hot-entry instruction or address")]
     Entry,
+    /// The dynamic relocation table is invalid.
     #[error("invalid dynamic relocation table")]
     Dynamic,
+    /// Required relocation symbols are missing, ambiguous or inconsistent.
     #[error("missing, ambiguous or inconsistent relocation symbols")]
     Symbols,
+    /// A relocation has an invalid type, symbol or destination range.
     #[error("invalid relocation type, symbol or write range")]
     Relocation,
+    /// The physical placement range or alignment is invalid.
     #[error("invalid physical image range or alignment")]
     Placement,
 }
