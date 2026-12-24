@@ -16,6 +16,7 @@ impact_targets = ["starry:riscv32"]
 name = "QEMU riscv32 · Suites"
 cache_key = "test-starry-riscv32"
 apk_region = "us"
+require_qemu_riscv32 = true
 download_xtask_bin_artifact = true
 command = '''
 target/debug/tg-xtask starry test qemu --arch riscv32
