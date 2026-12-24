@@ -436,6 +436,29 @@ static void check_memory(int kvm, size_t run_size, int compete)
     CHECK(munmap(ram, 2 * page) == 0);
 }
 
+/* StarryOS restricts VM creation even if the parent opened the device as root. */
+static void check_create_permission(int kvm)
+{
+    for (int child_ns = 0; child_ns <= 1; ++child_ns) {
+        pid_t pid = fork();
+        CHECK(pid >= 0);
+        if (pid == 0) {
+            if (child_ns) {
+                CHECK(unshare(CLONE_NEWUSER) == 0);
+            } else {
+                CHECK(setgid(65534) == 0 && setuid(65534) == 0);
+            }
+            CHECK(ioctl(kvm, KVM_GET_API_VERSION, 0) == KVM_API_VERSION);
+            CHECK(ioctl(kvm, KVM_CREATE_VM, 0) == -1 && errno == EPERM);
+            _exit(0);
+        }
+        int status;
+        CHECK(waitpid(pid, &status, 0) == pid);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+    puts("KVM permissions: unprivileged and child user namespace denied");
+}
+
 int main(int argc, char **argv)
 {
     CHECK(argc == 1 || (argc == 2 && !strcmp(argv[1], "--starry")));
@@ -461,6 +484,8 @@ int main(int argc, char **argv)
     free(msrs);
     int size = ioctl(kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
     CHECK(size >= (int)sizeof(struct kvm_run));
+    if (argc == 2)
+        check_create_permission(kvm);
     check_guest(kvm, size, 'J', 0);
     check_guest(kvm, size, 'U', argc == 2);
     puts("KVM execution: pending IN completed once, IRQ delivered on resume");

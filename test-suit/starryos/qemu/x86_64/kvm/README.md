@@ -60,6 +60,10 @@ cargo xtask starry test qemu --arch x86_64 -c qemu/x86_64/kvm-vmx
 程序非零退出会触发 `KVM_TEST_FAILED` 并使 `xtask` 失败，启动失败或超时也不能视为跳过。
 外层 StarryOS 配置两个 CPU，内层客机使用单个 vCPU。
 
+在 StarryOS 上，两个子进程继承父进程打开的设备，分别降权到普通用户和进入子用户命名空间。
+两者都能查询 API 版本，但 `KVM_CREATE_VM` 必须返回 `EPERM`。随后父进程用同一个描述符创建并运行客机。
+这项权限策略只在传入 `--starry` 时检查。
+
 ### 2.2 内存槽
 
 [check_memory](../kvm-vmx/c/src/main.c) 先通过 `0x4000` 读取用户页，停机后删除并复用

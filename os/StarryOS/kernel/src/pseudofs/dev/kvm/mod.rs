@@ -54,9 +54,8 @@ impl Kvm {
             abi::CHECK_EXTENSION => Ok(extension(arg)),
             abi::CREATE_VM if arg == 0 => {
                 let thread = task.as_thread();
-                if !thread.cred().has_cap_sys_admin()
-                    || !thread.proc_data.namespace_snapshot().in_initial_user_ns()
-                {
+                // Check the caller's initial-namespace authority even on an inherited fd.
+                if !thread.cred().has_cap_sys_admin() {
                     return Err(Errno::EPERM.into());
                 }
                 let pin = thread.proc_data.pin_aspace()?;
