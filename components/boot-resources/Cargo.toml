@@ -14,6 +14,7 @@ vstd = { version = "=0.0.0-2026-12-20-0236", default-features = false, features 
 
 [features]
 default = []
+test-fixtures = []
 verus = ["dep:vstd"]
 
 [package.metadata.verus]
@@ -110,9 +111,22 @@ proofs = ["boot_resources::intervals::restore_contract"]
 note = "boot_resource_restore"
 
 [[package.metadata.tgoskits.verification.properties]]
+id = "allocation_snapshot_valid_for_contract"
+production = ["boot_resources::AllocationSnapshot::valid_for"]
+proofs = ["boot_resources::verification::allocation_valid_for_contract"]
+note = "allocation_snapshot_valid_for"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "boot_resource_transferable_tail_contract"
+production = ["boot_resources::intervals::BootResourceArena::transferable_tail"]
+proofs = ["boot_resources::intervals::transferable_tail_contract"]
+note = "boot_resource_transferable_tail"
+
+[[package.metadata.tgoskits.verification.properties]]
 id = "boot_resource_retire_contract"
 production = ["boot_resources::intervals::BootResourceArena::retire_transferred"]
 proofs = [
+    "boot_resources::intervals::transferred_slot_contract",
     "boot_resources::intervals::retire_contract",
     "boot_resources::intervals::lemma_clear_slot_preserves_invariant",
 ]

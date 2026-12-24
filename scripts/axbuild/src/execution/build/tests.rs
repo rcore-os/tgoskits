@@ -2,24 +2,15 @@ use std::{collections::BTreeSet, fs, path::Path};
 
 use tempfile::tempdir;
 
-use super::{grouped_c::*, toolchain::*, *};
-
-fn fake_case(root: &Path, name: &str) -> TestQemuCase {
-    let case_dir = root.join("test-suite/example/default").join(name);
-    fs::create_dir_all(&case_dir).unwrap();
-    TestQemuCase {
-        name: name.to_string(),
-        display_name: name.to_string(),
-        case_dir: case_dir.clone(),
-        qemu_config_path: case_dir.join("qemu-aarch64.toml"),
-        test_commands: Vec::new(),
-        grouped_command_selection: Default::default(),
-        host_http_server: None,
-        subcases: Vec::new(),
-        grouped_subcase_filter: None,
-        ltp_case_id: None,
-    }
-}
+use super::{
+    case_assets::{
+        CasePipeline,
+        tests::{fake_case, fake_config},
+    },
+    grouped_c::*,
+    toolchain::*,
+    *,
+};
 
 fn fake_c_subcase(
     root: &Path,
@@ -46,6 +37,118 @@ fn fake_c_subcase(
         name: name.to_string(),
         case_dir,
         kind: TestQemuSubcaseKind::C,
+    }
+}
+
+#[test]
+fn cmake_build_limits_parallel_jobs() {
+    use std::{ffi::OsStr, io, num::NonZeroUsize};
+
+    let root = tempdir().unwrap();
+    let layout =
+        case_assets::case_asset_layout(root.path(), "x86_64-unknown-linux-gnu", "system").unwrap();
+    let build_env = HostCrossBuildEnv {
+        cmake: "cmake".into(),
+        pkg_config: "pkg-config".into(),
+        make_program: "make".into(),
+        cmake_toolchain_file: layout.cmake_toolchain_file.clone(),
+        command_envs: vec![("PKG_CONFIG_LIBDIR".into(), "/sysroot/lib/pkgconfig".into())],
+    };
+
+    for (level, detected, expected) in [
+        (None, 8, "8"),
+        (Some(""), 8, "8"),
+        (Some("2"), 8, "2"),
+        (Some("64"), 8, "64"),
+        (Some("invalid"), 8, "invalid"),
+        (None, 0, "1"),
+    ] {
+        let command = cmake::build_cmake_build_command_with_parallelism(
+            &layout,
+            &build_env,
+            level.map(Into::into),
+            || NonZeroUsize::new(detected).ok_or_else(|| io::Error::other("unavailable")),
+        );
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [OsStr::new("--build"), layout.build_dir.as_os_str()]
+        );
+        let env = command.get_envs().collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            env[OsStr::new("CMAKE_BUILD_PARALLEL_LEVEL")],
+            Some(expected.as_ref())
+        );
+        assert_eq!(
+            env[OsStr::new("PKG_CONFIG_LIBDIR")],
+            Some("/sysroot/lib/pkgconfig".as_ref())
+        );
+    }
+}
+
+#[test]
+fn cmake_configure_forwards_only_assets_prepared_for_this_run() {
+    let root = tempdir().unwrap();
+    let target_dir = root.path().join("target with spaces");
+    let config = fake_config();
+    let target = "aarch64-unknown-none-softfloat";
+    for pipeline in [CasePipeline::C, CasePipeline::Grouped] {
+        let case = fake_case(root.path(), pipeline.as_str());
+        let source = if pipeline == CasePipeline::C {
+            case.case_dir.join("c")
+        } else {
+            case.case_dir.clone()
+        };
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("CMakeLists.txt"), "project(example C)\n").unwrap();
+        let configure = |has_script: bool| {
+            let mut layout =
+                case_assets::case_asset_layout(&target_dir, target, &case.display_name).unwrap();
+            fs::create_dir_all(&layout.run_dir).unwrap();
+            layout.host_assets_dir =
+                prepare_host_assets(pipeline, &case, "aarch64", target, &layout.run_dir).unwrap();
+            let build_env = HostCrossBuildEnv {
+                cmake: "cmake".into(),
+                pkg_config: "pkg-config".into(),
+                make_program: "make".into(),
+                cmake_toolchain_file: layout.cmake_toolchain_file.clone(),
+                command_envs: Vec::new(),
+            };
+            let command = if pipeline == CasePipeline::C {
+                build_cmake_configure_command(&case, &layout, &build_env, &config)
+            } else {
+                build_grouped_c_root_project_configure_command(
+                    &case,
+                    &[],
+                    0,
+                    &layout,
+                    &build_env,
+                    &config,
+                )
+            };
+            let mut definitions = command
+                .get_args()
+                .filter(|arg| arg.as_encoded_bytes().starts_with(b"-DAXBUILD_HOST_ASSETS"));
+            let expected = has_script.then(|| {
+                let assets = layout.run_dir.join("host-assets");
+                assert!(assets.is_absolute() && assets.join("input").is_file());
+                format!("-DAXBUILD_HOST_ASSETS:PATH={}", assets.display())
+            });
+            assert_eq!(
+                definitions.next(),
+                expected.as_deref().map(std::ffi::OsStr::new)
+            );
+            assert_eq!(definitions.next(), None);
+            layout.run_dir
+        };
+
+        configure(false);
+        fs::write(
+            source.join("prepare-host.sh"),
+            r#"cp CMakeLists.txt "$AXBUILD_HOST_ASSETS/input""#,
+        )
+        .unwrap();
+        let first_run = configure(true);
+        assert_ne!(first_run, configure(true));
     }
 }
 

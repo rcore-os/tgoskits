@@ -424,3 +424,100 @@ pub struct AllocationSnapshot {
     /// Page-aligned physical extent of the live allocation.
     pub range: PhysicalRange,
 }
+
+#[cfg_attr(feature = "verus", verus_verify)]
+impl AllocationSnapshot {
+    /// Checks that this live allocation does not alias the validated resources
+    /// except for its own resource after its initialized prefix.
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(
+            ret => ensures
+                #[verifier::proof_note("allocation_snapshot_valid_for")]
+                crate::verification::allocation_valid_for_contract(
+                    self,
+                    resources@,
+                    ret,
+                )
+        )
+    )]
+    pub fn valid_for(self, resources: &[ResourceSnapshot]) -> bool {
+        if self.resource_id == 0
+            || !self.range.valid()
+            || !self.range.start.is_multiple_of(PAGE_SIZE)
+            || !self.range.len.is_multiple_of(PAGE_SIZE)
+        {
+            #[cfg(verus_only)]
+            proof! {
+                assert(!crate::verification::allocation_layout_valid(self));
+                assert(!crate::verification::allocation_valid_for_slice(
+                    resources@,
+                    self,
+                ));
+            }
+            return false;
+        }
+        #[cfg(verus_only)]
+        proof! {
+            assert(crate::verification::allocation_layout_valid(self));
+        }
+        let mut i = 0usize;
+        #[cfg_attr(
+            feature = "verus",
+            verus_spec(
+                invariant (
+                    i <= resources.len()
+                    && crate::verification::allocation_layout_valid(self)
+                    && forall|r: int| #![auto]
+                        0 <= r < i as int
+                            ==> crate::verification::resource_allows_allocation(
+                                resources@[r],
+                                self,
+                            )
+                ),
+                decreases resources.len() - i
+            )
+        )]
+        while i < resources.len() {
+            let resource = resources[i];
+            let allowed = !resource.range.overlaps(self.range)
+                || (resource.id == self.resource_id
+                    && match resource.range.start.checked_add(resource.initialized) {
+                        Some(end) => self.range.start >= end,
+                        None => false,
+                    });
+            if !allowed {
+                #[cfg(verus_only)]
+                proof! {
+                    assert(resources@[i as int] == resource);
+                    assert(!crate::verification::resource_allows_allocation(
+                        resource,
+                        self,
+                    ));
+                    assert(!crate::verification::allocation_valid_for_slice(
+                        resources@,
+                        self,
+                    ));
+                }
+                return false;
+            }
+            #[cfg(verus_only)]
+            proof! {
+                assert(resources@[i as int] == resource);
+                assert(crate::verification::resource_allows_allocation(
+                    resource,
+                    self,
+                ));
+            }
+            i += 1;
+        }
+        #[cfg(verus_only)]
+        proof! {
+            assert(crate::verification::allocation_valid_for_slice(
+                resources@,
+                self,
+            ));
+        }
+        true
+    }
+}

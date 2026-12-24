@@ -96,7 +96,7 @@ flowchart TD
 | Feature | 覆盖行为 |
 |---------|----------|
 | `debug-panic-path` | 成功要求预期panic正文、`BACKTRACE_BEGIN ... kind=panic`及符号/行号；失败 `ARCEOS_TEST_FAIL`；timeout ≤30s |
-| `lockdep-detect` | 成功 "lockdep: lock order inversion detected"；失败 "did not report"；timeout ≤30s |
+| `lockdep-detect` | 先出现 `LOCKDEP_TRYLOCK_OK`，再出现 `lockdep: lock order inversion detected`；失败 "did not report"；timeout ≤30s |
 | `task-stack-guard-page` | 成功匹配 guard page hit；失败 "was not hit"；timeout ≤30s |
 | `task-wait-queue-remote-wake` (riscv64) | 追加 `-accel tcg,thread=single`，强制单线程 TCG 以保证唤醒顺序确定性 |
 

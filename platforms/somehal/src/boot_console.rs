@@ -1,43 +1,31 @@
 //! Boot console device resolution from command line and firmware metadata.
 
+pub use ax_plat::console::{ConsoleDeviceIdError, ConsoleSelection};
 use rdrive::{DeviceId, Fdt, probe::acpi::AcpiResourceAddress};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConsoleSpec {
-    HardwareSerial(usize),
+    TtyS(usize),
+    TtyAma(usize),
     RockchipFiq(usize),
     AcpiSerial(Option<AcpiResourceAddress>),
     VirtualTty,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// Failure to identify a hardware console device for the boot console.
-pub enum ConsoleDeviceIdError {
-    /// No console specification was provided by the command line or firmware.
-    NotSpecified,
-    /// The console specification selected only a virtual terminal.
-    NoHardwareDevice,
-    /// The requested hardware console does not match a registered device.
-    DeviceNotFound,
-}
-
-/// Resolves the boot console device from kernel arguments, ACPI SPCR, or FDT
-/// stdout configuration.
-///
-/// Returns [`ConsoleDeviceIdError`] when no usable hardware device is found.
-pub fn device_id() -> Result<DeviceId, ConsoleDeviceIdError> {
+/// Selects the requested console, consulting firmware defaults only if unspecified.
+pub fn device_id() -> ax_plat::console::ConsoleDeviceIdResult {
     match device_id_from_bootargs(someboot::cmdline()) {
-        Ok(device_id) => Ok(device_id),
         Err(ConsoleDeviceIdError::NotSpecified) => device_id_from_acpi_spcr()
             .or_else(device_id_from_fdt_stdout)
+            .map(ConsoleSelection::Device)
             .ok_or(ConsoleDeviceIdError::NotSpecified),
-        Err(
-            err @ (ConsoleDeviceIdError::NoHardwareDevice | ConsoleDeviceIdError::DeviceNotFound),
-        ) => Err(err),
+        explicit => explicit,
     }
 }
 
-fn device_id_from_bootargs(cmdline: Option<&str>) -> Result<DeviceId, ConsoleDeviceIdError> {
+fn device_id_from_bootargs(
+    cmdline: Option<&str>,
+) -> Result<ConsoleSelection, ConsoleDeviceIdError> {
     device_id_from_bootargs_with(
         cmdline,
         device_id_from_serial_index,
@@ -51,38 +39,35 @@ fn device_id_from_bootargs_with(
     serial_device_id: impl Fn(usize) -> Option<DeviceId>,
     rockchip_fiq_device_id: impl Fn(usize) -> Option<DeviceId>,
     acpi_address_device_id: impl Fn(AcpiResourceAddress) -> Option<DeviceId>,
-) -> Result<DeviceId, ConsoleDeviceIdError> {
+) -> Result<ConsoleSelection, ConsoleDeviceIdError> {
     let cmdline = cmdline.ok_or(ConsoleDeviceIdError::NotSpecified)?;
-    let mut has_console_spec = false;
-    let mut last_hardware_device = None;
+    let spec = requested_console(cmdline)?;
+    let device = match spec {
+        ConsoleSpec::TtyS(index) => return Ok(ConsoleSelection::TtyS(index)),
+        ConsoleSpec::TtyAma(index) => serial_device_id(index),
+        ConsoleSpec::RockchipFiq(index) => rockchip_fiq_device_id(index),
+        ConsoleSpec::AcpiSerial(address) => address.and_then(acpi_address_device_id),
+        ConsoleSpec::VirtualTty => return Err(ConsoleDeviceIdError::NoHardwareDevice),
+    };
+    device
+        .map(ConsoleSelection::Device)
+        .ok_or(ConsoleDeviceIdError::DeviceNotFound)
+}
 
-    for spec in console_specs(cmdline) {
-        has_console_spec = true;
-        match spec {
-            ConsoleSpec::HardwareSerial(index) => {
-                last_hardware_device = Some(serial_device_id(index));
-            }
-            ConsoleSpec::RockchipFiq(index) => {
-                last_hardware_device = Some(rockchip_fiq_device_id(index));
-            }
-            ConsoleSpec::AcpiSerial(address) => {
-                last_hardware_device = Some(address.and_then(&acpi_address_device_id));
-            }
-            ConsoleSpec::VirtualTty => {}
-        }
-    }
-
-    match last_hardware_device {
-        Some(Some(device_id)) => Ok(device_id),
-        Some(None) => Err(ConsoleDeviceIdError::DeviceNotFound),
-        None if has_console_spec => Err(ConsoleDeviceIdError::NoHardwareDevice),
-        None => Err(ConsoleDeviceIdError::NotSpecified),
-    }
+/// A virtual terminal never displaces a hardware request.
+fn requested_console(cmdline: &str) -> Result<ConsoleSpec, ConsoleDeviceIdError> {
+    console_specs(cmdline)
+        .reduce(|previous, next| match next {
+            ConsoleSpec::VirtualTty => previous,
+            _ => next,
+        })
+        .ok_or(ConsoleDeviceIdError::NotSpecified)
 }
 
 fn console_specs(cmdline: &str) -> impl Iterator<Item = ConsoleSpec> + '_ {
     cmdline
         .split_ascii_whitespace()
+        .take_while(|arg| *arg != "--")
         .filter_map(|arg| arg.strip_prefix("console="))
         .filter_map(parse_console_spec)
 }
@@ -103,8 +88,8 @@ fn parse_console_spec(spec: &str) -> Option<ConsoleSpec> {
     }
 
     parse_number_suffix(name, "ttyS")
-        .or_else(|| parse_number_suffix(name, "ttyAMA"))
-        .map(ConsoleSpec::HardwareSerial)
+        .map(ConsoleSpec::TtyS)
+        .or_else(|| parse_number_suffix(name, "ttyAMA").map(ConsoleSpec::TtyAma))
         .or_else(|| parse_number_suffix(name, "ttyFIQ").map(ConsoleSpec::RockchipFiq))
 }
 
@@ -219,9 +204,9 @@ mod tests {
         assert_eq!(
             specs,
             alloc::vec![
-                ConsoleSpec::HardwareSerial(2),
+                ConsoleSpec::TtyS(2),
                 ConsoleSpec::VirtualTty,
-                ConsoleSpec::HardwareSerial(3),
+                ConsoleSpec::TtyAma(3),
             ]
         );
     }
@@ -230,12 +215,9 @@ mod tests {
     fn parses_supported_serial_console_names() {
         assert_eq!(
             parse_console_spec("ttyS0,115200n8"),
-            Some(ConsoleSpec::HardwareSerial(0))
+            Some(ConsoleSpec::TtyS(0))
         );
-        assert_eq!(
-            parse_console_spec("ttyAMA1"),
-            Some(ConsoleSpec::HardwareSerial(1))
-        );
+        assert_eq!(parse_console_spec("ttyAMA1"), Some(ConsoleSpec::TtyAma(1)));
         assert_eq!(parse_console_spec("ttynull"), Some(ConsoleSpec::VirtualTty));
         assert_eq!(parse_console_spec("tty7"), Some(ConsoleSpec::VirtualTty));
         assert_eq!(parse_console_spec("ttySx"), None);
@@ -251,6 +233,10 @@ mod tests {
 
     #[test]
     fn bootargs_console_spec_suppresses_firmware_fallback() {
+        assert!(
+            device_id_from_bootargs_with(Some("console=ttyS0"), |_| None, |_| None, |_| None)
+                .is_ok()
+        );
         assert_eq!(
             device_id_from_bootargs(Some("root=/dev/vda")),
             Err(ConsoleDeviceIdError::NotSpecified)
@@ -260,23 +246,23 @@ mod tests {
             Err(ConsoleDeviceIdError::NoHardwareDevice)
         );
         assert_eq!(
-            device_id_from_bootargs(Some("console=ttyS2 console=tty1")),
+            device_id_from_bootargs(Some("console=ttyAMA2 console=tty1")),
             Err(ConsoleDeviceIdError::DeviceNotFound)
         );
     }
 
     #[test]
-    fn later_virtual_console_does_not_hide_hardware_device_id() {
-        let serial2_device = DeviceId::from(42);
+    fn virtual_console_and_init_arguments_preserve_ttys_selection() {
+        let spcr = DeviceId::from(42);
 
         assert_eq!(
             device_id_from_bootargs_with(
-                Some("console=ttyS2,1500000 console=tty1"),
-                |index| (index == 2).then_some(serial2_device),
+                Some("console=ttyS0,115200 console=tty1 -- console=ttyS9"),
+                |_| Some(spcr),
                 |_| None,
                 |_| None,
             ),
-            Ok(serial2_device)
+            Ok(ConsoleSelection::TtyS(0))
         );
     }
 
@@ -291,7 +277,7 @@ mod tests {
                 |_| None,
                 |_| None,
             ),
-            Ok(serial3_device)
+            Ok(ConsoleSelection::Device(serial3_device))
         );
     }
 
@@ -301,7 +287,7 @@ mod tests {
 
         assert_eq!(
             device_id_from_bootargs_with(
-                Some("console=ttyS2,1500000 console=ttyS3,115200 console=tty1"),
+                Some("console=ttyAMA2,1500000 console=ttyAMA3,115200 console=tty1"),
                 |index| (index == 2).then_some(serial2_device),
                 |_| None,
                 |_| None,
@@ -310,7 +296,7 @@ mod tests {
         );
         assert_eq!(
             device_id_from_bootargs_with(
-                Some("console=ttyS2,1500000 console=ttyS3,115200"),
+                Some("console=ttyAMA2,1500000 console=ttyAMA3,115200"),
                 |index| (index == 2).then_some(serial2_device),
                 |_| None,
                 |_| None,
@@ -330,7 +316,7 @@ mod tests {
                 |index| (index == 0).then_some(fiq_device),
                 |_| None,
             ),
-            Ok(fiq_device)
+            Ok(ConsoleSelection::Device(fiq_device))
         );
     }
 
@@ -379,7 +365,7 @@ mod tests {
                     }
                 },
             ),
-            Ok(acpi_device)
+            Ok(ConsoleSelection::Device(acpi_device))
         );
         assert_eq!(
             device_id_from_bootargs_with(

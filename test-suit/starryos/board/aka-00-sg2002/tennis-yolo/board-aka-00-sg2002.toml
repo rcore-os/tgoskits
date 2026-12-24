@@ -12,6 +12,7 @@ fail_regex = [
   "(?i)SIGSEGV",
   "exit with code: 139",
   "(?i)error while loading shared libraries",
+  "(?i)alloc ion failed|ion alloc failed|aborted [(]core dumped[)]",
   "(?i)CVI_NN_RegisterModel failed",
   "(?i)CVI_NN_Forward failed",
   "(?i)(akars-tennis-validator|run.sh|sh): .*not found",

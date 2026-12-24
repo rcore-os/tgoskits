@@ -179,7 +179,7 @@ pub fn zero_range_inode<B: BlockIo>(
         return Err(Ext4Error::unsupported().with_operation("fallocate:zero_legacy_indirect"));
     }
 
-    preallocate_inode(
+    preallocate_inode_with_policy(
         device,
         fs,
         inode_num,
@@ -188,6 +188,7 @@ pub fn zero_range_inode<B: BlockIo>(
         PreallocationOptions {
             keep_size: options.keep_size,
         },
+        crate::file::WriteMetadataPolicy::UpdateWriteAccess,
     )?;
     let block_bytes = fs.block_size() as u64;
     let full_start = offset.div_ceil(block_bytes);

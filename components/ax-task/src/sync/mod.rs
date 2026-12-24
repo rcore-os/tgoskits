@@ -62,7 +62,7 @@ pub use crate::sync::{
     },
     wait_queue::{
         WaitQueue, WaitQueueRegistration, WaitQueueWakeOutcome, WaitQueueWakeToken,
-        wait_until_registered,
+        wait_until_registered, wait_until_registered_deadline,
     },
 };
 

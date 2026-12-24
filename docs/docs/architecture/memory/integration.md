@@ -273,15 +273,15 @@ flowchart LR
 
 ### 6.4 设备分配路径
 
-驱动请求 16 KiB coherent buffer时不直接依赖 `ax-alloc`。`DeviceDma` 校验 device约束，`KlibDma` 通过 runtime callback选择 Normal或Dma32并切换 cache policy。
+驱动请求 16 KiB coherent buffer时不直接依赖 `ax-alloc`。`DeviceDma` 校验 device约束，`KlibDma` 把地址 mask、两侧对齐和用量描述成一条 `PageRequest` 并切换 cache policy。
 
 ```text
 portable driver
   -> DeviceDma::coherent_array_zero_with_align
   -> dma-api DmaAllocation owner
   -> axklib::dma::KlibDma
-  -> ax-runtime Klib::dma_alloc_pages
-  -> ax-alloc alloc_pages/alloc_dma32_pages(count=4, UsageKind::Dma)
+  -> ax-alloc PageRequest(count=4, placement=Within(mask), UsageKind::Dma)
+  -> ax-alloc OwnedPages + PageSegment（物理与虚拟地址来自同一次分配）
 ```
 
 这条路径跨越多层是因为每层分别拥有 device constraint、资源获取即初始化 token、platform cache policy 和物理页；不能为了减少调用层数把 mask/domain/cache状态塞进通用 allocator。相反，不承担新一致性条件的转发 facade 应删除。

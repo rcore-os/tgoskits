@@ -1,0 +1,612 @@
+//! The firmware view one enumerated PCI endpoint owns for DMA.
+//!
+//! These readers answer what the device tree says about one requester: which node
+//! the enumerating root still is, which child declares the enumerated function, and
+//! what coherency that requester's own DMA chain declares. They decide nothing
+//! about windows or bindings, so any caller that owns a requester can use their
+//! answers as evidence, and every answer is either declared or refused.
+
+use alloc::{format, vec::Vec};
+
+use dma_api::{DirectWindows, DmaCoherency, DmaConstraints};
+use rdrive::probe::{
+    OnProbeError,
+    fdt::{NodeId, NodeType, Phandle, Status},
+    pci::PciAddress,
+};
+
+use crate::binding_resolver::dma_mem_interconnect_phandle;
+
+/// The immutable facts one published direct binding was proven for.
+///
+/// A window keeps both sides of its translation and its length, in the canonical
+/// order [`DirectWindows`] validates, so the same device interval mapped onto a
+/// different host address is a different contract and never the same binding. The
+/// ceiling travels with the windows because it is derived from them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProvenBinding {
+    /// `(device start, host start, length)` per window, ordered as the window set.
+    windows: Vec<(u64, u64, u64)>,
+    /// Address ceiling derived from those windows.
+    ceiling: DmaConstraints,
+}
+
+impl ProvenBinding {
+    /// Captures what `windows` and `ceiling` state about one requester.
+    pub(crate) fn new(windows: &DirectWindows, ceiling: DmaConstraints) -> Self {
+        Self {
+            windows: windows
+                .windows()
+                .iter()
+                .map(|window| {
+                    (
+                        window.dma_start().as_u64(),
+                        window.phys_start().as_u64(),
+                        window.len().get(),
+                    )
+                })
+                .collect(),
+            ceiling,
+        }
+    }
+
+    /// Returns the `(device start, host start, length)` windows in canonical order.
+    pub(crate) fn windows(&self) -> &[(u64, u64, u64)] {
+        &self.windows
+    }
+
+    /// Returns the address ceiling these windows prove.
+    pub(crate) fn ceiling(&self) -> DmaConstraints {
+        self.ceiling
+    }
+}
+
+/// Cells one PCI child `reg` entry uses: three address cells and two size cells,
+/// as `of_bus_pci_count_cells` reports for a PCI bus.
+const PCI_CHILD_REG_CELLS: usize = 5;
+
+/// Space class a PCI node `reg` entry carries: configuration space.
+///
+/// A node's `reg` names the function's configuration space address, whose space
+/// code is `00`; the `01`, `10` and `11` classes describe I/O and memory resource
+/// entries, which belong to `assigned-addresses` and are not a node identity.
+/// Linux reads the device and function from bits 15:8 of exactly that first cell
+/// (`of_pci_get_devfn` in `drivers/pci/of.c`) and its address translator refuses an
+/// address whose space class differs from the range (`of_bus_pci_map` in
+/// `drivers/of/address.c`).
+const PCI_CONFIG_SPACE: u32 = 0x0000_0000;
+
+/// Tag bits that carry the space class.
+const PCI_SPACE_MASK: u32 = 0x0300_0000;
+
+/// Tag bits that carry the register number inside configuration space.
+const PCI_REGISTER_MASK: u32 = 0x0000_00ff;
+
+/// Finds the enabled firmware node of one enumerated endpoint under its root.
+///
+/// The match reads the configuration space identity a child declares in `reg`;
+/// the child's name is never used, because a name describes a bus topology and not
+/// the function the enumeration found. Two nodes matching one address, a matching
+/// node the firmware disables, and an entry that claims the address in a resource
+/// space class all make the requester unprovable, so each is refused instead of
+/// being resolved by picking one.
+pub(crate) fn endpoint_node<'a>(
+    children: impl Iterator<Item = NodeType<'a>>,
+    address: PciAddress,
+) -> Result<Option<NodeType<'a>>, OnProbeError> {
+    let mut matched: Option<NodeType<'a>> = None;
+    for child in children {
+        if !declares_function(child, address)? {
+            continue;
+        }
+        if matches!(child.as_node().status(), Some(Status::Disabled)) {
+            return Err(OnProbeError::other(format!(
+                "[{}] declares PCI endpoint {address} but the firmware disables it, while the bus \
+                 enumerated that function",
+                child.path()
+            )));
+        }
+        if let Some(previous) = matched {
+            return Err(OnProbeError::other(format!(
+                "[{}] and [{}] both declare PCI endpoint {address}, so the requester is ambiguous",
+                previous.path(),
+                child.path()
+            )));
+        }
+        matched = Some(child);
+    }
+    Ok(matched)
+}
+
+/// Reports whether one node declares `address` as its configuration space identity.
+///
+/// Entries that describe another function are ignored. An entry that claims this
+/// address without being a function header is refused: a resource class entry
+/// describes a BAR, a non-zero register selects one register, and a non-zero
+/// offset leaves the function header, so none of them can identify the requester.
+fn declares_function(node: NodeType<'_>, address: PciAddress) -> Result<bool, OnProbeError> {
+    let Some(reg) = node.as_node().get_property("reg") else {
+        return Ok(false);
+    };
+    let cells: Vec<u32> = reg.get_u32_iter().collect();
+    // A PCI function's node identity is the five-cell configuration space address
+    // in the first `reg` entry. Linux reads exactly those five cells
+    // (`of_property_read_u32_array(np, "reg", reg, 5)` in `of_pci_get_devfn`), so a
+    // numeric address of another length is not an identity and any further entry is
+    // some other description of the node, not its function.
+    let Some(entry) = cells.get(..PCI_CHILD_REG_CELLS) else {
+        return Ok(false);
+    };
+    let tag = entry[0];
+    let bus = ((tag >> 16) & 0xff) as u8;
+    let device = ((tag >> 11) & 0x1f) as u8;
+    let function = ((tag >> 8) & 0x07) as u8;
+    if (bus, device, function) != (address.bus(), address.device(), address.function()) {
+        return Ok(false);
+    }
+    if tag & PCI_SPACE_MASK != PCI_CONFIG_SPACE {
+        return Err(OnProbeError::other(format!(
+            "[{}] declares endpoint {address} in PCI space class {:#04b}, which describes a \
+             resource window instead of the function's configuration address",
+            node.path(),
+            (tag & PCI_SPACE_MASK) >> 24
+        )));
+    }
+    if tag & PCI_REGISTER_MASK != 0 || entry[1] != 0 || entry[2] != 0 {
+        return Err(OnProbeError::other(format!(
+            "[{}] declares endpoint {address} at a configuration space address that is not its \
+             function header",
+            node.path()
+        )));
+    }
+    Ok(true)
+}
+
+/// Reports the coherency the firmware declares on one endpoint's DMA chain.
+///
+/// Only a declaration counts: the nearest one wins, as Linux `of_dma_is_coherent`
+/// walks up the chain, and a node that declares both properties is refused because
+/// the answer would then depend on the order of the walk. `None` reports that no
+/// node on the chain declares anything, which never means coherent.
+pub(crate) fn declared_coherency<'a>(
+    start: NodeType<'a>,
+    by_phandle: &dyn Fn(Phandle) -> Option<NodeType<'a>>,
+) -> Result<Option<DmaCoherency>, OnProbeError> {
+    let mut node = start;
+    let mut visited: Vec<NodeId> = Vec::new();
+    loop {
+        if visited.contains(&node.id()) {
+            return Err(OnProbeError::other(format!(
+                "[{}] DMA parent chain revisits a node, so its coherency cannot be ordered",
+                node.path()
+            )));
+        }
+        visited.push(node.id());
+        let coherent = node.as_node().get_property("dma-coherent").is_some();
+        let non_coherent = node.as_node().get_property("dma-noncoherent").is_some();
+        match (coherent, non_coherent) {
+            (true, true) => {
+                return Err(OnProbeError::other(format!(
+                    "[{}] declares both dma-coherent and dma-noncoherent, so its coherency is \
+                     contradicted by the firmware itself",
+                    node.path()
+                )));
+            }
+            (true, false) => return Ok(Some(DmaCoherency::Coherent)),
+            (false, true) => return Ok(Some(DmaCoherency::NonCoherent)),
+            (false, false) => {}
+        }
+        let Some(parent) = chain_parent(node, by_phandle)? else {
+            return Ok(None);
+        };
+        node = parent;
+    }
+}
+
+/// Walks one endpoint's whole DMA chain, refusing a path this reader cannot follow.
+///
+/// A chain is usable only when it is direct. A node that declares an IOMMU
+/// property translates its addresses somewhere this reader has no windows for, and
+/// a `dma-mem` interconnect whose provider is missing leaves the next hop unknown.
+/// Both are refusals rather than fallbacks, because the structural parent would
+/// then stand in for a link the firmware described differently.
+pub(crate) fn require_direct_chain<'a>(
+    start: NodeType<'a>,
+    by_phandle: &dyn Fn(Phandle) -> Option<NodeType<'a>>,
+) -> Result<(), OnProbeError> {
+    let mut node = start;
+    let mut visited: Vec<NodeId> = Vec::new();
+    loop {
+        if visited.contains(&node.id()) {
+            return Err(OnProbeError::other(format!(
+                "[{}] DMA parent chain revisits a node, so it cannot be ordered",
+                node.path()
+            )));
+        }
+        visited.push(node.id());
+        let Some(parent) = chain_parent(node, by_phandle)? else {
+            return Ok(());
+        };
+        node = parent;
+    }
+}
+
+/// Returns the next hop of one DMA chain, refusing the links this reader cannot read.
+///
+/// Only a `dma-mem` interconnect changes the next hop: other interconnect classes
+/// do not carry DMA translation, so the structural parent stays the next hop for
+/// them, exactly as Linux walks it.
+fn chain_parent<'a>(
+    node: NodeType<'a>,
+    by_phandle: &dyn Fn(Phandle) -> Option<NodeType<'a>>,
+) -> Result<Option<NodeType<'a>>, OnProbeError> {
+    for property in ["iommus", "iommu-map", "iommu-map-mask"] {
+        if node.as_node().get_property(property).is_some() {
+            return Err(OnProbeError::other(format!(
+                "[{}] declares {property}, so its DMA addresses are translated by an IOMMU \
+                 instead of the windows this reader proves",
+                node.path()
+            )));
+        }
+    }
+    let names = node.as_node().get_property("interconnect-names");
+    let cells = node.as_node().get_property("interconnects");
+    let (Some(names), Some(cells)) = (names, cells) else {
+        if names.is_none() && cells.is_none() {
+            return Ok(node.parent());
+        }
+        return Err(OnProbeError::other(format!(
+            "[{}] declares an incomplete interconnect path, so its DMA parent is unknown",
+            node.path()
+        )));
+    };
+    if !names.as_str_iter().any(|name| name == "dma-mem") {
+        return Ok(node.parent());
+    }
+    let Some(phandle) =
+        dma_mem_interconnect_phandle(names.as_str_iter(), cells.get_u32_iter(), |phandle| {
+            by_phandle(Phandle::from(phandle))?
+                .as_node()
+                .get_property("#interconnect-cells")?
+                .get_u32()
+        })
+    else {
+        return Err(OnProbeError::other(format!(
+            "[{}] declares a dma-mem interconnect entry that cannot be resolved, so its DMA path \
+             is unknown",
+            node.path()
+        )));
+    };
+    match by_phandle(Phandle::from(phandle)) {
+        Some(parent) => Ok(Some(parent)),
+        None => Err(OnProbeError::other(format!(
+            "[{}] declares a dma-mem interconnect provider {phandle:#x} that is not in the loaded \
+             firmware tree",
+            node.path()
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{format, vec, vec::Vec};
+    use core::num::NonZeroU64;
+
+    use dma_api::{DirectWindow, DirectWindows, DmaAddr, DmaConstraints, DmaPhysAddr};
+    use fdt_edit::{Fdt, Node, NodeId, NodeType, Property};
+    use rdrive::probe::pci::PciAddress;
+
+    use super::{ProvenBinding, declared_coherency, endpoint_node};
+
+    /// One window set built from `(device start, host start, length)` facts.
+    fn window_set(facts: &[(u64, u64, u64)]) -> DirectWindows {
+        let windows = facts
+            .iter()
+            .map(|(device, host, len)| {
+                DirectWindow::new(
+                    DmaPhysAddr::new(*host),
+                    DmaAddr::from(*device),
+                    NonZeroU64::new(*len).expect("a window is non-empty"),
+                )
+                .expect("a window fits in the address type")
+            })
+            .collect();
+        DirectWindows::new(windows).expect("the windows are disjoint")
+    }
+
+    #[test]
+    fn proven_binding_distinguishes_a_new_host_mapping() {
+        let ceiling = DmaConstraints::new(0x7fff_ffff);
+        let published = ProvenBinding::new(
+            &window_set(&[(0x4000_0000, 0x4000_0000, 0x2000_0000)]),
+            ceiling,
+        );
+
+        // The same device interval with the same length, translated onto a different
+        // host address, is another contract: a published binding must not serve it.
+        let reproven = ProvenBinding::new(
+            &window_set(&[(0x4000_0000, 0x8000_0000, 0x2000_0000)]),
+            ceiling,
+        );
+        assert_ne!(published, reproven);
+
+        // A wider ceiling is another contract as well.
+        let relaxed = ProvenBinding::new(
+            &window_set(&[(0x4000_0000, 0x4000_0000, 0x2000_0000)]),
+            DmaConstraints::new(u64::MAX),
+        );
+        assert_ne!(published, relaxed);
+
+        // The same facts stay the same binding.
+        assert_eq!(
+            published,
+            ProvenBinding::new(
+                &window_set(&[(0x4000_0000, 0x4000_0000, 0x2000_0000)]),
+                ceiling
+            )
+        );
+    }
+
+    fn u32_cells(name: &str, values: &[u32]) -> Property {
+        let mut data = Vec::new();
+        for value in values {
+            data.extend_from_slice(&value.to_be_bytes());
+        }
+        Property::new(name, data)
+    }
+
+    /// One configuration space `reg` entry for `bus`/`device`/`function`.
+    fn config_reg(bus: u32, device: u32, function: u32) -> Property {
+        u32_cells(
+            "reg",
+            &[(bus << 16) | (device << 11) | (function << 8), 0, 0, 0, 0],
+        )
+    }
+
+    /// One resource class `reg` entry, which describes a BAR of that function.
+    fn resource_reg(bus: u32, device: u32, function: u32) -> Property {
+        u32_cells(
+            "reg",
+            &[
+                0x0200_0000 | (bus << 16) | (device << 11) | (function << 8),
+                0,
+                0x8000_0000,
+                0,
+                0x1000,
+            ],
+        )
+    }
+
+    fn children(fdt: &Fdt, parent: NodeId) -> Vec<NodeType<'_>> {
+        fdt.all_nodes()
+            .filter(|node| node.parent().map(|node| node.id()) == Some(parent))
+            .collect()
+    }
+
+    fn add(fdt: &mut Fdt, parent: NodeId, name: &str, properties: Vec<Property>) -> NodeId {
+        let id = fdt.add_node(parent, Node::new(name));
+        for property in properties {
+            fdt.node_mut(id).unwrap().set_property(property);
+        }
+        id
+    }
+
+    #[test]
+    fn endpoint_node_reads_the_configuration_identity() {
+        let mut fdt = Fdt::new();
+        let root = fdt.root_id();
+        add(&mut fdt, root, "ethernet@1,0", vec![config_reg(0, 1, 0)]);
+        // A legal node may describe more than its function identity: the first five
+        // cells are the identity, and further entries of that same property must not
+        // make the node unusable.
+        let wanted = add(
+            &mut fdt,
+            root,
+            "storage",
+            vec![u32_cells(
+                "reg",
+                &[
+                    (0 << 16) | (2 << 11) | (0 << 8),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0x8200_0000,
+                    0,
+                    0x8000_0000,
+                    0,
+                    0x1000,
+                ],
+            )],
+        );
+        // Another function's BAR is a resource entry, not this requester.
+        add(&mut fdt, root, "usb", vec![resource_reg(0, 3, 0)]);
+        // A numeric `reg` from a non-PCI child is never read as an identity.
+        add(
+            &mut fdt,
+            root,
+            "serial",
+            vec![u32_cells("reg", &[0x1000, 0x10])],
+        );
+
+        let matched = endpoint_node(
+            children(&fdt, root).into_iter(),
+            PciAddress::new(0, 0, 2, 0),
+        )
+        .expect("one configuration identity is unambiguous")
+        .expect("the fixture declares that function");
+        assert_eq!(matched.id(), wanted);
+    }
+
+    #[test]
+    fn endpoint_node_refuses_a_resource_shaped_identity() {
+        let mut fdt = Fdt::new();
+        let root = fdt.root_id();
+        add(&mut fdt, root, "storage", vec![resource_reg(0, 2, 0)]);
+
+        let matched = endpoint_node(
+            children(&fdt, root).into_iter(),
+            PciAddress::new(0, 0, 2, 0),
+        );
+        let Err(error) = matched else {
+            panic!("a BAR entry does not name the requester");
+        };
+        assert!(
+            format!("{error}").contains("resource window"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn endpoint_node_refuses_an_ambiguous_or_disabled_declaration() {
+        let mut fdt = Fdt::new();
+        let root = fdt.root_id();
+        add(&mut fdt, root, "first", vec![config_reg(0, 2, 0)]);
+        add(&mut fdt, root, "second", vec![config_reg(0, 2, 0)]);
+        let matched = endpoint_node(
+            children(&fdt, root).into_iter(),
+            PciAddress::new(0, 0, 2, 0),
+        );
+        let Err(error) = matched else {
+            panic!("two declarations of one function are ambiguous");
+        };
+        assert!(
+            format!("{error}").contains("ambiguous"),
+            "unexpected error: {error}"
+        );
+
+        let mut fdt = Fdt::new();
+        let root = fdt.root_id();
+        add(
+            &mut fdt,
+            root,
+            "storage",
+            vec![
+                config_reg(0, 2, 0),
+                Property::new("status", b"disabled\0".to_vec()),
+            ],
+        );
+        let matched = endpoint_node(
+            children(&fdt, root).into_iter(),
+            PciAddress::new(0, 0, 2, 0),
+        );
+        let Err(error) = matched else {
+            panic!("an enumerated function cannot be disabled in firmware");
+        };
+        assert!(
+            format!("{error}").contains("disables"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn declared_coherency_reports_the_nearest_declaration() {
+        let mut fdt = Fdt::new();
+        let root = fdt.root_id();
+        let bus = add(
+            &mut fdt,
+            root,
+            "pci@0",
+            vec![u32_cells("dma-coherent", &[])],
+        );
+        add(&mut fdt, bus, "storage", Vec::new());
+
+        let endpoint = children(&fdt, bus)
+            .into_iter()
+            .next()
+            .expect("the fixture declares one function");
+        assert_eq!(
+            declared_coherency(endpoint, &|_| None).unwrap(),
+            Some(dma_api::DmaCoherency::Coherent)
+        );
+    }
+
+    #[test]
+    fn declared_coherency_refuses_a_contradicted_node() {
+        let mut fdt = Fdt::new();
+        let root = fdt.root_id();
+        let bus = add(
+            &mut fdt,
+            root,
+            "pci@0",
+            vec![
+                u32_cells("dma-coherent", &[]),
+                u32_cells("dma-noncoherent", &[]),
+            ],
+        );
+        add(&mut fdt, bus, "storage", Vec::new());
+
+        let endpoint = children(&fdt, bus)
+            .into_iter()
+            .next()
+            .expect("the fixture declares one function");
+        let declared = declared_coherency(endpoint, &|_| None);
+        let Err(error) = declared else {
+            panic!("a node cannot declare both coherency properties");
+        };
+        assert!(
+            format!("{error}").contains("contradicted"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn require_direct_chain_refuses_a_translated_or_unknown_path() {
+        use super::require_direct_chain;
+
+        // A declared IOMMU property means the addresses are not the windows of this
+        // reader, so the chain is refused instead of being read as direct.
+        let mut fdt = Fdt::new();
+        let root = fdt.root_id();
+        let bus = add(&mut fdt, root, "pci@0", vec![u32_cells("iommus", &[1, 0])]);
+        let endpoint = fdt.add_node(bus, Node::new("storage"));
+        let node = fdt
+            .all_nodes()
+            .find(|node| node.id() == endpoint)
+            .expect("the fixture declares one function");
+        let chain = require_direct_chain(node, &|_| None);
+        let Err(error) = chain else {
+            panic!("an IOMMU property is not a direct chain");
+        };
+        assert!(
+            format!("{error}").contains("translated by an IOMMU"),
+            "unexpected error: {error}"
+        );
+
+        // A `dma-mem` hop whose provider is missing leaves the next hop unknown.
+        let mut fdt = Fdt::new();
+        let root = fdt.root_id();
+        let bus = add(
+            &mut fdt,
+            root,
+            "pci@0",
+            vec![
+                string_list("interconnect-names", &["dma-mem"]),
+                u32_cells("interconnects", &[7, 0]),
+            ],
+        );
+        let endpoint = fdt.add_node(bus, Node::new("storage"));
+        let node = fdt
+            .all_nodes()
+            .find(|node| node.id() == endpoint)
+            .expect("the fixture declares one function");
+        let chain = require_direct_chain(node, &|_| None);
+        let Err(error) = chain else {
+            panic!("an unresolvable dma-mem hop is not a direct chain");
+        };
+        assert!(
+            format!("{error}").contains("cannot be resolved"),
+            "unexpected error: {error}"
+        );
+    }
+
+    /// One NUL-terminated string list property.
+    fn string_list(name: &str, values: &[&str]) -> Property {
+        let mut data = Vec::new();
+        for value in values {
+            data.extend_from_slice(value.as_bytes());
+            data.push(0);
+        }
+        Property::new(name, data)
+    }
+}

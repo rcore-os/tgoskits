@@ -196,18 +196,6 @@ impl MemIf for MemIfImpl {
     fn dcache_range(op: DCacheOp, addr: VirtAddr, size: usize) {
         somehal::cache::dcache_range(to_somehal_dcache_op(op), addr.as_usize() as *const u8, size);
     }
-
-    fn dma_coherent_before_map_uncached(addr: VirtAddr, size: usize) {
-        somehal::cache::dma_coherent_before_map_uncached(addr.as_usize() as *const u8, size);
-    }
-
-    fn dma_coherent_before_unmap_uncached(addr: VirtAddr, size: usize) {
-        somehal::cache::dma_coherent_before_unmap_uncached(addr.as_usize() as *const u8, size);
-    }
-
-    fn dma_coherent_after_mapping_update() {
-        somehal::cache::dma_coherent_after_mapping_update();
-    }
 }
 
 fn to_somehal_dcache_op(op: DCacheOp) -> somehal::cache::DCacheOp {

@@ -1,0 +1,126 @@
+# Owned-RAM aperture probe against a real running pool guest.
+#
+# This case reuses the pool fixture delivered as a case asset
+# (`/usr/bin/vm-pool-entry.toml`) and the same boot inputs as the pool case. It
+# adds only the `vm test-ram-aperture` entry, so the original pool checks keep
+# their own steps and stay unmodified.
+args = [
+    "-nographic",
+    "-snapshot",
+    "-cpu",
+    "cortex-a72",
+    "-machine",
+    "virt,virtualization=on,gic-version=3",
+    "-smp",
+    "4",
+    "-device",
+    "nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",
+    "-drive",
+    "id=disk0,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-aarch64-alpine.img",
+    "-append",
+    "root=/dev/nvme0n1 rw init=/bin/sh",
+    "-m",
+    "8g",
+]
+fail_regex = [
+    "(?m)^VIRTIO_BLK_MOUNT_FAIL:",
+    "(?i)I/O error",
+    "(?i)filesystem resource is busy",
+    "(?i)\\bpanic(?:ked)?\\b",
+    "(?i)login incorrect",
+    "(?i)permission denied",
+    "(?m)^(?:echo|cat|rm): (?:can't (?:open|remove) |cannot remove |/tmp/axvisor-nvme-rw:)",
+    "(?i)unhandled page fault",
+    "VM\\[\\d+\\] boot failed",
+    "(?i)kernel panic",
+]
+timeout = 420
+to_bin = true
+uefi = false
+
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "mkdir -p /pool"
+
+[[shell_check_steps]]
+shell_cmd = "cp /usr/bin/vm-pool-entry.toml /pool/pool-guest.toml"
+
+[[shell_check_steps]]
+shell_cmd = "vm start 5"
+success_regex = ["(?m)^✓ VM\\[5\\] started successfully\\s*$"]
+timeout = 120
+
+[[shell_check_steps]]
+shell_cmd = "vm pool"
+success_regex = ["(?m)^5\\s+pool-guest\\s+running\\s+/pool/pool-guest\\.toml\\s*$"]
+
+[[shell_check_steps]]
+shell_cmd = "vm test-ram-aperture 5"
+success_regex = [
+    "(?m)^RAM_APERTURE_START vm=5 gpa=0x100000000 .+\\s*$",
+    "(?m)^RAM_APERTURE_INSERT seq=[0-9]+\\s*$",
+    "(?m)^RAM_APERTURE_READBACK ok\\s*$",
+    "(?m)^RAM_APERTURE_CONFLICT rejected\\s*$",
+    "(?m)^RAM_APERTURE_STALE_REVOKE rejected expected=[0-9]+ current=[0-9]+\\s*$",
+    "(?m)^RAM_APERTURE_REVOKE seq=[0-9]+\\s*$",
+    "(?m)^RAM_APERTURE_UNMAPPED ok\\s*$",
+    "(?m)^RAM_APERTURE_GUEST_RAM ok gpa=0x80000000 .+\\s*$",
+    "(?m)^RAM_APERTURE_PASSED vm=5\\s*$",
+]
+timeout = 120
+
+[[shell_check_steps]]
+shell_cmd = "vm test-ram-aperture 5"
+success_regex = ["(?m)^RAM_APERTURE_PASSED vm=5\\s*$"]
+timeout = 120
+
+[[shell_check_steps]]
+shell_cmd = "vm pool"
+success_regex = ["(?m)^5\\s+pool-guest\\s+running\\s+/pool/pool-guest\\.toml\\s*$"]
+
+[[shell_check_steps]]
+shell_cmd = "vm delete --force 5"
+success_regex = ["(?m)^✓ VM\\[5\\] deleted completely\\s*$"]
+timeout = 120
+
+[[shell_check_steps]]
+shell_cmd = "cp /usr/bin/vm-exclusive-entry.toml /pool/exclusive-guest.toml"
+
+[[shell_check_steps]]
+shell_cmd = "vm start 7"
+success_regex = ['(?m)^✓ VM\[7\] started successfully\s*$']
+timeout = 120
+
+[[shell_check_steps]]
+shell_cmd = "vm test-ram-aperture 7"
+fail_regex = ["RAM_APERTURE_FAILED", "RAM_APERTURE_GUEST_RAM"]
+success_regex = ['(?m)^RAM_APERTURE_EXCLUSIVE denied gpa=0x80000000\s*$']
+timeout = 120
+
+[[shell_check_steps]]
+shell_cmd = "vm stop 7"
+success_regex = ['(?m)^✓ VM\[7\] stopped successfully\s*$']
+timeout = 120
+
+[[shell_check_steps]]
+shell_cmd = "vm start 7"
+success_regex = ['(?m)^✓ VM\[7\] started successfully\s*$']
+timeout = 120
+
+[[shell_check_steps]]
+shell_cmd = "vm delete --force 7"
+success_regex = ['(?m)^✓ VM\[7\] deleted completely\s*$']
+timeout = 120
+
+[[shell_check_steps]]
+# Deleting a VM does not remove its pool entry. Leave the shared boot
+# without either of this case's fixtures before the HTTP pool check.
+shell_cmd = "rm -f /pool/exclusive-guest.toml /pool/pool-guest.toml"
+
+[[shell_check_steps]]
+shell_cmd = "echo AXVISOR_RAM_APERTURE_PASSED"
+success_regex = ["(?m)^AXVISOR_RAM_APERTURE_PASSED\\s*$"]
+
+[axbuild]
+id = "qemu/aarch64/general/ram-aperture"

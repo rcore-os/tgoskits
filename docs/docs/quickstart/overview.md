@@ -7,6 +7,14 @@ sidebar_label: "环境准备"
 
 ArceOS、StarryOS 和 Axvisor 共用同一套宿主工具链、QEMU 环境和 `cargo xtask` 命令入口。
 
+:::tip 快速开始
+
+在支持项目技能的智能体中打开 TGOSKits 仓库，发送 `$studio 运行 StarryOS`。在浏览器所在电脑的终端执行返回的一行命令，从总览打开运行中的实验。看到 Shell 提示符后点击「接管输入」即可操作。[复制提示词或终端命令](/agent)
+
+:::
+
+使用 Studio 时，Linux 开发机除了下表中的工具，还需要 Python 3、Node.js（推荐 24）和 npm。智能体需要支持仓库中的项目技能。远程访问时，浏览器所在电脑只需能通过 SSH 登录开发机。直接在终端运行 QEMU 可跳过 Studio 安装。
+
 ```mermaid
 flowchart LR
   A[环境准备] --> B[QEMU 验证]

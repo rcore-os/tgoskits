@@ -18,7 +18,7 @@ cmdline = "root=/dev/vda rw console=ttyS0,1500000 earlycon=uart8250,mmio32,0xfeb
 # MapIdentical allocates RAM owned by this VM and preserves physical DMA
 # addresses. Do not reuse old fixed MapReserved ranges from another host.
 memory_regions = [
-    [0x2_4000_0000, 0x8000_0000, 0x7, 1],
+    { size = 0x8000_0000, placement = "identity" },
 ]
 
 [devices]

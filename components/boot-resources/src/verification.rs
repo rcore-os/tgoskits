@@ -213,6 +213,83 @@ pub open spec fn allocation_pair_disjoint(
     !physical_range_overlaps(a.range, b.range)
 }
 
+pub proof fn lemma_empty_resource_allows_allocation(
+    resource: ResourceSnapshot,
+    allocation: AllocationSnapshot,
+)
+    requires
+        resource_snapshot_empty(resource),
+    ensures
+        resource_allows_allocation(resource, allocation),
+{
+    assert(!physical_range_valid(resource.range));
+    assert(!physical_range_overlaps(resource.range, allocation.range));
+}
+
+pub open spec fn resource_allows_allocation(
+    resource: ResourceSnapshot,
+    allocation: AllocationSnapshot,
+) -> bool {
+    !physical_range_overlaps(resource.range, allocation.range)
+        || (
+            resource.id == allocation.resource_id
+            && resource.range.start as int + resource.initialized as int
+                <= u64::MAX as int
+            && allocation.range.start as int
+                >= resource.range.start as int + resource.initialized as int
+        )
+}
+
+pub open spec fn allocation_valid_for_slice(
+    resources: Seq<ResourceSnapshot>,
+    allocation: AllocationSnapshot,
+) -> bool {
+    &&& allocation_layout_valid(allocation)
+    &&& forall|r: int| #![auto]
+        0 <= r < resources.len()
+            ==> resource_allows_allocation(resources[r], allocation)
+}
+
+pub open spec fn allocation_valid_for_contract(
+    allocation: AllocationSnapshot,
+    resources: Seq<ResourceSnapshot>,
+    result: bool,
+) -> bool {
+    result == allocation_valid_for_slice(resources, allocation)
+}
+
+pub open spec fn transferable_tail_from_resource(
+    resource: ResourceSnapshot,
+    range: PhysicalRange,
+) -> Option<PhysicalRange> {
+    let resource_end = (resource.range.start as int) + (resource.range.len as int);
+    let range_end = (range.start as int) + (range.len as int);
+    if resource_end < range_end {
+        Some(PhysicalRange {
+            start: resource_end as u64,
+            len: (range_end - resource_end) as u64,
+        })
+    } else {
+        None
+    }
+}
+
+pub open spec fn transferable_tail_matches_resource(
+    resource: ResourceSnapshot,
+    range: PhysicalRange,
+    tail: Option<PhysicalRange>,
+) -> bool {
+    match transferable_tail_from_resource(resource, range) {
+        Some(expected) => match tail {
+            Some(actual) => {
+                actual.start == expected.start && actual.len == expected.len
+            }
+            None => false,
+        },
+        None => tail is None,
+    }
+}
+
 pub open spec fn live_prefix_compatible(
     resource: ResourceSnapshot,
     allocation: AllocationSnapshot,
@@ -263,14 +340,9 @@ pub open spec fn live_prefix_checked(
     n: int,
 ) -> bool {
     &&& 0 <= n <= live.len()
-    &&& forall|i: int| #![auto]
-        0 <= i < n ==> allocation_layout_valid(live[i])
-    &&& forall|i: int, r: int| #![auto]
-        0 <= i < n
-            && 0 <= r < resources.len()
-            && resources[r].id == live[i].resource_id
-            ==> live_prefix_compatible(resources[r], live[i])
-    &&& forall|i: int, j: int| #![auto]
+    &&& forall|i: int| #![trigger allocation_valid_for_slice(resources, live[i])]
+        0 <= i < n ==> allocation_valid_for_slice(resources, live[i])
+    &&& forall|i: int, j: int| #![trigger allocation_pair_disjoint(live[i], live[j])]
         0 <= i < j < n ==> allocation_pair_disjoint(live[i], live[j])
 }
 
@@ -301,25 +373,16 @@ pub open spec fn restore_invalid_snapshot_error(
         0 <= i < resources.len()
             && resources_prefix_checked(resources, i)
             && !resource_snapshot_valid(resources[i]))
-        || (resources_prefix_checked(resources, resources.len() as int)
-            && ((exists|k: int| #![trigger live_prefix_checked(resources, live, k)]
-                0 <= k < live.len()
-                    && old_generation as int + k as int <= u64::MAX as int
-                    && live_prefix_checked(resources, live, k)
-                    && !allocation_layout_valid(live[k]))
-                || (exists|k: int| #![trigger live_prefix_checked(resources, live, k)]
-                    0 <= k < live.len()
-                        && old_generation as int + k as int
-                            <= u64::MAX as int
-                        && live_prefix_checked(resources, live, k)
-                        && allocation_layout_valid(live[k])
-                        && exists|r: int| #![trigger live_prefix_compatible(resources[r], live[k])]
-                            0 <= r < resources.len()
-                                && resources[r].id == live[k].resource_id
-                                && !live_prefix_compatible(
-                                    resources[r],
-                                    live[k],
-                                )))))
+                || (resources_prefix_checked(resources, resources.len() as int)
+                    && exists|k: int| #![trigger live_prefix_checked(resources, live, k)]
+                        0 <= k < live.len()
+                            && old_generation as int + k as int
+                                <= u64::MAX as int
+                            && live_prefix_checked(resources, live, k)
+                            && !allocation_valid_for_slice(
+                                resources,
+                                live[k],
+                            )))
 }
 
 pub open spec fn restore_overlap_error(
@@ -345,14 +408,7 @@ pub open spec fn restore_overlap_error(
                     && old_generation as int + k as int
                         <= u64::MAX as int
                     && live_prefix_checked(resources, live, k)
-                    && allocation_layout_valid(live[k])
-                    && (forall|r: int| #![auto]
-                        0 <= r < resources.len()
-                            && resources[r].id == live[k].resource_id
-                            ==> live_prefix_compatible(
-                                resources[r],
-                                live[k],
-                            ))
+                    && allocation_valid_for_slice(resources, live[k])
                     && exists|j: int| #![trigger physical_range_overlaps(live[j].range, live[k].range)]
                         0 <= j < k
                             && physical_range_overlaps(

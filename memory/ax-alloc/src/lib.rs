@@ -13,18 +13,14 @@ extern crate log;
 extern crate alloc;
 
 use core::{
-    alloc::Layout,
     fmt,
-    ptr::NonNull,
     sync::atomic::{AtomicBool, Ordering},
 };
 
 use strum::{IntoStaticStr, VariantArray};
 
 const PAGE_SIZE: usize = 0x1000;
-#[cfg(any(tlsf, buddy_slab, test))]
 const MIN_RECLAIM_PAGES: usize = 16;
-#[cfg(any(tlsf, buddy_slab, test))]
 const MAX_RECLAIM_ATTEMPTS: usize = 4;
 
 /// A function that tries to reclaim physical pages (e.g. by evicting
@@ -76,7 +72,6 @@ pub fn try_page_reclaim(num_pages: usize) -> usize {
     reclaim_fn.map_or(0, |f| f(num_pages))
 }
 
-#[cfg(any(tlsf, buddy_slab, test))]
 pub(crate) fn retry_after_page_reclaim<T>(
     target_pages: usize,
     mut attempt: impl FnMut() -> AllocResult<T>,
@@ -103,21 +98,80 @@ pub(crate) fn retry_after_page_reclaim<T>(
     Err(AllocError::NoMemory)
 }
 
-#[cfg(any(tlsf, buddy_slab))]
-pub(crate) fn retry_after_registered_reclaim<T>(
-    target_pages: usize,
-    attempt: impl FnMut() -> AllocResult<T>,
-) -> AllocResult<T> {
-    retry_after_page_reclaim(target_pages, attempt, try_page_reclaim)
+impl ReclaimPolicy {
+    fn run<T>(
+        self,
+        pages: usize,
+        mut attempt: impl FnMut() -> AllocResult<T>,
+        reclaim: impl FnMut(usize) -> usize,
+    ) -> AllocResult<T> {
+        match self {
+            Self::OnFailure => retry_after_page_reclaim(pages, attempt, reclaim),
+            Self::Never => attempt(),
+        }
+    }
 }
 
-#[cfg(any(tlsf, buddy_slab))]
-pub(crate) const fn layout_reclaim_pages(layout: Layout) -> usize {
+#[cfg(buddy_slab)]
+pub(crate) const fn layout_reclaim_pages(layout: core::alloc::Layout) -> usize {
     layout.size().div_ceil(PAGE_SIZE)
 }
 
 mod page;
-pub use page::GlobalPage;
+/// Periodic start window of a page block.
+///
+/// Re-exported so a caller can name the type of
+/// [`PageRequest::physical_boundary`] without depending on `ax-memory-addr`
+/// itself. The type is independent of the page backend, so the request field
+/// exists in every build.
+pub use ax_memory_addr::PhysicalBoundary;
+pub use page::{OwnedPages, PageLayout, PageRequest, PageSegment, Placement, ReclaimPolicy};
+
+/// Search alternative placements for a single allocation before reclaiming.
+///
+/// `candidates` must reproduce the placements in the same order, each for
+/// the same transfer. Return `None` from `attempt` only for a placement miss.
+/// A terminal error can be returned as `Some(Err(error))`. The first request
+/// supplies the reclaim policy and target. An empty search never runs reclaim.
+pub fn allocate_from_candidates<I, T>(
+    candidates: impl Fn() -> I,
+    attempt: impl FnMut(PageRequest) -> Option<T>,
+) -> Option<T>
+where
+    I: IntoIterator<Item = PageRequest>,
+{
+    search_candidates(candidates, attempt, try_page_reclaim)
+}
+
+fn search_candidates<I, T>(
+    candidates: impl Fn() -> I,
+    mut attempt: impl FnMut(PageRequest) -> Option<T>,
+    reclaim: impl FnMut(usize) -> usize,
+) -> Option<T>
+where
+    I: IntoIterator<Item = PageRequest>,
+{
+    let mut initial = candidates().into_iter().peekable();
+    let request = *initial.peek()?;
+    let mut first = Some(initial);
+    request
+        .reclaim
+        .run(
+            request.count.get(),
+            || {
+                first
+                    .take()
+                    .unwrap_or_else(|| candidates().into_iter().peekable())
+                    .find_map(|mut candidate| {
+                        candidate.reclaim = ReclaimPolicy::Never;
+                        attempt(candidate)
+                    })
+                    .ok_or(AllocError::NoMemory)
+            },
+            reclaim,
+        )
+        .ok()
+}
 
 /// Test-only counting wrapper around the selected backend allocator.
 ///
@@ -157,7 +211,9 @@ pub enum UsageKind {
     TaskStack,
     /// DMA memory.
     Dma,
-    /// Memory used by [`GlobalPage`].
+    /// Physical pages reserved by the non-cacheable conversion pool.
+    NonCacheable,
+    /// Pages without a more specific usage.
     Global,
 }
 
@@ -225,78 +281,11 @@ pub enum AllocError {
 /// A [`Result`] alias with [`AllocError`] as the error type.
 pub type AllocResult<T = ()> = Result<T, AllocError>;
 
-/// Unified allocator operations provided by all `ax-alloc` backends.
-pub trait AllocatorOps {
-    /// Returns the allocator name.
-    fn name(&self) -> &'static str;
-
-    /// Initializes the allocator with the given region.
-    fn init(&self, start_vaddr: usize, size: usize) -> AllocResult;
-
-    /// Adds an extra memory region to the allocator.
-    fn add_memory(&self, start_vaddr: usize, size: usize) -> AllocResult;
-
-    /// Allocates arbitrary bytes.
-    fn alloc(&self, layout: Layout) -> AllocResult<NonNull<u8>>;
-
-    /// Deallocates a prior byte allocation.
-    fn dealloc(&self, pos: NonNull<u8>, layout: Layout);
-
-    /// Allocates contiguous pages.
-    ///
-    /// `align` is the requested byte alignment, not a log2/exponent.
-    /// It must be a power-of-two byte alignment accepted by the backend page allocator.
-    fn alloc_pages(&self, num_pages: usize, align: usize, kind: UsageKind) -> AllocResult<usize>;
-
-    /// Allocates contiguous DMA32 pages.
-    ///
-    /// `align` is the requested byte alignment, not a log2/exponent.
-    /// It must be a power-of-two byte alignment accepted by the backend page allocator.
-    fn alloc_dma32_pages(
-        &self,
-        num_pages: usize,
-        align: usize,
-        kind: UsageKind,
-    ) -> AllocResult<usize>;
-
-    /// Allocates contiguous pages starting from the given address.
-    ///
-    /// `align` is the requested byte alignment, not a log2/exponent.
-    /// It must be a power-of-two byte alignment accepted by the backend page allocator.
-    fn alloc_pages_at(
-        &self,
-        start: usize,
-        num_pages: usize,
-        align: usize,
-        kind: UsageKind,
-    ) -> AllocResult<usize>;
-
-    /// Deallocates a prior page allocation.
-    fn dealloc_pages(&self, pos: usize, num_pages: usize, kind: UsageKind);
-
-    /// Returns used byte count.
-    fn used_bytes(&self) -> usize;
-
-    /// Returns available byte count.
-    fn available_bytes(&self) -> usize;
-
-    /// Returns used page count.
-    fn used_pages(&self) -> usize;
-
-    /// Returns available page count.
-    fn available_pages(&self) -> usize;
-
-    /// Returns usage statistics.
-    fn usages(&self) -> Usages;
-}
-
 // Select implementation based on build.rs-generated cfg flags.
 #[cfg(buddy_slab)]
 mod buddy_slab;
-#[cfg(not(any(tlsf, buddy_slab)))]
+#[cfg(not(buddy_slab))]
 mod stub_impl;
-#[cfg(tlsf)]
-mod tlsf_impl;
 
 #[cfg(buddy_slab)]
 use buddy_slab as imp;
@@ -305,25 +294,12 @@ pub use imp::global_add_memory_compact;
 pub use imp::{
     DefaultByteAllocator, GlobalAllocator, global_add_memory, global_init, init_percpu_slab,
 };
-#[cfg(not(any(tlsf, buddy_slab)))]
+#[cfg(not(buddy_slab))]
 use stub_impl as imp;
-#[cfg(tlsf)]
-use tlsf_impl as imp;
 
 /// Returns the reference to the global allocator.
 pub fn global_allocator() -> &'static GlobalAllocator {
     imp::global_allocator()
-}
-
-/// Adds reclaimed memory and reports allocator-visible bytes in TLSF mode.
-///
-/// # Safety
-/// The address range must be writable, uniquely owned, and remain mapped for
-/// the allocator lifetime. It must not overlap managed memory.
-#[cfg(tlsf)]
-pub unsafe fn global_add_memory_compact(start_vaddr: usize, size: usize) -> AllocResult<usize> {
-    global_add_memory(start_vaddr, size)?;
-    Ok(size)
 }
 
 /// Stub for builds without an allocator backend.
@@ -331,7 +307,7 @@ pub unsafe fn global_add_memory_compact(start_vaddr: usize, size: usize) -> Allo
 /// # Safety
 /// The address range must be writable, uniquely owned, and remain mapped for
 /// the allocator lifetime. It must not overlap managed memory.
-#[cfg(not(any(tlsf, buddy_slab)))]
+#[cfg(not(buddy_slab))]
 pub unsafe fn global_add_memory_compact(_start_vaddr: usize, _size: usize) -> AllocResult<usize> {
     unimplemented!("no allocator backend enabled")
 }
@@ -339,6 +315,41 @@ pub unsafe fn global_add_memory_compact(_start_vaddr: usize, _size: usize) -> Al
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reclaim_follows_a_complete_placement_search() {
+        use core::{cell::Cell, num::NonZeroUsize};
+
+        use ax_memory_addr::{PhysAddr, PhysAddrRange};
+
+        let windows = [1, 2].map(|page| {
+            PageRequest::contiguous(NonZeroUsize::MIN, UsageKind::Dma).within(PhysAddrRange::new(
+                PhysAddr::from_usize(page * PAGE_SIZE),
+                PhysAddr::from_usize((page + 1) * PAGE_SIZE),
+            ))
+        });
+        for required_reclaims in [0, 1] {
+            let reclaims = Cell::new(0);
+            let attempts = Cell::new(0);
+            let choice = search_candidates(
+                || windows,
+                |request| {
+                    assert_eq!(request.reclaim, ReclaimPolicy::Never);
+                    let index = attempts.get() % windows.len();
+                    assert_eq!(request.placement, windows[index].placement);
+                    attempts.set(attempts.get() + 1);
+                    (index == 1 && reclaims.get() == required_reclaims).then_some(index)
+                },
+                |_| {
+                    assert_eq!(attempts.get(), windows.len());
+                    reclaims.set(reclaims.get() + 1);
+                    1
+                },
+            );
+            assert_eq!(choice, Some(1));
+            assert_eq!(reclaims.get(), required_reclaims);
+        }
+    }
 
     #[test]
     fn no_memory_retries_after_reclaim_progress() {
