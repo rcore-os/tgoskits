@@ -1,0 +1,25 @@
+[package]
+authors = ["周睿 <zrufo747@outlook.com>"]
+categories = ["embedded", "no-std"]
+description = "Pure integer metadata and bounded ownership for boot-time resources"
+edition.workspace = true
+keywords = ["os", "boot"]
+license = "MPL-2.0"
+name = "boot-resources"
+repository.workspace = true
+version = "0.1.0"
+
+[dependencies]
+vstd = { version = "=0.0.0-2026-12-20-0236", default-features = false, features = ["alloc"], optional = true }
+
+[features]
+default = []
+verus = ["dep:vstd"]
+
+[package.metadata.verus]
+verify = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(verus_only)',
+] }

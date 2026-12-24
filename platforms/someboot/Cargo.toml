@@ -63,15 +63,15 @@ uspace = ["mmu"]
 unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(axtest)',
     'cfg(axtest_coverage)',
-    'cfg(kani)',
     'cfg(someboot_boot_context_contract, values("valid", "invalid"))',
 ] }
 
 [dependencies]
+boot-resources.workspace = true
 thiserror.workspace = true
 log.workspace = true
 
-[target.'cfg(all(not(target_os = "uefi"), not(kani)))'.dependencies]
+[target.'cfg(not(target_os = "uefi"))'.dependencies]
 ax-cpu.workspace = true
 trait-ffi.workspace = true
 acpi.workspace = true
@@ -91,26 +91,26 @@ some-serial.workspace = true
 somehal-macros = { workspace = true }
 tock-registers.workspace = true
 
-[target.'cfg(all(target_arch = "loongarch64", not(target_os = "uefi"), not(kani)))'.dependencies]
+[target.'cfg(all(target_arch = "loongarch64", not(target_os = "uefi")))'.dependencies]
 efi-boot.workspace = true
 loongArch64 = "0.2"
 uefi.workspace = true
 uefi-raw.workspace = true
 
-[target.'cfg(all(target_arch = "aarch64", not(target_os = "uefi"), not(kani)))'.dependencies]
+[target.'cfg(all(target_arch = "aarch64", not(target_os = "uefi")))'.dependencies]
 efi-boot.workspace = true
 aarch64-cpu.workspace = true
 smccc = "0.2"
 uefi.workspace = true
 uefi-raw.workspace = true
 
-[target.'cfg(all(target_arch = "x86_64", not(target_os = "uefi"), not(kani)))'.dependencies]
+[target.'cfg(all(target_arch = "x86_64", not(target_os = "uefi")))'.dependencies]
 efi-boot.workspace = true
 uefi.workspace = true
 uefi-raw.workspace = true
 x86 = "0.52"
 
-[target.'cfg(all(target_arch = "riscv64", not(target_os = "uefi"), not(kani)))'.dependencies]
+[target.'cfg(all(target_arch = "riscv64", not(target_os = "uefi")))'.dependencies]
 efi-boot = { workspace = true, optional = true }
 sbi-rt = { workspace = true, features = ["legacy"] }
 uefi = { workspace = true, optional = true }

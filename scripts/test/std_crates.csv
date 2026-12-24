@@ -59,6 +59,7 @@ virtio-snd
 ax-arm-pl031
 efi-boot
 someboot
+boot-resources
 ranges-ext
 somehal
 arm-gic-driver
