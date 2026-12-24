@@ -20,6 +20,25 @@ Unix pathname 原测试部分依赖已接入的 `bind03`，但后者使用流式
 场景。按同一取舍，这些新增场景未作为原生测试保留，也未被声明为已由
 LTP 等效覆盖；具体损失逐项追加在迁移账本。
 
+合入 `dev 5fdc0ed908` 后再次执行四架构 `pipe12` 定向 QEMU，均为
+6 TPASS；x86_64 日志为 `/tmp/pr3537-pipe12-newdev-x86_64.log`，其余
+架构日志为 `/tmp/pr3537-pipe12-detached-<架构>.log`。
+
+继续核对主线新增的动态 fd 表检查：`kcmp02` 检查无效进程、非法类型及
+无效 fd 的错误返回，在四架构定向 QEMU 均达到 6 TPASS，加入共同清单并
+设置完成门槛。`kcmp01` 的跨进程比较在 x86_64 返回 `EOPNOTSUPP`，未
+接入；原文件身份排序、线程私有文件表和错误优先级等检查退出。主线另有
+未接入 CMake、没有调用方的 `parts_kcmp.c`，原本不会运行，现一并清理。
+日志为 `/tmp/pr3537-newdev-kcmp0{1,2}-x86_64.log` 和
+`/tmp/pr3537-kcmp02-<架构>.log`。合并主线后 `bind05` 重试仍在 UDP-Lite
+报告 `TCONF`，日志为 `/tmp/pr3537-newdev-bind05-x86_64.log`。
+
+主线新增的 `test-user-namespace-ids` 侧重用户命名空间中凭据、proc 映射、
+socket 凭据与 exec 的系统交互；`user-ns-permissions-depth` 则检查映射
+授权与嵌套深度限制。两者的系统交互和限制场景不同，继续分别运行。
+后者原有的子进程辅助函数在 `fork` 失败时会误报通过：对同一函数注入
+`fork` 失败后，修复前产生两项 PASS，修复后产生 FAIL。
+
 ## 剩余 syscall 用例迁移
 
 本轮以 `dev 74f7377351` 开始，逐项对照固定 LTP 20260529 源码与现有原生用例。

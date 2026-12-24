@@ -106,6 +106,7 @@ inotify_init1_01
 inotify_init1_02
 io_uring03
 ioctl03
+kcmp02
 kill05
 kill06
 link02
