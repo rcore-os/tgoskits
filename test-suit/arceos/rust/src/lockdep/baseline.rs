@@ -1,20 +1,15 @@
-use core::any::Any;
 use std::{
-    string::ToString,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     thread,
     vec::Vec,
 };
 
 use ax_std::os::arceos::sync::{Mutex, RawSpinLock};
-use axfs_ng_vfs::{
-    CreateAttr, CreateSpec, DeviceId, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
-    DirectoryCursor, FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission,
-    NodeType, Reference, RenameOptions, StatFs, VfsError, VfsResult, WeakDirEntry,
-};
+use axfs_ng_vfs::{CreateAttr, CreateSpec, NodePermission, VfsDomain};
+use axfs_ramfs::{MemoryFs, MemoryKind};
 
 const WAIT_UNTIL_RETRY_LIMIT: usize = 10_000_000;
 
@@ -253,166 +248,19 @@ fn mixed_ms_two_task_abba() {
     handle.join().unwrap();
 }
 
-struct TestFs;
-
-impl FilesystemOps for TestFs {
-    fn name(&self) -> &str {
-        "lockdep-vfs-test"
-    }
-
-    fn root_dir(&self) -> DirEntry {
-        panic!("not used by lockdep-vfs-test")
-    }
-
-    fn stat(&self) -> VfsResult<StatFs> {
-        Err(VfsError::Unsupported)
-    }
-}
-
-static TEST_FS: TestFs = TestFs;
-
-struct TestDir {
-    inode: u64,
-    this: WeakDirEntry,
-    renamed: AtomicBool,
-}
-
-impl TestDir {
-    fn new_child(&self, name: &str) -> DirEntry {
-        DirEntry::new_dir(
-            |this| {
-                DirNode::new(Arc::new(Self {
-                    inode: self.inode + 100,
-                    this,
-                    renamed: AtomicBool::new(false),
-                }))
-            },
-            Reference::new(self.this.upgrade(), name.to_string()),
-        )
-    }
-
-    fn new_entry(inode: u64, name: &str) -> DirEntry {
-        DirEntry::new_dir(
-            |this| {
-                DirNode::new(Arc::new(Self {
-                    inode,
-                    this,
-                    renamed: AtomicBool::new(false),
-                }))
-            },
-            Reference::new(None, name.to_string()),
-        )
-    }
-}
-
-impl NodeOps for TestDir {
-    fn inode(&self) -> u64 {
-        self.inode
-    }
-
-    fn metadata(&self) -> VfsResult<Metadata> {
-        Ok(Metadata {
-            device: 0,
-            inode: self.inode,
-            nlink: 1,
-            mode: NodePermission::default(),
-            node_type: NodeType::Directory,
-            uid: 0,
-            gid: 0,
-            size: 0,
-            block_size: 4096,
-            blocks: 0,
-            rdev: DeviceId::default(),
-            atime: Default::default(),
-            mtime: Default::default(),
-            ctime: Default::default(),
-        })
-    }
-
-    fn update_metadata(&self, _update: MetadataUpdate) -> VfsResult<()> {
-        Ok(())
-    }
-
-    fn filesystem(&self) -> &dyn FilesystemOps {
-        &TEST_FS
-    }
-
-    fn sync(&self, _data_only: bool) -> VfsResult<()> {
-        Ok(())
-    }
-
-    fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
-        self
-    }
-
-    fn flags(&self) -> NodeFlags {
-        NodeFlags::empty()
-    }
-}
-
-impl DirNodeOps for TestDir {
-    fn read_dir(&self, _cursor: DirectoryCursor, _sink: &mut dyn DirEntrySink) -> VfsResult<usize> {
-        Ok(0)
-    }
-
-    fn lookup(&self, name: axfs_ng_vfs::path::ValidatedName<'_>) -> VfsResult<DirEntry> {
-        let name = name.as_str();
-        if name == "new" && !self.renamed.load(Ordering::Acquire) {
-            return Err(VfsError::NotFound);
-        }
-        Ok(self.new_child(name))
-    }
-
-    fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
-        Ok(self)
-    }
-}
-
-impl DirMutOps for TestDir {
-    fn create(
-        &self,
-        _name: axfs_ng_vfs::path::ValidatedName<'_>,
-        _spec: CreateSpec<'_>,
-        _attr: CreateAttr,
-    ) -> VfsResult<DirEntry> {
-        Err(VfsError::Unsupported)
-    }
-
-    fn link(&self, _name: &str, _node: &DirEntry) -> VfsResult<DirEntry> {
-        Err(VfsError::Unsupported)
-    }
-
-    fn unlink(&self, _name: &str, _is_dir: bool) -> VfsResult<()> {
-        Err(VfsError::Unsupported)
-    }
-
-    fn rename(
-        &self,
-        _src_name: &str,
-        _dst_dir: &DirNode,
-        dst_name: &str,
-        _options: RenameOptions,
-    ) -> VfsResult<()> {
-        if dst_name == "new" {
-            self.renamed.store(true, Ordering::Release);
-        }
-        Ok(())
-    }
-}
-
 fn vfs_cache_single_task_abba() {
-    let dir = TestDir::new_entry(1, "dir");
-
+    let (fs, _) = MemoryFs::create(&VfsDomain::new(), MemoryKind::Ramfs, |_, _| {
+        unreachable!("this test creates directories only")
+    });
+    let root = fs.root_dir();
+    let dir = root.as_dir().unwrap();
+    let attr = CreateAttr::new(NodePermission::default(), 0, 0);
+    let child = dir.create("old", CreateSpec::Directory, attr).unwrap();
     {
-        let _guard = dir.user_data();
-        let _child = dir.as_dir().unwrap().lookup("child").unwrap();
+        let _guard = root.user_data();
+        assert!(dir.lookup("old").unwrap().ptr_eq(&child));
     }
-
-    dir.as_dir()
-        .unwrap()
-        .insert_cache("old".to_string(), TestDir::new_entry(2, "old"));
-    dir.as_dir()
-        .unwrap()
-        .rename("old", dir.as_dir().unwrap(), "new")
-        .unwrap();
+    dir.rename("old", dir, "new").unwrap();
+    assert!(dir.lookup("new").unwrap().ptr_eq(&child));
+    dir.unlink("new", true).unwrap();
 }

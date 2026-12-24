@@ -2,16 +2,26 @@
 use alloc::vec::Vec;
 
 use crate::{BAD_PARAMETER, NO_MEMORY, Status};
+
+/// One decoded AML interrupt descriptor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Irq {
+    /// Interrupt numbers asserted by this descriptor.
     pub numbers: Vec<u32>,
+    /// True for level-triggered interrupts; false for edge-triggered.
     pub level: bool,
+    /// True when the interrupt polarity is active-low.
     pub active_low: bool,
+    /// True when sharing the interrupt line is permitted.
     pub shared: bool,
 }
+
+/// Resources decoded from an AML resource template.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Resources {
+    /// Decoded interrupt descriptors.
     pub irqs: Vec<Irq>,
+    /// Fixed I/O port ranges as `(base_port, length)` pairs.
     pub io: Vec<(u16, u8)>,
 }
 fn push<T>(v: &mut Vec<T>, item: T) -> Result<(), Status> {
@@ -19,6 +29,12 @@ fn push<T>(v: &mut Vec<T>, item: T) -> Result<(), Status> {
     v.push(item);
     Ok(())
 }
+
+/// Parses a checked AML resource template into interrupt and I/O descriptions.
+///
+/// Validates all descriptor lengths, I/O bounds, and the trailing end tag and
+/// checksum. Returns [`BAD_PARAMETER`] for malformed input and [`NO_MEMORY`]
+/// when result allocation fails.
 pub fn parse(bytes: &[u8]) -> Result<Resources, Status> {
     let mut result = Resources::default();
     let mut at = 0;

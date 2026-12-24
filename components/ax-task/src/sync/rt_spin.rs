@@ -24,6 +24,7 @@ pub struct RtSpinLockGuard<'a, T: ?Sized> {
 
 impl<T> RtSpinLock<T> {
     /// Creates an unlocked RT spin lock.
+    #[track_caller]
     pub const fn new(value: T) -> Self {
         Self {
             mutex: Mutex::const_new(MutexBackend::new_rt_lock(), value),

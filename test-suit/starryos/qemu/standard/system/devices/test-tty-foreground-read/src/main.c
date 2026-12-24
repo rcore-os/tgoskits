@@ -23,12 +23,11 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define PTS_DIR "/tmp/tty-fg-read-pts"
 #define READERS 2
 #define MOVERS 2
 #define MOVES_PER_MOVER 2000
 
-static char slave_name[64];
+static char slave_name[128];
 static int master = -1;
 static pid_t foreground_pgid;
 
@@ -41,14 +40,7 @@ static atomic_ulong reads, unexpected_reads, move_errors;
  */
 static int open_private_master(const char *mountpoint, char *slave, size_t len)
 {
-    if (mkdir(mountpoint, 0755) != 0 && errno != EEXIST) {
-        return -1;
-    }
-    if (mount("none", mountpoint, "devpts", 0, "newinstance,mode=0620,gid=5,ptmxmode=0666") != 0) {
-        return -1;
-    }
-
-    char ptmx[96];
+    char ptmx[128];
     snprintf(ptmx, sizeof(ptmx), "%s/ptmx", mountpoint);
     int fd = open(ptmx, O_RDWR | O_NOCTTY);
     if (fd < 0) {
@@ -189,10 +181,25 @@ int main(void)
 {
     TEST_START("tty reads follow the reader's current process group");
 
-    master = open_private_master(PTS_DIR, slave_name, sizeof(slave_name));
+    char mountpoint[96];
+    if (test_workspace_path(mountpoint, sizeof(mountpoint), "pts") != 0) {
+        CHECK(0, "resolve private devpts mountpoint");
+        TEST_DONE();
+    }
+    if (mkdir(mountpoint, 0755) != 0) {
+        CHECK(0, "create private devpts mountpoint");
+        TEST_DONE();
+    }
+    if (mount("none", mountpoint, "devpts", 0,
+              "newinstance,mode=0620,gid=5,ptmxmode=0666") != 0) {
+        CHECK(0, "mount private devpts instance");
+        goto remove_mountpoint;
+    }
+
+    master = open_private_master(mountpoint, slave_name, sizeof(slave_name));
     CHECK(master >= 0, "allocate a pty from a private devpts instance");
     if (master < 0) {
-        TEST_DONE();
+        goto unmount_devpts;
     }
 
     fflush(stdout);
@@ -200,7 +207,7 @@ int main(void)
     pid_t leader = fork();
     if (leader < 0) {
         CHECK(0, "fork the session leader");
-        TEST_DONE();
+        goto close_master;
     }
     if (leader == 0) {
         session_with_terminal();
@@ -208,9 +215,19 @@ int main(void)
         _exit(__fail > failed_before);
     }
     int status = 0;
-    CHECK_RET(waitpid(leader, &status, 0), leader, "the session runs to the end");
-    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, "the session's checks all passed");
-    close(master);
+    pid_t reaped;
+    do {
+        reaped = waitpid(leader, &status, 0);
+    } while (reaped < 0 && errno == EINTR);
+    CHECK_RET(reaped, leader, "the session runs to the end");
+    CHECK(reaped == leader && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "the session's checks all passed");
 
+close_master:
+    CHECK_RET(close(master), 0, "close private pty master");
+unmount_devpts:
+    CHECK_RET(umount(mountpoint), 0, "unmount private devpts");
+remove_mountpoint:
+    CHECK_RET(rmdir(mountpoint), 0, "remove private devpts mountpoint");
     TEST_DONE();
 }

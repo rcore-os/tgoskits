@@ -29,12 +29,15 @@ mod host_link_symbols {
 }
 
 mod cgroup;
+mod compat;
 mod config;
 mod cpu_capabilities;
 mod device;
 mod ebpf;
 mod error;
 mod file;
+#[cfg(all(test, not(axtest)))]
+mod host_alloc;
 mod ipc;
 mod kmod;
 pub mod kprobe;
@@ -42,6 +45,7 @@ mod mm;
 mod namespace;
 mod perf;
 mod pseudofs;
+mod random;
 mod rdrive_osal;
 mod stop_machine;
 mod sync;

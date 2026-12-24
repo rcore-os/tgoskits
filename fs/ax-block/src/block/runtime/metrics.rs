@@ -7,13 +7,21 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 /// originated from one blocking filesystem operation.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct BlockBatchStats {
+    /// Number of non-empty request batches accepted for submission.
     pub submission_batches: u64,
+    /// Total requests contained in accepted submission batches.
     pub submitted_requests: u64,
+    /// Number of attempts to commit a batch to the block driver.
     pub commit_calls: u64,
+    /// Number of batch commit attempts that returned an error.
     pub commit_failures: u64,
+    /// Number of requests that reached a terminal completion.
     pub completed_requests: u64,
+    /// Number of terminal completions reported as failed.
     pub failed_requests: u64,
+    /// Largest number of requests in one accepted submission batch.
     pub largest_batch: usize,
+    /// Maximum number of requests observed in flight at once.
     pub peak_inflight: usize,
 }
 

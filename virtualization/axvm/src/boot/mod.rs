@@ -24,8 +24,23 @@ pub fn init_guest_boot_resources() {
 /// AxVM owns architecture boot planning, while Axvisor or another monitor owns
 /// where bytes come from.
 pub trait BootImageProvider {
+    /// Reads the complete contents of `file_name` into memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the provider cannot locate, read, or allocate the
+    /// requested file.
     fn read_file(&self, file_name: &str) -> crate::AxVmResult<std::vec::Vec<u8>>;
 
+    /// Reads exactly `read_size` bytes from the start of `file_name`.
+    ///
+    /// The default implementation delegates to [`read_file`](Self::read_file)
+    /// and discards bytes after `read_size`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `AxVmError::InvalidConfig` when the file is shorter than
+    /// `read_size`, or any provider error from `read_file`.
     fn read_file_exact(
         &self,
         file_name: &str,
@@ -41,6 +56,15 @@ pub trait BootImageProvider {
         Ok(buffer[..read_size].to_vec())
     }
 
+    /// Returns the total byte length of `file_name`.
+    ///
+    /// The default implementation delegates to [`read_file`](Self::read_file)
+    /// and measures the returned buffer. Providers should override this when
+    /// metadata is available without reading the whole file.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from the underlying file lookup or read.
     fn file_size(&self, file_name: &str) -> crate::AxVmResult<usize> {
         self.read_file(file_name).map(|buffer| buffer.len())
     }

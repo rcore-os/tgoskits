@@ -11,8 +11,8 @@ use crate::{
     thread::{
         CurrentThreadToken, ParkPrepare, TaskError, ThreadCore, ThreadId,
         current::{
-            acquire_blocking_permit, current_thread_core_arc,
-            park::{cancel_current_park, commit_current_park},
+            PreparedCurrentPark, acquire_blocking_permit, current_thread_core_arc,
+            park::cancel_current_park,
         },
     },
 };
@@ -66,7 +66,10 @@ pub fn pi_mutex_lock_slow(
 /// function returns. This mirrors Linux `rt_mutex_schedule()`: an unrelated
 /// wake returns control to the rtmutex state loop instead of being consumed by
 /// an inner uninterruptible wait.
-pub fn pi_park_current_once(token: &PiWaitToken) -> Result<(), TaskError> {
+pub fn pi_park_current_once(
+    token: &PiWaitToken,
+    deadline: Option<crate::time::MonotonicDeadline>,
+) -> Result<(), TaskError> {
     let system = runtime_task_system()?;
     let prepared = if let Some(ticket) = token.take_prepared_park() {
         let current = current_thread_core_arc()?;
@@ -88,7 +91,14 @@ pub fn pi_park_current_once(token: &PiWaitToken) -> Result<(), TaskError> {
         cancel_current_park(&current, &mut ticket)?;
         return Ok(());
     }
-    commit_current_park(&current, &mut ticket).map(|_| ())
+    let mut park = PreparedCurrentPark::from_ticket(system, current, ticket);
+    if let Some(deadline) = deadline
+        && let Err(error) = park.arm_deadline(deadline)
+    {
+        park.cancel()?;
+        return Err(error);
+    }
+    park.commit().map(|_| ())
 }
 
 pub(crate) fn cancel_prepared_pi_park(token: &PiWaitToken) -> Result<(), TaskError> {

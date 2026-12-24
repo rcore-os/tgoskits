@@ -153,7 +153,9 @@ impl SerialAddress {
 /// Immutable information reported by a concrete UART before it is split.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UartInfo {
+    /// Human-readable driver or device name.
     pub name: &'static str,
+    /// Physical base address of the UART register block.
     pub register_base: usize,
     /// Initial baud rate supplied by firmware description or configuration, or zero if unknown.
     pub initial_baudrate: u32,
@@ -182,8 +184,11 @@ impl<C, I, E> SerialParts<C, I, E> {
 
 /// Converts a concrete UART into disjoint runtime endpoints.
 pub trait SplitUart: Sized {
+    /// Task-context control endpoint produced by [`Self::split`].
     type Control: UartPort;
+    /// Hard-IRQ endpoint produced by [`Self::split`].
     type Irq: UartIrq;
+    /// Emergency transmitter produced by [`Self::split`].
     type EmergencyTx: UartEmergencyTx;
 
     /// Returns static and construction-time metadata without accessing registers.
@@ -223,8 +228,10 @@ pub trait UartPort: Send + 'static {
     /// state cannot be proven restored and the caller must fail closed.
     fn startup(&mut self, config: &Config) -> Result<(), ConfigError>;
 
+    /// Stops active UART operation and prepares the block for shutdown.
     fn shutdown(&mut self);
 
+    /// Applies the fields present in `config`, leaving `None` fields unchanged.
     fn set_config(&mut self, config: &Config) -> Result<(), ConfigError>;
 
     /// Reads one normalized hardware sample without consulting IRQ state.
@@ -247,6 +254,7 @@ pub trait UartPort: Send + 'static {
     /// Masks only the requested device-local interrupt sources.
     fn mask(&mut self, sources: SerialEventSet);
 
+    /// Masks every device-local interrupt source managed by this UART.
     fn mask_all(&mut self);
 
     /// Rearms `sources` and closes the enable/readiness race.

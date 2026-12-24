@@ -15,13 +15,22 @@ pub const CID_BASE: u32 = CLASS_ID | 0x900;
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageSourceClassCtrl {
+    /// Vertical blanking interval in lines.
     Vblank            = CID_BASE + 1,
+    /// Horizontal blanking interval in pixel clocks.
     Hblank            = CID_BASE + 2,
+    /// Analogue gain applied at the image-source stage.
     AnalogueGain      = CID_BASE + 3,
+    /// Controlled red value of the source test pattern.
     TestPatternRed    = CID_BASE + 4,
+    /// Controlled green value of the red/blue test-pattern row.
     TestPatternGreenR = CID_BASE + 5,
+    /// Controlled blue value of the source test pattern.
     TestPatternBlue   = CID_BASE + 6,
+    /// Controlled green value of the green/blue test-pattern row.
     TestPatternGreenB = CID_BASE + 7,
+    /// Size of one sensor unit cell in nanometers.
     UnitCellSize      = CID_BASE + 8,
+    /// Gain notification control for image-source devices.
     NotifyGains       = CID_BASE + 9,
 }

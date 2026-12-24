@@ -54,6 +54,9 @@ pub(crate) use error::{BlockError, BlockResult, io_error_to_vfs_error, vfs_error
 #[cfg(feature = "vfs")]
 pub use highlevel::*;
 pub(crate) use mounts::register_mounted_filesystem;
+/// Filesystem construction and high-level VFS entry points.
+///
+/// This module is available only with the `vfs` feature.
 #[cfg(feature = "vfs")]
 pub mod vfs {
     /// Create a filesystem from an owned file source.
@@ -76,7 +79,9 @@ fn finish_filesystem_init(fs: axfs_ng_vfs::Filesystem, source: &str) -> Location
         SimpleDir::new_maker(fs, Arc::new(DirSchema::new()))
     });
     let anchor = axfs_ng_vfs::Mountpoint::new_root_with_source(&anchor_fs, "nullfs");
-    anchor.set_readonly(true);
+    anchor
+        .set_readonly(true)
+        .expect("unpublished namespace anchor has no writers");
     let mp = anchor
         .root_location()
         .mount_with_source(&fs, source)
@@ -97,6 +102,13 @@ pub fn filesystem_domain() -> &'static Arc<VfsDomain> {
     DOMAIN.call_once(VfsDomain::new)
 }
 
+/// Flushes cached file data and shuts down all registered filesystems.
+///
+/// When the `vfs` feature is enabled, cached files are synced before shutdown.
+/// If that synchronization fails, shutdown does not start and the error is
+/// returned. Filesystems are shut down in reverse registration order; a
+/// filesystem whose shutdown fails remains registered for retry, and the first
+/// error is returned.
 pub fn shutdown_filesystems() -> axfs_ng_vfs::VfsResult {
     #[cfg(feature = "vfs")]
     highlevel::sync_all_cached_files(false)?;

@@ -200,6 +200,8 @@ impl StarryError {
             Self::Errno(errno) => *errno,
             Self::Vm(error) => vm_errno(*error),
             Self::Signal(SignalError::UserMemory(error)) => vm_errno(*error),
+            #[cfg(target_arch = "aarch64")]
+            Self::Signal(SignalError::InvalidFrame { .. }) => Errno::EFAULT,
             Self::Signal(SignalError::NoMemory) => Errno::ENOMEM,
             Self::Mm(error) => mm_errno(*error),
             Self::Vfs(error) => vfs_errno(*error),
@@ -212,6 +214,7 @@ impl StarryError {
             Self::Alloc(error) => alloc_errno(*error),
             Self::Cgroup(error) => cgroup_errno(*error),
             Self::IoDomain(error) => io_errno(*error),
+            Self::Net(NetError::NetworkUnreachable) => Errno::ENETUNREACH,
             Self::Net(error) => io_errno((*error).into()),
             Self::Task(error) => task_errno(*error),
             Self::Runtime(error) => runtime_errno(error),
@@ -310,6 +313,7 @@ fn cgroup_errno(error: CgroupError) -> Errno {
     match error {
         CgroupError::NotInitialized | CgroupError::InvalidInput => Errno::EINVAL,
         CgroupError::NotFound => Errno::ENOENT,
+        CgroupError::PermissionDenied => Errno::EACCES,
         CgroupError::AlreadyExists => Errno::EEXIST,
         CgroupError::ResourceBusy => Errno::EBUSY,
         CgroupError::LimitExceeded => Errno::EAGAIN,
@@ -618,6 +622,7 @@ fn memory_errno_mappings_hold() -> bool {
         (AllocError::NotFound.into(), Errno::ENOENT),
         (CgroupError::NotInitialized.into(), Errno::EINVAL),
         (CgroupError::NotFound.into(), Errno::ENOENT),
+        (CgroupError::PermissionDenied.into(), Errno::EACCES),
         (CgroupError::AlreadyExists.into(), Errno::EEXIST),
         (CgroupError::ResourceBusy.into(), Errno::EBUSY),
         (CgroupError::LimitExceeded.into(), Errno::EAGAIN),

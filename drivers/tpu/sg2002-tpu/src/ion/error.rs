@@ -29,4 +29,5 @@ pub enum IonError {
     Internal,
 }
 
+/// Result alias for Ion operations that can fail with [`IonError`].
 pub type IonResult<T> = Result<T, IonError>;

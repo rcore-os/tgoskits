@@ -215,22 +215,6 @@ impl axvisor::console_mux::ConsoleService for ShellConsole<'_> {
     fn try_output(&mut self) -> bool {
         let dropped = crate::guest_console::take_host_log_drops();
         if let Some(record) = crate::guest_console::read_host_log() {
-            // Preserve ordered replay and backend-generation checks. The pump
-            // publishes retained-TX retries once after releasing the batch.
-            if let Some(tag) = record.output_tag() {
-                if dropped.records != 0 {
-                    route_pending_host_log(
-                        &[],
-                        self.buf,
-                        self.cursor,
-                        self.line_len,
-                        dropped.records,
-                        dropped.source_bytes,
-                    );
-                }
-                crate::guest_console::replay_guest_output(tag, record.bytes());
-                return true;
-            }
             route_pending_host_log(
                 record.bytes(),
                 self.buf,
@@ -253,10 +237,6 @@ impl axvisor::console_mux::ConsoleService for ShellConsole<'_> {
             return true;
         }
         false
-    }
-
-    fn flush_output_retries(&mut self) {
-        crate::guest_console::notify_retained_tx_retries();
     }
 
     fn try_input(&mut self) -> Option<ServiceInput> {

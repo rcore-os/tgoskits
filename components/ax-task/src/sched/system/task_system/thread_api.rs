@@ -213,7 +213,7 @@ impl TaskSystem {
         // base policy or root-domain bandwidth for an exiting task.
         let _activity = core.try_scheduler_activity().ok_or(TaskError::NotReady)?;
         let state = self.state.lock();
-        let mut root_domain = self.root_domain.lock();
+        let mut root_domain = self.domain_of_thread(core.sched()).lock();
         let record = state.thread_record(thread)?;
         if !Arc::ptr_eq(&record.core, &core) {
             return Err(TaskError::StaleThreadId);

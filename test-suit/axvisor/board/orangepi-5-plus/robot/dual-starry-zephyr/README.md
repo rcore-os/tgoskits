@@ -3,7 +3,9 @@
 该场景通过 AxVisor 同时启动 StarryOS 感知客户机和 Zephyr 控制客户机：
 
 - StarryOS 为 peer 0，Zephyr 为 peer 1，同属 `ivshmem-pci` group 9；
-- 感知程序和控制固件须通过公共 `ivshmem.h` 传递 48 字节 `PerceptionResultV2`。现有外部版本使用 `ivc-sdk` 的发布/订阅接口，需在 `aka-rk3588` 迁移并由 TGOSImages 重建。在取得配套产物前，双客户机业务验收受阻；
+- 感知程序和控制固件通过公共 `ivshmem.h` 接口传输 48 字节的 `PerceptionResultV2`。
+  AKA 0.2.0 StarryOS 感知程序与板端配套的 Zephyr 控制固件及设备树已通过
+  `--pick-park` 真机 CI 短流程，部署时应使用配套版本。
 - Zephyr 保留1 ms非阻塞轮询、最新帧策略、50 ms机械臂插值和350 ms输入看门狗；
 - UART6 只分配给 Zephyr，摄像头、NPU 和 SD 根存储由 StarryOS 使用。
 - RTL8125 及其 PCIe、ITS/LPI 资源由 AxVisor 独占，用于 `8080` 网页 Shell。
@@ -47,7 +49,7 @@ Zephyr 继续使用 TGOSImages 的标准构建入口：
 ```
 
 该入口使用 TGOSImages 管理的 Zephyr、补丁和工具链，并调用 AKA 控制应用及其传输适配。
-把同一次构建的 `orangepi-robot-control-sdk.bin` 和 `orangepi-robot-control-sdk.dtb` 复制到板端 `/guest/robot-dual/zephyr/`。共用的 Zephyr 配置使用 `dtb_load_addr = 0x47e0_0000`，在客户机内存的最后 2 MiB。StarryOS 版感知程序、模型、脚本和现场机器人标定须在客户机根文件系统就位，并完成 `sync`。
+把同一次构建的 `orangepi-robot-control-sdk.bin` 和 `orangepi-robot-control-sdk.dtb` 复制到板端 `/guest/robot-ci/0.2.0/zephyr/`。共用的 Zephyr 配置使用 `dtb_load_addr = 0x47e0_0000`，在客户机内存的最后 2 MiB。StarryOS 版感知程序、模型、脚本和现场机器人标定须在客户机根文件系统就位，并完成 `sync`。
 
 ## 构建与启动 AxVisor
 
@@ -114,29 +116,25 @@ StarryOS 测试 Shell 出现 `root@starry:` 前缀的提示符后，board 配置
 10 秒内未收到确认也会失败。随后使用固定绝对路径运行，不依赖前一步的 shell 变量：
 
 ```sh
-/home/orangepi/robot-ci/aka-rk3588-dual-starry/run_dual_pick_ci_once.sh --min-fps 28
+/home/orangepi/robot-ci/0.2.0/dual/starry/run_dual_pick_ci_once.sh --pick-park --min-fps 28
 ```
 
 感知端和控制端按以下顺序处理消息和失败：
 
 1. **配置。** StarryOS 读取本板标定与控制参数，发送带 session、配置 CRC 的 `BEGIN`、
-   9 条 `CHUNK`、`COMMIT`。Zephyr 逐条返回 `ACK`，校验并应用配置后返回 `APPLIED`。
+   `CHUNK` 和 `COMMIT`。Zephyr 逐条返回 `ACK`，校验并应用配置后返回 `APPLIED`。
    回复错误、拒绝或超时均失败；BEGIN 最多等 90 秒。配置完成后才开始性能计时。
 2. **感知与动作。** StarryOS 每帧真实采集、解码、运行 NPU 和红桶检测，经 ivshmem 发送
    48 字节 `PerceptionResultV2`：序号、时间戳及球/桶的可见性、位置、大小、置信度。
    Zephyr 取最新有效结果决定底盘动作，以独立的 50 ms 周期推进机械臂；逐帧结果
    **没有 ACK**。前两个约 10 秒窗口各须达到 28 FPS。约第 20 秒起仍真实推理，
-   但把发送给 Zephyr 的球/桶结果替换为预设场景，以驱动实际控制流程。
-3. **执行反馈。** Zephyr 检查机械臂受检终点，随后对三轮依次执行停止、正转、停止、
-   反转、停止。每阶段最多 2 秒，读取实际位置与速度；正反转需方向和位置变化正确，
-   停车需四组采样的位置稳定、速度在允许范围内。检查位 `checks=31` 仅在周期、终点、
-   停车命令、双向运动和最终停车反馈都完成后才成立。错误会锁定本次 CI 失败。
-4. **完成回复。** 感知程序至少运行 62 秒后发送 `CONTROL_FINISH`，等待最多 10 秒；
-   期间继续发送末尾场景，避免输入断流。Zephyr 返回 `CONTROL_RESULT`，状态为
-   `pending`、`failed` 或 `success`，附本次 session、配置 CRC、完成周期、检查位和错误码。
-   旧会话回复不能充当成功；失败回复、错误检查位或等不到成功回复都会使 CI 失败。
-5. **最终判定。** StarryOS 关闭摄像头、释放模型并关闭 ivshmem 后，才生成唯一的
-   `DUAL_PICK_APPLICATION_PASS`。脚本核对两个窗口、匹配的控制结果、至少 62 秒时长、
+   但将感知结果切换到模拟到球，触发一次抓取。
+3. Zephyr 在抓取后执行收臂，要求在 2.5 秒内取得连续三次容差内的关节反馈。三轮
+   要通过正反转反馈，最后确认停车。短流程控制结果要求 `cycles=0 checks=126`。
+4. 感知端查询 `CONTROL_FINISH`，继续发送感知数据直到收到同一会话的控制结果。
+   控制端返回 `pending` 时继续等待，失败结果或超时使本次检查失败。
+5. StarryOS 关闭摄像头、释放模型并关闭 ivshmem，输出
+   `DUAL_PICK_APPLICATION_PASS`。脚本核对两个窗口、匹配的短流程控制结果、至少 25 秒时长、
    清理及零退出码；board 入口还须 `sync` 成功，才输出独占一行的
    `DUAL_PICK_CI_PASS guest=starry-zephyr`。中间日志和 Zephyr 串口文字不能代替最终结果。
 
@@ -147,7 +145,7 @@ NPU 调用错误、ivshmem 发送失败或丢帧、执行器读写/反馈错误�
 地面行驶、长期稳定性或硬件急停。
 
 本 SD 场景使用板卡类型 `OrangePi-5-Plus-Robot-UART6`，与 Linux + Zephyr 场景顺序
-共用同一块板。更新 StarryOS 内核时，随相应的感知程序与 Zephyr 镜像更新板端部署。board 入口以 `shell_check_steps` 逐步注入短命令。StarryOS 运行目录为 `/home/orangepi/robot-ci/aka-rk3588-dual-starry`，可在同一 SD 根上与 Linux 版 `/home/orangepi/robot-ci/aka-rk3588-dual` 并存。
+共用同一块板。更新 StarryOS 内核时，随相应的感知程序与 Zephyr 镜像更新板端部署。board 入口以 `shell_check_steps` 逐步注入短命令。StarryOS 运行目录为 `/home/orangepi/robot-ci/0.2.0/dual/starry`，可在同一 SD 根上与 Linux 版 `/home/orangepi/robot-ci/0.2.0/dual/linux` 并存。
 
 ## 如需迁移到 eMMC
 

@@ -17,7 +17,7 @@ use log::info;
 use rdrive::{probe::OnProbeError, register::ProbeFdt};
 use rockchip_soc::{Cru, SocType};
 
-use super::{ClkDrv, ResetDrv};
+use super::{ClkDrv, ResetDrv, iomap_window};
 use crate::mmio::iomap;
 
 const RK3588_CRU_GRF_BASE: usize = 0xfd5b_0000;
@@ -64,7 +64,7 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         grf_phandle
     );
 
-    let mmio_base = iomap(
+    let window = iomap_window(
         base_reg.address as usize,
         base_reg.size.unwrap_or(0x5c000) as usize,
     )?;
@@ -72,14 +72,18 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
 
     let cru = alloc::sync::Arc::new(RawSpinLock::new(Cru::new(
         SocType::Rk3588,
-        mmio_base,
+        window.as_nonnull_ptr(),
         grf_base,
     )));
     plat_dev.register(rdif_reset::Reset::new(ResetDrv::new(
         "rk3588-cru-reset",
         cru.clone(),
     )));
-    plat_dev.register(rdif_clk::Clk::new(ClkDrv::new("rk3588-cru-clock", cru)));
+    plat_dev.register(rdif_clk::Clk::new(ClkDrv::new(
+        "rk3588-cru-clock",
+        cru,
+        window,
+    )));
     info!("RK3588 CRU clock/reset registered successfully");
     Ok(())
 }

@@ -345,6 +345,9 @@ pub struct DeviceInfo {
 }
 
 impl DeviceInfo {
+    /// Creates a backend device snapshot from an identifier, descriptor, and configurations.
+    ///
+    /// The configuration descriptors are cloned into owned storage.
     pub fn new(id: usize, desc: DeviceDescriptor, config_desc: &[ConfigurationDescriptor]) -> Self {
         Self {
             id,

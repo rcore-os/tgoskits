@@ -36,8 +36,9 @@ name = "global_allocator"
 
 [dependencies]
 ax-crate-interface = { workspace = true }
+ax-memory-addr = { workspace = true }
 ax-sync = { workspace = true }
-log = "0.4"
+log.workspace = true
 
 [features]
 host-test = ["ax-sync/host-test"]

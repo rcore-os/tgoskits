@@ -30,6 +30,7 @@ pub fn dummy_stat_fs(fs_type: u32) -> StatFs {
 
 /// A simple filesystem implementation that uses a slab allocator for inodes.
 pub struct SimpleFs {
+    domain: Arc<VfsDomain>,
     name: String,
     fs_type: u32,
     inodes: RawSpinLock<Slab<()>>,
@@ -65,6 +66,11 @@ impl SimpleFs {
         Self::new_with_mount_lease(domain, name, fs_type, None, root)
     }
 
+    /// Creates a simple filesystem that retains an optional external mount lease.
+    ///
+    /// `lease` stays alive while mounts of the returned filesystem survive, and
+    /// `root` builds the root directory operations after the filesystem handle
+    /// is created.
     pub fn new_with_mount_lease(
         domain: &Arc<VfsDomain>,
         name: String,
@@ -73,6 +79,7 @@ impl SimpleFs {
         root: impl FnOnce(Arc<Self>) -> DirMaker,
     ) -> Filesystem {
         let fs = Arc::new(Self {
+            domain: domain.clone(),
             name,
             fs_type,
             inodes: RawSpinLock::new(Slab::new()),
@@ -98,6 +105,10 @@ impl SimpleFs {
 }
 
 impl FilesystemOps for SimpleFs {
+    fn domain(&self) -> &Arc<VfsDomain> {
+        &self.domain
+    }
+
     fn name(&self) -> &str {
         &self.name
     }

@@ -6,7 +6,7 @@
 不包含该路径，NixOS 的 `qemu-x86_64.toml` 必须通过 `cmdline = "init=/init"`
 显式选择它。普通应用由 `ostool` 在 ESP 写入 `EFI/BOOT/cmdline.txt`，
 独立 `test-suit/starryos/nixos/launch-vm.py::prepare_launch_plan()` 也从共享配置
-读取该字段并写入自己的 ESP；`someboot::efi_stub::load_efi_payload()` 在没有
+读取该字段并写入自己的 ESP；`someboot::source::efi::payload::load_efi_payload()` 在没有
 UEFI load options 时读取该文件。排查候选入口 panic 时先检查实际 ESP
 及 `init_options()` 收到的参数，不给所有块根添加 NixOS 专用默认路径。
 验收仍须获得 pid1、activation、systemd、marker 与
@@ -83,6 +83,8 @@ x86 直接启动 Linux 时，修改内核命令行策略前核验：
 
 Q35 的 PCI ECAM 地址和几何必须由同一个已解析设备图同时驱动运行时映射、PCIEXBAR、MCFG 与资源保留。MCFG 和根级 `PNP0C02` `_CRS` 描述 ECAM；不要把 ECAM 加入 `PCI0._CRS` 的转发窗口。直接 Linux 启动还需在 E820 保留同一区间。验证时让 direct、fw_cfg/OVMF 与 PCI 枚举断言确认 MCFG 可读且 Linux `/proc/iomem` 登记相同的 `PCI MMCONFIG` 范围。细节见 [x86 Q35 ECAM 设计](../../../../docs/design/axvisor-x86-q35-ecam.md)。
 
+x86 Q35 上，虚拟 PCI 根的 ECAM 窗口放在 OVMF [固件内置的 ECAM 基址](https://github.com/tianocore/edk2/blob/master/OvmfPkg/OvmfPkgX64.dsc) `0xe0000000`，MCFG 与 PCIEXBAR 指向同一地址，各启动模式共用一个 ECAM 前端。[固件探测的 TPM 窗口](https://github.com/tianocore/edk2/blob/master/OvmfPkg/Library/PlatformInitLib/Platform.c) `0xfed40000..0xfed50000` 按未安装设备处理。两者均由客户机设备图占用。验证时确认固件探测没有触发宿主直通映射，另用实际读写隐式窗口的客户机确认缺少 DMA 停稳证明时删除被拒绝。
+
 x86 OVMF 或基本输入输出系统启动时，核验设备图固定的端口窗口 `0x510..0x512` 与 `0x514..0x51c` 已陷入，并确认 fw_cfg 发布 `etc/acpi/tables`、`etc/acpi/rsdp` 和 `etc/table-loader`。选择器读取成功不能证明表已安装；检查表加载器的直接内存访问操作，并确认 Linux 通过扩展系统描述表发现 `DSDT`、`APIC`、`FACP`、`SPCR`。Linux 的 `/sys/firmware/acpi/tables` 不导出根扩展系统描述表。
 
 Axvisor x86 嵌套 OVMF 用例按下列顺序调试：
@@ -116,6 +118,15 @@ AArch64 宿主替换中，把不可变固件计划中的每个 GICR 区域和步
 ROC 部署固件会在交接时追加自身控制 DTB 的参数，控制 DTB 中的 `ro` 会覆盖普通 `bootargs` 中较早的 `rw`；只修改 FIT 内 DTB 不能消除该参数。用例通过 `BootPayloadConfig.cmdline` 显式指定磁盘根及 `rw`，并在本次启动的 U-Boot 命令中执行 `fdt addr ${fdtcontroladdr}`、`fdt set /chosen bootargs rw`，覆盖内存中的控制 DTB 参数。该流程使用发布版 ostool `0.30.3`。不要保存环境变量或写入固件，也不要改变内核对最后一个 `ro` 或 `rw` 生效的规则；磁盘根确实只读时必须拒绝安装和切根。
 
 ## 机器人单客户机交互
+
+真机 CI 的 UART6 配置和运行包放置见源码路径
+`test-suit/axvisor/board/orangepi-5-plus/robot/README.md`。AxVisor + Linux、AxVisor +
+StarryOS 和原生 StarryOS 都让感知所在系统通过 `/dev/ttyS6` 控制执行器；双客户机由
+Zephyr 持有 UART6。UART6 板卡启动时使用自动用例中的同一组 U-Boot 初始化命令。
+单客户机的 VirtIO 根盘由宿主持有，客户机 DT 需要 UART6 的 pinctrl 和 GPIO 等依赖。
+使用 `--pick-park` 验证两个性能窗口、模拟抓取、收臂反馈、停车和程序退出。
+
+### USB 演示应用
 
 单客户机应用位于 `apps/axvisor/normal/board-ballpick-robot/robot-real-linux` 和
 `apps/axvisor/normal/board-ballpick-robot/robot-real-starry`。两者由单个客户机通过 USB
@@ -230,6 +241,8 @@ GPIO、SCMI、IOC、PHP GRF 和 PHY GRF 依赖。`pci=nomsi` 明确验证物理 
 
 RISC-V H 扩展的异常探测由 `ax_cpu::capability::has_hypervisor_extension` 维护。探测仅在固定 CSR 指令窗口借用 `sscratch`，正常路径和非法指令路径都必须在返回 Rust 前恢复原值，再恢复宿主向量和中断状态。检查迁移时运行 ArceOS `cpu/hypervisor-probe` 的 H 开启和关闭配置；ISA 字符串或 H 开启后的启动成功不能证明异常返回路径。宿主与客户机整数寄存器共用 `ax_cpu::registers::GeneralRegisters`，汇编偏移通过 `GprIndex::byte_offset` 获取。客户机入口位于 `axcpu/src/arch/riscv64/entry/guest.S`，在返回 Rust 前保存退出 CSR 并恢复宿主 FP、FCSR、TLS 和 scratch。ArceOS `cpu/guest-entry` 覆盖可信 VS 代码的两次进入与退出；Bare 翻译用例不能替代二阶段隔离和绑定生命周期验证。
 
+排查 AxVM 客户机向量能力时，从最终 Guest DTB 的启用 CPU 节点开始核对。无 DTB 或无向量声明的客户机保留标量调度策略；向量客户机检查实际绑核的宿主设备树 ISA 与硬件探测 VLEN。AArch64 宿主次核初始化失败时，检查任务或独占核 IPI 的逐核结果。仅成功完成初始化的核进入 vCPU 候选，协调者会报告失败与超时。
+
 ## 最终映像运行模式
 
 - Starry 使用原裸机目标，以 `build-std=core,alloc` 构建 `no_std`、`no_main` 位置无关可执行文件；对称多处理是构建能力，运行时处理器上限另行配置。最终文件必须为 `ET_DYN`，且没有 `PT_TLS`、`.tdata` 或 `.tbss`。
@@ -255,6 +268,8 @@ VM reset 和 stop/start 复用 RAM，分配时的发布不能覆盖上一轮运�
 
 早期启动停在 `Memory Map` 后时，先通过宿主暂停客户机并读取保存的 PC，区分 UART 轮询、异常和停机等待。运行时 CPU 本地状态尚未绑定时，panic 路径本身可能提前停机，串口没有 panic 文本不能证明未发生 panic。对照当前 MPIDR、CPU 元数据和保存的 DTB；在唯一客户机 CPU 已静默、DTB 不再写入且没有 DMA 写入时，比较失效缓存前后的 DTB 副本，以区分实际数据损坏与陈旧缓存。诊断插桩和缓存预读只能用于定位，正式测试前必须移除。
 
+数据侧交接之后还有一次指令侧交接。镜像字节是客户机要执行的指令，而 D-cache 的 CleanAndInvalidate 不维护指令缓存：上一轮在同一宿主物理页执行过的处理器可能留下仍然有效的 I-cache 行，Stage-2 内存属性也不使其失效。`Aarch64Arch::prepare_entry()` 在镜像与设备准备、`bind_run` 成功后，且任何 vCPU 进入客户机之前执行一次 `ax_cpu::cache::flush_icache_all()`（`ic ialluis; dsb ish; isb`）。失效广播的覆盖范围仅限宿主 Inner Shareable 域：要覆盖该轮的所有 vCPU，允许它们运行的处理器必须处在该域内。客户机入口的异常返回提供远端处理器所需的 context synchronization。该步骤只说明启动镜像的交接顺序，不证明已分配未归还的旧页表根、域外处理器或真实 DIC/FWB 行为；不得把它下放到每次写入的通用发布钩子，也不以逐 vCPU 自旋或全局开关替代。QEMU 只覆盖该路径能否执行，不作为实板 I-cache 红绿证据。
+
 遇到仅虚拟机启动不稳定、早期低地址 MMIO 错误或首次分配器初始化异常时，先核对镜像缓存发布以及实际进入阶段。对照必须保持客户机镜像与负载一致，不把带插桩或缺少宿主竞争负载的成功运行计入性能基准。
 
 ## 动态统一可扩展固件接口平台
@@ -276,7 +291,7 @@ StarryOS 的 x86_64 裸机产物是位置无关可执行映像，不带 QEMU 直
 
 1. 入口保存固件参数，并在未初始化数据段清理或重定位破坏前记录。
 2. `ExitBootServices` 前早期串口可用。
-3. 取得固件内存映射，完成分类并转换为内核内存模型。
+3. 取得固件内存映射，完成分类并转换为内核内存模型。EFI 地址转换前，以仍有效的固件地址保留系统表及其可达存储。转换后的高地址不能在内核页表建立前解引用。RISC-V 的 `uspace` 和 `hv` 使用非零直接映射偏移。
 4. 地址转换辅助函数使用前，内核映像物理范围、加载偏移和高地址范围已经确定。
 5. 页表或直接映射窗口覆盖当前代码、启动栈、页表、内核高地址、设备资源和启动数据。
 6. 按当前阶段要求的地址形式安装陷阱向量。
@@ -290,12 +305,14 @@ StarryOS 的 x86_64 裸机产物是位置无关可执行映像，不带 QEMU 直
 RISC-V 主核直接入口 `kernel_entry` 在目标启用 F 扩展时，先在汇编中开放
 `sstatus.FS` 并清零 `fcsr`，再进入 Rust。Linux kexec 可以在 `FS=Off` 时交接，
 而 RV64GC 早期 Rust（包括内存图的大小格式化）可在运行时初始化前执行浮点指令。
-冷启动通过不能证明这项入口契约。使用 [Linux kexec 接收用例](../../../../test-suit/starryos/qemu/linux-kexec/run.sh)
-在同一个 RISC-V QEMU 实例确认 Linux 装载镜像后，Starry 的 PID 1 收到新启动参数并读取新初始内存文件系统。
+冷启动通过不能证明这项入口契约。主 CI 通过 `platforms/someboot/tests/direct_boot_handoff_contract.rs`
+的反汇编契约测试验证 `kernel_entry` 在进入 Rust 前完成 `sstatus.FS` 使能与 `fcsr` 清零；需要端到端手工验证 Linux kexec 交接时，使用 [apps/starry/linux-kexec](../../../../apps/starry/linux-kexec/README.md)。
 
 ### 启动资源和逐处理器状态的所有权
 
 启动主核直接从固件枚举 CPU，将每核区域的物理区间和数量保存在 `BootCell` 中。命令行、内存图、启动页表和固件载荷同样由启动主核写入，读取方开始并发访问后保持只读。平台入口取得同步前的资源池和早期控制台，运行时的分配和控制台访问由 `somehal` 持有同步状态。
+
+排查外部初始内存文件系统归还时，先区分 `mem::complete_boot_takeover()` 在分配器初始化前释放的旧阶段内存和解包后的归档页。归档页移交有三种终态：待移交只由唯一的 `InitramfsReclaim` 凭证持有，尚未提交时 `reclaimed_initramfs()` 返回 `None`；分配器返回非零管理量后，`complete()` 一次性消费凭证，退役原资源池分配成功才记录 `Transferred` 回执（区间与管理量）并使 `reclaimed_initramfs()` 返回该区间；退役时发现先前已验证的分配记录缺失属于不可恢复的内部不变量失败，返回错误且不记录终态或成功回执，启动方不得继续。整段留在接收方保留容量内时，`from_pages()` 退役原分配并记录 `ReturnedToPool`，公开回执仍为 `None`；`archive_tail()` 或该退役操作发现记录缺失同样按内部不变量失败中止，不记录 `Retained`。分配器拒绝、`retain()` 或丢弃凭证记录 `Retained`，原资源池分配保持存活且不退役。该启动阶段只尝试一次，不重试，也没有从存活资源池记录重建凭证的入口；保留记录用于追踪归属、阻止复用并作为存活分配进入下一次交接，不是重试凭证。若日志显示 `host initramfs pages retained`，检查保留容量、分配记录和分配器错误，不要把这些页再次加入堆。`host initramfs returned to resource arena` 表示整段已归还资源池但未向普通分配器发布回执；`host initramfs reclaimed` 记录管理量与转移区间大小。验证边界必须区分：somehal 宿主测试以真实 `BootResourceArena` 夹具验证资源池归还、普通分配器接纳后的退役与回执、拒收后保留及已验证记录缺失时不发布终态；隔离的 buddy-slab 分配器测试只证明分配器接纳后能重新分配和复用；QEMU axloader 交接用例的 `HANDOFF_INITRAMFS_RECLAIM_PASSED` 证明该 QEMU 路径的真实接管和写读；EFI 固件路径尚未通过，这些结果都不能标为 EFI 固件验证。
 
 主核跳转到 `__someboot_main` 后，`somehal` 使用预留区域直接调用 `ax_percpu::initialize_layout()`，随后 someboot 冻结逐处理器数量和启动记录。在启动任何次核前，主核补齐 `PerCpuMeta` 的页表根并清理对应记录的缓存。次核读取物理启动记录并开启分页，从 `__someboot_secondary` 进入 somehal 的握手，再绑定逐处理器区域和内核页表。
 
@@ -306,19 +323,18 @@ K3 的早期串口需要跨启动与正式页表继续输出。只在 RISC-V 页
 并把已打开的串口交给现有的 `BootConsole`。设备页随平台内存资源进入正式页表，
 切换完成后只更新同一设备的地址，运行时继续走现有所有权交接。
 
-`finish_primary()` 先建立启动内存图，再由 `select_boot_console()` 选择串口。
+`plan_console_memory()` 根据启动来源描述和资源清单确定控制台。原生 EFI 在退出启动服务前借用包含候选 UART 的内存清单做映射预检，通过后才提交 UART 区间。退出后由 `execute_primary()` 打开选定的 UART。
 显式 `earlycon=` 优先。固件自动发现与 `rdrive_setup()` 使用同一固件来源，有 DTB 时
 读取 `/chosen/stdout-path`，缺少标准属性时兼容 `linux,stdout-path`。只有 ACPI 时读取 SPCR。
-固件未指定串口时尝试架构默认输出，
-串口描述无效或资源校验失败时保留当前可用的输出。RISC-V 没有显式且有效的 UART
-选择时沿用 SBI。空的 `earlycon` 允许自动发现，未知 I/O 模式按无效的显式串口处理。
+固件未指定串口时尝试架构默认输出。x86 自动发现的固件串口描述无效、资源预检失败或
+打开失败时，使用固定 COM1（PIO `0x3f8`）输出原始诊断。显式 `earlycon=`
+选择失败或其他架构的固件串口失败时，保留当前可用的输出。RISC-V 没有显式且有效的
+UART 选择时沿用 SBI。空的 `earlycon` 允许自动发现，未知 I/O 模式按无效的显式串口处理。
 PL011 命令行接受原有的 MMIO 写法，寄存器布局由 PL011 驱动确定。
 SPCR 的基地址为零时视为固件关闭串口重定向，即使 GAS 仍保留地址空间和访问宽度。
-选中的 UART 连同来源传给 `activate_boot_mmio()`，命令行选址适用于 ACPI 和 DTB 启动。
-启动入口先检查物理区间的归属和
-内存图容量，并在 UART 初始化成功后提交登记。分配器随后启动。设备树父总线的
-地址转换必须覆盖驱动会访问的整个寄存器区间；命令行地址与 RAM 重叠时还需要
-匹配的固件设备描述。冲突或初始化失败时保留已有内存所有者和可用的后备输出。
+命令行选址适用于 ACPI 和 DTB 启动。直接启动、继承交接和原生 EFI 均在资源与映射预检通过后提交 UART 区间。接管后若初始化失败，保留已验证的区间，RISC-V 保持 SBI 输出。设备树父总线的
+地址转换必须覆盖驱动会访问的整个寄存器区间。命令行地址与 RAM 重叠时还需要
+匹配的固件设备描述。
 
 `BootConsole` 保存选中的设备和串口的驱动状态。页表以入口传入的物理区间建立
 设备映射，登记的 MMIO 也经动态平台内存图进入正式内核页表。AArch64 没有 DTB
@@ -328,6 +344,112 @@ RAM 描述时，`setup_page_table()` 从启动内存图映射当前内核、栈�
 最终入口完成映射切换、重定位和架构屏障后，独占更新 PL011 或 NS16550 的
 寄存器地址，保留驱动的 RX/TX 状态，不访问寄存器或再次初始化 FIFO。
 `Ready` 恢复主核输出，公共入口随后打印 `MMU ok...`。somehal 在运行时入口接收设备并提供同步。
+
+### RISC-V UEFI 内核接管
+
+axloader 验证和装载 ELF，并在启动服务仍可用时调用 `efi_pe_entry`。
+`arch::riscv64::efi` 保存固件 ABI 状态，获取真实 boot hart，使用
+`FirmwareBootContext` 持有本次 EFI 入口的服务访问权。EFI 侧负责交付 UEFI
+内存图、加载选项与 Linux LoadFile2 载荷，内核侧负责逐核布局、Sv39 建表和
+控制台接管。将加载器转换成 SBI 调用方会把退出服务和启动内存图准备转移到
+每一个加载器。RISC-V 先校验 EFI 配置表中的必需设备树，再与其他架构共用
+载荷准备、静态资源准备、退出前失败回收和退出循环。RISC-V 在同一张候选内存图上
+完成 Sv39 地址范围和页表预算预检。
+
+`components/efi-boot` 提供 EFI 启动服务上下文、协议借用、配置表、载荷读取、
+运行时服务和镜像调用 ABI。其 `publish` 模块向 UEFI 加载器提供 LoadOptions、
+Linux LoadFile2 与退出通知。someboot 的 `source::efi` 把这些能力接入内核，
+集中管理控制台、载荷、内存图、退出启动服务和运行时映射。各架构的 EFI 入口、
+链接符号和重定位放在对应的 `arch/*/efi` 模块。AArch64 在该模块内检查
+退出启动服务前后的异常级，再进入内核的异常级切换流程。LoongArch 在该模块内
+识别原生启动或继承交接，继承路径直接恢复资源和运行时系统表。
+`handoff` 持有 TGOSKits 自己的交接记录、资源描述与回滚顺序。
+RISC-V、AArch64 和 x86_64 的原生 EFI 入口共用交接记录的错误转换，旧版记录返回
+`EFI_UNSUPPORTED`，损坏的记录返回 `EFI_COMPROMISED_DATA`。
+退出前由 someboot 停用固件控制台并校验内核映射，退出后接管中断及页表。
+`FirmwareBootContext::exit_validated()` 在预检成功后提交同一张图的 key。
+第一次调用 `ExitBootServices` 前的错误允许释放临时 EFI 页并恢复固件上下文。
+若已经调用过退出服务，固件可能处于部分停用状态。此时仅刷新内存图并校验新 key，
+重试耗尽或遇到其他错误时重置。退出成功后，运行时上下文保留系统表和最终内存图，
+RISC-V 确定运行时地址并接管 SBI 或 UART。此入口要求 S-mode、EFI 恒等映射、
+有效设备树与 RISC-V Boot Protocol。非零直接映射偏移需要固件支持运行时地址转换。
+
+RISC-V 构造 `SetVirtualAddressMap` 参数时，以最终 EFI 内存图中每个描述符的 `EFI_MEMORY_RUNTIME` 属性选择条目。RISC-V 在退出启动服务前核对运行时 MMIO 和端口空间的设备类型、地址冲突、`no-map` 排除区及页表帧预算。退出成功后以同一次内存图创建可读写、不可执行的设备映射，普通 MMIO 留给设备驱动。对选中的 MMIO 和 MMIO 端口空间使用设备地址映射，其他条目使用内存地址映射。保留固件描述符的步长与扩展字段，并从可分配 RAM 和可回收 initramfs 中排除运行时页。
+
+RISC-V 退出 Boot Services 前核对最终内存图。读取 EFI 描述符时先按 4 KiB 页校验页数和物理末地址；页数换算或末地址溢出时返回 `EFI_COMPROMISED_DATA`。Sv39 的每段映射必须完整落在同一规范地址半区，预检和实际建表共用这项检查。平坦地址配置若能恒等访问系统表及全部运行时区域，可继续使用物理运行时地址；需要地址转换时先检查固件 `EFI_RT_PROPERTIES_TABLE` 的支持位。RISC-V 的内核恒等映射和独立 KImage 映射均按实际占用页校验。链接地址与装载地址不同时，独立映射也只覆盖映像实际占用的页，保留随后可能属于设备或 `no-map` 的页。ESP 回退文件缺失可继续启动；设备和卷错误应在交接前返回加载器。
+
+RISC-V EFI 在退出启动服务前确认启动 hart 对应逻辑 CPU 0；没有固件拓扑时，单核回退使用实际启动 hart ID。入口切换私有栈时短暂屏蔽中断，调用固件启动服务时启用 SIE，保留固件陷阱向量和 sscratch。退出服务成功后立即屏蔽本地中断，并使用 PC 相对地址把 stvec 指向内核的启动异常向量，再写入内核 sscratch。进入链接虚址后重新安装虚址形式的 stvec。退出前核对内核和逐处理器虚址与 RAM 映射的区间；映像装载地址偏离平坦链接地址时，链接地址可能已被 RAM 的恒等映射占用。启动服务仍可用时，载荷或静态资源准备失败应通过原 `FirmwareBootContext` 释放此前取得的 EFI 页，并将错误返回加载器。每次预检以该次原始 EFI 描述符核对 `earlycon` 的设备所有权。确认的 UART 页先记入候选内存图，再计算拆分后的 RAM 映射和 UART 别名的页表预算。UART 映射无法放入预算时，在退出服务前回退到保留原内存图的 SBI 方案。退出后才访问已选设备，实际建表消费已验证的映射序列。
+
+使用 `cargo xtask axloader test qemu --target riscv64-unknown-uefi` 复现
+`.github/ci/checks/boot.toml` 中的 `test-axloader-riscv64-efi`。
+默认使用 ostool 缓存的 RISC-V EDK II，可成对传入 `--firmware-code` 和
+`--firmware-vars` 复核其他固件。若内核在解析固件设备树时返回
+`EFI_COMPROMISED_DATA`，在 `efi_pe_entry` 对照 `sp` 与设备树物理范围。
+部分固件的启动栈紧邻设备树。axloader 自重定位后切到映像内的 128 KiB 栈，
+仅在返回固件时恢复原栈。
+两个内核的构建配置位于 `bootloader/axloader/test-payloads/`，
+由 axloader 测试入口读取 ArceOS 构建返回的 ELF 路径。
+EDK II 从 ESP 加载 `EFI/BOOT/BOOTRISCV64.EFI`，axloader 读取同目录下的
+`kernel.elf`。检查各运行目录的 `serial.log`，对照 `elf_loaded` 与内核
+`VM Load`。平坦地址用例须看到零装载偏移、命令行、启动资源和 initramfs
+验证通过并进入应用。高地址用例根据固件实际分配的物理地址核对非零偏移、
+UART 的恒等映射与直接映射，以及切换页表后调用 `GetTime` 得到的
+`UEFI_RUNTIME_SERVICES_PASSED`。重定位拒绝用例将写入目标指向内核私有启动栈。
+须先看到内核返回 `kernel_entry_returned: LOAD_ERROR`，随后由固件报告
+`Load Error` 并执行关机脚本。装载器解析 ELF 失败不算验证了内核拒绝路径。
+
+预检前采集平台资源。x86_64 从 APIC 寄存器确定 LAPIC 地址，LoongArch 记录原生 EFI
+栈的恒等映射区间。固定保留区只裁剪可用 RAM，设备窗口检查固件归属和排除页。
+若退出时 map key 失效，先丢弃旧计划和串口候选，再申请工作区。
+`MappingPlanBusy` 表示上一份计划尚未释放，检查重试前的 `drop` 顺序。
+执行阶段先登记 DTB 副本和逐核区域，再用冻结的请求建表。检查
+`finish_table_allocation()` 在切换页表前只登记 `ram::used_range()`，预算尾部仍为 `Free`。
+建表失败时检查页表预算与索引冲突。串口硬件初始化失败时按各架构的后备策略处理。
+
+若 axloader 在 `elf_loaded` 之前拒绝 RISC-V 或 LoongArch64 内核，先确认
+`efi_pe_entry` 落在可执行段的文件数据内，再检查 `__rela_dyn_begin` 到
+`__rela_dyn_end` 的范围。以装载段的文件偏移和虚址核对 RELA 节，确保每个装入
+内存的节都对应表内完整的 ELF64 RELA 记录。保留符号表，避免使用 `--strip-all`。
+
+排查 EFI 表访问故障时，在每次退出服务前核对系统表与运行时服务表的完整范围。
+以选定的 `RuntimeAddressing` 检查跨描述符边界的物理归属、`no-map` 排除页和最终地址翻译。
+沿 MAT 细分区间，逐段比对冻结请求的 `PteConfig.cache`、读写和执行权限与清单的 `MemoryMapping`。
+配置表数组仍需保留，原始 DTB 在切换前复制。x86_64 的运行时地址采用最终高地址别名。
+LoongArch 只检查 DMW 段的覆盖范围、缓存类型及 PLV0 访问权限。
+
+x86_64 多核启动在保留低地址 RAM 之前，从可写的普通空闲 RAM 认领
+`[0x8000, 0x9000)`。串口内存清单应显示该页为 `Boot`，四核测试还需验证三个次核的初始化日志。
+固件原有的 `Reserved` 页不允许用作跳板。单核不认领此页。
+次核跳板通过 32 位寄存器加载 CR3。多核启动时核对 `BootAllocations.tables.start`，
+它是放置 DTB 副本和逐核区后的根页表物理地址，必须小于 4 GiB。
+根页可位于 `0xffff_f000`，下级页表可以跨过 4 GiB 边界。
+
+预检要求 EFI 加载的 initramfs 整页范围连续由非运行时 LoaderData 覆盖。EFI 可以为这次分配中的相邻页报告不同属性，覆盖检查跨描述符进行。
+
+RISC-V 在每次退出预检中解析 EFI Runtime 描述符的缓存能力。运行时 RAM 支持 WB 时采用普通 RAM 映射；仅支持 UC 时需要 T-Head MAE 的不可缓存 RAM 映射。运行时 MMIO 保持不可缓存设备映射。若固件只提供当前页表无法表达的缓存属性，预检返回 EFI_UNSUPPORTED。运行时 RAM 使用 FirmwareRuntime 表达归属，MemoryMapping 持有缓存和访问权限。RISC-V 的恒等映射、直接映射和正式页表消费同一属性，预检调用 `visit_boot_mappings()` 生成请求，建表按 `MappingPlan` 中保存的顺序安装映射。构建 T-Head 平台时启用 axplat-dyn/thead-mae，使两套页表使用同一种 PTE 编码。
+
+`GetMemoryMap()` 广告运行时区域的缓存与保护能力。运行时 RAM 只按 EFI Memory Attributes Table（MAT）的 RO、XP 设置逐页权限。没有 MAT 条目覆盖的运行时描述符使用可读、可写、可执行的兼容映射。设备窗口可读写并保持页表的不可执行策略。
+
+只从根节点的直接子节点定位 `/reserved-memory`。其他路径可以使用同名节点。
+FDT 静态 `reg` 中长度为零的元组是空占位，不占用 RAM；非空元组仍校验长度、溢出并按页保护。
+内存保留块中非终止的零长度 `memreserve` 同样跳过，但须继续读取后续非空条目；
+只有地址和大小同时为零才终止，接收端的结构预校验和实际保留使用相同规则。
+`reserve_static_memory()` 先检查设备树的完整结构，再按地址合并 `memreserve` 和静态 `reg`，
+并与已有内存图合并，容量以最终描述符计。`no-map` 排除区仍独立检查，普通保留区不会把相邻的
+排除区之间的地址变成 `no-map` 页。统一内存清单记录完整的 `no-map` 区间，包括原始清单的空洞，使平台固定 RAM 和 MMIO 补齐条目时保留这些排除区。
+检查运行期物理内存清单时，一段 RAM 中的 128 个独立排除区可留下 129 个片段。
+`axplat-dyn` 和 `ax-hal` 的容量按裁剪后的内存图及平台固定 RAM、MMIO 边界计算。
+直接启动的 `/memory/reg` 同样可能包含 U-Boot 未使用的 RAM bank，
+`append_fdt_ram()` 通过 `fdt_ram()` 读取内存段，跳过空范围和溢出的区间；
+启动内存规划在建立页表前扣除 `no-map` 页。
+停在 `Mapping early memory regions...` 且没有首个 RAM 映射时，检查该阶段是否因
+空 bank 拒绝而提前 panic；QEMU 会重写传入 DTB 的内存节点，复现时须在内核入口
+确认实际 `reg` 内容。
+
+`NoMapRegions::current()` 只解析排除区，不能提前要求固件传入的 DTB 自身可映射：
+U-Boot 可能把它放在 framebuffer 的 `no-map` 区内。启动规划先校验并预留 RAM 副本的区间，
+`fdt::save_fdt()` 按该区间复制输入并发布新地址。随后初始化页表分配器并建立内核页表。
+必须保留原有 `no-map` 排除，不能通过删除保留区来兼容启动。
 
 Axvisor 中最后可见的 `Setting up table registers...` 或部分 `MMU Entry point...`
 不证明 guest 停在 MMU 指令。虚拟 UART 可能保留尚未输出的字节，guest 却已进入
@@ -341,6 +463,10 @@ BUSY/TXFF，且 entry/exit 仍增长，先核对重复初始化及发送使能�
 地址重绑重新初始化硬件。不要通过增加 timeout、丢弃输出或降低 vCPU 负载
 处理这一所有权错误，也不要在 SCTLR.M 开启到重定位之间新增串口探针。
 
+## AArch64 Linux Image 装载范围
+
+AArch64 的 `_head` 必须用 `__kernel_code_end - _head` 填写 Linux `Image` 头的 `image_size`，让内核段覆盖 `.bss`、CPU0 启动栈和页对齐末端。Linux arm64 kexec 把 initrd 放在 `kernel + image_size`；若该字段像基线一样止于 `_edata`，initrd 会落入新内核的 BSS 或启动栈，接收端在建立内存图时冲突。`__kernel_code_end` 由 `platforms/someboot/src/ld/bss.ld` 在 `.bss` 的 CPU0 栈和页对齐之后定义，字段位于 `platforms/someboot/src/arch/aarch64/head.rs`，与 Linux `arch/arm64/kernel/image.h` 的 `_end - _text` 内核大小约定一致。主 CI 通过 `platforms/someboot/tests/direct_boot_handoff_contract.rs` 与 `scripts/axbuild/src/starry/build.rs` 中的 `validate_aarch64_image_artifact()` 自动校验该头部契约。
+
 ## GICv3 ITS 挂起表
 
 `somehal::arch::gic::its::GicItsProvider::new` 必须为每个 redistributor 分配独立且按 64 KiB 对齐的 LPI pending table。`GICR_PENDBASER` 只保存物理地址位 `[51:16]`；即使 16 位 INTID 只需要 8 KiB 位图，也不能采用 8 KiB 步长。只对齐整个分配会让多个 CPU 的挂起表地址被截断为同一地址。按 [Linux v7.1 的 `LPI_PENDBASE_SZ`](https://github.com/torvalds/linux/blob/v7.1/drivers/irqchip/irq-gic-v3-its.c) 将每张表向上对齐，并检查总分配长度的乘法溢出。
@@ -352,6 +478,12 @@ SMP4、ITS、NVMe 测试停滞时，先采样各核调用栈和实际中断标�
 - 只枚举固件标为可用的处理器节点。没有 `status` 表示可用，`okay` 或 `ok` 表示可用，`disabled` 必须跳过。
 - 扁平设备树 `reg` 硬件线程标识保持为固件处理器标识，再单独映射到连续逻辑标识。VisionFive2 的 `cpu@0` 是禁用的 S7 管理硬件线程，可用 U74 为 `cpu@1` 到 `cpu@4`；完整启动应从硬件线程 1 开始并拉起 2 到 4，不能退成单处理器。
 - 释放次处理器时板卡陷入，修改 `max_cpu_num` 前先输出启动设备树的 `/cpus`。禁用或非操作系统处理器节点常导致 `cpu_on` 选择错误硬件线程。
+
+## LoongArch EFI 继承记录的运行时内存
+
+原生 EFI 入口在 `SetVirtualAddressMap` 成功后通过内核 DMW 发布 EFI 系统表，并归一化仍有效的表存储指针。EFI 函数入口沿用固件转换所得地址。StarryOS 的 LoongArch `qemu/openrc` 在内核初始化时调用 EFI `GetTime`，可用于验证离开固件恒等映射后仍能读取运行时服务表。
+
+LoongArch 固件通过硬件 DMW 访问缓存 RAM 和设备窗口。DMW 按窗口选择缓存类型和特权级，访问时绕过页表。清单中的 RO、XP 和 `no-map` 约束软件创建的映射与分配，无法为整个 DMW 提供逐页访问保护。发布 v4 继承记录时，将缓存固件运行时 RAM 编码为 `RESERVED`，将设备窗口编码为 `MMIO`。两类区间继续排除在回收分配之外。接收端通过保留的 DTB 重新应用 `no-map`。排查 `efi_handoff_seal_failed` 时，在串口按顺序确认 `ready_to_handoff`、`runtime_handoff_devices_stopped` 和目标内核输出，并检查运行时描述符能否保留原有 DMW 缓存策略。
 
 ## Banana Pi BPI-SM10（K3）
 
@@ -389,6 +521,18 @@ cargo xtask arceos test qemu --arch riscv64 --test-group cpu --test-case riscv-n
 
 在板卡配置中使用 `earlycon=xscale,mmio32,0xd4017000`，应用构建日志级别设为 `Info`，
 以便观察正式页表安装后的平台日志。QEMU 用例断言 NS16550 重绑到实际使用的高地址别名。
+
+### SBI 直接启动的 initramfs 布局
+
+若串口报告 `invalid direct boot initramfs` 和 `required mapping overlaps FDT no-map pages`，
+将诊断中的物理区间与 U-Boot 的 `Loading Ramdisk to` 和实际下发的设备树对照。
+即使应用没有指定 initramfs，构建工具也可能附带内核符号归档。
+
+当板卡服务提供的设备树用 `starry-dma-limit@200000000` 排除
+`[0x200000000, 0x300000000)` 时，可在本次板测配置的顶层设置
+`uboot_cmd = ["setenv initrd_high 0x200000000"]`，将归档放到排除区以下。
+核对归档的完整页范围位于可用 RAM，再检查 UART 重绑和应用输出。
+这个上限只适用于上述设备树布局，无需写入板卡的持久环境。UEFI 交接不使用此参数。
 
 ### 监管者中断控制器与运行时串口
 
@@ -526,6 +670,22 @@ cargo xtask starry board \
 - 体系结构启动传输前刷新启动参数或执行屏障，否则次处理器可能看到陈旧栈、页表或逐处理器数据。
 - 逻辑处理器标识与固件标识分离，LoongArch 固件标识不保证是连续数组索引。
 - 顺序不确定时对照本地 Linux LoongArch 代码，重点检查直接映射窗口、控制与状态寄存器写入、地址转换缓存填充向量、异常入口、多处理器参数交接和缓存屏障。
+
+## StarryOS LoongArch64 应用启动
+
+在 LoongArch64 上运行 StarryOS QEMU 应用时，先确认运行器是否需要传递宿主提供的 `initramfs` 或内核命令行。只要携带其中一项，当前 Ostool 就需要通过 UEFI 交接。以 [py-tui 的 QEMU 配置](../../../../apps/starry/py-tui/qemu-loongarch64.toml)为例，`uefi = true` 选择固件启动，`to_bin = true` 让构建器准备二进制镜像。单独开启 `to_bin` 不会启用固件交接。
+
+即使应用使用 NVMe 上的 Alpine 根文件系统，启动时仍可能需要 `initramfs`。[StarryOS 应用运行器](../../../../scripts/axbuild/src/starry/mod.rs)在 `run_qemu_artifact()` 中调用 [`append_backtrace_map()`](../../../../scripts/axbuild/src/execution/qemu/host_initramfs.rs)，将构建生成的内核回溯符号文件 `starryos.axbt` 和可用的 `starryos.axks` 加入归档。如果应用没有提供归档，构建器会为这些文件创建一份。因此，仅查看应用目录中是否有 `host-initramfs.toml` 无法判断能否直接启动。
+
+若出现 `direct QEMU host initramfs/cmdline handoff is unsupported for LoongArch64`，运行器在启动内核前就已拒绝直接加载。先核对实际选中的 QEMU 配置和日志中的 `host initramfs` 路径。使用 UEFI 时，Ostool 将镜像放在 EFI 系统分区的 `EFI/BOOT/BOOTLOONGARCH64.EFI`，并将归档放在同目录下的 `initramfs.cpio`。[someboot](../../../../platforms/someboot/src/efi_stub/mod.rs) 输出 `UEFI host initramfs loaded` 表示已读入归档，接下来还要检查应用是否运行成功。
+
+从仓库根目录显式选择 `py-tui` 进行验证。该命令只使用应用的 LoongArch64 QEMU 配置，实体板卡的启动方式仍由各自的板卡配置决定。
+
+```bash
+cargo xtask starry app qemu -t py-tui --arch loongarch64
+```
+
+按当前[应用用例](../../../../apps/starry/py-tui/README.md)的验收条件，确认输出包含 `PY_TUI_OK=8/8` 和 `TEST PASSED`，且命令退出码为 0。若已进入 StarryOS 但缺少这些标记，检查 `/usr/bin/run-pytui.sh` 的输出和各组测试结果。
 
 ## 查找本地 Linux 源码
 
@@ -864,15 +1024,15 @@ OUT2 与所需 IER 来源，不能为此调用完整 startup 或重设波特率�
 - 原生 `target_os = "uefi"` 的 someboot 仅装配公共模块和固件适配；Cargo 依赖和
   `build.rs` 同时排除内核入口、分页、SMP 与内核链接配置。其他目标保持原有根模块
   及符号路径。不能用反向 feature 控制模式，避免 Cargo feature 合并改变构建。
-  `handoff/uefi_protocol` 只持有编码、设备路径和 LoadFile2 回调；宿主测试在这里
-  验证真实协议逻辑，不装配 `handoff/firmware` 的服务调用、发布守卫和事务上下文。
-- `someboot::efi_stub` 在单一 `cfg_select!` 装配私有 `platform`：LoongArch 使用
-  `efi_stub/loongarch64/mod.rs`，普通固件使用 `efi_stub/firmware.rs`。前者拥有表地址
-  归一化、reset 和继承恢复；固件函数指针保持原值。生产事务位于
-  `efi_stub/loongarch64/handoff.rs`，按 `efi-handoff` 启用。通用 initramfs 发布和
-  一次领取仍在 `boot_payload/mod.rs`，保留 `boot_payload::publish` 与
-  `efi_stub::setup_service` 契约路径。
+  `someboot::handoff::load_options` 编码受交接协议约束的命令行。`efi-boot::publish`
+  持有配置表、LoadOptions 和 LoadFile2 的 EFI 发布操作，宿主测试覆盖其中的设备路径和
+  LoadFile2 回调。someboot 的 `handoff/firmware` 编排实际调用、发布和撤销事务。
+- LoongArch 的 EFI 地址别名、重置和继承入口由 `arch/loongarch64/efi` 管理。
+  `arch/loongarch64/efi/handoff.rs` 持有原生 EFI 及继承交接上下文，按
+  `efi-handoff` 启用。通用配置表、initramfs 和退出启动服务继续由
+  `someboot::source::efi` 处理。
 - `handoff::source` 在已经重定位的 EFI 入口校验交接表。直接固件启动无记录，pre-EBS 记录提供应用元数据，两者由目标执行 `ExitBootServices`。LoongArch 的 post-EBS 记录须与调用方的直映射及实际目标入口一致，之后只从本地快照取得继承数据。原生加载器撤销失败时保留镜像、未撤销的 backing 和租约，复位后才能继续发布。
+- LoongArch 原生 EFI 在固件栈和物理地址空间内完成启动预检及 `ExitBootServices`。首次尝试退出前拒绝时撤销临时配置表与资源分配，并按 EFI ABI 返回状态。退出成功后的运行时上下文通过原固件栈的一次性参数传给内核入口，再由内核的恒等映射栈执行 `SetVirtualAddressMap`。继承入口继续使用调用方保留的直映射，直接接管已退出启动服务的资源。
 - AArch64 在分页开启后记录 PSCI conduit。写入 `METHOD` 时暂时屏蔽 DAIF 对应的本地异常，写完恢复原掩码，避免异常关机重入该启动状态。次核发布仍使用已有的架构缓存维护和唤醒顺序。
 - `declare_boot_resources!` 写入 `.someboot.resources` 的无指针静态计划，退出服务前校验并预留；
   `__someboot_resources_start/end` 只界定计划元数据，不是实际资源池。无声明时不分配应用池，
@@ -890,7 +1050,9 @@ OUT2 与所需 IER 来源，不能为此调用完整 startup 或重设波特率�
 - `handoff::protocol::HandoffRecord` v4 沿用 GUID
   `7b9fa931-a25b-d043-b13c-63435428c473`，不包含固定池或 OTA 槽字段。固件活动模式
   不替换内存图；继承模式要求资源由保留的启动内存覆盖，目标及
-  initramfs 位于显式存活分配内且不覆盖不可变前缀。v3 通过版本和大小拒绝，v2 旧 GUID
+  initramfs 位于显式存活分配内且不覆盖不可变前缀。调用方镜像可以占用资源池的空余容量；
+  `HandoffRecord::validate()` 要求整个存活分配（含归档填充页）由原图的 `BootData` 覆盖，
+  且不能与 `caller_image` 重叠。v3 通过版本和大小拒绝，v2 旧 GUID
   继续明确拒绝。生产者、
   目标与 A/B 槽必须一起重建。`handoff/received/loongarch64.rs` 将完整记录复制，
   并由 `handoff/received` 保存元数据；内存图恢复属于交接消费，`boot_payload` 仅管理 initramfs。
@@ -935,10 +1097,17 @@ OUT2 与所需 IER 来源，不能为此调用完整 startup 或重设波特率�
   固件 Runtime、系统表及仍可达配置表、ACPI、MMIO、当前镜像及未消费载荷继续保留。
   EFI 配置表仍指向共享记录，不能因接收方已经复制就释放它。
 - `take_initramfs_range` 返回不可复制的 `Initramfs`，`bytes()` 借用结束后才能 `finish`。
-  消费后退役资源池内区间，普通完整页通过 `global_add_memory_compact` 返回，成功后一次性提交。
+  `finish()` 产生唯一待移交凭证 `InitramfsReclaim`。整段分配完全留在资源池时退役槽位并记录 `ReturnedToPool` 终态，公开回执仍为 `None`；
+  否则通过 `add_boot_memory()` 归还池外完整页。分配器返回非零管理量时 `complete()` 退役原分配，成功后记录
+  `Transferred` 回执；退役时发现已验证记录缺失属于不可恢复的内部不变量失败，返回错误且不记录终态或成功回执，启动方不得继续。返回 `Ok(None)` 或错误时调用 `retain()` 消费凭证并记录 `Retained` 终态，原分配
+  保持存活且本阶段不再重试。`archive_tail()` 或整段归还资源池时的退役发现记录缺失同样按内部不变量失败中止，不记录 `Retained`。丢弃凭证也记录 `Retained` 终态。保留的资源池记录用于追踪和阻止复用，
+  作为存活分配进入下一次交接，不是重试凭证。
   平台 map 冻结后不变；下一次交接只接受启动时归档范围内已归还给普通分配器的完整页。
   验收必须实际从旧镜像、
   资源池和已消费归档取得普通页并写读；分别记录原始回收字节和扣除 allocator 元数据后的管理量。
+  somehal 宿主测试以真实 `BootResourceArena` 夹具验证 `ReturnedToPool`、`Transferred` 与 `Retained` 终态；
+  隔离的 buddy-slab 分配器测试只证明分配器复用；QEMU axloader 交接用例证明该虚拟平台的真实接管路径；
+  EFI 固件路径尚未通过，这些结果都不能当作 EFI 固件验证。
 - x86 ELF 使用共同的 `HandoffSpec`。axloader 通过 `someboot::boot_resources::reserve`
   取得目标镜像的固件页，并把独占守卫交给 someboot 的 `PreparedHandoff`。
   someboot 发布 LoadOptions 和 Linux LoadFile2，axloader
@@ -1025,7 +1194,7 @@ cargo xtask clippy --package ax-driver
 
 软件包集合按实际差异调整。只修改技能文档时不需要运行静态检查。
 
-Starry 的 `apps/starry/deepseek-tui/qemu-x86_64-shell.toml`、`apps/starry/picoclaw-cli/qemu-x86_64-picoclaw-interactive.toml` 以及 eBPF `kret`、`mytrace`、`rawtp`、`upb`、`upb2` 的 x86_64 配置同样使用 `uefi = true`、`to_bin = true`。这些配置的结果判断必须晚于内核启动：CLI 等待离线检查通过标记，eBPF 常驻示例等待加载和附着后的就绪输出；就绪输出不证明探针事件已正确处理。
+Starry 的 eBPF `kret`、`mytrace`、`rawtp`、`upb`、`upb2` 的 x86_64 配置同样使用 `uefi = true`、`to_bin = true`。这些配置的结果判断必须晚于内核启动：eBPF 常驻示例等待加载和附着后的就绪输出；就绪输出不证明探针事件已正确处理。
 
 Starry `qemu/system` 在 AArch64、RISC-V 与 x86_64 上要求 xHCI 使用传统 PCI 中断时，配置 `nec-usb-xhci,id=xhci,msi=off,msix=off`。QEMU 8.2.2 的 `qemu-xhci` 不暴露 `msi`、`msix` 属性，不能把上述开关加到该模型；用 `qemu-system-aarch64 -device nec-usb-xhci,help` 核对属性。单个 `qemu/system/test-dup2` 等子用例仍继承分组设备拓扑，设备参数错误会在子用例运行前终止 QEMU。
 ## ax-cpu 的启动与客体翻译边界
@@ -1128,22 +1297,34 @@ U-Boot 回显命令在中途缺字、尾部丢失或重试内容交错时，先�
 诊断 QEMU `-initrd`、FIT ramdisk 或 UEFI/HTTP Boot 时，先区分宿主归档与
 Axvisor Linux guest 的 `ramdisk_path`。FDT `linux,initrd-start/end` 必须在
 页分配器启动前预留，按页扩展的范围也必须位于 RAM。UEFI 与 FDT 同时存在时，
-UEFI 内存图负责 RAM 分类，FDT 只补充保留区；LoongArch UEFI 入口不能再次清零
+UEFI 内存图负责 RAM 分类。FDT 保留区只覆盖已有 RAM 描述符，已有 MMIO 保留设备内存类型，内存图之外的条目留给相应设备使用。LoongArch UEFI 入口不能再次清零
 已保存交接状态的 `.bss`。若要对固件 PE zero-fill 做兜底，必须在最早的
 LoongArch EFI PE 裸入口、任何 Rust prologue 和重定位之前完成；用 PC-relative
 边界和普通 store，保留固件参数与返回栈，不能在 `kernel_entry` 的 EFI 分支
 再次清零。需要验证 zero-fill 时，可以把 PE 尾部扩成实际
 非零 raw 数据作 QEMU 对照，但该实验不单独证明真实固件违反了清零约定。
+启动规划在同一份内存清单中将 EFI、DT 和继承归档的可回收完整页登记为
+`ReclaimableInitramfs`。`phys_ram_ranges()` 包含这些直接映射的 RAM 页，
+启动分配器只取 `FREE`。LoongArch 继承接管时直接更新上一阶段可回收区域
+的归属并保留其他区间的映射属性。
+
+核对 `plan_archive()` 的完整页范围。x86_64 的低 2 MiB，以及 LoongArch 直接和原生 EFI
+启动时的低 256 MiB，在解包后也不能加入普通分配器。只要完整页与固定保留范围相交，
+整个归档仍可解包，但清单中不应出现对应的 `RECLAIMABLE`，且 `Initramfs::finish()`
+必须返回 `None`。LoongArch 继承启动使用交接记录中的原始分配。退出 EFI 启动服务
+失败时应保留暂存记录，只有成功候选能在 `execute_primary()` 中发布归档并清理暂存状态。
+
 可回收归档属于物理 RAM，但在解包完成前仍须排除在
 启动分配器之外。UEFI/HTTP 镜像必须在 `ExitBootServices` 前完成读取和校验。
 UEFI 配置表和 ESP cmdline 含内部 NUL 时必须拒绝，不能静默截断启动参数。
 内置归档通过同一解包器，但不能代替外部传输验证。
-若阶段标记已确认内存图读取完成、但 KImage 登记失败，先打印实际映像末尾、
-物理占用范围与页表映射范围。物理占用只能按实际末尾扩到必要页，不能按
-2 MiB 映射粒度扩大后覆盖相邻 ACPI/Reserved/BootData；`kimage_range()`
-与 `kimage_mapping_range()` 的消费者必须区分占用、回收、handoff 和页表用途。
-合成图应覆盖非 2 MiB 对齐的映像及末尾紧邻的保留页、外部归档，并证明旧扩张
-会 Conflict、新占用可插入且保留项不变。实机 KImage 错误先用不经过 stdio、
+核对 KImage 时同时看镜像实际末尾、物理占用范围和页表映射范围。
+`kimage_range()` 的占用和 `kimage_mapping_range()` 的镜像别名都应止于镜像末页的结束地址。
+大页只用于范围内部满足对齐和长度的部分。若把映射长度向上扩至 2 MiB 的倍数，
+相邻设备或固件页可能多出可写、可执行的别名，邻接的 `no-map` 页也可能令预检失败。
+用非 2 MiB 对齐的镜像及紧邻的保留页、外部归档检查区间归属。
+将 `no-map` 放在镜像末页之后时应能启动，排除页与镜像相交时必须拒绝。
+实机 KImage 错误先用不经过 stdio、
 堆或 CPU-local 的 earlycon 输出 Conflict/Capacity 及区间，再终止；std panic
 自身可能发生次生异常并掩盖原始错误。
 启动 UART 窗口以整页为单位检查。已有 MMIO 页通过保护范围检查后可以复用。
@@ -1159,10 +1340,11 @@ someboot 和操作系统分配器，遇到固件先前分配的交集时拒绝�
 LoongArch 固件可能把 UART 页包在大块 `Reserved` 中，QEMU 也可单独提供 `Mmio`。
 3A6000 实板提供 ACPI，缺少 DTB 和 SPCR。该固件把低地址设备窗口
 `0x10000000..0x20000000` 标为 `RUNTIME_SERVICES_DATA`，属性为 `UNCACHEABLE | RUNTIME`。
+运行时映射和启动串口预检使用同一识别规则。内存图附带的 RO、RP、XP 能力位不影响该窗口的设备归类。
 UART0 位于手册定义的芯片配置寄存器页 `0x1fe00000..0x1fe01000`，启动参数为
 `earlycon=ns16550,mmio,0x1fe001e0`。在该页没有 RAM 或受保护表数据交集时，精确的原始
-EFI 描述符与寄存器布局允许沿用非缓存 DMW。原内存图的 `Reserved` 处置和 EFI 运行时映射
-均保留。缺少这份原始描述符时，继承路径只依据已验证快照和已知设备页判定。
+EFI 描述符与寄存器布局允许沿用非缓存 DMW。窗口保持设备内存归属，并从分配器排除。
+缺少这份原始描述符时，继承路径只依据已验证快照和已知设备页判定。
 其 DSDT `\_SB.COMA` 供运行时枚举。用原有 `http-boot` 用例验证命令行回显、
 UART0 重绑和 `Hello, world!`。
 [Loongson 3A6000 用户手册（§3.1、§15.1）](https://www.loongson.cn/uploads/images/2024072510054986439.Loongson3A6000%20user%20book_V1.2.pdf#page=169)
@@ -1221,6 +1403,7 @@ somehal 完成报到、放行、逐核绑定和本地 IRQ 初始化后，再调�
 AArch64 的 Linux `Image` 同时保留 `-kernel` 入口和 EFI PE/COFF 入口。EFI 路径在固件原栈、
 原异常级和原地址空间准备资源、读取 RNG、执行 `ExitBootServices`，并完成运行时映射交接。
 PE 入口先用汇编保留固件参数并完成重定位，再进入 Rust，避免编译器生成的栈保护前序代码读取尚未修正的 GOT。
+重定位表校验失败时，PE 入口恢复固件栈并返回 `EFI_LOAD_ERROR`，此时尚未调用 Boot Services。
 交接后才屏蔽本地 IRQ、切换栈或异常级，随后安装 someboot 异常向量。`finish_primary` 建立
 启动内存图和逐核保留区。`__someboot_main` 进入最终映射后，由 somehal 登记保留的运行时表。
 AArch64 保持独立的两条 EFI EL2 到 EL1 启动验证。DTB 用例关闭 ACPI，检查原有交接顺序。
@@ -1304,3 +1487,31 @@ SMP 的 `task-stack-guard-page` 保留跨核创建与迁移，但按 QEMU profil
 所有权在主核 0 触发故障。先用 `ax_console_flush()` 排空说明输出，再屏蔽该核
 本地 IRQ，使普通 worker/IRQ 不能与紧急接管竞争；同步 page fault 仍可发生。
 紧急输出允许有界接管失败，不能靠增加重试预算、睡眠或放宽正则稳定该用例。
+
+
+## RK3588 共享 DMA 与动态 NC
+
+核对 DTB 上启用的 `/reserved-memory` 节点和每个静态 `reg` 区间。
+`someboot` 将禁映要求记为 `MemoryMapping::NoMap`，`axplat-dyn` 发布
+`RESERVED | NO_MAP`。分别核对启动映射、最终直映和分配器，确保三者
+都排除这些页。LoongArch DMW 的硬件访问能力不能由页表证明。
+
+不声明板级固定 DMA32 池。诊断时对照真实 DTB、固件保留区、someboot
+启动映射清单和 ax-mm 最终直映。AArch64 的启动页表只用于过渡，
+为次核保留的最小页表和 EL1 空低地址页表也要计入启动内存预算。
+使用 4 KiB 页时，最终直映中可分配和可回收的 RAM 叶最大为 2 MiB。
+普通共享页保持 WB，非一致设备用实际
+缓存维护。只有完整独占的受管直映叶可动态转换为 Normal-NC。核对所有仍可
+使用 kernel root 的 CPU、缓存 PoC、BBM/TLB 确认，以及 NC 到 WB 恢复后
+才返还 Buddy 的顺序。验收还要分别确认设备可达性和真实停机，不以缓存属性、
+QEMU 或实际分配到低地址作为替代证明。见
+[共享 DMA 设计](../../../../docs/design/dma-coherent-remap.md)。
+
+排查 AArch64 次核在开启 MMU 后挂起时，先看启动记录中的过渡根/最终根及低 PC、
+高 PC、低栈、高栈、每 CPU metadata 的实际可达范围。过渡根只映射永久镜像和
+每 CPU 区，两者都有终跳所需的低、高入口；EL1 在过渡时两个寄存器共享一个根，
+因此四个窗口的低 48 位页表索引不能重叠。高地址入口先切到最终内核根与 EL1
+空下根，再调用通用启动逻辑；EL2 只有内核根。不要为恢复日志而向次核根添加 UART、
+普通 RAM 或固件表。验证要覆盖 EL1 和 EL2 SMP、EFI 与设备树启动、晚启动次核
+首次访问每 CPU 数据；`POST_PAGING` 发布旧启动根退役只是一项前提，不替代后续
+跨核失效确认。

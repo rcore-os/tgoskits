@@ -88,13 +88,7 @@ const FIRMWARE_FILES: &[FirmwareFile] = &[
 
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 /// Read `path` and return its bytes if they match `expected_sha256`.
@@ -120,11 +114,9 @@ fn download(file: &FirmwareFile) -> Vec<u8> {
     let mut resp = ureq::get(&url)
         .call()
         .unwrap_or_else(|e| panic!("failed to GET {url}: {e}"));
-    let mut bytes = Vec::new();
-    use std::io::Read;
-    resp.body_mut()
-        .as_reader()
-        .read_to_end(&mut bytes)
+    let bytes = resp
+        .body_mut()
+        .read_to_vec()
         .unwrap_or_else(|e| panic!("failed to read body of {url}: {e}"));
     let actual = sha256_hex(&bytes);
     assert!(

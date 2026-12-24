@@ -48,6 +48,24 @@ fn nested_scope_keeps_the_outer_count() {
 }
 
 #[axtest::axtest]
+fn deallocations_are_counted_separately_from_allocations() {
+    let scope = AllocAuditScope::enter();
+    allocate_once();
+    let counts = scope.finish_counts();
+    assert_eq!(counts.allocations, 1);
+    assert_eq!(counts.deallocations, 1);
+
+    // A block released after the scope ended must not be counted as freed
+    // while it was still live.
+    let scope = AllocAuditScope::enter();
+    let kept = black_box(Box::new(0u64));
+    let counts = scope.finish_counts();
+    assert_eq!(counts.allocations, 1);
+    assert_eq!(counts.deallocations, 0);
+    drop(kept);
+}
+
+#[axtest::axtest]
 fn scope_ending_on_one_cpu_keeps_counting_on_another() {
     // Scope A (this task) and scope B (a peer on another CPU) overlap, and A
     // ends first: an allocation B makes afterwards must still be counted.

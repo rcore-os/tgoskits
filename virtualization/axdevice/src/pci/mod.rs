@@ -45,12 +45,13 @@ pub use msix::{
     MSIX_MESSAGE_CONTROL_FUNCTION_MASK, MSIX_PBA_OFFSET, MSIX_TABLE_ENTRY_SIZE, MSIX_TABLE_OFFSET,
     MsixState, MsixTableEntry, msix_capability_spec,
 };
-pub use root::{PciBarRoute, PciRootState};
+pub use root::{PciBarRoute, PciConfigWriteChange, PciRootState};
 pub(crate) use runtime::PciBindingLease;
 pub use runtime::{
-    BarAssignment, EndpointIrqTransitionPermit, EndpointRouteToken, PciBarAccess, PciBarRevision,
-    PciCommandRevision, PciCommandState, PciConfigReadEffect, PciConfigWriteEffect,
-    PciEndpointContext, PciFunction, PciRootBinding, PciRootBindingKey,
+    BarAssignment, EndpointIrqTransitionPermit, EndpointRouteToken, PausedPciWrite, PciBarAccess,
+    PciBarRevision, PciCommandRevision, PciCommandState, PciConfigReadEffect, PciConfigWriteEffect,
+    PciDirectChange, PciEndpointContext, PciFunction, PciOwnedConfigWrite, PciRootBinding,
+    PciRootBindingKey,
 };
 pub(crate) use topology::PciTopologyBuilder;
 pub use topology::{ResolvedPciBar, ResolvedPciFunction, ResolvedPciTopology};

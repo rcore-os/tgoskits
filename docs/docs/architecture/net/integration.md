@@ -18,7 +18,7 @@ sidebar_label: "系统集成"
 | `os/StarryOS/kernel/src/file/packet.rs` | `AF_PACKET`、`sockaddr_ll`、packet socket ioctl 和模拟 ARP reply |
 | `os/StarryOS/kernel/src/file/netlink.rs` | `RTM_GETLINK/GETADDR/GETROUTE` 查询和 IPv4 `RTM_NEWADDR/DELADDR` 更新 |
 | `os/StarryOS/kernel/src/syscall/net/opt.rs` | `getsockopt()`/`setsockopt()`，包括 `SO_BINDTODEVICE` |
-| `os/StarryOS/kernel/src/pseudofs/proc.rs` | `/proc/net/arp`、`/proc/net/dev` 等 procfs 视图 |
+| `os/StarryOS/kernel/src/pseudofs/proc/system.rs` | `/proc/net/arp`、`/proc/net/dev` 等 procfs 视图 |
 | `net/ax-net/src/lib.rs` | `init_network()`、唯一 protocol executor、Wi-Fi transaction、`init_vsock()`、public facade |
 | `net/ax-net/src/config.rs` | `NetworkConfig`、`InterfaceInfo`、`InterfaceId`、`DeviceBinding` 等跨系统数据模型 |
 
@@ -155,7 +155,7 @@ API 层只做语言级或 POSIX 风格的入口适配。具体协议状态、端
 
 | 上层操作 | `ax-net` 入口 | 说明 |
 | --- | --- | --- |
-| `socket(AF_INET, SOCK_STREAM)` | `Socket::Tcp(TcpSocket::new())` | 创建 TCP socket，加入统一 socket facade |
+| `socket(AF_INET, SOCK_STREAM)` | `TcpSocket::new()?.into()` | 创建 TCP socket，流缓冲区分配失败沿现有错误转换返回 `ENOMEM`；成功后加入统一 socket facade |
 | `connect()` | `SocketOps::connect()` | TCP/UDP/raw 各自根据地址族和 route decision 处理 |
 | `bind()` | `SocketOps::bind()` | 绑定本地地址时可推导 `DeviceBinding` |
 | `poll()` / `select()` / `epoll()` | `SocketOps::poll()` | 查询 readiness 并注册 waker |

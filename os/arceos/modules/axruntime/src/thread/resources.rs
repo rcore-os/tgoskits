@@ -173,16 +173,27 @@ pub(super) fn allocate_runtime_stack(request: StackRequest) -> Result<StackHandl
     }
 }
 
+fn heap_stack_layout(request: StackRequest) -> Result<Layout, RuntimeStatus> {
+    // INITIAL_STACK_SIZE covers only the bytes reserved by TaskContext::init.
+    // The caller must ensure that usable_size also accommodates the entry
+    // function and its callees, since this check cannot account for their stack use.
+    if request.usable_size <= ax_hal::context::TaskContext::INITIAL_STACK_SIZE {
+        return Err(RuntimeStatus::InvalidArgument);
+    }
+    Layout::from_size_align(request.usable_size, request.alignment.max(16))
+        .map(|layout| layout.pad_to_align())
+        .map_err(|_| RuntimeStatus::InvalidArgument)
+}
+
 fn allocate_heap_stack(request: StackRequest) -> Result<StackHandle, RuntimeStatus> {
-    let layout = Layout::from_size_align(request.usable_size, request.alignment)
-        .map_err(|_| RuntimeStatus::InvalidArgument)?;
+    let layout = heap_stack_layout(request)?;
     let stack = super::allocation::try_box(core::mem::MaybeUninit::<RuntimeStack>::uninit())?;
     super::allocation::allocation_point()?;
     let pointer = ax_alloc::global_allocator()
         .alloc(layout)
         .map_err(map_alloc_status)?;
     let base = pointer.as_ptr() as usize;
-    let Some(usable_top) = base.checked_add(request.usable_size) else {
+    let Some(usable_top) = base.checked_add(layout.size()) else {
         ax_alloc::global_allocator().dealloc(pointer, layout);
         return Err(RuntimeStatus::InvalidArgument);
     };
@@ -435,4 +446,31 @@ pub(crate) fn snapshot_current_execution(
         Ok(())
     })
     .map_err(|_| HandoffError::Unavailable)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heap_stack_leaves_room_below_the_frame_and_aligns_the_top() {
+        let request = StackRequest {
+            usable_size: ax_hal::context::TaskContext::INITIAL_STACK_SIZE,
+            alignment: 8,
+            guard_size: 0,
+        };
+        assert_eq!(
+            heap_stack_layout(request),
+            Err(RuntimeStatus::InvalidArgument)
+        );
+
+        let layout = heap_stack_layout(StackRequest {
+            usable_size: 4097,
+            ..request
+        })
+        .unwrap();
+        assert!(layout.size() >= 4097);
+        assert!(layout.align().is_multiple_of(16));
+        assert!(layout.size().is_multiple_of(16));
+    }
 }

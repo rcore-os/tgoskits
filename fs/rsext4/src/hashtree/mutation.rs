@@ -10,7 +10,7 @@ use crate::{
         update_ext4_dirblock_csum32, update_ext4_dx_checksum, verify_ext4_dirblock_checksum,
     },
     crc32c::ext4_superblock_has_metadata_csum,
-    dir::{FileName, MountedDirectoryRead},
+    dir::{DirectoryEntryToInsert, DirectoryInsertion, FileName, MountedDirectoryRead},
     disknode::Ext4Inode,
     endian::{DiskFormat, read_u16_le, read_u32_le, write_u16_le, write_u32_le},
     entries::{
@@ -73,10 +73,14 @@ pub(crate) fn insert_indexed_directory_entry<B: BlockIo>(
     device: &mut Jbd2Dev<B>,
     parent_ino: InodeNumber,
     parent_inode: &mut Ext4Inode,
-    child_ino: InodeNumber,
-    child_name: FileName<'_>,
-    file_type: u8,
+    entry: DirectoryEntryToInsert<'_>,
+    progress: &mut DirectoryInsertion,
 ) -> Ext4Result<()> {
+    let DirectoryEntryToInsert {
+        inode: child_ino,
+        name: child_name,
+        file_type,
+    } = entry;
     let manager = HashTreeManager::new(fs.superblock.s_hash_seed);
     let indexed_inode = *parent_inode;
     let (search, path) = {
@@ -130,6 +134,7 @@ pub(crate) fn insert_indexed_directory_entry<B: BlockIo>(
         fs.datablock_cache
             .modify_metadata(device, physical_block, |data| {
                 data.copy_from_slice(&updated);
+                *progress = DirectoryInsertion::Installed;
             })?;
         fs.datablock_cache.flush_metadata(device, physical_block)?;
         return fs.touch_parent_dir_for_entry_change(device, parent_ino);
@@ -138,6 +143,7 @@ pub(crate) fn insert_indexed_directory_entry<B: BlockIo>(
     split_leaf_and_insert(
         fs,
         device,
+        progress,
         LeafSplitRequest {
             manager: &manager,
             parent_ino,
@@ -161,10 +167,14 @@ pub(crate) fn make_indexed_directory<B: BlockIo>(
     device: &mut Jbd2Dev<B>,
     parent_ino: InodeNumber,
     parent_inode: &mut Ext4Inode,
-    child_ino: InodeNumber,
-    child_name: FileName<'_>,
-    file_type: u8,
+    entry: DirectoryEntryToInsert<'_>,
+    progress: &mut DirectoryInsertion,
 ) -> Ext4Result<()> {
+    let DirectoryEntryToInsert {
+        inode: child_ino,
+        name: child_name,
+        file_type,
+    } = entry;
     let block_size = fs.block_size();
     if fs.inode_size(parent_inode) != block_size as u64 || !parent_inode.is_dir() {
         return Err(Ext4Error::corrupted().with_operation("htree:make_indexed_geometry"));
@@ -240,6 +250,9 @@ pub(crate) fn make_indexed_directory<B: BlockIo>(
         return Err(Ext4Error::corrupted().with_operation("htree:make_indexed_balance"));
     }
 
+    // Several images and the parent mapping must agree before publication
+    // can be proven. Interrupted growth stays unknown until owner rollback.
+    *progress = DirectoryInsertion::Unknown;
     let mut updated_parent = *parent_inode;
     let (left_logical, left_physical) =
         append_directory_block(fs, device, parent_ino, &mut updated_parent)?;
@@ -309,6 +322,7 @@ pub(crate) fn make_indexed_directory<B: BlockIo>(
         Ext4InodeMetadataUpdate::parent_dir_change(),
     )?;
     *parent_inode = updated_parent;
+    *progress = DirectoryInsertion::Installed;
     Ok(())
 }
 
@@ -350,6 +364,7 @@ fn make_root_block(
 fn split_leaf_and_insert<B: BlockIo>(
     fs: &mut Ext4FileSystem,
     device: &mut Jbd2Dev<B>,
+    progress: &mut DirectoryInsertion,
     request: LeafSplitRequest<'_>,
 ) -> Ext4Result<()> {
     let LeafSplitRequest {
@@ -409,9 +424,12 @@ fn split_leaf_and_insert<B: BlockIo>(
             device,
             parent_ino,
             parent_inode,
-            child_ino,
-            child_name,
-            file_type,
+            DirectoryEntryToInsert {
+                inode: child_ino,
+                name: child_name,
+                file_type,
+            },
+            progress,
         );
     }
     let insert_at = parent_frame
@@ -438,6 +456,9 @@ fn split_leaf_and_insert<B: BlockIo>(
         .as_ref()
         .clone();
 
+    // Several images and the parent mapping must agree before publication
+    // can be proven. Interrupted growth stays unknown until owner rollback.
+    *progress = DirectoryInsertion::Unknown;
     let mut updated_parent = *parent_inode;
     let (new_logical, new_leaf_block) =
         append_directory_block(fs, device, parent_ino, &mut updated_parent)?;
@@ -481,7 +502,12 @@ fn split_leaf_and_insert<B: BlockIo>(
     }
 
     fs.datablock_cache
-        .modify_metadata(device, old_leaf_block, |data| data.copy_from_slice(&left))?;
+        .modify_metadata(device, old_leaf_block, |data| {
+            data.copy_from_slice(&left);
+            if target_hash < hash2 {
+                *progress = DirectoryInsertion::Installed;
+            }
+        })?;
     fs.datablock_cache
         .modify_new_metadata(device, new_leaf_block, |data| {
             data.copy_from_slice(&right);
@@ -500,6 +526,7 @@ fn split_leaf_and_insert<B: BlockIo>(
         Ext4InodeMetadataUpdate::parent_dir_change(),
     )?;
     *parent_inode = updated_parent;
+    *progress = DirectoryInsertion::Installed;
     Ok(())
 }
 

@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TGOS 适配计划 v1",
+  "description": "只描述适配目标、事实、依赖和验收条件。文本仅供展示，均不执行。运行状态、资源租约、审批和界面布局另存。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "plan_id", "revision", "target", "goal", "routes", "facts", "steps"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "plan_id": { "$ref": "#/$defs/id" },
+    "revision": { "type": "integer", "minimum": 1 },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "preset", "identity"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "kind": { "enum": ["qemu", "board"] },
+        "preset": { "$ref": "#/$defs/id" },
+        "identity": { "$ref": "#/$defs/text" }
+      }
+    },
+    "goal": { "$ref": "#/$defs/text" },
+    "routes": {
+      "description": "候选路径可组合。资料不全时保留分支，不能据此推定设备缺驱动。",
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "enum": ["R0", "R1", "R2", "R3", "R4"] }
+    },
+    "facts": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "status", "source"],
+        "properties": {
+          "id": { "$ref": "#/$defs/id" },
+          "status": { "enum": ["supported", "missing", "unknown", "not_required"] },
+          "source": { "$ref": "#/$defs/text" }
+        }
+      }
+    },
+    "stages": {
+      "type": "array",
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["id", "title"],
+        "properties": {
+          "id": { "$ref": "#/$defs/id" },
+          "title": { "$ref": "#/$defs/text" }
+        }
+      }
+    },
+    "steps": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "title", "needs", "requires", "acceptance"],
+        "properties": {
+          "id": { "$ref": "#/$defs/id" },
+          "title": { "$ref": "#/$defs/text" },
+          "stage": { "$ref": "#/$defs/id" },
+          "replaces": { "$ref": "#/$defs/refs" },
+          "needs": {
+            "$ref": "#/$defs/refs",
+            "description": "依赖的步骤 ID。计划允许前向引用，不允许环。"
+          },
+          "requires": {
+            "$ref": "#/$defs/refs",
+            "description": "启动前必须已有 supported 证据的事实 ID。未满足的依赖可列入计划，补证据后提升 revision。"
+          },
+          "acceptance": { "$ref": "#/$defs/text" }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "id": { "type": "string", "pattern": "^[a-z][a-z0-9_-]*$" },
+    "text": { "type": "string", "pattern": "\\S" },
+    "refs": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/id" }
+    }
+  }
+}

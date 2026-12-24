@@ -15,7 +15,8 @@ use std::{
 };
 
 use dma_api::{
-    DmaAllocHandle, DmaConstraints, DmaDirection, DmaError, DmaMapHandle, DmaOp, InFlightDma,
+    DeviceDma, DmaAllocHandle, DmaConstraints, DmaDirection, DmaError, DmaMapHandle, DmaOp,
+    InFlightDma,
 };
 use irq_framework::{HwIrq, IrqDomainId, IrqId};
 use rdif_block::{
@@ -26,7 +27,7 @@ use rdif_block::{
 };
 
 use super::{device::create_cpu_channels, *};
-use crate::os::{BlockIrqOutcome, BlockIrqRegistrar, install_dma_op, set_irq_registrar};
+use crate::os::{BlockIrqOutcome, BlockIrqRegistrar, set_irq_registrar};
 
 mod async_submission;
 mod batching;
@@ -98,6 +99,30 @@ impl DmaOp for TestDmaOp {
 
 static TEST_DMA_OP: TestDmaOp = TestDmaOp;
 
+/// DMA metadata the lifecycle test queues declare to the runtime.
+fn test_dma_info() -> dma_api::DmaDeviceInfo {
+    dma_api::DmaDeviceInfo::new(
+        dma_api::DmaDomainId::Direct,
+        dma_api::DmaCoherency::NonCoherent,
+        dma_api::DmaConstraints::new(u64::MAX),
+    )
+}
+
+/// DMA capability every fake queue in these tests reports.
+///
+/// A physical device publishes all of its queues under one capability scope,
+/// so the fixture is created once and shared by the queues of a scenario. Only
+/// the scope-discriminating publication test asks for [`foreign_dma`].
+fn test_dma() -> &'static DeviceDma {
+    static DMA: std::sync::OnceLock<DeviceDma> = std::sync::OnceLock::new();
+    DMA.get_or_init(|| DeviceDma::new(test_dma_info(), &TEST_DMA_OP))
+}
+
+/// A capability with the same metadata but an independent device scope.
+fn foreign_dma() -> DeviceDma {
+    DeviceDma::new(test_dma_info(), &TEST_DMA_OP)
+}
+
 struct LifecycleQueue {
     log: Arc<std::sync::Mutex<Vec<&'static str>>>,
 }
@@ -114,6 +139,10 @@ impl HardwareQueue for LifecycleQueue {
 
     fn info(&self) -> QueueInfo {
         test_queue_info()
+    }
+
+    fn dma(&self) -> &DeviceDma {
+        test_dma()
     }
 
     fn submit_batch_owned(
@@ -148,6 +177,10 @@ impl HardwareQueue for IndexedLifecycleQueue {
             id: self.id,
             ..test_queue_info()
         }
+    }
+
+    fn dma(&self) -> &DeviceDma {
+        test_dma()
     }
 
     fn submit_batch_owned(
@@ -221,6 +254,7 @@ enum BatchingQueueEvent {
 struct BatchingQueueProbe {
     events: mpsc::Sender<BatchingQueueEvent>,
     release_first_submission: Option<mpsc::Receiver<()>>,
+    omit_shutdown_completions: bool,
 }
 
 struct BatchingReadQueue {
@@ -245,6 +279,10 @@ impl HardwareQueue for BatchingReadQueue {
 
     fn info(&self) -> QueueInfo {
         self.reported_info
+    }
+
+    fn dma(&self) -> &DeviceDma {
+        test_dma()
     }
 
     fn submit_batch_owned(
@@ -349,6 +387,13 @@ impl HardwareQueue for BatchingReadQueue {
     }
 
     fn shutdown(&mut self, sink: &mut dyn CompletionSink) -> Result<(), BlkError> {
+        if self
+            .probe
+            .as_ref()
+            .is_some_and(|probe| probe.omit_shutdown_completions)
+        {
+            return Ok(());
+        }
         for (id, data) in self.pending.drain(..) {
             let data = data.map(|in_flight| unsafe { in_flight.complete_after_quiesce() });
             sink.complete(CompletedRequest::new(id, Err(BlkError::Io), data));
@@ -402,8 +447,14 @@ struct LifecycleController {
 }
 
 struct TerminalBeforeShutdownController {
-    queue: Option<LifecycleQueue>,
+    log: Arc<std::sync::Mutex<Vec<&'static str>>>,
     terminal: bool,
+}
+
+impl Drop for TerminalBeforeShutdownController {
+    fn drop(&mut self) {
+        self.log.lock().unwrap().push("controller_drop");
+    }
 }
 
 struct ProvisionalGroupTerminalController {
@@ -447,7 +498,9 @@ impl BlockController for TerminalBeforeShutdownController {
         match event {
             ControllerEvent::Start { .. } => Ok(ControllerUpdate::with_resources(
                 ControllerState::Ready,
-                vec![Box::new(self.queue.take().unwrap())],
+                vec![Box::new(LifecycleQueue {
+                    log: Arc::clone(&self.log),
+                })],
                 vec![IrqEndpoint::new(
                     0,
                     IrqQueueMask::from_queue(0),
@@ -724,6 +777,12 @@ struct TestControllerGroup {
 struct TwoIrqControllerGroup {
     members: Option<Vec<BlockGroupMember>>,
     log: Arc<std::sync::Mutex<Vec<&'static str>>>,
+}
+
+impl Drop for TestControllerGroup {
+    fn drop(&mut self) {
+        self.log.lock().unwrap().push("group_controller_drop");
+    }
 }
 
 impl DriverGeneric for TestControllerGroup {
@@ -1026,14 +1085,7 @@ impl BlockIrqRegistrar for TestIrqRegistrar {
 }
 
 fn test_queue_info() -> QueueInfo {
-    let mut limits = QueueLimits::simple(
-        512,
-        dma_api::DmaDeviceInfo::new(
-            dma_api::DmaDomainId::Direct,
-            dma_api::DmaCoherency::NonCoherent,
-            dma_api::DmaConstraints::new(u64::MAX),
-        ),
-    );
+    let mut limits = QueueLimits::simple(512, test_dma_info());
     limits.max_inflight = 1;
     limits.supports_flush = true;
     QueueInfo {
@@ -1044,14 +1096,7 @@ fn test_queue_info() -> QueueInfo {
 }
 
 fn batching_queue_info() -> QueueInfo {
-    let mut limits = QueueLimits::simple(
-        512,
-        dma_api::DmaDeviceInfo::new(
-            dma_api::DmaDomainId::Direct,
-            dma_api::DmaCoherency::NonCoherent,
-            dma_api::DmaConstraints::new(u64::MAX),
-        ),
-    );
+    let mut limits = QueueLimits::simple(512, test_dma_info());
     limits.max_blocks_per_request = 1;
     limits.max_inflight = 4;
     limits.max_submit_batch = 4;

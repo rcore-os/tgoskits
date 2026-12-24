@@ -3,12 +3,12 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <stdint.h>
+#include <time.h>
 #include <sys/eventfd.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
-#define TMPFILE "/tmp/starry_test_io_submit"
 #define IOCB_CMD_PREAD 0
 #define IOCB_CMD_PWRITE 1
 #define IOCB_CMD_FSYNC 2
@@ -43,31 +43,21 @@ struct iocb {
     uint32_t aio_resfd;
 };
 
-static int create_fixture(void)
+static int wait_one(aio_context_t ctx, struct io_event *event, const char *msg)
 {
-    int fd = open(TMPFILE, O_CREAT | O_RDWR | O_TRUNC, 0644);
-    if (fd < 0) {
-        return -1;
-    }
-    if (write(fd, "0123456789abcdef", 16) != 16) {
-        close(fd);
-        return -1;
-    }
-    return fd;
+    struct timespec timeout = {5, 0};
+    memset(event, 0, sizeof(*event));
+    long result;
+    CHECK_RET((result = syscall(SYS_io_getevents, ctx, 1, 1, event, &timeout)), 1, msg);
+    return result == 1;
 }
 
-static struct io_event wait_one(aio_context_t ctx, const char *msg)
-{
-    struct io_event event;
-    memset(&event, 0, sizeof(event));
-    CHECK_RET(syscall(SYS_io_getevents, ctx, 1, 1, &event, NULL), 1, msg);
-    return event;
-}
-
-static void submit_one(aio_context_t ctx, struct iocb *cb, const char *msg)
+static int submit_one(aio_context_t ctx, struct iocb *cb, const char *msg)
 {
     struct iocb *list[1] = {cb};
-    CHECK_RET(syscall(SYS_io_submit, ctx, 1, list), 1, msg);
+    long result;
+    CHECK_RET((result = syscall(SYS_io_submit, ctx, 1, list)), 1, msg);
+    return result == 1;
 }
 
 int main(void)
@@ -75,12 +65,34 @@ int main(void)
     TEST_START("io_submit syscall semantics");
 
     aio_context_t ctx = 0;
-    CHECK_RET(syscall(SYS_io_setup, 8, &ctx), 0,
+    long setup;
+    CHECK_RET((setup = syscall(SYS_io_setup, 8, &ctx)), 0,
               "create context for io_submit");
+    CHECK(ctx != 0, "io_setup returns a usable context");
 
-    int fd = create_fixture();
-    CHECK(fd >= 0, "create io_submit fixture");
-    if (ctx != 0 && fd >= 0) {
+    if (ctx != 0) {
+        int fd = -1;
+        int pipefd[2] = {-1, -1};
+        int efd = -1;
+        char path[4096];
+        if (setup != 0)
+            goto cleanup;
+        int path_result;
+        CHECK_RET((path_result = test_workspace_path(path, sizeof(path), "io-submit")), 0,
+                  "resolve io_submit fixture path");
+        if (path_result != 0)
+            goto cleanup;
+        fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+        CHECK(fd >= 0, "create exclusive io_submit fixture");
+        if (fd < 0)
+            goto cleanup;
+        ssize_t initialized;
+        CHECK_RET((initialized = write(fd, "0123456789abcdef", 16)), 16,
+                  "initialize io_submit fixture");
+        if (initialized != 16)
+            goto cleanup;
+
+        struct io_event event;
         char buf[8] = {0};
         struct iocb cb;
         memset(&cb, 0, sizeof(cb));
@@ -91,8 +103,9 @@ int main(void)
         cb.aio_nbytes = 4;
         cb.aio_offset = 5;
 
-        submit_one(ctx, &cb, "io_submit accepts one pread iocb");
-        struct io_event event = wait_one(ctx, "io_getevents drains pread completion");
+        if (!submit_one(ctx, &cb, "io_submit accepts one pread iocb") ||
+            !wait_one(ctx, &event, "io_getevents drains pread completion"))
+            goto cleanup;
         CHECK(memcmp(buf, "5678", 4) == 0,
               "io_submit pread fills the requested user buffer");
         CHECK(event.data == 0x1111, "pread completion preserves iocb data");
@@ -112,8 +125,9 @@ int main(void)
 
         CHECK_RET(lseek(fd, 1, SEEK_SET), 1,
                   "set current offset before aio pwrite");
-        submit_one(ctx, &cb, "io_submit accepts one pwrite iocb");
-        event = wait_one(ctx, "io_getevents drains pwrite completion");
+        if (!submit_one(ctx, &cb, "io_submit accepts one pwrite iocb") ||
+            !wait_one(ctx, &event, "io_getevents drains pwrite completion"))
+            goto cleanup;
         CHECK(event.data == 0x2222, "pwrite completion preserves iocb data");
         CHECK(event.res == 4 && event.res2 == 0,
               "completion reports pwrite byte count");
@@ -139,8 +153,9 @@ int main(void)
         cb.aio_nbytes = 2;
         cb.aio_offset = 0;
 
-        submit_one(ctx, &cb, "io_submit accepts one preadv iocb");
-        event = wait_one(ctx, "io_getevents drains preadv completion");
+        if (!submit_one(ctx, &cb, "io_submit accepts one preadv iocb") ||
+            !wait_one(ctx, &event, "io_getevents drains preadv completion"))
+            goto cleanup;
         CHECK(event.data == 0x3333 && event.res == 4,
               "preadv completion reports total byte count");
         CHECK(memcmp(left, "01", 2) == 0 && memcmp(right, "23", 2) == 0,
@@ -160,8 +175,9 @@ int main(void)
         cb.aio_nbytes = 2;
         cb.aio_offset = 12;
 
-        submit_one(ctx, &cb, "io_submit accepts one pwritev iocb");
-        event = wait_one(ctx, "io_getevents drains pwritev completion");
+        if (!submit_one(ctx, &cb, "io_submit accepts one pwritev iocb") ||
+            !wait_one(ctx, &event, "io_getevents drains pwritev completion"))
+            goto cleanup;
         CHECK(event.data == 0x4444 && event.res == 4,
               "pwritev completion reports total byte count");
         memset(buf, 0, sizeof(buf));
@@ -174,8 +190,9 @@ int main(void)
         cb.aio_data = 0x5555;
         cb.aio_lio_opcode = IOCB_CMD_FSYNC;
         cb.aio_fildes = (uint32_t)fd;
-        submit_one(ctx, &cb, "io_submit accepts fsync iocb");
-        event = wait_one(ctx, "io_getevents drains fsync completion");
+        if (!submit_one(ctx, &cb, "io_submit accepts fsync iocb") ||
+            !wait_one(ctx, &event, "io_getevents drains fsync completion"))
+            goto cleanup;
         CHECK(event.data == 0x5555 && event.res == 0 && event.res2 == 0,
               "fsync completion reports success");
 
@@ -183,46 +200,53 @@ int main(void)
         cb.aio_data = 0x6666;
         cb.aio_lio_opcode = IOCB_CMD_FDSYNC;
         cb.aio_fildes = (uint32_t)fd;
-        submit_one(ctx, &cb, "io_submit accepts fdatasync iocb");
-        event = wait_one(ctx, "io_getevents drains fdatasync completion");
+        if (!submit_one(ctx, &cb, "io_submit accepts fdatasync iocb") ||
+            !wait_one(ctx, &event, "io_getevents drains fdatasync completion"))
+            goto cleanup;
         CHECK(event.data == 0x6666 && event.res == 0 && event.res2 == 0,
               "fdatasync completion reports success");
 
-        int pipefd[2] = {-1, -1};
-        CHECK_RET(pipe(pipefd), 0, "create pipe for aio poll");
-        if (pipefd[0] >= 0) {
-            CHECK_RET(write(pipefd[1], "P", 1), 1,
+        int pipe_result;
+        CHECK_RET((pipe_result = pipe(pipefd)), 0, "create pipe for aio poll");
+        if (pipe_result != 0)
+            goto cleanup;
+        {
+            ssize_t written;
+            CHECK_RET((written = write(pipefd[1], "P", 1)), 1,
                       "make pipe readable before aio poll");
+            if (written != 1)
+                goto cleanup;
             memset(&cb, 0, sizeof(cb));
             cb.aio_data = 0x7777;
             cb.aio_lio_opcode = IOCB_CMD_POLL;
             cb.aio_fildes = (uint32_t)pipefd[0];
             cb.aio_buf = POLLIN;
-            submit_one(ctx, &cb, "io_submit accepts poll iocb");
-            event = wait_one(ctx, "io_getevents drains poll completion");
-            CHECK(event.data == 0x7777 && (event.res & POLLIN) != 0,
+            if (!submit_one(ctx, &cb, "io_submit accepts poll iocb") ||
+                !wait_one(ctx, &event, "io_getevents drains poll completion"))
+                goto cleanup;
+            CHECK(event.data == 0x7777 && event.res > 0 && (event.res & POLLIN) != 0,
                   "poll completion reports readable pipe");
-            CHECK_RET(close(pipefd[0]), 0, "close aio poll read end");
-            CHECK_RET(close(pipefd[1]), 0, "close aio poll write end");
         }
 
-        int efd = eventfd(0, EFD_NONBLOCK);
+        efd = eventfd(0, EFD_NONBLOCK);
         CHECK(efd >= 0, "create eventfd for AIO resfd notification");
-        if (efd >= 0) {
+        if (efd < 0)
+            goto cleanup;
+        {
             uint64_t counter = 0;
             memset(&cb, 0, sizeof(cb));
             cb.aio_data = 0x8888;
             cb.aio_lio_opcode = IOCB_CMD_NOOP;
             cb.aio_flags = IOCB_FLAG_RESFD;
             cb.aio_resfd = (uint32_t)efd;
-            submit_one(ctx, &cb, "io_submit accepts noop with resfd");
-            event = wait_one(ctx, "io_getevents drains resfd noop completion");
+            if (!submit_one(ctx, &cb, "io_submit accepts noop with resfd") ||
+                !wait_one(ctx, &event, "io_getevents drains resfd noop completion"))
+                goto cleanup;
             CHECK(event.data == 0x8888 && event.res == 0,
                   "noop completion with resfd reports success");
             CHECK_RET(read(efd, &counter, sizeof(counter)), (ssize_t)sizeof(counter),
                       "eventfd receives one AIO completion notification");
             CHECK(counter == 1, "eventfd notification counter is one");
-            CHECK_RET(close(efd), 0, "close aio eventfd");
         }
 
         memset(&cb, 0, sizeof(cb));
@@ -241,9 +265,12 @@ int main(void)
         valid.aio_lio_opcode = IOCB_CMD_NOOP;
         invalid.aio_lio_opcode = 0xffff;
         struct iocb *batch[2] = {&valid, &invalid};
-        CHECK_RET(syscall(SYS_io_submit, ctx, 2, batch), 1,
+        long submitted;
+        CHECK_RET((submitted = syscall(SYS_io_submit, ctx, 2, batch)), 1,
                   "io_submit returns partial count after first queued iocb");
-        event = wait_one(ctx, "io_getevents drains partial-submit completion");
+        if (submitted != 1 ||
+            !wait_one(ctx, &event, "io_getevents drains partial-submit completion"))
+            goto cleanup;
         CHECK(event.data == 0x9999 && event.obj == (uint64_t)(uintptr_t)&valid,
               "partial-submit completion belongs to first iocb");
 
@@ -261,22 +288,26 @@ int main(void)
 
         CHECK_RET(syscall(SYS_io_submit, ctx, 0, single), 0,
                   "io_submit with nr 0 returns 0");
-    }
+        CHECK_ERR(syscall(SYS_io_submit, ctx, (long)-1, NULL), EINVAL,
+                  "io_submit rejects negative nr");
+        CHECK_ERR(syscall(SYS_io_submit, ctx, 1, (void *)(uintptr_t)1), EFAULT,
+                  "io_submit rejects invalid iocb pointer array");
 
+cleanup:
+        /* Retire requests before releasing their buffers, iocbs or descriptors. */
+        CHECK_CLEANUP(syscall(SYS_io_destroy, ctx) == 0, "destroy io_submit context");
+        if (efd >= 0)
+            CHECK_CLEANUP(close(efd) == 0, "close AIO eventfd");
+        if (pipefd[1] >= 0)
+            CHECK_CLEANUP(close(pipefd[1]) == 0, "close AIO poll write end");
+        if (pipefd[0] >= 0)
+            CHECK_CLEANUP(close(pipefd[0]) == 0, "close AIO poll read end");
+        if (fd >= 0) {
+            CHECK_CLEANUP(close(fd) == 0, "close io_submit fixture");
+            CHECK_CLEANUP(unlink(path) == 0, "unlink owned io_submit fixture");
+        }
+    }
     CHECK_ERR(syscall(SYS_io_submit, 0, 1, NULL), EINVAL,
               "io_submit rejects invalid context");
-    CHECK_ERR(syscall(SYS_io_submit, ctx, (long)-1, NULL), EINVAL,
-              "io_submit rejects negative nr");
-    CHECK_ERR(syscall(SYS_io_submit, ctx, 1, (void *)(uintptr_t)1), EFAULT,
-              "io_submit rejects invalid iocb pointer array");
-
-    if (fd >= 0) {
-        CHECK_RET(close(fd), 0, "close io_submit fixture");
-    }
-    if (ctx != 0) {
-        CHECK_RET(syscall(SYS_io_destroy, ctx), 0,
-                  "destroy io_submit context");
-    }
-    unlink(TMPFILE);
     TEST_DONE();
 }
