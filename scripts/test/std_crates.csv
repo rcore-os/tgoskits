@@ -85,6 +85,7 @@ axvirtio-blk
 axvirtio-common
 axvirtio-net
 axvm
+axvm-execution
 axvmconfig
 riscv-h
 virtualization-tests
