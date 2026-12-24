@@ -59,6 +59,7 @@ trap 'rm -rf -- "$work"' EXIT
     done < inject.txt
 )
 
+cd "$here/../../../.."
 cargo xtask starry test qemu \
     --build-config "$here/build-x86_64-unknown-none.toml" \
     --qemu-config "$here/run.toml" --rootfs "$work/disk.img"

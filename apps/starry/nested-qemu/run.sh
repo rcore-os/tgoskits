@@ -1,15 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 app=$(cd "$(dirname "$0")" && pwd)
-cd "$app/../../.."
-unset NESTED_CODEX
+# The KVM exercise uses its own firmware, disk and guest checks.
 if [[ ${1:-} == --kvm ]]; then
+    if [[ $# != 4 ]]; then
+        echo "usage: $0 --kvm QEMU_BUNDLE FREERTOS_TAR_GZ BUSYBOX_IMG_TAR_XZ" >&2
+        exit 2
+    fi
     shift
     exec bash "$app/kvm/run.sh" "$app/kvm/check.c" "$@"
-elif [[ $# == 1 && $1 == --codex ]]; then
+fi
+cd "$app/../../.."
+unset NESTED_CODEX
+if [[ $# == 1 && $1 == --codex ]]; then
     export NESTED_CODEX=1
 elif [[ $# != 0 ]]; then
-    echo "usage: $0 [--codex | --kvm QEMU_BUNDLE FREERTOS_TAR_GZ BUSYBOX_IMG_TAR_XZ]" >&2
+    echo "usage: $0 [--codex]" >&2
     exit 2
 fi
 export AXBUILD_NO_SNAPSHOT=1
