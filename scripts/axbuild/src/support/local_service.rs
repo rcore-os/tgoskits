@@ -51,15 +51,7 @@ pub(crate) async fn ensure_for_board_endpoint(endpoint: &BoardEndpoint) -> anyho
     }
 }
 
-/// Ensures the local service only when the board configuration resolves to a local server.
-pub(crate) async fn ensure_for_board_run(
-    board_config: &BoardRunConfig,
-    options: Option<&RunBoardOptions>,
-) -> anyhow::Result<()> {
-    ensure_for_board_server(configured_board_server(board_config, options)).await
-}
-
-fn configured_board_server<'a>(
+pub(crate) fn configured_board_server<'a>(
     board_config: &'a BoardRunConfig,
     options: Option<&'a RunBoardOptions>,
 ) -> Option<&'a str> {

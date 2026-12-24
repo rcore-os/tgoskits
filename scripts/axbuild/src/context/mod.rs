@@ -678,10 +678,9 @@ pub(crate) struct PreparedBoardRequest {
 
 impl PreparedBoardRequest {
     pub(crate) fn new(board_config: BoardRunConfig, options: RunBoardOptions) -> Self {
-        let configured_server = options
-            .server
-            .clone()
-            .or_else(|| board_config.server.clone());
+        let configured_server =
+            crate::support::local_service::configured_board_server(&board_config, Some(&options))
+                .map(str::to_owned);
         Self {
             request: new_board_run_request(board_config, options),
             configured_server,
