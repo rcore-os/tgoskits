@@ -16,7 +16,9 @@ mod ivshmem_session;
 mod dmaheap;
 #[cfg(not(target_arch = "riscv32"))]
 mod drm;
+#[cfg(not(target_arch = "riscv32"))]
 pub(crate) mod drm_file;
+#[cfg(not(target_arch = "riscv32"))]
 mod drm_poll;
 pub mod event;
 mod fb;
