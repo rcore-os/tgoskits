@@ -12,6 +12,7 @@ use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+#[derive(Clone)]
 pub(crate) struct Workspace {
     pub root: PathBuf,
     pub home: PathBuf,

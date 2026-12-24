@@ -46,7 +46,7 @@ export type State = {
     size: number;
     digest: string;
   }[];
-  links: { plan: string; node: string; job: string; run: string }[];
+  links: { plan: string; node: string; job: string | null; run: string }[];
 };
 export const status: Record<string, string> = {
   evidence: "归档",

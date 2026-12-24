@@ -3,8 +3,7 @@ import Layout from '@theme/Layout';
 import Link from '@docusaurus/Link';
 import styles from './agent.module.css';
 
-const prompt = '请使用 hardware-adaptation 技能，在当前 TGOSKits 工作区完成我的硬件或 QEMU 测试目标。先发现可用的已有测例、实验配置和 server，再按需要创建隔离配置，保持现有配置不变。执行过程中更新 Studio 进展并展示日志，完成后返回 Studio 链接、运行引用、终态、失败原因和证据位置。';
-
+const prompt = '$studio 运行 Starry Hello World';
 export default function AgentPage() {
   const [mode, setMode] = useState('agent');
   const [copied, setCopied] = useState(false);
@@ -25,7 +24,7 @@ export default function AgentPage() {
         <section className={styles.hero}>
           <p className={styles.eyebrow}>TGOSKits Studio</p>
           <h1>只需一行指令，在任意 Agent 中开始工作</h1>
-          <p className={styles.subtitle}>配置、运行和查看硬件测试，都由当前工作区的 <code>hardware-adaptation</code> 技能接管。</p>
+          <p className={styles.subtitle}>运行系统、调试应用和开发驱动，使用当前工作区的 <code>studio</code> 技能。</p>
 
           <div className={styles.tabs} role="tablist" aria-label="使用方式">
             <button className={mode === 'manual' ? styles.activeTab : ''} onClick={() => setMode('manual')} role="tab" aria-selected={mode === 'manual'}>手动使用</button>
@@ -34,7 +33,7 @@ export default function AgentPage() {
 
           {mode === 'agent' ? (
             <div className={styles.panel} role="tabpanel">
-              <p className={styles.panelLead}>将下方提示词复制给 Claude Code、Codex、Cursor、Trae 或其他 AI Agent，它会根据当前工作区完成配置和运行。</p>
+              <p className={styles.panelLead}>把示例中的任务换成你的目标。</p>
               <div className={styles.promptBox}>
                 <span className={styles.promptLabel}>提示词</span>
                 <p>{prompt}</p>
@@ -45,9 +44,9 @@ export default function AgentPage() {
             </div>
           ) : (
             <div className={styles.panel} role="tabpanel">
-              <p className={styles.panelLead}>在 Linux 工作区运行 Studio，再从页面选择已有测例或创建独立实验。</p>
-              <div className={styles.commandBox}><code>cargo xtask studio</code></div>
-              <p className={styles.manualNote}>打开终端输出的链接，输入一次性配对码。实体板测试可以为单次运行选择 server。</p>
+              <p className={styles.panelLead}>在 Linux 工作区生成打开命令。</p>
+              <div className={styles.commandBox}><code>cargo xtask studio connect --shell bash</code></div>
+              <p className={styles.manualNote}>执行输出的命令即可打开浏览器。</p>
             </div>
           )}
 

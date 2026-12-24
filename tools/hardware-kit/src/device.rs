@@ -69,7 +69,7 @@ impl Devices {
         let mut endpoint = self.endpoint.lock().await;
         ensure!(Instant::now() >= endpoint.retry, "设备服务重试等待中");
         endpoint.retry = Instant::now() + Duration::from_secs(8);
-        let mut command = tokio::process::Command::new("ostool");
+        let mut command = tokio::process::Command::from(crate::runtime::ostool()?);
         command
             .args([
                 "studio",

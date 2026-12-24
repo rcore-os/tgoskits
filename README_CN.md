@@ -15,7 +15,7 @@
 
 ## 快速上手
 
-需要启动 Studio、连接远程工作区、发现测试、创建实验、运行 QEMU 或实体板测试时，使用 `hardware-adaptation` 技能，并直接描述目标系统、架构、板型和验收目标。也可以打开 [AI Agent 使用页](https://rcore-os.cn/tgoskits/agent) 复制提示词。
+需要启动 Studio、连接远程工作区、发现测试、创建实验、运行 QEMU 或实体板测试时，使用 `studio` 技能，并直接描述目标，例如 `$studio 运行 Starry Hello World`。也可以打开 [AI Agent 使用页](https://rcore-os.cn/tgoskits/agent) 复制提示词。
 
 ## 1. 简介
 
@@ -88,7 +88,7 @@ cargo xtask starry qemu --arch aarch64
 cargo xtask axvisor qemu --arch aarch64
 ```
 
-更复杂的系统、架构组合和硬件运行请使用 `hardware-adaptation` 技能。
+更复杂的系统、架构组合和硬件运行请使用 `studio` 技能。
 
 ## 4. 贡献
 
