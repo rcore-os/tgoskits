@@ -32,6 +32,8 @@ pub mod scheduler_tick_pause;
 pub mod sleep;
 #[cfg(feature = "task-stack-guard-page")]
 pub mod stack_guard_page;
+#[cfg(feature = "task-stream-buffer")]
+pub mod stream_buffer;
 #[cfg(feature = "task-tls")]
 pub mod tls;
 #[cfg(feature = "task-wait-queue")]

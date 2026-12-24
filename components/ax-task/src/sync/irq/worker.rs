@@ -29,6 +29,20 @@ impl IrqWorkerWaiter {
         }
     }
 
+    /// Retires the reusable registration in task context.
+    ///
+    /// The owner must stop waiting first; see
+    /// [`IrqWaitRegistration::retire`] for the in-flight-notifier rule.
+    pub fn retire(self) {
+        self.registration.retire();
+    }
+
+    /// Retires the registration like [`Self::retire`], invoking `on_wait`
+    /// exactly once if an in-flight notifier reference had to be awaited.
+    pub(crate) fn retire_with_observer(self, on_wait: impl FnMut()) {
+        self.registration.retire_with_observer(on_wait);
+    }
+
     /// Waits until the cell consumes one pending or concurrent notification.
     ///
     /// Unrelated scheduler wakes are retried without republishing the IRQ
@@ -45,6 +59,17 @@ impl IrqWorkerWaiter {
             event,
             Some(task_runtime::monotonic_now().deadline_after(timeout)),
         )
+    }
+
+    /// Waits until notification or the supplied absolute deadline, without
+    /// extending the deadline on unrelated wakes. Returns `true` if the
+    /// deadline elapsed with the cell still attached.
+    pub fn wait_until_deadline(
+        &self,
+        event: &IrqWaitCell,
+        deadline: MonotonicDeadline,
+    ) -> Result<bool, TaskError> {
+        self.wait_until(event, Some(deadline))
     }
 
     fn wait_until(
