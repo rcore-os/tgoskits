@@ -1,5 +1,20 @@
 # Starry syscall 测试续迁记录
 
+## 管道字节计数与 Unix pathname 续迁
+
+基于合入 `dev 5ecaec91ac` 的 PR，新增上游 `pipe12`，验证非阻塞管道的
+满管道 `EAGAIN`、短写和写端 `FIONREAD` 字节数。上游三个场景各有两项
+通过断言，`minimum-passes.txt` 要求至少 6 项。x86_64、AArch64、RISC-V、
+LoongArch 定向 QEMU 均完成 6 TPASS；日志为
+`/tmp/pr3537-pipe12-<架构>.log`。原普通文件 `FIONREAD` 的偏移和 EOF
+边界，以及管道读端计数没有被该上游测试承接，按本次取舍退出。
+
+Unix pathname 原测试部分依赖已接入的 `bind03`，但后者使用流式 socket，
+不等同原数据报场景。候选 `bind05` 在 x86_64 的 pathname 和 abstract
+数据报通信各有 TPASS，随后 UDP-Lite 返回不支持并报告 TCONF，故未加入
+正式清单；原数据报通信、非 root 文件所有权及 unlink 等场景退出。
+详细对应与覆盖损失见 [`migration.csv`](migration.csv)。
+
 ## 剩余 syscall 用例迁移
 
 本轮以 `dev 74f7377351` 开始，逐项对照固定 LTP 20260529 源码与现有原生用例。

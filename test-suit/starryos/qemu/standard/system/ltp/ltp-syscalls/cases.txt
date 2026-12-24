@@ -154,6 +154,7 @@ personality01
 pidfd_getfd02
 pidfd_open01
 pidfd_open03
+pipe12
 pipe2_02
 pipe2_04
 poll01
