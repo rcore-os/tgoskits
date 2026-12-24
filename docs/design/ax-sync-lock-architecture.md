@@ -50,7 +50,7 @@ Axvisor special contexts --------> ax_std::os::arceos::sync
 - `ax-sync` 只依赖基础 crate；所有 OS 能力通过隐藏 provider ABI 请求。
 - `ax-runtime` 同时依赖 `ax-task` 与 `ax-sync`：它从 `ax-task::sync::api` 重导原生锁，
   并用 `ax-task::sync::bridge` 实现 `ax-sync` provider。
-- Starry kernel 只从 `crate::sync` 导入锁；`crate::sync` 只聚合
+- Starry 内核的常规业务代码从 `crate::sync` 导入锁。`crate::sync` 只聚合
   `ax-runtime::sync` 与少量语义明确的 wrapper。文件系统拥有的 `FsContext` 使用
   `ax-fs-ng::Mutex`，与 OS 原生 `crate::sync::Mutex` 用模块路径区分来源。
 - ArceOS API、POSIX API、`ax-std` 和 `axlibc` 使用 `ax-runtime::sync`。
@@ -262,14 +262,16 @@ provider。未链接 provider 的独立 wrapper 测试只验证布局、RAII 类
 
 - OS 无关组件使用 `ax-sync`；可以阻塞的状态使用 PI mutex，IRQ/短临界区使用明确的
   spin 获取策略。
-- StarryOS 只使用 `crate::sync`，不能直接依赖 `ax-sync` 或穿透 `ax-task::sync::bridge`。
+- StarryOS 常规路径使用 `crate::sync`。第三方探针的私有适配见第 5.4 节。
+  DRM 的宿主测试使用 `ax-sync` 的宿主提供方。业务代码不能穿透 `ax-task::sync::bridge`。
 - `ax-std`、ArceOS API 和 POSIX API 只使用 `ax-runtime::sync`。
 - Axvisor 普通路径使用 `std::sync`，特殊路径使用 `ax_std::os::arceos::sync`。
 - OS facade 不能导出 `bridge`；external-layout API 保持 `#[doc(hidden)]`。
 - 新增依赖、源码导入、provider 实现或 host 配置时，必须按本节约束进行架构评审，
   通过 `cargo metadata`、分层契约测试和三 OS 构建/运行矩阵证明实际组合；不恢复已下线的
   专用全仓扫描器。
-- `sync-lint` 只检查高置信度的原子发布/观察顺序，不是锁分层审计的替代品。
+- [`sync-lint`](../docs/build/sync_lint.md) 检查原子发布与观察顺序，也核对第三方锁依赖、适配文件和类型。
+  它不展开任意宏或跨文件推导类型，审查时仍需沿调用链核实上下文与锁序。
 
 不能用 allowlist 掩盖未完成的普通迁移。依赖环例外必须是路径级、原因明确、可由依赖图
 复核的最小集合。
