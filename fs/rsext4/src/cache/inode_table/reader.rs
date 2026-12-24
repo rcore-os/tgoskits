@@ -16,14 +16,14 @@ mod hosted {
 
     use std::sync::{MutexGuard, TryLockError};
 
-    pub(super) struct Mutex<T>(std::sync::Mutex<T>);
+    pub(in crate::cache::inode_table) struct Mutex<T>(std::sync::Mutex<T>);
 
     impl<T> Mutex<T> {
         pub(super) fn new(value: T) -> Self {
             Self(std::sync::Mutex::new(value))
         }
 
-        pub(super) fn lock(&self) -> MutexGuard<'_, T> {
+        pub(in crate::cache::inode_table) fn lock(&self) -> MutexGuard<'_, T> {
             self.0.lock().expect("inode cache poisoned")
         }
 
