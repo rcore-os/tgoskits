@@ -1,5 +1,20 @@
 # Starry syscall 测试续迁记录
 
+## TCP 半关闭与 IPv6 地址探针
+
+合入 `dev 33ab5505f7` 后，继续对照两个原生 socket 测试。原
+`tcp-half-close-shutdown` 检查 TCP `SHUT_WR` 后对端发送、本端 `poll`
+唤醒及数据读取；现有 `shutdown01` 使用 Unix socket，不能证明这些 TCP
+场景，原断言按本轮取舍退出。`shutdown02` 在 x86_64 有 3 项 TPASS，
+但未连接 socket 的预期 `ENOTCONN` 实际成功而 TFAIL，不接入。
+
+原 `af-inet6-v4mapped` 检查 IPv6 映射地址和 `IPV6_V6ONLY`；其中
+写 1 后预期读回 0 及原生 `::1` 返回映射地址与 Linux 语义不一致。
+候选 `bind04` 的 6 个通信场景通过后，在 SCTP 报 `TCONF`，不接入；
+`bind05` 此前也因 UDP-Lite 报 `TCONF`。原测试与未承接断言退出，
+两个历史议题继续保留。候选日志为 `/tmp/pr3537-round2-bind04-x86_64.log`
+和 `/tmp/pr3537-round2-shutdown02-x86_64.log`。
+
 ## 管道字节计数与 Unix pathname 续迁
 
 基于合入 `dev 5ecaec91ac` 的 PR，新增上游 `pipe12`，验证非阻塞管道的
@@ -329,8 +344,8 @@ x86_64 修复前日志为 `/tmp/starry-ltp-next-evidence/` 中本轮基线输出
 | fcntl16 无 TPASS 完成报告 | [#2342](https://github.com/rcore-os/tgoskits/issues/2342) | bug-fcntl-partial-wake、bug-fcntl-setlkw-blocks |
 | ext4 SEEK_HOLE 返回 EINVAL | [#2343](https://github.com/rcore-os/tgoskits/issues/2343) | bug-fallocate-zero-punch |
 | fchmodat2 O_PATH 空路径返回 EBADF | [#2344](https://github.com/rcore-os/tgoskits/issues/2344) | bug-fchmodat2-flags |
-| IPV6_V6ONLY 状态与绑定约束 | [#2345](https://github.com/rcore-os/tgoskits/issues/2345) | bug-af-inet6-v4mapped |
-| 原生 ::1 端点身份丢失 | [#2346](https://github.com/rcore-os/tgoskits/issues/2346) | bug-af-inet6-v4mapped |
+| IPV6_V6ONLY 状态与绑定约束 | [#2345](https://github.com/rcore-os/tgoskits/issues/2345) | 原 bug-af-inet6-v4mapped 本轮退出 |
+| 原生 ::1 端点身份丢失 | [#2346](https://github.com/rcore-os/tgoskits/issues/2346) | 原 bug-af-inet6-v4mapped 本轮退出 |
 
 其他议题未因本次修改而关闭；#2341 记录该用例修复前的超时，#2512 记录本轮暂时移出正式集合及其恢复条件，两者在恢复验证完成前保持开放。后续新增暂缓项仍须记录复现输入、失败证据与对应议题，不以原程序保留代替问题跟踪。
 
