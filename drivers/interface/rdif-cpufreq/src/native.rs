@@ -10,7 +10,7 @@ use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::fmt;
 
 use ax_atomic::{AtomicU64, Ordering};
-use spin::Mutex;
+use ax_sync::RawSpinLock;
 
 pub use crate::DomainId;
 use crate::DomainInfo;
@@ -925,7 +925,7 @@ impl HostNativeState {
     }
 }
 
-static HOST_STATE: Mutex<HostNativeState> = Mutex::new(HostNativeState::new());
+static HOST_STATE: RawSpinLock<HostNativeState> = RawSpinLock::new(HostNativeState::new());
 static NEXT_VOLTAGE_DOMAIN_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 /// Exclusive consumer ownership claim for one host-mediated physical voltage
@@ -1367,10 +1367,66 @@ pub fn reset_host_state_for_test() {
 #[cfg(test)]
 mod tests {
     use alloc::vec;
+    use core::{
+        panic::Location,
+        sync::atomic::{AtomicBool, Ordering as CoreOrdering},
+    };
+
+    use ax_sync::interface::{AcquireResult, ContextState, LockMetadata};
 
     use super::*;
 
-    static HOST_TEST_LOCK: Mutex<()> = Mutex::new(());
+    struct HostSpinOps;
+
+    #[ax_crate_interface::impl_interface]
+    impl ax_sync::interface::SpinOps for HostSpinOps {
+        fn acquire(
+            locked: &AtomicBool,
+            _metadata: &LockMetadata,
+            _lock_addr: usize,
+            _context: u8,
+            _subclass: u32,
+            _caller: &'static Location<'static>,
+        ) -> ContextState {
+            while locked
+                .compare_exchange_weak(false, true, CoreOrdering::Acquire, CoreOrdering::Relaxed)
+                .is_err()
+            {
+                core::hint::spin_loop();
+            }
+            ContextState::new(0, 0)
+        }
+
+        fn try_acquire(
+            locked: &AtomicBool,
+            _metadata: &LockMetadata,
+            _lock_addr: usize,
+            _context: u8,
+            _subclass: u32,
+            _caller: &'static Location<'static>,
+        ) -> AcquireResult {
+            AcquireResult::new(
+                locked
+                    .compare_exchange(false, true, CoreOrdering::Acquire, CoreOrdering::Relaxed)
+                    .is_ok(),
+                ContextState::new(0, 0),
+            )
+        }
+
+        fn release(locked: &AtomicBool, _lock_addr: usize, _context: u8, _state: ContextState) {
+            locked.store(false, CoreOrdering::Release);
+        }
+
+        fn force_release(locked: &AtomicBool, _lock_addr: usize, _context: u8) {
+            locked.store(false, CoreOrdering::Release);
+        }
+
+        fn is_locked(locked: &AtomicBool) -> bool {
+            locked.load(CoreOrdering::Acquire)
+        }
+    }
+
+    static HOST_TEST_LOCK: RawSpinLock<()> = RawSpinLock::new(());
 
     fn manifest() -> NativePowerResources {
         let reference = NativeProviderRef::new("clocks", 10, vec![1]);
