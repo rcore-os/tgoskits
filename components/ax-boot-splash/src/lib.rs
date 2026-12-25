@@ -59,13 +59,10 @@ impl Product {
         target: &mut D,
         elapsed_ms: u64,
     ) -> Result<Option<Rectangle>, D::Error> {
-        let bounds = target.bounding_box();
-        if bounds.size.height < 240 || bounds.size.width < 180 {
+        let Some(area) = Self::clear_animation(target)? else {
             return Ok(None);
-        }
-        let center = bounds.center() + Point::new(0, 54);
-        let area = Rectangle::with_center(center, Size::new(41, 41));
-        target.fill_solid(&area, BG)?;
+        };
+        let center = area.center();
         let color = self.brand().1;
         const RING: [(i32, i32); 16] = [
             (0, -16),
@@ -93,6 +90,20 @@ impl Product {
                 .into_styled(PrimitiveStyle::with_fill(tint))
                 .draw(target)?;
         }
+        Ok(Some(area))
+    }
+
+    /// Erase the moving region at handoff without redrawing the logo.
+    pub fn clear_animation<D: DrawTarget<Color = Rgb888>>(
+        target: &mut D,
+    ) -> Result<Option<Rectangle>, D::Error> {
+        let bounds = target.bounding_box();
+        if bounds.size.height < 240 || bounds.size.width < 180 {
+            return Ok(None);
+        }
+        let center = bounds.center() + Point::new(0, 54);
+        let area = Rectangle::with_center(center, Size::new(41, 41));
+        target.fill_solid(&area, BG)?;
         Ok(Some(area))
     }
 
@@ -230,17 +241,21 @@ mod tests {
         )
         .unwrap();
         for product in [Product::ArceOS, Product::StarryOS, Product::Axvisor] {
-            let render = |times: &[u64]| {
+            let render = |times: &[u64], clear: bool| {
                 let mut buf = [0; 208000];
                 let mut target = Pixels::new(layout, |i, p| buf[i..i + p.len()].copy_from_slice(p));
                 product.draw(&mut target).unwrap();
                 for &time in times {
                     product.animate(&mut target, time).unwrap().unwrap();
                 }
+                if clear {
+                    Product::clear_animation(&mut target).unwrap();
+                }
                 buf
             };
-            assert!(render(&[0]) != render(&[300]));
-            assert!(render(&[0, 300]) == render(&[1500]));
+            assert!(render(&[], false) == render(&[300], true));
+            assert!(render(&[0], false) != render(&[300], false));
+            assert!(render(&[0, 300], false) == render(&[1500], false));
         }
     }
 }

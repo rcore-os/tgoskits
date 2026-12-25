@@ -58,6 +58,15 @@ impl NativeBoot {
     ) -> Result<Self, DisplayError> {
         let display = owner.native_display().ok_or(DisplayError::NotAvailable)?;
         let topology = display.topology();
+        if topology
+            .outputs
+            .iter()
+            .filter(|o| o.connection == ConnectionState::Connected)
+            .count()
+            != 1
+        {
+            *paint = None;
+        }
         let format = ImageFormat::linear(FourCc::XRGB8888);
         let (route, size) = topology
             .outputs
@@ -198,6 +207,7 @@ impl NativeBoot {
         &self,
         display: &dyn tx::DisplayController,
         restore: bool,
+        damage: Damage,
     ) -> Option<DisplayTransaction> {
         if restore {
             let mut transaction = self.bind();
@@ -221,7 +231,7 @@ impl NativeBoot {
                 pipelines: vec![],
                 layers: vec![LayerChange::Surface {
                     layer: self.route.layer,
-                    change: SurfaceChange::Refresh(Damage::Full),
+                    change: SurfaceChange::Refresh(damage),
                 }],
                 policy: CommitPolicy::Ordered,
             })

@@ -437,10 +437,10 @@ pub fn update_boot_scanout(restore: bool) -> Result<(), DisplayError> {
     if GRAPHICS.is_inited() && GRAPHICS.writing.load(Ordering::Acquire) {
         return Err(DisplayError::Busy);
     }
-    submit_boot_scanout(restore)
+    submit_boot_scanout(restore, rdif_image::Damage::Full)
 }
 
-fn submit_boot_scanout(restore: bool) -> Result<(), DisplayError> {
+fn submit_boot_scanout(restore: bool, damage: rdif_image::Damage) -> Result<(), DisplayError> {
     let owner = default_display().ok_or(DisplayError::NotAvailable)?;
     let operation = {
         let mut runtime = owner.control.lock();
@@ -463,7 +463,7 @@ fn submit_boot_scanout(restore: bool) -> Result<(), DisplayError> {
                 let Some(display) = device.native_display() else {
                     return Err(DisplayError::NotAvailable);
                 };
-                let Some(request) = boot.transaction(display, restore) else {
+                let Some(request) = boot.transaction(display, restore, damage) else {
                     return Ok(());
                 };
                 // Selecting the boot image and admitting its refresh happen

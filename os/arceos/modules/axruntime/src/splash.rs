@@ -59,7 +59,10 @@ mod native {
     use core::time::Duration;
 
     use ax_boot_splash::{Extent, FourCc, Pixels, Product, Scanout};
-    use ax_graphics::{BootPixels, BootWriter};
+    use ax_graphics::{
+        BootPixels, BootWriter,
+        rdif_image::{Point, Rect},
+    };
     use ax_task::thread::ThreadHandle;
 
     use super::Scene;
@@ -70,7 +73,9 @@ mod native {
     pub(crate) fn activate_display(scene: Option<Scene>) -> Option<ThreadHandle> {
         let writer = match scene {
             Some(Scene::Logo(product) | Scene::Animated(product)) => {
-                crate::devices::init_gpu(Some(&mut |pixels| paint(pixels, product, None)))
+                crate::devices::init_gpu(Some(&mut |pixels| {
+                    paint(pixels, product, Frame::Logo);
+                }))
             }
             None => crate::devices::init_gpu(None),
         };
@@ -130,30 +135,32 @@ mod native {
             let elapsed = ax_hal::time::monotonic_time()
                 .saturating_sub(start)
                 .as_millis() as u64;
-            if writer
-                .paint(|pixels| paint(pixels, product, Some(elapsed)))
-                .is_err()
-            {
-                break;
+            match writer.paint(|pixels| paint(pixels, product, Frame::Spinner(elapsed))) {
+                Ok(true) => frames += 1,
+                Ok(false) => return,
+                Err(error) => {
+                    warn!("Boot animation stopped: {error:?}");
+                    return;
+                }
             }
-            if let Err(error) = writer.refresh() {
-                warn!("Boot animation stopped: {error:?}");
-                return;
-            }
-            frames += 1;
         }
         info!("Boot display: {frames} animation frames");
         if frames != 0
-            && writer.paint(|pixels| paint(pixels, product, None)).is_ok()
-            && let Err(error) = writer.refresh()
+            && let Err(error) = writer.paint(|pixels| paint(pixels, product, Frame::Clear))
         {
             warn!("Boot image restore failed: {error:?}");
         }
     }
 
-    fn paint(pixels: &mut BootPixels<'_>, product: Product, time: Option<u64>) {
+    enum Frame {
+        Logo,
+        Spinner(u64),
+        Clear,
+    }
+
+    fn paint(pixels: &mut BootPixels<'_>, product: Product, frame: Frame) -> Option<Rect> {
         let info = pixels.info();
-        let Some(layout) = Scanout::new(
+        let layout = Scanout::new(
             Extent {
                 width: info.width,
                 height: info.height,
@@ -161,18 +168,29 @@ mod native {
             info.stride,
             FourCc::XRGB8888,
             info.fb_size,
-        ) else {
-            return;
-        };
+        )?;
         let mut target = Pixels::new(layout, |offset, bytes| {
             if let Ok(pixel) = bytes.try_into() {
                 pixels.write(offset, pixel);
             }
         });
-        if let Some(ms) = time {
-            let Ok(_) = product.animate(&mut target, ms);
-        } else {
-            let Ok(()) = product.draw(&mut target);
-        }
+        let Ok(area) = match frame {
+            Frame::Logo => {
+                let Ok(()) = product.draw(&mut target);
+                return None;
+            }
+            Frame::Spinner(ms) => product.animate(&mut target, ms),
+            Frame::Clear => Product::clear_animation(&mut target),
+        };
+        area.map(|r| Rect {
+            origin: Point {
+                x: r.top_left.x,
+                y: r.top_left.y,
+            },
+            size: Extent {
+                width: r.size.width,
+                height: r.size.height,
+            },
+        })
     }
 }

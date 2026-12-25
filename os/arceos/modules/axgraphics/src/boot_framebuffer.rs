@@ -185,31 +185,29 @@ pub struct BootWriter {
 
 impl BootWriter {
     /// Complete one CPU update before submitting its refresh.
-    pub fn paint(&mut self, draw: impl FnOnce(&mut BootPixels<'_>)) -> Result<(), DisplayError> {
+    pub fn paint(
+        &mut self,
+        draw: impl FnOnce(&mut BootPixels<'_>) -> Option<rdif_image::Rect>,
+    ) -> Result<bool, DisplayError> {
         if self.retained {
             return Err(DisplayError::Busy);
         }
         boot_framebuffer_info()?;
-        match &self.memory {
+        let damage = match &self.memory {
             BootMemory::Exclusive(mapping) => mapping
                 .with_cpu_bytes(|bytes| draw(&mut BootPixels::exclusive(bytes, self.info)))
                 .map_err(|_| DisplayError::Busy),
-            BootMemory::Shared(shared) => {
-                draw(&mut BootPixels::shared(shared, self.info));
-                Ok(())
-            }
-        }
-    }
-
-    /// Refresh only after CPU access ends. An unconfirmed transfer keeps
-    /// admission closed even if the animation task exits.
-    pub fn refresh(&mut self) -> Result<(), DisplayError> {
-        if self.retained {
-            return Err(DisplayError::Busy);
-        }
-        let result = super::submit_boot_scanout(false);
+            BootMemory::Shared(shared) => Ok(draw(&mut BootPixels::shared(shared, self.info))),
+        }?;
+        let Some(rect) = damage else {
+            return Ok(false);
+        };
+        // No CPU access remains while waiting for the transaction. An
+        // unconfirmed transfer keeps admission closed even after task exit.
+        let result =
+            super::submit_boot_scanout(false, rdif_image::Damage::Regions(alloc::vec![rect]));
         self.retained = matches!(result, Err(DisplayError::Gpu(super::GpuError::TimedOut)));
-        result
+        result.map(|()| true)
     }
 }
 

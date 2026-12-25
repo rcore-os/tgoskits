@@ -8,4 +8,3 @@ license.workspace = true
 name = "rdif-image-core"
 repository.workspace = true
 version = "0.1.0"
-
