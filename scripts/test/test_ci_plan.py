@@ -401,6 +401,7 @@ command = "cargo xtask clippy --all"
             + main_test_rows(plan)
         ]
         summary = ci_plan.render_summary(impact, selected_ids, [])
+        self.assertIn("benchmark-host-checks", selected_ids)
         self.assertIn(f"- Test suites: `{path}`", summary)
         self.assertIn("- Ignored apps: none", summary)
         self.assertTrue(plan["static_required"])
@@ -953,20 +954,27 @@ upload_xtask_bin_artifact = true
         with self.assertRaisesRegex(ci_plan.PlanError, "not registered"):
             ci_plan.build_main_plan(context)
 
-    def test_benchmark_script_change_routes_to_static_checks_only_on_pr(self) -> None:
-        checks = ci_plan.load_catalog((ci_plan.BENCHMARK_MANIFEST,))
-        benchmark = next(
-            check
-            for check in checks
-            if check["id"] == "arceos-performance-runtime-memory-aarch64"
-        )
-        script = Path(shlex.split(benchmark["command"])[1])
-        impact = analyze_changed_paths(ci_plan.WORKSPACE_ROOT, [script], {})
-        plan = ci_plan.build_main_plan(ci_plan.replace(self.upstream, impact=impact))
-
-        self.assertTrue(impact.exclusive)
-        self.assertTrue(plan["static_matrix"]["include"])
-        self.assertEqual(main_test_rows(plan), [])
+    def test_benchmark_changes_run_host_checks_without_measurements_on_pr(self) -> None:
+        for path, suite_only in (
+            ("benchmarks/arceos/runtime-memory/benchmark.sh", True),
+            ("benchmarks/starry/block-rw-bench/rust/tests/board_profiles.rs", True),
+            ("apps/arceos/component-bench/module/src/rr.rs", True),
+            ("apps/arceos/task-switch/src/convert.rs", False),
+            ("scripts/axbuild/src/execution/board.rs", False),
+        ):
+            with self.subTest(path=path):
+                impact = analyze_changed_paths(ci_plan.WORKSPACE_ROOT, [Path(path)], {})
+                self.assertEqual(impact.exclusive, suite_only)
+                plan = ci_plan.build_main_plan(ci_plan.replace(self.upstream, impact=impact))
+                self.assertTrue(plan["static_required"])
+                rows = self.assert_unique_ids(main_test_rows(plan))
+                self.assertFalse(any(row["performance_report"] for row in rows.values()))
+                if suite_only:
+                    self.assertEqual(set(rows), {"benchmark-host-checks"})
+                host = rows["benchmark-host-checks"]
+                self.assertEqual(host["group"], "Workspace")
+                self.assertEqual(host["runs_on"], ["ubuntu-latest"])
+                self.assertFalse(host["download_xtask_bin_artifact"])
 
     def test_manual_axvisor_app_paths_do_not_require_ci_registration(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

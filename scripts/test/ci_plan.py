@@ -266,16 +266,20 @@ def _build_main_plan(
     )
     if suite_only:
         test_rows = _plan_suite_rows(checks, context)
-        static_rows = []
+        # A PR changing only nightly scenarios still receives static checks.
+        static_rows = [] if test_rows else _plan_phase(checks, "static", context)
+        # Suite selection must also honor explicit Workspace path dependencies.
+        path_checks = [
+            check for check in checks
+            if check["group"] == "Workspace" and check.get("impact_paths")
+        ]
+        test_rows.extend(_plan_phase(path_checks, "test", context))
     else:
         static_rows = _plan_phase(checks, "static", context)
         impact_rows = _plan_phase(checks, "test", context)
         test_rows = impact_rows + _plan_suite_rows(
             checks, context, {row["id"] for row in impact_rows}
         )
-    if suite_only and not test_rows:
-        # A PR changing only nightly scenarios still receives static checks.
-        static_rows = _plan_phase(checks, "static", context)
     if not test_rows and not suite_only:
         raise PlanError("main CI must resolve to a non-empty test matrix")
     if not suite_only and not static_rows:

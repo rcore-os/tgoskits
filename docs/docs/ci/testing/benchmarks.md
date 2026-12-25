@@ -11,6 +11,15 @@ TGOSKits 的三条日常验证入口分别承担应用 smoke、AxVisor 功能 ni
 
 性能 check 的唯一定义位置是共享清单 `.github/ci/checks/benchmarks.toml`。`load_catalog()` 在文件名识别为 `benchmarks.toml` 时自动为每个 check 设置 `nightly_only` 与 `performance_report`，因此单项不再重复声明这两个字段；`group` 仍由每个 check 覆盖，用来选择矩阵和报告前缀。
 
+主 CI 在 [Workspace 清单](https://github.com/rcore-os/tgoskits/blob/dev/.github/ci/checks/workspace.toml) 中登记 `benchmark-host-checks`。修改 `scripts/axbuild/`、`benchmarks/`、`apps/arceos/task-switch/` 或 `apps/arceos/component-bench/` 时，拉取请求会在 `ubuntu-base` 上执行以下检查。
+
+- 在 AArch64 上交叉测试 `task-switch` 的数据转换。
+- 检查 `block-rw-bench/rust` 的格式，运行 Clippy 和 `board_profiles` 测试。
+- 关闭默认功能，运行 `arceos-component-bench` 装载器库测试。
+- 显式指定 `apps/arceos/component-bench/module/Cargo.toml`，测试独立工作区的所有二进制目标。
+
+各命令依次执行，任一失败都会使任务失败。宿主机检查不占用实体板卡，也不向性能矩阵提供构建产物。
+
 ### 1.1 三条入口
 
 三条入口都使用 `cron` 和 `workflow_dispatch`，并各自维护独立的并发组。定时运行固定读取 `dev`，手动运行则测试派发时选择的 revision；只有定时运行会把结果发布到 `dev` 性能历史。下表说明工作流边界，具体命令仍以检查清单为准。

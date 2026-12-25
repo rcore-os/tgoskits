@@ -119,7 +119,7 @@ cargo test -p arceos-component-bench --no-default-features --lib
 cargo test --manifest-path apps/arceos/component-bench/module/Cargo.toml --locked --bins
 ```
 
-这两个命令用于本地宿主机验证。`module/` 是独立工作区，需要显式指定 `--manifest-path`。
+主 CI 的 `Workspace / Benchmark host checks` 在相关拉取请求中执行这两个宿主机测试命令。`module/` 是独立工作区，需要显式指定 `--manifest-path`。
 基准工作流直接运行板卡上的 `load` 和 `call`，各自构建所需组件。
 
 ### 本地摘要与原始输出
