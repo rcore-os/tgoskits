@@ -51,3 +51,20 @@ cargo xtask axvisor build --preset qemu-x86_64
 cargo xtask axvisor build --arch x86_64 \
   --vmconfig os/axvisor/configs/vms/qemu/x86_64/linux-smp1.toml
 ```
+
+### 3.1 H610 原生 EFI
+
+在仓库根目录运行以下命令。H610 预设使用工具链中的 LLVM 工具导出原生 EFI，并将本次生成的宿主归档复制到同一目录树。
+
+```bash
+cargo xtask axvisor build --preset h610-x86_64
+```
+
+默认输出目录为 `target/axbuild/axvisor/native/h610-x86_64/`。
+
+| 相对路径 | 用途 |
+| --- | --- |
+| `EFI/AxVisor/h610.efi` | GRUB 通过 `chainloader` 加载的宿主程序 |
+| `EFI/BOOT/initramfs.cpio` | someboot 从同一卷读取的 Linux 客机配置、内核和根文件系统归档 |
+
+构建保留 ELF 和带哈希的宿主归档。其他预设沿用原有产物布局。构建不会安装文件或修改 GRUB。部署前检查同卷共享路径是否冲突，详见 [H610 引导与 GRUB 配置](https://github.com/rcore-os/tgoskits/blob/dev/docs/design/axvisor-h610.md)。

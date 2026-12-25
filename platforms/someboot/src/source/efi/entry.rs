@@ -129,7 +129,13 @@ pub(crate) fn finish_firmware_handoff(
         runtime,
         plan,
         addressing,
+        runtime_services_enabled,
     } = exited;
+    // Runtime ranges remain in the validated boot plan even when this boot
+    // skips firmware conversion and publication for `efi=noruntime`.
+    if !runtime_services_enabled {
+        return plan;
+    }
     let table = match addressing {
         #[cfg(any(target_arch = "riscv64", test))]
         super::runtime::RuntimeAddressing::Physical => {

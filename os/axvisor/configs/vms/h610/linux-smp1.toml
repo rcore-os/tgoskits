@@ -1,0 +1,27 @@
+# VM base configuration.
+[base]
+id = 1
+name = "linux-h610"
+guest_type = "passthrough"
+cpu_num = 1
+# Keep CPU0 free for the management shell and bind the single vCPU to CPU1.
+phys_cpu_sets = [2]
+
+# Linux direct boot configuration.
+[kernel]
+entry_point = 0x8000
+kernel_path = "${workspace}/target/axbuild/images/qemu-x86_64/linux/linux-qemu"
+kernel_load_addr = 0x20_0000
+enable_bios = false
+ramdisk_path = "${workspace}/target/axbuild/images/initramfs-x86_64-busybox.cpio.gz/initramfs-x86_64-busybox.cpio.gz"
+ramdisk_load_addr = 0x0600_0000
+cmdline = "console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115200 ignore_loglevel loglevel=8 rdinit=/init devtmpfs.mount=1 acpi=off pci=off nox2apic tsc=unstable no_timer_check 8250.nr_uarts=1 initcall_blacklist=ahci_pci_driver_init,i8042_init"
+
+memory_regions = [
+  { gpa = 0x0000_0000, size = 0x1000_0000 }, # System RAM 256 MiB
+]
+
+# Physical-device selection. Virtual platform devices are machine-owned.
+[devices]
+passthrough = []
+disabled = []

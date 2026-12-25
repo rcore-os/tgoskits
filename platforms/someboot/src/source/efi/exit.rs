@@ -34,6 +34,7 @@ pub(crate) struct ExitedBootServices {
     pub(super) runtime: FirmwareRuntimeContext,
     pub(super) plan: crate::entry::PrimaryBootPlan,
     pub(super) addressing: super::runtime::RuntimeAddressing,
+    pub(super) runtime_services_enabled: bool,
 }
 
 pub(crate) fn exit_boot_services(
@@ -42,8 +43,18 @@ pub(crate) fn exit_boot_services(
 ) -> Result<ExitedBootServices, (FirmwareBootContext, Status)> {
     use super::{memmap, runtime};
 
+    let runtime_services_enabled = runtime::runtime_services_enabled();
+    #[cfg(target_arch = "x86_64")]
+    if !runtime_services_enabled {
+        println!("UEFI runtime services disabled for this boot (efi=noruntime).");
+    }
+
     let prepare = || {
-        let conversion = boot.supports_virtual_address_map()?;
+        let conversion = if runtime_services_enabled {
+            boot.supports_virtual_address_map()?
+        } else {
+            false
+        };
         #[cfg(target_arch = "riscv64")]
         let cpus = crate::smp::early_cpu_area_layout(hart_id);
         #[cfg(not(target_arch = "riscv64"))]
@@ -73,8 +84,10 @@ pub(crate) fn exit_boot_services(
             .map_err(memmap::boot_plan_status)?;
             #[cfg(target_arch = "riscv64")]
             let addressing = runtime::runtime_addressing(conversion, !cfg!(any(uspace, hv)))?;
+            // Keep the normal virtual alias so retained runtime regions still
+            // go through the full protection validation under efi=noruntime.
             #[cfg(not(target_arch = "riscv64"))]
-            let addressing = if conversion {
+            let addressing = if conversion || !runtime_services_enabled {
                 runtime::RuntimeAddressing::Virtual
             } else {
                 return Err(Status::UNSUPPORTED);
@@ -102,6 +115,7 @@ pub(crate) fn exit_boot_services(
         runtime,
         plan,
         addressing,
+        runtime_services_enabled,
     })
 }
 

@@ -12,6 +12,7 @@ pub mod build;
 pub(crate) mod bundle;
 pub mod config;
 pub(crate) mod guest_build;
+mod native_export;
 pub mod rootfs;
 pub use crate::test::normal::axvisor as test;
 pub(crate) mod web_ui;
@@ -441,17 +442,49 @@ impl Axvisor {
         mut request: ResolvedAxvisorRequest,
     ) -> anyhow::Result<()> {
         self.app.set_debug_mode(request.debug)?;
-        let cargo = build::load_cargo_config(&request, self.app.workspace_context())?;
-        self.app
+        let mut cargo = build::load_cargo_config(&request, self.app.workspace_context())?;
+        let native_export = request
+            .source
+            .preset()
+            .and_then(config::presets::native_export_for);
+        if native_export.is_some() {
+            cargo.to_bin = true;
+        }
+        let output = self
+            .app
             .build(cargo.clone(), request.config_path().map(Path::to_path_buf))
             .await?;
-        self.prepare_guest_payload(
-            &mut request,
-            &mut ostool::BootPayloadConfig::default(),
-            &cargo,
-            false,
-        )
-        .await
+        let mut boot = ostool::BootPayloadConfig::default();
+        self.prepare_guest_payload(&mut request, &mut boot, &cargo, false)
+            .await?;
+        if let Some((preset_name, efi_file_name)) = native_export {
+            self.publish_native_export(
+                preset_name,
+                efi_file_name,
+                output.elf_path(),
+                boot.initramfs.as_deref().map(Path::new),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn publish_native_export(
+        &self,
+        preset_name: &str,
+        efi_file_name: &str,
+        elf_path: &Path,
+        initramfs: Option<&Path>,
+    ) -> anyhow::Result<()> {
+        let (efi_path, initramfs_path) = native_export::publish(
+            self.app.target_dir(),
+            preset_name,
+            efi_file_name,
+            elf_path,
+            initramfs,
+        )?;
+        println!("AxVisor native EFI {}", efi_path.display());
+        println!("AxVisor native initramfs {}", initramfs_path.display());
+        Ok(())
     }
 
     async fn run_uboot_request(

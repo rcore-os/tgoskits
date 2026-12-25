@@ -27,6 +27,26 @@ pub(crate) fn publish_runtime_table(system: NonNull<SystemTable>) {
     unsafe { EFI_RUNTIME_TABLE.update(|slot| *slot = system.as_ptr() as usize) };
 }
 
+#[cfg(target_arch = "x86_64")]
+fn efi_noruntime(value: Option<&str>) -> bool {
+    value == Some("noruntime")
+}
+
+/// Reports whether this boot retains EFI runtime services and publishes the
+/// runtime table after ExitBootServices. On x86_64, an exact `efi=noruntime`
+/// command-line value disables conversion and publication for this boot only;
+/// runtime memory ranges remain reserved and validated.
+pub(crate) fn runtime_services_enabled() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        !efi_noruntime(crate::cmdline::var("efi"))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        true
+    }
+}
+
 #[cfg(any(target_arch = "riscv64", test))]
 pub(crate) fn physical_runtime_table(firmware: FirmwareRuntimeContext) -> NonNull<SystemTable> {
     NonNull::new(firmware.system_table_address() as *mut SystemTable)
@@ -98,6 +118,15 @@ mod tests {
     use uefi::boot::{MemoryAttribute, MemoryType};
 
     use super::*;
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn efi_noruntime_requires_an_exact_value() {
+        assert!(efi_noruntime(Some("noruntime")));
+        for value in [None, Some(""), Some("runtime"), Some("NORUNTIME")] {
+            assert!(!efi_noruntime(value));
+        }
+    }
 
     #[test]
     fn virtual_address_map_accepts_more_than_32_filtered_descriptors() {

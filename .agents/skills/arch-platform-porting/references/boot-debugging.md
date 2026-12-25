@@ -308,6 +308,12 @@ RISC-V 主核直接入口 `kernel_entry` 在目标启用 F 扩展时，先在汇
 冷启动通过不能证明这项入口契约。主 CI 通过 `platforms/someboot/tests/direct_boot_handoff_contract.rs`
 的反汇编契约测试验证 `kernel_entry` 在进入 Rust 前完成 `sstatus.FS` 使能与 `fcsr` 清零；需要端到端手工验证 Linux kexec 交接时，使用 [apps/starry/linux-kexec](../../../../apps/starry/linux-kexec/README.md)。
 
+### x86_64 的 EFI 运行时隔离
+
+H610 使用 `cargo xtask axvisor build --preset h610-x86_64` 自动导出原生 EFI 和宿主归档。GRUB 直接 chainloader 时，检查同卷的 `/EFI/BOOT/initramfs.cpio` 和串口的 `UEFI host initramfs loaded`。该路径由多个系统共享，避免覆盖已有文件。预设已内置命令行。确认实际交接的 `efi=noruntime` 生效。x86_64 的 someboot 在退出启动服务前记录选择，保留内存规划和固件保留区，退出后跳过 `SetVirtualAddressMap` 和运行时系统表发布。依赖 EFI 运行时的时钟、变量和复位服务不可用。未显式选择时仍执行原交接流程。
+
+若退出启动服务后出现写缺页，先将 RIP 与固件运行时代码描述符比对，再用本次直接映射偏移还原 CR2 并核对运行时数据描述符。保存 CR3 和首条串口日志，分别验证地址转换、页表接管与客户机启动。仅凭关闭运行时后能启动无法确定缺页根因。详见 [H610 引导设计](../../../../docs/design/axvisor-h610.md)。
+
 ### 启动资源和逐处理器状态的所有权
 
 启动主核直接从固件枚举 CPU，将每核区域的物理区间和数量保存在 `BootCell` 中。命令行、内存图、启动页表和固件载荷同样由启动主核写入，读取方开始并发访问后保持只读。平台入口取得同步前的资源池和早期控制台，运行时的分配和控制台访问由 `somehal` 持有同步状态。
