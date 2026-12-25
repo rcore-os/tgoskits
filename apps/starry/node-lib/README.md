@@ -21,12 +21,13 @@ cargo xtask starry app qemu -t node-lib --arch riscv64
 cargo xtask starry app qemu -t node-lib --arch loongarch64
 ```
 
-`prebuild.sh` `apk add`s the musl-native Node.js 22 + npm runtime into the per-app rootfs
-`/usr`, then runs `npm ci --omit=optional` from the committed `assets/package.json` +
-`assets/package-lock.json` to provision the library `node_modules` into `/root/nlib` (nothing
-binary is committed — the dependency closure is fetched from the npm registry at build time and
-injected into the overlay). A developer with a local npm cache can point `NODE_DL_ROOT` at it
-(`--prefer-offline`, falls back to the network on a miss).
+`prebuild.sh` `apk add`s the musl-native Node.js 22 (default, Alpine v3.22) + npm runtime
+into the per-app rootfs `/usr` (set `NODE_LIB_NODE_MAJOR=24` to provision Node.js 24 from
+Alpine v3.23 instead), then runs `npm ci --omit=optional` from the committed
+`assets/package.json` + `assets/package-lock.json` to provision the library `node_modules`
+into `/root/nlib` (nothing binary is committed — the dependency closure is fetched from the
+npm registry at build time and injected into the overlay). A developer with a local npm cache
+can point `NODE_DL_ROOT` at it (`--prefer-offline`, falls back to the network on a miss).
 
 ## Coverage
 

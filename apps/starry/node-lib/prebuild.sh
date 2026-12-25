@@ -33,6 +33,15 @@ overlay_dir="${STARRY_OVERLAY_DIR:?prebuild: STARRY_OVERLAY_DIR required}"
 ASSETS="$app_dir/assets"
 PROG="$app_dir/programs"
 
+# Node major to provision. Default 22 (Alpine v3.22); set NODE_LIB_NODE_MAJOR=24
+# to provision Node 24 (Alpine v3.23).
+node_major="${NODE_LIB_NODE_MAJOR:-22}"
+case "$node_major" in
+    22) alpine_branch="v3.22" ;;
+    24) alpine_branch="v3.23" ;;
+    *) echo "prebuild: NODE_LIB_NODE_MAJOR must be 22 or 24 (got '$node_major')" >&2; exit 2 ;;
+esac
+
 # Optional offline apk cache (pre-fetched v3.22 closure) — only used if the network apk path
 # below fails. Overridable via NODE_APK_CACHE (explicit dir) or NODE_DL_ROOT (its parent root).
 default_cache="$(cd "$app_dir/../../.." 2>/dev/null && pwd)/download/nodejs-apks"
@@ -98,8 +107,8 @@ normalize_symlinks() {
 install_node() {
     [[ -f /etc/resolv.conf ]] && cp -f /etc/resolv.conf "$staging_root/etc/resolv.conf" || true
     local repo="https://dl-cdn.alpinelinux.org/alpine"
-    printf '%s/v3.22/main\n%s/v3.22/community\n' "$repo" "$repo" > "$staging_root/etc/apk/repositories"
-    echo "prebuild: apk add nodejs npm icu-data-full (Node 22 LTS) from Alpine v3.22 via $qemu_runner..."
+    printf '%s/%s/main\n%s/%s/community\n' "$repo" "$alpine_branch" "$repo" "$alpine_branch" > "$staging_root/etc/apk/repositories"
+    echo "prebuild: apk add nodejs npm icu-data-full (Node $node_major LTS) from Alpine $alpine_branch via $qemu_runner..."
     if QEMU_LD_PREFIX="$staging_root" LD_LIBRARY_PATH="$staging_root/lib:$staging_root/usr/lib" \
         "$qemu_runner" -L "$staging_root" "$staging_root/sbin/apk" --root "$staging_root" \
             --repositories-file "$staging_root/etc/apk/repositories" --keys-dir "$staging_root/etc/apk/keys" \
@@ -124,17 +133,30 @@ install_node_offline() {
 
 verify_node() {
     [[ -x "$staging_root/usr/bin/node" ]] || { echo "prebuild: no /usr/bin/node after install" >&2; exit 4; }
-    # Best-effort version gate. Probing the freshly-apk'd node under qemu-user can crash for the
-    # SAME-arch case (x86 node under qemu-x86_64-static — V8 JIT/mmap trips a qemu-user SIGSEGV),
-    # so an empty/failed probe is NOT fatal: apk already verified the package, and run_all.py on
-    # the real StarryOS target prints the node version and gates the carpets (authoritative check).
-    local nodever
-    nodever="$(QEMU_LD_PREFIX="$staging_root" "$qemu_runner" -L "$staging_root" \
-        "$staging_root/usr/bin/node" -p 'process.versions.node' 2>/dev/null || true)"
+    # On a same-arch host, run the staged binary through its own musl loader
+    # instead of qemu-user: no emulation is needed, and QEMU 8.2.2's x86_64
+    # TCG internally SIGSEGVs on Node 24's V8 JIT.
+    #
+    # On cross-arch hosts the probe runs under qemu-user. It must be --jitless:
+    # the version query needs no JIT, and disabling it avoids a QEMU user-mode
+    # crash during V8 startup without changing how Node runs in the guest.
+    local nodever loader="$staging_root/lib/ld-musl-${arch}.so.1"
+    if [[ "$(uname -m)" = "$arch" && -x "$loader" ]]; then
+        if ! nodever="$("$loader" --library-path "$staging_root/lib:$staging_root/usr/lib" \
+            "$staging_root/usr/bin/node" -p 'process.versions.node')"; then
+            echo "prebuild: Node version probe failed" >&2
+            exit 5
+        fi
+    else
+        if ! nodever="$(QEMU_LD_PREFIX="$staging_root" "$qemu_runner" -L "$staging_root" \
+            "$staging_root/usr/bin/node" --jitless -p 'process.versions.node')"; then
+            echo "prebuild: Node version probe failed" >&2
+            exit 5
+        fi
+    fi
     case "$nodever" in
-        22.*|2[3-9].*|[3-9][0-9].*) echo "prebuild: provisioned node v$nodever" ;;
-        '') echo "prebuild: node version probe unavailable under qemu-user (same-arch V8/JIT); on-target run_all.py gates the version" ;;
-        *) echo "prebuild: WARNING unexpected node version '$nodever' (want >=22); deferring to on-target run" ;;
+        "$node_major".*) echo "prebuild: provisioned node v$nodever" ;;
+        *) echo "prebuild: need Node $node_major but got '$nodever'" >&2; exit 5 ;;
     esac
 }
 
@@ -176,9 +198,14 @@ run_npm_ci() {
     fi
     local npm_cli="$staging_root/usr/lib/node_modules/npm/bin/npm-cli.js"
     [[ -f "$npm_cli" ]] || { echo "prebuild: no host npm and no apk npm at $npm_cli" >&2; return 1; }
+    local jitless_flag=()
+    if [[ "$node_major" = "24" || "$(uname -m)" != "$arch" ]]; then
+        jitless_flag=(--jitless)
+    fi
     echo "prebuild: npm ci via apk npm under $qemu_runner (musl node, arch $arch)"
     ( cd "$dir" && QEMU_LD_PREFIX="$staging_root" HOME="$dir" \
-        "$qemu_runner" -L "$staging_root" "$staging_root/usr/bin/node" "$npm_cli" \
+        "$qemu_runner" -L "$staging_root" "$staging_root/usr/bin/node" \
+            "${jitless_flag[@]+"${jitless_flag[@]}"}" "$npm_cli" \
             ci --omit=optional --no-audit --no-fund --loglevel=warn "$@" )
 }
 
