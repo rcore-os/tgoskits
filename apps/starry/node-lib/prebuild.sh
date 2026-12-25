@@ -34,16 +34,15 @@ overlay_dir="${STARRY_OVERLAY_DIR:?prebuild: STARRY_OVERLAY_DIR required}"
 ASSETS="$app_dir/assets"
 PROG="$app_dir/programs"
 
+# shellcheck source=../node-provision-common/node-provision.sh
+source "$(cd "$app_dir/../node-provision-common" && pwd)/node-provision.sh"
+
 # Node major to provision. Default 22 (Alpine v3.22); set NODE_LIB_NODE_MAJOR=24
 # to provision Node 24 (Alpine v3.23).
 node_major="${NODE_LIB_NODE_MAJOR:-22}"
-case "$node_major" in
-    22) alpine_branch="v3.22" ;;
-    24) alpine_branch="v3.23" ;;
-    *) echo "prebuild: NODE_LIB_NODE_MAJOR must be 22 or 24 (got '$node_major')" >&2; exit 2 ;;
-esac
+alpine_branch="$(node_resolve_alpine_branch "$node_major" "NODE_LIB_NODE_MAJOR")" || exit $?
 
-# Optional offline apk cache (versioned at <arch>-node<major>, with legacy <arch>/ fallback for
+# Optional offline apk cache (versioned at <arch>-node<major>, with legacy <arch>/ fallback fo
 # Node 22 v3.22 closures) — only used if the network apk path below fails. Overridable via
 # NODE_APK_CACHE (explicit dir) or NODE_DL_ROOT (its parent root).
 default_cache="$(cd "$app_dir/../../.." 2>/dev/null && pwd)/download/nodejs-apks"
@@ -96,7 +95,7 @@ extract_base_rootfs() {
 normalize_symlinks() {
     # qemu-user resolves ABSOLUTE symlink targets against the HOST root, so an alpine
     # `usr/lib/libz.so.1 -> /usr/lib/libz.so.1.3.2` dangles on a non-alpine build host and apk
-    # fails to load its libz/libssl closure ("symbol not found"). Rewrite absolute symlinks under
+    # fails to load its libz/libssl closure ("symbol not found"). Rewrite absolute symlinks unde
     # the staging lib dirs to relative targets that resolve inside the staging tree.
     local link tgt rel
     while IFS= read -r link; do
@@ -131,7 +130,7 @@ resolve_offline_apk_dir() {
     return 1
 }
 install_node_offline() {
-    local dir
+    local di
     if ! dir="$(resolve_offline_apk_dir)"; then
         local hint="$apk_cache/$arch-node$node_major"
         [[ "$node_major" = "22" ]] && hint="$hint (or legacy $apk_cache/$arch)"
@@ -151,34 +150,7 @@ install_node_offline() {
 }
 
 verify_node() {
-    [[ -x "$staging_root/usr/bin/node" ]] || { echo "prebuild: no /usr/bin/node after install" >&2; exit 4; }
-    # On a same-arch host, run the staged binary through its own musl loader
-    # instead of qemu-user: no emulation is needed, and QEMU 8.2.2's x86_64
-    # TCG internally SIGSEGVs on Node 24's V8 JIT.
-    #
-    # On cross-arch hosts the probe runs under qemu-user. It must be --jitless:
-    # the version query needs no JIT, and disabling it avoids a QEMU user-mode
-    # crash during V8 startup without changing how Node runs in the guest.
-    # If the probe command itself fails or returns empty output (for example due to
-    # a host/qemu-user quirk), keep the legacy graceful warning and defer the
-    # authoritative check to on-target run-nlib.sh; only mismatching non-empty
-    # version output fails here.
-    local nodever="" probe_rc=0 loader="$staging_root/lib/ld-musl-${arch}.so.1"
-    if [[ "$(uname -m)" = "$arch" && -x "$loader" ]]; then
-        nodever="$("$loader" --library-path "$staging_root/lib:$staging_root/usr/lib" \
-            "$staging_root/usr/bin/node" -p 'process.versions.node' 2>/dev/null)" || probe_rc=$?
-    else
-        nodever="$(QEMU_LD_PREFIX="$staging_root" "$qemu_runner" -L "$staging_root" \
-            "$staging_root/usr/bin/node" --jitless -p 'process.versions.node' 2>/dev/null)" || probe_rc=$?
-    fi
-    if [[ "$probe_rc" -ne 0 || -z "$nodever" ]]; then
-        echo "prebuild: WARNING node version probe unavailable (status=$probe_rc, arch=$arch); deferring version gate to on-target run-nlib.sh" >&2
-        return 0
-    fi
-    case "$nodever" in
-        "$node_major".*) echo "prebuild: provisioned node v$nodever" ;;
-        *) echo "prebuild: need Node $node_major but got '$nodever'" >&2; exit 5 ;;
-    esac
+    node_verify_staged_binary "$staging_root" "$arch" "$qemu_runner" "$node_major"
 }
 
 copy_to_overlay() {
