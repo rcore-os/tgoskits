@@ -1,0 +1,32 @@
+[package]
+name = "ax-atomic"
+version = "0.1.0"
+repository = "https://github.com/rcore-os/tgoskits"
+edition.workspace = true
+license = "Apache-2.0"
+description = "Atomic types for targets without native 64-bit atomics."
+keywords = ["atomic", "no-std", "riscv32"]
+categories = ["no-std", "hardware-support"]
+
+# Hosted Linux/Android targets keep the lock-based portable-atomic fallback
+# isolated from the bare-metal backend selected by `single-core` or `smp`.
+# The ArceOS riscv32 std build additionally opts into the S-mode backend via
+# the `ax_atomic_riscv32_smode` cfg injected by axbuild.
+[target.'cfg(all(not(target_has_atomic = "64"), any(target_os = "linux", target_os = "android")))'.dependencies]
+portable-atomic = { version = "1", default-features = false, features = ["fallback"] }
+
+[target.'cfg(all(not(target_has_atomic = "64"), not(any(target_os = "linux", target_os = "android"))))'.dependencies]
+ax-atomic-bare.workspace = true
+
+[features]
+default = []
+fallback = []
+single-core = ["ax-atomic-bare/single-core"]
+smp = ["ax-atomic-bare/smp"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(ax_atomic_riscv32_smode)',
+    'cfg(portable_atomic_unsafe_assume_single_core)',
+    'cfg(portable_atomic_unsafe_assume_privileged)',
+] }

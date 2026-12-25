@@ -53,6 +53,7 @@ fn resolve_binding_irq_source(source: ax_driver::BindingIrqSource) -> Result<Irq
 #[cfg(any(
     target_arch = "aarch64",
     target_arch = "loongarch64",
+    target_arch = "riscv32",
     target_arch = "riscv64"
 ))]
 fn resolve_fdt_irq_spec(spec: ax_driver::FdtIrqSpec) -> Result<IrqId, IrqError> {
@@ -68,6 +69,7 @@ fn resolve_fdt_irq_spec(spec: ax_driver::FdtIrqSpec) -> Result<IrqId, IrqError> 
 #[cfg(not(any(
     target_arch = "aarch64",
     target_arch = "loongarch64",
+    target_arch = "riscv32",
     target_arch = "riscv64"
 )))]
 fn resolve_fdt_irq_spec(_spec: ax_driver::FdtIrqSpec) -> Result<IrqId, IrqError> {

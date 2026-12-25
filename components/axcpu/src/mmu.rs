@@ -126,5 +126,5 @@ impl Native {
     }
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 pub use crate::arch::current::mmu::{Satp, SatpMode, install_page_table, read_satp};

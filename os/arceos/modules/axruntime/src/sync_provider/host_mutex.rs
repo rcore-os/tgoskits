@@ -4,12 +4,12 @@
 //! real std blocking and has no scheduler-owned PI state. Native kernel builds
 //! select RuntimeMutexOps; this adapter does not model task scheduling or PI.
 
-use core::{
-    panic::Location,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::panic::Location;
 use std::sync::{Condvar, Mutex};
 
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt;
+use ax_atomic::{AtomicU64, Ordering};
 use ax_sync::interface::{LockMetadata, MutexStorage};
 
 // The first lock may be taken inside an allocation failure probe. Ownership

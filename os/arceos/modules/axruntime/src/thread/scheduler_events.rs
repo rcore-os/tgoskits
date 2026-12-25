@@ -1,6 +1,6 @@
 //! Physical scheduler timer and IPI event delivery.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use ax_atomic::{AtomicU64, Ordering};
 
 const TASK_CLOCK_EVENT_IRQ_BUDGET: usize = 64;
 

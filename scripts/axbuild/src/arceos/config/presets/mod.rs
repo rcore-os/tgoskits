@@ -3,6 +3,7 @@
 mod orangepi_5_plus;
 mod qemu_aarch64;
 mod qemu_loongarch64;
+mod qemu_riscv32;
 mod qemu_riscv64;
 mod qemu_x86_64;
 
@@ -38,6 +39,7 @@ pub(crate) static PRESETS: &[&ArceosPreset] = &[
     &orangepi_5_plus::ORANGEPI_5_PLUS,
     &qemu_aarch64::QEMU_AARCH64,
     &qemu_loongarch64::QEMU_LOONGARCH64,
+    &qemu_riscv32::QEMU_RISCV32,
     &qemu_riscv64::QEMU_RISCV64,
     &qemu_x86_64::QEMU_X86_64,
 ];
@@ -50,6 +52,7 @@ pub(crate) fn default_qemu_preset(target: &str) -> Option<&'static ArceosPreset>
     use ax_config::boards::*;
     match target {
         TARGET_AARCH64 => Some(&qemu_aarch64::QEMU_AARCH64),
+        TARGET_RISCV32 => Some(&qemu_riscv32::QEMU_RISCV32),
         TARGET_RISCV64 => Some(&qemu_riscv64::QEMU_RISCV64),
         TARGET_LOONGARCH64 => Some(&qemu_loongarch64::QEMU_LOONGARCH64),
         TARGET_X86_64 => Some(&qemu_x86_64::QEMU_X86_64),

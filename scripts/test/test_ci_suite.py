@@ -726,5 +726,19 @@ class ExplicitAxvisorCheckRoutingTests(unittest.TestCase):
                 self.assertEqual({row.template_id for row in rows}, {'behavior-a', 'behavior-b'})
 
 
+class Riscv32SuitePathTests(unittest.TestCase):
+    def test_riscv32_paths_resolve_to_the_riscv32_arch(self) -> None:
+        for path, expected in (
+            ("test-suit/arceos/rust/qemu-riscv32.toml", {"riscv32"}),
+            (
+                "test-suit/arceos/rust/build-riscv32imac-unknown-none-elf.toml",
+                {"riscv32"},
+            ),
+            ("scripts/targets/std/pie/riscv32gc-unknown-linux-musl.json", {"riscv32"}),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(ci_suite._arches_for_path(Path(path)), expected)
+
+
 if __name__ == "__main__":
     unittest.main()

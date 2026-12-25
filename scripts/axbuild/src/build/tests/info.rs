@@ -1,7 +1,7 @@
 use super::*;
 use crate::build::info::{
-    package_enables_mmu, package_enables_mmu_with_defaults, package_mmu_enabled,
-    toolchain_rustflags, toolchain_rustflags_for_mmu,
+    package_enables_feature, package_enables_mmu, package_enables_mmu_with_defaults,
+    package_mmu_enabled, toolchain_rustflags, toolchain_rustflags_for_mmu,
 };
 
 fn prepare_rustflags_cargo(
@@ -175,6 +175,208 @@ fn build_config_rustflags_extend_only_the_active_environment_source() {
             );
         }
     }
+}
+
+#[test]
+fn arceos_default_features_forward_smp_to_ax_atomic() {
+    let metadata = repo_metadata();
+
+    assert!(
+        package_enables_feature(
+            "arceos-helloworld",
+            &metadata,
+            &[],
+            true,
+            "ax-atomic",
+            "smp",
+        )
+        .unwrap()
+    );
+    assert!(
+        !package_enables_feature(
+            "arceos-helloworld",
+            &metadata,
+            &[],
+            true,
+            "ax-atomic",
+            "single-core",
+        )
+        .unwrap()
+    );
+}
+
+#[test]
+fn bare_riscv32_single_hart_build_injects_single_core_backend() {
+    let metadata = repo_metadata();
+    let info = CommonConfig {
+        max_cpu_num: Some(1),
+        ..CommonConfig::default()
+    };
+    let cargo = into_prepared_no_std_cargo_config_with_metadata_and_defaults(
+        info,
+        "ax-hal",
+        "riscv32imac-unknown-none-elf",
+        &metadata,
+        BareKernelLinkMode::Default,
+        true,
+        default_runtime(),
+    )
+    .unwrap();
+    let flags = inline_target_rustflags(&cargo);
+    assert!(
+        flags
+            .windows(2)
+            .any(|pair| { pair == ["--cfg", "portable_atomic_unsafe_assume_single_core"] })
+    );
+    assert!(
+        flags
+            .windows(2)
+            .any(|pair| pair == ["--cfg", "portable_atomic_s_mode"])
+    );
+}
+
+#[test]
+fn bare_riscv32_multi_hart_requires_explicit_smp_backend() {
+    let metadata = repo_metadata();
+    for (package, features, expected) in [
+        ("ax-alloc", vec![], "max_cpu_num=2"),
+        (
+            "ax-atomic",
+            vec!["single-core".to_string()],
+            "mutually exclusive",
+        ),
+    ] {
+        let info = CommonConfig {
+            features,
+            max_cpu_num: Some(2),
+            ..CommonConfig::default()
+        };
+        let error = into_prepared_no_std_cargo_config_with_metadata_and_defaults(
+            info,
+            package,
+            "riscv32imac-unknown-none-elf",
+            &metadata,
+            BareKernelLinkMode::Default,
+            true,
+            default_runtime(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn std_riscv32_injects_smode_atomic_cfg_and_rejects_smp() {
+    let metadata = repo_metadata();
+    let root = tempfile::tempdir().unwrap();
+    let info = CommonConfig {
+        max_cpu_num: Some(1),
+        ..CommonConfig::default()
+    };
+    let cargo = into_prepared_std_cargo_config_with_metadata(
+        info,
+        "arceos-helloworld",
+        "riscv32imac-unknown-none-elf",
+        &metadata,
+        root.path(),
+        default_runtime(),
+    )
+    .unwrap();
+    let source = fs::read_to_string(cargo.extra_config.as_ref().unwrap()).unwrap();
+    let config: toml::Table = toml::from_str(&source).unwrap();
+    let flags: Vec<&str> = config["target"]["riscv32gc-unknown-linux-musl"]["rustflags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|flag| flag.as_str().unwrap())
+        .collect();
+    assert!(
+        flags
+            .windows(2)
+            .any(|pair| pair == ["--cfg", "ax_atomic_riscv32_smode"]),
+        "missing riscv32 S-mode atomic cfg: {flags:?}"
+    );
+
+    let multi_hart = CommonConfig {
+        max_cpu_num: Some(2),
+        ..CommonConfig::default()
+    };
+    let error = into_prepared_std_cargo_config_with_metadata(
+        multi_hart,
+        "arceos-helloworld",
+        "riscv32imac-unknown-none-elf",
+        &metadata,
+        root.path(),
+        default_runtime(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("max_cpu_num must be 1"), "{error}");
+
+    let smp = CommonConfig {
+        max_cpu_num: Some(1),
+        features: vec!["smp".to_string()],
+        ..CommonConfig::default()
+    };
+    let error = into_prepared_std_cargo_config_with_metadata(
+        smp,
+        "arceos-helloworld",
+        "riscv32imac-unknown-none-elf",
+        &metadata,
+        root.path(),
+        default_runtime(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("remove SMP feature"), "{error}");
+}
+
+#[test]
+fn bare_riscv32_multi_hart_accepts_forwarded_smp_backend() {
+    let metadata = repo_metadata();
+    let info = CommonConfig {
+        features: vec!["smp".to_string()],
+        max_cpu_num: Some(2),
+        ..CommonConfig::default()
+    };
+    let cargo = into_prepared_no_std_cargo_config_with_metadata_and_defaults(
+        info,
+        "ax-hal",
+        "riscv32imac-unknown-none-elf",
+        &metadata,
+        BareKernelLinkMode::Default,
+        true,
+        default_runtime(),
+    )
+    .unwrap();
+    let flags = inline_target_rustflags(&cargo);
+    assert!(!flags.iter().any(|flag| {
+        flag == "portable_atomic_unsafe_assume_single_core" || flag == "portable_atomic_s_mode"
+    }));
+}
+
+#[test]
+fn native_64_bit_targets_do_not_inject_atomic_backend_cfgs() {
+    let metadata = repo_metadata();
+    let info = CommonConfig {
+        max_cpu_num: Some(4),
+        ..CommonConfig::default()
+    };
+    let cargo = into_prepared_no_std_cargo_config_with_metadata_and_defaults(
+        info,
+        "ax-hal",
+        "aarch64-unknown-none-softfloat",
+        &metadata,
+        BareKernelLinkMode::Default,
+        true,
+        default_runtime(),
+    )
+    .unwrap();
+    let flags = inline_target_rustflags(&cargo);
+    assert!(!flags.iter().any(|flag| {
+        flag == "portable_atomic_unsafe_assume_single_core" || flag == "portable_atomic_s_mode"
+    }));
 }
 
 #[test]

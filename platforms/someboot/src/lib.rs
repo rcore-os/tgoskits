@@ -42,8 +42,8 @@ cfg_select! {
         /// Architecture-specific boot implementation.
         pub mod arch;
 
-        #[cfg(target_arch = "riscv64")]
-        #[path = "arch/riscv64/mod.rs"]
+        #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
+        #[path = "arch/riscv/mod.rs"]
         /// Architecture-specific boot implementation.
         pub mod arch;
 
@@ -51,6 +51,10 @@ cfg_select! {
         #[path = "arch/loongarch64/loongson.rs"]
         mod loongson;
 
+        #[cfg(not(target_arch = "riscv32"))]
+        mod acpi;
+        #[cfg(target_arch = "riscv32")]
+        #[path = "acpi_stub.rs"]
         mod acpi;
         mod boot_cell;
         mod boot_payload;

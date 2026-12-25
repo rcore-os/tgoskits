@@ -34,14 +34,15 @@ pub struct PteConfig {
     pub cache: MemoryCache,
 }
 
-#[cfg(any(target_arch = "riscv64", test))]
-pub(crate) fn sv39_boot_mapping(
+#[cfg(any(target_arch = "riscv32", target_arch = "riscv64", test))]
+fn riscv_boot_mapping(
     virtual_start: usize,
     physical: core::ops::Range<usize>,
     attr: MemoryCache,
+    width: u32,
 ) -> Result<page_table_generic::MapConfig<PteConfig>, super::NoMapError> {
     let size = physical.len();
-    table_range(virtual_start, size, 39, false)?;
+    table_range(virtual_start, size, width, false)?;
     Ok(page_table_generic::MapConfig {
         vaddr: virtual_start.into(),
         paddr: physical.start.into(),
@@ -56,6 +57,24 @@ pub(crate) fn sv39_boot_mapping(
         allow_huge: true,
         flush: false,
     })
+}
+
+#[cfg(any(target_arch = "riscv64", test))]
+pub(crate) fn sv39_boot_mapping(
+    virtual_start: usize,
+    physical: core::ops::Range<usize>,
+    attr: MemoryCache,
+) -> Result<page_table_generic::MapConfig<PteConfig>, super::NoMapError> {
+    riscv_boot_mapping(virtual_start, physical, attr, 39)
+}
+
+#[cfg(target_arch = "riscv32")]
+pub(crate) fn sv32_boot_mapping(
+    virtual_start: usize,
+    physical: core::ops::Range<usize>,
+    attr: MemoryCache,
+) -> Result<page_table_generic::MapConfig<PteConfig>, super::NoMapError> {
+    riscv_boot_mapping(virtual_start, physical, attr, 32)
 }
 
 #[cfg(not(target_arch = "loongarch64"))]
@@ -87,7 +106,11 @@ pub(crate) struct MappingInputs<'a> {
     pub(crate) kernel_va: usize,
     #[cfg(not(target_arch = "loongarch64"))]
     pub(crate) percpu: Range<usize>,
-    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    #[cfg(any(
+        target_arch = "aarch64",
+        target_arch = "riscv32",
+        target_arch = "riscv64"
+    ))]
     pub(crate) uart: Option<&'a super::MemoryDescriptor>,
     #[cfg(target_arch = "loongarch64")]
     pub(crate) native_stack: Option<Range<usize>>,
@@ -100,9 +123,17 @@ pub(crate) enum MappingPurpose {
     Memory(super::MemoryType),
     #[cfg(target_arch = "loongarch64")]
     FirmwareStack,
-    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    #[cfg(any(
+        target_arch = "aarch64",
+        target_arch = "riscv32",
+        target_arch = "riscv64"
+    ))]
     RuntimeDevice,
-    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    #[cfg(any(
+        target_arch = "aarch64",
+        target_arch = "riscv32",
+        target_arch = "riscv64"
+    ))]
     Console,
 }
 
@@ -123,9 +154,13 @@ impl MappingPurpose {
             },
             #[cfg(target_arch = "loongarch64")]
             Self::FirmwareStack => "EFI stack",
-            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+            #[cfg(any(
+                target_arch = "aarch64",
+                target_arch = "riscv32",
+                target_arch = "riscv64"
+            ))]
             Self::RuntimeDevice => "EFI runtime MMIO",
-            #[cfg(target_arch = "riscv64")]
+            #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
             Self::Console => "Console",
             #[cfg(target_arch = "aarch64")]
             Self::Console => "Debug serial",
@@ -211,7 +246,11 @@ impl MappingPlan {
                 kernel_va,
                 #[cfg(not(target_arch = "loongarch64"))]
                 percpu: plan.percpu.clone(),
-                #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+                #[cfg(any(
+                    target_arch = "aarch64",
+                    target_arch = "riscv32",
+                    target_arch = "riscv64"
+                ))]
                 uart: _uart,
                 #[cfg(target_arch = "loongarch64")]
                 native_stack: platform.inputs.native_stack.clone(),
@@ -369,6 +408,8 @@ impl Drop for MappingPlan {
 fn boot_table_range(start: usize, size: usize) -> Result<Range<usize>, super::NoMapError> {
     let width = if cfg!(target_arch = "riscv64") {
         39
+    } else if cfg!(target_arch = "riscv32") {
+        32
     } else {
         48
     };
@@ -386,6 +427,9 @@ fn table_range(
         .checked_add(size)
         .filter(|&end| end > start)
         .ok_or(NoMapError::InvalidRange)?;
+    if width >= usize::BITS {
+        return Ok(start..end);
+    }
     let upper_start = usize::MAX - (1usize << width) + 1;
     let lower_end = 1usize << width;
     let canonical = if shared_root {
@@ -475,7 +519,11 @@ pub(crate) fn boot_table_addr() -> usize {
 }
 
 /// Checks every page through the address the relocated console will use.
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "riscv32",
+    target_arch = "riscv64"
+))]
 pub(crate) fn verify_uart_mapping(
     table: &ArchPageTable<Ram>,
     region: &super::MemoryDescriptor,

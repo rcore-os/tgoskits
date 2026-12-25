@@ -1,9 +1,8 @@
 //! Physical spin and read-write lock state transitions.
 
-use core::{
-    hint::spin_loop,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-};
+use core::hint::spin_loop;
+
+use ax_atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const READER: usize = 1;
 const WRITER: usize = 1 << (usize::BITS - 1);

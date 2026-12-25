@@ -1,5 +1,4 @@
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
-
+use ax_atomic::{AtomicBool, AtomicPtr, Ordering};
 use ax_task::runtime::cpu::{LocalIrqState, PreemptGuardToken};
 
 use super::*;
@@ -8,7 +7,7 @@ static SCHED_SWITCH_TRACE_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_m
 static SCHED_SWITCH_TRACE_ENABLED: AtomicBool = AtomicBool::new(false);
 
 unsafe fn membarrier_ipi_memory_barrier(_arg: *mut ()) {
-    core::sync::atomic::fence(Ordering::SeqCst);
+    ax_atomic::fence(Ordering::SeqCst);
 }
 
 unsafe fn membarrier_ipi_refresh_run_queue(_arg: *mut ()) {

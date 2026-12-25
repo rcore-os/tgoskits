@@ -133,6 +133,26 @@ jobs:
         with:
           node-version: ${{ matrix.node_version }}
 
+      - name: Bootstrap riscv32 QEMU
+        if: matrix.require_qemu_riscv32 && matrix.container_image != ''
+        run: |
+          set -euo pipefail
+          if command -v qemu-system-riscv32 >/dev/null 2>&1; then
+            echo "qemu-system-riscv32 is already available; skipping bootstrap" >&2
+            exit 0
+          fi
+          apt-get update
+          apt-get install -y --no-install-recommends qemu-system-misc
+          command -v qemu-system-riscv32
+          firmware_dir="${QEMU_BIOS_DIR:-/usr/share/qemu}"
+          firmware="${firmware_dir}/opensbi-riscv32-generic-fw_dynamic.bin"
+          if [ ! -f "${firmware}" ]; then
+            mkdir -p "${firmware_dir}"
+            curl --proto '=https' --tlsv1.2 -fsSL \
+              https://raw.githubusercontent.com/qemu/qemu/v8.2.2/pc-bios/opensbi-riscv32-generic-fw_dynamic.bin \
+              -o "${firmware}"
+          fi
+
       - name: Run command
         env:
           MATRIX_APK_REGION: ${{ matrix.apk_region }}

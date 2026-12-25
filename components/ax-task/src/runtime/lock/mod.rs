@@ -5,8 +5,7 @@ mod irq_ticket;
 mod preempt;
 mod raw;
 
-use core::sync::atomic::{Ordering, compiler_fence, fence};
-
+use ax_atomic::{Ordering, compiler_fence, fence};
 pub(crate) use irq::*;
 pub(crate) use irq_ticket::*;
 pub(crate) use preempt::*;

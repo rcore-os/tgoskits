@@ -5,8 +5,11 @@ use core::{
     fmt,
     mem::MaybeUninit,
     ptr::NonNull,
-    sync::atomic::{AtomicU8, AtomicU64, Ordering},
 };
+
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt;
+use ax_atomic::{AtomicU8, AtomicU64, Ordering};
 
 use super::entry::{FastReleaseAttempt, try_release_current_owner_word};
 use crate::thread::{ParkTicket, ThreadHandle};

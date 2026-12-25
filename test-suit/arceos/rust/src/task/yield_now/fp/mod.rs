@@ -16,6 +16,10 @@ cfg_select! {
         mod aarch64;
         use aarch64 as registers;
     }
+    target_arch = "riscv32" => {
+        mod riscv32;
+        use riscv32 as registers;
+    }
     target_arch = "riscv64" => {
         mod riscv64;
         use riscv64 as registers;
@@ -27,6 +31,8 @@ cfg_select! {
 }
 
 pub(super) fn run() {
+    #[cfg(target_arch = "riscv32")]
+    registers::check_initial_state_reset();
     let cpu_count = ax_std::os::arceos::task::sched::cpu_topology_len().unwrap();
     let cpu = usize::from(cpu_count > 1);
     let overlap = Arc::new(Barrier::new(2));

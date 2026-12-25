@@ -100,8 +100,8 @@ fn enumeration_reaches_each_root_ports_own_endpoint() {
     assert!(writes[1].load(Ordering::Relaxed) > 0);
 }
 use alloc::{collections::BTreeSet, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use ax_atomic::{AtomicU64, AtomicUsize, Ordering};
 use fdt_edit::NodeId;
 
 use super::{PcieEnumterator, ProbePci};

@@ -1,9 +1,8 @@
 //! Page allocation and address-translation capabilities for the file cache.
 
 #[cfg(any(test, feature = "host-test"))]
-use core::sync::atomic::AtomicU64;
-use core::sync::atomic::{AtomicBool, Ordering};
-
+use ax_atomic::AtomicU64;
+use ax_atomic::{AtomicBool, Ordering};
 use ax_lazyinit::OnceLock;
 use axfs_ng_vfs::{VfsError, VfsResult};
 
@@ -31,7 +30,7 @@ pub trait FsPageProvider: Send + Sync {
 #[derive(Debug)]
 pub struct FsPage {
     addr: usize,
-    #[cfg(any(test, feature = "host-test"))]
+    #[cfg_attr(not(any(test, feature = "host-test")), allow(dead_code))]
     generation: u64,
 }
 
@@ -43,7 +42,6 @@ impl FsPage {
     pub const unsafe fn from_raw(addr: usize) -> Self {
         Self {
             addr,
-            #[cfg(any(test, feature = "host-test"))]
             generation: 0,
         }
     }
@@ -117,12 +115,15 @@ pub fn has_page_provider() -> bool {
 #[cfg(any(test, feature = "host-test"))]
 /// Instrumented page provider and scoped test helpers for page-cache tests.
 pub mod test_support {
-    use core::sync::atomic::AtomicUsize;
     use std::{
         alloc::{Layout, alloc_zeroed, dealloc},
         ptr::NonNull,
         sync::Mutex,
     };
+
+    #[cfg(not(target_has_atomic = "64"))]
+    use ax_atomic::AtomicExt;
+    use ax_atomic::AtomicUsize;
 
     use super::*;
 

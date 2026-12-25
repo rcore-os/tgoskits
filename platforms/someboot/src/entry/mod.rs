@@ -143,7 +143,11 @@ pub(crate) fn execute_primary(plan: PrimaryBootPlan) -> crate::mem::BootMappingM
     if let Some(archive) = memory.archive {
         crate::boot_payload::publish(archive);
     }
-    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    #[cfg(any(
+        target_arch = "aarch64",
+        target_arch = "riscv32",
+        target_arch = "riscv64"
+    ))]
     let uart = match &console {
         Ok(ConsolePlan::Device { mmio, .. }) => mmio.clone(),
         _ => None,
@@ -153,7 +157,11 @@ pub(crate) fn execute_primary(plan: PrimaryBootPlan) -> crate::mem::BootMappingM
     }
     print_boot_location();
     let mappings = memory.activate_allocations();
-    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    #[cfg(any(
+        target_arch = "aarch64",
+        target_arch = "riscv32",
+        target_arch = "riscv64"
+    ))]
     let mappings = crate::mem::BootMappingMemory { uart, ..mappings };
     mappings
 }
@@ -175,7 +183,11 @@ pub(crate) enum ConsolePlan {
     Device {
         spec: ConsoleSpec,
         fallback_on_error: bool,
-        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+        #[cfg(any(
+            target_arch = "aarch64",
+            target_arch = "riscv32",
+            target_arch = "riscv64"
+        ))]
         mmio: Option<crate::mem::MemoryDescriptor>,
     },
 }
@@ -217,7 +229,11 @@ fn plan_console_memory(
         let plan = ConsolePlan::Device {
             spec,
             fallback_on_error,
-            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+            #[cfg(any(
+                target_arch = "aarch64",
+                target_arch = "riscv32",
+                target_arch = "riscv64"
+            ))]
             mmio: reservation.as_ref().map(|(region, _)| region.clone()),
         };
         let Some((region, authorization)) = reservation else {
@@ -393,7 +409,7 @@ fn reserve_console_mmio(
         .map_err(|_| EarlyUartInitError::MemoryMapConflict)
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
 pub(crate) fn primary_init_early(params: PrimaryCpuInitInfo) -> crate::mem::BootMappingMemory {
     prepare_primary(params, None);
     execute_primary(direct_plan())
