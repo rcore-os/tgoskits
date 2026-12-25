@@ -39,18 +39,21 @@ impl Ext4GroupDesc {
         )
     )]
     const fn is_supported_record_size(size: usize) -> bool {
-        size == 32 || (size >= 64 && size <= 1024 && size != 0 && (size & (size - 1)) == 0)
+        size == Self::GOOD_OLD_DESC_SIZE
+            || (size >= Self::EXT4_DESC_SIZE_64BIT
+                && size <= Self::MAX_DESC_SIZE
+                && (size & (size - 1)) == 0)
     }
 
     #[cfg_attr(
         feature = "verus",
         verus_spec(ret =>
-            requires bytes@.len() == 32 || bytes@.len() >= 64,
+            requires bytes@.len() == Self::GOOD_OLD_DESC_SIZE || bytes@.len() >= Self::EXT4_DESC_SIZE_64BIT,
             ensures super::verification::group_desc_decode_matches(bytes@, ret)
         )
     )]
     fn from_validated_disk_bytes(bytes: &[u8]) -> Self {
-        if bytes.len() == 32 {
+        if bytes.len() == Self::GOOD_OLD_DESC_SIZE {
             Self {
                 bg_block_bitmap_lo: read_u32_le(&bytes[0..4]),
                 bg_inode_bitmap_lo: read_u32_le(&bytes[4..8]),
@@ -108,6 +111,7 @@ impl Ext4GroupDesc {
 
 impl Ext4GroupDesc {
     /// Largest group descriptor accepted by Linux ext4.
+    #[cfg_attr(feature = "verus", verus_verify)]
     pub const MAX_DESC_SIZE: usize = crate::config::GROUP_DESC_SIZE_MAX as usize;
 
     /// Encodes the known fields while retaining extension bytes beyond byte 64.
@@ -159,6 +163,6 @@ impl DiskFormat for Ext4GroupDesc {
     }
 
     fn disk_size() -> usize {
-        64
+        Self::EXT4_DESC_SIZE_64BIT
     }
 }

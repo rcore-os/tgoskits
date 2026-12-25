@@ -11,10 +11,9 @@ verus! {
 
 /// Record sizes ext4 accepts for a group descriptor.
 pub open spec fn supported_record_size(size: usize) -> bool {
-    size == 32
-        || (size >= 64
-            && size <= 1024
-            && size != 0
+    size == Ext4GroupDesc::GOOD_OLD_DESC_SIZE
+        || (size >= Ext4GroupDesc::EXT4_DESC_SIZE_64BIT
+            && size <= Ext4GroupDesc::MAX_DESC_SIZE
             && (size & ((size - 1) as usize)) == 0)
 }
 
@@ -32,7 +31,7 @@ pub open spec fn group_desc_decode_matches(bytes: Seq<u8>, desc: Ext4GroupDesc) 
     &&& desc.bg_inode_bitmap_csum_lo == le_u16_at(bytes, 26)
     &&& desc.bg_itable_unused_lo == le_u16_at(bytes, 28)
     &&& desc.bg_checksum == le_u16_at(bytes, 30)
-    &&& if bytes.len() == 32 {
+    &&& if bytes.len() == Ext4GroupDesc::GOOD_OLD_DESC_SIZE {
         &&& desc.bg_block_bitmap_hi == 0
         &&& desc.bg_inode_bitmap_hi == 0
         &&& desc.bg_inode_table_hi == 0
@@ -82,7 +81,7 @@ pub proof fn group_descriptor_decode_is_total_and_stays_in_its_record(
             Ok(desc) => group_desc_decode_matches(bytes, desc),
             Err(_) => true,
         },
-        ret is Ok && bytes.len() == 32 ==> match ret {
+        ret is Ok && bytes.len() == Ext4GroupDesc::GOOD_OLD_DESC_SIZE ==> match ret {
             Ok(desc) => {
                 &&& desc.bg_block_bitmap_hi == 0
                 &&& desc.bg_inode_bitmap_hi == 0
