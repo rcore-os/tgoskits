@@ -87,6 +87,12 @@ impl SimpleFileContent for &'static [u8] {
     }
 }
 
+impl SimpleFileContent for Cow<'static, [u8]> {
+    fn into_content(self) -> Cow<'static, [u8]> {
+        self
+    }
+}
+
 impl<F, R> SimpleFileOps for F
 where
     F: Fn() -> VfsResult<R> + Send + Sync + 'static,
@@ -417,41 +423,109 @@ impl<T: DirectRwFsFileOps> RegularFileOps for SpecialFsFile<T> {
     }
 }
 
-// TODO: create a linux like seq file that supports iterating content in chunks instead of reading all content at once, to avoid large memory usage for large files.
-/// A Sequential file, which only supports reading all content. It is used for procfs and sysfs.
+/// Content producer and access hook for a single-record [`SeqObject`] file.
+pub trait SeqFileOps: Send + Sync + 'static {
+    /// Validates access before serving cached bytes on a contiguous read.
+    ///
+    /// Regenerating reads validate access inside [`read_all`](Self::read_all)
+    /// so authorization and snapshot generation execute together under one
+    /// serialization boundary (such as a process `exec_lock`).
+    fn authorize_cached(&self) -> VfsResult<()> {
+        Ok(())
+    }
+
+    /// Generates a fresh sequential record snapshot.
+    ///
+    /// Returning [`Cow::Borrowed`] avoids copying static payloads on open or
+    /// read.
+    fn read_all(&self) -> VfsResult<Cow<'static, [u8]>>;
+}
+
+impl<F, R> SeqFileOps for F
+where
+    F: Fn() -> VfsResult<R> + Send + Sync + 'static,
+    R: SimpleFileContent,
+{
+    fn read_all(&self) -> VfsResult<Cow<'static, [u8]>> {
+        Ok((self)()?.into_content())
+    }
+}
+
+struct SeqReadState {
+    content: Option<Cow<'static, [u8]>>,
+    read_pos: u64,
+}
+
+// TODO: support multi-record streaming iteration for very large virtual files.
+/// A single-record sequential file with per-open-description caching.
+///
+/// Each [`DirectRwFsFileOps::open`] creates an independent reader state backed
+/// by the same [`SeqFileOps`], so `dup`/`fork` share the cached record and
+/// `read_pos` while independent opens remain isolated.
+///
+/// Matching Linux `seq_read_iter` for single-record files, the record is
+/// regenerated on the first read, when reading from offset `0`, or whenever
+/// `offset != read_pos` (non-contiguous seek/`pread`). Contiguous reads reuse
+/// the cached record and return `0` at EOF without regenerating.
 pub struct SeqObject {
-    ops: Arc<dyn SimpleFileOps>,
-    content_cache: Mutex<Option<Vec<u8>>>,
+    ops: Arc<dyn SeqFileOps>,
+    state: Mutex<SeqReadState>,
 }
 
 impl DirectRwFsFileOps for SeqObject {
-    fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
-        let mut cache = self.content_cache.lock();
-        if cache.is_none() || offset == 0 {
-            let content = self.ops.read_all()?;
-            *cache = Some(content.into_owned());
-        }
+    fn open(&self, _access: OpenAccess) -> VfsResult<Option<Self>> {
+        Ok(Some(Self {
+            ops: Arc::clone(&self.ops),
+            state: Mutex::new(SeqReadState {
+                content: None,
+                read_pos: 0,
+            }),
+        }))
+    }
 
-        let data = cache.as_ref().unwrap();
-        if offset >= data.len() as u64 {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        if buf.is_empty() {
             return Ok(0);
         }
-        let data = &data[offset as usize..];
-        let read = data.len().min(buf.len());
-        buf[..read].copy_from_slice(&data[..read]);
+        let mut state = self.state.lock();
+        let needs_refresh = state.content.is_none() || offset == 0 || offset != state.read_pos;
+        if needs_refresh {
+            match self.ops.read_all() {
+                Ok(content) => state.content = Some(content),
+                Err(err) => {
+                    state.content = None;
+                    return Err(err);
+                }
+            }
+        } else if let Err(err) = self.ops.authorize_cached() {
+            state.content = None;
+            return Err(err);
+        }
+
+        let data = state.content.as_deref().unwrap_or(&[]);
+        let read = usize::try_from(offset)
+            .ok()
+            .filter(|&start| start < data.len())
+            .map_or(0, |start| {
+                let slice = &data[start..];
+                let count = slice.len().min(buf.len());
+                buf[..count].copy_from_slice(&slice[..count]);
+                count
+            });
+        state.read_pos = offset.saturating_add(read as u64);
         Ok(read)
     }
 }
 
 impl SeqObject {
-    /// Creates a new `SeqObject` instance with given file operations.
-    /// Now, we just reuse `SimpleFileOps` for simplicity, but we will likely
-    /// need a separate trait for `SeqObject` in the future when we want to support
-    /// more features like iterating content.
-    pub fn new(ops: impl SimpleFileOps) -> Self {
+    /// Creates a new `SeqObject` instance backed by `ops`.
+    pub fn new(ops: impl SeqFileOps) -> Self {
         Self {
-            content_cache: Mutex::new(None),
             ops: Arc::new(ops),
+            state: Mutex::new(SeqReadState {
+                content: None,
+                read_pos: 0,
+            }),
         }
     }
 }

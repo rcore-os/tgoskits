@@ -21,7 +21,7 @@ use super::{
 use crate::{
     file::{Directory, File, FileLike, MountTableFile, NsFd, Pipe, memfd::Memfd},
     pseudofs::static_dir::mode,
-    task::{UserTaskRef, WeakUserTaskRef, try_current_user_task},
+    task::{PtraceAccessMode, WeakUserTaskRef, ptrace_may_access, try_current_user_task},
 };
 
 pub(super) enum MagicKind {
@@ -167,35 +167,6 @@ impl NodeOps for ProcMagicLink {
     }
 }
 
-/// Procfs links use the read-only ptrace policy with filesystem credentials.
-fn check_access(current: &UserTaskRef, target: &UserTaskRef) -> VfsResult<()> {
-    let caller = current.as_thread();
-    let target = target.as_thread();
-    if Arc::ptr_eq(&caller.proc_data, &target.proc_data) {
-        return Ok(());
-    }
-    let from = caller.cred();
-    let to = target.cred();
-    let same_ns = Arc::ptr_eq(from.user_namespace(), to.user_namespace());
-    if from.has_cap_in(to.user_namespace(), linux_raw_sys::general::CAP_SYS_PTRACE) {
-        return Ok(());
-    }
-    if same_ns
-        && [to.uid, to.euid, to.suid]
-            .iter()
-            .all(|id| *id == from.fsuid)
-        && [to.gid, to.egid, to.sgid]
-            .iter()
-            .all(|id| *id == from.fsgid)
-        && target.proc_data.dumpable() == 1
-        && to.cap_permitted & !from.cap_effective == 0
-    {
-        Ok(())
-    } else {
-        Err(VfsError::PermissionDenied)
-    }
-}
-
 enum Target {
     Location(Location),
     Opaque(ProcTerminal),
@@ -240,7 +211,9 @@ impl ProcMagicLink {
         let current = try_current_user_task()
             .map_err(|_| VfsError::BadState)?
             .ok_or(VfsError::PermissionDenied)?;
-        check_access(&current, &target)?;
+        if !ptrace_may_access(&current, &target, PtraceAccessMode::ReadFs) {
+            return Err(VfsError::PermissionDenied);
+        }
 
         let thread = target.as_thread();
         let location = match &self.kind {

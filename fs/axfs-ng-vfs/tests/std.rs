@@ -2383,3 +2383,123 @@ fn namespace_lookup_prepares_outside_the_guard_and_checks_the_held_owner() {
     );
     worker.join().unwrap();
 }
+
+#[test]
+fn seq_object_per_open_cache_discontinuous_refresh_and_auth() {
+    use alloc::borrow::Cow;
+    use core::sync::atomic::AtomicBool;
+
+    use axfs_ng_vfs::{
+        OpenAccess, VfsError, VfsResult,
+        tree::{DirectRwFsFileOps, SeqFileOps, SeqObject},
+    };
+
+    struct DynamicSeqOps {
+        version: Arc<AtomicUsize>,
+        generations: Arc<AtomicUsize>,
+        allowed: Arc<AtomicBool>,
+    }
+
+    impl SeqFileOps for DynamicSeqOps {
+        fn authorize_cached(&self) -> VfsResult<()> {
+            if self.allowed.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err(VfsError::OperationNotPermitted)
+            }
+        }
+
+        fn read_all(&self) -> VfsResult<Cow<'static, [u8]>> {
+            self.authorize_cached()?;
+            self.generations.fetch_add(1, Ordering::AcqRel);
+            match self.version.load(Ordering::Acquire) {
+                0 => Ok(Cow::Borrowed(b"alpha-12345\n")),
+                1 => Ok(Cow::Owned(b"beta-99999\n".to_vec())),
+                2 => Ok(Cow::Borrowed(b"12345678")),
+                3 => Ok(Cow::Borrowed(b"0123456789abcdefghij")),
+                _ => Ok(Cow::Borrowed(b"short\n")),
+            }
+        }
+    }
+
+    let version = Arc::new(AtomicUsize::new(0));
+    let generations = Arc::new(AtomicUsize::new(0));
+    let allowed = Arc::new(AtomicBool::new(true));
+    let template = SeqObject::new(DynamicSeqOps {
+        version: version.clone(),
+        generations: generations.clone(),
+        allowed: allowed.clone(),
+    });
+
+    // Two independent opens get isolated per-open state.
+    let fd1 = Arc::new(template.open(OpenAccess::READ).unwrap().unwrap());
+    let fd1_dup = Arc::clone(&fd1);
+    let fd2 = Arc::new(template.open(OpenAccess::READ).unwrap().unwrap());
+
+    let mut buf = [0u8; 32];
+    // Ordinary zero-length read must not generate content or change cursor state.
+    assert_eq!(fd1.read_at(&mut [], 0).unwrap(), 0);
+    assert_eq!(generations.load(Ordering::Acquire), 0);
+
+    assert_eq!(fd1.read_at(&mut buf[..6], 0).unwrap(), 6);
+    assert_eq!(&buf[..6], b"alpha-");
+    assert_eq!(generations.load(Ordering::Acquire), 1);
+
+    // Advance underlying source before continuing fd1 via dup and before opening fd2's first read.
+    version.store(1, Ordering::Release);
+
+    // Independent fd2 reads fresh version 1 without disturbing fd1's cached record.
+    let n2 = fd2.read_at(&mut buf, 0).unwrap();
+    assert_eq!(&buf[..n2], b"beta-99999\n");
+    assert_eq!(generations.load(Ordering::Acquire), 2);
+
+    // Dup handle shares fd1's open description and finishes the cached version 0 record + EOF.
+    let n_tail = fd1_dup.read_at(&mut buf, 6).unwrap();
+    assert_eq!(&buf[..n_tail], b"12345\n");
+    assert_eq!(fd1.read_at(&mut buf, 12).unwrap(), 0);
+    assert_eq!(generations.load(Ordering::Acquire), 2);
+
+    // Discontinuous non-zero pread (offset 5 != read_pos 12) must regenerate instead of reusing stale cache.
+    let n_jump = fd1.read_at(&mut buf, 5).unwrap();
+    assert_eq!(&buf[..n_jump], b"99999\n");
+    assert_eq!(generations.load(Ordering::Acquire), 3);
+
+    // Past-EOF logical offset cursor semantics (Linux seq_read_iter):
+    // Generate len-8 record, pread at offset 10 -> 0 with read_pos = 10 (NOT clamped to 8).
+    // Even after underlying source grows to len 20:
+    //  - repeating pread at offset 10 is contiguous -> stays EOF without regenerating;
+    //  - moving to old EOF offset 8 is discontinuous (8 != 10) -> regenerates and reads grown tail!
+    let fd_eof = template.open(OpenAccess::READ).unwrap().unwrap();
+    version.store(2, Ordering::Release);
+    assert_eq!(fd_eof.read_at(&mut buf, 10).unwrap(), 0);
+    assert_eq!(generations.load(Ordering::Acquire), 4);
+    version.store(3, Ordering::Release);
+    assert_eq!(fd_eof.read_at(&mut buf, 10).unwrap(), 0);
+    assert_eq!(generations.load(Ordering::Acquire), 4);
+    let n_grown = fd_eof.read_at(&mut buf, 8).unwrap();
+    assert_eq!(&buf[..n_grown], b"89abcdefghij");
+    assert_eq!(generations.load(Ordering::Acquire), 5);
+    // Unconvertible / huge offset returns 0 and keeps read_pos at that logical offset.
+    assert_eq!(fd_eof.read_at(&mut buf, u64::MAX).unwrap(), 0);
+    assert_eq!(generations.load(Ordering::Acquire), 6);
+    assert_eq!(fd_eof.read_at(&mut buf, u64::MAX).unwrap(), 0);
+    assert_eq!(generations.load(Ordering::Acquire), 6);
+
+    // Revoking authorization rejects a cached tail read AND invalidates the stale cache so
+    // re-authorizing later regenerates fresh content instead of serving pre-revocation bytes.
+    version.store(4, Ordering::Release);
+    let fd3 = template.open(OpenAccess::READ).unwrap().unwrap();
+    assert_eq!(fd3.read_at(&mut buf[..2], 0).unwrap(), 2);
+    assert_eq!(&buf[..2], b"sh");
+    assert_eq!(generations.load(Ordering::Acquire), 7);
+    version.store(3, Ordering::Release);
+    allowed.store(false, Ordering::Release);
+    assert_eq!(
+        fd3.read_at(&mut buf, 2),
+        Err(VfsError::OperationNotPermitted)
+    );
+    allowed.store(true, Ordering::Release);
+    let n_recovered = fd3.read_at(&mut buf, 2).unwrap();
+    assert_eq!(&buf[..n_recovered], b"23456789abcdefghij");
+    assert_eq!(generations.load(Ordering::Acquire), 8);
+}
