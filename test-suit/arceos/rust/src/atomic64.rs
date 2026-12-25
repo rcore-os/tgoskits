@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use ax_atomic::{AtomicI64, AtomicU64, Ordering};
+use ax_atomic::{AtomicExt, AtomicI64, AtomicU64, Ordering};
 
 fn test_u64_operations() {
     let value = AtomicU64::new(5);
@@ -46,18 +46,13 @@ fn test_u64_operations() {
     );
     assert_eq!(value.load(Ordering::SeqCst), 0x11);
 
-    let updated = value
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
-            (old == 0x11).then_some(0x22)
-        })
-        .unwrap();
+    let updated = AtomicExt::try_update(&value, Ordering::AcqRel, Ordering::Acquire, |old| {
+        (old == 0x11).then_some(0x22)
+    })
+    .unwrap();
     assert_eq!(updated, 0x11);
     assert_eq!(value.load(Ordering::Acquire), 0x22);
-    assert!(
-        value
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |_| None)
-            .is_err()
-    );
+    assert!(AtomicExt::try_update(&value, Ordering::AcqRel, Ordering::Acquire, |_| None).is_err());
 }
 
 fn test_i64_operations() {
