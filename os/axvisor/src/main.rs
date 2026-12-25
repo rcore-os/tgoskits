@@ -62,6 +62,8 @@ fn main() {
     #[cfg(feature = "web")]
     control::domain::host::mark_boot();
 
+    #[cfg(feature = "local-terminal")]
+    ax_runtime::finish_boot_display();
     guest_console::configure_host_console()
         .unwrap_or_else(|error| panic!("failed to configure host console: {error:#}"));
 
@@ -95,7 +97,7 @@ fn main() {
     #[cfg(feature = "web")]
     control::domain::events::start();
 
-    #[cfg(feature = "boot-splash")]
+    #[cfg(all(feature = "boot-splash", not(feature = "local-terminal")))]
     ax_runtime::finish_boot_display();
 
     manager

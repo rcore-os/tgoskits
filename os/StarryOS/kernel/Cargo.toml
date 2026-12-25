@@ -22,6 +22,7 @@ targets = [
 ]
 
 [features]
+local-terminal = ["boot-splash","ax-runtime/local-terminal"]
 boot-splash = ["ax-runtime/boot-splash-handoff"]
 default = ["dynamic_debug"]
 dev-log = []

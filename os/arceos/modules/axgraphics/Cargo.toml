@@ -7,6 +7,7 @@ license.workspace = true
 description = "ArceOS graphics device and resource runtime"
 
 [features]
+local-terminal = []
 host-test = ["ax-hal/host-test", "ax-task/host-test"]
 
 [lints.rust]

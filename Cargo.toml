@@ -23,6 +23,9 @@ members = [
     "components/axtest/axtest_macros",
     "components/cpu-local",
     "components/ax-cgroup",
+    "components/ax-newc",
+    "components/ax-terminal-core",
+    "components/ax-terminal",
     "components/ax-boot-splash",
     "components/ax-config",
     "components/ax-lazyinit",
@@ -156,7 +159,15 @@ exclude = [
 ]
 
 [workspace.dependencies]
+ax-newc = { version = "0.1", path = "components/ax-newc" }
+ax-terminal-core = { version = "0.1", path = "components/ax-terminal-core" }
+ax-terminal = { version = "0.1", path = "components/ax-terminal" }
 ax-boot-splash = { version = "0.1", path = "components/ax-boot-splash" }
+vte = { version = "0.15", default-features = false }
+unicode-width = { version = "0.2", default-features = false }
+tinybmp = "0.6"
+image = { version = "0.25", default-features = false, features = ["png", "bmp"] }
+resvg = { version = "0.45", default-features = false }
 embedded-graphics = { version = "0.8.2", default-features = false }
 acpi = "=7.0.0-pre2"
 cc = "1"

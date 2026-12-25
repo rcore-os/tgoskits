@@ -43,6 +43,7 @@ pub(super) enum BootMemory {
 }
 
 pub(super) struct NativeBoot {
+    pub(super) console: Option<Box<Self>>,
     route: Route,
     image: DisplayImageId,
     pub(super) memory: BootMemory,
@@ -52,6 +53,25 @@ pub(super) struct NativeBoot {
 impl NativeBoot {
     /// Bootstrap is exclusive and happens before the IRQ worker is running.
     pub(super) fn create(
+        owner: &mut dyn GraphicsOwner,
+        shared: Option<&DeviceDma>,
+        paint: &mut Option<&mut dyn FnMut(&mut super::BootPixels<'_>)>,
+    ) -> Result<Self, DisplayError> {
+        let mut boot = Self::import(owner, shared, paint)?;
+        if cfg!(feature = "local-terminal") {
+            match Self::import(owner, None, &mut None) {
+                Ok(console) => boot.console = Some(Box::new(console)),
+                Err(DisplayError::NotAvailable | DisplayError::Unsupported) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let display = owner.native_display().ok_or(DisplayError::NotAvailable)?;
+        let submission = display.submit(boot.bind()).map_err(rejection)?;
+        wait_exclusive(display, submission, commit_event)?;
+        Ok(boot)
+    }
+
+    fn import(
         owner: &mut dyn GraphicsOwner,
         shared: Option<&DeviceDma>,
         paint: &mut Option<&mut dyn FnMut(&mut super::BootPixels<'_>)>,
@@ -147,15 +167,13 @@ impl NativeBoot {
             DisplayEvent::ImageImported(result) => Some(result),
             _ => None,
         })?;
-        let boot = Self {
+        Ok(Self {
+            console: None,
             route,
             image,
             memory,
             info,
-        };
-        let submission = display.submit(boot.bind()).map_err(rejection)?;
-        wait_exclusive(display, submission, commit_event)?;
-        Ok(boot)
+        })
     }
 
     fn bind(&self) -> DisplayTransaction {
@@ -203,6 +221,13 @@ impl NativeBoot {
         }
     }
 
+    pub(super) fn visible(&self, display: &dyn tx::DisplayController) -> bool {
+        display.state().layers.iter().any(|layer| {
+            layer.layer == self.route.layer
+                && matches!(layer.config, tx::LayerConfig::Surface { state, .. } if state.image == self.image)
+        })
+    }
+
     pub(super) fn transaction(
         &self,
         display: &dyn tx::DisplayController,
@@ -213,19 +238,27 @@ impl NativeBoot {
             let mut transaction = self.bind();
             // Restore also takes down any cursor currently routed to the
             // boot pipeline; it must not leave another client's cursor up.
-            transaction.layers.extend(display.state().layers.iter().filter_map(|layer| {
-                match layer.config {
-                    tx::LayerConfig::Cursor { state, .. } if state.pipeline == self.route.pipeline => {
-                        Some(LayerChange::Cursor { layer: layer.layer, change: CursorChange::Hide })
-                    }
-                    _ => None,
-                }
-            }));
+            transaction
+                .layers
+                .extend(
+                    display
+                        .state()
+                        .layers
+                        .iter()
+                        .filter_map(|layer| match layer.config {
+                            tx::LayerConfig::Cursor { state, .. }
+                                if state.pipeline == self.route.pipeline =>
+                            {
+                                Some(LayerChange::Cursor {
+                                    layer: layer.layer,
+                                    change: CursorChange::Hide,
+                                })
+                            }
+                            _ => None,
+                        }),
+                );
             Some(transaction)
-        } else if display.state().layers.iter().any(|layer| {
-            layer.layer == self.route.layer
-                && matches!(layer.config, tx::LayerConfig::Surface { state, .. } if state.image == self.image)
-        }) {
+        } else if self.visible(display) {
             Some(DisplayTransaction {
                 outputs: vec![],
                 pipelines: vec![],

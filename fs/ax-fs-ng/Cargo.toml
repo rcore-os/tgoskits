@@ -14,6 +14,7 @@ native-block = ["ax-block/cache", "ax-block/write-zeroes"]
 vfs = ["ax-sync/sleep", "ax-block/reclaim"]
 
 [dependencies]
+ax-newc.workspace = true
 ax-block.workspace = true
 axfs-ng-vfs = { workspace = true }
 axfs-ramfs = { workspace = true, optional = true }

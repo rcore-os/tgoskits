@@ -69,6 +69,7 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 ] }
 
 [dependencies]
+ax-newc.workspace = true
 rdif-image-core.workspace = true
 thiserror.workspace = true
 log.workspace = true

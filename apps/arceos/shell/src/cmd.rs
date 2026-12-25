@@ -171,6 +171,11 @@ fn do_cat(args: &str) {
         loop {
             let n = file.read(&mut buf)?;
             if n > 0 {
+                #[cfg(feature = "local-terminal")]
+                if let Some(console) = crate::local::current() {
+                    console.write(&buf[..n]);
+                    continue;
+                }
                 io::stdout().write_all(&buf[..n])?;
             } else {
                 return Ok(());

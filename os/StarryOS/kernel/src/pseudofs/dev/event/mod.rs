@@ -43,6 +43,8 @@ const IRQ_SERVICE_STARTING: u8 = 1;
 const IRQ_SERVICE_STARTED: u8 = 2;
 
 struct Inner {
+    #[cfg(feature = "local-terminal")]
+    keyboard: ax_runtime::local_terminal::Keyboard,
     device: ErasedInputDevice,
     key_state: Bitmap<KEY_CNT>,
     clients: Vec<Weak<EventClient>>,
@@ -52,7 +54,10 @@ struct Inner {
 impl Inner {
     /// Device -> client is the only nested lock order. User copies and wakes
     /// happen after these locks have been released.
-    fn drain_into_clients(&mut self) -> Vec<Arc<EventClient>> {
+    fn drain_into_clients(
+        &mut self,
+        #[cfg(feature = "local-terminal")] keys: &mut Vec<ax_runtime::local_terminal::Key>,
+    ) -> Vec<Arc<EventClient>> {
         let mut clients = None;
         for _ in 0..READ_AHEAD_CAP {
             match self.device.read_event() {
@@ -73,6 +78,14 @@ impl Inner {
                         && matches!(event.value, 0 | 1)
                     {
                         self.key_state.set(event.code as usize, event.value != 0);
+                    }
+                    #[cfg(feature = "local-terminal")]
+                    if event.event_type == EventType::Key as u16 {
+                        if self.grabbed.strong_count() != 0 {
+                            self.keyboard = Default::default();
+                        } else if let Some(key) = self.keyboard.event(event.code, event.value) {
+                            keys.push(key);
+                        }
                     }
                     let time = EventTimes::capture();
                     for client in recipients {
@@ -119,6 +132,8 @@ impl EventDevice {
         let irq = device.irq_id();
         Self {
             inner: RawSpinLock::new(Inner {
+                #[cfg(feature = "local-terminal")]
+                keyboard: Default::default(),
                 device,
                 clients: Vec::new(),
                 grabbed: Weak::new(),
@@ -219,7 +234,16 @@ impl EventDevice {
     }
 
     fn drain_irq_events(&self) {
-        let clients = self.inner.lock_irqsave().drain_into_clients();
+        #[cfg(feature = "local-terminal")]
+        let mut keys = Vec::with_capacity(READ_AHEAD_CAP);
+        let clients = self.inner.lock_irqsave().drain_into_clients(
+            #[cfg(feature = "local-terminal")]
+            &mut keys,
+        );
+        #[cfg(feature = "local-terminal")]
+        for key in keys {
+            super::tty::local::input(key);
+        }
         for client in clients {
             client.wake_readers();
         }

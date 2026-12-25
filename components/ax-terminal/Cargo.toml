@@ -1,0 +1,11 @@
+[package]
+name = "ax-terminal"
+version = "0.1.0"
+description = "Graphical text terminal for embedded-graphics targets"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+embedded-graphics.workspace = true
+ax-terminal-core.workspace = true

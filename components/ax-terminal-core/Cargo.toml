@@ -1,0 +1,11 @@
+[package]
+name = "ax-terminal-core"
+version = "0.1.0"
+description = "Terminal grid, input encoding and VT escape handling"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+vte.workspace = true
+unicode-width.workspace = true

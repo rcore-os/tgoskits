@@ -43,6 +43,7 @@ pub(crate) struct DeviceOpen {
 
 impl DeviceOpen {
     pub(crate) fn new(driver: Arc<dyn DeviceDriver>, exclusive: bool) -> VfsResult<Arc<Self>> {
+        let driver = driver.resolve_open().unwrap_or(driver);
         driver.open(exclusive)?;
         Ok(Arc::new(Self { driver, exclusive }))
     }

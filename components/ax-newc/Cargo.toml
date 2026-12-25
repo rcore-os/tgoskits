@@ -1,0 +1,7 @@
+[package]
+name = "ax-newc"
+version = "0.1.0"
+description = "Checked allocation-free newc archive reader"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true

@@ -665,7 +665,20 @@ impl DisplaySession {
                 error: DisplayError::Unsupported,
             });
         };
+        let switches_image = request.layers.iter().any(|layer| {
+            matches!(
+                layer,
+                rdif_display::transaction::LayerChange::Surface {
+                    change: rdif_display::transaction::SurfaceChange::Set { .. },
+                    ..
+                }
+            )
+        });
         let tracked = events.submit(&self.owner, display, request, presentation);
+        if switches_image && tracked.is_ok() && self.id == GRAPHICS.boot {
+            // A later primary commit supersedes an older pending console restore.
+            GRAPHICS.restore.store(false, Ordering::Release);
+        }
         drop(runtime);
         kick_worker(&self.owner);
         tracked

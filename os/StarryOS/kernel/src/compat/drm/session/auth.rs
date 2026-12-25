@@ -270,6 +270,12 @@ unsafe fn change_master(file: *mut DrmFile, change: MasterChange, admin: bool) -
                         return Err(-EINVAL);
                     }
                     drm_master_put(&raw mut (*dev).master);
+                    #[cfg(feature = "local-terminal")]
+                    if crate::compat::drm::device::kms_from_device(dev).is_some_and(|kms| {
+                        Some(kms.session.device_id()) == ax_graphics::boot_display_id()
+                    }) {
+                        ax_graphics::request_console();
+                    }
                 }
             }
             Ok(())
@@ -313,6 +319,12 @@ pub(crate) unsafe fn drm_master_release(file_priv: *mut DrmFile) {
                 && (*dev).master == (*file_priv).master
             {
                 drm_master_put(&raw mut (*dev).master);
+                #[cfg(feature = "local-terminal")]
+                if crate::compat::drm::device::kms_from_device(dev).is_some_and(|kms| {
+                    Some(kms.session.device_id()) == ax_graphics::boot_display_id()
+                }) {
+                    ax_graphics::request_console();
+                }
             }
 
             if drm_core_check_feature(dev, DRIVER_MODESET)

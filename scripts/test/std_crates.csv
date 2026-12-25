@@ -1,5 +1,6 @@
 package
 ax-boot-splash
+ax-terminal-core
 ax-net
 ax-hal
 ax-alloc

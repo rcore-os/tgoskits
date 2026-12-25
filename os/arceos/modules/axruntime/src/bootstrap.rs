@@ -80,22 +80,27 @@ fn initialize_primary_platform(cpu_id: usize, arg: usize) {
 #[cfg_attr(not(test), ax_plat::main)]
 pub fn rust_main(cpu_id: usize, arg: usize) -> ! {
     initialize_primary(cpu_id, arg);
+    let archive = ax_hal::boot::take_initramfs_range();
     #[cfg(feature = "boot-splash")]
-    let scene = crate::splash::start();
+    let (scene, skip) = crate::splash::start(archive.as_ref());
+    #[cfg(not(feature = "boot-splash"))]
+    let skip = 0;
     #[cfg(all(feature = "boot-splash", not(feature = "display")))]
     let _ = scene;
     log_boot(cpu_id, arg);
     initialize_memory();
     initialize_kernel_services(cpu_id, arg);
+    #[cfg(feature = "local-terminal")]
+    crate::local_terminal::load_font(archive.as_ref());
     discover_devices(cpu_id);
     #[cfg(all(feature = "display", feature = "boot-splash"))]
-    let animation = crate::splash::activate_display(scene);
+    let animation = crate::splash::activate_display(scene, archive.as_ref());
     #[cfg(all(feature = "display", not(feature = "boot-splash")))]
     {
         drop(crate::devices::init_gpu(None));
         crate::gpu_irq_work::start();
     }
-    initialize_system_services(cpu_id);
+    initialize_system_services(cpu_id, archive, skip);
     #[cfg(all(feature = "display", feature = "boot-splash"))]
     crate::splash::finish(animation);
     enter_system(cpu_id)
@@ -296,8 +301,12 @@ fn discover_devices(cpu_id: usize) {
     );
 }
 
-fn initialize_system_services(_cpu_id: usize) {
-    crate::fs::init(ax_hal::boot::bootargs());
+fn initialize_system_services(
+    _cpu_id: usize,
+    archive: Option<ax_hal::boot::Initramfs>,
+    skip: usize,
+) {
+    crate::fs::init(ax_hal::boot::bootargs(), archive, skip);
 
     #[cfg(feature = "input")]
     crate::devices::init_input();

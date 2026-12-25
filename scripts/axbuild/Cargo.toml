@@ -14,6 +14,9 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(axtest)'] }
 
 [target.'cfg(any(windows, unix))'.dependencies]
 anyhow = { workspace = true }
+ax-newc.workspace = true
+image.workspace = true
+resvg.workspace = true
 ax-config = { workspace = true, features = ["toml", "schema"] }
 axvmconfig = { workspace = true, features = ["std"] }
 cargo_metadata = "0.23"

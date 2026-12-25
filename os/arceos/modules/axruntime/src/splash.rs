@@ -1,13 +1,28 @@
 //! Boot-only rendering. The final system selects its publication boundary.
-use ax_boot_splash::Product;
+use ax_boot_splash::{BootAssets, Product, Theme};
 
+#[cfg(not(feature = "display"))]
+pub(crate) type Scene = ();
+#[cfg(feature = "display")]
 #[derive(Clone, Copy)]
-pub(crate) enum Scene {
-    Logo(Product),
-    Animated(Product),
+pub(crate) struct Scene {
+    product: Product,
+    theme: Theme,
+    animated: bool,
 }
 
-pub(crate) fn start() -> Option<Scene> {
+fn assets(archive: Option<&ax_hal::boot::Initramfs>) -> BootAssets<'_> {
+    archive
+        .and_then(|owner| BootAssets::open(owner.bytes()))
+        .unwrap_or_default()
+}
+
+pub(crate) fn start(archive: Option<&ax_hal::boot::Initramfs>) -> (Option<Scene>, usize) {
+    let data = assets(archive);
+    (start_scene(data), data.prefix_len())
+}
+
+fn start_scene(data: BootAssets<'_>) -> Option<Scene> {
     let product = match option_env!("AX_BOOT_PRODUCT") {
         Some("ArceOS") => Product::ArceOS,
         Some("StarryOS") => Product::StarryOS,
@@ -20,16 +35,23 @@ pub(crate) fn start() -> Option<Scene> {
         .take_while(|arg| *arg != "--")
         .filter_map(|arg| arg.strip_prefix("splash="))
         .last();
-    let scene = match mode {
+    let animated = match mode {
         Some("off") => None,
-        Some("logo") => Some(Scene::Logo(product)),
-        None | Some("auto") => Some(Scene::Animated(product)),
+        Some("logo") => Some(false),
+        None | Some("auto") => Some(true),
         Some(_) => {
             warn!("Unknown splash mode, disabling boot artwork");
             None
         }
     }?;
-    let (Scene::Logo(brand) | Scene::Animated(brand)) = scene;
+    let brand = product;
+    let theme = Theme::from_assets(data);
+    if data.prefix_len() != 0 {
+        ax_println!(
+            "Boot display: external assets ({} bytes)",
+            data.prefix_len()
+        );
+    }
     // Hypervisor displays need an explicit host assignment. Do not touch
     // firmware scanout while the guest device policy is still unknown.
     if brand != Product::Axvisor {
@@ -39,13 +61,23 @@ pub(crate) fn start() -> Option<Scene> {
         unsafe {
             if ax_hal::boot::draw_early_display(|layout, write| {
                 let mut target = ax_boot_splash::Pixels::new(layout, write);
-                let Ok(()) = brand.draw(&mut target);
+                let Ok(()) = brand.draw_assets(&mut target, data, theme);
             }) {
                 ax_println!("Boot display: {brand:?} firmware frame");
             }
         }
     }
-    Some(scene)
+    #[cfg(not(feature = "display"))]
+    {
+        let _ = (animated, theme);
+        Some(())
+    }
+    #[cfg(feature = "display")]
+    Some(Scene {
+        product,
+        theme,
+        animated,
+    })
 }
 
 #[cfg(feature = "boot-splash-handoff")]
@@ -58,25 +90,26 @@ mod native {
     use alloc::string::String;
     use core::time::Duration;
 
-    use ax_boot_splash::{Extent, FourCc, Pixels, Product, Scanout};
+    use ax_boot_splash::{Extent, FourCc, Pixels, Scanout};
     use ax_graphics::{
         BootPixels, BootWriter,
         rdif_image::{Point, Rect},
     };
     use ax_task::thread::ThreadHandle;
 
-    use super::Scene;
+    use super::{BootAssets, Scene, assets};
     use crate::irq::FixedIrqWorkerSignal;
 
     static STOP: FixedIrqWorkerSignal = FixedIrqWorkerSignal::new();
 
-    pub(crate) fn activate_display(scene: Option<Scene>) -> Option<ThreadHandle> {
+    pub(crate) fn activate_display(
+        scene: Option<Scene>,
+        archive: Option<&ax_hal::boot::Initramfs>,
+    ) -> Option<ThreadHandle> {
         let writer = match scene {
-            Some(Scene::Logo(product) | Scene::Animated(product)) => {
-                crate::devices::init_gpu(Some(&mut |pixels| {
-                    paint(pixels, product, Frame::Logo);
-                }))
-            }
+            Some(scene) => crate::devices::init_gpu(Some(&mut |pixels| {
+                paint(pixels, scene, Frame::Logo(assets(archive)));
+            })),
             None => crate::devices::init_gpu(None),
         };
         if writer.is_some() {
@@ -85,12 +118,10 @@ mod native {
         if !crate::gpu_irq_work::start() {
             return None;
         }
-        let Scene::Animated(product) = scene? else {
-            return None;
-        };
+        let scene = scene.filter(|s| s.animated)?;
         let writer = writer?;
         match crate::thread::builder(String::from("boot-splash"))
-            .spawn(move || animate(writer, product))
+            .spawn(move || animate(writer, scene))
         {
             Ok(handle) => Some(handle),
             Err(error) => {
@@ -128,14 +159,14 @@ mod native {
         }
     }
 
-    fn animate(mut writer: BootWriter, product: Product) {
+    fn animate(mut writer: BootWriter, scene: Scene) {
         let start = ax_hal::time::monotonic_time();
         let mut frames = 0;
-        while let Ok(true) = STOP.wait_timeout(Duration::from_millis(75)) {
+        while let Ok(true) = STOP.wait_timeout(Duration::from_millis(scene.theme.interval_ms())) {
             let elapsed = ax_hal::time::monotonic_time()
                 .saturating_sub(start)
                 .as_millis() as u64;
-            match writer.paint(|pixels| paint(pixels, product, Frame::Spinner(elapsed))) {
+            match writer.paint(|pixels| paint(pixels, scene, Frame::Spinner(elapsed))) {
                 Ok(true) => frames += 1,
                 Ok(false) => return,
                 Err(error) => {
@@ -146,19 +177,19 @@ mod native {
         }
         info!("Boot display: {frames} animation frames");
         if frames != 0
-            && let Err(error) = writer.paint(|pixels| paint(pixels, product, Frame::Clear))
+            && let Err(error) = writer.paint(|pixels| paint(pixels, scene, Frame::Clear))
         {
             warn!("Boot image restore failed: {error:?}");
         }
     }
 
-    enum Frame {
-        Logo,
+    enum Frame<'a> {
+        Logo(BootAssets<'a>),
         Spinner(u64),
         Clear,
     }
 
-    fn paint(pixels: &mut BootPixels<'_>, product: Product, frame: Frame) -> Option<Rect> {
+    fn paint(pixels: &mut BootPixels<'_>, scene: Scene, frame: Frame<'_>) -> Option<Rect> {
         let info = pixels.info();
         let layout = Scanout::new(
             Extent {
@@ -175,12 +206,12 @@ mod native {
             }
         });
         let Ok(area) = match frame {
-            Frame::Logo => {
-                let Ok(()) = product.draw(&mut target);
+            Frame::Logo(data) => {
+                let Ok(()) = scene.product.draw_assets(&mut target, data, scene.theme);
                 return None;
             }
-            Frame::Spinner(ms) => product.animate(&mut target, ms),
-            Frame::Clear => Product::clear_animation(&mut target),
+            Frame::Spinner(ms) => scene.product.animate_themed(&mut target, ms, scene.theme),
+            Frame::Clear => scene.theme.clear_animation(&mut target),
         };
         area.map(|r| Rect {
             origin: Point {

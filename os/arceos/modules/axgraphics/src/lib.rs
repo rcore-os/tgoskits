@@ -15,6 +15,8 @@ pub use timeline::{Timeline, TimelineError, TimelinePoint, TimelineSignal};
 
 mod backing;
 mod boot_framebuffer;
+mod console;
+pub use console::{ConsoleLease, request_console};
 mod native_boot;
 mod session;
 mod shared_framebuffer;
@@ -104,6 +106,8 @@ impl GpuRuntime {
 
 struct RegisteredGraphics {
     writing: AtomicBool,
+    leased: AtomicBool,
+    restore: AtomicBool,
     devices: Registry<RegisteredGpu>,
     boot: DeviceId,
     default_render: Option<DeviceId>,
@@ -193,6 +197,8 @@ pub fn init_gpu_with_frame(
         }
     }
     GRAPHICS.init_once(RegisteredGraphics {
+        leased: AtomicBool::new(false),
+        restore: AtomicBool::new(false),
         writing: AtomicBool::new(writer.is_some()),
         devices: registry,
         boot,
@@ -441,6 +447,14 @@ pub fn update_boot_scanout(restore: bool) -> Result<(), DisplayError> {
 }
 
 fn submit_boot_scanout(restore: bool, damage: rdif_image::Damage) -> Result<(), DisplayError> {
+    submit_scanout(false, restore, damage)
+}
+
+fn submit_scanout(
+    console: bool,
+    restore: bool,
+    damage: rdif_image::Damage,
+) -> Result<(), DisplayError> {
     let owner = default_display().ok_or(DisplayError::NotAvailable)?;
     let operation = {
         let mut runtime = owner.control.lock();
@@ -462,6 +476,16 @@ fn submit_boot_scanout(restore: bool, damage: rdif_image::Damage) -> Result<(), 
                 }
                 let Some(display) = device.native_display() else {
                     return Err(DisplayError::NotAvailable);
+                };
+                let (boot, restore) = if console {
+                    let console = boot.console.as_ref().ok_or(DisplayError::NotAvailable)?;
+                    let restore = GRAPHICS.restore.swap(false, Ordering::AcqRel);
+                    (console, restore)
+                } else {
+                    if restore && GRAPHICS.leased.load(Ordering::Acquire) {
+                        return Err(DisplayError::Busy);
+                    }
+                    (&*boot, restore)
                 };
                 let Some(request) = boot.transaction(display, restore, damage) else {
                     return Ok(());

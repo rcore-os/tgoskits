@@ -1549,3 +1549,9 @@ DT 从 `/chosen` 获取 simple-framebuffer。核对最终候选内存图、no-ma
 只有覆盖与缓存策略一致时才能在主核写屏。跨映像交接双方使用同一 v5 记录，回滚时同步恢复。
 首帧在设备探测前结束借用，VirtIO 探测可重置设备。结合串口和连续画面分别判断固件帧、
 驱动首次绑定和应用接管，不能仅凭提交成功认定屏幕没有黑屏。
+
+### 启动资源和本地终端
+
+- 早期画面读取首段未压缩的 newc。用 `cargo xtask image pack-boot-assets THEME boot-assets.cpio` 生成，再用 `cargo xtask image compose-initramfs boot-assets.cpio ROOT OUTPUT` 拼接，保持原根归档和后续符号归档顺序。不能把整个组合再次压缩。
+- 直接 EFI 启动可以传 `splash.assets=esp` 并提供 `\EFI\BOOT\boot-assets.cpio`。LoadFile2 已交付 initrd 时由加载器组合，固件不插入 ESP 文件。核对串口的 external assets 字节数、首帧和原生帧，再核对根选择。测试坏包、没有显示器和禁用画面的分支。
+- `local-terminal` 需要能导入私有图像的原生显示控制器。确认 GPU 完成线程和输入设备已经就绪，最后一个启动写入者已经退出。用键盘输入验证本地终端，独立检查串口。固件 GOP 本身不提供运行期键盘或输出交接。详见 `docs/design/early-display.md`。

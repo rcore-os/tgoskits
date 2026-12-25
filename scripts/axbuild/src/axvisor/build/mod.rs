@@ -65,7 +65,7 @@ fn to_cargo_config(
         .common
         .features
         .iter()
-        .any(|feature| feature == "boot-splash")
+        .any(|feature| matches!(feature.as_str(), "boot-splash" | "local-terminal"))
     {
         anyhow::ensure!(
             config.vm_configs.is_empty() && request.vmconfigs.is_empty(),

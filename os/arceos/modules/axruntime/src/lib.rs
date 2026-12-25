@@ -71,6 +71,8 @@ mod panic_output;
 mod splash;
 #[cfg(feature = "boot-splash-handoff")]
 pub use splash::finish_boot_display;
+#[cfg(feature = "local-terminal")]
+pub mod local_terminal;
 mod structured_log;
 
 /// Host-only adapters for testing runtime-owned capability providers.
@@ -224,7 +226,7 @@ mod tests {
     #[test]
     #[cfg(not(feature = "fs"))]
     fn fs_init_accepts_bootargs_without_fs_feature() {
-        crate::fs::init(Some("root=/dev/nvme0n1"));
+        crate::fs::init(Some("root=/dev/nvme0n1"), None, 0);
     }
 }
 

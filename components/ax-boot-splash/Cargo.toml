@@ -7,5 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+tinybmp.workspace = true
+ax-newc.workspace = true
 embedded-graphics.workspace = true
 rdif-image-core.workspace = true

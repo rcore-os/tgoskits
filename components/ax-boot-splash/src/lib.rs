@@ -1,17 +1,17 @@
 //! Stateless boot artwork. The caller owns time, scanout and presentation.
 #![no_std]
 
+mod theme;
+pub use ax_newc::BootAssets;
 pub use embedded_graphics::{draw_target::DrawTarget, pixelcolor::Rgb888, primitives::Rectangle};
 use embedded_graphics::{
-    mono_font::{
-        MonoTextStyle,
-        ascii::{FONT_9X15, FONT_10X20},
-    },
+    mono_font::{MonoTextStyle, ascii::FONT_10X20},
     prelude::*,
     primitives::{Circle, PrimitiveStyle, Triangle},
     text::{Alignment, Text},
 };
 pub use rdif_image_core::{FourCc, Scanout, Size as Extent};
+pub use theme::Theme;
 
 /// Product selected by the final boot target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,19 +29,36 @@ const BG: Rgb888 = Rgb888::new(8, 14, 27);
 impl Product {
     /// Draw a full frame before the first display commit.
     pub fn draw<D: DrawTarget<Color = Rgb888>>(self, target: &mut D) -> Result<(), D::Error> {
+        self.draw_assets(target, BootAssets::default(), Theme::default())
+    }
+
+    /// Render a validated optional theme without borrowing it beyond this frame.
+    pub fn draw_assets<D: DrawTarget<Color = Rgb888>>(
+        self,
+        target: &mut D,
+        assets: BootAssets<'_>,
+        theme: Theme,
+    ) -> Result<(), D::Error> {
         let bounds = target.bounding_box();
-        target.clear(BG)?;
+        target.clear(theme.background)?;
         let center = bounds.center();
         let (name, color) = self.brand();
         if bounds.size.width >= 180 && bounds.size.height >= 240 {
-            self.mark(target, center - Point::new(0, 55), color)?;
-            Text::with_alignment(
-                "Powered by TGOSKITS",
-                Point::new(center.x, bounds.top_left.y + bounds.size.height as i32 - 20),
-                MonoTextStyle::new(&FONT_9X15, Rgb888::new(147, 165, 191)),
-                Alignment::Center,
-            )
-            .draw(target)?;
+            let max_height = (bounds.size.height / 2).saturating_sub(28);
+            if let Some(bmp) = assets
+                .logo(name)
+                .and_then(theme::bitmap)
+                .filter(|b| b.size().width <= bounds.size.width && b.size().height <= max_height)
+            {
+                embedded_graphics::image::Image::with_center(
+                    &bmp,
+                    center - Point::new(0, 22 + bmp.size().height as i32 / 2),
+                )
+                .draw(target)?;
+            } else {
+                self.mark(target, center - Point::new(0, 55), color, theme.background)?;
+            }
+            theme.draw_footer(target, assets)?;
         }
         Text::with_alignment(
             name,
@@ -59,11 +76,21 @@ impl Product {
         target: &mut D,
         elapsed_ms: u64,
     ) -> Result<Option<Rectangle>, D::Error> {
-        let Some(area) = Self::clear_animation(target)? else {
+        self.animate_themed(target, elapsed_ms, Theme::default())
+    }
+
+    /// Update the spinner using the retained scalar settings.
+    pub fn animate_themed<D: DrawTarget<Color = Rgb888>>(
+        self,
+        target: &mut D,
+        elapsed_ms: u64,
+        theme: Theme,
+    ) -> Result<Option<Rectangle>, D::Error> {
+        let Some(area) = theme.clear_animation(target)? else {
             return Ok(None);
         };
         let center = area.center();
-        let color = self.brand().1;
+        let color = theme.accent.unwrap_or(self.brand().1);
         const RING: [(i32, i32); 16] = [
             (0, -16),
             (6, -15),
@@ -83,7 +110,7 @@ impl Product {
             (-6, -15),
         ];
         for i in 0..6 {
-            let (x, y) = RING[((elapsed_ms / 75 + i) % 16) as usize];
+            let (x, y) = RING[((elapsed_ms / theme.interval_ms() + i) % 16) as usize];
             let fade = |v: u8| (u64::from(v) * (i + 1) / 6) as u8;
             let tint = Rgb888::new(fade(color.r()), fade(color.g()), fade(color.b()));
             Circle::with_center(center + Point::new(x, y), 3 + i as u32 / 2)
@@ -97,14 +124,7 @@ impl Product {
     pub fn clear_animation<D: DrawTarget<Color = Rgb888>>(
         target: &mut D,
     ) -> Result<Option<Rectangle>, D::Error> {
-        let bounds = target.bounding_box();
-        if bounds.size.height < 240 || bounds.size.width < 180 {
-            return Ok(None);
-        }
-        let center = bounds.center() + Point::new(0, 54);
-        let area = Rectangle::with_center(center, Size::new(41, 41));
-        target.fill_solid(&area, BG)?;
-        Ok(Some(area))
+        Theme::default().clear_animation(target)
     }
 
     fn brand(self) -> (&'static str, Rgb888) {
@@ -120,6 +140,7 @@ impl Product {
         target: &mut D,
         c: Point,
         color: Rgb888,
+        background: Rgb888,
     ) -> Result<(), D::Error> {
         let mut triangle = |a: (i32, i32), b: (i32, i32), d: (i32, i32), fill| {
             Triangle::new(c + Point::from(a), c + Point::from(b), c + Point::from(d))
@@ -129,7 +150,7 @@ impl Product {
         match self {
             Self::ArceOS => {
                 triangle((0, -34), (-36, 28), (36, 28), color)?;
-                triangle((0, -9), (-19, 29), (19, 29), BG)
+                triangle((0, -9), (-19, 29), (19, 29), background)
             }
             Self::StarryOS => {
                 triangle((0, -36), (-10, 0), (10, 0), color)?;
