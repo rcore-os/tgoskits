@@ -3,13 +3,13 @@
 mod context;
 
 pub use context::{ErrorContext, FeatureSet};
+#[cfg(feature = "verus")]
+use vstd::prelude::*;
+
 /// Broad category of an ext4 filesystem operation failure.
 ///
 /// The kind is independent of host operating-system error codes and can be
 /// translated by the embedding filesystem server.
-#[cfg(feature = "verus")]
-use vstd::prelude::*;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(feature = "verus"), derive(thiserror::Error))]
 #[cfg_attr(feature = "verus", verus_verify)]
