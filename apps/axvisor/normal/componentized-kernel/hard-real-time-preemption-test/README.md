@@ -52,7 +52,7 @@ Zephyr Shell 提供以下 4 条测例命令，均使用小写命令名，内部�
 | 文件 | 作用 |
 | --- | --- |
 | `build-aarch64-unknown-none-softfloat.toml` | 构建 AxVisor，设置 Error 日志、`runtime.exclusive_cpu_pool = "2"`、`runtime.scheduler_tick_ms = 3600000` 并同时打包 Linux、Zephyr 两个 VM 配置。 |
-| `linux.toml` | VM1 的 Linux 配置，使用公共 Linux 内核和 Ubuntu 根盘，绑定物理 CPU1。 |
+| `linux.toml` | VM1 的 Linux 配置，使用板端 `/componentized-kernel/guest/` 下的 Linux 内核和 Ubuntu 根盘，绑定物理 CPU1。 |
 | `zephyr.toml` | VM2 的 Zephyr 配置，引用板端本测例专属二进制，绑定物理 CPU2，并通过 `exclusive_vcpus = [0]` 使用独占 CPU 租约；未配置 `dtb_path`，客户机设备树由 AxVisor 生成。 |
 | `uboot-shell.toml` | 使用 `BallPick-Robot-Real` 启动 AxVisor，通过 `cpufreq.default_governor=performance` 设置宿主调频策略，不自动启动客户机。 |
 | `zephyr/guest/main.c` | 实现高优先级抢占低优先级任务、固定工作、内部计时、GPIO3_A0 标记、响应时间统计、命令和结果输出。 |
@@ -60,7 +60,7 @@ Zephyr Shell 提供以下 4 条测例命令，均使用小写命令名，内部�
 | `zephyr/prj.conf` | Zephyr 客户机构建配置，包含 `CONFIG_DYNAMIC_INTERRUPTS=y` 等选项。 |
 | `zephyr/build-guest.sh` | 构建 Zephyr 二进制。 |
 
-公共 Linux 资产由其他 componentized-kernel 测例统一维护。本测例不复制内核和根文件系统。
+Linux 客户机使用板端 `/componentized-kernel/guest/` 下的内核和根盘，本测例不复制内核和根文件系统。
 
 ## 3. 构建 Zephyr
 
@@ -78,12 +78,12 @@ sha256sum target/ballpick-hard-real-time-preemption/zephyr/zephyr.bin
 
 ## 4. 板卡文件
 
-板卡原生 Ubuntu 中的公共客户机资产保持原位置：
+Linux 客户机需要在板卡原生 Ubuntu 中提供以下文件：
 
-```text
-/componentized-kernel/guest/linux/7.1.0-rc2-ivshmem+
-/componentized-kernel/guest/rootfs-aarch64-orangepi-jammy.img
-```
+| 路径 | 用途 |
+| --- | --- |
+| `/componentized-kernel/guest/linux/7.1.0-rc2-ivshmem+` | Linux 内核 |
+| `/componentized-kernel/guest/rootfs-aarch64-orangepi-jammy.img` | Linux 根盘 |
 
 本测例只新增以下专属目录，三项指标共用同一份产物：
 
@@ -110,7 +110,7 @@ Linux 根盘需要提供 `cyclictest`。进入 Linux 客户机后先确认：
 command -v cyclictest
 ```
 
-如果公共根盘尚未安装，在客户机网络可用时安装一次 `rt-tests`，安装完成后继续复用这份公共根盘：
+如果该根盘尚未安装 `cyclictest`，在客户机网络可用时安装一次 `rt-tests`，安装完成后继续复用 `/componentized-kernel/guest/rootfs-aarch64-orangepi-jammy.img`：
 
 ```sh
 apt-get update
