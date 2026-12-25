@@ -15,6 +15,7 @@ use super::{
 
 #[derive(Default)]
 struct Trace<'a> {
+    cpu: usize,
     steps: Vec<RetirementStep>,
     failures: Vec<RetirementStep>,
     retry_cpu: Option<usize>,
@@ -189,7 +190,7 @@ fn no_retry_without_a_backend_guarantee() {
 // A permanent host slot, independent of all caller-owned handles. A lease
 // covers the execution owner and both classes of hardware-visible memory.
 struct HardwareLease {
-    owner: Bindings,
+    owner: super::Vcpu,
     control: Arc<[u8; 16]>,
     mapping: Arc<[u8; 16]>,
 }
@@ -203,7 +204,7 @@ struct Isolation<'a> {
 fn isolated_failure_keeps_hardware_alive_after_last_caller_closes() {
     let mut host = None;
     let caller = Arc::new(HardwareLease {
-        owner: Bindings::new(),
+        owner: super::Vcpu::new(),
         control: Arc::new([1; 16]),
         mapping: Arc::new([2; 16]),
     });
@@ -218,11 +219,16 @@ fn isolated_failure_keeps_hardware_alive_after_last_caller_closes() {
         }),
         ..Trace::default()
     };
-    let id = caller.owner.try_begin(3).unwrap();
-    let result = with_bound(id, &mut trace, |_| 42);
+    let vm = super::Vm::new();
+    let cpus = super::CpuSet::new();
+    cpus.mark_enabled(3);
+    trace.cpu = 3;
+    let mut session = vm.begin_run::<()>(&caller.owner).unwrap();
+    let result = session.run_once(&cpus, None, &mut trace, |_, _| 42);
+    drop(session);
 
     // Never publish the successful run or repeat invalidation on this path.
-    assert_eq!(result, Err(2));
+    assert_eq!(result, Err(super::RunError::Backend(2)));
     assert_eq!(trace.steps, [Invalidate, Unbind, Unbind]);
     drop(trace);
     drop(caller);
@@ -230,12 +236,193 @@ fn isolated_failure_keeps_hardware_alive_after_last_caller_closes() {
     assert_eq!(failure.binding.cpu(), 3);
     assert_eq!(failure.step, Unbind);
     assert_eq!(failure.retry, RetryFailure::Failed(3));
-    assert!(lease.owner.try_begin(3).is_none());
-    assert!(lease.owner.try_begin(7).is_none());
+    assert!(lease.owner.bound());
+    assert!(vm.begin_run::<()>(&lease.owner).is_none());
     assert!(control.upgrade().is_some());
     assert!(mapping.upgrade().is_some());
     // Dropping only the test fixture proves that the host was the last owner.
     drop(host);
     assert!(control.upgrade().is_none());
     assert!(mapping.upgrade().is_none());
+}
+
+impl super::HostOps for Trace<'_> {
+    fn with_pin<T>(&mut self, operation: impl FnOnce(&mut Self, usize) -> T) -> T {
+        operation(self, self.cpu)
+    }
+}
+
+#[test]
+fn session_keeps_one_effect_across_maintenance_and_rejects_cross_cpu_reentry() {
+    use super::{CpuSet, RunError, VcpuRunResult, Vm, VmExit};
+
+    let (vm, vcpu, sibling) = (Vm::new(), super::Vcpu::new(), super::Vcpu::new());
+    let cpus = CpuSet::new();
+    let mut host = Trace {
+        cpu: 3,
+        ..Trace::default()
+    };
+    let mut runner = vm.begin_run(&vcpu).unwrap();
+    assert!(vm.begin_run::<()>(&vcpu).is_none());
+    let mut other = vm.begin_run::<()>(&sibling).unwrap();
+    runner.defer(0x5a).unwrap();
+    assert_eq!(runner.defer(0xff), Err(0xff));
+    assert!(!cpus.mark_enabled(usize::MAX));
+    assert_eq!(
+        runner.run_once(&cpus, None, &mut host, |_, _| ()),
+        Err(RunError::CpuUnavailable(3))
+    );
+    assert!(cpus.mark_enabled(3));
+    assert!(cpus.mark_enabled(7));
+    assert_eq!(
+        runner.run_once(&cpus, Some(7), &mut host, |_, _| ()),
+        Err(RunError::CpuUnavailable(3))
+    );
+    host.fail_load = true;
+    assert_eq!(
+        runner.run_once(&cpus, None, &mut host, |_, _| ()),
+        Err(RunError::Backend(0))
+    );
+    host.fail_load = false;
+
+    // A root change may bind while admission is closed but cannot enter.
+    runner
+        .run_once(&cpus, None, &mut host, |_, loaded| {
+            let result = loaded.enter::<(), ()>(|| false, || false, |_| panic!("closed VM"));
+            assert!(matches!(result, Ok(VcpuRunResult::Retry)));
+        })
+        .unwrap();
+    vm.open();
+    let result = runner.run_once(&cpus, None, &mut host, |host, loaded| {
+        assert_eq!(
+            other.run_once(&cpus, None, host, |_, _| ()),
+            Err(RunError::CpuUnavailable(3))
+        );
+        let result = loaded.enter::<(), ()>(|| false, || false, |_| panic!("pending read"));
+        assert!(matches!(result, Ok(VcpuRunResult::Retry)));
+        assert_eq!(loaded.take_completion(), Some(0x5a));
+        loaded.enter(
+            || false,
+            || false,
+            |again| {
+                assert!(again());
+                vm.close();
+                assert!(!again());
+                Ok::<_, ()>(VmExit::<()>::Halt)
+            },
+        )
+    });
+    assert!(matches!(
+        result,
+        Ok(Ok(VcpuRunResult::VmExit(VmExit::Halt)))
+    ));
+    assert!(!vcpu.bound());
+    assert!(vm.begin_run::<()>(&vcpu).is_none());
+
+    // Only a *new* successfully pinned interval may move to another CPU.
+    host.cpu = 7;
+    vm.open();
+    runner
+        .run_once(&cpus, None, &mut host, |_, loaded| {
+            assert!(loaded.take_completion().is_none());
+            vm.close();
+            let result = loaded.enter::<(), ()>(|| false, || false, |_| panic!("closed VM"));
+            assert!(matches!(result, Ok(VcpuRunResult::Retry)));
+            vm.open();
+            let result = loaded.enter(
+                || false,
+                || false,
+                |again| {
+                    assert_eq!(vcpu.mode().request_exit(3), Some(7));
+                    assert!(!again());
+                    Err::<(), _>(1)
+                },
+            );
+            assert!(matches!(result, Err(1)));
+        })
+        .unwrap();
+    drop(runner);
+    assert!(vm.begin_run::<()>(&vcpu).is_some());
+    assert!(other.run_once(&cpus, None, &mut host, |_, _| ()).is_ok());
+}
+
+#[test]
+fn quarantined_session_fences_the_cpu_and_retains_both_invalidation_targets() {
+    use super::{CpuSet, RunError, Vcpu, Vm};
+    let vm = Vm::new();
+    let mut host = None;
+    let owner = Arc::new(HardwareLease {
+        owner: Vcpu::new(),
+        control: Arc::new([1; 16]),
+        mapping: Arc::new([2; 16]),
+    });
+    let cpus = CpuSet::new();
+    cpus.mark_enabled(2);
+    cpus.mark_enabled(4);
+    let mut backend = Trace {
+        cpu: 2,
+        failures: Vec::from([Unbind]),
+        isolation: Some(Isolation {
+            lease: owner.clone(),
+            host: &mut host,
+        }),
+        ..Trace::default()
+    };
+    let mut runner = vm.begin_run::<()>(&owner.owner).unwrap();
+    assert_eq!(
+        runner.run_once(&cpus, None, &mut backend, |_, _| 42),
+        Err(RunError::Backend(2))
+    );
+    drop(runner);
+    assert!(vm.begin_run::<()>(&owner.owner).is_none());
+    let sibling = Vcpu::new();
+    let mut next = vm.begin_run::<()>(&sibling).unwrap();
+    assert_eq!(
+        next.run_once(&cpus, None, &mut backend, |_, _| ()),
+        Err(RunError::CpuUnavailable(2))
+    );
+    backend.cpu = 4;
+    assert!(next.run_once(&cpus, None, &mut backend, |_, _| ()).is_ok());
+    let mut visited = Vec::new();
+    let result = cpus.invalidate_all(|cpu| {
+        visited.push(cpu);
+        if cpu == 4 { Err(cpu) } else { Ok(()) }
+    });
+    assert_eq!(result, Err(4));
+    assert_eq!(visited, [2, 4]);
+}
+
+#[test]
+fn failed_cpu_construction_never_publishes_a_partial_backend() {
+    use axvm_types::{VmArchPerCpuOps, VmBackendError, VmBackendResult};
+
+    struct Cpu(bool);
+    impl VmArchPerCpuOps for Cpu {
+        fn new(cpu: usize) -> VmBackendResult<Self> {
+            if cpu == 1 {
+                Err(VmBackendError::InvalidState)
+            } else {
+                Ok(Self(false))
+            }
+        }
+        fn is_enabled(&self) -> bool {
+            self.0
+        }
+        fn hardware_enable(&mut self) -> VmBackendResult {
+            self.0 = true;
+            Ok(())
+        }
+        fn hardware_disable(&mut self) -> VmBackendResult {
+            self.0 = false;
+            Ok(())
+        }
+    }
+    let mut state = super::CpuState::<Cpu>::empty();
+    assert!(state.init(usize::MAX).is_err());
+    assert!(state.init(1).is_err());
+    assert!(state.enable(1).is_err());
+    state.init(3).unwrap();
+    assert!(state.init(2).is_err());
+    assert!(state.enable(2).is_err());
+    assert!(state.enable(3).unwrap().is_enabled());
 }

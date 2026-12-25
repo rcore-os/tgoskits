@@ -275,7 +275,7 @@ impl VcpuPort {
         crate::host::task::wait_queue_wait_until(&self.queue, || {
             self.signals.stop_requested()
                 || self.mailbox.pending.load(Ordering::Acquire)
-                || (self.signals.entry_is_open() && entry.admission.load(Ordering::Acquire))
+                || (self.signals.entry_is_open() && entry.admission.is_open())
         });
     }
 }
@@ -447,6 +447,19 @@ fn run_owner(
     control: Arc<ControlShared>,
     cpu_on: Option<CpuOnArgs>,
 ) {
+    let vm = entry.admission.clone();
+    let execution = backend.run_state();
+    let Some(mut session) = vm.begin_run(&execution.execution) else {
+        control.post_event(VcpuEvent::Exited {
+            instance: port.instance,
+            outcome: VcpuExitOutcome::Fault(AxVmError::invalid_state(
+                "start vCPU",
+                "vCPU is already running or quarantined",
+            )),
+            backend: Box::new(backend),
+        });
+        return;
+    };
     let initialized = (|| {
         if port.signals.stop_requested() {
             return Err(AxVmError::OperationCancelled { operation });
@@ -462,9 +475,13 @@ fn run_owner(
         // An inactive backend may still store the previous translation root.
         // Install this run's revision before startup is acknowledged or guest
         // entry is admitted, including activations after a memory update.
-        backend.with_engine_scope(&entry.decode, &entry.signals, |backend| {
-            backend.set_nested_page_table(entry.root)
-        })?;
+        backend.with_engine_scope(
+            &mut session,
+            None,
+            &entry.decode,
+            &entry.signals,
+            |backend, _| backend.set_nested_page_table(entry.root),
+        )?;
         backend.with_backend(|backend| {
             CurrentArch::prepare_vcpu(backend, &entry.architecture, entry.exclusive_cpu)
         })
@@ -480,6 +497,7 @@ fn run_owner(
                 retirement,
             );
         }
+        drop(session);
         control.post_event(VcpuEvent::Exited {
             instance: port.instance,
             outcome: VcpuExitOutcome::Fault(error),
@@ -498,7 +516,7 @@ fn run_owner(
         entry,
         ArchitectureExitHandler::<CurrentArch>::new(port.instance.vcpu_id),
         services,
-        port.signals.clone(),
+        session,
     );
     let mut reply: Option<VmOperation<GuestReply>> = None;
     // What this vCPU waits for while exactly one control request is
@@ -563,8 +581,13 @@ fn run_owner(
                         .vcpu_mut()
                         .with_backend(CurrentArch::suspend_vcpu)
                         .and_then(|()| {
-                            task.engine
-                                .install_root(&mut task.entry, root, revision, decode)
+                            task.engine.install_root(
+                                &mut task.session,
+                                &mut task.entry,
+                                root,
+                                revision,
+                                decode,
+                            )
                         })
                         .map(|()| {
                             control.post_event(VcpuEvent::RootInstalled {
@@ -581,6 +604,7 @@ fn run_owner(
             };
             if let Err(error) = result {
                 let (backend, retirement) = task.engine.into_backend();
+                drop(task.session);
                 let error = match retirement {
                     Ok(()) => error,
                     Err(retirement) => AxVmError::lifecycle_rollback(
@@ -607,7 +631,13 @@ fn run_owner(
                     reply = None;
                     let pending = pending_reply.take().expect("guest reply has its request");
                     match reply_outcome(pending, result) {
-                        ReplyOutcome::Commit(completion) => task.completion = completion,
+                        ReplyOutcome::Commit(completion) => {
+                            if let Some(completion) = completion
+                                && let Err(error) = task.defer(completion)
+                            {
+                                break VcpuExitOutcome::Fault(error);
+                            }
+                        }
                         ReplyOutcome::CpuOff => reply_action = Some(VcpuAction::CpuOff),
                         ReplyOutcome::Stopped => break VcpuExitOutcome::Stopped,
                         ReplyOutcome::Failed(class, error) => match class {
@@ -619,8 +649,11 @@ fn run_owner(
                             GuestRequestClass::Stop => break VcpuExitOutcome::Stopped,
                             GuestRequestClass::AbiReturn => {
                                 warn!("guest control request failed: {error}");
-                                task.completion =
-                                    Some(RegisterCompletion::Return(usize::MAX).into());
+                                if let Err(error) =
+                                    task.defer(RegisterCompletion::Return(usize::MAX).into())
+                                {
+                                    break VcpuExitOutcome::Fault(error);
+                                }
                             }
                         },
                     }
@@ -640,7 +673,7 @@ fn run_owner(
         let action = if let Some(action) = reply_action.take() {
             action
         } else {
-            if parked || !task.entry.admission.load(Ordering::Acquire) {
+            if parked || !task.entry.admission.is_open() {
                 port.wait_control(&task.entry);
                 continue;
             }
@@ -683,12 +716,18 @@ fn run_owner(
             }
         };
         match action {
-            VcpuAction::Reenter(value) => task.completion = Some(value),
+            VcpuAction::Reenter(value) => {
+                if let Err(error) = task.defer(value) {
+                    break VcpuExitOutcome::Fault(error);
+                }
+            }
             VcpuAction::Wait(reason) => {
                 if let Some(value) = reason.return_value
-                    && let Err(error) = task
-                        .engine
-                        .commit_only(&task.entry, RegisterCompletion::Return(value).into())
+                    && let Err(error) = task.engine.commit_only(
+                        &mut task.session,
+                        &task.entry,
+                        RegisterCompletion::Return(value).into(),
+                    )
                 {
                     break VcpuExitOutcome::Fault(error);
                 }
@@ -755,6 +794,7 @@ fn run_owner(
         }
     };
     let (backend, retired) = task.engine.into_backend();
+    drop(task.session);
     let outcome = match retired {
         Ok(()) => outcome,
         Err(error) => VcpuExitOutcome::Fault(error),

@@ -4,8 +4,6 @@ use ax_cpu::paging::{DescriptorFlags, NptEntry as Pte, PageTableEntry};
 use axvm_types::{HostPhysAddr, MappingFlags};
 use page_table_generic as ptg;
 
-use super::runtime::flush_nested_page_table;
-
 fn descriptor_flags(flags: MappingFlags) -> DescriptorFlags {
     let mut result = DescriptorFlags::PRESENT;
     result.set(
@@ -48,7 +46,7 @@ fn mapping_flags(flags: DescriptorFlags) -> MappingFlags {
 /// NPT and native paging have the same encoding but distinct table owners.
 #[derive(Clone, Copy, Debug)]
 #[repr(transparent)]
-pub(super) struct NptEntry(Pte);
+pub struct NptEntry(Pte);
 
 impl PageTableEntry for NptEntry {
     type PteConfig = MappingFlags;
@@ -93,7 +91,7 @@ impl PageTableEntry for NptEntry {
 
 #[derive(Clone, Copy)]
 /// NPT geometry and invalidation callback supplied to the generic walker.
-pub(super) struct NptPageTableMetadata;
+pub struct NptPageTableMetadata;
 
 impl ptg::TableMeta for NptPageTableMetadata {
     type P = NptEntry;
@@ -103,7 +101,7 @@ impl ptg::TableMeta for NptPageTableMetadata {
     const MAX_BLOCK_LEVEL: usize = 3;
     const STRICT_ADDRESS_WIDTH: bool = true;
 
-    fn flush(vaddr: Option<ptg::VirtAddr>) {
-        flush_nested_page_table(vaddr);
-    }
+    // The VM owner retires this nested context on every relevant CPU after
+    // guest exit. A host INVLPG cannot flush either EPT or NPT translations.
+    fn flush(_vaddr: Option<ptg::VirtAddr>) {}
 }

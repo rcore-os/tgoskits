@@ -16,7 +16,6 @@
 
 use std::{
     format,
-    mem::MaybeUninit,
     ptr::{self, NonNull},
     sync::{
         Arc,
@@ -28,10 +27,10 @@ use ax_std::os::arceos::{
     guard::PreemptGuard,
     percpu::{self as ax_percpu, CpuAreaRef, CpuPin},
 };
-use axvm_execution::{Backend, GuestEntry, GuestMode};
+use axvm_execution::{Backend, HostOps, Loaded, RunError, RunSession, Vcpu};
 use axvm_types::{
-    GuestPhysAddr, InterruptTriggerMode, NestedPagingConfig, VCpuId, VMId, VmArchPerCpuOps,
-    VmArchVcpuOps, VmBackendError, VmVcpuState,
+    GuestPhysAddr, InterruptTriggerMode, NestedPagingConfig, VCpuId, VMId, VmArchVcpuOps,
+    VmBackendError, VmVcpuState,
 };
 
 use crate::{AxVmError, AxVmResult, ax_err};
@@ -179,36 +178,37 @@ const ENTRY_STOPPED: usize = 2;
 /// racing the final entry check cannot be lost. `stop_requested` additionally
 /// closes the entry and park paths at once.
 pub(crate) struct VcpuSignals {
-    mode: GuestMode,
+    pub(crate) execution: Vcpu,
     exit_requested: AtomicBool,
     unblock_requested: AtomicBool,
     stop_requested: AtomicBool,
     admission: AtomicUsize,
     decode_memory: AtomicPtr<crate::guest_memory::DecodeMemory>,
     execution_target: AtomicPtr<crate::services::RunSignals>,
-    bindings: axvm_execution::Bindings,
 }
 
 impl VcpuSignals {
     pub(crate) const fn new() -> Self {
         Self {
-            mode: GuestMode::new(),
+            execution: Vcpu::new(),
             exit_requested: AtomicBool::new(false),
             unblock_requested: AtomicBool::new(false),
             stop_requested: AtomicBool::new(false),
             admission: AtomicUsize::new(ENTRY_PARKED),
             decode_memory: AtomicPtr::new(ptr::null_mut()),
             execution_target: AtomicPtr::new(ptr::null_mut()),
-            bindings: axvm_execution::Bindings::new(),
         }
     }
 
-    fn enter(&self, cpu_id: usize) -> GuestEntry<'_, impl Fn() -> bool> {
-        self.mode.enter(cpu_id, || {
-            !self.entry_is_open()
-                || self.stop_requested()
-                || self.exit_requested.swap(false, Ordering::AcqRel)
-        })
+    fn pending_exit(&self) -> bool {
+        !self.entry_is_open()
+            || self.stop_requested()
+            || self.exit_requested.swap(false, Ordering::AcqRel)
+    }
+
+    #[cfg(test)]
+    fn enter(&self, cpu: usize) -> axvm_execution::GuestEntry<'_, impl Fn() -> bool> {
+        self.execution.mode().enter(cpu, || self.pending_exit())
     }
 
     /// Publishes KVM_REQ_UNBLOCK-like work before waking this vCPU's thread.
@@ -279,13 +279,13 @@ impl VcpuSignals {
 
     /// Returns the remote CPU that must receive a guest-exit doorbell.
     pub(crate) fn request_exit(&self, current_cpu: usize) -> Option<usize> {
-        self.mode.request_exit(current_cpu)
+        self.execution.mode().request_exit(current_cpu)
     }
 
     /// Whether this execution currently owns the guest-entry loop.
     #[cfg(target_arch = "aarch64")]
     pub(crate) fn entry_loop_is_active(&self) -> bool {
-        self.bindings.active()
+        self.execution.bound()
     }
 }
 
@@ -488,38 +488,9 @@ impl<A: VmArchVcpuOps> AxVCpu<A> {
     /// clears the publication. The backend is borrowed exclusively for the
     /// whole scope, so no observer can reach `A` through the publication.
     pub(crate) fn with_exclusive_scope<T>(&mut self, operation: impl FnOnce(&mut Self) -> T) -> T {
-        let _guard = PreemptGuard::new();
-        // SAFETY: the guard prevents migration through the closure, the
-        // publication withdrawal, and the host CPU binding check.
-        unsafe {
-            ax_std::os::arceos::percpu::with_cpu_pin(|cpu_pin| {
-                let pinned_cpu = PinnedCpuContext::new(cpu_pin);
-                let signals = Arc::clone(&self.run_state);
-
-                if let Some(current) = get_current_execution(cpu_pin) {
-                    if ptr::eq(current.signals(), &*signals) {
-                        let result = operation(self);
-                        pinned_cpu.assert_host_cpu_binding();
-                        result
-                    } else {
-                        panic!("nested vCPU operation is not allowed");
-                    }
-                } else {
-                    let context = ExecutionContext {
-                        vm_id: self.inner_const.vm_id,
-                        vcpu_id: self.inner_const.vcpu_id,
-                        signals: NonNull::from(&*signals),
-                    };
-                    let publication =
-                        CurrentExecutionPublication::publish(&context, signals, cpu_pin);
-                    let result = operation(self);
-                    pinned_cpu.assert_host_cpu_binding();
-                    drop(publication);
-                    result
-                }
-            })
-        }
-        .expect("vCPU operation requires an installed CPU-local area")
+        with_pinned_context(self.vm_id(), self.id(), self.run_state(), || {
+            operation(self)
+        })
     }
 
     /// Runs an architecture operation under a state transition.
@@ -559,21 +530,23 @@ impl<A: VmArchVcpuOps> AxVCpu<A> {
 
     /// Runs one already-loaded vCPU until a VM exit.
     ///
-    /// The caller must keep [`Self::with_backend_bound_current_cpu`] active so
+    /// The caller must keep [`Self::with_engine_scope`] active so
     /// the architecture backend remains loaded on one non-migrating host CPU,
     /// and must keep host IRQs disabled until this method returns. The x86 VMX
     /// backend uses that interval to switch host-owned syscall MSRs.
-    pub(crate) fn run_loaded(
+    pub(crate) fn run_loaded<C>(
         &mut self,
+        loaded: &mut Loaded<'_, C>,
         retry_before_entry: impl FnMut() -> bool,
     ) -> AxVmResult<VcpuRunResult<A::Exit>> {
         self.transition_state(VmVcpuState::Ready, VmVcpuState::Running)?;
         self.with_state_transition(VmVcpuState::Running, VmVcpuState::Ready, |vcpu| {
-            let guest_entry = vcpu.run_state.enter(crate::host::task::current_cpu_id());
-            guest_entry
-                .run(retry_before_entry, |can_reenter| {
-                    vcpu.arch_vcpu.run_with_reentry(can_reenter)
-                })
+            loaded
+                .enter(
+                    || vcpu.run_state.pending_exit(),
+                    retry_before_entry,
+                    |can_reenter| vcpu.arch_vcpu.run_with_reentry(can_reenter),
+                )
                 .map_err(|error| map_vcpu_backend_error("run vCPU", error))
         })
     }
@@ -581,7 +554,7 @@ impl<A: VmArchVcpuOps> AxVCpu<A> {
     /// Starts one logical vCPU run slice.
     ///
     /// Architecture CPU-local state is loaded separately for every guest
-    /// entry by [`Self::with_backend_bound_current_cpu`].
+    /// entry by [`Self::with_engine_scope`].
     pub fn bind(&mut self) -> AxVmResult {
         self.transition_state(VmVcpuState::Free, VmVcpuState::Ready)
     }
@@ -591,42 +564,41 @@ impl<A: VmArchVcpuOps> AxVCpu<A> {
         self.transition_state(VmVcpuState::Ready, VmVcpuState::Free)
     }
 
-    /// Loads architecture CPU-local state, runs `operation`, and unloads it
-    /// before the CPU pin is released.
-    ///
-    /// This is AxVM's `vcpu_load()`/`vcpu_put()` boundary. Code that can block,
-    /// allocate through a sleepable runtime, or invoke external device
-    /// callbacks must execute after this method returns.
-    pub(crate) fn with_backend_bound_current_cpu<T>(
+    /// Execute a single pinned operation. The runner survives waits and
+    /// maintenance, while publication and hardware ownership end here.
+    pub(crate) fn with_engine_scope<C, T>(
         &mut self,
-        operation: impl FnOnce(&mut Self) -> AxVmResult<T>,
-    ) -> AxVmResult<T> {
-        self.with_exclusive_scope(|vcpu| {
-            let signals = Arc::clone(&vcpu.run_state);
-            let id = signals
-                .bindings
-                .try_begin(crate::host::task::current_cpu_id())
-                .expect("nested or exhausted vCPU entry loop");
-            axvm_execution::with_bound(id, &mut PinnedBackend(vcpu), |backend| {
-                operation(backend.0)
-            })?
-        })
-    }
-
-    /// Runs the engine with an immutable decode view prepared in task context.
-    pub(crate) fn with_engine_scope<T>(
-        &mut self,
+        session: &mut RunSession<'_, C>,
+        exclusive_cpu: Option<usize>,
         memory: &crate::guest_memory::DecodeMemory,
         target: &crate::services::RunSignals,
-        operation: impl FnOnce(&mut Self) -> AxVmResult<T>,
+        operation: impl FnOnce(&mut Self, &mut Loaded<'_, C>) -> AxVmResult<T>,
     ) -> AxVmResult<T> {
-        let signals = Arc::clone(&self.run_state);
-        let publication = DecodePublication::new(&signals, memory);
-        let target_publication = ExecutionTargetPublication::new(&signals, target);
-        let result = self.with_backend_bound_current_cpu(operation);
-        drop(target_publication);
-        drop(publication);
-        result
+        let signals = self.run_state();
+        if !session.owns(&signals.execution) {
+            return Err(AxVmError::invalid_state(
+                "load vCPU",
+                "runner belongs to another vCPU",
+            ));
+        }
+        let _decode = DecodePublication::new(&signals, memory);
+        let _target = ExecutionTargetPublication::new(&signals, target);
+        session
+            .run_once(
+                &crate::percpu::CPUS,
+                exclusive_cpu,
+                &mut PinnedBackend(self),
+                |backend, loaded| operation(backend.0, loaded),
+            )
+            .map_err(|error| match error {
+                RunError::Backend(error) => error,
+                RunError::CpuUnavailable(_) => {
+                    AxVmError::invalid_state("load vCPU", "host CPU unavailable for this vCPU")
+                }
+                RunError::BindingUnavailable => {
+                    AxVmError::invalid_state("load vCPU", "vCPU binding is unavailable")
+                }
+            })?
     }
 
     /// Sets the guest entry point.
@@ -740,6 +712,52 @@ impl Drop for DecodePublication<'_> {
 // on the public AxVCpu would let other crates bypass the exclusive scope.
 struct PinnedBackend<'a, A: VmArchVcpuOps>(&'a mut AxVCpu<A>);
 
+fn with_pinned_context<T>(
+    vm_id: VMId,
+    vcpu_id: VCpuId,
+    signals: Arc<VcpuSignals>,
+    operation: impl FnOnce() -> T,
+) -> T {
+    let _guard = PreemptGuard::new();
+    // SAFETY: the guard prevents migration through the closure, the
+    // publication withdrawal, and the host CPU binding check.
+    unsafe {
+        ax_std::os::arceos::percpu::with_cpu_pin(|cpu_pin| {
+            let pinned_cpu = PinnedCpuContext::new(cpu_pin);
+
+            if let Some(current) = get_current_execution(cpu_pin) {
+                if ptr::eq(current.signals(), &*signals) {
+                    let result = operation();
+                    pinned_cpu.assert_host_cpu_binding();
+                    result
+                } else {
+                    panic!("nested vCPU operation is not allowed");
+                }
+            } else {
+                let context = ExecutionContext {
+                    vm_id,
+                    vcpu_id,
+                    signals: NonNull::from(&*signals),
+                };
+                let publication = CurrentExecutionPublication::publish(&context, signals, cpu_pin);
+                let result = operation();
+                pinned_cpu.assert_host_cpu_binding();
+                drop(publication);
+                result
+            }
+        })
+    }
+    .expect("vCPU operation requires an installed CPU-local area")
+}
+
+impl<A: VmArchVcpuOps> HostOps for PinnedBackend<'_, A> {
+    fn with_pin<T>(&mut self, operation: impl FnOnce(&mut Self, usize) -> T) -> T {
+        with_pinned_context(self.0.vm_id(), self.0.id(), self.0.run_state(), || {
+            operation(self, crate::host::task::current_cpu_id())
+        })
+    }
+}
+
 impl<A: VmArchVcpuOps> Backend for PinnedBackend<'_, A> {
     type Error = AxVmError;
 
@@ -789,74 +807,6 @@ pub(crate) fn with_current_execution<R>(
     // SAFETY: the guard prevents migration through the closure.
     unsafe { ax_std::os::arceos::percpu::with_cpu_pin(|pin| operation(get_current_execution(pin))) }
         .expect("current execution lookup requires an installed CPU-local area")
-}
-
-/// Host per-CPU virtualization state wrapper owned by AxVM.
-pub struct AxPerCpu<A: VmArchPerCpuOps> {
-    cpu_id: Option<usize>,
-    arch: MaybeUninit<A>,
-}
-
-impl<A: VmArchPerCpuOps> AxPerCpu<A> {
-    /// Creates an uninitialized per-CPU state.
-    pub const fn new_uninit() -> Self {
-        Self {
-            cpu_id: None,
-            arch: MaybeUninit::uninit(),
-        }
-    }
-
-    /// Initializes this per-CPU state.
-    pub fn init(&mut self, cpu_id: usize) -> AxVmResult {
-        if self.cpu_id.is_some() {
-            ax_err!(BadState, "per-CPU state is already initialized")
-        } else {
-            self.cpu_id = Some(cpu_id);
-            self.arch.write(A::new(cpu_id).map_err(|error| {
-                map_vcpu_backend_error("initialize per-CPU virtualization", error)
-            })?);
-            Ok(())
-        }
-    }
-
-    /// Returns the initialized architecture state.
-    pub fn arch_checked(&self) -> &A {
-        assert!(self.cpu_id.is_some(), "per-CPU state is not initialized");
-        unsafe { self.arch.assume_init_ref() }
-    }
-
-    /// Returns the initialized mutable architecture state.
-    pub fn arch_checked_mut(&mut self) -> &mut A {
-        assert!(self.cpu_id.is_some(), "per-CPU state is not initialized");
-        unsafe { self.arch.assume_init_mut() }
-    }
-
-    /// Returns whether virtualization is enabled.
-    pub fn is_enabled(&self) -> bool {
-        self.arch_checked().is_enabled()
-    }
-
-    /// Enables virtualization on the current CPU.
-    pub fn hardware_enable(&mut self) -> AxVmResult {
-        self.arch_checked_mut()
-            .hardware_enable()
-            .map_err(|error| map_vcpu_backend_error("enable hardware virtualization", error))
-    }
-
-    /// Disables virtualization on the current CPU.
-    pub fn hardware_disable(&mut self) -> AxVmResult {
-        self.arch_checked_mut()
-            .hardware_disable()
-            .map_err(|error| map_vcpu_backend_error("disable hardware virtualization", error))
-    }
-}
-
-impl<A: VmArchPerCpuOps> Drop for AxPerCpu<A> {
-    fn drop(&mut self) {
-        if self.cpu_id.is_some() && self.is_enabled() {
-            self.hardware_disable().unwrap();
-        }
-    }
 }
 
 /// Keeps the machine failure owned and allocation-free until context restoration.
@@ -946,8 +896,8 @@ mod tests {
     fn backend_binding_retires_exactly_once_on_the_normal_path() {
         let (mut vcpu, log) = test_vcpu();
 
-        let signals = vcpu.run_state();
-        let id = signals.bindings.try_begin(1).unwrap();
+        let bindings = axvm_execution::Bindings::new();
+        let id = bindings.try_begin(1).unwrap();
         let result: AxVmResult<u8> =
             axvm_execution::with_bound(id, &mut PinnedBackend(&mut vcpu), |_| Ok(7)).unwrap();
 
@@ -961,8 +911,8 @@ mod tests {
         let (mut vcpu, log) = test_vcpu();
 
         let result = catch_unwind(AssertUnwindSafe(|| {
-            let signals = vcpu.run_state();
-            let id = signals.bindings.try_begin(1).unwrap();
+            let bindings = axvm_execution::Bindings::new();
+            let id = bindings.try_begin(1).unwrap();
             let _ = axvm_execution::with_bound(id, &mut PinnedBackend(&mut vcpu), |_| {
                 panic!("exit interpretation failed")
             });
@@ -981,13 +931,14 @@ mod tests {
     fn entry_loop_stays_exclusive_after_guest_exit() {
         let signals = VcpuSignals::new();
         assert!(signals.open_entry());
-        let owner = signals.bindings.try_begin(7).unwrap();
+        let vm = axvm_execution::Vm::new();
+        let owner = vm.begin_run::<()>(&signals.execution).unwrap();
         drop(signals.enter(7));
 
         // Leaving guest mode does not hand the surrounding loop to a new owner.
-        assert!(signals.bindings.try_begin(3).is_none());
+        assert!(vm.begin_run::<()>(&signals.execution).is_none());
         drop(owner);
-        assert!(signals.bindings.try_begin(3).is_some());
+        assert!(vm.begin_run::<()>(&signals.execution).is_some());
     }
 
     #[test]
@@ -1008,7 +959,7 @@ mod tests {
         }
 
         // OUTSIDE no longer needs a kick, but the hardware still needs unloading.
-        assert!(signals.mode.outside());
+        assert!(signals.execution.mode().outside());
         assert_eq!(signals.request_exit(3), None);
         assert_eq!(log.unbinds.load(AtomicOrdering::SeqCst), 0);
         assert!(matches!(
@@ -1071,7 +1022,7 @@ mod tests {
             },
         );
         assert!(matches!(exit, Ok(VcpuRunResult::VmExit(42))));
-        assert!(signals.mode.outside());
+        assert!(signals.execution.mode().outside());
     }
 
     #[test]
@@ -1079,14 +1030,15 @@ mod tests {
         let (mut vcpu, log) = test_vcpu();
         let signals = vcpu.run_state();
         assert!(signals.open_entry());
-        let id = signals.bindings.try_begin(2).unwrap();
+        let bindings = axvm_execution::Bindings::new();
+        let id = bindings.try_begin(2).unwrap();
         let result = axvm_execution::with_bound(id, &mut PinnedBackend(&mut vcpu), |_| {
             signals.enter(2).run(|| false, |_| Err::<(), _>(7))
         });
         assert!(matches!(result, Ok(Err(7))));
-        assert!(signals.mode.outside());
+        assert!(signals.execution.mode().outside());
         assert_eq!(log.unbinds.load(AtomicOrdering::SeqCst), 1);
-        let next = signals.bindings.try_begin(3).unwrap();
+        let next = bindings.try_begin(3).unwrap();
         axvm_execution::with_bound(next, &mut PinnedBackend(&mut vcpu), |_| ()).unwrap();
         assert_eq!(log.binds.load(AtomicOrdering::SeqCst), 2);
         assert_eq!(log.unbinds.load(AtomicOrdering::SeqCst), 2);

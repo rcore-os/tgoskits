@@ -18,20 +18,15 @@
 //! single guest-entry attempt and returns either a backend exit or an
 //! interruption that cancelled the attempt. The task's [`ExitHandler`]
 //! interprets that exit outside the guest-entry window and selects the next
-//! [`VcpuAction`]. Shared runtime services and the fixed [`VcpuSignals`] target
+//! [`VcpuAction`]. Shared runtime services and the fixed [`crate::vcpu::VcpuSignals`] target
 //! are borrowed by the task; the architecture backend is never published.
 
-use std::{
-    marker::PhantomData,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::{marker::PhantomData, sync::Arc};
 
+use axvm_execution::{RunSession, Vm};
 use axvm_types::VmBackendResult;
 
-use crate::{AxVmError, AxVmResult, StopReason, services::RunServices, vcpu::VcpuSignals};
+use crate::{AxVmError, AxVmResult, StopReason, services::RunServices};
 
 /// Result of one guest-entry attempt.
 pub(crate) enum EngineOutcome<E> {
@@ -56,7 +51,7 @@ pub(crate) struct ExecutionEntry<A: crate::architecture::ArchOps> {
     pub(crate) decode: Arc<crate::guest_memory::DecodeMemory>,
     pub(crate) architecture: Arc<A::Entry>,
     pub(crate) signals: Arc<crate::services::RunSignals>,
-    pub(crate) admission: Arc<AtomicBool>,
+    pub(crate) admission: Arc<Vm>,
 }
 
 /// The only generic hardware entry and exit implementation.
@@ -86,6 +81,7 @@ impl<A: crate::architecture::ArchOps> OwnedVcpuEngine<A> {
 
     pub(crate) fn install_root(
         &mut self,
+        session: &mut RunSession<'_, A::Completion>,
         entry: &mut ExecutionEntry<A>,
         root: axvm_types::NestedPagingConfig,
         revision: crate::guest_memory::MemoryRevision,
@@ -96,7 +92,7 @@ impl<A: crate::architecture::ArchOps> OwnedVcpuEngine<A> {
         // CPU-local control image synchronized before the owner publishes the
         // new revision.
         self.vcpu
-            .with_engine_scope(&entry.decode, &entry.signals, |vcpu| {
+            .with_engine_scope(session, None, &entry.decode, &entry.signals, |vcpu, _| {
                 vcpu.set_nested_page_table(root)
             })?;
         entry.root = root;
@@ -107,11 +103,12 @@ impl<A: crate::architecture::ArchOps> OwnedVcpuEngine<A> {
 
     pub(crate) fn commit_only(
         &mut self,
+        session: &mut RunSession<'_, A::Completion>,
         entry: &ExecutionEntry<A>,
         completion: A::Completion,
     ) -> AxVmResult {
         self.vcpu
-            .with_engine_scope(&entry.decode, &entry.signals, |vcpu| {
+            .with_engine_scope(session, None, &entry.decode, &entry.signals, |vcpu, _| {
                 vcpu.with_backend(|backend| A::complete(backend, &entry.architecture, completion))
             })
     }
@@ -125,14 +122,12 @@ impl<A: crate::architecture::ArchOps> VcpuEngine for OwnedVcpuEngine<A> {
     fn run_once(
         &mut self,
         entry: &Self::Entry,
-        completion: Option<Self::Completion>,
-        signals: &VcpuSignals,
+        session: &mut RunSession<'_, Self::Completion>,
     ) -> VmBackendResult<EngineOutcome<Self::Exit>> {
         use ax_std::os::arceos::guard::IrqSaveGuard;
 
         use crate::vcpu::VcpuRunResult;
         let attempt = (|| {
-            debug_assert!(std::ptr::eq(signals, &*self.vcpu.run_state()));
             self.vcpu.with_backend(|backend| {
                 A::prepare_vcpu(backend, &entry.architecture, entry.exclusive_cpu)
             })?;
@@ -145,20 +140,14 @@ impl<A: crate::architecture::ArchOps> VcpuEngine for OwnedVcpuEngine<A> {
                     .instance
                     .activation,
             );
-            let outcome = self
-                .vcpu
-                .with_engine_scope(&entry.decode, &entry.signals, |vcpu| {
+            let outcome = self.vcpu.with_engine_scope(
+                session,
+                entry.exclusive_cpu,
+                &entry.decode,
+                &entry.signals,
+                |vcpu, loaded| {
                     let vcpu_id = vcpu.id();
-                    if entry
-                        .exclusive_cpu
-                        .is_some_and(|owner| owner != crate::host::task::current_cpu_id())
-                    {
-                        return Err(AxVmError::invalid_state(
-                            "enter exclusive vCPU",
-                            "running CPU does not own the vCPU lease",
-                        ));
-                    }
-                    if let Some(completion) = completion {
+                    if let Some(completion) = loaded.take_completion() {
                         vcpu.with_backend(|backend| {
                             A::complete(backend, &entry.architecture, completion)
                         })?;
@@ -188,10 +177,7 @@ impl<A: crate::architecture::ArchOps> VcpuEngine for OwnedVcpuEngine<A> {
                         A::before_guest(backend, vcpu_id, &entry.architecture)
                     })?;
                     let irq = IrqSaveGuard::new();
-                    let result = vcpu.run_loaded(|| {
-                        !entry.admission.load(Ordering::Acquire)
-                            || entry.signals.has_pending(vcpu_id)
-                    });
+                    let result = vcpu.run_loaded(loaded, || entry.signals.has_pending(vcpu_id));
                     drop(irq);
                     match result? {
                         VcpuRunResult::Retry | VcpuRunResult::ExitRequested => {
@@ -202,7 +188,8 @@ impl<A: crate::architecture::ArchOps> VcpuEngine for OwnedVcpuEngine<A> {
                                 .map(EngineOutcome::Exit)
                         }),
                     }
-                })?;
+                },
+            )?;
             match outcome {
                 EngineOutcome::Exit(exit) => self
                     .vcpu
@@ -293,8 +280,7 @@ pub(crate) trait VcpuEngine: Send {
     fn run_once(
         &mut self,
         entry: &Self::Entry,
-        completion: Option<Self::Completion>,
-        signals: &VcpuSignals,
+        session: &mut RunSession<'_, Self::Completion>,
     ) -> VmBackendResult<EngineOutcome<Self::Exit>>;
 }
 
@@ -320,35 +306,42 @@ pub(crate) trait ExitHandler<E: VcpuEngine> {
 /// pending completion, and the exit interpreter. Shared runtime services and
 /// the fixed signal target are held as `Arc`s. The engine is never published
 /// through CPU-local state; only the identity-only execution context is.
-pub(crate) struct VcpuTask<E: VcpuEngine, H: ExitHandler<E>> {
+pub(crate) struct VcpuTask<'run, E: VcpuEngine, H: ExitHandler<E>> {
     pub(crate) engine: E,
     pub(crate) entry: E::Entry,
-    pub(crate) completion: Option<E::Completion>,
+    pub(crate) session: RunSession<'run, E::Completion>,
     pub(crate) exits: H,
     pub(crate) services: Arc<RunServices>,
-    signals: Arc<VcpuSignals>,
 }
 
-impl<E: VcpuEngine, H: ExitHandler<E>> VcpuTask<E, H> {
+impl<'run, E: VcpuEngine, H: ExitHandler<E>> VcpuTask<'run, E, H> {
     pub(crate) fn new(
         engine: E,
         entry: E::Entry,
         exits: H,
         services: Arc<RunServices>,
-        signals: Arc<VcpuSignals>,
+        session: RunSession<'run, E::Completion>,
     ) -> Self {
         Self {
             engine,
             entry,
-            completion: None,
+            session,
             exits,
             services,
-            signals,
         }
     }
 
+    /// A second reply cannot supersede an uncommitted register effect.
+    pub(crate) fn defer(&mut self, effect: E::Completion) -> AxVmResult {
+        self.session.defer(effect).map_err(|_| {
+            AxVmError::invalid_state(
+                "complete guest request",
+                "previous completion still pending",
+            )
+        })
+    }
+
     pub(crate) fn run_once(&mut self) -> VmBackendResult<EngineOutcome<E::Exit>> {
-        self.engine
-            .run_once(&self.entry, self.completion.take(), &self.signals)
+        self.engine.run_once(&self.entry, &mut self.session)
     }
 }

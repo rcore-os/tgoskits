@@ -56,7 +56,6 @@ pub(crate) mod port;
 mod resource_pools;
 mod runtime_port;
 mod vm;
-use exit::*;
 use runtime_port::{AxvmX86VlapicRuntime, X86RunBinding, X86TimerHandle};
 pub(crate) use vm::X86VmPlan;
 
@@ -66,30 +65,14 @@ const RFLAGS_INTERRUPT_FLAG: u64 = 1 << 9;
 
 pub(crate) struct X86_64Arch;
 
-/// Owned x86 VM exit produced after the backend binding is released.
-///
-/// Every value needed by the task-context interpreter is captured while the
-/// backend is still loaded; the interpreter itself never touches a hardware
-/// register.
+use axvm_execution::{IoReadExit, IoWriteExit, NestedPageFaultExit, VmExit};
+
+pub(crate) type X86Exit = VmExit<X86Specific>;
+
+/// Effects that need x86-specific register or string-I/O interpretation.
 #[derive(Debug)]
-pub(crate) enum X86Exit {
-    Hypercall {
-        nr: u64,
-        args: [u64; 6],
-    },
-    PortIoRead {
-        exit: IoReadExit,
-        next_rip: u64,
-    },
-    PortIoWrite {
-        exit: IoWriteExit,
-        next_rip: u64,
-    },
+pub(crate) enum X86Specific {
     PortIoString(X86PortIoStringExit),
-    MmioRead {
-        exit: MmioReadExit,
-        next_rip: u64,
-    },
     MmioReadByte {
         addr: GuestPhysAddr,
         width: AccessWidth,
@@ -108,10 +91,6 @@ pub(crate) enum X86Exit {
         rsp_width: X86AccessWidth,
         next_rip: u64,
     },
-    MmioWrite {
-        exit: MmioWriteExit,
-        next_rip: u64,
-    },
     MsrRead {
         addr: SysRegAddr,
         next_rip: u64,
@@ -120,249 +99,239 @@ pub(crate) enum X86Exit {
         exit: SysRegWriteExit,
         next_rip: u64,
     },
-    NestedPageFault(NestedPageFaultExit),
-    PreemptionTimer,
-    InterruptEnd(Option<u8>),
-    Halt,
-    SystemDown,
-    FailEntry(usize),
-    Nothing,
 }
 
-impl X86Exit {
-    fn capture(exit: <AxvmX86Vcpu as VmArchVcpuOps>::Exit) -> Self {
-        match exit {
-            X86VmExit::Hypercall { nr, args } => Self::Hypercall { nr, args },
-            X86VmExit::PortIoRead {
-                port,
-                width,
-                next_rip,
-            } => Self::PortIoRead {
-                exit: IoReadExit {
-                    port: x86_port_to_ax(port),
-                    width: x86_access_width_to_ax(width),
-                },
-                next_rip,
+fn capture_x86_exit(exit: <AxvmX86Vcpu as VmArchVcpuOps>::Exit) -> X86Exit {
+    match exit {
+        X86VmExit::Hypercall { nr, args } => X86Exit::Hypercall { nr, args },
+        X86VmExit::PortIoRead {
+            port,
+            width,
+            next_rip,
+        } => X86Exit::PortIoRead {
+            exit: IoReadExit {
+                port: x86_port_to_ax(port),
+                width: x86_access_width_to_ax(width),
             },
-            X86VmExit::PortIoWrite {
-                port,
-                width,
+            next_rip,
+        },
+        X86VmExit::PortIoWrite {
+            port,
+            width,
+            data,
+            next_rip,
+        } => X86Exit::PortIoWrite {
+            exit: IoWriteExit {
+                port: x86_port_to_ax(port),
+                width: x86_access_width_to_ax(width),
                 data,
-                next_rip,
-            } => Self::PortIoWrite {
-                exit: IoWriteExit {
-                    port: x86_port_to_ax(port),
-                    width: x86_access_width_to_ax(width),
-                    data,
-                },
-                next_rip,
             },
-            X86VmExit::PortIoString(exit) => Self::PortIoString(exit),
-            X86VmExit::MmioRead {
-                addr,
-                width,
-                reg,
-                reg_width,
-                signed_ext,
-                byte_reg,
-                next_rip,
-            } => {
-                let addr = x86_guest_phys_addr_to_ax(addr);
-                let operand_width = width;
-                let width = x86_access_width_to_ax(width);
-                match byte_reg {
-                    Some(reg) => Self::MmioReadByte {
+            next_rip,
+        },
+        X86VmExit::PortIoString(exit) => X86Exit::Arch(X86Specific::PortIoString(exit)),
+        X86VmExit::MmioRead {
+            addr,
+            width,
+            reg,
+            reg_width,
+            signed_ext,
+            byte_reg,
+            next_rip,
+        } => {
+            let addr = x86_guest_phys_addr_to_ax(addr);
+            let operand_width = width;
+            let width = x86_access_width_to_ax(width);
+            match byte_reg {
+                Some(reg) => X86Exit::Arch(X86Specific::MmioReadByte {
+                    addr,
+                    width,
+                    reg,
+                    next_rip,
+                }),
+                None if reg == 4 => X86Exit::Arch(X86Specific::MmioReadRsp {
+                    addr,
+                    width,
+                    rsp_width: operand_width,
+                    next_rip,
+                }),
+                None if width == AccessWidth::Word => X86Exit::Arch(X86Specific::MmioReadWord {
+                    addr,
+                    width,
+                    reg,
+                    next_rip,
+                }),
+                None => X86Exit::MmioRead {
+                    exit: MmioReadExit {
                         addr,
                         width,
                         reg,
-                        next_rip,
+                        reg_width: x86_access_width_to_ax(reg_width),
+                        signed_ext,
                     },
-                    None if reg == 4 => Self::MmioReadRsp {
-                        addr,
-                        width,
-                        rsp_width: operand_width,
-                        next_rip,
-                    },
-                    None if width == AccessWidth::Word => Self::MmioReadWord {
-                        addr,
-                        width,
-                        reg,
-                        next_rip,
-                    },
-                    None => Self::MmioRead {
-                        exit: MmioReadExit {
-                            addr,
-                            width,
-                            reg,
-                            reg_width: x86_access_width_to_ax(reg_width),
-                            signed_ext,
-                        },
-                        next_rip,
-                    },
-                }
+                    next_rip,
+                },
             }
-            X86VmExit::MmioWrite {
-                addr,
-                width,
+        }
+        X86VmExit::MmioWrite {
+            addr,
+            width,
+            data,
+            next_rip,
+        } => X86Exit::MmioWrite {
+            exit: MmioWriteExit {
+                addr: x86_guest_phys_addr_to_ax(addr),
+                width: x86_access_width_to_ax(width),
                 data,
-                next_rip,
-            } => Self::MmioWrite {
-                exit: MmioWriteExit {
-                    addr: x86_guest_phys_addr_to_ax(addr),
-                    width: x86_access_width_to_ax(width),
-                    data,
-                },
-                next_rip,
             },
-            X86VmExit::MsrRead { addr, next_rip } => Self::MsrRead {
+            next_rip,
+        },
+        X86VmExit::MsrRead { addr, next_rip } => X86Exit::Arch(X86Specific::MsrRead {
+            addr: x86_msr_addr_to_ax(addr),
+            next_rip,
+        }),
+        X86VmExit::MsrWrite {
+            addr,
+            value,
+            next_rip,
+        } => X86Exit::Arch(X86Specific::MsrWrite {
+            exit: SysRegWriteExit {
                 addr: x86_msr_addr_to_ax(addr),
-                next_rip,
-            },
-            X86VmExit::MsrWrite {
-                addr,
                 value,
-                next_rip,
-            } => Self::MsrWrite {
-                exit: SysRegWriteExit {
-                    addr: x86_msr_addr_to_ax(addr),
-                    value,
-                },
-                next_rip,
             },
-            X86VmExit::NestedPageFault { addr, access_flags } => {
-                Self::NestedPageFault(NestedPageFaultExit {
-                    addr: x86_guest_phys_addr_to_ax(addr),
-                    access_flags: x86_access_flags_to_ax(access_flags),
-                })
-            }
-            X86VmExit::PreemptionTimer => Self::PreemptionTimer,
-            X86VmExit::InterruptEnd { vector } => Self::InterruptEnd(vector),
-            X86VmExit::Halt => Self::Halt,
-            X86VmExit::SystemDown => Self::SystemDown,
-            X86VmExit::FailEntry {
-                hardware_entry_failure_reason,
-            } => Self::FailEntry(hardware_entry_failure_reason),
-            X86VmExit::Nothing => Self::Nothing,
+            next_rip,
+        }),
+        X86VmExit::NestedPageFault { addr, access_flags } => {
+            X86Exit::NestedPageFault(NestedPageFaultExit {
+                addr: x86_guest_phys_addr_to_ax(addr),
+                access_flags: x86_access_flags_to_ax(access_flags),
+            })
         }
+        X86VmExit::PreemptionTimer => X86Exit::PreemptionTimer,
+        X86VmExit::InterruptEnd { vector } => X86Exit::InterruptEnd(vector),
+        X86VmExit::Halt => X86Exit::Halt,
+        X86VmExit::SystemDown => X86Exit::Shutdown,
+        X86VmExit::FailEntry {
+            hardware_entry_failure_reason,
+        } => X86Exit::FailEntry(hardware_entry_failure_reason),
+        X86VmExit::Nothing => X86Exit::Nothing,
     }
+}
 
-    /// Interprets one owned x86 exit in task context with sleepable services.
-    fn handle(
-        self,
-        vcpu_id: usize,
-        services: &RunServices,
-    ) -> AxVmResult<VcpuAction<X86Completion, GuestRequest>> {
-        match self {
-            Self::Hypercall { nr, args } => {
-                crate::architecture::exit::handle_hypercall::<X86_64Arch>(
-                    services,
-                    vcpu_id,
-                    HypercallExit { nr, args },
-                    crate::runtime::hvc::HyperCallAbi::native(),
-                )
-            }
-            Self::PortIoRead { exit, next_rip } => Ok(retire_action(
-                exit::handle_io_read(services, vcpu_id, exit)?,
-                next_rip,
-            )),
-            Self::PortIoWrite { exit, next_rip } => Ok(retire_action(
-                exit::handle_io_write(services, vcpu_id, exit)?,
-                next_rip,
-            )),
-            Self::PortIoString(exit) => exit::handle_io_string(services, vcpu_id, exit),
-            Self::MmioRead { exit, next_rip } => Ok(retire_action(
-                crate::architecture::exit::handle_mmio_read::<X86_64Arch>(services, vcpu_id, exit)?,
-                next_rip,
-            )),
-            Self::MmioWrite { exit, next_rip } => Ok(retire_action(
-                crate::architecture::exit::handle_mmio_write::<X86_64Arch>(
-                    services, vcpu_id, exit,
-                )?,
-                next_rip,
-            )),
-            Self::MmioReadByte {
-                addr,
-                width,
-                reg,
-                next_rip,
-            } => {
-                let raw =
-                    crate::architecture::exit::read_mmio_value(services, vcpu_id, addr, width)?;
-                let value = (raw & crate::vm::width_mask(width)) as u8;
-                Ok(VcpuAction::Reenter(
-                    X86Completion::ByteGpr {
-                        register: reg,
-                        value,
-                    }
-                    .retire(next_rip),
-                ))
-            }
-            Self::MmioReadWord {
-                addr,
-                width,
-                reg,
-                next_rip,
-            } => {
-                let raw =
-                    crate::architecture::exit::read_mmio_value(services, vcpu_id, addr, width)?;
-                let value = (raw & crate::vm::width_mask(width)) as u16;
-                Ok(VcpuAction::Reenter(
-                    X86Completion::WordGpr {
-                        register: reg,
-                        value,
-                    }
-                    .retire(next_rip),
-                ))
-            }
-            Self::MmioReadRsp {
-                addr,
-                width,
-                rsp_width,
-                next_rip,
-            } => {
-                let raw =
-                    crate::architecture::exit::read_mmio_value(services, vcpu_id, addr, width)?;
-                let value = raw & crate::vm::width_mask(width);
-                Ok(VcpuAction::Reenter(
-                    X86Completion::Rsp {
-                        width: rsp_width,
-                        value: value as u64,
-                    }
-                    .retire(next_rip),
-                ))
-            }
-            Self::MsrRead { addr, next_rip } => {
-                // `RDMSR` must land in `EDX:EAX`, so this reads the raw 64-bit
-                // value from the device service and builds the x86-specific
-                // completion instead of the generic single-register one.
-                let value = read_msr_value(services, vcpu_id, addr)?;
-                Ok(VcpuAction::Reenter(
-                    X86Completion::MsrRead { value }.retire(next_rip),
-                ))
-            }
-            Self::MsrWrite { exit, next_rip } => Ok(retire_action(
-                sysreg::handle_write::<X86_64Arch>(services, vcpu_id, exit)?,
-                next_rip,
-            )),
-            Self::NestedPageFault(exit) => Ok(VcpuAction::Control(GuestRequest::NestedFault {
-                addr: exit.addr,
-                access_flags: exit.access_flags,
-            })),
-            Self::PreemptionTimer => Ok(VcpuAction::Reenter(X86Completion::default())),
-            Self::InterruptEnd(vector) => {
-                if let Some(vector) = vector {
-                    irq::inject_pending_ioapic_irq_after_eoi(services, vcpu_id, vector)?;
-                }
-                Ok(VcpuAction::Reenter(X86Completion::default()))
-            }
-            Self::Halt => Ok(VcpuAction::Wait(WaitReason { return_value: None })),
-            Self::SystemDown => Ok(VcpuAction::Stop(StopReason::SystemDown)),
-            Self::FailEntry(reason) => {
-                warn!("x86 vCPU[{vcpu_id}] guest entry failed: {reason:#x}");
-                Ok(VcpuAction::Reenter(X86Completion::default()))
-            }
-            Self::Nothing => Ok(VcpuAction::Reenter(X86Completion::default())),
+/// Interprets one owned x86 exit in task context with sleepable services.
+fn handle_x86_exit(
+    event: X86Exit,
+    vcpu_id: usize,
+    services: &RunServices,
+) -> AxVmResult<VcpuAction<X86Completion, GuestRequest>> {
+    match event {
+        X86Exit::Hypercall { nr, args } => {
+            crate::architecture::exit::handle_hypercall::<X86_64Arch>(
+                services,
+                vcpu_id,
+                HypercallExit { nr, args },
+                crate::runtime::hvc::HyperCallAbi::native(),
+            )
         }
+        X86Exit::PortIoRead { exit, next_rip } => Ok(retire_action(
+            exit::handle_io_read(services, vcpu_id, exit)?,
+            next_rip,
+        )),
+        X86Exit::PortIoWrite { exit, next_rip } => Ok(retire_action(
+            exit::handle_io_write(services, vcpu_id, exit)?,
+            next_rip,
+        )),
+        X86Exit::Arch(X86Specific::PortIoString(exit)) => {
+            exit::handle_io_string(services, vcpu_id, exit)
+        }
+        X86Exit::MmioRead { exit, next_rip } => Ok(retire_action(
+            crate::architecture::exit::handle_mmio_read::<X86_64Arch>(services, vcpu_id, exit)?,
+            next_rip,
+        )),
+        X86Exit::MmioWrite { exit, next_rip } => Ok(retire_action(
+            crate::architecture::exit::handle_mmio_write::<X86_64Arch>(services, vcpu_id, exit)?,
+            next_rip,
+        )),
+        X86Exit::Arch(X86Specific::MmioReadByte {
+            addr,
+            width,
+            reg,
+            next_rip,
+        }) => {
+            let raw = crate::architecture::exit::read_mmio_value(services, vcpu_id, addr, width)?;
+            let value = (raw & crate::vm::width_mask(width)) as u8;
+            Ok(VcpuAction::Reenter(
+                X86Completion::ByteGpr {
+                    register: reg,
+                    value,
+                }
+                .retire(next_rip),
+            ))
+        }
+        X86Exit::Arch(X86Specific::MmioReadWord {
+            addr,
+            width,
+            reg,
+            next_rip,
+        }) => {
+            let raw = crate::architecture::exit::read_mmio_value(services, vcpu_id, addr, width)?;
+            let value = (raw & crate::vm::width_mask(width)) as u16;
+            Ok(VcpuAction::Reenter(
+                X86Completion::WordGpr {
+                    register: reg,
+                    value,
+                }
+                .retire(next_rip),
+            ))
+        }
+        X86Exit::Arch(X86Specific::MmioReadRsp {
+            addr,
+            width,
+            rsp_width,
+            next_rip,
+        }) => {
+            let raw = crate::architecture::exit::read_mmio_value(services, vcpu_id, addr, width)?;
+            let value = raw & crate::vm::width_mask(width);
+            Ok(VcpuAction::Reenter(
+                X86Completion::Rsp {
+                    width: rsp_width,
+                    value: value as u64,
+                }
+                .retire(next_rip),
+            ))
+        }
+        X86Exit::Arch(X86Specific::MsrRead { addr, next_rip }) => {
+            // `RDMSR` must land in `EDX:EAX`, so this reads the raw 64-bit
+            // value from the device service and builds the x86-specific
+            // completion instead of the generic single-register one.
+            let value = read_msr_value(services, vcpu_id, addr)?;
+            Ok(VcpuAction::Reenter(
+                X86Completion::MsrRead { value }.retire(next_rip),
+            ))
+        }
+        X86Exit::Arch(X86Specific::MsrWrite { exit, next_rip }) => Ok(retire_action(
+            sysreg::handle_write::<X86_64Arch>(services, vcpu_id, exit)?,
+            next_rip,
+        )),
+        X86Exit::NestedPageFault(exit) => Ok(VcpuAction::Control(GuestRequest::NestedFault {
+            addr: exit.addr,
+            access_flags: exit.access_flags,
+        })),
+        X86Exit::Interrupt | X86Exit::PreemptionTimer => {
+            Ok(VcpuAction::Reenter(X86Completion::default()))
+        }
+        X86Exit::InterruptEnd(vector) => {
+            if let Some(vector) = vector {
+                irq::inject_pending_ioapic_irq_after_eoi(services, vcpu_id, vector)?;
+            }
+            Ok(VcpuAction::Reenter(X86Completion::default()))
+        }
+        X86Exit::Halt => Ok(VcpuAction::Wait(WaitReason { return_value: None })),
+        X86Exit::Shutdown => Ok(VcpuAction::Stop(StopReason::SystemDown)),
+        X86Exit::FailEntry(reason) => {
+            warn!("x86 vCPU[{vcpu_id}] guest entry failed: {reason:#x}");
+            Ok(VcpuAction::Reenter(X86Completion::default()))
+        }
+        X86Exit::Nothing => Ok(VcpuAction::Reenter(X86Completion::default())),
     }
 }
 
@@ -631,7 +600,7 @@ impl ArchOps for X86_64Arch {
         _entry: &Self::Entry,
         exit: <Self::VCpu as VmArchVcpuOps>::Exit,
     ) -> AxVmResult<Self::Exit> {
-        Ok(X86Exit::capture(exit))
+        Ok(capture_x86_exit(exit))
     }
 
     fn handle_exit(
@@ -639,7 +608,7 @@ impl ArchOps for X86_64Arch {
         vcpu_id: usize,
         services: &RunServices,
     ) -> AxVmResult<VcpuAction<Self::Completion, GuestRequest>> {
-        exit.handle(vcpu_id, services)
+        handle_x86_exit(exit, vcpu_id, services)
     }
 
     fn inject_arch_interrupt(

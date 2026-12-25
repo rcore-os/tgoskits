@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use axaddrspace::{AddrSpace, LinearMapping};
+use axaddrspace::{LinearMapping, Stage2Root};
 use axvm_types::NestedPagingConfig;
 
 use super::{Confirmation, Owner};
@@ -20,10 +20,9 @@ use crate::{
 /// Installation may have reached only some owners when it fails. This value
 /// remains attached to the run, preserving its root and all new backing leases.
 pub(super) struct PreparedMemoryUpdate {
-    space: AddrSpace<ArchNestedPageTable>,
+    pub(super) staged: Stage2Root<ArchNestedPageTable, CommittedMappings>,
     decode: Arc<DecodeMemory>,
     root: NestedPagingConfig,
-    pub(super) candidate: CommittedMappings,
 }
 
 enum TranslationChange<'a> {
@@ -98,18 +97,15 @@ impl Owner {
             ));
         }
         let old = resources.nested_paging;
-        let space = resources
-            .stage2_remap
-            .prepare_root(old.levels, candidate.translations())?;
+        let staged = resources.stage2_remap.prepare_root(old.levels, candidate)?;
         let root = NestedPagingConfig {
-            root_paddr: space.page_table_root(),
+            root_paddr: staged.root_paddr(),
             ..old
         };
         Ok(PreparedMemoryUpdate {
-            space,
-            decode: Arc::new(DecodeMemory::new(candidate.host_leases())),
+            decode: Arc::new(DecodeMemory::new(staged.owner().host_leases())),
+            staged,
             root,
-            candidate,
         })
     }
 
@@ -301,8 +297,7 @@ impl Owner {
             }
         }
         let run = self.run.as_ref().expect("memory transaction run");
-        run.admission
-            .store(false, std::sync::atomic::Ordering::Release);
+        run.admission.close();
         run.services.memory().close();
         self.pump_until(|owner| {
             owner
@@ -330,7 +325,7 @@ impl Owner {
                 participant.port.send(VcpuCommand::InstallRoot {
                     operation,
                     root: prepared.root,
-                    revision: prepared.candidate.revision(),
+                    revision: prepared.staged.owner().revision(),
                     decode: prepared.decode.clone(),
                 })?;
             }
@@ -342,20 +337,21 @@ impl Owner {
                 .as_ref()
                 .expect("translation installation confirmed");
             run.services.memory().publish_after(
-                prepared.candidate.revision(),
-                prepared.candidate.host_leases(),
+                prepared.staged.owner().revision(),
+                prepared.staged.owner().host_leases(),
                 || transaction.confirm_pci(),
             )?;
             let prepared = run
                 .pending_memory
                 .take()
                 .expect("published translation revision");
-            let old_space = {
+            let old_root = {
                 let mut address_space = self.vm.resources.address_space.lock_irqsave();
-                std::mem::replace(&mut *address_space, prepared.space)
+                prepared
+                    .staged
+                    .replace(&mut address_space, &mut run.committed)
             };
             self.vm.resources.nested_paging = prepared.root;
-            let old_owner = std::mem::replace(&mut run.committed, prepared.candidate);
             let old_decode = std::mem::replace(&mut run.decode, prepared.decode);
             self.vm
                 .resources
@@ -363,7 +359,7 @@ impl Owner {
                 .publish_committed(&run.committed);
             // All owners use the new root and every enabled host CPU retired its
             // old translations. The old decode views retired with owner acks.
-            drop((old_space, old_owner, old_decode));
+            drop((old_root, old_decode));
             run.services.memory().reopen(run.committed.revision())?;
             Ok(run.committed.revision())
         })();
@@ -419,11 +415,7 @@ impl Owner {
                 CurrentArch::invalidate_translations(rendezvous.entry, rendezvous.root);
             drop(irq);
         }
-        let mask = crate::percpu::enabled_cpu_mask();
-        for cpu in 0..usize::BITS as usize {
-            if mask & (1usize << cpu) == 0 {
-                continue;
-            }
+        crate::percpu::CPUS.invalidate_all(|cpu| {
             let mut rendezvous = Rendezvous {
                 entry: &run.architecture,
                 root: old_root,
@@ -435,9 +427,8 @@ impl Owner {
                 (&mut rendezvous as *mut Rendezvous<'_>).cast(),
             )
             .map_err(|error| AxVmError::host("retire guest translations on CPU", error))?;
-            rendezvous.result?;
-        }
-        Ok(())
+            rendezvous.result
+        })
     }
 
     pub(super) fn retire_failed_memory_update(&mut self) -> AxVmResult {
