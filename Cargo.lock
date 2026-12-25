@@ -931,8 +931,8 @@ name = "ax-boot-splash"
 version = "0.1.0"
 dependencies = [
  "ax-newc",
+ "ax-raster",
  "embedded-graphics",
- "rdif-image-core",
  "tinybmp",
 ]
 
@@ -1087,6 +1087,7 @@ dependencies = [
  "sg200x-bsp",
  "sg200x-pwm",
  "sha1 0.11.0",
+ "simple-display",
  "smccc",
  "some-serial",
  "starfive-jh7110-dwmmc",
@@ -1138,6 +1139,7 @@ dependencies = [
 name = "ax-graphics"
 version = "0.1.0"
 dependencies = [
+ "ax-alloc",
  "ax-driver",
  "ax-hal",
  "ax-lazyinit",
@@ -1150,6 +1152,7 @@ dependencies = [
  "log",
  "rdif-display",
  "rdif-image",
+ "simple-display",
  "thiserror 2.0.21",
  "virtio-gpu",
 ]
@@ -1396,6 +1399,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ax-raster"
+version = "0.1.0"
+dependencies = [
+ "embedded-graphics",
+ "rdif-image-core",
+]
+
+[[package]]
 name = "ax-riscv-plic"
 version = "0.4.9"
 dependencies = [
@@ -1424,8 +1435,10 @@ dependencies = [
  "ax-memory-addr",
  "ax-mm",
  "ax-net",
+ "ax-newc",
  "ax-percpu",
  "ax-plat",
+ "ax-raster",
  "ax-sync",
  "ax-task",
  "ax-terminal",
@@ -8582,6 +8595,17 @@ name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
+
+[[package]]
+name = "simple-display"
+version = "0.1.0"
+dependencies = [
+ "ax-raster",
+ "rdif-base",
+ "rdif-display",
+ "rdif-image",
+ "rdif-image-core",
+]
 
 [[package]]
 name = "simplecss"

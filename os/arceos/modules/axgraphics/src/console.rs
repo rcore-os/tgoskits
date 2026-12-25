@@ -1,8 +1,6 @@
 //! The private text image never backs a framebuffer mapping.
 use core::sync::atomic::Ordering;
 
-use dma_api::DmaMapping;
-
 use super::{
     BootPath, BootPixels, DisplayError, DisplayInfo, GRAPHICS, default_display,
     native_boot::BootMemory,
@@ -19,7 +17,7 @@ pub fn request_console() {
 
 /// A single CPU writer for the private scanout, independent of DRM master.
 pub struct ConsoleLease {
-    memory: DmaMapping,
+    memory: BootMemory,
     info: DisplayInfo,
     retained: bool,
 }
@@ -37,9 +35,6 @@ impl ConsoleLease {
             return Err(DisplayError::NotAvailable);
         };
         let console = boot.console.as_ref().ok_or(DisplayError::NotAvailable)?;
-        let BootMemory::Exclusive(memory) = &console.memory else {
-            return Err(DisplayError::Unsupported);
-        };
         if events.lost
             || GRAPHICS.writing.load(Ordering::Acquire)
             || GRAPHICS.leased.swap(true, Ordering::AcqRel)
@@ -48,7 +43,7 @@ impl ConsoleLease {
         }
         request_console();
         Ok(Self {
-            memory: memory.clone(),
+            memory: console.memory.clone(),
             info: console.info,
             retained: false,
         })
@@ -87,13 +82,20 @@ impl ConsoleLease {
     }
 
     pub fn paint(&mut self, draw: impl FnOnce(&mut BootPixels<'_>)) -> Result<(), DisplayError> {
+        self.paint_damage(rdif_image::Damage::Full, draw)
+    }
+
+    /// Refresh only the rows redrawn by the text renderer.
+    pub fn paint_damage(
+        &mut self,
+        damage: rdif_image::Damage,
+        draw: impl FnOnce(&mut BootPixels<'_>),
+    ) -> Result<(), DisplayError> {
         if self.retained {
             return Err(DisplayError::Busy);
         }
-        self.memory
-            .with_cpu_bytes(|bytes| draw(&mut BootPixels::exclusive(bytes, self.info)))
-            .map_err(|_| DisplayError::Busy)?;
-        let result = super::submit_scanout(true, false, rdif_image::Damage::Full);
+        self.memory.draw(self.info, draw)?;
+        let result = super::submit_scanout(true, false, damage);
         self.retained = matches!(result, Err(DisplayError::Gpu(super::GpuError::TimedOut)));
         result
     }

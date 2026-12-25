@@ -26,6 +26,7 @@ members = [
     "components/ax-newc",
     "components/ax-terminal-core",
     "components/ax-terminal",
+    "components/ax-raster",
     "components/ax-boot-splash",
     "components/ax-config",
     "components/ax-lazyinit",
@@ -79,6 +80,7 @@ members = [
     "drivers/ax-driver",
     "drivers/virtio-queue",
     "drivers/blk/*",
+    "drivers/display/*",
     "drivers/examples/*",
     "drivers/firmware/*",
     "drivers/gpu/*",
@@ -162,6 +164,7 @@ exclude = [
 ax-newc = { version = "0.1", path = "components/ax-newc" }
 ax-terminal-core = { version = "0.1", path = "components/ax-terminal-core" }
 ax-terminal = { version = "0.1", path = "components/ax-terminal" }
+ax-raster = { version = "0.1", path = "components/ax-raster" }
 ax-boot-splash = { version = "0.1", path = "components/ax-boot-splash" }
 vte = { version = "0.15", default-features = false }
 unicode-width = { version = "0.2", default-features = false }
@@ -281,6 +284,7 @@ rdif-def = { version = "0.4", path = "drivers/interface/rdif-def" }
 rdif-display = { version = "0.5", path = "drivers/interface/rdif-display" }
 rdif-image = { version = "0.1", path = "drivers/interface/rdif-image" }
 rdif-image-core = { version = "0.1", path = "drivers/interface/rdif-image-core" }
+simple-display = { version = "0.1", path = "drivers/display/simple-display" }
 rdif-eth = { version = "0.6", path = "drivers/interface/rdif-eth" }
 rdif-input = { version = "0.3", path = "drivers/interface/rdif-input" }
 rdif-intc = { version = "0.16", path = "drivers/interface/rdif-intc" }

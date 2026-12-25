@@ -181,7 +181,7 @@ pub(super) unsafe fn resolve(
     let surface = Surface {
         object: fb.object(0),
         framebuffer: new.fb,
-        buffer: gem::framebuffer_handle(fb).ok_or(NEG_EOPNOTSUPP)?,
+        buffer: super::Storage::Native(gem::framebuffer_handle(fb).ok_or(NEG_EOPNOTSUPP)?),
         layout: tx::ImageLayout {
             size: cursor.size,
             format: tx::ImageFormat::linear(FourCc::ARGB8888),

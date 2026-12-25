@@ -160,12 +160,31 @@ fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeE
             "VirtIO GPU requires guest-physical DMA",
         ));
     }
-    let taken = crate::pci::take_virtio_gpu_transport(probe.endpoint_mut())?;
-    let coherency = if pci_info.dma_coherent {
-        DmaCoherency::Coherent
+    if !pci_info.dma_coherent {
+        return Err(OnProbeError::other(
+            "VirtIO GPU queues require coherent DMA",
+        ));
+    }
+    // Only VirtIO VGA has a dedicated linear framebuffer in BAR 0. Do not
+    // treat a control BAR or a host-visible blob window as scanout memory.
+    let aperture = if class.base_class == 3 && class.sub_class == 0 {
+        match endpoint.bar(0) {
+            Some(pcie::Bar::Memory32 { address, size, .. }) if address != 0 => {
+                let start = address as usize;
+                start.checked_add(size as usize).map(|end| start..end)
+            }
+            _ => None,
+        }
     } else {
-        DmaCoherency::NonCoherent
+        None
     };
+    if !crate::display::claim_native_display(aperture) {
+        return Err(OnProbeError::other(
+            "firmware display owns the boot aperture",
+        ));
+    }
+    let taken = crate::pci::take_virtio_gpu_transport(probe.endpoint_mut())?;
+    let coherency = DmaCoherency::Coherent;
     register_transport_prepared(
         probe.into_platform_device(),
         taken.transport,
@@ -255,6 +274,11 @@ fn register_transport_prepared<T: Transport + Send + 'static>(
     if coherency != DmaCoherency::Coherent {
         return Err(OnProbeError::other(
             "VirtIO GPU queues require coherent DMA",
+        ));
+    }
+    if !matches!(bus, BusIdentity::Pci(_)) && !crate::display::claim_native_display(None) {
+        return Err(OnProbeError::other(
+            "firmware display owns the boot aperture",
         ));
     }
     let (transport, irq_endpoint) = SharedGpuTransport::new(transport);

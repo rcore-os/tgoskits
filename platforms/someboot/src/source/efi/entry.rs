@@ -91,7 +91,8 @@ pub(crate) unsafe fn remember_firmware_metadata(boot: &FirmwareBootContext) -> R
 pub(crate) fn prepare_firmware_boot(boot: &FirmwareBootContext) -> Result<(), Status> {
     #[cfg(not(target_arch = "riscv64"))]
     println!("UEFI application started.");
-    if cfg!(feature = "boot-display") && !cfg!(feature = "hv") {
+    if cfg!(feature = "boot-display") && (!cfg!(feature = "hv") || cfg!(feature = "host-firmware"))
+    {
         crate::display::capture(boot);
     }
     load_firmware_entry_payload(boot).map_err(|error| error.status())?;

@@ -10,4 +10,4 @@ repository.workspace = true
 tinybmp.workspace = true
 ax-newc.workspace = true
 embedded-graphics.workspace = true
-rdif-image-core.workspace = true
+ax-raster.workspace = true

@@ -3,6 +3,7 @@
 
 mod theme;
 pub use ax_newc::BootAssets;
+pub use ax_raster::{Extent, FourCc, Pixels, Scanout};
 pub use embedded_graphics::{draw_target::DrawTarget, pixelcolor::Rgb888, primitives::Rectangle};
 use embedded_graphics::{
     mono_font::{MonoTextStyle, ascii::FONT_10X20},
@@ -10,7 +11,6 @@ use embedded_graphics::{
     primitives::{Circle, PrimitiveStyle, Triangle},
     text::{Alignment, Text},
 };
-pub use rdif_image_core::{FourCc, Scanout, Size as Extent};
 pub use theme::Theme;
 
 /// Product selected by the final boot target.
@@ -169,86 +169,9 @@ impl Product {
     }
 }
 
-/// A scoped write-only target. The backing owner supplies the actual store.
-pub struct Pixels<W> {
-    layout: Scanout,
-    store: W,
-}
-
-impl<W: FnMut(usize, &[u8])> Pixels<W> {
-    /// The callback receives byte offsets and little-endian packed pixels.
-    pub fn new(layout: Scanout, store: W) -> Self {
-        Self { layout, store }
-    }
-}
-
-impl<W> OriginDimensions for Pixels<W> {
-    fn size(&self) -> Size {
-        let s = self.layout.size();
-        Size::new(s.width, s.height)
-    }
-}
-
-impl<W: FnMut(usize, &[u8])> DrawTarget for Pixels<W> {
-    type Color = Rgb888;
-    type Error = core::convert::Infallible;
-    fn draw_iter<I: IntoIterator<Item = Pixel<Rgb888>>>(
-        &mut self,
-        pixels: I,
-    ) -> Result<(), Self::Error> {
-        let size = self.size();
-        for Pixel(p, c) in pixels {
-            if p.x as u32 >= size.width || p.y as u32 >= size.height {
-                continue;
-            }
-            let row = p.y as usize * self.layout.stride();
-            let x = p.x as usize;
-            let (r, g, b) = (c.r(), c.g(), c.b());
-            match self.layout.format() {
-                FourCc::RGB565 => {
-                    let v =
-                        (u16::from(r >> 3) << 11) | (u16::from(g >> 2) << 5) | u16::from(b >> 3);
-                    (self.store)(row + x * 2, &v.to_le_bytes());
-                }
-                FourCc::XBGR8888 => (self.store)(row + x * 4, &[r, g, b, 0]),
-                _ => (self.store)(row + x * 4, &[b, g, r, 0]),
-            }
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn clipped_rows_preserve_padding_and_channel_order() {
-        let size = Extent {
-            width: 1,
-            height: 2,
-        };
-        assert!(Scanout::new(size, 8, FourCc::XRGB8888, 15).is_none());
-        for (format, red) in [
-            (FourCc::XRGB8888, &[0, 0, 255, 0][..]),
-            (FourCc::XBGR8888, &[255, 0, 0, 0][..]),
-            (FourCc::RGB565, &[0, 248][..]),
-        ] {
-            let mut buf = [42; 16];
-            let mut target = Pixels::new(Scanout::new(size, 8, format, 16).unwrap(), |i, p| {
-                buf[i..i + p.len()].copy_from_slice(p)
-            });
-            target
-                .fill_solid(
-                    &Rectangle::new(Point::new(-1, -1), Size::new(4, 5)),
-                    Rgb888::RED,
-                )
-                .unwrap();
-            for row in buf.chunks(8) {
-                assert_eq!(&row[..red.len()], red);
-                assert!(row[red.len()..].iter().all(|b| *b == 42));
-            }
-        }
-    }
     #[test]
     fn animated_frame_matches_direct_seek() {
         let layout = Scanout::new(

@@ -17,7 +17,9 @@ mod backing;
 mod boot_framebuffer;
 mod console;
 pub use console::{ConsoleLease, request_console};
+mod firmware;
 mod native_boot;
+pub use firmware::init_firmware_display;
 mod session;
 mod shared_framebuffer;
 
@@ -61,7 +63,7 @@ pub struct GpuRegistration {
 
 struct GpuRuntime {
     device: Box<dyn GraphicsOwner>,
-    dma: DeviceDma,
+    dma: Option<DeviceDma>,
     boot_path: BootPath,
 }
 
@@ -220,8 +222,12 @@ fn select_boot_path(
     let boot = if matches!(mode, BootDisplay::NativeSession) {
         None
     } else {
-        let shared = matches!(mode, BootDisplay::NativeMappable).then_some(&registration.dma);
-        match native_boot::NativeBoot::create(owner, shared, paint) {
+        let storage = if matches!(mode, BootDisplay::NativeMappable) {
+            native_boot::BootStorage::Mappable(&registration.dma)
+        } else {
+            native_boot::BootStorage::Exclusive
+        };
+        match native_boot::NativeBoot::create(owner, storage, paint) {
             Ok(boot) => Some(Box::new(boot)),
             Err(DisplayError::NotAvailable) => None,
             Err(error) => {
@@ -239,18 +245,34 @@ fn select_boot_path(
 
 fn register_gpu(
     registry: &mut Registry<RegisteredGpu>,
-    mut registration: GpuRegistration,
+    registration: GpuRegistration,
     boot_path: BootPath,
 ) -> DeviceId {
-    let endpoint = registration.device.take_irq_endpoint();
+    register_owner(
+        registry,
+        registration.device,
+        Some(registration.dma),
+        registration.irq,
+        boot_path,
+    )
+}
+
+fn register_owner(
+    registry: &mut Registry<RegisteredGpu>,
+    mut device: Box<dyn GraphicsOwner>,
+    dma: Option<DeviceDma>,
+    irq: Option<IrqId>,
+    boot_path: BootPath,
+) -> DeviceId {
+    let endpoint = device.take_irq_endpoint();
     registry
         .register(RegisteredGpu {
             control: Mutex::new(GpuRuntime {
-                device: registration.device,
-                dma: registration.dma,
+                device,
+                dma,
                 boot_path,
             }),
-            irq: registration.irq,
+            irq,
             endpoint,
             work_pending: AtomicBool::new(false),
             completion_wait: WaitQueue::new(),

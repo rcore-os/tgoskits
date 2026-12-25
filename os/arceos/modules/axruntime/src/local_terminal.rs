@@ -5,9 +5,9 @@ use core::{
     time::Duration,
 };
 
-use ax_boot_splash::{Extent, FourCc, Pixels, Scanout};
 use ax_graphics::{ConsoleLease, DisplayError};
 use ax_input::{EventType, InputDevice, InputLease};
+use ax_raster::{Extent, FourCc, Pixels, Scanout};
 use ax_sync::Mutex;
 use ax_terminal::{Font, Terminal};
 pub use ax_terminal::{Key, Keyboard};
@@ -18,7 +18,7 @@ static FONT: ax_lazyinit::OnceLock<Font> = ax_lazyinit::OnceLock::new();
 
 pub(crate) fn load_font(archive: Option<&ax_hal::boot::Initramfs>) {
     if let Some(font) = archive
-        .and_then(|a| ax_boot_splash::BootAssets::open(a.bytes()))
+        .and_then(|a| ax_newc::BootAssets::open(a.bytes()))
         .and_then(|a| a.font())
         .and_then(Font::parse)
     {
@@ -128,7 +128,19 @@ impl Seat {
             }
             let rows = screen.take_damage();
             if let Some(rows) = rows {
-                let result = lease.paint(move |pixels| {
+                let h = ax_terminal::cell_size(FONT.get()).1;
+                use ax_graphics::rdif_image::{Damage, Point, Rect, Size};
+                let damage = Damage::Regions(alloc::vec![Rect {
+                    origin: Point {
+                        x: 0,
+                        y: (rows.start * h) as i32
+                    },
+                    size: Size {
+                        width: info.width,
+                        height: (rows.len() * h) as u32
+                    }
+                }]);
+                let result = lease.paint_damage(damage, move |pixels| {
                     let mut target = Pixels::new(layout, |offset, bytes| {
                         if let Ok(pixel) = bytes.try_into() {
                             pixels.write(offset, pixel)

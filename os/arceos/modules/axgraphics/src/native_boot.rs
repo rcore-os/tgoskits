@@ -26,6 +26,13 @@ struct Route {
     mode: Mode,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum BootStorage<'a> {
+    Cpu,
+    Exclusive,
+    Mappable(&'a DeviceDma),
+}
+
 pub(super) enum BootPath {
     Native {
         boot: Option<Box<NativeBoot>>,
@@ -54,12 +61,16 @@ impl NativeBoot {
     /// Bootstrap is exclusive and happens before the IRQ worker is running.
     pub(super) fn create(
         owner: &mut dyn GraphicsOwner,
-        shared: Option<&DeviceDma>,
+        storage: BootStorage<'_>,
         paint: &mut Option<&mut dyn FnMut(&mut super::BootPixels<'_>)>,
     ) -> Result<Self, DisplayError> {
-        let mut boot = Self::import(owner, shared, paint)?;
+        let mut boot = Self::import(owner, storage, paint)?;
         if cfg!(feature = "local-terminal") {
-            match Self::import(owner, None, &mut None) {
+            let private = match storage {
+                BootStorage::Cpu => BootStorage::Cpu,
+                _ => BootStorage::Exclusive,
+            };
+            match Self::import(owner, private, &mut None) {
                 Ok(console) => boot.console = Some(Box::new(console)),
                 Err(DisplayError::NotAvailable | DisplayError::Unsupported) => {}
                 Err(e) => return Err(e),
@@ -73,7 +84,7 @@ impl NativeBoot {
 
     fn import(
         owner: &mut dyn GraphicsOwner,
-        shared: Option<&DeviceDma>,
+        storage: BootStorage<'_>,
         paint: &mut Option<&mut dyn FnMut(&mut super::BootPixels<'_>)>,
     ) -> Result<Self, DisplayError> {
         let display = owner.native_display().ok_or(DisplayError::NotAvailable)?;
@@ -127,7 +138,32 @@ impl NativeBoot {
             format: PixelFormat::Xrgb8888,
             fb_size: bytes.get(),
         };
-        let (memory, mapping) = if let Some(dma) = shared {
+        let layout = ImageLayout {
+            size,
+            format,
+            planes: vec![PlaneLayout {
+                memory_index: 0,
+                offset: 0,
+                stride,
+            }],
+        };
+        if matches!(storage, BootStorage::Cpu) {
+            let storage = SharedFramebuffer::cpu_only(bytes)?;
+            if let Some(draw) = paint {
+                draw(&mut super::BootPixels::shared(&storage, info))
+            }
+            let image = display
+                .import_cpu_image(storage.clone(), &layout)
+                .map_err(display_error)?;
+            return Ok(Self {
+                console: None,
+                route,
+                image,
+                memory: BootMemory::Shared(storage),
+                info,
+            });
+        }
+        let (memory, mapping) = if let BootStorage::Mappable(dma) = storage {
             let (storage, mapping) = SharedFramebuffer::allocate(dma, bytes, |storage| {
                 if let Some(draw) = paint {
                     draw(&mut super::BootPixels::shared(storage, info));
@@ -150,15 +186,7 @@ impl NativeBoot {
             (BootMemory::Exclusive(mapping.clone()), mapping)
         };
         let request = ImageMapping {
-            layout: ImageLayout {
-                size,
-                format,
-                planes: vec![PlaneLayout {
-                    memory_index: 0,
-                    offset: 0,
-                    stride,
-                }],
-            },
+            layout,
             memories: vec![mapping],
         };
         let display = owner.native_display().ok_or(DisplayError::NotAvailable)?;

@@ -54,7 +54,7 @@ fn start_scene(data: BootAssets<'_>) -> Option<Scene> {
     }
     // Hypervisor displays need an explicit host assignment. Do not touch
     // firmware scanout while the guest device policy is still unknown.
-    if brand != Product::Axvisor {
+    if brand != Product::Axvisor || cfg!(feature = "host-firmware") {
         #[cfg(not(any(test, feature = "host-test")))]
         // SAFETY: the primary CPU still owns the boot page tables. This call
         // ends before probing any controller or starting another CPU.
@@ -113,7 +113,11 @@ mod native {
             None => crate::devices::init_gpu(None),
         };
         if writer.is_some() {
-            info!("Boot display: native frame committed");
+            if ax_graphics::has_gpu() {
+                info!("Boot display: native frame committed");
+            } else {
+                info!("Boot display: firmware frame committed");
+            }
         }
         if !crate::gpu_irq_work::start() {
             return None;

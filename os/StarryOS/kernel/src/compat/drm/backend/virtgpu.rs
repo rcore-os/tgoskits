@@ -146,7 +146,9 @@ pub(crate) unsafe extern "C" fn postclose(dev: *mut DrmDevice, file: *mut DrmFil
     let mut private = unsafe { Box::from_raw(raw.cast::<FilePrivate>()) };
     if let Some(context) = private.state.get_mut().context.take() {
         // SAFETY: The closing file pins its device, including this driver's private owner.
-        let owner = unsafe { private_from_device(dev) }.expect("open context has a DRM owner");
+        let owner = unsafe { private_from_device(dev) }
+            .and_then(|p| p.gpu().ok())
+            .expect("open context has a DRM owner");
         destroy_context_before_drop(&owner.render, context);
     }
     // Dropping the table now releases even attachments retained on detach errors.
@@ -227,7 +229,9 @@ pub(crate) unsafe extern "C" fn gem_close(obj: *mut DrmGemObject, file: *mut Drm
         return;
     }
     // SAFETY: A file with an attached resource pins the acquired DRM minor.
-    let owner = unsafe { private_from_file(file) }.expect("attached GEM has a DRM owner");
+    let owner = unsafe { private_from_file(file) }
+        .and_then(|p| p.gpu().ok())
+        .expect("attached GEM has a DRM owner");
     let retired = owner
         .render
         .with_device(|gpu| {
@@ -599,12 +603,12 @@ pub(in crate::compat::drm) fn handle(
     match cmd {
         DRM_IOCTL_VIRTGPU_GETPARAM => getparam(
             current,
-            &private_for_open(&open.core)?.render,
+            &private_for_open(&open.core)?.gpu()?.render,
             record(payload)?,
         ),
         DRM_IOCTL_VIRTGPU_GET_CAPS => get_caps(
             current,
-            &private_for_open(&open.core)?.render,
+            &private_for_open(&open.core)?.gpu()?.render,
             record(payload)?,
         ),
         DRM_IOCTL_VIRTGPU_CONTEXT_INIT => context_init(current, open, record(payload)?),
@@ -771,7 +775,7 @@ fn context_init(
     open: &Client,
     request: &DrmVirtgpuContextInit,
 ) -> Result<(), i32> {
-    let render = &private_for_open(&open.core)?.render;
+    let render = &private_for_open(&open.core)?.gpu()?.render;
     let caps = render.capabilities().map_err(gem::gpu_error_to_errno)?;
     if !caps.supports_context_init || !caps.supports_3d {
         return Err(NEG_EINVAL);
@@ -811,7 +815,7 @@ fn publish_resource(
 }
 
 fn resource_create(open: &Client, request: &mut DrmVirtgpuResourceCreate) -> Result<(), i32> {
-    let render = &private_for_open(&open.core)?.render;
+    let render = &private_for_open(&open.core)?.gpu()?.render;
     if !render.capabilities().is_ok_and(|caps| caps.supports_3d) {
         return Err(NEG_EOPNOTSUPP);
     }
@@ -888,7 +892,7 @@ fn map(open: &Client, request: &mut DrmVirtgpuMap) -> Result<(), i32> {
 }
 
 fn transfer(open: &Client, request: &DrmVirtgpu3dTransferToHost, to_host: bool) -> Result<(), i32> {
-    let render = &private_for_open(&open.core)?.render;
+    let render = &private_for_open(&open.core)?.gpu()?.render;
     let file = open.core.as_ptr();
     let pin = GemPin::lookup(&open.core, request.bo_handle).ok_or(NEG_ENOENT)?;
     let obj = pin.as_ptr();
@@ -932,7 +936,7 @@ fn transfer(open: &Client, request: &DrmVirtgpu3dTransferToHost, to_host: bool) 
 }
 
 pub(in crate::compat::drm) fn wait(open: &OpenFile, request: &DrmVirtgpu3dWait) -> Result<(), i32> {
-    private_for_open(open)?;
+    private_for_open(open)?.gpu()?;
     if request.flags & !VIRTGPU_WAIT_NOWAIT != 0 {
         return Err(NEG_EINVAL);
     }
@@ -974,7 +978,7 @@ fn blob_create(
     open: &Client,
     request: &mut DrmVirtgpuResourceCreateBlob,
 ) -> Result<(), i32> {
-    let owner = private_for_open(&open.core)?;
+    let owner = private_for_open(&open.core)?.gpu()?;
     let render = &owner.render;
     let file = open.core.as_ptr();
     if !render.capabilities().is_ok_and(|caps| caps.supports_blob) {
@@ -1105,7 +1109,7 @@ fn execbuffer(
     open: &Client,
     request: &mut DrmVirtgpuExecbuffer,
 ) -> Result<(), i32> {
-    let render = &private_for_open(&open.core)?.render;
+    let render = &private_for_open(&open.core)?.gpu()?.render;
     let file = open.core.as_ptr();
     if request.flags & !VIRTGPU_EXECBUF_FLAGS != 0
         || request.size as usize > MAX_COMMAND

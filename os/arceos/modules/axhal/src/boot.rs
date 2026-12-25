@@ -207,4 +207,6 @@ pub use axplat_dyn::reclaimed_initramfs;
 #[cfg(not(any(test, feature = "host-test")))]
 pub use axplat_dyn::{ExecutionSnapshot, HandoffError, PhysicalRange};
 #[cfg(not(any(test, feature = "host-test")))]
-pub use axplat_dyn::{boot_resources, draw_early_display, retire_early_display};
+pub use axplat_dyn::{
+    FirmwareScanout, boot_resources, draw_early_display, retire_early_display, take_early_display,
+};

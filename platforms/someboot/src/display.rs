@@ -1,4 +1,4 @@
-//! One-shot scanout inherited from firmware. No graphics protocol survives EBS.
+//! Linear scanout inherited from firmware. No graphics protocol survives EBS.
 use core::ops::Range;
 
 use rdif_image_core::{FourCc, Scanout};
@@ -15,6 +15,35 @@ use crate::{
 /// # Safety
 /// Only the primary CPU may revoke the output before publishing boot data
 /// to other CPUs. All early writers must already have returned.
+pub unsafe fn take_early_display() -> Option<FirmwareScanout> {
+    // SAFETY: boot ownership excludes all readers and other takers.
+    let display = unsafe { ACTIVE.update(Option::take) }?;
+    let range = pages(display).ok()?;
+    let device = mem::covers_range(mem::memory_map(), &range, MemoryType::Mmio);
+    if !device && !cfg!(any(not(target_arch = "riscv64"), feature = "thead-mae")) {
+        return None;
+    }
+    Some(FirmwareScanout {
+        physical: display.base as usize,
+        layout: display.layout()?,
+        device,
+    })
+}
+
+/// Reserved physical resource. The early virtual address is never exported.
+pub struct FirmwareScanout {
+    /// Physical start of the visible image.
+    pub physical: usize,
+    /// Fixed geometry verified during memory planning.
+    pub layout: Scanout,
+    /// Device memory requires I/O attributes instead of a RAM alias.
+    pub device: bool,
+}
+
+/// Discard the boot framebuffer permanently.
+///
+/// # Safety
+/// Only the primary CPU may revoke it, after the early writer has returned.
 pub unsafe fn retire_early_display() {
     // SAFETY: the caller holds exclusive primary boot ownership.
     unsafe { ACTIVE.update(|slot| *slot = None) };
@@ -117,7 +146,8 @@ pub(crate) fn prepare(
     if let Some(tree) = fdt {
         crate::fdt::visit_framebuffers(tree, |d| consider(d, false))?;
     }
-    Ok(chosen.filter(|_| !ambiguous && !cfg!(feature = "hv")))
+    let host = !cfg!(feature = "hv") || cfg!(feature = "host-firmware");
+    Ok(chosen.filter(|_| !ambiguous && host))
 }
 
 fn pages(display: FirmwareDisplay) -> Result<Range<usize>, NoMapError> {

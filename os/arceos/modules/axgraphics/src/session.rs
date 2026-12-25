@@ -79,7 +79,7 @@ impl RenderSession {
     pub fn dma(&self) -> Result<dma_api::DeviceDma, GpuError> {
         let runtime = self.owner.control.lock();
         runtime.ensure_running()?;
-        Ok(runtime.dma.clone())
+        runtime.dma.clone().ok_or(GpuError::NotAvailable)
     }
 
     pub fn allocate_mappable_backing(
@@ -502,7 +502,7 @@ impl DisplaySession {
         runtime
             .ensure_running()
             .map_err(|_| DisplayError::DeviceLost)?;
-        Ok(runtime.dma.clone())
+        runtime.dma.clone().ok_or(DisplayError::Unsupported)
     }
 
     /// Requests fail-closed recovery when a client can no longer reconcile
@@ -556,6 +556,21 @@ impl DisplaySession {
             .native_display()
             .ok_or(DisplayError::Unsupported)?
             .check(request, candidates)
+    }
+
+    /// Import retained shared pages into a CPU-driven output.
+    pub fn cpu_image_view(
+        &self,
+        image: Arc<super::SharedFramebuffer>,
+        layout: &ImageLayout,
+    ) -> Result<DisplayImageId, DisplayError> {
+        let mut runtime = self.owner.control.lock();
+        runtime.session_events()?;
+        runtime
+            .device
+            .native_display()
+            .ok_or(DisplayError::Unsupported)?
+            .import_cpu_image(image, layout)
     }
 
     /// Creates a view of a render resource on this exact owner. Not for use

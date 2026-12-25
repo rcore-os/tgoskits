@@ -80,6 +80,18 @@ pub unsafe fn with_boot_framebuffer(
     if events.lost {
         return Err(DisplayError::Io);
     }
+    if let BootMemory::Shared(cpu) = &boot.memory
+        && runtime.dma.is_none()
+    {
+        // SAFETY: the caller excludes every other CPU alias for this callback.
+        // The retained contiguous image covers fb_size, the registered owner
+        // has no DMA, and the control lock excludes simultaneous scanout copies.
+        let bytes = unsafe {
+            core::slice::from_raw_parts_mut(cpu.cpu_address().as_ptr(), boot.info.fb_size)
+        };
+        access(bytes, boot.info);
+        return Ok(());
+    }
     let BootMemory::Exclusive(memory) = &boot.memory else {
         return Err(DisplayError::Unsupported);
     };
@@ -183,6 +195,21 @@ pub struct BootWriter {
     pub(super) info: DisplayInfo,
 }
 
+impl BootMemory {
+    pub(super) fn draw<R>(
+        &self,
+        info: DisplayInfo,
+        draw: impl FnOnce(&mut BootPixels<'_>) -> R,
+    ) -> Result<R, DisplayError> {
+        match self {
+            Self::Exclusive(mapping) => mapping
+                .with_cpu_bytes(|bytes| draw(&mut BootPixels::exclusive(bytes, info)))
+                .map_err(|_| DisplayError::Busy),
+            Self::Shared(shared) => Ok(draw(&mut BootPixels::shared(shared, info))),
+        }
+    }
+}
+
 impl BootWriter {
     /// Complete one CPU update before submitting its refresh.
     pub fn paint(
@@ -193,12 +220,7 @@ impl BootWriter {
             return Err(DisplayError::Busy);
         }
         boot_framebuffer_info()?;
-        let damage = match &self.memory {
-            BootMemory::Exclusive(mapping) => mapping
-                .with_cpu_bytes(|bytes| draw(&mut BootPixels::exclusive(bytes, self.info)))
-                .map_err(|_| DisplayError::Busy),
-            BootMemory::Shared(shared) => Ok(draw(&mut BootPixels::shared(shared, self.info))),
-        }?;
+        let damage = self.memory.draw(self.info, draw)?;
         let Some(rect) = damage else {
             return Ok(false);
         };

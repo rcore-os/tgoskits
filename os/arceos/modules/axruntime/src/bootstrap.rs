@@ -267,12 +267,21 @@ fn initialize_kernel_services(cpu_id: usize, arg: usize) {
 }
 
 fn discover_devices(cpu_id: usize) {
-    #[cfg(all(feature = "display", not(any(test, feature = "host-test"))))]
-    // SAFETY: firmware painting has returned and secondary CPUs have not
-    // started. No task has been given access to the boot display.
-    unsafe {
-        ax_hal::boot::retire_early_display()
-    };
+    #[cfg(not(any(test, feature = "host-test")))]
+    {
+        // SAFETY: only the primary CPU has run, the boot artist has returned,
+        // and device discovery has not touched the controller yet.
+        let inherited = unsafe { ax_hal::boot::take_early_display() };
+        #[cfg(feature = "display")]
+        if let Some(resource) = inherited {
+            ax_driver::display::inherit_display(
+                resource.physical..resource.physical + resource.layout.len_bytes(),
+            );
+            crate::devices::FIRMWARE.call_once(|| resource);
+        }
+        #[cfg(not(feature = "display"))]
+        let _ = inherited;
+    }
     crate::devices::probe_all_devices();
     crate::serial::init(cpu_id);
     match crate::console::activate_before_smp() {

@@ -709,9 +709,26 @@ pub enum DisplayError {
     Io,
 }
 
+/// A retained, CPU-readable image. External writers may change pixels between reads.
+pub trait CpuImage: Send + Sync {
+    /// Accessible extent, in bytes, stable for this object's lifetime.
+    fn byte_len(&self) -> usize;
+    /// Read a single aligned XRGB8888 pixel, returning zero outside the backing.
+    fn read_pixel(&self, index: usize) -> u32;
+}
+
 /// Display capability of a single device owner. This interface does not
 /// provide rendering or allocate CPU memory on behalf of the runtime.
 pub trait DisplayController: rdif_base::DriverGeneric {
+    /// Create a synchronous view of ordinary CPU storage without a DMA mapping.
+    fn import_cpu_image(
+        &mut self,
+        _image: alloc::sync::Arc<dyn CpuImage>,
+        _layout: &ImageLayout,
+    ) -> Result<DisplayImageId, DisplayError> {
+        Err(DisplayError::Unsupported)
+    }
+
     /// Topology this controller reports. A later change is announced with
     /// [`DisplayEvent::TopologyChanged`].
     fn topology(&self) -> &DisplayTopology;
