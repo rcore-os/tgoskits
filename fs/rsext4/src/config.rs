@@ -1,5 +1,8 @@
 //! Configuration constants used across the ext4 implementation.
 
+#[cfg(feature = "verus")]
+use vstd::prelude::*;
+
 use crate::superblock::*;
 
 // ============================================================================
@@ -24,10 +27,13 @@ pub const LOG_BLOCK_SIZE: u32 = 2;
 // ============================================================================
 
 /// Size of a 64-bit ext4 group descriptor in bytes.
+#[cfg_attr(feature = "verus", verus_verify)]
 pub const GROUP_DESC_SIZE: u16 = 64;
 /// Size of a legacy 32-bit ext4 group descriptor in bytes.
+#[cfg_attr(feature = "verus", verus_verify)]
 pub const GROUP_DESC_SIZE_OLD: u16 = 32;
 /// Largest group descriptor accepted by Linux ext4.
+#[cfg_attr(feature = "verus", verus_verify)]
 pub const GROUP_DESC_SIZE_MAX: u16 = 1024;
 // ============================================================================
 // Inode geometry
@@ -75,6 +81,7 @@ pub const RESERVED_INODES: u32 = 10;
 pub const SUPERBLOCK_OFFSET: u64 = 1024;
 
 /// Serialized superblock size in bytes.
+#[cfg_attr(feature = "verus", verus_verify)]
 pub const SUPERBLOCK_SIZE: usize = 1024;
 
 /// Number of reserved GDT blocks kept for future online resize growth.
