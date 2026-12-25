@@ -44,6 +44,8 @@ vmap-task-stack = ["ipi", "paging"]
 # Request kernel TLS; `uspace` takes precedence and disables kernel TLS.
 tls = ["ax-hal/tls"]
 
+boot-splash-handoff = ["boot-splash", "display"]
+boot-splash = ["dep:ax-boot-splash", "ax-hal/boot-display"]
 display = ["paging", "dep:ax-graphics", "ax-driver/gpu"]
 fs = [
   "paging",
@@ -72,6 +74,7 @@ net = [
 vsock = ["net", "ax-net/vsock", "ax-driver/vsock"]
 
 [dependencies]
+ax-boot-splash = { workspace = true, optional = true }
 ax-alloc = {workspace = true}
 ax-cpu.workspace = true
 ax-crate-interface = {workspace = true}

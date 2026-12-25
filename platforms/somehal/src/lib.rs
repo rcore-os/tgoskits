@@ -67,7 +67,7 @@ pub use setup::KernelOp;
 pub use someboot::{
     InitramfsRange, boot_entropy,
     boot_resources::PhysicalRange,
-    bootargs, entry, fdt_addr, fdt_addr_phys,
+    bootargs, draw_early_display, entry, fdt_addr, fdt_addr_phys,
     handoff::{ExecutionSnapshot, HandoffError},
     mem, rsdp_addr_phys, smp,
 };

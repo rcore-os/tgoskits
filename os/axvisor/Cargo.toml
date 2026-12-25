@@ -53,6 +53,7 @@ runtime = "axvisor"
 targets = ["aarch64-unknown-none-softfloat"]
 
 [features]
+boot-splash = ["ax-runtime/boot-splash-handoff"]
 # AxVisor owns the host networking path by default.  The physical uplink is
 # capability-selected at runtime; board configurations still choose which
 # concrete NIC drivers are compiled into `ax-driver`.

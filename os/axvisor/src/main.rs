@@ -95,6 +95,9 @@ fn main() {
     #[cfg(feature = "web")]
     control::domain::events::start();
 
+    #[cfg(feature = "boot-splash")]
+    ax_runtime::finish_boot_display();
+
     manager
         .start_selected_vms(&selection.start, &selection.prepare)
         .unwrap_or_else(|error| panic!("failed to start selected builtin VMs: {error:#}"));

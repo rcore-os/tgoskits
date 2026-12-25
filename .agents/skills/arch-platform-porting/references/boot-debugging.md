@@ -1041,7 +1041,7 @@ OUT2 与所需 IER 来源，不能为此调用完整 startup 或重设波特率�
 - 目标退出 Boot Services 后的虚拟地址图不能假设只有 32 项；保留 descriptor stride、version 和尾随字节，避免早期堆分配。
 - `Exiting UEFI boot services...` 是视频 ConOut 关闭前的最后输出。3A6000 ArceOS 板测通过 HTTP job cmdline 传入 `earlycon=ns16550,mmio,0x1fe001e0`，让目标早期日志进入同一 UART；不能依赖 USB loader 的 cmdline 自动继承，也不猜测 console 或 guest selector。
 
-- 公共启动资源位于 `someboot::boot_resources`，交接描述、v4 协议和应用元数据位于
+- 公共启动资源位于 `someboot::boot_resources`，交接描述、v5 协议和应用元数据位于
   `someboot::handoff`。`boot-resources` 可独立于交接、网络和 OTA 使用；
   `efi-handoff = ["efi", "boot-resources"]` 只开启交接生产。普通 EFI 消费随构建脚本
   派生的 `cfg(efi)`，不能替换成 `feature = "efi"` 或依赖生产端。旧 `efi-loader`、
@@ -1540,3 +1540,12 @@ QEMU 或实际分配到低地址作为替代证明。见
 普通 RAM 或固件表。验证要覆盖 EL1 和 EL2 SMP、EFI 与设备树启动、晚启动次核
 首次访问每 CPU 数据；`POST_PAGING` 发布旧启动根退役只是一项前提，不替代后续
 跨核失效确认。
+
+## 启动显示交接
+
+启用 `ax-runtime/boot-splash` 后，先核对最终目标的 `AX_BOOT_PRODUCT`、固件输出和启动参数。
+`splash=off` 只关闭绘制，不能授权释放扫描内存。原生 EFI 在退出启动服务前读取 GOP，
+DT 从 `/chosen` 获取 simple-framebuffer。核对最终候选内存图、no-map、实际启动页表和像素格式，
+只有覆盖与缓存策略一致时才能在主核写屏。跨映像交接双方使用同一 v5 记录，回滚时同步恢复。
+首帧在设备探测前结束借用，VirtIO 探测可重置设备。结合串口和连续画面分别判断固件帧、
+驱动首次绑定和应用接管，不能仅凭提交成功认定屏幕没有黑屏。

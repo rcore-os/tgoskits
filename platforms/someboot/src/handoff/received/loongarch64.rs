@@ -13,6 +13,7 @@ static SNAPSHOT: BootCell<Option<HandoffRecord>> = BootCell::new(None);
 /// Early boot only, before consumers or SMP. The record has been validated as
 /// post-EBS. If publishing is enabled, its table slot must stay live for reuse.
 pub(crate) unsafe fn remember_inherited_payload(payload: &HandoffRecord) {
+    crate::display::inherit(payload.display);
     for resource in payload.resource_slice().expect("validated resource count") {
         assert!(
             resource.range.end().is_some_and(|end| end <= 1 << 48),

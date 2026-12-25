@@ -815,6 +815,7 @@ pub(crate) struct BootMappingMemory {
 
 #[derive(Debug)]
 pub(crate) struct PreparedBootMemory {
+    display: Option<crate::handoff::protocol::FirmwareDisplay>,
     pub(crate) mappings: mmu::MappingPlan,
     pub(crate) allocations: ram::BootAllocations,
     pub(crate) archive: Option<crate::boot_payload::InitramfsRange>,
@@ -827,6 +828,7 @@ impl PreparedBootMemory {
             uart: None,
             mappings: self.mappings,
         };
+        crate::display::activate(self.display);
         begin_early_allocation(self.allocations);
         memory
     }
@@ -861,6 +863,7 @@ pub(crate) fn prepare_boot_memory(
     map.sort_unstable_by_key(|entry| entry.physical_start);
     excluded.apply(map)?;
     platform.reserve(map, &excluded)?;
+    let display = crate::display::prepare(map, &excluded, fdt)?;
     map.sort_unstable_by_key(|entry| entry.physical_start);
     if map.len() > BOOT_INPUT_MAP_CAPACITY {
         return Err(NoMapError::Capacity);
@@ -870,7 +873,9 @@ pub(crate) fn prepare_boot_memory(
     let mut mappings = unsafe { mmu::MappingPlan::acquire() }?;
     let allocations = select_free_range(map, &excluded, kernel, &mut mappings)?;
     allocations.validate(map)?;
+    let display = display.filter(|d| crate::display::mapped(*d, map, &mappings));
     Ok(PreparedBootMemory {
+        display,
         mappings,
         allocations,
         archive,

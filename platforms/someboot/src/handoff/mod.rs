@@ -109,7 +109,7 @@ pub enum HandoffError {
     /// The handoff record layout or one of its fields is malformed.
     #[error("invalid EFI handoff record")]
     InvalidProtocol,
-    /// The record uses a handoff protocol version other than version 4.
+    /// The record uses a handoff protocol version other than version 5.
     #[error("unsupported EFI handoff version")]
     UnsupportedVersion,
     /// No EFI handoff slot or required firmware capability is available.

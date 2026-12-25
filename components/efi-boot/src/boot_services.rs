@@ -291,6 +291,15 @@ impl FirmwareBootContext {
     ///
     /// Returns `Status::NOT_FOUND` when no handle implements the protocol.
     pub fn get_handle_for_protocol<P: ProtocolPointer + ?Sized>(&self) -> Result<Handle> {
+        self.protocol_handle::<P>(false)
+    }
+
+    /// Select a protocol only when a single matching handle exists.
+    pub fn unique_handle_for_protocol<P: ProtocolPointer + ?Sized>(&self) -> Result<Handle> {
+        self.protocol_handle::<P>(true)
+    }
+
+    fn protocol_handle<P: ProtocolPointer + ?Sized>(&self, unique: bool) -> Result<Handle> {
         const BY_PROTOCOL: i32 = 2;
         let services = self.services()?;
         let mut count = 0;
@@ -306,7 +315,7 @@ impl FirmwareBootContext {
             )
         }
         .to_result()?;
-        let handle = if count != 0 && !buffer.is_null() {
+        let handle = if count != 0 && (!unique || count == 1) && !buffer.is_null() {
             // SAFETY: the successful request returned at least one firmware handle.
             unsafe { Handle::from_ptr(buffer.read()) }
         } else {

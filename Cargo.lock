@@ -1395,6 +1395,7 @@ version = "0.13.5"
 dependencies = [
  "ax-alloc",
  "ax-block",
+ "ax-boot-splash",
  "ax-config",
  "ax-cpu",
  "ax-crate-interface",
@@ -8554,6 +8555,7 @@ dependencies = [
  "prettyplease 0.3.0",
  "quote",
  "ranges-ext",
+ "rdif-image-core",
  "rdif-serial",
  "sbi-rt",
  "smccc",

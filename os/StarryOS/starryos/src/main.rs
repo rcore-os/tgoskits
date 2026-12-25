@@ -80,6 +80,7 @@ fn known_kernel_option(token: &str) -> bool {
             | "earlyprintk"
             | "keep_bootcon"
             | "loglevel"
+            | "splash"
             | "quiet"
             | "debug"
             | "initcall_debug"

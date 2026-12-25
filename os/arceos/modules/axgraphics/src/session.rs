@@ -472,6 +472,9 @@ impl DisplaySession {
         if !GRAPHICS.is_inited() || !GPU_WORK_NOTIFY.is_inited() {
             return Err(DisplayError::Unsupported);
         }
+        if GRAPHICS.boot == id && GRAPHICS.writing.load(Ordering::Acquire) {
+            return Err(DisplayError::Busy);
+        }
         let owner = GRAPHICS
             .devices
             .get(id)

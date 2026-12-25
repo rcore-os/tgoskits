@@ -31,8 +31,10 @@ impl SharedFramebuffer {
     pub(super) fn allocate(
         dma: &DeviceDma,
         bytes: NonZeroUsize,
+        initialize: impl FnOnce(&Self),
     ) -> Result<(Arc<Self>, DmaMapping), DisplayError> {
         let framebuffer = Self::allocate_storage(dma, bytes)?;
+        initialize(&framebuffer);
         let storage = &framebuffer.storage;
         // The attachment is built by the owner of the same pages, so it reports
         // this exact capability and the sole storage gate. The display pool

@@ -36,6 +36,7 @@ pub(super) enum BootPath {
     Stopped,
 }
 
+#[derive(Clone)]
 pub(super) enum BootMemory {
     Exclusive(DmaMapping),
     Shared(Arc<SharedFramebuffer>),
@@ -53,6 +54,7 @@ impl NativeBoot {
     pub(super) fn create(
         owner: &mut dyn GraphicsOwner,
         shared: Option<&DeviceDma>,
+        paint: &mut Option<&mut dyn FnMut(&mut super::BootPixels<'_>)>,
     ) -> Result<Self, DisplayError> {
         let display = owner.native_display().ok_or(DisplayError::NotAvailable)?;
         let topology = display.topology();
@@ -89,17 +91,33 @@ impl NativeBoot {
         if u16::try_from(size.width).is_err() || u16::try_from(size.height).is_err() {
             return Err(DisplayError::InvalidState);
         }
+        let info = DisplayInfo {
+            width: size.width,
+            height: size.height,
+            stride: stride as usize,
+            format: PixelFormat::Xrgb8888,
+            fb_size: bytes.get(),
+        };
         let (memory, mapping) = if let Some(dma) = shared {
-            let (storage, mapping) =
-                SharedFramebuffer::allocate(dma, bytes).map_err(|error| match error {
-                    tx::DisplayError::Unsupported => DisplayError::NotAvailable,
-                    error => display_error(error),
-                })?;
+            let (storage, mapping) = SharedFramebuffer::allocate(dma, bytes, |storage| {
+                if let Some(draw) = paint {
+                    draw(&mut super::BootPixels::shared(storage, info));
+                }
+            })
+            .map_err(|error| match error {
+                tx::DisplayError::Unsupported => DisplayError::NotAvailable,
+                error => display_error(error),
+            })?;
             (BootMemory::Shared(storage), mapping)
         } else {
             let mapping = owner
                 .allocate_display_mapping(bytes, 64)
                 .map_err(display_error)?;
+            if let Some(draw) = paint {
+                mapping
+                    .with_cpu_bytes(|bytes| draw(&mut super::BootPixels::exclusive(bytes, info)))
+                    .map_err(|_| DisplayError::Busy)?;
+            }
             (BootMemory::Exclusive(mapping.clone()), mapping)
         };
         let request = ImageMapping {
@@ -124,13 +142,7 @@ impl NativeBoot {
             route,
             image,
             memory,
-            info: DisplayInfo {
-                width: size.width,
-                height: size.height,
-                stride: stride as usize,
-                format: PixelFormat::Xrgb8888,
-                fb_size: bytes.get(),
-            },
+            info,
         };
         let submission = display.submit(boot.bind()).map_err(rejection)?;
         wait_exclusive(display, submission, commit_event)?;

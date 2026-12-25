@@ -32,25 +32,31 @@ pub(crate) fn probe_all_devices() {
 }
 
 #[cfg(feature = "display")]
-pub(crate) fn init_gpu() {
+pub(crate) fn init_gpu(
+    paint: Option<&mut dyn FnMut(&mut ax_graphics::BootPixels<'_>)>,
+) -> Option<ax_graphics::BootWriter> {
     let boot_display = if cfg!(feature = "starry-init") {
         ax_graphics::BootDisplay::NativeMappable
     } else {
         ax_graphics::BootDisplay::Native
     };
     if !rdrive::is_initialized() {
-        ax_graphics::init_gpu(
+        return ax_graphics::init_gpu_with_frame(
             core::iter::empty::<ax_graphics::GpuRegistration>(),
             boot_display,
+            paint,
         );
-        return;
     }
     let devices = ax_driver::display::take_gpu_devices()
         .unwrap_or_else(|err| panic!("failed to open GPU devices: {err:?}"));
     if !devices.is_empty() {
         UNSUPPORTED_BINDING.store(true, Ordering::Release);
     }
-    ax_graphics::init_gpu(devices.into_iter().map(adapt_gpu_device), boot_display);
+    ax_graphics::init_gpu_with_frame(
+        devices.into_iter().map(adapt_gpu_device),
+        boot_display,
+        paint,
+    )
 }
 
 #[cfg(feature = "display")]

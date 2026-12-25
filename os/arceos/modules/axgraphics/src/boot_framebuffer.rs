@@ -63,6 +63,12 @@ pub unsafe fn with_boot_framebuffer(
     access: &mut dyn FnMut(&mut [u8], DisplayInfo),
 ) -> Result<(), DisplayError> {
     let owner = default_display().ok_or(DisplayError::NotAvailable)?;
+    if super::GRAPHICS
+        .writing
+        .load(core::sync::atomic::Ordering::Acquire)
+    {
+        return Err(DisplayError::Busy);
+    }
     let runtime = owner.control.lock();
     let BootPath::Native {
         boot: Some(boot),
@@ -88,6 +94,12 @@ pub unsafe fn with_boot_framebuffer(
 /// The mappable framebuffer selected by a native display owner.
 pub fn shared_boot_framebuffer() -> Option<Arc<SharedFramebuffer>> {
     let owner = default_display()?;
+    if super::GRAPHICS
+        .writing
+        .load(core::sync::atomic::Ordering::Acquire)
+    {
+        return None;
+    }
     let runtime = owner.control.lock();
     let BootPath::Native {
         boot: Some(boot),
@@ -102,5 +114,112 @@ pub fn shared_boot_framebuffer() -> Option<Arc<SharedFramebuffer>> {
     match &boot.memory {
         BootMemory::Shared(shared) => Some(shared.clone()),
         BootMemory::Exclusive(_) => None,
+    }
+}
+
+/// A scoped, write-only view of a boot image. No CPU address escapes.
+pub struct BootPixels<'a> {
+    storage: PixelStorage<'a>,
+    info: DisplayInfo,
+}
+
+enum PixelStorage<'a> {
+    Exclusive(&'a mut [u8]),
+    Shared(&'a SharedFramebuffer),
+}
+
+impl<'a> BootPixels<'a> {
+    pub(super) fn shared(storage: &'a SharedFramebuffer, info: DisplayInfo) -> Self {
+        Self {
+            storage: PixelStorage::Shared(storage),
+            info,
+        }
+    }
+
+    pub(super) fn exclusive(bytes: &'a mut [u8], info: DisplayInfo) -> Self {
+        Self {
+            storage: PixelStorage::Exclusive(bytes),
+            info,
+        }
+    }
+
+    /// Geometry of this view, independent of the registry.
+    pub fn info(&self) -> DisplayInfo {
+        self.info
+    }
+
+    /// Write one XRGB8888 pixel, ignoring offsets outside the image.
+    pub fn write(&mut self, offset: usize, pixel: [u8; 4]) {
+        if !offset.is_multiple_of(4)
+            || offset
+                .checked_add(4)
+                .is_none_or(|end| end > self.info.fb_size)
+        {
+            return;
+        }
+        match &mut self.storage {
+            PixelStorage::Exclusive(bytes) => bytes[offset..offset + 4].copy_from_slice(&pixel),
+            PixelStorage::Shared(storage) => {
+                // SAFETY: the page owner retains an aligned contiguous run covering
+                // fb_size. The boot writer excludes other CPU aliases until release.
+                // Coherent scanout may read the bytes, so never form a mutable slice.
+                unsafe {
+                    storage
+                        .cpu_address()
+                        .as_ptr()
+                        .add(offset)
+                        .cast::<u32>()
+                        .write_volatile(u32::from_ne_bytes(pixel))
+                };
+            }
+        }
+    }
+}
+
+/// Exclusive admission to the boot image before application publication.
+pub struct BootWriter {
+    pub(super) retained: bool,
+    pub(super) memory: BootMemory,
+    pub(super) info: DisplayInfo,
+}
+
+impl BootWriter {
+    /// Complete one CPU update before submitting its refresh.
+    pub fn paint(&mut self, draw: impl FnOnce(&mut BootPixels<'_>)) -> Result<(), DisplayError> {
+        if self.retained {
+            return Err(DisplayError::Busy);
+        }
+        boot_framebuffer_info()?;
+        match &self.memory {
+            BootMemory::Exclusive(mapping) => mapping
+                .with_cpu_bytes(|bytes| draw(&mut BootPixels::exclusive(bytes, self.info)))
+                .map_err(|_| DisplayError::Busy),
+            BootMemory::Shared(shared) => {
+                draw(&mut BootPixels::shared(shared, self.info));
+                Ok(())
+            }
+        }
+    }
+
+    /// Refresh only after CPU access ends. An unconfirmed transfer keeps
+    /// admission closed even if the animation task exits.
+    pub fn refresh(&mut self) -> Result<(), DisplayError> {
+        if self.retained {
+            return Err(DisplayError::Busy);
+        }
+        let result = super::submit_boot_scanout(false);
+        self.retained = matches!(result, Err(DisplayError::Gpu(super::GpuError::TimedOut)));
+        result
+    }
+}
+
+impl Drop for BootWriter {
+    fn drop(&mut self) {
+        if self.retained {
+            return;
+        }
+        super::GRAPHICS
+            .writing
+            .store(false, core::sync::atomic::Ordering::Release);
     }
 }
