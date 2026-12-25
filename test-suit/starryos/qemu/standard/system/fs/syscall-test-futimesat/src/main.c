@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
@@ -16,6 +17,92 @@
 static long futimesat_call(int dirfd, const char *path, const struct timeval *times)
 {
     return syscall(SYS_futimesat, dirfd, path, times);
+}
+
+/* Linux checks the mount's writability before ownership or write permission,
+ * so a non-owner on a read-only mount must get EROFS rather than EPERM/EACCES. */
+static void check_readonly_mount(void)
+{
+    char dir[4096];
+    char file[sizeof(dir) + sizeof("/file")];
+    int dir_created = 0;
+    int mounted = 0;
+    int fd = -1;
+
+    if (test_workspace_path(dir, sizeof(dir), "futimesat-ro") != 0) {
+        CHECK(0, "resolve read-only mountpoint path");
+        goto cleanup;
+    }
+    if (mkdir(dir, 0755) != 0) {
+        CHECK(0, "create read-only mountpoint");
+        goto cleanup;
+    }
+    dir_created = 1;
+
+    int mount_ok = mount("none", dir, "tmpfs", 0, NULL) == 0;
+    CHECK(mount_ok, "mount tmpfs fixture");
+    if (!mount_ok)
+        goto cleanup;
+    mounted = 1;
+
+    snprintf(file, sizeof(file), "%s/file", dir);
+    fd = open(file, O_CREAT | O_EXCL | O_RDWR, 0644);
+    CHECK(fd >= 0, "create file on tmpfs fixture");
+    if (fd < 0)
+        goto cleanup;
+    int chmod_ok = fchmod(fd, 0644) == 0;
+    CHECK(chmod_ok, "set fixture mode 0644");
+    CHECK_CLEANUP(close(fd) == 0, "close writable fixture file");
+    fd = -1;
+    if (!chmod_ok || __cleanup_failure)
+        goto cleanup;
+
+    int readonly = mount("none", dir, "tmpfs", MS_REMOUNT | MS_RDONLY, NULL) == 0;
+    CHECK(readonly, "remount tmpfs fixture read-only");
+    if (!readonly)
+        goto cleanup;
+
+    fd = open(file, O_RDONLY);
+    CHECK(fd >= 0, "open read-only fixture file");
+    if (fd < 0)
+        goto cleanup;
+
+    pid_t child = fork();
+    CHECK(child >= 0, "fork read-only check child");
+    if (child == 0) {
+        if (setuid(1000) != 0) {
+            CHECK(0, "setuid(1000) for read-only check");
+            fflush(stdout);
+            _exit(STARRY_TEST_STATUS_FAIL);
+        }
+        struct timeval other[2] = {{7000, 0}, {8000, 0}};
+        errno = 0;
+        int explicit_erofs = futimesat_call(fd, NULL, other) == -1 && errno == EROFS;
+        errno = 0;
+        int now_erofs = futimesat_call(fd, NULL, NULL) == -1 && errno == EROFS;
+        CHECK(explicit_erofs, "non-owner on read-only mount gets EROFS for explicit times");
+        CHECK(now_erofs, "non-owner on read-only mount gets EROFS for NULL times");
+        int ok = explicit_erofs && now_erofs;
+        fflush(stdout);
+        _exit(ok ? STARRY_TEST_STATUS_PASS : STARRY_TEST_STATUS_FAIL);
+    }
+    int status = 0;
+    pid_t waited;
+    do {
+        waited = waitpid(child, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    CHECK_CLEANUP(waited == child, "reap read-only check child");
+    CHECK(waited == child && WIFEXITED(status) &&
+          WEXITSTATUS(status) == STARRY_TEST_STATUS_PASS,
+          "read-only mount rejects non-owner with EROFS");
+
+cleanup:
+    if (fd >= 0)
+        CHECK_CLEANUP(close(fd) == 0, "close read-only fixture");
+    if (mounted)
+        CHECK_CLEANUP(umount(dir) == 0, "unmount read-only fixture");
+    if (dir_created)
+        CHECK_CLEANUP(rmdir(dir) == 0, "remove read-only mountpoint");
 }
 
 int main(void)
@@ -101,6 +188,8 @@ int main(void)
     CHECK(waited == child && WIFEXITED(status) &&
           WEXITSTATUS(status) == STARRY_TEST_STATUS_PASS,
           "non-owner cannot change timestamps");
+
+    check_readonly_mount();
 
 cleanup:
     if (fd >= 0) {

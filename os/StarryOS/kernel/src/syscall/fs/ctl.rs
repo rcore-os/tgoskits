@@ -910,14 +910,19 @@ fn chmod_location(current: &UserTaskRef, loc: Location, mode: u32) -> StarryResu
     Ok(0)
 }
 
-/// Linux requires ownership or CAP_FOWNER to set explicit timestamps.
-/// When `write_permission_suffices` is true ("set to now" updates), a
-/// non-owner with write permission on the file is allowed instead.
+/// Checks that the mount is writable and the caller may update timestamps.
+/// Linux rejects a read-only mount with `EROFS` first, then requires
+/// ownership or CAP_FOWNER; when `write_permission_suffices` is true
+/// ("set to now" updates), a non-owner with write permission on the file is
+/// allowed instead.
 fn check_time_update_permission(
     current: &UserTaskRef,
     loc: &Location,
     write_permission_suffices: bool,
 ) -> StarryResult<()> {
+    if loc.is_readonly() {
+        return Err(StarryError::ReadOnlyFilesystem);
+    }
     let cred = current.as_thread().cred();
     if !cred.has_cap_fowner() {
         let meta = loc.metadata()?;
@@ -957,11 +962,6 @@ fn update_times(
     let loc = resolve_at(dirfd, path.as_deref(), flags, &current.as_thread().cred())?
         .into_file()
         .ok_or(StarryError::BadFileDescriptor)?;
-    // Linux rejects read-only mounts before checking ownership or write
-    // permission, so a non-owner gets EROFS rather than EPERM or EACCES.
-    if loc.is_readonly() {
-        return Err(StarryError::ReadOnlyFilesystem);
-    }
     check_time_update_permission(current, &loc, write_permission_suffices)?;
     loc.update_metadata(MetadataUpdate {
         atime,
@@ -1051,7 +1051,8 @@ pub fn sys_futimesat(
         // any bit pattern is a valid value.
         let [atime, mtime] = unsafe { times.vm_read_uninit(current)?.assume_init() };
         // Known difference from Linux: `try_into_time_value` rejects negative
-        // `tv_sec` with EINVAL, while Linux clamps it to zero. Shared with
+        // `tv_sec` with EINVAL, while Linux accepts it and clamps to the
+        // filesystem's timestamp range (normally returning 0). Shared with
         // `sys_utimes` and `sys_utimensat`.
         (atime.try_into_time_value()?, mtime.try_into_time_value()?)
     } else {
@@ -1121,7 +1122,7 @@ pub fn sys_utimensat(
         return Err(StarryError::InvalidInput);
     }
 
-    // Resolve file and check permissions.
+    // Resolve file, then check the mount and ownership permissions.
     if path.is_null() && dirfd == AT_FDCWD && flags & AT_EMPTY_PATH == 0 {
         return Err(StarryError::BadAddress);
     }
