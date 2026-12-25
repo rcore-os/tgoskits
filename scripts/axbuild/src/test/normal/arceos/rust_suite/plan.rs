@@ -149,6 +149,7 @@ fn plan_run(
         bail!("Rust profile `{profile}` selects no target tests");
     }
     build_config.common.validate()?;
+    crate::build::validate_config_arch(arch, &build_config.common)?;
     let guest_cpus = build_config.common.max_cpu_num.unwrap_or(1);
     let build_identity = serde_json::to_vec(&(
         &case.package,
@@ -339,5 +340,88 @@ category='example'
         assert_eq!(counts(&[one, two]), (1, 2, 1));
         assert!(!dir.path().join("does-not-exist.img").exists());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn riscv32_startup_plan_requires_explicit_single_hart() {
+        let dir = tempfile::tempdir().unwrap();
+        let qemu_config_path = dir.path().join("qemu.toml");
+        fs::write(
+            &qemu_config_path,
+            "args = []\nuefi = false\nfail_regex = []\ntimeout = 1\n",
+        )
+        .unwrap();
+        let graph: toml::Value = toml::from_str("sample = []\n").unwrap();
+        let catalog = super::super::catalog::parse_catalog(
+            r#"schema_version=3
+run_order=['one-boot']
+[batches.one-boot]
+[[batches.one-boot.tests]]
+id='sample'
+name='operation'
+entry='crate::example::run'
+category='example'
+"#,
+        )
+        .unwrap();
+        let plan_case = |build_name: &str| ArceosQemuCase {
+            case: crate::execution::case::TestQemuCase {
+                name: "sample".into(),
+                display_name: "sample".into(),
+                case_dir: dir.path().into(),
+                qemu_config_path: qemu_config_path.clone(),
+                test_commands: vec![],
+                grouped_command_selection: Default::default(),
+                host_http_server: None,
+                subcases: vec![],
+                grouped_subcase_filter: None,
+                ltp_case_id: None,
+            },
+            build_group: "program".into(),
+            build_config_path: dir.path().join(build_name),
+            package: "program".into(),
+            feature: Some("sample".into()),
+            features: vec!["sample".into()],
+        };
+        let kernel_case = |name: &str, contents: &str| {
+            let path = dir.path().join(name);
+            fs::write(&path, contents).unwrap();
+            plan_case(name)
+        };
+        for (name, contents) in [
+            ("unset.toml", "features = []\nlog = \"Info\"\n"),
+            (
+                "multi.toml",
+                "features = []\nmax_cpu_num = 2\nlog = \"Info\"\n",
+            ),
+        ] {
+            let case = kernel_case(name, contents);
+            let error = plan_run(
+                &case,
+                "riscv32",
+                "riscv32imac-unknown-none-elf",
+                &graph,
+                &catalog,
+                &[],
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("max_cpu_num"), "{error}");
+            assert!(error.contains("RISC-V32"), "{error}");
+        }
+        let case = kernel_case(
+            "single.toml",
+            "features = []\nmax_cpu_num = 1\nlog = \"Info\"\n",
+        );
+        let plan = plan_run(
+            &case,
+            "riscv32",
+            "riscv32imac-unknown-none-elf",
+            &graph,
+            &catalog,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(plan.guest_cpus, 1);
     }
 }

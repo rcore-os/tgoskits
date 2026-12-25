@@ -13,6 +13,7 @@ ARCH_TARGETS = {
     "x86_64": "x86_64-unknown-none",
     "riscv64": "riscv64gc-unknown-none-elf",
     "loongarch64": "loongarch64-unknown-none-softfloat",
+    "riscv32": "riscv32imac-unknown-none-elf",
 }
 OS_ROOT_PACKAGES = {
     "arceos": "arceos-test-suit",
@@ -785,6 +786,8 @@ def _arch_hints(path: Path) -> set[str]:
             hints.add(arch)
     if "riscv64gc" in rendered:
         hints.add("riscv64")
+    if "riscv32gc" in rendered or "riscv32imac" in rendered:
+        hints.add("riscv32")
     for arch, aliases in ARCH_PATH_ALIASES.items():
         if any(alias in rendered for alias in aliases):
             hints.add(arch)

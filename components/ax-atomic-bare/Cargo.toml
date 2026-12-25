@@ -1,0 +1,26 @@
+[package]
+name = "ax-atomic-bare"
+version = "0.1.0"
+repository = "https://github.com/rcore-os/tgoskits"
+edition.workspace = true
+license = "Apache-2.0"
+description = "Bare-metal portable-atomic backend for ax-atomic."
+keywords = ["atomic", "no-std", "riscv32"]
+categories = ["no-std", "hardware-support"]
+
+# The hosted Linux/Android path lives in ax-atomic, so enabling `smp` there
+# never reaches this crate or activates portable-atomic's privileged backend.
+[target.'cfg(not(target_has_atomic = "64"))'.dependencies]
+portable-atomic = { version = "1", default-features = false, features = ["fallback"] }
+
+[features]
+default = []
+fallback = []
+single-core = [
+    "portable-atomic/unsafe-assume-single-core",
+    "portable-atomic/s-mode",
+]
+smp = [
+    "portable-atomic/unsafe-assume-privileged",
+    "portable-atomic/s-mode",
+]

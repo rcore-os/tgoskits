@@ -288,6 +288,7 @@ impl AppContext {
             cargo.package, cargo.target
         ));
         let _path_guard = self.scoped_qemu_path(cargo)?;
+        reject_raw_target_dir_args(cargo)?;
         let output_capture = success_output
             .as_ref()
             .map(|output| {
@@ -297,6 +298,7 @@ impl AppContext {
             })
             .transpose()
             .context("failed to install QEMU output capture")?;
+        crate::support::local_service::ensure_running().await?;
         let result = external_qemu::run(self.workspace_root(), arch, qemu).await;
         drop(output_capture);
         let result = crate::support::qemu_success::verify_qemu_success_contract(
@@ -326,6 +328,7 @@ impl AppContext {
             .transpose()
             .context("failed to install QEMU output capture")?;
         self.activate_cargo_build_context(cargo)?;
+        crate::support::local_service::ensure_running().await?;
         let result = ostool_qemu::run_qemu_with_terminal(
             &mut self.invocation,
             &qemu,
@@ -405,6 +408,7 @@ impl AppContext {
             })
             .transpose()
             .context("failed to install QEMU output capture")?;
+        crate::support::local_service::ensure_running().await?;
         let stage = StageLog::start("qemu run prepared artifact");
         let result = ostool_qemu::run_qemu_with_terminal(
             &mut self.invocation,
@@ -425,6 +429,7 @@ impl AppContext {
     }
 
     pub(crate) async fn run_prepared_uboot(&mut self, uboot: UbootConfig) -> anyhow::Result<()> {
+        crate::support::local_service::ensure_running().await?;
         let stage = StageLog::start("uboot run prepared artifact");
         let result = ostool_uboot::run_uboot(&mut self.invocation, &uboot).await;
         if result.is_ok() {
@@ -518,7 +523,7 @@ impl AppContext {
                  to provide the configuration directory"
             );
         }
-        let board_request = new_board_run_request(board_config, options);
+        let board_request = PreparedBoardRequest::new(board_config, options);
         self.board_prepared_elf_with_request(elf_path, build_config_path, board_request)
             .await
     }
@@ -527,7 +532,7 @@ impl AppContext {
         &mut self,
         elf_path: PathBuf,
         build_config_path: impl Into<Option<PathBuf>>,
-        board_request: BoardRunRequest,
+        board_request: PreparedBoardRequest,
     ) -> anyhow::Result<()> {
         self.set_build_config_path(build_config_path);
         let prepare_stage = StageLog::start(format!(
@@ -542,10 +547,15 @@ impl AppContext {
         )?;
         prepare_stage.done();
 
+        let PreparedBoardRequest {
+            request,
+            configured_server,
+        } = board_request;
+        crate::support::local_service::ensure_for_board_server(configured_server.as_deref())
+            .await?;
         let run_stage = StageLog::start("board run prepared artifact");
         let result =
-            ostool_board::run_prepared_board_with_request(&mut self.invocation, board_request)
-                .await;
+            ostool_board::run_prepared_board_with_request(&mut self.invocation, request).await;
         drop(runtime_elf);
         if result.is_ok() {
             run_stage.done();
@@ -661,6 +671,32 @@ pub(crate) fn reject_raw_target_dir_args(cargo: &Cargo) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub(crate) struct PreparedBoardRequest {
+    request: BoardRunRequest,
+    configured_server: Option<String>,
+}
+
+impl PreparedBoardRequest {
+    pub(crate) fn new(board_config: BoardRunConfig, options: RunBoardOptions) -> Self {
+        let configured_server =
+            crate::support::local_service::configured_board_server(&board_config, Some(&options))
+                .map(str::to_owned);
+        Self {
+            request: new_board_run_request(board_config, options),
+            configured_server,
+        }
+    }
+
+    pub(crate) fn with_session_files(
+        mut self,
+        root: &Path,
+        relative_paths: &[PathBuf],
+    ) -> anyhow::Result<Self> {
+        self.request = self.request.with_session_files(root, relative_paths)?;
+        Ok(self)
+    }
+}
+
 pub(crate) fn new_board_run_request(
     board_config: BoardRunConfig,
     options: RunBoardOptions,
@@ -672,7 +708,7 @@ pub(crate) fn board_run_request(
     board_config_path: &Path,
     board_config: BoardRunConfig,
     options: RunBoardOptions,
-) -> anyhow::Result<BoardRunRequest> {
+) -> anyhow::Result<PreparedBoardRequest> {
     let session_files = board_config.session_files.clone();
     let config_dir = board_config_path.parent().with_context(|| {
         format!(
@@ -680,7 +716,7 @@ pub(crate) fn board_run_request(
             board_config_path.display()
         )
     })?;
-    new_board_run_request(board_config, options).with_session_files(config_dir, &session_files)
+    PreparedBoardRequest::new(board_config, options).with_session_files(config_dir, &session_files)
 }
 
 struct StageLog {

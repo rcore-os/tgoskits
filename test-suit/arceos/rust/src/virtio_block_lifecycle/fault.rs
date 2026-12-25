@@ -20,21 +20,27 @@ const LAYOUT_UNOBSERVED: u8 = 0;
 const LAYOUT_MODERN: u8 = 1;
 const LAYOUT_LEGACY: u8 = 2;
 
+#[cfg(feature = "virtio-block-lifecycle")]
 static REJECTION_CHECKED: AtomicBool = AtomicBool::new(false);
 static OBSERVED_LAYOUT: AtomicU8 = AtomicU8::new(LAYOUT_UNOBSERVED);
+#[cfg(feature = "virtio-block-lifecycle-legacy")]
 static REJECTION_FIXTURE_PRESENT: AtomicBool = AtomicBool::new(false);
 
 /// Transport generation one launch expects every fixture device to report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layout {
+    #[cfg(feature = "virtio-block-lifecycle")]
     Modern,
+    #[cfg(feature = "virtio-block-lifecycle-legacy")]
     Legacy,
 }
 
 impl Layout {
     const fn observed(self) -> u8 {
         match self {
+            #[cfg(feature = "virtio-block-lifecycle")]
             Self::Modern => LAYOUT_MODERN,
+            #[cfg(feature = "virtio-block-lifecycle-legacy")]
             Self::Legacy => LAYOUT_LEGACY,
         }
     }
@@ -74,10 +80,12 @@ pub fn assert_layout(expected: Layout) {
 }
 
 /// Whether this launch included the device that hides `FEATURES_OK`.
+#[cfg(feature = "virtio-block-lifecycle-legacy")]
 pub fn rejection_fixture_present() -> bool {
     REJECTION_FIXTURE_PRESENT.load(Ordering::Acquire)
 }
 
+#[cfg(feature = "virtio-block-lifecycle")]
 pub fn assert_rejection_checked() {
     assert!(
         REJECTION_CHECKED.load(Ordering::Acquire),
@@ -122,6 +130,7 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     };
     let reject_features = matches!(fault, Fault::RejectFeatures);
     if reject_features {
+        #[cfg(feature = "virtio-block-lifecycle-legacy")]
         REJECTION_FIXTURE_PRESENT.store(true, Ordering::Release);
     }
     // SAFETY: The test takes the block transport from this same FDT probe and
@@ -147,6 +156,7 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
             result.is_err(),
             "device rejecting FEATURES_OK must not be registered"
         );
+        #[cfg(feature = "virtio-block-lifecycle")]
         REJECTION_CHECKED.store(true, Ordering::Release);
         Ok(())
     } else {

@@ -1693,6 +1693,8 @@ def _arches_for_path(path: Path) -> set[str]:
             arches.add(arch)
     if "riscv64gc" in rendered:
         arches.add("riscv64")
+    if "riscv32gc" in rendered or "riscv32imac" in rendered:
+        arches.add("riscv32")
     return arches
 
 

@@ -3,8 +3,9 @@ use core::{
     fmt::Write,
     ptr,
     ptr::{addr_of, addr_of_mut},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
+
+use ax_atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[cfg(any(
     test,

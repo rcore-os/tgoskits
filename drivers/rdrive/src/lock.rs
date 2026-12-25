@@ -6,9 +6,9 @@ use core::{
     any::{Any, TypeId},
     mem::ManuallyDrop,
     ops::{Deref, DerefMut},
-    sync::atomic::{AtomicUsize, Ordering},
 };
 
+use ax_atomic::{AtomicUsize, Ordering};
 use rdif_base::DriverGeneric;
 
 use crate::{Descriptor, Pid, get_pid, relax};

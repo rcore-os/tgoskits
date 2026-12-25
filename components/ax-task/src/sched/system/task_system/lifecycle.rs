@@ -1,6 +1,6 @@
 //! Thread exit callbacks, registry reaping, and resource release.
 
-use core::sync::atomic::Ordering;
+use ax_atomic::Ordering;
 
 use super::*;
 
