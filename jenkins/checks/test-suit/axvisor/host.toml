@@ -1,0 +1,14 @@
+[[check]]
+id = "axvisor-web-ui"
+name = "Web UI · Host"
+timeout_minutes = 15
+impact_targets = ["axvisor:aarch64", "axvisor:x86_64"]
+command = '''
+echo "==> axvisor web UI typecheck, unit tests, and bundle"
+(
+  cd os/axvisor/web-ui
+  npm ci
+  npm test
+  npm run build
+)
+'''

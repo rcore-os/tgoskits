@@ -1,0 +1,60 @@
+# [[check]]
+# id = "bench-board-block-rw-opi5plus"
+# name = "Board · OPi 5 Plus · Block IO"
+# board = true
+# phase = "starry_board_performance"
+# performance_report = true
+# timeout_minutes = 45
+# suite = [{ kind = "starry-app-board", board = "orangepi-5-plus", cases = ["block-rw-bench"] }]
+# command = '''
+# target/jenkins/prepared/tg-xtask starry app board \
+#   -t benchmark/block-rw-bench \
+#   --board-config board-orangepi-5-plus.toml \
+#   -b OrangePi-5-Plus --server "$OSTOOL_SERVER"
+#
+# '''
+
+# [[check]]
+# id = "bench-board-network-opi5plus"
+# name = "Board · OPi 5 Plus · HTTP"
+# board = true
+# phase = "starry_board_performance"
+# performance_report = true
+# timeout_minutes = 60
+# suite = [{ kind = "starry-app-board", board = "orangepi-5-plus", cases = ["network-throughput"] }]
+# command = '''
+# target/jenkins/prepared/tg-xtask starry app board \
+#   -t benchmark/network-throughput \
+#   --board-config board-orangepi-5-plus.toml \
+#   -b OrangePi-5-Plus --server "$OSTOOL_SERVER"
+#
+# '''
+
+# [[check]]
+# id = "bench-board-uvc-opi5plus"
+# name = "Board · OPi 5 Plus · UVC"
+# board = true
+# phase = "starry_board_performance"
+# performance_report = true
+# timeout_minutes = 30
+# suite = [{ kind = "starry-app-board", board = "orangepi-5-plus", cases = ["orangepi-5-plus-uvc"] }]
+# command = 'target/jenkins/prepared/tg-xtask starry app board -t benchmark/orangepi-5-plus-uvc -b OrangePi-5-Plus --server "$OSTOOL_SERVER"'
+
+# [[check]]
+# id = "bench-board-uvc-rknn-opi5plus"
+# name = "Board · OPi 5 Plus · UVC + RKNN"
+# board = true
+# phase = "starry_board_performance"
+# performance_report = true
+# timeout_minutes = 90
+# suite = [{ kind = "starry-app-board", board = "orangepi-5-plus", cases = ["orangepi-5-plus-uvc-rknn"] }]
+# command = '''
+# # `prepare.toml` invokes `build-image-runner.sh` before CMake packs the deploy
+# # archive into the board session upload root (local runs may set
+# # `UVC_RKNN_SKIP_BUILD=1` to reuse an existing install tree).
+# target/jenkins/prepared/tg-xtask starry app board \
+#   -t benchmark/orangepi-5-plus-uvc-rknn \
+#   --board-config configs/board-orangepi-5-plus-bench.toml \
+#   -b OrangePi-5-Plus --server "$OSTOOL_SERVER"
+#
+# '''

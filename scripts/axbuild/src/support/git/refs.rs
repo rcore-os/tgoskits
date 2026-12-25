@@ -22,12 +22,26 @@ pub(super) fn changed_paths_since_with_base(
 
     let diff_base = resolve_since_diff_base(workspace_root, since)?;
 
-    // Three-dot `<base>...HEAD` diffs against the merge-base, so it captures
-    // only what this branch changed since it forked from `base`. Two-dot would
-    // also surface commits made on the base side after the fork point, which
-    // over-selects packages and can spuriously trip the global-input full
-    // fallback (e.g. a toolchain bump that landed on the base branch).
-    let range = format!("{diff_base}...HEAD");
+    diff_paths(workspace_root, diff_base)
+}
+
+pub(super) fn changed_paths_from_tree(
+    workspace_root: &Path,
+    since: &str,
+) -> anyhow::Result<(Vec<PathBuf>, String)> {
+    ensure_git_work_tree(workspace_root)?;
+    // Never infer another base for a missing pre-rewrite commit.
+    if !is_full_commit_sha(since)
+        || !git_commit_for_ref(workspace_root, since)?.eq_ignore_ascii_case(since)
+    {
+        bail!("expected an available full commit SHA");
+    }
+    diff_paths(workspace_root, since.to_owned())
+}
+
+fn diff_paths(workspace_root: &Path, diff_base: String) -> anyhow::Result<(Vec<PathBuf>, String)> {
+    // Branch comparisons already resolved their merge base above.
+    let range = format!("{diff_base}..HEAD");
     let output = Command::new("git")
         .args(git_safe_directory_args(workspace_root))
         .arg("-C")
@@ -82,7 +96,7 @@ pub(super) fn resolve_since_diff_base(
 
     let since_commit = match git_commit_for_ref(workspace_root, since) {
         Ok(commit) => commit,
-        Err(err) if is_unresolved_commit_sha_candidate(since) => {
+        Err(err) if is_full_commit_sha(since) => {
             let diff_base = infer_zero_since_diff_base(workspace_root).with_context(|| {
                 format!(
                     "failed to infer diff base for unresolved input ref `{since}` after commit \
@@ -113,7 +127,7 @@ pub(super) fn resolve_since_diff_base(
     Ok(merge_base)
 }
 
-fn is_unresolved_commit_sha_candidate(since: &str) -> bool {
+fn is_full_commit_sha(since: &str) -> bool {
     since.len() == 40
         && since != ZERO_SINCE_REF
         && since.bytes().all(|byte| byte.is_ascii_hexdigit())

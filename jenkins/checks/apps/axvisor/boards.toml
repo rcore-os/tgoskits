@@ -1,0 +1,26 @@
+# [[check]]
+# id = "axvisor-board-opi5plus-native-uart"
+# name = "Board · OPi 5 Plus · Starry UART"
+# board = true
+# timeout_minutes = 90
+# impact_targets = ["axvisor:aarch64", "starry:aarch64"]
+# suite = [{ kind = "starry-board", board = "orangepi-5-plus-robot-real" }]
+# command = 'cargo xtask starry test board --board orangepi-5-plus-robot-real --server "$OSTOOL_SERVER"'
+
+# [[check]]
+# id = "axvisor-board-opi5plus-linux-uart"
+# name = "Board · OPi 5 Plus · Linux UART"
+# board = true
+# timeout_minutes = 90
+# impact_targets = ["axvisor:aarch64", "starry:aarch64"]
+# suite = [{ kind = "axvisor-board", board = "orangepi-5-plus-robot-real-linux" }]
+# command = 'cargo xtask axvisor test board --board orangepi-5-plus-robot-real-linux --server "$OSTOOL_SERVER"'
+
+# [[check]]
+# id = "axvisor-board-opi5plus-triple-guest"
+# name = "Board · OPi 5 Plus · Triple guest"
+# board = true
+# timeout_minutes = 90
+# impact_targets = ["axvisor:aarch64", "starry:aarch64"]
+# suite = [{ kind = "axvisor-board", board = "orangepi-5-plus-triple-guest-functional" }]
+# command = 'cargo xtask axvisor test board --test-case board/orangepi-5-plus/triple-guest-functional --board orangepi-5-plus-triple-guest-functional --server "$OSTOOL_SERVER"'

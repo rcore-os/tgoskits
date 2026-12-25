@@ -1,0 +1,6 @@
+# [[check]]
+# command = 'cargo xtask arceos test board --board orangepi-5-plus --test-case kernel,pmu-user --server "$OSTOOL_SERVER"'
+# id = "arceos-board-cpu-opi5plus"
+# name = "Board · OPi 5 Plus · CPU"
+# impact_targets = ["arceos:aarch64"]
+# suite = [{ kind = "arceos-board", board = "orangepi-5-plus", cases = ["kernel", "pmu-user"] }]

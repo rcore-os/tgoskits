@@ -26,7 +26,7 @@ const UNSUPPORTED_CLIPPY_PACKAGES: &[(&str, &str)] = &[
 ];
 
 pub(super) fn clippy_metadata_needs_deps(args: &crate::ClippyArgs) -> bool {
-    args.since.is_some() && args.packages.is_empty() && !args.all
+    (args.since.is_some() || args.since_tree.is_some()) && args.packages.is_empty() && !args.all
 }
 
 pub(super) fn validate_clippy_args(args: &crate::ClippyArgs) -> anyhow::Result<()> {
@@ -73,19 +73,19 @@ pub(super) fn resolve_requested_packages(
             .iter()
             .map(|pkg| pkg.name.to_string())
             .collect()
-    } else if let Some(since) = args.since.as_deref() {
+    } else if let Some(since) = args.since.as_deref().or(args.since_tree.as_deref()) {
+        let select = if args.since_tree.is_some() {
+            crate::support::git::select_tree_packages
+        } else {
+            crate::support::git::select_incremental_packages
+        };
         let since = since.trim();
         let selection = if since.is_empty() && args.fallback_full {
             crate::support::git::IncrementalPackageSelection::Full {
                 reason: "incremental base ref is empty".to_string(),
             }
         } else {
-            match crate::support::git::select_incremental_packages(
-                workspace_root,
-                metadata,
-                all_packages,
-                since,
-            ) {
+            match select(workspace_root, metadata, all_packages, since) {
                 Ok(selection) => selection,
                 Err(error) if args.fallback_full => {
                     crate::support::git::IncrementalPackageSelection::Full {

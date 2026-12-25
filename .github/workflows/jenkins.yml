@@ -1,0 +1,205 @@
+name: Jenkins CI
+
+on:
+  push:
+    branches: [jenkins-test]
+  pull_request:
+    branches: [jenkins-test]
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: Jenkins test selection
+        type: choice
+        options: [ci, cargo, qemu-standard, qemu, sg2002, visionfive2]
+        default: ci
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: jenkins-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}-${{ inputs.scope || 'ci' }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    if: >-
+      github.repository == 'rcore-os/tgoskits' &&
+      (github.ref == 'refs/heads/jenkins-test' ||
+       (github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.actor != 'dependabot[bot]'))
+    name: Jenkins / Summary / ${{ inputs.scope || 'ci' }}
+    runs-on: [self-hosted, linux, "${{ vars.JENKINS_OBSERVER_ENABLED == 'true' && 'jenkins-observer' || 'board' }}"]
+    timeout-minutes: 270
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          path: bridge
+          sparse-checkout: scripts/jenkins
+      - name: Run Jenkins and wait for the test result
+        env:
+          GITHUB_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
+          TEST_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          TEST_FORCED: ${{ github.event.forced && 'true' || 'false' }}
+          TEST_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
+          TEST_SELECTION: ${{ inputs.scope || 'ci' }}
+          JENKINS_JOB_URL: ${{ secrets.JENKINS_JOB_URL }}
+          JENKINS_USER: ${{ secrets.JENKINS_USER }}
+          JENKINS_API_TOKEN: ${{ secrets.JENKINS_API_TOKEN }}
+        run: exec python3 bridge/scripts/jenkins/github_bridge.py
+
+  plan:
+    if: >-
+      github.repository == 'rcore-os/tgoskits' &&
+      (github.ref == 'refs/heads/jenkins-test' ||
+       (github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.actor != 'dependabot[bot]'))
+    name: Jenkins / Plan
+    runs-on: [self-hosted, linux, "${{ vars.JENKINS_OBSERVER_ENABLED == 'true' && 'jenkins-observer' || 'board' }}"]
+    timeout-minutes: 270
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      checks: ${{ steps.observe.outputs.checks }}
+      static: ${{ steps.observe.outputs.static }}
+      workspace: ${{ steps.observe.outputs.workspace }}
+      arceos: ${{ steps.observe.outputs.arceos }}
+      starry: ${{ steps.observe.outputs.starry }}
+      axvisor: ${{ steps.observe.outputs.axvisor }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          path: bridge
+          sparse-checkout: scripts/jenkins
+      - name: Follow Jenkins test output
+        id: observe
+        env:
+          GITHUB_TOKEN: ${{ github.run_attempt != '1' && github.token || '' }}
+          LOG_PHASE: plan
+          TEST_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          JENKINS_JOB_URL: ${{ secrets.JENKINS_JOB_URL }}
+          JENKINS_USER: ${{ secrets.JENKINS_USER }}
+          JENKINS_API_TOKEN: ${{ secrets.JENKINS_API_TOKEN }}
+        run: exec python3 bridge/scripts/jenkins/github_logs.py
+
+  static:
+    name: Preflight
+    needs: plan
+    if: needs.plan.outputs.static == 'true'
+    uses: ./.github/workflows/reusable-jenkins-checks.yml
+    with:
+      phase: static
+      checks: ${{ needs.plan.outputs.checks }}
+    permissions:
+      contents: read
+      actions: read
+    secrets: &jenkins-secrets
+      JENKINS_JOB_URL: ${{ secrets.JENKINS_JOB_URL }}
+      JENKINS_USER: ${{ secrets.JENKINS_USER }}
+      JENKINS_API_TOKEN: ${{ secrets.JENKINS_API_TOKEN }}
+
+  workspace:
+    name: Workspace
+    needs: [plan, static]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      needs.plan.outputs.workspace == 'true' &&
+      (needs.static.result == 'success' ||
+       (needs.plan.outputs.static == 'false' && needs.static.result == 'skipped'))
+    uses: ./.github/workflows/reusable-jenkins-checks.yml
+    with:
+      phase: workspace
+      checks: ${{ needs.plan.outputs.checks }}
+    permissions:
+      contents: read
+      actions: read
+    secrets: *jenkins-secrets
+
+  arceos:
+    name: ArceOS
+    needs: [plan, static]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      needs.plan.outputs.arceos == 'true' &&
+      (needs.static.result == 'success' ||
+       (needs.plan.outputs.static == 'false' && needs.static.result == 'skipped'))
+    uses: ./.github/workflows/reusable-jenkins-checks.yml
+    with:
+      phase: arceos
+      checks: ${{ needs.plan.outputs.checks }}
+    permissions:
+      contents: read
+      actions: read
+    secrets: *jenkins-secrets
+
+  starry:
+    name: StarryOS
+    needs: [plan, static]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      needs.plan.outputs.starry == 'true' &&
+      (needs.static.result == 'success' ||
+       (needs.plan.outputs.static == 'false' && needs.static.result == 'skipped'))
+    uses: ./.github/workflows/reusable-jenkins-checks.yml
+    with:
+      phase: starry
+      checks: ${{ needs.plan.outputs.checks }}
+    permissions:
+      contents: read
+      actions: read
+    secrets: *jenkins-secrets
+
+  axvisor:
+    name: AxVisor
+    needs: [plan, static]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      needs.plan.outputs.axvisor == 'true' &&
+      (needs.static.result == 'success' ||
+       (needs.plan.outputs.static == 'false' && needs.static.result == 'skipped'))
+    uses: ./.github/workflows/reusable-jenkins-checks.yml
+    with:
+      phase: axvisor
+      checks: ${{ needs.plan.outputs.checks }}
+    permissions:
+      contents: read
+      actions: read
+    secrets: *jenkins-secrets
+
+  gate:
+    name: Jenkins gate (system CI)
+    if: ${{ !cancelled() && github.event_name != 'workflow_dispatch' }}
+    needs: [test, plan, static, workspace, arceos, starry, axvisor]
+    # Keep events rejected by the bridge off the private runner pool.
+    runs-on: >-
+      ${{ needs.test.result == 'skipped' && 'ubuntu-latest' ||
+          (vars.JENKINS_OBSERVER_ENABLED == 'true' &&
+           fromJSON('["self-hosted","linux","jenkins-observer"]') ||
+           fromJSON('["self-hosted","linux","board"]')) }}
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Verify Jenkins controller and selected phases
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        shell: python3 {0}
+        run: |
+          import json, os, sys
+          jobs = json.loads(os.environ["RESULTS"])
+          plan = jobs["plan"].get("outputs", {})
+          valid = "true" in plan.values()
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              for key, job in jobs.items():
+                  selected = "true" if key in ("test", "plan") else plan.get(key)
+                  expected = {"true": "success", "false": "skipped"}.get(selected)
+                  valid &= job["result"] == expected
+                  print(f"- {key} · {job['result']}", file=summary)
+          sys.exit(0 if valid else 1)

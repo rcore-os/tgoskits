@@ -14,7 +14,38 @@ pub(crate) fn select_incremental_packages(
     workspace_packages: &[cargo_metadata::Package],
     since: &str,
 ) -> anyhow::Result<IncrementalPackageSelection> {
-    match refs::changed_paths_since_with_base(workspace_root, since) {
+    select_from_diff(
+        workspace_root,
+        metadata,
+        workspace_packages,
+        since,
+        refs::changed_paths_since_with_base(workspace_root, since),
+    )
+}
+
+pub(crate) fn select_tree_packages(
+    workspace_root: &std::path::Path,
+    metadata: &cargo_metadata::Metadata,
+    workspace_packages: &[cargo_metadata::Package],
+    since: &str,
+) -> anyhow::Result<IncrementalPackageSelection> {
+    select_from_diff(
+        workspace_root,
+        metadata,
+        workspace_packages,
+        since,
+        refs::changed_paths_from_tree(workspace_root, since),
+    )
+}
+
+fn select_from_diff(
+    workspace_root: &std::path::Path,
+    metadata: &cargo_metadata::Metadata,
+    workspace_packages: &[cargo_metadata::Package],
+    since: &str,
+    diff: anyhow::Result<(Vec<std::path::PathBuf>, String)>,
+) -> anyhow::Result<IncrementalPackageSelection> {
+    match diff {
         Ok((paths, diff_base)) => {
             let root_manifest_change = if paths
                 .iter()

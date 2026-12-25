@@ -1,0 +1,14 @@
+[[check]]
+id = "qperf"
+name = "qperf"
+impact_paths = ["tools/qperf", "apps/qperf"]
+command = '''
+cargo test -p qperf --test reg
+python3 tools/qperf/tests/prebuild.py
+'''
+
+[[check]]
+id = "axbuild-standalone"
+name = "axbuild standalone"
+timeout_minutes = 45
+command = "python3 scripts/test/check_axbuild_independence.py --since \"$SINCE_REF\""

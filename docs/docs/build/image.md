@@ -48,10 +48,12 @@ Linux 上的默认目录结构如下：
 ```text
 /tmp/tgosimages/
 ├── images.toml
-└── rootfs-riscv64-alpine.img.tar.xz
+├── rootfs-riscv64-alpine.img.tar.xz
+└── rootfs-riscv64-alpine.img.tar.xz.lock
 
 <target_directory>/axbuild/rootfs/
-└── rootfs-riscv64-alpine.img
+├── rootfs-riscv64-alpine.img
+└── rootfs-riscv64-alpine.img.lock
 ```
 
 `images.toml` 是本次获取并展开 includes 后的 registry 副本，仅用于查看和诊断，不参与 registry 新旧判断。
@@ -66,12 +68,14 @@ Linux 上的默认目录结构如下：
 2. 计算 `download_dir` 中现有归档的 SHA-256。
 3. SHA-256 一致时复用归档，不访问镜像下载 URL。
 4. 归档不存在或 SHA-256 不一致时，重新下载并覆盖归档。
-5. 只有归档本次被新增或替换，或者目标 rootfs 不存在时，才重新解压。
-6. 归档未变化且 rootfs 已存在时，直接保留工作 rootfs。
+5. `Extraction::begin()` 在目标锁内核对工作镜像的来源摘要。目标已存在且来源一致时保留本地改动，即使刚刚重新下载了相同的归档。
+6. 目标缺失、来源改变或上次解压未完成时，先在同一文件系统的临时目录解包。准备和替换成功后，`Extraction::finish()` 才记录新的来源摘要。
 
-因此，对 `extract_dir` 中 rootfs 的修改不会触发重新下载或重新解压。registry 指向新归档并给出不同 SHA-256 时，axbuild 才会下载新归档并重建工作 rootfs。
+工作镜像的来源摘要记录在对应的 `.lock` 文件中。其他工作区或 `--no-extract` 命令提前更新了共享归档时，当前工作区仍能识别版本变化。升级前已存在的镜像没有来源记录，首次使用时若已有归档通过校验且没有未完成标记，axbuild 会保留镜像并补记摘要。若无法确认旧镜像的来源，可先备份并移走工作镜像，再执行拉取。
 
 下载先写入同目录的 `.part` 文件，SHA-256 校验通过后才成为正式归档。校验失败的下载不会保留为正式文件。
+
+`acquire_path_lock()` 分别为归档和解压目标取得操作系统文件锁，最长等待两小时。文件句柄关闭后锁会释放，磁盘上的 `.lock` 文件会保留。请勿在任务运行时删除锁文件。升级时应等旧版任务退出后再复用其目录，避免不同的加锁方式互相干扰。
 
 ## 固定版本调试
 

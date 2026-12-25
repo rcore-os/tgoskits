@@ -171,9 +171,9 @@ targets = ["aarch64-unknown-linux-gnu", "riscv64gc-unknown-none-elf"]
 1. 调用 `check.cargo_args()` 构造命令行
 2. 调用 `support::process::run_cargo_status_with_env(workspace_root, &args, &check.env)` 执行 cargo clippy 子进程，注入环境变量
 
-每个 check 执行前打印计划行（`print_clippy_check_plan`），格式形如 `[N/M] <label>`，让用户知道当前进度和剩余数量。成功打印 `ok: <label>`，失败则 bail。
+串行模式下，每个 check 执行前打印计划行（`print_clippy_check_plan`），格式形如 `[N/M] <label>`，让用户知道当前进度和剩余数量。成功打印 `ok: <label>`，失败则 bail。
 
-并行模式的每个 worker 使用 `target/clippy-workers/worker-N` 下独立的 `CARGO_TARGET_DIR`，同一 worker 连续检查可复用缓存，互不争抢 Cargo 构建锁。进程输出按 check 缓冲，完成后按计划顺序打印，避免不同检查的日志交错；独立缓存会额外占用磁盘。AArch64 的 future-incompatibility 报告也在对应 worker 目录隔离。`--jobs` 必须为正整数，建议结合机器内存与磁盘空间选择，并行模式尚未启用于 CI。
+并行模式的每个 worker 使用 `target/clippy-workers/worker-N` 下独立的 `CARGO_TARGET_DIR`，同一 worker 连续检查可复用缓存，互不争抢 Cargo 构建锁。每项检查结束后，worker 将耗时和输出发送到有界队列。主线程按接收顺序逐项打印 `CLIPPY_PROGRESS` 和该项日志。进度分子表示已完成数量，`check` 是从 1 开始的原计划序号，`worker` 从 1 开始，对应的目录编号从 0 开始。单项尚未结束时，Cargo 输出仍在缓冲。独立缓存会额外占用磁盘。AArch64 的 future-incompatibility 报告也在对应 worker 目录隔离。`--jobs` 必须为正整数，建议结合机器内存与磁盘空间选择。Jenkins Workspace 使用 `--jobs 4`，其他调用未指定该参数时仍按顺序检查。
 
 ### 6.2 结果汇总
 

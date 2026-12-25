@@ -41,6 +41,42 @@ from ci_suite import (
 )
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
+# Explicit template IDs keep new GitHub checks enabled until Jenkins covers them.
+JENKINS_TEMPLATES = frozenset({
+    "check-formatting",
+    "run-sync-lint",
+    "check-source-quality-ratios",
+    "run-clippy",
+    "test-with-std",
+    "test-qperf",
+    "check-posix-bindings",
+    "check-kernel-tls-modes",
+    "test-axbuild-independent",
+    "build-rsext4-fuzz",
+    "test-axloader-http-smoke",
+    "test-axloader-riscv64-efi",
+    "test-axloader-loongarch64-efi",
+    "test-arceos-x86-64-qemu",
+    "test-arceos-riscv64-qemu",
+    "test-arceos-aarch64-qemu-app-suites",
+    "test-arceos-loongarch64-qemu",
+    "test-arceos-cpu-aarch64",
+    "test-arceos-cpu-loongarch64",
+    "test-arceos-cpu-x86-64",
+    "test-arceos-drivers-x86-64",
+    "test-starry-riscv64-qemu",
+    "test-starry-aarch64-qemu",
+    "test-starry-loongarch64-qemu",
+    "test-starry-x86-64-qemu",
+    "test-starry-self-hosted-board-visionfive2",
+    "test-axvisor-aarch64-qemu-smoke-axtest",
+    "test-axvisor-web-ui-assets",
+    "test-axvisor-riscv64-qemu-smoke-ipi",
+    "test-axvisor-loongarch64-qemu",
+    "test-axvisor-self-hosted-x86-64-vmx",
+    "test-axvisor-self-hosted-board-asus-nuc15crh-linux",
+})
+
 UPSTREAM_REPOSITORY = "rcore-os/tgoskits"
 CHECKS_ROOT = WORKSPACE_ROOT / ".github" / "ci" / "checks"
 MAIN_MANIFESTS = (
@@ -156,6 +192,21 @@ class PlanContext:
     enabled_boolean_inputs: frozenset[str] = frozenset()
     impact: CiImpact | None = None
     include_nightly: bool = False
+    actor: str = ""
+    jenkins_branch: str = ""
+
+    @property
+    def uses_jenkins(self) -> bool:
+        if not self.jenkins_branch or self.repository != UPSTREAM_REPOSITORY:
+            return False
+        if self.event_name == "push":
+            return self.git_ref == f"refs/heads/{self.jenkins_branch}"
+        return (
+            self.event_name == "pull_request"
+            and self.base_ref == self.jenkins_branch
+            and self.head_repository == self.repository
+            and self.actor.casefold() not in {"", "dependabot[bot]"}
+        )
 
     @property
     def uses_change_verification(self) -> bool:
@@ -284,6 +335,17 @@ def _build_main_plan(
         raise PlanError("main CI must resolve to a non-empty test matrix")
     if not suite_only and not static_rows:
         raise PlanError("main CI must resolve to a non-empty static matrix")
+    if context.uses_jenkins:
+        test_rows = [
+            row for row in test_rows
+            if row.get("template_id", row["id"]) not in JENKINS_TEMPLATES
+        ]
+        needs_xtask = any(row["download_xtask_bin_artifact"] for row in test_rows)
+        static_rows = [
+            row for row in static_rows
+            if row["id"] not in JENKINS_TEMPLATES
+            or (needs_xtask and row["upload_xtask_bin_artifact"])
+        ]
     outputs = {
         "static_matrix": {"include": static_rows},
         "static_required": bool(static_rows),
@@ -1082,6 +1144,8 @@ def render_runner_summary(
         f"- Self-hosted checks selected: {len(self_hosted_rows)}",
         f"- GitHub-hosted checks selected: {len(rows) - len(self_hosted_rows)}",
     ]
+    if context.uses_jenkins:
+        lines.append("- Jenkins CI handles overlapping checks on this branch.")
     for row in self_hosted_rows:
         lines.append(f"- `{row['id']}`: `{', '.join(row['runs_on'])}`")
     excluded = [
@@ -1152,6 +1216,8 @@ def main() -> int:
         head_repository=args.head_repository,
         base_ref=args.base_ref,
         git_ref=args.git_ref,
+        actor=os.environ.get("GITHUB_ACTOR", ""),
+        jenkins_branch=os.environ.get("JENKINS_CI_BRANCH", ""),
         enabled_boolean_inputs=frozenset(args.boolean_input),
         impact=impact,
     )

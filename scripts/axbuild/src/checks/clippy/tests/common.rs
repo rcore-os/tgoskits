@@ -187,6 +187,7 @@ pub(super) fn args(all: bool, packages: &[&str]) -> crate::ClippyArgs {
             .map(|package| (*package).to_string())
             .collect(),
         since: None,
+        since_tree: None,
         fallback_full: false,
         jobs: 1,
     }

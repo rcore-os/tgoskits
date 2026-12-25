@@ -1,0 +1,5 @@
+[[check]]
+id = "bench-axvisor-task-switch"
+name = "AxVisor · Task switch"
+phase = "axvisor_host"
+command = "cargo xtask cross-test --arch aarch64 -p task-switch --no-default-features"

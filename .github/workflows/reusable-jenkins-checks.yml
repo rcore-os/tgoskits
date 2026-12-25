@@ -1,0 +1,48 @@
+name: Jenkins check logs
+
+on:
+  workflow_call:
+    inputs:
+      phase:
+        required: true
+        type: string
+      checks:
+        required: true
+        type: string
+    secrets:
+      JENKINS_JOB_URL:
+        required: true
+      JENKINS_USER:
+        required: true
+      JENKINS_API_TOKEN:
+        required: true
+
+jobs:
+  observe:
+    name: ${{ matrix.name }}
+    runs-on: [self-hosted, linux, "${{ vars.JENKINS_OBSERVER_ENABLED == 'true' && 'jenkins-observer' || 'board' }}"]
+    timeout-minutes: 270
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.checks)[inputs.phase] }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          path: bridge
+          sparse-checkout: scripts/jenkins
+      - name: Follow Jenkins test output
+        env:
+          GITHUB_TOKEN: ${{ github.run_attempt != '1' && github.token || '' }}
+          LOG_PHASE: ${{ inputs.phase }}
+          LOG_CHECK: ${{ matrix.id }}
+          TEST_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          JENKINS_JOB_URL: ${{ secrets.JENKINS_JOB_URL }}
+          JENKINS_USER: ${{ secrets.JENKINS_USER }}
+          JENKINS_API_TOKEN: ${{ secrets.JENKINS_API_TOKEN }}
+        run: exec python3 bridge/scripts/jenkins/github_logs.py

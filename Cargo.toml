@@ -393,9 +393,9 @@ cvi-vdec-uapi = { version = "0.1", path = "drivers/interface/cvi-vdec-uapi" }
 lock_api = { version = "0.5", default-features = false }
 log = "0.4.21"
 loom = "0.7.2"
-# Remote U-Boot sessions use the WebSocket endpoint in ostool-server 0.11.
-ostool = "0.33.3"
-ostool-service = "0.1.2"
+# Keep the board client and service types on the same upstream revision.
+ostool = { version = "0.33.1", git = "https://github.com/drivercraft/ostool.git", branch = "feat/ostool-server-auth-postgres" }
+ostool-service = { version = "0.1.1", git = "https://github.com/drivercraft/ostool.git", branch = "feat/ostool-server-auth-postgres" }
 riscv = { version = "0.16.1", default-features = false }
 sbi-rt = { version = "0.0.4", default-features = false }
 uefi = "0.37.0"

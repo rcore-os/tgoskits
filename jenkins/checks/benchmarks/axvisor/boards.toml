@@ -1,0 +1,48 @@
+# [[check]]
+# id = "bench-board-ivshmem-opi5plus"
+# name = "Board · OPi 5 Plus · IVSHMEM"
+# board = true
+# phase = "axvisor_performance"
+# performance_report = true
+# timeout_minutes = 90
+# impact_targets = ["axvisor:aarch64"]
+# suite = [{ kind = "axvisor-board", board = "orangepi-5-plus-ivshmem-benchmark" }]
+# command = '''
+# # The board archive provides the guest artifacts. Linux boots from the SD-card root filesystem.
+# echo "==> axvisor OrangePi 5 Plus IVSHMEM Linux-Zephyr roundtrip"
+# cargo xtask axvisor test board --board orangepi-5-plus-ivshmem-benchmark --server "$OSTOOL_SERVER"
+#
+# '''
+
+# [[check]]
+# id = "bench-board-vcpu-perf-opi5plus"
+# name = "Board · OPi 5 Plus · vCPU"
+# board = true
+# phase = "axvisor_performance"
+# performance_report = true
+# timeout_minutes = 15
+# impact_targets = ["axvisor:aarch64"]
+# suite = [{ kind = "ktest-board", package = "axvm", test = "vcpu_perf", board = "orangepi-5-plus", config = "benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/build-aarch64-unknown-none-softfloat.toml", board_config = "benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/performance/board-orangepi-5-plus-vcpu-perf.toml" }]
+# command = '''
+# cargo xtask ktest board -p axvm --test vcpu_perf -b orangepi-5-plus \
+#   --config benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/build-aarch64-unknown-none-softfloat.toml \
+#   --board-config benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/performance/board-orangepi-5-plus-vcpu-perf.toml --server "$OSTOOL_SERVER"
+#
+# '''
+
+# [[check]]
+# id = "bench-board-task-switch-opi5plus"
+# name = "Board · OPi 5 Plus · Task switch"
+# board = true
+# phase = "axvisor_performance"
+# performance_report = true
+# timeout_minutes = 90
+# impact_targets = ["axvisor:aarch64"]
+# suite = [{ kind = "ktest-board", package = "axvm", test = "task_switch", board = "orangepi-5-plus", config = "benchmarks/axvisor/board-orangepi-5-plus/task-switch/build-aarch64-unknown-none-softfloat.toml", board_config = "benchmarks/axvisor/board-orangepi-5-plus/task-switch/board-orangepi-5-plus-task-switch.toml" }]
+# command = '''
+# echo "==> axvisor OrangePi 5 Plus task switch"
+# cargo xtask ktest board -p axvm --test task_switch -b orangepi-5-plus \
+#   --config benchmarks/axvisor/board-orangepi-5-plus/task-switch/build-aarch64-unknown-none-softfloat.toml \
+#   --board-config benchmarks/axvisor/board-orangepi-5-plus/task-switch/board-orangepi-5-plus-task-switch.toml --server "$OSTOOL_SERVER"
+#
+# '''

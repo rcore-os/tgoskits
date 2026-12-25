@@ -26,7 +26,7 @@ GIC 允许合并同一 pending 位的重复边沿，所以客户机只保留一�
 flowchart TD
     A[解析 CLI 与 AXBUILD_TARGET_DIR] --> B[准备固定 venv: cmake/ninja/pyelftools]
     B --> C{ZEPHYR_BASE 或缓存里已有源码?}
-    C -->|没有| D[clone 并检出 32229d0b 固定提交]
+    C -->|没有| D[浅拉取并检出 32229d0b 固定提交]
     C -->|有| E[校验固定提交与干净工作树]
     D --> E
     E --> F{CROSS_COMPILE 已给定?}
@@ -54,6 +54,10 @@ flowchart TD
 | `MAILBOX_SYMBOL`、`MAILBOX_SIZE` | `virq_mailbox`、20 字节 | ELF 符号校验对象；大小不符即中止 |
 
 `VIRQ_CACHE_DIR` 可把缓存移到共享位置，缓存内部分为 `zephyr`、`toolchain`、`venv` 三项；工具链归档默认按 `TOOLCHAIN_ARCHIVE_SHA256` 校验，非空 `VIRQ_TOOLCHAIN_SHA256` 可覆盖预期摘要，十六进制字母不区分大小写。源码校验要求检出提交等于 `ZEPHYR_REVISION` 且工作树无改动，避免“用了别人的分支”这种无法复现的输入。
+
+[inputs.toml](inputs.toml) 统一指定 Zephyr 提交号、工具链地址和 SHA-256。Jenkins 通过 `ZEPHYR_BASE` 和 `VIRQ_TOOLCHAIN_ARCHIVE` 提供只读输入。压缩包校验失败时，脚本回退到工作区归档或重新下载，不修改宿主机文件。
+
+Zephyr 源码缺失时，脚本只获取固定提交，深度为 1，跳过标签。首次拉取失败后，分别等待 2、4、8 秒再用 HTTP/1.1 重试。重试耗尽后保留 Git 目录并报告失败，下次运行可在原目录继续拉取。已有源码仍须通过提交和工作树校验。
 
 `TOOLCHAIN_ARCHIVE_URL` 直接使用 `armkeil.blob.core.windows.net` 上的固定归档，
 该存储路径也用于 [Arm 的工具链安装文档](https://documentation-service.arm.com/static/685d474547e98523f168f3ab)。

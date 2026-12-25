@@ -247,6 +247,8 @@ jobs:
         id: matrix
         if: steps.route.outputs.should_run == 'true'
         uses: ./.github/actions/ci-plan
+        env:
+          JENKINS_CI_BRANCH: jenkins-test
         with:
           mode: main
           git-ref: ${{ github.ref }}

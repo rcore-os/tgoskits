@@ -1,4 +1,12 @@
-use std::{collections::HashMap, io::Write, path::Path, process::Command, sync::Mutex, thread};
+use std::{
+    collections::HashMap,
+    io::Write,
+    path::Path,
+    process::Command,
+    sync::{Mutex, mpsc},
+    thread,
+    time::Instant,
+};
 
 use anyhow::{Context, bail};
 
@@ -78,6 +86,7 @@ pub(super) fn run_parallel_clippy_checks(
         target_dir,
         checks,
         jobs,
+        |line| println!("{line}"),
         |root, target, check| {
             let invocation = check.cargo_invocation();
             let mut command = Command::new("cargo");
@@ -99,6 +108,7 @@ pub(super) fn run_parallel_checks<F>(
     target_dir: &Path,
     checks: &[ClippyCheck],
     jobs: usize,
+    mut progress: impl FnMut(&str),
     run: F,
 ) -> anyhow::Result<ClippyRunReport>
 where
@@ -108,75 +118,6 @@ where
         next: 0,
         stopped: false,
     });
-    let mut completed = thread::scope(|scope| {
-        let workers = (0..jobs.min(checks.len()))
-            .map(|worker| {
-                let dispatch = &dispatch;
-                let run = &run;
-                scope.spawn(move || {
-                    let mut results = Vec::new();
-                    let worker_dir = target_dir
-                        .join("clippy-workers")
-                        .join(format!("worker-{worker}"));
-                    loop {
-                        let index = {
-                            let mut state = dispatch.lock().expect("clippy dispatch lock poisoned");
-                            if state.stopped || state.next == checks.len() {
-                                break;
-                            }
-                            let index = state.next;
-                            state.next += 1;
-                            index
-                        };
-                        let check = &checks[index];
-                        let result = (|| {
-                            let session = if check
-                                .target
-                                .as_deref()
-                                .is_some_and(|target| target.starts_with("aarch64-"))
-                            {
-                                Some(crate::build::start_future_incompat_report_session(
-                                    &worker_dir,
-                                )?)
-                            } else {
-                                None
-                            };
-                            let output = run(workspace_root, &worker_dir, check);
-                            let success = output.as_ref().map(|output| output.0);
-                            let accepted = crate::build::finish_future_incompat_report_status(
-                                session,
-                                success.map_err(|error| anyhow::anyhow!("{error:#}")),
-                            );
-                            match output {
-                                Ok((_, stdout, mut stderr)) => match accepted {
-                                    Ok(success) => Ok((success, stdout, stderr)),
-                                    Err(error) => {
-                                        stderr.extend_from_slice(format!("{error:#}\n").as_bytes());
-                                        Ok((false, stdout, stderr))
-                                    }
-                                },
-                                Err(error) => Err(accepted.err().unwrap_or(error)),
-                            }
-                        })();
-                        if !matches!(result, Ok((true, _, _))) {
-                            dispatch
-                                .lock()
-                                .expect("clippy dispatch lock poisoned")
-                                .stopped = true;
-                        }
-                        results.push((index, result));
-                    }
-                    results
-                })
-            })
-            .collect::<Vec<_>>();
-        workers
-            .into_iter()
-            .flat_map(|worker| worker.join().expect("clippy worker panicked"))
-            .collect::<Vec<_>>()
-    });
-    completed.sort_by_key(|(index, _)| *index);
-
     let mut report = planned_clippy_report(checks);
     let package_indexes = report
         .packages
@@ -184,33 +125,115 @@ where
         .enumerate()
         .map(|(index, package)| (package.package.clone(), index))
         .collect::<HashMap<_, _>>();
-    let mut errors = Vec::new();
-    for (index, result) in completed {
-        let check = &checks[index];
-        print_clippy_check_plan(workspace_root, index, checks.len(), check);
-        std::io::stdout().flush()?;
-        let package = &mut report.packages[package_indexes[check.package.as_str()]];
-        package.total_checks += 1;
-        match result {
-            Ok((success, stdout, stderr)) => {
-                std::io::stdout().write_all(&stdout)?;
-                std::io::stderr().write_all(&stderr)?;
-                if success {
-                    report.passed_checks += 1;
-                    println!("ok: {}", check.label());
-                } else {
+    let workers = jobs.min(checks.len());
+    thread::scope(|scope| -> anyhow::Result<()> {
+        // One consumer prints each completed check as a unit. Backpressure bounds
+        // buffered Cargo output without blocking the dispatch lock.
+        let (sender, receiver) = mpsc::sync_channel(workers);
+        for worker in 1..=workers {
+            let sender = sender.clone();
+            let dispatch = &dispatch;
+            let run = &run;
+            scope.spawn(move || {
+                let worker_dir = target_dir
+                    .join("clippy-workers")
+                    .join(format!("worker-{}", worker - 1));
+                loop {
+                    let index = {
+                        let mut state = dispatch.lock().expect("clippy dispatch lock poisoned");
+                        if state.stopped || state.next == checks.len() {
+                            break;
+                        }
+                        let index = state.next;
+                        state.next += 1;
+                        index
+                    };
+                    let check = &checks[index];
+                    let started = Instant::now();
+                    let result = (|| {
+                        let session = if check
+                            .target
+                            .as_deref()
+                            .is_some_and(|target| target.starts_with("aarch64-"))
+                        {
+                            Some(crate::build::start_future_incompat_report_session(
+                                &worker_dir,
+                            )?)
+                        } else {
+                            None
+                        };
+                        let output = run(workspace_root, &worker_dir, check);
+                        let success = output.as_ref().map(|output| output.0);
+                        let accepted = crate::build::finish_future_incompat_report_status(
+                            session,
+                            success.map_err(|error| anyhow::anyhow!("{error:#}")),
+                        );
+                        match output {
+                            Ok((_, stdout, mut stderr)) => match accepted {
+                                Ok(success) => Ok((success, stdout, stderr)),
+                                Err(error) => {
+                                    stderr.extend_from_slice(format!("{error:#}\n").as_bytes());
+                                    Ok((false, stdout, stderr))
+                                }
+                            },
+                            Err(error) => Err(accepted.err().unwrap_or(error)),
+                        }
+                    })();
+                    if !matches!(result, Ok((true, _, _))) {
+                        dispatch
+                            .lock()
+                            .expect("clippy dispatch lock poisoned")
+                            .stopped = true;
+                    }
+                    if sender
+                        .send((worker, index, started.elapsed(), result))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(sender);
+        for (done, (worker, index, elapsed, result)) in receiver.into_iter().enumerate() {
+            let count = done + 1;
+            let status = if matches!(result, Ok((true, _, _))) {
+                "PASS"
+            } else {
+                "FAIL"
+            };
+            progress(&format!(
+                "CLIPPY_PROGRESS {count}/{} {status} {} worker={worker} workers={workers} \
+                 check={} elapsed_ms={}",
+                checks.len(),
+                checks[index].package,
+                index + 1,
+                elapsed.as_millis()
+            ));
+            let check = &checks[index];
+            print_clippy_check_plan(workspace_root, done, checks.len(), check);
+            std::io::stdout().flush()?;
+            let package = &mut report.packages[package_indexes[check.package.as_str()]];
+            package.total_checks += 1;
+            match result {
+                Ok((success, stdout, stderr)) => {
+                    std::io::stdout().write_all(&stdout)?;
+                    std::io::stderr().write_all(&stderr)?;
+                    if success {
+                        report.passed_checks += 1;
+                        println!("ok: {}", check.label());
+                    } else {
+                        package.failed_checks.push(check.label());
+                    }
+                }
+                Err(error) => {
                     package.failed_checks.push(check.label());
+                    eprintln!("clippy execution error for {}: {error:#}", check.label());
                 }
             }
-            Err(error) => {
-                package.failed_checks.push(check.label());
-                errors.push(format!("{}: {error:#}", check.label()));
-            }
         }
-    }
-    if !errors.is_empty() {
-        eprintln!("clippy execution errors: {}", errors.join("; "));
-    }
+        Ok(())
+    })?;
     Ok(report)
 }
 

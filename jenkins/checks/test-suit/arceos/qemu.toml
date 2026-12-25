@@ -1,0 +1,79 @@
+[[check]]
+id = "arceos-qemu-x86-64"
+name = "QEMU x86_64"
+impact_targets = ["arceos:x86_64"]
+suite = [{ kind = "arceos-qemu", arch = "x86_64" }]
+command = '''
+cargo xtask arceos test qemu --arch x86_64 --test-group rust
+cargo xtask arceos test qemu --arch x86_64 --test-group c
+'''
+
+[[check]]
+id = "arceos-qemu-riscv64"
+name = "QEMU riscv64"
+impact_targets = ["arceos:riscv64"]
+suite = [{ kind = "arceos-qemu", arch = "riscv64" }]
+command = '''
+cargo xtask arceos test qemu --arch riscv64 --test-group rust
+cargo xtask arceos test qemu --arch riscv64 --test-group c
+cargo xtask arceos test qemu --arch riscv64 \
+  --test-group rust --test-case task-ipi --host-cpu-affinity 0
+'''
+
+[[check]]
+id = "arceos-qemu-aarch64"
+name = "QEMU aarch64"
+impact_targets = ["arceos:aarch64"]
+suite = [{ kind = "arceos-qemu", arch = "aarch64", group = "boot" }, { kind = "arceos-qemu", arch = "aarch64" }]
+command = '''
+cargo xtask arceos test qemu --arch aarch64 --test-group boot
+cargo xtask arceos test qemu --arch aarch64 --test-group rust
+cargo xtask arceos test qemu --arch aarch64 --test-group c
+'''
+
+[[check]]
+id = "arceos-qemu-loongarch64"
+name = "QEMU loongarch64"
+impact_targets = ["arceos:loongarch64"]
+suite = [{ kind = "arceos-qemu", arch = "loongarch64" }]
+command = '''
+cargo xtask arceos test qemu --arch loongarch64 --test-group rust
+cargo xtask arceos test qemu --arch loongarch64 --test-group c
+'''
+
+[[check]]
+id = "arceos-qemu-cpu-aarch64"
+name = "QEMU aarch64 · CPU"
+timeout_minutes = 30
+command = "cargo xtask arceos test qemu --arch aarch64 --test-group cpu"
+
+[[check]]
+id = "arceos-qemu-cpu-riscv64"
+name = "QEMU riscv64 · CPU"
+timeout_minutes = 30
+command = "cargo xtask arceos test qemu --arch riscv64 --test-group cpu"
+
+[[check]]
+id = "arceos-qemu-cpu-loongarch64"
+name = "QEMU loongarch64 · CPU"
+image = "lvz"
+timeout_minutes = 30
+command = "cargo xtask arceos test qemu --arch loongarch64 --test-group cpu"
+
+[[check]]
+id = "arceos-qemu-cpu-x86-64"
+name = "QEMU x86_64 · CPU"
+timeout_minutes = 30
+command = "cargo xtask arceos test qemu --arch x86_64 --test-group cpu"
+
+[[check]]
+id = "arceos-qemu-drivers-x86-64"
+name = "QEMU x86_64 · Drivers"
+timeout_minutes = 30
+command = "cargo xtask arceos test qemu --arch x86_64 --test-group drivers"
+
+[[check]]
+id = "arceos-qemu-drivers-aarch64"
+name = "QEMU aarch64 · Drivers"
+timeout_minutes = 30
+command = "cargo xtask arceos test qemu --arch aarch64 --test-group drivers"

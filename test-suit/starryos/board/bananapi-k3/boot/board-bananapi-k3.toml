@@ -12,6 +12,7 @@ fail_regex = [
     'EARLY_UART_INIT_FAILED',
     'EARLY_UART_RELOCATION_FAILED',
     '(?i)segmentation fault|SIGSEGV',
+    'Synchronous-exception fatal signal SIGILL\b',
     'failed to determine root device',
     '(?m)^STARRY_K3_BOOT_FAILED\s*$',
 ]

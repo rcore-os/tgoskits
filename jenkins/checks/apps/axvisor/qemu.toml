@@ -1,0 +1,15 @@
+[[check]]
+id = "axvisor-qemu-gicv2-aarch64"
+name = "QEMU aarch64 · GICv2 timer"
+timeout_minutes = 30
+impact_targets = ["axvisor:aarch64"]
+suite = [{ kind = "axvisor-qemu", arch = "aarch64", cases = ["qemu-timer-stress-v2/gicv2-timer-stress"] }]
+command = "cargo xtask axvisor app qemu --arch aarch64 -t qemu-timer-stress-v2/gicv2-timer-stress"
+
+[[check]]
+id = "axvisor-qemu-gicv3-aarch64"
+name = "QEMU aarch64 · GICv3 timer"
+timeout_minutes = 30
+impact_targets = ["axvisor:aarch64"]
+suite = [{ kind = "axvisor-qemu", arch = "aarch64", cases = ["qemu-timer-stress/gicv3-timer-stress"] }]
+command = "cargo xtask axvisor app qemu --arch aarch64 -t qemu-timer-stress/gicv3-timer-stress"

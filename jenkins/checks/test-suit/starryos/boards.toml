@@ -1,0 +1,37 @@
+[[check]]
+id = "starry-board-visionfive2"
+name = "Board · VisionFive2"
+scope = "visionfive2"
+apk_region = "local"
+apk_mirror = "http://192.168.1.2:3143/alpine"
+command = 'cargo xtask starry test board --board visionfive2 --server "$OSTOOL_SERVER"'
+
+[[check]]
+id = "starry-board-sg2002"
+name = "Board · SG2002"
+scope = "sg2002"
+command = 'cargo xtask starry test board --board licheerv-nano-sg2002 --test-case boot --server "$OSTOOL_SERVER"'
+
+[[check]]
+id = "starry-board-k3"
+name = "Board · BananaPi K3"
+impact_targets = ["starry:riscv64"]
+suite = [{ kind = "starry-board", board = "bananapi-k3", cases = ["boot"] }]
+command = '''
+cargo xtask image pull initramfs-riscv64-busybox.cpio.gz --extract-dir target/axbuild/images
+cargo xtask starry test board --board bananapi-k3 --test-case boot --server "$OSTOOL_SERVER"
+'''
+
+# [[check]]
+# command = 'cargo xtask starry test board --board aka-00-sg2002 --server "$OSTOOL_SERVER"'
+# id = "starry-board-aka-00-sg2002"
+# name = "Board · aka-00-sg2002"
+# impact_targets = ["starry:riscv64"]
+# suite = [{ kind = "starry-board", board = "aka-00-sg2002" }]
+
+# [[check]]
+# command = 'cargo xtask starry test board --board jl-lsgd2k10 --server "$OSTOOL_SERVER"'
+# id = "starry-board-jl-lsgd2k10"
+# name = "Board · jl-lsgd2k10"
+# impact_targets = ["starry:loongarch64"]
+# suite = [{ kind = "starry-board", board = "jl-lsgd2k10" }]

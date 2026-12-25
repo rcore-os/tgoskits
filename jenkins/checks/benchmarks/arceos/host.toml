@@ -1,0 +1,11 @@
+[[check]]
+id = "bench-arceos-loader"
+name = "ArceOS · Component loader"
+phase = "arceos_host"
+command = "cargo test -p arceos-component-bench --no-default-features --lib"
+
+[[check]]
+id = "bench-arceos-module"
+name = "ArceOS · Component module"
+phase = "arceos_host"
+command = "cargo test --manifest-path apps/arceos/component-bench/module/Cargo.toml --locked --bins"

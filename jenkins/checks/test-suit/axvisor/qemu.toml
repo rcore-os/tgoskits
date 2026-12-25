@@ -1,0 +1,127 @@
+[[check]]
+id = "axvisor-qemu-axtest-aarch64"
+name = "QEMU aarch64 · Guest runtime"
+timeout_minutes = 45
+impact_targets = ["axvisor:aarch64"]
+suite = [{ kind = "axvisor-qemu", arch = "aarch64", cases = ["qemu/aarch64/general", "qemu/aarch64/virtio-blk-test", "qemu/aarch64/virtio-net-peer-vcpus", "qemu/aarch64/pci-memory-test"] }, { kind = "ktest-qemu", package = "axvm", test = "vcpu_runtime", arch = "aarch64", config = "virtualization/axvm/tests/vcpu-runtime/aarch64/build.toml", qemu_config = "virtualization/axvm/tests/vcpu-runtime/aarch64/qemu.toml" }]
+command = '''
+echo "==> axvisor aarch64 QEMU suites (general, virtio-blk, virtio-net-peer vCPUs, PCI memory)"
+cargo xtask axvisor test qemu --arch aarch64 \
+  --test-case qemu/aarch64/general,qemu/aarch64/virtio-blk-test,qemu/aarch64/virtio-net-peer-vcpus,qemu/aarch64/pci-memory-test
+echo "==> axvisor aarch64 axtest"
+cargo xtask ktest qemu -p axvisor --test axtest --arch aarch64 \
+  --config os/axvisor/tests/build-memory-root-aarch64.toml \
+  --qemu-config os/axvisor/tests/qemu-memory-root-aarch64.toml
+echo "==> axvm aarch64 two-vCPU guest runtime axtest"
+# The guest and its resources are prepared by the adjacent `guest-builds.toml`
+# `host_prepare` entry; the case needs no host root disk.
+cargo xtask ktest qemu -p axvm --test vcpu_runtime --arch aarch64 \
+  --config virtualization/axvm/tests/vcpu-runtime/aarch64/build.toml \
+  --qemu-config virtualization/axvm/tests/vcpu-runtime/aarch64/qemu.toml
+echo "==> axvm aarch64 library tests"
+cargo xtask cross-test --arch aarch64 --package axvm \
+  --features axvm/host-test --no-default-features --lib
+'''
+
+[[check]]
+id = "axvisor-qemu-web-ui-aarch64"
+name = "QEMU aarch64 · Web UI"
+timeout_minutes = 30
+impact_targets = ["axvisor:aarch64"]
+suite = [{ kind = "axvisor-qemu", arch = "aarch64", cases = ["qemu/aarch64/memory-web"] }]
+command = '''
+echo "==> axvisor aarch64 web dashboard (axbuild runs npm itself for the bundle)"
+cargo xtask axvisor test qemu --arch aarch64 --test-case qemu/aarch64/memory-web
+'''
+
+[[check]]
+id = "axvisor-qemu-http-ivshmem-aarch64"
+name = "QEMU aarch64 · HTTP + ivshmem"
+timeout_minutes = 45
+impact_targets = ["axvisor:aarch64"]
+suite = [{ kind = "axvisor-qemu", arch = "aarch64", cases = ["qemu/aarch64/http-control-plane", "qemu/aarch64/ivshmem-mesh", "qemu/aarch64/ivshmem-mix", "qemu/aarch64/ivshmem-smoke"] }]
+command = '''
+echo "==> axvisor aarch64 HTTP control-plane, message smoke, ivshmem-mesh and ivshmem-mix"
+# Keep all cases in one axbuild invocation. The QEMU runner groups cases by
+# Cargo identity before building, so equal AxVisor kernels are compiled once
+# and their per-case initramfs/runtime inputs are still prepared independently.
+# `ivshmem-smoke` runs `make -C apps/starry/ivshmem test` via its `guest-builds.toml`.
+cargo xtask axvisor test qemu --arch aarch64 \
+  --test-case qemu/aarch64/http-control-plane,qemu/aarch64/ivshmem-smoke,qemu/aarch64/ivshmem-mesh,qemu/aarch64/ivshmem-mix
+'''
+
+[[check]]
+id = "axvisor-qemu-ipi-riscv64"
+name = "QEMU riscv64 · IPI + RFENCE"
+timeout_minutes = 30
+impact_targets = ["axvisor:riscv64"]
+suite = [{ kind = "axvisor-qemu", arch = "riscv64", cases = ["qemu/riscv64/smoke"] }, { kind = "ktest-qemu", package = "axvm", test = "vcpu_runtime", arch = "riscv64", config = "virtualization/axvm/tests/vcpu-runtime/riscv64/build.toml", qemu_config = "virtualization/axvm/tests/vcpu-runtime/riscv64/qemu.toml" }]
+command = '''
+echo "==> axvisor riscv64 smoke + guest SMP IPI"
+cargo xtask axvisor test qemu --arch riscv64 --test-case qemu/riscv64/smoke
+echo "==> axvm riscv64 remote fence and legacy fault runtime"
+cargo xtask ktest qemu -p axvm --test vcpu_runtime --arch riscv64 \
+  --config virtualization/axvm/tests/vcpu-runtime/riscv64/build.toml \
+  --qemu-config virtualization/axvm/tests/vcpu-runtime/riscv64/qemu.toml
+echo "==> axvm riscv64 library tests"
+cargo xtask cross-test --arch riscv64 --package axvm \
+  --features axvm/host-test --no-default-features --lib
+'''
+
+[[check]]
+id = "axvisor-qemu-loongarch64"
+name = "QEMU loongarch64"
+image = "lvz"
+impact_targets = ["axvisor:loongarch64"]
+suite = [{ kind = "axvisor-qemu", arch = "loongarch64", cases = ["qemu/loongarch64/smoke"] }, { kind = "ktest-qemu", package = "axvm-kernel-tests", test = "loongarch_iocsr", arch = "loongarch64", config = "virtualization/test_crates/axvm-kernel-tests/build-loongarch64-unknown-none-softfloat.toml", qemu_config = "virtualization/test_crates/axvm-kernel-tests/qemu-loongarch64.toml" }]
+command = '''
+echo "==> axvm loongarch64 guest timer ownership"
+cargo xtask cross-test --arch loongarch64 --package axvm \
+  --features axvm/host-test --no-default-features --lib guest_csr
+echo "==> axvisor loongarch64 Linux guests"
+cargo xtask axvisor test qemu --arch loongarch64
+echo "==> axvm loongarch64 IOCSR isolation axtest"
+cargo xtask ktest qemu --package axvm-kernel-tests --test loongarch_iocsr --arch loongarch64 \
+  --config virtualization/test_crates/axvm-kernel-tests/build-loongarch64-unknown-none-softfloat.toml \
+  --qemu-config virtualization/test_crates/axvm-kernel-tests/qemu-loongarch64.toml
+'''
+
+# Disabled until a separate AMD SVM runner is available.
+# [[check]]
+# id = "axvisor-qemu-svm-x86-64"
+# name = "QEMU x86_64 · SVM"
+# timeout_minutes = 120
+# command = "cargo xtask axvisor test qemu --arch x86_64 --test-case qemu/x86_64/svm/smoke,qemu/x86_64/svm/functional"
+
+[[check]]
+id = "axvisor-qemu-vmx-x86-64"
+name = "QEMU x86_64 · VMX"
+timeout_minutes = 120
+impact_targets = ["axvisor:x86_64"]
+suite = [{ kind = "axvisor-qemu", arch = "x86_64", cases = ["qemu/x86_64/vmx/smoke", "qemu/x86_64/vmx/functional", "qemu/x86_64/vmx/web-ui"] }]
+command = '''
+echo "==> axvisor x86_64 VMX smoke, ACPI and PCI"
+cargo xtask axvisor test qemu --arch x86_64 \
+  --test-case qemu/x86_64/vmx/smoke,qemu/x86_64/vmx/functional,qemu/x86_64/vmx/web-ui
+'''
+
+[[check]]
+id = "axloader-qemu-x86-64"
+name = "QEMU x86_64 · AxLoader"
+impact_targets = ["arceos:x86_64", "starry:x86_64", "axvisor:x86_64"]
+impact_packages = ["axloader", "someboot"]
+command = "cargo xtask axloader test qemu --target x86_64-unknown-uefi"
+
+[[check]]
+id = "axloader-qemu-riscv64"
+name = "QEMU riscv64 · AxLoader"
+impact_targets = ["arceos:riscv64"]
+impact_packages = ["axloader", "someboot", "arceos-riscv64-efi-test", "arceos-helloworld"]
+command = "cargo xtask axloader test qemu --target riscv64-unknown-uefi"
+
+[[check]]
+id = "axloader-qemu-loongarch64"
+name = "QEMU loongarch64 · AxLoader"
+image = "lvz"
+impact_packages = ["axloader", "someboot"]
+command = "cargo xtask axloader test qemu --target loongarch64-unknown-none-softfloat"

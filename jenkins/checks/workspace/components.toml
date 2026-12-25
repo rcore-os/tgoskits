@@ -1,0 +1,19 @@
+[[check]]
+id = "posix-abi"
+name = "POSIX ABI"
+impact_packages = ["ax-posix-api"]
+command = "python3 scripts/test/check_posix_bindings.py"
+
+[[check]]
+id = "kernel-tls"
+name = "Kernel TLS"
+impact_packages = ["cpu-local", "ax-cpu"]
+command = "python3 scripts/test/check_kernel_tls_modes.py"
+
+[[check]]
+id = "rsext4-fuzz"
+name = "rsext4 fuzz build"
+timeout_minutes = 30
+impact_paths = ["fs/rsext4"]
+impact_packages = ["rsext4"]
+command = "cargo build --manifest-path fs/rsext4/fuzz/Cargo.toml --bins"

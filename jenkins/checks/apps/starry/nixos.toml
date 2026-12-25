@@ -1,0 +1,11 @@
+[[check]]
+id = "nixos-qemu-x86-64"
+name = "QEMU x86_64 · NixOS"
+timeout_minutes = 45
+apk_region = "us"
+image = "nix"
+command = '''
+git config --global --add safe.directory /workspace
+nix develop --accept-flake-config -c \
+  cargo xtask starry app qemu -t nixos --arch x86_64 --cap nix
+'''

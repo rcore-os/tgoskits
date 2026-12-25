@@ -90,6 +90,15 @@ fn since_ref_that_is_not_head_ancestor_resolves_to_merge_base() {
         resolve_since_diff_base(root.path(), "main").unwrap(),
         merge_base
     );
+    let main = git_stdout(root.path(), &["rev-parse", "main"]);
+    let direct = crate::support::git::refs::changed_paths_from_tree;
+    let (paths, base) = direct(root.path(), &main).unwrap();
+    assert_eq!(base, main);
+    assert_eq!(
+        paths,
+        ["feature.txt", "main.txt"].map(std::path::PathBuf::from)
+    );
+    assert!(direct(root.path(), &"f".repeat(40)).is_err());
 }
 
 #[test]

@@ -1,0 +1,21 @@
+[[check]]
+id = "jenkins-tests"
+name = "Jenkins tests"
+command = "python3 -m unittest discover -s scripts/jenkins/tests -v"
+timeout_minutes = 5
+impact_paths = ["jenkins", "scripts/jenkins", ".github/workflows/jenkins.yml", ".github/workflows/reusable-jenkins-checks.yml"]
+
+[[check]]
+id = "ci-config"
+name = "CI configuration"
+timeout_minutes = 15
+impact_paths = ["Cargo.toml", ".github", "scripts", "apps", "benchmarks", "test-suit", "virtualization/axvm/tests/guests/virq"]
+command = '''
+python3 scripts/test/check_ci_routing.py
+log=$(mktemp)
+trap 'rm -f "$log"' EXIT
+# Exercise the planner and report modules used directly by Jenkins.
+python3 -m unittest scripts/test/test_ci_impact.py scripts/test/test_ci_suite.py \
+  scripts/test/test_ci_perf_report.py 2>&1 | tee "$log"
+grep -Eq '^Ran [1-9][0-9]* tests? in ' "$log"
+'''

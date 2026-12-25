@@ -1,0 +1,11 @@
+[[check]]
+id = "clippy"
+name = "Clippy"
+command = 'cargo xtask clippy --since "$SINCE_REF" --fallback-full --jobs 4'
+
+[[check]]
+id = "std-tests"
+name = "std tests"
+timeout_minutes = 60
+incremental_command = "cargo xtask test --since \"$SINCE_REF\" --fallback-full"
+command = "cargo xtask test"

@@ -429,6 +429,58 @@ command = "cargo xtask clippy --all"
             base_ref="dev",
         )
 
+    def test_jenkins_trial_only_removes_covered_main_checks(self):
+        context = ci_plan.replace(
+            self.upstream, base_ref="jenkins-test", actor="contributor",
+            jenkins_branch="jenkins-test",
+        )
+        push = ci_plan.replace(context, event_name="push", git_ref="refs/heads/jenkins-test")
+        checks = ci_plan.load_catalog(ci_plan.MAIN_PLAN_MANIFESTS)
+        for event in (context, push):
+            plan = ci_plan._build_main_plan(checks, event)
+            ids = {row["id"] for row in ci_plan._matrix_rows(plan)}
+            self.assertFalse(plan["static_required"])
+            self.assertFalse(plan["workspace_required"])
+            self.assertEqual(ids, {
+                "test-arceos-cpu-orangepi-5-plus",
+                "test-starry-self-hosted-board-aka-00-sg2002",
+                "test-starry-self-hosted-board-jl-lsgd2k10",
+                "test-starry-self-hosted-board-orangepi-5-plus",
+                "test-axvisor-self-hosted-x86-64-svm",
+                "test-axvisor-self-hosted-board-loongson-3a6000-ll-linux",
+                "test-axvisor-self-hosted-board-roc-rk3568-pc-linux",
+                "test-axvisor-self-hosted-board-phytiumpi-linux",
+                "test-orangepi-5-plus-robot-axvisor-guests",
+                "test-orangepi-5-plus-dualguest-robot",
+                "test-orangepi-5-plus-robot-real-axvisor-starryos",
+            })
+        for event in (
+            ci_plan.replace(context, actor="dependabot[bot]"),
+            ci_plan.replace(context, head_repository="fork/tgoskits"),
+            ci_plan.replace(context, base_ref="dev"),
+            ci_plan.replace(push, git_ref="refs/heads/main"),
+            ci_plan.replace(push, repository="fork/tgoskits"),
+            ci_plan.replace(push, event_name="workflow_dispatch"),
+        ):
+            baseline = ci_plan.replace(event, jenkins_branch="")
+            self.assertEqual(ci_plan._build_main_plan(checks, event),
+                             ci_plan._build_main_plan(checks, baseline))
+
+        consumer = next(c for c in checks if c["id"] == "run-clippy")
+        plan = ci_plan._build_main_plan(checks + [dict(consumer, id="new-check")], push)
+        self.assertEqual([r["id"] for r in plan["workspace_matrix"]["include"]], ["new-check"])
+        self.assertEqual([r["id"] for r in plan["static_matrix"]["include"]], ["run-sync-lint"])
+
+        paths = ("test-suit/arceos/cpu/normal/configs/x86_64/x86-pge/qemu.toml",)
+        suite = ci_plan.replace(context, impact=ci_plan.CiImpact(
+            full=False, reason="suite", changed_paths=paths,
+            test_suite_paths=paths, exclusive=True,
+        ))
+        original = ci_plan._build_main_plan(checks, ci_plan.replace(suite, jenkins_branch=""))
+        self.assertEqual([r["template_id"] for r in main_test_rows(original)],
+                         ["test-arceos-cpu-x86-64"])
+        self.assertEqual(ci_plan._matrix_rows(ci_plan._build_main_plan(checks, suite)), [])
+
     def test_main_plan_has_unique_checks_in_required_groups(
         self,
     ) -> None:

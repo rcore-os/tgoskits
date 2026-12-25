@@ -1,0 +1,8 @@
+[[check]]
+id = "api-docs"
+name = "API docs"
+timeout_minutes = 60
+command = '''
+cargo install doc-ratio
+doc-ratio --backend rustdoc --threshold 100 --missing --list scripts/test/ratio-groups.txt
+'''

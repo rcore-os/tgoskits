@@ -1,38 +1,29 @@
-# AIC8800 firmware
+# AIC8800 固件
 
-These are AICSemi vendor firmware blobs for the AIC8800 series Wi-Fi chip
-(MAC firmware, patches, and patch tables). They are **not** committed to this
-repository.
+[构建脚本](../build.rs)在宿主机准备 AICSemi 的 Wi-Fi 固件、补丁和补丁表。[驱动](../src/firmware/mod.rs)通过 `include_bytes!` 嵌入校验后的文件。固件二进制文件不随源码或 crate 发布。
 
-## Provisioning
+## 1. 固件来源
 
-The crate build script resolves the blobs on demand and verifies them
-byte-for-byte against pinned SHA-256 digests before writing them to Cargo's
-`OUT_DIR`. A valid blob already present in `OUT_DIR` is reused. For offline
-builds, put verified blobs in this directory or set `AIC8800_FIRMWARE_DIR` to
-an external cache. 文件清单、摘要和上游版本见 [firmware.sha256](../firmware.sha256)。
-持续集成的公共镜像预装这些文件，自托管测试通过 `tg-xtask` 制品取得相同的固件。
+[固件清单](../firmware.sha256)记录 LicheeRV Nano 使用的上游固件仓库、固定提交和各文件的 SHA-256。驱动构建和 Jenkins 缓存共用这份清单。
 
-## Source
+### 1.1 版本更新
 
-Fetched from the upstream firmware package referenced by the LicheeRV Nano
-buildroot recipe `aic8800-sdio-firmware`:
+清单首行以 `# ` 开头，指定包含上游仓库和完整提交号的下载地址。其余各行使用小写十六进制 SHA-256、两个空格和相对路径。更新提交时需要重新核对这些摘要。
 
-- Repository: <https://github.com/lxowalle/aic8800-sdio-firmware>
-- Pinned commit: `c56f910044cc854d6c553bcb9a644f3bca5a4c38`
+### 1.2 文件名
 
-The `aic8800` crate embeds the following blobs via `include_bytes!`
-(`src/firmware/mod.rs`):
+每个上游路径的末段用作本地文件名，必须唯一且以 `.bin` 结尾。增加或重命名文件时，一并检查驱动中 `firmware_path!` 的引用。
 
-| File | Upstream path |
-|------|---------------|
-| `fmacfw_patch_8800dc_u02.bin` | `aic8800DC/fmacfw_patch_8800dc_u02.bin` |
-| `fmacfw_patch_tbl_8800dc_u02.bin` | `aic8800DC/fmacfw_patch_tbl_8800dc_u02.bin` |
-| `fmacfw_patch_8800dc_h_u02.bin` | `aic8800DC/fmacfw_patch_8800dc_h_u02.bin` |
-| `fmacfw_patch_tbl_8800dc_h_u02.bin` | `aic8800DC/fmacfw_patch_tbl_8800dc_h_u02.bin` |
-| `fmacfw_calib_8800dc_u02.bin` | `aic8800DC/fmacfw_calib_8800dc_u02.bin` |
-| `fmacfw_calib_8800dc_h_u02.bin` | `aic8800DC/fmacfw_calib_8800dc_h_u02.bin` |
-| `fmacfw_patch_8800dc_hbt_u02.bin` | `aic8800DC/fmacfw_patch_8800dc_hbt_u02.bin` |
-| `fmacfw_patch_tbl_8800dc_hbt_u02.bin` | `aic8800DC/fmacfw_patch_tbl_8800dc_hbt_u02.bin` |
-| `fmacfw_calib_8800dc_hbt_u02.bin` | `aic8800DC/fmacfw_calib_8800dc_hbt_u02.bin` |
-| `fmacfw_8800d80_u02.bin` | `aic8800_and_aic8800D80/fmacfw_8800d80_u02.bin` |
+## 2. 离线构建
+
+构建脚本先校验 `OUT_DIR/firmware/` 中的已有文件。缺失或损坏时，依次检查 `AIC8800_FIRMWARE_DIR` 和本目录中的同名文件。所有本地来源都未命中时，默认从清单指定的上游提交下载。
+
+### 2.1 本地缓存
+
+将清单中的文件直接放到本目录，或将 `AIC8800_FIRMWARE_DIR` 指向包含这些文件的目录。设置 `AIC8800_FIRMWARE_OFFLINE=1` 可以禁止构建脚本访问上游。缺少有效固件时，构建会报告对应文件名并退出。
+
+### 2.2 构建缓存
+
+Cargo 跟踪固件清单和 `OUT_DIR` 中实际嵌入的文件。删除或修改输出会触发校验。首次生成或修复文件后，下次构建可能再校验一次，随后输入和产物不变时可复用已有结果。
+
+Jenkins 对可信构建还可以通过 `AIC8800_FIRMWARE_SOCKET` 提供缺项，构建脚本会再次校验返回的内容。

@@ -1,9 +1,9 @@
 use std::{
     fmt, fs,
     future::Future,
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 
 use anyhow::{Context, anyhow, bail};
@@ -13,7 +13,7 @@ use reqwest::{StatusCode, header};
 use sha2::{Digest, Sha256};
 use tokio::{fs as tokio_fs, io::AsyncWriteExt};
 
-const DOWNLOAD_LOCK_STALE_AFTER: Duration = Duration::from_secs(60 * 60 * 2);
+const DOWNLOAD_LOCK_TIMEOUT: Duration = Duration::from_secs(60 * 60 * 2);
 const DOWNLOAD_LOCK_WAIT: Duration = Duration::from_millis(100);
 const DOWNLOAD_MAX_ATTEMPTS: usize = 5;
 #[cfg(not(test))]
@@ -60,7 +60,14 @@ pub(crate) async fn download_file(
     path: &Path,
 ) -> anyhow::Result<()> {
     let _lock = acquire_path_lock(path).await?;
-    with_download_retries(url, || download_file_inner(client, url, path, true)).await
+    with_download_retries(url, || download_file_inner(client, url, path, true)).await?;
+    publish_download(path)
+}
+
+fn publish_download(path: &Path) -> anyhow::Result<()> {
+    let part = part_path(path);
+    fs::rename(&part, path)
+        .with_context(|| format!("failed to publish {} to {}", part.display(), path.display()))
 }
 
 pub(crate) async fn download_file_verified_sha256(
@@ -68,13 +75,13 @@ pub(crate) async fn download_file_verified_sha256(
     url: &str,
     path: &Path,
     expected_sha256: &str,
-) -> anyhow::Result<DownloadOutcome> {
+) -> anyhow::Result<(DownloadOutcome, fs::File)> {
     let _lock = acquire_path_lock(path).await?;
     if path.exists() {
         match file_sha256(path) {
             Ok(actual_sha256) if actual_sha256 == expected_sha256 => {
                 println!("file already exists and passed checksum verification");
-                return Ok(DownloadOutcome::Reused);
+                return Ok((DownloadOutcome::Reused, open_archive(path)?));
             }
             Ok(_) => {
                 println!("existing file checksum mismatch, re-downloading...");
@@ -89,16 +96,25 @@ pub(crate) async fn download_file_verified_sha256(
     }
 
     with_download_retries(url, || download_file_inner(client, url, path, true)).await?;
-    let actual_sha256 = file_sha256(path)?;
+    let part = part_path(path);
+    let actual_sha256 = file_sha256(&part)?;
     if actual_sha256 != expected_sha256 {
-        let _ = tokio_fs::remove_file(path).await;
+        fs::remove_file(&part)
+            .with_context(|| format!("failed to remove invalid download {}", part.display()))?;
         bail!(
             "downloaded file checksum mismatch for {url}: expected {expected_sha256}, got \
              {actual_sha256}"
         );
     }
 
-    Ok(DownloadOutcome::Downloaded)
+    publish_download(path)?;
+    // Open under the lock. Another version with the same filename may replace
+    // the path while this caller is waiting to extract the verified contents.
+    Ok((DownloadOutcome::Downloaded, open_archive(path)?))
+}
+
+fn open_archive(path: &Path) -> anyhow::Result<fs::File> {
+    fs::File::open(path).with_context(|| format!("failed to open {}", path.display()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,8 +148,7 @@ where
 }
 
 pub(crate) fn file_sha256(path: &Path) -> anyhow::Result<String> {
-    let mut file =
-        fs::File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let mut file = open_archive(path)?;
     let mut hasher = Sha256::new();
     let mut buffer = [0; 8192];
 
@@ -218,13 +233,6 @@ async fn download_file_inner(
             .await
             .with_context(|| format!("failed to flush {}", part_path.display()))?;
         drop(file);
-        tokio_fs::rename(&part_path, path).await.with_context(|| {
-            format!(
-                "failed to move downloaded file {} to {}",
-                part_path.display(),
-                path.display()
-            )
-        })?;
         progress.finish_with_message(format!("downloaded {}", path.display()));
         return Ok(());
     }
@@ -291,13 +299,6 @@ async fn download_file_inner(
         .await
         .with_context(|| format!("failed to flush {}", part_path.display()))?;
     drop(file);
-    tokio_fs::rename(&part_path, path).await.with_context(|| {
-        format!(
-            "failed to move downloaded file {} to {}",
-            part_path.display(),
-            path.display()
-        )
-    })?;
     progress.finish_with_message(format!("downloaded {}", path.display()));
     Ok(())
 }
@@ -371,93 +372,39 @@ fn part_path(path: &Path) -> PathBuf {
     path.with_file_name(file_name)
 }
 
-pub(crate) async fn acquire_path_lock(path: &Path) -> anyhow::Result<PathLock> {
-    let lock_path = lock_path(path);
+/// The inode stays in place for queued openers. Closing the handle releases
+/// ownership even if the process exits in another PID namespace.
+pub(crate) struct PathLock {
+    pub(crate) file: fs::File,
+}
 
+pub(crate) async fn acquire_path_lock(path: &Path) -> anyhow::Result<PathLock> {
+    let path = lock_path(path);
+    let file = tokio_fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .await
+        .with_context(|| format!("failed to open lock {}", path.display()))?
+        .into_std()
+        .await;
+    let deadline = tokio::time::Instant::now() + DOWNLOAD_LOCK_TIMEOUT;
     loop {
-        match tokio_fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-            .await
-        {
-            Ok(file) => {
-                write_lock_metadata(file, &lock_path).await?;
-                return Ok(PathLock { path: lock_path });
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                if recoverable_lock(&lock_path).await.unwrap_or(false) {
-                    let _ = tokio_fs::remove_file(&lock_path).await;
-                    continue;
+        match file.try_lock() {
+            Ok(()) => return Ok(PathLock { file }),
+            Err(fs::TryLockError::WouldBlock) => {
+                if tokio::time::Instant::now() >= deadline {
+                    bail!("timed out waiting for lock {}", path.display());
                 }
                 tokio::time::sleep(DOWNLOAD_LOCK_WAIT).await;
             }
-            Err(err) => {
-                return Err(err)
-                    .with_context(|| format!("failed to acquire lock {}", lock_path.display()));
+            Err(fs::TryLockError::Error(err)) => {
+                return Err(err).with_context(|| format!("failed to lock {}", path.display()));
             }
         }
     }
-}
-
-async fn write_lock_metadata(file: tokio_fs::File, lock_path: &Path) -> anyhow::Result<()> {
-    let mut file = file.into_std().await;
-    writeln!(file, "pid={}", std::process::id())
-        .with_context(|| format!("failed to write lock metadata to {}", lock_path.display()))?;
-    file.flush()
-        .with_context(|| format!("failed to flush lock metadata to {}", lock_path.display()))?;
-    Ok(())
-}
-
-async fn recoverable_lock(path: &Path) -> anyhow::Result<bool> {
-    if let Some(pid) = read_lock_pid(path).await?
-        && !process_is_running(pid)
-    {
-        return Ok(true);
-    }
-
-    stale_lock(path).await
-}
-
-async fn read_lock_pid(path: &Path) -> anyhow::Result<Option<u32>> {
-    let contents = match tokio_fs::read_to_string(path).await {
-        Ok(contents) => contents,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err(err).with_context(|| format!("failed to read lock {}", path.display()));
-        }
-    };
-
-    Ok(contents.lines().find_map(|line| {
-        line.strip_prefix("pid=")
-            .and_then(|pid| pid.trim().parse::<u32>().ok())
-    }))
-}
-
-fn process_is_running(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        Path::new("/proc").join(pid.to_string()).exists()
-    }
-
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        true
-    }
-}
-
-async fn stale_lock(path: &Path) -> anyhow::Result<bool> {
-    let modified = tokio_fs::metadata(path)
-        .await
-        .with_context(|| format!("failed to read metadata for {}", path.display()))?
-        .modified()
-        .with_context(|| format!("failed to read mtime for {}", path.display()))?;
-    Ok(lock_age(modified).is_some_and(|age| age >= DOWNLOAD_LOCK_STALE_AFTER))
-}
-
-fn lock_age(modified: SystemTime) -> Option<Duration> {
-    SystemTime::now().duration_since(modified).ok()
 }
 
 fn progress_bar(total_size: Option<u64>, path: &Path) -> ProgressBar {
@@ -481,16 +428,6 @@ fn progress_bar(total_size: Option<u64>, path: &Path) -> ProgressBar {
             progress.enable_steady_tick(std::time::Duration::from_millis(100));
             progress
         }
-    }
-}
-
-pub(crate) struct PathLock {
-    path: PathBuf,
-}
-
-impl Drop for PathLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
     }
 }
 
