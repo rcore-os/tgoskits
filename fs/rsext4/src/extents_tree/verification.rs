@@ -3,7 +3,9 @@
 use vstd::prelude::*;
 
 #[cfg(verus_only)]
-use super::ExtentNode;
+use super::{ExtentNode, ExtentRun};
+#[cfg(verus_only)]
+use crate::Ext4Result;
 #[cfg(verus_only)]
 use crate::disknode::{Ext4Extent, Ext4ExtentHeader, Ext4ExtentIdx};
 #[cfg(verus_only)]
@@ -11,6 +13,628 @@ use crate::endian::verification::{le_u16_at, le_u32_at};
 
 verus! {
 
+/// Recursive abstract view of a complete extent tree.
+#[cfg(verus_only)]
+pub enum ExtentTreeModel {
+    /// Leaf node with its decoded entries.
+    Leaf {
+        /// On-disk extent-tree header.
+        header: Ext4ExtentHeader,
+        /// Leaf extents.
+        extents: Seq<Ext4Extent>,
+    },
+    /// Internal node with its decoded child indices and child models.
+    Index {
+        /// On-disk extent-tree header.
+        header: Ext4ExtentHeader,
+        /// Index entries.
+        entries: Seq<Ext4ExtentIdx>,
+        /// Child models aligned with `entries`.
+        children: Seq<ExtentTreeModel>,
+    },
+}
+
+pub open spec fn dummy_extent_header() -> Ext4ExtentHeader {
+    Ext4ExtentHeader {
+        eh_magic: 0,
+        eh_entries: 0,
+        eh_max: 0,
+        eh_depth: 0,
+        eh_generation: 0,
+    }
+}
+
+pub open spec fn dummy_extent_index() -> Ext4ExtentIdx {
+    Ext4ExtentIdx {
+        ei_block: 0,
+        ei_leaf_lo: 0,
+        ei_leaf_hi: 0,
+        ei_unused: 0,
+    }
+}
+
+/// Local agreement between a parsed node and its abstract model.
+pub open spec fn node_matches_model(node: &ExtentNode, model: ExtentTreeModel) -> bool {
+    match (node, model) {
+        (
+            ExtentNode::Leaf { header, entries },
+            ExtentTreeModel::Leaf { header: model_header, extents: model_entries },
+        ) => header == model_header && entries@ == model_entries,
+        (
+            ExtentNode::Index { header, entries },
+            ExtentTreeModel::Index { header: model_header, entries: model_entries, children },
+        ) => header == model_header && entries@ == model_entries
+            && children.len() == entries@.len(),
+        _ => false,
+    }
+}
+
+pub open spec fn node_header_depth(node: &ExtentNode) -> u16 {
+    match node {
+        ExtentNode::Leaf { header, .. } => header.eh_depth,
+        ExtentNode::Index { header, .. } => header.eh_depth,
+    }
+}
+
+/// Recursion fuel of one node: its depth plus the node itself.
+pub open spec fn node_fuel(node: &ExtentNode) -> nat {
+    node_header_depth(node) as nat + 1
+}
+
+pub open spec fn model_header(model: ExtentTreeModel) -> Ext4ExtentHeader {
+    match model {
+        ExtentTreeModel::Leaf { header, .. } => header,
+        ExtentTreeModel::Index { header, .. } => header,
+    }
+}
+
+pub open spec fn model_depth(model: ExtentTreeModel) -> nat {
+    model_header(model).eh_depth as nat
+}
+
+pub open spec fn model_index_entries(model: ExtentTreeModel) -> Seq<Ext4ExtentIdx> {
+    match model {
+        ExtentTreeModel::Index { entries, .. } => entries,
+        ExtentTreeModel::Leaf { .. } => Seq::empty(),
+    }
+}
+
+pub open spec fn model_index_children(model: ExtentTreeModel) -> Seq<ExtentTreeModel> {
+    match model {
+        ExtentTreeModel::Index { children, .. } => children,
+        ExtentTreeModel::Leaf { .. } => Seq::empty(),
+    }
+}
+
+pub open spec fn model_index_entry(model: ExtentTreeModel, i: int) -> Ext4ExtentIdx {
+    let entries = model_index_entries(model);
+    if 0 <= i < entries.len() {
+        entries[i]
+    } else {
+        dummy_extent_index()
+    }
+}
+
+pub open spec fn model_index_child(model: ExtentTreeModel, i: int) -> ExtentTreeModel {
+    let children = model_index_children(model);
+    if 0 <= i < children.len() {
+        children[i]
+    } else {
+        ExtentTreeModel::Leaf {
+            header: dummy_extent_header(),
+            extents: Seq::empty(),
+        }
+    }
+}
+
+pub open spec fn model_index_depth(model: ExtentTreeModel) -> u16 {
+    model_header(model).eh_depth
+}
+
+/// Depth passed to the reader for the children of an index node model.
+pub open spec fn model_child_depth(model: ExtentTreeModel) -> u16 {
+    let depth = model_index_depth(model);
+    if depth > 0 {
+        (depth as int - 1) as u16
+    } else {
+        0u16
+    }
+}
+
+pub open spec fn leaf_extent_bounded(
+    ext: Ext4Extent,
+    lower: Option<u32>,
+    upper: Option<u32>,
+) -> bool {
+    (match lower {
+        Some(bound) => ext.ee_block >= bound,
+        None => true,
+    }) && (match upper {
+        Some(bound) => crate::verification::extent_logical_end(ext) <= bound as int,
+        None => true,
+    })
+}
+
+pub open spec fn model_valid_at(
+    model: ExtentTreeModel,
+    fuel: nat,
+    lower: Option<u32>,
+    upper: Option<u32>,
+) -> bool
+    decreases fuel,
+{
+    if fuel == 0 {
+        false
+    } else {
+        match model {
+            ExtentTreeModel::Leaf { header, extents } => {
+                header.eh_depth == 0
+                    && header.eh_depth as nat + 1 == fuel
+                    && crate::verification::leaf_entries_ordered_nonoverlapping(extents)
+                    && match lower {
+                        Some(bound) => extents.len() > 0 && extents[0].ee_block == bound,
+                        None => true,
+                    }
+                    && forall|i: int|
+                        0 <= i < extents.len() ==> #[trigger] leaf_extent_bounded(
+                            extents[i],
+                            lower,
+                            upper,
+                        )
+            }
+            ExtentTreeModel::Index { header, entries, children } => {
+                header.eh_depth > 0
+                    && header.eh_depth as nat + 1 == fuel
+                    && 0 < entries.len()
+                    && entries.len() == children.len()
+                    && crate::verification::index_entries_strictly_increasing(entries)
+                    && match lower {
+                        Some(bound) => entries[0].ei_block == bound,
+                        None => true,
+                    }
+                    && forall|i: int|
+                        0 <= i < children.len() ==> model_valid_at(
+                            children[i],
+                            (fuel - 1) as nat,
+                            Some(entries[i].ei_block),
+                            if i + 1 < entries.len() {
+                                Some(entries[i + 1].ei_block)
+                            } else {
+                                upper
+                            },
+                        )
+            }
+        }
+    }
+}
+
+pub open spec fn model_valid(model: ExtentTreeModel) -> bool {
+    model_valid_at(model, model_depth(model) + 1, None, None)
+}
+
+/// Search result predicted only for successful leaf/index outcomes.
+pub(crate) open spec fn model_find_ok(
+    model: ExtentTreeModel,
+    fuel: nat,
+    lblock: u32,
+    opt: Option<Ext4Extent>,
+) -> bool
+    decreases fuel,
+{
+    if fuel == 0 {
+        false
+    } else {
+        match model {
+            ExtentTreeModel::Leaf { extents, .. } => match opt {
+                Some(ext) => exists|i: int|
+                    0 <= i < extents.len() && extents[i] == ext
+                        && crate::verification::extent_maps_block(ext, lblock)
+                        && crate::verification::extent_end_representable(ext)
+                        && (forall|j: int|
+                            0 <= j < i ==> crate::verification::extent_end_representable(
+                                extents[j],
+                            ) && !crate::verification::extent_maps_block(extents[j], lblock)),
+                None => forall|j: int|
+                    0 <= j < extents.len() ==> crate::verification::extent_end_representable(
+                        extents[j],
+                    ) && !crate::verification::extent_maps_block(extents[j], lblock),
+            },
+            ExtentTreeModel::Index { entries, children, .. } => exists|chosen: int|
+                crate::verification::selected_child_index(entries, lblock, chosen)
+                    && 0 <= chosen < children.len()
+                    && model_find_ok(children[chosen], (fuel - 1) as nat, lblock, opt),
+        }
+    }
+}
+
+/// Tree-relative reader compatibility: every successful read of a child of
+/// this model yields a node matching that child model, and every child of the
+/// whole subtree stays compatible. Read failures stay unconstrained, so no
+/// reader is assumed infallible.
+#[verifier::prophetic]
+pub open spec fn reads_children_of<C, F>(
+    read: &F,
+    model: ExtentTreeModel,
+    fuel: nat,
+) -> bool
+where
+    F: Fn(C, Ext4ExtentIdx, u16) -> (C, Ext4Result<ExtentNode>),
+    decreases fuel,
+{
+    fuel > 0 && forall|i: int|
+        0 <= i < model_index_children(model).len() ==> (
+            #[trigger] model_index_child(model, i) == model_index_children(model)[i]
+                && (forall|c: C| #[trigger] read.requires((
+                    c,
+                    model_index_entry(model, i),
+                    model_child_depth(model),
+                )))
+                && (forall|c: C, c2: C, child_res: Ext4Result<ExtentNode>|
+                    #[trigger] read.ensures((
+                        c,
+                        model_index_entry(model, i),
+                        model_child_depth(model),
+                    ), (c2, child_res)) ==> match child_res {
+                        Ok(child) => node_matches_model(&child, model_index_child(model, i))
+                            && model_valid(model_index_child(model, i))
+                            && node_header_depth(&child) == model_child_depth(model)
+                            && reads_children_of(
+                                read,
+                                model_index_child(model, i),
+                                (fuel - 1) as nat,
+                            ),
+                        Err(_) => true,
+                    })
+        )
+}
+
+/// A tree-compatible reader accepts any state for a modelled child.
+pub proof fn lemma_child_read_requires<C, F>(
+    read: &F,
+    model: ExtentTreeModel,
+    i: int,
+    fuel: nat,
+    c: C,
+)
+where
+    F: Fn(C, Ext4ExtentIdx, u16) -> (C, Ext4Result<ExtentNode>),
+    requires
+        reads_children_of(read, model, fuel),
+        0 <= i < model_index_entries(model).len(),
+        0 <= i < model_index_children(model).len(),
+    ensures
+        read.requires((c, model_index_entry(model, i), model_child_depth(model))),
+{
+    assert(model_index_child(model, i) == model_index_children(model)[i]);
+    assert(read.requires((c, model_index_entry(model, i), model_child_depth(model))));
+}
+
+/// A successful read of a modelled child yields that child model.
+pub proof fn lemma_child_read_ok<C, F>(
+    read: &F,
+    model: ExtentTreeModel,
+    i: int,
+    fuel: nat,
+    c: C,
+    c2: C,
+    child: ExtentNode,
+)
+where
+    F: Fn(C, Ext4ExtentIdx, u16) -> (C, Ext4Result<ExtentNode>),
+    requires
+        reads_children_of(read, model, fuel),
+        0 <= i < model_index_entries(model).len(),
+        0 <= i < model_index_children(model).len(),
+        read.ensures(
+            (c, model_index_entry(model, i), model_child_depth(model)),
+            (c2, crate::Ext4Result::Ok(child)),
+        ),
+    ensures
+        node_matches_model(&child, model_index_child(model, i)),
+        model_valid(model_index_child(model, i)),
+        node_header_depth(&child) == model_child_depth(model),
+        reads_children_of(read, model_index_child(model, i), (fuel - 1) as nat),
+{
+    assert(model_index_child(model, i) == model_index_children(model)[i]);
+    assert(read.ensures(
+        (c, model_index_entry(model, i), model_child_depth(model)),
+        (c2, crate::Ext4Result::Ok(child)),
+    ));
+}
+
+/// Execution relation of one recursive lookup over the real node tree: it
+/// pins the selected child, the actual reader call, the returned error value
+/// and the state threading, and requires an exact leaf result.
+#[verifier::prophetic]
+pub(crate) open spec fn node_find_exec<C, F>(
+    read: &F,
+    node: &ExtentNode,
+    fuel: nat,
+    lblock: u32,
+    state_in: C,
+    state_out: C,
+    result: Ext4Result<Option<Ext4Extent>>,
+) -> bool
+where
+    F: Fn(C, Ext4ExtentIdx, u16) -> (C, Ext4Result<ExtentNode>),
+    decreases fuel,
+{
+    fuel > 0 && match node {
+        ExtentNode::Leaf { entries, .. } => state_out == state_in
+            && crate::verification::find_in_leaf_result(entries@, lblock, result),
+        ExtentNode::Index { header, entries } => exists|chosen: usize, state1: C, child_res: Ext4Result<
+            ExtentNode,
+        >|
+            header.eh_depth > 0
+                && crate::verification::select_child_index_result(entries@, lblock, chosen)
+                && read.requires((
+                    state_in,
+                    entries@[chosen as int],
+                    (header.eh_depth as int - 1) as u16,
+                ))
+                && #[trigger] read.ensures(
+                    (
+                        state_in,
+                        entries@[chosen as int],
+                        (header.eh_depth as int - 1) as u16,
+                    ),
+                    (state1, child_res),
+                )
+                && match child_res {
+                    Ok(child) => node_header_depth(&child) == (header.eh_depth as int - 1) as u16
+                        && node_find_exec(
+                            read,
+                            &child,
+                            (fuel - 1) as nat,
+                            lblock,
+                            state1,
+                            state_out,
+                            result,
+                        ),
+                    Err(err) => state_out == state1 && result == crate::Ext4Result::Err(err),
+                },
+    }
+}
+
+/// The single initialized run produced by clipping one leaf extent.
+pub(crate) open spec fn clipped_run_value(
+    ext: Ext4Extent,
+    start_lbn: u32,
+    end_lbn: u32,
+) -> Option<ExtentRun> {
+    if exists|run: ExtentRun|
+        #[trigger] crate::verification::initialized_run_matches(ext, start_lbn, end_lbn, run)
+    {
+        Some(choose|run: ExtentRun|
+            #[trigger] crate::verification::initialized_run_matches(ext, start_lbn, end_lbn, run))
+    } else {
+        None
+    }
+}
+
+/// Clipping one leaf extent determines at most one run.
+pub(crate) proof fn lemma_initialized_run_matches_unique(
+    ext: Ext4Extent,
+    start_lbn: u32,
+    end_lbn: u32,
+    a: ExtentRun,
+    b: ExtentRun,
+)
+    requires
+        crate::verification::initialized_run_matches(ext, start_lbn, end_lbn, a),
+        crate::verification::initialized_run_matches(ext, start_lbn, end_lbn, b),
+    ensures
+        a == b,
+{
+    assert(a.logical_start == b.logical_start);
+    assert(a.len == b.len);
+    assert(crate::verification::absolute_bn_raw(a.physical_start)
+        == crate::verification::absolute_bn_raw(b.physical_start));
+    crate::bmalloc::lemma_absolute_bn_raw_ext_equal(a.physical_start, b.physical_start);
+    assert(a.physical_start == b.physical_start);
+}
+
+/// A clipped run is exactly the modeled run value.
+pub(crate) proof fn lemma_clipped_run_value_some(
+    ext: Ext4Extent,
+    start_lbn: u32,
+    end_lbn: u32,
+    run: ExtentRun,
+)
+    requires
+        crate::verification::initialized_run_matches(ext, start_lbn, end_lbn, run),
+    ensures
+        clipped_run_value(ext, start_lbn, end_lbn) == Some(run),
+{
+    assert(exists|r: ExtentRun|
+        #[trigger] crate::verification::initialized_run_matches(ext, start_lbn, end_lbn, r));
+    let chosen = choose|r: ExtentRun|
+        #[trigger] crate::verification::initialized_run_matches(ext, start_lbn, end_lbn, r);
+    assert(crate::verification::initialized_run_matches(ext, start_lbn, end_lbn, chosen));
+    lemma_initialized_run_matches_unique(ext, start_lbn, end_lbn, chosen, run);
+}
+
+/// A clipped-away valid leaf extent contributes no run.
+pub(crate) proof fn lemma_clipped_run_value_none_from_result(
+    ext: Ext4Extent,
+    start_lbn: u32,
+    end_lbn: u32,
+)
+    requires
+        crate::verification::leaf_entry_valid(ext),
+        crate::verification::initialized_run_result(
+            ext,
+            start_lbn,
+            end_lbn,
+            crate::Ext4Result::Ok(None),
+        ),
+    ensures
+        clipped_run_value(ext, start_lbn, end_lbn) == None,
+{
+    assert forall|run: ExtentRun|
+        !#[trigger] crate::verification::initialized_run_matches(ext, start_lbn, end_lbn, run)
+    by {
+        if crate::verification::initialized_run_matches(ext, start_lbn, end_lbn, run) {
+            let logical_start = if ext.ee_block > start_lbn {
+                ext.ee_block
+            } else {
+                start_lbn
+            };
+            let inclusive_end = crate::verification::extent_logical_end(ext) - 1;
+            let logical_end = if inclusive_end < end_lbn as int {
+                inclusive_end as u32
+            } else {
+                end_lbn
+            };
+            assert(crate::verification::extent_len(ext) > 0);
+            assert(!crate::verification::extent_raw_is_unwritten(ext.ee_len));
+            assert(crate::verification::extent_end_representable(ext));
+            assert(run.logical_start == logical_start);
+            assert((logical_start as int) <= (logical_end as int));
+            if crate::verification::extent_logical_end(ext) - 1 < start_lbn as int {
+                assert(inclusive_end < start_lbn as int);
+                assert(inclusive_end < end_lbn as int);
+                assert(0 <= inclusive_end);
+                assert(inclusive_end < 0x1_0000_0000);
+                assert(logical_end as int == inclusive_end);
+                assert(logical_start as int >= start_lbn as int);
+                assert(!((logical_start as int) <= (logical_end as int)));
+            } else {
+                assert(ext.ee_block > end_lbn);
+                assert(logical_start == ext.ee_block);
+                assert(logical_end <= end_lbn);
+                assert(!((logical_start as int) <= (logical_end as int)));
+            }
+        }
+    }
+}
+
+/// Runs contributed by the first `n` entries of an ordered leaf.
+pub(crate) open spec fn clipped_runs_prefix(
+    entries: Seq<Ext4Extent>,
+    start_lbn: u32,
+    end_lbn: u32,
+    n: nat,
+) -> Seq<ExtentRun>
+    decreases n,
+{
+    if n == 0 {
+        Seq::empty()
+    } else {
+        let prev = clipped_runs_prefix(entries, start_lbn, end_lbn, (n - 1) as nat);
+        match clipped_run_value(entries[(n - 1) as int], start_lbn, end_lbn) {
+            Some(run) => prev.push(run),
+            None => prev,
+        }
+    }
+}
+
+/// Runs contributed by every entry of an ordered leaf.
+pub(crate) open spec fn clipped_runs(
+    entries: Seq<Ext4Extent>,
+    start_lbn: u32,
+    end_lbn: u32,
+) -> Seq<ExtentRun> {
+    clipped_runs_prefix(entries, start_lbn, end_lbn, entries.len())
+}
+
+/// Logical range owned by index entry `k`, matching `child_index_range`.
+pub open spec fn child_range_spec(entries: Seq<Ext4ExtentIdx>, k: int) -> (u32, u32) {
+    if 0 <= k < entries.len() {
+        let start = entries[k].ei_block;
+        let end = if k + 1 < entries.len() {
+            (entries[k + 1].ei_block as int - 1) as u32
+        } else {
+            u32::MAX
+        };
+        (start, end)
+    } else {
+        (0u32, u32::MAX)
+    }
+}
+
+/// The production child range equals the modeled child range.
+pub(crate) proof fn lemma_child_index_range_matches_spec(
+    entries: Seq<Ext4ExtentIdx>,
+    index: usize,
+    start: u32,
+    end: u32,
+)
+    requires
+        crate::verification::child_index_range_result(entries, index, start, end),
+    ensures
+        (start, end) == child_range_spec(entries, index as int),
+{
+}
+
+/// Fuel used when collecting runs from a node model.
+pub open spec fn model_collect_fuel(model: ExtentTreeModel) -> nat {
+    model_depth(model) + 1
+}
+
+/// Fuel used when collecting runs from the children of a node model.
+pub open spec fn model_collect_children_fuel(model: ExtentTreeModel) -> nat {
+    model_depth(model)
+}
+
+/// Runs collected from one node model, in child order, with pruned children
+/// contributing nothing.
+pub(crate) open spec fn model_collect_runs(
+    model: ExtentTreeModel,
+    fuel: nat,
+    start_lbn: u32,
+    end_lbn: u32,
+) -> Seq<ExtentRun>
+    decreases fuel, 0nat,
+{
+    if fuel == 0 || start_lbn > end_lbn {
+        Seq::empty()
+    } else {
+        match model {
+            ExtentTreeModel::Leaf { extents, .. } => clipped_runs(extents, start_lbn, end_lbn),
+            ExtentTreeModel::Index { entries, children, .. } => model_collect_children_prefix(
+                entries,
+                children,
+                children.len(),
+                (fuel - 1) as nat,
+                start_lbn,
+                end_lbn,
+            ),
+        }
+    }
+}
+
+/// Runs collected from the first `upto` children of an index node model.
+pub(crate) open spec fn model_collect_children_prefix(
+    entries: Seq<Ext4ExtentIdx>,
+    children: Seq<ExtentTreeModel>,
+    upto: nat,
+    fuel: nat,
+    start_lbn: u32,
+    end_lbn: u32,
+) -> Seq<ExtentRun>
+    decreases fuel, upto,
+{
+    if fuel == 0 || upto == 0 || upto > children.len() || upto > entries.len() {
+        Seq::empty()
+    } else {
+        let k = (upto - 1) as int;
+        let prev = model_collect_children_prefix(
+            entries,
+            children,
+            (upto - 1) as nat,
+            fuel,
+            start_lbn,
+            end_lbn,
+        );
+        let (child_start, child_end) = child_range_spec(entries, k);
+        if child_end < start_lbn || child_start > end_lbn {
+            prev
+        } else {
+            prev + model_collect_runs(children[k], fuel, start_lbn, end_lbn)
+        }
+    }
+}
 /// Number of entries stored in a parsed extent-tree node.
 pub open spec fn node_entries_len(node: &ExtentNode) -> int {
     match node {
@@ -384,7 +1008,29 @@ pub proof fn lemma_decoded_leaf_layout_equiv(
                 assert(entries[i] == decoded_leaf_extent(bytes, 12 + 12 * i));
             }
         }
-        assert(decoded_leaf_entries_valid(bytes, count));
+        assert(decoded_leaf_entries_valid(bytes, count)) by {
+            assert forall|i: int|
+                0 <= i < count implies #[trigger] crate::verification::leaf_entry_valid(
+                    decoded_leaf_extent(bytes, 12 + 12 * i),
+                ) && (forall|j: int|
+                    0 <= j < i ==> #[trigger] decoded_leaf_pair_ordered(bytes, j, i))
+            by {
+                assert(crate::verification::leaf_entry_valid(entries[i]));
+                assert(entries[i] == decoded_leaf_extent(bytes, 12 + 12 * i));
+                assert(crate::verification::leaf_entry_valid(
+                    decoded_leaf_extent(bytes, 12 + 12 * i),
+                ));
+                assert forall|j: int|
+                    0 <= j < i implies decoded_leaf_pair_ordered(bytes, j, i)
+                by {
+                    assert(entries[j].ee_block as int
+                            + crate::verification::extent_len(entries[j]) as int
+                        <= entries[i].ee_block as int);
+                    assert(entries[j] == decoded_leaf_extent(bytes, 12 + 12 * j));
+                    assert(entries[i] == decoded_leaf_extent(bytes, 12 + 12 * i));
+                };
+            };
+        };
     }
 }
 

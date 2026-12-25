@@ -183,6 +183,16 @@ impl AbsoluteBN {
     }
 }
 
+/// Equal raw block numbers denote the same absolute block number.
+pub proof fn lemma_absolute_bn_raw_ext_equal(a: AbsoluteBN, b: AbsoluteBN)
+    requires
+        a.raw_spec() == b.raw_spec(),
+    ensures
+        a == b,
+{
+    assert(a.0 == b.0);
+}
+
 }
 
 impl From<u32> for AbsoluteBN {
