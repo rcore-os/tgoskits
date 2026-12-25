@@ -444,6 +444,7 @@ mod tests {
         git(root, &["init", "-q"]);
         git(root, &["config", "user.name", "Verify Test"]);
         git(root, &["config", "user.email", "verify@example.invalid"]);
+        git(root, &["config", "commit.gpgsign", "false"]);
     }
 
     fn commit_all(root: &Path, message: &str) {

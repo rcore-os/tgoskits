@@ -12,7 +12,6 @@ from typing import Iterable
 STD_CRATES_CSV = Path("scripts/test/std_crates.csv")
 
 EXCLUDED_PACKAGE_NAMES = {
-    "tg-xtask": "tooling package",
     "arm_vcpu": "host-incompatible architecture-specific package",
     "riscv_vcpu": "host-incompatible architecture-specific package",
     "axvisor": "bare-metal application package",
