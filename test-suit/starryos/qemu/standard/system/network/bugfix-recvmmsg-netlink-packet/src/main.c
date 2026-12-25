@@ -24,8 +24,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <arpa/inet.h>
+#include <signal.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
+#include <net/if.h>
+#include <net/if_arp.h>
+#include <netinet/if_ether.h>
+#include <netpacket/packet.h>
 
 #ifndef AF_NETLINK
 #define AF_NETLINK 16
@@ -39,6 +47,16 @@
 #define NLM_F_REQUEST 0x01
 #define NLMSG_ERROR 2
 #define RTM_GETROUTE 26
+
+#ifndef MSG_DONTWAIT
+#define MSG_DONTWAIT 0x40
+#endif
+#ifndef MSG_WAITFORONE
+#define MSG_WAITFORONE 0x10000
+#endif
+#ifndef ETH_P_ARP
+#define ETH_P_ARP 0x0806
+#endif
 
 #define NLMSG_ALIGNTO 4U
 #define NLMSG_ALIGN(len) (((len) + NLMSG_ALIGNTO - 1) & ~(NLMSG_ALIGNTO - 1))
@@ -133,6 +151,144 @@ static int recvmmsg_bad_header_errno(int fd)
     int err = (ret < 0) ? errno : 0;
     munmap(area, (size_t)page);
     return err;
+}
+
+/* Runs `body` in a child and waits at most ~3s for it. Returns the child's
+ * exit code, or -1 when the child was still blocked and got killed. In-test
+ * bounding keeps a regression that blocks forever from hanging the QEMU
+ * session (review 6489778561 asks for bounded waits). */
+static int run_bounded(int (*body)(void))
+{
+    pid_t child = fork();
+    if (child < 0) {
+        return -2;
+    }
+    if (child == 0) {
+        _exit(body());
+    }
+    for (int i = 0; i < 3; ++i) {
+        int status = 0;
+        pid_t got = waitpid(child, &status, WNOHANG);
+        if (got == child) {
+            return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        }
+        sleep(1);
+    }
+    kill(child, SIGKILL);
+    {
+        int status = 0;
+        waitpid(child, &status, 0);
+    }
+    return -1;
+}
+
+/* Empty AF_PACKET queue receive; exits 0 iff the call returns -1/EAGAIN. */
+static int empty_queue_recvmmsg(int flags, int nonblock)
+{
+    int fd = socket(AF_PACKET, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        return 2;
+    }
+    if (nonblock) {
+        int on = 1;
+        if (ioctl(fd, FIONBIO, &on) != 0) {
+            close(fd);
+            return 2;
+        }
+    }
+    struct mmsghdr mmsg;
+    char buf[64];
+    struct iovec iov;
+    iov.iov_base = buf;
+    iov.iov_len = sizeof buf;
+    memset(&mmsg, 0, sizeof mmsg);
+    mmsg.msg_hdr.msg_iov = &iov;
+    mmsg.msg_hdr.msg_iovlen = 1;
+    errno = 0;
+    ssize_t r = recvmmsg(fd, &mmsg, 1, flags, NULL);
+    close(fd);
+    return (r == -1 && errno == EAGAIN) ? 0 : 1;
+}
+
+static int body_dontwait_blocking(void)
+{
+    return empty_queue_recvmmsg(MSG_DONTWAIT, 0);
+}
+
+static int body_nonblock_fd(void)
+{
+    return empty_queue_recvmmsg(0, 1);
+}
+
+/* One controlled AF_PACKET datagram via the packet-arping fixture: an ARP
+ * request for the modeled gateway is answered with exactly one reply. Then a
+ * vlen=2 MSG_WAITFORONE batch must return 1 without waiting for slot 2.
+ * Exits 0 iff the batch returns exactly 1. */
+static int body_waitforone_batch(void)
+{
+    int fd = socket(AF_PACKET, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        return 2;
+    }
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof ifr);
+    strncpy(ifr.ifr_name, "eth0", IFNAMSIZ - 1);
+    if (ioctl(fd, SIOCGIFINDEX, &ifr) != 0) {
+        close(fd);
+        return 2;
+    }
+    struct sockaddr_ll local;
+    memset(&local, 0, sizeof local);
+    local.sll_family = AF_PACKET;
+    local.sll_protocol = htons(ETH_P_ARP);
+    local.sll_ifindex = ifr.ifr_ifindex;
+    if (bind(fd, (struct sockaddr *)&local, sizeof local) != 0) {
+        close(fd);
+        return 2;
+    }
+    socklen_t local_len = sizeof local;
+    if (getsockname(fd, (struct sockaddr *)&local, &local_len) != 0) {
+        close(fd);
+        return 2;
+    }
+    unsigned char request[28];
+    memset(request, 0, sizeof request);
+    request[1] = 0x01;
+    request[2] = 0x08;
+    request[3] = 0x00;
+    request[4] = 6;
+    request[5] = 4;
+    request[7] = 0x01;
+    memcpy(&request[8], local.sll_addr, 6);
+    request[14] = 10;
+    request[15] = 0;
+    request[16] = 2;
+    request[17] = 15;
+    request[24] = 10;
+    request[25] = 0;
+    request[26] = 2;
+    request[27] = 2;
+    struct sockaddr_ll peer = local;
+    memset(peer.sll_addr, 0xff, 6);
+    if (sendto(fd, request, sizeof request, 0, (struct sockaddr *)&peer,
+               sizeof peer) != (ssize_t)sizeof request) {
+        close(fd);
+        return 2;
+    }
+    struct mmsghdr mmsg[2];
+    char bufs[2][256];
+    struct iovec iov[2];
+    memset(mmsg, 0, sizeof mmsg);
+    for (int i = 0; i < 2; ++i) {
+        iov[i].iov_base = bufs[i];
+        iov[i].iov_len = sizeof bufs[i];
+        mmsg[i].msg_hdr.msg_iov = &iov[i];
+        mmsg[i].msg_hdr.msg_iovlen = 1;
+    }
+    errno = 0;
+    ssize_t ret = recvmmsg(fd, mmsg, 2, MSG_WAITFORONE, NULL);
+    close(fd);
+    return ret == 1 ? 0 : 1;
 }
 
 int main(void)
@@ -258,6 +414,93 @@ int main(void)
         }
     } else {
         check(0, "queue ack 7 for the clean receive", "send failed");
+    }
+
+    /* 6. F-002 lock: a non-socket file descriptor reports ENOTSOCK before
+     *    any userspace copy (Linux classifies the one looked-up file). */
+    {
+        int fds[2];
+        if (pipe(fds) == 0) {
+            errno = recvmmsg_bad_header_errno(fds[0]);
+            snprintf(detail, sizeof detail, "errno=%d (want ENOTSOCK=%d)",
+                     errno, ENOTSOCK);
+            check(errno == ENOTSOCK,
+                  "non-socket fd reports ENOTSOCK before the message copy",
+                  detail);
+            close(fds[0]);
+            close(fds[1]);
+        } else {
+            check(0, "pipe for the non-socket descriptor", "pipe failed");
+        }
+    }
+
+    /* 7. F-002 lock: the batch dispatches both messages through the one
+     *    resolved object — two queued acks, one recvmmsg batch, both read. */
+    if (send_ack_request(netlink, 10) && send_ack_request(netlink, 11)) {
+        struct mmsghdr mmsg[2];
+        struct iovec batch_iov[2];
+        char batch_buf[2][512];
+        memset(mmsg, 0, sizeof mmsg);
+        for (int i = 0; i < 2; ++i) {
+            batch_iov[i].iov_base = batch_buf[i];
+            batch_iov[i].iov_len = sizeof batch_buf[i];
+            mmsg[i].msg_hdr.msg_iov = &batch_iov[i];
+            mmsg[i].msg_hdr.msg_iovlen = 1;
+        }
+        errno = 0;
+        ssize_t ret = recvmmsg(netlink, mmsg, 2, MSG_WAITFORONE, NULL);
+        snprintf(detail, sizeof detail, "ret=%zd errno=%d (want 2)", ret,
+                 errno);
+        check(ret == 2, "one-object dispatch reads a two-message batch",
+              detail);
+        if (ret == 2) {
+            struct nlmsghdr_local h0;
+            struct nlmsghdr_local h1;
+            memcpy(&h0, batch_buf[0], sizeof h0);
+            memcpy(&h1, batch_buf[1], sizeof h1);
+            snprintf(detail, sizeof detail, "seq=%u,%u (want 10,11)", h0.nlmsg_seq,
+                     h1.nlmsg_seq);
+            check(h0.nlmsg_seq == 10 && h1.nlmsg_seq == 11,
+                  "batch messages come from the queued acks in order", detail);
+        }
+    } else {
+        check(0, "queue acks 10 and 11 for the batch", "send failed");
+    }
+
+    /* 8. F-001: MSG_DONTWAIT on a blocking AF_PACKET fd must return EAGAIN
+     *    immediately — recv flags are per-call (Linux; review 6489778561). */
+    {
+        int rc = run_bounded(body_dontwait_blocking);
+        snprintf(detail, sizeof detail,
+                 "rc=%d (0=EAGAIN, -1=blocked until killed, 1=wrong result, 2=setup)",
+                 rc);
+        check(rc == 0,
+              "MSG_DONTWAIT on blocking AF_PACKET fd returns EAGAIN immediately",
+              detail);
+    }
+
+    /* 9. F-001 lock: a non-blocking AF_PACKET fd returns EAGAIN even without
+     *    MSG_DONTWAIT (the object-level O_NONBLOCK contract). */
+    {
+        int rc = run_bounded(body_nonblock_fd);
+        snprintf(detail, sizeof detail,
+                 "rc=%d (0=EAGAIN, -1=blocked until killed, 1=wrong result, 2=setup)",
+                 rc);
+        check(rc == 0,
+              "non-blocking AF_PACKET fd returns EAGAIN without MSG_DONTWAIT",
+              detail);
+    }
+
+    /* 10. F-001: MSG_WAITFORONE — after the first datagram the batch must not
+     *     block again (Linux sets MSG_DONTWAIT after the first packet). */
+    {
+        int rc = run_bounded(body_waitforone_batch);
+        snprintf(detail, sizeof detail,
+                 "rc=%d (0=ret 1, -1=blocked on batch slot 2, 1=wrong count, 2=setup)",
+                 rc);
+        check(rc == 0,
+              "MSG_WAITFORONE batch on AF_PACKET returns one reply without blocking",
+              detail);
     }
 
     close(netlink);
