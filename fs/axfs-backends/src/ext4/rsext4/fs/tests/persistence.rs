@@ -1,9 +1,7 @@
 //! Migrated metadata persistence checks use independent device snapshots.
 
-use core::time::Duration;
-
 use ax_fs_ng::file::OpenOptions;
-use axfs_ng_vfs::{Location, MetadataUpdate, Mountpoint, NodePermission};
+use axfs_ng_vfs::{FileTime, Location, MetadataUpdate, Mountpoint, NodePermission};
 
 use super::*;
 
@@ -20,17 +18,19 @@ fn metadata_owner_and_times_remain_durable_after_explicit_sync() {
         .unwrap();
     filesystem.sync_to_disk().unwrap();
     let before = flushes.load(Ordering::Relaxed);
+    let initial_ctime = file.metadata().unwrap().ctime;
     let update = MetadataUpdate {
         mode: Some(NodePermission::from_bits_truncate(0o640)),
         owner: Some((123_456, 234_567)),
-        // Nanoseconds, and a time past 2106 that needs the extra epoch bits.
-        atime: Some(Duration::new(123, 456_789_012)),
-        mtime: Some(Duration::new(5_000_000_000, 999_999_999)),
+        // Pre-1970, nanoseconds, and a time past 2106 that needs the extra epoch bits.
+        atime: Some(FileTime::new(-123, 456_789_012).unwrap()),
+        mtime: Some(FileTime::new(5_000_000_000, 999_999_999).unwrap()),
+        ctime: None,
     };
 
     file.update_metadata(update.clone()).unwrap();
 
-    assert_metadata(&file, &update);
+    assert_metadata(&file, &update, initial_ctime);
     assert_eq!(flushes.load(Ordering::Relaxed), before);
     file.sync(false).unwrap();
     assert!(flushes.load(Ordering::Relaxed) > before);
@@ -39,7 +39,20 @@ fn metadata_owner_and_times_remain_durable_after_explicit_sync() {
     let snapshot = Arc::new(StdMutex::new(storage.lock().unwrap().clone()));
     let (_recovered, recovered_root) = mount_background(snapshot, Arc::new(AtomicUsize::new(0)));
     let persisted = recovered_root.lookup_no_follow("input").unwrap();
-    assert_metadata(&persisted, &update);
+    assert_metadata(&persisted, &update, initial_ctime);
+
+    // Explicit ctime persists verbatim across sync and fresh mount.
+    let explicit_ctime = FileTime::new(1_700_000_123, 654_321_000).unwrap();
+    let explicit_update = MetadataUpdate {
+        ctime: Some(explicit_ctime),
+        ..update.clone()
+    };
+    file.update_metadata(explicit_update.clone()).unwrap();
+    file.sync(false).unwrap();
+    let snapshot = Arc::new(StdMutex::new(storage.lock().unwrap().clone()));
+    let (_recovered2, recovered_root2) = mount_background(snapshot, Arc::new(AtomicUsize::new(0)));
+    let persisted2 = recovered_root2.lookup_no_follow("input").unwrap();
+    assert_metadata(&persisted2, &explicit_update, explicit_ctime);
 }
 
 #[test]
@@ -61,7 +74,7 @@ fn read_close_changes_atime_without_forcing_a_filesystem_commit() {
         .unwrap();
     entry
         .update_metadata(MetadataUpdate {
-            atime: Some(Duration::from_secs(u32::MAX as u64)),
+            atime: Some(FileTime::from_secs(u32::MAX as i64)),
             ..Default::default()
         })
         .unwrap();
@@ -80,18 +93,19 @@ fn read_close_changes_atime_without_forcing_a_filesystem_commit() {
     drop(file);
 
     assert_eq!(&bytes, b"hello");
-    assert_ne!(entry.metadata().unwrap().atime.as_secs(), u32::MAX as u64);
+    assert_ne!(entry.metadata().unwrap().atime.sec(), u32::MAX as i64);
     assert_eq!(flushes.load(Ordering::Relaxed), before);
     entry.sync(true).unwrap();
     assert!(flushes.load(Ordering::Relaxed) > before);
 }
 
-fn assert_metadata(file: &Location, update: &MetadataUpdate) {
+fn assert_metadata(file: &Location, update: &MetadataUpdate, expected_ctime: FileTime) {
     let metadata = file.metadata().unwrap();
     assert_eq!(metadata.mode.bits(), update.mode.unwrap().bits());
     assert_eq!((metadata.uid, metadata.gid), update.owner.unwrap());
     assert_eq!(metadata.atime, update.atime.unwrap());
     assert_eq!(metadata.mtime, update.mtime.unwrap());
+    assert_eq!(metadata.ctime, expected_ctime);
 }
 
 fn mount_background(

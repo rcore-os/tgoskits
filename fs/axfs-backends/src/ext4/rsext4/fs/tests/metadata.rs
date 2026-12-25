@@ -328,6 +328,53 @@ fn hardlink_metadata_updates_remain_visible_without_global_lock_after_unlink() {
     }
 }
 
+#[test]
+fn hardlink_aliases_share_inode_lock_mutual_exclusion() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let (_, root, _) = super::sync_policy::background_mount();
+    let input = root
+        .create(
+            "input",
+            CreateSpec::Regular,
+            CreateAttr::new(NodePermission::default(), 0, 0),
+        )
+        .unwrap();
+    let alias = root.link("alias", &input).unwrap();
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (attempting_tx, attempting_rx) = mpsc::channel();
+    let (acquired_tx, acquired_rx) = mpsc::channel();
+
+    let holder = thread::spawn(move || {
+        input.with_inode_lock(|_| {
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+    });
+
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let waiter = thread::spawn(move || {
+        attempting_tx.send(()).unwrap();
+        alias.with_inode_lock(|_| {
+            acquired_tx.send(()).unwrap();
+        });
+    });
+
+    attempting_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(matches!(
+        acquired_rx.recv_timeout(Duration::from_millis(50)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+
+    release_tx.send(()).unwrap();
+    acquired_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    holder.join().unwrap();
+    waiter.join().unwrap();
+}
+
 #[cfg(feature = "vfs")]
 #[test]
 fn scoped_create_follows_the_retained_ordinary_ext4_link() {

@@ -443,10 +443,14 @@ impl Drop for File {
             DROP_METADATA_UPDATE_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
             let mut update = axfs_ng_vfs::MetadataUpdate::default();
             if flags & 1 != 0 {
-                update.atime = Some(crate::os::wall_time());
+                update.atime = Some(axfs_ng_vfs::FileTime::from_duration_saturating(
+                    crate::os::wall_time(),
+                ));
             }
             if flags & 2 != 0 {
-                update.mtime = Some(crate::os::wall_time());
+                update.mtime = Some(axfs_ng_vfs::FileTime::from_duration_saturating(
+                    crate::os::wall_time(),
+                ));
             }
             if let Err(err) = self.inner.location().update_metadata(update) {
                 warn!("Failed to update file times on drop: {err:?}");
@@ -461,12 +465,12 @@ mod tests {
     use core::{
         any::Any,
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-        time::Duration,
     };
 
     use axfs_ng_vfs::{
-        DeviceId, DirEntry, FileNode, Filesystem, FilesystemOps, Metadata, MetadataUpdate,
-        Mountpoint, NodeOps, NodePermission, NodeType, Reference, RegularFileOps, StatFs,
+        DeviceId, DirEntry, FileNode, FileTime, Filesystem, FilesystemOps, Metadata,
+        MetadataUpdate, Mountpoint, NodeOps, NodePermission, NodeType, Reference, RegularFileOps,
+        StatFs,
     };
 
     use super::*;
@@ -549,9 +553,9 @@ mod tests {
                 block_size: 1,
                 blocks: 1,
                 rdev: DeviceId::default(),
-                atime: Duration::ZERO,
-                mtime: Duration::ZERO,
-                ctime: Duration::ZERO,
+                atime: FileTime::ZERO,
+                mtime: FileTime::ZERO,
+                ctime: FileTime::ZERO,
             })
         }
 
@@ -1057,9 +1061,9 @@ mod tests {
                     block_size: 1,
                     blocks: 1,
                     rdev: DeviceId::default(),
-                    atime: Duration::ZERO,
-                    mtime: Duration::ZERO,
-                    ctime: Duration::ZERO,
+                    atime: FileTime::ZERO,
+                    mtime: FileTime::ZERO,
+                    ctime: FileTime::ZERO,
                 })
             }
 

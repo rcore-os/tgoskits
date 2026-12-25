@@ -427,6 +427,7 @@ fn copy_contents(
         owner: Some((meta.uid, meta.gid)),
         atime: Some(meta.atime),
         mtime: Some(meta.mtime),
+        ctime: Some(meta.ctime),
     })
 }
 

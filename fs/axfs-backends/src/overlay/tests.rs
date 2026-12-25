@@ -1203,15 +1203,17 @@ fn borrowed_path_mount_admits_selected_parents_and_atomic_whiteout_replacement()
         .update_metadata(MetadataUpdate {
             mode: Some(NodePermission::from_bits_truncate(0o750)),
             owner: Some((11, 12)),
-            atime: Some(core::time::Duration::from_secs(13)),
-            mtime: Some(core::time::Duration::from_secs(14)),
+            atime: Some(axfs_ng_vfs::FileTime::from_secs(13)),
+            mtime: Some(axfs_ng_vfs::FileTime::from_secs(14)),
+            ctime: Some(axfs_ng_vfs::FileTime::from_secs(15)),
         })
         .unwrap();
     deep.update_metadata(MetadataUpdate {
         mode: Some(NodePermission::from_bits_truncate(0o711)),
         owner: Some((21, 22)),
-        atime: Some(core::time::Duration::from_secs(23)),
-        mtime: Some(core::time::Duration::from_secs(24)),
+        atime: Some(axfs_ng_vfs::FileTime::from_secs(23)),
+        mtime: Some(axfs_ng_vfs::FileTime::from_secs(24)),
+        ctime: Some(axfs_ng_vfs::FileTime::from_secs(25)),
     })
     .unwrap();
     deep.set_xattr(
@@ -1352,14 +1354,16 @@ fn borrowed_path_mount_admits_selected_parents_and_atomic_whiteout_replacement()
                 actual.uid,
                 actual.gid,
                 actual.atime,
-                actual.mtime
+                actual.mtime,
+                actual.ctime
             ),
             (
                 expected.mode.bits(),
                 expected.uid,
                 expected.gid,
                 expected.atime,
-                expected.mtime
+                expected.mtime,
+                expected.ctime
             )
         );
     }

@@ -1,11 +1,11 @@
 //! Host initramfs archives, unpacked before the global root is published.
 
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
-use core::{str, time::Duration};
+use core::str;
 
 use axfs_ng_vfs::{
-    AccessPolicy, AllowAllPolicy, CreateAttr, CreateSpec, DeviceId, Filesystem, MetadataUpdate,
-    Mountpoint, NodePermission, NodeType, VfsError,
+    AccessPolicy, AllowAllPolicy, CreateAttr, CreateSpec, DeviceId, FileTime, Filesystem,
+    MetadataUpdate, Mountpoint, NodePermission, NodeType, VfsError,
 };
 use miniz_oxide::{
     DataFormat, MZFlush, MZStatus,
@@ -294,7 +294,7 @@ fn apply_entry(
         context.root_dir().update_metadata(MetadataUpdate {
             mode: Some(mode),
             owner: Some((entry.uid, entry.gid)),
-            mtime: Some(Duration::from_secs(entry.mtime as u64)),
+            mtime: Some(FileTime::from_secs(i64::from(entry.mtime))),
             ..MetadataUpdate::default()
         })?;
         return Ok(());
@@ -368,7 +368,7 @@ fn apply_entry(
     location.update_metadata(MetadataUpdate {
         mode: Some(mode),
         owner: Some((entry.uid, entry.gid)),
-        mtime: Some(Duration::from_secs(entry.mtime as u64)),
+        mtime: Some(FileTime::from_secs(i64::from(entry.mtime))),
         ..MetadataUpdate::default()
     })?;
     Ok(())
