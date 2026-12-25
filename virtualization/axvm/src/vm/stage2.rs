@@ -6,7 +6,7 @@
 use std::{collections::BTreeMap, mem::ManuallyDrop, sync::Arc};
 
 use ax_std::os::arceos::sync::RawSpinLock;
-use axaddrspace::{AddrSpace, LinearMapping};
+use axaddrspace::{AddrSpace, MappingOwner, Stage2Root};
 use axdevice::{DeviceNodeId, DirectMappingFault, IvshmemDirectPlan, PausedPciWrite, Stage2Remap};
 
 use crate::{
@@ -130,39 +130,33 @@ impl AxStage2Remap {
     pub(crate) fn prepare_root(
         &self,
         levels: usize,
-        mappings: impl IntoIterator<Item = LinearMapping>,
-    ) -> AxVmResult<GuestSpace> {
+        mappings: CommittedMappings,
+    ) -> AxVmResult<Stage2Root<crate::arch::current::ArchNestedPageTable, CommittedMappings>> {
         let (base, size) = {
             let space = self.address_space.lock_irqsave();
             (space.base(), space.size())
         };
         let table = crate::arch::current::ArchNestedPageTable::new(levels)?;
-        let mut space = GuestSpace::new_empty(table, base, size)
-            .map_err(|error| AxVmError::from_addrspace("prepare translation root", error))?;
-        Self::populate(&mut space, mappings)?;
-        Ok(space)
+        Stage2Root::prepare(table, base, size, mappings)
+            .map_err(|error| AxVmError::from_addrspace("prepare translation root", error))
     }
 
     /// The boot root is inactive and already referenced by the prepared vCPU
     /// backends. Preparation failure is cleaned up by the owner without
     /// exposing this root to a guest.
     pub(crate) fn install_boot_mappings(&self, committed: &CommittedMappings) -> AxVmResult {
-        Self::populate(
-            &mut self.address_space.lock_irqsave(),
-            committed.translations(),
-        )
+        Stage2Root::populate_inactive(&mut self.address_space.lock_irqsave(), committed)
+            .map_err(|error| AxVmError::from_addrspace("prepare guest mapping", error))
     }
+}
 
-    fn populate(
-        space: &mut GuestSpace,
-        mappings: impl IntoIterator<Item = LinearMapping>,
-    ) -> AxVmResult {
-        for mapping in mappings {
-            space
-                .map_linear(mapping.guest, mapping.host, mapping.size, mapping.flags)
-                .map_err(|error| AxVmError::from_addrspace("prepare guest mapping", error))?;
-        }
-        Ok(())
+// SAFETY: the control owner constructs snapshots only from validated RAM
+// leases, retained BAR owners and the VM's reserved host/device windows.
+// It stops entry and DMA before switching roots and retains both snapshots
+// during partial installation and failed invalidation.
+unsafe impl MappingOwner for CommittedMappings {
+    fn mappings(&self) -> impl Iterator<Item = axaddrspace::LinearMapping> {
+        self.translations()
     }
 }
 

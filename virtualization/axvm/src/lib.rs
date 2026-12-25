@@ -107,7 +107,7 @@ pub fn current_vcpu_id() -> Option<usize> {
 }
 
 /// The architecture-independent per-CPU type.
-pub(crate) type AxVMPerCpu = vcpu::AxPerCpu<arch::current::ArchPerCpu>;
+pub(crate) type AxVMPerCpu = axvm_execution::CpuState<arch::current::ArchPerCpu>;
 
 #[cfg(test)]
 mod host_link_symbols {

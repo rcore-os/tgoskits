@@ -3,7 +3,15 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod cpu;
+mod exit;
+mod session;
+
 use core::sync::atomic::{AtomicUsize, Ordering, fence};
+
+pub use cpu::{CpuSet, CpuState};
+pub use exit::*;
+pub use session::{HostOps, Loaded, RunError, RunSession, Vcpu, Vm};
 
 const OUTSIDE: usize = 0;
 const EXITING: usize = 1;

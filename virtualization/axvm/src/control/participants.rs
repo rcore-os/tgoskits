@@ -173,7 +173,7 @@ impl Owner {
 
     pub(super) fn park_participants(&mut self, operation: OperationId) -> AxVmResult {
         let run = self.run.as_mut().expect("parking run");
-        run.admission.store(false, Ordering::Release);
+        run.admission.close();
         let mut instances = Vec::new();
         let mut failure = None;
         for member in run

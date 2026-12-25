@@ -6,29 +6,10 @@
 //! on the next bound guest entry.
 
 use axdevice_base::{BusKind, DeviceAccess, DeviceVcpuId};
-use axvm_types::{AccessWidth, GuestPhysAddr, MappingFlags, Port};
+use axvm_types::{AccessWidth, Port};
 
 use super::*;
 use crate::arch::x86_64::policy::{X86PortIoDirection, X86PortIoStringExit};
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct IoReadExit {
-    pub(crate) port: Port,
-    pub(crate) width: AccessWidth,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct IoWriteExit {
-    pub(crate) port: Port,
-    pub(crate) width: AccessWidth,
-    pub(crate) data: u64,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct NestedPageFaultExit {
-    pub(crate) addr: GuestPhysAddr,
-    pub(crate) access_flags: MappingFlags,
-}
 
 fn port_access(vcpu_id: usize, port: Port, width: AccessWidth) -> DeviceAccess {
     DeviceAccess::new(
