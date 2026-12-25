@@ -12,7 +12,7 @@ use super::{
     Tty,
     terminal::{
         Terminal,
-        ldisc::{ProcessMode, TtyConfig, TtyRead, TtyWrite},
+        ldisc::{ProcessMode, TtyConfig, TtyRead, TtyWrite, with_translated_output},
         termios::Termios2,
     },
 };
@@ -499,20 +499,19 @@ impl TtyWrite for UsbSerialWriter {
         self.backend.ensure_started()
     }
 
-    fn write(&self, buf: &[u8]) {
-        if let Err(err) = self.backend.write_bytes(buf) {
-            warn!(
-                "usb-serial: ttyUSB{} write failed: {err:?}",
-                self.backend.index
-            );
-        }
-    }
-
     fn try_write(&self, buf: &[u8]) -> usize {
         let Some(_guard) = self.backend.output_lock.try_lock() else {
             return 0;
         };
         self.backend.try_queue_bytes(buf)
+    }
+
+    fn write_user(&self, term: Option<&Termios2>, buf: &[u8]) -> StarryResult<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        with_translated_output(term, buf, |out| self.backend.write_bytes(out))?;
+        Ok(buf.len())
     }
 
     fn discard_output(&self) -> StarryResult<()> {

@@ -245,6 +245,25 @@ impl FileBackend {
         }
     }
 
+    /// Performs a single non-looping write of caller-staged byte-stream data
+    /// through a bound [`OpenedFileIo`] backend.
+    ///
+    /// Only `STREAM`, non-`PACKET`, non-`BLOCKING` opened backends are accepted;
+    /// other backends return [`VfsError::InvalidInput`] without falling back to
+    /// regular or record-oriented writes.
+    pub fn write_stream_once(&self, bytes: &[u8]) -> VfsResult<usize> {
+        let Self::Opened { io, .. } = self else {
+            return Err(VfsError::InvalidInput);
+        };
+        let flags = io.flags();
+        if !flags.contains(NodeFlags::STREAM)
+            || flags.intersects(NodeFlags::PACKET | NodeFlags::BLOCKING)
+        {
+            return Err(VfsError::InvalidInput);
+        }
+        io.write_at(bytes, 0)
+    }
+
     fn write_direct(
         io: &dyn OpenedFileIo,
         mut src: impl Read + IoBuf,
