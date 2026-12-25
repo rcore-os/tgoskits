@@ -1,9 +1,15 @@
 //! Cache, TLB, and modified-text synchronization helpers.
 
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+#[cfg(not(target_arch = "riscv32"))]
+use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use ax_cpu::cache::flush_icache_all;
 pub use ax_memory_addr::VirtAddr;
+#[cfg(target_arch = "riscv32")]
+use ax_sync::atomic::AtomicU64;
+#[cfg(target_arch = "riscv32")]
+use ax_sync::atomic::AtomicU64UpdateExt as _;
 
 static KERNEL_TLB_GENERATION: AtomicU64 = AtomicU64::new(0);
 static KERNEL_TLB_READY_CPUS: AtomicUsize = AtomicUsize::new(0);

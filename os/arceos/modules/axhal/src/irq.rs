@@ -169,7 +169,9 @@ fn handle_trap_irq(
         || prepare_irq_context(TrapVector(vector)),
         || {
             let _snapshot = Snapshot(replace_interrupted_context(context));
-            handle(TrapVector(vector), origin).is_some()
+            let handled = handle(TrapVector(vector), origin).is_some();
+            ax_cpu::interrupt::restore_irq_level();
+            handled
         },
     )
 }

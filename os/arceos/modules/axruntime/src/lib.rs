@@ -29,9 +29,19 @@
 //! Interrupt handling and task scheduling are mandatory runtime capabilities.
 
 #![cfg_attr(not(test), no_std)]
-#![feature(allocator_ext)]
+#![cfg_attr(not(feature = "esp32p4-early-marker"), feature(allocator_ext))]
 #![allow(missing_abi)]
 
+mod runtime_entry;
+pub use runtime_entry::rust_main;
+
+#[cfg(not(feature = "esp32p4-early-marker"))]
+macro_rules! full_runtime {
+    ($($item:item)*) => { $($item)* };
+}
+
+#[cfg(not(feature = "esp32p4-early-marker"))]
+full_runtime! {
 #[cfg(all(feature = "host-test", not(target_os = "none")))]
 extern crate std;
 #[cfg(all(feature = "std-compat", not(feature = "host-test")))]
@@ -133,8 +143,6 @@ pub const CPU_CAPACITY: usize = build_info::CPU_CAPACITY;
 #[cfg(not(feature = "smp"))]
 pub const CPU_CAPACITY: usize = 1;
 
-pub use bootstrap::rust_main;
-
 #[cfg(feature = "smp")]
 pub use self::mp::rust_main_secondary;
 
@@ -225,3 +233,4 @@ mod tests {
 }
 
 pub mod diagnostics;
+}

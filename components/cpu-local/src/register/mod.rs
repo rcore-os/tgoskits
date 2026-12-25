@@ -17,6 +17,8 @@ mod host;
 mod loongarch64;
 #[cfg(all(not(feature = "host-test"), target_arch = "riscv64"))]
 mod riscv;
+#[cfg(all(not(feature = "host-test"), target_arch = "riscv32"))]
+mod riscv32;
 #[cfg(all(not(feature = "host-test"), target_arch = "x86_64"))]
 mod x86_64;
 
@@ -28,6 +30,8 @@ use host as imp;
 use loongarch64 as imp;
 #[cfg(all(not(feature = "host-test"), target_arch = "riscv64"))]
 use riscv as imp;
+#[cfg(all(not(feature = "host-test"), target_arch = "riscv32"))]
+use riscv32 as imp;
 #[cfg(all(not(feature = "host-test"), target_arch = "x86_64"))]
 use x86_64 as imp;
 
@@ -37,10 +41,11 @@ use x86_64 as imp;
         target_arch = "x86_64",
         target_arch = "aarch64",
         target_arch = "riscv64",
+        target_arch = "riscv32",
         target_arch = "loongarch64"
     ))
 ))]
-compile_error!("cpu-local supports x86_64, AArch64, RISC-V, and LoongArch64 only");
+compile_error!("cpu-local supports x86_64, AArch64, RV32, RV64, and LoongArch64 only");
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ArchitectureCurrentModel {

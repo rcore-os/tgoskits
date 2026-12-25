@@ -60,8 +60,11 @@ ax-memory-addr.workspace = true
 ax-percpu.workspace = true
 axplat-dyn = { workspace = true, default-features = false }
 page-table-generic = { workspace = true, optional = true }
-rdrive.workspace = true
+rdrive = { workspace = true, default-features = false }
 thiserror.workspace = true
+
+[target.'cfg(not(target_arch = "riscv32"))'.dependencies]
+rdrive = { workspace = true, features = ["acpi"] }
 
 [build-dependencies]
 ax-config.workspace = true

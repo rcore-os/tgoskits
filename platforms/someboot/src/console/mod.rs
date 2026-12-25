@@ -676,6 +676,8 @@ enum EarlyConsole {
     Efi(&'static dyn Con),
     #[cfg(target_arch = "riscv64")]
     Sbi,
+    #[cfg(target_arch = "riscv32")]
+    Platform,
     Serial {
         resource: SerialResource,
         driver: EarlySerial,
@@ -706,11 +708,17 @@ impl BootConsole {
     const SBI: Self = Self {
         output: EarlyConsole::Sbi,
     };
+    #[cfg(target_arch = "riscv32")]
+    const PLATFORM: Self = Self {
+        output: EarlyConsole::Platform,
+    };
 
     const fn fallback() -> Self {
         #[cfg(target_arch = "riscv64")]
         return Self::SBI;
-        #[cfg(not(target_arch = "riscv64"))]
+        #[cfg(target_arch = "riscv32")]
+        return Self::PLATFORM;
+        #[cfg(not(any(target_arch = "riscv64", target_arch = "riscv32")))]
         Self::NONE
     }
 
@@ -740,6 +748,8 @@ impl BootConsole {
             EarlyConsole::None => bytes.len(),
             #[cfg(target_arch = "riscv64")]
             EarlyConsole::Sbi => ArchConsole::write_bytes(bytes),
+            #[cfg(target_arch = "riscv32")]
+            EarlyConsole::Platform => ArchConsole::write_bytes(bytes),
             #[cfg(efi)]
             EarlyConsole::Efi(output) => output.write_bytes(bytes),
             EarlyConsole::Serial { driver, .. } => driver.try_write(bytes),
@@ -755,6 +765,8 @@ impl BootConsole {
         let serial = match &mut self.output {
             #[cfg(target_arch = "riscv64")]
             EarlyConsole::Sbi => return ArchConsole::read_byte(),
+            #[cfg(target_arch = "riscv32")]
+            EarlyConsole::Platform => return ArchConsole::read_byte(),
             EarlyConsole::Serial { driver, .. } => driver,
             _ => return None,
         };
@@ -883,6 +895,13 @@ impl BootConsole {
             _ => None,
         }
     }
+}
+
+/// Makes the architecture-provided console the fallback boot output.
+#[cfg(target_arch = "riscv32")]
+pub(crate) fn set_platform_output() {
+    with_boot_console(|console| *console = BootConsole::PLATFORM)
+        .expect("cannot select the platform console during console access or after transfer");
 }
 
 #[cfg(target_arch = "x86_64")]

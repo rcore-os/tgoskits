@@ -7,7 +7,10 @@ pub fn rdrive_setup() {
             addr: NonNull::new(addr).unwrap(),
         })
         .unwrap();
-    } else if let Some(rsdp) = someboot::rsdp_addr_phys() {
+        return;
+    }
+    #[cfg(not(target_arch = "riscv32"))]
+    if let Some(rsdp) = someboot::rsdp_addr_phys() {
         info!("Initializing rdrive with ACPI RSDP at {:#x}", rsdp);
         let root = rdrive::probe::acpi::AcpiRoot::new(rsdp, someboot::mem::phys_to_virt);
         let platform = if option_env!("RDRIVE_ACPI_LOAD_AML") == Some("0") {
@@ -22,7 +25,7 @@ pub fn rdrive_setup() {
                 rsdp, err
             );
         }
-    } else {
-        warn!("No FDT or ACPI RSDP found; skip rdrive initialization");
+        return;
     }
+    warn!("No FDT or ACPI RSDP found; skip rdrive initialization");
 }

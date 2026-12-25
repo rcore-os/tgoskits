@@ -624,18 +624,24 @@ pub(crate) enum BareKernelLinkMode {
     Default,
     /// Produce a position-independent executable with the kernel linker script.
     Pie,
+    /// Produce a fixed-address executable with the kernel linker script.
+    Static,
 }
 
 impl BareKernelLinkMode {
     fn rustflags(self, target: &str) -> Vec<String> {
         match self {
             Self::Default => Vec::new(),
-            Self::Pie => {
-                let mut flags = vec![
-                    "-Crelocation-model=pic".to_string(),
-                    "-Clink-args=-pie".to_string(),
-                ];
-                if target.starts_with("riscv64") {
+            Self::Pie | Self::Static => {
+                let mut flags = match self {
+                    Self::Pie => vec![
+                        "-Crelocation-model=pic".to_string(),
+                        "-Clink-args=-pie".to_string(),
+                    ],
+                    Self::Static => vec!["-Crelocation-model=static".to_string()],
+                    Self::Default => unreachable!(),
+                };
+                if target.starts_with("riscv") {
                     flags.push("-Clink-args=--no-relax".to_string());
                 }
                 flags.extend([

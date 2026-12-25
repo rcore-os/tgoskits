@@ -11,6 +11,7 @@ license = "Apache-2.0"
 
 [features]
 smp = []
+rv32-single-hart = ["ax-sync/rv32-single-hart", "portable-atomic/unsafe-assume-single-core"]
 
 [dependencies]
 ax-memory-addr = { workspace = true }
@@ -24,8 +25,14 @@ const-str = "1.0"
 ax-plat-macros = { workspace = true }
 ax-sync = { workspace = true }
 ax-percpu.workspace = true
-rdrive.workspace = true
+rdrive = { workspace = true, default-features = false }
 thiserror.workspace = true
+
+[target.'cfg(not(target_arch = "riscv32"))'.dependencies]
+rdrive = { workspace = true, features = ["acpi"] }
+
+[target.'cfg(target_arch = "riscv32")'.dependencies]
+portable-atomic = "1.15"
 
 [package.metadata.docs.rs]
 all-features = true

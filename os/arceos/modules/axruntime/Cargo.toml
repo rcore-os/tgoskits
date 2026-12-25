@@ -9,6 +9,7 @@ version = "0.13.5"
 
 [features]
 default = []
+esp32p4-early-marker = []
 
 ext-ld = []
 std-compat = []
@@ -110,8 +111,11 @@ rdif-cpufreq.workspace = true
 rdif-intc.workspace = true
 rdif-serial.workspace = true
 rd-net = { workspace = true, optional = true }
-rdrive.workspace = true
+rdrive = { workspace = true, default-features = false }
 thiserror.workspace = true
+
+[target.'cfg(not(target_arch = "riscv32"))'.dependencies]
+rdrive = { workspace = true, features = ["acpi"] }
 
 [build-dependencies]
 ax-config.workspace = true
