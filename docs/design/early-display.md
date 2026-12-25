@@ -1,6 +1,6 @@
 # 三系统早期显示与启动画面
 
-ArceOS、StarryOS 和 Axvisor 共享启动画面。主核在能安全写屏时绘制系统图标、名称和 `Powered by TGOSKITS`。正式驱动接管后，旋转光点表示系统还在准备。应用、用户空间或客户机即将接管时，启动任务清除光点并退出。串口始终保留。系统不会为了播放动画延迟启动。
+ArceOS、StarryOS 和 Axvisor 共享启动画面。主核在能安全写屏时绘制系统图标、名称和 `Powered by TGOSKITS`。正式驱动接管后，旋转光点表示系统还在准备。应用、用户空间或客户机即将接管时，启动任务清除光点并退出。保留串口输出。系统不会为了播放动画延迟启动。
 
 下表来自 x86_64 QEMU 的实际屏幕。StarryOS 动图把有变化的采样帧按每秒 10 帧循环播放，方便查看光点及退出效果，不代表实际启动耗时。
 
@@ -28,13 +28,15 @@ ArceOS、StarryOS 和 Axvisor 共享启动画面。主核在能安全写屏时�
 
 ```rust
 initialize_primary(cpu_id, arg);
-let scene = crate::splash::start();
+let archive = ax_hal::boot::take_initramfs_range();
+let (scene, skip) = crate::splash::start(archive.as_ref());
 log_boot(cpu_id, arg);
 initialize_memory();
 initialize_kernel_services(cpu_id, arg);
+crate::local_terminal::load_font(archive.as_ref());
 discover_devices(cpu_id);
-let animation = crate::splash::activate_display(scene);
-initialize_system_services(cpu_id);
+let animation = crate::splash::activate_display(scene, archive.as_ref());
+initialize_system_services(cpu_id, archive, skip);
 crate::splash::finish(animation);
 enter_system(cpu_id)
 ```
@@ -110,7 +112,79 @@ flowchart TD
 
 停止方发出通知并在锁外等待任务结束。短启动可产生零帧动画。刷新失败停止绘制，超时无法确认完成时保持资源封闭直到重启。普通结束清除光点并释放写入权，后续客户可取得显示。ArceOS 直接等待，StarryOS 和 Axvisor 只暂存任务句柄，到表中边界取出并等待。
 
-## 6. 验证
+## 6. 更换图标和字体
+
+建议把主题和内核分开发。参考 [U-Boot 的启动图加载](https://github.com/u-boot/u-boot/blob/master/doc/README.splashprepare) 和 [Linux 的 initramfs 多段布局](https://docs.kernel.org/driver-api/early-userspace/buffer-format.html)，打包工具在宿主机完成缩放和透明度合成。固件和早期内核只读一个有界的、未压缩的 newc 包。这样首帧不用等待文件系统挂载，也不用在早期启动阶段解析 SVG 或解压整个根文件系统。
+
+以下命令可直接生成一套主题。只改颜色也能使用内置图标。自定义图标放到对应产品目录，文件名为 `logo.png`、`logo.svg` 或 `logo.bmp`，每个产品只选一个。还可放入 `common/powered-by.png` 或同名 SVG、BMP，以及 PSF2 格式的 `common/font.psf`。
+
+```sh
+mkdir -p theme/arceos theme/starryos theme/axvisor theme/common
+cat > theme/theme.toml <<'TOML'
+background = "080e1b"
+accent = "45c6fb"
+interval_ms = 75
+footer = true
+TOML
+cargo xtask image pack-boot-assets theme boot-assets.cpio
+```
+
+图标和页脚分别缩到 320 × 160 和 160 × 32 的范围内。去掉 accent 可用各自的产品色。动画间隔接受 30 到 500 毫秒。包上限为 4 MiB、16 条记录。主题只能指定资源和显示参数，不能添加启动命令。发布方负责验证资源来源和启动链签名。
+
+- 引导器已提供 initramfs 时，执行 `cargo xtask image compose-initramfs boot-assets.cpio root.cpio.gz combined.img`，改为加载 combined.img。每次从原始根包重新组合，后段字节不变。根包的压缩格式仍由原有文件系统路径决定。早期只借用首段，原生显示重画、字体复制完成后，再将余下部分交给文件系统。
+- 直接从 EFI 启动且没有通过 LoadFile2 提供 initrd 时，可在启动参数加入 `splash.assets=esp`，把同一文件放在 ESP 的 `/EFI/BOOT/boot-assets.cpio`。以后替换这一个文件即可。若同目录还有 `initramfs.cpio`，加载器在内存中将资源放在根包之前。已有 LoadFile2 提供的 initrd 优先。读取旁路文件失败时保留默认画面。
+- 关闭 `splash` 只控制启动绘制。需要完整回滚资源时，移除 ESP 选项或重新使用原始根包。无法识别的 initramfs 前段不会被擅自截去，损坏的根包仍会报错。
+
+同一份 ArceOS EFI 在两次启动中只替换 ESP 资源包。EFI 的 SHA-256 均为 `908844ff8eecd547ac922cf2980fc43808b2b698eaebe81927f6c47287acd5e3`。
+
+| 主题 A | 主题 B |
+| --- | --- |
+| ![外部主题 A](early-display/theme-a.png) | ![外部主题 B](early-display/theme-b.png) |
+
+## 7. 从启动画面到可操作的终端
+
+`boot-splash` 和是否启动本地 Shell 分开选择。默认应用继续使用原有输入输出。启用 `local-terminal` 的示例需要原生显示和键盘，QEMU 可搭配 `virtio-gpu-pci` 和 `virtio-keyboard-pci`。只有固件帧时，不能在切换页表后继续用旧地址刷新终端。
+
+| 产品 | 谁决定交接 | 输入和退出行为 |
+| --- | --- | --- |
+| [ArceOS Shell](../../apps/arceos/shell/src/main.rs) | 应用可显式打开 LocalConsole，也可直接画 GUI | 示例增加本地命令循环，串口独立收发。两个循环仍共享应用进程和工作目录 |
+| [Axvisor](../../os/axvisor/src/guest_console/host.rs) | 宿主应用选择独占键盘或继续用串口 | 选用本地控制台时保留串口输出，宿主命令只读本地键盘。获取失败沿用串口。客户机不得同时直通该设备 |
+| [StarryOS](../../os/StarryOS/kernel/src/pseudofs/dev/tty/local.rs) | 内核提供终端设备，根文件系统决定启动哪些会话 | 随附 Alpine 通过 setsid 为 tty1 到 tty6 分别启动 Shell。串口保留独立会话。自定义根文件系统可用自己的登录程序和显示管理器 |
+
+| ArceOS 执行 echo | Axvisor 执行 help | StarryOS 本地 Shell |
+| --- | --- | --- |
+| ![ArceOS Shell](early-display/arceos-shell.png) | ![Axvisor Shell](early-display/axvisor-shell.png) | ![StarryOS Shell](early-display/starry-shell.png) |
+
+### 7.1 输入和显示所有权
+
+[运行时](../../os/arceos/modules/axruntime/src/local_terminal.rs)把每个终端的字符、颜色和光标单独保存，写入只更新字符和脏行。绘制线程使用一份独立的原生扫描图像，不向 fb0 映射这份内存。每次只重画变化的行，提交仍使用全帧 damage。1024 × 768 的 32 位画面额外占用约 3 MiB 扫描内存，另有字符网格和字体开销。单应用释放 LocalConsole 后归还输入设备，并通知绘制线程退出。直接使用 Seat 的调用者负责结束时调用 stop。
+
+StarryOS 复用 evdev 事件和 TTY 行规程。按 Ctrl+Alt+F1 到 F6 切换，打开 /dev/tty0 时绑定当时的前台终端。已有文件描述符仍通向原终端。图形模式、键盘关闭或文本图像尚未显示时，普通按键不会输入后台 Shell。内置 Shell 使用受信任的开发镜像，部署前应按产品要求配置登录认证。
+
+| 切回 tty1，保留原内容 | tty2 的独立命令 |
+| --- | --- |
+| ![tty1](early-display/tty1.png) | ![tty2](early-display/tty2.png) |
+
+### 7.2 图形程序交接
+
+参考 Linux v7.1 的 [VT 切换](https://github.com/torvalds/linux/blob/v7.1/drivers/tty/vt/vt_ioctl.c) 和 [DRM 主控权](https://github.com/torvalds/linux/blob/v7.1/drivers/gpu/drm/drm_auth.c)。终端会话和显示设备分别维护状态。
+
+1. 通过 VT_GETSTATE、VT_OPENQRY 查询终端，用 VT_ACTIVATE 请求切换，VT_WAITACTIVE 等待前台编号。改变终端配置需要控制终端或 CAP_SYS_TTY_CONFIG。
+2. 图形会话用 VT_SETMODE 注册 VT_PROCESS 及释放、获取信号。切出时可用 VT_RELDISP 拒绝或同意，重新获得前台后用 VT_ACKACQ 确认。KD_GRAPHICS 和 K_OFF 可阻止 Shell 接收图形程序的输入。
+3. 图形程序通过原生 KMS 提交替换主平面。文本网格可继续更新。DRM 主控释放、关闭或前台切回文本时请求恢复，绘制线程重新提交文本画面。后到的图形主平面提交会取消旧的恢复请求。
+4. 先 DROP_MASTER 再关闭文件时，DRM 回收旧帧缓冲可能再次禁用主平面。[最终关闭](../../os/StarryOS/kernel/src/compat/drm/session/auth.rs)在主控锁内检查设备。只有该文件曾经持有主控且当前没有继任者时，才为对应启动设备再次请求恢复。
+
+当前提供六个固定终端和 K_XLATE、K_UNICODE、K_OFF。原始扫描码模式没有实现。完整桌面登录管理、seatd、复杂文字排版和历史滚屏不在已验证范围。图形接管与退出需要用实际合成器另做验收。Studio 当前设备服务不能从浏览器发送所有功能键，切换截图通过 QEMU 键盘完成。
+
+## 8. 验证
+
+```sh
+cargo xtask experiment create starry-terminal --os starry --preset local-terminal
+cargo xtask experiment run starry-terminal
+cargo xtask starry test qemu --arch x86_64 -c qemu/x86_64/virtual-terminal
+```
+
+前两步在包含新预设的 Studio 上运行，使用 Alpine 快照盘。在显示器中输入 `tty` 和 `echo hello`，再从串口检查各自的提示符。第三步独立检查设备打开、窗口大小、坏地址、无效编号、进程拒绝及同意释放、重新激活和关闭。
 
 使用 `cargo xtask test --since <基线>` 验证行尾哨兵、颜色、裁剪、动画跳帧与清除、DT 状态和行距、页面保留及协议版本。用 `cargo xtask clippy --since <基线>` 展开受影响配置。两条命令只选择已提交差异。
 
