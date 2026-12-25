@@ -12,3 +12,4 @@ ax-raster.workspace = true
 rdif-base.workspace = true
 rdif-display.workspace = true
 rdif-image.workspace = true
+rdif-blit.workspace = true

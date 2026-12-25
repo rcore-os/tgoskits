@@ -33,23 +33,16 @@ impl SimpleDisplay {
         self.layout
     }
 
-    /// Copy changed pixels from a tightly packed XRGB8888 shadow. The source
-    /// callback receives a pixel index. Reject invalid regions before writing.
-    pub fn blit(&mut self, rect: Rect, mut read: impl FnMut(usize) -> u32) -> bool {
-        let Some(end) = rect.end() else { return false };
-        let size = self.layout.size();
-        if rect.origin.x < 0
-            || rect.origin.y < 0
-            || end.x as u32 > size.width
-            || end.y as u32 > size.height
-        {
-            return false;
-        }
+    // The controller validates all source and destination rectangles before
+    // the first store. Both surfaces use the same pixel coordinates.
+    fn blit(&mut self, source: rdif_blit::Surface<Option<&controller::View>>) {
+        let rect = source.rect;
+        let end = rect.end().expect("validated damage");
         for y in rect.origin.y as usize..end.y as usize {
             let row = self.base + y * self.layout.stride();
             for x in rect.origin.x as usize..end.x as usize {
-                let pixel =
-                    ax_raster::pack(self.layout.format(), read(y * size.width as usize + x));
+                let color = source.image.map_or(0, |image| image.read(x, y));
+                let pixel = ax_raster::pack(self.layout.format(), color);
                 // SAFETY: the validated rectangle fits Scanout, whose pitch
                 // covers all visible pixels and preserves natural alignment.
                 // The constructor retains exclusive access to every row.
@@ -62,6 +55,5 @@ impl SimpleDisplay {
                 }
             }
         }
-        true
     }
 }

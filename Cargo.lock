@@ -8602,6 +8602,7 @@ version = "0.1.0"
 dependencies = [
  "ax-raster",
  "rdif-base",
+ "rdif-blit",
  "rdif-display",
  "rdif-image",
  "rdif-image-core",

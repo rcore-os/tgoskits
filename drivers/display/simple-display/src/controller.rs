@@ -10,11 +10,17 @@ const OUTPUT: OutputId = OutputId::new(1);
 const PIPE: PipelineId = PipelineId::new(1);
 const PRIMARY: LayerId = LayerId::new(1);
 
-struct View {
+pub(super) struct View {
     id: DisplayImageId,
     image: Arc<dyn CpuImage>,
     offset: usize,
     pitch: usize,
+}
+
+impl View {
+    pub(super) fn read(&self, x: usize, y: usize) -> u32 {
+        self.image.read_pixel(self.offset + y * self.pitch + x)
+    }
 }
 
 /// Single-output controller over a permanently reserved platform aperture.
@@ -286,19 +292,15 @@ impl FixedOutput {
             LayerConfig::Surface { state, .. } => self.views.iter().find(|v| v.id == state.image),
             _ => None,
         };
-        let size = full.size;
         let regions = match damage {
             Damage::Unchanged => &[][..],
             Damage::Full => core::slice::from_ref(&full),
             Damage::Regions(r) => r.as_slice(),
         };
         for &region in regions {
-            self.target.blit(region, |i| {
-                source.map_or(0, |v| {
-                    v.image.read_pixel(
-                        v.offset + i / size.width as usize * v.pitch + i % size.width as usize,
-                    )
-                })
+            self.target.blit(rdif_blit::Surface {
+                image: source,
+                rect: region,
             });
             if let Some(clean) = self.clean {
                 let pitch = self.target.layout().stride();

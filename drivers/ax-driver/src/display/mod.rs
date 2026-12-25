@@ -70,6 +70,7 @@ mod tests {
         let mut owner = Aperture::Quiescent(0x1000..0x3000);
         assert!(owner.native(Some(0x3000..0x5000)));
         assert!(owner.claim());
+        assert!(!owner.claim());
         assert!(!owner.native(Some(0x2000..0x4000)));
         assert!(!owner.native(None));
         assert!(owner.native(Some(0..0x1000)));
