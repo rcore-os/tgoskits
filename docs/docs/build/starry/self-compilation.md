@@ -78,6 +78,18 @@ scripts/run-selfbuilt-kernel.sh --arch x86_64
 脚本会重新从 rootfs 提取 ELF，转换为 EFI payload，通过 `cargo xtask ovmf --arch x86_64`
 取得与其他 QEMU 流程相同的 CODE/VARS 后启动。
 
+### 1.4 发布阶段回归
+
+在仓库根目录运行：
+
+```bash
+sh apps/starry/selfhost/selfhost-full-kernel/test-publish-artifact.sh
+```
+
+此命令通过 `guest-selfbuild.sh --publish-only SOURCE_DIR ARTIFACT` 执行真实发布阶段。
+用例核对裸目标的发布内容、执行权限和字节数，并验证仅有旧 musl 产物或裸目标缺失时
+均退出 1、且不生成发布文件。发布阶段回归可在宿主运行，完整自编译和二次启动使用前文入口。
+
 ## 2. 旧离线自举脚本状态
 
 早期的 riscv64 Debian selfhost 流程依赖 `scripts/prepare-selfhost-rootfs.sh`、
