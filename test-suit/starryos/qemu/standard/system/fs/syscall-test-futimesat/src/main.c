@@ -10,12 +10,8 @@
 #include <unistd.h>
 
 #ifndef SYS_futimesat
-int main(void)
-{
-    printf("  SKIP | SYS_futimesat is not defined on this architecture\n");
-    return STARRY_TEST_STATUS_PASS;
-}
-#else
+#error "futimesat is only available on x86_64"
+#endif
 
 static long futimesat_call(int dirfd, const char *path, const struct timeval *times)
 {
@@ -113,4 +109,3 @@ cleanup:
     }
     TEST_DONE();
 }
-#endif

@@ -957,6 +957,11 @@ fn update_times(
     let loc = resolve_at(dirfd, path.as_deref(), flags, &current.as_thread().cred())?
         .into_file()
         .ok_or(StarryError::BadFileDescriptor)?;
+    // Linux rejects read-only mounts before checking ownership or write
+    // permission, so a non-owner gets EROFS rather than EPERM or EACCES.
+    if loc.is_readonly() {
+        return Err(StarryError::ReadOnlyFilesystem);
+    }
     check_time_update_permission(current, &loc, write_permission_suffices)?;
     loc.update_metadata(MetadataUpdate {
         atime,
@@ -1032,6 +1037,8 @@ pub fn sys_utimes(
     Ok(0)
 }
 
+/// Implements `futimesat(2)` on x86_64: sets access and modification times
+/// for `path` relative to `dirfd`, or for `dirfd` itself when `path` is null.
 #[cfg(target_arch = "x86_64")]
 pub fn sys_futimesat(
     current: &UserTaskRef,
