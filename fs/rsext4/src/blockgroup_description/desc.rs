@@ -64,10 +64,12 @@ pub struct Ext4GroupDesc {
 
 impl Ext4GroupDesc {
     /// Legacy ext2/ext3-compatible descriptor size.
-    pub const GOOD_OLD_DESC_SIZE: usize = 32;
+    #[cfg_attr(feature = "verus", verus_verify)]
+    pub const GOOD_OLD_DESC_SIZE: usize = crate::config::GROUP_DESC_SIZE_OLD as usize;
 
     /// 64-bit ext4 descriptor size.
-    pub const EXT4_DESC_SIZE_64BIT: usize = 64;
+    #[cfg_attr(feature = "verus", verus_verify)]
+    pub const EXT4_DESC_SIZE_64BIT: usize = crate::config::GROUP_DESC_SIZE as usize;
 
     /// Inode table and inode bitmap are uninitialized.
     pub const EXT4_BG_INODE_UNINIT: u16 = 0x0001;
