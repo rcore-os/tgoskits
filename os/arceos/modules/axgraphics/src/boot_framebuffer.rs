@@ -83,13 +83,23 @@ pub unsafe fn with_boot_framebuffer(
     if let BootMemory::Shared(cpu) = &boot.memory
         && runtime.dma.is_none()
     {
-        // SAFETY: the caller excludes every other CPU alias for this callback.
-        // The retained contiguous image covers fb_size, the registered owner
-        // has no DMA, and the control lock excludes simultaneous scanout copies.
-        let bytes = unsafe {
-            core::slice::from_raw_parts_mut(cpu.cpu_address().as_ptr(), boot.info.fb_size)
-        };
-        access(bytes, boot.info);
+        use rdif_display::transaction::CpuImage;
+
+        // The slice API predates shared scanout. Keep its exclusive borrow
+        // local even if an application has retained a page mapping. Boot,
+        // console and KMS clients use direct pixel access instead.
+        let mut bytes = alloc::vec::Vec::new();
+        bytes
+            .try_reserve_exact(boot.info.fb_size)
+            .map_err(|_| super::GpuError::OutOfMemory)?;
+        for index in 0..boot.info.fb_size / 4 {
+            bytes.extend_from_slice(&cpu.read_pixel(index).to_ne_bytes());
+        }
+        access(&mut bytes, boot.info);
+        let mut target = BootPixels::shared(cpu, boot.info);
+        for (index, pixel) in bytes.as_chunks::<4>().0.iter().enumerate() {
+            target.write(index * 4, *pixel);
+        }
         return Ok(());
     }
     let BootMemory::Exclusive(memory) = &boot.memory else {
@@ -103,7 +113,7 @@ pub unsafe fn with_boot_framebuffer(
         })
 }
 
-/// The mappable framebuffer selected by a native display owner.
+/// The mappable framebuffer selected by the boot display owner.
 pub fn shared_boot_framebuffer() -> Option<Arc<SharedFramebuffer>> {
     let owner = default_display()?;
     if super::GRAPHICS
