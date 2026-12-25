@@ -15,7 +15,7 @@ pub open spec fn superblock_decode_ensures(bytes: Seq<u8>, sb: Ext4Superblock) -
 }
 
 pub open spec fn disk_size_ensures(ret: usize) -> bool {
-    ret == 1024
+    ret == Ext4Superblock::SUPERBLOCK_SIZE
 }
 
 
@@ -24,7 +24,7 @@ pub proof fn superblock_decode_reads_only_its_record(
     sb: Ext4Superblock,
 )
     requires
-        bytes.len() >= 1024,
+        bytes.len() >= Ext4Superblock::SUPERBLOCK_SIZE,
         superblock_decode_ensures(bytes, sb),
     ensures
         sb.s_magic == le_u16_at(bytes, 56),
