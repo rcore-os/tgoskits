@@ -290,17 +290,25 @@ enum RecvTarget {
 }
 
 fn resolve_recv_target(fd: i32) -> StarryResult<RecvTarget> {
-    if let Ok(packet) = PacketSocket::from_fd(fd) {
-        return Ok(RecvTarget::Packet(packet));
+    // Linux do_recvmmsg looks the descriptor up once for the whole batch
+    // (net/socket.c:2992): one fget, then classify that single object. The
+    // family probes downcast the one Arc instead of re-looking the fd up — a
+    // concurrent close/dup2 must not change the object mid-syscall. Errors:
+    // an unknown descriptor is EBADF from the one lookup, a non-socket file
+    // is NotASocket (ENOTSOCK), both before any userspace copy.
+    let file = get_file_like(fd)?;
+    let file = match file.downcast_arc::<PacketSocket>() {
+        Ok(packet) => return Ok(RecvTarget::Packet(packet)),
+        Err(file) => file,
+    };
+    let file = match file.downcast_arc::<Socket>() {
+        Ok(socket) => return Ok(RecvTarget::Stream(socket)),
+        Err(file) => file,
+    };
+    match file.downcast_arc::<NetlinkSocket>() {
+        Ok(netlink) => Ok(RecvTarget::Netlink(netlink)),
+        Err(_) => Err(StarryError::NotASocket),
     }
-    if let Ok(socket) = Socket::from_fd(fd) {
-        return Ok(RecvTarget::Stream(socket));
-    }
-    if let Ok(netlink) = NetlinkSocket::from_fd(fd) {
-        return Ok(RecvTarget::Netlink(netlink));
-    }
-    get_file_like(fd)?;
-    Err(StarryError::NotASocket)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -316,7 +324,9 @@ fn recv_impl(
 ) -> StarryResult<RecvOutcome> {
     let socket = match target {
         RecvTarget::Packet(packet) => {
-            let (recv, from) = packet.recv_packet(&mut dst)?;
+            // Recv flags are per-call: MSG_DONTWAIT must reach the packet
+            // path even when the fd itself is blocking.
+            let (recv, from) = packet.recv_packet(&mut dst, flags & MSG_DONTWAIT != 0)?;
             let name_len = if let Some(name) = name {
                 let mut len = name.capacity.read(current)?;
                 from.write_to_user(current, name.addr, &mut len)?;
