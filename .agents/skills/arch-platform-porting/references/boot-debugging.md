@@ -1554,4 +1554,5 @@ DT 从 `/chosen` 获取 simple-framebuffer。核对最终候选内存图、no-ma
 
 - 早期画面读取首段未压缩的 newc。用 `cargo xtask image pack-boot-assets THEME boot-assets.cpio` 生成，再用 `cargo xtask image compose-initramfs boot-assets.cpio ROOT OUTPUT` 拼接，保持原根归档和后续符号归档顺序。不能把整个组合再次压缩。
 - 直接 EFI 启动可以传 `splash.assets=esp` 并提供 `\EFI\BOOT\boot-assets.cpio`。LoadFile2 已交付 initrd 时由加载器组合，固件不插入 ESP 文件。核对串口的 external assets 字节数、首帧和原生帧，再核对根选择。测试坏包、没有显示器和禁用画面的分支。
-- `local-terminal` 需要能导入私有图像的原生显示控制器。确认 GPU 完成线程和输入设备已经就绪，最后一个启动写入者已经退出。用键盘输入验证本地终端，独立检查串口。固件 GOP 本身不提供运行期键盘或输出交接。详见 `docs/design/early-display.md`。
+- `local-terminal` 需要可用的运行期显示和键盘。UEFI 下用标准 VGA 和 virtio-keyboard 检查 `Firmware framebuffer active`，再用 virtio-vga 和原生驱动检查 `native frame committed`。ArceOS Shell 的原生路径另开 `native-gpu`，Axvisor 固件路径显式开 `host-firmware` 并排除直通。检查本地键盘和独立串口。
+- 原生探测前必须结束早期借用。控制器复位前声明冲突，归属未知按冲突处理。已撤销的固件地址不能在探测失败后再用。无原生驱动时逐页核对新映射的物理地址、写权限和缓存属性，验证主平面恢复和脏行刷新。详见 `docs/design/early-display.md`。
