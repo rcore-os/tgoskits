@@ -2,6 +2,12 @@
 
 ArceOS、StarryOS 和 Axvisor 共享启动画面。主核在能安全写屏时绘制系统图标、名称和 `Powered by TGOSKITS`。正式驱动接管后，旋转光点表示系统还在准备。应用、用户空间或客户机即将接管时，启动任务清除光点并退出。串口始终保留。系统不会为了播放动画延迟启动。
 
+下表来自 x86_64 QEMU 的实际屏幕。StarryOS 动图把有变化的采样帧按每秒 10 帧循环播放，方便查看光点及退出效果，不代表实际启动耗时。
+
+| ArceOS | StarryOS | Axvisor |
+| --- | --- | --- |
+| ![ArceOS 启动画面](early-display/arceos.png) | ![StarryOS 准备动画](early-display/starry.gif) | ![Axvisor 宿主画面](early-display/axvisor.png) |
+
 ## 1. 启动和配置
 
 产品通过 axbuild 选择。三种目标分别写入 `AX_BOOT_PRODUCT=ArceOS`、`StarryOS` 和 `Axvisor`，缺少有效身份时跳过绘制。各产品使用独立几何图标和字标。新增配置只在支持宿主显示的机器上启用。
