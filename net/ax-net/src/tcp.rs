@@ -791,7 +791,12 @@ impl SocketOps for TcpSocket {
     }
 
     fn shutdown(&self, how: Shutdown) -> NetResult {
-        // TODO(mivik): shutdown
+        // Linux reports ENOTCONN when shutdown() targets a socket that never
+        // connected (only created or bound) or was already fully shut down.
+        // Reject before touching half-close state so the socket is unchanged.
+        if matches!(self.state.get(), State::Idle | State::Closed) {
+            return Err(NetError::NotConnected);
+        }
         if how.has_read() {
             self.rx_closed.store(true, Ordering::Release);
             // rx_closed is visible before waking RDHUP/EOF waiters.
