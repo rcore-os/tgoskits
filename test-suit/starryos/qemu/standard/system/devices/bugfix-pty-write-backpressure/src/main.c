@@ -1634,6 +1634,283 @@ static void test_echo_backpressure_wakes_on_master_drain(void) {
     close(m);
 }
 
+/* Fill both master's upper Passive line-discipline buffer and the underlying
+ * slave->master PTY ring with patterned bytes until both levels are full and
+ * slave writes hit steady EAGAIN. */
+static size_t fill_both_levels_pattern(int m, int s_nb, unsigned char *buf, size_t max_len) {
+    size_t filled = 0;
+    struct pollfd mpfd = {.fd = m, .events = POLLIN, .revents = 0};
+    struct pollfd spfd = {.fd = s_nb, .events = POLLOUT, .revents = 0};
+
+    while (filled < max_len) {
+        size_t chunk = max_len - filled;
+        if (chunk > 512) chunk = 512;
+        ssize_t w = write(s_nb, buf + filled, chunk);
+        if (w > 0) {
+            filled += (size_t)w;
+            continue;
+        }
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            while (filled < max_len) {
+                ssize_t b = write(s_nb, buf + filled, 1);
+                if (b > 0) {
+                    filled += (size_t)b;
+                } else {
+                    break;
+                }
+            }
+            /* Let master's Passive line discipline pull from the lower ring
+             * into its upper read buffer via poll(). */
+            mpfd.revents = 0;
+            (void)poll(&mpfd, 1, 0);
+            spfd.revents = 0;
+            if (poll(&spfd, 1, 20) > 0 && (spfd.revents & POLLOUT)) {
+                continue;
+            }
+            break;
+        }
+        break;
+    }
+    return filled;
+}
+
+/* Case 15: When both master's Passive upper buffer and the lower slave->master
+ * PTY ring are full, a single short raw master read (with no subsequent read
+ * or poll) must immediately refill from the lower ring and wake a blocked
+ * 1-byte slave writer, preserving exact byte order and total count. */
+static void test_passive_master_short_read_refills_and_wakes_writer(void) {
+    int m = -1, s = -1;
+    if (open_raw_pty(&m, &s) != 0) {
+        check(0, "case15_passive_master_short_read_refills_and_wakes_writer",
+              "open_raw_pty failed");
+        return;
+    }
+
+    const char *sname = ptsname(m);
+    int s_nb = sname ? open(sname, O_RDWR | O_NOCTTY | O_NONBLOCK) : -1;
+    if (s_nb < 0) {
+        close(s);
+        close(m);
+        check(0, "case15_passive_master_short_read_refills_and_wakes_writer",
+              "open O_NONBLOCK slave failed");
+        return;
+    }
+
+    const size_t cap = 131072;
+    unsigned char *expected = malloc(cap);
+    unsigned char *drained = calloc(1, cap);
+    if (!expected || !drained) {
+        free(expected);
+        free(drained);
+        close(s_nb);
+        close(s);
+        close(m);
+        check(0, "case15_passive_master_short_read_refills_and_wakes_writer", "malloc failed");
+        return;
+    }
+    for (size_t i = 0; i < cap; i++) expected[i] = pattern_byte(i + 29);
+
+    size_t filled = fill_both_levels_pattern(m, s_nb, expected, cap - 1);
+    /* Verify steady EAGAIN before spawning the blocked 1-byte writer. */
+    errno = 0;
+    ssize_t probe_w = write(s_nb, "x", 1);
+    int probe_eagain = (probe_w == -1 && (errno == EAGAIN || errno == EWOULDBLOCK));
+
+    unsigned char tail_byte = expected[filled];
+    pid_t writer = fork();
+    if (writer < 0) {
+        free(expected);
+        free(drained);
+        close(s_nb);
+        close(s);
+        close(m);
+        check(0, "case15_passive_master_short_read_refills_and_wakes_writer", "fork failed");
+        return;
+    }
+    if (writer == 0) {
+        close(m);
+        close(s_nb);
+        ssize_t w = write(s, &tail_byte, 1);
+        _exit(w == 1 ? 0 : 2);
+    }
+
+    int writer_slept = (wait_child_sleeping(writer, 3000) == 0);
+
+    /* Master performs ONLY ONE short raw read and does NOT read or poll again
+     * while waiting for the blocked 1-byte slave writer to complete. */
+    const size_t short_len = 16;
+    ssize_t first_read = read(m, drained, short_len);
+
+    int st = 0;
+    int writer_done = 0;
+    for (int elapsed = 0; elapsed < 2000; elapsed++) {
+        pid_t r = waitpid(writer, &st, WNOHANG);
+        if (r == writer) {
+            writer_done = 1;
+            break;
+        }
+        sleep_ms(1);
+    }
+    if (!writer_done) {
+        kill(writer, SIGKILL);
+        waitpid(writer, &st, 0);
+    }
+
+    /* Drain remaining bytes and verify exact FIFO byte order and total count. */
+    size_t expected_total = filled + (writer_done ? 1 : 0);
+    size_t got = (first_read > 0) ? (size_t)first_read : 0;
+    int drain_ok = (first_read == (ssize_t)short_len);
+    while (drain_ok && got < expected_total) {
+        struct pollfd mpfd = {.fd = m, .events = POLLIN, .revents = 0};
+        if (poll(&mpfd, 1, 3000) != 1 || !(mpfd.revents & POLLIN)) {
+            drain_ok = 0;
+            break;
+        }
+        ssize_t r = read(m, drained + got, expected_total - got);
+        if (r <= 0) {
+            drain_ok = 0;
+            break;
+        }
+        got += (size_t)r;
+    }
+    struct pollfd extra_pfd = {.fd = m, .events = POLLIN, .revents = 0};
+    int extra_poll = poll(&extra_pfd, 1, 50);
+
+    int data_ok = (drain_ok && got == filled + 1 &&
+                   memcmp(drained, expected, filled + 1) == 0 && extra_poll == 0);
+    int writer_ok = (writer_done && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    int ok = (filled > 0 && probe_eagain && writer_slept &&
+              first_read == (ssize_t)short_len && writer_ok && data_ok);
+    char msg[260];
+    snprintf(msg, sizeof(msg),
+             "filled=%zu eagain=%d slept=%d first=%zd done=%d st=0x%x got=%zu/%zu extra=%d data=%d",
+             filled, probe_eagain, writer_slept, first_read, writer_done, st,
+             got, filled + 1, extra_poll, data_ok);
+    check(ok, "case15_passive_master_short_read_refills_and_wakes_writer", msg);
+
+    free(expected);
+    free(drained);
+    close(s_nb);
+    close(s);
+    close(m);
+}
+
+/* Case 16: In TIOCPKT mode with both buffers full, a 1-byte header-only read
+ * must not consume payload or trigger a spurious refill, while a data-frame
+ * read must return a single TIOCPKT_DATA header (never duplicated across the
+ * post-pop refill) and preserve all payload bytes in exact FIFO order. */
+static void test_tiocpkt_single_header_across_passive_refill(void) {
+    int m = -1, s = -1;
+    if (open_raw_pty(&m, &s) != 0) {
+        check(0, "case16_tiocpkt_single_header_across_passive_refill", "open_raw_pty failed");
+        return;
+    }
+
+    int pkt_on = 1;
+    if (ioctl(m, TIOCPKT, &pkt_on) != 0) {
+        close(s);
+        close(m);
+        check(0, "case16_tiocpkt_single_header_across_passive_refill", "ioctl(TIOCPKT) failed");
+        return;
+    }
+
+    const char *sname = ptsname(m);
+    int s_nb = sname ? open(sname, O_RDWR | O_NOCTTY | O_NONBLOCK) : -1;
+    if (s_nb < 0) {
+        close(s);
+        close(m);
+        check(0, "case16_tiocpkt_single_header_across_passive_refill",
+              "open O_NONBLOCK slave failed");
+        return;
+    }
+
+    const size_t cap = 131072;
+    unsigned char *expected = malloc(cap);
+    unsigned char *drained = calloc(1, cap);
+    if (!expected || !drained) {
+        free(expected);
+        free(drained);
+        close(s_nb);
+        close(s);
+        close(m);
+        check(0, "case16_tiocpkt_single_header_across_passive_refill", "malloc failed");
+        return;
+    }
+    for (size_t i = 0; i < cap; i++) expected[i] = pattern_byte(i + 47);
+
+    size_t filled = fill_both_levels_pattern(m, s_nb, expected, cap);
+
+    /* 1-byte header-only read: returns TIOCPKT_DATA without consuming payload
+     * or spuriously making the full lower ring writable. */
+    unsigned char hdr_only = 0xff;
+    ssize_t r_hdr = read(m, &hdr_only, 1);
+    struct pollfd spfd = {.fd = s_nb, .events = POLLOUT, .revents = 0};
+    int poll_after_hdr = poll(&spfd, 1, 20);
+    errno = 0;
+    ssize_t w_after_hdr = write(s_nb, "x", 1);
+    int no_spurious_refill = (poll_after_hdr == 0 && w_after_hdr == -1 &&
+                              (errno == EAGAIN || errno == EWOULDBLOCK));
+
+    /* Short data-frame read (1 header + 16 payload): must have a single
+     * TIOCPKT_DATA header, exact first 16 payload bytes, and immediately make
+     * the lower ring writable via post-pop refill. */
+    unsigned char frame[513];
+    ssize_t r_short = read(m, frame, 17);
+    int short_ok = (r_short == 17 && frame[0] == TIOCPKT_DATA &&
+                    memcmp(frame + 1, expected, 16) == 0);
+    spfd.revents = 0;
+    int poll_after_data = poll(&spfd, 1, 500);
+    int refilled_after_data = (poll_after_data == 1 && (spfd.revents & POLLOUT) != 0);
+
+    size_t got = 0;
+    if (short_ok) {
+        memcpy(drained, frame + 1, 16);
+        got = 16;
+    }
+
+    int frames_ok = short_ok;
+    while (frames_ok && got < filled) {
+        struct pollfd mpfd = {.fd = m, .events = POLLIN, .revents = 0};
+        if (poll(&mpfd, 1, 3000) != 1 || !(mpfd.revents & POLLIN)) {
+            frames_ok = 0;
+            break;
+        }
+        size_t want_payload = filled - got;
+        if (want_payload > sizeof(frame) - 1) want_payload = sizeof(frame) - 1;
+        ssize_t r = read(m, frame, want_payload + 1);
+        if (r < 2 || frame[0] != TIOCPKT_DATA) {
+            frames_ok = 0;
+            break;
+        }
+        size_t payload_n = (size_t)(r - 1);
+        if (got + payload_n > filled) {
+            frames_ok = 0;
+            break;
+        }
+        memcpy(drained + got, frame + 1, payload_n);
+        got += payload_n;
+    }
+
+    struct pollfd extra_pfd = {.fd = m, .events = POLLIN, .revents = 0};
+    int extra_poll = poll(&extra_pfd, 1, 50);
+    int data_ok = (frames_ok && got == filled && memcmp(drained, expected, filled) == 0 &&
+                   extra_poll == 0);
+    int ok = (filled > 0 && r_hdr == 1 && hdr_only == TIOCPKT_DATA &&
+              no_spurious_refill && short_ok && refilled_after_data && data_ok);
+    char msg[260];
+    snprintf(msg, sizeof(msg),
+             "filled=%zu hdr=(%zd,0x%x) no_spur=%d short=%zd refilled=%d got=%zu/%zu extra=%d data=%d",
+             filled, r_hdr, hdr_only, no_spurious_refill, r_short, refilled_after_data,
+             got, filled, extra_poll, data_ok);
+    check(ok, "case16_tiocpkt_single_header_across_passive_refill", msg);
+
+    free(expected);
+    free(drained);
+    close(s_nb);
+    close(s);
+    close(m);
+}
+
 int main(void) {
 
     test_slave_blocking_large_write();
@@ -1650,6 +1927,8 @@ int main(void) {
     test_write_lock_signal_cancel_next_waiter_proceeds();
     test_pollout_suppressed_while_write_locked();
     test_echo_backpressure_wakes_on_master_drain();
+    test_passive_master_short_read_refills_and_wakes_writer();
+    test_tiocpkt_single_header_across_passive_refill();
 
     if (failures != 0) {
         fprintf(stderr, "FAILED: %d check(s) failed\n", failures);

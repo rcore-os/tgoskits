@@ -784,7 +784,15 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
                 } else {
                     0
                 };
-                return Ok(prefix_len + self.buf_rx.pop_slice(&mut buf[prefix_len..]));
+                let consumed = self.buf_rx.pop_slice(&mut buf[prefix_len..]);
+                if consumed > 0 {
+                    // Refill the passive upper buffer immediately after
+                    // consuming payload bytes so freed capacity propagates to
+                    // the underlying reader (and wakes blocked PTY writers)
+                    // without waiting for another read/poll.
+                    reader.poll();
+                }
+                return Ok(prefix_len + consumed);
             }
             // An empty stream has no data header, including at EOF.
             return if reader.closed() {
@@ -1527,5 +1535,117 @@ mod tests {
             2
         );
         assert_eq!(out, b"a\n");
+    }
+
+    struct TrackingReader {
+        data: Vec<u8>,
+        pos: Arc<AtomicUsize>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl TrackingReader {
+        fn new(data: Vec<u8>, pos: Arc<AtomicUsize>, calls: Arc<AtomicUsize>) -> Self {
+            Self { data, pos, calls }
+        }
+    }
+
+    impl TtyRead for TrackingReader {
+        fn read(&mut self, buf: &mut [u8]) -> usize {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let cur = self.pos.load(Ordering::Acquire);
+            let remaining = &self.data[cur..];
+            let n = remaining.len().min(buf.len());
+            buf[..n].copy_from_slice(&remaining[..n]);
+            self.pos.store(cur + n, Ordering::Release);
+            n
+        }
+
+        fn discard_input(&mut self) -> StarryResult<()> {
+            self.pos.store(self.data.len(), Ordering::Release);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn passive_read_refills_underlying_reader_after_consuming_from_full_buffer() {
+        let payload: Vec<u8> = (0..(BUF_SIZE + 64)).map(|i| (i % 251) as u8).collect();
+        let pos = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut ldisc = LineDiscipline::new(
+            Arc::new(Terminal::default()),
+            TtyConfig {
+                reader: TrackingReader::new(payload.clone(), pos.clone(), calls.clone()),
+                writer: MockWriter,
+                process_mode: ProcessMode::Passive(Arc::new(PollSet::new())),
+            },
+        );
+
+        // Pre-fill upper buf_rx completely; 64 bytes remain in lower reader.
+        assert!(ldisc.poll_read());
+        assert_eq!(pos.load(Ordering::Acquire), BUF_SIZE);
+
+        // A single 16-byte read must return 16 bytes and immediately refill 16
+        // bytes from the underlying reader without waiting for another read/poll.
+        let mut first = [0u8; 16];
+        assert_eq!(ldisc.read(&mut first).unwrap(), 16);
+        assert_eq!(&first, &payload[..16]);
+        assert_eq!(pos.load(Ordering::Acquire), BUF_SIZE + 16);
+
+        let mut received = first.to_vec();
+        let mut chunk = [0u8; 64];
+        while received.len() < payload.len() {
+            let n = ldisc.read(&mut chunk).unwrap();
+            assert!(n > 0);
+            received.extend_from_slice(&chunk[..n]);
+        }
+        assert_eq!(received, payload);
+        assert_eq!(pos.load(Ordering::Acquire), payload.len());
+    }
+
+    #[test]
+    fn passive_read_packet_header_only_skips_refill_and_data_read_has_single_header() {
+        let payload: Vec<u8> = (0..(BUF_SIZE + 64))
+            .map(|i| ((i + 7) % 251) as u8)
+            .collect();
+        let pos = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut ldisc = LineDiscipline::new(
+            Arc::new(Terminal::default()),
+            TtyConfig {
+                reader: TrackingReader::new(payload.clone(), pos.clone(), calls.clone()),
+                writer: MockWriter,
+                process_mode: ProcessMode::Passive(Arc::new(PollSet::new())),
+            },
+        );
+
+        assert!(ldisc.poll_read());
+        assert_eq!(pos.load(Ordering::Acquire), BUF_SIZE);
+        let calls_before_hdr = calls.load(Ordering::Relaxed);
+
+        // 1-byte TIOCPKT read returns only the header with 0 payload consumed
+        // and must NOT trigger a post-pop refill against the lower reader.
+        let mut hdr_only = [0xffu8; 1];
+        assert_eq!(ldisc.read_packet(&mut hdr_only).unwrap(), 1);
+        assert_eq!(hdr_only[0], linux_raw_sys::general::TIOCPKT_DATA as u8);
+        assert_eq!(pos.load(Ordering::Acquire), BUF_SIZE);
+        assert_eq!(calls.load(Ordering::Relaxed), calls_before_hdr);
+
+        // Data-frame read returns one TIOCPKT_DATA header + 16 payload bytes
+        // and immediately refills 16 bytes from the lower reader.
+        let mut frame = [0xffu8; 17];
+        assert_eq!(ldisc.read_packet(&mut frame).unwrap(), 17);
+        assert_eq!(frame[0], linux_raw_sys::general::TIOCPKT_DATA as u8);
+        assert_eq!(&frame[1..], &payload[..16]);
+        assert_eq!(pos.load(Ordering::Acquire), BUF_SIZE + 16);
+
+        let mut received = frame[1..].to_vec();
+        let mut big_frame = [0u8; 65];
+        while received.len() < payload.len() {
+            let n = ldisc.read_packet(&mut big_frame).unwrap();
+            assert!(n >= 2);
+            assert_eq!(big_frame[0], linux_raw_sys::general::TIOCPKT_DATA as u8);
+            received.extend_from_slice(&big_frame[1..n]);
+        }
+        assert_eq!(received, payload);
     }
 }
