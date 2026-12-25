@@ -37,10 +37,16 @@ log.workspace = true
 mmio-api.workspace = true
 ax-memory-addr.workspace = true
 ax-percpu.workspace = true
-rdrive.workspace = true
+rdrive = { workspace = true, default-features = false }
 someboot.workspace = true
 somehal.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(not(target_arch = "riscv32"))'.dependencies]
+rdrive = { workspace = true, features = ["acpi"] }
+
+[target.'cfg(target_arch = "riscv32")'.dependencies]
+ax-sync = { workspace = true, features = ["rv32-single-hart"] }
 
 [package.metadata.axplat]
 platform = "dyn"

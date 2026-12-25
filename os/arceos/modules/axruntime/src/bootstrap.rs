@@ -67,18 +67,7 @@ fn initialize_primary_platform(cpu_id: usize, arg: usize) {
     }
 }
 
-/// The main entry point of the ArceOS runtime.
-///
-/// It is called from the bootstrapping code in the specific platform crate
-/// (see [`ax_plat::main`]).
-///
-/// `cpu_id` is the logic ID of the current CPU, and `arg` is passed from the
-/// bootloader (typically the device tree blob address).
-///
-/// In multi-core environment, this function is called on the primary core, and
-/// secondary cores call [`crate::rust_main_secondary`].
-#[cfg_attr(not(test), ax_plat::main)]
-pub fn rust_main(cpu_id: usize, arg: usize) -> ! {
+pub(crate) fn rust_main_initialized_path(cpu_id: usize, arg: usize) -> ! {
     ax_hal::percpu::init_primary(cpu_id);
     crate::guard::assert_boot_preemption_held();
     // After per-CPU init, before scheduler/IPI/IRQ paths can allocate.

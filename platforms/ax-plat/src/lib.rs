@@ -81,3 +81,7 @@ unsafe extern "Rust" {
     fn __axplat_main(cpu_id: usize, arg: usize) -> !;
     fn __axplat_secondary_main(cpu_id: usize) -> !;
 }
+#[cfg(all(target_arch = "riscv32", not(feature = "rv32-single-hart")))]
+compile_error!("RV32 ax-plat requires the explicit rv32-single-hart atomic profile");
+#[cfg(all(target_arch = "riscv32", feature = "smp"))]
+compile_error!("RV32 single-hart ax-plat cannot be combined with SMP");

@@ -5,8 +5,12 @@
 //! mutable endpoint; remote producers publish scheduler deadlines through
 //! ax-task and let the owning CPU reconcile them here.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(not(target_arch = "riscv32"))]
+use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(target_arch = "riscv32")]
+use ax_sync::atomic::AtomicU64;
 #[cfg(feature = "scheduler-tick-pause")]
 use ax_task::thread::{ThreadId, current::current_thread_id};
 
@@ -153,6 +157,7 @@ fn commit_local_clock_event<R>(
     )
 }
 pub(crate) fn enable_irqs_after_scheduler_online(_online: crate::thread::PublishedCpuOnline) {
+    ax_cpu::timer::allow_boot_timer_irq();
     ax_cpu::interrupt::enable_irqs();
 }
 #[must_use = "a claimed clockevent firing transaction must be finished"]

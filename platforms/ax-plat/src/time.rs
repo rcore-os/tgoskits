@@ -1,7 +1,12 @@
 //! Time-related operations.
 
-use core::sync::atomic::{AtomicI64, Ordering};
+#[cfg(not(target_arch = "riscv32"))]
+use core::sync::atomic::AtomicI64;
+use core::sync::atomic::Ordering;
 pub use core::time::Duration;
+
+#[cfg(target_arch = "riscv32")]
+use portable_atomic::AtomicI64;
 
 /// A measurement of the system clock.
 ///

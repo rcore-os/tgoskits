@@ -18,6 +18,9 @@ pub mod trap;
 
 pub(crate) use trap::TrapOrigin;
 
+#[cfg(all(target_arch = "riscv32", kernel_tls))]
+compile_error!("RV32 M-mode currently requires LinuxCurrent (kernel TLS disabled)");
+
 #[cfg(feature = "context")]
 mod task_local;
 #[cfg(feature = "context")]

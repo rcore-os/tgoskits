@@ -1,9 +1,14 @@
+#[cfg(not(target_arch = "riscv32"))]
+use core::sync::atomic::AtomicU64;
 use core::{
     array,
     cell::UnsafeCell,
     mem::MaybeUninit,
-    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
+
+#[cfg(target_arch = "riscv32")]
+use ax_sync::atomic::AtomicU64;
 
 pub(super) const TX_FRAME_BYTES: usize = 256;
 const TX_FRAME_CAPACITY: usize = 16;

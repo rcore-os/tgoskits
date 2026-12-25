@@ -112,13 +112,17 @@ impl AppContext {
         };
         let runtime_env = environment.runtime;
         let environment_features = environment.features;
-        let saved = ArceosCommandSnapshot::load(self.workspace_root())?;
         let inherit = provided.is_none()
             && cli.preset.is_none()
             && cli.config.is_none()
             && cli.package.is_none()
             && cli.arch.is_none()
             && cli.target.is_none();
+        let saved = if inherit {
+            ArceosCommandSnapshot::load(self.workspace_root())?
+        } else {
+            ArceosCommandSnapshot::default()
+        };
         let path = cli
             .config
             .as_deref()

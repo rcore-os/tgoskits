@@ -1,13 +1,16 @@
 //! Boot console device resolution from command line and firmware metadata.
 
 pub use ax_plat::console::{ConsoleDeviceIdError, ConsoleSelection};
-use rdrive::{DeviceId, Fdt, probe::acpi::AcpiResourceAddress};
+#[cfg(not(target_arch = "riscv32"))]
+use rdrive::probe::acpi::AcpiResourceAddress;
+use rdrive::{DeviceId, Fdt};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConsoleSpec {
     TtyS(usize),
     TtyAma(usize),
     RockchipFiq(usize),
+    #[cfg(not(target_arch = "riscv32"))]
     AcpiSerial(Option<AcpiResourceAddress>),
     VirtualTty,
 }
@@ -15,10 +18,15 @@ enum ConsoleSpec {
 /// Selects the requested console, consulting firmware defaults only if unspecified.
 pub fn device_id() -> ax_plat::console::ConsoleDeviceIdResult {
     match device_id_from_bootargs(someboot::cmdline()) {
-        Err(ConsoleDeviceIdError::NotSpecified) => device_id_from_acpi_spcr()
-            .or_else(device_id_from_fdt_stdout)
-            .map(ConsoleSelection::Device)
-            .ok_or(ConsoleDeviceIdError::NotSpecified),
+        Err(ConsoleDeviceIdError::NotSpecified) => {
+            #[cfg(target_arch = "riscv32")]
+            let found = device_id_from_fdt_stdout();
+            #[cfg(not(target_arch = "riscv32"))]
+            let found = device_id_from_acpi_spcr().or_else(device_id_from_fdt_stdout);
+            found
+                .map(ConsoleSelection::Device)
+                .ok_or(ConsoleDeviceIdError::NotSpecified)
+        }
         explicit => explicit,
     }
 }
@@ -26,6 +34,13 @@ pub fn device_id() -> ax_plat::console::ConsoleDeviceIdResult {
 fn device_id_from_bootargs(
     cmdline: Option<&str>,
 ) -> Result<ConsoleSelection, ConsoleDeviceIdError> {
+    #[cfg(target_arch = "riscv32")]
+    return device_id_from_bootargs_with(
+        cmdline,
+        device_id_from_serial_index,
+        device_id_from_rockchip_fiq_index,
+    );
+    #[cfg(not(target_arch = "riscv32"))]
     device_id_from_bootargs_with(
         cmdline,
         device_id_from_serial_index,
@@ -38,7 +53,9 @@ fn device_id_from_bootargs_with(
     cmdline: Option<&str>,
     serial_device_id: impl Fn(usize) -> Option<DeviceId>,
     rockchip_fiq_device_id: impl Fn(usize) -> Option<DeviceId>,
-    acpi_address_device_id: impl Fn(AcpiResourceAddress) -> Option<DeviceId>,
+    #[cfg(not(target_arch = "riscv32"))] acpi_address_device_id: impl Fn(
+        AcpiResourceAddress,
+    ) -> Option<DeviceId>,
 ) -> Result<ConsoleSelection, ConsoleDeviceIdError> {
     let cmdline = cmdline.ok_or(ConsoleDeviceIdError::NotSpecified)?;
     let spec = requested_console(cmdline)?;
@@ -46,6 +63,7 @@ fn device_id_from_bootargs_with(
         ConsoleSpec::TtyS(index) => return Ok(ConsoleSelection::TtyS(index)),
         ConsoleSpec::TtyAma(index) => serial_device_id(index),
         ConsoleSpec::RockchipFiq(index) => rockchip_fiq_device_id(index),
+        #[cfg(not(target_arch = "riscv32"))]
         ConsoleSpec::AcpiSerial(address) => address.and_then(acpi_address_device_id),
         ConsoleSpec::VirtualTty => return Err(ConsoleDeviceIdError::NoHardwareDevice),
     };
@@ -74,6 +92,7 @@ fn console_specs(cmdline: &str) -> impl Iterator<Item = ConsoleSpec> + '_ {
 
 fn parse_console_spec(spec: &str) -> Option<ConsoleSpec> {
     let name = spec.split(',').next().unwrap_or(spec);
+    #[cfg(not(target_arch = "riscv32"))]
     if name == "uart" || name == "uart8250" {
         return Some(ConsoleSpec::AcpiSerial(parse_acpi_serial_address(spec)));
     }
@@ -93,6 +112,7 @@ fn parse_console_spec(spec: &str) -> Option<ConsoleSpec> {
         .or_else(|| parse_number_suffix(name, "ttyFIQ").map(ConsoleSpec::RockchipFiq))
 }
 
+#[cfg(not(target_arch = "riscv32"))]
 fn parse_acpi_serial_address(spec: &str) -> Option<AcpiResourceAddress> {
     let mut fields = spec.split(',');
     let name = fields.next()?;
@@ -126,9 +146,13 @@ fn parse_number_suffix(name: &str, prefix: &str) -> Option<usize> {
 }
 
 fn device_id_from_serial_index(index: usize) -> Option<DeviceId> {
+    #[cfg(target_arch = "riscv32")]
+    return fdt_serial_alias_device_id(index);
+    #[cfg(not(target_arch = "riscv32"))]
     device_id_from_serial_index_with(index, fdt_serial_alias_device_id, device_id_from_acpi_spcr)
 }
 
+#[cfg(not(target_arch = "riscv32"))]
 fn device_id_from_serial_index_with(
     index: usize,
     fdt_device_id: impl FnOnce(usize) -> Option<DeviceId>,
@@ -156,6 +180,7 @@ fn device_id_from_rockchip_fiq_index(index: usize) -> Option<DeviceId> {
     .flatten()
 }
 
+#[cfg(not(target_arch = "riscv32"))]
 fn device_id_from_acpi_spcr() -> Option<DeviceId> {
     rdrive::acpi_spcr_console_device_id()
 }

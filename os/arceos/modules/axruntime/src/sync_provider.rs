@@ -1,11 +1,11 @@
 //! Native ArceOS lock facade and `ax-sync` bridge provider.
-#[cfg(not(all(feature = "host-test", not(target_os = "none"))))]
-use core::sync::atomic::AtomicU64;
 use core::{
     panic::Location,
     sync::atomic::{AtomicBool, AtomicUsize},
 };
 
+#[cfg(not(all(feature = "host-test", not(target_os = "none"))))]
+use ax_sync::atomic::AtomicU64;
 use ax_task::runtime::{cpu::LocalIrqState, task_runtime};
 
 #[cfg(all(feature = "host-test", not(target_os = "none")))]

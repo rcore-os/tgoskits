@@ -145,6 +145,12 @@ pub fn ticks() -> usize {
     crate::arch::Arch::systimer_tick()
 }
 
+/// Get the full-width current timer tick count.
+#[inline]
+pub fn ticks64() -> u64 {
+    crate::arch::Arch::systimer_tick64()
+}
+
 /// Reports whether scheduler users may sample the raw counter on any CPU.
 #[inline]
 #[cfg(not(target_arch = "x86_64"))]

@@ -283,10 +283,12 @@ fn console_candidate() -> Option<ConsoleCandidate> {
         spec,
         source: ConsoleSource::CommandLine,
     });
-    #[cfg(not(target_arch = "riscv64"))]
+    #[cfg(not(any(target_arch = "riscv64", target_arch = "riscv32")))]
     let cmdline = cmdline.or_else(|| {
         discover_firmware_console(crate::fdt::fdt_base(), crate::acpi::earlycon::discover)
     });
+    #[cfg(target_arch = "riscv32")]
+    let cmdline = cmdline.or_else(|| discover_firmware_console(crate::fdt::fdt_base(), || None));
     cmdline
 }
 
@@ -373,6 +375,7 @@ fn check_boot_mmio(
     {
         return Err(EarlyUartInitError::BootDataConflict);
     }
+    #[cfg(not(target_arch = "riscv32"))]
     if crate::acpi::console_shares_table_page(&pages) {
         return Err(EarlyUartInitError::AcpiTableConflict);
     }

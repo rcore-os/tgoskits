@@ -14,6 +14,8 @@ fn main() -> ! {
     let cpu_idx = somehal::smp::early_current_cpu_idx();
     bind_current_cpu(cpu_index(cpu_idx))
         .unwrap_or_else(|error| panic!("failed to bind the primary CPU-local area: {error}"));
+    #[cfg(target_arch = "riscv32")]
+    someboot::println!("ARCEOS_RV32_MMODE_EARLY cpu={cpu_idx} fdt={args:#x}");
     // SAFETY: the primary's CPU-local state is installed. IRQs are still
     // masked, and no secondary or boot resource consumer can run yet.
     unsafe { somehal::initialize_boot_resources() };

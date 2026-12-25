@@ -71,6 +71,7 @@ enum Arch {
     Loongarch64,
     Arch64,
     X86_64,
+    Riscv32,
     Riscv64,
 }
 
@@ -80,6 +81,7 @@ impl From<&str> for Arch {
             "loongarch64" => Arch::Loongarch64,
             "aarch64" => Arch::Arch64,
             "x86_64" => Arch::X86_64,
+            "riscv32" => Arch::Riscv32,
             "riscv64" => Arch::Riscv64,
             _ => panic!("unsupported target arch: {s}"),
         }
@@ -111,6 +113,7 @@ impl Build {
             Arch::Loongarch64 => self.prepare_loongarch64(),
             Arch::Arch64 => self.prepare_aarch64(),
             Arch::X86_64 => self.prepare_x86_64(),
+            Arch::Riscv32 => self.prepare_riscv32(),
             Arch::Riscv64 => self.prepare_riscv64(),
         }
 
@@ -154,6 +157,35 @@ impl Build {
         self.write_linker_script(LinkerArch::X86_64);
     }
 
+    fn prepare_riscv32(&mut self) {
+        assert!(
+            !self.uspace
+                && !self.hv
+                && !self.kernel_tls
+                && std::env::var_os("CARGO_FEATURE_MMU").is_none()
+                && std::env::var_os("CARGO_FEATURE_EFI").is_none(),
+            "riscv32 bring-up requires no MMU, userspace, hypervisor, TLS or EFI"
+        );
+        self.kernel_paddr = if std::env::var_os("CARGO_FEATURE_ESP32P4_PSRAM_TEST").is_some()
+            || std::env::var_os("CARGO_FEATURE_ESP32P4_PSRAM_LOADER").is_some()
+            || std::env::var_os("CARGO_FEATURE_ESP32P4_FLASH_LOADER").is_some()
+            || std::env::var_os("CARGO_FEATURE_ESP32P4_RAM_TRAMPOLINE").is_some()
+            || std::env::var_os("CARGO_FEATURE_ESP32P4_TIMER_TEST").is_some()
+        {
+            0x4ff8_0000
+        } else if std::env::var_os("CARGO_FEATURE_ESP32P4_RAM_LOADER").is_some() {
+            0x4ffa_c000
+        } else if std::env::var_os("CARGO_FEATURE_ESP32P4_RUNTIME_INIT").is_some() {
+            0x4800_0000
+        } else if std::env::var_os("CARGO_FEATURE_ESP32P4_RAM_EARLY").is_some() {
+            0x4ff0_0000
+        } else {
+            0x8000_0000
+        };
+        self.kernel_vaddr = self.kernel_paddr;
+        self.write_linker_script(LinkerArch::Riscv32);
+    }
+
     fn prepare_riscv64(&mut self) {
         self.kernel_paddr = env_u64("SOMEBOOT_RISCV64_KERNEL_LOAD_PADDR").unwrap_or(0x8020_0000);
         if self.uspace || self.hv {
@@ -174,6 +206,24 @@ impl Build {
                 kernel_tls: self.kernel_tls,
             },
         );
+        let ld = if arch == LinkerArch::Riscv32
+            && std::env::var_os("CARGO_FEATURE_ESP32P4_RAM_LOADER").is_some()
+        {
+            include_str!("src/arch/riscv32/esp32p4-loader.ld").into()
+        } else if arch == LinkerArch::Riscv32
+            && (std::env::var_os("CARGO_FEATURE_ESP32P4_PSRAM_TEST").is_some()
+                || std::env::var_os("CARGO_FEATURE_ESP32P4_PSRAM_LOADER").is_some()
+                || std::env::var_os("CARGO_FEATURE_ESP32P4_FLASH_LOADER").is_some())
+        {
+            include_str!("src/arch/riscv32/esp32p4-psram-test.ld").into()
+        } else if arch == LinkerArch::Riscv32
+            && (std::env::var_os("CARGO_FEATURE_ESP32P4_RAM_TRAMPOLINE").is_some()
+                || std::env::var_os("CARGO_FEATURE_ESP32P4_TIMER_TEST").is_some())
+        {
+            include_str!("src/arch/riscv32/esp32p4-trampoline.ld").into()
+        } else {
+            ld
+        };
         let ld_dst = self.out_dir.join(Self::LD_NAME);
         fs::write(ld_dst, ld).unwrap();
     }

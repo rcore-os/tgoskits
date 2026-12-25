@@ -51,6 +51,12 @@ cfg_select! {
         #[path = "arch/loongarch64/loongson.rs"]
         mod loongson;
 
+        #[cfg(target_arch = "riscv32")]
+        #[path = "arch/riscv32/mod.rs"]
+        /// Architecture-specific boot implementation.
+        pub mod arch;
+
+        #[cfg(not(target_arch = "riscv32"))]
         mod acpi;
         mod boot_cell;
         mod boot_payload;
@@ -74,6 +80,7 @@ cfg_select! {
         /// System timer abstraction and deadline programming.
         pub mod timer;
 
+        #[cfg(not(target_arch = "riscv32"))]
         pub use acpi::rsdp_addr_phys;
         pub use boot_payload::{Initramfs, InitramfsPages, InitramfsRange, take_boot_initramfs};
         pub use cmdline::cmdline;
@@ -270,6 +277,15 @@ cfg_select! {
             /// Get the current timer tick count
             fn systimer_tick() -> usize;
 
+            /// Get the full-width current timer tick count.
+            ///
+            /// Architectures whose hardware counter is wider than `usize`
+            /// override this method so the scheduler clock never truncates the
+            /// high half. The default preserves the existing counter width.
+            fn systimer_tick64() -> u64 {
+                Self::systimer_tick() as u64
+            }
+
             /// Applies a data-cache maintenance operation to a mapped range.
             ///
             /// `addr` is the range start and `size` is its length in bytes;
@@ -366,7 +382,7 @@ cfg_select! {
                 const NANOS_PER_SEC: u128 = 1_000_000_000;
                 let ticks =
                     (interval.as_nanos() * Self::systimer_freq() as u128 / NANOS_PER_SEC) as u64;
-                let deadline = (Self::systimer_tick() as u64).saturating_add(ticks.max(1));
+                let deadline = Self::systimer_tick64().saturating_add(ticks.max(1));
                 Self::systimer_set_deadline(deadline);
             }
         }
@@ -432,6 +448,9 @@ cfg_select! {
             // SAFETY: the primary reached its final stack and mappings, and
             // relocation and the architecture's transition barriers are done.
             unsafe { console::finish_relocation() };
+            #[cfg(target_arch = "riscv32")]
+            println!("RV32 M-mode identity map ready");
+            #[cfg(not(target_arch = "riscv32"))]
             println!("MMU ok...");
             #[cfg(target_arch = "aarch64")]
             arch::prepare_power();
@@ -454,4 +473,9 @@ cfg_select! {
         }
     }
     _ => {}
+}
+
+#[cfg(all(target_arch = "riscv32", feature = "esp32p4-ram-early"))]
+pub fn p4_clic_tick_count() -> usize {
+    arch::p4_clic_tick_count()
 }
