@@ -231,7 +231,7 @@ use sleeping::Mutex;
     let lib = src.join("lib.rs");
     fs::write(&lib, "use ax_sync::lock_api::SleepingMutexAdapter;").unwrap();
     assert!(
-        files_findings(vec![lib], policy.as_ref())
+        files_findings(vec![lib.clone()], policy.as_ref())
             .unwrap()
             .is_empty()
     );

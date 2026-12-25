@@ -2,7 +2,7 @@
 
 #[cfg(test)]
 mod tests {
-    use ax_sync::{RawSpinLock, interface::CONTEXT_PREEMPT_IRQSAVE};
+    use ax_sync::{RawSpinLock, context::CONTEXT_PREEMPT_IRQSAVE};
 
     use crate::host_lock_provider::{
         acquire_count, last_acquire_context, last_acquire_state, last_release_state, release_count,

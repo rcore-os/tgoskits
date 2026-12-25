@@ -46,18 +46,6 @@ mod tests {
 
     pub struct MutexGuard<'a, T: ?Sized>(std::sync::MutexGuard<'a, T>);
 
-    impl<T> Mutex<T> {
-        /// Creates a const-ready host mutex with the same constructor contract as ax-sync.
-        pub const fn new(value: T) -> Self {
-            Self(std::sync::Mutex::new(value))
-        }
-
-        /// Creates a host mutex with the same construction contract as ax-sync.
-        pub fn new_initialized(value: T) -> Self {
-            Self::new(value)
-        }
-    }
-
     pub(super) fn current_thread_holds_irq_mutex() -> bool {
         IRQ_MUTEX_DEPTH.with(Cell::get) != 0
     }
@@ -146,6 +134,11 @@ mod tests {
         #[track_caller]
         pub const fn new(value: T) -> Self {
             Self(std::sync::Mutex::new(value))
+        }
+
+        /// Creates a host mutex with the same construction contract as ax-sync.
+        pub fn new_initialized(value: T) -> Self {
+            Self::new(value)
         }
 
         pub fn into_inner(self) -> T {

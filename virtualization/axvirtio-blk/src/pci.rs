@@ -367,7 +367,7 @@ mod tests {
     impl TestBackend {
         fn new(capacity_sectors: usize) -> Self {
             Self {
-                sectors: Mutex::new_initialized(vec![0x5a; capacity_sectors * 512]),
+                sectors: Mutex::new(vec![0x5a; capacity_sectors * 512]),
                 write_count: Arc::new(AtomicUsize::new(0)),
                 flush_count: Arc::new(AtomicUsize::new(0)),
             }
@@ -513,7 +513,7 @@ mod tests {
         let backend = BlockingWriteBackend::new(8, Arc::clone(&entered), Arc::clone(&release));
         let write_count = backend.write_count();
         let (transport, memory) = configure_transport(backend);
-        let memory = Arc::new(Mutex::new_initialized(memory));
+        let memory = Arc::new(Mutex::new(memory));
         prepare_write_request(&mut memory.lock().unwrap());
 
         let notify_transport = Arc::clone(&transport);
