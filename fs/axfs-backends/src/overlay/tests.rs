@@ -2396,3 +2396,251 @@ fn overlay_lower_hardlink_alias_state_survives_owner_eviction_and_copy_up() {
     drop(token_ef);
     assert!(observer.take_for(fs_id).is_empty());
 }
+
+#[test]
+fn overlay_reconstructed_upper_and_lower_aliases_share_owner_data_and_retirement() {
+    use axfs_ng_vfs::{FilesystemId, InodeId, InodeLifecycleObserver};
+
+    struct RecordingObserver(ax_sync::Mutex<Vec<(FilesystemId, InodeId)>>);
+    impl RecordingObserver {
+        fn take_for(&self, fs: FilesystemId) -> Vec<InodeId> {
+            let mut events = self.0.lock();
+            let mut matched = Vec::new();
+            events.retain(|&(event_fs, ino)| {
+                if event_fs == fs {
+                    matched.push(ino);
+                    false
+                } else {
+                    true
+                }
+            });
+            matched
+        }
+    }
+    impl InodeLifecycleObserver for RecordingObserver {
+        fn on_inode_retired(&self, filesystem: FilesystemId, inode: InodeId) {
+            self.0.lock().push((filesystem, inode));
+        }
+    }
+
+    let _pages = lock_test_page_provider();
+    let root = isolated_root();
+    let domain = root.mountpoint().domain();
+    let observer = Arc::new(RecordingObserver(ax_sync::Mutex::new(Vec::new())));
+    let weak_observer: alloc::sync::Weak<dyn InodeLifecycleObserver> =
+        Arc::downgrade(&observer) as alloc::sync::Weak<dyn InodeLifecycleObserver>;
+    domain.register_inode_lifecycle_observer(weak_observer);
+
+    let lower = Mountpoint::new_root(&tmpfs_in(domain, None)).root_location();
+    let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
+    let work = root.create("work", CreateSpec::Directory, ATTR).unwrap();
+
+    // Four lower hardlink pairs covering all combinations of:
+    // - lookup order: (upper then lower) vs (lower then upper)
+    // - FD close order: (upper FD first) vs (lower FD first)
+    let cases = [
+        ("u1", "l1", false, true),
+        ("u2", "l2", false, false),
+        ("u3", "l3", true, true),
+        ("u4", "l4", true, false),
+    ];
+    for (first, second, ..) in cases {
+        let f = lower.create(first, CreateSpec::Regular, ATTR).unwrap();
+        assert_eq!(
+            open_write(f.clone())
+                .unwrap()
+                .write_at(b"orig".as_slice(), 0),
+            Ok(4)
+        );
+        lower.link(second, &f).unwrap();
+    }
+    lower.mountpoint().set_readonly(true).unwrap();
+
+    let fs = new_overlayfs(
+        domain,
+        OverlayOptions {
+            lower_dirs: alloc::vec![lower],
+            upper_dir: Some(upper),
+            work_dir: Some(work),
+        },
+    )
+    .unwrap();
+    let mount = Mountpoint::new_root(&fs);
+    let merged = mount.root_location();
+    let fs_id = merged.mountpoint().filesystem_id();
+
+    for (upper_name, lower_name, lookup_lower_first, close_upper_first) in cases {
+        // Copy-up `upper_name`, keep only a watch token, then evict all cached dentries/owners.
+        let initial = merged.lookup_no_follow(upper_name).unwrap();
+        let ino = initial.inode();
+        let token = initial.entry().retain_inode_identity().unwrap();
+        assert_eq!(
+            open_write(initial).unwrap().write_at(b"up01".as_slice(), 0),
+            Ok(4)
+        );
+        merged.entry().as_dir().unwrap().clear_cached_entries();
+        assert!(observer.take_for(fs_id).is_empty());
+
+        // Reconstruct both aliases after eviction in the chosen lookup order.
+        let (upper_loc, lower_loc) = if lookup_lower_first {
+            let lower_loc = merged.lookup_no_follow(lower_name).unwrap();
+            assert_eq!(lower_loc.inode(), ino);
+            // Reading the lower alias immediately sees the promoted upper data
+            // even before the upper path itself is looked up again.
+            let mut buf = [0u8; 4];
+            assert_eq!(
+                open_read(lower_loc.clone())
+                    .unwrap()
+                    .read_at(buf.as_mut_slice(), 0),
+                Ok(4)
+            );
+            assert_eq!(&buf, b"up01");
+
+            let upper_loc = merged.lookup_no_follow(upper_name).unwrap();
+            assert_eq!(upper_loc.inode(), ino);
+            (upper_loc, lower_loc)
+        } else {
+            let upper_loc = merged.lookup_no_follow(upper_name).unwrap();
+            let lower_loc = merged.lookup_no_follow(lower_name).unwrap();
+            assert_eq!(upper_loc.inode(), ino);
+            assert_eq!(lower_loc.inode(), ino);
+            (upper_loc, lower_loc)
+        };
+
+        // Both aliases must share a single live owner and stay data-consistent.
+        let upper_file = open_write(upper_loc.clone()).unwrap();
+        let lower_file = open_write(lower_loc.clone()).unwrap();
+        assert_eq!(upper_file.write_at(b"from".as_slice(), 0), Ok(4));
+        let mut buf = [0u8; 4];
+        assert_eq!(
+            open_read(lower_loc.clone())
+                .unwrap()
+                .read_at(buf.as_mut_slice(), 0),
+            Ok(4)
+        );
+        assert_eq!(&buf, b"from");
+
+        assert_eq!(lower_file.write_at(b"peer".as_slice(), 0), Ok(4));
+        assert_eq!(
+            open_read(upper_loc.clone())
+                .unwrap()
+                .read_at(buf.as_mut_slice(), 0),
+            Ok(4)
+        );
+        assert_eq!(&buf, b"peer");
+
+        drop(upper_loc);
+        drop(lower_loc);
+
+        // Unlink both logical names while both FDs remain open.
+        merged.unlink(upper_name, false).unwrap();
+        assert!(observer.take_for(fs_id).is_empty());
+        merged.unlink(lower_name, false).unwrap();
+        assert!(
+            observer.take_for(fs_id).is_empty(),
+            "retirement must wait while both FDs are open"
+        );
+        merged.entry().as_dir().unwrap().clear_cached_entries();
+
+        // Closing the first FD (in either order) must NOT retire; closing the
+        // last FD must emit retirement exactly once.
+        if close_upper_first {
+            drop(upper_file);
+            assert!(
+                observer.take_for(fs_id).is_empty(),
+                "closing upper FD while lower alias FD is still open must not retire"
+            );
+            drop(lower_file);
+        } else {
+            drop(lower_file);
+            assert!(
+                observer.take_for(fs_id).is_empty(),
+                "closing lower alias FD while upper FD is still open must not retire"
+            );
+            drop(upper_file);
+        }
+        assert_eq!(
+            observer.take_for(fs_id),
+            alloc::vec![InodeId::new(ino)],
+            "closing final open FD must emit retirement exactly once"
+        );
+        drop(token);
+        assert!(observer.take_for(fs_id).is_empty());
+    }
+}
+
+#[test]
+fn overlay_copied_slot_rejection_drops_last_identity_outside_registry_lock() {
+    let _pages = lock_test_page_provider();
+    let root = isolated_root();
+    let domain = root.mountpoint().domain();
+
+    let lower = Mountpoint::new_root(&tmpfs_in(domain, None)).root_location();
+    let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
+    let work = root.create("work", CreateSpec::Directory, ATTR).unwrap();
+
+    let lower_file = lower.create("victim", CreateSpec::Regular, ATTR).unwrap();
+    assert_eq!(
+        open_write(lower_file)
+            .unwrap()
+            .write_at(b"lower-data".as_slice(), 0),
+        Ok(10)
+    );
+    lower.mountpoint().set_readonly(true).unwrap();
+
+    let fs = new_overlayfs(
+        domain,
+        OverlayOptions {
+            lower_dirs: alloc::vec![lower],
+            upper_dir: Some(upper.clone()),
+            work_dir: Some(work),
+        },
+    )
+    .unwrap();
+    let mount = Mountpoint::new_root(&fs);
+    let merged = mount.root_location();
+
+    // Copy-up `victim`, retain a watch token, then evict all overlay dentries/owners.
+    let copied = merged.lookup_no_follow("victim").unwrap();
+    let old_ino = copied.inode();
+    let token = copied.entry().retain_inode_identity().unwrap();
+    assert_eq!(
+        open_write(copied)
+            .unwrap()
+            .write_at(b"upper-data".as_slice(), 0),
+        Ok(10)
+    );
+    merged.entry().as_dir().unwrap().clear_cached_entries();
+
+    // Externally remove the copied upper entry without a whiteout to expose
+    // the copied lower slot again.
+    upper.unlink("victim", false).unwrap();
+
+    // Drop the watch token right before `get_or_create_for_file` drops the
+    // rejected `Arc<OverlayIdentity>`. If `rejected` were still dropped under
+    // `identities.0`, `OverlayIdentity::drop` would re-enter `identities.0`
+    // and self-deadlock deterministically.
+    let overlay_fs = merged.entry().downcast::<OverlayDir>().unwrap().fs.clone();
+    let token_slot = Arc::new(ax_sync::Mutex::new(Some(token)));
+    let token_for_hook = token_slot.clone();
+    *overlay_fs.identity_rejected_drop_hook.lock() = Some(Box::new(move || {
+        drop(token_for_hook.lock().take());
+    }));
+
+    let revealed = merged.lookup_no_follow("victim").unwrap();
+    assert!(
+        token_slot.lock().is_none(),
+        "hook must have dropped the external watch token during copied-slot rejection"
+    );
+    assert_ne!(
+        revealed.inode(),
+        old_ino,
+        "externally revealed copied lower slot must not reuse the old identity"
+    );
+    let mut buf = [0u8; 10];
+    assert_eq!(
+        open_read(revealed).unwrap().read_at(buf.as_mut_slice(), 0),
+        Ok(10)
+    );
+    assert_eq!(&buf, b"lower-data");
+}

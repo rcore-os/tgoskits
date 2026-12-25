@@ -66,6 +66,7 @@ impl OverlayDir {
         } else {
             fs.identities.create_unindexed(&fs)
         };
+        identity.register_live_owner();
         DirEntry::new_dir(
             |this| {
                 DirNode::new(Arc::new(Self {
@@ -179,14 +180,19 @@ impl OverlayDir {
         }))
     }
 
-    pub(super) fn build(&self, name: &str, backing: OverlayBacking) -> VfsResult<DirEntry> {
+    pub(super) fn build(
+        &self,
+        access: NamespaceAccess<'_>,
+        name: &str,
+        backing: OverlayBacking,
+    ) -> VfsResult<DirEntry> {
         let parent = self.this.upgrade().ok_or(VfsError::BadState)?;
         let reference = Reference::new(Some(parent), name.to_string());
         match backing {
             OverlayBacking::Directory { upper, lowers } => {
                 Ok(Self::entry(self.fs.clone(), upper, lowers, reference))
             }
-            binding => OverlayFile::entry(&self.fs, binding, reference),
+            binding => OverlayFile::entry(&self.fs, access, binding, reference),
         }
     }
 
@@ -213,7 +219,7 @@ impl OverlayDir {
         } else {
             OverlayBacking::leaf(location, true)
         };
-        self.build(name, binding)
+        self.build(access, name, binding)
     }
 
     fn native_names(
@@ -319,7 +325,7 @@ impl DirNodeOps for OverlayDir {
         let backing = self
             .select(access, name.as_str())?
             .ok_or(VfsError::NotFound)?;
-        self.build(name.as_str(), backing)
+        self.build(access, name.as_str(), backing)
     }
 
     fn revalidate_child_in(
@@ -405,7 +411,7 @@ impl OverlayDir {
 
 impl Drop for OverlayDir {
     fn drop(&mut self) {
-        if self.identity.claim_retirement_notification() {
+        if self.identity.unregister_live_owner_and_claim_retirement() {
             self.fs.notify_inode_retired(self.identity.inode());
         }
     }

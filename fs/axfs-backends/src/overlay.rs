@@ -211,6 +211,8 @@ fn new_overlayfs(domain: &Arc<VfsDomain>, mut options: OverlayOptions) -> VfsRes
             identities: IdentityRegistry::default(),
             #[cfg(all(test, feature = "host-test"))]
             fault: ax_sync::Mutex::new(None),
+            #[cfg(all(test, feature = "host-test"))]
+            identity_rejected_drop_hook: ax_sync::Mutex::new(None),
         });
         let root = OverlayDir::entry(
             fs.clone(),
@@ -320,6 +322,8 @@ struct OverlayFs {
     identities: IdentityRegistry,
     #[cfg(all(test, feature = "host-test"))]
     fault: ax_sync::Mutex<Option<tests::RenameHook>>,
+    #[cfg(all(test, feature = "host-test"))]
+    identity_rejected_drop_hook: ax_sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl OverlayFs {
@@ -327,9 +331,27 @@ impl OverlayFs {
         self.domain
             .notify_inode_retired(self.id, InodeId::new(inode));
     }
+
+    pub(super) fn upper_root(&self) -> Option<Location> {
+        let root = self
+            .root
+            .lock_irqsave()
+            .as_ref()
+            .and_then(WeakDirEntry::upgrade)?;
+        root.downcast::<OverlayDir>().ok()?.upper()
+    }
+
     #[cfg(all(test, feature = "host-test"))]
     fn take_rename_fault(&self) -> Option<tests::RenameHook> {
         self.fault.lock().take()
+    }
+
+    #[cfg(all(test, feature = "host-test"))]
+    pub(super) fn run_identity_rejected_drop_hook(&self) {
+        let hook = self.identity_rejected_drop_hook.lock().take();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     fn allocate_inode(&self) -> u64 {
