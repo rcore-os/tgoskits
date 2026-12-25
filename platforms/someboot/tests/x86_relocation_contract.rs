@@ -152,6 +152,7 @@ fn verify_three_runtime_load_biases(archive: &Path) {
             // The raw entry and Rust entry may share a codegen unit. Keep
             // the trampoline's relocation but let it resolve to the test stub.
             .arg("--weaken-symbol=kernel_entry")
+            .arg("--weaken-symbol=x86_64_warm_entry_rust")
             .arg(&full_object)
             .arg(&fixture_object),
         "prepare the loader fixture object for the test entry stub",
@@ -165,11 +166,30 @@ fn verify_three_runtime_load_biases(archive: &Path) {
         .globl kernel_entry
         .type kernel_entry,@function
 kernel_entry:
-        lea marker(%rip), %rdx
-        mov target_ptr(%rip), %rax
-        cmp %rdx, %rax
+        test %rdi, %rdi
+        jnz fixture_bad
+        test %rsi, %rsi
+        jnz fixture_bad
+        jmp fixture_relocated
+
+        .globl x86_64_warm_entry_rust
+        .type x86_64_warm_entry_rust,@function
+x86_64_warm_entry_rust:
+        mov $0x11223344, %rax
+        cmp %rax, %rdi
+        jne fixture_bad
+        mov $0x55667788, %rax
+        cmp %rax, %rsi
+        jne fixture_bad
+fixture_relocated:
+        lea marker(%rip), %rax
+        mov target_ptr(%rip), %rcx
+        cmp %rcx, %rax
         sete %al
         movzbq %al, %rax
+        ret
+fixture_bad:
+        xor %eax, %eax
         ret
 
         .section .data.fixture,"aw",@progbits
@@ -265,26 +285,25 @@ SECTIONS {{
 
     let image = fs::read(&fixture).expect("linked relocation fixture must be readable");
     let elf = ElfImage::parse(&image);
+    let warm_vaddr = symbol_address(&fixture, "x86_64_warm_entry");
     let mut mappings = Vec::new();
-    for _ in 0..3 {
+    for _ in 0..6 {
         mappings.push(elf.load(&image, MappingPermissions::ReadWriteExecute));
     }
-    let biases = mappings
-        .iter()
-        .map(|mapping| mapping.base_address().wrapping_sub(elf.link_base()))
-        .collect::<Vec<_>>();
-    assert_eq!(
-        biases
+    for group in [&mappings[..3], &mappings[3..]] {
+        let biases = group
             .iter()
-            .copied()
-            .collect::<std::collections::BTreeSet<_>>()
-            .len(),
-        3,
-        "the loader fixture must exercise three distinct runtime slides"
-    );
-    for mapping in &mappings {
+            .map(|mapping| mapping.base_address().wrapping_sub(elf.link_base()))
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            biases.len(),
+            3,
+            "the loader fixture must exercise three distinct runtime slides"
+        );
+    }
+    for mapping in &mappings[..3] {
         // SAFETY: ElfImage::load copied executable PT_LOAD bytes into this
-        // private RWX mapping and the entry offset was bounds-checked.
+        // private RWX mapping and the entry offsets were bounds-checked.
         let entry: unsafe extern "C" fn() -> usize =
             unsafe { core::mem::transmute(elf.entry_address(mapping)) };
         // SAFETY: the fixture entry has the declared no-argument ABI and its
@@ -292,12 +311,42 @@ SECTIONS {{
         assert_eq!(
             unsafe { entry() },
             1,
-            "relocation failed at a runtime slide"
+            "cold relocation failed at a runtime slide"
+        );
+    }
+    for mapping in &mappings[3..] {
+        // Warm runs in fresh mappings so cold relocation cannot mask a missing
+        // warm relocation loop.
+        let warm_pointer = elf.runtime_address(mapping, warm_vaddr);
+        // SAFETY: the warm fixture entry has the declared two-argument System V
+        // ABI and its stub checks both registers and the relocated pointer.
+        let warm: unsafe extern "C" fn(usize, usize) -> usize =
+            unsafe { core::mem::transmute(warm_pointer) };
+        assert_eq!(
+            unsafe { warm(0x1122_3344, 0x5566_7788) },
+            1,
+            "warm relocation failed at a runtime slide"
         );
     }
 
     drop(mappings);
     fs::remove_dir_all(&temp).expect("temporary relocation fixture must be removable");
+}
+
+fn symbol_address(elf: &Path, symbol: &str) -> usize {
+    let symbols = run_output(
+        Command::new("nm").arg("--defined-only").arg(elf),
+        "inspect linked fixture symbol",
+    );
+    symbols
+        .lines()
+        .find_map(|line| {
+            let mut fields = line.split_whitespace();
+            let address = fields.next()?;
+            fields.next()?;
+            (fields.next()? == symbol).then(|| usize::from_str_radix(address, 16).ok())?
+        })
+        .unwrap_or_else(|| panic!("linked fixture must define {symbol}:\n{symbols}"))
 }
 
 fn extract_archive_member_with_symbol(archive: &Path, symbol: &str, output: &Path) {

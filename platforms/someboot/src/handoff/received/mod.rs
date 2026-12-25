@@ -5,6 +5,53 @@ use crate::boot_cell::BootCell;
 #[cfg(target_arch = "loongarch64")]
 pub(crate) mod loongarch64;
 
+#[cfg(any(target_arch = "x86_64", target_arch = "loongarch64"))]
+use crate::{
+    handoff::protocol::memory_kind,
+    mem::{MemoryDescriptor, MemoryType, add_memory_descriptor},
+};
+
+#[cfg(any(target_arch = "x86_64", target_arch = "loongarch64"))]
+pub(crate) fn restore_inherited_memory_map(map: &crate::handoff::memory::BootMap) {
+    let image = crate::mem::kimage_range();
+    let start = image.start;
+    let end = image.end;
+    for region in &map.regions[..map.len] {
+        let a = region.range.start as usize;
+        let b = region.range.end().expect("validated boot memory range") as usize;
+        // The common early initializer inserts the target's actual KImage span.
+        let ranges = if a < end && b > start {
+            [(a, b.min(start)), (a.max(end), b)]
+        } else {
+            [(a, b), (0, 0)]
+        };
+        for (lo, hi) in ranges {
+            if lo < hi {
+                add_memory_descriptor(MemoryDescriptor::new_with_range(
+                    lo..hi,
+                    decode_kind(region.kind),
+                ))
+                .expect("failed to restore inherited map");
+            }
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "loongarch64"))]
+fn decode_kind(kind: u32) -> MemoryType {
+    match kind {
+        memory_kind::FREE => MemoryType::Free,
+        memory_kind::RAM => MemoryType::Ram,
+        memory_kind::KIMAGE => MemoryType::KImage,
+        memory_kind::RESERVED => MemoryType::Reserved,
+        memory_kind::MMIO => MemoryType::Mmio,
+        memory_kind::PER_CPU => MemoryType::PerCpuData,
+        memory_kind::BOOT_DATA => MemoryType::BootData,
+        memory_kind::RECLAIMABLE => MemoryType::BootReclaimable,
+        _ => unreachable!("validated boot memory kind"),
+    }
+}
+
 struct Metadata {
     ready: bool,
     id: [u8; 16],
