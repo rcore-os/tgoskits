@@ -422,3 +422,8 @@ private-lock-types = ["KprobeLock", "BpfMapLock", "MutexBackend", "RwSemaphoreBa
 "components/ax-sync/src/lock_api.rs" = ["SleepingMutexAdapter"]
 "os/StarryOS/kernel/src/compat/probe_locks.rs" = ["KprobeLock", "BpfMapLock"]
 "test-suit/arceos/rust/src/lockdep/detect.rs" = []
+"fs/rsext4/fixtures/lock-provider/src/provider/atomic_raw.rs" = ["FixtureRawMutex"]
+"fs/rsext4/fixtures/lock-provider/src/provider/host_blocking.rs" = ["HostBlockingRawMutex"]
+
+[workspace.metadata.axbuild.sync-lint.lock-api-reexports]
+"components/ax-sync/src/lock_api.rs" = ["RawMutex", "RawRwLock"]

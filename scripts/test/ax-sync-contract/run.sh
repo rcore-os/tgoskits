@@ -43,10 +43,10 @@ expect_failure() {
 
 expect_failure ax-sync-contract-missing-provider \
     'undefined reference|undefined symbol|not found in linked libraries' \
-    '__trait_ffi_v1_[[:xdigit:]]+_(init|lock|try_lock|unlock|is_locked|destroy)'
+    '__trait_ffi_v1_61782d73796e632f305f382f6d757465782f2f4d757465784f7073_(init|lock|try_lock|unlock|is_locked|destroy)'
 expect_failure ax-sync-contract-duplicate-provider \
     'duplicate symbol|multiple definition|already defined|defined multiple times' \
-    '__trait_ffi_v1_[[:xdigit:]]+_(init|lock|try_lock|unlock|is_locked|destroy)'
+    '__trait_ffi_v1_61782d73796e632f305f382f6d757465782f2f4d757465784f7073_(init|lock|try_lock|unlock|is_locked|destroy)'
 expect_failure ax-sync-contract-non-sleeping-reverse-adapter \
     'SleepingMutexClass' \
     'trait bound|not satisfied'
@@ -63,7 +63,7 @@ if cargo run --manifest-path Cargo.toml -p ax-sync-contract-unprewarmed \
     echo "an unprewarmed static lock unexpectedly succeeded" >&2
     exit 1
 fi
-if ! grep -Eqi 'uninitialized|not initialized|preheat|prewarm|initialize.*backend' "$unprewarmed_log"; then
+if ! grep -Fqi 'ax-sync backend is not initialized; call init_backend before publication' "$unprewarmed_log"; then
     cat "$unprewarmed_log" >&2
     rm -f "$unprewarmed_log"
     echo "unprewarmed static lock failed without the required diagnostic" >&2

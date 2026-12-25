@@ -34,6 +34,7 @@ unsafe impl RawMutex for OversizedBackend {
     }
 
     fn is_locked(&self) -> bool {
+        let _ = self.padding[0];
         self.held.load(Ordering::Relaxed)
     }
 }

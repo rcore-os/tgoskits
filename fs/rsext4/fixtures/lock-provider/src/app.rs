@@ -6,6 +6,8 @@ const EXPECTED: &[u8] = b"rsext4 external mutex provider\n";
 
 /// Runs the same real ext4 format, mount, known-inode lookup and read in each mode.
 pub(crate) fn exercise_filesystem() {
+    crate::provider::verify_irq_state_transitions();
+
     let mut device = Jbd2Dev::initial_jbd2dev(0, MemoryDisk::new(), true);
     mkfs(&mut device).expect("format in-memory ext4 disk");
     let mut filesystem = Ext4FileSystem::mount(&mut device).expect("mount in-memory ext4 disk");

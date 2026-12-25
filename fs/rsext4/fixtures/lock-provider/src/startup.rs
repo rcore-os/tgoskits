@@ -18,6 +18,10 @@ _start:
     addi t0, t0, 8
     j 1b
 2:
+    # Keep all delegated supervisor interrupt sources masked while the fixture
+    # runs; the IRQ-save check explicitly toggles global SIE with no source on.
+    csrw sie, zero
+    csrc sstatus, 2
     call fixture_main
 3:
     wfi

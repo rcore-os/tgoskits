@@ -21,6 +21,14 @@ type SelectedRawMutex = host_blocking::HostBlockingRawMutex;
 // fixture selects exactly one provider, and rsext4 uses one mutex interface.
 rsext4::sync::bind_mutex!(unsafe SelectedRawMutex);
 
+#[cfg(feature = "lock-api-irqsave")]
+pub(crate) fn verify_irq_state_transitions() {
+    atomic_raw::verify_irq_state_transitions();
+}
+
+#[cfg(not(feature = "lock-api-irqsave"))]
+pub(crate) fn verify_irq_state_transitions() {}
+
 #[cfg(any(
     all(feature = "lock-api-spin", feature = "lock-api-irqsave"),
     all(

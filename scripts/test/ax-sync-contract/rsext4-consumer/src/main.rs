@@ -1,4 +1,5 @@
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
 use rsext4::sync::{RawMutex, bind_mutex, mutex::Mutex};
 
@@ -103,8 +104,12 @@ fn main() {
         73
     );
 
-    // Static objects must be prepared while exclusively owned, before use.
-    static PREWARMED: Mutex<usize> = Mutex::new(7);
-    PREWARMED.init_backend();
-    assert_eq!(*PREWARMED.lock(), 7);
+    // Prepare the lock through a unique local borrow before publishing it.
+    static PREWARMED: OnceLock<Mutex<usize>> = OnceLock::new();
+    let lock = PREWARMED.get_or_init(|| {
+        let mut lock = Mutex::new(7);
+        lock.init_backend();
+        lock
+    });
+    assert_eq!(*lock.lock(), 7);
 }

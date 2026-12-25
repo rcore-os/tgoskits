@@ -29,7 +29,10 @@ static mut HEAP: Heap = Heap([0; HEAP_SIZE]);
 // cursor. This single-process fixture never reclaims individual allocations.
 unsafe impl GlobalAlloc for BumpAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let base = core::ptr::addr_of_mut!(HEAP.0).cast::<u8>() as usize;
+        // SAFETY: Taking this raw address does not read or create a reference
+        // to the mutable static; allocations are handed out by the atomic bump
+        // cursor and remain within the single backing allocation.
+        let base = unsafe { core::ptr::addr_of_mut!(HEAP.0).cast::<u8>() as usize };
         let size = layout.size().max(1);
         let align = layout.align();
         let mut cursor = self.cursor.load(Ordering::Relaxed);

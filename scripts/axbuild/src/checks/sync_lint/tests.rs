@@ -246,6 +246,81 @@ use sleeping::Mutex;
 }
 
 #[test]
+fn lock_adapter_permissions_are_limited_by_file_and_backend_type() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let src = root.join("crates/alpha/src");
+    fs::create_dir_all(&src).unwrap();
+    let lock_api = src.join("lock_api.rs");
+    let atomic_raw = src.join("atomic_raw.rs");
+    let host_blocking = src.join("host_blocking.rs");
+    let unregistered = src.join("unregistered.rs");
+
+    fs::write(
+        &lock_api,
+        "pub use foreign::{RawMutex, RawRwLock};\npub use foreign::MutexGuard;\n",
+    )
+    .unwrap();
+    fs::write(
+        &atomic_raw,
+        "unsafe impl rsext4::sync::RawMutex for FixtureRawMutex {}\nunsafe impl \
+         rsext4::sync::RawMutex for ArbitraryRawMutex {}\nunsafe impl rsext4::sync::RawRwLock for \
+         FixtureRawMutex {}\n",
+    )
+    .unwrap();
+    fs::write(
+        &host_blocking,
+        "unsafe impl rsext4::sync::RawMutex for HostBlockingRawMutex {}\n",
+    )
+    .unwrap();
+    fs::write(
+        &unregistered,
+        "pub use foreign::RawRwLock;\nunsafe impl rsext4::sync::RawMutex for UnregisteredRawMutex \
+         {}\n",
+    )
+    .unwrap();
+
+    let mut alpha = package(root, "alpha");
+    alpha.dependencies.push(
+        serde_json::from_value(serde_json::json!({
+            "name": "lock_api", "rename": "foreign", "req": "0.5",
+            "kind": "normal", "optional": false,
+            "uses_default_features": false, "features": [],
+        }))
+        .unwrap(),
+    );
+    let packages = [alpha];
+    let config = serde_json::json!({"axbuild": {"sync-lint": {
+        "lock-adapters": {
+            "crates/alpha/src/lock_api.rs": [],
+            "crates/alpha/src/atomic_raw.rs": ["FixtureRawMutex"],
+            "crates/alpha/src/host_blocking.rs": ["HostBlockingRawMutex"]
+        },
+        "lock-api-reexports": {
+            "crates/alpha/src/lock_api.rs": ["RawMutex", "RawRwLock"]
+        }
+    }}});
+    let policy = Policy::load(&config, root, &packages).unwrap();
+    let found = files_findings(
+        vec![lock_api, atomic_raw, host_blocking, unregistered],
+        policy.as_ref(),
+    )
+    .unwrap();
+
+    assert_eq!(found.len(), 6);
+    assert!(
+        found
+            .iter()
+            .all(|finding| finding.rule == Rule::LockBoundary)
+    );
+    assert!(
+        found
+            .iter()
+            .all(|finding| finding.path.file_name().unwrap() != "host_blocking.rs")
+    );
+}
+
+#[test]
 fn reports_relaxed_wait_condition_in_wait_until() {
     let findings = findings(
         r#"

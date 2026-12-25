@@ -9,14 +9,16 @@ use core::{
     time::Duration,
 };
 
+use ax_sync::{
+    rwlock::{ReadState, RwLockOps, RwLockRequest, RwLockStorage, WriteState},
+    spin::{RawSpinOps, SpinOps, SpinRequest, SpinState, SpinStorage},
+};
 use axklib::{
     BoxedIrqHandler, ConcurrentBoxedIrqHandler, IrqCpuMask, IrqHandle, IrqId, KlibError,
     KlibResult, PhysAddr, VirtAddr, klib::impl_trait,
 };
 
 struct HostLocks;
-
-use ax_sync::spin::{RawSpinOps, SpinOps, SpinRequest, SpinState, SpinStorage};
 
 // SAFETY: this host fixture uses atomics for exclusive access and supplies
 // no kernel scheduling or IRQ operations. Every success is paired with one
@@ -67,6 +69,94 @@ unsafe impl RawSpinOps for HostLocks {
     }
 }
 
+// Device acquisition in rdrive reads its OSAL slot through this interface.
+//
+// SAFETY: the native word admits one writer or multiple readers. Acquire and
+// Release order access, and the wrapper returns each read or write token only
+// to the matching release operation. The fixture uses no kernel context hooks.
+#[ax_sync::impl_extern_trait]
+unsafe impl RwLockOps for HostLocks {
+    fn init(_: &mut RwLockStorage) {}
+
+    fn read(req: RwLockRequest<'_>) -> ReadState {
+        while !try_host_read(req.storage()) {
+            core::hint::spin_loop();
+        }
+        ReadState::new(())
+    }
+
+    fn try_read(req: RwLockRequest<'_>) -> Option<ReadState> {
+        try_host_read(req.storage()).then(|| ReadState::new(()))
+    }
+
+    unsafe fn read_unlock(storage: &RwLockStorage, state: ReadState) {
+        // SAFETY: each successful read returns one unit token paired with
+        // the increment of this storage's reader count.
+        unsafe { state.take::<()>() };
+        host_rw_word(storage).fetch_sub(1, Ordering::Release);
+    }
+
+    fn write(req: RwLockRequest<'_>) -> WriteState {
+        while !try_host_write(req.storage()) {
+            core::hint::spin_loop();
+        }
+        WriteState::new(())
+    }
+
+    fn try_write(req: RwLockRequest<'_>) -> Option<WriteState> {
+        try_host_write(req.storage()).then(|| WriteState::new(()))
+    }
+
+    unsafe fn write_unlock(storage: &RwLockStorage, state: WriteState) {
+        // SAFETY: this token is paired with the matching writer reservation.
+        unsafe { state.take::<()>() };
+        host_rw_word(storage).store(0, Ordering::Release);
+    }
+
+    fn is_locked(storage: &RwLockStorage) -> bool {
+        host_rw_word(storage).load(Ordering::Acquire) != 0
+    }
+
+    fn is_locked_exclusive(storage: &RwLockStorage) -> bool {
+        host_rw_word(storage).load(Ordering::Acquire) == WRITER
+    }
+
+    fn destroy(_: &mut RwLockStorage) {}
+}
+
+// SAFETY: this host fixture does not run kernel preemption or IRQ handling.
+// No external CPU state is changed; every simulated enter has a paired exit.
+#[cfg(not(all(feature = "host-test", feature = "virtio-net")))]
+#[ax_sync::impl_extern_trait]
+unsafe impl ax_sync::context::ContextOps for HostLocks {
+    fn enter(_context: u8) -> ax_sync::context::ContextState {
+        ax_sync::context::ContextState::new(0, 0)
+    }
+
+    unsafe fn exit(_context: u8, _state: ax_sync::context::ContextState) {}
+}
+
+const WRITER: usize = 1 << (usize::BITS - 1);
+
+fn host_rw_word(storage: &RwLockStorage) -> &AtomicUsize {
+    // SAFETY: HostLocks only uses the const-ready native word, never erased storage.
+    unsafe { storage.native() }
+}
+
+fn try_host_read(storage: &RwLockStorage) -> bool {
+    host_rw_word(storage)
+        .try_update(Ordering::Acquire, Ordering::Relaxed, |readers| {
+            (readers < WRITER - 1).then(|| readers + 1)
+        })
+        .is_ok()
+}
+
+fn try_host_write(storage: &RwLockStorage) -> bool {
+    host_rw_word(storage)
+        .compare_exchange(0, WRITER, Ordering::Acquire, Ordering::Relaxed)
+        .is_ok()
+}
+
 fn host_spin_word(storage: &SpinStorage) -> &AtomicBool {
     // SAFETY: this provider never replaces its const-ready atomic word.
     unsafe { storage.native() }
@@ -86,18 +176,6 @@ fn release_host_spin(storage: &SpinStorage, state: SpinState) {
     // SAFETY: this provider always returns a unit token.
     unsafe { state.take::<()>() };
     host_spin_word(storage).store(false, Ordering::Release);
-}
-
-// SAFETY: this host fixture does not run kernel preemption or IRQ handling.
-// No external CPU state is changed; every simulated enter has a paired exit.
-#[cfg(not(all(feature = "host-test", feature = "virtio-net")))]
-#[ax_sync::impl_extern_trait]
-unsafe impl ax_sync::context::ContextOps for HostLocks {
-    fn enter(_context: u8) -> ax_sync::context::ContextState {
-        ax_sync::context::ContextState::new(0, 0)
-    }
-
-    unsafe fn exit(_context: u8, _state: ax_sync::context::ContextState) {}
 }
 
 static MMIO_PADDR: AtomicUsize = AtomicUsize::new(0);

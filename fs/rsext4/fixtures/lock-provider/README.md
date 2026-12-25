@@ -37,6 +37,13 @@ restores immediately. The native fixture backend implements `MutexOps` over
 the current inline `MutexStorage`/`MutexState` API. These are minimal
 single-hart demonstrations, not general SMP providers.
 
+The IRQ-save runtime path checks the real `sstatus.SIE` bit before, during and
+after lock/unlock. It also checks failed try-lock restoration from both
+initially enabled and disabled states. The S-mode entry assembly masks every
+supervisor interrupt source through `sie` and clears global SIE before Rust
+starts. The check enables SIE only while all sources remain masked, so a
+disabled source cannot route into an unconfigured supervisor trap vector.
+
 ## Host blocking backend
 
 Host mode uses a one-byte `AtomicBool` lock object with a process-wide

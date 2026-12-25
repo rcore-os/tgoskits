@@ -67,7 +67,7 @@ unsafe impl rsext4::sync::RawMutex for FixtureRawMutex {
 
 #[cfg(feature = "lock-api-irqsave")]
 #[derive(Clone, Copy)]
-struct IrqState {
+pub struct IrqState {
     was_enabled: bool,
     _not_send: core::marker::PhantomData<*mut ()>,
 }
@@ -100,4 +100,114 @@ fn restore_irqs(state: IrqState) {
             core::arch::asm!("csrs sstatus, 2", options(nomem, nostack));
         }
     }
+}
+
+#[cfg(feature = "lock-api-irqsave")]
+pub(super) fn verify_irq_state_transitions() {
+    use rsext4::sync::RawMutex;
+
+    // Keep every supervisor interrupt source masked while toggling global SIE.
+    // This exercises the real SIE token without allowing an IRQ to enter an
+    // unconfigured trap vector.
+    unsafe {
+        core::arch::asm!("csrw sie, zero", options(nomem, nostack));
+    }
+    assert_eq!(
+        read_interrupt_sources(),
+        0,
+        "S-mode interrupt sources must be masked"
+    );
+    assert!(
+        !interrupts_enabled(),
+        "startup must enter the fixture with global SIE disabled"
+    );
+
+    let initially_enabled = interrupts_enabled();
+    set_interrupts_enabled(false);
+
+    let mutex = FixtureRawMutex::INIT;
+    let disabled_state = mutex.lock();
+    assert!(!interrupts_enabled(), "lock must leave SIE disabled");
+    assert!(mutex.try_lock().is_none(), "try-lock must fail while held");
+    assert!(
+        !interrupts_enabled(),
+        "failed try-lock must preserve an initially disabled SIE"
+    );
+    unsafe { FixtureRawMutex::unlock(&mutex, disabled_state) };
+    assert!(
+        !interrupts_enabled(),
+        "unlock must preserve an initially disabled SIE"
+    );
+
+    set_interrupts_enabled(true);
+    let enabled_state = mutex.lock();
+    assert!(
+        !interrupts_enabled(),
+        "lock must disable an initially enabled SIE"
+    );
+    unsafe { FixtureRawMutex::unlock(&mutex, enabled_state) };
+    assert!(
+        interrupts_enabled(),
+        "unlock must restore an initially enabled SIE"
+    );
+
+    let held_state = mutex.lock();
+    assert!(!interrupts_enabled(), "outer lock must disable SIE");
+    set_interrupts_enabled(true);
+    assert!(mutex.try_lock().is_none(), "try-lock must fail while held");
+    assert!(
+        interrupts_enabled(),
+        "failed try-lock must restore the SIE state present at its entry"
+    );
+    unsafe { FixtureRawMutex::unlock(&mutex, held_state) };
+    assert!(
+        interrupts_enabled(),
+        "outer unlock must restore its own saved SIE state"
+    );
+
+    assert_eq!(
+        read_interrupt_sources(),
+        0,
+        "no S-mode interrupt source may be enabled during the fixture"
+    );
+    set_interrupts_enabled(initially_enabled);
+}
+
+#[cfg(feature = "lock-api-irqsave")]
+fn interrupts_enabled() -> bool {
+    let status: usize;
+    unsafe {
+        core::arch::asm!(
+            "csrr {status}, sstatus",
+            status = out(reg) status,
+            options(nomem, nostack)
+        );
+    }
+    status & 2 != 0
+}
+
+#[cfg(feature = "lock-api-irqsave")]
+fn set_interrupts_enabled(enabled: bool) {
+    if enabled {
+        unsafe {
+            core::arch::asm!("csrs sstatus, 2", options(nomem, nostack));
+        }
+    } else {
+        unsafe {
+            core::arch::asm!("csrc sstatus, 2", options(nomem, nostack));
+        }
+    }
+}
+
+#[cfg(feature = "lock-api-irqsave")]
+fn read_interrupt_sources() -> usize {
+    let enabled: usize;
+    unsafe {
+        core::arch::asm!(
+            "csrr {enabled}, sie",
+            enabled = out(reg) enabled,
+            options(nomem, nostack)
+        );
+    }
+    enabled
 }

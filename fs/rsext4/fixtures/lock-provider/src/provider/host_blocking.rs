@@ -36,7 +36,9 @@ unsafe impl rsext4::sync::RawMutex for HostBlockingRawMutex {
             .mutex
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while self.0.load(Ordering::Relaxed) {
+        // Acquire observes the release-store from unlock before the waiter
+        // proceeds, in addition to the wait gate's mutex synchronization.
+        while self.0.load(Ordering::Acquire) {
             guard = gate
                 .changed
                 .wait(guard)
@@ -57,6 +59,7 @@ unsafe impl rsext4::sync::RawMutex for HostBlockingRawMutex {
         self.0
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .ok()
+            .map(|_| ())
     }
 
     unsafe fn unlock(&self, _guard: Self::Guard) {
@@ -70,6 +73,6 @@ unsafe impl rsext4::sync::RawMutex for HostBlockingRawMutex {
     }
 
     fn is_locked(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.0.load(Ordering::Acquire)
     }
 }

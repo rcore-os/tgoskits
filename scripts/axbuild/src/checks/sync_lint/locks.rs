@@ -21,6 +21,8 @@ use super::rules::{Finding, Rule};
 pub(super) struct Policy {
     lock_adapters: BTreeMap<PathBuf, Vec<String>>,
     #[serde(default)]
+    lock_api_reexports: BTreeMap<PathBuf, Vec<String>>,
+    #[serde(default)]
     private_lock_types: BTreeSet<String>,
     #[serde(skip)]
     dependencies: BTreeMap<PathBuf, Dependencies>,
@@ -53,6 +55,17 @@ impl Policy {
                 path.display()
             );
             policy.lock_adapters.insert(root.join(path), types);
+        }
+        for (path, items) in std::mem::take(&mut policy.lock_api_reexports) {
+            ensure!(
+                path.components()
+                    .all(|part| matches!(part, Component::Normal(_)))
+                    && path.extension().is_some_and(|ext| ext == "rs")
+                    && root.join(&path).is_file(),
+                "lock-api re-export {} must name an existing workspace-relative Rust file",
+                path.display()
+            );
+            policy.lock_api_reexports.insert(root.join(path), items);
         }
         // Validate direct dependencies even for manifest-only incremental diffs.
         // Use Cargo's original name for the policy and the alias for source lookup.
@@ -106,6 +119,7 @@ impl Policy {
             path,
             deps,
             allowed: self.lock_adapters.get(path).map(Vec::as_slice),
+            allowed_lock_api_reexports: self.lock_api_reexports.get(path).map(Vec::as_slice),
             private: &self.private_lock_types,
             findings,
         }
@@ -117,6 +131,7 @@ struct LockCheck<'a> {
     path: &'a Path,
     deps: &'a Dependencies,
     allowed: Option<&'a [String]>,
+    allowed_lock_api_reexports: Option<&'a [String]>,
     private: &'a BTreeSet<String>,
     findings: &'a mut Vec<Finding>,
 }
@@ -157,6 +172,11 @@ impl LockCheck<'_> {
             .is_some_and(|names| names.iter().any(|name| backend.ident == name))
     }
 
+    fn allowed_lock_api_reexport(&self, ident: &Ident) -> bool {
+        self.allowed_lock_api_reexports
+            .is_some_and(|names| names.iter().any(|name| ident == name))
+    }
+
     fn check_use(&mut self, tree: &UseTree, root: Option<&Ident>, public: bool) {
         let ident = match tree {
             UseTree::Path(path) => {
@@ -186,7 +206,7 @@ impl LockCheck<'_> {
         self.check_root(root);
         if public
             && (self.private.contains(&ident.to_string())
-                || (self.is_lock_api(root) && ident != "RawMutex"))
+                || (self.is_lock_api(root) && !self.allowed_lock_api_reexport(ident)))
         {
             self.report(ident, "do not re-export private lock backends");
         }
