@@ -795,9 +795,15 @@ impl NodeOps for MemoryNode {
             NodeContent::Dir(dir) => metadata.size = dir.entries.lock_irqsave().len() as u64,
             _ => metadata.size = self.inode.file_len(),
         }
-        // Update blocks to reflect actual storage usage in 512-byte units
-        // st_blocks is defined as number of 512-byte blocks allocated
-        metadata.blocks = metadata.size.div_ceil(512);
+
+        // Set st_blocks according to Linux ramfs semantics:
+        // - ramfs regular files: st_blocks = ceil(size / 4096) * 8
+        // - all other cases (directories, symlinks, special files, tmpfs/devtmpfs): st_blocks = 0
+        metadata.blocks = 0;
+        if matches!(&self.inode.content, NodeContent::File(_)) && self.fs.fs_type == RAMFS_MAGIC {
+            // ceil(size / 4096) * 8; empty files stay 0
+            metadata.blocks = metadata.size.div_ceil(4096) * 8;
+        }
         Ok(metadata)
     }
 
