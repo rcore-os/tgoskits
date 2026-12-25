@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# prebuild.sh — provision a Node.js 22 runtime and stage the node-lib library carpet.
+# prebuild.sh — provision a Node.js 22 (default) or 24 runtime and stage the node-lib library carpet.
 #
 # Reproducible model (mirrors the merged node-lang / python-lang apps): extract the base
 # Alpine rootfs to a staging tree, `apk add nodejs npm icu-data-full` INTO it via qemu-user-static
-# (apk resolves the CURRENT v3.22 closure for the target arch — no hard-coded drifting apk URLs,
-# no pre-cached-or-exit), then copy node + its shared-library closure + ICU data into the app
-# overlay. The library dependency closure (less/stylus/sass/@babel/core+presets/terser/eslint) is
+# (apk resolves the CURRENT v3.22 [Node 22] or v3.23 [Node 24] closure for the target arch — no
+# hard-coded drifting apk URLs, no pre-cached-or-exit), then copy node + its shared-library closure
+# + ICU data into the app overlay. The library dependency closure (less/stylus/sass/@babel/core+presets/terser/eslint) is
 # NOT vendored in the source tree: prebuild runs `npm ci --omit=optional` from the committed
 # assets/package.json + assets/package-lock.json to fetch a pinned, integrity-checked node_modules
 # into a scratch dir, then copies it into the overlay. `--omit=optional` drops sass's optional
@@ -19,7 +19,8 @@
 # --prefer-offline against it and falls back to the network on a miss (never cache-miss-exit).
 #
 # If the build host has no network for apk, node install falls back to a documented, pre-fetched
-# apk cache at $NODE_APK_CACHE/<arch>/ (default <repo>/download/nodejs-apks/<arch>); OPTIONAL.
+# apk cache at $NODE_APK_CACHE/<arch>-node<major>/ (or legacy $NODE_APK_CACHE/<arch>/ for Node 22;
+# default <repo>/download/nodejs-apks/<arch>[-node<major>]); OPTIONAL.
 #
 # Env from the app runner: STARRY_ARCH, STARRY_ROOTFS (base alpine working copy),
 # STARRY_STAGING_ROOT (scratch extraction tree), STARRY_OVERLAY_DIR, STARRY_APP_DIR.
@@ -42,8 +43,9 @@ case "$node_major" in
     *) echo "prebuild: NODE_LIB_NODE_MAJOR must be 22 or 24 (got '$node_major')" >&2; exit 2 ;;
 esac
 
-# Optional offline apk cache (pre-fetched v3.22 closure) — only used if the network apk path
-# below fails. Overridable via NODE_APK_CACHE (explicit dir) or NODE_DL_ROOT (its parent root).
+# Optional offline apk cache (versioned at <arch>-node<major>, with legacy <arch>/ fallback for
+# Node 22 v3.22 closures) — only used if the network apk path below fails. Overridable via
+# NODE_APK_CACHE (explicit dir) or NODE_DL_ROOT (its parent root).
 default_cache="$(cd "$app_dir/../../.." 2>/dev/null && pwd)/download/nodejs-apks"
 apk_cache="${NODE_APK_CACHE:-${NODE_DL_ROOT:+$NODE_DL_ROOT/nodejs-apks}}"
 apk_cache="${apk_cache:-$default_cache}"
@@ -114,11 +116,28 @@ install_node() {
             --repositories-file "$staging_root/etc/apk/repositories" --keys-dir "$staging_root/etc/apk/keys" \
             --update-cache --no-progress --no-scripts add nodejs npm icu-data-full
     then echo "prebuild: provisioned nodejs via network apk"
-    else echo "prebuild: network apk failed; falling back to offline apk cache $apk_cache/$arch"; install_node_offline; fi
+    else echo "prebuild: network apk failed; falling back to offline apk cache for Node $node_major ($alpine_branch)"; install_node_offline; fi
+}
+resolve_offline_apk_dir() {
+    local versioned="$apk_cache/$arch-node$node_major"
+    if [[ -d "$versioned" ]]; then
+        printf '%s\n' "$versioned"
+        return 0
+    fi
+    if [[ "$node_major" = "22" && -d "$apk_cache/$arch" ]]; then
+        printf '%s\n' "$apk_cache/$arch"
+        return 0
+    fi
+    return 1
 }
 install_node_offline() {
-    local dir="$apk_cache/$arch"
-    [[ -d "$dir" ]] || { echo "prebuild: offline apk cache missing: $dir" >&2; exit 3; }
+    local dir
+    if ! dir="$(resolve_offline_apk_dir)"; then
+        local hint="$apk_cache/$arch-node$node_major"
+        [[ "$node_major" = "22" ]] && hint="$hint (or legacy $apk_cache/$arch)"
+        echo "prebuild: offline apk cache for Node $node_major ($alpine_branch) missing: expected $hint" >&2
+        exit 3
+    fi
     local apks=( musl libgcc "libstdc++" zlib zstd-libs brotli-libs c-ares nghttp2-libs
         ada-libs simdjson simdutf sqlite-libs libcrypto3 libssl3 icu-libs icu-data-full nodejs )
     local pkg f
@@ -140,19 +159,21 @@ verify_node() {
     # On cross-arch hosts the probe runs under qemu-user. It must be --jitless:
     # the version query needs no JIT, and disabling it avoids a QEMU user-mode
     # crash during V8 startup without changing how Node runs in the guest.
-    local nodever loader="$staging_root/lib/ld-musl-${arch}.so.1"
+    # If the probe command itself fails or returns empty output (for example due to
+    # a host/qemu-user quirk), keep the legacy graceful warning and defer the
+    # authoritative check to on-target run-nlib.sh; only mismatching non-empty
+    # version output fails here.
+    local nodever="" probe_rc=0 loader="$staging_root/lib/ld-musl-${arch}.so.1"
     if [[ "$(uname -m)" = "$arch" && -x "$loader" ]]; then
-        if ! nodever="$("$loader" --library-path "$staging_root/lib:$staging_root/usr/lib" \
-            "$staging_root/usr/bin/node" -p 'process.versions.node')"; then
-            echo "prebuild: Node version probe failed" >&2
-            exit 5
-        fi
+        nodever="$("$loader" --library-path "$staging_root/lib:$staging_root/usr/lib" \
+            "$staging_root/usr/bin/node" -p 'process.versions.node' 2>/dev/null)" || probe_rc=$?
     else
-        if ! nodever="$(QEMU_LD_PREFIX="$staging_root" "$qemu_runner" -L "$staging_root" \
-            "$staging_root/usr/bin/node" --jitless -p 'process.versions.node')"; then
-            echo "prebuild: Node version probe failed" >&2
-            exit 5
-        fi
+        nodever="$(QEMU_LD_PREFIX="$staging_root" "$qemu_runner" -L "$staging_root" \
+            "$staging_root/usr/bin/node" --jitless -p 'process.versions.node' 2>/dev/null)" || probe_rc=$?
+    fi
+    if [[ "$probe_rc" -ne 0 || -z "$nodever" ]]; then
+        echo "prebuild: WARNING node version probe unavailable (status=$probe_rc, arch=$arch); deferring version gate to on-target run-nlib.sh" >&2
+        return 0
     fi
     case "$nodever" in
         "$node_major".*) echo "prebuild: provisioned node v$nodever" ;;

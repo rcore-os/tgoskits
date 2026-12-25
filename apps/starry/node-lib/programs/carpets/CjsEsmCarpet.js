@@ -1,5 +1,5 @@
 'use strict';
-// INDUSTRIAL carpet for CommonJS <-> ESM interop on Node.js v22.22.2.
+// INDUSTRIAL carpet for CommonJS <-> ESM interop (Node.js 22+ / 24 LTS).
 // This file itself is CommonJS (.js). It writes a self-contained fixture tree
 // under <__dirname>/tmp-cjsesm (.mjs / .cjs / package.json type:module subdir /
 // a tiny exports-conditioned package) and exercises every documented interop
@@ -16,8 +16,9 @@
 //   - circular require partial-exports resolution
 //   - CJS-only globals (structuredClone / TextEncoder / TextDecoder)
 //   - real vendored CJS packages resolve from node_modules
-// Every assertion is an exact-value check against a golden observed by running
-// node v22.22.2 directly. Deterministic only: no clock, no random, no network.
+// Every assertion is an exact-value check against a golden observed directly
+// on Node.js 22 (with Node 24's 'module.exports' namespace key handled via
+// expectedCjsKeys()). Deterministic only: no clock, no random, no network.
 // Portable: every path derives from __dirname; subprocess (none here) would use
 // process.execPath. The fixture tree is removed best-effort at the end.
 
