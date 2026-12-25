@@ -29,18 +29,7 @@ pub fn write_report(path: &Path, report: &Value) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn summary(report: &Value, path: &Path) -> String {
-    let package = report
-        .get("package")
-        .and_then(Value::as_str)
-        .unwrap_or("<unknown>");
-    let ok = report.get("ok").and_then(Value::as_bool).unwrap_or(false);
-    let mut lines = vec![format!(
-        "verify {}: {} ({})",
-        package,
-        if ok { "PASS" } else { "FAIL" },
-        path.display()
-    )];
+fn push_findings(report: &Value, lines: &mut Vec<String>) {
     if let Some(findings) = report.get("findings").and_then(Value::as_array) {
         let priority = [
             "counterexample",
@@ -76,10 +65,41 @@ pub fn summary(report: &Value, path: &Path) -> String {
             lines.push(format!("  ... {} more findings", findings.len() - 5));
         }
     }
+}
+
+pub fn summary(report: &Value, path: &Path) -> String {
+    let package = report
+        .get("package")
+        .and_then(Value::as_str)
+        .unwrap_or("<unknown>");
+    let ok = report.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let mut lines = vec![format!(
+        "verify {}: {} ({})",
+        package,
+        if ok { "PASS" } else { "FAIL" },
+        path.display()
+    )];
+    push_findings(report, &mut lines);
     if let Some(stale) = report.get("stale_source").and_then(Value::as_bool)
         && stale
     {
         lines.push("  source changed while verification was running".to_string());
+    }
+    lines.join("\n")
+}
+
+pub fn run_summary(report: &Value, path: &Path) -> String {
+    let ok = report.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let mut lines = vec![format!(
+        "verify run: {} ({})",
+        if ok { "PASS" } else { "FAIL" },
+        path.display()
+    )];
+    push_findings(report, &mut lines);
+    if let Some(stale) = report.get("stale_source").and_then(Value::as_bool)
+        && stale
+    {
+        lines.push("  source changed during verification run".to_string());
     }
     lines.join("\n")
 }
