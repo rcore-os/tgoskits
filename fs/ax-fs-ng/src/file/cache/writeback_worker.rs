@@ -387,7 +387,7 @@ pub(super) mod tests {
     impl TestNotification {
         fn new() -> Self {
             Self {
-                pending: Mutex::new_initialized(false),
+                pending: Mutex::new(false),
                 ready: Condvar::new(),
             }
         }

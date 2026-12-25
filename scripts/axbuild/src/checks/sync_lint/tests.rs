@@ -154,7 +154,7 @@ type Device = busy::Mutex<()>;
 use busy::{Once, RwLock as ReadWrite};
 use crate::spin::Mutex;
 #[cfg(test)] use test_locks::Mutex;
-use sleeping::Mutex;
+use foreign::Mutex;
 "#,
     )
     .unwrap();
@@ -184,6 +184,7 @@ use sleeping::Mutex;
 
     let config = serde_json::json!({"axbuild": {"sync-lint": {
         "lock-adapters": {"crates/alpha/src/adapter.rs": ["Sleeping"]},
+        "lock-api-reexports": {"crates/alpha/src/adapter.rs": ["RawMutex"]},
         "private-lock-types": ["Internal"]
     }}});
     let policy = Policy::load(&config, root, &packages).unwrap();
