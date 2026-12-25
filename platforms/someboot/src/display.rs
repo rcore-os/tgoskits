@@ -26,8 +26,7 @@ static ACTIVE: BootCell<Option<FirmwareDisplay>> = BootCell::new(None);
 #[cfg(efi)]
 pub(crate) fn capture(boot: &efi_boot::FirmwareBootContext) {
     use uefi::proto::console::gop::{GraphicsOutput, PixelFormat};
-    let read = || {
-        let handle = boot.unique_handle_for_protocol::<GraphicsOutput>().ok()?;
+    let read = |handle| {
         let mut output = boot
             .open_protocol_exclusive::<GraphicsOutput>(handle)
             .ok()?;
@@ -49,7 +48,26 @@ pub(crate) fn capture(boot: &efi_boot::FirmwareBootContext) {
             fourcc: format.0,
         })
     };
-    let source = read();
+    // A console splitter and its device may both expose the same scanout.
+    // Accept aliases, never choose between distinct linear framebuffers.
+    let mut source = None;
+    let mut ambiguous = false;
+    let result = boot.visit_protocol_handles::<GraphicsOutput>(|handle| {
+        if let Some(display) = read(handle) {
+            ambiguous |= source.is_some_and(|prev| prev != display);
+            source = Some(display);
+        }
+    });
+    let source = source.filter(|_| !ambiguous && result.is_ok());
+    #[cfg(not(target_arch = "riscv64"))]
+    if let Some(mode) = source {
+        println!(
+            "GOP scanout: {}x{}, stride {}",
+            mode.width, mode.height, mode.stride
+        );
+    } else {
+        println!("No unambiguous linear GOP scanout");
+    }
     // SAFETY: single firmware entry, before boot planning or CPU publication.
     unsafe {
         SOURCE.update(|slot| *slot = source);
