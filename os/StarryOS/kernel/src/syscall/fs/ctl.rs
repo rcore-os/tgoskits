@@ -1052,8 +1052,10 @@ pub fn sys_futimesat(
         let [atime, mtime] = unsafe { times.vm_read_uninit(current)?.assume_init() };
         // Known difference from Linux: `try_into_time_value` rejects negative
         // `tv_sec` with EINVAL, while Linux accepts it and clamps to the
-        // filesystem's timestamp range (normally returning 0). Shared with
-        // `sys_utimes` and `sys_utimensat`.
+        // filesystem's timestamp range (normally returning 0). Accepting
+        // negative timestamps would need a signed time representation in the
+        // VFS metadata layer, which currently stores `TimeValue`/`Duration`
+        // (non-negative). Shared with `sys_utimes` and `sys_utimensat`.
         (atime.try_into_time_value()?, mtime.try_into_time_value()?)
     } else {
         let time = wall_time();
