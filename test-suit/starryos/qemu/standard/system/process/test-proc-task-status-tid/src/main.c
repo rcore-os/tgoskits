@@ -17,6 +17,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#ifndef PTRACE_EVENT_STOP
+#define PTRACE_EVENT_STOP 128
+#endif
+
 struct thread_sync {
     pthread_mutex_t lock;
     pthread_cond_t ready;
@@ -743,24 +747,61 @@ cleanup:
     return result;
 }
 
-static int read_byte_eintr(int fd)
+static int read_byte_eintr(int fd, unsigned char *out, ssize_t *bad_n, int *bad_errno)
 {
     unsigned char b = 0;
     for (;;) {
+        errno = 0;
         ssize_t n = read(fd, &b, 1);
         if (n == 1) {
+            if (out) {
+                *out = b;
+            }
             return 0;
         }
         if (n < 0 && errno == EINTR) {
             continue;
         }
+        if (bad_n) {
+            *bad_n = n;
+        }
+        if (bad_errno) {
+            *bad_errno = errno;
+        }
         return -1;
     }
 }
 
-static int check_unprivileged_permissions(void)
+static int wait_for_blocked_read(pid_t child)
+{
+    char path[64], line[256];
+    snprintf(path, sizeof(path), "/proc/%ld/syscall", (long)child);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        return -1;
+    }
+    int ok = -1;
+    for (int attempt = 0; attempt < 3000; ++attempt) {
+        struct parsed_syscall snap;
+        if (read_syscall_snapshot_at0(fd, line, sizeof(line), &snap) == 0 &&
+            !snap.is_running && snap.nr == SYS_read) {
+            ok = 0;
+            break;
+        }
+        usleep(1000);
+    }
+    close(fd);
+    return ok;
+}
+
+static int check_unprivileged_permissions(int *skipped_checks)
 {
     if (geteuid() != 0) {
+        printf("SKIP: unprivileged permission check requires root (euid=%ld)\n",
+               (long)geteuid());
+        if (skipped_checks) {
+            ++(*skipped_checks);
+        }
         return 0;
     }
 
@@ -849,19 +890,33 @@ static int check_unprivileged_permissions(void)
         }
 
         /* With dumpable == 1 and matching UID/GID, direct PTRACE_ATTACH and PTRACE_SEIZE
-         * on separate children must succeed and detach cleanly. */
+         * on separate children blocked in read() must succeed, detach cleanly, and
+         * let the child complete its read without losing or corrupting the syscall. */
         int ap[2];
         if (pipe(ap) < 0) _exit(30);
         pid_t attach_child = fork();
         if (attach_child == 0) {
             close(ap[1]);
-            _exit(read_byte_eintr(ap[0]) != 0);
+            unsigned char got = 0;
+            ssize_t bn = 0;
+            int be = 0;
+            if (read_byte_eintr(ap[0], &got, &bn, &be) != 0) {
+                fprintf(stderr, "attach_child read failed: n=%zd errno=%d\n", bn, be);
+                _exit(bn == 0 ? 40 : 41);
+            }
+            if (got != 'a') {
+                fprintf(stderr, "attach_child read mismatch: got=%#x\n", got);
+                _exit(42);
+            }
+            _exit(0);
         }
         close(ap[0]);
         if (attach_child < 0) _exit(31);
-        if (ptrace(PTRACE_ATTACH, attach_child, NULL, NULL) != 0 ||
+        if (wait_for_blocked_read(attach_child) != 0 ||
+            ptrace(PTRACE_ATTACH, attach_child, NULL, NULL) != 0 ||
             waitpid(attach_child, &st, 0) != attach_child || !WIFSTOPPED(st) ||
             ptrace(PTRACE_DETACH, attach_child, NULL, NULL) != 0) {
+            fprintf(stderr, "attach_child ptrace failed: st=%#x errno=%d\n", st, errno);
             kill(attach_child, SIGKILL);
             waitpid(attach_child, NULL, 0);
             _exit(32);
@@ -869,6 +924,9 @@ static int check_unprivileged_permissions(void)
         if (write(ap[1], "a", 1) != 1) kill(attach_child, SIGKILL);
         close(ap[1]);
         if (waitpid(attach_child, &st, 0) != attach_child || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+            fprintf(stderr, "attach_child exit failed: st=%#x exited=%d code=%d sig=%d\n",
+                    st, WIFEXITED(st), WIFEXITED(st) ? WEXITSTATUS(st) : -1,
+                    WIFSIGNALED(st) ? WTERMSIG(st) : 0);
             _exit(33);
         }
 
@@ -877,14 +935,36 @@ static int check_unprivileged_permissions(void)
         pid_t seize_child = fork();
         if (seize_child == 0) {
             close(sp[1]);
-            _exit(read_byte_eintr(sp[0]) != 0);
+            unsigned char got = 0;
+            ssize_t bn = 0;
+            int be = 0;
+            if (read_byte_eintr(sp[0], &got, &bn, &be) != 0) {
+                fprintf(stderr, "seize_child read failed: n=%zd errno=%d\n", bn, be);
+                _exit(bn == 0 ? 40 : 41);
+            }
+            if (got != 's') {
+                fprintf(stderr, "seize_child read mismatch: got=%#x\n", got);
+                _exit(42);
+            }
+            _exit(0);
         }
         close(sp[0]);
         if (seize_child < 0) _exit(35);
-        if (ptrace(PTRACE_SEIZE, seize_child, NULL, NULL) != 0 ||
+        /* Exercise both PTRACE_INTERRUPT while blocked before seize (untraced at
+         * syscall entry) and a second PTRACE_INTERRUPT after resuming with
+         * PTRACE_CONT (already seized at syscall entry). */
+        if (wait_for_blocked_read(seize_child) != 0 ||
+            ptrace(PTRACE_SEIZE, seize_child, NULL, NULL) != 0 ||
             ptrace(PTRACE_INTERRUPT, seize_child, NULL, NULL) != 0 ||
-            waitpid(seize_child, &st, 0) != seize_child || !WIFSTOPPED(st) ||
+            waitpid(seize_child, &st, 0) != seize_child ||
+            !WIFSTOPPED(st) || ((st >> 16) != PTRACE_EVENT_STOP) ||
+            ptrace(PTRACE_CONT, seize_child, NULL, NULL) != 0 ||
+            wait_for_blocked_read(seize_child) != 0 ||
+            ptrace(PTRACE_INTERRUPT, seize_child, NULL, NULL) != 0 ||
+            waitpid(seize_child, &st, 0) != seize_child ||
+            !WIFSTOPPED(st) || ((st >> 16) != PTRACE_EVENT_STOP) ||
             ptrace(PTRACE_DETACH, seize_child, NULL, NULL) != 0) {
+            fprintf(stderr, "seize_child ptrace failed: st=%#x errno=%d\n", st, errno);
             kill(seize_child, SIGKILL);
             waitpid(seize_child, NULL, 0);
             _exit(36);
@@ -892,6 +972,9 @@ static int check_unprivileged_permissions(void)
         if (write(sp[1], "s", 1) != 1) kill(seize_child, SIGKILL);
         close(sp[1]);
         if (waitpid(seize_child, &st, 0) != seize_child || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+            fprintf(stderr, "seize_child exit failed: st=%#x exited=%d code=%d sig=%d stopped=%d\n",
+                    st, WIFEXITED(st), WIFEXITED(st) ? WEXITSTATUS(st) : -1,
+                    WIFSIGNALED(st) ? WTERMSIG(st) : 0, WIFSTOPPED(st));
             _exit(37);
         }
         _exit(0);
@@ -1022,7 +1105,7 @@ cleanup_xtarget:
                 _exit(42);
             }
             close(tid_p[1]);
-            int r = read_byte_eintr(done_p[0]);
+            int r = read_byte_eintr(done_p[0], NULL, NULL, NULL);
             stop_worker(&tsync, wthr);
             _exit(r == 0 ? 0 : 43);
         }
@@ -1087,7 +1170,7 @@ cleanup_xtarget:
     return result;
 }
 
-static int check_syscall_snapshot(void)
+static int check_syscall_snapshot(int *skipped_checks)
 {
     char line[256];
     int self = open("/proc/self/syscall", O_RDONLY);
@@ -1207,6 +1290,12 @@ static int check_syscall_snapshot(void)
             printf("FAIL: cached tail exposed to dropped-privilege reader (status=%#x)\n", rstatus);
             goto close_fds;
         }
+    } else {
+        printf("SKIP: cached-tail dropped-privilege check requires root (euid=%ld)\n",
+               (long)geteuid());
+        if (skipped_checks) {
+            ++(*skipped_checks);
+        }
     }
 
     /*
@@ -1290,11 +1379,15 @@ release_child:
     if (result == 0 && check_ptrace_stop_register_consistency() != 0) {
         result = 1;
     }
-    if (result == 0 && check_unprivileged_permissions() != 0) {
+    if (result == 0 && check_unprivileged_permissions(skipped_checks) != 0) {
         result = 1;
     }
     if (result == 0) {
-        puts("PASS: proc syscall snapshots and read permissions");
+        if (skipped_checks && *skipped_checks > 0) {
+            puts("PASS: proc syscall snapshots (root-only permission checks skipped)");
+        } else {
+            puts("PASS: proc syscall snapshots and read permissions");
+        }
     }
     return result;
 }
@@ -1341,9 +1434,14 @@ int main(void)
 
     printf("PASS: /proc/self/task/%ld/status reports Tgid=%d Pid=%d\n",
            (long)worker_tid, tgid, pid);
-    if (check_syscall_snapshot() != 0) {
+    int skipped_checks = 0;
+    if (check_syscall_snapshot(&skipped_checks) != 0) {
         return 1;
     }
-    puts("DONE: 2 pass, 0 fail");
+    if (skipped_checks > 0) {
+        printf("DONE: 2 pass, 0 fail, %d skip\n", skipped_checks);
+    } else {
+        puts("DONE: 2 pass, 0 fail");
+    }
     return 0;
 }

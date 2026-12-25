@@ -1032,6 +1032,7 @@ impl Thread {
             || self.signal().has_pending_signal_work()
             || self.has_exit_request()
             || self.lifecycle.deadline_overrun.is_pending()
+            || self.proc_data.has_ptrace_pending_event()
             || self
                 .signals
                 .deferred_mask_restore_pending

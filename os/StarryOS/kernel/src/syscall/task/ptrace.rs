@@ -399,6 +399,7 @@ fn ptrace_detach(current: &UserTaskRef, pid: PtraceTarget, data: usize) -> Starr
     tracee.set_ptrace_singlestep_for(tid, false);
     tracee.set_ptrace_syscall_trace_for(tid, false);
     tracee.set_ptrace_options(0);
+    tracee.clear_ptrace_pending_events();
     tracee.resume_ptrace_stop_with_signal_for(tid, signo);
     Ok(0)
 }

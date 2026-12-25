@@ -289,6 +289,13 @@ impl PtracePendingEvents {
         self.events.lock().contains_key(&tid)
     }
 
+    fn event_for(&self, tid: TidNumber) -> Option<u32> {
+        if !self.present() {
+            return None;
+        }
+        self.events.lock().get(&tid).map(|pending| pending.event)
+    }
+
     fn is_empty(&self) -> bool {
         if !self.present() {
             return true;
@@ -342,7 +349,14 @@ impl ProcessPtraceState {
     }
 
     fn publish_stop(&self, tid: TidNumber, signo: Signo, uctx: &UserContext, kind: PtraceStopKind) {
-        let pending_event = self.pending_events.remove(tid);
+        // PTRACE_EVENT_* payloads belong to event/signal stops, never syscall
+        // entry/exit stops. Leaving `pending_events` intact on syscall stops
+        // preserves an asynchronous `PTRACE_INTERRUPT` until the user-return
+        // path delivers `PTRACE_EVENT_STOP`.
+        let pending_event = match kind {
+            PtraceStopKind::Signal => self.pending_events.remove(tid),
+            PtraceStopKind::Syscall { .. } => None,
+        };
         let stop = PtraceStopRecord::new(signo, uctx, kind, pending_event);
         self.stops.lock().insert(tid, stop);
         self.selected_tid.store(tid.get(), Ordering::Release);
@@ -398,6 +412,12 @@ impl ProcessPtraceState {
     fn has_pending_event_for(&self, tid: TidNumber) -> bool {
         self.pending_events.contains_key(tid)
     }
+
+    fn has_pending_syscall_event_for(&self, tid: TidNumber) -> bool {
+        self.pending_events
+            .event_for(tid)
+            .is_some_and(|event| event != crate::syscall::ptrace::PTRACE_EVENT_STOP)
+    }
 }
 
 #[cfg(axtest)]
@@ -414,11 +434,13 @@ fn inactive_ptrace_syscall_gate_is_lock_free_for_test() -> bool {
 fn inactive_ptrace_pending_event_gate_is_nonblocking_for_test() -> bool {
     let state = ProcessPtraceState::new();
     let tid = TidNumber::try_from(1).unwrap();
-    // Both inactive queries must complete while this task owns the real map
+    // All inactive queries must complete while this task owns the real map
     // lock. A regression takes the same nonrecursive Mutex again instead of
     // relying on another CPU to run within an arbitrary number of yields.
     let _pending_events = state.pending_events.events.lock();
-    !state.has_pending_event_for(tid) && state.pending_events.is_empty()
+    !state.has_pending_event_for(tid)
+        && !state.has_pending_syscall_event_for(tid)
+        && state.pending_events.is_empty()
 }
 
 #[cfg(target_arch = "riscv64")]
@@ -925,6 +947,17 @@ impl ProcessData {
         self.ptrace.has_pending_event_for(tid)
     }
 
+    /// Returns whether `tid` has a syscall-produced ptrace event pending
+    /// (e.g. `PTRACE_EVENT_CLONE`/`FORK`/`VFORK`/`VFORK_DONE`), excluding
+    /// asynchronous `PTRACE_EVENT_STOP` requests delivered on return to user.
+    pub fn has_ptrace_pending_syscall_event_for(&self, tid: TidNumber) -> bool {
+        self.ptrace.has_pending_syscall_event_for(tid)
+    }
+
+    pub fn clear_ptrace_pending_events(&self) {
+        self.ptrace.pending_events.clear();
+    }
+
     /// Returns whether any thread has pending ptrace event work.
     ///
     /// A true result selects the per-TID map lookup; it does not imply that
@@ -1234,6 +1267,19 @@ mod tests {
             PtraceAccessMode::AttachFs,
         ));
     }
+
+    #[test]
+    fn inactive_pending_event_gates_are_lock_free() {
+        use crate::task::TidNumber;
+
+        let state = ProcessPtraceState::new();
+        let tid = TidNumber::try_from(7).unwrap();
+        // Taking `pending_events.events` panics without an initialized ax-task
+        // runtime, so these assertions prove both inactive gates stay lock-free.
+        assert!(!state.pending_events.present());
+        assert!(!state.has_pending_event_for(tid));
+        assert!(!state.has_pending_syscall_event_for(tid));
+    }
 }
 
 #[cfg(all(test, axtest))]
@@ -1392,5 +1438,62 @@ mod axtests {
     #[axtest::axtest]
     fn inactive_ptrace_pending_event_gate_is_nonblocking() {
         assert!(super::inactive_ptrace_pending_event_gate_is_nonblocking_for_test());
+    }
+
+    #[axtest::axtest]
+    fn syscall_stop_preserves_async_ptrace_event_stop() {
+        use super::{PtraceEventMessage, PtracePendingEvent};
+        use crate::syscall::ptrace::{PTRACE_EVENT_CLONE, PTRACE_EVENT_STOP};
+
+        let state = ProcessPtraceState::new();
+        let tid = TidNumber::try_from(12).unwrap();
+        let other_tid = TidNumber::try_from(13).unwrap();
+        let uctx = UserContext::new(0x401000, 0x7000_1000usize.into(), 0);
+
+        state.pending_events.insert(
+            tid,
+            PtracePendingEvent {
+                event: PTRACE_EVENT_STOP,
+                msg: PtraceEventMessage::Value(0),
+            },
+        );
+        assert!(state.has_pending_event_for(tid));
+        assert!(!state.has_pending_syscall_event_for(tid));
+        assert!(!state.has_pending_event_for(other_tid));
+
+        // Syscall entry/exit stops must not steal an asynchronous PTRACE_EVENT_STOP.
+        state.publish_stop(
+            tid,
+            Signo::SIGTRAP,
+            &uctx,
+            PtraceStopKind::syscall(PtraceSyscallPhase::Exit, 0, 0),
+        );
+        assert_eq!(state.stops.lock().get(&tid).unwrap().event, 0);
+        assert!(state.has_pending_event_for(tid));
+
+        // Event/signal stop on the user-return path consumes PTRACE_EVENT_STOP.
+        state.publish_stop(tid, Signo::SIGTRAP, &uctx, PtraceStopKind::Signal);
+        assert_eq!(
+            state.stops.lock().get(&tid).unwrap().event,
+            PTRACE_EVENT_STOP
+        );
+        assert!(!state.has_pending_event_for(tid));
+
+        // Syscall-produced ptrace events (e.g. PTRACE_EVENT_CLONE) remain
+        // classified as syscall events and clear cleanly on detach.
+        state.pending_events.insert(
+            tid,
+            PtracePendingEvent {
+                event: PTRACE_EVENT_CLONE,
+                msg: PtraceEventMessage::Value(42),
+            },
+        );
+        assert!(state.has_pending_event_for(tid));
+        assert!(state.has_pending_syscall_event_for(tid));
+
+        state.pending_events.clear();
+        assert!(!state.pending_events.present());
+        assert!(!state.has_pending_event_for(tid));
+        assert!(!state.has_pending_syscall_event_for(tid));
     }
 }
