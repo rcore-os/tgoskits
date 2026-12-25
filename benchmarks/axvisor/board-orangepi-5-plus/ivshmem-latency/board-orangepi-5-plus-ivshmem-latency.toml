@@ -1,0 +1,99 @@
+board_type = "OrangePi-5-Plus"
+cmdline = "root=/dev/mmcblk0p2 rw console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 rootwait rootfstype=ext4 axvisor.vm_start=1 axvisor.vm_prepare=2"
+fail_regex = [
+  "(?i)\\bpanic(?:ked)?\\b",
+  "(?i)kernel panic",
+  "Failed to initialize guest VM",
+  "Failed to start VM",
+  "FAR_ELn:",
+  "VFS: Cannot open root device",
+  "(?i)segmentation fault",
+  "(?m)^(?:\\[VM \\d+\\] )?ERROR: CONFIG_MAX_XLAT_TABLES is too small\\s*$",
+  "(?m)^(?:\\[VM 1\\] )?IVSHMEM_LATENCY_PREPARE_FAIL reason=[^\\r\\n ]+\\s*$",
+  "(?m)^(?:\\[VM \\d+\\] )?IVSHMEM_LATENCY_INIT FAIL reason=[^\\r\\n ]+(?:[ \\t]+status=[0-9]+)?[ \\t]*\\r?$",
+  "(?m)^(?:\\[VM \\d+\\] )?AXVISOR_IVSHMEM_BENCH_FAIL .*$",
+  "(?m)^(?:\\[VM \\d+\\] )?AXVISOR_IVSHMEM_BENCH_RESULT=FAIL .*$",
+]
+timeout = 850
+
+# Attach the board Linux console first: the root filesystem provides every
+# runtime input of this case, so nothing has to be streamed from the build host.
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 1"
+success_regex = ["Attached VM\\[1\\] console"]
+timeout = 45
+
+# The board side owns the module and the device node, exactly as in the
+# roundtrip case. The check reports the kernel release and the character device
+# it found, and names its own failure tokens so the board log says which input
+# was missing.
+[[shell_check_steps]]
+shell_prefix = "orangepi@orangepi5plus:~"
+shell_cmd = "prepare_check() {\n    module=/guest/ivshmem/benchmark/linux/ivshmem.ko\n    benchmark=/guest/ivshmem/latency/linux/ivshmem-linux-latency\n    fail() {\n        printf '\\n%s_%s_FAIL reason=%s\\n' 'IVSHMEM' 'LATENCY_PREPARE' \"$1\"\n        return 1\n    }\n    release=$(uname -r) || { fail uname; return 1; }\n    [ \"$release\" = 6.1.99 ] || { fail release-mismatch; return 1; }\n    [ -r \"$module\" ] || { fail module-missing; return 1; }\n    [ -x \"$benchmark\" ] || { fail program-missing; return 1; }\n    if [ ! -d /sys/module/ivshmem ]; then\n        sudo -n /usr/sbin/insmod \"$module\" || { fail insmod; return 1; }\n    fi\n    device=\n    for candidate in /dev/tgos-ivshmem-*; do\n        if [ -c \"$candidate\" ]; then\n            device=$candidate\n            break\n        fi\n    done\n    [ -n \"$device\" ] || { fail device-missing; return 1; }\n    printf '\\n%s_%s_READY release=%s device=%s\\n' 'IVSHMEM' 'LATENCY_PREPARE' \"$release\" \"$device\"\n}\nprepare_check"
+success_regex = ["(?m)^(?:\\[VM 1\\] )?IVSHMEM_LATENCY_PREPARE_READY release=6\\.1\\.99 device=/dev/tgos-ivshmem-[^\\s]+\\s*$"]
+timeout = 180
+
+# The prepare success match consumed the ready line, so this detach waits for the
+# shell prompt printed after prepare_check returned.
+[[shell_check_steps]]
+shell_prefix = "orangepi@orangepi5plus:~"
+shell_cmd = "\u0018h"
+success_regex = ["[Dd]etached VM\\[1\\] console"]
+timeout = 20
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 2"
+success_regex = ["(?m)^✓ VM\\[2\\] started successfully\\s*$"]
+timeout = 120
+
+# Zephyr boots before the Linux program runs, so this attach only reconnects the
+# console: the next step waits for the attach text itself.
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 1"
+timeout = 35
+
+# The console wrapper runs the latency program the same way the roundtrip case
+# runs its program, and prints the exit marker the detach step below uses.
+[[shell_check_steps]]
+shell_prefix = "Attached VM[1] console"
+shell_cmd = "benchmark=/guest/ivshmem/latency/linux/ivshmem-linux-latency\nif [ ! -x \"$benchmark\" ]; then\n    printf '\\n%s %s reason=%s\\n' 'IVSHMEM_LATENCY_INIT' 'FAIL' 'program-missing'\nelif printf '\\n' && sudo -n \"$benchmark\"; then\n    printf '\\n%s %s=%s stable=%s\\n' 'IVSHMEM_LATENCY_INIT' 'BENCHMARK_EXIT' 0 idle\nelse\n    status=$?\n    printf '\\n%s %s reason=%s status=%s\\n' 'IVSHMEM_LATENCY_INIT' 'FAIL' 'benchmark-exit' \"$status\"\nfi"
+success_regex = ['(?m)^(?:\[VM 1\] )?AXVISOR_IVSHMEM_LATENCY_MODE=roundtrip frame_bytes=48 warmup=200 iterations=1000 notify=poll\r?\n']
+timeout = 120
+
+# The measurement runs with both peers polling their shared rings, so the
+# statistics line names the notification mode it was taken in. Every statistic
+# is reported in microseconds with exactly three decimals: the program times in
+# nanoseconds and prints the nanosecond remainder as the fractional part, so
+# the pattern pins the literal `\d+\.\d{3}` shape instead of a bare number.
+[[shell_check_steps]]
+success_regex = ['(?m)^(?:\[VM 1\] )?\[test_output\] latency roundtrip frame_bytes=48 iterations=1000 warmup=200 min_us=\d+\.\d{3} avg_us=\d+\.\d{3} p50_us=\d+\.\d{3} p95_us=\d+\.\d{3} p99_us=\d+\.\d{3} max_us=\d+\.\d{3} notify=poll\r?\n']
+
+# Require the complete PASS line as its own line: the pattern anchors the line
+# start and consumes the line terminator, so a longer field value such as
+# verified=10000 cannot satisfy it. The sentinel line the program prints next is
+# left to the wrapper's exit marker, which is what the detach step waits for.
+[[shell_check_steps]]
+success_regex = ['(?m)^(?:\[VM 1\] )?AXVISOR_IVSHMEM_BENCH_RESULT=PASS mode=latency iterations=1000 frame_bytes=48 roundtrips=1000 verified=1000\r?\n']
+
+[[shell_check_steps]]
+shell_prefix = "IVSHMEM_LATENCY_INIT BENCHMARK_EXIT=0 stable=idle"
+shell_cmd = "\u0018h"
+success_regex = ["[Dd]etached VM\\[1\\] console"]
+timeout = 20
+
+# Zephyr prints its pass line after it observes the Linux close, so attaching its
+# console now replays that line; the last step waits for it and detaches.
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 2"
+success_regex = ["Attached VM\\[2\\] console"]
+timeout = 35
+
+[[shell_check_steps]]
+shell_prefix = "IVSHMEM Zephyr latency echo pass frame_bytes=48 echoes=1200 mode=latency"
+shell_cmd = "\u0018h"
+success_regex = ["[Dd]etached VM\\[2\\] console"]
+timeout = 20

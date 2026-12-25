@@ -239,6 +239,43 @@ int ivshmem_read_shared(struct ivshmem *connection, int32_t timeout_ms,
                     ivshmem_shared_read_fn consume, void *context);
 
 /*
+ * Select whether this connection notifies its peer through the endpoint.
+ *
+ * Every connection starts with notifications enabled, which is the behaviour
+ * existing applications rely on: an operation that publishes progress writes
+ * the peer doorbell, and the receiving side consumes the endpoint event status
+ * before it looks at the shared rings. Passing zero stops later send, receive,
+ * shared payload, and close operations on this connection from writing the
+ * peer doorbell. These operations are guaranteed not to read or clear endpoint
+ * event status registers only on polling profiles, such as message-lane
+ * profiles, or when an operation that waits for peer progress uses
+ * timeout_ms == 0. On an interrupt-driven two-peer profile, a call with
+ * timeout_ms > 0 can still wait for and clear an endpoint event after
+ * notifications are disabled. The records still travel through the same
+ * shared memory rings; the shared-memory protocol is unchanged.
+ *
+ * With notifications disabled the caller owns peer progress. The remote end
+ * must be able to observe the shared rings without being woken, so both ends
+ * run silent and every wait is caller-driven: each operation uses
+ * timeout_ms == 0 and the application polls the shared rings itself. A peer
+ * close and a session reset remain visible in the shared session state, so
+ * neither needs a doorbell to be observed. Leaving only one end silent stalls
+ * the other, because a peer waiting for an interrupt that is never delivered
+ * makes no progress.
+ *
+ * Opening a connection still notifies: the session that open publishes is
+ * announced through the endpoint. The switch therefore takes effect from the
+ * first call that follows it, and it may be changed again at any time.
+ *
+ * @param connection Live connection from ivshmem_open() or ivshmem_open_peer().
+ * @param enabled    Zero disables peer doorbells for this connection; any
+ *                   other value enables them.
+ * @return 0 on success, -EINVAL for a NULL connection, or -EOPNOTSUPP when the
+ *         backend cannot switch its notification path.
+ */
+int ivshmem_set_notify(struct ivshmem *connection, int enabled);
+
+/*
  * Close a live connection.
  *
  * The caller must ensure that no other call is in progress. close consumes the

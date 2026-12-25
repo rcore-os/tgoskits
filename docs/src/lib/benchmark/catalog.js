@@ -62,6 +62,19 @@ export const CASES = {
     // `ivshmem-roundtrip/linux-send/<size>` and `.../linux-receive/<size>`.
     groups: {'linux-send': 'Linux 发送', 'linux-receive': 'Linux 接收'},
   },
+  'ivshmem-latency': {
+    title: '客户机共享内存通信延迟',
+    origin: 'custom',
+    description:
+      'AxVisor 上 Linux 与 Zephyr 客户机经 IVSHMEM 共享内存往返一次 48 字节探针消息的延迟。两侧打开连接后都关闭门铃通知，一次往返只读写共享内存，按最小值、平均值与分位数分别记录，单位 µs（统计行以微秒给出三位小数）。',
+    category: 'virtualization',
+    suite: {kind: 'axvisor-board', board: 'orangepi-5-plus-ivshmem-latency'},
+    source: 'benchmarks/axvisor/board-orangepi-5-plus/ivshmem-latency',
+    // The report writes the percentiles as
+    // `ivshmem-latency/roundtrip/<label>`; a microsecond batch reports unit
+    // `us`, while a log written before the switch keeps its original `ns`.
+    groups: {roundtrip: '往返'},
+  },
   'vcpu-perf': {
     title: 'vCPU 整数运算吞吐',
     origin: 'custom',

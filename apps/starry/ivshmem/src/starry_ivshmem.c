@@ -509,6 +509,21 @@ int ivshmem_close(struct ivshmem *connection) {
   return error;
 }
 
+int ivshmem_set_notify(struct ivshmem *connection, int enabled) {
+  (void)enabled;
+
+  if (connection == NULL) {
+    return -EINVAL;
+  }
+  /*
+   * The StarryOS client reaches its peer through the kernel endpoint, which
+   * exposes no doorbell or event-register switch, so the connection always
+   * keeps the default notification behaviour of the backend. Report the
+   * request as unsupported instead of pretending the mode changed.
+   */
+  return -EOPNOTSUPP;
+}
+
 #ifdef IVSHMEM_MIX_STARRY_PERMISSIONS
 int starry_ivshmem_test_fd(const struct ivshmem *connection) {
   return connection != NULL ? connection->fd : -EINVAL;

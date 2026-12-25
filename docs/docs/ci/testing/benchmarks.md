@@ -32,7 +32,7 @@ prepare 失败仍使 Benchmark Result 失败并阻止依赖该 artifact 的 Star
 
 ### 1.2 基准调度
 
-性能工作流按 UTC `40 21 * * *` 调度，对应北京时间次日 05:40；它与 Starry Apps 的 `0 18 * * *`、AxVisor Nightly 的 `20 19 * * *` 分开。该时间给 AxVisor 当前最长的 90 分钟板卡检查留出间隔，但 GitHub 调度延迟、runner 排队和实体板卡占用仍可能改变实际开始时间。
+性能工作流按 UTC `40 21 * * *` 调度，对应北京时间次日 05:40；它与 Starry Apps 的 `0 18 * * *`、AxVisor Nightly 的 `20 19 * * *` 分开。该时间给 AxVisor 当前最长的 135 分钟板卡检查留出间隔，但 GitHub 调度延迟、runner 排队和实体板卡占用仍可能改变实际开始时间。
 
 `benchmarks.yml` 的 workflow concurrency group 使用 `benchmarks-${{ github.ref }}` 且 `cancel-in-progress: false`。因此新事件不会取消正在运行的同一分支基准任务。结束后的 `benchmark-updates` job 只整理本次增量并 dispatch `docs.yml`；Pages 发布由 docs workflow 的 `docs-pages` 队列串行处理。
 
@@ -69,6 +69,10 @@ Starry 板卡矩阵不设置额外的 `max_parallel` 限制，每个矩阵项使
 AxVisor 板卡性能用例位于 `benchmarks/axvisor`；`board_test_group_roots()` 将该目录纳入默认 `.` 组，因此 `--board` 和 `--test-case` 仍通过原入口选择用例。`vm_configs` 是宿主 initramfs 的打包输入，客户机启动资源由 `prepare_guest_payload()` 放到 `/guest/builtin`，不再嵌入宿主内核。无宿主块设备的 VCPU 用例直接保留内存根。
 
 运行 Orange Pi 5 Plus 的 `orangepi-5-plus-ivshmem-benchmark` 测例前，部署方将同批 Linux `Image`、`ivshmem.ko`、`ivshmem-linux-bench` 与 Zephyr 镜像、DTB 从 tgosimages `orangepi.tar.xz` 安装到板端持久根分区 `/guest/ivshmem/benchmark/`。Linux 逐轮发出整块载荷，Zephyr 读完后原样回传，Linux 校验全部字节。`ci_perf_report.py` 将 Linux 发送与接收的速率写入 `ivshmem-roundtrip/` 序列。Linux 从 SD 卡根分区 `/dev/mmcblk0p2` 启动，DTB 由 AxVisor 生成。 [板卡基准与镜像准备](https://github.com/rcore-os/tgoskits/tree/dev/benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark)
+
+`orangepi-5-plus-ivshmem-latency` 测量同一对客户机往返一条 48 字节探针消息的延迟。两侧在 MessageLanes 轮询 profile 下打开连接并用 `ivshmem_set_notify` 关闭门铃通知，此后不再写 BAR0 门铃、也不读事件状态寄存器，只靠轮询 BAR2 共享内存推进，所以一次往返不包含任何 MMIO 陷入；模式行与统计行都以 `notify=poll` 标注这一口径。与 `orangepi-5-plus-ivshmem-benchmark` 一样，两台客户机都从板端根文件系统启动：Linux 从 `/dev/mmcblk0p2` 启动并在板端 shell 里用 `sudo -n` 运行普通用户态程序 `/guest/ivshmem/latency/linux/ivshmem-linux-latency`，内核与 `ivshmem.ko` 沿用 `/guest/ivshmem/benchmark/linux/`，Zephyr 则加载 `/guest/ivshmem/latency/zephyr/zephyr.bin` 与 `zephyr.dtb`，没有 initramfs，也不从宿主内存加载镜像。程序内部仍以纳秒计时，统计行改为微秒并保留三位小数（`min_us`、`avg_us`、`p50_us`、`p95_us`、`p99_us`、`max_us`，小数部分就是原来的纳秒余数），`ci_perf_report.py` 把它解析为 `ivshmem-latency/roundtrip/` 下的最小值、平均值与 p50/p95/p99/最大值六个序列，单位随样本标注为 `us`；此前的 `*_ns` 纳秒旧日志继续按原口径解析并输出 `ns` 序列，报告按单位分小节（`IVSHMEM latency metrics (us)` 与 `(ns)`）列出，不与微秒数值混列（`notify` 字段接受 `poll` 与 `doorbell`，缺失该字段的旧日志仍按原口径解析，其它取值作为异常样本忽略），结果行只作为验收记录。 [板卡基准与镜像准备](https://github.com/rcore-os/tgoskits/tree/dev/benchmarks/axvisor/board-orangepi-5-plus/ivshmem-latency)
+
+这两个板卡用例在性能清单中共用同一个 check `test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem`：它的 `[[check.suite]]` 同时登记 `orangepi-5-plus-ivshmem-benchmark` 与 `orangepi-5-plus-ivshmem-latency`，命令用一次 `--board` 逗号列表把两个用例在同一次板卡会话里顺序跑完，两个 suite 因此共享同一次上板与同一个 `orangepi-5-plus` 资源组。报告不按 check 归类：`ci_perf_report.py` 仍按日志里的 `AXVISOR_IVSHMEM_BENCH_MODE=roundtrip` 与延迟统计行分别写入 `ivshmem-roundtrip/` 与 `ivshmem-latency/` 序列，展示平台也按两个 suite 各自的 `board` 做子集对账，所以合并不会改变历史序列的归属。
 
 OrangePi 网络吞吐检查选择 `benchmark/network-throughput` 并显式传入 `--board-config board-orangepi-5-plus.toml`，避免应用同时提供 OrangePi 与 AKA 配置时无法确定配置文件。`benchmarks/starry/network-throughput/network-bench.sh` 使用 ostool-server 专用 3000 端口的 HTTP 上传、下载和终态查询接口；每条流只有在 `completed` 且客户端与服务端字节数一致时才计入结果。`STARRY_NETWORK_BENCH_RESULT` 经报告器保存为 `network-throughput/<case>/<direction>`，与原 iperf3 指标分别保留历史。
 

@@ -35,10 +35,13 @@ const checks = [
     suites: [{kind: 'starry-app-board', board: 'orangepi-5-plus', cases: ['block-rw-bench']}],
   },
   {
-    id: 'test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem-benchmark',
-    name: 'Board OrangePi 5 Plus · IVSHMEM Linux-Zephyr roundtrip',
+    id: 'test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem',
+    name: 'Board OrangePi 5 Plus · IVSHMEM Linux-Zephyr roundtrip and latency',
     runner: 'board',
-    suites: [{kind: 'axvisor-board', board: 'orangepi-5-plus-ivshmem-benchmark'}],
+    suites: [
+      {kind: 'axvisor-board', board: 'orangepi-5-plus-ivshmem-benchmark'},
+      {kind: 'axvisor-board', board: 'orangepi-5-plus-ivshmem-latency'},
+    ],
   },
   {
     id: 'test-axvisor-self-hosted-board-orangepi-5-plus-vcpu-perf',
@@ -126,6 +129,14 @@ test('matchChecks requires every declared suite field to match', () => {
     matchChecks({kind: 'ktest-board', package: 'axvm', test: 'vcpu_perf'}, checks).map((c) => c.id),
     ['test-axvisor-self-hosted-board-orangepi-5-plus-vcpu-perf'],
   );
+  // Both IVSHMEM board suites hang off the one check that runs them.
+  for (const board of ['orangepi-5-plus-ivshmem-benchmark', 'orangepi-5-plus-ivshmem-latency']) {
+    assert.deepEqual(
+      matchChecks({kind: 'axvisor-board', board}, checks).map((c) => c.id),
+      ['test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem'],
+      board,
+    );
+  }
   assert.deepEqual(matchChecks({kind: 'starry-app-qemu', cases: ['sysbench']}, checks), []);
   assert.deepEqual(matchChecks(null, checks), []);
   assert.deepEqual(matchChecks({kind: 'starry-app-qemu'}, []), []);
@@ -189,6 +200,10 @@ test('describeProvenance resolves checks, physical environments, and source dire
   assert.deepEqual(
     describeProvenance('ivshmem-roundtrip', checks).environments.map((env) => env.id),
     ['board:orangepi-5-plus'],
+  );
+  assert.deepEqual(
+    describeProvenance('ivshmem-latency', checks).checks.map((check) => check.id),
+    ['test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem'],
   );
   assert.deepEqual(describeProvenance('brand-new', checks), {checks: [], environments: [], source: null});
   assert.deepEqual(describeProvenance('block-io', null).checks, []);
