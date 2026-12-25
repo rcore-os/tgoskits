@@ -113,6 +113,49 @@ unsafe fn read_rsdp(pointer: NonNull<u8>, address: usize, pages: &Range<usize>) 
     Some(unsafe { bytes.as_ptr().cast::<Rsdp>().read_unaligned() })
 }
 
+/// Validates the firmware ACPI 2.0 RSDP and XSDT before warm boot publishes
+/// the RSDP. Sub-tables and firmware device data are trusted.
+///
+/// # Safety
+/// `reserved` must report whether the original RESERVED ranges contain the
+/// range beginning at `start` with length `len`. Every accepted address must
+/// be mapped readable for its full length and remain immutable.
+#[cfg(target_arch = "x86_64")]
+pub(crate) unsafe fn validate_warm_acpi(
+    rsdp: usize,
+    reserved: impl Fn(usize, usize) -> bool,
+) -> Option<()> {
+    if rsdp == 0 || !reserved(rsdp, size_of::<Rsdp>()) {
+        return None;
+    }
+    let pointer = NonNull::new(phys_to_virt(rsdp))?;
+    // SAFETY: the full RSDP lies in original RESERVED firmware memory and the
+    // loader guarantees the retained pages are mapped readable and immutable.
+    let rsdp = unsafe { read_rsdp(pointer, rsdp, &(0..0)) }?;
+    if rsdp.revision() != 2
+        || rsdp.length() as usize != size_of::<Rsdp>()
+        || rsdp.validate().is_err()
+    {
+        return None;
+    }
+    let xsdt = rsdp.xsdt_address() as usize;
+    if xsdt == 0 || !reserved(xsdt, size_of::<SdtHeader>()) {
+        return None;
+    }
+    let header = read_sdt(&(0..0), xsdt)?;
+    let len = header.length() as usize;
+    if header.signature != Signature::XSDT || !(len - size_of::<SdtHeader>()).is_multiple_of(8) {
+        return None;
+    }
+    if !reserved(xsdt, len) {
+        return None;
+    }
+    // SAFETY: the reserved check and `read_sdt` cover the whole root table,
+    // which the loader guarantees is mapped readable and immutable.
+    let bytes = unsafe { core::slice::from_raw_parts(phys_to_virt(xsdt).cast_const(), len) };
+    (bytes.iter().fold(0u8, |sum, &byte| sum.wrapping_add(byte)) == 0).then_some(())
+}
+
 fn console_table_ptr<T>(pages: &Range<usize>, address: usize, len: usize) -> Option<NonNull<T>> {
     let end = address.checked_add(len)?;
     if address == 0 || crate::mem::overlaps(pages, &(address..end)) {
@@ -251,5 +294,47 @@ mod tests {
             rsdp_root(rsdp),
             Err(AcpiError::RsdpIncorrectSignature)
         ));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn checksum(bytes: &[u8]) -> u8 {
+        bytes.iter().fold(0u8, |sum, &byte| sum.wrapping_sub(byte))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn warm_acpi_validates_reserved_rsdp_and_xsdt() {
+        let mut xsdt = [0u8; 44];
+        xsdt[..4].copy_from_slice(b"XSDT");
+        xsdt[4..8].copy_from_slice(&44u32.to_le_bytes());
+        xsdt[9] = checksum(&xsdt);
+
+        let mut rsdp = [0u8; 36];
+        rsdp[..8].copy_from_slice(b"RSD PTR ");
+        rsdp[9..15].copy_from_slice(b"BOCHS ");
+        rsdp[15] = 2;
+        rsdp[20..24].copy_from_slice(&36u32.to_le_bytes());
+        rsdp[24..32].copy_from_slice(&(xsdt.as_ptr() as u64).to_le_bytes());
+        rsdp[8] = checksum(&rsdp[..20]);
+        rsdp[32] = checksum(&rsdp);
+
+        let rsdp_address = rsdp.as_ptr() as usize;
+        let xsdt_address = xsdt.as_ptr() as usize;
+        let rsdp_len = rsdp.len();
+        let reserved = move |xsdt_len: usize| {
+            move |start: usize, len: usize| {
+                (start == rsdp_address && len <= rsdp_len)
+                    || (start == xsdt_address && len <= xsdt_len)
+            }
+        };
+        // SAFETY: the stack fixtures back the complete tables, `reserved`
+        // limits access to their extents, and phys_to_virt is identity before
+        // relocation in host tests.
+        assert!(unsafe { validate_warm_acpi(rsdp_address, reserved(xsdt.len())) }.is_some());
+        // SAFETY: the same fixtures, with the XSDT covered short by one byte.
+        assert!(unsafe { validate_warm_acpi(rsdp_address, reserved(xsdt.len() - 1)) }.is_none());
+        xsdt[9] ^= 1;
+        // SAFETY: the same fixtures, with the XSDT checksum corrupted.
+        assert!(unsafe { validate_warm_acpi(rsdp_address, reserved(xsdt.len())) }.is_none());
     }
 }
