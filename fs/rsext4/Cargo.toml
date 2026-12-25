@@ -231,6 +231,18 @@ proofs = ["rsext4::verification::child_index_range_result"]
 note = "extent_child_range"
 
 [[package.metadata.tgoskits.verification.properties]]
+id = "extent_leaf_rewrite_call_site"
+production = ["rsext4::extents_tree::convert::rewrite_leaf_entry"]
+proofs = ["rsext4::extents_tree::verification::rewrite_leaf_entry_result"]
+note = "extent_leaf_rewrite_call_site"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "extent_prepared_finish_call_site"
+production = ["rsext4::extents_tree::convert::initialize_prepared_leaf_entry"]
+proofs = ["rsext4::extents_tree::verification::initialize_prepared_leaf_entry_result"]
+note = "extent_prepared_finish_call_site"
+
+[[package.metadata.tgoskits.verification.properties]]
 id = "extent_tree_lookup"
 production = ["rsext4::extents_tree::parse::find_in_node_model"]
 proofs = [
@@ -307,6 +319,9 @@ id = "extent_adjacent_merge"
 production = [
   "rsext4::extents_tree::insert::merged_leaf_extent_len",
   "rsext4::extents_tree::insert::merged_leaf_extent",
+  "rsext4::extents_tree::root::ExtentTree::merge_leaf_extent_right",
+  "rsext4::extents_tree::root::ExtentTree::merge_leaf_extent_neighbors",
+  "rsext4::extents_tree::root::ExtentTree::insert_and_merge_leaf_extent",
 ]
 proofs = [
   "rsext4::verification::merged_leaf_result",

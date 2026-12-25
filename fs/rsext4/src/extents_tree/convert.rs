@@ -135,17 +135,9 @@ impl<'a> ExtentTree<'a> {
     ) -> Ext4Result<Option<SplitInfo>> {
         match node {
             ExtentNode::Leaf { header, entries } => {
-                let position = entries
-                    .iter()
-                    .position(|extent| {
-                        extent.ee_block <= start
-                            && start < extent.ee_block.saturating_add(extent.len())
-                    })
-                    .ok_or_else(|| {
-                        Ext4Error::invalid_input().with_operation("extent:unwritten_missing")
-                    })?;
-                let original = entries[position];
-                let replacement = rewrite_leaf_extents(original, start, len, mode)?;
+                let (position, rewritten) =
+                    rewrite_leaf_entry(entries.as_slice(), start, len, mode);
+                let replacement = rewritten?;
                 entries.splice(position..=position, replacement);
                 header.eh_entries = u16::try_from(entries.len())
                     .map_err(|_| Ext4Error::corrupted().with_operation("extent:entry_overflow"))?;
@@ -341,13 +333,9 @@ impl<'a> ExtentTree<'a> {
     ) -> Ext4Result<()> {
         match node {
             ExtentNode::Leaf { header, entries } => {
-                let position = entries
-                    .iter()
-                    .position(|extent| extent.ee_block == start && extent.len() == len)
-                    .ok_or_else(|| {
-                        Ext4Error::corrupted().with_operation("extent:prepared_range_missing")
-                    })?;
-                entries[position] = initialize_prepared_extent(entries[position], start, len)?;
+                let (position, initialized) =
+                    initialize_prepared_leaf_entry(entries.as_slice(), start, len);
+                entries[position] = initialized?;
                 Self::merge_leaf_extent_neighbors(entries, position)?;
                 header.eh_entries = u16::try_from(entries.len())
                     .map_err(|_| Ext4Error::corrupted().with_operation("extent:entry_overflow"))?;
@@ -380,6 +368,98 @@ impl<'a> ExtentTree<'a> {
             }
         }
     }
+}
+
+/// Selects the leaf entry whose logical range contains `start` and rewrites it
+/// into the replacement segments built by [`rewrite_leaf_extents`].
+///
+/// This is the single production path used by `split_extent_recursive`: the
+/// index loop is the explicit-index form of the previous `Iterator::position`
+/// search and keeps the same predicate, the same first-match order and the
+/// same error value.
+#[cfg_attr(
+    feature = "verus",
+    verus_spec(
+        ret => requires
+            crate::verification::leaf_entries_ordered_nonoverlapping(entries@),
+            forall|i: int|
+                0 <= i < entries@.len() ==>
+                    #[trigger] crate::verification::extent_representable_physical(entries@[i]),
+            len > 0,
+            len <= 32767,
+        ensures
+            #[verifier::proof_note("extent_leaf_rewrite_call_site")]
+            crate::extents_tree::verification::rewrite_leaf_entry_result(
+                entries@,
+                ret.0,
+                start,
+                len,
+                mode,
+                ret.1,
+            ),
+    )
+)]
+fn rewrite_leaf_entry(
+    entries: &[Ext4Extent],
+    start: u32,
+    len: u32,
+    mode: SplitMode,
+) -> (usize, Ext4Result<Vec<Ext4Extent>>) {
+    let mut position = 0usize;
+    #[cfg_attr(
+        all(feature = "verus", verus_only),
+        verus_spec(
+            invariant
+                0 <= position <= entries@.len(),
+                crate::verification::leaf_entries_ordered_nonoverlapping(entries@),
+                forall|i: int|
+                    0 <= i < entries@.len() ==>
+                        #[trigger] crate::verification::extent_representable_physical(entries@[i]),
+                len > 0,
+                len <= 32767,
+            decreases entries@.len() - position,
+        )
+    )]
+    while position < entries.len() {
+        let extent = entries[position];
+        let selected_len = extent.len();
+        let selected_end = extent.ee_block.saturating_add(selected_len);
+        if extent.ee_block <= start && start < selected_end {
+            #[cfg(verus_only)]
+            proof! {
+                assert(0 <= (position as int));
+                assert((position as int) < entries@.len());
+                assert(entries@[position as int] == extent);
+                assert(crate::verification::leaf_entry_valid(entries@[position as int]));
+                assert(crate::verification::extent_representable_physical(entries@[position as int]));
+                assert(crate::verification::leaf_entry_valid(extent));
+                assert(crate::verification::extent_representable_physical(extent));
+                assert(crate::verification::extent_len(extent) > 0);
+                assert(crate::verification::extent_end_representable(extent));
+                assert(crate::verification::extent_physical_start(extent)
+                    <= 0x0000_FFFF_FFFF_FFFF);
+                assert(selected_len == crate::verification::extent_len(extent));
+                assert((extent.ee_block as int) + (selected_len as int) <= (u32::MAX as int));
+                assert((selected_end as int)
+                    == (extent.ee_block as int) + (selected_len as int));
+                assert(crate::verification::extent_logical_end(extent)
+                    == (extent.ee_block as int)
+                        + (crate::verification::extent_len(extent) as int));
+                assert(extent.ee_block <= start);
+                assert((start as int) < crate::verification::extent_logical_end(extent));
+                assert(len > 0);
+                assert(len <= 32767);
+                assert(crate::verification::rewrite_prefix_selected(extent, start, len));
+            }
+            let rewritten = rewrite_leaf_extents(extent, start, len, mode);
+            return (position, rewritten);
+        }
+        position += 1;
+    }
+    (
+        position,
+        Err(Ext4Error::invalid_input().with_operation("extent:unwritten_missing")),
+    )
 }
 
 #[cfg_attr(
@@ -822,6 +902,67 @@ fn build_extent_with_state(
         crate::verification::lemma_constructed_physical_start(extent, physical);
     }
     Ok(extent)
+}
+
+/// Selects the prepared leaf entry that exactly covers `start..start + len`
+/// and marks it initialized through [`initialize_prepared_extent`].
+///
+/// This is the single production path used by `initialize_exact_recursive`:
+/// the index loop is the explicit-index form of the previous
+/// `Iterator::position` search and keeps the same predicate, the same
+/// first-match order and the same error value.
+#[cfg_attr(
+    feature = "verus",
+    verus_spec(
+        ret => requires
+            crate::verification::leaf_entries_ordered_nonoverlapping(entries@),
+        ensures
+            #[verifier::proof_note("extent_prepared_finish_call_site")]
+            crate::extents_tree::verification::initialize_prepared_leaf_entry_result(
+                entries@,
+                ret.0,
+                start,
+                len,
+                ret.1,
+            ),
+    )
+)]
+fn initialize_prepared_leaf_entry(
+    entries: &[Ext4Extent],
+    start: u32,
+    len: u32,
+) -> (usize, Ext4Result<Ext4Extent>) {
+    let mut position = 0usize;
+    #[cfg_attr(
+        all(feature = "verus", verus_only),
+        verus_spec(
+            invariant
+                0 <= position <= entries@.len(),
+                crate::verification::leaf_entries_ordered_nonoverlapping(entries@),
+            decreases entries@.len() - position,
+        )
+    )]
+    while position < entries.len() {
+        let extent = entries[position];
+        if extent.ee_block == start && extent.len() == len {
+            #[cfg(verus_only)]
+            proof! {
+                assert(0 <= (position as int));
+                assert((position as int) < entries@.len());
+                assert(entries@[position as int] == extent);
+                assert(crate::verification::leaf_entry_valid(entries@[position as int]));
+                assert(crate::verification::leaf_entry_valid(extent));
+                assert(crate::verification::extent_end_representable(extent));
+            }
+            let initialized = initialize_prepared_extent(extent, start, len);
+            return (position, initialized);
+        }
+        position += 1;
+    }
+    (
+        position,
+        Err(Ext4Error::corrupted().with_operation("extent:prepared_range_missing")),
+    )
 }
 
 #[cfg_attr(

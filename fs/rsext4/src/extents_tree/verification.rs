@@ -635,6 +635,36 @@ pub(crate) open spec fn model_collect_children_prefix(
         }
     }
 }
+/// Result of selecting and rewriting one leaf entry at a call site.
+pub(crate) open spec fn rewrite_leaf_entry_result(
+    entries: Seq<Ext4Extent>,
+    index: usize,
+    start: u32,
+    len: u32,
+    mode: crate::extents_tree::SplitMode,
+    result: crate::Ext4Result<alloc::vec::Vec<Ext4Extent>>,
+) -> bool {
+    result is Ok ==> 0 <= index < entries.len()
+        && crate::verification::rewrite_leaf_result(entries[index as int], start, len, mode, result)
+}
+
+/// Result of selecting and finishing one prepared leaf entry at a call site.
+pub(crate) open spec fn initialize_prepared_leaf_entry_result(
+    entries: Seq<Ext4Extent>,
+    index: usize,
+    start: u32,
+    len: u32,
+    result: crate::Ext4Result<Ext4Extent>,
+) -> bool {
+    result is Ok ==> 0 <= index < entries.len()
+        && crate::verification::initialize_prepared_result(
+            entries[index as int],
+            start,
+            len,
+            result,
+        )
+}
+
 /// Number of entries stored in a parsed extent-tree node.
 pub open spec fn node_entries_len(node: &ExtentNode) -> int {
     match node {

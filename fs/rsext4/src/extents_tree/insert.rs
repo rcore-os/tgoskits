@@ -128,65 +128,6 @@ impl<'a> ExtentTree<'a> {
         self.collapse_external_root_child(fs, block_dev, child_block, child)
     }
 
-    fn merge_leaf_extent_right(
-        entries: &mut Vec<Ext4Extent>,
-        left_index: usize,
-    ) -> Ext4Result<bool> {
-        let Some(right_index) = left_index
-            .checked_add(1)
-            .filter(|index| *index < entries.len())
-        else {
-            return Ok(false);
-        };
-        let Some(merged_len) = merged_leaf_extent_len(entries[left_index], entries[right_index])?
-        else {
-            return Ok(false);
-        };
-
-        entries[left_index] = merged_leaf_extent(entries[left_index], merged_len);
-        entries.remove(right_index);
-        Ok(true)
-    }
-
-    pub(super) fn merge_leaf_extent_neighbors(
-        entries: &mut Vec<Ext4Extent>,
-        extent_index: usize,
-    ) -> Ext4Result<()> {
-        let merge_index =
-            if extent_index > 0 && Self::merge_leaf_extent_right(entries, extent_index - 1)? {
-                extent_index - 1
-            } else {
-                extent_index
-            };
-        while Self::merge_leaf_extent_right(entries, merge_index)? {}
-        Ok(())
-    }
-
-    fn insert_and_merge_leaf_extent(
-        entries: &mut Vec<Ext4Extent>,
-        inserted_index: usize,
-        new_extent: Ext4Extent,
-    ) -> Ext4Result<()> {
-        let merge_index = if inserted_index > 0 {
-            let left_index = inserted_index - 1;
-            if let Some(merged_len) = merged_leaf_extent_len(entries[left_index], new_extent)? {
-                // Sequential append is the common path. Merge it in place so
-                // normalization does not insert and immediately remove a tail.
-                entries[left_index] = merged_leaf_extent(entries[left_index], merged_len);
-                left_index
-            } else {
-                entries.insert(inserted_index, new_extent);
-                inserted_index
-            }
-        } else {
-            entries.insert(inserted_index, new_extent);
-            inserted_index
-        };
-
-        while Self::merge_leaf_extent_right(entries, merge_index)? {}
-        Ok(())
-    }
-
     /// Recursive insert worker.
     ///
     /// `phy_block == None` means the current node is the inline inode root.
@@ -385,6 +326,289 @@ impl<'a> ExtentTree<'a> {
                 }
             }
         }
+    }
+}
+
+/// Leaf-entry normalization used by insertion and by prepared-extent completion.
+///
+/// These helpers are the only production callers of [`merged_leaf_extent_len`], whose contract
+/// requires both operands to have a non-zero decoded length and a `u32`-representable logical
+/// end. The contracts below state that requirement for every entry they may touch and prove that
+/// normalization keeps it for every entry it leaves behind.
+#[cfg_attr(feature = "verus", verus_verify)]
+impl<'a> ExtentTree<'a> {
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret => requires
+            forall|i: int|
+                0 <= i < old(entries)@.len() ==>
+                    crate::verification::leaf_entry_valid(old(entries)@[i]),
+        ensures
+            #[verifier::proof_note("extent_adjacent_merge")]
+            forall|i: int|
+                0 <= i < final(entries)@.len() ==>
+                    crate::verification::leaf_entry_valid(final(entries)@[i]),
+            match ret {
+                Ok(merged) => merged ==> final(entries)@.len() + 1 == old(entries)@.len(),
+                Err(_) => true,
+            },
+        )
+    )]
+    fn merge_leaf_extent_right(
+        entries: &mut Vec<Ext4Extent>,
+        left_index: usize,
+    ) -> Ext4Result<bool> {
+        let Some(right_index) = left_index.checked_add(1) else {
+            #[cfg(verus_only)]
+            proof! {
+                assert(entries@ == old(entries)@);
+            }
+            return Ok(false);
+        };
+        if right_index >= entries.len() {
+            #[cfg(verus_only)]
+            proof! {
+                assert(entries@ == old(entries)@);
+            }
+            return Ok(false);
+        }
+
+        #[cfg(verus_only)]
+        proof! {
+            assert(entries@ == old(entries)@);
+            assert((left_index as int) < entries@.len());
+            assert((right_index as int) < entries@.len());
+            assert(crate::verification::leaf_entry_valid(entries@[left_index as int]));
+            assert(crate::verification::leaf_entry_valid(entries@[right_index as int]));
+            assert(crate::verification::extent_len(entries@[left_index as int]) > 0);
+            assert(crate::verification::extent_end_representable(entries@[left_index as int]));
+            assert(crate::verification::extent_len(entries@[right_index as int]) > 0);
+            assert(crate::verification::extent_end_representable(entries@[right_index as int]));
+        }
+        let Some(merged_len) = merged_leaf_extent_len(entries[left_index], entries[right_index])?
+        else {
+            #[cfg(verus_only)]
+            proof! {
+                assert(entries@ == old(entries)@);
+            }
+            return Ok(false);
+        };
+
+        #[cfg(verus_only)]
+        proof! {
+            let left = entries@[left_index as int];
+            let right = entries@[right_index as int];
+            assert(crate::verification::merged_leaf_result(left, right, Ok(Some(merged_len))));
+            assert(crate::verification::merge_conditions(left, right));
+            assert(crate::verification::merge_mapping_preserved(left, right, merged_len));
+        }
+
+        entries[left_index] = merged_leaf_extent(entries[left_index], merged_len);
+        entries.remove(right_index);
+
+        #[cfg(verus_only)]
+        proof! {
+            let left = old(entries)@[left_index as int];
+            let right = old(entries)@[right_index as int];
+            let merged = crate::verification::merged_extent_from(left, merged_len);
+            assert(crate::verification::merge_conditions(left, right));
+            assert(crate::verification::merge_mapping_preserved(left, right, merged_len));
+            assert(crate::verification::extent_len(merged) > 0);
+            assert(crate::verification::extent_end_representable(merged));
+            assert(crate::verification::leaf_entry_valid(merged));
+            assert(entries@
+                == old(entries)@.update(left_index as int, merged).remove(right_index as int));
+            old(entries)@.update(left_index as int, merged).remove_ensures(right_index as int);
+            assert forall|i: int|
+                0 <= i < entries@.len()
+                implies crate::verification::leaf_entry_valid(entries@[i]) by {
+                if i < right_index as int {
+                    if i == left_index as int {
+                        assert(entries@[i] == merged);
+                    } else {
+                        assert(entries@[i] == old(entries)@[i]);
+                        assert(crate::verification::leaf_entry_valid(old(entries)@[i]));
+                    }
+                } else {
+                    assert(entries@[i] == old(entries)@[i + 1]);
+                    assert(crate::verification::leaf_entry_valid(old(entries)@[i + 1]));
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret => requires
+            forall|i: int|
+                0 <= i < old(entries)@.len() ==>
+                    crate::verification::leaf_entry_valid(old(entries)@[i]),
+        ensures
+            #[verifier::proof_note("extent_adjacent_merge")]
+            forall|i: int|
+                0 <= i < final(entries)@.len() ==>
+                    crate::verification::leaf_entry_valid(final(entries)@[i]),
+        )
+    )]
+    pub(super) fn merge_leaf_extent_neighbors(
+        entries: &mut Vec<Ext4Extent>,
+        extent_index: usize,
+    ) -> Ext4Result<()> {
+        let merge_index =
+            if extent_index > 0 && Self::merge_leaf_extent_right(entries, extent_index - 1)? {
+                extent_index - 1
+            } else {
+                extent_index
+            };
+        #[cfg_attr(
+            all(feature = "verus", verus_only),
+            verus_spec(
+                invariant
+                    forall|i: int|
+                        0 <= i < entries@.len() ==>
+                            crate::verification::leaf_entry_valid(entries@[i]),
+                decreases entries@.len(),
+            )
+        )]
+        while Self::merge_leaf_extent_right(entries, merge_index)? {}
+        Ok(())
+    }
+
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret => requires
+            inserted_index <= old(entries)@.len(),
+            crate::verification::leaf_entry_valid(new_extent),
+            forall|i: int|
+                0 <= i < old(entries)@.len() ==>
+                    crate::verification::leaf_entry_valid(old(entries)@[i]),
+        ensures
+            #[verifier::proof_note("extent_adjacent_merge")]
+            forall|i: int|
+                0 <= i < final(entries)@.len() ==>
+                    crate::verification::leaf_entry_valid(final(entries)@[i]),
+        )
+    )]
+    fn insert_and_merge_leaf_extent(
+        entries: &mut Vec<Ext4Extent>,
+        inserted_index: usize,
+        new_extent: Ext4Extent,
+    ) -> Ext4Result<()> {
+        let merge_index = if inserted_index > 0 {
+            let left_index = inserted_index - 1;
+            #[cfg(verus_only)]
+            proof! {
+                assert(entries@ == old(entries)@);
+                assert((left_index as int) < entries@.len());
+                assert(crate::verification::leaf_entry_valid(entries@[left_index as int]));
+                assert(crate::verification::extent_len(entries@[left_index as int]) > 0);
+                assert(crate::verification::extent_end_representable(entries@[left_index as int]));
+                assert(crate::verification::extent_len(new_extent) > 0);
+                assert(crate::verification::extent_end_representable(new_extent));
+            }
+            if let Some(merged_len) = merged_leaf_extent_len(entries[left_index], new_extent)? {
+                // Sequential append is the common path. Merge it in place so
+                // normalization does not insert and immediately remove a tail.
+                #[cfg(verus_only)]
+                proof! {
+                    let left = entries@[left_index as int];
+                    assert(crate::verification::merged_leaf_result(
+                        left,
+                        new_extent,
+                        Ok(Some(merged_len)),
+                    ));
+                    assert(crate::verification::merge_conditions(left, new_extent));
+                    assert(crate::verification::merge_mapping_preserved(
+                        left,
+                        new_extent,
+                        merged_len,
+                    ));
+                }
+                entries[left_index] = merged_leaf_extent(entries[left_index], merged_len);
+                #[cfg(verus_only)]
+                proof! {
+                    let left = old(entries)@[left_index as int];
+                    let merged = crate::verification::merged_extent_from(left, merged_len);
+                    assert(crate::verification::merge_conditions(left, new_extent));
+                    assert(crate::verification::merge_mapping_preserved(
+                        left,
+                        new_extent,
+                        merged_len,
+                    ));
+                    assert(crate::verification::extent_len(merged) > 0);
+                    assert(crate::verification::extent_end_representable(merged));
+                    assert(crate::verification::leaf_entry_valid(merged));
+                    assert(entries@ == old(entries)@.update(left_index as int, merged));
+                    assert forall|i: int|
+                        0 <= i < entries@.len()
+                        implies crate::verification::leaf_entry_valid(entries@[i]) by {
+                        if i == left_index as int {
+                            assert(entries@[i] == merged);
+                        } else {
+                            assert(entries@[i] == old(entries)@[i]);
+                            assert(crate::verification::leaf_entry_valid(old(entries)@[i]));
+                        }
+                    }
+                }
+                left_index
+            } else {
+                entries.insert(inserted_index, new_extent);
+                #[cfg(verus_only)]
+                proof! {
+                    assert(entries@ == old(entries)@.insert(inserted_index as int, new_extent));
+                    old(entries)@.insert_ensures(inserted_index as int, new_extent);
+                    assert forall|i: int|
+                        0 <= i < entries@.len()
+                        implies crate::verification::leaf_entry_valid(entries@[i]) by {
+                        if i < inserted_index as int {
+                            assert(entries@[i] == old(entries)@[i]);
+                            assert(crate::verification::leaf_entry_valid(old(entries)@[i]));
+                        } else if i == inserted_index as int {
+                            assert(entries@[i] == new_extent);
+                        } else {
+                            assert(entries@[i] == old(entries)@[i - 1]);
+                            assert(crate::verification::leaf_entry_valid(old(entries)@[i - 1]));
+                        }
+                    }
+                }
+                inserted_index
+            }
+        } else {
+            entries.insert(inserted_index, new_extent);
+            #[cfg(verus_only)]
+            proof! {
+                assert(entries@ == old(entries)@.insert(inserted_index as int, new_extent));
+                old(entries)@.insert_ensures(inserted_index as int, new_extent);
+                assert forall|i: int|
+                    0 <= i < entries@.len()
+                    implies crate::verification::leaf_entry_valid(entries@[i]) by {
+                    if i < inserted_index as int {
+                        assert(entries@[i] == old(entries)@[i]);
+                        assert(crate::verification::leaf_entry_valid(old(entries)@[i]));
+                    } else if i == inserted_index as int {
+                        assert(entries@[i] == new_extent);
+                    } else {
+                        assert(entries@[i] == old(entries)@[i - 1]);
+                        assert(crate::verification::leaf_entry_valid(old(entries)@[i - 1]));
+                    }
+                }
+            }
+            inserted_index
+        };
+
+        #[cfg_attr(
+            all(feature = "verus", verus_only),
+            verus_spec(
+                invariant
+                    forall|i: int|
+                        0 <= i < entries@.len() ==>
+                            crate::verification::leaf_entry_valid(entries@[i]),
+                decreases entries@.len(),
+            )
+        )]
+        while Self::merge_leaf_extent_right(entries, merge_index)? {}
+        Ok(())
     }
 }
 
