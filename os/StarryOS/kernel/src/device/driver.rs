@@ -77,6 +77,24 @@ pub trait DeviceDriver: Send + Sync {
         NodeFlags::empty()
     }
 
+    /// Returns the per-device write serialization mutex if `File::write` may
+    /// stage and chunk writes into this device as a byte stream with
+    /// readiness-driven retry on `WouldBlock`.
+    ///
+    /// Record-oriented and single-shot devices (such as `/dev/kmsg`,
+    /// `/dev/pinmux`, and `NodeFlags::PACKET` devices) keep `None` so a user
+    /// write is never split across multiple backend calls. Backpressured
+    /// byte-stream devices whose `write_at` returns consumed input bytes and
+    /// `WouldBlock` when full (such as PTYs) return `Some(&self.write_lock)`,
+    /// serializing concurrent user write calls across multi-chunk waits.
+    fn stream_write_lock(&self) -> Option<&crate::sync::Mutex<()>> {
+        None
+    }
+
+    /// Notifies write-readiness observers immediately after releasing
+    /// [`Self::stream_write_lock`], matching Linux `tty_write_unlock()`.
+    fn on_stream_write_unlocked(&self) {}
+
     /// Selects the open file implementation after VFS authorization.
     fn open_file(
         &self,

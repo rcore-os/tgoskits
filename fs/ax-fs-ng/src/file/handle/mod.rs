@@ -347,12 +347,34 @@ impl File {
         }
     }
 
-    fn check_write(&self) -> ax_io::Result<()> {
+    fn record_write_access(&self) {
         self.access_flags.fetch_or(3, Ordering::AcqRel);
+    }
+
+    fn check_write(&self) -> ax_io::Result<()> {
         // O_RDONLY|O_APPEND must not grant write access.
         self.access(FileFlags::WRITE)
             .map_err(vfs_error_to_io_error)?;
+        self.record_write_access();
         Ok(())
+    }
+
+    /// Performs a single non-looping write of caller-staged byte-stream data
+    /// through a bound [`OpenedFileIo`] stream handle.
+    ///
+    /// Only positionless `STREAM`, non-`PACKET`, non-`BLOCKING` opened
+    /// backends are accepted; other files fail with [`VfsError::InvalidInput`]
+    /// without falling back to regular or record-oriented writes.
+    pub fn write_stream_once(&self, bytes: &[u8]) -> VfsResult<usize> {
+        let backend = self.access(FileFlags::WRITE)?;
+        if self.position.is_some() {
+            return Err(VfsError::InvalidInput);
+        }
+        let written = backend.write_stream_once(bytes)?;
+        if written > 0 {
+            self.record_write_access();
+        }
+        Ok(written)
     }
 
     /// Writes data at the current position (or appends), advancing the cursor.
@@ -1451,5 +1473,147 @@ mod tests {
         assert_eq!(recorded[1].mtime, Some(t2));
         assert_eq!(recorded[1].ctime, Some(t2));
         assert_eq!(recorded[1].atime, Some(t2));
+    }
+
+    struct SpyOpenedIo {
+        flags: NodeFlags,
+        calls: Arc<AtomicUsize>,
+        responses: std::sync::Mutex<alloc::collections::VecDeque<VfsResult<usize>>>,
+        written: std::sync::Mutex<alloc::vec::Vec<(u64, alloc::vec::Vec<u8>)>>,
+    }
+
+    impl SpyOpenedIo {
+        fn new(
+            flags: NodeFlags,
+            responses: impl IntoIterator<Item = VfsResult<usize>>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                flags,
+                calls: Arc::new(AtomicUsize::new(0)),
+                responses: std::sync::Mutex::new(responses.into_iter().collect()),
+                written: std::sync::Mutex::new(alloc::vec::Vec::new()),
+            })
+        }
+    }
+
+    impl OpenedFileIo for SpyOpenedIo {
+        fn len(&self) -> VfsResult<u64> {
+            Ok(0)
+        }
+
+        fn flags(&self) -> NodeFlags {
+            self.flags
+        }
+
+        fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
+            Ok(0)
+        }
+
+        fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.written.lock().unwrap().push((offset, buf.to_vec()));
+            self.responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Ok(buf.len()))
+        }
+
+        fn sync(&self, _data_only: bool) -> VfsResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_stream_once_enforces_access_accounting_empty_retry_and_flags() {
+        let _guard = DROP_METADATA_UPDATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        reset_drop_metadata_update_attempts();
+
+        let make_location = || {
+            let file = MetadataTrackingTestFile::fixture(false);
+            let updates = file.metadata_updates.clone();
+            (file.into_location(), updates)
+        };
+
+        // 1. Read-only handle must fail permission check without invoking backend or updating metadata.
+        let (ro_loc, ro_updates) = make_location();
+        let ro_io = SpyOpenedIo::new(NodeFlags::NON_CACHEABLE | NodeFlags::STREAM, []);
+        let ro_file = File::new(FileBackend::new_direct(ro_loc), FileFlags::READ)
+            .bind_opened_io(ro_io.clone());
+        assert_eq!(
+            ro_file.write_stream_once(b"abc"),
+            Err(VfsError::BadFileDescriptor)
+        );
+        assert_eq!(ro_io.calls.load(Ordering::Relaxed), 0);
+        drop(ro_file);
+        assert_eq!(ro_updates.load(Ordering::Relaxed), 0);
+
+        // 2. Empty slice still reaches bound IO (e.g. peer EIO check) without false metadata updates.
+        let (empty_loc, empty_updates) = make_location();
+        let empty_io = SpyOpenedIo::new(
+            NodeFlags::NON_CACHEABLE | NodeFlags::STREAM,
+            [Err(VfsError::Io), Ok(0)],
+        );
+        let empty_file = File::new(FileBackend::new_direct(empty_loc), FileFlags::WRITE)
+            .bind_opened_io(empty_io.clone());
+        assert_eq!(empty_file.write_stream_once(&[]), Err(VfsError::Io));
+        assert_eq!(empty_file.write_stream_once(&[]), Ok(0));
+        assert_eq!(empty_io.calls.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            *empty_io.written.lock().unwrap(),
+            alloc::vec![(0, alloc::vec![]), (0, alloc::vec![])]
+        );
+        drop(empty_file);
+        assert_eq!(empty_updates.load(Ordering::Relaxed), 0);
+
+        // 3. WouldBlock preserves slice for retry; positive progress triggers single backend call
+        // and updates metadata on Drop.
+        let (rw_loc, rw_updates) = make_location();
+        let rw_io = SpyOpenedIo::new(
+            NodeFlags::NON_CACHEABLE | NodeFlags::STREAM,
+            [Err(VfsError::WouldBlock), Ok(2)],
+        );
+        let rw_file = File::new(
+            FileBackend::new_direct(rw_loc),
+            FileFlags::READ | FileFlags::WRITE,
+        )
+        .bind_opened_io(rw_io.clone());
+        let staged = b"hello";
+        assert_eq!(rw_file.write_stream_once(staged), Err(VfsError::WouldBlock));
+        assert_eq!(rw_file.write_stream_once(staged), Ok(2));
+        assert_eq!(rw_io.calls.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            *rw_io.written.lock().unwrap(),
+            alloc::vec![(0, b"hello".to_vec()), (0, b"hello".to_vec())]
+        );
+        drop(rw_file);
+        assert_eq!(rw_updates.load(Ordering::Relaxed), 1);
+
+        // 4. Non-STREAM, PACKET, BLOCKING, and unbound Direct files must all be rejected.
+        for bad_flags in [
+            NodeFlags::NON_CACHEABLE,
+            NodeFlags::STREAM | NodeFlags::PACKET,
+            NodeFlags::STREAM | NodeFlags::BLOCKING,
+        ] {
+            let (loc, updates) = make_location();
+            let io = SpyOpenedIo::new(bad_flags, []);
+            let file = File::new(FileBackend::new_direct(loc), FileFlags::WRITE)
+                .bind_opened_io(io.clone());
+            assert_eq!(file.write_stream_once(b"x"), Err(VfsError::InvalidInput));
+            assert_eq!(io.calls.load(Ordering::Relaxed), 0);
+            drop(file);
+            assert_eq!(updates.load(Ordering::Relaxed), 0);
+        }
+
+        let (direct_loc, direct_updates) = make_location();
+        let direct_file = File::new(FileBackend::new_direct(direct_loc), FileFlags::WRITE);
+        assert_eq!(
+            direct_file.write_stream_once(b"x"),
+            Err(VfsError::InvalidInput)
+        );
+        drop(direct_file);
+        assert_eq!(direct_updates.load(Ordering::Relaxed), 0);
     }
 }
