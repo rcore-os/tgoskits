@@ -237,7 +237,7 @@ fn current_map<const N: usize>()
             // LoongArch EFI runtime accesses these regions through DMWs.
             // The windows select the cache policy and have no per-page
             // write or execute permissions. Preserve the actual window and
-            // reservation using the v4 record's existing kinds.
+            // reservation using the v5 record's existing kinds.
             (
                 MemoryType::FirmwareRuntime,
                 MemoryMapping::Mapped {
