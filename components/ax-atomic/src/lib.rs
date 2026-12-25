@@ -14,6 +14,11 @@
 
 #[cfg(target_has_atomic = "64")]
 pub use core::sync::atomic::*;
+#[cfg(not(target_has_atomic = "64"))]
+pub use core::sync::atomic::{
+    AtomicBool, AtomicI8, AtomicI16, AtomicI32, AtomicIsize, AtomicPtr, AtomicU8, AtomicU16,
+    AtomicU32, AtomicUsize, Ordering, compiler_fence, fence,
+};
 
 #[cfg(all(
     not(target_has_atomic = "64"),
