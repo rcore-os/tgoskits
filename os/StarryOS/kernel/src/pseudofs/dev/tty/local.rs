@@ -313,6 +313,10 @@ impl TtyWrite for Writer {
                     return Err(StarryError::InvalidInput);
                 }
             }
+            KDGKBTYPE => {
+                // Linux reports KB_101 as a single byte on virtual consoles.
+                (arg as *mut u8).vm_write(current, 0x02)?;
+            }
             KDGKBMODE => {
                 let mode = self.0.control.lock().keyboard.unwrap_or(3);
                 (arg as *mut i32).vm_write(current, mode)?;

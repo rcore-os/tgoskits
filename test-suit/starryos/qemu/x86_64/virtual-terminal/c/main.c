@@ -11,6 +11,7 @@
 // The bare test sysroot has libc headers only. Keep the fixed x86_64
 // UAPI layout from Linux v7.1 include/uapi/linux/{kd,vt}.h here.
 enum {
+    KDGKBTYPE = 0x4b33, KB_101 = 2,
     KDSETMODE = 0x4b3a, KDGETMODE = 0x4b3b, KDGKBMODE = 0x4b44, KDSKBMODE = 0x4b45,
     KD_TEXT = 0, KD_GRAPHICS = 1, K_UNICODE = 3, K_OFF = 4,
     VT_GETMODE = 0x5601, VT_SETMODE = 0x5602, VT_GETSTATE = 0x5603,
@@ -48,6 +49,9 @@ int main(void) {
     CHECK(VT(first, VT_ACTIVATE, 0) == -1 && errno == ENXIO);
     CHECK(VT(first, VT_GETSTATE, 0) == -1 && errno == EFAULT);
     CHECK(VT(first, TIOCGWINSZ, &ws) == 0 && ws.ws_col && ws.ws_row);
+    unsigned char type[4] = {0, 1, 2, 3};
+    CHECK(VT(first, KDGKBTYPE, type) == 0 && type[0] == KB_101 && type[1] == 1);
+    CHECK(VT(first, KDGKBTYPE, 0) == -1 && errno == EFAULT);
     int keyboard, display;
     CHECK(VT(first, KDGKBMODE, &keyboard) == 0 && keyboard == K_UNICODE);
     CHECK(VT(first, KDSKBMODE, K_OFF) == 0);
