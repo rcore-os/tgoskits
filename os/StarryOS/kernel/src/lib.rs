@@ -17,6 +17,9 @@
 #![cfg_attr(not(axtest), feature(allocator_ext))]
 #![allow(missing_docs)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
+// The rv32 port currently builds the kernel without the 64-bit-only subsystems
+// (ebpf, kprobe, kmod, perf, DRM); helpers shared with them stay unreferenced.
+#![cfg_attr(target_arch = "riscv32", allow(dead_code))]
 
 // The freestanding axtest target includes `root.rs` directly so that module-local
 // tests and kernel entry symbols are emitted exactly once. Keep Cargo's implicit

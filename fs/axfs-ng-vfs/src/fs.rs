@@ -1,6 +1,9 @@
 use alloc::{sync::Arc, vec::Vec};
-use core::{any::Any, sync::atomic::Ordering};
+use core::any::Any;
 
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt;
+use ax_atomic::Ordering;
 use inherit_methods_macro::inherit_methods;
 
 use crate::{

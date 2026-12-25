@@ -61,6 +61,7 @@ impl BootLocalWord {
                 cfg_select! {
                     target_arch = "aarch64" => "ldr {value}, [{slot}]",
                     target_arch = "loongarch64" => "ld.d {value}, {slot}, 0",
+                    target_arch = "riscv32" => "lw {value}, 0({slot})",
                     target_arch = "riscv64" => "ld {value}, 0({slot})",
                     target_arch = "x86_64" => "mov {value}, [{slot}]",
                 },
@@ -86,6 +87,7 @@ impl BootLocalWord {
                 cfg_select! {
                     target_arch = "aarch64" => "str {value}, [{slot}]",
                     target_arch = "loongarch64" => "st.d {value}, {slot}, 0",
+                    target_arch = "riscv32" => "sw {value}, 0({slot})",
                     target_arch = "riscv64" => "sd {value}, 0({slot})",
                     target_arch = "x86_64" => "mov [{slot}], {value}",
                 },

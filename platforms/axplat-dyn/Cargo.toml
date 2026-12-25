@@ -11,7 +11,7 @@ repository.workspace = true
 
 [features]
 default = ["smp"]
-smp = ["ax-plat/smp"]
+smp = ["ax-atomic/smp", "ax-plat/smp"]
 rtc = []
 efi = ["somehal/efi"]
 efi-handoff = ["somehal/efi-handoff"]
@@ -47,3 +47,12 @@ platform = "dyn"
 arch = "aarch64"
 crate = "axplat_dyn"
 dynamic = true
+
+[target.'cfg(target_has_atomic = "64")'.dependencies]
+ax-atomic.workspace = true
+
+[target.'cfg(all(not(target_has_atomic = "64"), any(target_os = "linux", target_os = "android")))'.dependencies]
+ax-atomic = { workspace = true, features = ["fallback"] }
+
+[target.'cfg(all(not(target_has_atomic = "64"), not(any(target_os = "linux", target_os = "android"))))'.dependencies]
+ax-atomic.workspace = true

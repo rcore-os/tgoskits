@@ -4,6 +4,7 @@ use alloc::{
     collections::BTreeMap,
     sync::{Arc, Weak},
 };
+use ax_atomic::AtomicBool;
 use core::ops::Bound::{Excluded, Unbounded};
 
 use linux_raw_sys::general::{
@@ -144,8 +145,8 @@ impl Pipe {
         let endpoint = Self {
             access,
             shared,
-            non_blocking: core::sync::atomic::AtomicBool::new(nonblocking),
-            append: core::sync::atomic::AtomicBool::new(flags & O_APPEND != 0),
+            non_blocking: AtomicBool::new(nonblocking),
+            append: AtomicBool::new(flags & O_APPEND != 0),
             named,
             initial_writer_generation,
         };
@@ -206,9 +207,11 @@ mod tests {
     #[test]
     fn fifo_reports_enomem_on_ring_allocation_failure() {
         let layout = core::alloc::Layout::array::<u8>(RING_BUFFER_INIT_SIZE).unwrap();
-        let (result, rejected, balance) =
-            with_allocation_failure(layout, allocate_fifo_channel);
-        assert!(rejected, "the initial FIFO ring allocation must actually fail");
+        let (result, rejected, balance) = with_allocation_failure(layout, allocate_fifo_channel);
+        assert!(
+            rejected,
+            "the initial FIFO ring allocation must actually fail"
+        );
         assert!(matches!(result, Err(error) if error.linux_errno() == Errno::ENOMEM));
         assert_eq!(balance, 0, "failed FIFO creation leaked an allocation");
     }

@@ -1232,10 +1232,10 @@ pub fn sys_seccomp(
     Ok(0)
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
 const SYS_RISCV_FLUSH_ICACHE_LOCAL: usize = 1;
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
 pub fn sys_riscv_flush_icache(start: usize, end: usize, flags: usize) -> StarryResult<isize> {
     if flags & !SYS_RISCV_FLUSH_ICACHE_LOCAL != 0 {
         return Err(StarryError::InvalidInput);
@@ -1252,7 +1252,7 @@ pub fn sys_riscv_flush_icache(start: usize, end: usize, flags: usize) -> StarryR
     Ok(0)
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::AnyBitPattern, bytemuck::NoUninit)]
 struct RiscvHwprobe {
@@ -1260,7 +1260,7 @@ struct RiscvHwprobe {
     value: u64,
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
 pub fn sys_riscv_hwprobe(
     current: &crate::task::UserTaskRef,
     pairs: *mut u8,

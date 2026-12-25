@@ -1,9 +1,7 @@
 use alloc::{collections::btree_map::BTreeMap, vec::Vec};
-use core::{
-    alloc::Layout,
-    cmp, fmt,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::{alloc::Layout, cmp, fmt};
+use ax_atomic::{AtomicU64, Ordering};
+
 
 use ax_alloc::tracking::{allocations_in, current_generation, disable_tracking, enable_tracking};
 use axbacktrace::Backtrace;

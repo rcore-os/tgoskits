@@ -1,12 +1,13 @@
 use alloc::sync::Arc;
 use core::mem::{offset_of, size_of};
 
+use crate::syscall::AbiTimespec;
 use ax_runtime::hal::time::{NANOS_PER_SEC, TimeValue, monotonic_time, set_wall_time, wall_time};
 use linux_raw_sys::general::{
     __kernel_clockid_t, __kernel_itimerspec, __kernel_timer_t, __kernel_timespec, CLOCK_BOOTTIME,
     CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE, CLOCK_MONOTONIC_RAW, CLOCK_PROCESS_CPUTIME_ID,
     CLOCK_REALTIME, CLOCK_REALTIME_COARSE, CLOCK_THREAD_CPUTIME_ID, SIGEV_SIGNAL, SIGEV_THREAD_ID,
-    itimerval, sigevent, timespec, timeval,
+    itimerval, sigevent, timeval,
 };
 
 use crate::{
@@ -26,7 +27,7 @@ const TIME_SETTOD_SEC_MAX: u64 = i64::MAX as u64 / NANOS_PER_SEC - TIME_UPTIME_S
 pub fn sys_clock_settime(
     current: &crate::task::UserTaskRef,
     clock_id: __kernel_clockid_t,
-    ts: *const timespec,
+    ts: *const AbiTimespec,
 ) -> crate::StarryResult<isize> {
     if clock_id as u32 != CLOCK_REALTIME {
         return Err(StarryError::InvalidInput);
@@ -49,14 +50,14 @@ pub fn sys_clock_settime(
 
 pub(crate) fn write_timespec(
     current: &crate::task::UserTaskRef,
-    user: *mut timespec,
-    value: timespec,
+    user: *mut AbiTimespec,
+    value: AbiTimespec,
 ) -> crate::StarryResult<()> {
     let user = UserPtr::from(user);
-    let mut bytes = [0_u8; size_of::<timespec>()];
+    let mut bytes = [0_u8; size_of::<AbiTimespec>()];
     user.write_abi_fields(current, &mut bytes, |fields| {
-        fields.put_field(offset_of!(timespec, tv_sec), &value.tv_sec)?;
-        fields.put_field(offset_of!(timespec, tv_nsec), &value.tv_nsec)
+        fields.put_field(offset_of!(AbiTimespec, tv_sec), &value.tv_sec)?;
+        fields.put_field(offset_of!(AbiTimespec, tv_nsec), &value.tv_nsec)
     })
 }
 
@@ -100,7 +101,11 @@ fn write_itimerval(
     )
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "loongarch64",
+    target_pointer_width = "32"
+))]
 pub(crate) fn write_kernel_timespec(
     current: &crate::task::UserTaskRef,
     user: *mut __kernel_timespec,
@@ -148,7 +153,7 @@ pub(crate) fn write_kernel_itimerspec(
 pub fn sys_clock_gettime(
     current: &crate::task::UserTaskRef,
     clock_id: __kernel_clockid_t,
-    ts: *mut timespec,
+    ts: *mut AbiTimespec,
 ) -> crate::StarryResult<isize> {
     let now = match clock_id as u32 {
         CLOCK_REALTIME | CLOCK_REALTIME_COARSE => wall_time(),
@@ -167,7 +172,7 @@ pub fn sys_clock_gettime(
             return Err(StarryError::InvalidInput);
         }
     };
-    write_timespec(current, ts, timespec::from_time_value(now))?;
+    write_timespec(current, ts, AbiTimespec::from_time_value(now))?;
     Ok(0)
 }
 
@@ -233,7 +238,7 @@ fn alarm_remaining_seconds(old_remaining: TimeValue) -> u64 {
 pub fn sys_clock_getres(
     current: &crate::task::UserTaskRef,
     clock_id: __kernel_clockid_t,
-    res: *mut timespec,
+    res: *mut AbiTimespec,
 ) -> crate::StarryResult<isize> {
     let resolution = match clock_id as u32 {
         CLOCK_REALTIME
@@ -246,7 +251,7 @@ pub fn sys_clock_getres(
         _ => return Err(StarryError::InvalidInput),
     };
     if let Some(res) = res.nullable() {
-        write_timespec(current, res, timespec::from_time_value(resolution))?;
+        write_timespec(current, res, AbiTimespec::from_time_value(resolution))?;
     }
     Ok(0)
 }

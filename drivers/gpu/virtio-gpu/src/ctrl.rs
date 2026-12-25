@@ -7,12 +7,11 @@
 //! later completion never implies that an earlier ticket is ready.
 
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
-use core::{
-    hint::spin_loop,
-    mem::size_of,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::{hint::spin_loop, mem::size_of};
 
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt;
+use ax_atomic::{AtomicU64, Ordering};
 use ax_virtio_queue::{Buffer, DESCRIPTOR_SIZE, SplitRing};
 use dma_api::{ContiguousArray, DeviceDma, DmaDirection};
 use virtio_drivers::{PAGE_SIZE, transport::Transport};
@@ -780,9 +779,9 @@ fn is_queue_full(err: &Error) -> bool {
 #[cfg(test)]
 mod tests {
     use alloc::{sync::Arc, vec};
-    use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
     use std::sync::Mutex;
 
+    use ax_atomic::{AtomicU16, AtomicU64, Ordering};
     use virtio_drivers::{
         PhysAddr,
         transport::{DeviceStatus, DeviceType, InterruptStatus},

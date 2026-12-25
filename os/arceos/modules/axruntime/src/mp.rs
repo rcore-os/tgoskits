@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use ax_atomic::{AtomicUsize, Ordering};
 
 static ENTERED_CPUS: AtomicUsize = AtomicUsize::new(1);
 

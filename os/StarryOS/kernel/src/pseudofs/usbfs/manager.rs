@@ -1,10 +1,7 @@
 use alloc::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
-use core::{
-    cell::Cell,
-    future::poll_fn,
-    sync::atomic::{AtomicU64, Ordering},
-    task::{Context, Poll},
-};
+use core::{cell::Cell, future::poll_fn, task::{Context, Poll}};
+use ax_atomic::{AtomicU64, Ordering};
+
 
 use ax_std::os::arceos::task::sync::WaitQueue;
 use crab_usb::{

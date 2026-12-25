@@ -20,6 +20,30 @@ use crate::{
     task::{Cred, PidIdentityId, PidNamespaceId, PidSnapshot},
 };
 
+/// A `shm_atime`/`shm_dtime`/`shm_ctime` field of Linux `shmid64_ds`.
+///
+/// 64-bit targets store one 64-bit scalar; 32-bit targets store the Linux
+/// little-endian low/high pair of `unsigned long` words, so the field stays
+/// 4-byte aligned and the struct has no 32-bit padding.
+#[cfg(target_pointer_width = "32")]
+type ShmidTime = [__kernel_ulong_t; 2];
+#[cfg(not(target_pointer_width = "32"))]
+type ShmidTime = __kernel_time64_t;
+
+fn shmid_time_from_secs(secs: u64) -> ShmidTime {
+    #[cfg(target_pointer_width = "32")]
+    {
+        [
+            (secs & 0xffff_ffff) as __kernel_ulong_t,
+            (secs >> 32) as __kernel_ulong_t,
+        ]
+    }
+    #[cfg(not(target_pointer_width = "32"))]
+    {
+        secs as __kernel_time64_t
+    }
+}
+
 /// Data structure describing a shared memory segment.
 #[repr(C)]
 #[derive(Clone, Copy, AnyBitPattern, bytemuck::NoUninit)]
@@ -29,20 +53,20 @@ pub struct ShmidDs {
     /// size of segment in bytes
     shm_segsz: __kernel_size_t,
     /// time of last shmat()
-    shm_atime: __kernel_time_t,
+    shm_atime: ShmidTime,
     /// time of last shmdt()
-    shm_dtime: __kernel_time_t,
-    /// Realtime seconds of creation or last IPC_SET.
-    pub shm_ctime: __kernel_time_t,
+    shm_dtime: ShmidTime,
+    /// time of last change by shmctl()
+    shm_ctime: ShmidTime,
     /// pid of creator
     shm_cpid: __kernel_pid_t,
     /// pid of last shmop
     shm_lpid: __kernel_pid_t,
     /// number of current attaches
     ///
-    /// Linux `shmid64_ds` declares this as `__kernel_ulong_t` (8 bytes on every
-    /// 64-bit arch), NOT `unsigned short`. A narrow field here left the high
-    /// bytes of glibc's `shm_nattch` read uninitialized (garbage attach count).
+    /// Linux `shmid64_ds` declares this as `__kernel_ulong_t`, NOT
+    /// `unsigned short`. A narrow field here left the high bytes of glibc's
+    /// `shm_nattch` read uninitialized (garbage attach count).
     shm_nattch: __kernel_ulong_t,
     /// Trailing reserved field present in Linux `shmid64_ds` (`__unused4`).
     __unused4: __kernel_ulong_t,
@@ -50,13 +74,67 @@ pub struct ShmidDs {
     __unused5: __kernel_ulong_t,
 }
 
-// `struct shmid64_ds` (asm-generic, shared by aarch64/riscv64/loongarch64 and
-// layout-identical on x86-64): `ipc64_perm` + segsz + 3×time + 2×pid + nattch +
-// 2× trailing reserved word. Guard against accidental re-narrowing or padding.
-const _: () = assert!(
-    core::mem::size_of::<ShmidDs>() == core::mem::size_of::<IpcPerm>() + 64,
-    "ShmidDs must match Linux shmid64_ds layout"
-);
+// `struct shmid64_ds` (asm-generic): `ipc64_perm` + segsz + 3×time + 2×pid +
+// nattch + 2× trailing reserved word. 32-bit targets narrow `ipc64_perm`'s
+// reserved words, `segsz`, timestamps, and `nattch` to 32-bit units, giving
+// 84 bytes; 64-bit targets give 112. linux-raw-sys has no rv32
+// `shmid64_ds`, so the offsets are spelled out and asserted.
+const _: () = {
+    use core::mem::{offset_of, size_of};
+
+    assert!(offset_of!(ShmidDs, shm_perm) == 0);
+    assert!(
+        offset_of!(ShmidDs, shm_cpid)
+            == if cfg!(target_pointer_width = "32") {
+                64
+            } else {
+                80
+            }
+    );
+    assert!(
+        offset_of!(ShmidDs, shm_lpid)
+            == if cfg!(target_pointer_width = "32") {
+                68
+            } else {
+                84
+            }
+    );
+    assert!(
+        offset_of!(ShmidDs, __unused4)
+            == if cfg!(target_pointer_width = "32") {
+                76
+            } else {
+                96
+            }
+    );
+    assert!(
+        offset_of!(ShmidDs, __unused5)
+            == if cfg!(target_pointer_width = "32") {
+                80
+            } else {
+                104
+            }
+    );
+
+    #[cfg(target_pointer_width = "32")]
+    {
+        assert!(size_of::<ShmidDs>() == 84);
+        assert!(offset_of!(ShmidDs, shm_segsz) == 36);
+        assert!(offset_of!(ShmidDs, shm_atime) == 40);
+        assert!(offset_of!(ShmidDs, shm_dtime) == 48);
+        assert!(offset_of!(ShmidDs, shm_ctime) == 56);
+        assert!(offset_of!(ShmidDs, shm_nattch) == 72);
+    }
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert!(size_of::<ShmidDs>() == 112);
+        assert!(offset_of!(ShmidDs, shm_segsz) == 48);
+        assert!(offset_of!(ShmidDs, shm_atime) == 56);
+        assert!(offset_of!(ShmidDs, shm_dtime) == 64);
+        assert!(offset_of!(ShmidDs, shm_ctime) == 72);
+        assert!(offset_of!(ShmidDs, shm_nattch) == 88);
+    }
+};
 
 impl ShmidDs {
     fn new(key: i32, size: usize, mode: __kernel_mode_t, uid: u32, gid: u32) -> Self {
@@ -70,14 +148,15 @@ impl ShmidDs {
                 mode,
                 seq: 0,
                 pad: 0,
+                #[cfg(target_pointer_width = "64")]
                 alignment_pad: 0,
                 unused0: 0,
                 unused1: 0,
             },
             shm_segsz: size as __kernel_size_t,
-            shm_atime: 0,
-            shm_dtime: 0,
-            shm_ctime: wall_time().as_secs() as __kernel_time_t,
+            shm_atime: shmid_time_from_secs(0),
+            shm_dtime: shmid_time_from_secs(0),
+            shm_ctime: shmid_time_from_secs(wall_time().as_secs()),
             shm_cpid: 0,
             shm_lpid: 0,
             shm_nattch: 0,
@@ -239,7 +318,7 @@ impl ShmSegment {
     }
 
     fn record_attach(&self, operator: PidSnapshot) {
-        let now = wall_time().as_secs() as __kernel_time_t;
+        let now = shmid_time_from_secs(wall_time().as_secs());
         let mut state = self.state.lock();
         state.ds.shm_nattch += 1;
         state.ds.shm_atime = now;
@@ -249,7 +328,7 @@ impl ShmSegment {
     }
 
     pub(crate) fn update_permissions(&self, requested: &IpcPerm) {
-        let now = wall_time().as_secs() as __kernel_time_t;
+        let now = shmid_time_from_secs(wall_time().as_secs());
         let mut state = self.state.lock();
         state.ds.shm_perm.update_from_user(requested);
         state.ds.shm_ctime = now;
@@ -388,7 +467,7 @@ impl ShmManager {
     /// Cancellation and VMA close share the same last-reference decision.
     /// The caller retains the segment until after dropping the registry lock.
     fn release(&mut self, segment: &Arc<ShmSegment>, operator: Option<PidSnapshot>) {
-        let detached = operator.map(|pid| (pid, wall_time().as_secs() as __kernel_time_t));
+        let detached = operator.map(|pid| (pid, shmid_time_from_secs(wall_time().as_secs())));
         let mut state = segment.state.lock();
         let previous = detached.and_then(|(pid, now)| {
             state.ds.shm_dtime = now;

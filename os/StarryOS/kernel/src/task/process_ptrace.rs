@@ -738,6 +738,7 @@ impl ProcessData {
     }
 
     #[cfg(any(
+        target_arch = "riscv32",
         target_arch = "riscv64",
         target_arch = "aarch64",
         target_arch = "loongarch64"
@@ -752,6 +753,7 @@ impl ProcessData {
     }
 
     #[cfg(any(
+        target_arch = "riscv32",
         target_arch = "riscv64",
         target_arch = "aarch64",
         target_arch = "loongarch64"

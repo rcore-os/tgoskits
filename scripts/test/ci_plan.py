@@ -17,6 +17,7 @@ if sys.version_info < (3, 11):
 import tomllib
 from ci_impact import (
     ARCH_TARGETS,
+    CI_IMPACT_ARCHES,
     CiImpact,
     ImpactError,
     analyze_pull_request,
@@ -94,8 +95,8 @@ TEST_GROUP_OUTPUT_PREFIXES = {
 }
 SUPPORTED_IMPACT_TARGETS = {
     f"{os_name}:{arch}"
-    for os_name in ("arceos", "starry", "axvisor")
-    for arch in ("aarch64", "x86_64", "riscv64", "loongarch64")
+    for os_name, arches in CI_IMPACT_ARCHES.items()
+    for arch in arches
 }
 CHECK_ID_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 TOP_LEVEL_FIELDS = {
@@ -125,6 +126,7 @@ CHECK_FIELDS = {
     "download_xtask_bin_artifact",
     "xtask_bin_artifact_name",
     "node_version",
+    "require_qemu_riscv32",
     "events",
     "enable_boolean_input",
     "impact_targets",
@@ -139,6 +141,7 @@ BOOLEAN_CHECK_FIELDS = {
     "upload_xtask_bin_artifact",
     "download_xtask_bin_artifact",
     "wifi_secrets",
+    "require_qemu_riscv32",
 }
 
 
@@ -1050,6 +1053,7 @@ def _normalize_check(check: dict[str, Any], context: PlanContext) -> dict[str, A
         "command": command.strip(),
         "cache_key": check.get("cache_key", ""),
         "node_version": check.get("node_version", ""),
+        "require_qemu_riscv32": check.get("require_qemu_riscv32", False),
         "resource_group": "" if fallback else check.get("resource_group", ""),
         # Preserve an unspecified region until the runner environment is known.
         "apk_region": "us" if fallback else check.get("apk_region", ""),

@@ -1,4 +1,8 @@
-use std::{fs, io::Write, path::PathBuf};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 #[path = "build_support/linker.rs"]
 mod linker;
@@ -44,11 +48,13 @@ fn main() {
         out_dir,
         kernel_vaddr: 0x200000,
         kernel_paddr: 0x200000,
+        page_offset: 0,
         efi_image_base: 0,
         uspace,
         kernel_tls,
         hv,
         page_size: 4096,
+        builtin_dtb: None,
     };
 
     build.prepare();
@@ -72,6 +78,7 @@ enum Arch {
     Arch64,
     X86_64,
     Riscv64,
+    Riscv32,
 }
 
 impl From<&str> for Arch {
@@ -81,6 +88,7 @@ impl From<&str> for Arch {
             "aarch64" => Arch::Arch64,
             "x86_64" => Arch::X86_64,
             "riscv64" => Arch::Riscv64,
+            "riscv32" => Arch::Riscv32,
             _ => panic!("unsupported target arch: {s}"),
         }
     }
@@ -92,17 +100,21 @@ struct Build {
     out_dir: PathBuf,
     kernel_vaddr: u64,
     kernel_paddr: u64,
+    page_offset: u64,
     efi_image_base: u64,
     uspace: bool,
     kernel_tls: bool,
     hv: bool,
     page_size: usize,
+    builtin_dtb: Option<PathBuf>,
 }
 
 impl Build {
     const LD_NAME: &'static str = "someboot.x";
 
     fn prepare(&mut self) {
+        self.builtin_dtb = env_dtb_path();
+
         for path in source_paths() {
             println!("cargo:rerun-if-changed={path}");
         }
@@ -112,6 +124,7 @@ impl Build {
             Arch::Arch64 => self.prepare_aarch64(),
             Arch::X86_64 => self.prepare_x86_64(),
             Arch::Riscv64 => self.prepare_riscv64(),
+            Arch::Riscv32 => self.prepare_riscv32(),
         }
 
         self.gen_defines();
@@ -165,6 +178,20 @@ impl Build {
         self.write_linker_script(LinkerArch::Riscv64);
     }
 
+    fn prepare_riscv32(&mut self) {
+        self.kernel_paddr = env_u64("SOMEBOOT_RISCV32_KERNEL_LOAD_PADDR").unwrap_or(0x8040_0000);
+        if self.uspace || self.hv {
+            self.kernel_vaddr =
+                env_u64("SOMEBOOT_RISCV32_KERNEL_LOAD_VADDR").unwrap_or(0xC000_0000);
+            self.page_offset = env_u64("SOMEBOOT_RISCV32_PAGE_OFFSET").unwrap_or(0xC000_0000);
+        } else {
+            self.kernel_vaddr = self.kernel_paddr;
+            self.page_offset = 0;
+        }
+
+        self.write_linker_script(LinkerArch::Riscv32);
+    }
+
     fn write_linker_script(&self, arch: LinkerArch) {
         let ld = render_linker_script(
             arch,
@@ -181,6 +208,7 @@ impl Build {
     fn gen_defines(&self) {
         let kernel_load_vaddr = self.kernel_vaddr as usize;
         let kernel_load_paddr = self.kernel_paddr as usize;
+        let kernel_page_offset = self.page_offset as usize;
         let efi_image_base = self.efi_image_base as usize;
         let defines = quote::quote! {
             #[allow(dead_code)]
@@ -188,13 +216,47 @@ impl Build {
             #[allow(dead_code)]
             pub const KERNEL_LOAD_ADDRESS: usize = #kernel_load_paddr;
             #[allow(dead_code)]
+            pub const KERNEL_PAGE_OFFSET: usize = #kernel_page_offset;
+            #[allow(dead_code)]
             pub const EFI_IMAGE_BASE: usize = #efi_image_base;
         };
         let syntax_tree = syn::parse2(defines).unwrap();
         let formatted = prettyplease::unparse(&syntax_tree);
         let mut out_file = fs::File::create(self.out_dir.join("defines.rs")).unwrap();
         out_file.write_all(formatted.as_bytes()).unwrap();
+
+        let builtin = match &self.builtin_dtb {
+            Some(path) => {
+                let path = path.to_string_lossy();
+                quote::quote! {
+                    pub(crate) static BUILTIN_DTB: &[u8] = include_bytes!(#path);
+                }
+            }
+            None => quote::quote! {
+                pub(crate) static BUILTIN_DTB: &[u8] = &[];
+            },
+        };
+        let syntax_tree = syn::parse2(builtin).unwrap();
+        let formatted = prettyplease::unparse(&syntax_tree);
+        let mut out_file = fs::File::create(self.out_dir.join("builtin_dtb.rs")).unwrap();
+        out_file.write_all(formatted.as_bytes()).unwrap();
     }
+}
+
+fn env_dtb_path() -> Option<PathBuf> {
+    println!("cargo:rerun-if-env-changed=SOMEBOOT_BUILTIN_DTB");
+    let configured = PathBuf::from(std::env::var_os("SOMEBOOT_BUILTIN_DTB")?);
+    let path = if configured.is_absolute() {
+        configured
+    } else {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(configured)
+    };
+    let path = fs::canonicalize(&path)
+        .unwrap_or_else(|err| panic!("SOMEBOOT_BUILTIN_DTB {}: {err}", path.display()));
+    println!("cargo:rerun-if-changed={}", path.display());
+    Some(path)
 }
 
 fn env_u64(name: &str) -> Option<u64> {

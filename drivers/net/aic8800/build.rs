@@ -107,21 +107,55 @@ fn download(file: &FirmwareFile) -> Vec<u8> {
          dir's .gitignore).",
         file.name
     );
-    let url = format!(
-        "https://raw.githubusercontent.com/{}/{}/{}",
-        FIRMWARE_REPO, FIRMWARE_COMMIT, file.remote_path
-    );
-    let mut resp = ureq::get(&url)
-        .call()
-        .unwrap_or_else(|e| panic!("failed to GET {url}: {e}"));
-    let bytes = resp
-        .body_mut()
-        .read_to_vec()
-        .unwrap_or_else(|e| panic!("failed to read body of {url}: {e}"));
+    let urls = [
+        format!(
+            "https://raw.githubusercontent.com/{}/{}/{}",
+            FIRMWARE_REPO, FIRMWARE_COMMIT, file.remote_path
+        ),
+        format!(
+            "https://cdn.jsdelivr.net/gh/{}@{}/{}",
+            FIRMWARE_REPO, FIRMWARE_COMMIT, file.remote_path
+        ),
+    ];
+    const ATTEMPTS: u32 = 5;
+    let mut attempt = 1;
+    let bytes = loop {
+        let mut last_err = None;
+        let mut bytes = None;
+        for url in &urls {
+            match ureq::get(url)
+                .call()
+                .and_then(|mut resp| resp.body_mut().read_to_vec())
+            {
+                Ok(body) => {
+                    bytes = Some(body);
+                    break;
+                }
+                Err(e) => last_err = Some((url.as_str(), e)),
+            }
+        }
+        if let Some(bytes) = bytes {
+            break bytes;
+        }
+        let (url, e) = last_err.expect("at least one firmware mirror URL");
+        if attempt < ATTEMPTS {
+            eprintln!(
+                "firmware {}: attempt {attempt}/{ATTEMPTS} failed: {e} (last {url}); retrying",
+                file.name
+            );
+            std::thread::sleep(std::time::Duration::from_secs(1 << (attempt - 1)));
+            attempt += 1;
+        } else {
+            panic!(
+                "failed to GET firmware {} after {ATTEMPTS} attempts: {e} (last {url})",
+                file.name
+            );
+        }
+    };
     let actual = sha256_hex(&bytes);
     assert!(
         actual == file.sha256,
-        "firmware {} sha256 mismatch: expected {}, got {} (from {url})",
+        "firmware {} sha256 mismatch: expected {}, got {} (from pinned upstream mirror)",
         file.name,
         file.sha256,
         actual

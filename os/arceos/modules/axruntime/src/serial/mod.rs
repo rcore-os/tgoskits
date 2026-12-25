@@ -16,10 +16,10 @@ use alloc::{boxed::Box, string::String, sync::Arc, task::Wake, vec::Vec};
 use core::{
     fmt::{self, Write},
     num::NonZeroU32,
-    sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering},
     task::Waker,
 };
 
+use ax_atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use ax_driver::serial::SerialDevice;
 pub use ax_driver::serial::SerialDeviceInfo;
 use ax_lazyinit::OnceLock;

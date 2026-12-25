@@ -6,10 +6,9 @@
 //! (`crate::pseudofs::proc::KALLSYMS`), the same table `/proc/kallsyms` reads.
 
 use alloc::{sync::Arc, vec::Vec};
-use core::{
-    any::Any,
-    sync::atomic::{AtomicU32, Ordering},
-};
+use core::{any::Any};
+use ax_atomic::{AtomicU32, Ordering};
+
 
 use axpoll::Pollable;
 use kbpf_basic::perf::{PerfProbeArgs, PerfProbeConfig};

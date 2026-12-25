@@ -1,4 +1,6 @@
-use core::{cell::UnsafeCell, ptr, sync::atomic::AtomicBool};
+use core::{cell::UnsafeCell, ptr};
+
+use ax_atomic::AtomicBool;
 
 use crate::{
     AutoEnable, BoxedIrqHandler, ConcurrentBoxedIrqHandler, CpuId, CpuMask, IrqContext,

@@ -1,4 +1,5 @@
 // Shared contiguous dma-buf primitive for GPUs and other DMA devices.
+#[cfg(not(target_arch = "riscv32"))]
 pub mod dmabuf;
 pub mod epoll;
 #[cfg(test)]
@@ -32,10 +33,12 @@ use alloc::{
 use core::{
     cell::UnsafeCell,
     ffi::c_int,
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
 
+use ax_atomic::{AtomicU64, AtomicUsize, Ordering};
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt as _;
 use ax_fs_ng::vfs::{FileBackend, FileFlags, FsContext, OpenOptions};
 use ax_io::prelude::*;
 use ax_std::os::arceos::task::thread::ThreadState;
@@ -46,6 +49,8 @@ use linux_raw_sys::general::{
     O_ACCMODE, O_PATH, O_RDWR, O_WRONLY, RLIMIT_NOFILE, STATX_ATTR_MOUNT_ROOT, STATX_BASIC_STATS,
     stat, statx, statx_timestamp,
 };
+#[cfg(target_pointer_width = "32")]
+use linux_raw_sys::general::stat64;
 
 #[cfg(feature = "qperf-metrics")]
 pub(crate) use self::pipe::qperf_metrics_snapshot as pipe_qperf_metrics_snapshot;
@@ -153,6 +158,33 @@ impl From<Kstat> for stat {
     fn from(value: Kstat) -> Self {
         // SAFETY: valid for stat
         let mut stat: stat = unsafe { core::mem::zeroed() };
+        stat.st_dev = value.dev as _;
+        stat.st_ino = value.ino as _;
+        stat.st_nlink = value.nlink as _;
+        stat.st_mode = value.mode as _;
+        stat.st_uid = value.uid as _;
+        stat.st_gid = value.gid as _;
+        stat.st_size = value.size as _;
+        stat.st_blksize = value.blksize as _;
+        stat.st_blocks = value.blocks as _;
+        stat.st_rdev = value.rdev.0 as _;
+
+        stat.st_atime = value.atime.as_secs() as _;
+        stat.st_atime_nsec = value.atime.subsec_nanos() as _;
+        stat.st_mtime = value.mtime.as_secs() as _;
+        stat.st_mtime_nsec = value.mtime.subsec_nanos() as _;
+        stat.st_ctime = value.ctime.as_secs() as _;
+        stat.st_ctime_nsec = value.ctime.subsec_nanos() as _;
+
+        stat
+    }
+}
+
+#[cfg(target_pointer_width = "32")]
+impl From<Kstat> for stat64 {
+    fn from(value: Kstat) -> Self {
+        // SAFETY: zero is valid for every field of the ABI record.
+        let mut stat: stat64 = unsafe { core::mem::zeroed() };
         stat.st_dev = value.dev as _;
         stat.st_ino = value.ino as _;
         stat.st_nlink = value.nlink as _;

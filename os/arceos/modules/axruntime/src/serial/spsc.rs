@@ -1,9 +1,7 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use core::{
-    cell::UnsafeCell,
-    mem::MaybeUninit,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use core::{cell::UnsafeCell, mem::MaybeUninit};
+
+use ax_atomic::{AtomicUsize, Ordering};
 
 struct Slot<T>(UnsafeCell<MaybeUninit<T>>);
 

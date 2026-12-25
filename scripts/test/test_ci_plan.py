@@ -466,6 +466,36 @@ command = "cargo xtask clippy --all"
             )
         )
 
+    def test_riscv32_rust_suite_path_selects_riscv32_qemu_check(self) -> None:
+        path = "test-suit/arceos/rust/qemu-riscv32.toml"
+        context = ci_plan.replace(
+            self.upstream,
+            impact=ci_plan.CiImpact(
+                full=False,
+                reason="fixture",
+                changed_paths=(path,),
+                test_suite_paths=(path,),
+                exclusive=True,
+            ),
+        )
+        plan = ci_plan.build_main_plan(context)
+        rows = main_test_rows(plan)
+        riscv32 = [
+            row for row in rows if row.get("template_id") == "test-arceos-riscv32-qemu"
+        ]
+        self.assertEqual(len(riscv32), 1)
+        self.assertEqual(riscv32[0]["id"], "suite-test-arceos-riscv32-qemu-rust")
+        self.assertEqual(
+            riscv32[0]["command"],
+            "cargo xtask arceos test qemu --arch riscv32 --test-group rust",
+        )
+        self.assertTrue(riscv32[0]["require_qemu_riscv32"])
+        self.assertEqual(
+            riscv32[0]["container_image"],
+            "ghcr.io/rcore-os/tgoskits-container:latest",
+        )
+        self.assertTrue(plan["arceos_required"])
+
     def test_pull_request_crate_impact_selects_every_check_for_matching_os(
         self,
     ) -> None:
@@ -950,6 +980,50 @@ upload_xtask_bin_artifact = true
             self.assertEqual(len(selections), 1)
             self.assertEqual(selections[0].template_id, "board-suite")
             self.assertIn("first,second", selections[0].command)
+
+    def test_supported_impact_targets_match_registered_checks(self) -> None:
+        catalog = ci_plan.load_catalog(ci_plan.MAIN_PLAN_MANIFESTS)
+        declared = {
+            target
+            for check in catalog
+            for target in check.get("impact_targets", ())
+        }
+        self.assertTrue(declared)
+        self.assertLessEqual(declared, ci_plan.SUPPORTED_IMPACT_TARGETS)
+        self.assertIn("starry:riscv32", declared)
+        self.assertIn("arceos:riscv32", declared)
+        self.assertNotIn("axvisor:riscv32", ci_plan.SUPPORTED_IMPACT_TARGETS)
+
+    def test_arceos_riscv32_suite_paths_select_registered_qemu_check(self) -> None:
+        expected_ids = {"test-arceos-riscv32-qemu"}
+        for path in (
+            "test-suit/arceos/rust/qemu-riscv32.toml",
+            "test-suit/arceos/rust/build-riscv32imac-unknown-none-elf.toml",
+            "test-suit/arceos/rust/src/task/yield_now/fp/riscv32.rs",
+        ):
+            with self.subTest(path=path):
+                context = ci_plan.PlanContext(
+                    repository="rcore-os/tgoskits",
+                    repository_owner="rcore-os",
+                    event_name="pull_request",
+                    head_repository="rcore-os/tgoskits",
+                    base_ref="dev",
+                    impact=ci_plan.CiImpact(
+                        full=False,
+                        reason="fixture",
+                        changed_paths=(path,),
+                        test_suite_paths=(path,),
+                        exclusive=True,
+                    ),
+                )
+                plan = ci_plan.build_main_plan(context)
+                rows = self.assert_unique_ids(plan["arceos_matrix"]["include"])
+                self.assertEqual(
+                    {row["template_id"] for row in rows.values()},
+                    expected_ids,
+                )
+                self.assertEqual(plan["starry_matrix"]["include"], [])
+                self.assertEqual(plan["axvisor_matrix"]["include"], [])
 
     def test_unregistered_test_suite_fails_planning(self) -> None:
         context = ci_plan.PlanContext(

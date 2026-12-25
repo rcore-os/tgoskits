@@ -15,7 +15,8 @@
 //! region: the local owner output is writable and the peer output is read-only.
 //! Protocol pages therefore never become userspace-accessible.
 use alloc::sync::Arc;
-use core::{mem::size_of, ops::Range, sync::atomic};
+use core::{mem::size_of, ops::Range};
+
 
 use ax_driver::pci::ivshmem::{
     DOORBELL_SOURCE_BITMAP_OFFSET, DOORBELL_SOURCE_BITMAP_WORDS, EVENT_STATUS_DOORBELL,
@@ -203,7 +204,7 @@ impl MappedRegion {
         // capability. The host publishes this little-endian epoch with release
         // semantics and never requires a guest read-modify-write.
         let value =
-            unsafe { (*(address as *const atomic::AtomicU64)).load(atomic::Ordering::Acquire) };
+            unsafe { (*(address as *const ax_atomic::AtomicU64)).load(ax_atomic::Ordering::Acquire) };
         Ok(u64::from_le(value))
     }
 
@@ -254,7 +255,7 @@ impl MappedRegion {
         }
         // Publish all prior shared-memory writes before the device observes the
         // doorbell. The host-side sink treats the register write as one event.
-        atomic::fence(atomic::Ordering::SeqCst);
+        ax_atomic::fence(ax_atomic::Ordering::SeqCst);
         self.write_u32(DOORBELL_OFFSET, (target << 16) | u32::from(vector))
     }
 }

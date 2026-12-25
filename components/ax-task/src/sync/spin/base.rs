@@ -10,8 +10,9 @@ use core::{
     fmt,
     marker::PhantomData,
     ops::{Deref, DerefMut},
-    sync::atomic::AtomicBool,
 };
+
+use ax_atomic::AtomicBool;
 
 #[cfg(feature = "lockdep")]
 use super::lockdep::Lockdep as LockdepAcquire;
