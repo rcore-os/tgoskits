@@ -5,7 +5,7 @@ use crate::endian::{read_u16_le, read_u32_le};
 
 /// Extent tree header.
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "verus", verus_verify)]
 pub struct Ext4ExtentHeader {
     /// Extent-tree magic value, always [`Ext4ExtentHeader::EXT4_EXT_MAGIC`] on
@@ -46,7 +46,7 @@ impl Ext4ExtentHeader {
 
 /// Extent tree index entry.
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "verus", verus_verify)]
 pub struct Ext4ExtentIdx {
     /// First logical block covered by the referenced child subtree.

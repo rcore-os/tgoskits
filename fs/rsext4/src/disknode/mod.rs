@@ -15,7 +15,7 @@ pub use inode::Ext4Inode;
 pub use time::{Ext4TimeSpec, Ext4Timestamp};
 
 #[cfg(feature = "verus")]
-mod verification;
+pub(crate) mod verification;
 #[cfg(test)]
 mod tests {
     use super::*;

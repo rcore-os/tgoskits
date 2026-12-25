@@ -327,7 +327,15 @@ impl<'a> ExtentTree<'a> {
         }
 
         let header = Ext4ExtentHeader::decode_disk_bytes(&bytes[..hdr_size]);
+        #[cfg(verus_only)]
+        proof! {
+            crate::extents_tree::verification::lemma_header_decode_full(bytes@, header);
+        }
         if header.eh_magic != 0xF30A {
+            #[cfg(verus_only)]
+            proof! {
+                assert(!crate::extents_tree::verification::node_layout_valid(bytes@));
+            }
             return Err(Ext4Error::corrupted().with_operation("extent:bad_magic"));
         }
 
@@ -335,14 +343,30 @@ impl<'a> ExtentTree<'a> {
         let max = header.eh_max as usize;
         let entry_size = 12usize;
         let capacity = (bytes.len() - hdr_size) / entry_size;
+        #[cfg(verus_only)]
+        proof! {
+            assert(bytes@.len() >= 12);
+            assert(entries as int == header.eh_entries as int);
+            assert(max as int == header.eh_max as int);
+            assert(capacity as int == (bytes.len() as int - 12) / 12);
+            assert(bytes@.len() == bytes.len() as int);
+        }
         if max == 0 || entries > max || max > capacity || header.eh_depth > 5 {
+            #[cfg(verus_only)]
+            proof! {
+                assert(!crate::extents_tree::verification::node_layout_valid(bytes@));
+            }
             return Err(Ext4Error::corrupted().with_operation("extent:header_geometry"));
         }
         if header.eh_depth > 0 && entries == 0 {
+            #[cfg(verus_only)]
+            proof! {
+                assert(!crate::extents_tree::verification::node_layout_valid(bytes@));
+            }
             return Err(Ext4Error::corrupted().with_operation("extent:empty_index"));
         }
 
-        let mut offset = hdr_size;
+        let mut offset = 12usize;
 
         if header.eh_depth == 0 {
             let mut vec: Vec<Ext4Extent> = Vec::with_capacity(entries);
@@ -352,10 +376,16 @@ impl<'a> ExtentTree<'a> {
                 verus_spec(
                     invariant
                         i as int <= entries as int,
-                        offset as int == hdr_size as int + i as int * 12,
+                        offset as int == 12 + i as int * 12,
                         offset as int <= bytes@.len(),
                         offset as int + (entries as int - i as int) * 12 <= bytes@.len(),
                         vec@.len() == i as int,
+                        forall|j: int|
+                            0 <= j < i as int
+                                ==> vec@[j] == crate::extents_tree::verification::decoded_leaf_extent(
+                                    bytes@,
+                                    12 + 12 * j,
+                                ),
                     decreases entries - i
                 )
             )]
@@ -377,15 +407,68 @@ impl<'a> ExtentTree<'a> {
                     assert(offset as int + 12 <= bytes@.len());
                 }
                 let et = Ext4Extent::decode_disk_bytes(&bytes[offset..offset + 12]);
+                #[cfg(verus_only)]
+                proof! {
+                    assert(offset as int + 12 <= bytes@.len());
+                    assert(offset as int == 12 + 12 * (i as int));
+                    crate::extents_tree::verification::lemma_extent_decode_full(
+                        bytes@,
+                        offset as int,
+                        et,
+                    );
+                }
                 vec.push(et);
+                #[cfg(verus_only)]
+                proof! {
+                    assert(vec@[i as int] == et);
+                    assert(vec@[i as int]
+                        == crate::extents_tree::verification::decoded_leaf_extent(
+                            bytes@,
+                            12 + 12 * (i as int),
+                        ));
+                }
                 offset += 12;
                 i += 1;
             }
-            Self::validate_leaf_entries(&vec)?;
-            Ok(ExtentNode::Leaf {
-                header,
-                entries: vec,
-            })
+            match Self::validate_leaf_entries(&vec) {
+                Ok(()) => {
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(vec@.len() == entries as int);
+                        crate::extents_tree::verification::lemma_decoded_leaf_layout_equiv(
+                            bytes@,
+                            entries as int,
+                            vec@,
+                        );
+                        assert(crate::extents_tree::verification::node_layout_valid(bytes@));
+                    }
+                    let node = ExtentNode::Leaf {
+                        header,
+                        entries: vec,
+                    };
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(crate::extents_tree::verification::accepted_parse_node_valid(
+                            &node,
+                            capacity as int,
+                        ));
+                    }
+                    Ok(node)
+                }
+                Err(error) => {
+                    #[cfg(verus_only)]
+                    proof! {
+                        crate::extents_tree::verification::lemma_decoded_leaf_layout_equiv(
+                            bytes@,
+                            entries as int,
+                            vec@,
+                        );
+                        assert(!crate::verification::leaf_entries_ordered_nonoverlapping(vec@));
+                        assert(!crate::extents_tree::verification::node_layout_valid(bytes@));
+                    }
+                    Err(error)
+                }
+            }
         } else {
             let mut vec: Vec<Ext4ExtentIdx> = Vec::with_capacity(entries);
             let mut i = 0usize;
@@ -394,10 +477,16 @@ impl<'a> ExtentTree<'a> {
                 verus_spec(
                     invariant
                         i as int <= entries as int,
-                        offset as int == hdr_size as int + i as int * 12,
+                        offset as int == 12 + i as int * 12,
                         offset as int <= bytes@.len(),
                         offset as int + (entries as int - i as int) * 12 <= bytes@.len(),
                         vec@.len() == i as int,
+                        forall|j: int|
+                            0 <= j < i as int
+                                ==> vec@[j] == crate::extents_tree::verification::decoded_index_entry(
+                                    bytes@,
+                                    12 + 12 * j,
+                                ),
                     decreases entries - i
                 )
             )]
@@ -419,15 +508,68 @@ impl<'a> ExtentTree<'a> {
                     assert(offset as int + 12 <= bytes@.len());
                 }
                 let idx = Ext4ExtentIdx::decode_disk_bytes(&bytes[offset..offset + 12]);
+                #[cfg(verus_only)]
+                proof! {
+                    assert(offset as int + 12 <= bytes@.len());
+                    assert(offset as int == 12 + 12 * (i as int));
+                    crate::extents_tree::verification::lemma_index_decode_full(
+                        bytes@,
+                        offset as int,
+                        idx,
+                    );
+                }
                 vec.push(idx);
+                #[cfg(verus_only)]
+                proof! {
+                    assert(vec@[i as int] == idx);
+                    assert(vec@[i as int]
+                        == crate::extents_tree::verification::decoded_index_entry(
+                            bytes@,
+                            12 + 12 * (i as int),
+                        ));
+                }
                 offset += 12;
                 i += 1;
             }
-            Self::validate_index_entries(&vec)?;
-            Ok(ExtentNode::Index {
-                header,
-                entries: vec,
-            })
+            match Self::validate_index_entries(&vec) {
+                Ok(()) => {
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(vec@.len() == entries as int);
+                        crate::extents_tree::verification::lemma_decoded_index_layout_equiv(
+                            bytes@,
+                            entries as int,
+                            vec@,
+                        );
+                        assert(crate::extents_tree::verification::node_layout_valid(bytes@));
+                    }
+                    let node = ExtentNode::Index {
+                        header,
+                        entries: vec,
+                    };
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(crate::extents_tree::verification::accepted_parse_node_valid(
+                            &node,
+                            capacity as int,
+                        ));
+                    }
+                    Ok(node)
+                }
+                Err(error) => {
+                    #[cfg(verus_only)]
+                    proof! {
+                        crate::extents_tree::verification::lemma_decoded_index_layout_equiv(
+                            bytes@,
+                            entries as int,
+                            vec@,
+                        );
+                        assert(!crate::verification::index_entries_strictly_increasing(vec@));
+                        assert(!crate::extents_tree::verification::node_layout_valid(bytes@));
+                    }
+                    Err(error)
+                }
+            }
         }
     }
 
