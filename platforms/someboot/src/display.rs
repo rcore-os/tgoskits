@@ -1,8 +1,5 @@
 //! One-shot scanout inherited from firmware. No graphics protocol survives EBS.
-use core::{
-    ops::Range,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use core::ops::Range;
 
 use rdif_image_core::{FourCc, Scanout};
 
@@ -12,12 +9,15 @@ use crate::{
     mem::{self, MemoryDescriptor, MemoryMap, MemoryType, NoMapError, NoMapRegions},
 };
 
-static RETIRED: AtomicBool = AtomicBool::new(false);
-
 /// Stop offering the firmware scanout before a native driver can reset it.
 /// The reserved pages remain protected even when the output is no longer valid.
-pub fn retire_early_display() {
-    RETIRED.store(true, Ordering::Release);
+///
+/// # Safety
+/// Only the primary CPU may revoke the output before publishing boot data
+/// to other CPUs. All early writers must already have returned.
+pub unsafe fn retire_early_display() {
+    // SAFETY: the caller holds exclusive primary boot ownership.
+    unsafe { ACTIVE.update(|slot| *slot = None) };
 }
 
 static SOURCE: BootCell<Option<FirmwareDisplay>> = BootCell::new(None);
@@ -84,9 +84,6 @@ pub(crate) fn inherit(display: FirmwareDisplay) {
 
 #[cfg(all(feature = "efi-handoff", target_arch = "loongarch64"))]
 pub(crate) fn export() -> FirmwareDisplay {
-    if RETIRED.load(Ordering::Acquire) {
-        return FirmwareDisplay::default();
-    }
     ACTIVE.unwrap_or_default()
 }
 
@@ -225,9 +222,6 @@ pub(crate) fn activate(display: Option<FirmwareDisplay>) {
 /// The primary CPU must still own the original page tables and the display.
 /// Call once, before any driver probe, guest access or concurrent CPU writer.
 pub unsafe fn draw_early_display(draw: impl FnOnce(Scanout, &mut dyn FnMut(usize, &[u8]))) -> bool {
-    if RETIRED.load(Ordering::Acquire) {
-        return false;
-    }
     let Some(display) = *ACTIVE else { return false };
     let Some(layout) = display.layout() else {
         return false;
