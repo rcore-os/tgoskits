@@ -10,7 +10,9 @@ categories = ["no-std", "hardware-support"]
 
 # Hosted Linux/Android targets keep the lock-based portable-atomic fallback
 # isolated from the bare-metal backend selected by `single-core` or `smp`.
-[target.'cfg(all(not(target_has_atomic = "64"), any(target_os = "linux", target_os = "android")))'.dependencies]
+# The RISC-V 32-bit Linux-ABI std target used by ArceOS runs in S-mode and uses
+# the interrupt-safe 64-bit implementation in `src/riscv32_smode.rs` instead.
+[target.'cfg(all(not(target_has_atomic = "64"), any(target_os = "linux", target_os = "android"), not(all(target_os = "linux", target_env = "musl", target_arch = "riscv32"))))'.dependencies]
 portable-atomic = { version = "1", default-features = false, features = ["fallback"] }
 
 [target.'cfg(all(not(target_has_atomic = "64"), not(any(target_os = "linux", target_os = "android"))))'.dependencies]

@@ -5,7 +5,10 @@
 //! fallback. On bare-metal targets, `portable-atomic` provides the 64-bit
 //! atomics; the implementation is selected by exactly one of `single-core` or
 //! `smp`, either through the corresponding Cargo feature or the equivalent
-//! `portable_atomic_unsafe_assume_*` cfgs injected by axbuild.
+//! `portable_atomic_unsafe_assume_*` cfgs injected by axbuild. The RISC-V
+//! 32-bit Linux-ABI std target used by ArceOS (`riscv32gc-unknown-linux-musl`)
+//! executes in S-mode, so its 64-bit atomics mask S-mode interrupts instead of
+//! using the hosted seqlock fallback (which is not interrupt-safe).
 
 #![no_std]
 
@@ -19,9 +22,24 @@ pub use core::sync::atomic::*;
 pub use ax_atomic_bare::*;
 #[cfg(all(
     not(target_has_atomic = "64"),
-    any(target_os = "linux", target_os = "android")
+    any(target_os = "linux", target_os = "android"),
+    not(all(target_os = "linux", target_env = "musl", target_arch = "riscv32"))
 ))]
 pub use portable_atomic::*;
+#[cfg(all(
+    not(target_has_atomic = "64"),
+    target_os = "linux",
+    target_env = "musl",
+    target_arch = "riscv32"
+))]
+mod riscv32_smode;
+#[cfg(all(
+    not(target_has_atomic = "64"),
+    target_os = "linux",
+    target_env = "musl",
+    target_arch = "riscv32"
+))]
+pub use riscv32_smode::*;
 
 #[cfg(all(feature = "single-core", feature = "smp"))]
 compile_error!("ax-atomic features `single-core` and `smp` are mutually exclusive");
@@ -39,6 +57,7 @@ compile_error!("ax-atomic selects more than one bare-metal atomic backend");
 #[cfg(all(
     not(target_has_atomic = "64"),
     any(target_os = "linux", target_os = "android"),
+    not(all(target_os = "linux", target_env = "musl", target_arch = "riscv32")),
     not(feature = "fallback")
 ))]
 compile_error!("on Linux/Android targets without native 64-bit atomics, enable `fallback`");
