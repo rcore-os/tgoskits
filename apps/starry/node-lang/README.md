@@ -81,12 +81,14 @@ three test surfaces in this app have distinct scopes:
   [常驻服务重启测试（按需运行，独立入口）](#常驻服务重启测试按需运行独立入口)).
 
 按需运行的常驻服务重启场景另包含以下配置与脚本（独立于上面的默认目录树，`prebuild.sh`
-通过末尾追加的 `stage_watch_service_scenario` 将后两者装入 `/usr/bin`，不接入默认门禁）：
+在 `populate_overlay` 内通过独立的 `stage_watch_service_scenario` helper 将脚本装入 `/usr/bin`，
+不接入默认门禁）：
 
 ```text
 apps/starry/node-lang/
   qemu-x86_64-watch-service.toml  # opt-in x86_64 QEMU config for persistent-service --watch restart (not default gate)
   node/
+    node-bounded-run.sh          # shared POSIX sh bounded-command helpers (run/runrc/run_split backed by timeout)
     node-watch-service-restart.sh # POSIX sh driver for Linux host and StarryOS guest (not called by run_node_carpet.sh)
     watch-service-target.cjs      # watched 127.0.0.1 HTTP target replying <MARKER>:<pid>:<runid>:<port>
 ```
@@ -173,7 +175,7 @@ NODE_LANG_NODE_MAJOR=22 cargo xtask starry app qemu -t node-lang --arch x86_64 \
 
 ## 常驻服务重启测试（按需运行，独立入口）
 
-本节说明本应用新增的三个文件，以及如何复现常驻 HTTP 服务在 `node --watch` 下重启的
+本节说明本应用新增的文件，以及如何复现常驻 HTTP 服务在 `node --watch` 下重启的
 测试。它与上面的默认套件是**两个独立入口**，互不影响。
 
 ### 三个入口的区分
@@ -182,7 +184,7 @@ NODE_LANG_NODE_MAJOR=22 cargo xtask starry app qemu -t node-lang --arch x86_64 \
 | --- | --- | --- | --- | --- |
 | 默认套件（语言 + stdlib carpet） | `run_node_carpet.sh` → `node-carpet.js` | `qemu-<arch>.toml`（4 架构） | 是，`cargo xtask starry app qemu -t node-lang --arch <arch>` | 默认 on-target 门禁，367 项语言/标准库检查 |
 | 宿主 CLI 检查 | `node-cli-carpet.sh` | 无（在构建宿主上运行） | 否 | 184 项 `node` 命令行选项面，宿主侧验证，仅随镜像装入供检查 |
-| 常驻服务重启测试 | `node-watch-service-restart.sh` + `watch-service-target.cjs` | `qemu-x86_64-watch-service.toml`（仅 x86_64） | 否，**按需运行** | 验证同一 watcher 下服务进程更换后能否继续在原地址提供新版本响应 |
+| 常驻服务重启测试 | `node-watch-service-restart.sh` + `node-bounded-run.sh` + `watch-service-target.cjs` | `qemu-x86_64-watch-service.toml`（仅 x86_64） | 否，**按需运行** | 验证同一 watcher 下服务进程更换后能否继续在原地址提供新版本响应 |
 
 `node-watch-service-restart.sh` 不在 `run_node_carpet.sh` 里被调用，默认套件的行为、
 超时和判定标记都没有改动。本节场景只通过自己那份 QEMU 配置运行。
@@ -191,30 +193,38 @@ NODE_LANG_NODE_MAJOR=22 cargo xtask starry app qemu -t node-lang --arch x86_64 \
 
 | 文件 | 用途 |
 | --- | --- |
+| `node/node-bounded-run.sh` | 从 `node-cli-carpet.sh` 拆出的轻量共享 POSIX sh helper，仅提供基于 `timeout -k 2` 的 `run`/`runrc`/`run_split` 与工具存在性检查，不安装 trap、不创建目录、不启动测试。 |
 | `node/watch-service-target.cjs` | 被监听的入口。在 `127.0.0.1:$WATCH_SERVICE_PORT` 起一个 HTTP 服务，每次响应 `<MARKER>:<pid>:<runid>:<port>`。端口来自环境变量，响应回显实际绑定端口，便于驱动断言。 |
-| `node/node-watch-service-restart.sh` | 驱动脚本，POSIX sh / busybox 兼容，在 Linux 宿主与 StarryOS 客机里原样运行。跑两组：对照组不改文件，实验组在服务监听时原地把标记 `V1` 改成 `V2`。 |
+| `node/node-watch-service-restart.sh` | 驱动脚本，POSIX sh / busybox 兼容，在 Linux 宿主与 StarryOS 客机里原样运行。跑两组：对照组不改文件，实验组在服务监听时原地把标记 `V1` 改成 `V2`；使用 `setsid` 独立进程组与唯一工作目录/环境变量标识跟踪本轮进程并做有界清理。 |
 | `qemu-x86_64-watch-service.toml` | 本场景专用的 x86_64 QEMU 配置（UEFI，512M）。`shell_cmd` 直接调用 `/usr/bin/node-watch-service-restart.sh`，并为客机抬高等待预算。 |
 
-两个测试文件由 `prebuild.sh` 装入镜像的 `/usr/bin/`（`stage_watch_service_scenario`）。
+三个脚本由 `prebuild.sh` 在 `populate_overlay` 内分别经 `stage_carpet_suite` 与
+`stage_watch_service_scenario` 装入镜像的 `/usr/bin/`，不在主流程末尾二次装配。
 
 ### 场景做了什么
 
-1. 启动一次 `node --watch`，通过真实连接证明服务存活且稳定（`V1`，同一子进程 pid，同一端口）；
+1. 启动一次 `node --watch`（经 `setsid` 放入独立会话与进程组），通过真实连接证明服务存活且稳定（`V1`，同一子进程 pid，同一端口）；
 2. 在服务监听时**原地**把入口文件标记 `V1` 改成 `V2`——不手工杀旧子进程，不起第二个 watcher；对**同一地址端口**的新连接必须由**不同的子进程 pid** 返回 `V2`，并且独占绑定（第二次绑定必须得到 `EADDRINUSE`）；
 3. 旧子进程 pid 必须真正退出——这是一条独立观察，有自己的证据（端口复用与进程退出是两件事）。
 
-对照组执行相同步骤但**不修改文件**，必须永远观察不到 `V2`，用来防止误判为通过。每组用
-独立的临时目录；发出请求前和收到有效响应后都检查期限，超期到达的响应判为超时而非成功。
+对照组执行相同步骤但**不修改文件**，必须永远观察不到 `V2`，用来防止误判为通过。每组使用
+独立的临时目录与 `WATCHSRV_OWNER_TOKEN`，从启动起跟踪本轮进程；清理时先保存归属证据并停止
+watcher，再对全部经身份核验的本轮子进程执行 `SIGTERM` → 有界等待 → 必要时 `SIGKILL` 与直接
+子进程 `wait`，最后以带外层超时的真实绑定探测确认端口已释放（`FREE`）且无活动/未知本轮进程
+后才删除临时目录、进入下一组或判通过。异常时先输出并保留诊断与工作目录，绝不掩盖
+`CLEANUP_FAIL` 或在清理失败后启动下一组。
 
 ### Linux 前置条件与命令
 
-前置条件：Node.js 22（确认 `node` 指向待测的 Node 22）、POSIX `sh`，以及 `mktemp`、
-`sed`、`cut`、`tr`、`grep`、`date`、`stat` 或 `ls`、`kill` 和 `/proc`。在**仓库根目录**
+前置条件：Node.js 22（确认 `node` 指向待测的 Node 22）、POSIX `sh`、可读 `/proc`，以及
+`timeout`、`setsid`、`kill`、`grep`、`sed`、`cut`、`tr`、`date`、`mktemp`、`sleep`。在**仓库根目录**
 执行的命令统一见上方 [Run](#run) 的「常驻服务重启测试命令」段。
 
 可选环境变量：`WORK_ROOT`（临时目录父目录，默认 `/tmp`）、`LOG_DIR`（留空则不留原始
 watcher 输出）、`START_TIMEOUT`、`RESTART_TIMEOUT`、`QUIET_SECS`（默认 8）、
-`OLD_PID_TIMEOUT`（默认 30）、`REAP_TIMEOUT`（默认 15）。
+`OLD_PID_TIMEOUT`（默认 30）、`REAP_TIMEOUT`（默认 15）、`KILL_GRACE_TIMEOUT`（默认 4）、
+`CLEANUP_TIMEOUT`（默认 30）、`REQ_TIMEOUT`（默认 8）、`BIND_TIMEOUT`（默认 8）、
+`WATCHER_TERM_WAIT`（默认 5）、`NODE_VER_TIMEOUT`（Node 版本自检预算，Linux 默认 10）。
 
 ### StarryOS 命令
 
@@ -226,8 +236,19 @@ watcher 输出）、`START_TIMEOUT`、`RESTART_TIMEOUT`、`QUIET_SECS`（默认 
 
 ### 超时与判定标记
 
-等待预算以秒计的期限实现，并且在发出请求前**和**请求返回后都检查，因此晚到的有效响应
-会被判为 `deadline_exceeded_<N>s_late_response_<M>s`，而不是成功。
+每条 HTTP 请求（`REQ_TIMEOUT=8`）、每次端口绑定探测（`BIND_TIMEOUT=8`）以及 Node 版本自检
+（`NODE_VER_TIMEOUT=10`）均由 `node-bounded-run.sh` 通过外层 `timeout -k 2` 施加进程级硬超时，
+并检查退出码与输出；启动与重启轮询以秒计期限并在请求前与返回后均检查，超期到达的有效响应
+判为 `deadline_exceeded_<N>s_late_response_<M>s` 而非成功。
+
+`CLEANUP_TIMEOUT`（默认 30）的机制**不同**：它不是由 `timeout -k 2` 施加的进程级硬超时，
+而是**整组清理阶段的总截止时间**。清理内的每个等待阶段（`WATCHER_TERM_WAIT`、
+`REAP_TIMEOUT/2`、`KILL_GRACE_TIMEOUT`）各自有独立预算并被夹到该截止时间之内，因此其总和
+仍可能超过 `CLEANUP_TIMEOUT`。超期时驱动**判清理失败**（记录 `cleanup_deadline_exceeded`、
+`cleanup_deadline_exceeded_after_probe` 或 `port_probe_skipped_past_deadline` 并输出
+`CLEANUP_FAIL`、退出非零），**不会强制中止**正在进行的清理；也不会在已过截止时仍报告
+`verified_clean`。若需要真正的强制停止，须由更外层的 `timeout` 或 QEMU 的整体
+`timeout = 1800` 负责。
 
 | 环境 | 启动等待 | 重启等待 | 其他 |
 | --- | --- | --- | --- |
@@ -239,12 +260,9 @@ watcher 输出）、`START_TIMEOUT`、`RESTART_TIMEOUT`、`QUIET_SECS`（默认 
 
 判定标记：
 
-- **成功**：最后一行输出 `TEST PASSED`，其前有 `WATCHSRV RESULT_SUMMARY control=PASS formal=PASS`。
+- **成功**：输出 `WATCHSRV RESULTS: PASS=<n> FAIL=0 SKIP=0 TOTAL=<n>`、`WATCHSRV RESULT_SUMMARY control=PASS formal=PASS`，末行输出 `TEST PASSED`。
   专用 toml 的 `success_regex = ['(?m)^TEST PASSED\s*$']`。
-- **失败**：输出 `TEST FAILED`，其前有 `WATCHSRV FAIL [<组>] <原因>` 以及
-  `FAIL_EVIDENCE` 行（最近一次 HTTP 响应/错误、watcher 与新旧 pid 状态，失败时还会
-  打印 watcher 日志与探针错误）。若清理期限后仍有本运行创建的进程存活，会打印
-  `WATCHSRV CLEANUP_FAIL survivors=[...]` 并判失败——绝不打印 `TEST PASSED`。
+- **失败**：输出 `WATCHSRV FAIL [...]` 或 `WATCHSRV CLEANUP_FAIL ...`、`WATCHSRV RESULTS: ... FAIL=<m>`、`WATCHSRV RESULT_SUMMARY ...` 与末行 `TEST FAILED`（绝不打印 `TEST PASSED`；若清理失败则保留诊断与工作目录，也不启动下一组）。
   专用 toml 的 `fail_regex = ['(?i)\bpanic(?:ked)?\b', '(?m)^TEST FAILED\s*$']`。
 
 ### 已验证范围
