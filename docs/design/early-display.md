@@ -174,7 +174,9 @@ StarryOS 复用 evdev 事件和 TTY 行规程。按 Ctrl+Alt+F1 到 F6 切换，
 3. 图形程序通过原生 KMS 提交替换主平面。文本网格可继续更新。DRM 主控释放、关闭或前台切回文本时请求恢复，绘制线程重新提交文本画面。后到的图形主平面提交会取消旧的恢复请求。
 4. 先 DROP_MASTER 再关闭文件时，DRM 回收旧帧缓冲可能再次禁用主平面。[最终关闭](../../os/StarryOS/kernel/src/compat/drm/session/auth.rs)在主控锁内检查设备。只有该文件曾经持有主控且当前没有继任者时，才为对应启动设备再次请求恢复。
 
-当前提供六个固定终端和 K_XLATE、K_UNICODE、K_OFF。原始扫描码模式没有实现。完整桌面登录管理、seatd、复杂文字排版和历史滚屏不在已验证范围。图形接管与退出需要用实际合成器另做验收。Studio 当前设备服务不能从浏览器发送所有功能键，切换截图通过 QEMU 键盘完成。
+[BusyBox](https://github.com/mirror/busybox/blob/master/libbb/get_console.c) 通过 KDGKBTYPE 查找可用的虚拟终端。本地 tty 按 Linux 语义向用户缓冲写入一个字节 KB_101，串口继续使用原有语义。
+
+当前提供六个固定终端和 K_XLATE、K_UNICODE、K_OFF。原始扫描码模式没有实现。完整桌面登录管理、seatd、复杂文字排版和历史滚屏不在已验证范围。图形接管与退出需要用实际合成器另做验收。Studio 当前设备服务不能从浏览器发送所有功能键，切换截图通过 QEMU 键盘完成。在 Alpine 的本地 Shell 中还可执行 `chvt 2`，输入 `tty` 检查设备名，再执行 `chvt 1` 返回。
 
 ## 8. 验证
 
@@ -189,3 +191,17 @@ cargo xtask starry test qemu --arch x86_64 -c qemu/x86_64/virtual-terminal
 使用 `cargo xtask test --since <基线>` 验证行尾哨兵、颜色、裁剪、动画跳帧与清除、DT 状态和行距、页面保留及协议版本。用 `cargo xtask clippy --since <基线>` 展开受影响配置。两条命令只选择已提交差异。
 
 Studio 使用 x86_64 UEFI 预设。关闭默认 VGA，添加单个 `virtio-gpu-pci,xres=1024,yres=768`，用独立 QMP 套接字采集 screendump。对照组改成标准 VGA 检查 GOP。串口分别观察 `firmware frame`、`native frame committed`、`animation frames` 和系统入口。首帧日志说明 CPU 写入或事务完成，屏幕实际内容另用连续截图确认。Axvisor 使用宿主配置，清空示例客户机占位路径。实体板、客户机直通、跨映像回滚、设备超时和晚到完成需单独验证。
+
+### 8.1 显示交接复测
+
+在单独的 Alpine 快照上，用户态探针打开 /dev/dri/card0，按连接器模式创建 32 位 dumb buffer，用 ADDFB2 和 SETCRTC 提交全黑画面。在 Studio 抓取提交前、提交期间和释放后的实际帧。用黑色图像可以检测旧文字是否错误覆盖主平面。最终输入命令确认终端仍可操作。
+
+| 动作 | 需要观察的结果 |
+| --- | --- |
+| 直接关闭主控文件 | 黑色图像消失，恢复命令历史和提示符 |
+| DROP_MASTER 后等待六秒再关闭 | 释放后文字立即恢复，最终关闭后仍可输入。曾在最终关闭时稳定重现黑屏 |
+| 旧主控释放，新进程打开并提交，旧文件随后关闭 | 新进程持有主控期间仍显示其黑色图像，等新进程关闭才恢复文字 |
+
+![三种交接结束后回到同一终端](early-display/kms-handoff.png)
+
+这是独立的图形交接实测。仓库的 virtual-terminal 用例通过串口运行，检查 VT 和 KD 接口，不能代替主平面截图。
