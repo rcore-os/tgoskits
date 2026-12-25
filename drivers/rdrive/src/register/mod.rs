@@ -3,9 +3,12 @@ use core::ops::Deref;
 
 pub use fdt::NodeType as Node;
 
-use crate::probe::{acpi, fdt, pci, static_};
+#[cfg(feature = "acpi")]
+use crate::probe::acpi;
+#[cfg(feature = "acpi")]
+pub use crate::probe::acpi::{AcpiInfo, ProbeAcpi};
+use crate::probe::{fdt, pci, static_};
 pub use crate::probe::{
-    acpi::{AcpiInfo, ProbeAcpi},
     fdt::{FdtInfo, ProbeFdt},
     pci::{PciInfo, ProbePci},
 };
@@ -99,6 +102,7 @@ pub enum ProbeKind {
     ///
     /// When `ids` is empty or targets `ACPIIOAP`, a single synthetic root
     /// provider probe is performed instead of namespace device matching.
+    #[cfg(feature = "acpi")]
     Acpi {
         /// ACPI hardware/compatible IDs accepted by this driver.
         ids: &'static [acpi::AcpiId],

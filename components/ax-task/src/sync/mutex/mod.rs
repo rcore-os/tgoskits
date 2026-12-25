@@ -1,8 +1,8 @@
 //! Priority-inheritance sleeping mutex.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
 
-use crate::{thread::TaskError, time::MonotonicDeadline};
+use crate::{atomic::AtomicU64, thread::TaskError, time::MonotonicDeadline};
 
 mod entry;
 #[cfg(feature = "lockdep")]

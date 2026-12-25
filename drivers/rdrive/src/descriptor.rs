@@ -1,7 +1,8 @@
 use alloc::string::String;
 pub use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
 
+use ax_sync::atomic::AtomicU64;
 use fdt_edit::NodeId;
 pub use rdif_base::irq::IrqConfig;
 
