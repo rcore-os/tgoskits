@@ -68,6 +68,9 @@ pub(super) fn create_terminal(ws: &Workspace, dir: &Path) -> Result<()> {
             "virtio-gpu-pci,xres=1024,yres=768",
             "-device",
             "virtio-keyboard-pci",
+            // Studio forwards absolute pointer events even on text consoles.
+            "-device",
+            "virtio-tablet-pci",
         ]
         .map(Value::from),
     );
