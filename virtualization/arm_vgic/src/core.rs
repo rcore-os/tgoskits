@@ -53,7 +53,7 @@ impl VgicCore {
                 id,
             }),
             controller,
-            inputs: Mutex::new(BTreeMap::new()),
+            inputs: Mutex::new_initialized(BTreeMap::new()),
         })
     }
 

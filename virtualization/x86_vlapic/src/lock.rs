@@ -10,7 +10,7 @@ mod tests {
 
     #[test]
     fn irqsave_guard_excludes_reentry_and_restores_its_context() {
-        let storage = RawSpinLock::new(0u32);
+        let storage = RawSpinLock::new_initialized(0u32);
         let acquires_before = acquire_count();
         let releases_before = release_count();
 

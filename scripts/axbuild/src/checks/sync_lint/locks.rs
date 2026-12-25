@@ -29,7 +29,6 @@ pub(super) struct Policy {
 #[derive(Default)]
 struct Dependencies {
     lock_api: BTreeSet<String>,
-    adapter: BTreeSet<String>,
     spin: BTreeSet<String>,
 }
 
@@ -70,7 +69,6 @@ impl Policy {
                 }
                 let names = match dep.name.as_str() {
                     "lock_api" => &mut deps.lock_api,
-                    "ax-lock-api" => &mut deps.adapter,
                     "spinning_top" => anyhow::bail!(
                         "{}: spinning_top wraps lock_api outside the adapter boundary \
                          [foreign_lock_boundary]",
@@ -83,26 +81,16 @@ impl Policy {
             }
         }
         for (dir, deps) in &policy.dependencies {
-            // An empty list registers a client only. It may pass the sleeping
-            // adapter to a library, but cannot use lock_api or implement traits.
+            // An empty list registers a client only. It may consume lock_api
+            // types but cannot implement foreign lock traits.
             let owns = |path: &Path| {
                 path.ancestors()
                     .find(|p| policy.dependencies.contains_key(*p))
                     == Some(dir.as_path())
             };
             ensure!(
-                deps.lock_api.is_empty()
-                    || policy
-                        .lock_adapters
-                        .iter()
-                        .any(|(path, types)| !types.is_empty() && owns(path)),
+                deps.lock_api.is_empty() || policy.lock_adapters.keys().any(|path| owns(path)),
                 "{}: lock_api dependency outside registered adapter packages \
-                 [foreign_lock_boundary]",
-                dir.join("Cargo.toml").display()
-            );
-            ensure!(
-                deps.adapter.is_empty() || policy.lock_adapters.keys().any(|path| owns(path)),
-                "{}: ax-lock-api dependency outside registered third-party integrations \
                  [foreign_lock_boundary]",
                 dir.join("Cargo.toml").display()
             );
@@ -152,9 +140,7 @@ impl LockCheck<'_> {
     }
 
     fn check_root(&mut self, ident: &Ident) {
-        if (self.allowed.is_none_or(<[String]>::is_empty) && self.is_lock_api(ident))
-            || (self.allowed.is_none() && self.deps.adapter.iter().any(|name| ident == name))
-        {
+        if self.allowed.is_none() && self.is_lock_api(ident) {
             self.report(
                 ident,
                 "use native locks outside registered third-party adapters",

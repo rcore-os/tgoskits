@@ -131,12 +131,12 @@ impl FatFilesystem {
                 id,
                 cache,
                 domain: domain.clone(),
-                inner: Mutex::new(inner),
-                drained: TaskWaiters::new(),
+                inner: Mutex::new_initialized(inner),
+                drained: TaskWaiters::new_initialized(),
                 disk_flusher,
                 self_ref: self_ref.clone(),
-                mount_lease: Mutex::new(Weak::new()),
-                root_dir: Mutex::new(None),
+                mount_lease: Mutex::new_initialized(Weak::new()),
+                root_dir: Mutex::new_initialized(None),
                 permissions,
             }))
         })

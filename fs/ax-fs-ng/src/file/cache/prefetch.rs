@@ -76,10 +76,10 @@ struct PrefetchWorker {
 }
 
 impl PrefetchWorker {
-    const fn new() -> Self {
+    fn new_initialized() -> Self {
         Self {
-            queue: Mutex::new(VecDeque::new()),
-            resources: Mutex::new(None),
+            queue: Mutex::new_initialized(VecDeque::new()),
+            resources: Mutex::new_initialized(None),
         }
     }
 
@@ -139,7 +139,8 @@ impl PrefetchWorker {
     }
 }
 
-static PREFETCH: PrefetchWorker = PrefetchWorker::new();
+static PREFETCH: ax_lazyinit::LazyLock<PrefetchWorker> =
+    ax_lazyinit::LazyLock::new(PrefetchWorker::new_initialized);
 
 pub(crate) fn start_background_readahead(runtime: &'static dyn BlockRuntimeOps) -> BlockResult<()> {
     PREFETCH.start(runtime).map(|_| ())
@@ -208,7 +209,8 @@ pub(super) mod tests {
 
     use super::*;
 
-    static WORKER: PrefetchWorker = PrefetchWorker::new();
+    static WORKER: ax_lazyinit::LazyLock<PrefetchWorker> =
+        ax_lazyinit::LazyLock::new(PrefetchWorker::new_initialized);
     static EXCLUSIVE: Mutex<()> = Mutex::new(());
     static RUNTIME: QueueRuntime = QueueRuntime {
         state: Mutex::new(QueueRuntimeState {
@@ -298,7 +300,7 @@ pub(super) mod tests {
                 return Err(BlockError::NoMemory);
             }
             Ok(Box::new(QueuedThread {
-                _entry: Mutex::new(entry),
+                _entry: Mutex::new_initialized(entry),
             }))
         }
     }

@@ -175,7 +175,7 @@ pub(super) fn tx_test_port(
     (
         QueueFramePort {
             name: String::from("test0"),
-            mac: Arc::new(RawSpinLock::new([0; 6])),
+            mac: Arc::new(RawSpinLock::new_initialized([0; 6])),
             groups: vec![group],
             tx_queue_discipline,
             pending_tx: VecDeque::new(),

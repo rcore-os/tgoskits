@@ -206,7 +206,7 @@ fn scripted_transaction_fs(domain: &Arc<VfsDomain>) -> Filesystem {
 fn shared_native_slot_revalidation_retires_only_the_old_view_binding() {
     let domain = VfsDomain::new();
     let initial = Arc::new(());
-    let native = Arc::new(RawSpinLock::new(Some(initial.clone())));
+    let native = Arc::new(RawSpinLock::new_initialized(Some(initial.clone())));
     let view = || {
         let native = native.clone();
         let fs = SimpleFs::new_with(&domain, "shared-slot".into(), 0, move |fs| {
@@ -343,7 +343,7 @@ impl ScriptedDirectory {
     fn new(fs: &Arc<SimpleFs>) -> Arc<Self> {
         Arc::new(Self {
             fs: fs.clone(),
-            entries: RawSpinLock::new(HashMap::new()),
+            entries: RawSpinLock::new_initialized(HashMap::new()),
             lookups: AtomicUsize::new(0),
         })
     }

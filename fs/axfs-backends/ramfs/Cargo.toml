@@ -8,7 +8,7 @@ license.workspace = true
 
 [dependencies]
 axfs-ng-vfs.workspace = true
-ax-sync = { workspace = true, features = ["sleep"] }
+ax-sync = { workspace = true, features = ["context", "mutex", "spin"] }
 hashbrown.workspace = true
 log.workspace = true
 slab.workspace = true

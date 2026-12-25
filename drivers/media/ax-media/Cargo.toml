@@ -6,7 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-ax-sync = { workspace = true, features = ["sleep"] }
+ax-sync = { workspace = true, features = ["mutex"] }
 axpoll = { workspace = true }
 axpoll-set = { workspace = true }
 bitflags = { workspace = true }

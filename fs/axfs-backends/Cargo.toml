@@ -21,7 +21,7 @@ axfs-ramfs = { workspace = true, optional = true }
 ax-block = { workspace = true, optional = true, features = ["cache"] }
 ax-fs-ng = { workspace = true, optional = true }
 axfs-ng-vfs = { workspace = true, optional = true }
-ax-sync = { workspace = true, optional = true, features = ["sleep"] }
+ax-sync = { workspace = true, optional = true, features = ["context", "mutex", "spin"] }
 chrono = { workspace = true, optional = true }
 fatfs = { workspace = true, optional = true }
 slab = { workspace = true, optional = true }

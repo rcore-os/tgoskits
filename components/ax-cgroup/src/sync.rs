@@ -6,60 +6,70 @@ pub(crate) use ax_sync::RawSpinLock;
 // IRQ masking and native scheduler semantics require the kernel runtime.
 #[cfg(test)]
 mod tests {
-    use core::{
-        panic::Location,
-        sync::atomic::{AtomicBool, Ordering},
-    };
-
-    use ax_sync::interface::{AcquireResult, ContextState, LockMetadata};
+    use core::sync::atomic::{AtomicBool, Ordering};
 
     struct HostSpinOps;
 
-    #[ax_crate_interface::impl_interface]
-    impl ax_sync::interface::SpinOps for HostSpinOps {
-        fn acquire(
-            locked: &AtomicBool,
-            _metadata: &LockMetadata,
-            _lock_addr: usize,
-            _context: u8,
-            _subclass: u32,
-            _caller: &'static Location<'static>,
-        ) -> ContextState {
-            while locked
-                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_err()
-            {
+    use ax_sync::spin::{SpinOps, SpinRequest, SpinState, SpinStorage};
+
+    // SAFETY: this host fixture uses atomics for exclusive access and supplies
+    // no kernel scheduling or IRQ operations. Every success is paired with one
+    // Release store, using the same originating host thread's acquisition token.
+    #[ax_sync::impl_extern_trait]
+    unsafe impl SpinOps for HostSpinOps {
+        fn init(_: &mut SpinStorage) {}
+
+        fn lock(req: SpinRequest<'_>) -> SpinState {
+            while !try_host_spin(req.storage()) {
                 core::hint::spin_loop();
             }
-            ContextState::new(0, 0)
+            host_spin_state(&req)
         }
 
-        fn try_acquire(
-            locked: &AtomicBool,
-            _metadata: &LockMetadata,
-            _lock_addr: usize,
-            _context: u8,
-            _subclass: u32,
-            _caller: &'static Location<'static>,
-        ) -> AcquireResult {
-            AcquireResult::new(
-                locked
-                    .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                    .is_ok(),
-                ContextState::new(0, 0),
-            )
+        fn try_lock(req: SpinRequest<'_>) -> Option<SpinState> {
+            try_host_spin(req.storage()).then(|| host_spin_state(&req))
         }
 
-        fn release(locked: &AtomicBool, _lock_addr: usize, _context: u8, _state: ContextState) {
-            locked.store(false, Ordering::Release);
+        unsafe fn unlock(storage: &SpinStorage, state: SpinState) {
+            release_host_spin(storage, state);
         }
 
-        fn force_release(locked: &AtomicBool, _lock_addr: usize, _context: u8) {
-            locked.store(false, Ordering::Release);
+        fn is_locked(storage: &SpinStorage) -> bool {
+            host_spin_word(storage).load(Ordering::Acquire)
         }
 
-        fn is_locked(locked: &AtomicBool) -> bool {
-            locked.load(Ordering::Acquire)
+        fn destroy(_: &mut SpinStorage) {}
+    }
+
+    fn host_spin_word(storage: &SpinStorage) -> &AtomicBool {
+        // SAFETY: this provider never replaces its const-ready atomic word.
+        unsafe { storage.native() }
+    }
+
+    fn try_host_spin(storage: &SpinStorage) -> bool {
+        host_spin_word(storage)
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    fn host_spin_state(_req: &SpinRequest<'_>) -> SpinState {
+        SpinState::new(())
+    }
+
+    fn release_host_spin(storage: &SpinStorage, state: SpinState) {
+        // SAFETY: this provider always returns a unit token.
+        unsafe { state.take::<()>() };
+        host_spin_word(storage).store(false, Ordering::Release);
+    }
+
+    // SAFETY: this host fixture does not run kernel preemption or IRQ handling.
+    // No external CPU state is changed; every simulated enter has a paired exit.
+    #[ax_sync::impl_extern_trait]
+    unsafe impl ax_sync::context::ContextOps for HostSpinOps {
+        fn enter(_context: u8) -> ax_sync::context::ContextState {
+            ax_sync::context::ContextState::new(0, 0)
         }
+
+        unsafe fn exit(_context: u8, _state: ax_sync::context::ContextState) {}
     }
 }

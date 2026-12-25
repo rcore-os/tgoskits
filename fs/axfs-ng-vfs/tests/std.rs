@@ -582,7 +582,7 @@ fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
                 filesystem: test_filesystem.clone(),
                 inode: 10,
                 self_ref: weak,
-                children: RawSpinLock::new(Vec::new()),
+                children: RawSpinLock::new_initialized(Vec::new()),
                 next_inode: AtomicU64::new(100),
                 lookup_count: AtomicUsize::new(0),
             }))
@@ -798,7 +798,7 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
                             filesystem: self.filesystem.clone(),
                             inode,
                             self_ref: weak,
-                            children: RawSpinLock::new(Vec::new()),
+                            children: RawSpinLock::new_initialized(Vec::new()),
                             next_inode: AtomicU64::new(inode * 10),
                         }))
                     },
@@ -951,7 +951,7 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
                     filesystem: filesystem.clone(),
                     inode,
                     self_ref: weak,
-                    children: RawSpinLock::new(Vec::new()),
+                    children: RawSpinLock::new_initialized(Vec::new()),
                     next_inode: AtomicU64::new(inode * 10),
                 }))
             },
@@ -1277,7 +1277,7 @@ impl MoreTestDir {
                         filesystem: self.filesystem.clone(),
                         inode,
                         self_ref: weak,
-                        children: axfs_ng_vfs::RawSpinLock::new(Vec::new()),
+                        children: axfs_ng_vfs::RawSpinLock::new_initialized(Vec::new()),
                         next_inode: AtomicU64::new(inode * 10),
                     }))
                 },
@@ -1505,7 +1505,7 @@ fn new_more_root(
                 filesystem: filesystem.clone(),
                 inode,
                 self_ref: weak,
-                children: axfs_ng_vfs::RawSpinLock::new(Vec::new()),
+                children: axfs_ng_vfs::RawSpinLock::new_initialized(Vec::new()),
                 next_inode: AtomicU64::new(inode * 10),
             }))
         },

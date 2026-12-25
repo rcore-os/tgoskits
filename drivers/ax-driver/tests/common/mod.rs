@@ -5,12 +5,10 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use core::{
-    panic::Location,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::Duration,
 };
 
-use ax_sync::interface::{AcquireResult, ContextState, LOCK_MODE_READ, LockMetadata};
 use axklib::{
     BoxedIrqHandler, ConcurrentBoxedIrqHandler, IrqCpuMask, IrqHandle, IrqId, KlibError,
     KlibResult, PhysAddr, VirtAddr, klib::impl_trait,
@@ -18,106 +16,88 @@ use axklib::{
 
 struct HostLocks;
 
-#[ax_crate_interface::impl_interface]
-impl ax_sync::interface::SpinOps for HostLocks {
-    fn acquire(
-        locked: &AtomicBool,
-        _metadata: &LockMetadata,
-        _addr: usize,
-        _context: u8,
-        _subclass: u32,
-        _caller: &'static Location<'static>,
-    ) -> ContextState {
-        while locked
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
+use ax_sync::spin::{RawSpinOps, SpinOps, SpinRequest, SpinState, SpinStorage};
+
+// SAFETY: this host fixture uses atomics for exclusive access and supplies
+// no kernel scheduling or IRQ operations. Every success is paired with one
+// Release store, using the same originating host thread's acquisition token.
+#[ax_sync::impl_extern_trait]
+unsafe impl SpinOps for HostLocks {
+    fn init(_: &mut SpinStorage) {}
+
+    fn lock(req: SpinRequest<'_>) -> SpinState {
+        while !try_host_spin(req.storage()) {
             core::hint::spin_loop();
         }
-        ContextState::new(0, 0)
+        host_spin_state(&req)
     }
-    fn try_acquire(
-        locked: &AtomicBool,
-        _metadata: &LockMetadata,
-        _addr: usize,
-        _context: u8,
-        _subclass: u32,
-        _caller: &'static Location<'static>,
-    ) -> AcquireResult {
-        AcquireResult::new(
-            locked
-                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok(),
-            ContextState::new(0, 0),
-        )
+
+    fn try_lock(req: SpinRequest<'_>) -> Option<SpinState> {
+        try_host_spin(req.storage()).then(|| host_spin_state(&req))
     }
-    fn release(locked: &AtomicBool, _addr: usize, _context: u8, _state: ContextState) {
-        locked.store(false, Ordering::Release);
+
+    unsafe fn unlock(storage: &SpinStorage, state: SpinState) {
+        release_host_spin(storage, state);
     }
-    fn force_release(locked: &AtomicBool, _addr: usize, _context: u8) {
-        locked.store(false, Ordering::Release);
+
+    fn is_locked(storage: &SpinStorage) -> bool {
+        host_spin_word(storage).load(Ordering::Acquire)
     }
-    fn is_locked(locked: &AtomicBool) -> bool {
-        locked.load(Ordering::Relaxed)
+
+    fn destroy(_: &mut SpinStorage) {}
+}
+
+// SAFETY: this host atomic operation does not change execution context.
+// The same word excludes all raw and ordinary contenders.
+#[ax_sync::impl_extern_trait]
+unsafe impl RawSpinOps for HostLocks {
+    unsafe fn lock_raw(req: SpinRequest<'_>) -> SpinState {
+        while !try_host_spin(req.storage()) {
+            core::hint::spin_loop();
+        }
+        host_spin_state(&req)
+    }
+
+    unsafe fn try_lock_raw(req: SpinRequest<'_>) -> Option<SpinState> {
+        try_host_spin(req.storage()).then(|| host_spin_state(&req))
+    }
+
+    unsafe fn unlock_raw(storage: &SpinStorage, state: SpinState) {
+        release_host_spin(storage, state);
     }
 }
 
-const WRITER: usize = 1 << (usize::BITS - 1);
+fn host_spin_word(storage: &SpinStorage) -> &AtomicBool {
+    // SAFETY: this provider never replaces its const-ready atomic word.
+    unsafe { storage.native() }
+}
 
-fn try_rwlock(state: &AtomicUsize, mode: u8) -> bool {
-    if mode != LOCK_MODE_READ {
-        return state
-            .compare_exchange(0, WRITER, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok();
-    }
-    state
-        .try_update(Ordering::Acquire, Ordering::Relaxed, |readers| {
-            (readers < WRITER - 1).then(|| readers + 1)
-        })
+fn try_host_spin(storage: &SpinStorage) -> bool {
+    host_spin_word(storage)
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_ok()
 }
 
-#[ax_crate_interface::impl_interface]
-impl ax_sync::interface::RwLockOps for HostLocks {
-    fn acquire(
-        state: &AtomicUsize,
-        _metadata: &LockMetadata,
-        _addr: usize,
-        _context: u8,
-        mode: u8,
-        _caller: &'static Location<'static>,
-    ) -> ContextState {
-        while !try_rwlock(state, mode) {
-            core::hint::spin_loop();
-        }
-        ContextState::new(0, 0)
+fn host_spin_state(_req: &SpinRequest<'_>) -> SpinState {
+    SpinState::new(())
+}
+
+fn release_host_spin(storage: &SpinStorage, state: SpinState) {
+    // SAFETY: this provider always returns a unit token.
+    unsafe { state.take::<()>() };
+    host_spin_word(storage).store(false, Ordering::Release);
+}
+
+// SAFETY: this host fixture does not run kernel preemption or IRQ handling.
+// No external CPU state is changed; every simulated enter has a paired exit.
+#[cfg(not(all(feature = "host-test", feature = "virtio-net")))]
+#[ax_sync::impl_extern_trait]
+unsafe impl ax_sync::context::ContextOps for HostLocks {
+    fn enter(_context: u8) -> ax_sync::context::ContextState {
+        ax_sync::context::ContextState::new(0, 0)
     }
-    fn try_acquire(
-        state: &AtomicUsize,
-        _metadata: &LockMetadata,
-        _addr: usize,
-        _context: u8,
-        mode: u8,
-        _caller: &'static Location<'static>,
-    ) -> AcquireResult {
-        AcquireResult::new(try_rwlock(state, mode), ContextState::new(0, 0))
-    }
-    fn release(
-        state: &AtomicUsize,
-        _addr: usize,
-        _context: u8,
-        _context_state: ContextState,
-        mode: u8,
-    ) {
-        if mode == LOCK_MODE_READ {
-            state.fetch_sub(1, Ordering::Release);
-        } else {
-            state.store(0, Ordering::Release);
-        }
-    }
-    fn force_read_decrement(state: &AtomicUsize, _addr: usize, _context: u8) {
-        state.fetch_sub(1, Ordering::Release);
-    }
+
+    unsafe fn exit(_context: u8, _state: ax_sync::context::ContextState) {}
 }
 
 static MMIO_PADDR: AtomicUsize = AtomicUsize::new(0);

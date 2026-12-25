@@ -54,7 +54,7 @@ ax-lazyinit.workspace = true
 cfg-if.workspace = true
 fdt-parser = "0.4"
 heapless = "0.9"
-ax-sync.workspace = true
+ax-sync = { workspace = true, default-features = false, features = ["context", "spin"] }
 log.workspace = true
 ax-memory-addr.workspace = true
 ax-percpu.workspace = true

@@ -209,10 +209,7 @@ pub trait PerfEventOps: Pollable + Send + Sync + Debug {
     /// after `close(perf_fd)`. Only `bpf::BpfPerfEventWrapper` overrides
     /// this; the other variants (kprobe/tracepoint/raw-tp/uprobe wrappers)
     /// reject `mmap(perf_fd)`.
-    fn device_mmap(
-        &mut self,
-        _len: usize,
-    ) -> StarryResult<(PhysAddr, Arc<dyn Any + Send + Sync>)> {
+    fn device_mmap(&mut self, _len: usize) -> StarryResult<(PhysAddr, Arc<dyn Any + Send + Sync>)> {
         Err(StarryError::Unsupported)
     }
 

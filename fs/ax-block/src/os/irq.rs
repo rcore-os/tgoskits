@@ -45,8 +45,8 @@ pub trait BlockIrqRegistrar: Send + Sync {
     ) -> BlockResult<Box<dyn BlockIrqRegistration>>;
 }
 
-static IRQ_REGISTRAR: RawSpinRwLock<Option<&'static dyn BlockIrqRegistrar>> =
-    RawSpinRwLock::new(None);
+static IRQ_REGISTRAR: ax_lazyinit::LazyLock<RawSpinRwLock<Option<&'static dyn BlockIrqRegistrar>>> =
+    ax_lazyinit::LazyLock::new(|| RawSpinRwLock::new_initialized(None));
 static IRQ_READY: AtomicBool = AtomicBool::new(false);
 
 /// Installs the runtime IRQ registrar.

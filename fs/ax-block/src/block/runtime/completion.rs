@@ -67,7 +67,7 @@ impl CompletionSubscription {
 
     fn pair_with_group(group: Arc<CompletionBarrier>) -> (Self, CompletionSender) {
         let cell = Arc::new(CompletionCell {
-            state: RawSpinLock::new(CompletionState {
+            state: RawSpinLock::new_initialized(CompletionState {
                 result: None,
                 receiver_alive: true,
                 owner: None,
@@ -75,7 +75,7 @@ impl CompletionSubscription {
             waker: AtomicWaker::new(),
             group,
             #[cfg(test)]
-            poll_hook: RawSpinLock::new(None),
+            poll_hook: RawSpinLock::new_initialized(None),
         });
         (
             Self {

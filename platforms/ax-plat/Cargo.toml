@@ -22,7 +22,7 @@ rdif-intc.workspace = true
 rdif-serial.workspace = true
 const-str = "1.0"
 ax-plat-macros = { workspace = true }
-ax-sync = { workspace = true }
+ax-sync = { workspace = true, default-features = false, features = ["context", "spin"] }
 ax-percpu.workspace = true
 rdrive.workspace = true
 thiserror.workspace = true

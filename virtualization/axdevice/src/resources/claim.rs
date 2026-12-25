@@ -67,7 +67,7 @@ impl ResourceClaimDomain {
         }
         Arc::new(Self {
             device_ids: devices.keys().cloned().collect(),
-            records: Mutex::new(records),
+            records: Mutex::new_initialized(records),
         })
     }
 

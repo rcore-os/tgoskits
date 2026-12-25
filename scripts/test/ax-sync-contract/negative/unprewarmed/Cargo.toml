@@ -1,0 +1,8 @@
+[package]
+name = "ax-sync-contract-unprewarmed"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+ax-sync = { path = "../../../../../components/ax-sync", default-features = false, features = ["mutex", "lock-api"] }

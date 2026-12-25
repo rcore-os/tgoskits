@@ -213,7 +213,7 @@ fn probe_smmu_node(
     let smmu = unsafe { Smmu::new(mmio, &MEMORY) }
         .map_err(|err| OnProbeError::other(format!("Arm SMMUv3 initialization failed: {err:?}")))?;
     let controller = Arc::new(SmmuController {
-        hardware: Arc::new(RawSpinLock::new(smmu)),
+        hardware: Arc::new(RawSpinLock::new_initialized(smmu)),
     });
     platform.register(Iommu::new("arm-smmu-v3", controller.clone()));
     *CONTROLLER.lock() = Some(controller);

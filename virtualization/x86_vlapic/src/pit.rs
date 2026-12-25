@@ -480,7 +480,7 @@ impl<H: X86VlapicHostOps> EmulatedPit<H> {
         _vcpu_id: X86VcpuId,
     ) -> Self {
         Self {
-            service: Mutex::new(PitService {
+            service: Mutex::new_initialized(PitService {
                 core: PitCore::new(),
                 timer: PitIrqTimer::new(runtime),
                 suspended: false,

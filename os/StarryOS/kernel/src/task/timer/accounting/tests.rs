@@ -6,7 +6,6 @@ mod tests {
     fn runtime_remains_unpublished_until_group_accounting_requests_it() {
         let accounting = CpuTimeAccounting::new().unwrap();
 
-
         assert_eq!(
             accounting.unpublished_delta(10),
             CpuTimeDelta {

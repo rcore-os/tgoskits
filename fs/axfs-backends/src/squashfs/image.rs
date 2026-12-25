@@ -175,8 +175,8 @@ impl Image {
             id_count,
             xattrs: None,
             compression,
-            metadata_cache: Mutex::new(LruCache::new(NonZeroUsize::new(64).unwrap())),
-            data_cache: Mutex::new(LruCache::new(NonZeroUsize::new(8).unwrap())),
+            metadata_cache: Mutex::new_initialized(LruCache::new(NonZeroUsize::new(64).unwrap())),
+            data_cache: Mutex::new_initialized(LruCache::new(NonZeroUsize::new(8).unwrap())),
         };
         if le16(&sb, 24) & COMPRESSOR_OPTIONS != 0
             && let Compression::Xz { .. } = image.compression

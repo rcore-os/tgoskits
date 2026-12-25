@@ -148,7 +148,7 @@ impl InodeOwners {
             user_data: RawSpinLock::default(),
             origin: location.clone(),
             origin_key: registered.then_some(key),
-            state: Mutex::new(InodeState {
+            state: Mutex::new_initialized(InodeState {
                 upper: upper.then(|| location.clone()),
                 copied_slots: Vec::new(),
                 installed_key: None,
@@ -229,7 +229,7 @@ impl OverlayFile {
             Arc::new(Self {
                 fs: fs.clone(),
                 this,
-                binding: Mutex::new(binding),
+                binding: Mutex::new_initialized(binding),
                 owner,
             })
         };

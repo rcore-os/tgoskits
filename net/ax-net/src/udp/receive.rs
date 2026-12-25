@@ -54,7 +54,7 @@ pub(crate) struct UdpIngress {
 impl UdpIngress {
     pub(crate) fn new() -> Self {
         Self {
-            candidate: RawSpinLock::new(IngressCandidate::default()),
+            candidate: RawSpinLock::new_initialized(IngressCandidate::default()),
         }
     }
 
@@ -126,7 +126,7 @@ impl UdpReceiver {
     ) -> Arc<Self> {
         Arc::new_cyclic(|receiver| Self {
             handle,
-            queue: Mutex::new(PacketBuffer::new(
+            queue: Mutex::new_initialized(PacketBuffer::new(
                 vec![PacketMetadata::EMPTY; 256],
                 vec![0; UDP_RX_BUF_LEN],
             )),

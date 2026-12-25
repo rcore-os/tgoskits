@@ -153,7 +153,7 @@ impl ListenTable {
     /// Creates an empty listen table indexed by TCP port.
     pub fn new() -> Self {
         Self {
-            tcp: RawSpinLock::new(HashMap::new()),
+            tcp: RawSpinLock::new_initialized(HashMap::new()),
         }
     }
 

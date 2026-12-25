@@ -55,7 +55,7 @@ impl DistributorState {
         let mut interrupts = Vec::with_capacity(spi_count);
         for index in 0..spi_count {
             let raw = 32 + index as u32;
-            interrupts.push(RawSpinLock::new(IrqRecord {
+            interrupts.push(RawSpinLock::new_initialized(IrqRecord {
                 interrupt: InterruptRecord::new(IntId::Spi(SpiId::new(raw)?), TriggerMode::Level),
                 explicitly_owned: false,
                 fixed_route: false,

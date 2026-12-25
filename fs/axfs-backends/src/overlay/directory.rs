@@ -65,7 +65,7 @@ impl OverlayDir {
                     inode: fs.allocate_inode(),
                     fs,
                     this,
-                    backing: Mutex::new(OverlayBacking::Directory { upper, lowers }),
+                    backing: Mutex::new_initialized(OverlayBacking::Directory { upper, lowers }),
                 }))
             },
             reference,

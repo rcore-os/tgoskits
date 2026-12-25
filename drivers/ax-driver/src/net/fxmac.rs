@@ -144,11 +144,11 @@ impl FxmacNet {
         let (device, irq_endpoint) = xmac_init(dma, mmio, hardware)?;
         let hwaddr = device.mac_address();
         Ok(Self {
-            hw: Arc::new(RawSpinLock::new(FxmacHw { device })),
-            tx_state: Arc::new(RawSpinLock::new(FxmacTxState {
+            hw: Arc::new(RawSpinLock::new_initialized(FxmacHw { device })),
+            tx_state: Arc::new(RawSpinLock::new_initialized(FxmacTxState {
                 tx_done: VecDeque::with_capacity(QUEUE_SIZE),
             })),
-            rx_state: Arc::new(RawSpinLock::new(FxmacRxState {
+            rx_state: Arc::new(RawSpinLock::new_initialized(FxmacRxState {
                 rx_buffers: VecDeque::with_capacity(QUEUE_SIZE),
                 rx_packets: VecDeque::with_capacity(QUEUE_SIZE),
             })),

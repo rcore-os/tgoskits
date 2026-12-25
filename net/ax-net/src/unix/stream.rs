@@ -390,8 +390,8 @@ impl StreamTransport {
         receive_credentials: Arc<AtomicBool>,
     ) -> Self {
         StreamTransport {
-            endpoint: RawSpinLock::new(endpoint),
-            conn_rx: RawSpinLock::new(None),
+            endpoint: RawSpinLock::new_initialized(endpoint),
+            conn_rx: RawSpinLock::new_initialized(None),
             listening: Arc::new(AtomicBool::new(false)),
             poll_state: PollSet::new(),
             general: GeneralOptions::new(1, 1, 0), // SOCK_STREAM

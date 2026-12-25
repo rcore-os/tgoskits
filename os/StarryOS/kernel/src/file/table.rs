@@ -13,7 +13,9 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::{
     StarryError, StarryResult,
-    file::{DetachedSlot, FileDescriptor, FileLike, FileSlot, ProcFdInstallation, ProcSlotSnapshot},
+    file::{
+        DetachedSlot, FileDescriptor, FileLike, FileSlot, ProcFdInstallation, ProcSlotSnapshot,
+    },
     sync::RawSpinRwLock,
     task::{NR_OPEN, thread_allocation_point, try_thread_arc},
 };
@@ -150,12 +152,9 @@ impl FileTableStorage {
         core::iter::from_fn(move || {
             let fd = first_set_bit(&self.installed, cursor, end)?;
             cursor = fd + 1;
-            self.slots[fd]
-                .take()
-                .and_then(|slot| slot.into_parts().0)
+            self.slots[fd].take().and_then(|slot| slot.into_parts().0)
         })
     }
-
 }
 
 fn first_set_bit(bitmap: &[u64], start: usize, end_exclusive: usize) -> Option<usize> {
@@ -449,9 +448,7 @@ impl FileTable {
         start: usize,
         end_inclusive: usize,
     ) -> Option<usize> {
-        let end_exclusive = end_inclusive
-            .saturating_add(1)
-            .min(self.storage.capacity());
+        let end_exclusive = end_inclusive.saturating_add(1).min(self.storage.capacity());
         first_set_bit(&self.storage.installed, start, end_exclusive)
     }
 
@@ -463,7 +460,8 @@ impl FileTable {
     }
 
     pub(crate) fn set_cloexec(&mut self, fd: usize, cloexec: bool) -> StarryResult {
-        let Some(Some(FileSlot::Installed { descriptor, .. })) = self.storage.slots.get_mut(fd) else {
+        let Some(Some(FileSlot::Installed { descriptor, .. })) = self.storage.slots.get_mut(fd)
+        else {
             return Err(StarryError::BadFileDescriptor);
         };
         if descriptor.cloexec != cloexec {
@@ -475,10 +473,7 @@ impl FileTable {
 
     /// Samples an installed descriptor together with its `/proc` installation
     /// identity without creating an identity that does not exist yet.
-    pub(super) fn proc_descriptor_snapshot(
-        &self,
-        fd: usize,
-    ) -> Option<ProcSlotSnapshot> {
+    pub(super) fn proc_descriptor_snapshot(&self, fd: usize) -> Option<ProcSlotSnapshot> {
         let Some(Some(FileSlot::Installed {
             descriptor,
             proc_identity,
@@ -974,11 +969,7 @@ pub(crate) fn dup_at(
 /// one visit per descriptor number. Each write guard walks within the shared
 /// word and slot budget and the cursor resumes after unlocking, so marking
 /// never pins the table or allocates while the guard is held.
-pub(crate) fn set_cloexec_range(
-    table: &Arc<RawSpinRwLock<FileTable>>,
-    first: usize,
-    last: usize,
-) {
+pub(crate) fn set_cloexec_range(table: &Arc<RawSpinRwLock<FileTable>>, first: usize, last: usize) {
     let mut cursor = first;
     loop {
         let step = {
@@ -1048,8 +1039,8 @@ pub(super) mod tests {
 
     use super::{
         FileTable, INITIAL_CAPACITY, RANGE_SLOT_BUDGET, RANGE_WORD_BUDGET, clone_file_table,
-        clone_file_table_excluding, drain_installed_range, dup_at, ensure_fd_capacity, insert_in_range,
-        reserve_in_range, set_cloexec_range,
+        clone_file_table_excluding, drain_installed_range, dup_at, ensure_fd_capacity,
+        insert_in_range, reserve_in_range, set_cloexec_range,
     };
     use crate::{
         StarryError, StarryResult,
@@ -1138,7 +1129,12 @@ pub(super) mod tests {
             IoEvents::empty()
         }
 
-        unsafe fn register_shared(&self, _sink: &mut dyn SharedRegistrationSink, _events: IoEvents) {}
+        unsafe fn register_shared(
+            &self,
+            _sink: &mut dyn SharedRegistrationSink,
+            _events: IoEvents,
+        ) {
+        }
     }
 
     impl FileLike for DummyFile {
@@ -1334,14 +1330,20 @@ pub(super) mod tests {
         let closed = Arc::new(RawSpinLock::new(Vec::new()));
         let collector = Arc::clone(&closed);
         let callback_table = Arc::clone(&private);
-        drain_installed_range(&private, 2, 1500, |_| true, |descriptor| {
-            // The close callback runs after the raw table guard is released.
-            assert!(
-                callback_table.try_write().is_some(),
-                "a descriptor must not be closed under the table lock"
-            );
-            collector.lock().push(tag_of(&descriptor));
-        });
+        drain_installed_range(
+            &private,
+            2,
+            1500,
+            |_| true,
+            |descriptor| {
+                // The close callback runs after the raw table guard is released.
+                assert!(
+                    callback_table.try_write().is_some(),
+                    "a descriptor must not be closed under the table lock"
+                );
+                collector.lock().push(tag_of(&descriptor));
+            },
+        );
 
         assert_eq!(*closed.lock(), alloc::vec![20, 30]);
         assert_eq!(
@@ -1372,9 +1374,15 @@ pub(super) mod tests {
 
         let mut closed = Vec::new();
         let work = measure_range_work(|| {
-            drain_installed_range(&table, 0, 2047, |_| true, |descriptor| {
-                closed.push(tag_of(&descriptor));
-            });
+            drain_installed_range(
+                &table,
+                0,
+                2047,
+                |_| true,
+                |descriptor| {
+                    closed.push(tag_of(&descriptor));
+                },
+            );
         });
 
         assert_eq!(closed, alloc::vec![1, 2, 3]);
@@ -1394,7 +1402,8 @@ pub(super) mod tests {
             "the word budget must bound the longest guard"
         );
         std::println!(
-            "sparse high range: batches={} words={} slots={} max_batch_words={} max_batch_slots={} max_guard_ns={}",
+            "sparse high range: batches={} words={} slots={} max_batch_words={} \
+             max_batch_slots={} max_guard_ns={}",
             work.batches,
             work.words,
             work.slots,
@@ -1412,9 +1421,15 @@ pub(super) mod tests {
             }
         }
         let low = measure_range_work(|| {
-            drain_installed_range(&table, 0, 2, |_| true, |descriptor| {
-                drop(descriptor);
-            });
+            drain_installed_range(
+                &table,
+                0,
+                2,
+                |_| true,
+                |descriptor| {
+                    drop(descriptor);
+                },
+            );
         });
         assert_eq!(table.read().count(), 0);
         assert_eq!(low.slots, 3);
@@ -1516,7 +1531,8 @@ pub(super) mod tests {
         );
         work.assert_within_budget();
         std::println!(
-            "unmatched scan: batches={} words={} slots={} max_batch_words={} max_batch_slots={} max_guard_ns={}",
+            "unmatched scan: batches={} words={} slots={} max_batch_words={} max_batch_slots={} \
+             max_guard_ns={}",
             work.batches,
             work.words,
             work.slots,
@@ -1613,12 +1629,7 @@ pub(super) mod tests {
 
         // Replacing a free descriptor installs it and counts it once.
         let before = generation.load(Ordering::Acquire);
-        assert!(
-            dup_at(&table, 1, 9, false)
-                .unwrap()
-                .descriptor()
-                .is_none()
-        );
+        assert!(dup_at(&table, 1, 9, false).unwrap().descriptor().is_none());
         assert_eq!(generation.load(Ordering::Acquire) - before, 1);
         assert_eq!(table.read().count(), 5);
         assert_eq!(tag_of(table.read().get(9).unwrap()), 10);

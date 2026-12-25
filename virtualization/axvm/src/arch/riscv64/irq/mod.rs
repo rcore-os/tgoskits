@@ -231,7 +231,7 @@ impl RiscvPlicRuntime {
                 runtime: runtime.clone(),
                 ingress: ingress.clone(),
             }),
-            inputs: Mutex::new(BTreeMap::new()),
+            inputs: Mutex::new_initialized(BTreeMap::new()),
             kick,
             physical,
             vcpu_count,

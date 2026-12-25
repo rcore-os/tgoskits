@@ -118,7 +118,7 @@ impl SimpleSymlink {
     ) -> Arc<Self> {
         let mut inode_data = TypeMap::new();
         inode_data.insert(data);
-        Self::new_with_inode_data(fs, target, Some(RawSpinLock::new(inode_data)))
+        Self::new_with_inode_data(fs, target, Some(RawSpinLock::new_initialized(inode_data)))
     }
 
     fn new_with_inode_data(
@@ -190,7 +190,7 @@ impl SimpleFile {
         Arc::new(Self {
             node: SimpleFsNode::new(fs, NodeType::RegularFile, NodePermission::default()),
             ops: Arc::new(ops),
-            inode_data: Some(RawSpinLock::new(inode_data)),
+            inode_data: Some(RawSpinLock::new_initialized(inode_data)),
         })
     }
 
@@ -450,7 +450,7 @@ impl SeqObject {
     /// more features like iterating content.
     pub fn new(ops: impl SimpleFileOps) -> Self {
         Self {
-            content_cache: Mutex::new(None),
+            content_cache: Mutex::new_initialized(None),
             ops: Arc::new(ops),
         }
     }

@@ -24,7 +24,7 @@ ax-io = { workspace = true }
 ax-lazyinit.workspace = true
 axpoll = { workspace = true }
 axpoll-set.workspace = true
-ax-sync = { workspace = true, features = ["sleep"] }
+ax-sync = { workspace = true, features = ["context", "mutex", "rwlock", "spin"] }
 ax-task.workspace = true
 bitflags.workspace = true
 cfg-if = { workspace = true }
@@ -68,7 +68,7 @@ features = [
 
 [dev-dependencies]
 ax-hal = { path = "../../os/arceos/modules/axhal" }
-ax-sync = { path = "../../os/arceos/modules/axsync" }
+ax-sync = { path = "../../components/ax-sync", default-features = false, features = ["context", "mutex", "rwlock", "spin"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(axtest)'] }

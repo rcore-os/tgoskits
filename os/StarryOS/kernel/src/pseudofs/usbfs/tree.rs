@@ -42,7 +42,7 @@ impl DevNamespace {
         Self {
             fs,
             manager,
-            registered: ax_sync::Mutex::new(Vec::new()),
+            registered: ax_sync::Mutex::new_initialized(Vec::new()),
         }
     }
 

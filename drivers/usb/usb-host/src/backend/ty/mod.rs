@@ -59,7 +59,7 @@ impl ControllerIrqState {
         Self {
             inner: Arc::new(ControllerIrqStateInner {
                 enabled: AtomicBool::new(enabled),
-                control: RawSpinLock::new(()),
+                control: RawSpinLock::new_initialized(()),
             }),
         }
     }

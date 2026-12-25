@@ -22,7 +22,7 @@ impl ImageSource {
             .checked_mul(block_size as u64)
             .ok_or(VfsError::InvalidInput)?;
         Ok(Self {
-            device: Mutex::new(device),
+            device: Mutex::new_initialized(device),
             region,
             bytes,
         })

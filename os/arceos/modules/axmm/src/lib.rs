@@ -183,7 +183,7 @@ pub fn init_memory_management() {
 
     let kernel_aspace = new_kernel_aspace().expect("failed to initialize kernel address space");
     debug!("kernel address space init OK: {kernel_aspace:#x?}");
-    KERNEL_ASPACE.init_once(RawSpinLock::new(kernel_aspace));
+    KERNEL_ASPACE.init_once(RawSpinLock::new_initialized(kernel_aspace));
     unsafe {
         ax_hal::KernelMmu::write_kernel_page_table(kernel_page_table_root());
         ax_hal::KernelMmu::flush_tlb(None);

@@ -167,7 +167,7 @@ struct BlockBackends(Mutex<BTreeMap<BlockFilesystemType, &'static dyn BlockFiles
 
 impl Default for BlockBackends {
     fn default() -> Self {
-        Self(Mutex::new(BTreeMap::new()))
+        Self(Mutex::new_initialized(BTreeMap::new()))
     }
 }
 

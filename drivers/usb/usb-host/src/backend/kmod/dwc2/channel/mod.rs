@@ -59,7 +59,7 @@ impl Dwc2PeriodicSchedule {
                 data,
                 dma_addr,
                 enabled: AtomicBool::new(false),
-                gate: RawSpinLock::new(()),
+                gate: RawSpinLock::new_initialized(()),
             }),
         })
     }
@@ -191,7 +191,7 @@ impl Dwc2ChannelCompletions {
                     .collect(),
             ),
             connected: Arc::new(AtomicBool::new(true)),
-            lifecycle_gate: Arc::new(RawSpinLock::new(())),
+            lifecycle_gate: Arc::new(RawSpinLock::new_initialized(())),
         }
     }
 
@@ -296,7 +296,7 @@ impl HostChannelPool {
         periodic: Arc<Dwc2PeriodicSchedule>,
     ) -> Self {
         let channel_gates = (0..usize::from(channel_count.max(1)))
-            .map(|_| Arc::new(RawSpinLock::new(())))
+            .map(|_| Arc::new(RawSpinLock::new_initialized(())))
             .collect();
 
         Self {

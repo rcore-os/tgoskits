@@ -65,7 +65,7 @@ struct EgressIpTosPolicies {
 impl EgressIpTosPolicies {
     fn new() -> Self {
         Self {
-            table: RawSpinLock::new(HashMap::new()),
+            table: RawSpinLock::new_initialized(HashMap::new()),
             active: AtomicBool::new(false),
         }
     }

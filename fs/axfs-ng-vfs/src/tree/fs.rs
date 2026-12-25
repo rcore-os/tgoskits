@@ -82,8 +82,8 @@ impl SimpleFs {
             domain: domain.clone(),
             name,
             fs_type,
-            inodes: RawSpinLock::new(Slab::new()),
-            root: RawSpinLock::new(None),
+            inodes: RawSpinLock::new_initialized(Slab::new()),
+            root: RawSpinLock::new_initialized(None),
         });
         let make_root = root(fs.clone());
         let root = DirEntry::new_dir(|this| DirNode::new(make_root(this)), Reference::root());
@@ -159,7 +159,7 @@ impl SimpleFsNode {
         Self {
             fs,
             ino,
-            metadata: RawSpinLock::new(metadata),
+            metadata: RawSpinLock::new_initialized(metadata),
         }
     }
     /// Sets the driver number of a special inode assembled by this filesystem's caller.

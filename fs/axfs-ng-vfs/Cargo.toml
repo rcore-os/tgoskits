@@ -11,9 +11,10 @@ license = "Apache-2.0"
 [features]
 default = []
 host-test = ["ax-sync/host-test"]
+lock-api = ["ax-sync/lock-api"]
 
 [dependencies]
-ax-sync = { workspace = true, features = ["sleep"] }
+ax-sync = { workspace = true, default-features = false, features = ["context", "mutex", "spin"] }
 bitflags.workspace = true
 hashbrown.workspace = true
 inherit-methods-macro.workspace = true
@@ -23,7 +24,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 ax-crate-interface.workspace = true
-ax-sync = { workspace = true, features = ["host-test"] }
+ax-sync = { workspace = true, default-features = false, features = ["context", "mutex", "spin", "host-test"] }
 
 [[test]]
 name = "std"

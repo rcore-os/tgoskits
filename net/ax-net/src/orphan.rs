@@ -65,7 +65,7 @@ enum ReapReason {
 /// - TcpSocket::drop() to add orphans
 /// - protocol executor to reap finished orphans
 static ORPHAN_SOCKETS: LazyLock<Mutex<Vec<OrphanSocket>>> =
-    LazyLock::new(|| Mutex::new(Vec::new()));
+    LazyLock::new(|| Mutex::new_initialized(Vec::new()));
 
 const ORPHAN_MAX_LINGER: i64 = 60_000_000; // 60 seconds in microseconds
 const ORPHAN_MAX_SOCKETS: usize = 1024;

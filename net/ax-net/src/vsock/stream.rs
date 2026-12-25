@@ -49,8 +49,8 @@ impl VsockStreamTransport {
     /// Create a new idle vsock stream transport.
     pub fn new() -> Self {
         Self {
-            conn_id: Mutex::new(None),
-            connection: Mutex::new(None),
+            conn_id: Mutex::new_initialized(None),
+            connection: Mutex::new_initialized(None),
             state: StateLock::new(State::Idle),
             general: GeneralOptions::new(1, 40, 0), // SOCK_STREAM
         }

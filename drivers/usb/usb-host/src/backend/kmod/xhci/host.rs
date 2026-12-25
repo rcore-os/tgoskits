@@ -120,7 +120,7 @@ impl Xhci {
 
         let kernel = Kernel::new(narrow_dma_capability(&dma, dma_mask as u64), runtime);
 
-        let reg_shared = Arc::new(RawSpinRwLock::new(reg.clone()));
+        let reg_shared = Arc::new(RawSpinRwLock::new_initialized(reg.clone()));
 
         let cmd = CommandRing::new(DmaDirection::Bidirectional, &kernel, reg_shared.clone())?;
         let cmd_finished = cmd.finished_handle();
@@ -697,7 +697,7 @@ impl EventHandler {
     ) -> Self {
         Self {
             event_reg: UnsafeCell::new(reg.clone()),
-            irq_ack_reg: RawSpinLock::new(reg.clone()),
+            irq_ack_reg: RawSpinLock::new_initialized(reg.clone()),
             irq_rearm_reg: UnsafeCell::new(reg),
             cmd_finished,
             event_ring: UnsafeCell::new(event_ring),
@@ -705,8 +705,8 @@ impl EventHandler {
             ports,
             irq_state,
             irq_mask,
-            task_gate: RawSpinLock::new(()),
-            event_gate: RawSpinLock::new(()),
+            task_gate: RawSpinLock::new_initialized(()),
+            event_gate: RawSpinLock::new_initialized(()),
         }
     }
 

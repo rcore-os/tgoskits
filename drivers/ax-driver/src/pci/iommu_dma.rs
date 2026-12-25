@@ -234,7 +234,7 @@ impl IommuDma {
         Self {
             domain,
             coherency,
-            records: RawSpinLock::new(BTreeMap::new()),
+            records: RawSpinLock::new_initialized(BTreeMap::new()),
         }
     }
 

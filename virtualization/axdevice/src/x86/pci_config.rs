@@ -34,7 +34,7 @@ impl X86PciConfigFrontend {
     /// Creates a frontend for one generic PCI root.
     pub fn new(binding: Arc<PciRootBinding>) -> Self {
         Self {
-            address: Mutex::new(0),
+            address: Mutex::new_initialized(0),
             binding,
             resources: alloc::vec![Resource::PortRange {
                 base: Self::PORT_BASE,

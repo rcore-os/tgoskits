@@ -376,10 +376,7 @@ impl PerfEventOps for BpfPerfEventWrapper {
         self.inert_tracking_output
     }
 
-    fn device_mmap(
-        &mut self,
-        len: usize,
-    ) -> StarryResult<(PhysAddr, Arc<dyn Any + Send + Sync>)> {
+    fn device_mmap(&mut self, len: usize) -> StarryResult<(PhysAddr, Arc<dyn Any + Send + Sync>)> {
         if self.state.lock_irqsave().is_mapped() {
             // Linux allows only one live mmap per perf event fd; a second
             // mapping while the first is alive would orphan it. A stale

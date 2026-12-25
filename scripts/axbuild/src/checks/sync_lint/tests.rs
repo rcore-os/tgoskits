@@ -164,7 +164,6 @@ use sleeping::Mutex;
         ("lock_api", "foreign", "normal"),
         ("spin", "busy", "normal"),
         ("spin", "test_locks", "dev"),
-        ("ax-lock-api", "sleeping", "normal"),
     ] {
         alpha.dependencies.push(
             serde_json::from_value(serde_json::json!({
@@ -224,19 +223,26 @@ use sleeping::Mutex;
     let client = serde_json::json!({"axbuild": {"sync-lint": {
         "lock-adapters": {"crates/alpha/src/lib.rs": []}
     }}});
-    assert!(Policy::load(&client, root, &packages).is_err());
-    let [mut wrapped] = packages;
+    let [mut wrapped] = packages.clone();
     wrapped.dependencies[0].name = "spinning_top".into();
     assert!(Policy::load(&config, root, std::slice::from_ref(&wrapped)).is_err());
-    wrapped.dependencies.remove(0);
-    let policy = Policy::load(&client, root, &[wrapped]).unwrap();
+    let [client_package] = packages;
+    let policy = Policy::load(&client, root, &[client_package]).unwrap();
     let lib = src.join("lib.rs");
-    fs::write(&lib, "use sleeping::SleepingMutexAdapter;").unwrap();
+    fs::write(&lib, "use ax_sync::lock_api::SleepingMutexAdapter;").unwrap();
     assert!(
         files_findings(vec![lib], policy.as_ref())
             .unwrap()
             .is_empty()
     );
+    fs::write(
+        &lib,
+        "unsafe impl lock_api::RawMutex for SleepingMutexAdapter<()> {}",
+    )
+    .unwrap();
+    let found = files_findings(vec![lib], policy.as_ref()).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].rule, Rule::LockBoundary);
 }
 
 #[test]

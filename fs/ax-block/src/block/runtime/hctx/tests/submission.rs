@@ -50,7 +50,7 @@ fn closing_channels_checks_state_after_releasing_submission_registry_lock() {
         cpu: 0,
         dma: test_dma().clone(),
         state,
-        thread: RawSpinLock::new(None),
+        thread: RawSpinLock::new_initialized(None),
     };
 
     hctx.close_submission_channels();

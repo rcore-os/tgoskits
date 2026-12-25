@@ -173,7 +173,7 @@ struct Queues {
 
 impl Bridge {
     fn new() -> Self {
-        Self(RawSpinLock::new(Queues {
+        Self(RawSpinLock::new_initialized(Queues {
             to_guest: VecDeque::with_capacity(RX_CAPACITY),
             from_guest: Vec::with_capacity(TX_CAPACITY),
             overflow: false,

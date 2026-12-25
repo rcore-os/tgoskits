@@ -255,9 +255,9 @@ impl ControllerIrqTarget {
 }
 
 impl ControllerIrqLatch {
-    pub(super) const fn new(source_id: usize) -> Self {
+    pub(super) fn new(source_id: usize) -> Self {
         Self {
-            pending: RawSpinLock::new(LatchedControllerIrq {
+            pending: RawSpinLock::new_initialized(LatchedControllerIrq {
                 needs_rearm: false,
                 control: ControlEvent::new(source_id, 0),
             }),
@@ -297,9 +297,9 @@ impl IrqTarget {
 }
 
 impl IrqEventLatch {
-    pub(super) const fn new(source_id: usize) -> Self {
+    pub(super) fn new(source_id: usize) -> Self {
         Self {
-            pending: RawSpinLock::new(LatchedIrqEvent {
+            pending: RawSpinLock::new_initialized(LatchedIrqEvent {
                 queue_ready: false,
                 needs_rearm: false,
                 control: ControlEvent::new(source_id, 0),

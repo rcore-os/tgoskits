@@ -121,7 +121,7 @@ impl VPlicGlobal {
                 size: size as u64,
             }],
             contexts_num,
-            state: Mutex::new(VplicState {
+            state: Mutex::new_initialized(VplicState {
                 assigned_irqs: Bitmap::new(),
                 pending_irqs: Bitmap::new(),
                 active_irqs: Bitmap::new(),

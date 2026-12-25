@@ -210,9 +210,9 @@ impl MountNamespace {
             .fetch_add(1, Ordering::Relaxed);
         let namespace = Arc::new(Self {
             id: NamespaceId(id),
-            root_mount: RawSpinLock::new(root_mount.clone()),
-            observers: RawSpinLock::new(Vec::new()),
-            extensions: RawSpinLock::new(TypeMap::new()),
+            root_mount: RawSpinLock::new_initialized(root_mount.clone()),
+            observers: RawSpinLock::new_initialized(Vec::new()),
+            extensions: RawSpinLock::new_initialized(TypeMap::new()),
         });
         let mut namespaces = root_mount.namespaces.lock();
         namespaces.retain(|ns| ns.strong_count() != 0);

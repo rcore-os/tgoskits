@@ -1204,9 +1204,11 @@ mod tests {
         // The xHCI accessor requires a doorbell entry for slot one and a port array.
         mmio.0[1] = 2 | (1 << 24);
         let mmio_base = NonNull::new(mmio.0.as_mut_ptr().cast::<u8>()).unwrap();
-        let registers = Arc::new(RawSpinRwLock::new(XhciRegisters::new(mmio_base)));
+        let registers = Arc::new(RawSpinRwLock::new_initialized(XhciRegisters::new(
+            mmio_base,
+        )));
         let slot_id = SlotId::from(1);
-        let bell = Arc::new(RawSpinLock::new(SlotBell::new(
+        let bell = Arc::new(RawSpinLock::new_initialized(SlotBell::new(
             slot_id,
             registers.read().clone(),
         )));
@@ -1309,9 +1311,11 @@ mod tests {
         let mut mmio = Box::new(AlignedMmio([0; 4096]));
         mmio.0[1] = 2 | (1 << 24);
         let mmio_base = NonNull::new(mmio.0.as_mut_ptr().cast::<u8>()).unwrap();
-        let registers = Arc::new(RawSpinRwLock::new(XhciRegisters::new(mmio_base)));
+        let registers = Arc::new(RawSpinRwLock::new_initialized(XhciRegisters::new(
+            mmio_base,
+        )));
         let slot_id = SlotId::from(1);
-        let bell = Arc::new(RawSpinLock::new(SlotBell::new(
+        let bell = Arc::new(RawSpinLock::new_initialized(SlotBell::new(
             slot_id,
             registers.read().clone(),
         )));
@@ -1349,9 +1353,11 @@ mod tests {
         let mut mmio = Box::new(AlignedMmio([0; 4096]));
         mmio.0[1] = 2 | (1 << 24);
         let mmio_base = NonNull::new(mmio.0.as_mut_ptr().cast::<u8>()).unwrap();
-        let registers = Arc::new(RawSpinRwLock::new(XhciRegisters::new(mmio_base)));
+        let registers = Arc::new(RawSpinRwLock::new_initialized(XhciRegisters::new(
+            mmio_base,
+        )));
         let slot_id = SlotId::from(1);
-        let bell = Arc::new(RawSpinLock::new(SlotBell::new(
+        let bell = Arc::new(RawSpinLock::new_initialized(SlotBell::new(
             slot_id,
             registers.read().clone(),
         )));
