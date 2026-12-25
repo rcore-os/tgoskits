@@ -19,7 +19,8 @@ const RISCV64_PRIMARY_ENTRY: &str = "someboot::arch::entry::primary_head_entry";
 
 /// Linux arm64 kexec places the initrd at `kernel + image_size`. `_head` must
 /// size the image to `__kernel_code_end - _head` (covering BSS and the CPU0
-/// boot stack) rather than stopping at `__kernel_load_end`.
+/// boot stack) rather than stopping at `__kernel_load_end`. The direct-boot
+/// image uses a zero `text_offset`, so Linux places it at the aligned load base.
 #[test]
 fn aarch64_image_header_sizes_bss_and_boot_stack() {
     for features in ["", "efi"] {
@@ -27,6 +28,7 @@ fn aarch64_image_header_sizes_bss_and_boot_stack() {
         let head = run_objdump(
             &[
                 "-dr",
+                "--disassemble-zeroes",
                 "-C",
                 "-j",
                 ".head.text",
@@ -40,6 +42,19 @@ fn aarch64_image_header_sizes_bss_and_boot_stack() {
             head_block.contains(AARCH64_IMAGE_MAGIC),
             "AArch64 _head must carry the ARM\\x64 magic (features={features:?}):\n{head_block}"
         );
+        // Linux adds this 64-bit offset to the aligned load address.
+        for offset in ["8:", "c:"] {
+            let word = head_block
+                .lines()
+                .find_map(|line| line.trim_start().strip_prefix(offset))
+                .and_then(|word| word.split_whitespace().last());
+            assert_eq!(
+                word,
+                Some("0x00000000"),
+                "AArch64 _head text_offset word at {offset} must be zero \
+                 (features={features:?}):\n{head_block}"
+            );
+        }
         let size_reloc = head_block
             .lines()
             .find(|line| line.trim_start().starts_with(AARCH64_IMAGE_SIZE_OFFSET))
