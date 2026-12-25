@@ -405,7 +405,7 @@ impl DirNodeOps for OverlayDir {
 
 impl OverlayDir {
     pub(super) fn mark_removed(&self) {
-        self.identity.mark_retired_and_detach(&self.fs);
+        let _ = self.identity.mark_retired_and_detach(&self.fs);
     }
 }
 

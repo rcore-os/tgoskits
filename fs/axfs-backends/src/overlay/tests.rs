@@ -2356,6 +2356,17 @@ fn overlay_lower_hardlink_alias_state_survives_owner_eviction_and_copy_up() {
 
     let node_d = merged.lookup_no_follow("d").unwrap();
     assert_eq!(node_d.inode(), ino_cd);
+    let mut c_buf = [0u8; 2];
+    assert_eq!(
+        open_read(node_d.clone())
+            .unwrap()
+            .read_at(c_buf.as_mut_slice(), 0),
+        Ok(2)
+    );
+    assert_eq!(
+        &c_buf, b"c2",
+        "remaining lower alias must preserve copied-up content after upper unlink + eviction"
+    );
     drop(node_d);
     merged.unlink("d", false).unwrap();
     assert_eq!(
@@ -2385,6 +2396,17 @@ fn overlay_lower_hardlink_alias_state_survives_owner_eviction_and_copy_up() {
 
     let node_f = merged.lookup_no_follow("f").unwrap();
     assert_eq!(node_f.inode(), ino_ef);
+    let mut e_buf = [0u8; 2];
+    assert_eq!(
+        open_read(node_f.clone())
+            .unwrap()
+            .read_at(e_buf.as_mut_slice(), 0),
+        Ok(2)
+    );
+    assert_eq!(
+        &e_buf, b"e2",
+        "remaining lower alias must preserve copied-up content after rename overwrite + eviction"
+    );
     drop(node_f);
     merged.unlink("f", false).unwrap();
     assert_eq!(
@@ -2454,6 +2476,22 @@ fn overlay_reconstructed_upper_and_lower_aliases_share_owner_data_and_retirement
         );
         lower.link(second, &f).unwrap();
     }
+    // Additional lower hardlink pairs for:
+    // - (pa, pb): cross-dir rename into upper-only dir `d`, then rename `d` -> `e`,
+    //   evict all caches, lower-first lookup on `pb`
+    // - (ua, ub): unlink last visible upper alias `ua`, evict all caches,
+    //   lower-first lookup on `ub`
+    // - (ma, mb): missing private backing in work_dir propagates error
+    for (first, second) in [("pa", "pb"), ("ua", "ub"), ("ma", "mb")] {
+        let f = lower.create(first, CreateSpec::Regular, ATTR).unwrap();
+        assert_eq!(
+            open_write(f.clone())
+                .unwrap()
+                .write_at(b"orig".as_slice(), 0),
+            Ok(4)
+        );
+        lower.link(second, &f).unwrap();
+    }
     lower.mountpoint().set_readonly(true).unwrap();
 
     let fs = new_overlayfs(
@@ -2461,13 +2499,30 @@ fn overlay_reconstructed_upper_and_lower_aliases_share_owner_data_and_retirement
         OverlayOptions {
             lower_dirs: alloc::vec![lower],
             upper_dir: Some(upper),
-            work_dir: Some(work),
+            work_dir: Some(work.clone()),
         },
     )
     .unwrap();
     let mount = Mountpoint::new_root(&fs);
     let merged = mount.root_location();
     let fs_id = merged.mountpoint().filesystem_id();
+
+    let list_work_backings = || -> alloc::vec::Vec<alloc::string::String> {
+        let mut names = alloc::vec::Vec::new();
+        work.read_dir(
+            axfs_ng_vfs::DirectoryCursor::START,
+            &mut |name: &[u8], _, _, _| {
+                if let Ok(name) = core::str::from_utf8(name)
+                    && name.starts_with(".overlay-backing-")
+                {
+                    names.push(alloc::string::String::from(name));
+                }
+                true
+            },
+        )
+        .unwrap();
+        names
+    };
 
     for (upper_name, lower_name, lookup_lower_first, close_upper_first) in cases {
         // Copy-up `upper_name`, keep only a watch token, then evict all cached dentries/owners.
@@ -2566,6 +2621,265 @@ fn overlay_reconstructed_upper_and_lower_aliases_share_owner_data_and_retirement
         );
         drop(token);
         assert!(observer.take_for(fs_id).is_empty());
+        assert!(
+            list_work_backings().is_empty(),
+            "private work_dir backing link must be removed when last logical link disappears"
+        );
+    }
+
+    // 5. Cross-dir rename into an upper-only directory `d`, then rename `d` -> `e`,
+    //    retain pure token, evict all caches, and lookup lower alias `pb` FIRST.
+    {
+        let node_pa = merged.lookup_no_follow("pa").unwrap();
+        let ino = node_pa.inode();
+        let token = node_pa.entry().retain_inode_identity().unwrap();
+        assert_eq!(
+            open_write(node_pa).unwrap().write_at(b"mv01".as_slice(), 0),
+            Ok(4)
+        );
+        let dir_d = merged.create("d", CreateSpec::Directory, ATTR).unwrap();
+        merged.rename("pa", &dir_d, "pa").unwrap();
+        drop(dir_d);
+        merged.rename("d", &merged, "e").unwrap();
+        merged.entry().as_dir().unwrap().clear_cached_entries();
+        assert!(observer.take_for(fs_id).is_empty());
+
+        let loc_pb = merged.lookup_no_follow("pb").unwrap();
+        assert_eq!(loc_pb.inode(), ino);
+        assert_eq!(
+            loc_pb.metadata().unwrap().nlink,
+            2,
+            "hidden work_dir backing link must not inflate logical nlink"
+        );
+        let mut buf = [0u8; 4];
+        assert_eq!(
+            open_read(loc_pb.clone())
+                .unwrap()
+                .read_at(buf.as_mut_slice(), 0),
+            Ok(4)
+        );
+        assert_eq!(
+            &buf, b"mv01",
+            "lower-first read after upper-only parent directory rename must observe copied-up data"
+        );
+
+        let dir_e = merged.lookup_no_follow("e").unwrap();
+        let loc_ea = dir_e.lookup_no_follow("pa").unwrap();
+        assert_eq!(loc_ea.inode(), ino);
+        assert_eq!(loc_ea.metadata().unwrap().nlink, 2);
+
+        let fd_pb = open_write(loc_pb.clone()).unwrap();
+        let fd_ea = open_write(loc_ea.clone()).unwrap();
+        assert_eq!(fd_pb.write_at(b"mv02".as_slice(), 0), Ok(4));
+        assert_eq!(
+            open_read(loc_ea.clone())
+                .unwrap()
+                .read_at(buf.as_mut_slice(), 0),
+            Ok(4)
+        );
+        assert_eq!(&buf, b"mv02");
+        assert_eq!(fd_ea.write_at(b"mv03".as_slice(), 0), Ok(4));
+        assert_eq!(
+            open_read(loc_pb.clone())
+                .unwrap()
+                .read_at(buf.as_mut_slice(), 0),
+            Ok(4)
+        );
+        assert_eq!(&buf, b"mv03");
+
+        drop(loc_pb);
+        drop(loc_ea);
+        dir_e.unlink("pa", false).unwrap();
+        assert!(observer.take_for(fs_id).is_empty());
+        merged.unlink("pb", false).unwrap();
+        assert!(observer.take_for(fs_id).is_empty());
+        assert!(list_work_backings().is_empty());
+        drop(dir_e);
+        merged.entry().as_dir().unwrap().clear_cached_entries();
+
+        drop(fd_pb);
+        assert!(observer.take_for(fs_id).is_empty());
+        drop(fd_ea);
+        assert_eq!(observer.take_for(fs_id), alloc::vec![InodeId::new(ino)]);
+        drop(token);
+        assert!(observer.take_for(fs_id).is_empty());
+    }
+
+    // 6. Unlink the last visible upper alias `ua`, evict all caches, then lookup
+    //    the remaining lower alias `ub` and verify data preservation and single retirement.
+    {
+        let node_ua = merged.lookup_no_follow("ua").unwrap();
+        let ino = node_ua.inode();
+        let token = node_ua.entry().retain_inode_identity().unwrap();
+        assert_eq!(
+            open_write(node_ua).unwrap().write_at(b"ul01".as_slice(), 0),
+            Ok(4)
+        );
+        merged.unlink("ua", false).unwrap();
+        assert!(observer.take_for(fs_id).is_empty());
+        merged.entry().as_dir().unwrap().clear_cached_entries();
+
+        let loc_ub = merged.lookup_no_follow("ub").unwrap();
+        assert_eq!(loc_ub.inode(), ino);
+        assert_eq!(loc_ub.metadata().unwrap().nlink, 1);
+        let mut buf = [0u8; 4];
+        assert_eq!(
+            open_read(loc_ub.clone())
+                .unwrap()
+                .read_at(buf.as_mut_slice(), 0),
+            Ok(4)
+        );
+        assert_eq!(
+            &buf, b"ul01",
+            "lower alias must retain copied-up data after last visible upper link is unlinked"
+        );
+
+        let fd_ub = open_write(loc_ub.clone()).unwrap();
+        assert_eq!(fd_ub.write_at(b"ul02".as_slice(), 0), Ok(4));
+        assert_eq!(
+            open_read(loc_ub.clone())
+                .unwrap()
+                .read_at(buf.as_mut_slice(), 0),
+            Ok(4)
+        );
+        assert_eq!(&buf, b"ul02");
+        drop(loc_ub);
+
+        merged.unlink("ub", false).unwrap();
+        assert!(observer.take_for(fs_id).is_empty());
+        assert!(list_work_backings().is_empty());
+        assert_eq!(fd_ub.location().metadata().unwrap().nlink, 0);
+        drop(fd_ub);
+        assert_eq!(observer.take_for(fs_id), alloc::vec![InodeId::new(ino)]);
+        drop(token);
+        assert!(observer.take_for(fs_id).is_empty());
+    }
+
+    // 7. Missing promoted private backing must propagate an error rather than
+    //    silently falling back to stale lower content.
+    {
+        let node_ma = merged.lookup_no_follow("ma").unwrap();
+        let token = node_ma.entry().retain_inode_identity().unwrap();
+        assert_eq!(
+            open_write(node_ma).unwrap().write_at(b"ms01".as_slice(), 0),
+            Ok(4)
+        );
+        merged.entry().as_dir().unwrap().clear_cached_entries();
+
+        let backings = list_work_backings();
+        assert_eq!(backings.len(), 1);
+        work.unlink(&backings[0], false).unwrap();
+
+        assert_eq!(
+            merged.lookup_no_follow("mb").err(),
+            Some(VfsError::Io),
+            "missing private backing for promoted identity must return error, not stale lower data"
+        );
+        drop(token);
+    }
+
+    // 8. Unmounting an overlay with an active private backing link cleans up
+    //    work_dir without being pinned by a retained watch token.
+    {
+        let u_lower = Mountpoint::new_root(&tmpfs_in(domain, None)).root_location();
+        let f = u_lower.create("x", CreateSpec::Regular, ATTR).unwrap();
+        assert_eq!(
+            open_write(f.clone())
+                .unwrap()
+                .write_at(b"old!".as_slice(), 0),
+            Ok(4)
+        );
+        u_lower.link("y", &f).unwrap();
+        u_lower.mountpoint().set_readonly(true).unwrap();
+
+        let u_upper = root.create("u_upper", CreateSpec::Directory, ATTR).unwrap();
+        let u_work = root.create("u_work", CreateSpec::Directory, ATTR).unwrap();
+        let u_fs = new_overlayfs(
+            domain,
+            OverlayOptions {
+                lower_dirs: alloc::vec![u_lower],
+                upper_dir: Some(u_upper),
+                work_dir: Some(u_work.clone()),
+            },
+        )
+        .unwrap();
+        let u_mount = Mountpoint::new_root(&u_fs);
+        let u_merged = u_mount.root_location();
+
+        let node_x = u_merged.lookup_no_follow("x").unwrap();
+        let token = node_x.entry().retain_inode_identity().unwrap();
+        assert_eq!(
+            open_write(node_x).unwrap().write_at(b"new!".as_slice(), 0),
+            Ok(4)
+        );
+        drop(u_merged);
+        drop(u_mount);
+        drop(u_fs);
+
+        let mut leftover = alloc::vec::Vec::new();
+        u_work
+            .read_dir(
+                axfs_ng_vfs::DirectoryCursor::START,
+                &mut |name: &[u8], _, _, _| {
+                    if let Ok(name) = core::str::from_utf8(name)
+                        && name.starts_with(".overlay-backing-")
+                    {
+                        leftover.push(alloc::string::String::from(name));
+                    }
+                    true
+                },
+            )
+            .unwrap();
+        assert!(
+            leftover.is_empty(),
+            "unmounting overlay must clean up private backing links even while watch token is held"
+        );
+        drop(token);
+    }
+
+    // 9. Upper backend without hardlink support (FAT) must explicitly reject
+    //    copy-up of a multi-link lower file rather than succeeding without
+    //    shared backing guarantees.
+    {
+        let fat_lower = Mountpoint::new_root(&tmpfs_in(domain, None)).root_location();
+        let f = fat_lower.create("hl1", CreateSpec::Regular, ATTR).unwrap();
+        assert_eq!(
+            open_write(f.clone())
+                .unwrap()
+                .write_at(b"orig".as_slice(), 0),
+            Ok(4)
+        );
+        fat_lower.link("hl2", &f).unwrap();
+        fat_lower.mountpoint().set_readonly(true).unwrap();
+
+        let (fat_fs, _fat_storage) = crate::fat::test_memory_fat_filesystem(domain);
+        let fat_root = Mountpoint::new_root(&fat_fs).root_location();
+        let fat_upper = fat_root
+            .create("upper", CreateSpec::Directory, ATTR)
+            .unwrap();
+        let fat_work = fat_root
+            .create("work", CreateSpec::Directory, ATTR)
+            .unwrap();
+
+        let ovl = new_overlayfs(
+            domain,
+            OverlayOptions {
+                lower_dirs: alloc::vec![fat_lower],
+                upper_dir: Some(fat_upper),
+                work_dir: Some(fat_work),
+            },
+        )
+        .unwrap();
+        let ovl_mount = Mountpoint::new_root(&ovl);
+        let ovl_merged = ovl_mount.root_location();
+        let node_hl1 = ovl_merged.lookup_no_follow("hl1").unwrap();
+        assert!(
+            open_write(node_hl1)
+                .unwrap()
+                .write_at(b"fail".as_slice(), 0)
+                .is_err(),
+            "copy-up of multi-link lower file on non-hardlink upper backend must be rejected"
+        );
     }
 }
 

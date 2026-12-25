@@ -12,7 +12,7 @@ use axfs_ng_vfs::{
 
 use super::{
     OverlayFs,
-    backing::{OverlayBacking, OverlayFile},
+    backing::{NativeInode, OverlayBacking, OverlayFile, PrivateBackingLocator},
     directory::{OverlayDir, lookup_native},
 };
 
@@ -116,29 +116,63 @@ impl OverlayFile {
 
         if let Some((parent, name)) = parent {
             let upper = parent.ensure_upper_in(txn)?;
-            let result = match shared_upper {
-                Some(shared) => upper.link_in(txn, &name, &shared),
-                None => copy_to_slot(txn, &self.fs, lower, &upper, &name),
+            let (result, private_backing) = match shared_upper {
+                Some(shared) => (upper.link_in(txn, &name, &shared), None),
+                None => {
+                    let need_private = self.owner.needs_private_backing_on_copy_up(lower)?;
+                    copy_to_slot_with_backing(txn, &self.fs, lower, &upper, &name, need_private)
+                }
             };
             let installed = match &result.effect {
                 InstallEffect::Installed(entry) => {
                     let installed = Location::new(upper.mountpoint().clone(), entry.clone());
-                    self.record_upper(txn.access(), installed.clone(), Some(lower.clone()));
+                    let locator = private_backing.map(|private| PrivateBackingLocator {
+                        work_name: Arc::from(private.name),
+                        upper_key: NativeInode::of(&installed, true),
+                    });
+                    self.record_upper(
+                        txn.access(),
+                        installed.clone(),
+                        Some(lower.clone()),
+                        locator,
+                    );
                     Some(installed)
                 }
-                _ => None,
+                _ => {
+                    if let Some(private) = private_backing {
+                        private.discard(txn);
+                    }
+                    None
+                }
             };
             result.status?;
             return installed.ok_or(VfsError::Io);
         }
 
         // A disconnected lower regular file can be written without reviving
-        // its old name. Keep the unlinked temporary through the shared owner.
+        // its old name. Keep the unlinked temporary through the shared owner,
+        // or retain a private work_dir backing link if lower hardlink peers
+        // still exist.
         if lower.node_type() != NodeType::RegularFile {
             return Err(VfsError::OperationNotSupported);
         }
-        let upper = copy_into_orphan(txn, &self.fs, lower)?;
-        self.record_upper(txn.access(), upper.clone(), Some(lower.clone()));
+        let need_private = self.owner.needs_private_backing_on_copy_up(lower)?;
+        let (upper, private_backing) = if need_private {
+            let backing = copy_into_private_backing(txn, &self.fs, lower)?;
+            let locator = PrivateBackingLocator {
+                work_name: Arc::from(backing.name),
+                upper_key: NativeInode::of(&backing.location, true),
+            };
+            (backing.location, Some(locator))
+        } else {
+            (copy_into_orphan(txn, &self.fs, lower)?, None)
+        };
+        self.record_upper(
+            txn.access(),
+            upper.clone(),
+            Some(lower.clone()),
+            private_backing,
+        );
         Ok(upper)
     }
 
@@ -147,8 +181,10 @@ impl OverlayFile {
         access: NamespaceAccess<'_>,
         location: Location,
         lower: Option<Location>,
+        private_backing: Option<PrivateBackingLocator>,
     ) {
-        self.owner.copied(&self.fs, &location, lower);
+        self.owner
+            .copied(&self.fs, &location, lower, private_backing);
         access.defer_drop(core::mem::replace(
             &mut *self.binding.lock(),
             OverlayBacking::leaf(location, true),
@@ -202,13 +238,19 @@ impl Temporary {
         fs: &OverlayFs,
         install: impl Fn(&mut NamespaceWrite<'_>, &Location, &str) -> NamespaceOutcome<InstallEffect>,
     ) -> VfsResult<Self> {
+        Self::new_with_prefix(txn, fs, ".overlay-copy-", install)
+    }
+
+    fn new_with_prefix(
+        txn: &mut NamespaceWrite<'_>,
+        fs: &OverlayFs,
+        prefix: &str,
+        install: impl Fn(&mut NamespaceWrite<'_>, &Location, &str) -> NamespaceOutcome<InstallEffect>,
+    ) -> VfsResult<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let work = fs.work_dir.as_ref().ok_or(VfsError::ReadOnlyFilesystem)?;
         for _ in 0..32 {
-            let name = format!(
-                ".overlay-copy-{:016x}",
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            );
+            let name = format!("{prefix}{:016x}", NEXT.fetch_add(1, Ordering::Relaxed));
             let result = install(txn, work, &name);
             match result.effect {
                 InstallEffect::Installed(entry) => {
@@ -307,15 +349,80 @@ fn copy_to_slot(
     parent: &Location,
     name: &str,
 ) -> NamespaceOutcome<InstallEffect> {
+    copy_to_slot_with_backing(txn, fs, lower, parent, name, false).0
+}
+
+fn copy_to_slot_with_backing(
+    txn: &mut NamespaceWrite<'_>,
+    fs: &OverlayFs,
+    lower: &Location,
+    parent: &Location,
+    name: &str,
+    need_private_backing: bool,
+) -> (NamespaceOutcome<InstallEffect>, Option<Temporary>) {
     let temporary = match prepare_copy(txn, fs, lower) {
         Ok(temporary) => temporary,
-        Err(error) => return NamespaceOutcome::rejected(InstallEffect::Unchanged, error),
+        Err(error) => {
+            return (
+                NamespaceOutcome::rejected(InstallEffect::Unchanged, error),
+                None,
+            );
+        }
     };
     if let Err(error) = copy_contents(txn, lower, &temporary.location) {
         temporary.discard(txn);
-        return NamespaceOutcome::rejected(InstallEffect::Unchanged, error);
+        return (
+            NamespaceOutcome::rejected(InstallEffect::Unchanged, error),
+            None,
+        );
     }
-    temporary.publish(txn, fs, parent, name, RenameOptions::NO_REPLACE)
+    let private_backing = if need_private_backing {
+        match create_private_backing_link(txn, fs, &temporary.location) {
+            Ok(private) => Some(private),
+            Err(error) => {
+                temporary.discard(txn);
+                return (
+                    NamespaceOutcome::rejected(InstallEffect::Unchanged, error),
+                    None,
+                );
+            }
+        }
+    } else {
+        None
+    };
+    let outcome = temporary.publish(txn, fs, parent, name, RenameOptions::NO_REPLACE);
+    (outcome, private_backing)
+}
+
+fn create_private_backing_link(
+    txn: &mut NamespaceWrite<'_>,
+    fs: &OverlayFs,
+    target: &Location,
+) -> VfsResult<Temporary> {
+    Temporary::new_with_prefix(txn, fs, ".overlay-backing-", |txn, work, name| {
+        work.link_in(txn, name, target)
+    })
+}
+
+fn copy_into_private_backing(
+    txn: &mut NamespaceWrite<'_>,
+    fs: &OverlayFs,
+    lower: &Location,
+) -> VfsResult<Temporary> {
+    let meta = lower.metadata()?;
+    let temporary = Temporary::new_with_prefix(txn, fs, ".overlay-backing-", |txn, work, name| {
+        work.create_in(
+            txn,
+            name,
+            CreateSpec::Regular,
+            CreateAttr::new(meta.mode, meta.uid, meta.gid),
+        )
+    })?;
+    if let Err(error) = copy_contents(txn, lower, &temporary.location) {
+        temporary.discard(txn);
+        return Err(error);
+    }
+    Ok(temporary)
 }
 
 fn copy_into_orphan(

@@ -10,15 +10,18 @@
 //! rename is rejected, and index/redirect_dir are handled by mount option
 //! validation rather than by full semantic support here.
 
-use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicU64, Ordering};
+use alloc::{boxed::Box, collections::BTreeSet, string::String, sync::Arc, vec::Vec};
+use core::{
+    fmt,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use ax_fs_ng::file::{File, FileBackend, FileDataHandle, FileFlags, OpenOptions};
 use ax_sync::RawSpinLock;
 use axfs_ng_vfs::{
     DeviceId, DirEntry, Filesystem, FilesystemId, FilesystemMountLease, FilesystemOps, InodeId,
-    Location, MountConfigContext, MountParameter, MountRequest, NodeType, StatFs, VfsDomain,
-    VfsError, VfsResult, WeakDirEntry, tree::dummy_stat_fs,
+    Location, MountConfigContext, MountParameter, MountRequest, NamespaceWrite, NodeType, StatFs,
+    VfsDomain, VfsError, VfsResult, WeakDirEntry, tree::dummy_stat_fs,
 };
 
 mod backing;
@@ -26,8 +29,8 @@ mod copy_up;
 mod directory;
 mod mutation;
 
-use backing::{IdentityRegistry, InodeOwners, OverlayFile};
-use directory::OverlayDir;
+use backing::{IdentityRegistry, InodeOwners, NativeInode, OverlayFile, PrivateBackingLocator};
+use directory::{OverlayDir, lookup_native};
 
 const OVERLAY_MAGIC: u32 = 0x794c7630;
 const WHITEOUT_DEVICE: DeviceId = DeviceId::new(0, 0);
@@ -209,6 +212,7 @@ fn new_overlayfs(domain: &Arc<VfsDomain>, mut options: OverlayOptions) -> VfsRes
             next_inode: AtomicU64::new(1),
             owners: InodeOwners::default(),
             identities: IdentityRegistry::default(),
+            private_backings: ax_sync::Mutex::new(BTreeSet::new()),
             #[cfg(all(test, feature = "host-test"))]
             fault: ax_sync::Mutex::new(None),
             #[cfg(all(test, feature = "host-test"))]
@@ -221,14 +225,31 @@ fn new_overlayfs(domain: &Arc<VfsDomain>, mut options: OverlayOptions) -> VfsRes
             axfs_ng_vfs::Reference::root(),
         );
         *fs.root.lock_irqsave() = Some(root.downgrade());
-        let owner: Arc<dyn FilesystemMountLease> = Arc::new(OverlayMountLease { _root: root });
+        let owner: Arc<dyn FilesystemMountLease> = Arc::new(OverlayMountLease {
+            fs: fs.clone(),
+            _root: root,
+        });
         Ok((fs, Some(owner)))
     })
 }
 
-#[derive(Debug)]
 struct OverlayMountLease {
+    fs: Arc<OverlayFs>,
     _root: DirEntry,
+}
+
+impl fmt::Debug for OverlayMountLease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OverlayMountLease")
+            .field("id", &self.fs.id)
+            .finish()
+    }
+}
+
+impl Drop for OverlayMountLease {
+    fn drop(&mut self) {
+        self.fs.cleanup_private_backings();
+    }
 }
 
 impl FilesystemMountLease for OverlayMountLease {}
@@ -320,6 +341,7 @@ struct OverlayFs {
     next_inode: AtomicU64,
     owners: InodeOwners,
     identities: IdentityRegistry,
+    private_backings: ax_sync::Mutex<BTreeSet<Arc<str>>>,
     #[cfg(all(test, feature = "host-test"))]
     fault: ax_sync::Mutex<Option<tests::RenameHook>>,
     #[cfg(all(test, feature = "host-test"))]
@@ -332,13 +354,74 @@ impl OverlayFs {
             .notify_inode_retired(self.id, InodeId::new(inode));
     }
 
-    pub(super) fn upper_root(&self) -> Option<Location> {
-        let root = self
-            .root
-            .lock_irqsave()
-            .as_ref()
-            .and_then(WeakDirEntry::upgrade)?;
-        root.downcast::<OverlayDir>().ok()?.upper()
+    pub(super) fn register_private_backing(&self, work_name: Arc<str>) {
+        self.private_backings.lock().insert(work_name);
+    }
+
+    pub(super) fn remove_private_backing_in(
+        &self,
+        txn: &mut NamespaceWrite<'_>,
+        locator: &PrivateBackingLocator,
+    ) {
+        self.private_backings.lock().remove(&locator.work_name);
+        let Some(work) = self.work_dir.as_ref() else {
+            return;
+        };
+        match lookup_native(txn.access(), work, &locator.work_name) {
+            Ok(Some(found)) => {
+                let matches = NativeInode::of(&found, true) == locator.upper_key;
+                txn.access().defer_drop(found);
+                if matches {
+                    let outcome = work.unlink_in(txn, &locator.work_name, false);
+                    if let Err(error) = outcome.status
+                        && error != VfsError::NotFound
+                    {
+                        log::warn!(
+                            "cannot remove overlay private backing {}: {error:?}",
+                            locator.work_name
+                        );
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                log::warn!(
+                    "cannot inspect overlay private backing {}: {error:?}",
+                    locator.work_name
+                );
+            }
+        }
+    }
+
+    pub(super) fn cleanup_private_backings(&self) {
+        let names: Vec<Arc<str>> = {
+            let mut set = self.private_backings.lock();
+            core::mem::take(&mut *set).into_iter().collect()
+        };
+        if names.is_empty() {
+            return;
+        }
+        let Some(work) = self.work_dir.as_ref() else {
+            return;
+        };
+        let mut txn = self.domain.write_namespace();
+        for name in names {
+            match lookup_native(txn.access(), work, &name) {
+                Ok(Some(found)) => {
+                    txn.access().defer_drop(found);
+                    let outcome = work.unlink_in(&mut txn, &name, false);
+                    if let Err(error) = outcome.status
+                        && error != VfsError::NotFound
+                    {
+                        log::warn!("cannot cleanup overlay private backing {name}: {error:?}");
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    log::warn!("cannot lookup overlay private backing {name}: {error:?}");
+                }
+            }
+        }
     }
 
     #[cfg(all(test, feature = "host-test"))]

@@ -1,7 +1,5 @@
 //! Translating physical layer effects into the merged slot effects.
 
-use alloc::{sync::Arc, vec::Vec};
-
 use axfs_ng_vfs::{
     CanonicalSlot, CreateAttr, CreateSpec, DirEntry, InstallEffect, Location, NamespaceAccess,
     NamespaceDirMutOps, NamespaceOutcome, NamespaceWrite, NodePermission, RemoveEffect,
@@ -10,7 +8,7 @@ use axfs_ng_vfs::{
 
 use super::{
     OPAQUE_MARKER_NAME, OverlayFs, WHITEOUT_DEVICE,
-    backing::{OverlayFile, upper_relative_path},
+    backing::OverlayFile,
     copy_up::Temporary,
     directory::{OverlayDir, is_opaque, is_whiteout, lookup_native},
 };
@@ -230,9 +228,7 @@ impl OverlayDir {
         }
         if let InstallEffect::Installed(entry) = &result.effect {
             let installed = Location::new(upper.mountpoint().clone(), entry.clone());
-            overlay_source
-                .owner
-                .record_upper_link_created(&self.fs, &installed);
+            overlay_source.owner.record_upper_link_created(&installed);
         }
         Ok(self.publish_install(txn.access(), &upper, name, result))
     }
@@ -385,9 +381,6 @@ impl OverlayDir {
             }
         }
 
-        let old_upper_path = (!src_entry.is_dir())
-            .then(|| upper_relative_path(&self.fs, &physical_source))
-            .flatten();
         let report = rename_native(txn, &self.fs, &upper, from, &dst_upper, to, native_options);
         let report = match report {
             Ok(report) => report,
@@ -405,11 +398,6 @@ impl OverlayDir {
         let mut status = report.status;
         let moved = matches!(report.effect.target, SlotAfter::Source)
             && matches!(report.effect.source, SlotAfter::Absent);
-        if moved && let Ok(src_file) = src_entry.downcast::<OverlayFile>() {
-            src_file
-                .owner
-                .record_upper_renamed(&self.fs, old_upper_path, &physical_source);
-        }
 
         let after_source = match report.effect.source {
             SlotAfter::Source => SlotAfter::Source,
@@ -499,21 +487,14 @@ fn discard_directory_temporary(txn: &mut NamespaceWrite<'_>, temporary: &Tempora
     temporary.discard(txn);
 }
 
-fn capture_upper_path(entry: &DirEntry) -> Option<Vec<Arc<str>>> {
-    let file = entry.downcast::<OverlayFile>().ok()?;
-    let upper = file.binding.lock().upper().cloned()?;
-    upper_relative_path(&file.fs, &upper)
-}
-
-fn retire_removed_overlay_entry(entry: &DirEntry, removed_upper_path: Option<Vec<Arc<str>>>) {
+fn retire_removed_overlay_entry(txn: &mut NamespaceWrite<'_>, entry: &DirEntry) {
     if entry.is_dir() {
         if let Ok(dir) = entry.downcast::<OverlayDir>() {
             dir.mark_removed();
         }
     } else if let Ok(file) = entry.downcast::<OverlayFile>() {
         let binding = file.binding.lock().clone();
-        file.owner
-            .record_binding_removed(&file.fs, &binding, removed_upper_path);
+        file.owner.record_binding_removed(txn, &file.fs, &binding);
     }
 }
 
@@ -559,12 +540,11 @@ impl NamespaceDirMutOps for OverlayDir {
         let Some(entry) = slot.entry() else {
             return NamespaceOutcome::rejected(RemoveEffect::Unchanged, VfsError::NotFound);
         };
-        let removed_upper_path = capture_upper_path(entry);
         let outcome = self
             .unlink_merged(txn, slot.key().as_str(), entry)
             .unwrap_or_else(|error| NamespaceOutcome::rejected(RemoveEffect::Unchanged, error));
         if matches!(outcome.effect, RemoveEffect::Removed) {
-            retire_removed_overlay_entry(entry, removed_upper_path);
+            retire_removed_overlay_entry(txn, entry);
         }
         outcome
     }
@@ -576,7 +556,6 @@ impl NamespaceDirMutOps for OverlayDir {
         target: &CanonicalSlot<'_>,
         options: RenameOptions,
     ) -> NamespaceOutcome<RenameEffect> {
-        let removed_upper_path = target.entry().and_then(capture_upper_path);
         let outcome = self
             .rename_merged(txn, source, target, options)
             .unwrap_or_else(|error| NamespaceOutcome::rejected(unchanged_rename(target), error));
@@ -587,7 +566,7 @@ impl NamespaceDirMutOps for OverlayDir {
                 .entry()
                 .is_none_or(|src| !src.ptr_eq(target_entry) && src.inode() != target_entry.inode())
         {
-            retire_removed_overlay_entry(target_entry, removed_upper_path);
+            retire_removed_overlay_entry(txn, target_entry);
         }
         outcome
     }
