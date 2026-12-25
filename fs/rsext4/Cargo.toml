@@ -231,6 +231,29 @@ proofs = ["rsext4::verification::child_index_range_result"]
 note = "extent_child_range"
 
 [[package.metadata.tgoskits.verification.properties]]
+id = "extent_tree_lookup"
+production = ["rsext4::extents_tree::parse::find_in_node_model"]
+proofs = [
+  "rsext4::extents_tree::verification::node_find_exec",
+  "rsext4::extents_tree::verification::reads_children_of",
+  "rsext4::extents_tree::verification::node_matches_model",
+  "rsext4::extents_tree::verification::model_valid",
+  "rsext4::extents_tree::verification::model_find_ok",
+]
+note = "extent_tree_lookup"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "extent_tree_range_collect"
+production = ["rsext4::extents_tree::parse::collect_runs_in_node_model"]
+proofs = [
+  "rsext4::extents_tree::verification::model_collect_runs",
+  "rsext4::extents_tree::verification::model_collect_children_prefix",
+  "rsext4::extents_tree::verification::clipped_runs",
+  "rsext4::extents_tree::verification::clipped_run_value",
+]
+note = "extent_tree_range_collect"
+
+[[package.metadata.tgoskits.verification.properties]]
 id = "extent_prepare_mode"
 production = [
   "rsext4::extents_tree::convert::SplitMode::expected_unwritten",
