@@ -143,6 +143,23 @@ IVSHMEM Zephyr latency echo pass frame_bytes=48 echoes=1200 mode=latency
 
 验收需要按顺序看到准备标记、模式行、统计行、Linux 的 `PASS` 行、包装脚本的退出标记和 Zephyr 的结束行。`echoes` 等于预热与测量轮数之和（默认 1200）。`IVSHMEM_LATENCY_DONE` 是程序在 `PASS` 行之后打印的哨兵行，用于在客户机日志里标出测量结束；脱离 VM 1 的前缀用的是它后面的退出标记行，两者顺序固定。板级 TOML 还覆盖客户机启动失败、根设备等待、段错误、`CONFIG_MAX_XLAT_TABLES` 不足、准备阶段失败以及两端基准 `FAIL`。Zephyr 回显的逐字段正确性由 Linux 侧校验保证，Zephyr 结束行只确认回显计数与结束状态。
 
+完整板测通过后，需要分项定位时，可按下列三个入口单独验证。三项入口分别覆盖 Linux 侧 Rust 行为、公共 C ABI 契约和 AxVisor 上的 Zephyr 板端流程。
+
+1. **Linux Rust 单测**：`apps/linux/ivshmem/message-peer` 的 `ffi.rs` 与 `ivshmem.rs` 包含通知开关及轮询行为的 `#[cfg(test)]` 用例。该包当前不在 `scripts/test/std_crates.csv` 白名单中，`cargo xtask test --since <REF>` 不会选中它；按 `update-std-tests` 流程纳入白名单后，用 `cargo xtask test --since <REF>` 或完整白名单 `cargo xtask test` 执行，不能用 Clippy 替代行为测试。
+
+2. **公共 C ABI 契约**：按 [`ivshmem_abi_contract.c`](../../../../apps/linux/ivshmem/message-peer/tests/ivshmem_abi_contract.c) 文件头的编译参数，从仓库根目录使用完整测试源路径，并通过带引号的环境变量指定与当前 Linux 主机同架构的静态库文件；交叉编译出的异构目标静态库不能直接链接运行。产物运行后输出 `ivshmem C ABI contract pass` 表示符号和空句柄错误语义通过：
+
+   ```sh
+   IVSHMEM_STATIC_LIB=/path/to/liblinux_ivshmem.a
+   cc -std=c11 -Wall -Wextra -Werror \
+     -Iapps/common/ivshmem/include \
+     apps/linux/ivshmem/message-peer/tests/ivshmem_abi_contract.c \
+     "$IVSHMEM_STATIC_LIB" -o ivshmem-abi-contract
+   ./ivshmem-abi-contract
+   ```
+
+3. **Zephyr 板测**：沿用本节已有的 AxVisor 板测入口，不另建独立启动命令。单独运行 Zephyr 延迟用例使用 `cargo xtask axvisor test board --board orangepi-5-plus --test-case ivshmem-latency --board-type OrangePi-5-Plus`；需要同时覆盖两个用例时使用合并的 `--test-case ivshmem-benchmark,ivshmem-latency` 命令。板级结束行 `IVSHMEM Zephyr latency echo pass` 确认 Zephyr 侧完成 hello、1200 次回显和关闭握手。
+
 ## 4. 指标口径
 
 探针与回显各是一条 48 字节记录，同一时刻只允许一条在途，Linux 用 `timeout_ms = 0` 的忙等发送与接收，避免库内等待睡眠进入计时窗口。单次耗时 `dt` 取 `CLOCK_MONOTONIC_RAW` 在发送前的读数到逐字段校验通过后的读数之差，包含发送、Zephyr 回显、Linux 接收和校验。预热轮次不计入统计，只用于建立会话与缓存。
@@ -153,7 +170,7 @@ IVSHMEM Zephyr latency echo pass frame_bytes=48 echoes=1200 mode=latency
 
 协议状态（会话头、代际、`tx_tail`/`rx_head`、信用与载荷）全在 BAR2 共享内存里，BAR2 由 Stage-2 直映，读写不陷入；AxVisor 的 ivshmem 设备在门铃写时只更新两端的 BAR0 镜像寄存器与 MSI-X 待决位，不修改共享内存，宿主也不依赖门铃推进任何状态。因此两侧只要都不发门铃、都改成轮询共享内存，往返就只剩共享内存的读写。
 
-本用例通过公共 ABI 新增的开关（[`ivshmem_set_notify`](../../../../apps/common/ivshmem/include/ivshmem.h)）实现这一点：连接默认开启通知，保持所有既有应用的行为；调用 `ivshmem_set_notify(conn, 0)` 之后，该连接在 `send`/`recv`/`write_shared`/`read_shared`/`close` 路径上既不写对端门铃，也不再读写 BAR0 的事件状态与清除寄存器。两个延迟程序都在 `ivshmem_open_peer` 成功后立刻调用该函数关闭通知。
+本用例通过公共 ABI 新增的开关（[`ivshmem_set_notify`](../../../../apps/common/ivshmem/include/ivshmem.h)）实现这一点：连接默认开启通知，保持所有既有应用的行为；调用 `ivshmem_set_notify(conn, 0)` 之后，该连接在 `send`/`recv`/`write_shared`/`read_shared`/`close` 路径上不再写对端门铃；延迟用例使用 MessageLanes 轮询 profile，因此这些路径也不再读写 BAR0 的事件状态与清除寄存器。两个延迟程序都在 `ivshmem_open_peer` 成功后立刻调用该函数关闭通知。
 
 边界要说清三点。其一，**打开连接这一步仍然带通知**：`ivshmem_open_peer` 发布会话时会各写一次门铃，开关只能对已打开的连接生效，所以模式行与统计行里的 `notify=poll` 描述的是打开之后的所有传输。其二，**两侧必须同时静默**：一侧关掉通知而另一侧还在等中断，等待方永远不会被唤醒，只会一直等到超时；对端关闭会话、会话失效这些事件同样写在共享会话状态里，轮询就能观察为 `-EPIPE`，不需要门铃。其三，**hello 等待与计时轮询不同**：Linux 在打印模式行前调用 `wait_for_hello()`，每次 `ivshmem_recv` 都传入 `timeout_ms = 1000` 作为单次有界等待，并由外层 60 秒截止时间兜底；进入 `exchange_probe()` 后，`send_until()` 与 `recv_until()` 才固定使用 `timeout_ms = 0` 的忙等轮询，使发送、Zephyr 回显接收和逐字段校验全部落在 `CLOCK_MONOTONIC_RAW` 计时窗口内。
 

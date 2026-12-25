@@ -77,6 +77,13 @@ cargo xtask axvisor test board \
   --board-type OrangePi-5-Plus
 ```
 
+性能清单把本用例与 [延迟基准](../ivshmem-latency/README.md) 合并成同一个板卡 check（`test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem`）：清单中的单个 `[[check.suite]]` 在 `orangepi-5-plus` 板卡下同时登记 `board-orangepi-5-plus/ivshmem-benchmark` 与 `board-orangepi-5-plus/ivshmem-latency`。需要与延迟用例共享一次上板时，从 TGOSKits 仓库根目录运行：
+
+```sh
+cargo xtask axvisor test board \
+  --board orangepi-5-plus --test-case ivshmem-benchmark,ivshmem-latency
+```
+
 任务等待 Linux 自动登录，检查 `uname -r` 为板级 TOML 记录的 release，确认模块和程序可用，通过 `sudo -n` 加载 `ivshmem.ko` 并等待 `/dev/tgos-ivshmem-*` 出现。随后测试启动 VM 2，再运行 `/guest/ivshmem/benchmark/linux/ivshmem-linux-bench`。
 
 准备成功标记包含实际内核 release 和 PCI 地址，运行结果给出每档成功操作的平均带宽及累计传输计数。示例使用占位符，实际值以归档、板级 TOML 和本次日志为准。
