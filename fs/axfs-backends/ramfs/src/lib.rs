@@ -795,6 +795,9 @@ impl NodeOps for MemoryNode {
             NodeContent::Dir(dir) => metadata.size = dir.entries.lock_irqsave().len() as u64,
             _ => metadata.size = self.inode.file_len(),
         }
+        // Update blocks to reflect actual storage usage in 512-byte units
+        // st_blocks is defined as number of 512-byte blocks allocated
+        metadata.blocks = metadata.size.div_ceil(512);
         Ok(metadata)
     }
 
