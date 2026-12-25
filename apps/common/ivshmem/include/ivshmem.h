@@ -244,11 +244,15 @@ int ivshmem_read_shared(struct ivshmem *connection, int32_t timeout_ms,
  * Every connection starts with notifications enabled, which is the behaviour
  * existing applications rely on: an operation that publishes progress writes
  * the peer doorbell, and the receiving side consumes the endpoint event status
- * before it looks at the shared rings. Passing zero disables both for this
- * connection, so send, receive, the shared payload calls, and close never
- * write the peer doorbell and never read or clear the endpoint event status
- * registers. The records themselves still travel through the same shared
- * memory rings; only the notification path is removed.
+ * before it looks at the shared rings. Passing zero stops later send, receive,
+ * shared payload, and close operations on this connection from writing the
+ * peer doorbell. These operations are guaranteed not to read or clear endpoint
+ * event status registers only on polling profiles, such as message-lane
+ * profiles, or when an operation that waits for peer progress uses
+ * timeout_ms == 0. On an interrupt-driven two-peer profile, a call with
+ * timeout_ms > 0 can still wait for and clear an endpoint event after
+ * notifications are disabled. The records still travel through the same
+ * shared memory rings; the shared-memory protocol is unchanged.
  *
  * With notifications disabled the caller owns peer progress. The remote end
  * must be able to observe the shared rings without being woken, so both ends
@@ -264,8 +268,8 @@ int ivshmem_read_shared(struct ivshmem *connection, int32_t timeout_ms,
  * first call that follows it, and it may be changed again at any time.
  *
  * @param connection Live connection from ivshmem_open() or ivshmem_open_peer().
- * @param enabled    Zero disables peer doorbells and endpoint event handling
- *                   for this connection; any other value enables them.
+ * @param enabled    Zero disables peer doorbells for this connection; any
+ *                   other value enables them.
  * @return 0 on success, -EINVAL for a NULL connection, or -EOPNOTSUPP when the
  *         backend cannot switch its notification path.
  */
