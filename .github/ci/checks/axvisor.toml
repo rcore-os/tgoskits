@@ -222,6 +222,11 @@ command = "cargo xtask axvisor test board --board asus-nuc15crh-linux"
 kind = "axvisor-board"
 board = "asus-nuc15crh-linux"
 
+# Keep this check disabled: the legacy CI environment has no D3 board
+# registered, so enabling it currently fails board allocation with HTTP 404.
+# Uncomment only after migrating the board service and confirming D3 is
+# available; until then run the D3 suite manually as documented in its README.
+
 # [[check]]
 # id = "test-axvisor-self-hosted-board-tianhong-minipc-d3-linux"
 # impact_targets = ["axvisor:x86_64"]
