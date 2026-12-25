@@ -389,6 +389,35 @@ proofs = [
 note = "memory_set_find_free_area_matches_gap_index"
 
 [[package.metadata.tgoskits.verification.properties]]
+id = "memory_set_find_free_area_matches_direct_enumeration"
+production = ["ax_memory_set::set::MemorySet::find_free_area"]
+proofs = [
+    "ax_memory_set::verification::find_free_area_matches_areas",
+    "ax_memory_set::verification::areas_free_candidate",
+    "ax_memory_set::verification::areas_cover",
+    "ax_memory_set::verification::numeric_max_addr",
+    "ax_memory_set::verification::lemma_find_free_area_matches_areas",
+    "ax_memory_set::set::MemorySet::view_areas",
+    "ax_memory_set::set::MemorySet::view_ok",
+    "ax_memory_set::gaps::gap_index_free",
+    "ax_memory_set::gaps::verification::request_is_valid",
+    "ax_memory_set::gaps::index_verification::gap_index_find_returns_lowest_candidate",
+    "ax_memory_set::gaps::index_verification::index_pointwise_candidate",
+    "ax_memory_set::gaps::index_verification::lemma_index_candidate_matches_pointwise_free",
+    "ax_memory_set::gaps::index_verification::lemma_link_candidate_interval",
+    "ax_memory_set::gaps::index_verification::lemma_link_interval_is_candidate",
+    "ax_memory_set::gaps::index_verification::lemma_covering_interval",
+    "ax_memory_set::gaps::index_verification::lemma_points_below_member",
+    "ax_memory_set::gaps::index_verification::lemma_ordered_intervals_relation",
+    "ax_memory_set::gaps::index_verification::lemma_contains_point_covered",
+]
+note = "memory_set_find_free_area_matches_direct_enumeration"
+witnesses = [
+    "ax_memory_set::verification::witness_unmap_crosses_gap_contiguous",
+    "ax_memory_set::verification::witness_extend_rollback_boundary",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
 id = "memory_set_insert_prepared_area"
 production = ["ax_memory_set::set::MemorySet::insert_prepared_area"]
 proofs = [

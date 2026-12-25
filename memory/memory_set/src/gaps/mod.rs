@@ -18,6 +18,8 @@ mod verification;
 
 use search::GapSearch;
 use tree::{GapNode, Link};
+#[cfg(verus_only)]
+pub(crate) use verification::request_is_valid;
 
 #[cfg_attr(feature = "verus", verus_verify)]
 #[derive(Clone)]

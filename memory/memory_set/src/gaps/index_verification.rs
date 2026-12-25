@@ -444,6 +444,22 @@ pub(crate) open spec fn gap_index_find_returns_lowest_candidate(
     }
 }
 
+pub(crate) open spec fn index_pointwise_candidate(
+    root: &Link,
+    tail_start: usize,
+    lower: usize,
+    upper: usize,
+    size: usize,
+    align: usize,
+    start: int,
+) -> bool {
+    &&& lower as int <= start
+    &&& start + size as int <= upper as int
+    &&& start % (align as int) == 0
+    &&& forall|x: int| range_covers(start, start + size as int, x)
+        ==> #[trigger] index_free(root, tail_start, x)
+}
+
 // ---------------------------------------------------------------------------
 // Update semantics and preconditions
 // ---------------------------------------------------------------------------
@@ -2055,6 +2071,144 @@ pub(crate) proof fn lemma_contains_point_covered(
                 lemma_contains_point_covered(&node.right, s, e, x);
             }
         }
+    }
+}
+
+proof fn lemma_link_candidate_interval(
+    link: &Link,
+    lower: usize,
+    upper: usize,
+    size: usize,
+    align: usize,
+    start: int,
+) -> (interval: (int, int))
+    requires
+        size > 0,
+        link_candidate(link, lower, upper, size, align, start),
+    ensures
+        link_contains_interval(link, interval.0, interval.1),
+        lower as int <= start,
+        start + size as int <= upper as int,
+        start % (align as int) == 0,
+        interval.0 <= start,
+        start + size as int <= interval.1,
+    decreases link,
+{
+    match link {
+        None => {
+            assert(false);
+            (0, 0)
+        }
+        Some(node) => {
+            if node_candidate(node, lower, upper, size, align, start) {
+                lemma_node_candidate_bounds(node, lower, upper, size, align, start);
+                (node.range.start as int, node.range.end as int)
+            } else if link_candidate(&node.left, lower, upper, size, align, start) {
+                lemma_link_candidate_interval(&node.left, lower, upper, size, align, start)
+            } else {
+                lemma_link_candidate_interval(&node.right, lower, upper, size, align, start)
+            }
+        }
+    }
+}
+
+proof fn lemma_link_interval_is_candidate(
+    link: &Link,
+    interval_start: int,
+    interval_end: int,
+    lower: usize,
+    upper: usize,
+    size: usize,
+    align: usize,
+    start: int,
+)
+    requires
+        link_contains_interval(link, interval_start, interval_end),
+        lower as int <= start,
+        start + size as int <= upper as int,
+        start % (align as int) == 0,
+        interval_start <= start,
+        start + size as int <= interval_end,
+    ensures
+        link_candidate(link, lower, upper, size, align, start),
+    decreases link,
+{
+    match link {
+        None => {},
+        Some(node) => {
+            if node.range.start as int == interval_start && node.range.end as int == interval_end {
+                assert(node_candidate(node, lower, upper, size, align, start));
+            } else if link_contains_interval(&node.left, interval_start, interval_end) {
+                lemma_link_interval_is_candidate(
+                    &node.left, interval_start, interval_end, lower, upper, size, align, start,
+                );
+            } else {
+                lemma_link_interval_is_candidate(
+                    &node.right, interval_start, interval_end, lower, upper, size, align, start,
+                );
+            }
+        }
+    }
+}
+
+/// The stored intervals describe every contiguous free span, not just its individual bytes.
+pub(crate) proof fn lemma_index_candidate_matches_pointwise_free(
+    root: &Link,
+    tail_start: usize,
+    lower: usize,
+    upper: usize,
+    size: usize,
+    align: usize,
+    start: int,
+)
+    requires
+        index_ok(root, tail_start),
+        size > 0,
+    ensures
+        index_candidate(root, tail_start, lower, upper, size, align, start)
+            <==> index_pointwise_candidate(root, tail_start, lower, upper, size, align, start),
+{
+    let end = start + size as int;
+    if index_candidate(root, tail_start, lower, upper, size, align, start) {
+        if link_candidate(root, lower, upper, size, align, start) {
+            let (s, e) = lemma_link_candidate_interval(root, lower, upper, size, align, start);
+            assert forall|x: int| range_covers(start, end, x)
+                implies #[trigger] index_free(root, tail_start, x)
+            by {
+                lemma_contains_point_covered(root, s, e, x);
+            };
+        } else {
+            assert forall|x: int| range_covers(start, end, x)
+                implies #[trigger] index_free(root, tail_start, x)
+            by {};
+        }
+        assert(index_pointwise_candidate(root, tail_start, lower, upper, size, align, start));
+    }
+
+    if index_pointwise_candidate(root, tail_start, lower, upper, size, align, start) {
+        assert(range_covers(start, end, start));
+        assert(index_free(root, tail_start, start));
+        if tail_start as int <= start {
+            assert(super::verification::in_gap_candidate(
+                lower, upper, tail_start, usize::MAX, size, align, start,
+            ));
+        } else {
+            assert(link_covers(root, start));
+            let (s, e) = lemma_covering_interval(root, start);
+            if e < end {
+                // The right endpoint is not in this gap, in any other gap,
+                // or in the strictly separated tail.
+                lemma_points_below_member(root, s, e, tail_start as int);
+                assert(range_covers(start, end, e));
+                assert(index_free(root, tail_start, e));
+                assert(link_covers(root, e));
+                let (other_s, other_e) = lemma_covering_interval(root, e);
+                lemma_ordered_intervals_relation(root, s, e, other_s, other_e);
+                assert(false);
+            }
+            lemma_link_interval_is_candidate(root, s, e, lower, upper, size, align, start);
+        }
+        assert(index_candidate(root, tail_start, lower, upper, size, align, start));
     }
 }
 

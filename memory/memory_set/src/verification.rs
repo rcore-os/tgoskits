@@ -6,9 +6,13 @@ use crate::{MappingBackend, MemoryArea};
 
 verus! {
 
-use ax_memory_addr::verification::addr_to_usize;
+use ax_memory_addr::verification::{addr_to_usize, addr_usize};
 use vstd::map::Map;
 use vstd::std_specs::cmp::{OrdSpec, PartialEqSpec, PartialOrdSpec};
+
+use crate::gaps::{
+    GapIndex, gap_index_free, gap_index_ok, index_verification as iv, request_is_valid,
+};
 
 broadcast use {
     vstd::map::group_map_lemmas,
@@ -247,6 +251,122 @@ pub(crate) open spec fn find_free_area_matches_gap_index<B: MappingBackend>(
     )
 }
 
+/// Placement of a valid request. Mathematical addition keeps overflow from
+/// making an out-of-domain suffix look empty.
+pub open spec fn areas_free_candidate<B: MappingBackend>(
+    areas: Map<B::Addr, MemoryArea<B>>,
+    lower: usize,
+    upper: usize,
+    size: usize,
+    align: usize,
+    start: int,
+) -> bool {
+    &&& lower as int <= start
+    &&& start + size as int <= upper as int
+    &&& start % (align as int) == 0
+    &&& forall|x: int| #![trigger areas_cover(areas, x)]
+        start <= x < start + size as int ==> !areas_cover(areas, x)
+}
+
+/// First fit in the complement of the published areas, independently of the gap index.
+pub open spec fn find_free_area_matches_areas<B: MappingBackend>(
+    areas: Map<B::Addr, MemoryArea<B>>,
+    hint: B::Addr,
+    size: usize,
+    limit: ax_memory_addr::AddrRange<B::Addr>,
+    align: usize,
+    ret: Option<B::Addr>,
+) -> bool {
+    let lower = numeric_max_addr(hint, limit.start);
+    let upper = addr_usize(limit.end);
+    if request_is_valid(lower, upper, size, align) {
+        match ret {
+            Some(addr) => {
+                let start = addr_to_usize(addr);
+                &&& areas_free_candidate(areas, lower, upper, size, align, start)
+                &&& forall|y: int| #[trigger] areas_free_candidate(areas, lower, upper, size, align, y)
+                    ==> start <= y
+            },
+            None => forall|y: int| #![trigger areas_free_candidate(areas, lower, upper, size, align, y)]
+                !areas_free_candidate(areas, lower, upper, size, align, y),
+        }
+    } else {
+        ret is None
+    }
+}
+
+pub(crate) proof fn lemma_find_free_area_matches_areas<B: MappingBackend>(
+    gaps: &GapIndex,
+    areas: Map<B::Addr, MemoryArea<B>>,
+    hint: B::Addr,
+    size: usize,
+    limit: ax_memory_addr::AddrRange<B::Addr>,
+    align: usize,
+    ret: Option<B::Addr>,
+)
+    requires
+        gap_index_ok(gaps),
+        forall|x: int| 0 <= x < usize::MAX as int ==> (
+            #[trigger] gap_index_free(gaps, x) <==> !areas_cover(areas, x)
+        ),
+        find_free_area_matches_gap_index::<B>(gaps, hint, size, limit, align, ret),
+    ensures
+        find_free_area_matches_areas(areas, hint, size, limit, align, ret),
+{
+    let lower = numeric_max_addr(hint, limit.start);
+    let upper = addr_usize(limit.end);
+    if !request_is_valid(lower, upper, size, align) {
+        assert(ret is None);
+        return;
+    }
+
+    let root = &gaps.root;
+    let tail = gaps.tail_start;
+    assert forall|y: int| #[trigger] areas_free_candidate(areas, lower, upper, size, align, y)
+        <==> iv::index_candidate(root, tail, lower, upper, size, align, y)
+    by {
+        iv::lemma_index_candidate_matches_pointwise_free(root, tail, lower, upper, size, align, y);
+        if iv::index_pointwise_candidate(root, tail, lower, upper, size, align, y) {
+            assert forall|x: int| #![trigger areas_cover(areas, x)]
+                y <= x < y + size as int implies !areas_cover(areas, x)
+            by {
+                assert(0 <= x < usize::MAX as int);
+                assert(iv::range_covers(y, y + size as int, x));
+                assert(iv::index_free(root, tail, x));
+                assert(gap_index_free(gaps, x));
+            };
+        }
+        if areas_free_candidate(areas, lower, upper, size, align, y) {
+            assert forall|x: int| iv::range_covers(y, y + size as int, x)
+                implies #[trigger] iv::index_free(root, tail, x)
+            by {
+                assert(0 <= x < usize::MAX as int);
+                assert(!areas_cover(areas, x));
+                assert(gap_index_free(gaps, x));
+            };
+        }
+    };
+
+    match ret {
+        Some(addr) => {
+            let start = addr_to_usize(addr);
+            assert(iv::index_candidate(root, tail, lower, upper, size, align, start));
+            assert(areas_free_candidate(areas, lower, upper, size, align, start));
+            assert forall|y: int| #[trigger] areas_free_candidate(areas, lower, upper, size, align, y)
+                implies start <= y
+            by {
+                assert(iv::index_candidate(root, tail, lower, upper, size, align, y));
+            };
+        },
+        None => {
+            assert forall|y: int| #[trigger] areas_free_candidate(areas, lower, upper, size, align, y)
+                implies false
+            by {
+                assert(iv::index_candidate(root, tail, lower, upper, size, align, y));
+            };
+        },
+    }
+}
 
 #[verifier::prophetic]
 pub open spec fn virt_addr_memory_set_contracts() -> bool {
@@ -305,8 +425,20 @@ pub proof fn witness_unmap_crosses_gap_contiguous() {
         assert(area_covers_value(&new[8usize], 9));
     };
     assert(crate::set::unmap_areas_result(old, new, 3, 8));
-    assert(witness_interval_covers(1, 3, 1));
-    assert(witness_interval_covers(8, 10, 9));
+    let limit = ax_memory_addr::AddrRange { start: 1usize, end: 10usize };
+    // The old hole and both released fragments must form one five-byte fit.
+    assert(request_is_valid(1, 10, 5, 1)) by (compute);
+    assert(areas_free_candidate(new, 1, 10, 5, 1, 3));
+    assert forall|y: int| #[trigger] areas_free_candidate(new, 1, 10, 5, 1, y)
+        implies 3 <= y
+    by {
+        if y < 3 {
+            assert(area_covers_value(&new[1usize], y));
+            assert(areas_cover(new, y));
+            assert(!areas_cover(new, y));
+        }
+    };
+    assert(find_free_area_matches_areas::<WitnessBackend>(new, 1usize, 5, limit, 1, Some(3usize)));
 }
 
 pub proof fn witness_extend_rollback_boundary() {
@@ -347,6 +479,44 @@ pub proof fn witness_extend_rollback_boundary() {
     assert(areas_well_formed(before));
     assert(areas_well_formed(extended));
     assert(areas_well_formed(rolled_back));
+    // Growing a third page would overlap the next area instead of just touching it.
+    assert(before.dom().contains(0x5000usize));
+    assert(before[0x5000usize] == a5);
+    assert(area_overlaps_range(&before[0x5000usize], 0x3000, 0x6000));
+    assert(areas_overlap_range(before, 0x3000, 0x6000));
+    let limit = ax_memory_addr::AddrRange { start: 0x1000usize, end: 0x7000usize };
+    assert(request_is_valid(0x1000, 0x7000, 0x2000, 0x1000)) by (compute);
+    assert forall|y: int| #[trigger] areas_free_candidate(
+        extended, 0x1000, 0x7000, 0x2000, 0x1000, y,
+    ) implies false by {
+        if y < 0x5000 {
+            assert(extended.dom().contains(0x1000usize));
+            assert(area_covers_value(&extended[0x1000usize], y));
+            assert(areas_cover(extended, y));
+        } else {
+            assert(extended.dom().contains(0x5000usize));
+            assert(extended[0x5000usize] == a5);
+            assert(area_covers_value(&extended[0x5000usize], y));
+            assert(areas_cover(extended, y));
+        }
+        assert(!areas_cover(extended, y));
+    };
+    assert(find_free_area_matches_areas::<WitnessBackend>(
+        extended, 0x1000usize, 0x2000, limit, 0x1000, None,
+    ));
+    assert(areas_free_candidate(rolled_back, 0x1000, 0x7000, 0x2000, 0x1000, 0x3000));
+    assert forall|y: int| #[trigger] areas_free_candidate(
+        rolled_back, 0x1000, 0x7000, 0x2000, 0x1000, y,
+    ) implies 0x3000 <= y by {
+        if y < 0x3000 {
+            assert(area_covers_value(&rolled_back[0x1000usize], y));
+            assert(areas_cover(rolled_back, y));
+            assert(!areas_cover(rolled_back, y));
+        }
+    };
+    assert(find_free_area_matches_areas::<WitnessBackend>(
+        rolled_back, 0x1000usize, 0x2000, limit, 0x1000, Some(0x3000usize),
+    ));
 }
 
 pub proof fn witness_metadata_middle_replacement() {

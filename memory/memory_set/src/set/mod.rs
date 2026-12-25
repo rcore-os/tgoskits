@@ -433,18 +433,14 @@ impl<B: MappingBackend> MemorySet<B> {
 
     /// Finds a free area that can accommodate the given size.
     ///
-    /// The search starts from the given `hint` address, and the area should be
-    /// within the given `limit` range.
-    ///
-    /// # Notes
-    /// The `align` parameter specifies the alignment of the start address and
-    /// the size of the area. The start address of the resulting area will
-    /// be aligned to this value. Also, the size of the area must be a multiple
-    /// of this value.
+    /// The search starts at `max(hint, limit.start)` and treats `limit.end`
+    /// as exclusive. `align` must be a nonzero power of two, and `size` must
+    /// be a positive multiple of `align`.
     ///
     /// # Returns
-    /// Returns the start address of the free area. Returns `None` if no such
-    /// area is found.
+    /// Returns the lowest aligned start whose entire range is outside the
+    /// published areas. Returns `None` if the request is invalid or no range
+    /// fits.
     #[cfg_attr(
         feature = "verus",
         verus_spec(
@@ -453,6 +449,10 @@ impl<B: MappingBackend> MemorySet<B> {
             ensures
                 #[verifier::proof_note("memory_set_find_free_area_matches_gap_index")]
                 self.view_find_free_area_matches(hint, size, limit, align, ret),
+                #[verifier::proof_note("memory_set_find_free_area_matches_direct_enumeration")]
+                crate::verification::find_free_area_matches_areas(
+                    self.view_areas(), hint, size, limit, align, ret,
+                ),
         )
     )]
     pub fn find_free_area(
@@ -501,6 +501,9 @@ impl<B: MappingBackend> MemorySet<B> {
                 None => None,
             } == found);
             assert(self.view_find_free_area_matches(hint, size, limit, align, result));
+            crate::verification::lemma_find_free_area_matches_areas(
+                &self.gaps, self.view_areas(), hint, size, limit, align, result,
+            );
         }
         result
     }
