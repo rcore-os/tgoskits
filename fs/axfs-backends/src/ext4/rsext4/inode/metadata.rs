@@ -97,8 +97,8 @@ impl NodeOps for Inode {
         Some(self)
     }
 
-    fn shared_inode_lock(&self) -> Option<InodeLock> {
-        Some(self.lifetime.mutation_lock().clone())
+    fn metadata_lock(&self) -> Option<&InodeLock> {
+        Some(self.lifetime.mutation_lock())
     }
 }
 

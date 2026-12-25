@@ -214,7 +214,7 @@ impl NodeOps for ProcNode {
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()>;
     fn filesystem(&self) -> &dyn FilesystemOps;
     fn sync(&self, data_only: bool) -> VfsResult<()>;
-    fn shared_inode_lock(&self) -> Option<axfs_ng_vfs::InodeLock>;
+    fn metadata_lock(&self) -> Option<&axfs_ng_vfs::InodeLock>;
 
     fn inode(&self) -> u64 {
         self.inode
@@ -247,7 +247,7 @@ impl NodeOps for ProcFileNode {
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()>;
     fn filesystem(&self) -> &dyn FilesystemOps;
     fn sync(&self, data_only: bool) -> VfsResult<()>;
-    fn shared_inode_lock(&self) -> Option<axfs_ng_vfs::InodeLock>;
+    fn metadata_lock(&self) -> Option<&axfs_ng_vfs::InodeLock>;
 
     fn len(&self) -> VfsResult<u64> {
         self.inner.len()

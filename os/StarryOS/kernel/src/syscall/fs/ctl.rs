@@ -807,8 +807,8 @@ pub fn sys_fchownat(
         .into_file()
         .ok_or(StarryError::BadFileDescriptor)?;
 
-    loc.with_inode_lock(|guard| {
-        let meta = loc.metadata()?;
+    loc.with_metadata_transaction(|tx| {
+        let meta = tx.metadata()?;
 
         // Permission checks following Linux semantics:
         // - Changing the file owner (uid) requires CAP_CHOWN.
@@ -853,15 +853,12 @@ pub fn sys_fchownat(
 
         let uid = if uid == -1 { meta.uid } else { uid as _ };
         let gid = if gid == -1 { meta.gid } else { gid as _ };
-        loc.update_metadata_locked(
-            guard,
-            MetadataUpdate {
-                owner: Some((uid, gid)),
-                mode: Some(mode),
-                ctime: Some(current_file_time()),
-                ..Default::default()
-            },
-        )?;
+        tx.update(MetadataUpdate {
+            owner: Some((uid, gid)),
+            mode: Some(mode),
+            ctime: Some(current_file_time()),
+            ..Default::default()
+        })?;
         Ok(0)
     })
 }
@@ -906,22 +903,19 @@ pub fn sys_fchmodat(
 fn chmod_location(current: &UserTaskRef, loc: Location, mode: u32) -> StarryResult<isize> {
     let cred = current.as_thread().cred();
     // Only the file owner or a process with CAP_FOWNER may change mode bits.
-    loc.with_inode_lock(|guard| {
+    loc.with_metadata_transaction(|tx| {
         if !cred.has_cap_fowner() {
-            let meta = loc.metadata()?;
+            let meta = tx.metadata()?;
             if cred.fsuid != meta.uid {
                 return Err(StarryError::OperationNotPermitted);
             }
         }
 
-        loc.update_metadata_locked(
-            guard,
-            MetadataUpdate {
-                mode: Some(NodePermission::from_bits_truncate(mode as u16)),
-                ctime: Some(current_file_time()),
-                ..Default::default()
-            },
-        )?;
+        tx.update(MetadataUpdate {
+            mode: Some(NodePermission::from_bits_truncate(mode as u16)),
+            ctime: Some(current_file_time()),
+            ..Default::default()
+        })?;
         Ok(0)
     })
 }

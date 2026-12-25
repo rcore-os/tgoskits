@@ -1098,41 +1098,66 @@ impl Mountpoint {
     }
 }
 
-/// Inode-scoped sleeping mutex serializing logical metadata updates.
-/// Shared by every directory entry of one inode; mirrors Linux `inode_lock`.
-#[derive(Clone)]
-pub struct InodeLock(Arc<ax_sync::Mutex<()>>);
+/// Inode-owned sleeping mutex serializing logical metadata transactions.
+///
+/// Backends store one `InodeLock` inside their canonical inode owner (for
+/// example `ramfs::Inode`, ext4 `InodeAccessState`, overlay `InodeOwner`,
+/// [`crate::tree::SimpleFsNode`], or a proven single-dentry owner) and expose
+/// it by reference via [`NodeOps::metadata_lock`].
+///
+/// # Lock Ordering
+///
+/// Always acquire `InodeLock` via [`Location::with_metadata_transaction`]
+/// **before** any namespace copy-up lock, backend backing/content lock,
+/// operation admission guard, or filesystem-wide mutex:
+///
+/// `inode transaction -> namespace (overlay copy-up) -> backing/content -> admission -> fs`
+///
+/// Callbacks running inside a metadata transaction must not re-enter
+/// [`Location::with_metadata_transaction`] on the same inode and must never
+/// acquire this sleeping lock from an atomic or IRQ-disabled context.
+pub struct InodeLock(ax_sync::Mutex<()>);
 
-/// Proof of holding one [`InodeLock`], passed to locked metadata updates.
-pub struct InodeMetadataGuard<'a> {
-    mutex: &'a ax_sync::Mutex<()>,
+/// Scoped RAII transaction bound to one [`Location`]'s [`InodeLock`].
+///
+/// Obtained exclusively inside [`Location::with_metadata_transaction`]. Cannot
+/// be moved across locations or used outside the callback scope, and releases
+/// the inode lock automatically on every normal return or early error exit.
+pub struct MetadataTransaction<'a> {
+    location: &'a Location,
     _guard: ax_sync::MutexGuard<'a, ()>,
 }
 
+impl MetadataTransaction<'_> {
+    /// Reads the inode's current metadata snapshot while holding its lock.
+    pub fn metadata(&self) -> VfsResult<Metadata> {
+        self.location.metadata()
+    }
+
+    /// Applies `update` to the locked inode's storage metadata.
+    ///
+    /// Mount and filesystem read-only checks have already been enforced when
+    /// entering [`Location::with_metadata_transaction`].
+    pub fn update(&mut self, update: MetadataUpdate) -> VfsResult<()> {
+        self.location.entry.apply_metadata_raw(update)
+    }
+}
+
 impl InodeLock {
-    /// Creates a new inode-scoped sleeping mutex.
-    pub fn new() -> Self {
-        Self(Arc::new(ax_sync::Mutex::new(())))
+    /// Creates a new inode-owned metadata lock.
+    #[track_caller]
+    pub const fn new() -> Self {
+        Self(ax_sync::Mutex::new(()))
     }
 
-    fn lock(&self) -> InodeMetadataGuard<'_> {
-        InodeMetadataGuard {
-            mutex: &self.0,
-            _guard: self.0.lock(),
-        }
-    }
-
-    fn ptr_eq_guard(&self, guard: &InodeMetadataGuard<'_>) -> bool {
-        core::ptr::eq(Arc::as_ptr(&self.0), guard.mutex)
-    }
-
-    #[cfg(test)]
-    fn ptr_eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+    #[track_caller]
+    pub(crate) fn lock(&self) -> ax_sync::MutexGuard<'_, ()> {
+        self.0.lock()
     }
 }
 
 impl Default for InodeLock {
+    #[track_caller]
     fn default() -> Self {
         Self::new()
     }
@@ -1264,56 +1289,50 @@ impl Location {
         self.entry.ptr_eq(&self.mountpoint.root)
     }
 
-    /// Returns the inode-scoped sleeping lock serializing logical metadata
-    /// updates for this location's inode.
+    /// Runs `f` inside a serialized metadata transaction bound to this
+    /// location's inode-owned [`InodeLock`].
     ///
-    /// Ownership resolution order:
-    /// 1. [`NodeOps::shared_inode_lock`] when the backend already owns shared
-    ///    inode state outside `inode_user_data` (such as ext4 `InodeLifetime`
-    ///    or [`crate::tree::SimpleFsNode`]).
-    /// 2. `entry.user_data()`, which uses [`NodeOps::inode_user_data`] when
-    ///    implemented by the backend (such as `ramfs` and `overlayfs` files).
+    /// Returns [`VfsError::ReadOnlyFilesystem`] when the mount or filesystem is
+    /// effectively read-only, or [`VfsError::OperationNotSupported`] when the
+    /// underlying node does not expose an inode-owned [`InodeLock`] via
+    /// [`NodeOps::metadata_lock`].
     ///
-    /// Falling back to the `DirEntry`-local `user_data` slot is only valid for
-    /// backends whose live inodes have a single canonical `DirEntry` for their
-    /// lifetime (no hard links and `NamespaceLookupPolicy::Permanent`, where
-    /// `DirectoryCache` retains weak canonical dentry identity — e.g. FAT and
-    /// single-dentry synthetic nodes). Backends supporting hard links or
-    /// `Revalidate`/`Ephemeral` lookups must provide a shared owner via
-    /// [`NodeOps::shared_inode_lock`] or [`NodeOps::inode_user_data`].
-    fn inode_lock(&self) -> InodeLock {
-        if let Some(shared) = self.entry.shared_inode_lock() {
-            return shared;
-        }
-        (*self.entry.user_data().get_or_insert_with(InodeLock::new)).clone()
-    }
-
-    /// Executes `f` while holding this inode's [`InodeLock`].
-    pub fn with_inode_lock<R>(&self, f: impl FnOnce(&InodeMetadataGuard<'_>) -> R) -> R {
-        let lock = self.inode_lock();
-        let guard = lock.lock();
-        f(&guard)
-    }
-
-    /// Updates inode metadata while the caller already holds this inode's lock.
-    pub fn update_metadata_locked(
+    /// # Lock Ordering and Context
+    ///
+    /// Lock order is strictly
+    /// `inode transaction -> namespace (overlay copy-up) -> backing/content -> admission -> fs`.
+    /// Callbacks must not re-enter `with_metadata_transaction` on the same
+    /// inode and must never call this method from an atomic or IRQ-disabled
+    /// context.
+    pub fn with_metadata_transaction<R, E>(
         &self,
-        guard: &InodeMetadataGuard<'_>,
-        update: MetadataUpdate,
-    ) -> VfsResult<()> {
-        assert!(
-            self.inode_lock().ptr_eq_guard(guard),
-            "InodeMetadataGuard does not belong to this inode"
-        );
+        f: impl FnOnce(&mut MetadataTransaction<'_>) -> Result<R, E>,
+    ) -> Result<R, E>
+    where
+        E: From<VfsError>,
+    {
         if self.is_readonly() {
-            return Err(VfsError::ReadOnlyFilesystem);
+            return Err(VfsError::ReadOnlyFilesystem.into());
         }
-        self.entry.update_metadata(update)
+        let lock = self
+            .entry
+            .metadata_lock()
+            .ok_or(VfsError::OperationNotSupported)?;
+        let _guard = lock.lock();
+        if self.is_readonly() {
+            return Err(VfsError::ReadOnlyFilesystem.into());
+        }
+        let mut tx = MetadataTransaction {
+            location: self,
+            _guard,
+        };
+        f(&mut tx)
     }
 
-    /// Updates the entry's metadata unless the mount or filesystem is read-only.
+    /// Updates the entry's metadata inside a serialized metadata transaction
+    /// unless the mount or filesystem is read-only.
     pub fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
-        self.with_inode_lock(|guard| self.update_metadata_locked(guard, update))
+        self.with_metadata_transaction(|tx| tx.update(update))
     }
 
     /// Applies an explicit timestamp update transaction (`utimens`-style) under
@@ -1321,10 +1340,9 @@ impl Location {
     ///
     /// When both `atime` and `mtime` are [`TimeUpdate::Omit`], returns `Ok(())`
     /// without acquiring locks, sampling `clock`, or updating `ctime`.
-    /// Otherwise acquires [`InodeLock`], checks read-only mount/filesystem
-    /// state first, runs `authorize` against the locked inode metadata
-    /// snapshot, samples `clock` once, and atomically commits `atime`, `mtime`,
-    /// and `ctime: Some(now)`.
+    /// Otherwise enters [`Self::with_metadata_transaction`], runs `authorize`
+    /// against the locked inode metadata snapshot, samples `clock` once, and
+    /// atomically commits `atime`, `mtime`, and `ctime: Some(now)`.
     pub fn set_times_with<E>(
         &self,
         atime: TimeUpdate,
@@ -1338,22 +1356,16 @@ impl Location {
         if atime.is_omit() && mtime.is_omit() {
             return Ok(());
         }
-        self.with_inode_lock(|guard| {
-            if self.is_readonly() {
-                return Err(VfsError::ReadOnlyFilesystem.into());
-            }
-            let meta = self.metadata()?;
+        self.with_metadata_transaction(|tx| {
+            let meta = tx.metadata()?;
             authorize(&meta)?;
             let now = clock();
-            self.update_metadata_locked(
-                guard,
-                MetadataUpdate {
-                    atime: atime.resolve(now),
-                    mtime: mtime.resolve(now),
-                    ctime: Some(now),
-                    ..Default::default()
-                },
-            )?;
+            tx.update(MetadataUpdate {
+                atime: atime.resolve(now),
+                mtime: mtime.resolve(now),
+                ctime: Some(now),
+                ..Default::default()
+            })?;
             Ok(())
         })
     }
@@ -3849,7 +3861,8 @@ mod tests {
             simple_fs = Some(fs.clone());
             SimpleDir::new_maker(fs, Arc::new(DirSchema::new()))
         });
-        let file = SimpleFile::new_regular(simple_fs.unwrap(), || Ok::<_, VfsError>(&b"hi"[..]));
+        let simple_fs = simple_fs.unwrap();
+        let file = SimpleFile::new_regular(simple_fs.clone(), || Ok::<_, VfsError>(&b"hi"[..]));
         let root_mount = Mountpoint::new_root(&fs);
         let entry1 = DirEntry::new_file(
             crate::FileNode::new(file.clone()),
@@ -3861,9 +3874,25 @@ mod tests {
         );
         let loc1 = Location::new(root_mount.clone(), entry1);
         let loc2 = Location::new(root_mount.clone(), entry2);
+        let other_file = SimpleFile::new_regular(simple_fs, || Ok::<_, VfsError>(&b"yo"[..]));
+        let entry3 = DirEntry::new_file(
+            crate::FileNode::new(other_file),
+            Reference::new(Some(root_mount.root.clone()), "c".into()),
+        );
+        let loc3 = Location::new(root_mount.clone(), entry3);
 
-        // Two independent dentries backed by the same SimpleFsNode share one InodeLock.
-        assert!(loc1.inode_lock().ptr_eq(&loc2.inode_lock()));
+        // Two independent dentries backed by the same SimpleFsNode share one
+        // inode-owned InodeLock, unaffected by caller mutations to user_data.
+        let lock1 = loc1.entry().metadata_lock().unwrap();
+        let lock2 = loc2.entry().metadata_lock().unwrap();
+        let lock3 = loc3.entry().metadata_lock().unwrap();
+        assert!(core::ptr::eq(lock1, lock2));
+        assert!(!core::ptr::eq(lock1, lock3));
+        *loc1.entry().user_data() = TypeMap::new();
+        assert!(core::ptr::eq(
+            loc1.entry().metadata_lock().unwrap(),
+            loc2.entry().metadata_lock().unwrap()
+        ));
 
         // Baseline timestamps.
         let base_a = FileTime::from_secs(10);
@@ -3876,6 +3905,82 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
+
+        // Controlled interleaving across two dentries of one inode plus
+        // non-blocking isolation against a distinct inode.
+        std::thread::scope(|scope| {
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let loc1_ref = &loc1;
+            let holder = scope.spawn(move || {
+                loc1_ref
+                    .with_metadata_transaction(|tx| -> VfsResult<()> {
+                        entered_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        tx.update(MetadataUpdate {
+                            mode: Some(NodePermission::from_bits_truncate(0o640)),
+                            ..Default::default()
+                        })
+                    })
+                    .unwrap();
+            });
+            entered_rx.recv().unwrap();
+
+            // Prove deterministically (without sleeping) that the shared
+            // inode mutex is actually held while `holder` is inside `f(&mut tx)`.
+            assert!(loc2.entry().metadata_lock().unwrap().0.try_lock().is_none());
+
+            // Distinct inode transaction completes while loc1's lock is held.
+            loc3.with_metadata_transaction(|tx| -> VfsResult<()> {
+                tx.update(MetadataUpdate {
+                    mode: Some(NodePermission::from_bits_truncate(0o600)),
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+            assert_eq!(loc3.metadata().unwrap().mode.bits(), 0o600);
+
+            // Second dentry of the same inode serializes behind holder and sees
+            // the committed mode atomically.
+            let loc2_ref = &loc2;
+            let waiter = scope.spawn(move || {
+                loc2_ref
+                    .with_metadata_transaction(|tx| -> VfsResult<()> {
+                        assert_eq!(tx.metadata()?.mode.bits(), 0o640);
+                        tx.update(MetadataUpdate {
+                            mode: Some(NodePermission::from_bits_truncate(0o644)),
+                            ..Default::default()
+                        })
+                    })
+                    .unwrap();
+            });
+            release_tx.send(()).unwrap();
+            holder.join().unwrap();
+            waiter.join().unwrap();
+        });
+        assert_eq!(loc1.metadata().unwrap().mode.bits(), 0o644);
+
+        // Early error return inside with_metadata_transaction releases the lock.
+        assert_eq!(
+            loc1.with_metadata_transaction(|_| -> VfsResult<()> {
+                Err(VfsError::PermissionDenied)
+            }),
+            Err(VfsError::PermissionDenied)
+        );
+        assert!(loc2.entry().metadata_lock().unwrap().0.try_lock().is_some());
+        loc2.with_metadata_transaction(|tx| -> VfsResult<()> {
+            assert_eq!(tx.metadata()?.mode.bits(), 0o644);
+            Ok(())
+        })
+        .unwrap();
+
+        // A node without an inode-owned lock returns OperationNotSupported.
+        let mock_fs = Filesystem::new(&domain, Arc::new(MockFs(domain.clone())));
+        let mock_loc = Mountpoint::new_root(&mock_fs).root_location();
+        assert_eq!(
+            mock_loc.update_metadata(MetadataUpdate::default()),
+            Err(VfsError::OperationNotSupported)
+        );
 
         // Both Omit is a no-op that never calls authorize or clock and preserves ctime.
         let mut clock_calls = 0usize;

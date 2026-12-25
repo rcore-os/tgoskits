@@ -27,10 +27,10 @@ use core::{
 use ax_sync::{Mutex, RawSpinLock};
 use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileNode,
-    FileRangeOperation, FileTime, Filesystem, FilesystemMountLease, FilesystemOps, Metadata,
-    MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType, Reference, RegularFileOps,
-    StatFs, SymlinkOps, TypeMap, VfsDomain, VfsError, VfsResult, WeakDirEntry, XattrOps,
-    XattrSetMode,
+    FileRangeOperation, FileTime, Filesystem, FilesystemMountLease, FilesystemOps, InodeLock,
+    Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType, Reference,
+    RegularFileOps, StatFs, SymlinkOps, TypeMap, VfsDomain, VfsError, VfsResult, WeakDirEntry,
+    XattrOps, XattrSetMode,
 };
 use hashbrown::HashMap;
 use slab::Slab;
@@ -474,6 +474,7 @@ struct Inode {
     fs: Weak<MemoryFs>,
     ino: u64,
     metadata: RawSpinLock<Metadata>,
+    metadata_lock: InodeLock,
     content: NodeContent,
     // Page-cache and other inode state must survive dentry eviction and hard links.
     user_data: axfs_ng_vfs::RawSpinLock<TypeMap>,
@@ -535,6 +536,7 @@ impl Inode {
             fs: Arc::downgrade(fs),
             ino,
             metadata: RawSpinLock::new(metadata),
+            metadata_lock: InodeLock::new(),
             content,
             user_data: axfs_ng_vfs::RawSpinLock::new(user_data),
             xattrs: Mutex::new(BTreeMap::new()),
@@ -789,6 +791,10 @@ impl MemoryNode {
 impl NodeOps for MemoryNode {
     fn inode_user_data(&self) -> Option<&axfs_ng_vfs::RawSpinLock<TypeMap>> {
         Some(&self.inode.user_data)
+    }
+
+    fn metadata_lock(&self) -> Option<&InodeLock> {
+        Some(&self.inode.metadata_lock)
     }
 
     fn inode(&self) -> u64 {

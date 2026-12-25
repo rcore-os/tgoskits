@@ -43,7 +43,7 @@ pub fn ramfs() -> Filesystem {
 
 #[cfg(all(test, feature = "host-test"))]
 mod tests {
-    use axfs_ng_vfs::{CreateAttr, CreateSpec, NodePermission, VfsError};
+    use axfs_ng_vfs::{CreateAttr, CreateSpec, NodePermission, VfsError, VfsResult};
 
     use super::*;
 
@@ -446,6 +446,105 @@ mod tests {
             let linked = root.link("beta", &file).unwrap();
             assert_eq!(file.metadata().unwrap().nlink, 2);
             assert_eq!(file.metadata().unwrap().ctime, FileTime::from_secs(250));
+
+            // Hard-link aliases share one inode-owned metadata lock unaffected by
+            // caller mutations to user_data, while a distinct inode is isolated.
+            let other = root.create("gamma", CreateSpec::Regular, attr).unwrap();
+            let file_lock = file
+                .entry()
+                .as_file()
+                .unwrap()
+                .inner()
+                .metadata_lock()
+                .unwrap();
+            let linked_lock = linked
+                .entry()
+                .as_file()
+                .unwrap()
+                .inner()
+                .metadata_lock()
+                .unwrap();
+            let other_lock = other
+                .entry()
+                .as_file()
+                .unwrap()
+                .inner()
+                .metadata_lock()
+                .unwrap();
+            assert!(core::ptr::eq(file_lock, linked_lock));
+            assert!(!core::ptr::eq(file_lock, other_lock));
+            *file.entry().user_data() = axfs_ng_vfs::TypeMap::new();
+            assert!(core::ptr::eq(
+                file.entry()
+                    .as_file()
+                    .unwrap()
+                    .inner()
+                    .metadata_lock()
+                    .unwrap(),
+                linked
+                    .entry()
+                    .as_file()
+                    .unwrap()
+                    .inner()
+                    .metadata_lock()
+                    .unwrap()
+            ));
+            std::thread::scope(|scope| {
+                let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+                let (release_tx, release_rx) = std::sync::mpsc::channel();
+                let file_ref = &file;
+                let holder = scope.spawn(move || {
+                    file_ref
+                        .with_metadata_transaction(|tx| -> VfsResult<()> {
+                            entered_tx.send(()).unwrap();
+                            release_rx.recv().unwrap();
+                            tx.update(MetadataUpdate {
+                                mode: Some(NodePermission::from_bits_truncate(0o640)),
+                                ..Default::default()
+                            })
+                        })
+                        .unwrap();
+                });
+                entered_rx.recv().unwrap();
+                other
+                    .with_metadata_transaction(|tx| -> VfsResult<()> {
+                        tx.update(MetadataUpdate {
+                            mode: Some(NodePermission::from_bits_truncate(0o600)),
+                            ..Default::default()
+                        })
+                    })
+                    .unwrap();
+                let linked_ref = &linked;
+                let waiter = scope.spawn(move || {
+                    linked_ref
+                        .with_metadata_transaction(|tx| -> VfsResult<()> {
+                            assert_eq!(tx.metadata()?.mode.bits(), 0o640);
+                            tx.update(MetadataUpdate {
+                                mode: Some(NodePermission::from_bits_truncate(0o600)),
+                                ..Default::default()
+                            })
+                        })
+                        .unwrap();
+                });
+                release_tx.send(()).unwrap();
+                holder.join().unwrap();
+                waiter.join().unwrap();
+            });
+            assert_eq!(
+                file.with_metadata_transaction(|_| -> VfsResult<()> {
+                    Err(VfsError::PermissionDenied)
+                }),
+                Err(VfsError::PermissionDenied)
+            );
+            assert_eq!(
+                linked
+                    .with_metadata_transaction(|tx| -> VfsResult<u16> {
+                        Ok(tx.metadata()?.mode.bits())
+                    })
+                    .unwrap(),
+                0o600
+            );
+            root.unlink("gamma", false).unwrap();
 
             TEST_CLOCK_SECS.store(275, Ordering::Release);
             assert!(matches!(

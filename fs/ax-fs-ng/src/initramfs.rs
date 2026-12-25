@@ -291,10 +291,14 @@ fn apply_entry(
         if ty != NodeType::Directory {
             return Err(InitramfsError::InvalidPath);
         }
+        // Archive metadata restoration intentionally preserves the root's
+        // creation ctime (cpio has no ctime field and this is not a runtime
+        // chmod/chown state change).
         context.root_dir().update_metadata(MetadataUpdate {
             mode: Some(mode),
             owner: Some((entry.uid, entry.gid)),
             mtime: Some(FileTime::from_secs(i64::from(entry.mtime))),
+            ctime: None,
             ..MetadataUpdate::default()
         })?;
         return Ok(());
@@ -365,10 +369,12 @@ fn apply_entry(
     if linked_from.is_some() && ty == NodeType::RegularFile && !entry.data.is_empty() {
         write_file(context, &path, entry.data, true)?;
     }
+    // Archive metadata restoration intentionally preserves creation ctime.
     location.update_metadata(MetadataUpdate {
         mode: Some(mode),
         owner: Some((entry.uid, entry.gid)),
         mtime: Some(FileTime::from_secs(i64::from(entry.mtime))),
+        ctime: None,
         ..MetadataUpdate::default()
     })?;
     Ok(())

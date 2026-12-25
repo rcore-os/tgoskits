@@ -204,7 +204,7 @@ impl<O: SimpleDirOps> NodeOps for SimpleDir<O> {
 
     fn sync(&self, data_only: bool) -> VfsResult<()>;
 
-    fn shared_inode_lock(&self) -> Option<InodeLock>;
+    fn metadata_lock(&self) -> Option<&InodeLock>;
 
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self

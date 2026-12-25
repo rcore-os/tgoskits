@@ -123,17 +123,22 @@ pub trait NodeOps: Send + Sync + 'static {
     /// Backends that allow hard links or non-`Permanent` directory lookup
     /// policies (`Revalidate` / `Ephemeral`), where independent lookups can
     /// produce distinct live [`DirEntry`] handles for the same inode, must
-    /// expose shared inode state here or supply a lock via
-    /// [`NodeOps::shared_inode_lock`].
+    /// expose shared inode state here so page caches and other VFS extensions
+    /// stay attached to the inode.
     fn inode_user_data(&self) -> Option<&RawSpinLock<TypeMap>> {
         None
     }
 
-    /// Returns a backend-owned inode mutation lock shared across independent
-    /// lookups and hard links of the same inode when the backend manages
-    /// shared inode state outside [`NodeOps::inode_user_data`] (for example,
-    /// ext4 `InodeLifetime` or [`crate::tree::SimpleFsNode`]).
-    fn shared_inode_lock(&self) -> Option<InodeLock> {
+    /// Returns the inode-owned lock serializing logical metadata transactions
+    /// on this node, or `None` when mutable metadata transactions are not
+    /// supported (for example, read-only nodes such as SquashFS or synthetic
+    /// mount stubs).
+    ///
+    /// Every backend that supports mutable metadata must store a stable
+    /// [`InodeLock`] inside its canonical inode owner and return it here so
+    /// independent lookups, hard links, revalidated entries, and copy-up
+    /// transitions for the same inode always serialize on one lock.
+    fn metadata_lock(&self) -> Option<&InodeLock> {
         None
     }
 }
@@ -552,10 +557,7 @@ impl DirEntry {
     /// Returns the filesystem that owns this entry.
     pub fn filesystem(&self) -> &dyn FilesystemOps;
 
-    /// Applies `update` to the node's metadata.
-    pub fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()>;
-
-    pub(crate) fn shared_inode_lock(&self) -> Option<InodeLock>;
+    pub(crate) fn metadata_lock(&self) -> Option<&InodeLock>;
 
     /// Returns the node's size in bytes.
     #[allow(clippy::len_without_is_empty)]
@@ -572,6 +574,20 @@ impl DirEntry {
 }
 
 impl DirEntry {
+    /// Low-level storage primitive that applies `update` directly to the
+    /// backing [`NodeOps::update_metadata`] without checking mount read-only
+    /// state or acquiring [`InodeLock`].
+    ///
+    /// Regular VFS callers must use [`crate::Location::update_metadata`],
+    /// [`crate::Location::set_times_with`], or
+    /// [`crate::Location::with_metadata_transaction`]. This primitive is
+    /// intended only for initializing unpublished entries before mount
+    /// publication and for backend-to-backend raw propagation where the outer
+    /// backend already holds its metadata transaction.
+    pub fn apply_metadata_raw(&self, update: MetadataUpdate) -> VfsResult<()> {
+        self.0.node.update_metadata(update)
+    }
+
     /// Creates a regular-file dentry for `node` with the supplied reference.
     pub fn new_file(node: FileNode, reference: Reference) -> Self {
         Self::new_file_cyclic(|_| node, reference)
