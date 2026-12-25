@@ -12,7 +12,7 @@ impl Ext4Superblock {
     #[cfg_attr(
         feature = "verus",
         verus_spec(ret =>
-            requires bytes@.len() >= 1024,
+            requires bytes@.len() >= Self::SUPERBLOCK_SIZE,
             ensures
                 #[verifier::proof_note("superblock_decode_reads_only_its_record")]
                 super::verification::superblock_decode_ensures(bytes@, ret)
@@ -231,7 +231,7 @@ impl Ext4Superblock {
         )
     )]
     pub(crate) const fn disk_size_verified() -> usize {
-        1024
+        Self::SUPERBLOCK_SIZE
     }
 }
 
