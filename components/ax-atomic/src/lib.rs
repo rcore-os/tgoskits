@@ -23,23 +23,40 @@ pub use ax_atomic_bare::*;
 #[cfg(all(
     not(target_has_atomic = "64"),
     any(target_os = "linux", target_os = "android"),
-    not(all(target_os = "linux", target_env = "musl", target_arch = "riscv32"))
+    not(all(
+        target_os = "linux",
+        target_env = "musl",
+        target_arch = "riscv32",
+        ax_atomic_riscv32_smode
+    ))
 ))]
 pub use portable_atomic::*;
 #[cfg(all(
     not(target_has_atomic = "64"),
     target_os = "linux",
     target_env = "musl",
-    target_arch = "riscv32"
+    target_arch = "riscv32",
+    ax_atomic_riscv32_smode
 ))]
 mod riscv32_smode;
 #[cfg(all(
     not(target_has_atomic = "64"),
     target_os = "linux",
     target_env = "musl",
-    target_arch = "riscv32"
+    target_arch = "riscv32",
+    ax_atomic_riscv32_smode
 ))]
 pub use riscv32_smode::*;
+#[cfg(all(
+    ax_atomic_riscv32_smode,
+    not(all(
+        not(target_has_atomic = "64"),
+        target_os = "linux",
+        target_env = "musl",
+        target_arch = "riscv32"
+    ))
+))]
+compile_error!("`ax_atomic_riscv32_smode` is only valid on non-64-bit riscv32 Linux/musl targets");
 
 #[cfg(all(feature = "single-core", feature = "smp"))]
 compile_error!("ax-atomic features `single-core` and `smp` are mutually exclusive");
@@ -57,7 +74,6 @@ compile_error!("ax-atomic selects more than one bare-metal atomic backend");
 #[cfg(all(
     not(target_has_atomic = "64"),
     any(target_os = "linux", target_os = "android"),
-    not(all(target_os = "linux", target_env = "musl", target_arch = "riscv32")),
     not(feature = "fallback")
 ))]
 compile_error!("on Linux/Android targets without native 64-bit atomics, enable `fallback`");

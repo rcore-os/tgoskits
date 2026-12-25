@@ -10,9 +10,9 @@ categories = ["no-std", "hardware-support"]
 
 # Hosted Linux/Android targets keep the lock-based portable-atomic fallback
 # isolated from the bare-metal backend selected by `single-core` or `smp`.
-# The RISC-V 32-bit Linux-ABI std target used by ArceOS runs in S-mode and uses
-# the interrupt-safe 64-bit implementation in `src/riscv32_smode.rs` instead.
-[target.'cfg(all(not(target_has_atomic = "64"), any(target_os = "linux", target_os = "android"), not(all(target_os = "linux", target_env = "musl", target_arch = "riscv32"))))'.dependencies]
+# The ArceOS riscv32 std build additionally opts into the S-mode backend via
+# the `ax_atomic_riscv32_smode` cfg injected by axbuild.
+[target.'cfg(all(not(target_has_atomic = "64"), any(target_os = "linux", target_os = "android")))'.dependencies]
 portable-atomic = { version = "1", default-features = false, features = ["fallback"] }
 
 [target.'cfg(all(not(target_has_atomic = "64"), not(any(target_os = "linux", target_os = "android"))))'.dependencies]
@@ -26,6 +26,7 @@ smp = ["ax-atomic-bare/smp"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(ax_atomic_riscv32_smode)',
     'cfg(portable_atomic_unsafe_assume_single_core)',
     'cfg(portable_atomic_unsafe_assume_privileged)',
 ] }

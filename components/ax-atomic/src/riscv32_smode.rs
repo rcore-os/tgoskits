@@ -62,9 +62,11 @@ impl Drop for IrqGuard {
 fn order_fence(order: Ordering) {
     match order {
         Relaxed => {}
-        Acquire | Release | AcqRel => compiler_fence(order),
+        Acquire => fence(Acquire),
+        Release => fence(Release),
+        AcqRel => fence(AcqRel),
         SeqCst => fence(SeqCst),
-        _ => compiler_fence(order),
+        _ => fence(SeqCst),
     }
 }
 
@@ -149,6 +151,7 @@ macro_rules! impl_atomic_64 {
                 // SAFETY: the IRQ guard prevents concurrent interrupted access.
                 let observed = unsafe { ptr::read_volatile(self.v.get()) };
                 let result = if observed == current {
+                    order_fence(success);
                     unsafe { ptr::write_volatile(self.v.get(), new) };
                     order_fence(success);
                     Ok(observed)
@@ -181,9 +184,10 @@ macro_rules! impl_atomic_64 {
                 let observed = unsafe { ptr::read_volatile(self.v.get()) };
                 let (next, result) = f(observed);
                 if let Some(next) = next {
+                    order_fence(order);
                     unsafe { ptr::write_volatile(self.v.get(), next) };
+                    order_fence(order);
                 }
-                order_fence(order);
                 result
             }
 

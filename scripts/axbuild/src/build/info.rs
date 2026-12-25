@@ -809,6 +809,29 @@ pub(crate) fn resolve_std_cargo_config(
     let app_features = package_feature_names(package, metadata)?;
     let axstd_features = package_feature_names(AXSTD_STD_PACKAGE, metadata)?;
     config.features = resolved_std_build_features(&config, &app_features, &axstd_features)?;
+    if target.starts_with("riscv32") {
+        if config.max_cpu_num.is_some_and(|cpus| cpus > 1) {
+            bail!(
+                "target `{target}` uses the single-hart RISC-V32 S-mode atomic backend; \
+                 max_cpu_num must be 1"
+            );
+        }
+        if config
+            .features
+            .iter()
+            .any(|feature| feature == "smp" || feature.ends_with("/smp"))
+        {
+            bail!(
+                "target `{target}` uses the single-hart RISC-V32 S-mode atomic backend; remove \
+                 SMP feature `{}`",
+                config
+                    .features
+                    .iter()
+                    .find(|feature| feature.as_str() == "smp" || feature.ends_with("/smp"))
+                    .unwrap()
+            );
+        }
+    }
     let std_target = std_build_target_for(target)?;
     let fake_lib_dir = std_fake_lib_dir(axbuild_dir, &std_target.target_name, files);
     let wrapper =
@@ -838,7 +861,11 @@ pub(crate) fn resolve_std_cargo_config(
         .display()
         .to_string(),
     );
-    let rustflags = toolchain_rustflags_for_mmu(&cargo.env, mmu_enabled);
+    let mut rustflags = toolchain_rustflags_for_mmu(&cargo.env, mmu_enabled);
+    if target.starts_with("riscv32") {
+        rustflags.push("--cfg".to_string());
+        rustflags.push("ax_atomic_riscv32_smode".to_string());
+    }
     cargo.extra_config = Some(
         std_cargo_config_path(
             axbuild_dir,

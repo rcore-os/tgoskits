@@ -256,6 +256,72 @@ fn bare_riscv32_multi_hart_requires_explicit_smp_backend() {
 }
 
 #[test]
+fn std_riscv32_injects_smode_atomic_cfg_and_rejects_smp() {
+    let metadata = repo_metadata();
+    let root = tempfile::tempdir().unwrap();
+    let info = CommonConfig {
+        max_cpu_num: Some(1),
+        ..CommonConfig::default()
+    };
+    let cargo = into_prepared_std_cargo_config_with_metadata(
+        info,
+        "arceos-helloworld",
+        "riscv32imac-unknown-none-elf",
+        &metadata,
+        root.path(),
+        default_runtime(),
+    )
+    .unwrap();
+    let source = fs::read_to_string(cargo.extra_config.as_ref().unwrap()).unwrap();
+    let config: toml::Table = toml::from_str(&source).unwrap();
+    let flags: Vec<&str> = config["target"]["riscv32gc-unknown-linux-musl"]["rustflags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|flag| flag.as_str().unwrap())
+        .collect();
+    assert!(
+        flags
+            .windows(2)
+            .any(|pair| pair == ["--cfg", "ax_atomic_riscv32_smode"]),
+        "missing riscv32 S-mode atomic cfg: {flags:?}"
+    );
+
+    let multi_hart = CommonConfig {
+        max_cpu_num: Some(2),
+        ..CommonConfig::default()
+    };
+    let error = into_prepared_std_cargo_config_with_metadata(
+        multi_hart,
+        "arceos-helloworld",
+        "riscv32imac-unknown-none-elf",
+        &metadata,
+        root.path(),
+        default_runtime(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("max_cpu_num must be 1"), "{error}");
+
+    let smp = CommonConfig {
+        max_cpu_num: Some(1),
+        features: vec!["smp".to_string()],
+        ..CommonConfig::default()
+    };
+    let error = into_prepared_std_cargo_config_with_metadata(
+        smp,
+        "arceos-helloworld",
+        "riscv32imac-unknown-none-elf",
+        &metadata,
+        root.path(),
+        default_runtime(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("remove SMP feature"), "{error}");
+}
+
+#[test]
 fn bare_riscv32_multi_hart_accepts_forwarded_smp_backend() {
     let metadata = repo_metadata();
     let info = CommonConfig {
