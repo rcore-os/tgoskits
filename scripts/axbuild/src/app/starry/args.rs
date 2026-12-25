@@ -58,6 +58,10 @@ pub struct ArgsAppQemu {
     #[arg(long = "qemu-config")]
     pub qemu_config: Option<PathBuf>,
 
+    /// Submit a prepared, self-contained QEMU app to the local Studio service.
+    #[arg(long, requires_all = ["test_case", "qemu_config"], conflicts_with = "debug")]
+    pub studio_request: Option<PathBuf>,
+
     #[arg(long)]
     pub debug: bool,
 }

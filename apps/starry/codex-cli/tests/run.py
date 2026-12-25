@@ -32,7 +32,7 @@ def message(text):
 
 
 class Scenario:
-    expected_requests = 6
+    expected_requests = 7
 
     def __init__(self, token, output):
         self.token = token
@@ -48,15 +48,20 @@ class Scenario:
         commands = {
             0: ('set -e; test "$(command -v rg)" = "$CODEX_TEST_BIN_DIR/rg"; '
                 'cat input.txt; rg -n CODEX_INPUT input.txt'),
-            2: 'set -e; sh hello.sh; git diff --check; git diff -- input.txt',
-            3: "set -e; git add input.txt hello.sh; git commit -m 'Codex noninteractive fixture'; git log -1 --format=%s",
-            4: f"set -e; if command -v curl >/dev/null 2>&1; then curl -fsS {shlex.quote(self.base_url + '/resource')}; else wget -qO- {shlex.quote(self.base_url + '/resource')}; fi",
+            2: 'sh hello.sh --invalid',
+            3: 'set -e; sh hello.sh --run; git diff --check; git diff -- input.txt',
+            4: "set -e; git add input.txt hello.sh; git commit -m 'Codex noninteractive fixture'; git log -1 --format=%s",
+            5: f"set -e; if command -v curl >/dev/null 2>&1; then curl -fsS {shlex.quote(self.base_url + '/resource')}; else wget -qO- {shlex.quote(self.base_url + '/resource')}; fi",
         }
         if step == 1:
             patch = (
                 '*** Begin Patch\n*** Update File: input.txt\n@@\n'
                 f'-CODEX_INPUT_{token}\n+CODEX_EDITED_{token}\n'
                 '*** Add File: hello.sh\n+#!/bin/sh\n'
+                '+if [ "${1:-}" != "--run" ]; then\n'
+                f"+    printf 'CODEX_REJECTED_{token}\\n' >&2\n"
+                '+    exit 27\n'
+                '+fi\n'
                 f"+printf 'CODEX_RUN_{token}\\n'\n*** End Patch\n"
             )
             return {'type': 'custom_tool_call', 'name': 'apply_patch',
@@ -103,20 +108,26 @@ class Scenario:
             expected = {
                 0: [f'CODEX_INPUT_{self.token}', f'1:CODEX_INPUT_{self.token}'],
                 1: ['hello.sh', 'input.txt'],
-                2: [f'CODEX_RUN_{self.token}', f'+CODEX_EDITED_{self.token}'],
-                3: ['Codex noninteractive fixture'],
-                4: [f'CODEX_NETWORK_{self.token}'],
+                2: [f'CODEX_REJECTED_{self.token}'],
+                3: [f'CODEX_RUN_{self.token}', f'+CODEX_EDITED_{self.token}'],
+                4: ['Codex noninteractive fixture'],
+                5: [f'CODEX_NETWORK_{self.token}'],
             }[previous]
             if not all(marker in text for marker in expected):
                 raise ValueError(f'call-{previous} result mismatch: {text}')
-            if previous != 1 and not re.search(
+            if previous == 2:
+                status, _, output = text.partition('\nOutput:\n')
+                if (re.findall(r'^Process exited with code (.+)$', status, re.M) != ['27']
+                        or output.strip() != f'CODEX_REJECTED_{self.token}'):
+                    raise ValueError(f'call-{previous} expected exit 27 and diagnostic: {text}')
+            elif previous != 1 and not re.search(
                     r'Process exited with code 0\b|"exit_code"\s*:\s*0\b', text):
                 raise ValueError(f'call-{previous} did not exit successfully: {text}')
-            if previous == 4 and not self.resource_read:
+            if previous == 5 and not self.resource_read:
                 raise ValueError('HTTP resource was not fetched')
-        if self.step < 5:
+        if self.step < self.expected_requests - 1:
             return self.call(self.step)
-        if self.step == 5:
+        if self.step == self.expected_requests - 1:
             return message('Fixture completed.')
         raise ValueError('unexpected extra model request')
 

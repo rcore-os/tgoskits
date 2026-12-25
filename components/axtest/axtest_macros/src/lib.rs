@@ -188,6 +188,10 @@ pub fn axtest(attr: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 #[proc_macro_attribute]
+/// Defines and registers an axtest case; alias for [`axtest`].
+///
+/// Supports the same execution-mode arguments, `#[ignore]`, and
+/// `#[should_panic]` handling as [`axtest`].
 pub fn def_test(attr: TokenStream, item: TokenStream) -> TokenStream {
     expand_axtest(attr, item)
 }

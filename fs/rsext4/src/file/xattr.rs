@@ -29,20 +29,35 @@ const XATTR_TRANSACTION_CREDITS: usize = 8;
 /// Namespace encoded by an ext4 xattr entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum XattrNamespace {
+    /// User-managed extended attributes (disk index `1`).
     User,
+    /// Access-control-list attributes for access checks (disk index `2`).
     PosixAclAccess,
+    /// Default ACL applied to newly created children (disk index `3`).
     PosixAclDefault,
+    /// Privileged trusted namespace (disk index `4`).
     Trusted,
+    /// Lustre-specific attributes (disk index `5`).
     Lustre,
+    /// Security-module attributes (disk index `6`).
     Security,
+    /// System-managed attributes (disk index `7`).
     System,
+    /// Rich ACL attributes (disk index `8`).
     RichAcl,
+    /// Filesystem-encryption attributes (disk index `9`).
     Encryption,
+    /// GNU Hurd attributes (disk index `10`).
     Hurd,
+    /// Unknown namespace retained with its raw on-disk index.
     Other(u8),
 }
 
 impl XattrNamespace {
+    /// Decodes a raw on-disk namespace index.
+    ///
+    /// Known indices `1..=10` map to their typed variants; all other values
+    /// are preserved as [`Self::Other`].
     pub const fn from_disk_index(index: u8) -> Self {
         match index {
             1 => Self::User,
@@ -59,6 +74,7 @@ impl XattrNamespace {
         }
     }
 
+    /// Returns the numeric namespace index encoded in an ext4 xattr entry.
     pub const fn disk_index(self) -> u8 {
         match self {
             Self::User => 1,
@@ -79,15 +95,20 @@ impl XattrNamespace {
 /// One raw xattr name returned by the portable core.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct XattrName {
+    /// Namespace containing the attribute.
     pub namespace: XattrNamespace,
+    /// Attribute name bytes without the namespace prefix.
     pub name: Vec<u8>,
 }
 
 /// Linux-compatible create/replace policy without exposing syscall flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum XattrSetMode {
+    /// Create the attribute when absent, or replace its value when present.
     Upsert,
+    /// Fail with `AlreadyExists` when the attribute is already present.
     Create,
+    /// Fail with `NotFound` when the attribute does not exist.
     Replace,
 }
 

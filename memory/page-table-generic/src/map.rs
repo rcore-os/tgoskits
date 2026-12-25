@@ -7,33 +7,48 @@ use crate::{
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct MapConfig<C> {
+    /// Page-aligned virtual start address of the mapping.
     pub vaddr: VirtAddr,
+    /// Page-aligned physical start address.
     pub paddr: PhysAddr,
+    /// Number of bytes to map; a partial final page still consumes one leaf.
     pub size: usize,
     /// Page Table Entry 配置模板
     ///
     /// 所有页表项将使用此配置创建（除了物理地址位）
     pub pte: C,
+    /// Whether aligned contiguous ranges may use block descriptors up to
+    /// [`TableMeta::MAX_BLOCK_LEVEL`].
     pub allow_huge: bool,
+    /// Whether each changed leaf or block is invalidated during the operation.
     pub flush: bool,
 }
 
 /// 内部映射递归配置
 #[derive(Clone, Copy)]
 pub struct MapRecursiveConfig<C> {
+    /// Inclusive virtual start address of the remaining mapping range.
     pub start_vaddr: VirtAddr,
+    /// Physical address corresponding to `start_vaddr`.
     pub start_paddr: PhysAddr,
+    /// Exclusive virtual end address of the mapping range.
     pub end_vaddr: VirtAddr,
+    /// Current page-table level, where `1` is a leaf table.
     pub level: usize,
+    /// Whether the mapping may use block descriptors when alignment permits.
     pub allow_huge: bool,
+    /// Whether installed descriptors are invalidated as they are written.
     pub flush: bool,
+    /// PTE configuration copied into every leaf or block descriptor.
     pub pte_template: C,
 }
 
 /// 取消映射配置
 #[derive(Clone, Copy)]
 pub struct UnmapConfig {
+    /// Page-aligned virtual start address to unmap.
     pub start_vaddr: VirtAddr,
+    /// Number of bytes to unmap, which must be page aligned.
     pub size: usize,
     /// Invalidate each removed leaf immediately. When false, the caller must
     /// invalidate remaining stale leaf translations before reusing their pages.
@@ -45,8 +60,11 @@ pub struct UnmapConfig {
 /// 内部取消映射递归配置
 #[derive(Clone, Copy)]
 pub struct UnmapRecursiveConfig {
+    /// Inclusive virtual start address of the remaining unmap range.
     pub start_vaddr: VirtAddr,
+    /// Exclusive virtual end address of the remaining unmap range.
     pub end_vaddr: VirtAddr,
+    /// Current page-table level, where `1` is a leaf table.
     pub level: usize,
     /// Defers only leaf invalidation; detached-table retirement still flushes.
     pub flush: bool,

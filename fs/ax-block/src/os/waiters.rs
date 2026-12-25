@@ -1,4 +1,7 @@
+//! Task-context wait and notification helpers for the block runtime.
+
 use alloc::{sync::Arc, vec::Vec};
+use core::time::Duration;
 
 use crate::{
     BlockError, BlockResult,
@@ -19,6 +22,7 @@ pub struct TaskWaiters {
 }
 
 impl TaskWaiters {
+    /// Creates an empty waiter set.
     pub const fn new() -> Self {
         Self {
             notifications: RawSpinLock::new(Vec::new()),
@@ -34,6 +38,15 @@ impl TaskWaiters {
     /// This function is task-context only. `should_wait` must only observe the
     /// state whose publisher calls [`notify_all`](Self::notify_all).
     pub fn wait_while(&self, should_wait: impl FnOnce() -> bool) -> BlockResult {
+        self.wait_while_until(None, should_wait)
+    }
+
+    /// Like `wait_while`, with an optional absolute monotonic deadline.
+    pub(crate) fn wait_while_until(
+        &self,
+        deadline: Option<Duration>,
+        should_wait: impl FnOnce() -> bool,
+    ) -> BlockResult {
         let runtime = runtime_ops()?;
         if !runtime.can_block() {
             return Err(BlockError::WouldBlock);
@@ -60,7 +73,15 @@ impl TaskWaiters {
                     hook();
                 }
             }
-            notification.wait();
+            if let Some(deadline) = deadline {
+                let remaining = deadline.saturating_sub(crate::os::monotonic_time());
+                if remaining.is_zero() || notification.wait_timeout(remaining) {
+                    self.remove(&notification);
+                    return Err(BlockError::TimedOut);
+                }
+            } else {
+                notification.wait();
+            }
         }
         self.remove(&notification);
         Ok(())
@@ -136,6 +157,10 @@ impl TaskWaiters {
     }
 
     #[cfg(any(test, feature = "host-test"))]
+    /// Installs a one-shot hook that runs after the current task registers.
+    ///
+    /// The hook runs before the wait predicate is rechecked. This method is
+    /// available only for host tests and panics if a hook is already installed.
     pub fn set_registration_hook(&self, hook: impl FnOnce() + Send + 'static) {
         let previous = self
             .registration_hook
@@ -148,6 +173,10 @@ impl TaskWaiters {
     }
 
     #[cfg(any(test, feature = "host-test"))]
+    /// Installs a one-shot hook that runs immediately before sleeping.
+    ///
+    /// This method is available only for host tests and panics if a hook is
+    /// already installed.
     pub fn set_waiting_hook(&self, hook: impl FnOnce() + Send + 'static) {
         let previous = self
             .waiting_hook
@@ -157,10 +186,12 @@ impl TaskWaiters {
     }
 
     #[cfg(any(test, feature = "host-test"))]
+    /// Returns the number of tasks currently registered to wait.
     pub fn len(&self) -> usize {
         self.notifications.lock_irqsave().len()
     }
     #[cfg(any(test, feature = "host-test"))]
+    /// Returns whether no task is currently registered to wait.
     pub fn is_empty(&self) -> bool {
         self.notifications.lock_irqsave().is_empty()
     }

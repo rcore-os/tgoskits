@@ -36,14 +36,19 @@ pub enum SchedulerClockStability {
 pub enum SchedulerClockError {
     /// The logical CPU index is outside the installed per-CPU layout.
     #[error("logical CPU {cpu_id} is outside the installed per-CPU layout")]
-    InvalidCpu { cpu_id: usize },
+    InvalidCpu {
+        /// Logical CPU index that has no installed per-CPU area.
+        cpu_id: usize,
+    },
     /// The calling CPU has no validated CPU-local area yet.
     #[error("the calling CPU has no validated CPU-local area")]
     CurrentCpuUnavailable,
     /// An owner-only lifecycle operation was invoked from another CPU.
     #[error("scheduler clock CPU mismatch: expected {expected_cpu_id}, current {actual_cpu_id}")]
     WrongCurrentCpu {
+        /// Logical CPU index expected to own the scheduler clock.
         expected_cpu_id: usize,
+        /// Logical CPU index that actually invoked the operation.
         actual_cpu_id: usize,
     },
     /// The CPU scheduler clock is already online or being initialized.

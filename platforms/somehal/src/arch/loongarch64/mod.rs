@@ -1,3 +1,5 @@
+//! LoongArch platform integration for CPU-local and external interrupt domains.
+
 use loongArch64::iocsr::{iocsr_read_w, iocsr_write_w};
 use rdif_intc::{AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger};
 
@@ -13,6 +15,7 @@ mod pch_pic;
 
 use crate::irq_routing::{RawIrq, classify_cpu_irq, cpu_local_hwirq_is_runtime_irq};
 
+/// LoongArch platform operations used by the generic IRQ framework.
 pub struct Plat;
 
 const IOCSR_IPI_STATUS: usize = 0x1000;
@@ -261,6 +264,7 @@ enum Completion {
     LioIntc { irq: IrqId },
 }
 
+/// An acknowledged LoongArch interrupt that completes controller state on drop.
 pub struct ActiveIrq {
     irq: IrqId,
     completion: Completion,
@@ -271,6 +275,7 @@ impl ActiveIrq {
         Self { irq, completion }
     }
 
+    /// Returns the framework IRQ identifier of this active interrupt.
     pub fn id(&self) -> IrqId {
         self.irq
     }

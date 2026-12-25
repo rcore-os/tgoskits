@@ -1,3 +1,9 @@
+//! Boot-time platform runtime for TGOSKits.
+//!
+//! Discovers firmware-provided boot state, prepares memory and CPU-local
+//! state, provides early interrupt and timer control, and transfers execution
+//! to the kernel entry point.
+
 #![no_std]
 #![cfg_attr(not(test), no_main)]
 #![cfg_attr(axtest_coverage, feature(coverage_attribute))]
@@ -12,26 +18,33 @@ extern crate core;
 
 pub mod boot_resources;
 pub mod handoff;
+#[cfg(not(target_os = "uefi"))]
+pub mod kernel_image;
 
 cfg_select! {
     not(target_os = "uefi") => {
+        /// Early boot console and UART initialization.
         #[macro_use]
         pub mod console;
 
         #[cfg(target_arch = "loongarch64")]
         #[path = "arch/loongarch64/mod.rs"]
+        /// Architecture-specific boot implementation.
         pub mod arch;
 
         #[cfg(target_arch = "aarch64")]
         #[path = "arch/aarch64/mod.rs"]
+        /// Architecture-specific boot implementation.
         pub mod arch;
 
         #[cfg(target_arch = "x86_64")]
         #[path = "arch/x86_64/mod.rs"]
+        /// Architecture-specific boot implementation.
         pub mod arch;
 
         #[cfg(target_arch = "riscv64")]
         #[path = "arch/riscv64/mod.rs"]
+        /// Architecture-specific boot implementation.
         pub mod arch;
 
         #[cfg(any(target_arch = "loongarch64", test))]
@@ -48,12 +61,17 @@ cfg_select! {
         mod entry;
         mod err;
         pub(crate) mod fdt;
+        /// Boot-level interrupt controller and IRQ routing interfaces.
         pub mod irq;
+        /// Physical memory discovery and boot page-table management.
         pub mod mem;
+        /// CPU power control, secondary CPU startup, and system shutdown helpers.
         pub mod power;
 
+        /// Symmetric multiprocessing startup and per-CPU metadata management.
         pub mod smp;
         mod source;
+        /// System timer abstraction and deadline programming.
         pub mod timer;
 
         pub use acpi::rsdp_addr_phys;
@@ -102,41 +120,85 @@ cfg_select! {
         };
 
         #[allow(unused)]
+        /// Architecture-specific operations required by the boot runtime.
         pub trait ArchTrait {
+            /// Page-table metadata type used for boot and kernel mappings.
             type P: TableMeta;
+            /// Console implementation used during early boot.
             type Console: console::ArchConsoleOps;
 
+            /// Converts a physical address into the architecture's direct-map
+            /// virtual address.
             fn _va(paddr: usize) -> *mut u8;
+            /// Converts an MMIO physical address into a virtual address.
+            ///
+            /// Architectures with a separate I/O window override this method;
+            /// others reuse the direct map.
             fn _io(paddr: usize) -> *mut u8 {
                 Self::_va(paddr)
             }
+            /// Maps a device physical range for boot access when the
+            /// architecture requires an explicit MMIO mapping.
+            ///
+            /// Returns `None` to delegate the mapping to the generic
+            /// page-table-backed mapper.
             fn ioremap_device(_addr: usize, _size: usize) -> Option<*mut u8> {
                 None
             }
+            /// Converts an allocated per-CPU physical address into the virtual
+            /// address used for that CPU's boot area.
             fn cpu_area_phys_to_virt(paddr: usize) -> *mut u8 {
                 Self::_va(paddr)
             }
 
+            /// Returns the hardware identifier of the calling CPU.
             fn cpu_current_hartid() -> usize;
 
+            /// Transfers control to `entry` using `sp` as the stack pointer and
+            /// does not return.
+            ///
+            /// The caller must ensure that the entry point and the complete
+            /// stack range are mapped and that no live frames depend on the
+            /// abandoned boot stack.
             fn jump_to(entry: usize, sp: usize) -> !;
 
+            /// Initializes architecture-specific boot thread-local storage on
+            /// the primary CPU.
             fn init_boot_tls() {}
 
+            /// Initializes per-CPU trap state for a boot CPU.
+            ///
+            /// `is_primary` is true for the boot CPU and false for secondary
+            /// CPUs.
             fn per_cpu_trap_init(is_primary: bool);
+            /// Returns the address of the currently installed boot trap
+            /// vector or descriptor table.
             fn trap_addr() -> usize;
 
+            /// Translates a boot-time virtual address back to its physical
+            /// address.
             fn virt_to_phys(vaddr: *const u8) -> usize;
 
+            /// Normalizes an address supplied by firmware into a canonical
+            /// physical address for the boot memory manager.
             fn canonicalize_paddr(addr: usize) -> usize {
                 addr
             }
+            /// Reports whether user page tables must also contain kernel
+            /// mappings for the current architecture.
             fn user_aspace_needs_kernel_mappings() -> bool {
                 true
             }
 
+            /// Returns the architecture's user and kernel virtual-address
+            /// ranges.
+            ///
+            /// Returns an error if the configured hardware address width or
+            /// user-space geometry is invalid or produces overlapping ranges.
             fn virtual_address_space()
             -> Result<mem::VirtualAddressSpaceLayout, mem::VirtualAddressSpaceError>;
+            /// Reports whether `addr` lies in the kernel image's runtime
+            /// virtual mapping.
             fn is_kernel_relocated_at(addr: usize) -> bool {
                 // Flat-linked targets need no virtual image transition by default.
                 // Architectures with a distinct runtime mapping override this method.
@@ -144,20 +206,53 @@ cfg_select! {
                     || (crate::consts::VM_LOAD_ADDRESS..usize::MAX).contains(&addr)
             }
 
+            /// Reports whether paging is currently enabled on the calling CPU.
             fn is_mmu_enabled() -> bool;
 
+            /// Returns the active kernel page-table root and ASID.
             fn kernel_page_table() -> PageTableInfo;
+            /// Installs a kernel page-table root and ASID.
             fn set_kernel_page_table(val: PageTableInfo);
             #[cfg(uspace)]
+            /// Returns the active user page-table root and ASID.
             fn user_page_table() -> PageTableInfo;
             #[cfg(uspace)]
+            /// Installs a user page-table root and ASID.
             fn set_user_page_table(val: PageTableInfo);
 
+            /// Powers off the platform and halts forever after the request is
+            /// accepted.
             fn shutdown() -> !;
+            /// Resets the platform and halts forever if reset is not supported
+            /// or has not completed.
             fn reset() -> ! {
                 Self::shutdown()
             }
+            /// Returns the virtual address of the secondary-CPU entry stub.
             fn secondary_entry_fn_address() -> *const ();
+
+            /// Returns the entry a secondary CPU calls once it runs at its final
+            /// virtual address.
+            ///
+            /// The default is the shared secondary entry. An architecture that
+            /// must install its final address-space root before any shared code
+            /// runs overrides this with its own transition entry.
+            fn secondary_kernel_entry_fn_address() -> *const () {
+                crate::entry::secondary_entry as *const ()
+            }
+
+            /// Selects the page-table root recorded for secondary CPU startup.
+            ///
+            /// `None` keeps the boot root, which is what every architecture
+            /// hands to a secondary CPU today and what a build without an
+            /// independent final page table must keep. An architecture that
+            /// keeps a smaller permanent root for the transition window returns
+            /// that root; the caller reports that same decision as the boot
+            /// root's retirement instead of republishing it elsewhere.
+            fn secondary_boot_table_paddr(boot_table: usize, final_table: usize) -> Option<usize> {
+                let _ = (boot_table, final_table);
+                None
+            }
 
             /// Delivers the architecture-specific wake request to one secondary CPU.
             ///
@@ -175,18 +270,11 @@ cfg_select! {
             /// Get the current timer tick count
             fn systimer_tick() -> usize;
 
+            /// Applies a data-cache maintenance operation to a mapped range.
+            ///
+            /// `addr` is the range start and `size` is its length in bytes;
+            /// the caller must provide a mapped range that does not wrap.
             fn dcache_range(op: DCacheOp, addr: usize, size: usize);
-
-            /// Prepare cached pages before creating an uncached DMA alias.
-            fn dma_coherent_before_map_uncached(addr: usize, size: usize) {
-                Self::dcache_range(DCacheOp::CleanInvalidate, addr, size);
-            }
-
-            /// Order accesses before removing an uncached DMA alias.
-            fn dma_coherent_before_unmap_uncached(_addr: usize, _size: usize) {}
-
-            /// Complete ordering after a DMA coherent alias update.
-            fn dma_coherent_after_mapping_update() {}
 
             /// Continues kernel entry using the firmware boot state.
             ///
@@ -220,9 +308,14 @@ cfg_select! {
             fn systimer_stability() -> timer::CounterStability;
             /// The boot-level IRQ line of the system timer.
             fn systimer_irq_id() -> IrqId;
+            /// Enables the system timer hardware and leaves it ready for a new
+            /// deadline.
             fn systimer_enable();
+            /// Unmasks the system timer interrupt.
             fn systimer_irq_enable();
+            /// Masks the system timer interrupt.
             fn systimer_irq_disable();
+            /// Reports whether the system timer interrupt is currently unmasked.
             fn systimer_irq_is_enabled() -> bool;
             /// Programs one absolute deadline in the system-counter domain.
             fn systimer_set_deadline(deadline_ticks: u64);
@@ -279,19 +372,26 @@ cfg_select! {
         }
 
         #[derive(Debug, Clone, Copy)]
+        /// Data-cache maintenance operation applied to a memory range.
         pub enum DCacheOp {
+            /// Write back dirty cache lines without invalidating clean lines.
             Clean,
+            /// Discard cached copies without writing them back.
             Invalidate,
+            /// Write back dirty lines and invalidate the affected cache lines.
             CleanInvalidate,
         }
 
         /// Finalizes secondary page-table metadata on the primary CPU.
         ///
+        /// Returns whether the wide boot root has been retired. The primary
+        /// switched roots and no later secondary startup can load the old one.
+        ///
         /// # Safety
         /// Call once with local IRQs masked, after installing the primary page
         /// table and before any secondary can access its boot metadata.
-        pub unsafe fn post_allocator() {
-            smp::finalize_secondary_boot_metadata();
+        pub unsafe fn post_allocator() -> bool {
+            smp::finalize_secondary_boot_metadata()
         }
 
         /// Returns boot arguments captured from FDT, UEFI load options, or built into the image.
@@ -304,6 +404,8 @@ cfg_select! {
             arch::Arch::kernel_page_table().addr
         }
 
+        /// Installs a kernel page-table root at physical address `paddr` with
+        /// ASID zero.
         pub fn set_kernel_page_table_paddr(paddr: usize) {
             arch::Arch::set_kernel_page_table(PageTableInfo {
                 asid: 0,
@@ -312,11 +414,13 @@ cfg_select! {
         }
 
         #[cfg(uspace)]
+        /// Returns the active user page-table root and ASID.
         pub fn user_page_table() -> PageTableInfo {
             arch::Arch::user_page_table()
         }
 
         #[cfg(uspace)]
+        /// Installs the given user page-table root and ASID.
         pub fn set_user_page_table(pt: PageTableInfo) {
             arch::Arch::set_user_page_table(pt);
         }

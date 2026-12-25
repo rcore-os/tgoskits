@@ -252,8 +252,9 @@ class PrepareDashboardTests(unittest.TestCase):
         self.assertNotIn("run_id", merged["axvisor"][0])
         self.assertFalse((self.output_dir / "benchmark" / "index.html").exists())
 
-    def test_benchmark_dispatch_merges_both_sources_into_published_history(self) -> None:
-        published = json.dumps({"axvisor": [], "starry": []}).encode()
+    def test_dispatch_merges_available_increments_and_keeps_missing_source(self) -> None:
+        previous = [{"date": "2026-10-26", "revision": "old", "metrics": []}]
+        published = json.dumps({"axvisor": [], "starry": [], "arceos": previous}).encode()
         (self.updates_dir / "axvisor.json").write_text(
             json.dumps([{"name": "vcpu-perf/blocks", "unit": "blocks/s", "value": 1.0}]),
             encoding="utf-8",
@@ -277,6 +278,60 @@ class PrepareDashboardTests(unittest.TestCase):
         self.assertEqual(merged["axvisor"][0]["run_id"], "777")
         self.assertEqual(merged["starry"][0]["run_id"], "777")
         self.assertEqual(merged["starry"][0]["revision"], "abc1234")
+        self.assertEqual(merged["arceos"], previous)
+
+    def test_new_source_increment_preserves_published_sources(self) -> None:
+        history = {
+            "axvisor": [{"date": "2026-10-26", "revision": "ax", "metrics": []}],
+            "starry": [{"date": "2026-10-26", "revision": "os", "metrics": []}],
+        }
+        metrics = [
+            {"name": "runtime-memory/pss/linux", "unit": "MiB", "value": 100},
+            {"name": "runtime-memory/pss/arceos", "unit": "MiB", "value": 75.5},
+            {"name": "runtime-memory/reduction", "unit": "%", "value": 24.5},
+        ]
+        (self.updates_dir / "arceos.json").write_text(json.dumps(metrics), encoding="utf-8")
+
+        ci_perf_pages.prepare_dashboard(
+            self.config(
+                benchmark_run_id="888",
+                benchmark_revision="abc1234",
+                benchmark_date="2026-10-27",
+            ),
+            fetch_file=fetch_map({"history.json": remote(200, json.dumps(history).encode())}),
+            git=self.unreachable_git(),
+        )
+
+        entry = {
+            "date": "2026-10-27",
+            "revision": "abc1234",
+            "run_id": "888",
+            "metrics": metrics,
+        }
+        merged = json.loads(self.history_path().read_text(encoding="utf-8"))
+        self.assertEqual(merged, {**history, "arceos": [entry]})
+
+    def test_invalid_increment_prevents_partial_merge(self) -> None:
+        published = b'{"axvisor": [], "starry": []}'
+        (self.updates_dir / "starry.json").write_text(
+            json.dumps([{"name": "sysbench/cpu", "unit": "ops/s", "value": 2.0}]),
+            encoding="utf-8",
+        )
+        (self.updates_dir / "arceos.json").write_text('{"status":"failed"}', encoding="utf-8")
+
+        with self.assertRaisesRegex(ci_perf_pages.PagesError, "arceos.json"):
+            ci_perf_pages.prepare_dashboard(
+                self.config(
+                    benchmark_run_id="888",
+                    benchmark_revision="abc1234",
+                    benchmark_date="2026-10-27",
+                ),
+                fetch_file=fetch_map({"history.json": remote(200, published)}),
+                git=self.unreachable_git(),
+            )
+
+        if self.history_path().exists():
+            self.assertEqual(json.loads(self.history_path().read_bytes()), json.loads(published))
 
     def test_benchmark_dispatch_without_increment_fails(self) -> None:
         with self.assertRaises(ci_perf_pages.PagesError):

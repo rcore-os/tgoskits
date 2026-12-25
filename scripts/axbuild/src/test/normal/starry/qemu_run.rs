@@ -165,6 +165,7 @@ impl Starry {
             for case in &cases {
                 completed += 1;
                 let case_name = &case.case.name;
+                crate::progress::report(case_name, "running", total);
                 println!("[{completed}/{total}] starry qemu {case_name}");
 
                 let case_started = Instant::now();
@@ -185,6 +186,7 @@ impl Starry {
                     .with_context(|| format!("starry qemu test failed for case `{case_name}`"))
                 {
                     Ok(()) => {
+                        crate::progress::report(case_name, "passed", total);
                         println!("ok: {case_name}");
                         reports.push(StarryQemuCaseReport {
                             name: case_name.clone(),
@@ -193,6 +195,7 @@ impl Starry {
                         });
                     }
                     Err(err) => {
+                        crate::progress::report(case_name, "failed", total);
                         eprintln!("failed: {case_name}: {err:#}");
                         reports.push(StarryQemuCaseReport {
                             name: case_name.clone(),
@@ -460,9 +463,20 @@ impl Starry {
         asset_config: &case::CaseAssetConfig,
         asset_target_dir: &Path,
     ) -> anyhow::Result<()> {
+        let prepared_starry_elf =
+            if prepared_case.external_kernel.is_some() && prepared_case.qemu.to_bin {
+                let path = built_elf.with_file_name(format!(
+                    "{}.external.input",
+                    built_elf.file_stem().unwrap_or_default().to_string_lossy()
+                ));
+                std::fs::copy(built_elf, &path).context("stage ELF for asset preparation")?;
+                path
+            } else {
+                built_elf.to_path_buf()
+            };
         if prepared_case.external_kernel.is_some() && prepared_case.qemu.to_bin {
             self.app
-                .prepare_elf_artifact(built_elf.to_path_buf(), true)
+                .prepare_elf_artifact(prepared_starry_elf.clone(), true)
                 .await?;
         }
         crate::axvisor::guest_build::prepare_with_env(
@@ -470,7 +484,10 @@ impl Starry {
             &prepared_case.case.qemu_config_path,
             &[
                 ("AXBUILD_ARCH", request.arch.clone()),
-                ("AXBUILD_STARRY_ELF", built_elf.display().to_string()),
+                (
+                    "AXBUILD_STARRY_ELF",
+                    prepared_starry_elf.display().to_string(),
+                ),
             ],
         )
         .await?;
@@ -505,7 +522,10 @@ impl Starry {
                 qemu.args.extend(["-append".to_string(), cmdline]);
             }
             qemu_test::apply_timeout_scale(&mut qemu);
-            return self.app.run_qemu_external_kernel(cargo, qemu).await;
+            return self
+                .app
+                .run_qemu_external_kernel(cargo, &request.arch, qemu)
+                .await;
         }
         let mut case = prepared_case.case.clone();
         let growth =
@@ -625,7 +645,7 @@ impl Starry {
             &mut self.app,
             cargo,
             qemu,
-            &case.qemu_config_path,
+            case,
             prepared_assets,
             case::RunPreparedQemuCaseOptions {
                 prepare_elapsed,

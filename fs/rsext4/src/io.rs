@@ -10,22 +10,31 @@ use crate::error::{Ext4Error, Ext4Result};
 pub struct SectorId(u64);
 
 impl SectorId {
+    /// Creates a sector identifier from its raw logical-sector number.
     pub const fn new(raw: u64) -> Self {
         Self(raw)
     }
 
+    /// Returns the raw logical-sector number.
     pub const fn raw(self) -> u64 {
         self.0
     }
 
+    /// Converts this sector number to the host `usize` width.
+    ///
+    /// Returns an overflow error when the value cannot be represented.
     pub fn as_usize(self) -> Ext4Result<usize> {
         usize::try_from(self.0).map_err(|_| Ext4Error::overflow())
     }
 
+    /// Converts this sector number to a 32-bit sector count or index.
+    ///
+    /// Returns an overflow error when the value cannot be represented.
     pub fn to_u32(self) -> Ext4Result<u32> {
         u32::try_from(self.0).map_err(|_| Ext4Error::overflow())
     }
 
+    /// Adds `count` logical sectors, returning an overflow error on wrap.
     pub fn checked_add(self, count: u32) -> Ext4Result<Self> {
         self.0
             .checked_add(u64::from(count))
@@ -37,8 +46,11 @@ impl SectorId {
 /// Immutable geometry of the injected block device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceGeometry {
+    /// Size of one addressable logical sector in bytes.
     pub logical_block_size: u32,
+    /// Preferred physical block size reported to callers, in bytes.
     pub physical_block_size: u32,
+    /// Total device capacity in logical sectors.
     pub block_count: u64,
 }
 
@@ -52,6 +64,8 @@ pub struct SectorRange {
 }
 
 impl DeviceGeometry {
+    /// Creates geometry with the physical block size initially equal to
+    /// `logical_block_size`.
     pub const fn new(logical_block_size: u32, block_count: u64) -> Self {
         Self {
             logical_block_size,
@@ -74,10 +88,15 @@ impl DeviceGeometry {
 /// filesystem-block adapter may then emulate FUA with an advertised `flush`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DeviceCapabilities {
+    /// Whether the device rejects all write operations.
     pub read_only: bool,
+    /// Whether [`BlockIo::flush`] durably commits prior writes.
     pub flush: bool,
+    /// Whether [`BlockIo::barrier`] enforces write ordering.
     pub barrier: bool,
+    /// Whether [`BlockIo::write_with_flags`] honors [`WriteFlags::FUA`].
     pub fua: bool,
+    /// Whether [`BlockIo::discard`] can release device sectors.
     pub discard: bool,
 }
 
@@ -85,7 +104,9 @@ bitflags! {
     /// Durability requirements attached to one block write.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct WriteFlags: u8 {
+        /// Force the write and prior writes to stable storage before completion.
         const FUA = 1 << 0;
+        /// Marks the write as filesystem metadata rather than user payload.
         const METADATA = 1 << 1;
     }
 }

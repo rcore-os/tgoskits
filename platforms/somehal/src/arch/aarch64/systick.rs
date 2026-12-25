@@ -1,3 +1,5 @@
+//! ARM generic timer interrupt discovery and configuration.
+
 use ax_lazyinit::OnceLock;
 use rdif_intc::Intc;
 use rdrive::{
@@ -20,6 +22,9 @@ struct TimerInterrupt {
 
 static TIMER_IRQ: OnceLock<TimerInterrupt> = OnceLock::new();
 
+/// Returns the framework IRQ identifier of the discovered ARMv8 system timer.
+///
+/// Panics if the timer interrupt has not been discovered and published yet.
 pub fn systick_irq() -> IrqId {
     TIMER_IRQ.get().expect("systick irq is not initialized").id
 }

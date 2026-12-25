@@ -11,6 +11,7 @@ pub mod entry;
 pub mod files;
 mod memory_map;
 pub mod payload;
+/// PE/COFF image constants used by the EFI stub and image loaders.
 pub mod pe;
 #[cfg(any(test, all(feature = "alloc", target_os = "uefi")))]
 pub mod publish;

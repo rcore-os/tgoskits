@@ -1,6 +1,8 @@
-use alloc::{format, string::String};
+use alloc::{format, string::String, vec::Vec};
 
-use axfs_ng_vfs::{CreateAttr, CreateSpec, Location, NodePermission, NodeType, VfsError};
+use axfs_ng_vfs::{
+    CreateAttr, CreateSpec, Filesystem, Location, NodePermission, NodeType, VfsError,
+};
 
 use super::{
     AutomaticFilesystems, DetectedPartition, DiscoveredDisk, PartitionInfo, describe_partition,
@@ -12,6 +14,7 @@ pub(super) fn mount_additional_partitions(
     disk: &DiscoveredDisk,
     root_partition_index: Option<usize>,
     automatic: AutomaticFilesystems,
+    owners: &mut Vec<Filesystem>,
 ) {
     if disk.partitions.is_empty() {
         return;
@@ -28,7 +31,7 @@ pub(super) fn mount_additional_partitions(
         else {
             continue;
         };
-        mount_single_partition(root, disk, partition, kind);
+        mount_single_partition(root, disk, partition, kind, owners);
     }
 }
 
@@ -37,6 +40,7 @@ fn mount_single_partition(
     disk: &DiscoveredDisk,
     partition: &DetectedPartition,
     kind: BlockFilesystemType,
+    owners: &mut Vec<Filesystem>,
 ) {
     let mount_path = mount_path_for_partition(&partition.info);
     let description = describe_partition(disk.disk_index, partition);
@@ -47,17 +51,25 @@ fn mount_single_partition(
             return;
         }
     };
-    match fs::new_from_handle_with_kind(disk.handle.clone(), &descriptor, kind) {
+    let filesystem = disk
+        .identity
+        .device_id(Some(partition.info.index))
+        .and_then(|device| {
+            fs::new_from_handle_with_kind(disk.handle.clone(), &descriptor, kind)?
+                .with_device(device)
+        });
+    match filesystem {
         Ok(fs) => {
             info!("  mounting partition {} at {}", description, mount_path);
             let Some(mountpoint) = ensure_mountpoint_dir(root, &mount_path) else {
                 return;
             };
-            if let Err(err) = mount_additional_filesystem(&mountpoint, &fs) {
-                warn!(
+            match mountpoint.mount(&fs) {
+                Ok(_) => owners.push(fs),
+                Err(err) => warn!(
                     "  failed to mount partition {} at {}: {err:?}",
                     description, mount_path
-                );
+                ),
             }
         }
         Err(err) => {
@@ -67,15 +79,6 @@ fn mount_single_partition(
             );
         }
     }
-}
-
-pub(super) fn mount_additional_filesystem(
-    mountpoint: &Location,
-    fs: &axfs_ng_vfs::Filesystem,
-) -> axfs_ng_vfs::VfsResult<()> {
-    mountpoint.mount(fs)?;
-    crate::register_mounted_filesystem(fs.clone());
-    Ok(())
 }
 
 fn ensure_mountpoint_dir(root: &Location, path: &str) -> Option<Location> {

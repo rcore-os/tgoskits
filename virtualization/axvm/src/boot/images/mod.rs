@@ -14,6 +14,11 @@ pub(crate) const fn x86_qemu_passthrough_block_intx() -> (u8, u8, u8, usize) {
     (3, 0, 1, 19)
 }
 
+/// Reads and parses the Linux boot-image header for the configured guest kernel.
+///
+/// Requests the Linux header prefix from `provider`. Returns `None` when the
+/// kernel file cannot be read or its bytes do not form a valid Linux image
+/// header.
 pub fn get_image_header(
     config: &GuestConfig,
     provider: &dyn BootImageProvider,
@@ -225,6 +230,7 @@ pub(crate) fn load_vm_image_from_memory(
     vm.write_to_guest(load_addr, image_buffer)
 }
 
+/// File-backed helpers for reading guest boot images through [`BootImageProvider`].
 pub mod fs {
     use std::vec::Vec;
 
@@ -232,6 +238,12 @@ pub mod fs {
 
     use crate::{AxVmResult, boot::BootImageProvider};
 
+    /// Reads exactly `read_size` bytes from the start of the configured kernel file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `provider` fails or the kernel file is shorter
+    /// than `read_size`.
     pub fn kernel_read(
         config: &GuestConfig,
         provider: &dyn BootImageProvider,
@@ -240,10 +252,20 @@ pub mod fs {
         provider.read_file_exact(&config.kernel.kernel_path, read_size)
     }
 
+    /// Returns the byte length reported for `file_name` by `provider`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [`BootImageProvider::file_size`].
     pub fn image_size(file_name: &str, provider: &dyn BootImageProvider) -> AxVmResult<usize> {
         provider.file_size(file_name)
     }
 
+    /// Reads the complete contents of `file_name` from `provider`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [`BootImageProvider::read_file`].
     pub fn read_full_image(
         file_name: &str,
         provider: &dyn BootImageProvider,
@@ -314,8 +336,9 @@ mod tests {
         let ram = [VMMemoryRegion {
             gpa: 0x1000.into(),
             hva: 0.into(),
-            layout: std::alloc::Layout::from_size_align(0x3000, 0x1000).unwrap(),
-            needs_dealloc: false,
+            hpa: 0.into(),
+            size: 0x3000,
+            access: axvm_types::GuestRamAccess::HostShared,
         }];
         let kernel = (0x1000, 0x1000);
         let initrd = Some((0x2000, 0x1000));
@@ -324,11 +347,11 @@ mod tests {
         let mut adjacent = [
             VMMemoryRegion {
                 gpa: 0x3000.into(),
-                layout: std::alloc::Layout::from_size_align(0x1000, 0x1000).unwrap(),
+                size: 0x1000,
                 ..ram[0].clone()
             },
             VMMemoryRegion {
-                layout: std::alloc::Layout::from_size_align(0x2000, 0x1000).unwrap(),
+                size: 0x2000,
                 ..ram[0].clone()
             },
         ];

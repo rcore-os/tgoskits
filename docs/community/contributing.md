@@ -127,7 +127,17 @@ PR 正文用中文，按[PR 模板](https://github.com/rcore-os/tgoskits/blob/de
 
 ### 5.3 测试贡献
 
-优先复用能覆盖目标行为的现有用例。修复 Bug 时，先确认同一用例能在错误实现上失败，再验证它在修复后通过。缺少独立的行为证明时再添加用例。测试位置和执行方式见[测试与验证](/docs/build/ci)。
+优先复用能覆盖目标行为的现有用例。修复 Bug 时，先确认同一用例能在错误实现上失败，再验证它在修复后通过。缺少独立的行为证明时再添加用例。
+
+新增测试先确定唯一的主要验证归属：纯算法和数据结构放组件单元测试，公开接口放组件集成测试，真实内核行为放 ktest 或 ArceOS 套件，Linux 用户态 ABI 放 Starry system/LTP，真实硬件契约才放板卡测试。应用自身的验证和性能测量由各自的定时或手动工作流负责，不为应用增加主 CI job。
+
+- 先搜索现有契约、用例和 suite 注册。在 PR 中说明为什么现有测试不足、新测试独有的失败信号及最小覆盖范围；同一契约优先补断言，不按 Bug 编号或参数另建用例。
+- 默认只增加已有 suite 的成员，不增加 CI 矩阵行。只有确需不兼容的硬件或启动条件，或被测全局语义在同一次启动内无法安全恢复时，才考虑独立启动，并说明为什么不能复用。
+- 让 suite 拥有并建立共享基线（suite-owned fixture），让 case 拥有并回滚自身资源（case-owned rollback）。记录原状态、使用独占路径，成功或失败都按依赖逆序清理并核验结果。命名空间不隔离所有全局状态；不得把收尾留给下一项的 setup。
+- 共享环境中任一 case 返回非零，立即停止后续成员，即使基础隔离已回收。Starry system 的清理或基础设施失败用独立退出状态 `125`，不当作普通断言失败或跳过。
+- 对涉及可变共享状态的测试，记录单跑、重复运行及与相邻用例正反序运行的验证结果；有意跨程序的场景必须说明共享资源与场景结束的清理责任。
+
+更多规则见 [test-quality 技能](https://github.com/rcore-os/tgoskits/blob/dev/.agents/skills/test-quality/SKILL.md)、[Starry 测试指南](https://github.com/rcore-os/tgoskits/blob/dev/test-suit/starryos/GUIDE.md)及[CI 配置维护](/docs/ci/testing/configuration)。
 
 ### 5.4 社区支持
 

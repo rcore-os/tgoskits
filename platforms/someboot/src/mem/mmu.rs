@@ -1,3 +1,5 @@
+//! Boot-time page-table construction and mapping operations.
+
 use core::ops::Range;
 
 use page_table_generic::{MapConfig, PageTable};
@@ -5,8 +7,10 @@ pub use page_table_generic::{PagingError, PagingResult};
 
 use crate::{boot_cell::BootCell, mem::ram::Ram};
 
+/// Page table parameterized by the active architecture and a frame allocator.
 pub type ArchPageTable<A> = PageTable<<crate::arch::Arch as crate::ArchTrait>::P, A>;
 
+/// Page-table leaf entry type used by the active architecture.
 pub type ArchPte = <<crate::arch::Arch as crate::ArchTrait>::P as page_table_generic::TableMeta>::P;
 
 use super::MemoryCache;
@@ -14,12 +18,19 @@ use super::MemoryCache;
 /// Boot-time leaf descriptor attributes interpreted by each architecture.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PteConfig {
+    /// Whether the mapping permits readable accesses.
     pub read: bool,
+    /// Whether the mapping permits write accesses.
     pub writable: bool,
+    /// Whether the mapping permits instruction fetches.
     pub executable: bool,
+    /// Whether the mapping is accessible to lower-privilege execution.
     pub lower: bool,
+    /// Whether the page-table entry is marked dirty.
     pub dirty: bool,
+    /// Whether the mapping is global across address-space switches.
     pub global: bool,
+    /// Cacheability attributes applied to the mapped memory.
     pub cache: MemoryCache,
 }
 
@@ -159,7 +170,10 @@ static WORKSPACE: BootCell<MappingWorkspace> = BootCell::new(MappingWorkspace {
 
 /// Exclusive ownership of the boot CPU's mapping request workspace.
 #[derive(Debug)]
-pub(crate) struct MappingPlan(());
+pub(crate) struct MappingPlan {
+    #[cfg(target_arch = "aarch64")]
+    secondary: Option<crate::arch::paging::secondary::TransitionPlan>,
+}
 
 impl MappingPlan {
     /// # Safety
@@ -172,7 +186,10 @@ impl MappingPlan {
                     return Err(super::NoMapError::MappingPlanBusy);
                 }
                 workspace.occupied = true;
-                Ok(Self(()))
+                Ok(Self {
+                    #[cfg(target_arch = "aarch64")]
+                    secondary: None,
+                })
             })
         }
     }
@@ -199,6 +216,13 @@ impl MappingPlan {
                 #[cfg(target_arch = "loongarch64")]
                 native_stack: platform.inputs.native_stack.clone(),
             };
+            #[cfg(target_arch = "aarch64")]
+            {
+                self.secondary = Some(
+                    crate::arch::paging::secondary::plan(&inputs)
+                        .map_err(|_| super::NoMapError::InvalidRange)?,
+                );
+            }
             self.fit(plan, |requests| {
                 crate::arch::visit_boot_mappings(map, &inputs, |purpose, mapping| {
                     record_boot_mapping(requests, purpose, mapping)
@@ -224,6 +248,13 @@ impl MappingPlan {
                 mapping_frames(requests)
             })
         }?;
+        #[cfg(target_arch = "aarch64")]
+        let frames = if let Some(plan) = &self.secondary {
+            let extra = plan.frames().map_err(|_| NoMapError::InvalidRange)?;
+            frames.checked_add(extra).ok_or(NoMapError::InvalidRange)?
+        } else {
+            frames
+        };
         let table_bytes = frames
             .checked_mul(crate::consts::PAGE_SIZE)
             .ok_or(NoMapError::InvalidRange)?;
@@ -277,8 +308,19 @@ impl MappingPlan {
     }
 
     pub(crate) fn build(self) -> PagingResult<ArchPageTable<Ram>> {
+        #[cfg(target_arch = "aarch64")]
+        let (plan, secondary) = {
+            let mut plan = self;
+            let secondary = plan
+                .secondary
+                .take()
+                .expect("selected AArch64 boot mappings");
+            (plan, secondary)
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let plan = self;
         let mut table = new_boot_table();
-        self.install(&mut table, |request| {
+        plan.install(&mut table, |request| {
             let config = &request.config;
             crate::console::print_mapping(
                 request.purpose.name(),
@@ -287,6 +329,8 @@ impl MappingPlan {
                 config.size,
             );
         })?;
+        #[cfg(target_arch = "aarch64")]
+        secondary.install()?;
         // SAFETY: the boot CPU has finished allocating frames and no
         // runtime consumer has observed the physical inventory yet.
         unsafe {
@@ -404,6 +448,9 @@ pub(crate) fn new_boot_table() -> ArchPageTable<Ram> {
     })
 }
 
+/// Creates an architecture page table backed by `allocator`.
+///
+/// Returns a [`PagingError`] if the root page-table allocation fails.
 pub fn new_page_table<A: page_table_generic::FrameAllocator>(
     allocator: A,
 ) -> Result<ArchPageTable<A>, PagingError> {
@@ -454,6 +501,7 @@ pub(crate) fn verify_uart_mapping(
     Ok(())
 }
 
+/// Reports whether the calling CPU currently has paging enabled.
 pub fn is_mmu_enabled() -> bool {
     <crate::arch::Arch as crate::ArchTrait>::is_mmu_enabled()
 }
@@ -464,10 +512,12 @@ pub(crate) fn is_kernel_relocated() -> bool {
     )
 }
 
+/// Mapping and unmapping operations on boot page tables.
 pub trait PageTableOp {
-    /// 映射虚拟地址范围到物理地址范围
+    /// Maps a virtual address range to a physical address range.
     fn map(&mut self, config: &page_table_generic::MapConfig<PteConfig>) -> PagingResult;
 
+    /// Removes the mapping of `size` bytes starting at `start_vaddr`.
     fn unmap(&mut self, start_vaddr: page_table_generic::VirtAddr, size: usize)
     -> PagingResult<()>;
 }

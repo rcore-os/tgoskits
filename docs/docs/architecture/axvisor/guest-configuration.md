@@ -31,7 +31,7 @@ sidebar_label: "客户机配置"
 
 ## 2. 从 TOML 到设备图
 
-`GuestConfig::from_toml()` 的顺序固定在 `axvmconfig/src/lib.rs`：先调用 `toml::from_str`，再执行 `validate_boot_config()` 和 `GuestDevices::validate()`，最后记录用户提供的 `memory_regions` 数量。这个计数不序列化，用于 boot prepare 区分用户内存和准备阶段追加的区域。
+`GuestConfig::from_toml()` 的顺序固定在 `axvmconfig/src/lib.rs`：先调用 `toml::from_str`，再执行 `validate_boot_config()`、`validate_memory_region_sources()` 和 `GuestDevices::validate()`。运行时设备树只公布实际取得的 RAM。
 
 ```mermaid
 flowchart LR
@@ -60,11 +60,11 @@ flowchart LR
 
 应用层转换本身主要是类型与所有权边界转换：
 
-- `guest_type` 转为 `AddressSpacePolicy`；`passthrough`、`disabled` 转为尚未解析的平台 selector。
+- `guest_type` 转为只选择默认设备与机器基线的 `GuestProfile`；`passthrough`、`disabled` 转为尚未解析的平台 selector。
 - `entry_point`、镜像加载地址、CPU 参数和 `memory_regions` 写入 `AxVMConfigParams`。
 - `devices.virtual` 原样保留为请求，catalog 由 AxVM 内置注册项与 Axvisor 的 `virtio-blk`、`virtio-net` 注册项组成。
 - 若 `guest_type = "passthrough"`、用户没有填写 `devices.passthrough`，且 Machine 提供 `default_passthrough_device_path`，`build_axvm_config()` 会注入一个内部 selector。当前 AArch64、RISC-V 和 LoongArch Machine 使用 `/` 作为发现根；x86_64 不注入。
-- `prepare_guest_boot()` 可以根据 host 固件和架构启动方式补充 DTB 或保留内存，返回持有准备后 `GuestConfig` 与客户机 DTB 的 `PreparedGuestBoot`。随后应用层在 `os/axvisor/src/config.rs` 调用 `sync_axvm_config_from_crate_config()`，把新增 `memory_regions` 写回 draft `AxVMConfig`，再设置 boot policy。设备 prepare 在这之后才把请求实例化为图节点。
+- `prepare_guest_boot()` 根据 host 固件和架构启动方式准备 DTB 并校验保留范围，返回持有准备后 `GuestConfig` 与客户机 DTB 的 `PreparedGuestBoot`。随后应用层在 `os/axvisor/src/config.rs` 调用 `sync_axvm_config_from_crate_config()`，把校验后的 `memory_regions` 写回 draft `AxVMConfig`，再设置 boot policy。设备 prepare 在这之后才把请求实例化为图节点。
 
 Machine 负责选择固定串口、中断控制器与地址池，规划器负责解析图节点的资源。配置层只保留用户请求。相关算法见 [Machine 与资源规划架构](./machine-profile.md)。
 
@@ -74,13 +74,13 @@ Machine 负责选择固定串口、中断控制器与地址池，规划器负责
 
 ### 3.1 `base`
 
-`VMBaseConfig` 描述 VM 身份及 CPU 拓扑，每个字段都有缺省值。`guest_type` 决定地址空间基线，其语义在 3.4 节展开；CPU 字段的转换目标集中在 `PhysCpuList`。
+`VMBaseConfig` 描述 VM 身份及 CPU 拓扑，每个字段都有缺省值。`guest_type` 决定默认设备与机器基线，其语义在 3.4 节展开；CPU 字段的转换目标集中在 `PhysCpuList`。
 
 | 字段 | TOML 类型 | 缺省值 | 含义与约束 |
 | --- | --- | --- | --- |
 | `id` | 非负整数 | `0` | VM ID；注册阶段还会拒绝与现有 VM 重复的 ID |
 | `name` | 字符串 | 空字符串 | VM 名称 |
-| `guest_type` | `"virtualized"` 或 `"passthrough"` | `"virtualized"` | 决定地址空间的初始策略，见 3.4 节 |
+| `guest_type` | `"virtualized"` 或 `"passthrough"` | `"virtualized"` | 决定默认设备与机器基线，见 3.4 节 |
 | `cpu_num` | 非负整数 | `0` | vCPU 数量 |
 | `phys_cpu_ids` | 整数数组或省略 | `None` | 配置 `phys_cpu_sets` 时表示各 vCPU 对客户机暴露的 ID；未配置时同时作为宿主 FDT CPU selector 与客户机 ID |
 | `phys_cpu_sets` | 整数数组或省略 | `None` | 按数组位置给出各 vCPU 的最终宿主 pCPU affinity 位图；在 FDT-backed AArch64/RISC-V 路径中必须与 `phys_cpu_ids` 等长且每项只选择一个宿主 pCPU |
@@ -91,6 +91,26 @@ Machine 负责选择固定串口、中断控制器与地址池，规划器负责
 `VcpuPlacement::plan()` 校验每个独占 vCPU 都绑定到 `runtime.exclusive_cpu_pool` 中单独的逻辑 CPU。省略 CPU 亲和性时，共享 vCPU 使用可用的共享 CPU 集。AxVM 启动时一次申请所有租约，停机并完成线程和中断清理后释放。AArch64 独占 vCPU 在 GICv3 具备映射条件时使用硬件辅助的定时器投递。GICv2 使用软件投递。
 
 默认 `console0` 模拟宿主调试串口的型号、地址、中断和固件身份：AArch64/RISC-V 从宿主 FDT 中选定的控制台读取，x86/LoongArch 从 ACPI SPCR 读取。没有选定串口时使用 machine profile 的固定资源；已经选定但描述无效时直接报错。镜像需要固定串口地址时，可在 `[[devices.virtual]]` 的串口 model 下指定 `address`。例如 Orange Pi 5 Plus 上使用 QEMU PL011 地址的 Linux 客户机配置 `model = "pl011-mmio"` 和 `address = 0x09000000`；此时串口地址优先于宿主，中断自动分配，固件描述使用最终资源。
+
+#### CPU 调频
+
+物理 CPU 调频控制权与客户机是否暴露调频接口分离。默认由宿主持有全部物理 CPU DVFS 控制资源；只有可信宿主启动参数显式委托时，才允许唯一一个 immutable builtin VM 作为 native owner。配置中不提供 per-VM owner 或自动推断字段，编译哪些驱动、驱动是否 probe 成功、是否存在 OPP、是否使用 `phys_cpu_sets` 或设备选择器都不改变归属。
+
+宿主启动参数只接受一个显式入口：
+
+```text
+axvisor.native_cpu_dvfs_owner=<builtin VM id>
+```
+
+省略表示宿主保留控制权。参数重复、值为零/非数字、超出范围、指向不存在的 builtin 配置，或需要交接但平台无法证明安全时，都会明确失败，不会自动切换为其他模式；`axvisor.vm_start` 的语义不变。
+
+- **宿主模式**：宿主 CPUFreq 驱动、thermal/DSU 限制、单策略 worker 和 `cpufreq.default_governor=<ondemand|performance>` 继续正常工作；可用 `cpufreq.fixed_frequency_hz=<hz>` 固定 OPP（受 thermal/DSU 约束并记录实际确认频率）。普通客户机不获得原生 CPU power control；需要调频接口的客户机使用 `virtual-cpufreq`（宿主归一化性能 hint），不能直接写物理 clock/PMIC/SCMI CPU 通道。
+- **Native 模式**：仅启动参数授权的 builtin VM 可申请整组控制资源。要求 passthrough 地址空间、宿主派生固件（显式 `dtb_path` 无法核对物理 provider 对应关系而拒绝）、`phys_cpu_ids` 与实际 vCPU/pCPU 一一对应、客户机 CPU `reg` 与物理 CPU 身份一致、覆盖所暴露物理频域的全部 CPU，并通过现有 `exclusive_vcpus` / `VcpuPlacement` 取得独占 CPU 租约；不把 `phys_cpu_sets` 当成授权依据，也不另建 CPU allocator。显式设备选择器可用，但必须明确覆盖全部资源依赖，缺失时报告缺少的 provider，不会偷偷扩大直通范围。
+- **互斥与错误**：native 授权与 `virtual-cpufreq` 互斥；资源委托后，其他 VM 的 `virtual-cpufreq`、Host governor/fixed 写接口和 guest hint 写入口返回 typed ownership conflict/unavailable。native 请求不满足条件时返回 `InvalidConfig`/`ResourceConflict`/`Unsupported`，不会静默剥离后继续。
+- **资源清单**：平台适配层从可信宿主固件和 typed driver capability 发布不可变 `NativePowerResources`，包括频域/CPU/OPP、exact phandle+specifier provider、SMC function ID 与 shmem、mutable MMIO、clock/rail/DSU/PMIC/PVTM/NVMEM/thermal 依赖。AxVM 通用层不包含 RK3588 compatible、寄存器地址或固定 clock ID。未知 provider、无法安全划分的 SCMI agent/channel、缺少独立通道或 Host 必须资源无法释放时 fail-closed 为 `Unsupported`。
+- **SCMI 与共享 provider**：宿主模式保留单个宿主 SCMI agent/锁，客户机只看到每 VM 私有 shmem 窗口；客户机看到虚拟 PSCI 1.0 与 SMCCC 1.2 只读探测，标准 Linux SCMI SMC conduit 可正常工作而生命周期仍由虚拟 PSCI 处理。doorbell SMC 经 runtime 的 `FirmwareCallPort` 做有界 length/header/type/reserved/protocol/resource 校验并回显 guest token，仅代理 BASE discovery 与当前 VM 已分配外设的 Clock 查询/同步安全配置（flags=0、标准 enable bit），BASE/Clock 发现结果按实际协议面和允许 clock 集合裁剪；平台级全局保护覆盖 CPU/DSU、DMC 内存控制器和宿主 console 等不可分配 clock，直通给该 VM 的设备（如根盘 MMC）clock 按分配白名单放行，不在白名单内的 host-owned/disabled/protected-provider clock 及未知/vendor/异步请求拒绝。真实 SCMI shmem、CPU 专用 GRF、PMIC bus、TSADC、OTP 等 mutable provider 的完整 MMIO 范围建模为固定 claim 的 `HostReplacement` 并拒绝 raw guest 访问，从 passthrough stage-2 打洞；指向这些受保护 provider 的客户机 `*-supply` 引用会被移除，若 MMC 控制器的 `vqmmc-supply` 指向 manifest 声明的受保护两级电压域（如 RK806 `vccio_sd_s0` 的 1.8 V/3.3 V），则改写为标准 `regulator-gpio` 客户机代理节点并配套一页固定 GPA 的虚拟 `wd,mbl-gpio` 控制寄存器；客户机切换状态的 MMIO 写入经 AxVM 按域/电压白名单校验后调用宿主 `VoltageDomainProxy` 执行受控调压和读回确认，VM 停止/复位/失败时恢复安全默认电压，客户机原有 UHS 能力属性保持完整；没有受控电压域能力时拒绝构建而不是静默降级；在启用 `native-power-protection` 的构建中，清单缺失或结构无效、未知 mutable provider 拒绝 VM 构建；未启用该能力的既有平台构建保留基线兼容白名单语义：PSCI/SMCCC 只读探测保持虚拟，仅宿主分配给该 VM 的 SCMI doorbell 以零参数转发 EL3，其余 SMC 返回 `SMCCC_RET_NOT_SUPPORTED`。只有独占 native owner 的精确 SMC doorbell 与授权通道可按当前 generation lease 转发，其他 VM 无真实 shmem 映射。
+- **生命周期**：宿主级唯一 owner 与 generation lease 跨所有 `VmManager` 生效；provisional reservation 贯穿准备、创建、设备装配和 spawn，只有在设备/运行资源安装成功后才提升为当前 generation 的运行期 lease，创建/装配/spawn 失败随失败实例清理完成后再释放。lease 在 Ready/Running/Paused/Stopped 保持，销毁先停止 vCPU、排空固件/设备调用、撤销 generation、unmap shmem/MMIO 后由 `ControlExit`/RAII 释放。销毁后静态策略仍为 `DelegatedTo`，只能由原授权 builtin 以新 generation 重建，旧 generation 调用被拒；不会自动恢复 Host，运行时切回 Host 需重启且不带委托参数。直接映射物理设备且无法证明 DMA 停止的 passthrough VM 仍按现有保留契约拒绝管理 stop/reset/delete，需要宿主复位。
+- **平台现状**：RK3588 的单一 SCMI agent 同时服务宿主外设，且整组 8 核与控制组全覆盖，无法满足当前独占 CPU 分区和独立通道要求。带显式委托 bootarg 启动时 AxVisor 在初始化阶段以 `Unsupported` typed 错误（`unsupported VM operation native CPU DVFS: ...`）明确失败（不会半禁用 Host CPUFreq 后继续或自动回退）；性能对照必须在**不设置**委托 bootarg 的 Host 模式下使用上述 Host 固定 OPP 方案，不报告 native 成功。
 
 ### 3.2 `kernel`
 
@@ -111,19 +131,25 @@ Machine 负责选择固定串口、中断控制器与地址池，规划器负责
 | `ramdisk_path` | 字符串或省略 | `None` | initramfs/ramdisk 镜像路径 |
 | `ramdisk_load_addr` | 非负整数或省略 | `None` | ramdisk 加载 GPA |
 | `cmdline` | 字符串或省略 | `None` | 客户机内核命令行；x86 Linux direct boot 要求提供，不承载宿主 `axvisor.vm_start` 选择器 |
-| `memory_regions` | 四元数组列表 | 空列表 | 客户机内存描述，格式为 `[gpa, size, flags, map_type]` |
+| `memory_regions` | 具名记录列表 | 空列表 | 表达 RAM 来源、GPA 放置、大小及分配约束 |
 
-`configured_memory_region_count` 是 `VMKernelConfig` 的运行时辅助字段，带有 `#[serde(skip)]`，不属于 TOML schema。至少一段可用内存、2 MiB 布局对齐、镜像落点等检查发生在 memory/boot prepare；因此 TOML 能解析不代表镜像和内存布局一定可执行。
+配置不直接授予宿主地址。来源默认 `allocated`，位置默认 `fixed`；常见区域只需指定 `gpa` 和 `size`，普通 RAM 默认可读、可写、可执行。
 
-`memory_regions` 的 `map_type` 使用数字表示：
+生成客户机设备树时，AxVisor 保留 `[kernel].cmdline` 中显式指定的根分区挂载模式（`ro` 或 `rw`），不因继承 bootargs 的规则改写。省略 `cmdline` 并沿用设备树中已有的 `/chosen/bootargs` 时，只把 `--` 之前的独立 `ro` token 改成 `rw`：首尾 token 都正确处理，`root=/dev/ro`、`rodata=off`、参数值中的子串以及 `--` 之后的客户机参数内容保持不变。
 
-| 值 | 内部类型 | 作用 |
-| ---: | --- | --- |
-| `0` | `MapAlloc` | 由 VMM 分配后端内存，可使用配置的 GPA |
-| `1` | `MapIdentical` | 建立恒等映射，GPA 由所分配的宿主物理地址确定 |
-| `2` | `MapReserved` | 在指定 GPA 建立保留内存区域 |
+```toml
+[kernel]
+memory_regions = [
+    { gpa = 0x40000000, size = 0x10000000 },
+    { placement = "identity", size = 0x10000000, physical_range = [0, 0x100000000] },
+]
+```
 
-`flags` 在持久化结构中保存 `MappingFlags` 的数值，但当前 `MemoryRegionPlan` 不携带该字段。`MapAlloc`、`MapIdentical` 走分配路径，`MapReserved` 走保留路径；当前两条映射路径都使用固定的 `READ | WRITE | EXECUTE | USER` 权限。因此示例中的 `0x7` 目前不会决定最终页表权限，也不应解读为该内存区域实际采用用户配置的 RWX 位。内存布局和权限的当前实现属于 VM memory prepare。
+`identity` 使用实际获得的 HPA 作为 GPA，`physical_range` 为半开区间。`source = "assigned"` 必须通过 `region` 指向平台实际授予的命名 RAM owner，不能以 `gpa` 猜宿主位置；在没有真实 provider 签发 lease 之前，这类配置在解析阶段就被显式拒绝，不会退回成普通 reserved 映射。
+
+`identity` 只在能把它落实为最终客户机地址的目标上生效：x86_64 与 LoongArch 的固件 RAM 清单、CMOS 低内存、固件 flash 尺寸和 ACPI 直通占用都要求已配置的 GPA，因此这两类目标在准备阶段（生成设备计划和固件之前）拒绝具名 `identity`，不会出现“接受配置但固件与映射各自描述不同内存”的状态。
+
+旧的数字记录不再接受。固定 GPA 只指定客户机地址。需要相同物理地址时，把 `physical_range` 限定到同一段，分配器必须实际取得全部页面。若地址已占用或包含宿主保留区，启动失败。
 
 ### 3.3 启动协议矩阵
 
@@ -137,18 +163,9 @@ Machine 负责选择固定串口、中断控制器与地址池，规划器负责
 
 省略 `boot_protocol` 时，`enable_bios = false` 推导为 `direct`，`enable_bios = true` 推导为 `multiboot`。例如 `enable_bios = false` 配合 `boot_protocol = "uefi"` 会返回 `BootProtocolConflict`，不会等到固件加载时才失败。
 
-### 3.4 客户机类型与兼容字段
+### 3.4 客户机 profile
 
-`guest_type` 的两个值表示用户期望的物理设备基线：
-
-| 值 | 地址空间与物理设备基线 |
-| --- | --- |
-| `virtualized` | 从空的物理地址空间开始，只加入配置和平台明确提供的内存、启动区域及直通资源 |
-| `passthrough` | 从可直通的宿主物理空间开始，再为客户机内存、虚拟设备和排除项打孔 |
-
-完整的 host 设备筛选与打孔顺序见 [Machine 与资源规划架构](./machine-profile.md)。配置层只把枚举转换成 `AddressSpacePolicy`。
-
-旧配置可以把数字写在 `vm_type` 键下，也可以暂时把数字值写给 `guest_type`。反序列化兼容规则是 `0`、`1` 映射为 `passthrough`，`2` 映射为 `virtualized`，其他数字报错。这只是只读 alias：序列化始终输出字符串形式的 `guest_type`，JSON Schema 和 menuconfig 也只暴露 `guest_type`，不会生成 `vm_type`。
+`guest_type = "virtualized"` 使用默认虚拟设备及显式申请的直通资源；`guest_type = "passthrough"` 保留默认宿主设备继承及排除、替换体验。两者均从空 Stage-2 开始，只有真实授权才可映射。配置选择与硬件授权的顺序见 [Machine 与资源规划架构](./machine-profile.md#4-地址空间规划)。
 
 ### 3.5 `devices`
 

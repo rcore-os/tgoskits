@@ -50,10 +50,11 @@ jobs:
       fail-fast: ${{ inputs.fail_fast }}
       max-parallel: ${{ inputs.max_parallel }}
       matrix: ${{ fromJSON(inputs.matrix_json) }}
-    # The UART6 robot is a single fixture shared by CI and nightly.
-    # Other matrix entries can still be dispatched to different physical boards.
+    # Every matrix entry gets its own concurrency group so entries can overlap
+    # build and preparation phases; the board service lease serializes access
+    # to shared physical boards such as the single UART6 robot fixture.
     concurrency:
-      group: ci-resource-${{ matrix.resource_group == 'orangepi-5-plus-robot-uart6' && matrix.resource_group || format('run-{0}-{1}', github.run_id, matrix.id) }}
+      group: ci-resource-${{ format('run-{0}-{1}', github.run_id, matrix.id) }}
       queue: max
       cancel-in-progress: false
     runs-on: >-

@@ -2,7 +2,7 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, bail};
@@ -40,7 +40,7 @@ pub(crate) use arch::{
     supported_targets, validate_supported_target,
 };
 pub(crate) use resolve::snapshot_path_value;
-pub(crate) use snapshot::export_config_with_snapshot;
+pub(crate) use snapshot::{export_config_only, export_config_with_snapshot};
 pub(crate) use types::RequestEnvironment;
 pub use types::{
     ARCEOS_SNAPSHOT_FILE, AXVISOR_SNAPSHOT_FILE, ArceosCommandSnapshot, ArceosQemuSnapshot,
@@ -65,6 +65,8 @@ pub(crate) enum SnapshotPersistence {
 
 const NO_SNAPSHOT_ENV: &str = "AXBUILD_NO_SNAPSHOT";
 
+const DEFAULT_BOARD_WAIT: Duration = Duration::from_secs(30 * 60);
+
 impl SnapshotPersistence {
     pub(crate) fn should_store(self) -> bool {
         matches!(self, Self::Store) && !snapshot_store_disabled()
@@ -83,6 +85,26 @@ pub struct AppContext {
     workspace: WorkspaceContext,
     original_path: OsString,
     debug: bool,
+}
+
+/// Select the frontend only for interactive runs. A recorder can explicitly
+/// preserve keyboard input while it owns stdout.
+async fn qemu_terminal(config: &QemuConfig) -> anyhow::Result<ostool_qemu::QemuTerminal> {
+    use ostool_qemu::QemuTerminal;
+    if !config.shell_check_steps.is_empty() {
+        return Ok(QemuTerminal::Disabled);
+    }
+    #[cfg(unix)]
+    if let Some(path) = std::env::var_os("AXBUILD_QEMU_SOCKET") {
+        let stream = tokio::net::UnixStream::connect(path)
+            .await
+            .context("connecting QEMU console")?;
+        return Ok(QemuTerminal::External(Box::new(stream)));
+    }
+    if std::env::var_os("AXBUILD_QEMU_KEYBOARD").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        return Ok(QemuTerminal::Local);
+    }
+    Ok(QemuTerminal::Auto)
 }
 
 impl AppContext {
@@ -251,10 +273,11 @@ impl AppContext {
 
     /// Runs a QEMU configuration that supplies its own `-kernel` argument
     /// (for example a Linux image that kexecs into a built guest) while still
-    /// applying `ostool`'s arch detection, timeout, and serial check contract.
+    /// using the managed QEMU service for timeouts and serial checks.
     pub(crate) async fn run_qemu_external_kernel(
         &mut self,
         cargo: &Cargo,
+        arch: &str,
         qemu: QemuConfig,
     ) -> anyhow::Result<()> {
         let success_regex = crate::support::qemu_success::configured_success_regex(&qemu);
@@ -274,19 +297,7 @@ impl AppContext {
             })
             .transpose()
             .context("failed to install QEMU output capture")?;
-        let mut invocation = Self::new_invocation(&self.workspace, self.debug)
-            .context("failed to initialize ostool invocation for external kernel")?;
-        reject_raw_target_dir_args(cargo)?;
-        ostool_build::activate_build_config(
-            &mut invocation,
-            &BuildConfig {
-                system: BuildSystem::Cargo(Box::new(cargo.clone())),
-                ..Default::default()
-            },
-            self.build_config_path.as_deref(),
-        )?;
-        let result =
-            ostool_qemu::run_qemu(&mut invocation, &qemu, RunQemuOptions { dtb_dump: false }).await;
+        let result = external_qemu::run(self.workspace_root(), arch, qemu).await;
         drop(output_capture);
         let result = crate::support::qemu_success::verify_qemu_success_contract(
             result,
@@ -315,10 +326,11 @@ impl AppContext {
             .transpose()
             .context("failed to install QEMU output capture")?;
         self.activate_cargo_build_context(cargo)?;
-        let result = ostool_qemu::run_qemu(
+        let result = ostool_qemu::run_qemu_with_terminal(
             &mut self.invocation,
             &qemu,
             RunQemuOptions { dtb_dump: false },
+            qemu_terminal(&qemu).await?,
         )
         .await;
         drop(output_capture);
@@ -394,10 +406,11 @@ impl AppContext {
             .transpose()
             .context("failed to install QEMU output capture")?;
         let stage = StageLog::start("qemu run prepared artifact");
-        let result = ostool_qemu::run_qemu(
+        let result = ostool_qemu::run_qemu_with_terminal(
             &mut self.invocation,
             &qemu,
             RunQemuOptions { dtb_dump: false },
+            qemu_terminal(&qemu).await?,
         )
         .await;
         drop(output_capture);
@@ -499,27 +512,15 @@ impl AppContext {
         board_config: BoardRunConfig,
         options: RunBoardOptions,
     ) -> anyhow::Result<()> {
-        self.set_build_config_path(build_config_path);
-        let prepare_stage = StageLog::start(format!(
-            "prepare runtime artifact elf={}",
-            elf_path.display()
-        ));
-        let runtime_elf =
-            board_elf::BoardElf::prepare(&elf_path, &self.workspace.axbuild_artifact_dir())?;
-        ostool_build::prepare_runtime_artifact(
-            &mut self.invocation,
-            RuntimeArtifactInput::new(runtime_elf.path(), false),
-        )?;
-        prepare_stage.done();
-
-        let run_stage = StageLog::start("board run prepared artifact");
-        let result =
-            ostool_board::run_prepared_board(&mut self.invocation, &board_config, options).await;
-        drop(runtime_elf);
-        if result.is_ok() {
-            run_stage.done();
+        if !board_config.session_files.is_empty() {
+            bail!(
+                "board config contains `session_files`; use BoardRunRequest::with_session_files \
+                 to provide the configuration directory"
+            );
         }
-        result
+        let board_request = new_board_run_request(board_config, options);
+        self.board_prepared_elf_with_request(elf_path, build_config_path, board_request)
+            .await
     }
 
     pub(crate) async fn board_prepared_elf_with_request(
@@ -660,6 +661,13 @@ pub(crate) fn reject_raw_target_dir_args(cargo: &Cargo) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub(crate) fn new_board_run_request(
+    board_config: BoardRunConfig,
+    options: RunBoardOptions,
+) -> BoardRunRequest {
+    BoardRunRequest::new(board_config, options).with_allocation(None, DEFAULT_BOARD_WAIT)
+}
+
 pub(crate) fn board_run_request(
     board_config_path: &Path,
     board_config: BoardRunConfig,
@@ -672,7 +680,7 @@ pub(crate) fn board_run_request(
             board_config_path.display()
         )
     })?;
-    BoardRunRequest::new(board_config, options).with_session_files(config_dir, &session_files)
+    new_board_run_request(board_config, options).with_session_files(config_dir, &session_files)
 }
 
 struct StageLog {
@@ -824,3 +832,5 @@ fn prepend_dir_to_path(dir: &Path) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+mod external_qemu;

@@ -876,10 +876,7 @@ fn show_vm_basic_details(vm_id: usize, show_config: bool, show_stats: bool) {
             "  AP Entry:       {:#x}",
             snapshot.description.ap_entry.as_usize()
         );
-        println!(
-            "  Address Space:  {:?}",
-            snapshot.description.address_space_policy
-        );
+        println!("  Guest Profile:  {:?}", snapshot.description.guest_profile);
         if let Some(dtb_addr) = snapshot.description.image.dtb_load_gpa {
             println!("  DTB Address:    {:#x}", dtb_addr.as_usize());
         }
@@ -998,23 +995,18 @@ fn show_vm_full_details(vm_id: usize) {
         format_memory_size(total_memory)
     );
     for (i, region) in snapshot.memory.regions.iter().enumerate() {
-        let region_type = if region.needs_dealloc {
-            "Allocated"
-        } else {
-            "Reserved"
-        };
         let identical = if region.is_identical() {
             " [identical]"
         } else {
             ""
         };
         println!(
-            "  Region {}: GPA={:#x} HVA={:#x} Size={} Type={}{}",
+            "  Region {}: GPA={:#x} HPA={:#x} Size={} Access={:?}{}",
             i,
             region.gpa,
-            region.hva,
+            region.hpa,
             format_memory_size(region.size()),
-            region_type,
+            region.access,
             identical
         );
     }
@@ -1024,7 +1016,7 @@ fn show_vm_full_details(vm_id: usize) {
     println!("Configuration:");
     println!("  BSP Entry:      {:#x}", description.bsp_entry.as_usize());
     println!("  AP Entry:       {:#x}", description.ap_entry.as_usize());
-    println!("  Address Space:  {:?}", description.address_space_policy);
+    println!("  Guest Profile:  {:?}", description.guest_profile);
 
     if let Some(dtb_addr) = description.image.dtb_load_gpa {
         println!("  DTB Address:    {:#x}", dtb_addr.as_usize());
@@ -1102,6 +1094,233 @@ fn show_vm_full_details(vm_id: usize) {
             );
         }
     }
+}
+
+/// The fixed guest physical page the owned-RAM aperture probe maps.
+///
+/// 4 GiB is above the pool guest's 2 GiB RAM window and above every low MMIO
+/// window the `virt` machine describes (PCIe ECAM at 0x3f00_0000 and the 32-bit
+/// PCIe window below it, GIC, UART and virtio-mmio), and below the 64-bit PCIe
+/// window, so it is free in that guest's final device graph, boot description
+/// and memory layout. The preparation path still re-checks the aperture against
+/// the prepared VM before anything is installed.
+#[cfg(feature = "ram-aperture-test")]
+const RAM_APERTURE_GPA: usize = 0x1_0000_0000;
+#[cfg(feature = "ram-aperture-test")]
+const RAM_APERTURE_PAGE: usize = 0x1000;
+/// Bytes written through the run's RAM port and read back from it.
+#[cfg(feature = "ram-aperture-test")]
+const RAM_APERTURE_PATTERN: [u8; 8] = *b"AXVM-APR";
+
+/// Probes one owned-RAM aperture on an already running VM.
+///
+/// This is a test entry, not a general guest-physical write path: it takes only a
+/// VM identifier and uses one fixed page. It allocates that page through the host
+/// provider, commits it as an owned-RAM update, checks the committed revision
+/// through the run's own RAM port, proves a stale revocation is rejected without
+/// losing content, then revokes it and confirms the port no longer serves it
+/// while the guest keeps running.
+#[cfg(feature = "ram-aperture-test")]
+fn vm_test_ram_aperture(cmd: &ParsedCommand) {
+    let args = &cmd.positional_args;
+    if args.len() != 1 {
+        println!("Usage: vm test-ram-aperture <VM_ID>");
+        return;
+    }
+    let Ok(vm_id) = args[0].parse::<usize>() else {
+        println!("Error: Invalid VM ID: {}", args[0]);
+        return;
+    };
+    let Some(vm) = crate::manager::manager().get(vm_id) else {
+        println!("RAM_APERTURE_FAILED vm={vm_id}: the VM is not registered");
+        return;
+    };
+    match probe_ram_aperture(&vm, vm_id) {
+        Ok(()) => println!("RAM_APERTURE_PASSED vm={vm_id}"),
+        Err(error) => println!("RAM_APERTURE_FAILED vm={vm_id}: {error:#}"),
+    }
+}
+
+#[cfg(feature = "ram-aperture-test")]
+fn probe_ram_aperture(vm: &axvm::VmHandle, vm_id: usize) -> anyhow::Result<()> {
+    use axvm::{AxVmError, GuestPhysAddr, GuestRange, MappingFlags, OwnedRamUpdate, VmStatus};
+
+    let snapshot = vm.snapshot();
+    if snapshot.state != VmStatus::Running {
+        anyhow::bail!("the VM is {}, not running", snapshot.state.as_str());
+    }
+    let Some(run) = snapshot.run else {
+        anyhow::bail!("the VM reports Running with no execution generation");
+    };
+    // The configured guest memory is checked here as well, so a fixture whose
+    // layout moved is reported instead of being written through.
+    let aperture_end = RAM_APERTURE_GPA + RAM_APERTURE_PAGE;
+    for region in &snapshot.memory.regions {
+        let start = region.gpa.as_usize();
+        let end = start + region.size();
+        anyhow::ensure!(
+            end <= RAM_APERTURE_GPA || aperture_end <= start,
+            "the test aperture {RAM_APERTURE_GPA:#x}..{aperture_end:#x} overlaps configured guest \
+             memory {start:#x}..{end:#x}"
+        );
+    }
+    let range = GuestRange::new(GuestPhysAddr::from(RAM_APERTURE_GPA), RAM_APERTURE_PAGE)
+        .context("build the fixed test aperture")?;
+
+    // The port comes from the run's installed services and the revision from the
+    // same cloned port, so every later observation tracks the run itself.
+    let (port, before) = vm
+        .guest_memory_revision(run)
+        .context("obtain the run's RAM port and revision")?;
+    println!(
+        "RAM_APERTURE_START vm={vm_id} gpa={RAM_APERTURE_GPA:#x} run={:?} seq={}",
+        before.run(),
+        before.sequence()
+    );
+
+    // One non-executable write-back page the request allocates for itself, so the
+    // sealed update owns the only lease of these pages.
+    let inserted = vm
+        .update_owned_ram(
+            OwnedRamUpdate::allocate(before, range, MappingFlags::READ | MappingFlags::WRITE)
+                .context("allocate and seal one write-back page")?,
+        )
+        .context("dispatch the owned RAM insert")?
+        .wait()
+        .context("install the owned RAM grant")?;
+    anyhow::ensure!(
+        inserted.run() == before.run() && inserted.sequence() == before.sequence() + 1,
+        "the insert published {inserted:?} instead of the next revision of {:?}",
+        before.run()
+    );
+    anyhow::ensure!(
+        port.revision() == inserted,
+        "the run's RAM port serves {:?}, not the published {inserted:?}",
+        port.revision()
+    );
+    println!("RAM_APERTURE_INSERT seq={}", inserted.sequence());
+
+    let address = GuestPhysAddr::from(RAM_APERTURE_GPA);
+    let mut readback = [0u8; RAM_APERTURE_PATTERN.len()];
+    port.write_bytes(address, &RAM_APERTURE_PATTERN)
+        .context("write the aperture through the run's RAM port")?;
+    port.read_bytes(address, &mut readback)
+        .context("read the aperture through the run's RAM port")?;
+    anyhow::ensure!(
+        readback == RAM_APERTURE_PATTERN,
+        "the aperture read back {readback:02x?}"
+    );
+    println!("RAM_APERTURE_READBACK ok");
+
+    // A second request for the same aperture must preserve both the first
+    // allocation and the revision under which the guest can see it.
+    let duplicate =
+        OwnedRamUpdate::allocate(inserted, range, MappingFlags::READ | MappingFlags::WRITE)
+            .context("allocate the overlapping page")?;
+    match vm.update_owned_ram(duplicate)?.wait() {
+        Err(AxVmError::ResourceConflict { .. }) => {}
+        other => anyhow::bail!("overlapping RAM insertion returned {other:?}"),
+    }
+    anyhow::ensure!(port.revision() == inserted, "conflict changed the revision");
+    readback.fill(0);
+    port.read_bytes(address, &mut readback)
+        .context("read after conflicting insertion")?;
+    anyhow::ensure!(
+        readback == RAM_APERTURE_PATTERN,
+        "conflict changed the page"
+    );
+    println!("RAM_APERTURE_CONFLICT rejected");
+
+    // A revocation bound to the superseded revision must be rejected and must
+    // leave both the committed translations and the observable content intact.
+    let stale = vm
+        .update_owned_ram(
+            OwnedRamUpdate::revoke(before, range).context("seal the stale revocation")?,
+        )
+        .context("dispatch the stale revocation")?
+        .wait();
+    match stale {
+        Err(AxVmError::StaleRevision { expected, current }) => anyhow::ensure!(
+            expected == before && current == inserted,
+            "the stale revocation reported expected={expected:?} current={current:?}"
+        ),
+        other => anyhow::bail!("a stale revocation was not rejected: {other:?}"),
+    }
+    readback = [0u8; RAM_APERTURE_PATTERN.len()];
+    port.read_bytes(address, &mut readback)
+        .context("re-read the aperture after the rejected revocation")?;
+    anyhow::ensure!(
+        readback == RAM_APERTURE_PATTERN,
+        "the rejected revocation changed the aperture to {readback:02x?}"
+    );
+    anyhow::ensure!(
+        port.revision() == inserted,
+        "the rejected revocation changed the revision to {:?}",
+        port.revision()
+    );
+    println!(
+        "RAM_APERTURE_STALE_REVOKE rejected expected={} current={}",
+        before.sequence(),
+        inserted.sequence()
+    );
+
+    let revoked = vm
+        .update_owned_ram(OwnedRamUpdate::revoke(inserted, range).context("seal the revocation")?)
+        .context("dispatch the revocation")?
+        .wait()
+        .context("revoke the aperture")?;
+    anyhow::ensure!(
+        revoked.run() == inserted.run() && revoked.sequence() == inserted.sequence() + 1,
+        "the revocation published {revoked:?} instead of the next revision of {:?}",
+        inserted.run()
+    );
+    anyhow::ensure!(
+        port.read_bytes(address, &mut readback).is_err(),
+        "the revoked aperture is still readable through the run's RAM port"
+    );
+    println!("RAM_APERTURE_REVOKE seq={}", revoked.sequence());
+    println!("RAM_APERTURE_UNMAPPED ok");
+
+    // Check the boot grant after both root replacements. Its original
+    // access policy must survive the publication of the new revision.
+    let guest = snapshot
+        .memory
+        .regions
+        .first()
+        .context("the VM reports no configured guest memory region")?;
+    let mut lead = [0u8; 8];
+    match guest.access {
+        axvm::GuestRamAccess::HostShared => {
+            port.read_bytes(guest.gpa, &mut lead)
+                .context("read the first configured guest memory region")?;
+            println!(
+                "RAM_APERTURE_GUEST_RAM ok gpa={:#x} lead={lead:02x?}",
+                guest.gpa.as_usize()
+            );
+        }
+        axvm::GuestRamAccess::GuestExclusive => {
+            anyhow::ensure!(
+                port.read_bytes(guest.gpa, &mut lead).is_err(),
+                "the host can read exclusive boot RAM"
+            );
+            println!(
+                "RAM_APERTURE_EXCLUSIVE denied gpa={:#x}",
+                guest.gpa.as_usize()
+            );
+        }
+    }
+
+    let after = vm.snapshot();
+    anyhow::ensure!(
+        after.state == VmStatus::Running,
+        "the VM is {} after the aperture probe",
+        after.state.as_str()
+    );
+    anyhow::ensure!(
+        after.run == Some(run),
+        "the VM changed execution generation during the aperture probe"
+    );
+    Ok(())
 }
 
 /// Build the VM command tree and register it.
@@ -1242,6 +1461,16 @@ pub fn build_vm_cmd(tree: &mut BTreeMap<String, CommandNode>) {
         .add_subcommand("list", list_cmd)
         .add_subcommand("pool", pool_cmd)
         .add_subcommand("show", show_cmd);
+
+    #[cfg(feature = "ram-aperture-test")]
+    {
+        vm_node = vm_node.add_subcommand(
+            "test-ram-aperture",
+            CommandNode::new("Probe one owned-RAM aperture on a running VM")
+                .with_handler(vm_test_ram_aperture)
+                .with_usage("vm test-ram-aperture <VM_ID>"),
+        );
+    }
 
     tree.insert("vm".to_string(), vm_node);
 }

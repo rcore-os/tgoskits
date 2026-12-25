@@ -32,7 +32,9 @@ const _: () =
 /// The caller owns the allocation and either publishes it or frees it.
 #[must_use]
 pub struct LoadedPages {
+    /// Non-null CPU pointer to the first byte of the allocated pages.
     pub address: NonNull<u8>,
+    /// Requested payload length in bytes within the allocated pages.
     pub size: usize,
 }
 

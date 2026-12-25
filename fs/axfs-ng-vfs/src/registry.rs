@@ -6,14 +6,26 @@ use crate::{Filesystem, VfsError, VfsResult};
 
 /// Source and superblock flags supplied when creating a mount.
 pub struct MountRequest<'a> {
+    /// Optional source path or device name supplied to the filesystem backend.
     pub source: Option<&'a str>,
+    /// Whether the requested mount must be read-only.
     pub readonly: bool,
 }
 
 /// A parameter supplied while configuring one filesystem instance.
 pub enum MountParameter<'a> {
-    Flag(&'a str),
-    Value { key: &'a str, value: &'a str },
+    /// A value-less mount flag.
+    Flag(
+        /// Flag name as supplied by the caller.
+        &'a str,
+    ),
+    /// A key/value mount option.
+    Value {
+        /// Option name.
+        key: &'a str,
+        /// Option value as supplied by the caller.
+        value: &'a str,
+    },
 }
 
 impl<'a> MountParameter<'a> {
@@ -28,6 +40,7 @@ impl<'a> MountParameter<'a> {
 
 /// Backend-owned configuration for one filesystem creation.
 pub trait MountConfigContext: Send {
+    /// Applies and validates one mount parameter.
     fn configure(&mut self, parameter: MountParameter<'_>) -> VfsResult<()>;
 
     /// Parses the legacy mount data using this filesystem's option grammar.
@@ -44,7 +57,9 @@ pub trait MountConfigContext: Send {
 }
 
 /// A registered factory for filesystem configuration contexts.
-pub trait FilesystemType: Send + Sync {
+/// The adapter can retain typed policy alongside the portable backend in `C`.
+pub trait FilesystemType<C = Box<dyn MountConfigContext>>: Send + Sync {
+    /// Returns the non-empty name used to register and look up this filesystem type.
     fn name(&self) -> &'static str;
 
     /// Reports whether this filesystem requires a block device source.
@@ -52,23 +67,26 @@ pub trait FilesystemType: Send + Sync {
         false
     }
 
-    fn create_context(&self) -> VfsResult<Box<dyn MountConfigContext>>;
+    /// Creates the backend-specific configuration context for one mount request.
+    fn create_context(&self) -> VfsResult<C>;
 }
 
 /// Filesystem factories available within a VFS domain.
-pub struct FilesystemRegistry {
-    types: Mutex<BTreeMap<&'static str, &'static dyn FilesystemType>>,
+pub struct FilesystemRegistry<C: 'static = Box<dyn MountConfigContext>> {
+    types: Mutex<BTreeMap<&'static str, &'static dyn FilesystemType<C>>>,
 }
 
-impl FilesystemRegistry {
-    pub(crate) fn new() -> Self {
+impl<C> Default for FilesystemRegistry<C> {
+    fn default() -> Self {
         Self {
             types: Mutex::new(BTreeMap::new()),
         }
     }
+}
 
+impl<C> FilesystemRegistry<C> {
     /// Registers a factory without replacing an existing registration.
-    pub fn register(&self, filesystem: &'static dyn FilesystemType) -> VfsResult<()> {
+    pub fn register(&self, filesystem: &'static dyn FilesystemType<C>) -> VfsResult<()> {
         use alloc::collections::btree_map::Entry;
 
         let name = filesystem.name();
@@ -84,12 +102,12 @@ impl FilesystemRegistry {
     }
 
     /// Looks up a factory whose configuration runs outside the registry lock.
-    pub fn find(&self, name: &str) -> Option<&'static dyn FilesystemType> {
+    pub fn find(&self, name: &str) -> Option<&'static dyn FilesystemType<C>> {
         self.types.lock().get(name).copied()
     }
 
     /// Takes a snapshot of the registered filesystem types.
-    pub fn list(&self) -> Vec<&'static dyn FilesystemType> {
+    pub fn list(&self) -> Vec<&'static dyn FilesystemType<C>> {
         self.types.lock().values().copied().collect()
     }
 }

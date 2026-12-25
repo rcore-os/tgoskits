@@ -83,7 +83,10 @@ pub(crate) fn handle_io_write(
     exit: IoWriteExit,
 ) -> AxVmResult<VcpuAction<X86Completion, GuestRequest>> {
     let access = port_access(vcpu_id, exit.port, exit.width);
-    services.write_device(&access, exit.data)?;
+    services
+        .write_device(&access, exit.data)?
+        .require_complete()
+        .map_err(|error| AxVmError::device("write x86 I/O port", error))?;
     publish_pic_interrupt_if_needed(services, vcpu_id, exit.port)?;
     Ok(VcpuAction::Reenter(X86Completion::default()))
 }
@@ -122,7 +125,10 @@ pub(crate) fn handle_io_string(
                 })
                 .and_then(|result| result)
                 .map_err(|error| AxVmError::device("read guest string I/O memory", error))?;
-            services.write_device(&access, u64::from_le_bytes(bytes))?;
+            services
+                .write_device(&access, u64::from_le_bytes(bytes))?
+                .require_complete()
+                .map_err(|error| AxVmError::device("write x86 string I/O port", error))?;
             publish_pic_interrupt_if_needed(services, vcpu_id, port)?;
         }
     }

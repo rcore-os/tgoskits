@@ -8,12 +8,19 @@ pub(super) const CONTEXT_PREEMPT_IRQSAVE: u8 = 3;
 /// Runtime callbacks used by the external synchronization provider.
 #[derive(Clone, Copy)]
 pub struct ContextOperations {
+    /// Enters a preemption-disabled section and returns its opaque token.
     pub preempt_enter: fn() -> usize,
+    /// Releases a token returned by `preempt_enter`.
     pub preempt_exit: unsafe fn(usize),
+    /// Completes preemption exit during hard-IRQ return while IRQs stay disabled.
     pub preempt_exit_irq_return: unsafe fn(usize),
+    /// Saves local interrupt state, disables interrupts, and returns its token.
     pub irq_save_and_disable: fn() -> usize,
+    /// Restores a token returned by `irq_save_and_disable`.
     pub irq_restore: unsafe fn(usize),
+    /// Notifies the runtime that hard-interrupt handling has begun.
     pub hardirq_enter: fn(),
+    /// Notifies the runtime that hard-interrupt handling has ended.
     pub hardirq_exit: fn(),
 }
 
@@ -56,19 +63,25 @@ pub struct ContextState {
 }
 
 impl ContextState {
+    /// Creates a context state from the opaque preemption and IRQ tokens.
     pub const fn new(preempt: usize, irq: usize) -> Self {
         Self { preempt, irq }
     }
 
+    /// Returns the opaque preemption token.
     pub const fn preempt(self) -> usize {
         self.preempt
     }
 
+    /// Returns the opaque saved-IRQ token.
     pub const fn irq(self) -> usize {
         self.irq
     }
 }
 
+/// Enters the requested external lock context and returns its restore state.
+///
+/// Panics if `context` is not one of the supported bridge context identifiers.
 pub fn context_enter(context: u8, operations: &ContextOperations) -> ContextState {
     let backend = ExternalContext(operations);
     match context {
@@ -83,6 +96,10 @@ pub fn context_enter(context: u8, operations: &ContextOperations) -> ContextStat
     }
 }
 
+/// Restores an external lock context previously entered by [`context_enter`].
+///
+/// Combined preemption and IRQ-save mode restores interrupts before re-enabling
+/// preemption. Panics if `context` is not a supported bridge context identifier.
 pub fn context_exit(context: u8, state: ContextState, operations: &ContextOperations) {
     let backend = ExternalContext(operations);
     match context {
@@ -96,6 +113,7 @@ pub fn context_exit(context: u8, state: ContextState, operations: &ContextOperat
     }
 }
 
+/// Enters preemption exclusion for a hard-IRQ return epilogue.
 pub fn irq_return_preempt_enter(operations: &ContextOperations) -> usize {
     ExternalContext(operations).preempt_enter()
 }
@@ -108,10 +126,12 @@ pub unsafe fn irq_return_preempt_exit(state: usize, operations: &ContextOperatio
     ExternalContext(operations).preempt_exit_irq_return(state);
 }
 
+/// Notifies the runtime that a hard interrupt handler is entering.
 pub fn hardirq_enter(operations: &ContextOperations) {
     (operations.hardirq_enter)();
 }
 
+/// Notifies the runtime that a hard interrupt handler is exiting.
 pub fn hardirq_exit(operations: &ContextOperations) {
     (operations.hardirq_exit)();
 }

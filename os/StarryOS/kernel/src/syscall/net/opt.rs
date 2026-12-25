@@ -1,17 +1,18 @@
 use alloc::{sync::Arc, vec};
+use core::num::NonZeroU8;
 
 use ax_net::{
     InterfaceId, SocketOps,
     options::{
-        Configurable, GetSocketOption, SetSocketOption, TcpCongestionControl, TcpInfo,
-        TcpInfoOptions, TcpState,
+        Configurable, DEFAULT_IP_TTL, GetSocketOption, SetSocketOption, TcpCongestionControl,
+        TcpInfo, TcpInfoOptions, TcpState,
     },
 };
 use bytemuck::AnyBitPattern;
 use linux_raw_sys::net::{
-    AF_INET6, IP_RECVTTL, IP_TOS, IPPROTO_IPV6, IPV6_RECVTCLASS, IPV6_TCLASS, IPV6_V6ONLY,
-    TCP_CONGESTION, TCP_INFO, TCPI_OPT_ECN, TCPI_OPT_ECN_SEEN, TCPI_OPT_SACK, TCPI_OPT_SYN_DATA,
-    TCPI_OPT_TIMESTAMPS, TCPI_OPT_WSCALE, socklen_t, tcp_info,
+    AF_INET, AF_INET6, IP_RECVTTL, IP_TOS, IP_TTL, IPPROTO_IPV6, IPV6_RECVTCLASS, IPV6_TCLASS,
+    IPV6_V6ONLY, TCP_CONGESTION, TCP_INFO, TCPI_OPT_ECN, TCPI_OPT_ECN_SEEN, TCPI_OPT_SACK,
+    TCPI_OPT_SYN_DATA, TCPI_OPT_TIMESTAMPS, TCPI_OPT_WSCALE, socklen_t, tcp_info,
 };
 
 use crate::{
@@ -95,6 +96,71 @@ fn read_int_sockopt(
     optval.cast::<i32>().read(current)
 }
 
+fn read_ip_ttl(
+    current: &crate::task::UserTaskRef,
+    optval: UserConstPtr<u8>,
+    optlen: socklen_t,
+) -> StarryResult<Option<NonZeroU8>> {
+    if (optlen as i32) <= 0 {
+        return Err(StarryError::InvalidInput);
+    }
+    let value = if optlen as usize >= size_of::<i32>() {
+        optval.cast::<i32>().read(current)?
+    } else {
+        i32::from(optval.read(current)?)
+    };
+    if value == -1 {
+        return Ok(None);
+    }
+    u8::try_from(value)
+        .ok()
+        .and_then(NonZeroU8::new)
+        .map(Some)
+        .ok_or(StarryError::InvalidInput)
+}
+
+fn write_ip_ttl(
+    current: &crate::task::UserTaskRef,
+    socket: &Socket,
+    optval: UserPtr<u8>,
+    optlen: UserPtr<socklen_t>,
+) -> StarryResult<()> {
+    let length = optlen.read(current)? as i32;
+    if length < 0 {
+        return Err(StarryError::InvalidInput);
+    }
+    let mut configured = None;
+    socket.get_option(GetSocketOption::Ttl(&mut configured))?;
+    let value = configured.map_or(DEFAULT_IP_TTL, NonZeroU8::get);
+    write_ip_byte_option(current, optval, optlen, length, value)
+}
+
+fn write_ip_byte_option(
+    current: &crate::task::UserTaskRef,
+    optval: UserPtr<u8>,
+    optlen: UserPtr<socklen_t>,
+    length: i32,
+    value: u8,
+) -> StarryResult<()> {
+    if length < 0 {
+        return Err(StarryError::InvalidInput);
+    }
+    let written = match length {
+        0 => 0,
+        1..=3 => 1,
+        _ => size_of::<i32>() as socklen_t,
+    };
+    // Linux commits the output length before the value, including overlapping
+    // buffers and a value copy that faults after the length has been written.
+    optlen.write(current, written)?;
+    match written {
+        0 => Ok(()),
+        1 => optval.write(current, value),
+        _ => vm_write_slice(current, optval.as_ptr(), &i32::from(value).to_ne_bytes())
+            .map_err(Into::into),
+    }
+}
+
 fn read_ip_bool_sockopt(
     current: &crate::task::UserTaskRef,
     optval: UserConstPtr<u8>,
@@ -155,6 +221,7 @@ fn normalize_ipv6_tclass(value: i32) -> StarryResult<u8> {
 }
 
 fn read_bind_to_device(
+    socket: &Socket,
     current: &crate::task::UserTaskRef,
     optval: UserConstPtr<u8>,
     optlen: socklen_t,
@@ -171,7 +238,9 @@ fn read_bind_to_device(
         return Ok(None);
     }
     let name = core::str::from_utf8(&buf[..end]).map_err(|_| StarryError::InvalidInput)?;
-    ax_net::interface_by_name(name)
+    socket
+        .network()
+        .interface_by_name(name)
         .map(|info| Some(info.id))
         .ok_or(StarryError::NoSuchDevice)
 }
@@ -185,7 +254,7 @@ fn write_bind_to_device(
     let mut binding = None;
     socket.get_option(GetSocketOption::BindToDevice(&mut binding))?;
     let name = binding
-        .and_then(ax_net::interface_by_id)
+        .and_then(|id| socket.network().interface_by_id(id))
         .map(|info| info.name)
         .unwrap_or_default();
     let bytes = name.as_bytes();
@@ -479,7 +548,6 @@ macro_rules! call_dispatch {
             (PROTO_TCP, TCP_KEEPCNT) => TcpKeepCount as Int<u32>,
             (PROTO_TCP, TCP_USER_TIMEOUT) => TcpUserTimeout as Int<u32>,
 
-            (PROTO_IP, IP_TTL) => Ttl as Int<u8>,
             (PROTO_IP, linux_raw_sys::net::IP_RECVTOS) => RecvTos as IntBool,
             (PROTO_IP, IP_RECVERR) => RecvErr as IntBool,  // TODO: hardcoded false, no errqueue support
             // Path-MTU discovery mode is stored for ABI compatibility (dnsmasq TFTP sets
@@ -523,6 +591,11 @@ pub fn sys_getsockopt(
     optlen: UserPtr<socklen_t>,
 ) -> crate::StarryResult<isize> {
     let socket_file = SockOptSocket::from_fd(fd)?;
+    if level == PROTO_IP && optname == IP_TTL {
+        let socket = socket_file.into_network()?;
+        write_ip_ttl(current, &socket, optval, optlen)?;
+        return Ok(0);
+    }
     let optlen_ptr = optlen;
     let initial_optlen = optlen_ptr.read(current)?;
     let mut optlen = initial_optlen;
@@ -568,19 +641,46 @@ pub fn sys_getsockopt(
     }
 
     if let SockOptSocket::Netlink(ref socket) = socket_file {
-        use linux_raw_sys::net::{
-            AF_NETLINK, SO_DOMAIN, SO_PROTOCOL, SO_REUSEADDR, SO_TYPE, SOL_SOCKET,
+        use linux_raw_sys::{
+            net::{
+                AF_NETLINK, SO_DOMAIN, SO_PASSCRED, SO_PROTOCOL, SO_REUSEADDR, SO_TYPE,
+                SOL_NETLINK, SOL_SOCKET,
+            },
+            netlink::{NETLINK_LIST_MEMBERSHIPS, NETLINK_PKTINFO},
         };
 
+        if (level, optname) == (SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS) {
+            let (words, count) = socket.membership_words();
+            let copied = count.min(optlen as usize / size_of::<u32>());
+            if copied != 0 {
+                vm_write_slice(
+                    current,
+                    optval.as_ptr(),
+                    bytemuck::cast_slice(&words[..copied]),
+                )?;
+            }
+            optlen_ptr.write(current, (count * size_of::<u32>()) as socklen_t)?;
+            return Ok(0);
+        }
+
         let value = match (level, optname) {
+            (SOL_NETLINK, NETLINK_PKTINFO) => Some(i32::from(socket.pktinfo())),
             (SOL_SOCKET, SO_REUSEADDR) => Some(i32::from(socket.reuse_address())),
+            (SOL_SOCKET, SO_PASSCRED) => Some(i32::from(socket.passcred())),
             (SOL_SOCKET, SO_TYPE) => Some(socket.socket_type() as i32),
             (SOL_SOCKET, SO_DOMAIN) => Some(AF_NETLINK as i32),
             (SOL_SOCKET, SO_PROTOCOL) => Some(socket.protocol() as i32),
             _ => None,
         };
         if let Some(value) = value {
-            write_fixed(current, optval, optlen_ptr, optlen, value)?;
+            if (optlen as i32) < 0 {
+                return Err(StarryError::InvalidInput);
+            }
+            let copied = (optlen as usize).min(size_of::<i32>());
+            if copied != 0 {
+                vm_write_slice(current, optval.as_ptr(), &value.to_ne_bytes()[..copied])?;
+            }
+            optlen_ptr.write(current, copied as socklen_t)?;
             return Ok(0);
         }
     }
@@ -649,15 +749,26 @@ pub fn sys_getsockopt(
         return Ok(0);
     }
 
-    // IP_PKTINFO / IPV6_RECVPKTINFO / IPV6_PKTINFO are accepted on set (see sys_setsockopt);
-    // report them as disabled on get so a probing client sees a coherent value instead of
-    // ENOPROTOOPT.
-    {
-        use linux_raw_sys::net::{IP_PKTINFO, IPV6_PKTINFO, IPV6_RECVPKTINFO};
-        if level == PROTO_IP && optname == IP_PKTINFO {
-            write_fixed(current, optval, optlen_ptr, optlen, 0_i32)?;
-            return Ok(0);
+    if level == PROTO_IP && optname == linux_raw_sys::net::IP_PKTINFO {
+        if !socket.is_inet() {
+            return Err(StarryError::OperationNotSupported);
         }
+        let mut enabled = false;
+        socket.get_option(GetSocketOption::RecvPacketInfo(&mut enabled))?;
+        write_ip_byte_option(
+            current,
+            optval,
+            optlen_ptr,
+            optlen as i32,
+            u8::from(enabled),
+        )?;
+        return Ok(0);
+    }
+
+    // Native IPv6 packet-info delivery is not implemented. Keep its existing
+    // option handling separate from the implemented IPv4 receive flag.
+    {
+        use linux_raw_sys::net::{IPV6_PKTINFO, IPV6_RECVPKTINFO};
         if level == IPPROTO_IPV6 as u32 && (optname == IPV6_RECVPKTINFO || optname == IPV6_PKTINFO)
         {
             ensure_ipv6_socket(&socket)?;
@@ -682,10 +793,17 @@ pub fn sys_getsockopt(
         return Ok(0);
     }
 
-    if level == PROTO_TCP && optname == TCP_INFO {
-        write_tcp_info(current, &socket, optval, &mut optlen)?;
-        optlen_ptr.write(current, optlen)?;
-        return Ok(0);
+    {
+        use ax_net::Socket as SocketInner;
+        if level == PROTO_TCP && optname == TCP_INFO {
+            if socket.ip_domain() == AF_INET && matches!(&**socket, SocketInner::Udp(_)) {
+                return Err(StarryError::from(Errno::EOPNOTSUPP));
+            } else {
+                write_tcp_info(current, &socket, optval, &mut optlen)?;
+                optlen_ptr.write(current, optlen)?;
+                return Ok(0);
+            }
+        }
     }
 
     if level == PROTO_TCP && optname == TCP_CONGESTION {
@@ -750,12 +868,26 @@ pub fn sys_setsockopt(
     }
 
     if let SockOptSocket::Netlink(ref socket) = socket_file {
-        use linux_raw_sys::net::{
-            SO_ATTACH_FILTER, SO_LOCK_FILTER, SO_PASSCRED, SO_RCVBUF, SO_RCVBUFFORCE, SO_REUSEADDR,
-            SO_SNDBUF, SO_SNDBUFFORCE, SOL_SOCKET,
+        use linux_raw_sys::{
+            net::{
+                SO_ATTACH_FILTER, SO_LOCK_FILTER, SO_PASSCRED, SO_RCVBUF, SO_RCVBUFFORCE,
+                SO_REUSEADDR, SO_SNDBUF, SO_SNDBUFFORCE, SOL_NETLINK, SOL_SOCKET,
+            },
+            netlink::{NETLINK_ADD_MEMBERSHIP, NETLINK_DROP_MEMBERSHIP, NETLINK_PKTINFO},
         };
 
         match (level, optname) {
+            (SOL_NETLINK, NETLINK_PKTINFO) => {
+                let enabled = optlen as usize >= size_of::<i32>()
+                    && read_int_sockopt(current, optval, optlen)? != 0;
+                socket.set_pktinfo(enabled);
+                return Ok(0);
+            }
+            (SOL_NETLINK, NETLINK_ADD_MEMBERSHIP | NETLINK_DROP_MEMBERSHIP) => {
+                let group = read_int_sockopt(current, optval, optlen)? as u32;
+                socket.set_membership(group, optname == NETLINK_ADD_MEMBERSHIP)?;
+                return Ok(0);
+            }
             (SOL_SOCKET, SO_ATTACH_FILTER | SO_LOCK_FILTER) => {
                 return Ok(0);
             }
@@ -792,7 +924,7 @@ pub fn sys_setsockopt(
     {
         use linux_raw_sys::net::{SO_BINDTODEVICE, SOL_SOCKET};
         if (level, optname) == (SOL_SOCKET, SO_BINDTODEVICE) {
-            let binding = read_bind_to_device(current, optval, optlen)?;
+            let binding = read_bind_to_device(&socket, current, optval, optlen)?;
             socket.set_option(SetSocketOption::BindToDevice(&binding))?;
             return Ok(0);
         }
@@ -826,12 +958,16 @@ pub fn sys_setsockopt(
         unsafe { val.cast().read_abi(current) }
     }
 
+    if level == PROTO_IP && optname == IP_TTL {
+        let ttl = read_ip_ttl(current, optval, optlen)?;
+        socket.set_option(SetSocketOption::Ttl(&ttl))?;
+        return Ok(0);
+    }
     if level == PROTO_IP && optname == IP_RECVTTL {
         let enabled = read_ip_bool_sockopt(current, optval, optlen)?;
         socket.set_option(SetSocketOption::RecvTtl(&enabled))?;
         return Ok(0);
     }
-
     if level == PROTO_TCP && optname == TCP_INFO {
         return Err(StarryError::from(Errno::ENOPROTOOPT));
     }
@@ -854,17 +990,23 @@ pub fn sys_setsockopt(
         return Ok(0);
     }
 
-    // IP_PKTINFO / IPV6_RECVPKTINFO / IPV6_PKTINFO request ancillary destination-address
-    // delivery on datagram sockets (consul's DNS server via miekg/dns and serf/memberlist
-    // enable them). The socket stays functional without cmsg delivery when bound to a single
-    // loopback address, so accept the request like Linux instead of failing the whole socket
-    // with ENOPROTOOPT.
-    {
-        use linux_raw_sys::net::{IP_PKTINFO, IPV6_PKTINFO, IPV6_RECVPKTINFO};
-        if level == PROTO_IP && optname == IP_PKTINFO {
-            let _ = read_int_sockopt(current, optval, optlen)?;
-            return Ok(0);
+    if level == PROTO_IP && optname == linux_raw_sys::net::IP_PKTINFO {
+        if !socket.is_inet() {
+            return Err(StarryError::OperationNotSupported);
         }
+        let enabled = match optlen as i32 {
+            length if length < 0 => return Err(StarryError::InvalidInput),
+            0 => false,
+            1..=3 => optval.read(current)? != 0,
+            _ => optval.cast::<i32>().read(current)? != 0,
+        };
+        socket.set_option(SetSocketOption::RecvPacketInfo(&enabled))?;
+        return Ok(0);
+    }
+
+    // Native IPv6 packet-info delivery remains outside the IPv4 implementation.
+    {
+        use linux_raw_sys::net::{IPV6_PKTINFO, IPV6_RECVPKTINFO};
         if level == IPPROTO_IPV6 as u32 && (optname == IPV6_RECVPKTINFO || optname == IPV6_PKTINFO)
         {
             ensure_ipv6_socket(&socket)?;
