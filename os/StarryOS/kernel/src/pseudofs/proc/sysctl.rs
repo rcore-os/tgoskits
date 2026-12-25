@@ -219,8 +219,20 @@ const SYSCTL_ROOT: &[SysctlEntry] = &[
     sysctl_entry!("user", |fs| sysctl_dir(fs, SYSCTL_USER)),
 ];
 
+/// Builds the read-only `/proc/sys/kernel/ngroups_max` file. The text is
+/// formatted at read time from `NGROUPS_MAX`, the same constant
+/// `sys_setgroups` enforces, so the published limit cannot drift from the
+/// real one. Mode `0o444` matches Linux's read-only exposure of this table
+/// entry on kernels where `ngroups_max` is not runtime-tunable.
+fn ngroups_max_proc_file(fs: &Arc<SimpleFs>) -> Arc<SimpleFile> {
+    proc_file(fs.clone(), 0o444, || {
+        Ok(format!("{}\n", crate::syscall::NGROUPS_MAX))
+    })
+}
+
 const SYSCTL_KERNEL: &[SysctlEntry] = &[
     sysctl_entry!("pid_max", |fs| unsupported_limit_sysctl_file(fs, "32768\n")),
+    sysctl_entry!("ngroups_max", |fs| ngroups_max_proc_file(fs)),
     sysctl_readonly!("osrelease", "6.6.0-starry\n"),
     sysctl_readonly!("ostype", "Linux\n"),
     sysctl_entry!("hostname", |fs| uts_name_proc_file(
