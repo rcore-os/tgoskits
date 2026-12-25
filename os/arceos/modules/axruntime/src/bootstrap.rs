@@ -262,6 +262,8 @@ fn initialize_kernel_services(cpu_id: usize, arg: usize) {
 }
 
 fn discover_devices(cpu_id: usize) {
+    #[cfg(all(feature = "display", not(any(test, feature = "host-test"))))]
+    ax_hal::boot::retire_early_display();
     crate::devices::probe_all_devices();
     crate::serial::init(cpu_id);
     match crate::console::activate_before_smp() {

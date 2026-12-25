@@ -37,7 +37,7 @@ pub use generic_timer::try_init_epoch_offset;
 pub use somehal::console::deferred_boot_console_failure;
 pub use somehal::{
     ExecutionSnapshot, HandoffError, PhysicalRange, boot_resources, draw_early_display,
-    initial_wb_root_retired,
+    initial_wb_root_retired, retire_early_display,
 };
 
 /// Returns the framework IRQ number used for inter-processor interrupts.

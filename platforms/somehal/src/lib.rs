@@ -69,7 +69,7 @@ pub use someboot::{
     boot_resources::PhysicalRange,
     bootargs, draw_early_display, entry, fdt_addr, fdt_addr_phys,
     handoff::{ExecutionSnapshot, HandoffError},
-    mem, rsdp_addr_phys, smp,
+    mem, retire_early_display, rsdp_addr_phys, smp,
 };
 /// Declares the callback that continues secondary CPU startup in the kernel.
 ///
