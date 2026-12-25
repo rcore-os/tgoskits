@@ -12,10 +12,10 @@ default = []
 ax-std = ["dep:ax-cpu", "dep:ax-driver", "dep:ax-hal", "dep:ax-std", "ax-std/arceos"]
 efi = ["ax-std", "ax-std/efi"]
 memtest = ["ax-std", "ax-std/alloc"]
-mem-stage1-transition = ["task-runtime", "ax-std/alloc", "ax-std/ipi", "ax-std/paging"]
+mem-stage1-transition = ["task-runtime", "ax-std/alloc", "ax-std/ipi", "ax-std/paging", "dep:ax-memory-addr"]
 task-runtime = ["ax-std"]
 cpu-capacity = ["task-runtime"]
-atomic64 = ["ax-std"]
+atomic64 = ["ax-std", "dep:ax-atomic"]
 serial-rx = ["task-runtime", "dep:ax-runtime", "ax-runtime/fault-injection", "ax-runtime/lockdep"]
 task-yield = ["task-runtime", "ax-std/fp-simd"]
 task-affinity = ["task-runtime"]
@@ -25,16 +25,16 @@ task-fair-idle-pull = ["task-runtime", "ax-std/alloc"]
 task-fair-wake-idle-sibling = ["task-runtime"]
 task-wait-queue = ["dep:ax-task", "task-runtime", "dep:ax-runtime", "ax-runtime/fault-injection", "ax-std/tls"]
 task-wait-queue-remote-wake = ["dep:ax-task", "ax-task/fault-injection", "task-runtime", "ax-std/ipi"]
-task-ipi = ["task-runtime", "ax-std/alloc", "ax-std/ipi", "dep:ax-ipi", "ax-ipi/fault-injection"]
+task-ipi = ["task-runtime", "ax-std/alloc", "ax-std/ipi", "dep:ax-ipi", "ax-ipi/fault-injection", "dep:ax-atomic"]
 task-irq = ["task-runtime"]
 task-kernel-timer = ["task-runtime"]
 task-nohz-full = ["task-runtime", "ax-std/ipi"]
 task-executor = ["task-runtime"]
 task-tls = ["task-runtime", "ax-std/tls", "ax-std/alloc"]
-task-pi-mutex = ["task-runtime", "dep:ax-task", "ax-task/fault-injection"]
+task-pi-mutex = ["task-runtime", "dep:ax-task", "ax-task/fault-injection", "dep:ax-atomic"]
 task-preempt-guard = ["task-runtime"]
 task-priority = ["task-runtime", "ax-std/alloc"]
-task-rt-policy = ["task-runtime", "ax-std/alloc"]
+task-rt-policy = ["task-runtime", "ax-std/alloc", "dep:ax-atomic"]
 task-scheduler-irq-window = ["task-runtime", "ax-std/ipi", "ax-std/qperf-metrics"]
 task-scheduler-tick-pause = ["task-runtime", "dep:ax-runtime", "ax-runtime/scheduler-tick-pause"]
 task-sleep = ["task-runtime"]
@@ -138,7 +138,7 @@ ax-fs-ng = { workspace = true, optional = true }
 ax-block = { workspace = true, optional = true, features = ["cache"] }
 ax-hal = { workspace = true, optional = true }
 ax-ipi = { workspace = true, optional = true }
-ax-memory-addr.workspace = true
+ax-memory-addr = { workspace = true, optional = true }
 ax-std = { workspace = true, optional = true, features = ["default"] }
 axbacktrace = { workspace = true, optional = true }
 axfs-ramfs = { workspace = true, optional = true }
@@ -156,11 +156,11 @@ toml = { workspace = true, features = ["parse", "serde"] }
 path = "../board-orangepi-5-plus/suite.toml"
 
 [target.'cfg(target_has_atomic = "64")'.dependencies]
-ax-atomic.workspace = true
+ax-atomic = { workspace = true, optional = true }
 
 [target.'cfg(all(not(target_has_atomic = "64"), any(target_os = "linux", target_os = "android")))'.dependencies]
-ax-atomic = { workspace = true, features = ["fallback"] }
+ax-atomic = { workspace = true, optional = true, features = ["fallback"] }
 
 [target.'cfg(all(not(target_has_atomic = "64"), not(any(target_os = "linux", target_os = "android"))))'.dependencies]
-ax-atomic.workspace = true
+ax-atomic = { workspace = true, optional = true }
 

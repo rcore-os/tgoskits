@@ -11,14 +11,14 @@
 //! each unsplit load/modify/store pair. This is sound only for single-hart
 //! S-mode kernels, which is the contract of the RISC-V 32-bit ArceOS path.
 
-pub use core::sync::atomic::{
-    AtomicBool, AtomicI8, AtomicI16, AtomicI32, AtomicIsize, AtomicPtr, AtomicU8, AtomicU16,
-    AtomicU32, AtomicUsize, Ordering, compiler_fence, fence,
-};
 use core::{
     cell::UnsafeCell,
     fmt, ptr,
-    sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
+    sync::atomic::{
+        Ordering,
+        Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
+        fence,
+    },
 };
 
 #[inline]
