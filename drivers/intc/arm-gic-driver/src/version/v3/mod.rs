@@ -48,6 +48,7 @@ impl SGITarget {
     }
 }
 
+/// Set of PEs sharing AFF1-AFF3, selected by a 16-bit AFF0 bitmap.
 #[derive(Debug, Clone, Copy)]
 pub struct TargetList {
     /// Affinity level 3 (highest level)
@@ -88,6 +89,12 @@ impl TargetList {
         }
     }
 
+    /// Adds a PE to the target bitmap.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `affinity` has different AFF1-AFF3 levels from the list.
+    /// `affinity.aff0` must be below 16 to fit the target bitmap.
     pub fn add(&mut self, affinity: Affinity) {
         assert!(
             affinity.aff3 == self.aff3 && affinity.aff2 == self.aff2 && affinity.aff1 == self.aff1,
@@ -96,6 +103,7 @@ impl TargetList {
         self.target_list |= 1 << affinity.aff0; // Set bit for the target CPU
     }
 
+    /// Returns an iterator over selected PEs in ascending AFF0 order.
     pub fn affinity_list(&self) -> impl Iterator<Item = Affinity> {
         (0..16)
             .filter(move |i| (self.target_list & (1 << i)) != 0)
@@ -283,6 +291,7 @@ impl DistributorOperations {
     }
 }
 
+/// Per-CPU initialization context captured from a `Gic` instance.
 #[derive(Clone, Copy)]
 pub struct CpuInterfaceInit {
     gicr: VirtAddr,
@@ -327,10 +336,12 @@ impl Gic {
         unsafe { &*self.gicd.as_ptr() }
     }
 
+    /// Returns the GICR region base address supplied at construction.
     pub fn gicr_addr(&self) -> VirtAddr {
         self.gicr
     }
 
+    /// Returns the GICD base address supplied at construction.
     pub fn gicd_addr(&self) -> VirtAddr {
         self.gicd
     }
@@ -345,6 +356,7 @@ impl Gic {
         }
     }
 
+    /// Returns a copyable per-CPU initializer for this GIC's security state.
     pub fn cpu_interface_init(&self) -> CpuInterfaceInit {
         CpuInterfaceInit {
             gicr: self.gicr,
@@ -459,14 +471,22 @@ impl Gic {
         self.gicd().max_intid()
     }
 
+    /// Returns whether the Distributor advertises LPI support.
     pub fn supports_lpis(&self) -> bool {
         self.gicd().has_lpis()
     }
 
+    /// Counts redistributor frames by walking GICR until `TYPER.Last` is set.
     pub fn redistributor_count(&self) -> usize {
         self.rd_slice().iter().count()
     }
 
+    /// Returns the ITS collection target for the current CPU's redistributor.
+    ///
+    /// When `use_physical_target` is true, returns `gicr_phys_base`; otherwise
+    /// returns the redistributor's processor number shifted into bits `[31:16]`.
+    /// In virtual-target mode this panics when no redistributor matches the
+    /// current CPU affinity.
     pub fn current_collection_target(&self, gicr_phys_base: u64, use_physical_target: bool) -> u64 {
         if use_physical_target {
             gicr_phys_base
@@ -475,6 +495,12 @@ impl Gic {
         }
     }
 
+    /// Finds the redistributor matching `affinity` and returns its ITS target.
+    ///
+    /// Physical mode returns `gicr_phys_base` plus the redistributor frame
+    /// index times the frame size; virtual mode returns the redistributor's
+    /// processor number in bits `[31:16]`. Returns `None` when no redistributor
+    /// reports the requested affinity.
     pub fn collection_target_for_affinity(
         &self,
         gicr_phys_base: u64,
@@ -498,6 +524,12 @@ impl Gic {
             })
     }
 
+    /// Programs the LPI property and pending tables on every redistributor.
+    ///
+    /// Each redistributor `idx` receives a pending table at
+    /// `pending_table_phys_base + idx * pending_table_stride`. Returns the
+    /// first configuration error reported by a redistributor, such as a
+    /// write-completion timeout; a DSB is issued after all succeed.
     pub fn init_lpi_tables(
         &self,
         property_table_phys: u64,
@@ -892,6 +924,11 @@ impl Gic {
         }
     }
 
+    /// Returns the configured trigger mode for an interrupt.
+    ///
+    /// Private SGI/PPI state is read from the current CPU's redistributor;
+    /// SPI state is read from the Distributor's `ICFGR`. Panics when an SPI
+    /// index exceeds `GICD_ICFGR`.
     pub fn get_cfg(&self, id: IntId) -> Trigger {
         if id.is_private() {
             self.current_rd_ref().sgi.get_cfgr(id)
@@ -927,6 +964,10 @@ impl Gic {
         let _ = self.gicd().set_interrupt_route(id.to_u32(), affinity);
     }
 
+    /// Returns the affinity routed for an SPI, if a specific PE is targeted.
+    ///
+    /// Returns `None` when the SPI is configured for any participating PE or
+    /// when the Distributor does not report a route. Panics for SGIs and PPIs.
     pub fn get_target_cpu(&self, id: IntId) -> Option<Affinity> {
         // Only SPIs (Shared Peripheral Interrupts) can have their target CPU set
         // SGIs and PPIs are always private to a specific CPU core
@@ -937,12 +978,14 @@ impl Gic {
         self.gicd().get_interrupt_route(id.to_u32())
     }
 
+    /// Returns the CPU-interface count encoded by `GICD_TYPER.CPUNumber` plus one.
     pub fn max_cpu_num(&self) -> usize {
         self.gicd().max_cpu_num() as _
     }
 }
 
 impl CpuInterfaceInit {
+    /// Creates a `CpuInterface` for the current CPU from this initializer.
     pub fn cpu_interface(&self) -> CpuInterface {
         CpuInterface {
             rd: current_rd_from(self.gicr).as_ptr(),
@@ -1070,24 +1113,29 @@ impl CpuInterface {
         });
     }
 
+    /// Returns whether Group 1 interrupts use two-step EOI.
     pub fn eoi_mode(&self) -> bool {
         ICC_CTLR_EL1.is_set(ICC_CTLR_EL1::EOIMODE)
     }
 
+    /// Acknowledges the highest-priority pending Group 0 interrupt.
     pub fn ack0(&self) -> IntId {
         let raw = ICC_IAR0_EL1.read(ICC_IAR0_EL1::INTID) as u32;
         unsafe { IntId::raw(raw) }
     }
 
+    /// Acknowledges the highest-priority pending Group 1 interrupt.
     pub fn ack1(&self) -> IntId {
         let raw = ICC_IAR1_EL1.read(ICC_IAR1_EL1::INTID) as u32;
         unsafe { IntId::raw(raw) }
     }
 
+    /// Signals end of interrupt for a Group 0 INTID.
     pub fn eoi0(&self, ack: IntId) {
         ICC_EOIR0_EL1.write(ICC_EOIR0_EL1::INTID.val(ack.to_u32() as _));
     }
 
+    /// Signals end of interrupt for a Group 1 INTID.
     pub fn eoi1(&self, ack: IntId) {
         ICC_EOIR1_EL1.write(ICC_EOIR1_EL1::INTID.val(ack.to_u32() as _));
     }
@@ -1102,6 +1150,11 @@ impl CpuInterface {
         ICC_PMR_EL1.write(ICC_PMR_EL1::PRIORITY.val(mask as _));
     }
 
+    /// Enables or disables a private SGI or PPI on the current redistributor.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is not a private interrupt.
     pub fn set_irq_enable(&self, id: IntId, enable: bool) {
         assert!(
             id.is_private(),
@@ -1110,6 +1163,11 @@ impl CpuInterface {
         self.rd().sgi.set_enable_interrupt(id, enable);
     }
 
+    /// Returns whether a private SGI or PPI is enabled on the current redistributor.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is not a private interrupt.
     pub fn is_irq_enable(&self, id: IntId) -> bool {
         assert!(
             id.is_private(),
@@ -1128,6 +1186,11 @@ impl CpuInterface {
         self.rd().sgi.set_priority(id, priority);
     }
 
+    /// Reads the eight-bit priority of a private SGI or PPI.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is not a private interrupt.
     pub fn get_priority(&self, id: IntId) -> u8 {
         assert!(
             id.is_private(),
@@ -1136,6 +1199,11 @@ impl CpuInterface {
         self.rd().sgi.get_priority(id)
     }
 
+    /// Marks a private SGI or PPI active or inactive on the current redistributor.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is not a private interrupt.
     pub fn set_active(&self, id: IntId, active: bool) {
         assert!(
             id.is_private(),
@@ -1144,6 +1212,11 @@ impl CpuInterface {
         self.rd().sgi.set_active(id, active);
     }
 
+    /// Returns whether a private SGI or PPI is active on the current redistributor.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is not a private interrupt.
     pub fn is_active(&self, id: IntId) -> bool {
         assert!(
             id.is_private(),
@@ -1152,6 +1225,11 @@ impl CpuInterface {
         self.rd().sgi.is_active(id)
     }
 
+    /// Marks a private SGI or PPI pending or clears its pending state.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is not a private interrupt.
     pub fn set_pending(&self, id: IntId, pending: bool) {
         assert!(
             id.is_private(),
@@ -1160,6 +1238,11 @@ impl CpuInterface {
         self.rd().sgi.set_pending(id, pending);
     }
 
+    /// Returns whether a private SGI or PPI is pending on the current redistributor.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is not a private interrupt.
     pub fn is_pending(&self, id: IntId) -> bool {
         assert!(
             id.is_private(),
@@ -1168,6 +1251,11 @@ impl CpuInterface {
         self.rd().sgi.is_pending(id)
     }
 
+    /// Configures a private SGI or PPI as edge- or level-triggered.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is not a private interrupt.
     pub fn set_cfg(&self, id: IntId, cfg: Trigger) {
         assert!(
             id.is_private(),
@@ -1176,6 +1264,11 @@ impl CpuInterface {
         self.rd().sgi.set_cfgr(id, cfg);
     }
 
+    /// Reads the trigger configuration of a private SGI or PPI.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is not a private interrupt.
     pub fn get_cfg(&self, id: IntId) -> Trigger {
         assert!(
             id.is_private(),
@@ -1184,37 +1277,47 @@ impl CpuInterface {
         self.rd().sgi.get_cfgr(id)
     }
 
+    /// Sends SGI `sgi_id` to `target` through `ICC_SGI1R_EL1`.
+    ///
+    /// Panics if `sgi_id` is not an SGI (`0..=15`).
     pub fn send_sgi(&self, sgi_id: IntId, target: SGITarget) {
         send_sgi(sgi_id, target);
     }
 
+    /// Returns a zero-sized handle for current-CPU system-register operations.
     pub const fn trap_operations(&self) -> TrapOp {
         TrapOp {}
     }
 }
 
+/// Zero-sized capability for current-CPU GICv3 system-register operations.
 pub struct TrapOp {}
 
 unsafe impl Send for TrapOp {}
 unsafe impl Sync for TrapOp {}
 
 impl TrapOp {
+    /// Returns whether Group 1 interrupts use two-step EOI.
     pub fn eoi_mode(&self) -> bool {
         eoi_mode()
     }
 
+    /// Acknowledges the highest-priority pending Group 0 interrupt.
     pub fn ack0(&self) -> IntId {
         ack0()
     }
 
+    /// Acknowledges the highest-priority pending Group 1 interrupt.
     pub fn ack1(&self) -> IntId {
         ack1()
     }
 
+    /// Signals end of interrupt for a Group 0 INTID.
     pub fn eoi0(&self, ack: IntId) {
         eoi0(ack);
     }
 
+    /// Signals end of interrupt for a Group 1 INTID.
     pub fn eoi1(&self, ack: IntId) {
         eoi1(ack);
     }
@@ -1225,24 +1328,29 @@ impl TrapOp {
     }
 }
 
+/// Returns whether Group 1 interrupts use two-step EOI.
 pub fn eoi_mode() -> bool {
     ICC_CTLR_EL1.is_set(ICC_CTLR_EL1::EOIMODE)
 }
 
+/// Acknowledges the highest-priority pending Group 0 interrupt.
 pub fn ack0() -> IntId {
     let raw = ICC_IAR0_EL1.read(ICC_IAR0_EL1::INTID) as u32;
     unsafe { IntId::raw(raw) }
 }
 
+/// Acknowledges the highest-priority pending Group 1 interrupt.
 pub fn ack1() -> IntId {
     let raw = ICC_IAR1_EL1.read(ICC_IAR1_EL1::INTID) as u32;
     unsafe { IntId::raw(raw) }
 }
 
+/// Signals end of interrupt for a Group 0 INTID on the current CPU.
 pub fn eoi0(ack: IntId) {
     ICC_EOIR0_EL1.write(ICC_EOIR0_EL1::INTID.val(ack.to_u32() as _));
 }
 
+/// Signals end of interrupt for a Group 1 INTID on the current CPU.
 pub fn eoi1(ack: IntId) {
     ICC_EOIR1_EL1.write(ICC_EOIR1_EL1::INTID.val(ack.to_u32() as _));
 }

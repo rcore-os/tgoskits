@@ -16,11 +16,49 @@ use axfs_ng_vfs::{VfsError, VfsResult};
 use super::directory::require_proc_task;
 use crate::{
     mm::ProcessMemStats,
-    task::{PidView, TgidNumber, TidNumber, UserTaskRef, WeakUserTaskRef},
+    pseudofs::DirectRwFsFileOps,
+    task::{PidView, TgidNumber, TidNumber, UserTaskRef, WeakUserTaskRef, current_user_task},
 };
+pub(super) struct ProcStatusFile {
+    pub(super) task: WeakUserTaskRef,
+    pub(super) view: PidView,
+    pub(super) observer: Option<crate::namespace::UserNamespaceRef>,
+}
+
+impl DirectRwFsFileOps for ProcStatusFile {
+    fn open(&self, _access: axfs_ng_vfs::OpenAccess) -> VfsResult<Option<Self>> {
+        Ok(Some(Self {
+            task: self.task,
+            view: self.view.clone(),
+            observer: Some(
+                current_user_task()
+                    .as_thread()
+                    .cred()
+                    .user_namespace()
+                    .clone(),
+            ),
+        }))
+    }
+
+    fn read_at(&self, buffer: &mut [u8], offset: u64) -> VfsResult<usize> {
+        let observer = self.observer.as_ref().ok_or(VfsError::BadFileDescriptor)?;
+        let status = render_thread_status(&self.task, &self.view, observer)?;
+        if offset >= status.len() as u64 {
+            return Ok(0);
+        }
+        let content = &status.as_bytes()[offset as usize..];
+        let count = buffer.len().min(content.len());
+        buffer[..count].copy_from_slice(&content[..count]);
+        Ok(count)
+    }
+}
 
 /// Render status using the process owned by this exact task generation.
-pub(super) fn render_thread_status(task: &WeakUserTaskRef, view: &PidView) -> VfsResult<String> {
+fn render_thread_status(
+    task: &WeakUserTaskRef,
+    view: &PidView,
+    observer: &crate::namespace::UserNamespaceRef,
+) -> VfsResult<String> {
     let task = require_proc_task(task)?;
     let thread = task.as_thread();
     let proc_data = &thread.proc_data;
@@ -61,6 +99,7 @@ pub(super) fn render_thread_status(task: &WeakUserTaskRef, view: &PidView) -> Vf
         task.affinity(),
         ax_runtime::hal::cpu_num(),
         &mem,
+        observer,
     ))
 }
 
@@ -88,6 +127,7 @@ struct TaskStatusFields<'a> {
     cpus_allowed: &'a str,
     cpus_allowed_list: &'a str,
     mem: &'a ProcessMemStats,
+    observer: &'a crate::namespace::UserNamespaceRef,
 }
 
 fn render_task_status(
@@ -95,6 +135,7 @@ fn render_task_status(
     cpumask: CpuSet,
     cpu_num: usize,
     mem: &ProcessMemStats,
+    observer: &crate::namespace::UserNamespaceRef,
 ) -> String {
     let cpus_allowed = format_cpumask_hex(&cpumask, cpu_num);
     let cpus_allowed_list = format_cpumask_list(&cpumask, cpu_num);
@@ -104,13 +145,20 @@ fn render_task_status(
         cpus_allowed: &cpus_allowed,
         cpus_allowed_list: &cpus_allowed_list,
         mem,
+        observer,
     })
 }
 
 #[rustfmt::skip]
 fn render_task_status_fields(status: &TaskStatusFields<'_>) -> String {
     let base = &status.base;
-    let groups = SupplementaryGroups(&base.cred.groups);
+    let (uid_map, gid_map) = {
+        let observer = status.observer.lock_irqsave();
+        (observer.uid_map_snapshot(), observer.gid_map_snapshot())
+    };
+    let uid = |value| uid_map.project_kernel(value).unwrap_or(65534);
+    let gid = |value| gid_map.project_kernel(value).unwrap_or(65534);
+    let groups = SupplementaryGroups { groups: &base.cred.groups, map: &gid_map };
     // NOTE: `Threads:\t<n>` is REQUIRED by psutil. `Process.num_threads()`
     // does `int(re.compile(br'Threads:\t(\d+)').findall(data)[0])`, which
     // raises an *uncaught* IndexError (not NoSuchProcess/AccessDenied/
@@ -147,8 +195,8 @@ fn render_task_status_fields(status: &TaskStatusFields<'_>) -> String {
         base.pid.get(),
         base.ppid.map_or(0, TgidNumber::get),
         base.tracer_pid.map_or(0, TidNumber::get),
-        base.cred.uid, base.cred.euid, base.cred.suid, base.cred.fsuid,
-        base.cred.gid, base.cred.egid, base.cred.sgid, base.cred.fsgid,
+        uid(base.cred.uid), uid(base.cred.euid), uid(base.cred.suid), uid(base.cred.fsuid),
+        gid(base.cred.gid), gid(base.cred.egid), gid(base.cred.sgid), gid(base.cred.fsgid),
         groups,
         base.cred.cap_inheritable,
         base.cred.cap_permitted,
@@ -164,15 +212,22 @@ fn render_task_status_fields(status: &TaskStatusFields<'_>) -> String {
 
 /// A `/proc/<pid>/status` supplementary-group list, written directly into the
 /// status buffer to avoid an additional allocation for large valid group sets.
-struct SupplementaryGroups<'a>(&'a [u32]);
+struct SupplementaryGroups<'a> {
+    groups: &'a [u32],
+    map: &'a crate::namespace::UserIdMap,
+}
 
 impl core::fmt::Display for SupplementaryGroups<'_> {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        for (index, group) in self.0.iter().enumerate() {
+        for (index, group) in self.groups.iter().enumerate() {
             if index != 0 {
                 formatter.write_str(" ")?;
             }
-            write!(formatter, "{group}")?;
+            write!(
+                formatter,
+                "{}",
+                self.map.project_kernel(*group).unwrap_or(65534)
+            )?;
         }
         Ok(())
     }

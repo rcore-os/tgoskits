@@ -10,6 +10,7 @@ use crate::{
 
 /// Extent-tree view bound to a single inode.
 pub struct ExtentTree<'a> {
+    /// Inode whose `i_block` extent tree is read or updated through this view.
     pub inode: &'a mut Ext4Inode,
     pub(super) block_size: usize,
     inode_num: Option<InodeNumber>,

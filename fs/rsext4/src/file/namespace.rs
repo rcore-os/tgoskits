@@ -10,7 +10,10 @@ use crate::{Ext4Result, Jbd2Dev, io::BlockIo};
 #[derive(Debug)]
 #[must_use]
 pub struct NamespaceOutcome<E, T = ()> {
+    /// Observed namespace effect, independent of `completion`.
     pub effect: E,
+    /// Completion result after any follow-up work; failure does not imply the
+    /// effect is unchanged.
     pub completion: Ext4Result<T>,
 }
 

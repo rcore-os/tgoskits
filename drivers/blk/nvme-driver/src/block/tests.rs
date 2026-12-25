@@ -125,6 +125,53 @@ fn ready_online_smp_does_not_reissue_resources_or_change_device_info() {
 }
 
 #[test]
+fn quiesce_during_watchdog_disable_waits_for_controller_registers() {
+    let mut registers = vec![0_u64; 0x2000 / core::mem::size_of::<u64>()];
+    registers[0] = 63;
+    let bar = NonNull::new(registers.as_mut_ptr().cast::<u8>()).unwrap();
+    // SAFETY: the initialized, aligned aperture outlives the controller. The
+    // test emulates hardware only between synchronous controller transitions.
+    let nvme = unsafe {
+        Nvme::from_borrowed_registers_for_test(bar, test_dma(), Config::msix(4096, [0, 1]).unwrap())
+    }
+    .unwrap();
+    let mut controller = NvmeBlockDriver::from_nvme(nvme);
+    let mut advance = |event| controller.advance(event).unwrap().controller_state();
+    let pending = ControllerState::RegisterPending {
+        retry_after: REGISTER_RETRY_DELAY,
+    };
+    // SAFETY: CC and CSTS are aligned 32-bit registers in the live test BAR.
+    let (cc, csts) = unsafe {
+        (
+            bar.as_ptr().add(0x14).cast::<u32>(),
+            bar.as_ptr().add(0x1c).cast::<u32>(),
+        )
+    };
+    // SAFETY: no controller access overlaps this simulated ready state.
+    unsafe {
+        cc.write_volatile(1);
+        csts.write_volatile(1);
+    }
+    assert_eq!(advance(ControllerEvent::Watchdog { queue_id: 0 }), pending);
+    assert_eq!(advance(ControllerEvent::QuiesceIrqs), pending);
+    assert_eq!(advance(ControllerEvent::Rearm { source_id: 0 }), pending);
+    assert_eq!(advance(ControllerEvent::RegisterRetry), pending);
+
+    // SAFETY: simulate an unacknowledged CC.EN clear with CSTS.RDY already low.
+    unsafe {
+        cc.write_volatile(1);
+        csts.write_volatile(0);
+    }
+    assert_eq!(advance(ControllerEvent::Shutdown), pending);
+    // SAFETY: emulate the final CC.EN acknowledgement between transitions.
+    unsafe { cc.write_volatile(0) };
+    assert_eq!(
+        advance(ControllerEvent::RegisterRetry),
+        ControllerState::Shutdown
+    );
+}
+
+#[test]
 fn rearm_during_initialization_preserves_waiting_for_irq_state() {
     let mut registers = vec![0_u64; 0x2000 / core::mem::size_of::<u64>()];
     registers[0] = 63;

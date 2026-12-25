@@ -1,6 +1,7 @@
 args = [
     "-nographic",
     "-no-shutdown",
+    "-accel", "kvm",
     "-cpu", "host",
     "-smp", "4",
     "-m", "16G",

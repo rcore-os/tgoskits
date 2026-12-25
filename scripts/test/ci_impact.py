@@ -46,6 +46,9 @@ TEST_SUITE_PATHS = (
     # are still a registered AxVisor suite and must route to the same checks
     # instead of being ignored as ordinary `apps/**` files.
     (Path("apps/axvisor"), "axvisor"),
+    # Script-driven ArceOS benchmarks are owned by the nightly suite, not
+    # ordinary CI packages or `cargo xtask arceos test` cases.
+    (Path("benchmarks/arceos"), "arceos"),
     # Real board performance cases live outside `test-suit`, but their paths are
     # still a registered AxVisor suite: PR routing must select the same checks
     # instead of silently ignoring them as ordinary `apps/**` files.
@@ -53,6 +56,9 @@ TEST_SUITE_PATHS = (
     # Starry nightly performance apps live under `benchmarks/starry`; their
     # paths must route to the same nightly checks instead of being ignored.
     (Path("benchmarks/starry"), "starry"),
+    # ArceOS component benchmark apps live under `apps/arceos`; their paths
+    # must reach suite routing instead of being ignored as ordinary apps.
+    (Path("apps/arceos/component-bench"), "arceos"),
 )
 KNOWN_OS_CONFIG_PATHS = (
     (Path("os/arceos/configs"), "arceos"),
@@ -345,7 +351,7 @@ def analyze_changed_paths(
                 path, Path("virtualization/axivshmem")
             ):
                 input_selections.add("axvisor:qemu:aarch64")
-            if _test_suite_os(path) is not None:
+            if test_suite_os(path) is not None:
                 test_suite_paths.add(path.as_posix())
                 known_input = True
             else:
@@ -719,7 +725,7 @@ def _package_axtest_arches(package: dict) -> set[str]:
 
 def _is_known_input_path(path: Path) -> bool:
     return (
-        _test_suite_os(path) is not None
+        test_suite_os(path) is not None
         or bool(_known_input_selections(path))
     )
 
@@ -728,7 +734,7 @@ def _is_declared_package_path(path: Path, package_roots: tuple[Path, ...]) -> bo
     return any(_is_prefix(path, root) for root in package_roots)
 
 
-def _test_suite_os(path: Path) -> str | None:
+def test_suite_os(path: Path) -> str | None:
     for prefix, os_name in TEST_SUITE_PATHS:
         if _is_prefix(path, prefix):
             return os_name

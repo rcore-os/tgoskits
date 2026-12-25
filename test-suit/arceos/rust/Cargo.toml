@@ -15,7 +15,7 @@ memtest = ["ax-std", "ax-std/alloc"]
 mem-stage1-transition = ["task-runtime", "ax-std/alloc", "ax-std/ipi", "ax-std/paging"]
 task-runtime = ["ax-std"]
 cpu-capacity = ["task-runtime"]
-serial-rx = ["task-runtime", "dep:ax-runtime", "ax-runtime/fault-injection"]
+serial-rx = ["task-runtime", "dep:ax-runtime", "ax-runtime/fault-injection", "ax-runtime/lockdep"]
 task-yield = ["task-runtime", "ax-std/fp-simd"]
 task-affinity = ["task-runtime"]
 # Kept outside the general batch: device workers have no CPU hotplug park contract.
@@ -56,6 +56,20 @@ virtio-block-lifecycle = [
     "dep:virtio-drivers",
     "dep:zerocopy",
 ]
+# Same block ownership, launched against a legacy virtio-mmio transport.
+virtio-block-lifecycle-legacy = [
+    "dep:ax-runtime",
+    "ax-std",
+    "ax-driver/virtio-blk",
+    "ax-std/alloc",
+    "dep:ax-alloc",
+    "dep:axklib",
+    "dep:dma-api",
+    "dep:rdif-block",
+    "dep:rdrive",
+    "dep:virtio-drivers",
+    "dep:zerocopy",
+]
 fs-basic = ["ax-std", "ax-driver/nvme", "ax-std/alloc", "ax-std/fatfs", "dep:libc"]
 intel-itco-qemu = ["ax-std", "dep:intel-itco-watchdog"]
 nvme-qemu = [
@@ -78,20 +92,32 @@ iommu-dma = [
     "dep:rdrive",
     "dep:rdif-iommu",
 ]
+nvme-direct-dma = [
+    "ax-std",
+    "ax-driver/nvme",
+    "ax-driver/pci-direct-dma-test",
+    "ax-std/alloc",
+    "ax-std/fatfs",
+    "dep:ax-fs-ng",
+    "dep:ax-block",
+    "dep:rdrive",
+]
 debug-backtrace = ["ax-std", "dep:axbacktrace", "ax-std/backtrace", "ax-std/fs"]
 debug-panic-path = ["ax-std", "dep:axbacktrace", "ax-std/backtrace", "ax-std/fs"]
-display-basic = ["ax-std", "ax-driver/virtio-gpu", "ax-std/display"]
+display-basic = ["ax-std", "dep:ax-graphics", "ax-driver/virtio-gpu", "ax-std/display"]
 eventfd-epoll = ["ax-std", "ax-std/fd", "dep:libc"]
 exception-breakpoint = ["ax-std"]
 lockdep-baseline = ["ax-std", "dep:axfs-ramfs", "dep:axfs-ng-vfs", "ax-std/alloc"]
 lockdep-detect = [
+    "dep:ax-lock-api",
     "ax-std",
-    "dep:axfs-ng-vfs",
+    "dep:ax-sync",
     "ax-std/alloc",
     "ax-std/lockdep",
 ]
 
 [dependencies]
+ax-lock-api = { workspace = true, optional = true }
 cpu-tests = { package = "arceos-cpu-tests", path = "../cpu", optional = true }
 ax-alloc = { workspace = true, optional = true }
 axklib = { workspace = true, optional = true }
@@ -102,9 +128,11 @@ virtio-drivers = { workspace = true, optional = true }
 zerocopy = { workspace = true, optional = true }
 ax-mm = { workspace = true, optional = true }
 ax-runtime = { workspace = true, optional = true }
+ax-sync = { workspace = true, optional = true }
 ax-task = { workspace = true, optional = true }
 ax-cpu = { workspace = true, optional = true }
 ax-driver = { workspace = true, optional = true }
+ax-graphics = { workspace = true, optional = true }
 ax-fs-ng = { workspace = true, optional = true }
 ax-block = { workspace = true, optional = true, features = ["cache"] }
 ax-hal = { workspace = true, optional = true }

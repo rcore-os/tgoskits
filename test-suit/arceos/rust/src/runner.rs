@@ -21,6 +21,20 @@ struct RunnerTaskState {
 }
 
 #[cfg(feature = "task-runtime")]
+#[derive(Clone, Copy, Default)]
+struct RunnerTaskDrift {
+    affinity: bool,
+    policy: bool,
+}
+
+#[cfg(feature = "task-runtime")]
+impl RunnerTaskDrift {
+    fn any(self) -> bool {
+        self.affinity || self.policy
+    }
+}
+
+#[cfg(feature = "task-runtime")]
 impl RunnerTaskState {
     fn capture() -> Self {
         let thread = current_thread_id().expect("test runner must have a task identity");
@@ -37,16 +51,21 @@ impl RunnerTaskState {
         }
     }
 
-    fn restore(self) {
+    fn restore(self) -> RunnerTaskDrift {
         assert_eq!(
             current_thread_id(),
             Ok(self.thread),
             "an ArceOS test must not replace the shared runner task"
         );
+        // Some task tests move or reprioritise the runner thread on purpose, so
+        // the runner repairs the captured state instead of failing those tests.
+        // Record what it had to repair so a real leak stays diagnosable.
+        let mut drift = RunnerTaskDrift::default();
         if ax_std::os::arceos::task::thread::ThreadHandle::lookup(self.thread)
             .map(|thread| thread.base_policy())
             != Ok(self.policy)
         {
+            drift.policy = true;
             ax_std::os::arceos::task::thread::ThreadHandle::lookup(self.thread)
                 .and_then(|thread| thread.set_policy(self.policy))
                 .expect("failed to restore the test runner scheduling policy");
@@ -55,6 +74,7 @@ impl RunnerTaskState {
             .and_then(|thread| thread.affinity())
             != Ok(self.affinity.clone())
         {
+            drift.affinity = true;
             set_current_thread_affinity(self.affinity.clone())
                 .expect("failed to restore the test runner CPU affinity");
         }
@@ -70,6 +90,7 @@ impl RunnerTaskState {
             Ok(self.policy),
             "an ArceOS test must not leak runner scheduling policy"
         );
+        drift
     }
 }
 
@@ -88,7 +109,19 @@ pub fn run() {
         let runner_state = RunnerTaskState::capture();
         let result = (test.run)();
         #[cfg(feature = "task-runtime")]
-        runner_state.restore();
+        {
+            // Restore only the runner task state captured above, including
+            // intentional runner affinity or policy changes. Restore or
+            // readback failure still aborts. The repair log does not certify
+            // cleanup of resources owned by the case.
+            let drift = runner_state.restore();
+            if drift.any() {
+                println!(
+                    "ARCEOS_TEST_RUNNER_STATE_REPAIRED feature={} name={} affinity={} policy={}",
+                    test.feature, test.name, drift.affinity, drift.policy
+                );
+            }
+        }
         match result {
             Ok(()) => {
                 println!(

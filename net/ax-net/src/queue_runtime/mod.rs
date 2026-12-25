@@ -179,30 +179,50 @@ impl WifiRuntimeHandle {
 /// Runtime initialization or lifecycle error.
 #[derive(Debug, thiserror::Error)]
 pub enum NetworkRuntimeError {
+    /// [`NetworkQueueRuntime::shutdown`] was called after shutdown had already
+    /// started.
     #[error("network shutdown has already started")]
     ShutdownAlreadyStarted,
+    /// A queue executor worker could not be joined during shutdown.
     #[error("network worker could not be joined: {0}")]
-    WorkerJoin(ax_task::thread::TaskError),
+    WorkerJoin(
+        /// Underlying task join error.
+        ax_task::thread::TaskError,
+    ),
+    /// IRQ callbacks could not be confirmed quiescent, so backing resources
+    /// remain quarantined.
     #[error("network IRQ callbacks could not be synchronized")]
     IrqShutdownUnconfirmed,
+    /// Device DMA shutdown could not be confirmed, so backing resources remain
+    /// quarantined.
     #[error("network device DMA shutdown was not confirmed")]
     DmaShutdownUnconfirmed,
+    /// Prepared device parts were inconsistent with their IRQ bindings or no
+    /// active owner CPU was available.
     #[error("network device parts are inconsistent with their IRQ bindings")]
     InvalidTopology,
+    /// A queue executor could not be pinned to the specified owner CPU.
     #[error("network queue executor could not be pinned to CPU {0}")]
     WorkerAffinity(usize),
+    /// Spawning a queue executor failed for one owner CPU.
     #[error("network queue executor for CPU {cpu} could not be spawned: {source}")]
     WorkerSpawn {
+        /// Owner CPU whose executor could not be spawned.
         cpu: usize,
         #[source]
+        /// Underlying thread creation error.
         source: ax_task::thread::TaskError,
     },
+    /// Device queue initialization failed.
     #[error("network queue initialization failed: {0}")]
     QueueInit(NetError),
+    /// Registering a fixed-affinity IRQ action failed.
     #[error("network IRQ registration failed: {0}")]
     IrqRegistration(#[from] PinnedNetIrqError),
+    /// Device DMA setup or ownership preparation failed.
     #[error("network DMA setup failed: {0}")]
     Device(#[from] NetError),
+    /// Secure Wi-Fi startup could not obtain required entropy.
     #[error("secure Wi-Fi startup entropy failed: {0}")]
     StartupEntropy(#[from] crate::NetError),
 }
@@ -210,15 +230,21 @@ pub enum NetworkRuntimeError {
 /// Resolved driver source-id to physical IRQ mapping.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ResolvedNetIrqSource {
+    /// Driver-side identifier for this interrupt source.
     pub source_id: NetIrqSourceId,
+    /// Platform interrupt identifier bound to `source_id`.
     pub irq: IrqId,
 }
 
 /// One prepared device and its complete, resolved IRQ source map.
 pub struct NetworkDeviceInput {
+    /// Public device name used for logs, routing, and IRQ action naming.
     pub name: String,
+    /// Prepared driver queues, control endpoints, and DMA-owned parts.
     pub device: PreparedNetDevice,
+    /// Complete mapping from driver source IDs to physical interrupt IDs.
     pub irq_sources: Vec<ResolvedNetIrqSource>,
+    /// Protocol-side transmit backpressure policy for this device.
     pub tx_queue_discipline: TxQueueDiscipline,
 }
 
@@ -228,14 +254,20 @@ pub enum TxQueueDiscipline {
     /// Submit directly to the device and return `Again` when it is busy.
     NoQueue,
     /// Retain frames in submission order while the device is busy.
-    Fifo { max_frames: NonZeroUsize },
+    Fifo {
+        /// Maximum number of frames retained while the device is busy.
+        max_frames: NonZeroUsize,
+    },
 }
 
 /// Result of a bounded hard-IRQ callback.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PinnedNetIrqOutcome {
+    /// The interrupt did not belong to this action.
     Unhandled,
+    /// The action handled the interrupt without requesting a task wake.
     Handled,
+    /// The action handled the interrupt and scheduled work requiring a wake.
     Wake,
 }
 
@@ -245,12 +277,14 @@ pub struct PinnedNetIrqAction {
 }
 
 impl PinnedNetIrqAction {
+    /// Wraps a move-only hard-IRQ callback for registration with an OS adapter.
     pub fn new(handler: impl FnMut() -> PinnedNetIrqOutcome + Send + 'static) -> Self {
         Self {
             handler: Box::new(handler),
         }
     }
 
+    /// Runs the installed callback once and returns its interrupt classification.
     pub fn run(&mut self) -> PinnedNetIrqOutcome {
         (self.handler)()
     }
@@ -259,25 +293,37 @@ impl PinnedNetIrqAction {
 /// OS-specific fixed-affinity IRQ registration error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum PinnedNetIrqError {
+    /// The interrupt identifier or owner CPU is invalid.
     #[error("invalid network IRQ or owner CPU")]
     Invalid,
+    /// The requested fixed affinity conflicts with an existing shared action.
     #[error("network IRQ affinity conflicts with an existing shared action")]
     AffinityConflict,
+    /// The platform cannot route this interrupt with fixed CPU affinity.
     #[error("fixed network IRQ routing is unsupported")]
     Unsupported,
+    /// The platform rejected the IRQ operation for another reason.
     #[error("network IRQ operation failed")]
     Other,
 }
 
 /// Move-only registration lease.  It is created disabled.
 pub trait PinnedNetIrqRegistration: Send + Sync + 'static {
+    /// Returns the fixed CPU that owns this interrupt registration.
     fn owner_cpu(&self) -> usize;
+    /// Enables IRQ delivery to the registered action.
     fn enable(&self) -> Result<(), PinnedNetIrqError>;
+    /// Masks IRQ delivery and waits until no callback can still be running.
     fn disable_and_synchronize(&self) -> Result<(), PinnedNetIrqError>;
 }
 
 /// OS adapter that accepts fixed affinity only.
 pub trait PinnedNetIrqRegistrar: Sync {
+    /// Registers `action` for `irq` on `owner_cpu` and returns a disabled lease.
+    ///
+    /// The adapter must reject requests that cannot be routed exclusively to
+    /// `owner_cpu`; the caller enables the returned lease after startup state
+    /// is fully published.
     fn register(
         &self,
         name: String,
@@ -340,6 +386,7 @@ impl NetworkQueueRuntime {
             .expect("published network port must have a discovery order")
     }
 
+    /// Returns the CPU pinned to the single protocol executor.
     pub fn protocol_owner_cpu(&self) -> usize {
         self.protocol_owner_cpu
     }
@@ -476,6 +523,8 @@ pub struct NetworkRuntimeBuilder<'a> {
 }
 
 impl<'a> NetworkRuntimeBuilder<'a> {
+    /// Creates a builder from prepared devices, the OS IRQ registrar, and the
+    /// CPUs eligible to own queue executors.
     pub fn new(
         devices: Vec<NetworkDeviceInput>,
         registrar: &'a dyn PinnedNetIrqRegistrar,
@@ -488,6 +537,11 @@ impl<'a> NetworkRuntimeBuilder<'a> {
         }
     }
 
+    /// Validates the device topology, starts fixed-affinity queue executors,
+    /// registers IRQ actions, and returns the runtime plus protocol ports.
+    ///
+    /// On failure, prepared DMA backing is cleaned up when an owner CPU exists
+    /// or quarantined when it cannot be proven quiescent.
     pub fn build(
         self,
     ) -> Result<(NetworkQueueRuntime, EthernetFramePortList), NetworkRuntimeError> {

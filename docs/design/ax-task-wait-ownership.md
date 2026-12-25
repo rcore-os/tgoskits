@@ -96,12 +96,12 @@ FIFO 的 `try_down` 和 `up` 保留中断能力。硬中断摘取的生产者引
 | 系统调用/编号 | Linux 基准与稳定链接 | Linux 可观察语义 | StarryOS 入口与调用链 | 实现结论 | 测试与证据 |
 | --- | --- | --- | --- | --- | --- |
 | futex 202 | [waitwake.c](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/kernel/futex/waitwake.c) | 比较用户值，按键和掩码唤醒并返回实际数量 | `sys_futex` → `ResolvedFutex::wait_nofault_until` | 保留桶与 requeue，重停前检查信号，取消和唤醒以 CAS 仲裁 | `task/futex/axtests/repark.rs` |
-| futex WAIT_BITSET_PRIVATE 202 | [waitwake.c](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/kernel/futex/waitwake.c#L671-L679) | 在同一进程地址空间内按地址登记，保存等待掩码 | `sys_futex` → `wait_nofault_until` → 桶内等待记录 | 每个线程单独保存掩码 | `futex-requeue` 依次登记掩码 1 和 6 |
+| futex WAIT_BITSET_PRIVATE 202 | [waitwake.c](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/kernel/futex/waitwake.c#L671-L679) | 在同一进程地址空间内按地址登记，保存等待掩码 | `sys_futex` → `wait_nofault_until` → 桶内等待记录 | 每个线程单独保存掩码 | 历史 `futex-requeue` 依次登记掩码 1 和 6；该用例已退出 |
 | futex REQUEUE_PRIVATE 202 | [requeue.c](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/kernel/futex/requeue.c#L76-L99) | 更换等待键时保留掩码 | `sys_futex` → `ResolvedFutex::requeue_to` → 目标桶 | 原登记随键迁移 | 两次迁移各返回 1，随后在目标地址选择 |
-| futex WAKE_BITSET_PRIVATE 202 | [waitwake.c](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/kernel/futex/waitwake.c#L155-L200) | 零掩码返回 EINVAL，只唤醒掩码相交的等待者 | `sys_futex` → `ResolvedFutex::wake` → `collect_futex_wakes` | 在摘除前检查交集，按实际选中数返回 | [系统用例](../../test-suit/starryos/qemu/standard/system/ipc/futex-requeue/src/main.c)先用 8 检查不相交，再用 4 唤醒第二人，确认返回后用 1 唤醒第一人 |
-| fcntl 72 | [locks.c](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/fs/locks.c) | 阻塞记录锁可被信号中断 | `sys_fcntl` → 文件锁等待 → `wait_if_impl` | 保留锁冲突判断和信号处理 | `bugfix-sigkill-fcntl-race` |
-| epoll_wait 232 | [eventpoll.c](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/fs/eventpoll.c) | 等待事件、期限或信号 | `sys_epoll_wait` → 事件等待 → `wait_if_impl` | 事件顺序由 epoll 管理 | `bugfix-sigkill-epoll-race` |
-| msgrcv 70 | [msg.c](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/ipc/msg.c) | 按消息类型匹配，信号可终止阻塞 | `sys_msgrcv` → `recv_wait_queue.wait_if` | 不修改消息选择和错误映射 | `bugfix-sigkill-sysv-msg-race` |
+| futex WAKE_BITSET_PRIVATE 202 | [waitwake.c](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/kernel/futex/waitwake.c#L155-L200) | 零掩码返回 EINVAL，只唤醒掩码相交的等待者 | `sys_futex` → `ResolvedFutex::wake` → `collect_futex_wakes` | 在摘除前检查交集，按实际选中数返回 | [历史系统用例](https://github.com/rcore-os/tgoskits/blob/07e010fd01bb09c1d280a5695dbc926a4de8f45b/test-suit/starryos/qemu/standard/system/ipc/futex-requeue/src/main.c)（已退出）先用 8 检查不相交，再用 4 唤醒第二人，确认返回后用 1 唤醒第一人 |
+| fcntl 72 | [locks.c](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/fs/locks.c) | 阻塞记录锁可被信号中断 | `sys_fcntl` → 文件锁等待 → `wait_if_impl` | 保留锁冲突判断和信号处理 | `qemu/system/sigkill-fcntl-race` |
+| epoll_wait 232 | [eventpoll.c](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/fs/eventpoll.c) | 等待事件、期限或信号 | `sys_epoll_wait` → 事件等待 → `wait_if_impl` | 事件顺序由 epoll 管理 | `qemu/system/sigkill-epoll-race` |
+| msgrcv 70 | [msg.c](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/ipc/msg.c) | 按消息类型匹配，信号可终止阻塞 | `sys_msgrcv` → `recv_wait_queue.wait_if` | 不修改消息选择和错误映射 | `qemu/system/sigkill-sysv-msg-race` |
 
 ### 3.3 验证与回滚
 

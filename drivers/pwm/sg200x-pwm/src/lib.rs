@@ -31,6 +31,7 @@ register_bitfields![u32,
     Channels [ENABLED OFFSET(0) NUMBITS(4) []]
 ];
 
+/// Size in bytes of the SG200x four-channel PWM register window.
 pub const MMIO_SIZE: usize = 0xd4;
 // Conservative supported range; the vendor driver does not specify a counter
 // width. Do not infer additional high-bit register semantics from mainline.

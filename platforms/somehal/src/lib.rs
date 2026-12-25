@@ -1,3 +1,8 @@
+//! Kernel-side platform HAL built on `someboot`.
+//!
+//! Provides CPU-local setup, boot resource ownership, interrupt-controller
+//! management, timer integration, and power control for TGOSKits runtimes.
+
 #![no_std]
 #![cfg_attr(not(test), no_main)]
 #![allow(unused_features)]
@@ -22,12 +27,16 @@ pub mod console;
 pub mod cpu;
 mod driver;
 mod host_initramfs;
+/// Interrupt-domain, controller, routing, and IPI management.
 pub mod irq;
 mod irq_routing;
+/// Platform identification helpers.
 pub mod platform;
+/// Secondary CPU startup and platform power controls.
 pub mod power;
 #[cfg(any(test, target_arch = "riscv64"))]
 mod riscv_aia;
+/// Kernel callbacks and logical CPU binding used by the platform HAL.
 pub mod setup;
 
 cfg_select! {
@@ -48,7 +57,7 @@ cfg_select! {
     }
 }
 
-pub use boot_console::{ConsoleDeviceIdError, device_id as console_device_id};
+pub use boot_console::{ConsoleDeviceIdError, ConsoleSelection, device_id as console_device_id};
 pub use host_initramfs::{
     Initramfs, InitramfsReclaim, initramfs_range, reclaimed_initramfs, take_initramfs_range,
 };
@@ -96,20 +105,28 @@ use crate::common::PlatOp;
 
 #[cfg(target_arch = "loongarch64")]
 #[path = "arch/loongarch64/mod.rs"]
+/// Architecture-specific platform implementation.
 pub mod arch;
 
 #[cfg(target_arch = "aarch64")]
 #[path = "arch/aarch64/mod.rs"]
+/// Architecture-specific platform implementation.
 pub mod arch;
 
 #[cfg(target_arch = "x86_64")]
 #[path = "arch/x86_64/mod.rs"]
+/// Architecture-specific platform implementation.
 pub mod arch;
 
 #[cfg(target_arch = "riscv64")]
 #[path = "arch/riscv64/mod.rs"]
+/// Architecture-specific platform implementation.
 pub mod arch;
 
+/// Installs the kernel operation callbacks used by the platform HAL.
+///
+/// Call this once during early kernel initialization before CPU-local or MMIO
+/// operations rely on platform services.
 pub fn init(kernel: &'static dyn KernelOp) {
     setup::set_kernel_op(kernel);
 }
@@ -165,9 +182,12 @@ pub unsafe fn initialize_boot_resources() {
     }
 }
 
-static POST_PAGING: ax_lazyinit::OnceLock<()> = ax_lazyinit::OnceLock::new();
+static POST_PAGING: ax_lazyinit::OnceLock<bool> = ax_lazyinit::OnceLock::new();
 
 /// Publishes secondary startup metadata after the bound primary installs its page table.
+///
+/// The stored value is the boot root's retirement, so the wake gate and that
+/// fact are published by the same one-time step.
 ///
 /// # Panics
 /// Panics if `KernelOp::current_cpu_idx()` does not report logical CPU zero
@@ -185,12 +205,28 @@ pub fn post_paging() {
     POST_PAGING.call_once(|| {
         // SAFETY: only the primary may enter, with IRQs masked. The wake path
         // requires this OnceLock to have published the completed metadata.
-        unsafe { someboot::post_allocator() };
+        let boot_root_retired = unsafe { someboot::post_allocator() };
         driver::rdrive_setup();
+        boot_root_retired
     });
 }
 
+/// Reports whether the boot CPU retired the initial wide boot page table as the
+/// root for later CPU startup.
+///
+/// `false` before [`post_paging`] completes and on every boot without the fact,
+/// including a build whose final root is the boot root. The value proves that no
+/// later CPU startup loads the wide boot root; it does not claim any TLB
+/// invalidation for CPUs that already run.
+pub fn initial_wb_root_retired() -> bool {
+    POST_PAGING.get().copied().unwrap_or(false)
+}
+
 #[unsafe(no_mangle)]
+/// Default secondary-CPU entry that parks the CPU indefinitely.
+///
+/// This fallback is used when the kernel does not install a custom
+/// `#[somehal::secondary_entry]` callback.
 pub extern "C" fn __somehal_secondary_default(_meta: &smp::PerCpuMeta) {
     loop {
         core::hint::spin_loop();
@@ -213,6 +249,9 @@ fn secondary_entry() {
             )
         });
 
+    // AArch64 installs the final kernel root in someboot before this shared
+    // entry: the minimal transition root must not outlive the low-PC window.
+    #[cfg(not(target_arch = "aarch64"))]
     someboot::set_kernel_page_table_paddr(meta.primary_table_paddr);
     arch::Plat::secondary_init();
     irq::init_secondary_boot_irqs(meta.cpu_idx);

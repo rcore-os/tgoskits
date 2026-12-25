@@ -81,7 +81,7 @@ pub(crate) fn guest_fdt_policy() -> crate::boot::fdt::core::GuestFdtPolicy {
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-pub(crate) fn host_fdt_bootarg() -> usize {
+pub(crate) fn host_fdt_bootarg() -> Option<usize> {
     target::fdt::host_fdt_bootarg()
 }
 

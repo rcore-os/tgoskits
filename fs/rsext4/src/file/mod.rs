@@ -74,6 +74,17 @@ pub(crate) use xattr::{get_inode_xattr, list_inode_xattrs, remove_inode_xattr, s
 
 pub(crate) use crate::dir::ParentDirEntry;
 
+/// Controls whether a block-data or range operation applies logical write
+/// metadata (`mtime`/`ctime` advancement and set-id clearing).
+///
+/// `Preserve` is reserved for pre-publication staging (such as unwritten-write
+/// preparation) where no visible data or size change has been published yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriteMetadataPolicy {
+    UpdateWriteAccess,
+    Preserve,
+}
+
 /// Returns the directory-entry type Linux derives from a recognized inode mode.
 pub(crate) const fn directory_entry_type_for_mode(mode: u16) -> Option<u8> {
     match mode & Ext4Inode::S_IFMT {

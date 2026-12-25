@@ -219,6 +219,34 @@ echo "STARRY_CODEX_STAGE_G_LOCAL_WORKSPACE_OK"
 echo "STARRY_CODEX_STAGE_G_CODEX_HELP_PASSED"
 SMOKEEOF
 
+    if [[ -n "${CODEX_MIMO_BASE:-}" ]]; then
+        local lib="$overlay_dir/usr/libexec/codex-cli"
+        install -Dm0644 "$app_dir/mimo.sh" "$lib/mimo.sh"
+        install -Dm0755 "$app_dir/online.sh" "$lib/online.sh"
+        if [[ "${CODEX_MIMO_MODE:?}" == live ]]; then
+            install -Dm0755 "$app_dir/tests/live.sh" "$lib/live.sh"
+        fi
+        {
+            printf 'base=%s\n' "$(shell_quote "$CODEX_MIMO_BASE")"
+            printf 'mode=%s\n' "$(shell_quote "${CODEX_MIMO_MODE:?}")"
+            printf 'model=%s\n' "$(shell_quote "${CODEX_MIMO_MODEL:?}")"
+            printf 'rows=%s\n' "$(shell_quote "${CODEX_MIMO_ROWS:?}")"
+            printf 'cols=%s\n' "$(shell_quote "${CODEX_MIMO_COLS:?}")"
+        } > "$lib/session"
+        # A QEMU success matcher redirects stdout, disabling ostool keyboard input.
+        # Start once from the console login shell in this temporary overlay.
+        install -Dm0644 /dev/stdin "$overlay_dir/etc/profile.d/codex-mimo.sh" <<'PROFILE'
+if [ -t 0 ] && [ -f /usr/libexec/codex-cli/session ]; then
+    sh /usr/libexec/codex-cli/online.sh || echo CODEX_MIMO_FAILED
+    /sbin/poweroff -f
+fi
+PROFILE
+        # The host relay owns authentication. Never inject a second login.
+        auth_json=""
+        proxy_url=""
+        env_file=""
+    fi
+
     if [[ -n "$auth_json" ]]; then
         auth_json="$(workspace_path "$auth_json")"
         if [[ ! -f "$auth_json" ]]; then

@@ -16,6 +16,11 @@ pub fn millicelsius(raw: u64, critical: Option<u64>) -> Result<i64, Status> {
     };
     scaled.checked_sub(offset).ok_or(BAD_PARAMETER)
 }
+
+/// Returns whether raw decikelvin `current` reached a valid `critical` trip.
+///
+/// Sentinel and overflow values never trip, and critical values at or below
+/// 2732 decikelvin are treated as invalid.
 pub fn critical_reached(current: u64, critical: u64) -> bool {
     // Policy and sysfs share validity: an overflow/sentinel is not a real trip.
     millicelsius(current, Some(critical)).is_ok()

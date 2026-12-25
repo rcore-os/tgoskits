@@ -128,9 +128,9 @@ ping 默认目标是 guest 自己的默认网关；需要打一个明确的外�
 用例一次性启动三个客户机并在整个序列里保持运行，先完整检查 StarryOS，再切换检查 Linux，最后检查 Zephyr。
 
 1. 读取 `vm list`，确认 Linux、StarryOS、Zephyr 三个 VM 均为 `running`。
-2. 进入 StarryOS（`vm console 2`）：CPU（`/proc/cpuinfo` 含 `processor`）、文件读写、`IFLIST`/`IFNAME`/`LINKUP`、可选静态地址、DHCP、`IP`、`ROUTE` 和 5 次 ping；随后导出 `APT_CONFIG=/etc/apt/axvisor-guest.conf`，用 `apt-cache policy hello` 证明候选来自本地仓库（`APTSRC`），记录安装前状态并执行真实 `apt-get install`、运行 `hello` 与还原，最后 `sync`。
-3. 切到 Linux（`Ctrl+X`、`h`、`vm console 1`）：做同一组独立的 mounts、CPU、文件、网络和本地 APT 检查，并以一次 `sync` 结束。
-4. 切到 Zephyr（`Ctrl+X`、`h`、`vm console 3`）：执行 `kernel version`、`kernel thread list`、`device list`；随后再次 `vm list` 确认三个客户机仍在运行。
+2. 进入 StarryOS（`vm console 2`）：CPU（`/proc/cpuinfo` 含 `processor`）、文件读写、`IFLIST`/`IFNAME`/`LINKUP`、可选静态地址、DHCP、`IP`、`ROUTE` 和 5 次 ping；随后导出 `APT_CONFIG=/etc/apt/axvisor-guest.conf`，用 `apt-cache policy hello` 证明候选来自本地仓库（`APTSRC`），记录安装前状态并执行真实 `apt-get install`、运行 `hello` 与还原，最后 `sync` 并以 `mount -o remount,ro /` 只读重挂根盘。
+3. 切到 Linux（`Ctrl+X`、`h`、`vm console 1`）：做同一组独立的 mounts、CPU、文件、网络和本地 APT 检查，以 `sync` 和 `mount -o remount,ro /` 结束。
+4. 切到 Zephyr（`Ctrl+X`、`h`、`vm console 3`）：执行 `kernel version`、`kernel thread list`、`device list`；随后再次 `vm list` 确认三个客户机仍在运行，最后在 `axvisor:/$` 执行 `vm stop 1 2 3` 优雅停止所有客户机并落盘同步后端存储。
 
 每一步只接受约定的独占标记，例如 `STARRY_IFLIST_PASS`、`STARRY_LINKUP_READY`、`STARRY_NET_PASS`、`STARRY_APTSRC_PASS`、`STARRY_INSTALL_PASS`、`STARRY_HELLO_PASS`、`STARRY_SYNC_PASS`，Linux 的 `LINUX_MOUNTS_PASS` 及对应标记，以及 Zephyr 的 `Zephyr version <major>.<minor>.<patch>`、含 `shell_uart` 与 `idle` 的线程列表和 `serial@feb50000 (READY)`。ping 必须退出码为 0、摘要为 `0% packet loss`，且抓取到的输出里恰有 5 行来自目标地址的回包。任一步失败都会让整个用例失败，不能用重试或放宽断言来掩盖。
 
@@ -139,7 +139,7 @@ ping 默认目标是 guest 自己的默认网关；需要打一个明确的外�
 每一次板卡运行结束后都要做清理，即使用例本身通过也一样；这些操作都不需要修改板卡 U-Boot 环境，全部在板卡原生 Linux 上以 root 进行。
 
 1. 先停止 VM，确认没有 guest 正在使用根盘；运行期间尽量避免在客户机仍挂载时对其发送 `SIGINT` 或直接结束进程。
-2. 对两个镜像先 `e2fsck -fn`：AxVisor 是在客户机仍挂载根盘的情况下退出的，通常会报告待恢复日志、位图或孤儿 inode；再用 `e2fsck -fy` 各自修复，并再次 `e2fsck -fn` 确认返回 0。
+2. 对两个镜像先 `e2fsck -fn`，如异常中止导致未完成只读重挂则用 `e2fsck -fy` 修复并再次 `e2fsck -fn` 确认返回 0；建议在板卡金镜像上启用标准 ext4 日志（`tune2fs -O has_journal`），降低异常断电导致的位图损坏风险。
 3. `e2fsck` 干净只说明文件系统结构正常，不能代替包状态检查：把两个镜像分别只读挂载到宿主并 chroot，运行 `dpkg --audit` 与 `dpkg-query -W hello`。
 4. 若长时间运行或异常结束之后 APT 解析报错，可从验证过的原始备份里只恢复受影响的文件（例如 `/var/lib/apt/extended_states`），而不是整盘覆盖。
 5. 清理完再按第 4.2 节重新运行 `prepare-guest-apt-repo.sh` 重建本地仓库（幂等），使下一次运行从同一状态开始。
@@ -169,4 +169,4 @@ sync
 
 ## 8. CI 注册
 
-本目录的用例已注册为 `.github/ci/checks/axvisor.toml` 中 AxVisor 测试组的自托管板卡持续集成检查 `test-axvisor-self-hosted-board-orangepi-5-plus-triple-guest-functional`，与直接运行 `cargo xtask axvisor test board` 使用同一套 `shell_check_steps` 判定。CI 项在同一个 `command` 里先用 `cargo xtask starry build --config test-suit/axvisor/board/orangepi-5-plus/triple-guest-functional/starry-guest-build.toml --smp 1` 构建客户机内核，成功（`&&`）后才运行板卡入口；`pull_request_command` 是同一条带前置构建的命令，供增量 PR 与套件精确路由使用。
+本目录的用例登记在 `.github/ci/checks/axvisor-nightly.toml` 中，作为自托管板卡 nightly 检查 `test-axvisor-self-hosted-board-orangepi-5-plus-triple-guest-functional`，与直接运行 `cargo xtask axvisor test board` 使用同一套 `shell_check_steps` 判定。因用例直接读写板卡共享持久镜像（异常中止时可能残留未完成的 `dpkg` 状态或未修复的文件系统状态），不将其放在 PR 主门禁中。

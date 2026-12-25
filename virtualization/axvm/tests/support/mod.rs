@@ -14,7 +14,7 @@ use axvm::{
     boot::{BootImageProvider, boot_firmware_load_gpa, guest_boot_policy, prepare_guest_boot},
     config::{AxVCpuConfig, AxVMConfig, AxVMConfigParams, PhysCpuList, RamdiskInfo, VMImageConfig},
 };
-use axvmconfig::{GuestConfig, GuestType, HostDeviceAssignment};
+use axvmconfig::{GuestConfig, GuestProfile, HostDeviceAssignment};
 
 const POLL: Duration = Duration::from_millis(1);
 const MAX_CONSOLE_BYTES: usize = 2 * 1024 * 1024;
@@ -99,7 +99,7 @@ fn prepare_plan(
     let guest = GuestConfig::from_toml(&raw).context("parse guest configuration")?;
     let machine = axvm::machine::current_machine_profile(guest.base.cpu_num);
     let mut passthrough = guest.devices.unresolved_host_devices();
-    if guest.base.guest_type == GuestType::Passthrough
+    if guest.base.guest_type == GuestProfile::Passthrough
         && passthrough.is_empty()
         && let Some(path) = machine.default_passthrough_device_path
     {
@@ -134,7 +134,7 @@ fn prepare_plan(
         },
         pass_through_devices: passthrough,
         excluded_devices: guest.devices.disabled_device_paths(),
-        address_space_policy: guest.base.guest_type.address_space_policy(),
+        guest_profile: guest.base.guest_type,
         memory_regions: guest.kernel.memory_regions.clone(),
         serial_profile: Some(machine.serial),
         serial_backend_factory: Some(serial),
@@ -151,6 +151,7 @@ fn prepare_plan(
         images: Arc::new(Images),
         vcpu_schedule_policy: policy,
         cpu_freq_backend: None,
+        native_power_reservation: None,
     })
 }
 
@@ -270,8 +271,11 @@ impl Fixture {
     ) -> Result<()> {
         let deadline = Instant::now() + timeout;
         loop {
-            self.flush_console()?;
+            // A guest can print its final marker and power off between polls.
+            // Observe the VM state first so a terminal snapshot is always
+            // checked against output drained after that observation.
             let snapshot = self.vm.snapshot();
+            self.flush_console()?;
             ensure!(
                 snapshot.last_failure.is_none(),
                 "VM failed: {:?}",

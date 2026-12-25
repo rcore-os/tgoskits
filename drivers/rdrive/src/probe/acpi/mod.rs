@@ -60,6 +60,10 @@ use x86_64::{
     write_io_u16, write_io_u32,
 };
 
+/// First interrupt vector assigned to ACPI PCI INTx routes.
+///
+/// A route with Global System Interrupt `gsi` uses
+/// `PCI_INTX_VECTOR_BASE + gsi`.
 pub const PCI_INTX_VECTOR_BASE: usize = 0x30;
 const PCI_ROOT_FALLBACK_PATHS: &[&str] = &["\\_SB.PCI0", "\\_SB.PCI1", "\\_SB.PC00", "\\_SB.PC01"];
 
@@ -67,8 +71,11 @@ static SYSTEM: OnceLock<System> = OnceLock::new();
 static NULL_LOCK: RawSpinLock<()> = RawSpinLock::new(());
 
 #[derive(Clone, Copy)]
+/// Locates and maps the ACPI root and its firmware tables.
 pub struct AcpiRoot {
+    /// Physical address of the ACPI Root System Description Pointer (RSDP).
     pub rsdp: usize,
+    /// Converts a physical ACPI table address into a mapped virtual pointer.
     pub phys_to_virt: fn(usize) -> *mut u8,
 }
 
@@ -81,26 +88,37 @@ impl core::fmt::Debug for AcpiRoot {
 }
 
 impl AcpiRoot {
+    /// Creates an ACPI root from an RSDP address and a physical-to-virtual
+    /// conversion function.
     pub const fn new(rsdp: usize, phys_to_virt: fn(usize) -> *mut u8) -> Self {
         Self { rsdp, phys_to_virt }
     }
 
+    /// Creates an ACPI root whose physical addresses are identity-mapped.
     pub const fn identity(rsdp: usize) -> Self {
         Self::new(rsdp, identity_phys_to_virt)
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// ACPI hardware ID and compatible IDs used to match a namespace device.
 pub struct AcpiId {
+    /// Primary ACPI hardware ID (`_HID`).
     pub hid: &'static str,
+    /// ACPI compatible IDs (`_CID`) accepted by the driver.
     pub cids: &'static [&'static str],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// PCI Enhanced Configuration Access Mechanism window discovered from ACPI.
 pub struct AcpiPciEcam {
+    /// PCI segment group served by this configuration window.
     pub segment_group: u16,
+    /// First PCI bus number covered by the window.
     pub bus_start: u8,
+    /// Last PCI bus number covered by the window.
     pub bus_end: u8,
+    /// Physical base address of the configuration aperture.
     pub base_address: u64,
     /// One layout shared by AML accesses and the PCI controller driver.
     pub layout: ConfigSpaceLayout,
@@ -110,6 +128,8 @@ pub struct AcpiPciEcam {
 }
 
 impl AcpiPciEcam {
+    /// Returns the byte size of the configuration-space window covered by this
+    /// ECAM region.
     pub fn size(&self) -> usize {
         self.layout
             .window_size(self.bus_end.saturating_sub(self.bus_start))
@@ -153,6 +173,7 @@ impl AcpiGsiSource {
 }
 
 #[derive(Debug, Clone)]
+/// GSI routing model assembled from ACPI MADT interrupt controller entries.
 pub struct AcpiRouting {
     io_apics: Vec<AcpiIoApic>,
     pch_pics: Vec<AcpiPchPic>,
@@ -162,6 +183,7 @@ pub struct AcpiRouting {
 }
 
 impl AcpiRouting {
+    /// Creates an empty routing model.
     pub const fn new() -> Self {
         Self {
             io_apics: Vec::new(),
@@ -172,6 +194,14 @@ impl AcpiRouting {
         }
     }
 
+    /// Resolves `gsi` to the interrupt controller input that handles it.
+    ///
+    /// LIOPIC wiring is checked first, followed by I/O APIC and PCH-PIC ranges.
+    /// Default trigger and polarity follow matching ISA overrides, or the legacy
+    /// edge/active-high and level/active-low conventions below GSI 16.
+    ///
+    /// Returns `None` when no controller covers the GSI or a LIOPIC input is
+    /// not wired by its cascade maps.
     pub fn resolve_gsi(&self, gsi: u32) -> Option<AcpiGsiRoute> {
         if let Some(lio) = self.lio_pic_for_gsi(gsi) {
             return lio.route(gsi);
@@ -189,6 +219,10 @@ impl AcpiRouting {
             .chain(self.pch_pics.iter().copied().map(AcpiPchPic::gsi_source))
     }
 
+    /// Resolves a PCI INTx vector back to its GSI route.
+    ///
+    /// Vectors below [`PCI_INTX_VECTOR_BASE`] and routes backed only by a
+    /// LIOPIC cascade cannot be mapped back to a device input and return `None`.
     pub fn resolve_vector(&self, vector: usize) -> Option<AcpiGsiRoute> {
         // LIO CPU parent lines cannot identify one device input.
         let gsi = u32::try_from(vector.checked_sub(PCI_INTX_VECTOR_BASE)?).ok()?;
@@ -229,53 +263,80 @@ impl Default for AcpiRouting {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Resolved ACPI interrupt route for one PCI endpoint INTx pin.
 pub struct AcpiPciIrqRoute {
+    /// Segment, bus, device, and function address of the endpoint.
     pub address: PciAddress,
+    /// Root interrupt pin (INTA through INTD) reported by firmware.
     pub interrupt_pin: u8,
+    /// Firmware INTx route from the endpoint to the root controller.
     pub intx_route: PciIntxRoute,
+    /// Controller route and trigger/polarity information for the resolved GSI.
     pub gsi: AcpiGsiRoute,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Address range described by an ACPI memory or I/O resource descriptor.
 pub struct AcpiResourceRange {
+    /// Base address of the range.
     pub base: u64,
+    /// Length of the range in bytes.
     pub size: u64,
 }
 
 /// Register model selected by the host SPCR table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AcpiSerialInterface {
+    /// 16550-compatible UART, including the 16450 and generic 16550 SPCR types.
     Uart16550,
+    /// ARM PrimeCell PL011 UART.
     Pl011,
 }
 
 /// Address-space kind selected by the host SPCR table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AcpiSerialAddressSpace {
+    /// Registers are accessed through system memory.
     Memory,
+    /// Registers are accessed through system I/O ports.
     Io,
 }
 
 /// Owned, parser-independent host serial-console description.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcpiSerialConsole {
+    /// UART register model selected by the SPCR table.
     pub interface: AcpiSerialInterface,
+    /// Address space containing the UART registers.
     pub address_space: AcpiSerialAddressSpace,
+    /// Register window base and size in bytes.
     pub registers: AcpiResourceRange,
+    /// Width in bytes of each UART register access.
     pub access_size: u8,
+    /// Global System Interrupt used by the UART, when supplied.
     pub irq: Option<u32>,
+    /// Configured baud rate in bits per second, when supplied.
     pub baud_rate: Option<u32>,
+    /// UART input clock frequency in hertz, when supplied.
     pub clock_hz: Option<u32>,
+    /// ACPI namespace path of the console device, when non-empty.
     pub namespace_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// Owned description of an ACPI namespace device and its resources.
 pub struct AcpiResourceDevice {
+    /// Full ACPI namespace path of the device.
     pub path: String,
+    /// Primary hardware ID (`_HID`), when present.
     pub hid: Option<String>,
+    /// Compatible IDs (`_CID`) declared by the device.
     pub cids: Vec<String>,
+    /// System-memory ranges owned by the device.
     pub memory_ranges: Vec<AcpiResourceRange>,
+    /// System I/O ranges owned by the device.
     pub io_ranges: Vec<AcpiResourceRange>,
+    /// Resolved interrupt routes declared by the device.
     pub irq_routes: Vec<AcpiGsiRoute>,
     /// Firmware-declared DMA coherency after ACPI `_CCA` inheritance.
     pub dma_coherent: Option<bool>,
@@ -293,18 +354,25 @@ struct AcpiDeviceInfo {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// Address space of an ACPI resource address used for device lookup.
 pub enum AcpiResourceAddressSpace {
+    /// A system-memory resource.
     Memory,
+    /// A system I/O port resource.
     Io,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// Address-space-qualified resource base used as an ACPI device lookup key.
 pub struct AcpiResourceAddress {
+    /// Address space containing the resource.
     pub space: AcpiResourceAddressSpace,
+    /// Base address of the resource.
     pub base: u64,
 }
 
 impl AcpiResourceAddress {
+    /// Creates a system-memory resource address.
     pub const fn memory(base: u64) -> Self {
         Self {
             space: AcpiResourceAddressSpace::Memory,
@@ -312,6 +380,7 @@ impl AcpiResourceAddress {
         }
     }
 
+    /// Creates a system I/O resource address.
     pub const fn io(base: u64) -> Self {
         Self {
             space: AcpiResourceAddressSpace::Io,
@@ -319,6 +388,10 @@ impl AcpiResourceAddress {
         }
     }
 
+    /// Converts an ACPI generic address when it uses memory or I/O space.
+    ///
+    /// Returns `None` for address spaces rdrive does not expose as resource
+    /// lookup keys.
     pub fn from_generic_address(address: GenericAddress) -> Option<Self> {
         match address.address_space {
             AddressSpace::SystemMemory => Some(Self::memory(address.address)),
@@ -328,24 +401,31 @@ impl AcpiResourceAddress {
     }
 }
 
+/// Probe-time view of one ACPI namespace device.
 pub struct AcpiInfo<'a> {
+    /// ACPI system that owns the device and its namespace.
     pub root: &'a System,
+    /// Full ACPI namespace path of the device.
     pub path: &'a str,
+    /// Primary resolved IRQ route, when one was declared.
     pub irq_route: Option<AcpiGsiRoute>,
     device: Option<&'a AcpiDeviceInfo>,
 }
 
 impl AcpiInfo<'_> {
+    /// Returns the primary resolved IRQ route for this device.
     pub const fn irq_route(&self) -> Option<AcpiGsiRoute> {
         self.irq_route
     }
 
+    /// Returns the device's primary ACPI hardware ID (`_HID`).
     pub fn hid(&self) -> Option<&str> {
         self.device
             .as_ref()
             .and_then(|device| device.hid.as_deref())
     }
 
+    /// Returns the device's ACPI compatible IDs (`_CID`).
     pub fn cids(&self) -> &[String] {
         self.device
             .as_ref()
@@ -353,6 +433,7 @@ impl AcpiInfo<'_> {
             .unwrap_or_default()
     }
 
+    /// Returns the device's system-memory resource ranges.
     pub fn memory_ranges(&self) -> &[AcpiResourceRange] {
         self.device
             .as_ref()
@@ -360,6 +441,7 @@ impl AcpiInfo<'_> {
             .unwrap_or_default()
     }
 
+    /// Returns the device's system I/O resource ranges.
     pub fn io_ranges(&self) -> &[AcpiResourceRange] {
         self.device
             .as_ref()
@@ -367,6 +449,7 @@ impl AcpiInfo<'_> {
             .unwrap_or_default()
     }
 
+    /// Returns all interrupt routes declared by the device.
     pub fn irq_routes(&self) -> &[AcpiGsiRoute] {
         self.device
             .as_ref()
@@ -397,6 +480,7 @@ impl From<AcpiDeviceInfo> for AcpiResourceDevice {
     }
 }
 
+/// Context passed to an ACPI driver probe callback.
 pub struct ProbeAcpi<'a> {
     info: AcpiInfo<'a>,
     platform: PlatformDevice,
@@ -408,6 +492,7 @@ impl<'a> ProbeAcpi<'a> {
         Self { info, platform }
     }
 
+    /// Returns the probed device's ACPI identity and resource information.
     pub const fn info(&self) -> &AcpiInfo<'a> {
         &self.info
     }
@@ -420,10 +505,13 @@ impl<'a> ProbeAcpi<'a> {
         self.platform.descriptor().device_id()
     }
 
+    /// Consumes the probe context and returns its platform device.
     pub fn into_platform_device(self) -> PlatformDevice {
         self.platform
     }
 
+    /// Consumes the probe context and returns its ACPI information and
+    /// platform device separately.
     pub fn into_parts(self) -> (AcpiInfo<'a>, PlatformDevice) {
         (self.info, self.platform)
     }
@@ -442,8 +530,15 @@ impl<'a> ProbeAcpi<'a> {
     }
 }
 
+/// Callback invoked for each ACPI namespace device matched by a registration.
 pub type FnOnProbe = for<'a> fn(ProbeAcpi<'a>) -> Result<(), OnProbeError>;
 
+/// Validates that `root` refers to an accessible ACPI table set.
+///
+/// # Errors
+///
+/// Returns [`DriverError`] when the RSDP is null or the ACPI tables cannot be
+/// opened.
 pub fn check_root(root: AcpiRoot) -> Result<(), DriverError> {
     if root.rsdp == 0 {
         return Err(acpi_error(AcpiError::NoValidRsdp));
@@ -451,11 +546,26 @@ pub fn check_root(root: AcpiRoot) -> Result<(), DriverError> {
     root.tables().map(|_| ()).map_err(acpi_error)
 }
 
+/// Initializes the ACPI probe backend and loads AML for full namespace
+/// evaluation.
+///
+/// # Errors
+///
+/// Returns [`DriverError`] if the tables, MADT routing, PCI ECAM windows, or
+/// AML namespace cannot be initialized.
 pub fn init(root: AcpiRoot) -> Result<(), DriverError> {
     let system = System::new(root)?;
     init_system(system)
 }
 
+/// Initializes the ACPI probe backend from static tables without loading AML.
+///
+/// This mode exposes ECAM windows and MADT routing but cannot evaluate AML
+/// namespace devices or PCI `_PRT` routing.
+///
+/// # Errors
+///
+/// Returns [`DriverError`] if the required ACPI tables cannot be parsed.
 pub fn init_without_aml(root: AcpiRoot) -> Result<(), DriverError> {
     let system = System::new_without_aml(root)?;
     init_system(system)
@@ -482,10 +592,17 @@ pub(crate) fn try_system() -> Option<&'static System> {
     SYSTEM.get()
 }
 
+/// Invokes `f` with the initialized ACPI system, if available.
+///
+/// Returns `None` without calling `f` when ACPI discovery is not initialized.
 pub fn with_acpi<T>(f: impl FnOnce(&System) -> T) -> Option<T> {
     try_system().map(f)
 }
 
+/// Returns the device ID of the serial console selected by the SPCR table.
+///
+/// Returns `None` when ACPI discovery is unavailable or no populated device
+/// matches the SPCR console.
 pub fn spcr_console_device_id() -> Option<DeviceId> {
     try_system().and_then(System::spcr_console_device_id)
 }
@@ -794,6 +911,7 @@ impl AcpiRoot {
     }
 }
 
+/// Initialized ACPI discovery state, including tables, routing, and namespace.
 pub struct System {
     ecam_regions: Vec<AcpiPciEcam>,
     routing: AcpiRouting,
@@ -823,10 +941,21 @@ struct AcpiPciRoot {
 }
 
 impl System {
+    /// Creates an ACPI system and loads AML for namespace evaluation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DriverError`] if the ACPI tables, interrupt routing, PCI ECAM
+    /// windows, or AML namespace cannot be initialized.
     pub fn new(root: AcpiRoot) -> Result<Self, DriverError> {
         Self::new_with_options(root, true)
     }
 
+    /// Creates an ACPI system from static tables without loading AML.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DriverError`] if the required ACPI tables cannot be parsed.
     pub fn new_without_aml(root: AcpiRoot) -> Result<Self, DriverError> {
         Self::new_with_options(root, false)
     }
@@ -870,22 +999,34 @@ impl System {
         })
     }
 
+    /// Returns the PCI ECAM configuration windows discovered from the MCFG
+    /// table and annotated with ACPI `_CCA` information.
     pub fn pci_ecam_regions(&self) -> &[AcpiPciEcam] {
         &self.ecam_regions
     }
 
+    /// Returns the MADT-derived GSI routing model.
     pub fn routing(&self) -> &AcpiRouting {
         &self.routing
     }
 
+    /// Returns the device ID of a successfully probed ACPI namespace path.
+    ///
+    /// Returns `None` when the path has not been populated.
     pub fn path_to_device_id(&self, path: &str) -> Option<DeviceId> {
         self.populated_paths.lock().get(path).copied()
     }
 
+    /// Returns the device ID registered for an ACPI memory or I/O resource
+    /// address.
     pub fn resource_address_to_device_id(&self, address: AcpiResourceAddress) -> Option<DeviceId> {
         self.populated_resources.lock().get(&address).copied()
     }
 
+    /// Returns the device ID of the serial console selected by the SPCR table.
+    ///
+    /// Returns `None` when no supported SPCR console matches a populated ACPI
+    /// device.
     pub fn spcr_console_device_id(&self) -> Option<DeviceId> {
         let tables = unsafe { AcpiTables::from_rsdp(self.handler.clone(), self.handler.root.rsdp) }
             .map_err(acpi_error)
@@ -899,6 +1040,15 @@ impl System {
             })
     }
 
+    /// Evaluates and returns owned resource descriptions for all ACPI namespace
+    /// devices with hardware IDs.
+    ///
+    /// Returns an empty vector when this system was initialized without AML.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProbeError`] if namespace traversal or AML resource evaluation
+    /// fails.
     pub fn resource_devices(&self) -> Result<Vec<AcpiResourceDevice>, ProbeError> {
         self.device_infos().map(|devices| {
             devices
@@ -956,6 +1106,16 @@ impl System {
         }))
     }
 
+    /// Resolves the ACPI interrupt route for a PCI endpoint's INTx pin.
+    ///
+    /// Returns `Ok(None)` when the endpoint has no firmware INTx route, no
+    /// matching `_PRT` entry, or a disabled GSI. The returned route includes
+    /// the endpoint's root interrupt pin and the resolved GSI controller route.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OnProbeError`] if the ACPI PCI routing table is malformed or
+    /// the resolved GSI is not covered by a registered controller.
     pub fn pci_irq_for_endpoint(
         &self,
         info: PciInfo,
@@ -2403,6 +2563,9 @@ fn irq_polarity(polarity: acpi::aml::resource::InterruptPolarity) -> AcpiIrqPola
     }
 }
 
+/// Converts an ACPI interrupt trigger mode to rdrive's IRQ trigger type.
+///
+/// Reserved or unknown modes default to [`AcpiIrqTrigger::Level`].
 pub fn acpi_trigger(trigger: TriggerMode) -> AcpiIrqTrigger {
     match trigger {
         TriggerMode::Edge => AcpiIrqTrigger::Edge,
@@ -2411,6 +2574,9 @@ pub fn acpi_trigger(trigger: TriggerMode) -> AcpiIrqTrigger {
     }
 }
 
+/// Converts an ACPI interrupt polarity to rdrive's IRQ polarity type.
+///
+/// Reserved or unknown modes default to [`AcpiIrqPolarity::ActiveLow`].
 pub fn acpi_polarity(polarity: Polarity) -> AcpiIrqPolarity {
     match polarity {
         Polarity::ActiveHigh => AcpiIrqPolarity::ActiveHigh,

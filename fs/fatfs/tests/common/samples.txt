@@ -1,0 +1,8 @@
+1000 long.txt Rust is cool!
+1 short.txt Rust is cool!
+dir a
+dir a/long
+dir a/long/path
+1 a/long/path/test.txt Rust is cool!
+dir very-long-dir-name
+1 very-long-dir-name/very-long-file-name.txt Rust is cool!

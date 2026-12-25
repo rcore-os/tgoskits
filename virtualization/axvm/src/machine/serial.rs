@@ -26,10 +26,17 @@ pub enum GuestSerialModel {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GuestSerialTransport {
     /// x86 port I/O range.
-    Port { base: u16, length: u16 },
+    Port {
+        /// First x86 I/O port number.
+        base: u16,
+        /// Number of consecutive I/O ports.
+        length: u16,
+    },
     /// Memory-mapped register range.
     Mmio {
+        /// MMIO register base address.
         base: usize,
+        /// MMIO register span in bytes.
         length: usize,
         /// Address stride expressed as a power-of-two register shift.
         register_shift: u8,
@@ -91,7 +98,9 @@ pub struct GuestSerialAcpiIdentity {
 /// Firmware identity retained by a virtual replacement of a host UART.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GuestSerialFirmwareIdentity {
+    /// Device-tree identity of the firmware-selected UART.
     Fdt(GuestSerialFdtIdentity),
+    /// ACPI identity of the firmware-selected console.
     Acpi(GuestSerialAcpiIdentity),
 }
 
@@ -119,7 +128,9 @@ impl GuestSerialFirmwareIdentity {
 /// Owned host-firmware serial snapshot used before the device graph is built.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostSerialSnapshot {
+    /// Guest-visible serial resources resolved from the host console.
     pub profile: GuestSerialProfile,
+    /// Firmware identity retained for the virtual replacement.
     pub identity: GuestSerialFirmwareIdentity,
 }
 

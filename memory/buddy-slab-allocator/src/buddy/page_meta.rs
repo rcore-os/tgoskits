@@ -69,15 +69,33 @@ impl PageMeta {
 /// `pfn` must not already be in any free list.
 #[inline]
 pub unsafe fn free_list_push(meta: *mut PageMeta, free_lists: &mut [u32], pfn: u32, order: usize) {
+    let head = &mut free_lists[order];
+    // SAFETY: the caller guarantees the new head indexes this metadata array.
     unsafe {
-        let old_head = free_lists[order];
-        let m = &mut *meta.add(pfn as usize);
-        m.prev = PFN_NONE;
-        m.next = old_head;
+        let entry = &mut *meta.add(pfn as usize);
+        entry.prev = PFN_NONE;
+        entry.next = PFN_NONE;
+    }
+    // SAFETY: the entry is unlinked and both links are now cleared.
+    unsafe { link_free_head(meta, head, pfn) };
+}
+
+/// Push an unlinked entry whose links are already clear.
+///
+/// # Safety
+/// `pfn` and any non-sentinel `*head` must index `meta`. The new head must
+/// be unlinked and both its links must be `PFN_NONE`.
+#[inline]
+pub(super) unsafe fn link_free_head(meta: *mut PageMeta, head: &mut u32, pfn: u32) {
+    unsafe {
+        let old_head = *head;
+        debug_assert_eq!((*meta.add(pfn as usize)).prev, PFN_NONE);
+        debug_assert_eq!((*meta.add(pfn as usize)).next, PFN_NONE);
         if old_head != PFN_NONE {
+            (*meta.add(pfn as usize)).next = old_head;
             (*meta.add(old_head as usize)).prev = pfn;
         }
-        free_lists[order] = pfn;
+        *head = pfn;
     }
 }
 

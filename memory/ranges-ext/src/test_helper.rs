@@ -5,9 +5,13 @@ use crate::RangeOp;
 /// 测试用的 Range 类型
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TestRange {
+    /// Inclusive start of the half-open test interval.
     pub start: u64,
+    /// Exclusive end of the half-open test interval.
     pub end: u64,
+    /// Category used for merge compatibility.
     pub kind: RangeKind,
+    /// Whether an incoming range may overwrite this one during `merge_add`.
     pub overwritable: bool,
 }
 
@@ -22,15 +26,21 @@ impl Default for TestRange {
     }
 }
 
+/// Arbitrary range categories used to exercise same-kind merge behavior.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum RangeKind {
+    /// First test category and the default value.
     #[default]
     TypeA,
+    /// Second test category.
     TypeB,
+    /// Third test category.
     TypeC,
 }
 
 impl TestRange {
+    /// Creates an overwritable test range over `[start, end)` with category
+    /// `kind`.
     pub fn new(start: u64, end: u64, kind: RangeKind) -> Self {
         Self {
             start,
@@ -40,6 +50,8 @@ impl TestRange {
         }
     }
 
+    /// Creates a test range over `[start, end)` with an explicit overwrite
+    /// policy.
     pub fn new_with_overwritable(
         start: u64,
         end: u64,

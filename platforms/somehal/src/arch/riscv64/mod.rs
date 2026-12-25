@@ -1,3 +1,5 @@
+//! RISC-V platform integration for CPU-local, PLIC, AIA, and timer interrupts.
+
 use crate::{
     common::PlatOp,
     irq::{CPU_LOCAL_IRQ_DOMAIN, HwIrq, IrqError, IrqId, IrqSource},
@@ -12,6 +14,7 @@ use crate::irq_routing::{
     riscv_resolve_controller_line,
 };
 
+/// RISC-V platform operations used by the generic IRQ framework.
 pub struct Plat;
 
 pub(crate) fn take_plic_claim(

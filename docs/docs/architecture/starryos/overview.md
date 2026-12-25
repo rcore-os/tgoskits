@@ -101,6 +101,10 @@ StarryOS 在 `task` 子系统中把"进程共享状态"和"线程私有状态"�
 - `execve()` 可在保持进程身份的前提下重装用户地址空间与程序映像。
 - `fork()` 等价于带默认 flags 的 `clone()`，使用 COW 后端复制地址空间。
 
+CPU 调度策略和 I/O 优先级分别生效。`apply_scheduler_update` 在权限检查后通过 `ThreadHandle::set_policy` 更新运行时调度策略。进入实时策略时，`ThreadSchedulingState` 将定时器容差清零，回到普通策略时恢复线程创建时的默认值。原 `test-timer-slack` 已退出，策略切换与线程隔离断言未被选定 LTP 接管。
+
+`ioprio_set` 设置线程的 I/O 优先级。普通 `clone` 复制已显式设置的优先级，`CLONE_IO` 共享已有的 I/O 上下文。`ioprio_get` 按线程查询时返回原始设置，按进程组查询时，`IoPriorityTarget::effective` 根据 CPU 策略和 nice 值为未设置优先级的成员计算默认值。原 `test-ioprio` 已退出；LTP 检查部分参数和错误码，原继承与策略切换断言未接管。当前 `ax-block` 未按该优先级调度请求，回读成功不能证明竞争 I/O 的完成顺序或吞吐量发生变化。
+
 ## syscall 分发
 
 `kernel/src/syscall/mod.rs` 中的 `handle_syscall()` 是 StarryOS 的核心控制中枢。它从 `UserContext` 读取 syscall 编号，按功能域分发到对应子系统处理，再将返回值写回用户态。Linux 兼容行为明确定义在这一分发层及各子模块实现中。

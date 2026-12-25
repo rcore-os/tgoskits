@@ -28,22 +28,22 @@ pub use local_lock::{LocalLock, LocalLockGuard};
 pub use rt_rwlock::{RtSpinRwLock, RtSpinRwLockReadGuard, RtSpinRwLockWriteGuard};
 use rt_spin::RtCriticalGuard;
 pub use rt_spin::{RtSpinLock, RtSpinLockGuard};
-pub use rwsem::{RwSemaphore, RwSemaphoreBackend, RwSemaphoreReadGuard, RwSemaphoreWriteGuard};
+pub use rwsem::{RwSemaphore, RwSemaphoreReadGuard, RwSemaphoreWriteGuard};
 #[cfg(feature = "lockdep")]
 pub use {
     self::lockdep::LockSubclass, self::lockdep::dump_lockdep_trace,
     self::lockdep::set_lockdep_trace_enabled,
 };
 
-pub use self::mutex::{
-    InterruptibleMutexExt, LockdepMutexExt, Mutex, MutexBackend, MutexGuard, PiWaitError,
-    TimedMutexExt,
-};
+pub use self::mutex::{Mutex, MutexGuard, PiWaitError};
 #[cfg(not(feature = "lockdep"))]
+/// Lockdep subclass identifier retained when lockdep support is disabled.
 pub type LockSubclass = u32;
 #[cfg(not(feature = "lockdep"))]
+/// No-op when lockdep support is disabled; enabled builds toggle trace recording.
 pub const fn set_lockdep_trace_enabled(_enabled: bool) {}
 #[cfg(not(feature = "lockdep"))]
+/// No-op when lockdep support is disabled; enabled builds dump the trace buffer.
 pub const fn dump_lockdep_trace() {}
 
 pub use self::context::{
@@ -59,7 +59,7 @@ pub use crate::sync::{
     },
     wait_queue::{
         WaitQueue, WaitQueueRegistration, WaitQueueWakeOutcome, WaitQueueWakeToken,
-        wait_until_registered,
+        wait_until_registered, wait_until_registered_deadline,
     },
 };
 

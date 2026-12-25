@@ -21,10 +21,15 @@ use crate::PinId;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Pull {
+    /// Disables pull-up and pull-down bias on the pin.
     Disabled       = 0,
+    /// Enables bus-hold behavior; unsupported controllers reject this with `InvalidConfig`.
     BusHold        = 2,
+    /// Enables an internal pull-up resistor.
     PullUp         = 3,
+    /// Enables an internal pull-down resistor.
     PullDown       = 4,
+    /// Selects the pin's power-on default bias; unsupported controllers reject this.
     PullPinDefault = 5,
 }
 
@@ -64,11 +69,14 @@ bitflags::bitflags! {
     }
 }
 
+/// Complete multiplexing and electrical configuration for one pin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PinConfig {
+    /// Pin to which this configuration applies.
     pub id: PinId,
     /// 引脚功能
     pub mux: Iomux,
+    /// Internal pull-up, pull-down, or hold mode.
     pub pull: Pull,
     /// 可选的驱动强度配置
     pub drive: Option<u32>,

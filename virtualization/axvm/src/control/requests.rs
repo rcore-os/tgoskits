@@ -1,6 +1,7 @@
 //! Guest requests execute on the lifecycle owner with exact activation identity.
 
 use axaddrspace::NestedPageTableOps;
+use axdevice::Stage2Remap;
 use axhvc::HyperCallCode;
 
 use super::{Owner, StartupReply};
@@ -9,27 +10,28 @@ use crate::{
     identity::VcpuInstance,
     operation::OperationCompletion,
     runtime::{
-        hvc::{self, GuestRequest, HyperCallAbi},
+        hvc::{self, GuestReply, GuestRequest, HyperCallAbi},
         vcpus::{CpuOnArgs, VcpuOnError},
     },
 };
 
-pub(super) fn cpu_on_success(_abi: HyperCallAbi) -> usize {
-    0
+pub(super) fn cpu_on_success(_abi: HyperCallAbi) -> GuestReply {
+    GuestReply::RegisterReturn(0)
 }
-pub(super) fn cpu_on_failure(abi: HyperCallAbi) -> usize {
+
+pub(super) fn cpu_on_failure(abi: HyperCallAbi) -> GuestReply {
     cpu_on_error(abi, VcpuOnError::StartFailed)
 }
 
-fn cpu_on_error(abi: HyperCallAbi, error: VcpuOnError) -> usize {
-    match abi {
+fn cpu_on_error(abi: HyperCallAbi, error: VcpuOnError) -> GuestReply {
+    GuestReply::RegisterReturn(match abi {
         HyperCallAbi::AArch64 => hvc::psci_cpu_on_result(Err(error)),
         HyperCallAbi::Generic => match error {
             VcpuOnError::AlreadyOn => (-6isize) as usize,
             VcpuOnError::OnPending => (-6isize) as usize,
             VcpuOnError::StartFailed => (-1isize) as usize,
         },
-    }
+    })
 }
 
 impl Owner {
@@ -37,7 +39,7 @@ impl Owner {
         &mut self,
         instance: VcpuInstance,
         request: GuestRequest,
-        completion: OperationCompletion<usize>,
+        completion: OperationCompletion<GuestReply>,
     ) {
         let valid = self.run.as_ref().is_some_and(|run| {
             run.id == instance.run
@@ -63,7 +65,9 @@ impl Owner {
                 let Some(target) =
                     hvc::psci_find_vcpu_by_mpidr(args[0], run.topology.iter().copied())
                 else {
-                    completion.finish(Ok(hvc::PSCI_RET_INVALID_PARAMETERS));
+                    completion.finish(Ok(GuestReply::RegisterReturn(
+                        hvc::PSCI_RET_INVALID_PARAMETERS,
+                    )));
                     return;
                 };
                 GuestRequest::CpuOn {
@@ -99,18 +103,20 @@ impl Owner {
                     .values()
                     .filter(|member| !member.returned && !member.cpu_off)
                     .count();
-                let result = if self.state != VmStatus::Running
+                let reply = if self.state != VmStatus::Running
                     || (abi == HyperCallAbi::AArch64 && online <= 1)
                 {
-                    hvc::psci_cpu_off_result(false)
+                    // A denied CPU_OFF keeps the guest running, so the caller
+                    // observes the PSCI denial through its return register.
+                    GuestReply::RegisterReturn(hvc::psci_cpu_off_result(false))
                 } else {
                     run.participants
                         .get_mut(&instance.vcpu_id)
                         .expect("validated CPU_OFF owner")
                         .cpu_off = true;
-                    0
+                    GuestReply::CpuOff
                 };
-                completion.finish(Ok(result));
+                completion.finish(Ok(reply));
             }
             GuestRequest::Reset => {
                 // The caller remains unbound and exits after its reply. The
@@ -130,11 +136,9 @@ impl Owner {
             }
             GuestRequest::NestedFault { addr, access_flags } => {
                 if self
-                    .vm
-                    .resources
-                    .host_access
+                    .run
                     .as_ref()
-                    .is_some_and(|access| access.permits_fault(addr, access_flags))
+                    .is_some_and(|run| run.committed.permits_host_fault(addr, access_flags))
                 {
                     // A pause, root replacement or stop may pump this request
                     // after checking DMA ownership. Retry the instruction on
@@ -144,25 +148,58 @@ impl Owner {
                             run.memory_operation.is_some() || run.pending_memory.is_some()
                         })
                     {
-                        completion.finish(Ok(0));
+                        completion.finish(Ok(GuestReply::RetryInstruction));
                         return;
                     }
-                    let result = self.vm.resources.install_host_mappings();
-                    completion.finish(result.map(|()| 0));
+                    let result = self.activate_host_windows(completion.id());
+                    if let Err(error) = &result {
+                        warn!(
+                            "{instance:?} operation={:?} state={:?} activate host windows for \
+                             GPA={addr:?} access={access_flags:?}: {error}",
+                            completion.id(),
+                            self.state,
+                        );
+                    }
+                    completion.finish(result.map(|()| GuestReply::RetryInstruction));
                     return;
                 }
                 let mapping = NestedPageTableOps::query(
                     self.vm.resources.address_space.lock_irqsave().page_table(),
                     addr,
                 );
-                let result = match mapping {
-                    Ok((_, flags, _)) if flags.contains(access_flags) => Ok(0),
-                    _ => Err(AxVmError::memory(
-                        "unhandled guest translation fault",
-                        format_args!("address={addr:?}, access={access_flags:?}"),
-                    )),
+                let reply = match mapping {
+                    Ok((_, flags, _)) if flags.contains(access_flags) => {
+                        Ok(GuestReply::RetryInstruction)
+                    }
+                    _ => {
+                        if let Some(mapping) = self
+                            .vm
+                            .resources
+                            .stage2_remap
+                            .diagnose(addr.as_usize() as u64)
+                        {
+                            warn!("guest direct mapping fault: {mapping:?}");
+                        }
+                        Err(AxVmError::memory(
+                            "unhandled guest translation fault",
+                            format_args!("address={addr:?}, access={access_flags:?}"),
+                        ))
+                    }
                 };
-                completion.finish(result);
+                completion.finish(reply);
+            }
+            GuestRequest::OwnedConfigWrite(pending) => {
+                let bdf = pending.bdf();
+                let result = self.publish_pci_write(completion.id(), pending);
+                if let Err(error) = &result {
+                    warn!(
+                        "{instance:?} operation={:?} state={:?} publish PCI configuration \
+                         function={bdf}: {error}",
+                        completion.id(),
+                        self.state,
+                    );
+                }
+                completion.finish(result.map(|()| GuestReply::ConfigWriteCommitted));
             }
             GuestRequest::Hypercall {
                 code: HyperCallCode::PSCIAffinityInfo | HyperCallCode::PSCIAffinityInfo64,
@@ -187,7 +224,7 @@ impl Owner {
                         (*mpidr, state)
                     }),
                 );
-                completion.finish(Ok(result));
+                completion.finish(Ok(GuestReply::RegisterReturn(result)));
             }
             GuestRequest::Hypercall { code, .. } => {
                 completion.finish(Err(AxVmError::unsupported(
@@ -203,23 +240,25 @@ impl Owner {
         target: usize,
         args: CpuOnArgs,
         abi: HyperCallAbi,
-        completion: OperationCompletion<usize>,
+        completion: OperationCompletion<GuestReply>,
     ) {
         if self.state != VmStatus::Running {
-            completion.finish(Ok(if abi == HyperCallAbi::AArch64 {
+            let status = if abi == HyperCallAbi::AArch64 {
                 hvc::PSCI_RET_DENIED
             } else {
                 (-1isize) as usize
-            }));
+            };
+            completion.finish(Ok(GuestReply::RegisterReturn(status)));
             return;
         }
         let run = self.run.as_mut().expect("CPU_ON run");
         if target >= run.activations.len() {
-            completion.finish(Ok(if abi == HyperCallAbi::AArch64 {
+            let status = if abi == HyperCallAbi::AArch64 {
                 hvc::PSCI_RET_INVALID_PARAMETERS
             } else {
                 (-3isize) as usize
-            }));
+            };
+            completion.finish(Ok(GuestReply::RegisterReturn(status)));
             return;
         }
         if run.startup_replies.contains_key(&target) {

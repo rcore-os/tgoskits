@@ -30,6 +30,16 @@ fn dequeue_signal() {
 }
 
 #[test]
+fn exiting_thread_rejects_a_new_signal_without_queuing_it() {
+    let (_proc, thr) = new_test_env();
+    let signal = SignalInfo::new_user(Signo::SIGUSR1, 0, 1, 0);
+
+    assert!(thr.begin_exit());
+    assert!(!thr.send_signal(signal, false));
+    assert!(!thr.pending().has(Signo::SIGUSR1));
+}
+
+#[test]
 fn handle_signal() {
     let (proc, thr) = new_test_env();
 

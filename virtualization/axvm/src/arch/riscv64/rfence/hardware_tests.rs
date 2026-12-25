@@ -175,7 +175,7 @@ kernel_path = 'fault.bin'
 entry_point = 0x40000000
 kernel_load_addr = 0x40000000
 dtb_load_addr = 0x40e00000
-memory_regions = [[0x40000000, 0x1000000, 7, 0]]
+memory_regions = [{ gpa = 0x40000000, size = 0x1000000 }]
 "#,
     )
     .unwrap();
@@ -208,6 +208,7 @@ memory_regions = [[0x40000000, 0x1000000, 7, 0]]
             images,
             vcpu_schedule_policy: crate::SchedulePolicy::default(),
             cpu_freq_backend: None,
+            native_power_reservation: None,
         })
         .unwrap()
         .wait()

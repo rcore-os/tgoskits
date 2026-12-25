@@ -8,111 +8,44 @@ use core::{
     panic::Location,
     sync::atomic::{AtomicU64, Ordering},
 };
-use std::{
-    cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Condvar, Mutex, OnceLock},
-};
+use std::sync::{Condvar, Mutex};
 
 use ax_sync::interface::{LockMetadata, MutexStorage};
 
-struct BlockingMutex {
-    held: Mutex<bool>,
-    available: Condvar,
-}
-
-impl BlockingMutex {
-    fn new() -> Self {
-        Self {
-            held: Mutex::new(false),
-            available: Condvar::new(),
-        }
-    }
-
-    fn acquire(&self) {
-        let mut held = self.held.lock().unwrap_or_else(|error| error.into_inner());
-        while *held {
-            held = self
-                .available
-                .wait(held)
-                .unwrap_or_else(|error| error.into_inner());
-        }
-        *held = true;
-    }
-
-    fn try_acquire(&self) -> bool {
-        let mut held = self.held.lock().unwrap_or_else(|error| error.into_inner());
-        if *held {
-            return false;
-        }
-        *held = true;
-        true
-    }
-
-    fn release(&self) {
-        let mut held = self.held.lock().unwrap_or_else(|error| error.into_inner());
-        assert!(*held, "host mutex release requires an owner");
-        *held = false;
-        drop(held);
-        self.available.notify_one();
-    }
-}
-
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-static MUTEXES: OnceLock<Mutex<BTreeMap<u64, Arc<BlockingMutex>>>> = OnceLock::new();
+// The first lock may be taken inside an allocation failure probe. Ownership
+// lives in the mutex itself. No lock registry or per-thread set is needed.
+static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 
 std::thread_local! {
-    static OWNED: RefCell<BTreeSet<u64>> = const { RefCell::new(BTreeSet::new()) };
+    static OWNER: u64 = NEXT_OWNER
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .expect("host thread identity space exhausted");
 }
 
-fn mutexes() -> &'static Mutex<BTreeMap<u64, Arc<BlockingMutex>>> {
-    MUTEXES.get_or_init(|| Mutex::new(BTreeMap::new()))
-}
+// Only the sleep and notification protocol is shared. Each storage has
+// its own predicate, so unrelated mutexes can never grant one another access.
+static WAIT_GATE: Mutex<()> = Mutex::new(());
+static AVAILABLE: Condvar = Condvar::new();
 
-fn companion(storage: &MutexStorage) -> (u64, Arc<BlockingMutex>) {
-    let mut table = mutexes().lock().unwrap_or_else(|error| error.into_inner());
-    let mut id = storage.generation().load(Ordering::Acquire);
-    if id == 0 {
-        id = NEXT_ID
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |id| id.checked_add(1))
-            .expect("host mutex identity space exhausted");
-        storage.generation().store(id, Ordering::Release);
-    }
-    let companion = table
-        .entry(id)
-        .or_insert_with(|| Arc::new(BlockingMutex::new()))
-        .clone();
-    (id, companion)
-}
-
-fn acquired(storage: &MutexStorage, id: u64) {
-    OWNED.with(|owned| {
-        assert!(
-            owned.borrow_mut().insert(id),
-            "host mutex recursive acquisition"
-        )
-    });
-    storage.owner_word().store(id, Ordering::Release);
-    storage.wait_state().store(1, Ordering::Release);
+fn try_acquire(storage: &MutexStorage, owner: u64) -> bool {
+    storage
+        .owner_word()
+        .compare_exchange(0, owner, Ordering::Acquire, Ordering::Relaxed)
+        .is_ok()
 }
 
 fn release(storage: &MutexStorage) {
-    let id = storage.generation().load(Ordering::Acquire);
-    let companion = mutexes()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .get(&id)
-        .cloned()
-        .expect("host mutex release requires a live companion");
-    OWNED.with(|owned| {
-        assert!(
-            owned.borrow_mut().remove(&id),
-            "host mutex released by a non-owner"
-        )
-    });
-    storage.owner_word().store(0, Ordering::Release);
-    storage.wait_state().store(0, Ordering::Release);
-    companion.release();
+    // Serialize publication with the waiter's final check and atomic park.
+    // Wake all because the wait set can contain unrelated mutexes.
+    let gate = WAIT_GATE.lock().unwrap_or_else(|error| error.into_inner());
+    let owner = OWNER.with(|id| *id);
+    let released =
+        storage
+            .owner_word()
+            .compare_exchange(owner, 0, Ordering::Release, Ordering::Relaxed);
+    drop(gate);
+    assert!(released.is_ok(), "host mutex released by a non-owner");
+    AVAILABLE.notify_all();
 }
 
 struct HostMutexOps;
@@ -127,15 +60,21 @@ impl ax_sync::interface::MutexOps for HostMutexOps {
         _subclass: u32,
         _caller: &'static Location<'static>,
     ) {
-        let (id, companion) = companion(storage);
-        OWNED.with(|owned| {
-            assert!(
-                !owned.borrow().contains(&id),
-                "host mutex recursive acquisition"
-            )
-        });
-        companion.acquire();
-        acquired(storage, id);
+        let owner = OWNER.with(|id| *id);
+        if try_acquire(storage, owner) {
+            return;
+        }
+        assert_ne!(
+            storage.owner_word().load(Ordering::Relaxed),
+            owner,
+            "host mutex recursive acquisition"
+        );
+        let mut gate = WAIT_GATE.lock().unwrap_or_else(|error| error.into_inner());
+        while !try_acquire(storage, owner) {
+            gate = AVAILABLE
+                .wait(gate)
+                .unwrap_or_else(|error| error.into_inner());
+        }
     }
 
     fn try_acquire(
@@ -146,12 +85,7 @@ impl ax_sync::interface::MutexOps for HostMutexOps {
         _subclass: u32,
         _caller: &'static Location<'static>,
     ) -> bool {
-        let (id, companion) = companion(storage);
-        if !companion.try_acquire() {
-            return false;
-        }
-        acquired(storage, id);
-        true
+        try_acquire(storage, OWNER.with(|id| *id))
     }
 
     fn release(storage: &MutexStorage, _lock_addr: usize) {
@@ -161,19 +95,12 @@ impl ax_sync::interface::MutexOps for HostMutexOps {
         release(storage);
     }
     fn is_owned_by_current(storage: &MutexStorage) -> bool {
-        let id = storage.generation().load(Ordering::Acquire);
-        id != 0 && OWNED.with(|owned| owned.borrow().contains(&id))
+        storage.owner_word().load(Ordering::Acquire) == OWNER.with(|id| *id)
     }
     fn is_locked(storage: &MutexStorage) -> bool {
-        storage.wait_state().load(Ordering::Acquire) != 0
+        storage.owner_word().load(Ordering::Acquire) != 0
     }
     fn destroy(storage: &mut MutexStorage) {
-        let id = storage.generation().load(Ordering::Acquire);
-        let removed = mutexes()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(&id);
-        drop(removed);
-        storage.generation().store(0, Ordering::Release);
+        debug_assert_eq!(*storage.parts_mut().owner_word.get_mut(), 0);
     }
 }

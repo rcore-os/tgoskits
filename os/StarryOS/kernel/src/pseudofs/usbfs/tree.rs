@@ -1,143 +1,148 @@
-use alloc::{borrow::Cow, boxed::Box, sync::Arc, vec::Vec};
+//! Publishes live USB device names without replacing user-owned entries.
 
+use alloc::{string::String, sync::Arc, vec::Vec};
+
+use axfs_backends::memory::MemoryFs;
 use axfs_ng_vfs::{
-    DirEntry, NamespaceAccess, NodeFlags, NodeOps, SpecialNodeKind, VfsError, VfsResult,
+    CreateAttr, CreateSpec, DirEntry, NodeFlags, NodePermission, Reference, SpecialNodeKind,
+    VfsError, VfsResult,
 };
 
 use super::{
     descriptor::{
         USBDEVFS_CAP_BULK_CONTINUATION, USBDEVFS_CONNECTINFO, USBDEVFS_CONTROL,
-        USBDEVFS_GET_CAPABILITIES, UsbdevfsConnectInfo, bus_name, device_name,
-        parse_numeric_component, usb_device_id,
+        USBDEVFS_GET_CAPABILITIES, UsbdevfsConnectInfo, bus_name, device_name, usb_device_id,
     },
     manager::UsbFsManager,
 };
 use crate::{
     device::{DeviceDriver, DeviceNode},
     mm::VmMutPtr,
-    pseudofs::{NodeOpsMux, SimpleDir, SimpleDirOps, SimpleFs},
+    pseudofs::SimpleFs,
 };
 
-pub(super) struct UsbRootDir {
-    pub(super) fs: Arc<SimpleFs>,
-    pub(super) manager: Arc<UsbFsManager>,
+struct RegisteredDevice {
+    bus: u8,
+    device: u8,
+    generation: u64,
+    parent: DirEntry,
+    node: DirEntry,
+    name: String,
 }
 
-impl SimpleDirOps for UsbRootDir {
-    fn revalidate_child_in(
-        &self,
-        _: NamespaceAccess<'_>,
-        name: &str,
-        expected: &DirEntry,
-    ) -> VfsResult<bool> {
-        let Ok(bus) = expected.downcast::<SimpleDir<UsbBusDir>>() else {
-            return Ok(false);
-        };
-        let bus = bus.operations();
-        // Bus numbers belong to the fixed host set of one manager.
-        Ok(Arc::ptr_eq(&self.manager, &bus.manager)
-            && parse_numeric_component(name) == Some(bus.bus_num)
-            && self.manager.bus_numbers().contains(&bus.bus_num))
-    }
-
-    fn is_cacheable(&self) -> bool {
-        false
-    }
-
-    fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
-        let mut names = self
-            .manager
-            .bus_numbers()
-            .into_iter()
-            .map(bus_name)
-            .collect::<Vec<_>>();
-        names.sort();
-        Box::new(names.into_iter().map(Cow::Owned))
-    }
-
-    fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
-        let Some(bus_num) = parse_numeric_component(name) else {
-            return Err(VfsError::NotFound);
-        };
-        if !self.manager.bus_numbers().contains(&bus_num) {
-            return Err(VfsError::NotFound);
-        }
-
-        let fs = self.fs.clone();
-        let manager = self.manager.clone();
-        Ok(NodeOpsMux::Dir(SimpleDir::new_maker(
-            fs.clone(),
-            Arc::new(UsbBusDir {
-                fs,
-                manager,
-                bus_num,
-            }),
-        )))
-    }
-}
-
-struct UsbBusDir {
+/// Owns registrations created from the USB manager's authoritative snapshots.
+pub(in crate::pseudofs) struct DevNamespace {
     fs: Arc<SimpleFs>,
     manager: Arc<UsbFsManager>,
-    bus_num: u8,
+    registered: ax_sync::Mutex<Vec<RegisteredDevice>>,
 }
 
-impl SimpleDirOps for UsbBusDir {
-    fn revalidate_child_in(
-        &self,
-        _: NamespaceAccess<'_>,
-        name: &str,
-        expected: &DirEntry,
-    ) -> VfsResult<bool> {
-        let Some(binding) = expected.user_data().get::<super::UsbBinding>() else {
-            return Ok(false);
-        };
-        Ok(binding.bus == self.bus_num
-            && Some(binding.device) == parse_numeric_component(name)
-            && binding.current(&self.manager).is_some())
+impl DevNamespace {
+    pub(super) fn new(fs: Arc<SimpleFs>, manager: Arc<UsbFsManager>) -> Self {
+        Self {
+            fs,
+            manager,
+            registered: ax_sync::Mutex::new(Vec::new()),
+        }
     }
 
-    fn is_cacheable(&self) -> bool {
-        false
+    pub(in crate::pseudofs) fn sync(&self, memory: &MemoryFs, root: &DirEntry) {
+        if let Err(error) = self.sync_nodes(memory, root) {
+            warn!("unable to update USB device names: {error}");
+        }
     }
 
-    fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
-        let mut names = self
-            .manager
-            .device_numbers(self.bus_num)
-            .into_iter()
-            .map(device_name)
-            .collect::<Vec<_>>();
-        names.sort();
-        Box::new(names.into_iter().map(Cow::Owned))
-    }
-
-    fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
-        let Some(device_num) = parse_numeric_component(name) else {
-            return Err(VfsError::NotFound);
-        };
-        let (snapshot, generation) = self
-            .manager
-            .device_snapshot_with_generation(self.bus_num, device_num)
-            .ok_or(VfsError::NotFound)?;
-
-        let node = DeviceNode::new(
-            self.fs.clone(),
-            SpecialNodeKind::CharacterDevice,
-            usb_device_id(self.bus_num, device_num),
-            Arc::new(UsbDeviceOps {
+    fn sync_nodes(&self, memory: &MemoryFs, root: &DirEntry) -> VfsResult<()> {
+        let mut desired = Vec::new();
+        let bus_root = ensure_directory(root, "bus")?;
+        let usb_root = ensure_directory(&bus_root, "usb")?;
+        for bus in self.manager.bus_numbers() {
+            let parent = ensure_directory(&usb_root, &bus_name(bus))?;
+            for device in self.manager.device_numbers(bus) {
+                if let Some((_, generation)) =
+                    self.manager.device_snapshot_with_generation(bus, device)
+                {
+                    desired.push((bus, device, generation, parent.clone()));
+                }
+            }
+        }
+        // This sleepable lock serializes refreshes only. Filesystem namespace
+        // locks remain inside the RAM backend, and no USB manager lock is held.
+        let mut registered = self.registered.lock();
+        let mut index = 0;
+        while index < registered.len() {
+            let old = &registered[index];
+            if desired.iter().any(|(bus, device, generation, parent)| {
+                *bus == old.bus
+                    && *device == old.device
+                    && *generation == old.generation
+                    && parent.inode() == old.parent.inode()
+            }) {
+                index += 1;
+                continue;
+            }
+            let old = registered.swap_remove(index);
+            match memory.retire_device_node(&old.parent, &old.name, &old.node) {
+                Ok(()) | Err(VfsError::NotFound) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        for (bus, device, generation, parent) in desired {
+            if registered.iter().any(|old| {
+                old.bus == bus
+                    && old.device == device
+                    && old.generation == generation
+                    && old.parent.inode() == parent.inode()
+            }) {
+                continue;
+            }
+            let name = device_name(device);
+            let driver = Arc::new(UsbDeviceOps {
                 manager: self.manager.clone(),
-                bus_num: self.bus_num,
-                device_num,
+                bus_num: bus,
+                device_num: device,
                 generation,
-            }),
-        );
-        node.inode_user_data()
-            .expect("device owns inode data")
-            .lock()
-            .insert(super::UsbBinding::new(&snapshot, generation));
-        Ok(node.into_ops())
+            });
+            let source = DirEntry::new_special(
+                DeviceNode::new(
+                    self.fs.clone(),
+                    SpecialNodeKind::CharacterDevice,
+                    usb_device_id(bus, device),
+                    driver,
+                ),
+                SpecialNodeKind::CharacterDevice,
+                Reference::new(None, name.clone()),
+            );
+            match memory.install_special_node(&parent, &name, &source) {
+                Ok(node) => registered.push(RegisteredDevice {
+                    bus,
+                    device,
+                    generation,
+                    parent,
+                    node,
+                    name,
+                }),
+                Err(VfsError::AlreadyExists) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
     }
+}
+
+fn ensure_directory(parent: &DirEntry, name: &str) -> VfsResult<DirEntry> {
+    let directory = parent.as_dir()?;
+    let entry = match directory.create(
+        name,
+        CreateSpec::Directory,
+        CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0),
+    ) {
+        Ok(entry) => entry,
+        Err(VfsError::AlreadyExists) => directory.lookup(name)?,
+        Err(error) => return Err(error),
+    };
+    entry.as_dir()?;
+    Ok(entry)
 }
 
 pub(super) struct UsbDeviceOps {

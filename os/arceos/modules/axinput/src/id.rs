@@ -1,3 +1,4 @@
+/// Portable input device identity matching Linux `struct input_id`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct InputDeviceId {

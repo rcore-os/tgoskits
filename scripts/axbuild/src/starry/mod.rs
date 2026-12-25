@@ -1,13 +1,13 @@
 use std::path::{Path, PathBuf};
 
 use ostool::{
-    board::{BoardRunRequest, RunBoardOptions, config::BoardRunConfig},
+    board::{RunBoardOptions, config::BoardRunConfig},
     build::config::Cargo,
 };
 
 use crate::context::{
     AppContext, RequestEnvironment, ResolvedStarryRequest, SnapshotPersistence, StarryCliArgs,
-    board_run_request,
+    board_run_request, new_board_run_request,
 };
 
 pub(crate) mod apk;
@@ -129,7 +129,11 @@ impl Starry {
     }
 
     fn defconfig(&mut self, args: ArgsDefconfig) -> anyhow::Result<()> {
-        let path = config::write_defconfig(self.app.workspace_root(), &args.board)?;
+        let path = config::write_defconfig(
+            self.app.workspace_root(),
+            &args.board,
+            args.output.as_deref(),
+        )?;
         println!("Generated {} for board {}", path.display(), args.board);
         Ok(())
     }
@@ -137,6 +141,13 @@ impl Starry {
     fn config(&mut self, args: ArgsConfig) -> anyhow::Result<()> {
         match args.command {
             ConfigCommand::Ls => {
+                if std::env::var_os("TG_CATALOG_JSON").is_some() {
+                    let presets=config::presets::PRESETS.iter().map(|p|serde_json::json!({
+                        "name": p.name,"board":p.common.board.id,"target":p.common.board.target
+                    })).collect::<Vec<_>>();
+                    println!("{}", serde_json::to_string(&presets)?);
+                    return Ok(());
+                }
                 for preset in config::presets::PRESETS {
                     println!(
                         "{}\t{}\t{}",
@@ -390,7 +401,7 @@ impl Starry {
                     "[axbuild] board session upload root: {}",
                     assets.root.display()
                 );
-                BoardRunRequest::new(board_config, options)
+                new_board_run_request(board_config, options)
                     .with_session_files(&assets.root, &assets.relative_paths)?
             }
             None => board_run_request(&board_config_path, board_config, options)?,
