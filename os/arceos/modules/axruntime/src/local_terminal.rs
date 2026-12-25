@@ -7,7 +7,7 @@ use core::{
 
 use ax_boot_splash::{Extent, FourCc, Pixels, Scanout};
 use ax_graphics::{ConsoleLease, DisplayError};
-use ax_input::{ErasedInputDevice, InputDevice};
+use ax_input::{EventType, InputDevice, InputLease};
 use ax_sync::Mutex;
 use ax_terminal::{Font, Terminal};
 pub use ax_terminal::{Key, Keyboard};
@@ -30,7 +30,7 @@ pub(crate) fn load_font(archive: Option<&ax_hal::boot::Initramfs>) {
 pub struct Seat {
     screens: Vec<Mutex<Terminal>>,
     active: AtomicUsize,
-    visible: AtomicBool,
+    presented: AtomicUsize,
     changed: FixedIrqWorkerSignal,
     dimensions: (usize, usize),
     stopped: AtomicBool,
@@ -53,7 +53,7 @@ impl Seat {
         let seat = Arc::new(Self {
             screens,
             active: AtomicUsize::new(0),
-            visible: AtomicBool::new(false),
+            presented: AtomicUsize::new(usize::MAX),
             changed: FixedIrqWorkerSignal::new(),
             dimensions,
             stopped: AtomicBool::new(false),
@@ -82,7 +82,7 @@ impl Seat {
         self.active.load(Ordering::Acquire)
     }
     pub fn visible(&self) -> bool {
-        self.visible.load(Ordering::Acquire) && ConsoleLease::visible()
+        self.presented.load(Ordering::Acquire) == self.active() && ConsoleLease::visible()
     }
 
     /// Select a screen and request a fresh primary-plane commit.
@@ -144,7 +144,7 @@ impl Seat {
             } else {
                 drop(screen)
             }
-            self.visible.store(true, Ordering::Release);
+            self.presented.store(index, Ordering::Release);
             if self
                 .changed
                 .wait_timeout(Duration::from_millis(30))
@@ -153,7 +153,7 @@ impl Seat {
                 break;
             }
         }
-        self.visible.store(false, Ordering::Release);
+        self.presented.store(usize::MAX, Ordering::Release);
     }
 }
 
@@ -165,26 +165,37 @@ pub struct LocalConsole {
 }
 
 struct Input {
-    devices: Vec<(ErasedInputDevice, Keyboard)>,
+    devices: InputLease,
+    keyboards: Vec<Option<Keyboard>>,
     pending: VecDeque<u8>,
 }
 
 impl LocalConsole {
-    /// Claim local input once. A missing display leaves input untouched.
+    /// Lease local input. Failure returns every device to discovery.
     pub fn open() -> Result<Self, DisplayError> {
-        let seat = Seat::start(1)?;
-        let devices: Vec<_> = ax_input::take_inputs()
-            .into_iter()
-            .map(|device| (device, Keyboard::default()))
+        let mut devices = InputLease::acquire().ok_or(DisplayError::NotAvailable)?;
+        let keyboards: Vec<_> = devices
+            .devices()
+            .iter_mut()
+            .map(|device| {
+                let mut bits = [0; EventType::Key.bits_count() / 8];
+                // KEY_ENTER and KEY_A distinguish a text keyboard from a pointer.
+                (device
+                    .get_event_bits(EventType::Key, &mut bits)
+                    .unwrap_or(false)
+                    && bits[3] & 0x50 == 0x50)
+                    .then(Keyboard::default)
+            })
             .collect();
-        if devices.is_empty() {
-            seat.stop();
+        if keyboards.iter().all(Option::is_none) {
             return Err(DisplayError::NotAvailable);
         }
+        let seat = Seat::start(1)?;
         Ok(Self {
             seat,
             input: Mutex::new(Input {
                 devices,
+                keyboards,
                 pending: VecDeque::new(),
             }),
         })
@@ -194,12 +205,19 @@ impl LocalConsole {
     }
     pub fn read(&self) -> Option<u8> {
         let mut input = self.input.lock();
-        let Input { devices, pending } = &mut *input;
+        let Input {
+            devices,
+            keyboards,
+            pending,
+        } = &mut *input;
+        if !self.seat.visible() {
+            pending.clear();
+        }
         if let Some(b) = pending.pop_front() {
             return Some(b);
         }
-        for (device, keyboard) in devices {
-            device.handle_irq();
+        for (device, keyboard) in devices.devices().iter_mut().zip(keyboards) {
+            let Some(keyboard) = keyboard else { continue };
             for _ in 0..64 {
                 let Ok(ev) = device.read_event() else { break };
                 if ev.event_type != 1 {

@@ -31,6 +31,7 @@ struct Control {
     controller: Weak<ProcessData>,
     pending: Option<usize>,
     graphics: bool,
+    keyboard: Option<i32>,
 }
 
 /// Linux uapi linux/vt.h.
@@ -201,9 +202,11 @@ pub(crate) fn input(key: Key) {
     };
     let _switch = c.change.lock();
     let port = c.port(c.seat.active());
-    if !c.seat.visible() || port.control.lock().graphics {
+    let control = port.control.lock();
+    if !c.seat.visible() || control.graphics || control.keyboard == Some(4) {
         return;
     }
+    drop(control);
     let mut q = port.bytes.lock_irqsave();
     if q.capacity() - q.len() < bytes.len() {
         return;
@@ -230,7 +233,7 @@ impl TtyWrite for Writer {
         let proc = &current.as_thread().proc_data;
         if matches!(
             cmd,
-            VT_ACTIVATE | VT_WAITACTIVE | VT_SETMODE | VT_RELDISP | KDSETMODE
+            VT_ACTIVATE | VT_WAITACTIVE | VT_SETMODE | VT_RELDISP | KDSETMODE | KDSKBMODE
         ) && !current
             .as_thread()
             .cred()
@@ -309,6 +312,19 @@ impl TtyWrite for Writer {
                 } else if arg != 2 {
                     return Err(StarryError::InvalidInput);
                 }
+            }
+            KDGKBMODE => {
+                let mode = self.0.control.lock().keyboard.unwrap_or(3);
+                (arg as *mut i32).vm_write(current, mode)?;
+            }
+            KDSKBMODE => {
+                // K_XLATE, K_UNICODE and K_OFF. Do not claim raw scancode support.
+                if !matches!(arg, 1 | 3 | 4) {
+                    return Err(StarryError::InvalidInput);
+                }
+                let _switch = c.change.lock();
+                c.ttys[self.0.index].ldisc.lock().drain_input()?;
+                self.0.control.lock().keyboard = Some(arg as i32);
             }
             KDGETMODE => {
                 let mode = i32::from(self.0.control.lock().graphics);

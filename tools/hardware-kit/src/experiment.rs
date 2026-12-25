@@ -167,7 +167,7 @@ fn interactive(dir: &Path, meta: &Value) -> Result<bool> {
 pub(crate) fn has_shell(ws: &Workspace, name: &str) -> Result<bool> {
     let dir = folder(ws, name)?;
     let meta = info(&dir)?;
-    Ok(meta["preset"] != desktop::NAME && interactive(&dir, &meta)?)
+    Ok(!desktop::graphical(&meta) && interactive(&dir, &meta)?)
 }
 
 fn list(ws: &Workspace) -> Result<Value> {
@@ -312,8 +312,14 @@ fn execute(ws: &Workspace, name: &str, build: bool, server: &str, ty: &str) -> R
         copy(&dir, &snapshot)?;
     }
     ensure!(info(&snapshot)? == meta, "实验已改变，请重新运行");
-    if meta["os"] == "starry" && meta["preset"] == desktop::NAME && meta["kind"] == "qemu" {
-        return desktop::execute(ws, &snapshot, name, build);
+    if desktop::graphical(&meta) {
+        return desktop::execute(
+            ws,
+            &snapshot,
+            name,
+            build,
+            meta["preset"] == desktop::TERMINAL,
+        );
     }
     let mut cmd = xtask(ws)?;
     if mode == "qemu"

@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.20)
+project(vt-session C)
+add_executable(vt-session main.c)
+target_compile_options(vt-session PRIVATE -Wall -Wextra -Werror)
+install(TARGETS vt-session RUNTIME DESTINATION usr/bin)
