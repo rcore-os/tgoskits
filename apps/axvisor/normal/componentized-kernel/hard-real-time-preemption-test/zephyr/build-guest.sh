@@ -9,13 +9,4 @@ cmake -S "$case_dir" -B "$build_dir" -G Ninja \
   -DBOARD=orangepi_5_plus_rk3588 "$@"
 cmake --build "$build_dir"
 
-dtc -I dts -O dtb -o "$build_dir/zephyr/zephyr.dtb" \
-  "$build_dir/zephyr/zephyr.dts"
-for property in $(fdtget -p "$build_dir/zephyr/zephyr.dtb" /chosen); do
-  case "$property" in
-    zephyr,*) fdtput -d "$build_dir/zephyr/zephyr.dtb" /chosen "$property" ;;
-  esac
-done
-
 echo "Built $build_dir/zephyr/zephyr.bin"
-echo "Built $build_dir/zephyr/zephyr.dtb"

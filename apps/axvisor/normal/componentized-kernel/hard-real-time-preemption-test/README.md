@@ -32,11 +32,11 @@
 
 测例通过 Zephyr 动态中断表临时包装系统定时器中断入口：入口读取 `CNTVCT_EL0` 和 `CNTV_CVAL_EL0`，记录延迟后立即调用原有的 `arm_arch_timer_compare_isr()`，保证系统时钟、调度和 `k_timer` 继续正常工作。测试结束后恢复原中断表项。该测量值包含 Zephyr 异常向量、GIC/vGIC 和 AxVisor 虚拟定时器投递路径；在当前独占 vCPU + GICv3 配置下走硬件辅助定时器投递，不包含软件 vGIC 定时器注入的额外维护退出，也不包含中断处理程序后续执行时间。该测试不需要 GPIO 和示波器。
 
-在硬件辅助投递路径中，AxVisor 在客户机退出时保留已加载的 vGIC CPU interface；当客户机退休前一次硬件 list register 投递后，下一次已确认的本地定时器 PPI 会直接重新写入空 LR 通道并立即重入客户机，不必每个 tick 完整执行一次 vGIC save/load/refill/fold。若出现非定时器中断、需要重新调度、没有空闲 LR 通道或后端不支持原地更新，则退出快速循环并回到完整退出/恢复流程，将硬件 LR 状态按既有事务合并回规范状态。
+在硬件辅助投递路径中，AxVisor 对本地定时器 PPI 使用硬件 list register 映射；本地定时器 PPI 退出时若确认客户机虚拟定时器 PPI 已置起、当前不需要重新调度且调用方允许重入，会通过 `run_with_reentry` 立即再次进入客户机，而不先返回外层退出处理循环。客户机同步退出、非定时器中断或需要重新调度时，返回外层完整退出处理流程。基准分支的每次客户机进入与退出仍执行完整的 vGIC CPU interface load/save/refill/fold 事务；保留已加载 vGIC CPU interface、在空 LR 通道中原地重装并跳过每 tick 完整事务的快速重入循环属于后续 AxVisor 内核优化，不在本测例范围内，因此当前 `run_irq_latency_test` 结果是对照该优化前的基线。
 
-Linux 与 Zephyr 使用不同物理 CPU，Linux 的持续负载用于观察另一个客户机运行时的系统环境。CPU1 和 CPU2 的绑定由 `linux.toml`、`zephyr.toml` 和 Zephyr 设备树共同确定。
+Linux 与 Zephyr 使用不同物理 CPU，Linux 的持续负载用于观察另一个客户机运行时的系统环境。CPU1 和 CPU2 的绑定由 `linux.toml` 和 `zephyr.toml` 中的物理 CPU 亲和性配置确定；Zephyr 客户机的设备树由 AxVisor 根据主机 FDT 和 VM 配置生成。
 
-为保证实时测试路径和减少宿主调度干扰，宿主构建配置通过 `[runtime] exclusive_cpu_pool = "2"` 将逻辑 CPU2 纳入独占池，`zephyr.toml` 通过 `[base] exclusive_vcpus = [0]` 为 Zephyr vCPU 申请 CPU2 的独占租约。AArch64 + GICv3 下该配置使 AxVisor 对定时器 PPI 使用硬件辅助虚拟中断投递（硬件 list register 映射），而不是软件注入路径。宿主构建配置同时设置 `scheduler_tick_ms = 3600000`，避免默认 10 ms 宿主调度 tick 在测量窗口内退出客户机；`uboot-shell.toml` 通过 `cpufreq.fixed_frequency_hz=1800000000,2256000000,2256000000` 固定宿主三个 CPU 调频域的 OPP，避免 ONDEMAND 调频切换引入尾部抖动。上述配置是当前测试的标准运行条件，若修改 CPU 拓扑需同步调整 `exclusive_cpu_pool` 的逻辑 CPU 编号。
+为保证实时测试路径和减少宿主调度干扰，宿主构建配置通过 `[runtime] exclusive_cpu_pool = "2"` 将逻辑 CPU2 纳入独占池，`zephyr.toml` 通过 `[base] exclusive_vcpus = [0]` 为 Zephyr vCPU 申请 CPU2 的独占租约。AArch64 + GICv3 下该配置使 AxVisor 对定时器 PPI 使用硬件辅助虚拟中断投递（硬件 list register 映射），而不是软件注入路径。宿主构建配置同时设置 `scheduler_tick_ms = 3600000`，避免默认 10 ms 宿主调度 tick 在测量窗口内退出客户机；`uboot-shell.toml` 在 `cmdline` 中设置 `cpufreq.default_governor=performance`，使宿主采用 performance 策略（持续请求限制内最高可用 OPP），避免 ONDEMAND 调频切换引入尾部抖动；该策略不固定 OPP，实际运行频率仍受 OTP/PVTM、温度和 DSU 约束。上述配置是当前测试的标准运行条件，若修改 CPU 拓扑需同步调整 `exclusive_cpu_pool` 的逻辑 CPU 编号。
 
 ## 2. 命令与文件作用
 
@@ -53,18 +53,18 @@ Zephyr Shell 提供以下 4 条测例命令，均使用小写命令名，内部�
 | --- | --- |
 | `build-aarch64-unknown-none-softfloat.toml` | 构建 AxVisor，设置 Error 日志、`runtime.exclusive_cpu_pool = "2"`、`runtime.scheduler_tick_ms = 3600000` 并同时打包 Linux、Zephyr 两个 VM 配置。 |
 | `linux.toml` | VM1 的 Linux 配置，使用公共 Linux 内核和 Ubuntu 根盘，绑定物理 CPU1。 |
-| `zephyr.toml` | VM2 的 Zephyr 配置，引用板端本测例专属二进制和设备树，绑定物理 CPU2，并通过 `exclusive_vcpus = [0]` 使用独占 CPU 租约。 |
-| `uboot-shell.toml` | 使用 `BallPick-Robot-Real` 启动 AxVisor，固定宿主 CPU 频率，不自动启动客户机。 |
+| `zephyr.toml` | VM2 的 Zephyr 配置，引用板端本测例专属二进制，绑定物理 CPU2，并通过 `exclusive_vcpus = [0]` 使用独占 CPU 租约；未配置 `dtb_path`，客户机设备树由 AxVisor 生成。 |
+| `uboot-shell.toml` | 使用 `BallPick-Robot-Real` 启动 AxVisor，通过 `cpufreq.default_governor=performance` 设置宿主调频策略，不自动启动客户机。 |
 | `zephyr/guest/main.c` | 实现高优先级抢占低优先级任务、固定工作、内部计时、GPIO3_A0 标记、响应时间统计、命令和结果输出。 |
 | `zephyr/guest/irq_latency.c`、`irq_latency.h` | 保存/替换/恢复系统定时器中断表项，在中断入口读取 `CNTV_CVAL_EL0` 与 `CNTVCT_EL0`，统计中断入口延迟。 |
 | `zephyr/prj.conf` | Zephyr 客户机构建配置，包含 `CONFIG_DYNAMIC_INTERRUPTS=y` 等选项。 |
-| `zephyr/build-guest.sh` | 构建 Zephyr 二进制和运行时设备树。 |
+| `zephyr/build-guest.sh` | 构建 Zephyr 二进制。 |
 
 公共 Linux 资产由其他 componentized-kernel 测例统一维护。本测例不复制内核和根文件系统。
 
 ## 3. 构建 Zephyr
 
-在 TGOSKits 仓库根目录准备 Zephyr SDK、`ZEPHYR_BASE`、交叉编译器、CMake、Ninja、`dtc` 和 `fdtput`。然后执行：
+在 TGOSKits 仓库根目录准备 Zephyr SDK、`ZEPHYR_BASE`、交叉编译器、CMake 和 Ninja。然后执行：
 
 ```bash
 export ZEPHYR_BASE=/path/to/tgosimages/build/zephyr
@@ -73,7 +73,7 @@ export ZEPHYR_TOOLCHAIN_VARIANT=cross-compile
 export CROSS_COMPILE=/path/to/zephyr-sdk/bin/aarch64-zephyr-elf-
 apps/axvisor/normal/componentized-kernel/hard-real-time-preemption-test/zephyr/build-guest.sh \
   -DPython3_EXECUTABLE=/path/to/zephyr-pyenv/bin/python
-sha256sum target/ballpick-hard-real-time-preemption/zephyr/{zephyr.bin,zephyr.dtb}
+sha256sum target/ballpick-hard-real-time-preemption/zephyr/zephyr.bin
 ```
 
 ## 4. 板卡文件
@@ -89,9 +89,10 @@ sha256sum target/ballpick-hard-real-time-preemption/zephyr/{zephyr.bin,zephyr.dt
 
 ```text
 /componentized-kernel/guest-tests/hard-real-time-preemption/
-├── zephyr.bin
-└── zephyr.dtb
+└── zephyr.bin
 ```
+
+Zephyr 客户机的设备树由 AxVisor 在启动时根据主机 FDT 和 VM 配置生成，不需要在板端部署 `zephyr.dtb`。
 
 确认客户机未使用目标文件后，在板卡原生 Ubuntu 中部署构建产物。首次准备目录，后续更新前先保存旧文件并核对 SHA-256。
 
@@ -99,9 +100,7 @@ sha256sum target/ballpick-hard-real-time-preemption/zephyr/{zephyr.bin,zephyr.dt
 sudo install -d -m 0755 /componentized-kernel/guest-tests/hard-real-time-preemption
 sudo install -m 0644 target/ballpick-hard-real-time-preemption/zephyr/zephyr.bin \
   /componentized-kernel/guest-tests/hard-real-time-preemption/zephyr.bin
-sudo install -m 0644 target/ballpick-hard-real-time-preemption/zephyr/zephyr.dtb \
-  /componentized-kernel/guest-tests/hard-real-time-preemption/zephyr.dtb
-sha256sum /componentized-kernel/guest-tests/hard-real-time-preemption/{zephyr.bin,zephyr.dtb}
+sha256sum /componentized-kernel/guest-tests/hard-real-time-preemption/zephyr.bin
 sync
 ```
 
@@ -218,7 +217,7 @@ SUMMARY irq_latency samples=30000 min_us=... avg_us=... max_us=... triggers=3000
 
 单项测试只输出对应指标的 `ROUND` 和 `SUMMARY` 行。GPIO 或计数器初始化失败时输出简短的 `ERROR reason=...` 行并返回，不输出测量结果。
 
-验收时保存 Zephyr 串口输出、Linux `cyclictest` 输出，以及抢占延迟项所需的示波器截图。测量结果应满足 `ROUND` 覆盖 1/3、2/3、3/3，`SUMMARY` 中 `samples=30000`、`triggers=30000`、`handled=30000`、`skipped=0`，响应时间抖动项还应满足 `work_errors=0`。抢占延迟的 `max_us` 不超过 50 μs，示波器记录的最大高电平脉宽也不超过 50 μs；响应时间抖动的 `jitter_us` 不超过 20 μs；中断入口延迟的 `max_us` 不超过 20 μs。程序只输出测量结果，不打印阈值或 PASS/FAIL 判定。
+验收时保存 Zephyr 串口输出、Linux `cyclictest` 输出，以及抢占延迟项所需的示波器截图。测量结果应满足 `ROUND` 覆盖 1/3、2/3、3/3，`SUMMARY` 中 `samples=30000`、`triggers=30000`、`handled=30000`、`skipped=0`，响应时间抖动项还应满足 `work_errors=0`。抢占延迟的 `max_us` 不超过 50 μs，示波器记录的最大高电平脉宽也不超过 50 μs；响应时间抖动的 `jitter_us` 不超过 20 μs；中断入口延迟的 `max_us` 不超过 20 μs。程序只输出测量结果，不打印阈值或 PASS/FAIL 判定。当前分支未包含后续 AxVisor 定时器 PPI 快速重入优化，`run_irq_latency_test` 的中断入口延迟结果作为优化前基线，达到 20 μs 验收指标需要在该优化合入后重新测量。
 
 测试结束后按 `Ctrl+X`、松开后按 `h` 返回 AxVisor，再按 `Ctrl+A`、松开后按 `x` 释放板卡。Linux 的 `cyclictest` 在释放板卡前停止，避免根盘仍被客户机使用。
 
