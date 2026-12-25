@@ -889,7 +889,7 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         Ok(total)
     }
 
-    fn read_with_prefix(
+    pub(crate) fn read_with_prefix(
         &mut self,
         buf: &mut [u8],
         prefix: Option<u8>,
@@ -917,6 +917,12 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
             };
             let (read, take_id) = self.take_rx(&mut buf[prefix_len..]);
             return if read == 0 {
+                // A framing-only read (the payload slice is empty) delivers
+                // the header alone when payload is queued, and nothing when
+                // the stream is empty — no header without data.
+                if prefix_len == 1 && buf.len() == 1 && self.rx_available() > 0 {
+                    return Ok((1, 0));
+                }
                 // An empty stream has no data header, including at EOF.
                 let closed = match &self.processor {
                     Processor::Passive(reader, _) => reader.closed(),

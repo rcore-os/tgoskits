@@ -22,6 +22,19 @@ use crate::mm::SharedMapping;
 use crate::task::UserTaskRef;
 use crate::{StarryError, StarryResult};
 
+/// One raw chunk attempt: staged bytes (framing + payload), the ring take,
+/// and how many of the staged bytes came from the ring. Framing bytes (a
+/// packet-mode status byte or data header) are not ring content and must not
+/// be committed against the take.
+pub struct RawChunk {
+    /// Bytes staged in `buf` for the user copy (framing + payload).
+    pub staged: usize,
+    /// Ring take id; 0 when no ring bytes were taken.
+    pub take_id: u64,
+    /// Payload bytes taken from the ring (excludes framing).
+    pub ring: usize,
+}
+
 /// One TTY read attempt's result: bytes taken from the ring and how many of
 /// them reached user memory. The take is committed before this is built.
 pub struct TtyChunk {
@@ -51,7 +64,7 @@ pub trait TtyOps: Send + Sync {
     ) -> (TtyReadPolicy, StarryResult<(usize, u64)>);
 
     /// Raw stream chunk (pty master). `None` on a slave.
-    fn read_raw_chunk(&self, buf: &mut [u8]) -> Option<StarryResult<(usize, u64)>>;
+    fn read_raw_chunk(&self, buf: &mut [u8]) -> Option<StarryResult<RawChunk>>;
 
     /// Commits a take after the user copy; `delivered` is what landed.
     fn commit_take(&self, take_id: u64, delivered: usize);
@@ -265,17 +278,21 @@ impl TtyFile {
         }
         let mut buf = [0u8; 4096];
         match self.ops.read_raw_chunk(&mut buf[..len]) {
-            Some(Ok((taken, take_id))) => {
-                let copied = match dst.write_partial(&buf[..taken]) {
+            Some(Ok(chunk)) => {
+                let copied = match dst.write_partial(&buf[..chunk.staged]) {
                     Ok(copied) => copied,
                     Err(err) => {
-                        self.ops.commit_take(take_id, 0);
+                        self.ops.commit_take(chunk.take_id, 0);
                         return Err(StarryError::from(err));
                     }
                 };
-                self.ops.commit_take(take_id, copied);
+                // Framing bytes are not ring content: only the delivered
+                // payload prefix is committed against the take.
+                let framing = chunk.staged - chunk.ring;
+                self.ops
+                    .commit_take(chunk.take_id, copied.saturating_sub(framing));
                 Ok(TtyChunk {
-                    taken,
+                    taken: chunk.staged,
                     copied,
                     canonical: false,
                 })

@@ -577,10 +577,7 @@ impl<R: TtyRead, W: TtyWrite> session::TtyOps for Tty<R, W> {
         (current, result)
     }
 
-    fn read_raw_chunk(
-        &self,
-        buf: &mut [u8],
-    ) -> Option<crate::StarryResult<(usize, u64)>> {
+    fn read_raw_chunk(&self, buf: &mut [u8]) -> Option<crate::StarryResult<session::RawChunk>> {
         // The raw stream exists only on the passive (pty master) side; the
         // slave side uses the policy path. The passive branch of
         // `read_with_policy` ignores the policy and returns the take
@@ -591,15 +588,51 @@ impl<R: TtyRead, W: TtyWrite> session::TtyOps for Tty<R, W> {
         let _serial = self.terminal.termios_serial.lock();
         let mut ldisc = self.ldisc.lock();
         ldisc.drain_source();
-        let result = ldisc.read_with_policy(
-            buf,
-            TtyReadPolicy {
-                canonical: false,
-                vmin: 0,
-                vtime: 0,
-            },
-        );
-        Some(result)
+        let zero = TtyReadPolicy {
+            canonical: false,
+            vmin: 0,
+            vtime: 0,
+        };
+        // Packet-mode control bytes first: a pending status has priority
+        // over data and reading it clears POLLPRI (dev's read_at ordering).
+        match self.writer.packet_mode().and_then(|packet| packet.read_status()) {
+            Some(status) if status != 0 => {
+                if buf.is_empty() {
+                    return Some(Ok(session::RawChunk {
+                        staged: 0,
+                        take_id: 0,
+                        ring: 0,
+                    }));
+                }
+                buf[0] = status;
+                return Some(Ok(session::RawChunk {
+                    staged: 1,
+                    take_id: 0,
+                    ring: 0,
+                }));
+            }
+            Some(_) => {
+                // Packet mode on, no pending status: frame the payload with
+                // a TIOCPKT_DATA header (Linux `pty_read_packet`).
+                let result = ldisc.read_with_prefix(
+                    buf,
+                    Some(linux_raw_sys::general::TIOCPKT_DATA as u8),
+                    zero,
+                );
+                return Some(result.map(|(staged, take_id)| session::RawChunk {
+                    staged,
+                    take_id,
+                    ring: staged.saturating_sub(1),
+                }));
+            }
+            None => {}
+        }
+        let result = ldisc.read_with_policy(buf, zero);
+        Some(result.map(|(staged, take_id)| session::RawChunk {
+            staged,
+            take_id,
+            ring: staged,
+        }))
     }
 
     fn commit_take(&self, take_id: u64, delivered: usize) {
