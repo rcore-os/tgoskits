@@ -21,7 +21,7 @@ use crate::{
 };
 
 mod blocks;
-mod create;
+pub(crate) mod create;
 mod delete;
 mod extent_map;
 mod io;
