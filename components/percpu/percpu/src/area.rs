@@ -95,5 +95,10 @@ pub const fn current_cpu_index(pin: &CpuPin<'_>) -> CpuIndex {
 pub(crate) fn symbol_ptr<T>(area: PerCpuArea, offset: usize) -> NonNull<T> {
     // The offset comes from a validated final-image descriptor, and every
     // PerCpuArea uses the same template geometry.
-    unsafe { NonNull::new_unchecked((area.runtime_base + offset) as *mut T) }
+    assert!(
+        offset <= usize::MAX - area.runtime_base,
+        "per-CPU symbol offset out of range"
+    );
+    let addr = (area.runtime_base + offset) as *mut T;
+    core::ptr::NonNull::new(addr).expect("per-CPU symbol offset out of range")
 }

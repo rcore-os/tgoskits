@@ -350,3 +350,21 @@ fn align_up(value: usize, alignment: usize) -> usize {
     let mask = alignment - 1;
     value.checked_add(mask).unwrap() & !mask
 }
+
+#[test]
+fn remote_symbol_ptr_accepts_a_valid_offset() {
+    let _layout = host_test::initialize(NonZeroU32::new(4).unwrap()).unwrap();
+    let cpu0 = area(CpuIndex::try_from(0).unwrap()).unwrap();
+    let offset = 8;
+    let ptr = ax_percpu::__priv::remote_symbol_ptr::<u8>(cpu0, offset);
+    assert_eq!(ptr.as_ptr() as usize, cpu0.runtime_base() + offset);
+}
+
+#[test]
+#[should_panic(expected = "per-CPU symbol offset out of range")]
+fn remote_symbol_ptr_rejects_an_overflowing_offset() {
+    let _layout = host_test::initialize(NonZeroU32::new(4).unwrap()).unwrap();
+    let cpu0 = area(CpuIndex::try_from(0).unwrap()).unwrap();
+    let offset = usize::MAX - cpu0.runtime_base() + 1;
+    let _ = ax_percpu::__priv::remote_symbol_ptr::<u8>(cpu0, offset);
+}

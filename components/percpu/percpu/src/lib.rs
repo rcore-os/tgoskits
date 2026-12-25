@@ -54,7 +54,13 @@ pub mod __priv {
     pub fn current_symbol_ptr<T>(pin: &crate::CpuPin<'_>, offset: usize) -> core::ptr::NonNull<T> {
         // SAFETY: macro-generated offsets were validated before layout
         // publication and CpuPin carries an initialized permanent area.
-        unsafe { core::ptr::NonNull::new_unchecked((pin.area().base() + offset) as *mut T) }
+        let base = pin.area().base();
+        assert!(
+            offset <= usize::MAX - base,
+            "per-CPU symbol offset out of range"
+        );
+        let addr = (pin.area().base() + offset) as *mut T;
+        core::ptr::NonNull::new(addr).expect("per-CPU symbol offset out of range")
     }
 
     /// Calculates a symbol pointer in an explicit remote area.
