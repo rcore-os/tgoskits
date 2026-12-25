@@ -86,7 +86,8 @@ RUN set -eux; \
     printf '%s  /tmp/qemu.tar.xz\n' "$QEMU_SHA256" | sha256sum -c -; \
     tar -xf /tmp/qemu.tar.xz -C /tmp; \
     cd "/tmp/qemu-${QEMU_VERSION}"; \
-    echo 'd22718b1c56d4697130febe5d39e0f8b5748e94e21f4126ab8e70f8274dbf720  hw/nvram/fw_cfg.c' | sha256sum -c -; \
+    mkdir -p /usr/local/lib/tgoskits; \
+    sha256sum hw/nvram/fw_cfg.c > /usr/local/lib/tgoskits/qemu.source.sha256; \
     ./configure \
       --prefix="/opt/qemu-${QEMU_VERSION}" \
       --target-list=loongarch64-softmmu,loongarch64-linux-user,riscv64-softmmu,riscv64-linux-user,aarch64-softmmu,aarch64-linux-user,x86_64-softmmu,x86_64-linux-user \
@@ -99,9 +100,14 @@ RUN set -eux; \
     make -j"${BUILD_JOBS}"; \
     make install; \
     cd "/opt/qemu-${QEMU_VERSION}"; \
-    mkdir -p /usr/local/lib/tgoskits; \
     printf '%s\n' "$QEMU_VERSION" > /usr/local/lib/tgoskits/qemu.version; \
-    sha256sum bin/qemu-system-aarch64 bin/qemu-system-riscv64 > /usr/local/lib/tgoskits/qemu.sha256; \
+    sha256sum \
+      bin/qemu-system-x86_64 \
+      bin/qemu-system-aarch64 \
+      bin/qemu-system-riscv64 \
+      bin/qemu-system-loongarch64 \
+      share/qemu/opensbi-riscv64-generic-fw_dynamic.bin \
+      > /usr/local/lib/tgoskits/qemu.sha256; \
     rm -rf "/tmp/qemu-${QEMU_VERSION}" /tmp/qemu.tar.xz
 
 RUN set -eux; \
