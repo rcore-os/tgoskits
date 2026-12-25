@@ -2,13 +2,23 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
-#include <linux/kd.h>
-#include <linux/vt.h>
 #include <signal.h>
 #include <stdio.h>
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+
+// The bare test sysroot has libc headers only. Keep the fixed x86_64
+// UAPI layout from Linux v7.1 include/uapi/linux/{kd,vt}.h here.
+enum {
+    KDSETMODE = 0x4b3a, KDGETMODE = 0x4b3b, KDGKBMODE = 0x4b44, KDSKBMODE = 0x4b45,
+    KD_TEXT = 0, KD_GRAPHICS = 1, K_UNICODE = 3, K_OFF = 4,
+    VT_GETMODE = 0x5601, VT_SETMODE = 0x5602, VT_GETSTATE = 0x5603,
+    VT_RELDISP = 0x5605, VT_ACTIVATE = 0x5606, VT_WAITACTIVE = 0x5607,
+    VT_AUTO = 0, VT_PROCESS = 1, VT_ACKACQ = 2,
+};
+struct vt_stat { unsigned short v_active, v_signal, v_state; };
+struct vt_mode { char mode, waitv; short relsig, acqsig, frsig; };
 
 #define CHECK(expr) do { if (!(expr)) { \
     printf("VT_FAILED line=%d errno=%d\n", __LINE__, errno); \
