@@ -11,12 +11,12 @@ use core::{
     sync::atomic::{AtomicI32, AtomicI64},
 };
 
+// Host fixtures use the blocking provider. Kernel tests exercise native PI.
+#[cfg(all(test, not(axtest)))]
+pub(crate) use ax_sync::{Mutex as PiMutex, Mutex as RtSpinLock};
 use ax_task::sync::WaitQueue;
-// Host fixtures have no scheduler. Kernel tests exercise the production locks.
 #[cfg(any(not(test), axtest))]
 pub(crate) use ax_task::sync::{Mutex as PiMutex, RtSpinLock};
-#[cfg(all(test, not(axtest)))]
-pub(crate) use spin::{Mutex as PiMutex, Mutex as RtSpinLock};
 
 /// Internal DRM mutex storage, not a userspace ABI. The kernel and axtest
 /// use scheduler PI; host tests only model mutual exclusion.
@@ -106,6 +106,7 @@ impl RawLock {
 }
 
 impl Default for RawLock {
+    #[track_caller]
     fn default() -> Self {
         Self::new()
     }
@@ -128,6 +129,7 @@ pub struct TaskSpinLock {
 }
 
 impl TaskSpinLock {
+    #[track_caller]
     pub const fn new() -> Self {
         Self {
             #[cfg(any(not(test), axtest))]
@@ -156,6 +158,7 @@ impl TaskSpinLock {
 }
 
 impl Default for TaskSpinLock {
+    #[track_caller]
     fn default() -> Self {
         Self::new()
     }

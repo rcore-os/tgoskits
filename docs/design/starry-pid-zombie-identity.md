@@ -191,6 +191,8 @@ signal 0 和允许的非零 signal 在未 reap zombie 上保持 Linux 行为，�
 
 ## 确定性红测
 
+本节及后续针对 `syscall-test-pidfd-send-signal` 的命令和结果为历史记录；该原生测试已退出，不能作为当前运行入口。
+
 原始 QEMU 命令：
 
 ```bash

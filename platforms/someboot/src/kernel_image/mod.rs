@@ -76,10 +76,13 @@ impl Architecture {
 /// Decoding preserves the source's own failures separately from format errors.
 #[derive(Debug, thiserror::Error)]
 pub enum ImageError<E> {
+    /// Source reader failed while reading the kernel image.
     #[error("kernel image read failed: {0}")]
     Read(E),
+    /// Failed to allocate metadata buffers while decoding the image.
     #[error("cannot allocate kernel image metadata")]
     NoMemory,
+    /// The image failed ELF, hot-entry, relocation, or placement validation.
     #[error(transparent)]
     Invalid(#[from] InvalidImage),
 }
@@ -87,22 +90,31 @@ pub enum ImageError<E> {
 /// Structural rejection during probing, finalization or placement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum InvalidImage {
+    /// The image or one of its referenced tables ended before its declared length.
     #[error("truncated image")]
     Truncated,
+    /// The ELF header or program header table is unsupported or malformed.
     #[error("unsupported ELF header or program header table")]
     Header,
+    /// One or more `PT_LOAD` segments have an invalid layout, alignment, or range.
     #[error("invalid kernel segment layout")]
     Segment,
+    /// The hot-entry ELF note is missing, duplicated, or malformed.
     #[error("missing, duplicate or malformed hot-entry note")]
     Note,
+    /// The hot-entry address, alignment, or first instruction is invalid.
     #[error("invalid hot-entry instruction or address")]
     Entry,
+    /// The dynamic section or its RELA table metadata is invalid.
     #[error("invalid dynamic relocation table")]
     Dynamic,
+    /// Relocation symbols are missing, ambiguous, or inconsistent with the RELA range.
     #[error("missing, ambiguous or inconsistent relocation symbols")]
     Symbols,
+    /// A relocation entry has an unsupported type, invalid symbol, or out-of-range target.
     #[error("invalid relocation type, symbol or write range")]
     Relocation,
+    /// The target physical placement range or alignment is invalid.
     #[error("invalid physical image range or alignment")]
     Placement,
 }

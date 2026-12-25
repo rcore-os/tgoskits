@@ -1,7 +1,0 @@
-cmake_minimum_required(VERSION 3.20)
-project(test-exec-argv-layout C)
-set(CMAKE_C_STANDARD 11)
-set(CMAKE_C_STANDARD_REQUIRED ON)
-add_executable(test-exec-argv-layout src/main.c)
-target_compile_options(test-exec-argv-layout PRIVATE -Wall -Wextra -Werror)
-install(TARGETS test-exec-argv-layout RUNTIME DESTINATION usr/bin/starry-test-suit)

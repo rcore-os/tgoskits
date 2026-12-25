@@ -121,7 +121,8 @@ function NewExperiment({
       .filter((t) => t.kind === kind)
       .map((t) => (
         <option key={t.name} value={t.name}>
-          {t.name} · {t.target.split("-")[0]}
+          {t.name === "ubuntu-desktop" ? "Ubuntu Desktop" : t.name} ·{" "}
+          {t.target.split("-")[0]}
         </option>
       ));
   return (
@@ -227,7 +228,7 @@ function Experiment({
               <button onClick={() => start("build", { name })}>构建</button>
             )}
             <Start
-              experiment={{ name, os, kind }}
+              experiment={row}
               params={connection}
               disabled={connection.disabled}
             />
