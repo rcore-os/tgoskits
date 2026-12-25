@@ -293,7 +293,7 @@ impl Engine {
             before,
             &mut target,
             |id| cursor_image.or_else(|| self.images.get(&id).copied()),
-            resources,
+            self.cursors.get(index),
             &mut commands,
         )?;
         let mut uploads = [None; 2];
@@ -379,7 +379,7 @@ impl Plan {
         let mut leases = [None, None];
         for step in &self.commands {
             let result = match *step {
-                Step::AttachImport { image, .. } => {
+                Step::AttachImport { image, resource_id } => {
                     match (resources.get(&image.resource), image.source) {
                         (
                             Some(Resource {
@@ -387,7 +387,26 @@ impl Plan {
                                 ..
                             }),
                             ImageSource::Imported2d { byte_len },
-                        ) => UploadLease::begin_imported(pool, image.resource, mapping, byte_len),
+                        ) => UploadLease::begin_transient(
+                            resource_id,
+                            pool,
+                            image.resource,
+                            mapping,
+                            byte_len,
+                        ),
+                        (
+                            Some(Resource {
+                                backing: Some(backing),
+                                ..
+                            }),
+                            ImageSource::Legacy2d { byte_len },
+                        ) => UploadLease::begin_transient(
+                            resource_id,
+                            pool,
+                            image.resource,
+                            &backing.mapping,
+                            byte_len,
+                        ),
                         _ => Err(DisplayError::InvalidImage),
                     }
                 }
@@ -504,7 +523,7 @@ mod candidate_tests {
                 connected: true,
                 size: Some((WIDTH, HEIGHT)),
             }],
-            true,
+            Some(100),
         )
     }
 
@@ -547,37 +566,45 @@ mod candidate_tests {
             );
         }
         let (primary, cursor) = (allocate(&pool), allocate(&pool));
-        let with_backing = |id, mapping| Resource {
-            backing: Some(GuestBacking {
-                mapping,
-                access: GuestAccess::Commands(None),
-            }),
-            ..resource(id)
-        };
         let resources = BTreeMap::from([
-            (1, with_backing(1, primary.clone())),
-            (2, with_backing(2, cursor.clone())),
+            (
+                1,
+                Resource {
+                    kind: ResourceKind::Display2d(primary.clone()),
+                    ..resource(1)
+                },
+            ),
+            (
+                2,
+                Resource {
+                    backing: Some(GuestBacking {
+                        mapping: cursor.clone(),
+                        access: GuestAccess::Commands(None),
+                    }),
+                    ..resource(2)
+                },
+            ),
         ]);
-        let rect = crate::Rect {
-            x: 0,
-            y: 0,
-            width: 1,
-            height: 1,
-        };
-        let step = |resource_id| Step::Upload {
-            resource: u64::from(resource_id),
-            byte_len: 1,
-            control: DisplayControl::Transfer2d {
-                rect,
-                offset: 0,
-                resource_id,
+        let step = |resource, resource_id, source| Step::AttachImport {
+            image: Image {
+                resource,
+                size: Size {
+                    width: 1,
+                    height: 1,
+                },
+                format: ImageFormat::linear(FourCc::ARGB8888),
+                source,
             },
+            resource_id,
         };
         let plan = Plan {
             index: 0,
             lanes: PRIMARY | CURSOR,
             target: engine().scanout(0),
-            commands: VecDeque::from([step(1), step(2)]),
+            commands: VecDeque::from([
+                step(1, 1, ImageSource::Imported2d { byte_len: 1 }),
+                step(2, 100, ImageSource::Legacy2d { byte_len: 1 }),
+            ]),
             uploads: [Some(1), Some(2)],
             new_use: false,
             new_cursor_use: false,
@@ -593,10 +620,18 @@ mod candidate_tests {
         unsafe { pool.retire_after_stop(&filler.pop().unwrap()) }.unwrap();
         let uploads = plan.reserve_uploads(&resources, &mut pool).unwrap();
         assert_eq!(pool.records().len(), DISPLAY_LEASE_LIMIT.get());
-        for lease in uploads.into_iter().flatten() {
-            // SAFETY: The plan was not executed.
-            unsafe { lease.retire(&mut pool) }.unwrap();
-        }
+        let [Some(first), Some(second)] = uploads else {
+            panic!("missing upload lease")
+        };
+        assert_eq!(first.attachment.as_ref().unwrap().0, 1);
+        assert_eq!(second.attachment.as_ref().unwrap().0, 100);
+        // SAFETY: Neither attachment was submitted.
+        unsafe { first.retire(&mut pool) }.unwrap();
+        assert!(primary.with_cpu_bytes(|_| ()).is_ok());
+        assert!(cursor.with_cpu_bytes(|_| ()).is_err());
+        // SAFETY: The cursor attachment was never submitted.
+        unsafe { second.retire(&mut pool) }.unwrap();
+        assert!(cursor.with_cpu_bytes(|_| ()).is_ok());
         for lease in filler {
             // SAFETY: No filler was ever published.
             unsafe { pool.retire_after_stop(&lease) }.unwrap();
@@ -756,6 +791,24 @@ mod candidate_tests {
             .plan(&txn, Planning::Check(&candidates), &resources)
             .unwrap();
         assert_eq!(plan.uploads, [Some(1), Some(2)]);
+        // The cursor must never reference client resource 2. Its private
+        // copy must be detached before the cursor queue can observe it.
+        let mut steps = plan.commands.iter().rev();
+        assert!(
+            matches!(steps.next(), Some(Step::Cursor(crate::CursorCommand::Update { resource, .. })) if resource.get() == 100)
+        );
+        assert!(matches!(steps.next(), Some(Step::DetachImport(100))));
+        assert!(matches!(
+            steps.next(),
+            Some(Step::Control(DisplayControl::Transfer2d {
+                resource_id: 100,
+                ..
+            }))
+        ));
+        assert!(
+            matches!(steps.next(), Some(Step::AttachImport { resource_id: 100, image }) if image.resource == 2)
+        );
+        assert!(matches!(steps.next(), Some(Step::CreateCursor(100))));
         candidates[0].layer = LayerId::new(0);
         assert_eq!(
             engine

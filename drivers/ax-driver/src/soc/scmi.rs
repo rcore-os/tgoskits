@@ -1,14 +1,23 @@
-use alloc::{format, string::ToString, sync::Arc};
+use alloc::{format, string::ToString, sync::Arc, vec::Vec};
 
 use arm_scmi_rs::{Scmi, ScmiError, Shmem, Smc};
 use ax_sync::RawSpinLock;
 use fdt_edit::Phandle;
 use log::{info, warn};
+use rdif_cpufreq::native::{
+    DriverResourceReservation, NativeFirmwareChannel, NativeMmioRange, ScmiMessage, ScmiProxy,
+    ScmiProxyError, ScmiResponse, driver_resource_reserved, install_scmi_proxy,
+    publish_native_power_resources, reserve_driver_resource,
+};
 
-use crate::{DriverGeneric, KError, mmio::iomap, probe::OnProbeError, register::ProbeFdt};
+use crate::{
+    DriverGeneric, KError,
+    mmio::iomap,
+    probe::OnProbeError,
+    register::ProbeFdt,
+    soc::rockchip::native_power::{PlatformManifestInput, build_manifest},
+};
 
-const SCMI_SHMEM_SIZE: usize = 0x100;
-const RK3588_SCMI_SHMEM_BASE: usize = 0x10f000;
 const SCMI_CLOCK_PROTOCOL_ID: u32 = 0x14;
 
 type ScmiAgent = Arc<RawSpinLock<Scmi<Smc>>>;
@@ -27,6 +36,14 @@ crate::model_register!(
 
 fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     let (info, plat_dev) = probe.into_parts();
+    let node_path = info.node.path();
+    let compatible = info
+        .node
+        .as_node()
+        .compatibles()
+        .next()
+        .unwrap_or("arm,scmi-smc")
+        .to_string();
     let smc_id = info
         .node
         .as_node()
@@ -39,37 +56,121 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         .get_property("shmem")
         .and_then(|prop| prop.get_u32_iter().next())
         .ok_or_else(|| OnProbeError::other(format!("[{}] has no shmem", info.node.name())))?;
-    let (shmem_addr, shmem_size) = info
-        .node
-        .regs()
-        .into_iter()
-        .next()
-        .map(|reg| {
-            (
-                reg.address as usize,
-                reg.size.unwrap_or(SCMI_SHMEM_SIZE as u64) as usize,
-            )
-        })
-        .unwrap_or_else(|| {
-            warn!(
-                "[{}] SCMI shmem phandle {} cannot be resolved by rdrive; using RK3588 shmem \
-                 fallback {:#x}+{:#x}",
+    let shmem_node = info
+        .get_by_phandle(Phandle::from(shmem_phandle))
+        .ok_or_else(|| {
+            OnProbeError::other(format!(
+                "[{}] shmem phandle {} cannot be resolved",
                 info.node.name(),
-                shmem_phandle,
-                RK3588_SCMI_SHMEM_BASE,
-                SCMI_SHMEM_SIZE
-            );
-            (RK3588_SCMI_SHMEM_BASE, SCMI_SHMEM_SIZE)
-        });
-    let shmem_base = iomap(shmem_addr, shmem_size)?;
+                shmem_phandle
+            ))
+        })?;
+    let shmem_reg = shmem_node.regs().into_iter().next().ok_or_else(|| {
+        OnProbeError::other(format!(
+            "[{}] shmem phandle {} has no reg window",
+            info.node.name(),
+            shmem_phandle
+        ))
+    })?;
+    let shmem_addr = usize::try_from(shmem_reg.address)
+        .map_err(|_| OnProbeError::other("SCMI shmem address overflows usize"))?;
+    let shmem_size = usize::try_from(shmem_reg.size.unwrap_or(0))
+        .map_err(|_| OnProbeError::other("SCMI shmem size overflows usize"))?;
+    if shmem_size == 0 {
+        return Err(OnProbeError::other("SCMI shmem window has zero size"));
+    }
+    let shmem_range = NativeMmioRange::new(shmem_reg.address, shmem_reg.size.unwrap_or(0));
 
+    let clock_child = clock_protocol_child(&info);
+    let clock_protocol_path = clock_child.as_ref().map(|child| child.path().to_string());
+    let clock_protocol_phandle = clock_child.as_ref().and_then(|child| {
+        child
+            .node()
+            .as_node()
+            .get_property("phandle")
+            .and_then(|property| property.get_u32())
+    });
+
+    let manifest = rdrive::with_fdt(|fdt| {
+        build_manifest(PlatformManifestInput {
+            fdt,
+            scmi_path: &node_path,
+            scmi_compatible: &compatible,
+            function_id: u64::from(smc_id),
+            shmem: shmem_range,
+            clock_protocol_path: clock_protocol_path.as_deref(),
+        })
+    })
+    .unwrap_or_else(|| {
+        rdif_cpufreq::native::NativePowerResources::unsupported(
+            "rdrive FDT snapshot is unavailable for native power resource discovery",
+        )
+    });
+    let manifest_valid = manifest.validate_structure();
+    if let Err(error) = &manifest_valid {
+        warn!(
+            "SCMI: native power resource manifest is structurally incomplete for this platform \
+             ({error}); publishing it so VM construction fails closed instead of using raw \
+             mappings"
+        );
+    }
+    if let Err(error) = publish_native_power_resources(manifest.clone()) {
+        warn!("SCMI: native power resource manifest publication failed: {error}");
+    }
+
+    let delegated = rdif_cpufreq::native::cpu_dvfs_driver_reserved();
+    if delegated && manifest_valid.is_ok() && manifest.is_supported() {
+        let reservation = DriverResourceReservation::FirmwareChannel {
+            function_id: u64::from(smc_id),
+            shmem: shmem_range,
+        };
+        let _ = reserve_driver_resource(reservation.clone());
+        if driver_resource_reserved(&reservation) {
+            info!(
+                "SCMI: firmware channel {smc_id:#x} is reserved for the delegated native owner; \
+                 skipping host agent initialization"
+            );
+            return Ok(());
+        }
+    }
+    if delegated {
+        info!(
+            "SCMI: native CPU DVFS delegation cannot safely relinquish channel {smc_id:#x} ({}); \
+             preserving host management for board services",
+            manifest
+                .unsupported
+                .as_deref()
+                .unwrap_or("platform handoff is unsupported")
+        );
+    }
+
+    let shmem_base = iomap(shmem_addr, shmem_size)?;
     let shmem = Shmem {
         address: shmem_base,
         bus_address: shmem_addr,
         size: shmem_size,
     };
     let agent = Arc::new(RawSpinLock::new(Scmi::new(Smc::new(smc_id, None), shmem)));
-    if let Some(clock_child) = clock_protocol_child(&info) {
+    let protected_clocks = clock_protocol_phandle
+        .map(|phandle| {
+            rdrive::with_fdt(|fdt| protected_clock_ids(fdt, phandle)).unwrap_or_default()
+        })
+        .unwrap_or_default();
+    let proxy = Arc::new(ScmiHostProxy {
+        agent: agent.clone(),
+        channel: NativeFirmwareChannel {
+            node_path: node_path.clone(),
+            compatible: compatible.clone(),
+            function_id: u64::from(smc_id),
+            shmem: shmem_range,
+        },
+        protected_clocks,
+    });
+    if let Err(error) = install_scmi_proxy(proxy) {
+        warn!("SCMI: host proxy installation skipped: {error}");
+    }
+
+    if let Some(clock_child) = clock_child {
         let clock_path = clock_child.path().to_string();
         let clock_phandle = clock_child.node().as_node().phandle();
         plat_dev
@@ -95,6 +196,153 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         smc_id, shmem_phandle, shmem_addr, shmem_size
     );
     Ok(())
+}
+
+fn protected_clock_ids(fdt: &fdt_edit::Fdt, protocol_phandle: u32) -> Vec<u32> {
+    let mut ids = Vec::new();
+    let mut collect = |node_id: fdt_edit::NodeId| {
+        let Some(view) = fdt.view_typed(node_id) else {
+            return;
+        };
+        for clock in view.clocks() {
+            if clock.phandle.raw() == protocol_phandle
+                && let Some(clock_id) = clock.specifier.first().copied()
+                && !ids.contains(&clock_id)
+            {
+                ids.push(clock_id);
+            }
+        }
+    };
+    if let Some(cpus_id) = fdt.get_by_path_id("/cpus")
+        && let Some(cpus) = fdt.node(cpus_id)
+    {
+        for cpu in cpus.children() {
+            if fdt
+                .node(*cpu)
+                .is_some_and(|node| node.name().starts_with("cpu@"))
+            {
+                collect(*cpu);
+            }
+        }
+    }
+    // Only platform-owned resources that no guest may control are guarded
+    // globally. Other host devices that are passed through to a VM (an MMC
+    // root controller, GPU/NPU, USB, etc.) must remain usable by that VM; their
+    // SCMI clocks are bounded by the per-VM assigned-device whitelist built
+    // from the final guest firmware.
+    for node_id in fdt.iter_node_ids() {
+        let Some(node) = fdt.node(node_id) else {
+            continue;
+        };
+        let path = fdt.path_of(node_id);
+        if path.starts_with("/firmware/scmi") {
+            continue;
+        }
+        let memory_controller = path == "/dmc"
+            || path.starts_with("/dmc@")
+            || node.compatibles().any(|compatible| {
+                compatible.contains("rk3588-dmc") || compatible.contains("memory-controller")
+            });
+        if memory_controller {
+            collect(node_id);
+        }
+    }
+    if let Some(chosen_id) = fdt.get_by_path_id("/chosen")
+        && let Some(stdout) = fdt
+            .node(chosen_id)
+            .and_then(|node| node.get_property("stdout-path"))
+            .and_then(|property| property.as_str())
+    {
+        let path = stdout.split(':').next().unwrap_or(stdout);
+        if let Some(node_id) = fdt.get_by_path_id(path) {
+            collect(node_id);
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+struct ScmiHostProxy {
+    agent: ScmiAgent,
+    channel: NativeFirmwareChannel,
+    protected_clocks: Vec<u32>,
+}
+
+impl ScmiProxy for ScmiHostProxy {
+    fn channel(&self) -> NativeFirmwareChannel {
+        self.channel.clone()
+    }
+
+    fn is_clock_protected(&self, clock_id: u32) -> bool {
+        self.protected_clocks.contains(&clock_id)
+    }
+
+    fn transact(&self, message: &ScmiMessage) -> Result<ScmiResponse, ScmiProxyError> {
+        let agent = self.agent.lock_irqsave();
+        let payload = agent
+            .transact_raw(message.header, &message.payload, 128)
+            .map_err(|error| match error {
+                ScmiError::ProtocolError => {
+                    ScmiProxyError::InvalidMessage(format!("host SCMI protocol error: {error:?}"))
+                }
+                other => {
+                    ScmiProxyError::Firmware(format!("host SCMI transaction failed: {other:?}"))
+                }
+            })?;
+        Ok(filter_proxy_response(
+            message,
+            ScmiResponse {
+                header: message.header,
+                payload,
+            },
+        ))
+    }
+}
+
+/// Rewrites BASE discovery results so the guest observes only the protocol
+/// surface this proxy actually services: Clock (0x14), with the Base protocol
+/// mandatory and not counted in `num_protocols`.
+fn filter_proxy_response(message: &ScmiMessage, mut response: ScmiResponse) -> ScmiResponse {
+    const BASE_PROTOCOL: u8 = 0x10;
+    const CLOCK_PROTOCOL: u8 = 0x14;
+    const PROTOCOL_ATTRIBUTES: u8 = 0x1;
+    const DISCOVER_LIST_PROTOCOLS: u8 = 0x6;
+
+    let protocol = ((message.header >> 10) & 0xff) as u8;
+    let message_id = (message.header & 0xff) as u8;
+    if response.payload.len() < 4 || response.payload[..4] != [0, 0, 0, 0] {
+        return response;
+    }
+    match (protocol, message_id) {
+        (BASE_PROTOCOL, PROTOCOL_ATTRIBUTES) if response.payload.len() >= 8 => {
+            // struct scmi_msg_resp_base_attributes: num_protocols, num_agents,
+            // reserved u16. The guest sees one proxied protocol surface and
+            // no discoverable peer agents on the shared physical channel.
+            response.payload[4] = 1;
+            response.payload[5] = 0;
+        }
+        (BASE_PROTOCOL, DISCOVER_LIST_PROTOCOLS) => {
+            let skip_nonzero = message.payload.len() >= 4
+                && u32::from_le_bytes([
+                    message.payload[0],
+                    message.payload[1],
+                    message.payload[2],
+                    message.payload[3],
+                ]) != 0;
+            let mut payload = Vec::with_capacity(12);
+            payload.extend_from_slice(&[0, 0, 0, 0]);
+            if skip_nonzero {
+                payload.extend_from_slice(&0u32.to_le_bytes());
+            } else {
+                payload.extend_from_slice(&1u32.to_le_bytes());
+                payload.extend_from_slice(&[CLOCK_PROTOCOL, 0, 0, 0]);
+            }
+            response.payload = payload;
+        }
+        _ => {}
+    }
+    response
 }
 
 fn clock_protocol_child(
@@ -246,4 +494,103 @@ impl rdif_clk::Interface for ScmiClockProvider {
 
 fn clock_id(id: rdif_clk::ClockId) -> Result<u32, KError> {
     u32::try_from(id.raw()).map_err(|_| KError::InvalidArg { name: "clock_id" })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(protocol: u8, message_id: u8, payload: &[u8]) -> ScmiMessage {
+        ScmiMessage {
+            header: (u32::from(protocol) << 10) | u32::from(message_id),
+            payload: payload.to_vec(),
+        }
+    }
+
+    fn success(data: &[u8]) -> ScmiResponse {
+        let mut payload = alloc::vec![0, 0, 0, 0];
+        payload.extend_from_slice(data);
+        ScmiResponse { header: 0, payload }
+    }
+
+    #[test]
+    fn protected_clock_ids_guard_cpu_memory_and_console_consumers() {
+        let bytes = include_bytes!("../../../../os/axvisor/configs/board/orangepi-5-plus.dtb");
+        let fdt = fdt_edit::Fdt::from_bytes(bytes).unwrap();
+        let protocol_phandle = fdt
+            .get_by_path_id("/firmware/scmi/protocol@14")
+            .and_then(|id| fdt.node(id))
+            .and_then(|node| node.get_property("phandle"))
+            .and_then(|property| property.get_u32())
+            .unwrap();
+        let protected = protected_clock_ids(&fdt, protocol_phandle);
+        for id in [0, 2, 3, 4] {
+            assert!(
+                protected.contains(&id),
+                "clock id {id:#x} not protected: {protected:x?}"
+            );
+        }
+        // The guest-assigned dwmmc root controller owns clock ids 0x09/0x17.
+        // Those are checked against the per-VM assigned-device whitelist, not
+        // rejected by the platform-wide CPU/memory guard.
+        let dwmmc = fdt.get_by_path_id("/mmc@fe2c0000").unwrap();
+        let dwmmc_clocks = fdt.view_typed(dwmmc).unwrap().clocks();
+        for id in [0x09, 0x17] {
+            assert!(
+                dwmmc_clocks.iter().any(|clock| {
+                    clock.phandle.raw() == protocol_phandle && clock.specifier.first() == Some(&id)
+                }),
+                "fixture no longer references dwmmc clock {id:#x}"
+            );
+            assert!(
+                !protected.contains(&id),
+                "guest-assigned dwmmc clock {id:#x} must not be globally protected"
+            );
+        }
+
+        let mut synthetic = fdt_edit::Fdt::new();
+        let root = synthetic.root_id();
+        let chosen = synthetic.add_node(root, fdt_edit::Node::new("chosen"));
+        let mut stdout = fdt_edit::Property::new("stdout-path", alloc::vec![]);
+        stdout.set_string("/serial@1000:115200");
+        synthetic.node_mut(chosen).unwrap().set_property(stdout);
+        let serial = synthetic.add_node(root, fdt_edit::Node::new("serial@1000"));
+        let mut clocks = fdt_edit::Property::new("clocks", alloc::vec![]);
+        clocks.set_u32_ls(&[protocol_phandle, 7]);
+        synthetic.node_mut(serial).unwrap().set_property(clocks);
+        let synthetic = fdt_edit::Fdt::from_bytes(synthetic.encode().as_ref()).unwrap();
+        assert!(
+            protected_clock_ids(&synthetic, protocol_phandle).contains(&7),
+            "host console clock must stay platform-protected"
+        );
+    }
+
+    #[test]
+    fn proxy_filters_base_discovery_to_the_serviced_protocol_surface() {
+        let attrs = filter_proxy_response(&message(0x10, 0x1, &[]), success(&[9, 1, 0, 0]));
+        assert_eq!(attrs.payload, [0, 0, 0, 0, 1, 0, 0, 0]);
+
+        let list = filter_proxy_response(
+            &message(0x10, 0x6, &0u32.to_le_bytes()),
+            success(&[3, 0, 0, 0, 0x15, 0x16, 0x17, 0]),
+        );
+        assert_eq!(list.payload, [0, 0, 0, 0, 1, 0, 0, 0, 0x14, 0, 0, 0]);
+
+        let exhausted = filter_proxy_response(
+            &message(0x10, 0x6, &1u32.to_le_bytes()),
+            success(&[3, 0, 0, 0, 0x15, 0x16, 0x17, 0]),
+        );
+        assert_eq!(exhausted.payload, [0, 0, 0, 0, 0, 0, 0, 0]);
+
+        let error = filter_proxy_response(
+            &message(0x10, 0x1, &[]),
+            ScmiResponse {
+                header: 0,
+                payload: alloc::vec![1, 0, 0, 0, 9, 1, 0, 0],
+            },
+        );
+        assert_eq!(error.payload, [1, 0, 0, 0, 9, 1, 0, 0]);
+
+        let clock = filter_proxy_response(&message(0x14, 0x1, &[]), success(&[24, 0, 0, 0]));
+        assert_eq!(clock.payload, [0, 0, 0, 0, 24, 0, 0, 0]);
+    }
 }

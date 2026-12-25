@@ -1,6 +1,6 @@
 <h1 align="center">TGOSKits</h1>
 
-<p align="center">面向操作系统与虚拟化研发的一体化 Rust 工作区</p>
+<p align="center">在一个 Rust 工作区中开发 ArceOS、StarryOS 和 Axvisor</p>
 
 <div align="center">
 
@@ -11,21 +11,79 @@
 
 </div>
 
-[English](README.md) | 中文
+[English](README.md) | 中文 · [项目网站](https://rcore-os.cn/tgoskits/) · [项目概览](https://rcore-os.cn/tgoskits/docs/introduction/overview)
 
-## 快速上手
+## 1. 快速开始
 
-需要启动 Studio、连接远程工作区、发现测试、创建实验、运行 QEMU 或实体板测试时，使用 `hardware-adaptation` 技能，并直接描述目标系统、架构、板型和验收目标。也可以打开 [AI Agent 使用页](https://rcore-os.cn/tgoskits/agent) 复制提示词。
+用 QEMU 启动 StarryOS，进入原生 Shell 自由操作，无需开发板。首次使用时，在 Linux 开发机的终端获取源码。已有仓库可直接进入根目录。
 
-## 1. 简介
+```bash
+git clone https://github.com/rcore-os/tgoskits.git
+cd tgoskits
+```
 
-TGOSKits 是一个面向操作系统与虚拟化开发的集成仓库，汇聚 ArceOS、StarryOS、Axvisor 以及共享组件、平台适配和驱动生态。仓库通过统一的 `cargo xtask` 入口组织构建、运行、调试和测试流程，适合进行组件级开发、跨系统联调和系统级验证。
+### 1.1 用 Studio 运行
 
-项目网站：[https://rcore-os.cn/tgoskits/](https://rcore-os.cn/tgoskits/)。如果想先理解项目定位和系统关系，请从 [TGOSKits 文档](https://rcore-os.cn/tgoskits/docs/introduction) 开始。
+用支持项目技能的智能体打开仓库，**将下面这行发到对话框**。仓库已包含 [Studio 技能](.agents/skills/studio/SKILL.md)。
 
-## 2. 仓库
+```text
+$studio 运行 StarryOS
+```
 
-TGOSKits 仓库通过 Git Subtree 汇入多个独立子项目，并在根目录提供统一的构建、运行、测试和文档入口。主要目录如下：
+智能体会准备实验并启动 StarryOS。按需告诉它浏览器所在的系统、终端和 SSH 目标。把返回的一行命令粘贴到**浏览器所在电脑的终端**。在 Studio 总览打开运行中的实验，看到 `root@starry:~#` 后点击「接管输入」即可操作。刷新或离开网页会保留会话，结束时点击「停止」。
+
+只想准备实验，发送 `$studio 配置 StarryOS`，之后在「实验」中点击「运行」。开发任务可以直接发送 `$studio 开发 RK3588 网卡驱动`。详见 [Studio 快速开始](https://rcore-os.cn/tgoskits/agent)和[本地与远程连接](tools/hardware-kit/README.md)。
+
+### 1.2 直接在终端运行
+
+在装好[工具链和 x86_64 QEMU](https://rcore-os.cn/tgoskits/docs/quickstart/overview)的仓库根目录执行以下命令。`defconfig` 会更新工作区默认构建配置，第二行启动系统并进入 Shell。
+
+```bash
+cargo xtask starry defconfig qemu-x86_64
+cargo xtask starry qemu
+```
+
+若要自动验证 Rust Hello World，运行 `cargo xtask starry app qemu -t qemu/rust-hello --arch x86_64`。该测试检查输出后自动结束。
+
+## 2. 开发环境
+
+ArceOS、StarryOS 和 Axvisor 共用一套构建工具。使用 `cargo xtask` 在仓库根目录构建、启动和测试三个系统。首次安装 Studio 还需要 Python 3、Node.js（推荐 24）和 npm。
+
+### 2.1 环境配置
+
+项目容器镜像包含 Rust 工具链、QEMU 和常用交叉编译依赖。在仓库根目录启动容器后，可在容器内依次运行上面的 `defconfig` 和 `qemu` 命令。
+
+```bash
+docker pull ghcr.io/rcore-os/tgoskits-container:latest
+docker run -it --rm \
+  -v "$(pwd)":/workspace \
+  -w /workspace \
+  ghcr.io/rcore-os/tgoskits-container:latest
+```
+
+如果不使用容器，请至少准备 Rust、基础构建工具和常用 QEMU。完整环境说明见 [快速开始总览](https://rcore-os.cn/tgoskits/docs/quickstart/overview) 和 [容器镜像](https://rcore-os.cn/tgoskits/docs/ci/publishing/containers)。
+
+### 2.2 QEMU 验证
+
+下面的命令分别在 AArch64 QEMU 上启动三个系统。首次运行 StarryOS 前先准备 rootfs。
+
+```bash
+# ArceOS: 运行 Hello World
+cargo xtask arceos qemu --package arceos-helloworld --arch aarch64
+
+# StarryOS: 首次运行前准备 rootfs
+cargo xtask starry rootfs --arch aarch64
+cargo xtask starry qemu --arch aarch64
+
+# Axvisor: 运行 Hypervisor QEMU 场景
+cargo xtask axvisor qemu --arch aarch64
+```
+
+更复杂的系统、架构组合和硬件运行请使用 `studio` 技能。
+
+## 3. 仓库
+
+TGOSKits 仓库通过 Git Subtree 汇入多个独立子项目，并在根目录提供统一的构建、运行、测试和文档入口。各目录按系统、组件和工具分工。
 
 ```text
 tgoskits/
@@ -53,46 +111,9 @@ tgoskits/
 
 更多关于 subtree 同步、组件分层和开发约定的说明，请参考 [仓库结构与协作方式](https://rcore-os.cn/tgoskits/docs/contributing/repo) 和 [架构设计概览](https://rcore-os.cn/tgoskits/docs/architecture/overview)。
 
-## 3. 快速体验
-
-### 3.1 环境配置
-
-首次体验推荐使用项目容器镜像。镜像内已经包含 Rust 工具链、QEMU 和常用交叉编译依赖，与 CI 环境保持一致：
-
-```bash
-git clone https://github.com/rcore-os/tgoskits.git
-cd tgoskits
-
-docker pull ghcr.io/rcore-os/tgoskits-container:latest
-docker run -it --rm \
-  -v "$(pwd)":/workspace \
-  -w /workspace \
-  ghcr.io/rcore-os/tgoskits-container:latest
-```
-
-如果不使用容器，请至少准备 Rust、基础构建工具和常用 QEMU。完整环境说明见 [快速开始总览](https://rcore-os.cn/tgoskits/docs/quickstart/overview) 和 [CI 与容器镜像](https://rcore-os.cn/tgoskits/docs/build/ci)。
-
-### 3.2 QEMU 验证
-
-可以用统一的 `cargo xtask` 入口快速运行三个系统路径：
-
-```bash
-# ArceOS: 运行 Hello World
-cargo xtask arceos qemu --package arceos-helloworld --arch aarch64
-
-# StarryOS: 首次运行前准备 rootfs
-cargo xtask starry rootfs --arch aarch64
-cargo xtask starry qemu --arch aarch64
-
-# Axvisor: 运行 Hypervisor QEMU 场景
-cargo xtask axvisor qemu --arch aarch64
-```
-
-更复杂的系统、架构组合和硬件运行请使用 `hardware-adaptation` 技能。
-
 ## 4. 贡献
 
-欢迎通过 Issue 和 Pull Request 参与 TGOSKits，贡献时请遵循以下规则：
+欢迎通过 Issue 和 Pull Request 参与 TGOSKits。请根据改动范围选择贡献方式。
 
 1. 范围明确的小 Bug 修复可以直接提 PR。暂不修复时只提 Issue 即可。较大修复和新增功能先在 Issue 中讨论，方案确定后再实现并提交 PR。
 2. 基于 `dev` 开发。

@@ -17,6 +17,7 @@ impl XattrOps for Inode {
         } else {
             (XattrNamespace::User, Self::user_xattr_name(name)?)
         };
+        let _operation = self.fs().admit_operation()?;
         let mut state = self.fs().lock();
         state
             .ext4
@@ -25,6 +26,7 @@ impl XattrOps for Inode {
     }
 
     fn list_xattrs(&self) -> VfsResult<Vec<Vec<u8>>> {
+        let _operation = self.fs().admit_operation()?;
         let mut state = self.fs().lock();
         let names = state
             .ext4
@@ -49,6 +51,7 @@ impl XattrOps for Inode {
             VfsXattrSetMode::Replace => XattrSetMode::Replace,
         };
         let _inode = self.content_access().write()?;
+        let _operation = self.fs().admit_operation()?;
         self.mutate(|ext4| ext4.set_xattr(self.number(), XattrNamespace::User, name, value, mode))
             .map_err(Self::xattr_error)?;
         self.finish_metadata_change()
@@ -57,6 +60,7 @@ impl XattrOps for Inode {
     fn remove_xattr(&self, name: &[u8]) -> VfsResult<()> {
         let name = Self::user_xattr_name(name)?;
         let _inode = self.content_access().write()?;
+        let _operation = self.fs().admit_operation()?;
         self.mutate(|ext4| ext4.remove_xattr(self.number(), XattrNamespace::User, name))
             .map_err(Self::xattr_error)?;
         self.finish_metadata_change()

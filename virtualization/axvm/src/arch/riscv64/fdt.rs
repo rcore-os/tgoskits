@@ -23,7 +23,7 @@ fn guest_cpu_execution_property(name: &str) -> bool {
         )
 }
 
-pub(crate) fn host_fdt_bootarg() -> usize {
+pub(crate) fn host_fdt_bootarg() -> Option<usize> {
     super::capabilities::host_fdt_bootarg()
 }
 

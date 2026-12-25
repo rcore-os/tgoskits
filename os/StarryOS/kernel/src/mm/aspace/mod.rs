@@ -24,7 +24,7 @@ use crate::{
     StarryError, StarryResult,
     config::USER_HEAP_BASE,
     mm::{ProcessVmStat, ProcessVmStatSnapshot, UserVirtualAddressLayout},
-    sync::{LockdepMutexExt, Mutex, RawSpinLock, try_reserve_irq_vec},
+    sync::{Mutex, RawSpinLock, try_reserve_irq_vec},
 };
 
 fn complete_page_fault_with(
@@ -4917,7 +4917,7 @@ impl AddrSpace {
             if !flags.contains(MappingFlags::WRITE) {
                 continue;
             }
-            // The ordered stripe cursor borrows only the lock domain; the
+            // The stripe cursor borrows only the lock domain; the
             // page table remains exclusively borrowed throughout apply.
             if pt
                 .remap_page(va, paddr, flags - MappingFlags::WRITE)
@@ -4944,7 +4944,7 @@ impl AddrSpace {
                 let _stripes = self.pte_domain.lock_range(range);
                 for &(va, paddr, flags, _) in &candidates {
                     if flags.contains(MappingFlags::WRITE) {
-                        // Covered by the ordered stripe cursor.
+                        // Covered by the stripe cursor.
                         let _ = pt.remap_page(va, paddr, flags);
                     }
                 }
@@ -7434,8 +7434,7 @@ impl AddrSpace {
         let pt = &mut self.pt;
         let pte_stripes = self.pte_domain.lock_ranges(&ranges);
         // The outer `&mut self` excludes other address-space mutations,
-        // and `pte_stripes` covers every captured parent leaf in ascending
-        // stripe order.
+        // and one cursor covers every captured parent leaf through rollback.
         let cursor = pt;
         for (applied, protection) in ptes.iter().enumerate() {
             let preimage_matches =
@@ -7472,7 +7471,7 @@ impl AddrSpace {
                 let pt = &mut self.pt;
                 let _pte_stripes = self.pte_domain.lock_ranges(&ranges);
                 // Disjoint field borrows exclude competing address-space
-                // mutations and the ordered stripe cursor covers every leaf
+                // mutations and the stripe cursor covers every leaf
                 // whose preimage is restored below.
                 let restored = Self::rollback_fork_parent_ptes(pt, &ptes);
                 if restored {

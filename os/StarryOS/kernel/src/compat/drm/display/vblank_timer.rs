@@ -9,11 +9,11 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+use ax_lazyinit::OnceLock;
 #[cfg(any(not(test), axtest))]
 use ax_task::sync::PreemptGuard;
 #[cfg(any(not(test), axtest))]
 use ax_task::sync::{RawSpinLock, WaitQueue};
-use spin::Once;
 
 use crate::compat::drm::runtime::{
     clock,
@@ -218,9 +218,9 @@ pub(crate) unsafe fn timing(timer: *const Timer) -> (i64, i64) {
 
 /// Start once before registering any display controller.
 pub fn init() -> Result<(), i32> {
-    static STARTED: Once<()> = Once::new();
+    static STARTED: OnceLock<()> = OnceLock::new();
     STARTED
-        .try_call_once(|| {
+        .get_or_try_init(|| {
             if !worker::can_block_current() {
                 return Err(-EAGAIN);
             }
