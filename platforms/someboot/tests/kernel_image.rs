@@ -610,3 +610,34 @@ fn preserves_reader_failures_during_the_deferred_scan() {
     let probe = probe_layout(&reader, Riscv64).unwrap();
     assert!(matches!(probe.finalize(), Err(ImageError::Read(at)) if at == SYMTAB as u64));
 }
+
+#[cfg(feature = "x86_64-elf")]
+#[test]
+fn x86_acpi_requires_an_explicit_matching_receiver() {
+    use someboot::kernel_image::probe_x86_acpi;
+
+    let mut file = valid_file(Architecture::X86_64);
+    for abi in [1, 4, 0x8000_0005] {
+        Le::write_u32(&mut file[DESC + 20..], abi);
+        assert!(matches!(
+            probe_x86_acpi(&file.as_slice()),
+            Err(ImageError::Invalid(InvalidImage::Note))
+        ));
+    }
+    Le::write_u32(&mut file[DESC + 20..], 0x8000_0004);
+    assert!(matches!(
+        probe_layout(&file.as_slice(), Architecture::X86_64),
+        Err(ImageError::Invalid(InvalidImage::Note))
+    ));
+    let (_, placement) = probe_x86_acpi(&file.as_slice())
+        .unwrap()
+        .prepare(|span, _| Ok((PHYS, vec![0; span as usize])))
+        .unwrap();
+    assert_eq!(placement.entry, PHYS + 0x10);
+
+    Le::write_u16(&mut file[DESC + 10..], 3);
+    assert!(matches!(
+        probe_x86_acpi(&file.as_slice()),
+        Err(ImageError::Invalid(InvalidImage::Note))
+    ));
+}
