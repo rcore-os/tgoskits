@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use ax_atomic::{AtomicExt, AtomicI64, AtomicU64, Ordering};
+use ax_atomic::{AtomicI64, AtomicU64, Ordering};
 
 fn test_u64_operations() {
     let value = AtomicU64::new(5);
