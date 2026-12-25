@@ -125,3 +125,31 @@ pub unsafe fn enable_xsave_features() {
 pub unsafe extern "C" fn jump_to(_entry: usize, _stack: usize) -> ! {
     core::arch::naked_asm!("mov rsp, rsi", "push 0", "xor ebp, ebp", "jmp rdi",);
 }
+
+/// Enters a non-returning System V target with two opaque argument words
+/// and a terminating return slot on a fresh stack. Does not change mappings.
+///
+/// # Safety
+/// The caller must have exclusive use of a writable, 16-byte-aligned stack
+/// top with enough space below it for the target. Code, stack and any data
+/// named by the arguments must remain mapped and live through takeover.
+/// The target must accept the two words in RDI/RSI and never return. No
+/// pending work may depend on the abandoned stack or require unwinding.
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn jump_to_with_args(
+    _entry: usize,
+    _stack_top: usize,
+    _arg0: usize,
+    _arg1: usize,
+) -> ! {
+    core::arch::naked_asm!(
+        "mov rax, rdi",
+        "mov rsp, rsi",
+        "push 0",
+        "xor ebp, ebp",
+        "mov rdi, rdx",
+        "mov rsi, rcx",
+        "cld",
+        "jmp rax",
+    );
+}

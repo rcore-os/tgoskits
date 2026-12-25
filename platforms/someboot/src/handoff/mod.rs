@@ -4,6 +4,11 @@
 //! loaders with `efi-handoff`.
 use crate::boot_resources::{PhysicalRange, ResourceError};
 
+#[cfg(all(target_arch = "x86_64", not(target_os = "uefi")))]
+mod x86_64;
+#[cfg(all(target_arch = "x86_64", not(target_os = "uefi")))]
+pub use x86_64::X86WarmHandoff;
+
 pub(crate) mod cmdline;
 pub(crate) mod memory;
 pub mod protocol;
