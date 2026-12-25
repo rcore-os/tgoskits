@@ -15,9 +15,9 @@ use serde_json::{Value, json};
 
 use super::{
     environment::{self, SourceSnapshot, ToolEnvironment},
-    evidence::{self, Finding},
+    evaluation::{self, Finding, PropertyReport},
     manifest::{CRATES_IO, TARGET, VERUS_TOOLCHAIN, VSTD_VERSION, VerifiedPackage, Workspace},
-    report,
+    report, report_parse, source_audit,
 };
 
 struct CargoObservation {
@@ -357,10 +357,11 @@ struct ReportParts<'a> {
     package: &'a VerifiedPackage,
     ok: bool,
     findings: Vec<Finding>,
-    properties: &'a [evidence::PropertyReport],
+    properties: &'a [PropertyReport],
     verified_functions: &'a [String],
     trust_uses: &'a [String],
     exclusion_sites: &'a [String],
+    run_source: Option<&'a SourceSnapshot>,
     source_before: Option<&'a SourceSnapshot>,
     source_after: Option<&'a SourceSnapshot>,
     stale_source: bool,
@@ -379,6 +380,7 @@ fn build_report(parts: ReportParts<'_>) -> Value {
         verified_functions,
         trust_uses,
         exclusion_sites,
+        run_source,
         source_before,
         source_after,
         stale_source,
@@ -398,6 +400,7 @@ fn build_report(parts: ReportParts<'_>) -> Value {
         "trust_uses": trust_uses,
         "exclusion_sites": exclusion_sites,
         "excluded": package.exclusions,
+        "run_source": run_source,
         "source": source_before,
         "source_after": source_after,
         "stale_source": stale_source,
@@ -443,10 +446,54 @@ fn planned_command(package: &VerifiedPackage) -> Vec<String> {
     ]
 }
 
+pub fn write_source_failure_report(
+    package: &VerifiedPackage,
+    run_dir: &Path,
+    run_source: Option<&SourceSnapshot>,
+    observed_source: Option<&SourceSnapshot>,
+    finding: Finding,
+    reason: &str,
+    elapsed_seconds: f64,
+) -> anyhow::Result<Value> {
+    let package_dir = run_dir.join(&package.name);
+    fs::create_dir_all(&package_dir).with_context(|| {
+        format!(
+            "cannot create package report directory {}",
+            package_dir.display()
+        )
+    })?;
+    let command = planned_command(package);
+    let audit = source_audit::audit_source(package);
+    let mut evaluation = evaluation::evaluate(package, &audit, None, "", "");
+    evaluation.findings.push(finding);
+    evaluation.findings.sort();
+    evaluation.findings.dedup();
+    let value = build_report(ReportParts {
+        package,
+        ok: false,
+        findings: evaluation.findings.clone(),
+        properties: &evaluation.properties,
+        verified_functions: &evaluation.verified_functions,
+        trust_uses: &evaluation.trust_uses,
+        exclusion_sites: &evaluation.exclusion_sites,
+        run_source,
+        source_before: observed_source,
+        source_after: observed_source,
+        stale_source: true,
+        elapsed_seconds,
+        command: &command,
+        environment: json!({}),
+        observed: json!({"executed": false, "reason": reason}),
+    });
+    write_report(&package_dir, &value)?;
+    Ok(value)
+}
+
 pub fn run_package(
     workspace: &Workspace,
     package: &VerifiedPackage,
     run_dir: &Path,
+    run_source: &SourceSnapshot,
 ) -> anyhow::Result<Value> {
     let started = Instant::now();
     let package_dir = run_dir.join(&package.name);
@@ -459,37 +506,47 @@ pub fn run_package(
     let command = planned_command(package);
 
     let source_before = match environment::source_snapshot(&workspace.root) {
-        Ok(snapshot) => Some(snapshot),
+        Ok(snapshot) => {
+            if &snapshot != run_source {
+                return write_source_failure_report(
+                    package,
+                    run_dir,
+                    Some(run_source),
+                    Some(&snapshot),
+                    Finding::new(
+                        "stale",
+                        format!(
+                            "source changed before verifying {} relative to run source snapshot",
+                            package.name
+                        ),
+                    ),
+                    "stale-source",
+                    started.elapsed().as_secs_f64(),
+                );
+            }
+            snapshot
+        }
         Err(error) => {
-            let audit = evidence::audit_source(package);
-            let mut evaluation = evidence::evaluate(package, &audit, None, "", "");
-            evaluation.findings.push(Finding::new(
-                "incomplete",
-                format!("cannot capture source snapshot: {error}"),
-            ));
-            let value = build_report(ReportParts {
+            return write_source_failure_report(
                 package,
-                ok: false,
-                findings: evaluation.findings.clone(),
-                properties: &evaluation.properties,
-                verified_functions: &evaluation.verified_functions,
-                trust_uses: &evaluation.trust_uses,
-                exclusion_sites: &evaluation.exclusion_sites,
-                source_before: None,
-                source_after: None,
-                stale_source: true,
-                elapsed_seconds: started.elapsed().as_secs_f64(),
-                command: &command,
-                environment: json!({}),
-                observed: json!({"executed": false, "error": format!("{error:#}")}),
-            });
-            write_report(&package_dir, &value)?;
-            return Ok(value);
+                run_dir,
+                Some(run_source),
+                None,
+                Finding::new(
+                    "incomplete",
+                    format!(
+                        "cannot capture source snapshot before verifying {}: {error:#}",
+                        package.name
+                    ),
+                ),
+                "source-snapshot-failed",
+                started.elapsed().as_secs_f64(),
+            );
         }
     };
 
-    let audit = evidence::audit_source(package);
-    let mut evaluation = evidence::evaluate(package, &audit, None, "", "");
+    let audit = source_audit::audit_source(package);
+    let mut evaluation = evaluation::evaluate(package, &audit, None, "", "");
     let tools = environment::discover_tools(&workspace.root);
     if let Err(error) = &tools {
         evaluation.findings.push(Finding::new(
@@ -523,8 +580,9 @@ pub fn run_package(
             verified_functions: &evaluation.verified_functions,
             trust_uses: &evaluation.trust_uses,
             exclusion_sites: &evaluation.exclusion_sites,
-            source_before: source_before.as_ref(),
-            source_after: source_before.as_ref(),
+            run_source: Some(run_source),
+            source_before: Some(&source_before),
+            source_after: Some(&source_before),
             stale_source: false,
             elapsed_seconds: started.elapsed().as_secs_f64(),
             command: &command,
@@ -551,8 +609,9 @@ pub fn run_package(
                 verified_functions: &evaluation.verified_functions,
                 trust_uses: &evaluation.trust_uses,
                 exclusion_sites: &evaluation.exclusion_sites,
-                source_before: source_before.as_ref(),
-                source_after: source_before.as_ref(),
+                run_source: Some(run_source),
+                source_before: Some(&source_before),
+                source_after: Some(&source_before),
                 stale_source: false,
                 elapsed_seconds: started.elapsed().as_secs_f64(),
                 command: &command,
@@ -582,8 +641,9 @@ pub fn run_package(
                 verified_functions: &evaluation.verified_functions,
                 trust_uses: &evaluation.trust_uses,
                 exclusion_sites: &evaluation.exclusion_sites,
-                source_before: source_before.as_ref(),
-                source_after: source_before.as_ref(),
+                run_source: Some(run_source),
+                source_before: Some(&source_before),
+                source_after: Some(&source_before),
                 stale_source: false,
                 elapsed_seconds: started.elapsed().as_secs_f64(),
                 command: &command,
@@ -615,8 +675,9 @@ pub fn run_package(
                     verified_functions: &evaluation.verified_functions,
                     trust_uses: &evaluation.trust_uses,
                     exclusion_sites: &evaluation.exclusion_sites,
-                    source_before: source_before.as_ref(),
-                    source_after: source_before.as_ref(),
+                    run_source: Some(run_source),
+                    source_before: Some(&source_before),
+                    source_after: Some(&source_before),
                     stale_source: false,
                     elapsed_seconds: started.elapsed().as_secs_f64(),
                     command: &command,
@@ -650,7 +711,7 @@ pub fn run_package(
             .findings
             .push(Finding::new("incomplete", "Verus verification timed out"));
     }
-    let parsed = match evidence::parse_root_report(&execution.stdout) {
+    let parsed = match report_parse::parse_root_report(&execution.stdout) {
         Ok(parsed) => Some(parsed),
         Err(error) => {
             evaluation.findings.push(Finding::new(
@@ -660,7 +721,7 @@ pub fn run_package(
             None
         }
     };
-    let mut results_evaluation = evidence::evaluate(
+    let mut results_evaluation = evaluation::evaluate(
         package,
         &audit,
         parsed.as_ref(),
@@ -694,7 +755,7 @@ pub fn run_package(
     let mut stale_source = false;
     let source_after = match environment::source_snapshot(&workspace.root) {
         Ok(snapshot) => {
-            if source_before.as_ref() != Some(&snapshot) {
+            if &snapshot != run_source || snapshot != source_before {
                 stale_source = true;
                 results_evaluation.findings.push(Finding::new(
                     "stale",
@@ -739,7 +800,8 @@ pub fn run_package(
         verified_functions: &results_evaluation.verified_functions,
         trust_uses: &results_evaluation.trust_uses,
         exclusion_sites: &results_evaluation.exclusion_sites,
-        source_before: source_before.as_ref(),
+        run_source: Some(run_source),
+        source_before: Some(&source_before),
         source_after: source_after.as_ref(),
         stale_source,
         elapsed_seconds,
