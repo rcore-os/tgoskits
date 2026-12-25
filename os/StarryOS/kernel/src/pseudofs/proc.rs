@@ -13,7 +13,8 @@ use ax_lazyinit::LazyInit;
 use ax_runtime::hal::time::monotonic_time;
 use ax_std::os::arceos::task::thread::ThreadState;
 use axfs_ng_vfs::{
-    DirEntry, Filesystem, MetadataUpdate, NamespaceAccess, NodeOps, Reference, VfsError, VfsResult,
+    DirEntry, Filesystem, MetadataUpdate, NamespaceAccess, NodeOps, OpenAccess, Reference,
+    VfsError, VfsResult,
 };
 use directory::{ProcBinding, ProcDirOps, ProcDirectory, ProcPidRole, parse_number};
 use inode::ProcInodes;
@@ -32,8 +33,8 @@ use crate::pseudofs::{RwFile, SimpleFileOperation};
 use crate::{
     file::{MountTableFormat, MountTableSource},
     pseudofs::{
-        DirMaker, DirSchema, DirectRwFsFileOps, SeqObject, SimpleDir, SimpleDirOps, SimpleFile,
-        SimpleFileOps, SimpleFs, SimpleSymlink, SpecialFsFile,
+        DirMaker, DirSchema, DirectRwFsFileOps, SeqFileOps, SeqObject, SimpleDir, SimpleDirOps,
+        SimpleFile, SimpleFileOps, SimpleFs, SimpleSymlink, SpecialFsFile,
         static_dir::{FIRST_CHILD, make_entry, mode},
     },
     task::{
@@ -52,6 +53,7 @@ mod memory;
 mod schema;
 mod status;
 mod symbols;
+mod syscall;
 mod sysctl;
 mod system;
 mod task;
@@ -479,7 +481,7 @@ fn builder(fs: Arc<SimpleFs>, observer: PidNamespaceRef) -> DirMaker {
 
 fn proc_sequence(
     fs: Arc<SimpleFs>,
-    source: impl SimpleFileOps,
+    source: impl SeqFileOps,
 ) -> Arc<SpecialFsFile<ProcSequence>> {
     SpecialFsFile::new_regular_with_perm(fs, ProcSequence(SeqObject::new(source)), mode(0o444))
 }
@@ -487,6 +489,10 @@ fn proc_sequence(
 struct ProcSequence(SeqObject);
 
 impl DirectRwFsFileOps for ProcSequence {
+    fn open(&self, access: OpenAccess) -> VfsResult<Option<Self>> {
+        Ok(self.0.open(access)?.map(Self))
+    }
+
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         self.0.read_at(buf, offset)
     }

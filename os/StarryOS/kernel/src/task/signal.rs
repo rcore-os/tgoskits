@@ -218,13 +218,20 @@ pub fn ptrace_stop_current(
     ptrace_stop_current_impl(thr, signo, uctx, None)
 }
 
-pub fn ptrace_syscall_stop_current(
+pub(crate) fn ptrace_syscall_stop_current(
     thr: &Thread,
     signo: Signo,
     uctx: &mut UserContext,
+    phase: super::PtraceSyscallPhase,
     syscall_no: usize,
+    original_arg0: usize,
 ) -> Option<Option<Signo>> {
-    ptrace_stop_current_impl(thr, signo, uctx, Some(syscall_no))
+    ptrace_stop_current_impl(
+        thr,
+        signo,
+        uctx,
+        Some((phase, syscall_no, original_arg0)),
+    )
 }
 
 pub fn wait_existing_ptrace_stop_current(thr: &Thread, uctx: &mut UserContext) {
@@ -232,10 +239,15 @@ pub fn wait_existing_ptrace_stop_current(thr: &Thread, uctx: &mut UserContext) {
     if let Some(signo) = thr.proc_data.ptrace_stop_signo_for(tid) {
         notify_ptrace_waiter(thr, signo);
     }
-    wait_ptrace_resume(thr, tid, uctx);
+    wait_ptrace_resume(thr, tid, uctx, false);
 }
 
-fn wait_ptrace_resume(thr: &Thread, tid: TidNumber, uctx: &mut UserContext) {
+fn wait_ptrace_resume(
+    thr: &Thread,
+    tid: TidNumber,
+    uctx: &mut UserContext,
+    is_syscall_entry: bool,
+) {
     let task = current_user_task();
     loop {
         // TASK_TRACED is released by the tracer or fatal state, not by an
@@ -269,6 +281,10 @@ fn wait_ptrace_resume(thr: &Thread, tid: TidNumber, uctx: &mut UserContext) {
     if let Some(resume_uctx) = thr.proc_data.take_ptrace_stop_user_context_for(tid) {
         *uctx = resume_uctx;
         thr.proc_data.restore_current_fp_for_ptrace(tid, uctx);
+        // Publish the resumed user context as soon as the stop record is
+        // consumed so any subsequent ordinary blocked snapshot reflects
+        // tracer register edits rather than the pre-stop trap.
+        thr.publish_user_trap(uctx, is_syscall_entry);
     }
 }
 
@@ -276,7 +292,7 @@ fn ptrace_stop_current_impl(
     thr: &Thread,
     signo: Signo,
     uctx: &mut UserContext,
-    syscall_no: Option<usize>,
+    syscall: Option<(super::PtraceSyscallPhase, usize, usize)>,
 ) -> Option<Option<Signo>> {
     if !thr.proc_data.is_ptrace_traceme() && !thr.proc_data.is_ptrace_attached() {
         return None;
@@ -299,15 +315,22 @@ fn ptrace_stop_current_impl(
     {
         thr.proc_data.save_current_fp_for_ptrace(tid);
     }
-    if let Some(syscall_no) = syscall_no {
-        thr.proc_data
-            .set_ptrace_syscall_stop(tid, signo, uctx, syscall_no);
+    let is_syscall_entry = matches!(syscall, Some((super::PtraceSyscallPhase::Entry, _, _)));
+    if let Some((phase, syscall_no, original_arg0)) = syscall {
+        thr.proc_data.set_ptrace_syscall_stop(
+            tid,
+            signo,
+            uctx,
+            phase,
+            syscall_no,
+            original_arg0,
+        );
     } else {
         thr.proc_data.set_ptrace_stop(tid, signo, uctx);
     }
     notify_ptrace_waiter(thr, signo);
 
-    wait_ptrace_resume(thr, tid, uctx);
+    wait_ptrace_resume(thr, tid, uctx, is_syscall_entry);
     Some(thr.proc_data.take_ptrace_resume_signo_for(tid))
 }
 

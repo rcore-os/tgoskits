@@ -26,6 +26,7 @@ use super::{
     mount_table_node,
     schema::{NamespaceEntry, ThreadDirectoryKind, ThreadEntry},
     status::ProcStatusFile,
+    syscall::proc_syscall_seq,
     user_namespace::{IdMapKind, id_map_node},
 };
 use crate::{
@@ -550,6 +551,10 @@ impl ProcDirOps for ThreadDir {
             }
             ThreadEntry::Mem => {
                 SpecialFsFile::new_regular_with_perm(fs, ProcMemFile { task: task_ref }, mode(bits))
+                    .into()
+            }
+            ThreadEntry::Syscall => {
+                SpecialFsFile::new_regular_with_perm(fs, proc_syscall_seq(task_ref), mode(bits))
                     .into()
             }
             ThreadEntry::Auxv => SimpleFile::new_regular(fs, move || {

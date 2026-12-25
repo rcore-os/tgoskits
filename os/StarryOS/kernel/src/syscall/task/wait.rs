@@ -759,7 +759,14 @@ mod axtests {
 
         data.clear_ptrace_stop();
         data.set_ptrace_options(super::PTRACE_O_TRACESYSGOOD);
-        data.set_ptrace_syscall_stop(parent, Signo::SIGTRAP, &uctx, 39);
+        data.set_ptrace_syscall_stop(
+            parent,
+            Signo::SIGTRAP,
+            &uctx,
+            crate::task::PtraceSyscallPhase::Entry,
+            39,
+            0,
+        );
         let observed = data
             .ptrace_wait_stop(Some(parent), super::PtraceWaitAction::Observe)
             .unwrap();

@@ -12,8 +12,8 @@ use syscalls::Sysno;
 #[cfg(target_arch = "loongarch64")]
 use super::unaligned::{UnalignedEmulationResult, emulate_user_unaligned};
 use super::{
-    FutexContext, SignalCheckOutcome, SyscallRestartInfo, SyscallTraceState, Thread, TidNumber, check_signals,
-    check_signals_with_outcome, current_user_task, ptrace_stop_current,
+    FutexContext, SignalCheckOutcome, SyscallRestartInfo, SyscallTraceState, Thread, TidNumber,
+    check_signals, check_signals_with_outcome, current_user_task, ptrace_stop_current,
     ptrace_syscall_stop_current, raise_signal_fatal, wait_existing_ptrace_stop_current,
 };
 use crate::{
@@ -74,6 +74,8 @@ pub fn new_user_task(
         let curr = current_user_task();
         let mut uctx = UserExecutionContext::bind(uctx)
             .expect("user register image must bind to its current runtime context");
+        let thr = curr.as_thread();
+        thr.publish_user_trap(&uctx, false);
         let mut futex_context = FutexContext::new(&curr);
 
         if let Some(tid) = (set_child_tid as *mut u32).nullable() {
@@ -82,7 +84,6 @@ pub fn new_user_task(
 
         info!("Enter user space: ip={:#x}, sp={:#x}", uctx.ip(), uctx.sp());
 
-        let thr = curr.as_thread();
         let resumed_from_initial_ptrace_stop =
             if thr.proc_data.ptrace_stop_signo_for(thr.tid()).is_some() {
                 wait_existing_ptrace_stop_current(thr, &mut uctx);
@@ -139,6 +140,11 @@ pub fn new_user_task(
             let saved_sysno = uctx.sysno();
             let continuation_ip = uctx.ip();
             let is_syscall = matches!(reason, ReturnReason::Syscall);
+            let mut trap_published = false;
+            if !matches!(reason, ReturnReason::Interrupt) {
+                thr.publish_user_trap(&uctx, is_syscall);
+                trap_published = true;
+            }
             let mut syscall_restart = SyscallRestart::Allowed;
 
             if stop_for_pending_ptrace_event(thr, &mut uctx) {
@@ -149,8 +155,14 @@ pub fn new_user_task(
                 ReturnReason::Syscall => {
                     let ptrace_trace = thr.proc_data.ptrace.syscall_trace_if_active(|| thr.tid());
                     if matches!(ptrace_trace, Some((_, SyscallTraceState::Entry)))
-                        && let Some(resume_signo) =
-                            ptrace_syscall_stop_current(thr, Signo::SIGTRAP, &mut uctx, saved_sysno)
+                        && let Some(resume_signo) = ptrace_syscall_stop_current(
+                            thr,
+                            Signo::SIGTRAP,
+                            &mut uctx,
+                            super::PtraceSyscallPhase::Entry,
+                            saved_sysno,
+                            saved_a0,
+                        )
                     {
                         enqueue_ptrace_syscall_resume_signal(thr, resume_signo);
                     }
@@ -195,7 +207,9 @@ pub fn new_user_task(
                                 thr,
                                 Signo::SIGTRAP,
                                 &mut uctx,
+                                super::PtraceSyscallPhase::Exit,
                                 syscall_no,
+                                syscall_arg0,
                             );
                             enqueue_ptrace_syscall_resume_signal(thr, resume_signo.flatten());
                         }
@@ -217,6 +231,9 @@ pub fn new_user_task(
             }
 
             if !thr.unblock_next_signal_check() && thr.has_user_return_work() {
+                if !trap_published {
+                    thr.publish_user_trap(&uctx, false);
+                }
                 let eintr_code = -(crate::Errno::EINTR.into_raw() as isize);
                 let restart = if is_syscall
                     && (uctx.retval() as isize) == eintr_code

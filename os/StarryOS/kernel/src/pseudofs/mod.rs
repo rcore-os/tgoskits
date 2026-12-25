@@ -17,9 +17,9 @@ use alloc::sync::Arc;
 
 use ax_fs_ng::vfs::FsContext;
 pub use axfs_ng_vfs::tree::{
-    DirMaker, DirSchema, DirectRwFsFileOps, NodeOpsMux, RwFile, SeqObject, SimpleDir, SimpleDirOps,
-    SimpleFile, SimpleFileOperation, SimpleFileOps, SimpleFs, SimpleFsNode, SimpleSymlink,
-    SpecialFsFile,
+    DirMaker, DirSchema, DirectRwFsFileOps, NodeOpsMux, RwFile, SeqFileOps, SeqObject, SimpleDir,
+    SimpleDirOps, SimpleFile, SimpleFileOperation, SimpleFileOps, SimpleFs, SimpleFsNode,
+    SimpleSymlink, SpecialFsFile,
 };
 use axfs_ng_vfs::{AllowAllPolicy, DirEntry, Filesystem, MetadataUpdate, NodePermission};
 
