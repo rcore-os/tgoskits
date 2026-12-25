@@ -1,0 +1,7 @@
+{
+  "name": "starry-pi-assets",
+  "private": true,
+  "dependencies": {
+    "@mariozechner/pi-coding-agent": "0.73.1"
+  }
+}

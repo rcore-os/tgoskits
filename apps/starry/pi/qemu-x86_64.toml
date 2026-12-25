@@ -1,0 +1,54 @@
+# StarryOS x86_64 UEFI boot configuration for @mariozechner/pi-coding-agent.
+args = [
+    "-machine",
+    "q35",
+    "-cpu",
+    "Haswell",
+    "-smp",
+    "2",
+    "-nographic",
+    "-m",
+    "2G",
+    "-device",
+    "nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",
+    "-drive",
+    "id=disk0,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-x86_64-alpine.img",
+    "-device",
+    "virtio-net-pci,netdev=net0",
+    "-netdev",
+    "user,id=net0",
+]
+uefi = true
+to_bin = true
+fail_regex = [
+    '(?i)\bpanic(?:ked)?\b',
+    '(?i)page fault',
+    '(?i)segmentation fault',
+    '(?i)illegal instruction',
+    '(?i)\bSIGILL\b',
+    '(?m)^STARRY_PI_L1_FAILED\s*$',
+]
+timeout = 900
+
+[rootfs_preparation]
+min_free_mib = 256
+
+[[shell_check_steps]]
+shell_prefix = "root@starry:"
+shell_cmd = "/usr/bin/pi-offline-smoke.sh"
+success_regex = ['(?m)^STARRY_PI_L1_PASSED\s*$']
+
+[[shell_check_steps]]
+shell_prefix = "root@starry:"
+shell_cmd = "/usr/local/bin/pi-runner l2"
+success_regex = ['(?m)^STARRY_PI_L2_PASSED ']
+
+[[shell_check_steps]]
+shell_prefix = "root@starry:"
+shell_cmd = "/usr/local/bin/pi-runner l3"
+success_regex = ['(?m)^STARRY_PI_L3_PASSED ']
+
+[[shell_check_steps]]
+shell_prefix = "root@starry:"
+shell_cmd = "/usr/local/bin/pi-runner l4"
+success_regex = ['(?m)^STARRY_PI_L4_PASSED ']
