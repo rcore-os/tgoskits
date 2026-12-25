@@ -791,7 +791,10 @@ impl SocketOps for TcpSocket {
     }
 
     fn shutdown(&self, how: Shutdown) -> NetResult {
-        // TODO(mivik): shutdown
+        if matches!(self.state.get(), State::Idle | State::Closed) {
+            return Err(NetError::NotConnected);
+        }
+
         if how.has_read() {
             self.rx_closed.store(true, Ordering::Release);
             // rx_closed is visible before waking RDHUP/EOF waiters.

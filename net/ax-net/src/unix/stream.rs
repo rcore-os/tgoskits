@@ -689,14 +689,15 @@ impl TransportOps for StreamTransport {
 
     fn shutdown(&self, how: Shutdown) -> NetResult<()> {
         let mut guard = self.endpoint.lock();
-        if let Some(ep) = guard.as_mut() {
-            let wake = ep.publish(how, false);
-            let taken = ep.detach_if_drained();
-            drop(guard);
-            wake.notify();
-            // SCM_RIGHTS destructors can block or re-enter socket code.
-            drop(taken);
-        }
+        let Some(ep) = guard.as_mut() else {
+            return Err(NetError::NotConnected);
+        };
+        let wake = ep.publish(how, false);
+        let taken = ep.detach_if_drained();
+        drop(guard);
+        wake.notify();
+        // SCM_RIGHTS destructors can block or re-enter socket code.
+        drop(taken);
         Ok(())
     }
 }

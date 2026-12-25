@@ -358,7 +358,16 @@ impl SocketOps for UdpSocket {
     }
 
     fn shutdown(&self, _how: Shutdown) -> NetResult {
-        // TODO(mivik): shutdown
+        if self.peer_addr.lock().is_none() {
+            return Err(NetError::NotConnected);
+        }
+        self.close_socket();
+        Ok(())
+    }
+}
+
+impl UdpSocket {
+    fn close_socket(&self) {
         request_poll();
 
         self.with_smol_socket(|socket| {
@@ -366,11 +375,8 @@ impl SocketOps for UdpSocket {
             socket.close();
             self.receiver.close();
         });
-        Ok(())
     }
-}
 
-impl UdpSocket {
     fn ensure_bound(&self) -> NetResult {
         if self.local_addr.lock().is_none() {
             self.bind(SocketAddrEx::Ip(SocketAddr::new(
@@ -642,7 +648,7 @@ impl Drop for UdpSocket {
         // is not lost (Linux keeps the datagram in the peer's receive buffer).
         // smoltcp's `close()` drops the send buffer, so this must run before it.
         flush_egress();
-        self.shutdown(Shutdown::Both).ok();
+        self.close_socket();
         self.clear_tracked_egress_ip_tos();
         SOCKET_SET.remove(self.receiver.handle());
     }

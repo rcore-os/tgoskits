@@ -32,7 +32,8 @@ use axpoll::{ExclusiveRegistrationSink, IoEvents, Pollable, SharedRegistrationSi
 use axpoll_set::PollSet;
 
 use crate::{
-    CMsgData, NetError, NetResult, RecvFlags, RecvOptions, SendOptions, SocketAddrEx, SocketCmsg,
+    CMsgData, NetError, NetResult, RecvFlags, RecvOptions, SendOptions, Shutdown, SocketAddrEx,
+    SocketCmsg,
     general::GeneralOptions,
     options::{Configurable, GetSocketOption, SetSocketOption, UnixCredentials},
     unix::{AbstractSocketKind, Transport, TransportOps, UnixSocketAddr, with_slot},
@@ -499,6 +500,13 @@ impl TransportOps for DgramTransport {
             Err(TryRecvError::Empty) => Err(NetError::WouldBlock),
             Err(TryRecvError::Closed) => Err(NetError::ConnectionReset),
         }
+    }
+
+    fn shutdown(&self, _how: Shutdown) -> NetResult {
+        if self.connected.read().is_none() {
+            return Err(NetError::NotConnected);
+        }
+        Ok(())
     }
 
     fn try_send(&self, mut src: impl Read, options: &mut SendOptions) -> NetResult<usize> {
