@@ -10,7 +10,11 @@ license.workspace = true
 [features]
 host-test = []
 sleep = []
+rv32-single-hart = ["portable-atomic/unsafe-assume-single-core"]
 default = []
 
 [dependencies]
 ax-crate-interface.workspace = true
+
+[target.'cfg(target_arch = "riscv32")'.dependencies]
+portable-atomic = { version = "1.15" }

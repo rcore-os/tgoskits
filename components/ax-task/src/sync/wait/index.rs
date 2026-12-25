@@ -1,14 +1,14 @@
 //! The arrival list gives constant-time FIFO unlink and a fixed broadcast
 //! frontier. Priority queues additionally index the same nodes by urgency.
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use intrusive_collections::{
     KeyAdapter, LinkedList, LinkedListAtomicLink, RBTree, RBTreeAtomicLink, intrusive_adapter,
 };
 
 use super::{WaitOrder, registration::WaitRegistration};
-use crate::thread::SchedulingUrgency;
+use crate::{atomic::AtomicU64, thread::SchedulingUrgency};
 
 intrusive_adapter!(Arrival = Arc<WaitRegistration>: WaitRegistration { arrival: LinkedListAtomicLink });
 intrusive_adapter!(Priority = Arc<WaitRegistration>: WaitRegistration { priority: RBTreeAtomicLink });

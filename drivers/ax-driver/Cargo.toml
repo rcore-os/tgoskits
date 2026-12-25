@@ -225,7 +225,8 @@ rdif-reset = { workspace = true, optional = true }
 rdif-vsock = { workspace = true, optional = true }
 realtek-rtl8125 = { workspace = true, optional = true }
 motorcomm-yt6801 = { workspace = true, optional = true }
-rdrive.workspace = true
+rdrive = { workspace = true, default-features = false }
+
 rdrive-macros.workspace = true
 rk3588-pci = { workspace = true, optional = true }
 rockchip-npu = { workspace = true, optional = true }
@@ -248,6 +249,9 @@ virtio-gpu = { workspace = true, optional = true }
 virtio-drivers = { workspace = true, optional = true }
 virtio-snd = { workspace = true, optional = true }
 zerocopy = { workspace = true, optional = true }
+
+[target.'cfg(not(target_arch = "riscv32"))'.dependencies]
+rdrive = { workspace = true, features = ["acpi"] }
 
 [dev-dependencies]
 ax-virtio-queue = { workspace = true, features = ["test-support"] }

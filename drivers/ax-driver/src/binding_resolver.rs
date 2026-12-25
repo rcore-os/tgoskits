@@ -19,11 +19,9 @@ use alloc::{format, vec::Vec};
     feature = "xhci-mmio"
 ))]
 use dma_api::DmaCoherency;
-use rdrive::{
-    DeviceId,
-    probe::{OnProbeError, acpi::AcpiInfo},
-    register::FdtInfo,
-};
+#[cfg(not(target_arch = "riscv32"))]
+use rdrive::probe::acpi::AcpiInfo;
+use rdrive::{DeviceId, probe::OnProbeError, register::FdtInfo};
 
 use crate::{BindingInfo, BindingIrq};
 
@@ -475,7 +473,7 @@ fn strict_dma_parent<'a>(
     Ok(Some(parent))
 }
 
-#[cfg(feature = "net")]
+#[cfg(all(feature = "net", not(target_arch = "riscv32")))]
 pub(crate) fn dma_coherency_from_acpi(info: &AcpiInfo<'_>) -> Result<DmaCoherency, OnProbeError> {
     dma_coherency_from_acpi_cca(info.dma_coherent())
 }
@@ -562,6 +560,7 @@ pub fn binding_irq_from_named_fdt_interrupt(
 /// Builds interrupt bindings from an ACPI device's primary IRQ route.
 ///
 /// Returns an empty [`BindingInfo`] when the device has no resolved route.
+#[cfg(not(target_arch = "riscv32"))]
 pub fn binding_info_from_acpi(info: &AcpiInfo<'_>) -> Result<BindingInfo, OnProbeError> {
     Ok(BindingInfo::with_binding_irq(
         info.irq_route().map(BindingIrq::from),
@@ -572,6 +571,7 @@ pub fn binding_info_from_acpi(info: &AcpiInfo<'_>) -> Result<BindingInfo, OnProb
 ///
 /// A `None` route produces an empty [`BindingInfo`]. The `_path` argument is
 /// reserved for caller context and is not used by the current implementation.
+#[cfg(not(target_arch = "riscv32"))]
 pub fn binding_info_from_acpi_route(
     _path: &str,
     route: Option<rdrive::probe::acpi::AcpiGsiRoute>,

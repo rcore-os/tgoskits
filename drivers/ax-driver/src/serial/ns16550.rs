@@ -5,12 +5,10 @@ use log::info;
 use rdif_serial::SerialAddress;
 #[cfg(target_arch = "x86_64")]
 use rdrive::probe::acpi::AcpiResourceAddress;
+#[cfg(not(target_arch = "riscv32"))]
+use rdrive::probe::acpi::{AcpiId, AcpiInfo, AcpiSerialAddressSpace, ProbeAcpi};
 use rdrive::{
-    probe::{
-        OnProbeError,
-        acpi::{AcpiId, AcpiInfo, AcpiSerialAddressSpace, ProbeAcpi},
-        fdt::FdtInfo,
-    },
+    probe::{OnProbeError, fdt::FdtInfo},
     register::ProbeFdt,
 };
 use some_serial::ns16550::{
@@ -20,14 +18,16 @@ use some_serial::ns16550::{
 
 #[cfg(target_arch = "x86_64")]
 use super::BindingIrq;
-use super::{
-    PlatformSerialDevice, ProbedUart, acpi_serial_device_info, erase_uart, serial_device_info,
-};
+#[cfg(not(target_arch = "riscv32"))]
+use super::acpi_serial_device_info;
+use super::{PlatformSerialDevice, ProbedUart, erase_uart, serial_device_info};
 
 const STANDARD_COMPATIBLES: &[&str] = &["snps,dw-apb-uart", "ns16550a", "ns16550"];
 const XSCALE_COMPATIBLES: &[&str] = &["spacemit,k1-uart", "spacemit,k3-uart", "intel,xscale-uart"];
 
+#[cfg(not(target_arch = "riscv32"))]
 const ACPI_NS16550_CLOCK: u32 = 1_843_200;
+#[cfg(not(target_arch = "riscv32"))]
 const ACPI_NS16550_REG_WIDTH: usize = 1;
 #[cfg(target_arch = "x86_64")]
 const LEGACY_COM1_PORT: u16 = 0x3f8;
@@ -43,6 +43,7 @@ model_register!(
             compatibles: STANDARD_COMPATIBLES,
             on_probe: probe_standard
         },
+        #[cfg(not(target_arch = "riscv32"))]
         ProbeKind::Acpi {
             ids: &[
                 AcpiId {
@@ -323,11 +324,13 @@ fn uart_clock_rate(info: &FdtInfo<'_>, model: UartModel) -> Result<u32, OnProbeE
     })
 }
 
+#[cfg(not(target_arch = "riscv32"))]
 struct AcpiSerialResource {
     serial: ProbedUart,
     address: SerialAddress,
 }
 
+#[cfg(not(target_arch = "riscv32"))]
 fn probe_acpi(probe: ProbeAcpi<'_>) -> Result<(), OnProbeError> {
     let info = probe.info();
 
@@ -374,11 +377,15 @@ fn acpi_io_serial(info: &AcpiInfo<'_>) -> Result<Option<AcpiSerialResource>, OnP
     }))
 }
 
-#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+#[cfg(all(
+    not(target_arch = "riscv32"),
+    not(any(target_arch = "x86", target_arch = "x86_64"))
+))]
 fn acpi_io_serial(_info: &AcpiInfo<'_>) -> Result<Option<AcpiSerialResource>, OnProbeError> {
     Ok(None)
 }
 
+#[cfg(not(target_arch = "riscv32"))]
 fn acpi_mmio_serial(info: &AcpiInfo<'_>) -> Result<AcpiSerialResource, OnProbeError> {
     let range = info.memory_ranges().first().ok_or_else(|| {
         OnProbeError::other(format!(
@@ -402,6 +409,7 @@ fn acpi_mmio_serial(info: &AcpiInfo<'_>) -> Result<AcpiSerialResource, OnProbeEr
     })
 }
 
+#[cfg(not(target_arch = "riscv32"))]
 fn spcr_baudrate(info: &AcpiInfo<'_>, address: SerialAddress) -> u32 {
     let (space, base) = match address {
         SerialAddress::Mmio(base) => (AcpiSerialAddressSpace::Memory, base as u64),

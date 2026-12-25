@@ -6,8 +6,12 @@ use core::cell::UnsafeCell;
 use core::{
     marker::PhantomData,
     mem::ManuallyDrop,
-    sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicUsize, Ordering},
 };
+
+use crate::atomic::AtomicU64;
+#[cfg(target_arch = "riscv32")]
+use crate::atomic::AtomicU64UpdateExt as _;
 
 mod wake_batch;
 pub use wake_batch::ThreadWakeBatch;

@@ -5,11 +5,16 @@ use core::{
     fmt,
     mem::MaybeUninit,
     ptr::NonNull,
-    sync::atomic::{AtomicU8, AtomicU64, Ordering},
+    sync::atomic::{AtomicU8, Ordering},
 };
 
 use super::entry::{FastReleaseAttempt, try_release_current_owner_word};
-use crate::thread::{ParkTicket, ThreadHandle};
+#[cfg(target_arch = "riscv32")]
+use crate::atomic::AtomicU64UpdateExt as _;
+use crate::{
+    atomic::AtomicU64,
+    thread::{ParkTicket, ThreadHandle},
+};
 
 static NEXT_PI_MUTEX_GENERATION: AtomicU64 = AtomicU64::new(1);
 const OWNER_HAS_WAITERS: u64 = 1 << 63;

@@ -1,8 +1,13 @@
 //! Checked thread lifecycle transitions.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
 
-use crate::thread::{TaskError, ThreadState};
+#[cfg(target_arch = "riscv32")]
+use crate::atomic::AtomicU64UpdateExt as _;
+use crate::{
+    atomic::AtomicU64,
+    thread::{TaskError, ThreadState},
+};
 
 #[path = "state/rt_lock.rs"]
 mod rt_lock;
