@@ -11,6 +11,8 @@ mod sync;
 mod sys;
 mod task;
 mod time;
+#[cfg(all(target_arch = "x86_64", target_os = "none", feature = "x86-warm-boot"))]
+mod x86_warm_boot;
 
 use ax_runtime::hal::cpu::user::UserContext;
 use starry_signal::{SeccompSignal, SignalInfo, Signo};
@@ -1255,6 +1257,15 @@ pub fn handle_syscall(
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
+        ),
+        #[cfg(all(target_arch = "x86_64", target_os = "none", feature = "x86-warm-boot"))]
+        Sysno::kexec_file_load => x86_warm_boot::file_load(
+            current,
+            uctx.arg0() as i32,
+            uctx.arg1() as i32,
+            uctx.arg2(),
+            uctx.arg3() as *const u8,
+            uctx.arg4() as u64,
         ),
         Sysno::reboot => sys_reboot(
             current,

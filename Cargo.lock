@@ -8735,6 +8735,7 @@ dependencies = [
  "sha2 0.10.9",
  "slab",
  "some-serial",
+ "someboot",
  "somehal",
  "starry-signal",
  "starry-vm",

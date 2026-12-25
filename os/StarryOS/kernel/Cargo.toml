@@ -22,6 +22,7 @@ targets = [
 ]
 
 [features]
+x86-warm-boot = ["dep:someboot"]
 default = ["dynamic_debug"]
 dev-log = []
 ext4 = ["ax-runtime/ext4fs"]
@@ -59,6 +60,7 @@ axtest-coverage = ["ax-alloc/alloc-audit", "dep:axtest", "axtest/coverage"]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(axtest)', 'cfg(axtest_coverage)', 'cfg(feature, values("ax-std"))'] }
 
 [dependencies]
+someboot = { workspace = true, optional = true, features = ["x86_64-elf"] }
 alsa-pcm-uapi = { workspace = true, optional = true }
 rdif-audio = { workspace = true, optional = true }
 ax-block = { workspace = true, features = ["cache"] }

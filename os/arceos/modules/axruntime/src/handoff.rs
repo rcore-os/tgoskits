@@ -130,3 +130,30 @@ fn reset_with_error(error: impl core::fmt::Display) -> ! {
     crate::emergency_console::write_fmt(format_args!("runtime_handoff_failed: {error}\n"));
     crate::hal::power::system_reset()
 }
+
+/// Checks the single-CPU device profile before the caller commits to shutdown.
+#[cfg(all(feature = "fs", feature = "uspace", target_arch = "x86_64"))]
+pub fn userspace_handoff_supported() -> bool {
+    crate::hal::cpu_num() == 1
+        && crate::devices::supports_shutdown()
+        && ax_block::block::runtime::BlockRuntime::handoff_supported()
+}
+
+/// Drains a synchronized, single-task guest using the common device sequence.
+///
+/// # Safety
+/// The caller must establish the prerequisites of [`enter`], except that
+/// userspace is allowed with only its initial task left. No other task may
+/// publish new work. The callback owns a validated target and must not return.
+#[cfg(all(feature = "fs", feature = "uspace", target_arch = "x86_64"))]
+pub unsafe fn enter_userspace(transfer: impl FnOnce()) -> ! {
+    if !userspace_handoff_supported() {
+        reset_with_error("unsupported userspace handoff");
+    }
+    if let Err(error) = ax_fs_ng::shutdown_filesystems() {
+        reset_with_error(format_args!("filesystem: {error}"));
+    }
+    // SAFETY: only the final init remains. Its filesystem users are quiesced
+    // and the supported single-CPU device set was checked before the drain.
+    unsafe { enter_terminal(transfer) }
+}
