@@ -309,8 +309,10 @@ fn reap_transaction_credits(
         .clamp(2, REAP_MAX_TRANSACTION_DATA);
     // Each group's block bitmap and descriptor change in this transaction.
     // Loading the bitmaps may also write out ones that were dirty before, as
-    // far as the cache has no room. The base has room for the two bitmaps
-    // loaded for the inode and an external xattr.
+    // far as the cache has no room. `group_count` leaves out the group of an
+    // external xattr block: the base has room for its bitmap and descriptor,
+    // and for the dirty bitmaps that loading it and the inode bitmap can
+    // write out.
     let cache = fs.bitmap_cache.stats();
     let evicted = (cache.total_entries.saturating_add(group_count))
         .saturating_sub(cache.max_entries)
@@ -1245,6 +1247,9 @@ pub fn delete_file<B: BlockIo>(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "USE_MULTILEVEL_CACHE")]
+    mod xattr_group;
+
     use super::*;
     use crate::entries::{Ext4DirEntry2, decode_directory_record_length};
 
