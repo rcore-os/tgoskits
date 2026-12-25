@@ -51,9 +51,5 @@ pub fn system_reset_reboot() -> Result<(), isize> {
 }
 
 pub fn detect_timebase_frequency() -> Option<usize> {
-    let fdt_ptr = crate::fdt::fdt_addr()?;
-    let fdt = unsafe { fdt_raw::Fdt::from_ptr(fdt_ptr).ok()? };
-    let cpus = fdt.find_by_path("/cpus")?;
-    let prop = cpus.find_property("timebase-frequency")?;
-    prop.as_u32().map(|value| value as usize)
+    crate::fdt::cpu_timebase_frequency(&crate::fdt::fdt_base()?)
 }

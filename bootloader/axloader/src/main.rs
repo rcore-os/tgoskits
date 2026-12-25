@@ -22,6 +22,12 @@ extern crate ax_std as std;
 ))]
 mod handoff_lease;
 
+#[cfg(any(test, all(target_arch = "riscv64", target_os = "uefi")))]
+mod fdt_image;
+
+#[cfg(any(test, all(target_arch = "riscv64", target_os = "uefi")))]
+mod fdt_scratch;
+
 #[cfg(all(target_arch = "loongarch64", feature = "arceos-efi"))]
 mod axstd_loader;
 
@@ -57,12 +63,10 @@ compile_error!("axloader UEFI backend is only implemented for x86_64, LoongArch6
 ))]
 fn main() {}
 
-#[cfg(all(target_os = "uefi", target_arch = "loongarch64"))]
-#[path = "arch/loongarch64/mod.rs"]
-mod arch;
-
-#[cfg(all(target_os = "uefi", target_arch = "riscv64"))]
-#[path = "arch/riscv64/mod.rs"]
+#[cfg(all(
+    target_os = "uefi",
+    any(target_arch = "loongarch64", target_arch = "riscv64")
+))]
 mod arch;
 
 #[cfg(target_os = "uefi")]

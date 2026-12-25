@@ -124,8 +124,17 @@ async fn run_case(
     fs::create_dir_all(&boot)?;
     fs::copy(loader, boot.join("BOOTRISCV64.EFI"))?;
     fs::write(boot.join("kernel.elf"), bytes)?;
-    // If boot returns to the firmware shell, stop QEMU and inspect the transcript.
-    fs::write(run.join("esp/startup.nsh"), b"reset -s\r\n")?;
+    // After the rejected ELF returns, try a slot with no state records.
+    // It must not re-enter the stale kernel left on the same ESP.
+    let startup = if case == Case::Reject {
+        let slots = run.join("esp/EFI/AXLOADER");
+        fs::create_dir_all(&slots)?;
+        fs::copy(loader, slots.join("A.EFI"))?;
+        "fs0:\\EFI\\AXLOADER\\A.EFI\r\nreset -s\r\n"
+    } else {
+        "reset -s\r\n"
+    };
+    fs::write(run.join("esp/startup.nsh"), startup)?;
     let cmdline = if case == Case::Flat {
         crate::image::pack_initramfs_dir(
             &workspace.root().join("test-suit/host-initramfs"),
@@ -208,6 +217,12 @@ fn check_serial(log: &str, case: Case, link: u64) -> anyhow::Result<()> {
             "expected firmware to report the rejected kernel"
         );
         println!("Firmware received Load Error from the kernel entry");
+        ensure!(
+            returned.contains("loader_ota_open_failed: COMPROMISED_DATA")
+                && !returned.contains("elf_loaded:")
+                && !returned.contains("loader_network_backend:"),
+            "invalid A/B slot did not stop before standalone boot"
+        );
         return Ok(());
     }
     let base = u64::from_str_radix(

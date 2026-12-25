@@ -39,6 +39,7 @@ members = [
     "components/cpumask",
     "components/linux-drm-uapi",
     "components/efi-boot",
+    "components/fdt-validation",
     "components/crate_interface",
     "components/trait-ffi/trait-ffi",
     "components/trait-ffi/trait-ffi-macros",
@@ -404,6 +405,7 @@ uefi = "0.37.0"
 uefi-raw = "0.14.0"
 fdt-edit = "0.2.3"
 fdt-raw = "0.3"
+fdt-validation = { version = "0.1", path = "components/fdt-validation" }
 thiserror = { version = "2", default-features = false }
 trait-ffi = { version = "0.3.1", path = "components/trait-ffi/trait-ffi" }
 trait-ffi-macros = { version = "=0.4.0", path = "components/trait-ffi/trait-ffi-macros" }

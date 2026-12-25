@@ -14,9 +14,16 @@ use crate::{
     integrity::decode_sha256,
 };
 
-/// Maximum HTTP header block size in bytes, including the terminating blank line;
-/// also caps boot-job creation bodies.
+/// Maximum UDP discovery payload shared by native network frontends.
+pub const MAX_DISCOVERY_DATAGRAM_BYTES: usize = 1400;
+/// UDP port used for bootloader discovery.
+pub const DISCOVERY_PORT: u16 = 2998;
+
+/// Maximum HTTP header block size in bytes, including the terminating blank line.
 pub const MAX_HEADER_BYTES: usize = 4 * 1024;
+// Allow two JSON bytes per printable command-line byte (quotes and
+// backslashes), plus 1 KiB for the boot ID, image descriptors and framing.
+const MAX_BOOT_MANIFEST_BYTES: usize = 2 * httpboot_protocol::MAX_HOST_CMDLINE_BYTES + 1024;
 /// Maximum body size for serial-continuation and OTA-confirmation requests, in bytes.
 pub const MAX_SERIAL_BINDING_BYTES: usize = 1024;
 /// Maximum image payload size in bytes accepted by control routes, loader allocations,
@@ -89,6 +96,11 @@ pub enum Route<'a> {
     BootJobCreate,
     /// `DELETE /api/v1/boot/jobs/{id}` cancels a boot job.
     BootJobCancel {
+        /// Boot job identifier extracted from the request path.
+        id: &'a str,
+    },
+    /// `PUT /api/v1/boot/jobs/{id}/dtb` uploads the device tree for a boot job.
+    BootJobDtb {
         /// Boot job identifier extracted from the request path.
         id: &'a str,
     },
@@ -172,6 +184,7 @@ pub fn mutation_requires_device_protocol(method: &str, path: &str) -> bool {
             | Route::OtaImage
             | Route::BootJobCreate
             | Route::BootJobCancel { .. }
+            | Route::BootJobDtb { .. }
             | Route::BootJobUpload { .. }
             | Route::BootJobStart { .. }
     )
@@ -250,14 +263,18 @@ pub fn route<'a>(method: &str, path: &'a str) -> Route<'a> {
         ("PUT", _) => path
             .strip_prefix(BOOT_JOBS)
             .and_then(|tail| tail.split_once('/'))
-            .and_then(|(id, operation)| match operation {
-                "kernel" => Some((id, FileKind::Kernel)),
-                "initramfs" => Some((id, FileKind::Initramfs)),
-                _ => None,
-            })
-            .map_or(Route::Unknown, |(id, kind)| Route::BootJobUpload {
-                id,
-                kind,
+            .map_or(Route::Unknown, |(id, operation)| match operation {
+                #[cfg(any(test, all(target_arch = "riscv64", target_os = "uefi")))]
+                "dtb" if !id.is_empty() => Route::BootJobDtb { id },
+                "kernel" => Route::BootJobUpload {
+                    id,
+                    kind: FileKind::Kernel,
+                },
+                "initramfs" => Route::BootJobUpload {
+                    id,
+                    kind: FileKind::Initramfs,
+                },
+                _ => Route::Unknown,
             }),
         _ => Route::Unknown,
     }
@@ -436,7 +453,9 @@ fn single_value_header_slot(key: &str) -> Option<usize> {
 pub fn body_limit(method: &str, path: &str, initramfs_limit: usize) -> usize {
     match route(method, path) {
         Route::SerialContinue | Route::OtaConfirm => MAX_SERIAL_BINDING_BYTES,
-        Route::BootJobCreate => MAX_HEADER_BYTES,
+        Route::BootJobCreate => MAX_BOOT_MANIFEST_BYTES,
+        #[cfg(any(test, all(target_arch = "riscv64", target_os = "uefi")))]
+        Route::BootJobDtb { .. } => fdt_validation::MAX_DTB_BYTES,
         Route::OtaImage => MAX_IMAGE_BYTES,
         _ => MAX_IMAGE_BYTES.max(initramfs_limit),
     }
@@ -452,7 +471,9 @@ pub fn validate_body_length(
 ) -> Result<(), &'static str> {
     if declared > body_limit(method, path, initramfs_limit) {
         return Err(match route(method, path) {
-            Route::OtaImage | Route::BootJobUpload { .. } => "image_too_large",
+            Route::OtaImage | Route::BootJobDtb { .. } | Route::BootJobUpload { .. } => {
+                "image_too_large"
+            }
             _ => "invalid_request",
         });
     }
@@ -470,10 +491,12 @@ pub fn error_status(error: &str) -> &'static str {
         "unknown_boot_job" | "not_found" => "404 Not Found",
         "image_too_large" => "413 Payload Too Large",
         "ota_unavailable" => "503 Service Unavailable",
-        "internal_error" => "500 Internal Server Error",
+        "internal_error" | "dtb_restore_failed" => "500 Internal Server Error",
         "boot_job_busy"
         | "boot_epoch_mismatch"
         | "serial_binding_required"
+        | "dtb_not_uploaded"
+        | "dtb_not_requested"
         | "kernel_not_uploaded"
         | "initramfs_not_uploaded"
         | "initramfs_not_requested"
@@ -484,6 +507,7 @@ pub fn error_status(error: &str) -> &'static str {
         | "serial_binding_conflict" => "409 Conflict",
         "image_size_mismatch"
         | "image_digest_mismatch"
+        | "dtb_prepare_failed"
         | "invalid_elf"
         | "elf_machine_mismatch"
         | "efi_entry_missing"
@@ -675,6 +699,30 @@ mod tests {
 
     #[test]
     fn route_limits_and_pre_read_bytes_share_the_same_contract() {
+        let image = serde_json::json!({"size": 1, "sha256": "a".repeat(64)});
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "boot_id": "job",
+            "kernel": image,
+            "initramfs": image,
+            "dtb": image,
+            "cmdline": "\\".repeat(httpboot_protocol::MAX_HOST_CMDLINE_BYTES),
+        }))
+        .unwrap();
+        let jobs = "/api/v1/boot/jobs";
+        assert_eq!(
+            validate_body_length("POST", jobs, manifest.len(), 0, INITRAMFS_LIMIT),
+            Ok(())
+        );
+        assert_eq!(
+            validate_body_length(
+                "POST",
+                jobs,
+                body_limit("POST", jobs, INITRAMFS_LIMIT) + 1,
+                0,
+                INITRAMFS_LIMIT,
+            ),
+            Err("invalid_request")
+        );
         assert_eq!(
             body_limit("POST", "/api/v1/serial/continue", INITRAMFS_LIMIT),
             MAX_SERIAL_BINDING_BYTES
@@ -711,6 +759,7 @@ mod tests {
     fn protocol_gate_rejects_every_mutation_before_body_processing() {
         for (method, path) in [
             ("POST", "/api/v1/boot/jobs"),
+            ("PUT", "/api/v1/boot/jobs/job/dtb"),
             ("PUT", "/api/v1/boot/jobs/job/kernel"),
             ("POST", "/api/v1/boot/jobs/job/start"),
             ("DELETE", "/api/v1/boot/jobs/job"),

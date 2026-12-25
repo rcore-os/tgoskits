@@ -176,120 +176,12 @@ fn archive_reservation_was_free(
     covered
 }
 
-/// Gates every raw token/name/block read without constructing a second tree.
-/// Boot input is bounded to 16 MiB and 16 nested node levels.
+/// Validates the bounded DTB framing and reservation contract before exposing
+/// raw iterators to the rest of the boot planner.
 pub(crate) fn checked_memory_tree(bytes: &[u8]) -> Result<fdt_raw::Fdt<'_>, NoMapError> {
-    use core::ffi::CStr;
-
-    use fdt_raw::{Token, data::Bytes};
-
-    let invalid = NoMapError::InvalidFdt;
-    let header = fdt_raw::Header::from_bytes(bytes).map_err(|_| invalid)?;
-    let total = header.totalsize as usize;
-    if !(40..=16 * 1024 * 1024).contains(&total)
-        || header.version < 17
-        || header.last_comp_version > 17
-        || header.last_comp_version > header.version
-    {
-        return Err(invalid);
-    }
-    let bytes = bytes.get(..total).ok_or(invalid)?;
-    let block = |start: u32, size: u32, alignment: usize| {
-        let start = start as usize;
-        let end = start.checked_add(size as usize).ok_or(invalid)?;
-        if start < 40
-            || end > total
-            || !start.is_multiple_of(alignment)
-            || !end.is_multiple_of(alignment)
-        {
-            return Err(invalid);
-        }
-        Ok(start..end)
-    };
-    let structure = block(header.off_dt_struct, header.size_dt_struct, 4)?;
-    let strings = block(header.off_dt_strings, header.size_dt_strings, 1)?;
-    let overlaps = |a: &Range<usize>, b: &Range<usize>| {
-        !a.is_empty() && !b.is_empty() && a.start < b.end && b.start < a.end
-    };
-    if structure.is_empty() || overlaps(&structure, &strings) {
-        return Err(invalid);
-    }
-    let reserve_start = header.off_mem_rsvmap as usize;
-    if reserve_start < 40 || !reserve_start.is_multiple_of(8) {
-        return Err(invalid);
-    }
-    let mut reserve = Bytes::new(bytes.get(reserve_start..).ok_or(invalid)?).reader();
-    loop {
-        let address = reserve.read_u64().ok_or(invalid)?;
-        let size = reserve.read_u64().ok_or(invalid)?;
-        if address == 0 && size == 0 {
-            break;
-        }
-        if size != 0 {
-            checked_region(address, size)?;
-        }
-    }
-    let reserve = reserve_start..reserve_start + reserve.position();
-    if overlaps(&reserve, &structure) || overlaps(&reserve, &strings) {
-        return Err(invalid);
-    }
-    let strings = &bytes[strings];
-    let mut reader = Bytes::new(&bytes[structure]).reader();
-    let mut depth = 0usize;
-    let mut seen_root = false;
-    let mut seen_reserved_memory = false;
-    let mut children = [false; 16];
-    loop {
-        match reader.read_token().map_err(|_| invalid)? {
-            Token::BeginNode => {
-                if depth == children.len() || depth == 0 && seen_root {
-                    return Err(invalid);
-                }
-                let remaining = reader.remain();
-                let name = CStr::from_bytes_until_nul(remaining.as_slice()).map_err(|_| invalid)?;
-                let text = name.to_str().map_err(|_| invalid)?;
-                if depth == 1
-                    && text == "reserved-memory"
-                    && core::mem::replace(&mut seen_reserved_memory, true)
-                {
-                    return Err(invalid);
-                }
-                if depth == 0 && !text.is_empty()
-                    || depth != 0 && (text.is_empty() || text.contains('/'))
-                {
-                    return Err(invalid);
-                }
-                let length = name.to_bytes_with_nul().len();
-                reader.read_bytes(length).ok_or(invalid)?;
-                reader.read_bytes((4 - length % 4) % 4).ok_or(invalid)?;
-                if depth > 0 {
-                    children[depth - 1] = true;
-                }
-                children[depth] = false;
-                depth += 1;
-                seen_root = true;
-            }
-            Token::Prop => {
-                if depth == 0 || children[depth - 1] {
-                    return Err(invalid);
-                }
-                let length = reader.read_u32().ok_or(invalid)? as usize;
-                let offset = reader.read_u32().ok_or(invalid)? as usize;
-                let name = CStr::from_bytes_until_nul(strings.get(offset..).ok_or(invalid)?)
-                    .map_err(|_| invalid)?;
-                if name.to_bytes().is_empty() || name.to_str().is_err() {
-                    return Err(invalid);
-                }
-                reader.read_bytes(length).ok_or(invalid)?;
-                reader.read_bytes((4 - length % 4) % 4).ok_or(invalid)?;
-            }
-            Token::EndNode => depth = depth.checked_sub(1).ok_or(invalid)?,
-            Token::Nop => {}
-            Token::End if seen_root && depth == 0 && reader.remain().is_empty() => break,
-            _ => return Err(invalid),
-        }
-    }
-    fdt_raw::Fdt::from_bytes(bytes).map_err(|_| invalid)
+    fdt_validation::ValidatedFdt::parse(bytes)
+        .map(|tree| tree.as_fdt())
+        .map_err(|_| NoMapError::InvalidFdt)
 }
 
 fn checked_region(address: u64, size: u64) -> Result<Range<usize>, NoMapError> {
@@ -301,95 +193,6 @@ fn checked_region(address: u64, size: u64) -> Result<Range<usize>, NoMapError> {
         return Err(NoMapError::InvalidRange);
     }
     Ok(start..start.checked_add(size).ok_or(NoMapError::InvalidRange)?)
-}
-
-fn for_each_static_reservation(
-    fdt: &fdt_raw::Fdt<'_>,
-    mut visit: impl FnMut(Range<usize>, bool) -> Result<(), NoMapError>,
-) -> Result<(), NoMapError> {
-    let mut nodes = fdt.all_nodes();
-    let Some(parent) = nodes.find(|node| node.level() == 1 && node.name() == "reserved-memory")
-    else {
-        return Ok(());
-    };
-    let count = |name| {
-        unique_property(&parent, name)?
-            .and_then(|property| {
-                let raw: [u8; 4] = property.as_slice().try_into().ok()?;
-                Some(u32::from_be_bytes(raw) as usize)
-            })
-            .filter(|count| matches!(count, 1 | 2))
-            .ok_or(NoMapError::InvalidFdt)
-    };
-    let address_cells = count("#address-cells")?;
-    let size_cells = count("#size-cells")?;
-    if !unique_property(&parent, "ranges")?.is_some_and(|ranges| ranges.as_slice().is_empty()) {
-        return Err(NoMapError::InvalidFdt);
-    }
-    // Nested nodes describe the reserved device, e.g. NVMEM cell offsets.
-    for node in nodes
-        .take_while(|node| node.level() > 1)
-        .filter(|node| node.level() == 2)
-    {
-        if let Some(status) = unique_property(&node, "status")? {
-            let status = core::ffi::CStr::from_bytes_with_nul(status.as_slice())
-                .map_err(|_| NoMapError::InvalidFdt)?
-                .to_str()
-                .map_err(|_| NoMapError::InvalidFdt)?;
-            if status != "ok" && status != "okay" {
-                continue;
-            }
-        }
-        let no_map = unique_property(&node, "no-map")?;
-        if no_map.is_some() && unique_property(&node, "reusable")?.is_some() {
-            return Err(NoMapError::InvalidFdt);
-        }
-        if no_map
-            .as_ref()
-            .is_some_and(|property| !property.as_slice().is_empty())
-        {
-            return Err(NoMapError::InvalidFdt);
-        }
-        let Some(reg) = unique_property(&node, "reg")? else {
-            if unique_property(&node, "size")?.is_some() {
-                continue;
-            }
-            return Err(NoMapError::InvalidFdt);
-        };
-        let tuple_bytes = (address_cells + size_cells) * 4;
-        let bytes = reg.as_slice();
-        if bytes.is_empty() || !bytes.len().is_multiple_of(tuple_bytes) {
-            return Err(NoMapError::InvalidFdt);
-        }
-        let value = |bytes: &[u8]| {
-            bytes.as_chunks::<4>().0.iter().fold(0u64, |value, cell| {
-                (value << 32) | u64::from(u32::from_be_bytes(*cell))
-            })
-        };
-        for tuple in bytes.chunks_exact(tuple_bytes) {
-            let (address, size) = tuple.split_at(address_cells * 4);
-            let size = value(size);
-            // Firmware may leave empty static reservation placeholders.
-            if size == 0 {
-                continue;
-            }
-            let range = checked_region(value(address), size)?;
-            visit(crate::mem::no_map::page_range(range)?, no_map.is_some())?;
-        }
-    }
-    Ok(())
-}
-
-fn unique_property<'a>(
-    node: &fdt_raw::Node<'a>,
-    name: &str,
-) -> Result<Option<fdt_raw::Property<'a>>, NoMapError> {
-    let mut properties = node.properties().filter(|property| property.name() == name);
-    let first = properties.next();
-    if properties.next().is_some() {
-        return Err(NoMapError::InvalidFdt);
-    }
-    Ok(first)
 }
 
 pub(crate) fn no_map_regions(fdt: &fdt_raw::Fdt<'_>) -> Result<NoMapRegions, NoMapError> {
@@ -429,18 +232,24 @@ fn for_each_merged_reservation(
             }
             Ok(())
         };
-        if include_ordinary {
-            for entry in fdt.memory_reservations().filter(|entry| entry.size != 0) {
-                let range = checked_region(entry.address, entry.size)?;
-                collect(crate::mem::no_map::page_range(range)?)?;
+        let tree = fdt_validation::ValidatedFdt::parse(fdt.as_slice())
+            .map_err(|_| NoMapError::InvalidFdt)?;
+        let mut callback_error = None;
+        tree.for_each_reservation(|reservation| {
+            if include_ordinary || reservation.no_map {
+                match checked_region(reservation.address, reservation.size)
+                    .and_then(crate::mem::no_map::page_range)
+                    .and_then(&mut collect)
+                {
+                    Ok(()) => {}
+                    Err(error) => callback_error = Some(error),
+                }
             }
+        })
+        .map_err(|_| NoMapError::InvalidFdt)?;
+        if let Some(error) = callback_error {
+            return Err(error);
         }
-        for_each_static_reservation(fdt, |range, no_map| {
-            if include_ordinary || no_map {
-                collect(range)?;
-            }
-            Ok(())
-        })?;
         if partition {
             // A full prefix can still be joined by later input. Split the
             // occupied address span, then merge complete windows left to right.

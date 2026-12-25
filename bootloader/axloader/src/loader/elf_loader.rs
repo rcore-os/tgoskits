@@ -55,7 +55,7 @@ pub(super) fn load_elf(image: &[u8]) -> Result<LoadedElf, ElfLoadError> {
     // SAFETY: the allocation guard owns `allocation_bytes` at `target`.
     unsafe { core::ptr::write_bytes(target.as_ptr(), 0, allocation_bytes) };
     copy_segments(image, parsed.segments(), link_load_address, target)?;
-    super::cache::flush_instruction_cache();
+    super::arch::flush_instruction_cache();
 
     let actual_load_end = actual_load_addr
         .checked_add(allocation_bytes as u64)

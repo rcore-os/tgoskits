@@ -63,6 +63,7 @@ virtio-snd
 ax-arm-pl031
 someboot
 efi-boot
+fdt-validation
 ranges-ext
 somehal
 riscv-aia-driver
