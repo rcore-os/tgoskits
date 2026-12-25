@@ -165,20 +165,9 @@ fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeE
             "VirtIO GPU queues require coherent DMA",
         ));
     }
-    // Only VirtIO VGA has a dedicated linear framebuffer in BAR 0. Do not
-    // treat a control BAR or a host-visible blob window as scanout memory.
-    let aperture = if class.base_class == 3 && class.sub_class == 0 {
-        match endpoint.bar(0) {
-            Some(pcie::Bar::Memory32 { address, size, .. }) if address != 0 => {
-                let start = address as usize;
-                start.checked_add(size as usize).map(|end| start..end)
-            }
-            _ => None,
-        }
-    } else {
-        None
-    };
-    if !crate::display::claim_native_display(aperture) {
+    // Sizing PCI BARs writes config space. VirtIO does not otherwise
+    // identify the physical scanout, so revoke before touching the BARs.
+    if !crate::display::claim_native_display(None) {
         return Err(OnProbeError::other(
             "firmware display owns the boot aperture",
         ));
