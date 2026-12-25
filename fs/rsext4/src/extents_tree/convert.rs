@@ -382,9 +382,6 @@ impl<'a> ExtentTree<'a> {
     verus_spec(
         ret => requires
             crate::verification::leaf_entries_ordered_nonoverlapping(entries@),
-            forall|i: int|
-                0 <= i < entries@.len() ==>
-                    #[trigger] crate::verification::extent_representable_physical(entries@[i]),
             len > 0,
             len <= 32767,
         ensures
@@ -412,9 +409,8 @@ fn rewrite_leaf_entry(
             invariant
                 0 <= position <= entries@.len(),
                 crate::verification::leaf_entries_ordered_nonoverlapping(entries@),
-                forall|i: int|
-                    0 <= i < entries@.len() ==>
-                        #[trigger] crate::verification::extent_representable_physical(entries@[i]),
+                forall|j: int| 0 <= j < position ==>
+                    !crate::verification::extent_maps_block(entries@[j], start),
                 len > 0,
                 len <= 32767,
             decreases entries@.len() - position,
@@ -424,32 +420,15 @@ fn rewrite_leaf_entry(
         let extent = entries[position];
         let selected_len = extent.len();
         let selected_end = extent.ee_block.saturating_add(selected_len);
+        #[cfg(verus_only)]
+        proof! {
+            assert(crate::verification::leaf_entry_valid(entries@[position as int]));
+            assert(selected_end as int == crate::verification::extent_logical_end(extent));
+        }
         if extent.ee_block <= start && start < selected_end {
             #[cfg(verus_only)]
             proof! {
-                assert(0 <= (position as int));
-                assert((position as int) < entries@.len());
-                assert(entries@[position as int] == extent);
-                assert(crate::verification::leaf_entry_valid(entries@[position as int]));
-                assert(crate::verification::extent_representable_physical(entries@[position as int]));
-                assert(crate::verification::leaf_entry_valid(extent));
-                assert(crate::verification::extent_representable_physical(extent));
-                assert(crate::verification::extent_len(extent) > 0);
-                assert(crate::verification::extent_end_representable(extent));
-                assert(crate::verification::extent_physical_start(extent)
-                    <= 0x0000_FFFF_FFFF_FFFF);
-                assert(selected_len == crate::verification::extent_len(extent));
-                assert((extent.ee_block as int) + (selected_len as int) <= (u32::MAX as int));
-                assert((selected_end as int)
-                    == (extent.ee_block as int) + (selected_len as int));
-                assert(crate::verification::extent_logical_end(extent)
-                    == (extent.ee_block as int)
-                        + (crate::verification::extent_len(extent) as int));
-                assert(extent.ee_block <= start);
-                assert((start as int) < crate::verification::extent_logical_end(extent));
-                assert(len > 0);
-                assert(len <= 32767);
-                assert(crate::verification::rewrite_prefix_selected(extent, start, len));
+                crate::verification::lemma_extent_physical_start_bound(extent);
             }
             let rewritten = rewrite_leaf_extents(extent, start, len, mode);
             return (position, rewritten);
@@ -525,14 +504,6 @@ fn rewrite_leaf_extents(
         }
         return Err(Ext4Error::invalid_input().with_operation("extent:unwritten_crossing"));
     }
-    if original_len == 0 {
-        #[cfg(verus_only)]
-        proof! {
-            assert(crate::verification::extent_len(original) > 0);
-            assert(false);
-        }
-        return Err(Ext4Error::corrupted().with_operation("extent:logical_overflow"));
-    }
     let original_physical_start = original.start_block();
     let middle_unwritten = mode.middle_unwritten();
     #[cfg(verus_only)]
@@ -541,40 +512,31 @@ fn rewrite_leaf_extents(
         assert(original_physical_start as nat
             == crate::verification::extent_physical_start(original));
         assert(original_physical_start as nat + original_len as nat <= u64::MAX as nat);
-        assert(original_physical_start as nat + original_len as nat >= 1);
         assert(middle_unwritten
             == crate::verification::split_mode_middle_unwritten(mode));
     }
-    let last_physical = original_physical_start + u64::from(original_len) - 1;
-    if last_physical > 0x0000_FFFF_FFFF_FFFF {
-        #[cfg(verus_only)]
-        proof! {
-            assert(last_physical as nat
-                == crate::verification::extent_physical_start(original) + original_len as nat - 1);
-            assert(!crate::verification::rewrite_conditions(original, start, len, mode));
-        }
+    let left_len = start - original.ee_block;
+    let right_len = original_end - write_end;
+    let middle_physical = original_physical_start + u64::from(left_len);
+    // Only the start of each emitted record is encoded in 48 bits.
+    let last_start = if right_len == 0 {
+        middle_physical
+    } else {
+        middle_physical + u64::from(len)
+    };
+    if last_start > 0x0000_FFFF_FFFF_FFFF {
         return Err(Ext4Error::corrupted().with_operation("extent:physical_overflow"));
     }
     #[cfg(verus_only)]
     proof! {
         assert(original_end as int == crate::verification::extent_logical_end(original));
         assert(write_end as int == start as int + len as int);
-        assert(crate::verification::rewrite_conditions(original, start, len, mode));
-    }
-
-    let mut replacement = Vec::with_capacity(3);
-    #[cfg(verus_only)]
-    proof! {
-        assert(original.ee_block <= start);
-        assert((start as int) < crate::verification::extent_logical_end(original));
-    }
-    let left_len = start - original.ee_block;
-    #[cfg(verus_only)]
-    proof! {
         assert(left_len as int == start as int - original.ee_block as int);
         assert(left_len < original_len);
         assert(left_len <= 32767u32);
+        assert(crate::verification::rewrite_conditions(original, start, len, mode));
     }
+    let mut replacement = Vec::with_capacity(3);
     #[cfg(verus_only)]
     let mut left_extent: Option<Ext4Extent> = None;
     if left_len != 0 {
@@ -612,7 +574,6 @@ fn rewrite_leaf_extents(
         }
         replacement.push(extent);
     }
-    let middle_physical = original_physical_start + u64::from(left_len);
     #[cfg(verus_only)]
     proof! {
         assert(middle_physical as nat
@@ -638,7 +599,6 @@ fn rewrite_leaf_extents(
         assert(crate::verification::extent_end_representable(middle_extent));
     }
     replacement.push(middle_extent);
-    let right_len = original_end - write_end;
     #[cfg(verus_only)]
     proof! {
         assert(original_end as int == crate::verification::extent_logical_end(original));
@@ -666,10 +626,9 @@ fn rewrite_leaf_extents(
                 original_unwritten,
             ));
         }
-        let right_physical = middle_physical + u64::from(len);
         let extent = build_extent_with_state(
             write_end,
-            right_physical,
+            last_start,
             right_len,
             original_unwritten,
             "extent:rewrite_right",
@@ -939,6 +898,8 @@ fn initialize_prepared_leaf_entry(
             invariant
                 0 <= position <= entries@.len(),
                 crate::verification::leaf_entries_ordered_nonoverlapping(entries@),
+                forall|j: int| 0 <= j < position ==>
+                    entries@[j].ee_block != start || crate::verification::extent_len(entries@[j]) != len,
             decreases entries@.len() - position,
         )
     )]
@@ -947,12 +908,7 @@ fn initialize_prepared_leaf_entry(
         if extent.ee_block == start && extent.len() == len {
             #[cfg(verus_only)]
             proof! {
-                assert(0 <= (position as int));
-                assert((position as int) < entries@.len());
-                assert(entries@[position as int] == extent);
                 assert(crate::verification::leaf_entry_valid(entries@[position as int]));
-                assert(crate::verification::leaf_entry_valid(extent));
-                assert(crate::verification::extent_end_representable(extent));
             }
             let initialized = initialize_prepared_extent(extent, start, len);
             return (position, initialized);
@@ -1022,3 +978,40 @@ fn initialize_prepared_extent(
     }
     Ok(initialized)
 }
+
+#[cfg(verus_only)]
+verus! {
+
+/// Only record starts are packed into 48 bits. A split can keep the last
+/// representable start even if the last block of that record is higher.
+pub(crate) fn witness_rewrite_physical_starts() {
+    let max = 0x0000_FFFF_FFFF_FFFFu64;
+    let base = max - 2;
+    let original = Ext4Extent::new(4, base, 0x8004);
+    proof {
+        crate::verification::lemma_constructed_physical_start(original, base);
+    }
+    let mode = SplitMode::PrepareUnwrittenWrite;
+    let split = rewrite_leaf_extents(original, 5, 1, mode);
+    let suffix = rewrite_leaf_extents(original, 6, 2, mode);
+    let invalid_right = rewrite_leaf_extents(original, 6, 1, mode);
+    let invalid_middle = rewrite_leaf_extents(original, 7, 1, mode);
+    proof {
+        assert(invalid_right is Err && invalid_middle is Err);
+        assert(split is Ok);
+        assert(suffix is Ok);
+        if let Ok(parts) = &split {
+            assert(parts@.len() == 3);
+            assert(crate::verification::rewrite_segment_at(parts@, original, 5, 1, mode, 2));
+            assert(crate::verification::extent_physical_start(parts@[2]) == max);
+            assert(crate::verification::extent_len(parts@[2]) == 2);
+        }
+        if let Ok(parts) = &suffix {
+            assert(parts@.len() == 2);
+            assert(crate::verification::rewrite_segment_at(parts@, original, 6, 2, mode, 1));
+            assert(crate::verification::extent_physical_start(parts@[1]) == max);
+        }
+    }
+}
+
+} // verus!

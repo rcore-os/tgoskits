@@ -77,9 +77,20 @@ note = "extent_records_decode_reads_only_twelve_bytes"
 
 [[package.metadata.tgoskits.verification.properties]]
 id = "extent_node_parse_is_total"
-production = ["rsext4::extents_tree::root::ExtentTree::parse_node"]
-proofs = ["rsext4::extents_tree::verification::extent_node_parse_is_total"]
+production = [
+  "rsext4::extents_tree::root::ExtentTree::parse_node",
+  "rsext4::extents_tree::root::ExtentTree::parse_node_from_bytes",
+]
+proofs = [
+  "rsext4::extents_tree::verification::extent_node_parse_is_total",
+  "rsext4::extents_tree::verification::node_layout_valid",
+  "rsext4::extents_tree::verification::parsed_node_matches_bytes",
+]
 note = "extent_node_parse_is_total"
+witnesses = [
+  "rsext4::extents_tree::verification_witnesses::witness_parse_leaf_layout",
+  "rsext4::extents_tree::verification_witnesses::witness_parse_index_layout",
+]
 
 [[package.metadata.tgoskits.verification.properties]]
 id = "superblock_decode_reads_only_its_record"
@@ -142,6 +153,7 @@ proofs = [
   "rsext4::verification::lemma_extent_len_bound",
   "rsext4::verification::lemma_encode_len_properties",
   "rsext4::verification::lemma_constructed_physical_start",
+  "rsext4::verification::lemma_decode_encode_len",
   "rsext4::disknode::verification::extent_len_codec_matches_boundaries",
 ]
 note = "extent_format_codec"
@@ -251,19 +263,39 @@ proofs = [
   "rsext4::extents_tree::verification::node_matches_model",
   "rsext4::extents_tree::verification::model_valid",
   "rsext4::extents_tree::verification::model_find_ok",
+  "rsext4::extents_tree::coverage::lemma_model_find_flat",
 ]
 note = "extent_tree_lookup"
+witnesses = ["rsext4::extents_tree::reader_witnesses::witness_reader_paths"]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "extent_tree_block_mapping"
+production = ["rsext4::extents_tree::parse::map_block_from_node"]
+proofs = [
+  "rsext4::extents_tree::verification::node_map_exec",
+  "rsext4::extents_tree::verification::model_flat_mapping",
+  "rsext4::extents_tree::coverage::model_flat_find",
+  "rsext4::extents_tree::coverage::lemma_model_find_flat",
+]
+note = "extent_tree_block_mapping"
+witnesses = ["rsext4::extents_tree::reader_witnesses::witness_reader_paths"]
 
 [[package.metadata.tgoskits.verification.properties]]
 id = "extent_tree_range_collect"
 production = ["rsext4::extents_tree::parse::collect_runs_in_node_model"]
 proofs = [
+  "rsext4::extents_tree::collect_verification::node_collect_exec",
+  "rsext4::extents_tree::collect_verification::node_collect_children_exec",
+  "rsext4::extents_tree::collect_verification::node_collect_child_exec",
+  "rsext4::extents_tree::collect_verification::lemma_collect_children_error_prefix",
+  "rsext4::extents_tree::collect_verification::lemma_collect_model",
   "rsext4::extents_tree::verification::model_collect_runs",
-  "rsext4::extents_tree::verification::model_collect_children_prefix",
   "rsext4::extents_tree::verification::clipped_runs",
-  "rsext4::extents_tree::verification::clipped_run_value",
+  "rsext4::extents_tree::coverage::model_flat_collect",
+  "rsext4::extents_tree::coverage::lemma_model_collect_flat",
 ]
 note = "extent_tree_range_collect"
+witnesses = ["rsext4::extents_tree::reader_witnesses::witness_reader_paths"]
 
 [[package.metadata.tgoskits.verification.properties]]
 id = "extent_prepare_mode"
@@ -303,6 +335,7 @@ proofs = [
   "rsext4::verification::lemma_rewrite_mapping_preserved",
 ]
 note = "extent_leaf_rewrite"
+witnesses = ["rsext4::extents_tree::convert::witness_rewrite_physical_starts"]
 
 [[package.metadata.tgoskits.verification.properties]]
 id = "extent_prepared_finish"
@@ -333,5 +366,8 @@ proofs = [
   "rsext4::verification::lemma_encode_len_properties",
   "rsext4::verification::lemma_merge_raw_len",
   "rsext4::verification::lemma_merge_mapping_preserved",
+  "rsext4::extents_tree::merge_verification::leaf_blocks",
+  "rsext4::extents_tree::merge_verification::lemma_merge_leaf_blocks",
+  "rsext4::extents_tree::merge_verification::lemma_insert_merged_blocks",
 ]
 note = "extent_adjacent_merge"

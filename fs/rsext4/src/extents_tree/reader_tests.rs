@@ -254,6 +254,14 @@ fn extent_tree_reader_lookup_paths() {
         Some(Ext4Extent::new(8, 50, 2)),
     );
     check_find(&mut tree, &mut reader, &root, u32::MAX, None);
+    assert_eq!(
+        tree.map_block_with_reader(&mut reader, BEFORE_FIRST_KEY_BLOCK),
+        Ok(ExtentBlockMapping::Hole),
+    );
+    assert_eq!(
+        tree.map_block_with_reader(&mut reader, NEXT_SUBTREE_BLOCK),
+        Ok(ExtentBlockMapping::Initialized(AbsoluteBN::new(50))),
+    );
 }
 
 #[test]
@@ -389,10 +397,11 @@ fn extent_tree_reader_failure_propagation() {
         Some(Ext4Extent::new(6, 40, 0x8002)),
     );
     let mut left_out = Vec::new();
-    assert!(
-        tree.collect_runs_in_node(&mut fail_leaf1, &root, 3, 8, &mut left_out)
-            .is_err()
+    assert_eq!(
+        tree.collect_runs_in_node(&mut fail_leaf1, &root, 3, 8, &mut left_out),
+        Err(Ext4Error::io().with_operation("test:injected_read")),
     );
+    assert_eq!(left_out, [expected_run(3, 31, 2)]);
     check_collect(
         &tree,
         &mut fail_leaf1,
@@ -409,5 +418,8 @@ fn extent_tree_reader_mapping_failure() {
     let mut inode = tree_inode();
     let mut tree = ExtentTree::new(&mut inode, NODE_BYTES);
     let mut reader = AlwaysFailReader;
-    assert!(tree.map_block_with_reader(&mut reader, 8).is_err());
+    assert_eq!(
+        tree.map_block_with_reader(&mut reader, 8),
+        Err(Ext4Error::io().with_operation("test:injected_read")),
+    );
 }

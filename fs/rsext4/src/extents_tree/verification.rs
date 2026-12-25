@@ -3,7 +3,7 @@
 use vstd::prelude::*;
 
 #[cfg(verus_only)]
-use super::{ExtentNode, ExtentRun};
+use super::{ExtentBlockMapping, ExtentNode, ExtentRun, coverage};
 #[cfg(verus_only)]
 use crate::Ext4Result;
 #[cfg(verus_only)]
@@ -396,6 +396,63 @@ where
     }
 }
 
+/// Classifies a successful lookup without treating an unwritten extent as a hole.
+pub(crate) open spec fn resolved_mapping(
+    lblock: u32,
+    found: Option<Ext4Extent>,
+    mapping: ExtentBlockMapping,
+) -> bool {
+    match found {
+        Some(extent) => crate::verification::extent_mapping_is(extent, lblock, mapping),
+        None => mapping == ExtentBlockMapping::Hole,
+    }
+}
+
+/// Maps a successful lookup or preserves its exact error.
+pub(crate) open spec fn mapping_from_lookup(
+    lblock: u32,
+    found: Ext4Result<Option<Ext4Extent>>,
+    result: Ext4Result<ExtentBlockMapping>,
+) -> bool {
+    match found {
+        Ok(opt) => match result {
+            Ok(mapping) => resolved_mapping(lblock, opt, mapping),
+            Err(_) => false,
+        },
+        Err(err) => result == Err(err),
+    }
+}
+
+/// Observed mapping and reader state come from the selected lookup path.
+#[verifier::prophetic]
+pub(crate) open spec fn node_map_exec<C, F>(
+    read: &F,
+    node: &ExtentNode,
+    lblock: u32,
+    state: C,
+    state_out: C,
+    result: Ext4Result<ExtentBlockMapping>,
+) -> bool
+where
+    F: Fn(C, Ext4ExtentIdx, u16) -> (C, Ext4Result<ExtentNode>),
+{
+    exists|found: Ext4Result<Option<Ext4Extent>>|
+        #[trigger] node_find_exec(read, node, node_fuel(node), lblock, state, state_out, found)
+            && mapping_from_lookup(lblock, found, result)
+}
+
+/// Three-state mapping against all leaves, independently of index selection.
+pub(crate) open spec fn model_flat_mapping(
+    model: ExtentTreeModel,
+    fuel: nat,
+    lblock: u32,
+    mapping: ExtentBlockMapping,
+) -> bool {
+    exists|found: Option<Ext4Extent>|
+        #[trigger] coverage::model_flat_find(model, fuel, lblock, found)
+            && resolved_mapping(lblock, found, mapping)
+}
+
 /// The single initialized run produced by clipping one leaf extent.
 pub(crate) open spec fn clipped_run_value(
     ext: Ext4Extent,
@@ -644,8 +701,13 @@ pub(crate) open spec fn rewrite_leaf_entry_result(
     mode: crate::extents_tree::SplitMode,
     result: crate::Ext4Result<alloc::vec::Vec<Ext4Extent>>,
 ) -> bool {
-    result is Ok ==> 0 <= index < entries.len()
-        && crate::verification::rewrite_leaf_result(entries[index as int], start, len, mode, result)
+    &&& index <= entries.len()
+    &&& forall|j: int| 0 <= j < index ==> !crate::verification::extent_maps_block(entries[j], start)
+    &&& if index == entries.len() {
+        result is Err
+    } else {
+        crate::verification::rewrite_leaf_result(entries[index as int], start, len, mode, result)
+    }
 }
 
 /// Result of selecting and finishing one prepared leaf entry at a call site.
@@ -656,13 +718,17 @@ pub(crate) open spec fn initialize_prepared_leaf_entry_result(
     len: u32,
     result: crate::Ext4Result<Ext4Extent>,
 ) -> bool {
-    result is Ok ==> 0 <= index < entries.len()
-        && crate::verification::initialize_prepared_result(
-            entries[index as int],
-            start,
-            len,
-            result,
-        )
+    &&& index <= entries.len()
+    &&& forall|j: int| 0 <= j < index ==>
+        entries[j].ee_block != start || crate::verification::extent_len(entries[j]) != len
+    &&& if index == entries.len() {
+        result is Err
+    } else {
+        let selected = entries[index as int];
+        &&& selected.ee_block == start
+        &&& crate::verification::extent_len(selected) == len
+        &&& crate::verification::initialize_prepared_result(selected, start, len, result)
+    }
 }
 
 /// Number of entries stored in a parsed extent-tree node.
@@ -800,12 +866,25 @@ pub open spec fn accepted_parse_node_valid(node: &ExtentNode, capacity: int) -> 
     }
 }
 
+/// Every accepted node retains the header and the entries decoded from its bytes.
+pub open spec fn parsed_node_matches_bytes(bytes: Seq<u8>, node: &ExtentNode) -> bool {
+    match node {
+        ExtentNode::Leaf { header, entries } => *header == decoded_header(bytes)
+            && forall|i: int| 0 <= i < entries@.len()
+                ==> entries@[i] == decoded_leaf_extent(bytes, 12 + 12 * i),
+        ExtentNode::Index { header, entries } => *header == decoded_header(bytes)
+            && forall|i: int| 0 <= i < entries@.len()
+                ==> entries@[i] == decoded_index_entry(bytes, 12 + 12 * i),
+    }
+}
+
 /// Contract of `ExtentTree::parse_node`.
 pub open spec fn parse_node_ensures(bytes: Seq<u8>, ret: Result<ExtentNode, crate::error::Ext4Error>) -> bool {
     match ret {
         Ok(node) => {
             let capacity = if bytes.len() >= 12 { (bytes.len() - 12) / 12 } else { 0 };
             &&& accepted_parse_node_valid(&node, capacity)
+            &&& parsed_node_matches_bytes(bytes, &node)
             &&& node_layout_valid(bytes)
         }
         Err(_) => !node_layout_valid(bytes),
@@ -839,6 +918,7 @@ pub proof fn extent_node_parse_is_total(
             Ok(node) => {
                 let capacity = if bytes.len() >= 12 { (bytes.len() - 12) / 12 } else { 0 };
                 &&& accepted_parse_node_valid(&node, capacity)
+                &&& parsed_node_matches_bytes(bytes, &node)
                 &&& node_layout_valid(bytes)
             }
             Err(_) => !node_layout_valid(bytes),

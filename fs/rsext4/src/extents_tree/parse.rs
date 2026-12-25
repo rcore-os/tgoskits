@@ -2,12 +2,21 @@
 use vstd::prelude::*;
 
 use super::*;
+#[cfg(verus_only)]
+use super::{coverage, verification as tree_spec};
 use crate::blockdev::MetadataBlockRead;
 
 /// Mutable reader state threaded through model-verified extent-tree traversal.
 struct NodeReadState<'tree, 'dev, 'inode, R: MetadataBlockRead> {
     tree: &'tree ExtentTree<'inode>,
     dev: &'dev mut R,
+}
+
+impl<R: MetadataBlockRead> NodeReadState<'_, '_, '_, R> {
+    fn read(self, index: Ext4ExtentIdx, depth: u16) -> (Self, Ext4Result<ExtentNode>) {
+        let child = self.tree.read_child_node(&mut *self.dev, &index, depth);
+        (self, child)
+    }
 }
 
 /// Contiguous mapping of logical blocks to an initialized physical run.
@@ -325,6 +334,10 @@ fn child_index_range(entries: &[Ext4ExtentIdx], index: usize) -> (u32, u32) {
                 ret.0,
                 ret.1,
             ),
+            match ret.1 {
+                Ok(Some(extent)) => crate::verification::extent_maps_block(extent, lblock),
+                _ => true,
+            },
             forall|model: crate::extents_tree::verification::ExtentTreeModel|
                 crate::extents_tree::verification::node_matches_model(node, model)
                     && crate::extents_tree::verification::model_valid(model)
@@ -660,32 +673,75 @@ where
     }
 }
 
-/// Production adapter that lazily reads one child through the callback core.
-fn find_in_node_callback<'tree, 'dev, 'inode, R: MetadataBlockRead>(
-    tree: &'tree ExtentTree<'inode>,
-    dev: &'dev mut R,
+/// Resolves a validated root through the same lazy lookup used by `find_extent`.
+#[cfg_attr(
+    feature = "verus",
+    verus_spec(
+        ret => requires
+            exists|model: tree_spec::ExtentTreeModel|
+                #[trigger] tree_spec::node_matches_model(node, model)
+                    && tree_spec::model_valid(model)
+                    && tree_spec::reads_children_of(read, model, tree_spec::node_fuel(node)),
+        ensures
+            #[verifier::proof_note("extent_tree_block_mapping")]
+            tree_spec::node_map_exec(read, node, lblock, state, ret.0, ret.1),
+            #[verifier::proof_note("extent_tree_block_mapping")]
+            forall|model: tree_spec::ExtentTreeModel|
+                #[trigger] tree_spec::node_matches_model(node, model)
+                    && tree_spec::model_valid(model)
+                    && tree_spec::reads_children_of(read, model, tree_spec::node_fuel(node))
+                    ==> match ret.1 {
+                        Ok(mapping) => tree_spec::model_flat_mapping(
+                            model, tree_spec::node_fuel(node), lblock, mapping,
+                        ),
+                        Err(_) => true,
+                    },
+    )
+)]
+pub(super) fn map_block_from_node<C, F>(
     node: &ExtentNode,
     lblock: u32,
-) -> Ext4Result<Option<Ext4Extent>> {
-    let state = NodeReadState { tree, dev };
-    let read = |state: NodeReadState<'tree, 'dev, 'inode, R>,
-                index: Ext4ExtentIdx,
-                depth: u16|
-     -> (
-        NodeReadState<'tree, 'dev, 'inode, R>,
-        Ext4Result<ExtentNode>,
-    ) {
-        let child = state.tree.read_child_node(&mut *state.dev, &index, depth);
-        (state, child)
+    state: C,
+    read: &F,
+) -> (C, Ext4Result<ExtentBlockMapping>)
+where
+    F: Fn(C, Ext4ExtentIdx, u16) -> (C, Ext4Result<ExtentNode>),
+{
+    let (state_out, found) = find_in_node_model(node, lblock, state, read);
+    let result = match found {
+        Ok(Some(extent)) => map_extent_block(&extent, lblock),
+        Ok(None) => Ok(ExtentBlockMapping::Hole),
+        Err(err) => Err(err),
     };
-    let (_, result) = find_in_node_model(node, lblock, state, &read);
-    result
+    #[cfg(verus_only)]
+    proof! {
+        let fuel = tree_spec::node_fuel(node);
+        assert(tree_spec::mapping_from_lookup(lblock, found, result));
+        assert(tree_spec::node_map_exec(read, node, lblock, state, state_out, result));
+        if let Ok(mapping) = result {
+            assert forall|model: tree_spec::ExtentTreeModel|
+                #[trigger] tree_spec::node_matches_model(node, model)
+                    && tree_spec::model_valid(model)
+                    && tree_spec::reads_children_of(read, model, fuel)
+                    implies tree_spec::model_flat_mapping(model, fuel, lblock, mapping) by {
+                match found {
+                    Ok(opt) => {
+                        assert(tree_spec::model_depth(model) + 1 == fuel);
+                        assert(tree_spec::model_find_ok(model, fuel, lblock, opt));
+                        coverage::lemma_model_find_flat(model, fuel, lblock, opt);
+                        assert(tree_spec::resolved_mapping(lblock, opt, mapping));
+                    }
+                    Err(_) => assert(false),
+                }
+            };
+        }
+    }
+    (state_out, result)
 }
 
 /// Recursive range collection driven by a callback. Child reads stay lazy and
 /// in order, children pruned by the query range are skipped without any read,
-/// and a failed read terminates the walk with its original error and the state
-/// returned by that read.
+/// and a failed read keeps its original error, reader state and output prefix.
 #[cfg_attr(
     feature = "verus",
     verus_spec(
@@ -700,15 +756,20 @@ fn find_in_node_callback<'tree, 'dev, 'inode, R: MetadataBlockRead>(
                     ),
         ensures
             #[verifier::proof_note("extent_tree_range_collect")]
+            crate::extents_tree::collect_verification::node_collect_exec(
+                read, node, crate::extents_tree::verification::node_fuel(node), start_lbn, end_lbn,
+                (state, old(out)@), (ret.0, final(out)@), ret.1,
+            ),
+            ret.1 is Ok ==> ret.1 == Ok(()),
             forall|model: crate::extents_tree::verification::ExtentTreeModel|
-                crate::extents_tree::verification::node_matches_model(node, model)
+                #[trigger] crate::extents_tree::verification::node_matches_model(node, model)
                     && crate::extents_tree::verification::model_valid(model)
                     && crate::extents_tree::verification::reads_children_of(
                         read,
                         model,
                         crate::extents_tree::verification::node_fuel(node),
                     ) ==> match ret.1 {
-                    Ok(()) => final(out)@ == old(out)@ + crate::extents_tree::verification::model_collect_runs(
+                    Ok(()) => final(out)@ == old(out)@ + coverage::model_flat_collect(
                         model,
                         crate::extents_tree::verification::node_fuel(node),
                         start_lbn,
@@ -716,15 +777,10 @@ fn find_in_node_callback<'tree, 'dev, 'inode, R: MetadataBlockRead>(
                     ),
                     Err(_) => true,
                 },
-            start_lbn > end_lbn ==> ret.1 is Ok && ret.0 == state && final(out)@ == old(out)@,
-            ret.1 is Err ==> exists|state_in: C, entry: Ext4ExtentIdx, depth: u16, state1: C, err: crate::error::Ext4Error|
-                #[trigger] read.ensures((state_in, entry, depth), (state1, crate::Ext4Result::Err(err)))
-                    && ret.0 == state1
-                    && ret.1 == crate::Ext4Result::Err(err),
         decreases crate::extents_tree::verification::node_header_depth(node)
     )
 )]
-fn collect_runs_in_node_model<C, F>(
+pub(super) fn collect_runs_in_node_model<C, F>(
     node: &ExtentNode,
     start_lbn: u32,
     end_lbn: u32,
@@ -735,11 +791,39 @@ fn collect_runs_in_node_model<C, F>(
 where
     F: Fn(C, Ext4ExtentIdx, u16) -> (C, Ext4Result<ExtentNode>),
 {
+    #[cfg(verus_only)]
+    use super::{collect_verification as collect, verification as model};
+
     if start_lbn > end_lbn {
+        #[cfg(verus_only)]
+        proof! {
+            let fuel = model::node_fuel(node);
+            assert(old(out)@ + Seq::<ExtentRun>::empty() =~= old(out)@);
+            assert forall|m: model::ExtentTreeModel|
+                #[trigger] model::node_matches_model(node, m)
+                    && model::model_valid(m)
+                    && model::reads_children_of(read, m, fuel)
+                implies old(out)@ == old(out)@ + coverage::model_flat_collect(m, fuel, start_lbn, end_lbn)
+            by {
+                assert(model::model_depth(m) + 1 == fuel);
+                coverage::lemma_model_collect_flat(m, fuel, start_lbn, end_lbn);
+            };
+        }
         return (state, Ok(()));
     }
-    match node {
+    #[cfg(verus_only)]
+    proof_decl! {
+        let ghost compatible = choose|m: model::ExtentTreeModel|
+            #[trigger] model::node_matches_model(node, m)
+                && model::model_valid(m)
+                && model::reads_children_of(read, m, model::node_fuel(node));
+    }
+    let cursor = match node {
         ExtentNode::Leaf { entries, .. } => {
+            #[cfg(verus_only)]
+            proof! {
+                assert(crate::verification::leaf_entries_ordered_nonoverlapping(entries@));
+            }
             let mut index = 0usize;
             #[cfg_attr(
                 all(feature = "verus", verus_only),
@@ -747,32 +831,8 @@ where
                     invariant
                         0 <= index <= entries@.len(),
                         start_lbn <= end_lbn,
-                        exists|m: crate::extents_tree::verification::ExtentTreeModel|
-                            #[trigger] crate::extents_tree::verification::node_matches_model(node, m)
-                                && crate::extents_tree::verification::model_valid(m)
-                                && crate::extents_tree::verification::reads_children_of(
-                                    read,
-                                    m,
-                                    crate::extents_tree::verification::node_fuel(node),
-                                ),
-                        forall|m: crate::extents_tree::verification::ExtentTreeModel|
-                            #[trigger] crate::extents_tree::verification::node_matches_model(node, m)
-                                && crate::extents_tree::verification::model_valid(m)
-                                && crate::extents_tree::verification::reads_children_of(
-                                    read,
-                                    m,
-                                    crate::extents_tree::verification::node_fuel(node),
-                                ) ==> match m {
-                                crate::extents_tree::verification::ExtentTreeModel::Leaf {
-                                    extents,
-                                    ..
-                                } => extents == entries@
-                                    && crate::verification::leaf_entries_ordered_nonoverlapping(
-                                        extents,
-                                    ),
-                                _ => false,
-                            },
-                        out@ == old(out)@ + crate::extents_tree::verification::clipped_runs_prefix(
+                        crate::verification::leaf_entries_ordered_nonoverlapping(entries@),
+                        out@ == old(out)@ + model::clipped_runs_prefix(
                             entries@,
                             start_lbn,
                             end_lbn,
@@ -784,136 +844,38 @@ where
             while index < entries.len() {
                 let ext = &entries[index];
                 let clipped = clip_initialized_run(ext, start_lbn, end_lbn);
+                #[cfg(verus_only)]
+                proof! {
+                    assert(crate::verification::leaf_entry_valid(entries@[index as int]));
+                }
                 match clipped {
                     Ok(Some(run)) => {
                         #[cfg(verus_only)]
                         proof! {
-                            let model = choose|model: crate::extents_tree::verification::ExtentTreeModel|
-                                #[trigger] crate::extents_tree::verification::node_matches_model(node, model)
-                                    && crate::extents_tree::verification::model_valid(model)
-                                    && crate::extents_tree::verification::reads_children_of(
-                                        read,
-                                        model,
-                                        crate::extents_tree::verification::node_fuel(node),
-                                    );
-                            assert(crate::extents_tree::verification::node_matches_model(node, model));
-                            assert(crate::extents_tree::verification::model_valid(model));
-                            match model {
-                                crate::extents_tree::verification::ExtentTreeModel::Leaf {
-                                    extents,
-                                    ..
-                                } => {
-                                    assert(extents == entries@);
-                                    assert(crate::verification::leaf_entries_ordered_nonoverlapping(
-                                        extents,
-                                    ));
-                                    assert(crate::verification::leaf_entry_valid(entries@[index as int]));
-                                    crate::extents_tree::verification::lemma_clipped_run_value_some(
-                                        entries@[index as int],
-                                        start_lbn,
-                                        end_lbn,
-                                        run,
-                                    );
-                                    assert(crate::extents_tree::verification::clipped_run_value(
-                                        entries@[index as int],
-                                        start_lbn,
-                                        end_lbn,
-                                    ) == Some(run));
-                                    assert(
-                                        (
-                                            old(out)@ + crate::extents_tree::verification::clipped_runs_prefix(
-                                                entries@,
-                                                start_lbn,
-                                                end_lbn,
-                                                index as nat,
-                                            )
-                                        ).push(run) =~= old(out)@ + crate::extents_tree::verification::clipped_runs_prefix(
-                                            entries@,
-                                            start_lbn,
-                                            end_lbn,
-                                            (index + 1) as nat,
-                                        )
-                                    );
-                                }
-                                _ => {
-                                    assert(false);
-                                }
-                            }
+                            model::lemma_clipped_run_value_some(
+                                entries@[index as int], start_lbn, end_lbn, run,
+                            );
+                            let prefix = model::clipped_runs_prefix(
+                                entries@, start_lbn, end_lbn, index as nat,
+                            );
+                            assert((old(out)@ + prefix).push(run)
+                                =~= old(out)@ + prefix.push(run));
                         }
                         out.push(run);
                     }
                     Ok(None) => {
                         #[cfg(verus_only)]
                         proof! {
-                            let model = choose|model: crate::extents_tree::verification::ExtentTreeModel|
-                                #[trigger] crate::extents_tree::verification::node_matches_model(node, model)
-                                    && crate::extents_tree::verification::model_valid(model)
-                                    && crate::extents_tree::verification::reads_children_of(
-                                        read,
-                                        model,
-                                        crate::extents_tree::verification::node_fuel(node),
-                                    );
-                            assert(crate::extents_tree::verification::node_matches_model(node, model));
-                            assert(crate::extents_tree::verification::model_valid(model));
-                            match model {
-                                crate::extents_tree::verification::ExtentTreeModel::Leaf {
-                                    extents,
-                                    ..
-                                } => {
-                                    assert(extents == entries@);
-                                    assert(crate::verification::leaf_entries_ordered_nonoverlapping(
-                                        extents,
-                                    ));
-                                    assert(crate::verification::leaf_entry_valid(entries@[index as int]));
-                                    crate::extents_tree::verification::lemma_clipped_run_value_none_from_result(
-                                        entries@[index as int],
-                                        start_lbn,
-                                        end_lbn,
-                                    );
-                                    assert(crate::extents_tree::verification::clipped_run_value(
-                                        entries@[index as int],
-                                        start_lbn,
-                                        end_lbn,
-                                    ) == None);
-                                }
-                                _ => {
-                                    assert(false);
-                                }
-                            }
+                            model::lemma_clipped_run_value_none_from_result(
+                                entries@[index as int], start_lbn, end_lbn,
+                            );
                         }
                     }
                     Err(err) => {
                         #[cfg(verus_only)]
                         proof! {
-                            let model = choose|model: crate::extents_tree::verification::ExtentTreeModel|
-                                #[trigger] crate::extents_tree::verification::node_matches_model(node, model)
-                                    && crate::extents_tree::verification::model_valid(model)
-                                    && crate::extents_tree::verification::reads_children_of(
-                                        read,
-                                        model,
-                                        crate::extents_tree::verification::node_fuel(node),
-                                    );
-                            assert(crate::extents_tree::verification::node_matches_model(node, model));
-                            assert(crate::extents_tree::verification::model_valid(model));
-                            match model {
-                                crate::extents_tree::verification::ExtentTreeModel::Leaf {
-                                    extents,
-                                    ..
-                                } => {
-                                    assert(extents == entries@);
-                                    assert(crate::verification::leaf_entries_ordered_nonoverlapping(
-                                        extents,
-                                    ));
-                                    assert(crate::verification::leaf_entry_valid(entries@[index as int]));
-                                    assert(crate::verification::extent_end_representable(
-                                        entries@[index as int],
-                                    ));
-                                    assert(false);
-                                }
-                                _ => {
-                                    assert(false);
-                                }
-                            }
+                            assert(crate::verification::extent_end_representable(entries@[index as int]));
+                            assert(false);
                         }
                         return (state, Err(err));
                     }
@@ -922,60 +884,18 @@ where
             }
             #[cfg(verus_only)]
             proof! {
-                assert forall|model: crate::extents_tree::verification::ExtentTreeModel|
-                    crate::extents_tree::verification::node_matches_model(node, model)
-                        && crate::extents_tree::verification::model_valid(model)
-                        && crate::extents_tree::verification::reads_children_of(
-                            read,
-                            model,
-                            crate::extents_tree::verification::node_fuel(node),
-                        ) implies out@ == old(out)@ + crate::extents_tree::verification::model_collect_runs(
-                            model,
-                            crate::extents_tree::verification::node_fuel(node),
-                            start_lbn,
-                            end_lbn,
-                        ) by {
-                    match model {
-                        crate::extents_tree::verification::ExtentTreeModel::Leaf {
-                            extents,
-                            ..
-                        } => {
-                            assert(extents == entries@);
-                            assert(crate::extents_tree::verification::clipped_runs(extents, start_lbn, end_lbn)
-                                == crate::extents_tree::verification::clipped_runs_prefix(
-                                    extents,
-                                    start_lbn,
-                                    end_lbn,
-                                    entries@.len(),
-                                ));
-                        }
-                        _ => {
-                            assert(false);
-                        }
-                    }
-                };
+                assert(collect::node_collect_exec(
+                    read, node, model::node_fuel(node), start_lbn, end_lbn,
+                    (state, old(out)@), (state, out@), Ok(()),
+                ));
             }
-            (state, Ok(()))
+            state
         }
         ExtentNode::Index { header, entries } => {
             #[cfg(verus_only)]
             proof! {
-                let fuel = crate::extents_tree::verification::node_fuel(node);
-                let model = choose|model: crate::extents_tree::verification::ExtentTreeModel|
-                    #[trigger] crate::extents_tree::verification::node_matches_model(node, model)
-                        && crate::extents_tree::verification::model_valid(model)
-                        && crate::extents_tree::verification::reads_children_of(read, model, fuel);
-                assert(crate::extents_tree::verification::node_matches_model(node, model));
-                assert(crate::extents_tree::verification::model_valid(model));
-                assert(crate::extents_tree::verification::reads_children_of(read, model, fuel));
                 assert(header.eh_depth > 0);
-                assert(entries@.len() > 0);
                 assert(crate::verification::index_entries_strictly_increasing(entries@));
-                assert(entries@ == crate::extents_tree::verification::model_index_entries(model));
-                assert(crate::extents_tree::verification::model_index_children(model).len()
-                    == entries@.len());
-                assert(crate::extents_tree::verification::model_child_depth(model)
-                    == header.eh_depth - 1);
             }
             let mut cursor = state;
             let mut idx = 0usize;
@@ -986,130 +906,58 @@ where
                         0 <= idx <= entries@.len(),
                         start_lbn <= end_lbn,
                         header.eh_depth > 0,
-                        entries@.len() > 0,
+                        match node {
+                            ExtentNode::Index { header: h, entries: es } => h == header && es@ == entries@,
+                            _ => false,
+                        },
                         crate::verification::index_entries_strictly_increasing(entries@),
-                        exists|m: crate::extents_tree::verification::ExtentTreeModel|
-                            #[trigger] crate::extents_tree::verification::node_matches_model(node, m)
-                                && crate::extents_tree::verification::model_valid(m)
-                                && crate::extents_tree::verification::reads_children_of(
-                                    read,
-                                    m,
-                                    crate::extents_tree::verification::node_fuel(node),
-                                ),
-                        forall|m: crate::extents_tree::verification::ExtentTreeModel|
-                            #[trigger] crate::extents_tree::verification::node_matches_model(node, m)
-                                && crate::extents_tree::verification::model_valid(m)
-                                && crate::extents_tree::verification::reads_children_of(
-                                    read,
-                                    m,
-                                    crate::extents_tree::verification::node_fuel(node),
-                                ) ==> match m {
-                                crate::extents_tree::verification::ExtentTreeModel::Index {
-                                    entries: model_entries,
-                                    children: model_children,
-                                    ..
-                                } => model_entries == entries@
-                                    && model_children.len() == entries@.len()
-                                    && crate::extents_tree::verification::model_child_depth(m)
-                                        == header.eh_depth - 1,
-                                _ => false,
-                            },
-                        forall|model: crate::extents_tree::verification::ExtentTreeModel|
-                            #[trigger] crate::extents_tree::verification::node_matches_model(node, model)
-                                && crate::extents_tree::verification::model_valid(model)
-                                && crate::extents_tree::verification::reads_children_of(
-                                    read,
-                                    model,
-                                    crate::extents_tree::verification::node_fuel(node),
-                                ) ==> out@ == old(out)@ + crate::extents_tree::verification::model_collect_children_prefix(
-                                    crate::extents_tree::verification::model_index_entries(model),
-                                    crate::extents_tree::verification::model_index_children(model),
-                                    idx as nat,
-                                    crate::extents_tree::verification::model_collect_children_fuel(model),
-                                    start_lbn,
-                                    end_lbn,
-                                ),
+                        model::node_matches_model(node, compatible),
+                        model::model_valid(compatible),
+                        model::reads_children_of(read, compatible, model::node_fuel(node)),
+                        collect::node_collect_children_exec(
+                            read, node, idx as nat, model::node_fuel(node), start_lbn, end_lbn,
+                            (state, old(out)@), (cursor, out@), Ok(()),
+                        ),
                     decreases entries@.len() - idx,
                 )
             )]
             while idx < entries.len() {
                 let (child_start, child_end) = child_index_range(entries, idx);
+                #[cfg(verus_only)]
+                proof! {
+                    model::lemma_child_index_range_matches_spec(entries@, idx, child_start, child_end);
+                }
                 if child_end < start_lbn || child_start > end_lbn {
                     #[cfg(verus_only)]
                     proof! {
-                        assert(crate::verification::child_index_range_result(
-                            entries@,
-                            idx,
-                            child_start,
-                            child_end,
+                        assert(collect::node_collect_children_exec(
+                            read, node, (idx + 1) as nat, model::node_fuel(node), start_lbn, end_lbn,
+                            (state, old(out)@), (cursor, out@), Ok(()),
                         ));
-                        crate::extents_tree::verification::lemma_child_index_range_matches_spec(
-                            entries@,
-                            idx,
-                            child_start,
-                            child_end,
-                        );
-                        assert forall|model: crate::extents_tree::verification::ExtentTreeModel|
-                            #[trigger] crate::extents_tree::verification::node_matches_model(node, model)
-                                && crate::extents_tree::verification::model_valid(model)
-                                && crate::extents_tree::verification::reads_children_of(
-                                    read,
-                                    model,
-                                    crate::extents_tree::verification::node_fuel(node),
-                                ) implies out@ == old(out)@ + crate::extents_tree::verification::model_collect_children_prefix(
-                                    crate::extents_tree::verification::model_index_entries(model),
-                                    crate::extents_tree::verification::model_index_children(model),
-                                    (idx + 1) as nat,
-                                    crate::extents_tree::verification::model_collect_children_fuel(model),
-                                    start_lbn,
-                                    end_lbn,
-                                ) by {
-                            match model {
-                                crate::extents_tree::verification::ExtentTreeModel::Index {
-                                    entries: model_entries,
-                                    children: model_children,
-                                    ..
-                                } => {
-                                    assert(model_entries == entries@);
-                                    assert(model_children.len() == entries@.len());
-                                    assert(crate::extents_tree::verification::child_range_spec(
-                                        model_entries,
-                                        idx as int,
-                                    ) == (child_start, child_end));
-                                }
-                                _ => {
-                                    assert(false);
-                                }
-                            }
-                        };
                     }
                     idx += 1;
                     continue;
                 }
+
                 let depth = header.eh_depth - 1;
                 #[cfg(verus_only)]
+                proof_decl! {
+                    let ghost runs_before_child = out@;
+                    let ghost cursor_before = cursor;
+                }
+                #[cfg(verus_only)]
                 proof! {
-                    let fuel = crate::extents_tree::verification::node_fuel(node);
-                    let model = choose|model: crate::extents_tree::verification::ExtentTreeModel|
-                        #[trigger] crate::extents_tree::verification::node_matches_model(node, model)
-                            && crate::extents_tree::verification::model_valid(model)
-                            && crate::extents_tree::verification::reads_children_of(read, model, fuel);
-                    assert(crate::extents_tree::verification::node_matches_model(node, model));
-                    assert(crate::extents_tree::verification::model_valid(model));
-                    assert(crate::extents_tree::verification::reads_children_of(read, model, fuel));
-                    assert(entries@ == crate::extents_tree::verification::model_index_entries(model));
-                    assert(crate::extents_tree::verification::model_index_children(model).len()
-                        == entries@.len());
-                    assert(crate::extents_tree::verification::model_child_depth(model) == depth);
-                    crate::extents_tree::verification::lemma_child_read_requires(
-                        read,
-                        model,
-                        idx as int,
-                        fuel,
-                        cursor,
+                    assert(runs_before_child == out@);
+                    assert(collect::node_collect_children_exec(
+                        read, node, idx as nat, model::node_fuel(node), start_lbn, end_lbn,
+                        (state, old(out)@), (cursor, runs_before_child), Ok(()),
+                    ));
+                }
+                #[cfg(verus_only)]
+                proof! {
+                    model::lemma_child_read_requires(
+                        read, compatible, idx as int, model::node_fuel(node), cursor,
                     );
-                    assert(crate::extents_tree::verification::model_index_entry(model, idx as int)
-                        == entries@[idx as int]);
                     assert(read.requires((cursor, entries@[idx as int], depth)));
                 }
                 let (cursor1, child_res) = read(cursor, entries[idx], depth);
@@ -1118,231 +966,97 @@ where
                     Err(err) => {
                         #[cfg(verus_only)]
                         proof! {
-                            assert(exists|state_in: C, entry: Ext4ExtentIdx, depth2: u16, state_out: C, err2: crate::error::Ext4Error|
-                                #[trigger] read.ensures((state_in, entry, depth2), (state_out, crate::Ext4Result::<ExtentNode>::Err(err2)))
-                                    && cursor1 == state_out
-                                    && crate::Ext4Result::<()>::Err(err) == crate::Ext4Result::<()>::Err(err2));
+                            collect::lemma_collect_visited(
+                                read, node, idx as nat, start_lbn, end_lbn,
+                                (state, old(out)@), (cursor, runs_before_child),
+                                (cursor1, Err(err)), (cursor1, out@), Err(err),
+                            );
+                            collect::lemma_collect_children_error_prefix(
+                                read, node, (idx + 1) as nat, entries@.len(), start_lbn, end_lbn,
+                                (state, old(out)@), (cursor1, out@), err,
+                            );
+                            assert(collect::node_collect_exec(
+                                read, node, model::node_fuel(node), start_lbn, end_lbn,
+                                (state, old(out)@), (cursor1, out@), Err(err),
+                            ));
                         }
                         return (cursor1, Err(err));
                     }
                 };
                 #[cfg(verus_only)]
                 proof! {
-                    let fuel = crate::extents_tree::verification::node_fuel(node);
-                    let model = choose|model: crate::extents_tree::verification::ExtentTreeModel|
-                        #[trigger] crate::extents_tree::verification::node_matches_model(node, model)
-                            && crate::extents_tree::verification::model_valid(model)
-                            && crate::extents_tree::verification::reads_children_of(read, model, fuel);
-                    assert(crate::extents_tree::verification::reads_children_of(read, model, fuel));
-                    assert(entries@ == crate::extents_tree::verification::model_index_entries(model));
-                    assert(crate::extents_tree::verification::model_index_children(model).len()
-                        == entries@.len());
-                    assert(crate::extents_tree::verification::model_child_depth(model) == depth);
                     assert(read.ensures(
                         (cursor, entries@[idx as int], depth),
-                        (cursor1, crate::Ext4Result::Ok(child)),
+                        (cursor1, Ok(child)),
                     ));
-                    assert(crate::extents_tree::verification::model_index_entry(model, idx as int)
-                        == entries@[idx as int]);
-                    crate::extents_tree::verification::lemma_child_read_ok(
-                        read,
-                        model,
-                        idx as int,
-                        fuel,
-                        cursor,
-                        cursor1,
-                        child,
+                    let fuel = model::node_fuel(node);
+                    model::lemma_child_read_ok(
+                        read, compatible, idx as int, fuel, cursor, cursor1, child,
                     );
-                    let child_model = crate::extents_tree::verification::model_index_child(
-                        model,
-                        idx as int,
+                    let child_model = model::model_index_child(compatible, idx as int);
+                    assert(model::node_matches_model(&child, child_model));
+                    assert(model::node_fuel(&child) == (fuel - 1) as nat);
+                    assert(exists|m: model::ExtentTreeModel|
+                        #[trigger] model::node_matches_model(&child, m)
+                            && model::model_valid(m)
+                            && model::reads_children_of(read, m, model::node_fuel(&child)));
+                }
+                let (cursor2, result) = collect_runs_in_node_model(
+                    &child, start_lbn, end_lbn, cursor1, &mut *out, read,
+                );
+                #[cfg(verus_only)]
+                proof! {
+                    collect::lemma_collect_visited(
+                        read, node, idx as nat, start_lbn, end_lbn,
+                        (state, old(out)@), (cursor_before, runs_before_child),
+                        (cursor1, Ok(child)), (cursor2, out@), result,
                     );
-                    assert(crate::extents_tree::verification::node_matches_model(&child, child_model));
-                    assert(crate::extents_tree::verification::model_valid(child_model));
-                    assert(crate::extents_tree::verification::reads_children_of(
-                        read,
-                        child_model,
-                        (fuel - 1) as nat,
-                    ));
-                    assert(crate::extents_tree::verification::node_header_depth(&child) == depth);
-                    assert(crate::extents_tree::verification::node_fuel(&child) == (fuel - 1) as nat);
-                    assert(crate::extents_tree::verification::node_header_depth(&child)
-                        < crate::extents_tree::verification::node_header_depth(node));
-                    assert(exists|m: crate::extents_tree::verification::ExtentTreeModel|
-                        #[trigger] crate::extents_tree::verification::node_matches_model(&child, m)
-                            && crate::extents_tree::verification::model_valid(m)
-                            && crate::extents_tree::verification::reads_children_of(
-                                read,
-                                m,
-                                crate::extents_tree::verification::node_fuel(&child),
-                            ));
                 }
-                let (cursor2, result) =
-                    collect_runs_in_node_model(&child, start_lbn, end_lbn, cursor1, out, read);
-                match result {
-                    Ok(()) => {
-                        #[cfg(verus_only)]
-                        proof! {
-                            assert(crate::verification::child_index_range_result(
-                                entries@,
-                                idx,
-                                child_start,
-                                child_end,
-                            ));
-                            crate::extents_tree::verification::lemma_child_index_range_matches_spec(
-                                entries@,
-                                idx,
-                                child_start,
-                                child_end,
-                            );
-                            assert forall|model: crate::extents_tree::verification::ExtentTreeModel|
-                                #[trigger] crate::extents_tree::verification::node_matches_model(node, model)
-                                    && crate::extents_tree::verification::model_valid(model)
-                                    && crate::extents_tree::verification::reads_children_of(
-                                        read,
-                                        model,
-                                        crate::extents_tree::verification::node_fuel(node),
-                                    ) implies out@ == old(out)@ + crate::extents_tree::verification::model_collect_children_prefix(
-                                        crate::extents_tree::verification::model_index_entries(model),
-                                        crate::extents_tree::verification::model_index_children(model),
-                                        (idx + 1) as nat,
-                                        crate::extents_tree::verification::model_collect_children_fuel(model),
-                                        start_lbn,
-                                        end_lbn,
-                                    ) by {
-                                match model {
-                                    crate::extents_tree::verification::ExtentTreeModel::Index {
-                                        entries: model_entries,
-                                        children: model_children,
-                                        ..
-                                    } => {
-                                        assert(model_entries == entries@);
-                                        assert(model_children.len() == entries@.len());
-                                        assert(crate::extents_tree::verification::child_range_spec(
-                                            model_entries,
-                                            idx as int,
-                                        ) == (child_start, child_end));
-                                        assert(crate::extents_tree::verification::model_child_depth(model)
-                                            == depth);
-                                        assert(read.ensures(
-                                            (cursor, entries@[idx as int], depth),
-                                            (cursor1, crate::Ext4Result::Ok(child)),
-                                        ));
-                                        assert(crate::extents_tree::verification::model_index_entry(
-                                            model,
-                                            idx as int,
-                                        ) == entries@[idx as int]);
-                                        crate::extents_tree::verification::lemma_child_read_ok(
-                                            read,
-                                            model,
-                                            idx as int,
-                                            crate::extents_tree::verification::node_fuel(node),
-                                            cursor,
-                                            cursor1,
-                                            child,
-                                        );
-                                        let child_model =
-                                            crate::extents_tree::verification::model_index_child(
-                                                model,
-                                                idx as int,
-                                            );
-                                        assert(crate::extents_tree::verification::node_matches_model(
-                                            &child,
-                                            child_model,
-                                        ));
-                                        assert(crate::extents_tree::verification::model_valid(
-                                            child_model,
-                                        ));
-                                        assert(crate::extents_tree::verification::reads_children_of(
-                                            read,
-                                            child_model,
-                                            (crate::extents_tree::verification::node_fuel(node) - 1) as nat,
-                                        ));
-                                        assert(crate::extents_tree::verification::node_fuel(&child)
-                                            == (crate::extents_tree::verification::node_fuel(node) - 1) as nat);
-                                        assert(crate::extents_tree::verification::node_fuel(&child)
-                                            == crate::extents_tree::verification::model_collect_children_fuel(model));
-                                    }
-                                    _ => {
-                                        assert(false);
-                                    }
-                                }
-                            };
-                        }
-                        cursor = cursor2;
+                if let Err(err) = result {
+                    #[cfg(verus_only)]
+                    proof! {
+                        collect::lemma_collect_children_error_prefix(
+                            read, node, (idx + 1) as nat, entries@.len(), start_lbn, end_lbn,
+                            (state, old(out)@), (cursor2, out@), err,
+                        );
+                        assert(collect::node_collect_exec(
+                            read, node, model::node_fuel(node), start_lbn, end_lbn,
+                            (state, old(out)@), (cursor2, out@), Err(err),
+                        ));
                     }
-                    Err(err) => {
-                        #[cfg(verus_only)]
-                        proof! {
-                            assert(exists|state_in: C, entry: Ext4ExtentIdx, depth2: u16, state_out: C, err2: crate::error::Ext4Error|
-                                #[trigger] read.ensures((state_in, entry, depth2), (state_out, crate::Ext4Result::<ExtentNode>::Err(err2)))
-                                    && cursor2 == state_out
-                                    && crate::Ext4Result::<()>::Err(err) == crate::Ext4Result::<()>::Err(err2));
-                        }
-                        return (cursor2, Err(err));
-                    }
+                    return (cursor2, Err(err));
                 }
+                cursor = cursor2;
                 idx += 1;
             }
             #[cfg(verus_only)]
             proof! {
-                assert forall|model: crate::extents_tree::verification::ExtentTreeModel|
-                    crate::extents_tree::verification::node_matches_model(node, model)
-                        && crate::extents_tree::verification::model_valid(model)
-                        && crate::extents_tree::verification::reads_children_of(
-                            read,
-                            model,
-                            crate::extents_tree::verification::node_fuel(node),
-                        ) implies out@ == old(out)@ + crate::extents_tree::verification::model_collect_runs(
-                            model,
-                            crate::extents_tree::verification::node_fuel(node),
-                            start_lbn,
-                            end_lbn,
-                        ) by {
-                    match model {
-                        crate::extents_tree::verification::ExtentTreeModel::Index {
-                            entries: model_entries,
-                            children: model_children,
-                            ..
-                        } => {
-                            assert(model_entries == entries@);
-                            assert(model_children.len() == entries@.len());
-                            assert(crate::extents_tree::verification::model_collect_children_fuel(model)
-                                == (crate::extents_tree::verification::node_fuel(node) - 1) as nat);
-                        }
-                        _ => {
-                            assert(false);
-                        }
-                    }
-                };
+                assert(collect::node_collect_exec(
+                    read, node, model::node_fuel(node), start_lbn, end_lbn,
+                    (state, old(out)@), (cursor, out@), Ok(()),
+                ));
             }
-            (cursor, Ok(()))
+            cursor
         }
-    }
-}
-
-/// Production adapter that lazily reads one child through the callback core.
-fn collect_runs_in_node_callback<'tree, 'dev, 'inode, R: MetadataBlockRead>(
-    tree: &'tree ExtentTree<'inode>,
-    dev: &'dev mut R,
-    node: &ExtentNode,
-    start_lbn: u32,
-    end_lbn: u32,
-    out: &mut Vec<ExtentRun>,
-) -> Ext4Result<()> {
-    let state = NodeReadState { tree, dev };
-    let read = |state: NodeReadState<'tree, 'dev, 'inode, R>,
-                index: Ext4ExtentIdx,
-                depth: u16|
-     -> (
-        NodeReadState<'tree, 'dev, 'inode, R>,
-        Ext4Result<ExtentNode>,
-    ) {
-        let child = state.tree.read_child_node(&mut *state.dev, &index, depth);
-        (state, child)
     };
-    let (_, result) = collect_runs_in_node_model(node, start_lbn, end_lbn, state, out, &read);
-    result
+    #[cfg(verus_only)]
+    proof! {
+        assert forall|m: model::ExtentTreeModel|
+            #[trigger] model::node_matches_model(node, m)
+                && model::model_valid(m)
+                && model::reads_children_of(read, m, model::node_fuel(node))
+            implies out@ == old(out)@ + coverage::model_flat_collect(
+                m, model::node_fuel(node), start_lbn, end_lbn,
+            ) by {
+            let fuel = model::node_fuel(node);
+            collect::lemma_collect_model(
+                read, node, m, start_lbn, end_lbn, (state, old(out)@), (cursor, out@),
+            );
+            assert(model::model_depth(m) + 1 == fuel);
+            coverage::lemma_model_collect_flat(m, fuel, start_lbn, end_lbn);
+        };
+    }
+    (cursor, Ok(()))
 }
 
 #[cfg_attr(feature = "verus", verus_verify)]
@@ -1500,10 +1214,8 @@ impl<'a> ExtentTree<'a> {
                     };
                     #[cfg(verus_only)]
                     proof! {
-                        assert(crate::extents_tree::verification::accepted_parse_node_valid(
-                            &node,
-                            capacity as int,
-                        ));
+                        assert(tree_spec::accepted_parse_node_valid(&node, capacity as int));
+                        assert(tree_spec::parsed_node_matches_bytes(bytes@, &node));
                     }
                     Ok(node)
                 }
@@ -1601,10 +1313,8 @@ impl<'a> ExtentTree<'a> {
                     };
                     #[cfg(verus_only)]
                     proof! {
-                        assert(crate::extents_tree::verification::accepted_parse_node_valid(
-                            &node,
-                            capacity as int,
-                        ));
+                        assert(tree_spec::accepted_parse_node_valid(&node, capacity as int));
+                        assert(tree_spec::parsed_node_matches_bytes(bytes@, &node));
                     }
                     Ok(node)
                 }
@@ -1857,9 +1567,14 @@ impl<'a> ExtentTree<'a> {
         dev: &mut R,
         lblock: u32,
     ) -> Ext4Result<Option<Ext4Extent>> {
+        let root = self.load_query_root(dev)?;
+        self.find_in_node(dev, &root, lblock)
+    }
+
+    fn load_query_root<R: MetadataBlockRead>(&self, dev: &R) -> Ext4Result<ExtentNode> {
         let root = self.load_root_from_inode()?;
         self.validate_node(&root, None, None, dev.total_blocks(), true)?;
-        self.find_in_node(dev, &root, lblock)
+        Ok(root)
     }
 
     /// Finds the extent covering `lblock`, or the first extent after it.
@@ -1899,10 +1614,9 @@ impl<'a> ExtentTree<'a> {
         dev: &mut R,
         lblock: u32,
     ) -> Ext4Result<ExtentBlockMapping> {
-        let Some(extent) = self.find_extent_with_reader(dev, lblock)? else {
-            return Ok(ExtentBlockMapping::Hole);
-        };
-        map_extent_block(&extent, lblock)
+        let root = self.load_query_root(dev)?;
+        let state = NodeReadState { tree: self, dev };
+        map_block_from_node(&root, lblock, state, &NodeReadState::read).1
     }
 
     /// Returns initialized extents intersecting the inclusive logical range
@@ -1930,8 +1644,7 @@ impl<'a> ExtentTree<'a> {
         let Some((start_lbn, end_lbn)) = normalize_run_range(start_lbn, end_lbn) else {
             return Ok(Vec::new());
         };
-        let root = self.load_root_from_inode()?;
-        self.validate_node(&root, None, None, dev.total_blocks(), true)?;
+        let root = self.load_query_root(dev)?;
         let mut runs = Vec::new();
         self.collect_runs_in_node(dev, &root, start_lbn, end_lbn, &mut runs)?;
         Ok(runs)
@@ -1969,14 +1682,14 @@ impl<'a> ExtentTree<'a> {
     }
 
     /// Recursively searches one node for the extent covering `lblock`.
-    #[allow(clippy::only_used_in_recursion)]
     pub(super) fn find_in_node<R: MetadataBlockRead>(
         &mut self,
         dev: &mut R,
         node: &ExtentNode,
         lblock: u32,
     ) -> Ext4Result<Option<Ext4Extent>> {
-        find_in_node_callback(self, dev, node, lblock)
+        let state = NodeReadState { tree: self, dev };
+        find_in_node_model(node, lblock, state, &NodeReadState::read).1
     }
 
     fn find_at_or_after_in_node<R: MetadataBlockRead>(
@@ -2053,7 +1766,8 @@ impl<'a> ExtentTree<'a> {
         end_lbn: u32,
         out: &mut Vec<ExtentRun>,
     ) -> Ext4Result<()> {
-        collect_runs_in_node_callback(self, dev, node, start_lbn, end_lbn, out)
+        let state = NodeReadState { tree: self, dev };
+        collect_runs_in_node_model(node, start_lbn, end_lbn, state, out, &NodeReadState::read).1
     }
 }
 

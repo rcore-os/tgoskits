@@ -183,10 +183,6 @@ pub(crate) open spec fn map_extent_result(
     }
 }
 
-pub(crate) open spec fn extent_representable_physical(ext: Ext4Extent) -> bool {
-    extent_physical_start(ext) <= 0x0000_FFFF_FFFF_FFFF
-}
-
 pub open spec fn leaf_entry_valid(ext: Ext4Extent) -> bool {
     extent_len(ext) > 0 && extent_end_representable(ext)
 }
@@ -572,11 +568,13 @@ pub(crate) open spec fn rewrite_conditions(
     len: u32,
     mode: SplitMode,
 ) -> bool {
+    let write_end = start as int + len as int;
+    let middle = extent_physical_block(original, start);
     rewrite_prefix_selected(original, start, len)
         && extent_is_unwritten(original) == split_mode_expected_unwritten(mode)
-        && (start as int) + (len as int) <= extent_logical_end(original)
-        && extent_physical_start(original) + extent_len(original) - 1
-            <= 0x0000_FFFF_FFFF_FFFF
+        && write_end <= extent_logical_end(original)
+        && middle <= 0x0000_FFFF_FFFF_FFFF
+        && (write_end < extent_logical_end(original) ==> middle + len as nat <= 0x0000_FFFF_FFFF_FFFF)
 }
 
 pub(crate) open spec fn rewrite_segment_at(
@@ -801,6 +799,24 @@ pub(crate) proof fn lemma_extent_physical_start_bound(ext: Ext4Extent)
 {
     assert(ext.ee_start_hi as nat <= 0xffff);
     assert(ext.ee_start_lo as nat <= 0xffff_ffff);
+}
+
+/// Decoding and re-encoding preserves every nonzero on-disk length, including
+/// the initialized length 0x8000. Zero decodes to an unencodable empty run.
+pub(crate) proof fn lemma_decode_encode_len(raw: u16)
+    ensures
+        encode_len_result(
+            decode_extent_len(raw),
+            extent_raw_is_unwritten(raw),
+            if raw == 0 { None } else { Some(raw) },
+        ),
+{
+    if raw > 0x8000u16 {
+        assert(1 <= decode_extent_len(raw) <= 32767);
+        assert(decode_extent_len(raw) + 0x8000 == raw as int);
+    } else {
+        assert(decode_extent_len(raw) == raw as u32);
+    }
 }
 
 pub(crate) proof fn lemma_encode_len_properties(

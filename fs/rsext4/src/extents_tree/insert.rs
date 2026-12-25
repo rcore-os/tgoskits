@@ -1,6 +1,8 @@
 #[cfg(feature = "verus")]
 use vstd::prelude::*;
 
+#[cfg(verus_only)]
+use super::merge_verification::leaf_blocks;
 use super::{split::SplitInfo, *};
 use crate::blockdev::{TransactionCredits, TransactionHandleExtension};
 
@@ -334,7 +336,7 @@ impl<'a> ExtentTree<'a> {
 /// These helpers are the only production callers of [`merged_leaf_extent_len`], whose contract
 /// requires both operands to have a non-zero decoded length and a `u32`-representable logical
 /// end. The contracts below state that requirement for every entry they may touch and prove that
-/// normalization keeps it for every entry it leaves behind.
+/// normalization preserves the ordered sequence of logical blocks, physical blocks and states.
 #[cfg_attr(feature = "verus", verus_verify)]
 impl<'a> ExtentTree<'a> {
     #[cfg_attr(
@@ -345,12 +347,18 @@ impl<'a> ExtentTree<'a> {
                     crate::verification::leaf_entry_valid(old(entries)@[i]),
         ensures
             #[verifier::proof_note("extent_adjacent_merge")]
+            (leaf_blocks(final(entries)@) == leaf_blocks(old(entries)@)),
             forall|i: int|
                 0 <= i < final(entries)@.len() ==>
                     crate::verification::leaf_entry_valid(final(entries)@[i]),
-            match ret {
-                Ok(merged) => merged ==> final(entries)@.len() + 1 == old(entries)@.len(),
-                Err(_) => true,
+            ret == Ok(left_index as int + 1 < old(entries).len()
+                && crate::verification::merge_conditions(
+                    old(entries)@[left_index as int], old(entries)@[left_index as int + 1],
+                )),
+            if ret == Ok(true) {
+                final(entries)@.len() + 1 == old(entries)@.len()
+            } else {
+                final(entries)@ == old(entries)@
             },
         )
     )]
@@ -418,6 +426,9 @@ impl<'a> ExtentTree<'a> {
             assert(crate::verification::leaf_entry_valid(merged));
             assert(entries@
                 == old(entries)@.update(left_index as int, merged).remove(right_index as int));
+            merge_verification::lemma_merge_leaf_blocks(
+                old(entries)@, left_index as int, merged_len,
+            );
             old(entries)@.update(left_index as int, merged).remove_ensures(right_index as int);
             assert forall|i: int|
                 0 <= i < entries@.len()
@@ -446,6 +457,8 @@ impl<'a> ExtentTree<'a> {
                     crate::verification::leaf_entry_valid(old(entries)@[i]),
         ensures
             #[verifier::proof_note("extent_adjacent_merge")]
+            (leaf_blocks(final(entries)@) == leaf_blocks(old(entries)@)),
+            ret == Ok(()),
             forall|i: int|
                 0 <= i < final(entries)@.len() ==>
                     crate::verification::leaf_entry_valid(final(entries)@[i]),
@@ -465,6 +478,7 @@ impl<'a> ExtentTree<'a> {
             all(feature = "verus", verus_only),
             verus_spec(
                 invariant
+                    leaf_blocks(entries@) == leaf_blocks(old(entries)@),
                     forall|i: int|
                         0 <= i < entries@.len() ==>
                             crate::verification::leaf_entry_valid(entries@[i]),
@@ -485,6 +499,9 @@ impl<'a> ExtentTree<'a> {
                     crate::verification::leaf_entry_valid(old(entries)@[i]),
         ensures
             #[verifier::proof_note("extent_adjacent_merge")]
+            (leaf_blocks(final(entries)@)
+                == leaf_blocks(old(entries)@.insert(inserted_index as int, new_extent))),
+            ret == Ok(()),
             forall|i: int|
                 0 <= i < final(entries)@.len() ==>
                     crate::verification::leaf_entry_valid(final(entries)@[i]),
@@ -540,6 +557,9 @@ impl<'a> ExtentTree<'a> {
                     assert(crate::verification::extent_end_representable(merged));
                     assert(crate::verification::leaf_entry_valid(merged));
                     assert(entries@ == old(entries)@.update(left_index as int, merged));
+                    merge_verification::lemma_insert_merged_blocks(
+                        old(entries)@, inserted_index as int, new_extent, merged_len,
+                    );
                     assert forall|i: int|
                         0 <= i < entries@.len()
                         implies crate::verification::leaf_entry_valid(entries@[i]) by {
@@ -601,6 +621,8 @@ impl<'a> ExtentTree<'a> {
             all(feature = "verus", verus_only),
             verus_spec(
                 invariant
+                    leaf_blocks(entries@)
+                        == leaf_blocks(old(entries)@.insert(inserted_index as int, new_extent)),
                     forall|i: int|
                         0 <= i < entries@.len() ==>
                             crate::verification::leaf_entry_valid(entries@[i]),
