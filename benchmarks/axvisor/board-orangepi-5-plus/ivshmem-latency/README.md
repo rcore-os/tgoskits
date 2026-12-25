@@ -153,7 +153,7 @@ IVSHMEM Zephyr latency echo pass frame_bytes=48 echoes=1200 mode=latency
 
 协议状态（会话头、代际、`tx_tail`/`rx_head`、信用与载荷）全在 BAR2 共享内存里，BAR2 由 Stage-2 直映，读写不陷入；AxVisor 的 ivshmem 设备在门铃写时只更新两端的 BAR0 镜像寄存器与 MSI-X 待决位，不修改共享内存，宿主也不依赖门铃推进任何状态。因此两侧只要都不发门铃、都改成轮询共享内存，往返就只剩共享内存的读写。
 
-本用例通过公共 ABI 新增的开关（[`ivshmem_set_notify`](../../../../apps/common/ivshmem/include/ivshmem.h)）实现这一点：连接默认开启通知，保持所有既有应用的行为；调用 `ivshmem_set_notify(conn, 0)` 之后，该连接在 `send`/`recv`/`write_shared`/`read_shared`/`close` 路径上既不写对端门铃，也不再读写 BAR0 的事件状态与清除寄存器。两个延迟程序都在 `ivshmem_open_peer` 成功后立刻调用该函数关闭通知。
+本用例通过公共 ABI 新增的开关（[`ivshmem_set_notify`](../../../../apps/common/ivshmem/include/ivshmem.h)）实现这一点：连接默认开启通知，保持所有既有应用的行为；调用 `ivshmem_set_notify(conn, 0)` 之后，该连接在 `send`/`recv`/`write_shared`/`read_shared`/`close` 路径上不再写对端门铃；延迟用例使用 MessageLanes 轮询 profile，因此这些路径也不再读写 BAR0 的事件状态与清除寄存器。两个延迟程序都在 `ivshmem_open_peer` 成功后立刻调用该函数关闭通知。
 
 边界要说清两点。其一，**打开连接这一步仍然带通知**：`ivshmem_open_peer` 发布会话时会各写一次门铃，开关只能对已打开的连接生效，所以模式行与统计行里的 `notify=poll` 描述的是打开之后的所有传输。其二，**两侧必须同时静默**：一侧关掉通知而另一侧还在等中断，等待方永远不会被唤醒，只会一直等到超时。调用方因此在关闭通知后承担对端进度，全部等待改用 `timeout_ms = 0` 的忙等轮询；对端关闭会话、会话失效这些事件同样写在共享会话状态里，轮询就能观察为 `-EPIPE`，不需要门铃。
 
