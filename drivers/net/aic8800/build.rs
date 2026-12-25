@@ -111,13 +111,25 @@ fn download(file: &FirmwareFile) -> Vec<u8> {
         "https://raw.githubusercontent.com/{}/{}/{}",
         FIRMWARE_REPO, FIRMWARE_COMMIT, file.remote_path
     );
-    let mut resp = ureq::get(&url)
-        .call()
-        .unwrap_or_else(|e| panic!("failed to GET {url}: {e}"));
-    let bytes = resp
-        .body_mut()
-        .read_to_vec()
-        .unwrap_or_else(|e| panic!("failed to read body of {url}: {e}"));
+    const ATTEMPTS: u32 = 5;
+    let mut attempt = 1;
+    let bytes = loop {
+        let result = ureq::get(&url)
+            .call()
+            .and_then(|mut resp| resp.body_mut().read_to_vec());
+        match result {
+            Ok(bytes) => break bytes,
+            Err(e) if attempt < ATTEMPTS => {
+                eprintln!(
+                    "firmware {}: attempt {attempt}/{ATTEMPTS} failed: {e}; retrying",
+                    file.name
+                );
+                std::thread::sleep(std::time::Duration::from_secs(1 << (attempt - 1)));
+                attempt += 1;
+            }
+            Err(e) => panic!("failed to GET {url} after {ATTEMPTS} attempts: {e}"),
+        }
+    };
     let actual = sha256_hex(&bytes);
     assert!(
         actual == file.sha256,
