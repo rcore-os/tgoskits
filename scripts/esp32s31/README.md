@@ -7,7 +7,8 @@
 | `AXBUILD_POST_BUILD_ELF` | axbuild | 构建产出的 ELF |
 | `AXBUILD_POST_BUILD_TARGET_DIR` | axbuild | cargo target 目录 |
 | `ESP32S31_PARTITION_SIZE` | 预设 | `linux` 分区大小（字节） |
-| `ESP32S31_OUT_DIR` | 可选 | 输出目录，默认 `<target>/esp32s31` |
+| `ESP32S31_OUT_SUBDIR` | 预设 | 未设置 `ESP32S31_OUT_DIR` 时的子目录，默认 `esp32s31`；`esp32s31` 预设为 `esp32s31-arceos` |
+| `ESP32S31_OUT_DIR` | 可选 | 显式输出目录，覆盖 `<target>/<ESP32S31_OUT_SUBDIR>` |
 
 产物：
 

@@ -5,7 +5,10 @@ Driven by preset environment:
   AXBUILD_POST_BUILD_ELF          built ELF path (set by axbuild)
   AXBUILD_POST_BUILD_TARGET_DIR   cargo target directory (set by axbuild)
   ESP32S31_PARTITION_SIZE         linux partition size in bytes (default 0x400000)
-  ESP32S31_OUT_DIR                output directory (default <target-dir>/esp32s31)
+  ESP32S31_OUT_SUBDIR             output subdirectory below target-dir when
+                                  ESP32S31_OUT_DIR is unset (default esp32s31;
+                                  the esp32s31 preset sets esp32s31-arceos)
+  ESP32S31_OUT_DIR                explicit output directory override
 """
 
 import os
