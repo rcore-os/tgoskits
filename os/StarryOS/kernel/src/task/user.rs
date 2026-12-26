@@ -249,6 +249,7 @@ pub fn new_user_task(
                 // Kernel-only processing preserves that internal restart
                 // class; other syscall classes retain their existing policy.
                 let mut pending_restart = restart.as_ref();
+                let mut ptrace_stopped_without_signal = false;
                 let mut deferred_mask_restore = thr.take_deferred_signal_mask_restore();
                 loop {
                     // Match Linux's recalc_sigpending()/TIF_SIGPENDING
@@ -261,13 +262,14 @@ pub fn new_user_task(
                     // Deliver asynchronous PTRACE_EVENT_STOP (from
                     // PTRACE_INTERRUPT) on the user-return path, after any
                     // current syscall/fault/exception has completed so an
-                    // in-flight trap is never dropped or skipped.
+                    // in-flight trap is never dropped or skipped. Preserve
+                    // `pending_restart` so a syscall interrupted only by a
+                    // ptrace event stop restarts transparently on resume when
+                    // no signal is delivered (matching Linux).
                     if can_stop_for_pending_ptrace_event(thr)
                         && stop_for_pending_ptrace_event(thr, &mut uctx)
                     {
-                        if pending_restart.is_some_and(|info| !info.without_handler) {
-                            pending_restart = None;
-                        }
+                        ptrace_stopped_without_signal = true;
                         continue;
                     }
                     loop {
@@ -290,7 +292,7 @@ pub fn new_user_task(
                                 // finds no user handler, including after a
                                 // stop/continue cycle or a consumed wakeup.
                                 if let Some(info) = pending_restart
-                                    && info.without_handler
+                                    && (info.without_handler || ptrace_stopped_without_signal)
                                 {
                                     info.restore_context(&mut uctx);
                                     pending_restart = None;

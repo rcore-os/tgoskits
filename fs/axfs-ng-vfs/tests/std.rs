@@ -2387,48 +2387,67 @@ fn namespace_lookup_prepares_outside_the_guard_and_checks_the_held_owner() {
 #[test]
 fn seq_object_per_open_cache_discontinuous_refresh_and_auth() {
     use alloc::borrow::Cow;
-    use core::sync::atomic::AtomicBool;
+    use core::{any::Any, sync::atomic::AtomicBool};
 
     use axfs_ng_vfs::{
         OpenAccess, VfsError, VfsResult,
-        tree::{DirectRwFsFileOps, SeqFileOps, SeqObject},
+        tree::{DirectRwFsFileOps, SeqFileOps, SeqObject, SeqRecord},
     };
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct ContextEpoch(usize);
 
     struct DynamicSeqOps {
         version: Arc<AtomicUsize>,
         generations: Arc<AtomicUsize>,
         allowed: Arc<AtomicBool>,
+        context_epoch: Arc<AtomicUsize>,
     }
 
     impl SeqFileOps for DynamicSeqOps {
-        fn authorize_cached(&self) -> VfsResult<()> {
-            if self.allowed.load(Ordering::Acquire) {
-                Ok(())
-            } else {
-                Err(VfsError::OperationNotPermitted)
-            }
+        fn read_all(&self) -> VfsResult<Cow<'static, [u8]>> {
+            self.read_record().map(SeqRecord::into_bytes)
         }
 
-        fn read_all(&self) -> VfsResult<Cow<'static, [u8]>> {
-            self.authorize_cached()?;
-            self.generations.fetch_add(1, Ordering::AcqRel);
-            match self.version.load(Ordering::Acquire) {
-                0 => Ok(Cow::Borrowed(b"alpha-12345\n")),
-                1 => Ok(Cow::Owned(b"beta-99999\n".to_vec())),
-                2 => Ok(Cow::Borrowed(b"12345678")),
-                3 => Ok(Cow::Borrowed(b"0123456789abcdefghij")),
-                _ => Ok(Cow::Borrowed(b"short\n")),
+        fn read_record(&self) -> VfsResult<SeqRecord> {
+            if !self.allowed.load(Ordering::Acquire) {
+                return Err(VfsError::OperationNotPermitted);
             }
+            let epoch = ContextEpoch(self.context_epoch.load(Ordering::Acquire));
+            self.generations.fetch_add(1, Ordering::AcqRel);
+            let bytes = match self.version.load(Ordering::Acquire) {
+                0 => Cow::Borrowed(&b"alpha-12345\n"[..]),
+                1 => Cow::Owned(b"beta-99999\n".to_vec()),
+                2 => Cow::Borrowed(&b"12345678"[..]),
+                3 => Cow::Borrowed(&b"0123456789abcdefghij"[..]),
+                _ => Cow::Borrowed(&b"short\n"[..]),
+            };
+            Ok(SeqRecord::with_validation(bytes, epoch))
+        }
+
+        fn validate_record(&self, validation: &(dyn Any + Send + Sync)) -> VfsResult<()> {
+            if !self.allowed.load(Ordering::Acquire) {
+                return Err(VfsError::OperationNotPermitted);
+            }
+            let Some(&cached_epoch) = validation.downcast_ref::<ContextEpoch>() else {
+                return Err(VfsError::OperationNotPermitted);
+            };
+            if cached_epoch.0 != self.context_epoch.load(Ordering::Acquire) {
+                return Err(VfsError::OperationNotPermitted);
+            }
+            Ok(())
         }
     }
 
     let version = Arc::new(AtomicUsize::new(0));
     let generations = Arc::new(AtomicUsize::new(0));
     let allowed = Arc::new(AtomicBool::new(true));
+    let context_epoch = Arc::new(AtomicUsize::new(1));
     let template = SeqObject::new(DynamicSeqOps {
         version: version.clone(),
         generations: generations.clone(),
         allowed: allowed.clone(),
+        context_epoch: context_epoch.clone(),
     });
 
     // Two independent opens get isolated per-open state.
@@ -2445,7 +2464,8 @@ fn seq_object_per_open_cache_discontinuous_refresh_and_auth() {
     assert_eq!(&buf[..6], b"alpha-");
     assert_eq!(generations.load(Ordering::Acquire), 1);
 
-    // Advance underlying source before continuing fd1 via dup and before opening fd2's first read.
+    // Advance underlying source within the SAME security context before continuing
+    // fd1 via dup and before opening fd2's first read.
     version.store(1, Ordering::Release);
 
     // Independent fd2 reads fresh version 1 without disturbing fd1's cached record.
@@ -2453,7 +2473,8 @@ fn seq_object_per_open_cache_discontinuous_refresh_and_auth() {
     assert_eq!(&buf[..n2], b"beta-99999\n");
     assert_eq!(generations.load(Ordering::Acquire), 2);
 
-    // Dup handle shares fd1's open description and finishes the cached version 0 record + EOF.
+    // Dup handle shares fd1's open description and finishes the cached version 0 record + EOF
+    // without regenerating because the security context has not changed.
     let n_tail = fd1_dup.read_at(&mut buf, 6).unwrap();
     assert_eq!(&buf[..n_tail], b"12345\n");
     assert_eq!(fd1.read_at(&mut buf, 12).unwrap(), 0);
@@ -2485,8 +2506,8 @@ fn seq_object_per_open_cache_discontinuous_refresh_and_auth() {
     assert_eq!(fd_eof.read_at(&mut buf, u64::MAX).unwrap(), 0);
     assert_eq!(generations.load(Ordering::Acquire), 6);
 
-    // Revoking authorization rejects a cached tail read AND invalidates the stale cache so
-    // re-authorizing later regenerates fresh content instead of serving pre-revocation bytes.
+    // Revoking authorization rejects a cached tail read, discards the stale cache,
+    // and keeps rejecting non-zero offsets (no splicing!) until the caller restarts at offset 0.
     version.store(4, Ordering::Release);
     let fd3 = template.open(OpenAccess::READ).unwrap().unwrap();
     assert_eq!(fd3.read_at(&mut buf[..2], 0).unwrap(), 2);
@@ -2499,7 +2520,35 @@ fn seq_object_per_open_cache_discontinuous_refresh_and_auth() {
         Err(VfsError::OperationNotPermitted)
     );
     allowed.store(true, Ordering::Release);
-    let n_recovered = fd3.read_at(&mut buf, 2).unwrap();
-    assert_eq!(&buf[..n_recovered], b"23456789abcdefghij");
+    assert_eq!(
+        fd3.read_at(&mut buf, 2),
+        Err(VfsError::OperationNotPermitted)
+    );
+    assert_eq!(generations.load(Ordering::Acquire), 7);
+    let n_recovered = fd3.read_at(&mut buf, 0).unwrap();
+    assert_eq!(&buf[..n_recovered], b"0123456789abcdefghij");
     assert_eq!(generations.load(Ordering::Acquire), 8);
+
+    // Security-context switch while reader remains authorized: cached record is rejected
+    // and discarded on non-zero continuation, retries at non-zero offset still fail (no splice),
+    // and restarting from offset 0 generates a fresh record for the new context.
+    version.store(0, Ordering::Release);
+    let fd4 = template.open(OpenAccess::READ).unwrap().unwrap();
+    assert_eq!(fd4.read_at(&mut buf[..6], 0).unwrap(), 6);
+    assert_eq!(&buf[..6], b"alpha-");
+    assert_eq!(generations.load(Ordering::Acquire), 9);
+    version.store(1, Ordering::Release);
+    context_epoch.store(2, Ordering::Release);
+    assert_eq!(
+        fd4.read_at(&mut buf, 6),
+        Err(VfsError::OperationNotPermitted)
+    );
+    assert_eq!(
+        fd4.read_at(&mut buf, 6),
+        Err(VfsError::OperationNotPermitted)
+    );
+    assert_eq!(generations.load(Ordering::Acquire), 9);
+    let n_fresh = fd4.read_at(&mut buf, 0).unwrap();
+    assert_eq!(&buf[..n_fresh], b"beta-99999\n");
+    assert_eq!(generations.load(Ordering::Acquire), 10);
 }
