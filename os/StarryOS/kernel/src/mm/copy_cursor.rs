@@ -94,6 +94,11 @@ impl<'s, T: CopyTarget> CopyCursor<'s, T> {
     ///
     /// A fault before the first byte is `BadAddress`; a later fault returns
     /// the copied prefix. The cursor advances by exactly the returned count.
+    ///
+    /// Zero delivery of a non-empty request is always that first-byte fault,
+    /// even when the backend reports it as `Ok(0)` rather than `Err` — Linux
+    /// `filemap_read` returns `already_read ? already_read : error`, so zero
+    /// delivery with data available is `-EFAULT`, never a silent `0`.
     pub fn write_partial(&mut self, buf: &[u8]) -> Result<usize, VmError> {
         let want = buf.len().min(self.remaining);
         let mut count = 0usize;
@@ -116,6 +121,16 @@ impl<'s, T: CopyTarget> CopyCursor<'s, T> {
                 Err(err) if count == 0 => return Err(err),
                 Err(_) => break,
             };
+            if copied == 0 {
+                // A non-empty step landed nothing: a fault at the first byte
+                // (probe Z1/Z2: zero delivery with data available is
+                // -EFAULT). Normalize `Ok(0)` to the same BadAddress the
+                // `Err` path reports.
+                if count == 0 {
+                    return Err(VmError::BadAddress);
+                }
+                break;
+            }
             self.seg_off += copied;
             if self.seg_off == seg.len {
                 self.seg_idx += 1;
@@ -154,13 +169,13 @@ pub fn write_record<D: ax_io::Write + ax_io::IoBufMut + ?Sized>(
 }
 
 /// In-memory destination used by the mm-layer tests.
-#[cfg(test)]
+#[cfg(all(test, not(axtest)))]
 #[derive(Default)]
 pub struct MemoryTarget<'a> {
     pub buf: &'a mut [u8],
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(axtest)))]
 impl CopyTarget for MemoryTarget<'_> {
     fn copy_out(&mut self, addr: VirtAddr, buf: &[u8]) -> Result<usize, VmError> {
         // `addr` is the offset into `buf` for the in-memory target.
