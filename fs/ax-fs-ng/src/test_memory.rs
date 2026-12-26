@@ -88,6 +88,10 @@ impl FileStorage for ResidentFile {
         self.0.len()
     }
 
+    fn allocated_bytes(&self) -> u64 {
+        self.0.allocated_bytes()
+    }
+
     fn read(&self, file: FileNode, dst: &mut [u8], offset: u64) -> VfsResult<usize> {
         self.0.bind(file).read_at(dst, offset)
     }
