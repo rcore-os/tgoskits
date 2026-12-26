@@ -76,12 +76,16 @@ impl PlicClaim {
 }
 
 #[derive(Clone, Copy, Default)]
+#[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))]
 struct PlicSourceState {
+    #[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))]
     host_actions: usize,
+    #[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))]
     guest: GuestSource,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))]
 enum GuestSource {
     #[default]
     Free,
@@ -93,6 +97,7 @@ enum GuestSource {
     },
 }
 
+#[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))]
 pub(crate) fn claim_host_line(hwirq: rdif_intc::HwIrq) -> Result<(), rdif_intc::IrqError> {
     use crate::irq::IrqError;
 
@@ -107,6 +112,7 @@ pub(crate) fn claim_host_line(hwirq: rdif_intc::HwIrq) -> Result<(), rdif_intc::
     Ok(())
 }
 
+#[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))]
 pub(crate) fn release_host_line(hwirq: rdif_intc::HwIrq) {
     let handler = get_irq_handler().expect("reserved host PLIC IRQ has a controller");
     let mut sources = handler.states.lock_irqsave();
@@ -114,6 +120,7 @@ pub(crate) fn release_host_line(hwirq: rdif_intc::HwIrq) {
     *actions = actions.checked_sub(1).expect("reserved host PLIC IRQ");
 }
 
+#[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))]
 pub(super) fn activate_guest_sources(
     sources: &[(u32, Option<rdif_intc::Trigger>)],
     target_cpu: usize,
@@ -178,6 +185,7 @@ pub(super) fn activate_guest_sources(
     .ok_or(IrqError::Controller)?
 }
 
+#[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))]
 pub(super) fn deactivate_guest_source(source: NonZeroU32) -> Result<(), crate::irq::IrqError> {
     use crate::irq::IrqError;
 
@@ -448,6 +456,7 @@ impl RiscvPlicIrqHandler {
     }
 }
 
+#[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))]
 pub(super) fn complete_deferred_claim(context: usize, source: NonZeroU32) -> bool {
     let Some(ExternalIrqBackend::Plic(handler)) = external_backend() else {
         warn!("RISC-V PLIC IRQ handler is not registered when completing a deferred claim");

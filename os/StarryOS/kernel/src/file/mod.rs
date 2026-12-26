@@ -192,12 +192,12 @@ impl From<Kstat> for stat64 {
         stat.st_blocks = value.blocks as _;
         stat.st_rdev = value.rdev.0 as _;
 
-        stat.st_atime = value.atime.as_secs() as _;
-        stat.st_atime_nsec = value.atime.subsec_nanos() as _;
-        stat.st_mtime = value.mtime.as_secs() as _;
-        stat.st_mtime_nsec = value.mtime.subsec_nanos() as _;
-        stat.st_ctime = value.ctime.as_secs() as _;
-        stat.st_ctime_nsec = value.ctime.subsec_nanos() as _;
+        stat.st_atime = value.atime.sec() as _;
+        stat.st_atime_nsec = value.atime.nsec() as _;
+        stat.st_mtime = value.mtime.sec() as _;
+        stat.st_mtime_nsec = value.mtime.nsec() as _;
+        stat.st_ctime = value.ctime.sec() as _;
+        stat.st_ctime_nsec = value.ctime.nsec() as _;
 
         stat
     }
