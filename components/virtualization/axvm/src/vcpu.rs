@@ -789,7 +789,7 @@ static CURRENT_VCPU: usize = 0;
 /// Gets the current execution published on this physical CPU.
 fn get_current_execution<'pin>(pin: &'pin CpuPin<'_>) -> Option<&'pin ExecutionContext> {
     let pointer = CURRENT_VCPU.read_current(pin);
-    // SAFETY: publication is scoped by `with_exclusive_scope`, which keeps the
+    // SAFETY: publication is scoped by `with_pinned_context`, which keeps the
     // `ExecutionContext` and its `Arc<VcpuSignals>` alive and clears this slot
     // before the surrounding CPU pin expires.
     unsafe { (pointer as *const ExecutionContext).as_ref() }

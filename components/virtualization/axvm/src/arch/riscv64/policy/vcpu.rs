@@ -127,9 +127,9 @@ pub(crate) struct RiscvVcpu {
 // SAFETY: This type and its `AxvmRiscvVcpu` adapter are crate-private. AxVM
 // moves the vCPU between threads only with an empty `binding`. Code inside
 // the crate must never move or replace the backend while it is bound.
-// `AxVCpu::with_backend_bound_current_cpu` uses `with_exclusive_scope` to
-// keep preemption disabled and the hart pinned across `Bindings::try_begin`
-// and `axvm_execution::with_bound`.
+// `AxVCpu::with_engine_scope` calls `RunSession::run_once`. Its call to
+// `PinnedBackend::with_pin` keeps preemption disabled and the hart pinned
+// across `Bindings::try_begin` and `axvm_execution::with_bound`.
 // `PinnedBackend` forwards load and unload through `VmArchVcpuOps` to
 // `RiscvVcpu::bind` and `RiscvVcpu::unbind`. A second bind is rejected.
 // After a successful bind, cleanup restores the host CSR banks on the same

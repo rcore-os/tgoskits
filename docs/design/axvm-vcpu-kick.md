@@ -27,7 +27,7 @@
 
 ## 2. 进入握手
 
-`VcpuSignals::mode` 使用 `axvm_execution::GuestMode` 记录 `OUTSIDE`、`IN_GUEST(cpu)` 或 `EXITING(cpu)` 三种状态。`exit_requested` 会保留在 `OUTSIDE` 期间到达的退出请求。
+`VcpuSignals::execution` 持有共享的 `axvm_execution::Vcpu`。它通过 `Vcpu::mode()` 提供 `GuestMode`，记录 `OUTSIDE`、`IN_GUEST(cpu)` 或 `EXITING(cpu)` 三种状态。`exit_requested` 会保留在 `OUTSIDE` 期间到达的退出请求。
 
 无论客机正常返回、进入失败，还是在最后检查时取消或重试，`axvm_execution::GuestEntry` 都会在销毁时将状态恢复为 `OUTSIDE`。此时原 CPU 可能仍在卸载后端，其他 CPU 还不能接手。
 
@@ -64,7 +64,9 @@ sequenceDiagram
 
 ### 2.3 硬件解绑
 
-`Bindings::try_begin` 在加载前取得该 vCPU 的独占权。加载成功后，即使进入客机失败，`axvm_execution::with_bound` 也要在原 CPU 上依次完成地址转换失效（`Invalidate`）、解绑（`Unbind`）和恢复 CPU 本地状态（`Disable`），才能释放独占权。如果 `enable` 成功而 `load` 失败，只需执行 `Disable`。
+`Vm::begin_run` 为一个 vCPU 创建独占的 `RunSession`。任务等待设备响应时可以保留会话和待回写的结果，但要先卸载硬件。每次调用 `RunSession::run_once` 时，`HostOps::with_pin` 固定当前 CPU，`Bindings::try_begin` 和 `CpuSet::claim` 分别检查 vCPU 和宿主 CPU 是否可用。
+
+加载成功后，即使进入客机失败，`axvm_execution::with_bound` 也要在原 CPU 上依次完成地址转换失效（`Invalidate`）、解绑（`Unbind`）和恢复 CPU 本地状态（`Disable`），才能释放这次硬件绑定。如果 `enable` 成功而 `load` 失败，只需执行 `Disable`。
 
 只有后端确认操作可安全重试，且 `Backend::retry_cpu` 返回原绑定 CPU 时，才允许在该 CPU 上重试失败的步骤一次。已完成的步骤不会重复执行。若不能重试或重试仍失败，该 vCPU 永久禁止重入。当前 AxVM 的 `PinnedBackend` 不支持重试或隔离，解绑失败时直接由 `retirement_failed` 停止宿主。
 
