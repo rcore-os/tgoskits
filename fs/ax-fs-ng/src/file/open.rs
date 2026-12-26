@@ -72,6 +72,8 @@ impl OpenResult {
     }
 }
 
+type OpenCheck = fn(&Location, FileFlags) -> VfsResult<()>;
+
 /// Options and flags which can be used to configure how a file is opened.
 #[derive(Debug, Clone)]
 pub struct OpenOptions {
@@ -90,6 +92,7 @@ pub struct OpenOptions {
     path: bool,
     create_kind: OpenCreateKind,
     // system-specific
+    authorize: Option<OpenCheck>,
     mode: u32,
 }
 
@@ -112,8 +115,19 @@ impl OpenOptions {
             path: false,
             create_kind: OpenCreateKind::Regular,
             // system-specific
+            authorize: None,
             mode: 0o666,
         }
+    }
+
+    /// Checks the resolved target after DAC and before acquiring write access or
+    /// truncating it. This also applies to new files, but not path-only handles.
+    pub fn authorize_open(
+        &mut self,
+        check: fn(&Location, FileFlags) -> VfsResult<()>,
+    ) -> &mut Self {
+        self.authorize = Some(check);
+        self
     }
 
     /// Sets the option for read access.
@@ -269,21 +283,21 @@ impl OpenOptions {
             return Err(VfsError::NoSuchDeviceOrAddress);
         }
 
+        if !self.path && loc.is_dir() && (self.truncate || flags.contains(FileFlags::WRITE)) {
+            return Err(VfsError::IsADirectory);
+        }
+        if !access_checked {
+            self.check_open_access(&loc, &flags, credentials)?;
+        }
+        if !self.path
+            && let Some(check) = self.authorize
+        {
+            check(&loc, flags)?;
+        }
+
         Ok(if loc.is_dir() {
-            if self.truncate && !self.path {
-                return Err(VfsError::IsADirectory);
-            }
-            if flags.contains(FileFlags::WRITE) && !self.path {
-                return Err(VfsError::IsADirectory);
-            }
-            if !access_checked {
-                self.check_open_access(&loc, &flags, credentials)?;
-            }
             OpenResult::Dir(pin)
         } else {
-            if !access_checked {
-                self.check_open_access(&loc, &flags, credentials)?;
-            }
             // Acquire before truncation and retain the lease for writable open
             // descriptions. O_RDONLY|O_TRUNC needs only a temporary lease.
             let write_access = if !self.path
