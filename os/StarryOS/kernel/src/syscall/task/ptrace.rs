@@ -26,9 +26,9 @@ use crate::{
     Errno, StarryError, StarryResult,
     mm::{AddrSpace, IoVec, VmMutPtr, VmPtr, vm_read_slice, vm_write_slice},
     task::{
-        Cred, PidIdentity, PidNumber, PidSnapshot, ProcessData, Tgid, TgidNumber, TidNumber,
-        UserTaskRef, get_process_data_by_number, get_task_by_number, get_user_task_by_number,
-        send_signal_to_process_data,
+        PidIdentity, PidNumber, PidSnapshot, ProcessData, PtraceAccessMode, Tgid, TgidNumber,
+        TidNumber, UserTaskRef, get_process_data_by_number, get_task_by_number,
+        get_user_task_by_number, ptrace_may_access, send_signal_to_process_data,
     },
 };
 
@@ -379,20 +379,12 @@ fn ptrace_singlestep(current: &UserTaskRef, pid: PtraceTarget, data: usize) -> S
 }
 
 fn ptrace_attach(current: &UserTaskRef, pid: PtraceTarget) -> StarryResult<isize> {
-    let tracer_identity = current.as_thread().proc_data.identity();
-    let tracer = current.as_thread().proc_data.clone();
-    let (tracee, _) = ptrace_tracee_by_pid_or_tid(current, pid)?;
-    if Arc::ptr_eq(&tracee.identity(), &tracer_identity) {
-        return Err(StarryError::from(Errno::EPERM));
-    }
-    if tracee.is_ptrace_traceme() || tracee.is_ptrace_attached() {
-        return Err(StarryError::from(Errno::EPERM));
-    }
-    if !ptrace_may_attach(current, &tracer, &tracee) {
-        return Err(StarryError::from(Errno::EPERM));
-    }
-    tracee.set_ptrace_tracer(&tracer_identity);
-    tracee.set_ptrace_attach_mode(crate::task::PtraceAttachMode::Attach);
+    let tracee = ptrace_authorize_and_install_tracer(
+        current,
+        pid,
+        crate::task::PtraceAttachMode::Attach,
+        None,
+    )?;
     use starry_signal::SignalInfo;
     let _ = send_signal_to_process_data(&tracee, Some(SignalInfo::new_kernel(Signo::SIGSTOP)));
     Ok(0)
@@ -407,6 +399,7 @@ fn ptrace_detach(current: &UserTaskRef, pid: PtraceTarget, data: usize) -> Starr
     tracee.set_ptrace_singlestep_for(tid, false);
     tracee.set_ptrace_syscall_trace_for(tid, false);
     tracee.set_ptrace_options(0);
+    tracee.clear_ptrace_pending_events();
     tracee.resume_ptrace_stop_with_signal_for(tid, signo);
     Ok(0)
 }
@@ -677,21 +670,12 @@ fn ptrace_seize(
     }
     ptrace_validate_options(options)?;
 
-    let tracer_identity = current.as_thread().proc_data.identity();
-    let tracer = current.as_thread().proc_data.clone();
-    let (tracee, _tracee_tid) = ptrace_tracee_by_pid_or_tid(current, pid)?;
-    if Arc::ptr_eq(&tracee.identity(), &tracer_identity) {
-        return Err(StarryError::from(Errno::EPERM));
-    }
-    if tracee.is_ptrace_traceme() || tracee.is_ptrace_attached() {
-        return Err(StarryError::from(Errno::EPERM));
-    }
-    if !ptrace_may_attach(current, &tracer, &tracee) {
-        return Err(StarryError::from(Errno::EPERM));
-    }
-    tracee.set_ptrace_tracer(&tracer_identity);
-    tracee.set_ptrace_options(options);
-    tracee.set_ptrace_attach_mode(crate::task::PtraceAttachMode::Seize);
+    let _tracee = ptrace_authorize_and_install_tracer(
+        current,
+        pid,
+        crate::task::PtraceAttachMode::Seize,
+        Some(options),
+    )?;
     Ok(0)
 }
 
@@ -702,39 +686,67 @@ fn ptrace_validate_options(options: usize) -> StarryResult {
     Ok(())
 }
 
-fn ptrace_may_attach(current: &UserTaskRef, tracer: &ProcessData, tracee: &ProcessData) -> bool {
-    if tracee
-        .proc
-        .parent()
-        .is_some_and(|parent| Arc::ptr_eq(&parent, &tracer.proc))
-    {
-        return true;
-    }
-
-    let tracer_cred = current.as_thread().cred();
-    if tracer_cred.has_cap_sys_ptrace() {
-        return true;
-    }
-
-    if tracee.dumpable() != 1 {
-        return false;
-    }
-
-    let Some(tracee_task) = tracee.identity().live_task() else {
-        return false;
-    };
-    let tracee_cred = tracee_task.as_thread().cred();
-    ptrace_creds_match_for_attach(&tracer_cred, &tracee_cred)
+/// Resolves `pid` through the caller's generation-aware `PidView` and retains
+/// the exact target `UserTaskRef` (only the group leader when the request
+/// actually names the TGID), avoiding any leader-substituted credential check
+/// or numeric PID reuse race.
+fn ptrace_target_task(current: &UserTaskRef, pid: PtraceTarget) -> StarryResult<UserTaskRef> {
+    let view = crate::task::PidView::new(current.as_thread().active_pid_namespace());
+    let identity = view
+        .resolve_identity(pid.number())
+        .map_err(|_| StarryError::from(Errno::ESRCH))?;
+    identity
+        .live_task()
+        .ok_or_else(|| StarryError::from(Errno::ESRCH))
 }
 
-fn ptrace_creds_match_for_attach(tracer: &Cred, tracee: &Cred) -> bool {
-    tracer.uid == tracee.uid
-        && tracer.euid == tracee.euid
-        && tracer.suid == tracee.suid
-        && tracer.fsuid == tracee.fsuid
-        && tracer.uid == tracer.euid
-        && tracer.uid == tracer.suid
-        && tracer.uid == tracer.fsuid
+/// Authorizes `PTRACE_ATTACH`/`PTRACE_SEIZE` against the exact target task and
+/// publishes the tracer relationship under `tracee.exec_lock()`, serializing
+/// liveness, credential/dumpable checks, and attach publication against
+/// concurrent foreign `execve`.
+///
+/// Note: StarryOS's ptrace relationship state is currently process-scoped; this
+/// helper enforces per-TID target authorization without changing that existing
+/// relationship ownership model.
+fn ptrace_authorize_and_install_tracer(
+    current: &UserTaskRef,
+    pid: PtraceTarget,
+    mode: crate::task::PtraceAttachMode,
+    options: Option<usize>,
+) -> StarryResult<Arc<ProcessData>> {
+    let caller = current.as_thread();
+    let tracer_identity = caller.proc_data.identity();
+    let target_task = ptrace_target_task(current, pid)?;
+    let tracee = target_task.as_thread().proc_data.clone();
+    if Arc::ptr_eq(&tracee.identity(), &tracer_identity) {
+        return Err(StarryError::from(Errno::EPERM));
+    }
+
+    let _exec_guard = tracee
+        .exec_lock()
+        .lock_interruptible(|| {
+            caller.has_exit_request() || caller.signal().pending().has(Signo::SIGKILL)
+        })
+        .map_err(|_| StarryError::Interrupted)?;
+
+    if target_task.as_thread().pending_exit()
+        || target_task.as_thread().pid_identity().live_task().is_none()
+    {
+        return Err(StarryError::from(Errno::ESRCH));
+    }
+    if tracee.is_ptrace_traceme() || tracee.is_ptrace_attached() {
+        return Err(StarryError::from(Errno::EPERM));
+    }
+    if !ptrace_may_access(current, &target_task, PtraceAccessMode::AttachReal) {
+        return Err(StarryError::from(Errno::EPERM));
+    }
+    tracee.set_ptrace_tracer(&tracer_identity);
+    if let Some(options) = options {
+        tracee.set_ptrace_options(options);
+    }
+    tracee.set_ptrace_attach_mode(mode);
+    drop(_exec_guard);
+    Ok(tracee)
 }
 
 fn ptrace_interrupt(current: &UserTaskRef, pid: PtraceTarget) -> StarryResult<isize> {
@@ -881,14 +893,21 @@ fn ptrace_read_stopped_user_regs(
             regs.orig_rax = tracee
                 .ptrace_stop_syscall_number_for(tid)
                 .ok_or_else(|| StarryError::from(Errno::ESRCH))? as u64;
-            if matches!(
-                tracee.ptrace_syscall_trace_state_for(tid),
-                crate::task::SyscallTraceState::Entry
-            ) {
+            if tracee.ptrace_stop_syscall_phase_for(tid)
+                == Some(crate::task::PtraceSyscallPhase::Entry)
+            {
                 // Linux exposes the incoming syscall number through `orig_rax` while
                 // presenting `-ENOSYS` in `rax` at a syscall-entry stop.
                 regs.rax = -(Errno::ENOSYS.into_raw() as i64) as u64;
             }
+        }
+        regs
+    };
+    #[cfg(target_arch = "loongarch64")]
+    let regs = {
+        let mut regs = regs;
+        if let Some(orig_a0) = tracee.ptrace_stop_syscall_arg0_for(tid) {
+            regs.orig_a0 = orig_a0 as u64;
         }
         regs
     };
@@ -933,20 +952,22 @@ fn ptrace_write_stopped_user_regs(
         .ok_or_else(|| StarryError::from(Errno::ESRCH))?;
     regs.write_to(&mut uctx)?;
     #[cfg(target_arch = "x86_64")]
-    if tracee.ptrace_stop_is_syscall_for(tid) {
-        if !tracee.set_ptrace_stop_syscall_number_for(tid, regs.orig_rax as usize) {
-            return Err(StarryError::from(Errno::ESRCH));
-        }
-        if matches!(
-            tracee.ptrace_syscall_trace_state_for(tid),
-            crate::task::SyscallTraceState::Entry
-        ) {
+    let updated_syscall_no = if tracee.ptrace_stop_is_syscall_for(tid) {
+        if tracee.ptrace_stop_syscall_phase_for(tid) == Some(crate::task::PtraceSyscallPhase::Entry)
+        {
             // `rax` is the synthetic syscall-entry return value. The tracer
             // changes the syscall to execute through Linux's `orig_rax` field.
             uctx.set_sysno(regs.orig_rax as usize);
         }
-    }
-    if !tracee.set_ptrace_stop_user_context_for(tid, uctx) {
+        Some(regs.orig_rax as usize)
+    } else {
+        None
+    };
+    #[cfg(target_arch = "x86_64")]
+    let updated = tracee.update_ptrace_stop_user_regs_for(tid, uctx, updated_syscall_no);
+    #[cfg(not(target_arch = "x86_64"))]
+    let updated = tracee.update_ptrace_stop_user_regs_for(tid, uctx);
+    if !updated {
         return Err(StarryError::from(Errno::ESRCH));
     }
     Ok(0)

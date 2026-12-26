@@ -12,8 +12,8 @@ use syscalls::Sysno;
 #[cfg(target_arch = "loongarch64")]
 use super::unaligned::{UnalignedEmulationResult, emulate_user_unaligned};
 use super::{
-    FutexContext, SignalCheckOutcome, SyscallRestartInfo, SyscallTraceState, Thread, TidNumber, check_signals,
-    check_signals_with_outcome, current_user_task, ptrace_stop_current,
+    FutexContext, SignalCheckOutcome, SyscallRestartInfo, SyscallTraceState, Thread, TidNumber,
+    check_signals, check_signals_with_outcome, current_user_task, ptrace_stop_current,
     ptrace_syscall_stop_current, raise_signal_fatal, wait_existing_ptrace_stop_current,
 };
 use crate::{
@@ -74,6 +74,8 @@ pub fn new_user_task(
         let curr = current_user_task();
         let mut uctx = UserExecutionContext::bind(uctx)
             .expect("user register image must bind to its current runtime context");
+        let thr = curr.as_thread();
+        thr.publish_user_trap(&uctx, false);
         let mut futex_context = FutexContext::new(&curr);
 
         if let Some(tid) = (set_child_tid as *mut u32).nullable() {
@@ -82,7 +84,6 @@ pub fn new_user_task(
 
         info!("Enter user space: ip={:#x}, sp={:#x}", uctx.ip(), uctx.sp());
 
-        let thr = curr.as_thread();
         let resumed_from_initial_ptrace_stop =
             if thr.proc_data.ptrace_stop_signo_for(thr.tid()).is_some() {
                 wait_existing_ptrace_stop_current(thr, &mut uctx);
@@ -139,18 +140,25 @@ pub fn new_user_task(
             let saved_sysno = uctx.sysno();
             let continuation_ip = uctx.ip();
             let is_syscall = matches!(reason, ReturnReason::Syscall);
-            let mut syscall_restart = SyscallRestart::Allowed;
-
-            if stop_for_pending_ptrace_event(thr, &mut uctx) {
-                continue;
+            let mut trap_published = false;
+            if !matches!(reason, ReturnReason::Interrupt) {
+                thr.publish_user_trap(&uctx, is_syscall);
+                trap_published = true;
             }
+            let mut syscall_restart = SyscallRestart::Allowed;
 
             match reason {
                 ReturnReason::Syscall => {
                     let ptrace_trace = thr.proc_data.ptrace.syscall_trace_if_active(|| thr.tid());
                     if matches!(ptrace_trace, Some((_, SyscallTraceState::Entry)))
-                        && let Some(resume_signo) =
-                            ptrace_syscall_stop_current(thr, Signo::SIGTRAP, &mut uctx, saved_sysno)
+                        && let Some(resume_signo) = ptrace_syscall_stop_current(
+                            thr,
+                            Signo::SIGTRAP,
+                            &mut uctx,
+                            super::PtraceSyscallPhase::Entry,
+                            saved_sysno,
+                            saved_a0,
+                        )
                     {
                         enqueue_ptrace_syscall_resume_signal(thr, resume_signo);
                     }
@@ -175,7 +183,7 @@ pub fn new_user_task(
                         futex_context = FutexContext::new(&curr);
                     }
                     if let Some((tid, _)) = ptrace_trace {
-                        if stop_for_pending_ptrace_event(thr, &mut uctx) {
+                        if stop_for_pending_syscall_ptrace_event(thr, &mut uctx) {
                             continue;
                         }
                         if let Some(former_tid) = thr.proc_data.take_ptrace_exec_stop_pending() {
@@ -195,7 +203,9 @@ pub fn new_user_task(
                                 thr,
                                 Signo::SIGTRAP,
                                 &mut uctx,
+                                super::PtraceSyscallPhase::Exit,
                                 syscall_no,
+                                syscall_arg0,
                             );
                             enqueue_ptrace_syscall_resume_signal(thr, resume_signo.flatten());
                         }
@@ -217,6 +227,9 @@ pub fn new_user_task(
             }
 
             if !thr.unblock_next_signal_check() && thr.has_user_return_work() {
+                if !trap_published {
+                    thr.publish_user_trap(&uctx, false);
+                }
                 let eintr_code = -(crate::Errno::EINTR.into_raw() as isize);
                 let restart = if is_syscall
                     && (uctx.retval() as isize) == eintr_code
@@ -236,6 +249,7 @@ pub fn new_user_task(
                 // Kernel-only processing preserves that internal restart
                 // class; other syscall classes retain their existing policy.
                 let mut pending_restart = restart.as_ref();
+                let mut ptrace_stopped_without_signal = false;
                 let mut deferred_mask_restore = thr.take_deferred_signal_mask_restore();
                 loop {
                     // Match Linux's recalc_sigpending()/TIF_SIGPENDING
@@ -245,6 +259,19 @@ pub fn new_user_task(
                     // pass, so returning to userspace cannot erase the sole
                     // wake reason for a subsequent interruptible syscall.
                     let interrupt_snapshot = thr.interrupt_snapshot();
+                    // Deliver asynchronous PTRACE_EVENT_STOP (from
+                    // PTRACE_INTERRUPT) on the user-return path, after any
+                    // current syscall/fault/exception has completed so an
+                    // in-flight trap is never dropped or skipped. Preserve
+                    // `pending_restart` so a syscall interrupted only by a
+                    // ptrace event stop restarts transparently on resume when
+                    // no signal is delivered (matching Linux).
+                    if can_stop_for_pending_ptrace_event(thr)
+                        && stop_for_pending_ptrace_event(thr, &mut uctx)
+                    {
+                        ptrace_stopped_without_signal = true;
+                        continue;
+                    }
                     loop {
                         let outcome = check_signals_with_outcome(
                             &curr,
@@ -265,7 +292,7 @@ pub fn new_user_task(
                                 // finds no user handler, including after a
                                 // stop/continue cycle or a consumed wakeup.
                                 if let Some(info) = pending_restart
-                                    && info.without_handler
+                                    && (info.without_handler || ptrace_stopped_without_signal)
                                 {
                                     info.restore_context(&mut uctx);
                                     pending_restart = None;
@@ -290,7 +317,11 @@ pub fn new_user_task(
                         }
                     }
                     thr.acknowledge_interrupt(interrupt_snapshot);
-                    if !thr.interrupted() {
+                    if thr.pending_exit()
+                        || (!thr.interrupted()
+                            && !(can_stop_for_pending_ptrace_event(thr)
+                                && has_deliverable_ptrace_pending_event(thr)))
+                    {
                         break;
                     }
                 }
@@ -446,12 +477,36 @@ fn ptrace_exit_event_code(sysno: usize, arg0: usize) -> Option<i32> {
 }
 
 #[inline]
+fn can_stop_for_pending_ptrace_event(thr: &super::Thread) -> bool {
+    !thr.pending_exit()
+        && !thr.has_exit_request()
+        && !thr.signal().is_exiting()
+        && thr.proc_data.signal.group_exit_status().is_none()
+        && !thr.signal().pending().has(Signo::SIGKILL)
+}
+
+#[inline]
+fn has_deliverable_ptrace_pending_event(thr: &super::Thread) -> bool {
+    if !thr.proc_data.has_ptrace_pending_event() {
+        return false;
+    }
+    (thr.proc_data.is_ptrace_traceme() || thr.proc_data.is_ptrace_attached())
+        && thr.proc_data.has_ptrace_pending_event_for(thr.tid())
+}
+
+#[inline]
 fn stop_for_pending_ptrace_event(thr: &super::Thread, uctx: &mut UserContext) -> bool {
+    has_deliverable_ptrace_pending_event(thr)
+        && ptrace_stop_current(thr, Signo::SIGTRAP, uctx).is_some()
+}
+
+#[inline]
+fn stop_for_pending_syscall_ptrace_event(thr: &super::Thread, uctx: &mut UserContext) -> bool {
     if !thr.proc_data.has_ptrace_pending_event() {
         return false;
     }
     let tid = thr.tid();
-    thr.proc_data.has_ptrace_pending_event_for(tid)
+    thr.proc_data.has_ptrace_pending_syscall_event_for(tid)
         && ptrace_stop_current(thr, Signo::SIGTRAP, uctx).is_some()
 }
 

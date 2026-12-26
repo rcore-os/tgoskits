@@ -1,4 +1,4 @@
-use alloc::{borrow::Cow, string::String, sync::Arc, vec::Vec};
+use alloc::{borrow::Cow, boxed::Box, string::String, sync::Arc, vec::Vec};
 use core::{any::Any, cmp::Ordering};
 
 use ax_sync::Mutex;
@@ -85,6 +85,12 @@ impl SimpleFileContent for &'static str {
 impl SimpleFileContent for &'static [u8] {
     fn into_content(self) -> Cow<'static, [u8]> {
         Cow::Borrowed(self)
+    }
+}
+
+impl SimpleFileContent for Cow<'static, [u8]> {
+    fn into_content(self) -> Cow<'static, [u8]> {
+        self
     }
 }
 
@@ -423,41 +429,205 @@ impl<T: DirectRwFsFileOps> RegularFileOps for SpecialFsFile<T> {
     }
 }
 
-// TODO: create a linux like seq file that supports iterating content in chunks instead of reading all content at once, to avoid large memory usage for large files.
-/// A Sequential file, which only supports reading all content. It is used for procfs and sysfs.
+/// A cached sequential-file record paired with an optional producer-owned
+/// validation token.
+///
+/// Ordinary sequential files construct records with [`SeqRecord::plain`] and
+/// incur no validation overhead. Sensitive producers (such as
+/// `/proc/<pid>/syscall`) can attach an opaque validation object via
+/// [`SeqRecord::with_validation`] whose lifetime matches the cached bytes.
+pub struct SeqRecord {
+    bytes: Cow<'static, [u8]>,
+    validation: Option<Box<dyn Any + Send + Sync>>,
+}
+
+impl SeqRecord {
+    /// Creates a plain record with no extra continuation validation state.
+    pub fn plain(bytes: impl Into<Cow<'static, [u8]>>) -> Self {
+        Self {
+            bytes: bytes.into(),
+            validation: None,
+        }
+    }
+
+    /// Creates a record bound to a producer-owned validation token.
+    ///
+    /// While this record remains cached inside [`SeqObject`], `validation`
+    /// stays alive with the buffered bytes and is passed back to
+    /// [`SeqFileOps::validate_record`] before serving any contiguous tail read.
+    pub fn with_validation<V: Any + Send + Sync + 'static>(
+        bytes: impl Into<Cow<'static, [u8]>>,
+        validation: V,
+    ) -> Self {
+        Self {
+            bytes: bytes.into(),
+            validation: Some(Box::new(validation)),
+        }
+    }
+
+    /// Returns the buffered bytes of this record.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Consumes this record and returns its buffered bytes.
+    pub fn into_bytes(self) -> Cow<'static, [u8]> {
+        self.bytes
+    }
+
+    /// Returns the optional producer-owned validation token bound to this record.
+    pub fn validation(&self) -> Option<&(dyn Any + Send + Sync)> {
+        self.validation.as_deref()
+    }
+}
+
+/// Content producer and optional record-validation hook for a single-record
+/// [`SeqObject`] file.
+pub trait SeqFileOps: Send + Sync + 'static {
+    /// Generates a fresh sequential record snapshot.
+    ///
+    /// Returning [`Cow::Borrowed`] avoids copying static payloads on open or
+    /// read.
+    fn read_all(&self) -> VfsResult<Cow<'static, [u8]>>;
+
+    /// Generates a fresh [`SeqRecord`], optionally attaching producer-owned
+    /// validation state bound to the lifetime of the cached bytes.
+    ///
+    /// Ordinary sequential files inherit the default implementation and return
+    /// [`SeqRecord::plain`] with no continuation validation overhead.
+    fn read_record(&self) -> VfsResult<SeqRecord> {
+        Ok(SeqRecord::plain(self.read_all()?))
+    }
+
+    /// Validates a previously cached record before serving bytes on a
+    /// contiguous continuation read (`offset == read_pos`).
+    ///
+    /// Only invoked when the cached [`SeqRecord`] carries a validation token.
+    /// Returning `Err(err)` discards the entire cached record and rejects
+    /// non-zero continuation reads until the caller restarts from offset `0`,
+    /// ensuring bytes from two different security contexts are never spliced.
+    fn validate_record(&self, _validation: &(dyn Any + Send + Sync)) -> VfsResult<()> {
+        Ok(())
+    }
+}
+
+impl<F, R> SeqFileOps for F
+where
+    F: Fn() -> VfsResult<R> + Send + Sync + 'static,
+    R: SimpleFileContent,
+{
+    fn read_all(&self) -> VfsResult<Cow<'static, [u8]>> {
+        Ok((self)()?.into_content())
+    }
+}
+
+struct SeqReadState {
+    record: Option<SeqRecord>,
+    read_pos: u64,
+    /// When a validated record fails continuation validation, keep rejecting
+    /// non-zero reads on this open description until the caller restarts from
+    /// offset `0`, preventing a freshly generated snapshot from being spliced
+    /// onto an already-consumed prefix.
+    invalidated_err: Option<VfsError>,
+}
+
+// TODO: support multi-record streaming iteration for very large virtual files.
+/// A single-record sequential file with per-open-description caching.
+///
+/// Each [`DirectRwFsFileOps::open`] creates an independent reader state backed
+/// by the same [`SeqFileOps`], so `dup`/`fork` share the cached record and
+/// `read_pos` while independent opens remain isolated.
+///
+/// Matching Linux `seq_read_iter` for single-record files, the record is
+/// regenerated on the first read, when reading from offset `0`, or whenever
+/// `offset != read_pos` (non-contiguous seek/`pread`). Contiguous reads reuse
+/// the cached record and return `0` at EOF without regenerating. If the cached
+/// record carries a validation token and [`SeqFileOps::validate_record`]
+/// rejects it, the entire cached record is discarded and subsequent non-zero
+/// reads fail until the caller restarts at offset `0`.
 pub struct SeqObject {
-    ops: Arc<dyn SimpleFileOps>,
-    content_cache: Mutex<Option<Vec<u8>>>,
+    ops: Arc<dyn SeqFileOps>,
+    state: Mutex<SeqReadState>,
 }
 
 impl DirectRwFsFileOps for SeqObject {
-    fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
-        let mut cache = self.content_cache.lock();
-        if cache.is_none() || offset == 0 {
-            let content = self.ops.read_all()?;
-            *cache = Some(content.into_owned());
-        }
+    fn open(&self, _access: OpenAccess) -> VfsResult<Option<Self>> {
+        Ok(Some(Self {
+            ops: Arc::clone(&self.ops),
+            state: Mutex::new(SeqReadState {
+                record: None,
+                read_pos: 0,
+                invalidated_err: None,
+            }),
+        }))
+    }
 
-        let data = cache.as_ref().unwrap();
-        if offset >= data.len() as u64 {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        if buf.is_empty() {
             return Ok(0);
         }
-        let data = &data[offset as usize..];
-        let read = data.len().min(buf.len());
-        buf[..read].copy_from_slice(&data[..read]);
+        let mut state = self.state.lock();
+        if offset != 0
+            && let Some(err) = state.invalidated_err
+        {
+            return Err(err);
+        }
+
+        let needs_refresh = state.record.is_none() || offset == 0 || offset != state.read_pos;
+        if needs_refresh {
+            match self.ops.read_record() {
+                Ok(record) => {
+                    state.record = Some(record);
+                    state.invalidated_err = None;
+                }
+                Err(err) => {
+                    if err != VfsError::Interrupted {
+                        state.record = None;
+                        state.read_pos = 0;
+                    }
+                    return Err(err);
+                }
+            }
+        } else if let Some(validation) = state.record.as_ref().and_then(SeqRecord::validation)
+            && let Err(err) = self.ops.validate_record(validation)
+        {
+            if err == VfsError::Interrupted {
+                // Retryable interruption delivered no bytes: preserve the
+                // cached record and `read_pos` so retrying at the same offset
+                // re-validates and resumes the same snapshot without splicing.
+                return Err(err);
+            }
+            state.record = None;
+            state.read_pos = 0;
+            state.invalidated_err = Some(err);
+            return Err(err);
+        }
+
+        let data = state.record.as_ref().map_or(&[][..], SeqRecord::bytes);
+        let read = usize::try_from(offset)
+            .ok()
+            .filter(|&start| start < data.len())
+            .map_or(0, |start| {
+                let slice = &data[start..];
+                let count = slice.len().min(buf.len());
+                buf[..count].copy_from_slice(&slice[..count]);
+                count
+            });
+        state.read_pos = offset.saturating_add(read as u64);
         Ok(read)
     }
 }
 
 impl SeqObject {
-    /// Creates a new `SeqObject` instance with given file operations.
-    /// Now, we just reuse `SimpleFileOps` for simplicity, but we will likely
-    /// need a separate trait for `SeqObject` in the future when we want to support
-    /// more features like iterating content.
-    pub fn new(ops: impl SimpleFileOps) -> Self {
+    /// Creates a new `SeqObject` instance backed by `ops`.
+    pub fn new(ops: impl SeqFileOps) -> Self {
         Self {
-            content_cache: Mutex::new(None),
             ops: Arc::new(ops),
+            state: Mutex::new(SeqReadState {
+                record: None,
+                read_pos: 0,
+                invalidated_err: None,
+            }),
         }
     }
 }

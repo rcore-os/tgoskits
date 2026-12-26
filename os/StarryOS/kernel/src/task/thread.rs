@@ -7,6 +7,7 @@ use core::{
 };
 
 use ax_runtime::hal::{cpu::user::UserContext, percpu::CpuPin, time::TimeValue};
+use ax_std::os::arceos::task::thread::ThreadState;
 use axpoll_set::PollSet;
 use scope_local::{ActiveScope, LocalItem, Scope};
 use starry_signal::{SignalSet, Signo, api::ThreadSignalManager};
@@ -267,8 +268,57 @@ impl ThreadSecurity {
     }
 }
 
+/// Syscall metadata passed when constructing a [`UserTrapSnapshot`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SyscallTrapInfo {
+    pub(crate) number: usize,
+    pub(crate) arg0: usize,
+}
+
+/// User registers retained while a thread handles its last userspace trap.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct UserTrapSnapshot {
+    pub(crate) syscall: Option<(i32, [usize; 6])>,
+    pub(crate) sp: usize,
+    pub(crate) pc: usize,
+}
+
+impl UserTrapSnapshot {
+    pub(crate) fn from_context(
+        context: &UserContext,
+        syscall: Option<SyscallTrapInfo>,
+    ) -> Self {
+        let syscall = syscall
+            .and_then(|info| {
+                i32::try_from(info.number as isize)
+                    .ok()
+                    .filter(|&nr| nr >= 0)
+                    .map(|nr| (nr, info.arg0))
+            })
+            .map(|(nr, arg0)| {
+                (
+                    nr,
+                    [
+                        arg0,
+                        context.arg1(),
+                        context.arg2(),
+                        context.arg3(),
+                        context.arg4(),
+                        context.arg5(),
+                    ],
+                )
+            });
+        Self {
+            syscall,
+            sp: context.sp(),
+            pc: context.ip(),
+        }
+    }
+}
+
 /// Probe, crash-dump, and PMU state observed from trap or scheduler context.
 struct ThreadTrace {
+    user_trap: RawSpinLock<Option<UserTrapSnapshot>>,
     fault_dump_signo: AtomicU8,
     kretprobe_stack:
         RawSpinLock<BoundedStack<kprobe::retprobe::RetprobeInstance, KRETPROBE_STACK_CAPACITY>>,
@@ -279,10 +329,56 @@ struct ThreadTrace {
 impl ThreadTrace {
     fn new() -> Self {
         Self {
+            user_trap: RawSpinLock::new(None),
             fault_dump_signo: AtomicU8::new(0),
             kretprobe_stack: RawSpinLock::new(BoundedStack::new()),
             #[cfg(target_arch = "aarch64")]
             perf: crate::perf::task_context::ThreadPerfContext::new(),
+        }
+    }
+}
+
+impl UserTaskRef {
+    /// Observes this exact thread's current user-register trap snapshot.
+    ///
+    /// While this TID has an active ptrace stop, the stop record under
+    /// `ptrace.stops` is the single source of truth so tracer register writes
+    /// (`PTRACE_SETREGS`/`PTRACE_SETREGSET`) are visible immediately without
+    /// maintaining a duplicate copy. Once no active stop exists for this TID,
+    /// observation falls back to the thread's last trap snapshot only while it
+    /// is blocked in the kernel (or sampling itself).
+    pub(crate) fn sample_user_trap(&self, reader: &Self) -> Option<UserTrapSnapshot> {
+        let thread = self.as_thread();
+        let tid = thread.tid();
+        match thread.proc_data.ptrace_stop_trap_snapshot_for(tid) {
+            super::PtraceStopSnapshot::Active(snapshot) => return Some(snapshot),
+            super::PtraceStopSnapshot::Resuming => return None,
+            super::PtraceStopSnapshot::Absent => {}
+        }
+        let own_trap = self.id() == reader.id();
+        if !own_trap && self.state() != ThreadState::Blocked {
+            return None;
+        }
+        let snapshot = {
+            let guard = thread.trace.user_trap.lock();
+            if !own_trap && self.state() != ThreadState::Blocked {
+                return None;
+            }
+            *guard
+        };
+        // Recheck ptrace stop state (outside the `user_trap` spinlock) and
+        // scheduler state so a concurrent stop install/resume handoff cannot
+        // expose a stale pre-stop ordinary trap snapshot.
+        match thread.proc_data.ptrace_stop_trap_snapshot_for(tid) {
+            super::PtraceStopSnapshot::Active(active) => Some(active),
+            super::PtraceStopSnapshot::Resuming => None,
+            super::PtraceStopSnapshot::Absent => {
+                if own_trap || self.state() == ThreadState::Blocked {
+                    snapshot
+                } else {
+                    None
+                }
+            }
         }
     }
 }
@@ -368,6 +464,17 @@ pub struct Thread {
 }
 
 impl Thread {
+    pub(crate) fn publish_user_trap(&self, context: &UserContext, in_syscall: bool) {
+        let syscall = in_syscall.then(|| SyscallTrapInfo {
+            number: context.sysno(),
+            arg0: context.arg0(),
+        });
+        let snapshot = UserTrapSnapshot::from_context(context, syscall);
+        // `user_trap` is accessed strictly from task context (never hard IRQ),
+        // so preemption-only locking avoids IRQ-mask overhead on syscall traps.
+        *self.trace.user_trap.lock() = Some(snapshot);
+    }
+
     /// Prepares this unpublished child's MM-release completion.
     pub(crate) fn prepare_vfork_done(&self) -> crate::StarryResult<()> {
         let poll = super::allocation::try_arc(PollSet::new())?;
@@ -925,6 +1032,7 @@ impl Thread {
             || self.signal().has_pending_signal_work()
             || self.has_exit_request()
             || self.lifecycle.deadline_overrun.is_pending()
+            || self.proc_data.has_ptrace_pending_event()
             || self
                 .signals
                 .deferred_mask_restore_pending

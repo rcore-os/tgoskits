@@ -43,7 +43,11 @@ mod user_wait;
 use alloc::sync::Arc;
 use core::any::Any;
 
-pub(crate) use process_ptrace::{PtraceAttachMode, PtraceWaitAction, PtraceWaitStop};
+pub(crate) use process_ptrace::{
+    PtraceAccessMode, PtraceAttachMode, PtraceStopSnapshot, PtraceSyscallPhase,
+    PtraceTargetContext, PtraceWaitAction, PtraceWaitStop, ptrace_authorize_context,
+    ptrace_may_access,
+};
 pub use process_ptrace::{PtraceStopFpData, SyscallTraceState};
 use starry_signal::{
     Signo,
@@ -62,6 +66,7 @@ pub(crate) use self::{
     pid::*,
     process_identity::*,
     process_memory::{PreparedProcessMemory, scheduler_address_space},
+    thread::{SyscallTrapInfo, UserTrapSnapshot},
 };
 use self::{
     job_control::ProcessJobControl, process_accounting::ProcessAccountingState,

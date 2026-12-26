@@ -1,6 +1,6 @@
 //! Ptrace ownership, stop records, and architecture register snapshots.
 
-use alloc::{collections::BTreeMap, sync::Arc};
+use alloc::{collections::BTreeMap, string::String, sync::Arc};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use ax_runtime::hal::cpu::user::UserContext;
@@ -8,8 +8,161 @@ use axpoll::IoEvents;
 use axpoll_set::PollSet;
 use starry_signal::{SignalInfo, Signo};
 
-use super::{PidIdentity, PidSnapshot, PidView, ProcessData, TidNumber};
+use super::{
+    Cred, PidIdentity, PidSnapshot, PidView, ProcessData, SyscallTrapInfo, TidNumber, UserTaskRef,
+    thread::UserTrapSnapshot,
+};
 use crate::sync::Mutex;
+
+/// Access mode for Linux-style `ptrace_may_access()` authorization.
+///
+/// Distinguishes inspection strength (`Read` vs `Attach`) and which caller
+/// credentials are evaluated (`FsCreds` for procfs/VFS operations vs
+/// `RealCreds` for `ptrace(2)` attach/seize).
+///
+/// Current StarryOS scope: enforces same-thread-group bypass, user-namespace
+/// scoping of `CAP_SYS_PTRACE`, UID/GID matching, `dumpable == 1`, and
+/// capability-subset checks. LSM and Yama `ptrace_scope` hooks are not yet
+/// implemented in StarryOS, so `Read` and `Attach` currently share this DAC +
+/// dumpable + capability core while keeping distinct modes at call sites.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PtraceAccessMode {
+    /// `PTRACE_MODE_READ_FSCREDS` (e.g. procfs magic links).
+    ReadFs,
+    /// `PTRACE_MODE_ATTACH_FSCREDS` (e.g. `/proc/<pid>/syscall`).
+    AttachFs,
+    /// `PTRACE_MODE_ATTACH_REALCREDS` (e.g. `ptrace(PTRACE_ATTACH/SEIZE)`).
+    AttachReal,
+}
+
+/// Observed security context of one exact target task at the instant
+/// [`ptrace_authorize_context`] evaluated authorization.
+///
+/// Retaining the immutable `Arc`s (`target_identity`, `target_cred`, and
+/// `target_image`) prevents heap-address reuse while a cached record holds
+/// this context, so `Arc::ptr_eq` uniquely identifies the exact target thread,
+/// credential generation, and exec image generation (since every `execve`
+/// commit replaces `ProcessData::exe_path` with a newly allocated `Arc`).
+#[derive(Clone)]
+pub(crate) struct PtraceTargetContext {
+    target_identity: Arc<PidIdentity>,
+    target_cred: Arc<Cred>,
+    target_dumpable: i32,
+    target_image: Arc<String>,
+}
+
+impl PtraceTargetContext {
+    /// Captures the target thread's exact identity, immutable credential
+    /// snapshot, `dumpable` state, and exec image identity.
+    ///
+    /// Reads target credentials BEFORE `dumpable()` (SeqCst). Credential
+    /// setters clear `dumpable` before publishing new credentials, so any
+    /// observer that sees the new credentials is guaranteed to also observe
+    /// `dumpable == 0`.
+    pub(crate) fn capture(target: &UserTaskRef) -> Self {
+        let target_thread = target.as_thread();
+        let target_identity = target_thread.pid_identity();
+        let target_cred = target_thread.cred();
+        let target_dumpable = target_thread.proc_data.dumpable();
+        let target_image = target_thread.proc_data.exe_path();
+        Self {
+            target_identity,
+            target_cred,
+            target_dumpable,
+            target_image,
+        }
+    }
+
+    /// Returns whether two observations belong to the exact same target
+    /// security context (same thread identity, credential generation,
+    /// `dumpable` state, and exec image generation).
+    pub(crate) fn same_security_context(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.target_identity, &other.target_identity)
+            && Arc::ptr_eq(&self.target_cred, &other.target_cred)
+            && self.target_dumpable == other.target_dumpable
+            && Arc::ptr_eq(&self.target_image, &other.target_image)
+    }
+
+    fn authorizes(
+        &self,
+        caller: &UserTaskRef,
+        target: &UserTaskRef,
+        mode: PtraceAccessMode,
+    ) -> bool {
+        let caller_thread = caller.as_thread();
+        let target_thread = target.as_thread();
+        if Arc::ptr_eq(&caller_thread.proc_data, &target_thread.proc_data) {
+            return true;
+        }
+        let from = caller_thread.cred();
+        let same_user_ns = Arc::ptr_eq(from.user_namespace(), self.target_cred.user_namespace());
+        let has_cap_sys_ptrace = from.has_cap_in(
+            self.target_cred.user_namespace(),
+            linux_raw_sys::general::CAP_SYS_PTRACE,
+        );
+        ptrace_may_access_creds(
+            &from,
+            &self.target_cred,
+            same_user_ns,
+            has_cap_sys_ptrace,
+            self.target_dumpable,
+            mode,
+        )
+    }
+}
+
+/// Authorizes `caller` against `target` under `mode` and returns the exact
+/// [`PtraceTargetContext`] observation used to make that decision.
+///
+/// Ptrace-relationship rules (such as rejecting self-attach or already-traced
+/// targets) belong to `ptrace(2)` itself and are intentionally excluded here so
+/// procfs readers only apply credential/dumpable/namespace authorization.
+pub(crate) fn ptrace_authorize_context(
+    caller: &UserTaskRef,
+    target: &UserTaskRef,
+    mode: PtraceAccessMode,
+) -> Option<PtraceTargetContext> {
+    let ctx = PtraceTargetContext::capture(target);
+    ctx.authorizes(caller, target, mode).then_some(ctx)
+}
+
+/// Checks whether `caller` may inspect or attach to `target` under `mode`.
+pub(crate) fn ptrace_may_access(
+    caller: &UserTaskRef,
+    target: &UserTaskRef,
+    mode: PtraceAccessMode,
+) -> bool {
+    ptrace_authorize_context(caller, target, mode).is_some()
+}
+
+fn ptrace_may_access_creds(
+    caller: &Cred,
+    target: &Cred,
+    same_user_ns: bool,
+    caller_has_cap_sys_ptrace: bool,
+    target_dumpable: i32,
+    mode: PtraceAccessMode,
+) -> bool {
+    if caller_has_cap_sys_ptrace {
+        return true;
+    }
+    if !same_user_ns || target_dumpable != 1 {
+        return false;
+    }
+    let (caller_uid, caller_gid, caller_caps) = match mode {
+        PtraceAccessMode::ReadFs | PtraceAccessMode::AttachFs => {
+            (caller.fsuid, caller.fsgid, caller.cap_effective)
+        }
+        PtraceAccessMode::AttachReal => (caller.uid, caller.gid, caller.cap_permitted),
+    };
+    [target.uid, target.euid, target.suid]
+        .iter()
+        .all(|id| *id == caller_uid)
+        && [target.gid, target.egid, target.sgid]
+            .iter()
+            .all(|id| *id == caller_gid)
+        && target.cap_permitted & !caller_caps == 0
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SyscallTraceState {
@@ -54,25 +207,42 @@ pub(crate) enum PtraceWaitAction {
     Consume,
 }
 
+/// Boundary at which a ptrace syscall stop was recorded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PtraceSyscallPhase {
+    Entry,
+    Exit,
+}
+
+/// Three-state ptrace stop observation for one exact TID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PtraceStopSnapshot {
+    /// This TID currently owns an active ptrace stop (`signo.is_some()`).
+    Active(UserTrapSnapshot),
+    /// The tracer resumed this TID (`signo == None`), but the tracee has not
+    /// yet consumed its stop record; callers must report `running` instead of
+    /// falling back to any stale pre-stop trap snapshot.
+    Resuming,
+    /// This TID has no stop record in `ptrace.stops`.
+    Absent,
+}
+
 #[derive(Clone, Copy)]
 enum PtraceStopKind {
     Signal,
     Syscall {
-        #[cfg(target_arch = "x86_64")]
+        phase: PtraceSyscallPhase,
         number: usize,
+        original_arg0: usize,
     },
 }
 
 impl PtraceStopKind {
-    fn syscall(number: usize) -> Self {
-        #[cfg(target_arch = "x86_64")]
-        {
-            Self::Syscall { number }
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            let _ = number;
-            Self::Syscall {}
+    fn syscall(phase: PtraceSyscallPhase, number: usize, original_arg0: usize) -> Self {
+        Self::Syscall {
+            phase,
+            number,
+            original_arg0,
         }
     }
 
@@ -81,10 +251,26 @@ impl PtraceStopKind {
     }
 
     #[cfg(target_arch = "x86_64")]
+    fn syscall_phase(self) -> Option<PtraceSyscallPhase> {
+        match self {
+            Self::Signal => None,
+            Self::Syscall { phase, .. } => Some(phase),
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
     fn syscall_number(self) -> Option<usize> {
         match self {
             Self::Signal => None,
-            Self::Syscall { number } => Some(number),
+            Self::Syscall { number, .. } => Some(number),
+        }
+    }
+
+    #[cfg(target_arch = "loongarch64")]
+    fn syscall_arg0(self) -> Option<usize> {
+        match self {
+            Self::Signal => None,
+            Self::Syscall { original_arg0, .. } => Some(original_arg0),
         }
     }
 }
@@ -170,6 +356,13 @@ impl PtracePendingEvents {
         self.events.lock().contains_key(&tid)
     }
 
+    fn event_for(&self, tid: TidNumber) -> Option<u32> {
+        if !self.present() {
+            return None;
+        }
+        self.events.lock().get(&tid).map(|pending| pending.event)
+    }
+
     fn is_empty(&self) -> bool {
         if !self.present() {
             return true;
@@ -223,10 +416,39 @@ impl ProcessPtraceState {
     }
 
     fn publish_stop(&self, tid: TidNumber, signo: Signo, uctx: &UserContext, kind: PtraceStopKind) {
-        let pending_event = self.pending_events.remove(tid);
+        // PTRACE_EVENT_* payloads belong to event/signal stops, never syscall
+        // entry/exit stops. Leaving `pending_events` intact on syscall stops
+        // preserves an asynchronous `PTRACE_INTERRUPT` until the user-return
+        // path delivers `PTRACE_EVENT_STOP`.
+        let pending_event = match kind {
+            PtraceStopKind::Signal => self.pending_events.remove(tid),
+            PtraceStopKind::Syscall { .. } => None,
+        };
         let stop = PtraceStopRecord::new(signo, uctx, kind, pending_event);
         self.stops.lock().insert(tid, stop);
         self.selected_tid.store(tid.get(), Ordering::Release);
+    }
+
+    fn stop_trap_snapshot_for(&self, tid: TidNumber) -> PtraceStopSnapshot {
+        let stops = self.stops.lock();
+        let Some(stop) = stops.get(&tid) else {
+            return PtraceStopSnapshot::Absent;
+        };
+        if stop.signo.is_none() {
+            return PtraceStopSnapshot::Resuming;
+        }
+        let syscall = match stop.kind {
+            PtraceStopKind::Signal => None,
+            PtraceStopKind::Syscall {
+                number,
+                original_arg0,
+                ..
+            } => Some(SyscallTrapInfo {
+                number,
+                arg0: original_arg0,
+            }),
+        };
+        PtraceStopSnapshot::Active(UserTrapSnapshot::from_context(&stop.uctx, syscall))
     }
 
     /// Snapshots ptrace work for one syscall boundary.
@@ -257,6 +479,12 @@ impl ProcessPtraceState {
     fn has_pending_event_for(&self, tid: TidNumber) -> bool {
         self.pending_events.contains_key(tid)
     }
+
+    fn has_pending_syscall_event_for(&self, tid: TidNumber) -> bool {
+        self.pending_events
+            .event_for(tid)
+            .is_some_and(|event| event != crate::syscall::ptrace::PTRACE_EVENT_STOP)
+    }
 }
 
 #[cfg(axtest)]
@@ -273,11 +501,13 @@ fn inactive_ptrace_syscall_gate_is_lock_free_for_test() -> bool {
 fn inactive_ptrace_pending_event_gate_is_nonblocking_for_test() -> bool {
     let state = ProcessPtraceState::new();
     let tid = TidNumber::try_from(1).unwrap();
-    // Both inactive queries must complete while this task owns the real map
+    // All inactive queries must complete while this task owns the real map
     // lock. A regression takes the same nonrecursive Mutex again instead of
     // relying on another CPU to run within an arbitrary number of yields.
     let _pending_events = state.pending_events.events.lock();
-    !state.has_pending_event_for(tid) && state.pending_events.is_empty()
+    !state.has_pending_event_for(tid)
+        && !state.has_pending_syscall_event_for(tid)
+        && state.pending_events.is_empty()
 }
 
 #[cfg(target_arch = "riscv64")]
@@ -358,15 +588,21 @@ impl ProcessData {
     }
 
     /// Record that this tracee is stopped at a syscall entry or exit boundary.
-    pub fn set_ptrace_syscall_stop(
+    pub(crate) fn set_ptrace_syscall_stop(
         &self,
         tid: TidNumber,
         signo: Signo,
         uctx: &UserContext,
+        phase: PtraceSyscallPhase,
         syscall_no: usize,
+        original_arg0: usize,
     ) {
-        self.ptrace
-            .publish_stop(tid, signo, uctx, PtraceStopKind::syscall(syscall_no));
+        self.ptrace.publish_stop(
+            tid,
+            signo,
+            uctx,
+            PtraceStopKind::syscall(phase, syscall_no, original_arg0),
+        );
     }
 
     pub fn select_ptrace_stop(&self, tid: TidNumber) -> bool {
@@ -411,10 +647,22 @@ impl ProcessData {
             .is_some_and(|stop| stop.kind.is_syscall())
     }
 
+    /// Returns the syscall boundary phase associated with an active syscall stop.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn ptrace_stop_syscall_phase_for(&self, tid: TidNumber) -> Option<PtraceSyscallPhase> {
+        self.ptrace.stops.lock().get(&tid)?.kind.syscall_phase()
+    }
+
     /// Returns the original syscall number associated with a syscall stop.
     #[cfg(target_arch = "x86_64")]
     pub fn ptrace_stop_syscall_number_for(&self, tid: TidNumber) -> Option<usize> {
         self.ptrace.stops.lock().get(&tid)?.kind.syscall_number()
+    }
+
+    /// Returns the preserved pre-execution first syscall argument for a syscall stop.
+    #[cfg(target_arch = "loongarch64")]
+    pub fn ptrace_stop_syscall_arg0_for(&self, tid: TidNumber) -> Option<usize> {
+        self.ptrace.stops.lock().get(&tid)?.kind.syscall_arg0()
     }
 
     /// Captures and optionally consumes one report without retaining a lock
@@ -497,33 +745,70 @@ impl ProcessData {
         !self.ptrace.stops.lock().contains_key(&tid)
     }
 
+    /// Atomically observes the ptrace stop state for one exact TID.
+    ///
+    /// Distinguishes an active stop (`Active`), a tracer-resumed stop whose
+    /// record has not yet been consumed by the tracee (`Resuming`), and the
+    /// absence of any stop record (`Absent`), without ever falling back to the
+    /// thread-group leader or any sibling thread.
+    pub(crate) fn ptrace_stop_trap_snapshot_for(&self, tid: TidNumber) -> PtraceStopSnapshot {
+        self.ptrace.stop_trap_snapshot_for(tid)
+    }
+
     pub fn ptrace_stop_user_context_for(&self, tid: TidNumber) -> Option<UserContext> {
         self.ptrace.stops.lock().get(&tid).map(|stop| stop.uctx)
     }
 
-    pub fn set_ptrace_stop_user_context_for(&self, tid: TidNumber, uctx: UserContext) -> bool {
+    /// Atomically updates a stopped tracee's saved register context and any
+    /// syscall-stop metadata owned under `ptrace.stops`.
+    ///
+    /// At a syscall entry stop, updated syscall number and `arg0` take effect
+    /// immediately for subsequent observations and execution. At a syscall exit
+    /// stop on architectures where the return register overlaps `arg0`
+    /// (aarch64/riscv64/loongarch64), modifying the return value updates
+    /// `stop.uctx` without overwriting the preserved executed `number` or
+    /// `original_arg0`.
+    pub(crate) fn update_ptrace_stop_user_regs_for(
+        &self,
+        tid: TidNumber,
+        uctx: UserContext,
+        #[cfg(target_arch = "x86_64")] syscall_no: Option<usize>,
+    ) -> bool {
         let mut stops = self.ptrace.stops.lock();
         let Some(stop) = stops.get_mut(&tid) else {
             return false;
         };
-        stop.uctx = uctx;
-        true
-    }
-
-    /// Replaces the original syscall number held for a stopped tracee.
-    #[cfg(target_arch = "x86_64")]
-    pub fn set_ptrace_stop_syscall_number_for(&self, tid: TidNumber, syscall_no: usize) -> bool {
-        let mut stops = self.ptrace.stops.lock();
-        let Some(stop) = stops.get_mut(&tid) else {
-            return false;
-        };
+        #[cfg(target_arch = "x86_64")]
         match &mut stop.kind {
-            PtraceStopKind::Signal => false,
-            PtraceStopKind::Syscall { number } => {
-                *number = syscall_no;
-                true
+            PtraceStopKind::Signal => {
+                if syscall_no.is_some() {
+                    return false;
+                }
+            }
+            PtraceStopKind::Syscall {
+                number,
+                original_arg0,
+                ..
+            } => {
+                if let Some(syscall_no) = syscall_no {
+                    *number = syscall_no;
+                }
+                // On x86_64, `rdi` (arg0) is distinct from `rax` (retval).
+                *original_arg0 = uctx.arg0();
             }
         }
+        #[cfg(not(target_arch = "x86_64"))]
+        if let PtraceStopKind::Syscall {
+            phase: PtraceSyscallPhase::Entry,
+            number,
+            original_arg0,
+        } = &mut stop.kind
+        {
+            *number = uctx.sysno();
+            *original_arg0 = uctx.arg0();
+        }
+        stop.uctx = uctx;
+        true
     }
 
     pub fn resume_ptrace_stop_with_signal_for(&self, tid: TidNumber, signo: u32) {
@@ -729,6 +1014,17 @@ impl ProcessData {
         self.ptrace.has_pending_event_for(tid)
     }
 
+    /// Returns whether `tid` has a syscall-produced ptrace event pending
+    /// (e.g. `PTRACE_EVENT_CLONE`/`FORK`/`VFORK`/`VFORK_DONE`), excluding
+    /// asynchronous `PTRACE_EVENT_STOP` requests delivered on return to user.
+    pub fn has_ptrace_pending_syscall_event_for(&self, tid: TidNumber) -> bool {
+        self.ptrace.has_pending_syscall_event_for(tid)
+    }
+
+    pub fn clear_ptrace_pending_events(&self) {
+        self.ptrace.pending_events.clear();
+    }
+
     /// Returns whether any thread has pending ptrace event work.
     ///
     /// A true result selects the per-TID map lookup; it does not imply that
@@ -903,8 +1199,8 @@ impl ProcessData {
 
 #[cfg(all(test, not(axtest)))]
 mod tests {
-    use super::ProcessPtraceState;
-    use crate::sync::Mutex;
+    use super::{ProcessPtraceState, PtraceAccessMode, ptrace_may_access_creds};
+    use crate::{sync::Mutex, task::Cred};
 
     #[test]
     fn ptrace_heap_registries_use_sleepable_pi_locks() {
@@ -931,6 +1227,126 @@ mod tests {
                 .is_none()
         );
     }
+
+    fn unprivileged_cred(uid: u32, gid: u32) -> Cred {
+        let mut cred = Cred::root();
+        cred.uid = uid;
+        cred.euid = uid;
+        cred.suid = uid;
+        cred.fsuid = uid;
+        cred.gid = gid;
+        cred.egid = gid;
+        cred.sgid = gid;
+        cred.fsgid = gid;
+        cred.cap_permitted = 0;
+        cred.cap_effective = 0;
+        cred.cap_inheritable = 0;
+        cred
+    }
+
+    #[test]
+    fn ptrace_access_policy_enforces_dumpable_uids_caps_and_cred_source() {
+        let root = Cred::root();
+        let user_a = unprivileged_cred(1000, 1000);
+        let user_b = unprivileged_cred(1001, 1001);
+
+        // Same UID/GID + dumpable == 1 succeeds without CAP_SYS_PTRACE.
+        assert!(ptrace_may_access_creds(
+            &user_a,
+            &user_a,
+            true,
+            false,
+            1,
+            PtraceAccessMode::AttachFs,
+        ));
+        // Same UID/GID + dumpable == 0 fails without CAP_SYS_PTRACE, succeeds with it.
+        assert!(!ptrace_may_access_creds(
+            &user_a,
+            &user_a,
+            true,
+            false,
+            0,
+            PtraceAccessMode::AttachFs,
+        ));
+        assert!(ptrace_may_access_creds(
+            &root,
+            &user_a,
+            true,
+            true,
+            0,
+            PtraceAccessMode::AttachFs,
+        ));
+        // Cross-UID fails for unprivileged caller.
+        assert!(!ptrace_may_access_creds(
+            &user_b,
+            &user_a,
+            true,
+            false,
+            1,
+            PtraceAccessMode::ReadFs,
+        ));
+        // FsCreds checks fsuid/fsgid while RealCreds checks real uid/gid.
+        let mut split_cred = unprivileged_cred(1000, 1000);
+        split_cred.fsuid = 1001;
+        split_cred.fsgid = 1001;
+        assert!(!ptrace_may_access_creds(
+            &split_cred,
+            &user_a,
+            true,
+            false,
+            1,
+            PtraceAccessMode::AttachFs,
+        ));
+        assert!(ptrace_may_access_creds(
+            &split_cred,
+            &user_a,
+            true,
+            false,
+            1,
+            PtraceAccessMode::AttachReal,
+        ));
+        // Foreign userns without CAP_SYS_PTRACE over target's userns is denied; with it, allowed.
+        assert!(!ptrace_may_access_creds(
+            &root,
+            &user_a,
+            false,
+            false,
+            1,
+            PtraceAccessMode::AttachFs,
+        ));
+        assert!(ptrace_may_access_creds(
+            &root,
+            &user_a,
+            false,
+            true,
+            1,
+            PtraceAccessMode::AttachFs,
+        ));
+        // Target holding permitted capabilities missing from caller is denied.
+        let mut privileged_target = unprivileged_cred(1000, 1000);
+        privileged_target.cap_permitted = 1 << 12; // CAP_NET_ADMIN
+        assert!(!ptrace_may_access_creds(
+            &user_a,
+            &privileged_target,
+            true,
+            false,
+            1,
+            PtraceAccessMode::AttachFs,
+        ));
+    }
+
+    #[test]
+    fn inactive_pending_event_gates_are_lock_free() {
+        use crate::task::TidNumber;
+
+        let state = ProcessPtraceState::new();
+        let tid = TidNumber::try_from(7).unwrap();
+        // Taking `pending_events.events` panics without an initialized ax-task
+        // runtime, so these assertions prove both inactive gates stay lock-free.
+        assert!(!state.pending_events.present());
+        assert!(!state.has_pending_event_for(tid));
+        assert!(!state.has_pending_syscall_event_for(tid));
+    }
 }
 
 #[cfg(all(test, axtest))]
@@ -938,7 +1354,7 @@ mod axtests {
     use ax_runtime::hal::cpu::user::UserContext;
     use starry_signal::Signo;
 
-    use super::{ProcessPtraceState, PtraceStopKind};
+    use super::{ProcessPtraceState, PtraceStopKind, PtraceStopSnapshot, PtraceSyscallPhase};
     use crate::task::TidNumber;
 
     #[axtest::axtest]
@@ -947,13 +1363,138 @@ mod axtests {
         let tid = TidNumber::try_from(1).unwrap();
         let uctx = UserContext::new(0, 0.into(), 0);
 
-        state.publish_stop(tid, Signo::SIGTRAP, &uctx, PtraceStopKind::syscall(39));
+        state.publish_stop(
+            tid,
+            Signo::SIGTRAP,
+            &uctx,
+            PtraceStopKind::syscall(PtraceSyscallPhase::Entry, 39, 0x1234),
+        );
 
         let stops = state.stops.lock();
         let stop = stops.get(&tid).unwrap();
         assert!(stop.kind.is_syscall());
         #[cfg(target_arch = "x86_64")]
         assert_eq!(stop.kind.syscall_number(), Some(39));
+    }
+
+    #[axtest::axtest]
+    fn ptrace_stop_trap_snapshot_uses_exact_tid_and_preserves_orig_syscall() {
+        let state = ProcessPtraceState::new();
+        let leader = TidNumber::try_from(10).unwrap();
+        let worker = TidNumber::try_from(11).unwrap();
+
+        // 1. Entry stop: nr and arg0 come from pre-execution values and update on SETREGSET.
+        let mut entry_uctx = UserContext::new(0x401000, 0x7000_1000usize.into(), 0);
+        entry_uctx.set_sysno(57);
+        entry_uctx.set_arg0(0x1111);
+        entry_uctx.set_arg1(0x2222);
+        state.publish_stop(
+            leader,
+            Signo::SIGTRAP,
+            &entry_uctx,
+            PtraceStopKind::syscall(PtraceSyscallPhase::Entry, 57, 0x1111),
+        );
+
+        // Sibling TID must never fall back to leader's stop record.
+        assert_eq!(
+            state.stop_trap_snapshot_for(worker),
+            PtraceStopSnapshot::Absent
+        );
+
+        let PtraceStopSnapshot::Active(entry_snap) = state.stop_trap_snapshot_for(leader) else {
+            panic!("expected active entry stop snapshot");
+        };
+        assert_eq!(entry_snap.sp, 0x7000_1000);
+        assert_eq!(entry_snap.pc, 0x401000);
+        assert_eq!(entry_snap.syscall.map(|(nr, args)| (nr, args[0], args[1])), Some((57, 0x1111, 0x2222)));
+
+        // Simulate entry SETREGSET changing arg0 and syscall number under stops lock.
+        {
+            let mut stops = state.stops.lock();
+            let stop = stops.get_mut(&leader).unwrap();
+            stop.uctx.set_sysno(58);
+            stop.uctx.set_arg0(0x3333);
+            if let PtraceStopKind::Syscall {
+                phase: PtraceSyscallPhase::Entry,
+                number,
+                original_arg0,
+            } = &mut stop.kind
+            {
+                *number = 58;
+                *original_arg0 = stop.uctx.arg0();
+            }
+        }
+        let PtraceStopSnapshot::Active(patched_entry) = state.stop_trap_snapshot_for(leader) else {
+            panic!("expected active patched entry stop snapshot");
+        };
+        assert_eq!(
+            patched_entry.syscall.map(|(nr, args)| (nr, args[0])),
+            Some((58, 0x3333))
+        );
+
+        // 2. Exit stop: retval overwrites return register (rax on x86_64, x0/a0 on
+        // aarch64/riscv64/loongarch64). Both syscall number AND original arg0 must remain
+        // preserved even if a tracer rewrites the return register at the exit stop.
+        let mut exit_uctx = UserContext::new(0x401004, 0x7000_1000usize.into(), 0);
+        exit_uctx.set_sysno(58);
+        exit_uctx.set_arg0(0x3333);
+        exit_uctx.set_arg1(0x2222);
+        exit_uctx.set_retval((-9isize) as usize);
+        state.publish_stop(
+            leader,
+            Signo::SIGTRAP,
+            &exit_uctx,
+            PtraceStopKind::syscall(PtraceSyscallPhase::Exit, 58, 0x3333),
+        );
+
+        let PtraceStopSnapshot::Active(exit_snap) = state.stop_trap_snapshot_for(leader) else {
+            panic!("expected active exit stop snapshot");
+        };
+        assert_eq!(exit_snap.sp, 0x7000_1000);
+        assert_eq!(exit_snap.pc, 0x401004);
+        assert_eq!(
+            exit_snap.syscall.map(|(nr, args)| (nr, args[0], args[1])),
+            Some((58, 0x3333, 0x2222))
+        );
+
+        // Modifying retval at exit stop must NOT clobber preserved original_arg0 on
+        // overlapping architectures (and leaves rdi intact on x86_64).
+        {
+            let mut stops = state.stops.lock();
+            let stop = stops.get_mut(&leader).unwrap();
+            stop.uctx.set_retval(0x4242);
+        }
+        let PtraceStopSnapshot::Active(exit_after_set) = state.stop_trap_snapshot_for(leader) else {
+            panic!("expected active exit stop after retval update");
+        };
+        assert_eq!(
+            exit_after_set.syscall.map(|(nr, args)| (nr, args[0])),
+            Some((58, 0x3333))
+        );
+
+        // 3. Signal stop reports `-1` (`syscall == None`) with the stop's SP/PC.
+        let sig_uctx = UserContext::new(0x402000, 0x7000_2000usize.into(), 0);
+        state.publish_stop(worker, Signo::SIGSTOP, &sig_uctx, PtraceStopKind::Signal);
+        let PtraceStopSnapshot::Active(sig_snap) = state.stop_trap_snapshot_for(worker) else {
+            panic!("expected active signal stop snapshot");
+        };
+        assert_eq!(sig_snap.syscall, None);
+        assert_eq!(sig_snap.sp, 0x7000_2000);
+        assert_eq!(sig_snap.pc, 0x402000);
+
+        // 4. Resume handoff: once tracer clears `signo`, state MUST be `Resuming` (never
+        // `Absent`, so procfs reports `running` instead of falling back to a stale trap)
+        // until the tracee removes the stop record.
+        state.stops.lock().get_mut(&leader).unwrap().signo = None;
+        assert_eq!(
+            state.stop_trap_snapshot_for(leader),
+            PtraceStopSnapshot::Resuming
+        );
+        state.stops.lock().remove(&leader);
+        assert_eq!(
+            state.stop_trap_snapshot_for(leader),
+            PtraceStopSnapshot::Absent
+        );
     }
 
     #[axtest::axtest]
@@ -964,5 +1505,62 @@ mod axtests {
     #[axtest::axtest]
     fn inactive_ptrace_pending_event_gate_is_nonblocking() {
         assert!(super::inactive_ptrace_pending_event_gate_is_nonblocking_for_test());
+    }
+
+    #[axtest::axtest]
+    fn syscall_stop_preserves_async_ptrace_event_stop() {
+        use super::{PtraceEventMessage, PtracePendingEvent};
+        use crate::syscall::ptrace::{PTRACE_EVENT_CLONE, PTRACE_EVENT_STOP};
+
+        let state = ProcessPtraceState::new();
+        let tid = TidNumber::try_from(12).unwrap();
+        let other_tid = TidNumber::try_from(13).unwrap();
+        let uctx = UserContext::new(0x401000, 0x7000_1000usize.into(), 0);
+
+        state.pending_events.insert(
+            tid,
+            PtracePendingEvent {
+                event: PTRACE_EVENT_STOP,
+                msg: PtraceEventMessage::Value(0),
+            },
+        );
+        assert!(state.has_pending_event_for(tid));
+        assert!(!state.has_pending_syscall_event_for(tid));
+        assert!(!state.has_pending_event_for(other_tid));
+
+        // Syscall entry/exit stops must not steal an asynchronous PTRACE_EVENT_STOP.
+        state.publish_stop(
+            tid,
+            Signo::SIGTRAP,
+            &uctx,
+            PtraceStopKind::syscall(PtraceSyscallPhase::Exit, 0, 0),
+        );
+        assert_eq!(state.stops.lock().get(&tid).unwrap().event, 0);
+        assert!(state.has_pending_event_for(tid));
+
+        // Event/signal stop on the user-return path consumes PTRACE_EVENT_STOP.
+        state.publish_stop(tid, Signo::SIGTRAP, &uctx, PtraceStopKind::Signal);
+        assert_eq!(
+            state.stops.lock().get(&tid).unwrap().event,
+            PTRACE_EVENT_STOP
+        );
+        assert!(!state.has_pending_event_for(tid));
+
+        // Syscall-produced ptrace events (e.g. PTRACE_EVENT_CLONE) remain
+        // classified as syscall events and clear cleanly on detach.
+        state.pending_events.insert(
+            tid,
+            PtracePendingEvent {
+                event: PTRACE_EVENT_CLONE,
+                msg: PtraceEventMessage::Value(42),
+            },
+        );
+        assert!(state.has_pending_event_for(tid));
+        assert!(state.has_pending_syscall_event_for(tid));
+
+        state.pending_events.clear();
+        assert!(!state.pending_events.present());
+        assert!(!state.has_pending_event_for(tid));
+        assert!(!state.has_pending_syscall_event_for(tid));
     }
 }
