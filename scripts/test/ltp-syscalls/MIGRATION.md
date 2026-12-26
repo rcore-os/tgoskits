@@ -381,7 +381,7 @@ noexec配套回归使用同一0777文件的普通挂载和只读/noexec bind别�
 
 ### 6.1 IPv6 端点
 
-`bug-af-inet6-v4mapped`保留原程序。固定LTP的`bind04/05`只有普通IPv6通信部分覆盖，`connect02`还要求`IPV6_ADDRFORM`，`in6_01`主要验证结构和宏；尚未完成候选实际运行。原测试把V6ONLY写1读0、bind(::1)后返回mapped IPv4当成正确结果，与Linux基准冲突。新增独立诊断在Linux宿主通过，在Starry x86_64失败，证据为`/tmp/starry-ltp-migration-evidence/14-ipv6-transfer-baseline-x86_64.log`；这不是LTP失败日志。
+当时 `bug-af-inet6-v4mapped` 保留原程序；该程序现已在后续 syscall 迁移中退出。固定LTP的`bind04/05`只有普通IPv6通信部分覆盖，`connect02`还要求`IPV6_ADDRFORM`，`in6_01`主要验证结构和宏；尚未完成候选实际运行。原测试把V6ONLY写1读0、bind(::1)后返回mapped IPv4当成正确结果，与Linux基准冲突。新增独立诊断在Linux宿主通过，在Starry x86_64失败，证据为`/tmp/starry-ltp-migration-evidence/14-ipv6-transfer-baseline-x86_64.log`；这不是LTP失败日志。
 
 ### 6.2 待修复边界
 

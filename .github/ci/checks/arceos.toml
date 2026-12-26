@@ -30,6 +30,7 @@ cargo xtask arceos test qemu --arch riscv64 \
   --test-group rust --test-case task-ipi --host-cpu-affinity 0
 ' || status=1
 cargo xtask arceos test qemu --arch riscv64 --test-group cpu || status=1
+cargo xtask arceos test qemu --arch riscv64 --test-group drivers || status=1
 exit "$status"
 '''
 
@@ -41,6 +42,12 @@ arch = "riscv64"
 kind = "arceos-qemu"
 arch = "riscv64"
 group = "cpu"
+
+[[check.suite]]
+kind = "arceos-qemu"
+arch = "riscv64"
+group = "drivers"
+cases = ["riscv-aia", "riscv-plic"]
 
 [[check]]
 id = "test-arceos-aarch64-qemu-app-suites"

@@ -113,12 +113,12 @@ flowchart TD
 | 参数 | 说明 |
 |------|------|
 | `--board <BOARD>`（必需） | 用例配置名中的板卡部分，如 `orangepi-5-plus` |
-| `--guest <GUEST>` | 用例配置名中的客户机部分，默认为 `linux` |
+| `--guest <GUEST>` | 板内客户机用例名，默认为 `linux` |
 | `--uboot-config <CFG>` | U-Boot 配置文件，省略时自动发现 |
 
 关键步骤：
 
-- **用例定位**：`discover_uboot_test_group()` 组合板卡名和客户机名，在默认板测范围内匹配唯一的 `board-<板卡>-<客户机>.toml`。
+- **用例定位**：`discover_uboot_test_group()` 先按板卡过滤，再按客户机用例名选择，在默认板测范围内匹配唯一的 `board/<板卡>/<客户机>/board-<板卡>.toml`。
 - **U-Boot config 合并**：`merge_board_test_uboot_config()` 把 base config（来自 `--uboot-config` 或自动发现）与 board test config（来自 `board-<name>.toml`）合并。合并策略：board test 的 `fail_regex`、`uboot_cmd` 以及有序 `shell_check_steps` **整体覆盖** base；步骤内使用可选的 `shell_prefix`、`shell_cmd` 和成功/失败判定，无命令步骤可只检查自行产生的输出。地址类字段（`kernel_load_addr`、`fit_load_addr`、`bootm_addr`）仅在 board test 提供时覆盖；base 的 `local`（串口、波特率）和 `dtb_file` **保留**。`cmdline` 同样整体覆盖：board test 的 `cmdline`（或 `uboot_cmd` 中的 `setenv bootargs`）是宿主 bootargs 的**唯一来源**，用例必须写入该板卡所需的全部宿主启动参数和 `axvisor.vm_start`（接磁盘根的板卡含 `root=`、`console=`、`earlycon` 等；纯 initramfs、无磁盘根切换的板卡（如 ASUS NUC15CRH 的 x86_64 httpboot 用例）可以只含 selector），不存在向板卡环境 `${bootargs}` 或 base preset 的隐式追加；远端 `test board` 路径不经合并，行为与此一致。
 - **编译与运行**：`app.uboot()` 一次性完成编译和 U-Boot 运行，由合并后的 U-Boot config 判定结果。
 
@@ -130,7 +130,7 @@ flowchart TD
 
 板卡运行先完成 guest 准备并按实际 Cargo 身份复用宿主构建，再由 `load_selected_board_config()` 读取当前完整板卡运行配置；外部应用原检查引用仍兼容。`prepare_guest_payload()` 为该场景准备资源，`app.board_prepared_elf()` 将保存的宿主产物部署到远程板卡并按完整检查序列判定；某项检查通过不能替代整组通过。
 
-`--test-case` 和 `--board` 支持按用例名和板卡名过滤；`--list` 列出所有 board test group。发现算法通过 `discover_board_test_groups()` 递归扫描，board 配置按板卡名命名（`board-{name}.toml`），通过 `nearest_build_wrapper()` 向上查找最近的构建配置。
+`--board` 只接受板卡名。指定一块板卡时，`--test-case` 可用板内唯一短名或完整路径，例如 `--board orangepi-5-plus --test-case ivshmem-benchmark`。短名有歧义时使用完整路径。`--list` 列出所有 board test group。发现算法通过 `discover_board_test_groups()` 递归扫描，board 配置按板卡名命名（`board-{name}.toml`），通过 `nearest_build_wrapper()` 向上查找最近的构建配置。
 
 ROCK 4D 用例将构建机上的 BSP kernel 和 guest DTB 打入宿主归档，运行前必须准备这两项本地资产。完整命令见 [ROCK 4D Linux Guest](./rock-4d)。
 
@@ -208,7 +208,7 @@ cargo xtask axvisor test qemu --arch x86_64 \
 
 ## 8. 应用入口
 
-`cargo xtask axvisor app` 运行 `apps/axvisor/` 下的应用，包含板卡场景与 QEMU 场景。`scripts/axbuild/src/app/axvisor/mod.rs` 用 `CaseSource::Apps` 调用共享的 `run_board_cases()` 和 `run_qemu_cases()`，复用构建、部署与结果判定流程；`test` 入口不再包含这些应用。升级后，原有 `test board --board orangepi-5-plus-linux` 仍可能成功运行测试套件的 smoke，但不会执行应用目录中的 PCIe 网卡直通。
+`cargo xtask axvisor app` 运行 `apps/axvisor/` 下的应用，包含板卡场景与 QEMU 场景。`scripts/axbuild/src/app/axvisor/mod.rs` 用 `CaseSource::Apps` 调用共享的 `run_board_cases()` 和 `run_qemu_cases()`，复用构建、部署与结果判定流程；`test` 入口不再包含这些应用。`test board --board orangepi-5-plus --test-case linux` 运行测试套件的 Linux smoke，但不会执行应用目录中的 PCIe 网卡直通。
 
 ### 8.1 列表与目录选择
 

@@ -172,22 +172,11 @@ STARRY_SYSTEM_TEST_SUMMARY: total=1 passed=1 failed=0 elapsed_s=0.012
 
 账本的 `source`、`program`、原处置和验证记录描述迁移时的事实，不是当前选择器。
 以 `qemu/standard/system/<功能分类>/<叶目录>/CMakeLists.txt` 核对当前 target 和安装名，
-定向执行用 `-c qemu/system/<叶目录>`。按契约重命名不减少测例数量；LTP 未覆盖的独立
-失败边界和架构配置仍保留在相应 native 用例。新增测试先说明已有契约及 suite 的缺口、
+定向执行用 `-c qemu/system/<叶目录>`。按契约重命名不减少测例数量；迁移中退出的未覆盖场景以账本为准。新增测试先说明已有契约及 suite 的缺口、
 独有失败信号、最小覆盖和失败回滚所有权；应用自身验证归应用，默认只增加 suite 成员。
 
-原 `memory/bugfix-bug-mempolicy-validation` 不再有独立入口，断言归当前的三个
-`qemu/system/` 子项；它们仍各自安装到 `/usr/bin/starry-test-suit/`：
-
-| 叶目录选择器 | 安装 binary | 原验证与各自的额外判定 |
-| --- | --- | --- |
-| `syscall-test-get-mempolicy` | `test-get-mempolicy` | 默认策略及 node 0 掩码、拒绝无 `MPOL_F_ADDR` 的 `MPOL_F_NODE` 和混用 `MPOL_F_MEMS_ALLOWED`；另验地址所属节点、允许节点掩码及无效输出指针。 |
-| `syscall-test-set-mempolicy` | `test-set-mempolicy` | 接受 node 0 的 `MPOL_BIND`，拒绝未知模式（`EINVAL`）及坏 nodemask（`EFAULT`）；另验其他单节点模式与 `MPOL_F_STATIC_NODES`。 |
-| `syscall-test-mbind` | `test-mbind` | 接受对齐页绑定 node 0，未对齐地址为 `EINVAL`、坏 nodemask 为 `EFAULT`；另验零长度及未知模式、flags。 |
-
-保留各 syscall 的编号分支：缺少 libc 定义时，x86_64 使用 get/set/mbind
-`239/238/237`，AArch64、RISC-V、LoongArch 使用 `236/237/235`。其他目标若仍无定义，
-只跳过该 syscall 的用例；不把跳过当作功能已验证。
+原内存策略 native 用例已退出；固定 LTP 构建未启用 NUMA 支持，
+当前没有相应的正式 LTP 覆盖。处置及验证边界见迁移账本。
 
 `qemu/system/ltp-syscalls` 使用 rootfs 中固定的 Linux Test Project
 `20260529`（上游 commit `3a64d78f58bdceba93ed321e91215fb969a047ed`）。
@@ -707,7 +696,7 @@ StarryOS 的同名 Rust 静态预设作为内核配置；只有 app 目录存在
 运行示例：
 
 ```bash
-cargo xtask starry test board --board orangepi-5-plus
+cargo xtask starry test board --board orangepi-5-plus --test-case exec-cache,native-hardware-smoke,native-network-smoke,pwm-sysfs,rknpu-resources
 cargo xtask starry test board -c native-hardware-smoke --board orangepi-5-plus
 cargo xtask starry app board -t benchmark/network-throughput -b OrangePi-5-Plus \
   --board-config board-orangepi-5-plus.toml
@@ -804,7 +793,7 @@ cargo xtask starry test qemu -l
 cargo xtask starry test board -l
 
 # board
-cargo xtask starry test board --board orangepi-5-plus
+cargo xtask starry test board --board orangepi-5-plus --test-case exec-cache,native-hardware-smoke,native-network-smoke,pwm-sysfs,rknpu-resources
 cargo xtask starry test board -c native-hardware-smoke --board orangepi-5-plus
 
 # 迁出的 heavy app

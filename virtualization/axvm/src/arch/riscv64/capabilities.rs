@@ -50,14 +50,55 @@ pub(super) fn host_cpu_count() -> usize {
     ax_std::os::arceos::modules::ax_hal::cpu_num()
 }
 
-pub(super) fn decode_plic_source(
+pub(super) fn decode_external_source(
+    controller: &fdt_edit::Node,
     specifier: &[u32],
-) -> Option<crate::boot::fdt::core::DecodedInterrupt> {
-    let source = specifier.first().copied().filter(|source| *source != 0)?;
-    Some(crate::boot::fdt::core::DecodedInterrupt {
+) -> AxVmResult<Option<crate::boot::fdt::core::DecodedInterrupt>> {
+    use ax_plat::irq::ControllerIrqTrigger;
+
+    use crate::boot::fdt::core::interrupt::{is_aplic_provider, is_plic_provider};
+    let (source, controller_trigger) = match (
+        is_plic_provider(controller),
+        is_aplic_provider(controller),
+        specifier,
+    ) {
+        (true, false, [source]) => (*source, None),
+        (false, true, [source, flags]) => {
+            let trigger = match flags {
+                1 => ControllerIrqTrigger::EdgeRising,
+                2 => ControllerIrqTrigger::EdgeFailling,
+                4 => ControllerIrqTrigger::LevelHigh,
+                8 => ControllerIrqTrigger::LevelLow,
+                _ => {
+                    return Err(crate::AxVmError::invalid_config(format!(
+                        "unsupported RISC-V physical interrupt flags {flags:#x}"
+                    )));
+                }
+            };
+            (*source, Some(trigger))
+        }
+        _ => {
+            return Err(crate::AxVmError::invalid_config(
+                "expected a PLIC source or an APLIC source and flags matching the host controller",
+            ));
+        }
+    };
+    if source == 0 {
+        return Err(crate::AxVmError::invalid_config(
+            "RISC-V physical interrupt source is zero",
+        ));
+    }
+    let trigger = match controller_trigger {
+        Some(ControllerIrqTrigger::EdgeRising | ControllerIrqTrigger::EdgeFailling) => {
+            axdevice_base::InterruptTriggerMode::EdgeTriggered
+        }
+        _ => axdevice_base::InterruptTriggerMode::LevelTriggered,
+    };
+    Ok(Some(crate::boot::fdt::core::DecodedInterrupt {
         source,
-        trigger: axdevice_base::InterruptTriggerMode::LevelTriggered,
-    })
+        trigger,
+        controller_trigger,
+    }))
 }
 
 pub(super) fn patch_runtime_fdt(
@@ -238,13 +279,80 @@ pub(super) fn patch_provided_fdt(
 
 #[cfg(test)]
 mod tests {
+    use ax_plat::irq::ControllerIrqTrigger;
+    use axdevice_base::InterruptTriggerMode;
+
+    use super::decode_external_source;
+    use crate::{AxVmError, boot::fdt::core::DecodedInterrupt};
+
     #[test]
-    fn plic_interrupt_uses_first_nonzero_fdt_cell() {
+    fn external_interrupt_decodes_plic_and_aplic_specifiers() {
+        let provider = |compatible: &str| {
+            let mut node = fdt_edit::Node::new("interrupt-controller");
+            node.set_property(crate::boot::fdt::core::tree::prop_string(
+                "compatible",
+                compatible,
+            ));
+            node.set_property(fdt_edit::Property::new("interrupt-controller", std::vec![]));
+            node
+        };
+        let plic = provider("starfive,jh7110-plic");
+        let aplic = provider("spacemit,k3-aplic");
         assert_eq!(
-            super::decode_plic_source(&[8]).map(|interrupt| interrupt.source),
-            Some(8)
+            decode_external_source(&plic, &[8]).unwrap(),
+            Some(DecodedInterrupt {
+                source: 8,
+                trigger: InterruptTriggerMode::LevelTriggered,
+                controller_trigger: None,
+            })
         );
-        assert_eq!(super::decode_plic_source(&[0]), None);
-        assert_eq!(super::decode_plic_source(&[]), None);
+
+        for (flags, trigger, controller_trigger) in [
+            (
+                1,
+                InterruptTriggerMode::EdgeTriggered,
+                ControllerIrqTrigger::EdgeRising,
+            ),
+            (
+                2,
+                InterruptTriggerMode::EdgeTriggered,
+                ControllerIrqTrigger::EdgeFailling,
+            ),
+            (
+                4,
+                InterruptTriggerMode::LevelTriggered,
+                ControllerIrqTrigger::LevelHigh,
+            ),
+            (
+                8,
+                InterruptTriggerMode::LevelTriggered,
+                ControllerIrqTrigger::LevelLow,
+            ),
+        ] {
+            assert_eq!(
+                decode_external_source(&aplic, &[8, flags]).unwrap(),
+                Some(DecodedInterrupt {
+                    source: 8,
+                    trigger,
+                    controller_trigger: Some(controller_trigger),
+                })
+            );
+        }
+
+        for (controller, specifier) in [
+            (&plic, &[][..]),
+            (&plic, &[0]),
+            (&plic, &[8, 1]),
+            (&aplic, &[8]),
+            (&aplic, &[0, 4]),
+            (&aplic, &[8, 0]),
+            (&aplic, &[8, 3]),
+            (&aplic, &[8, 4, 1]),
+        ] {
+            assert!(matches!(
+                decode_external_source(controller, specifier),
+                Err(AxVmError::InvalidConfig { .. })
+            ));
+        }
     }
 }

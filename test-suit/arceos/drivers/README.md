@@ -30,13 +30,18 @@ virtio-snd-x86_64                1次启动，virtio-sound-pci streams=4
 
 aarch64-virtio-sound             1次启动，virtio-sound-pci streams=4
 └── virtio-snd-aarch64            与x86相同的跨架构流隔离验收
+riscv-aia                       1次启动，1项
+└── aplic                        完成令牌、延期屏蔽与来源退休
+
+riscv-plic                      1次启动，1项
+└── plic-ownership               宿主线路归属和批量申请回滚
 ```
 
 ## 登记与执行
 
 suite.toml顶部run_order决定启动顺序，batches下嵌套tests决定批内顺序。tests登记ID、名称、唯一函数入口及追加features；pcm_waveform声明该成员需要宿主验证输出。Cargo维护真实依赖：批次启用所选成员所需的依赖。宿主按清单配置 QEMU，构建脚本只生成所选成员的调用和条件编译标记。
 
-Cargo.toml的package.metadata.axbuild.qemu_suite显式选择axbuild的通用declared执行器，package、features、环境与完成协议由suite.toml提供。目标build.rs通过arceos-test-build构建依赖生成绑定，不引用axbuild私有源码。AX_DRIVERS_BATCH/CASES进入构建身份，避免单项/整批混用产物；批次顺序和单项名称只有清单一处登记。
+Cargo.toml的package.metadata.axbuild.qemu_suite显式选择axbuild的通用declared执行器，package、features、环境与完成协议由suite.toml提供。目标build.rs通过arceos-test-build构建依赖生成绑定，不引用axbuild私有源码。AX_DRIVERS_BATCH/CASES进入构建身份，避免单项/整批混用产物；批次顺序和单项名称只有清单一处登记。架构模块和依赖在编译边界选择，RISC-V 的 `ax-std` 依赖追加 `hv`、`smp`，不改变 x86 批次的运行条件。
 
 生成的selected_drivers.rs仅位于target构建目录，不提交Git。每项正常返回后才打印DRIVER_TEST_PASS；panic立即中止后续调用。全部结束才输出DRIVERS_BATCH_OK，宿主只接受当前批次/选择对应的最终标记。HDA内部不直接exit，退出由统一main负责。
 
@@ -49,6 +54,8 @@ HDA 通过新 `rdif-audio` 能力接口运行真实 QEMU 设备。WAV 工况要�
 VirtIO Sound 根据四条实际 `StreamInfo` 选取共同支持的48kHz立体声S16配置，要求两条播放流共享TX组、两条采集流共享RX组。测试交错不同长度的流数据，pending 时 Abort 并重开一路，逐流核对帧进度，确认同组其他流继续推进。x86_64 和 aarch64 各运行一次。
 
 单项 ACPICA 仍保留共同 HDA 设备和 WAV 捕获后端，但不调用 HDA，不要求不存在的音频输出；选择 `intel-hda` 或整批时，必须验证 `host_pcm_waveform`。临时 WAV 在 target 下独占创建，成功/失败后均清理，不手写第二个 `-audiodev`。波形验证不代表物理声卡可听效果，无需扬声器。
+两个 RISC-V 批次都验证宿主登记、失败回滚、共享线路释放和整批申请的归属检查。APLIC 验证真实 MSI、延期完成和退休后迟到完成。PLIC 用 VirtIO RNG 生成真实中断，验证退休会完成原认领，迟到令牌不会重复写入完成寄存器。两种控制器各启动一次。 [APLIC 来源生命周期](APLIC.md)
+
 
 ## 命令
 
@@ -71,6 +78,12 @@ cargo xtask arceos test qemu --arch x86_64 --test-group drivers --test-case inte
 
 cargo xtask arceos test qemu --arch x86_64 --test-group drivers --list
 cargo xtask arceos test qemu --arch x86_64 --test-group drivers --plan
+
+# RISC-V 默认执行两个控制器批次，也可单独选择
+cargo xtask arceos test qemu --arch riscv64 --test-group drivers
+cargo xtask arceos test qemu --arch riscv64 --test-group drivers --test-case aplic
+cargo xtask arceos test qemu --arch riscv64 --test-group drivers --test-case riscv-plic
+cargo xtask arceos test qemu --arch riscv64 --test-group drivers --plan
 ```
 
 plan输出JSON，展示架构、所选成员、features、生成环境/构建身份、配置及是否验证波形。保存文件请写已忽略的target目录。未知、空和不支持架构的显式选择报错，不静默跳过。

@@ -48,6 +48,28 @@ QEMU `hostfwd` 发 `GET /api/v1/ota/status` 才能证明客户端可访问。
 
 本文件记录 LoongArch 动态统一可扩展固件接口平台启动、someboot 对称多处理、StarryOS 测试和 Axvisor LoongArch 虚拟化扩展 QEMU 冒烟测试的项目经验。
 
+## D3 外置 UEFI 栈无人值守启动
+
+当前版本 D3 CI 检查在 `.github/ci/checks/axvisor.toml` 中保持注释；旧 CI 环境没有登记 D3 板卡，启用后会因板卡申请返回 HTTP 404，须待板卡服务迁移并确认可用后启用。在此之前，D3 验收只能按 [D3 test suite](../../../../test-suit/axvisor/board/tianhong-minipc-d3/README.md) 的构建与运行命令手动执行，历史记录不能替代本版 `test pass!`。
+
+D3 若固件只提供 UNDI/NII，不先识别缺失的 DPC、SNP、MNP、ARP、IP4、UDP4、DHCP4 或 TCP 协议，就不能把“无网卡”归因于 Realtek NII。
+
+自动入口使用 `edk2-stable202502` 提交 `fbe0805b2091393406952e84724188f8c1941837` 的 pinned Shell，`PcdShellDefaultDelay=0`；`EFI/BOOT/BOOTX64.EFI` 是该 Shell，同目录 `startup.nsh` 优先执行。脚本从 `%homefilesystem%` 显式选择并校验启动卷，再进入 `EFI/D3NET`，不依赖固定 `FS0` 或其他 ESP。
+
+启动顺序是 RNG、Hash2、DPC、SNP、MNP、ARP、IP4、UDP4、DHCP4、TCP，最后 `connect -r`，以 `no-report` 运行 `load-network.nsh`，再链式执行原 `EFI/AXLOADER/LAUNCHER.EFI`。`no-report` 不依赖日志写入；装配器不创建或重置 A/B 与 `STATE`，自动入口也不能改变其字节。详细装配见 [D3 bootstrap](../../../../bootloader/axloader/scripts/d3-uefi-bootstrap/README.md)，板卡 suite 与验证边界见 [D3 test suite](../../../../test-suit/axvisor/board/tianhong-minipc-d3/README.md)。
+
+QEMU 真实 FAT 零输入已观察到启动卷 `FS1`、10 个驱动、原 launcher、`loader_net_ready` 和 `device_listening`；缺 RNG 时停在 launcher 前，空驱动目录直接运行无参 `load-network.nsh` 返回 `0xE` 且无语法错误，A/B/STATE 哈希不变。自动入口也已安装到同一 OSTOOLBOOT USB，保留 `BOOTX64.PREVIOUS.EFI` 并完成 `sync` 后卸载；历史实机记录显示 D3 已完成自动入口到 AxVisor 入口，但这只证明启动链，不替代本版 Linux guest 验收。
+
+物理板卡类型是 `TianHong-minipc-D3`；AMD SVM 由 CPUID 选择，构建不增加 `svm` feature。SerialIo 身份帧仍是自动串口绑定的必要条件，宿主 `/dev/ttyUSB1` 不能替代；2026-11-26 在 AML 关闭配置下连续通过两次正式 Linux guest case 属于迁移到当前具名 RAM schema 之前的历史记录，不能作为本版通过证据。
+
+历史实机记录中，D3 已配置 AC 来电自启动，ostool 多次通过继电器完成冷启动，无需人工按电源；USB 外置 EDK2 网络/serial 驱动、loader 身份绑定和 HTTP 交接均正常。这些事实只描述当时的启动链，不证明当前版本客户机通过。默认 AML 路径仍会在 `_SB_.PCI0.GP19.XHC3.RHUB` 报 `LevelDoesNotExist` 并早期 panic，不能归因于 SVM。
+
+历史正式 case 使用 `RDRIVE_ACPI_LOAD_AML=0`、`guest_type = "virtualized"`、guest CPU bitmap2 对应物理 CPU1；host 为 16 CPU、`Info`、300 秒，guest 为 1 CPU、256 MiB。该模式保留 RSDP 静态表、MCFG、MADT CPU/中断信息和根回调，只跳过 AML interpreter 与命名空间设备枚举。
+
+SVM 当前对 guest 隐藏 MTRR、EXTAPIC 和 IBS。`setup_msr_bitmap()` 拦截 `0xfe`、`0x2ff` 与 `0x200..=0x26f`，`handle_unsupported_mtrr_msr()` 注入 `#GP Some(0)` 且不推进 RIP，不向宿主透传或伪造 MTRR；`handle_cpuid()` 隐藏 CPUID.1 EDX MTRR 及 `0x8000_0001` ECX EXTAPIC/IBS，标准 APIC/PAT 保持。`x86_vlapic` 尚无 EILVT，因此 AMD IBS/MTRR 虚拟化和完整 AML 不在支持范围，VMX 路径不变。
+
+2026-11-26 连续两轮正式 case 均由 ostool relay 自动停电/上电冷启动，无人工操作且未改代码；两轮退出码均为 0、全部 groups 通过，BusyBox 输出 `test pass!` 后进入 `~#`，TSC 正常。第一轮 session `3cc01f10-8fc7-439f-ae59-a744514eadb0`、端到端 163.05 秒；第二轮 session `9bebb339-3cc8-44e2-9cd5-eaaaed79fa62`、端到端 63.80 秒。两轮 kernel SHA-256 同为 `324370754f2e374324ea845c2dc3bb94ce8c81ba6c7ab1c6bfa153beb1837466`；端到端时间包含串口身份绑定等待，不是 Linux 启动性能。这些 Session、时间与 SHA-256 只证明迁移前的历史运行，不能当作本版通过。当时远端 GitHub Actions 未执行，21 组 axvm clippy 与 `cargo fmt` 也只属于历史静态记录；本版仍需重新执行受影响的构建、静态检查，并按 [D3 test suite](../../../../test-suit/axvisor/board/tianhong-minipc-d3/README.md) 的手动入口在当前提交取得 `test pass!`。
+
 ## 分层映射
 
 | 层 | 常见文件 | 必须一致的内容 |
@@ -560,52 +582,19 @@ IMSIC 文件，再打开外部中断输入。中断入口按已选后端完成�
 
 ### StarryOS 原生启动
 
-`test-suit/starryos/board/bananapi-k3/boot/board-bananapi-k3.toml` 使用
-`target/axbuild/board-assets/bananapi-k3` 下的两个本地输入：
+`test-suit/starryos/board/bananapi-k3/boot/board-bananapi-k3.toml` 省略 `dtb_file`，由
+`ostool-server` 提供租用板卡的设备树。服务端的 BPI-SM10 设备树应保留 16 核拓扑，
+UART0 节点 `/soc/serial@d4017000` 的 `interrupts = <42 4>`（电平高），
+`interrupt-parent` 指向 `0xe0804000` 的监管者 APLIC。
 
-- `board.dtb` 来自板卡实际使用的 BPI-SM10 设备树。监管者 APLIC 位于
-  `0xe0804000`。确认 UART0 节点 `/soc/serial@d4017000` 具有
-  `interrupts = <42 4>`（电平高）和指向该 APLIC 的 `interrupt-parent`。
-  若原树缺少这两个属性，在副本补上，保持原树中的控制器 phandle 和 CPU 拓扑。
-- `root.cpio.gz` 是从 FIT 装载的 RISC-V 内存根文件系统。归档提供
-  `/bin/busybox`，`/init` 启动提示符为 `starry-bpi> ` 的交互 shell。
-
-从仓库根目录运行下列命令。`K3_DTB` 指向从该板固件获得的设备树，
-`K3_BUSYBOX` 指向包含 `sh`、`uname` 和 `cat` 的静态链接 RISC-V BusyBox。
-板测还通过 BusyBox 的 `awk` 从 `/sys/kernel/debug/serial_irq` 读取串口 RX 中断计数。
-这里用 `fdtget` 核对控制器的中断单元数量，再由 `fdtput` 更新设备树副本。
+从仓库根目录拉取 RISC-V BusyBox 内存根。显式指定解压目录以匹配用例的
+`initramfs` 路径，切换 Cargo 构建目录后仍可复用。FIT 通过 `rdinit=/init`
+进入交互 shell。BusyBox 的 `/init` 会重新挂载 sysfs，遮住内核预先挂载的 debugfs。
+若 `/sys/kernel/debug/serial_irq` 不可读，测例会先挂载 debugfs，再用
+`/bin/busybox awk` 核对四次短输入前后的串口接收中断计数。
 
 ```bash
-assets="$PWD/target/axbuild/board-assets/bananapi-k3"
-uart=/soc/serial@d4017000
-aplic=/soc/interrupt-controller@e0804000
-test "$(fdtget -t u "$K3_DTB" "$aplic" '#interrupt-cells')" = 2
-phandle=$(fdtget -t x "$K3_DTB" "$aplic" phandle)
-mkdir -p "$assets"
-cp "$K3_DTB" "$assets/board.dtb"
-fdtput -t x "$assets/board.dtb" "$uart" interrupt-parent "$phandle"
-fdtput -t x "$assets/board.dtb" "$uart" interrupts 2a 4
-
-root=$(mktemp -d)
-mkdir -p "$root/bin" "$root/dev" "$root/proc" "$root/sys" "$root/tmp"
-install -m 755 "$K3_BUSYBOX" "$root/bin/busybox"
-ln -s busybox "$root/bin/sh"
-cat > "$root/init" <<'EOF'
-#!/bin/sh
-export PATH=/bin
-export PS1='starry-bpi> '
-exec /bin/sh -i
-EOF
-chmod 755 "$root/init"
-(cd "$root" && find . -print0 | cpio --null -o -H newc --owner=0:0) |
-    gzip -n > "$assets/root.cpio.gz"
-rm -r "$root"
-```
-
-StarryOS 在启动用户程序前挂载 `/proc` 和 `/sys`。上述 `init` 只负责进入
-交互 shell。
-
-```bash
+cargo xtask image pull initramfs-riscv64-busybox.cpio.gz --extract-dir target/axbuild/images
 cargo xtask starry test board --board bananapi-k3 --list
 cargo xtask starry test board --board bananapi-k3 --server <板卡服务地址> --port <端口>
 ```
