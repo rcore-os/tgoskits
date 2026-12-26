@@ -12,10 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use sbi_spec::binary::{Physical, SbiRet};
-
-use crate::arch::riscv64::policy::{host::RiscvHostOps, types::RiscvHostVirtAddr};
-
 pub const EID_DBCN: usize = 0x4442434e;
 pub const FID_CONSOLE_WRITE: usize = 0;
 pub const FID_CONSOLE_READ: usize = 1;
@@ -27,23 +23,3 @@ pub const RET_SUCCESS: usize = 0;
 pub const RET_ERR_FAILED: usize = -1isize as _;
 /// Error for target operation not supported.
 pub const RET_ERR_NOT_SUPPORTED: usize = -2isize as _;
-
-/// Writes bytes to the console using the SBI DBCN buffer API.
-pub fn console_write<H: RiscvHostOps>(buf: &[u8]) -> SbiRet {
-    let ptr = buf.as_ptr();
-    sbi_rt::console_write(Physical::new(
-        buf.len(),
-        H::virt_to_phys(RiscvHostVirtAddr::from(ptr)).as_usize(),
-        0,
-    ))
-}
-
-/// Reads bytes from the console into a buffer using the SBI DBCN buffer API.
-pub fn console_read<H: RiscvHostOps>(buf: &mut [u8]) -> SbiRet {
-    let ptr = buf.as_mut_ptr();
-    sbi_rt::console_read(Physical::new(
-        buf.len(),
-        H::virt_to_phys(RiscvHostVirtAddr::from(ptr)).as_usize(),
-        0,
-    ))
-}

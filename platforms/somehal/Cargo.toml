@@ -26,6 +26,11 @@ name = "riscv64-runtime"
 target = "riscv64gc-unknown-none-elf"
 features = ["uspace"]
 
+[[package.metadata.clippy.configurations]]
+name = "riscv64-hypervisor"
+target = "riscv64gc-unknown-none-elf"
+features = ["hv", "tls"]
+
 [features]
 efi = ["someboot/efi", "someboot/boot-resources"]
 efi-handoff = ["efi", "someboot/efi-handoff"]

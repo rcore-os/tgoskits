@@ -12,9 +12,10 @@ pub(crate) fn host_gic_maintenance_intid(fdt: &Fdt) -> AxVmResult<Option<u32>> {
 
 pub(crate) fn guest_fdt_policy() -> core::GuestFdtPolicy {
     core::GuestFdtPolicy {
+        require_host_resources: false,
         patch_runtime: super::capabilities::patch_runtime_fdt,
         patch_provided: super::capabilities::patch_provided_fdt,
-        decode_interrupt: super::capabilities::decode_gic_spi,
+        decode_interrupt: |_, specifier| super::capabilities::decode_gic_spi(specifier),
         resolve_cpu_index: super::capabilities::resolve_cpu_index,
         host_cpu_count: super::capabilities::host_cpu_count,
         guest_cpu_execution_property: core::tree::is_guest_cpu_execution_property,

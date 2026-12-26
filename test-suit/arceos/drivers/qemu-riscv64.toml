@@ -1,0 +1,10 @@
+args = ["-machine", "virt,aia=aplic-imsic", "-m", "256M", "-smp", "2", "-cpu", "rv64", "-nographic"]
+uefi = false
+to_bin = true
+timeout = 30
+# Source 44 has no host action. Falling through to host dispatch after the
+# guest rejects it would still complete the claim but log an unhandled IRQ.
+fail_regex = ['(?i)\bpanic(?:ked)?\b', 'Unhandled IRQ .*HwIrq\(44\)']
+
+[[shell_check_steps]]
+success_regex = ["(?m)^DRIVERS_BATCH_OK batch=riscv-aia selection=all\\s*$"]
