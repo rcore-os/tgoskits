@@ -1,0 +1,24 @@
+qemu_preflight = ["python3", "-I", "test-suit/starryos/qemu/verify_host.py"]
+args = [
+    "-no-user-config", "-nodefaults",
+    "-machine", "virt,gic-version=2,its=off,secure=off,virtualization=off,acpi=off",
+    "-accel", "tcg",
+    "-cpu", "cortex-a53",
+    "-smp", "cpus=1,maxcpus=1",
+    "-m", "512M",
+    "-display", "none",
+    "-monitor", "none",
+    "-serial", "stdio",
+    "-nic", "none",
+    "-no-reboot",
+    "-device", "nvme,serial=deadbeef,drive=nvm,max_ioqpairs=64,msix_qsize=65",
+    "-drive", "id=nvm,if=none,format=raw,snapshot=on,file=${workspace}/target/axbuild/rootfs/rootfs-aarch64-alpine.img",
+]
+uefi = false
+to_bin = true
+cmdline = "root=/dev/nvme0n1 rw kexec console=ttyAMA0"
+shell_check_steps = [
+  { shell_prefix = "root@starry:", shell_cmd = "/usr/bin/kexec-abi", success_regex = ["(?m)^KEXEC_ABI_IMAGE_NAMESPACE_PASSED\\s*$"], timeout = 180 },
+]
+fail_regex = ["KEXEC_ABI_FAILED", "(?i)panic", "(?m)^lockdep fatal violation\\s*$"]
+timeout = 300

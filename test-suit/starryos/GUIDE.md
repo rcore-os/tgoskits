@@ -801,6 +801,29 @@ cargo xtask starry app qemu -t stress/git --arch riscv64
 cargo xtask starry app qemu -t k230-qemu/qemu-k230/kpu-smoke --arch riscv64
 ```
 
+## kexec 验证
+
+正向 kexec 用例使用单核 QEMU `virt`、NVMe 根和无额外设备的拓扑。用例的 `qemu_preflight` 在每次启动前调用
+[`verify_host.py`](qemu/verify_host.py)，核对实际参数、模拟器和 RISC-V 配套的 OpenSBI。即使根文件系统缓存命中也要通过检查。
+Nix 环境按 [`qemu-nix.lock.json`](qemu/qemu-nix.lock.json) 校验软件包及文件摘要；仓库容器使用
+`container/Dockerfile` 校验源码的 `/opt/qemu-11.1.1` 或 `/opt/qemu-11.1.2`，并核对可执行文件和版本。
+只有 PATH 命中或版本一致不足以通过检查。环境不符时用例在启动前失败。
+
+- `qemu/kexec-abi`：直接系统调用 ABI 用例（错误顺序、flag 组合、Ready 保留、命名空间能力）。
+- `qemu/kexec-two-hop`：同一 QEMU 进程内两次真实切换，两个不同构建身份的目标 ELF 仅经 kexec 交接注入，
+  首跳领取数据归档并核对 NVMe 根，第二跳零 cmdline + `KEXEC_FILE_NO_INITRAMFS` 并断言未重新领取旧归档。
+  两次都须在热入口前输出 `runtime_handoff_devices_stopped`。第二跳保留可写共享映射，目标内核须读回映射写入的内容。
+  Debug 内核挂载 ext4 时必须出现 `Mount(Succeeded)`；若出现 `Recovery(Required)`，说明旧内核没有完成干净卸载，即使能回放日志也判失败。
+  默认批次会运行本用例，单独复现使用 `cargo xtask starry test qemu --arch <arch> -c kexec-two-hop`。
+  `c/prepare-host.sh` 在 Cargo 目标目录下按 `AX_TARGET` 隔离两跳构建，避免覆盖冷启动镜像。
+  构建中间文件留在该目录，只有本次运行的配置、目标 ELF 和首跳归档写入 `AXBUILD_HOST_ASSETS`。
+  每跳的 `kexec admitted` 只证明分配器接纳了非零字节，不证明旧页已再次分配。
+- `qemu/kexec-its`、`qemu/kexec-unsupported`：客体设备门禁（额外 PCIe 端点、ITS 启用等返回 `EOPNOTSUPP`）。
+
+镜像必须是带 `StarryOS` `PT_NOTE` 的私有 ELF64，不能用 Linux bzImage/Image、PE、普通 ELF 或
+`kexec-tools` 替代。切换成功必须由新内核的执行结果证明（如 `KEXEC_SECOND_HOP_OK`）；
+旧内核的 `TWO_HOP_SWITCH_1`、`reboot` 返回或冷启动 shell 都不能单独作为成功判据。
+
 ## 维护注意事项
 
 - 只为实际验证通过的架构添加 `qemu-<arch>.toml`。

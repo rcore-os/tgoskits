@@ -60,6 +60,7 @@ cfg_select! {
         mod entropy;
         mod entry;
         mod err;
+        pub mod kexec;
         pub(crate) mod fdt;
         /// Boot-level interrupt controller and IRQ routing interfaces.
         pub mod irq;
@@ -79,7 +80,7 @@ cfg_select! {
         pub use cmdline::cmdline;
         pub use entropy::boot_entropy;
         pub use entry::initialize_primary_runtime;
-        pub use fdt::{fdt_addr, fdt_addr_phys, platform_name};
+        pub use fdt::{fdt_addr, fdt_addr_phys, has_compatible, pci_ecam, platform_name};
 
         /// Firmware system table retained for use with the final kernel mapping.
         #[doc(hidden)]

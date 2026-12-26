@@ -22,6 +22,7 @@ use ostool::{
 
 mod arch;
 mod board_elf;
+mod qemu_preflight;
 mod resolve;
 mod snapshot;
 #[cfg(test)]
@@ -243,14 +244,19 @@ impl AppContext {
         if let Some(archive) = &symbol_initramfs {
             qemu.boot.initramfs = Some(archive.path().to_string_lossy().into_owned());
         }
-        let result = self.run_qemu(&cargo, qemu).await;
+        let result = self.run_qemu(&cargo, qemu, None).await;
         if result.is_ok() {
             stage.done();
         }
         result
     }
 
-    pub(crate) async fn run_qemu(&mut self, cargo: &Cargo, qemu: QemuConfig) -> anyhow::Result<()> {
+    pub(crate) async fn run_qemu(
+        &mut self,
+        cargo: &Cargo,
+        qemu: QemuConfig,
+        config_path: Option<&Path>,
+    ) -> anyhow::Result<()> {
         let success_regex = crate::support::qemu_success::configured_success_regex(&qemu);
         let success_output =
             crate::support::qemu_success::capture_required_success_output(&success_regex);
@@ -259,7 +265,7 @@ impl AppContext {
             cargo.package, cargo.target
         ));
         let result = self
-            .run_qemu_captured(cargo, qemu, success_output.clone())
+            .run_qemu_captured(cargo, qemu, success_output.clone(), config_path)
             .await;
         let result = crate::support::qemu_success::verify_qemu_success_contract(
             result,
@@ -312,8 +318,9 @@ impl AppContext {
     async fn run_qemu_captured(
         &mut self,
         cargo: &Cargo,
-        qemu: QemuConfig,
+        mut qemu: QemuConfig,
         success_output: Option<crate::support::qemu_success::QemuSuccessOutput>,
+        config_path: Option<&Path>,
     ) -> anyhow::Result<()> {
         let _path_guard = self.scoped_qemu_path(cargo)?;
         let output_capture = success_output
@@ -326,6 +333,18 @@ impl AppContext {
             .transpose()
             .context("failed to install QEMU output capture")?;
         self.activate_cargo_build_context(cargo)?;
+        let _tools = if let Some(path) = config_path {
+            let tools =
+                qemu_preflight::prepare(self.workspace_root(), path, cargo, self.debug, &mut qemu)
+                    .await
+                    .with_context(|| format!("QEMU preflight for {}", path.display()))?;
+            if let Some(dir) = &tools {
+                PathRestoreGuard::set(&env::join_paths([dir.path()])?);
+            }
+            tools
+        } else {
+            None
+        };
         let result = ostool_qemu::run_qemu_with_terminal(
             &mut self.invocation,
             &qemu,
@@ -341,9 +360,10 @@ impl AppContext {
         &mut self,
         cargo: &Cargo,
         mut qemu: QemuConfig,
+        config_path: Option<&Path>,
     ) -> anyhow::Result<()> {
         if !crate::support::axtest_coverage::enabled(cargo) {
-            return self.run_qemu(cargo, qemu).await;
+            return self.run_qemu(cargo, qemu, config_path).await;
         }
 
         let paths = crate::support::axtest_coverage::AxtestCoveragePaths::new(
@@ -374,7 +394,7 @@ impl AppContext {
         ));
         let host_completion_step = qemu.shell_check_steps.len().checked_sub(1);
         let result = self
-            .run_qemu_captured(cargo, qemu, Some(success_output.clone()))
+            .run_qemu_captured(cargo, qemu, Some(success_output.clone()), config_path)
             .await;
         let coverage_result = capture.finish();
         let qemu_result = crate::support::qemu_success::verify_qemu_host_completion_contract(
@@ -726,8 +746,12 @@ impl PathRestoreGuard {
     }
 
     fn restore(&self) {
+        Self::set(&self.original_path);
+    }
+
+    fn set(path: &OsStr) {
         unsafe {
-            env::set_var("PATH", &self.original_path);
+            env::set_var("PATH", path);
         }
     }
 }

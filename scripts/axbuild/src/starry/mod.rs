@@ -353,7 +353,9 @@ impl Starry {
         if let Some(archive) = &symbol_initramfs {
             qemu.boot.initramfs = Some(archive.path().to_string_lossy().into_owned());
         }
-        self.app.run_qemu(&cargo, qemu).await
+        self.app
+            .run_qemu(&cargo, qemu, request.qemu_config.as_deref())
+            .await
     }
 
     pub(super) async fn run_uboot_artifact(

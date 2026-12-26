@@ -174,7 +174,7 @@ pub(crate) async fn run_qemu_case(
     };
     let result = arceos
         .app
-        .run_qemu_with_axtest_coverage(&case.cargo, qemu)
+        .run_qemu_with_axtest_coverage(&case.cargo, qemu, None)
         .await
         .with_context(|| format!("failed to run ArceOS rust qemu test case `{case_name}`"));
     let udp_result = host_udp_echo.map(HostUdpEchoGuard::finish).transpose();

@@ -1,0 +1,29 @@
+args = [
+    "-nic",
+    "none",
+    "-nographic",
+    "-m",
+    "512M",
+    "-cpu",
+    "cortex-a53",
+    "-machine",
+    "virt,gic-version=2",
+    "-smp",
+    "1",
+    "-device",
+    "nvme,serial=deadbeef,drive=nvm,max_ioqpairs=64,msix_qsize=65",
+    "-drive",
+    "id=nvm,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-aarch64-alpine.img",
+    "-device",
+    "virtio-net-pci,netdev=net0",
+    "-netdev",
+    "user,id=net0",
+]
+uefi = false
+to_bin = true
+cmdline = "root=/dev/nvme0n1 rw kexec console=ttyAMA0"
+shell_check_steps = [
+  { shell_prefix = "root@starry:", shell_cmd = "/usr/bin/kexec-abi --unsupported", success_regex = ["(?m)^KEXEC_ABI_UNSUPPORTED_PASSED\\s*$"], timeout = 180 },
+]
+fail_regex = ["KEXEC_ABI_FAILED", "(?i)panic", "(?m)^lockdep fatal violation\\s*$"]
+timeout = 300

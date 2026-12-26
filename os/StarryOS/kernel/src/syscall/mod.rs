@@ -13,6 +13,7 @@ mod task;
 mod time;
 
 use ax_runtime::hal::cpu::user::UserContext;
+use crate::kexec::{sys_kexec_file_load, sys_kexec_load};
 use starry_signal::{SeccompSignal, SignalInfo, Signo};
 use syscalls::Sysno;
 
@@ -1271,6 +1272,15 @@ pub fn handle_syscall(
             uctx.arg3(),
             uctx.arg4(),
         ),
+        Sysno::kexec_file_load => sys_kexec_file_load(
+            current,
+            uctx.arg0() as i32,
+            uctx.arg1() as i32,
+            uctx.arg2(),
+            uctx.arg3() as *const u8,
+            uctx.arg4() as u64,
+        ),
+        Sysno::kexec_load => sys_kexec_load(),
         Sysno::getrandom => sys_getrandom(
             current,
             uctx.arg0() as _,

@@ -544,7 +544,11 @@ impl Starry {
             qemu.boot.initramfs = Some(archive.path().to_string_lossy().into_owned());
         }
 
-        qemu_test::apply_smp_qemu_arg(&mut qemu, Some(prepared_case.requirements.smp));
+        // Do not erase an explicit topology (e.g. sockets or maxcpus) when the
+        // requested count already matches the profile.
+        if qemu_test::smp_from_qemu_arg(&qemu) != Some(prepared_case.requirements.smp) {
+            qemu_test::apply_smp_qemu_arg(&mut qemu, Some(prepared_case.requirements.smp));
+        }
         qemu_test::apply_timeout_scale(&mut qemu);
 
         let prepare_stage = timing::TimingStage::new(
@@ -657,7 +661,11 @@ impl Starry {
             for readonly in [false, true] {
                 println!("  checking initially readonly FAT root (physical_readonly={readonly})");
                 self.app
-                    .run_qemu_with_axtest_coverage(cargo, fixture.qemu(&mount_qemu, readonly))
+                    .run_qemu_with_axtest_coverage(
+                        cargo,
+                        fixture.qemu(&mount_qemu, readonly),
+                        Some(&case.qemu_config_path),
+                    )
                     .await?;
             }
         }

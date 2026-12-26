@@ -2,21 +2,74 @@
 //!
 //! Firmware context and target entry validation remain owned by someboot.
 
-/// Checks the static prerequisites for terminal handoff: one runtime CPU, no
-/// bound device that cannot shut down, supported block runtime, and no user
-/// address-space feature. Call while the old system can still reject the
-/// transition. This precheck does not replace the final drain, IRQ
-/// synchronization, controller stop or queue termination performed by
-/// `enter()`.
+/// Checks whether this CPU and the bound devices support terminal handoff.
+/// Call while the old system can still reject the transition. The actual
+/// shutdown must still drain requests and confirm device quiescence.
 pub fn supported() -> bool {
-    if cfg!(feature = "uspace") {
-        return false;
-    }
     #[cfg(feature = "fs")]
     if !ax_block::block::runtime::BlockRuntime::handoff_supported() {
         return false;
     }
     crate::hal::cpu_num() == 1 && crate::devices::supports_shutdown()
+}
+
+/// Protects the current task's actual stack/TLS backing and all frames of the
+/// private terminal root before device shutdown. The same task must enter on
+/// this root; neither worker activity nor IRQs can extend its frame set.
+#[cfg(feature = "uspace")]
+pub fn prepare_uspace(
+    table: &ax_mm::HandoffPageTable,
+) -> Result<ax_hal::boot::ExecutionSnapshot, ax_hal::boot::HandoffError> {
+    let mut context = ax_hal::boot::ExecutionSnapshot::new();
+    crate::thread::snapshot_current_execution(&mut context)?;
+    table.visit_table_frames(|frame, bytes| {
+        context.protect(ax_hal::boot::PhysicalRange::new(
+            frame.as_usize() as u64,
+            bytes as u64,
+        ))
+    })?;
+    Ok(context)
+}
+
+/// Terminal handoff for a userspace runtime (`uspace`).
+///
+/// The userspace kernel reserves its mounts before sealing the receiver's
+/// record. Both entry paths commit filesystem shutdown while all device
+/// workers and interrupts are still available.
+///
+/// # Safety
+/// The caller must hold the kernel's single kexec transaction, have verified the
+/// machine capability and image validity, and run on the boot CPU. `enter` must
+/// not sleep, allocate or use runtime services. A returning entry resets the
+/// machine; the stopped runtime is never resumed. The caller must exclude
+/// other user tasks and stop external I/O producers before entering. Use the
+/// same task and table as [`prepare_uspace`], retaining every mapping used by
+/// the terminal callback until it transfers control.
+#[cfg(all(feature = "uspace", feature = "fs"))]
+pub unsafe fn enter_uspace(
+    table: ax_mm::HandoffPageTable,
+    filesystems: ax_fs_ng::FilesystemShutdown<'_>,
+    enter: impl FnOnce(),
+) -> ! {
+    if !supported() {
+        reset_with_error("unsupported kexec runtime configuration");
+    }
+    // A final journal commit can still submit block I/O. Finish it before
+    // the common device shutdown path closes block admission.
+    if let Err(error) = filesystems.commit() {
+        reset_with_error(format_args!("filesystem: {error}"));
+    }
+
+    // SAFETY: the caller has excluded other producers on the only CPU.
+    // Filesystems are closed and the device workers and IRQs can still drain.
+    unsafe {
+        enter_terminal(|| {
+            // SAFETY: the terminal guard excludes IRQs and preemption; the
+            // caller retains the prepared task and its execution mappings.
+            table.install();
+            enter();
+        })
+    }
 }
 
 /// Stops runtime services and invokes `enter` with this CPU's IRQs and
@@ -37,7 +90,7 @@ pub fn supported() -> bool {
 /// state and interrupt mask, as required by its calling convention. A kernel
 /// that has replaced that execution context must not return to this caller.
 pub unsafe fn enter(enter: impl FnOnce(ax_hal::boot::ExecutionSnapshot)) -> ! {
-    if !supported() {
+    if cfg!(feature = "uspace") || !supported() {
         reset_with_error("unsupported runtime handoff configuration");
     }
 

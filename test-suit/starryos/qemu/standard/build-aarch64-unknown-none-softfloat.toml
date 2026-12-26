@@ -12,6 +12,7 @@ features = [
   "ax-driver/xhci-pci",
   "rga",
   "ax-runtime/tls",
+  "kexec",
 ]
 max_cpu_num = 4
 log = "Warn"

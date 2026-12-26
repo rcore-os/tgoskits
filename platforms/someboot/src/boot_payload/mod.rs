@@ -8,7 +8,6 @@ use crate::{
 static PUBLISHED: BootCell<Option<InitramfsRange>> = BootCell::new(None);
 static CLAIMED: BootCell<bool> = BootCell::new(false);
 static OWNED: BootCell<Option<PhysicalRange>> = BootCell::new(None);
-#[cfg(efi)]
 static PENDING: BootCell<Option<(usize, usize)>> = BootCell::new(None);
 
 /// Physical host archive pinned until the runtime finishes unpacking it.
@@ -114,7 +113,7 @@ pub struct InitramfsPages {
     pub inherited_allocation: Option<PhysicalRange>,
 }
 
-#[cfg(all(efi, target_arch = "loongarch64"))]
+/// Stage an inherited archive together with its exclusive page-rounded allocation.
 pub(crate) fn stage_inherited(start: usize, end: usize, allocation: PhysicalRange) {
     // SAFETY: the boot CPU records the validated allocation before publishing the archive.
     unsafe { OWNED.update(|owned| *owned = Some(allocation)) };
@@ -124,7 +123,6 @@ pub(crate) fn stage_inherited(start: usize, end: usize, allocation: PhysicalRang
 /// Commit only the accepted plan, after acquiring its backing memory.
 pub(crate) fn publish(archive: InitramfsRange) {
     assert!(archive.start < archive.end && PUBLISHED.is_none());
-    #[cfg(efi)]
     if let Some(bytes) = take_staged_uefi() {
         assert_eq!(bytes, (archive.start, archive.end));
     }
@@ -133,7 +131,6 @@ pub(crate) fn publish(archive: InitramfsRange) {
 }
 
 pub(crate) fn pending_archive() -> Option<InitramfsRange> {
-    #[cfg(efi)]
     if let Some((start, end)) = staged_uefi() {
         return Some(InitramfsRange {
             start,
@@ -146,19 +143,16 @@ pub(crate) fn pending_archive() -> Option<InitramfsRange> {
 
 /// Stage the bytes supplied by EFI or an inherited handoff. The accepted
 /// memory plan determines whether any complete pages can be released.
-#[cfg(efi)]
 pub(crate) fn stage_uefi(start: usize, end: usize) {
     assert!(start < end && PENDING.is_none());
     // SAFETY: firmware and bootstrap run this stage on the boot CPU only.
     unsafe { PENDING.update(|range| *range = Some((start, end))) };
 }
 
-#[cfg(efi)]
 pub(crate) fn staged_uefi() -> Option<(usize, usize)> {
     *PENDING
 }
 
-#[cfg(efi)]
 pub(crate) fn take_staged_uefi() -> Option<(usize, usize)> {
     // SAFETY: only the boot CPU may transfer or discard a staged archive.
     unsafe { PENDING.update(Option::take) }

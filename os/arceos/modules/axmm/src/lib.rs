@@ -22,7 +22,7 @@ mod tlb;
 
 use ax_hal::{
     mem::{IomapAttrs, IomapDecision, IomapError, MemRegionFlags, phys_to_virt},
-    paging::{MappingFlags, PageTableRef, PagingAllocator, PagingError},
+    paging::{MapConfig, MappingFlags, PageTable, PageTableRef, PagingAllocator, PagingError},
 };
 use ax_lazyinit::LazyInit;
 use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, PhysAddr, VirtAddr, VirtAddrRange};
@@ -284,6 +284,16 @@ fn iomap_generic(addr: PhysAddr, size: usize, mem_flags: MappingFlags) -> MmResu
     let mut tb = kernel_aspace().lock_irqsave();
 
     let mapped = if tb.contains_range(virt_aligned, size_aligned) {
+        // Boot and platform code can install an identical linear mapping
+        // before this intent-level request. Replacing it would temporarily
+        // remove a live MMIO route while the address-space lock is held.
+        if tb.translate(virt_aligned).ok() == Some(addr_aligned)
+            && tb
+                .mapping_flags(virt_aligned)
+                .is_ok_and(|mapped| mapped.contains(flags))
+        {
+            return Ok(virt);
+        }
         match tb.map_linear(virt_aligned, addr_aligned, size_aligned, flags) {
             Err(MmError::AlreadyExists) => {
                 tb.map_linear_overwrite(virt_aligned, addr_aligned, size_aligned, flags)?;
@@ -320,4 +330,128 @@ pub fn visit_active_table_frames<E>(
         return Err(MmError::BadState("active kernel page-table root differs"));
     }
     Ok(aspace.visit_table_frames(visit))
+}
+
+/// Private page-table frames for the last execution context of this kernel.
+/// Leaf storage is borrowed: only mappings kept alive by the caller may be used.
+pub struct HandoffPageTable(PageTable);
+
+impl HandoffPageTable {
+    /// Copies the kernel mappings without sharing intermediate frames. Workers
+    /// draining devices can still change the live table after this returns.
+    /// On a unified root the trampoline also needs an identity translation;
+    /// split-root callers install their own low-half table separately.
+    pub fn prepare(trampoline: PhysAddr) -> MmResult<Self> {
+        let mut table = PageTable::new(PagingAllocator).map_err(|_| MmError::NoMemory)?;
+        {
+            let mut kernel = kernel_aspace().lock_irqsave();
+            let (base, size) = (kernel.base(), kernel.size());
+            table
+                .clone_missing_root_entries_from(kernel.page_table_mut(), base, size)
+                .map_err(|error| match error {
+                    PagingError::NoMemory => MmError::NoMemory,
+                    _ => MmError::BadState("cannot copy terminal kernel mappings"),
+                })?;
+        }
+        if ax_hal::mem::user_aspace_needs_kernel_mappings() {
+            table
+                .map(&MapConfig {
+                    vaddr: VirtAddr::from_usize(trampoline.as_usize()),
+                    paddr: trampoline,
+                    size: PAGE_SIZE_4K,
+                    pte: MappingFlags::READ | MappingFlags::EXECUTE,
+                    allow_huge: false,
+                    flush: false,
+                })
+                .map_err(|error| match error {
+                    PagingError::NoMemory => MmError::NoMemory,
+                    _ => MmError::BadState("cannot map terminal trampoline"),
+                })?;
+        }
+        Ok(Self(table))
+    }
+
+    /// Visits exactly the root and intermediate frames that `install` retains.
+    pub fn visit_table_frames<E>(
+        &self,
+        visit: impl FnMut(PhysAddr, usize) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.0.visit_table_frames(visit)
+    }
+
+    /// Transfers ownership of the active table frames to the receiving kernel.
+    ///
+    /// # Safety
+    /// Only the last CPU may install this table, with IRQs and preemption off.
+    /// All mappings used until transfer (including the executing stack) must
+    /// remain valid from preparation through entry. Do not resume the runtime.
+    pub unsafe fn install(self) {
+        let root = self.0.root_paddr();
+        core::mem::forget(self);
+        // SAFETY: the caller guarantees live execution mappings and exclusive
+        // CPU access. The table cannot be freed by the outgoing kernel.
+        unsafe { ax_hal::KernelMmu::write_kernel_page_table(root) };
+        ax_hal::KernelMmu::flush_tlb(None);
+    }
+}
+
+/// Builds a dedicated low-half page table that maps one trampoline page at its
+/// physical address.
+///
+/// The kernel address space already owns unrelated vmap allocations in the
+/// low half, so mapping the trampoline into the kernel root can conflict. The
+/// returned root is installed into TTBR0 only at the terminal handoff. Its
+/// page-table frames stay allocated until the old image stops executing.
+#[cfg(target_arch = "aarch64")]
+pub struct KexecIdentityPage {
+    aspace: AddrSpace,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl KexecIdentityPage {
+    /// Returns the root installed into TTBR0 only at the terminal handoff.
+    pub fn root(&self) -> PhysAddr {
+        self.aspace.page_table_root()
+    }
+
+    /// Visits the page-table frames owned by this table so the receiver can
+    /// reclaim them after the old image stops executing.
+    pub fn visit_table_frames<E>(
+        &self,
+        visit: impl FnMut(PhysAddr, usize) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.aspace.visit_table_frames(visit)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+pub fn prepare_kexec_identity_page(paddr: PhysAddr) -> MmResult<KexecIdentityPage> {
+    let page = paddr.align_down_4k();
+    let vaddr = VirtAddr::from_usize(page.as_usize());
+    let mut aspace = AddrSpace::new_empty(vaddr, PAGE_SIZE_4K)?;
+    aspace.map_linear(
+        vaddr,
+        page,
+        PAGE_SIZE_4K,
+        MappingFlags::READ | MappingFlags::WRITE | MappingFlags::EXECUTE,
+    )?;
+    Ok(KexecIdentityPage { aspace })
+}
+
+/// Visits the root and non-leaf frames of the page table currently installed
+/// in hardware.
+///
+/// A userspace process runs with a user root whose kernel half is shared; the
+/// global kernel address space root is not necessarily active. The caller must
+/// own the current CPU at a terminal handoff boundary where no concurrent
+/// mutation can occur.
+pub fn visit_current_table_frames<E>(
+    visit: impl FnMut(PhysAddr, usize) -> Result<(), E>,
+) -> Result<(), E> {
+    // SAFETY: the caller guarantees exclusive access to the active hierarchy
+    // and that it stays installed for the duration of the visit.
+    let table = unsafe {
+        PageTableRef::from_paddr(ax_hal::KernelMmu::read_kernel_page_table(), PagingAllocator)
+    };
+    table.visit_table_frames(visit)
 }
