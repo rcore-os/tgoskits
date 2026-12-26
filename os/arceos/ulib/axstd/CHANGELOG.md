@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0](https://github.com/rcore-os/tgoskits/compare/ax-std-v0.7.5...ax-std-v0.8.0) - 2026-12-26
+
+### Added
+
+- *(tg-studio)* stream managed desktops and launch isolated Ubuntu experiments ([#3564](https://github.com/rcore-os/tgoskits/pull/3564))
+- *(starry-kernel)* align filesystem, network and input semantics with Linux ([#3166](https://github.com/rcore-os/tgoskits/pull/3166))
+- *(ax-std)* configure scheduling policy and CPU affinity at thread creation ([#3461](https://github.com/rcore-os/tgoskits/pull/3461))
+- *(axloader)* add LoongArch EFI with shared someboot capabilities ([#2620](https://github.com/rcore-os/tgoskits/pull/2620))
+- *(ax-runtime)* bind stack hardening to paging ([#2605](https://github.com/rcore-os/tgoskits/pull/2605))
+- *(backtrace)* move symbolization into target runtime ([#2589](https://github.com/rcore-os/tgoskits/pull/2589))
+
+### Other
+
+- *(arceos)* expose current-thread scheduling policy changes ([#3352](https://github.com/rcore-os/tgoskits/pull/3352))
+- *(axvisor)* isolate real-time vCPU and interrupt execution ([#3285](https://github.com/rcore-os/tgoskits/pull/3285))
+- *(ax-task)* unify ordered waits and generation-safe handoff ([#3399](https://github.com/rcore-os/tgoskits/pull/3399))
+- *(toolchain)* bump Rust nightly to nightly-2026-11-13 ([#2807](https://github.com/rcore-os/tgoskits/pull/2807))
+- *(ax-std)* reduce RK3588 task switch overhead ([#2690](https://github.com/rcore-os/tgoskits/pull/2690))
+- *(axvm)* enforce owner and lock boundaries ([#2579](https://github.com/rcore-os/tgoskits/pull/2579))
+- *(axvisor)* install guest assets from initramfs ([#2567](https://github.com/rcore-os/tgoskits/pull/2567))
+
 ## [0.7.5](https://github.com/rcore-os/tgoskits/compare/ax-std-v0.7.4...ax-std-v0.7.5) - 2026-09-22
 
 ### Other

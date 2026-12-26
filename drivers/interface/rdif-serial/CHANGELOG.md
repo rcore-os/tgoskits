@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.2](https://github.com/rcore-os/tgoskits/compare/rdif-serial-v0.10.1...rdif-serial-v0.10.2) - 2026-12-26
+
+### Added
+
+- *(starry)* support interrupt-driven serial on Banana Pi K3 ([#3316](https://github.com/rcore-os/tgoskits/pull/3316))
+
+### Other
+
+- Enhance documentation and improve error handling across modules ([#3437](https://github.com/rcore-os/tgoskits/pull/3437))
+- *(deps)* unify workspace versions and migrate dependency APIs ([#3409](https://github.com/rcore-os/tgoskits/pull/3409))
+
 ## [0.10.1](https://github.com/rcore-os/tgoskits/compare/rdif-serial-v0.10.0...rdif-serial-v0.10.1) - 2026-09-09
 
 ### Other

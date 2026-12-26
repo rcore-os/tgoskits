@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.2](https://github.com/rcore-os/tgoskits/compare/ax-memory-addr-v0.7.1...ax-memory-addr-v0.7.2) - 2026-12-26
+
+### Other
+
+- *(verification)* migrate component proofs to Verus ([#3534](https://github.com/rcore-os/tgoskits/pull/3534))
+- *(graphics)* migrate the display and shared buffer stack ([#3325](https://github.com/rcore-os/tgoskits/pull/3325))
+- *(repo)* explore formal verification of kernel components with Kani and Verus ([#3496](https://github.com/rcore-os/tgoskits/pull/3496))
+- Enhance documentation and improve error handling across modules ([#3437](https://github.com/rcore-os/tgoskits/pull/3437))
+
 ## [0.7.1](https://github.com/rcore-os/tgoskits/compare/ax-memory-addr-v0.7.0...ax-memory-addr-v0.7.1) - 2026-09-09
 
 ### Other

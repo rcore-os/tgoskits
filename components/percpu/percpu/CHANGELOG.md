@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.25](https://github.com/rcore-os/tgoskits/compare/ax-percpu-v0.4.24...ax-percpu-v0.4.25) - 2026-12-26
+
+### Added
+
+- *(someboot)* support RISC-V UEFI handoff from axloader ([#3083](https://github.com/rcore-os/tgoskits/pull/3083))
+
+### Other
+
+- Enhance documentation and improve error handling across modules ([#3437](https://github.com/rcore-os/tgoskits/pull/3437))
+- *(someboot)* transfer runtime state to its owners ([#3278](https://github.com/rcore-os/tgoskits/pull/3278))
+
 ## [0.4.24](https://github.com/rcore-os/tgoskits/compare/ax-percpu-v0.4.23...ax-percpu-v0.4.24) - 2026-09-22
 
 ### Other

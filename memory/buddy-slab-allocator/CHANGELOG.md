@@ -83,6 +83,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]: https://github.com/arceos-hypervisor/buddy-slab-allocator/compare/v0.2.0...HEAD
 
+## [0.7.0](https://github.com/rcore-os/tgoskits/compare/buddy-slab-allocator-v0.6.1...buddy-slab-allocator-v0.7.0) - 2026-12-26
+
+### Added
+
+- *(axloader)* add LoongArch EFI with shared someboot capabilities ([#2620](https://github.com/rcore-os/tgoskits/pull/2620))
+- *(acpica-interpreter)* add caller-owned AML execution backend ([#2562](https://github.com/rcore-os/tgoskits/pull/2562))
+- *(initramfs)* unify host image boot flow ([#2528](https://github.com/rcore-os/tgoskits/pull/2528))
+
+### Fixed
+
+- *(someboot)* retire inherited memory only after allocator admission ([#3371](https://github.com/rcore-os/tgoskits/pull/3371))
+- *(axvisor)* consolidate board apps and align guest RAM ([#2678](https://github.com/rcore-os/tgoskits/pull/2678))
+
+### Other
+
+- *(graphics)* migrate the display and shared buffer stack ([#3325](https://github.com/rcore-os/tgoskits/pull/3325))
+- Enhance documentation and improve error handling across modules ([#3437](https://github.com/rcore-os/tgoskits/pull/3437))
+- *(deps)* unify workspace versions and migrate dependency APIs ([#3409](https://github.com/rcore-os/tgoskits/pull/3409))
+- *(memory)* separate page allocation and retire idle address-space leases ([#2634](https://github.com/rcore-os/tgoskits/pull/2634))
+- *(axvm)* enforce owner and lock boundaries ([#2579](https://github.com/rcore-os/tgoskits/pull/2579))
+
 ## [0.6.1](https://github.com/rcore-os/tgoskits/compare/buddy-slab-allocator-v0.6.0...buddy-slab-allocator-v0.6.1) - 2026-09-12
 
 ### Other

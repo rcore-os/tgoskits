@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0](https://github.com/rcore-os/tgoskits/compare/axvmconfig-v0.8.9...axvmconfig-v0.9.0) - 2026-12-26
+
+### Added
+
+- *(axvm)* manage guest CPU state and retain host resources across shutdown ([#3427](https://github.com/rcore-os/tgoskits/pull/3427))
+- *(axvisor)* add ivshmem PCI shared-memory communication ([#2239](https://github.com/rcore-os/tgoskits/pull/2239))
+- *(axvisor)* add manual Linux guest NPU and base function checks ([#2647](https://github.com/rcore-os/tgoskits/pull/2647))
+
+### Fixed
+
+- *(axvm)* follow host console by default and fix OrangePi Nightly ([#2490](https://github.com/rcore-os/tgoskits/pull/2490))
+
+### Other
+
+- *(graphics)* migrate the display and shared buffer stack ([#3325](https://github.com/rcore-os/tgoskits/pull/3325))
+- Enhance documentation and improve error handling across modules ([#3437](https://github.com/rcore-os/tgoskits/pull/3437))
+- *(axvisor)* isolate real-time vCPU and interrupt execution ([#3285](https://github.com/rcore-os/tgoskits/pull/3285))
+- *(deps)* unify workspace versions and migrate dependency APIs ([#3409](https://github.com/rcore-os/tgoskits/pull/3409))
+- *(axdevice-base)* adopt stable Rust and prune dependencies ([#2608](https://github.com/rcore-os/tgoskits/pull/2608))
+- *(axvisor)* run 24 virtio-net peers across OrangePi cores ([#2498](https://github.com/rcore-os/tgoskits/pull/2498))
+- *(axvmconfig)* remove standalone tool binary ([#2581](https://github.com/rcore-os/tgoskits/pull/2581))
+- *(axvisor)* install guest assets from initramfs ([#2567](https://github.com/rcore-os/tgoskits/pull/2567))
+
 ## [0.8.9](https://github.com/rcore-os/tgoskits/compare/axvmconfig-v0.8.8...axvmconfig-v0.8.9) - 2026-09-18
 
 ### Other

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/rcore-os/tgoskits/compare/ax-sync-v0.6.0...ax-sync-v0.7.0) - 2026-12-26
+
+### Fixed
+
+- *(sync)* preserve lock classes through default constructors ([#3523](https://github.com/rcore-os/tgoskits/pull/3523))
+
+### Other
+
+- *(sync)* unify native kernel locks and isolate lock_api adapters ([#3572](https://github.com/rcore-os/tgoskits/pull/3572))
+- *(axfs-ng-vfs)* isolate mount state and filesystem capabilities ([#2914](https://github.com/rcore-os/tgoskits/pull/2914))
+- *(axvm)* enforce owner and lock boundaries ([#2579](https://github.com/rcore-os/tgoskits/pull/2579))
+
 ## [0.6.0](https://github.com/rcore-os/tgoskits/compare/ax-sync-v0.5.32...ax-sync-v0.6.0) - 2026-09-09
 
 ### Other

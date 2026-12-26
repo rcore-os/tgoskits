@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.8](https://github.com/rcore-os/tgoskits/compare/axvirtio-common-v0.2.7...axvirtio-common-v0.2.8) - 2026-12-26
+
+### Fixed
+
+- *(axvirtio-blk)* honor negotiated request limits ([#2510](https://github.com/rcore-os/tgoskits/pull/2510))
+
+### Other
+
+- Enhance documentation and improve error handling across modules ([#3437](https://github.com/rcore-os/tgoskits/pull/3437))
+- *(axvm)* enforce owner and lock boundaries ([#2579](https://github.com/rcore-os/tgoskits/pull/2579))
+
 ## [0.2.7](https://github.com/rcore-os/tgoskits/compare/axvirtio-common-v0.2.6...axvirtio-common-v0.2.7) - 2026-09-22
 
 ### Other

@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0](https://github.com/rcore-os/tgoskits/compare/pcie-v0.7.1...pcie-v0.8.0) - 2026-12-26
+
+### Added
+
+- *(rdif-audio)* [**breaking**] unify PCM drivers and StarryOS audio ([#2980](https://github.com/rcore-os/tgoskits/pull/2980))
+- *(axvisor)* boot Linux with Web management on Loongson 3A6000 ([#2799](https://github.com/rcore-os/tgoskits/pull/2799))
+
+### Other
+
+- *(graphics)* migrate the display and shared buffer stack ([#3325](https://github.com/rcore-os/tgoskits/pull/3325))
+- Enhance documentation and improve error handling across modules ([#3437](https://github.com/rcore-os/tgoskits/pull/3437))
+- *(deps)* unify workspace versions and migrate dependency APIs ([#3409](https://github.com/rcore-os/tgoskits/pull/3409))
+
 ## [0.7.1](https://github.com/rcore-os/tgoskits/compare/pcie-v0.7.0...pcie-v0.7.1) - 2026-09-09
 
 ### Other

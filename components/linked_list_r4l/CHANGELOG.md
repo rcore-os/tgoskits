@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.8](https://github.com/rcore-os/tgoskits/compare/ax-linked-list-r4l-v0.5.7...ax-linked-list-r4l-v0.5.8) - 2026-12-26
+
+### Other
+
+- Enhance documentation and improve error handling across modules ([#3437](https://github.com/rcore-os/tgoskits/pull/3437))
+
 ## [0.5.7](https://github.com/rcore-os/tgoskits/compare/ax-linked-list-r4l-v0.5.6...ax-linked-list-r4l-v0.5.7) - 2026-08-20
 
 ### Added

@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.5.9](https://github.com/rcore-os/tgoskits/compare/ax-crate-interface-v0.5.8...ax-crate-interface-v0.5.9) - 2026-12-26
+
+### Other
+
+- Enhance documentation and improve error handling across modules ([#3437](https://github.com/rcore-os/tgoskits/pull/3437))
+
 ## [0.5.8](https://github.com/rcore-os/tgoskits/compare/ax-crate-interface-v0.5.7...ax-crate-interface-v0.5.8) - 2026-08-09
 
 ### Other

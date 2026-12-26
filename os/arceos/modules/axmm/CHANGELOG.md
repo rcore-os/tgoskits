@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0](https://github.com/rcore-os/tgoskits/compare/ax-mm-v0.8.4...ax-mm-v0.9.0) - 2026-12-26
+
+### Added
+
+- *(someboot)* support RISC-V UEFI handoff from axloader ([#3083](https://github.com/rcore-os/tgoskits/pull/3083))
+- *(axloader)* add LoongArch EFI with shared someboot capabilities ([#2620](https://github.com/rcore-os/tgoskits/pull/2620))
+
+### Fixed
+
+- *(starry-kernel)* patch kernel text through a temporary alias ([#2779](https://github.com/rcore-os/tgoskits/pull/2779))
+
+### Other
+
+- *(ax-runtime)* separate terminal handoff from filesystem policy ([#3374](https://github.com/rcore-os/tgoskits/pull/3374))
+- *(graphics)* migrate the display and shared buffer stack ([#3325](https://github.com/rcore-os/tgoskits/pull/3325))
+- *(ax-task)* reduce AxVisor guest task-switch latency ([#3128](https://github.com/rcore-os/tgoskits/pull/3128))
+- *(axvm)* enforce owner and lock boundaries ([#2579](https://github.com/rcore-os/tgoskits/pull/2579))
+
 ## [0.8.4](https://github.com/rcore-os/tgoskits/compare/ax-mm-v0.8.3...ax-mm-v0.8.4) - 2026-09-22
 
 ### Other

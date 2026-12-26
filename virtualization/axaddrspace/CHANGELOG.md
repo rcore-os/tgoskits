@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/rcore-os/tgoskits/compare/axaddrspace-v0.6.0...axaddrspace-v0.7.0) - 2026-12-26
+
+### Other
+
+- *(deps)* unify workspace versions and migrate dependency APIs ([#3409](https://github.com/rcore-os/tgoskits/pull/3409))
+- *(axvm)* enforce owner and lock boundaries ([#2579](https://github.com/rcore-os/tgoskits/pull/2579))
+- *(virtualization)* remove obsolete axci integration ([#2542](https://github.com/rcore-os/tgoskits/pull/2542))
+
 ## [0.6.0](https://github.com/rcore-os/tgoskits/compare/axaddrspace-v0.5.20...axaddrspace-v0.6.0) - 2026-09-09
 
 ### Added

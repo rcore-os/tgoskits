@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2](https://github.com/rcore-os/tgoskits/compare/axvirtio-net-v0.2.1...axvirtio-net-v0.2.2) - 2026-12-26
+
+### Other
+
+- Enhance documentation and improve error handling across modules ([#3437](https://github.com/rcore-os/tgoskits/pull/3437))
+- *(axvm)* enforce owner and lock boundaries ([#2579](https://github.com/rcore-os/tgoskits/pull/2579))
+
 ## [0.2.1](https://github.com/rcore-os/tgoskits/compare/axvirtio-net-v0.2.0...axvirtio-net-v0.2.1) - 2026-09-09
 
 ### Fixed
