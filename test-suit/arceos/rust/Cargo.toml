@@ -39,6 +39,7 @@ task-scheduler-tick-pause = ["task-runtime", "dep:ax-runtime", "ax-runtime/sched
 task-sleep = ["task-runtime"]
 task-stack-guard-page = ["task-runtime", "ax-std/paging"]
 task-mutex = ["task-runtime", "ax-std/alloc", "dep:libc"]
+task-message-queue = ["task-runtime", "ax-std/alloc"]
 net-http = ["ax-std", "ax-driver/virtio-net", "ax-std/net", "dep:libc"]
 # Owns the Unix namespace provider; run separately from the filesystem suite.
 net-unix-path = ["task-runtime", "ax-driver/virtio-net", "ax-std/net"]

@@ -10,6 +10,10 @@ mod context;
 mod migration;
 pub use migration::MigrationGuard;
 mod local_lock;
+mod message_queue;
+pub use alloc::collections::TryReserveError;
+
+pub use message_queue::MessageQueue;
 #[cfg(feature = "lockdep")]
 pub(crate) mod lockdep;
 pub(crate) mod mutex;
