@@ -1,6 +1,6 @@
 use core::{arch::asm, ops::Range};
 
-use page_table_generic::{MapConfig, PagingResult};
+use page_table_generic::{MapConfig, PagingError, PagingResult};
 use ranges_ext::RangeOp;
 
 use crate::{
@@ -45,21 +45,32 @@ pub fn enable_mmu(memory: crate::mem::BootMappingMemory) -> ! {
 }
 
 pub fn enable_mmu_secondary(cpu_boot_info_paddr: usize) -> ! {
-    // SAFETY: `_secondary_entry` constructs this record in its reserved stack
-    // slot before entering Rust, and the early identity mapping keeps the
-    // physical address readable across the SATP transition. Read the scalar
-    // field directly because this function still runs with MMU disabled;
-    // calling the validated Rust record parser would access the virtual stack
-    // protector guard before the identity page table is installed.
-    let cpu_meta_paddr = unsafe {
-        core::ptr::read((cpu_boot_info_paddr + super::boot::CPU_META_PADDR_OFFSET) as *const usize)
+    // The record parser and panic path can access the virtual stack guard
+    // before paging is enabled. Read only the scalar field and halt on error.
+    let Some(meta_field) = cpu_boot_info_paddr.checked_add(super::boot::CPU_META_PADDR_OFFSET)
+    else {
+        crate::entry::halt_boot_cpu();
     };
+    // SAFETY: `_secondary_entry` initialized this aligned field in its reserved
+    // stack slot, which remains identity-mapped across the SATP transition.
+    let cpu_meta_paddr = unsafe { core::ptr::read(meta_field as *const usize) };
+    // SAFETY: the primary published this hart's aligned, immutable metadata
+    // before starting it. The record holds its physical address for early use.
     let meta = unsafe { &*(cpu_meta_paddr as *const PerCpuMeta) };
-    let v_sp = meta.stack_top_virt - super::boot::STACK_SIZE;
+    let Some(v_sp) = meta.stack_top_virt.checked_sub(super::boot::STACK_SIZE) else {
+        crate::entry::halt_boot_cpu();
+    };
     let v_entry = meta.entry_virt;
-    let trampoline_phys = super::entry::secondary_mmu_entry as *const () as usize;
-    let secondary_entry_phys = crate::entry::secondary_entry as *const () as usize;
-    let v_trampoline = v_entry.wrapping_add(trampoline_phys.wrapping_sub(secondary_entry_phys));
+    // Use PC-relative addresses for both symbols. The primary may already
+    // have restored virtual addresses in the GOT while this hart runs physically.
+    let trampoline_phys = sym_addr!(super::entry::secondary_mmu_entry);
+    let secondary_entry_phys = sym_addr!(crate::entry::secondary_entry);
+    let Some(offset) = trampoline_phys.checked_signed_diff(secondary_entry_phys) else {
+        crate::entry::halt_boot_cpu();
+    };
+    let Some(v_trampoline) = v_entry.checked_add_signed(offset) else {
+        crate::entry::halt_boot_cpu();
+    };
 
     super::write_satp(meta.boot_table_paddr);
 
@@ -80,11 +91,13 @@ pub fn enable_mmu_secondary(cpu_boot_info_paddr: usize) -> ! {
 
 fn setup_page_table(memory: crate::mem::BootMappingMemory) -> PagingResult<PagingResult> {
     println!("Mapping early memory regions...");
-    let table = memory.mappings.build()?;
+    let (table, layout) = memory.mappings.build()?;
     let uart_mapping = memory.uart.as_ref().map_or(Ok(()), |uart| {
         let physical = uart.physical_start;
         verify_uart_mapping(&table, uart, physical)?;
-        let direct = physical + super::addrspace::PAGE_OFFSET;
+        let direct = physical
+            .checked_add(layout.direct_map.offset)
+            .ok_or_else(|| PagingError::address_overflow("early UART direct-map address"))?;
         if physical != direct {
             verify_uart_mapping(&table, uart, direct)?;
         }
@@ -97,7 +110,7 @@ fn setup_page_table(memory: crate::mem::BootMappingMemory) -> PagingResult<Pagin
         tb_addr.as_usize()
     );
 
-    crate::mem::mmu::set_boot_table(table);
+    crate::mem::mmu::set_boot_table(table, layout);
 
     Ok(uart_mapping)
 }
@@ -108,13 +121,11 @@ pub(crate) fn visit_boot_mappings<E: From<NoMapError>>(
     mut visit: impl FnMut(crate::mem::mmu::MappingPurpose, MapConfig<PteConfig>) -> Result<(), E>,
 ) -> Result<(), E> {
     use crate::mem::mmu::MappingPurpose;
-    let excluded = inputs.excluded;
-    let kernel = inputs.kernel.clone();
-    let percpu = inputs.percpu.clone();
-    let uart = inputs.uart;
+    let direct_map = &inputs.layout.direct_map;
+    let image = &inputs.layout.image;
     crate::mem::visit_boot_ram::<E>(map.iter(), |range, policy| {
-        for mapping in ram_mappings(range, policy)? {
-            visit(MappingPurpose::Memory(crate::mem::MemoryType::Ram), mapping)?;
+        for mapping in ram_mappings(range, policy, direct_map.offset)? {
+            visit(MappingPurpose::Memory(MemoryType::Ram), mapping)?;
         }
         Ok(())
     })?;
@@ -122,24 +133,19 @@ pub(crate) fn visit_boot_mappings<E: From<NoMapError>>(
         region.memory_type == MemoryType::FirmwareRuntime
             && region.mapping.cache() == Some(MemoryCache::Device)
     }) {
-        let mut mapping = device_mapping(device.range(), excluded)?;
+        let mut mapping = device_mapping(device.range(), inputs.excluded, direct_map.offset)?;
         apply_mapping_policy(&mut mapping.pte, device.mapping)?;
         visit(MappingPurpose::RuntimeDevice, mapping)?;
     }
-    if let Some(mapping) = kernel_mapping(inputs.kernel_va, kernel)? {
+    if image.virt != image.phys && !direct_map.is_direct(image) {
         visit(
-            MappingPurpose::Memory(crate::mem::MemoryType::KImage),
-            mapping,
+            MappingPurpose::Memory(MemoryType::KImage),
+            boot_mapping(image.virt.start, image.phys.clone(), MemoryCache::Normal)?,
         )?;
     }
-    if let Some(mapping) = cpu_area_mapping(percpu)? {
-        visit(
-            MappingPurpose::Memory(crate::mem::MemoryType::PerCpuData),
-            mapping,
-        )?;
-    }
-    if let Some(uart) = uart {
-        for mapping in uart_mappings(uart.range(), excluded)?.into_iter().flatten() {
+    if let Some(uart) = inputs.uart {
+        let mappings = uart_mappings(uart.range(), inputs.excluded, direct_map.offset)?;
+        for mapping in mappings.into_iter().flatten() {
             visit(MappingPurpose::Console, mapping)?;
         }
     }
@@ -149,11 +155,10 @@ pub(crate) fn visit_boot_mappings<E: From<NoMapError>>(
 fn ram_mappings(
     range: Range<usize>,
     policy: MemoryMapping,
+    offset: usize,
 ) -> Result<impl Iterator<Item = MapConfig<PteConfig>>, NoMapError> {
     let start = range.start;
-    let high = start
-        .checked_add(super::addrspace::PAGE_OFFSET)
-        .ok_or(NoMapError::InvalidRange)?;
+    let high = start.checked_add(offset).ok_or(NoMapError::InvalidRange)?;
     let request = |address, range| {
         let mut mapping = boot_mapping(address, range, MemoryCache::Normal)?;
         apply_mapping_policy(&mut mapping.pte, policy)?;
@@ -167,12 +172,13 @@ fn ram_mappings(
 fn device_mapping(
     range: Range<usize>,
     excluded: &crate::mem::NoMapRegions,
+    offset: usize,
 ) -> Result<MapConfig<PteConfig>, NoMapError> {
     excluded.ensure_mappable(range.clone())?;
     // RISC-V __io uses the direct-map offset, including zero for flat kernels.
     let vaddr = range
         .start
-        .checked_add(super::addrspace::PAGE_OFFSET)
+        .checked_add(offset)
         .ok_or(NoMapError::InvalidRange)?;
     boot_mapping(vaddr, range, MemoryCache::Device)
 }
@@ -180,8 +186,9 @@ fn device_mapping(
 fn uart_mappings(
     range: Range<usize>,
     excluded: &crate::mem::NoMapRegions,
+    offset: usize,
 ) -> Result<[Option<MapConfig<PteConfig>>; 2], NoMapError> {
-    let mut direct = device_mapping(range.clone(), excluded)?;
+    let mut direct = device_mapping(range.clone(), excluded, offset)?;
     direct.allow_huge = false;
     let identity = if direct.vaddr.as_usize() == range.start {
         None
@@ -191,27 +198,4 @@ fn uart_mappings(
         Some(mapping)
     };
     Ok([identity, Some(direct)])
-}
-
-fn kernel_mapping(
-    start: usize,
-    range: Range<usize>,
-) -> Result<Option<MapConfig<PteConfig>>, NoMapError> {
-    (!is_ram_alias(start, range.start))
-        .then(|| boot_mapping(start, range, MemoryCache::Normal))
-        .transpose()
-}
-
-fn cpu_area_mapping(range: Range<usize>) -> Result<Option<MapConfig<PteConfig>>, NoMapError> {
-    let vaddr = range
-        .start
-        .checked_add(super::addrspace::PERCPU_BASE)
-        .ok_or(NoMapError::InvalidRange)?;
-    (!is_ram_alias(vaddr, range.start))
-        .then(|| boot_mapping(vaddr, range, MemoryCache::Normal))
-        .transpose()
-}
-
-fn is_ram_alias(vaddr: usize, paddr: usize) -> bool {
-    vaddr == paddr || paddr.checked_add(super::addrspace::PAGE_OFFSET) == Some(vaddr)
 }

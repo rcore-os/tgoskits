@@ -18,6 +18,7 @@ mod virtual_address;
 
 use core::{hint::spin_loop, ptr::null};
 
+pub(crate) use addrspace::dmw_contains;
 pub(crate) use entry::_secondary_entry;
 use loongArch64::register::*;
 pub use paging::Entry as Pte;
@@ -52,23 +53,19 @@ impl ArchTrait for Arch {
     type Console = console::Console;
 
     fn _va(paddr: usize) -> *mut u8 {
-        (paddr + addrspace::PAGE_OFFSET) as *mut u8
+        paddr
+            .checked_add(addrspace::PAGE_OFFSET)
+            .expect("LoongArch cached DMW address overflow") as *mut u8
     }
 
     fn _io(paddr: usize) -> *mut u8 {
-        (paddr + addrspace::IO_BASE) as *mut u8
+        paddr
+            .checked_add(addrspace::IO_BASE)
+            .expect("LoongArch I/O DMW address overflow") as *mut u8
     }
 
     fn ioremap_device(addr: usize, size: usize) -> Option<*mut u8> {
-        if size == 0 {
-            return None;
-        }
-        let paddr = addrspace::to_phys(addr);
-        let end = paddr.checked_add(size)?;
-        if end > (1usize << addrspace::PABITS) {
-            return None;
-        }
-        Some(Self::_io(paddr))
+        addrspace::physical_alias(addr, size).map(Self::_io)
     }
 
     fn init_boot_tls() {
@@ -156,17 +153,9 @@ impl ArchTrait for Arch {
         }
     }
 
-    fn virt_to_phys(vaddr: *const u8) -> usize {
-        let vaddr = vaddr as usize;
-        if vaddr >= addrspace::VM_LOAD_ADDRESS {
-            crate::mem::__kimage_va_to_pa(vaddr as *const u8)
-        } else {
-            addrspace::to_phys(vaddr)
-        }
-    }
-
     fn canonicalize_paddr(addr: usize) -> usize {
-        addrspace::to_phys(addr)
+        // Preserve invalid inputs for the caller's range check.
+        addrspace::physical_alias(addr, 1).unwrap_or(addr)
     }
 
     fn user_aspace_needs_kernel_mappings() -> bool {
@@ -386,4 +375,29 @@ fn boot_tls_layout_fatal() -> ! {
 #[cfg(kernel_tls)]
 const fn align_up(value: usize, align: usize) -> usize {
     (value + align - 1) & !(align - 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Arch, ArchTrait};
+
+    #[test]
+    fn dmw_device_mapping_accepts_only_complete_physical_ranges_and_known_aliases() {
+        let palen = loongArch64::cpu::get_palen();
+        let limit = 1usize << palen.min(48);
+        let last = limit - 1;
+        for segment in [0usize, 2, 8, 9, 10] {
+            let alias = (segment << 60) | last;
+            assert_eq!(Arch::canonicalize_paddr(alias), last);
+            assert_eq!(Arch::ioremap_device(alias, 1), Some(Arch::_io(last)));
+            assert_eq!(Arch::ioremap_device(alias, 2), None, "PALEN={palen}");
+        }
+        assert_eq!(Arch::ioremap_device(0, 0), None);
+        assert_eq!(Arch::ioremap_device(1, usize::MAX), None);
+        for addr in [limit, 0x9001_0000_0000_1000, 0xb000_0000_0000_1000] {
+            let normalized = Arch::canonicalize_paddr(addr);
+            assert_eq!(Arch::ioremap_device(addr, 1), None, "addr={addr:#x}");
+            assert_eq!(Arch::ioremap_device(normalized, 1), None, "addr={addr:#x}");
+        }
+    }
 }

@@ -175,9 +175,10 @@ cfg_select! {
             /// vector or descriptor table.
             fn trap_addr() -> usize;
 
-            /// Translates a boot-time virtual address back to its physical
-            /// address.
-            fn virt_to_phys(vaddr: *const u8) -> usize;
+            /// Translates a valid boot address using [`mem::virt_to_phys`].
+            fn virt_to_phys(vaddr: *const u8) -> usize {
+                crate::mem::virt_to_phys(vaddr)
+            }
 
             /// Normalizes an address supplied by firmware into a canonical
             /// physical address for the boot memory manager.

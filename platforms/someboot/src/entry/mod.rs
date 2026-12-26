@@ -351,9 +351,7 @@ fn check_boot_mmio(
     uart: MmioUart,
     archive: Option<crate::boot_payload::InitramfsRange>,
 ) -> Result<(crate::mem::MemoryDescriptor, bool, bool), EarlyUartInitError> {
-    let registers = uart.registers();
-    let region = crate::console::early_mmio_region(registers.start, registers.len())
-        .ok_or(EarlyUartInitError::InvalidMmioPageRange)?;
+    let region = uart.mmio_region()?;
     let pages = region.range();
     if overlaps(&pages, &crate::mem::kimage_mapping_range()) {
         return Err(EarlyUartInitError::KernelImageConflict);

@@ -32,7 +32,9 @@ fn loongson_uart0_window(uart: MmioUart, pages: &core::ops::Range<usize>) -> boo
     };
     uart.kind == standard
         && uart.paddr == 0x1fe0_01e0
-        && uart.registers().end <= 0x1fe0_01e8
+        && uart
+            .registers()
+            .is_ok_and(|registers| registers.end <= 0x1fe0_01e8)
         && pages == &UART0_PAGE
 }
 

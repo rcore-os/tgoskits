@@ -521,10 +521,33 @@ impl AddrSpace {
         Ok(Self {
             va_range: VirtAddrRange::from_start_size(base, size),
             areas: MemorySet::new(),
-            pt: PageTable::new(PagingAllocator).map_err(|_| MmError::NoMemory)?,
+            pt: PageTable::new(PagingAllocator)?,
             tlb_quarantine: TlbQuarantine::new(),
             direct_map_records: DirectMapTable::default(),
         })
+    }
+
+    /// Build the private kernel root before any CPU or process can borrow it.
+    /// The initializer may only install boot linear areas and table descriptors.
+    pub(super) fn build_kernel(
+        range: VirtAddrRange,
+        initialize: impl FnOnce(&mut Self) -> MmResult,
+    ) -> MmResult<Self> {
+        let mut space = Self::new_empty(range.start, range.size())?;
+        if let Err(error) = initialize(&mut space) {
+            // Boot areas own no data frames. Forget only their metadata so
+            // normal teardown doesn't allocate an unmap batch or shoot down
+            // the active boot root. PageTable::drop reclaims the private tree.
+            debug_assert!(
+                space
+                    .areas
+                    .iter()
+                    .all(|area| matches!(area.backend(), Backend::BootLinear { .. }))
+            );
+            space.areas = MemorySet::new();
+            return Err(error);
+        }
+        Ok(space)
     }
 
     /// Rejects a mapping or permission change that would touch a registered

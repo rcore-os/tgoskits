@@ -215,13 +215,6 @@ pub enum RuntimeCpuTargetError {
     IndexMismatch,
 }
 
-#[allow(dead_code)]
-pub(crate) fn cpu_area_virtual_region() -> core::ops::Range<usize> {
-    let start = cpu_area_phys_to_virt(RESERVED_CPU_AREAS.start);
-    let end = cpu_area_phys_to_virt(RESERVED_CPU_AREAS.end);
-    start as usize..end as usize
-}
-
 /// Iterates over all published per-CPU metadata records in logical CPU order.
 pub fn cpu_meta_list() -> impl Iterator<Item = PerCpuMeta> {
     CpuMetaIter { next: 0 }
@@ -489,25 +482,17 @@ impl Iterator for CpuMetaIterMutable {
     }
 }
 
-fn cpu_area_template_range() -> core::ops::Range<usize> {
+fn cpu_area_template_size() -> Result<usize, PerCpuLayoutError> {
     unsafe extern "C" {
         static __CPU_LOCAL_AREA_PREFIX: u8;
         static __CPU_LOCAL_TEMPLATE_END: u8;
     }
     let start = core::ptr::addr_of!(__CPU_LOCAL_AREA_PREFIX) as usize;
-    let end = core::ptr::addr_of!(__CPU_LOCAL_TEMPLATE_END) as usize + 1;
-    start..end
-}
-
-fn cpu_area_template_size() -> Result<usize, PerCpuLayoutError> {
-    let range = cpu_area_template_range();
-    range
-        .end
-        .checked_sub(range.start)
-        .ok_or(PerCpuLayoutError::MalformedTemplateRange {
-            start: range.start,
-            end: range.end,
-        })
+    let end = (core::ptr::addr_of!(__CPU_LOCAL_TEMPLATE_END) as usize)
+        .checked_add(1)
+        .ok_or(PerCpuLayoutError::AddressOverflow)?;
+    end.checked_sub(start)
+        .ok_or(PerCpuLayoutError::MalformedTemplateRange { start, end })
 }
 
 fn set_cpu_area_region(start: usize, size: usize, cpu_count: usize) {

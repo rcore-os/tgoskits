@@ -1,6 +1,6 @@
 use core::{alloc::Layout, ops::Range};
 
-use kernutil::memory::{MemoryDescriptor, MemoryType};
+use kernutil::memory::{MemoryCache, MemoryDescriptor, MemoryMapping, MemoryType};
 use num_align::NumAlign;
 use page_table_generic::FrameAllocator;
 
@@ -46,6 +46,18 @@ pub(crate) struct BootAllocations {
     pub(crate) cpus: BootCpuLayout,
 }
 
+pub(crate) fn is_boot_ram(entry: &MemoryDescriptor) -> bool {
+    entry.memory_type == MemoryType::Free
+        && matches!(
+            entry.mapping,
+            MemoryMapping::Mapped {
+                cache: MemoryCache::Normal,
+                writable: true,
+                ..
+            }
+        )
+}
+
 pub(crate) fn select_boot_allocations<'a>(
     map: impl IntoIterator<Item = &'a MemoryDescriptor>,
     excluded: &super::NoMapRegions,
@@ -57,7 +69,7 @@ pub(crate) fn select_boot_allocations<'a>(
     let mut failure = super::NoMapError::Capacity;
     for candidate in map
         .into_iter()
-        .filter(|entry| entry.memory_type == MemoryType::Free)
+        .filter(|entry| is_boot_ram(entry))
         .filter_map(|entry| {
             let limit = entry
                 .physical_start
@@ -91,8 +103,7 @@ pub(crate) fn select_boot_allocations<'a>(
             })
         })
     {
-        // The per-CPU alias depends on this bank, so a conflict in one
-        // candidate must not disqualify a later bank.
+        // A later bank may avoid a mapping conflict or fit a larger table arena.
         match fit(candidate) {
             Ok(plan) => return Ok(plan),
             Err(error) => failure = error,
@@ -121,13 +132,14 @@ pub(crate) fn initial_cursor(start: usize) -> usize {
     start.max(0x40)
 }
 
-/// 获取已使用的内存范围
+/// Returns the pages consumed from the preflighted page-table budget.
 pub fn used_range() -> Range<usize> {
-    unsafe {
-        let start = RAM_START;
-        let end = RAM_CURRENT;
-        start..end.align_up(page_size())
-    }
+    // SAFETY: the boot CPU reads the cursor after it finishes allocating tables.
+    let (start, cursor) = unsafe { (RAM_START, RAM_CURRENT) };
+    let end = cursor
+        .checked_next_multiple_of(page_size())
+        .expect("the page-aligned table budget bounds the allocation cursor");
+    start..end
 }
 
 #[derive(Clone, Copy)]

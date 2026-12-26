@@ -8,7 +8,7 @@ description = "ArceOS virtual memory management module"
 license.workspace = true
 
 [features]
-copy = ["dep:page-table-generic", "page-table-generic/copy-from"]
+copy = ["page-table-generic/copy-from"]
 
 [dependencies]
 ax-cpu.workspace = true
@@ -20,8 +20,9 @@ log.workspace = true
 ax-memory-addr.workspace = true
 ax-memory-set.workspace = true
 dma-api.workspace = true
-page-table-generic = { workspace = true, optional = true }
+page-table-generic.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+ax-crate-interface.workspace = true
 ax-hal = { path = "../axhal", features = ["host-test"] }

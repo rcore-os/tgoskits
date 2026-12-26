@@ -8,7 +8,7 @@ use crate::{
     entry::abort_boot,
     mem::{
         __io, __kimage_va, BootMapView, BootMappingMemory, MemoryCache, MemoryType, NoMapError,
-        PageTableInfo, PteConfig, cpu_area_phys_to_virt, mmu::verify_uart_mapping,
+        PageTableInfo, PteConfig, mmu::verify_uart_mapping,
     },
     smp::PerCpuMeta,
 };
@@ -74,8 +74,8 @@ pub(crate) fn visit_boot_mappings<E: From<NoMapError>>(
 ) -> Result<(), E> {
     use crate::mem::mmu::MappingPurpose;
     let excluded = inputs.excluded;
-    let kernel = inputs.kernel.clone();
-    let percpu = inputs.percpu.clone();
+    let image = &inputs.layout.image;
+    let cpu_area = &inputs.layout.cpu_area;
     let uart = inputs.uart;
     let pte = PteConfig {
         read: true,
@@ -115,16 +115,11 @@ pub(crate) fn visit_boot_mappings<E: From<NoMapError>>(
     }
     visit(
         MappingPurpose::Memory(crate::mem::MemoryType::KImage),
-        request(inputs.kernel_va, kernel, pte, true),
+        request(image.virt.start, image.phys.clone(), pte, true),
     )?;
     visit(
         MappingPurpose::Memory(crate::mem::MemoryType::PerCpuData),
-        request(
-            cpu_area_phys_to_virt(percpu.start) as usize,
-            percpu,
-            pte,
-            true,
-        ),
+        request(cpu_area.virt.start, cpu_area.phys.clone(), pte, true),
     )?;
 
     if let Some(uart) = uart {
@@ -149,14 +144,14 @@ pub(crate) fn visit_boot_mappings<E: From<NoMapError>>(
 
 fn setup_page_table(memory: BootMappingMemory) -> PagingResult<PagingResult> {
     println!("Mapping early memory regions...");
-    let table = memory.mappings.build()?;
+    let (table, layout) = memory.mappings.build()?;
     let uart_mapping = memory.uart.as_ref().map_or(Ok(()), |uart| {
         verify_uart_mapping(&table, uart, __io(uart.physical_start) as usize)
     });
     let tb_addr = table.root_paddr();
 
     println!("Boot page table at physical address: {:#x}", tb_addr);
-    crate::mem::mmu::set_boot_table(table);
+    crate::mem::mmu::set_boot_table(table, layout);
     println!("Setting up table registers...");
 
     setup_table_regs();

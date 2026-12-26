@@ -1272,6 +1272,7 @@ version = "0.8.4"
 dependencies = [
  "ax-alloc",
  "ax-cpu",
+ "ax-crate-interface",
  "ax-hal",
  "ax-lazyinit",
  "ax-memory-addr",

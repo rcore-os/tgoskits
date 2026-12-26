@@ -1,8 +1,14 @@
 //! LoongArch consumption of the architecture-neutral handoff record.
 
+use core::ops::Range;
+
 use crate::{
     boot_cell::BootCell,
-    handoff::protocol::{HandoffRecord, memory_kind},
+    boot_resources::{PhysicalRange, ResourceSnapshot},
+    handoff::{
+        HandoffError,
+        protocol::{HandoffRecord, memory_kind},
+    },
     mem::{MemoryDescriptor, MemoryType, add_memory_descriptor},
 };
 #[cfg(feature = "efi-handoff")]
@@ -38,44 +44,48 @@ pub(crate) fn inherited_payload() -> Option<&'static HandoffRecord> {
     SNAPSHOT.as_ref()
 }
 
-fn receiver_map(payload: &HandoffRecord) -> crate::handoff::memory::BootMap {
+pub(crate) fn restore_inherited_memory_map() {
+    let Some(payload) = inherited_payload() else {
+        return;
+    };
     #[cfg(feature = "boot-resources")]
     let retained = crate::boot_resources::retained_resources(payload.resource_slice().unwrap())
         .expect("incompatible receiver resources");
     #[cfg(not(feature = "boot-resources"))]
     let retained = [];
-    payload
-        .receiver_map(&retained)
-        .expect("receiver memory map exceeds validated capacity")
+    restore_map(payload, &retained, crate::mem::kimage_range(), |desc| {
+        add_memory_descriptor(desc).expect("failed to restore inherited map");
+    })
+    .expect("invalid inherited memory map");
 }
 
-pub(crate) fn restore_inherited_memory_map() {
-    let Some(payload) = inherited_payload() else {
-        return;
-    };
-    let map = receiver_map(payload);
-    let image = crate::mem::kimage_range();
+fn restore_map(
+    payload: &HandoffRecord,
+    retained: &[ResourceSnapshot],
+    image: Range<usize>,
+    mut add: impl FnMut(MemoryDescriptor),
+) -> Result<(), HandoffError> {
+    // Validation proves the live allocation is BootData. Its alignment padding
+    // may extend beyond the image loaded by the sender.
+    let pages = PhysicalRange::new(image.start as u64, image.len() as u64);
+    if !payload.image.contains(pages) {
+        return Err(HandoffError::InvalidTarget);
+    }
+    let map = payload.receiver_map(retained)?;
     let start = image.start;
     let end = image.end;
     for region in &map.regions[..map.len] {
         let a = region.range.start as usize;
         let b = region.range.end().unwrap() as usize;
-        // The common early initializer inserts the target's actual KImage span.
-        let ranges = if a < end && b > start {
-            [(a, b.min(start)), (a.max(end), b)]
-        } else {
-            [(a, b), (0, 0)]
-        };
-        for (lo, hi) in ranges {
+        let kind = decode_kind(region.kind);
+        for (lo, hi) in [(a, b.min(start)), (a.max(end), b)] {
             if lo < hi {
-                add_memory_descriptor(MemoryDescriptor::new_with_range(
-                    lo..hi,
-                    decode_kind(region.kind),
-                ))
-                .expect("failed to restore inherited map");
+                add(MemoryDescriptor::new_with_range(lo..hi, kind));
             }
         }
     }
+    add(MemoryDescriptor::new_with_range(image, MemoryType::KImage));
+    Ok(())
 }
 
 #[cfg(feature = "efi-handoff")]
@@ -269,4 +279,62 @@ fn current_map<const N: usize>()
     }
     map.len = regions.len();
     Ok(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        boot_resources::AllocationSnapshot,
+        handoff::protocol::MemoryRegion,
+        mem::{MemoryMap, insert_memory_descriptor},
+    };
+
+    #[test]
+    fn inherited_map_claims_only_kernel_pages_inside_the_loaded_image() {
+        let mut payload = HandoffRecord::empty();
+        payload.image = PhysicalRange::new(0x20_0000, 0x4000);
+        payload.caller_image = PhysicalRange::new(0x40_0000, 0x1000);
+        payload.allocation_count = 1;
+        payload.allocations[0] = AllocationSnapshot {
+            resource_id: 1,
+            range: PhysicalRange::new(0x20_0000, 0x20_0000),
+        };
+        payload.memory_map_len = 2;
+        payload.memory_map[0] = MemoryRegion {
+            range: payload.allocations[0].range,
+            kind: memory_kind::BOOT_DATA,
+            reserved: 0,
+        };
+        payload.memory_map[1] = MemoryRegion {
+            range: payload.caller_image,
+            kind: memory_kind::KIMAGE,
+            reserved: 0,
+        };
+        payload.validate().unwrap();
+
+        // The allocation's padding cannot cover a missing final image page.
+        assert_eq!(
+            restore_map(&payload, &[], 0x20_1000..0x20_5000, |_| {
+                panic!("published an out-of-image range")
+            }),
+            Err(HandoffError::InvalidTarget)
+        );
+
+        let mut map = MemoryMap::new();
+        restore_map(&payload, &[], 0x20_1000..0x20_4000, |desc| {
+            insert_memory_descriptor(&mut map, desc).unwrap();
+        })
+        .unwrap();
+        map.sort_unstable_by_key(|desc| desc.physical_start);
+        assert_eq!(
+            map.as_slice(),
+            &[
+                MemoryDescriptor::new_with_range(0x20_0000..0x20_1000, MemoryType::BootData),
+                MemoryDescriptor::new_with_range(0x20_1000..0x20_4000, MemoryType::KImage),
+                MemoryDescriptor::new_with_range(0x20_4000..0x40_0000, MemoryType::BootData),
+                MemoryDescriptor::new_with_range(0x40_0000..0x40_1000, MemoryType::BootReclaimable),
+            ]
+        );
+    }
 }

@@ -158,6 +158,10 @@ bitflags::bitflags! {
         const NO_MAP        = 1 << 8;
         /// Archive-backed RAM released after consuming the initramfs.
         const RECLAIMABLE   = 1 << 9;
+        /// Physical backing of the running kernel image.
+        const KERNEL_IMAGE  = 1 << 10;
+        /// Reserved per-CPU storage, including the boot stacks.
+        const PER_CPU       = 1 << 11;
     }
 }
 

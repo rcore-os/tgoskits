@@ -341,6 +341,36 @@ RISC-V 主核直接入口 `kernel_entry` 在目标启用 F 扩展时，先在汇
 
 主核跳转到 `__someboot_main` 后，`somehal` 使用预留区域直接调用 `ax_percpu::initialize_layout()`，随后 someboot 冻结逐处理器数量和启动记录。在启动任何次核前，主核补齐 `PerCpuMeta` 的页表根并清理对应记录的缓存。次核读取物理启动记录并开启分页，从 `__someboot_secondary` 进入 somehal 的握手，再绑定逐处理器区域和内核页表。
 
+### 从启动页表切换到运行期页表
+
+排查切换后首条指令、栈或逐处理器数据访问失败时，对照
+[someboot 的选定布局](../../../../platforms/someboot/src/mem/layout.rs)、
+[动态平台内存图](../../../../platforms/axplat-dyn/src/mem.rs) 和
+[ax-mm 的接管流程](../../../../os/arceos/modules/axmm/src/boot.rs)。
+`virtual_address_space().kernel()` 只描述页表管理的地址范围，不能据此继承整个内核半区。
+`axplat-dyn` 在原有 `RESERVED` 和权限标志上保留 `KERNEL_IMAGE` 与 `PER_CPU` 用途。
+`phys_to_virt` 根据同一份启动布局选择最终地址。无需另存一份布局或猜测固定偏移。
+
+| 架构 | 接管时核对 | 仍由启动层或硬件维护 |
+| --- | --- | --- |
+| [RISC-V](../../../../platforms/someboot/src/arch/riscv64/paging.rs) | 镜像和逐核直映，按实际 RAM 段建表 | 跨越分页切换的低地址别名 |
+| [x86_64](../../../../platforms/someboot/src/arch/x86_64/paging.rs) | 高地址镜像、逐核直映和共享根目录 | 次核进入正式页表前的跳板映射 |
+| [AArch64](../../../../platforms/someboot/src/arch/aarch64/paging/mod.rs) | 镜像、独立逐核别名以及当前异常级使用的内核范围 | 过渡期的低地址视图 |
+| [LoongArch](../../../../platforms/someboot/src/arch/loongarch64/paging.rs) | 通过页表访问的镜像 | DMW 覆盖的 RAM 和逐核区不写入页表 |
+
+主核在旧表上构建私有新表。普通 RAM、设备和 EFI 运行时区域按内存图重建。
+`NO_MAP` 物理区间向外取整到整页，先从重建范围扣除，与关键页相交则终止接管。
+只有内核镜像和页表覆盖的逐核区可以补齐缺页。整根复制要求允许范围覆盖完整根项且目标为空，
+其余情况按区间补叶项。准备共享根目录后，沿两张表中较小的叶项边界逐段核对关键页物理地址，
+并按运行期要求核对新表权限。成功才发布、切根和刷新。失败时保留旧根，释放私有页表帧，
+不释放映射的数据页，不向其他处理器发起新表的解除映射请求。
+
+通用复制接口允许错误前已有部分写入。未挂接子树直接回收，已挂接子树归目标表所有。
+可见改动在成功和错误返回前都按页表元数据的既有契约刷新，不能据此推断远端处理器已确认。
+用 `page-table-generic` 的 `copy` 测试核对分配失败与回收，另启用 `copy-from` 核对借用关系。
+`ax-mm` 宿主测试覆盖跨根、权限和禁区。四架构实际换表沿用 ArceOS Rust 的
+`mem-stage1-transition`，用户地址空间另用 StarryOS 的 `qemu/host-initramfs`。
+
 ### 早期串口的资源登记与重定位
 
 K3 的早期串口需要跨启动与正式页表继续输出。只在 RISC-V 页表里补映射会遗漏后续内核页表，

@@ -6,9 +6,9 @@ use byte_unit::{Byte, UnitType};
 pub use kernutil::memory::{
     MemoryCache, MemoryDescriptor, MemoryMapping, MemoryType, PageTableInfo,
 };
-use num_align::NumAlign;
 use ranges_ext::*;
 
+mod layout;
 /// Boot-time page-table construction and mapping operations.
 pub mod mmu;
 pub(crate) mod no_map;
@@ -19,7 +19,7 @@ pub use mmu::PteConfig;
 pub use no_map::{NoMapError, NoMapRegions};
 pub use page_table_generic::*;
 
-use crate::{ArchTrait, DCacheOp, arch::Arch, boot_cell::BootCell, smp::cpu_area_region};
+use crate::{ArchTrait, DCacheOp, arch::Arch, boot_cell::BootCell};
 
 /// Number of bytes in one kibibyte.
 pub const KB: usize = 1024;
@@ -122,11 +122,20 @@ pub(crate) fn setup_entry(
     kernel_end: PhysAddr,
     kernel_start_link: VirtAddr,
 ) {
+    let start = kernel_start.as_usize();
+    assert!(start < kernel_end.as_usize(), "invalid kernel image bounds");
+    let end = kimage_reservation_end(kernel_end.as_usize());
+    // A high-half link address represents a negative displacement from zero.
+    let offset = isize::try_from(start)
+        .expect("kernel physical address exceeds the signed address range")
+        .checked_sub(kernel_start_link.as_usize() as isize)
+        .expect("kernel load offset overflow");
+
+    // SAFETY: the boot CPU sets these immutable values before starting other CPUs.
     unsafe {
         KIMAGE_START = Some(kernel_start);
-        KIMAGE_END = kimage_reservation_end(kernel_end.as_usize()).into();
-
-        VM_LOAD_OFFSET = kernel_start.as_usize() as isize - kernel_start_link.as_usize() as isize;
+        KIMAGE_END = end.into();
+        VM_LOAD_OFFSET = offset;
     }
 }
 
@@ -153,21 +162,30 @@ pub fn __io(paddr: usize) -> *mut u8 {
     crate::arch::Arch::_io(paddr)
 }
 
-/// Converts a physical address in the per-CPU area into its virtual address.
+/// Returns the final virtual address of a per-CPU byte or exclusive stack top.
 pub fn cpu_area_phys_to_virt(paddr: usize) -> *mut u8 {
-    crate::arch::Arch::cpu_area_phys_to_virt(paddr)
+    let Some(layout) = mmu::boot_layout() else {
+        return Arch::cpu_area_phys_to_virt(paddr);
+    };
+    let area = &layout.cpu_area;
+    if paddr == area.phys.end {
+        return area.virt.end as *mut u8;
+    }
+    area.phys_to_virt(paddr)
+        .expect("address outside the CPU area") as *mut u8
 }
 
-/// kernel image 物理地址转换为内核虚拟地址
+/// Computes the final image alias even before the relocation jump.
 pub(crate) fn __kimage_va(paddr: usize) -> *mut u8 {
-    (paddr as isize - vm_load_offset()) as usize as *mut u8
-}
-
-pub(crate) fn __kimage_va_to_pa(vaddr: *const u8) -> usize {
-    (vaddr as usize as isize + vm_load_offset()) as usize
+    mmu::boot_layout()
+        .expect("image alias requires the installed boot layout")
+        .image
+        .phys_to_virt(paddr)
+        .expect("address outside the kernel image") as *mut u8
 }
 
 /// Returns the current physical memory map as a slice of descriptors.
+/// Boot-time borrows must end before the next map update or boot takeover.
 pub fn memory_map() -> &'static [MemoryDescriptor] {
     MEMORY_MAP.as_slice()
 }
@@ -177,20 +195,26 @@ pub fn dcache_range(op: DCacheOp, addr: *const u8, size: usize) {
     Arch::dcache_range(op, addr as _, size);
 }
 
-/// Converts a physical RAM address to its live kernel virtual address.
+fn relocated_layout() -> Option<&'static layout::BootLayout> {
+    mmu::boot_layout().filter(|_| mmu::is_kernel_relocated())
+}
+
+/// Projects a physical address into the live kernel address space.
 ///
-/// The result accounts for kernel relocation and the dedicated per-CPU area
-/// mapping once paging is active.
+/// After relocation, the image and per-CPU aliases take precedence over the
+/// direct map. The boot layout guarantees that these aliases and all validated
+/// RAM fit. Computing an address alone does not establish that it is backed.
+///
+/// Device mappers also use this function to probe a candidate VA outside RAM.
+/// If adding the direct-map offset overflows, the result is a null pointer
+/// outside the kernel window so the mapper can allocate a separate VA.
 pub fn phys_to_virt(paddr: usize) -> *mut u8 {
-    if mmu::is_kernel_relocated() {
-        if kimage_range().contains(&paddr) {
-            __kimage_va(paddr)
-        } else if cpu_area_region().contains(&paddr) {
-            cpu_area_phys_to_virt(paddr)
-        } else {
-            __va(paddr)
-        }
-    } else if cfg!(target_arch = "loongarch64") {
+    if let Some(layout) = relocated_layout() {
+        return layout.phys_to_virt(paddr);
+    }
+    // Linux unit tests pass process pointers as physical addresses. The kernel's
+    // direct mapping windows are inaccessible from userspace.
+    if cfg!(target_arch = "loongarch64") && !cfg!(all(test, target_os = "linux", not(axtest))) {
         #[cfg(all(efi, target_arch = "loongarch64"))]
         if crate::arch::efi::preparing_native() {
             return paddr as *mut u8;
@@ -201,9 +225,33 @@ pub fn phys_to_virt(paddr: usize) -> *mut u8 {
     }
 }
 
-/// Converts a boot virtual address back to its physical address.
+/// Translates an image, per-CPU or direct-map address backed by mappable RAM.
+///
+/// Translation uses the boot layout and final memory map even after a page-table
+/// root switch. It never queries the active hardware page tables. A successful
+/// translation does not imply any access permissions.
+///
+/// Returns `None` until the layout is published and the kernel has relocated.
+/// Holes, excluded pages and device aliases always return `None`. The pointer
+/// is never dereferenced.
+pub fn try_virt_to_phys(vaddr: *const u8) -> Option<usize> {
+    relocated_layout()?.virt_to_phys(vaddr as usize, memory_map())
+}
+
+/// Translates a valid boot address, including identity and MMIO aliases.
+/// Before relocation or layout publication, normalizes firmware addresses.
+///
+/// # Panics
+/// Panics on an unknown address after relocation and layout publication.
+/// Use [`try_virt_to_phys`] to check whether an address maps RAM.
 pub fn virt_to_phys(vaddr: *const u8) -> usize {
-    crate::arch::Arch::virt_to_phys(vaddr)
+    let va = vaddr as usize;
+    let Some(layout) = relocated_layout() else {
+        return Arch::canonicalize_paddr(va);
+    };
+    layout
+        .boot_address_to_phys(va, memory_map())
+        .unwrap_or_else(|| panic!("unknown boot virtual address {va:#x}"))
 }
 
 pub(crate) fn _fixmap_io(paddr: usize) -> *mut u8 {
@@ -448,14 +496,8 @@ fn kimage_mapping_cover(range: Range<usize>) -> Result<Range<usize>, NoMapError>
 }
 
 fn kimage_reservation_end(end: usize) -> usize {
-    end.align_up(crate::consts::PAGE_SIZE)
-}
-
-fn kimage_descriptor(range: Range<usize>) -> MemoryDescriptor {
-    MemoryDescriptor::new_with_range(
-        range.start..kimage_reservation_end(range.end),
-        MemoryType::KImage,
-    )
+    end.checked_next_multiple_of(KIMAGE_MAP_ALIGN)
+        .expect("kernel image reservation overflow")
 }
 
 #[cfg(target_arch = "riscv64")]
@@ -604,6 +646,14 @@ pub(crate) fn overlaps(a: &Range<usize>, b: &Range<usize>) -> bool {
     a.start < b.end && b.start < a.end
 }
 
+pub(super) fn is_mappable_ram(region: &MemoryDescriptor) -> bool {
+    region.memory_type != MemoryType::Mmio
+        && matches!(
+            region.mapping.cache(),
+            Some(MemoryCache::Normal | MemoryCache::Uncached)
+        )
+}
+
 /// Coalesces temporary RAM aliases after no-map pages have been split out.
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", test))]
 pub(crate) fn visit_boot_ram<'a, E: From<NoMapError>>(
@@ -612,9 +662,7 @@ pub(crate) fn visit_boot_ram<'a, E: From<NoMapError>>(
 ) -> Result<(), E> {
     let mut pending: Option<(Range<usize>, MemoryMapping)> = None;
     for region in map {
-        if region.mapping == MemoryMapping::NoMap
-            || region.mapping.cache() == Some(MemoryCache::Device)
-        {
+        if !is_mappable_ram(region) {
             continue;
         }
         let policy = if region.memory_type == MemoryType::FirmwareRuntime {
@@ -855,8 +903,8 @@ pub(crate) fn prepare_boot_memory(
         (NoMapRegions::current()?, None)
     };
     let archive = plan_archive(map, &excluded, archive, platform)?;
-    insert_memory_descriptor(map, kimage_descriptor(kernel.clone())).map_err(reservation_error)?;
     let kernel = required_boot_mappings(&excluded, kernel, 0..0)?;
+    reserve_kimage(map, &kernel)?;
     check_required_memory(map, &excluded)?;
     map.sort_unstable_by_key(|entry| entry.physical_start);
     excluded.apply(map)?;
@@ -875,6 +923,18 @@ pub(crate) fn prepare_boot_memory(
         allocations,
         archive,
     })
+}
+
+fn reserve_kimage(map: &mut MemoryMap, kernel: &Range<usize>) -> Result<(), NoMapError> {
+    let image = MemoryDescriptor::new_with_range(kernel.clone(), MemoryType::KImage);
+    // Insertion can bridge holes and overwrite Free entries regardless of mapping policy.
+    map.sort_unstable_by_key(|entry| entry.physical_start);
+    if !layout::covered_by(BootMapView::new(map), kernel, |entry| {
+        ram::is_boot_ram(entry) || entry == &image
+    }) {
+        return Err(NoMapError::ReservationConflict);
+    }
+    insert_memory_descriptor(map, image).map_err(reservation_error)
 }
 
 /// Returns the architecture's user and kernel virtual-address layout.
@@ -899,6 +959,7 @@ pub unsafe fn complete_boot_takeover() {}
 #[cfg(test)]
 mod tests {
     use EarlyMmioAuthorization::{ConfirmedDevice, OutsideRam};
+    use num_align::NumAlign;
 
     use super::*;
 
@@ -1190,7 +1251,7 @@ mod tests {
         let reserved_end = kimage_reservation_end(image_end);
         let mut excluded = NoMapRegions::default();
         excluded.insert(reserved_end..reserved_end + page).unwrap();
-        let mapping = required_boot_mappings(&excluded, start..reserved_end, 0..0).unwrap();
+        let mapping = required_boot_mappings(&excluded, start..image_end, 0..0).unwrap();
         assert_eq!(mapping, start..reserved_end);
         assert!(matches!(
             required_boot_mappings(&excluded, start..reserved_end + 1, 0..0),
@@ -1209,27 +1270,62 @@ mod tests {
         let free = MemoryDescriptor::new_with_range(start..reserved_end, MemoryType::Free);
         let kimage = MemoryDescriptor::new_with_range(start..reserved_end, MemoryType::KImage);
 
+        let gap = start + page..start + 2 * page;
         let mut map = MemoryMap::new();
-        for descriptor in [free.clone(), reserved.clone(), archive.clone()] {
+        for descriptor in [
+            free.clone_with_range(start..gap.start),
+            free.clone_with_range(gap.end..reserved_end),
+            reserved.clone(),
+            archive.clone(),
+        ] {
             insert_memory_descriptor(&mut map, descriptor).unwrap();
         }
-        insert_memory_descriptor(&mut map, kimage.clone()).unwrap();
+        let conflict = Err(NoMapError::ReservationConflict);
+        let before = map.clone();
+        assert_eq!(reserve_kimage(&mut map, &mapping), conflict, "image hole");
+        assert_eq!(map, before);
 
+        let middle = free.clone_with_range(gap.clone());
+        let mapped = |cache, writable| MemoryMapping::Mapped {
+            cache,
+            writable,
+            executable: false,
+        };
+        for policy in [
+            MemoryMapping::NoMap,
+            mapped(MemoryCache::Device, true),
+            mapped(MemoryCache::Uncached, true),
+            mapped(MemoryCache::Normal, false),
+        ] {
+            let mut candidate = map.clone();
+            candidate
+                .push(MemoryDescriptor {
+                    mapping: policy,
+                    ..middle.clone()
+                })
+                .unwrap();
+            assert_eq!(
+                reserve_kimage(&mut candidate, &mapping),
+                conflict,
+                "{policy:?}"
+            );
+        }
+        let mut partial = map.clone();
+        partial.push(kimage.clone_with_range(gap)).unwrap();
+        assert_eq!(reserve_kimage(&mut partial, &mapping), conflict);
+
+        // The final fragment may arrive out of physical address order.
+        map.push(middle).unwrap();
+        let old_reservation_end = image_end.align_up(2 * MB);
+        assert_ne!(old_reservation_end, mapping.end);
+        assert_eq!(
+            reserve_kimage(&mut map.clone(), &(start..old_reservation_end)),
+            conflict
+        );
+        reserve_kimage(&mut map, &mapping).unwrap();
         assert!(map.iter().any(|entry| entry == &kimage));
         assert!(map.iter().any(|entry| entry == &reserved));
         assert!(map.iter().any(|entry| entry == &archive));
-
-        let old_reservation_end = image_end.align_up(2 * MB);
-        assert_ne!(old_reservation_end, mapping.end);
-        let expanded =
-            MemoryDescriptor::new_with_range(start..old_reservation_end, MemoryType::KImage);
-        let mut expanded_map = MemoryMap::new();
-        for descriptor in [reserved, archive, free] {
-            insert_memory_descriptor(&mut expanded_map, descriptor).unwrap();
-        }
-        assert!(matches!(
-            insert_memory_descriptor(&mut expanded_map, expanded),
-            Err(RangeError::Conflict { .. })
-        ));
+        reserve_kimage(&mut map, &mapping).unwrap();
     }
 }

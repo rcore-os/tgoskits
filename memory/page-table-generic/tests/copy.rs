@@ -1,4 +1,4 @@
-#![cfg(all(not(target_os = "none"), feature = "copy-from"))]
+#![cfg(not(target_os = "none"))]
 
 mod mocks;
 
@@ -8,7 +8,9 @@ use page_table_generic::*;
 const PAGE_SIZE: usize = 0x1000;
 const ROOT_ENTRY_SIZE: usize = 1 << 39;
 const SV39_ROOT_BLOCK_SIZE: usize = 1 << 30;
+#[cfg(feature = "copy-from")]
 const KERNEL_SPACE_BASE: usize = 0xffff_8000_0000_0000;
+#[cfg(feature = "copy-from")]
 const KERNEL_IMAGE_BASE: usize = 0xffff_ffff_8000_0000;
 
 #[derive(Debug, Clone, Copy)]
@@ -35,6 +37,7 @@ fn map_page<A: FrameAllocator>(page_table: &mut PageTable<T4kL4, A>, vaddr: usiz
         .unwrap();
 }
 
+#[cfg(feature = "copy-from")]
 #[test]
 fn copies_canonical_high_root_entries() {
     const KERNEL_BASE: usize = 0xffff_8000_0000_0000;
@@ -56,6 +59,7 @@ fn copies_canonical_high_root_entries() {
     );
 }
 
+#[cfg(feature = "copy-from")]
 #[test]
 fn copied_root_entries_remain_shared_and_borrowed() {
     const FIRST_PAGE: usize = 0x20_0000;
@@ -89,6 +93,7 @@ fn copied_root_entries_remain_shared_and_borrowed() {
     );
 }
 
+#[cfg(feature = "copy-from")]
 #[test]
 fn detaching_borrower_reclaims_only_its_owned_root() {
     const FIRST_PAGE: usize = 0x20_0000;
@@ -144,6 +149,7 @@ fn detaching_owner_reclaims_leaf_tables_and_root() {
     assert_eq!(allocator.allocated_count(), 0);
 }
 
+#[cfg(feature = "copy-from")]
 #[test]
 fn preallocated_root_entry_survives_empty_unmap_and_later_publication() {
     const FIRST_PAGE: usize = 0x20_0000;
@@ -173,6 +179,7 @@ fn preallocated_root_entry_survives_empty_unmap_and_later_publication() {
     );
 }
 
+#[cfg(feature = "copy-from")]
 #[test]
 fn preallocated_root_entry_splits_existing_root_block() {
     const REPLACED_PAGE: usize = 0x20_0000;
@@ -248,6 +255,7 @@ fn preallocated_root_entry_splits_existing_root_block() {
     );
 }
 
+#[cfg(feature = "copy-from")]
 #[test]
 fn cloned_missing_root_entries_preserve_boot_only_kernel_mappings() {
     const DIRECT_PAGE: usize = KERNEL_SPACE_BASE + 0x20_0000;
@@ -313,4 +321,167 @@ fn cloned_root_entries_preserve_non_present_leaves() {
         target.query(VirtAddr::from_usize(PAGE)).unwrap().0,
         PhysAddr::from_usize(PHYS_PAGE)
     );
+}
+
+#[test]
+fn partial_block_copy_preserves_existing_leaves_and_source() {
+    let mut source = PageTable::<T4kL3RootBlocks, Fram4k>::new(Fram4k).unwrap();
+    source
+        .map_linear_pages(
+            0.into(),
+            0x4000_0000.into(),
+            SV39_ROOT_BLOCK_SIZE,
+            MappingFlags::READ.into(),
+            true,
+        )
+        .unwrap();
+    let mut target = PageTable::<T4kL3RootBlocks, Fram4k>::new(Fram4k).unwrap();
+    let old = PAGE_SIZE.into();
+    let missing = (2 * PAGE_SIZE).into();
+    let flags = MappingFlags::READ | MappingFlags::WRITE;
+    target
+        .map_page(old, 0x80_0000.into(), PAGE_SIZE, flags.into())
+        .unwrap();
+    target
+        .copy_missing_leaves_from(&source, old, PAGE_SIZE * 2)
+        .unwrap();
+
+    let (pa, attrs, _) = target.query(old).unwrap();
+    assert_eq!(pa, 0x80_0000.into());
+    assert_eq!(attrs, flags);
+    let (pa, attrs, size) = target.query(missing).unwrap();
+    assert_eq!(pa, 0x4000_2000.into());
+    assert_eq!(attrs, MappingFlags::READ);
+    assert_eq!(size, PAGE_SIZE);
+    assert!(target.query(0.into()).is_err());
+    assert!(target.query((3 * PAGE_SIZE).into()).is_err());
+    assert_eq!(source.query(missing).unwrap().2, SV39_ROOT_BLOCK_SIZE);
+}
+
+#[derive(Clone, Copy)]
+struct LimitedFrames {
+    frames: TrackedFram4k,
+    limit: usize,
+}
+
+impl FrameAllocator for LimitedFrames {
+    fn alloc_frame(&self) -> Option<PhysAddr> {
+        if self.frames.allocated_count() >= self.limit {
+            return None;
+        }
+        self.frames.alloc_frame()
+    }
+
+    fn dealloc_frame(&self, frame: PhysAddr) {
+        self.frames.dealloc_frame(frame);
+    }
+
+    fn phys_to_virt(&self, paddr: PhysAddr) -> *mut u8 {
+        self.frames.phys_to_virt(paddr)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CopyMeta;
+
+thread_local! {
+    static FLUSHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl TableMeta for CopyMeta {
+    type P = PteImpl;
+    const PAGE_SIZE: usize = PAGE_SIZE;
+    const LEVEL_BITS: &[usize] = &[9, 9, 9, 9];
+    const MAX_BLOCK_LEVEL: usize = 3;
+
+    fn flush(addr: Option<VirtAddr>) {
+        if addr.is_none() {
+            FLUSHES.set(FLUSHES.get() + 1);
+        }
+    }
+}
+
+#[test]
+fn failed_root_clone_flushes_the_installed_prefix() {
+    // The first empty root needs three child frames.
+    check_partial_copy(
+        ROOT_ENTRY_SIZE,
+        2 * ROOT_ENTRY_SIZE,
+        3,
+        PageTable::clone_missing_root_entries_from,
+    );
+}
+
+#[test]
+fn failed_leaf_merge_flushes_changes_under_an_existing_root() {
+    // The first leaf goes into an already attached table. The next 1 GiB
+    // branch needs two new frames under that same root.
+    check_partial_copy(1 << 30, PAGE_SIZE, 0, PageTable::copy_missing_leaves_from);
+}
+
+type CopyTable = PageTable<CopyMeta, LimitedFrames>;
+
+fn check_partial_copy(
+    second: usize,
+    old: usize,
+    installed: usize,
+    copy: impl Fn(
+        &mut CopyTable,
+        &PageTableRef<CopyMeta, LimitedFrames>,
+        VirtAddr,
+        usize,
+    ) -> PagingResult,
+) {
+    let source_frames = TrackedFram4k::new();
+    let mut source = CopyTable::new(LimitedFrames {
+        frames: source_frames,
+        limit: usize::MAX,
+    })
+    .unwrap();
+    let read = MappingFlags::READ.into();
+    source
+        .map_page(0.into(), 0x20_0000.into(), PAGE_SIZE, read)
+        .unwrap();
+    source
+        .map_page(second.into(), 0x40_0000.into(), PAGE_SIZE, read)
+        .unwrap();
+    let source_count = source_frames.allocated_count();
+
+    let frames = TrackedFram4k::new();
+    // One existing four-level path, the copied prefix and just one frame
+    // for the next subtree. Allocation must fail before that subtree links.
+    let mut target = CopyTable::new(LimitedFrames {
+        frames,
+        limit: 4 + installed + 1,
+    })
+    .unwrap();
+    target
+        .map_page(old.into(), 0x60_0000.into(), PAGE_SIZE, read)
+        .unwrap();
+    let before = frames.allocated_count();
+    FLUSHES.set(0);
+    assert_eq!(
+        copy(&mut target, &source, 0.into(), second + PAGE_SIZE),
+        Err(PagingError::NoMemory)
+    );
+    assert_eq!(target.translate_phys(0.into()), Ok(0x20_0000.into()));
+    assert_eq!(target.translate_phys(old.into()), Ok(0x60_0000.into()));
+    assert!(target.query(second.into()).is_err());
+    assert_eq!(frames.allocated_count(), before + installed);
+    assert_eq!(FLUSHES.get(), 1);
+
+    // Retry with only the temporary subtree changing. No visible writes.
+    FLUSHES.set(0);
+    assert_eq!(
+        copy(&mut target, &source, 0.into(), second + PAGE_SIZE),
+        Err(PagingError::NoMemory)
+    );
+    assert_eq!(FLUSHES.get(), 0);
+    drop(target);
+    assert_eq!(frames.allocated_count(), 0);
+    assert_eq!(source_frames.allocated_count(), source_count);
+    assert_eq!(source.translate_phys(0.into()), Ok(0x20_0000.into()));
+    assert_eq!(source.translate_phys(second.into()), Ok(0x40_0000.into()));
+    drop(source);
+    assert_eq!(source_frames.allocated_count(), 0);
 }
