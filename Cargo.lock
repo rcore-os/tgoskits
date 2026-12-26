@@ -8703,6 +8703,7 @@ dependencies = [
  "dma-api",
  "downcast-rs",
  "event-listener",
+ "fdt-edit",
  "flatten_objects",
  "hashbrown 0.17.2",
  "heapless",
