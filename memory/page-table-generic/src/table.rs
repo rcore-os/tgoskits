@@ -2675,6 +2675,13 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
         self.translate(vaddr).is_ok()
     }
 
+    /// Whether the root slot covering this address has no descriptor at all.
+    /// A directory with no mapped leaves still occupies its slot.
+    pub fn root_entry_is_unused(&self, vaddr: VirtAddr) -> bool {
+        let index = Frame::<T, A>::virt_to_index(vaddr, Frame::<T, A>::PT_LEVEL);
+        self.root.as_slice()[index].unused()
+    }
+
     /// 获取页表的根帧物理地址
     pub fn root_paddr(&self) -> crate::PhysAddr {
         self.root.paddr

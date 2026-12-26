@@ -11,8 +11,11 @@ extern crate std;
 
 mod aspace;
 mod backend;
+mod boot;
 mod dma_memory;
 mod error;
+#[cfg(test)]
+mod host_sync;
 mod kernel_alloc;
 mod nc_extent;
 mod nc_pool;
@@ -22,7 +25,7 @@ mod tlb;
 
 use ax_hal::{
     mem::{IomapAttrs, IomapDecision, IomapError, MemRegionFlags, phys_to_virt},
-    paging::{MappingFlags, PageTableRef, PagingAllocator, PagingError},
+    paging::{MappingFlags, PageTableRef, PagingAllocator},
 };
 use ax_lazyinit::LazyInit;
 use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, PhysAddr, VirtAddr, VirtAddrRange};
@@ -104,57 +107,22 @@ pub fn new_kernel_aspace() -> MmResult<AddrSpace> {
     let kernel = ax_hal::mem::virtual_address_space()
         .map_err(|_| MmError::Unsupported)?
         .kernel();
-    let base = kernel.start;
-    let size = kernel.size();
-    // SAFETY: the architecture boot code installed this root before entering
-    // Rust. It stays mapped for the lifetime of the kernel address space, and
-    // initialization runs before concurrent page-table mutation begins.
-    let boot_page_table = unsafe {
-        PageTableRef::from_paddr(ax_hal::KernelMmu::read_kernel_page_table(), PagingAllocator)
-    };
-    let mut aspace = AddrSpace::new_empty(base, size)?;
-    for r in ax_hal::mem::memory_regions().filter(|r| !r.flags.contains(MemRegionFlags::NO_MAP)) {
-        // mapped range should contain the whole region if it is not aligned.
-        let start = r.paddr.align_down_4k();
-        let end = (r.paddr + r.size).align_up_4k();
-        let vaddr = phys_to_virt(start);
-        let size = end - start;
-
-        // Some platforms provide a physical direct map outside the
-        // page-table-backed kernel address space. Those ranges must not be
-        // inserted into this address space because their low VA bits can alias
-        // real page-table mappings such as vmap.
-        if aspace.contains_range(vaddr, size) {
-            aspace.map_boot_linear(
-                vaddr,
-                start,
-                size,
-                reg_flag_to_map_flag(r.flags),
-                boot_direct_map_max_leaf_size(r.flags),
-            )?;
+    AddrSpace::build_kernel(kernel, |space| {
+        let required = boot::map_runtime_memory(space)?;
+        // SAFETY: the primary CPU still runs on this root. The boot owner keeps
+        // the tree alive and immutable throughout the private table construction.
+        let source = unsafe {
+            PageTableRef::from_paddr(ax_hal::KernelMmu::read_kernel_page_table(), PagingAllocator)
+        };
+        let table = space.page_table_mut();
+        boot::preserve_boot_mappings(table, &source, &required)?;
+        if ax_hal::mem::user_aspace_needs_kernel_mappings() {
+            // Process roots borrow stable kernel directories. Only their children
+            // can change once this address space is published.
+            table.preallocate_shared_root_entries(kernel.start, kernel.size())?;
         }
-    }
-    aspace
-        .page_table_mut()
-        .clone_missing_root_entries_from(&boot_page_table, base, size)
-        .map_err(|err| match err {
-            PagingError::NoMemory => MmError::NoMemory,
-            _ => MmError::BadState("failed to clone boot page-table entries"),
-        })?;
-    if ax_hal::mem::user_aspace_needs_kernel_mappings() {
-        // x86_64 and RISC-V process roots borrow the kernel half once. Keep
-        // every top-level directory stable so later vmap/ioremap mutations are
-        // made below shared directories, matching Linux's preallocated
-        // vmalloc-directory invariant without a second address-space registry.
-        aspace
-            .page_table_mut()
-            .preallocate_shared_root_entries(base, size)
-            .map_err(|err| match err {
-                PagingError::NoMemory => MmError::NoMemory,
-                _ => MmError::BadState("failed to preallocate shared kernel root entries"),
-            })?;
-    }
-    Ok(aspace)
+        boot::validate_kernel_mappings(table, &source, &required)
+    })
 }
 
 /// Returns the globally unique kernel address space.
