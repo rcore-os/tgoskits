@@ -1,0 +1,24 @@
+[base]
+id = 2
+name = "zephyr-hard-real-time"
+guest_type = "passthrough"
+cpu_num = 1
+phys_cpu_ids = [0x200]
+exclusive_vcpus = [0]
+
+[kernel]
+entry_point = 0x4000_0000
+kernel_load_addr = 0x4000_0000
+kernel_path = "/componentized-kernel/guest-tests/hard-real-time-preemption/zephyr.bin"
+memory_regions = [{ gpa = 0x4000_0000, size = 0x0800_0000 }]
+
+[devices]
+passthrough = []
+disabled = []
+
+[[devices.virtual]]
+id = "console0"
+model = "pl011-mmio"
+address = 0x0900_0000
+clock_hz = 24000000
+backend = { type = "host-console" }
