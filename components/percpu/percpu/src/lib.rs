@@ -53,8 +53,7 @@ pub mod __priv {
     #[inline(always)]
     pub fn current_symbol_ptr<T>(pin: &crate::CpuPin<'_>, offset: usize) -> core::ptr::NonNull<T> {
         // Macro-generated offsets are validated before layout publication and
-        // `CpuPin` carries an initialized permanent area. The checked address
-        // is the equivalent of `pin.area().base() + offset` without wrapping.
+        // `CpuPin` carries an initialized permanent area.
         crate::area::checked_symbol_ptr::<T>(pin.area().base(), offset)
     }
 
