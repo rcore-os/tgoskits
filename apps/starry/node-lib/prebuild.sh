@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# prebuild.sh — provision a Node.js 22 runtime and stage the node-lib library carpet.
+# prebuild.sh — provision a Node.js 22 (default) or 24 runtime and stage the node-lib library carpet.
 #
 # Reproducible model (mirrors the merged node-lang / python-lang apps): extract the base
 # Alpine rootfs to a staging tree, `apk add nodejs npm icu-data-full` INTO it via qemu-user-static
-# (apk resolves the CURRENT v3.22 closure for the target arch — no hard-coded drifting apk URLs,
-# no pre-cached-or-exit), then copy node + its shared-library closure + ICU data into the app
-# overlay. The library dependency closure (less/stylus/sass/@babel/core+presets/terser/eslint) is
+# (apk resolves the CURRENT v3.22 [Node 22] or v3.23 [Node 24] closure for the target arch — no
+# hard-coded drifting apk URLs, no pre-cached-or-exit), then copy node + its shared-library closure
+# + ICU data into the app overlay. The library dependency closure (less/stylus/sass/@babel/core+presets/terser/eslint) is
 # NOT vendored in the source tree: prebuild runs `npm ci --omit=optional` from the committed
 # assets/package.json + assets/package-lock.json to fetch a pinned, integrity-checked node_modules
 # into a scratch dir, then copies it into the overlay. `--omit=optional` drops sass's optional
@@ -19,7 +19,8 @@
 # --prefer-offline against it and falls back to the network on a miss (never cache-miss-exit).
 #
 # If the build host has no network for apk, node install falls back to a documented, pre-fetched
-# apk cache at $NODE_APK_CACHE/<arch>/ (default <repo>/download/nodejs-apks/<arch>); OPTIONAL.
+# apk cache at $NODE_APK_CACHE/<arch>-node<major>/ (or legacy $NODE_APK_CACHE/<arch>/ for Node 22;
+# default <repo>/download/nodejs-apks/<arch>[-node<major>]); OPTIONAL.
 #
 # Env from the app runner: STARRY_ARCH, STARRY_ROOTFS (base alpine working copy),
 # STARRY_STAGING_ROOT (scratch extraction tree), STARRY_OVERLAY_DIR, STARRY_APP_DIR.
@@ -33,8 +34,17 @@ overlay_dir="${STARRY_OVERLAY_DIR:?prebuild: STARRY_OVERLAY_DIR required}"
 ASSETS="$app_dir/assets"
 PROG="$app_dir/programs"
 
-# Optional offline apk cache (pre-fetched v3.22 closure) — only used if the network apk path
-# below fails. Overridable via NODE_APK_CACHE (explicit dir) or NODE_DL_ROOT (its parent root).
+# shellcheck source=../node-provision-common/node-provision.sh
+source "$(cd "$app_dir/../node-provision-common" && pwd)/node-provision.sh"
+
+# Node major to provision. Default 22 (Alpine v3.22); set NODE_LIB_NODE_MAJOR=24
+# to provision Node 24 (Alpine v3.23).
+node_major="${NODE_LIB_NODE_MAJOR:-22}"
+alpine_branch="$(node_resolve_alpine_branch "$node_major" "NODE_LIB_NODE_MAJOR")" || exit $?
+
+# Optional offline apk cache (versioned at <arch>-node<major>, with legacy <arch>/ fallback for
+# Node 22 v3.22 closures) — only used if the network apk path below fails. Overridable via
+# NODE_APK_CACHE (explicit dir) or NODE_DL_ROOT (its parent root).
 default_cache="$(cd "$app_dir/../../.." 2>/dev/null && pwd)/download/nodejs-apks"
 apk_cache="${NODE_APK_CACHE:-${NODE_DL_ROOT:+$NODE_DL_ROOT/nodejs-apks}}"
 apk_cache="${apk_cache:-$default_cache}"
@@ -98,18 +108,23 @@ normalize_symlinks() {
 install_node() {
     [[ -f /etc/resolv.conf ]] && cp -f /etc/resolv.conf "$staging_root/etc/resolv.conf" || true
     local repo="https://dl-cdn.alpinelinux.org/alpine"
-    printf '%s/v3.22/main\n%s/v3.22/community\n' "$repo" "$repo" > "$staging_root/etc/apk/repositories"
-    echo "prebuild: apk add nodejs npm icu-data-full (Node 22 LTS) from Alpine v3.22 via $qemu_runner..."
+    printf '%s/%s/main\n%s/%s/community\n' "$repo" "$alpine_branch" "$repo" "$alpine_branch" > "$staging_root/etc/apk/repositories"
+    echo "prebuild: apk add nodejs npm icu-data-full (Node $node_major LTS) from Alpine $alpine_branch via $qemu_runner..."
     if QEMU_LD_PREFIX="$staging_root" LD_LIBRARY_PATH="$staging_root/lib:$staging_root/usr/lib" \
         "$qemu_runner" -L "$staging_root" "$staging_root/sbin/apk" --root "$staging_root" \
             --repositories-file "$staging_root/etc/apk/repositories" --keys-dir "$staging_root/etc/apk/keys" \
             --update-cache --no-progress --no-scripts add nodejs npm icu-data-full
     then echo "prebuild: provisioned nodejs via network apk"
-    else echo "prebuild: network apk failed; falling back to offline apk cache $apk_cache/$arch"; install_node_offline; fi
+    else echo "prebuild: network apk failed; falling back to offline apk cache for Node $node_major ($alpine_branch)"; install_node_offline; fi
 }
 install_node_offline() {
-    local dir="$apk_cache/$arch"
-    [[ -d "$dir" ]] || { echo "prebuild: offline apk cache missing: $dir" >&2; exit 3; }
+    local dir
+    if ! dir="$(node_resolve_offline_apk_dir "$apk_cache" "$arch" "$node_major")"; then
+        local hint="$apk_cache/$arch-node$node_major"
+        [[ "$node_major" = "22" ]] && hint="$hint (or legacy $apk_cache/$arch)"
+        echo "prebuild: offline apk cache for Node $node_major ($alpine_branch) missing: expected $hint" >&2
+        exit 3
+    fi
     local apks=( musl libgcc "libstdc++" zlib zstd-libs brotli-libs c-ares nghttp2-libs
         ada-libs simdjson simdutf sqlite-libs libcrypto3 libssl3 icu-libs icu-data-full nodejs )
     local pkg f
@@ -123,19 +138,7 @@ install_node_offline() {
 }
 
 verify_node() {
-    [[ -x "$staging_root/usr/bin/node" ]] || { echo "prebuild: no /usr/bin/node after install" >&2; exit 4; }
-    # Best-effort version gate. Probing the freshly-apk'd node under qemu-user can crash for the
-    # SAME-arch case (x86 node under qemu-x86_64-static — V8 JIT/mmap trips a qemu-user SIGSEGV),
-    # so an empty/failed probe is NOT fatal: apk already verified the package, and run_all.py on
-    # the real StarryOS target prints the node version and gates the carpets (authoritative check).
-    local nodever
-    nodever="$(QEMU_LD_PREFIX="$staging_root" "$qemu_runner" -L "$staging_root" \
-        "$staging_root/usr/bin/node" -p 'process.versions.node' 2>/dev/null || true)"
-    case "$nodever" in
-        22.*|2[3-9].*|[3-9][0-9].*) echo "prebuild: provisioned node v$nodever" ;;
-        '') echo "prebuild: node version probe unavailable under qemu-user (same-arch V8/JIT); on-target run_all.py gates the version" ;;
-        *) echo "prebuild: WARNING unexpected node version '$nodever' (want >=22); deferring to on-target run" ;;
-    esac
+    node_verify_staged_binary "$staging_root" "$arch" "$qemu_runner" "$node_major"
 }
 
 copy_to_overlay() {
@@ -176,9 +179,14 @@ run_npm_ci() {
     fi
     local npm_cli="$staging_root/usr/lib/node_modules/npm/bin/npm-cli.js"
     [[ -f "$npm_cli" ]] || { echo "prebuild: no host npm and no apk npm at $npm_cli" >&2; return 1; }
+    local jitless_flag=()
+    if [[ "$node_major" = "24" || "$(uname -m)" != "$arch" ]]; then
+        jitless_flag=(--jitless)
+    fi
     echo "prebuild: npm ci via apk npm under $qemu_runner (musl node, arch $arch)"
     ( cd "$dir" && QEMU_LD_PREFIX="$staging_root" HOME="$dir" \
-        "$qemu_runner" -L "$staging_root" "$staging_root/usr/bin/node" "$npm_cli" \
+        "$qemu_runner" -L "$staging_root" "$staging_root/usr/bin/node" \
+            "${jitless_flag[@]+"${jitless_flag[@]}"}" "$npm_cli" \
             ci --omit=optional --no-audit --no-fund --loglevel=warn "$@" )
 }
 

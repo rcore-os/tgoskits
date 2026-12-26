@@ -1,5 +1,5 @@
 'use strict';
-// INDUSTRIAL carpet for CommonJS <-> ESM interop on Node.js v22.22.2.
+// INDUSTRIAL carpet for CommonJS <-> ESM interop (Node.js 22+ / 24 LTS).
 // This file itself is CommonJS (.js). It writes a self-contained fixture tree
 // under <__dirname>/tmp-cjsesm (.mjs / .cjs / package.json type:module subdir /
 // a tiny exports-conditioned package) and exercises every documented interop
@@ -16,8 +16,9 @@
 //   - circular require partial-exports resolution
 //   - CJS-only globals (structuredClone / TextEncoder / TextDecoder)
 //   - real vendored CJS packages resolve from node_modules
-// Every assertion is an exact-value check against a golden observed by running
-// node v22.22.2 directly. Deterministic only: no clock, no random, no network.
+// Every assertion is an exact-value check against a golden observed directly
+// on Node.js 22 (with Node 24's 'module.exports' namespace key handled via
+// expectedCjsKeys()). Deterministic only: no clock, no random, no network.
 // Portable: every path derives from __dirname; subprocess (none here) would use
 // process.execPath. The fixture tree is removed best-effort at the end.
 
@@ -36,6 +37,13 @@ function eq(actual, expected, name) {
   const c = actual === expected;
   if (!c) console.log('  expected=' + JSON.stringify(expected) + ' actual=' + JSON.stringify(actual));
   chk(c, name);
+}
+const nodeMajor = Number(process.versions.node.split('.')[0]);
+// Node 24 exposes `'module.exports'` on CJS module namespace objects.
+function expectedCjsKeys(base) {
+  const keys = base.split(',');
+  if (nodeMajor >= 24) keys.push('module.exports');
+  return keys.sort().join(',');
 }
 
 // ---- deterministic on-disk fixture tree (all under __dirname) --------------
@@ -240,7 +248,7 @@ async function main() {
   // ===== Section K: import() of .cjs from ESM (default=module.exports) =====
   const ci = await imp('c.cjs');
   // lexer detected ONLY `added` (object literal with values is opaque)
-  eq(Object.keys(ci).sort().join(','), 'added,default', 'K.c.keys');          // 54
+  eq(Object.keys(ci).sort().join(','), expectedCjsKeys('added,default'), 'K.c.keys');          // 54
   eq(ci.added, 'late', 'K.c.named.added');                                    // 55
   eq(ci.foo, undefined, 'K.c.foo.undetected');                               // 56
   eq(ci.default.foo, 1, 'K.c.default.foo');                                   // 57
@@ -249,28 +257,28 @@ async function main() {
   eq(typeof ci.default.fn, 'function', 'K.c.default.fn');                     // 60
 
   const c2 = await imp('c2.cjs');
-  eq(Object.keys(c2).sort().join(','), 'alpha,beta,default', 'K.c2.keys');    // 61
+  eq(Object.keys(c2).sort().join(','), expectedCjsKeys('alpha,beta,default'), 'K.c2.keys');    // 61
   eq(c2.alpha, 'A', 'K.c2.alpha');                                            // 62
   eq(c2.beta, 42, 'K.c2.beta');                                               // 63
   eq(c2.default.alpha, 'A', 'K.c2.default.alpha');                           // 64
 
   // ===== Section L: exact cjs-module-lexer detection rules =================
   const l1 = await imp('lex1.cjs');   // shorthand identifiers -> detected
-  eq(Object.keys(l1).sort().join(','), 'a,b,default', 'L.lex1.keys');         // 65
+  eq(Object.keys(l1).sort().join(','), expectedCjsKeys('a,b,default'), 'L.lex1.keys');         // 65
   eq(l1.a, 1, 'L.lex1.a');                                                    // 66
   eq(l1.b, 2, 'L.lex1.b');                                                    // 67
   const l2 = await imp('lex2.cjs');   // values -> NOT detected
-  eq(Object.keys(l2).sort().join(','), 'default', 'L.lex2.keys');             // 68
+  eq(Object.keys(l2).sort().join(','), expectedCjsKeys('default'), 'L.lex2.keys');             // 68
   eq(l2.p, undefined, 'L.lex2.p.undetected');                                // 69
   eq(l2.default.p, 1, 'L.lex2.default.p');                                    // 70
   const l3 = await imp('lex3.cjs');   // exports.one + defineProperty -> both
-  eq(Object.keys(l3).sort().join(','), 'default,one,two', 'L.lex3.keys');     // 71
+  eq(Object.keys(l3).sort().join(','), expectedCjsKeys('default,one,two'), 'L.lex3.keys');     // 71
   eq(l3.one, 'I', 'L.lex3.one');                                              // 72
   eq(l3.two, 'II', 'L.lex3.two');                                             // 73
 
   // ===== Section M: __esModule interop -- native node does NOT unwrap ======
   const ei = await imp('esm_interop.cjs');
-  eq(Object.keys(ei).sort().join(','), '__esModule,default,named', 'M.keys'); // 74
+  eq(Object.keys(ei).sort().join(','), expectedCjsKeys('__esModule,default,named'), 'M.keys'); // 74
   // `default` binding is the WHOLE module.exports, NOT exports.default:
   eq(ei.default.default, 'the-default', 'M.default-not-unwrapped');           // 75
   eq(ei.default.__esModule, true, 'M.default.__esModule');                    // 76
@@ -279,7 +287,7 @@ async function main() {
 
   // ===== Section N: import() of function module from ESM ==================
   const fi = await imp('funcmod.cjs');
-  eq(Object.keys(fi).sort().join(','), 'default,extra', 'N.keys');            // 79
+  eq(Object.keys(fi).sort().join(','), expectedCjsKeys('default,extra'), 'N.keys');            // 79
   eq(typeof fi.default, 'function', 'N.default.fn');                          // 80
   eq(fi.default('amy'), 'hi amy', 'N.default.call');                          // 81
   eq(fi.extra, 'X', 'N.extra.detected');                                      // 82

@@ -1,9 +1,11 @@
 # node-lib — Node.js library carpet
 
 Industrial-grade, on-target test of a set of common Node.js libraries, run by **Node.js 22**
-(Alpine v3.22 LTS, full V8 JIT, no kernel change) on StarryOS across all four architectures
-(x86_64 / aarch64 / riscv64 / loongarch64). The Node patch level is not pinned — `prebuild.sh`
-resolves the current Alpine v3.22 `nodejs` (v22.23.0 at the time of writing).
+(Alpine v3.22 LTS, default) or **Node.js 24 LTS** (Alpine v3.23, via `NODE_LIB_NODE_MAJOR=24`)
+on StarryOS across all four architectures (x86_64 / aarch64 / riscv64 / loongarch64). The Node
+patch level is not pinned — `prebuild.sh` resolves the current `nodejs` package from the
+selected Alpine branch (e.g. `v22.23.0` on v3.22, `v24.24.0` on v3.23). On target, `run-nlib.sh`
+probes V8 JIT at startup and automatically falls back to `--jitless` if needed.
 
 Each module is a self-contained carpet that exercises one library's public API surface
 (hundreds of exact-value assertions; CSS preprocessors and JS transforms are compared against
@@ -19,14 +21,19 @@ cargo xtask starry app qemu -t node-lib --arch x86_64
 cargo xtask starry app qemu -t node-lib --arch aarch64
 cargo xtask starry app qemu -t node-lib --arch riscv64
 cargo xtask starry app qemu -t node-lib --arch loongarch64
+NODE_LIB_NODE_MAJOR=24 cargo xtask starry app qemu -t node-lib --arch x86_64
 ```
 
-`prebuild.sh` `apk add`s the musl-native Node.js 22 + npm runtime into the per-app rootfs
-`/usr`, then runs `npm ci --omit=optional` from the committed `assets/package.json` +
-`assets/package-lock.json` to provision the library `node_modules` into `/root/nlib` (nothing
-binary is committed — the dependency closure is fetched from the npm registry at build time and
-injected into the overlay). A developer with a local npm cache can point `NODE_DL_ROOT` at it
-(`--prefer-offline`, falls back to the network on a miss).
+`prebuild.sh` `apk add`s the musl-native Node.js 22 (default, Alpine v3.22) or Node.js 24
+(when `NODE_LIB_NODE_MAJOR=24`, Alpine v3.23) + npm runtime into the per-app rootfs `/usr`
+(probing the staged binary via its musl loader on same-arch hosts or `--jitless` under
+`qemu-user` on cross-arch hosts), then runs `npm ci --omit=optional` from the committed
+`assets/package.json` + `assets/package-lock.json` to provision the library `node_modules`
+into `/root/nlib` (nothing binary is committed — the dependency closure is fetched from the
+npm registry at build time and injected into the overlay). A developer with a local npm cache
+can point `NLIB_NPM_CACHE` or `NODE_DL_ROOT` at it (`--prefer-offline`, falls back to the
+network on a miss); optional offline apk fallback uses `NODE_APK_CACHE/<arch>-node<major>`
+(with legacy `<arch>/` fallback kept for Node 22).
 
 ## Coverage
 
