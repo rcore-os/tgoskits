@@ -21,7 +21,7 @@ pub(crate) fn guest_fdt_policy() -> core::GuestFdtPolicy {
     }
 }
 
-pub(crate) fn host_fdt_bootarg() -> usize {
+pub(crate) fn host_fdt_bootarg() -> Option<usize> {
     super::capabilities::host_fdt_bootarg()
 }
 

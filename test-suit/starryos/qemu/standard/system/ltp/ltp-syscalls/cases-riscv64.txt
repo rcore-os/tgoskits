@@ -1,0 +1,2 @@
+# LTP 20260529 architecture-specific legacy syscall coverage.
+getrlimit03

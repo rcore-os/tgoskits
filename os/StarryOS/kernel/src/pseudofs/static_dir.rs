@@ -56,6 +56,7 @@ impl<C: Send + Sync + 'static> NodeOps for StaticDir<C> {
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()>;
     fn filesystem(&self) -> &dyn FilesystemOps;
     fn sync(&self, data_only: bool) -> VfsResult<()>;
+    fn metadata_lock(&self) -> Option<&axfs_ng_vfs::InodeLock>;
 
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self
@@ -176,7 +177,7 @@ pub(super) const fn mode(bits: u16) -> NodePermission {
 }
 
 pub(super) fn set_mode(entry: &DirEntry, bits: u16, owner: (u32, u32)) -> VfsResult<()> {
-    entry.update_metadata(MetadataUpdate {
+    entry.apply_metadata_raw(MetadataUpdate {
         mode: Some(mode(bits)),
         owner: Some(owner),
         ..Default::default()

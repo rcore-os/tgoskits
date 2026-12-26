@@ -3,6 +3,8 @@
 
 extern crate alloc;
 
+pub mod locking;
+
 use alloc::boxed::Box;
 use core::{
     sync::atomic::{AtomicU64, Ordering},

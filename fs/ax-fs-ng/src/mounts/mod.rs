@@ -1,65 +1,182 @@
-//! Retain mounted filesystems until their shutdown actually succeeds.
+//! One shutdown owner for the runtime's boot and dynamic mounts.
 
-use alloc::vec::Vec;
+use alloc::{sync::Arc, vec::Vec};
 
-use axfs_ng_vfs::{Filesystem, VfsResult};
+use ax_lazyinit::OnceLock;
+use axfs_ng_vfs::{Filesystem, FilesystemId, MountAdmission, VfsError, VfsResult, WeakFilesystem};
 
 use crate::os::sync::Mutex;
 
-// Registration and shutdown are task-context operations. The list lock is
-// never held across filesystem callbacks; the separate owner serializes
-// shutdown snapshots until failed owners have been restored to the list.
-struct MountRegistry {
-    filesystems: Mutex<Vec<Filesystem>>,
-    shutdown_owner: Mutex<()>,
+// Dynamic mounts must not pin a volume after ordinary unmount. Boot mounts
+// have an explicit owner even after a pivot. Before the first close, pin ALL
+// live instances: a failed child may need its backing instance on retry.
+struct Entry {
+    id: FilesystemId,
+    weak: WeakFilesystem,
+    owner: Option<Filesystem>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Active,
+    ShuttingDown,
+    Retry,
+    Closed,
+}
+
+struct State {
+    phase: Phase,
+    publishing: usize,
+    filesystems: Vec<Entry>,
+}
+
+impl State {
+    fn track(&mut self, filesystem: &Filesystem) -> &mut Entry {
+        self.filesystems.retain(|entry| entry.weak.is_alive());
+        let id = filesystem.id();
+        if let Some(index) = self.filesystems.iter().position(|entry| entry.id == id) {
+            return &mut self.filesystems[index];
+        }
+        self.filesystems.push(Entry {
+            id,
+            weak: filesystem.downgrade(),
+            owner: None,
+        });
+        self.filesystems.last_mut().unwrap()
+    }
+}
+
+pub(crate) struct MountRegistry(Mutex<State>);
+
+pub(crate) fn registry() -> &'static Arc<MountRegistry> {
+    static MOUNTED_FILESYSTEMS: OnceLock<Arc<MountRegistry>> = OnceLock::new();
+    MOUNTED_FILESYSTEMS.call_once(|| Arc::new(MountRegistry::new()))
+}
+
+impl MountAdmission for MountRegistry {
+    fn acquire(&self, filesystem: Option<&Filesystem>) -> VfsResult<()> {
+        let mut state = self.0.lock();
+        if state.phase != Phase::Active {
+            return Err(VfsError::ResourceBusy);
+        }
+        state.publishing += 1;
+        if let Some(fs) = filesystem {
+            state.track(fs);
+        }
+        Ok(())
+    }
+
+    fn release(&self) {
+        self.0.lock().publishing -= 1;
+    }
+}
+
+/// Covers construction and boot publication, including cancellation. A
+/// prepared tree keeps this reservation through the last fallible pivot step.
+pub(crate) struct Publication<'a>(&'a MountRegistry);
+
+impl Drop for Publication<'_> {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+impl Publication<'_> {
+    pub(crate) fn track(&self, filesystem: &Filesystem) {
+        self.0.0.lock().track(filesystem);
+    }
+
+    pub(crate) fn retain(&self, filesystem: &Filesystem) {
+        self.0
+            .0
+            .lock()
+            .track(filesystem)
+            .owner
+            .get_or_insert_with(|| filesystem.clone());
+    }
 }
 
 impl MountRegistry {
-    const fn new() -> Self {
-        Self {
-            filesystems: Mutex::new(Vec::new()),
-            shutdown_owner: Mutex::new(()),
+    pub(crate) fn new() -> Self {
+        Self(Mutex::new(State {
+            phase: Phase::Active,
+            publishing: 0,
+            filesystems: Vec::new(),
+        }))
+    }
+
+    pub(crate) fn begin(&self) -> VfsResult<Publication<'_>> {
+        self.acquire(None)?;
+        Ok(Publication(self))
+    }
+
+    pub(crate) fn prepare_shutdown(
+        &self,
+        prepare: impl FnOnce() -> VfsResult<()>,
+    ) -> VfsResult<FilesystemShutdown<'_>> {
+        let mut state = self.0.lock();
+        // A publisher can itself call into the filesystem. Do not wait for
+        // it or report success against an incomplete snapshot.
+        if state.publishing != 0 || state.phase == Phase::ShuttingDown {
+            return Err(VfsError::ResourceBusy);
         }
+        let shutdown = FilesystemShutdown {
+            registry: self,
+            pending: core::mem::take(&mut state.filesystems),
+            restore: core::mem::replace(&mut state.phase, Phase::ShuttingDown),
+        };
+        drop(state);
+        if shutdown.restore == Phase::Active {
+            prepare()?;
+        }
+        Ok(shutdown)
+    }
+
+    pub(crate) fn shutdown(&self, prepare: impl FnOnce() -> VfsResult<()>) -> VfsResult<()> {
+        self.prepare_shutdown(prepare)?.commit()
     }
 }
 
-static MOUNTED_FILESYSTEMS: MountRegistry = MountRegistry::new();
-
-pub(crate) fn register_mounted_filesystem(filesystem: Filesystem) {
-    MOUNTED_FILESYSTEMS.filesystems.lock().push(filesystem);
+/// Exclusive reservation for a filesystem shutdown. Dropping it before
+/// commit restores the previous mount admission state without closing a backend.
+#[must_use = "dropping the reservation cancels filesystem shutdown"]
+pub struct FilesystemShutdown<'a> {
+    registry: &'a MountRegistry,
+    pending: Vec<Entry>,
+    restore: Phase,
 }
 
-pub(crate) fn shutdown_registered_filesystems() -> VfsResult<()> {
-    shutdown_registry(&MOUNTED_FILESYSTEMS)
-}
-
-fn shutdown_registry(registry: &MountRegistry) -> VfsResult<()> {
-    let _owner = registry.shutdown_owner.lock();
-    let filesystems = core::mem::take(&mut *registry.filesystems.lock());
-    let mut first_error = None;
-    let mut failed = Vec::with_capacity(filesystems.len());
-    for fs in filesystems.into_iter().rev() {
-        if let Err(error) = fs.shutdown() {
-            first_error.get_or_insert(error);
-            failed.push(fs);
+impl FilesystemShutdown<'_> {
+    /// Drains and closes live filesystems in reverse registration order.
+    /// Keep workers, devices and IRQs available until this returns success.
+    /// On error, some filesystems may already be closed. Do not resume users
+    /// or stop devices; a retry starts at the failed filesystem.
+    pub fn commit(mut self) -> VfsResult<()> {
+        self.restore = Phase::Retry;
+        // Even a failed weak upgrade can run a final backend destructor.
+        for entry in &mut self.pending {
+            if entry.owner.is_none() {
+                entry.owner = entry.weak.upgrade();
+            }
         }
+        while let Some(entry) = self.pending.last() {
+            if let Some(fs) = &entry.owner {
+                fs.shutdown()?;
+            }
+            self.pending.pop();
+        }
+        self.restore = Phase::Closed;
+        Ok(())
     }
-    // Preserve mount order so a later shutdown still visits children first.
-    // Callbacks and successful owner destruction have already completed
-    // outside the registry lock. Concurrent registrations must not be lost.
-    failed.reverse();
-    let mut registered = registry.filesystems.lock();
-    failed.append(&mut registered);
-    core::mem::swap(&mut *registered, &mut failed);
-    drop(registered);
-    first_error.map_or(Ok(()), Err)
+}
+
+impl Drop for FilesystemShutdown<'_> {
+    fn drop(&mut self) {
+        let mut state = self.registry.0.lock();
+        state.filesystems = core::mem::take(&mut self.pending);
+        state.phase = self.restore;
+    }
 }
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-pub(crate) fn clear_registered_filesystems_for_test() {
-    let detached = core::mem::take(&mut *MOUNTED_FILESYSTEMS.filesystems.lock());
-    drop(detached);
-}

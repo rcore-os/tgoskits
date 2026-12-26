@@ -25,7 +25,10 @@ pub use axvm_types::{
 pub use axvmconfig::GuestProfile;
 use axvmconfig::VirtualDeviceRequest;
 
-use crate::{arch::current::CurrentArch, architecture::MachinePlatform, machine::*};
+use crate::{
+    arch::current::CurrentArch, architecture::MachinePlatform, machine::*,
+    native_power::NativePowerGrant,
+};
 
 /// Policy used by AxVM when deriving runtime guest boot image addresses.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -99,6 +102,7 @@ pub struct AxVMConfig {
     reserved_address_ranges: Vec<ReservedAddressConfig>,
     pass_through_ports: Vec<HostPortAssignment>,
     guest_profile: GuestProfile,
+    native_power_grant: Option<NativePowerGrant>,
     memory_regions: Vec<GuestRamRequest>,
     boot_policy: GuestBootPolicy,
     // Physical interrupt sources forwarded to the guest in passthrough mode.
@@ -113,6 +117,8 @@ pub struct AxVMConfig {
     virtual_device_requests: Vec<VirtualDeviceRequest>,
     virtual_device_catalog: Arc<crate::ConfiguredDeviceCatalog>,
     ivshmem_link_registry: Option<Arc<crate::IvshmemLinkRegistry>>,
+    scmi_allowed_clock_ids: Vec<u32>,
+    mediated_voltage_domains: Vec<rdif_cpufreq::native::NativeVoltageDomainResource>,
 }
 
 /// Parameters used to build an [`AxVMConfig`].
@@ -140,6 +146,8 @@ pub struct AxVMConfigParams {
     pub pass_through_ports: Vec<HostPortAssignment>,
     /// Discovery profile used to select the guest machine and devices.
     pub guest_profile: GuestProfile,
+    /// Validated native CPU DVFS grant attached by host policy enforcement.
+    pub native_power_grant: Option<NativePowerGrant>,
     /// Configured guest RAM requests describing the guest memory regions.
     pub memory_regions: Vec<GuestRamRequest>,
     /// Policy for deriving runtime kernel load addresses.
@@ -154,6 +162,11 @@ pub struct AxVMConfigParams {
     pub virtual_device_catalog: Arc<crate::ConfiguredDeviceCatalog>,
     /// Process-level ivshmem link registry shared by every VM of this AxVisor.
     pub ivshmem_link_registry: Option<Arc<crate::IvshmemLinkRegistry>>,
+    /// Clock resource identifiers referenced by this guest's assigned devices.
+    pub scmi_allowed_clock_ids: Vec<u32>,
+    /// Host voltage domains projected to this guest through mediated GPIO
+    /// regulator controls.
+    pub mediated_voltage_domains: Vec<rdif_cpufreq::native::NativeVoltageDomainResource>,
 }
 
 impl AxVMConfig {
@@ -178,6 +191,7 @@ impl AxVMConfig {
             reserved_address_ranges: params.reserved_address_ranges,
             pass_through_ports: params.pass_through_ports,
             guest_profile: params.guest_profile,
+            native_power_grant: params.native_power_grant,
             memory_regions: params.memory_regions,
             boot_policy: params.boot_policy,
             passthrough_irq_list: Vec::new(),
@@ -193,6 +207,8 @@ impl AxVMConfig {
             virtual_device_requests: params.virtual_device_requests,
             virtual_device_catalog: params.virtual_device_catalog,
             ivshmem_link_registry: params.ivshmem_link_registry,
+            scmi_allowed_clock_ids: params.scmi_allowed_clock_ids,
+            mediated_voltage_domains: params.mediated_voltage_domains,
         }
     }
 
@@ -389,6 +405,48 @@ impl AxVMConfig {
     /// Returns whether device selection starts from the host machine.
     pub fn uses_host_profile(&self) -> bool {
         self.guest_profile == GuestProfile::Passthrough
+    }
+
+    /// Returns SCMI clock resource identifiers referenced by this guest's
+    /// assigned devices. The host proxy permits only these identifiers and
+    /// never a host-protected clock.
+    pub fn scmi_allowed_clock_ids(&self) -> &[u32] {
+        &self.scmi_allowed_clock_ids
+    }
+
+    /// Stores the host-derived SCMI clock whitelist for this guest.
+    pub fn set_scmi_allowed_clock_ids(&mut self, clock_ids: Vec<u32>) {
+        self.scmi_allowed_clock_ids = clock_ids;
+    }
+
+    /// Returns host voltage domains mediated to this guest through projected
+    /// GPIO-controlled regulators.
+    pub fn mediated_voltage_domains(&self) -> &[rdif_cpufreq::native::NativeVoltageDomainResource] {
+        &self.mediated_voltage_domains
+    }
+
+    /// Stores the host voltage domains projected to this guest.
+    pub fn set_mediated_voltage_domains(
+        &mut self,
+        domains: Vec<rdif_cpufreq::native::NativeVoltageDomainResource>,
+    ) {
+        self.mediated_voltage_domains = domains;
+    }
+
+    /// Returns the validated native CPU DVFS grant, if this VM is the
+    /// explicitly authorized builtin owner.
+    pub fn native_power_grant(&self) -> Option<&NativePowerGrant> {
+        self.native_power_grant.as_ref()
+    }
+
+    /// Attaches a grant produced by the host-level native power planner.
+    pub fn set_native_power_grant(&mut self, grant: Option<NativePowerGrant>) {
+        self.native_power_grant = grant;
+    }
+
+    /// Returns whether the guest uses the host passthrough profile.
+    pub fn uses_passthrough_address_space(&self) -> bool {
+        self.uses_host_profile()
     }
 
     /// Returns the machine-owned virtual serial resources.
