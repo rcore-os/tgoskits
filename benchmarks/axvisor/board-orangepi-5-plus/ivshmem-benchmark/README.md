@@ -10,7 +10,7 @@
 
 归档应包含 `ivshmem/manifest.toml`、`ivshmem/SHA256SUMS` 和完整的 `ivshmem/benchmark/`。先根据 `manifest.toml` 的来源信息选择归档，并核对其中的 `linux_release`。Linux `Image`、配套的 `ivshmem.ko`、`ivshmem-linux-bench` 以及 Zephyr 的 `zephyr.bin`、`zephyr.dtb` 必须全部来自同一归档。
 
-[板级 TOML](./board-orangepi-5-plus-ivshmem-benchmark.toml) 会读取客户机的 `uname -r` 并与固定字符串比较，成功正则也检查同一 release。板级配置中的内核 release 检查必须和所选归档 `manifest.toml` 的 `linux_release` 一致，换内核时二者同步修改。
+[板级 TOML](./board-orangepi-5-plus.toml) 会读取客户机的 `uname -r` 并与固定字符串比较，成功正则也检查同一 release。板级配置中的内核 release 检查必须和所选归档 `manifest.toml` 的 `linux_release` 一致，换内核时二者同步修改。
 
 ### 1.2 安装资产
 
@@ -73,7 +73,7 @@ orangepi ALL=(root) NOPASSWD: /usr/sbin/insmod /guest/ivshmem/benchmark/linux/iv
 
 ```sh
 cargo xtask axvisor test board \
-  --board orangepi-5-plus-ivshmem-benchmark \
+  --board orangepi-5-plus --test-case ivshmem-benchmark \
   --board-type OrangePi-5-Plus
 ```
 

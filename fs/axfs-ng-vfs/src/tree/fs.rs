@@ -1,14 +1,14 @@
 use alloc::{string::String, sync::Arc};
-use core::{any::Any, time::Duration};
+use core::any::Any;
 
 use ax_sync::RawSpinLock;
 use slab::Slab;
 
 use super::DirMaker;
 use crate::{
-    DeviceId, DirEntry, DirNode, Filesystem, FilesystemMountLease, FilesystemOps, Metadata,
-    MetadataUpdate, NodeOps, NodePermission, NodeType, Reference, StatFs, VfsDomain, VfsResult,
-    WeakDirEntry, path::MAX_NAME_LEN,
+    DeviceId, DirEntry, DirNode, FileTime, Filesystem, FilesystemMountLease, FilesystemOps,
+    InodeLock, Metadata, MetadataUpdate, NodeOps, NodePermission, NodeType, Reference, StatFs,
+    VfsDomain, VfsResult, WeakDirEntry, path::MAX_NAME_LEN,
 };
 
 /// Returns a dummy filesystem statistics.
@@ -134,6 +134,7 @@ pub struct SimpleFsNode {
     // are already in atomic context (IRQs disabled), so a blocking mutex would
     // trigger a might_sleep() panic.
     pub(crate) metadata: RawSpinLock<Metadata>,
+    mutation_lock: InodeLock,
 }
 
 impl SimpleFsNode {
@@ -152,14 +153,15 @@ impl SimpleFsNode {
             block_size: 0,
             blocks: 0,
             rdev: DeviceId::default(),
-            atime: Duration::default(),
-            mtime: Duration::default(),
-            ctime: Duration::default(),
+            atime: FileTime::ZERO,
+            mtime: FileTime::ZERO,
+            ctime: FileTime::ZERO,
         };
         Self {
             fs,
             ino,
             metadata: RawSpinLock::new_initialized(metadata),
+            mutation_lock: InodeLock::new(),
         }
     }
     /// Sets the driver number of a special inode assembled by this filesystem's caller.
@@ -210,6 +212,9 @@ impl NodeOps for SimpleFsNode {
         if let Some(mtime) = update.mtime {
             metadata.mtime = mtime;
         }
+        if let Some(ctime) = update.ctime {
+            metadata.ctime = ctime;
+        }
         Ok(())
     }
 
@@ -223,5 +228,9 @@ impl NodeOps for SimpleFsNode {
 
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self
+    }
+
+    fn metadata_lock(&self) -> Option<&InodeLock> {
+        Some(&self.mutation_lock)
     }
 }

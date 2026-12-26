@@ -3,116 +3,148 @@
 mod context;
 
 pub use context::{ErrorContext, FeatureSet};
+#[cfg(feature = "verus")]
+use vstd::prelude::*;
 
 /// Broad category of an ext4 filesystem operation failure.
 ///
 /// The kind is independent of host operating-system error codes and can be
 /// translated by the embedding filesystem server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "verus"), derive(thiserror::Error))]
+#[cfg_attr(feature = "verus", verus_verify)]
 pub enum Ext4ErrorKind {
     /// The backing block device or storage provider failed an I/O operation.
-    #[error("I/O failure")]
+    #[cfg_attr(not(feature = "verus"), error("I/O failure"))]
     Io,
     /// On-disk filesystem metadata failed structural or consistency checks.
-    #[error("filesystem metadata is corrupted")]
+    #[cfg_attr(not(feature = "verus"), error("filesystem metadata is corrupted"))]
     Corrupted,
     /// A metadata checksum did not match its stored value.
-    #[error("metadata checksum mismatch")]
+    #[cfg_attr(not(feature = "verus"), error("metadata checksum mismatch"))]
     ChecksumMismatch,
     /// The filesystem uses an incompatible feature unsupported by this crate.
-    #[error("unsupported filesystem feature")]
+    #[cfg_attr(not(feature = "verus"), error("unsupported filesystem feature"))]
     UnsupportedFeature,
     /// The embedding runtime did not provide a capability required by the call.
-    #[error("required runtime capability is unavailable")]
+    #[cfg_attr(
+        not(feature = "verus"),
+        error("required runtime capability is unavailable")
+    )]
     UnsupportedCapability,
     /// The operation is not supported for the target object or configuration.
-    #[error("operation is unsupported")]
+    #[cfg_attr(not(feature = "verus"), error("operation is unsupported"))]
     Unsupported,
     /// The operation requires write access to a read-only filesystem.
-    #[error("filesystem is read-only")]
+    #[cfg_attr(not(feature = "verus"), error("filesystem is read-only"))]
     ReadOnly,
     /// The filesystem has insufficient free blocks or inodes.
-    #[error("no space is available")]
+    #[cfg_attr(not(feature = "verus"), error("no space is available"))]
     NoSpace,
     /// A required memory allocation failed.
-    #[error("memory allocation failed")]
+    #[cfg_attr(not(feature = "verus"), error("memory allocation failed"))]
     NoMemory,
     /// The operation would exceed a configured quota limit.
-    #[error("quota limit exceeded")]
+    #[cfg_attr(not(feature = "verus"), error("quota limit exceeded"))]
     QuotaExceeded,
     /// The inode cannot accept another hard link.
-    #[error("link count limit exceeded")]
+    #[cfg_attr(not(feature = "verus"), error("link count limit exceeded"))]
     TooManyLinks,
     /// Journal processing failed and the journal was marked aborted.
-    #[error("journal is aborted")]
+    #[cfg_attr(not(feature = "verus"), error("journal is aborted"))]
     JournalAborted,
     /// A permission or ownership precondition was not met.
-    #[error("permission precondition was not satisfied")]
+    #[cfg_attr(
+        not(feature = "verus"),
+        error("permission precondition was not satisfied")
+    )]
     PermissionDenied,
     /// The requested directory entry or inode does not exist.
-    #[error("entry was not found")]
+    #[cfg_attr(not(feature = "verus"), error("entry was not found"))]
     NotFound,
     /// An entry with the requested name already exists.
-    #[error("entry already exists")]
+    #[cfg_attr(not(feature = "verus"), error("entry already exists"))]
     AlreadyExists,
     /// A path component or target was expected to be a directory but was not.
-    #[error("not a directory")]
+    #[cfg_attr(not(feature = "verus"), error("not a directory"))]
     NotDirectory,
     /// The operation cannot be applied to a directory inode.
-    #[error("is a directory")]
+    #[cfg_attr(not(feature = "verus"), error("is a directory"))]
     IsDirectory,
     /// The directory still contains entries that prevent removal.
-    #[error("directory is not empty")]
+    #[cfg_attr(not(feature = "verus"), error("directory is not empty"))]
     NotEmpty,
     /// The target filesystem or resource is currently busy.
-    #[error("resource is busy")]
+    #[cfg_attr(not(feature = "verus"), error("resource is busy"))]
     Busy,
     /// The referenced file descriptor or inode handle is invalid.
-    #[error("bad file descriptor")]
+    #[cfg_attr(not(feature = "verus"), error("bad file descriptor"))]
     BadFileDescriptor,
     /// The caller supplied an invalid argument or inconsistent geometry.
-    #[error("invalid input")]
+    #[cfg_attr(not(feature = "verus"), error("invalid input"))]
     InvalidInput,
     /// A directory name or symbolic-link target exceeds the format limit.
-    #[error("name or symbolic link target is too long")]
+    #[cfg_attr(
+        not(feature = "verus"),
+        error("name or symbolic link target is too long")
+    )]
     NameTooLong,
     /// An arithmetic conversion or range calculation overflowed.
-    #[error("integer overflow")]
+    #[cfg_attr(not(feature = "verus"), error("integer overflow"))]
     Overflow,
     /// The resulting file size exceeds the format or implementation limit.
-    #[error("file is too large")]
+    #[cfg_attr(not(feature = "verus"), error("file is too large"))]
     FileTooLarge,
     /// The operation did not complete within the required time bound.
-    #[error("operation timed out")]
+    #[cfg_attr(not(feature = "verus"), error("operation timed out"))]
     Timeout,
     /// The superblock geometry or required fields are inconsistent.
-    #[error("superblock geometry is invalid")]
+    #[cfg_attr(not(feature = "verus"), error("superblock geometry is invalid"))]
     BadSuperblock,
     /// The superblock does not contain the ext4 magic value.
-    #[error("superblock magic is invalid")]
+    #[cfg_attr(not(feature = "verus"), error("superblock magic is invalid"))]
     InvalidMagic,
 }
 
 /// Error value carrying an [`Ext4ErrorKind`] and optional structured context.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("{kind}: {context:?}")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "verus"), derive(thiserror::Error))]
+#[cfg_attr(not(feature = "verus"), error("{kind}: {context:?}"))]
+#[cfg_attr(feature = "verus", verus_verify)]
 pub struct Ext4Error {
     kind: Ext4ErrorKind,
     context: Option<ErrorContext>,
 }
 
+#[cfg(feature = "verus")]
+verus! {
+    impl Ext4Error {
+        /// Verus view of the broad error category.
+        pub closed spec fn kind_spec(&self) -> Ext4ErrorKind {
+            self.kind
+        }
+    }
+}
+
 /// Convenience result type used by ext4 operations.
 pub type Ext4Result<T> = Result<T, Ext4Error>;
 
+#[cfg_attr(feature = "verus", verus_verify)]
 impl Ext4Error {
     /// Creates an error with the given kind and no contextual details.
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret => ensures ret.kind_spec() == kind)
+    )]
     pub const fn new(kind: Ext4ErrorKind) -> Self {
         Self {
             kind,
             context: None,
         }
     }
+}
 
+impl Ext4Error {
     /// Returns the broad error category.
     pub const fn kind(self) -> Ext4ErrorKind {
         self.kind
@@ -132,17 +164,20 @@ impl Ext4Error {
     }
 
     /// Attaches structured context, replacing any previously stored context.
+    #[cfg_attr(feature = "verus", verus_spec())]
     pub const fn with_context(mut self, context: ErrorContext) -> Self {
         self.context = Some(context);
         self
     }
 
     /// Attaches an operation name to identify where the failure originated.
+    #[cfg_attr(feature = "verus", verus_spec())]
     pub const fn with_operation(self, op: &'static str) -> Self {
         self.with_context(ErrorContext::Operation { op })
     }
 
     /// Creates an invalid-input error.
+    #[cfg_attr(feature = "verus", verus_spec())]
     pub const fn invalid_input() -> Self {
         Self::new(Ext4ErrorKind::InvalidInput)
     }
@@ -234,6 +269,7 @@ impl Ext4Error {
     }
 
     /// Creates an unsupported-feature error carrying the feature set and bits.
+    #[cfg_attr(feature = "verus", verus_spec())]
     pub const fn unsupported_feature(set: FeatureSet, bits: u32) -> Self {
         Self::new(Ext4ErrorKind::UnsupportedFeature)
             .with_context(ErrorContext::Feature { set, bits })
@@ -251,16 +287,19 @@ impl Ext4Error {
     }
 
     /// Creates a corrupted-metadata error.
+    #[cfg_attr(feature = "verus", verus_spec())]
     pub const fn corrupted() -> Self {
         Self::new(Ext4ErrorKind::Corrupted)
     }
 
     /// Creates a metadata-checksum-mismatch error.
+    #[cfg_attr(feature = "verus", verus_spec())]
     pub const fn checksum() -> Self {
         Self::new(Ext4ErrorKind::ChecksumMismatch)
     }
 
     /// Creates an invalid-superblock-geometry error.
+    #[cfg_attr(feature = "verus", verus_spec())]
     pub const fn bad_superblock() -> Self {
         Self::new(Ext4ErrorKind::BadSuperblock)
     }
@@ -276,6 +315,7 @@ impl Ext4Error {
     }
 
     /// Creates an arithmetic-overflow error.
+    #[cfg_attr(feature = "verus", verus_spec())]
     pub const fn overflow() -> Self {
         Self::new(Ext4ErrorKind::Overflow)
     }
@@ -351,3 +391,13 @@ mod tests {
         assert_eq!(error.kind(), Ext4ErrorKind::NoMemory);
     }
 }
+
+#[cfg(feature = "verus")]
+impl core::fmt::Display for Ext4Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{:?}: {:?}", self.kind, self.context)
+    }
+}
+
+#[cfg(feature = "verus")]
+impl core::error::Error for Ext4Error {}

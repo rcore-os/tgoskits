@@ -27,9 +27,10 @@ use core::{
 use ax_sync::{Mutex, RawSpinLock};
 use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileNode,
-    FileRangeOperation, Filesystem, FilesystemMountLease, FilesystemOps, Metadata, MetadataUpdate,
-    NodeFlags, NodeOps, NodePermission, NodeType, Reference, RegularFileOps, StatFs, SymlinkOps,
-    TypeMap, VfsDomain, VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
+    FileRangeOperation, FileTime, Filesystem, FilesystemMountLease, FilesystemOps, InodeLock,
+    Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType, Reference,
+    RegularFileOps, StatFs, SymlinkOps, TypeMap, VfsDomain, VfsError, VfsResult, WeakDirEntry,
+    XattrOps, XattrSetMode,
 };
 use hashbrown::HashMap;
 use slab::Slab;
@@ -260,9 +261,14 @@ impl MemoryFs {
         self.inodes.lock_irqsave()[ino as usize - 1].clone()
     }
 
+    fn current_file_time(&self) -> Option<FileTime> {
+        self.wall_time
+            .map(|clock| FileTime::from_duration_saturating(clock()))
+    }
+
     fn record_inode_change(&self, metadata: &mut Metadata) {
-        if let Some(clock) = self.wall_time {
-            metadata.ctime = clock();
+        if let Some(now) = self.current_file_time() {
+            metadata.ctime = now;
         }
     }
 
@@ -468,6 +474,7 @@ struct Inode {
     fs: Weak<MemoryFs>,
     ino: u64,
     metadata: RawSpinLock<Metadata>,
+    metadata_lock: InodeLock,
     content: NodeContent,
     // Page-cache and other inode state must survive dentry eviction and hard links.
     user_data: axfs_ng_vfs::RawSpinLock<TypeMap>,
@@ -502,7 +509,7 @@ impl Inode {
             }
             _ => NodeContent::Special,
         };
-        let now = fs.wall_time.map_or(Duration::ZERO, |clock| clock());
+        let now = fs.current_file_time().unwrap_or(FileTime::ZERO);
         let mut inodes = fs.inodes.lock_irqsave();
         let entry = inodes.vacant_entry();
         let ino = entry.key() as u64 + 1;
@@ -529,6 +536,7 @@ impl Inode {
             fs: Arc::downgrade(fs),
             ino,
             metadata: RawSpinLock::new_initialized(metadata),
+            metadata_lock: InodeLock::new(),
             content,
             user_data: axfs_ng_vfs::RawSpinLock::new_initialized(user_data),
             xattrs: Mutex::new_initialized(BTreeMap::new()),
@@ -785,6 +793,10 @@ impl NodeOps for MemoryNode {
         Some(&self.inode.user_data)
     }
 
+    fn metadata_lock(&self) -> Option<&InodeLock> {
+        Some(&self.inode.metadata_lock)
+    }
+
     fn inode(&self) -> u64 {
         self.inode.ino
     }
@@ -813,9 +825,8 @@ impl NodeOps for MemoryNode {
         if let Some(mtime) = update.mtime {
             metadata.mtime = mtime;
         }
-        // Time-only updates may be implicit atime writeback after a read.
-        if update.mode.is_some() || update.owner.is_some() {
-            self.fs.record_inode_change(&mut metadata);
+        if let Some(ctime) = update.ctime {
+            metadata.ctime = ctime;
         }
         Ok(())
     }

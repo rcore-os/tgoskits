@@ -1,7 +1,7 @@
-# node-lib x86_64 — less/stylus/scss/babel/terser/eslint library carpet on Node.js v22.22.2.
+# node-lib x86_64 — less/stylus/scss/babel/terser/eslint/cjsesm carpet on Node.js 22 (default) or 24 (NODE_LIB_NODE_MAJOR=24).
 # x86_64 boots the ELF kernel via the dynamic platform + OVMF (xtask prepares firmware
 # automatically). The rootfs is the per-app rootfs-x86_64-alpine.img which prebuild.sh grows
-# to 2 GiB so the node apk closure + node_modules fit. Node runs full V8 JIT (no kernel change).
+# to 2 GiB so the node apk closure + node_modules fit. run-nlib.sh probes V8 JIT and falls back to --jitless if needed.
 args = [
     "-nographic", "-m", "2048M", "-smp", "1",
     "-device", "nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",

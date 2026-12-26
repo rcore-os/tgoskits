@@ -436,20 +436,42 @@ fn needs_metadata_update_on_drop(location: &Location, access_flags: u8) -> bool 
 #[cfg(test)]
 static DROP_METADATA_UPDATE_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_DROP_WALL_TIME: core::cell::Cell<Option<axfs_ng_vfs::FileTime>> =
+        const { core::cell::Cell::new(None) };
+}
+
+fn drop_wall_time() -> axfs_ng_vfs::FileTime {
+    #[cfg(test)]
+    if let Some(time) = TEST_DROP_WALL_TIME.with(core::cell::Cell::get) {
+        return time;
+    }
+    axfs_ng_vfs::FileTime::from_duration_saturating(crate::os::wall_time())
+}
+
 impl Drop for File {
     fn drop(&mut self) {
         let flags = self.access_flags.load(Ordering::Acquire);
         if needs_metadata_update_on_drop(self.inner.location(), flags) {
             #[cfg(test)]
             DROP_METADATA_UPDATE_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
-            let mut update = axfs_ng_vfs::MetadataUpdate::default();
-            if flags & 1 != 0 {
-                update.atime = Some(crate::os::wall_time());
-            }
-            if flags & 2 != 0 {
-                update.mtime = Some(crate::os::wall_time());
-            }
-            if let Err(err) = self.inner.location().update_metadata(update) {
+            let read = flags & 1 != 0;
+            let written = flags & 2 != 0;
+            let result = self.inner.location().with_metadata_transaction(|tx| {
+                // Sample once inside the inode transaction so commit order matches
+                // timestamp order. Pure reads update only `atime`; writes update
+                // both `mtime` and `ctime` with the same sample.
+                let now = drop_wall_time();
+                let update = axfs_ng_vfs::MetadataUpdate {
+                    atime: read.then_some(now),
+                    mtime: written.then_some(now),
+                    ctime: written.then_some(now),
+                    ..Default::default()
+                };
+                tx.update(update)
+            });
+            if let Err(err) = result {
                 warn!("Failed to update file times on drop: {err:?}");
             }
         }
@@ -462,12 +484,12 @@ mod tests {
     use core::{
         any::Any,
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-        time::Duration,
     };
 
     use axfs_ng_vfs::{
-        DeviceId, DirEntry, FileNode, Filesystem, FilesystemOps, Metadata, MetadataUpdate,
-        Mountpoint, NodeOps, NodePermission, NodeType, Reference, RegularFileOps, StatFs,
+        DeviceId, DirEntry, FileNode, FileTime, Filesystem, FilesystemOps, Metadata,
+        MetadataUpdate, Mountpoint, NodeOps, NodePermission, NodeType, Reference, RegularFileOps,
+        StatFs,
     };
 
     use super::*;
@@ -504,7 +526,9 @@ mod tests {
 
     struct MetadataTrackingTestFile {
         filesystem: TestFilesystem,
+        metadata_lock: axfs_ng_vfs::InodeLock,
         metadata_updates: Arc<AtomicUsize>,
+        recorded_updates: Arc<std::sync::Mutex<alloc::vec::Vec<MetadataUpdate>>>,
         read_record_size: Option<usize>,
         packet_record: Option<Arc<std::sync::Mutex<alloc::vec::Vec<u8>>>>,
     }
@@ -525,7 +549,9 @@ mod tests {
         fn new(filesystem: TestFilesystem) -> Self {
             Self {
                 filesystem,
+                metadata_lock: axfs_ng_vfs::InodeLock::new(),
                 metadata_updates: Arc::new(AtomicUsize::new(0)),
+                recorded_updates: Arc::new(std::sync::Mutex::new(alloc::vec::Vec::new())),
                 read_record_size: None,
                 packet_record: None,
             }
@@ -550,15 +576,20 @@ mod tests {
                 block_size: 1,
                 blocks: 1,
                 rdev: DeviceId::default(),
-                atime: Duration::ZERO,
-                mtime: Duration::ZERO,
-                ctime: Duration::ZERO,
+                atime: FileTime::ZERO,
+                mtime: FileTime::ZERO,
+                ctime: FileTime::ZERO,
             })
         }
 
-        fn update_metadata(&self, _update: MetadataUpdate) -> VfsResult<()> {
+        fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
             self.metadata_updates.fetch_add(1, Ordering::Relaxed);
+            self.recorded_updates.lock().unwrap().push(update);
             Ok(())
+        }
+
+        fn metadata_lock(&self) -> Option<&axfs_ng_vfs::InodeLock> {
+            Some(&self.metadata_lock)
         }
 
         fn filesystem(&self) -> &dyn FilesystemOps {
@@ -1016,6 +1047,7 @@ mod tests {
         /// A regular file whose open hook hands out private descriptions.
         struct PerOpenTestFile {
             filesystem: TestFilesystem,
+            metadata_lock: axfs_ng_vfs::InodeLock,
             state: Arc<PerOpenState>,
             per_open: bool,
         }
@@ -1027,6 +1059,7 @@ mod tests {
                         domain: axfs_ng_vfs::VfsDomain::new(),
                         readonly: false,
                     },
+                    metadata_lock: axfs_ng_vfs::InodeLock::new(),
                     state,
                     per_open: false,
                 }
@@ -1058,14 +1091,18 @@ mod tests {
                     block_size: 1,
                     blocks: 1,
                     rdev: DeviceId::default(),
-                    atime: Duration::ZERO,
-                    mtime: Duration::ZERO,
-                    ctime: Duration::ZERO,
+                    atime: FileTime::ZERO,
+                    mtime: FileTime::ZERO,
+                    ctime: FileTime::ZERO,
                 })
             }
 
             fn update_metadata(&self, _update: MetadataUpdate) -> VfsResult<()> {
                 Ok(())
+            }
+
+            fn metadata_lock(&self) -> Option<&axfs_ng_vfs::InodeLock> {
+                Some(&self.metadata_lock)
             }
 
             fn filesystem(&self) -> &dyn FilesystemOps {
@@ -1089,6 +1126,7 @@ mod tests {
             fn open(&self, _access: OpenAccess) -> VfsResult<Option<FileNode>> {
                 Ok(Some(FileNode::new(Arc::new(Self {
                     filesystem: self.filesystem.clone(),
+                    metadata_lock: axfs_ng_vfs::InodeLock::new(),
                     state: self.state.clone(),
                     per_open: true,
                 }))))
@@ -1363,5 +1401,56 @@ mod tests {
         ));
         assert_eq!(file.read_at(&mut actual[..], 0).unwrap(), payload.len());
         assert_eq!(actual, payload);
+    }
+
+    #[test]
+    fn drop_separates_read_atime_from_write_mtime_and_ctime() {
+        let _guard = DROP_METADATA_UPDATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut node = MetadataTrackingTestFile::fixture(false);
+        node.packet_record = Some(Arc::new(std::sync::Mutex::new(b"hi".to_vec())));
+        let updates = node.recorded_updates.clone();
+        let location = node.into_location();
+
+        let t1 = FileTime::new(1_700_000_100, 123_000_000).unwrap();
+        let t2 = FileTime::new(1_700_000_200, 456_000_000).unwrap();
+
+        struct ResetWallTime;
+        impl Drop for ResetWallTime {
+            fn drop(&mut self) {
+                TEST_DROP_WALL_TIME.with(|cell| cell.set(None));
+            }
+        }
+        let _reset = ResetWallTime;
+
+        // Pure read at t1 -> drop at t2: only atime is updated; ctime is omitted.
+        TEST_DROP_WALL_TIME.with(|cell| cell.set(Some(t1)));
+        let reader = File::new(FileBackend::new_direct(location.clone()), FileFlags::READ);
+        let mut buf = [0u8; 2];
+        assert_eq!(reader.read(&mut buf[..]).unwrap(), 2);
+        TEST_DROP_WALL_TIME.with(|cell| cell.set(Some(t2)));
+        drop(reader);
+
+        {
+            let recorded = updates.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].atime, Some(t2));
+            assert_eq!(recorded[0].mtime, None);
+            assert_eq!(recorded[0].ctime, None);
+        }
+
+        // Write at t1 -> delayed drop at t2: mtime and ctime share the single t2 sample.
+        TEST_DROP_WALL_TIME.with(|cell| cell.set(Some(t1)));
+        let writer = File::new(FileBackend::new_direct(location), FileFlags::WRITE);
+        assert_eq!(writer.write(&b"ok"[..]).unwrap(), 2);
+        TEST_DROP_WALL_TIME.with(|cell| cell.set(Some(t2)));
+        drop(writer);
+
+        let recorded = updates.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[1].mtime, Some(t2));
+        assert_eq!(recorded[1].ctime, Some(t2));
+        assert_eq!(recorded[1].atime, Some(t2));
     }
 }

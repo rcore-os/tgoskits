@@ -121,10 +121,9 @@ impl Drop for PreparedInode {
 
 impl MemoryNode {
     fn record_directory_change(&self, destination: Option<&Self>) {
-        let Some(clock) = self.fs.wall_time else {
+        let Some(now) = self.fs.current_file_time() else {
             return;
         };
-        let now = clock();
         let update = |inode: &Inode| {
             let mut metadata = inode.metadata.lock_irqsave();
             metadata.mtime = now;

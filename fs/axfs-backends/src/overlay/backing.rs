@@ -11,13 +11,13 @@ use core::any::Any;
 use ax_sync::{Mutex, RawSpinLock};
 use axfs_ng_vfs::{
     DirEntry, FileExtentMap, FileExtentTarget, FileNode, FileRangeOperation, FilesystemOps,
-    Location, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodeType, Reference, RegularFileOps,
-    SymlinkOps, TypeMap, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
+    InodeLock, Location, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodeType, Reference,
+    RegularFileOps, SymlinkOps, TypeMap, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
 };
 
 use super::{
     OverlayFs,
-    copy_up::{open_read, open_write},
+    copy_up::{apply_upper_metadata_raw, open_read, open_write},
 };
 
 #[derive(Clone)]
@@ -111,16 +111,17 @@ struct InodeState {
 
 pub(super) struct InodeOwner {
     fs: Weak<OverlayFs>,
-    inode: u64,
-    user_data: RawSpinLock<TypeMap>,
+    pub(super) inode: u64,
+    pub(super) user_data: RawSpinLock<TypeMap>,
+    pub(super) metadata_lock: InodeLock,
     origin: Location,
     origin_key: Option<NativeInode>,
     state: Mutex<InodeState>,
 }
 
 impl InodeOwners {
-    fn select(&self, fs: &Arc<OverlayFs>, binding: &OverlayBacking) -> Arc<InodeOwner> {
-        let location = binding.selected().expect("leaf has a backing");
+    pub(super) fn select(&self, fs: &Arc<OverlayFs>, binding: &OverlayBacking) -> Arc<InodeOwner> {
+        let location = binding.selected().expect("overlay entry has a backing");
         let upper = binding.upper().is_some();
         let key = NativeInode::of(location, upper);
         let found = self.0.lock().get(&key).cloned();
@@ -146,6 +147,7 @@ impl InodeOwners {
             fs: Arc::downgrade(fs),
             inode: fs.allocate_inode(),
             user_data: RawSpinLock::default(),
+            metadata_lock: InodeLock::new(),
             origin: location.clone(),
             origin_key: registered.then_some(key),
             state: Mutex::new_initialized(InodeState {
@@ -261,7 +263,7 @@ impl NodeOps for OverlayFile {
     }
 
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
-        self.ensure_upper()?.update_metadata(update)
+        apply_upper_metadata_raw(&self.ensure_upper()?, update)
     }
 
     fn filesystem(&self) -> &dyn FilesystemOps {
@@ -282,6 +284,10 @@ impl NodeOps for OverlayFile {
 
     fn inode_user_data(&self) -> Option<&RawSpinLock<TypeMap>> {
         Some(&self.owner.user_data)
+    }
+
+    fn metadata_lock(&self) -> Option<&InodeLock> {
+        Some(&self.owner.metadata_lock)
     }
 
     fn xattr_ops(&self) -> Option<&dyn XattrOps> {

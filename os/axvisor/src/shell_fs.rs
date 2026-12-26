@@ -352,10 +352,21 @@ mod tests {
         fs::create_dir(path).expect("create test directory");
     }
 
-    fn unix_seconds(time: SystemTime) -> u64 {
-        time.duration_since(SystemTime::UNIX_EPOCH)
-            .expect("test time must not predate Unix epoch")
-            .as_secs()
+    fn signed_unix_seconds(time: SystemTime) -> i64 {
+        match time.duration_since(SystemTime::UNIX_EPOCH) {
+            Ok(duration) => i64::try_from(duration.as_secs())
+                .expect("test time seconds must fit in signed 64-bit epoch"),
+            Err(error) => {
+                let duration = error.duration();
+                let secs = i64::try_from(duration.as_secs())
+                    .expect("pre-epoch test time seconds must fit in signed 64-bit epoch");
+                if duration.subsec_nanos() == 0 {
+                    -secs
+                } else {
+                    -secs - 1
+                }
+            }
+        }
     }
 
     #[cfg_attr(axtest, axtest::axtest)]
@@ -404,28 +415,28 @@ mod tests {
     #[cfg_attr(not(axtest), test)]
     fn touch_preserves_content_and_updates_times() {
         let path = "/tmp/axvisor-touch-regression";
-        let touch_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         let _ = fs::remove_file(path);
         fs::write(path, b"preserve me").expect("create touch fixture");
 
-        touch_file_at(path, touch_time).expect("touch fixture");
+        // `/tmp` is backed by a POSIX-capable filesystem (memory root in axtest
+        // and host `/tmp` on Linux), so standard, beyond-u32, and pre-1970
+        // signed 64-bit timestamps must all persist and round-trip without
+        // truncating content.
+        let test_times = [
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+            SystemTime::UNIX_EPOCH + Duration::from_secs(u32::MAX as u64 + 1),
+            SystemTime::UNIX_EPOCH - Duration::from_secs(86_400),
+        ];
+        for touch_time in test_times {
+            touch_file_at(path, touch_time).expect("touch fixture");
 
-        let metadata = fs::metadata(path).expect("read touched metadata");
-        assert_eq!(fs::read(path).expect("read touched file"), b"preserve me");
-        let accessed = unix_seconds(metadata.accessed().expect("read atime"));
-        let modified = unix_seconds(metadata.modified().expect("read mtime"));
-        assert_eq!(accessed, unix_seconds(touch_time));
-        assert_eq!(modified, unix_seconds(touch_time));
-
-        // The kernel filesystem stores timestamps as 32-bit seconds and must
-        // reject anything beyond that range; host std accepts the full range.
-        #[cfg(target_env = "musl")]
-        {
-            let unsupported_time =
-                SystemTime::UNIX_EPOCH + Duration::from_secs(u32::MAX as u64 + 1);
-            let error = touch_file_at(path, unsupported_time)
-                .expect_err("timestamps that would be truncated must fail");
-            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            let metadata = fs::metadata(path).expect("read touched metadata");
+            assert_eq!(fs::read(path).expect("read touched file"), b"preserve me");
+            let accessed = signed_unix_seconds(metadata.accessed().expect("read atime"));
+            let modified = signed_unix_seconds(metadata.modified().expect("read mtime"));
+            let expected = signed_unix_seconds(touch_time);
+            assert_eq!(accessed, expected);
+            assert_eq!(modified, expected);
         }
         fs::remove_file(path).expect("remove touch fixture");
     }

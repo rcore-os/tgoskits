@@ -43,7 +43,7 @@ pub fn ramfs() -> Filesystem {
 
 #[cfg(all(test, feature = "host-test"))]
 mod tests {
-    use axfs_ng_vfs::{CreateAttr, CreateSpec, NodePermission, VfsError};
+    use axfs_ng_vfs::{CreateAttr, CreateSpec, NodePermission, VfsError, VfsResult};
 
     use super::*;
 
@@ -347,7 +347,7 @@ mod tests {
         };
 
         use ax_fs_ng::os::memory::test_support::with_test_page_provider;
-        use axfs_ng_vfs::{MetadataUpdate, Mountpoint, VfsDomain};
+        use axfs_ng_vfs::{FileTime, MetadataUpdate, Mountpoint, VfsDomain};
 
         static TEST_CLOCK_SECS: AtomicU64 = AtomicU64::new(0);
         fn test_wall_clock() -> Duration {
@@ -366,53 +366,185 @@ mod tests {
             );
             let root = Mountpoint::new_root(&fs).root_location();
             let root_meta = root.metadata().unwrap();
-            assert_eq!(root_meta.atime, Duration::from_secs(100));
-            assert_eq!(root_meta.mtime, Duration::from_secs(100));
-            assert_eq!(root_meta.ctime, Duration::from_secs(100));
+            assert_eq!(root_meta.atime, FileTime::from_secs(100));
+            assert_eq!(root_meta.mtime, FileTime::from_secs(100));
+            assert_eq!(root_meta.ctime, FileTime::from_secs(100));
 
             let file = root.create("alpha", CreateSpec::Regular, attr).unwrap();
             let created = file.metadata().unwrap();
-            assert_eq!(created.atime, Duration::from_secs(100));
-            assert_eq!(created.mtime, Duration::from_secs(100));
-            assert_eq!(created.ctime, Duration::from_secs(100));
+            assert_eq!(created.atime, FileTime::from_secs(100));
+            assert_eq!(created.mtime, FileTime::from_secs(100));
+            assert_eq!(created.ctime, FileTime::from_secs(100));
 
             // Time-only updates also come from implicit reads.
             TEST_CLOCK_SECS.store(150, Ordering::Release);
             file.update_metadata(MetadataUpdate {
-                atime: Some(Duration::from_secs(150)),
+                atime: Some(FileTime::from_secs(150)),
                 ..Default::default()
             })
             .unwrap();
             let touched = file.metadata().unwrap();
-            assert_eq!(touched.atime, Duration::from_secs(150));
-            assert_eq!(touched.mtime, Duration::from_secs(100));
-            assert_eq!(touched.ctime, Duration::from_secs(100));
+            assert_eq!(touched.atime, FileTime::from_secs(150));
+            assert_eq!(touched.mtime, FileTime::from_secs(100));
+            assert_eq!(touched.ctime, FileTime::from_secs(100));
+
+            // Explicit ctime (including pre-1970 mtime) is applied verbatim
+            // without being overwritten by record_inode_change.
+            TEST_CLOCK_SECS.store(175, Ordering::Release);
+            let pre_epoch = FileTime::new(-86400, 123_456_789).unwrap();
+            file.update_metadata(MetadataUpdate {
+                mtime: Some(pre_epoch),
+                ctime: Some(FileTime::from_secs(170)),
+                ..Default::default()
+            })
+            .unwrap();
+            let explicit = file.metadata().unwrap();
+            assert_eq!(explicit.mtime, pre_epoch);
+            assert_eq!(explicit.ctime, FileTime::from_secs(170));
 
             // An empty update must leave the inode unchanged.
             TEST_CLOCK_SECS.store(200, Ordering::Release);
             file.update_metadata(MetadataUpdate::default()).unwrap();
-            assert_eq!(file.metadata().unwrap().ctime, Duration::from_secs(100));
+            assert_eq!(file.metadata().unwrap().ctime, FileTime::from_secs(170));
 
+            // Mode/owner updates with `ctime: None` preserve `ctime` per MetadataUpdate contract.
             file.update_metadata(MetadataUpdate {
                 mode: Some(NodePermission::from_bits_truncate(0o600)),
                 ..Default::default()
             })
             .unwrap();
-            assert_eq!(file.metadata().unwrap().ctime, Duration::from_secs(200));
+            assert_eq!(file.metadata().unwrap().mode.bits(), 0o600);
+            assert_eq!(file.metadata().unwrap().ctime, FileTime::from_secs(170));
 
+            // Explicit `ctime` on owner update is applied verbatim.
             TEST_CLOCK_SECS.store(225, Ordering::Release);
             file.update_metadata(MetadataUpdate {
                 owner: Some((12, 24)),
+                ctime: Some(FileTime::from_secs(225)),
                 ..Default::default()
             })
             .unwrap();
-            assert_eq!(file.metadata().unwrap().ctime, Duration::from_secs(225));
+            let after_owner = file.metadata().unwrap();
+            assert_eq!((after_owner.uid, after_owner.gid), (12, 24));
+            assert_eq!(after_owner.ctime, FileTime::from_secs(225));
+
+            // Pure storage I/O preserves timestamps.
+            TEST_CLOCK_SECS.store(240, Ordering::Release);
+            let raw = file.entry().as_file().unwrap();
+            assert_eq!(raw.write_at(b"hello", 0).unwrap(), 5);
+            let mut buf = [0u8; 5];
+            assert_eq!(raw.read_at(&mut buf, 0).unwrap(), 5);
+            assert_eq!(&buf, b"hello");
+            raw.set_len(3).unwrap();
+            let after_raw = file.metadata().unwrap();
+            assert_eq!(after_raw.atime, FileTime::from_secs(150));
+            assert_eq!(after_raw.mtime, pre_epoch);
+            assert_eq!(after_raw.ctime, FileTime::from_secs(225));
 
             // Linking and unlinking advance `ctime` of the surviving inode.
             TEST_CLOCK_SECS.store(250, Ordering::Release);
             let linked = root.link("beta", &file).unwrap();
             assert_eq!(file.metadata().unwrap().nlink, 2);
-            assert_eq!(file.metadata().unwrap().ctime, Duration::from_secs(250));
+            assert_eq!(file.metadata().unwrap().ctime, FileTime::from_secs(250));
+
+            // Hard-link aliases share one inode-owned metadata lock unaffected by
+            // caller mutations to user_data, while a distinct inode is isolated.
+            let other = root.create("gamma", CreateSpec::Regular, attr).unwrap();
+            let file_lock = file
+                .entry()
+                .as_file()
+                .unwrap()
+                .inner()
+                .metadata_lock()
+                .unwrap();
+            let linked_lock = linked
+                .entry()
+                .as_file()
+                .unwrap()
+                .inner()
+                .metadata_lock()
+                .unwrap();
+            let other_lock = other
+                .entry()
+                .as_file()
+                .unwrap()
+                .inner()
+                .metadata_lock()
+                .unwrap();
+            assert!(core::ptr::eq(file_lock, linked_lock));
+            assert!(!core::ptr::eq(file_lock, other_lock));
+            *file.entry().user_data() = axfs_ng_vfs::TypeMap::new();
+            assert!(core::ptr::eq(
+                file.entry()
+                    .as_file()
+                    .unwrap()
+                    .inner()
+                    .metadata_lock()
+                    .unwrap(),
+                linked
+                    .entry()
+                    .as_file()
+                    .unwrap()
+                    .inner()
+                    .metadata_lock()
+                    .unwrap()
+            ));
+            std::thread::scope(|scope| {
+                let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+                let (release_tx, release_rx) = std::sync::mpsc::channel();
+                let file_ref = &file;
+                let holder = scope.spawn(move || {
+                    file_ref
+                        .with_metadata_transaction(|tx| -> VfsResult<()> {
+                            entered_tx.send(()).unwrap();
+                            release_rx.recv().unwrap();
+                            tx.update(MetadataUpdate {
+                                mode: Some(NodePermission::from_bits_truncate(0o640)),
+                                ..Default::default()
+                            })
+                        })
+                        .unwrap();
+                });
+                entered_rx.recv().unwrap();
+                other
+                    .with_metadata_transaction(|tx| -> VfsResult<()> {
+                        tx.update(MetadataUpdate {
+                            mode: Some(NodePermission::from_bits_truncate(0o600)),
+                            ..Default::default()
+                        })
+                    })
+                    .unwrap();
+                let linked_ref = &linked;
+                let waiter = scope.spawn(move || {
+                    linked_ref
+                        .with_metadata_transaction(|tx| -> VfsResult<()> {
+                            assert_eq!(tx.metadata()?.mode.bits(), 0o640);
+                            tx.update(MetadataUpdate {
+                                mode: Some(NodePermission::from_bits_truncate(0o600)),
+                                ..Default::default()
+                            })
+                        })
+                        .unwrap();
+                });
+                release_tx.send(()).unwrap();
+                holder.join().unwrap();
+                waiter.join().unwrap();
+            });
+            assert_eq!(
+                file.with_metadata_transaction(|_| -> VfsResult<()> {
+                    Err(VfsError::PermissionDenied)
+                }),
+                Err(VfsError::PermissionDenied)
+            );
+            assert_eq!(
+                linked
+                    .with_metadata_transaction(|tx| -> VfsResult<u16> {
+                        Ok(tx.metadata()?.mode.bits())
+                    })
+                    .unwrap(),
+                0o600
+            );
+            root.unlink("gamma", false).unwrap();
 
             TEST_CLOCK_SECS.store(275, Ordering::Release);
             assert!(matches!(
@@ -421,7 +553,7 @@ mod tests {
             ));
             let rejected = file.metadata().unwrap();
             assert_eq!(rejected.nlink, 2);
-            assert_eq!(rejected.ctime, Duration::from_secs(250));
+            assert_eq!(rejected.ctime, FileTime::from_secs(250));
 
             TEST_CLOCK_SECS.store(300, Ordering::Release);
             root.unlink("beta", false).unwrap();
@@ -429,20 +561,20 @@ mod tests {
             TEST_CLOCK_SECS.store(325, Ordering::Release);
             drop(linked);
             assert_eq!(file.metadata().unwrap().nlink, 1);
-            assert_eq!(file.metadata().unwrap().ctime, Duration::from_secs(300));
+            assert_eq!(file.metadata().unwrap().ctime, FileTime::from_secs(300));
 
             let (fs, _) = MemoryFs::create(&VfsDomain::new(), MemoryKind::Ramfs, resident_file);
             let root = Mountpoint::new_root(&fs).root_location();
             let initial = root.metadata().unwrap();
-            assert_eq!(initial.atime, Duration::ZERO);
-            assert_eq!(initial.mtime, Duration::ZERO);
-            assert_eq!(initial.ctime, Duration::ZERO);
+            assert_eq!(initial.atime, FileTime::ZERO);
+            assert_eq!(initial.mtime, FileTime::ZERO);
+            assert_eq!(initial.ctime, FileTime::ZERO);
             root.update_metadata(MetadataUpdate {
                 mode: Some(NodePermission::from_bits_truncate(0o700)),
                 ..Default::default()
             })
             .unwrap();
-            assert_eq!(root.metadata().unwrap().ctime, Duration::ZERO);
+            assert_eq!(root.metadata().unwrap().ctime, FileTime::ZERO);
         });
     }
 }

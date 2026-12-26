@@ -59,6 +59,8 @@ tls = []
 # Enable userspace support without kernel TLS, including when `tls` is enabled.
 # User-space TLS remains available through the userspace context APIs.
 uspace = ["mmu"]
+# Enable x86_64 ELF validation without changing the public Architecture enum.
+x86_64-elf = ["dep:yaxpeax-arch", "dep:yaxpeax-x86"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = [
@@ -90,6 +92,8 @@ rdif-serial.workspace = true
 some-serial.workspace = true
 somehal-macros = { workspace = true }
 tock-registers.workspace = true
+yaxpeax-arch = { version = "0.3.3", default-features = false, optional = true }
+yaxpeax-x86 = { version = "2.2.1", default-features = false, optional = true }
 
 [target.'cfg(all(target_arch = "loongarch64", not(target_os = "uefi")))'.dependencies]
 efi-boot.workspace = true

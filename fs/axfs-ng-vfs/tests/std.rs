@@ -8,11 +8,10 @@ use alloc::{
 use core::{
     any::Any,
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
-    time::Duration,
 };
 
 use axfs_ng_vfs::{
-    CanonicalSlot, CreateAttr, CreateSpec, InstallEffect, NameKey, NamespaceAccess,
+    CanonicalSlot, CreateAttr, CreateSpec, FileTime, InstallEffect, NameKey, NamespaceAccess,
     NamespaceDirMutOps, NamespaceOutcome, NamespaceWrite, RemoveEffect, RenameEffect, SlotAfter,
 };
 
@@ -209,9 +208,9 @@ fn axfs_ng_vfs_file_node_defaults_hold() {
                 block_size: 4096,
                 blocks: 1,
                 rdev: DeviceId::default(),
-                atime: Duration::from_secs(1),
-                mtime: Duration::from_secs(2),
-                ctime: Duration::from_secs(3),
+                atime: FileTime::from_secs(1),
+                mtime: FileTime::from_secs(2),
+                ctime: FileTime::from_secs(3),
             })
         }
 
@@ -370,9 +369,9 @@ fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
                 block_size: 4096,
                 blocks: 0,
                 rdev: DeviceId::default(),
-                atime: Duration::ZERO,
-                mtime: Duration::ZERO,
-                ctime: Duration::ZERO,
+                atime: FileTime::ZERO,
+                mtime: FileTime::ZERO,
+                ctime: FileTime::ZERO,
             })
         }
 
@@ -453,9 +452,9 @@ fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
                 block_size: 4096,
                 blocks: 0,
                 rdev: DeviceId::default(),
-                atime: Duration::ZERO,
-                mtime: Duration::ZERO,
-                ctime: Duration::ZERO,
+                atime: FileTime::ZERO,
+                mtime: FileTime::ZERO,
+                ctime: FileTime::ZERO,
             })
         }
 
@@ -931,9 +930,9 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
             block_size: 4096,
             blocks: 0,
             rdev: DeviceId::default(),
-            atime: Duration::ZERO,
-            mtime: Duration::ZERO,
-            ctime: Duration::ZERO,
+            atime: FileTime::ZERO,
+            mtime: FileTime::ZERO,
+            ctime: FileTime::ZERO,
         }
     }
 
@@ -1484,9 +1483,9 @@ fn more_metadata(inode: u64, node_type: axfs_ng_vfs::NodeType) -> axfs_ng_vfs::M
         block_size: 4096,
         blocks: 0,
         rdev: axfs_ng_vfs::DeviceId::default(),
-        atime: Duration::ZERO,
-        mtime: Duration::ZERO,
-        ctime: Duration::ZERO,
+        atime: FileTime::ZERO,
+        mtime: FileTime::ZERO,
+        ctime: FileTime::ZERO,
     }
 }
 
