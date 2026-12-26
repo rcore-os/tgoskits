@@ -570,15 +570,9 @@ impl IRxQueue for GmacRxQueue {
                      len={length}"
                 );
             }
-            return Some(RxCompletion {
-                buffer,
-                packet_len: 0,
-            });
+            return Some(RxCompletion::from_dma(buffer, 0));
         }
-        Some(RxCompletion {
-            buffer,
-            packet_len: length - FCS_LEN,
-        })
+        Some(RxCompletion::from_dma(buffer, length - FCS_LEN))
     }
 }
 
