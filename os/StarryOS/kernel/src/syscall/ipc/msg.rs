@@ -507,6 +507,18 @@ const _: () = {
     }
 };
 
+/// Widens the userspace `long mtype` field to the internal signed 64-bit type.
+fn mtype_from_long(mtype: __kernel_long_t) -> i64 {
+    #[cfg(target_pointer_width = "32")]
+    {
+        i64::from(mtype)
+    }
+    #[cfg(not(target_pointer_width = "32"))]
+    {
+        mtype
+    }
+}
+
 /// Decodes the userspace `long msgtyp` argument at the caller's ABI width.
 pub(crate) fn msgtyp_from_arg(arg: usize) -> i64 {
     #[cfg(target_pointer_width = "32")]
@@ -663,7 +675,7 @@ pub fn sys_msgsnd(
     // read message from user space
     let mtype_ptr = unsafe { core::ptr::addr_of!((*msgp).mtype) };
     let mtype_long: __kernel_long_t = mtype_ptr.vm_read(current)?;
-    let mtype = mtype_long as i64;
+    let mtype = mtype_from_long(mtype_long);
 
     if mtype <= 0 {
         return Err(StarryError::from(Errno::EINVAL)); // EINVAL - invalid message type
