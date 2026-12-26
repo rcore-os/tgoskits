@@ -159,6 +159,10 @@ pub fn sys_reboot(
         return Err(StarryError::from(Errno::EINVAL));
     }
 
+    #[cfg(all(target_arch = "x86_64", target_os = "none", feature = "x86-warm-boot"))]
+    if cmd == 0x4558_4543 {
+        return super::x86_warm_boot::execute(current);
+    }
     match cmd {
         LINUX_REBOOT_CMD_CAD_ON | LINUX_REBOOT_CMD_CAD_OFF => Ok(0),
         // Linux's reboot(2) contract does not synchronize or unmount file

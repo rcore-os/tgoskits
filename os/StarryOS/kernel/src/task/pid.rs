@@ -291,6 +291,18 @@ impl PidNamespace {
         self.parent.clone()
     }
 
+    #[cfg(all(target_arch = "x86_64", target_os = "none", feature = "x86-warm-boot"))]
+    pub(crate) fn only_kexec_init(&self) -> bool {
+        let _gate = PUBLICATION_GATE.lock_irqsave();
+        let state = self.state.lock_irqsave();
+        self.parent.is_none()
+            && state.lifecycle == PidNamespaceLifecycle::Active
+            && state.by_number.len() == 1
+            && state.by_number.values().next().is_some_and(|slot| {
+                slot.state == PidSlotState::Published && Some(slot.identity_id) == state.init_identity
+            })
+    }
+
     pub fn lifecycle(&self) -> PidNamespaceLifecycle {
         self.state.lock_irqsave().lifecycle
     }

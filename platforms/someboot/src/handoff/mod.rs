@@ -4,6 +4,17 @@
 //! loaders with `efi-handoff`.
 use crate::boot_resources::{PhysicalRange, ResourceError};
 
+#[cfg(all(
+    feature = "x86_64-elf",
+    target_arch = "x86_64",
+    any(test, target_os = "none")
+))]
+mod bank;
+#[cfg(all(target_arch = "x86_64", not(target_os = "uefi")))]
+mod x86_64;
+#[cfg(all(target_arch = "x86_64", not(target_os = "uefi")))]
+pub use x86_64::X86WarmHandoff;
+
 pub(crate) mod cmdline;
 pub(crate) mod memory;
 pub mod protocol;
@@ -268,7 +279,11 @@ pub struct ReclaimedMemory {
     /// Portion of `range` that belonged to accounted boot resource pools.
     pub resource_bytes: u64,
 }
-#[cfg(all(efi, target_arch = "loongarch64", not(target_os = "uefi")))]
+#[cfg(all(
+    efi,
+    any(target_arch = "loongarch64", target_arch = "x86_64"),
+    not(target_os = "uefi")
+))]
 impl ReclaimedMemory {
     pub(crate) const EMPTY: Self = Self {
         range: PhysicalRange::new(0, 0),
@@ -276,16 +291,22 @@ impl ReclaimedMemory {
     };
 }
 /// Previous-stage ranges released when this image took over its CPU context.
-#[cfg(all(efi, target_arch = "loongarch64", not(target_os = "uefi")))]
+#[cfg(all(
+    efi,
+    any(target_arch = "loongarch64", target_arch = "x86_64"),
+    not(target_os = "uefi")
+))]
 pub fn reclaimed_memory() -> &'static [ReclaimedMemory] {
-    received::loongarch64::reclaimed_memory()
+    received::takeover::reclaimed_memory()
 }
 /// Whether the receiver has irreversibly replaced the previous execution context.
 pub fn takeover_completed() -> bool {
     cfg_select! {
-        all(efi, target_arch = "loongarch64", not(target_os = "uefi")) => {
-            received::loongarch64::takeover_completed()
-        }
+        all(
+            efi,
+            any(target_arch = "loongarch64", target_arch = "x86_64"),
+            not(target_os = "uefi")
+        ) => received::takeover::takeover_completed(),
         _ => false,
     }
 }

@@ -45,6 +45,21 @@ pub fn probe_layout<R: ImageReader>(
     reader: &R,
     arch: Architecture,
 ) -> Result<Probe<'_, R>, ImageError<R::Error>> {
+    probe_layout_for(reader, arch, RECORD_ABI)
+}
+
+/// Experimental local receiver contract. Not an upstream ABI assignment.
+/// Requires x86_64 post-EBS HandoffRecord v4 and a separate ACPI 2 RSDP.
+#[cfg(feature = "x86_64-elf")]
+pub fn probe_x86_acpi<R: ImageReader>(reader: &R) -> Result<Probe<'_, R>, ImageError<R::Error>> {
+    probe_layout_for(reader, Architecture::X86_64, 0x8000_0004)
+}
+
+fn probe_layout_for<R: ImageReader>(
+    reader: &R,
+    arch: Architecture,
+    record_abi: u32,
+) -> Result<Probe<'_, R>, ImageError<R::Error>> {
     #[cfg(not(feature = "x86_64-elf"))]
     if arch == Architecture::X86_64 {
         return Err(InvalidImage::UnsupportedArchitecture.into());
@@ -97,7 +112,7 @@ pub fn probe_layout<R: ImageReader>(
                 // Repeated headers may alias the same file range. Bound total work.
                 note_budget = note_budget.checked_sub(filesz).ok_or(InvalidImage::Note)?;
                 let notes = read_table(reader, offset, filesz)?;
-                parse_notes(&notes, arch.machine(), &mut entry)?;
+                parse_notes(&notes, arch.machine(), record_abi, &mut entry)?;
             }
             PT_DYNAMIC => {
                 let segment =
@@ -261,6 +276,7 @@ fn check_entry<R: ImageReader>(
 fn parse_notes(
     mut bytes: &[u8],
     machine: u16,
+    record_abi: u32,
     entry: &mut Option<u64>,
 ) -> Result<(), InvalidImage> {
     while bytes.len() >= 12 {
@@ -283,7 +299,7 @@ fn parse_notes(
             || Le::read_u16(&desc[6..]) != NOTE_DESC_SIZE
             || Le::read_u16(&desc[8..]) != machine
             || Le::read_u16(&desc[10..]) != NOTE_FLAG_HOT_ENTRY
-            || Le::read_u32(&desc[20..]) != RECORD_ABI
+            || Le::read_u32(&desc[20..]) != record_abi
         {
             return Err(InvalidImage::Note);
         }
