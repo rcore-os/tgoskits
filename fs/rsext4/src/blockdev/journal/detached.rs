@@ -427,6 +427,9 @@ impl<B: ForkBlockIo> Jbd2Dev<B> {
             ));
         }
         self.ensure_no_active_edits()?;
+        if self.has_running_updates() {
+            self.ensure_recovery_published()?;
+        }
         let ticket = self.commits.next_ticket()?;
         let timestamp = Jbd2CommitTimestamp::try_from((self.clock)(self.inner._device())?)?;
         let mut device = BlockDev::new(self.inner._device().fork_io()?);
