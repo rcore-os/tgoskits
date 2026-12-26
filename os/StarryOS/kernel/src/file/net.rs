@@ -31,12 +31,13 @@ use linux_raw_sys::{
     net::{AF_INET, ifreq, net_device_flags::IFF_UP},
 };
 
-use super::{FileLike, InodeKey, Kstat, StatfsIdentity, allocate_socket_inode, link};
+use super::{AnonInodeMeta, FileLike, InodeKey, Kstat, StatfsIdentity, allocate_socket_inode, link};
 use crate::{
     Errno, StarryError, StarryResult,
     file::{IoDst, IoSrc, get_file_like},
     mm::{VmMutPtr, vm_read_slice, vm_write_slice},
     namespace::NetNamespaceView,
+    sync::Mutex,
     task::{
         UserTaskRef, current_pid_view, current_user_task,
         future::{UserWaitOutcome, block_on_user_timeout},
@@ -71,14 +72,26 @@ pub struct Socket {
     ip_domain: u32,
     async_mode: AtomicBool,
     owner: AtomicI32,
+    /// Socket inode metadata (`Socket::stat`), committed by `fchmod`/`fchown`
+    /// under one lock like Linux's `sockfs` inode under the inode lock.
+    inode_meta: Mutex<AnonInodeMeta>,
 }
 
 impl Socket {
-    pub fn new(inner: SocketInner, ip_domain: u32) -> Self {
-        Self::in_network(inner, ip_domain, NetNamespaceView::current())
+    /// Creates a socket file-like. `uid`/`gid` are the creating task's
+    /// fsuid/fsgid, mirroring how Linux `sock_alloc` initializes the sockfs
+    /// inode owner.
+    pub fn new(inner: SocketInner, ip_domain: u32, uid: u32, gid: u32) -> Self {
+        Self::in_network(inner, ip_domain, NetNamespaceView::current(), uid, gid)
     }
 
-    fn in_network(inner: SocketInner, ip_domain: u32, network: NetNamespaceView) -> Self {
+    fn in_network(
+        inner: SocketInner,
+        ip_domain: u32,
+        network: NetNamespaceView,
+        uid: u32,
+        gid: u32,
+    ) -> Self {
         Self {
             network,
             inner,
@@ -86,6 +99,7 @@ impl Socket {
             ip_domain,
             async_mode: AtomicBool::new(false),
             owner: AtomicI32::new(0),
+            inode_meta: Mutex::new(AnonInodeMeta::new(S_IFSOCK | 0o777, uid, gid)),
         }
     }
 
@@ -191,10 +205,13 @@ impl Socket {
             StarryError::WouldBlock,
             || self.inner.try_accept(),
         )?;
+        let cred = current.as_thread().cred();
         Ok(Self::in_network(
             inner,
             self.ip_domain,
             self.network.clone(),
+            cred.fsuid,
+            cred.fsgid,
         ))
     }
 
@@ -836,12 +853,30 @@ impl FileLike for Socket {
     }
 
     fn stat(&self) -> StarryResult<Kstat> {
+        let meta = self.inode_meta.lock();
         Ok(Kstat {
             ino: self.inode,
-            mode: S_IFSOCK | 0o777u32,
+            mode: meta.mode(),
+            uid: meta.uid(),
+            gid: meta.gid(),
             blksize: 4096,
             ..Default::default()
         })
+    }
+
+    fn update_inode_metadata(
+        &self,
+        mode: Option<u32>,
+        owner: Option<(Option<u32>, Option<u32>)>,
+        authorize: &dyn Fn(u32, u32, u32) -> StarryResult<()>,
+    ) -> StarryResult<()> {
+        // One lock spans authorization and the whole request: the permission
+        // decision is taken against the metadata this commit replaces, so a
+        // concurrent owner change through another shared fd cannot authorize a
+        // stale request, and a concurrent `fchmod` cannot be lost between the
+        // mode update and the owner commit.
+        let mut meta = self.inode_meta.lock();
+        meta.update_authorized(authorize, S_IFSOCK, mode, owner)
     }
 
     fn inode_key(&self) -> Option<InodeKey> {

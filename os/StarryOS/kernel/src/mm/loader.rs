@@ -1,12 +1,12 @@
 //! User address space management.
 
-use alloc::{borrow::ToOwned, collections::VecDeque, string::String, vec, vec::Vec};
+use alloc::{borrow::ToOwned, collections::VecDeque, string::String, sync::{Arc, Weak}, vec, vec::Vec};
 use core::{ffi::CStr, iter, mem::size_of};
 
 use ax_fs_ng::vfs::{CachedFile, FileBackend};
 use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr};
 use ax_runtime::hal::{mem::virt_to_phys, paging::MappingFlags};
-use axfs_ng_vfs::{Location, NodeType};
+use axfs_ng_vfs::{Location, Mountpoint, NodeType, WeakDirEntry};
 use kernel_elf_parser::{AuxEntry, AuxType, ELFHeaders, ELFHeadersBuilder, ELFParser};
 use ouroboros::self_referencing;
 use uluru::LRUCache;
@@ -292,10 +292,10 @@ fn map_elf<'a>(
     uspace: &mut AddrSpace,
     base: usize,
     entry: &'a ElfCacheEntry,
+    cache: &CachedFile,
 ) -> StarryResult<ELFParser<'a>> {
     let elf_parser =
         ELFParser::new(entry.borrow_elf(), base).map_err(|_| StarryError::InvalidData)?;
-    let cache = entry.borrow_cache();
 
     // PT_TLS init image may extend beyond the last PT_LOAD's file range.
     // This assumes the PT_TLS file data is contiguous with and immediately
@@ -395,7 +395,7 @@ fn map_elf<'a>(
                     uspace.populate_area(seg_start, seg_size, mapping_flags(seg.flags))?;
                 }
             }
-            apply_relocations(uspace, base, entry.borrow_cache(), &elf_parser.headers().ph)?;
+            apply_relocations(uspace, base, cache, &elf_parser.headers().ph)?;
         }
     }
 
@@ -680,7 +680,8 @@ fn map_elf_error(err: &'static str) -> StarryError {
 
 #[self_referencing]
 struct ElfCacheEntry {
-    cache: CachedFile,
+    mount: Weak<Mountpoint>,
+    entry: WeakDirEntry,
     data: Vec<u8>,
     #[borrows(data)]
     #[covariant]
@@ -688,13 +689,16 @@ struct ElfCacheEntry {
 }
 
 impl ElfCacheEntry {
-    fn load(loc: Location) -> StarryResult<Result<Self, Vec<u8>>> {
-        let cache = CachedFile::get_or_create(loc)?;
-
+    /// Parses an ELF header snapshot without retaining the mount. A cached
+    /// entry must not pin the mount of an executable after its processes exit;
+    /// the live Location is only compared through weak handles.
+    fn load(loc: &Location, cache: &CachedFile) -> StarryResult<Result<Self, Vec<u8>>> {
         let mut data = vec![0; 4096];
         let read = cache.read_at(&mut data[..], 0)?;
         data.truncate(read);
-        match ElfCacheEntry::try_new_or_recover::<StarryError>(cache.clone(), data, |data| {
+        let mount = Arc::downgrade(loc.mountpoint());
+        let entry = loc.entry().downgrade();
+        match ElfCacheEntry::try_new_or_recover::<StarryError>(mount, entry, data, |data| {
             let builder = ELFHeadersBuilder::new(data).map_err(map_elf_error)?;
             let range = builder.ph_range();
             if range.end as usize <= data.len() {
@@ -709,6 +713,15 @@ impl ElfCacheEntry {
             Ok(e) => Ok(Ok(e)),
             Err((_, heads)) => Ok(Err(heads.data)),
         }
+    }
+
+    fn matches(&self, loc: &Location) -> bool {
+        let (Some(mount), Some(entry)) =
+            (self.borrow_mount().upgrade(), self.borrow_entry().upgrade())
+        else {
+            return false;
+        };
+        Arc::ptr_eq(&mount, loc.mountpoint()) && entry.ptr_eq(loc.entry())
     }
 }
 
@@ -727,8 +740,9 @@ impl ElfLoader {
         loc: Location,
         cred: &Cred,
     ) -> StarryResult<LoadResult> {
-        if !self.0.touch(|e| e.borrow_cache().location().ptr_eq(&loc)) {
-            match ElfCacheEntry::load(loc)? {
+        let cache = CachedFile::get_or_create(loc.clone())?;
+        if !self.0.touch(|e| e.matches(&loc)) {
+            match ElfCacheEntry::load(&loc, &cache)? {
                 Ok(e) => {
                     self.0.insert(e);
                 }
@@ -748,7 +762,6 @@ impl ElfLoader {
             .iter()
             .find(|ph| ph.get_type() == Ok(xmas_elf::program::Type::Interp))
         {
-            let cache = entry.borrow_cache();
             let interp_len = header.file_size;
             let interp_end = header
                 .offset
@@ -776,14 +789,18 @@ impl ElfLoader {
 
         // PT_INTERP is protected while loading, but is not mm->exe_file.
         let _interpreter_access;
+        let mut interp_cache = None;
         let (elf, ldso) = if let Some(ldso) = ldso {
             let loc = crate::file::fs_snapshot(linux_raw_sys::general::AT_FDCWD)?.resolve(ldso)?;
             check_executable_access(&loc, cred)?;
             _interpreter_access = ax_fs_ng::file::ExecutableFile::acquire(loc.clone())?;
-            if !self.0.touch(|e| e.borrow_cache().location().ptr_eq(&loc)) {
-                let e = ElfCacheEntry::load(loc)?.map_err(|_| StarryError::InvalidInput)?;
+            let ldso_cache = CachedFile::get_or_create(loc.clone())?;
+            if !self.0.touch(|e| e.matches(&loc)) {
+                let e =
+                    ElfCacheEntry::load(&loc, &ldso_cache)?.map_err(|_| StarryError::InvalidInput)?;
                 self.0.insert(e);
             }
+            interp_cache = Some(ldso_cache);
 
             let mut iter = self.0.iter();
             let ldso = iter.next().unwrap();
@@ -793,17 +810,19 @@ impl ElfLoader {
             (entry, None)
         };
 
-        let elf = map_elf(uspace, uspace.base().as_usize(), elf)?;
+        let elf = map_elf(uspace, uspace.base().as_usize(), elf, &cache)?;
         let (start_data, end_data) = executable_data_layout(&elf)?;
         uspace.set_executable_data_layout(start_data, end_data)?;
-        let ldso = if ldso.is_some() {
+        let ldso = if let Some(ldso) = ldso {
             let max_end = uspace
                 .max_mapped_end()
                 .map(VirtAddr::as_usize)
                 .unwrap_or_else(|| uspace.base().as_usize());
             let interp_base = (max_end + 0x100000 - 1) & !(0x100000 - 1);
-            ldso.map(|elf| map_elf(uspace, interp_base, elf))
-                .transpose()?
+            let interp_cache = interp_cache
+                .as_ref()
+                .expect("interpreter cache was prepared");
+            Some(map_elf(uspace, interp_base, ldso, interp_cache)?)
         } else {
             None
         };

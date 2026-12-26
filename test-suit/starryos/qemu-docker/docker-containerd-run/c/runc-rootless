@@ -1,0 +1,9 @@
+#!/bin/sh
+# runc wrapper used as `ctr run --runc-binary`.
+#
+# This kernel does not implement the cgroup-v2 device controller: it refuses
+# the `bpf(2)` device family with EOPNOTSUPP instead of acknowledging a device
+# policy that never takes effect (see the kernel's ebpf/device_controller.rs).
+# Rootless runc does not program that controller, so it is the mode that matches
+# what the kernel can honour. The same choice lets docker-runc-run pass.
+exec /usr/sbin/runc --rootless true "$@"

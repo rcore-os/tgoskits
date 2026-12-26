@@ -1,5 +1,6 @@
 use alloc::{
     boxed::Box,
+    format,
     string::String,
     sync::{Arc, Weak},
 };
@@ -299,6 +300,15 @@ impl SymlinkOps for ProcMagicLink {
     fn read_link(&self) -> VfsResult<String> {
         match self.target()? {
             Target::Location(location) => {
+                // An anonymous memfd has no parent directory, so display_path
+                // cannot name it; report Linux's d_path text for shmem files.
+                let memfd_name = location
+                    .user_data()
+                    .get::<crate::file::memfd::MemfdRef>()
+                    .map(|memfd| String::from(memfd.0.name()));
+                if let Some(name) = memfd_name {
+                    return Ok(format!("/memfd:{name} (deleted)"));
+                }
                 let display = location.display_path(None)?;
                 let mut path = String::from(display.path.as_str());
                 if display.deleted {

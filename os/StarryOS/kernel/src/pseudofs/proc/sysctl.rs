@@ -308,8 +308,18 @@ const SYSCTL_MQUEUE: &[SysctlEntry] = &[
     )),
 ];
 
-const SYSCTL_NET: &[SysctlEntry] = &[sysctl_entry!("core", |fs| sysctl_dir(fs, SYSCTL_NET_CORE))];
+const SYSCTL_NET: &[SysctlEntry] = &[
+    sysctl_entry!("core", |fs| sysctl_dir(fs, SYSCTL_NET_CORE)),
+    sysctl_entry!("ipv4", |fs| sysctl_dir(fs, SYSCTL_NET_IPV4)),
+];
 const SYSCTL_NET_CORE: &[SysctlEntry] = &[sysctl_readonly!("somaxconn", "4096\n")];
+// `/proc/sys/net/ipv4/ip_forward` reports that this kernel performs no IPv4
+// forwarding. Container daemons such as dockerd read it while initialising the
+// network controller, and a missing file aborts their startup. Reporting `0`
+// is the truthful value; writes stay unsupported rather than acknowledging a
+// setting that never takes effect.
+const SYSCTL_NET_IPV4: &[SysctlEntry] =
+    &[sysctl_entry!("ip_forward", |fs| unsupported_limit_sysctl_file(fs, "0\n"))];
 
 const SYSCTL_USER: &[SysctlEntry] = &[
     sysctl_readonly!("max_user_namespaces", "65536\n"),

@@ -19,8 +19,8 @@ use linux_raw_sys::{
 use crate::{
     Errno, StarryError, StarryResult,
     file::{
-        Directory, FileLike, current_fd_table, fs_snapshot, get_file_like, resolve_at,
-        resolve_open_file, with_fs_snapshot,
+        Directory, FileLike, ResolveAtResult, current_fd_table, fs_snapshot, get_file_like,
+        resolve_at, resolve_open_file, with_fs_snapshot,
     },
     mm::{VmMutPtr, VmPtr, vm_load_path_string, vm_load_string, vm_write_slice},
     task::{Cred, UserTaskRef},
@@ -803,20 +803,20 @@ pub fn sys_fchownat(
         .map(|path| vm_load_path_string(current, path))
         .transpose()?;
     let cred = current.as_thread().cred();
-    let loc = resolve_at(dirfd, path.as_deref(), flags, &cred)?
-        .into_file()
-        .ok_or(StarryError::BadFileDescriptor)?;
 
-    loc.with_metadata_transaction(|tx| {
-        let meta = tx.metadata()?;
-
-        // Permission checks following Linux semantics:
-        // - Changing the file owner (uid) requires CAP_CHOWN.
-        // - Changing the file group (gid) without CAP_CHOWN is allowed only if
-        //   the caller owns the file and the target group is one the caller
-        //   belongs to.
-        let changing_owner = uid != -1 && uid as u32 != meta.uid;
-        let changing_group = gid != -1 && gid as u32 != meta.gid;
+    // Permission checks following Linux semantics:
+    // - Changing the file owner (uid) requires CAP_CHOWN.
+    // - Changing the file group (gid) without CAP_CHOWN is allowed only if
+    //   the caller owns the file and the target group is one the caller
+    //   belongs to.
+    //
+    // The checks run against the metadata the commit replaces: inside the
+    // inode transaction for a filesystem inode, and inside the locking update
+    // entry for an anonymous inode (Linux `chown_common` holds `inode_lock`
+    // across `setattr_prepare` and `notify_change`).
+    let authorize = |owner_uid: u32, owner_gid: u32| -> StarryResult<()> {
+        let changing_owner = uid != -1 && uid as u32 != owner_uid;
+        let changing_group = gid != -1 && gid as u32 != owner_gid;
 
         if changing_owner && !cred.has_cap_chown() {
             return Err(StarryError::OperationNotPermitted);
@@ -824,43 +824,69 @@ pub fn sys_fchownat(
 
         if changing_group && !cred.has_cap_chown() {
             // Non-root: must own the file and target group must be in our groups.
-            if cred.fsuid != meta.uid {
+            if cred.fsuid != owner_uid {
                 return Err(StarryError::OperationNotPermitted);
             }
             if !cred.in_group(gid as u32) {
                 return Err(StarryError::OperationNotPermitted);
             }
         }
+        Ok(())
+    };
 
-        let mut mode = meta.mode;
-        // Linux chown_common() semantics for clearing setuid/setgid on
-        // non-directory files:
-        //   - ATTR_KILL_SUID is set unconditionally for all non-dir chown,
-        //     regardless of whether uid/gid participates (i.e. even chown
-        //     with -1/-1 clears SUID).
-        //   - After SUID clearing adds ATTR_MODE to ia_valid, notify_change()
-        //     calls should_remove_sgid() which strips SGID on non-directory
-        //     files only when GROUP_EXEC (S_IXGRP) is set.
-        // Directories preserve SETGID (used for new-file group inheritance).
-        let is_dir = meta.node_type == NodeType::Directory;
+    let resolved = resolve_at(dirfd, path.as_deref(), flags, &cred)?;
+    // `-1` means "leave this field unchanged" (Linux chown_common): keep the
+    // request per-field so anonymous-inode metadata commits only the fields
+    // the caller actually named.
+    let requested_owner = if uid == -1 && gid == -1 {
+        None
+    } else {
+        Some((
+            (uid != -1).then_some(uid as u32),
+            (gid != -1).then_some(gid as u32),
+        ))
+    };
+    match resolved {
+        ResolveAtResult::File(loc) => loc.with_metadata_transaction(|tx| {
+            let meta = tx.metadata()?;
+            authorize(meta.uid, meta.gid)?;
 
-        if !is_dir {
-            mode.remove(NodePermission::SET_UID);
-            if mode.contains(NodePermission::GROUP_EXEC) {
-                mode.remove(NodePermission::SET_GID);
+            let mut mode = meta.mode;
+            // Linux chown_common() semantics for clearing setuid/setgid on
+            // non-directory files:
+            //   - ATTR_KILL_SUID is set unconditionally for all non-dir chown,
+            //     regardless of whether uid/gid participates (i.e. even chown
+            //     with -1/-1 clears SUID).
+            //   - After SUID clearing adds ATTR_MODE to ia_valid, notify_change()
+            //     calls should_remove_sgid() which strips SGID on non-directory
+            //     files only when GROUP_EXEC (S_IXGRP) is set.
+            // Directories preserve SETGID (used for new-file group inheritance).
+            let is_dir = meta.node_type == NodeType::Directory;
+
+            if !is_dir {
+                mode.remove(NodePermission::SET_UID);
+                if mode.contains(NodePermission::GROUP_EXEC) {
+                    mode.remove(NodePermission::SET_GID);
+                }
             }
-        }
 
-        let uid = if uid == -1 { meta.uid } else { uid as _ };
-        let gid = if gid == -1 { meta.gid } else { gid as _ };
-        tx.update(MetadataUpdate {
-            owner: Some((uid, gid)),
-            mode: Some(mode),
-            ctime: Some(current_file_time()),
-            ..Default::default()
-        })?;
-        Ok(0)
-    })
+            let uid = if uid == -1 { meta.uid } else { uid as _ };
+            let gid = if gid == -1 { meta.gid } else { gid as _ };
+            tx.update(MetadataUpdate {
+                owner: Some((uid, gid)),
+                mode: Some(mode),
+                ctime: Some(current_file_time()),
+                ..Default::default()
+            })?;
+            Ok(0)
+        }),
+        ResolveAtResult::Other(file_like) => {
+            file_like.update_inode_metadata(None, requested_owner, &|_, owner_uid, owner_gid| {
+                authorize(owner_uid, owner_gid)
+            })?;
+            Ok(0)
+        }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -873,10 +899,7 @@ pub fn sys_fchmod(current: &UserTaskRef, fd: i32, mode: u32) -> StarryResult<isi
     if file.open_flags() & O_PATH != 0 {
         return Err(StarryError::BadFileDescriptor);
     }
-    let loc = resolve_open_file(file)
-        .into_file()
-        .ok_or(StarryError::BadFileDescriptor)?;
-    chmod_location(current, loc, mode)
+    chmod_resolved(current, resolve_open_file(file), mode)
 }
 
 pub fn sys_fchmodat(
@@ -894,10 +917,30 @@ pub fn sys_fchmodat(
     // fchmodat2 requires a readable pathname even with AT_EMPTY_PATH.
     let path = vm_load_path_string(current, path)?;
 
-    let loc = resolve_at(dirfd, Some(&path), flags, &current.as_thread().cred())?
-        .into_file()
-        .ok_or(StarryError::BadFileDescriptor)?;
-    chmod_location(current, loc, mode)
+    let cred = current.as_thread().cred();
+    chmod_resolved(current, resolve_at(dirfd, Some(&path), flags, &cred)?, mode)
+}
+
+fn chmod_resolved(
+    current: &UserTaskRef,
+    resolved: ResolveAtResult,
+    mode: u32,
+) -> StarryResult<isize> {
+    match resolved {
+        ResolveAtResult::File(loc) => chmod_location(current, loc, mode),
+        ResolveAtResult::Other(file_like) => {
+            let cred = current.as_thread().cred();
+            // Only the file owner or a process with CAP_FOWNER may change mode
+            // bits; the check runs inside the locking update entry.
+            file_like.update_inode_metadata(Some(mode & 0o7777), None, &|_, owner_uid, _| {
+                if !cred.has_cap_fowner() && cred.fsuid != owner_uid {
+                    return Err(StarryError::OperationNotPermitted);
+                }
+                Ok(())
+            })?;
+            Ok(0)
+        }
+    }
 }
 
 fn chmod_location(current: &UserTaskRef, loc: Location, mode: u32) -> StarryResult<isize> {
