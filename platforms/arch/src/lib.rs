@@ -12,6 +12,8 @@ ax_plat::arch::bind_native_backend! {
 }
 
 mod cpu_diagnostics;
+#[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
+mod entry_layout;
 mod stage_one;
 
 pub mod context;

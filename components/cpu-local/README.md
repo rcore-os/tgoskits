@@ -88,7 +88,7 @@ to read the CPU remote handle, and the x86 platform uses it for local APIC state
 分配原始区域并启动处理器，`axplat-dyn` 验证布局后安装各个 `CpuAreaRef`。
 
 官方入口状态由 `ax_cpu::registers::CpuEntryState` 描述，RISC-V 另有
-`TaskEntryState`。`platforms/arch/src/local/entry.rs` 将这些类型与 `cpu-local`
+`TaskEntryState`。`platforms/arch/src/entry_layout.rs` 将这些类型与 `cpu-local`
 预留区的大小、对齐和指令立即数范围逐项核对，再根据实际布局生成隐藏的绝对链接符号。
 
 官方四种架构的后端由 `axplat-arch` 选择寄存器并调用 `ax_cpu::registers`。

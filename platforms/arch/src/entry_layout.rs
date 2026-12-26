@@ -1,4 +1,7 @@
 //! Link-time binding of CPU-owned entry state to this runtime's area layout.
+//!
+//! Hosted test binaries can retain native entry object files. These layout
+//! symbols resolve their relocations without selecting native register access.
 
 use core::mem::{align_of, size_of};
 

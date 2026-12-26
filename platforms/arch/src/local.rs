@@ -4,9 +4,6 @@ use core::{num::NonZeroUsize, ptr::NonNull};
 use ax_plat::arch::KernelTlsBase;
 use ax_plat::arch::local::{CpuLocalRegisterError, CurrentContextSource};
 
-#[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
-mod entry;
-
 core::cfg_select! {
     target_arch = "aarch64" => {
         mod aarch64;
