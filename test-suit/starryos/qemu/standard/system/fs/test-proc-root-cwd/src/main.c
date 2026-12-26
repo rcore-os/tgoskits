@@ -1150,6 +1150,594 @@ static int check_proc_continuation(void)
     return 0;
 }
 
+static int assert_cwd_matches(const char *expected, const char *context)
+{
+    char buf[PATH_MAX];
+    char cwd[PATH_MAX];
+
+    if (getcwd(cwd, sizeof(cwd)) == NULL) {
+        fprintf(stderr, "FAIL: %s: getcwd: %s\n", context, strerror(errno));
+        return -1;
+    }
+    if (strcmp(cwd, expected) != 0) {
+        fprintf(stderr, "FAIL: %s: getcwd='%s' (expected '%s')\n", context, cwd, expected);
+        return -1;
+    }
+    if (readlink_to("/proc/self/cwd", buf, sizeof(buf)) < 0) return -1;
+    if (strcmp(buf, expected) != 0) {
+        fprintf(stderr, "FAIL: %s: /proc/self/cwd -> '%s' (expected '%s')\n",
+                context, buf, expected);
+        return -1;
+    }
+    return 0;
+}
+
+struct clone_fs_args {
+    int ready_write;
+    int go_read;
+    const char *initial_dir;
+    const char *target_dir;
+};
+
+static int clone_fs_child(void *arg)
+{
+    struct clone_fs_args *ctx = arg;
+    int failed = 0;
+
+    if (assert_cwd_matches(ctx->initial_dir, "CLONE_FS child before parent fchdir") < 0) {
+        failed = 1;
+    }
+    char ready = failed ? 'F' : 'R';
+    if (write(ctx->ready_write, &ready, 1) != 1) {
+        failed = 1;
+    }
+    close(ctx->ready_write);
+
+    char go = 0;
+    if (read(ctx->go_read, &go, 1) != 1 || go != 'G') {
+        failed = 1;
+    }
+    close(ctx->go_read);
+
+    if (!failed) {
+        if (assert_cwd_matches(ctx->target_dir, "CLONE_FS child after parent fchdir") < 0) {
+            failed = 1;
+        }
+    }
+    if (!failed) {
+        struct stat st;
+        if (stat("/proc/self/cwd", &st) != 0 || !S_ISDIR(st.st_mode)) {
+            fprintf(stderr, "FAIL: stat(/proc/self/cwd) failed in CLONE_FS child: %s\n",
+                    strerror(errno));
+            failed = 1;
+        } else if (chdir("/proc/self/cwd") != 0) {
+            fprintf(stderr, "FAIL: chdir(/proc/self/cwd) failed in CLONE_FS child: %s\n",
+                    strerror(errno));
+            failed = 1;
+        }
+    }
+    return failed;
+}
+
+static int test_fchdir_clone_fs(const char *initial_dir, const char *target_dir, int target_fd)
+{
+    int ready_pipe[2] = {-1, -1};
+    int go_pipe[2] = {-1, -1};
+    unsigned char *stack = malloc(1 << 20);
+    int failed = 0;
+
+    if (!stack || pipe(ready_pipe) != 0 || pipe(go_pipe) != 0) {
+        perror("FAIL: prepare CLONE_FS fchdir test");
+        failed = 1;
+        goto cleanup;
+    }
+
+    struct clone_fs_args args = {
+        .ready_write = ready_pipe[1],
+        .go_read = go_pipe[0],
+        .initial_dir = initial_dir,
+        .target_dir = target_dir,
+    };
+
+    fflush(NULL);
+    pid_t child = clone(clone_fs_child, stack + (1 << 20), CLONE_FS | SIGCHLD, &args);
+    if (child < 0) {
+        perror("FAIL: clone(CLONE_FS | SIGCHLD)");
+        failed = 1;
+        goto cleanup;
+    }
+    close(ready_pipe[1]);
+    ready_pipe[1] = -1;
+    close(go_pipe[0]);
+    go_pipe[0] = -1;
+
+    char ready = 0;
+    if (read(ready_pipe[0], &ready, 1) != 1 || ready != 'R') {
+        fprintf(stderr, "FAIL: CLONE_FS child did not reach ready state (got '%c')\n", ready);
+        failed = 1;
+    }
+    if (!failed && syscall(SYS_fchdir, target_fd) != 0) {
+        perror("FAIL: parent fchdir during CLONE_FS test");
+        failed = 1;
+    }
+    if (!failed && assert_cwd_matches(target_dir, "parent after CLONE_FS fchdir") < 0) {
+        failed = 1;
+    }
+    if (!failed) {
+        char proc_child_cwd[64];
+        char buf[PATH_MAX];
+        snprintf(proc_child_cwd, sizeof(proc_child_cwd), "/proc/%d/cwd", (int)child);
+        if (readlink_to(proc_child_cwd, buf, sizeof(buf)) < 0) {
+            failed = 1;
+        } else if (strcmp(buf, target_dir) != 0) {
+            fprintf(stderr, "FAIL: %s -> '%s' after parent fchdir (expected '%s')\n",
+                    proc_child_cwd, buf, target_dir);
+            failed = 1;
+        }
+    }
+
+    char go = failed ? 'X' : 'G';
+    if (write(go_pipe[1], &go, 1) != 1) {
+        perror("FAIL: signal CLONE_FS child");
+        failed = 1;
+    }
+    close(go_pipe[1]);
+    go_pipe[1] = -1;
+
+    int status = 0;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "FAIL: CLONE_FS child failed after shared fchdir\n");
+        failed = 1;
+    }
+
+cleanup:
+    if (ready_pipe[0] >= 0) close(ready_pipe[0]);
+    if (ready_pipe[1] >= 0) close(ready_pipe[1]);
+    if (go_pipe[0] >= 0) close(go_pipe[0]);
+    if (go_pipe[1] >= 0) close(go_pipe[1]);
+    free(stack);
+    return failed;
+}
+
+static int test_fchdir_deleted_dir(const char *base_dir)
+{
+    char del_dir[PATH_MAX];
+    char expected[PATH_MAX + 16];
+    char buf[PATH_MAX + 16];
+    int del_fd = -1;
+    int failed = 0;
+    int exists = 0;
+
+    snprintf(del_dir, sizeof(del_dir), "%s/deleted-dir", base_dir);
+    snprintf(expected, sizeof(expected), "%s/deleted-dir (deleted)", base_dir);
+
+    if (mkdir(del_dir, 0755) != 0) {
+        perror("FAIL: mkdir deleted-dir");
+        return 1;
+    }
+    exists = 1;
+    del_fd = open(del_dir, O_RDONLY | O_DIRECTORY);
+    if (del_fd < 0) {
+        perror("FAIL: open deleted-dir");
+        failed = 1;
+        goto cleanup;
+    }
+    if (rmdir(del_dir) != 0) {
+        perror("FAIL: rmdir deleted-dir while fd open");
+        failed = 1;
+        goto cleanup;
+    }
+    exists = 0;
+    if (syscall(SYS_fchdir, del_fd) != 0) {
+        perror("FAIL: fchdir(deleted dir fd)");
+        failed = 1;
+        goto cleanup;
+    }
+    if (readlink_to("/proc/self/cwd", buf, sizeof(buf)) < 0) {
+        failed = 1;
+        goto cleanup;
+    }
+    if (strcmp(buf, expected) != 0) {
+        fprintf(stderr, "FAIL: /proc/self/cwd after rmdir+fchdir -> '%s' (expected '%s')\n",
+                buf, expected);
+        failed = 1;
+        goto cleanup;
+    }
+
+    if (mkdir(del_dir, 0755) != 0) {
+        perror("FAIL: recreate deleted-dir with same name");
+        failed = 1;
+        goto cleanup;
+    }
+    exists = 1;
+    if (readlink_to("/proc/self/cwd", buf, sizeof(buf)) < 0) {
+        failed = 1;
+        goto cleanup;
+    }
+    if (strcmp(buf, expected) != 0) {
+        fprintf(stderr,
+                "FAIL: /proc/self/cwd after recreating same name -> '%s' (expected '%s')\n",
+                buf, expected);
+        failed = 1;
+        goto cleanup;
+    }
+
+cleanup:
+    fixture_release(chdir(base_dir), "restore cwd after deleted-dir fchdir test", &failed);
+    fixture_release(close_owned(&del_fd), "close deleted-dir descriptor", &failed);
+    if (exists) {
+        fixture_release(rmdir(del_dir), "remove deleted-dir fixture", &failed);
+    }
+    return failed;
+}
+
+static int test_cwd_renamed_dir(const char *base_dir)
+{
+    char old_dir[PATH_MAX];
+    char mid_dir[PATH_MAX];
+    char new_dir[PATH_MAX];
+    char dst_parent[PATH_MAX];
+    char moved_dir[PATH_MAX];
+    char child_in_moved[PATH_MAX];
+    char child_in_new[PATH_MAX];
+    char expected_deleted[PATH_MAX + 16];
+    char buf[PATH_MAX + 16];
+    const char *live_dir = NULL;
+    const char *live_child = NULL;
+    int dst_parent_created = 0;
+    int failed = 0;
+
+    snprintf(old_dir, sizeof(old_dir), "%s/rename-old", base_dir);
+    snprintf(mid_dir, sizeof(mid_dir), "%s/rename-mid", base_dir);
+    snprintf(new_dir, sizeof(new_dir), "%s/rename-new", base_dir);
+    snprintf(dst_parent, sizeof(dst_parent), "%s/rename-dst", base_dir);
+    snprintf(moved_dir, sizeof(moved_dir), "%s/rename-dst/final", base_dir);
+    snprintf(child_in_moved, sizeof(child_in_moved), "%s/rename-dst/final/child", base_dir);
+    snprintf(child_in_new, sizeof(child_in_new), "%s/rename-new/child", base_dir);
+    snprintf(expected_deleted, sizeof(expected_deleted), "%s/rename-new (deleted)", base_dir);
+
+    if (mkdir(old_dir, 0755) != 0) {
+        perror("FAIL: prepare rename-old directory");
+        failed = 1;
+        goto cleanup;
+    }
+    live_dir = old_dir;
+    if (mkdir(dst_parent, 0755) != 0) {
+        perror("FAIL: prepare rename-dst directory");
+        failed = 1;
+        goto cleanup;
+    }
+    dst_parent_created = 1;
+    if (chdir(old_dir) != 0) {
+        perror("FAIL: chdir(old_dir)");
+        failed = 1;
+        goto cleanup;
+    }
+    if (assert_cwd_matches(old_dir, "before renaming cwd") < 0) {
+        failed = 1;
+        goto cleanup;
+    }
+    if (rename(old_dir, mid_dir) != 0) {
+        perror("FAIL: rename(old_dir, mid_dir)");
+        failed = 1;
+        goto cleanup;
+    }
+    live_dir = mid_dir;
+    if (assert_cwd_matches(mid_dir, "after first cwd rename") < 0) {
+        failed = 1;
+        goto cleanup;
+    }
+    if (rename(mid_dir, new_dir) != 0) {
+        perror("FAIL: rename(mid_dir, new_dir)");
+        failed = 1;
+        goto cleanup;
+    }
+    live_dir = new_dir;
+    if (assert_cwd_matches(new_dir, "after second cwd rename") < 0) {
+        failed = 1;
+        goto cleanup;
+    }
+    if (rename(new_dir, moved_dir) != 0) {
+        perror("FAIL: move cwd across parent directories");
+        failed = 1;
+        goto cleanup;
+    }
+    live_dir = moved_dir;
+    if (assert_cwd_matches(moved_dir, "after cross-parent cwd rename") < 0) {
+        failed = 1;
+        goto cleanup;
+    }
+
+    if (mkdir(child_in_moved, 0755) != 0) {
+        perror("FAIL: create child directory for ancestor rename");
+        failed = 1;
+        goto cleanup;
+    }
+    live_child = child_in_moved;
+    if (chdir(child_in_moved) != 0) {
+        perror("FAIL: enter child directory for ancestor rename");
+        failed = 1;
+        goto cleanup;
+    }
+    if (rename(moved_dir, new_dir) != 0) {
+        perror("FAIL: rename ancestor directory of cwd");
+        failed = 1;
+        goto cleanup;
+    }
+    live_dir = new_dir;
+    live_child = child_in_new;
+    if (assert_cwd_matches(child_in_new, "after ancestor directory rename") < 0) {
+        failed = 1;
+        goto cleanup;
+    }
+    if (chdir(new_dir) != 0 || rmdir(child_in_new) != 0) {
+        perror("FAIL: rmdir renamed cwd child directory");
+        failed = 1;
+        goto cleanup;
+    }
+    live_child = NULL;
+    if (rmdir(new_dir) != 0) {
+        perror("FAIL: rmdir renamed cwd directory");
+        failed = 1;
+        goto cleanup;
+    }
+    live_dir = NULL;
+    if (readlink_to("/proc/self/cwd", buf, sizeof(buf)) < 0) {
+        failed = 1;
+        goto cleanup;
+    }
+    if (strcmp(buf, expected_deleted) != 0) {
+        fprintf(stderr, "FAIL: /proc/self/cwd after rename+rmdir -> '%s' (expected '%s')\n",
+                buf, expected_deleted);
+        failed = 1;
+        goto cleanup;
+    }
+
+cleanup:
+    fixture_release(chdir(base_dir), "restore cwd after rename cwd test", &failed);
+    if (live_child != NULL) {
+        fixture_release(rmdir(live_child), "remove renamed cwd child fixture", &failed);
+    }
+    if (live_dir != NULL) {
+        fixture_release(rmdir(live_dir), "remove renamed cwd directory fixture", &failed);
+    }
+    if (dst_parent_created) {
+        fixture_release(rmdir(dst_parent), "remove rename destination parent fixture", &failed);
+    }
+    return failed;
+}
+
+static int test_fchdir_unprivileged_eacces(int nox_fd, int nox_path_fd, const char *expected_cwd)
+{
+    if (geteuid() == 0) {
+        if (setgid(65534) != 0 || setuid(65534) != 0) {
+            perror("FAIL: drop privileges for fchdir EACCES check");
+            return 1;
+        }
+    }
+
+    errno = 0;
+    long ret = syscall(SYS_fchdir, nox_fd);
+    int saved_errno = errno;
+    if (ret != -1 || saved_errno != EACCES) {
+        fprintf(stderr, "FAIL: fchdir(0444 dir) returned %ld errno=%d (expected -1 EACCES)\n",
+                ret, saved_errno);
+        return 1;
+    }
+
+    errno = 0;
+    ret = syscall(SYS_fchdir, nox_path_fd);
+    saved_errno = errno;
+    if (ret != -1 || saved_errno != EACCES) {
+        fprintf(stderr,
+                "FAIL: fchdir(O_PATH 0444 dir) returned %ld errno=%d (expected -1 EACCES)\n",
+                ret, saved_errno);
+        return 1;
+    }
+
+    if (assert_cwd_matches(expected_cwd, "after failed fchdir EACCES") < 0) return 1;
+    return 0;
+}
+
+static int test_fchdir(void)
+{
+    char base[PATH_MAX];
+    if (test_workspace_path(base, sizeof(base), "fchdir-XXXXXX") != 0 || mkdtemp(base) == NULL) {
+        perror("FAIL: mkdtemp for fchdir");
+        return 1;
+    }
+
+    int failed = 0;
+    int sub_created = 0;
+    int nox_created = 0;
+    int reg_created = 0;
+    int reg_fd = -1;
+    int reg_path_fd = -1;
+    int sub_fd = -1;
+    int base_path_fd = -1;
+    int nox_fd = -1;
+    int nox_path_fd = -1;
+    char sub[PATH_MAX];
+    char nox[PATH_MAX];
+    char reg[PATH_MAX];
+
+    snprintf(sub, sizeof(sub), "%s/sub", base);
+    snprintf(nox, sizeof(nox), "%s/nox", base);
+    snprintf(reg, sizeof(reg), "%s/reg", base);
+
+    if (chmod(base, 0755) != 0 || mkdir(sub, 0755) != 0) {
+        perror("FAIL: prepare fchdir base/sub directories");
+        failed = 1;
+        goto cleanup;
+    }
+    sub_created = 1;
+    if (mkdir(nox, 0444) != 0) {
+        perror("FAIL: create fchdir nox directory");
+        failed = 1;
+        goto cleanup;
+    }
+    nox_created = 1;
+    if (chmod(nox, 0444) != 0) {
+        perror("FAIL: chmod fchdir nox directory");
+        failed = 1;
+        goto cleanup;
+    }
+    reg_fd = open(reg, O_CREAT | O_RDWR, 0644);
+    if (reg_fd < 0) {
+        perror("FAIL: create fchdir test file");
+        failed = 1;
+        goto cleanup;
+    }
+    reg_created = 1;
+
+    if (assert_cwd_matches("/", "before fchdir tests") < 0) {
+        failed = 1;
+        goto cleanup;
+    }
+
+    errno = 0;
+    if (syscall(SYS_fchdir, AT_FDCWD) != -1 || errno != EBADF) {
+        fprintf(stderr, "FAIL: fchdir(AT_FDCWD) expected EBADF, got errno=%d\n", errno);
+        failed = 1;
+        goto cleanup;
+    }
+    errno = 0;
+    if (syscall(SYS_fchdir, -1) != -1 || errno != EBADF) {
+        fprintf(stderr, "FAIL: fchdir(-1) expected EBADF, got errno=%d\n", errno);
+        failed = 1;
+        goto cleanup;
+    }
+    errno = 0;
+    if (syscall(SYS_fchdir, reg_fd) != -1 || errno != ENOTDIR) {
+        fprintf(stderr, "FAIL: fchdir(regular file) expected ENOTDIR, got errno=%d\n", errno);
+        failed = 1;
+        goto cleanup;
+    }
+    reg_path_fd = open(reg, O_PATH);
+    if (reg_path_fd < 0) {
+        perror("FAIL: open regular file O_PATH");
+        failed = 1;
+        goto cleanup;
+    }
+    errno = 0;
+    if (syscall(SYS_fchdir, reg_path_fd) != -1 || errno != ENOTDIR) {
+        fprintf(stderr, "FAIL: fchdir(O_PATH regular file) expected ENOTDIR, got errno=%d\n",
+                errno);
+        failed = 1;
+        goto cleanup;
+    }
+    if (assert_cwd_matches("/", "after rejected fchdir calls") < 0) {
+        failed = 1;
+        goto cleanup;
+    }
+
+    sub_fd = open(sub, O_RDONLY | O_DIRECTORY);
+    if (sub_fd < 0) {
+        perror("FAIL: open sub directory");
+        failed = 1;
+        goto cleanup;
+    }
+    if (syscall(SYS_fchdir, sub_fd) != 0) {
+        perror("FAIL: fchdir(sub_fd)");
+        failed = 1;
+        goto cleanup;
+    }
+    if (assert_cwd_matches(sub, "after fchdir(O_RDONLY|O_DIRECTORY)") < 0) {
+        failed = 1;
+        goto cleanup;
+    }
+
+    fflush(NULL);
+    pid_t child = fork();
+    if (child == 0) {
+        _exit(assert_cwd_matches(sub, "forked child after fchdir") < 0 ? 1 : 0);
+    }
+    int status = 0;
+    if (child < 0 || waitpid(child, &status, 0) != child
+        || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "FAIL: forked child did not observe updated /proc/self/cwd\n");
+        failed = 1;
+        goto cleanup;
+    }
+
+    base_path_fd = open(base, O_PATH | O_DIRECTORY);
+    if (base_path_fd < 0) {
+        perror("FAIL: open base O_PATH|O_DIRECTORY");
+        failed = 1;
+        goto cleanup;
+    }
+    if (syscall(SYS_fchdir, base_path_fd) != 0) {
+        perror("FAIL: fchdir(O_PATH|O_DIRECTORY)");
+        failed = 1;
+        goto cleanup;
+    }
+    if (assert_cwd_matches(base, "after fchdir(O_PATH|O_DIRECTORY)") < 0) {
+        failed = 1;
+        goto cleanup;
+    }
+
+    if (test_fchdir_clone_fs(base, sub, sub_fd) != 0) {
+        failed = 1;
+        goto cleanup;
+    }
+    if (syscall(SYS_fchdir, base_path_fd) != 0) {
+        perror("FAIL: restore base cwd after CLONE_FS test");
+        failed = 1;
+        goto cleanup;
+    }
+    if (test_fchdir_deleted_dir(base) != 0) {
+        failed = 1;
+        goto cleanup;
+    }
+    if (test_cwd_renamed_dir(base) != 0) {
+        failed = 1;
+        goto cleanup;
+    }
+
+    nox_fd = open(nox, O_RDONLY | O_DIRECTORY);
+    nox_path_fd = open(nox, O_PATH | O_DIRECTORY);
+    if (nox_fd < 0 || nox_path_fd < 0) {
+        perror("FAIL: open non-executable dir for fchdir EACCES check");
+        failed = 1;
+        goto cleanup;
+    }
+
+    fflush(NULL);
+    child = fork();
+    if (child == 0) {
+        _exit(test_fchdir_unprivileged_eacces(nox_fd, nox_path_fd, base));
+    }
+    status = 0;
+    if (child < 0 || waitpid(child, &status, 0) != child
+        || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "FAIL: fchdir EACCES permission check failed\n");
+        failed = 1;
+        goto cleanup;
+    }
+    printf("INFO: fchdir validates fd/type/permission and updates /proc/self/cwd\n");
+
+cleanup:
+    fixture_release(close_owned(&nox_fd), "close fchdir nox descriptor", &failed);
+    fixture_release(close_owned(&nox_path_fd), "close fchdir nox O_PATH descriptor", &failed);
+    fixture_release(close_owned(&reg_fd), "close fchdir reg descriptor", &failed);
+    fixture_release(close_owned(&reg_path_fd), "close fchdir reg O_PATH descriptor", &failed);
+    fixture_release(close_owned(&sub_fd), "close fchdir sub descriptor", &failed);
+    fixture_release(close_owned(&base_path_fd), "close fchdir base O_PATH descriptor", &failed);
+    fixture_release(chdir("/"), "restore cwd to / after fchdir tests", &failed);
+    if (reg_created) {
+        fixture_release(unlink(reg), "remove fchdir reg fixture", &failed);
+    }
+    if (nox_created) {
+        fixture_release(chmod(nox, 0755), "restore fchdir nox mode", &failed);
+        fixture_release(rmdir(nox), "remove fchdir nox fixture", &failed);
+    }
+    if (sub_created) {
+        fixture_release(rmdir(sub), "remove fchdir sub fixture", &failed);
+    }
+    fixture_release(rmdir(base), "remove fchdir base fixture", &failed);
+    return failed;
+}
+
 int main(void)
 {
     TEST_START("test-proc-root-cwd");
@@ -1212,6 +1800,8 @@ int main(void)
     }
     printf("INFO: after chdir(/), /proc/self/cwd -> /\n");
 
+    if (test_fchdir() != 0)
+        return __cleanup_failure ? STARRY_TEST_STATUS_CLEANUP_FAILED : STARRY_TEST_STATUS_FAIL;
     if (check_magic_target_identity() || check_proc_continuation())
         return __cleanup_failure ? STARRY_TEST_STATUS_CLEANUP_FAILED : STARRY_TEST_STATUS_FAIL;
     int failed = check_hardlink_path_identity();
