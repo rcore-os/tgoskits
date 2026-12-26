@@ -19,9 +19,9 @@ cargo xtask starry app qemu -t glibc-dynamic-smoke --arch x86_64
 
 | 架构 | rootfs | 基础 7 项（glibc/proc/pthread/regex/dlopen-tls/signal/locale） | loader-advanced | LD_PRELOAD | cxx-exception | utf8-iconv |
 |------|--------|--------------------------------------------------------------|-----------------|------------|---------------|------------|
-| aarch64 | Alpine | **PASS** | 需对应交叉 `g++`/gconv 复验 | 需对应交叉 `g++`/gconv 复验 | 需对应交叉 `g++`/gconv 复验 | 需对应交叉 `g++`/gconv 复验 |
+| aarch64 | Alpine | **PASS** | 需交叉 `g++` 复验 | 需交叉 `g++` 复验 | 需交叉 `g++` 复验 | 缺目标 gconv 时 `SKIP` |
 | aarch64 | Debian | **PASS**（基础 3 项） | - | - | - | - |
-| riscv64 | Alpine | **PASS** | 需对应交叉 `g++`/gconv 复验 | 需对应交叉 `g++`/gconv 复验 | 需对应交叉 `g++`/gconv 复验 | 需对应交叉 `g++`/gconv 复验 |
+| riscv64 | Alpine | **PASS** | 需交叉 `g++` 复验 | 需交叉 `g++` 复验 | 需交叉 `g++` 复验 | 缺目标 gconv 时 `SKIP` |
 | x86_64 | Alpine | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** |
 
 成功输出示例（`x86_64` Alpine rootfs，`prebuild.sh` 已注入 `C.utf8` 与 `gconv` 数据）：
@@ -102,13 +102,13 @@ StarryOS can load glibc dynamic ELF through PT_INTERP on aarch64, riscv64, and x
 - `pthread-test.c` - pthread 测试程序
 - `regex-test.c` - regex 测试程序
 - `locale-test.c` - glibc `C` / `C.UTF-8` locale 测试程序
-- `loader-advanced-test.c` - 高级动态装载器与 `LD_PRELOAD` 测试主程序
-- `libchain_a.c` / `libchain_b.c` - `$ORIGIN` RUNPATH 两级传递依赖与构造/析构顺序共享库
-- `libmissing_sym.c` - 用于验证 `RTLD_NOW` 拒绝未解析符号的共享库
-- `libnodelete.c` - 不被其他库依赖的独立共享库，用于验证 `RTLD_NODELETE` 在 `dlclose` 后保持加载与状态
-- `libpreload_hook.c` - 用于验证 `LD_PRELOAD` 劫持与 `dlsym(RTLD_NEXT, ...)` 透传的共享库
+- `../dynamic-smoke-common/loader-advanced-test.c` - 跨 libc 共享高级动态装载器与 `LD_PRELOAD` 测试主程序（编译期以 `-DADV_LIB_DIR_DEFAULT="/usr/lib/glibc-adv"` 指定默认库目录）
+- `../dynamic-smoke-common/libchain_a.c` / `../dynamic-smoke-common/libchain_b.c` - 跨 libc 共享 `$ORIGIN` RUNPATH 两级传递依赖与构造/析构顺序共享库
+- `../dynamic-smoke-common/libmissing_sym.c` - 跨 libc 共享 `RTLD_NOW` 拒绝未解析符号测试库
+- `../dynamic-smoke-common/libnodelete.c` - 跨 libc 共享独立共享库，用于验证 `RTLD_NODELETE` 在 `dlclose` 后保持加载与状态
+- `../dynamic-smoke-common/libpreload_hook.c` - 跨 libc 共享 `LD_PRELOAD` 劫持与 `dlsym(RTLD_NEXT, ...)` 透传测试库
 - `cxx-plug.hpp` / `libcxxplug.cpp` / `cxx-exception-test.cpp` - 跨 `.so` C++ 异常、RTTI 与 `std::exception_ptr` 测试
-- `utf8-iconv-test.c` - 真实 `C.UTF-8` locale 与 glibc `gconv` (`UTF-16.so`) `iconv` 测试
+- `utf8-iconv-test.c` - 真实 `C.UTF-8` locale 与 glibc `gconv` (`UTF-16.so`) `iconv` 测试（仅当目标 `C.utf8` 与 `gconv/UTF-16.so` 均存在时安装并执行，否则输出 `UTF8_ICONV_TEST_SKIPPED`）
 - `../dynamic-smoke-common/libdynplug.c` - 跨 libc 共享动态库源码（编译为 `/usr/lib/libglibc-dynplug.so`）
 - `../dynamic-smoke-common/dlopen-tls-test.c` - 跨 libc 共享 dlopen/TLS/线程测试源码
 - `../dynamic-smoke-common/signal-test.c` - 跨 libc 共享信号与备用栈测试源码
@@ -130,12 +130,14 @@ StarryOS can load glibc dynamic ELF through PT_INTERP on aarch64, riscv64, and x
 | `readelf` / `install` | `binutils`、`coreutils` |
 | `qemu-system-aarch64` / `qemu-system-riscv64` / `qemu-system-x86_64` | QEMU 系统模拟 |
 
-> 说明：若在预构建容器内运行（`TGOSKITS_PREBUILT_CONTAINER=1`），`prebuild.sh` 不会尝试调用 `apt-get`，缺失目标 `gcc`/`g++`/`readelf`/`install` 时会直接报错退出；同理，若宿主机/sysroot 缺少 `C.utf8` 目录或 `gconv/UTF-16.so` 也会立即中止构建。
+> 说明：
+> - 若在预构建容器内运行（`TGOSKITS_PREBUILT_CONTAINER=1`），`prebuild.sh` 不会尝试调用 `apt-get`，缺失目标 `gcc`/`g++`/`readelf`/`install` 时会直接报错退出。
+> - Debian/Ubuntu 的交叉包（如 `libc6-arm64-cross`、`libc6-riscv64-cross`）默认不含目标架构 `gconv` 模块；当目标 `C.utf8` 目录或 `gconv/UTF-16.so` 不可用时，`prebuild.sh` 不会中断，而是跳过安装 `/usr/bin/utf8-iconv-test`，运行脚本打印 `UTF8_ICONV_TEST_SKIPPED: target C.utf8 or gconv module unavailable`，其余 10 项测试照常运行。
 
 ## 已知配置要求
 
 | 架构 | 特殊要求 |
 |------|----------|
-| aarch64 | QEMU 需要 `-append root=/dev/nvme0n1`；需提前就绪 `g++-aarch64-linux-gnu`、`C.utf8` 与对应 `gconv/UTF-16.so` |
-| riscv64 | 不需要 `-append`，kernel 自动检测；需提前就绪 `g++-riscv64-linux-gnu`、`C.utf8` 与对应 `gconv/UTF-16.so` |
-| x86_64 | 需要 `-cpu max`，`to_bin=false`，不需要 `-append`；需提前就绪 `g++-x86-64-linux-gnu`、`C.utf8` 与对应 `gconv/UTF-16.so` |
+| aarch64 | QEMU 需要 `-append root=/dev/nvme0n1`；需提前就绪 `g++-aarch64-linux-gnu`；缺目标 `gconv/UTF-16.so` 时自动跳过 `utf8-iconv-test` |
+| riscv64 | 不需要 `-append`，kernel 自动检测；需提前就绪 `g++-riscv64-linux-gnu`；缺目标 `gconv/UTF-16.so` 时自动跳过 `utf8-iconv-test` |
+| x86_64 | 需要 `-cpu max`，`uefi = true` 与 `to_bin = true`（UEFI handoff），不需要 `-append`；宿主机具备 `C.utf8` 与 `gconv/UTF-16.so` 时全 11 项均执行 |

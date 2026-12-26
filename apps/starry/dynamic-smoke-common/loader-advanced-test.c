@@ -72,7 +72,7 @@ static int phdr_cb(struct dl_phdr_info *info, size_t size, void *data)
     const char *name = info->dlpi_name ? info->dlpi_name : "";
     if (idx == 0 && (name[0] == '\0' || strstr(name, "loader-advanced-test"))) {
         seen->main_ok = 1;
-    } else if (strstr(name, "libc.so") || strstr(name, "libc.musl")) {
+    } else if (strstr(name, "libc.so") || strstr(name, "libc.musl") || strstr(name, "ld-musl")) {
         seen->libc_ok = 1;
     } else if (strstr(name, "libchain_a.so")) {
         seen->chain_a_ok = 1;
@@ -104,9 +104,13 @@ int main(int argc, char **argv)
         return run_preload_check();
     }
 
+#ifndef ADV_LIB_DIR_DEFAULT
+#define ADV_LIB_DIR_DEFAULT "/usr/lib/glibc-adv"
+#endif
+
     const char *lib_dir = getenv("ADV_LIB_DIR");
     if (!lib_dir || !lib_dir[0]) {
-        lib_dir = "/usr/lib/glibc-adv";
+        lib_dir = ADV_LIB_DIR_DEFAULT;
     }
 
     char path_a[512];
@@ -118,7 +122,7 @@ int main(int argc, char **argv)
     snprintf(path_missing, sizeof(path_missing), "%s/libmissing_sym.so", lib_dir);
     snprintf(path_nodelete, sizeof(path_nodelete), "%s/libnodelete.so", lib_dir);
 
-    /* 1. dlopen(NULL, RTLD_NOW) + -rdynamic */
+    /* 1. dlopen(NULL, RTLD_NOW) + --export-dynamic */
     void *self_h = dlopen(NULL, RTLD_NOW);
     if (!self_h) {
         FAIL("dlopen(NULL) failed: %s", dlerror());
@@ -303,7 +307,6 @@ int main(int argc, char **argv)
     if (nr <= 0) {
         FAIL("empty atfork child report");
     }
-    /* prepare: LIFO (A -> B -> H); parent/child: FIFO (H -> B -> A) */
     const char *expected_parent = "A_PREP;B_PREP;H_PREP;H_PAR;B_PAR;A_PAR;";
     const char *expected_child = "A_PREP;B_PREP;H_PREP;H_CHD;B_CHD;A_CHD;|119|1";
     if (strcmp(get_atfork(), expected_parent) != 0) {

@@ -88,14 +88,15 @@ CXX="${GCC_PREFIX}-g++"
 "$CC" -o "$build_dir/locale-test" "$app_dir/locale-test.c"
 
 # Advanced dynamic loader, $ORIGIN multi-level chain, LD_PRELOAD/RTLD_NEXT, and pthread_atfork
-"$CC" -Wall -Wextra -Werror -fPIC -shared -o "$build_dir/libchain_b.so" "$app_dir/libchain_b.c" -lpthread
+"$CC" -Wall -Wextra -Werror -fPIC -shared -o "$build_dir/libchain_b.so" "$common_dir/libchain_b.c" -lpthread
 "$CC" -Wall -Wextra -Werror -fPIC -shared \
-    "$app_dir/libchain_a.c" -L"$build_dir" -lchain_b -Wl,-rpath,'$ORIGIN' -lpthread \
+    "$common_dir/libchain_a.c" -L"$build_dir" -lchain_b -Wl,-rpath,'$ORIGIN' -lpthread \
     -o "$build_dir/libchain_a.so"
-"$CC" -Wall -Wextra -Werror -fPIC -shared -o "$build_dir/libmissing_sym.so" "$app_dir/libmissing_sym.c"
-"$CC" -Wall -Wextra -Werror -fPIC -shared -o "$build_dir/libnodelete.so" "$app_dir/libnodelete.c"
-"$CC" -Wall -Wextra -Werror -fPIC -shared -o "$build_dir/libpreload_hook.so" "$app_dir/libpreload_hook.c" -ldl
-"$CC" -Wall -Wextra -Werror -rdynamic -o "$build_dir/loader-advanced-test" "$app_dir/loader-advanced-test.c" -ldl -lpthread
+"$CC" -Wall -Wextra -Werror -fPIC -shared -o "$build_dir/libmissing_sym.so" "$common_dir/libmissing_sym.c"
+"$CC" -Wall -Wextra -Werror -fPIC -shared -o "$build_dir/libnodelete.so" "$common_dir/libnodelete.c"
+"$CC" -Wall -Wextra -Werror -fPIC -shared -o "$build_dir/libpreload_hook.so" "$common_dir/libpreload_hook.c" -ldl
+"$CC" -Wall -Wextra -Werror -rdynamic '-DADV_LIB_DIR_DEFAULT="/usr/lib/glibc-adv"' \
+    -o "$build_dir/loader-advanced-test" "$common_dir/loader-advanced-test.c" -ldl -lpthread
 
 # C++ cross-.so exception unwinding and RTTI
 "$CXX" -std=c++17 -Wall -Wextra -Werror -fPIC -shared -o "$build_dir/libcxxplug.so" "$app_dir/libcxxplug.cpp"
@@ -134,7 +135,6 @@ install -Dm0755 "$build_dir/signal-test" "$overlay_dir/usr/bin/signal-test"
 install -Dm0755 "$build_dir/locale-test" "$overlay_dir/usr/bin/locale-test"
 install -Dm0755 "$build_dir/loader-advanced-test" "$overlay_dir/usr/bin/loader-advanced-test"
 install -Dm0755 "$build_dir/cxx-exception-test" "$overlay_dir/usr/bin/cxx-exception-test"
-install -Dm0755 "$build_dir/utf8-iconv-test" "$overlay_dir/usr/bin/utf8-iconv-test"
 install -Dm0755 "$app_dir/glibc-dynamic-smoke.sh" "$overlay_dir/usr/bin/glibc-dynamic-smoke.sh"
 
 install -Dm0755 "$build_dir/libchain_b.so" "$overlay_dir/usr/lib/glibc-adv/libchain_b.so"
@@ -150,7 +150,7 @@ install -Dm0755 "$LIBC" "$overlay_dir/lib/libc.so.6"
 install -Dm0755 "$LIBSTDCXX" "$overlay_dir/lib/libstdc++.so.6"
 install -Dm0755 "$LIBGCC_S" "$overlay_dir/lib/libgcc_s.so.1"
 
-# Install C.utf8 locale data for real UTF-8 locale checks
+# Install C.utf8 locale data when available for real UTF-8 locale checks
 LOCALE_SRC=""
 for cand in "$SYSROOT/usr/lib/locale/C.utf8" "/usr/lib/locale/C.utf8"; do
     if [[ -d "$cand" ]]; then
@@ -158,14 +158,14 @@ for cand in "$SYSROOT/usr/lib/locale/C.utf8" "/usr/lib/locale/C.utf8"; do
         break
     fi
 done
-if [[ -z "$LOCALE_SRC" ]]; then
-    echo "ERROR: C.utf8 locale directory not found" >&2
-    exit 1
+if [[ -n "$LOCALE_SRC" ]]; then
+    mkdir -p "$overlay_dir/usr/lib/locale"
+    cp -a "$LOCALE_SRC" "$overlay_dir/usr/lib/locale/C.utf8"
 fi
-mkdir -p "$overlay_dir/usr/lib/locale"
-cp -a "$LOCALE_SRC" "$overlay_dir/usr/lib/locale/C.utf8"
 
-# Install glibc gconv modules needed by iconv_open("UTF-16LE", "UTF-8")
+# Install glibc gconv modules needed by iconv_open("UTF-16LE", "UTF-8").
+# Debian/Ubuntu libc6-*-cross packages for non-host architectures do not ship
+# gconv modules; gate utf8-iconv-test cleanly instead of failing prebuild.
 GCONV_SRC=""
 LIBC_DIR="$(cd "$(dirname "$LIBC")" && pwd)"
 for cand in "$LIBC_DIR/gconv" "/usr/lib/${GCC_PREFIX}/gconv"; do
@@ -174,12 +174,13 @@ for cand in "$LIBC_DIR/gconv" "/usr/lib/${GCC_PREFIX}/gconv"; do
         break
     fi
 done
-if [[ -z "$GCONV_SRC" ]]; then
-    echo "ERROR: glibc gconv directory with UTF-16.so not found" >&2
-    exit 1
+if [[ -n "$LOCALE_SRC" && -n "$GCONV_SRC" ]]; then
+    GCONV_DST="$overlay_dir/usr/lib/${GCC_PREFIX}/gconv"
+    mkdir -p "$GCONV_DST"
+    install -Dm0644 "$GCONV_SRC/gconv-modules" "$GCONV_DST/gconv-modules"
+    [[ -f "$GCONV_SRC/gconv-modules.cache" ]] && install -Dm0644 "$GCONV_SRC/gconv-modules.cache" "$GCONV_DST/gconv-modules.cache"
+    install -Dm0755 "$GCONV_SRC/UTF-16.so" "$GCONV_DST/UTF-16.so"
+    install -Dm0755 "$build_dir/utf8-iconv-test" "$overlay_dir/usr/bin/utf8-iconv-test"
+else
+    echo "NOTE: skipping utf8-iconv-test for $STARRY_ARCH (target C.utf8 or gconv/UTF-16.so unavailable)"
 fi
-GCONV_DST="$overlay_dir/usr/lib/${GCC_PREFIX}/gconv"
-mkdir -p "$GCONV_DST"
-install -Dm0644 "$GCONV_SRC/gconv-modules" "$GCONV_DST/gconv-modules"
-[[ -f "$GCONV_SRC/gconv-modules.cache" ]] && install -Dm0644 "$GCONV_SRC/gconv-modules.cache" "$GCONV_DST/gconv-modules.cache"
-install -Dm0755 "$GCONV_SRC/UTF-16.so" "$GCONV_DST/UTF-16.so"

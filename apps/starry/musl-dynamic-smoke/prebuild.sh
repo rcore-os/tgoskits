@@ -150,38 +150,39 @@ build_musl_exe "$build_dir/locale-test" "$app_dir/locale-test.c"
 
 # Advanced dynamic loader, $ORIGIN multi-level chain, LD_PRELOAD/RTLD_NEXT, and pthread_atfork
 $CC $CC_FLAGS -Wall -Wextra -Werror -fPIC -shared \
-    "$app_dir/libchain_b.c" \
+    "$common_dir/libchain_b.c" \
     -L"$sysroot/usr/lib" \
     "$sysroot/usr/lib/crti.o" -lc "$sysroot/usr/lib/crtn.o" \
     -o "$build_dir/libchain_b.so"
 
 $CC $CC_FLAGS -Wall -Wextra -Werror -fPIC -shared \
-    "$app_dir/libchain_a.c" \
+    "$common_dir/libchain_a.c" \
     -L"$build_dir" -lchain_b -Wl,-rpath,'$ORIGIN' \
     -L"$sysroot/usr/lib" \
     "$sysroot/usr/lib/crti.o" -lc "$sysroot/usr/lib/crtn.o" \
     -o "$build_dir/libchain_a.so"
 
 $CC $CC_FLAGS -Wall -Wextra -Werror -fPIC -shared \
-    "$app_dir/libmissing_sym.c" \
+    "$common_dir/libmissing_sym.c" \
     -L"$sysroot/usr/lib" \
     "$sysroot/usr/lib/crti.o" -lc "$sysroot/usr/lib/crtn.o" \
     -o "$build_dir/libmissing_sym.so"
 
 $CC $CC_FLAGS -Wall -Wextra -Werror -fPIC -shared \
-    "$app_dir/libnodelete.c" \
+    "$common_dir/libnodelete.c" \
     -L"$sysroot/usr/lib" \
     "$sysroot/usr/lib/crti.o" -lc "$sysroot/usr/lib/crtn.o" \
     -o "$build_dir/libnodelete.so"
 
 $CC $CC_FLAGS -Wall -Wextra -Werror -fPIC -shared \
-    "$app_dir/libpreload_hook.c" \
+    "$common_dir/libpreload_hook.c" \
     -L"$sysroot/usr/lib" \
     "$sysroot/usr/lib/crti.o" -lc "$sysroot/usr/lib/crtn.o" \
     -o "$build_dir/libpreload_hook.so"
 
 $CC $CC_FLAGS -Wall -Wextra -Werror -fPIE -pie -Wl,--export-dynamic \
-    "$app_dir/loader-advanced-test.c" \
+    '-DADV_LIB_DIR_DEFAULT="/usr/lib/musl-adv"' \
+    "$common_dir/loader-advanced-test.c" \
     -L"$sysroot/usr/lib" \
     -Wl,--library-path="$sysroot/usr/lib" \
     "$sysroot/usr/lib/Scrt1.o" \

@@ -52,6 +52,8 @@ DYNAMIC_MUSL_TEST_DONE RC=0
 - `../dynamic-smoke-common/libdynplug.c` - 跨 libc 共享动态库源码（编译为 `/usr/lib/libdynplug.so`）
 - `../dynamic-smoke-common/dlopen-tls-test.c` - 跨 libc 共享 dlopen/TLS/线程测试源码
 - `../dynamic-smoke-common/signal-test.c` - 跨 libc 共享信号与备用栈测试源码
+- `../dynamic-smoke-common/loader-advanced-test.c` - 跨 libc 共享高级动态装载器与 `LD_PRELOAD` 测试主程序（编译期以 `-DADV_LIB_DIR_DEFAULT="/usr/lib/musl-adv"` 指定默认库目录）
+- `../dynamic-smoke-common/libchain_a.c` / `../dynamic-smoke-common/libchain_b.c` / `../dynamic-smoke-common/libmissing_sym.c` / `../dynamic-smoke-common/libnodelete.c` / `../dynamic-smoke-common/libpreload_hook.c` - 跨 libc 共享高级装载器辅助库（编译安装至 `/usr/lib/musl-adv/`）
 - `prebuild.sh` - 交叉编译并安装到 overlay（在临时目录构建）
 - `dynamic-test.sh` - QEMU 内运行的测试脚本（逐项校验 `RC`，全部通过才输出 `DYNAMIC_MUSL_TEST_DONE RC=0`）
 - `qemu-aarch64.toml` / `qemu-loongarch64.toml` / `qemu-riscv64.toml` / `qemu-x86_64.toml` - QEMU 运行配置
@@ -85,7 +87,7 @@ No missing syscall or loader blocker observed.
 2. **loongarch64 使用独立软浮点配置**：使用 `build-loongarch64-unknown-none-softfloat.toml` 与 `qemu-loongarch64.toml`，由 `qemu-system-loongarch64` 启动并自动检测 NVMe 根设备。
 3. **riscv64/x86_64 不需要 `-append`**：kernel 自动检测 NVMe 根设备。
 4. **x86_64 需要 `-cpu max`**：否则 SSE4.2 指令导致 SIGILL。
-5. **x86_64 `to_bin = false`**：x86_64 使用 ELF 直接运行，不转 binary。
+5. **x86_64 `uefi = true` 与 `to_bin = true`**：x86_64 通过 UEFI handoff 启动，由构建流程产出二进制镜像交由 OVMF 引导。
 6. **需要 build config**：必须包含 `ax-driver/nvme` 等驱动特性。
 7. **prebuild.sh 必须安装 `dynamic-test.sh`**：除了编译产物，还需安装运行脚本到 overlay。
 8. **riscv64 lld 需要 `--strip-debug`**：musl CRT 对象包含 lld 不支持的 RISC-V debug relocation。
