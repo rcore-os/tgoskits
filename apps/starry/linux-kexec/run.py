@@ -264,14 +264,23 @@ def main() -> int:
             "-append",
             f"earlycon console={spec['console']} rdinit=/init panic=1",
         ]
-        result = subprocess.run(
-            qemu_cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            timeout=args.timeout,
-            check=False,
-        )
+        try:
+            result = subprocess.run(
+                qemu_cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=args.timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as error:
+            for stream, output in ((sys.stdout, error.stdout), (sys.stderr, error.stderr)):
+                if isinstance(output, bytes):
+                    output = output.decode(errors="replace")
+                if output is not None:
+                    stream.write(output)
+                    stream.flush()
+            raise
         sys.stdout.write(result.stdout)
         if result.returncode != 0:
             raise RuntimeError(f"QEMU exited with status {result.returncode}")
