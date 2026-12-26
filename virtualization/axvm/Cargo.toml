@@ -46,6 +46,7 @@ required-features = ["axtest", "tls"]
 rt-trace = ["ax-std/rt-trace", "arm_vgic/rt-trace"]
 host-fs = ["dep:ax-driver"]
 host-test = [
+    "ax-percpu/host-test",
     "ax-plat/host-test",
     "ax-std/host-test",
     "axdevice/host-test",

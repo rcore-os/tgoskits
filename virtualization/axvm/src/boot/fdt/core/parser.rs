@@ -1439,6 +1439,15 @@ mod tests {
     };
     use crate::config::{AxVMConfig, AxVMConfigParams, PhysCpuList};
 
+    #[cfg(all(
+        feature = "host-test",
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    ))]
+    fn initialize_single_cpu_host() {
+        ax_percpu::host_test::initialize(core::num::NonZeroU32::MIN)
+            .expect("initialize the shared one-CPU host layout");
+    }
+
     #[test]
     fn root_baseline_whitelists_guest_storage_scmi_clocks() {
         let _guard = crate::native_power::test_serial_guard();
@@ -1668,6 +1677,8 @@ mod tests {
         }
         #[cfg(target_arch = "aarch64")]
         let supplied = {
+            #[cfg(feature = "host-test")]
+            initialize_single_cpu_host();
             let mut vm = storage_vm();
             // Apply the same PCI bridge exclusions as the generated root baseline.
             for path in vm_cfg.excluded_devices().iter().flatten() {
@@ -3975,6 +3986,8 @@ mod tests {
     fn provided_guest_dtb_cannot_hide_host_interrupt_controller_ranges() {
         use crate::layout::{GuestOwnedRegion, VmRegionKind, build_address_layout};
 
+        #[cfg(feature = "host-test")]
+        initialize_single_cpu_host();
         let host_dtb = fdt_with_selectable_and_machine_owned_devices();
         let mut guest_fdt = Fdt::from_bytes(&host_dtb).unwrap();
         guest_fdt.remove_by_path("/interrupt-controller@d000000");
