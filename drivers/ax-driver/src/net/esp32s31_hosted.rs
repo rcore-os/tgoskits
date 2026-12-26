@@ -15,9 +15,9 @@ use crate::net::PlatformDeviceNet;
 
 const SHM_SIZE: usize = 0xd000;
 const DOORBELL_SIZE: usize = 8;
-const CLIC_INPUT_MIN: u32 = 16;
-const CLIC_INPUT_MAX: u32 = 48;
-const INTMATRIX_WORDS: u32 = 0x800 / 4;
+// Must match the interrupt-matrix route programmed by somehal for ESP32-S31.
+const EXPECTED_CLIC_INPUT: u32 = 35;
+const EXPECTED_MATRIX_SOURCE: u32 = 67;
 const CPU_LOCAL_IRQ_DOMAIN: IrqDomainId = IrqDomainId(u16::MAX);
 const IRQ_TYPE_LEVEL_HIGH: u32 = 4;
 
@@ -77,6 +77,7 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         shm.as_ptr() as usize,
         doorbell.as_ptr() as usize,
         irq_source,
+        axklib::time::monotonic_nanos,
     );
     let wifi = EspHostedDevice::new(options)
         .map_err(|error| OnProbeError::other(alloc::format!("[wifi] probe failed: {error}")))?;
@@ -108,14 +109,10 @@ fn parse_interrupts(info: &rdrive::register::FdtInfo<'_>) -> Result<(u32, u32), 
     let matrix_source = cells
         .next()
         .ok_or_else(|| OnProbeError::other("[wifi] missing interrupt-matrix source cell"))?;
-    if !(CLIC_INPUT_MIN..CLIC_INPUT_MAX).contains(&clic_input) {
+    if clic_input != EXPECTED_CLIC_INPUT || matrix_source != EXPECTED_MATRIX_SOURCE {
         return Err(OnProbeError::other(format!(
-            "[wifi] CLIC input {clic_input} is outside {CLIC_INPUT_MIN}..{CLIC_INPUT_MAX}"
-        )));
-    }
-    if matrix_source >= INTMATRIX_WORDS {
-        return Err(OnProbeError::other(format!(
-            "[wifi] interrupt-matrix source {matrix_source} is out of range"
+            "[wifi] interrupt route {clic_input}/{matrix_source} disagrees with somehal route \
+             {EXPECTED_CLIC_INPUT}/{EXPECTED_MATRIX_SOURCE}"
         )));
     }
     if let Some(trigger) = cells.next()

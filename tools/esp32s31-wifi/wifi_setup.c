@@ -475,3 +475,24 @@ __asm__(
     "    ecall\n");
 
 #endif
+
+#ifdef WIFI_SETUP_HOST_TEST
+/* cc -DWIFI_SETUP_HOST_TEST tools/esp32s31-wifi/wifi_setup.c -o wifi_setup_test */
+int main(void) {
+    static const uint8_t expected[WPA2_PMK_SIZE] = {
+        0xf4, 0x2c, 0x6f, 0xc5, 0x2d, 0xf0, 0xeb, 0xef,
+        0x9e, 0xbb, 0x4b, 0x90, 0xb3, 0x8a, 0x5f, 0x90,
+        0x2e, 0x83, 0xfe, 0x1b, 0x13, 0x5a, 0x70, 0xe2,
+        0x3a, 0xed, 0x76, 0x2e, 0x97, 0x10, 0xa1, 0x2e,
+    };
+    uint8_t pmk[WPA2_PMK_SIZE];
+    pbkdf2_sha1_pmk((const uint8_t *)"password", 8, (const uint8_t *)"IEEE", 4,
+                    pmk);
+    for (size_t i = 0; i < WPA2_PMK_SIZE; i++) {
+        if (pmk[i] != expected[i]) {
+            return 1;
+        }
+    }
+    return 0;
+}
+#endif

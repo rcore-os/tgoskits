@@ -92,6 +92,7 @@ pub enum WpaError {
 
 pub enum HandshakeAction {
     SendM2(Vec<u8>),
+    RetransmitM4(Vec<u8>),
     InstallKeys(HandshakeKeys),
 }
 
@@ -138,6 +139,12 @@ struct EapolKey<'a> {
     key_data: &'a [u8],
 }
 
+struct DerivedReply {
+    replay_counter: [u8; 8],
+    mic: [u8; MIC_LENGTH],
+    m4: Vec<u8>,
+}
+
 pub struct Wpa2Handshake {
     state: HandshakeState,
     pmk: [u8; PMK_LENGTH],
@@ -147,6 +154,7 @@ pub struct Wpa2Handshake {
     authenticator: [u8; 6],
     supplicant: [u8; 6],
     replay_counter: [u8; 8],
+    derived: Option<DerivedReply>,
 }
 
 impl Drop for Wpa2Handshake {
@@ -174,6 +182,7 @@ impl Wpa2Handshake {
             authenticator,
             supplicant,
             replay_counter: [0; 8],
+            derived: None,
         }
     }
 
@@ -220,7 +229,13 @@ impl Wpa2Handshake {
     }
 
     fn process_m3(&mut self, key: EapolKey<'_>, frame: &[u8]) -> Result<HandshakeAction, WpaError> {
-        if self.state != HandshakeState::AwaitM3 || key.key_info != M3_KEY_INFO {
+        if key.key_info != M3_KEY_INFO {
+            return Err(WpaError::InvalidState);
+        }
+        if self.state == HandshakeState::KeysDerived {
+            return self.retransmit_m4(key, frame);
+        }
+        if self.state != HandshakeState::AwaitM3 {
             return Err(WpaError::InvalidState);
         }
         if key.replay_counter <= self.replay_counter || key.nonce != self.anonce {
@@ -254,12 +269,32 @@ impl Wpa2Handshake {
         let mic = compute_mic(&ptk.kck, &m4);
         m4[MIC_OFFSET..MIC_OFFSET + MIC_LENGTH].copy_from_slice(&mic);
         self.state = HandshakeState::KeysDerived;
+        self.derived = Some(DerivedReply {
+            replay_counter: key.replay_counter,
+            mic: key.mic,
+            m4: m4.clone(),
+        });
         Ok(HandshakeAction::InstallKeys(HandshakeKeys {
             m4,
             temporal_key: ptk.tk,
             group_key,
             group_key_index,
         }))
+    }
+
+    fn retransmit_m4(&self, key: EapolKey<'_>, frame: &[u8]) -> Result<HandshakeAction, WpaError> {
+        let derived = self.derived.as_ref().ok_or(WpaError::InvalidState)?;
+        if key.replay_counter != derived.replay_counter || key.nonce != self.anonce {
+            return Err(WpaError::ReplayCounter);
+        }
+        let ptk = self.ptk.as_ref().ok_or(WpaError::InvalidState)?;
+        let mut authenticated = frame.to_vec();
+        authenticated[MIC_OFFSET..MIC_OFFSET + MIC_LENGTH].fill(0);
+        let computed = compute_mic(&ptk.kck, &authenticated);
+        if computed.ct_eq(&key.mic).unwrap_u8() != 1 || key.mic != derived.mic {
+            return Err(WpaError::Mic);
+        }
+        Ok(HandshakeAction::RetransmitM4(derived.m4.clone()))
     }
 }
 
@@ -477,7 +512,9 @@ mod tests {
         );
         let m2 = match handshake.process(&m1).unwrap() {
             HandshakeAction::SendM2(frame) => frame,
-            HandshakeAction::InstallKeys(_) => panic!("M1 must produce M2"),
+            HandshakeAction::InstallKeys(_) | HandshakeAction::RetransmitM4(_) => {
+                panic!("M1 must produce M2")
+            }
         };
         (handshake, anonce, m2)
     }
@@ -530,7 +567,9 @@ mod tests {
         bytes[32..].copy_from_slice(&ptk.tk);
         assert_eq!(
             bytes,
-            decode("85c98eca56145629359ac8830bb66a59c5562d473fddcb4eee9ce4de54e1cb1a12cdd4448325c84079abcd76b1b89f8f")
+            decode(
+                "85c98eca56145629359ac8830bb66a59c5562d473fddcb4eee9ce4de54e1cb1a12cdd4448325c84079abcd76b1b89f8f"
+            )
         );
     }
 
@@ -588,7 +627,9 @@ mod tests {
 
         let keys = match handshake.process(&m3).unwrap() {
             HandshakeAction::InstallKeys(keys) => keys,
-            HandshakeAction::SendM2(_) => panic!("M3 must produce key installation"),
+            HandshakeAction::SendM2(_) | HandshakeAction::RetransmitM4(_) => {
+                panic!("M3 must produce key installation")
+            }
         };
         assert_eq!(keys.temporal_key, expected_tk);
         assert_eq!(keys.group_key, (0x10..=0x1f).collect::<Vec<_>>());
@@ -632,10 +673,37 @@ mod tests {
 
         let repeated_m2 = match handshake.process(&repeated_m1).unwrap() {
             HandshakeAction::SendM2(frame) => frame,
-            HandshakeAction::InstallKeys(_) => panic!("repeated M1 must retransmit M2"),
+            HandshakeAction::InstallKeys(_) | HandshakeAction::RetransmitM4(_) => {
+                panic!("repeated M1 must retransmit M2")
+            }
         };
 
         assert_eq!(repeated_m2, first_m2);
+    }
+
+    #[test]
+    fn repeated_m3_retransmits_identical_m4() {
+        let (mut handshake, anonce, _) = handshake_after_m1();
+        let m3 = m3_with_rsn(&handshake, &anonce, &RSN_IE_CCMP_PSK);
+        let first_m4 = match handshake.process(&m3).unwrap() {
+            HandshakeAction::InstallKeys(keys) => keys.m4.clone(),
+            HandshakeAction::SendM2(_) | HandshakeAction::RetransmitM4(_) => {
+                panic!("M3 must install keys")
+            }
+        };
+
+        let repeated_m4 = match handshake.process(&m3).unwrap() {
+            HandshakeAction::RetransmitM4(frame) => frame,
+            HandshakeAction::SendM2(_) | HandshakeAction::InstallKeys(_) => {
+                panic!("repeated M3 must retransmit M4")
+            }
+        };
+
+        assert_eq!(repeated_m4, first_m4);
+
+        let mut modified = m3;
+        modified[MIC_OFFSET] ^= 1;
+        assert_eq!(handshake.process(&modified).err(), Some(WpaError::Mic));
     }
 
     #[test]

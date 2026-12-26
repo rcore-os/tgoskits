@@ -25,6 +25,8 @@ pub const SHM_TO_HOST_DATA: usize = 0x5000;
 pub const SHM_TO_HOST_SIZE: usize = 0x8000;
 
 pub const SHM_REQ_READY_REPLAY: u32 = 1 << 0;
+/// Firmware receive-frame limit used when the boot event omits its RX size.
+pub const DEFAULT_RX_BUF_SIZE: u32 = 8192;
 
 pub const DOORBELL_FROM_CPU_1: usize = 0x0;
 pub const DOORBELL_FROM_CPU_2: usize = 0x4;

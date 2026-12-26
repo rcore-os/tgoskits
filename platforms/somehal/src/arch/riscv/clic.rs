@@ -22,6 +22,8 @@ const CLIC_CTL_MAX: u8 = 0xff;
 /// External input without an interrupt-matrix source; software sets its IP.
 /// Local input 1 accepts IP writes but does not arbitrate on this revision.
 const CLIC_IPI_INPUT: usize = 16;
+const CLIC_EXT_MIN: usize = 16;
+const CLIC_EXT_MAX: usize = 48;
 
 /// ESP32-S31 interrupt matrix: one block per hart, routed source per word.
 const S31_INTMATRIX_BASE: usize = 0x2058_5000;
@@ -34,6 +36,8 @@ const S31_UART0_INPUT: usize = 32;
 /// ESP-Hosted shared-memory doorbell from hart 0: matrix source 67, CLIC input 35.
 const S31_HOSTED_SOURCE: usize = 67;
 const S31_HOSTED_INPUT: usize = 35;
+const _: () = assert!(S31_HOSTED_SOURCE < S31_INTMATRIX_STRIDE / core::mem::size_of::<u32>());
+const _: () = assert!(S31_HOSTED_INPUT >= CLIC_EXT_MIN && S31_HOSTED_INPUT < CLIC_EXT_MAX);
 
 static S_BASE: AtomicUsize = AtomicUsize::new(0);
 

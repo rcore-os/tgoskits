@@ -14,5 +14,5 @@ mod shm;
 mod spin;
 mod state;
 
-pub use device::{Core, DRIVER_NAME, EspHostedDevice, EspHostedOptions};
+pub use device::{DRIVER_NAME, EspHostedDevice, EspHostedOptions};
 pub use state::EspError;

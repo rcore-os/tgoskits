@@ -9,32 +9,23 @@ use alloc::{vec, vec::Vec};
 use core::sync::atomic::{Ordering, fence};
 
 use crate::protocol::{
-    DOORBELL_FROM_CPU_1, PAYLOAD_HEADER_LEN, SHM_CTRL, SHM_HEAD_OFF, SHM_HOST_REQ_OFF, SHM_MAGIC,
-    SHM_MAGIC_OFF, SHM_REQ_READY_REPLAY, SHM_SIZE, SHM_TAIL_OFF, SHM_TO_FW_CTRL, SHM_TO_FW_DATA,
-    SHM_TO_FW_SIZE, SHM_TO_HOST_CTRL, SHM_TO_HOST_DATA, SHM_TO_HOST_SIZE, SHM_VERSION,
-    SHM_VERSION_OFF, SHM_WAIT_OFF, frame_checksum,
+    DEFAULT_RX_BUF_SIZE, DOORBELL_FROM_CPU_1, PAYLOAD_HEADER_LEN, SHM_CTRL, SHM_HEAD_OFF,
+    SHM_HOST_REQ_OFF, SHM_MAGIC, SHM_MAGIC_OFF, SHM_REQ_READY_REPLAY, SHM_SIZE, SHM_TAIL_OFF,
+    SHM_TO_FW_CTRL, SHM_TO_FW_DATA, SHM_TO_FW_SIZE, SHM_TO_HOST_CTRL, SHM_TO_HOST_DATA,
+    SHM_TO_HOST_SIZE, SHM_VERSION, SHM_VERSION_OFF, SHM_WAIT_OFF, frame_checksum,
 };
 
 const _: () = assert!(SHM_SIZE == 0xd000);
 const TO_HOST_SIZE: u32 = SHM_TO_HOST_SIZE as u32;
 const TO_FW_SIZE: u32 = SHM_TO_FW_SIZE as u32;
-const MAX_FRAME_LEN: usize = SHM_TO_FW_SIZE - 4;
+const RING_MAX_FRAME_LEN: usize = SHM_TO_FW_SIZE - 4;
+const DEFAULT_MAX_FRAME_LEN: usize = DEFAULT_RX_BUF_SIZE as usize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShmError {
     InvalidMagic(u32),
     UnsupportedVersion(u32),
     RingCorrupt,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TransportStats {
-    pub tx_frames: u64,
-    pub tx_bytes: u64,
-    pub tx_full: u64,
-    pub rx_frames: u64,
-    pub rx_bytes: u64,
-    pub bad_records: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,7 +46,7 @@ pub struct ShmTransport {
     doorbell: usize,
     rx_tail: u32,
     checksum_enabled: bool,
-    pub stats: TransportStats,
+    max_frame_len: usize,
 }
 
 impl ShmTransport {
@@ -80,7 +71,7 @@ impl ShmTransport {
             doorbell,
             rx_tail,
             checksum_enabled: false,
-            stats: TransportStats::default(),
+            max_frame_len: DEFAULT_MAX_FRAME_LEN,
         })
     }
 
@@ -122,9 +113,18 @@ impl ShmTransport {
         self.checksum_enabled
     }
 
+    /// Tightens the outbound frame limit to the firmware RX buffer size.
+    pub fn set_rx_buf_size(&mut self, rx_buf_size: u32) {
+        self.max_frame_len = (rx_buf_size as usize).min(RING_MAX_FRAME_LEN);
+    }
+
+    pub fn max_frame_len(&self) -> usize {
+        self.max_frame_len
+    }
+
     /// Pushes one complete outer frame to the firmware ring.
     pub fn push_frame(&mut self, frame: &[u8]) -> PushResult {
-        if frame.len() > MAX_FRAME_LEN {
+        if frame.len() > self.max_frame_len {
             return PushResult::TooLarge;
         }
         let checksummed;
@@ -147,7 +147,6 @@ impl ShmTransport {
             let tail = self.read32(SHM_TO_FW_CTRL + SHM_TAIL_OFF);
             let used = head.wrapping_sub(tail);
             if used > TO_FW_SIZE || need > TO_FW_SIZE - used {
-                self.stats.tx_full += 1;
                 return PushResult::Full;
             }
         }
@@ -172,8 +171,6 @@ impl ShmTransport {
         if kicked {
             self.ring_firmware();
         }
-        self.stats.tx_frames += 1;
-        self.stats.tx_bytes += frame.len() as u64;
         PushResult::Pushed { kicked }
     }
 
@@ -267,22 +264,19 @@ impl ShmTransport {
         fence(Ordering::SeqCst);
         self.write32(SHM_TO_HOST_CTRL + SHM_TAIL_OFF, new_tail);
         fence(Ordering::SeqCst);
-        self.notify_wait_cleared(TO_HOST_SIZE);
-        self.stats.rx_frames += 1;
-        self.stats.rx_bytes += len as u64;
+        self.notify_wait_cleared();
         Ok(Some(frame))
     }
 
     fn bad_record(&mut self, head: u32) {
-        self.stats.bad_records += 1;
         self.rx_tail = head;
         fence(Ordering::SeqCst);
         self.write32(SHM_TO_HOST_CTRL + SHM_TAIL_OFF, head);
         fence(Ordering::SeqCst);
-        self.notify_wait_cleared(TO_HOST_SIZE);
+        self.notify_wait_cleared();
     }
 
-    fn notify_wait_cleared(&self, _size: u32) {
+    fn notify_wait_cleared(&self) {
         if self.read32(SHM_TO_HOST_CTRL + SHM_WAIT_OFF) != 0 {
             self.write32(SHM_TO_HOST_CTRL + SHM_WAIT_OFF, 0);
             fence(Ordering::SeqCst);
@@ -304,7 +298,7 @@ unsafe fn write32_raw(address: usize, value: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{PKT_DATA, build_frame};
+    use crate::protocol::{DEFAULT_RX_BUF_SIZE, PAYLOAD_HEADER_LEN, PKT_DATA, build_frame};
 
     struct Harness {
         shm: Vec<u32>,
@@ -318,7 +312,7 @@ mod tests {
             let base = shm.as_mut_ptr() as usize;
             let magic = SHM_MAGIC.to_le_bytes();
             let version = SHM_VERSION.to_le_bytes();
-            let mut bytes = unsafe { core::slice::from_raw_parts_mut(base as *mut u8, 16) };
+            let bytes = unsafe { core::slice::from_raw_parts_mut(base as *mut u8, 16) };
             bytes[..4].copy_from_slice(&magic);
             bytes[4..8].copy_from_slice(&version);
             let mut doorbell = vec![0u32; 2];
@@ -338,6 +332,18 @@ mod tests {
         fn read_word(&self, offset: usize) -> u32 {
             unsafe { read32_raw(self.shm.as_ptr() as usize + offset) }
         }
+
+        fn mirror_fw_record_to_host(&mut self, fw_pos: u32, len: usize) {
+            let base = self.shm.as_ptr() as usize;
+            for i in 0..len {
+                let from = SHM_TO_FW_DATA + ((fw_pos as usize + i) & (SHM_TO_FW_SIZE - 1));
+                let to = SHM_TO_HOST_DATA + i;
+                let value = unsafe { *(base as *const u8).add(from) };
+                unsafe { *((base as *mut u8).add(to)) = value };
+            }
+            self.write_word(SHM_TO_HOST_CTRL + SHM_HEAD_OFF, len as u32);
+            self.transport.rx_tail = 0;
+        }
     }
 
     #[test]
@@ -349,6 +355,7 @@ mod tests {
             PushResult::Pushed { kicked: true }
         );
         assert_eq!(h.doorbell[0], 1);
+        h.mirror_fw_record_to_host(0, record_len(frame.len()));
         assert_eq!(
             h.transport.pop_frame().unwrap(),
             Some(frame),
@@ -364,26 +371,42 @@ mod tests {
         // frame must split both its length word and payload across the wrap.
         let start = TO_FW_SIZE - 3;
         h.write_word(SHM_TO_FW_CTRL + SHM_HEAD_OFF, start);
-        h.write_word(SHM_TO_FW_CTRL + SHM_TAIL_OFF, 0);
+        h.write_word(SHM_TO_FW_CTRL + SHM_TAIL_OFF, start);
         let frame = build_frame(0, 0, PKT_DATA, b"wrap-boundary-payload");
         assert!(matches!(
             h.transport.push_frame(&frame),
             PushResult::Pushed { .. }
         ));
-        h.write_word(SHM_TO_HOST_CTRL + SHM_HEAD_OFF, 0);
         // Copy the record bytes from the firmware ring into the host ring in
         // the same wrapped layout and read them back.
-        let base = h.shm.as_ptr() as usize;
-        let record = record_len(frame.len());
-        for i in 0..record {
-            let from = (SHM_TO_FW_DATA + ((start as usize + i) & (SHM_TO_FW_SIZE - 1))) as usize;
-            let to = SHM_TO_HOST_DATA + i;
-            let value = unsafe { *(base as *const u8).add(from) };
-            unsafe { *((base as *mut u8).add(to)) = value };
-        }
-        h.write_word(SHM_TO_HOST_CTRL + SHM_HEAD_OFF, record as u32);
-        h.transport.rx_tail = 0;
+        h.mirror_fw_record_to_host(start, record_len(frame.len()));
         assert_eq!(h.transport.pop_frame().unwrap(), Some(frame));
+    }
+
+    #[test]
+    fn push_frame_enforces_firmware_rx_buf_size() {
+        let mut h = Harness::new();
+        let max_payload = DEFAULT_RX_BUF_SIZE as usize - PAYLOAD_HEADER_LEN;
+        let max_frame = build_frame(0, 0, PKT_DATA, &vec![0u8; max_payload]);
+        assert_eq!(max_frame.len(), DEFAULT_RX_BUF_SIZE as usize);
+        assert!(matches!(
+            h.transport.push_frame(&max_frame),
+            PushResult::Pushed { .. }
+        ));
+        let over_frame = build_frame(0, 0, PKT_DATA, &vec![0u8; max_payload + 1]);
+        assert_eq!(over_frame.len(), DEFAULT_RX_BUF_SIZE as usize + 1);
+        assert_eq!(h.transport.push_frame(&over_frame), PushResult::TooLarge);
+
+        let mut h = Harness::new();
+        h.transport.set_rx_buf_size(4096);
+        let fit_payload = 4096 - PAYLOAD_HEADER_LEN;
+        let fit_frame = build_frame(0, 0, PKT_DATA, &vec![0u8; fit_payload]);
+        assert!(matches!(
+            h.transport.push_frame(&fit_frame),
+            PushResult::Pushed { .. }
+        ));
+        let over_frame = build_frame(0, 0, PKT_DATA, &vec![0u8; fit_payload + 1]);
+        assert_eq!(h.transport.push_frame(&over_frame), PushResult::TooLarge);
     }
 
     #[test]
@@ -409,7 +432,6 @@ mod tests {
             32,
             "tail must skip the corrupt record"
         );
-        assert_eq!(h.transport.stats.bad_records, 1);
     }
 
     #[test]

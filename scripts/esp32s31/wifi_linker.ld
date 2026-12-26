@@ -1,7 +1,8 @@
 ENTRY(_start)
 PHDRS
 {
-    image PT_LOAD FILEHDR PHDRS FLAGS(5);
+    text PT_LOAD FILEHDR PHDRS FLAGS(5);
+    data PT_LOAD FLAGS(6);
 }
 SECTIONS
 {
@@ -10,16 +11,17 @@ SECTIONS
         *(.text.entry)
         *(.text .text.*)
         *(.rodata .rodata.*)
-    } :image
+    } :text
+    . = ALIGN(0x1000);
     .data : {
         *(.data .data.*)
         *(.sdata .sdata.*)
-    } :image
+    } :data
     .bss : {
         *(.bss .bss.*)
         *(.sbss .sbss.*)
         *(COMMON)
-    } :image
+    } :data
     /DISCARD/ : {
         *(.riscv.attributes)
         *(.comment)
