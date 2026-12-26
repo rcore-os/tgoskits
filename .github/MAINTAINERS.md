@@ -26,9 +26,9 @@ M: @ZCShou
 R: @ZCShou
 F: .github/
 F: tests/system/
-F: scripts/
+F: tools/
 F: docs/
-F: net/
+F: components/net/
 K: CI, tests, `tests/system`, QEMU runner, rootfs, distro, `axbuild`, repo maintenance, docs, release, workflow
 
 ## x86 Virtualization, Filesystem, Guest Communication, And Scheduling
@@ -38,7 +38,7 @@ R: @Josen-B
 F: components/arch/ax-cpu/src/arch/x86_64/virtualization/
 F: components/virtualization/axvm/src/arch/x86_64/
 F: components/virtualization/x86_vlapic/
-F: fs/
+F: components/fs/
 F: components/runtime/axsched/
 K: x86_64 virtualization, VMX, SVM, VMCS, VMCB, Linux/UEFI guest boot, PIT handling, IVC/HVC, guest communication, FreeRTOS/Zephyr guest, host-fs, `axfs-ng-vfs`, `rsext4`, ext4, `axsched`, `BaseScheduler`, FIFO/RR/CFS, `sched-rr`, `sched-cfs`
 
@@ -68,9 +68,9 @@ K: SD/MMC, SDHCI, DWMMC, `sdmmc`, `k230-sdhci`, `rockchip-sdhci`, `starfive-jh71
 
 M: @bullhh
 R: @bullhh
-F: memory/
+F: components/memory/
 F: components/memory/ax-mm/
-F: kernels/arceos/modules/axalloc/
+F: components/memory/ax-alloc/
 F: components/virtualization/axaddrspace/
 F: components/virtualization/axvm/src/layout.rs
 F: components/arch/ax-cpu/src/arch/x86_64/paging/

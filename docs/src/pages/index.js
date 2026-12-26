@@ -377,7 +377,7 @@ function ArchitectureSection() {
   ];
 
   const notes = [
-    { title: '职责分层与实际依赖', desc: '四层用于解释代码应该放在哪里、允许依赖谁，不是严格的 Cargo 拓扑。例如 axvm 依赖 ArceOS 的运行时服务，部分领域组件之间也存在直接依赖；评估改动影响时，应核对直接依赖与 feature 条件，而不是只看目录层级。' },
+    { title: '职责分层与实际依赖', desc: '四层用于解释代码应该放在哪里、允许依赖谁，不是严格的 Cargo 拓扑。例如 axvm 依赖共享的运行时服务，部分领域组件之间也存在直接依赖；评估改动影响时，应核对直接依赖与 feature 条件，而不是只看目录层级。' },
     { title: '水平切分的复用边界', desc: '同一层的 crate 通过 trait 或能力接口解耦，系统以组合方式获取能力，而不是通过继承或全局单例；新的系统集成需求应落在接口层，而不是扩散到具体实现。' },
     { title: '副作用止于边界', desc: 'MMIO、DMA、IRQ、固件与调度能力只通过显式 API 跨层传递，避免组件内部隐式访问硬件。能力契约可以隔离大部分系统与平台差异，但具体耦合仍需按组件逐一审查。' },
   ];
@@ -443,16 +443,16 @@ function ComponentWorkspaceSection() {
 function SystemsSection() {
   const systems = [
     { id: 'arceos', accent: 'accent-arceos', name: 'ArceOS', subtitle: '组件化 Unikernel',
-      desc: '应用、运行时与内核模块在编译期通过 Cargo feature 装配，只链接被选中的内存、任务、文件和网络能力；它同时是示例应用平台和其他两套系统的共享基础。',
-      layers: [['Rust / C 应用'], ['ax-std', 'ax-libc'], ['API · runtime · 共享组件']], foundation: 'HAL · 平台与设备',
+      desc: '应用、运行时与内核模块在编译期通过 Cargo feature 装配，只链接被选中的内存、任务、文件和网络能力。',
+      layers: [['Rust / C 应用'], ['ax-std', 'ax-libc'], ['API · runtime · 共享组件']], foundation: '平台与设备',
       items: ['编译期组件装配', '共享运行时与硬件抽象'] },
     { id: 'axvisor', accent: 'accent-axvisor', name: 'AxVisor', subtitle: 'Type-I Hypervisor',
-      desc: '在 ArceOS 运行时之上组合虚拟机、客户机地址空间与虚拟设备，通过板级配置和 VM 配置描述 Guest 的资源与设备，并在 shell 或控制平面中管理其生命周期。',
-      layers: [['Guest 01', 'Guest 02'], ['AxvmManager · axvm'], ['vCPU', '地址空间', '虚拟设备']], foundation: 'ArceOS · 宿主平台',
+      desc: '在 共享运行时之上组合虚拟机、客户机地址空间与虚拟设备，通过板级配置和 VM 配置描述 Guest 的资源与设备，并在 shell 或控制平面中管理其生命周期。',
+      layers: [['Guest 01', 'Guest 02'], ['AxvmManager · axvm'], ['vCPU', '地址空间', '虚拟设备']], foundation: '共享运行时 · 宿主平台',
       items: ['客户机资源与生命周期管理', '多架构虚拟化组件'] },
     { id: 'starry', accent: 'accent-starry', name: 'Starry', subtitle: 'Linux 兼容操作系统',
-      desc: '在 ArceOS 基础设施之上实现 Linux 兼容的进程、syscall、文件系统与 rootfs 语义，使未修改的 Linux 用户态程序可以直接运行在共享组件提供的底层机制之上。',
-      layers: [['Linux 用户态 · Rootfs'], ['starry · syscall'], ['进程 / 信号', '内存 / 文件']], foundation: 'ArceOS · 共享组件与平台',
+      desc: '在 共享组件之上实现 Linux 兼容的进程、syscall、文件系统与 rootfs 语义，使未修改的 Linux 用户态程序可以直接运行在共享组件提供的底层机制之上。',
+      layers: [['Linux 用户态 · Rootfs'], ['starry · syscall'], ['进程 / 信号', '内存 / 文件']], foundation: '共享组件与平台',
       items: ['Linux 用户态接口兼容', '进程与资源管理语义'] },
   ];
 
@@ -462,7 +462,7 @@ function SystemsSection() {
       className="section-shell--systems"
       eyebrow="Systems"
       title="面向不同运行目标的三套系统"
-      description="三套系统各自维护启动入口、配置集合、运行时语义和测试套件，同时复用同一批组件与 ArceOS 基础能力。每张卡片自下而上展示该系统的复用基础、实现主体和运行目标。"
+      description="平台选择内核库，生成最终可执行程序。三个内核复用相同的运行时和硬件接口。每张卡片自下而上展示该系统的复用基础、实现主体和运行目标。"
     >
       <SystemsDiagram systems={systems} />
     </SectionShell>

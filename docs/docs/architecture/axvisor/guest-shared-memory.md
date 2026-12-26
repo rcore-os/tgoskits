@@ -374,7 +374,7 @@ bar2_cache = "non-cacheable"
 
 上述最小 raw 配置适用于第 4 章内容为 `ping` 的短记录示例。多远端通信需另建一组，或将原组所有端点统一切换至 lane 配置；同一组不得混用两种配置。
 
-**示例：四端 lane 配置。** 以下片段来自[四端用例清单](https://github.com/rcore-os/tgoskits/blob/dev/test-suit/axvisor/qemu/aarch64/ivshmem-mix/configs/peer-0.toml)，其余端点的 `peer_id` 分别为 `1`、`2`、`3`。
+**示例：四端 lane 配置。** 以下片段来自[四端用例清单](https://github.com/rcore-os/tgoskits/blob/dev/tests/system/axvisor/qemu/aarch64/ivshmem-mix/configs/peer-0.toml)，其余端点的 `peer_id` 分别为 `1`、`2`、`3`。
 
 ```toml
 [[devices.virtual]]
@@ -434,15 +434,15 @@ Starry 的[会话层](https://github.com/rcore-os/tgoskits/blob/dev/kernels/star
 
 ### 6.5 验证用例
 
-在仓库根目录可用以下命令选择 QEMU 用例：smoke 面向基本发布与订阅，mesh 面向 `99` 个 ArceOS 客户机的两两消息和确认，[mix](https://github.com/rcore-os/tgoskits/blob/dev/test-suit/axvisor/qemu/aarch64/ivshmem-mix/README.md) 面向 ArceOS、Zephyr、Starry、Linux 四端的两两通信。
+在仓库根目录可用以下命令选择 QEMU 用例：smoke 面向基本发布与订阅，mesh 面向 `99` 个 ArceOS 客户机的两两消息和确认，[mix](https://github.com/rcore-os/tgoskits/blob/dev/tests/system/axvisor/qemu/aarch64/ivshmem-mix/README.md) 面向 ArceOS、Zephyr、Starry、Linux 四端的两两通信。
 
 下表按用例列出拓扑、覆盖点与仓库根目录命令的选择项。这些是验证入口，不是运行结果。
 
 | 用例 | 拓扑 | 用例覆盖点 | 命令选择项 |
 | --- | --- | --- | --- |
-| [QEMU smoke](https://github.com/rcore-os/tgoskits/blob/dev/test-suit/axvisor/qemu/aarch64/ivshmem-smoke/README.md) | 两个 ArceOS 客户机、raw 配对 | `48 B` 请求和应答、最后一条消息、关闭后重新打开检查。 | `--test-case qemu/aarch64/ivshmem-smoke` |
-| [QEMU mesh](https://github.com/rcore-os/tgoskits/blob/dev/test-suit/axvisor/qemu/aarch64/ivshmem-mesh/tests/ivshmem-mesh.toml) | 99 个 ArceOS 客户机 | 各端完成与 98 个远端的消息和确认；不等于验证 100 端上限。 | `--test-case qemu/aarch64/ivshmem-mesh` |
-| [QEMU mix](https://github.com/rcore-os/tgoskits/blob/dev/test-suit/axvisor/qemu/aarch64/ivshmem-mix/tests/ivshmem-mix.toml) | 四类客户机各一个 | 各端与三个远端通信；Starry 另有权限断言。 | `--test-case qemu/aarch64/ivshmem-mix` |
+| [QEMU smoke](https://github.com/rcore-os/tgoskits/blob/dev/tests/system/axvisor/qemu/aarch64/ivshmem-smoke/README.md) | 两个 ArceOS 客户机、raw 配对 | `48 B` 请求和应答、最后一条消息、关闭后重新打开检查。 | `--test-case qemu/aarch64/ivshmem-smoke` |
+| [QEMU mesh](https://github.com/rcore-os/tgoskits/blob/dev/tests/system/axvisor/qemu/aarch64/ivshmem-mesh/tests/ivshmem-mesh.toml) | 99 个 ArceOS 客户机 | 各端完成与 98 个远端的消息和确认；不等于验证 100 端上限。 | `--test-case qemu/aarch64/ivshmem-mesh` |
+| [QEMU mix](https://github.com/rcore-os/tgoskits/blob/dev/tests/system/axvisor/qemu/aarch64/ivshmem-mix/tests/ivshmem-mix.toml) | 四类客户机各一个 | 各端与三个远端通信；Starry 另有权限断言。 | `--test-case qemu/aarch64/ivshmem-mix` |
 | Orange Pi 5 Plus 板卡基准 | Linux 发起，Zephyr 暂存并回显 | 共享载荷往返，Linux 做完整内容校验。 | `--board orangepi-5-plus --test-case ivshmem-benchmark` |
 
 smoke 和 mesh 从当前检出的工作树构建 ArceOS；mix 的 ArceOS 端也从当前检出的工作树构建，另外三个客户机使用由测试工具取得的预制镜像包（managed bundle）。

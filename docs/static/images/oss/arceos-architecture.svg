@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 920" role="img">
-<title>ArceOS 组件装配架构</title><desc>Rust 与 C 应用通过用户库、API 和运行时组合共享服务，HAL 与平台契约连接硬件。图示表示职责与典型能力调用，不是逐包依赖清单。</desc>
+<title>ArceOS 组件装配架构</title><desc>Rust 与 C 应用通过用户库、API 和运行时组合共享服务，平台通过 ax-plat 接入硬件。图示表示职责与典型能力调用，不是逐包依赖清单。</desc>
 <rect x="1" y="1" width="1098" height="918" rx="24" fill="var(--os-diagram-bg, #f7f9fb)" stroke="var(--os-diagram-border, #d7e2e9)"/>
 <g font-family="system-ui, sans-serif" fill="var(--os-diagram-text, #263d4a)">
 <text x="40" y="42" font-size="26" font-weight="650" text-anchor="start">ArceOS · 按需装配的 Unikernel</text>
@@ -62,7 +62,7 @@
 </g>
 <path d="M550 698V716m-6-8 6 8 6-8" fill="none" stroke="var(--os-diagram-arrow, #779bab)" stroke-width="2"/>
 <g><rect x="40.0" y="727" width="1020.0" height="80" rx="12" fill="var(--os-diagram-accent-bg, #e6f4ee)" stroke="var(--os-accent, #0f766e)" stroke-width="1.5"/>
-<text x="550.0" y="757" font-size="22" font-weight="650" text-anchor="middle">ax-hal / ax-plat</text>
+<text x="550.0" y="757" font-size="22" font-weight="650" text-anchor="middle">ax-plat / axplat-dyn</text>
 <text x="550.0" y="786" font-size="17" font-weight="400" text-anchor="middle">CPU · 中断 · 时钟 · 内存与平台资源</text>
 </g>
 <path d="M550 808V826m-6-8 6 8 6-8" fill="none" stroke="var(--os-diagram-arrow, #779bab)" stroke-width="2"/>

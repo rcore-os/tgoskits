@@ -62,7 +62,7 @@ Release-plz 通过关联 PR 的分支前缀识别发布 PR，仓库使用默认�
 | 例外软件包 | 默认检查无法运行的原因 |
 | --- | --- |
 | `arm-gic-driver` | 历史基线 `0.17.13` 的宿主 rustdoc 仍依赖 AArch64；`0.18.1` 已统一暴露接口并在内部选择目标操作 |
-| `ax-cpu`、`ax-hal`、`axplat-dyn`、`ax-runtime`、`ax-std` | 默认功能并集同时启用互斥的 `tls` 和 `uspace`；应分别检查合法组合 |
+| `ax-cpu`、`axplat-dyn`、`ax-runtime`、`ax-std` | 默认功能并集同时启用互斥的 `tls` 和 `uspace`；应分别检查合法组合 |
 | `x86_vcpu` | 历史基线 `0.6.2` 的递归调试类型超出解析限制；`0.7.1` 已将指令与事件拦截位图改为内部 `bitflags` |
 | `ax-posix-api`、`ax-libc`、`axvm` | 已发布的 `ax-posix-api 0.5.34` 缺少仓库外构建所需的 `src/ctypes_gen.rs` |
 | `axbuild`、`axvisor` | 已发布的 `axbuild 0.5.3` 引用了包外的 review-bench 素材，Axvisor 宿主入口依赖它 |

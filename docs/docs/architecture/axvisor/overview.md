@@ -283,4 +283,4 @@ Shell 命令的状态约束：
 
 ## VM 间共享内存通信
 
-在 AArch64 客户机清单中添加 `ivshmem-pci` 端点，同一 `group_id` 的客户机各用一个 `peer_id`。客户机通过 PCI 枚举端点，在 BAR2 中写自己的输出区、读对端的输出区，通过 BAR0 门铃通知对端。AxVisor 可经虚拟 ITS 投递 MSI-X，客户机也可轮询共享环。四端用例展示了 ArceOS、Zephyr、Starry 和 Linux 如何加入同一组。[客户机配置](./guest-configuration.md) · [四端用例](https://github.com/rcore-os/tgoskits/tree/dev/test-suit/axvisor/qemu/aarch64/ivshmem-mix)
+在 AArch64 客户机清单中添加 `ivshmem-pci` 端点，同一 `group_id` 的客户机各用一个 `peer_id`。客户机通过 PCI 枚举端点，在 BAR2 中写自己的输出区、读对端的输出区，通过 BAR0 门铃通知对端。AxVisor 可经虚拟 ITS 投递 MSI-X，客户机也可轮询共享环。四端用例展示了 ArceOS、Zephyr、Starry 和 Linux 如何加入同一组。[客户机配置](./guest-configuration.md) · [四端用例](https://github.com/rcore-os/tgoskits/tree/dev/tests/system/axvisor/qemu/aarch64/ivshmem-mix)

@@ -221,7 +221,7 @@ lpi_id
 
 ### 3.6 共享内存设备示例
 
-四端 QEMU 用例在每台客户机的清单中各声明一个 `ivshmem-pci` 端点。四端使用同一 `group_id`、`max_peers` 和 `output_size`，分别取 `peer_id` 0 至 3。以下是 ArceOS 客户机的设备条目，PCI 地址和 MSI-X 由设备图规划。[完整清单](https://github.com/rcore-os/tgoskits/blob/dev/test-suit/axvisor/qemu/aarch64/ivshmem-mix/configs/peer-0.toml)
+四端 QEMU 用例在每台客户机的清单中各声明一个 `ivshmem-pci` 端点。四端使用同一 `group_id`、`max_peers` 和 `output_size`，分别取 `peer_id` 0 至 3。以下是 ArceOS 客户机的设备条目，PCI 地址和 MSI-X 由设备图规划。[完整清单](https://github.com/rcore-os/tgoskits/blob/dev/tests/system/axvisor/qemu/aarch64/ivshmem-mix/configs/peer-0.toml)
 
 ```toml
 [[devices.virtual]]

@@ -58,7 +58,7 @@ sidebar_label: "检查机制总览"
 
 默认 CI 的 `Test with std` job 会通过 `cargo xtask test` 运行 `ax-task` 的
 `host-test` profile，并精确校验 task 初始化、timer 与 `might_sleep` 测试确实被发现；
-`ax-hal` 的 `host-test` profile 同样校验 IRQ entry 测试集合。IRQ 与多任务调度已是
+`ax-irq` 的 `host-test` profile 同样校验 IRQ entry 测试集合。IRQ 与多任务调度已是
 基础能力，不再维护 no-IRQ 或单任务 host profile。host-test dummy 不代表真实平台；
 真实 IRQ context 的 QEMU 回归仍由对应系统测试覆盖。
 
@@ -217,7 +217,7 @@ Target 在 QEMU 中直接输出 AXBT map 解析后的函数名和 `file:line`；
 主要实现：`components/diagnostics/axbacktrace/src/lib.rs`、
 `tools/axbuild/src/build/symbol_map.rs`。
 
-## 6. [`lockdep` 锁依赖检查](https://github.com/rcore-os/tgoskits/blob/dev/test-suit/arceos/rust/task/lockdep/README.md)
+## 6. [`lockdep` 锁依赖检查](https://github.com/rcore-os/tgoskits/blob/dev/tests/system/arceos/rust/task/lockdep/README.md)
 
 `lockdep` 用来检查锁使用是否违反依赖关系，是当前几类机制中最完整的运行时锁检查框架。
 
@@ -254,7 +254,7 @@ held-lock stack。lock class 与 lock instance 仍分别表示锁顺序关系和
 - `components/sync/ax-sync/src/lockdep.rs`
 - `components/runtime/ax-task/src/facade.rs`
 - `components/runtime/ax-runtime/src/guard.rs`
-- [`tests/system/arceos/rust/task/lockdep/`](https://github.com/rcore-os/tgoskits/tree/dev/test-suit/arceos/rust/task/lockdep)
+- [`tests/system/arceos/rust/task/lockdep/`](https://github.com/rcore-os/tgoskits/tree/dev/tests/system/arceos/rust/task/lockdep)
 
 后续改进方向：
 

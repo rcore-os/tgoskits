@@ -79,7 +79,7 @@ Starry 用户内存访问和 page fault slow path。核心调度入口通过
 已确认方向：
 
 - 在 `components/platform/ax-plat/src/irq.rs` 暴露 `in_irq_context()`，返回当前 CPU 的 `IN_IRQ_CONTEXT` 状态。
-- 在 `components/runtime/ax-irq/src/lib.rs` re-export 该接口，保持 task runtime 只依赖 `ax-hal` 边界。
+- 在 `components/runtime/ax-irq/src/lib.rs` re-export 该接口，保持 task runtime 只依赖 `ax-irq` 边界。
 - 在新 `components/runtime/ax-task` 的 schedule-context 校验路径中纳入必选的
   `ax_irq::in_irq_context()` runtime capability。
 - `might_sleep()` panic 信息同步打印显式 IRQ context。

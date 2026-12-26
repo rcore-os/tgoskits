@@ -216,7 +216,7 @@ cargo xtask axvisor test uboot \
   --uboot-config tmp/orangepi-5-plus-uboot.toml
 ```
 
-`--uboot-config` 指向刚才创建的本地串口和网络配置；用例本身使用 `tests/system/axvisor/board/orangepi-5-plus/linux/board-orangepi-5-plus-linux.toml`，由其中的 `cmdline`、`shell_check_steps` 等字段驱动启动与检查。
+`--uboot-config` 指向刚才创建的本地串口和网络配置；用例本身使用 `tests/system/axvisor/board/orangepi-5-plus/linux/board-orangepi-5-plus.toml`，由其中的 `cmdline`、`shell_check_steps` 等字段驱动启动与检查。
 
 判断依据如下：
 

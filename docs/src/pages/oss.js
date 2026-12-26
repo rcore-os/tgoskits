@@ -14,32 +14,32 @@ import styles from './oss.module.css';
 const systems = [
   {
     id: 'arceos', name: 'ArceOS', summary: '按需组合系统能力', type: '组件化 Unikernel',
-    description: '通过 Rust crate、Cargo feature 和目标配置组合系统能力。应用与选定的运行时组件一起构建成镜像，同时为 Starry 和 AxVisor 提供可复用的基础运行能力。',
+    description: '平台选择应用库和 arceos 内核库，按需组合任务、内存和设备服务，最终链接为一个镜像。',
     diagram: ArceOSArchitecture, source: 'kernels/arceos',
     features: [
       ['应用接口', 'Rust 应用使用 ax-std，C 应用通过 ax-libc 接入；ax-api 与 ax-posix-api 聚合所需的系统接口。'],
       ['运行时装配', 'ax-runtime 组织初始化和任务运行能力，按配置组合内存、文件系统、网络、显示和输入等服务。'],
-      ['组件与平台', '任务、分配器、驱动和协议栈分布于共享目录；ax-hal 与 ax-plat 将这些能力接入具体架构和平台。'],
+      ['组件与平台', '任务、分配器、驱动和协议栈分布于共享目录。平台通过 ax-plat 实现内核需要的硬件操作。'],
     ],
   },
   {
     id: 'axvisor', name: 'AxVisor', summary: '管理虚拟机与 Guest', type: '组件化 Type-I Hypervisor',
-    description: '在 ArceOS 宿主运行能力之上组合虚拟机、地址空间和虚拟设备。由配置描述客户机资源，通过统一管理入口控制 Guest 的创建、运行与退出。',
+    description: '在 共享宿主运行能力之上组合虚拟机、地址空间和虚拟设备。由配置描述客户机资源，通过统一管理入口控制 Guest 的创建、运行与退出。',
     diagram: AxVisorArchitecture, source: 'kernels/axvisor',
     features: [
       ['客户机编排', 'AxvmManager 负责应用层策略，通过 AxvmRuntime 管理虚拟机；shell 和可选 HTTP 接口提供控制入口。'],
       ['虚拟化组件', 'axvm 组合 axaddrspace、axdevice、axvmconfig 及虚拟 I/O 能力，ax-cpu 提供架构相关的 vCPU 执行后端。'],
-      ['宿主与设备边界', 'Guest 的设备模型与宿主物理驱动分开维护。ArceOS 提供任务、同步、内存和 HAL 能力，平台配置决定具体资源。'],
+      ['宿主与设备边界', 'Guest 的设备模型与宿主物理驱动分开维护。共享组件提供任务、同步和内存服务，平台配置决定具体资源。'],
     ],
   },
   {
     id: 'starry', name: 'Starry', summary: '运行 Linux 用户态应用', type: 'Linux 兼容操作系统 · Starry',
-    description: '面向 Linux 用户态程序提供系统调用与进程环境。Starry 在 ArceOS 基础能力之上实现文件、内存、信号、网络及资源管理语义，通过 Rootfs 装载并运行应用。',
+    description: '面向 Linux 用户态程序提供系统调用与进程环境。Starry 在 共享运行时之上实现文件、内存、信号、网络及资源管理语义，通过 Rootfs 装载并运行应用。',
     diagram: StarryArchitecture, source: 'kernels/starry', docs: 'starry',
     features: [
       ['用户态入口', 'ELF 程序和 libc 位于用户态，系统调用与异常由 starry 的 syscall、trap 等入口接收和处理。'],
       ['内核子系统', 'task、mm、file、ipc、pseudofs、namespace 和 cgroup 等模块维护 Linux 语义；starry::signal 与 starry::user_abi 提供领域抽象。'],
-      ['共享运行能力', '复用 ax-runtime、ax-task、ax-hal 以及文件系统、网络和设备组件；兼容行为由 Starry 内核与用户态环境共同验证。'],
+      ['共享运行能力', '复用 ax-runtime、ax-task、ax-plat 以及文件系统、网络和设备组件；兼容行为由 Starry 内核与用户态环境共同验证。'],
     ],
   },
 ];
