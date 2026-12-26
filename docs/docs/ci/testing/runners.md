@@ -40,6 +40,8 @@ profile 是可复用的调度配置，不是一台机器。多个 profile 可以
 
 QEMU 的目标架构不等于 runner 的宿主架构。例如 AArch64 测试可以由交叉编译和模拟器执行，`linux` 标签也不等价于 `x64` 标签。配置没有声明的 CPU 架构、核数和内存，需要从实际机器核实。
 
+上游的 `std tests` 和增量 Clippy 直接在 `qcs` 宿主机执行。该主机无需 Docker。前置检查把校验过的 AIC8800 固件随 `tg-xtask` 一起打包。主机按当前提交的驱动清单核对摘要，再将 `AIC8800_FIRMWARE_DIR` 设为本次工作目录中的固件目录。
+
 ### 1.3 不经过 profile 的 job
 
 并非所有 runner 分配都来自检查清单。以下准备或配套 job 在工作流中直接声明 `runs-on: ubuntu-latest`，也应计入资源占用。

@@ -741,6 +741,8 @@ upload_xtask_bin_artifact = true
             for check_id in ("run-clippy", "test-with-std"):
                 row = rows[check_id]
                 with self.subTest(check=check_id, depth=expected_depth):
+                    self.assertIn("qcs", row["runs_on"])
+                    self.assertEqual(row["container_image"], "")
                     self.assertEqual(row["fetch_depth"], expected_depth)
                     self.assertTrue(row["download_xtask_bin_artifact"])
                     self.assertEqual(producers, [row["xtask_bin_artifact_name"]])
