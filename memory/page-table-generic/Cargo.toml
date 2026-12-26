@@ -12,13 +12,180 @@ version = "0.9.1"
 [features]
 default = []
 copy-from = []
+verus = ["dep:vstd", "ax-memory-addr/verus"]
+
+[package.metadata.verus]
+verify = true
+
+[package.metadata.tgoskits.verification]
+features = ["verus"]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "geometry_level_span"
+production = ["page_table_generic::plan::level_size"]
+proofs = [
+    "page_table_generic::verification::geometry_level_span_contract",
+    "page_table_generic::verification::bits_sum",
+    "page_table_generic::verification::level_span",
+    "page_table_generic::verification::lemma_approved_level_span",
+    "page_table_generic::verification::lemma_level_span_levels",
+    "page_table_generic::verification::lemma_level_span_multiple",
+    "page_table_generic::verification::lemma_approved_shift_bounds",
+]
+note = "geometry_level_span"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "mapping_request_validation"
+production = ["page_table_generic::plan::validate_mapping_request"]
+proofs = [
+    "page_table_generic::verification::mapping_request_acceptance_contract",
+    "page_table_generic::verification::mapping_request_valid",
+    "page_table_generic::verification::rounded_page_size",
+    "page_table_generic::verification::lemma_next_multiple_at_least",
+    "page_table_generic::verification::lemma_remainder_props",
+]
+note = "mapping_request_validation"
+witnesses = [
+    "page_table_generic::verification::witness_mapping_accepts_partial_page",
+    "page_table_generic::verification::witness_mapping_rounded_size_overflow",
+    "page_table_generic::verification::witness_mapping_rounded_end_overflow",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "chunk_selection_matches_plan"
+production = ["page_table_generic::plan::decide_chunk"]
+proofs = [
+    "page_table_generic::verification::chunk_decision_contract",
+    "page_table_generic::verification::chunk_covered",
+    "page_table_generic::verification::chunk_huge",
+    "page_table_generic::verification::lemma_remainder_props",
+]
+note = "chunk_selection_matches_plan"
+witnesses = [
+    "page_table_generic::verification::witness_chunk_selection_huge_when_exact_and_aligned",
+    "page_table_generic::verification::witness_chunk_selection_short_request_not_huge",
+    "page_table_generic::verification::witness_chunk_selection_physical_misaligned_not_promoted",
+    "page_table_generic::verification::witness_chunk_selection_huge_disabled_not_promoted",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "recursive_leaf_coverage"
+production = ["page_table_generic::plan::for_each_recursive_leaf"]
+proofs = [
+    "page_table_generic::verification::recursive_leaf_coverage_contract",
+    "page_table_generic::verification::recursive_leaf_trace_contract",
+    "page_table_generic::verification::recursive_callback_plan",
+    "page_table_generic::verification::callback_event",
+    "page_table_generic::verification::callback_event_leaf_view",
+    "page_table_generic::verification::callback_events_leaves",
+    "page_table_generic::verification::is_callback_plan_prefix",
+    "page_table_generic::verification::lemma_callback_plan_prefix_from_append",
+    "page_table_generic::verification::lemma_callback_events_leaves_append",
+    "page_table_generic::verification::callback_results_all_ok",
+    "page_table_generic::verification::callback_results_ends_with_failure",
+    "page_table_generic::verification::is_leaf_plan_prefix",
+    "page_table_generic::verification::lemma_leaf_plan_prefix_from_append",
+    "page_table_generic::verification::lemma_callback_results_all_ok_append",
+    "page_table_generic::verification::lemma_callback_results_ends_with_failure_append",
+    "page_table_generic::verification::lemma_leaf_views_len",
+    "page_table_generic::verification::lemma_level1_leaf_plan_prefix_after_trace",
+    "page_table_generic::verification::lemma_level1_leaf_views_next_vaddr",
+    "page_table_generic::verification::callback_events_of_log",
+    "page_table_generic::verification::lemma_callback_events_of_log_len",
+    "page_table_generic::verification::lemma_callback_events_of_log_leaves",
+    "page_table_generic::verification::lemma_level1_callback_events_prefix_after_trace",
+    "page_table_generic::verification::next_leaf_vaddr_after",
+    "page_table_generic::verification::lemma_next_leaf_vaddr_after_append",
+    "page_table_generic::verification::lemma_next_leaf_vaddr_after_nonempty_ignores_start",
+    "page_table_generic::verification::recursive_leaf_plan",
+    "page_table_generic::verification::lemma_recursive_leaf_plan_nonempty",
+    "page_table_generic::verification::lemma_recursive_leaf_plan_next_aligned",
+    "page_table_generic::verification::lemma_align_up_page_divisible",
+    "page_table_generic::verification::lemma_aligned_ceiling",
+    "page_table_generic::verification::lemma_level_span_multiple",
+    "page_table_generic::verification::lemma_seq_concat4",
+    "page_table_generic::verification::leaf_view",
+    "page_table_generic::verification::leaf_views",
+    "page_table_generic::verification::lemma_level1_leaf_plan_matches_log",
+    "page_table_generic::verification::lemma_chunk_covered_props",
+    "page_table_generic::verification::lemma_entry_boundary",
+    "page_table_generic::verification::lemma_boundary_page_aligned",
+    "page_table_generic::verification::lemma_trace_end_vaddr_ge_start",
+    "page_table_generic::verification::lemma_trace_end_paddr_offset",
+]
+note = "recursive_leaf_coverage"
+witnesses = [
+    "page_table_generic::verification::witness_recursive_leaf_plan_splits_edges",
+    "page_table_generic::verification::witness_recursive_leaf_callback_failure_stops",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "chunk_walk_ordered_coverage"
+production = ["page_table_generic::plan::for_each_planned_chunk"]
+proofs = [
+    "page_table_generic::verification::walk_ordered_coverage_contract",
+    "page_table_generic::verification::planned_chunk_valid",
+    "page_table_generic::verification::trace_ordered",
+    "page_table_generic::verification::trace_end_vaddr",
+    "page_table_generic::verification::trace_end_paddr",
+    "page_table_generic::verification::chunk_advance",
+    "page_table_generic::verification::chunk_next_vaddr",
+    "page_table_generic::verification::chunk_next_paddr",
+    "page_table_generic::verification::align_up_page",
+    "page_table_generic::verification::chunk_rounded_vaddr_end",
+    "page_table_generic::verification::traced_child_ranges_compose",
+    "page_table_generic::verification::lemma_traced_child_ranges_compose",
+    "page_table_generic::verification::lemma_divisible_by_product",
+    "page_table_generic::verification::lemma_align_up_page_divisible",
+]
+note = "chunk_walk_ordered_coverage"
+witnesses = [
+    "page_table_generic::verification::witness_chunk_walk_crosses_entry",
+    "page_table_generic::verification::witness_chunk_walk_covers_partial_tail",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "chunk_walk_stops_on_error"
+production = ["page_table_generic::plan::for_each_planned_chunk"]
+proofs = [
+    "page_table_generic::verification::walk_error_trace_contract",
+    "page_table_generic::verification::walk_visit_results_contract",
+    "page_table_generic::verification::callback_results_all_ok",
+    "page_table_generic::verification::callback_results_ends_with_failure",
+    "page_table_generic::verification::walk_outcome_is_callback",
+    "page_table_generic::verification::trace_ordered",
+    "page_table_generic::verification::planned_chunk_valid",
+]
+note = "chunk_walk_stops_on_error"
+witnesses = [
+    "page_table_generic::verification::witness_chunk_walk_callback_failure_stops",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "table_frames_counts_child_edges"
+production = ["page_table_generic::plan::table_frames"]
+proofs = [
+    "page_table_generic::verification::table_frames_counts_contract",
+    "page_table_generic::verification::table_frames_error_contract",
+    "page_table_generic::verification::table_count",
+    "page_table_generic::verification::lemma_approved_level_span",
+    "page_table_generic::verification::lemma_table_count_step",
+    "page_table_generic::verification::lemma_table_count_zero",
+]
+note = "table_frames_counts_child_edges"
+witnesses = [
+    "page_table_generic::verification::witness_table_frames_budget_depends_on_huge",
+]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)', 'cfg(verus_keep_ghost_body)'] }
 
 [dependencies]
 ax-memory-addr.workspace = true
 heapless = "0.9"
 log.workspace = true
-num-align.workspace = true
 thiserror.workspace = true
+vstd = { version = "=0.0.0-2026-12-20-0236", default-features = false, features = ["alloc"], optional = true }
 
 [dev-dependencies]
 bitflags.workspace = true

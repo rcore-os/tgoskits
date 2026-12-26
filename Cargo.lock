@@ -6224,9 +6224,9 @@ dependencies = [
  "env_logger",
  "heapless",
  "log",
- "num-align",
  "thiserror 2.0.21",
  "tock-registers 0.10.1",
+ "vstd",
 ]
 
 [[package]]

@@ -1,6 +1,10 @@
 use crate::{
     FrameAllocator, PageTableEntry, PagingError, PagingResult, PhysAddr, PteConfigOf, TableMeta,
-    VirtAddr, frame::Frame,
+    VirtAddr,
+    frame::Frame,
+    plan::{
+        FrameCountError, LeafWalkOutcome, PlannedChunk, RecursiveLeafVisitor, WalkPolicy, WalkRange,
+    },
 };
 
 /// 页表映射配置
@@ -83,81 +87,125 @@ impl<C> core::fmt::Debug for MapConfig<C> {
     }
 }
 
-enum MapChunk<C> {
-    Leaf {
-        vaddr: VirtAddr,
-        paddr: PhysAddr,
-        huge: bool,
-    },
-    Table(MapRecursiveConfig<C>),
+struct MapFrameVisitor<T: TableMeta, A: FrameAllocator> {
+    frame: Frame<T, A>,
+    flush: bool,
+    pte_template: PteConfigOf<T>,
 }
 
-impl<C: Copy> MapRecursiveConfig<C> {
-    /// Visits each entry touched at this level in address order.
-    fn for_each_chunk<T: TableMeta, A: FrameAllocator>(
-        self,
-        mut visit: impl FnMut(MapChunk<C>) -> PagingResult,
-    ) -> PagingResult {
-        let level_size = Frame::<T, A>::level_size(self.level);
-        let mut vaddr = self.start_vaddr;
-        let mut paddr = self.start_paddr;
+impl<T: TableMeta, A: FrameAllocator> RecursiveLeafVisitor<PagingError> for MapFrameVisitor<T, A> {
+    type Parent = Frame<T, A>;
 
-        while vaddr < self.end_vaddr {
-            let remaining = self.end_vaddr - vaddr;
-            // Work from the offset to avoid overflowing at the final
-            // sign-extended page-table entry.
-            let entry_remaining = level_size - vaddr.as_usize() % level_size;
-            let covered = remaining.min(entry_remaining);
-            let huge = self.level > 1
-                && self.allow_huge
-                && self.level <= T::MAX_BLOCK_LEVEL
-                && covered == level_size
-                && paddr.as_usize().is_multiple_of(level_size);
-
-            let size = if self.level == 1 || huge {
-                visit(MapChunk::Leaf { vaddr, paddr, huge })?;
-                level_size
-            } else {
-                visit(MapChunk::Table(Self {
-                    start_vaddr: vaddr,
-                    start_paddr: paddr,
-                    end_vaddr: checked_advance(vaddr, covered)?,
-                    level: self.level - 1,
-                    ..self
-                }))?;
-                covered
-            };
-
-            vaddr = checked_advance(vaddr, size)?;
-            paddr = paddr
-                .as_usize()
-                .checked_add(size)
-                .map(PhysAddr::from_usize)
-                .ok_or_else(|| PagingError::address_overflow("Physical address advance in map"))?;
+    fn visit_leaf(&mut self, level: usize, chunk: PlannedChunk) -> PagingResult {
+        let vaddr = VirtAddr::from_usize(chunk.start_vaddr);
+        let paddr = PhysAddr::from_usize(chunk.start_paddr);
+        let index = Frame::<T, A>::virt_to_index(vaddr, level);
+        let entry = &mut self.frame.as_slice_mut()[index];
+        if !entry.unused() {
+            return Err(PagingError::mapping_conflict(
+                vaddr,
+                entry.paddr(chunk.huge),
+            ));
         }
-
+        *entry = T::P::new_page(paddr, self.pte_template, chunk.huge);
+        if self.flush {
+            T::flush(Some(vaddr));
+        }
         Ok(())
     }
 
-    pub(crate) fn table_frames<T: TableMeta, A: FrameAllocator>(self) -> PagingResult<usize> {
-        if self.level == 1 {
-            return Ok(0);
-        }
-
-        let mut frames = 0usize;
-        self.for_each_chunk::<T, A>(|chunk| {
-            if let MapChunk::Table(child) = chunk {
-                // One frame is enough for each child entry. The live mapper
-                // can reuse an existing child and consume fewer frames.
-                let descendants = child.table_frames::<T, A>()?;
-                frames = frames
-                    .checked_add(1)
-                    .and_then(|frames| frames.checked_add(descendants))
-                    .ok_or_else(|| PagingError::address_overflow("Page-table frame count"))?;
+    fn enter_table(&mut self, level: usize, chunk: PlannedChunk) -> PagingResult<Self::Parent> {
+        let vaddr = VirtAddr::from_usize(chunk.start_vaddr);
+        let index = Frame::<T, A>::virt_to_index(vaddr, level);
+        let entry = self.frame.as_slice()[index];
+        let allocator = self.frame.allocator.clone();
+        let child = if entry.unused() {
+            let frame = Frame::new(allocator)?;
+            self.frame.as_slice_mut()[index] = T::P::new_table(frame.paddr);
+            frame
+        } else {
+            if entry.huge(true) {
+                return Err(PagingError::mapping_conflict(vaddr, entry.paddr(true)));
             }
-            Ok(())
-        })?;
-        Ok(frames)
+            if !entry.present() {
+                return Err(PagingError::hierarchy_error(
+                    "Non-present intermediate entry is not a leaf",
+                ));
+            }
+            Frame::from_paddr(entry.paddr(true), allocator)
+        };
+        Ok(core::mem::replace(&mut self.frame, child))
+    }
+
+    fn leave_table(&mut self, parent: Self::Parent) {
+        self.frame = parent;
+    }
+}
+
+impl<C: Copy> MapRecursiveConfig<C> {
+    /// Runs the full recursive planning traversal through the frame visitor.
+    pub(crate) fn for_each_chunk<T: TableMeta>(
+        self,
+        visitor: &mut impl RecursiveLeafVisitor<PagingError>,
+    ) -> PagingResult {
+        let mut callback_error = None;
+        let result = crate::plan::for_each_recursive_leaf(
+            self.level,
+            T::PAGE_SIZE,
+            T::LEVEL_BITS,
+            WalkPolicy {
+                max_block_level: T::MAX_BLOCK_LEVEL,
+                allow_huge: self.allow_huge,
+            },
+            WalkRange {
+                start_vaddr: self.start_vaddr.as_usize(),
+                start_paddr: self.start_paddr.as_usize(),
+                end_vaddr: self.end_vaddr.as_usize(),
+            },
+            &mut callback_error,
+            visitor,
+        );
+        match result.outcome {
+            LeafWalkOutcome::Complete => Ok(()),
+            LeafWalkOutcome::Callback => match callback_error {
+                Some(error) => Err(error),
+                None => unreachable!("callback failure without error payload"),
+            },
+            LeafWalkOutcome::VirtualAddressOverflow { .. } => Err(PagingError::address_overflow(
+                "page-table address advance overflow",
+            )),
+            LeafWalkOutcome::PhysicalAddressOverflow { .. } => Err(PagingError::address_overflow(
+                "Physical address advance in map",
+            )),
+        }
+    }
+
+    pub(crate) fn table_frames<T: TableMeta>(self) -> PagingResult<usize> {
+        crate::plan::table_frames(
+            self.level,
+            T::PAGE_SIZE,
+            T::LEVEL_BITS,
+            WalkPolicy {
+                max_block_level: T::MAX_BLOCK_LEVEL,
+                allow_huge: self.allow_huge,
+            },
+            WalkRange {
+                start_vaddr: self.start_vaddr.as_usize(),
+                start_paddr: self.start_paddr.as_usize(),
+                end_vaddr: self.end_vaddr.as_usize(),
+            },
+        )
+        .map_err(|failure| match failure {
+            FrameCountError::VirtualAddress { .. } => {
+                PagingError::address_overflow("page-table address advance overflow")
+            }
+            FrameCountError::PhysicalAddress { .. } => {
+                PagingError::address_overflow("Physical address advance in map")
+            }
+            FrameCountError::TooManyFrames { .. } => {
+                PagingError::address_overflow("Page-table frame count")
+            }
+        })
     }
 }
 
@@ -171,45 +219,12 @@ where
         &mut self,
         config: MapRecursiveConfig<PteConfigOf<T>>,
     ) -> PagingResult<()> {
-        config.for_each_chunk::<T, A>(|chunk| match chunk {
-            MapChunk::Leaf { vaddr, paddr, huge } => {
-                let index = Self::virt_to_index(vaddr, config.level);
-                let entry = &mut self.as_slice_mut()[index];
-                if !entry.unused() {
-                    return Err(PagingError::mapping_conflict(vaddr, entry.paddr(huge)));
-                }
-                *entry = T::P::new_page(paddr, config.pte_template, huge);
-
-                if config.flush {
-                    T::flush(Some(vaddr));
-                }
-                Ok(())
-            }
-            MapChunk::Table(child) => {
-                let index = Self::virt_to_index(child.start_vaddr, config.level);
-                let entry = self.as_slice()[index];
-                let allocator = self.allocator.clone();
-                let mut frame = if entry.unused() {
-                    let frame = Self::new(allocator)?;
-                    self.as_slice_mut()[index] = T::P::new_table(frame.paddr);
-                    frame
-                } else {
-                    if entry.huge(true) {
-                        return Err(PagingError::mapping_conflict(
-                            child.start_vaddr,
-                            entry.paddr(true),
-                        ));
-                    }
-                    if !entry.present() {
-                        return Err(PagingError::hierarchy_error(
-                            "Non-present intermediate entry is not a leaf",
-                        ));
-                    }
-                    Self::from_paddr(entry.paddr(true), allocator)
-                };
-                frame.map_range_recursive(child)
-            }
-        })
+        let mut visitor = MapFrameVisitor::<T, A> {
+            frame: self.clone(),
+            flush: config.flush,
+            pte_template: config.pte_template,
+        };
+        config.for_each_chunk::<T>(&mut visitor)
     }
 
     /// Recursively clears leaf mappings.

@@ -738,7 +738,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTable<T, A> {
     /// Address and size validation matches [`PageTableRef::map`]. The count
     /// assumes that the request can be mapped successfully.
     pub fn mapping_table_frames(config: &MapConfig<PteConfigOf<T>>) -> PagingResult<usize> {
-        PageTableRef::<T, A>::mapping_config(config)?.table_frames::<T, A>()
+        PageTableRef::<T, A>::mapping_config(config)?.table_frames::<T>()
     }
 
     /// Preallocates and retains the root directories covering `range`.
@@ -2449,7 +2449,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
         (level != 0 && level <= T::LEVEL_BITS.len()).then(|| Frame::<T, A>::level_size(level))
     }
 
-    fn mapping_config(
+    pub(crate) fn mapping_config(
         config: &MapConfig<PteConfigOf<T>>,
     ) -> PagingResult<MapRecursiveConfig<PteConfigOf<T>>> {
         let MapConfig {
@@ -2460,37 +2460,32 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
             allow_huge,
             flush,
         } = *config;
-        if size == 0 {
-            return Err(PagingError::invalid_size("Size cannot be zero"));
-        }
-        if !vaddr.as_usize().is_multiple_of(T::PAGE_SIZE) {
-            return Err(PagingError::alignment_error(
-                "Virtual address not page aligned",
-            ));
-        }
-        if !paddr.as_usize().is_multiple_of(T::PAGE_SIZE) {
-            return Err(PagingError::alignment_error(
-                "Physical address not page aligned",
-            ));
-        }
-
-        // A partial final page still consumes a full base page. Keep the
-        // requested end for block selection so padding cannot create a block.
-        let overflow = || PagingError::address_overflow("Virtual or physical address overflow");
-        let mapped_size = size
-            .checked_next_multiple_of(T::PAGE_SIZE)
-            .ok_or_else(overflow)?;
-        if vaddr.as_usize().checked_add(mapped_size).is_none()
-            || paddr.as_usize().checked_add(mapped_size).is_none()
-        {
-            return Err(overflow());
-        }
+        let validated = crate::plan::validate_mapping_request(
+            T::PAGE_SIZE,
+            vaddr.as_usize(),
+            paddr.as_usize(),
+            size,
+        )
+        .map_err(|error| match error {
+            crate::plan::MappingRequestError::ZeroSize => {
+                PagingError::invalid_size("Size cannot be zero")
+            }
+            crate::plan::MappingRequestError::VirtualStartUnaligned => {
+                PagingError::alignment_error("Virtual address not page aligned")
+            }
+            crate::plan::MappingRequestError::PhysicalStartUnaligned => {
+                PagingError::alignment_error("Physical address not page aligned")
+            }
+            crate::plan::MappingRequestError::AddressOverflow => {
+                PagingError::address_overflow("Virtual or physical address overflow")
+            }
+        })?;
         Self::validate_address_width(vaddr, size, "map")?;
 
         Ok(MapRecursiveConfig {
             start_vaddr: vaddr,
             start_paddr: paddr,
-            end_vaddr: VirtAddr::from_usize(vaddr.as_usize() + size),
+            end_vaddr: VirtAddr::from_usize(validated.end_vaddr),
             level: Frame::<T, A>::PT_LEVEL,
             allow_huge,
             flush,

@@ -177,17 +177,7 @@ where
     /// - Level 3: PAGE_SIZE << (LEVEL_BITS[最后一级] + LEVEL_BITS[倒数第二级])
     /// - Level N: PAGE_SIZE << (sum of LEVEL_BITS from last to N-1)
     pub fn level_size(level: usize) -> usize {
-        if level == 1 {
-            return T::PAGE_SIZE;
-        }
-        // 从最后一级开始累加位数，直到当前级别的前一级
-        // 例如：对于 4 级页表 [9,9,9,9]，level=3 时，累加 LEVEL_BITS[3] (即最后一级 9 位)
-        let total_levels = T::LEVEL_BITS.len();
-        let shift = T::LEVEL_BITS
-            .iter()
-            .skip(total_levels - level + 1)
-            .sum::<usize>();
-        T::PAGE_SIZE << shift
+        crate::plan::level_size(T::PAGE_SIZE, T::LEVEL_BITS, level)
     }
 
     /// 计算指定级别的页表索引
