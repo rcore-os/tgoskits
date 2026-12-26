@@ -142,6 +142,9 @@ int main(void)
     struct timeval big[2] = {{1, 1000000}, {1, 0}};
     CHECK_ERR(futimesat_call(AT_FDCWD, missing, big), EINVAL,
               "validate tv_usec before path lookup");
+    struct timeval negative_sec[2] = {{-1, 0}, {-2, 250000}};
+    CHECK_RET(futimesat_call(AT_FDCWD, path, negative_sec), 0,
+              "accept negative tv_sec");
 
     CHECK_RET(futimesat_call(AT_FDCWD, path, NULL), 0, "NULL times uses current time");
     CHECK_RET(stat(path, &st), 0, "stat after NULL times");

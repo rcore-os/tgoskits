@@ -6,12 +6,15 @@
 #[cfg(test)]
 extern crate alloc;
 
+#[cfg(feature = "verus")]
+use vstd::prelude::*;
+
 mod addr;
 mod boundary;
 mod iter;
 mod range;
-#[cfg(kani)]
-mod verification;
+#[cfg(feature = "verus")]
+pub mod verification;
 
 pub use self::{
     addr::{MemoryAddr, PhysAddr, VirtAddr},
@@ -38,13 +41,40 @@ pub type PageIter2M<A> = PageIter<PAGE_SIZE_2M, A>;
 /// A [`PageIter`] for 1G pages.
 pub type PageIter1G<A> = PageIter<PAGE_SIZE_1G, A>;
 
+/// Checks whether a value is a nonzero power of two.
+#[inline]
+#[cfg_attr(
+    feature = "verus",
+    verus_spec(
+        ret => ensures
+            ret == crate::verification::is_power_of_two(value)
+    )
+)]
+pub(crate) fn is_power_of_two(value: usize) -> bool {
+    value != 0 && (value & (value - 1)) == 0
+}
+
 /// Align address downwards.
 ///
 /// Returns the greatest `x` with alignment `align` so that `x <= addr`.
 ///
 /// The alignment must be a power of two.
 #[inline]
+#[cfg_attr(
+    feature = "verus",
+    verus_spec(
+        ret => requires
+            crate::verification::is_power_of_two(align),
+        ensures
+            #[verifier::proof_note("alignment_helpers_match_u128_quotient_and_remainder")]
+            crate::verification::align_down_matches_remainder(addr, align, ret),
+    )
+)]
 pub const fn align_down(addr: usize, align: usize) -> usize {
+    #[cfg(verus_only)]
+    proof! {
+        crate::verification::lemma_align_down_mask(addr, align);
+    }
     addr & !(align - 1)
 }
 
@@ -54,15 +84,60 @@ pub const fn align_down(addr: usize, align: usize) -> usize {
 ///
 /// The alignment must be a power of two.
 #[inline]
+#[cfg_attr(
+    feature = "verus",
+    verus_spec(
+        ret => requires
+            crate::verification::is_power_of_two(align),
+            crate::verification::align_up_value(addr, align) <= usize::MAX as int,
+        ensures
+            #[verifier::proof_note("align_up_matches_ceiling_when_representable")]
+            crate::verification::align_up_matches_ceiling_when_representable(addr, align, ret),
+            #[verifier::proof_note("align_up_highest_aligned_address_is_unchanged")]
+            crate::verification::align_up_highest_aligned_address_is_unchanged(addr, align, ret),
+    )
+)]
 pub const fn align_up(addr: usize, align: usize) -> usize {
-    (addr + (align - 1)) & !(align - 1)
+    #[cfg(verus_only)]
+    proof! {
+        crate::verification::lemma_align_up_safe_from_ceiling(addr, align);
+    }
+    let shifted = addr + (align - 1);
+    let result = shifted & !(align - 1);
+    #[cfg(verus_only)]
+    proof! {
+        crate::verification::lemma_align_up_mask(addr, align, shifted);
+        crate::verification::lemma_next_multiple_props(addr as int, align as int);
+        assert(result as int == crate::verification::align_up_value(addr, align));
+        assert((result as int) % (align as int) == 0);
+        assert(crate::verification::alignment_offset(result, align) == 0);
+        if addr == crate::verification::highest_aligned_address(align) {
+            crate::verification::lemma_align_up_highest_unchanged(align);
+            assert(crate::verification::align_up_value(addr, align) == addr as int);
+        }
+    }
+    result
 }
 
 /// Returns the offset of the address within the alignment.
 ///
 /// Equivalent to `addr % align`, but the alignment must be a power of two.
 #[inline]
+#[cfg_attr(
+    feature = "verus",
+    verus_spec(
+        ret => requires
+            crate::verification::is_power_of_two(align),
+        ensures
+            #[verifier::proof_note("alignment_helpers_match_u128_quotient_and_remainder")]
+            crate::verification::align_offset_matches_remainder(addr, align, ret),
+    )
+)]
 pub const fn align_offset(addr: usize, align: usize) -> usize {
+    #[cfg(verus_only)]
+    proof! {
+        crate::verification::lemma_align_mask_mod(addr, align);
+    }
     addr & (align - 1)
 }
 
@@ -70,6 +145,16 @@ pub const fn align_offset(addr: usize, align: usize) -> usize {
 ///
 /// Equivalent to `addr % align == 0`, but the alignment must be a power of two.
 #[inline]
+#[cfg_attr(
+    feature = "verus",
+    verus_spec(
+        ret => requires
+            crate::verification::is_power_of_two(align),
+        ensures
+            #[verifier::proof_note("alignment_helpers_match_u128_quotient_and_remainder")]
+            crate::verification::is_aligned_matches_remainder_zero(addr, align, ret),
+    )
+)]
 pub const fn is_aligned(addr: usize, align: usize) -> bool {
     align_offset(addr, align) == 0
 }

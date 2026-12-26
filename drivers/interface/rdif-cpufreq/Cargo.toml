@@ -16,6 +16,9 @@ categories = ["embedded", "no-std"]
 native-power-protection = []
 
 [dependencies]
+ax-sync.workspace = true
 rdif-base.workspace = true
 thiserror.workspace = true
-spin.workspace = true
+
+[dev-dependencies]
+ax-crate-interface.workspace = true
