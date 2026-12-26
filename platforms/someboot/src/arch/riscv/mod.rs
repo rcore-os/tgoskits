@@ -28,19 +28,10 @@ pub(crate) use paging::visit_boot_mappings;
 
 /// Selects the firmware-provided FDT or falls back to the embedded board blob.
 ///
-/// Call after relocation: the embedded blob pointer is a linked address while
-/// `FDT_ADDR` holds a physical address.
+/// Call after relocation: `relocate::apply` already adjusted the embedded
+/// slice pointer to the runtime load address, so it is used directly.
 pub(crate) fn select_boot_fdt(fdt_addr: usize) -> usize {
-    if fdt_addr != 0 {
-        return fdt_addr;
-    }
-    let blob = addrspace::BUILTIN_DTB;
-    if blob.is_empty() {
-        return 0;
-    }
-    (blob.as_ptr() as usize)
-        .wrapping_sub(crate::consts::VM_LOAD_ADDRESS)
-        .wrapping_add(crate::consts::KERNEL_LOAD_ADDRESS)
+    crate::fdt::select_boot_fdt(fdt_addr, addrspace::BUILTIN_DTB)
 }
 pub use relocate::apply as relocate;
 

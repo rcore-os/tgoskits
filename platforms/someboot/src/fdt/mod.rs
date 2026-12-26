@@ -98,6 +98,43 @@ pub fn fdt_compatible_reg(compatibles: &[&str]) -> Option<core::ops::Range<usize
         Some(start..start.checked_add(size)?)
     })
 }
+/// Returns the translated `reg` range named `reg_name` on the first enabled
+/// node matching any listed compatible string.
+pub fn fdt_compatible_named_reg(
+    compatibles: &[&str],
+    reg_name: &str,
+) -> Option<core::ops::Range<usize>> {
+    let fdt = fdt_base()?;
+    resource::find_enabled_node(&fdt, |node, buses| {
+        if !node.compatibles().any(|c| compatibles.contains(&c)) {
+            return None;
+        }
+        let index = node
+            .find_property("reg-names")?
+            .as_str_iter()
+            .position(|name| name == reg_name)?;
+        let reg = node.reg()?.nth(index)?;
+        let size = usize::try_from(reg.size?).ok()?;
+        let start =
+            usize::try_from(resource::translate_resource(buses, reg.address, size)?).ok()?;
+        Some(start..start.checked_add(size)?)
+    })
+}
+
+/// Selects the firmware-provided FDT or falls back to an embedded blob.
+///
+/// Call after relocation: the embedded slice pointer has already been adjusted
+/// to the runtime load address, so it is returned without a second translation.
+#[cfg(any(test, target_arch = "riscv32", target_arch = "riscv64"))]
+pub(crate) fn select_boot_fdt(fdt_addr: usize, embedded: &[u8]) -> usize {
+    if fdt_addr != 0 {
+        return fdt_addr;
+    }
+    if embedded.is_empty() {
+        return 0;
+    }
+    embedded.as_ptr() as usize
+}
 
 pub(crate) fn boot_entropy() -> Option<[u8; 32]> {
     boot_entropy_from_fdt(fdt_base()?)
@@ -371,6 +408,66 @@ mod tests {
 
         unsafe {
             FDT_ADDR = 0;
+        }
+    }
+
+    #[test]
+    fn compatible_named_reg_selects_by_name_and_translates() {
+        let mut fdt = Fdt::new();
+        let root = fdt.root_id();
+        fdt.node_mut(root)
+            .unwrap()
+            .set_property(prop_u32s("#address-cells", &[1]));
+        fdt.node_mut(root)
+            .unwrap()
+            .set_property(prop_u32s("#size-cells", &[1]));
+
+        let device = fdt.add_node(root, Node::new("interrupt-controller@1000"));
+        fdt.node_mut(device)
+            .unwrap()
+            .set_property(prop_strs("compatible", &["test,device"]));
+        fdt.node_mut(device)
+            .unwrap()
+            .set_property(prop_u32s("reg", &[0x1000, 0x200, 0x2000, 0x100]));
+        fdt.node_mut(device)
+            .unwrap()
+            .set_property(prop_strs("reg-names", &["clic", "intmatrix"]));
+
+        let fdt_data = fdt.encode();
+        assert!(set_fdt_addr_phys_if_valid(
+            fdt_data.as_ref().as_ptr() as usize
+        ));
+
+        assert_eq!(
+            fdt_compatible_named_reg(&["test,device"], "clic"),
+            Some(0x1000..0x1200)
+        );
+        assert_eq!(
+            fdt_compatible_named_reg(&["test,device"], "intmatrix"),
+            Some(0x2000..0x2100)
+        );
+        assert_eq!(fdt_compatible_named_reg(&["test,device"], "missing"), None);
+
+        unsafe {
+            FDT_ADDR = 0;
+        }
+    }
+
+    #[test]
+    fn boot_fdt_selection_returns_relocated_pointer_without_retranslation() {
+        let embedded = [0u8; 16];
+        let relocated = embedded.as_ptr() as usize;
+
+        assert_eq!(select_boot_fdt(0x8800_0000, &embedded), 0x8800_0000);
+        assert_eq!(select_boot_fdt(0, &embedded), relocated);
+        assert_eq!(select_boot_fdt(0, &[]), 0);
+        if crate::consts::VM_LOAD_ADDRESS != crate::consts::KERNEL_LOAD_ADDRESS {
+            assert_ne!(
+                relocated,
+                relocated
+                    .wrapping_sub(crate::consts::VM_LOAD_ADDRESS)
+                    .wrapping_add(crate::consts::KERNEL_LOAD_ADDRESS)
+            );
         }
     }
 
