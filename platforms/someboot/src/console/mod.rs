@@ -1354,7 +1354,7 @@ mod binding_tests {
                     }
                 ));
                 slot.report_or_defer(failure);
-                #[cfg(not(target_arch = "riscv64"))]
+                #[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
                 assert_eq!(
                     format!("{}", slot.deferred_failure.as_ref().unwrap()),
                     "EARLY_UART_RELOCATION_FAILED phase=rebind phys=0x9000000 reason=invalid \

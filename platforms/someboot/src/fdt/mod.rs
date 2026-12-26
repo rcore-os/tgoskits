@@ -4,7 +4,7 @@ mod earlycon;
 mod memory;
 mod resource;
 pub(crate) use earlycon::confirms_uart;
-#[cfg(not(target_arch = "riscv64"))]
+#[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
 pub(crate) use earlycon::stdout_registers as stdout_console;
 #[cfg(efi)]
 pub(crate) use memory::initramfs_from_fdt;

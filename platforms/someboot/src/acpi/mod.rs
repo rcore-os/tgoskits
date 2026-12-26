@@ -7,7 +7,7 @@ use acpi::{
 };
 
 pub mod cpu;
-#[cfg(not(target_arch = "riscv64"))]
+#[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
 pub(crate) mod earlycon;
 mod handle;
 pub mod power;

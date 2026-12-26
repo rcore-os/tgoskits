@@ -4,7 +4,7 @@
     target_endian = "little"
 ))]
 
-use std::process::Command;
+use std::{path::Path, process::Command};
 
 #[path = "support/efi_archive.rs"]
 mod efi_archive;
@@ -13,9 +13,10 @@ use efi_archive::EfiArchive;
 
 const AARCH64_TARGET: &str = "aarch64-unknown-none-softfloat";
 const RISCV64_TARGET: &str = "riscv64gc-unknown-none-elf";
+const RISCV32_TARGET: &str = "riscv32imac-unknown-none-elf";
 const AARCH64_IMAGE_MAGIC: &str = "0x644d5241";
 const AARCH64_IMAGE_SIZE_OFFSET: &str = "0000000000000010:";
-const RISCV64_PRIMARY_ENTRY: &str = "someboot::arch::entry::primary_head_entry";
+const RISCV_PRIMARY_ENTRY: &str = "someboot::arch::entry::primary_head_entry";
 
 /// Linux arm64 kexec places the initrd at `kernel + image_size`. `_head` must
 /// size the image to `__kernel_code_end - _head` (covering BSS and the CPU0
@@ -66,47 +67,67 @@ fn aarch64_image_header_sizes_bss_and_boot_stack() {
 /// `sstatus.FS = Off`. On hard-float targets, `kernel_entry` must enable
 /// `sstatus.FS` and clear `fcsr` in assembly before jumping into Rust.
 #[test]
-fn riscv64_direct_boot_enables_fp_before_entering_rust() {
-    let archive = EfiArchive::build(RISCV64_TARGET, "");
-    let disassembly = run_objdump(
-        &[
-            "-dr",
-            "-C",
-            "--no-show-raw-insn",
-            archive.path("someboot").to_str().unwrap(),
-        ],
-        "disassemble RISC-V64 someboot archive",
-    );
-    assert!(
-        disassembly.contains("file format elf64-littleriscv"),
-        "the contract must inspect a RISC-V64 target artifact"
-    );
+fn riscv_direct_boot_enables_fp_before_entering_rust() {
+    let riscv32_spec = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/targets/bare/riscv32imac-unknown-none-elf.json");
+    let archives = [
+        (
+            "RISC-V64",
+            "elf64-littleriscv",
+            EfiArchive::build(RISCV64_TARGET, ""),
+        ),
+        (
+            "RISC-V32",
+            "elf32-littleriscv",
+            EfiArchive::build_with_target_spec(RISCV32_TARGET, &riscv32_spec, ""),
+        ),
+    ];
+    for (architecture, file_format, archive) in archives {
+        let disassembly = run_objdump(
+            &[
+                "-dr",
+                "-C",
+                "--no-show-raw-insn",
+                archive.path("someboot").to_str().unwrap(),
+            ],
+            &format!("disassemble {architecture} someboot archive"),
+        );
+        assert!(
+            disassembly.contains(file_format),
+            "the contract must inspect a {architecture} target artifact"
+        );
 
-    let entry = symbol_section_block(&disassembly, "<someboot::arch::entry::kernel_entry>:");
-    let rust_handoff_pos = entry.find(RISCV64_PRIMARY_ENTRY).unwrap_or_else(|| {
-        panic!("RISC-V kernel_entry must transfer control to {RISCV64_PRIMARY_ENTRY}:\n{entry}")
-    });
-    let prologue = &entry[..rust_handoff_pos];
+        let entry = symbol_section_block(&disassembly, "<someboot::arch::entry::kernel_entry>:");
+        let rust_handoff_pos = entry.find(RISCV_PRIMARY_ENTRY).unwrap_or_else(|| {
+            panic!(
+                "{architecture} kernel_entry must transfer control to \
+                 {RISCV_PRIMARY_ENTRY}:\n{entry}"
+            )
+        });
+        let prologue = &entry[..rust_handoff_pos];
 
-    let fs_load_pos = prologue.find("lui\tt0, 0x6").unwrap_or_else(|| {
-        panic!(
-            "RISC-V kernel_entry must load SSTATUS_FS_DIRTY (0x6000) before Rust \
-             entry:\n{prologue}"
-        )
-    });
-    let csrs_pos = prologue.find("csrs\tsstatus, t0").unwrap_or_else(|| {
-        panic!("RISC-V kernel_entry must enable sstatus.FS before Rust entry:\n{prologue}")
-    });
-    let fcsr_pos = prologue.find("csrwi\tfcsr, 0x0").unwrap_or_else(|| {
-        panic!("RISC-V kernel_entry must clear fcsr before Rust entry:\n{prologue}")
-    });
+        let fs_load_pos = prologue.find("lui\tt0, 0x6").unwrap_or_else(|| {
+            panic!(
+                "{architecture} kernel_entry must load SSTATUS_FS_DIRTY (0x6000) before Rust \
+                 entry:\n{prologue}"
+            )
+        });
+        let csrs_pos = prologue.find("csrs\tsstatus, t0").unwrap_or_else(|| {
+            panic!(
+                "{architecture} kernel_entry must enable sstatus.FS before Rust entry:\n{prologue}"
+            )
+        });
+        let fcsr_pos = prologue.find("csrwi\tfcsr, 0x0").unwrap_or_else(|| {
+            panic!("{architecture} kernel_entry must clear fcsr before Rust entry:\n{prologue}")
+        });
 
-    assert!(
-        fs_load_pos < csrs_pos && csrs_pos < fcsr_pos,
-        "RISC-V FP enablement order must be load SSTATUS_FS_DIRTY -> csrs sstatus -> csrwi \
-         fcsr:\n{prologue}"
-    );
-    assert_no_riscv_fp_instructions(&prologue[..csrs_pos]);
+        assert!(
+            fs_load_pos < csrs_pos && csrs_pos < fcsr_pos,
+            "{architecture} FP enablement order must be load SSTATUS_FS_DIRTY -> csrs sstatus -> \
+             csrwi fcsr:\n{prologue}"
+        );
+        assert_no_riscv_fp_instructions(&prologue[..csrs_pos]);
+    }
 }
 
 fn assert_no_riscv_fp_instructions(disassembly: &str) {

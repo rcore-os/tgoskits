@@ -12,9 +12,9 @@ type ArchConsole = <crate::arch::Arch as ArchTrait>::Console;
 
 enum ConsoleSource {
     CommandLine,
-    #[cfg(not(target_arch = "riscv64"))]
+    #[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
     Spcr,
-    #[cfg(not(target_arch = "riscv64"))]
+    #[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
     DeviceTree,
 }
 
@@ -299,14 +299,14 @@ fn console_candidate() -> Option<ConsoleCandidate> {
         spec,
         source: ConsoleSource::CommandLine,
     });
-    #[cfg(not(target_arch = "riscv64"))]
+    #[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
     let cmdline = cmdline.or_else(|| {
         discover_firmware_console(crate::fdt::fdt_base(), crate::acpi::earlycon::discover)
     });
     cmdline
 }
 
-#[cfg(not(target_arch = "riscv64"))]
+#[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
 fn discover_firmware_console(
     fdt: Option<fdt_raw::Fdt<'_>>,
     read_spcr: impl FnOnce() -> Option<Result<ConsoleSpec, EarlyUartInitError>>,
@@ -475,7 +475,7 @@ pub(crate) unsafe extern "C" fn secondary_entry(cpu_meta_paddr: usize) -> ! {
 mod tests {
     use super::*;
 
-    #[cfg(not(target_arch = "riscv64"))]
+    #[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
     #[test]
     fn firmware_console_follows_the_device_tree_when_both_tables_exist() {
         use fdt_edit::{Fdt, Node, Property};
@@ -523,7 +523,7 @@ mod tests {
     #[test]
     fn console_fallback_is_limited_to_x86_firmware_candidates() {
         assert!(!ConsoleSource::CommandLine.fallback_on_error());
-        #[cfg(not(target_arch = "riscv64"))]
+        #[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
         for source in [ConsoleSource::DeviceTree, ConsoleSource::Spcr] {
             assert_eq!(source.fallback_on_error(), cfg!(target_arch = "x86_64"));
         }
