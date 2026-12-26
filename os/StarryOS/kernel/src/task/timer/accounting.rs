@@ -349,4 +349,4 @@ pub(super) fn process_cpu_high_water_preserves_runtime_total_for_test() -> bool 
 }
 
 #[cfg(all(test, not(axtest)))]
-include!("accounting/tests.rs");
+mod tests;

@@ -1959,7 +1959,7 @@ pub unsafe extern "C" fn drm_atomic_helper_async_commit(
 pub unsafe fn drm_atomic_helper_commit<T>(
     owner: &Commit,
     nonblock: bool,
-    admit: unsafe fn(*mut DrmAtomicCommit) -> Result<T, i32>,
+    admit_fn: unsafe fn(*mut DrmAtomicCommit) -> Result<T, i32>,
     finish: unsafe fn(*mut DrmAtomicCommit, T),
 ) -> i32 {
     let state = owner.as_ptr();
@@ -2009,7 +2009,7 @@ pub unsafe fn drm_atomic_helper_commit<T>(
         let accepted = if nonblock {
             None
         } else {
-            match admit(state) {
+            match admit_fn(state) {
                 Ok(accepted) => Some(accepted),
                 Err(errno) => {
                     drm_atomic_helper_unprepare_planes(dev, state);

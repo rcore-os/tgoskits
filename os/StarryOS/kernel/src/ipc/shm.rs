@@ -137,7 +137,7 @@ impl ShmAttachPreparation {
             .ok_or(StarryError::InvalidInput)?;
         // The read guard excludes RMID from lookup through admission. An
         // Arc alone would keep memory alive but would not protect the ID.
-        segment.admit()?;
+        segment.reserve_attachment()?;
         Ok(Self {
             segment: segment.clone(),
         })
@@ -228,7 +228,7 @@ impl ShmSegment {
         })
     }
 
-    fn admit(&self) -> StarryResult {
+    fn reserve_attachment(&self) -> StarryResult {
         let mut state = self.state.lock();
         state.ds.shm_nattch = state
             .ds

@@ -1,5 +1,8 @@
 use core::cmp::Ord;
 
+#[cfg(feature = "verus")]
+use vstd::prelude::*;
+
 /// A trait for memory address types.
 ///
 /// Memory address types here include both physical and virtual addresses, as
@@ -310,25 +313,18 @@ macro_rules! def_usize_addr {
 
         $($tt:tt)*
     ) => {
+        $crate::def_usize_addr!(@struct $(#[$meta])* $vis type $name;);
+        $crate::def_usize_addr!(@ops $name);
+        $crate::def_usize_addr!(@conversions $name);
+        $crate::def_usize_addr!($($tt)*);
+    };
+    (@struct $(#[$meta:meta])* $vis:vis type $name:ident;) => {
         #[repr(transparent)]
         #[derive(Copy, Clone, Default, Ord, PartialOrd, Eq, PartialEq)]
         $(#[$meta])*
         pub struct $name(usize);
-
-        impl $name {
-            #[doc = concat!("Converts an `usize` to an [`", stringify!($name), "`].")]
-            #[inline]
-            pub const fn from_usize(addr: usize) -> Self {
-                Self(addr)
-            }
-
-            #[doc = concat!("Converts an [`", stringify!($name), "`] to an `usize`.")]
-            #[inline]
-            pub const fn as_usize(self) -> usize {
-                self.0
-            }
-        }
-
+    };
+    (@ops $name:ident) => {
         impl From<usize> for $name {
             #[inline]
             fn from(addr: usize) -> Self {
@@ -380,8 +376,21 @@ macro_rules! def_usize_addr {
                 self.0 - rhs.0
             }
         }
+    };
+    (@conversions $name:ident) => {
+        impl $name {
+            #[doc = concat!("Converts an `usize` to an [`", stringify!($name), "`].")]
+            #[inline]
+            pub const fn from_usize(addr: usize) -> Self {
+                Self(addr)
+            }
 
-        $crate::def_usize_addr!($($tt)*);
+            #[doc = concat!("Converts an [`", stringify!($name), "`] to an `usize`.")]
+            #[inline]
+            pub const fn as_usize(self) -> usize {
+                self.0
+            }
+        }
     };
     () => {};
 }
@@ -450,12 +459,52 @@ macro_rules! def_usize_addr_formatter {
     () => {};
 }
 
-def_usize_addr! {
-    /// A physical memory address.
-    pub type PhysAddr;
+/// A physical memory address.
+#[cfg_attr(feature = "verus", verus_verify)]
+#[repr(transparent)]
+#[derive(Copy, Clone, Default, Ord, PartialOrd, Eq, PartialEq)]
+pub struct PhysAddr(usize);
+def_usize_addr!(@ops PhysAddr);
 
-    /// A virtual memory address.
-    pub type VirtAddr;
+/// A virtual memory address.
+#[cfg_attr(feature = "verus", verus_verify)]
+#[repr(transparent)]
+#[derive(Copy, Clone, Default, Ord, PartialOrd, Eq, PartialEq)]
+pub struct VirtAddr(usize);
+def_usize_addr!(@ops VirtAddr);
+
+#[cfg_attr(feature = "verus", verus_verify)]
+impl PhysAddr {
+    /// Converts a `usize` to a [`PhysAddr`].
+    #[inline]
+    #[cfg_attr(feature = "verus", verus_spec(ret => ensures ret@ == addr as int))]
+    pub const fn from_usize(addr: usize) -> Self {
+        Self(addr)
+    }
+
+    /// Converts a [`PhysAddr`] to a `usize`.
+    #[inline]
+    #[cfg_attr(feature = "verus", verus_spec(ret => ensures ret as int == self@))]
+    pub const fn as_usize(self) -> usize {
+        self.0
+    }
+}
+
+#[cfg_attr(feature = "verus", verus_verify)]
+impl VirtAddr {
+    /// Converts a `usize` to a [`VirtAddr`].
+    #[inline]
+    #[cfg_attr(feature = "verus", verus_spec(ret => ensures ret@ == addr as int))]
+    pub const fn from_usize(addr: usize) -> Self {
+        Self(addr)
+    }
+
+    /// Converts a [`VirtAddr`] to a `usize`.
+    #[inline]
+    #[cfg_attr(feature = "verus", verus_spec(ret => ensures ret as int == self@))]
+    pub const fn as_usize(self) -> usize {
+        self.0
+    }
 }
 
 def_usize_addr_formatter! {
@@ -671,4 +720,37 @@ mod test {
         let addr = ExampleAddr::from_usize(0);
         let _ = addr.sub_addr(ExampleAddr::from_usize(1));
     }
+}
+
+#[cfg(feature = "verus")]
+verus! {
+impl View for PhysAddr {
+    type V = int;
+
+    closed spec fn view(&self) -> int {
+        self.0 as int
+    }
+}
+
+impl View for VirtAddr {
+    type V = int;
+
+    closed spec fn view(&self) -> int {
+        self.0 as int
+    }
+}
+
+pub broadcast proof fn lemma_phys_addr_bounds(v: PhysAddr)
+    ensures
+        #[trigger] v@ >= 0 && v@ <= usize::MAX as int,
+{
+    assert(v@ == v.0 as int);
+}
+
+pub broadcast proof fn lemma_virt_addr_bounds(v: VirtAddr)
+    ensures
+        #[trigger] v@ >= 0 && v@ <= usize::MAX as int,
+{
+    assert(v@ == v.0 as int);
+}
 }

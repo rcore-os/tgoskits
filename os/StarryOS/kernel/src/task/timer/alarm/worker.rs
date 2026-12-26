@@ -1,9 +1,11 @@
-struct AlarmWorkerSnapshot {
-    epoch: u64,
+use super::*;
+
+pub(super) struct AlarmWorkerSnapshot {
+    pub(super) epoch: u64,
     action: AlarmAction,
 }
 
-fn take_alarm_worker_snapshot(
+pub(super) fn take_alarm_worker_snapshot(
     epoch: &AtomicU64,
     snapshot_action: impl FnOnce() -> AlarmAction,
 ) -> AlarmWorkerSnapshot {
@@ -49,7 +51,7 @@ fn alarm_task() {
     }
 }
 
-enum AlarmAction {
+pub(super) enum AlarmAction {
     AwaitNewTimer,
     Fire {
         token: AlarmToken,

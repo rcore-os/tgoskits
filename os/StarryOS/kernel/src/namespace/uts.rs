@@ -8,7 +8,16 @@ use super::{ROOT_USER_NS, UserNamespaceRef};
 use crate::sync::RawSpinLock;
 
 mod build_info {
-    include!(concat!(env!("OUT_DIR"), "/build_info.rs"));
+    #[cfg(target_arch = "x86_64")]
+    pub const ARCH: &str = "x86_64";
+    #[cfg(target_arch = "aarch64")]
+    pub const ARCH: &str = "aarch64";
+    #[cfg(target_arch = "riscv64")]
+    pub const ARCH: &str = "riscv64";
+    #[cfg(target_arch = "riscv32")]
+    pub const ARCH: &str = "riscv32";
+    #[cfg(target_arch = "loongarch64")]
+    pub const ARCH: &str = "loongarch64";
 }
 
 /// The initial root UTS namespace, shared by all processes until

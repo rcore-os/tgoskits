@@ -1,6 +1,8 @@
+use super::*;
+
 /// Process-wide task-context interval timers.
 pub struct ProcessTimerManager {
-    itimers: [ITimer; 3],
+    pub(super) itimers: [ITimer; 3],
     // Only ITIMER_REAL is backed by the monotonic alarm worker.
     // ITIMER_VIRTUAL and ITIMER_PROF advance at scheduler accounting/resume
     // safe points, matching Linux CPU-timer semantics and avoiding idle polling.
@@ -62,7 +64,7 @@ impl ProcessTimerManager {
         pending
     }
 
-    fn poll_at(
+    pub(super) fn poll_at(
         &mut self,
         snapshot: ProcessCpuTimeSnapshot,
         real_alarm_triggered: bool,
@@ -160,7 +162,7 @@ impl SetITimerOutcome {
     }
 
     #[cfg(any(test, axtest))]
-    pub(super) const fn publishes_wall_alarm(&self) -> bool {
+    pub(in crate::task::timer) const fn publishes_wall_alarm(&self) -> bool {
         self.alarm_change.is_some()
     }
 }
@@ -201,7 +203,7 @@ impl PendingTimerActions {
     }
 
     #[cfg(any(test, axtest))]
-    pub(super) fn publishes_wall_alarm(&self) -> bool {
+    pub(in crate::task::timer) fn publishes_wall_alarm(&self) -> bool {
         self.alarm_change.is_some()
     }
 }

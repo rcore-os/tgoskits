@@ -15,7 +15,8 @@ mod iter;
 mod range;
 #[cfg(feature = "verus")]
 pub mod verification;
-
+#[cfg(verus_only)]
+pub use self::addr::{lemma_phys_addr_bounds, lemma_virt_addr_bounds};
 pub use self::{
     addr::{MemoryAddr, PhysAddr, VirtAddr},
     boundary::PhysicalBoundary,
@@ -24,6 +25,7 @@ pub use self::{
 };
 
 /// The size of a 4K page (4096 bytes).
+#[cfg_attr(feature = "verus", verus_verify)]
 pub const PAGE_SIZE_4K: usize = 0x1000;
 
 /// The size of a 2M page (2097152 bytes).

@@ -54,9 +54,146 @@ sg2002-cvi-usb-camera = [
 uvc = ["dep:ax-media", "dep:media-uvc"]
 axtest = ["ax-runtime/fault-injection", "ax-alloc/alloc-audit", "dep:axtest"]
 axtest-coverage = ["ax-alloc/alloc-audit", "dep:axtest", "axtest/coverage"]
+verus = ["dep:vstd", "ax-memory-addr/verus", "ax-memory-set/verus", "dep:rsext4", "rsext4/verus"]
+
+[package.metadata.verus]
+verify = true
+
+[package.metadata.tgoskits.verification]
+features = ["verus"]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "vma_search_lowest_address"
+production = [
+    "starry_kernel::mm::aspace::vma::FreeAreaSearch::new",
+    "starry_kernel::mm::aspace::vma::FreeAreaSearch::advance",
+    "starry_kernel::mm::aspace::vma::FreeAreaSearch::fits_before",
+    "starry_kernel::mm::aspace::vma::FreeAreaSearch::visit",
+    "starry_kernel::mm::aspace::vma::VmaMap::find_free_area",
+]
+proofs = [
+    "starry_kernel::mm::aspace::vma::verification::request_is_valid",
+    "starry_kernel::mm::aspace::vma::verification::search_wf",
+    "starry_kernel::mm::aspace::vma::verification::advance_result",
+    "starry_kernel::mm::aspace::vma::verification::next_multiple_math",
+    "starry_kernel::mm::aspace::vma::verification::lemma_next_multiple_props",
+    "starry_kernel::mm::aspace::vma::verification::lemma_advance_none",
+    "starry_kernel::mm::aspace::vma::verification::lemma_advance_some",
+    "starry_kernel::mm::aspace::vma::verification::lemma_find_some_from_visit",
+    "starry_kernel::mm::aspace::vma::verification::lemma_find_none_from_visit",
+    "starry_kernel::mm::aspace::vma::verification::find_free_area_post",
+]
+note = "vma_search_lowest_address"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "vma_search_pruning_preserves_fit"
+production = [
+    "starry_kernel::mm::aspace::vma::FreeAreaSearch::new",
+    "starry_kernel::mm::aspace::vma::FreeAreaSearch::advance",
+    "starry_kernel::mm::aspace::vma::FreeAreaSearch::visit",
+    "starry_kernel::mm::aspace::vma::VmaMap::find_free_area",
+]
+proofs = [
+    "starry_kernel::mm::aspace::vma::verification::visit_some_post",
+    "starry_kernel::mm::aspace::vma::verification::visit_none_post",
+    "starry_kernel::mm::aspace::vma::verification::lowest_candidate",
+    "starry_kernel::mm::aspace::vma::verification::no_candidate_from",
+    "starry_kernel::mm::aspace::vma::verification::lemma_visit_pruned",
+    "starry_kernel::mm::aspace::vma::verification::lemma_left_some_parent",
+    "starry_kernel::mm::aspace::vma::verification::lemma_right_some_parent",
+    "starry_kernel::mm::aspace::vma::verification::lemma_find_some_from_visit",
+    "starry_kernel::mm::aspace::vma::verification::lemma_find_none_from_visit",
+]
+note = "vma_search_pruning_preserves_fit"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "vma_entry_nonempty"
+production = [
+    "starry_kernel::mm::aspace::vma::VmaEntry::from_parts_checked",
+    "starry_kernel::mm::aspace::vma::VmaEntry::new_checked",
+]
+proofs = [
+    "starry_kernel::mm::aspace::vma::verification::range_endpoints_ok",
+    "starry_kernel::mm::aspace::vma::verification::entry_range_ok",
+    "starry_kernel::mm::aspace::vma::verification::entry_start",
+    "starry_kernel::mm::aspace::vma::verification::entry_end",
+]
+note = "vma_entry_nonempty"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "vma_update_tree_summary"
+production = [
+    "starry_kernel::mm::aspace::vma::VmaNode::new",
+    "starry_kernel::mm::aspace::vma::VmaNode::with_children",
+    "starry_kernel::mm::aspace::vma::rotate_right",
+    "starry_kernel::mm::aspace::vma::rotate_left",
+    "starry_kernel::mm::aspace::vma::rebalance_left_heavy",
+    "starry_kernel::mm::aspace::vma::rebalance_right_heavy",
+    "starry_kernel::mm::aspace::vma::rebalance",
+    "starry_kernel::mm::aspace::vma::insert_node",
+    "starry_kernel::mm::aspace::vma::remove_min",
+    "starry_kernel::mm::aspace::vma::remove_here_node",
+    "starry_kernel::mm::aspace::vma::remove_node",
+    "starry_kernel::mm::aspace::vma::VmaMap::insert_entry",
+    "starry_kernel::mm::aspace::vma::VmaMap::remove_entry",
+]
+proofs = [
+    "starry_kernel::mm::aspace::vma::verification::with_children_post",
+    "starry_kernel::mm::aspace::vma::verification::rotate_right_post",
+    "starry_kernel::mm::aspace::vma::verification::rotate_left_post",
+    "starry_kernel::mm::aspace::vma::verification::rebalance_post",
+    "starry_kernel::mm::aspace::vma::verification::insert_success_post",
+    "starry_kernel::mm::aspace::vma::verification::remove_min_post",
+    "starry_kernel::mm::aspace::vma::verification::remove_here_post",
+    "starry_kernel::mm::aspace::vma::verification::remove_node_post",
+    "starry_kernel::mm::aspace::vma::verification::tree_ok",
+    "starry_kernel::mm::aspace::vma::verification::tree_ok_node",
+    "starry_kernel::mm::aspace::vma::verification::lemma_tree_ok_height_le_127",
+    "starry_kernel::mm::aspace::vma::verification::lemma_tree_ok_node_member_decompose",
+    "starry_kernel::mm::aspace::vma::verification::lemma_membership_same_trans",
+    "starry_kernel::mm::aspace::vma::verification::lemma_replace_left_membership_same",
+    "starry_kernel::mm::aspace::vma::verification::lemma_replace_right_membership_same",
+]
+note = "vma_update_tree_summary"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "vma_insert_nonoverlap"
+production = [
+    "starry_kernel::mm::aspace::vma::insert_node",
+    "starry_kernel::mm::aspace::vma::VmaMap::insert_entry",
+]
+proofs = [
+    "starry_kernel::mm::aspace::vma::verification::insert_node_post",
+    "starry_kernel::mm::aspace::vma::verification::insert_success_post",
+    "starry_kernel::mm::aspace::vma::verification::overlaps_tree",
+    "starry_kernel::mm::aspace::vma::verification::lemma_overlaps_tree_wide",
+    "starry_kernel::mm::aspace::vma::verification::lemma_no_overlap_before_first",
+    "starry_kernel::mm::aspace::vma::verification::lemma_no_overlap_after_last",
+]
+note = "vma_insert_nonoverlap"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "vma_remove_preserves_set"
+production = [
+    "starry_kernel::mm::aspace::vma::remove_min",
+    "starry_kernel::mm::aspace::vma::remove_here_node",
+    "starry_kernel::mm::aspace::vma::remove_node",
+    "starry_kernel::mm::aspace::vma::VmaMap::remove_entry",
+]
+proofs = [
+    "starry_kernel::mm::aspace::vma::verification::remove_min_post",
+    "starry_kernel::mm::aspace::vma::verification::remove_found_post",
+    "starry_kernel::mm::aspace::vma::verification::remove_node_post",
+    "starry_kernel::mm::aspace::vma::verification::remove_here_post",
+    "starry_kernel::mm::aspace::vma::verification::node_member_range",
+    "starry_kernel::mm::aspace::vma::verification::lemma_member_range_bounds",
+    "starry_kernel::mm::aspace::vma::verification::lemma_node_member_bounds",
+    "starry_kernel::mm::aspace::vma::verification::lemma_member_bounds_fuel",
+]
+note = "vma_remove_preserves_set"
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(axtest)', 'cfg(axtest_coverage)', 'cfg(feature, values("ax-std"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(axtest)', 'cfg(axtest_coverage)', 'cfg(verus_only)', 'cfg(feature, values("ax-std"))'] }
 
 [dependencies]
 alsa-pcm-uapi = { workspace = true, optional = true }
@@ -151,6 +288,8 @@ lock_api.workspace = true
 lz4_flex = { version = "0.14", default-features = false, features = ["safe-encode", "safe-decode"] }
 ax-memory-addr = { workspace = true }
 ax-memory-set = { workspace = true }
+rsext4 = { workspace = true, optional = true }
+vstd = { version = "=0.0.0-2026-12-20-0236", default-features = false, features = ["alloc"], optional = true }
 num_enum = { version = "0.7", default-features = false }
 ouroboros = { version = "0.18", default-features = false }
 ax-percpu = { workspace = true }
