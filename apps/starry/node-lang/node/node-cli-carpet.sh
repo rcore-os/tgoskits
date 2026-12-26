@@ -38,39 +38,52 @@ skip() { SKIP=$((SKIP+1)); echo "SKIP $1 :: $2"; }
 
 # ---------------------------------------------------------------------------
 # TIMEOUT GUARD: every external node invocation goes through run()/runrc().
-# A hung process (rc 124 from `timeout`) is treated as a FAIL with a clear
-# message, never an open-ended hang. TIMEOUT_S is parameterized (default 180s).
-# stdin is redirected from /dev/null so nothing can block reading a TTY.
+# A hung process (rc 124 from `timeout`, or 143/137 under BusyBox timeout) is
+# treated as a FAIL with a clear message, never an open-ended hang. TIMEOUT_S
+# is parameterized (default 180s). stdin is redirected from /dev/null so
+# nothing can block reading a TTY.
+#
+# Shared helpers live in node-bounded-run.sh alongside this script; fall back
+# to inline definitions only when executed standalone without that helper.
 # ---------------------------------------------------------------------------
 TIMEOUT_S="${TIMEOUT_S:-180}"
-have_timeout=0
-if command -v timeout >/dev/null 2>&1; then have_timeout=1; fi
-# run [secs] -- captures combined stdout+stderr of a guarded command into $RUN_OUT, sets $RUN_RC.
-run() {
-  local secs="$TIMEOUT_S"
-  case "$1" in ''|*[!0-9]*) ;; *) secs="$1"; shift ;; esac
-  if [ "$have_timeout" = "1" ]; then
-    RUN_OUT="$(timeout -k 2 "$secs" "$@" </dev/null 2>&1)"; RUN_RC=$?
-  else
-    RUN_OUT="$("$@" </dev/null 2>&1)"; RUN_RC=$?
-  fi
-  if [ "$RUN_RC" = "124" ]; then RUN_OUT="${RUN_OUT}
+_cli_helper_dir="$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd)"
+if [ -n "$_cli_helper_dir" ] && [ -r "$_cli_helper_dir/node-bounded-run.sh" ]; then
+  . "$_cli_helper_dir/node-bounded-run.sh"
+fi
+if ! command -v run >/dev/null 2>&1; then
+  have_timeout=0
+  if command -v timeout >/dev/null 2>&1; then have_timeout=1; fi
+  node_bounded_is_timeout_rc() {
+    case "${1:-}" in 124|137|143) return 0 ;; *) return 1 ;; esac
+  }
+  # run [secs] -- captures combined stdout+stderr of a guarded command into $RUN_OUT, sets $RUN_RC.
+  run() {
+    local secs="$TIMEOUT_S"
+    case "$1" in ''|*[!0-9]*) ;; *) secs="$1"; shift ;; esac
+    if [ "$have_timeout" = "1" ]; then
+      RUN_OUT="$(timeout -k 2 "$secs" "$@" </dev/null 2>&1)"; RUN_RC=$?
+    else
+      RUN_OUT="$("$@" </dev/null 2>&1)"; RUN_RC=$?
+    fi
+    if node_bounded_is_timeout_rc "$RUN_RC"; then RUN_OUT="${RUN_OUT}
 [TIMEOUT after ${secs}s]"; fi
-  return 0
-}
-# runrc: like run but only keeps rc (discards output to /dev/null).
-runrc() {
-  local secs="$TIMEOUT_S"
-  case "$1" in ''|*[!0-9]*) ;; *) secs="$1"; shift ;; esac
-  if [ "$have_timeout" = "1" ]; then
-    timeout -k 2 "$secs" "$@" </dev/null >/dev/null 2>&1; RUN_RC=$?
-  else
-    "$@" </dev/null >/dev/null 2>&1; RUN_RC=$?
-  fi
-  return 0
-}
-# assert_timeout NAME — fail if the last run() timed out (rc 124).
-assert_not_timeout() { if [ "$RUN_RC" = "124" ]; then fail "$1" "timed out (rc 124): $RUN_OUT"; return 1; fi; return 0; }
+    return 0
+  }
+  # runrc: like run but only keeps rc (discards output to /dev/null).
+  runrc() {
+    local secs="$TIMEOUT_S"
+    case "$1" in ''|*[!0-9]*) ;; *) secs="$1"; shift ;; esac
+    if [ "$have_timeout" = "1" ]; then
+      timeout -k 2 "$secs" "$@" </dev/null >/dev/null 2>&1; RUN_RC=$?
+    else
+      "$@" </dev/null >/dev/null 2>&1; RUN_RC=$?
+    fi
+    return 0
+  }
+fi
+# assert_timeout NAME — fail if the last run() timed out.
+assert_not_timeout() { if node_bounded_is_timeout_rc "$RUN_RC"; then fail "$1" "timed out (rc $RUN_RC): $RUN_OUT"; return 1; fi; return 0; }
 
 # assert_eq NAME EXPECTED ACTUAL
 assert_eq() {
