@@ -12,10 +12,11 @@
 /*
  * Linux rejects shutdown() with ENOTCONN for an INET socket that is neither
  * connected nor listening, regardless of the requested direction, and keeps
- * accepting it on connected TCP/UDP sockets. AF_UNIX sockets accept shutdown()
- * even before connect(). LTP shutdown02 checks the bound but unconnected TCP
- * case, which Starry used to report as success; this case pins the INET error
- * and keeps connected and AF_UNIX behavior unchanged.
+ * accepting it on connected TCP/UDP sockets, including repeated calls while
+ * the connection drains. AF_UNIX sockets accept shutdown() even before
+ * connect(). LTP shutdown02 checks the bound but unconnected TCP case, which
+ * Starry used to report as success; this case pins the INET error and keeps
+ * connected and AF_UNIX behavior unchanged.
  */
 
 static int bind_loopback_tcp(int *port)
@@ -137,6 +138,15 @@ int main(void)
     int accepted = accept(server, NULL, NULL);
     CHECK(accepted >= 0, "accept the loopback TCP connection");
     CHECK_RET(shutdown(client, SHUT_WR), 0, "connected TCP socket accepts shutdown(SHUT_WR)");
+    CHECK_RET(shutdown(client, SHUT_WR), 0,
+              "repeated shutdown(SHUT_WR) on connected TCP still succeeds");
+    /* The client stays in FIN-WAIT while the accepted peer keeps its side
+     * open, so repeated SHUT_RDWR still succeeds even after the first call
+     * marked the socket shut down. */
+    CHECK_RET(shutdown(client, SHUT_RDWR), 0,
+              "connected TCP socket accepts shutdown(SHUT_RDWR)");
+    CHECK_RET(shutdown(client, SHUT_RDWR), 0,
+              "repeated shutdown(SHUT_RDWR) on draining TCP still succeeds");
     CHECK_RET(shutdown(accepted, SHUT_RDWR), 0, "accepted TCP socket accepts shutdown(SHUT_RDWR)");
     CHECK_RET(close(client), 0, "close TCP client");
     CHECK_RET(close(accepted), 0, "close accepted TCP socket");
@@ -155,6 +165,8 @@ int main(void)
     CHECK_RET(connect(udp_peer, (struct sockaddr *)&udp_addr, sizeof udp_addr), 0,
               "connect UDP peer to the receiver");
     CHECK_RET(shutdown(udp_peer, SHUT_RDWR), 0, "connected UDP socket accepts shutdown(SHUT_RDWR)");
+    CHECK_RET(shutdown(udp_peer, SHUT_RDWR), 0,
+              "repeated shutdown(SHUT_RDWR) on connected UDP still succeeds");
     CHECK_RET(close(udp_peer), 0, "close UDP peer");
     CHECK_RET(close(udp_receiver), 0, "close UDP receiver");
 
