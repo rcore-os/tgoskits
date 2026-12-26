@@ -1,0 +1,23 @@
+# Independent Linux/StarryOS harness functional suite (x86_64 QEMU).
+args = [
+    "-nographic",
+    "-m",
+    "512M",
+    "-device",
+    "nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",
+    "-drive",
+    "id=disk0,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-x86_64-alpine.img",
+    "-device",
+    "virtio-net-pci,netdev=net0",
+    "-netdev",
+    "user,id=net0",
+]
+uefi = true
+to_bin = true
+fail_regex = ['(?i)\bpanic(?:ked)?\b', '(?m)^HARNESS_FUNCTIONAL_SUITE_FAILED\s*$']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "root@starry:"
+shell_cmd = "python3 /usr/bin/test_harness_suite.py"
+success_regex = ['(?m)^HARNESS_FUNCTIONAL_SUITE_PASSED\s*$']
