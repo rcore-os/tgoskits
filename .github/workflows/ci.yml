@@ -61,15 +61,12 @@ env:
   CARGO_TERM_COLOR: always
   CI_INCREMENTAL_FETCH_DEPTH: '50'
 
+# PR refs are refs/pull/<number>/merge for both local and fork PRs.
+# Keep the existing main/dev groups shared by pushes and manual runs.
 concurrency:
-  group: >-
-    ${{
-      github.event_name != 'pull_request'
-      && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
-      && format('ci-{0}-{1}', github.workflow, github.ref)
-      || format('ci-{0}-{1}', github.workflow, github.run_id)
-    }}
-  queue: max
+  group: ci-${{ github.workflow }}-${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && github.ref || format('{0}-{1}', github.event_name, github.ref) }}
+  queue: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && 'max' || 'single' }}
+  cancel-in-progress: ${{ !(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') }}
 
 jobs:
   plan_ci:
@@ -80,7 +77,7 @@ jobs:
       github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     permissions:
-      actions: write
+      actions: read
       contents: read
       pull-requests: read
     outputs:
@@ -221,86 +218,6 @@ jobs:
             done
           fi
           echo "should_run=${should_run}" >> "$GITHUB_OUTPUT"
-
-      - name: Cancel older queued or running runs
-        if: >-
-          (github.event_name == 'pull_request' &&
-           github.event.pull_request.head.repo.full_name == github.repository) ||
-          (github.event_name != 'pull_request' &&
-           github.ref != 'refs/heads/main' && github.ref != 'refs/heads/dev')
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CURRENT_RUN_NUMBER: ${{ github.run_number }}
-          EVENT_NAME: ${{ github.event_name }}
-          PR_HEAD_REF: ${{ github.event.pull_request.head.ref || '' }}
-          PR_HEAD_REPOSITORY_ID: ${{ github.event.pull_request.head.repo.id || '' }}
-          REF_NAME: ${{ github.ref_name }}
-          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
-        run: |
-          set -uo pipefail
-
-          statuses=(queued in_progress waiting requested)
-
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            selector='select(
-              .run_number < (env.CURRENT_RUN_NUMBER | tonumber)
-              and .event == "pull_request"
-              and (
-                any(.pull_requests[]?; .number == (env.PR_NUMBER | tonumber))
-                or (
-                  (.pull_requests | length) == 0
-                  and env.PR_HEAD_REF != ""
-                  and env.PR_HEAD_REPOSITORY_ID != ""
-                  and .head_branch == env.PR_HEAD_REF
-                  and .head_repository.id == (env.PR_HEAD_REPOSITORY_ID | tonumber)
-                )
-              )
-            )'
-          else
-            selector='select(
-              .run_number < (env.CURRENT_RUN_NUMBER | tonumber)
-              and .head_branch == env.REF_NAME
-              and .event == env.EVENT_NAME
-            )'
-          fi
-
-          for status in "${statuses[@]}"; do
-            if ! runs="$(
-              gh api \
-                --paginate \
-                "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?status=${status}&per_page=100" \
-                --jq ".workflow_runs[] | ${selector} | [.id, .run_number, .html_url] | @tsv" 2>&1
-            )"; then
-              echo "::warning::Failed to query stale CI runs with status '${status}': ${runs}"
-              continue
-            fi
-
-            while IFS=$'\t' read -r run_id run_number run_url; do
-              if [ -z "$run_id" ]; then
-                continue
-              fi
-              if ! gh api \
-                --method POST \
-                "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/cancel" >/dev/null; then
-                echo "::warning::Failed to cancel stale CI run #${run_number}: ${run_url}"
-              fi
-              sleep 2
-              if ! run_status="$(
-                gh api \
-                  --method GET \
-                  "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}" \
-                  --jq '.status' 2>&1
-              )"; then
-                echo "::warning::Failed to recheck stale CI run #${run_number}: ${run_status}"
-                continue
-              fi
-              if [ "$run_status" != "completed" ] && ! gh api \
-                --method POST \
-                "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/force-cancel" >/dev/null; then
-                echo "::warning::Failed to force-cancel stale CI run #${run_number}: ${run_url}"
-              fi
-            done <<< "$runs"
-          done
 
       - name: Checkout code
         if: steps.route.outputs.should_run == 'true'
