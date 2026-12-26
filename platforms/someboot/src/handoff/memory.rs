@@ -72,8 +72,10 @@ impl<const N: usize> BootMap<N> {
     /// adds at most two boundaries, even when it spans many existing regions.
     /// Build a candidate first: overflow or a protected overlap leaves self intact.
     pub fn assign(&mut self, range: PhysicalRange, kind: u32) -> Result<(), HandoffError> {
+        // EFI can release only a late archive receipt. A hot handoff has
+        // separate receipts for retired ranges accepted after boot takeover.
         self.assign_if(range, kind, |source| {
-            !matches!(source, RESERVED | MMIO | RAM)
+            kind != FREE || source == memory_kind::BOOT_DATA
         })
     }
 
@@ -100,16 +102,14 @@ impl<const N: usize> BootMap<N> {
                 next.push(*region)?;
                 continue;
             }
-            if !owned(region.kind) {
-                return Err(HandoffError::InvalidProtocol);
-            }
             let lo = a.max(range.start);
             let hi = b.min(end);
-            // Only a late BootData receipt may directly publish Free pages.
-            // Pending stage memory instead passes through complete_takeover.
+            // A later hop can preserve the saved FDT reservation, but never
+            // repurpose reserved memory or claim a device or RAM envelope.
             if lo != cursor
-                || matches!(region.kind, RESERVED | MMIO | RAM)
-                || (kind == FREE && region.kind != memory_kind::BOOT_DATA)
+                || !owned(region.kind)
+                || matches!(region.kind, MMIO | RAM)
+                || (region.kind == RESERVED && kind != RESERVED)
             {
                 return Err(HandoffError::InvalidProtocol);
             }

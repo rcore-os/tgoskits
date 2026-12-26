@@ -40,9 +40,7 @@ impl KexecBootInfo {
         if let Some(range) = reclaimed_initrd {
             // The wire keeps archive pages pinned until the allocator receipt
             // proves the transfer, including pages marked ReclaimableInitramfs.
-            assign(&mut map, range, FREE, |kind| {
-                matches!(kind, BOOT_DATA | RESERVED)
-            })?;
+            assign(&mut map, range, FREE, |kind| kind == BOOT_DATA)?;
         }
         self.reserve_allocations(map, window, trampoline)
     }
