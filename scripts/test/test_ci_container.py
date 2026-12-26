@@ -203,7 +203,7 @@ class ContainerTests(unittest.TestCase):
                                            repository_owner="rcore-os", event_name="push"))
         images = {row["container_image"] for row in plan["starry_matrix"]["include"]
                   if "starry test qemu" in row["command"]}
-        self.assertEqual(images, set(STARRY))
+        self.assertEqual(images, set(STARRY) | {"base"})
 
 
 class ContainerQemuCoverageTests(unittest.TestCase):

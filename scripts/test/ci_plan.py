@@ -15,6 +15,7 @@ if sys.version_info < (3, 11):
     raise SystemExit("ci_plan.py requires Python 3.11 or newer")
 
 import tomllib
+from ci_images import STARRY
 from ci_impact import (
     ARCH_TARGETS,
     CI_IMPACT_ARCHES,
@@ -1023,7 +1024,9 @@ def _normalize_check(check: dict[str, Any], context: PlanContext) -> dict[str, A
     container_image = "" if environment == "host" else environment
     for suite in check.get("suite", []):
         if suite["kind"] == "starry-qemu" and environment == "base":
-            container_image = f"starry-{suite['arch']}"
+            image = f"starry-{suite['arch']}"
+            if image in STARRY:
+                container_image = image
 
     download_xtask = check.get("download_xtask_bin_artifact", False)
     if fallback and check["phase"] == "test":
