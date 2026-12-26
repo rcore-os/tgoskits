@@ -298,7 +298,9 @@ impl From<SignalSet> for kernel_sigset_t {
 impl From<kernel_sigset_t> for SignalSet {
     fn from(value: kernel_sigset_t) -> Self {
         let mut bits = 0;
-        for (index, word) in value.sig.into_iter().map(u64::from).enumerate() {
+        for (index, word) in value.sig.into_iter().enumerate() {
+            #[cfg(target_pointer_width = "32")]
+            let word = u64::from(word);
             bits |= word << (index * usize::BITS as usize);
         }
         Self(bits)
