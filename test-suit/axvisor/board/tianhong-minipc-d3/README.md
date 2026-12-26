@@ -13,7 +13,7 @@ D3 是独立的 AMD 实体板卡，不复用 ASUS NUC15CRH 的 VMX 身份。仓�
 | 项目 | 当前事实 | 运行约束 |
 | --- | --- | --- |
 | 控制面 `board_id` | `TianHong-minipc-D3-1` | 由板卡服务登记和分配，不写入 guest 配置 |
-| 控制面 `board_type` | `TianHong-minipc-D3` | 与 [board-tianhong-minipc-d3-linux.toml](linux/board-tianhong-minipc-d3-linux.toml) 的 `board_type` 一致 |
+| 控制面 `board_type` | `TianHong-minipc-D3` | 与 [board-tianhong-minipc-d3.toml](linux/board-tianhong-minipc-d3.toml) 的 `board_type` 一致 |
 | Host MAC | `00:e0:4d:05:1a:c3` | 由板卡服务控制面维护，不在 AxVisor suite 中重复配置 |
 | 虚拟化能力 | AMD SVM/NPT，由运行时 CPUID 选择 | BIOS 应允许 SVM/NPT；构建不选择 `svm` 或 `vmx` Cargo feature |
 | Host UART | `/dev/ttyUSB1`，CP2102 | 仅表示当前主机线路，不证明固件暴露 UEFI `SerialIo` |
@@ -36,7 +36,7 @@ ostool HTTP Boot 的 `serial:null` 是正常控制面状态；串口自动绑定
 
 | 文件 | 责任 |
 | --- | --- |
-| [board-tianhong-minipc-d3-linux.toml](linux/board-tianhong-minipc-d3-linux.toml) | 声明 `board_type`、宿主启动参数、串口检查步骤和 case ID |
+| [board-tianhong-minipc-d3.toml](linux/board-tianhong-minipc-d3.toml) | 声明 `board_type`、宿主启动参数、串口检查步骤和 case ID |
 | [build-x86_64-unknown-none.toml](linux/build-x86_64-unknown-none.toml) | 构建 x86_64 AxVisor 宿主、选择 D3 guest，并使用不含 AML 的 ACPI 表消费模式 |
 | [guest-linux.toml](linux/guest-linux.toml) | 定义 VM 1、Linux 内核、BusyBox initramfs、内存和虚拟控制台命令 |
 
@@ -60,12 +60,12 @@ cargo xtask axvisor build \
 
 cargo xtask axvisor test board \
   --test-case board/tianhong-minipc-d3/linux \
-  --board tianhong-minipc-d3-linux \
+  --board tianhong-minipc-d3 \
   --list
 
 cargo xtask axvisor test board \
   --test-case board/tianhong-minipc-d3/linux \
-  --board tianhong-minipc-d3-linux \
+  --board tianhong-minipc-d3 \
   --server http://127.0.0.1:2999
 ```
 

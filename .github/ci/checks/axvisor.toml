@@ -240,12 +240,13 @@ cases = ["board/asus-nuc15crh/linux"]
 # timeout_minutes = 45
 # download_xtask_bin_artifact = true
 # command = '''
-# target/debug/tg-xtask axvisor test board --test-case board/tianhong-minipc-d3/linux --board tianhong-minipc-d3-linux
+# target/debug/tg-xtask axvisor test board --test-case board/tianhong-minipc-d3/linux --board tianhong-minipc-d3
 # '''
 
 # [[check.suite]]
 # kind = "axvisor-board"
-# board = "tianhong-minipc-d3-linux"
+# board = "tianhong-minipc-d3"
+# cases = ["board/tianhong-minipc-d3/linux"]
 
 [[check]]
 id = "test-orangepi-5-plus-robot-axvisor-guests"
