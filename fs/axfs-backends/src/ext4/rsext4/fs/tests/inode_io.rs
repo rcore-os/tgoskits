@@ -83,6 +83,7 @@ std::thread_local! {
 }
 
 struct MutationProbe {
+    filesystem: Arc<Ext4Filesystem>,
     inode: Arc<AccessGate>,
     observations: usize,
 }
@@ -98,6 +99,9 @@ impl Drop for ProbeGuard {
 pub(super) fn inspect_ext4_lock() {
     PROBE.with_borrow_mut(|slot| {
         if let Some(probe) = slot {
+            // Appending and layout selection can fault in cold metadata.
+            // Even the first inode probe must be inside the same operation.
+            assert_eq!(probe.filesystem.admission.active_count(), 1);
             assert!(
                 probe.inode.try_write().is_none(),
                 "mutation lost the shared inode owner"
@@ -128,6 +132,7 @@ fn hardlink_write_append_truncate_and_hole_punch_share_inode_exclusion() {
     PROBE.with_borrow_mut(|slot| {
         assert!(slot.is_none());
         *slot = Some(MutationProbe {
+            filesystem: filesystem.clone(),
             inode,
             observations: 0,
         });
@@ -150,6 +155,7 @@ fn require_observed_boundary() {
     PROBE.with_borrow_mut(|slot| {
         let probe = slot.as_mut().unwrap();
         assert!(probe.observations > 0, "operation never entered ext4");
+        assert_eq!(probe.filesystem.admission.active_count(), 0);
         assert!(
             probe.inode.try_write().is_some(),
             "operation leaked inode exclusion"
