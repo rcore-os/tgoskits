@@ -109,24 +109,27 @@ fn host_test_feature_lints_test_targets() {
 }
 
 #[test]
-fn host_test_feature_uses_host_target_outside_docs_target_matrix() {
+fn host_features_run_once_outside_the_docs_target_matrix() {
     let checks = expand(&[pkg(
         "alpha",
         "alpha 0.1.0 (path+file:///tmp/alpha)",
-        &[("host-test", &[]), ("platform", &[])],
-        Some(&["aarch64-unknown-none-softfloat"]),
+        &[("host-test", &[]), ("host-xtask", &[]), ("platform", &[])],
+        Some(&["aarch64-unknown-none-softfloat", "x86_64-unknown-none"]),
     )]);
-    let host_test_checks = checks
-        .iter()
-        .filter(|check| check.label().contains("feature: host-test"))
-        .collect::<Vec<_>>();
-
-    assert_eq!(host_test_checks[0].label(), "alpha (feature: host-test)");
-    assert!(
-        !host_test_checks[0]
-            .cargo_args()
-            .contains(&"--target".into())
-    );
+    for feature in ["host-test", "host-xtask"] {
+        let mut host = checks.iter().filter(
+            |check| matches!(&check.kind, ClippyCheckKind::Feature(name) if name == feature),
+        );
+        let check = host.next().expect("host feature should be checked");
+        assert!(host.next().is_none());
+        assert_eq!(check.label(), format!("alpha (feature: {feature})"));
+        let args = check.cargo_args();
+        assert!(!args.iter().any(|arg| arg == "--target"));
+        assert_eq!(
+            args.iter().any(|arg| arg == "--tests"),
+            feature == "host-test"
+        );
+    }
 }
 
 #[test]

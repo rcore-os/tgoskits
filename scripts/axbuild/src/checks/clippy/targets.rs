@@ -69,7 +69,8 @@ pub(super) fn feature_requires_host_target(package: &Package, feature: &str) -> 
         feature: &'a str,
         visited: &mut BTreeSet<&'a str>,
     ) -> bool {
-        if feature == HOST_TEST_FEATURE {
+        // Host tools use the native standard library even in a kernel package.
+        if matches!(feature, HOST_TEST_FEATURE | "host-xtask") {
             return true;
         }
         if !visited.insert(feature) {
@@ -78,9 +79,8 @@ pub(super) fn feature_requires_host_target(package: &Package, feature: &str) -> 
 
         package.features.get(feature).is_some_and(|dependencies| {
             dependencies.iter().any(|dependency| {
-                dependency == HOST_TEST_FEATURE
-                    || (package.features.contains_key(dependency)
-                        && requires_host_target(package, dependency, visited))
+                package.features.contains_key(dependency)
+                    && requires_host_target(package, dependency, visited)
             })
         })
     }

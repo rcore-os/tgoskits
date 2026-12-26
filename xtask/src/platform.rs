@@ -135,7 +135,7 @@ fn select_application(image: &mut Table, app: &str) -> Result<()> {
         features.contains_key(&selected),
         "unknown application {app}"
     );
-    features.retain(|name, _| !name.starts_with("app-") || name == &selected);
+    features.retain(|name, _| !name.starts_with("app-") || name == selected);
     features.insert(
         "default".into(),
         Value::Array(vec![Value::String(selected)]),

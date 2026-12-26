@@ -107,9 +107,9 @@ pub(crate) fn current_preemption_snapshot() -> Result<PreemptionSnapshot, CpuLoc
     #[cfg(all(feature = "cpu-owned-preemption", not(feature = "host-test")))]
     {
         // SAFETY: the runtime has already installed the current CPU area.
-        return Ok(PreemptionSnapshot::from_raw(unsafe {
+        Ok(PreemptionSnapshot::from_raw(unsafe {
             cpu_owned_preemption::read_preemption_state()
-        }));
+        }))
     }
 
     #[cfg(any(not(feature = "cpu-owned-preemption"), feature = "host-test"))]
