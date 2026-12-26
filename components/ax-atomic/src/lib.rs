@@ -119,7 +119,7 @@ pub trait AtomicExt {
 }
 
 macro_rules! impl_atomic_ext {
-    ($($atomic:ty => $value:ty),* $(,)?) => {
+    ($update:ident; $($atomic:ty => $value:ty),* $(,)?) => {
         $(
             impl AtomicExt for $atomic {
                 type Value = $value;
@@ -133,30 +133,38 @@ macro_rules! impl_atomic_ext {
                 where
                     F: FnMut($value) -> Option<$value>,
                 {
-                    #[cfg(target_has_atomic = "64")]
-                    {
-                        <$atomic>::try_update(self, success, failure, f)
-                    }
-                    #[cfg(not(target_has_atomic = "64"))]
-                    {
-                        <$atomic>::fetch_update(self, success, failure, f)
-                    }
+                    <$atomic>::$update(self, success, failure, f)
                 }
             }
         )*
     };
 }
 
+// The 8/16/32/pointer-width atomics are always `core` types, which provide
+// `try_update`; only the 64-bit types fall back to `fetch_update` backends.
 impl_atomic_ext! {
+    try_update;
     AtomicBool => bool,
     AtomicU8 => u8,
     AtomicU16 => u16,
     AtomicU32 => u32,
-    AtomicU64 => u64,
     AtomicUsize => usize,
     AtomicI8 => i8,
     AtomicI16 => i16,
     AtomicI32 => i32,
-    AtomicI64 => i64,
     AtomicIsize => isize,
+}
+
+#[cfg(target_has_atomic = "64")]
+impl_atomic_ext! {
+    try_update;
+    AtomicU64 => u64,
+    AtomicI64 => i64,
+}
+
+#[cfg(not(target_has_atomic = "64"))]
+impl_atomic_ext! {
+    fetch_update;
+    AtomicU64 => u64,
+    AtomicI64 => i64,
 }
