@@ -93,6 +93,10 @@ EOF
 
 stage_guest_runner() {
     install -m 0755 "$app_dir/guest-selfbuild.sh" "$overlay_dir/opt/starry-selfhost-run.sh"
+    install -m 0644 "$app_dir/host-build-env.sh" "$overlay_dir/opt/host-build-env.sh"
+    install -m 0755 \
+        "$app_dir/test-host-build-script-dlopen.sh" \
+        "$overlay_dir/opt/test-host-build-script-dlopen.sh"
 }
 
 stage_guest_reboot_guard() {
