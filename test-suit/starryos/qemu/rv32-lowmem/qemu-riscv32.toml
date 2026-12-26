@@ -1,7 +1,7 @@
 args = [
     "-machine", "virt",
     "-cpu", "rv32",
-    "-m", "32M",
+    "-m", "24M",
     "-smp", "1",
     "-nographic",
     "-serial", "mon:stdio",

@@ -539,6 +539,7 @@ impl Starry {
             self.app.target_dir(),
             &request.target,
             request.debug,
+            &case.case_dir,
             &qemu,
         )?;
         if let Some(archive) = &symbol_initramfs {
