@@ -1,23 +1,20 @@
-//! Held native bindings and independently shared merged inode owners.
+//! Held native bindings and `OverlayFile` native I/O forwarding.
 
-use alloc::{
-    collections::BTreeMap,
-    string::String,
-    sync::{Arc, Weak},
-    vec::Vec,
-};
+use alloc::{string::String, sync::Arc, vec::Vec};
 use core::any::Any;
 
 use ax_sync::{Mutex, RawSpinLock};
 use axfs_ng_vfs::{
     DirEntry, FileExtentMap, FileExtentTarget, FileNode, FileRangeOperation, FilesystemOps,
-    InodeLock, Location, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodeType, Reference,
-    RegularFileOps, SymlinkOps, TypeMap, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
+    InodeIdentityToken, InodeLock, Location, Metadata, MetadataUpdate, NamespaceAccess, NodeFlags,
+    NodeOps, NodeType, Reference, RegularFileOps, SymlinkOps, TypeMap, VfsResult, WeakDirEntry,
+    XattrOps, XattrSetMode,
 };
 
 use super::{
     OverlayFs,
     copy_up::{apply_upper_metadata_raw, open_read, open_write},
+    owner::InodeOwner,
 };
 
 #[derive(Clone)]
@@ -81,137 +78,6 @@ impl OverlayBacking {
     }
 }
 
-/// Inode equality is meaningful only inside one native filesystem. An
-/// indexed owner retains the native backing for every key until retirement.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct NativeInode {
-    filesystem: usize,
-    inode: u64,
-    upper: bool,
-}
-
-impl NativeInode {
-    fn of(location: &Location, upper: bool) -> Self {
-        Self {
-            filesystem: core::ptr::from_ref(location.entry().filesystem()).cast::<()>() as usize,
-            inode: location.inode(),
-            upper,
-        }
-    }
-}
-
-#[derive(Default)]
-pub(super) struct InodeOwners(Mutex<BTreeMap<NativeInode, Weak<InodeOwner>>>);
-
-struct InodeState {
-    upper: Option<Location>,
-    copied_slots: Vec<Location>,
-    installed_key: Option<NativeInode>,
-}
-
-pub(super) struct InodeOwner {
-    fs: Weak<OverlayFs>,
-    pub(super) inode: u64,
-    pub(super) user_data: RawSpinLock<TypeMap>,
-    pub(super) metadata_lock: InodeLock,
-    origin: Location,
-    origin_key: Option<NativeInode>,
-    state: Mutex<InodeState>,
-}
-
-impl InodeOwners {
-    pub(super) fn select(&self, fs: &Arc<OverlayFs>, binding: &OverlayBacking) -> Arc<InodeOwner> {
-        let location = binding.selected().expect("overlay entry has a backing");
-        let upper = binding.upper().is_some();
-        let key = NativeInode::of(location, upper);
-        let found = self.0.lock().get(&key).cloned();
-        let registered = if let Some(owner) = found.and_then(|found| found.upgrade()) {
-            // The very lower slot that this owner covered may be revealed
-            // later, e.g. after an external removal of its copied upper.
-            // That fresh binding must not be given the old upper data.
-            if upper
-                || !owner
-                    .state
-                    .lock()
-                    .copied_slots
-                    .iter()
-                    .any(|old| old.ptr_eq(location))
-            {
-                return owner;
-            }
-            false
-        } else {
-            true
-        };
-        let owner = Arc::new(InodeOwner {
-            fs: Arc::downgrade(fs),
-            inode: fs.allocate_inode(),
-            user_data: RawSpinLock::default(),
-            metadata_lock: InodeLock::new(),
-            origin: location.clone(),
-            origin_key: registered.then_some(key),
-            state: Mutex::new(InodeState {
-                upper: upper.then(|| location.clone()),
-                copied_slots: Vec::new(),
-                installed_key: None,
-            }),
-        });
-        if registered {
-            self.0.lock().insert(key, Arc::downgrade(&owner));
-        }
-        owner
-    }
-}
-
-impl InodeOwner {
-    fn current(&self) -> Location {
-        self.upper().unwrap_or_else(|| self.origin.clone())
-    }
-
-    pub(super) fn upper(&self) -> Option<Location> {
-        self.state.lock().upper.clone()
-    }
-
-    pub(super) fn copied(
-        self: &Arc<Self>,
-        fs: &OverlayFs,
-        upper: &Location,
-        lower: Option<Location>,
-    ) {
-        let key = NativeInode::of(upper, true);
-        {
-            let mut state = self.state.lock();
-            if state.upper.is_none() {
-                state.upper = Some(upper.clone());
-                state.installed_key = Some(key);
-            }
-            if let Some(lower) = lower {
-                state.copied_slots.push(lower);
-            }
-        }
-        fs.owners.0.lock().insert(key, Arc::downgrade(self));
-    }
-}
-
-impl Drop for InodeOwner {
-    fn drop(&mut self) {
-        if let Some(fs) = self.fs.upgrade() {
-            let mut owners = fs.owners.0.lock();
-            for key in [self.origin_key, self.state.get_mut().installed_key]
-                .into_iter()
-                .flatten()
-            {
-                if owners
-                    .get(&key)
-                    .is_some_and(|owner| core::ptr::eq(owner.as_ptr(), self))
-                {
-                    owners.remove(&key);
-                }
-            }
-        }
-    }
-}
-
 pub(super) struct OverlayFile {
     pub(super) fs: Arc<OverlayFs>,
     pub(super) this: WeakDirEntry,
@@ -222,11 +88,12 @@ pub(super) struct OverlayFile {
 impl OverlayFile {
     pub(super) fn entry(
         fs: &Arc<OverlayFs>,
+        access: NamespaceAccess<'_>,
         binding: OverlayBacking,
         reference: Reference,
     ) -> VfsResult<DirEntry> {
         let kind = binding.selected().expect("leaf has a backing").node_type();
-        let owner = fs.owners.select(fs, &binding);
+        let owner = fs.owners.select(fs, access, &binding)?;
         let build = |this| {
             Arc::new(Self {
                 fs: fs.clone(),
@@ -253,12 +120,14 @@ impl OverlayFile {
 
 impl NodeOps for OverlayFile {
     fn inode(&self) -> u64 {
-        self.owner.inode
+        self.owner.inode()
     }
 
     fn metadata(&self) -> VfsResult<Metadata> {
         let mut metadata = self.current().metadata()?;
         metadata.inode = self.inode();
+        let has_upper = self.owner.upper().is_some();
+        metadata.nlink = self.owner.logical_nlink(metadata.nlink, has_upper);
         Ok(metadata)
     }
 
@@ -284,6 +153,10 @@ impl NodeOps for OverlayFile {
 
     fn inode_user_data(&self) -> Option<&RawSpinLock<TypeMap>> {
         Some(&self.owner.user_data)
+    }
+
+    fn retain_inode_identity(&self) -> Option<InodeIdentityToken> {
+        Some(self.owner.retain_identity())
     }
 
     fn metadata_lock(&self) -> Option<&InodeLock> {

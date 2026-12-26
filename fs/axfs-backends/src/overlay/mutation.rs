@@ -88,7 +88,7 @@ fn from_visible(
     name: &str,
 ) -> VfsResult<Option<DirEntry>> {
     dir.select(access, name)?
-        .map(|binding| dir.build(name, binding))
+        .map(|binding| dir.build(access, name, binding))
         .transpose()
 }
 
@@ -210,9 +210,8 @@ impl OverlayDir {
         if name == OPAQUE_MARKER_NAME {
             return Err(VfsError::OperationNotSupported);
         }
-        let source = source
-            .downcast::<OverlayFile>()?
-            .ensure_upper_in(txn, false)?;
+        let overlay_source = source.downcast::<OverlayFile>()?;
+        let source = overlay_source.ensure_upper_in(txn, false)?;
         let upper = self.ensure_upper_in(txn)?;
         let result = match lookup_native(txn.access(), &upper, name)? {
             Some(marker) if is_whiteout(&marker)? => {
@@ -226,6 +225,10 @@ impl OverlayDir {
         };
         if matches!(result.effect, InstallEffect::Unchanged) {
             return Ok(self.rescan_install(txn.access(), name, result.status));
+        }
+        if let InstallEffect::Installed(entry) = &result.effect {
+            let installed = Location::new(upper.mountpoint().clone(), entry.clone());
+            overlay_source.owner.record_upper_link_created(&installed);
         }
         Ok(self.publish_install(txn.access(), &upper, name, result))
     }
@@ -484,6 +487,17 @@ fn discard_directory_temporary(txn: &mut NamespaceWrite<'_>, temporary: &Tempora
     temporary.discard(txn);
 }
 
+fn retire_removed_overlay_entry(txn: &mut NamespaceWrite<'_>, entry: &DirEntry) {
+    if entry.is_dir() {
+        if let Ok(dir) = entry.downcast::<OverlayDir>() {
+            dir.mark_removed();
+        }
+    } else if let Ok(file) = entry.downcast::<OverlayFile>() {
+        let binding = file.binding.lock().clone();
+        file.owner.record_binding_removed(txn, &file.fs, &binding);
+    }
+}
+
 fn whiteout_removal(result: NamespaceOutcome<InstallEffect>) -> NamespaceOutcome<RemoveEffect> {
     let effect = match result.effect {
         InstallEffect::Installed(_) => RemoveEffect::Removed,
@@ -526,8 +540,13 @@ impl NamespaceDirMutOps for OverlayDir {
         let Some(entry) = slot.entry() else {
             return NamespaceOutcome::rejected(RemoveEffect::Unchanged, VfsError::NotFound);
         };
-        self.unlink_merged(txn, slot.key().as_str(), entry)
-            .unwrap_or_else(|error| NamespaceOutcome::rejected(RemoveEffect::Unchanged, error))
+        let outcome = self
+            .unlink_merged(txn, slot.key().as_str(), entry)
+            .unwrap_or_else(|error| NamespaceOutcome::rejected(RemoveEffect::Unchanged, error));
+        if matches!(outcome.effect, RemoveEffect::Removed) {
+            retire_removed_overlay_entry(txn, entry);
+        }
+        outcome
     }
 
     fn rename_in(
@@ -537,7 +556,18 @@ impl NamespaceDirMutOps for OverlayDir {
         target: &CanonicalSlot<'_>,
         options: RenameOptions,
     ) -> NamespaceOutcome<RenameEffect> {
-        self.rename_merged(txn, source, target, options)
-            .unwrap_or_else(|error| NamespaceOutcome::rejected(unchanged_rename(target), error))
+        let outcome = self
+            .rename_merged(txn, source, target, options)
+            .unwrap_or_else(|error| NamespaceOutcome::rejected(unchanged_rename(target), error));
+        if !options.exchange()
+            && matches!(outcome.effect.target, SlotAfter::Source)
+            && let Some(target_entry) = target.entry()
+            && source
+                .entry()
+                .is_none_or(|src| !src.ptr_eq(target_entry) && src.inode() != target_entry.inode())
+        {
+            retire_removed_overlay_entry(txn, target_entry);
+        }
+        outcome
     }
 }

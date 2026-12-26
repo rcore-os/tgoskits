@@ -1,98 +1,19 @@
 use ax_fs_ng::os::memory::test_support::lock_test_page_provider;
 use axfs_ng_vfs::{
-    CreateAttr, CreateSpec, DirectoryCursor, MetadataUpdate, Mountpoint, NamespaceOutcome,
-    NamespaceWrite, NodePermission, RemoveEffect, RenameEffect, RenameOptions, SlotAfter,
+    CreateSpec, DirectoryCursor, MetadataUpdate, Mountpoint, NamespaceOutcome, NodePermission,
+    RemoveEffect, RenameEffect, RenameOptions, SlotAfter,
 };
-
-use super::{
-    copy_up::{Temporary, open_read, open_write},
-    directory::is_whiteout,
-    *,
-};
-
-const ATTR: CreateAttr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0);
-
-fn tmpfs_in(domain: &Arc<VfsDomain>, inodes: Option<core::num::NonZeroU64>) -> Filesystem {
-    crate::memory::MemoryFs::create(
-        domain,
-        axfs_ramfs::MemoryKind::Tmpfs {
-            bytes: None,
-            inodes,
-        },
-        ax_fs_ng::file::resident_file,
-    )
-    .0
-}
-
-fn isolated_root() -> Location {
-    Mountpoint::new_root(&tmpfs_in(&VfsDomain::new(), None)).root_location()
-}
-
-fn seeded_overlay(
-    lower_files: &[(&str, &[u8])],
-    upper_files: &[(&str, &[u8])],
-    opaque: bool,
-) -> VfsResult<Filesystem> {
-    let root = isolated_root();
-    let domain = root.mountpoint().domain();
-    let lower = Mountpoint::new_root(&tmpfs_in(domain, None)).root_location();
-    let upper = root.create("upper", CreateSpec::Directory, ATTR)?;
-    let work = root.create("work", CreateSpec::Directory, ATTR)?;
-    for (dir, files) in [(&lower, lower_files), (&upper, upper_files)] {
-        for &(name, bytes) in files {
-            let file = open_write(dir.create(name, CreateSpec::Regular, ATTR)?)?;
-            assert_eq!(file.write_at(bytes, 0)?, bytes.len());
-        }
-    }
-    lower.mountpoint().set_readonly(true)?;
-    if opaque {
-        mark_opaque(&upper)?;
-    }
-    new_overlayfs(
-        domain,
-        OverlayOptions {
-            lower_dirs: alloc::vec![lower],
-            upper_dir: Some(upper),
-            work_dir: Some(work),
-        },
-    )
-}
-
-pub(super) type RenameHook = Box<
-    dyn FnOnce(
-            &mut NamespaceWrite<'_>,
-            &Location,
-            &str,
-            &Location,
-            &str,
-            RenameOptions,
-        ) -> VfsResult<NamespaceOutcome<RenameEffect>>
-        + Send,
->;
-
-fn fail_after_rename(
-    txn: &mut NamespaceWrite<'_>,
-    work: &Location,
-    from: &str,
-    upper: &Location,
-    to: &str,
-    options: RenameOptions,
-) -> VfsResult<NamespaceOutcome<RenameEffect>> {
-    let mut report = work.rename_in(txn, from, upper, to, options)?;
-    assert!(matches!(report.effect.target, SlotAfter::Source));
-    report.status.unwrap();
-    report.status = Err(VfsError::Io);
-    Ok(report)
-}
 
 #[cfg(feature = "vfs")]
-fn create_whiteout(dir: &Location, name: &str) -> VfsResult<Location> {
-    dir.create(name, CreateSpec::CharacterDevice(WHITEOUT_DEVICE), ATTR)
-}
-
-fn mark_opaque(dir: &Location) -> VfsResult<Location> {
-    dir.create(OPAQUE_MARKER_NAME, CreateSpec::Regular, ATTR)
-}
+use super::support::create_whiteout;
+use super::{
+    super::{
+        copy_up::{Temporary, open_read, open_write},
+        directory::is_whiteout,
+        *,
+    },
+    support::{ATTR, fail_after_rename, isolated_root, mark_opaque, seeded_overlay, tmpfs_in},
+};
 
 #[test]
 fn copy_up_cleanup_only_unlinks_its_work_binding() {

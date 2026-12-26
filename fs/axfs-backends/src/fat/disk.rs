@@ -406,7 +406,7 @@ impl SeekableDiskState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use alloc::{sync::Arc, vec::Vec};
     use core::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
@@ -706,5 +706,153 @@ mod tests {
             );
             assert_eq!(filesystem.is_readonly(), read_only);
         }
+    }
+
+    #[test]
+    fn fat_inode_identity_survives_cache_eviction_and_retires_once_on_unlink() {
+        use axfs_ng_vfs::{
+            CreateAttr, CreateSpec, FilesystemId, InodeId, InodeLifecycleObserver, Mountpoint,
+            NodePermission, VfsDomain,
+        };
+
+        const ATTR: CreateAttr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0);
+
+        struct RecordingObserver(Mutex<Vec<(FilesystemId, InodeId)>>);
+        impl InodeLifecycleObserver for RecordingObserver {
+            fn on_inode_retired(&self, filesystem: FilesystemId, inode: InodeId) {
+                self.0.lock().unwrap().push((filesystem, inode));
+            }
+        }
+
+        let storage = Arc::new(Mutex::new(vec![0; 2 * 1024 * 1024]));
+        let region = BlockRegion::from_num_blocks(4096);
+        let mut disk = SeekableDisk::new(
+            Box::new(MemoryBlockDevice {
+                storage: storage.clone(),
+                fail_flush: None,
+                fail_write_once: false,
+                read_only: false,
+            }),
+            region,
+        );
+        fatfs::format_volume(&mut disk, fatfs::FormatVolumeOptions::new()).unwrap();
+        drop(disk);
+
+        let domain = VfsDomain::new();
+        let observer = Arc::new(RecordingObserver(Mutex::new(Vec::new())));
+        let weak_observer: alloc::sync::Weak<dyn InodeLifecycleObserver> =
+            Arc::downgrade(&observer) as alloc::sync::Weak<dyn InodeLifecycleObserver>;
+        domain.register_inode_lifecycle_observer(weak_observer);
+
+        let filesystem = super::super::FatFilesystem::mount(
+            &domain,
+            Box::new(MemoryBlockDevice {
+                storage: storage.clone(),
+                fail_flush: None,
+                fail_write_once: false,
+                read_only: false,
+            }),
+            region,
+            ax_fs_ng::block_filesystem::page_cache_host(),
+            None,
+        )
+        .unwrap();
+        let mount = Mountpoint::new_root(&filesystem);
+        let root = mount.root_location();
+        let fs_id = root.mountpoint().filesystem_id();
+
+        let sub = root.create("sub", CreateSpec::Directory, ATTR).unwrap();
+        let watched = sub
+            .create("watched.txt", CreateSpec::Regular, ATTR)
+            .unwrap();
+        let watched_ino = watched.inode();
+        let sub_ino = sub.inode();
+        let token = watched
+            .entry()
+            .retain_inode_identity()
+            .expect("FAT must provide an identity retention token");
+        drop(watched);
+        drop(sub);
+
+        // Evict all cached dentries while the file remains linked.
+        root.entry().as_dir().unwrap().clear_cached_entries();
+        assert!(
+            observer.0.lock().unwrap().is_empty(),
+            "cache eviction of a linked FAT entry must not emit retirement"
+        );
+
+        let sub_again = root.lookup_no_follow("sub").unwrap();
+        let watched_again = sub_again.lookup_no_follow("watched.txt").unwrap();
+        assert_eq!(sub_again.inode(), sub_ino);
+        assert_eq!(watched_again.inode(), watched_ino);
+
+        // Rename across directories and evict again: inode identity stays stable.
+        sub_again.rename("watched.txt", &root, "moved.txt").unwrap();
+        drop(watched_again);
+        drop(sub_again);
+        root.entry().as_dir().unwrap().clear_cached_entries();
+
+        let moved = root.lookup_no_follow("moved.txt").unwrap();
+        assert_eq!(moved.inode(), watched_ino);
+        assert!(observer.0.lock().unwrap().is_empty());
+
+        // Real unlink fires retirement once when the last live node drops.
+        drop(moved);
+        root.unlink("moved.txt", false).unwrap();
+        assert_eq!(
+            core::mem::take(&mut *observer.0.lock().unwrap()),
+            vec![(fs_id, InodeId::new(watched_ino))]
+        );
+
+        // A newly created file at the same name must not inherit the retired inode.
+        let recreated = root.create("moved.txt", CreateSpec::Regular, ATTR).unwrap();
+        assert_ne!(recreated.inode(), watched_ino);
+        let kept_token = recreated.entry().retain_inode_identity().unwrap();
+        drop(recreated);
+        drop(token);
+
+        // Holding an identity token must never pin the FAT filesystem or block device.
+        drop(root);
+        drop(mount);
+        drop(filesystem);
+        assert_eq!(
+            Arc::strong_count(&storage),
+            1,
+            "identity token alone must not block FAT unmount / device release"
+        );
+        drop(kept_token);
+    }
+
+    pub(crate) fn test_memory_fat_filesystem(
+        domain: &Arc<axfs_ng_vfs::VfsDomain>,
+    ) -> (axfs_ng_vfs::Filesystem, Arc<Mutex<Vec<u8>>>) {
+        let storage = Arc::new(Mutex::new(vec![0; 2 * 1024 * 1024]));
+        let region = BlockRegion::from_num_blocks(4096);
+        let mut disk = SeekableDisk::new(
+            Box::new(MemoryBlockDevice {
+                storage: storage.clone(),
+                fail_flush: None,
+                fail_write_once: false,
+                read_only: false,
+            }),
+            region,
+        );
+        fatfs::format_volume(&mut disk, fatfs::FormatVolumeOptions::new()).unwrap();
+        drop(disk);
+
+        let filesystem = super::super::FatFilesystem::mount(
+            domain,
+            Box::new(MemoryBlockDevice {
+                storage: storage.clone(),
+                fail_flush: None,
+                fail_write_once: false,
+                read_only: false,
+            }),
+            region,
+            ax_fs_ng::block_filesystem::page_cache_host(),
+            None,
+        )
+        .unwrap();
+        (filesystem, storage)
     }
 }

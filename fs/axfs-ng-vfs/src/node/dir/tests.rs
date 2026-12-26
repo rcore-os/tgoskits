@@ -168,6 +168,15 @@ fn domain_writer_publishes_committed_rename_and_quarantines_uncertain_removal() 
         source.entry().position(),
         crate::DentryPosition::Indeterminate { .. }
     ));
+    let source_pos = source.position();
+    assert_eq!(source_pos.binding, crate::LocationBinding::Indeterminate);
+    assert!(
+        source_pos
+            .parent
+            .as_ref()
+            .is_some_and(|parent| parent.ptr_eq(&root))
+    );
+    assert_eq!(source_pos.name.as_ref(), "after");
     assert_eq!(source.absolute_path(), Err(VfsError::Io));
     assert!(matches!(root.lookup_no_follow("after"), Err(VfsError::Io)));
     assert!(matches!(

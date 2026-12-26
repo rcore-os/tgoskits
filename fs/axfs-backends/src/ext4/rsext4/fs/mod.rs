@@ -449,7 +449,11 @@ impl Ext4Filesystem {
                     .mark_inode_unlinked(self.id, InodeId::new(inode.as_u64()));
                 Ok(())
             }
-            ZeroLinkTransition::Reap(claim) => self.reap(claim),
+            ZeroLinkTransition::Reap(claim) => {
+                self.domain
+                    .notify_inode_retired(self.id, InodeId::new(claim.0.as_u64()));
+                self.reap(claim)
+            }
         }
     }
 

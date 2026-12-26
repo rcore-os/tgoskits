@@ -1,15 +1,18 @@
 use alloc::{
     boxed::Box,
+    collections::BTreeMap,
+    string::String,
     sync::{Arc, Weak},
 };
 use core::marker::PhantomPinned;
 
 use ax_block::{BlockDevice, block::BlockRegion, os::waiters::TaskWaiters};
-use ax_sync::{Mutex, MutexGuard};
+use ax_sync::{Mutex, MutexGuard, RawSpinLock};
 use axfs_ng_vfs::{
     CacheHost, CacheWriteback, CachedWriteAdmission, DirEntry, Filesystem, FilesystemCapabilities,
-    FilesystemId, FilesystemMountLease, FilesystemOps, InodeId, NamespaceWrite, Reference, StatFs,
-    VfsDomain, VfsError, VfsResult, WeakDirEntry, path::MAX_NAME_LEN,
+    FilesystemId, FilesystemMountLease, FilesystemOps, InodeId, InodeIdentityReservation,
+    NamespaceWrite, Reference, StatFs, VfsDomain, VfsError, VfsResult, WeakDirEntry,
+    path::MAX_NAME_LEN,
 };
 use slab::Slab;
 
@@ -22,7 +25,6 @@ use super::{
 
 pub struct FatFilesystemInner {
     pub inner: ff::FileSystem,
-    inode_allocator: Slab<()>,
     namespace_uncertain: bool,
     // Cached writers can outlive a single FAT call. The same mutex that
     // serializes cursor users serializes their admission with closure.
@@ -45,13 +47,82 @@ impl FatFilesystemInner {
         // do not authenticate any name by guessing which aliases changed.
         self.namespace_uncertain = true;
     }
+}
 
-    pub(crate) fn alloc_inode(&mut self) -> u64 {
+struct FatIdentityTable {
+    inode_allocator: Slab<()>,
+    by_slot: BTreeMap<(u64, String), Weak<FatIdentity>>,
+}
+
+impl FatIdentityTable {
+    fn new() -> Self {
+        Self {
+            inode_allocator: Slab::new(),
+            by_slot: BTreeMap::new(),
+        }
+    }
+
+    fn alloc_inode(&mut self) -> u64 {
         self.inode_allocator.insert(()) as u64 + 1
     }
 
-    pub(crate) fn release_inode(&mut self, ino: u64) {
+    fn release_inode(&mut self, ino: u64) {
         self.inode_allocator.remove(ino as usize - 1);
+    }
+
+    /// Removes `(parent, name)` from `by_slot` only when the slot still points
+    /// to `owner`, returning `parent` so the caller can drop it outside
+    /// `fs.identities` without recursive re-locking.
+    fn remove_if_owned(
+        &mut self,
+        slot: Option<(Arc<FatIdentity>, String)>,
+        owner: *const FatIdentity,
+    ) -> Option<Arc<FatIdentity>> {
+        let (parent, name) = slot?;
+        let key = (parent.inode, name);
+        if self
+            .by_slot
+            .get(&key)
+            .is_some_and(|existing| core::ptr::eq(existing.as_ptr(), owner))
+        {
+            self.by_slot.remove(&key);
+        }
+        Some(parent)
+    }
+}
+
+/// Canonical inode identity retained by live FAT nodes and optional VFS
+/// identity tokens without pinning open cursors or blocking unmount.
+pub(super) struct FatIdentity {
+    fs: Weak<FatFilesystem>,
+    inode: u64,
+    slot: RawSpinLock<Option<(Arc<FatIdentity>, String)>>,
+}
+
+impl InodeIdentityReservation for FatIdentity {}
+
+impl FatIdentity {
+    pub(super) fn inode(&self) -> u64 {
+        self.inode
+    }
+}
+
+impl Drop for FatIdentity {
+    fn drop(&mut self) {
+        let this: *const Self = self;
+        let detached_parent = {
+            let slot = self.slot.get_mut().take();
+            if let Some(fs) = self.fs.upgrade() {
+                let mut table = fs.identities.lock_irqsave();
+                let parent = table.remove_if_owned(slot, this);
+                table.release_inode(self.inode);
+                parent
+            } else {
+                slot.map(|(parent, _)| parent)
+            }
+        };
+        // Drop any parent identity outside `fs.identities` to prevent recursive re-locking.
+        drop(detached_parent);
     }
 }
 
@@ -60,6 +131,8 @@ pub struct FatFilesystem {
     cache: Arc<dyn CacheHost>,
     domain: Arc<VfsDomain>,
     inner: Mutex<FatFilesystemInner>,
+    identities: RawSpinLock<FatIdentityTable>,
+    root_identity: Arc<FatIdentity>,
     drained: TaskWaiters,
     pub(super) disk_flusher: SeekableDiskFlusher,
     self_ref: Weak<Self>,
@@ -120,24 +193,34 @@ impl FatFilesystem {
         let disk_flusher = disk.flusher();
         let inner = FatFilesystemInner {
             inner: ff::FileSystem::new(disk, fatfs::FsOptions::new()).map_err(into_vfs_err)?,
-            inode_allocator: Slab::new(),
             namespace_uncertain: false,
             cached_writers: 0,
             closing: false,
             _pinned: PhantomPinned,
         };
         Filesystem::try_new_with(domain, |id| {
-            Ok(Arc::new_cyclic(|self_ref| Self {
-                id,
-                cache,
-                domain: domain.clone(),
-                inner: Mutex::new(inner),
-                drained: TaskWaiters::new(),
-                disk_flusher,
-                self_ref: self_ref.clone(),
-                mount_lease: Mutex::new(Weak::new()),
-                root_dir: Mutex::new(None),
-                permissions,
+            Ok(Arc::new_cyclic(|self_ref| {
+                let mut identities = FatIdentityTable::new();
+                let root_inode = identities.alloc_inode();
+                let root_identity = Arc::new(FatIdentity {
+                    fs: self_ref.clone(),
+                    inode: root_inode,
+                    slot: RawSpinLock::new(None),
+                });
+                Self {
+                    id,
+                    cache,
+                    domain: domain.clone(),
+                    inner: Mutex::new(inner),
+                    identities: RawSpinLock::new(identities),
+                    root_identity,
+                    drained: TaskWaiters::new(),
+                    disk_flusher,
+                    self_ref: self_ref.clone(),
+                    mount_lease: Mutex::new(Weak::new()),
+                    root_dir: Mutex::new(None),
+                    permissions,
+                }
             }))
         })
     }
@@ -152,6 +235,68 @@ impl FatFilesystem {
         // Cache I/O can acquire the FAT mutex. Keep the node alive and
         // release both the native and namespace locks before draining it.
         txn.defer(move || cache.forget_inode(id, InodeId::new(entry.inode())));
+    }
+
+    /// Resolves or allocates the canonical inode identity for `(parent, name)`.
+    pub(super) fn resolve_child_identity(
+        &self,
+        parent: &Arc<FatIdentity>,
+        name: &str,
+    ) -> Arc<FatIdentity> {
+        let mut table = self.identities.lock_irqsave();
+        let key = (parent.inode, String::from(name));
+        if let Some(existing) = table.by_slot.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let inode = table.alloc_inode();
+        let identity = Arc::new(FatIdentity {
+            fs: self.self_ref.clone(),
+            inode,
+            slot: RawSpinLock::new(Some((parent.clone(), String::from(name)))),
+        });
+        table.by_slot.insert(key, Arc::downgrade(&identity));
+        identity
+    }
+
+    /// Rebinds a renamed FAT identity to its new `(parent, name)` slot while
+    /// keeping its inode number unchanged.
+    pub(super) fn rebind_identity(
+        &self,
+        identity: &Arc<FatIdentity>,
+        new_parent: &Arc<FatIdentity>,
+        new_name: &str,
+    ) {
+        let old_parent = {
+            let mut table = self.identities.lock_irqsave();
+            let mut slot = identity.slot.lock_irqsave();
+            let old = slot.replace((new_parent.clone(), String::from(new_name)));
+            let old_parent = table.remove_if_owned(old, Arc::as_ptr(identity));
+            table.by_slot.insert(
+                (new_parent.inode, String::from(new_name)),
+                Arc::downgrade(identity),
+            );
+            old_parent
+        };
+        // Drop any displaced parent outside `self.identities` to prevent recursive re-locking.
+        drop(old_parent);
+    }
+
+    /// Detaches a removed FAT identity from the namespace slot index so a
+    /// newly created entry with the same name receives a fresh inode number.
+    pub(super) fn detach_identity(&self, identity: &Arc<FatIdentity>) {
+        let old_parent = {
+            let mut table = self.identities.lock_irqsave();
+            let slot = identity.slot.lock_irqsave().take();
+            table.remove_if_owned(slot, Arc::as_ptr(identity))
+        };
+        drop(old_parent);
+    }
+
+    /// Notifies domain observers that a removed FAT inode's final reference is
+    /// dropping, before its inode number can be returned to the slab allocator.
+    pub(super) fn notify_inode_retired(&self, inode: u64) {
+        self.domain
+            .notify_inode_retired(self.id, InodeId::new(inode));
     }
 
     /// Locks the shared FAT state.
@@ -286,11 +431,18 @@ impl FilesystemOps for FatFilesystem {
         }
 
         let filesystem = self.self_ref.upgrade().expect("live filesystem owner");
+        let root_identity = self.root_identity.clone();
         let root = {
-            let mut inner = self.lock();
-            let inode = inner.alloc_inode();
+            let inner = self.lock();
             DirEntry::new_dir(
-                |entry| FatDirNode::into_dir_node(filesystem, inner.inner.root_dir(), inode, entry),
+                |entry| {
+                    FatDirNode::into_dir_node(
+                        filesystem,
+                        inner.inner.root_dir(),
+                        root_identity,
+                        entry,
+                    )
+                },
                 Reference::root(),
             )
         };

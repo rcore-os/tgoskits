@@ -391,8 +391,7 @@ impl File {
         if let Ok(bytes) = result
             && bytes > 0
         {
-            let path = path_for(inner.location()).into_owned();
-            crate::file::inotify::notify_modify_path(&path);
+            crate::file::inotify::notify_modify_location(inner.location());
         }
         result
     }

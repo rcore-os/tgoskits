@@ -11,15 +11,16 @@ use core::any::Any;
 use ax_sync::{Mutex, RawSpinLock};
 use axfs_ng_vfs::{
     DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileExtentMap, FileExtentTarget,
-    FilesystemOps, InodeLock, Location, Metadata, MetadataUpdate, NameKey, NamespaceAccess,
-    NamespaceDirMutOps, NamespaceLookupPolicy, NodeFlags, NodeOps, NodeType, Reference, TypeMap,
-    VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
+    FilesystemOps, InodeIdentityToken, InodeLock, Location, Metadata, MetadataUpdate, NameKey,
+    NamespaceAccess, NamespaceDirMutOps, NamespaceLookupPolicy, NodeFlags, NodeOps, NodeType,
+    Reference, TypeMap, VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
 };
 
 use super::{
     OPAQUE_MARKER_NAME, OverlayFs, WHITEOUT_DEVICE,
-    backing::{InodeOwner, OverlayBacking, OverlayFile},
+    backing::{OverlayBacking, OverlayFile},
     copy_up::apply_upper_metadata_raw,
+    owner::InodeOwner,
 };
 
 pub(super) struct OverlayDir {
@@ -60,8 +61,8 @@ impl OverlayDir {
         lowers: Arc<[Location]>,
         reference: Reference,
     ) -> DirEntry {
+        let owner = fs.owners.select_dir(&fs, upper.as_ref(), &lowers);
         let backing = OverlayBacking::Directory { upper, lowers };
-        let owner = fs.owners.select(&fs, &backing);
         DirEntry::new_dir(
             |this| {
                 DirNode::new(Arc::new(Self {
@@ -180,14 +181,19 @@ impl OverlayDir {
         }))
     }
 
-    pub(super) fn build(&self, name: &str, backing: OverlayBacking) -> VfsResult<DirEntry> {
+    pub(super) fn build(
+        &self,
+        access: NamespaceAccess<'_>,
+        name: &str,
+        backing: OverlayBacking,
+    ) -> VfsResult<DirEntry> {
         let parent = self.this.upgrade().ok_or(VfsError::BadState)?;
         let reference = Reference::new(Some(parent), name.to_string());
         match backing {
             OverlayBacking::Directory { upper, lowers } => {
                 Ok(Self::entry(self.fs.clone(), upper, lowers, reference))
             }
-            binding => OverlayFile::entry(&self.fs, binding, reference),
+            binding => OverlayFile::entry(&self.fs, access, binding, reference),
         }
     }
 
@@ -214,7 +220,7 @@ impl OverlayDir {
         } else {
             OverlayBacking::leaf(location, true)
         };
-        self.build(name, binding)
+        self.build(access, name, binding)
     }
 
     fn native_names(
@@ -257,7 +263,7 @@ impl OverlayDir {
 
 impl NodeOps for OverlayDir {
     fn inode(&self) -> u64 {
-        self.owner.inode
+        self.owner.inode()
     }
     fn metadata(&self) -> VfsResult<Metadata> {
         let mut metadata = self.selected()?.metadata()?;
@@ -284,6 +290,9 @@ impl NodeOps for OverlayDir {
     }
     fn inode_user_data(&self) -> Option<&RawSpinLock<TypeMap>> {
         Some(&self.owner.user_data)
+    }
+    fn retain_inode_identity(&self) -> Option<InodeIdentityToken> {
+        Some(self.owner.retain_identity())
     }
     fn metadata_lock(&self) -> Option<&InodeLock> {
         Some(&self.owner.metadata_lock)
@@ -323,7 +332,7 @@ impl DirNodeOps for OverlayDir {
         let backing = self
             .select(access, name.as_str())?
             .ok_or(VfsError::NotFound)?;
-        self.build(name.as_str(), backing)
+        self.build(access, name.as_str(), backing)
     }
 
     fn revalidate_child_in(
@@ -398,5 +407,11 @@ impl DirNodeOps for OverlayDir {
             .as_dir()?
             .inner()
             .map_extents(offset, len, target, extent_limit)
+    }
+}
+
+impl OverlayDir {
+    pub(super) fn mark_removed(&self) {
+        self.owner.mark_dir_removed(&self.fs);
     }
 }

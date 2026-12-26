@@ -25,7 +25,9 @@ mod types;
 mod write_admission;
 mod writeback_policy;
 
-pub use domain::{MountAdmission, VfsDomain};
+pub use domain::{
+    InodeIdentityReservation, InodeIdentityToken, InodeLifecycleObserver, MountAdmission, VfsDomain,
+};
 pub use fs::*;
 pub use mount::*;
 pub use namespace::{NamespaceAccess, NamespaceRead, NamespaceWrite};

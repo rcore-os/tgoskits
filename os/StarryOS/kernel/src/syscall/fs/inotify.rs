@@ -1,11 +1,15 @@
-use alloc::string::ToString;
 use core::ffi::{c_char, c_int};
 
-use linux_raw_sys::general::{AT_FDCWD, IN_CLOEXEC, IN_NONBLOCK};
+use axfs_ng_vfs::{AccessPolicy, NodePermission};
+use linux_raw_sys::general::{AT_FDCWD, AT_SYMLINK_NOFOLLOW, IN_CLOEXEC, IN_NONBLOCK};
 
 use crate::{
     StarryError, StarryResult,
-    file::{FileLike, add_file_like, get_file_like, inotify::Inotify, resolve_at},
+    file::{
+        FileLike, InodeKey, add_file_like, get_file_like,
+        inotify::{Inotify, ValidatedWatchMask},
+        resolve_at,
+    },
     mm::vm_load_path_string,
 };
 
@@ -28,18 +32,40 @@ pub fn sys_inotify_add_watch(
     path: *const c_char,
     mask: u32,
 ) -> crate::StarryResult<isize> {
-    let path = vm_load_path_string(current, path)?;
-    debug!("sys_inotify_add_watch <= fd: {fd}, path: {path}, mask: {mask}");
+    // Match Linux SYSCALL_DEFINE3(inotify_add_watch) validation order:
+    // validate mask bits before resolving fd, then verify fd and flag conflicts
+    // before touching the user pathname.
+    let validated_mask = ValidatedWatchMask::parse_bits(mask)?;
 
-    let resolved_path = resolve_at(AT_FDCWD, Some(&path), 0, &current.as_thread().cred())?
-        .into_file()
-        .and_then(|loc| loc.absolute_path().ok().map(|path| path.to_string()))
-        .ok_or(StarryError::InvalidInput)?;
-
-    let inotify = get_file_like(fd)?
+    let file = get_file_like(fd)?;
+    let request = validated_mask.into_request()?;
+    let inotify = file
         .downcast_arc::<Inotify>()
         .map_err(|_| StarryError::InvalidInput)?;
-    inotify.add_watch(resolved_path, mask).map(|wd| wd as isize)
+
+    let path = vm_load_path_string(current, path)?;
+    debug!("sys_inotify_add_watch <= fd: {fd}, path: {path}, mask: {mask:#x}");
+
+    let cred = current.as_thread().cred();
+    let resolve_flags = if request.dont_follow {
+        AT_SYMLINK_NOFOLLOW
+    } else {
+        0
+    };
+    let location = resolve_at(AT_FDCWD, Some(&path), resolve_flags, &cred)?
+        .into_file()
+        .ok_or(StarryError::InvalidInput)?;
+    if request.only_dir {
+        location.check_is_dir()?;
+    }
+    // Match Linux inotify_find_inode(): caller must have MAY_READ on the target.
+    cred.check_access(&location, NodePermission::OTHER_READ)?;
+
+    let inode = InodeKey::for_location(&location);
+    let identity = location.entry().retain_inode_identity();
+    inotify
+        .add_watch(inode, identity, request.options)
+        .map(|wd| wd as isize)
 }
 
 pub fn sys_inotify_rm_watch(fd: c_int, wd: c_int) -> StarryResult<isize> {

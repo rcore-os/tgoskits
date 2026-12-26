@@ -27,10 +27,10 @@ use core::{
 use ax_sync::{Mutex, RawSpinLock};
 use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileNode,
-    FileRangeOperation, FileTime, Filesystem, FilesystemMountLease, FilesystemOps, InodeLock,
-    Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType, Reference,
-    RegularFileOps, StatFs, SymlinkOps, TypeMap, VfsDomain, VfsError, VfsResult, WeakDirEntry,
-    XattrOps, XattrSetMode,
+    FileRangeOperation, FileTime, Filesystem, FilesystemId, FilesystemMountLease, FilesystemOps,
+    InodeId, InodeLock, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType,
+    Reference, RegularFileOps, StatFs, SymlinkOps, TypeMap, VfsDomain, VfsError, VfsResult,
+    WeakDirEntry, XattrOps, XattrSetMode,
 };
 use hashbrown::HashMap;
 use slab::Slab;
@@ -155,6 +155,7 @@ pub enum MemoryKind {
 /// A simple in-memory filesystem that supports basic file operations.
 pub struct MemoryFs {
     domain: Arc<VfsDomain>,
+    id: FilesystemId,
     storage: StorageFactory,
     wall_time: Option<fn() -> Duration>,
     self_ref: Weak<Self>,
@@ -165,8 +166,9 @@ pub struct MemoryFs {
     inode_limit: Option<NonZeroU64>,
     used_inodes: AtomicU64,
     // Inodes may be released from atomic cleanup paths, so the slab and
-    // metadata locks must not sleep.
-    inodes: RawSpinLock<Slab<Arc<Inode>>>,
+    // metadata locks must not sleep. `None` reserves a retiring inode slot
+    // while domain lifecycle observers run outside locks.
+    inodes: RawSpinLock<Slab<Option<Arc<Inode>>>>,
     // root_dir() is used while mounting pseudofs during early startup, before
     // Starry has reached a sleepable task context.
     root: RawSpinLock<Option<WeakDirEntry>>,
@@ -226,39 +228,49 @@ impl MemoryFs {
             MemoryKind::Devtmpfs => ("devtmpfs", TMPFS_MAGIC, None, None),
             MemoryKind::Tmpfs { bytes, inodes } => ("tmpfs", TMPFS_MAGIC, bytes, inodes),
         };
-        let handle = Arc::new_cyclic(|this| Self {
-            domain: domain.clone(),
-            self_ref: this.clone(),
-            storage,
-            wall_time,
-            name,
-            fs_type,
-            size_limit,
-            used_bytes: AtomicU64::new(0),
-            inode_limit,
-            used_inodes: AtomicU64::new(0),
-            inodes: RawSpinLock::new(Slab::new()),
-            root: RawSpinLock::new(None),
-            mount_lease: RawSpinLock::new(Weak::new()),
-        });
-        let root_ino = Inode::new(
-            &handle,
-            None,
-            CreateSpec::Directory,
-            CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0),
-            0,
-        )
-        .expect("an empty filesystem has quota for its root inode");
-        let root = DirEntry::new_dir(
-            |this| DirNode::new(MemoryNode::new(handle.clone(), root_ino, Some(this))),
-            Reference::root(),
-        );
-        *handle.root.lock_irqsave() = Some(root.downgrade());
-        (Filesystem::new(domain, handle.clone()), handle)
+        let mut created = None;
+        let filesystem = Filesystem::try_new_with(domain, |id| {
+            let handle = Arc::new_cyclic(|this| Self {
+                domain: domain.clone(),
+                id,
+                self_ref: this.clone(),
+                storage,
+                wall_time,
+                name,
+                fs_type,
+                size_limit,
+                used_bytes: AtomicU64::new(0),
+                inode_limit,
+                used_inodes: AtomicU64::new(0),
+                inodes: RawSpinLock::new(Slab::new()),
+                root: RawSpinLock::new(None),
+                mount_lease: RawSpinLock::new(Weak::new()),
+            });
+            let root_ino = Inode::new(
+                &handle,
+                None,
+                CreateSpec::Directory,
+                CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0),
+                0,
+            )
+            .expect("an empty filesystem has quota for its root inode");
+            let root = DirEntry::new_dir(
+                |this| DirNode::new(MemoryNode::new(handle.clone(), root_ino, Some(this))),
+                Reference::root(),
+            );
+            *handle.root.lock_irqsave() = Some(root.downgrade());
+            created = Some(handle.clone());
+            Ok(handle)
+        })
+        .expect("memory filesystem creation is infallible");
+        (filesystem, created.expect("memory filesystem handle"))
     }
 
     fn get(&self, ino: u64) -> Arc<Inode> {
-        self.inodes.lock_irqsave()[ino as usize - 1].clone()
+        self.inodes.lock_irqsave()[ino as usize - 1]
+            .as_ref()
+            .expect("live memory inode")
+            .clone()
     }
 
     fn current_file_time(&self) -> Option<FileTime> {
@@ -413,17 +425,30 @@ impl FilesystemOps for MemoryFs {
 }
 
 fn release_inode(fs: &MemoryFs, inode: &Arc<Inode>, nlink: u64) {
-    let mut inodes = fs.inodes.lock_irqsave();
-    let mut metadata = inode.metadata.lock_irqsave();
-    if nlink != 0 && metadata.node_type != NodeType::Directory {
-        if metadata.nlink > 1 {
-            fs.used_inodes.fetch_sub(1, AtomicOrdering::AcqRel);
+    let retired = {
+        let mut inodes = fs.inodes.lock_irqsave();
+        let mut metadata = inode.metadata.lock_irqsave();
+        if nlink != 0 && metadata.node_type != NodeType::Directory {
+            if metadata.nlink > 1 {
+                fs.used_inodes.fetch_sub(1, AtomicOrdering::AcqRel);
+            }
+            fs.record_inode_change(&mut metadata);
         }
-        fs.record_inode_change(&mut metadata);
-    }
-    metadata.nlink -= nlink;
-    if metadata.nlink == 0 && Arc::strong_count(inode) == 2 {
-        inodes.remove(metadata.inode as usize - 1);
+        metadata.nlink -= nlink;
+        if metadata.nlink == 0 && Arc::strong_count(inode) == 2 {
+            // Keep the slab slot reserved as `None` while notifying lifecycle
+            // observers outside locks so the inode number cannot be reused first.
+            inodes[metadata.inode as usize - 1]
+                .take()
+                .map(|removed| (metadata.inode, removed))
+        } else {
+            None
+        }
+    };
+    if let Some((ino, removed)) = retired {
+        drop(removed);
+        fs.domain.notify_inode_retired(fs.id, InodeId::new(ino));
+        fs.inodes.lock_irqsave().remove(ino as usize - 1);
     }
 }
 
@@ -541,7 +566,7 @@ impl Inode {
             user_data: axfs_ng_vfs::RawSpinLock::new(user_data),
             xattrs: Mutex::new(BTreeMap::new()),
         });
-        entry.insert(result.clone());
+        entry.insert(Some(result.clone()));
         drop(inodes);
         if let NodeContent::Dir(dir) = &result.content {
             let mut entries = dir.entries.lock_irqsave_nested(dir_entries_subclass);

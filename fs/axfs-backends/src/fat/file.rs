@@ -1,22 +1,28 @@
 use alloc::{sync::Arc, vec};
-use core::{any::Any, mem, ops::Deref};
+use core::{
+    any::Any,
+    mem,
+    ops::Deref,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use axfs_ng_vfs::{
-    FileNode, FilesystemOps, InodeLock, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodeType,
-    RegularFileOps, VfsResult,
+    FileNode, FilesystemOps, InodeIdentityToken, InodeLock, Metadata, MetadataUpdate, NodeFlags,
+    NodeOps, NodeType, RegularFileOps, VfsResult,
 };
 use fatfs::{Read, Seek, SeekFrom, Write};
 
 use super::{
     FsRef, ff,
-    fs::{FatFilesystem, FatFilesystemInner},
+    fs::{FatFilesystem, FatFilesystemInner, FatIdentity},
     util::{file_metadata, into_vfs_err, update_file_metadata},
 };
 
 pub struct FatFileNode {
     pub(super) fs: Arc<FatFilesystem>,
     pub(super) inner: FsRef<ff::File<'static>>,
-    inode: u64,
+    identity: Arc<FatIdentity>,
+    removed: AtomicBool,
     // FAT uses NamespaceLookupPolicy::Permanent without hard links and caches
     // one canonical DirEntry per live file, so FatFileNode is the sole
     // canonical owner of its inode metadata lock.
@@ -24,15 +30,29 @@ pub struct FatFileNode {
 }
 
 impl FatFileNode {
-    pub(super) fn into_file_node(fs: Arc<FatFilesystem>, file: ff::File, inode: u64) -> FileNode {
+    pub(super) fn into_file_node(
+        fs: Arc<FatFilesystem>,
+        file: ff::File,
+        identity: Arc<FatIdentity>,
+    ) -> FileNode {
         FileNode::new(Arc::new(Self {
             fs,
             // SAFETY: The node owns the pinned filesystem through its Arc.
             // Drop clears the cursor under the filesystem lock before releasing that Arc.
             inner: FsRef::new(unsafe { mem::transmute::<ff::File, ff::File>(file) }),
-            inode,
+            identity,
+            removed: AtomicBool::new(false),
             metadata_lock: InodeLock::new(),
         }))
+    }
+
+    pub(super) fn identity(&self) -> &Arc<FatIdentity> {
+        &self.identity
+    }
+
+    pub(super) fn mark_removed(&self) {
+        self.removed.store(true, Ordering::Release);
+        self.fs.detach_identity(&self.identity);
     }
 }
 
@@ -59,13 +79,18 @@ unsafe impl Sync for FatFileNode {}
 
 impl NodeOps for FatFileNode {
     fn inode(&self) -> u64 {
-        self.inode
+        self.identity.inode()
     }
 
     fn metadata(&self) -> VfsResult<Metadata> {
         let fs = self.fs.lock_live()?;
         let file = self.inner.borrow(&fs)?;
-        Ok(file_metadata(&fs, &file, NodeType::RegularFile, self.inode))
+        Ok(file_metadata(
+            &fs,
+            &file,
+            NodeType::RegularFile,
+            self.identity.inode(),
+        ))
     }
 
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
@@ -99,6 +124,10 @@ impl NodeOps for FatFileNode {
 
     fn flags(&self) -> NodeFlags {
         NodeFlags::BLOCKING
+    }
+
+    fn retain_inode_identity(&self) -> Option<InodeIdentityToken> {
+        Some(InodeIdentityToken::new(self.identity.clone()))
     }
 
     fn metadata_lock(&self) -> Option<&InodeLock> {
@@ -172,10 +201,15 @@ impl RegularFileOps for FatFileNode {
 
 impl Drop for FatFileNode {
     fn drop(&mut self) {
-        let mut filesystem = self.fs.lock();
-        // fatfs can flush a file-backed cursor during drop. Keep the owner
-        // alive and serialize the flush with all other FAT operations.
-        self.inner.replace(&filesystem, None);
-        filesystem.release_inode(self.inode);
+        let removed = self.removed.load(Ordering::Acquire);
+        {
+            let filesystem = self.fs.lock();
+            // fatfs can flush a file-backed cursor during drop. Keep the owner
+            // alive and serialize the flush with all other FAT operations.
+            self.inner.replace(&filesystem, None);
+        }
+        if removed {
+            self.fs.notify_inode_retired(self.identity.inode());
+        }
     }
 }

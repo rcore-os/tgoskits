@@ -9,25 +9,72 @@
 //! conservative: hard links are forced through upper, lower-backed directory
 //! rename is rejected, and index/redirect_dir are handled by mount option
 //! validation rather than by full semantic support here.
+//!
+//! # Identity Ownership, Retention, Retirement, and Lock Ordering
+//!
+//! - **Mount-scoped retention (`OverlayFs::retained_bindings`)**: keyed by
+//!   merged overlay inode ID and storing either
+//!   `RetainedBinding::Active(Arc<OverlayIdentity>)` or
+//!   `RetainedBinding::CleanupPending(PrivateBackingLocator)`. An `Active`
+//!   entry is retained *only* while an identity has a live private backing link
+//!   in `work_dir` to recover after cache eviction, or has hidden/consumed some
+//!   lower hardlink slots whose accounting surviving lower aliases still need.
+//!   Plain lookups, unmodified files, and single-link copy-ups are never
+//!   permanently cached. `OverlayIdentity` holds only `Weak<OverlayFs>` and
+//!   never retains `InodeOwner`, `Location`, open handles, or mount leases.
+//! - **Live owners (`InodeOwners`)**: keyed by merged inode ID with
+//!   `Weak<InodeOwner>`. Cache eviction and file closes drop `InodeOwner`
+//!   normally; lookup reconstructs a fresh `InodeOwner` from the retained
+//!   `OverlayIdentity` (recovering the verified `work_dir` private backing
+//!   outside table locks and double-checking before publication).
+//! - **Optional external identity tokens (`InodeIdentityToken`)**: hold only
+//!   `Arc<OverlayIdentity>` (and propagate native backend reservations) so
+//!   callers such as `inotify` keep stable inode numbers across eviction.
+//!   Tokens neither pin mounts/open handles nor delay terminal retirement.
+//! - **Retirement and cleanup**: once logical links reach zero under a
+//!   namespace write transaction, `OverlayIdentity` marks `retired`, detaches
+//!   its pointer-verified native keys, and moves any `PrivateBackingLocator`
+//!   from `Active` to `CleanupPending` (or removes the entry when none exists).
+//!   Terminal `VfsDomain::notify_inode_retired` fires at most once when logical
+//!   links are zero and the final live `InodeOwner` exits (`live_owners == 0`).
+//!   Normal retirement and `OverlayMountLease::drop` share
+//!   `remove_private_backing_in`, verifying `work_name` + `upper_key` before
+//!   unlinking; transient errors keep `CleanupPending` for retry during mount
+//!   lifetime, while final unmount drains both `Active` and `CleanupPending`
+//!   outside locks and logs diagnostics if a private link still cannot be
+//!   removed (no post-unmount automatic retry).
+//! - **Lock ordering**: VFS `NamespaceWrite` / `NamespaceAccess` is outermost.
+//!   When both spinlocks are needed, acquire `IdentityRegistry` before
+//!   `OverlayIdentity::state`. `retained_bindings` and `InodeOwners` are never
+//!   nested with those spinlocks. No VFS I/O, observer callbacks, waits, or
+//!   final `Arc` drops happen while holding any table lock.
 
-use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicU64, Ordering};
+use alloc::{boxed::Box, collections::BTreeMap, string::String, sync::Arc, vec::Vec};
+use core::{
+    fmt,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use ax_fs_ng::file::{File, FileBackend, FileDataHandle, FileFlags, OpenOptions};
 use ax_sync::RawSpinLock;
 use axfs_ng_vfs::{
-    DeviceId, DirEntry, Filesystem, FilesystemMountLease, FilesystemOps, Location,
-    MountConfigContext, MountParameter, MountRequest, NodeType, StatFs, VfsDomain, VfsError,
-    VfsResult, WeakDirEntry, tree::dummy_stat_fs,
+    DeviceId, DirEntry, Filesystem, FilesystemId, FilesystemMountLease, FilesystemOps, InodeId,
+    Location, MountConfigContext, MountParameter, MountRequest, NamespaceAccess, NamespaceWrite,
+    NodeType, StatFs, VfsDomain, VfsError, VfsResult, WeakDirEntry, tree::dummy_stat_fs,
 };
 
+mod alias;
 mod backing;
 mod copy_up;
 mod directory;
+mod identity;
 mod mutation;
+mod owner;
 
-use backing::{InodeOwners, OverlayFile};
-use directory::OverlayDir;
+use backing::OverlayFile;
+use directory::{OverlayDir, lookup_native};
+use identity::{IdentityRegistry, NativeInode, OverlayIdentity, PrivateBackingLocator};
+use owner::InodeOwners;
 
 const OVERLAY_MAGIC: u32 = 0x794c7630;
 const WHITEOUT_DEVICE: DeviceId = DeviceId::new(0, 0);
@@ -200,29 +247,55 @@ fn new_overlayfs(domain: &Arc<VfsDomain>, mut options: OverlayOptions) -> VfsRes
         options.upper_dir = Some(private_upper);
         options.work_dir = Some(private_work);
     }
-    let fs = Arc::new(OverlayFs {
-        domain: domain.clone(),
-        work_dir: options.work_dir,
-        root: RawSpinLock::new(None),
-        next_inode: AtomicU64::new(1),
-        owners: InodeOwners::default(),
-        #[cfg(all(test, feature = "host-test"))]
-        fault: ax_sync::Mutex::new(None),
-    });
-    let root = OverlayDir::entry(
-        fs.clone(),
-        options.upper_dir,
-        options.lower_dirs.into(),
-        axfs_ng_vfs::Reference::root(),
-    );
-    *fs.root.lock_irqsave() = Some(root.downgrade());
-    let owner = Arc::new(OverlayMountLease { _root: root });
-    Ok(Filesystem::new_with_mount_lease(domain, fs, Some(owner)))
+    Filesystem::try_new_with_mount_lease(domain, |id| {
+        let fs = Arc::new(OverlayFs {
+            domain: domain.clone(),
+            id,
+            work_dir: options.work_dir,
+            root: RawSpinLock::new(None),
+            next_inode: AtomicU64::new(1),
+            owners: InodeOwners::default(),
+            identities: IdentityRegistry::default(),
+            retained_bindings: ax_sync::Mutex::new(BTreeMap::new()),
+            #[cfg(all(test, feature = "host-test"))]
+            fault: ax_sync::Mutex::new(None),
+            #[cfg(all(test, feature = "host-test"))]
+            identity_rejected_drop_hook: ax_sync::Mutex::new(None),
+            #[cfg(all(test, feature = "host-test"))]
+            private_backing_remove_fault: ax_sync::Mutex::new(None),
+        });
+        let root = OverlayDir::entry(
+            fs.clone(),
+            options.upper_dir,
+            options.lower_dirs.into(),
+            axfs_ng_vfs::Reference::root(),
+        );
+        *fs.root.lock_irqsave() = Some(root.downgrade());
+        let owner: Arc<dyn FilesystemMountLease> = Arc::new(OverlayMountLease {
+            fs: fs.clone(),
+            _root: root,
+        });
+        Ok((fs, Some(owner)))
+    })
 }
 
-#[derive(Debug)]
 struct OverlayMountLease {
+    fs: Arc<OverlayFs>,
     _root: DirEntry,
+}
+
+impl fmt::Debug for OverlayMountLease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OverlayMountLease")
+            .field("id", &self.fs.id)
+            .finish()
+    }
+}
+
+impl Drop for OverlayMountLease {
+    fn drop(&mut self) {
+        self.fs.cleanup_private_backings();
+    }
 }
 
 impl FilesystemMountLease for OverlayMountLease {}
@@ -305,21 +378,276 @@ fn open_data_backing(file: &File, overlay: &OverlayFile, direct: bool) -> VfsRes
         .into_file()
 }
 
+/// Mount-scoped retention entry for an overlay merged inode.
+///
+/// - `Active`: retains a pure `OverlayIdentity` (no `InodeOwner`, `Location`,
+///   `DirEntry`, or strong mount lease) only while a private backing link
+///   exists or partially consumed lower hardlink accounting is still needed
+///   across dentry/owner cache eviction.
+/// - `CleanupPending`: retains only the pure `PrivateBackingLocator` after the
+///   logical inode has retired (or an uninstalled copy-up rollback failed),
+///   allowing verified cleanup and unmount retry without pinning any identity
+///   or delaying retirement notifications.
+enum RetainedBinding {
+    Active(Arc<OverlayIdentity>),
+    CleanupPending(PrivateBackingLocator),
+}
+
+#[cfg(all(test, feature = "host-test"))]
+enum PrivateBackingRemoveFault {
+    Lookup(VfsError),
+    Unlink(VfsError),
+}
+
 struct OverlayFs {
     domain: Arc<VfsDomain>,
+    id: FilesystemId,
     work_dir: Option<Location>,
     // Mount topology readers can request the root with preemption disabled.
     root: RawSpinLock<Option<WeakDirEntry>>,
     next_inode: AtomicU64,
     owners: InodeOwners,
+    identities: IdentityRegistry,
+    retained_bindings: ax_sync::Mutex<BTreeMap<u64, RetainedBinding>>,
     #[cfg(all(test, feature = "host-test"))]
     fault: ax_sync::Mutex<Option<tests::RenameHook>>,
+    #[cfg(all(test, feature = "host-test"))]
+    identity_rejected_drop_hook: ax_sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(all(test, feature = "host-test"))]
+    private_backing_remove_fault: ax_sync::Mutex<Option<PrivateBackingRemoveFault>>,
 }
 
 impl OverlayFs {
+    fn notify_inode_retired(&self, inode: u64) {
+        self.domain
+            .notify_inode_retired(self.id, InodeId::new(inode));
+    }
+
+    pub(super) fn sync_retained_identity(&self, identity: &Arc<OverlayIdentity>) {
+        if identity.needs_mount_retention() {
+            let displaced = {
+                let mut map = self.retained_bindings.lock();
+                match map.get(&identity.inode()) {
+                    Some(RetainedBinding::Active(existing)) if Arc::ptr_eq(existing, identity) => {
+                        None
+                    }
+                    _ => map.insert(identity.inode(), RetainedBinding::Active(identity.clone())),
+                }
+            };
+            drop(displaced);
+        } else {
+            let removed = {
+                let mut map = self.retained_bindings.lock();
+                match map.get(&identity.inode()) {
+                    Some(RetainedBinding::Active(existing)) if Arc::ptr_eq(existing, identity) => {
+                        map.remove(&identity.inode())
+                    }
+                    _ => None,
+                }
+            };
+            drop(removed);
+        }
+    }
+
+    pub(super) fn transition_retired_binding(
+        &self,
+        identity: &OverlayIdentity,
+        locator: Option<PrivateBackingLocator>,
+    ) {
+        let displaced = {
+            let mut map = self.retained_bindings.lock();
+            match locator {
+                Some(locator) => {
+                    map.insert(identity.inode(), RetainedBinding::CleanupPending(locator))
+                }
+                None => match map.get(&identity.inode()) {
+                    Some(RetainedBinding::Active(existing))
+                        if core::ptr::eq(Arc::as_ptr(existing), identity) =>
+                    {
+                        map.remove(&identity.inode())
+                    }
+                    _ => None,
+                },
+            }
+        };
+        drop(displaced);
+    }
+
+    pub(super) fn register_cleanup_pending(&self, locator: PrivateBackingLocator) -> u64 {
+        let key = self.allocate_inode();
+        let displaced = self
+            .retained_bindings
+            .lock()
+            .insert(key, RetainedBinding::CleanupPending(locator));
+        drop(displaced);
+        key
+    }
+
+    fn lookup_private_backing(
+        &self,
+        access: NamespaceAccess<'_>,
+        work: &Location,
+        name: &str,
+    ) -> VfsResult<Option<Location>> {
+        #[cfg(all(test, feature = "host-test"))]
+        if let Some(err) = self.take_private_backing_lookup_fault() {
+            return Err(err);
+        }
+        lookup_native(access, work, name)
+    }
+
+    fn unlink_private_backing_in(
+        &self,
+        txn: &mut NamespaceWrite<'_>,
+        work: &Location,
+        name: &str,
+    ) -> VfsResult<()> {
+        #[cfg(all(test, feature = "host-test"))]
+        if let Some(err) = self.take_private_backing_unlink_fault() {
+            return Err(err);
+        }
+        work.unlink_in(txn, name, false).status
+    }
+
+    /// Verifies and removes an overlay-owned private backing link inside `txn`.
+    ///
+    /// Both normal retirement and unmount cleanup share this identity check:
+    /// the entry in `work_dir` is unlinked only when its current `NativeInode`
+    /// still matches `locator.upper_key`. The pending registration is removed
+    /// only when it still matches `(inode, locator)` and the entry is confirmed
+    /// unlinked, already absent, or replaced by a different object; temporary
+    /// lookup/unlink errors leave `CleanupPending` registered so unmount
+    /// cleanup can retry. No filesystem operations run while holding
+    /// `self.retained_bindings`.
+    pub(super) fn remove_private_backing_in(
+        &self,
+        txn: &mut NamespaceWrite<'_>,
+        inode: u64,
+        locator: &PrivateBackingLocator,
+    ) -> bool {
+        let Some(work) = self.work_dir.as_ref() else {
+            self.clear_matching_cleanup_pending(inode, locator);
+            return true;
+        };
+        let resolved = match self.lookup_private_backing(txn.access(), work, &locator.work_name) {
+            Ok(Some(found)) => {
+                let matches = NativeInode::of(&found, true) == locator.upper_key;
+                txn.access().defer_drop(found);
+                if !matches {
+                    true
+                } else {
+                    match self.unlink_private_backing_in(txn, work, &locator.work_name) {
+                        Ok(()) | Err(VfsError::NotFound) => true,
+                        Err(error) => {
+                            log::warn!(
+                                "cannot remove overlay private backing {}: {error:?}",
+                                locator.work_name
+                            );
+                            false
+                        }
+                    }
+                }
+            }
+            Ok(None) | Err(VfsError::NotFound) => true,
+            Err(error) => {
+                log::warn!(
+                    "cannot inspect overlay private backing {}: {error:?}",
+                    locator.work_name
+                );
+                false
+            }
+        };
+        if resolved {
+            self.clear_matching_cleanup_pending(inode, locator);
+        }
+        resolved
+    }
+
+    fn clear_matching_cleanup_pending(&self, inode: u64, locator: &PrivateBackingLocator) {
+        let removed = {
+            let mut map = self.retained_bindings.lock();
+            if matches!(
+                map.get(&inode),
+                Some(RetainedBinding::CleanupPending(current)) if current == locator
+            ) {
+                map.remove(&inode)
+            } else {
+                None
+            }
+        };
+        drop(removed);
+    }
+
+    pub(super) fn cleanup_private_backings(&self) {
+        let entries: Vec<(u64, RetainedBinding)> = {
+            let mut map = self.retained_bindings.lock();
+            core::mem::take(&mut *map).into_iter().collect()
+        };
+        if entries.is_empty() {
+            return;
+        }
+        let mut locators = Vec::new();
+        for (inode, entry) in entries {
+            match entry {
+                RetainedBinding::Active(identity) => {
+                    if let Some(locator) = identity.private_backing_locator() {
+                        locators.push((inode, locator));
+                    }
+                    drop(identity);
+                }
+                RetainedBinding::CleanupPending(locator) => {
+                    locators.push((inode, locator));
+                }
+            }
+        }
+        if locators.is_empty() || self.work_dir.is_none() {
+            return;
+        }
+        let mut txn = self.domain.write_namespace();
+        for (inode, locator) in &locators {
+            if !self.remove_private_backing_in(&mut txn, *inode, locator) {
+                log::warn!(
+                    "overlay unmount left private backing {} unresolved after final cleanup \
+                     attempt",
+                    locator.work_name
+                );
+            }
+        }
+    }
+
+    #[cfg(all(test, feature = "host-test"))]
+    fn take_private_backing_lookup_fault(&self) -> Option<VfsError> {
+        let mut guard = self.private_backing_remove_fault.lock();
+        if matches!(*guard, Some(PrivateBackingRemoveFault::Lookup(_)))
+            && let Some(PrivateBackingRemoveFault::Lookup(err)) = guard.take()
+        {
+            return Some(err);
+        }
+        None
+    }
+
+    #[cfg(all(test, feature = "host-test"))]
+    fn take_private_backing_unlink_fault(&self) -> Option<VfsError> {
+        let mut guard = self.private_backing_remove_fault.lock();
+        if matches!(*guard, Some(PrivateBackingRemoveFault::Unlink(_)))
+            && let Some(PrivateBackingRemoveFault::Unlink(err)) = guard.take()
+        {
+            return Some(err);
+        }
+        None
+    }
+
     #[cfg(all(test, feature = "host-test"))]
     fn take_rename_fault(&self) -> Option<tests::RenameHook> {
         self.fault.lock().take()
+    }
+
+    #[cfg(all(test, feature = "host-test"))]
+    pub(super) fn run_identity_rejected_drop_hook(&self) {
+        let hook = self.identity_rejected_drop_hook.lock().take();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     fn allocate_inode(&self) -> u64 {
