@@ -46,7 +46,7 @@ impl VcpuInterrupts {
         let slots = (0..count)
             .map(|_| VcpuSlot {
                 affinity: AtomicU64::new(DETACHED),
-                state: RawSpinLock::new(None),
+                state: RawSpinLock::new_initialized(None),
             })
             .collect();
         Self { slots }

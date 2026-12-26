@@ -238,7 +238,7 @@ impl FwCfg {
             acpi_loader: acpi.loader,
             cpu_num,
             ram_size,
-            state: Mutex::new(FwCfgState {
+            state: Mutex::new_initialized(FwCfgState {
                 selected: FW_CFG_SIGNATURE,
                 offset: 0,
                 dma_address: 0,

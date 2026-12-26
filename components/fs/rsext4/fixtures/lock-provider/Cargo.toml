@@ -1,0 +1,29 @@
+[package]
+name = "rsext4-lock-provider-fixture"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+default = []
+host = []
+host-blocking = ["host", "rsext4/lock-api"]
+lock-api-spin = ["rsext4/lock-api"]
+lock-api-irqsave = ["rsext4/lock-api"]
+native-provider = []
+unbound-link-api = ["rsext4/lock-api"]
+
+[[bin]]
+name = "rsext4-lock-provider-fixture"
+path = "src/main.rs"
+
+[dependencies]
+rsext4 = { path = "../..", default-features = false }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"

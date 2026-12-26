@@ -10,7 +10,7 @@ categories = ["embedded", "hardware-support", "no-std"]
 keywords = ["sg2002", "cvitek", "tpu", "ion"]
 
 [dependencies]
-ax-sync.workspace = true
+ax-sync = { workspace = true, default-features = false, features = ["context", "spin"] }
 ax-memory-addr = { workspace = true }
 axklib.workspace = true
 dma-api.workspace = true

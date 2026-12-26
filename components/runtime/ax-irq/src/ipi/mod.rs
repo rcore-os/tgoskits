@@ -43,7 +43,7 @@ struct CpuEndpoint {
 }
 
 impl CpuEndpoint {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
             edge: notification::DeliveryEdge::new(),
             state: AtomicU8::new(IPI_CPU_NOT_READY),

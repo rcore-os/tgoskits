@@ -69,7 +69,7 @@ impl Device {
         let dma = host.kernel.clone();
         let ctx = host.dev_mut()?.new_ctx(slot_id, is_64, &dma)?;
         let bell = host.new_slot_bell(slot_id);
-        let bell = Arc::new(RawSpinLock::new(bell));
+        let bell = Arc::new(RawSpinLock::new_initialized(bell));
         // let port_speed = host.port_speed(port);
         let desc = unsafe { core::mem::zeroed() };
 

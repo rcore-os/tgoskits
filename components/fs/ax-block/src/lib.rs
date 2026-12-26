@@ -9,6 +9,7 @@ pub mod access;
 pub mod block;
 mod error;
 pub mod os;
+pub mod sync;
 pub mod volume;
 pub use access::{DiskMaintenance, VolumeAccess, VolumeDescriptor, VolumeLease, VolumePermissions};
 #[cfg(feature = "cache")]

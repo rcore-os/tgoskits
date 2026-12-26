@@ -43,7 +43,7 @@ impl BlockCacheShared {
             device_key,
             consumers: AtomicUsize::new(0),
             state: Arc::new(BlockAddressSpace::new(geometry)),
-            endpoint: Mutex::new(endpoint),
+            endpoint: Mutex::new_initialized(endpoint),
         }
     }
 

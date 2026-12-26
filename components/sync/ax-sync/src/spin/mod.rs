@@ -1,4 +1,4 @@
-//! OS-independent non-sleeping lock wrappers.
+//! Exclusive spin locking and static backend interfaces.
 
 use core::{
     cell::UnsafeCell,
@@ -6,204 +6,273 @@ use core::{
     marker::PhantomData,
     ops::{Deref, DerefMut},
     panic::Location,
-    sync::atomic::{AtomicBool, AtomicUsize},
+    sync::atomic::AtomicBool,
 };
 
-use crate::{
-    context::{PreemptIrqSaveState, PreemptState, RawState},
-    interface::{
-        CONTEXT_PREEMPT, CONTEXT_PREEMPT_IRQSAVE, CONTEXT_RAW, ContextState, LOCK_MODE_READ,
-        LOCK_MODE_WRITE, LockMetadata,
-    },
-};
+use trait_ffi::def_extern_trait;
 
-/// A non-sleeping mutual-exclusion lock.
+#[cfg(feature = "context")]
+use crate::context::PreemptIrqSaveGuard;
+use crate::inline_backend::{acquisition_state, lock_request, lock_storage};
+pub use crate::{context_state::ContextState, metadata::LockMetadata};
+
+/// The execution-context policy selected by the calling entry point.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SpinPolicy {
+    /// The provider prevents preemption as part of the acquisition.
+    Preempt,
+    /// The wrapper already prevents preemption and masks local interrupts.
+    /// Any additional provider context must nest inside that scope.
+    IrqSave,
+    /// The caller supplies the required exclusion; do not alter its context.
+    Raw,
+}
+
+/// A non-sleeping exclusive spin backend.
 ///
-/// The lock object does not bake in an execution-context policy. Callers
-/// choose the policy at the acquisition site with [`Self::lock`],
-/// [`Self::lock_irqsave`], or [`Self::lock_raw`].
-#[repr(C)]
+/// # Safety
+/// Acquisitions must enforce exclusive ownership
+/// with Acquire/Release ordering. No path may sleep. In `Preempt` mode this
+/// provider prevents preemption until release. `IrqSave` mode already has an
+/// outer IRQ/preemption scope. Never consume a token twice or restore someone
+/// else's state. Failed or unwinding attempts must roll back any new context
+/// or diagnostic state and leave the lock unacquired. Unique storage movement
+/// and destruction must remain sound even after a guard was forgotten.
+#[def_extern_trait(mod_path = "spin")]
+pub unsafe trait SpinOps {
+    /// Initializes storage under exclusive access. Repeat is a no-op.
+    fn init(storage: &mut SpinStorage);
+    /// Acquires the requested mode and returns its owned token.
+    fn lock(req: SpinRequest<'_>) -> SpinState;
+    /// Attempts the requested mode without waiting.
+    fn try_lock(req: SpinRequest<'_>) -> Option<SpinState>;
+    /// Releases this acquisition before restoring context.
+    ///
+    /// # Safety
+    /// `state` must be the live token of this acquisition of `storage`
+    /// on the original execution context.
+    unsafe fn unlock(storage: &SpinStorage, state: SpinState);
+    /// Reports an advisory snapshot, false before initialization.
+    fn is_locked(storage: &SpinStorage) -> bool;
+    /// Destroys storage under exclusive access.
+    fn destroy(storage: &mut SpinStorage);
+}
+
+/// Explicit raw acquisitions, independent of the normal spin interface.
+///
+/// # Safety
+/// This must extend the same `SpinOps` binding. Preserve its locking and
+/// ordering guarantees but do not change the caller's context. Never route
+/// raw acquisition through an ordinary implementation that changes context.
+#[def_extern_trait(mod_path = "spin")]
+pub unsafe trait RawSpinOps {
+    /// Acquires without changing context.
+    ///
+    /// # Safety
+    /// The caller must prevent preemption and IRQ re-entry as required by all
+    /// uses of this lock. It must permit the current holder to make progress.
+    unsafe fn lock_raw(req: SpinRequest<'_>) -> SpinState;
+    /// Attempts raw acquisition once without changing context.
+    ///
+    /// # Safety
+    /// The caller supplies execution-context exclusion for any successful guard.
+    unsafe fn try_lock_raw(req: SpinRequest<'_>) -> Option<SpinState>;
+    /// Releases a raw acquisition without changing context.
+    ///
+    /// # Safety
+    /// The token must be the live acquisition of `storage`, and the caller's
+    /// exclusion must remain active until release completes.
+    unsafe fn unlock_raw(storage: &SpinStorage, state: SpinState);
+}
+
+/// Native support for releasing a deliberately forgotten spin guard.
+///
+/// # Safety
+/// This binding must use the same backend as `SpinOps` and release a
+/// forgotten ordinary acquisition using that backend's recovery protocol.
+#[def_extern_trait(mod_path = "spin")]
+pub unsafe trait SpinForceOps {
+    /// Releases a deliberately forgotten ordinary acquisition.
+    ///
+    /// # Safety
+    /// Exactly one forgotten ordinary guard belongs to the caller and no
+    /// references derived from that guard remain live.
+    unsafe fn force_unlock(storage: &SpinStorage, lock_addr: usize);
+}
+
+lock_storage!(
+    /// Fixed inline storage sized for the native atomic lock word.
+    SpinStorage,
+    AtomicBool,
+    AtomicBool::new(false)
+);
+lock_request!(SpinRequest, SpinStorage, SpinPolicy);
+acquisition_state!(
+    /// Owned token for one successful spin acquisition.
+    SpinState
+);
+
+/// A non-sleeping, non-recursive exclusive lock.
+///
+/// Ordinary acquisitions prevent preemption; use IRQ-save when local
+/// interrupt handlers can access the lock. Raw paths require the caller to
+/// protect the context. Holding **any** guard forbids sleeping, yielding,
+/// and blocking callbacks. Successful acquisition is Acquire, release is
+/// Release, and no fairness or scheduling guarantee is implied. Guards may
+/// not cross threads or CPUs.
 pub struct RawSpinLock<T: ?Sized> {
-    locked: AtomicBool,
-    metadata: LockMetadata,
+    core: LockCore,
     data: UnsafeCell<T>,
 }
 
-/// Shared storage for every [`RawSpinLock`] acquisition guard.
-///
-/// The `S` parameter records the acquisition strategy so the strategy-specific
-/// aliases below are distinct types rather than synonyms. Name this type only
-/// through one of those aliases.
-#[doc(hidden)]
-pub struct RawSpinLockGuardBase<'a, S, T: ?Sized> {
-    lock: &'a RawSpinLock<T>,
-    context: u8,
-    context_state: ContextState,
-    _strategy: PhantomData<S>,
-    _not_send: PhantomData<*mut ()>,
-}
-
-/// A guard returned by [`RawSpinLock::lock`].
-///
-/// ```compile_fail
-/// fn require_send<T: Send>() {}
-/// require_send::<ax_sync::RawSpinLockGuard<'static, ()>>();
-/// ```
-pub type RawSpinLockGuard<'a, T> = RawSpinLockGuardBase<'a, PreemptState, T>;
-/// A guard returned by [`RawSpinLock::lock_irqsave`].
-pub type RawSpinLockIrqSaveGuard<'a, T> = RawSpinLockGuardBase<'a, PreemptIrqSaveState, T>;
-/// A guard returned by [`RawSpinLock::lock_raw`].
-pub type RawSpinLockUnpinnedGuard<'a, T> = RawSpinLockGuardBase<'a, RawState, T>;
-
+// SAFETY: the provider permits unique movement, and the protected value is Send.
 unsafe impl<T: ?Sized + Send> Send for RawSpinLock<T> {}
+// SAFETY: the provider serializes writes and excludes all concurrent access.
 unsafe impl<T: ?Sized + Send> Sync for RawSpinLock<T> {}
 
 impl<T> RawSpinLock<T> {
-    /// Creates an unlocked spin lock.
+    /// Constructs a const-ready native lock. Preheat an erased backend before publication.
     #[track_caller]
-    pub const fn new(data: T) -> Self {
+    pub const fn new(value: T) -> Self {
         Self {
-            locked: AtomicBool::new(false),
-            metadata: LockMetadata::new(),
-            data: UnsafeCell::new(data),
+            core: LockCore {
+                storage: SpinStorage::new(),
+                metadata: LockMetadata::new(),
+            },
+            data: UnsafeCell::new(value),
         }
+    }
+
+    /// Constructs and initializes the lock before sharing it.
+    #[track_caller]
+    pub fn new_initialized(value: T) -> Self {
+        let mut lock = Self::new(value);
+        lock.init_backend();
+        lock
     }
 
     /// Consumes the lock and returns the protected value.
     pub fn into_inner(self) -> T {
-        self.data.into_inner()
+        let Self { core, data } = self;
+        drop(core);
+        data.into_inner()
     }
 }
 
 impl<T: ?Sized> RawSpinLock<T> {
-    #[inline(always)]
-    #[track_caller]
-    fn acquire<S>(&self, context: u8, subclass: u32) -> RawSpinLockGuardBase<'_, S, T> {
-        let context_state = crate::interface::spin_acquire(
-            &self.locked,
-            &self.metadata,
-            self as *const Self as *const () as usize,
-            context,
-            subclass,
-            Location::caller(),
-        );
-        RawSpinLockGuardBase {
-            lock: self,
-            context,
-            context_state,
-            _strategy: PhantomData,
-            _not_send: PhantomData,
-        }
+    /// Preheats an erased backend while the lock is uniquely borrowed.
+    pub fn init_backend(&mut self) {
+        spin_ops::init(&mut self.core.storage);
     }
 
-    #[inline(always)]
-    #[track_caller]
-    fn try_acquire<S>(&self, context: u8, subclass: u32) -> Option<RawSpinLockGuardBase<'_, S, T>> {
-        let result = crate::interface::spin_try_acquire(
-            &self.locked,
-            &self.metadata,
-            self as *const Self as *const () as usize,
-            context,
-            subclass,
-            Location::caller(),
-        );
-        result.acquired().then(|| RawSpinLockGuardBase {
-            lock: self,
-            context,
-            context_state: result.context_state(),
-            _strategy: PhantomData,
-            _not_send: PhantomData,
-        })
+    /// Accesses the protected value through an exclusive borrow of the lock.
+    pub fn get_mut(&mut self) -> &mut T {
+        self.data.get_mut()
     }
 
-    /// Acquires the lock after disabling kernel preemption.
+    /// Returns a momentary snapshot of lock ownership.
+    pub fn is_locked(&self) -> bool {
+        spin_ops::is_locked(&self.core.storage)
+    }
+
+    /// Acquires after preventing preemption. Spins rather than sleeping.
+    ///
+    /// Local IRQs remain unchanged; the caller must exclude interrupt re-entry.
     #[track_caller]
     pub fn lock(&self) -> RawSpinLockGuard<'_, T> {
         self.lock_nested(0)
     }
 
-    /// Acquires the lock with a lockdep subclass.
+    /// Acquires an independently classified nested lock, without sleeping.
     #[track_caller]
     pub fn lock_nested(&self, subclass: u32) -> RawSpinLockGuard<'_, T> {
-        self.acquire::<PreemptState>(CONTEXT_PREEMPT, subclass)
+        let state = spin_ops::lock(self.core.request(SpinPolicy::Preempt, subclass));
+        RawSpinLockGuardBase::new(self, state, spin_ops::unlock, ())
     }
 
-    /// Attempts to acquire the lock after disabling preemption.
+    /// Tries once without sleeping or waiting; failure restores preemption.
     #[track_caller]
     pub fn try_lock(&self) -> Option<RawSpinLockGuard<'_, T>> {
-        self.try_acquire::<PreemptState>(CONTEXT_PREEMPT, 0)
+        let state = spin_ops::try_lock(self.core.request(SpinPolicy::Preempt, 0))?;
+        Some(RawSpinLockGuardBase::new(self, state, spin_ops::unlock, ()))
     }
 
-    /// Acquires after disabling preemption and saving/disabling IRQs.
+    /// Masks local IRQs and prevents preemption before acquiring without sleep.
+    /// Drop releases the lock before restoring the prior IRQ and preemption state.
+    #[cfg(feature = "context")]
     #[track_caller]
     pub fn lock_irqsave(&self) -> RawSpinLockIrqSaveGuard<'_, T> {
         self.lock_irqsave_nested(0)
     }
 
-    /// Acquires in IRQ-save mode with a lockdep subclass.
+    /// Acquires in IRQ-save mode using a distinct lockdep subclass.
+    #[cfg(feature = "context")]
     #[track_caller]
     pub fn lock_irqsave_nested(&self, subclass: u32) -> RawSpinLockIrqSaveGuard<'_, T> {
-        self.acquire::<PreemptIrqSaveState>(CONTEXT_PREEMPT_IRQSAVE, subclass)
+        let scope = PreemptIrqSaveGuard::new();
+        let state = spin_ops::lock(self.core.request(SpinPolicy::IrqSave, subclass));
+        RawSpinLockGuardBase::new(self, state, spin_ops::unlock, scope)
     }
 
-    /// Attempts an IRQ-save acquisition.
+    /// Tries once with local IRQs masked; failure restores the entry context.
+    #[cfg(feature = "context")]
     #[track_caller]
     pub fn try_lock_irqsave(&self) -> Option<RawSpinLockIrqSaveGuard<'_, T>> {
-        self.try_acquire::<PreemptIrqSaveState>(CONTEXT_PREEMPT_IRQSAVE, 0)
+        let scope = PreemptIrqSaveGuard::new();
+        let state = spin_ops::try_lock(self.core.request(SpinPolicy::IrqSave, 0))?;
+        Some(RawSpinLockGuardBase::new(
+            self,
+            state,
+            spin_ops::unlock,
+            scope,
+        ))
     }
 
-    /// Acquires without changing execution context.
+    /// Acquires without sleeping or altering the execution context.
     ///
     /// # Safety
-    ///
-    /// The caller must prevent same-CPU re-entry and concurrent access which
-    /// could violate exclusive ownership.
+    /// The caller must ensure progress without sleeping; prevent preemption,
+    /// migration and interrupt re-entry as required until the guard is released.
     #[track_caller]
     pub unsafe fn lock_raw(&self) -> RawSpinLockUnpinnedGuard<'_, T> {
-        self.acquire::<RawState>(CONTEXT_RAW, 0)
+        // SAFETY: the caller provides the raw acquisition's execution context.
+        let state = unsafe { raw_spin_ops::lock_raw(self.core.request(SpinPolicy::Raw, 0)) };
+        RawSpinLockGuardBase::new(self, state, raw_spin_ops::unlock_raw, RawGuardScope)
     }
 
-    /// Attempts a raw acquisition.
+    /// Attempts raw acquisition once, without waiting or changing context.
     ///
     /// # Safety
-    ///
-    /// The caller must uphold the same exclusion contract as
-    /// [`Self::lock_raw`].
+    /// The caller must provide the exclusion required for raw acquisition
+    /// until any resulting guard is released.
     #[track_caller]
     pub unsafe fn try_lock_raw(&self) -> Option<RawSpinLockUnpinnedGuard<'_, T>> {
-        self.try_acquire::<RawState>(CONTEXT_RAW, 0)
+        // SAFETY: the caller provides the raw acquisition's execution context.
+        let state = unsafe { raw_spin_ops::try_lock_raw(self.core.request(SpinPolicy::Raw, 0)) }?;
+        Some(RawSpinLockGuardBase::new(
+            self,
+            state,
+            raw_spin_ops::unlock_raw,
+            RawGuardScope,
+        ))
     }
 
-    /// Returns whether the lock appears held.
-    pub fn is_locked(&self) -> bool {
-        crate::interface::spin_is_locked(&self.locked)
-    }
-
-    /// Returns exclusive access without locking.
-    pub fn get_mut(&mut self) -> &mut T {
-        self.data.get_mut()
-    }
-
-    /// Releases a deliberately leaked preemption-mode guard.
+    /// Releases a deliberately forgotten ordinary guard.
     ///
     /// # Safety
-    ///
-    /// The caller must own exactly one forgotten guard and prove no reference
-    /// derived from it remains live.
-    #[doc(hidden)]
+    /// The caller must own the forgotten acquisition and ensure there are no
+    /// live references derived from its guard. The caller must maintain its
+    /// required execution context through the release.
     pub unsafe fn force_unlock(&self) {
-        crate::interface::spin_force_release(
-            &self.locked,
-            self as *const Self as *const () as usize,
-            CONTEXT_PREEMPT,
-        );
+        // SAFETY: the caller proves forgotten ownership and retained exclusion.
+        unsafe { spin_force_ops::force_unlock(&self.core.storage, self.core.addr()) };
     }
 }
 
 impl<T: Default> Default for RawSpinLock<T> {
     #[track_caller]
     fn default() -> Self {
-        Self::new(T::default())
+        Self::new_initialized(T::default())
     }
 }
 
@@ -214,370 +283,114 @@ impl<T: fmt::Debug> fmt::Debug for RawSpinLock<T> {
                 .debug_struct("RawSpinLock")
                 .field("data", &&*guard)
                 .finish(),
-            None => f
-                .debug_struct("RawSpinLock")
-                .field("data", &"<locked>")
-                .finish(),
+            None => f.debug_struct("RawSpinLock").finish_non_exhaustive(),
         }
     }
 }
 
-impl<S, T: ?Sized> Deref for RawSpinLockGuardBase<'_, S, T> {
-    type Target = T;
-
-    fn deref(&self) -> &Self::Target {
-        // SAFETY: the provider granted this guard shared access under the
-        // exclusive lock acquisition.
-        unsafe { &*self.lock.data.get() }
-    }
-}
-
-impl<S, T: ?Sized> DerefMut for RawSpinLockGuardBase<'_, S, T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        // SAFETY: this guard uniquely represents the exclusive acquisition.
-        unsafe { &mut *self.lock.data.get() }
-    }
-}
-
-impl<S, T: ?Sized> Drop for RawSpinLockGuardBase<'_, S, T> {
-    fn drop(&mut self) {
-        crate::interface::spin_release(
-            &self.lock.locked,
-            self.lock as *const RawSpinLock<T> as *const () as usize,
-            self.context,
-            self.context_state,
-        );
-    }
-}
-
-/// A non-sleeping read-write lock.
-#[repr(C)]
-pub struct RawSpinRwLock<T: ?Sized> {
-    state: AtomicUsize,
-    metadata: LockMetadata,
-    data: UnsafeCell<T>,
-}
-
-/// Shared storage for every [`RawSpinRwLock`] read guard.
+/// Type marker for a guard whose caller manages the execution context.
 #[doc(hidden)]
-pub struct RawSpinRwLockReadGuardBase<'a, S, T: ?Sized> {
-    lock: &'a RawSpinRwLock<T>,
-    context: u8,
-    context_state: ContextState,
-    _strategy: PhantomData<S>,
+pub struct RawGuardScope;
+
+/// Ordinary acquisition guard. Cannot be moved to another thread or CPU.
+pub type RawSpinLockGuard<'a, T> = RawSpinLockGuardBase<'a, (), T>;
+/// IRQ-save acquisition guard. Releases the lock before restoring context.
+#[cfg(feature = "context")]
+pub type RawSpinLockIrqSaveGuard<'a, T> = RawSpinLockGuardBase<'a, PreemptIrqSaveGuard, T>;
+/// Raw acquisition guard. The caller continues to supply context exclusion.
+pub type RawSpinLockUnpinnedGuard<'a, T> = RawSpinLockGuardBase<'a, RawGuardScope, T>;
+
+/// Owned RAII acquisition, with a path-specific context scope.
+pub struct RawSpinLockGuardBase<'a, C, T: ?Sized> {
+    lock: &'a RawSpinLock<T>,
+    state: Option<SpinState>,
+    unlock: unsafe fn(&SpinStorage, SpinState),
+    // This drops after the Drop body, including if provider unlock unwinds.
+    _scope: C,
     _not_send: PhantomData<*mut ()>,
 }
 
-/// Shared storage for every [`RawSpinRwLock`] write guard.
-#[doc(hidden)]
-pub struct RawSpinRwLockWriteGuardBase<'a, S, T: ?Sized> {
-    lock: &'a RawSpinRwLock<T>,
-    context: u8,
-    context_state: ContextState,
-    _strategy: PhantomData<S>,
-    _not_send: PhantomData<*mut ()>,
-}
-
-/// A read guard returned by [`RawSpinRwLock::read`].
-///
-/// ```compile_fail
-/// fn require_send<T: Send>() {}
-/// require_send::<ax_sync::RawSpinRwLockReadGuard<'static, ()>>();
-/// ```
-pub type RawSpinRwLockReadGuard<'a, T> = RawSpinRwLockReadGuardBase<'a, PreemptState, T>;
-/// A write guard returned by [`RawSpinRwLock::write`].
-///
-/// ```compile_fail
-/// fn require_send<T: Send>() {}
-/// require_send::<ax_sync::RawSpinRwLockWriteGuard<'static, ()>>();
-/// ```
-pub type RawSpinRwLockWriteGuard<'a, T> = RawSpinRwLockWriteGuardBase<'a, PreemptState, T>;
-/// An IRQ-save read guard returned by [`RawSpinRwLock::read_irqsave`].
-pub type RawSpinRwLockIrqSaveReadGuard<'a, T> =
-    RawSpinRwLockReadGuardBase<'a, PreemptIrqSaveState, T>;
-/// An IRQ-save write guard returned by [`RawSpinRwLock::write_irqsave`].
-pub type RawSpinRwLockIrqSaveWriteGuard<'a, T> =
-    RawSpinRwLockWriteGuardBase<'a, PreemptIrqSaveState, T>;
-/// A raw read guard returned by [`RawSpinRwLock::read_raw`].
-pub type RawSpinRwLockUnpinnedReadGuard<'a, T> = RawSpinRwLockReadGuardBase<'a, RawState, T>;
-/// A raw write guard returned by [`RawSpinRwLock::write_raw`].
-pub type RawSpinRwLockUnpinnedWriteGuard<'a, T> = RawSpinRwLockWriteGuardBase<'a, RawState, T>;
-
-unsafe impl<T: ?Sized + Send + Sync> Send for RawSpinRwLock<T> {}
-unsafe impl<T: ?Sized + Send + Sync> Sync for RawSpinRwLock<T> {}
-
-impl<T> RawSpinRwLock<T> {
-    /// Creates an unlocked spin read-write lock.
-    #[track_caller]
-    pub const fn new(data: T) -> Self {
+impl<'a, C, T: ?Sized> RawSpinLockGuardBase<'a, C, T> {
+    fn new(
+        lock: &'a RawSpinLock<T>,
+        state: SpinState,
+        unlock: unsafe fn(&SpinStorage, SpinState),
+        scope: C,
+    ) -> Self {
         Self {
-            state: AtomicUsize::new(0),
-            metadata: LockMetadata::new(),
-            data: UnsafeCell::new(data),
-        }
-    }
-
-    /// Consumes the lock and returns the protected value.
-    pub fn into_inner(self) -> T {
-        self.data.into_inner()
-    }
-}
-
-impl<T: ?Sized> RawSpinRwLock<T> {
-    #[track_caller]
-    fn acquire(&self, context: u8, mode: u8) -> ContextState {
-        crate::interface::rwlock_acquire(
-            &self.state,
-            &self.metadata,
-            self as *const Self as *const () as usize,
-            context,
-            mode,
-            Location::caller(),
-        )
-    }
-
-    #[track_caller]
-    fn try_acquire(&self, context: u8, mode: u8) -> Option<ContextState> {
-        let result = crate::interface::rwlock_try_acquire(
-            &self.state,
-            &self.metadata,
-            self as *const Self as *const () as usize,
-            context,
-            mode,
-            Location::caller(),
-        );
-        result.acquired().then(|| result.context_state())
-    }
-
-    #[track_caller]
-    fn read_with<S>(&self, context: u8) -> RawSpinRwLockReadGuardBase<'_, S, T> {
-        RawSpinRwLockReadGuardBase {
-            lock: self,
-            context,
-            context_state: self.acquire(context, LOCK_MODE_READ),
-            _strategy: PhantomData,
+            lock,
+            state: Some(state),
+            unlock,
+            _scope: scope,
             _not_send: PhantomData,
         }
     }
-
-    #[track_caller]
-    fn try_read_with<S>(&self, context: u8) -> Option<RawSpinRwLockReadGuardBase<'_, S, T>> {
-        self.try_acquire(context, LOCK_MODE_READ)
-            .map(|context_state| RawSpinRwLockReadGuardBase {
-                lock: self,
-                context,
-                context_state,
-                _strategy: PhantomData,
-                _not_send: PhantomData,
-            })
-    }
-
-    #[track_caller]
-    fn write_with<S>(&self, context: u8) -> RawSpinRwLockWriteGuardBase<'_, S, T> {
-        RawSpinRwLockWriteGuardBase {
-            lock: self,
-            context,
-            context_state: self.acquire(context, LOCK_MODE_WRITE),
-            _strategy: PhantomData,
-            _not_send: PhantomData,
-        }
-    }
-
-    #[track_caller]
-    fn try_write_with<S>(&self, context: u8) -> Option<RawSpinRwLockWriteGuardBase<'_, S, T>> {
-        self.try_acquire(context, LOCK_MODE_WRITE)
-            .map(|context_state| RawSpinRwLockWriteGuardBase {
-                lock: self,
-                context,
-                context_state,
-                _strategy: PhantomData,
-                _not_send: PhantomData,
-            })
-    }
-
-    /// Acquires a read guard after disabling preemption.
-    #[track_caller]
-    pub fn read(&self) -> RawSpinRwLockReadGuard<'_, T> {
-        self.read_with::<PreemptState>(CONTEXT_PREEMPT)
-    }
-
-    /// Attempts a read acquisition after disabling preemption.
-    #[track_caller]
-    pub fn try_read(&self) -> Option<RawSpinRwLockReadGuard<'_, T>> {
-        self.try_read_with::<PreemptState>(CONTEXT_PREEMPT)
-    }
-
-    /// Acquires a write guard after disabling preemption.
-    #[track_caller]
-    pub fn write(&self) -> RawSpinRwLockWriteGuard<'_, T> {
-        self.write_with::<PreemptState>(CONTEXT_PREEMPT)
-    }
-
-    /// Attempts a write acquisition after disabling preemption.
-    #[track_caller]
-    pub fn try_write(&self) -> Option<RawSpinRwLockWriteGuard<'_, T>> {
-        self.try_write_with::<PreemptState>(CONTEXT_PREEMPT)
-    }
-
-    /// Acquires an IRQ-save read guard.
-    #[track_caller]
-    pub fn read_irqsave(&self) -> RawSpinRwLockIrqSaveReadGuard<'_, T> {
-        self.read_with::<PreemptIrqSaveState>(CONTEXT_PREEMPT_IRQSAVE)
-    }
-
-    /// Attempts an IRQ-save read acquisition.
-    #[track_caller]
-    pub fn try_read_irqsave(&self) -> Option<RawSpinRwLockIrqSaveReadGuard<'_, T>> {
-        self.try_read_with::<PreemptIrqSaveState>(CONTEXT_PREEMPT_IRQSAVE)
-    }
-
-    /// Acquires an IRQ-save write guard.
-    #[track_caller]
-    pub fn write_irqsave(&self) -> RawSpinRwLockIrqSaveWriteGuard<'_, T> {
-        self.write_with::<PreemptIrqSaveState>(CONTEXT_PREEMPT_IRQSAVE)
-    }
-
-    /// Attempts an IRQ-save write acquisition.
-    #[track_caller]
-    pub fn try_write_irqsave(&self) -> Option<RawSpinRwLockIrqSaveWriteGuard<'_, T>> {
-        self.try_write_with::<PreemptIrqSaveState>(CONTEXT_PREEMPT_IRQSAVE)
-    }
-
-    /// Acquires a raw read guard.
-    ///
-    /// # Safety
-    ///
-    /// The caller must prevent re-entry and uphold shared exclusion.
-    #[track_caller]
-    pub unsafe fn read_raw(&self) -> RawSpinRwLockUnpinnedReadGuard<'_, T> {
-        self.read_with::<RawState>(CONTEXT_RAW)
-    }
-
-    /// Attempts a raw read acquisition.
-    ///
-    /// # Safety
-    ///
-    /// The caller must uphold the contract of [`Self::read_raw`].
-    #[track_caller]
-    pub unsafe fn try_read_raw(&self) -> Option<RawSpinRwLockUnpinnedReadGuard<'_, T>> {
-        self.try_read_with::<RawState>(CONTEXT_RAW)
-    }
-
-    /// Acquires a raw write guard.
-    ///
-    /// # Safety
-    ///
-    /// The caller must prevent re-entry and concurrent readers or writers.
-    #[track_caller]
-    pub unsafe fn write_raw(&self) -> RawSpinRwLockUnpinnedWriteGuard<'_, T> {
-        self.write_with::<RawState>(CONTEXT_RAW)
-    }
-
-    /// Attempts a raw write acquisition.
-    ///
-    /// # Safety
-    ///
-    /// The caller must uphold the contract of [`Self::write_raw`].
-    #[track_caller]
-    pub unsafe fn try_write_raw(&self) -> Option<RawSpinRwLockUnpinnedWriteGuard<'_, T>> {
-        self.try_write_with::<RawState>(CONTEXT_RAW)
-    }
-
-    /// Returns exclusive access without locking.
-    pub fn get_mut(&mut self) -> &mut T {
-        self.data.get_mut()
-    }
-
-    /// Removes one deliberately leaked raw read guard.
-    ///
-    /// # Safety
-    ///
-    /// The caller must own one forgotten raw read guard and prove that no live
-    /// reference derived from it remains.
-    #[doc(hidden)]
-    pub unsafe fn force_read_decrement_raw(&self) {
-        crate::interface::rwlock_force_read_decrement(
-            &self.state,
-            self as *const Self as *const () as usize,
-            CONTEXT_RAW,
-        );
-    }
 }
 
-impl<T: Default> Default for RawSpinRwLock<T> {
-    #[track_caller]
-    fn default() -> Self {
-        Self::new(T::default())
-    }
-}
-
-impl<T> From<T> for RawSpinRwLock<T> {
-    #[track_caller]
-    fn from(value: T) -> Self {
-        Self::new(value)
-    }
-}
-
-impl<T: fmt::Debug> fmt::Debug for RawSpinRwLock<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.try_read() {
-            Some(guard) => f
-                .debug_struct("RawSpinRwLock")
-                .field("data", &&*guard)
-                .finish(),
-            None => f
-                .debug_struct("RawSpinRwLock")
-                .field("data", &"<write locked>")
-                .finish(),
-        }
-    }
-}
-
-impl<S, T: ?Sized> Deref for RawSpinRwLockReadGuardBase<'_, S, T> {
-    type Target = T;
-
-    fn deref(&self) -> &Self::Target {
-        // SAFETY: the provider granted this guard shared read access.
-        unsafe { &*self.lock.data.get() }
-    }
-}
-
-impl<S, T: ?Sized> Drop for RawSpinRwLockReadGuardBase<'_, S, T> {
+impl<C, T: ?Sized> Drop for RawSpinLockGuardBase<'_, C, T> {
     fn drop(&mut self) {
-        crate::interface::rwlock_release(
-            &self.lock.state,
-            self.lock as *const RawSpinRwLock<T> as *const () as usize,
-            self.context,
-            self.context_state,
-            LOCK_MODE_READ,
-        );
+        if let Some(state) = self.state.take() {
+            // SAFETY: only the matching acquisition creates this guard and
+            // selects its release function; the context scope is still live.
+            unsafe { (self.unlock)(&self.lock.core.storage, state) };
+        }
     }
 }
 
-impl<S, T: ?Sized> Deref for RawSpinRwLockWriteGuardBase<'_, S, T> {
+impl<C, T: ?Sized> Deref for RawSpinLockGuardBase<'_, C, T> {
     type Target = T;
 
-    fn deref(&self) -> &Self::Target {
-        // SAFETY: the provider granted this guard exclusive write access.
+    fn deref(&self) -> &T {
+        // SAFETY: this live guard excludes concurrent writers.
         unsafe { &*self.lock.data.get() }
     }
 }
 
-impl<S, T: ?Sized> DerefMut for RawSpinRwLockWriteGuardBase<'_, S, T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        // SAFETY: this guard uniquely represents the write acquisition.
+impl<C, T: ?Sized> DerefMut for RawSpinLockGuardBase<'_, C, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: the bound provider grants unique access for this acquisition.
         unsafe { &mut *self.lock.data.get() }
     }
 }
 
-impl<S, T: ?Sized> Drop for RawSpinRwLockWriteGuardBase<'_, S, T> {
+impl SpinStorage {
+    /// Borrows the native atomic word.
+    ///
+    /// # Safety
+    /// The active provider must use the const-ready native representation
+    /// and must never install an erased backend in this object.
+    #[doc(hidden)]
+    pub unsafe fn native(&self) -> &AtomicBool {
+        // SAFETY: the native provider preserves the const-ready atomic.
+        unsafe { self.0.native() }
+    }
+}
+
+struct LockCore {
+    storage: SpinStorage,
+    metadata: LockMetadata,
+}
+
+impl LockCore {
+    fn addr(&self) -> usize {
+        core::ptr::from_ref(self).addr()
+    }
+
+    #[track_caller]
+    fn request(&self, policy: SpinPolicy, subclass: u32) -> SpinRequest<'_> {
+        SpinRequest {
+            storage: &self.storage,
+            metadata: &self.metadata,
+            lock_addr: self.addr(),
+            policy,
+            subclass,
+            caller: Location::caller(),
+        }
+    }
+}
+
+impl Drop for LockCore {
     fn drop(&mut self) {
-        crate::interface::rwlock_release(
-            &self.lock.state,
-            self.lock as *const RawSpinRwLock<T> as *const () as usize,
-            self.context,
-            self.context_state,
-            LOCK_MODE_WRITE,
-        );
+        spin_ops::destroy(&mut self.storage);
     }
 }

@@ -59,9 +59,9 @@ impl VideoDevice {
     pub fn new(driver: Arc<Mutex<dyn V4L2DriverOps>>, name: &'static str) -> Self {
         Self {
             driver,
-            dispatcher: Mutex::new(IoctlDispatcher::new()),
+            dispatcher: Mutex::new_initialized(IoctlDispatcher::new()),
             name,
-            sessions: Mutex::new(Sessions {
+            sessions: Mutex::new_initialized(Sessions {
                 files: Vec::new(),
                 exclusive: false,
                 owner: None,
@@ -259,7 +259,7 @@ impl VideoDevice {
             self.driver.lock().open()?;
         }
         let file = Arc::new(VideoFile {
-            fh: Mutex::new(V4l2Fh::new()),
+            fh: Mutex::new_initialized(V4l2Fh::new()),
             event_poll: Arc::new(PollSet::new()),
         });
         sessions.files.push(Arc::downgrade(&file));

@@ -53,7 +53,7 @@ impl<M: VbMemOps> VbPool<M> {
     /// timestamps when active frames are committed or aborted.
     pub fn new(alloc: M, min_buffers: u32, max_buffers: u32, monotonic_nanos: fn() -> u64) -> Self {
         Self {
-            state: Mutex::new(VbPoolInner {
+            state: Mutex::new_initialized(VbPoolInner {
                 buffers: Vec::new(),
                 ready_queue: VecDeque::new(),
                 done_queue: VecDeque::new(),

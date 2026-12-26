@@ -53,7 +53,7 @@ pub struct VirtualAllocator {
 impl VirtualAllocator {
     pub fn new() -> Self {
         Self {
-            entries: ax_sync::Mutex::new(Vec::new()),
+            entries: ax_sync::Mutex::new_initialized(Vec::new()),
         }
     }
 }

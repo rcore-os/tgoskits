@@ -173,23 +173,15 @@ fn map_net_error(err: VirtIoError) -> NetError {
 mod host_context_ops {
     struct HostContextOps;
 
-    #[ax_crate_interface::impl_interface]
-    impl ax_sync::interface::ContextOps for HostContextOps {
-        fn enter(_context: u8) -> ax_sync::interface::ContextState {
-            ax_sync::interface::ContextState::new(0, 0)
+    // SAFETY: this host fixture does not run kernel preemption or IRQ handling.
+    // No external CPU state is changed; every simulated enter has a paired exit.
+    #[ax_sync::impl_extern_trait]
+    unsafe impl ax_sync::context::ContextOps for HostContextOps {
+        fn enter(_context: u8) -> ax_sync::context::ContextState {
+            ax_sync::context::ContextState::new(0, 0)
         }
 
-        fn exit(_context: u8, _state: ax_sync::interface::ContextState) {}
-
-        fn irq_return_preempt_enter() -> usize {
-            0
-        }
-
-        fn irq_return_preempt_exit(_state: usize) {}
-
-        fn hardirq_enter() {}
-
-        fn hardirq_exit() {}
+        unsafe fn exit(_context: u8, _state: ax_sync::context::ContextState) {}
     }
 }
 

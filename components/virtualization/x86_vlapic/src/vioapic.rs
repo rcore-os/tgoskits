@@ -142,7 +142,7 @@ impl EmulatedIoApic {
         Self {
             base,
             size: size.unwrap_or(IOAPIC_SIZE),
-            state: RawSpinLock::new(IoApicCore::new()),
+            state: RawSpinLock::new_initialized(IoApicCore::new()),
         }
     }
 

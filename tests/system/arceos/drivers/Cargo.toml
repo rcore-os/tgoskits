@@ -33,7 +33,7 @@ ax-std = { workspace = true, optional = true, default-features = false, features
 axplat-dyn = { workspace = true, features = ["smp", "hv"] }
 arceos = { workspace = true, features = ["smp"] }
 ax-mm.workspace = true
-ax-sync.workspace = true
+ax-sync = { workspace = true, features = ["context"] }
 rdrive.workspace = true
 somehal.workspace = true
 virtio-drivers = { workspace = true, optional = true }

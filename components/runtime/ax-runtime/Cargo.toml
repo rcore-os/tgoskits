@@ -44,7 +44,7 @@ smp = ["ax-irq/smp", "ax-percpu/smp", "ax-plat/smp", "ax-task/smp", "wake-ipi"]
 # User-space TLS remains available through the userspace context APIs.
 uspace = ["paging", "cpu-local/uspace"]
 native-uspace = ["uspace", "dep:axplat-arch", "axplat-arch/uspace"]
-lockdep = ["ax-task/lockdep"]
+lockdep = ["ax-sync/lockdep", "ax-task/lockdep"]
 vmap-task-stack = ["ipi", "paging"]
 # Request kernel TLS; `uspace` takes precedence and disables kernel TLS.
 tls = ["cpu-local/tls"]
@@ -93,7 +93,7 @@ ax-mm = {workspace = true, optional = true}
 ax-net = {workspace = true, optional = true}
 ax-percpu.workspace = true
 ax-plat = {workspace = true}
-ax-sync = { workspace = true, features = ["sleep"] }
+ax-sync = { workspace = true, features = ["context", "mutex", "rwlock", "spin"] }
 ax-task.workspace = true
 cpu-local.workspace = true
 axbacktrace = {workspace = true}

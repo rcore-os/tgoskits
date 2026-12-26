@@ -114,9 +114,9 @@ impl BlockAddressSpace {
         let capacity = NonZeroUsize::new(capacity.max(1)).expect("capacity is clamped to >= 1");
         Self {
             geometry,
-            folios: Mutex::new(FolioCache::new(capacity)),
+            folios: Mutex::new_initialized(FolioCache::new(capacity)),
             budget: FrameBudget::new(capacity.get()),
-            insertion: Mutex::new(()),
+            insertion: Mutex::new_initialized(()),
             ranges: RangeLocks::new(),
             io_ranges: RangeLocks::new(),
         }

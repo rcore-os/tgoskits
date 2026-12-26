@@ -58,7 +58,7 @@ type CachedFileKey = (FilesystemId, InodeId);
 type InodeCacheIndex = BTreeMap<CachedFileKey, Weak<CachedFileShared>>;
 
 static CACHED_FILE_BY_INODE: ax_lazyinit::LazyLock<Mutex<InodeCacheIndex>> =
-    ax_lazyinit::LazyLock::new(|| Mutex::new(BTreeMap::new()));
+    ax_lazyinit::LazyLock::new(|| Mutex::new_initialized(BTreeMap::new()));
 
 /// Stable identity of one page-cache ownership domain.
 ///
@@ -417,13 +417,13 @@ impl CachedFileShared {
     ) -> Self {
         Self {
             identity: CachedFileIdentity::allocate(),
-            page_cache: Mutex::new(CachedPages::new(Self::disk_reclaim_target(len))),
+            page_cache: Mutex::new_initialized(CachedPages::new(Self::disk_reclaim_target(len))),
             pending_fills: fill::PendingFills::new(),
             updating: AtomicBool::new(false),
-            mapping_layout_lock: Mutex::new(()),
-            io_lock: Mutex::new(()),
-            writeback_lock: Mutex::new(()),
-            mapping_endpoint: Mutex::new(None),
+            mapping_layout_lock: Mutex::new_initialized(()),
+            io_lock: Mutex::new_initialized(()),
+            writeback_lock: Mutex::new_initialized(()),
+            mapping_endpoint: Mutex::new_initialized(None),
             backing: Some(backing),
             #[cfg(feature = "vfs")]
             filesystem_id: Some(filesystem_id),
@@ -444,20 +444,20 @@ impl CachedFileShared {
             #[cfg(feature = "vfs")]
             background_writeback_requested: AtomicBool::new(false),
             #[cfg(all(test, feature = "native-block", feature = "vfs"))]
-            retirement_observer: Mutex::new(None),
+            retirement_observer: Mutex::new_initialized(None),
         }
     }
 
     pub fn new_unbounded(len: u64) -> Self {
         Self {
             identity: CachedFileIdentity::allocate(),
-            page_cache: Mutex::new(CachedPages::unbounded()),
+            page_cache: Mutex::new_initialized(CachedPages::unbounded()),
             pending_fills: fill::PendingFills::new(),
             updating: AtomicBool::new(false),
-            mapping_layout_lock: Mutex::new(()),
-            io_lock: Mutex::new(()),
-            writeback_lock: Mutex::new(()),
-            mapping_endpoint: Mutex::new(None),
+            mapping_layout_lock: Mutex::new_initialized(()),
+            io_lock: Mutex::new_initialized(()),
+            writeback_lock: Mutex::new_initialized(()),
+            mapping_endpoint: Mutex::new_initialized(None),
             backing: None,
             #[cfg(feature = "vfs")]
             filesystem_id: None,
@@ -478,7 +478,7 @@ impl CachedFileShared {
             #[cfg(feature = "vfs")]
             background_writeback_requested: AtomicBool::new(false),
             #[cfg(all(test, feature = "native-block", feature = "vfs"))]
-            retirement_observer: Mutex::new(None),
+            retirement_observer: Mutex::new_initialized(None),
         }
     }
 
@@ -818,7 +818,7 @@ impl ResidentPages {
         CacheIo {
             file,
             shared: CachedFileOwner::acquire(self.shared.clone()),
-            readahead: Arc::new(Mutex::new(ReadAheadState::new())),
+            readahead: Arc::new(Mutex::new_initialized(ReadAheadState::new())),
             resident_resize: Some(self.resize.clone()),
         }
     }
@@ -933,7 +933,7 @@ impl CachedFile {
             io: CacheIo {
                 file,
                 shared,
-                readahead: Arc::new(Mutex::new(ReadAheadState::new())),
+                readahead: Arc::new(Mutex::new_initialized(ReadAheadState::new())),
                 resident_resize: None,
             },
         }

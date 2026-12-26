@@ -67,9 +67,9 @@ pub(super) struct HardCallQueue {
 }
 
 impl HardCallQueue {
-    pub(super) const fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
-            pending: RawSpinLock::new(RawList::new()),
+            pending: RawSpinLock::new_initialized(RawList::new()),
         }
     }
 

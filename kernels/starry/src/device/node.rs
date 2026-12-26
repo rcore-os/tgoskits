@@ -34,7 +34,7 @@ impl DeviceNode {
             node,
             ops,
             kind,
-            inode_data: RawSpinLock::new(inode_data),
+            inode_data: RawSpinLock::new_initialized(inode_data),
         })
     }
 

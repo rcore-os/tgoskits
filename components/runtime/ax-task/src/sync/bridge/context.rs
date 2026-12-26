@@ -6,6 +6,10 @@ pub(super) const CONTEXT_IRQSAVE: u8 = 2;
 pub(super) const CONTEXT_PREEMPT_IRQSAVE: u8 = 3;
 
 /// Runtime callbacks used by the external synchronization provider.
+///
+/// The callbacks are supplied as one set. Entry either returns a valid token
+/// or leaves its original state unchanged on unwind; restoration must consume
+/// the matching token and complete its own restoration before unwinding.
 #[derive(Clone, Copy)]
 pub struct ContextOperations {
     /// Enters a preemption-disabled section and returns its opaque token.
@@ -22,36 +26,6 @@ pub struct ContextOperations {
     pub hardirq_enter: fn(),
     /// Notifies the runtime that hard-interrupt handling has ended.
     pub hardirq_exit: fn(),
-}
-
-struct ExternalContext<'ops>(&'ops ContextOperations);
-
-impl ContextBackend for ExternalContext<'_> {
-    type PreemptState = usize;
-    type IrqState = usize;
-
-    fn preempt_enter(&self) -> Self::PreemptState {
-        (self.0.preempt_enter)()
-    }
-
-    fn preempt_exit(&self, state: Self::PreemptState) {
-        // SAFETY: every caller passes a token returned by this backend.
-        unsafe { (self.0.preempt_exit)(state) };
-    }
-
-    fn preempt_exit_irq_return(&self, state: Self::PreemptState) {
-        // SAFETY: every caller passes the paired token while IRQs remain disabled.
-        unsafe { (self.0.preempt_exit_irq_return)(state) };
-    }
-
-    fn irq_save_and_disable(&self) -> Self::IrqState {
-        (self.0.irq_save_and_disable)()
-    }
-
-    fn irq_restore(&self, state: Self::IrqState) {
-        // SAFETY: every caller passes the state returned by this backend.
-        unsafe { (self.0.irq_restore)(state) };
-    }
 }
 
 /// Opaque execution-context state returned to an external wrapper.
@@ -82,7 +56,11 @@ impl ContextState {
 /// Enters the requested external lock context and returns its restore state.
 ///
 /// Panics if `context` is not one of the supported bridge context identifiers.
-pub fn context_enter(context: u8, operations: &ContextOperations) -> ContextState {
+///
+/// # Safety
+/// The callbacks must implement the paired token and unwind contract of
+/// [`ContextOperations`] and be valid in this execution context.
+pub unsafe fn context_enter(context: u8, operations: &ContextOperations) -> ContextState {
     let backend = ExternalContext(operations);
     match context {
         CONTEXT_RAW => ContextState::new(0, 0),
@@ -100,7 +78,11 @@ pub fn context_enter(context: u8, operations: &ContextOperations) -> ContextStat
 ///
 /// Combined preemption and IRQ-save mode restores interrupts before re-enabling
 /// preemption. Panics if `context` is not a supported bridge context identifier.
-pub fn context_exit(context: u8, state: ContextState, operations: &ContextOperations) {
+///
+/// # Safety
+/// Use the original callbacks and matching mode and token on the same
+/// execution context. Consume the token once, in its required nesting order.
+pub unsafe fn context_exit(context: u8, state: ContextState, operations: &ContextOperations) {
     let backend = ExternalContext(operations);
     match context {
         CONTEXT_RAW => {}
@@ -114,7 +96,11 @@ pub fn context_exit(context: u8, state: ContextState, operations: &ContextOperat
 }
 
 /// Enters preemption exclusion for a hard-IRQ return epilogue.
-pub fn irq_return_preempt_enter(operations: &ContextOperations) -> usize {
+///
+/// # Safety
+/// The callbacks must be a matching runtime set valid in the active
+/// hard-IRQ return context.
+pub unsafe fn irq_return_preempt_enter(operations: &ContextOperations) -> usize {
     ExternalContext(operations).preempt_enter()
 }
 
@@ -134,6 +120,36 @@ pub fn hardirq_enter(operations: &ContextOperations) {
 /// Notifies the runtime that a hard interrupt handler is exiting.
 pub fn hardirq_exit(operations: &ContextOperations) {
     (operations.hardirq_exit)();
+}
+
+struct ExternalContext<'ops>(&'ops ContextOperations);
+
+impl ContextBackend for ExternalContext<'_> {
+    type PreemptState = usize;
+    type IrqState = usize;
+
+    fn preempt_enter(&self) -> Self::PreemptState {
+        (self.0.preempt_enter)()
+    }
+
+    fn preempt_exit(&self, state: Self::PreemptState) {
+        // SAFETY: every caller passes a token returned by this backend.
+        unsafe { (self.0.preempt_exit)(state) };
+    }
+
+    fn preempt_exit_irq_return(&self, state: Self::PreemptState) {
+        // SAFETY: every caller passes the paired token while IRQs remain disabled.
+        unsafe { (self.0.preempt_exit_irq_return)(state) };
+    }
+
+    fn irq_save_and_disable(&self) -> Self::IrqState {
+        (self.0.irq_save_and_disable)()
+    }
+
+    fn irq_restore(&self, state: Self::IrqState) {
+        // SAFETY: every caller passes the state returned by this backend.
+        unsafe { (self.0.irq_restore)(state) };
+    }
 }
 
 #[cfg(test)]
@@ -203,11 +219,13 @@ mod tests {
         let _serial = TEST_LOCK.lock().unwrap();
         take_events();
 
-        let state = context_enter(CONTEXT_PREEMPT_IRQSAVE, &operations());
+        // SAFETY: these callbacks return the matching IRQ and preemption tokens.
+        let state = unsafe { context_enter(CONTEXT_PREEMPT_IRQSAVE, &operations()) };
         assert_eq!(state, ContextState::new(PREEMPT_TOKEN, IRQ_TOKEN));
         assert_eq!(take_events(), [Event::PreemptEnter, Event::IrqDisable]);
 
-        context_exit(CONTEXT_PREEMPT_IRQSAVE, state, &operations());
+        // SAFETY: the same test callback set consumes this token once.
+        unsafe { context_exit(CONTEXT_PREEMPT_IRQSAVE, state, &operations()) };
         assert_eq!(
             take_events(),
             [
@@ -222,9 +240,11 @@ mod tests {
         let _serial = TEST_LOCK.lock().unwrap();
         take_events();
 
-        let state = context_enter(CONTEXT_RAW, &operations());
+        // SAFETY: the test supplies paired callbacks; raw mode calls none.
+        let state = unsafe { context_enter(CONTEXT_RAW, &operations()) };
         assert_eq!(state, ContextState::new(0, 0));
-        context_exit(CONTEXT_RAW, state, &operations());
+        // SAFETY: this is the matching raw token from the same callback set.
+        unsafe { context_exit(CONTEXT_RAW, state, &operations()) };
 
         assert!(take_events().is_empty());
     }

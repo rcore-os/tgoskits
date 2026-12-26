@@ -581,7 +581,9 @@ impl GmacNet {
         );
 
         Ok(Self {
-            inner: Arc::new(RawSpinLock::new(GmacState::new(regs, rings, buffers))),
+            inner: Arc::new(RawSpinLock::new_initialized(GmacState::new(
+                regs, rings, buffers,
+            ))),
             irq_state: Arc::new(GmacIrqState::new()),
             mac_address,
         })

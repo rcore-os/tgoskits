@@ -35,7 +35,7 @@ impl IsoStop {
         Self {
             cancel: AtomicBool::new(false),
             quiesced: AtomicBool::new(false),
-            submit_gate: Mutex::new(()),
+            submit_gate: Mutex::new_initialized(()),
         }
     }
 }

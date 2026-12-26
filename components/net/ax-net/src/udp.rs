@@ -122,16 +122,16 @@ impl UdpSocket {
         SOCKET_SET.with_socket_mut::<smol::Socket, _, _>(handle, |socket| receiver.arm(socket));
         Self {
             receiver,
-            bind_lock: Mutex::new(()),
-            local_addr: Mutex::new(None),
-            peer_addr: Mutex::new(None),
+            bind_lock: Mutex::new_initialized(()),
+            local_addr: Mutex::new_initialized(None),
+            peer_addr: Mutex::new_initialized(None),
 
             general,
             recv_ttl: AtomicBool::new(false),
             poll_state,
             readiness_version,
-            tos_keys: RawSpinLock::new(Vec::new()),
-            cork: Mutex::new(None),
+            tos_keys: RawSpinLock::new_initialized(Vec::new()),
+            cork: Mutex::new_initialized(None),
         }
     }
 

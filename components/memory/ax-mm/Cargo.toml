@@ -16,7 +16,7 @@ ax-alloc = { workspace = true }
 ax-plat.workspace = true
 ax-percpu.workspace = true
 ax-irq.workspace = true
-ax-sync.workspace = true
+ax-sync = { workspace = true, default-features = false, features = ["context", "spin"] }
 ax-lazyinit.workspace = true
 log.workspace = true
 ax-memory-addr.workspace = true

@@ -127,7 +127,7 @@ impl VsockConnectionManager {
             return Err(NetError::AddrInUse);
         }
 
-        let queue = Arc::new(Mutex::new(ListenQueue::new(local_addr)));
+        let queue = Arc::new(Mutex::new_initialized(ListenQueue::new(local_addr)));
         self.listen_queues.insert(local_addr.port, queue);
         Ok(())
     }

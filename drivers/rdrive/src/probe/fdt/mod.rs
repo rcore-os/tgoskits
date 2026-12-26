@@ -1677,9 +1677,9 @@ impl System {
             fdt,
             phandle_2_device_id,
             node_2_device_id,
-            populated_paths: RawSpinLock::new(BTreeMap::new()),
-            populated_nodes: RawSpinLock::new(BTreeSet::new()),
-            child_owners: RawSpinLock::new(BTreeMap::new()),
+            populated_paths: RawSpinLock::new_initialized(BTreeMap::new()),
+            populated_nodes: RawSpinLock::new_initialized(BTreeSet::new()),
+            child_owners: RawSpinLock::new_initialized(BTreeMap::new()),
         })
     }
 

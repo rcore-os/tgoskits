@@ -1346,7 +1346,7 @@ mod tests {
             wire::{HardwareAddress, UdpPacket},
         };
 
-        let mut router = Router::new(Arc::new(RawSpinRwLock::new(RouteTable::new())));
+        let mut router = Router::new(Arc::new(RawSpinRwLock::new_initialized(RouteTable::new())));
         router.add_device(
             IF0,
             Box::new(crate::device::EthernetDevice::new(
@@ -1407,7 +1407,7 @@ mod tests {
 
         use crate::service::{NetControl, Service};
 
-        let routes = Arc::new(RawSpinRwLock::new(RouteTable::new()));
+        let routes = Arc::new(RawSpinRwLock::new_initialized(RouteTable::new()));
         let mut router = Router::new(routes.clone());
         let alias = Ipv4Address::new(127, 0, 0, 53);
         let ethernet = Ipv4Address::new(10, 0, 2, 15);
@@ -1469,7 +1469,7 @@ mod tests {
 
     #[test]
     fn loopback_preserves_raw_udp_checksum() {
-        let table = Arc::new(RawSpinRwLock::new(RouteTable::new()));
+        let table = Arc::new(RawSpinRwLock::new_initialized(RouteTable::new()));
         let mut router = Router::new(table);
         let mut sockets = SocketSet::new(vec![]);
         for checksum in [0u16, 0x1234] {
@@ -1623,7 +1623,7 @@ mod tests {
 
     #[test]
     fn transient_tx_backpressure_keeps_the_router_packet_queued() {
-        let table = Arc::new(RawSpinRwLock::new(RouteTable::new()));
+        let table = Arc::new(RawSpinRwLock::new_initialized(RouteTable::new()));
         let mut router = Router::new(Arc::clone(&table));
         router.add_device(IF0, Box::new(RetryDevice));
         router.add_rule(Rule::new(
@@ -1656,7 +1656,7 @@ mod tests {
     fn drained_tx_queue_reuses_packet_storage() {
         use smoltcp::phy::RxToken as _;
 
-        let mut router = Router::new(Arc::new(RawSpinRwLock::new(RouteTable::new())));
+        let mut router = Router::new(Arc::new(RawSpinRwLock::new_initialized(RouteTable::new())));
         router.add_device(InterfaceId::LOOPBACK, Box::new(EmptyDevice));
         router.add_rule(Rule::new(
             ipv4_cidr(Ipv4Address::LOCALHOST, 8),
@@ -1760,8 +1760,8 @@ mod tests {
             packet
         }
 
-        let mut router = Router::new(Arc::new(RawSpinRwLock::new(RouteTable::new())));
-        let probe = Arc::new(RawSpinLock::new(TxProbe::default()));
+        let mut router = Router::new(Arc::new(RawSpinRwLock::new_initialized(RouteTable::new())));
+        let probe = Arc::new(RawSpinLock::new_initialized(TxProbe::default()));
         router.add_device(IF0, Box::new(BackpressureDevice(Arc::clone(&probe))));
         router.add_rule(Rule::new(
             ipv4_cidr(Ipv4Address::UNSPECIFIED, 0),
@@ -1900,7 +1900,8 @@ mod tests {
                 packet[2..4].copy_from_slice(&20u16.to_be_bytes());
                 packet[16..20].fill(0xff);
             }
-            let mut router = Router::new(Arc::new(RawSpinRwLock::new(RouteTable::new())));
+            let mut router =
+                Router::new(Arc::new(RawSpinRwLock::new_initialized(RouteTable::new())));
             let probes: Vec<_> = [
                 vec![],
                 vec![NetDeviceError::Again, NetDeviceError::Again],
@@ -1911,7 +1912,7 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(index, failures)| {
-                let probe = Arc::new(RawSpinLock::new(TxProbe {
+                let probe = Arc::new(RawSpinLock::new_initialized(TxProbe {
                     failures: failures.into(),
                     ..TxProbe::default()
                 }));
@@ -1979,7 +1980,7 @@ mod tests {
 
     #[test]
     fn router_keeps_software_checksums_even_with_offload_capable_devices() {
-        let table = Arc::new(RawSpinRwLock::new(RouteTable::new()));
+        let table = Arc::new(RawSpinRwLock::new_initialized(RouteTable::new()));
         let mut router = Router::new(table);
         router.add_device(
             IF0,
@@ -2189,7 +2190,7 @@ mod tests {
             SRC0,
             100,
         ));
-        let shared_table: SharedRouteTable = Arc::new(RawSpinRwLock::new(route_table));
+        let shared_table: SharedRouteTable = Arc::new(RawSpinRwLock::new_initialized(route_table));
 
         let mut rx_buffer: RouterPacketBuffer = PacketBuffer::new(
             vec![PacketMetadata::EMPTY; 1],

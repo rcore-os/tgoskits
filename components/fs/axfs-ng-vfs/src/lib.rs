@@ -20,6 +20,7 @@ mod node;
 pub mod path;
 mod policy;
 mod registry;
+pub mod sync;
 pub mod tree;
 mod types;
 mod write_admission;

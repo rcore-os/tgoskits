@@ -50,7 +50,7 @@ impl Terminal {
                 ws_ypixel: 0,
             }),
             termios: RawSpinLock::new(Arc::new(termios)),
-            termios_update: Mutex::new(()),
+            termios_update: Mutex::new_initialized(()),
             pty_number: AtomicU32::new(0),
         }
     }

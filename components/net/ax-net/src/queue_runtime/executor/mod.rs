@@ -56,7 +56,7 @@ impl RxRecycler {
         capacity: usize,
     ) -> Self {
         Self {
-            state: RawSpinLock::new(RxRecycleState {
+            state: RawSpinLock::new_initialized(RxRecycleState {
                 producer,
                 overflow: Vec::with_capacity(capacity.max(QUEUE_BUDGET)),
             }),

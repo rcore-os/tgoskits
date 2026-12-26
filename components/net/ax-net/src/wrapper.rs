@@ -60,9 +60,9 @@ impl<'a> SocketSetWrapper<'a> {
     /// Creates an empty wrapper around smoltcp's socket set.
     pub fn new() -> Self {
         Self {
-            inner: Mutex::new(SocketSet::new(vec![])),
+            inner: Mutex::new_initialized(SocketSet::new(vec![])),
             udp_ingress: Arc::new(UdpIngress::new()),
-            udp_binds: Mutex::new(HashMap::new()),
+            udp_binds: Mutex::new_initialized(HashMap::new()),
         }
     }
 

@@ -30,7 +30,7 @@ Starry 用户内存访问和 page fault slow path。核心调度入口通过
 - `components/runtime/ax-task/src/runtime.rs`
 - `components/runtime/ax-runtime/src/guard.rs`
 - `components/runtime/ax-runtime/src/task.rs`
-- `components/sync/ax-sync/src/mutex.rs`
+- `components/sync/ax-sync/src/mutex/mod.rs`
 - `components/runtime/ax-irq/src/lib.rs`
 - `components/platform/ax-plat/src/irq.rs`
 - `kernels/starry/src/mm/access.rs`

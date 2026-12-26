@@ -121,21 +121,21 @@ impl HctxState {
     ) -> Self {
         let ops = runtime_ops().expect("test runtime is installed");
         Self {
-            queue_info: RawSpinLock::new(QueueInfoEpoch::new(queue_info)),
-            submission_channels: RawSpinLock::new(submission_channels),
+            queue_info: RawSpinLock::new_initialized(QueueInfoEpoch::new(queue_info)),
+            submission_channels: RawSpinLock::new_initialized(submission_channels),
             submission_channels_sealed: AtomicBool::new(false),
             notification: ops.notification(),
             lifecycle_notification: ops.notification(),
-            irq_latches: RawSpinLock::new(Vec::new()),
+            irq_latches: RawSpinLock::new_initialized(Vec::new()),
             quiescing: AtomicBool::new(false),
             quiesced: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             terminated: AtomicBool::new(false),
-            teardown_error: RawSpinLock::new(None),
+            teardown_error: RawSpinLock::new_initialized(None),
             activation: AtomicU8::new(HCTX_ACTIVE),
             activation_notification: ops.notification(),
-            prepared_queue: RawSpinLock::new(None),
-            retained_queue: RawSpinLock::new(None),
+            prepared_queue: RawSpinLock::new_initialized(None),
+            retained_queue: RawSpinLock::new_initialized(None),
         }
     }
 }
@@ -180,31 +180,31 @@ impl Hctx {
         let notification = ops.notification();
         let activation_notification = ops.notification();
         let state = Arc::new(HctxState {
-            queue_info: RawSpinLock::new(QueueInfoEpoch::new(info)),
-            submission_channels: RawSpinLock::new(Vec::new()),
+            queue_info: RawSpinLock::new_initialized(QueueInfoEpoch::new(info)),
+            submission_channels: RawSpinLock::new_initialized(Vec::new()),
             submission_channels_sealed: AtomicBool::new(false),
             notification,
             lifecycle_notification: ops.notification(),
-            irq_latches: RawSpinLock::new(Vec::new()),
+            irq_latches: RawSpinLock::new_initialized(Vec::new()),
             quiescing: AtomicBool::new(false),
             quiesced: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             terminated: AtomicBool::new(false),
-            teardown_error: RawSpinLock::new(None),
+            teardown_error: RawSpinLock::new_initialized(None),
             activation: AtomicU8::new(HCTX_PREPARED),
             activation_notification,
-            prepared_queue: RawSpinLock::new(None),
-            retained_queue: RawSpinLock::new(None),
+            prepared_queue: RawSpinLock::new_initialized(None),
+            retained_queue: RawSpinLock::new_initialized(None),
         });
         let hctx = Arc::new(Self {
             id: info.id,
             cpu,
             dma,
             state: Arc::clone(&state),
-            thread: RawSpinLock::new(None),
+            thread: RawSpinLock::new_initialized(None),
         });
         let name = format!("blk-hctx/{}", info.id);
-        let queue_slot = Arc::new(RawSpinLock::new(Some(queue)));
+        let queue_slot = Arc::new(RawSpinLock::new_initialized(Some(queue)));
         let worker_queue_slot = Arc::clone(&queue_slot);
         let worker_state = Arc::clone(&state);
         let thread = match ops.spawn_pinned(

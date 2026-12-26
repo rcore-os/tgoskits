@@ -38,7 +38,7 @@ impl ItsService {
             .collect();
         Self {
             memory,
-            states: Mutex::new(states),
+            states: Mutex::new_initialized(states),
         }
     }
 

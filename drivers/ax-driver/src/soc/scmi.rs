@@ -150,7 +150,10 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         bus_address: shmem_addr,
         size: shmem_size,
     };
-    let agent = Arc::new(RawSpinLock::new(Scmi::new(Smc::new(smc_id, None), shmem)));
+    let agent = Arc::new(RawSpinLock::new_initialized(Scmi::new(
+        Smc::new(smc_id, None),
+        shmem,
+    )));
     let protected_clocks = clock_protocol_phandle
         .map(|phandle| {
             rdrive::with_fdt(|fdt| protected_clock_ids(fdt, phandle)).unwrap_or_default()

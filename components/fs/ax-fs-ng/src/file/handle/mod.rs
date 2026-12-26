@@ -79,7 +79,8 @@ impl File {
     /// Binds an opened driver's I/O while retaining the inode used for lookup,
     /// permission checks and file metadata.
     pub fn bind_opened_io(mut self, io: Arc<dyn OpenedFileIo>) -> Self {
-        self.position = (!io.flags().contains(NodeFlags::STREAM)).then(|| Mutex::new(0));
+        self.position =
+            (!io.flags().contains(NodeFlags::STREAM)).then(|| Mutex::new_initialized(0));
         self.inner = FileBackend::Opened {
             location: self.location().clone(),
             io,
@@ -101,7 +102,7 @@ impl File {
         let position = if inner.flags().contains(NodeFlags::STREAM) {
             None
         } else {
-            Some(Mutex::new(0))
+            Some(Mutex::new_initialized(0))
         };
         Self {
             write_access: None,

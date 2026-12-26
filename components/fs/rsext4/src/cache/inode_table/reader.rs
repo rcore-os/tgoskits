@@ -2,12 +2,14 @@
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-// The mount owner may allocate or clone an entire map. Readers only try
-// once and can fall back to serialized lookup after a miss.
-#[cfg(not(all(feature = "std", not(target_os = "none"))))]
-use ax_sync::Mutex;
 #[cfg(all(feature = "std", not(target_os = "none")))]
 use hosted::Mutex;
+
+// The mount owner may allocate or clone an entire map while holding this
+// mutex. Readers only try once and can fall back to serialized lookup after
+// contention, transaction-private visibility, or a cache miss.
+#[cfg(not(all(feature = "std", not(target_os = "none"))))]
+use crate::sync::mutex::Mutex;
 
 // Standalone tools and fuzzers have no kernel synchronization provider.
 #[cfg(all(feature = "std", not(target_os = "none")))]
@@ -19,7 +21,7 @@ mod hosted {
     pub(in crate::cache::inode_table) struct Mutex<T>(std::sync::Mutex<T>);
 
     impl<T> Mutex<T> {
-        pub(super) fn new(value: T) -> Self {
+        pub(super) fn new_initialized(value: T) -> Self {
             Self(std::sync::Mutex::new(value))
         }
 
@@ -46,9 +48,14 @@ pub(super) struct SharedInodes {
 }
 
 impl SharedInodes {
+    /// Publishes an initialized cache map behind the provider-selected mutex.
+    ///
+    /// Later writer operations may allocate, release memory, or copy the whole
+    /// map while holding the mutex; the caller-selected provider must allow
+    /// those operations and guarantee owner progress.
     pub(super) fn new(entries: BTreeMap<InodeCacheKey, CachedInode>) -> Self {
         Self {
-            entries: Mutex::new(entries),
+            entries: Mutex::new_initialized(entries),
             paused: AtomicUsize::new(0),
             alive: AtomicBool::new(true),
         }
@@ -58,6 +65,11 @@ impl SharedInodes {
 /// Reads complete cached inodes without acquiring the mounted filesystem.
 /// Busy, missing, transaction-private and retired state all return `None`.
 /// Callers needing an authoritative answer then use their serialized path.
+///
+/// The underlying mutex may allow callers to wait, but it does not require
+/// a sleeping backend. Its writer can allocate, free memory, iterate, or
+/// clone the inode map while holding the lock, so the selected backend
+/// must be legal for those operations and must let the owner make progress.
 #[derive(Clone)]
 pub struct InodeCacheReader {
     shared: Arc<SharedInodes>,
@@ -67,6 +79,8 @@ impl InodeCacheReader {
     /// Copies an existing inode without allocation, waiting, loading or I/O.
     /// The caller must separately retain the inode's allocation lifetime.
     pub fn try_get(&self, inode: InodeNumber) -> Option<Ext4Inode> {
+        // A cache read never waits: contention and paused transaction state
+        // both defer to the serialized filesystem path.
         let entries = self.shared.entries.try_lock()?;
         if !self.shared.alive.load(Ordering::Acquire)
             || self.shared.paused.load(Ordering::Acquire) != 0
@@ -118,6 +132,9 @@ impl InodeCache {
 
     pub(crate) fn restore_snapshot(&mut self, snapshot: Self) {
         self.invalidate_all_reads();
+        // Keep readers paused across both copies/replacements so they cannot
+        // observe a partially restored map. The existing Arc remains the
+        // published identity; the temporary snapshot Arc is not installed.
         let entries = core::mem::take(&mut *snapshot.cache.entries.lock());
         let previous = core::mem::replace(&mut *self.cache.entries.lock(), entries);
         self.max_entries = snapshot.max_entries;
@@ -132,6 +149,8 @@ impl InodeCache {
 impl Clone for InodeCache {
     fn clone(&self) -> Self {
         Self {
+            // Snapshot cloning copies the complete map while holding the
+            // source mutex and initializes an independent destination mutex.
             cache: Arc::new(SharedInodes::new(self.cache.entries.lock().clone())),
             max_entries: self.max_entries,
             access_counter: self.access_counter,

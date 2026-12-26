@@ -79,7 +79,6 @@ members = [
     "components/runtime/axsched",
     "components/runtime/irq-framework",
     "components/runtime/timer_list",
-    "components/sync/ax-lock-api",
     "components/sync/ax-sync",
     "components/sync/cpu-local",
     "components/sync/percpu/percpu",
@@ -214,8 +213,7 @@ ax-riscv-plic = { version = "0.4", path = "drivers/intc/riscv_plic" }
 ax-runtime = { version = "0.13.5", path = "components/runtime/ax-runtime" }
 ax-libc = { version = "0.5.41", path = "components/compat/ax-libc" }
 ax-std = { version = "0.7.5", path = "components/compat/ax-std", default-features = false }
-ax-sync = { version = "0.7", path = "components/sync/ax-sync" }
-ax-lock-api = { version = "0.1", path = "components/sync/ax-lock-api" }
+ax-sync = { version = "0.8", path = "components/sync/ax-sync", default-features = false }
 ax-task = { version = "0.9", path = "components/runtime/ax-task" }
 ax-tracepoint = { version = "0.6", path = "components/diagnostics/ax-tracepoint" }
 axtest = { version = "0.5", path = "components/testing/axtest/axtest" }
@@ -395,7 +393,7 @@ dma-api = { version = "0.10", path = "components/memory/dma-api" }
 mmio-api = { version = "0.3", path = "components/memory/mmio-api" }
 mbarrier = "0.1"
 cvi-vdec-uapi = { version = "0.1", path = "drivers/interface/cvi-vdec-uapi" }
-lock_api = { version = "0.4", default-features = false }
+lock_api = { version = "0.5", default-features = false }
 log = "0.4.21"
 loom = "0.7.2"
 # Remote U-Boot sessions use the WebSocket endpoint in ostool-server 0.11.
@@ -424,6 +422,11 @@ kprobe = "0.6"
 private-lock-types = ["KprobeLock", "BpfMapLock", "MutexBackend", "RwSemaphoreBackend"]
 
 [workspace.metadata.axbuild.sync-lint.lock-adapters]
-"components/sync/ax-lock-api/src/lib.rs" = ["SleepingMutexAdapter"]
+"components/sync/ax-sync/src/lock_api.rs" = ["SleepingMutexAdapter"]
 "kernels/starry/src/compat/probe_locks.rs" = ["KprobeLock", "BpfMapLock"]
 "tests/system/arceos/rust/src/lockdep/detect.rs" = []
+"components/fs/rsext4/fixtures/lock-provider/src/provider/atomic_raw.rs" = ["FixtureRawMutex"]
+"components/fs/rsext4/fixtures/lock-provider/src/provider/host_blocking.rs" = ["HostBlockingRawMutex"]
+
+[workspace.metadata.axbuild.sync-lint.lock-api-reexports]
+"components/sync/ax-sync/src/lock_api.rs" = ["RawMutex", "RawRwLock"]

@@ -88,7 +88,7 @@ impl SharedBarBacking {
         Ok(Self {
             grant: Some(SharedMemoryGrant::new(owner, request)?),
             ended: AtomicBool::new(false),
-            lock: RawSpinLock::new(()),
+            lock: RawSpinLock::new_initialized(()),
         })
     }
 
@@ -408,7 +408,7 @@ impl Default for TestMemoryProvider {
     fn default() -> Self {
         Self {
             ledger: Arc::new(TestLedger::default()),
-            mismatch: RawSpinLock::new(None),
+            mismatch: RawSpinLock::new_initialized(None),
         }
     }
 }

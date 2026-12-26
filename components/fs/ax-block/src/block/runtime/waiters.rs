@@ -42,7 +42,7 @@ impl AsyncWaiters {
     pub(super) fn new() -> Self {
         Self {
             inner: Arc::new(AsyncWaiterInner {
-                waiters: RawSpinLock::new(Vec::new()),
+                waiters: RawSpinLock::new_initialized(Vec::new()),
             }),
         }
     }
@@ -125,13 +125,13 @@ pub(super) struct CapacityWaiters {
 }
 
 impl CapacityWaiters {
-    pub(super) const fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
-            waiters: RawSpinLock::new(Vec::new()),
+            waiters: RawSpinLock::new_initialized(Vec::new()),
             #[cfg(test)]
-            registration_hook: RawSpinLock::new(None),
+            registration_hook: RawSpinLock::new_initialized(None),
             #[cfg(test)]
-            detach_hook: RawSpinLock::new(None),
+            detach_hook: RawSpinLock::new_initialized(None),
         }
     }
 

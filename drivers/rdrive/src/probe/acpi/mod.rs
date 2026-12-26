@@ -993,9 +993,9 @@ impl System {
             interpreter,
             handler: namespace_handler,
             pci,
-            probed_names: RawSpinLock::new(BTreeSet::new()),
-            populated_paths: RawSpinLock::new(BTreeMap::new()),
-            populated_resources: RawSpinLock::new(BTreeMap::new()),
+            probed_names: RawSpinLock::new_initialized(BTreeSet::new()),
+            populated_paths: RawSpinLock::new_initialized(BTreeMap::new()),
+            populated_resources: RawSpinLock::new_initialized(BTreeMap::new()),
         })
     }
 
@@ -1623,7 +1623,7 @@ fn read_pci_namespace(
     }
 
     Ok(AcpiPciNamespace {
-        link_allocator: RawSpinLock::new(PciLinkAllocator::default()),
+        link_allocator: RawSpinLock::new_initialized(PciLinkAllocator::default()),
         roots,
     })
 }
@@ -2798,9 +2798,9 @@ mod tests {
             interpreter: Some(interpreter_with_devices(handler.clone())),
             handler,
             pci: None,
-            probed_names: RawSpinLock::new(alloc::collections::BTreeSet::new()),
-            populated_paths: RawSpinLock::new(alloc::collections::BTreeMap::new()),
-            populated_resources: RawSpinLock::new(alloc::collections::BTreeMap::new()),
+            probed_names: RawSpinLock::new_initialized(alloc::collections::BTreeSet::new()),
+            populated_paths: RawSpinLock::new_initialized(alloc::collections::BTreeMap::new()),
+            populated_resources: RawSpinLock::new_initialized(alloc::collections::BTreeMap::new()),
         }
     }
 
@@ -2962,7 +2962,7 @@ mod tests {
             dma_coherent: None,
         }];
         let pci = AcpiPciNamespace {
-            link_allocator: RawSpinLock::new(PciLinkAllocator::default()),
+            link_allocator: RawSpinLock::new_initialized(PciLinkAllocator::default()),
             roots: vec![AcpiPciRoot {
                 segment: 0,
                 bus: 0,
@@ -2997,7 +2997,7 @@ mod tests {
             link_prt: None,
         };
         let pci = AcpiPciNamespace {
-            link_allocator: RawSpinLock::new(PciLinkAllocator::default()),
+            link_allocator: RawSpinLock::new_initialized(PciLinkAllocator::default()),
             roots: vec![root(0, true), root(0x80, false)],
         };
 

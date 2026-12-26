@@ -51,7 +51,7 @@ sidebar_label: "检查机制总览"
 - `components/runtime/ax-task/src/runtime.rs`
 - `components/runtime/ax-runtime/src/guard.rs`
 - `components/runtime/ax-runtime/src/task.rs`
-- `components/sync/ax-sync/src/mutex.rs`
+- `components/sync/ax-sync/src/mutex/mod.rs`
 - `components/runtime/ax-irq/src/lib.rs`
 - `components/platform/ax-plat/src/irq.rs`
 - `kernels/starry/src/mm/access.rs`
@@ -251,7 +251,7 @@ held-lock stack。lock class 与 lock instance 仍分别表示锁顺序关系和
 - `components/lockdep/src/state.rs`
 - `components/lockdep/src/trace.rs`
 - `components/kspin/src/lockdep.rs`
-- `components/sync/ax-sync/src/lockdep.rs`
+- `components/sync/ax-sync/src/lockdep/mod.rs`
 - `components/runtime/ax-task/src/facade.rs`
 - `components/runtime/ax-runtime/src/guard.rs`
 - [`tests/system/arceos/rust/task/lockdep/`](https://github.com/rcore-os/tgoskits/tree/dev/tests/system/arceos/rust/task/lockdep)

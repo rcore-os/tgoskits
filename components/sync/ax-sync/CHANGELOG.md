@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- 将 `ax-sync` 迁入 `components/ax-sync`，删除默认隐含锁族，旧 `sleep` 开关改为 `mutex`。
+- 锁族分别通过 `trait-ffi` 静态绑定，Guard 按每次实际获取的令牌配对释放。
+- 将 `ax-lock-api` 的原生睡眠锁适配迁入 `ax_sync::lock_api`，新增 `lock_api` 0.5 反向输入绑定。
+
 ## [0.6.0](https://github.com/rcore-os/tgoskits/compare/ax-sync-v0.5.32...ax-sync-v0.6.0) - 2026-09-09
 
 ### Other

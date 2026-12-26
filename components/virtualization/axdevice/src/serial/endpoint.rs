@@ -52,7 +52,7 @@ impl SerialEndpoint {
         Self {
             backend,
             irq,
-            poll_state: Mutex::new(PollState::Running),
+            poll_state: Mutex::new_initialized(PollState::Running),
             irq_operation,
             work: None,
         }

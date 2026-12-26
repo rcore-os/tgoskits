@@ -30,12 +30,12 @@ struct WaitingWriter {
 impl AccessGate {
     pub(crate) fn new() -> Self {
         Self {
-            state: RawSpinLock::new(AccessState {
+            state: RawSpinLock::new_initialized(AccessState {
                 readers: 0,
                 waiting_writers: 0,
                 writer: false,
             }),
-            changed: TaskWaiters::new(),
+            changed: TaskWaiters::new_initialized(),
         }
     }
 
