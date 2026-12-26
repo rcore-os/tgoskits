@@ -36,7 +36,7 @@ take 成功后注册包装可能为空，原 `Device<T>` 不再代表可以取�
 
 ## 2. 存储区域服务
 
-存储服务区分原始块设备、分区元数据、受限区域和文件系统。`fs/ax-block` 的 block runtime 与 volume 模块拥有物理设备、缓存和卷布局；`fs/ax-fs-ng::root` 负责根选择、文件系统准备与发布。
+存储服务区分原始块设备、分区元数据、受限区域和文件系统。`components/fs/ax-block` 的 block runtime 与 volume 模块拥有物理设备、缓存和卷布局；`components/fs/ax-fs-ng::root` 负责根选择、文件系统准备与发布。
 
 ### 2.1 控制器到设备句柄
 
@@ -55,7 +55,7 @@ take 成功后注册包装可能为空，原 `Device<T>` 不再代表可以取�
 | `table_kind`、`bootable` | 分区表类型与启动标志 |
 | `partuuid`、`partlabel` | 可选 UUID 和分区标签 |
 
-[`fs/ax-fs-ng/src/root/mod.rs`](https://github.com/rcore-os/tgoskits/blob/dev/fs/ax-fs-ng/src/root/mod.rs) 的 `RootSelector` 解析启动参数，`VolumeReader` 限制区域访问。选择根卷和识别文件系统不属于控制器 probe，也不属于 `ax-driver` 的分区服务。
+[`components/fs/ax-fs-ng/src/root/mod.rs`](https://github.com/rcore-os/tgoskits/blob/dev/fs/ax-fs-ng/src/root/mod.rs) 的 `RootSelector` 解析启动参数，`VolumeReader` 限制区域访问。选择根卷和识别文件系统不属于控制器 probe，也不属于 `ax-driver` 的分区服务。
 
 ## 3. 字节、帧与连接服务
 
@@ -63,13 +63,13 @@ take 成功后注册包装可能为空，原 `Device<T>` 不再代表可以取�
 
 ### 3.1 串口与控制台
 
-`os/arceos/modules/axruntime/src/serial/mod.rs` 提供串口运行时发送和订阅相关对象，`serial/worker.rs` 处理实际收发与日志。软件输出屏障、控制命令和 RX 订阅分别有状态，写入接口接受字节不等于发送器已经空闲。
+`components/runtime/ax-runtime/src/serial/mod.rs` 提供串口运行时发送和订阅相关对象，`serial/worker.rs` 处理实际收发与日志。软件输出屏障、控制命令和 RX 订阅分别有状态，写入接口接受字节不等于发送器已经空闲。
 
 早期控制台与运行时控制台交接需要配置恢复及输出归属，`console::activate_before_smp()` 的结果决定继续使用哪条输出路径。紧急输出不作为普通 tty 控制接口暴露。
 
 ### 3.2 帧与连接
 
-`net/ax-net/src/device/driver.rs` 的 `EthernetFramePort` 对协议层隐藏寄存器与描述符。`NetworkRuntimeBuilder` 成功后交付运行时和端口，`init_network()` 再建立逻辑接口与协议状态；缺少物理网卡时允许空端口协议初始化。
+`components/net/ax-net/src/device/driver.rs` 的 `EthernetFramePort` 对协议层隐藏寄存器与描述符。`NetworkRuntimeBuilder` 成功后交付运行时和端口，`init_network()` 再建立逻辑接口与协议状态；缺少物理网卡时允许空端口协议初始化。
 
 `Service` 持有单个 smoltcp `Interface`，`Router` 汇聚逻辑设备，`NetControl` 提供状态快照。系统接口不另建一套竞争的地址、路由或网卡表。Unix socket 与 vsock 使用独立传输，vsock 的 CID 和连接事件不依赖物理 Ethernet 队列。
 
@@ -87,7 +87,7 @@ take 成功后注册包装可能为空，原 `Device<T>` 不再代表可以取�
 
 `USBHost::probe_devices()` 返回连接和断开集合，`Core` 维护拓扑，`open_device()` 获取实际设备对象。hub、普通外设、主机控制器是不同层次，不能都当作一个 `rdrive` 注册条目。
 
-StarryOS 的 `os/StarryOS/kernel/src/pseudofs/usbfs/manager.rs` 管理主机，`tree.rs` 保存系统视图，`irq.rs` 接入事件。该管理路径可以查询注册主机，但不会因此授权普通请求在硬 IRQ 中遍历全局注册表。
+Starry 的 `kernels/starry/src/pseudofs/usbfs/manager.rs` 管理主机，`tree.rs` 保存系统视图，`irq.rs` 接入事件。该管理路径可以查询注册主机，但不会因此授权普通请求在硬 IRQ 中遍历全局注册表。
 
 ## 5. provider 与消费策略
 

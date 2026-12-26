@@ -1,5 +1,5 @@
 // tun-echo - self-contained layer-3 TUN (/dev/net/tun) datapath carpet for
-// StarryOS. Scoped to the IFF_TUN | IFF_NO_PI packet path; the ioctl ABI matrix
+// Starry. Scoped to the IFF_TUN | IFF_NO_PI packet path; the ioctl ABI matrix
 // is covered by the Starry system suite case qemu/system/tun-tap-abi.
 //
 // The test drives the whole TUN datapath without any external tool or second

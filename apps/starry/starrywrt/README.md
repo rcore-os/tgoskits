@@ -1,14 +1,14 @@
-# starrywrt - the StarryWRT distribution on the StarryOS kernel
+# starrywrt - the StarryWRT distribution on the Starry kernel
 
-StarryWRT is an OpenWrt-userland distribution whose kernel is StarryOS (single-core) instead of
+StarryWRT is an OpenWrt-userland distribution whose kernel is Starry (single-core) instead of
 Linux. Apart from the kernel it is meant to be indistinguishable from OpenWrt: the same config
 system (uci), the same package manager (opkg), the same SSH (dropbear) and DNS/DHCP (dnsmasq)
 services, the same busybox base, and the same `/etc` identity and layout - all built from the
 OpenWrt upstream sources, unmodified.
 
-This app assembles that distribution into the rootfs, boots it on StarryOS across all four
+This app assembles that distribution into the rootfs, boots it on Starry across all four
 architectures, and verifies that every shipped software stack runs correctly on the single-core
-StarryOS kernel.
+Starry kernel.
 
 ## What is assembled (prebuild.sh)
 

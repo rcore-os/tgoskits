@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterable
 
-STD_CRATES_CSV = Path("scripts/test/std_crates.csv")
+STD_CRATES_CSV = Path("tools/ci/std_crates.csv")
 
 EXCLUDED_PACKAGE_NAMES = {
     "arm_vcpu": "host-incompatible architecture-specific package",
@@ -52,7 +52,7 @@ def main() -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Audit and update scripts/test/std_crates.csv candidates."
+        description="Audit and update tools/ci/std_crates.csv candidates."
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -73,7 +73,7 @@ def build_parser() -> argparse.ArgumentParser:
     audit.set_defaults(handler=handle_audit)
 
     apply_cmd = subparsers.add_parser(
-        "apply", help="Add confirmed packages to scripts/test/std_crates.csv"
+        "apply", help="Add confirmed packages to tools/ci/std_crates.csv"
     )
     apply_cmd.add_argument(
         "--repo-root",

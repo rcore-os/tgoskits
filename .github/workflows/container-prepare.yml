@@ -35,7 +35,7 @@ jobs:
           IMAGES: ${{ inputs.images }}
           GROUP: ${{ inputs.group }}
           PUBLISH: ${{ inputs.publish }}
-        run: python3 scripts/test/ci_images.py --jobs >> "$GITHUB_OUTPUT"
+        run: python3 tools/ci/ci_images.py --jobs >> "$GITHUB_OUTPUT"
 
   base:
     needs: plan

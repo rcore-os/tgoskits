@@ -18,7 +18,7 @@ cache_key = "test-starry-riscv64"
 command = '''
 # Discovers both qemu/riscv64-serial-irq profiles along with the standard suite.
 cargo xtask starry test qemu --arch riscv64
-cargo xtask ktest qemu -p starry-kernel --arch riscv64
+cargo xtask ktest qemu -p starry --arch riscv64
 '''
 
 [[check.suite]]
@@ -32,8 +32,8 @@ name = "QEMU aarch64 · Suites"
 cache_key = "test-starry-aarch64"
 command = '''
 cargo xtask starry test qemu --arch aarch64
-cargo xtask ktest qemu -p starry-kernel --arch aarch64 \
-  --config test-suit/starryos/qemu/standard/build-aarch64-unknown-none-softfloat.toml
+cargo xtask ktest qemu -p starry --arch aarch64 \
+  --config tests/system/starry/qemu/standard/build-aarch64-unknown-none-softfloat.toml
 '''
 
 [[check.suite]]
@@ -47,7 +47,7 @@ name = "QEMU loongarch64 · Suites"
 cache_key = "test-starry-loongarch64"
 command = '''
 cargo xtask starry test qemu --arch loongarch64
-cargo xtask ktest qemu -p starry-kernel --arch loongarch64
+cargo xtask ktest qemu -p starry --arch loongarch64
 '''
 
 [[check.suite]]
@@ -61,7 +61,7 @@ name = "QEMU x86_64 · Suites"
 cache_key = "test-starry-x86_64"
 command = '''
 cargo xtask starry test qemu --arch x86_64
-cargo xtask ktest qemu -p starry-kernel --arch x86_64
+cargo xtask ktest qemu -p starry --arch x86_64
 '''
 
 [[check.suite]]
@@ -113,7 +113,7 @@ board = "jl-lsgd2k10"
 [[check]]
 id = "test-starry-self-hosted-board-orangepi-5-plus"
 impact_targets = ["axvisor:aarch64", "starry:aarch64"]
-name = "Board OrangePi 5 Plus · StarryOS board suites"
+name = "Board OrangePi 5 Plus · Starry board suites"
 runner = "board"
 download_xtask_bin_artifact = false
 apk_region = ""

@@ -8,7 +8,7 @@ Window {
     width: 1024
     height: 768
     color: "#142337"
-    title: "StarryOS Input Lab"
+    title: "Starry Input Lab"
     property string lhs: ""
     property string rhs: ""
     property bool multiply: false

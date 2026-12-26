@@ -13,7 +13,7 @@
   "llvm-target": "aarch64-unknown-none",
   "max-atomic-width": 128,
   "metadata": {
-    "description": "StarryOS macOS self-build ARM64 bare-metal PIE target",
+    "description": "Starry macOS self-build ARM64 bare-metal PIE target",
     "host_tools": false,
     "std": false,
     "tier": 2

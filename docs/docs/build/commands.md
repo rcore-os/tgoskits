@@ -5,7 +5,7 @@ sidebar_label: "命令索引"
 
 # 命令索引
 
-所有命令由 `scripts/axbuild` 实现，通过 `cargo xtask` 统一入口调用。本文是**完整的命令参考**：列出每个 `cargo xtask` 顶层命令及其全部子命令、参数和用法示例，并提供到详细原理文档的链接。
+所有命令由 `tools/axbuild` 实现，通过 `cargo xtask` 统一入口调用。本文是**完整的命令参考**：列出每个 `cargo xtask` 顶层命令及其全部子命令、参数和用法示例，并提供到详细原理文档的链接。
 
 ## 1. 调用方式
 
@@ -53,7 +53,7 @@ cargo arceos qemu --package arceos-httpserver   # 同上
 | `cargo xtask agent-review-bench` | 历史拉取请求快照的离线评审基准 | [评审基准](./agent-review-bench) |
 | **OS 子系统** | | |
 | `cargo xtask arceos` | ArceOS 构建/运行/测试 | [ArceOS](./arceos/overview) |
-| `cargo xtask starry` | StarryOS 构建/运行/测试/app/perf/kmod | [StarryOS](./starry/overview) |
+| `cargo xtask starry` | Starry 构建/运行/测试/app/perf/kmod | [Starry](./starry/overview) |
 | `cargo xtask axvisor` | Axvisor 构建/运行/测试（含 `test uboot`） | [Axvisor](./axvisor/overview) |
 
 通用的参数解析、Snapshot、Build Info、feature 校验和 QEMU `to_bin` 契约见 [参数与配置](./configuration)；三套系统共享的 QEMU/板卡测试编排（用例发现、build wrapper、pipeline 类型、rootfs 缓存、grouped runner）见 [测试基础设施](./test_infra)；CI 自动化见 [自动 CI 测试](./ci)。
@@ -64,7 +64,7 @@ cargo arceos qemu --package arceos-httpserver   # 同上
 
 ### 3.1 标准测试
 
-对 `scripts/test/std_crates.csv` 白名单中的每个 crate 执行 `cargo test -p <package>`。无参数时运行完整白名单；`--since <REF>` 只选择相对该 git 引用已提交差异影响的包。
+对 `tools/ci/std_crates.csv` 白名单中的每个 crate 执行 `cargo test -p <package>`。无参数时运行完整白名单；`--since <REF>` 只选择相对该 git 引用已提交差异影响的包。
 
 ```bash
 cargo xtask test
@@ -78,7 +78,7 @@ cargo xtask test
 
 ```bash
 cargo xtask ktest qemu --workspace --arch x86_64
-cargo xtask ktest qemu -p starry-kernel --test axtest_kernel --arch x86_64
+cargo xtask ktest qemu -p starry --test axtest_kernel --arch x86_64
 # 程序已归入apps/arceos/sg2002-usb-msc，保留板卡测试目标
 cargo xtask ktest board -p arceos-axtest-sg2002-usb-msc --test axtest -b aka-00-sg2002
 ```
@@ -166,7 +166,7 @@ cargo xtask ci test --group arceos --include-board                      # 包含
 
 本地始终执行 `command`，不切换到 `pull_request_command`，也不自动设置 `SINCE_REF`。如果当前环境没有设置 `SINCE_REF`，`sync-lint` 和 `axbuild` 独立构建检查会按全量执行，可能比 CI 的增量检查耗时更长。
 
-本地只校验选择和执行所需的字段，完整的清单与 runner 配置校验由 `scripts/test/ci_plan.py` 和 `scripts/test/ci_runner_profiles.py` 负责。本地不模拟 GitHub CI 的事件调度、容器环境、密钥注入、产物传输、runner 预检或性能报告聚合；依赖这些能力的检查仍需在对应工作流中验证。
+本地只校验选择和执行所需的字段，完整的清单与 runner 配置校验由 `tools/ci/ci_plan.py` 和 `tools/ci/ci_runner_profiles.py` 负责。本地不模拟 GitHub CI 的事件调度、容器环境、密钥注入、产物传输、runner 预检或性能报告聚合；依赖这些能力的检查仍需在对应工作流中验证。
 
 ## 4. 工程工具
 
@@ -234,7 +234,7 @@ UEFI bootloader（axloader）构建与 HTTP smoke 测试。
 
 ### 4.6 评审基准
 
-离线回放 `scripts/agent-review-bench/cases/*.toml` 中登记的历史拉取请求快照，并对评审问题评分。该命令用于维护评审基准，不参与日常构建：
+离线回放 `tools/agent-review-bench/cases/*.toml` 中登记的历史拉取请求快照，并对评审问题评分。该命令用于维护评审基准，不参与日常构建：
 
 ```bash
 cargo xtask agent-review-bench list
@@ -297,9 +297,9 @@ cargo xtask arceos test qemu --arch riscv64 -g rust -c task-yield
 
 ---
 
-## 6. StarryOS 命令
+## 6. Starry 命令
 
-`cargo xtask starry` 的全部子命令，命令面最广。详细原理见 [StarryOS 概述](./starry/overview)、[构建](./starry/build)、[运行](./starry/runtime)、[测试](./starry/test)、[应用运行](./starry/app)、[性能剖析](./starry/perf)、[内核模块](./starry/kmod)、[rootfs 准备](./starry/rootfs)。
+`cargo xtask starry` 的全部子命令，命令面最广。详细原理见 [Starry 概述](./starry/overview)、[构建](./starry/build)、[运行](./starry/runtime)、[测试](./starry/test)、[应用运行](./starry/app)、[性能剖析](./starry/perf)、[内核模块](./starry/kmod)、[rootfs 准备](./starry/rootfs)。
 
 **通用参数**（`build` / `qemu` / `uboot` / `board`）：
 
@@ -313,7 +313,7 @@ cargo xtask arceos test qemu --arch riscv64 -g rust -c task-yield
 
 | 子命令 | 说明 |
 |--------|------|
-| `build` | 编译整个 StarryOS 内核 |
+| `build` | 编译整个 Starry 内核 |
 | `qemu` | 编译并在 QEMU 中运行（含 rootfs 准备） |
 | `uboot` | 编译并通过 U-Boot 运行 |
 | `board` | 编译并在远程板卡运行 |
@@ -389,7 +389,7 @@ cargo xtask starry perf [options]
 | `--smp <CPUS>` | — | CPU 核数 |
 | `--debug` | — | debug 构建 |
 
-详见 [StarryOS 性能剖析](./starry/perf)。
+详见 [Starry 性能剖析](./starry/perf)。
 
 **内核模块**（`kmod build`）：
 
@@ -400,7 +400,7 @@ cargo xtask starry kmod build [--arch <A>] [--target <T>] [--config <P>] [--smp 
 | 参数 | 说明 |
 |------|------|
 | `-m/--module <PATH>`（可重复） | 模块 crate 路径（自动查找深度 ≤ 10） |
-| `--all` | 构建 `os/StarryOS/lkm/` 下所有模块（与 `--module` 互斥） |
+| `--all` | 构建 `kernels/starry/lkm/` 下所有模块（与 `--module` 互斥） |
 | `--rootfs <IMAGE>` | 把产物注入到此 rootfs 的 `/modules/` |
 
 **其他命令**：
@@ -423,7 +423,7 @@ cargo xtask starry kmod build --all
 
 ### 6.1 性能剖析
 
-`cargo xtask starry perf` 构建 StarryOS 并通过 qperf 进行性能剖析，输出火焰图或 callchain 数据：
+`cargo xtask starry perf` 构建 Starry 并通过 qperf 进行性能剖析，输出火焰图或 callchain 数据：
 
 ```text
 cargo xtask starry perf [options]
@@ -455,7 +455,7 @@ cargo xtask starry perf [options]
 | `--perf-force-frame-pointers` | 强制帧指针以支持 FP 解栈 |
 | `--demangle` | 在 qperf-analyzer 中强制 Rust demangle |
 | `--no-truncate` | 火焰图中保留极小帧（min width 设为 0） |
-| `--include-kernel-symbols` | 包含内核符号（StarryOS 默认开启） |
+| `--include-kernel-symbols` | 包含内核符号（Starry 默认开启） |
 | `--include-user-symbols` | 包含用户符号（当前 qperf 仅解析内核 ELF） |
 | `--symbol-style` | 折叠栈符号风格：`Full`（默认）/`Short`/`Module` |
 | `--focus` | 为匹配正则的帧生成额外的聚焦折叠栈/火焰图 |
@@ -465,16 +465,16 @@ cargo xtask starry perf [options]
 
 ### 6.2 内核模块
 
-`cargo xtask starry kmod build` 编译 StarryOS 可加载内核模块（`.ko`）：
+`cargo xtask starry kmod build` 编译 Starry 可加载内核模块（`.ko`）：
 
 ```text
 cargo xtask starry kmod build [--arch <ARCH>] [--target <TARGET>] [--config <PATH>] [--smp <N>] [--debug] \
                               [-m/--module <PATH>... | --all] [--rootfs <IMAGE>]
 ```
 
-模块从 `os/StarryOS/lkm/` 目录或 `--module` 显式指定的路径发现（支持目录深度 ≤ 10 的自动查找）。Rust 模块复用 StarryOS 内核构建配置的 Cargo 环境，使用独立链接脚本 `os/StarryOS/scripts/kmod-linker.ld` 把 rlib 部分链接为 ET_REL `.ko`；Linux Kbuild C 模块仅在所选架构与 host 架构相同时调用模块目录自带的 Makefile。`--rootfs` 指定时，所有产物会通过 `debugfs` 注入到镜像的 `/modules/` 目录下。
+模块从 `kernels/starry/lkm/` 目录或 `--module` 显式指定的路径发现（支持目录深度 ≤ 10 的自动查找）。Rust 模块复用 Starry 内核构建配置的 Cargo 环境，使用独立链接脚本 `kernels/starry/scripts/kmod-linker.ld` 把 rlib 部分链接为 ET_REL `.ko`；Linux Kbuild C 模块仅在所选架构与 host 架构相同时调用模块目录自带的 Makefile。`--rootfs` 指定时，所有产物会通过 `debugfs` 注入到镜像的 `/modules/` 目录下。
 
-`--all` 与 `--module` 互斥；两者都未提供时默认扫描 `os/StarryOS/lkm/`。
+`--all` 与 `--module` 互斥；两者都未提供时默认扫描 `kernels/starry/lkm/`。
 
 ---
 
@@ -525,6 +525,6 @@ Axvisor 的平台与 x86 虚拟化后端由 Build Config 的 feature 声明，QE
 
 ```bash
 cargo xtask axvisor build
-cargo xtask axvisor qemu --vmconfigs os/axvisor/configs/vms/qemu/aarch64/linux-smp1.toml
+cargo xtask axvisor qemu --vmconfigs platforms/axplat-dyn/boards/qemu-aarch64/axvisor/guests/linux-smp1.toml
 cargo xtask axvisor test uboot --board OrangePi-5-Plus
 ```

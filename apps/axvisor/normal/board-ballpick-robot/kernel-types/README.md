@@ -1,8 +1,8 @@
-# ArceOS、StarryOS、Linux、Zephyr 与 openEuler Embedded 客户机检查
+# ArceOS、Starry、Linux、Zephyr 与 openEuler Embedded 客户机检查
 
 ## 测试用途
 
-通过 AxVisor 分别启动 ArceOS、StarryOS、Linux（Ubuntu 用户空间）、Zephyr 和 openEuler Embedded，检查启动、Shell、CPU、网络、文件读写及客户机工具运行。每个子测例独立启动一个客户机，可单独执行。
+通过 AxVisor 分别启动 ArceOS、Starry、Linux（Ubuntu 用户空间）、Zephyr 和 openEuler Embedded，检查启动、Shell、CPU、网络、文件读写及客户机工具运行。每个子测例独立启动一个客户机，可单独执行。
 
 | 测试项 | 客户机 | 检查内容 |
 | --- | --- | --- |
@@ -12,7 +12,7 @@
 | [Linux LMBench 测试](#linux-lmbench-测试) | Ubuntu 客户机 | 运算、内存、进程上下文切换、Pipe、小文件操作和回环 TCP |
 | [Linux IOZone 文件系统读写测试](#linux-iozone-文件系统读写测试) | Ubuntu 客户机 | ext4 文件的顺序及随机读写吞吐 |
 | [Zephyr 功能测试](#zephyr-功能测试) | Zephyr 客户机 | 版本查询、线程列表和设备就绪状态 |
-| [StarryOS 功能测试](#starryos-功能测试) | StarryOS 客户机 | 系统及 CPU 信息、文件写入及读回、公网域名 ping |
+| [Starry 功能测试](#starry-功能测试) | Starry 客户机 | 系统及 CPU 信息、文件写入及读回、公网域名 ping |
 | [ArceOS 功能测试](arceos/README.md) | ArceOS 客户机 | 启动、Shell 命令列表、版本查询和退出 |
 
 板卡启动与客户机信息查询见 [瑞芯微 RK3588 芯片适配测试](linux/functional/README.md#21-瑞芯微-rk3588-芯片适配测试)，可复用 Ubuntu 功能测试的启动配置。
@@ -23,7 +23,7 @@
 
 ## 运行前确认
 
-ArceOS 功能用例使用板端预置的 `/guest/arceos/arceos-vm-shell.bin`。StarryOS、Ubuntu 和 Zephyr 的镜像和测试工具由 tgosimages 构建并部署到板卡。openEuler Embedded 的镜像按下文单独准备。
+ArceOS 功能用例使用板端预置的 `/guest/arceos/arceos-vm-shell.bin`。Starry、Ubuntu 和 Zephyr 的镜像和测试工具由 tgosimages 构建并部署到板卡。openEuler Embedded 的镜像按下文单独准备。
 
 ### 构建和部署镜像
 
@@ -43,7 +43,7 @@ ArceOS 功能用例使用板端预置的 `/guest/arceos/arceos-vm-shell.bin`。S
 │   ├── orangepi-5-plus
 │   └── orangepi-5-plus.dtb
 ├── rootfs-aarch64-orangepi-jammy-0.img  # Ubuntu
-└── rootfs-aarch64-orangepi-jammy-1.img  # StarryOS
+└── rootfs-aarch64-orangepi-jammy-1.img  # Starry
 ```
 
 Ubuntu 虚拟根盘内预置 LMBench：
@@ -53,7 +53,7 @@ Ubuntu 虚拟根盘内预置 LMBench：
 └── lmbench/bin/Linux/
 ```
 
-StarryOS 使用支持 virtio-blk、virtio-net 的 Error 日志镜像。Ubuntu 功能和 LMBench 使用已有的 `rootfs-aarch64-orangepi-jammy-0.img`，由镜像的 `/sbin/init` 启动并自动登录串口。
+Starry 使用支持 virtio-blk、virtio-net 的 Error 日志镜像。Ubuntu 功能和 LMBench 使用已有的 `rootfs-aarch64-orangepi-jammy-0.img`，由镜像的 `/sbin/init` 启动并自动登录串口。
 
 ### openEuler Embedded 镜像
 
@@ -70,11 +70,11 @@ StarryOS 使用支持 virtio-blk、virtio-net 的 Error 日志镜像。Ubuntu �
 
 ### 客户机资源与前提
 
-StarryOS 手工和自动用例均需通过 VirtIO 网卡解析 `www.baidu.com` 并收到该目标的 Ping 回复。
+Starry 手工和自动用例均需通过 VirtIO 网卡解析 `www.baidu.com` 并收到该目标的 Ping 回复。
 
 Ubuntu 客户机需要 `ip`、`dhclient`、`ping`、`curl`、`apt`、`apt-get` 和 `timeout`。功能测试需要 DHCP、DNS、到 `www.baidu.com` 的公网连通性以及可达的 Jammy ARM64 软件源。
 
-Ubuntu 功能和 LMBench 使用 1 vCPU 和 2 GiB 内存，StarryOS 使用 1 vCPU 和 1 GiB 内存。两者均固定到 MPIDR `0x400`，分别独立启动。Zephyr 使用 1 vCPU 和 128 MiB 内存，MPIDR 为 `0x100`。
+Ubuntu 功能和 LMBench 使用 1 vCPU 和 2 GiB 内存，Starry 使用 1 vCPU 和 1 GiB 内存。两者均固定到 MPIDR `0x400`，分别独立启动。Zephyr 使用 1 vCPU 和 128 MiB 内存，MPIDR 为 `0x100`。
 
 openEuler Embedded 使用 4 vCPU 和 1 GiB 内存，绑定 MPIDR `0x400`、`0x500`、`0x600`、`0x700`。客户机通过虚拟 PL011 进入 shell，从 VirtIO 块设备 `/dev/vda` 挂载 ext4 根文件系统。功能用例通过 VirtIO 网卡和板卡的 RTL8125 上联联网，需要 DHCP、DNS 和到 `www.baidu.com` 的公网连通性。
 
@@ -122,7 +122,7 @@ cargo xtask axvisor board \
   --board-config apps/axvisor/normal/board-ballpick-robot/kernel-types/zephyr/configs/zephyr-uboot-shell.toml \
   --board-type <板卡类型> --server <服务地址> --port <端口>
 
-# StarryOS 功能测试
+# Starry 功能测试
 cargo xtask axvisor board \
   --config apps/axvisor/normal/board-ballpick-robot/kernel-types/starry/functional/build-aarch64-unknown-none-softfloat.toml \
   --board-config apps/axvisor/normal/board-ballpick-robot/kernel-types/starry/configs/starry-uboot-shell.toml \
@@ -144,7 +144,7 @@ cargo xtask axvisor board \
 | ArceOS | `vm console 1` | `arceos:/$` |
 | Ubuntu 功能、LMBench | `vm console 1` | `root@<主机名>:~#` |
 | Ubuntu IOZone | `vm console 1` | `orangepi@<主机名>:~$` |
-| StarryOS | `vm console 1` | `root@starry:~#` |
+| Starry | `vm console 1` | `root@starry:~#` |
 | Zephyr   | `vm console 1` | `zephyr:~$`      |
 
 openEuler Embedded 使用 `vm console 1`。Ubuntu 和两个 openEuler Embedded 用例均使用根盘自己的 init。后续检查在各自客户机内执行。
@@ -329,9 +329,9 @@ device list
 
 要求输出实际 Zephyr 版本号、包含 shell_uart 和 idle 的线程列表、至少一个 READY 设备。三个命令全部成功才通过。
 
-## StarryOS 功能测试
+## Starry 功能测试
 
-在构建机仓库根目录，执行[上面的 StarryOS 功能启动命令](#选择配置并启动)。看到 `axvisor:/$` 后，确认 StarryOS 客户机处于 `running`，再进入客户机。
+在构建机仓库根目录，执行[上面的 Starry 功能启动命令](#选择配置并启动)。看到 `axvisor:/$` 后，确认 Starry 客户机处于 `running`，再进入客户机。
 
 ```text
 vm list
@@ -345,15 +345,15 @@ uname -a
 cat /proc/cpuinfo
 ```
 
-确认测试文件名未被占用后，写入文件并读回。预期输出 `Hello, StarryOS!`。
+确认测试文件名未被占用后，写入文件并读回。预期输出 `Hello, Starry!`。
 
 ```sh
-echo 'Hello, StarryOS!' > /root/starry-test.txt
+echo 'Hello, Starry!' > /root/starry-test.txt
 cat /root/starry-test.txt
 rm /root/starry-test.txt
 ```
 
-在 StarryOS 客户机中执行以下命令，验证公网域名解析和 Ping 连通性。收到回复后按 `Ctrl+C` 结束，记录收发统计。
+在 Starry 客户机中执行以下命令，验证公网域名解析和 Ping 连通性。收到回复后按 `Ctrl+C` 结束，记录收发统计。
 
 ```sh
 ping www.baidu.com
@@ -400,7 +400,7 @@ cargo xtask axvisor app board -g normal -t board-ballpick-robot/kernel-types/lin
 cargo xtask axvisor app board -g normal -t board-ballpick-robot/kernel-types/zephyr/functional \
   --board-type <板卡类型> --server <服务地址> --port <端口>
 
-# StarryOS 功能测试
+# Starry 功能测试
 cargo xtask axvisor app board -g normal -t board-ballpick-robot/kernel-types/starry/functional \
   --board-type <板卡类型> --server <服务地址> --port <端口>
 ```
@@ -409,7 +409,7 @@ cargo xtask axvisor app board -g normal -t board-ballpick-robot/kernel-types/sta
 
 ### 通过判定
 
-Ubuntu、StarryOS 和 openEuler Embedded 的自动用例以各自的 `CASE_PASSED` 行和外层命令退出码 0 为准，例如：
+Ubuntu、Starry 和 openEuler Embedded 的自动用例以各自的 `CASE_PASSED` 行和外层命令退出码 0 为准，例如：
 
 ```text
 CASE_PASSED case=starry-functional results=...
@@ -417,12 +417,12 @@ CASE_PASSED case=starry-functional results=...
 
 其中名称随子测例变化。`CASE_FAILED`、超时、工具错误或结果缺失均为失败。Zephyr 由版本、线程和 READY 设备检查判定。
 
-Ubuntu 功能、LMBench 和 StarryOS 的自动结果位于客户机的 `/var/tmp/kernel-types/`，IOZone 的目录为 `/var/tmp/linux-iozone.*/`，openEuler Embedded cyclictest 的结果位于客户机的 `/root/openeuler-embedded-cyclictest.*/`。具体路径随日志打印。手动步骤按各退出码及输出判定，不会自动产生 CASE_PASSED。
+Ubuntu 功能、LMBench 和 Starry 的自动结果位于客户机的 `/var/tmp/kernel-types/`，IOZone 的目录为 `/var/tmp/linux-iozone.*/`，openEuler Embedded cyclictest 的结果位于客户机的 `/root/openeuler-embedded-cyclictest.*/`。具体路径随日志打印。手动步骤按各退出码及输出判定，不会自动产生 CASE_PASSED。
 
 
 ## 配置说明
 
-Ubuntu 功能和 LMBench 共用 [linux/configs/linux.toml](linux/configs/linux.toml)，由 Ubuntu 的 `/sbin/init` 启动。单客户机 IOZone 使用独立的[直通客户机配置](linux/iozone/configs/linux.toml)和[交互配置](linux/iozone/configs/uboot-shell.toml)。openEuler Embedded 功能和 cyclictest 共用 [openEuler Embedded 客户机配置](openeuler-embedded/configs/openeuler-embedded.toml)。[StarryOS 客户机配置](starry/configs/starry.toml) 和 [Zephyr 客户机配置](zephyr/configs/zephyr.toml) 分别定义对应系统的镜像和设备。各系统 `configs/` 下的 `*-uboot-shell.toml` 提供交互启动参数。各子测例的构建和自动检查配置保存在各自目录中，可由测试人员按需执行。
+Ubuntu 功能和 LMBench 共用 [linux/configs/linux.toml](linux/configs/linux.toml)，由 Ubuntu 的 `/sbin/init` 启动。单客户机 IOZone 使用独立的[直通客户机配置](linux/iozone/configs/linux.toml)和[交互配置](linux/iozone/configs/uboot-shell.toml)。openEuler Embedded 功能和 cyclictest 共用 [openEuler Embedded 客户机配置](openeuler-embedded/configs/openeuler-embedded.toml)。[Starry 客户机配置](starry/configs/starry.toml) 和 [Zephyr 客户机配置](zephyr/configs/zephyr.toml) 分别定义对应系统的镜像和设备。各系统 `configs/` 下的 `*-uboot-shell.toml` 提供交互启动参数。各子测例的构建和自动检查配置保存在各自目录中，可由测试人员按需执行。
 
 - `build-aarch64-unknown-none-softfloat.toml`：构建 AxVisor，注册该客户机。
 - `board-ballpick-robot.toml`：启动参数、客户机命令及结果判定。

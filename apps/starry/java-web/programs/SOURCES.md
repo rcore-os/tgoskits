@@ -122,9 +122,9 @@ package-private helper classes `User` and `UserMapper`. They are compiled togeth
 dep set on the classpath) but each RUNS with only its own module's curated classpath, so there
 is never a duplicate SLF4J binding, servlet-api, or H2 on any one classpath.
 
-## OpenJDK 17 (per-arch; StarryOS runs both musl and glibc)
+## OpenJDK 17 (per-arch; Starry runs both musl and glibc)
 
-StarryOS is libc-agnostic, so any prebuilt JDK17 of the matching major version works regardless
+Starry is libc-agnostic, so any prebuilt JDK17 of the matching major version works regardless
 of the libc it was built against. Every arch is provisioned by a download on a clean checkout.
 
 - **x86_64 / aarch64**: Alpine v3.22/community `openjdk17-*` apks (musl; rolling patch level —
@@ -165,7 +165,7 @@ of the libc it was built against. Every arch is provisioned by a download on a c
   JDK17 (Alpine-musl) needs a musl loongarch64 JNI that is **cross-compiled in-prebuild from
   official source** — `prebuild.sh`'s `build_loong_sqlite_jni` reproduces xerial/sqlite-jdbc's own
   native build. It is **reproducible** (the two source inputs are sha256-pinned) and **not
-  committed**; it needs the `loongarch64-linux-musl-gcc` cross-toolchain (StarryOS `.starry-env.sh`
+  committed**; it needs the `loongarch64-linux-musl-gcc` cross-toolchain (Starry `.starry-env.sh`
   PATH). Steps, exactly as xerial's `Makefile`:
 
   | source input | URL | sha256 |

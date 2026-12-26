@@ -6,7 +6,7 @@ AxVisor 通过 `qemu,virtual-cpufreq` 为 Linux 客户机提供归一化性能�
 
 ## 1. 运行时边界
 
-`virtualization/axvm/src/configured/devices/guest_cpufreq.rs` 实现设备模型和 FDT contribution，`virtualization/axdevice/src/device.rs` 的 `GuestCpuFreqPort` 是设备到 run 的唯一能力边界，`virtualization/axvm/src/manager.rs` 的 `GuestCpuFreqBackend` 负责把 run 身份交给宿主适配器。设备 MMIO 只处理归一化值和表索引；宿主适配器不在该路径同步写物理硬件。
+`components/virtualization/axvm/src/configured/devices/guest_cpufreq.rs` 实现设备模型和 FDT contribution，`components/virtualization/axdevice/src/device.rs` 的 `GuestCpuFreqPort` 是设备到 run 的唯一能力边界，`components/virtualization/axvm/src/manager.rs` 的 `GuestCpuFreqBackend` 负责把 run 身份交给宿主适配器。设备 MMIO 只处理归一化值和表索引；宿主适配器不在该路径同步写物理硬件。
 
 ### 1.1 设备与宿主端口
 
@@ -25,7 +25,7 @@ AxVisor 通过 `qemu,virtual-cpufreq` 为 Linux 客户机提供归一化性能�
 
 ### 1.2 宿主聚合策略
 
-`os/arceos/modules/axruntime/src/cpufreq.rs` 保存 guest hint 表，并在原有唯一策略线程中合并。每个 host domain 取所有有效 VM 请求的最大归一化值，再和宿主 governor 目标取较大值；每轮仍先刷新 `available_opps` 和 thermal/DSU 限制，最终由驱动选择并确认安全 OPP。guest MMIO 不调用 `set_fixed_frequency`，也不绕过 `rdif-cpufreq`。
+`components/runtime/ax-runtime/src/cpufreq.rs` 保存 guest hint 表，并在原有唯一策略线程中合并。每个 host domain 取所有有效 VM 请求的最大归一化值，再和宿主 governor 目标取较大值；每轮仍先刷新 `available_opps` 和 thermal/DSU 限制，最终由驱动选择并确认安全 OPP。guest MMIO 不调用 `set_fixed_frequency`，也不绕过 `rdif-cpufreq`。
 
 ```mermaid
 sequenceDiagram
@@ -94,7 +94,7 @@ kernel 的验收必须同时检查 `scaling_driver=virt-cpufreq` 和
 
 ### 2.2 客户机 FDT 所有权
 
-`virtualization/axvm/src/boot/fdt/core/create.rs` 继续移除客户机 CPU 节点上的 `clock`、`operating-points-v2`、`cpu-supply` 等物理控制属性。virtual-cpufreq 节点只提供 hint MMIO；它不会重新给 Linux 一条 SCMI、PMIC 或真实 CPU clock 控制路径。FDT 生成后应检查每个客户机 CPU 节点不再包含这些宿主专属属性，同时存在唯一 `qemu,virtual-cpufreq` 节点。
+`components/virtualization/axvm/src/boot/fdt/core/create.rs` 继续移除客户机 CPU 节点上的 `clock`、`operating-points-v2`、`cpu-supply` 等物理控制属性。virtual-cpufreq 节点只提供 hint MMIO；它不会重新给 Linux 一条 SCMI、PMIC 或真实 CPU clock 控制路径。FDT 生成后应检查每个客户机 CPU 节点不再包含这些宿主专属属性，同时存在唯一 `qemu,virtual-cpufreq` 节点。
 
 ## 3. 验收与回滚
 

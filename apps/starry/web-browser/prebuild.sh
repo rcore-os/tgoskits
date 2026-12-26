@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Assembles an Alpine rootfs overlay that runs the NetSurf web browser under a
-# Weston (DRM backend + pixman software renderer) compositor on StarryOS. Reuses
+# Weston (DRM backend + pixman software renderer) compositor on Starry. Reuses
 # the exact Alpine-apk-over-qemu-user staging model proven by the qt-calc app;
 # only the installed package set (NetSurf + GTK3 stack instead of Qt6) and the
 # launched application differ.

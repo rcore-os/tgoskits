@@ -63,7 +63,7 @@ sidebar_label: "平台实现"
 "settings set target.process.thread.step-avoid-regexp ^(core::|alloc::|bitflags::|page_table_generic::)"
 ```
 
-这条规则让 LLDB 在单步执行（step over / step into）时**自动跳过**匹配的 crate 路径。Axvisor 作为 hypervisor，其执行路径会频繁穿过 `core::`（Rust 核心库）、`alloc::`（全局分配器）、`bitflags::`（位标志宏展开）以及页表操作 crate。如果不做步进过滤，开发者按一次 F10 可能会陷入数十个无关帧才回到业务代码。ArceOS 和 StarryOS 当前未启用此规则——它们的调用深度和 crate 依赖模式使得默认步进行为已经可用。
+这条规则让 LLDB 在单步执行（step over / step into）时**自动跳过**匹配的 crate 路径。Axvisor 作为 hypervisor，其执行路径会频繁穿过 `core::`（Rust 核心库）、`alloc::`（全局分配器）、`bitflags::`（位标志宏展开）以及页表操作 crate。如果不做步进过滤，开发者按一次 F10 可能会陷入数十个无关帧才回到业务代码。ArceOS 和 Starry 当前未启用此规则——它们的调用深度和 crate 依赖模式使得默认步进行为已经可用。
 
 ### `sourceLanguages` 字段
 
@@ -100,15 +100,15 @@ sidebar_label: "平台实现"
 ]
 ```
 
-三个 AArch64 会话不共享同一个 Cargo target 目录。ArceOS 应用和 Axvisor 虽然使用逻辑 board target `aarch64-unknown-none-softfloat`，axbuild 会把它们的 `std` PIE 构建映射到 `aarch64-unknown-linux-musl` 产物目录；StarryOS 使用 `no_std` bare 构建，因此保留 `aarch64-unknown-none-softfloat` 目录。调试器必须按实际构建后端选择 ELF，不能只根据配置里的逻辑 target 名拼接路径。
+三个 AArch64 会话不共享同一个 Cargo target 目录。ArceOS 应用和 Axvisor 虽然使用逻辑 board target `aarch64-unknown-none-softfloat`，axbuild 会把它们的 `std` PIE 构建映射到 `aarch64-unknown-linux-musl` 产物目录；Starry 使用 `no_std` bare 构建，因此保留 `aarch64-unknown-none-softfloat` 目录。调试器必须按实际构建后端选择 ELF，不能只根据配置里的逻辑 target 名拼接路径。
 
 | 调试会话 | `launch.json` 加载的 ELF |
 |---------|--------------------------|
 | ArceOS | `target/aarch64-unknown-linux-musl/debug/arceos-helloworld` |
 | Axvisor | `target/aarch64-unknown-linux-musl/debug/axvisor` |
-| StarryOS | `target/aarch64-unknown-none-softfloat/debug/starryos` |
+| Starry | `target/aarch64-unknown-none-softfloat/debug/starry` |
 
-Axvisor 的 `Build` 与 `Start` 任务都显式使用 `--preset qemu-aarch64`，QEMU 命令同时固定 `os/axvisor/configs/qemu/qemu-aarch64.toml`。该静态预设包含 `target = "aarch64-unknown-none-softfloat"` 与 `vm_configs = []`，显式选择也会切断旧快照，因此调试入口不会继承 x86_64 target 或旧设备配置。
+Axvisor 的 `Build` 与 `Start` 任务都显式使用 `--preset qemu-aarch64`，QEMU 命令同时固定 `platforms/axplat-dyn/boards/qemu-aarch64/axvisor/qemu-aarch64.toml`。该静态预设包含 `target = "aarch64-unknown-none-softfloat"` 与 `vm_configs = []`，显式选择也会切断旧快照，因此调试入口不会继承 x86_64 target 或旧设备配置。
 
 随后通过：
 
@@ -142,21 +142,21 @@ Axvisor 的 `Build` 与 `Start` 任务都显式使用 `--preset qemu-aarch64`，
 | 配置 | 断点策略 | 典型命中位置 |
 |------|---------|-------------|
 | ArceOS Main | 单个软件断点 + `continue` | `apps/arceos/helloworld/src/main.rs` |
-| ArceOS Boot | 多个符号/行号断点（不自动 continue） | `ax_plat::call_main`、`os/arceos/modules/axruntime/src/lib.rs`、`apps/arceos/helloworld/src/main.rs` |
-| Axvisor Main | 单个软件断点 + `continue` | `os/axvisor/src/main.rs` |
-| Axvisor Boot | 多个行号断点（不自动 continue） | `platforms/axplat-dyn/src/boot.rs`、`os/axvisor/src/main.rs` |
-| StarryOS Main | **单个硬件断点** + `continue` | `os/StarryOS/starryos/src/main.rs` |
-| StarryOS Boot | 混合符号/行号断点（不自动 continue） | `ax_plat::call_main`、`os/arceos/modules/axruntime/src/lib.rs`、`starry_kernel::entry::init`、`os/StarryOS/starryos/src/main.rs` |
+| ArceOS Boot | 多个符号/行号断点（不自动 continue） | `ax_plat::call_main`、`components/runtime/ax-runtime/src/lib.rs`、`apps/arceos/helloworld/src/main.rs` |
+| Axvisor Main | 单个软件断点与 `continue` | `axvisor::run::run` |
+| Axvisor Boot | 多个软件断点，手动继续 | `axplat_dyn::boot::start_primary`、`axvisor::run::run` |
+| Starry Main | **单个硬件断点** + `continue` | `platforms/axplat-dyn/bin/starry/src/main.rs` |
+| Starry Boot | 混合符号/行号断点（不自动 continue） | `ax_plat::call_main`、`components/runtime/ax-runtime/src/lib.rs`、`starry::boot::init`、`platforms/axplat-dyn/bin/starry/src/main.rs` |
 
-#### StarryOS 硬件断点
+#### Starry 硬件断点
 
-StarryOS Main 与 Boot 对 `#[unsafe(no_mangle)] extern "C" fn main()` 入口使用硬件符号断点，具体位置以 `launch.json` 中的对应配置为准：
+Starry Main 与 Boot 对 `#[unsafe(no_mangle)] extern "C" fn main()` 入口使用硬件符号断点，具体位置以 `launch.json` 中的对应配置为准：
 
 ```json
 "breakpoint set --hardware true --name main"
 ```
 
-这是因为 StarryOS 在早期引导阶段可能运行在内存权限受限的页面布局上，软件断点（通过写入 `0xCC` / `0xE7FFFFFF` trap 指令实现）不一定能成功写入目标代码页。硬件断点使用 CPU 的调试寄存器（DR0-DR3 on x86, HWBP on AArch64），不需要修改代码内存，因此在任何内存布局下都能可靠命中。ArceOS 和 Axvisor 当前未启用硬件断点——它们的引导阶段内存布局允许软件断点正常工作。
+这是因为 Starry 在早期引导阶段可能运行在内存权限受限的页面布局上，软件断点（通过写入 `0xCC` / `0xE7FFFFFF` trap 指令实现）不一定能成功写入目标代码页。硬件断点使用 CPU 的调试寄存器（DR0-DR3 on x86, HWBP on AArch64），不需要修改代码内存，因此在任何内存布局下都能可靠命中。ArceOS 和 Axvisor 当前未启用硬件断点——它们的引导阶段内存布局允许软件断点正常工作。
 ## `tasks.json`
 
 `tasks.json` 负责把一次完整调试拆成可维护的任务链，而不是依赖单个巨大命令。
@@ -268,7 +268,7 @@ StarryOS Main 与 Boot 对 `#[unsafe(no_mangle)] extern "C" fn main()` 入口使
 }
 ```
 
-`"panel": "dedicated"` 是关键设计点：ArceOS、Axvisor、StarryOS 各自的构建和 QEMU 输出分别显示在不同终端标签页中，方便开发者并行对比或独立查看某个系统的输出流。Stop 任务使用 `"panel": "shared"` 并 `"reveal": "never"`，因为清理操作不需要抢占用户注意力。
+`"panel": "dedicated"` 是关键设计点：ArceOS、Axvisor、Starry 各自的构建和 QEMU 输出分别显示在不同终端标签页中，方便开发者并行对比或独立查看某个系统的输出流。Stop 任务使用 `"panel": "shared"` 并 `"reveal": "never"`，因为清理操作不需要抢占用户注意力。
 
 ## `session.py`
 
@@ -301,7 +301,7 @@ StarryOS Main 与 Boot 对 `#[unsafe(no_mangle)] extern "C" fn main()` 入口使
 
 ```json
 "env": {
-  "TGOS_DEBUG_COMMAND": "cargo xtask axvisor qemu --debug --preset qemu-aarch64 --qemu-config os/axvisor/configs/qemu/qemu-aarch64.toml",
+  "TGOS_DEBUG_COMMAND": "cargo xtask axvisor qemu --debug --preset qemu-aarch64 --qemu-config platforms/axplat-dyn/boards/qemu-aarch64/axvisor/qemu-aarch64.toml",
   "TGOS_DEBUG_PORT": "1234",
   "TGOS_DEBUG_SESSION": "axvisor",
   "TGOS_DEBUG_STATE_DIR": "${workspaceFolder}/target/qemu-debug"

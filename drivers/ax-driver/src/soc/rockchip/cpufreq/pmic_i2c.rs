@@ -128,7 +128,7 @@ const RK3588_I2C0_SIZE: usize = 0x1000;
 //
 // i2c0 lives in the PMU CRU (`pmucru: clock-controller@fd7f0000` = main CRU
 // 0xfd7c0000 + 0x30000). u-boot programmed the PMICs over i2c0 at boot but
-// StarryOS leaves **CLK_I2C0 gated**: PCLK is still on (registers readable, e.g.
+// Starry leaves **CLK_I2C0 gated**: PCLK is still on (registers readable, e.g.
 // CLKDIV reads back), yet the controller cannot generate SCL, so any START
 // times out. `init` ungates it before the first transaction.
 //
@@ -556,7 +556,7 @@ fn deassert_i2c0_reset() {
 /// Mux the i2c0 SCL/SDA pads to the i2c0 function via the registered Rockchip
 /// pinctrl driver. Without this the rk3x master waits forever for a free bus and
 /// never generates START (observed on-board: `IPD=0` after ungate + reset):
-/// u-boot muxed these pads to i2c0 to program the PMICs, but StarryOS reverts
+/// u-boot muxed these pads to i2c0 to program the PMICs, but Starry reverts
 /// them at boot. The pins are i2c0m2 — `GPIO0_D1` (SCL) / `GPIO0_D2` (SDA) at
 /// function 3 — which sit in the GPIO0_D "high group" split PMU2_IOC/BUS_IOC
 /// mux path; rather than hand-decode that, we apply the i2c0 node's `pinctrl-0`

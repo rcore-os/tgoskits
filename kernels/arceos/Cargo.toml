@@ -1,0 +1,45 @@
+[package]
+name = "arceos"
+version = "0.1.0"
+description = "Composable ArceOS kernel for platform-owned binaries"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+builtin-arch = ["dep:axplat-arch"]
+fdt = ["ax-plat/fdt"]
+drivers = ["ax-runtime/drivers", "dep:ax-driver"]
+std-compat = ["drivers", "dep:ax-std", "ax-std/std-compat"]
+smp = ["ax-runtime/smp"]
+ipi = ["ax-runtime/ipi"]
+paging = ["ax-runtime/paging", "dep:ax-mm"]
+tls = ["ax-runtime/tls", "axplat-arch?/tls"]
+fp-simd = ["ax-runtime/fp-simd", "axplat-arch?/fp-simd"]
+fs = ["drivers", "paging", "ax-runtime/fs", "dep:ax-fs-ng"]
+ext4fs = ["fs", "ax-runtime/ext4fs"]
+fatfs = ["fs", "ax-runtime/fatfs"]
+net = ["drivers", "paging", "ax-runtime/net", "dep:ax-net"]
+display = ["drivers", "paging", "ax-runtime/display", "dep:ax-graphics"]
+input = ["drivers", "paging", "ax-runtime/input", "dep:ax-input"]
+rtc = ["drivers", "ax-runtime/rtc"]
+host-test = ["ax-runtime/host-test", "ax-std?/host-test"]
+
+[dependencies]
+ax-alloc = { workspace = true, features = ["buddy-slab"] }
+ax-driver = { workspace = true, optional = true }
+ax-fs-ng = { workspace = true, optional = true }
+ax-graphics = { workspace = true, optional = true }
+ax-input = { workspace = true, optional = true }
+ax-irq.workspace = true
+ax-log.workspace = true
+ax-mm = { workspace = true, optional = true }
+ax-net = { workspace = true, optional = true }
+ax-percpu.workspace = true
+ax-plat.workspace = true
+ax-runtime.workspace = true
+ax-std = { workspace = true, optional = true }
+ax-time.workspace = true
+axplat-arch = { workspace = true, optional = true }
+cpu-local.workspace = true

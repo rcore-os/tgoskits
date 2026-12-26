@@ -1,0 +1,160 @@
+[package]
+name = "arceos-test-suit"
+version = "0.3.1"
+edition.workspace = true
+publish = false
+
+[features]
+board-cpu-tests = ["task-runtime", "dep:cpu-tests"]
+default = []
+# Every kernel test reaches ax-std through this feature, so it owns the ArceOS
+# baseline instead of relying on axbuild to add it for the selected test case.
+ax-std = ["dep:arceos", "dep:ax-runtime", "dep:axplat-dyn", "dep:ax-cpu", "dep:ax-driver", "dep:ax-percpu", "dep:ax-plat", "dep:ax-time", "dep:ax-std", "ax-std/arceos"]
+efi = ["ax-std", "ax-std/efi", "axplat-dyn/efi"]
+memtest = ["ax-std", "ax-std/alloc"]
+mem-stage1-transition = ["dep:ax-mm", "task-runtime", "ax-std/alloc", "ax-std/ipi", "ax-std/paging"]
+task-runtime = ["ax-std"]
+cpu-capacity = ["task-runtime"]
+serial-rx = ["task-runtime", "dep:ax-runtime", "ax-runtime/fault-injection", "ax-runtime/lockdep"]
+task-yield = ["task-runtime", "ax-std/fp-simd"]
+task-affinity = ["task-runtime"]
+# Kept outside the general batch: device workers have no CPU hotplug park contract.
+task-cpu-lifecycle = ["dep:ax-task", "task-runtime", "dep:ax-runtime", "ax-runtime/fault-injection", "ax-std/paging", "dep:ax-mm"]
+task-fair-idle-pull = ["task-runtime", "ax-std/alloc"]
+task-fair-wake-idle-sibling = ["task-runtime"]
+task-wait-queue = ["dep:ax-task", "task-runtime", "dep:ax-runtime", "ax-runtime/fault-injection", "ax-std/tls"]
+task-wait-queue-remote-wake = ["dep:ax-task", "ax-task/fault-injection", "task-runtime", "ax-std/ipi"]
+task-ipi = ["task-runtime", "ax-std/alloc", "ax-std/ipi", "ax-irq/ipi", "ax-irq/fault-injection"]
+task-irq = ["task-runtime"]
+task-kernel-timer = ["task-runtime"]
+task-nohz-full = ["task-runtime", "ax-std/ipi"]
+task-executor = ["task-runtime"]
+task-tls = ["task-runtime", "ax-std/tls", "ax-std/alloc"]
+task-pi-mutex = ["task-runtime", "dep:ax-task", "ax-task/fault-injection"]
+task-preempt-guard = ["task-runtime"]
+task-priority = ["task-runtime", "ax-std/alloc"]
+task-rt-policy = ["task-runtime", "ax-std/alloc"]
+task-scheduler-irq-window = ["task-runtime", "ax-std/ipi", "ax-std/qperf-metrics"]
+task-scheduler-tick-pause = ["task-runtime", "dep:ax-runtime", "ax-runtime/scheduler-tick-pause"]
+task-sleep = ["task-runtime"]
+task-stack-guard-page = ["task-runtime", "ax-std/paging"]
+task-mutex = ["task-runtime", "ax-std/alloc", "dep:libc"]
+net-http = ["ax-std", "ax-driver/virtio-net", "ax-std/net", "dep:libc"]
+# Owns the Unix namespace provider; run separately from the filesystem suite.
+net-unix-path = ["dep:ax-net", "task-runtime", "ax-driver/virtio-net", "ax-std/net"]
+# Owns raw block controllers; must run outside the filesystem-enabled general kernel.
+virtio-block-lifecycle = [
+    "dep:ax-runtime",
+    "ax-std",
+    "ax-driver/virtio-blk",
+    "ax-std/alloc",
+    "dep:ax-alloc",
+    "dep:axklib",
+    "dep:dma-api",
+    "dep:rdif-block",
+    "dep:rdrive",
+    "dep:virtio-drivers",
+    "dep:zerocopy",
+]
+# Same block ownership, launched against a legacy virtio-mmio transport.
+virtio-block-lifecycle-legacy = [
+    "dep:ax-runtime",
+    "ax-std",
+    "ax-driver/virtio-blk",
+    "ax-std/alloc",
+    "dep:ax-alloc",
+    "dep:axklib",
+    "dep:dma-api",
+    "dep:rdif-block",
+    "dep:rdrive",
+    "dep:virtio-drivers",
+    "dep:zerocopy",
+]
+fs-basic = ["ax-std", "ax-driver/nvme", "ax-std/alloc", "ax-std/fatfs", "dep:libc"]
+intel-itco-qemu = ["ax-std", "dep:intel-itco-watchdog"]
+nvme-qemu = [
+    "ax-std",
+    "ax-driver/nvme",
+    "ax-std/alloc",
+    "ax-std/fatfs",
+    "dep:ax-fs-ng",
+    "dep:ax-block",
+]
+iommu-dma = [
+    "ax-std",
+    "ax-driver/nvme",
+    "ax-driver/arm-smmu-v3",
+    "ax-driver/iommu-dma-test",
+    "ax-std/alloc",
+    "ax-std/fatfs",
+    "dep:dma-api",
+    "dep:mmio-api",
+    "dep:rdrive",
+    "dep:rdif-iommu",
+]
+nvme-direct-dma = [
+    "ax-std",
+    "ax-driver/nvme",
+    "ax-driver/pci-direct-dma-test",
+    "ax-std/alloc",
+    "ax-std/fatfs",
+    "dep:ax-fs-ng",
+    "dep:ax-block",
+    "dep:rdrive",
+]
+debug-backtrace = ["ax-std", "dep:axbacktrace", "ax-std/backtrace", "ax-std/fs"]
+debug-panic-path = ["ax-std", "dep:axbacktrace", "ax-std/backtrace", "ax-std/fs"]
+display-basic = ["ax-std", "dep:ax-graphics", "ax-driver/virtio-gpu", "ax-std/display"]
+eventfd-epoll = ["ax-std", "ax-std/fd", "dep:libc"]
+exception-breakpoint = ["ax-std"]
+lockdep-baseline = ["ax-std", "dep:axfs-ramfs", "dep:axfs-ng-vfs", "ax-std/alloc"]
+lockdep-detect = [
+    "ax-std",
+    "dep:ax-sync",
+    "ax-sync/lock-api",
+    "ax-sync/lockdep",
+    "ax-std/alloc",
+    "ax-std/lockdep",
+]
+
+[dependencies]
+ax-net = {workspace = true, optional = true}
+arceos = { workspace = true, optional = true, features = ["std-compat", "smp"] }
+axplat-dyn = { workspace = true, optional = true, features = ["tls", "smp", "fp-simd"] }
+ax-percpu = { workspace = true, optional = true }
+ax-plat = { workspace = true, optional = true }
+ax-time = { workspace = true, optional = true }
+cpu-tests = { package = "arceos-cpu-tests", path = "../cpu", optional = true }
+ax-alloc = { workspace = true, optional = true }
+axklib = { workspace = true, optional = true }
+dma-api = { workspace = true, optional = true }
+rdif-block = { workspace = true, optional = true }
+rdrive = { workspace = true, optional = true }
+virtio-drivers = { workspace = true, optional = true }
+zerocopy = { workspace = true, optional = true }
+ax-mm = { workspace = true, optional = true }
+ax-runtime = { workspace = true, optional = true }
+ax-sync = { workspace = true, default-features = false, features = ["context", "lock-api", "lockdep", "mutex", "rwlock", "spin"], optional = true }
+ax-task = { workspace = true, optional = true }
+ax-cpu = { workspace = true, optional = true }
+ax-driver = { workspace = true, optional = true }
+ax-graphics = { workspace = true, optional = true }
+ax-fs-ng = { workspace = true, optional = true }
+ax-block = { workspace = true, optional = true, features = ["cache"] }
+ax-irq.workspace = true
+ax-memory-addr.workspace = true
+ax-std = { workspace = true, optional = true, features = ["default"] }
+axbacktrace = { workspace = true, optional = true }
+axfs-ramfs = { workspace = true, optional = true }
+axfs-ng-vfs = { workspace = true, optional = true }
+intel-itco-watchdog = { workspace = true, optional = true }
+libc = { workspace = true, optional = true }
+mmio-api = { workspace = true, optional = true }
+rdif-iommu = { workspace = true, optional = true }
+
+[build-dependencies]
+arceos-test-build = { path = "../build-support" }
+toml = { workspace = true, features = ["parse", "serde"] }
+
+[package.metadata.clippy.board_suite]
+path = "../board-orangepi-5-plus/suite.toml"

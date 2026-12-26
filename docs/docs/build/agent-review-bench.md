@@ -5,9 +5,9 @@ sidebar_label: "评审基准"
 
 # 评审基准
 
-`cargo xtask agent-review-bench` 是历史拉取请求评审的离线基准工具。它读取 `scripts/agent-review-bench/cases/*.toml`，准备基准与待审提交的 Git 快照，在隔离目录中调用指定评审命令行程序，并将报告与预期问题比较后输出召回率和额外问题数量。
+`cargo xtask agent-review-bench` 是历史拉取请求评审的离线基准工具。它读取 `tools/agent-review-bench/cases/*.toml`，准备基准与待审提交的 Git 快照，在隔离目录中调用指定评审命令行程序，并将报告与预期问题比较后输出召回率和额外问题数量。
 
-它不参与 ArceOS、StarryOS 或 Axvisor 的构建、运行和持续集成产物生成；用途是维护评审能力的可重复评估。
+它不参与 ArceOS、Starry 或 Axvisor 的构建、运行和持续集成产物生成；用途是维护评审能力的可重复评估。
 
 ## 1. 命令接口
 

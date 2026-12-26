@@ -1,4 +1,4 @@
-# java-lang loongarch64 — multi-JDK (17/21/23/25) language carpet on StarryOS. All 4 run.
+# java-lang loongarch64 — multi-JDK (17/21/23/25) language carpet on Starry. All 4 run.
 # JDK17 = Loongson apk; JDK21/25 = Alpine-edge NATIVE musl (25 = C2 JIT port, 21 = Zero VM
 # at lib/zero/libjvm.so); JDK23 = NATIVE loongarch64-musl cross-built FROM SOURCE (loongson/jdk
 # tag jdk-23+25-ls-0 — no upstream musl JDK23 exists for loong, and the Loongson glibc build

@@ -1,4 +1,4 @@
-# StarryOS cgroup v2 pids L4 design
+# Starry cgroup v2 pids L4 design
 
 ## Problem and success criteria
 
@@ -44,7 +44,7 @@ not merged or cherry-picked because it replaces the current cgroup crate and
 pulls `axfs-ng-vfs` and `ax_errno` into the reusable domain layer. The chosen
 approach extends the current `CgroupNode` and process-owned
 `ProcessMembership` boundaries and keeps VFS text rendering and Linux errno
-conversion in StarryOS kernel glue.
+conversion in Starry kernel glue.
 
 Open draft PR [#1379](https://github.com/rcore-os/tgoskits/pull/1379) has
 partial surface overlap because it also contains a pids controller among five
@@ -68,7 +68,7 @@ The root owns accounting state but does not expose `pids.*` files; those files
 exist only in non-root cgroups whose parent enabled pids in
 `cgroup.subtree_control`.
 
-Each StarryOS process owns an authoritative `ProcessMembership` behind its
+Each Starry process owns an authoritative `ProcessMembership` behind its
 process transaction mutex. That lock serializes current-cgroup selection,
 migration, task exit, and de-thread rename without requiring the reusable
 cgroup layer to call back through a PID registry. `MembershipState` is the
@@ -116,7 +116,7 @@ process, so membership remains process-based while pids accounting remains
 task-based.
 
 `CgroupError::LimitExceeded` is the domain result for a failed pids charge and
-the StarryOS cgroup adapter maps it to `EAGAIN`. Invalid pids input and
+the Starry cgroup adapter maps it to `EAGAIN`. Invalid pids input and
 unsupported controller operations map to `EINVAL`; a top-down controller
 violation or a pending lifecycle operation maps to `EBUSY`.
 

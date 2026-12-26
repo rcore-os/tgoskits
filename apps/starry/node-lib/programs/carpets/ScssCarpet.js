@@ -1,7 +1,7 @@
 'use strict';
 /*
  * INDUSTRIAL CARPET: dart-sass (sass) 1.83.4 — Dart Sass JS, SCSS syntax.
- * Runtime: Node.js v22.22.2 (StarryOS target). Deterministic, no clock/random/network.
+ * Runtime: Node.js v22.22.2 (Starry target). Deterministic, no clock/random/network.
  * Every assertion is an exact-value (===) check against a genuine golden observed on this
  * exact sass version (1.83.4 / dart2js 3.6.1).
  *

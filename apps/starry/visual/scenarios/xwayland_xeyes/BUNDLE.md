@@ -5,7 +5,7 @@ rootfs doesn't ship. CI materializes them from
 `rootfs_extras.packages` before running the visual scenario:
 
 ```sh
-python3 scripts/visual-test/prepare_rootfs_extras.py \
+python3 tools/visual-test/prepare_rootfs_extras.py \
     --arch riscv64 \
     --scenario xwayland_xeyes
 ```

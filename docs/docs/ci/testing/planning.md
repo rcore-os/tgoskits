@@ -5,7 +5,7 @@ sidebar_label: "检查规划"
 
 # 检查规划
 
-`scripts/test/ci_impact.py` 回答“改动影响哪些能力”，`ci_suite.py` 回答“具体套件对应哪些运行入口”，`ci_plan.py` 再把这两类结果与检查清单组合成矩阵。`PlanContext.uses_change_verification` 让 PR 与同仓普通分支 push 共用影响分析；同一 head 的 PR 事件复用 push 时，由 push 真正执行这份增量矩阵。`dev`、`main` 的 push、tag 和手动运行保留完整矩阵。
+`tools/ci/ci_impact.py` 回答“改动影响哪些能力”，`ci_suite.py` 回答“具体套件对应哪些运行入口”，`ci_plan.py` 再把这两类结果与检查清单组合成矩阵。`PlanContext.uses_change_verification` 让 PR 与同仓普通分支 push 共用影响分析；同一 head 的 PR 事件复用 push 时，由 push 真正执行这份增量矩阵。`dev`、`main` 的 push、tag 和手动运行保留完整矩阵。
 
 规划器测试验证能力规则和失败边界，不复制当前 manifest 中的 case 名称、数量或命令参数。新增 suite case 应只更新运行目录和对应 `[[check.suite]]` 注册；通用测试通过临时 manifest 和等价类路径验证发现、选择、去重及缺失注册时的失败。
 
@@ -62,7 +62,7 @@ sidebar_label: "检查规划"
 
 `load_metadata_by_arch()` 为 AArch64、x86_64、RISC-V 和 LoongArch 的 bare-metal target 分别读取带 `--locked --all-features` 的 Cargo metadata。`_affected_package_ids()` 从变更软件包计算反向依赖，检查是否触达 `OS_ROOT_PACKAGES` 中的根软件包。
 
-只要任意架构触达 ArceOS 的 `arceos-test-suit`、Starry 的 `starryos` 或 AxVisor 的 `axvisor`，该 OS 就进入 `affected_oses`。`_matches_impact()` 随后保留该 OS 的全部可用注册检查，包括其他架构、KVM 和板卡，不只保留最初命中的架构。
+只要任意架构触达 ArceOS 的 `arceos-test-suit`、Starry 的 `starry` 或 AxVisor 的 `axvisor`，该 OS 就进入 `affected_oses`。`_matches_impact()` 随后保留该 OS 的全部可用注册检查，包括其他架构、KVM 和板卡，不只保留最初命中的架构。
 
 独立 axtest 软件包还通过 `_affected_axtest_runs_in_arceos_ci()` 补充其声明架构的 ArceOS 测试目标。AxLoader 等专项检查通过 `impact_packages` 选择；不应把所有跨平台组件都硬编码成某一个 OS 的路径规则。
 
@@ -70,15 +70,15 @@ sidebar_label: "检查规划"
 
 `_known_input_selections()` 识别具名 QEMU、board 配置。能精确定位的平台只选择对应检查；已知属于某个 OS、却没有匹配注册的输入由 `_resolve_input_fallbacks()` 扩大到该 OS 的覆盖范围。
 
-`Cargo.toml`、工具链、`.cargo`、CI 配置、planner、`xtask` 和 `scripts/axbuild` 等全局输入会触发完整矩阵。未知源码、依赖信息缺失或分析异常也回退完整矩阵，而不是默默缩小范围。
+`Cargo.toml`、工具链、`.cargo`、CI 配置、planner、`xtask` 和 `tools/axbuild` 等全局输入会触发完整矩阵。未知源码、依赖信息缺失或分析异常也回退完整矩阵，而不是默默缩小范围。
 
 `Cargo.lock` 是 `SOFT_GLOBAL_PATHS` 中的软全局输入：仅有锁文件等软全局输入时回退全量；它与可解释的源码或套件一起变化时，不会单独扩大已有选择。普通 `apps/**` 被忽略，但 `apps/arceos/virtio-blk-test/**` 是显式的 AxVisor AArch64 QEMU 输入。
 
-通用增量 Clippy 还会在 `cargo xtask clippy --since "$SINCE_REF"` 内部按软件包重新选择检查。ArceOS 的 `os/arceos/configs/**` 不属于 workspace 软件包，具体 board 配置由上面的 CI 影响分析和注册 suite 覆盖，因此不会单独把通用 Clippy 扩大到整个 workspace；只有配置与软件包源码同时变化时，Clippy 才检查变更软件包及必要的 OS 根软件包。工具链、`.cargo/**` 和 Clippy 配置仍是硬全局输入，纯 `Cargo.lock` 变化仍按软全局规则回退全量。
+通用增量 Clippy 还会在 `cargo xtask clippy --since "$SINCE_REF"` 内部按软件包重新选择检查。ArceOS 的 `platforms/axplat-dyn/bin/arceos/configs/**` 不属于 workspace 软件包，具体 board 配置由上面的 CI 影响分析和注册 suite 覆盖，因此不会单独把通用 Clippy 扩大到整个 workspace；只有配置与软件包源码同时变化时，Clippy 才检查变更软件包及必要的 OS 根软件包。工具链、`.cargo/**` 和 Clippy 配置仍是硬全局输入，纯 `Cargo.lock` 变化仍按软全局规则回退全量。
 
 ## 3. 套件精确选择
 
-纯 `test-suit/**` 变更使用与普通软件包传播不同的路径。`resolve_suite_selections()` 将实际目录、配置和构建包装文件映射成 `SuiteSelection`，而不是直接把修改文件的父目录拼成命令。
+纯 `tests/system/**` 变更使用与普通软件包传播不同的路径。`resolve_suite_selections()` 将实际目录、配置和构建包装文件映射成 `SuiteSelection`，而不是直接把修改文件的父目录拼成命令。
 
 ### 3.1 模板和运行行
 
@@ -124,9 +124,9 @@ Actions summary 同时列出选中与未选中的检查、平台输入和回退�
 CI 配置回归统一使用仓库的 uv 环境：
 
 ```bash
-uv run --python 3.13 --no-project python3 scripts/test/check_ci_routing.py
+uv run --python 3.13 --no-project python3 tools/ci/check_ci_routing.py
 uv run --python 3.13 --no-project python3 -m unittest discover \
-  -s scripts/test -p 'test_ci_*.py'
+  -s tools/ci -p 'test_ci_*.py'
 ```
 
 测试入口按文件自动发现，新增 `test_ci_*.py` 不需要再修改 workflow。真实 QEMU、板卡和 benchmark 参数由各自 `cargo xtask` 入口与配置负责，planner 测试只检查选择和装配契约。

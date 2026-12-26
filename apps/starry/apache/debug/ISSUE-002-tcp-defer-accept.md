@@ -3,7 +3,7 @@
 ## 状态
 
 - 状态：本地无法复现 reviewer 的失败；新增定向 debug 测试以定位根因
-- 范围：StarryOS x86_64 默认 app workflow `apache smoke`
+- 范围：Starry x86_64 默认 app workflow `apache smoke`
 - 结论：`TCP_DEFER_ACCEPT` 的 `setsockopt` 在旧内核返回 `ENOPROTOOPT`（errno 92）属实，
   但定向实验证明该错误只是一条警告，不会使监听 socket 不可用，
   因此它不足以解释 reviewer 看到的 readiness curl 超时。真正根因仍需 reviewer 侧信息确认。
@@ -49,7 +49,7 @@ APACHE_RUNNER_FAILED
    Apache/APR 建立监听 socket 时（`make_sock`）按 `AcceptFilter` 对 listen fd 调用
    `setsockopt(IPPROTO_TCP, TCP_DEFER_ACCEPT, ...)`。
 4. 旧内核把 `(PROTO_TCP, TCP_DEFER_ACCEPT)` 标为未实现
-   （`os/StarryOS/kernel/src/syscall/net/opt.rs` 的 TODO 列表），`sys_setsockopt`
+   （`kernels/starry/src/syscall/net/opt.rs` 的 TODO 列表），`sys_setsockopt`
    落到默认分支返回 `ENOPROTOOPT`（errno 92），与日志中的 `(92)Protocol not available`
    吻合。
 

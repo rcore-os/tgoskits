@@ -1,4 +1,4 @@
-# The StarryOS PIE kernel uses the x86_64 UEFI handoff.
+# The Starry PIE kernel uses the x86_64 UEFI handoff.
 args = [
     "-machine",
     "q35",

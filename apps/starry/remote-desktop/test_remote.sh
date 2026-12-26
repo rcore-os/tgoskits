@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-# Headless remote desktop test for StarryOS with NO GPU device.
+# Headless remote desktop test for Starry with NO GPU device.
 # Xvfb provides a pure software X framebuffer (no /dev/dri); feh paints a
 # banner into it; x11vnc exports the framebuffer over VNC. QEMU forwards a
 # host port to the guest's x11vnc, so the host can connect and see the GUI -
@@ -77,7 +77,7 @@ for d in /usr/share/fonts/misc /usr/share/fonts/dejavu; do
     [ -d "$d" ] && command -v mkfontdir >/dev/null 2>&1 && mkfontdir "$d" >/dev/null 2>&1 || true
 done
 # -UseIPv6=0: TigerVNC otherwise binds IPv4 then IPv6 on the same port, and
-# StarryOS's dual-stack bind reports EADDRINUSE on the second bind, aborting.
+# Starry's dual-stack bind reports EADDRINUSE on the second bind, aborting.
 Xvnc :99 -geometry 1024x768 -depth 24 -rfbport 5900 -SecurityTypes None \
     -AlwaysShared -desktop starry -localhost 0 -UseIPv6=0 -fp "$xvnc_fp" -verbose \
     >/tmp/xvnc.log 2>&1 &
@@ -135,7 +135,7 @@ echo "REMOTE_DESKTOP_MARK A after-xterm"
 sleep 4
 echo "REMOTE_DESKTOP_MARK B after-sleep4"
 # eth0 is already up via DHCP; do NOT run `ip link set` (its netlink SET path
-# can hang on StarryOS) and do NOT touch lo (loopback ops hang here too).
+# can hang on Starry) and do NOT touch lo (loopback ops hang here too).
 # A bare listener on a second forwarded port, so a host that cannot reach Xvnc
 # can tell which half is at fault: reaching this one means inbound connections
 # arrive and the problem is Xvnc's, reaching neither means they do not.

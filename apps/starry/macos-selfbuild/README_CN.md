@@ -1,9 +1,9 @@
-# StarryOS macOS AArch64 自举编译
+# Starry macOS AArch64 自举编译
 
-这个 app 用来在 Apple Silicon macOS 上复现 StarryOS 自举编译，验证环境是
-Apple M3。流程复用现有 Starry app runner：host 侧构建 AArch64 StarryOS
+这个 app 用来在 Apple Silicon macOS 上复现 Starry 自举编译，验证环境是
+Apple M3。流程复用现有 Starry app runner：host 侧构建 AArch64 Starry
 种子内核，host 侧 `prebuild.sh` 准备 app overlay，app runner 注入 overlay
-并用 QEMU HVF 启动 StarryOS guest，然后在 guest 里面直接运行 Cargo。构建
+并用 QEMU HVF 启动 Starry guest，然后在 guest 里面直接运行 Cargo。构建
 结束后，`full_self_build.sh` 从 app runner 使用的 rootfs 中取回 guest 编译
 出的内核，并再次用普通 QEMU 命令启动验证。
 
@@ -17,7 +17,7 @@ Apple M3。流程复用现有 Starry app runner：host 侧构建 AArch64 StarryO
 | Stage 1 | `prepare_host_tools.sh` | 准备 macOS host 上构建 AArch64 种子内核需要的工具 wrapper |
 | Stage 2 | `cargo xtask starry app qemu -t macos-selfbuild --arch aarch64` | 使用现有 Starry app runner 构建种子内核、确保 rootfs、执行 `prebuild.sh`、通过内部 `rootfs::inject::inject_overlay()` 注入 overlay，并启动 QEMU/HVF |
 | Stage 2 / prebuild | `cargo xtask image resize <ROOTFS> --size-mib 16384` | host 侧 `prebuild.sh` 在 overlay 注入前扩容 app runner 选中的 rootfs |
-| Stage 3 | QEMU/HVF guest Cargo 构建 | StarryOS guest 启动后，由 `shell_cmd` 执行 guest runner，并在 guest 内直接运行 `cargo build` |
+| Stage 3 | QEMU/HVF guest Cargo 构建 | Starry guest 启动后，由 `shell_cmd` 执行 guest runner，并在 guest 内直接运行 `cargo build` |
 | Stage 4 | `debugfs` 提取产物 | 从 app runner 使用的 rootfs 提取 guest-built 内核 ELF 和 `.bin` |
 
 ## 脚本职责
@@ -28,7 +28,7 @@ Apple M3。流程复用现有 Starry app runner：host 侧构建 AArch64 StarryO
 | `prebuild.sh` | host 侧 app runner prebuild | 由 app runner 在 host OS 上执行；接收 `STARRY_ROOTFS` 和 `STARRY_OVERLAY_DIR`，扩容选中的 rootfs，组装待注入 overlay：复制工具链 overlay、打包当前源码、复制离线 Cargo registry cache、写入 guest runner 和源码 metadata。它不负责注入 overlay，也不启动 QEMU。 |
 | `prepare_toolchain_overlay.sh` | 内部/调试脚本 | 下载并准备 guest 里的 Rust/Cargo、Rust 源码、LLVM/libclang、musl C 工具链和 Cargo cache。输出是目录树，不是 rootfs 镜像；默认由 `prebuild.sh` 调用。 |
 | `prepare_host_tools.sh` | 内部/调试脚本 | 准备 macOS host 上构建种子内核所需的 AArch64 musl 编译器 wrapper及 `rust-objcopy` 工具。 |
-| `guest-selfbuild.sh` | guest 内脚本 | 在 StarryOS guest 中解包源码、写 Cargo 配置、执行 Cargo 构建、校验 AXBT sidecar map，并复制 guest-built 内核产物。 |
+| `guest-selfbuild.sh` | guest 内脚本 | 在 Starry guest 中解包源码、写 Cargo 配置、执行 Cargo 构建、校验 AXBT sidecar map，并复制 guest-built 内核产物。 |
 
 rootfs 由 axbuild image storage 选择；这个 app 不维护单独的 rootfs 副本。
 干净默认运行时，路径是：
@@ -95,7 +95,7 @@ qemu-system-aarch64 \
   -smp 1 \
   -device nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65 \
   -drive id=disk0,if=none,format=raw,file=target/axbuild/rootfs/rootfs-aarch64-alpine.img,file.locking=off \
-  -kernel target/starry-macos-selfbuild/uploaded/starryos-aarch64-unknown-none-softfloat.bin \
+  -kernel target/starry-macos-selfbuild/uploaded/starry-aarch64-unknown-none-softfloat.bin \
   -netdev user,id=net0
 ```
 
@@ -145,7 +145,7 @@ qemu-system-aarch64 \
   -smp 1 \
   -device nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65 \
   -drive id=disk0,if=none,format=raw,file=target/axbuild/rootfs/rootfs-aarch64-alpine.img,file.locking=off \
-  -kernel target/starry-macos-selfbuild/uploaded/starryos-aarch64-unknown-none-softfloat.bin \
+  -kernel target/starry-macos-selfbuild/uploaded/starry-aarch64-unknown-none-softfloat.bin \
   -netdev user,id=net0
 ```
 
@@ -155,4 +155,4 @@ qemu-system-aarch64 \
 root@starry:~#
 ```
 
-这说明 guest 编译出的 `.bin` 可以作为普通 StarryOS 内核启动。
+这说明 guest 编译出的 `.bin` 可以作为普通 Starry 内核启动。

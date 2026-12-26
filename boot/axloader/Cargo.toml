@@ -1,0 +1,79 @@
+[package]
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+name = "axloader"
+publish = false
+repository.workspace = true
+version = "0.1.0"
+
+[[bin]]
+name = "axloader"
+path = "src/main.rs"
+
+[[bin]]
+name = "axloader-launcher"
+path = "src/launcher.rs"
+required-features = ["uefi-launcher"]
+
+[features]
+default = []
+uefi-launcher = []
+qemu-fail-202-write = []
+arceos = ["dep:ax-std", "dep:ax-net", "ax-std/arceos", "ax-std/net"]
+arceos-efi = [
+    "arceos",
+    "dep:arceos",
+    "dep:ax-plat", "dep:ax-runtime",
+    "dep:axplat-dyn",
+    "ax-std/efi-handoff",
+    "ax-std/fs",
+    "ax-std/fatfs",
+    "ax-std/nvme",
+    "dep:someboot",
+]
+
+[dependencies]
+httpboot-protocol = { workspace = true }
+serde = { workspace = true, features = ["alloc", "derive"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+sha2 = { version = "0.10", default-features = false }
+thiserror = { workspace = true }
+
+[target.'cfg(any(windows, unix))'.dependencies]
+anyhow = { workspace = true }
+object.workspace = true
+
+[target.'cfg(target_os = "uefi")'.dependencies]
+uefi = { workspace = true, features = ["alloc", "global_allocator"] }
+uefi-raw.workspace = true
+efi-boot.workspace = true
+someboot = { workspace = true, features = ["efi-handoff"] }
+
+[target.'cfg(all(target_arch = "loongarch64", not(target_os = "uefi")))'.dependencies]
+arceos = { workspace = true, optional = true, features = ["smp", "std-compat", "tls"] }
+ax-std = { workspace = true, optional = true, features = ["default"] }
+ax-net = { workspace = true, optional = true }
+ax-plat = { workspace = true, optional = true }
+ax-runtime = { workspace = true, optional = true }
+axplat-dyn = { workspace = true, optional = true, features = ["efi-handoff", "smp", "tls"] }
+someboot = { workspace = true, optional = true, features = ["efi-handoff"] }
+uefi = { workspace = true, features = ["alloc"] }
+
+[[package.metadata.clippy.configurations]]
+name = "uefi"
+target = "x86_64-unknown-uefi"
+
+[[package.metadata.clippy.configurations]]
+name = "riscv64-uefi"
+target = "riscv64-unknown-uefi"
+
+[[package.metadata.clippy.configurations]]
+name = "loongarch64-uefi"
+target = "loongarch64-unknown-uefi"
+features = ["uefi-launcher"]
+
+[[package.metadata.clippy.configurations]]
+name = "arceos-efi-loongarch64"
+target = "loongarch64-unknown-linux-musl"
+features = ["arceos-efi"]

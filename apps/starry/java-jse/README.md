@@ -1,7 +1,7 @@
 # java-jse — J2SE library + JSE standard-library carpet
 
 Industrial-grade, on-target test of a set of real J2SE third-party libraries and the JSE
-standard library, run by **OpenJDK 17** on StarryOS across all four architectures
+standard library, run by **OpenJDK 17** on Starry across all four architectures
 (x86_64 / aarch64 / riscv64 / loongarch64).
 
 Each module is a self-contained carpet that exercises the full public API surface of one
@@ -30,9 +30,9 @@ See `programs/SOURCES.md` for the exact dependency list (coord + sha256 + URL), 
 provenance, and the native-JNI provenance. This mirrors the merged `java-lang` app's
 reproducible `ensure_asset` + in-prebuild `javac` model.
 
-## JDK17 per arch (StarryOS runs both musl and glibc)
+## JDK17 per arch (Starry runs both musl and glibc)
 
-StarryOS is libc-agnostic, so any prebuilt JDK17 of the matching major version works regardless
+Starry is libc-agnostic, so any prebuilt JDK17 of the matching major version works regardless
 of the libc it was built against:
 
 - **x86_64 / aarch64** — Alpine v3.22/community `openjdk17-*` apks (musl). Run directly by the

@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 950" role="img">
-<title>Starry Linux 兼容系统架构</title><desc>Linux 用户态经系统调用和异常入口进入 starry-kernel，内核维护进程、文件、内存、信号和网络语义，并复用 ArceOS 运行时、共享组件与平台能力。</desc>
+<title>Starry Linux 兼容系统架构</title><desc>Linux 用户态经系统调用和异常入口进入 starry，内核维护进程、文件、内存、信号和网络语义，并复用 共享运行时、共享组件与平台能力。</desc>
 <rect x="1" y="1" width="1098" height="948" rx="24" fill="var(--os-diagram-bg, #f7f9fb)" stroke="var(--os-diagram-border, #d7e2e9)"/>
 <g font-family="system-ui, sans-serif" fill="var(--os-diagram-text, #263d4a)">
 <text x="40" y="42" font-size="26" font-weight="650" text-anchor="start">Starry · Linux 用户态兼容</text>
@@ -15,7 +15,7 @@
 <text x="1050" y="160" font-size="16" font-weight="400" text-anchor="end">用户态 / 内核态</text>
 <path d="M550 146V193m-6-8 6 8 6-8" fill="none" stroke="var(--os-diagram-arrow, #779bab)" stroke-width="2"/>
 <g><rect x="40.0" y="204" width="1020.0" height="80" rx="12" fill="var(--os-diagram-accent-bg, #e6f4ee)" stroke="var(--os-accent, #0f766e)" stroke-width="1.5"/>
-<text x="550.0" y="234" font-size="22" font-weight="650" text-anchor="middle">starry-kernel · syscall / trap</text>
+<text x="550.0" y="234" font-size="22" font-weight="650" text-anchor="middle">starry · syscall / trap</text>
 <text x="550.0" y="263" font-size="17" font-weight="400" text-anchor="middle">系统调用分发 · 异常与中断入口 · Linux 接口语义</text>
 </g>
 <path d="M550 285V303m-6-8 6 8 6-8" fill="none" stroke="var(--os-diagram-arrow, #779bab)" stroke-width="2"/>
@@ -33,11 +33,11 @@
 </g>
 <path d="M550 395V413m-6-8 6 8 6-8" fill="none" stroke="var(--os-diagram-arrow, #779bab)" stroke-width="2"/>
 <g><rect x="40.0" y="424" width="328.0" height="80" rx="12" fill="var(--os-diagram-cell, #fff)" stroke="var(--os-diagram-border, #d7e2e9)" stroke-width="1.5"/>
-<text x="204.0" y="454" font-size="22" font-weight="650" text-anchor="middle">starry-signal</text>
+<text x="204.0" y="454" font-size="22" font-weight="650" text-anchor="middle">starry::signal</text>
 <text x="204.0" y="483" font-size="17" font-weight="400" text-anchor="middle">信号模型与处理</text>
 </g>
 <g><rect x="386.0" y="424" width="328.0" height="80" rx="12" fill="var(--os-diagram-cell, #fff)" stroke="var(--os-diagram-border, #d7e2e9)" stroke-width="1.5"/>
-<text x="550.0" y="454" font-size="22" font-weight="650" text-anchor="middle">starry-vm</text>
+<text x="550.0" y="454" font-size="22" font-weight="650" text-anchor="middle">starry::user_abi</text>
 <text x="550.0" y="483" font-size="17" font-weight="400" text-anchor="middle">用户地址空间与映射</text>
 </g>
 <g><rect x="732.0" y="424" width="328.0" height="80" rx="12" fill="var(--os-diagram-cell, #fff)" stroke="var(--os-diagram-border, #d7e2e9)" stroke-width="1.5"/>
@@ -46,8 +46,8 @@
 </g>
 <path d="M550 505V523m-6-8 6 8 6-8" fill="none" stroke="var(--os-diagram-arrow, #779bab)" stroke-width="2"/>
 <g><rect x="40.0" y="534" width="1020.0" height="80" rx="12" fill="var(--os-diagram-accent-bg, #e6f4ee)" stroke="var(--os-accent, #0f766e)" stroke-width="1.5"/>
-<text x="550.0" y="564" font-size="22" font-weight="650" text-anchor="middle">ArceOS 运行时与硬件抽象</text>
-<text x="550.0" y="593" font-size="17" font-weight="400" text-anchor="middle">ax-runtime · ax-task · ax-sync · ax-mm · ax-hal</text>
+<text x="550.0" y="564" font-size="22" font-weight="650" text-anchor="middle">共享运行时与平台接口</text>
+<text x="550.0" y="593" font-size="17" font-weight="400" text-anchor="middle">ax-runtime · ax-task · ax-sync · ax-mm · ax-plat</text>
 </g>
 <path d="M550 615V633m-6-8 6 8 6-8" fill="none" stroke="var(--os-diagram-arrow, #779bab)" stroke-width="2"/>
 <g><rect x="40.0" y="644" width="328.0" height="80" rx="12" fill="var(--os-diagram-cell, #fff)" stroke="var(--os-diagram-border, #d7e2e9)" stroke-width="1.5"/>

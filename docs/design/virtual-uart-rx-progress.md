@@ -56,4 +56,4 @@ PL011 的 poll 路径因此不会产生 RX FIFO overrun，当前模型不再向�
 
 ### 3.2 执行链与边界
 
-`scripts/test/std_crates.csv` 已包含 `axdevice`，`scripts/axbuild/src/test/std.rs` 负责由 `cargo xtask test --since <基线>` 选择受影响软件包、执行真实测试并汇总失败。红绿验证需保留相同增强测试，临时移除消费续读或把通知 poll 改为 busy 时跳过，分别确认完整字节判定和实际等待判定失败，再恢复修复验证通过；格式化、定向 Clippy 和实际 QEMU 结果按执行记录报告，不把计划作为通过证据。
+`tools/ci/std_crates.csv` 已包含 `axdevice`，`tools/axbuild/src/test/std.rs` 负责由 `cargo xtask test --since <基线>` 选择受影响软件包、执行真实测试并汇总失败。红绿验证需保留相同增强测试，临时移除消费续读或把通知 poll 改为 busy 时跳过，分别确认完整字节判定和实际等待判定失败，再恢复修复验证通过；格式化、定向 Clippy 和实际 QEMU 结果按执行记录报告，不把计划作为通过证据。

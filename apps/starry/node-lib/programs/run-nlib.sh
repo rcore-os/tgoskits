@@ -1,5 +1,5 @@
 #!/bin/sh
-# run-nlib.sh — on-target gate for the StarryOS node-lib carpet.
+# run-nlib.sh — on-target gate for the Starry node-lib carpet.
 # Industrial-grade carpets for the common Node.js libraries less / stylus / scss(sass) /
 # @babel/core (+ TS/JSX presets) / terser / eslint and CommonJS<->ESM interop. Each carpet
 # self-checks (XXX_RESULT ok=N fail=0 then XXX_DONE). Success also requires log cleanup.

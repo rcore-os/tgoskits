@@ -1,5 +1,5 @@
 #!/bin/sh
-# run-llvm22.sh - on-target LLVM 22 toolchain carpet for StarryOS.
+# run-llvm22.sh - on-target LLVM 22 toolchain carpet for Starry.
 #
 # Every dimension is DERIVED FROM ACTUAL COMMAND OUTPUT, not a hand-picked list: the tool set
 # comes from `ls` of the installed bin dir, the backend target set from `llc --version`, the
@@ -91,7 +91,7 @@ drain() {
     done < "$1"
 }
 
-echo "=== LLVM 22 toolchain carpet (StarryOS) ==="
+echo "=== LLVM 22 toolchain carpet (Starry) ==="
 
 # -------------------------------------------------------------------------
 # 1. llvm-config: version

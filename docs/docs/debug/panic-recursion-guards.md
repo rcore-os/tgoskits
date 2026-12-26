@@ -5,7 +5,7 @@ sidebar_label: "Panic 递归保护"
 
 # Panic 递归保护
 
-TGOSKits、ArceOS 和 StarryOS 的 panic/oops 递归保护用于避免异常处理再次进入带锁输出、backtrace 或 panic 主路径，降低次生故障覆盖原始故障信息的风险。
+TGOSKits、ArceOS 和 Starry 的 panic/oops 递归保护用于避免异常处理再次进入带锁输出、backtrace 或 panic 主路径，降低次生故障覆盖原始故障信息的风险。
 
 ## 目的与意义
 
@@ -128,7 +128,7 @@ Linux 用 `oops_in_progress` 这样的全局状态来表达：
 
 1. `ax_println!("{}", info)`
 2. `ax_println!("{}", axbacktrace::Backtrace::capture())`
-3. `ax_hal::power::system_off()`
+3. `ax_plat::power::system_off()`
 
 其中前两类动作都会进入格式化和输出链，而 `axlog::print_fmt()` 正常情况下使用
 `SpinNoIrq` 打印锁。对 panic 路径来说，这存在几个风险：

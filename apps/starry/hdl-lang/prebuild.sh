@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # prebuild.sh — provision the HDL (Verilog/SystemVerilog + Bluespec + GNU Make +
-# yosys) carpet for StarryOS, MODEL A (static binaries, like go-lang / the merged
+# yosys) carpet for Starry, MODEL A (static binaries, like go-lang / the merged
 # verilog & bluesv hw4os cases).
 #
 # Six host-compiled simulations/tools are staged as STATIC on-target artifacts; on
-# StarryOS each runs and is `cmp`d byte-for-byte against the host-captured golden.
+# Starry each runs and is `cmp`d byte-for-byte against the host-captured golden.
 # The aggregate is TEST PASSED only if ALL of VLOG / IVL / BSV / BH / MAKE / yosys
 # pass.
 #
@@ -170,7 +170,7 @@ grep -q '^TB: CARPET_RESULT ALL_PASS$' "$work/vlog.txt" \
     || { echo "prebuild: [VLOG] host verilator sim did not ALL_PASS" >&2; exit 2; }
 install -Dm0644 "$work/vlog.txt" "$overlay_dir/root/hdl-vlog-golden.txt"
 # Best-effort self-test of the cross binary on the build host (skipped if the
-# emulator stalls; the authoritative run is on real StarryOS via qemu-<arch>.toml).
+# emulator stalls; the authoritative run is on real Starry via qemu-<arch>.toml).
 if timeout 120 bash -c 'runner() { '"$([[ "$host_arch" == "$arch" ]] && echo '"$@"' || echo "$QEMU_STATIC"' "$@"')"'; }; runner "$1" 2>/dev/null | grep "^TB:" > "$2"' _ "$overlay_dir/usr/local/bin/hdl-tb-vlt" "$work/vlog_cross.txt" 2>/dev/null \
    && [[ -s "$work/vlog_cross.txt" ]]; then
     cmp -s "$work/vlog_cross.txt" "$work/vlog.txt" \

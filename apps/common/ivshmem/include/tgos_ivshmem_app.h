@@ -60,7 +60,7 @@
 /*
  * Application frames are deliberately small because each frame is carried in
  * one Message V1 fragment. Keep every field naturally aligned so the same
- * layout is valid in StarryOS userspace and Zephyr without packing attributes.
+ * layout is valid in Starry userspace and Zephyr without packing attributes.
  */
 struct tgos_ivshmem_frame {
   uint32_t magic;

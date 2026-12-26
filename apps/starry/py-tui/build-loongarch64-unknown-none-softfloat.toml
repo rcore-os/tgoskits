@@ -1,8 +1,8 @@
 target = "loongarch64-unknown-none-softfloat"
 log = "Warn"
 features = [
-  "ax-runtime/display",
-  "ax-runtime/rtc",
+  "graphics",
+  "rtc",
   "ax-driver/serial",
   "ax-driver/nvme",
   "ax-driver/virtio-net",

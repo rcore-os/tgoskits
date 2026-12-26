@@ -3,82 +3,118 @@ sidebar_position: 1
 sidebar_label: "概览"
 ---
 
-# 平台层概览
+# 平台工程和内核库
 
-TGOSKits 的平台层位于 `platforms/`，负责把具体机器的启动入口、内存布局、时钟、中断、控制台、电源、SMP 和设备发现事实接入 ArceOS、StarryOS 与 Axvisor。平台层不直接实现调度、文件系统、网络或 Linux 兼容语义；它的职责是把硬件和固件事实变成 `ax-plat`、`ax-hal`、`rdrive` 等上层可消费的稳定接口。
+平台工程控制启动、链接和最终镜像。沿用通用固件启动流程时，从 `platforms/axplat-dyn/bin` 的三个项目选择入口。已知硬件布局的项目可以参考 `platforms/static-virt`，使用自己的启动代码和链接脚本。
 
-## 源码组成
+## 1. 使用者要解决的问题
 
-| 路径 | 角色 |
-| --- | --- |
-| `platforms/ax-plat` | 平台 trait 契约层。定义 `InitIf`、`MemIf`、`TimeIf`、`ConsoleIf`、`PowerIf`、`IrqIf`、`PlatformInfoIf` 等 interface trait，并对上提供 `call_main` / `call_secondary_main` 入口和 `console_print!` / `console_println!` 等便利宏 |
-| `platforms/ax-plat-macros` | 过程宏 crate。提供 `#[ax_plat::main]`、`#[ax_plat::secondary_main]` 与内部的 `#[def_plat_interface]`，把 trait 方法展开成单实现槽分发函数 |
-| `platforms/axplat-dyn` | 生产用动态平台实现。运行时通过 `somehal` / `someboot` 获取所有平台事实，是 ArceOS、AxVisor、StarryOS 默认链接的平台 crate |
-| `platforms/someboot` | UEFI/FDT 早期启动、重定位、早期页表、BSS 清零、boot stack、SMP 启动准备。`somehal` 的依赖 |
-| `platforms/somehal` | 多架构运行时 HAL，位于 `someboot` 和 `axplat-dyn` 之间。实现 GICv2/v3 运行时识别、AArch64/RISC-V/LoongArch64/x86_64 中断控制器、ACPI/FDT 设备发现 |
-| `platforms/somehal-macros` | `somehal` / `someboot` 的入口宏 crate，提供主 CPU 与 secondary CPU 入口属性宏 |
-| `os/arceos/modules/axhal` | `ax-plat` 能力进入 ArceOS 运行时的 HAL 汇聚层 |
+目前启动代码、平台选择、内核公共服务和最终程序的入口分散在多个软件包。新增一块固定硬件配置的开发板时，开发者要追踪内核间接依赖，还可能带入设备树、总线探测和用不到的驱动。新的依赖方向借鉴 Sparreal-OS 把硬件启动交给平台的做法，并进一步把最终可执行文件的所有权交给平台。
 
-## 分层依赖关系
+### 1.1 选择内核
 
-仓库内置平台 crate 通过 `[workspace.dependencies]` 引用，并通过 `ax-crate-interface` 在链接期绑定到唯一的 trait 实现。外部平台需要在自己的 workspace 或 fork 中显式接入依赖和 feature。依赖图如下：
+平台按业务需求选用已经组装好的内核。以串口输出程序为例，板卡工程提供启动入口和硬件实现，把应用库的 `run` 传给 `arceos::start`。以后同一块板卡需要运行用户进程时，可增加地址空间隔离、异常处理和用户态调用约定，再选用 Starry。
+
+| 交付目标 | 平台选择 | 最小验收 |
+| --- | --- | --- |
+| 单一内核态程序 | `arceos` 和应用库 | 单核、无分页，能调度任务、计时、输出并退出 |
+| Linux 兼容用户程序 | `starry` | 从内存根文件系统启动首个进程，无需网卡、图形、输入、USB |
+| 虚拟机 | `axvisor` | 保留文件系统，在关闭网络和网页管理后启动客户机 |
+
+不具备虚拟化能力的平台可以完全跳过 Axvisor。下游通过所选内核重新导出的接口、宏和类型接入，暂不提供直接基于 `ax-runtime` 自行组装的下游入口。
+
+### 1.2 依赖方向
+
+箭头表示编译时依赖。平台选择内核和具体实现，内核依赖公共契约。平台实现通过 `trait-ffi` 在最终链接时满足这些契约。固定硬件可直接提供实现，通用平台可以复用设备发现和多个处理器后端。
 
 ```mermaid
 flowchart TD
-    Firmware["Firmware / Bootloader / QEMU"] --> Someboot["someboot<br/>(platforms/)"]
-    Someboot --> Somehal["somehal<br/>(platforms/)"]
-    Somehal --> Dyn["axplat-dyn"]
-    External["外部平台"] --> AxPlat["ax-plat<br/>(trait 契约)"]
-    Dyn --> AxPlat
-    AxPlat --> AxHal["ax-hal<br/>(os/arceos)"]
-    AxHal --> Runtime["ax-runtime / StarryOS / Axvisor"]
-    Dyn --> Rdrive["rdrive + rdif-*"]
-    External --> Rdrive
-    AxPlat -. 宏展开 .-> AxPlatMacros["ax-plat-macros"]
+    B["平台工程 · 最终可执行文件"] --> K{"选择内核库"}
+    B --> A["ArceOS 应用库 · run"]
+    K --> R["ArceOS"]
+    K --> S["Starry · 用户进程"]
+    K --> V["Axvisor · 虚拟机"]
+    R --> C["ax-runtime · 公共启动与调度"]
+    S --> C
+    V --> C
+    C --> M["按需组合的内存、中断、时间、文件系统服务"]
+    C --> I["ax-plat · 平台与处理器契约"]
+    M --> I
+    B --> P{"选择平台实现"}
+    P --> D["官方 axplat-dyn · 启动、设备树、ACPI、驱动探测"]
+    P --> E["仓库外静态平台 · 板卡与指令集实现"]
+    D --> X["官方架构实现 · 可复用 ax-cpu 指令组件"]
+    D -. 实现 .-> I
+    X -. 实现 .-> I
+    E -. 实现 .-> I
 ```
 
-跨 crate 的依赖层次（自上而下）：
+图中的可选路径不应被默认依赖强制开启。新指令集接入应允许在仓库外实现上下文切换、异常向量、中断控制和处理器本地存储。分页、用户态和虚拟化各自有额外契约，需要分别证明可替换性。
 
-- `ax-plat` 仅依赖 `ax-plat-macros`、`ax-crate-interface`、`irq-framework`、`ax-percpu`、`ax-sync`、`ax-lazyinit`、`ax-memory-addr`、`rdrive`、`bitflags`、`const-str`。
-- `axplat-dyn` 依赖 `ax-plat`、`somehal`、`ax-driver`、`axklib`、`ax-cpu`、`rdrive`、`heapless`、`ax-lazyinit`，并按 feature 启用 `somehal/hv`、`somehal/uspace`、`ax-cpu/fp-simd` 等。
-- `somehal` 依赖 `someboot`、`somehal-macros`、`page-table-generic`、`mmio-api`、`irq-framework`、`rdif-intc`、`rdrive`，以及按目标架构引入 `aarch64-cpu`、`arm-gic-driver`、`ax-riscv-plic`、`riscv`、`sbi-rt`、`loongArch64`、`x2apic`、`x86` 等。
+## 2. 公共机制和平台的分工
 
-## 能力边界
+删除独立的 `ax-hal`，避免每增加一种能力都要在多层转发。按谁拥有状态和资源划分代码，硬件相关的寄存器访问、启动顺序和发现逻辑由平台维护。
 
-| 能力 | 所属边界 | 说明 |
-| --- | --- | --- |
-| 启动入口 | `platforms/ax-plat-macros/src/lib.rs`、平台 crate | 平台 crate 用 `#[ax_plat::main]` 导出 `__axplat_main` 符号；内核通过 `ax_plat::call_main(cpu_id, arg)` 调用 |
-| 平台接口 | `platforms/ax-plat/src/lib.rs` | `InitIf`、`MemIf`、`TimeIf`、`ConsoleIf`、`PowerIf`、`IrqIf`、`PlatformInfoIf`，每个都是单实现 `interface trait` |
-| HAL 汇聚 | `os/arceos/modules/axhal` | 对上导出内存、时间、IRQ、console、power、paging 等统一 API |
-| 动态事实 | `platforms/somehal`、`platforms/someboot` | UEFI/FDT/ACPI/QEMU 运行时初始化结果 |
-| 设备发现 | `platforms/somehal/src/driver.rs`、`rdrive`、`ax-driver` | Static、FDT、ACPI、PCI 等 probe 来源 |
-| 驱动能力 | `rdif-*`、`rd-*` | 块、网卡、显示、输入、中断控制器等设备能力边界 |
+### 2.1 组件边界
 
-## 注册与发现机制（端到端视图）
+三个内核共用的机制只有一个实现所有者。硬件契约表达调用者需要的能力，让平台实现者可以选择已有组件或自行实现。
 
-整个平台栈通过 6 层联动完成“平台 crate 选择 → trait 实现 → 入口跳转 → 设备发现 → IRQ 路由 → MMIO ioremap”：
+| 归属 | 负责的工作 |
+| --- | --- |
+| `components/platform/ax-plat` | 启动凭证、内存描述、控制台、时间源、中断、处理器等接口 |
+| `components/arch/ax-cpu` | 已支持指令集的具体操作，供架构实现复用 |
+| `components/runtime/ax-irq`、`ax-time` | 中断分发、处理器间中断、时钟换算和计时 |
+| `components/memory/ax-mm` | 页表、地址转换缓存同步和映射生命周期 |
+| `components/runtime/ax-runtime` | 公共启动顺序、调度、内核服务，使用内核传入的根文件系统策略 |
+| `kernels/` | 三个内核的能力组合、专属接口和启动策略 |
+| `platforms/axplat-dyn` | 通用固件交接、设备发现和硬件实现 |
+| `platforms/axplat-dyn/bin/` | 三个正式二进制入口、构建配置、最终链接 |
+| `components/compat/` | 标准库、C 和原有应用接口适配 |
 
-1. **编译期 crate 选择** — 平台 crate 的 `Cargo.toml` 中带 `[package.metadata.axplat]` 元数据（`platform`、`arch`、`crate`、`dynamic`），由 `axbuild` xtask 读取以决定把哪个 crate 接入内核构建。例如 `platforms/axplat-dyn/Cargo.toml`：
+保留原有命令、默认运行效果和旧应用需要的行为，仓库内部源码与配置统一迁移。正式示例可导出为独立工程，避免要求下游复制整个工作区或依赖私有目录。
 
-   ```toml
-   [package.metadata.axplat]
-   platform = "dyn"
-   arch     = "aarch64"
-   crate    = "axplat_dyn"
-   dynamic  = true
-   ```
+### 2.2 启动和所有权
 
-2. **链接期 trait 实现** — `ax-plat::*If` trait 由 `#[def_plat_interface]` 装饰（在 `platforms/ax-plat/src/lib.rs` 的 `__priv` 模块展开为 `ax_crate_interface::def_interface`），每个 trait 只允许一个全局实现槽。平台 crate 用 `#[impl_plat_interface] impl FooIf for FooImpl` 填充该槽。
-3. **入口符号导出** — `#[ax_plat::main]` 校验签名 `fn(cpu_id: usize, arg: usize) -> !` 并通过 `#[unsafe(export_name = "__axplat_main")]` 暴露 Rust ABI 符号；内核侧 `platforms/ax-plat/src/lib.rs` 的 `call_main` 调用之。SMP 路径同理使用 `__axplat_secondary_main`。
-4. **运行时设备发现** — `platforms/somehal/src/driver.rs` 的 `rdrive_setup()` 根据 `someboot::fdt_addr()` 或 `someboot::rsdp_addr_phys()` 决定走 FDT 还是 ACPI 路径初始化 `rdrive::Platform`；随后各架构模块用 `rdrive::module_driver!` 声明 driver（如 `arm,armv8-timer`、`ACPIIOAP`）；最终由 `platforms/axplat-dyn/src/drivers/mod.rs` 的 `probe_all_devices()` 调用 `rdrive::probe_all(false)` 枚举硬件。
-5. **IRQ domain 注册表** — `platforms/somehal/src/irq.rs` 维护 `IRQ_DOMAINS: Mutex<Vec<IrqDomain>>` 静态表，通过 `alloc_irq_domain` / `register_irq_domain` 把 `(DeviceId, IrqDomainKind)` 映射到 `IrqDomainId`，各架构后端用 `domain_by_kind_fast` O(1) 查询并完成硬件 IRQ 与 `ax_plat::irq::IrqId` 之间的双向转换。
-6. **MMIO capability 边界** — `somehal::init(kernel)` 把 `&'static dyn KernelOp` 写入全局，同时调用 `mmio_api::init(op)`，让所有 driver 中的 `mmio_api::ioremap` 请求回流到内核地址空间管理器（`axplat-dyn` 的 `Kernel` 结构体把 ioremap 委托给 `axklib::mmio::op()`）。
+平台先准备启动栈和处理器本地状态，再交出只有一次使用权的启动参数。调度器取得当前任务和处理器状态后，才允许设备探测使用需要调度的服务。设备初始化、释放从核和进入应用要保持明确顺序。
 
-## 设计原则
+```mermaid
+sequenceDiagram
+    participant P as 平台入口
+    participant K as 所选内核
+    participant R as 公共运行时
+    participant H as 硬件实现
+    P->>P: 安装启动栈、屏蔽中断、发布内存范围
+    P->>K: start(PrimaryBoot)
+    K->>R: 传入根文件系统策略和启动回调
+    R->>H: 初始化异常向量、时钟和早期控制台
+    R->>R: 建立内存分配器、可选页表、调度器
+    R->>H: 初始化中断控制器和所需设备
+    opt 多核平台
+        R->>H: 释放从核
+        P->>K: start_secondary(SecondaryBoot)
+        K->>R: 从核就绪后发布在线状态
+    end
+    R->>K: 调用内核启动回调
+    K->>K: 运行应用、首进程或客户机
+```
 
-- **单一平台实现**：最终镜像只能链接一个实现 `ax-plat` crate-interface 的平台 crate。`axplat-dyn` 与外部平台同时进入链接会产生重复 `__*If_*` 符号。
-- **ISA 与平台分离**：`ax-cpu` 负责架构语义，平台 crate 负责机器事实，`ax-hal` 负责汇聚。
-- **动态平台优先**：仓库内置路径默认使用 `axplat-dyn`，平台事实来自启动时发现，而不是旧的 `myplat` / `defplat` feature。
-- **外部平台可替换**：外部平台可以实现自己的 `ax-plat` crate，但需要同步 Cargo feature、依赖和 `AX_PLATFORM_CRATE`。
-- **设备发现独立于平台选择**：`rdrive::Platform::Static` / FDT / ACPI / PCI 是设备 probe 来源，不是 Cargo 平台选择机制。
-- **能力边界**：driver core（`rdrive`、`rdif-*`）不接触 OS runtime；MMIO/DMA/IRQ/scheduling 通过显式 capability（`mmio-api`、`dma-api`、`rdif-intc`、runtime adapter）跨边界。
+启动内存、固件表、保留区和初始文件系统必须有明确所有者。移交与回收只能发生一次。地址空间仍被其他处理器使用时不得释放。切换任务时不得分配内存，后端上下文的大小和对齐由提供者给出。缺少必需能力时要在构建或启动阶段明确报错。
+
+
+## 3. 接入与迁移
+
+现有应用继续使用原来的 `cargo xtask` 命令。新平台可以先读[平台契约](contract.md)，再按[验证与调试](testing.md)检查链接和运行结果。
+
+### 3.1 接入一个新平台
+
+优先在现有指令集上实现固定板卡。单核启动需要可用的中断、定时器、任务上下文、处理器本地存储、可分配内存和控制台。动态平台的固件表解析、设备探测可以独立省略。平台负责在中断关闭时交出启动参数，运行时建立调度服务后再开放中断。
+
+### 3.2 接入一个新指令集
+
+以 ARMv7-A 示例为起点，先识别寄存器宽度、指针宽度和原子操作支持，再实现切换与中断返回。分页由硬件描述符、地址转换和失效顺序共同决定。Linux 用户态的系统调用、信号帧、跟踪寄存器、浮点状态，以及虚拟机所需的二阶段转换和退出处理都要按各自能力验证。
+
+ESP32 系列存在不同指令集。以 RISC-V 型号为例，需先核对具体型号的原子操作宽度、特权级、物理内存保护、本地中断控制器和定时器，再补复位入口、存储布局、链接脚本、串口和板级验证。32 位 ARM 示例不能证明 ESP32 已具备这些能力。
+
+### 3.3 回退与排障
+
+遇到异常先核对最终包名、启用的功能和链接符号，再根据最后一条启动输出区分固件、处理器本地状态、调度、设备和内核入口故障。跨组件升级需要保持平台实现和内核使用同一组契约。回退时同步恢复源代码、构建预设、依赖锁文件和镜像。

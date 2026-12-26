@@ -1,6 +1,6 @@
 # Starry Wayland/Weston App
 
-This app case runs Weston, the reference Wayland compositor, on StarryOS with
+This app case runs Weston, the reference Wayland compositor, on Starry with
 QEMU virtio GPU and input devices. The automated suite starts the compositor
 on the DRM/pixman backend, enumerates the advertised Wayland globals, runs
 real Wayland clients (SHM, subsurfaces, damage, concurrent clients and client
@@ -44,7 +44,7 @@ WAYLAND_TEST_ALLOW_HEADLESS=1 sh apps/starry/wayland/wayland-test.sh
 ```
 
 The host run prints the same `CASE PASS`, `SUMMARY`, and `WAYLAND_TEST_PASSED`
-markers as the StarryOS run. The DRM and evdev scenarios are reported as
+markers as the Starry run. The DRM and evdev scenarios are reported as
 `CASE SKIP` on a headless host; every protocol and client scenario must pass
 on both sides. See the `apps/starry/openssh` app for the same host/guest
 shared-script pattern.
@@ -104,7 +104,7 @@ The scenarios are:
 | `compositor_restart` | A fresh Weston instance starts and accepts a client |
 
 The DRM and input cases are skipped only when the script runs on a headless
-host. On StarryOS, a missing `/dev/dri/card0` is a hard failure because the app
+host. On Starry, a missing `/dev/dri/card0` is a hard failure because the app
 is a DRM-backend compositor test.
 
 The automated test exercises these kernel paths:
@@ -121,7 +121,7 @@ The automated test exercises these kernel paths:
 
 The manual flow intentionally avoids the app test's `shell_cmd`; it boots
 the same kernel and Alpine rootfs directly so you can type commands at the
-StarryOS shell and interact with GTK through VNC. The guest-side Weston and GTK
+Starry shell and interact with GTK through VNC. The guest-side Weston and GTK
 commands are the same for the direct riscv64 and x86_64 flows. Only the
 host-side QEMU launch command differs. For aarch64, use the helper documented
 in the aarch64 note below.
@@ -165,7 +165,7 @@ For RISC-V:
 ```bash
 qemu-system-riscv64 \
   -machine virt \
-  -kernel target/riscv64gc-unknown-none-elf/release/starryos.bin \
+  -kernel target/riscv64gc-unknown-none-elf/release/starry.bin \
   -m 1G \
   -cpu rv64 \
   -serial stdio \
@@ -180,7 +180,7 @@ qemu-system-riscv64 \
 
 For x86_64, use `xtask` to launch QEMU because the current dynamic x86_64
 platform boots through generated OVMF/ESP artifacts rather than direct
-`qemu-system-x86_64 -kernel starryos`. Create a manual VNC QEMU config, replacing
+`qemu-system-x86_64 -kernel starry`. Create a manual VNC QEMU config, replacing
 `<display>` with `VNC_DISPLAY`:
 
 ```toml
@@ -269,7 +269,7 @@ truncated package, rerun the loop; the next mirror will be tried.
 
 ### Step 6: Start Weston
 
-Still inside StarryOS:
+Still inside Starry:
 
 ```sh
 export XDG_RUNTIME_DIR=/tmp
@@ -368,7 +368,7 @@ This app requires:
 - `memfd_create` and file-descriptor passing over Unix sockets for Wayland SHM.
 - `eventfd` for the compositor event loop.
 - udev seed data under `/run/udev/data/` for libinput device discovery.
-- `ax-runtime/display` in the app build config.
+- `graphics` in the app build config.
 
 The optional manual package-install flow additionally needs a kernel/QEMU launch
 with working guest networking if the packages are not already present in the

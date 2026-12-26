@@ -21,7 +21,7 @@ EC 操作区同样由调用方负责：调用方可以使用 `Engine::install_ec
 | 实现 | 当前职责与调用入口 | 与本软件包的重叠及归属 |
 | --- | --- | --- |
 | [`drivers/rdrive`](../../rdrive/src/probe/acpi.rs) 的 `acpi = "6.1.1"` / `acpi::aml::Interpreter` | `System::new` 装配动态平台 ACPI 发现；求值设备标识、资源和 PCI 路由，管理 PCI link IRQ 分配 | `_HID`、`_CRS`、`_PRS`、`_PRT` 等发现语义重叠。现有动态平台仍由这条路径产生内核可见的 PCI 路由和设备资源 |
-| [`platforms/someboot`](../../../platforms/someboot/src/acpi/ram.rs) 的 `acpi = "6.0.1"` / `aml::AmlContext` | `get_memory_regions` 加载 DSDT/SSDT 并求值内存设备资源，服务早期启动内存发现 | AML 求值与 `_CRS` 资源发现重叠。现有启动内存信息仍以该路径为准，不改为调用 ACPICA |
+| [`boot/someboot`](../../../boot/someboot/src/acpi/ram.rs) 的 `acpi = "6.0.1"` / `aml::AmlContext` | `get_memory_regions` 加载 DSDT/SSDT 并求值内存设备资源，服务早期启动内存发现 | AML 求值与 `_CRS` 资源发现重叠。现有启动内存信息仍以该路径为准，不改为调用 ACPICA |
 | 本软件包的 ACPICA / `Backend` / `Engine` | 显式装配解释器与调用方的映射、IRQ、延后工作等 OSL 服务；当前仓库调用方仅为合成 AML 测试 | 方法求值、资源解析和 PCI 路由接口有重叠，但不参与产品固件发现，不发布第二份 PCI 路由、设备资源或启动内存信息 |
 
 短期内，已有平台继续使用各自既有解释器；同一动态平台的 PCI `_PRT` 仍由 `rdrive` 解释，本 crate 不与其合并结果或充当失败时的备用解释器。本 PR 不退役任何旧实现，也不建立双后端选择或迁移期。后续若某个平台明确选择 ACPICA，应由独立接入变更确定唯一的 AML/路由所有者，替换并删除该平台对应的旧执行路径；不能让两个解释器对同一固件命名空间重复执行有副作用的方法，或混用两份路由结果。未发生平台接入前，移除本 crate 即可回滚本 PR，已有 AML、静态表解析和 PCI 发现行为不变。
@@ -36,7 +36,7 @@ ACPI 根表定位与表映射由调用方提供，可复用其现有表发现与
 
 项目 host-test 配置会构建并执行 `tests/synthetic_aml.rs`。测试 AML 由本仓库编写，不加载抓取的固件。`cargo xtask clippy --package acpica-interpreter` 检查生产库和构建配置。
 
-`test-suit/arceos/drivers/acpica-interpreter` 通过真实 ArceOS 客体运行生产 Rust/C 解释器。用例使用客体分配器持有合成表，验证 `_INI` 仅执行一次、方法与资源求值、延后 Notify 任务和析构排空；它不启用 `std-compat`，也不替换平台现有 ACPI 路径。运行：
+`tests/system/arceos/drivers/acpica-interpreter` 通过真实 ArceOS 客体运行生产 Rust/C 解释器。用例使用客体分配器持有合成表，验证 `_INI` 仅执行一次、方法与资源求值、延后 Notify 任务和析构排空；它不启用 `std-compat`，也不替换平台现有 ACPI 路径。运行：
 
 ```sh
 cargo xtask arceos test qemu --test-group drivers --test-case acpica-interpreter --target x86_64-unknown-none

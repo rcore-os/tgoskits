@@ -7,40 +7,11 @@ sidebar_label: "设备发现"
 
 平台选择和设备发现是两件事。平台 crate 负责实现 `ax-plat`；设备发现则通过 `rdrive` 和各类 probe 来源把硬件注册成上层可消费的设备能力。
 
-## 入口：`rdrive_setup`
+## 初始化与探测
 
-`somehal` 是仓库内默认的设备发现驱动器。其唯一入口在 `platforms/somehal/src/driver.rs`：
+动态平台的后期初始化通过 `somehal::post_paging()` 调用 `platforms/common/somehal/src/driver.rs` 的 `rdrive_setup()`。该函数优先使用设备树，其次使用 ACPI 根指针。两者均不可用时会记录警告并跳过初始化。固定硬件平台可以自行调用 `rdrive::init(rdrive::Platform::Static)` 并注册静态设备。
 
-```rust
-pub fn rdrive_setup() {
-    if let Some(addr) = someboot::fdt_addr() {
-        rdrive::init(rdrive::Platform::Fdt {
-            addr: NonNull::new(addr).unwrap(),
-        }).unwrap();
-    } else if let Some(rsdp) = someboot::rsdp_addr_phys() {
-        rdrive::init(rdrive::Platform::Acpi(
-            rdrive::probe::acpi::AcpiRoot::new(rsdp, someboot::mem::phys_to_virt)
-        ));
-    } else {
-        warn!("No FDT or ACPI RSDP found; skip rdrive initialization");
-    }
-}
-```
-
-`rdrive_setup()` 由 `axplat-dyn` 的 `init_later` 经 `somehal::post_paging()` 间接调用（见 [dynamic.md](dynamic.md)）。外部平台也可以自行调用 `rdrive::init(rdrive::Platform::Static)`，由平台代码注册静态设备。
-
-随后 `platforms/axplat-dyn/src/drivers/mod.rs` 调用：
-
-```rust
-pub fn probe_all_devices() -> Result<(), PlatformProbeError> {
-    if !rdrive::is_initialized() {
-        warn!("rdrive is not initialized; skip platform device probe");
-        return Ok(());
-    }
-    rdrive::probe_all(false)?;
-    Ok(())
-}
-```
+启用驱动的运行时会在平台完成初始化后装载链接器注册项。中断与调度器就绪后，`components/runtime/ax-runtime/src/devices.rs` 的 `probe_all_devices()` 统一触发探测。未初始化设备框架时跳过探测，发现后端返回错误时终止启动。平台无需再次触发探测。
 
 ## Probe 来源
 
@@ -80,9 +51,9 @@ somehal 的架构后端通过 `rdrive::module_driver!` 注册一系列内置 dri
 
 | 驱动 | compatible / AcpiId | 源码 |
 | --- | --- | --- |
-| ARMv8 通用 timer | `arm,armv8-timer` | `platforms/somehal/src/arch/aarch64/systick.rs` |
-| ARM GIC（v2/v3） | 由 `arm_gic_driver` crate 注册 | `platforms/somehal/src/arch/aarch64/gic/mod.rs` |
-| x86 ACPI IOAPIC | `ACPIIOAP` | `platforms/somehal/src/arch/x86_64/mod.rs` |
+| ARMv8 通用 timer | `arm,armv8-timer` | `platforms/common/somehal/src/arch/aarch64/systick.rs` |
+| ARM GIC（v2/v3） | 由 `arm_gic_driver` crate 注册 | `platforms/common/somehal/src/arch/aarch64/gic/mod.rs` |
+| x86 ACPI IOAPIC | `ACPIIOAP` | `platforms/common/somehal/src/arch/x86_64/mod.rs` |
 
 `module_driver!` 在编译期生成一个 `DriverRegister` 项并放到 `.init_array`/特殊段中，`rdrive::init` 完成后会扫描这些项并建立索引。
 
@@ -93,13 +64,13 @@ somehal 的架构后端通过 `rdrive::module_driver!` 注册一系列内置 dri
 - FDT interrupt specifier 保留 controller owner 和原始 cells。
 - ACPI PCI INTx route 保留 trigger、polarity、controller 和 input。
 - PCI fallback 的 legacy interrupt line 只作为兼容路径。
-- 运行时注册 handler 时使用 `ax_hal::irq::resolve_irq_source(...)` 或平台等价 resolver。
+- 运行时注册 handler 时使用 `ax_irq::resolve_irq_source(...)` 或平台等价 resolver。
 
 `ax_plat::irq::IrqSource` 是源码侧的判别枚举，区分 legacy、ACPI GSI、PCI INTx、CPU-local、percpu 等。平台 resolver 不应通过向量加减、固定偏移或裸数字猜测 IRQ。缺失、malformed 或不支持的 source 应返回错误，具体 resolver 行为见 [somehal.md](somehal.md) 中各架构 `PlatOp::resolve_irq_source` 的实现。
 
 ### IRQ domain 与设备绑定
 
-`platforms/somehal/src/irq.rs` 维护 `IRQ_DOMAINS: Mutex<Vec<IrqDomain>>`，每个 domain 归属于一个 `rdrive::Device<Intc>`。当驱动需要把硬件 IRQ 转成全局 `IrqId` 时：
+`platforms/common/somehal/src/irq.rs` 维护 `IRQ_DOMAINS: Mutex<Vec<IrqDomain>>`，每个 domain 归属于一个 `rdrive::Device<Intc>`。当驱动需要把硬件 IRQ 转成全局 `IrqId` 时：
 
 1. 通过 `domain_by_kind_fast(IrqDomainKind::AArch64Gic)` 等拿到 domain id。
 2. `IrqId::new(domain_id, HwIrq(hwirq))` 构造全局 IRQ 标识。

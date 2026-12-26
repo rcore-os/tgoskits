@@ -69,7 +69,7 @@ classDiagram
 
 `NodeOps` 保存所有节点共享的 inode、metadata、sync 和 downcast 能力。`FileNodeOps` 承担按 offset 的数据操作，`DirNodeOps` 承担名字空间变更。目录读取通过 `DirEntrySink` 流式返回，避免 VFS 强制每个实现先分配完整 entry vector；实现回调 sink 时不应再次操作当前目录，因为具体文件系统可能仍持有目录内部锁。
 
-`FsPollable` 使用与 Linux poll 相同的 readiness bit，StarryOS 因而不需要把公共 VFS 事件重新编码。目录默认始终可读写；文件和设备节点可按各自状态注册 waker。
+`FsPollable` 使用与 Linux poll 相同的 readiness bit，Starry 因而不需要把公共 VFS 事件重新编码。目录默认始终可读写；文件和设备节点可按各自状态注册 waker。
 
 ## 2. 节点身份
 
@@ -151,4 +151,4 @@ rename 后不能直接把旧目录的 children cache 搬到新目录。缓存中
 | 资源/I/O | `NoMemory`、`StorageFull`、`TimedOut`、`WouldBlock`、`Io` |
 | 能力缺失 | `Unsupported`、`OperationNotSupported`、`NotATty` |
 
-`ax-fs-ng` 在 `VfsError`、`ax_io::IoError`、`BlockError` 间按稳定语义转换；StarryOS 只在 syscall 边界转换为 Linux errno。底层实现不得提前把结构化失败压成整数或字符串。新的磁盘或伪文件系统必须维持稳定 root entry、正确 parent/name、hard-link 内容共享、开放后 unlink 生命周期、EOF 清零和可睡眠锁边界，这些要求都由上述对象模型直接产生。
+`ax-fs-ng` 在 `VfsError`、`ax_io::IoError`、`BlockError` 间按稳定语义转换；Starry 只在 syscall 边界转换为 Linux errno。底层实现不得提前把结构化失败压成整数或字符串。新的磁盘或伪文件系统必须维持稳定 root entry、正确 parent/name、hard-link 内容共享、开放后 unlink 生命周期、EOF 清零和可睡眠锁边界，这些要求都由上述对象模型直接产生。

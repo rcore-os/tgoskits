@@ -1,0 +1,2 @@
+source = "tests/fixtures/host-initramfs"
+init_source = "tests/system/starry/qemu/standard/host-initramfs/init.c"

@@ -501,7 +501,7 @@ if [ "$HAS_HARNESSES" -eq 1 ]; then
     echo "rg --version: $rg_ver"
     printf '%s\n' "$rg_ver" | grep -q '^ripgrep 15\.1\.0'
 else
-    echo "arch=${GUEST_ARCH}: StarryOS claude-code and codex-cli binaries are x86_64-only; verifying Alpine ripgrep"
+    echo "arch=${GUEST_ARCH}: Starry claude-code and codex-cli binaries are x86_64-only; verifying Alpine ripgrep"
     rg_ver="$(rg --version | head -n 1)"
     echo "rg --version: $rg_ver"
     printf '%s\n' "$rg_ver" | grep -Eq '^ripgrep [0-9]+\.'
@@ -698,7 +698,7 @@ mkdir -p "$COLLAB_REPO"
 (
     cd "$COLLAB_REPO"
     git init -q
-    git config user.name "StarryOS cmux"
+    git config user.name "Starry cmux"
     git config user.email "cmux@starry.local"
     cat > net_port.rs <<'RS'
 pub fn port_check() -> bool {

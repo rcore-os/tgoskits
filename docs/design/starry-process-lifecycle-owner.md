@@ -1,11 +1,11 @@
-# StarryOS 进程生命周期统一所有权设计
+# Starry 进程生命周期统一所有权设计
 
 ## 1. 状态
 
 - 文档状态：设计中
-- 适用范围：StarryOS 进程创建、线程退出、进程最终退出、Zombie 发布、父进程回收、PID namespace shutdown，以及进程拥有资源的申请和释放
+- 适用范围：Starry 进程创建、线程退出、进程最终退出、Zombie 发布、父进程回收、PID namespace shutdown，以及进程拥有资源的申请和释放
 - 参考实现：Linux v7.1，重点参考 `kernel/exit.c`、`kernel/signal.c`、`kernel/pid_namespace.c`、`kernel/cgroup/cgroup.c`、`fs/file.c`、`fs/fs_struct.c` 和 `kernel/nsproxy.c`
-- 变更性质：高风险、允许破坏 StarryOS 内部 API，不改变 Linux userspace ABI
+- 变更性质：高风险、允许破坏 Starry 内部 API，不改变 Linux userspace ABI
 
 本文档建立在 `starry-pid-zombie-identity.md` 已完成的 PID generation 设计上。后续实现不得替换 `ProcessIdentity`，也不得增加另一套与它竞争的 Live/Zombie/Reaping/Reaped 状态源。
 
@@ -438,7 +438,7 @@ runner 不得使用 shell process group 作为最终方案，因为 `setsid()` �
 
 ### 13.2 QEMU
 
-- StarryOS 四架构 grouped QEMU；
+- Starry 四架构 grouped QEMU；
 - Axvisor 四架构本地 QEMU；
 - 重点单独跑 ptrace、wait/pidfd、PID namespace、SHM/AIO 和 case-isolation；
 - 对曾经失败的 grouped 顺序做重复运行，确认不存在跨用例残留。

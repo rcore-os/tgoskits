@@ -2,8 +2,8 @@
 
 > Debian/glibc 用户态动态链接兼容性 smoke workflow
 
-This case is an operator-facing StarryOS app workflow, not a unit test.
-It verifies that StarryOS can boot a QEMU guest, prepare a rootfs overlay,
+This case is an operator-facing Starry app workflow, not a unit test.
+It verifies that Starry can boot a QEMU guest, prepare a rootfs overlay,
 install the glibc dynamic loader and shared libraries, and execute a dynamically
 linked Linux user program through PT_INTERP.
 
@@ -47,7 +47,7 @@ LOCALE_TEST_DONE RC=0
 
 ## 结论
 
-StarryOS can load glibc dynamic ELF through PT_INTERP on aarch64, riscv64, and x86_64.
+Starry can load glibc dynamic ELF through PT_INTERP on aarch64, riscv64, and x86_64.
 - `/proc/self/exe`: available on all architectures
 - `pthread`: working on all architectures
 - `regex`: working on all architectures

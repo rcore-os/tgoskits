@@ -3,7 +3,7 @@
 
 The guest asks the host's QEMU VNC server - reachable as 10.0.2.2 through
 SLIRP - for a raw framebuffer and counts distinct colours on a 4-pixel grid.
-On StarryOS and Linux alike the bare Weston desktop shows about 33 colours and
+On Starry and Linux alike the bare Weston desktop shows about 33 colours and
 Firefox's window before the page paints 63 to 93, while a painted 4399 page
 shows thousands. Navigation and cache entries only show the document was
 fetched; this shows it was drawn.

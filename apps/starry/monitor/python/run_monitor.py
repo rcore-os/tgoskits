@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# run_monitor.py -- on-target gate for the StarryOS `monitor` app: the Prometheus monitoring stack
+# run_monitor.py -- on-target gate for the Starry `monitor` app: the Prometheus monitoring stack
 # (prometheus + promtool + node_exporter) and the glances system monitor (CLI / headless / TUI /
 # client-server / web).
 #

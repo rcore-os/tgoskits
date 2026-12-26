@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-# run_pysci2.py - on-target gate for the StarryOS python scientific-computing + ML carpet, batch 2.
+# run_pysci2.py - on-target gate for the Starry python scientific-computing + ML carpet, batch 2.
 #
 # Two independently-provisioned stacks, both gated:
 #   - musl (Alpine py3-scipy / py3-sympy): scipy + sympy on all four target arches.
 #   - glibc conda (Miniforge + conda-forge, x86_64 / aarch64 - the arches conda ships): numba
 #     (@njit MCJIT, which breaks the musl numba wall), pandas, scikit-learn, matplotlib, networkx,
-#     statsmodels. StarryOS runs the glibc Miniforge Python via its staged libc6 closure.
+#     statsmodels. Starry runs the glibc Miniforge Python via its staged libc6 closure.
 # Every carpet self-checks (XXX_RESULT ok=N fail=0 then XXX_DONE only when fail == 0). The gate
 # counts selected carpets, logs --ci exclusions separately, and prints TEST PASSED only when
 # every selected carpet passes. The conda stack is absent on arches without a distribution.

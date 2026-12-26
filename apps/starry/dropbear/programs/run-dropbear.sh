@@ -1,5 +1,5 @@
 #!/bin/sh
-# run-dropbear.sh - on-target gate for the StarryOS dropbear SSH carpet.
+# run-dropbear.sh - on-target gate for the Starry dropbear SSH carpet.
 #
 # Staged into the rootfs by prebuild.sh and invoked as the entire shell-check step command
 # (`sh /usr/bin/run-dropbear.sh`). The gate lives in a staged script, not inline in the

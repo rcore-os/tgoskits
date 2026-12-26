@@ -3,8 +3,8 @@ set -u
 
 # Portable Wayland/Weston scenario test.
 #
-# The same script runs as the StarryOS guest gate and as a reference suite on
-# a Linux host.  StarryOS uses the DRM/pixman backend and must expose the
+# The same script runs as the Starry guest gate and as a reference suite on
+# a Linux host.  Starry uses the DRM/pixman backend and must expose the
 # virtio-GPU and evdev devices; a host without /dev/dri/card0 can opt into the
 # headless backend with WAYLAND_TEST_ALLOW_HEADLESS=1.
 #

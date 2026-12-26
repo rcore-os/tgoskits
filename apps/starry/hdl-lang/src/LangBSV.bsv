@@ -1,6 +1,6 @@
 // ============================================================================
 // LangBSV.bsv -- CARPET-LEVEL Bluespec SystemVerilog (BSV) language design for
-// StarryOS #764 (HDL item: Bluespec / bsc).
+// Starry #764 (HDL item: Bluespec / bsc).
 //
 // Doc-grounded from the Bluespec SystemVerilog (BSV) language reference guide
 //   (BSV_lang.tex / StmtFSM.tex / libraries_ref_guide).

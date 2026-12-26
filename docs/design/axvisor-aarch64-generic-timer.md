@@ -43,7 +43,7 @@
 
 Axvisor 不引入 Linux hrtimer 实现、nested virtualization、VHE 专用切换或 userspace
 irqchip fallback。客户机架构状态仍由 vCPU/VGIC 持有；blocked-vCPU deadline 通过
-`HostTimer` 注册到 `components/ax-task` 的 owner-CPU `CpuDeadlineState`，再由
+`HostTimer` 注册到 `components/runtime/ax-task` 的 owner-CPU `CpuDeadlineState`，再由
 `axruntime::LocalClockEvent` 独占物理 comparator。显式 hard restartable callback 对应 Linux
 `HRTIMER_MODE_ABS_HARD` background hrtimer：到期路径只发布完成代次并调用预绑定的
 `ThreadWakeHandle`；`ktimers/%u` 只回收完成后的 callback payload。
@@ -60,7 +60,7 @@ irqchip fallback。客户机架构状态仍由 vCPU/VGIC 持有；blocked-vCPU d
 | PPI pending/active/enable/EOI | `arm_vgic` | 权威中断状态 |
 | 已 acknowledge 的 host CNTV token | host timer-PPI binding | 排他资源，保留至 VGIC 退休 |
 | assigned-SPI pending/active 状态 | 物理 GIC 与 HW-backed LR | LR 携带经过所有权校验的物理 INTID |
-| WFI 唤醒事件 | `components/ax-task` owner-CPU hard restartable kernel timer | 仅为 hint；callback 只借用预绑定 `ThreadWakeHandle`，不访问 VGIC |
+| WFI 唤醒事件 | `components/runtime/ax-task` owner-CPU hard restartable kernel timer | 仅为 hint；callback 只借用预绑定 `ThreadWakeHandle`，不访问 VGIC |
 | FDT 中断身份 | `GuestTimerProfile` | runtime 绑定与 FDT 生成共同使用 |
 
 通用 channel 不承载定时器 IRQ 状态。`CpuDeadlineState` 决定 hard/soft logical deadline 的
@@ -192,7 +192,7 @@ runtime/VM registry，也不 clone/drop owning reference或获取 VGIC 锁。vCP
 
 物理 comparator 由 `axruntime::LocalClockEvent` 独占。其
 `Offline / Idle / Armed / Firing / Deferred` 状态机携带 CPU epoch 与 scheduler publication
-generation：timer IRQ 先 claim 当前 arm，再推进 `components/ax-task` 的有界到期批次，最后把
+generation：timer IRQ 先 claim 当前 arm，再推进 `components/runtime/ax-task` 的有界到期批次，最后把
 scheduler tick 和最早逻辑期限合并并只编程一次。逻辑 deadline owner 不推断硬件
 pending/active 状态，也不跨 CPU 编程 comparator。
 

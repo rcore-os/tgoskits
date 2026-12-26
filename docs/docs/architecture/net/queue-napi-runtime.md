@@ -19,7 +19,7 @@ sidebar_label: "队列级 NAPI 运行时"
 - 物理网卡只支持完整 IRQ 模式。缺少 IRQ、固定 affinity、mask/rearm 或 worker pin 能力时初始化失败。
 - 本次不保留旧 polling、OOB wake、动态 queue 创建、设备级 IRQ 控制或同步 protocol poll 的兼容入口。
 
-这项改动属于高风险架构变更：它同时改变公开驱动接口、IRQ 生命周期、DMA 所有权、SMP 调度和 StarryOS socket 唤醒路径。实现和验证应按本文的阶段边界独立审查。
+这项改动属于高风险架构变更：它同时改变公开驱动接口、IRQ 生命周期、DMA 所有权、SMP 调度和 Starry socket 唤醒路径。实现和验证应按本文的阶段边界独立审查。
 
 ## 2. 问题、用户与成功标准
 
@@ -37,9 +37,9 @@ PR #1775 曾实际暴露生产初始化与 split-route helper 各启动一个永
 ### 2.2 直接用户
 
 - `rdif-eth` 和 `rd-net` 的可移植网卡驱动与适配层。
-- ArceOS/StarryOS/Axvisor 的网络运行时。
+- ArceOS/Starry/Axvisor 的网络运行时。
 - virtio-net、E1000、RTL8125、FXMAC、Loongson GMAC 与 AIC8800/SDIO 后端。
-- 依赖 Linux socket readiness、errno、信号中断与 restart 语义的 StarryOS 用户态程序。
+- 依赖 Linux socket readiness、errno、信号中断与 restart 语义的 Starry 用户态程序。
 
 ### 2.3 成功标准
 
@@ -618,7 +618,7 @@ Loom 或等价穷举模型覆盖：
 - source scan 确认网络注册无 `IrqAffinity::Any`、无 remote wake。
 - shared IRQ spurious、mask-before-poll、under-budget rearm、pending-after-rearm、独立子预算、submit error 归还 token、stop 后拒绝调度。
 
-### 16.4 StarryOS Linux ABI
+### 16.4 Starry Linux ABI
 
 真实 syscall 回归覆盖 blocking/nonblocking connect、accept、send/recv、poll/epoll wake、peer/concurrent close、signal interruption 与 restart。断言返回值、errno、事件消费、signal mask 和 syscall restart；不以“程序最终退出 0”替代中间语义断言。
 

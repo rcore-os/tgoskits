@@ -2,8 +2,8 @@ target = "riscv64gc-unknown-none-elf"
 env = {}
 log = "Warn"
 features = [
-  "ax-runtime/rtc",
-  "ax-runtime/display",
+  "rtc",
+  "graphics",
   "ax-driver/serial",
   "ax-driver/nvme",
   "ax-driver/virtio-gpu",

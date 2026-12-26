@@ -734,7 +734,7 @@ except Exception as exc:  # MICE is iterative/stochastic; only assert the struct
 
 # ---------------------------------------------------------------- HONEST-SKIP (documented, not run)
 # statsmodels.datasets.* loaders (macrodata, longley, anes96, co2, etc.) require network access or
-# ship large bundled data blobs; on the offline single-core StarryOS target we do NOT exercise the
+# ship large bundled data blobs; on the offline single-core Starry target we do NOT exercise the
 # remote/cached dataset loaders. The estimator surface above uses only in-line deterministic
 # fixtures, so dataset loaders are the sole intentionally-skipped area and add no assertion here.
 

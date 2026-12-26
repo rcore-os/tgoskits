@@ -5,22 +5,22 @@ sidebar_label: "系统集成"
 
 # 系统集成
 
-`ax-net` 是 ArceOS 和 StarryOS 直接使用的网络栈实现。Axvisor 只有在启用 `web` 等依赖 `ax-std/net` 的管理服务功能时，才经 ArceOS 间接使用它。`ax-net` 统一维护接口、地址、路由、DNS、ARP、网卡统计、socket 状态和协议栈 poll 机制；上层系统只负责平台设备接入和 ABI 转换。
+`ax-net` 是 ArceOS 和 Starry 直接使用的网络栈实现。Axvisor 只有在启用 `web` 等依赖 `ax-std/net` 的管理服务功能时，才经 ArceOS 间接使用它。`ax-net` 统一维护接口、地址、路由、DNS、ARP、网卡统计、socket 状态和协议栈 poll 机制；上层系统只负责平台设备接入和 ABI 转换。
 
 核心源码：
 
 | 源码 | 集成职责 |
 | --- | --- |
-| `os/arceos/modules/axruntime/src/devices.rs` | 一次性消费全部物理设备、准备 DMA/IRQ source、构造 `NetworkRuntimeBuilder`、`init_network()`、vsock 初始化 |
-| `os/arceos/modules/axruntime/src/irq.rs` | 将 platform IRQ 注册能力适配为 fixed-affinity `PinnedNetIrqRegistrar` |
-| `os/arceos/modules/axruntime/src/unix_ns.rs` | 将 ArceOS 文件系统命名空间适配为 Unix socket namespace |
-| `os/StarryOS/kernel/src/file/net.rs` | Linux `ifreq`/`SIOCGIF*`/`FIONREAD` 等网络 ioctl 适配 |
-| `os/StarryOS/kernel/src/file/packet.rs` | `AF_PACKET`、`sockaddr_ll`、packet socket ioctl 和模拟 ARP reply |
-| `os/StarryOS/kernel/src/file/netlink.rs` | `RTM_GETLINK/GETADDR/GETROUTE` 查询和 IPv4 `RTM_NEWADDR/DELADDR` 更新 |
-| `os/StarryOS/kernel/src/syscall/net/opt.rs` | `getsockopt()`/`setsockopt()`，包括 `SO_BINDTODEVICE` |
-| `os/StarryOS/kernel/src/pseudofs/proc/system.rs` | `/proc/net/arp`、`/proc/net/dev` 等 procfs 视图 |
-| `net/ax-net/src/lib.rs` | `init_network()`、唯一 protocol executor、Wi-Fi transaction、`init_vsock()`、public facade |
-| `net/ax-net/src/config.rs` | `NetworkConfig`、`InterfaceInfo`、`InterfaceId`、`DeviceBinding` 等跨系统数据模型 |
+| `components/runtime/ax-runtime/src/devices.rs` | 一次性消费全部物理设备、准备 DMA/IRQ source、构造 `NetworkRuntimeBuilder`、`init_network()`、vsock 初始化 |
+| `components/runtime/ax-runtime/src/irq.rs` | 将 platform IRQ 注册能力适配为 fixed-affinity `PinnedNetIrqRegistrar` |
+| `components/runtime/ax-runtime/src/unix_ns.rs` | 将 ArceOS 文件系统命名空间适配为 Unix socket namespace |
+| `kernels/starry/src/file/net.rs` | Linux `ifreq`/`SIOCGIF*`/`FIONREAD` 等网络 ioctl 适配 |
+| `kernels/starry/src/file/packet.rs` | `AF_PACKET`、`sockaddr_ll`、packet socket ioctl 和模拟 ARP reply |
+| `kernels/starry/src/file/netlink.rs` | `RTM_GETLINK/GETADDR/GETROUTE` 查询和 IPv4 `RTM_NEWADDR/DELADDR` 更新 |
+| `kernels/starry/src/syscall/net/opt.rs` | `getsockopt()`/`setsockopt()`，包括 `SO_BINDTODEVICE` |
+| `kernels/starry/src/pseudofs/proc/system.rs` | `/proc/net/arp`、`/proc/net/dev` 等 procfs 视图 |
+| `components/net/ax-net/src/lib.rs` | `init_network()`、唯一 protocol executor、Wi-Fi transaction、`init_vsock()`、public facade |
+| `components/net/ax-net/src/config.rs` | `NetworkConfig`、`InterfaceInfo`、`InterfaceId`、`DeviceBinding` 等跨系统数据模型 |
 
 源码表表明设备初始化、Linux ABI 和网络状态分别由不同模块维护，跨系统修改应沿公共 API 连接，而不是共享内部锁或对象。集成模型将在这些代码锚点基础上展示三类调用方进入 `ax-net` 的不同路径。
 
@@ -28,7 +28,7 @@ sidebar_label: "系统集成"
 
 系统集成的基本原则是：网络状态只有一份，位于 `ax-net`；外部系统不复制接口表、路由表或 socket domain。
 
-![ArceOS、StarryOS 与 Axvisor 的网络集成边界](images/os-integration-architecture.svg)
+![ArceOS、Starry 与 Axvisor 的网络集成边界](images/os-integration-architecture.svg)
 
 各层边界：
 
@@ -36,10 +36,10 @@ sidebar_label: "系统集成"
 | --- | --- | --- |
 | runtime / platform | 一次性收集设备与 source binding、固定 CPU 注册 IRQ、传入结构化配置 | 维护路由表、运行时追加物理设备、解析 Linux socket ABI、直接访问 `SocketSet` |
 | `ax-net` | 接口 registry、路由、DNS、socket、协议栈 poll、多设备 dataplane | 平台设备发现、Linux `ifreq` 编解码、虚拟机管理策略 |
-| StarryOS | Linux syscall 参数校验、ABI 结构体编解码、namespace 可见性过滤 | 复制第二套路由表、直接驱动 smoltcp、固定假设 `eth0` |
+| Starry | Linux syscall 参数校验、ABI 结构体编解码、namespace 可见性过滤 | 复制第二套路由表、直接驱动 smoltcp、固定假设 `eth0` |
 | Axvisor | 功能启用后经 `ax-std/net` 使用 ArceOS 网络 API | 直接构造或维护 `ax-net` 控制面 |
 
-职责表明确 runtime、`ax-net`、StarryOS 与 Axvisor 各自负责和禁止承担的工作。ArceOS runtime 是设备能力进入共享网络状态的首要边界，下面按初始化、IRQ、namespace 和动态设备展开。
+职责表明确 runtime、`ax-net`、Starry 与 Axvisor 各自负责和禁止承担的工作。ArceOS runtime 是设备能力进入共享网络状态的首要边界，下面按初始化、IRQ、namespace 和动态设备展开。
 
 ## 2. ArceOS Runtime
 
@@ -50,7 +50,7 @@ ArceOS runtime 负责把平台发现、驱动 parts、物理 IRQ binding 和文�
 `ax-runtime` 的设备初始化是物理网卡进入 `ax-net` 的唯一入口。它先注册 Unix namespace，消费全部 `TakenNetDevice`，解析每个 typed IRQ source，准备 DMA，再构造 queue runtime。只有 builder 全部成功后才发布 protocol service。
 
 ```rust
-// os/arceos/modules/axruntime/src/devices.rs, 简化示意
+// components/runtime/ax-runtime/src/devices.rs, 简化示意
 register_unix_namespace();
 
 let config = parse_network_config();
@@ -163,17 +163,17 @@ API 层只做语言级或 POSIX 风格的入口适配。具体协议状态、端
 
 应用通常不直接接触 `InterfaceId`。只有需要接口约束时，才通过 `bind_device()` 或 Linux ABI 层的 `SO_BINDTODEVICE` 建立 `DeviceBinding`。
 
-## 4. StarryOS Linux ABI
+## 4. Starry Linux ABI
 
-StarryOS 负责把 Linux ABI 转换为 `ax-net` API。它不维护第二套接口 registry、路由表、ARP 表或 socket poller。
+Starry 负责把 Linux ABI 转换为 `ax-net` API。它不维护第二套接口 registry、路由表、ARP 表或 socket poller。
 
-![StarryOS Linux 网络 ABI 适配](images/starry-linux-abi.svg)
+![Starry Linux 网络 ABI 适配](images/starry-linux-abi.svg)
 
-图中的五类 ABI 最终都读取 `ax-net` 的权威状态，但只有 netlink 地址更新路径可以提交受限的运行期 IPv4 变化。namespace 过滤发生在 StarryOS 边界，不会为不同 namespace 创建独立 `Service` 或 `RouteTable`。
+图中的五类 ABI 最终都读取 `ax-net` 的权威状态，但只有 netlink 地址更新路径可以提交受限的运行期 IPv4 变化。namespace 过滤发生在 Starry 边界，不会为不同 namespace 创建独立 `Service` 或 `RouteTable`。
 
 ### 4.1 命名空间可见性
 
-StarryOS 的接口查询先经过 namespace 可见性过滤，再从 `ax-net` 获取全局接口快照并筛选用户可见对象。当前机制只限制观察范围，不创建独立路由表或协议栈实例，因此不能等同于完整 Linux network namespace 隔离。
+Starry 的接口查询先经过 namespace 可见性过滤，再从 `ax-net` 获取全局接口快照并筛选用户可见对象。当前机制只限制观察范围，不创建独立路由表或协议栈实例，因此不能等同于完整 Linux network namespace 隔离。
 
 ```rust
 fn visible_interfaces() -> impl Iterator<Item = InterfaceInfo> {
@@ -214,7 +214,7 @@ fn visible_interfaces() -> impl Iterator<Item = InterfaceInfo> {
 
 ### 4.3 Socket 选项
 
-StarryOS 的 `SO_BINDTODEVICE` 负责在 Linux 字符串接口名和 `ax-net` 的 `DeviceBinding` 之间转换：
+Starry 的 `SO_BINDTODEVICE` 负责在 Linux 字符串接口名和 `ax-net` 的 `DeviceBinding` 之间转换：
 
 ```text
 setsockopt(SO_BINDTODEVICE, "eth1")
@@ -232,7 +232,7 @@ getsockopt(SO_BINDTODEVICE)
 
 ### 4.4 AF_PACKET
 
-`AF_PACKET` 由 StarryOS `PacketSocket` 实现二层 ABI，并使用 `ax-net` 的接口 ID、名称与 MAC 快照解释 `sockaddr_ll`。packet socket 自身处理 frame 和必要的兼容行为，但不应复制接口 registry 或假定固定存在 `eth0`。
+`AF_PACKET` 由 Starry `PacketSocket` 实现二层 ABI，并使用 `ax-net` 的接口 ID、名称与 MAC 快照解释 `sockaddr_ll`。packet socket 自身处理 frame 和必要的兼容行为，但不应复制接口 registry 或假定固定存在 `eth0`。
 
 - 创建 packet socket 需要 root network namespace。
 - `bind(sockaddr_ll)` 中 `sll_ifindex == 0` 时绑定第一个可见 Ethernet 接口。
@@ -244,7 +244,7 @@ getsockopt(SO_BINDTODEVICE)
 
 ### 4.5 Netlink 与 procfs
 
-StarryOS 的 rtnetlink 与 procfs 都应从 `ax-net` 的接口、路由、ARP 和 `NetDevStats` 快照生成用户视图。`RTM_NEWADDR` 与 `RTM_DELADDR` 还会调用运行期 IPv4 API，使查询结果和后续数据面选路在同一次控制面提交后变化。
+Starry 的 rtnetlink 与 procfs 都应从 `ax-net` 的接口、路由、ARP 和 `NetDevStats` 快照生成用户视图。`RTM_NEWADDR` 与 `RTM_DELADDR` 还会调用运行期 IPv4 API，使查询结果和后续数据面选路在同一次控制面提交后变化。
 
 | 视图 | 数据来源 | 说明 |
 | --- | --- | --- |
@@ -261,37 +261,37 @@ StarryOS 的 rtnetlink 与 procfs 都应从 `ax-net` 的接口、路由、ARP �
 
 ## 5. Axvisor 接入
 
-当前 `os/axvisor/Cargo.toml` 没有直接依赖 `ax-net`；`web` feature 通过 `ax-std/net` 启用 ArceOS socket API，用于管理 HTTP 服务。Axvisor 本身没有单独构造 `NetworkConfig`、选择 VM 服务面 route 或直接调用 `bind_device()` 的集成代码。因此网络状态仍由承载 Axvisor 的 ArceOS runtime 初始化，不能把“Axvisor 管理面/服务面策略”描述成已实现能力。
+当前 `kernels/axvisor/Cargo.toml` 没有直接依赖 `ax-net`；`web` feature 通过 `ax-std/net` 启用 ArceOS socket API，用于管理 HTTP 服务。Axvisor 本身没有单独构造 `NetworkConfig`、选择 VM 服务面 route 或直接调用 `bind_device()` 的集成代码。因此网络状态仍由承载 Axvisor 的 ArceOS runtime 初始化，不能把“Axvisor 管理面/服务面策略”描述成已实现能力。
 
 ## 6. 集成约束
 
-集成约束规定状态由谁拥有、哪些线程可以推进协议核心，以及接口身份如何跨 ABI 保持稳定。遵守这些边界可以防止 runtime、StarryOS 或 Axvisor 形成第二套网络真相，也能避免 hard IRQ 和 syscall 直接依赖内部锁顺序。
+集成约束规定状态由谁拥有、哪些线程可以推进协议核心，以及接口身份如何跨 ABI 保持稳定。遵守这些边界可以防止 runtime、Starry 或 Axvisor 形成第二套网络真相，也能避免 hard IRQ 和 syscall 直接依赖内部锁顺序。
 
 ### 6.1 状态所有权
 
-接口、地址、路由和 DNS 必须只有一个权威来源，StarryOS 与 runtime 只通过 `ax-net` 查询或提交变化。以下约束防止上层为了适配 ABI 复制第二套网络状态，从而出现 ioctl、netlink 与实际发包路径互相矛盾的结果。
+接口、地址、路由和 DNS 必须只有一个权威来源，Starry 与 runtime 只通过 `ax-net` 查询或提交变化。以下约束防止上层为了适配 ABI 复制第二套网络状态，从而出现 ioctl、netlink 与实际发包路径互相矛盾的结果。
 
 - 接口 ID、接口名、IPv4、gateway、metric、DNS 和 route table 由 `ax-net` 控制面维护。
 - TCP/UDP/raw/Unix/vsock socket 状态由 `ax-net` socket 层维护。
-- StarryOS ioctl/procfs 读取 `ax-net` 快照；rtnetlink 的 `RTM_NEWADDR/DELADDR` 是明确的受限写入口。
+- Starry ioctl/procfs 读取 `ax-net` 快照；rtnetlink 的 `RTM_NEWADDR/DELADDR` 是明确的受限写入口。
 - runtime 只传入设备和配置，不持有可变网络状态副本。
 
 状态所有权列表要求所有查询和更新回到同一 `ax-net` 控制面，避免 ABI 层缓存派生状态。线程轮询边界进一步限制谁可以推进这份状态背后的协议核心。
 
 ### 6.2 线程轮询边界
 
-平台 IRQ、queue executor、protocol executor 和 socket 调用者承担不同执行职责。只有唯一 protocol executor 可以推进 smoltcp；下面的边界用于避免 hard IRQ 获取普通锁、queue owner 进入全局协议锁，或 StarryOS syscall 绕过 generation 调度。
+平台 IRQ、queue executor、protocol executor 和 socket 调用者承担不同执行职责。只有唯一 protocol executor 可以推进 smoltcp；下面的边界用于避免 hard IRQ 获取普通锁、queue owner 进入全局协议锁，或 Starry syscall 绕过 generation 调度。
 
 - runtime IRQ 只激活目标 group 的同 CPU queue executor；queue executor 不调用 smoltcp poll。
 - 普通 socket 热路径只发布 generation；`flush_egress()` 等待 generation completion，不取得 protocol ownership。
 - `ProtocolPollRuntime` 保证 `Service::poll()`、smoltcp `Interface::poll()` 和 `SocketSet` 只由固定 CPU `net-protocol` task 串行处理。
-- StarryOS syscall 层不应持有 Linux ABI 锁后再进入设备锁。
+- Starry syscall 层不应持有 Linux ABI 锁后再进入设备锁。
 
 线程列表将 IRQ 和 Worker 限制为通知或 packet 搬运者，只有轮询所有权持有者进入 smoltcp。接口标识则保证这些异步路径和用户 ABI 引用同一个设备身份。
 
 ### 6.3 接口标识
 
-`InterfaceId` 是跨 ArceOS、StarryOS 和 `ax-net` 的稳定接口身份，Linux ifindex 只是它在 ABI 边界的数值表示。接口名可以用于用户查询和设备绑定，但实现不能假定永远存在 `eth0`，也不能把列表位置当作持久身份。
+`InterfaceId` 是跨 ArceOS、Starry 和 `ax-net` 的稳定接口身份，Linux ifindex 只是它在 ABI 边界的数值表示。接口名可以用于用户查询和设备绑定，但实现不能假定永远存在 `eth0`，也不能把列表位置当作持久身份。
 
 - `lo` 固定为 `InterfaceId::LOOPBACK`，Linux ifindex 为 1。
 - 普通 Ethernet 接口的缺省名称使用发布端口列表的紧凑索引，形式为 `eth{order}`；Wi-Fi 沿用驱动登记的接口名。
@@ -306,11 +306,11 @@ StarryOS 的 rtnetlink 与 procfs 都应从 `ax-net` 的接口、路由、ARP �
 
 ### 6.4 命名空间限制
 
-当前 StarryOS namespace 集成是可见性过滤，不是完整 Linux network namespace：
+当前 Starry namespace 集成是可见性过滤，不是完整 Linux network namespace：
 
 - 没有 per-namespace route table。
 - 没有 per-namespace socket bind domain。
 - 没有 per-namespace ARP/DNS 状态。
 - 非 root namespace 主要只看到 loopback。
 
-需要完整 network namespace 时，应在 `ax-net` 上方设计 namespace domain，而不是在 StarryOS 局部复制接口表。
+需要完整 network namespace 时，应在 `ax-net` 上方设计 namespace domain，而不是在 Starry 局部复制接口表。

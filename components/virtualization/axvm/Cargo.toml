@@ -1,0 +1,170 @@
+[package]
+name = "axvm"
+authors = ["aarkegz <aarkegz@gmail.com>"]
+version = "0.8.5"
+edition.workspace = true
+categories = ["virtualization"]
+description = "Virtual Machine resource management crate for ArceOS's hypervisor variant."
+repository = "https://github.com/arceos-hypervisor/axvm"
+keywords = ["vm", "hypervisor", "arceos"]
+license = "Apache-2.0"
+
+[package.metadata.docs.rs]
+targets = [
+    "aarch64-unknown-linux-musl",
+    "loongarch64-unknown-linux-musl",
+    "riscv64gc-unknown-linux-musl",
+    "x86_64-unknown-linux-musl",
+]
+
+[package.metadata.axtest]
+runtime = "axvisor"
+target_triples = ["aarch64-unknown-none-softfloat", "riscv64gc-unknown-none-elf"]
+
+[package.metadata.axtest.targets.vcpu_perf]
+board_only = true
+
+[package.metadata.axtest.targets.task_switch]
+board_only = true
+
+[[test]]
+name = "vcpu_runtime"
+harness = false
+required-features = ["axtest", "tls", "fault-injection"]
+
+[[test]]
+name = "vcpu_perf"
+harness = false
+required-features = ["axtest", "tls"]
+
+[[test]]
+name = "task_switch"
+harness = false
+required-features = ["axtest", "tls"]
+
+[features]
+rt-trace = ["ax-std/rt-trace", "arm_vgic/rt-trace"]
+host-fs = ["dep:ax-driver"]
+host-test = [
+    "ax-percpu/host-test",
+    "ax-plat/host-test",
+    "ax-std/host-test",
+    "axdevice/host-test",
+    "dep:axplat-arch",
+    "dep:loom",
+]
+axtest = ["ax-std/std-compat", "dep:axtest"]
+# Exposes the run's live RAM port and revision to the opt-in aperture probe used
+# by the Axvisor AArch64 QEMU suite. It is not part of any default build.
+ram-aperture-test = []
+# Selects the shorter guest workload expected by the board test.
+task-switch-latency = ["axtest"]
+# Private real-kernel regressions, selected by vcpu_runtime.
+fault-injection = ["dep:axtest"]
+sstc = ["ax-cpu/riscv-sstc"]
+tls = ["ax-std/tls", "cpu-local/tls"]
+
+[dependencies]
+rdif-intc.workspace = true
+ax-alloc.workspace = true
+ax-fs-ng.workspace = true
+dma-api.workspace = true
+ax-irq.workspace = true
+ax-mm.workspace = true
+ax-percpu.workspace = true
+ax-plat.workspace = true
+ax-runtime.workspace = true
+ax-time.workspace = true
+ax-block.workspace = true
+rdif-cpufreq.workspace = true
+axtest = { workspace = true, optional = true }
+log.workspace = true
+loom = { workspace = true, optional = true }
+bit_field.workspace = true
+bitflags.workspace = true
+byte-unit = { version = "5", default-features = false, features = ["byte"] }
+thiserror = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+
+# System independent crates provided by ArceOS.
+ax-cpu = { workspace = true, features = ["virtualization"] }
+ax-cpumask = { workspace = true }
+ax-crate-interface = { workspace = true }
+ax-memory-addr = { workspace = true }
+ax-memory-set = { workspace = true }
+cpu-local.workspace = true
+page-table-generic = { workspace = true }
+ax-std = { workspace = true, default-features = false, features = [
+    "paging",
+    "task-ext",
+    "smp",
+    "hv",
+    "ipi",
+    "fs",
+] }
+irq-framework = { workspace = true }
+ax-api = { workspace = true, features = ["fs", "paging", "alloc"] }
+rsext4.workspace = true
+# System dependent modules provided by ArceOS-Hypervisor.
+axaddrspace = { workspace = true }
+axvm-types = { workspace = true }
+axhvc = { workspace = true }
+axdevice = { workspace = true }
+axdevice_base = { workspace = true }
+ax-sync = { workspace = true, features = ["context", "mutex", "spin"] }
+axvirtio-blk = { workspace = true }
+axvirtio-common = { workspace = true }
+axvirtio-net = { workspace = true }
+axvmconfig = { workspace = true, default-features = false }
+fdt-edit = { workspace = true }
+fdt-raw = { workspace = true }
+toml = { workspace = true }
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+ax-driver = { workspace = true, optional = true, features = ["pci"] }
+x86 = "0.52"
+paste.workspace = true
+raw-cpuid = "11.0"
+x86_64 = { version = "0.15", default-features = false, features = ["instructions"] }
+x86_vlapic = { workspace = true }
+[target.'cfg(target_arch = "riscv64")'.dependencies]
+riscv = { workspace = true, features = ["s-mode"] }
+riscv-decode = "0.2.3"
+rustsbi = { version = "0.4.0", features = ["forward"] }
+sbi-rt = { workspace = true, features = ["integer-impls"] }
+sbi-spec = { version = "0.0.9", features = ["legacy"] }
+riscv_vplic = { workspace = true }
+[target.'cfg(target_arch = "loongarch64")'.dependencies]
+tock-registers.workspace = true
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+trait-ffi.workspace = true
+aarch64-cpu-ext = "0.1"
+aarch64-cpu.workspace = true
+aarch64_sysreg.workspace = true
+tock-registers.workspace = true
+arm_vgic = { workspace = true }
+arm-gic-driver = { workspace = true, features = ["rdif"] }
+axklib.workspace = true
+mmio-api.workspace = true
+rdrive.workspace = true
+rdif-clk.workspace = true
+
+[target.'cfg(any(target_arch = "x86_64", target_arch = "loongarch64"))'.dependencies]
+acpi_tables.workspace = true
+
+[target.'cfg(not(target_os = "none"))'.dependencies]
+axplat-arch = { workspace = true, optional = true }
+
+[dev-dependencies]
+axplat-dyn = {workspace = true, features = ["smp", "hv", "tls"]}
+ax-plat.workspace = true
+trait-ffi.workspace = true
+acpi_tables.workspace = true
+rdif-clk = { path = "../../../drivers/interface/rdif-clk" }
+
+axtest.workspace = true
+anyhow.workspace = true
+ax-driver.workspace = true
+ax-std = { workspace = true, features = ["alloc"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(axtest)'] }

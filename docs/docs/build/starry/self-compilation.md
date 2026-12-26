@@ -3,7 +3,7 @@ sidebar_position: 9
 sidebar_label: "自编译"
 ---
 
-# StarryOS 自编译
+# Starry 自编译
 
 ## 1. x86_64 Starry App 运行
 
@@ -34,7 +34,7 @@ QEMU 通过 user-mode networking 联网。来宾 runner 会：
 4. 将源码解包到 `/tmp`，但把 canonical `target/` 链接到持久化的
    `/opt/starry-selfhost-target`，使用两个 Cargo jobs 编译 musl-host `tg-xtask`，然后执行
    `tg-xtask starry build -c apps/starry/selfhost/build-x86_64-unknown-none.toml --arch x86_64`；
-5. 将生成的 ELF 持久化为 `/opt/starryos-selfbuilt`，并输出 `SELF_COMPILE_SUCCESS`。
+5. 将生成的 ELF 持久化为 `/opt/starry-selfbuilt`，并输出 `SELF_COMPILE_SUCCESS`。
 
 失败会输出 `SELF_COMPILE_FAILED` 并让 app 命令以非零状态退出。成功前会先 `sync`，因此
 app runner 检测到成功标记后可安全结束 QEMU。来宾还会把当前构建阶段写入 rootfs；若内核
@@ -65,14 +65,14 @@ app 成功后，先确认 rootfs 中的产物非空：
 
 ```bash
 ROOTFS="${TGOS_IMAGE_EXTRACT_DIR:-$PWD/target/axbuild/rootfs}/rootfs-x86_64-selfhost.img"
-debugfs -R 'stat /opt/starryos-selfbuilt' "$ROOTFS"
+debugfs -R 'stat /opt/starry-selfbuilt' "$ROOTFS"
 ```
 
 可选的二次启动烟测仍使用现有脚本，但它只消费 app 生成的 rootfs，不再调用
 `self-compile.sh`：
 
 ```bash
-scripts/run-selfbuilt-kernel.sh --arch x86_64
+tools/run-selfbuilt-kernel.sh --arch x86_64
 ```
 
 脚本会重新从 rootfs 提取 ELF，转换为 EFI payload，通过 `cargo xtask ovmf --arch x86_64`
@@ -94,7 +94,7 @@ sh apps/starry/selfhost/selfhost-full-kernel/test-publish-artifact.sh
 
 早期的 riscv64 Debian selfhost 流程依赖 `scripts/prepare-selfhost-rootfs.sh`、
 `scripts/self-compile.sh` 和 `scripts/filter-workspace.sh`。这三个脚本已经删除：它们仍使用
-已移除的 StarryOS `qemu` feature、旧 nightly 和旧的 bare-target 产物契约，无法按当前
+已移除的 Starry `qemu` feature、旧 nightly 和旧的 bare-target 产物契约，无法按当前
 workspace 完成依赖准备、内核构建或产物定位。
 
 本文当前维护的入口是上文的 x86_64 Starry app runner，不提供可用的 riscv64 自编译命令。
@@ -103,5 +103,5 @@ workspace 完成依赖准备、内核构建或产物定位。
 资产不构成完整、已验证的 RISC-V 自编译路径；文件存在也不能证明该路径可运行。未来恢复或
 验证 RISC-V 能力时，需要基于现役 `cargo xtask starry` 和 app runner 重新适配工具链、构建
 特性、workspace 依赖和产物路径，不能复用已删除 host 脚本中的旧命令。
-`scripts/run-selfbuilt-kernel.sh` 仍保留，用于检查或启动 app runner 生成的 x86_64 selfhost
+`tools/run-selfbuilt-kernel.sh` 仍保留，用于检查或启动 app runner 生成的 x86_64 selfhost
 产物。

@@ -1,6 +1,6 @@
 # Ubuntu Desktop 的 Wayland 启动
 
-本配置用 StarryOS 内核直接启动已有的 Ubuntu Desktop 系统盘。`MemoryFs`、设备节点、文件打开上下文和网络接口的兼容性修复共同服务于原装 GNOME、终端和 Firefox；用户态程序使用发行版或 Mozilla 的原始二进制。
+本配置用 Starry 内核直接启动已有的 Ubuntu Desktop 系统盘。`MemoryFs`、设备节点、文件打开上下文和网络接口的兼容性修复共同服务于原装 GNOME、终端和 Firefox；用户态程序使用发行版或 Mozilla 的原始二进制。
 
 ## 1. 运行条件
 
@@ -40,11 +40,11 @@ apps/starry/ubuntu-desktop/prepare.sh linux
 
 ## 2. 启动与验收
 
-`build-x86_64-unknown-none.toml` 开启 UEFI、NVMe、VirtIO 网络、图形和输入。启动工具会追加一个含 StarryOS 的 EFI 系统分区，QEMU 将它连接为 `ide0-hd0`。`ide-hd.bootindex=0` 让固件优先加载该分区，随后由 StarryOS 挂载 NVMe 上的 Ubuntu 根分区。显式传入 `--rootfs-write-policy discard`，避免交互测试更改保留到原始系统盘。
+`build-x86_64-unknown-none.toml` 开启 UEFI、NVMe、VirtIO 网络、图形和输入。启动工具会追加一个含 Starry 的 EFI 系统分区，QEMU 将它连接为 `ide0-hd0`。`ide-hd.bootindex=0` 让固件优先加载该分区，随后由 Starry 挂载 NVMe 上的 Ubuntu 根分区。显式传入 `--rootfs-write-policy discard`，避免交互测试更改保留到原始系统盘。
 
 VirtIO GPU 驱动默认探测独立的光标队列，GNOME 使用 Mutter 的默认光标策略。验收时在登录界面和桌面移动指针，检查位置、形状和点击目标是否一致。需要确认硬件光标是否生效时，可在 QEMU 配置副本的 `args` 中加入 `"-trace", "enable=virtio_gpu_update_cursor"`，观察移动时是否出现对应坐标的光标队列事件。仅凭屏幕上能看到指针无法区分硬件和软件光标。
 
-### 2.1 切换到 StarryOS 内核
+### 2.1 切换到 Starry 内核
 
 从仓库根目录运行以下命令。使用自备盘时将第二行改成实际系统盘的绝对路径。默认配置用 GTK 展示画面，串口日志留在命令窗口。
 
@@ -58,7 +58,7 @@ cargo xtask starry qemu --arch x86_64 \
   --rootfs-write-policy discard
 ```
 
-切换发生在虚拟机启动时，Ubuntu 盘上的 Linux 内核和 GRUB 保持原样。修改 StarryOS 源码后退出 QEMU，重新执行上面的命令，xtask 会按当前工作树构建并启动内核。要换回 Ubuntu 内核，退出 QEMU 后再次运行第 1.3 节的 `linux` 命令。自备盘则使用原来的虚拟机启动。不要让两个虚拟机同时使用同一个盘。
+切换发生在虚拟机启动时，Ubuntu 盘上的 Linux 内核和 GRUB 保持原样。修改 Starry 源码后退出 QEMU，重新执行上面的命令，xtask 会按当前工作树构建并启动内核。要换回 Ubuntu 内核，退出 QEMU 后再次运行第 1.3 节的 `linux` 命令。自备盘则使用原来的虚拟机启动。不要让两个虚拟机同时使用同一个盘。
 
 本应用需要外部磁盘、KVM 和人工交互，已从 `starry app qemu --all` 排除。宿主没有图形会话时，可以在该配置的副本中选择 QEMU VNC 显示，保留其余客户机参数和根盘写入策略。录制应同时包含启动命令、串口日志和虚拟机画面。
 

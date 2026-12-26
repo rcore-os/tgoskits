@@ -58,7 +58,7 @@ BACKTRACE = "y"
 3. 用 CLI `--smp` 覆盖 `max_cpu_num`；
 4. 再次校验，确保环境变量同样不能绕过规则。
 
-随后 axbuild 的共享 Cargo 适配函数把裸机 logical target 映射到 `scripts/targets/std/pie/` 下的 musl JSON target，设置 `build-std=std,panic_abort`，准备交叉 C 编译环境、占位库和 linker wrapper。`max_cpu_num > 1` 会加入 `smp`；应用 Cargo metadata 决定该 feature 传递给 app、`ax-std` 或两者。
+随后 axbuild 的共享 Cargo 适配函数把裸机 logical target 映射到 `tools/targets/std/pie/` 下的 musl JSON target，设置 `build-std=std,panic_abort`，准备交叉 C 编译环境、占位库和 linker wrapper。`max_cpu_num > 1` 会加入 `smp`；应用 Cargo metadata 决定该 feature 传递给 app、`ax-std` 或两者。
 
 ### 1.4 产物生成
 

@@ -63,7 +63,7 @@ USB 摄像头、NPU 和 Feetech USB 控制器仍按原有配置直通。Linux �
 `clk_ignore_unused`，避免客户机关闭宿主 eMMC 后端仍依赖的时钟。
 
 复用板端已有的客户机镜像，保留配套 Ubuntu 用户态、内核模块及 `/usr/bin/setsid`，
-仅向镜像部署本机机器人运行包。Linux 使用 `jammy-0.img`，StarryOS 使用 `jammy-1.img`。
+仅向镜像部署本机机器人运行包。Linux 使用 `jammy-0.img`，Starry 使用 `jammy-1.img`。
 准备期间不得有客户机使用该镜像；在原生 Linux 中执行。运行包目录已存在时停止，
 先核对其中的标定与程序，避免覆盖已有部署：
 

@@ -1,0 +1,17 @@
+[package]
+name = "ax-time"
+version = "0.1.0"
+repository.workspace = true
+edition.workspace = true
+description = "Monotonic, wall, and scheduler clocks for TGOSKits"
+license.workspace = true
+
+[features]
+default = []
+host-test = ["ax-percpu/host-test"]
+
+[dependencies]
+ax-lazyinit.workspace = true
+ax-percpu.workspace = true
+ax-plat.workspace = true
+thiserror.workspace = true

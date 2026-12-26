@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Python 3.14-specific features (PEP 750/649/749/734/784/758, errors, free-threading) — carpet coverage for StarryOS python-lang (#764)."""
+"""Python 3.14-specific features (PEP 750/649/749/734/784/758, errors, free-threading) — carpet coverage for Starry python-lang (#764)."""
 import sys
 _ok = True
 def chk(name, cond, info=""):
@@ -570,7 +570,7 @@ def _zstd_roundtrip():
         from compression import zstd
     except Exception as e:
         return True, "(skip: zstd unavailable %s)" % type(e).__name__
-    data = b"StarryOS python-lang zstd test " * 50
+    data = b"Starry python-lang zstd test " * 50
     try:
         comp = zstd.compress(data)
         back = zstd.decompress(comp)
@@ -610,7 +610,7 @@ def _zstd_level():
         from compression import zstd
     except Exception as e:
         return True, "(skip: zstd unavailable %s)" % type(e).__name__
-    data = b"StarryOS zstd level test payload " * 40
+    data = b"Starry zstd level test payload " * 40
     try:
         # module-level compress() takes an optional level; both call forms exist.
         try:
@@ -825,7 +825,7 @@ chk("pep765_finally_control_flow", *_finally_control_flow())
 
 # 8b. sys.implementation.name is 'cpython' for the reference interpreter; the
 #     cache_tag encodes the version, useful delivery evidence.
-# NOTE: this MUST strictly require 'cpython' — StarryOS runs the reference
+# NOTE: this MUST strictly require 'cpython' — Starry runs the reference
 # CPython interpreter, so any divergent implementation name is a real defect to
 # catch (the prior `X if X else True` form was a vacuous tautology that masked it).
 chk("implementation_name", sys.implementation.name == "cpython",

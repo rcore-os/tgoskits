@@ -30,7 +30,7 @@ runs:
       env:
         IMAGE_NAME: ${{ inputs.name }}
         PARENT_REF: ${{ steps.parent.outputs.ref }}
-      run: python3 scripts/test/ci_images.py --build "$IMAGE_NAME" >> "$GITHUB_OUTPUT"
+      run: python3 tools/ci/ci_images.py --build "$IMAGE_NAME" >> "$GITHUB_OUTPUT"
 
     - if: inputs.publish == 'true'
       uses: docker/login-action@v4

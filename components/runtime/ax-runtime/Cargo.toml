@@ -1,0 +1,122 @@
+[package]
+authors = ["Yuekai Jia <equation618@gmail.com>"]
+description = "Shared kernel startup, scheduling and system services for TGOSKits"
+edition.workspace = true
+license.workspace = true
+name = "ax-runtime"
+repository = "https://github.com/rcore-os/tgoskits"
+version = "0.13.5"
+
+[features]
+default = []
+
+ext-ld = []
+std-compat = []
+drivers = ["dep:ax-driver", "dep:rdrive", "dep:rdif-cpufreq", "dep:rdif-intc", "dep:axpoll", "dep:axpoll-set"]
+host-test = [
+  "drivers",
+  "ax-graphics?/host-test",
+  "ax-plat/host-test",
+  "ax-time/host-test",
+  "ax-irq/host-test",
+  "ax-sync/host-test",
+  "ax-task/host-test",
+  "ax-percpu/host-test",
+  "cpu-local/host-test",
+]
+fault-injection = ["ax-task/fault-injection"]
+irq-time-accounting = []
+rt-trace = []
+scheduler-tick-pause = ["ax-task/current-thread-exit-hook"]
+ipi = ["ax-irq/ipi", "ax-mm?/ipi"]
+# Scheduler-only users still share ax-irq's typed, coalescible physical edge;
+# logical pending state remains in ax-task.
+wake-ipi = ["ax-irq/ipi", "ax-mm?/ipi"]
+qperf-metrics = ["ax-task/qperf-metrics"]
+fp-simd = ["axplat-arch?/fp-simd"]
+paging = ["dep:ax-mm"]
+hv = ["paging", "fp-simd"]
+rtc = ["drivers", "ax-driver/rtc", "dep:chrono"]
+efi = []
+efi-handoff = ["efi"]
+smp = ["ax-irq/smp", "ax-percpu/smp", "ax-plat/smp", "ax-task/smp", "wake-ipi"]
+# Enable userspace support without kernel TLS, including when `tls` is enabled.
+# User-space TLS remains available through the userspace context APIs.
+uspace = ["paging", "cpu-local/uspace"]
+native-uspace = ["uspace", "dep:axplat-arch", "axplat-arch/uspace"]
+lockdep = ["ax-sync/lockdep", "ax-task/lockdep"]
+vmap-task-stack = ["ipi", "paging"]
+# Request kernel TLS; `uspace` takes precedence and disables kernel TLS.
+tls = ["cpu-local/tls"]
+
+display = ["drivers", "paging", "dep:ax-graphics", "ax-driver/gpu"]
+fs = [
+  "paging",
+  "dep:ax-fs-ng",
+  "dep:ax-block",
+  "ax-fs-ng/vfs",
+  "dep:axfs-ng-vfs",
+  "axfs-backends/memory",
+  "dep:rdif-block",
+  "drivers", "ax-driver/block",
+  "axbacktrace/alloc",
+]
+ext4fs = ["fs", "dep:axfs-backends", "axfs-backends/ext4", "axfs-backends/vfs"]
+fatfs = ["fs", "dep:axfs-backends", "axfs-backends/fat"]
+input = ["drivers", "paging", "dep:ax-input", "ax-driver/input"]
+net = [
+  "paging",
+  "dep:ax-net",
+  "dep:rd-net",
+  "drivers", "ax-driver/net",
+]
+vsock = ["net", "ax-net/vsock", "ax-driver/vsock"]
+
+[dependencies]
+ax-alloc = {workspace = true}
+axplat-arch = {workspace = true, optional = true}
+ax-crate-interface = {workspace = true}
+ax-ctor-bare = {workspace = true}
+ax-graphics = {workspace = true, optional = true}
+ax-driver = { workspace = true, optional = true, features = ["serial"] }
+ax-fs-ng = {workspace = true, optional = true}
+axfs-backends = {workspace = true, optional = true}
+ax-block = { workspace = true, optional = true }
+axfs-ng-vfs = {workspace = true, optional = true}
+ax-time.workspace = true
+ax-input = {workspace = true, optional = true}
+ax-irq.workspace = true
+ax-lazyinit = {workspace = true}
+ax-log = {workspace = true}
+ax-memory-addr = {workspace = true}
+ax-mm = {workspace = true, optional = true}
+ax-net = {workspace = true, optional = true}
+ax-percpu.workspace = true
+ax-plat = {workspace = true}
+ax-sync = { workspace = true, features = ["context", "mutex", "rwlock", "spin"] }
+ax-task.workspace = true
+cpu-local.workspace = true
+axbacktrace = {workspace = true}
+axpoll = { workspace = true, optional = true }
+axpoll-set = { workspace = true, optional = true }
+axklib.workspace = true
+axpanic = {workspace = true}
+cfg-if = {workspace = true}
+chrono = { workspace = true, optional = true }
+dma-api.workspace = true
+indoc = "2"
+irq-framework = { workspace = true }
+rdif-block = { workspace = true, optional = true }
+rdif-cpufreq = { workspace = true, optional = true }
+rdif-intc = { workspace = true, optional = true }
+rdif-serial.workspace = true
+rd-net = { workspace = true, optional = true }
+rdrive = { workspace = true, optional = true }
+thiserror.workspace = true
+
+[build-dependencies]
+ax-config.workspace = true
+quote = { workspace = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(axtest)'] }

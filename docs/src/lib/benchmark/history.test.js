@@ -351,7 +351,7 @@ test('build lookup helpers resolve ids and display labels', () => {
   assert.equal(buildIndex(axvisor, '2026-09-21~bbbbbbb'), 1);
   assert.equal(buildIndex(axvisor, 'missing'), -1);
   assert.equal(buildLabel(axvisor.builds[1]), '#2 · 2026-09-21 · bbbbbbb');
-  assert.equal(sourceTitle('starry'), 'StarryOS');
+  assert.equal(sourceTitle('starry'), 'Starry');
   assert.equal(sourceTitle('other'), 'other');
 });
 

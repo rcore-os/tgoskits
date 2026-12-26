@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 680" role="img" aria-labelledby="title desc">
-  <title id="title">ArceOS、StarryOS 与 Axvisor 的网络集成边界</title>
-  <desc id="desc">ArceOS 运行时负责设备初始化，StarryOS 通过系统调用和 Linux ABI 使用 ax-net，Axvisor 仅在 web feature 下经 ax-std net 间接使用 SocketOps。</desc>
+  <title id="title">ArceOS、Starry 与 Axvisor 的网络集成边界</title>
+  <desc id="desc">ArceOS 运行时负责设备初始化，Starry 通过系统调用和 Linux ABI 使用 ax-net，Axvisor 仅在 web feature 下经 ax-std net 间接使用 SocketOps。</desc>
   <defs>
     <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto" markerUnits="strokeWidth"><path d="M0,0 L0,6 L9,3 z" fill="#50657d"/></marker>
     <style>
@@ -24,7 +24,7 @@
   <text class="text" x="112" y="389">init_network / init_vsock</text><text class="small" x="102" y="416">register_device_with_config</text><text class="small" x="116" y="441">唯一直接初始化入口</text>
 
   <rect class="panel" x="445" y="70" width="350" height="520" rx="18"/>
-  <text class="heading" x="470" y="102">StarryOS</text>
+  <text class="heading" x="470" y="102">Starry</text>
   <rect class="os" x="490" y="135" width="260" height="66" rx="11"/>
   <text class="text" x="530" y="162">Linux / POSIX application</text><text class="small" x="535" y="184">socket、ioctl、netlink、proc</text>
   <rect class="adapter" x="490" y="240" width="260" height="80" rx="11"/>

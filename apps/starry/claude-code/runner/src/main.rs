@@ -1,4 +1,4 @@
-//! Offline Mock Anthropic API harness and scenario runner for StarryOS Claude Code tests.
+//! Offline Mock Anthropic API harness and scenario runner for Starry Claude Code tests.
 
 mod http;
 mod json;

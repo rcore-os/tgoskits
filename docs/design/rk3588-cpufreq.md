@@ -3,10 +3,10 @@
 Orange Pi 5 Plus 有三个独立 CPU 调频域：A55 cpu0-3、A76 cpu4-5、A76 cpu6-7，
 对应 SCMI 时钟号 0、2、3。每个域共用一个时钟和一条 CPU/mem 电源轨。
 `rdif-cpufreq` 描述通用调频域、OPP、限制和硬件错误；
-`ax-runtime::cpufreq` 为 ArceOS、StarryOS 和 Axvisor 提供唯一的 governor 工作线程。
+`ax-runtime::cpufreq` 为 ArceOS、Starry 和 Axvisor 提供唯一的 governor 工作线程。
 RK3588 的 OPP 表筛选、温度规则、DSU 约束和转换顺序位于 `rockchip-soc::rk3588`，
 `ax-driver::soc::rockchip` 负责 FDT 探测以及 SCMI、PMIC、OTP、TSADC、GRF 的资源适配。
-原 `ax-driver::cpufreq` 公共门面和 StarryOS 校准入口已移除；内核调用方通过
+原 `ax-driver::cpufreq` 公共门面和 Starry 校准入口已移除；内核调用方通过
 `ax-runtime::cpufreq` 发起串行请求。
 
 调频策略属于通用运行时能力，`ax-runtime` 和 `ax-std` 只依赖
@@ -269,7 +269,7 @@ A55 约 1.827 GHz，大核约 2.241-2.252 GHz，三域最低档约 396 MHz。
 同一型号的板卡在受控温度用例中完成三域热限制降档与恢复，并确认低温下
 750 mV 轨电压读回和约 396 MHz 的实际频率。此项是合成温度的电源、时钟和
 软件策略闭环测试，不是实体芯片在 9 °C 或 86 °C 环境下的热稳定性证明。
-StarryOS 的 `native-hardware-smoke` 在 `OrangePi-5-Plus-3` 通过，宿主启动
+Starry 的 `native-hardware-smoke` 在 `OrangePi-5-Plus-3` 通过，宿主启动
 `Ondemand`，筛得 1.8/2.256/2.256 GHz；Axvisor 的
 `--board orangepi-5-plus --test-case linux` 冒烟用例在 `OrangePi-5-Plus-2` 通过，宿主启动
 `Ondemand`，筛得 1.8/2.352/2.352 GHz，Linux 客户机进入 shell。

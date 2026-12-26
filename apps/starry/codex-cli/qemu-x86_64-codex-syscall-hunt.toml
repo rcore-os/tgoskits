@@ -1,4 +1,4 @@
-# Example only: this online flow is opt-in and is not part of test-suit or CI.
+# Example only: this online flow is opt-in and is not part of tests/system or CI.
 # Prepare target/axbuild/rootfs/rootfs-x86_64-alpine.img with
 # prepare_codex_rootfs.sh --auth-json ... before running it.
 args = [
@@ -74,16 +74,16 @@ if [ ! -d /tmp/tgoskits-syscall-hunt/repo/.git ]; then
 fi
 
 cd /tmp/tgoskits-syscall-hunt/repo
-git config user.name 'StarryOS Codex Syscall Hunt'
+git config user.name 'Starry Codex Syscall Hunt'
 git config user.email 'codex-syscall-hunt@example.invalid'
 test -f AGENTS.md
-test -d os/StarryOS/kernel
-test -d test-suit/starryos
+test -d kernels/starry
+test -d tests/system/starry
 git status --short
 echo "STARRY_TGOSKITS_SYSCALL_HUNT_REPO_READY"
 
 cat > /tmp/tgoskits-syscall-hunt-prompt.txt <<'EOF'
-You are running inside a StarryOS x86_64 QEMU guest. The working directory is a real clone of the TGOSKits repository.
+You are running inside a Starry x86_64 QEMU guest. The working directory is a real clone of the TGOSKits repository.
 
 Task: find and, if practical, fix one small and well-scoped syscall or kernel semantic bug.
 
@@ -91,8 +91,8 @@ Rules:
 - Treat Linux behavior as the reference.
 - Prefer one small target from filesystem/directory semantics, process wait/exit semantics, or memory mapping semantics.
 - Handle only one clear issue in this run. Do not do a broad refactor.
-- First read `AGENTS.md`, `test-suit/starryos/GUIDE.md`, and the relevant StarryOS kernel/test-suit code.
-- First explain the minimal Linux-vs-StarryOS differential idea, then decide whether to write a test.
+- First read `AGENTS.md`, `tests/system/starry/GUIDE.md`, and the relevant Starry kernel/tests/system code.
+- First explain the minimal Linux-vs-Starry differential idea, then decide whether to write a test.
 - If it is safe to edit, prefer adding or updating one minimal regression test and one minimal fix.
 - If time, tools, or environment limits prevent a safe fix, do not force a patch. Instead report the candidate bug, evidence, relevant files, and the next minimal validation command.
 - Do not read, print, or copy any auth.json.

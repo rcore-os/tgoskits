@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""typing + argparse + logging + diagnostics (warnings/traceback/uuid/ipaddress) — carpet coverage for StarryOS python-lang (#764)."""
+"""typing + argparse + logging + diagnostics (warnings/traceback/uuid/ipaddress) — carpet coverage for Starry python-lang (#764)."""
 import sys
 _ok = True
 def chk(name, cond, info=""):

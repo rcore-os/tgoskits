@@ -111,7 +111,7 @@ ext4 和 FAT adapter 都实现 `FilesystemOps`、file/dir node 与 region-bounde
 
 ### 3.1 Ext4 适配
 
-`fs/axfs-backends/src/ext4/rsext4/` 把 `rsext4` API 映射到 VFS：
+`components/fs/axfs-backends/src/ext4/rsext4/` 把 `rsext4` API 映射到 VFS：
 
 | 对象 | 职责 |
 | --- | --- |
@@ -130,11 +130,11 @@ unlink 把 on-disk link count 降为零后，如果仍有 live `Inode Arc`，ino
 
 ### 3.2 FAT 适配
 
-工作区将 `fs/fatfs/` 中的 `starry-fatfs` 声明为 `fatfs` 依赖。内核关闭默认功能，使用 `no_std` 实现。`axbuild` 额外启用 `std` 和 `chrono`，通过 `StdIoWrapper` 格式化 StarryOS 挂载测试的 FAT16 根卷和 OTA 测试的 FAT32 EFI 系统分区。
+工作区将 `components/fs/fatfs/` 中的 `starry-fatfs` 声明为 `fatfs` 依赖。内核关闭默认功能，使用 `no_std` 实现。`axbuild` 额外启用 `std` 和 `chrono`，通过 `StdIoWrapper` 格式化 Starry 挂载测试的 FAT16 根卷和 OTA 测试的 FAT32 EFI 系统分区。
 
-该组件从 [Starry-OS/rust-fatfs](https://github.com/Starry-OS/rust-fatfs) 的 [`starry-fatfs 0.4.1-preview.2` 发布包](https://crates.io/crates/starry-fatfs/0.4.1-preview.2) 迁入，原作者为 Rafał Harabień 和 Yu Chen。`fs/fatfs/LICENSE` 保留了上游的版权声明和 MIT 许可全文。
+该组件从 [Starry-OS/rust-fatfs](https://github.com/Starry-OS/rust-fatfs) 的 [`starry-fatfs 0.4.1-preview.2` 发布包](https://crates.io/crates/starry-fatfs/0.4.1-preview.2) 迁入，原作者为 Rafał Harabień 和 Yu Chen。`components/fs/fatfs/LICENSE` 保留了上游的版权声明和 MIT 许可全文。
 
-`fs/axfs-backends/src/fat/` 负责将内核块设备和 VFS 节点接入同一套 FAT 实现。
+`components/fs/axfs-backends/src/fat/` 负责将内核块设备和 VFS 节点接入同一套 FAT 实现。
 
 - `SeekableDisk` 把 byte seek/read/write 转换为 region-bounded block I/O；
 - `SeekableDiskFlusher` 在 filesystem flush 时持久化 pending block；

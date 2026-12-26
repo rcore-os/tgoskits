@@ -3,7 +3,7 @@
 """
 INDUSTRIAL carpet for FastAPI 0.121.2 + uvicorn 0.38.0 + Pydantic 2.12.3.
 
-TARGET RUNTIME: musl-native CPython 3.14.3 on StarryOS, run as
+TARGET RUNTIME: musl-native CPython 3.14.3 on Starry, run as
     python3 /root/.../FastapiCarpet.py
 
 Two layers:

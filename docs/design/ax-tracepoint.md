@@ -2,7 +2,7 @@
 
 ## 问题
 
-迁移前，StarryOS 从 crates.io 使用 `ktracepoint 0.6.0`。该 crate 通过
+迁移前，Starry 从 crates.io 使用 `ktracepoint 0.6.0`。该 crate 通过
 `static-keys` 在运行中的内核文本上切换 tracepoint 快路径，因此每个 OS 宿主都必须
 提供写内核 text、指令缓存同步和跨 CPU 可见性能力。TGOSKits 已经拥有 tracepoint
 定义、tracefs 控制、perf/BPF callback 和 trace pipe 消费者，但核心事件定义仍由仓库外
@@ -17,12 +17,12 @@ malformed record panic/UB 边界。
 
 PR #1775 的提交 `ec879a74fa1b094c25e8ceda052a3fc3cc314a7e` 包含一个可独立提取的
 `ktracepoint` 组件版本：它用运行时原子 gate 代替 live text patching，并把 callback
-状态发布交给 OS 宿主。本设计把该组件提取到 `components/ax-tracepoint`，crate/package
-名改为 `ax-tracepoint`，Rust 导入名为 `ax_tracepoint`，并迁移当前 StarryOS 消费者。
+状态发布交给 OS 宿主。本设计把该组件提取到 `components/diagnostics/ax-tracepoint`，crate/package
+名改为 `ax-tracepoint`，Rust 导入名为 `ax_tracepoint`，并迁移当前 Starry 消费者。
 
 ## 用户与成功标准
 
-直接用户是 StarryOS tracefs、perf tracepoint、raw tracepoint/BPF 和仓库内定义静态事件
+直接用户是 Starry tracefs、perf tracepoint、raw tracepoint/BPF 和仓库内定义静态事件
 的内核模块。后续 ArceOS 或其它内核镜像也可以通过 `KernelTraceOps` 接入自己的状态
 registry 和 trace pipe。
 
@@ -134,7 +134,7 @@ rename，所有实际调用点同时迁移，不增加兼容 shim。
   record，Starry BPF adapter 不从共享引用构造可变切片。
 - filter 更新是事务性的：编译失败或空表达式记录错误，但不清除上一个有效 compiled
   filter；仅精确的 `0`（允许外围空白）清除 filter。
-- StarryOS 只通过 `KernelExtTracePoint::update` 修改 callback state，避免调用方忘记同步
+- Starry 只通过 `KernelExtTracePoint::update` 修改 callback state，避免调用方忘记同步
   gate。
 
 `KernelTraceOps::{read,write}_tracepoint_state` 对未知 ID 使用 `expect`，因为宏生成的

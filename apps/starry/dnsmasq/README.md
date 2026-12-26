@@ -1,7 +1,7 @@
-# dnsmasq - StarryOS DNS/DHCP/TFTP carpet
+# dnsmasq - Starry DNS/DHCP/TFTP carpet
 
 A carpet-level test of the [dnsmasq](https://thekelleys.org.uk/dnsmasq/doc.html) DNS
-forwarder and DHCP/TFTP server on StarryOS. An authoritative instance serves every DNS
+forwarder and DHCP/TFTP server on Starry. An authoritative instance serves every DNS
 record class, a forwarder plus upstream pair proves upstream forwarding, caching (including
 the live statistics dnsmasq dumps on `SIGUSR1`) and never-forward local zones, the DHCP
 server config surface is validated through the real config parser, the integrated TFTP
@@ -52,7 +52,7 @@ malformed-spec rejection) and its option registry.
 Live DHCP address assignment is not attempted. dnsmasq's Linux DHCP server opens an
 `AF_PACKET`/`SOCK_RAW` frame socket at `dhcp_init` (to place DHCP replies on the wire for
 clients that have no IP yet), and a DHCP client (`busybox udhcpc`) sends its `DHCPDISCOVER`
-the same way; the StarryOS packet-socket path is an ARP-only stub with no real frame TX/RX,
+the same way; the Starry packet-socket path is an ARP-only stub with no real frame TX/RX,
 so a lease cannot round-trip on this kernel. This is a kernel-side gap, not a config
 limitation - the full DHCP option/range surface is validated through the parser above.
 

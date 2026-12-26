@@ -24,4 +24,4 @@ NS16550、PL011 文件结构以及运行期 `set_config()` 不属于本次修改
 
 ## 验证
 
-最低层回归使用模拟寄存器永久保持 `UARTFR.BUSY`，验证调用在固定预算后返回 `ConfigError::Timeout`，并验证 `UARTCR` 与调用前逐位一致。集成验证覆盖 some-serial 单元测试、someboot 编译检查，以及 AArch64 上 ArceOS、StarryOS 和 Axvisor 的启动路径。
+最低层回归使用模拟寄存器永久保持 `UARTFR.BUSY`，验证调用在固定预算后返回 `ConfigError::Timeout`，并验证 `UARTCR` 与调用前逐位一致。集成验证覆盖 some-serial 单元测试、someboot 编译检查，以及 AArch64 上 ArceOS、Starry 和 Axvisor 的启动路径。

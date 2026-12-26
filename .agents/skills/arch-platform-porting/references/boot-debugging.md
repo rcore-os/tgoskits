@@ -8,7 +8,7 @@
 `apps/starry/nixos/flake.nix` 的 `mkRootfs` 生成 `/init` 链接；块根默认候选
 不包含该路径，NixOS 的 `qemu-x86_64.toml` 必须通过 `cmdline = "init=/init"`
 显式选择它。普通应用由 `ostool` 在 ESP 写入 `EFI/BOOT/cmdline.txt`，
-独立 `test-suit/starryos/nixos/launch-vm.py::prepare_launch_plan()` 也从共享配置
+独立 `tests/system/starry/nixos/launch-vm.py::prepare_launch_plan()` 也从共享配置
 读取该字段并写入自己的 ESP；`someboot::source::efi::payload::load_efi_payload()` 在没有
 UEFI load options 时读取该文件。排查候选入口 panic 时先检查实际 ESP
 及 `init_options()` 收到的参数，不给所有块根添加 NixOS 专用默认路径。
@@ -46,17 +46,17 @@ QEMU `hostfwd` 发 `GET /api/v1/ota/status` 才能证明客户端可访问。
 `BOOTX64.PREVIOUS.EFI`，两种安装都需要外部启动介质。没有同网卡 TCP4
 服务绑定时观察 `ota_direct_unavailable`，服务端启动功能仍可使用。
 
-本文件记录 LoongArch 动态统一可扩展固件接口平台启动、someboot 对称多处理、StarryOS 测试和 Axvisor LoongArch 虚拟化扩展 QEMU 冒烟测试的项目经验。
+本文件记录 LoongArch 动态统一可扩展固件接口平台启动、someboot 对称多处理、Starry 测试和 Axvisor LoongArch 虚拟化扩展 QEMU 冒烟测试的项目经验。
 
 ## D3 外置 UEFI 栈无人值守启动
 
-当前版本 D3 CI 检查在 `.github/ci/checks/axvisor.toml` 中保持注释；旧 CI 环境没有登记 D3 板卡，启用后会因板卡申请返回 HTTP 404，须待板卡服务迁移并确认可用后启用。在此之前，D3 验收只能按 [D3 test suite](../../../../test-suit/axvisor/board/tianhong-minipc-d3/README.md) 的构建与运行命令手动执行，历史记录不能替代本版 `test pass!`。
+当前版本 D3 CI 检查在 `.github/ci/checks/axvisor.toml` 中保持注释；旧 CI 环境没有登记 D3 板卡，启用后会因板卡申请返回 HTTP 404，须待板卡服务迁移并确认可用后启用。在此之前，D3 验收只能按 [D3 test suite](../../../../tests/system/axvisor/board/tianhong-minipc-d3/README.md) 的构建与运行命令手动执行，历史记录不能替代本版 `test pass!`。
 
 D3 若固件只提供 UNDI/NII，不先识别缺失的 DPC、SNP、MNP、ARP、IP4、UDP4、DHCP4 或 TCP 协议，就不能把“无网卡”归因于 Realtek NII。
 
 自动入口使用 `edk2-stable202502` 提交 `fbe0805b2091393406952e84724188f8c1941837` 的 pinned Shell，`PcdShellDefaultDelay=0`；`EFI/BOOT/BOOTX64.EFI` 是该 Shell，同目录 `startup.nsh` 优先执行。脚本从 `%homefilesystem%` 显式选择并校验启动卷，再进入 `EFI/D3NET`，不依赖固定 `FS0` 或其他 ESP。
 
-启动顺序是 RNG、Hash2、DPC、SNP、MNP、ARP、IP4、UDP4、DHCP4、TCP，最后 `connect -r`，以 `no-report` 运行 `load-network.nsh`，再链式执行原 `EFI/AXLOADER/LAUNCHER.EFI`。`no-report` 不依赖日志写入；装配器不创建或重置 A/B 与 `STATE`，自动入口也不能改变其字节。详细装配见 [D3 bootstrap](../../../../bootloader/axloader/scripts/d3-uefi-bootstrap/README.md)，板卡 suite 与验证边界见 [D3 test suite](../../../../test-suit/axvisor/board/tianhong-minipc-d3/README.md)。
+启动顺序是 RNG、Hash2、DPC、SNP、MNP、ARP、IP4、UDP4、DHCP4、TCP，最后 `connect -r`，以 `no-report` 运行 `load-network.nsh`，再链式执行原 `EFI/AXLOADER/LAUNCHER.EFI`。`no-report` 不依赖日志写入；装配器不创建或重置 A/B 与 `STATE`，自动入口也不能改变其字节。详细装配见 [D3 bootstrap](../../../../boot/axloader/scripts/d3-uefi-bootstrap/README.md)，板卡 suite 与验证边界见 [D3 test suite](../../../../tests/system/axvisor/board/tianhong-minipc-d3/README.md)。
 
 QEMU 真实 FAT 零输入已观察到启动卷 `FS1`、10 个驱动、原 launcher、`loader_net_ready` 和 `device_listening`；缺 RNG 时停在 launcher 前，空驱动目录直接运行无参 `load-network.nsh` 返回 `0xE` 且无语法错误，A/B/STATE 哈希不变。自动入口也已安装到同一 OSTOOLBOOT USB，保留 `BOOTX64.PREVIOUS.EFI` 并完成 `sync` 后卸载；历史实机记录显示 D3 已完成自动入口到 AxVisor 入口，但这只证明启动链，不替代本版 Linux guest 验收。
 
@@ -68,17 +68,17 @@ QEMU 真实 FAT 零输入已观察到启动卷 `FS1`、10 个驱动、原 launch
 
 SVM 当前对 guest 隐藏 MTRR、EXTAPIC 和 IBS。`setup_msr_bitmap()` 拦截 `0xfe`、`0x2ff` 与 `0x200..=0x26f`，`handle_unsupported_mtrr_msr()` 注入 `#GP Some(0)` 且不推进 RIP，不向宿主透传或伪造 MTRR；`handle_cpuid()` 隐藏 CPUID.1 EDX MTRR 及 `0x8000_0001` ECX EXTAPIC/IBS，标准 APIC/PAT 保持。`x86_vlapic` 尚无 EILVT，因此 AMD IBS/MTRR 虚拟化和完整 AML 不在支持范围，VMX 路径不变。
 
-2026-11-26 连续两轮正式 case 均由 ostool relay 自动停电/上电冷启动，无人工操作且未改代码；两轮退出码均为 0、全部 groups 通过，BusyBox 输出 `test pass!` 后进入 `~#`，TSC 正常。第一轮 session `3cc01f10-8fc7-439f-ae59-a744514eadb0`、端到端 163.05 秒；第二轮 session `9bebb339-3cc8-44e2-9cd5-eaaaed79fa62`、端到端 63.80 秒。两轮 kernel SHA-256 同为 `324370754f2e374324ea845c2dc3bb94ce8c81ba6c7ab1c6bfa153beb1837466`；端到端时间包含串口身份绑定等待，不是 Linux 启动性能。这些 Session、时间与 SHA-256 只证明迁移前的历史运行，不能当作本版通过。当时远端 GitHub Actions 未执行，21 组 axvm clippy 与 `cargo fmt` 也只属于历史静态记录；本版仍需重新执行受影响的构建、静态检查，并按 [D3 test suite](../../../../test-suit/axvisor/board/tianhong-minipc-d3/README.md) 的手动入口在当前提交取得 `test pass!`。
+2026-11-26 连续两轮正式 case 均由 ostool relay 自动停电/上电冷启动，无人工操作且未改代码；两轮退出码均为 0、全部 groups 通过，BusyBox 输出 `test pass!` 后进入 `~#`，TSC 正常。第一轮 session `3cc01f10-8fc7-439f-ae59-a744514eadb0`、端到端 163.05 秒；第二轮 session `9bebb339-3cc8-44e2-9cd5-eaaaed79fa62`、端到端 63.80 秒。两轮 kernel SHA-256 同为 `324370754f2e374324ea845c2dc3bb94ce8c81ba6c7ab1c6bfa153beb1837466`；端到端时间包含串口身份绑定等待，不是 Linux 启动性能。这些 Session、时间与 SHA-256 只证明迁移前的历史运行，不能当作本版通过。当时远端 GitHub Actions 未执行，21 组 axvm clippy 与 `cargo fmt` 也只属于历史静态记录；本版仍需重新执行受影响的构建、静态检查，并按 [D3 test suite](../../../../tests/system/axvisor/board/tianhong-minipc-d3/README.md) 的手动入口在当前提交取得 `test pass!`。
 
 ## 分层映射
 
 | 层 | 常见文件 | 必须一致的内容 |
 | --- | --- | --- |
-| 目标规格 | `scripts/targets/**/<triple>.json` | 二进制接口、软浮点、重定位模型、链接器、内核恐慌、标准库或 musl 支持 |
-| 构建编排 | `scripts/axbuild/src/{build.rs,context,test/qemu.rs,*}` | 体系结构到目标映射、功能、统一可扩展固件接口模式、QEMU 命令、根文件系统映像 |
-| 测试数据 | `test-suit/{arceos,starryos,axvisor}/**` | 运行与构建 TOML、匹配规则、处理器数量、固件模式 |
-| 启动加载器 | `platforms/someboot/src/**` | 入口二进制接口、重定位、内存映射、分页、陷阱、对称多处理、电源 |
-| 处理器运行时 | `components/axcpu/src/arch/<arch>/**` | 陷阱帧布局、上下文切换、浮点或向量、用户返回、页表格式和地址转换缓存语义 |
+| 目标规格 | `tools/targets/**/<triple>.json` | 二进制接口、软浮点、重定位模型、链接器、内核恐慌、标准库或 musl 支持 |
+| 构建编排 | `tools/axbuild/src/{build.rs,context,test/qemu.rs,*}` | 体系结构到目标映射、功能、统一可扩展固件接口模式、QEMU 命令、根文件系统映像 |
+| 测试数据 | `tests/system/{arceos,starry,axvisor}/**` | 运行与构建 TOML、匹配规则、处理器数量、固件模式 |
+| 启动加载器 | `boot/someboot/src/**` | 入口二进制接口、重定位、内存映射、分页、陷阱、对称多处理、电源 |
+| 处理器运行时 | `components/arch/ax-cpu/src/arch/<arch>/**` | 陷阱帧布局、上下文切换、浮点或向量、用户返回、页表格式和地址转换缓存语义 |
 | 动态平台 | `platforms/{axplat-dyn,somehal}/**` | 从固件取得的运行时内存、中断、定时器和电源事实 |
 | 驱动 | `drivers/**`、`patches/virtio-drivers/**` | 设备资源映射、直接内存访问、外围部件互连总线命令位、虚拟输入输出传输 |
 
@@ -145,8 +145,8 @@ ROC 部署固件会在交接时追加自身控制 DTB 的参数，控制 DTB 中
 ## 机器人单客户机交互
 
 真机 CI 的 UART6 配置和运行包放置见源码路径
-`test-suit/axvisor/board/orangepi-5-plus/robot/README.md`。AxVisor + Linux、AxVisor +
-StarryOS 和原生 StarryOS 都让感知所在系统通过 `/dev/ttyS6` 控制执行器；双客户机由
+`tests/system/axvisor/board/orangepi-5-plus/robot/README.md`。AxVisor + Linux、AxVisor +
+Starry 和原生 Starry 都让感知所在系统通过 `/dev/ttyS6` 控制执行器；双客户机由
 Zephyr 持有 UART6。UART6 板卡启动时使用自动用例中的同一组 U-Boot 初始化命令。
 单客户机的 VirtIO 根盘由宿主持有，客户机 DT 需要 UART6 的 pinctrl 和 GPIO 等依赖。
 使用 `--pick-park` 验证两个性能窗口、模拟抓取、收臂反馈、停车和程序退出。
@@ -162,35 +162,35 @@ USB 控制器可能呈现 USB 串口节点，但不使用 SoC UART6 `/dev/ttyS6`
 
 人工入口分别见
 [Linux 机器人说明](../../../../apps/axvisor/normal/board-ballpick-robot/robot-real-linux/README.md) 和
-[StarryOS 机器人说明](../../../../apps/axvisor/normal/board-ballpick-robot/robot-real-starry/README.md)。
+[Starry 机器人说明](../../../../apps/axvisor/normal/board-ballpick-robot/robot-real-starry/README.md)。
 从仓库根目录直接指定各应用的宿主构建配置和 `configs/uboot-shell.toml`，并显式传入
 `--board-type <板卡类型> --server <服务地址> --port <端口>`。
 交互配置保留自动用例的 `cmdline`，不注入客户机命令、不设置会话总超时或结果匹配；
 自动入口仍由 `smoke/board-*.toml` 执行，并由 AxVisor Nightly 注册。
 
-Linux 和 StarryOS 单客户机交互启动通过 `/usr/bin/setsid --fork --wait --ctty /bin/sh -i`
+Linux 和 Starry 单客户机交互启动通过 `/usr/bin/setsid --fork --wait --ctty /bin/sh -i`
 建立控制终端：`--fork` 创建会话首进程，`--ctty` 取得继承的 console，`--wait`
 保持 PID 1 等待子会话。只从 `init=/bin/sh` 继承 `/dev/console` 不会自动建立终端
 前台进程组；回显 `^C` 不证明应用收到 SIGINT。验证退出时应实际发送 Ctrl+C，
 确认前台进程退出并返回可交互 Shell，再执行 `sync`。
 
 双客户机 `aka-starry-shell/configs/starry-smp1.toml` 也通过相同的 `setsid` 参数建立
-StarryOS 控制终端。其 `/usr/bin/setsid` 必须位于独立客户机根盘内部；
+Starry 控制终端。其 `/usr/bin/setsid` 必须位于独立客户机根盘内部；
 宿主或原生 Linux 上的工具不能代替该依赖。Zephyr 的执行器串口使用分配给该客户机的 UART6。
 
 两个应用默认 `board_type = "BallPick-Robot"`，宿主使用 `/dev/mmcblk0p2`，
 客户机通过 `virtio-blk` 挂载自己的 ext4 镜像，Linux 根设备为 `/dev/vda`，
-StarryOS 的 `RootSpec` 使用 `root=/dev/sda` 选择第一块盘，不能直接套用 Linux VirtIO 设备名。
-Linux 和 StarryOS 分别复用 `/guest/rootfs-aarch64-orangepi-jammy-0.img` 与
+Starry 的 `RootSpec` 使用 `root=/dev/sda` 选择第一块盘，不能直接套用 Linux VirtIO 设备名。
+Linux 和 Starry 分别复用 `/guest/rootfs-aarch64-orangepi-jammy-0.img` 与
 `/guest/rootfs-aarch64-orangepi-jammy-1.img`，运行包部署步骤见各应用 README。
 `devices.disabled` 必须排除 `/mmc@fe2c0000`、`/mmc@fe2e0000`，让物理存储继续归宿主所有；
 不能只改 `root=` 而继续直通根盘控制器，也不能同时 loop 挂载正在运行的客户机镜像。
-StarryOS 客户机构建需启用 `ax-driver/virtio-blk`，机器人程序、模型、标定和 `setsid`
+Starry 客户机构建需启用 `ax-driver/virtio-blk`，机器人程序、模型、标定和 `setsid`
 必须位于客户机镜像内，宿主同名文件不能替代。更换板卡时先核对根设备与资源文件。
 Linux 启动参数保留 `clk_ignore_unused`，避免关闭宿主 eMMC 镜像后端仍依赖的时钟。
 Linux 内核使用板端 `/guest/linux/orangepi-5-plus`，挂载独立 ext4 根，不加载
-只启动 BusyBox 的 initramfs。StarryOS 的 `guest.toml` 引用工作区生成的
-`target/aarch64-unknown-none-softfloat/release/starryos.bin`，须先执行：
+只启动 BusyBox 的 initramfs。Starry 的 `guest.toml` 引用工作区生成的
+`target/aarch64-unknown-none-softfloat/release/starry.bin`，须先执行：
 
 ```bash
 cargo xtask starry build --config apps/axvisor/normal/board-ballpick-robot/robot-real-starry/configs/starry-guest-build.toml --smp 1
@@ -198,11 +198,11 @@ cargo xtask starry build --config apps/axvisor/normal/board-ballpick-robot/robot
 
 上述构建是交互启动的前置步骤。自动 `app board` 入口由相邻的
 `smoke/guest-builds.toml` 通过 `host_prepare` 执行同一构建，失败时不得继续打包宿主，
-不能依赖其他 CI 任务留下的 `starryos.bin`。
+不能依赖其他 CI 任务留下的 `starry.bin`。
 
 USB 单客户机使用默认宿主设备树，不附加 UART6 叠加层、不执行 UART6 寄存器初始化。
 `guest_type = "passthrough"` 与空 `devices.passthrough` 选择默认设备基线，保留
-USB、NPU 及其依赖，再显式排除两个 MMC 控制器；StarryOS 继续显式排除 PCI 主桥。物理串口和机器中断
+USB、NPU 及其依赖，再显式排除两个 MMC 控制器；Starry 继续显式排除 PCI 主桥。物理串口和机器中断
 provider 仍由宿主设备保护策略约束，不能为方便 USB 控制而显式分配宿主控制台。
 
 板端运行目录为 `/home/orangepi/robot/aka-rk3588-single`，使用 `bin/tennis`、
@@ -278,9 +278,9 @@ RISC-V H 扩展的异常探测由 `ax_cpu::capability::has_hypervisor_extension`
 ## AArch64 Axvisor 异常级 2 检查
 
 - `ax_cpu::virtualization::PerCpu` 替换当前物理处理器正在使用的 `VBAR_EL2` 时，先发布当前异常级宿主中断处理函数，再写入 `VBAR_EL2` 并执行指令同步屏障，随后更新 `HCR_EL2` 并再次执行指令同步屏障。否则异常可能观察到从未设计为同时生效的向量、处理函数和控制寄存器组合。当前异常级同步异常的内核恐慌报告至少包含 `ESR_EL2`、`FAR_EL2`、`ELR_EL2`、`SPSR_EL2` 和 `HCR_EL2`，以便把偶发宿主地址转换错误追溯到第一次无效访问，而不是只根据综合征分类。
-- 保持 `ax-hal/hv -> axplat-dyn/hv -> somehal/hv` 的平台交接链。AArch64 的 `ax-hal::KernelMmu` 在该模式选择 `ax_cpu::mmu::El2`，页表选择 `El2PagingMeta`，向量安装调用 `boot::El2::init_trap`。CPU 同时提供 EL1/EL2 类型，没有 `arm-el2` feature；不得恢复以全包 feature 改变 PTE 编码的方式。
-- 异常级 2 映像若编译了异常级 1 页表路径，`ax-mm` 可能看似成功初始化，却把新页表根写入 `TTBR1_EL1`。活动 `TTBR0_EL2` 仍指向 someboot 页表，第一次访问动态映射设备时就会错误或挂起。PhytiumPi 的典型停点是 `rdrive` 扁平设备树初始化消息后的第一次 GIC 分发器读取。
-- 确认运行时报告 `EL: 2`，检查 `ax-hal::KernelMmu`、页表元数据与向量安装均选择 EL2，并在插桩驱动前验证 `ioremap` 后的设备访问。
+- `axplat-dyn/hv` 同时启用 `somehal/hv` 和 `axplat-arch/hv`。AArch64 的 `ax_plat::arch::paging::KernelMmu` 在该模式选择 `ax_cpu::mmu::El2`，页表选择 `El2PagingMeta`，向量安装调用 `boot::El2::init_trap`。EL1 和 EL2 各用自己的页表项类型。
+- 官方后端在安装主从处理器的本地区域前核对 `CurrentEL`。启用 `hv` 时检查 EL2，其他配置检查 EL1。EL2 启动交接须建立非 VHE 模式。若安装返回 `UnsupportedHostLevel`，先核对平台入口切换的异常级和 `axplat-arch/hv` 设置，再检查运行时向量或页表。
+- 确认运行时报告 `EL: 2`，检查 `ax_plat::arch::paging::KernelMmu`、页表元数据与向量安装均选择 EL2，并在插桩驱动前验证 `ioremap` 后的设备访问。
 - Axvisor QEMU 和板卡用例独占处理器数量契约。测试请求必须丢弃交互快照中的 `smp`，否则陈旧 `tmp/axbuild/.axvisor.toml` 会静默缩小宿主。Phytium 客户机分配逻辑处理器 2 时会退回处理器 0，并可能停在第一次虚拟定时中断，即使虚拟处理器切换本身正确。
 
 ## AArch64 客户机启动内存缓存发布
@@ -299,14 +299,14 @@ VM reset 和 stop/start 复用 RAM，分配时的发布不能覆盖上一轮运�
 
 ## 动态统一可扩展固件接口平台
 
-StarryOS 的 x86_64 裸机产物是位置无关可执行映像，不带 QEMU 直接 ELF 加载所需的 Xen PVH note。若出现 `Error loading uncompressed kernel without PVH ELF Note`，说明尚未进入内核；随后出现的 shell check 未完成只是启动失败的结果。`apps/starry/mysql/qemu-x86_64*.toml`、`apps/starry/llvm22/qemu-x86_64.toml` 与 `apps/starry/memcached/qemu-x86_64.toml` 使用 `uefi = true`、`to_bin = true`，由项目运行器完成固件交接。该路径不使用 `-kernel`，因此也不能保留 QEMU 的 `-append` 参数；MySQL 配置由现有根文件系统发现机制选择唯一的 NVMe 根盘。不要通过调整 shell 成功匹配规则处理该加载错误。
+Starry 的 x86_64 裸机产物是位置无关可执行映像，不带 QEMU 直接 ELF 加载所需的 Xen PVH note。若出现 `Error loading uncompressed kernel without PVH ELF Note`，说明尚未进入内核；随后出现的 shell check 未完成只是启动失败的结果。`apps/starry/mysql/qemu-x86_64*.toml`、`apps/starry/llvm22/qemu-x86_64.toml` 与 `apps/starry/memcached/qemu-x86_64.toml` 使用 `uefi = true`、`to_bin = true`，由项目运行器完成固件交接。该路径不使用 `-kernel`，因此也不能保留 QEMU 的 `-append` 参数；MySQL 配置由现有根文件系统发现机制选择唯一的 NVMe 根盘。不要通过调整 shell 成功匹配规则处理该加载错误。
 
 将历史 Starry 应用迁入 `apps/starry` 时，同时核对当前 `qemu/system` 的装载方式。memcached 的 LoongArch 配置同样使用 `uefi = true`、`to_bin = true`，AArch64 与 RISC-V 保持直接二进制启动。应用只保留自身需要的 NVMe 和网络设备，避免继承无关的 USB 磁盘镜像依赖；协议测试必须在内核与服务启动后完成。
 
 - 动态平台表示平台事实由 `someboot`、`somehal` 和 `axplat-dyn` 从固件或运行时发现，不表示可以省略体系结构特定页表、陷阱、定时器、中断和电源代码。
 - 调试时分离页表阶段：`someboot` 负责启动页表和内存管理单元交接；`ax-cpu` 负责运行时第一阶段页表项与地址转换缓存；虚拟化组件负责第二阶段。三者可以使用 `page-table-generic` 执行通用操作，但该软件包不能选择活动体系结构。
 - 先对齐 x86_64 动态路径中的固件磁盘布局、`to_bin`、闪存或 OVMF 和交接预期。
-- 动态平台功能在 `ax-std`、`ax-hal`、`ax-driver`、axvm 和操作系统软件包间保持一致。部分 `plat-dyn` 功能常能编译，却在设备或内存初始化后失败。
+- 动态平台功能在 `ax-std`、`ax-runtime`、`ax-driver`、axvm 和操作系统软件包间保持一致。部分 `plat-dyn` 功能常能编译，却在设备或内存初始化后失败。
 - 标准库或 musl 目标优先从已知 Rust 目标派生 JSON，再最小调整二进制接口、链接器、重定位和软浮点。`none-softfloat` 通过不能证明 musl 或标准库二进制接口正确。
 - 优先使用运行时内存映射，少用板卡常量。`phys_to_virt` 等早期辅助函数必须适用于调用时所在阶段。
 
@@ -330,7 +330,7 @@ StarryOS 的 x86_64 裸机产物是位置无关可执行映像，不带 QEMU 直
 RISC-V 主核直接入口 `kernel_entry` 在目标启用 F 扩展时，先在汇编中开放
 `sstatus.FS` 并清零 `fcsr`，再进入 Rust。Linux kexec 可以在 `FS=Off` 时交接，
 而 RV64GC 早期 Rust（包括内存图的大小格式化）可在运行时初始化前执行浮点指令。
-冷启动通过不能证明这项入口契约。主 CI 通过 `platforms/someboot/tests/direct_boot_handoff_contract.rs`
+冷启动通过不能证明这项入口契约。主 CI 通过 `boot/someboot/tests/direct_boot_handoff_contract.rs`
 的反汇编契约测试验证 `kernel_entry` 在进入 Rust 前完成 `sstatus.FS` 使能与 `fcsr` 清零；需要端到端手工验证 Linux kexec 交接时，使用 [apps/starry/linux-kexec](../../../../apps/starry/linux-kexec/README.md)。
 
 ### 启动资源和逐处理器状态的所有权
@@ -340,6 +340,10 @@ RISC-V 主核直接入口 `kernel_entry` 在目标启用 F 扩展时，先在汇
 排查外部初始内存文件系统归还时，先区分 `mem::complete_boot_takeover()` 在分配器初始化前释放的旧阶段内存和解包后的归档页。归档页移交有三种终态：待移交只由唯一的 `InitramfsReclaim` 凭证持有，尚未提交时 `reclaimed_initramfs()` 返回 `None`；分配器返回非零管理量后，`complete()` 一次性消费凭证，退役原资源池分配成功才记录 `Transferred` 回执（区间与管理量）并使 `reclaimed_initramfs()` 返回该区间；退役时发现先前已验证的分配记录缺失属于不可恢复的内部不变量失败，返回错误且不记录终态或成功回执，启动方不得继续。整段留在接收方保留容量内时，`from_pages()` 退役原分配并记录 `ReturnedToPool`，公开回执仍为 `None`；`archive_tail()` 或该退役操作发现记录缺失同样按内部不变量失败中止，不记录 `Retained`。分配器拒绝、`retain()` 或丢弃凭证记录 `Retained`，原资源池分配保持存活且不退役。该启动阶段只尝试一次，不重试，也没有从存活资源池记录重建凭证的入口；保留记录用于追踪归属、阻止复用并作为存活分配进入下一次交接，不是重试凭证。若日志显示 `host initramfs pages retained`，检查保留容量、分配记录和分配器错误，不要把这些页再次加入堆。`host initramfs returned to resource arena` 表示整段已归还资源池但未向普通分配器发布回执；`host initramfs reclaimed` 记录管理量与转移区间大小。验证边界必须区分：somehal 宿主测试以真实 `BootResourceArena` 夹具验证资源池归还、普通分配器接纳后的退役与回执、拒收后保留及已验证记录缺失时不发布终态；隔离的 buddy-slab 分配器测试只证明分配器接纳后能重新分配和复用；QEMU axloader 交接用例的 `HANDOFF_INITRAMFS_RECLAIM_PASSED` 证明该 QEMU 路径的真实接管和写读；EFI 固件路径尚未通过，这些结果都不能标为 EFI 固件验证。
 
 主核跳转到 `__someboot_main` 后，`somehal` 使用预留区域直接调用 `ax_percpu::initialize_layout()`，随后 someboot 冻结逐处理器数量和启动记录。在启动任何次核前，主核补齐 `PerCpuMeta` 的页表根并清理对应记录的缓存。次核读取物理启动记录并开启分页，从 `__someboot_secondary` 进入 somehal 的握手，再绑定逐处理器区域和内核页表。
+
+使用动态平台的最终二进制通过 `axplat_dyn::entry!(primary, secondary)` 绑定入口。主核回调接收 `ax_plat::boot::PrimaryBoot`，次核回调接收 `SecondaryBoot`。动态平台未启用对称多处理时可省略次核回调。动态平台继续负责移交早期控制台、启动资源和启动内存，完成后才调用主核回调。内核通过 `ax_plat::boot` 查询启动信息和领取初始内存文件系统，通过 `ax_plat::mem` 查询启动栈与内存映射。资源池操作保留在动态平台，由需要装载下一阶段的二进制显式调用。
+
+主核和从核凭证都绑定到创建凭证的处理器。排查早期停顿时，先核对本地存储与逻辑编号，再检查异常向量和 `InitIf` 早期钩子返回时的计数器读数。运行时此时在本地中断关闭的条件下调用一次 `ax_time::init_scheduler_clock`。平台只负责开启硬件计数器。不要在平台重复初始化调度时钟，或在后期钩子中提前开放中断。
 
 ### 早期串口的资源登记与重定位
 
@@ -381,7 +385,7 @@ axloader 验证和装载 ELF，并在启动服务仍可用时调用 `efi_pe_entr
 载荷准备、静态资源准备、退出前失败回收和退出循环。RISC-V 在同一张候选内存图上
 完成 Sv39 地址范围和页表预算预检。
 
-`components/efi-boot` 提供 EFI 启动服务上下文、协议借用、配置表、载荷读取、
+`boot/efi-boot` 提供 EFI 启动服务上下文、协议借用、配置表、载荷读取、
 运行时服务和镜像调用 ABI。其 `publish` 模块向 UEFI 加载器提供 LoadOptions、
 Linux LoadFile2 与退出通知。someboot 的 `source::efi` 把这些能力接入内核，
 集中管理控制台、载荷、内存图、退出启动服务和运行时映射。各架构的 EFI 入口、
@@ -412,7 +416,7 @@ RISC-V EFI 在退出启动服务前确认启动 hart 对应逻辑 CPU 0；没有
 `EFI_COMPROMISED_DATA`，在 `efi_pe_entry` 对照 `sp` 与设备树物理范围。
 部分固件的启动栈紧邻设备树。axloader 自重定位后切到映像内的 128 KiB 栈，
 仅在返回固件时恢复原栈。
-两个内核的构建配置位于 `bootloader/axloader/test-payloads/`，
+两个内核的构建配置位于 `boot/axloader/test-payloads/`，
 由 axloader 测试入口读取 ArceOS 构建返回的 ELF 路径。
 EDK II 从 ESP 加载 `EFI/BOOT/BOOTRISCV64.EFI`，axloader 读取同目录下的
 `kernel.elf`。检查各运行目录的 `serial.log`，对照 `elf_loaded` 与内核
@@ -463,7 +467,7 @@ FDT 静态 `reg` 中长度为零的元组是空占位，不占用 RAM；非空�
 并与已有内存图合并，容量以最终描述符计。`no-map` 排除区仍独立检查，普通保留区不会把相邻的
 排除区之间的地址变成 `no-map` 页。统一内存清单记录完整的 `no-map` 区间，包括原始清单的空洞，使平台固定 RAM 和 MMIO 补齐条目时保留这些排除区。
 检查运行期物理内存清单时，一段 RAM 中的 128 个独立排除区可留下 129 个片段。
-`axplat-dyn` 和 `ax-hal` 的容量按裁剪后的内存图及平台固定 RAM、MMIO 边界计算。
+`axplat-dyn` 和 `ax-runtime` 的容量按裁剪后的内存图及平台固定 RAM、MMIO 边界计算。
 直接启动的 `/memory/reg` 同样可能包含 U-Boot 未使用的 RAM bank，
 `append_fdt_ram()` 通过 `fdt_ram()` 读取内存段，跳过空范围和溢出的区间；
 启动内存规划在建立页表前扣除 `no-map` 页。
@@ -490,7 +494,7 @@ BUSY/TXFF，且 entry/exit 仍增长，先核对重复初始化及发送使能�
 
 ## AArch64 Linux Image 装载范围
 
-AArch64 的 `_head` 必须用 `__kernel_code_end - _head` 填写 Linux `Image` 头的 `image_size`，让内核段覆盖 `.bss`、CPU0 启动栈和页对齐末端。Linux arm64 kexec 把 initrd 放在 `kernel + image_size`；若该字段像基线一样止于 `_edata`，initrd 会落入新内核的 BSS 或启动栈，接收端在建立内存图时冲突。`__kernel_code_end` 由 `platforms/someboot/src/ld/bss.ld` 在 `.bss` 的 CPU0 栈和页对齐之后定义，字段位于 `platforms/someboot/src/arch/aarch64/head.rs`，与 Linux `arch/arm64/kernel/image.h` 的 `_end - _text` 内核大小约定一致。主 CI 通过 `platforms/someboot/tests/direct_boot_handoff_contract.rs` 与 `scripts/axbuild/src/starry/build.rs` 中的 `validate_aarch64_image_artifact()` 自动校验该头部契约。
+AArch64 的 `_head` 必须用 `__kernel_code_end - _head` 填写 Linux `Image` 头的 `image_size`，让内核段覆盖 `.bss`、CPU0 启动栈和页对齐末端。Linux arm64 kexec 把 initrd 放在 `kernel + image_size`；若该字段像基线一样止于 `_edata`，initrd 会落入新内核的 BSS 或启动栈，接收端在建立内存图时冲突。`__kernel_code_end` 由 `boot/someboot/src/ld/bss.ld` 在 `.bss` 的 CPU0 栈和页对齐之后定义，字段位于 `boot/someboot/src/arch/aarch64/head.rs`，与 Linux `arch/arm64/kernel/image.h` 的 `_end - _text` 内核大小约定一致。主 CI 通过 `boot/someboot/tests/direct_boot_handoff_contract.rs` 与 `tools/axbuild/src/starry/build.rs` 中的 `validate_aarch64_image_artifact()` 自动校验该头部契约。
 
 ## GICv3 ITS 挂起表
 
@@ -506,7 +510,7 @@ SMP4、ITS、NVMe 测试停滞时，先采样各核调用栈和实际中断标�
 
 ## LoongArch EFI 继承记录的运行时内存
 
-原生 EFI 入口在 `SetVirtualAddressMap` 成功后通过内核 DMW 发布 EFI 系统表，并归一化仍有效的表存储指针。EFI 函数入口沿用固件转换所得地址。StarryOS 的 LoongArch `qemu/openrc` 在内核初始化时调用 EFI `GetTime`，可用于验证离开固件恒等映射后仍能读取运行时服务表。
+原生 EFI 入口在 `SetVirtualAddressMap` 成功后通过内核 DMW 发布 EFI 系统表，并归一化仍有效的表存储指针。EFI 函数入口沿用固件转换所得地址。Starry 的 LoongArch `qemu/openrc` 在内核初始化时调用 EFI `GetTime`，可用于验证离开固件恒等映射后仍能读取运行时服务表。
 
 LoongArch 固件通过硬件 DMW 访问缓存 RAM 和设备窗口。DMW 按窗口选择缓存类型和特权级，访问时绕过页表。清单中的 RO、XP 和 `no-map` 约束软件创建的映射与分配，无法为整个 DMW 提供逐页访问保护。发布 v4 继承记录时，将缓存固件运行时 RAM 编码为 `RESERVED`，将设备窗口编码为 `MMIO`。两类区间继续排除在回收分配之外。接收端通过保留的 DTB 重新应用 `no-map`。排查 `efi_handoff_seal_failed` 时，在串口按顺序确认 `ready_to_handoff`、`runtime_handoff_devices_stopped` 和目标内核输出，并检查运行时描述符能否保留原有 DMW 缓存策略。
 
@@ -580,9 +584,9 @@ IMSIC 文件，再打开外部中断输入。中断入口按已选后端完成�
 状态并接管同一台 UART。独立启动 UART 时，`startup()` 按固件波特率提示或默认
 115200、8-N-1 配置线路。
 
-### StarryOS 原生启动
+### Starry 原生启动
 
-`test-suit/starryos/board/bananapi-k3/boot/board-bananapi-k3.toml` 省略 `dtb_file`，由
+`tests/system/starry/board/bananapi-k3/boot/board-bananapi-k3.toml` 省略 `dtb_file`，由
 `ostool-server` 提供租用板卡的设备树。服务端的 BPI-SM10 设备树应保留 16 核拓扑，
 UART0 节点 `/soc/serial@d4017000` 的 `interrupts = <42 4>`（电平高），
 `interrupt-parent` 指向 `0xe0804000` 的监管者 APLIC。
@@ -604,10 +608,10 @@ cargo xtask starry test board --board bananapi-k3 --server <板卡服务地址> 
 
 ## RK3576 ROCK 4D 板卡
 
-维护中的 ROCK 4D 使用仓库设备树和能通过板卡运行器加载 StarryOS 映像及设备树的 U-Boot 固件。固件必须实现设备树声明的 PSCI 1.0 `smc`，否则即使映像和处理器拓扑正确也无法释放次处理器。
+维护中的 ROCK 4D 使用仓库设备树和能通过板卡运行器加载 Starry 映像及设备树的 U-Boot 固件。固件必须实现设备树声明的 PSCI 1.0 `smc`，否则即使映像和处理器拓扑正确也无法释放次处理器。
 
-- 使用 `os/StarryOS/configs/board/rock-4d.dtb`，根兼容为 `radxa,rock-4d` 和 `rockchip,rk3576`。不得静默换成其他 RK3576 板卡的 U-Boot 驻留设备树。
-- 控制台为 `serial0`，UART0 地址 `0x2ad4_0000`，波特率 1,500,000，8-N-1。本地模板 `os/StarryOS/configs/board/rock-4d-uboot.toml` 使用 `/dev/ttyUSB0`；转接器枚举变化时只调整宿主串口路径。
+- 使用 `platforms/axplat-dyn/boards/rock-4d/hardware/starry.dtb`，根兼容为 `radxa,rock-4d` 和 `rockchip,rk3576`。不得静默换成其他 RK3576 板卡的 U-Boot 驻留设备树。
+- 控制台为 `serial0`，UART0 地址 `0x2ad4_0000`，波特率 1,500,000，8-N-1。本地模板 `platforms/axplat-dyn/boards/rock-4d/boot/rock-4d-uboot.toml` 使用 `/dev/ttyUSB0`；转接器枚举变化时只调整宿主串口路径。
 - 设备树描述八个 PSCI 处理器：Cortex-A53 MPIDR `0x0..0x3`，Cortex-A72 MPIDR `0x100..0x103`。硬件标识与连续逻辑索引分离。维护中的单处理器和八处理器启动均已验证。
 - GICv2 处理器目标位是固件或控制器接口标识，不是逻辑索引。逐处理器初始化扫描 32 个私有 `GICD_ITARGETSR` 字节，把唯一单位置位掩码记录到共享路由表，供共享外设中断亲和性、AxVM 分配物理中断和软件生成中断使用。只有 `GICD_TYPER.CPUNumber` 明确为单处理器且目标寄存器读零写忽略时，零掩码才有效；运行时处理器上限不足以证明。此时不改共享外设中断目标，软件生成中断使用自身过滤。找不到唯一目标位时，多处理器发现失败。
 - AArch64 QEMU 保留 DTB GICv2 四核启动回归。`cargo xtask arceos test qemu --arch aarch64 --test-group rust --test-case task-ipi` 使用 EFI ACPI GICv2 四核，验证各核定时器回调、自身软件生成中断和定向跨核回调。GICv2 单处理器读零写忽略路由由独立单元回归验证。
@@ -638,7 +642,7 @@ cargo xtask starry test board \
 cargo xtask starry board \
   --preset rock-4d \
   --smp 8 \
-  --board-config os/StarryOS/configs/board/rock-4d-board.toml \
+  --board-config platforms/axplat-dyn/boards/rock-4d/starry/rock-4d-board.toml \
   -b Rock-4D
 ```
 
@@ -663,13 +667,13 @@ cargo xtask starry board \
 - 逻辑处理器标识与固件标识分离，LoongArch 固件标识不保证是连续数组索引。
 - 顺序不确定时对照本地 Linux LoongArch 代码，重点检查直接映射窗口、控制与状态寄存器写入、地址转换缓存填充向量、异常入口、多处理器参数交接和缓存屏障。
 
-## StarryOS LoongArch64 应用启动
+## Starry LoongArch64 应用启动
 
-在 LoongArch64 上运行 StarryOS QEMU 应用时，先确认运行器是否需要传递宿主提供的 `initramfs` 或内核命令行。只要携带其中一项，当前 Ostool 就需要通过 UEFI 交接。以 [py-tui 的 QEMU 配置](../../../../apps/starry/py-tui/qemu-loongarch64.toml)为例，`uefi = true` 选择固件启动，`to_bin = true` 让构建器准备二进制镜像。单独开启 `to_bin` 不会启用固件交接。
+在 LoongArch64 上运行 Starry QEMU 应用时，先确认运行器是否需要传递宿主提供的 `initramfs` 或内核命令行。只要携带其中一项，当前 Ostool 就需要通过 UEFI 交接。以 [py-tui 的 QEMU 配置](../../../../apps/starry/py-tui/qemu-loongarch64.toml)为例，`uefi = true` 选择固件启动，`to_bin = true` 让构建器准备二进制镜像。单独开启 `to_bin` 不会启用固件交接。
 
-即使应用使用 NVMe 上的 Alpine 根文件系统，启动时仍可能需要 `initramfs`。[StarryOS 应用运行器](../../../../scripts/axbuild/src/starry/mod.rs)在 `run_qemu_artifact()` 中调用 [`append_backtrace_map()`](../../../../scripts/axbuild/src/execution/qemu/host_initramfs.rs)，将构建生成的内核回溯符号文件 `starryos.axbt` 和可用的 `starryos.axks` 加入归档。如果应用没有提供归档，构建器会为这些文件创建一份。因此，仅查看应用目录中是否有 `host-initramfs.toml` 无法判断能否直接启动。
+即使应用使用 NVMe 上的 Alpine 根文件系统，启动时仍可能需要 `initramfs`。[Starry 应用运行器](../../../../tools/axbuild/src/starry/mod.rs)在 `run_qemu_artifact()` 中调用 [`append_backtrace_map()`](../../../../tools/axbuild/src/execution/qemu/host_initramfs.rs)，将构建生成的内核回溯符号文件 `starry.axbt` 和可用的 `starry.axks` 加入归档。如果应用没有提供归档，构建器会为这些文件创建一份。因此，仅查看应用目录中是否有 `host-initramfs.toml` 无法判断能否直接启动。
 
-若出现 `direct QEMU host initramfs/cmdline handoff is unsupported for LoongArch64`，运行器在启动内核前就已拒绝直接加载。先核对实际选中的 QEMU 配置和日志中的 `host initramfs` 路径。使用 UEFI 时，Ostool 将镜像放在 EFI 系统分区的 `EFI/BOOT/BOOTLOONGARCH64.EFI`，并将归档放在同目录下的 `initramfs.cpio`。[someboot](../../../../platforms/someboot/src/efi_stub/mod.rs) 输出 `UEFI host initramfs loaded` 表示已读入归档，接下来还要检查应用是否运行成功。
+若出现 `direct QEMU host initramfs/cmdline handoff is unsupported for LoongArch64`，运行器在启动内核前就已拒绝直接加载。先核对实际选中的 QEMU 配置和日志中的 `host initramfs` 路径。使用 UEFI 时，Ostool 将镜像放在 EFI 系统分区的 `EFI/BOOT/BOOTLOONGARCH64.EFI`，并将归档放在同目录下的 `initramfs.cpio`。[someboot](../../../../boot/someboot/src/source/efi/payload.rs) 输出 `UEFI host initramfs loaded` 表示已读入归档，接下来还要检查应用是否运行成功。
 
 从仓库根目录显式选择 `py-tui` 进行验证。该命令只使用应用的 LoongArch64 QEMU 配置，实体板卡的启动方式仍由各自的板卡配置决定。
 
@@ -677,7 +681,7 @@ cargo xtask starry board \
 cargo xtask starry app qemu -t py-tui --arch loongarch64
 ```
 
-按当前[应用用例](../../../../apps/starry/py-tui/README.md)的验收条件，确认输出包含 `PY_TUI_OK=8/8` 和 `TEST PASSED`，且命令退出码为 0。若已进入 StarryOS 但缺少这些标记，检查 `/usr/bin/run-pytui.sh` 的输出和各组测试结果。
+按当前[应用用例](../../../../apps/starry/py-tui/README.md)的验收条件，确认输出包含 `PY_TUI_OK=8/8` 和 `TEST PASSED`，且命令退出码为 0。若已进入 Starry 但缺少这些标记，检查 `/usr/bin/run-pytui.sh` 的输出和各组测试结果。
 
 ## 查找本地 Linux 源码
 
@@ -714,13 +718,13 @@ docker run --rm -v "$PWD:/workspace" -w /workspace \
 - 在容器内构建并运行 `cargo xtask`。宿主构建的 `target/debug/tg-xtask` 可能固化容器中不存在的 `CARGO_MANIFEST_DIR`。
 - 只借用容器的 QEMU 时，可由宿主 `cargo xtask arceos test qemu --arch loongarch64 --test-group cpu` 通过 PATH 包装器执行容器内的 QEMU；将工作区产物与 `/tmp/ostool` 按相同绝对路径挂载。此模式不运行容器内的 `xtask`，因此不存在固化工作区路径错配。不要直接复制 QEMU 到宿主运行：容器二进制可能要求宿主缺失的 GLIBC 或 libslirp 符号版本。
 - ArceOS CPU 用例或独立 ktest 包不能假设 Axvisor 专用的 `AXBUILD_QEMU_SYSTEM_LOONGARCH64` 自动选择逻辑同样生效。核对 `context` 的实际包选择分支；使用容器包装器时，把名为 `qemu-system-loongarch64` 的入口目录放到 PATH 最前，并保留实际模拟器命令、版本与容器身份。若普通宿主 QEMU 在进入客户机前就失败于 LVZ 能力断言，这只是环境选择错误，不能计作客户机入口的回归失败。
-- LVZ 在 EFI 交接后看似停止时，先用 QEMU `-d int,guest_errors` 核对是否已进入高地址内核。若在 FP 保存指令触发 Floating Point Disabled，检查 `hv` 是否同时启用了运行期 `fp-simd` 与平台 FP 初始化；不能通过关闭状态保存绕过故障。
+- LVZ 在 EFI 交接后看似停止时，先用 QEMU `-d int,guest_errors` 核对是否已进入高地址内核。若中断初始化后出现 `FloatingPointUnavailable`，先解码 `BADI`。例如 `0x2bc00080` 是保存浮点寄存器的 `fst.d`。处理器后端会在切换任务时保存浮点状态，`axplat-dyn/hv` 也要启用本包的 `fp-simd`，确保主核和从核首次切换前都已开启硬件。用 `cargo tree -p axplat-dyn-axvisor --target loongarch64-unknown-linux-musl -e features -i axplat-dyn --depth 1` 核对平台开关。保留状态保存逻辑和异常检查。
 - 认定内核错误前检查 `/opt/qemu-lvz/bin/qemu-system-loongarch64`、`/tmp/ostool/ovmf/loongarch64` 下固件和 musl 工具链。
 - 输出到 `Exiting UEFI boot services...` 后停止时，在 `ExitBootServices`、内存映射交接、退出后第一次控制台调用和内存管理单元或陷阱设置前后立即插桩。
 - 容器通过后，如果持续集成或开发流程依赖该映像，仍需编写与宿主无关的文档。
 - 客户机控制台失败时区分宿主串口和机器所有客户机串口。宿主串口不得进入客户机直通集合。先检查固定 LoongArch 客户机资源、生成的扁平设备树或固件表、虚拟 PCH-PIC 电平状态和 Axvisor 控制台多路复用器，再修改宿主中断路由。
 
-LoongArch CI 使用 `scripts/test/qemu_state_capture.py` 保存每十秒一次的 QMP
+LoongArch CI 使用 `tools/ci/qemu_state_capture.py` 保存每十秒一次的 QMP
 运行状态、各 CPU 寄存器和中断控制器状态，失败后输出最后三份快照。
 `TGOS_QEMU_CAPTURE_REAL` 明确选择真实模拟器，`TGOS_QEMU_CAPTURE_DIR` 指定记录
 目录；通过 `AXBUILD_QEMU_SYSTEM_LOONGARCH64` 选择同名启动链接。启动器直接
@@ -728,7 +732,7 @@ exec QEMU，旁路观察者随该 PID 退出，保留原串口、退出码、SMP
 这些无暂停采样用于定位运行期停顿，不计入性能比较，也不作为缺陷已修复的证明。
 
 LVZ 客户机运行时，宿主 clockevent 必须能独立于客户机中断屏蔽触发退出。
-`components/axcpu/src/arch/loongarch64/entry/guest.S::PREPARE_GUEST_ENTRY` 保留宿主
+`components/arch/ax-cpu/src/arch/loongarch64/entry/guest.S::PREPARE_GUEST_ENTRY` 保留宿主
 `ECFG.LIE`，并设置 `PRMD.PIE`，使 `ertn` 恢复 root mode 的中断响应；客户机自己的
 IE 来自 `GCSR_CRMD`。不能在整个客户机运行区间屏蔽宿主 timer，也不能在同步退出时
 仅因保存的 `ESTAT` 含 TI 就提前清除 timer。对照 Linux v7.1
@@ -857,7 +861,7 @@ AxVM 的 `vcpu_runtime` 在 `Jumping to main entry point` 后没有运行时输�
 
 ### 测试资产 prebuild 的 system emulator
 
-无 qemu-user 时，`scripts/axbuild` 使用 `LinuxQemuSpec` 选择目标
+无 qemu-user 时，`tools/axbuild` 使用 `LinuxQemuSpec` 选择目标
 `qemu-system-*`，以 snapshot 根盘启动 `/guest/linux/linux-qemu`，通过 9P 挂载
 staging、case 和工作目录执行 `prebuild.sh`。排查时区分启动、网络、9P、脚本和完成
 标记；只有完成标记出现后才终止 QEMU，不能把模拟器启动当作 Starry 测试通过。
@@ -872,9 +876,9 @@ staging、case 和工作目录执行 `prebuild.sh`。排查时区分启动、网
 - create 只校验清单，upload 校验长度/摘要并移入不可变缓冲；`ready` 仅表示传输完成。装载或交接准备失败返回顶层 `{code,message}`，保留 failed 事务的首错并释放源缓冲；相同清单重试不清错，DELETE 后才可重新创建。旧 epoch、错误 binding、文件未齐或其他 boot ID 不得破坏当前事务。设备明确拒绝必须经 server/WebSocket 到达 CLI 并终止会话，不能继续等待广播。
 - `prepare` 产生拥有目标镜像及载荷的执行对象；成功写完 `202 ready_to_handoff` 后才能进入终结分支。响应写失败须析构本次执行对象、回滚临时资源，保留 ready 事务；成功后关闭连接/网络并释放 server 和源上传缓冲，再交接自有目标载荷。LoongArch axstd 的普通 heap 析构必须早于运行时停稳和 handoff seal。主机 start 响应不确定时仅查询同 epoch/ID；明确 ready 才能同 ID 重试，否则报告交接结果未确认并继续串口观察，不能自动重建或跨代重启。
 - 切换 v7 前暂停新 session/OTA，确认旧设备没有 pending/trial，停止旧 server，备份配置及 OTA 数据。人工移除旧 `boot_arch`、`uefi_http` 和 `loader_network.public_base_url` 配置，仅清理已备份的 `loader-ota/devices.json` 观测缓存；保留 jobs、images、板卡身份、电源配置及设备回滚记录。离线安装配套 v7 launcher/loader 和 host/server，再重新发现验证，不通过旧协议 OTA 过渡。
-- 实体板卡发布通过 `context::board_elf::BoardElf` 持有独立的 ELF 传输副本，使用固定 Rust 工具链 `llvm-tools` 组件中的 `llvm-objcopy --strip-debug` 去掉 DWARF，防止 StarryOS 的调试 ELF 超过已部署 ostool-server 的 64 MiB 内核上传上限。原始 ELF、AXBT/AXKS 保留用于调试；传输副本必须保留符号表、EFI 入口和全部装载段，不能使用 `--strip-all`。临时 ELF/BIN 由板卡运行结束后统一清理。ASUS NUC15CRH 沿用板卡配置中的 `RDRIVE_ACPI_LOAD_AML=0`；Linux 客体测试先执行 `.github/ci/checks/axvisor.toml` 中的两条镜像准备命令，缺少构建机镜像时不能将目标内核的路径错误归因于 axloader。
+- 实体板卡发布通过 `context::board_elf::BoardElf` 持有独立的 ELF 传输副本，使用固定 Rust 工具链 `llvm-tools` 组件中的 `llvm-objcopy --strip-debug` 去掉 DWARF，防止 Starry 的调试 ELF 超过已部署 ostool-server 的 64 MiB 内核上传上限。原始 ELF、AXBT/AXKS 保留用于调试；传输副本必须保留符号表、EFI 入口和全部装载段，不能使用 `--strip-all`。临时 ELF/BIN 由板卡运行结束后统一清理。ASUS NUC15CRH 沿用板卡配置中的 `RDRIVE_ACPI_LOAD_AML=0`；Linux 客体测试先执行 `.github/ci/checks/axvisor.toml` 中的两条镜像准备命令，缺少构建机镜像时不能将目标内核的路径错误归因于 axloader。
 - `cargo xtask axloader test qemu --target x86_64-unknown-uefi` 必须上传真实 ArceOS UEFI ELF，跨同一 FAT 镜像的独立启动验证无附加字段、仅 cmdline、仅 initramfs、两者都有以及 ESP initramfs 回退；成功证据来自内核的 `HOST_CMDLINE`、`HOST_INITRAMFS_PASSED`，不能只停在 `ready_to_handoff`。
-- 同一入口的 `ota_qemu::payloads::OsPayloads` 构建 StarryOS 和 AxVisor，再复用 HTTP 事务上传真实 ELF 与归档。StarryOS 用户态和 AxVisor Linux 客体须在内存根运行 `axloader-smoke.sh`、检查参数及文件写读，输出各自完整成功行；不能把 cmdline 回显、host banner 或 VM 创建日志当作客体执行证据。AxVisor 用例等待管理 shell 后执行 `vm console 1`，要求嵌套 KVM（VMX/SVM）、2 vCPU、2 GiB、`host,-la57`；不改为 TCG 或跳过客体来掩盖缺失能力。证据保存在 `target/axbuild/axloader/qemu/x86-*` 的独立 ESP、VARS、串口和 stderr。
+- 同一入口的 `ota_qemu::payloads::OsPayloads` 构建 Starry 和 AxVisor，再复用 HTTP 事务上传真实 ELF 与归档。Starry 用户态和 AxVisor Linux 客体须在内存根运行 `axloader-smoke.sh`、检查参数及文件写读，输出各自完整成功行；不能把 cmdline 回显、host banner 或 VM 创建日志当作客体执行证据。AxVisor 用例等待管理 shell 后执行 `vm console 1`，要求嵌套 KVM（VMX/SVM）、2 vCPU、2 GiB、`host,-la57`；不改为 TCG 或跳过客体来掩盖缺失能力。证据保存在 `target/axbuild/axloader/qemu/x86-*` 的独立 ESP、VARS、串口和 stderr。
 - 三系统夹具通过 `AXBUILD_NO_SNAPSHOT=1` 子进程调用 OS 的 `cargo xtask` 构建，检查 `.starry.toml`/`.axvisor.toml` 构建前后字节不变。直接调用保存快照的 CLI 路径会改变用户后续默认选择；不要在多线程父进程中设置全局环境来关闭持久化。
 - 发送准备交接响应后先析构 TCP4 监听、子句柄、事件、UART 身份计时器及 UDP4 广播对象，然后在 Boot Services 存活时通过 someboot 固件交接调用目标 EFI 入口。loader 不调用 `ExitBootServices`；目标复制 LoadOptions/initramfs 并自行退出服务，再初始化 ArceOS。退出后不能再调用固件网络或控制台服务。
 - 原生 launcher 和 loader 在 helpers 初始化后、OTA/网络/SerialIO 等待前关闭 BDS watchdog：timeout 为 0，`WatchdogCode` 使用应用区合法值 `>= 0x10000`；关闭失败须诊断并返回错误。`V00011003` 来自 `WatchdogTimerDxe`，不能直接判为 CPU 非法指令。
@@ -1056,7 +1060,7 @@ OUT2 与所需 IER 来源，不能为此调用完整 startup 或重设波特率�
   已占该区时不能猜测 load bias 再覆盖。继承入口恢复内存图并跳过第二次
   ExitBootServices，退出后只能操作预留内存和运行时服务。
 - axstd 镜像和 A/B 槽统一通过 `ax-runtime::handoff::enter()` 退出运行时再交接。
-  前端入口及 HTTP 路由在 `bootloader/axloader/src/axstd_loader/mod.rs`，镜像装载、
+  前端入口及 HTTP 路由在 `boot/axloader/src/axstd_loader/mod.rs`，镜像装载、
   载荷所有者和最终进入在 `image.rs`，FAT 槽与状态持久化在 `ota.rs`；不能把
   设备停稳挪入文件存储层，或在交接闭包前释放镜像所有者。
   当前只支持一个运行处理器且不支持用户地址空间交接；应用先完成自己的 I/O 和 OTA 提交。运行时依次封存
@@ -1080,7 +1084,7 @@ OUT2 与所需 IER 来源，不能为此调用完整 startup 或重设波特率�
   要求先出现相应返回诊断，再观察复位后的新 epoch 和未改变的稳定 OTA 状态。
 - LoongArch 的 `axloader::axstd_loader::handoff` 持有租约、归档和待发布记录。
   someboot 在退出固件服务前安装记录槽，平台接手后由 somehal 管理预留资源池。加载器从
-  `ax_hal::boot::boot_resources::snapshot()` 一次取得资源和存活分配记录。
+  `axplat_dyn::boot_resources::snapshot()` 一次取得资源和存活分配记录。
   设备停稳、IRQ 和抢占关闭后，`ExecutionSnapshot` 由 ax-mm 的只读表帧遍历、栈与 TLS
   所有者形成，须包含根表跨度和全部中间表帧。someboot 的 `SealedHandoff::publish` 投影内存图并
   无分配地发布 v4 记录，随后由 someboot 调用目标 EFI 入口。目标返回时 `SealedHandoff` 先清除
@@ -1120,7 +1124,7 @@ OUT2 与所需 IER 来源，不能为此调用完整 startup 或重设波特率�
 - 旧镜像范围由运行时控制台的 `axloader_memory inherited=0/1 start=... bytes=...` 报告，
   只使用最后一次冷启动记录及其后的继承记录。早期 `KImg` 内存图可能不被 CI 捕获，
   不能用它确定验收地址；仍须验证两级 loader 实际镜像页都能重新分配并写读。
-- 完整验证使用 `python3 bootloader/axloader/scripts/loong-qemu-smoke.py`：先运行无
+- 完整验证使用 `python3 boot/axloader/scripts/loong-qemu-smoke.py`：先运行无
   网络、OTA 和交接生产端的资源应用，再通过同一 QEMU 模板创建独占 FAT、QMP 与
   空闲端口。loader 的构建配置声明 `to_bin = true`，让 `arceos build` 在准备 FAT 前
   通过既有转换生成 EFI `.bin`，验证时应移走旧 `.bin` 核对冷构建。
@@ -1201,7 +1205,7 @@ EL1/EL2 页表分别使用 `El1Pte`、`El2Pte`，启动 feature 只选择消费�
 
 ArceOS 的用户态 CPU 集成镜像使用 `freestanding = true` 构建配置，经共享 `BareKernelLinkMode::Pie` 选择裸机 JSON、core/alloc 和真实内核链接脚本。普通 RustStd 镜像仍为默认值。不要用内核 TLS 存储绕过 `uspace` 的寄存器所有权契约，也不要用缺少 `-Tlinker.x` 的普通裸机链接替代完整启动映像。
 
-AArch64 的 PMU `exclude_kernel` 只过滤计数事件；[IRQ 是异步异常](https://developer.arm.com/-/media/Arm%20Developer%20Community/PDF/Learn%20the%20Architecture/Exception%20model.pdf)，不能据此要求溢出 IRQ 一定打断 EL0。[用户入口用例](../../../../test-suit/arceos/cpu/src/user_entry/aarch64.rs)用 `PMOVSSET_EL0` 先触发真实 EL1 IRQ，检查内核 PC/SP 后清除并重装计数器，再要求真实 EL0 IRQ 满足原 PC/SP/FP 契约。Kernel 快照不得写入用户成功状态；缺少真实 User 快照仍必须失败。注入时保持本地 IRQ 关闭并结束 PMU 独占借用后才开放 IRQ，保留原 60 秒 QEMU 截止时间。
+AArch64 的 PMU `exclude_kernel` 只过滤计数事件；[IRQ 是异步异常](https://developer.arm.com/-/media/Arm%20Developer%20Community/PDF/Learn%20the%20Architecture/Exception%20model.pdf)，不能据此要求溢出 IRQ 一定打断 EL0。[用户入口用例](../../../../tests/system/arceos/cpu/src/user_entry/aarch64.rs)用 `PMOVSSET_EL0` 先触发真实 EL1 IRQ，检查内核 PC/SP 后清除并重装计数器，再要求真实 EL0 IRQ 满足原 PC/SP/FP 契约。Kernel 快照不得写入用户成功状态；缺少真实 User 快照仍必须失败。注入时保持本地 IRQ 关闭并结束 PMU 独占借用后才开放 IRQ，保留原 60 秒 QEMU 截止时间。
 
 异常修复表保留链接时原位记录，不能在每核初始化时排序。AArch64、x86 和 LoongArch 的字段相对偏移会在原样移动表项后指向错误位置；RISC-V 当前格式以 section 起点为基址。CPU 使用只读查找，无需初始化锁或堆分配。`cpu/src/user_entry/fixup.rs` 用逆序记录和实际缺页验证这一契约，不能用源码字符串断言替代。
 
@@ -1413,7 +1417,7 @@ CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/axbuild/aarch64-efi-acpi" \
   FEATURES=boot-resources-smoke cargo xtask arceos qemu -p arceos-helloworld --arch aarch64 --smp 1 \
   --qemu-config apps/arceos/helloworld/qemu-aarch64-efi-acpi-el2.toml
 cargo xtask arceos qemu --arch aarch64 --smp 4 \
-  --qemu-config os/arceos/configs/qemu/qemu-aarch64-gicv2-boot.toml
+  --qemu-config tests/system/arceos/boot/gicv2-boot/qemu-aarch64.toml
 cargo xtask arceos test qemu --arch aarch64 --test-group rust --test-case task-ipi
 ```
 
@@ -1475,7 +1479,9 @@ x86_64 httpboot 用例）可以只含 selector；axbuild 不向板卡环境
 
 CPU测试实现集中在test-suit/arceos/cpu/src，normal/suite.toml声明实际架构、特权级、CPU型号和启动批次。先用cargo xtask arceos test qemu --arch <arch> --test-group cpu --plan核对所选std/freestanding入口、SMP、features和配置，再运行；板端使用board-orangepi-5-plus/suite.toml统一登记两批：kernel复用Rust标准库入口及runner顺序执行PMU/IPI/cpufreq，pmu-user复用CPU normal/main.rs的freestanding构建；不保留功能专属包装包或boot重复启动。增改删规则见cpu/README.md，避免凭目录名推断架构或把逻辑项数当启动数。
 
-共享库启用AXCPU fp-simd/context时，入口的HAL/runtime浮点能力必须同步。CPU测试库的guest-entry、virtualization-lifecycle与fp-context能力同步启用ax-std/fp-simd，防止EL1在测试开始前因上下文保存访问FP寄存器而异常；入口不预先编入无关测试能力。不要通过关闭断言或改变QEMU语义处理这类装配错误。ARM EL0批次继续使用freestanding/uspace且无kernel TLS；RISC-V和Loong的无TLSnofault入口保留，不等同于真实进入用户态。预期boot异常独立启动，按专用诊断验收；普通批次只在全部成员返回后输出整批完成。
+共享库启用 `ax-cpu/fp-simd` 时，运行时和平台入口都要启用浮点能力。处理器测试库的 `guest-entry`、`virtualization-lifecycle` 与 `fp-context` 同步启用 `ax-std/fp-simd`，防止 EL1 在测试开始前因保存浮点寄存器而异常。入口只编入所需能力，保留断言和 QEMU 的检查条件。
+
+ARM EL0 批次继续使用 `freestanding/uspace`，关闭内核线程局部存储。RISC-V 和 LoongArch 保留无线程局部存储的 `nofault` 入口，进入用户态需要单独验证。预期启动异常独立运行，按专用诊断验收。普通批次只在全部成员返回后输出整批完成。
 
 SMP 的 `task-stack-guard-page` 保留跨核创建与迁移，但按 QEMU profile 的串口
 所有权在主核 0 触发故障。先用 `ax_console_flush()` 排空说明输出，再屏蔽该核

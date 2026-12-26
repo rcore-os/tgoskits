@@ -4,7 +4,7 @@ Axvisor 决定配置、管理入口、控制台前台和宿主资源交接策略
 
 ## 1. 应用所有权
 
-应用通过实例化 manager 管理 VM，不能从线程附件或 VM ID 全局查询取得可变后端。`os/axvisor/src/manager.rs` 的 `AxvmManager` 拥有 `axvm::VmManager`；应用自己的 `OnceLock<Arc<AxvmManager>>` 只保存这个应用实例。
+应用通过实例化 manager 管理 VM，不能从线程附件或 VM ID 全局查询取得可变后端。`kernels/axvisor/src/manager.rs` 的 `AxvmManager` 拥有 `axvm::VmManager`；应用自己的 `OnceLock<Arc<AxvmManager>>` 只保存这个应用实例。
 
 ### 1.1 生命周期调用
 

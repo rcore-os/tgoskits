@@ -1,6 +1,6 @@
-# StarryOS Claude Code App（Level 1–4 六大功能维度离线验证套件）
+# Starry Claude Code App（Level 1–4 六大功能维度离线验证套件）
 
-本目录在 StarryOS `x86_64` QEMU（无 KVM）上提供 Claude Code 原生 `linux-x64-musl` 的离线运行与全功能自动化测试套件，覆盖 **Level 1 离线启动**、**Level 2 非交互单次任务**、**Level 3 交互式 PTY TUI 多轮对话** 与 **Level 4 六大功能维度跨平台自动化测试套件**。
+本目录在 Starry `x86_64` QEMU（无 KVM）上提供 Claude Code 原生 `linux-x64-musl` 的离线运行与全功能自动化测试套件，覆盖 **Level 1 离线启动**、**Level 2 非交互单次任务**、**Level 3 交互式 PTY TUI 多轮对话** 与 **Level 4 六大功能维度跨平台自动化测试套件**。
 
 ## 实现方式
 

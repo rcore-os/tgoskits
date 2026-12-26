@@ -61,7 +61,7 @@ filesystem = "ext4"
 
 catalog 由代码显式构造；`ConfiguredDeviceCatalog::new()` 始终为空，不隐藏任何默认 model。`axvm::machine::register_devices()` 通过普通 Rust `mod` 和函数调用注册 AxVM 拥有的 serial、ivshmem-pci、virtio-blk 与 virtio-net，并以事务方式提交整批 registration；任一 model 冲突时 catalog 保持调用前状态。应用只把 VM 请求和必填 catalog 传入 `AxVMConfigParams`。注册记录 `module_path!()` owner，重复 model 会同时报告原 owner 与冲突 owner。不使用 linker section、全局静态发现、宏扫描、动态库或外部插件。
 
-通用设备实现位于 `virtualization/axvm/src/configured/devices/`。新增只使用现有资源类型和固件 contribution 的通用设备时，只增加设备模块，并在该目录的显式注册文件添加 `mod` 与 `register()` 调用；不修改 Axvisor、VM config assembly、四架构 VM-exit 或 FDT/ACPI composer。
+通用设备实现位于 `components/virtualization/axvm/src/configured/devices/`。新增只使用现有资源类型和固件 contribution 的通用设备时，只增加设备模块，并在该目录的显式注册文件添加 `mod` 与 `register()` 调用；不修改 Axvisor、VM config assembly、四架构 VM-exit 或 FDT/ACPI composer。
 
 `DeviceInstantiationContext` 只暴露架构和默认 wired/MSI 域等小型能力，不暴露架构内部对象、裸 IRQ 或设备管理器。
 

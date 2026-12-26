@@ -1,0 +1,96 @@
+[package]
+name = "axplat-dyn-arceos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Dynamic platform entry for ArceOS and its selected application"
+publish = false
+
+[[bin]]
+name = "arceos"
+path = "src/main.rs"
+test = false
+
+# Use the same standard-library target as the AArch64-only board benchmarks.
+[package.metadata.docs.rs]
+targets = ["aarch64-unknown-linux-musl"]
+
+[features]
+default = ["app-arceos-helloworld"]
+app-arceos-arce-agent = ["dep:arceos-arce-agent", "arceos-arce-agent/arceos"]
+app-arceos-component-bench = ["dep:arceos-component-bench", "arceos-component-bench/arceos"]
+app-arceos-helloworld = ["dep:arceos-helloworld", "arceos-helloworld/arceos"]
+app-arceos-httpclient = ["dep:arceos-httpclient", "arceos-httpclient/arceos"]
+app-arceos-httpserver = ["dep:arceos-httpserver", "arceos-httpserver/arceos"]
+app-arceos-io-test = ["dep:arceos-io-test", "arceos-io-test/arceos"]
+app-arceos-ivshmem-publisher = ["dep:arceos-ivshmem-publisher", "arceos-ivshmem-publisher/arceos"]
+app-arceos-ivshmem-subscriber = ["dep:arceos-ivshmem-subscriber", "arceos-ivshmem-subscriber/arceos"]
+app-arceos-pci-memory-test = ["dep:arceos-pci-memory-test", "arceos-pci-memory-test/arceos"]
+app-arceos-scheduler-latency-bench = ["dep:arceos-scheduler-latency-bench", "arceos-scheduler-latency-bench/arceos"]
+app-arceos-axtest-sg2002-usb-msc = ["dep:arceos-axtest-sg2002-usb-msc", "arceos-axtest-sg2002-usb-msc/arceos", "axplat-dyn/thead-mae"]
+app-arceos-shell = ["dep:arceos-shell", "arceos-shell/arceos"]
+app-task-switch = ["dep:task-switch", "task-switch/arceos"]
+app-arceos-thread-test = ["dep:arceos-thread-test", "arceos-thread-test/arceos"]
+app-arceos-tokio-test = ["dep:arceos-tokio-test", "arceos-tokio-test/arceos"]
+app-arceos-virtio-blk-test = ["dep:arceos-virtio-blk-test", "arceos-virtio-blk-test/arceos"]
+app-arceos-virtio-net-peer = ["dep:arceos-virtio-net-peer", "arceos-virtio-net-peer/arceos"]
+
+[dependencies]
+arceos = { workspace = true, features = ["std-compat", "smp", "paging", "tls"] }
+axplat-dyn = { workspace = true, features = ["smp", "tls"] }
+ax-std = { workspace = true, features = ["default", "arceos"] }
+ax-driver.workspace = true
+ax-runtime.workspace = true
+arceos-arce-agent = { path = "../../../../apps/arceos/arce_agent", optional = true, default-features = false }
+arceos-component-bench = { path = "../../../../apps/arceos/component-bench", optional = true, default-features = false }
+arceos-helloworld = { path = "../../../../apps/arceos/helloworld", optional = true, default-features = false }
+arceos-httpclient = { path = "../../../../apps/arceos/httpclient", optional = true, default-features = false }
+arceos-httpserver = { path = "../../../../apps/arceos/httpserver", optional = true, default-features = false }
+arceos-io-test = { path = "../../../../apps/arceos/io_test", optional = true, default-features = false }
+arceos-ivshmem-publisher = { path = "../../../../apps/arceos/ivshmem_publisher", optional = true, default-features = false }
+arceos-ivshmem-subscriber = { path = "../../../../apps/arceos/ivshmem_subscriber", optional = true, default-features = false }
+arceos-pci-memory-test = { path = "../../../../apps/arceos/pci-memory-test", optional = true, default-features = false }
+arceos-scheduler-latency-bench = { path = "../../../../apps/arceos/scheduler-latency-bench", optional = true, default-features = false }
+arceos-axtest-sg2002-usb-msc = { path = "../../../../apps/arceos/sg2002-usb-msc", optional = true, default-features = false }
+arceos-shell = { path = "../../../../apps/arceos/shell", optional = true, default-features = false }
+task-switch = { path = "../../../../apps/arceos/task-switch", optional = true, default-features = false }
+arceos-thread-test = { path = "../../../../apps/arceos/thread_test", optional = true, default-features = false }
+arceos-tokio-test = { path = "../../../../apps/arceos/tokio_test", optional = true, default-features = false }
+arceos-virtio-blk-test = { path = "../../../../apps/arceos/virtio-blk-test", optional = true, default-features = false }
+arceos-virtio-net-peer = { path = "../../../../apps/arceos/virtio-net-peer", optional = true, default-features = false }
+
+[[package.metadata.clippy.configurations]]
+name = "x86_64-application"
+target = "x86_64-unknown-linux-musl"
+features = []
+
+[package.metadata.clippy.configurations.env]
+AX_TARGET = "x86_64-unknown-linux-musl"
+CARGO_CFG_HTTPARSE_DISABLE_SIMD = "1"
+
+[[package.metadata.clippy.configurations]]
+name = "aarch64-application"
+target = "aarch64-unknown-linux-musl"
+features = []
+
+[package.metadata.clippy.configurations.env]
+AX_TARGET = "aarch64-unknown-linux-musl"
+CARGO_CFG_HTTPARSE_DISABLE_SIMD = "1"
+
+[[package.metadata.clippy.configurations]]
+name = "riscv64gc-application"
+target = "riscv64gc-unknown-linux-musl"
+features = []
+
+[package.metadata.clippy.configurations.env]
+AX_TARGET = "riscv64gc-unknown-linux-musl"
+CARGO_CFG_HTTPARSE_DISABLE_SIMD = "1"
+
+[[package.metadata.clippy.configurations]]
+name = "loongarch64-application"
+target = "loongarch64-unknown-linux-musl"
+features = []
+
+[package.metadata.clippy.configurations.env]
+AX_TARGET = "loongarch64-unknown-linux-musl"
+CARGO_CFG_HTTPARSE_DISABLE_SIMD = "1"

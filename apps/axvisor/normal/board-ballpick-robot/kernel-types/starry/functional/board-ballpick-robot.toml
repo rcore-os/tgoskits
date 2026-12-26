@@ -55,8 +55,8 @@ trap 'exit 143' HUP TERM
 uname -a
 cat /proc/cpuinfo
 grep -q '^processor' /proc/cpuinfo
-echo 'Hello, StarryOS!' >"$results/file.txt"
-test "$(cat "$results/file.txt")" = 'Hello, StarryOS!'
+echo 'Hello, Starry!' >"$results/file.txt"
+test "$(cat "$results/file.txt")" = 'Hello, Starry!'
 sync
 ip -brief address
 ip route

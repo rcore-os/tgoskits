@@ -32,13 +32,13 @@ python3 tools/qperf/tests/prebuild.py
 id = "check-posix-bindings"
 name = "POSIX binding generator ABI"
 impact_packages = ["ax-posix-api"]
-command = "python3 scripts/test/check_posix_bindings.py"
+command = "python3 tools/ci/check_posix_bindings.py"
 
 [[check]]
 id = "check-kernel-tls-modes"
 name = "Kernel TLS feature propagation"
 impact_packages = ["cpu-local", "ax-cpu"]
-command = "python3 scripts/test/check_kernel_tls_modes.py"
+command = "python3 tools/ci/check_kernel_tls_modes.py"
 
 [[check]]
 id = "test-axbuild-independent"
@@ -46,7 +46,7 @@ name = "axbuild independent package and consumer"
 fetch_depth = "100"
 timeout_minutes = 45
 command = '''
-python3 scripts/test/check_axbuild_independence.py --since "$SINCE_REF"
+python3 tools/ci/check_axbuild_independence.py --since "$SINCE_REF"
 '''
 
 [[check]]
@@ -56,9 +56,9 @@ name = "rsext4 fuzz targets build"
 # Building the targets keeps them compiling against the rsext4 API; this does not run fuzzing.
 timeout_minutes = 30
 impact_packages = ["rsext4"]
-impact_paths = ["fs/rsext4"]
+impact_paths = ["components/fs/rsext4"]
 command = '''
-cargo build --manifest-path fs/rsext4/fuzz/Cargo.toml --bins
+cargo build --manifest-path components/fs/rsext4/fuzz/Cargo.toml --bins
 '''
 
 [[check]]
@@ -66,8 +66,8 @@ id = "benchmark-host-checks"
 name = "Benchmark host checks"
 runner = "ubuntu-base"
 impact_paths = [
-    "scripts/axbuild",
-    "benchmarks",
+    "tools/axbuild",
+    "tests/benchmarks",
     "apps/arceos/task-switch",
     "apps/arceos/component-bench",
 ]
@@ -76,7 +76,7 @@ status=0
 echo "==> task-switch conversion tests"
 cargo xtask cross-test --arch aarch64 -p task-switch --no-default-features || status=1
 echo "==> block I/O board wrapper host checks"
-manifest=benchmarks/starry/block-rw-bench/rust/Cargo.toml
+manifest=tests/benchmarks/starry/block-rw-bench/rust/Cargo.toml
 cargo fmt --manifest-path "$manifest" -- --check || status=1
 cargo clippy --locked --manifest-path "$manifest" --all-targets --all-features -- -D warnings || status=1
 cargo test --locked --manifest-path "$manifest" --test board_profiles || status=1

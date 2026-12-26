@@ -158,7 +158,7 @@ sequenceDiagram
 
 normal unmount 的 busy 状态来自 child mount 和真实使用者，不能用单一 `Arc::strong_count()` 或 children 数量近似。`MountUseGuard` 在 `active_uses.users` 中计数，`PinnedLocation`、开放文件和文件映射等消费者保留 guard；普通 `Location` 只保证相关对象的生命周期，不替代 busy admission。
 
-mount busy 不只等于“还有 child mount”。StarryOS umount admission 还检查：
+mount busy 不只等于“还有 child mount”。Starry umount admission 还检查：
 
 - 每个目标是否仍有任务 root/cwd、开放文件或映射持有的 active use；
 - 正常 unmount target 是否出现 child；

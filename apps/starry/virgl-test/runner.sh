@@ -1,5 +1,5 @@
 #!/bin/sh
-# StarryOS virgl 人工验收脚本（在 guest 内运行）。
+# Starry virgl 人工验收脚本（在 guest 内运行）。
 #
 # 本脚本不做“通过/失败”自动判定：它启动 Weston 和一个可见的 weston-terminal
 # 窗口，打印 DRM/Mesa/EGL 诊断信息，可选地用 strace 跟踪一次 glmark2（内核跟踪
@@ -233,7 +233,7 @@ elif command -v glmark2 >/dev/null 2>&1; then
 fi
 
 if [ -n "$GLMARK" ] && [ -n "${WAYLAND_DISPLAY:-}" ]; then
-    # strace 只是可选诊断：StarryOS 内核跟踪能力不完整时，strace 可能只打印
+    # strace 只是可选诊断：Starry 内核跟踪能力不完整时，strace 可能只打印
     # `strace: exec: Function not implemented` 而根本没有启动 glmark2。因此这里
     # 先尝试跟踪，一旦确认跟踪没有真正跑起目标程序，就明确记录诊断并在同一次
     # runner 流程里直接运行 $GLMARK，保证人工验收能看到真实 renderer/score 和动画。
@@ -264,7 +264,7 @@ if [ -n "$GLMARK" ] && [ -n "${WAYLAND_DISPLAY:-}" ]; then
             cat "$GLMARK_STRACE_LOG"
         else
             say "strace 未能真正启动 $GLMARK（strace 退出码 $strace_rc，日志无 GL_RENDERER）"
-            say "  这通常是 StarryOS 内核跟踪能力不完整，不是 glmark2/virgl 失败。"
+            say "  这通常是 Starry 内核跟踪能力不完整，不是 glmark2/virgl 失败。"
             say "  strace 自述信息（截取）:"
             grep -m5 '^strace' "$GLMARK_STRACE_LOG" 2>/dev/null || true
             say "  → 退化为直接运行 $GLMARK，以获得真实 renderer/score 和可见动画"

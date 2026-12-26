@@ -2,7 +2,7 @@
 
 Industrial-grade, on-target test of a set of common Node.js libraries, run by **Node.js 22**
 (Alpine v3.22 LTS, default) or **Node.js 24 LTS** (Alpine v3.23, via `NODE_LIB_NODE_MAJOR=24`)
-on StarryOS across all four architectures (x86_64 / aarch64 / riscv64 / loongarch64). The Node
+on Starry across all four architectures (x86_64 / aarch64 / riscv64 / loongarch64). The Node
 patch level is not pinned — `prebuild.sh` resolves the current `nodejs` package from the
 selected Alpine branch (e.g. `v22.23.0` on v3.22, `v24.24.0` on v3.23). On target, `run-nlib.sh`
 probes V8 JIT at startup and automatically falls back to `--jitless` if needed.
@@ -39,7 +39,7 @@ network on a miss); optional offline apk fallback uses `NODE_APK_CACHE/<arch>-no
 ## Linux baseline
 
 On Linux with Node.js 22 and npm installed, use the same lockfile, test sources,
-and runner as the StarryOS app. Run these commands from the app directory.
+and runner as the Starry app. Run these commands from the app directory.
 
 ```sh
 (

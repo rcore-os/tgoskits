@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# prebuild.sh — provision the multi-JDK Java LANGUAGE carpet for StarryOS.
+# prebuild.sh — provision the multi-JDK Java LANGUAGE carpet for Starry.
 #
 # This is the LANGUAGE case for #764 `jdk17+ (openjdk 17 21 23 25 update-alternatives):
 # javac · java`. Unlike the kotlin-lang case (which only RUNS a jar and can use a ~60MB
@@ -354,7 +354,7 @@ stage_deps() {
 # pass. (musl JDKs 17/21/25 do not touch gcompat.) No-op on x86_64/aarch64 (all-musl cells).
 # Bridge the glibc JDK23 build's libc.so.6 / ld-linux-<arch>.so.1 references.
 #   riscv64: stage the REAL Debian glibc runtime. The BellSoft generic-glibc JDK23 runs
-#     cleanly under real glibc (verified rc=0 on qemu-user AND on StarryOS, printing the
+#     cleanly under real glibc (verified rc=0 on qemu-user AND on Starry, printing the
 #     carpet output with `-Xint -Xmx512m`). The musl gcompat shim is INSUFFICIENT for the
 #     JVM, so real glibc is required: extract libc6 (ld-linux + libc/libm/libpthread/librt/
 #     libdl) into the default multiarch search path; the JDK launcher's own interp

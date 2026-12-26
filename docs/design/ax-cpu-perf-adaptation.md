@@ -71,7 +71,7 @@ CPU 提供 `enable_user_access(readable_mask)` 和 `disable_user_access()`，不
 
 ### 3.1 CPU 集成用例
 
-`test-suit/arceos/cpu/pmu` 通过 ArceOS 运行期在 AArch64 A53 与 `max` QEMU 上验证计数、预装载、溢出状态、非法索引、授权清零和暂停恢复。`paging-el2` 与 `guest-entry` 分别核对显式 EL2 翻译和客户机退出后的宿主恢复。CPU crate 不包含测试或伪寄存器。
+`tests/system/arceos/cpu/pmu` 通过 ArceOS 运行期在 AArch64 A53 与 `max` QEMU 上验证计数、预装载、溢出状态、非法索引、授权清零和暂停恢复。`paging-el2` 与 `guest-entry` 分别核对显式 EL2 翻译和客户机退出后的宿主恢复。CPU crate 不包含测试或伪寄存器。
 
 ### 3.2 仍需真实环境的证据
 

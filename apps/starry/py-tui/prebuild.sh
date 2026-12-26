@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # prebuild.sh — provision a musl-native CPython 3 runtime and stage the Python TUI carpet
-# (textual + casca + rich) for StarryOS.
+# (textual + casca + rich) for Starry.
 #
 # Reproducible, fetch-at-build model (mirrors the merged py-sci / node-lib apps): extract the base
 # Alpine rootfs to a staging tree, point its apk repositories at the Alpine v3.23 branch, `apk add

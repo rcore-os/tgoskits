@@ -3,7 +3,7 @@ import java.io.*;
 import java.util.*;
 import java.nio.charset.StandardCharsets;
 
-/* DoD-B carpet for the java.net module on StarryOS (#764).
+/* DoD-B carpet for the java.net module on Starry (#764).
  * Deterministic + offline: every datum is self-fabricated, all I/O is 127.0.0.1
  * loopback with bounded timeouts and deterministic teardown. Assertions are
  * exact (equals / == / fixed values), never "ran without throwing".

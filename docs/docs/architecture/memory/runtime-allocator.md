@@ -5,7 +5,7 @@ sidebar_label: "运行时分配器"
 
 # 运行时页与堆分配器
 
-`memory/ax-alloc` 是运行期物理页、内核字节分配和 Rust `GlobalAlloc` 的公共入口。它在当前配置下使用 `buddy-slab-allocator`：Buddy 管理多个物理内存区段，每 CPU Slab 服务小对象，显式页统一由 `allocate_pages(PageRequest)` 分配并由 `OwnedPages` 持有。低地址是请求限制，不是静态保留池，也不是另一套释放路径。
+`components/memory/ax-alloc` 是运行期物理页、内核字节分配和 Rust `GlobalAlloc` 的公共入口。它在当前配置下使用 `buddy-slab-allocator`：Buddy 管理多个物理内存区段，每 CPU Slab 服务小对象，显式页统一由 `allocate_pages(PageRequest)` 分配并由 `OwnedPages` 持有。低地址是请求限制，不是静态保留池，也不是另一套释放路径。
 
 ## 1. 初始化与内存布局
 
@@ -19,20 +19,20 @@ sidebar_label: "运行时分配器"
 
 | 源码 | 关键实现 | 主要不变量 |
 | --- | --- | --- |
-| `memory/ax-alloc/src/lib.rs` | `GlobalAllocator`、`UsageKind`、`Usages`、`AllocError`、page reclaim callback | 一个公共入口、一个统计事实源 |
-| `memory/ax-alloc/src/page.rs` | `PageRequest`、`OwnedPages`、实际块描述符 | owner 保存页数和用途，恰好释放一次 |
-| `memory/ax-alloc/src/buddy_slab.rs` | `GlobalAlloc`、page adapter、每 CPU Slab | byte 路径固定 CPU；page NoMemory 可在锁外触发注册的 reclaim 回调 |
-| `memory/ax-alloc/src/tracking.rs` | 可选 allocation tracking | 仅 tracking feature；不改变生产所有权 |
-| `memory/buddy-slab-allocator/src/global.rs` | 小对象/大对象路由、Buddy 锁、section 添加 | Buddy 是唯一页源 |
-| `memory/buddy-slab-allocator/src/buddy/mod.rs` | PA 区段索引、order 位图、split/merge | 一个 allocation 完全位于一个 section |
-| `memory/buddy-slab-allocator/src/buddy/page_meta.rs` | 12 字节 `PageMeta` 和 flags | Free/Allocated/Slab 状态互斥 |
-| `memory/buddy-slab-allocator/src/slab/` | 固定 size class、partial/full/empty list、remote free | backing 页归 owner CPU 管理 |
+| `components/memory/ax-alloc/src/lib.rs` | `GlobalAllocator`、`UsageKind`、`Usages`、`AllocError`、page reclaim callback | 一个公共入口、一个统计事实源 |
+| `components/memory/ax-alloc/src/page.rs` | `PageRequest`、`OwnedPages`、实际块描述符 | owner 保存页数和用途，恰好释放一次 |
+| `components/memory/ax-alloc/src/buddy_slab.rs` | `GlobalAlloc`、page adapter、每 CPU Slab | byte 路径固定 CPU；page NoMemory 可在锁外触发注册的 reclaim 回调 |
+| `components/memory/ax-alloc/src/tracking.rs` | 可选 allocation tracking | 仅 tracking feature；不改变生产所有权 |
+| `components/memory/buddy-slab-allocator/src/global.rs` | 小对象/大对象路由、Buddy 锁、section 添加 | Buddy 是唯一页源 |
+| `components/memory/buddy-slab-allocator/src/buddy/mod.rs` | PA 区段索引、order 位图、split/merge | 一个 allocation 完全位于一个 section |
+| `components/memory/buddy-slab-allocator/src/buddy/page_meta.rs` | 12 字节 `PageMeta` 和 flags | Free/Allocated/Slab 状态互斥 |
+| `components/memory/buddy-slab-allocator/src/slab/` | 固定 size class、partial/full/empty list、remote free | backing 页归 owner CPU 管理 |
 
 表中的边界也决定修改位置：公共用途与回收策略属于 `ax-alloc`，section 布局、碎片和 remote-free 算法属于 `buddy-slab-allocator`，平台 Free 区段错误则应回溯到启动交接。
 
 ### 1.1 多区段初始化
 
-`os/arceos/modules/axruntime/src/boot_memory.rs::init_allocator()` 以最大的 `Free` 区间调用 `ax_alloc::global_init()`，其余区间逐个调用 `global_add_memory_compact()`。接线层在注册区段时传入真实 PA；Buddy 的区段排序与 PA 筛选不会把 VA 当物理地址。
+`components/runtime/ax-runtime/src/boot_memory.rs::init_allocator()` 以最大的 `Free` 区间调用 `ax_alloc::global_init()`，其余区间逐个调用 `global_add_memory_compact()`。接线层在注册区段时传入真实 PA；Buddy 的区段排序与 PA 筛选不会把 VA 当物理地址。
 
 | 入口 | 使用场景 | 失败条件 |
 | --- | --- | --- |
@@ -76,7 +76,7 @@ free list 保存物理页帧号的链，`PageMeta` 保存状态、order 和链�
 
 当本 CPU 对应 class 没有对象时，Slab 返回 `NeedsSlab`，全局实现从 Buddy 申请 backing pages、标记 `PageFlags::Slab`，再交给本 CPU class。空 Slab 可以将 backing pages 返回 Buddy。
 
-`slab_pages()` 在 `memory/buddy-slab-allocator/src/slab/size_class.rs` 内用三档分支决定单个 Slab 的 backing 页数：8–256 B 用 1 页，512–1024 B 用 2 页，2048 B 最多 4 页。该公式在编译期可推导，避免运行期动态决定 backing 大小。
+`slab_pages()` 在 `components/memory/buddy-slab-allocator/src/slab/size_class.rs` 内用三档分支决定单个 Slab 的 backing 页数：8–256 B 用 1 页，512–1024 B 用 2 页，2048 B 最多 4 页。该公式在编译期可推导，避免运行期动态决定 backing 大小。
 
 ```rust
 pub const fn slab_pages(self, page_size: usize) -> usize {
@@ -143,7 +143,7 @@ Per-CPU Slab 不查询内存属性，扩容和大对象复用普通 Buddy 入口
 | `NoMemory` | reclaim/retry 后仍没有满足 size/align/地址约束的 section | 由调用方决定返回或终止操作 |
 | `NotAllocated` / `NotFound` | 释放未被分配的内存；请求的地址或实体未找到 | 调用方 bug，应立即暴露 |
 
-StarryOS 在 `kernel/src/entry.rs` 中注册 `ax_fs_ng::vfs::page_cache_reclaim`。回收函数不在 allocator 锁内执行，但它是 `ax-alloc` 页分配失败路径的一部分；因此文档和评审不能再假设 allocator 永远“立即失败且无 callback”。
+Starry 在 `kernels/starry/src/boot/init.rs` 中注册 `ax_fs_ng::vfs::page_cache_reclaim`。回收函数不在 allocator 锁内执行，但它是 `ax-alloc` 页分配失败路径的一部分；因此文档和评审不能再假设 allocator 永远“立即失败且无 callback”。
 
 ## 5. 实时与处理器启动
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Built-in functions (Python "Built-in Functions" stdlib chapter) — carpet coverage for StarryOS python-lang (#764)."""
+"""Built-in functions (Python "Built-in Functions" stdlib chapter) — carpet coverage for Starry python-lang (#764)."""
 import sys
 _ok = True
 def chk(name, cond, info=""):

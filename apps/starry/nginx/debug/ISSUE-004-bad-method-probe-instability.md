@@ -43,6 +43,6 @@ cargo xtask starry app qemu -t nginx --arch x86_64 --qemu-config apps/starry/ngi
 ## Next Follow-up
 
 - Add a minimal socket-level probe outside nginx to isolate whether this is:
-  - `busybox nc` behavior under StarryOS, or
-  - StarryOS socket timing/EOF behavior exposed by `busybox nc`.
+  - `busybox nc` behavior under Starry, or
+  - Starry socket timing/EOF behavior exposed by `busybox nc`.
 - After root cause is confirmed and fixed, restore strict assertion for the phase2 BAD-method node.

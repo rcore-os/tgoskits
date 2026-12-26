@@ -2,17 +2,19 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {parse} = require('smol-toml');
 
+const roots = ['platforms', 'kernels', 'boot', 'components', 'drivers'];
 const groups = {
   components: ['基础组件', '/docs/architecture/overview'],
+  boot: ['引导程序', '/docs/architecture/platform/overview'],
   drivers: ['设备驱动', '/docs/architecture/driver/overview'],
   memory: ['内存管理', '/docs/architecture/memory/overview'],
   virtualization: ['虚拟化', '/docs/quickstart/axvisor'],
   fs: ['文件系统', '/docs/architecture/fs/overview'],
   net: ['网络协议', '/docs/architecture/net/overview'],
   platforms: ['平台适配', '/docs/architecture/platform/overview'],
-  'os/arceos': ['ArceOS 组件', '/docs/architecture/arceos'],
-  'os/StarryOS': ['StarryOS 组件', '/docs/architecture/starryos'],
-  'os/axvisor': ['Axvisor 组件', '/docs/architecture/axvisor'],
+  'kernels/arceos': ['ArceOS 组件', '/docs/architecture/arceos'],
+  'kernels/starry': ['Starry 组件', '/docs/architecture/starry'],
+  'kernels/axvisor': ['Axvisor 组件', '/docs/architecture/axvisor'],
 };
 const ignored = new Set(['target', '.git', 'node_modules', 'test_crates', 'tests', 'examples', 'xtask']);
 const sourceBase = 'https://github.com/rcore-os/tgoskits/tree/main/';
@@ -50,13 +52,18 @@ function collectCatalog(root) {
   const workspace = workspaceConfig.package;
   const packageManifests = new Map();
   const relative = (directory) => path.relative(root, directory).split(path.sep).join('/');
-  const components = Object.entries(groups).flatMap(([group, [category, guide]]) =>
-    manifests(path.join(root, group)).flatMap((manifest) => {
+  const components = roots.flatMap((directoryName) =>
+    manifests(path.join(root, directoryName)).flatMap((manifest) => {
       const data = parse(fs.readFileSync(manifest, 'utf8'));
       if (!data.package) return [];
       const pkg = data.package;
       const directory = path.dirname(manifest);
       const location = relative(directory);
+      const [role, domain] = location.split('/');
+      const group = role === 'kernels' ? location
+        : role === 'components' && ['memory', 'virtualization', 'fs', 'net'].includes(domain) ? domain : role;
+      if (!groups[group]) return [];
+      const [category, guide] = groups[group];
       packageManifests.set(location, data);
       const info = readme(directory);
       const inherited = (field) => pkg[field]?.workspace ? workspace[field] : pkg[field];
@@ -98,7 +105,7 @@ function collectCatalog(root) {
   const apps = appDirectories.map((directory) => {
     const location = relative(directory);
     const system = location.split('/')[1];
-    const category = {arceos: 'ArceOS', starry: 'StarryOS'}[system] || '开发工具';
+    const category = {arceos: 'ArceOS', starry: 'Starry'}[system] || '开发工具';
     const info = readme(directory);
     const manifest = path.join(directory, 'Cargo.toml');
     const pkg = fs.existsSync(manifest) ? parse(fs.readFileSync(manifest, 'utf8')).package : null;
@@ -132,7 +139,7 @@ module.exports = function catalogPlugin(context) {
   return {
     name: 'tgoskits-catalog',
     getPathsToWatch() {
-      return [...Object.keys(groups), 'apps']
+      return [...roots, 'apps']
         .map((directory) => path.join(root, directory, '**/*.{toml,md}'))
         .concat(path.join(root, 'Cargo.toml'));
     },

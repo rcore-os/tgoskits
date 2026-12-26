@@ -6,8 +6,8 @@ app_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 fixture=$(mktemp -d)
 trap 'rm -rf "$fixture"' EXIT
 
-bare_path=target/x86_64-unknown-none/release/starryos
-musl_path=target/x86_64-unknown-linux-musl/release/starryos
+bare_path=target/x86_64-unknown-none/release/starry
+musl_path=target/x86_64-unknown-linux-musl/release/starry
 
 expect_rejected() {
     case_dir="$fixture/$1"

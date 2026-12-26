@@ -1,6 +1,6 @@
 #!/bin/sh
 # java-cli-core.sh — core (kernel-relevant) subset of the javac/java CLI carpet, for
-# StarryOS starry runs under QEMU TCG. The FULL 68-check launcher surface lives in
+# Starry starry runs under QEMU TCG. The FULL 68-check launcher surface lives in
 # java-cli-carpet.sh and runs on the host golden; this curated ~28-check subset
 # exercises the options whose behaviour actually depends on the kernel (process
 # spawn / fork-exec, file I/O, exit-code propagation, env injection, single-file

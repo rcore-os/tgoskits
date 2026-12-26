@@ -1,0 +1,48 @@
+[package]
+name = "ax-fs-ng"
+version = "0.11.2"
+repository = "https://github.com/rcore-os/tgoskits"
+edition.workspace = true
+authors = ["Mivik <mivikq@gmail.com>"]
+description = "ArceOS filesystem module"
+license.workspace = true
+
+[features]
+host-test = ["native-resident", "ax-block/host-test", "ax-sync/host-test", "axfs-ng-vfs/host-test"]
+native-resident = ["dep:axfs-ramfs"]
+native-block = ["ax-block/cache", "ax-block/write-zeroes"]
+vfs = ["ax-sync/mutex", "ax-block/reclaim"]
+
+[dependencies]
+ax-block.workspace = true
+axfs-ng-vfs = { workspace = true }
+axfs-ramfs = { workspace = true, optional = true }
+ax-io = { workspace = true, features = ["alloc"] }
+ax-lazyinit.workspace = true
+axpoll.workspace = true
+ax-sync = { workspace = true, features = ["context", "rwlock", "spin"] }
+bitflags.workspace = true
+heapless.workspace = true
+irq-framework = { workspace = true }
+log = { workspace = true }
+miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
+lru.workspace = true
+rdif-block = { workspace = true }
+ruzstd = { version = "0.9.1", default-features = false, features = ["hash"] }
+scope-local = { workspace = true }
+
+[target.'cfg(not(target_os = "none"))'.dev-dependencies]
+axfs-ramfs.workspace = true
+ax-block = { workspace = true, features = ["host-test"] }
+ax-sync = { workspace = true, features = ["context", "rwlock", "spin", "host-test"] }
+# Runtime integration is tested from the workspace. A published version here
+# would form a release-order cycle with ax-runtime's filesystem dependency.
+ax-runtime = { path = "../../runtime/ax-runtime", features = ["host-test"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(axtest)'] }
+
+[[package.metadata.clippy.configurations]]
+name = "prepared-file-image"
+target = "x86_64-unknown-linux-gnu"
+features = ["host-test", "vfs", "native-block"]

@@ -1,0 +1,20 @@
+[package]
+name = "arceos-vcpu-perf"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[package.metadata.docs.rs]
+targets = ["aarch64-unknown-linux-musl"]
+
+[features]
+default = ["arceos"]
+arceos = ["dep:arceos", "dep:axplat-dyn", "dep:ax-std", "ax-std/arceos"]
+
+[dependencies]
+arceos = { workspace = true, optional = true, features = ["std-compat", "smp"] }
+axplat-dyn = { workspace = true, optional = true, features = ["tls", "smp", "fp-simd"] }
+ax-std = { workspace = true, optional = true, features = ["default"] }
+
+[build-dependencies]
+toml = { workspace = true, features = ["parse", "std", "serde"] }

@@ -44,7 +44,7 @@ D80X2、DW、AIC8801 和未知变体直接失败，不共享猜测性 profile。
 | Driver Core | `drivers/net/aic8800` 默认模块 | 寄存器语义、固件/命令/RX/TX/AP 状态机；只接收显式时间、熵、SDIO 完成和 IRQ 快照 |
 | Capability Adapter | `drivers/net/aic8800/src/rdif`（`rdif` feature） | 转换 `SdioCard`、拥有型 DMA、RDIF token、IRQ 快照和核心事件；有界 SPSC、无执行线程 |
 | OS Glue | `drivers/ax-driver` | FDT、MMIO、CV181x pinmux/reset/clock、DMA capability 和设备注册 |
-| Runtime | `net/ax-net`、`axruntime` | 固定 CPU owner、定时唤醒、IRQ 注册/亲和性/同步和队列调度 |
+| Runtime | `components/net/ax-net`、`axruntime` | 固定 CPU owner、定时唤醒、IRQ 注册/亲和性/同步和队列调度 |
 
 `aic8800` 是唯一 AIC crate 且始终为 `no_std`。默认 feature 不编译 RDIF；
 可选 adapter 不依赖 `ax-sync`、`ax-task`、`axruntime`，也不创建线程、休眠

@@ -1,7 +1,7 @@
 target = "x86_64-unknown-none"
 log = "Warn"
 features = [
-    "ax-runtime/display",
+    "graphics",
     "axplat-dyn/efi",
     "ax-driver/nvme",
     "ax-driver/virtio-net",

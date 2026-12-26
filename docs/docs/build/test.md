@@ -31,7 +31,7 @@ flowchart TB
     end
 
     subgraph CSV["白名单加载"]
-        PATH["scripts/test/std_crates.csv"]
+        PATH["tools/ci/std_crates.csv"]
         READ["read_to_string"]
         PARSE["parse_std_crates_csv<br/>逐行解析 + 校验"]
         PACKAGES["Vec<String><br/>有序包名列表"]
@@ -65,7 +65,7 @@ flowchart TB
 
 ## 3. 白名单数据
 
-白名单位于 `scripts/test/std_crates.csv`，格式极简——每行一个包名，首行为表头 `package`：
+白名单位于 `tools/ci/std_crates.csv`，格式极简——每行一个包名，首行为表头 `package`：
 
 ```csv
 package
@@ -104,14 +104,13 @@ CSV 文件首行可能包含 UTF-8 BOM（`\u{feff}`），常见于 Windows 编�
 `run_std_test_command` 是 CLI 入口（`Commands::Test` → `test::std::run_std_test_command()`）。加载白名单后，`run_std_tests` 对普通 package 执行默认命令；对需要特定正式 host adapter 的 package 执行静态定义的 profile。例如：
 
 ```text
-cargo test -p starry-kernel
+cargo test -p starry
 cargo test -p ax-fs-ng
-cargo test -p ax-hal --features host-test
+cargo test -p ax-irq --features host-test,ipi
 cargo test -p ax-task --features host-test
 ```
 
-`ax-hal` 等关键 profile 先用同一参数追加 `-- --list`，并把发现到的测试名与静态预期集合
-精确比较。这样 feature 改名或 cfg 漂移导致的“命令成功但实际运行 0 个关键测试”会直接失败。该机制用于确认必需功能实际运行，不是要求为每个测试名、参数或 profile 新增固定断言；清理测试时仍需保持发现和零测试拒绝有效。
+登记的软件包需要在宿主环境中实际运行测试。中断组件的配置包含 `ipi`，因此会同时运行跨核通知相关测试。修改功能开关后要核对实际运行的测试数量。
 
 关键设计决策：
 
@@ -193,8 +192,8 @@ trait CargoRunner {
 
 | 代码位置 | 作用 |
 |----------|------|
-| `scripts/axbuild/src/test/std.rs` | 全部逻辑：CLI 入口 `run_std_test_command`、CSV 解析 `parse_std_crates_csv`、执行器 `run_std_tests` + `CargoRunner` trait、单元测试 |
-| `scripts/test/std_crates.csv` | 白名单数据（包名一行一个，首行表头 `package`） |
+| `tools/axbuild/src/test/std.rs` | 全部逻辑：CLI 入口 `run_std_test_command`、CSV 解析 `parse_std_crates_csv`、执行器 `run_std_tests` + `CargoRunner` trait、单元测试 |
+| `tools/ci/std_crates.csv` | 白名单数据（包名一行一个，首行表头 `package`） |
 
 ## 9. 命令示例
 
@@ -208,4 +207,4 @@ cargo xtask test
 cargo xtask test --since origin/dev
 ```
 
-要新增或移除白名单条目，编辑 `scripts/test/std_crates.csv`，并按 `update-std-tests` 技能流程验证对应默认命令或固定 profile。
+要新增或移除白名单条目，编辑 `tools/ci/std_crates.csv`，并按 `update-std-tests` 技能流程验证对应默认命令或固定 profile。

@@ -3,10 +3,10 @@ slug: april-2026-retrospective
 title: 2026 年 4 月开发月报
 date: 2026-05-12T22:00:00+08:00
 authors: [tgoskits-team]
-tags: [monthly-report, arceos, starryos, axvisor, axbuild, testing]
+tags: [monthly-report, arceos, starry, axvisor, axbuild, testing]
 ---
 
-2026 年 4 月是 TGOSKits 工作区快速发展的一月。全月共产生 **457 次非合并提交**、**102 次合并 PR**，涉及 **31 位贡献者**。本月在工作区层面完成了一次大规模的 crate 统一命名重构，在 StarryOS 层面大量修复了 Linux 兼容性系统调用的行为，在 Axvisor 层面新增了 FreeRTOS/Zephyr 客户机支持和龙芯架构 CI，在构建和测试基础设施上也做了大量改进。
+2026 年 4 月是 TGOSKits 工作区快速发展的一月。全月共产生 **457 次非合并提交**、**102 次合并 PR**，涉及 **31 位贡献者**。本月在工作区层面完成了一次大规模的 crate 统一命名重构，在 Starry 层面大量修复了 Linux 兼容性系统调用的行为，在 Axvisor 层面新增了 FreeRTOS/Zephyr 客户机支持和龙芯架构 CI，在构建和测试基础设施上也做了大量改进。
 
 <!-- truncate -->
 
@@ -27,8 +27,8 @@ tags: [monthly-report, arceos, starryos, axvisor, axbuild, testing]
 | ZCShou | 55 | Axvisor/QEMU 集成、调试基础设施、文档 |
 | chyyuu | 42 | crate 统一命名重构 |
 | Codex Verify | 30 | 自动化版本管理与依赖更新 |
-| Joseph Joshua Anggita | 19 | StarryOS 系统调用修复与特性实现 |
-| Tempest (seek-hope) | 10 | StarryOS 测试与 bug 修复 |
+| Joseph Joshua Anggita | 19 | Starry 系统调用修复与特性实现 |
+| Tempest (seek-hope) | 10 | Starry 测试与 bug 修复 |
 | CharlieV | 10 | 文件系统修复、测试基础设施 |
 | szy | 9 | 板级支持、驱动迁移、快速启动 |
 | Shi Lei | 8 | 同步原语、锁依赖检测、调度器 |
@@ -78,27 +78,27 @@ Rootfs 处理也经历了模块化重构。我们将共享的 rootfs 辅助函�
 - [PR #195](https://github.com/rcore-os/tgoskits/pull/195) — dev-dependencies 裸金属目标限制（周睿）
 - 工作区元数据继承（50+ 次提交）（周睿）
 
-工具链方面，我们主导了两次 Rust 工具链升级，并将 `linkme` 库替换为 EII，修复了 BSS 段问题，清理了 StarryOS 中过时的代码。
+工具链方面，我们主导了两次 Rust 工具链升级，并将 `linkme` 库替换为 EII，修复了 BSS 段问题，清理了 Starry 中过时的代码。
 
 - [PR #148](https://github.com/rcore-os/tgoskits/pull/148) — 工具链升级至 2026-04-01（朝倉水希）
 - [PR #352](https://github.com/rcore-os/tgoskits/pull/352) — 工具链升级至 2026-04-27（朝倉水希）
 - [PR #151](https://github.com/rcore-os/tgoskits/pull/151) — linkme 替换为 EII（朝倉水希）
 - [PR #171](https://github.com/rcore-os/tgoskits/pull/171) — BSS 段修复（朝倉水希）
-- [PR #353](https://github.com/rcore-os/tgoskits/pull/353) — StarryOS 过时代码清理（朝倉水希）
+- [PR #353](https://github.com/rcore-os/tgoskits/pull/353) — Starry 过时代码清理（朝倉水希）
 
 ### 文档与调试体验
 
-我们添加了全面的 VS Code 调试文档和配置，包括 ArceOS、Axvisor、StarryOS 的 launch 配置和 QEMU 调试脚本，降低了新贡献者的上手门槛。同时贡献了 StarryOS 快速启动指南。
+我们添加了全面的 VS Code 调试文档和配置，包括 ArceOS、Axvisor、Starry 的 launch 配置和 QEMU 调试脚本，降低了新贡献者的上手门槛。同时贡献了 Starry 快速启动指南。
 
 - [PR #272](https://github.com/rcore-os/tgoskits/pull/272) — VS Code 调试文档与配置（ZCShou）
 - [PR #406](https://github.com/rcore-os/tgoskits/pull/406) — 文档链接更新（ZCShou）
-- [PR #183](https://github.com/rcore-os/tgoskits/pull/183) — StarryOS 快速启动指南（szy）
+- [PR #183](https://github.com/rcore-os/tgoskits/pull/183) — Starry 快速启动指南（szy）
 - [PR #389](https://github.com/rcore-os/tgoskits/pull/389) — 中断驱动控制台文档（周睿）
 - [PR #388](https://github.com/rcore-os/tgoskits/pull/388) — 跨内核驱动技能文档（周睿）
 
 ### 测试基础设施
 
-测试能力上，我们建立了 C/Rust 用户态测试基础设施，使得可以在 StarryOS 上直接编译和运行测试程序。同时添加了 Python 测试流水线和 busybox 测试用例，支持通过 sh 脚本注入来验证系统行为。
+测试能力上，我们建立了 C/Rust 用户态测试基础设施，使得可以在 Starry 上直接编译和运行测试程序。同时添加了 Python 测试流水线和 busybox 测试用例，支持通过 sh 脚本注入来验证系统行为。
 
 - [PR #235](https://github.com/rcore-os/tgoskits/pull/235) — C/Rust 用户态测试基础设施（Zhihang Shao）
 - [PR #355](https://github.com/rcore-os/tgoskits/pull/355) — Python 测试流水线（CharlieV）
@@ -115,7 +115,7 @@ Rootfs 处理也经历了模块化重构。我们将共享的 rootfs 辅助函�
 4 月初最重大的工程是将整个工作区中所有 crate 的名称统一到 `ax-*` 前缀规范下，在 4 月 7-8 日集中完成。此次重命名覆盖了 ArceOS 所有核心模块，涉及数百个文件中的引用更新：
 
 - 内核基础设施：`axhal` → `ax-hal`、`axtask` → `ax-task`、`axmm` → `ax-mm`、`axsync` → `ax-sync`、`axdma` → `ax-dma`
-- 驱动与设备：`axdriver` → `ax-driver`、`axnet` → `ax-net`、`axnet` → `ax-net`、`axinput` → `ax-input`、`axdisplay` → `ax-display`
+- 驱动与设备：`axdriver` → `ax-driver`、`axnet` → `ax-net`、`axnet` → `ax-net`、`axinput` → `ax-input`、`axdisplay` → `ax-graphics`
 - 文件系统：`axfs` → `ax-fs`、`axfs-ng` → `ax-fs-ng`
 - 运行时与配置：`axruntime` → `ax-runtime`、`axconfig` → `ax-config`、`axplat` → `ax-plat`
 - 标准库与 POSIX：`axstd` → `ax-std`、`axlibc` → `ax-libc`、`arceos_api` → `ax-api`、`arceos_posix_api` → `ax-posix-api`
@@ -147,9 +147,9 @@ Rootfs 处理也经历了模块化重构。我们将共享的 rootfs 辅助函�
 
 ---
 
-## 三、StarryOS
+## 三、Starry
 
-4 月是 StarryOS 系统调用兼容性突飞猛进的一个月。多位贡献者在信号、进程凭证、内存管理、文件系统、网络 IPC、epoll 等领域贡献了大量修复，并新增了丰富的综合测试用例。
+4 月是 Starry 系统调用兼容性突飞猛进的一个月。多位贡献者在信号、进程凭证、内存管理、文件系统、网络 IPC、epoll 等领域贡献了大量修复，并新增了丰富的综合测试用例。
 
 ### 信号与进程
 
@@ -193,7 +193,7 @@ Rootfs 处理也经历了模块化重构。我们将共享的 rootfs 辅助函�
 - [PR #251](https://github.com/rcore-os/tgoskits/pull/251) — fsync/fdatasync 目录 fd 处理（Joseph Joshua Anggita）
 - [PR #265](https://github.com/rcore-os/tgoskits/pull/265) — unlinkat 无效标志位拒绝（Jiaxin2006）
 
-ext4 存储稳定性也有重要进展。我们修复了 rsext4 的 JBD2 日志回放问题，使得 Linux rootfs 在异常关机后可以被正确恢复；为数据块缓存添加了增长上限。同时从 x-kernel 同步了 ext4/rsext4 的崩溃一致性修复，并为 StarryOS 添加了 GPT 分区表扫描和根分区自动选择能力。
+ext4 存储稳定性也有重要进展。我们修复了 rsext4 的 JBD2 日志回放问题，使得 Linux rootfs 在异常关机后可以被正确恢复；为数据块缓存添加了增长上限。同时从 x-kernel 同步了 ext4/rsext4 的崩溃一致性修复，并为 Starry 添加了 GPT 分区表扫描和根分区自动选择能力。
 
 - [PR #398](https://github.com/rcore-os/tgoskits/pull/398) — rsext4 JBD2 日志回放修复（周睿）
 - [PR #408](https://github.com/rcore-os/tgoskits/pull/408) — rsext4 数据块缓存增长限制（周睿）
@@ -249,7 +249,7 @@ epoll 方面修复了 `EPOLL_CTL_MOD` 后未重新排队就绪事件的问题、
 - [PR #339](https://github.com/rcore-os/tgoskits/pull/339) — grep 套件和 rename 回归测试（Ticonderoga2017）
 - [PR #350](https://github.com/rcore-os/tgoskits/pull/350) — random 和 rlimit 边界测试（Jiaxin2006）
 
-板级支持方面，我们为 StarryOS 添加了 OrangePi 5 Plus 的启动路径和 S100 板卡支持，实现了从 DTB 解析物理内存大小，并修正了 RLIMIT_STACK 的默认值。
+板级支持方面，我们为 Starry 添加了 OrangePi 5 Plus 的启动路径和 S100 板卡支持，实现了从 DTB 解析物理内存大小，并修正了 RLIMIT_STACK 的默认值。
 
 - [PR #170](https://github.com/rcore-os/tgoskits/pull/170) — OrangePi 5 Plus 启动路径（szy）
 - [PR #194](https://github.com/rcore-os/tgoskits/pull/194) — S100 板卡支持（szy）
@@ -357,7 +357,7 @@ RK3588 芯片的驱动支持在 4 月取得了显著进展。我们实现了 CRU
 4 月的工作主要围绕以下几个方向展开：
 
 1. **命名规范化**：完成了工作区全量 crate 的 `ax-*` 前缀重命名，建立了统一的命名规范。
-2. **系统调用兼容性**：StarryOS 在信号、凭证、内存、文件系统、IPC 等方面大幅提升了 Linux 兼容性。
+2. **系统调用兼容性**：Starry 在信号、凭证、内存、文件系统、IPC 等方面大幅提升了 Linux 兼容性。
 3. **构建与测试基础设施**：axbuild 和 xtask 的 QEMU/板卡测试编排能力显著增强，CI 流水线更加高效。
 4. **多 OS 支持**：Axvisor 新增 FreeRTOS/Zephyr 客户机支持和龙芯架构，拓展了应用场景。
 5. **硬件驱动**：RK3588 的时钟、PMU、PCIe 等子系统驱动逐步就位，串口和网络驱动框架初步建立。

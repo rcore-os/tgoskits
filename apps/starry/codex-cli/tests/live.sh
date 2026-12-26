@@ -35,11 +35,11 @@ timeout -k 5 150 "$codex" exec --dangerously-bypass-approvals-and-sandbox \
 printf 'Hello %s\n' "$word" > "$root/expected"
 cmp result.txt "$root/expected"
 test -x hello
-timeout -k 2 5 ./hello StarryOS > "$root/observed"
-printf 'Hello StarryOS\n' > "$root/expected"
+timeout -k 2 5 ./hello Starry > "$root/observed"
+printf 'Hello Starry\n' > "$root/expected"
 cmp "$root/observed" "$root/expected"
 timeout -k 2 20 gcc hello.c -o "$root/check"
-timeout -k 2 5 "$root/check" StarryOS > "$root/observed"
+timeout -k 2 5 "$root/check" Starry > "$root/observed"
 cmp "$root/observed" "$root/expected"
 cat hello.c result.txt "$root/observed"
 echo CODEX_LIVE_COMPILE_PASSED

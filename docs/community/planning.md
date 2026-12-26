@@ -197,7 +197,7 @@ Labels 用于标记任务性质、领域和季度。维护者负责建立和维�
 
 每次稳定版本发布同时提供 `tgoskits-vxx.xx.xx`、`axvisor-vxx.xx.xx`、`starry-vxx.xx.xx`、`arceos-vxx.xx.xx` 四个源码压缩包，分别交付 TGOSKits 工作区和三个系统的源码。
 
-![一个季度稳定版本包含 TGOSKits、Axvisor、StarryOS 和 ArceOS 四个源码压缩包](./images/stable-release-sources.svg)
+![一个季度稳定版本包含 TGOSKits、Axvisor、Starry 和 ArceOS 四个源码压缩包](./images/stable-release-sources.svg)
 
 包名中的 `vxx.xx.xx` 替换为对应的稳定版本号，文件扩展名按实际压缩格式添加。四个源码包共同构成该季度的源码交付范围。
 

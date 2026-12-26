@@ -3,9 +3,9 @@ sidebar_position: 3
 sidebar_label: "运行"
 ---
 
-# StarryOS 运行
+# Starry 运行
 
-StarryOS 的 `qemu`、`uboot`、`board` 都先构建内核 ELF 并生成 AXBT sidecar。QEMU 运行在此基础上选择 rootfs、读取启动 TOML、补充显式 SMP，并以配置要求决定是否准备 BIN。
+Starry 的 `qemu`、`uboot`、`board` 都先构建内核 ELF 并生成 AXBT sidecar。QEMU 运行在此基础上选择 rootfs、读取启动 TOML、补充显式 SMP，并以配置要求决定是否准备 BIN。
 
 ## 1. QEMU 启动
 
@@ -23,7 +23,7 @@ flowchart TD
 未给出 `--qemu-config` 时，默认路径为：
 
 ```text
-os/StarryOS/configs/qemu/qemu-<arch>.toml
+platforms/axplat-dyn/boards/qemu-<arch>/starry/qemu-<arch>.toml
 ```
 
 启动 TOML 中的 `args` 提供 machine、CPU 和设备拓扑，`--smp` 可以替换或追加 `-smp`。根盘准备会按平台更新 `-drive`，并可补齐缺失的根盘或用户网络参数。配置启用 `uefi` 后，ostool 会为当前架构准备 OVMF 和启动用的 EFI 系统分区。
@@ -70,7 +70,7 @@ cargo xtask starry qemu
 # 指定 rootfs 与启动配置
 cargo xtask starry qemu --arch aarch64 \
   --rootfs rootfs-aarch64-alpine.img \
-  --qemu-config os/StarryOS/configs/qemu/qemu-aarch64.toml --smp 4
+  --qemu-config platforms/axplat-dyn/boards/qemu-aarch64/starry/qemu-aarch64.toml --smp 4
 
 # U-Boot 与板卡
 cargo xtask starry uboot --uboot-config path/to/uboot.toml

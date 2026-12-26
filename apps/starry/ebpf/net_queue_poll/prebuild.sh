@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the `net_queue_poll` eBPF demo (aya loader + embedded bytecode) as a static musl
-# binary and install it into the StarryOS rootfs overlay.
+# binary and install it into the Starry rootfs overlay.
 set -euo pipefail
 
 app_dir="${STARRY_APP_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"

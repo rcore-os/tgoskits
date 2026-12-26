@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-# Qalculate-QT graphical test for StarryOS.
+# Qalculate-QT graphical test for Starry.
 # Starts Weston compositor with DRM backend + pixman renderer,
 # launches qalculate-qt under Wayland to verify Qt6/Wayland
 # integration and compositor stability.

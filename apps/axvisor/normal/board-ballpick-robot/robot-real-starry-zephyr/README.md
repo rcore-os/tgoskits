@@ -1,6 +1,6 @@
-# AxVisor StarryOS + Zephyr 双客户机捡球应用
+# AxVisor Starry + Zephyr 双客户机捡球应用
 
-StarryOS 使用 USB 摄像头和 NPU 识别网球，通过 IVSHMEM 向 Zephyr 发送感知结果及运行配置。Zephyr 经 UART6 控制车轮和机械臂，并将控制结果发回 StarryOS。有限测试要求摄像头实际识别到球，抓取和放球阶段使用预设输入验证执行器动作。
+Starry 使用 USB 摄像头和 NPU 识别网球，通过 IVSHMEM 向 Zephyr 发送感知结果及运行配置。Zephyr 经 UART6 控制车轮和机械臂，并将控制结果发回 Starry。有限测试要求摄像头实际识别到球，抓取和放球阶段使用预设输入验证执行器动作。
 
 ## 准备板端文件
 
@@ -8,13 +8,13 @@ StarryOS 使用 USB 摄像头和 NPU 识别网球，通过 IVSHMEM 向 Zephyr �
 
 | 板端路径 | 内容 |
 | --- | --- |
-| `/guest/robot-real-starry-zephyr/starryos.bin` | 带 IVSHMEM、UVC 和 NPU 支持的 StarryOS 内核 |
+| `/guest/robot-real-starry-zephyr/starry.bin` | 带 IVSHMEM、UVC 和 NPU 支持的 Starry 内核 |
 | `/guest/robot-real-starry-zephyr/zephyr` | 带 `aka run` 和 IVSHMEM 控制端的 Zephyr 二进制 |
 | `/guest/robot-real-starry-zephyr/zephyr.dtb` | 同次构建生成的运行时设备树 |
-| `/guest/rootfs-aarch64-orangepi-jammy-1.img` | 以 VirtIO 块设备提供给 StarryOS 的 ext4 根盘 |
+| `/guest/rootfs-aarch64-orangepi-jammy-1.img` | 以 VirtIO 块设备提供给 Starry 的 ext4 根盘 |
 | 根盘内 `/home/orangepi/robot/aka-rk3588-dual/` | 双客户机运行包，含 `bin/tennis-perception`、启动脚本、运行库、模型和本机标定 |
 
-从 TGOSKits 仓库根目录构建 StarryOS。
+从 TGOSKits 仓库根目录构建 Starry。
 
 ```sh
 cargo xtask starry build \
@@ -22,14 +22,14 @@ cargo xtask starry build \
   --smp 1
 ```
 
-以 `target/aarch64-unknown-none-softfloat/release/starryos.bin` 部署 StarryOS。使用配置好的 Zephyr SDK、Python 环境及同一版 AKA 源码构建控制固件。
+以 `target/aarch64-unknown-none-softfloat/release/starry.bin` 部署 Starry。使用配置好的 Zephyr SDK、Python 环境及同一版 AKA 源码构建控制固件。
 
 ```sh
 apps/axvisor/normal/board-ballpick-robot/robot-real-starry-zephyr/build-zephyr.sh \
   "$AKA_SOURCE" "$ZEPHYR_BUILD"
 ```
 
-将 `$ZEPHYR_BUILD/zephyr/zephyr.bin` 和 `$ZEPHYR_BUILD/zephyr/robot-control.dtb` 分别部署为上表的 `zephyr` 和 `zephyr.dtb`。构建使用 TGOSKits 的公共 IVSHMEM Zephyr 模块和 Orange Pi ECAM 配置，扩展 Zephyr 的中断表以容纳 IVSHMEM 的 MSI-X 中断。StarryOS 与 Zephyr 分别使用 group 9 的 peer 0 和 peer 1。
+将 `$ZEPHYR_BUILD/zephyr/zephyr.bin` 和 `$ZEPHYR_BUILD/zephyr/robot-control.dtb` 分别部署为上表的 `zephyr` 和 `zephyr.dtb`。构建使用 TGOSKits 的公共 IVSHMEM Zephyr 模块和 Orange Pi ECAM 配置，扩展 Zephyr 的中断表以容纳 IVSHMEM 的 MSI-X 中断。Starry 与 Zephyr 分别使用 group 9 的 peer 0 和 peer 1。
 
 从已适配 IVSHMEM 的 AKA 源码生成 `tennis-perception` 和配套启动脚本。交叉编译时，`TGOSKITS_ROOT` 指向本仓库，`DUAL_RUNTIME_LIB_DIR` 指向配套 AArch64 运行库目录。使用与根盘兼容的工具链。将新程序、脚本、运行库和模型部署到上表的根盘内部目录，沿用这台机器的 `config/lekiwi_calibration.json` 和 `config/lekiwi_pick_config.txt`。演示入口 `run_dual_pick_demo_once.sh` 与 `run_dual_pick_ci_once.sh`、`run_dual_pick.sh` 及支持 `--robot-demo-once` 的程序须一起部署。
 
@@ -46,7 +46,7 @@ cargo xtask axvisor board \
   --board-type BallPick-Robot-Real --server <服务地址> --port <端口>
 ```
 
-看到 `axvisor:/$` 后，确认 StarryOS 和 Zephyr 均为 `running`，进入 Zephyr。
+看到 `axvisor:/$` 后，确认 Starry 和 Zephyr 均为 `running`，进入 Zephyr。
 
 ```text
 vm list
@@ -60,7 +60,7 @@ aka run
 aka status
 ```
 
-等待 Zephyr 完成控制器初始化，看到 `ZEPHYR_IVSHMEM_READY peer=0` 后，按 `Ctrl+X`，松开后按 `h` 回到 AxVisor，再进入 StarryOS。
+等待 Zephyr 完成控制器初始化，看到 `ZEPHYR_IVSHMEM_READY peer=0` 后，按 `Ctrl+X`，松开后按 `h` 回到 AxVisor，再进入 Starry。
 
 ```text
 vm console 1
@@ -87,4 +87,4 @@ cargo xtask axvisor app board -g normal \
   --board-type BallPick-Robot-Real --server <服务地址> --port <端口>
 ```
 
-运行器使用同一批预置文件，依次启动 Zephyr 控制端和 StarryOS 测试脚本，检查实际识球、脚本通过和 `AKA_DUAL_EXIT=0`。
+运行器使用同一批预置文件，依次启动 Zephyr 控制端和 Starry 测试脚本，检查实际识球、脚本通过和 `AKA_DUAL_EXIT=0`。

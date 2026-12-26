@@ -1,0 +1,30 @@
+[package]
+name = "ax-mm"
+version = "0.8.4"
+repository = "https://github.com/rcore-os/tgoskits"
+edition.workspace = true
+authors = ["Yuekai Jia <equation618@gmail.com>"]
+description = "ArceOS virtual memory management module"
+license.workspace = true
+
+[features]
+copy = ["page-table-generic/copy-from"]
+ipi = ["ax-irq/ipi"]
+
+[dependencies]
+ax-alloc = { workspace = true }
+ax-plat.workspace = true
+ax-percpu.workspace = true
+ax-irq.workspace = true
+ax-sync = { workspace = true, default-features = false, features = ["context", "spin"] }
+ax-lazyinit.workspace = true
+log.workspace = true
+ax-memory-addr.workspace = true
+ax-memory-set.workspace = true
+dma-api.workspace = true
+page-table-generic.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+ax-plat = {workspace = true, features = ["host-test"]}
+ax-percpu = {workspace = true, features = ["host-test"]}

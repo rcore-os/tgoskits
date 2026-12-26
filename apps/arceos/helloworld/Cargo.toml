@@ -9,17 +9,18 @@ publish = false
 default = ["arceos"]
 debugcon-smoke = ["arceos", "dep:some-serial"]
 arceos = ["dep:ax-std", "ax-std/arceos"]
-loong-efi-cmdline-smoke = ["cmdline-smoke", "ax-std/efi", "dep:someboot"]
+loong-efi-cmdline-smoke = ["cmdline-smoke", "axplat-dyn/efi", "dep:someboot"]
 loong-efi-initramfs-smoke = ["loong-efi-cmdline-smoke", "initramfs-smoke"]
-loong-efi-smoke = ["initramfs-smoke", "ax-std/efi", "dep:someboot", "dep:ax-alloc"]
-cmdline-smoke = ["arceos", "dep:ax-hal"]
+loong-efi-smoke = ["initramfs-smoke", "axplat-dyn/efi", "dep:someboot", "dep:ax-alloc"]
+cmdline-smoke = ["arceos", "dep:ax-plat"]
 initramfs-smoke = ["cmdline-smoke", "ax-std/fs", "dep:ax-fs-ng"]
-boot-resources-smoke = ["arceos", "ax-std/efi", "dep:someboot"]
+boot-resources-smoke = ["arceos", "axplat-dyn/efi", "dep:someboot"]
 block-root-smoke = ["initramfs-smoke", "ax-std/ext4fs", "ax-std/nvme"]
 
 [dependencies]
 ax-std = { workspace = true, optional = true, features = ["default"] }
-ax-hal = { workspace = true, optional = true }
+ax-plat = { workspace = true, optional = true }
+axplat-dyn = { workspace = true, optional = true, features = ["smp"] }
 ax-fs-ng = { workspace = true, optional = true }
 
 someboot = { workspace = true, optional = true, features = ["boot-resources"] }

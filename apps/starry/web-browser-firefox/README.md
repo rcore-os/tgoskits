@@ -1,6 +1,6 @@
-# web-browser-firefox — Firefox ESR on StarryOS
+# web-browser-firefox — Firefox ESR on Starry
 
-Runs [Firefox ESR](https://www.mozilla.org/firefox/enterprise/) on StarryOS and
+Runs [Firefox ESR](https://www.mozilla.org/firefox/enterprise/) on Starry and
 loads `https://www.4399.com/` over a real TLS connection, under a Weston
 compositor on the DRM backend presented through virtio-gpu and viewable over QEMU
 VNC. The default configuration rasterizes everything on the CPU (Weston's pixman
@@ -34,7 +34,7 @@ cargo xtask starry app qemu -t web-browser-firefox --arch x86_64
 
 To watch the page being rendered, connect a VNC viewer to the QEMU display
 (`-vnc :0` = `127.0.0.1:5900`) while the guest is running, or capture a frame
-with `scripts/visual-test/rfb_capture.py`.
+with `tools/visual-test/rfb_capture.py`.
 
 The GPU configuration needs a host DRM render node (`/dev/dri/renderD*`) that
 the user running QEMU can open, which `egl-headless` requires:

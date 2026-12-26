@@ -6,9 +6,9 @@ someboot 准备启动期内存并定义交接描述。平台接手后，由 some
 
 ### 1.1 资源计划
 
-[`boot_resources`](../../platforms/someboot/src/boot_resources/mod.rs) 的 `declare_boot_resources!` 将 `ResourceRequest` 数组写入保留的 `.someboot.resources` 链接节。请求包含资源 ID、容量、对齐、地址约束和可选的 `InitialContents`，不包含应用函数或静态指针。`prepare_static_plan()` 在退出 Boot Services 前校验整个计划、申请资源并初始化内容。失败时逆序归还本轮尚未发布的申请，EFI 启动层报告错误并终止启动。没有声明时不申请应用池。原生 UEFI 加载器通过 `someboot::boot_resources::reserve()` 申请 LoaderData 页。退出固件前需要执行的镜像通过 `reserve_image()` 申请 LoaderCode 页，避免依赖固件允许执行 LoaderData。axloader 的 ELF 加载器持有目标镜像的页分配，分配在 Boot Services 仍可用时释放。
+[`boot_resources`](../../boot/someboot/src/boot_resources/mod.rs) 的 `declare_boot_resources!` 将 `ResourceRequest` 数组写入保留的 `.someboot.resources` 链接节。请求包含资源 ID、容量、对齐、地址约束和可选的 `InitialContents`，不包含应用函数或静态指针。`prepare_static_plan()` 在退出 Boot Services 前校验整个计划、申请资源并初始化内容。失败时逆序归还本轮尚未发布的申请，EFI 启动层报告错误并终止启动。没有声明时不申请应用池。原生 UEFI 加载器通过 `someboot::boot_resources::reserve()` 申请 LoaderData 页。退出固件前需要执行的镜像通过 `reserve_image()` 申请 LoaderCode 页，避免依赖固件允许执行 LoaderData。axloader 的 ELF 加载器持有目标镜像的页分配，分配在 Boot Services 仍可用时释放。
 
-someboot 通过 `take_boot_arena()` 一次性移交 `BootResourceArena`。要使用该资源池，启动映像需启用 EFI 和 `someboot/boot-resources`。somehal 接收启动层交出的资源池，并用 `RawSpinLock` 管理分配、释放和快照。ArceOS 应用通过 `ax_hal::boot::boot_resources` 访问，未启用资源池时分配返回 `ResourceError::Unavailable`。`Allocation` 是分配的唯一所有者。资源池合计维护最多 128 个存活区间，槽位代际号防止陈旧句柄释放复用后的分配。分配从不可变前缀之后寻找不重叠的区间，容量或槽位不足时返回 `Capacity`。`snapshot()` 在同一次加锁中取得资源和存活分配记录。[somehal 资源池](../../platforms/somehal/src/boot_resources.rs) · [区间管理](../../platforms/someboot/src/boot_resources/intervals.rs)
+someboot 通过 `take_boot_arena()` 一次性移交 `BootResourceArena`。要使用该资源池，启动映像需启用 EFI 和 `someboot/boot-resources`。somehal 接收启动层交出的资源池，并用 `RawSpinLock` 管理分配、释放和快照。ArceOS 应用通过 `ax_hal::boot::boot_resources` 访问，未启用资源池时分配返回 `ResourceError::Unavailable`。`Allocation` 是分配的唯一所有者。资源池合计维护最多 128 个存活区间，槽位代际号防止陈旧句柄释放复用后的分配。分配从不可变前缀之后寻找不重叠的区间，容量或槽位不足时返回 `Capacity`。`snapshot()` 在同一次加锁中取得资源和存活分配记录。[somehal 资源池](../../platforms/common/somehal/src/boot_resources.rs) · [区间管理](../../boot/someboot/src/boot_resources/intervals.rs)
 
 继承目标依据自己的 `.someboot.resources` 静态计划保留资源 ID、容量和约束。没有计划时不继承应用池；请求较小容量时保留前缀容量，尾部扣除存活对象后可回收。资源容量与对象寿命分别表达：`HandoffSpec::image`、归档及 `preserve` 显式选择存活分配，旧 loader 的普通下载缓冲和已退役镜像不自动传给下一阶段。目标也是 axloader 时，仍保留它声明的等待下载容量，但祖先死亡的区间重新参与池内分配。
 
@@ -16,29 +16,29 @@ someboot 通过 `take_boot_arena()` 一次性移交 `BootResourceArena`。要使
 
 ### 1.2 构建边界
 
-[`lib.rs`](../../platforms/someboot/src/lib.rs)、[`Cargo.toml`](../../platforms/someboot/Cargo.toml) 与 [`build.rs`](../../platforms/someboot/build.rs) 共同以 `target_os = "uefi"` 隔离内核入口、页表、SMP 及其依赖，原生构建只保留公共能力和固件适配，也不生成内核链接脚本。其他目标继续使用原有根模块和符号路径，构建脚本派生的 `cfg(efi)` 保持原语义。构建模式由 target 确定，不使用反向 feature，避免 Cargo feature 合并改变产物模式。
+[`lib.rs`](../../boot/someboot/src/lib.rs)、[`Cargo.toml`](../../boot/someboot/Cargo.toml) 与 [`build.rs`](../../boot/someboot/build.rs) 共同以 `target_os = "uefi"` 隔离内核入口、页表、SMP 及其依赖，原生构建只保留公共能力和固件适配，也不生成内核链接脚本。其他目标继续使用原有根模块和符号路径，构建脚本派生的 `cfg(efi)` 保持原语义。构建模式由 target 确定，不使用反向 feature，避免 Cargo feature 合并改变产物模式。
 
 内核启用 `efi` 即可由固件直接启动并接收 EFI 交接。启用 `boot-resources` 后，内核还会处理自身的静态资源声明。`efi-handoff` 提供发布交接的能力，供加载器调用。内核的 `axplat-dyn → somehal → someboot` 依赖链可以独立构建，引导所需的固件适配由 someboot 提供。
 
 ## 2. EFI 交接
 
-[#3083](https://github.com/rcore-os/tgoskits/pull/3083) 覆盖 RISC-V 从本地 ESP 到目标内核的完整启动过程。[axloader 的 ESP 入口](../../bootloader/axloader/src/loader/esp.rs) 读取并装载 `kernel.elf`，通过 [`BootExecution`](../../bootloader/axloader/src/loader/execution.rs) 进入内核。`efi-boot` 提供公共固件协议，someboot 负责接收启动参数、规划内存、退出启动服务和建立运行时映射。该路径可以在没有网络设备的 QEMU 中独立验证。
+[#3083](https://github.com/rcore-os/tgoskits/pull/3083) 覆盖 RISC-V 从本地 ESP 到目标内核的完整启动过程。[axloader 的 ESP 入口](../../boot/axloader/src/loader/esp.rs) 读取并装载 `kernel.elf`，通过 [`BootExecution`](../../boot/axloader/src/loader/execution.rs) 进入内核。`efi-boot` 提供公共固件协议，someboot 负责接收启动参数、规划内存、退出启动服务和建立运行时映射。该路径可以在没有网络设备的 QEMU 中独立验证。
 
 [#2802](https://github.com/rcore-os/tgoskits/pull/2802) 可基于 #3083 或包含它的 `dev` 继续适配 RISC-V 的 SNP、HTTP 网络启动、OTA 和 K3 板卡。网络接收的内核应复用同一套 ELF 装载与交接逻辑。整理分支时移除重复的内核入口、旧 `efi_stub`、FDT 保留区处理和页表规划改动。
 
-`HandoffSpec` 描述目标镜像物理范围、cmdline、initramfs 和带 ID、版本的应用元数据。LoongArch 的 `PreparedHandoff` 在 axloader 中持有交接租约、归档和待发布记录。运行时停稳后，someboot 的 `SealedHandoff::publish()` 使用执行快照和回收凭据补齐内存图并发布记录，再由加载器进入目标 EFI 入口。调用方保留目标镜像分配。目标返回时，守卫在释放归档和租约前清除记录。LoongArch 旧路径使用退出 Boot Services 后保留的记录槽，原生 x86 UEFI 使用仍有效的固件服务发布和撤销。这两条路径各自维护其清理顺序。[交接描述](../../platforms/someboot/src/handoff/mod.rs) · [LoongArch 加载器](../../bootloader/axloader/src/axstd_loader/handoff.rs)
+`HandoffSpec` 描述目标镜像物理范围、cmdline、initramfs 和带 ID、版本的应用元数据。LoongArch 的 `PreparedHandoff` 在 axloader 中持有交接租约、归档和待发布记录。运行时停稳后，someboot 的 `SealedHandoff::publish()` 使用执行快照和回收凭据补齐内存图并发布记录，再由加载器进入目标 EFI 入口。调用方保留目标镜像分配。目标返回时，守卫在释放归档和租约前清除记录。LoongArch 旧路径使用退出 Boot Services 后保留的记录槽，原生 x86 UEFI 使用仍有效的固件服务发布和撤销。这两条路径各自维护其清理顺序。[交接描述](../../boot/someboot/src/handoff/mod.rs) · [LoongArch 加载器](../../boot/axloader/src/axstd_loader/handoff.rs)
 
 ### 2.1 协议与继承
 
-[`protocol::HandoffRecord`](../../platforms/someboot/src/handoff/protocol.rs) 使用 v4 和 GUID `7b9fa931-a25b-d043-b13c-63435428c473`，采用 `repr(C)`、固定宽度整数及有界数组：最多 8 个资源、128 个存活分配、128 个内存区、4095 字节 ASCII cmdline、512 字节应用元数据。它不保存 OTA 槽位或固定池。`boot_services_exited` 区分固件活动与继承阶段：前者不替代固件内存图，也不携带资源或归档；后者验证资源范围由保留的启动内存覆盖，镜像与归档分别属于显式存活分配、不覆盖不可变前缀，并验证区间、版本和边界。`caller_image` 描述旧阶段镜像，仅用于记账与验收，不授予访问权限。
+[`protocol::HandoffRecord`](../../boot/someboot/src/handoff/protocol.rs) 使用 v4 和 GUID `7b9fa931-a25b-d043-b13c-63435428c473`，采用 `repr(C)`、固定宽度整数及有界数组：最多 8 个资源、128 个存活分配、128 个内存区、4095 字节 ASCII cmdline、512 字节应用元数据。它不保存 OTA 槽位或固定池。`boot_services_exited` 区分固件活动与继承阶段：前者不替代固件内存图，也不携带资源或归档；后者验证资源范围由保留的启动内存覆盖，镜像与归档分别属于显式存活分配、不覆盖不可变前缀，并验证区间、版本和边界。`caller_image` 描述旧阶段镜像，仅用于记账与验收，不授予访问权限。
 
-LoongArch 的 [`handoff/received/loongarch64.rs`](../../platforms/someboot/src/handoff/received/loongarch64.rs) 在复用固件配置表之前，将完整记录复制到本镜像的私有存储，并负责继承资源及内存图的恢复；通用元数据副本属于 `handoff/received`，`handoff::inherited_metadata()` 不返回可被下一次生产事务改写的共享表引用。`boot_payload` 保存并交出唯一归档句柄，somehal 管理运行时领取、退役和回收记录。`arch/loongarch64/efi/mod.rs` 只转换固件表存储地址，函数指针保持原值；目标恢复内存图并跳过第二次 ExitBootServices。普通 EFI 消费端始终随 `cfg(efi)` 编译，资源恢复仅要求 `boot-resources`，与生产端 `efi-handoff` 独立。
+LoongArch 的 [`handoff/received/loongarch64.rs`](../../boot/someboot/src/handoff/received/loongarch64.rs) 在复用固件配置表之前，将完整记录复制到本镜像的私有存储，并负责继承资源及内存图的恢复；通用元数据副本属于 `handoff/received`，`handoff::inherited_metadata()` 不返回可被下一次生产事务改写的共享表引用。`boot_payload` 保存并交出唯一归档句柄，somehal 管理运行时领取、退役和回收记录。`arch/loongarch64/efi/mod.rs` 只转换固件表存储地址，函数指针保持原值；目标恢复内存图并跳过第二次 ExitBootServices。普通 EFI 消费端始终随 `cfg(efi)` 编译，资源恢复仅要求 `boot-resources`，与生产端 `efi-handoff` 独立。
 
 v4 与旧记录不兼容，沿用 v3 GUID，通过版本和结构大小拒绝旧记录。LoongArch 遇到旧 GUID 明确拒绝；生产者、目标和 A/B 槽必须在本次迁移中一起重建，不承诺旧二进制槽与新协议互相交接。持久 `State` 记录格式不变，但不能靠回滚至旧协议 loader 绕过这个重建要求。
 
 ### 2.2 固件路径
 
-EFI 入口验证配置表记录一次，再按实际启动来源决定从哪里取得参数和资源。标准固件路径由目标内核完成 `ExitBootServices`，LoongArch 旧式交接恢复已退出服务的调用方留存的资源。两条路径最后都进入 somehal 的主核初始化。[启动来源识别](../../platforms/someboot/src/handoff/source.rs)
+EFI 入口验证配置表记录一次，再按实际启动来源决定从哪里取得参数和资源。标准固件路径由目标内核完成 `ExitBootServices`，LoongArch 旧式交接恢复已退出服务的调用方留存的资源。两条路径最后都进入 somehal 的主核初始化。[启动来源识别](../../boot/someboot/src/handoff/source.rs)
 
 | 启动来源 | 参数、归档与资源 | `ExitBootServices` 归属 |
 | --- | --- | --- |
@@ -46,38 +46,38 @@ EFI 入口验证配置表记录一次，再按实际启动来源决定从哪里�
 | 标准 pre-EBS 交接 | 沿用固件路径，合法配置表记录另供应用元数据 | 目标内核 |
 | LoongArch legacy post-EBS 交接 | 校验记录与执行镜像后，从本地快照恢复参数、归档与内存图 | 最初由固件启动的内核 |
 
-原生 EFI 加载器把独占租约与目标镜像交给 `PreparedHandoff`。目标返回或发布中途失败时，统一撤销 LoadOptions、配置表和 initrd provider。恢复全部发布状态后才释放租约。无法恢复时保留仍可能被固件引用的分配和租约，调用方收到 `RollbackFailed` 后复位。退出服务通知阻止返回路径继续调用 Boot Services。[原生 UEFI 交接](../../platforms/someboot/src/handoff/firmware/mod.rs)
+原生 EFI 加载器把独占租约与目标镜像交给 `PreparedHandoff`。目标返回或发布中途失败时，统一撤销 LoadOptions、配置表和 initrd provider。恢复全部发布状态后才释放租约。无法恢复时保留仍可能被固件引用的分配和租约，调用方收到 `RollbackFailed` 后复位。退出服务通知阻止返回路径继续调用 Boot Services。[原生 UEFI 交接](../../boot/someboot/src/handoff/firmware/mod.rs)
 
-LoongArch 的 someboot 在首次退出 Boot Services 前安装交接记录槽，并负责内存图投影、记录发布和 EFI 调用。旧加载器从 somehal 取得运行时资源和存活分配快照，准备归档与记录，在设备停稳后交给 someboot 发布。归档消费后，可以把资源池内区间退役，或把独占完整页交给普通分配器。[LoongArch 平台交接](../../platforms/someboot/src/arch/loongarch64/efi/handoff.rs) · [旧加载器事务](../../bootloader/axloader/src/axstd_loader/handoff.rs)
+LoongArch 的 someboot 在首次退出 Boot Services 前安装交接记录槽，并负责内存图投影、记录发布和 EFI 调用。旧加载器从 somehal 取得运行时资源和存活分配快照，准备归档与记录，在设备停稳后交给 someboot 发布。归档消费后，可以把资源池内区间退役，或把独占完整页交给普通分配器。[LoongArch 平台交接](../../boot/someboot/src/arch/loongarch64/efi/handoff.rs) · [旧加载器事务](../../boot/axloader/src/axstd_loader/handoff.rs)
 
-`BootCell::update()` 只在主核独占状态时使用。更新期间不得保留共享借用，也不得从异常或诊断路径重入同一个状态。早期数据由主核在没有 Rust 堆分配的情况下构造，读者依靠各自的启动发布顺序读取。[启动状态容器](../../platforms/someboot/src/boot_cell.rs)
+`BootCell::update()` 只在主核独占状态时使用。更新期间不得保留共享借用，也不得从异常或诊断路径重入同一个状态。早期数据由主核在没有 Rust 堆分配的情况下构造，读者依靠各自的启动发布顺序读取。[启动状态容器](../../boot/someboot/src/boot_cell.rs)
 
 | 状态 | 写入阶段与首次读取 | 借用和发布依据 |
 | --- | --- | --- |
-| `BOOT_CONSOLE` | 主核绑定早期串口，平台初始化时接收串口并发布打印回调 | `BootLocalWord` 封装单条普通机器字访存。接管完成前，守卫拒绝诊断重入。次核在架构启动发布后读取运行时回调。[串口接管](../../platforms/someboot/src/console/mod.rs) |
-| `CMDLINE` | 主核在固件准备和设备树解析时复制参数，随后打印和传给内核 | 读取已保存的字节，在 `__someboot_main` 和次核启动前冻结。[启动参数](../../platforms/someboot/src/cmdline.rs) |
-| `BOOT_ENTROPY` | `prepare_primary` 一次性保存已读出的 EFI RNG 或 FDT seed，运行时读取种子副本 | 协议守卫在读出 seed 后即释放。主核在打开最终分页和启动次核前完成写入。[启动熵](../../platforms/someboot/src/entropy.rs) |
-| `BOOT_TABLE` | 主核完成启动页表后保存根，RISC-V 在分页前读取该值，分页后读本核 `satp` | 各架构按既有屏障和次核启动记录发布页表地址。[启动页表](../../platforms/someboot/src/mem/mmu.rs) |
-| `MEMORY_MAP` | 主核登记固件与保留页，启动分配与内存接管期间仍可更新 | 更新前收回旧借用。全表在主核完成接管后冻结，次核再读取。[启动内存](../../platforms/someboot/src/mem/mod.rs) |
-| RISC-V `TIMEBASE_FREQ` | 主核建立最终 FDT 后、打开分页前读取时钟频率 | 计时器读取已冻结的频率，架构启动顺序先于次核读访问。[RISC-V 入口](../../platforms/someboot/src/arch/riscv64/entry.rs) |
-| `EFI_RUNTIME_TABLE` | Boot Services 退出并确定运行时地址后发布系统表。LoongArch 继承路径复用已验证地址 | `FirmwareBootContext` 消费前关闭所有借出的协议，之后只发布保留表地址。somehal 在主核最终映射中登记运行时表。[运行时系统表](../../platforms/someboot/src/source/efi/runtime.rs) |
-| `PENDING`、`PUBLISHED`、`OWNED`、`CLAIMED` | 主核先登记 EFI 归档，再完成页保留并发布描述。主核在平台初始化时领取一次 | 查询返回值副本。唯一归档句柄移入 somehal，字节借用随句柄结束。归档消费和回收状态由 somehal 同步。[初始归档](../../platforms/someboot/src/boot_payload/mod.rs) |
-| `BOOT_ARENA` | 主核先准备资源和初始内容，再写入资源池。EFI 启动阶段可查询快照，平台初始化时移走整个池 | 固件调用发生在资源池写入之前。查询复制记录，移交取得池的所有权。资源池恢复先在临时值中校验完整布局。[资源池](../../platforms/someboot/src/boot_resources/allocation.rs) |
-| `RESERVED_CPU_AREAS`、`CPU_AREA_RUNTIME_COUNT` | 主核早期预留逐核区。somehal 构造逐核数据后，主核再发布可用数量 | 启动接口返回副本；补齐页表根后清理对应记录的缓存。架构唤醒前清理内核映像缓存，并按各架构的启动顺序发布给次核。[逐核记录](../../platforms/someboot/src/smp/mod.rs) · [次核唤醒](../../platforms/someboot/src/power.rs) |
-| `STORAGE`、`SNAPSHOT`、`INHERITED_TABLE`、`CONTEXT`、`RECLAIMED` | 主核先校验 EFI 记录并保存副本，再准备发送端上下文。接收内核完成内存接管后发布回收报告 | 本镜像的快照和元数据写完后只读。旧配置表地址只在启用发送端时保存，用于下次发布，运行时借用指向本地副本。[EFI 接收端](../../platforms/someboot/src/handoff/received/loongarch64.rs) · [发布上下文](../../platforms/someboot/src/arch/loongarch64/efi/handoff.rs) |
-| AArch64 `METHOD` | 主核在分页开启后解析 PSCI conduit。异常关机可以读取默认值或已发布值 | 写入期间暂时屏蔽可能重入的本地异常，写完恢复原 DAIF。正常次核唤醒只读取已发布值。[PSCI 选择](../../platforms/someboot/src/arch/aarch64/power.rs) |
+| `BOOT_CONSOLE` | 主核绑定早期串口，平台初始化时接收串口并发布打印回调 | `BootLocalWord` 封装单条普通机器字访存。接管完成前，守卫拒绝诊断重入。次核在架构启动发布后读取运行时回调。[串口接管](../../boot/someboot/src/console/mod.rs) |
+| `CMDLINE` | 主核在固件准备和设备树解析时复制参数，随后打印和传给内核 | 读取已保存的字节，在 `__someboot_main` 和次核启动前冻结。[启动参数](../../boot/someboot/src/cmdline.rs) |
+| `BOOT_ENTROPY` | `prepare_primary` 一次性保存已读出的 EFI RNG 或 FDT seed，运行时读取种子副本 | 协议守卫在读出 seed 后即释放。主核在打开最终分页和启动次核前完成写入。[启动熵](../../boot/someboot/src/entropy.rs) |
+| `BOOT_TABLE` | 主核完成启动页表后保存根，RISC-V 在分页前读取该值，分页后读本核 `satp` | 各架构按既有屏障和次核启动记录发布页表地址。[启动页表](../../boot/someboot/src/mem/mmu.rs) |
+| `MEMORY_MAP` | 主核登记固件与保留页，启动分配与内存接管期间仍可更新 | 更新前收回旧借用。全表在主核完成接管后冻结，次核再读取。[启动内存](../../boot/someboot/src/mem/mod.rs) |
+| RISC-V `TIMEBASE_FREQ` | 主核建立最终 FDT 后、打开分页前读取时钟频率 | 计时器读取已冻结的频率，架构启动顺序先于次核读访问。[RISC-V 入口](../../boot/someboot/src/arch/riscv64/entry.rs) |
+| `EFI_RUNTIME_TABLE` | Boot Services 退出并确定运行时地址后发布系统表。LoongArch 继承路径复用已验证地址 | `FirmwareBootContext` 消费前关闭所有借出的协议，之后只发布保留表地址。somehal 在主核最终映射中登记运行时表。[运行时系统表](../../boot/someboot/src/source/efi/runtime.rs) |
+| `PENDING`、`PUBLISHED`、`OWNED`、`CLAIMED` | 主核先登记 EFI 归档，再完成页保留并发布描述。主核在平台初始化时领取一次 | 查询返回值副本。唯一归档句柄移入 somehal，字节借用随句柄结束。归档消费和回收状态由 somehal 同步。[初始归档](../../boot/someboot/src/boot_payload/mod.rs) |
+| `BOOT_ARENA` | 主核先准备资源和初始内容，再写入资源池。EFI 启动阶段可查询快照，平台初始化时移走整个池 | 固件调用发生在资源池写入之前。查询复制记录，移交取得池的所有权。资源池恢复先在临时值中校验完整布局。[资源池](../../boot/someboot/src/boot_resources/allocation.rs) |
+| `RESERVED_CPU_AREAS`、`CPU_AREA_RUNTIME_COUNT` | 主核早期预留逐核区。somehal 构造逐核数据后，主核再发布可用数量 | 启动接口返回副本；补齐页表根后清理对应记录的缓存。架构唤醒前清理内核映像缓存，并按各架构的启动顺序发布给次核。[逐核记录](../../boot/someboot/src/smp/mod.rs) · [次核唤醒](../../boot/someboot/src/power.rs) |
+| `STORAGE`、`SNAPSHOT`、`INHERITED_TABLE`、`CONTEXT`、`RECLAIMED` | 主核先校验 EFI 记录并保存副本，再准备发送端上下文。接收内核完成内存接管后发布回收报告 | 本镜像的快照和元数据写完后只读。旧配置表地址只在启用发送端时保存，用于下次发布，运行时借用指向本地副本。[EFI 接收端](../../boot/someboot/src/handoff/received/loongarch64.rs) · [发布上下文](../../boot/someboot/src/arch/loongarch64/efi/handoff.rs) |
+| AArch64 `METHOD` | 主核在分页开启后解析 PSCI conduit。异常关机可以读取默认值或已发布值 | 写入期间暂时屏蔽可能重入的本地异常，写完恢复原 DAIF。正常次核唤醒只读取已发布值。[PSCI 选择](../../boot/someboot/src/arch/aarch64/power.rs) |
 
 ### 2.3 应用策略
 
-`axstd_loader` 显式声明 4 项资源，包括固定在 `0x200000` 的 32 MiB 镜像区、256 MiB 归档区、32 MiB EFI 槽执行区和 32 MiB 固件原文件区。`image` 持有目标镜像分配，`handoff` 持有交接事务，`ota` 持有 FAT 槽文件、状态提交和继承代次。原文件区用于初次验证、刷新并读回 `A.EFI`，因此未确认 trial 复位后能重新执行稳定槽。最初 loader 必须由可读的 EFI 文件系统启动，文件大小受声明容量限制。继承槽必须已有有效持久状态。[装载和资源计划](../../bootloader/axloader/src/axstd_loader/mod.rs) · [OTA 状态](../../bootloader/axloader/src/axstd_loader/ota.rs)
+`axstd_loader` 显式声明 4 项资源，包括固定在 `0x200000` 的 32 MiB 镜像区、256 MiB 归档区、32 MiB EFI 槽执行区和 32 MiB 固件原文件区。`image` 持有目标镜像分配，`handoff` 持有交接事务，`ota` 持有 FAT 槽文件、状态提交和继承代次。原文件区用于初次验证、刷新并读回 `A.EFI`，因此未确认 trial 复位后能重新执行稳定槽。最初 loader 必须由可读的 EFI 文件系统启动，文件大小受声明容量限制。继承槽必须已有有效持久状态。[装载和资源计划](../../boot/axloader/src/axstd_loader/mod.rs) · [OTA 状态](../../boot/axloader/src/axstd_loader/ota.rs)
 
-[`ota/handoff.rs`](../../bootloader/axloader/src/ota/handoff.rs) 编解码 axloader 自己的元数据 ID、版本、槽位和持久代次；someboot 只承载有界字节。固定镜像地址属于应用策略：若当前镜像已经占有相同执行区，则拒绝再次覆盖该区，不猜测 load bias。原生 x86 ELF 路径继续使用共同的 `HandoffSpec`。axloader 持有目标镜像的固件页和 someboot 返回的 `PreparedHandoff`，固件决定实际页申请与 EFI 生命周期。
+[`ota/handoff.rs`](../../boot/axloader/src/ota/handoff.rs) 编解码 axloader 自己的元数据 ID、版本、槽位和持久代次；someboot 只承载有界字节。固定镜像地址属于应用策略：若当前镜像已经占有相同执行区，则拒绝再次覆盖该区，不猜测 load bias。原生 x86 ELF 路径继续使用共同的 `HandoffSpec`。axloader 持有目标镜像的固件页和 someboot 返回的 `PreparedHandoff`，固件决定实际页申请与 EFI 生命周期。
 
-axloader 的 [`http_control`](../../bootloader/axloader/src/http_control.rs) 统一路由分类、单值控制头、epoch 和 trial 准入；状态查询不要求 epoch，修改请求仍核对当前代次。两前端仅保留传输与平台动作。共同 [`elf::ElfImage`](../../bootloader/axloader/src/elf.rs) 校验 ELF64、machine、段范围及可执行入口；x86 保留未对齐段与固件 load bias，LoongArch 后端拥有页对齐、固定地址和缓存策略。someboot 的 `handoff::cmdline` 同时约束生产与消费，4095 字节 ASCII 上限不再各自实现。
+axloader 的 [`http_control`](../../boot/axloader/src/http_control.rs) 统一路由分类、单值控制头、epoch 和 trial 准入；状态查询不要求 epoch，修改请求仍核对当前代次。两前端仅保留传输与平台动作。共同 [`elf::ElfImage`](../../boot/axloader/src/elf.rs) 校验 ELF64、machine、段范围及可执行入口；x86 保留未对齐段与固件 load bias，LoongArch 后端拥有页对齐、固定地址和缓存策略。someboot 的 `handoff::cmdline` 同时约束生产与消费，4095 字节 ASCII 上限不再各自实现。
 
 ### 2.4 运行时退出
 
-LoongArch 的目标会重用继承内存图中的空闲页；关闭 HTTP socket 不能证明旧网络设备已停止 DMA。退出由 [`ax-runtime::handoff::enter`](../../os/arceos/modules/axruntime/src/handoff.rs) 编排，someboot 不依赖网络、文件系统或任务：应用完成 OTA 状态提交、释放连接并准备好交接事务后，调用终结性的运行时交接入口。当前入口只接受一个运行处理器且不支持用户地址空间交接，应用必须先停止自己创建的任务及 I/O；多处理器退出不在本阶段能力内。
+LoongArch 的目标会重用继承内存图中的空闲页；关闭 HTTP socket 不能证明旧网络设备已停止 DMA。退出由 [`ax-runtime::handoff::enter`](../../components/runtime/ax-runtime/src/handoff.rs) 编排，someboot 不依赖网络、文件系统或任务：应用完成 OTA 状态提交、释放连接并准备好交接事务后，调用终结性的运行时交接入口。当前入口只接受一个运行处理器且不支持用户地址空间交接，应用必须先停止自己创建的任务及 I/O；多处理器退出不在本阶段能力内。
 
 退出顺序为文件系统同步与封存、块控制器停止及 IRQ 同步、网络协议任务退出并 join、网络 IRQ 同步及队列任务停止并 join、控制台排空和串口屏蔽，最后关闭本核 IRQ、抢占与 clockevent，再调用目标。块设备复用 `release_block_irqs_for_passthrough()` 已有的完整停稳契约。网络需要把 IRQ 同步、任务 join 与 DMA 停稳结果逐层返回；任何隔离保留只能保护当前内核，不能作为交接成功的证据。VirtIO 网络写入设备状态零后读取状态零，按 VirtIO 1.2 §2.4 确认设备不再访问旧队列，才允许释放队列 backing。
 
@@ -123,7 +123,7 @@ EDK II 加载 `BOOTRISCV64.EFI`。axloader 用 PC 相对寻址执行自身重定
 
 someboot 宿主 profile `boot-resources` 验证计划校验、部分申请回退、存活区间、退役与协议拒绝；原生 UEFI 产物契约检查实际 rlib、依赖与构建脚本输出，确认没有内核入口。Clippy 配置覆盖 x86 裸机、原生 x86 UEFI、AArch64 EFI 编译、RISC-V 非 EFI、LoongArch 普通 EFI、资源及交接生产组合。
 
-`python3 bootloader/axloader/scripts/loong-qemu-smoke.py` 先执行脱离网络、OTA 和交接生产端的资源应用，再在独占 FAT、QMP socket 和宿主端口中验证写满返回 `409 ota_storage_failed` 且状态不变，以及 HTTP 独立 ELF、cmdline/initramfs、未确认 trial 复位回滚、旧确认拒绝、新 trial 确认及再次复位后的稳定摘要。x86 使用 `cargo xtask axloader test qemu --target x86_64-unknown-uefi` 的既有可选 payload 和真实 FAT OTA 回归。宿主模型不能代替这些固件和持久存储证据。AArch64 EFI 镜像生成与 LoongArch 非 EFI 启动不在本轮范围。
+`python3 boot/axloader/scripts/loong-qemu-smoke.py` 先执行脱离网络、OTA 和交接生产端的资源应用，再在独占 FAT、QMP socket 和宿主端口中验证写满返回 `409 ota_storage_failed` 且状态不变，以及 HTTP 独立 ELF、cmdline/initramfs、未确认 trial 复位回滚、旧确认拒绝、新 trial 确认及再次复位后的稳定摘要。x86 使用 `cargo xtask axloader test qemu --target x86_64-unknown-uefi` 的既有可选 payload 和真实 FAT OTA 回归。宿主模型不能代替这些固件和持久存储证据。AArch64 EFI 镜像生成与 LoongArch 非 EFI 启动不在本轮范围。
 
 
 ## 4. 启动内存回收
@@ -132,13 +132,13 @@ someboot 宿主 profile `boot-resources` 验证计划校验、部分申请回退
 
 ### 4.1 内存分类
 
-[`MemoryType`](../../components/kernutil/src/memory.rs) 明确区分固件保留、当前启动分配和等待接管的旧分配。`BootData` 用于 early RAM、资源及载荷，`BootReclaimable` 用于上一阶段仍被执行上下文引用的内存。`Reserved` 继续表示固件或无法证明可回收的区域；Runtime Services、系统表、配置表数组、各配置表载荷所处的固件描述符、ACPI 与 MMIO 均保持保护。共享交接记录本身仍在 EFI Runtime Services 内存里，复制记录不意味着可以释放原表。
+[`MemoryType`](../../components/base/kernutil/src/memory.rs) 明确区分固件保留、当前启动分配和等待接管的旧分配。`BootData` 用于 early RAM、资源及载荷，`BootReclaimable` 用于上一阶段仍被执行上下文引用的内存。`Reserved` 继续表示固件或无法证明可回收的区域；Runtime Services、系统表、配置表数组、各配置表载荷所处的固件描述符、ACPI 与 MMIO 均保持保护。共享交接记录本身仍在 EFI Runtime Services 内存里，复制记录不意味着可以释放原表。
 
-[`received::loongarch64::receiver_map`](../../platforms/someboot/src/handoff/received/loongarch64.rs) 将旧 `KImage`、`PerCpuData` 和 `BootData` 转成待回收，再扣除目标静态计划、当前镜像、未消费归档及显式存活对象。所有裁剪通过 [`BootMap::assign`](../../platforms/someboot/src/handoff/memory.rs) 构建候选 map；覆盖固件区、区间缺口或超过 128 段时失败，原 map 不变。目标自身 early allocator 只取 `Free`，不能提前使用待回收范围。
+[`received::loongarch64::receiver_map`](../../boot/someboot/src/handoff/received/loongarch64.rs) 将旧 `KImage`、`PerCpuData` 和 `BootData` 转成待回收，再扣除目标静态计划、当前镜像、未消费归档及显式存活对象。所有裁剪通过 [`BootMap::assign`](../../boot/someboot/src/handoff/memory.rs) 构建候选 map；覆盖固件区、区间缺口或超过 128 段时失败，原 map 不变。目标自身 early allocator 只取 `Free`，不能提前使用待回收范围。
 
 ### 4.2 不可返回的接管
 
-[`ax-runtime::handoff::enter`](../../os/arceos/modules/axruntime/src/handoff.rs) 负责文件系统、IRQ、任务与 DMA 的停稳，随后在 IRQ 和抢占关闭的无分配窗口中形成 `ExecutionSnapshot`。[`page-table-generic::visit_table_frames`](../../memory/page-table-generic/src/table.rs) 只读遍历根表完整跨度及中间表帧，不包括叶数据页；[`ax-mm`](../../os/arceos/modules/axmm/src/lib.rs) 持有活动地址空间锁并核对硬件根表。栈与 TLS 由资源所有者报告真实 backing，虚拟栈逐物理页报告，bootstrap 栈使用平台提供的边界。
+[`ax-runtime::handoff::enter`](../../components/runtime/ax-runtime/src/handoff.rs) 负责文件系统、IRQ、任务与 DMA 的停稳，随后在 IRQ 和抢占关闭的无分配窗口中形成 `ExecutionSnapshot`。[`page-table-generic::visit_table_frames`](../../components/memory/page-table-generic/src/table.rs) 只读遍历根表完整跨度及中间表帧，不包括叶数据页；[`ax-mm`](../../components/memory/ax-mm/src/lib.rs) 持有活动地址空间锁并核对硬件根表。栈与 TLS 由资源所有者报告真实 backing，虚拟栈逐物理页报告，bootstrap 栈使用平台提供的边界。
 
 交接时必须先保护旧执行环境，再让目标建立自己的环境。准备阶段仍允许分配和失败回退；设备退出后不再恢复旧运行时，封存失败或目标返回都复位。
 
@@ -163,11 +163,11 @@ sequenceDiagram
     T->>T: freeze platform lists, initialize allocator
 ```
 
-[`axplat-dyn::boot::main`](../../platforms/axplat-dyn/src/boot.rs) 在主 CPU 绑定成功后、`call_main` 前调用完成入口。此时 someboot 已安装本镜像的页表、异常入口和栈，`bind_current_cpu` 又替换了 CPU-local。此后旧代码、栈与表页才成为普通 RAM；返回旧 EFI 调用帧已不合法。原生 x86 UEFI 仍遵循活动固件与返回式调用的生命周期，不执行这条后 EBS 回收路径。
+[`axplat_dyn::boot::start_primary`](../../platforms/axplat-dyn/src/boot/mod.rs) 在绑定主核后完成启动内存接管，再以 `PrimaryBoot` 调用平台二进制绑定的内核回调。此时 someboot 已安装本镜像的页表、异常入口和栈，`bind_current_cpu` 已切换逐核状态。旧代码、栈与表页在接管后才能进入普通内存池。原生 x86 UEFI 仍遵循活动固件和返回式调用的生命周期。
 
 ### 4.3 后期归还与验证
 
-[`boot_payload::Initramfs`](../../platforms/someboot/src/boot_payload/mod.rs) 是不可复制的归档句柄，`bytes()` 的借用受其寿命约束。主核入口把句柄移交给 [somehal 的归档模块](../../platforms/somehal/src/host_initramfs.rs)。解包及符号表复制完成后，`finish(self)` 消耗句柄。设备树只提供字节范围，只有原先空闲且完全落在归档内的整页可以归还；已有保留区和不完整的边界页保持保留。
+[`boot_payload::Initramfs`](../../boot/someboot/src/boot_payload/mod.rs) 是不可复制的归档句柄，`bytes()` 的借用受其寿命约束。主核入口把句柄移交给 [somehal 的归档模块](../../platforms/common/somehal/src/host_initramfs.rs)。解包及符号表复制完成后，`finish(self)` 消耗句柄。设备树只提供字节范围，只有原先空闲且完全落在归档内的整页可以归还；已有保留区和不完整的边界页保持保留。
 
 对继承的归档，`BootResourceArena::transferable_tail()` 在不释放原分配记录的前提下，找出超出接收方保留容量的尾页。归档页移交明确区分待移交与三种终态：待移交只由唯一的 `InitramfsReclaim` 凭证表示，凭证尚未提交时不算已移交且 `reclaimed_initramfs()` 返回 `None`。分配器返回非零管理量后，`complete(self, managed)` 一次性消费凭证，退役原资源池分配成功才记录 `Transferred` 回执（包含区间与管理量）并令 `reclaimed_initramfs()` 返回该区间；退役时发现先前已验证的原分配记录缺失属于不可恢复的内部不变量失败，`complete()` 返回错误且不记录终态或成功回执，调用方不得继续并留下双重归属。整段分配都在接收方保留容量内时，`archive_tail()` 返回 `Ok(None)`，`from_pages()` 退役原资源池分配并记录 `ReturnedToPool` 终态，`reclaimed_initramfs()` 保持 `None`；`archive_tail()` 或该退役操作发现记录缺失同样按内部不变量失败中止，不记录 `Retained`。分配器返回 `Ok(None)` 或错误时，`retain(self)` 一次性消费凭证并记录 `Retained`，原资源池分配保持存活且不退役；丢弃未提交凭证同样记录 `Retained`，类型上的 `#[must_use]` 提示调用方显式提交或保留。
 
@@ -181,7 +181,7 @@ sequenceDiagram
 
 ### 4.4 交接前后的内存分布
 
-LoongArch 在线 axloader 持有完整资源容量，实际对象只占其中一部分。[`receiver_map`](../../platforms/someboot/src/handoff/received/loongarch64.rs) 根据接收方的计划和存活对象重新划分用途；同一模块的 `complete_takeover()` 完成后才允许普通分配器使用旧阶段的页面。图按用途分组，不按地址比例绘制；只有 IMAGE 起点 `0x200000` 固定，其他物理地址由本次固件分配决定。
+LoongArch 在线 axloader 持有完整资源容量，实际对象只占其中一部分。[`receiver_map`](../../boot/someboot/src/handoff/received/loongarch64.rs) 根据接收方的计划和存活对象重新划分用途；同一模块的 `complete_takeover()` 完成后才允许普通分配器使用旧阶段的页面。图按用途分组，不按地址比例绘制；只有 IMAGE 起点 `0x200000` 固定，其他物理地址由本次固件分配决定。
 
 ```mermaid
 flowchart LR
@@ -212,7 +212,7 @@ flowchart LR
 
 旧固件 loader 的镜像可以在 loader → OTA loader 时先转成普通 RAM；OTA loader 的镜像位于保留的 SLOT 容量内，要等普通目标不再声明这个池时才转成普通 RAM。两者可能处于不同回收阶段，因此 `reclaimed::exercise()` 同时核对最新交接报告和宿主从日志取得的两级镜像范围。测试在每个要求范围内实际取得至少一个完整普通页、写满并读回，不宣称逐页覆写了整个容量。
 
-原生 x86 UEFI 的 axloader 保留仍可能返回的调用帧和缓冲区，接收内核自己执行 ExitBootServices。随后 `source::efi::memmap` 把符合条件的 Loader 和 Boot Services 描述符转成 `Free`，再排除目标、归档和固件仍引用的存储。[原生 UEFI 交接](../../platforms/someboot/src/handoff/firmware/mod.rs) · [EFI 内存图](../../platforms/someboot/src/source/efi/memmap/mod.rs)
+原生 x86 UEFI 的 axloader 保留仍可能返回的调用帧和缓冲区，接收内核自己执行 ExitBootServices。随后 `source::efi::memmap` 把符合条件的 Loader 和 Boot Services 描述符转成 `Free`，再排除目标、归档和固件仍引用的存储。[原生 UEFI 交接](../../boot/someboot/src/handoff/firmware/mod.rs) · [EFI 内存图](../../boot/someboot/src/source/efi/memmap/mod.rs)
 
 ```mermaid
 flowchart LR

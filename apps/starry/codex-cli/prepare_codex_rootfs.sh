@@ -14,7 +14,7 @@ usage() {
     cat <<EOF
 Usage: $(basename "$0") [OPTIONS]
 
-Prepare a local rootfs for the StarryOS Codex CLI example.
+Prepare a local rootfs for the Starry Codex CLI example.
 
 Options:
   --auth-json PATH     Host auth.json to inject as /root/.codex/auth.json

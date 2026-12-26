@@ -7,7 +7,7 @@ sidebar_label: "测试"
 
 ArceOS 的 suite 测试覆盖两类用例：**Rust 用例**（统一入口为 `arceos-test-suit`，单个用例由 crate feature 控制）和 **C 用例**（通过 Makefile 构建的 C 语言程序，由 `test_cmd` 文件定义测试序列）。Cargo `[[test]]` 形式的 crate axtest 不再由本命令发现，统一使用 [`cargo xtask ktest qemu`](../ktest)。
 
-普通测试适配位于 `scripts/axbuild/src/test/normal/`，共用构建/运行能力位于 `scripts/axbuild/src/execution/`。具有相同有效构建身份的用例共享编译；Rust每个批次启动一次，批次内逐项执行并判定结果。共享框架的完整说明见 [测试基础设施](../test_infra)；本文描述 ArceOS 特有的测试目录结构和两类用例的处理差异。
+普通测试适配位于 `tools/axbuild/src/test/normal/`，共用构建/运行能力位于 `tools/axbuild/src/execution/`。具有相同有效构建身份的用例共享编译；Rust每个批次启动一次，批次内逐项执行并判定结果。共享框架的完整说明见 [测试基础设施](../test_infra)；本文描述 ArceOS 特有的测试目录结构和两类用例的处理差异。
 
 ## 命令
 
@@ -25,9 +25,9 @@ ArceOS 测试提供 `rust` 和 `c` 两个预定义组，以及自定义组：
 
 | 组 | 路径 | 说明 |
 |----|------|------|
-| `rust` | `test-suit/arceos/rust/` | Rust feature 测试 |
-| `c` | `test-suit/arceos/c/` | C 语言测试 |
-| 自定义 | `test-suit/arceos/<group>/` | 通过 `--test-group` 选择 |
+| `rust` | `tests/system/arceos/rust/` | Rust feature 测试 |
+| `c` | `tests/system/arceos/c/` | C 语言测试 |
+| 自定义 | `tests/system/arceos/<group>/` | 通过 `--test-group` 选择 |
 
 Rust 组和 C 组是预定义的标准组，分别用于验证 ArceOS 的 Rust 应用和 C 语言兼容性。自定义组允许开发者按需添加新的测试类别。
 
@@ -48,7 +48,7 @@ Rust 组和 C 组是预定义的标准组，分别用于验证 ArceOS 的 Rust �
 Rust 组只保留一个 Cargo 项目，测例按模块分层存放，并通过 feature 选择：
 
 ```text
-test-suit/arceos/rust/
+tests/system/arceos/rust/
 ├── Cargo.toml
 ├── suite.toml         # run_order列启动顺序，具名batches登记tests
 ├── build.rs           # 按声明顺序生成目标函数表
@@ -110,7 +110,7 @@ flowchart TD
 
 ### FAT32 rootfs 准备
 
-`rootfs::prepare_default_qemu_fat32_rootfs()` 为需要磁盘的 feature（如 `fs-basic`、`general`）在 `tmp/axbuild/runtime-assets/arceos/rust/` 下生成临时 FAT32 镜像，并补丁到 QEMU 的 `-drive`。这与 StarryOS/Axvisor 的 managed rootfs 注入是不同的路径——ArceOS 不经过共享的 `test/case/` 资产注入层。
+`rootfs::prepare_default_qemu_fat32_rootfs()` 为需要磁盘的 feature（如 `fs-basic`、`general`）在 `tmp/axbuild/runtime-assets/arceos/rust/` 下生成临时 FAT32 镜像，并补丁到 QEMU 的 `-drive`。这与 Starry/Axvisor 的 managed rootfs 注入是不同的路径——ArceOS 不经过共享的 `test/case/` 资产注入层。
 
 ## C 用例
 
@@ -156,7 +156,7 @@ flowchart TD
 | 步骤 | 源码位置 | 行为 |
 |------|----------|------|
 | Feature 解析 | `c_qemu.rs::c_qemu_features_for_run()` | `--test-case` 选中单个，省略时选 `all`；未知 feature 报错 |
-| 配置定位 | `c_qemu.rs::load_arceos_c_test_suit_qemu_case()` | 从 `test-suit/arceos/c/` 定位 `build-<target>.toml` 和 `qemu-<arch>.toml` |
+| 配置定位 | `c_qemu.rs::load_arceos_c_test_suit_qemu_case()` | 从 `tests/system/arceos/c/` 定位 `build-<target>.toml` 和 `qemu-<arch>.toml` |
 | Build Config 校验 | `c_qemu.rs::load_c_test_build_config()` | 必须含 `app-c` 字段（如 `app-c = "c"`），否则报错 |
 | Package 锁定 | `build_and_run_c_test()` | `prepare_request` 时 `package = "ax-libc"`，与 C app 路径绑定 |
 | C 编译 | `cbuild::build_c_app()` | 使用 CMake + musl 交叉工具链，注入 `c-define:<FEATURE>` 宏选择用例 |
@@ -181,7 +181,7 @@ flowchart TD
 
 构建步骤：
 1. **构建 ax-libc**：先编译 `ax-libc` Rust 包，生成 `libax_libc.a` 静态库和 `linker.x` 链接脚本
-2. **编译 C 运行时**：将 `os/arceos/ulib/axlibc/c/` 下的 C 源码（如 `libc.c`）交叉编译为 `.o` 文件并归档为 `libc.a`
+2. **编译 C 运行时**：将 `components/compat/ax-libc/c/` 下的 C 源码（如 `libc.c`）交叉编译为 `.o` 文件并归档为 `libc.a`
 3. **编译用户 C 源码**：将用户 C 源码目录下的文件交叉编译为 `.o` 文件
 4. **链接**：将 Rust 静态库、C 运行时库、用户程序和链接脚本合并为 ELF 可执行文件
 5. **Strip**：去除调试信息生成最终二进制

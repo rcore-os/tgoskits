@@ -12,7 +12,6 @@ on:
   pull_request:
     paths:
       - ".cargo/**"
-      - "container/**"
       - ".github/actions/build-docs/**"
       - ".github/actions/publish-container/action.yml"
       - ".github/actions/ci-plan/**"
@@ -32,20 +31,13 @@ on:
       - "Cargo.lock"
       - "rust-toolchain.toml"
       - "apps/**"
-      - "benchmarks/**"
-      - "bootloader/**"
+      - "boot/**"
       - "components/**"
       - "drivers/**"
-      - "fs/**"
-      - "memory/**"
-      - "net/**"
-      - "os/**"
+      - "kernels/**"
       - "platforms/**"
-      - "scripts/**"
-      - "test-suit/**"
+      - "tests/**"
       - "tools/**"
-      - "virtualization/**"
-      - "xtask/**"
       - "!**/*.md"
   workflow_dispatch:
     inputs:
@@ -241,7 +233,7 @@ jobs:
           SINCE_SHA: ${{ inputs.since_sha || '' }}
           PUSH_BEFORE_SHA: ${{ github.event.before || '' }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
-        run: bash scripts/test/ci_resolve_since.sh
+        run: bash tools/ci/ci_resolve_since.sh
 
       - name: Plan check matrices
         id: matrix
@@ -260,7 +252,7 @@ jobs:
       - name: Resolve pinned images
         id: images
         if: steps.route.outputs.should_run == 'true'
-        run: python3 scripts/test/ci_images.py >> "$GITHUB_OUTPUT"
+        run: python3 tools/ci/ci_images.py >> "$GITHUB_OUTPUT"
 
   publish_base:
     name: Images / publish / base
@@ -417,7 +409,7 @@ jobs:
           CI_TEST_WORKSPACE_PACKAGES: ${{ needs.plan_ci.outputs.workspace_packages }}
         run: |
           set -euo pipefail
-          python3 scripts/test/check_ci_routing.py
+          python3 tools/ci/check_ci_routing.py
           run_ci_tests=false
           if [ "$EVENT_NAME" = "workflow_dispatch" ] \
             || [ "$GIT_REF" = "refs/heads/dev" ] \
@@ -427,14 +419,14 @@ jobs:
           elif ! merge_base="$(git merge-base "$SINCE_REF" HEAD 2>/dev/null)"; then
             run_ci_tests=true
           elif git diff --name-only "$merge_base" HEAD -- \
-            .github scripts apps test-suit virtualization/axvm/tests/guests/virq \
+            .github tools/ci tools/axbuild tools/xtask apps tests components/virtualization/axvm/tests/guests/virq \
             | grep -q .; then
             run_ci_tests=true
           fi
           if [ "$run_ci_tests" = "true" ]; then
             test_log="$RUNNER_TEMP/ci-tests.log"
             if ! python3 -m unittest discover \
-              -s scripts/test -p 'test_ci_*.py' >"$test_log" 2>&1; then
+              -s tools/ci -p 'test_ci_*.py' >"$test_log" 2>&1; then
               cat "$test_log"
               exit 1
             fi

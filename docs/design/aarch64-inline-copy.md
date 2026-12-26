@@ -10,13 +10,13 @@ AArch64 裸机构建通过 `CargoBuildTarget.rustflags` 调整短复制的内联
 
 [LLVM 23 的 AArch64 实现](https://github.com/llvm/llvm-project/blob/release/23.x/llvm/lib/Target/AArch64/AArch64ISelLowering.cpp) 在严格对齐模式下把 `MaxStoresPerMemcpy` 设为 4，其他模式下设为 16。即使源与目标已经满足标量访问对齐，较大的聚合值也可能因为这个代价上限被转换为函数调用。
 
-[`bare_build_target_for()`](../../scripts/axbuild/src/build/bare_build.rs) 为工作区 AArch64 裸机目标提供 `-Cllvm-args=--max-store-memcpy=16`。参数的单位是内联存储操作数，不是字节数；实际访问宽度仍由 LLVM 的合法化规则与已知对齐决定。该选项还覆盖 LLVM 的对应体积优化上限，因此修改它时也要检查代码体积与缓存代价。
+[`bare_build_target_for()`](../../tools/axbuild/src/build/bare_build.rs) 为工作区 AArch64 裸机目标提供 `-Cllvm-args=--max-store-memcpy=16`。参数的单位是内联存储操作数，不是字节数；实际访问宽度仍由 LLVM 的合法化规则与已知对齐决定。该选项还覆盖 LLVM 的对应体积优化上限，因此修改它时也要检查代码体积与缓存代价。
 
 ### 1.2 访问约束
 
-[`aarch64-unknown-none-softfloat.json`](../../scripts/targets/bare/aarch64-unknown-none-softfloat.json) 继续声明 `+strict-align`、`-neon` 与 soft-float ABI。提高内联代价上限没有改变 `getOptimalMemOpType()` 对源、目标对齐和可用寄存器类型的选择条件。
+[`aarch64-unknown-none-softfloat.json`](../../tools/targets/bare/aarch64-unknown-none-softfloat.json) 继续声明 `+strict-align`、`-neon` 与 soft-float ABI。提高内联代价上限没有改变 `getOptimalMemOpType()` 对源、目标对齐和可用寄存器类型的选择条件。
 
-[`someboot::el_entry()`](../../platforms/someboot/src/arch/aarch64/entry.rs) 在启用 MMU 前执行早期初始化，因此启动代码仍需要严格对齐。不能用全局关闭 `strict-align` 代替这项代价调整，也不能用开启内核 SIMD 获得更宽复制。其他裸机架构、标准库检查目标及外部目标没有因此增加编译默认值。
+[`someboot::el_entry()`](../../boot/someboot/src/arch/aarch64/entry.rs) 在启用 MMU 前执行早期初始化，因此启动代码仍需要严格对齐。不能用全局关闭 `strict-align` 代替这项代价调整，也不能用开启内核 SIMD 获得更宽复制。其他裸机架构、标准库检查目标及外部目标没有因此增加编译默认值。
 
 ## 2. 构建接入
 
@@ -24,7 +24,7 @@ AArch64 裸机构建通过 `CargoBuildTarget.rustflags` 调整短复制的内联
 
 ### 2.1 参数流向
 
-[`build_cargo_args()`](../../scripts/axbuild/src/build/info.rs) 先加入目标默认值，再加入调用方参数，通过 Cargo 的目标 `rustflags` 传给 rustc。[`ClippyCheck::cargo_invocation()`](../../scripts/axbuild/src/checks/clippy/check.rs) 则把同一组默认值放在 `--` 后、已有 rustc 参数之前。位置无关代码、链接脚本和调用方配置沿原有流程保留。
+[`build_cargo_args()`](../../tools/axbuild/src/build/info.rs) 先加入目标默认值，再加入调用方参数，通过 Cargo 的目标 `rustflags` 传给 rustc。[`ClippyCheck::cargo_invocation()`](../../tools/axbuild/src/checks/clippy/check.rs) 则把同一组默认值放在 `--` 后、已有 rustc 参数之前。位置无关代码、链接脚本和调用方配置沿原有流程保留。
 
 两条入口共享参数所有者，图中的分叉只表示 Cargo 构建参数与 Clippy 参数的不同装配位置。
 

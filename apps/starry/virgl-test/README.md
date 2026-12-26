@@ -1,6 +1,6 @@
 # virgl-test 3D 加速人工验收
 
-在 StarryOS 上运行 Weston (DRM backend + GL 渲染器) 作为 Wayland compositor，
+在 Starry 上运行 Weston (DRM backend + GL 渲染器) 作为 Wayland compositor，
 通过 Mesa 的 virgl (gallium) 驱动走 virtio-gpu 3D 命令到达 QEMU host 的
 virglrenderer，验证从内核 DRM 到 Mesa 用户态再到 virgl 硬件加速渲染的全链路连通性。
 
@@ -16,7 +16,7 @@ Web(VNC/noVNC)、SPICE 或串口画面人工检查，
 自动结束，也不会打印 `VIRGL_TEST_PASSED` / `VIRGL_TEST_FAILED` 之类的机器判定标记。
 
 诊断主证据是 `GL_RENDERER=virgl`、Weston 日志和 VNC/SPICE 可见画面；`strace`
-只是**可选**诊断，StarryOS 内核跟踪能力不完整时会自动退化为直接运行 glmark2，
+只是**可选**诊断，Starry 内核跟踪能力不完整时会自动退化为直接运行 glmark2，
 此时不会产生跟踪轨迹。
 
 ## 人工验收清单
@@ -121,7 +121,7 @@ cargo xtask starry app qemu -t virgl-test --arch x86_64
 
 这会依次：
 
-- 构建 StarryOS 内核（含 DRM display + virtio-gpu 3D + PRIME dma-buf 支持）
+- 构建 Starry 内核（含 DRM display + virtio-gpu 3D + PRIME dma-buf 支持）
 - 运行 `prebuild.sh` 构建 rootfs overlay（rootfs 扩容到 5120M，用 qemu-user-static
   安装 Alpine 包——含可选的 `strace`——并全量升级以启用 virgl、拷贝 Mesa/GL 运行时库、
   注入 weston.ini 与 runner.sh，写入 `/etc/profile.d/virgl-autostart.sh` 登录自启脚本）

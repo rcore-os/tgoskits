@@ -1,6 +1,6 @@
 # ffplay Wayland 集成测试！
 
-在 StarryOS 上运行 Weston (DRM backend + GL/llvmpipe 渲染器) 作为 Wayland
+在 Starry 上运行 Weston (DRM backend + GL/llvmpipe 渲染器) 作为 Wayland
 compositor，然后通过 ffplay (SDL2 Wayland 输出) 播放测试视频，验证从内核
 DRM 到 Mesa 用户态再到 Wayland 协议的全链路连通性。
 
@@ -42,7 +42,7 @@ cargo xtask starry app qemu -t ffplay --arch x86_64
 ```
 
 这会依次：
-- 构建 StarryOS 内核（含 DRM display + PRIME dma-buf 支持）
+- 构建 Starry 内核（含 DRM display + PRIME dma-buf 支持）
 - 运行 `prebuild.sh`：按 Alpine 包安装结果注入 Weston、Mesa 和 ffplay；需要时扩容本次运行的 rootfs 副本，不修改共享镜像；用宿主 `ffmpeg` 生成 320×180 测试视频
 - 启动 QEMU（virtio-gpu-pci 320×180，VNC :0，4 核 2G，UEFI 启动）
 - 等待测试结果（Weston socket 等待上限 300 秒，ffplay 播放上限 60 秒）

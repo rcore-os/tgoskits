@@ -1,0 +1,15 @@
+# See the aarch64 unified QEMU build for why `web-ui` rides along here.
+features = [
+    "ax-driver/nvme",
+    "web-ui",
+
+    "sstc",
+]
+log = "Info"
+target = "riscv64gc-unknown-none-elf"
+vm_configs = [
+    "platforms/axplat-dyn/boards/qemu-riscv64/axvisor/guests/linux-virtio-blk.toml",
+    "platforms/axplat-dyn/boards/qemu-riscv64/axvisor/guests/linux-virtio-blk-vm2.toml",
+    "tests/system/axvisor/qemu/riscv64/smoke/guest-smp-ipi.toml",
+]
+max_cpu_num = 4

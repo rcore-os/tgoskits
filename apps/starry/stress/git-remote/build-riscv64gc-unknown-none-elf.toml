@@ -1,5 +1,5 @@
 features = [
-  "ax-runtime/rtc",
+  "rtc",
   "ax-driver/rtc",
   "ax-driver/serial",
   "ax-driver/nvme",

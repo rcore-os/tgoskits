@@ -403,7 +403,7 @@ disabled = [
 
 受控 A/B 测试中，只保护 PCIe PHY 后，网页能够越过 Linux 早期初始化，但仍在 systemd 的 `Manage USB device functions` 附近永久失联；继续排除 `/usbdrd3_0` 与 `/phy@fed80000` 后，eMMC 完成 300 次、SD 完成 229 次连续 HTTP `200` 探测，三路 WebSocket 和完整机器人流程均通过。该证据确认的是设备组冲突；尚未把最终失联归因到单个 CRU、GRF、复位或 IRQ 位。
 
-可直接运行的 eMMC/SD 配置、网络 Shell 注释开关和机器人验收步骤保存在 `test-suit/axvisor/board/orangepi-5-plus/robot/dual-linux-zephyr/README.md`。`clk_ignore_unused` 和 `pd_ignore_unused` 只能阻止 Linux 启动末尾清理未使用资源，不能阻止已绑定驱动主动复位设备或关闭时钟，不能替代上述 `disabled` 集合。
+可直接运行的 eMMC/SD 配置、网络 Shell 注释开关和机器人验收步骤保存在 `tests/system/axvisor/board/orangepi-5-plus/robot/dual-linux-zephyr/README.md`。`clk_ignore_unused` 和 `pd_ignore_unused` 只能阻止 Linux 启动末尾清理未使用资源，不能阻止已绑定驱动主动复位设备或关闭时钟，不能替代上述 `disabled` 集合。
 
 ## 9. 故障定位
 
@@ -426,7 +426,7 @@ disabled = [
 
 ## 10. 测试覆盖与验证命令
 
-`os/axvisor/src/guest_console/mux/tests.rs` 的测试覆盖范围应按实际断言理解：
+`kernels/axvisor/src/guest_console/mux/tests.rs` 的测试覆盖范围应按实际断言理解：
 
 - `Ctrl+X h` detach，`[`/`]` 环绕切换，未知后缀与重复 `Ctrl+X` 的原序路由；
 - 最小 running VM 默认附着、输入只到前台、前台从 running 集合消失后返回 shell；
@@ -439,9 +439,9 @@ disabled = [
 - 有连接的 VM 输出只进入对应网络通道，无连接时输出仍入该通道队列（容量淘汰最旧字节），供后来接入的会话回放；
 - 运行期登记与释放客户机通道，客户机可以出现在任意槽位，并使用配置名称。
 
-`os/axvisor/tests/axtest.rs` 另有一组只在该 kernel harness 中运行的用例：它们编译真实的
+`kernels/axvisor/tests/axtest.rs` 另有一组只在该 kernel harness 中运行的用例：它们编译真实的
 `guest_console/mux`，只把 host 侧 stub 成一个有界 ordered record queue，并让
-`os/axvisor/tests/manager.rs` 的 `AxvmManager::notify_vm()` 记录收到的 VM ID。因此这些用例
+`kernels/axvisor/tests/manager.rs` 的 `AxvmManager::notify_vm()` 记录收到的 VM ID。因此这些用例
 覆盖的是 production 的 admission、`retained_tx` 记账、pop 发布与 generation 过滤，而不是测试
 自己实现的生产行为。
 

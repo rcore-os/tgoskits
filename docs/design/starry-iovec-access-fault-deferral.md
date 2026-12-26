@@ -27,7 +27,7 @@ The change is complete when:
 - iov count, negative segment length, aggregate length, zero-length segment,
   and partial-transfer behavior remain unchanged;
 - the raw `readv` regression fails before the change and passes on x86_64 and
-  RISC-V StarryOS as well as the host Linux reference afterward.
+  RISC-V Starry as well as the host Linux reference afterward.
 
 KernDiff, the global mapped-memory validator, user-space layout constants, and
 the pipe state machine are outside this change.

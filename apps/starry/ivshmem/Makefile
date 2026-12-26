@@ -15,7 +15,7 @@ endif
 HOST_CC ?= cc
 
 # The IVSHMEM geometry and application frame headers live with the protocol in the
-# shared include directory, so the StarryOS client never reaches into the Zephyr
+# shared include directory, so the Starry client never reaches into the Zephyr
 # sample tree for them.
 IVSHMEM_DIR := $(abspath $(APP_DIR)/../../common/ivshmem/include)
 IVSHMEM_HEADER := $(IVSHMEM_DIR)/ivshmem.h

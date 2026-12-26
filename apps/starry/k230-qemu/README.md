@@ -1,6 +1,6 @@
-# StarryOS K230 QEMU Test Group
+# Starry K230 QEMU Test Group
 
-This group contains StarryOS QEMU tests for the K230 machine.
+This group contains Starry QEMU tests for the K230 machine.
 
 The `boot` case validates the board bring-up path:
 
@@ -18,7 +18,7 @@ The `kpu-smoke` case validates the first KPU userspace interface:
 
 The `kpu-nncase-runtime` case validates the native runtime path:
 
-- a riscv64 NNCase demo binary runs inside the StarryOS guest;
+- a riscv64 NNCase demo binary runs inside the Starry guest;
 - the demo loads the real `yolov8n_320.kmodel`;
 - official K230 NNCase runtime generates KPU commands in the guest;
 - a compat shim maps K230 SDK MMZ/L2/runtime windows to `/dev/kpu`;

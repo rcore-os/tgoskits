@@ -1,4 +1,0 @@
-# Build the StarryOS guest from this checkout before building the AxVisor host.
-[[starry_builds]]
-config = "starry-guest-build.toml"
-smp = 1

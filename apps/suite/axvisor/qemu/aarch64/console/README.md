@@ -1,6 +1,6 @@
 # AArch64 控制台回归检查
 
-从 `test-suit/axvisor/qemu/aarch64/general` 迁入 `interleave`、`atomic-output`。未加入普通CI、夜间或benchmark；命令由用户触发，后续步骤自动执行。
+从 `tests/system/axvisor/qemu/aarch64/general` 迁入 `interleave`、`atomic-output`。未加入普通CI、夜间或benchmark；命令由用户触发，后续步骤自动执行。
 
 ## 组织与顺序
 
@@ -16,7 +16,7 @@ console/
     └── atomic-output.toml                  连续输出与控制台切换
 ```
 
-默认 `interleave` → `atomic-output` 共用一次QEMU启动；前置通过 `requires` 声明，同一文件同启只执行一次。保留原4核、8GiB、NVMe/Web UI构建环境，只准备两项检查实际使用的VM3；VM3只有1个vCPU，固定宿主CPU1。`guest.toml`与迁移前VM3配置相同，应用不引用 `test-suit`。
+默认 `interleave` → `atomic-output` 共用一次QEMU启动；前置通过 `requires` 声明，同一文件同启只执行一次。保留原4核、8GiB、NVMe/Web UI构建环境，只准备两项检查实际使用的VM3；VM3只有1个vCPU，固定宿主CPU1。`guest.toml`与迁移前VM3配置相同，应用不引用 `tests/system`。
 
 | 检查 | 操作与通过条件 |
 | --- | --- |

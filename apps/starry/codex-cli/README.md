@@ -1,6 +1,6 @@
-# StarryOS Codex CLI Example
+# Starry Codex CLI Example
 
-这个目录提供 StarryOS x86_64 QEMU 中运行 Codex CLI 的 app。默认配置执行离线 smoke，供 nightly 使用；在线模型请求和模拟 API 功能回归使用各自的显式入口，真实 API 请求不放入 nightly。
+这个目录提供 Starry x86_64 QEMU 中运行 Codex CLI 的 app。默认配置执行离线 smoke，供 nightly 使用；在线模型请求和模拟 API 功能回归使用各自的显式入口，真实 API 请求不放入 nightly。
 
 ## 准备 Codex Rootfs
 
@@ -23,7 +23,7 @@ apps/starry/codex-cli/prepare_codex_rootfs.sh \
 
 `target/auth.json`、`target/codex/assets/`、`target/axbuild/rootfs/rootfs-x86_64-codex*.img` 都是本地资产，不提交到仓库。
 
-## 在 StarryOS 里使用 MiMo
+## 在 Starry 里使用 MiMo
 
 以下命令都从仓库根目录运行。检查转发和终端逻辑时可以先跑离线回归。`exec`、`chat` 和真实模型对照测试需要手动启动，宿主需能访问小米 MiMo 服务，按提示输入 Token Plan 密钥后会消耗额度。
 
@@ -68,7 +68,7 @@ python3 apps/starry/codex-cli/mimo.py chat
 手动运行 `tests/live.py`，它会在所选平台上调用同一个 `tests/live.sh`。每个平台最多发出 24 次模型请求。两个场景按顺序执行，前一个失败就停止。
 
 - 让 Codex 读取随机参数、写出 `hello.c`，用 GCC 编译运行并保存输出。脚本检查结果文件，换一个参数再运行，最后从源码独立编译并核对输出。
-- 第一轮请模型记住随机值，第二轮只要求它把上轮的值写进 `answer.txt`。宿主用伪终端发送按键，分别检查每轮的屏幕回复和完整的 OSC 9 完成通知。退出后脚本按字节比较文件。StarryOS 还要经过与手动对话相同的 QEMU 串口输入路径。
+- 第一轮请模型记住随机值，第二轮只要求它把上轮的值写进 `answer.txt`。宿主用伪终端发送按键，分别检查每轮的屏幕回复和完整的 OSC 9 完成通知。退出后脚本按字节比较文件。Starry 还要经过与手动对话相同的 QEMU 串口输入路径。
 
 宿主需要 Python 3.11 或更高版本和 util-linux 的 `setsid`。执行任务的环境需要 Git、GCC 和 C 标准库头文件。两个场景均允许模型自动执行命令。
 
@@ -78,7 +78,7 @@ python3 apps/starry/codex-cli/mimo.py chat
 python3 apps/starry/codex-cli/tests/live.py --platform linux --output-dir /work/live
 ```
 
-验证 StarryOS 时，使用和单次任务相同的开发容器及干净的 Alpine 镜像。两个场景共用一次 QEMU 启动。
+验证 Starry 时，使用和单次任务相同的开发容器及干净的 Alpine 镜像。两个场景共用一次 QEMU 启动。
 
 ```bash
 python3 apps/starry/codex-cli/tests/live.py --platform starry --output-dir target/codex/live
@@ -88,7 +88,7 @@ python3 apps/starry/codex-cli/tests/live.py --platform starry --output-dir targe
 
 ## 离线启动检查
 
-离线配置只验证 Codex CLI、`rg`、`git` 和本地 workspace 命令能在 StarryOS guest 中运行，不会请求模型。
+离线配置只验证 Codex CLI、`rg`、`git` 和本地 workspace 命令能在 Starry guest 中运行，不会请求模型。
 
 ```bash
 cargo xtask starry qemu \
@@ -112,9 +112,9 @@ STARRY_CODEX_STAGE_G_CODEX_HELP_PASSED
 
 ### Linux 基线
 
-先使用前面的资产准备脚本取得固定版本的 `codex` 和同目录的 `rg`。Linux 和 StarryOS 共用预构建脚本的 SHA-256 校验值。运行时检查实际使用的 Codex 0.115.0 和 ripgrep 15.1.0，缺失或版本不符会报错。
+先使用前面的资产准备脚本取得固定版本的 `codex` 和同目录的 `rg`。Linux 和 Starry 共用预构建脚本的 SHA-256 校验值。运行时检查实际使用的 Codex 0.115.0 和 ripgrep 15.1.0，缺失或版本不符会报错。
 宿主机用 Python 3 运行模拟服务和监督器，Linux 监督器需要 procfs 的 `/proc/thread-self/children`。两端都需要 `git`、`rg`、`timeout` 和 `curl` 或 `wget`。
-Linux 使用系统 C 编译器，StarryOS 使用开发容器中的 `x86_64-linux-musl-gcc` 构建同一个终端驱动。
+Linux 使用系统 C 编译器，Starry 使用开发容器中的 `x86_64-linux-musl-gcc` 构建同一个终端驱动。
 
 ```bash
 python3 apps/starry/codex-cli/tests/run.py \
@@ -131,7 +131,7 @@ python3 apps/starry/codex-cli/tests/test_driver.py -v
 
 受控程序使用真实伪终端，分别发送完整回复、只有通知、只有文本和未结束的通知。它用光标查询应答强制一次通知跨两次读取。还会模拟异常退出、未恢复终端、驱动收到 TERM 和驱动被强制结束，检查不会误发下一条消息、遗留子进程或中断无关进程。
 
-### StarryOS 对比
+### Starry 对比
 
 `prebuild.sh` 把测试脚本和终端驱动注入客机。`tests/run.py` 通过 `cargo xtask starry app qemu` 选择 `qemu-x86_64-regression.toml`。
 完整回归包含两个场景，合成一批，只启动一次 QEMU。客机通过 `10.0.2.2` 访问宿主模拟服务，测试驱动和 QEMU 应在同一宿主环境中运行。
@@ -157,7 +157,7 @@ python3 apps/starry/codex-cli/tests/run.py \
 
 终端驱动在启动 Codex 前设置子进程托管和 TERM、INT 处理。正常 `/exit` 要在 30 秒内退出，驱动检查退出码和终端属性。中断或超时时，先通知所属进程组和子进程退出，等 1 秒后强制结束，最多再用 2 秒回收。此时即使清理成功，原来的错误仍会向外传递。
 
-Linux 运行器只启动本批任务，作为子进程托管者接收异常退出后留下的后代。超时或中断时先给进程组 5 秒清理，再给强制结束留 2 秒。即使外层 shell 已退出，也会检查托管的后代，单独限时回收，直到没有子进程。发现仍在运行的后代或清理失败均会报错。若宿主监督器本身被 SIGKILL，进程内无法继续清理，需要依靠外层容器回收。StarryOS 客机仍受原 QEMU 超时限制。
+Linux 运行器只启动本批任务，作为子进程托管者接收异常退出后留下的后代。超时或中断时先给进程组 5 秒清理，再给强制结束留 2 秒。即使外层 shell 已退出，也会检查托管的后代，单独限时回收，直到没有子进程。发现仍在运行的后代或清理失败均会报错。若宿主监督器本身被 SIGKILL，进程内无法继续清理，需要依靠外层容器回收。Starry 客机仍受原 QEMU 超时限制。
 
 模拟 SSE 流空闲 30 秒时由 Codex 报错，`exec` 进程另有 120 秒总时限。
 如果客机没有发出成功或失败信号，QEMU 仍以 420 秒为上限。发生超时时，
@@ -168,7 +168,7 @@ Linux 运行器只启动本批任务，作为子进程托管者接收异常退�
 
 ## 在线仓库 Demo
 
-在线配置会在 StarryOS guest 中直接 clone TGOSKits 仓库，然后让 Codex CLI 在真实仓库里寻找一个小的 syscall/内核语义差异，并尽量给出最小修复或验证计划。这个流程会访问 GitHub 和 OpenAI 服务，耗时和结果都依赖本地网络、认证、代理和模型状态。
+在线配置会在 Starry guest 中直接 clone TGOSKits 仓库，然后让 Codex CLI 在真实仓库里寻找一个小的 syscall/内核语义差异，并尽量给出最小修复或验证计划。这个流程会访问 GitHub 和 OpenAI 服务，耗时和结果都依赖本地网络、认证、代理和模型状态。
 
 ```bash
 cargo xtask starry qemu \
@@ -227,7 +227,7 @@ codex exec \
   -m gpt-5.4 \
   --dangerously-bypass-approvals-and-sandbox \
   -C /tmp/tgoskits-demo/repo \
-  'Please read this repository and briefly describe its StarryOS syscall test structure. Answer in Simplified Chinese.'
+  'Please read this repository and briefly describe its Starry syscall test structure. Answer in Simplified Chinese.'
 ```
 
 ## 边界

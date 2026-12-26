@@ -1,0 +1,30 @@
+[package]
+name = "ax-plat"
+version = "0.16.0"
+repository = "https://github.com/rcore-os/tgoskits"
+description = "This crate provides a unified abstraction layer for diverse hardware platforms."
+keywords = ["arceos", "os", "hal", "embedded"]
+categories = ["embedded", "no-std", "hardware-support", "os"]
+edition.workspace = true
+authors = ["Yuekai Jia <equation618@gmail.com>", "Youjie Zheng <Azure_stars@126.com>", "yanjuguang <coolyanjg@163.com>", "Su Mingxian <aarkegz@gmail.com>", "RobertYuan <634954435@qq.com>", "hky1999 <keyang.hu@qq.com>"]
+license = "Apache-2.0"
+
+[features]
+smp = []
+host-test = []
+fdt = ["dep:fdt-parser"]
+
+[dependencies]
+ax-memory-addr.workspace = true
+bitflags.workspace = true
+fdt-parser = { version = "0.4", optional = true }
+irq-framework.workspace = true
+log.workspace = true
+page-table-generic.workspace = true
+rdif-intc.workspace = true
+rdif-serial.workspace = true
+thiserror.workspace = true
+trait-ffi.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true

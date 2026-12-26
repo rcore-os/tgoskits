@@ -143,7 +143,7 @@ verify_node() {
     # Best-effort version gate. Probing the freshly-apk'd node under qemu-user can crash for the
     # SAME-arch case (x86 node under qemu-x86_64-static — V8 JIT/mmap trips a qemu-user SIGSEGV),
     # so an empty/failed probe is NOT fatal: apk already verified the package, and run-nweb.sh on
-    # the real StarryOS target prints the node version and gates the carpets (authoritative check).
+    # the real Starry target prints the node version and gates the carpets (authoritative check).
     local nodever
     nodever="$(QEMU_LD_PREFIX="$staging_root" "$qemu_runner" -L "$staging_root" \
         "$staging_root/usr/bin/node" -p 'process.versions.node' 2>/dev/null || true)"

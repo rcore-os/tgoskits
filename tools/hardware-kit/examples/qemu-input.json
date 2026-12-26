@@ -6,9 +6,9 @@
     "id": "q35-guest",
     "kind": "qemu",
     "preset": "qemu-x86_64",
-    "identity": "StarryOS · x86_64 · QEMU q35 · UEFI · virtio-gpu / tablet / keyboard"
+    "identity": "Starry · x86_64 · QEMU q35 · UEFI · virtio-gpu / tablet / keyboard"
   },
-  "goal": "在 StarryOS 的 Qt 计算器中用鼠标和键盘完成 7 × 8，验证客体显示 56，并在无人操作的新实例中复现。",
+  "goal": "在 Starry 的 Qt 计算器中用鼠标和键盘完成 7 × 8，验证客体显示 56，并在无人操作的新实例中复现。",
   "routes": ["R0"],
   "facts": [
     {

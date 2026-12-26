@@ -9,7 +9,7 @@ RISC-V guest SMP 启动和核间调度依赖 SBI IPI。SBI IPI 的调用约定�
 向同一接口堆叠。
 
 本设计只实现 RISC-V guest SBI IPI，不改变宿主 IPI、vPLIC、其他 guest 架构、
-StarryOS syscall 或启动流程。成功标准是三核 Linux guest 能发现 SBI IPI extension、
+Starry syscall 或启动流程。成功标准是三核 Linux guest 能发现 SBI IPI extension、
 启动至少三个 CPU，并观察到非零 IPI 计数。
 
 规范依据：
@@ -45,7 +45,7 @@ SBI ECALL 解码与 vCPU 保存状态。
 
 ### AxVM RISC-V 层
 
-`virtualization/axvm/src/arch/riscv64/ipi.rs` 拥有 SBI hart 到 AxVM vCPU 的解释：
+`components/virtualization/axvm/src/arch/riscv64/ipi.rs` 拥有 SBI hart 到 AxVM vCPU 的解释：
 
 - `hart_mask_base == usize::MAX` 表示所有已配置 guest hart；
 - 零 mask 是成功的空操作；
@@ -171,4 +171,4 @@ cargo xtask axvisor test qemu --arch riscv64 --test-case qemu/riscv64/smoke/smp-
 若需要回滚，应整体移除 RISC-V IPI 请求处理、独立 QEMU 用例和本设计文档；不得保留公共层
 架构分支或恢复当前 vCPU 直接注入的特殊路径。
 
-当前维护入口为`test-suit/axvisor/qemu/riscv64/smp-ipi`，客户机配置为本目录`guest.toml`。该入口使用已验证的虚拟化Linux/initramfs/virtio块设备启动合同，保留3个vCPU及原SBI IPI和中断计数断言，整组预算120秒；旧OS目录配置不再被此测试引用。
+当前维护入口为`tests/system/axvisor/qemu/riscv64/smp-ipi`，客户机配置为本目录`guest.toml`。该入口使用已验证的虚拟化Linux/initramfs/virtio块设备启动合同，保留3个vCPU及原SBI IPI和中断计数断言，整组预算120秒；旧OS目录配置不再被此测试引用。

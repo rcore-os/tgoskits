@@ -84,8 +84,8 @@ git switch -c fix/describe-the-bug upstream/dev
 | 尚未提交的软件包改动 | `cargo xtask clippy --package <软件包>` |
 | 已提交的软件包改动 | `cargo xtask clippy --since <引用>` |
 | 标准库行为 | `cargo xtask test --since <引用>` |
-| StarryOS 的 QEMU 用例 | `cargo xtask starry test qemu --arch <架构> -c <用例>` |
-| StarryOS 的实体板卡用例 | `cargo xtask starry test board --board <板卡> --test-case <用例>` |
+| Starry 的 QEMU 用例 | `cargo xtask starry test qemu --arch <架构> -c <用例>` |
+| Starry 的实体板卡用例 | `cargo xtask starry test board --board <板卡> --test-case <用例>` |
 
 使用 `--since` 时，确认改动已经提交且命令选中了相关软件包。纯文档改动检查差异、格式和链接即可。受影响的板卡或自托管环境在本地无法使用时，在 PR 中写明未验证的目标和原因。其他系统的命令见[命令索引](/docs/build/commands)，仓库的实现与验证要求见 [AGENTS.md](https://github.com/rcore-os/tgoskits/blob/dev/AGENTS.md)。
 
@@ -142,7 +142,7 @@ PR 正文用中文，按[PR 模板](https://github.com/rcore-os/tgoskits/blob/de
 - 共享环境中任一 case 返回非零，立即停止后续成员，即使基础隔离已回收。Starry system 的清理或基础设施失败用独立退出状态 `125`，不当作普通断言失败或跳过。
 - 对涉及可变共享状态的测试，记录单跑、重复运行及与相邻用例正反序运行的验证结果；有意跨程序的场景必须说明共享资源与场景结束的清理责任。
 
-更多规则见 [test-quality 技能](https://github.com/rcore-os/tgoskits/blob/dev/.agents/skills/test-quality/SKILL.md)、[Starry 测试指南](https://github.com/rcore-os/tgoskits/blob/dev/test-suit/starryos/GUIDE.md)及[CI 配置维护](/docs/ci/testing/configuration)。
+更多规则见 [test-quality 技能](https://github.com/rcore-os/tgoskits/blob/dev/.agents/skills/test-quality/SKILL.md)、[Starry 测试指南](https://github.com/rcore-os/tgoskits/blob/dev/test-suit/starry/GUIDE.md)及[CI 配置维护](/docs/ci/testing/configuration)。
 
 ### 5.4 社区支持
 

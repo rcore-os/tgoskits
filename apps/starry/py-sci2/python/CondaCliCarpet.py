@@ -4,7 +4,7 @@
 # Ground truth is `conda --help`'s own subcommand tree: every subcommand's `--help` must
 # print its `usage: conda <sub>` banner and exit 0, and the core informational commands
 # (--version / info / list / config --show ...) must return real, well-formed output.
-# Runs the glibc Miniforge `conda` staged at /opt/miniconda on StarryOS.
+# Runs the glibc Miniforge `conda` staged at /opt/miniconda on Starry.
 #
 # TCG NOTE: each `conda` spawn costs ~35s under full-emulation because conda's Python
 # startup is heavy. To stay tractable we CONSOLIDATE: instead of one spawn per assertion,

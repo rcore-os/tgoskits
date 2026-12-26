@@ -1,6 +1,6 @@
 # SG2002 录音诊断
 
-`sg2002-audio-check` 使用 Linux ALSA ioctl 检查板载 S16_LE 单声道采集。StarryOS 的 `starry-kernel/sg2002-audio` 功能启用 ADC、I²S 和循环 DMA。该诊断及 ALSA 结构布局沿用 uranox 在 #2497 中的工作。 [#2497](https://github.com/rcore-os/tgoskits/pull/2497)
+`sg2002-audio-check` 使用 Linux ALSA ioctl 检查板载 S16_LE 单声道采集。Starry 的 `starry-kernel/sg2002-audio` 功能启用 ADC、I²S 和循环 DMA。该诊断及 ALSA 结构布局沿用 uranox 在 #2497 中的工作。 [#2497](https://github.com/rcore-os/tgoskits/pull/2497)
 
 `--board` 连续检查 16 kHz 和 48 kHz。每档覆盖 control 发现、参数约束、DMA 环回绕、阻塞与非阻塞切换、信号中断、参数变更唤醒、溢出恢复以及最后一个 `dup`/`fork` 引用释放。两档均成功才输出 `SG2002_AUDIO_BOTH_RATES_PASSED`。
 
@@ -21,7 +21,7 @@ cargo xtask starry test board --board licheerv-nano-sg2002 -c board-sg2002/audio
 ```sh
 output_dir=target/sg2002-audio-initramfs
 bash apps/starry/sg2002-audio/prepare-board-initramfs.sh "$output_dir"
-build_config=test-suit/starryos/board/sg2002/audio/build-riscv64gc-unknown-none-elf.toml
+build_config=tests/system/starry/board/sg2002/audio/build-riscv64gc-unknown-none-elf.toml
 cargo xtask starry board -c "$build_config" --board-config "$output_dir/board-licheerv-nano-sg2002.toml"
 ```
 

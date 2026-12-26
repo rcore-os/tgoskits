@@ -1,8 +1,8 @@
-# StarryOS realtime clock setting
+# Starry realtime clock setting
 
 ## Background
 
-StarryOS initializes `CLOCK_REALTIME` from the platform epoch and an immutable
+Starry initializes `CLOCK_REALTIME` from the platform epoch and an immutable
 monotonic counter. Before this change it had no syscall that could correct the
 wall clock after boot. On an Orange Pi 5 Plus without a usable persisted RTC,
 the clock therefore started near 1970. `date -s` called `clock_settime(2)` and
@@ -11,20 +11,20 @@ received `ENOSYS`.
 This blocks the BuildStorm workflow in
 [`testsuits-for-oskernel`](https://github.com/oscomp/testsuits-for-oskernel):
 Linux can prepare a native `tg-xtask` and source tree on the shared rootfs, but
-Cargo running after booting StarryOS needs a credible wall clock for source and
+Cargo running after booting Starry needs a credible wall clock for source and
 output timestamps.
 
 ### Pre-change dispatch evidence
 
 This was a syscall-dispatch gap rather than a platform RTC read failure. On the
 base revision, Starry's
-[`time` dispatch group](https://github.com/rcore-os/tgoskits/blob/7c5bbd13320bae42110f83e9418b4167e4dd7943/os/StarryOS/kernel/src/syscall/mod.rs)
+[`time` dispatch group](https://github.com/rcore-os/tgoskits/blob/7c5bbd13320bae42110f83e9418b4167e4dd7943/kernels/starry/src/syscall/mod.rs)
 contained the realtime readers but neither `clock_settime` nor
 `settimeofday`. Its
-[`time.rs`](https://github.com/rcore-os/tgoskits/blob/7c5bbd13320bae42110f83e9418b4167e4dd7943/os/StarryOS/kernel/src/syscall/time.rs)
+[`time.rs`](https://github.com/rcore-os/tgoskits/blob/7c5bbd13320bae42110f83e9418b4167e4dd7943/kernels/starry/src/syscall/time.rs)
 likewise contained no setter. Both syscall numbers are valid entries in the
 `syscalls` crate, so they reached the dispatch match and fell through to the
-[`Unimplemented syscall` fallback](https://github.com/rcore-os/tgoskits/blob/7c5bbd13320bae42110f83e9418b4167e4dd7943/os/StarryOS/kernel/src/syscall/mod.rs),
+[`Unimplemented syscall` fallback](https://github.com/rcore-os/tgoskits/blob/7c5bbd13320bae42110f83e9418b4167e4dd7943/kernels/starry/src/syscall/mod.rs),
 which maps `StarryError::Unsupported` to Linux `ENOSYS`.
 
 The board reproduced that path for both calls: BusyBox `date -s` first reached
@@ -109,7 +109,7 @@ monotonic counter + platform epoch + realtime adjustment = wall clock
 `set_wall_time` validates the requested range and atomically publishes that
 adjustment with release ordering. `wall_time` observes it with acquire ordering.
 The monotonic counter is never modified. This location is intentionally below
-StarryOS: `ax-hal`, filesystem timestamp providers, and Starry syscall readers
+Starry: `ax-hal`, filesystem timestamp providers, and Starry syscall readers
 then observe one coherent system clock instead of maintaining independent
 offsets.
 
@@ -282,7 +282,7 @@ cargo xtask starry test qemu --arch aarch64 \
 ```
 
 The physical-board acceptance flow booted Linux, prepared and deployed a native
-`tg-xtask` plus the source tree, then booted StarryOS and corrected realtime
+`tg-xtask` plus the source tree, then booted Starry and corrected realtime
 before invoking Cargo. The board emitted `BUILDSTORM_CLOCK ok` before the exact
 `tg-xtask arceos build` command, confirming that the BuildStorm workload no
 longer starts Cargo with a 1970 system clock. The later build currently exposes

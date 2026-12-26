@@ -1,5 +1,5 @@
 #!/bin/sh
-# run-tun-tap.sh - StarryOS /dev/net/tun carpet driver.
+# run-tun-tap.sh - Starry /dev/net/tun carpet driver.
 #
 # Runs both the TUN echo probe and the TAP L2-framing carpet, then reports a
 # single verdict the qemu success_regex keys on.

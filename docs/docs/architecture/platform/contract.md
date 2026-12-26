@@ -5,211 +5,85 @@ sidebar_label: "平台契约"
 
 # 平台契约
 
-平台契约由 `platforms/ax-plat` 定义，平台 crate 负责实现这些 trait，`ax-hal` 再把它们转成 ArceOS、StarryOS 和 Axvisor 可复用的统一接口。这个边界的核心约束是：**一个最终镜像中只能有一个平台 crate 实现 `ax-plat` 接口**。
+以一个串口程序为例，板卡工程选择 ArceOS 和一个应用库，自己提供启动代码、链接脚本、可分配内存和中断控制器。内核建立任务运行环境，随后调用应用库的 `run`。固定板卡可以从 `platforms/static-virt` 开始，通用固件平台可直接参考 `platforms/axplat-dyn/bin/arceos`。
 
-## crate 全貌
+## 1. 最终程序
 
-`ax-plat` 是一个 `#![cfg_attr(not(test), no_std)]` 的库（`platforms/ax-plat/src/lib.rs`），默认开启 `alloc`。其顶层模块：
+一个镜像的每个底层接口只能有一个实现者。Cargo 的依赖和功能决定参与链接的组件，`trait-ffi` 定义和绑定调用符号。应用和公共运行时都不指定最终平台。
 
-```rust
-// platforms/ax-plat/src/lib.rs
-#![cfg_attr(not(test), no_std)]
-extern crate alloc;
+### 1.1 静态平台
 
-pub mod console;
-pub mod init;
-pub mod irq;
-pub mod mem;
-pub mod percpu;
-pub mod platform;
-pub mod power;
-pub mod time;
-
-pub use ax_crate_interface::impl_interface as impl_plat_interface;
-pub use ax_plat_macros::main;
-#[cfg(feature = "smp")]
-pub use ax_plat_macros::secondary_main;
-```
-
-平台只保留 `smp` 等具有独立语义的可选 feature。IRQ framework、timer IRQ 与
-`rdif-intc` 是每个平台必须实现和依赖的基础契约。
-
-## 接口集合（trait 全签名）
-
-下表给出所有 `#[def_plat_interface]` 装饰的接口 trait，源码位置见对应文件：
-
-| 接口 | 源码 | 关键方法 |
-| --- | --- | --- |
-| `PlatformInfoIf` | `platform.rs` | `fn platform_name() -> &'static str` |
-| `InitIf` | `init.rs` | `init_early`、`init_later`，以及 `smp` feature 下的 `_secondary` 变种 |
-| `ConsoleIf` | `console.rs` | `write_bytes`、`read_bytes`、`device_id`、`claim_runtime_output`，以及始终存在的 IRQ 系列；具体 console 可返回无硬件 IRQ |
-| `MemIf` | `mem.rs` | `phys_memory_regions`、`phys_to_virt`、`virt_to_phys`、`virtual_address_space` |
-| `TimeIf` | `time.rs` | `current_ticks`、`ticks_to_nanos`、`nanos_to_ticks`、`epochoffset_nanos`、`irq_num`、`set_oneshot_timer` |
-| `PowerIf` | `power.rs` | `system_off`、`system_reset`、`cpu_num`，`smp` 下同步 `cpu_boot(cpu_id, stack_top_paddr)`；动态平台内部可轮询 someboot 的非阻塞启动 handle |
-| `IrqIf` | `irq.rs` | `set_enable`、`set_affinity`、`handle`、`send_ipi`、`ipi_irq`、`resolve_source`、`resolve_percpu` |
-| `LoongArchHvIrqIf` | `irq/loongarch64_hv.rs` | 虚拟中断注入 / guest IRQ 路由（仅 LoongArch hypervisor） |
-
-`IrqIf` 是体量最大的模块（`irq.rs` 约 470 行），它把 `irq_framework` 的整套 API 都 re-export，并维护一个静态的 `Registry<PlatIrqOps>`（`ax_lazyinit::OnceLock` 包裹）。`PlatIrqOps` 是 `IrqOps` 的实现，桥接到平台层 `current_cpu`、`cpu_online`、`in_irq_context`、`local_irq_save`/`restore`、`run_on_cpu_sync`、`set_enabled`、`set_affinity` 等运行时事实。
-
-### IRQ domain 常量
-
-`platforms/ax-plat/src/irq.rs` 中定义的全局 `IrqDomainId` 预留段：
+板卡工程只依赖内核库即可取得所需的类型和宏。已支持的指令集可选用 `builtin-arch`，自带处理器实现的项目关闭它。下例在平台已安装处理器本地存储、栈、中断入口和内存描述之后运行。
 
 ```rust
-pub const LEGACY_IRQ_DOMAIN:       IrqDomainId = IrqDomainId(0);
-pub const X86_LAPIC_DOMAIN:        IrqDomainId = IrqDomainId(1);
-pub const X86_IOAPIC_DOMAIN:       IrqDomainId = IrqDomainId(2);
-pub const AARCH64_GIC_DOMAIN:      IrqDomainId = IrqDomainId(3);
-pub const RISCV_PLIC_DOMAIN:       IrqDomainId = IrqDomainId(4);
-pub const LOONGARCH_EIOINTC_DOMAIN:IrqDomainId = IrqDomainId(5);
-pub const LOONGARCH_PCH_PIC_DOMAIN:IrqDomainId = IrqDomainId(6);
-pub const CPU_LOCAL_IRQ_DOMAIN:    IrqDomainId = IrqDomainId(u16::MAX);
-```
+use arceos::{PrimaryBoot, platform};
 
-`somehal` 中 `alloc_irq_domain` 会在 `7..u16::MAX` 区间动态分配新 domain，详见 [somehal.md](somehal.md)。
-
-### `IpiTarget` 抽象
-
-IPI 的目标集合由 `platforms/ax-plat/src/irq.rs` 的 `IpiTarget` 枚举表达，避免裸 `usize` 表示：
-
-```rust
-pub enum IpiTarget {
-    Current          { cpu_id: usize },
-    Other            { cpu_id: usize },
-    AllExceptCurrent { cpu_id: usize, cpu_num: usize },
+fn start(boot: PrimaryBoot) -> ! {
+    arceos::start(boot, || {
+        platform::console::write_text_bytes(b"ready\n");
+    })
 }
 ```
 
-### MemIf 的类型集合
+实际汇编入口在 `platforms/static-virt/src/aarch64.S` 和 `armv7.S`。平台在唯一的主处理器入口构造 `PrimaryBoot`。每个已获准启动的从处理器使用专属的 `SecondaryBoot`，两种凭证都只能在创建它的处理器上使用，不能复制、跨线程转交或共享。未建立相应硬件状态时构造凭证违反安全前提。
 
-`MemIf` 不是裸数字的堆砌：`mem.rs` 提供 `bitflags! MemRegionFlags: usize`、`struct PhysMemRegion { paddr, size, flags, name }` 与构造器 `new_ram`/`new_mmio`/`new_reserved`，并提供 `Aligned4K<T>` 4K 对齐包装器。一组默认 flag 常量被预定义：
+### 1.2 动态平台
 
-| 常量 | 取值 | 用途 |
-| --- | --- | --- |
-| `DEFAULT_RAM_FLAGS` | READ \| WRITE \| EXECUTE | 普通 RAM |
-| `DEFAULT_RESERVED_FLAGS` | RESERVED | BIOS/固件保留 |
-| `DEFAULT_MMIO_FLAGS` | DEVICE \| UNCACHED | MMIO 寄存器区 |
-
-辅助函数 `total_ram_size`、`check_sorted_ranges_overlap`、`ranges_difference` 在平台 crate 内组合 ranges 时被反复使用。
-
-动态平台在 `someboot` 选择启动分配区前登记架构固定资源。x86_64 预先读取 LAPIC 地址，LoongArch 根据启动来源确定低地址 DMA 保留范围和 EFI 栈别名。`axplat-dyn` 将最终内存清单投影为 `PhysMemRegion`，保留设备缓存类型、固件归属、访问权限与 `NO_MAP` 排除范围。平台发布阶段只对可用 RAM 做整页裁剪。
-
-### ConsoleIf 的 IRQ 事件
-
-`console.rs` 定义：
+`axplat_dyn::entry!` 把主处理器和从处理器回调绑定到 `__someboot_main` 和 `__somehal_secondary`。使用 Rust 标准库的最终程序由编译器提供标准库初始化入口，完成初始化后再调用应用库。
 
 ```rust
-pub enum ConsoleDeviceIdError { NotSpecified, NoHardwareDevice, DeviceNotFound }
-pub enum ConsoleSelection { Device(ConsoleDeviceId), TtyS(usize) }
-pub type ConsoleDeviceIdResult = Result<ConsoleSelection, ConsoleDeviceIdError>;
+axplat_dyn::entry!(arceos::start_std, arceos::start_secondary);
 
-bitflags! ConsoleIrqEvent: u32 {
-    const RX_READY = 1 << 0;
-    const RX_ERROR = 1 << 1;
-    const OVERRUN  = 1 << 2;
+fn main() {
+    application::run();
 }
 ```
 
-并提供全局 `CONSOLE_LOCK: RawSpinLock<()>`；写日志时通过 `lock_irqsave()` 获取。该模块还提供 `write_text_bytes`、`__simple_print`，以及导出宏 `console_print!` / `console_println!` 供内核早期日志使用。
+Starry 使用自己的内核启动函数。Axvisor 的标准库入口在初始化完成后运行客户机管理服务。C 程序的启动适配由 `platforms/axplat-dyn/adapters/arceos-c` 提供，构建工具把该静态库和 C 对象链接成一个镜像。
 
-## `def_plat_interface` 宏展开
+## 2. 硬件实现
 
-`#[def_plat_interface]` 由 `platforms/ax-plat-macros/src/lib.rs` 提供。展开等价于：
+`ax-plat` 只定义调用约定以及跨边界的数据类型。平台通过内核的公开路径取得这些接口。中断分发、时间换算和跨核页表失效分别归属相应的共享组件。
 
-```rust
-#[crate::__priv::def_interface]
-#trait_ast
+### 2.1 板卡接口
 
-#(#attrs)*
-#[inline]
-pub #sig {
-    crate::__priv::call_interface!(#trait_name::#fn_name, #(#args),* )
-}
-```
+平台实现需要明确地址、资源和设备所有权。板卡名字是诊断信息，代码根据契约返回的能力选择行为。
 
-对 trait 的每个方法，宏都会生成同名的 free function，函数体通过 `call_interface!` 宏分发到 `ax-crate-interface` 维护的单实现槽。该宏拒绝带 `self` 的方法（`FnArg::Receiver`）。
-
-`__priv` 模块 (`platforms/ax-plat/src/lib.rs`) 内 re-export 了 `ax_crate_interface::{call_interface, def_interface}` 与 `const_str::equal`。
-
-## 入口符号契约
-
-平台入口最终要跳到 `ax-plat` 定义的运行时入口：
-
-```rust
-// platforms/ax-plat/src/lib.rs
-pub fn call_main(cpu_id: usize, arg: usize) -> ! {
-    unsafe { __axplat_main(cpu_id, arg) }
-}
-#[cfg(feature = "smp")]
-pub fn call_secondary_main(cpu_id: usize) -> ! {
-    unsafe { __axplat_secondary_main(cpu_id) }
-}
-unsafe extern "Rust" {
-    fn __axplat_main(cpu_id: usize, arg: usize) -> !;
-    fn __axplat_secondary_main(cpu_id: usize) -> !;
-}
-```
-
-`#[ax_plat::main]` / `#[ax_plat::secondary_main]` 校验函数签名后用 `#[unsafe(export_name = "...")]` 把用户函数绑定到这两个 Rust ABI 符号。`main` 要求 `fn(usize, usize) -> !`，`secondary_main` 要求 `fn(usize) -> !`。详细展开规则见 `platforms/ax-plat-macros/src/lib.rs` 中的 `common_main` 辅助函数。
-
-入口流程：
-
-```mermaid
-flowchart TD
-    PlatformEntry["平台入口"] --> CallMain["ax_plat::call_main(cpu_id, arg)"]
-    CallMain --> RuntimeMain["#[ax_plat::main] runtime main"]
-    RuntimeMain --> AxHalEarly["ax_hal::init_early"]
-    AxHalEarly --> PlatEarly["ax_plat::init::init_early"]
-    RuntimeMain --> AxHalLater["ax_hal::init_later"]
-    AxHalLater --> PlatLater["ax_plat::init::init_later"]
-```
-
-SMP 从核路径使用 `ax_plat::call_secondary_main(cpu_id)`，随后进入 `init_early_secondary()` 和 `init_later_secondary()`。
-
-## percpu 集成
-
-`platforms/ax-plat/src/percpu.rs` 通过 `#[ax_percpu::def_percpu]` 声明两个 per-CPU 静态：
-
-```rust
-static CPU_ID:  usize = 0;
-static IS_BSP:  bool  = false;
-```
-
-公共函数：`this_cpu_id`、`this_cpu_is_bsp`、`init_primary`、`init_secondary`。动态平台由 someboot 为每个 CPU 分配运行时区域并调用 `ax-percpu` 完成类型化初始化；`axplat-dyn` 进入主核或从核时从冻结布局取得精确 `CpuAreaRef`，并在 CPU offline、IRQ 关闭的边界安装。最终 ELF 只携带一份 `.percpu.template`，不存在链接期运行时区域、版本字段、generation/cookie 或 base callback，见 [dynamic.md](dynamic.md)。
-
-## 平台选择
-
-`ax-hal` 的 build script 会生成一个被选中的平台 crate 导入：
-
-```rust
-pub extern crate axplat_dyn as selected;
-```
-
-默认 crate 标识符是 `axplat_dyn`。外部平台通过环境变量覆盖：
-
-```bash
-AX_PLATFORM_CRATE=axplat_myplat cargo check -p ax-hal --features axplat-myplat
-```
-
-`AX_PLATFORM_CRATE` 是 Rust crate 标识符，不是 Cargo package 名。包名 `axplat-myplat` 对应的默认 crate 标识符通常是 `axplat_myplat`。
-
-## Feature 传播
-
-平台 feature 需要在本地使用方沿调用层级转发。外部平台需要在自己的 workspace / fork 中给 `ax-hal` 增加 optional dependency 和 feature，再按需向上层转发：
-
-| 使用层 | 示例 feature |
+| 接口 | 实现责任 |
 | --- | --- |
-| 直接 HAL | `ax-hal/axplat-myplat` |
-| ArceOS feature 聚合 | `ax-runtime/axplat-myplat` |
-| Rust std 应用 | `ax-std/axplat-myplat` |
-| C / libc 应用 | `ax-libc/axplat-myplat` |
+| `boot::BootIf` | 发布启动参数、可选熵和初始文件系统。归档的读取、转移和释放分别有独立所有权 |
+| `mem::MemIf` | 给出内存范围、直接映射、内核地址空间、启动栈及缓存维护条件 |
+| `console::ConsoleIf` | 提供早期输出和输入，在串口接管失败时保持明确的所有权 |
+| `irq::IrqIf` | 区分陷阱向量、控制器本地编号、全局中断标识和固件中断来源 |
+| `time::TimeIf` | 读取单调计数器，提供频率和单次定时事件 |
+| `init::InitIf` | 分开早期初始化和调度器可用后的硬件初始化 |
+| `cpu::CpuTopologyIf`、`power::PowerIf` | 解析处理器拓扑、释放从核、关机和复位 |
+| `platform::PlatformInfoIf` | 返回板卡名称 |
 
-普通应用应优先使用自身依赖层的 feature 前缀，避免 Cargo 拒绝非当前 package 的 feature。
+板卡需要通过 `BootIf::get_fdt` 提供设备树时，在所选内核上启用 `fdt`。固定硬件工程可以省去这个功能和解析器。
 
-## 不变量
+每个处理器进入运行时后，先核对本地存储和逻辑编号，再安装异常入口。平台的早期初始化钩子负责让单调计数器可读。返回后由运行时统一初始化调度时钟。只要硬件计数器已经可读，固定板卡就无需额外配置时钟。启用分页的内核随后建立正式页表。调度器就绪后，运行时调用可选的后期初始化钩子，最后完成中断注册和处理器上线。
 
-- 平台 crate 实现的是链接期全局接口，不是运行时插件。`ax-crate-interface` 只为每个 `*If` trait 保留一个实现槽。
-- `axplat-dyn` 与另一个外部平台同时进入最终链接时，会因为重复实现 `ax-plat` crate-interface 符号而失败。
-- IRQ 和多任务调度是基础能力，不通过 feature 传播；平台必须提供 trap dispatch、timer IRQ 和本地 IRQ enable 契约。`smp`、`hv`、`uspace` 等独立能力 feature 仍必须同时满足平台实现和上层 runtime 的需求。例如 `axplat-dyn` 的 `hv` feature 会开启 `somehal/hv`，AArch64 的 `ax-hal` 根据交接模式选择 `mmu::El2` 与 `El2PagingMeta`；CPU 的 EL1/EL2 能力同时存在，不由 feature 改写描述符或寄存器语义。
-- `AX_PLATFORM_CRATE` 只决定 `ax-hal` 生成哪个 crate 标识符；Cargo 仍需要通过 `ax-hal` 自己的 feature/依赖把该 crate 放进依赖图。
-- `unsafe extern "Rust"` 入口符号的调用方必须确保 `cpu_id`、`arg` 语义与平台宏文档一致：`arg` 通常是 bootloader 传下来的 device tree blob 地址。
+平台移交初始内存文件系统时，只有实现 `unsafe trait InitramfsTransfer` 才能交出待回收页。实现者必须保证整页已映射、范围稳定且没有其余使用者。不能满足这些条件时保留归档内存，仍然可以提供只读归档。
+
+中断控制器需要在允许设备注册前准备就绪。单次定时事件应在重新编程前按硬件规则完成确认。处理器间中断以实际的 `IrqId` 派发，调用方不假设中断域编号或寄存器编码。
+
+三个内核都从根模块导出 `platform`、`percpu`、`cpu_local` 和 `irq`，其中 Axvisor 需启用 `runtime`。Starry 的内存管理和时钟分别通过 `paging`、`clock` 提供，关闭 `linux` 后这些底层接口仍然可用。ArceOS 分别在 `display` 和 `input` 启用时导出 `graphics` 和 `input`。
+
+### 2.2 处理器接口
+
+`ax-plat/src/arch` 规定中断屏蔽、异常向量、处理器本地寄存器、内存屏障和上下文切换契约。`ax-cpu` 提供已有处理器的底层指令，`platforms/common/axplat-arch` 将这些指令接到公共契约。
+
+任务创建时使用后端提供的内存布局保存寄存器，切换时复用已有存储。启用分页后，描述符编码、页表几何和失效操作需要相互匹配。页表修改必须在相关处理器完成失效后才能回收旧页。使用用户态时用户寄存器优先于内核线程局部存储，具体硬件配置由平台和处理器后端保持一致。
+
+## 3. 下游扩展
+
+使用已有内核时，从该库的公开入口选择能力。无分页 ArceOS 无需设备树解析、动态驱动框架或虚拟化。Starry 的用户态扩展和 Axvisor 的客户机后端还需要各自的专属实现。
+
+| 参考工程 | 可独立核对的契约 |
+| --- | --- |
+| `platforms/static-virt` | 已支持的处理器后端与外部 ARMv7-A 指令实现 |
+| `tests/contracts/starry-abi-consumer` | 用户寄存器、系统调用和用户地址访问边界 |
+| `tests/contracts/axvisor-backend` | 客户机后端、生命周期动作和状态快照 |
+
+接口消费工程用于检查内核导出的类型是否足够。某一指令集上的外部后端编译成功，只证明对应接口能够装配。该指令集上的用户程序或客户机仍需独立启动验证。

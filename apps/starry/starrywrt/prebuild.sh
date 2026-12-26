@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # prebuild.sh - assemble the StarryWRT distribution rootfs overlay.
 #
-# StarryWRT is an OpenWrt-userland distribution on the StarryOS kernel: apart from the kernel
-# (StarryOS, single-core) it is meant to be indistinguishable from OpenWrt. This script builds
+# StarryWRT is an OpenWrt-userland distribution on the Starry kernel: apart from the kernel
+# (Starry, single-core) it is meant to be indistinguishable from OpenWrt. This script builds
 # that userland into the overlay:
 #
 #   uci, opkg         - CROSS-COMPILED from OpenWrt upstream source (pinned commits, static

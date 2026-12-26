@@ -8,7 +8,7 @@ import java.util.function.*;
  *
  * Every assertion checks an exact, deterministic value (==, equals, or a
  * known constant). No external I/O, no network, no JIT/timing dependence.
- * Pure in-heap computation: musl / StarryOS safe.
+ * Pure in-heap computation: musl / Starry safe.
  *
  * Coverage matrix:
  *   java.util.Arrays      sort/parallelSort/binarySearch/fill/copyOf/copyOfRange/

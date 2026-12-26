@@ -1,6 +1,6 @@
 # Starry MySQL 应用
 
-这个应用会先准备一个带 Oracle MySQL 8.4.6 generic glibc 二进制包的 x86_64 Debian rootfs，然后在 StarryOS guest 中运行 SQL 测试。
+这个应用会先准备一个带 Oracle MySQL 8.4.6 generic glibc 二进制包的 x86_64 Debian rootfs，然后在 Starry guest 中运行 SQL 测试。
 
 当前只支持 x86_64 Debian/glibc rootfs。Oracle generic 包不适合 aarch64，也不适合 Alpine/musl rootfs。
 
@@ -58,7 +58,7 @@ cargo xtask starry app qemu -t mysql --arch x86_64 \
 
 ## Guest 测试流程
 
-`mysql-test.sh` 会在 StarryOS 内自动运行：
+`mysql-test.sh` 会在 Starry 内自动运行：
 
 1. 后台初始化 `/opt/mysql/data`。
 2. 先睡眠 30 秒，然后检查 `/tmp/mysql-init.log`，直到出现 `Bootstrapping complete`。
@@ -90,7 +90,7 @@ cargo xtask starry app qemu -t mysql --arch x86_64 \
 ## 配置
 
 - Guest 内存：`2G`
-- StarryOS 物理内存：`0x8000_0000`
+- Starry 物理内存：`0x8000_0000`
 - Rootfs 目标大小：`5G`
 - MySQL 包缓存：`target/mysql`
 - 成功标记：`MYSQL_TEST_PASSED`

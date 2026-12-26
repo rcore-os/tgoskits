@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # GlancesTuiCarpet.py -- industrial, pyte-verified assertion carpet for the glances curses TUI on
-# StarryOS (4 arches). This is the hard/novel dimension: a real curses full-screen monitor driven
+# Starry (4 arches). This is the hard/novel dimension: a real curses full-screen monitor driven
 # through a live pseudo-terminal over a minutes-long soak, its raw ANSI output reconstructed by an
 # offline terminal emulator (pyte) and asserted cell-by-cell.
 #
 # WHAT IS EXERCISED (NOT a "process starts" smoke):
 #   * glances is launched inside a REAL pty (pty.fork -> initscr -> smkx alternate screen) with the
-#     window size set via TIOCSWINSZ, so it takes its production terminal render path on StarryOS.
+#     window size set via TIOCSWINSZ, so it takes its production terminal render path on Starry.
 #   * A scripted key soak drives display + interaction + display-during-interaction:
 #       - process sort hotkeys  m / c / a  (sort by memory / cpu / automatic) -- and we assert the
 #         on-screen "Threads sorted ..." status line CHANGES accordingly (interaction really landed
@@ -14,7 +14,7 @@
 #       - SS3 application-mode arrow keys (ESC O A/B/C/D) for process-cursor navigation. glances
 #         does keypad(True) => DECCKM => it expects SS3 arrows; a CSI arrow would be mis-decoded to
 #         a bare ESC and glances would QUIT. So "glances SURVIVED the whole arrow soak" is itself a
-#         hard assertion that StarryOS's pty delivered SS3 correctly (verified fact).
+#         hard assertion that Starry's pty delivered SS3 correctly (verified fact).
 #       - large-region redraw toggles (-2 left sidebar off/on, -3 quicklook off/on) to force full
 #         dirty-block repaints, then assert the chrome comes back with no residue.
 #   * The captured raw stream is fed to pyte and asserted three ways (see pyte_assert.py):
@@ -29,7 +29,7 @@
 # containers/docker socket, ports/folders/connections scans) are disabled. Goldens are structural
 # (labels/columns), never pinned to host-specific values.
 #
-# HARD-asserted sections (StarryOS renders every /proc source these read):
+# HARD-asserted sections (Starry renders every /proc source these read):
 #   * CORE dashboard -- the process table (/proc/[pid]/stat + /proc/stat) and the top gauges MEM
 #     (/proc/meminfo), LOAD (/proc/loadavg), TASKS (process count).
 #   * left-sidebar procfs sections -- NETWORK (/proc/net/dev), DISK I/O (/proc/diskstats),
@@ -153,7 +153,7 @@ def main():
     final_disp = frames[-1][1] if frames else list(pa.full_screen(raw, COLS, ROWS).display)
 
     # 3. golden chrome present in the final painted frame (structural labels, never host values).
-    #    HARD: the CORE dashboard that renders from the /proc StarryOS reliably provides -- the process
+    #    HARD: the CORE dashboard that renders from the /proc Starry reliably provides -- the process
     #    table (/proc/[pid]/stat + /proc/stat) and the top gauges MEM (/proc/meminfo), LOAD
     #    (/proc/loadavg), TASKS (process count). These are the same core sources the headless carpet
     #    already proves on-target.
@@ -166,7 +166,7 @@ def main():
 
     # 3b. HARD: the left-sidebar procfs sections. glances paints a section ONLY when its plugin has
     #     non-empty stats (network/diskio/fs early-return with no stats), so a rendered section label
-    #     is proof the psutil plugin read live data from StarryOS /proc:
+    #     is proof the psutil plugin read live data from Starry /proc:
     #       NETWORK  <- psutil.net_io_counters  (/proc/net/dev)
     #       DISK I/O <- psutil.disk_io_counters (/proc/diskstats)
     #       FILE SYS <- psutil.disk_partitions  (/proc/mounts) + statfs

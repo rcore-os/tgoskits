@@ -1,11 +1,11 @@
 #!/bin/sh
-# run-java.sh — on-target gate for the StarryOS java-lang multi-JDK LANGUAGE carpet (#764).
+# run-java.sh — on-target gate for the Starry java-lang multi-JDK LANGUAGE carpet (#764).
 #
 # Staged into the rootfs by prebuild.sh and invoked by every qemu-<arch>.toml as the
 # entire shell-check step command (`sh /usr/bin/run-java.sh`). Two reasons it is a staged script and
 # not an inline step command:
 #
-#  1. (FIX1, correctness) The StarryOS app harness echoes the step command text back over
+#  1. (FIX1, correctness) The Starry app harness echoes the step command text back over
 #     the serial console. The previous inline gate contained `echo "TEST PASSED"`, and the
 #     long `if ...; then echo "TEST PASSED"; ...` line wraps so that the literal `TEST PASSED`
 #     lands on its own line in the ECHOED command text — which the harness
@@ -60,11 +60,11 @@ LDP=/etc/ld-musl-$ARCH.path
 setp()  { printf '/lib\n/usr/lib\n%s/lib\n%s/lib/server\n%s/lib/zero\n' "$1" "$1" "$1" > "$LDP"; }
 setp2() { printf '/lib\n/usr/lib\n%s/lib\n%s/lib/server\n%s/lib/zero\n%s/lib\n%s/lib/server\n%s/lib/zero\n' "$1" "$1" "$1" "$2" "$2" "$2" > "$LDP"; }
 
-# StarryOS JIT is still unstable (#206) -> force interpreter on every JVM.
+# Starry JIT is still unstable (#206) -> force interpreter on every JVM.
 export JAVA_TOOL_OPTIONS="-Xint"
 # Keep the default CDS archive (do NOT pass -Xshare:off): CDS serves common classes from
 # the shared archive instead of the ~140 MiB module image, which REDUCES the amount of
-# file-backed jimage mmap and therefore reduces exposure to StarryOS's intermittent
+# file-backed jimage mmap and therefore reduces exposure to Starry's intermittent
 # large-file mmap fault (the VM-init NoClassDefFoundError seen on riscv64/loongarch under
 # memory pressure). The residual intermittent fault is handled by the retry in probe_jdk()
 # and vtest() — disabling CDS made it WORSE (it spread the fault to more JDKs).
@@ -128,7 +128,7 @@ acc() { TOTAL=$((TOTAL+1)); if [ "$1" = 1 ]; then PASS=$((PASS+1)); else echo " 
 # run one version feature test (single-file source mode). $1 = major; $2.. = extra java flags.
 # A glibc JDK (riscv64 JDK23) occasionally aborts at JVM init with a transient
 # NoClassDefFoundError for an internal class (e.g. jdk/internal/vm/Continuation$Pinned):
-# the JVM memory-maps its ~140 MiB module image (lib/modules) and StarryOS file-backed
+# the JVM memory-maps its ~140 MiB module image (lib/modules) and Starry file-backed
 # mmap of a large image is not yet fully robust under memory pressure (same class of
 # kernel issue as the file-backed mmap EOF bound), so a deep class is intermittently
 # unmapped. This is a transient VM-INIT fault, not a test failure — the same carpet

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Manual Linux -> StarryOS kexec handoff runner under apps/starry/linux-kexec."""
+"""Manual Linux -> Starry kexec handoff runner under apps/starry/linux-kexec."""
 
 from __future__ import annotations
 

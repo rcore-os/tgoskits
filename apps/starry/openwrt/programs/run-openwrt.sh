@@ -1,5 +1,5 @@
 #!/bin/sh
-# run-openwrt.sh - on-target gate for the StarryOS OpenWrt-userland carpet (uci + opkg).
+# run-openwrt.sh - on-target gate for the Starry OpenWrt-userland carpet (uci + opkg).
 #
 # Staged into the rootfs by prebuild.sh and invoked as the entire shell-check step command
 # (`sh /usr/bin/run-openwrt.sh`). The gate lives in a staged script, not inline in the toml,
@@ -21,7 +21,7 @@ export PATH=/usr/local/bin:/usr/bin:/usr/sbin:/bin:/sbin
 export HOME=/root
 
 echo "----------------------------------------------------------------"
-echo " StarryWRT userland carpet - OpenWrt uci + opkg on StarryOS"
+echo " StarryWRT userland carpet - OpenWrt uci + opkg on Starry"
 echo " arch: $(uname -m)   kernel: $(uname -s)"
 echo "----------------------------------------------------------------"
 

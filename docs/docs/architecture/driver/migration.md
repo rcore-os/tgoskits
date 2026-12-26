@@ -13,7 +13,7 @@ sidebar_label: "迁移约束"
 
 ### 1.1 发现路径
 
-`init_sources()` 建立 Static、FDT 或 ACPI 来源，注册项描述 probe，PCI 枚举依赖已发布主控制器。平台启动和运行时装载注册项的位置由 HAL 与 `rust_main()` 共同决定。
+`init_sources()` 建立 Static、FDT 或 ACPI 来源，注册项描述 probe，PCI 枚举依赖已发布主控制器。平台启动和运行时装载注册项的位置由 HAL 与 `ax_runtime::start()` 共同决定。
 
 | 旧假设 | 当前边界 | 迁移影响 |
 | --- | --- | --- |
@@ -61,7 +61,7 @@ provider 可以持续借用，显示输入等使用 `TakeRegistered`，块和网
 
 ### 3.2 上层交付
 
-块卷扫描位于 `fs/ax-block/src/volume/`，显示输入包装位于各自 ArceOS 模块，串口由运行时交付字节和控制台能力，USBFS 属于系统设备管理。不能继续导入旧分区接口或不存在的 `rd-display`、`rd-input`、`rd-vsock` 包。
+块卷扫描位于 `components/fs/ax-block/src/volume/`，显示输入包装位于各自 ArceOS 模块，串口由运行时交付字节和控制台能力，USBFS 属于系统设备管理。不能继续导入旧分区接口或不存在的 `rd-display`、`rd-input`、`rd-vsock` 包。
 
 用户态设备撤销、挂载、socket 和 guest 直通涉及系统层状态，不能通过丢弃底层对象假定全部完成。调用关系由[领域服务](services.md)及[系统集成](integration.md)定义。
 

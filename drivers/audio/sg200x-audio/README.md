@@ -33,4 +33,4 @@
 
 寄存器配置参考 Sipeed SDK 提交 `d4003f15b35d43ad4842f427050ab2bba0114fa5`。[ADC](https://github.com/sipeed/LicheeRV-Nano-Build/blob/d4003f15b35d43ad4842f427050ab2bba0114fa5/linux_5.10/sound/soc/cvitek/cv181xadc.c) · [I²S](https://github.com/sipeed/LicheeRV-Nano-Build/blob/d4003f15b35d43ad4842f427050ab2bba0114fa5/linux_5.10/sound/soc/cvitek/cv1835_i2s.c) · [DMA](https://github.com/sipeed/LicheeRV-Nano-Build/blob/d4003f15b35d43ad4842f427050ab2bba0114fa5/linux_5.10/drivers/dma/cvitek/cvitek-dma.c)
 
-#2497 记录了 LicheeRV Nano 上的两档 `arecord` 采集和生命周期诊断，以及首次录音约两秒的启动瞬态。本次迁移在 LicheeRV Nano 上通过 StarryOS PCM 运行两档诊断。测试从临时 FIT initramfs 启动，覆盖采集、停止与重新打开。 [录音诊断](../../../apps/starry/sg2002-audio/README.md)
+#2497 记录了 LicheeRV Nano 上的两档 `arecord` 采集和生命周期诊断，以及首次录音约两秒的启动瞬态。本次迁移在 LicheeRV Nano 上通过 Starry PCM 运行两档诊断。测试从临时 FIT initramfs 启动，覆盖采集、停止与重新打开。 [录音诊断](../../../apps/starry/sg2002-audio/README.md)

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Prepares the persistent rootfs overlay for the x86_64 StarryOS self-build app.
+# Prepares the persistent rootfs overlay for the x86_64 Starry self-build app.
 # The app runner owns rootfs injection and QEMU startup; this script only stages
 # the exact current checkout and the guest-side runner.
 
@@ -114,7 +114,7 @@ stage_run_state() {
 
 # Build a pre-extracted Rust toolchain tarball from host-downloaded components.
 # The guest cannot reliably extract .tar.xz files because: (1) QEMU slirp
-# degrades catastrophically for large downloads, and (2) StarryOS MemoryFs
+# degrades catastrophically for large downloads, and (2) Starry MemoryFs
 # (/tmp) has a limited size — filling it during XZ extraction freezes the
 # guest.  We download the six component tarballs on the host, extract them
 # into a merged toolchain tree, and inject a single uncompressed tar so the

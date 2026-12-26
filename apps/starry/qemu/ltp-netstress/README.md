@@ -1,16 +1,16 @@
-# StarryOS LTP 网络请求响应基准
+# Starry LTP 网络请求响应基准
 
 ## 1. 测量范围
 
-这个手动应用直接运行 LTP 20260529 的 `netstress`，测量 StarryOS 回环网络上的请求响应与连接建立成本。`ltp-netstress.sh` 只负责启动上游服务端、等待就绪、运行客户端、保存结果和回收自己的进程组；不复制 LTP 的 socket 测试实现。
+这个手动应用直接运行 LTP 20260529 的 `netstress`，测量 Starry 回环网络上的请求响应与连接建立成本。`ltp-netstress.sh` 只负责启动上游服务端、等待就绪、运行客户端、保存结果和回收自己的进程组；不复制 LTP 的 socket 测试实现。
 
 ### 1.1 与已有测试的关系
 
-PR #1417 的 TCP 单流、多流和反向吞吐场景由 nightly 性能用例中的 [`network-throughput`](../../../../benchmarks/starry/network-throughput/README.md) 统一提供，复用 ostool-server 的 HTTP 网络测试 API。板卡 `native-network-smoke` 和 LTP 系统调用套件继续承担功能回归。这里补充现有应用缺少的请求响应性能场景，默认应用发现通过 `apps/.ignore` 排除它，必须显式选择；正式 benchmark 变体已随 nightly 性能用例移到 `benchmarks/starry/qemu/ltp-netstress`，必须显式选择 `-t benchmark/qemu/ltp-netstress`。
+PR #1417 的 TCP 单流、多流和反向吞吐场景由 nightly 性能用例中的 [`network-throughput`](../../../../tests/benchmarks/starry/network-throughput/README.md) 统一提供，复用 ostool-server 的 HTTP 网络测试 API。板卡 `native-network-smoke` 和 LTP 系统调用套件继续承担功能回归。这里补充现有应用缺少的请求响应性能场景，默认应用发现通过 `apps/.ignore` 排除它，必须显式选择；正式 benchmark 变体已随 nightly 性能用例移到 `tests/benchmarks/starry/qemu/ltp-netstress`，必须显式选择 `-t benchmark/qemu/ltp-netstress`。
 
 | 场景 | 复用入口 | 结果含义 |
 | --- | --- | --- |
-| TCP 连续流单向、双向、多流吞吐 | `benchmarks/starry/network-throughput` | 服务端上传和板端下载的 Mbps |
+| TCP 连续流单向、双向、多流吞吐 | `tests/benchmarks/starry/network-throughput` | 服务端上传和板端下载的 Mbps |
 | TCP/UDP 小消息、并行请求响应 | 本应用的 `tcp-rr`、`udp-rr` 及 parallel 场景 | 固定请求数的总耗时 |
 | TCP 大消息请求响应 | `tcp-large`，双方消息均为 16384 字节 | 固定工作负载耗时 |
 | TCP 每次请求重新建立连接 | `tcp-connect-rr`，上游服务端 `-R 1` | 包含连接建立与关闭的耗时 |
@@ -82,4 +82,4 @@ cargo xtask starry app qemu -t benchmark/qemu/ltp-netstress --arch x86_64 \
 
 2026-09-14，以 `dev` 提交 `51c2d5077938e535ea9b8a5ec468f33dbd3de765` 的内核运行本应用：x86_64 QEMU 六个 smoke 场景通过，同一静态程序和脚本在 Linux 容器中的 smoke 也通过。限制文件描述符的故障注入使脚本退出 1，输出失败标记且没有总成功标记。
 
-当时完整 bench 未通过。前五项完成三轮测量，`udp-rr-parallel` 完成预热后出现 `ARCEOS_PANIC_EMERGENCY`，位置为 `components/ax-task/src/sync/mutex/mod.rs:586`，消息为 `validate PI mutex blocking context failed: operation requires a scheduler safe point`。xtask 非零退出。该次运行定位了失败阶段，完整调用链尚未确定。
+当时完整 bench 未通过。前五项完成三轮测量，`udp-rr-parallel` 完成预热后出现 `ARCEOS_PANIC_EMERGENCY`，位置为 `components/runtime/ax-task/src/sync/mutex/mod.rs:586`，消息为 `validate PI mutex blocking context failed: operation requires a scheduler safe point`。xtask 非零退出。该次运行定位了失败阶段，完整调用链尚未确定。

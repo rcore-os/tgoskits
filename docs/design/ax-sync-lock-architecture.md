@@ -10,7 +10,7 @@
 目标调用方分为两类：
 
 - 驱动、文件系统、网络、内存和其他 OS 无关组件需要稳定的 `ax-sync` API；
-- ArceOS、StarryOS、`ax-std` 和 Axvisor 需要使用所属 OS 的原生锁 facade。
+- ArceOS、Starry、`ax-std` 和 Axvisor 需要使用所属 OS 的原生锁 facade。
 
 成功标准是：
 
@@ -34,10 +34,10 @@ portable components / drivers / fs / net
                      ^
                      | trait-ffi (Rust ABI)
                      |
-ax-task <-------- ax-runtime --------> ArceOS / StarryOS facade
+ax-task <-------- ax-runtime --------> ArceOS / Starry facade
    ^                 |
    | native API      +-------------> ax-std / axlibc
-   +------ ax-log / ax-display / ax-input
+   +------ ax-log / ax-graphics / ax-input
 
 Axvisor ordinary state ----------> std::sync
 Axvisor special contexts --------> ax_std::os::arceos::sync
@@ -56,7 +56,7 @@ Axvisor special contexts --------> ax_std::os::arceos::sync
 - ArceOS API、POSIX API、`ax-std` 和 `axlibc` 使用 `ax-runtime::sync`。
 - Axvisor 普通任务状态使用真实 `std::sync`；IRQ、guest-entry 和 no-preempt 路径使用
   `ax_std::os::arceos::sync`。
-- `ax-log`、`ax-display`、`ax-input` 属于 ArceOS 内部基础模块，可直接使用
+- `ax-log`、`ax-graphics`、`ax-input` 属于 ArceOS 内部基础模块，可直接使用
   `ax-task::sync` native API。
 - 为解除真实依赖环，`ax-hal`、`ax-mm`、`ax-ipi` 等比 `ax-task` 更低的模块可使用
   `ax-sync`。新增例外必须以 `cargo metadata` 证明依赖环，并在设计材料中记录理由与
@@ -116,7 +116,7 @@ task-owned 状态，直接调整接口并迁移调用方；不得为兼容保留
 
 ### 4.1 组件声明最低能力，最终程序绑定实现
 
-`components/ax-sync` 默认不启用任何锁族。库按实际调用显式启用并重导出所需接口；
+`components/sync/ax-sync` 默认不启用任何锁族。库按实际调用显式启用并重导出所需接口；
 不得在库内替最终程序绑定实现。相同接口在一次最终链接中只绑定一次。若实现来自
 独立的包，最终程序用 `use provider_crate as _;` 让它参与链接。没有弱默认实现。
 
@@ -323,7 +323,7 @@ provider。未链接 provider 的独立 wrapper 测试只验证布局、RAII 类
 
 - OS 无关组件使用 `ax-sync`；允许阻塞的状态声明 `mutex`，由原生运行时提供 PI，IRQ/短临界区使用明确的
   spin 获取策略。
-- StarryOS 常规路径使用 `crate::sync`。第三方探针的私有适配见第 5.4 节。
+- Starry 常规路径使用 `crate::sync`。第三方探针的私有适配见第 5.4 节。
   DRM 的宿主测试使用 `ax-sync` 的宿主提供方。业务代码不能穿透 `ax-task::sync::bridge`。
 - `ax-std`、ArceOS API 和 POSIX API 只使用 `ax-runtime::sync`。
 - Axvisor 普通路径使用 `std::sync`，特殊路径使用 `ax_std::os::arceos::sync`。
@@ -387,8 +387,8 @@ task identity、runtime capability 和固定 external ABI 仍由本项目边界�
   generation、防丢唤醒、非分配 fast/slow path 与 drop；
 - lockdep 递归、反向锁序、subclass、sleep-in-atomic 和 panic rollback；
 - `cargo fmt`、三 OS 目标 clippy、rustdoc 和 `sync-lint`；
-- `components/ax-task/tests/` 的分层、活跃调度状态和有界 IRQ 契约测试；
-- StarryOS 四架构 QEMU 与 Axvisor 四架构 build/smoke；
+- `components/runtime/ax-task/tests/` 的分层、活跃调度状态和有界 IRQ 契约测试；
+- Starry 四架构 QEMU 与 Axvisor 四架构 build/smoke；
 - 与 `dev` 相同命令的耗时对比，明显变慢视为实现缺陷，不能用 timeout 或轮询兜底。
 
 ## 12. 非目标

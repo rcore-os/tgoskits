@@ -32,7 +32,7 @@ Linux 的完整容量计算还乘以 CPU 参考频率。someboot 当前没有统
 
 平台调用链为 `ax_hal::topology::cpu_capacity(cpu_index)` → `ax_plat::cpu::CpuTopologyIf` → `axplat-dyn` → `somehal::smp` 重导出的 `someboot::smp::cpu_capacity()`。有效逻辑索引返回 `Some(0..=1024)`，未发布或越界返回 `None`；有效 CPU 的固件容量不可用时返回 `Some(1024)`。无 SMP 的消费者只查询运行期允许的 CPU，平台不按 ax-hal 的编译期数组长度裁剪归一化集合。
 
-删除尚未合入的 `ax_hal::dtb::cpu_capacities()` 及专属测试依赖。当前 dev 没有该接口消费者；开放 PR #2064 仍使用旧数组，重放时应逐逻辑索引查询拓扑，并明确处理 `None` 和零容量，同时按当前 `components/ax-task` 架构调整调度接入。本改动不复制该 PR 的调度实现，也不修改其他开放分支。
+删除尚未合入的 `ax_hal::dtb::cpu_capacities()` 及专属测试依赖。当前 dev 没有该接口消费者；开放 PR #2064 仍使用旧数组，重放时应逐逻辑索引查询拓扑，并明确处理 `None` 和零容量，同时按当前 `components/runtime/ax-task` 架构调整调度接入。本改动不复制该 PR 的调度实现，也不修改其他开放分支。
 
 ## 3. 验证与交付
 

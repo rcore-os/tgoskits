@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # TextualCarpet.py — industrial, exact-assertion carpet for the `textual` TUI framework running
-# fully HEADLESS on musl-native CPython3 (StarryOS, 4 arches).
+# fully HEADLESS on musl-native CPython3 (Starry, 4 arches).
 #
 # textual apps are async and normally own a TTY; the framework ships a first-class HEADLESS test
 # driver — App.run_test() yields a Pilot that pumps the real event loop with a virtual 80x24

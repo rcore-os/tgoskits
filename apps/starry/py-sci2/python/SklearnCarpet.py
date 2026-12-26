@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SklearnCarpet.py - deep deterministic-assertion carpet for scikit-learn on musl-native CPython.
 #
-# Exhaustive sweep of the estimator families every StarryOS scientific-computing deployment must
+# Exhaustive sweep of the estimator families every Starry scientific-computing deployment must
 # support: datasets (load_iris / digits / wine / breast_cancer / diabetes plus make_classification
 # / blobs / regression / moons / circles), classification (Logistic / Ridge / SGD / SVC / LinearSVC
 # / KNeighbors / GaussianNB / MultinomialNB / DecisionTree / RandomForest / ExtraTrees /
@@ -786,10 +786,10 @@ chk("estimator_predict_after_fit", knn_df.predict(Xte).shape == (45,))
 # manifold.TSNE on the full 150-row iris / large perplexity: skipped for runtime
 #   budget under softfloat TCG (a 50-row subset with perplexity=5 is asserted above).
 # datasets.fetch_* (fetch_openml / fetch_20newsgroups / fetch_california_housing):
-#   skipped - require network download, unavailable on the offline StarryOS target.
+#   skipped - require network download, unavailable on the offline Starry target.
 # sklearn display / plotting (ConfusionMatrixDisplay, RocCurveDisplay, plot_tree render):
 #   skipped - require a matplotlib display backend / produce no deterministic scalar.
-# joblib parallel n_jobs>1 paths: skipped - StarryOS is single-core; all estimators run n_jobs=1.
+# joblib parallel n_jobs>1 paths: skipped - Starry is single-core; all estimators run n_jobs=1.
 
 print("SKLEARN_RESULT ok=%d fail=%d" % (ok, fail))
 if fail == 0:

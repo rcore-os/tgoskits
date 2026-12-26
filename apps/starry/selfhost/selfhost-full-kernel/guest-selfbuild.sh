@@ -10,7 +10,7 @@ SOURCE_TAR="${SELFHOST_SOURCE_TAR:-/opt/tgoskits-src.tar}"
 SOURCE_META="${SELFHOST_SOURCE_META:-/opt/tgoskits-src.meta}"
 SOURCE_DIR="${SELFHOST_SOURCE_DIR:-/tmp/tgoskits-src}"
 TARGET_DIR="${SELFHOST_TARGET_DIR:-/opt/starry-selfhost-target}"
-ARTIFACT="${SELFHOST_ARTIFACT:-/opt/starryos-selfbuilt}"
+ARTIFACT="${SELFHOST_ARTIFACT:-/opt/starry-selfbuilt}"
 STATE_FILE="${SELFHOST_STATE_FILE:-/opt/starry-selfhost.state}"
 RUN_ID_FILE="${SELFHOST_RUN_ID_FILE:-/opt/starry-selfhost.run-id}"
 FAILURE_REASON="guest command failed"
@@ -86,7 +86,7 @@ install_build_packages() {
     # new .so files are written to disk and all 53 packages install
     # successfully, but apk's atexit / libc _fini cleanup may SIGSEGV
     # when the dynamic linker touches the just-upgraded libraries during
-    # process exit.  This is a known StarryOS ELF-loader limitation,
+    # process exit.  This is a known Starry ELF-loader limitation,
     # not an rsext4 data corruption — apk reports "OK: … in 97 packages"
     # before the crash.  Absorb the non-fatal exit signal and validate
     # the installed tools below.
@@ -241,7 +241,7 @@ build_kernel() {
 }
 
 publish_artifact() {
-    built_artifact="$SOURCE_DIR/target/x86_64-unknown-none/release/starryos"
+    built_artifact="$SOURCE_DIR/target/x86_64-unknown-none/release/starry"
     [ -f "$built_artifact" ] && [ -s "$built_artifact" ] || fail "x86_64 kernel artifact is missing: $built_artifact"
 
     cp "$built_artifact" "$ARTIFACT"

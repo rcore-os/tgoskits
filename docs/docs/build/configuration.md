@@ -11,11 +11,11 @@ axbuild 将一次构建或运行拆成四类相互独立的输入：命令行参
 | --- | --- | --- | --- |
 | Snapshot | `tmp/axbuild/.arceos.toml` 等 | 最近使用的 package、arch、target、config 和运行配置路径 | Cargo feature、QEMU 参数 |
 | Build Config | `tmp/axbuild/config/<package>/build-<target>.toml` | feature、环境变量、日志、CPU 数，以及系统专属字段和显式产物转换 | firmware、CPU 型号 |
-| 内置预设 | `scripts/axbuild/src/<system>/config/presets/` | Rust 静态 target、能力和板卡策略 | QEMU 命令行 |
-| QEMU Config | `os/<system>/configs/qemu/qemu-<arch>.toml` 或测试目录 | QEMU 参数、UEFI、`to_bin`、成功/失败判定 | Cargo feature |
-| U-Boot / Board Run Config | 显式路径或 ostool 约定位置 | 下载、部署和运行协议 | 构建能力选择 |
+| 内置预设 | `tools/axbuild/src/<system>/config/presets/` | Rust 静态 target、能力和板卡策略 | QEMU 命令行 |
+| QEMU Config | `platforms/axplat-dyn/boards/qemu-<arch>/<system>/qemu-<arch>.toml` 或测试目录 | QEMU 参数、UEFI、`to_bin`、成功/失败判定 | Cargo feature |
+| U-Boot / Board Run Config | 板卡的 `boot/` 或系统目录、显式路径以及 ostool 约定位置 | 下载、部署和运行协议 | 构建能力选择 |
 
-对应源码集中在 `scripts/axbuild/src/context/`、`build/` 以及各系统的 `config.rs`、`build/`、`rootfs.rs` 中。
+对应源码集中在 `tools/axbuild/src/context/`、`build/` 以及各系统的 `config.rs`、`build/`、`rootfs.rs` 中。
 
 ## 1. 请求解析
 
@@ -39,10 +39,10 @@ axbuild 将一次构建或运行拆成四类相互独立的输入：命令行参
 | 系统 | 默认 arch | 默认 target |
 | --- | --- | --- |
 | ArceOS | `aarch64` | `aarch64-unknown-none-softfloat` |
-| StarryOS | `riscv64` | `riscv64gc-unknown-none-elf` |
+| Starry | `riscv64` | `riscv64gc-unknown-none-elf` |
 | Axvisor | `aarch64` | `aarch64-unknown-none-softfloat` |
 
-逻辑 target 是用户和配置使用的裸机 target。采用 `ax-std` 的 Rust 构建会在内部映射到 `scripts/targets/std/pie/<arch>-unknown-linux-musl.json`，例如 `aarch64-unknown-none-softfloat` 映射为 `aarch64-unknown-linux-musl` 的 PIE JSON target。`AX_TARGET` 仍保存原始裸机 target，供内核构建上下文读取。
+逻辑 target 是用户和配置使用的裸机 target。采用 `ax-std` 的 Rust 构建会在内部映射到 `tools/targets/std/pie/<arch>-unknown-linux-musl.json`，例如 `aarch64-unknown-none-softfloat` 映射为 `aarch64-unknown-linux-musl` 的 PIE JSON target。`AX_TARGET` 仍保存原始裸机 target，供内核构建上下文读取。
 
 ## 2. 状态复用
 
@@ -53,7 +53,7 @@ Snapshot 将最近成功解析的选择器写入系统独立文件；它保存�
 | 系统 | 文件 | 系统专属字段 |
 | --- | --- | --- |
 | ArceOS | `tmp/axbuild/.arceos.toml` | `package` |
-| StarryOS | `tmp/axbuild/.starry.toml` | 固定 package `starryos`，不持久化 package |
+| Starry | `tmp/axbuild/.starry.toml` | 固定 package `starry`，不持久化 package |
 | Axvisor | `tmp/axbuild/.axvisor.toml` | `vmconfigs` |
 
 三者共同保存 `preset`、`arch`、`target`、`smp`、可选 `config`，并分别在 `[qemu]`、`[uboot]` 下保存运行配置路径。内置预设没有配置文件路径；文件中的 preset 控制键随文件读取，不应成为额外的快照覆盖层。
@@ -65,7 +65,7 @@ Snapshot 不是无条件的“CLI 缺省值”。为避免把旧 target 的配�
 - 显式 `--arch` 时不继承旧 `target`；显式 `--target` 或 Build Config 已给出 target 时不继承旧 `arch`。
 - 只有没有切换 preset、package、arch、target 或 config 等选择器时，才继承旧的来源、SMP 和 QEMU/U-Boot 路径。
 - ArceOS 的 package 优先级为 CLI → Build Config → Snapshot；若三者均无值，命令报错。含 `app-c` 的配置强制选择 `ax-libc`，与其他 package 选择冲突时直接报错。
-- StarryOS 的 `--smp`、Axvisor 的 `--smp` 均优先于 Snapshot；Axvisor 显式 `--vmconfigs` 优先于 Snapshot 和 Build Config。
+- Starry 的 `--smp`、Axvisor 的 `--smp` 均优先于 Snapshot；Axvisor 显式 `--vmconfigs` 优先于 Snapshot 和 Build Config。
 - `defconfig` 原子导出展开配置，成功后才更新文件选择，并清除旧 SMP、VM 和 QEMU/U-Boot 路径；导出失败不更新快照。
 
 例如：
@@ -78,7 +78,7 @@ target = "aarch64-unknown-none-softfloat"
 config = "tmp/axbuild/config/arceos-httpserver/build-aarch64-unknown-none-softfloat.toml"
 
 [qemu]
-qemu_config = "os/arceos/configs/qemu/qemu-aarch64.toml"
+qemu_config = "platforms/axplat-dyn/boards/qemu-aarch64/arceos/qemu-aarch64.toml"
 ```
 
 该快照只展示可复用的选择器。下一次请求是否继承它仍由 CLI 是否显式切换 package、arch、target 或 config 决定。
@@ -140,7 +140,7 @@ nohz_full = "4-7"
 tmp/axbuild/config/<package>/build-<logical-target>.toml
 ```
 
-其中 package 分别是 ArceOS app 名、`starryos` 和 `axvisor`。构建不会隐式创建、复制或回读此文件。`--config <PATH>` 选择用户文件，显式缺失报错；`--preset <NAME>` 直接展开内置 Rust 配方，也可与稀疏用户文件组合。
+其中 package 分别是 ArceOS app 名、`starry` 和 `axvisor`。构建不会隐式创建、复制或回读此文件。`--config <PATH>` 选择用户文件，显式缺失报错；`--preset <NAME>` 直接展开内置 Rust 配方，也可与稀疏用户文件组合。
 
 ### 3.1 系统配置形态
 
@@ -149,7 +149,7 @@ tmp/axbuild/config/<package>/build-<logical-target>.toml
 | 系统 | 额外字段 | 无文件来源时 |
 | --- | --- | --- |
 | ArceOS | `package`、`to_bin`、`freestanding`、`app-c` | 只有裸 `qemu` 请求默认使用对应 Hello 预设；显式 package 不套用该策略 |
-| StarryOS | `fit_its` | 按明确的 target 映射选择标准 QEMU 预设 |
+| Starry | `fit_its` | 按明确的 target 映射选择标准 QEMU 预设 |
 | Axvisor | `vm_configs` | 按明确的 target 映射选择标准 QEMU 预设 |
 
 `cargo xtask <system> config ls` 列出内置名称；`config show --preset <name>` 使用构建 resolver 将可复用 TOML 写到 stdout，来源、环境追加特性和有效 runtime 写到 stderr，不写快照。`defconfig <name>` 是显式导出入口，不是构建前置步骤。
@@ -201,17 +201,17 @@ axbuild 的 `validate_features()` 在 Cargo 配置生成前检查所有 Build Co
 - `axstd` 与 `axstd/<feature>` 不属于有效 feature 名称；配置应使用 package 实际声明的 Cargo feature。
 - `dyn-plat`、`plat-dyn`、`axplat-dyn`、`ax-hal/plat-dyn`、`ax-std/plat-dyn`、`axvm/plat-dyn`、`ax-driver/plat-dyn` 不属于有效构建 feature。
 - Build Config 共享根字段为 `target`、`env`、`features`、`log`、`max_cpu_num`、`rustflags`、`runtime`，另有系统专属字段；`std`、`plat_dyn` 会在 TOML 读取时报告结构错误。
-- `app-c` 只由 ArceOS 的 C app 路径消费；StarryOS 和 Axvisor 的配置读取器会拒绝该字段。
+- `app-c` 只由 ArceOS 的 C app 路径消费；Starry 和 Axvisor 的配置读取器会拒绝该字段。
 - Axvisor 的 `reject_unsupported_nested_platform_features()` 额外检查 `axplat-dyn/*`、`ax-std/<platform>` 和裸平台名。
 
 `FEATURES` 提供以逗号或空白分隔的外部 feature 输入；`apply_makefile_features()` 对每项执行相同验证、规范化和去重，然后并入公共配置。
 
 ### 3.3 标准库构建
 
-ArceOS 默认 Rust app 和 Axvisor 使用 `into_prepared_base_cargo_config_with_metadata()`；StarryOS 使用共享裸机 JSON 和 `into_prepared_no_std_cargo_config_with_metadata()`，构建 core/alloc 的 PIE 镜像，不启用内核 TLS。标准库路径按以下步骤装配：
+ArceOS 默认 Rust app 和 Axvisor 使用 `into_prepared_base_cargo_config_with_metadata()`；Starry 使用共享裸机 JSON 和 `into_prepared_no_std_cargo_config_with_metadata()`，构建 core/alloc 的 PIE 镜像，不启用内核 TLS。标准库路径按以下步骤装配：
 
 1. 验证 `max_cpu_num` 和 feature。
-2. 将 `ax-std/foo` 规范成逻辑能力 `foo`，保留 `ax-hal/*`、`ax-driver/*`、`ax-runtime/*` 边界。
+2. 将 `ax-std/foo` 规范成逻辑能力 `foo`，保留 `axplat-dyn/*`、`ax-driver/*`、`ax-runtime/*` 边界。
 3. 根据应用 package 和 `ax-std` 的 Cargo metadata，仅把实际存在的 feature 分发到应用或 `ax-std`。
 4. 将裸机 target 映射到 musl PIE JSON target，并启用 `build-std = ["std", "panic_abort"]`。
 5. 生成 `<target_directory>/axbuild/std-libs/` 下的占位库和 linker wrapper，避免宿主静态库污染内核链接。
@@ -225,7 +225,7 @@ Build Config 中 `[env]` 的以下键会补充 Rust 工具链选项：
 | `BACKTRACE=y/yes/1/true/on` | `-Cforce-frame-pointers=yes` |
 | Cargo 特性图可到达 `ax-runtime/paging`；常见入口包括 `paging`、`ax-std/paging`、`ax-runtime/paging`、`ax-libc/paging`、`axlibc/paging`，以及会转发 `paging` 的 `ax-std/uspace`、`ax-runtime/uspace`、`ax-std/hv` | `-Zstack-protector=strong` |
 
-`ax-runtime/uspace`、`ax-std/uspace` 和 `ax-std/hv` 若启用底层 `ax-hal` 的 MMU，均传递本地 `paging`；因此直接选择这些入口也会获得动态任务栈保护和同一 compiler rustflag。仅启用 `ax-hal/paging`、`ax-hal/uspace` 或 `ax-hal/hv` 不会到达 `ax-runtime/paging`，不会单独追加该标志。`paging` 不隐式增加 `ipi`，多核仍由 `smp -> wake-ipi` 提供远端 TLB 刷新。
+`ax-runtime/uspace`、`ax-std/uspace` 和 `ax-std/hv` 若启用底层 `ax-mm` 的分页能力，均传递本地 `paging`；因此直接选择这些入口也会获得动态任务栈保护和同一 compiler rustflag。仅依赖 `ax-plat` 的处理器契约不会启用运行时分页，也不会追加该标志。`paging` 不隐式增加 `ipi`，多核仍由 `smp -> wake-ipi` 提供远端 TLB 刷新。
 
 ### 3.4 运行参数
 
@@ -274,7 +274,7 @@ to_bin = true
 
 - `to_bin = true`：运行前由 ostool 从 ELF 准备 raw BIN。
 - `to_bin = false`：运行器直接使用 ELF。
-- `uefi = true`：Axvisor 强制要求同时显式设置 `to_bin = true`，否则在启动前报错。仓库内 ArceOS、StarryOS 的 x86_64/loongarch64 默认 UEFI 配置也遵循该组合。
+- `uefi = true`：Axvisor 强制要求同时显式设置 `to_bin = true`，否则在启动前报错。仓库内 ArceOS、Starry 的 x86_64/loongarch64 默认 UEFI 配置也遵循该组合。
 - QEMU machine、CPU、加速、firmware、UEFI 和设备参数由当前 TOML 提供；`apply_smp_qemu_arg()` 仅维护用户请求的 `-smp` 值。
 
 测试和 app case 的 rootfs 写入语义由 QEMU TOML 的 `rootfs_write_policy` 控制。`discard` 是测试默认值，会移除全局 `-snapshot` 并只给匹配的 rootfs `-drive` 添加 `snapshot=on`；`persist` 会拒绝全局 `-snapshot` 以及 rootfs drive 上已有的 `snapshot=` 配置，确保写回意图不被隐藏参数覆盖。测试配置不允许使用 `persist`。
@@ -286,9 +286,9 @@ x86_64 的虚拟化后端由运行时 CPUID 选择，不在预设中选择 Cargo
 仓库中的参考配置包括：
 
 ```text
-test-suit/axvisor/qemu/x86_64/vmx/smoke/build-x86_64-unknown-none-vmx.toml
-test-suit/axvisor/qemu/x86_64/svm/smoke/build-x86_64-unknown-none.toml
-scripts/axbuild/src/axvisor/config/presets/qemu_x86_64.rs
+tests/system/axvisor/qemu/x86_64/vmx/smoke/build-x86_64-unknown-none-vmx.toml
+tests/system/axvisor/qemu/x86_64/svm/smoke/build-x86_64-unknown-none.toml
+tools/axbuild/src/axvisor/config/presets/qemu_x86_64.rs
 ```
 
 VMX/SVM 用例共享后端中立的内核配置，各 case 独立持有客户机打包输入。修改 VM 列表不改变内核 Cargo 身份，空列表也不会继承前一 case 的 VM。

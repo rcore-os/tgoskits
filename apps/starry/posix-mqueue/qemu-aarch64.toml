@@ -1,4 +1,4 @@
-# posix-mqueue aarch64 - POSIX message queue (mq_*) carpet on StarryOS.
+# posix-mqueue aarch64 - POSIX message queue (mq_*) carpet on Starry.
 # Platform: dynamic (uefi=false / to_bin=true is the dynamic platform's raw-binary
 # boot path). -cpu cortex-a72 is a 64-bit core (the virt default would pick AArch32
 # and never boot the 64-bit kernel). All test binaries are static musl, injected into

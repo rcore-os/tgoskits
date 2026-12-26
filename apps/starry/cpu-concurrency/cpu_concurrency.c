@@ -1,7 +1,7 @@
 /*
  * cpu-concurrency: pure-CPU single-core cooperative-concurrency correctness carpet.
  *
- * StarryOS runs on one vCPU (SMP off by default). These sub-tests do NOT measure
+ * Starry runs on one vCPU (SMP off by default). These sub-tests do NOT measure
  * throughput; they assert that the kernel's thread/sync primitives - clone/futex/
  * the RR scheduler - deliver POSIX-correct cooperative concurrency on a single core:
  * every parallel pattern's result must equal a deterministic sequential reference.

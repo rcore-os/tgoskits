@@ -5,13 +5,13 @@ sidebar_label: "测试与验证"
 
 # 文件系统测试与验证
 
-文件系统验证按“纯算法 → VFS 状态机 → 格式镜像 → OS API → StarryOS Linux ABI → 真实块 IRQ”分层。低层测试给出确定性失败定位，高层测试确认 namespace、syscall、rootfs 和驱动组合；任何一层都不能替代其他层。
+文件系统验证按“纯算法 → VFS 状态机 → 格式镜像 → OS API → Starry Linux ABI → 真实块 IRQ”分层。低层测试给出确定性失败定位，高层测试确认 namespace、syscall、rootfs 和驱动组合；任何一层都不能替代其他层。
 
 ## 1. Host crate 测试
 
 ### 1.1 虚拟文件系统
 
-`fs/axfs-ng-vfs` 的单元测试覆盖路径、dentry、mount topology 和 propagation；`tests/std.rs` 在 `host-test` feature 下从 crate 外验证 public API。
+`components/fs/axfs-ng-vfs` 的单元测试覆盖路径、dentry、mount topology 和 propagation；`tests/std.rs` 在 `host-test` feature 下从 crate 外验证 public API。
 
 重点契约包括：
 
@@ -45,15 +45,15 @@ cargo test -p axfs-ng-vfs --features host-test
 - root selector、只读 transient mountpoint、逆序 shutdown；
 - block runtime publication、batching、flush barrier、teardown 和资源 rollback。
 
-用 `cargo xtask test --since <base-ref>` 运行受影响的宿主测试。用例配置由 `scripts/test/std_crates.csv` 和 `scripts/axbuild/src/test/std.rs` 提供，包含 `ax-fs-ng` 的启动选择和 `axfs-backends` 的 ext4、VFAT 镜像测试。
+用 `cargo xtask test --since <base-ref>` 运行受影响的宿主测试。用例配置由 `tools/ci/std_crates.csv` 和 `tools/axbuild/src/test/std.rs` 提供，包含 `ax-fs-ng` 的启动选择和 `axfs-backends` 的 ext4、VFAT 镜像测试。
 
 ### 1.3 FAT 格式
 
-`fs/fatfs/tests/` 直接验证 `starry-fatfs`。读写测试用 `mkfs.vfat` 在各自的临时目录中格式化 FAT16 和 FAT32 卷。`tests/common/mod.rs` 在编译时读入随包分发的 `samples.txt`，按清单顺序创建目录、写入文件并卸载卷。测试重新打开镜像，检查目录项、长文件名和簇分配。解包后运行这些测试无需 Bash 或其他工作区软件包。
+`components/fs/fatfs/tests/` 直接验证 `starry-fatfs`。读写测试用 `mkfs.vfat` 在各自的临时目录中格式化 FAT16 和 FAT32 卷。`tests/common/mod.rs` 在编译时读入随包分发的 `samples.txt`，按清单顺序创建目录、写入文件并卸载卷。测试重新打开镜像，检查目录项、长文件名和簇分配。解包后运行这些测试无需 Bash 或其他工作区软件包。
 
 `format.rs` 调用 `format_volume()` 动态创建 FAT12、FAT16 和 FAT32 卷，验证格式化后的文件读写。Linux 上的 `fsck.rs` 和 `read.rs` 还用 `fsck.vfat -n` 独立检查写入后的卷。运行完整宿主测试前，请将 `dosfstools` 提供的 `mkfs.vfat` 和 Linux 所需的 `fsck.vfat` 放入 `PATH`。测试无需挂载或提权。
 
-在项目中手动生成镜像时，Bash 脚本 `fs/ax-fs-ng/resources/make_fs.sh` 通过同目录的 `samples.txt` 符号链接读取 `fs/fatfs/tests/common/samples.txt`。各模式都需要 `mkfs.vfat`，其余依赖取决于生成方式。
+在项目中手动生成镜像时，Bash 脚本 `components/fs/ax-fs-ng/resources/make_fs.sh` 通过同目录的 `samples.txt` 符号链接读取 `components/fs/fatfs/tests/common/samples.txt`。各模式都需要 `mkfs.vfat`，其余依赖取决于生成方式。
 
 | 调用方式 | 生成内容 | 额外依赖 |
 | --- | --- | --- |
@@ -65,11 +65,11 @@ cargo test -p axfs-ng-vfs --features host-test
 
 ## 2. 系统行为
 
-格式测试、ArceOS 系统测试和 StarryOS ABI 测试逐步扩大观察范围。`rsext4` 验证磁盘格式，ArceOS 验证公共 API 与真实 rootfs，StarryOS 则验证 Linux fd、namespace 和 syscall 语义。
+格式测试、ArceOS 系统测试和 Starry ABI 测试逐步扩大观察范围。`rsext4` 验证磁盘格式，ArceOS 验证公共 API 与真实 rootfs，Starry 则验证 Linux fd、namespace 和 syscall 语义。
 
 ### 2.1 Ext4 格式
 
-`fs/rsext4/tests/` 包含 public API、文件/目录操作、metadata 生命周期、checksum、cache coherence、Linux image repro 和错误处理。它们直接对确定性 ext4 image 操作，适合定位 VFS adapter 之下的格式错误。
+`components/fs/rsext4/tests/` 包含 public API、文件/目录操作、metadata 生命周期、checksum、cache coherence、Linux image repro 和错误处理。它们直接对确定性 ext4 image 操作，适合定位 VFS adapter 之下的格式错误。
 
 | 测试文件 | 覆盖点 |
 | --- | --- |
@@ -89,17 +89,17 @@ cargo test -p rsext4
 
 ### 2.2 ArceOS 系统
 
-ArceOS 文件系统用例位于 `test-suit/arceos/rust/src/fs/`，通过真实 rootfs 和 `ax-std`/API 入口覆盖 create、read/write、directory 和 metadata。使用 xtask 保持 feature、架构、磁盘参数和 success regex 一致：
+ArceOS 文件系统用例位于 `tests/system/arceos/rust/src/fs/`，通过真实 rootfs 和 `ax-std`/API 入口覆盖 create、read/write、directory 和 metadata。使用 xtask 保持 feature、架构、磁盘参数和 success regex 一致：
 
 ```bash
 cargo xtask arceos test qemu --arch x86_64 --test-group rust
 ```
 
-如果当前 xtask 的具体子命令或配置名变化，应先查询 `cargo xtask --help` 和 `test-suit/arceos` 配置，不要用 raw Cargo/QEMU 猜等价参数。
+如果当前 xtask 的具体子命令或配置名变化，应先查询 `cargo xtask --help` 和 `tests/system/arceos` 配置，不要用 raw Cargo/QEMU 猜等价参数。
 
-### 2.3 StarryOS ABI
+### 2.3 Starry ABI
 
-StarryOS system 分组从用户态调用 Linux syscall，覆盖公共 VFS 无法观察的 fd、errno、credentials、namespace 和结构体布局。文件系统相关场景至少包括：
+Starry system 分组从用户态调用 Linux syscall，覆盖公共 VFS 无法观察的 fd、errno、credentials、namespace 和结构体布局。文件系统相关场景至少包括：
 
 | 测试类别 | 代表位置/名称 | 主要契约 |
 | --- | --- | --- |
@@ -113,7 +113,7 @@ StarryOS system 分组从用户态调用 Linux syscall，覆盖公共 VFS 无法
 
 原 `syscall-test-overlayfs` 已部分迁移到 LTP `getxattr01`，仅承接扩展属性读取等行为。
 该程序的多层 lookup、copy-up 和 mount 断言随原程序清理，不再由这项替代提供；
-具体覆盖损失记录在 `scripts/test/ltp-syscalls/migration.csv`。
+具体覆盖损失记录在 `tools/ci/ltp-syscalls/migration.csv`。
 
 基础运行入口：
 
@@ -132,9 +132,9 @@ mount、page cache 和 block runtime 都涉及 SMP，相关变更不能只跑单
 块 runtime 的 deterministic mock tests 位于：
 
 ```text
-fs/ax-block/src/block/runtime/hctx/tests/
-fs/ax-block/src/block/runtime/lifecycle/tests/
-fs/ax-block/src/block/runtime/irq.rs tests
+components/fs/ax-block/src/block/runtime/hctx/tests/
+components/fs/ax-block/src/block/runtime/lifecycle/tests/
+components/fs/ax-block/src/block/runtime/irq.rs tests
 ```
 
 应按变更类型选择：

@@ -637,7 +637,7 @@ chk("describe_all_count", abs(descall.loc["count", "n"] - 3.0) < 1e-9)
 
 # ---------------------------------------------------------------- HONEST-SKIP (documented, not tested)
 # Plotting (DataFrame.plot / Series.plot): requires matplotlib + a display backend; no display on
-#   the StarryOS target, so plotting is intentionally not exercised here.
+#   the Starry target, so plotting is intentionally not exercised here.
 # Styling (DataFrame.style / Styler): HTML/CSS rendering for notebooks; no display, out of scope.
 # Global options / display (pd.set_option, pd.options, pd.describe_option): mutate process-global
 #   display state and affect only repr/formatting, not data semantics; skipped by policy.

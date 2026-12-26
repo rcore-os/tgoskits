@@ -5,9 +5,10 @@ function layoutCatalog(entries) {
   const margin = 36;
   const groupWidth = (width - margin * 2 - gap * 2) / 3;
   const rows = [
-    ['os/arceos', 'os/StarryOS', 'os/axvisor'],
+    ['kernels/arceos', 'kernels/starry', 'kernels/axvisor'],
     ['components', 'memory', 'virtualization'],
     ['drivers'],
+    ['boot'],
     ['fs', 'net', 'platforms'],
   ];
   const groups = [];
@@ -39,7 +40,7 @@ function layoutCatalog(entries) {
     if (!target) throw new Error(`Missing dependency node: ${dependency.route}`);
     return {source: node.route, target: target.route};
   }));
-  const systems = ['ArceOS', 'StarryOS', 'Axvisor'].map((name, column) => ({
+  const systems = ['ArceOS', 'Starry', 'Axvisor'].map((name, column) => ({
     name, group: rows[0][column], x: margin + column * (groupWidth + gap), y: 30,
     width: groupWidth, height: 84,
   }));

@@ -34,11 +34,11 @@ apps/arceos/component-bench/run.sh board call
 
 每轮输入为本轮编号 `r` 和 `r + 31`，通过 `black_box` 与跨 ELF 函数指针传入。宿主校验各组件返回的两个实际观测值与输入顺序一致：
 
-- `ax-sched-rr`（`AXRR0001`）：用 `components/axsched` 的 `RRScheduler<u32, 2>` 和 `RRTask` 创建私有队列与两个任务。首次选出任务一，检查第一次 tick 不过期、第二次过期，放回任务一并选出任务二。返回两次选出的 ID，不接管系统调度，不测上下文切换。
-- `ax-timer-list`（`AXTL0001`）：用 `components/timer_list` 的 `TimerList` 按逆序插入两个事件。把输入当作微秒截止时间，各在截止前 1 ns 验证不能取出、到期时检查时间与事件顺序并执行回调，最后要求列表为空并返回回调记录。直接传入时间值，不等待真实时钟，也不测定时中断。
-- `ax-memory-set`（`AXMS0001`）：用 `memory/memory_set` 的 `MemorySet::insert_prepared_area` 插入两个互不重叠的两页区间，要求部分重叠的插入准确返回 `AlreadyExists`，验证数量、空隙和两处区间内的 `find`，返回查到的两个标记。只测区间元数据，不创建或操作硬件页表。
-- `ax-io`（`AXIO0001`）：用 `components/axio` 的 `Cursor<&mut [u8]>` 在模块私有 32 字节缓冲区上通过真实的 `Write`、`Seek`、`Read` 接口写入、定位并回读。把本轮编号 `r` 和 `r + 31` 的小端值分别写到开头与中间，用 `SeekFrom::Current(4)` 跳过间隙、`SeekFrom::End(-4)` 定位到末尾写入两者异或值；逐次核对写入字节数和 `position`、`stream_position`、`stream_len` 偏移，再 `SeekFrom::Start(0)` 复位并 `read_exact` 回读全部 32 字节。只有回读副本和底层缓冲区都与每轮动态输入及间隙哨兵字节一致时才返回输入的组合值，模块不访问文件或设备。
-- `ax-cpumask`（`AXCM0001`）：用 `components/cpumask` 的 `CpuMask<64>` 在模块私有的 64 位掩码上验证位设置、集合运算、遍历与清除。把本轮编号 `r` 与 `r + 31` 作为两个不同的动态位下标 `low`、`high`，另取 `low ^ high` 作为第三个位；`set` 核对写入与重复写入时返回的原值，并核对 `len`、`is_empty`、`is_full`、`get`、`first_index`、`next_index`、`last_index`、`prev_index` 的扫描结果。再构造只含 `high` 与第三位的第二个掩码，用 `|`、`&`、`^` 检查并集 3 位、交集仅剩 `high`、对称差为 `low` 与第三位；随后用真实迭代器正向与反向遍历并集，逐项核对升序、降序位序与元素个数。最后清除 `low` 位，要求返回原值为真、计数降为 1 且仅剩 `high`，再从清除后的掩码与并集实际的位推导出两个下标并返回其组合值。模块只操作私有掩码，不读取也不修改任何 CPU 亲和性、调度或系统 CPU 集合。
+- `ax-sched-rr`（`AXRR0001`）：用 `components/runtime/axsched` 的 `RRScheduler<u32, 2>` 和 `RRTask` 创建私有队列与两个任务。首次选出任务一，检查第一次 tick 不过期、第二次过期，放回任务一并选出任务二。返回两次选出的 ID，不接管系统调度，不测上下文切换。
+- `ax-timer-list`（`AXTL0001`）：用 `components/runtime/timer_list` 的 `TimerList` 按逆序插入两个事件。把输入当作微秒截止时间，各在截止前 1 ns 验证不能取出、到期时检查时间与事件顺序并执行回调，最后要求列表为空并返回回调记录。直接传入时间值，不等待真实时钟，也不测定时中断。
+- `ax-memory-set`（`AXMS0001`）：用 `components/memory/memory_set` 的 `MemorySet::insert_prepared_area` 插入两个互不重叠的两页区间，要求部分重叠的插入准确返回 `AlreadyExists`，验证数量、空隙和两处区间内的 `find`，返回查到的两个标记。只测区间元数据，不创建或操作硬件页表。
+- `ax-io`（`AXIO0001`）：用 `components/base/axio` 的 `Cursor<&mut [u8]>` 在模块私有 32 字节缓冲区上通过真实的 `Write`、`Seek`、`Read` 接口写入、定位并回读。把本轮编号 `r` 和 `r + 31` 的小端值分别写到开头与中间，用 `SeekFrom::Current(4)` 跳过间隙、`SeekFrom::End(-4)` 定位到末尾写入两者异或值；逐次核对写入字节数和 `position`、`stream_position`、`stream_len` 偏移，再 `SeekFrom::Start(0)` 复位并 `read_exact` 回读全部 32 字节。只有回读副本和底层缓冲区都与每轮动态输入及间隙哨兵字节一致时才返回输入的组合值，模块不访问文件或设备。
+- `ax-cpumask`（`AXCM0001`）：用 `components/arch/cpumask` 的 `CpuMask<64>` 在模块私有的 64 位掩码上验证位设置、集合运算、遍历与清除。把本轮编号 `r` 与 `r + 31` 作为两个不同的动态位下标 `low`、`high`，另取 `low ^ high` 作为第三个位；`set` 核对写入与重复写入时返回的原值，并核对 `len`、`is_empty`、`is_full`、`get`、`first_index`、`next_index`、`last_index`、`prev_index` 的扫描结果。再构造只含 `high` 与第三位的第二个掩码，用 `|`、`&`、`^` 检查并集 3 位、交集仅剩 `high`、对称差为 `low` 与第三位；随后用真实迭代器正向与反向遍历并集，逐项核对升序、降序位序与元素个数。最后清除 `low` 位，要求返回原值为真、计数降为 1 且仅剩 `high`，再从清除后的掩码与并集实际的位推导出两个下标并返回其组合值。模块只操作私有掩码，不读取也不修改任何 CPU 亲和性、调度或系统 CPU 集合。
 
 ### 装载与计时边界
 
@@ -53,7 +53,7 @@ apps/arceos/component-bench/run.sh board call
 
 ## 3. 输出与判定
 
-板卡配置只等待所选模式的成功标记。`scripts/test/ci_perf_report.py` 还会校验完整的对应协议，不能混用两个模式的记录。以下数值仅为格式示例。
+板卡配置只等待所选模式的成功标记。`tools/ci/ci_perf_report.py` 还会校验完整的对应协议，不能混用两个模式的记录。以下数值仅为格式示例。
 
 `call` 只输出调用基准头、三项有符号的每次调用净时间（ns）和 `COMPONENT_BENCH_OK`：
 
@@ -166,9 +166,9 @@ log     target/arceos-component-bench/board.call.F5q7Na2p.log
 也可单独复核保存的日志，按实际路径替换示例文件名：
 
 ```bash
-python3 scripts/test/ci_perf_report.py --summary --mode load \
+python3 tools/ci/ci_perf_report.py --summary --mode load \
   --log target/arceos-component-bench/board.load.4Fh2xQ9a.log
-python3 scripts/test/ci_perf_report.py --summary --mode call \
+python3 tools/ci/ci_perf_report.py --summary --mode call \
   --log target/arceos-component-bench/board.call.F5q7Na2p.log
 ```
 

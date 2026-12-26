@@ -4,7 +4,7 @@ sidebar_label: "虚拟交换与物理上联"
 
 # 虚拟交换与物理上联
 
-AxVisor 的 virtio-net 设备通过 `VirtualSwitch` 连接到一个由宿主网络栈管理的物理接口。上联只借用该接口已经存在的 queue owner，不复制驱动或 DMA 队列；`net/ax-net/src/uplink.rs` 负责有界的异步交接，`virtualization/axvm/src/configured/devices/virtio_net.rs` 负责虚拟交换和宿主接口之间的能力边界。
+AxVisor 的 virtio-net 设备通过 `VirtualSwitch` 连接到一个由宿主网络栈管理的物理接口。上联只借用该接口已经存在的 queue owner，不复制驱动或 DMA 队列；`components/net/ax-net/src/uplink.rs` 负责有界的异步交接，`components/virtualization/axvm/src/configured/devices/virtio_net.rs` 负责虚拟交换和宿主接口之间的能力边界。
 
 ## 1. 运行时边界
 
@@ -47,7 +47,7 @@ RTL8125 当前以硬件的 all-unicast 能力实现 `Normal`/`AllUnicast`，并�
 
 ### 2.2 接口选择
 
-`os/axvisor/src/net_uplink.rs` 先筛选带 MAC 的 `InterfaceKind::Ethernet`，再逐接口请求 `NetRxMode::AllUnicast`。请求成功的接口才会被 `UplinkRuntime` 绑定并登记宿主 MAC；TAP、TUN、loopback 以及没有该能力的物理设备不会被选为 L2 下层。
+`kernels/axvisor/src/net_uplink.rs` 先筛选带 MAC 的 `InterfaceKind::Ethernet`，再逐接口请求 `NetRxMode::AllUnicast`。请求成功的接口才会被 `UplinkRuntime` 绑定并登记宿主 MAC；TAP、TUN、loopback 以及没有该能力的物理设备不会被选为 L2 下层。
 
 ## 3. 启动与错误处理
 

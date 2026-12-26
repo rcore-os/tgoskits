@@ -7,7 +7,7 @@ sidebar_label: "检查机制总览"
 
 **检查**是与**测试**并列的持续保障内核质量的机制。与**测试**这种事后验证方式不同，**检查**通常是预先建立规则，以更主动的方式提前防止或发现问题。项目开发中最常见的检查机制是 `assert` 断言。
 
-从 2026-04-01 以来，项目在检查机制上做了一批增强。主线是参照 Linux lockdep 的思路，在 ArceOS / StarryOS 中建立锁规则检查机制，用于主动发现多核并发条件下的锁违例，弥补事后测试机制的不足。
+从 2026-04-01 以来，项目在检查机制上做了一批增强。主线是参照 Linux lockdep 的思路，在 ArceOS / Starry 中建立锁规则检查机制，用于主动发现多核并发条件下的锁违例，弥补事后测试机制的不足。
 
 在实现 `lockdep` 的过程中，也陆续暴露出一些会影响内核并发可靠性、并阻碍 `lockdep` 自身落地的问题。因此，已经提前引入了一些静态检查、运行时检查和异常路径防护机制，并分别合并到 `dev` 分支。
 
@@ -46,19 +46,19 @@ sidebar_label: "检查机制总览"
 
 主要入口：
 
-- `components/ax-task/src/facade.rs`
-- `components/ax-task/src/wait_queue.rs`
-- `components/ax-task/src/runtime.rs`
-- `os/arceos/modules/axruntime/src/guard.rs`
-- `os/arceos/modules/axruntime/src/task.rs`
-- `components/ax-sync/src/mutex/mod.rs`
-- `os/arceos/modules/axhal/src/irq.rs`
-- `platforms/ax-plat/src/irq.rs`
-- `os/StarryOS/kernel/src/mm/access.rs`
+- `components/runtime/ax-task/src/facade.rs`
+- `components/runtime/ax-task/src/wait_queue.rs`
+- `components/runtime/ax-task/src/runtime.rs`
+- `components/runtime/ax-runtime/src/guard.rs`
+- `components/runtime/ax-runtime/src/task.rs`
+- `components/sync/ax-sync/src/mutex/mod.rs`
+- `components/runtime/ax-irq/src/lib.rs`
+- `components/platform/ax-plat/src/irq.rs`
+- `kernels/starry/src/mm/access.rs`
 
 默认 CI 的 `Test with std` job 会通过 `cargo xtask test` 运行 `ax-task` 的
 `host-test` profile，并精确校验 task 初始化、timer 与 `might_sleep` 测试确实被发现；
-`ax-hal` 的 `host-test` profile 同样校验 IRQ entry 测试集合。IRQ 与多任务调度已是
+`ax-irq` 的 `host-test` profile 同样校验 IRQ entry 测试集合。IRQ 与多任务调度已是
 基础能力，不再维护 no-IRQ 或单任务 host profile。host-test dummy 不代表真实平台；
 真实 IRQ context 的 QEMU 回归仍由对应系统测试覆盖。
 
@@ -93,7 +93,7 @@ cargo xtask sync-lint
 
 主要入口：
 
-- `scripts/axbuild/src/checks/sync_lint/mod.rs`
+- `tools/axbuild/src/checks/sync_lint/mod.rs`
 - [`docs/docs/build/sync_lint.md`](/docs/build/sync_lint)
 - `.github/workflows/ci.yml`
 
@@ -111,7 +111,7 @@ task stack canary 用来发现任务栈溢出或栈底被破坏。
 
 `ax-task` 的基础多任务实现会启用 `stack canary`。启用运行时 `paging` 能力后，`axruntime::thread::resources::allocate_runtime_stack()` 会为动态任务栈保留一页未映射的 guard page，并在栈向下越界触达该页时触发 page fault 诊断。`paging` 是运行时 MMU 能力；平台启动层的 `somehal/mmu` 只负责底层启动实现，不是 axbuild 的公共能力名称。
 
-`stack-guard-page` 和 `stack-protector` 已从 `ax-runtime`、`ax-std`、`ax-libc`、`starry-kernel`、Starry 与 AxVisor 的 feature 图中删除。ArceOS、Starry 和 AxVisor 的软件包清单声明或转发 `paging`；axbuild 根据最终 Cargo 特性图生成编译器栈保护标志，不改写调用方的 feature 列表。旧名称会在 axbuild 配置校验阶段报迁移错误。
+`stack-guard-page` 和 `stack-protector` 已从 `ax-runtime`、`ax-std`、`ax-libc`、`starry`、Starry 与 AxVisor 的 feature 图中删除。ArceOS、Starry 和 AxVisor 的软件包清单声明或转发 `paging`；axbuild 根据最终 Cargo 特性图生成编译器栈保护标志，不改写调用方的 feature 列表。旧名称会在 axbuild 配置校验阶段报迁移错误。
 
 canary 覆盖范围包括：
 
@@ -133,7 +133,7 @@ Linux 的栈保护包含两层不同机制。`STACK_END_MAGIC` 用于检查任�
 的方向。
 
 `axruntime` 在 `paging` 构建中提供 `__stack_chk_guard` 和
-`__stack_chk_fail()`。`scripts/axbuild/src/build/info.rs::package_mmu_enabled()`
+`__stack_chk_fail()`。`tools/axbuild/src/build/info.rs::package_mmu_enabled()`
 通过 `package_enables_mmu()` 按工作区 Cargo 特性图判断目标软件包是否最终可达
 `ax-runtime/paging`，可达时只追加一次 `-Zstack-protector=strong`。普通 Cargo
 直构不会自行推导该 rustflag，应使用 `cargo xtask` 或 axbuild 入口。`axlibc/paging`
@@ -166,9 +166,9 @@ guard：x86_64、riscv64、aarch64 可结合各自 percpu / thread pointer /
 
 主要入口：
 
-- `os/arceos/modules/axruntime/src/task.rs`
-- `components/ax-task/src/system/task_system.rs`
-- `os/arceos/modules/axruntime/src/mp.rs`
+- `components/runtime/ax-runtime/src/task.rs`
+- `components/runtime/ax-task/src/system/task_system.rs`
+- `components/runtime/ax-runtime/src/mp.rs`
 - `platforms/axplat-dyn/src/boot.rs`
 
 后续改进方向：
@@ -198,10 +198,10 @@ panic/oops 递归保护用于提升异常路径健壮性，避免主故障之后
 
 主要入口：
 
-- `components/axpanic/src/lib.rs`
-- `os/arceos/modules/axruntime/src/lang_items.rs`
-- `os/arceos/modules/axlog/src/lib.rs`
-- `components/axbacktrace/src/lib.rs`
+- `components/diagnostics/axpanic/src/lib.rs`
+- `components/runtime/ax-runtime/src/lang_items.rs`
+- `components/diagnostics/ax-log/src/lib.rs`
+- `components/diagnostics/axbacktrace/src/lib.rs`
 - [`docs/docs/design/debug/panic-recursion-guards.md`](./panic-recursion-guards.md)
 
 后续改进方向：
@@ -214,10 +214,10 @@ panic/oops 递归保护用于提升异常路径健壮性，避免主故障之后
 
 Target 在 QEMU 中直接输出 AXBT map 解析后的函数名和 `file:line`；测试只检查 target 回溯协议。
 
-主要实现：`components/axbacktrace/src/lib.rs`、
-`scripts/axbuild/src/build/symbol_map.rs`。
+主要实现：`components/diagnostics/axbacktrace/src/lib.rs`、
+`tools/axbuild/src/build/symbol_map.rs`。
 
-## 6. [`lockdep` 锁依赖检查](https://github.com/rcore-os/tgoskits/blob/dev/test-suit/arceos/rust/task/lockdep/README.md)
+## 6. [`lockdep` 锁依赖检查](https://github.com/rcore-os/tgoskits/blob/dev/tests/system/arceos/rust/task/lockdep/README.md)
 
 `lockdep` 用来检查锁使用是否违反依赖关系，是当前几类机制中最完整的运行时锁检查框架。
 
@@ -251,10 +251,10 @@ held-lock stack。lock class 与 lock instance 仍分别表示锁顺序关系和
 - `components/lockdep/src/state.rs`
 - `components/lockdep/src/trace.rs`
 - `components/kspin/src/lockdep.rs`
-- `components/ax-sync/src/lockdep/mod.rs`
-- `components/ax-task/src/facade.rs`
-- `os/arceos/modules/axruntime/src/guard.rs`
-- [`test-suit/arceos/rust/task/lockdep/`](https://github.com/rcore-os/tgoskits/tree/dev/test-suit/arceos/rust/task/lockdep)
+- `components/sync/ax-sync/src/lockdep/mod.rs`
+- `components/runtime/ax-task/src/facade.rs`
+- `components/runtime/ax-runtime/src/guard.rs`
+- [`tests/system/arceos/rust/task/lockdep/`](https://github.com/rcore-os/tgoskits/tree/dev/tests/system/arceos/rust/task/lockdep)
 
 后续改进方向：
 
@@ -268,6 +268,6 @@ held-lock stack。lock class 与 lock instance 仍分别表示锁顺序关系和
 
 ## CI 默认启用边界
 
-这些机制已进入默认 CI 覆盖范围：`sync-lint` 作为独立 CI job 运行，panic/oops 递归保护随 runtime 默认编译；`might_sleep`、task stack canary、IRQ entry 和 timer 由合并后的 host profile 校验测试发现与执行。所有 ArceOS、StarryOS 与 Axvisor 构建都具备多任务和 IRQ 基础能力。
+这些机制已进入默认 CI 覆盖范围：`sync-lint` 作为独立 CI job 运行，panic/oops 递归保护随 runtime 默认编译；`might_sleep`、task stack canary、IRQ entry 和 timer 由合并后的 host profile 校验测试发现与执行。所有 ArceOS、Starry 与 Axvisor 构建都具备多任务和 IRQ 基础能力。
 
 `lockdep` 由于运行时开销、诊断输出和行为侵入性更强，当前仍不作为 runtime 或完整测试套件的全局默认 feature；默认 CI 仅在专项 host profile 和专门回归用例中显式启用。

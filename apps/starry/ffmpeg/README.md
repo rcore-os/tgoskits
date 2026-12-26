@@ -1,6 +1,6 @@
 # Starry FFmpeg App
 
-This case runs FFmpeg inside StarryOS through the app runner.
+This case runs FFmpeg inside Starry through the app runner.
 
 ## FFmpeg功能介绍
 

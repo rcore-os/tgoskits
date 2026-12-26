@@ -1,6 +1,6 @@
 -- ============================================================================
 -- LangBH.bs -- CARPET-LEVEL Bluespec Haskell / Classic (BH) language design for
--- StarryOS #764 (HDL item: Bluespec / bsc, BH dialect).
+-- Starry #764 (HDL item: Bluespec / bsc, BH dialect).
 --
 -- Doc-grounded from the Bluespec Haskell (BH) language reference guide
 -- and the BH examples under .../execs/15-* and .../specs/testsuite.
