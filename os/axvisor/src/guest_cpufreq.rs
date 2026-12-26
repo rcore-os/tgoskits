@@ -37,6 +37,9 @@ fn map_frequency_error(error: FrequencyError) -> GuestCpuFreqError {
         FrequencyError::HardwareFailure => {
             GuestCpuFreqError::HardwareFailure("host CPU frequency transition failed")
         }
+        FrequencyError::OwnershipConflict => GuestCpuFreqError::Unavailable(
+            "host CPU frequency is owned by a delegated native guest",
+        ),
     }
 }
 

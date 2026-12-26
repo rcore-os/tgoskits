@@ -73,6 +73,18 @@ pub(crate) fn summary(ws: &Workspace, id: &str) -> Result<Value> {
 }
 
 fn device_job(ws: &Workspace, run: &Value) -> Option<Uuid> {
+    if run["args"][0] == "experiment" && run["args"][1] == "run" {
+        let id = run["id"].as_str()?;
+        if ws
+            .runs()
+            .join(id)
+            .join("project.launch.receipt.json")
+            .is_file()
+        {
+            return attachment(ws, id).ok()??.parse().ok();
+        }
+        return None;
+    }
     let arg = run["args"]
         .as_array()?
         .windows(2)

@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-rsext4 = { path = ".." }
+rsext4 = { path = "..", features = ["std"] }
 
 # The fuzz targets build with cargo-fuzz's sanitizer flags, so they stay out of the repository
 # workspace and its xtask checks.

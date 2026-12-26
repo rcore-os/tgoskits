@@ -5,7 +5,7 @@ use std::vec::Vec;
 
 use axdevice::{DeviceFirmwareBinding, DeviceNodeId, DeviceNodeSpec};
 
-use super::{firmware_plan::*, pci_plan::*, shared_provider::*, vgic::*};
+use super::{firmware_plan::*, pci_plan::*, scmi_guest::*, shared_provider::*, vgic::*};
 use crate::{config::*, machine::*, vm::prepare::device_plan::*, *};
 
 /// Complete AArch64 plan created once before firmware and devices are finalized.
@@ -31,6 +31,8 @@ impl Aarch64VmPlan {
 
         let shared_providers = SharedProviderBootstrap::from_config(config)?;
         nodes.extend(shared_providers.device_nodes()?);
+        let mut scmi_guest = ScmiGuestBootstrap::from_config(config)?;
+        nodes.extend(scmi_guest.take_nodes());
         let default_message_controller = match vgic.config() {
             arm_vgic::ArmVgicConfig::V3(config) => config
                 .its()
@@ -51,6 +53,7 @@ impl Aarch64VmPlan {
 
         let mut replacement_ranges = gic_ranges(profile)?;
         replacement_ranges.extend(shared_providers.replacement_ranges()?);
+        replacement_ranges.extend(scmi_guest.take_replacement_ranges());
         if config
             .serial_firmware_identity()
             .and_then(GuestSerialFirmwareIdentity::fdt)

@@ -38,16 +38,24 @@ impl<'lock> LockdepAcquire<'lock> {
     }
 
     pub(in crate::sync) fn prepare_view(request: LockdepAcquireRequest<'lock>) -> Self {
+        Self::prepare_sleeping(request, common::HeldLockKind::Mutex, "mutex")
+    }
+
+    pub(in crate::sync) fn prepare_sleeping(
+        request: LockdepAcquireRequest<'lock>,
+        kind: common::HeldLockKind,
+        trace_kind: &'static str,
+    ) -> Self {
         let prepared = common::prepare_acquire(
             request.map,
-            "mutex",
+            kind,
             request.addr,
             request.caller,
             request.subclass,
             request.is_try,
             false,
         );
-        let inner = common::Lockdep::prepare("mutex", request.addr, request.is_try, None);
+        let inner = common::Lockdep::prepare(trace_kind, request.addr, request.is_try, None);
         Self { prepared, inner }
     }
 

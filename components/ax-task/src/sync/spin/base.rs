@@ -277,6 +277,15 @@ impl<G: GuardState, T: ?Sized + fmt::Debug> fmt::Debug for BaseSpinLockGuard<'_,
     }
 }
 
+impl<G: GuardState> BaseSpinLockGuard<'_, G, ()> {
+    /// Transfers the saved state to a split acquisition/release adapter.
+    pub(super) fn into_state(self) -> G::State {
+        let state = self.irq_state;
+        core::mem::forget(self);
+        state
+    }
+}
+
 impl<G: GuardState, T: ?Sized> Drop for BaseSpinLockGuard<'_, G, T> {
     /// The dropping of the [`BaseSpinLockGuard`] will release the lock it was
     /// created from.

@@ -188,3 +188,13 @@ vPLIC 在自己的 `Device::read/write` 成功后发布 VSEIP 状态；LoongArch
 资源/registry 锁不在设备或控制器状态锁内获取；设备模型构建发生在 VM 可运行前。回调、唤醒、IPI 和物理 IRQ 操作遵守具体控制器的锁外执行契约。
 
 测试只保留守住边界的节点：确定性分配、命名空间/共享规则、claim 与 bundle 回滚、catalog 错误，以及一个跨 crate 的配置 → dyn 图 → 固件 → runtime 集成场景。PCI 侧同等保留 typed BDF/BAR 解析、config/BAR 状态机、root binding 与回滚矩阵、x86 CF8/CFC 兼容的边界测试。架构 QEMU 用例继续验证 AArch64 VGIC、x86 ACPI 与四架构启动；x86 `pci-enumeration` VMX/SVM 用例验证 generic vPCI，PCI Block VMX/SVM 用例验证 `1af4:1042` 的 Linux 驱动绑定、BAR/INTx、双向 DMA、read-after-write、只读拒写和 guest-visible flush。
+
+## Native power 资源事实与固件路由
+
+物理 CPU power 控制权由宿主级静态 owner 与 generation lease 决定，不是设备树属性或 per-VM 推断结果。平台 driver 在早期 typed policy 之后发布不可变 `NativePowerResources`；AxVM 只消费通用描述：
+
+- 非 native owner 的 mutable provider MMIO 与 SCMI shmem 范围建模为固定 MMIO 资源的 `HostReplacement` 节点（SCMI shmem 由代理设备提供，其余由拒绝 guest 访问的 protected MMIO 设备承担固定 claim），从 host passthrough 映射中挖除并与显式 passthrough/memory/虚拟设备声明统一检查重叠；禁用或宿主专用 provider 节点不进入客户机固件。在启用 `native-power-protection` 的构建中，清单缺失或结构无效时拒绝 VM 构建；未启用该能力的既有平台构建保持原有未受保护路径。
+- Host SCMI 模式把私有 shmem 建模为固定 MMIO 资源的 `HostReplacement` 设备，并在同一 `DeviceBundle` 注册 per-run `FirmwareCallPort` 服务；SMC exit 通过当前 `RunServices` 的 `DeviceRuntime` 服务路由，trap 层不查全局 VM、不解析 FDT、不等待驱动。
+- 受保护的 MMC `vqmmc-supply` 由平台 manifest 的 `voltage_domains` 声明两级受控电压域时，AxVM 在客户机固件中投影标准 `regulator-gpio` 节点及固定 GPA 的虚拟 `wd,mbl-gpio` 控制页，并在设备图中加入对应固定 MMIO 的虚拟稳压器设备；客户机 GPIO 状态写入经域/电压校验后调用宿主 `VoltageDomainProxy` 执行精确调压和读回确认，设备释放/VM 复位时恢复默认电压，不建立真实 PMIC/SPI 访问映射。
+- Native owner 的固件通道以 service-only 图节点绑定精确 function ID 与 grant，只有当前 generation lease 匹配才允许转发；销毁/失败时设备图与 shmem/MMIO 映射、权限 generation 一并撤销。
+- 所有资源地址、provider specifier、保护规则、固定 claim 与 stage-2 hole 都由同一解析图/资源计划产生，FDT/ACPI 输出和运行时访问路由复用该事实，不另建地址或所有者状态。

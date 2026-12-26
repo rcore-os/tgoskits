@@ -24,7 +24,7 @@ use crate::{
 
 #[derive(Clone)]
 pub(crate) struct Actor {
-    expires: f64,
+    pub(crate) expires: f64,
     port: u16,
     pub session: Arc<Mutex<Option<Session>>>,
 }
@@ -75,7 +75,9 @@ async fn guard(State(app): State<Shared>, mut req: Request, next: Next) -> Resul
     }
     if req.uri().path().starts_with("/api/") && req.uri().path() != "/api/pair" {
         let protocol;
-        let key = if req.uri().path().starts_with("/api/console/") {
+        let key = if req.uri().path().starts_with("/api/console/")
+            || req.uri().path().starts_with("/api/streams/")
+        {
             if origin.is_none() {
                 return Err(Code::FORBIDDEN);
             }
@@ -296,6 +298,7 @@ pub(crate) fn router(ws: Workspace, instance: &Instance) -> Result<Router> {
         .route("/api/pair", post(pair))
         .route("/api/window", post(window_ticket))
         .route("/api/console/{id}", get(console))
+        .route("/api/streams/{id}/{kind}", get(crate::device::stream))
         .route("/api/display/{id}", get(display))
         .route("/api/state", get(state))
         .route("/api/events", get(events))

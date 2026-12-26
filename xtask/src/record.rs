@@ -45,7 +45,7 @@ pub fn selected(args: &[String]) -> bool {
                 )
             })
         }
-        Some("test" | "clippy" | "ktest" | "cross-test") => true,
+        Some("test" | "clippy" | "ktest" | "cross-test" | "verify") => true,
         _ => false,
     }
 }
@@ -97,9 +97,18 @@ pub async fn execute(root: &Path, args: &[String]) -> Result<i32> {
     }
     let gui = env::var("TG_RUN_SOURCE").as_deref() == Ok("gui");
     let managed = gui || env::var_os("TG_STUDIO_MANAGED").is_some();
+    // The child sees a pipe on stdout. Only this parent can tell whether the
+    // user started a foreground console. Never inherit a grant from a wrapper.
     command.env_remove("AXBUILD_QEMU_KEYBOARD");
+    command.env_remove("OSTOOL_BOARD_KEYBOARD");
     if !managed && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
         command.env("AXBUILD_QEMU_KEYBOARD", "1");
+        if matches!(args, [os, action, ..]
+            if matches!(os.as_str(), "arceos" | "starry" | "axvisor")
+                && matches!(action.as_str(), "board" | "uboot"))
+        {
+            command.env("OSTOOL_BOARD_KEYBOARD", "1");
+        }
     }
     if managed {
         command.process_group(0);

@@ -8,10 +8,15 @@ use core::{
     ptr::NonNull,
     sync::atomic::{AtomicU16, Ordering},
 };
-use std::alloc::{Layout, alloc_zeroed, dealloc};
+use std::{
+    alloc::{Layout, alloc_zeroed, dealloc},
+    sync::Mutex,
+};
 
-use rdif_audio::{Control, ControlStep, DataGroup, Error, Finish, Progress, Run, StreamId};
-use spin::Mutex;
+use rdif_audio::{
+    Control, ControlStep, DataGroup, Error, Finish, HardIrq, Progress, Run, StreamId,
+    locking::HostAudioLocks,
+};
 use virtio_drivers::{
     BufferDirection, PhysAddr,
     transport::{DeviceStatus, InterruptStatus},
@@ -40,12 +45,12 @@ unsafe impl Hal for HostDma {
         // SAFETY: Each nonzero page count produces a valid host allocation layout.
         let ptr = unsafe { alloc_zeroed(page_layout(pages)) };
         let phys = ptr as PhysAddr;
-        assert!(LIVE_DMA.lock().insert(phys, pages).is_none());
+        assert!(LIVE_DMA.lock().unwrap().insert(phys, pages).is_none());
         (phys, NonNull::new(ptr).unwrap())
     }
 
     unsafe fn dma_dealloc(phys: PhysAddr, ptr: NonNull<u8>, pages: usize) -> i32 {
-        assert_eq!(LIVE_DMA.lock().remove(&phys), Some(pages));
+        assert_eq!(LIVE_DMA.lock().unwrap().remove(&phys), Some(pages));
         // SAFETY: The queue passes the original pointer and page count after reset.
         unsafe { dealloc(ptr.as_ptr(), page_layout(pages)) };
         0
@@ -230,7 +235,7 @@ impl TaskTransport for Transport {
         Ok(4)
     }
     fn setup_queue(&mut self, index: QueueIndex, addresses: Addresses) -> Result<(), Error> {
-        self.0.lock().queues[index as usize].ring = Some(addresses);
+        self.0.lock().unwrap().queues[index as usize].ring = Some(addresses);
         Ok(())
     }
     fn driver_ok(&mut self) {}
@@ -238,18 +243,18 @@ impl TaskTransport for Transport {
         DeviceStatus::DRIVER_OK
     }
     fn notify(&mut self, index: QueueIndex) {
-        let mut device = self.0.lock();
+        let mut device = self.0.lock().unwrap();
         device.queues[index as usize].take_avail();
         if matches!(index, QueueIndex::Control) && !device.stall_control {
             device.handle_control();
         }
     }
     fn set_irq_mask(&mut self, masked: bool) -> Result<(), Error> {
-        self.0.lock().masked = masked;
+        self.0.lock().unwrap().masked = masked;
         Ok(())
     }
     fn reset(&mut self) -> bool {
-        let mut device = self.0.lock();
+        let mut device = self.0.lock().unwrap();
         device.reset_count += 1;
         !device.refuses_reset
     }
@@ -265,7 +270,10 @@ fn now_ns() -> u64 {
     NOW_NS.with(Cell::get)
 }
 
-fn fixture() -> (Arc<Mutex<Device>>, Arc<Shared>, Pcm<HostDma>) {
+type HostPcm = Pcm<HostDma, HostAudioLocks>;
+type HostShared = Shared<HostAudioLocks>;
+
+fn fixture() -> (Arc<Mutex<Device>>, Arc<HostShared>, HostPcm) {
     let device = Arc::new(Mutex::new(Device {
         masked: true,
         ..Device::default()
@@ -275,12 +283,12 @@ fn fixture() -> (Arc<Mutex<Device>>, Arc<Shared>, Pcm<HostDma>) {
     (device, shared, pcm)
 }
 
-fn complete_control(pcm: &mut Pcm<HostDma>, shared: &Shared) {
+fn complete_control(pcm: &mut HostPcm, shared: &HostShared) {
     shared.signals.publish(QueueIndex::Control);
     assert!(pcm.control.service().unwrap());
 }
 
-fn configure(pcm: &mut Pcm<HostDma>, shared: &Shared, stream: StreamId) -> Run {
+fn configure(pcm: &mut HostPcm, shared: &HostShared, stream: StreamId) -> Run {
     for _ in 0..2 {
         assert_eq!(
             pcm.control.configure(stream, CONFIG),
@@ -294,7 +302,7 @@ fn configure(pcm: &mut Pcm<HostDma>, shared: &Shared, stream: StreamId) -> Run {
     run
 }
 
-fn start(pcm: &mut Pcm<HostDma>, shared: &Shared, run: Run) {
+fn start(pcm: &mut HostPcm, shared: &HostShared, run: Run) {
     if run.stream().0 >= 2 {
         assert!(matches!(
             pcm.control.start(run),
@@ -322,7 +330,7 @@ fn out_of_order_completion_and_release_preserve_each_runs_frames() {
     start(&mut pcm, &shared, peer_capture);
     assert_eq!(pcm.control.start(a), Ok(ControlStep::WaitIrq));
 
-    device.lock().queues[QueueIndex::Tx as usize].complete(12, &[], 0x8000);
+    device.lock().unwrap().queues[QueueIndex::Tx as usize].complete(12, &[], 0x8000);
     shared.signals.publish(QueueIndex::Tx);
     assert!(pcm.playback.service().unwrap());
     assert_eq!(pcm.playback.progress(a).unwrap().hw_frames, 0);
@@ -362,6 +370,7 @@ fn out_of_order_completion_and_release_preserve_each_runs_frames() {
     assert!(
         device
             .lock()
+            .unwrap()
             .commands
             .ends_with(&[(0x0105, 0), (0x0103, 0)])
     );
@@ -375,7 +384,7 @@ fn out_of_order_completion_and_release_preserve_each_runs_frames() {
     );
 
     // Return the second capture period before the first, with short frame-aligned payloads.
-    device.lock().queues[QueueIndex::Rx as usize].complete(3, &[0x22; 4], 0x8000);
+    device.lock().unwrap().queues[QueueIndex::Rx as usize].complete(3, &[0x22; 4], 0x8000);
     shared.signals.publish(QueueIndex::Rx);
     assert!(pcm.capture.service().unwrap());
     assert_eq!(
@@ -385,7 +394,7 @@ fn out_of_order_completion_and_release_preserve_each_runs_frames() {
             available_frames: 0
         })
     );
-    device.lock().queues[QueueIndex::Rx as usize].complete(0, &[0x11; 8], 0x8000);
+    device.lock().unwrap().queues[QueueIndex::Rx as usize].complete(0, &[0x11; 8], 0x8000);
     shared.signals.publish(QueueIndex::Rx);
     assert!(pcm.capture.service().unwrap());
     let mut recorded = [0x7f; 16];
@@ -400,7 +409,7 @@ fn out_of_order_completion_and_release_preserve_each_runs_frames() {
 
     // A malformed RX length faults its own stream. Another stream sharing RX still advances.
     {
-        let mut device = device.lock();
+        let mut device = device.lock().unwrap();
         let rx = &mut device.queues[QueueIndex::Rx as usize];
         rx.complete(6, &[0x99; 3], 0x8000);
         rx.complete(12, &[0x33; 4], 0x8000);
@@ -416,7 +425,7 @@ fn out_of_order_completion_and_release_preserve_each_runs_frames() {
         })
     );
 
-    device.lock().queues[QueueIndex::Rx as usize].complete(15, &[0x44; 4], 0x8003);
+    device.lock().unwrap().queues[QueueIndex::Rx as usize].complete(15, &[0x44; 4], 0x8003);
     shared.signals.publish(QueueIndex::Rx);
     assert!(pcm.capture.service().unwrap());
     assert_eq!(pcm.capture.progress(peer_capture), Err(Error::Xrun));
@@ -424,7 +433,7 @@ fn out_of_order_completion_and_release_preserve_each_runs_frames() {
     // A partial playback packet stays staged until Drain exposes the actual tail.
     assert_eq!(pcm.playback.write(b, &pcm_bytes[..12]), Ok(3));
     assert!(
-        device.lock().queues[QueueIndex::Tx as usize]
+        device.lock().unwrap().queues[QueueIndex::Tx as usize]
             .packets
             .is_empty()
     );
@@ -434,7 +443,7 @@ fn out_of_order_completion_and_release_preserve_each_runs_frames() {
     ));
     assert!(pcm.playback.service().unwrap());
     {
-        let mut device = device.lock();
+        let mut device = device.lock().unwrap();
         let tx = &mut device.queues[QueueIndex::Tx as usize];
         assert_eq!(tx.packets[&12][1].len, 12);
         tx.complete(12, &[], 0x8000);
@@ -485,19 +494,31 @@ struct TestIsr;
 
 impl InterruptSource for TestIsr {
     fn ack(&mut self) -> InterruptStatus {
-        InterruptStatus::empty()
+        InterruptStatus::QUEUE_INTERRUPT
     }
 }
 
 #[test]
 fn dropping_irq_masks_intx_and_unconfirmed_reset_quarantines_all_dma() {
     let (device, shared, pcm) = fixture();
-    let irq = Irq {
+    let mut irq = Irq {
         isr: TestIsr,
         shared: Arc::clone(&shared),
     };
     shared.enable_irqs().unwrap();
-    assert!(!device.lock().masked);
+    assert!(!device.lock().unwrap().masked);
+    let ack = irq.ack();
+    assert!(ack.handled && ack.control_work);
+    assert!(ack.groups.contains(pcm.playback.id()));
+    assert!(ack.groups.contains(pcm.capture.id()));
+    for queue in [
+        QueueIndex::Control,
+        QueueIndex::Event,
+        QueueIndex::Tx,
+        QueueIndex::Rx,
+    ] {
+        assert!(shared.signals.take(queue));
+    }
     let Pcm {
         mut control,
         playback,
@@ -505,7 +526,7 @@ fn dropping_irq_masks_intx_and_unconfirmed_reset_quarantines_all_dma() {
         ..
     } = pcm;
     let regions = {
-        let mut device = device.lock();
+        let mut device = device.lock().unwrap();
         device.refuses_reset = true;
         device
             .queues
@@ -513,16 +534,20 @@ fn dropping_irq_masks_intx_and_unconfirmed_reset_quarantines_all_dma() {
             .map(|queue| queue.ring.as_ref().unwrap().desc)
     };
     drop(irq);
-    assert!(device.lock().masked);
-    assert_eq!(device.lock().reset_count, 0);
+    assert!(device.lock().unwrap().masked);
+    assert_eq!(device.lock().unwrap().reset_count, 0);
     assert_eq!(control.configure(StreamId(0), CONFIG), Err(Error::Gone));
     drop(playback);
     assert_eq!(control.shutdown(), Err(Error::ShutdownUnconfirmed));
-    assert_eq!(device.lock().reset_count, 1);
+    assert_eq!(device.lock().unwrap().reset_count, 1);
     drop(control);
     drop(capture);
     for phys in regions {
-        let pages = *LIVE_DMA.lock().get(&phys).expect("DMA escaped quarantine");
+        let pages = *LIVE_DMA
+            .lock()
+            .unwrap()
+            .get(&phys)
+            .expect("DMA escaped quarantine");
         // SAFETY: No real device exists, and the fake will make no more DMA accesses.
         // Reclaim the deliberately quarantined test allocation after observing it.
         unsafe { HostDma::dma_dealloc(phys, NonNull::new(phys as *mut u8).unwrap(), pages) };
@@ -534,7 +559,7 @@ fn unanswered_control_command_resets_at_its_deadline_and_remains_terminal() {
     let (device, shared, mut pcm) = fixture();
     let first = configure(&mut pcm, &shared, StreamId(0));
     let stream = StreamId(1);
-    device.lock().stall_control = true;
+    device.lock().unwrap().stall_control = true;
     assert_eq!(
         pcm.control.configure(stream, CONFIG),
         Ok(ControlStep::WaitIrq)
@@ -548,7 +573,7 @@ fn unanswered_control_command_resets_at_its_deadline_and_remains_terminal() {
     assert_eq!(pcm.control.service(), Err(Error::TimedOut));
     assert_eq!(pcm.control.configure(stream, CONFIG), Err(Error::TimedOut));
     assert_eq!(pcm.playback.progress(first), Err(Error::Gone));
-    let device = device.lock();
+    let device = device.lock().unwrap();
     assert!(device.masked);
     assert_eq!(device.reset_count, 1);
 }
@@ -563,7 +588,7 @@ fn unclaimed_control_response_does_not_keep_another_stream_busy() {
     let before_deadline = NS_IN_SECOND - 1;
     NOW_NS.with(|now| now.set(before_deadline));
     assert_eq!(pcm.control.start(first), Ok(ControlStep::Ready(())));
-    assert_eq!(device.lock().reset_count, 0);
+    assert_eq!(device.lock().unwrap().reset_count, 0);
 
     let abandoned = StreamId(1);
     assert_eq!(
@@ -582,7 +607,7 @@ fn unclaimed_control_response_does_not_keep_another_stream_busy() {
         Err(Error::TimedOut)
     );
     assert_eq!(pcm.playback.progress(first), Err(Error::Gone));
-    let device = device.lock();
+    let device = device.lock().unwrap();
     assert!(device.masked);
     assert_eq!(device.reset_count, 1);
 }
@@ -597,11 +622,11 @@ struct ConfigSpace {
 
 impl ConfigurationAccess for TestConfig {
     fn read_word(&self, _: DeviceFunction, offset: u8) -> u32 {
-        self.0.lock().words[usize::from(offset) / 4]
+        self.0.lock().unwrap().words[usize::from(offset) / 4]
     }
 
     fn write_word(&mut self, _: DeviceFunction, offset: u8, data: u32) {
-        let mut config = self.0.lock();
+        let mut config = self.0.lock().unwrap();
         config.writes += 1;
         config.words[usize::from(offset) / 4] = data;
     }
@@ -635,7 +660,7 @@ fn pci_probe_uses_assigned_bars_without_writing_config_space() {
         Err(MapError::Busy)
     });
     assert!(matches!(result, Err(Error::Busy)));
-    let config = space.lock();
+    let config = space.lock().unwrap();
     assert_eq!(config.writes, 0);
     assert_eq!(config.words, words);
 }

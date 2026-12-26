@@ -30,6 +30,8 @@ mod configured;
 mod control;
 mod engine;
 mod error;
+#[cfg(any(target_arch = "aarch64", test))]
+mod guest_firmware;
 mod guest_memory;
 pub mod host;
 mod identity;
@@ -38,6 +40,9 @@ pub mod layout;
 pub mod lifecycle;
 pub mod machine;
 mod manager;
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", test))]
+mod mediated_regulator;
+pub mod native_power;
 mod npt;
 mod operation;
 mod percpu;
@@ -82,6 +87,7 @@ pub use manager::{
     CpuObservation, DeviceObservation, GuestCpuFreqBackend, GuestCpuFreqError, MemoryObservation,
     VmConfigSnapshot, VmCreatePlan, VmHandle, VmLifecycleSubscription, VmManager, VmSnapshot,
 };
+pub use native_power::{NativePowerGrant, NativePowerLease, NativePowerReservation};
 pub use operation::VmOperation;
 pub use runtime::queue::SignalError;
 pub use services::VcpuInterruptPort;

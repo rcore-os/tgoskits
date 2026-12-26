@@ -1,6 +1,6 @@
 //! Path-based mutations select names before acquiring the namespace writer.
 
-use alloc::borrow::Cow;
+use alloc::{borrow::Cow, sync::Arc};
 
 use axfs_ng_vfs::{
     AccessPolicy, CreateAttr, CreateSpec, Location, NamespaceOutcome, NamespaceWrite,
@@ -10,8 +10,19 @@ use axfs_ng_vfs::{
 
 use super::{
     FsContext, ResolveFlags,
-    walk::{WalkError, retry_walk},
+    walk::{WalkError, WalkMode, retry_walk},
 };
+
+/// Returns whether `path`'s raw final component is `/`, `.`, or `..`.
+fn has_special_final_component(path: &Path) -> bool {
+    let last = path
+        .as_str()
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("");
+    matches!(last, "" | "." | "..")
+}
 
 /// Retry only a rejected epoch. A policy, resolver or backend can return its
 /// own WouldBlock even when an unrelated publication happened concurrently.
@@ -20,10 +31,13 @@ fn with_writer<S, T>(
     select: impl Fn() -> VfsResult<S>,
     commit: impl FnOnce(&mut NamespaceWrite<'_>, &S) -> VfsResult<T>,
 ) -> VfsResult<T> {
-    let (selected, mut writer) = retry_walk(ResolveFlags::empty(), || {
-        let epoch = domain.stable_epoch();
+    let (selected, mut writer) = retry_walk(ResolveFlags::empty(), |mode| {
+        let epoch = (mode == WalkMode::Optimistic).then(|| domain.stable_epoch());
         let selected = select()?;
-        let writer = domain.write_if_epoch(epoch).map_err(WalkError::epoch)?;
+        let writer = match epoch {
+            Some(epoch) => domain.write_if_epoch(epoch).map_err(WalkError::epoch)?,
+            None => domain.write_namespace(),
+        };
         Ok((selected, writer))
     })?;
     // The selected owners outlive the guard, including on a completion error.
@@ -116,6 +130,11 @@ impl FsContext {
     /// Resolve each parent once, then select both final names under the writer.
     /// A concurrent move of a parent must not redirect the operation to a
     /// replacement at its old pathname. Disconnected parents fail admission.
+    ///
+    /// Special final components (`/`, `.`, `..`) are rejected per Linux
+    /// `do_renameat2` (`EXDEV` across mounts, `EBUSY` for source or replace
+    /// destination, `EEXIST` for `RENAME_NOREPLACE` destination) rather than
+    /// synthesized into a normal filename.
     pub fn rename_paths_with_effect(
         &self,
         from: &Path,
@@ -124,24 +143,41 @@ impl FsContext {
         policy: &dyn AccessPolicy,
     ) -> VfsResult<NamespaceOutcome<RenameEffect>> {
         let (target_context, to) = destination;
+        if from.as_str().is_empty() || to.as_str().is_empty() {
+            return Err(VfsError::NotFound);
+        }
+        let from_special = has_special_final_component(from);
+        let to_special = has_special_final_component(to);
+        if from_special || to_special {
+            let from_dir = if from_special {
+                self.resolve_special_rename_anchor(from, policy)?
+            } else {
+                self.mutation_parent(from, policy)?.0
+            };
+            let to_dir = if to_special {
+                target_context.resolve_special_rename_anchor(to, policy)?
+            } else {
+                target_context.mutation_parent(to, policy)?.0
+            };
+            if !Arc::ptr_eq(from_dir.mountpoint(), to_dir.mountpoint()) {
+                return Err(VfsError::CrossesDevices);
+            }
+            if from_special {
+                return Err(VfsError::ResourceBusy);
+            }
+            return Err(if options.no_replace() {
+                VfsError::AlreadyExists
+            } else {
+                VfsError::ResourceBusy
+            });
+        }
         let source_start = self.path_start(from);
         let domain = source_start.mountpoint().domain();
-        // A special final component can synthesize a name from a dentry's
-        // position. Only that case depends on the selection epoch.
-        let derived_name = from.file_name().is_none() || to.file_name().is_none();
-        let (source, name, target, new_name, mut write) =
-            retry_walk(ResolveFlags::empty(), || {
-                let epoch = derived_name.then(|| domain.stable_epoch());
-                let (source, name) = self.mutation_parent(from, policy)?;
-                let (target, new_name) = target_context.mutation_parent(to, policy)?;
-                source.prepare_namespace_lookup(&name)?;
-                target.prepare_namespace_lookup(&new_name)?;
-                let write = match epoch {
-                    Some(epoch) => domain.write_if_epoch(epoch).map_err(WalkError::epoch)?,
-                    None => domain.write_namespace(),
-                };
-                Ok((source, name, target, new_name, write))
-            })?;
+        let (source, name) = self.mutation_parent(from, policy)?;
+        let (target, new_name) = target_context.mutation_parent(to, policy)?;
+        source.prepare_namespace_lookup(&name)?;
+        target.prepare_namespace_lookup(&new_name)?;
+        let mut write = domain.write_namespace();
         let origins = [
             source_start,
             target_context.path_start(to),
@@ -154,6 +190,39 @@ impl FsContext {
             }
         }
         source.rename_checked_in(&mut write, &name, (&target, &new_name), options, policy)
+    }
+
+    fn resolve_special_rename_anchor(
+        &self,
+        path: &Path,
+        policy: &dyn AccessPolicy,
+    ) -> VfsResult<Location> {
+        let trimmed = path.as_str().trim_end_matches('/');
+        let last = trimmed.rsplit('/').next().unwrap_or("");
+        let search = |dir: &Location| policy.check_access(dir, NodePermission::OTHER_EXEC);
+        match last {
+            "" => self.resolve_checked(Path::new("/"), search),
+            "." => self.resolve_checked(path, search),
+            ".." => match trimmed.rsplit_once('/') {
+                Some((prefix, _)) => {
+                    let prefix = if prefix.is_empty() { "/" } else { prefix };
+                    let parent = self.resolve_checked(Path::new(prefix), search)?;
+                    parent.check_is_dir()?;
+                    search(&parent)?;
+                    Ok(parent)
+                }
+                None => {
+                    let cwd = self.current_dir().clone();
+                    let read = cwd.mountpoint().domain().read_namespace();
+                    cwd.validate_namespace_origin_in(read.access())?;
+                    drop(read);
+                    cwd.check_is_dir()?;
+                    search(&cwd)?;
+                    Ok(cwd)
+                }
+            },
+            _ => unreachable!("caller verified special final component"),
+        }
     }
 
     /// Creates a new, empty directory at the provided path.
@@ -451,5 +520,165 @@ mod tests {
         assert!(fs.resolve("source").unwrap().ptr_eq(&original));
         assert!(matches!(fs.resolve("created"), Err(VfsError::NotFound)));
         assert!(matches!(fs.resolve("moved"), Err(VfsError::NotFound)));
+    }
+
+    #[test]
+    fn rename_rejects_special_final_components_without_mutating() {
+        use axfs_ng_vfs::AllowAllPolicy;
+
+        let root = test_memory::isolated_root();
+        let fs = FsContext::new(root.clone()).unwrap();
+        let mode = NodePermission::from_bits_truncate(0o755);
+        let dir_a = fs.create_dir("a", mode, 0, 0, &AllowAllPolicy).unwrap();
+        let dir_b = fs.create_dir("b", mode, 0, 0, &AllowAllPolicy).unwrap();
+        let file = fs
+            .create_node(
+                "f",
+                CreateSpec::Regular,
+                CreateAttr::new(mode, 0, 0),
+                &AllowAllPolicy,
+            )
+            .unwrap();
+        let mount_at = fs.create_dir("mnt", mode, 0, 0, &AllowAllPolicy).unwrap();
+        let _mounted = mount_at
+            .mount(&test_memory::tmpfs_in(root.mountpoint().domain()))
+            .unwrap();
+        let cwd_a = fs.with_current_dir(dir_a.clone()).unwrap();
+
+        for (ctx, from, to, opts, expected) in [
+            (&fs, "", "x", RenameOptions::REPLACE, VfsError::NotFound),
+            (&fs, "f", "", RenameOptions::REPLACE, VfsError::NotFound),
+            (
+                &fs,
+                "/",
+                "x",
+                RenameOptions::REPLACE,
+                VfsError::ResourceBusy,
+            ),
+            (
+                &fs,
+                "a",
+                "/",
+                RenameOptions::REPLACE,
+                VfsError::ResourceBusy,
+            ),
+            (
+                &fs,
+                "a/.",
+                "x",
+                RenameOptions::REPLACE,
+                VfsError::ResourceBusy,
+            ),
+            (
+                &fs,
+                "a/..",
+                "x",
+                RenameOptions::REPLACE,
+                VfsError::ResourceBusy,
+            ),
+            (
+                &fs,
+                "a",
+                "b/.",
+                RenameOptions::REPLACE,
+                VfsError::ResourceBusy,
+            ),
+            (
+                &fs,
+                "f",
+                "b/..",
+                RenameOptions::REPLACE,
+                VfsError::ResourceBusy,
+            ),
+            (
+                &fs,
+                "f",
+                "b/.",
+                RenameOptions::NO_REPLACE,
+                VfsError::AlreadyExists,
+            ),
+            (
+                &fs,
+                "a/.",
+                "b",
+                RenameOptions::NO_REPLACE,
+                VfsError::ResourceBusy,
+            ),
+            (
+                &cwd_a,
+                ".",
+                "../x",
+                RenameOptions::REPLACE,
+                VfsError::ResourceBusy,
+            ),
+            (
+                &cwd_a,
+                "..",
+                "../x",
+                RenameOptions::REPLACE,
+                VfsError::ResourceBusy,
+            ),
+            (
+                &cwd_a,
+                "../f",
+                ".",
+                RenameOptions::NO_REPLACE,
+                VfsError::AlreadyExists,
+            ),
+            (
+                &fs,
+                "missing/.",
+                "x",
+                RenameOptions::REPLACE,
+                VfsError::NotFound,
+            ),
+            (
+                &fs,
+                "f/.",
+                "x",
+                RenameOptions::REPLACE,
+                VfsError::NotADirectory,
+            ),
+            (
+                &fs,
+                "a",
+                "missing/.",
+                RenameOptions::REPLACE,
+                VfsError::NotFound,
+            ),
+            (
+                &fs,
+                "a",
+                "f/.",
+                RenameOptions::REPLACE,
+                VfsError::NotADirectory,
+            ),
+            (
+                &fs,
+                "mnt/.",
+                "x",
+                RenameOptions::REPLACE,
+                VfsError::CrossesDevices,
+            ),
+            (
+                &fs,
+                "a",
+                "mnt/.",
+                RenameOptions::REPLACE,
+                VfsError::CrossesDevices,
+            ),
+        ] {
+            assert_eq!(
+                ctx.rename_with_options(from, to, opts, &AllowAllPolicy),
+                Err(expected),
+                "rename({from:?}, {to:?}, {opts:?})"
+            );
+        }
+
+        // No namespace mutation occurred on any rejected call.
+        assert!(fs.resolve("a").unwrap().ptr_eq(&dir_a));
+        assert!(fs.resolve("b").unwrap().ptr_eq(&dir_b));
+        assert!(fs.resolve("f").unwrap().ptr_eq(&file));
+        assert!(matches!(fs.resolve("x"), Err(VfsError::NotFound)));
     }
 }

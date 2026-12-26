@@ -150,6 +150,13 @@ pub trait FilesystemOps: Send + Sync {
     }
 
     /// Flushes and shuts down the filesystem before its backing device becomes unavailable.
+    ///
+    /// Device-backed implementations must exclude new operations, drain
+    /// admitted ones (including cached mutations), complete internal writeback
+    /// and stop their workers before returning success. The default is for
+    /// backends with no independent I/O lifetime. On error the owner retains
+    /// this instance and its backing resources; retry must not repeat an
+    /// irreversible clean publication. This is not an ordinary unmount.
     fn shutdown(&self) -> VfsResult<()> {
         self.flush()
     }

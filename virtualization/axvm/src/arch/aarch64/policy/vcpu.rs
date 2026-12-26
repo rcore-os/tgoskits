@@ -271,6 +271,11 @@ impl ArmVcpu {
     fn get_gpr(&self, idx: usize) {
         self.machine.context.gpr(idx);
     }
+
+    /// Returns the host-assigned SCMI SMC doorbell for this vCPU, if any.
+    pub(crate) const fn assigned_scmi_smc(&self) -> Option<u32> {
+        self.scmi_smc
+    }
 }
 
 /// Private functions related to vcpu runtime control flow.

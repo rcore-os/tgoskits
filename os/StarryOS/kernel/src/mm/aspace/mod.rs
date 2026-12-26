@@ -24,7 +24,7 @@ use crate::{
     StarryError, StarryResult,
     config::USER_HEAP_BASE,
     mm::{ProcessVmStat, ProcessVmStatSnapshot, UserVirtualAddressLayout},
-    sync::{LockdepMutexExt, Mutex, RawSpinLock, try_reserve_irq_vec},
+    sync::{Mutex, RawSpinLock, try_reserve_irq_vec},
 };
 
 fn complete_page_fault_with(

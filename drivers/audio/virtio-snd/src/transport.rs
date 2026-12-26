@@ -7,8 +7,10 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use rdif_audio::{Error, GroupMask, HardIrq, IrqAck};
-use spin::Mutex;
+use rdif_audio::{
+    Error, GroupMask, HardIrq, IrqAck,
+    locking::{AudioLocks, TaskMutex},
+};
 use virtio_drivers::{
     device::common::Feature,
     transport::{DeviceStatus, InterruptStatus, Transport},
@@ -91,12 +93,12 @@ pub(crate) trait InterruptSource: Send {
     fn ack(&mut self) -> InterruptStatus;
 }
 
-pub(crate) struct Irq<I: InterruptSource> {
+pub(crate) struct Irq<I: InterruptSource, L: AudioLocks> {
     pub isr: I,
-    pub shared: Arc<Shared>,
+    pub shared: Arc<Shared<L>>,
 }
 
-impl<I: InterruptSource + 'static> HardIrq for Irq<I> {
+impl<L: AudioLocks, I: InterruptSource + 'static> HardIrq for Irq<I, L> {
     fn ack(&mut self) -> IrqAck {
         let interrupt = self.isr.ack();
         if interrupt.is_empty() {
@@ -134,7 +136,7 @@ impl<I: InterruptSource + 'static> HardIrq for Irq<I> {
     }
 }
 
-impl<I: InterruptSource> Drop for Irq<I> {
+impl<L: AudioLocks, I: InterruptSource> Drop for Irq<I, L> {
     fn drop(&mut self) {
         // The platform has disabled and synchronized the callback. Serialize INTx
         // masking against task-side unmask and notification before the ISR is lost.
@@ -144,10 +146,10 @@ impl<I: InterruptSource> Drop for Irq<I> {
     }
 }
 
-pub(crate) struct Shared {
+pub(crate) struct Shared<L: AudioLocks> {
     pub signals: Signals,
     // Task owners serialize short transport operations. IRQ never takes this lock.
-    device: Mutex<Device>,
+    device: L::Mutex<Device>,
 }
 
 struct Device {
@@ -173,11 +175,11 @@ pub(crate) trait TaskTransport: Send {
     fn reset(&mut self) -> bool;
 }
 
-impl Shared {
+impl<L: AudioLocks> Shared<L> {
     pub(crate) fn new(transport: impl TaskTransport + 'static) -> Arc<Self> {
         Arc::new(Self {
             signals: Signals::new(),
-            device: Mutex::new(Device {
+            device: L::Mutex::new(Device {
                 transport: ManuallyDrop::new(Box::new(transport)),
                 reset: Reset::Pending,
                 unmasked: false,

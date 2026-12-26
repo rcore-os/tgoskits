@@ -124,6 +124,10 @@ pub fn rust_main(cpu_id: usize, arg: usize) -> ! {
     }
 
     crate::boot_memory::init_allocator();
+    // Fix native CPU DVFS ownership before any rdrive probe can touch power
+    // hardware. Allocator initialization above is memory setup only.
+    crate::cpufreq::prepare_host_native_power_policy(ax_hal::boot::bootargs())
+        .unwrap_or_else(|error| panic!("invalid host native CPU DVFS policy: {error}"));
 
     #[cfg(feature = "std-compat")]
     crate::panic_output::install_std_hook();

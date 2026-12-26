@@ -18,9 +18,9 @@ impl Ext4Filesystem {
         self.read_admitted_live_inode_info(inode)
     }
 
-    /// The lookup owner already retains mount admission across child loading;
-    /// reentering a closing admission gate would spuriously reject that read.
-    pub(super) fn read_admitted_live_inode_info(
+    /// Lookup and mutation owners retain admission through policy checks.
+    /// Reentry could wait on a remount that is draining this very operation.
+    pub(crate) fn read_admitted_live_inode_info(
         &self,
         inode: InodeNumber,
     ) -> rsext4::Ext4Result<rsext4::InodeInfo> {

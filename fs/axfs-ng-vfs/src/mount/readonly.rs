@@ -29,6 +29,9 @@ impl Mountpoint {
         if policy.readonly || self.is_readonly() {
             return Err(VfsError::ReadOnlyFilesystem);
         }
+        if self.active_uses.lock().normally_unmounted {
+            return Err(VfsError::NotFound);
+        }
         policy.namespace_writers += 1;
         self.access
             .namespace_writers

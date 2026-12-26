@@ -248,6 +248,7 @@ impl NodeOps for CgroupProcsInode {
     fn sync(&self, data_only: bool) -> VfsResult<()>;
     fn len(&self) -> VfsResult<u64>;
     fn flags(&self) -> NodeFlags;
+    fn metadata_lock(&self) -> Option<&axfs_ng_vfs::InodeLock>;
 
     fn metadata(&self) -> VfsResult<Metadata> {
         let mut metadata = self.file.metadata()?;
@@ -573,6 +574,8 @@ impl NodeOps for CgroupDir {
     fn filesystem(&self) -> &dyn FilesystemOps;
 
     fn sync(&self, data_only: bool) -> VfsResult<()>;
+
+    fn metadata_lock(&self) -> Option<&axfs_ng_vfs::InodeLock>;
 
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self

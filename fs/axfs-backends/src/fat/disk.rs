@@ -47,6 +47,9 @@ struct SeekableDiskState {
     ///
     /// It's guaranteed that when `offset == 0`, write_buffer_dirty is false.
     write_buffer_dirty: bool,
+    // fatfs can flush borrowed cursors and the filesystem from Drop even
+    // after successful shutdown. Never let those destructors reach a device.
+    closed: bool,
 }
 
 impl SeekableDisk {
@@ -68,6 +71,7 @@ impl SeekableDisk {
                 read_buffer,
                 write_buffer,
                 write_buffer_dirty: false,
+                closed: false,
             })),
         }
     }
@@ -157,6 +161,17 @@ impl Drop for SeekableDisk {
 }
 
 impl SeekableDiskFlusher {
+    pub(super) fn is_closed(&self) -> bool {
+        self.state.lock().closed
+    }
+
+    pub(super) fn close(&self) -> FsBlockResult<()> {
+        let mut state = self.state.lock();
+        state.sync()?;
+        state.closed = true;
+        Ok(())
+    }
+
     /// Queries the retained backing authority without relying on VFS flags.
     pub(super) fn is_read_only(&self) -> bool {
         self.state.lock().dev.is_read_only()
@@ -206,6 +221,9 @@ impl SeekableDiskState {
     }
 
     fn set_position(&mut self, pos: u64) -> FsBlockResult<()> {
+        if self.closed {
+            return Err(FsBlockError::InvalidState);
+        }
         let block_id = pos >> self.block_size_log2;
         let offset = pos as usize & (self.block_size() - 1);
         if self.write_buffer_dirty && block_id != self.block_id {
@@ -225,7 +243,7 @@ impl SeekableDiskState {
     }
 
     fn begin_directory_edit(&mut self) -> FsBlockResult<()> {
-        if self.staging {
+        if self.closed || self.staging {
             return Err(FsBlockError::InvalidState);
         }
         self.publish_directory_writes()?;
@@ -278,6 +296,9 @@ impl SeekableDiskState {
     }
 
     fn sync(&mut self) -> FsBlockResult<()> {
+        if self.closed {
+            return Ok(());
+        }
         self.publish_directory_writes()?;
         self.flush_buffer()?;
         self.dev.flush()
@@ -305,6 +326,9 @@ impl SeekableDiskState {
 
     /// Read from the disk, returns the number of bytes read.
     fn read(&mut self, mut buf: &mut [u8]) -> FsBlockResult<usize> {
+        if self.closed {
+            return Err(FsBlockError::InvalidState);
+        }
         let mut read = 0;
         if self.offset != 0 {
             read += self.read_partial(&mut buf)?;
@@ -351,6 +375,9 @@ impl SeekableDiskState {
 
     /// Write to the disk, returns the number of bytes written.
     fn write(&mut self, mut buf: &[u8]) -> FsBlockResult<usize> {
+        if self.closed {
+            return Err(FsBlockError::InvalidState);
+        }
         let mut written = 0;
         if self.offset != 0 {
             written += self.write_partial(&mut buf)?;
@@ -381,13 +408,14 @@ impl SeekableDiskState {
 #[cfg(test)]
 mod tests {
     use alloc::{sync::Arc, vec::Vec};
+    use core::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
 
     use super::*;
 
     struct MemoryBlockDevice {
         storage: Arc<Mutex<Vec<u8>>>,
-        fail_flush: bool,
+        fail_flush: Option<Arc<AtomicBool>>,
         fail_write_once: bool,
         read_only: bool,
     }
@@ -444,7 +472,11 @@ mod tests {
         }
 
         fn flush(&mut self) -> FsBlockResult<()> {
-            if self.fail_flush {
+            if self
+                .fail_flush
+                .as_ref()
+                .is_some_and(|fault| fault.load(Ordering::Relaxed))
+            {
                 Err(FsBlockError::Io)
             } else {
                 Ok(())
@@ -467,7 +499,7 @@ mod tests {
             boot[serial..serial + 4].copy_from_slice(&0xdead_beefu32.to_le_bytes());
             let mut device = MemoryBlockDevice {
                 storage: Arc::new(Mutex::new(storage)),
-                fail_flush: false,
+                fail_flush: None,
                 fail_write_once: false,
                 read_only: true,
             };
@@ -487,7 +519,7 @@ mod tests {
         let storage = Arc::new(Mutex::new(vec![0; 512]));
         let device = MemoryBlockDevice {
             storage: storage.clone(),
-            fail_flush: false,
+            fail_flush: None,
             fail_write_once: false,
             read_only: false,
         };
@@ -501,10 +533,11 @@ mod tests {
 
     #[test]
     fn flusher_persists_pending_write_and_propagates_device_error() {
+        let fault = Arc::new(AtomicBool::new(true));
         let storage = Arc::new(Mutex::new(vec![0; 512]));
         let device = MemoryBlockDevice {
             storage: storage.clone(),
-            fail_flush: true,
+            fail_flush: Some(fault.clone()),
             fail_write_once: false,
             read_only: false,
         };
@@ -513,7 +546,19 @@ mod tests {
         disk.write(b"fat").expect("buffer partial FAT write");
 
         assert_eq!(flusher.flush(), Err(FsBlockError::Io));
+        assert_eq!(flusher.close(), Err(FsBlockError::Io));
+        assert_eq!(disk.write(b"!"), Ok(1));
         assert_eq!(&storage.lock().unwrap()[..3], b"fat");
+        fault.store(false, Ordering::Relaxed);
+        flusher.close().unwrap();
+        fault.store(true, Ordering::Relaxed);
+        // A late fatfs destructor may try to flush. The sealed cursor must
+        // not access the device again, even if the device now returns errors.
+        assert_eq!(disk.flush(), Ok(()));
+        assert_eq!(disk.write(b"?"), Err(FsBlockError::InvalidState));
+        assert_eq!(disk.read(&mut [0]), Err(FsBlockError::InvalidState));
+        drop(disk);
+        assert_eq!(&storage.lock().unwrap()[..4], b"fat!");
     }
 
     #[test]
@@ -526,7 +571,7 @@ mod tests {
         }
         let device = MemoryBlockDevice {
             storage: storage.clone(),
-            fail_flush: false,
+            fail_flush: None,
             fail_write_once: true,
             read_only: false,
         };
@@ -552,12 +597,14 @@ mod tests {
     }
 
     #[test]
-    fn final_root_reference_releases_fat_backing_device() {
+    fn fat_shutdown_retries_failed_flush_and_retains_device_until_last_root() {
+        use axfs_ng_vfs::{CachedWriteGuard, CreateAttr, CreateSpec, NodePermission, VfsError};
+
         let storage = Arc::new(Mutex::new(vec![0; 2 * 1024 * 1024]));
         let region = BlockRegion::from_num_blocks(4096);
         let device = MemoryBlockDevice {
             storage: storage.clone(),
-            fail_flush: false,
+            fail_flush: None,
             fail_write_once: false,
             read_only: false,
         };
@@ -565,11 +612,12 @@ mod tests {
         fatfs::format_volume(&mut disk, fatfs::FormatVolumeOptions::new()).unwrap();
         drop(disk);
 
+        let fault = Arc::new(AtomicBool::new(false));
         let filesystem = super::super::FatFilesystem::mount(
             &axfs_ng_vfs::VfsDomain::new(),
             Box::new(MemoryBlockDevice {
                 storage: storage.clone(),
-                fail_flush: false,
+                fail_flush: Some(fault.clone()),
                 fail_write_once: false,
                 read_only: false,
             }),
@@ -579,6 +627,26 @@ mod tests {
         )
         .unwrap();
         let root = filesystem.root_dir();
+        let owner = root.filesystem();
+        fault.store(true, Ordering::Relaxed);
+        assert_eq!(filesystem.shutdown(), Err(VfsError::Io));
+        fault.store(false, Ordering::Relaxed);
+        drop(CachedWriteGuard::acquire(owner).unwrap());
+        owner.stat().unwrap();
+        filesystem.shutdown().unwrap();
+        assert_eq!(
+            CachedWriteGuard::acquire(owner).unwrap_err(),
+            VfsError::ResourceBusy
+        );
+        assert_eq!(owner.remount_read_write(), Err(VfsError::ResourceBusy));
+        assert!(matches!(owner.stat(), Err(VfsError::ResourceBusy)));
+        let attr = CreateAttr::new(NodePermission::default(), 0, 0);
+        assert!(matches!(
+            root.as_dir()
+                .unwrap()
+                .create("late", CreateSpec::Regular, attr),
+            Err(VfsError::ResourceBusy)
+        ));
         drop(filesystem);
         assert_eq!(
             Arc::strong_count(&storage),
@@ -602,7 +670,7 @@ mod tests {
         let mut disk = SeekableDisk::new(
             Box::new(MemoryBlockDevice {
                 storage: storage.clone(),
-                fail_flush: false,
+                fail_flush: None,
                 fail_write_once: false,
                 read_only: false,
             }),
@@ -616,7 +684,7 @@ mod tests {
                 &axfs_ng_vfs::VfsDomain::new(),
                 Box::new(MemoryBlockDevice {
                     storage: storage.clone(),
-                    fail_flush: false,
+                    fail_flush: None,
                     fail_write_once: false,
                     read_only,
                 }),

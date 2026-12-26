@@ -122,8 +122,9 @@ fn cold_metadata_mount() -> (Arc<Ext4Filesystem>, Arc<Inode>, Arc<Inode>) {
 
 fn update_owner(filesystem: &Ext4Filesystem, input: &Inode) {
     let number = InodeNumber::new(input.inode() as u32).unwrap();
+    let _operation = filesystem.admit_operation().unwrap();
     filesystem
-        .with_writeback_progress(|state| {
+        .with_admitted_writeback_progress(|state| {
             state.ext4.update_inode_metadata(
                 number,
                 InodeMetadataUpdate {

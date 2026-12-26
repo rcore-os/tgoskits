@@ -28,7 +28,7 @@ UBUNTU_DESKTOP_ISO=/path/to/ubuntu-24.04.5.1-desktop-amd64.iso apps/starry/ubunt
 
 两条安装命令任选一条。安装器在无网络的 KVM 虚拟机里自动安装精简桌面，只能看到新建的 40 GiB 稀疏系统盘和两张只读光盘。安装完成后自动关机，脚本打印系统盘路径。默认目录是 `${XDG_CACHE_HOME:-$HOME/.cache}/tgoskits/ubuntu-desktop`。可先 `export UBUNTU_DESKTOP_DIR=/absolute/path` 指定其他目录，后续命令沿用该设置。已有 `vm` 目录时拒绝重装，另建测试盘请换目录。需要长期保留的盘请放在缓存目录以外。
 
-**新盘登录和解锁使用同一账号。** 登录界面显示 Desktop Test，用户名为 `desktop`，默认密码为 `Starry-Desktop-24`。这个公开密码仅供本机临时测试。要自定义密码，可在安装前用 `read -rs UBUNTU_DESKTOP_PASSWORD` 输入并执行 `export UBUNTU_DESKTOP_PASSWORD`，安装后执行 `unset UBUNTU_DESKTOP_PASSWORD`。这不会修改已有系统盘的密码。
+**新盘登录和解锁使用同一账号。** 登录界面显示 Desktop Test，用户名为 `desktop`，默认密码为 `123456`。这个公开密码仅供隔离的临时演示环境使用，不要用于真实数据或可被他人访问的环境。要自定义密码，可在安装前用 `read -rs UBUNTU_DESKTOP_PASSWORD` 输入并执行 `export UBUNTU_DESKTOP_PASSWORD`，安装后执行 `unset UBUNTU_DESKTOP_PASSWORD`。这不会修改已有系统盘的密码。
 
 ### 1.3 用 Ubuntu 自带内核完成首次登录
 

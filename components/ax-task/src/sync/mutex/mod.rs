@@ -15,13 +15,13 @@ use self::entry::{
 };
 pub use self::pi_core::*;
 
-/// A non-recursive, urgency-ordered PI mutex implementing `lock_api::RawMutex`.
+/// A non-recursive, urgency-ordered PI ownership gate.
 ///
 /// The uncontended path uses a Linux rtmutex-style atomic owner word. Its high
 /// bit forces contenders through the metadata lock while waiter publication,
 /// donation registration, and handoff are in progress. Blocking and targeted
 /// wake happen after that metadata guard has been released.
-pub struct MutexBackend {
+pub(super) struct MutexBackend {
     rt_lock: bool,
     core: PiMutexCore,
     next_waiter_sequence: AtomicU64,
@@ -50,87 +50,11 @@ pub enum PiWaitError {
     Task(#[from] TaskError),
 }
 
-/// Linux rtmutex-style interruptible acquisition for a PI mutex.
-pub trait InterruptibleMutexExt<T: ?Sized> {
-    /// Acquires this mutex unless `should_interrupt` becomes true while the
-    /// caller remains queued.
-    ///
-    /// A published ownerless handoff wins over interruption. The returned
-    /// guard therefore has the same acquire-before-signal ordering as Linux
-    /// `mutex_lock_interruptible()` under PREEMPT_RT. The interruption
-    /// publisher must also wake the waiting task, just as Linux
-    /// `signal_wake_up_state()` sets `TIF_SIGPENDING` and wakes
-    /// `TASK_INTERRUPTIBLE`; this predicate is not polled while the task is
-    /// asleep.
-    #[track_caller]
-    fn lock_interruptible<F>(&self, should_interrupt: F) -> Result<MutexGuard<'_, T>, PiWaitError>
-    where
-        F: FnMut() -> bool,
-    {
-        self.lock_interruptible_until(None, should_interrupt)
-    }
-
-    /// Uses one absolute deadline across all retries. An already selected
-    /// handoff wins over timeout, interruption and timer registration errors.
-    fn lock_interruptible_until<F: FnMut() -> bool>(
-        &self,
-        deadline: Option<MonotonicDeadline>,
-        should_interrupt: F,
-    ) -> Result<MutexGuard<'_, T>, PiWaitError>;
-}
-
-/// Acquisition of a PI mutex with a finite absolute monotonic deadline.
-pub trait TimedMutexExt<T: ?Sized> {
-    /// Acquires the mutex immediately if available, even if `deadline` has
-    /// elapsed. A contended acquisition keeps the same deadline across wakes.
-    /// A handoff selected before cancellation wins over timeout.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PiWaitError::TimedOut`] if the deadline wins, or
-    /// [`PiWaitError::Task`] if the runtime cannot complete the wait.
-    fn lock_until(&self, deadline: MonotonicDeadline) -> Result<MutexGuard<'_, T>, PiWaitError>;
-}
-
-impl<T: ?Sized> TimedMutexExt<T> for Mutex<T> {
-    #[track_caller]
-    fn lock_until(&self, deadline: MonotonicDeadline) -> Result<MutexGuard<'_, T>, PiWaitError> {
-        self.lock_interruptible_until(Some(deadline), || false)
-    }
-}
-
 #[cfg(not(feature = "lockdep"))]
 /// A lockdep subclass identifier when lockdep is disabled.
 pub type LockSubclass = u32;
 #[cfg(feature = "lockdep")]
 pub type LockSubclass = super::lockdep::LockSubclass;
-
-/// Adds lockdep subclass acquisition to a sleeping [`Mutex`].
-pub trait LockdepMutexExt<T: ?Sized> {
-    /// Acquires the mutex using `subclass` for lock-order validation.
-    fn lock_nested(&self, subclass: LockSubclass) -> MutexGuard<'_, T>;
-}
-
-impl<T: ?Sized> LockdepMutexExt<T> for Mutex<T> {
-    #[inline(always)]
-    #[track_caller]
-    fn lock_nested(&self, subclass: LockSubclass) -> MutexGuard<'_, T> {
-        #[cfg(not(feature = "lockdep"))]
-        {
-            let _ = subclass;
-            self.lock()
-        }
-
-        #[cfg(feature = "lockdep")]
-        {
-            // SAFETY: the raw reference is used for the matching acquisition.
-            let raw = unsafe { self.raw() };
-            raw.lock_nested(subclass);
-            // SAFETY: `lock_nested` acquired this mutex.
-            unsafe { self.make_guard_unchecked() }
-        }
-    }
-}
 
 impl MutexBackend {
     /// Creates an unlocked PI mutex.
@@ -454,7 +378,7 @@ impl<'lock> PiMutexAlgorithm<'lock> {
 
     pub(in crate::sync) unsafe fn unlock_core(core: PiMutexCoreView<'_>) {
         let current = Self::current_task_id();
-        // SAFETY: the caller is the lock_api raw-mutex owner and retains that
+        // SAFETY: the caller is the PI mutex owner and retains that
         // exclusive authority through this complete release transaction;
         // `current` is the executing scheduler identity named by that owner
         // contract.
@@ -495,7 +419,7 @@ impl<'lock> PiMutexAlgorithm<'lock> {
 }
 
 impl MutexBackend {
-    fn lock_pi(&self) {
+    pub(super) fn lock_pi(&self) {
         self.algorithm().lock_pi();
     }
 
@@ -508,11 +432,15 @@ impl MutexBackend {
             .lock_pi_interruptible(deadline, should_interrupt)
     }
 
-    fn try_lock_pi(&self) -> bool {
+    pub(super) fn is_rt_lock(&self) -> bool {
+        self.rt_lock
+    }
+
+    pub(super) fn try_lock_pi(&self) -> bool {
         self.algorithm().try_lock_pi()
     }
 
-    unsafe fn unlock_pi(&self) {
+    pub(super) unsafe fn unlock_pi(&self) {
         // SAFETY: forwarded from the caller's raw-mutex ownership contract.
         unsafe { self.algorithm().unlock_pi() };
     }
@@ -542,68 +470,13 @@ impl MutexBackend {
     #[cfg(feature = "lockdep")]
     #[track_caller]
     fn try_lock_nested(&self, subclass: LockSubclass) -> bool {
+        if crate::runtime::task_runtime::in_hard_irq() {
+            return false;
+        }
         let lockdep = lockdep::LockdepAcquire::prepare_nested(self, true, subclass);
         let acquired = self.try_lock_pi();
         lockdep.finish(acquired);
         acquired
-    }
-}
-
-impl Default for MutexBackend {
-    #[track_caller]
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-// SAFETY: task-context metadata transitions are serialized by a preemption-safe
-// gate. Hard IRQ paths never access this state. A lock_api guard is created only
-// after scheduler ownership registration or an explicit PI handoff grants the
-// calling thread.
-unsafe impl lock_api::RawMutex for MutexBackend {
-    type GuardMarker = lock_api::GuardNoSend;
-
-    const INIT: Self = Self::new();
-
-    #[inline(always)]
-    #[track_caller]
-    fn lock(&self) {
-        #[cfg(feature = "lockdep")]
-        self.lock_nested(super::lockdep::DEFAULT_LOCK_SUBCLASS);
-
-        #[cfg(not(feature = "lockdep"))]
-        self.lock_pi();
-    }
-
-    #[inline(always)]
-    #[track_caller]
-    fn try_lock(&self) -> bool {
-        if crate::runtime::task_runtime::in_hard_irq() {
-            return false;
-        }
-        #[cfg(feature = "lockdep")]
-        {
-            self.try_lock_nested(super::lockdep::DEFAULT_LOCK_SUBCLASS)
-        }
-
-        #[cfg(not(feature = "lockdep"))]
-        {
-            self.try_lock_pi()
-        }
-    }
-
-    #[inline(always)]
-    unsafe fn unlock(&self) {
-        #[cfg(feature = "lockdep")]
-        lockdep::release(self);
-        // SAFETY: lock_api calls `unlock` only for the execution context that
-        // owns this raw mutex, and this method consumes that ownership once.
-        unsafe { self.unlock_pi() };
-    }
-
-    #[inline(always)]
-    fn is_locked(&self) -> bool {
-        self.algorithm().is_locked()
     }
 }
 
@@ -620,97 +493,5 @@ where
     result.unwrap_or_else(|error| panic!("{operation} failed: {error}"))
 }
 
-/// A sleeping PI mutex whose lock class belongs to its initialization site.
-///
-/// The inner mutex owns the data and guard protocol. Using its generic
-/// `new` would initialize every backend at the single `RawMutex::INIT`
-/// definition, merging unrelated lock classes.
-pub struct Mutex<T: ?Sized>(lock_api::Mutex<MutexBackend, T>);
-
-impl<T> Mutex<T> {
-    /// Creates an unlocked mutex, sharing a class across calls at this site.
-    #[track_caller]
-    pub const fn new(value: T) -> Self {
-        Self::from_raw(MutexBackend::new(), value)
-    }
-
-    /// Preserves the lock class and wait mode of an existing backend.
-    pub const fn from_raw(raw: MutexBackend, value: T) -> Self {
-        Self(lock_api::Mutex::from_raw(raw, value))
-    }
-
-    /// Creates a mutex with an explicitly initialized backend.
-    pub const fn const_new(raw: MutexBackend, value: T) -> Self {
-        Self::from_raw(raw, value)
-    }
-
-    /// Returns the protected value through exclusive ownership.
-    pub fn into_inner(self) -> T {
-        self.0.into_inner()
-    }
-}
-
-impl<T: ?Sized> Mutex<T> {
-    /// Returns exclusive access without acquiring the lock.
-    pub fn get_mut(&mut self) -> &mut T {
-        self.0.get_mut()
-    }
-}
-
-impl<T: ?Sized> core::ops::Deref for Mutex<T> {
-    type Target = lock_api::Mutex<MutexBackend, T>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl<T: Default> Default for Mutex<T> {
-    #[track_caller]
-    fn default() -> Self {
-        Self::new(T::default())
-    }
-}
-
-impl<T> From<T> for Mutex<T> {
-    #[track_caller]
-    fn from(value: T) -> Self {
-        Self::new(value)
-    }
-}
-
-impl<T: ?Sized + core::fmt::Debug> core::fmt::Debug for Mutex<T> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-/// A non-send guard returned by [`Mutex`].
-pub type MutexGuard<'a, T> = lock_api::MutexGuard<'a, MutexBackend, T>;
-
-impl<T: ?Sized> InterruptibleMutexExt<T> for Mutex<T> {
-    #[track_caller]
-    fn lock_interruptible_until<F>(
-        &self,
-        deadline: Option<MonotonicDeadline>,
-        should_interrupt: F,
-    ) -> Result<MutexGuard<'_, T>, PiWaitError>
-    where
-        F: FnMut() -> bool,
-    {
-        // SAFETY: this reference is used only for the matching acquisition;
-        // the returned guard retains the safe mutex borrow.
-        let raw = unsafe { self.raw() };
-        #[cfg(feature = "lockdep")]
-        raw.lock_interruptible_nested(
-            deadline,
-            super::lockdep::DEFAULT_LOCK_SUBCLASS,
-            should_interrupt,
-        )?;
-        #[cfg(not(feature = "lockdep"))]
-        raw.lock_pi_interruptible(deadline, should_interrupt)?;
-
-        // SAFETY: the raw acquisition above established current as owner.
-        Ok(unsafe { self.make_guard_unchecked() })
-    }
-}
+mod guard;
+pub use guard::{Mutex, MutexGuard};

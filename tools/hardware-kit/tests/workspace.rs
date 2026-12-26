@@ -359,6 +359,39 @@ esac
         "{}",
         String::from_utf8_lossy(&shell.stderr)
     );
+    let desktop = root.join("apps/starry/ubuntu-desktop");
+    fs::create_dir_all(&desktop).unwrap();
+    let original_display = r#"args=["-display","gtk","-monitor","none","-serial","stdio"]
+timeout=0
+uefi=true"#;
+    fs::write(desktop.join("qemu-x86_64.toml"), original_display).unwrap();
+    fs::write(
+        desktop.join("build-x86_64-unknown-none.toml"),
+        r#"target="x86_64-unknown-none""#,
+    )
+    .unwrap();
+    assert!(
+        execute(&[
+            "create",
+            "desktop",
+            "--os",
+            "starry",
+            "--preset",
+            "ubuntu-desktop"
+        ])
+        .status
+        .success()
+    );
+    let shown = execute(&["show", "desktop"]);
+    let experiment: Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert_eq!(
+        experiment["qemu"],
+        json!({"args":["-serial","stdio","-vnc","none"],"uefi":true,"timeout":0})
+    );
+    assert_eq!(
+        fs::read_to_string(desktop.join("qemu-x86_64.toml")).unwrap(),
+        original_display
+    );
     assert!(!root.join("executed").exists());
     assert!(execute(&["run", "shell"]).status.success());
     let qemu: toml::Table =

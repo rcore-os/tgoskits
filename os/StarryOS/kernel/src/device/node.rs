@@ -59,6 +59,8 @@ impl NodeOps for DeviceNode {
 
     fn filesystem(&self) -> &dyn FilesystemOps;
 
+    fn metadata_lock(&self) -> Option<&axfs_ng_vfs::InodeLock>;
+
     fn sync(&self, data_only: bool) -> VfsResult<()> {
         self.ops.sync(data_only)
     }

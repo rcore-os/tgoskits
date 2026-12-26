@@ -40,10 +40,16 @@ flowchart LR
 
 探测先注册 CPUFreq 设备，再把三个时钟设到已验证的启动 ring，确认 RK8602、RK8603
 和 RK806 电压读回，并将轨电压逐级对齐到 750 mV。设备探测未建立安全状态时查询
-返回 `NotReady`；没有设备才返回 `NotSupported`。完成所有宿主 CPU 上线后，运行时从宿主 bootargs
-读取 `cpufreq.default_governor=ondemand|performance`。缺省或无效值为 `ondemand`，
-无效值另记告警。Axvisor 客户机命令行不控制宿主调频。固定频率调整只供内核调用，
-本次没有 StarryOS 用户态 ABI。
+返回 `NotReady`；没有设备才返回 `NotSupported`。完成所有宿主 CPU 上线后，运行时从宿主 bootargs 读取
+`cpufreq.default_governor=ondemand|performance` 或
+`cpufreq.fixed_frequency_hz=<hz[,hz...]>`（单值或每域一个值）作为共享策略。
+缺省或无效 governor 为 `ondemand` 并记告警；固定策略在 thermal/DSU 限制内选择
+不高于请求的最高可用 OPP，经 `current_opp` 读回实际交付值并在首次确认后记录日志。
+Axvisor 客户机命令行不控制宿主调频。物理 CPU DVFS 默认归 Host；只有宿主
+bootarg `axvisor.native_cpu_dvfs_owner=<immutable builtin VM id>` 显式委托时
+才尝试切换所有权，配置错误或平台不能安全交接都明确失败。RK3588 的单一 SCMI
+通道与完整 8 核控制组不满足独立通道和现有独占 CPU 分区条件，平台 manifest
+标记 `Unsupported`，显式委托被拒绝并保留 Host 固定 OPP/策略路径。
 
 ### 1.2 调频接口
 
@@ -112,13 +118,13 @@ SCMI rate 请求，随后恢复普通 rate；除下述旧固件兼容路径外�
 使用 BSP 同样的旧固件路径；其他拒绝或读回失败仍关闭该域高档。旧固件不会报告
 length 是否生效，因而该例外必须由对应板卡的绑核 PMU 频率测量和领域审查共同约束。
 
-高档当前只对实体板验证过的标准 SKU 分档开放：A55 PVTM 档 0、1，
-两组大核 PVTM 档 0、3。J/M SKU 的 CPUFreq 选择当前关闭；其他未认证分档
+高档当前只对实体板验证过的标准 SKU 分档开放：A55 PVTM 档 0、1、3，
+两组大核 PVTM 档 0、3、4。J/M SKU 的 CPUFreq 选择当前关闭；其他未认证分档
 也不会进入可用列表；
 大核未完成 PVTM/GRF 确认时回到 816 MHz。即使 DT
 列出更高频率，也不因静态表存在就开放。
-板卡适配层的 `board::verified_maximum_hz` 还限制已验证分档的频率：A55 档 0/1
-不超过 1.8 GHz，大核档 0 不超过 2.256 GHz，档 3 不超过 2.352 GHz。
+板卡适配层的 `board::verified_maximum_hz` 还限制已验证分档的频率：A55 档
+0/1/3 不超过 1.8 GHz，大核档 0/4 不超过 2.256 GHz，档 3 不超过 2.352 GHz。
 `select_domain_opps` 在公布 OPP 前过滤超出本分档实测上限的 DT 行，
 使 `performance` 和固定请求不能选择尚未测量的高档。新增分档或提高上限
 需补齐对应实体板的轨电压读回和绑核频率测量，再更新这道门控。
@@ -203,11 +209,15 @@ A55 实例仍不能进入需升压的 OPP。板卡 DTB 静态最高 A55 1.8 GHz�
 DSU 依赖计算保留该环频状态，不再尝试改变未经确认的供电或 GRF。
 SCMI 读回的环频不能证明实际送达频率，因此 `available_opps`、`all_opps`、
 `current_opp`、`limits` 和 `set_frequency` 均对该域返回 `NotReady`。
-Orange Pi 机器人板的
-A55 PVTM 档 3 没有高档测量；原先 750 mV 大核轨配 1.2 GHz 环频时，
-机器人测试在第一个 NPU 性能窗口后卡住。将大核轨调整到标准 SKU 的
-675 mV 可恢复流程，但缺少该分档的 GRF read margin 确认，因此不作为生产
-回退方案，也不构成开放 PVTM 档 3 高档的证据。
+Orange Pi 机器人板（BallPick-Robot-Real）实测 OTP 为标准 SKU，PVTM 选择
+A55 档 3、A76b0/b1 档 4；板卡 DTB 中 1.8 GHz A55 与 2.256 GHz 大核 OPP 行
+支持这些档位。为使该板的 Host 固定 OPP 路径可用，板级门控开放到对应
+Host fixed 请求上限，交付值由驱动读取 SCMI 时钟/PMIC 轨电压和 `current_opp`
+确认，并在裸机 Linux cpufreq 对照中复现。此前记录的该板 A55 档 3 在高档
+路径下卡住问题，已由标准 SKU 电压/GRF 读回和 Host 固定策略验证流程规避；
+该板仍缺少绑核 PMU 周期计数的实际送达频率测量，因此该分档的开放仅作为
+Host fixed 验证路径，不声称已完成本文件要求的高档 PMU 绑核门禁，也不作为
+native 授权或长期高档默认开放证据。
 
 ## 4. 验证与开放
 
@@ -261,10 +271,20 @@ A55 约 1.827 GHz，大核约 2.241-2.252 GHz，三域最低档约 396 MHz。
 软件策略闭环测试，不是实体芯片在 9 °C 或 86 °C 环境下的热稳定性证明。
 StarryOS 的 `native-hardware-smoke` 在 `OrangePi-5-Plus-3` 通过，宿主启动
 `Ondemand`，筛得 1.8/2.256/2.256 GHz；Axvisor 的
-`orangepi-5-plus-linux` 冒烟用例在 `OrangePi-5-Plus-2` 通过，宿主启动
+`--board orangepi-5-plus --test-case linux` 冒烟用例在 `OrangePi-5-Plus-2` 通过，宿主启动
 `Ondemand`，筛得 1.8/2.352/2.352 GHz，Linux 客户机进入 shell。
 这两项启动用例没有逐簇切档与绑核频率测量；该行为由 ArceOS 板卡用例验证。
 实际环境中的高低温切换尚未完成，常温及合成温度结果不能替代该项证据。
+
+2026-12-22 的 `BallPick-Robot-Real` 运行中，实板 OTP 标准 SKU、PVTM 为
+A55 档 3、A76b0/b1 档 4，三域最大 OPP 为 1.8/2.256/2.256 GHz。
+Host bootarg `cpufreq.fixed_frequency_hz=1800000000,2256000000,2256000000`
+启动共享 `Fixed` 策略，日志确认三个域 `confirmed delivered OPP` 分别为
+1800000000/2256000000/2256000000 Hz；同一块板的裸机 Linux `cpufreq`
+读回相同三域频率并完成 LMBench 对照。该证据覆盖新增档位的 PVTM/OPP 筛选、
+PMIC 轨电压、GRF read margin、SCMI 时钟读回和 Host 固定策略闭环；没有绑核
+PMU 周期计数测量，因此只按 Host fixed 交付 OPP 和 LMBench 实际对照结果报告，
+不把该板新增档位报告为已完成 PMU 绑核实测或 native 交接验证。
 
 ### 4.3 合入门禁
 

@@ -146,7 +146,7 @@ pub fn rwlock_release(
 /// Removes one deliberately leaked external raw read acquisition.
 pub fn rwlock_force_read_decrement(state: &AtomicUsize, lock_addr: usize, context: u8) {
     if atomic::rw_force_read_decrement(state) {
-        release_rwlock_read_lockdep(lock_addr, context);
+        release_rwlock_lockdep(lock_addr, context);
     }
 }
 
@@ -196,14 +196,13 @@ enum AcquireKind {
 #[cfg(feature = "lockdep")]
 struct BridgeLockdepRequest<'lock> {
     class: LockClass<'lock>,
-    lock_kind: &'static str,
+    lock_kind: crate::sync::lockdep::HeldLockKind,
     trace_kind: &'static str,
     lock_addr: usize,
     context: u8,
     subclass: u32,
     is_try: bool,
     caller: &'static Location<'static>,
-    track_task_lock: bool,
 }
 
 fn prepare_spin_lockdep<'lock>(
@@ -214,14 +213,13 @@ fn prepare_spin_lockdep<'lock>(
     {
         prepare_lockdep(BridgeLockdepRequest {
             class: request.class,
-            lock_kind: "spin lock",
+            lock_kind: crate::sync::lockdep::HeldLockKind::Spin,
             trace_kind: "spin",
             lock_addr: request.lock_addr,
             context: request.context,
             subclass: request.subclass,
             is_try: matches!(acquire_kind, AcquireKind::Try),
             caller: request.caller,
-            track_task_lock: true,
         })
     }
 
@@ -236,7 +234,7 @@ fn prepare_rwlock_lockdep<'lock>(
     request: &RwLockAcquireRequest<'lock>,
     acquire_kind: AcquireKind,
 ) -> LockdepAcquire<'lock> {
-    let track_task_lock = match request.mode {
+    let write = match request.mode {
         LOCK_MODE_READ => false,
         LOCK_MODE_WRITE => true,
         mode => panic!("unknown external rwlock mode {mode}"),
@@ -245,20 +243,23 @@ fn prepare_rwlock_lockdep<'lock>(
     {
         prepare_lockdep(BridgeLockdepRequest {
             class: request.class,
-            lock_kind: "spin rwlock",
+            lock_kind: if write {
+                crate::sync::lockdep::HeldLockKind::SpinRwLock
+            } else {
+                crate::sync::lockdep::HeldLockKind::SpinRead
+            },
             trace_kind: "spin-rwlock",
             lock_addr: request.lock_addr,
             context: request.context,
             subclass: 0,
             is_try: matches!(acquire_kind, AcquireKind::Try),
             caller: request.caller,
-            track_task_lock,
         })
     }
 
     #[cfg(not(feature = "lockdep"))]
     {
-        let _ = (request, acquire_kind, track_task_lock);
+        let _ = (request, acquire_kind, write);
         LockdepAcquire(core::marker::PhantomData)
     }
 }
@@ -274,7 +275,7 @@ fn prepare_lockdep(request: BridgeLockdepRequest<'_>) -> LockdepAcquire<'_> {
         subclass: request.subclass,
         caller: request.caller,
         detail: context_detail(request.context),
-        track_task_lock: request.track_task_lock && context_tracks_task_locks(request.context),
+        track_task_lock: context_tracks_task_locks(request.context),
     })
 }
 
@@ -339,11 +340,11 @@ fn try_acquire_rwlock_state(state: &AtomicUsize, mode: u8) -> bool {
 fn release_rwlock_state(state: &AtomicUsize, lock_addr: usize, context: u8, mode: u8) {
     with_lockdep_irqsave(|| match mode {
         LOCK_MODE_READ => {
-            release_rwlock_read_lockdep(lock_addr, context);
+            release_rwlock_lockdep(lock_addr, context);
             atomic::rw_release_read(state);
         }
         LOCK_MODE_WRITE => {
-            release_rwlock_write_lockdep(lock_addr, context);
+            release_rwlock_lockdep(lock_addr, context);
             atomic::rw_release_write(state);
         }
         mode => panic!("unknown external rwlock mode {mode}"),
@@ -388,15 +389,7 @@ fn release_spin_lockdep(lock_addr: usize, context: u8, force: bool) {
     let _ = (lock_addr, context, force);
 }
 
-fn release_rwlock_read_lockdep(lock_addr: usize, context: u8) {
-    #[cfg(feature = "lockdep")]
-    lockdep::release_external("spin-rwlock", lock_addr, context_detail(context), false);
-
-    #[cfg(not(feature = "lockdep"))]
-    let _ = (lock_addr, context);
-}
-
-fn release_rwlock_write_lockdep(lock_addr: usize, context: u8) {
+fn release_rwlock_lockdep(lock_addr: usize, context: u8) {
     #[cfg(feature = "lockdep")]
     lockdep::release_external(
         "spin-rwlock",

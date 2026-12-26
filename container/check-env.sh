@@ -5,6 +5,7 @@ set -euo pipefail
 # Docker exports the build argument, but linux-user QEMU interprets this name
 # as a request for --version instead of executing the supplied program.
 unset QEMU_VERSION
+bash "$(dirname "$0")/check-qemu.sh"
 
 for tool in \
     git git-lfs curl wget tar unzip file perl python3 javac jar go \

@@ -50,7 +50,7 @@ Axvisor special contexts --------> ax_std::os::arceos::sync
 - `ax-sync` 只依赖基础 crate；所有 OS 能力通过隐藏 provider ABI 请求。
 - `ax-runtime` 同时依赖 `ax-task` 与 `ax-sync`：它从 `ax-task::sync::api` 重导原生锁，
   并用 `ax-task::sync::bridge` 实现 `ax-sync` provider。
-- Starry kernel 只从 `crate::sync` 导入锁；`crate::sync` 只聚合
+- Starry 内核的常规业务代码从 `crate::sync` 导入锁。`crate::sync` 只聚合
   `ax-runtime::sync` 与少量语义明确的 wrapper。文件系统拥有的 `FsContext` 使用
   `ax-fs-ng::Mutex`，与 OS 原生 `crate::sync::Mutex` 用模块路径区分来源。
 - ArceOS API、POSIX API、`ax-std` 和 `axlibc` 使用 `ax-runtime::sync`。
@@ -190,13 +190,34 @@ POSIX pthread 因 C ABI 无法保存 Rust guard，只能经专用 wrapper 泄漏
 
 | 名称 | 阻塞类别 | 内部所有者 |
 | --- | --- | --- |
-| `Mutex` / `MutexBackend` | 可睡眠互斥 | native PI 算法或所属 `std` 实现 |
-| `RwSemaphore` / `RwSemaphoreBackend` | 可睡眠读写 | native 任务同步 |
+| `Mutex` | 可睡眠互斥 | native PI 算法或所属 `std` 实现 |
+| `RwSemaphore` | 可睡眠读写 | native 任务同步 |
 | `RtSpinLock` / `RtSpinRwLock` | 竞争可睡眠，持锁约束迁移 | native RT 锁 |
 | `RawSpinLock` / `RawSpinRwLock` | 获取与持有不可睡眠 | native raw 算法与 portable provider |
 | `LocalLock` | 当前 CPU 本地状态保护 | native 本地同步 |
 
-`IrqMutex`、`IrqSafeMutex`、`NoPreemptMutex`、`SleepMutex`、`PiMutex` 和纯同义领域锁别名不再导出。无数据 IRQ-save 后端命名为 `RawSpinLockIrqSaveBackend`；外部 `lock_api` trait 保持原名。external 固定布局使用 `MutexStorage`，内部 `PiMutexCore` 等真实 PI 算法名称继续说明算法职责。
+`IrqMutex`、`IrqSafeMutex`、`NoPreemptMutex`、`SleepMutex`、`PiMutex` 和纯同义领域锁别名不再导出。`MutexBackend` 和 `RwSemaphoreBackend` 是实现细节。跨层固定布局仍由 `MutexStorage` 承载。
+
+### 5.4 原生守卫与第三方接入
+
+项目代码按调用上下文选择上表的类型。普通内核代码使用 `ax-task::sync`，需要跨内核运行的组件可使用 `ax-sync` 接口。守卫与加锁任务绑定。只有 pthread 这类分离加锁和解锁的接口才移交守卫的释放责任，解锁前检查所有权。
+
+| 原有调用 | 迁移入口 |
+| --- | --- |
+| `RwSemaphore::const_new(RwSemaphoreBackend::new(), data)` | `RwSemaphore::new(data)`，初始化位置决定锁类 |
+| `InterruptibleMutexExt`、`TimedMutexExt`、`LockdepMutexExt` | 删除扩展 trait 导入，直接调用 `lock_interruptible`、`lock_until`、`lock_nested` 等固有方法 |
+| `unsafe { lock.raw() }.is_owned_by_current()` | `lock.is_owned_by_current()`，查询不改变所有权 |
+| `ax-sync/lock-api` 与通用 IRQ 后端 | 删除该功能开关，逐个检查第三方调用上下文和嵌套关系 |
+
+第三方库要求 `lock_api::RawMutex`，且所有调用都允许睡眠时，传入 `ax-lock-api` 的 `SleepingMutexAdapter<C>`。它把获取、等待、优先级继承和释放交给 `ax_sync::Mutex<()>`。库使用 `RawMutex::INIT` 创建实例，无法从该常量获得各角色的初始化位置。因此每个角色在独立位置实现 `MutexClass::SITE = Location::caller()`。同一角色的实例共享锁类。若两个角色需要嵌套，库必须能分别传入类型或提供显式构造入口。
+
+陷阱回调不能睡眠。Starry 在私有模块 `compat::probe_locks` 分别为 kprobe 和 eBPF 提供 `KprobeLock`、`BpfMapLock`。它们只共用原生 `RawSpinLockIrqSaveBackend` 的获取和释放协议。单核也保留互斥状态，只有获取成功才能存入本次 IRQ 和抢占状态。外层守卫仍存活时，失败的尝试必须恢复进入这次尝试时的状态。新库需要其他语义时，在集成层单独适配并登记到根清单的 `workspace.metadata.axbuild.sync-lint`。
+
+### 5.5 文件系统和音频
+
+`rsext4` 的 `SharedInodes.entries` 在复制或扩容时可能分配内存，写者使用睡眠互斥锁。`InodeCacheReader::try_get` 只尝试一次，遇到竞争、事务暂停、退役或缺失立即返回 `None`。慢路径由调用方串行查找。设备读写和修改回调在守卫释放后执行。独立宿主工具可启用 `std`，裸机需提供 `ax-sync` 的睡眠锁运行时。
+
+音频驱动通过 `rdif_audio::locking::AudioLocks` 选择平台提供的 `TaskMutex`。调度器就绪后，`ax-driver` 使用 `PlatformAudioLocks` 为控制和数据任务提供睡眠锁。IRQ 回调仅确认硬件事件和发布通知。关闭时先停止事件来源，再在任务上下文释放队列与 DMA 资源。
 
 ## 6. Lockdep 所有权
 
@@ -207,12 +228,20 @@ metadata，provider 将其借用为 ax-task 的 external lock class view。
 spin、rwlock 和 PI mutex 共享同一张图：
 
 - raw 获取标记 `sleep_forbidden=true`，mutex 与 RT 锁的可睡眠竞争按实际上下文记录；
-- 获取前检查递归和反向可达路径，成功后再提交依赖边；
+- 可能等待的请求在同一次图锁保护下检查并记录依赖，获取成功后才登记持有者。中断或超时保留曾经可能发生的等待关系，不留下持锁记录。
 - release 校验 task held-lock 栈顶与实例地址；
 - read、write、exclusive 和 subclass 是明确的 typed mode；
 - raw read 跨 task 的特殊路径只能由专用 wrapper 使用。
 
-lockdep 被关闭时 trace API 是 no-op，但锁算法和执行上下文不改变。
+### 6.1 读写锁的等待关系
+
+对应 Linux v7.1 的 `kernel/locking/rwsem.c` 和 `kernel/locking/rwbase_rt.c`，`Admission` 只在读者登记期间持有 PI 互斥锁，`RwSemaphoreReadGuard` 从登记成功到析构始终是共享持有者。写者先阻止新读者，再等待已有读者退出。最后一名读者在内部锁外唤醒写者。读者没有唯一的 PI 接收者。
+
+`HeldLockKind::blockers` 按 Linux `Documentation/locking/lockdep-design.rst` 的强路径规则选择可能阻塞请求的持有者。原始读锁允许递归，读请求只会等待写者。信号量读者可能被排队的写者挡住，因此不能假定递归读取安全。每个类分别保存独占和共享两种节点，启用 lockdep 时可达性位图从 128 KiB 增至 512 KiB，锁类上限仍为 1024。
+
+### 6.2 非阻塞尝试
+
+`try_lock`、`try_read` 和 `try_write` 失败时不登记持有者或等待边。成功时只登记持有者，后续阻塞获取仍可从该持有者产生依赖。这样既能允许反向尝试，又能捕获成功尝试之后发生的真实等待环。关闭 lockdep 时不分配依赖图，锁算法和上下文约束保持不变。
 
 ## 7. Host test 与 provider 选择
 
@@ -233,14 +262,16 @@ provider。未链接 provider 的独立 wrapper 测试只验证布局、RAII 类
 
 - OS 无关组件使用 `ax-sync`；可以阻塞的状态使用 PI mutex，IRQ/短临界区使用明确的
   spin 获取策略。
-- StarryOS 只使用 `crate::sync`，不能直接依赖 `ax-sync` 或穿透 `ax-task::sync::bridge`。
+- StarryOS 常规路径使用 `crate::sync`。第三方探针的私有适配见第 5.4 节。
+  DRM 的宿主测试使用 `ax-sync` 的宿主提供方。业务代码不能穿透 `ax-task::sync::bridge`。
 - `ax-std`、ArceOS API 和 POSIX API 只使用 `ax-runtime::sync`。
 - Axvisor 普通路径使用 `std::sync`，特殊路径使用 `ax_std::os::arceos::sync`。
 - OS facade 不能导出 `bridge`；external-layout API 保持 `#[doc(hidden)]`。
 - 新增依赖、源码导入、provider 实现或 host 配置时，必须按本节约束进行架构评审，
   通过 `cargo metadata`、分层契约测试和三 OS 构建/运行矩阵证明实际组合；不恢复已下线的
   专用全仓扫描器。
-- `sync-lint` 只检查高置信度的原子发布/观察顺序，不是锁分层审计的替代品。
+- [`sync-lint`](../docs/build/sync_lint.md) 检查原子发布与观察顺序，也核对第三方锁依赖、适配文件和类型。
+  它不展开任意宏或跨文件推导类型，审查时仍需沿调用链核实上下文与锁序。
 
 不能用 allowlist 掩盖未完成的普通迁移。依赖环例外必须是路径级、原因明确、可由依赖图
 复核的最小集合。

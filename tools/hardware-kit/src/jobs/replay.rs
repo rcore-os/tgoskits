@@ -116,6 +116,10 @@ pub(crate) fn replay(ws: &Workspace, parent_id: Uuid) -> Result<Value> {
     let mut launch = load(parent.join("project.launch.json"))?;
     let project = &mut launch["project"];
     ensure!(
+        project["profile"] != "ubuntu-desktop",
+        "请从实验重新启动 Ubuntu 桌面"
+    );
+    ensure!(
         project["workspace"] == ws.id.to_string() && project["run_id"] == parent_id.to_string(),
         "旧工作区运行需要重新构建"
     );

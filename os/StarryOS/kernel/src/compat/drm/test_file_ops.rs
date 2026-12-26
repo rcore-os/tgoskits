@@ -7,7 +7,7 @@ use core::{
     sync::atomic::{AtomicI32, Ordering},
 };
 
-use spin::{Mutex, MutexGuard};
+use ax_sync::{Mutex, MutexGuard};
 
 use crate::compat::drm::{
     runtime::config::is_err,

@@ -15,7 +15,10 @@ use crate::sync::context::IrqSaveGuard;
 const MAX_LOCK_CLASSES: usize = 1024;
 const MAX_HELD_LOCKS: usize = 32;
 const MAX_HELD_LOCK_SNAPSHOT: usize = MAX_HELD_LOCKS;
-const WORDS_PER_ROW: usize = MAX_LOCK_CLASSES.div_ceil(64);
+// Two possible holders for each class. A recursive read request can
+// wait on a writer only; all other requests can also wait on a reader.
+const HOLDER_NODES: usize = 2 * MAX_LOCK_CLASSES;
+const WORDS_PER_ROW: usize = HOLDER_NODES.div_ceil(64);
 const LOCK_SUBCLASS_BITS: usize = 3;
 const LOCK_SUBCLASS_MASK: usize = (1 << LOCK_SUBCLASS_BITS) - 1;
 
@@ -26,18 +29,29 @@ pub const DEFAULT_LOCK_SUBCLASS: LockSubclass = 0;
 pub enum HeldLockKind {
     Spin,
     SpinRwLock,
+    SpinRead,
+    RwsemRead,
+    RwsemWrite,
     Mutex,
     Other,
 }
 
 impl HeldLockKind {
-    fn from_label(label: &'static str) -> Self {
-        match label {
-            "spin" | "spin lock" => Self::Spin,
-            "spin-rwlock" | "spin rwlock" => Self::SpinRwLock,
-            "mutex" => Self::Mutex,
-            _ => Self::Other,
-        }
+    fn shared(self) -> bool {
+        matches!(self, Self::SpinRead | Self::RwsemRead)
+    }
+
+    fn holder(self, class: u32) -> u32 {
+        class * 2 + u32::from(self.shared())
+    }
+
+    // Linux lockdep's strong-path rule: an S -> R join cannot block.
+    // A semaphore reader may wait behind a queued writer, unlike a raw
+    // spin reader. Exclusive-only classes have no reader node to visit.
+    fn blockers(self, class: u32) -> core::ops::RangeInclusive<u32> {
+        let writer = class * 2;
+        let both = matches!(self, Self::SpinRwLock | Self::RwsemRead | Self::RwsemWrite);
+        writer..=writer + u32::from(both)
     }
 }
 
@@ -46,6 +60,9 @@ impl fmt::Display for HeldLockKind {
         match self {
             Self::Spin => f.write_str("spin"),
             Self::SpinRwLock => f.write_str("spin-rwlock"),
+            Self::SpinRead => f.write_str("spin-rwlock-read"),
+            Self::RwsemRead => f.write_str("rwsem-read"),
+            Self::RwsemWrite => f.write_str("rwsem-write"),
             Self::Mutex => f.write_str("mutex"),
             Self::Other => f.write_str("other"),
         }
@@ -114,14 +131,11 @@ impl HeldLockStack {
         self.entries[..self.depth].iter().copied()
     }
 
-    // The live held-lock stack must preserve exact acquisition state; callers
-    // use this for checks, but push/pop must not silently deduplicate entries.
-    pub fn contains_addr(&self, addr: usize) -> bool {
-        self.iter().any(|held| held.addr == addr)
-    }
-
     pub fn push(&mut self, held: HeldLock) {
-        if self.contains_addr(held.addr) {
+        if self
+            .iter()
+            .any(|entry| entry.addr == held.addr && !(entry.kind.shared() && held.kind.shared()))
+        {
             lockdep_fatal(format_args!(
                 "lockdep: duplicate held lock push while acquiring {:?}; stack {:?}",
                 held, self
@@ -375,13 +389,7 @@ pub(crate) struct PreparedAcquire<'map> {
     addr: usize,
     kind: HeldLockKind,
     sleep_forbidden: bool,
-    blocking: Option<BlockingAcquire>,
-}
-
-#[derive(Clone, Copy)]
-struct BlockingAcquire {
-    class_id: u32,
-    held_before: HeldLockSnapshot,
+    blocking_class: Option<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -440,13 +448,13 @@ impl ClassRegistry {
 }
 
 struct LockGraph {
-    reachability: [[u64; WORDS_PER_ROW]; MAX_LOCK_CLASSES],
+    reachability: [[u64; WORDS_PER_ROW]; HOLDER_NODES],
 }
 
 impl LockGraph {
     const fn new() -> Self {
         Self {
-            reachability: [[0; WORDS_PER_ROW]; MAX_LOCK_CLASSES],
+            reachability: [[0; WORDS_PER_ROW]; HOLDER_NODES],
         }
     }
 
@@ -461,18 +469,15 @@ impl LockGraph {
     }
 
     fn add_order(&mut self, before: u32, after: u32, max_id: u32) {
-        if before as usize >= MAX_LOCK_CLASSES || after as usize >= MAX_LOCK_CLASSES {
-            lockdep_fatal(format_args!(
-                "lockdep: invalid class edge {} -> {} exceeds maximum tracked lock classes ({})",
-                before, after, MAX_LOCK_CLASSES
-            ));
+        if self.reaches(before, after) {
+            return;
         }
         let mut closure = self.reachability[after as usize];
         let word = (after as usize) / 64;
         let bit = (after as usize) % 64;
         closure[word] |= 1u64 << bit;
 
-        for row in 1..max_id {
+        for row in 2..max_id * 2 {
             if row == before || self.reaches(row, before) {
                 for (slot, extra) in self.reachability[row as usize].iter_mut().zip(closure) {
                     *slot |= extra;
@@ -486,26 +491,37 @@ impl LockGraph {
         held_locks: &HeldLockSnapshot,
         addr: usize,
         class_id: u32,
+        kind: HeldLockKind,
     ) -> Result<(), LockdepCheckError> {
-        if held_locks.contains_addr(addr) {
+        if held_locks
+            .iter()
+            .any(|held| held.addr == addr && !(kind == HeldLockKind::SpinRead && held.kind == kind))
+        {
             return Err(LockdepCheckError::Recursive);
         }
 
         for held in held_locks.iter() {
-            if self.reaches(class_id, held.class_id) {
+            if self.inverts(kind, class_id, held) {
                 return Err(LockdepCheckError::OrderInversion);
             }
         }
         Ok(())
     }
 
-    fn record_edges(&mut self, held_before: &HeldLockSnapshot, class_id: u32) {
+    fn inverts(&self, kind: HeldLockKind, class_id: u32, held: HeldLock) -> bool {
+        kind.blockers(class_id)
+            .any(|node| self.reaches(node, held.kind.holder(held.class_id)))
+    }
+
+    fn record_edges(&mut self, held_before: &HeldLockSnapshot, class_id: u32, kind: HeldLockKind) {
         let max_id = NEXT_CLASS_ID
             .load(Ordering::Acquire)
             .min(MAX_LOCK_CLASSES as u32);
 
         for held in held_before.iter() {
-            self.add_order(held.class_id, class_id, max_id);
+            for blocker in kind.blockers(class_id) {
+                self.add_order(held.kind.holder(held.class_id), blocker, max_id);
+            }
         }
     }
 }
@@ -731,7 +747,7 @@ pub fn current_task_held_lock_snapshot() -> HeldLockSnapshot {
 
 pub(crate) fn prepare_acquire<'map>(
     map: LockdepMapView<'map>,
-    lock_kind: &'static str,
+    lock_kind: HeldLockKind,
     addr: usize,
     caller: &'static Location<'static>,
     subclass: LockSubclass,
@@ -740,33 +756,35 @@ pub(crate) fn prepare_acquire<'map>(
 ) -> PreparedAcquire<'map> {
     // Only blocking requests can wait. For trylocks, defer even class
     // registration until the physical acquisition succeeds.
-    let blocking = (!is_try).then(|| {
+    let blocking_class = (!is_try).then(|| {
         let held_before = current_task_held_lock_snapshot();
         let state = ensure_class(map, caller, subclass);
-        if let Err(err) =
-            with_graph(|graph| graph.check_can_acquire(&held_before, addr, state.class_id))
-        {
+        // Publish the possible wait before entering the physical lock. Two
+        // CPUs attempting the first ABBA must see one another even if neither
+        // ever acquires its second lock. Cancellation leaves no held entry.
+        if let Err(err) = with_graph(|graph| {
+            graph.check_can_acquire(&held_before, addr, state.class_id, lock_kind)?;
+            graph.record_edges(&held_before, state.class_id, lock_kind);
+            Ok(())
+        }) {
             fatal_on_lockdep_error(err, lock_kind, state, addr, &held_before);
         }
-        BlockingAcquire {
-            class_id: state.class_id,
-            held_before,
-        }
+        state.class_id
     });
     PreparedAcquire {
         map,
         subclass,
         caller,
         addr,
-        kind: HeldLockKind::from_label(lock_kind),
+        kind: lock_kind,
         sleep_forbidden,
-        blocking,
+        blocking_class,
     }
 }
 
 fn fatal_on_lockdep_error(
     err: LockdepCheckError,
-    lock_kind: &str,
+    lock_kind: HeldLockKind,
     state: LockdepState,
     addr: usize,
     held_before: &HeldLockSnapshot,
@@ -801,7 +819,7 @@ fn fatal_on_lockdep_error(
         LockdepCheckError::OrderInversion => {
             let (held_index, held) = conflicting_held_lock(
                 held_before,
-                |held| with_graph(|graph| graph.reaches(requested_class, held.class_id)),
+                |held| with_graph(|graph| graph.inverts(lock_kind, requested_class, held)),
                 "lockdep: order inversion without held lock snapshot",
             );
             lockdep_fatal(format_args!(
@@ -845,13 +863,9 @@ fn conflicting_held_lock(
 }
 
 pub(crate) fn finish_acquire_task(prepared: &PreparedAcquire<'_>) {
-    let class_id = match &prepared.blocking {
-        Some(checked) => {
-            with_graph(|graph| graph.record_edges(&checked.held_before, checked.class_id));
-            checked.class_id
-        }
-        None => ensure_class(prepared.map, prepared.caller, prepared.subclass).class_id,
-    };
+    let class_id = prepared
+        .blocking_class
+        .unwrap_or_else(|| ensure_class(prepared.map, prepared.caller, prepared.subclass).class_id);
     // Later blocking acquisitions must still see every successful trylock.
     push_current_task_held_lock(HeldLock {
         class_id,

@@ -8,7 +8,7 @@ use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use ax_memory_addr::{PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
 use ax_runtime::{
     hal::{paging::MappingFlags, time::wall_time},
-    task::sync::{RtSpinLock, RwSemaphore, RwSemaphoreBackend},
+    task::sync::{RtSpinLock, RwSemaphore},
 };
 use bytemuck::AnyBitPattern;
 use linux_raw_sys::general::*;
@@ -429,11 +429,7 @@ impl ShmManager {
 /// Lock order: MM mutex -> sleeping registry semaphore -> segment RT lock.
 /// Never enter MM, copy user memory or wait for another lock under the
 /// segment lock. No IPC lock spans map or unmap.
-///
-/// Construct the PI gate here so lockdep sees the registry's initialization
-/// site, instead of the shared lock_api RawRwLock::INIT constant.
-pub(crate) static SHM_MANAGER: RwSemaphore<ShmManager> =
-    RwSemaphore::const_new(RwSemaphoreBackend::new(), ShmManager::new());
+pub(crate) static SHM_MANAGER: RwSemaphore<ShmManager> = RwSemaphore::new(ShmManager::new());
 
 /// Serialize address lookup, unmap and detach against address reuse. Like
 /// Linux shmdt, use the existing mapping even after an IPC namespace switch.

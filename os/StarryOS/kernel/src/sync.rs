@@ -9,9 +9,8 @@
 use alloc::vec::Vec;
 
 pub(crate) use ax_runtime::task::sync::{
-    InterruptibleMutexExt, LockdepMutexExt, Mutex, MutexGuard, PreemptGuard, PreemptIrqSaveGuard,
-    RawSpinLock, RawSpinLockGuard, RawSpinLockIrqSaveBackend, RawSpinLockIrqSaveGuard,
-    RawSpinRwLock,
+    Mutex, MutexGuard, PreemptGuard, PreemptIrqSaveGuard, RawSpinLock, RawSpinLockGuard,
+    RawSpinLockIrqSaveGuard, RawSpinRwLock,
 };
 
 /// Ensures that an IRQ-protected vector can accept `additional` elements

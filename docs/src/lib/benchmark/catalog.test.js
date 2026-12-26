@@ -38,7 +38,7 @@ const checks = [
     id: 'test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem-benchmark',
     name: 'Board OrangePi 5 Plus · IVSHMEM Linux-Zephyr roundtrip',
     runner: 'board',
-    suites: [{kind: 'axvisor-board', board: 'orangepi-5-plus-ivshmem-benchmark'}],
+    suites: [{kind: 'axvisor-board', board: 'orangepi-5-plus', cases: ['board-orangepi-5-plus/ivshmem-benchmark']}],
   },
   {
     id: 'test-axvisor-self-hosted-board-orangepi-5-plus-vcpu-perf',

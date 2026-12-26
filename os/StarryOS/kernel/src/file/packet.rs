@@ -187,11 +187,22 @@ impl PacketSocket {
         Ok(read)
     }
 
-    pub fn recv_packet(&self, dst: &mut IoDst) -> crate::StarryResult<(usize, SockAddrLl)> {
+    /// Receives one datagram into `dst`.
+    ///
+    /// `call_nonblocking` carries the per-call `MSG_DONTWAIT` request. Recv
+    /// flags apply to the call, so the poll gate is the fd's `O_NONBLOCK`
+    /// **or** the call's `MSG_DONTWAIT` — the same split Linux applies in
+    /// `___sys_recvmsg`, which passes the call's flags straight to the family
+    /// `recvmsg` (`net/socket.c`).
+    pub fn recv_packet(
+        &self,
+        dst: &mut IoDst,
+        call_nonblocking: bool,
+    ) -> crate::StarryResult<(usize, SockAddrLl)> {
         let task = current_user_task();
         block_on_user(
             &task,
-            poll_io(self, IoEvents::IN, self.nonblocking(), || {
+            poll_io(self, IoEvents::IN, self.nonblocking() || call_nonblocking, || {
                 let (data, from) = {
                     let mut state = self.state.lock();
                     state.pending.take().ok_or(crate::StarryError::WouldBlock)?

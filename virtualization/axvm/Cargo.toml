@@ -62,6 +62,7 @@ tls = ["ax-std/tls", "cpu-local/tls"]
 
 [dependencies]
 ax-block.workspace = true
+rdif-cpufreq.workspace = true
 axtest = { workspace = true, optional = true }
 log.workspace = true
 bit_field.workspace = true

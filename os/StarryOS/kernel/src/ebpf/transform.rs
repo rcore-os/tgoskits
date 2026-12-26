@@ -28,10 +28,10 @@ use kbpf_basic::{
 use rbpf::ebpf::Insn;
 
 use crate::{
+    compat::probe_locks::BpfMapLock,
     ebpf::map::BpfMap,
     file::get_file_like,
     mm::{VmBytes, VmBytesMut, vm_load_string, vm_load_string_nofault},
-    sync::RawSpinLockIrqSaveBackend,
 };
 
 /// Per-cpu variants implementation backed by a fixed-length `Vec<T>` of
@@ -127,7 +127,7 @@ impl<T: Send + Sync + Clone> PerCpuVariants<T> for PerCpuVariantsImpl<T> {
 pub struct EbpfKernelAuxiliary;
 
 impl KernelAuxiliaryOps for EbpfKernelAuxiliary {
-    type MapLock = RawSpinLockIrqSaveBackend;
+    type MapLock = BpfMapLock;
     fn get_unified_map_from_ptr<F, R>(ptr: *const u8, func: F) -> kbpf_basic::BpfResult<R>
     where
         F: FnOnce(&UnifiedMap<Self::MapLock>) -> kbpf_basic::BpfResult<R>,

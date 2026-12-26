@@ -9,7 +9,7 @@ sidebar_label: "Sync Lint"
 
 > “高置信度”意味着 sync-lint 故意保持保守：它只报告那些在常见同步原语（自旋等待、release/acquire 配对、混合排序）中几乎肯定是 bug 的模式，不做跨函数/跨 crate 的复杂推导，因此误报率低、可在 CI 上 `-D` 强制执行。
 
-## 三条规则
+## 原子操作检查
 
 | Rule | label | 触发条件 |
 |------|-------|----------|
@@ -19,7 +19,24 @@ sidebar_label: "Sync Lint"
 
 被判定为“同步意图”的变量来源包括：等待循环条件中读取的原子量、publish-then-notify 模式中的写目标、以及显式被 `core::sync::atomic` / `atomino` / 项目内 atomic 类型访问的表达式（详见 `parser.rs::atomic_accesses_in_expr` 及 `mark_sync_intent_expr`）。`MixedOrdering` 要求该变量同时被 Relaxed 和 Strong 两种方式访问，才会对 Relaxed 那次访问点报错。
 
+## 第三方锁适配边界
+
+TGOSKits 的内核和驱动使用项目原生锁。需要为第三方库实现 `lock_api::RawMutex` 时，普通任务上下文统一使用 `SleepingMutexAdapter`。探针回调可能在中断上下文执行，所以 kprobe 和 eBPF 分别使用专用的 `KprobeLock` 和 `BpfMapLock`，并在各自的集成代码内使用。
+
+此检查由工作区根 `Cargo.toml` 的 `[workspace.metadata.axbuild.sync-lint]` 显式启用。没有配置该节的工作区沿用原来的原子操作检查。配置包含两个字段。
+
+| 字段 | 作用 |
+|---|---|
+| `lock-adapters` | 从工作区相对 Rust 文件路径映射到允许实现 `RawMutex` 的具体类型名列表。空列表只允许该文件使用 `ax-lock-api` 接入第三方库，不能直接使用 `lock_api` 或实现适配器。空表表示没有例外。 |
+| `private-lock-types` | 禁止通过 `pub use` 或可见类型别名直接导出的后端类型名列表。 |
+
+`locks::Policy::load` 每次核对所有成员包的普通依赖，包括仅更改清单的增量检查。`spinning_top::Spinlock` 本身是 `lock_api::Mutex` 的别名，普通依赖中也禁止引入 `spinning_top`。未登记适配器的包直接依赖 `lock_api` 会失败。`LockCheck` 使用 Cargo 解析后的依赖名和别名检查选中的源文件，拒绝在适配文件以外直接访问 `lock_api`，拒绝未登记的 `RawMutex` 实现、`RawRwLock` 实现及外部 `spin::Mutex` 和 `spin::RwLock`。开发依赖和构建依赖不参与普通依赖匹配。使用项目的 `crate::spin` 模块不会触发第三方锁检查。
+
+`foreign_lock_boundary` 报告不能用原子操作的忽略注释关闭。检查不展开任意宏，也不做跨文件类型解析。审查新适配时仍需核实实际调用上下文、锁类、守卫归属和解锁后的中断状态。
+
 ## 架构概览
+
+原子操作检查和锁适配检查共享每个文件的语法树。启用锁适配策略后，`Policy` 将允许的路径和类型传给 `LockCheck`，两种检查都把违规位置交给同一报告入口。
 
 ```mermaid
 flowchart LR
@@ -44,6 +61,8 @@ flowchart LR
     end
 
     META --> SEL --> FILES
+    META --> POLICY["locks::Policy"] --> LC["LockCheck"]
+    PARSE --> LC --> FIND
     FILES --> PARSE --> VISIT
     VISIT --> BIND --> ACC
     ACC --> SUM
@@ -59,6 +78,7 @@ flowchart LR
 | `scripts/axbuild/src/cli/mod.rs` | `SyncLintArgs` 参数定义与命令分派 |
 | `scripts/axbuild/src/checks/sync_lint/mod.rs` | 检查入口、结果打印与退出码 |
 | `scripts/axbuild/src/checks/sync_lint/git.rs` | 通过 cargo metadata 枚举 workspace 包和 Rust 源文件；`--since` 增量选择 |
+| `scripts/axbuild/src/checks/sync_lint/locks.rs` | 读取工作区锁适配策略，检查依赖、源码路径、实现与导出 |
 | `scripts/axbuild/src/checks/sync_lint/parser.rs` | `syn` 语法分析与 `Analyzer` 访问者，产生 `Finding` |
 | `scripts/axbuild/src/checks/sync_lint/rules.rs` | 规则枚举、`AtomicAccess` / `AccessSummary` / `AnalysisResult` 数据模型 |
 | `scripts/axbuild/src/checks/sync_lint/tests.rs` | 每条规则的回归用例 |
@@ -110,7 +130,7 @@ struct Analyzer<'a> {
 
 `visit_item_macro` 特殊处理 `#[app]` 宏（ArceOS 的应用入口宏）：如果宏路径的最后一段是 `app`，则尝试把宏 token 解析为 `File` 并递归访问。这使得宏体内定义的函数和原子访问也能被分析。
 
-## 三条规则的检测算法
+## 原子操作的检测算法
 
 ### WaitCondition
 
@@ -188,7 +208,7 @@ while flag.load(Ordering::Acquire) {}    // Acquire 读
 
 每个 finding 输出 `path:line:column: <message> [<rule_label>]`，与 cargo/gcc 风格一致，便于 IDE 跳转。存在任何 finding 即 `bail!`，使 CI 失败。
 
-可以通过在触发行**前三行内**添加注释来抑制单条规则：
+原子操作检查允许在触发行**前三行内**添加具名注释来抑制单条规则。
 
 ```rust
 // sync-lint: ignore suspicious_relaxed_wait_condition
@@ -207,4 +227,4 @@ cargo xtask sync-lint
 cargo xtask sync-lint --since origin/dev
 ```
 
-> sync-lint 是语法层分析，不做跨函数数据流，因此只能识别**局部**可判定的可疑模式。对于真正复杂的同步（跨函数、跨 crate 的 happens-before 推理）仍需依赖 review 和 lockdep/运行时校验。它的设计目标是“零误报地挡住最常见的 Relaxed 误用”，而不是替代人工分析。
+> 跨函数或跨软件包的 happens-before 关系仍需结合代码审查、lockdep 和运行时测试验证。

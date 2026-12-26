@@ -1,8 +1,5 @@
 //! OS-independent non-sleeping lock wrappers.
 
-#[cfg(feature = "lock-api")]
-mod raw;
-
 use core::{
     cell::UnsafeCell,
     fmt,
@@ -12,8 +9,6 @@ use core::{
     sync::atomic::{AtomicBool, AtomicUsize},
 };
 
-#[cfg(feature = "lock-api")]
-pub use self::raw::*;
 use crate::{
     context::{PreemptIrqSaveState, PreemptState, RawState},
     interface::{
@@ -517,6 +512,7 @@ impl<T: Default> Default for RawSpinRwLock<T> {
 }
 
 impl<T> From<T> for RawSpinRwLock<T> {
+    #[track_caller]
     fn from(value: T) -> Self {
         Self::new(value)
     }

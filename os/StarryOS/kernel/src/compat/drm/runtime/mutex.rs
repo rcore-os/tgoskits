@@ -6,9 +6,7 @@
 use core::mem;
 
 #[cfg(any(not(test), axtest))]
-use ax_task::sync::{InterruptibleMutexExt, PiWaitError};
-#[cfg(any(not(test), axtest))]
-use lock_api::RawMutex;
+use ax_task::sync::PiWaitError;
 
 use crate::compat::drm::runtime::{
     signal,
@@ -22,6 +20,7 @@ pub type MutexGuard<'a> = ax_task::sync::MutexGuard<'a, ()>;
 
 impl Mutex {
     /// Creates an unlocked mutex for the active runtime.
+    #[track_caller]
     pub const fn new() -> Self {
         Self {
             inner: PiMutex::new(()),
@@ -30,21 +29,15 @@ impl Mutex {
 
     /// Acquires this mutex and returns a scoped guard.
     #[cfg(any(not(test), axtest))]
+    #[track_caller]
     pub fn lock(&self) -> MutexGuard<'_> {
         self.inner.lock()
-    }
-
-    #[cfg(any(not(test), axtest))]
-    fn raw(&self) -> &ax_task::sync::MutexBackend {
-        // SAFETY: `PiMutex::raw` is used only for the matching ABI operation;
-        // the returned backend does not outlive this mutex.
-        unsafe { self.inner.raw() }
     }
 }
 
 /// Releases a scoped host lock before waking any blocked acquisitions.
 #[cfg(all(test, not(axtest)))]
-pub struct MutexGuard<'a>(Option<spin::MutexGuard<'a, ()>>);
+pub struct MutexGuard<'a>(Option<ax_sync::MutexGuard<'a, ()>>);
 
 #[cfg(all(test, not(axtest)))]
 impl Drop for MutexGuard<'_> {
@@ -57,6 +50,7 @@ impl Drop for MutexGuard<'_> {
 #[cfg(all(test, not(axtest)))]
 impl Mutex {
     /// Acquires this mutex and returns a scoped guard.
+    #[track_caller]
     pub fn lock(&self) -> MutexGuard<'_> {
         self.lock_host(|| false)
             .expect("non-interruptible host mutex acquisition")
@@ -78,6 +72,7 @@ impl Mutex {
 }
 
 impl Default for Mutex {
+    #[track_caller]
     fn default() -> Self {
         Self::new()
     }
@@ -86,6 +81,7 @@ impl Default for Mutex {
 /// # Safety
 /// The caller exclusively owns writable mutex storage which has not been
 /// published to another task.
+#[track_caller]
 pub unsafe fn mutex_init(mutex: *mut Mutex) {
     // SAFETY: initialization is exclusive and replaces the old private state.
     unsafe { mutex.write(Mutex::new()) };
@@ -93,25 +89,19 @@ pub unsafe fn mutex_init(mutex: *mut Mutex) {
 
 /// # Safety
 /// `mutex` points to a live initialized mutex.
+#[track_caller]
 pub unsafe fn mutex_trylock(mutex: *const Mutex) -> bool {
-    #[cfg(any(not(test), axtest))]
-    {
-        // SAFETY: the caller retains the mutex during the non-blocking attempt.
-        unsafe { (*mutex).raw() }.try_lock()
-    }
-    #[cfg(all(test, not(axtest)))]
-    {
-        // SAFETY: the initialized mutex remains live across acquisition.
-        let Some(guard) = (unsafe { &*mutex }).inner.try_lock() else {
-            return false;
-        };
-        mem::forget(guard);
-        true
-    }
+    // SAFETY: The caller keeps the initialized lock alive until unlock.
+    let Some(guard) = (unsafe { &*mutex }).inner.try_lock() else {
+        return false;
+    };
+    mem::forget(guard);
+    true
 }
 
 /// # Safety
 /// `mutex` points to a live initialized mutex and the caller may block.
+#[track_caller]
 pub unsafe fn mutex_lock(mutex: *const Mutex) {
     // SAFETY: the caller retains the lock for the matching unlock.
     let guard = unsafe { &*mutex }.lock();
@@ -120,6 +110,7 @@ pub unsafe fn mutex_lock(mutex: *const Mutex) {
 
 /// # Safety
 /// `mutex` points to a live initialized mutex and the caller may block.
+#[track_caller]
 pub unsafe fn mutex_lock_interruptible(mutex: *const Mutex) -> i32 {
     #[cfg(any(not(test), axtest))]
     {
@@ -154,34 +145,18 @@ pub unsafe fn mutex_lock_interruptible(mutex: *const Mutex) -> i32 {
 /// # Safety
 /// `mutex` points to a live initialized mutex held by the current task.
 pub unsafe fn mutex_unlock(mutex: *const Mutex) {
-    #[cfg(any(not(test), axtest))]
-    // SAFETY: this is the matching raw release for `mutex_lock`; no guard is
-    // constructed or dropped after the raw unlock.
-    unsafe {
-        <ax_task::sync::MutexBackend as lock_api::RawMutex>::unlock((*mutex).raw())
-    };
+    // SAFETY: The current task owns exactly one deliberately forgotten
+    // ABI guard. No live scoped guard or data borrow survives this release.
+    unsafe { (*mutex).inner.force_unlock() };
     #[cfg(all(test, not(axtest)))]
-    {
-        // SAFETY: the current task owns the leaked ABI acquisition and no
-        // scoped guard will release it later.
-        unsafe { (*mutex).inner.force_unlock() };
-        host_wake_all();
-    }
+    host_wake_all();
 }
 
 /// # Safety
 /// `mutex` points to a live initialized mutex.
 pub unsafe fn mutex_is_locked(mutex: *const Mutex) -> bool {
-    #[cfg(any(not(test), axtest))]
-    {
-        // SAFETY: diagnostic snapshot of a live lock.
-        unsafe { (*mutex).raw() }.is_locked()
-    }
-    #[cfg(all(test, not(axtest)))]
-    {
-        // SAFETY: the initialized mutex remains live during this observation.
-        unsafe { (*mutex).inner.is_locked() }
-    }
+    // SAFETY: The initialized mutex remains live during the snapshot.
+    unsafe { (*mutex).inner.is_locked() }
 }
 
 #[cfg(all(test, not(axtest)))]

@@ -198,14 +198,14 @@ Socket 数据面用例从 StarryOS 用户态调用真实 syscall，覆盖连接�
 
 | 测试 | 位置 | 覆盖点 |
 | --- | --- | --- |
-| `syscall-test-socket-dataplane` | `test-suit/starryos/qemu/standard/system/network` | Unix 抽象地址按 socket 类型连接及投递，`sendto`、`recvfrom`、`sendmsg` |
 | LTP `socket01`、`socketpair02` | `test-suit/starryos/qemu/standard/system/ltp` | 套接字创建、类型错误和 Unix socketpair 参数 |
 | LTP `recvmsg02` | `test-suit/starryos/qemu/standard/system/ltp` | IPv6 UDP 的 `recvmsg(MSG_PEEK)` 返回非负值 |
 | LTP `epoll_wait01` | `test-suit/starryos/qemu/standard/system/ltp` | pipe LT 读写就绪、fd 与事件位；不承接原 TCP send 后对端 EPOLLET 通知 |
 | `test-tcp-napi-runtime` | `test-suit/starryos/qemu/standard/system/test-tcp-napi-runtime` | blocking/nonblocking connect+accept、send/recv、poll/epoll、peer close、socket wait 的 signal/EINTR |
 | `ip-mtu-discover-udp-flush` | `test-suit/starryos/qemu/standard/system/network` | `IP_MTU_DISCOVER` 读回和 UDP send 后立即 close 的交付 |
-| `syscall-test-so-reuseport` | `test-suit/starryos/qemu/standard/system/network` | TCP/UDP `SO_REUSEPORT` 共同绑定边界 |
 | `c-regression-test-icmp-ping-socket` | `test-suit/starryos/qemu/standard/system/network` | IPv4 ICMP ping datagram socket |
+
+原 `syscall-test-socket-dataplane` 和 `syscall-test-so-reuseport` 已退出，未被 LTP 接管的断言见 `scripts/test/ltp-syscalls/migration.csv`。
 
 Socket 数据面表覆盖真实 syscall 到 smoltcp 的主路径，但不检查管理接口是否读取同一控制面。下一节通过 ioctl、netlink 与 procfs 补充这些只读和运行期更新视图。
 
@@ -240,8 +240,8 @@ AF_PACKET 测试关注接口选择、二层地址和 frame 收发，与普通 `S
 | --- | --- | --- |
 | `packet-arping` | `test-suit/starryos/qemu/standard/system/network` | `AF_PACKET` bind、`SIOCGIFINDEX`、`RTM_GETLINK` 一致性、模拟 gateway ARP reply |
 
-Unix 辅助数据回归包括 `socket-timestamp` 和 `test-unix-scm-rights`，均位于
-`test-suit/starryos/qemu/standard/system/`。原 `test-unix-msg-peek` 和
+Unix 辅助数据回归包括 `test-unix-scm-rights`，位于
+`test-suit/starryos/qemu/standard/system/`。原 `socket-timestamp` 已退出，时间戳投递和读取断言未被 LTP 接管。原 `test-unix-msg-peek` 和
 `test-unix-cmsg-byte-marks` 迁移到 LTP `recvmsg02`。该用例验证 IPv6 UDP 的
 `MSG_PEEK` 调用返回非负值。原来的 Unix 消息内容、流字节偏移和辅助数据断言随原程序退出。
 原 `bugfix-unix-passcred` 已部分迁移到 LTP `getsockopt02`，只承接 `SO_PEERCRED` 的

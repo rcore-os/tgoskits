@@ -96,7 +96,6 @@ pub mod task {
         pub type RtPriority;
         pub type SchedulePolicy;
         pub type AxCpuMask;
-        pub type MutexBackend;
     }
 
     define_api! {

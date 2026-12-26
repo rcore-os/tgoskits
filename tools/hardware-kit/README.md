@@ -49,7 +49,7 @@ studio="${XDG_DATA_HOME:-$HOME/.local/share}/tgos-studio/current/tg-studio"
 "$studio" experiment show starry-shell
 ```
 
-新建的 StarryOS QEMU 实验使用 `starry defconfig <预设> --output` 将原生构建配置导出到实验目录。运行参数来自系统模板，保留磁盘隔离，关闭串口断言和测试超时。实验的构建和启动不会改写工作区默认选择。已有实验按各自配置运行。
+新建的 StarryOS 基础 QEMU 实验使用 `starry defconfig <预设> --output` 将原生构建配置导出到实验目录。运行参数来自系统模板，保留磁盘隔离，关闭串口断言和测试超时。实验的构建和启动不会改写工作区默认选择。已有实验按各自配置运行。
 
 点击「运行」或执行 `"$studio" hardware execute -- experiment run starry-shell` 启动会话。需要自动验证时，单独创建应用测试。
 
@@ -59,6 +59,36 @@ studio="${XDG_DATA_HOME:-$HOME/.local/share}/tgos-studio/current/tg-studio"
 ```
 
 这个测试会执行 `/usr/bin/rust-hello`，匹配 `TEST PASSED` 后结束。开发流程参见 [Studio 技能](../../.agents/skills/studio/SKILL.md)。实体板使用单次实验的 `--server` 和 `--board-type`，远程地址不含凭据。
+
+### 1.3 体验 Ubuntu Desktop
+
+在 x86_64 Linux 主机上准备 KVM、QEMU、qemu-img 和 [Ubuntu 系统盘](../../apps/starry/ubuntu-desktop/README.md)。首次运行 `cargo xtask studio prepare --with-ostool`，Studio 会按工作区指定的版本安装 ostool。已有旧版运行包时执行 `cargo xtask studio upgrade --with-ostool`。确认没有正在使用的设备后再重启本地服务和 Studio，用 `cargo xtask hardware doctor --json` 检查返回的 `manual_desktop_v1` 能力。
+
+在「实验」选择 StarryOS 下的「Ubuntu Desktop」，创建后点「运行」。也可以用命令行启动。
+
+```sh
+studio="${XDG_DATA_HOME:-$HOME/.local/share}/tgos-studio/current/tg-studio"
+"$studio" experiment create desktop --os starry --preset ubuntu-desktop
+"$studio" hardware execute -- experiment run desktop
+```
+
+进入控制台，看到登录页后点「接管输入」。启动命令成功代表提交完成，桌面仍需等待系统启动。系统盘来自 `UBUNTU_DESKTOP_DIR` 下的 `vm/rootfs.raw`，默认与准备脚本一致。每次启动使用单独的 qcow2 写入层，**停止后本次写入会丢弃**。请勿在运行期间替换或修改底盘。桌面内核单独构建到 `target/studio-desktop`，避免普通 Shell 构建覆盖桌面驱动配置。
+
+#### 选择画面传输
+
+默认通过 SSH 传输增量画面和输入。宿主 GPU 可用时，在首次启动工作台和设备服务前配置渲染节点。需要启用 WebRTC 时，再将 `OSTOOL_RTC_IP` 设为用户指定的宿主内网 IPv4 地址。建议另建服务目录，避免复用已启动的旧服务或影响其他工作区。
+
+```sh
+export OSTOOL_SERVICE_DIR="$(mktemp -d)"
+export OSTOOL_RENDER_NODE=/dev/dri/renderD128
+# 可选，请换成已授权的本机内网地址
+export OSTOOL_RTC_IP=192.168.1.10
+"$studio" studio start --json >/dev/null
+```
+
+- 「自动」尝试 WebRTC。需要 FFmpeg 支持 H.264 VAAPI 编码，浏览器能直接访问指定地址的临时 UDP 端口。SSH 处理网页、协商和输入。连接失败或画面停滞时自动回到无损 VNC。
+- 「无损」只使用 SSH 中的 noVNC 增量画面，适合读代码和打字。旧设备服务仍可用 PNG 快照。
+- 渲染节点供 QEMU 的 EGL 显示和 FFmpeg 使用。客体保留 virtio-gpu 2D。不要将宿主编码成功当作客体 3D 加速的证据。无渲染节点时省略两项 GPU 和视频配置。
 
 ## 2. 命令入口
 

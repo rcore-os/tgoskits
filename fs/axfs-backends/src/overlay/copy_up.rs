@@ -58,6 +58,9 @@ impl OverlayDir {
             let result = copy_to_slot(txn, &self.fs, &lower, &upper, &name);
             if let InstallEffect::Installed(entry) = &result.effect {
                 let installed = Location::new(upper.mountpoint().clone(), entry.clone());
+                child
+                    .owner
+                    .copied(&self.fs, &installed, Some(lower.clone()));
                 let mut backing = child.backing.lock();
                 let OverlayBacking::Directory { upper: slot, .. } = &mut *backing else {
                     unreachable!("directory backing");
@@ -422,12 +425,29 @@ fn copy_contents(
     }
     copy_xattrs(lower, &dst)?;
     let meta = lower.metadata()?;
-    dst.update_metadata(MetadataUpdate {
-        mode: Some(meta.mode),
-        owner: Some((meta.uid, meta.gid)),
-        atime: Some(meta.atime),
-        mtime: Some(meta.mtime),
-    })
+    apply_upper_metadata_raw(
+        &dst,
+        MetadataUpdate {
+            mode: Some(meta.mode),
+            owner: Some((meta.uid, meta.gid)),
+            atime: Some(meta.atime),
+            mtime: Some(meta.mtime),
+            ctime: Some(meta.ctime),
+        },
+    )
+}
+
+/// Applies metadata directly to a materialized upper backing without
+/// re-acquiring an inner [`axfs_ng_vfs::InodeLock`].
+///
+/// Callers must already hold the outer overlay inode's metadata transaction or
+/// own an unpublished copy-up temporary, preserving the strict lock order
+/// `inode transaction -> namespace (overlay copy-up) -> backing/content -> admission -> fs`.
+pub(super) fn apply_upper_metadata_raw(upper: &Location, update: MetadataUpdate) -> VfsResult<()> {
+    if upper.is_readonly() {
+        return Err(VfsError::ReadOnlyFilesystem);
+    }
+    upper.entry().apply_metadata_raw(update)
 }
 
 fn copy_xattrs(src: &Location, dst: &Location) -> VfsResult<()> {

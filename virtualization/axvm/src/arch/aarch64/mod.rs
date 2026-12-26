@@ -13,7 +13,7 @@ use ax_std::os::arceos::modules::ax_runtime::rt_trace;
 use axvm_types::{VmBackendError as BackendError, VmBackendResult as BackendResult, *};
 
 use crate::{
-    arch::aarch64::policy::*,
+    arch::aarch64::{firmware_call::FirmwareCallExit, policy::*},
     architecture::{
         ArchOps, HypercallExit, MmioReadExit, MmioWriteExit, handle_hypercall,
         ops::{CpuOn, RegisterCompletion},
@@ -34,8 +34,10 @@ use crate::{
 
 mod capabilities;
 pub(crate) mod fdt;
+mod firmware_call;
 mod firmware_plan;
 mod gic;
+mod scmi_guest;
 pub(super) use gic::prepare as prepare_host_virtualization;
 mod npt;
 mod pci_plan;
@@ -92,6 +94,8 @@ pub(crate) fn bind_task_memory(resources: &AxVMResources, memory: GuestMemoryPor
 pub(crate) enum Aarch64Completion {
     /// Commit the wrapped register effect.
     Register(RegisterCompletion),
+    /// Commit firmware-call return values into x0..x3.
+    FirmwareCall([u64; 4]),
     /// Commit `register` and then advance the guest PC by `step` bytes past the
     /// successfully emulated data-abort instruction.
     RegisterThenAdvance {
@@ -136,6 +140,8 @@ pub(crate) enum Aarch64Exit {
     SysRegWrite(SysRegWriteExit),
     /// A GIC CPU-interface read captured while the backend was still loaded.
     GprRead { register: usize, value: u64 },
+    /// The guest issued an SMC outside the virtual PSCI lifecycle.
+    FirmwareCall(FirmwareCallExit),
     /// The guest executed `WFI`/`WFE`.
     WaitForInterrupt,
     /// The vCPU handled the event internally.
@@ -293,9 +299,16 @@ impl ArchOps for Aarch64Arch {
         _entry: &Self::Entry,
         completion: Self::Completion,
     ) -> AxVmResult {
+        if let Aarch64Completion::FirmwareCall(values) = completion {
+            for (index, value) in values.into_iter().enumerate() {
+                vcpu.set_gpr(index, value as usize);
+            }
+            return Ok(());
+        }
         let (register, advance) = match completion {
             Aarch64Completion::Register(register) => (register, None),
             Aarch64Completion::RegisterThenAdvance { register, step } => (register, Some(step)),
+            Aarch64Completion::FirmwareCall(_) => unreachable!("handled above"),
         };
         match register {
             RegisterCompletion::None => {}
@@ -318,6 +331,13 @@ impl ArchOps for Aarch64Arch {
         // register is resolved here without a second backend bind.
         Ok(match exit {
             ArmVmExit::Hypercall { nr, args } => Aarch64Exit::Hypercall(HypercallExit { nr, args }),
+            ArmVmExit::FirmwareCall { function_id, args } => {
+                Aarch64Exit::FirmwareCall(FirmwareCallExit {
+                    function_id,
+                    args,
+                    assigned_scmi_smc: vcpu.inner.assigned_scmi_smc(),
+                })
+            }
             ArmVmExit::MmioRead {
                 addr,
                 width,
@@ -450,6 +470,10 @@ impl ArchOps for Aarch64Arch {
                 }
                 .into(),
             )),
+            Aarch64Exit::FirmwareCall(exit) => {
+                let result = firmware_call::handle(services, vcpu_id, exit)?;
+                Ok(VcpuAction::Reenter(Aarch64Completion::FirmwareCall(result)))
+            }
             Aarch64Exit::WaitForInterrupt => {
                 Ok(VcpuAction::Wait(WaitReason { return_value: None }))
             }

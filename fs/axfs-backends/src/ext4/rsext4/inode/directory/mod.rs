@@ -5,7 +5,7 @@ use alloc::{borrow::ToOwned, boxed::Box};
 use axfs_ng_vfs::{
     DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor as VfsDirectoryCursor,
     DirectoryReadState, FileExtentMap as VfsFileExtentMap, FileExtentTarget as VfsFileExtentTarget,
-    FileNode, NameKey, NamespaceAccess, NamespaceDirMutOps, NodeOps, NodeType, Reference,
+    FileNode, NameKey, NamespaceAccess, NamespaceDirMutOps, NodeType, Reference,
     RenameOptions as VfsRenameOptions, VfsError, VfsResult, WeakDirEntry,
 };
 use rsext4::{FileName, InodeFlags, MutationContext};
@@ -50,22 +50,12 @@ impl DirNodeOps for Inode {
         cursor: VfsDirectoryCursor,
         sink: &mut dyn DirEntrySink,
     ) -> VfsResult<usize> {
-        let mut reader = self
-            .fs()
-            .lock()
-            .ext4
-            .open_directory_reader(self.number())
-            .map_err(into_vfs_err)?;
+        let mut reader = self.open_reader()?;
         self.read_dir_with_core_reader(&mut reader, cursor, sink)
     }
 
     fn open_directory_read_state(&self) -> VfsResult<Box<dyn DirectoryReadState>> {
-        let reader = self
-            .fs()
-            .lock()
-            .ext4
-            .open_directory_reader(self.number())
-            .map_err(into_vfs_err)?;
+        let reader = self.open_reader()?;
         Ok(Box::new(Ext4DirectoryReadState { reader }))
     }
 
@@ -86,6 +76,7 @@ impl DirNodeOps for Inode {
     }
 
     fn directory_end_cursor(&self) -> VfsResult<VfsDirectoryCursor> {
+        let _operation = self.fs().admit_operation()?;
         let cursor = self
             .fs()
             .lock()
@@ -110,14 +101,13 @@ impl Inode {
         )
     }
 
-    fn finish_rename_change(&self, dst_dir: &Self) -> VfsResult<()> {
-        if !self.fs().background_writeback_enabled()
-            || self.writeback_policy()?.syncs_directory()
-            || dst_dir.writeback_policy()?.syncs_directory()
-        {
-            self.fs().sync_to_disk()?;
-        }
-        Ok(())
+    fn open_reader(&self) -> VfsResult<rsext4::DirectoryReader> {
+        let _operation = self.fs().admit_operation()?;
+        self.fs()
+            .lock()
+            .ext4
+            .open_directory_reader(self.number())
+            .map_err(into_vfs_err)
     }
 
     fn create_entry(&self, located: LocatedInode, name: &str) -> VfsResult<DirEntry> {
@@ -176,6 +166,8 @@ impl Inode {
         let mut count = 0usize;
         loop {
             let (entries, change_attribute) = {
+                // Admit each I/O batch, never a caller-provided sink callback.
+                let _operation = self.fs().admit_operation()?;
                 let mut state = self.fs().lock();
                 let inode = state.ext4.inode(self.number()).map_err(into_vfs_err)?;
                 next_cursor = normalize_directory_cursor(next_cursor, inode.change_attribute);

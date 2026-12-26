@@ -74,7 +74,7 @@ install_desktop() {
 
 create_seed() {
     local hash
-    hash=$(printf '%s\n' "${UBUNTU_DESKTOP_PASSWORD:-Starry-Desktop-24}" | openssl passwd -6 -stdin)
+    hash=$(printf '%s\n' "${UBUNTU_DESKTOP_PASSWORD:-123456}" | openssl passwd -6 -stdin)
     unset UBUNTU_DESKTOP_PASSWORD
     echo 'instance-id: ubuntu-desktop' >meta-data
     cat >user-data <<SEED

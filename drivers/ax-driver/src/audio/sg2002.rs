@@ -10,7 +10,7 @@ use rdrive::{
 };
 use sg200x_audio::{DmaRoute, Resources, Sg200xAudio};
 
-use super::PlatformDeviceAudio;
+use super::{PlatformDeviceAudio, locking::PlatformAudioLocks};
 use crate::{BindingInfo, BindingIrq};
 
 crate::model_register!(
@@ -98,9 +98,15 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     // SAFETY: rdrive probes serially. No other TG driver owns the system DMAC
     // or ADC/I2S0/I2S3. All resource ranges are validated against the FDT;
     // startup routing rejects active DMA users. Runtime owns only channel 0.
-    let audio =
-        unsafe { Sg200xAudio::new(resources, route, allocator, axklib::time::monotonic_nanos) }
-            .map_err(|error| OnProbeError::other(format!("audio: {error}")))?;
+    let audio = unsafe {
+        Sg200xAudio::<PlatformAudioLocks>::new(
+            resources,
+            route,
+            allocator,
+            axklib::time::monotonic_nanos,
+        )
+    }
+    .map_err(|error| OnProbeError::other(format!("audio: {error}")))?;
     log::info!("SG2002 audio clocks: {:#x?}", audio.clock_registers());
     device.register_audio(audio, binding);
     log::info!("registered SG2002 audio capture with DMA and I2S fault interrupts");
