@@ -55,7 +55,7 @@ fn handle_signal() {
     let initial = UserContext::new(0, initial_sp().into(), 0);
 
     let mut uctx = initial;
-    assert!(thr.send_signal(sig.clone(), false));
+    assert!(thr.send_signal(sig, false));
     let (_si, result) = thr
         .check_signals(
             &mut vm(),
@@ -79,14 +79,14 @@ fn block_ignore_send_signal() {
     unsafe extern "C" fn receiver(_: i32) {}
     proc.actions().lock_irqsave()[signo].disposition = SignalDisposition::Handler(receiver);
     let sig = SignalInfo::new_user(signo, 0, 1, 0);
-    assert!(thr.send_signal(sig.clone(), false));
+    assert!(thr.send_signal(sig, false));
     assert_eq!(
         thr.dequeue_signal(&!SignalSet::default()).unwrap().signo(),
         sig.signo()
     );
 
     proc.actions().lock_irqsave()[signo].disposition = SignalDisposition::Ignore;
-    assert!(!thr.send_signal(sig.clone(), false));
+    assert!(!thr.send_signal(sig, false));
     assert!(!thr.pending().has(signo));
 
     // When a signal is both blocked AND SIG_IGN, POSIX requires it to be
@@ -95,7 +95,7 @@ fn block_ignore_send_signal() {
     set.add(signo);
     thr.set_blocked(set);
     assert!(thr.signal_blocked(signo));
-    assert!(!thr.send_signal(sig.clone(), false));
+    assert!(!thr.send_signal(sig, false));
     assert!(thr.pending().has(signo));
 
     // Drain the pending signal before testing the next disposition change.
@@ -105,7 +105,7 @@ fn block_ignore_send_signal() {
     );
 
     proc.actions().lock_irqsave()[signo].disposition = SignalDisposition::Default;
-    assert!(!thr.send_signal(sig.clone(), false));
+    assert!(!thr.send_signal(sig, false));
     assert!(thr.pending().has(signo));
 
     let empty = SignalSet::default();
@@ -188,7 +188,7 @@ fn restore() {
     let initial = UserContext::new(0x219, initial_sp().into(), 0);
 
     let mut uctx = initial;
-    assert!(thr.send_signal(sig.clone(), false));
+    assert!(thr.send_signal(sig, false));
     let (_si, action) = thr
         .check_signals(
             &mut vm(),
