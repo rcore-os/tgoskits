@@ -7,7 +7,7 @@ use core::{
 };
 
 use ax_driver::BindingInfo;
-use ax_irq::{self, AutoEnable, IrqHandle, IrqRequest, IrqReturn, ShareMode};
+use ax_irq::{AutoEnable, IrqHandle, IrqRequest, IrqReturn, ShareMode};
 use ax_std::os::arceos::task::{
     self as scheduler,
     sync::{
@@ -198,11 +198,11 @@ impl Card {
             .share_mode(ShareMode::Shared)
             .auto_enable(AutoEnable::No);
             let handle =
-                irq::request_irq(irq_id, request).map_err(|_| StarryError::ResourceBusy)?;
+                ax_irq::request_irq(irq_id, request).map_err(|_| StarryError::ResourceBusy)?;
             card.irqs.push(handle);
         }
         for &handle in &card.irqs {
-            irq::enable_irq(handle).map_err(|_| StarryError::Io)?;
+            ax_irq::enable_irq(handle).map_err(|_| StarryError::Io)?;
         }
         let card = Arc::new(card);
         let worker = card.clone();
@@ -439,9 +439,9 @@ impl Drop for Card {
             error!("failed to mask audio device {}: {error}", self.name);
         }
         for handle in self.irqs.drain(..) {
-            let _ = irq::disable_irq(handle);
-            let _ = irq::synchronize_irq(handle);
-            if let Err(error) = irq::free_irq(handle) {
+            let _ = ax_irq::disable_irq(handle);
+            let _ = ax_irq::synchronize_irq(handle);
+            if let Err(error) = ax_irq::free_irq(handle) {
                 error!("failed to release audio IRQ for {}: {error:?}", self.name);
             }
         }

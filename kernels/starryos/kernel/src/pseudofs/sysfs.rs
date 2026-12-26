@@ -926,14 +926,13 @@ struct PlatformBusDir {
 #[cfg(any(feature = "graphics", feature = "input"))]
 impl SimpleDirOps for PlatformBusDir {
     fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
-        let mut names = Vec::new();
-        #[cfg(feature = "input")]
-        names.push(Cow::Borrowed("virtio-input"));
-        #[cfg(feature = "graphics")]
-        if let Some(identity) = gpu_identity() {
-            names.push(Cow::Owned(identity.device_name));
-        }
-        Box::new(names.into_iter())
+        let names = [
+            #[cfg(feature = "input")]
+            Some(Cow::Borrowed("virtio-input")),
+            #[cfg(feature = "graphics")]
+            gpu_identity().map(|identity| Cow::Owned(identity.device_name)),
+        ];
+        Box::new(names.into_iter().flatten())
     }
 
     fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
