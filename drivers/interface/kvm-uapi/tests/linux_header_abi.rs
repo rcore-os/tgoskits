@@ -1,11 +1,22 @@
 // SPDX-License-Identifier: GPL-2.0-or-later WITH Linux-syscall-note
-//! Authoritative ABI verification for `kvm-uapi` against frozen Linux x86_64
-//! LP64 wire values and, when available on the host, live `<linux/kvm.h>` /
-//! `<asm/kvm.h>` system headers compiled via a C11 probe.
+//! Authoritative ABI verification for `kvm-uapi` against the frozen upstream
+//! Linux `v6.12` `x86_64` LP64 UAPI baseline (`include/uapi/linux/kvm.h`,
+//! `arch/x86/include/uapi/asm/kvm.h`, and `include/uapi/linux/major.h`) and, on
+//! `x86_64` Linux hosts, mandatory live system header verification via a
+//! compiled C11 probe.
+//!
+//! Host header version compatibility basis: every `ioctl`, struct layout,
+//! semantic field offset, and constant exported by `kvm-uapi` was frozen in
+//! upstream Linux UAPI on or before `v5.19` (`KVM_VCPUEVENT_VALID_TRIPLE_FAULT`
+//! landed in `v5.19`, all other items earlier) and remains binary-identical in
+//! `v6.12`. The live C11 probe enforces `LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0)`
+//! so CI (`6.8.x`) and newer `6.12+` host headers verify 100% of items without
+//! `#ifdef` carve-outs.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
+    io::Write,
     mem::{align_of, offset_of, size_of},
     path::{Path, PathBuf},
     process::Command,
@@ -344,409 +355,1097 @@ fn all_structs() -> Vec<StructSpec> {
     ]
 }
 
-/// Returns `(label, c_struct, c_field, rust_offset, expected_offset)` for critical
-/// ABI fields, including every `kvm_run` / `RunArea` offset shared with userspace.
-fn all_field_offsets() -> Vec<(&'static str, &'static str, &'static str, usize, usize)> {
-    vec![
-        (
-            "KvmRun.request_interrupt_window",
-            "struct kvm_run",
-            "request_interrupt_window",
-            offset_of!(KvmRun, request_interrupt_window),
-            0,
-        ),
-        (
-            "KvmRun.immediate_exit",
-            "struct kvm_run",
-            "immediate_exit",
-            offset_of!(KvmRun, immediate_exit),
-            1,
-        ),
-        (
-            "KvmRun.exit_reason",
-            "struct kvm_run",
-            "exit_reason",
-            offset_of!(KvmRun, exit_reason),
-            8,
-        ),
-        (
-            "KvmRun.ready_for_interrupt_injection",
-            "struct kvm_run",
-            "ready_for_interrupt_injection",
-            offset_of!(KvmRun, ready_for_interrupt_injection),
-            12,
-        ),
-        (
-            "KvmRun.if_flag",
-            "struct kvm_run",
-            "if_flag",
-            offset_of!(KvmRun, if_flag),
-            13,
-        ),
-        (
-            "KvmRun.flags",
-            "struct kvm_run",
-            "flags",
-            offset_of!(KvmRun, flags),
-            14,
-        ),
-        (
-            "KvmRun.cr8",
-            "struct kvm_run",
-            "cr8",
-            offset_of!(KvmRun, cr8),
-            16,
-        ),
-        (
-            "KvmRun.apic_base",
-            "struct kvm_run",
-            "apic_base",
-            offset_of!(KvmRun, apic_base),
-            24,
-        ),
+struct FieldSpec {
+    label: String,
+    rust_struct: &'static str,
+    rust_field: Option<&'static str>,
+    c_struct: &'static str,
+    c_field: &'static str,
+    rust_offset: usize,
+    expected_offset: usize,
+}
+
+macro_rules! push_fields {
+    ($vec:ident, $ty:ty, $c_ty:expr, [ $( ($field:ident, $c_field:expr, $off:expr) ),+ $(,)? ]) => {
+        $(
+            $vec.push(FieldSpec {
+                label: concat!(stringify!($ty), ".", stringify!($field)).to_string(),
+                rust_struct: stringify!($ty),
+                rust_field: Some(stringify!($field)),
+                c_struct: $c_ty,
+                c_field: $c_field,
+                rust_offset: offset_of!($ty, $field),
+                expected_offset: $off,
+            });
+        )+
+    };
+}
+
+/// Returns offset specifications for all 253 public semantic fields across all
+/// 60 wire structs plus 9 composite `KvmRun` union sub-offsets (`262` total).
+fn all_field_offsets() -> Vec<FieldSpec> {
+    let mut out = Vec::with_capacity(262);
+    push_fields!(
+        out,
+        KvmRun,
+        "struct kvm_run",
+        [
+            (request_interrupt_window, "request_interrupt_window", 0),
+            (immediate_exit, "immediate_exit", 1),
+            (exit_reason, "exit_reason", 8),
+            (
+                ready_for_interrupt_injection,
+                "ready_for_interrupt_injection",
+                12
+            ),
+            (if_flag, "if_flag", 13),
+            (flags, "flags", 14),
+            (cr8, "cr8", 16),
+            (apic_base, "apic_base", 24),
+            (exit_payload, "padding", 32),
+            (kvm_valid_regs, "kvm_valid_regs", 288),
+            (kvm_dirty_regs, "kvm_dirty_regs", 296),
+            (sync_regs, "s", 304)
+        ]
+    );
+    push_fields!(
+        out,
+        KvmExitHw,
+        "__typeof__(((struct kvm_run *)0)->hw)",
+        [(hardware_exit_reason, "hardware_exit_reason", 0)]
+    );
+    push_fields!(
+        out,
+        KvmExitFailEntry,
+        "__typeof__(((struct kvm_run *)0)->fail_entry)",
+        [
+            (
+                hardware_entry_failure_reason,
+                "hardware_entry_failure_reason",
+                0
+            ),
+            (cpu, "cpu", 8)
+        ]
+    );
+    push_fields!(
+        out,
+        KvmExitIo,
+        "__typeof__(((struct kvm_run *)0)->io)",
+        [
+            (direction, "direction", 0),
+            (size, "size", 1),
+            (port, "port", 2),
+            (count, "count", 4),
+            (data_offset, "data_offset", 8)
+        ]
+    );
+    push_fields!(
+        out,
+        KvmExitMmio,
+        "__typeof__(((struct kvm_run *)0)->mmio)",
+        [
+            (phys_addr, "phys_addr", 0),
+            (data, "data", 8),
+            (len, "len", 16),
+            (is_write, "is_write", 20)
+        ]
+    );
+    push_fields!(
+        out,
+        KvmExitDebug,
+        "__typeof__(((struct kvm_run *)0)->debug.arch)",
+        [
+            (exception, "exception", 0),
+            (pc, "pc", 8),
+            (dr6, "dr6", 16),
+            (dr7, "dr7", 24)
+        ]
+    );
+    push_fields!(
+        out,
+        KvmExitInternal,
+        "__typeof__(((struct kvm_run *)0)->internal)",
+        [
+            (suberror, "suberror", 0),
+            (ndata, "ndata", 4),
+            (data, "data", 8)
+        ]
+    );
+    push_fields!(
+        out,
+        KvmExitSystemEvent,
+        "__typeof__(((struct kvm_run *)0)->system_event)",
+        [
+            (event_type, "type", 0),
+            (ndata, "ndata", 4),
+            (data, "data", 8)
+        ]
+    );
+    push_fields!(
+        out,
+        KvmExitEoi,
+        "__typeof__(((struct kvm_run *)0)->eoi)",
+        [(vector, "vector", 0)]
+    );
+    push_fields!(
+        out,
+        KvmSyncRegs,
+        "struct kvm_sync_regs",
+        [
+            (regs, "regs", 0),
+            (sregs, "sregs", 144),
+            (events, "events", 456)
+        ]
+    );
+    push_fields!(
+        out,
+        KvmIrqLevel,
+        "struct kvm_irq_level",
+        [(irq_or_status, "irq", 0), (level, "level", 4)]
+    );
+    push_fields!(
+        out,
+        KvmPicState,
+        "struct kvm_pic_state",
+        [
+            (last_irr, "last_irr", 0),
+            (irr, "irr", 1),
+            (imr, "imr", 2),
+            (isr, "isr", 3),
+            (priority_add, "priority_add", 4),
+            (irq_base, "irq_base", 5),
+            (read_reg_select, "read_reg_select", 6),
+            (poll, "poll", 7),
+            (special_mask, "special_mask", 8),
+            (init_state, "init_state", 9),
+            (auto_eoi, "auto_eoi", 10),
+            (rotate_on_auto_eoi, "rotate_on_auto_eoi", 11),
+            (special_fully_nested_mode, "special_fully_nested_mode", 12),
+            (init4, "init4", 13),
+            (elcr, "elcr", 14),
+            (elcr_mask, "elcr_mask", 15)
+        ]
+    );
+    push_fields!(
+        out,
+        KvmIoapicState,
+        "struct kvm_ioapic_state",
+        [
+            (base_address, "base_address", 0),
+            (ioregsel, "ioregsel", 8),
+            (id, "id", 12),
+            (irr, "irr", 16),
+            (redirtbl, "redirtbl", 24)
+        ]
+    );
+    push_fields!(
+        out,
+        KvmIrqchip,
+        "struct kvm_irqchip",
+        [(chip_id, "chip_id", 0), (chip, "chip", 8)]
+    );
+    push_fields!(
+        out,
+        KvmLapicState,
+        "struct kvm_lapic_state",
+        [(regs, "regs", 0)]
+    );
+    push_fields!(
+        out,
+        KvmPitConfig,
+        "struct kvm_pit_config",
+        [(flags, "flags", 0)]
+    );
+    push_fields!(
+        out,
+        KvmPitChannelState,
+        "struct kvm_pit_channel_state",
+        [
+            (count, "count", 0),
+            (latched_count, "latched_count", 4),
+            (count_latched, "count_latched", 6),
+            (status_latched, "status_latched", 7),
+            (status, "status", 8),
+            (read_state, "read_state", 9),
+            (write_state, "write_state", 10),
+            (write_latch, "write_latch", 11),
+            (rw_mode, "rw_mode", 12),
+            (mode, "mode", 13),
+            (bcd, "bcd", 14),
+            (gate, "gate", 15),
+            (count_load_time, "count_load_time", 16)
+        ]
+    );
+    push_fields!(
+        out,
+        KvmPitState,
+        "struct kvm_pit_state",
+        [(channels, "channels", 0)]
+    );
+    push_fields!(
+        out,
+        KvmPitState2,
+        "struct kvm_pit_state2",
+        [(channels, "channels", 0), (flags, "flags", 72)]
+    );
+    push_fields!(
+        out,
+        KvmReinjectControl,
+        "struct kvm_reinject_control",
+        [(pit_reinject, "pit_reinject", 0)]
+    );
+    push_fields!(
+        out,
+        KvmIrqRoutingIrqchip,
+        "struct kvm_irq_routing_irqchip",
+        [(irqchip, "irqchip", 0), (pin, "pin", 4)]
+    );
+    push_fields!(
+        out,
+        KvmIrqRoutingMsi,
+        "struct kvm_irq_routing_msi",
+        [
+            (address_lo, "address_lo", 0),
+            (address_hi, "address_hi", 4),
+            (data, "data", 8),
+            (devid, "devid", 12)
+        ]
+    );
+    push_fields!(
+        out,
+        KvmIrqRoutingEntry,
+        "struct kvm_irq_routing_entry",
+        [
+            (gsi, "gsi", 0),
+            (entry_type, "type", 4),
+            (flags, "flags", 8),
+            (payload, "u", 16)
+        ]
+    );
+    push_fields!(
+        out,
+        KvmIrqRoutingHeader,
+        "struct kvm_irq_routing",
+        [(nr, "nr", 0), (flags, "flags", 4)]
+    );
+    push_fields!(
+        out,
+        KvmMsi,
+        "struct kvm_msi",
+        [
+            (address_lo, "address_lo", 0),
+            (address_hi, "address_hi", 4),
+            (data, "data", 8),
+            (flags, "flags", 12),
+            (devid, "devid", 16)
+        ]
+    );
+    push_fields!(
+        out,
+        KvmIoeventfd,
+        "struct kvm_ioeventfd",
+        [
+            (datamatch, "datamatch", 0),
+            (addr, "addr", 8),
+            (len, "len", 16),
+            (fd, "fd", 20),
+            (flags, "flags", 24)
+        ]
+    );
+    push_fields!(
+        out,
+        KvmIrqfd,
+        "struct kvm_irqfd",
+        [
+            (fd, "fd", 0),
+            (gsi, "gsi", 4),
+            (flags, "flags", 8),
+            (resamplefd, "resamplefd", 12)
+        ]
+    );
+    push_fields!(
+        out,
+        KvmUserspaceMemoryRegion,
+        "struct kvm_userspace_memory_region",
+        [
+            (slot, "slot", 0),
+            (flags, "flags", 4),
+            (guest_phys_addr, "guest_phys_addr", 8),
+            (memory_size, "memory_size", 16),
+            (userspace_addr, "userspace_addr", 24)
+        ]
+    );
+    push_fields!(
+        out,
+        KvmDirtyLog,
+        "struct kvm_dirty_log",
+        [(slot, "slot", 0), (dirty_bitmap, "dirty_bitmap", 8)]
+    );
+    push_fields!(
+        out,
+        KvmCoalescedMmioZone,
+        "struct kvm_coalesced_mmio_zone",
+        [(addr, "addr", 0), (size, "size", 8), (pio, "pio", 12)]
+    );
+    push_fields!(
+        out,
+        KvmCoalescedMmio,
+        "struct kvm_coalesced_mmio",
+        [
+            (phys_addr, "phys_addr", 0),
+            (len, "len", 8),
+            (pio, "pio", 12),
+            (data, "data", 16)
+        ]
+    );
+    push_fields!(
+        out,
+        KvmCoalescedMmioRingHeader,
+        "struct kvm_coalesced_mmio_ring",
+        [(first, "first", 0), (last, "last", 4)]
+    );
+    push_fields!(
+        out,
+        KvmRegs,
+        "struct kvm_regs",
+        [
+            (rax, "rax", 0),
+            (rbx, "rbx", 8),
+            (rcx, "rcx", 16),
+            (rdx, "rdx", 24),
+            (rsi, "rsi", 32),
+            (rdi, "rdi", 40),
+            (rsp, "rsp", 48),
+            (rbp, "rbp", 56),
+            (r8, "r8", 64),
+            (r9, "r9", 72),
+            (r10, "r10", 80),
+            (r11, "r11", 88),
+            (r12, "r12", 96),
+            (r13, "r13", 104),
+            (r14, "r14", 112),
+            (r15, "r15", 120),
+            (rip, "rip", 128),
+            (rflags, "rflags", 136)
+        ]
+    );
+    push_fields!(
+        out,
+        KvmSegment,
+        "struct kvm_segment",
+        [
+            (base, "base", 0),
+            (limit, "limit", 8),
+            (selector, "selector", 12),
+            (segment_type, "type", 14),
+            (present, "present", 15),
+            (dpl, "dpl", 16),
+            (db, "db", 17),
+            (s, "s", 18),
+            (l, "l", 19),
+            (g, "g", 20),
+            (avl, "avl", 21),
+            (unusable, "unusable", 22)
+        ]
+    );
+    push_fields!(
+        out,
+        KvmDtable,
+        "struct kvm_dtable",
+        [(base, "base", 0), (limit, "limit", 8)]
+    );
+    push_fields!(
+        out,
+        KvmSregs,
+        "struct kvm_sregs",
+        [
+            (cs, "cs", 0),
+            (ds, "ds", 24),
+            (es, "es", 48),
+            (fs, "fs", 72),
+            (gs, "gs", 96),
+            (ss, "ss", 120),
+            (tr, "tr", 144),
+            (ldt, "ldt", 168),
+            (gdt, "gdt", 192),
+            (idt, "idt", 208),
+            (cr0, "cr0", 224),
+            (cr2, "cr2", 232),
+            (cr3, "cr3", 240),
+            (cr4, "cr4", 248),
+            (cr8, "cr8", 256),
+            (efer, "efer", 264),
+            (apic_base, "apic_base", 272),
+            (interrupt_bitmap, "interrupt_bitmap", 280)
+        ]
+    );
+    push_fields!(
+        out,
+        KvmFpu,
+        "struct kvm_fpu",
+        [
+            (fpr, "fpr", 0),
+            (fcw, "fcw", 128),
+            (fsw, "fsw", 130),
+            (ftwx, "ftwx", 132),
+            (last_opcode, "last_opcode", 134),
+            (last_ip, "last_ip", 136),
+            (last_dp, "last_dp", 144),
+            (xmm, "xmm", 152),
+            (mxcsr, "mxcsr", 408)
+        ]
+    );
+    push_fields!(out, KvmXsave, "struct kvm_xsave", [(region, "region", 0)]);
+    push_fields!(
+        out,
+        KvmXcr,
+        "struct kvm_xcr",
+        [(xcr, "xcr", 0), (value, "value", 8)]
+    );
+    push_fields!(
+        out,
+        KvmXcrs,
+        "struct kvm_xcrs",
+        [
+            (nr_xcrs, "nr_xcrs", 0),
+            (flags, "flags", 4),
+            (xcrs, "xcrs", 8)
+        ]
+    );
+    push_fields!(
+        out,
+        KvmMsrEntry,
+        "struct kvm_msr_entry",
+        [(index, "index", 0), (data, "data", 8)]
+    );
+    push_fields!(out, KvmMsrsHeader, "struct kvm_msrs", [(nmsrs, "nmsrs", 0)]);
+    push_fields!(
+        out,
+        KvmMsrListHeader,
+        "struct kvm_msr_list",
+        [(nmsrs, "nmsrs", 0)]
+    );
+    push_fields!(
+        out,
+        KvmCpuidEntry2,
+        "struct kvm_cpuid_entry2",
+        [
+            (function, "function", 0),
+            (index, "index", 4),
+            (flags, "flags", 8),
+            (eax, "eax", 12),
+            (ebx, "ebx", 16),
+            (ecx, "ecx", 20),
+            (edx, "edx", 24)
+        ]
+    );
+    push_fields!(
+        out,
+        KvmCpuid2Header,
+        "struct kvm_cpuid2",
+        [(nent, "nent", 0)]
+    );
+    push_fields!(
+        out,
+        KvmMpState,
+        "struct kvm_mp_state",
+        [(mp_state, "mp_state", 0)]
+    );
+    push_fields!(
+        out,
+        KvmVcpuExceptionState,
+        "__typeof__(((struct kvm_vcpu_events *)0)->exception)",
+        [
+            (injected, "injected", 0),
+            (nr, "nr", 1),
+            (has_error_code, "has_error_code", 2),
+            (pending, "pending", 3),
+            (error_code, "error_code", 4)
+        ]
+    );
+    push_fields!(
+        out,
+        KvmVcpuInterruptState,
+        "__typeof__(((struct kvm_vcpu_events *)0)->interrupt)",
+        [
+            (injected, "injected", 0),
+            (nr, "nr", 1),
+            (soft, "soft", 2),
+            (shadow, "shadow", 3)
+        ]
+    );
+    push_fields!(
+        out,
+        KvmVcpuNmiState,
+        "__typeof__(((struct kvm_vcpu_events *)0)->nmi)",
+        [
+            (injected, "injected", 0),
+            (pending, "pending", 1),
+            (masked, "masked", 2)
+        ]
+    );
+    push_fields!(
+        out,
+        KvmVcpuSmiState,
+        "__typeof__(((struct kvm_vcpu_events *)0)->smi)",
+        [
+            (smm, "smm", 0),
+            (pending, "pending", 1),
+            (smm_inside_nmi, "smm_inside_nmi", 2),
+            (latched_init, "latched_init", 3)
+        ]
+    );
+    push_fields!(
+        out,
+        KvmVcpuEvents,
+        "struct kvm_vcpu_events",
+        [
+            (exception, "exception", 0),
+            (interrupt, "interrupt", 8),
+            (nmi, "nmi", 12),
+            (sipi_vector, "sipi_vector", 16),
+            (flags, "flags", 20),
+            (smi, "smi", 24),
+            (triple_fault_pending, "triple_fault.pending", 28),
+            (exception_has_payload, "exception_has_payload", 55),
+            (exception_payload, "exception_payload", 56)
+        ]
+    );
+    push_fields!(
+        out,
+        KvmDebugregs,
+        "struct kvm_debugregs",
+        [
+            (db, "db", 0),
+            (dr6, "dr6", 32),
+            (dr7, "dr7", 40),
+            (flags, "flags", 48)
+        ]
+    );
+    push_fields!(
+        out,
+        KvmGuestDebug,
+        "struct kvm_guest_debug",
+        [(control, "control", 0), (debugreg, "arch.debugreg", 8)]
+    );
+    push_fields!(
+        out,
+        KvmX86Mce,
+        "struct kvm_x86_mce",
+        [
+            (status, "status", 0),
+            (addr, "addr", 8),
+            (misc, "misc", 16),
+            (mcg_status, "mcg_status", 24),
+            (bank, "bank", 32)
+        ]
+    );
+    push_fields!(
+        out,
+        KvmClockData,
+        "struct kvm_clock_data",
+        [
+            (clock, "clock", 0),
+            (flags, "flags", 8),
+            (realtime, "realtime", 16),
+            (host_tsc, "host_tsc", 24)
+        ]
+    );
+    push_fields!(
+        out,
+        KvmTranslation,
+        "struct kvm_translation",
+        [
+            (linear_address, "linear_address", 0),
+            (physical_address, "physical_address", 8),
+            (valid, "valid", 16),
+            (writeable, "writeable", 17),
+            (usermode, "usermode", 18)
+        ]
+    );
+    push_fields!(out, KvmInterrupt, "struct kvm_interrupt", [(irq, "irq", 0)]);
+    push_fields!(
+        out,
+        KvmVapicAddr,
+        "struct kvm_vapic_addr",
+        [(vapic_addr, "vapic_addr", 0)]
+    );
+    push_fields!(
+        out,
+        KvmSignalMaskHeader,
+        "struct kvm_signal_mask",
+        [(len, "len", 0)]
+    );
+    push_fields!(
+        out,
+        KvmEnableCap,
+        "struct kvm_enable_cap",
+        [(cap, "cap", 0), (flags, "flags", 4), (args, "args", 8)]
+    );
+
+    // Composite inline union payload offsets inside `struct kvm_run`
+    for (label, c_field, rust_off, expected_off) in [
         (
             "KvmRun.io.direction",
-            "struct kvm_run",
             "io.direction",
             offset_of!(KvmRun, exit_payload) + offset_of!(KvmExitIo, direction),
             32,
         ),
         (
             "KvmRun.io.size",
-            "struct kvm_run",
             "io.size",
             offset_of!(KvmRun, exit_payload) + offset_of!(KvmExitIo, size),
             33,
         ),
         (
             "KvmRun.io.port",
-            "struct kvm_run",
             "io.port",
             offset_of!(KvmRun, exit_payload) + offset_of!(KvmExitIo, port),
             34,
         ),
         (
             "KvmRun.io.count",
-            "struct kvm_run",
             "io.count",
             offset_of!(KvmRun, exit_payload) + offset_of!(KvmExitIo, count),
             36,
         ),
         (
             "KvmRun.io.data_offset",
-            "struct kvm_run",
             "io.data_offset",
             offset_of!(KvmRun, exit_payload) + offset_of!(KvmExitIo, data_offset),
             40,
         ),
         (
             "KvmRun.mmio.phys_addr",
-            "struct kvm_run",
             "mmio.phys_addr",
             offset_of!(KvmRun, exit_payload) + offset_of!(KvmExitMmio, phys_addr),
             32,
         ),
         (
             "KvmRun.mmio.data",
-            "struct kvm_run",
             "mmio.data",
             offset_of!(KvmRun, exit_payload) + offset_of!(KvmExitMmio, data),
             40,
         ),
         (
             "KvmRun.mmio.len",
-            "struct kvm_run",
             "mmio.len",
             offset_of!(KvmRun, exit_payload) + offset_of!(KvmExitMmio, len),
             48,
         ),
         (
             "KvmRun.mmio.is_write",
-            "struct kvm_run",
             "mmio.is_write",
             offset_of!(KvmRun, exit_payload) + offset_of!(KvmExitMmio, is_write),
             52,
         ),
-        (
-            "KvmRun.kvm_valid_regs",
-            "struct kvm_run",
-            "kvm_valid_regs",
-            offset_of!(KvmRun, kvm_valid_regs),
-            288,
-        ),
-        (
-            "KvmRun.kvm_dirty_regs",
-            "struct kvm_run",
-            "kvm_dirty_regs",
-            offset_of!(KvmRun, kvm_dirty_regs),
-            296,
-        ),
-        (
-            "KvmRun.sync_regs",
-            "struct kvm_run",
-            "s",
-            offset_of!(KvmRun, sync_regs),
-            304,
-        ),
-        (
-            "KvmSregs.gdt",
-            "struct kvm_sregs",
-            "gdt",
-            offset_of!(KvmSregs, gdt),
-            192,
-        ),
-        (
-            "KvmSregs.cr0",
-            "struct kvm_sregs",
-            "cr0",
-            offset_of!(KvmSregs, cr0),
-            224,
-        ),
-        (
-            "KvmSregs.interrupt_bitmap",
-            "struct kvm_sregs",
-            "interrupt_bitmap",
-            offset_of!(KvmSregs, interrupt_bitmap),
-            280,
-        ),
-        (
-            "KvmFpu.xmm",
-            "struct kvm_fpu",
-            "xmm",
-            offset_of!(KvmFpu, xmm),
-            152,
-        ),
-        (
-            "KvmFpu.mxcsr",
-            "struct kvm_fpu",
-            "mxcsr",
-            offset_of!(KvmFpu, mxcsr),
-            408,
-        ),
-        (
-            "KvmVcpuEvents.sipi_vector",
-            "struct kvm_vcpu_events",
-            "sipi_vector",
-            offset_of!(KvmVcpuEvents, sipi_vector),
-            16,
-        ),
-        (
-            "KvmVcpuEvents.smi",
-            "struct kvm_vcpu_events",
-            "smi",
-            offset_of!(KvmVcpuEvents, smi),
-            24,
-        ),
-        (
-            "KvmVcpuEvents.triple_fault_pending",
-            "struct kvm_vcpu_events",
-            "triple_fault.pending",
-            offset_of!(KvmVcpuEvents, triple_fault_pending),
-            28,
-        ),
-        (
-            "KvmVcpuEvents.exception_has_payload",
-            "struct kvm_vcpu_events",
-            "exception_has_payload",
-            offset_of!(KvmVcpuEvents, exception_has_payload),
-            55,
-        ),
-        (
-            "KvmVcpuEvents.exception_payload",
-            "struct kvm_vcpu_events",
-            "exception_payload",
-            offset_of!(KvmVcpuEvents, exception_payload),
-            56,
-        ),
-        (
-            "KvmIoapicState.redirtbl",
-            "struct kvm_ioapic_state",
-            "redirtbl",
-            offset_of!(KvmIoapicState, redirtbl),
-            24,
-        ),
-        (
-            "KvmIrqchip.chip",
-            "struct kvm_irqchip",
-            "chip",
-            offset_of!(KvmIrqchip, chip),
-            8,
-        ),
-        (
-            "KvmPitChannelState.count_load_time",
-            "struct kvm_pit_channel_state",
-            "count_load_time",
-            offset_of!(KvmPitChannelState, count_load_time),
-            16,
-        ),
-        (
-            "KvmIrqRoutingEntry.payload",
-            "struct kvm_irq_routing_entry",
-            "u",
-            offset_of!(KvmIrqRoutingEntry, payload),
-            16,
-        ),
-    ]
+    ] {
+        out.push(FieldSpec {
+            label: label.to_string(),
+            rust_struct: "KvmRun",
+            rust_field: None,
+            c_struct: "struct kvm_run",
+            c_field,
+            rust_offset: rust_off,
+            expected_offset: expected_off,
+        });
+    }
+    out
 }
 
-/// Returns `(c_macro_name, rust_value)` for scalar UAPI constants verified against
-/// `<linux/kvm.h>` and `<asm/kvm.h>`.
-fn all_uapi_constants() -> Vec<(&'static str, u64)> {
+/// Writes an uncaptured diagnostic line directly to stderr so `cargo xtask test`
+/// (`Workspace / std tests`) records observable C11 probe status in CI logs
+/// even when `libtest` captures standard `println!` / `eprintln!` macros.
+fn emit_uncaptured_probe_log(line: &str) {
+    let mut stderr = std::io::stderr().lock();
+    let _ = writeln!(stderr, "{line}");
+    let _ = stderr.flush();
+}
+
+/// Returns `(c_macro_name, rust_value, expected_frozen_value)` for all 137
+/// non-`ioctl` scalar UAPI constants exported by `kvm-uapi` that come verbatim
+/// from upstream `<linux/kvm.h>` and `<asm/kvm.h>`.
+fn all_uapi_constants() -> Vec<(&'static str, u64, u64)> {
     vec![
-        ("KVM_API_VERSION", KVM_API_VERSION as u64),
-        ("KVM_PIO_PAGE_OFFSET", KVM_PIO_PAGE_OFFSET as u64),
+        // ioctl.rs magic byte (1)
+        ("KVMIO", KVMIO as u64, 0xAE),
+        // caps.rs top-level upstream UAPI constants (4)
+        ("KVM_API_VERSION", KVM_API_VERSION as u64, 12),
+        ("KVM_PIO_PAGE_OFFSET", KVM_PIO_PAGE_OFFSET as u64, 1),
         (
             "KVM_COALESCED_MMIO_PAGE_OFFSET",
             KVM_COALESCED_MMIO_PAGE_OFFSET as u64,
+            2,
         ),
-        ("KVM_NR_INTERRUPTS", KVM_NR_INTERRUPTS as u64),
-        // All 58 KVM_CAP_* identifiers
-        ("KVM_CAP_IRQCHIP", KVM_CAP_IRQCHIP as u64),
-        ("KVM_CAP_HLT", KVM_CAP_HLT as u64),
+        ("KVM_NR_INTERRUPTS", KVM_NR_INTERRUPTS as u64, 256),
+        // caps.rs KVM_CAP_* identifiers (58)
+        ("KVM_CAP_IRQCHIP", KVM_CAP_IRQCHIP as u64, 0),
+        ("KVM_CAP_HLT", KVM_CAP_HLT as u64, 1),
         (
             "KVM_CAP_MMU_SHADOW_CACHE_CONTROL",
             KVM_CAP_MMU_SHADOW_CACHE_CONTROL as u64,
+            2,
         ),
-        ("KVM_CAP_USER_MEMORY", KVM_CAP_USER_MEMORY as u64),
-        ("KVM_CAP_SET_TSS_ADDR", KVM_CAP_SET_TSS_ADDR as u64),
-        ("KVM_CAP_VAPIC", KVM_CAP_VAPIC as u64),
-        ("KVM_CAP_EXT_CPUID", KVM_CAP_EXT_CPUID as u64),
-        ("KVM_CAP_CLOCKSOURCE", KVM_CAP_CLOCKSOURCE as u64),
-        ("KVM_CAP_NR_VCPUS", KVM_CAP_NR_VCPUS as u64),
-        ("KVM_CAP_NR_MEMSLOTS", KVM_CAP_NR_MEMSLOTS as u64),
-        ("KVM_CAP_PIT", KVM_CAP_PIT as u64),
-        ("KVM_CAP_NOP_IO_DELAY", KVM_CAP_NOP_IO_DELAY as u64),
-        ("KVM_CAP_MP_STATE", KVM_CAP_MP_STATE as u64),
-        ("KVM_CAP_COALESCED_MMIO", KVM_CAP_COALESCED_MMIO as u64),
-        ("KVM_CAP_SYNC_MMU", KVM_CAP_SYNC_MMU as u64),
+        ("KVM_CAP_USER_MEMORY", KVM_CAP_USER_MEMORY as u64, 3),
+        ("KVM_CAP_SET_TSS_ADDR", KVM_CAP_SET_TSS_ADDR as u64, 4),
+        ("KVM_CAP_VAPIC", KVM_CAP_VAPIC as u64, 6),
+        ("KVM_CAP_EXT_CPUID", KVM_CAP_EXT_CPUID as u64, 7),
+        ("KVM_CAP_CLOCKSOURCE", KVM_CAP_CLOCKSOURCE as u64, 8),
+        ("KVM_CAP_NR_VCPUS", KVM_CAP_NR_VCPUS as u64, 9),
+        ("KVM_CAP_NR_MEMSLOTS", KVM_CAP_NR_MEMSLOTS as u64, 10),
+        ("KVM_CAP_PIT", KVM_CAP_PIT as u64, 11),
+        ("KVM_CAP_NOP_IO_DELAY", KVM_CAP_NOP_IO_DELAY as u64, 12),
+        ("KVM_CAP_MP_STATE", KVM_CAP_MP_STATE as u64, 14),
+        ("KVM_CAP_COALESCED_MMIO", KVM_CAP_COALESCED_MMIO as u64, 15),
+        ("KVM_CAP_SYNC_MMU", KVM_CAP_SYNC_MMU as u64, 16),
         (
             "KVM_CAP_DESTROY_MEMORY_REGION_WORKS",
             KVM_CAP_DESTROY_MEMORY_REGION_WORKS as u64,
+            21,
         ),
-        ("KVM_CAP_USER_NMI", KVM_CAP_USER_NMI as u64),
-        ("KVM_CAP_SET_GUEST_DEBUG", KVM_CAP_SET_GUEST_DEBUG as u64),
-        ("KVM_CAP_REINJECT_CONTROL", KVM_CAP_REINJECT_CONTROL as u64),
-        ("KVM_CAP_IRQ_ROUTING", KVM_CAP_IRQ_ROUTING as u64),
+        ("KVM_CAP_USER_NMI", KVM_CAP_USER_NMI as u64, 22),
+        (
+            "KVM_CAP_SET_GUEST_DEBUG",
+            KVM_CAP_SET_GUEST_DEBUG as u64,
+            23,
+        ),
+        (
+            "KVM_CAP_REINJECT_CONTROL",
+            KVM_CAP_REINJECT_CONTROL as u64,
+            24,
+        ),
+        ("KVM_CAP_IRQ_ROUTING", KVM_CAP_IRQ_ROUTING as u64, 25),
         (
             "KVM_CAP_IRQ_INJECT_STATUS",
             KVM_CAP_IRQ_INJECT_STATUS as u64,
+            26,
         ),
         (
             "KVM_CAP_JOIN_MEMORY_REGIONS_WORKS",
             KVM_CAP_JOIN_MEMORY_REGIONS_WORKS as u64,
+            30,
         ),
-        ("KVM_CAP_MCE", KVM_CAP_MCE as u64),
-        ("KVM_CAP_IRQFD", KVM_CAP_IRQFD as u64),
-        ("KVM_CAP_PIT2", KVM_CAP_PIT2 as u64),
-        ("KVM_CAP_SET_BOOT_CPU_ID", KVM_CAP_SET_BOOT_CPU_ID as u64),
-        ("KVM_CAP_PIT_STATE2", KVM_CAP_PIT_STATE2 as u64),
-        ("KVM_CAP_IOEVENTFD", KVM_CAP_IOEVENTFD as u64),
+        ("KVM_CAP_MCE", KVM_CAP_MCE as u64, 31),
+        ("KVM_CAP_IRQFD", KVM_CAP_IRQFD as u64, 32),
+        ("KVM_CAP_PIT2", KVM_CAP_PIT2 as u64, 33),
+        (
+            "KVM_CAP_SET_BOOT_CPU_ID",
+            KVM_CAP_SET_BOOT_CPU_ID as u64,
+            34,
+        ),
+        ("KVM_CAP_PIT_STATE2", KVM_CAP_PIT_STATE2 as u64, 35),
+        ("KVM_CAP_IOEVENTFD", KVM_CAP_IOEVENTFD as u64, 36),
         (
             "KVM_CAP_SET_IDENTITY_MAP_ADDR",
             KVM_CAP_SET_IDENTITY_MAP_ADDR as u64,
+            37,
         ),
-        ("KVM_CAP_ADJUST_CLOCK", KVM_CAP_ADJUST_CLOCK as u64),
+        ("KVM_CAP_ADJUST_CLOCK", KVM_CAP_ADJUST_CLOCK as u64, 39),
         (
             "KVM_CAP_INTERNAL_ERROR_DATA",
             KVM_CAP_INTERNAL_ERROR_DATA as u64,
+            40,
         ),
-        ("KVM_CAP_VCPU_EVENTS", KVM_CAP_VCPU_EVENTS as u64),
-        ("KVM_CAP_INTR_SHADOW", KVM_CAP_INTR_SHADOW as u64),
-        ("KVM_CAP_DEBUGREGS", KVM_CAP_DEBUGREGS as u64),
+        ("KVM_CAP_VCPU_EVENTS", KVM_CAP_VCPU_EVENTS as u64, 41),
+        ("KVM_CAP_INTR_SHADOW", KVM_CAP_INTR_SHADOW as u64, 49),
+        ("KVM_CAP_DEBUGREGS", KVM_CAP_DEBUGREGS as u64, 50),
         (
             "KVM_CAP_X86_ROBUST_SINGLESTEP",
             KVM_CAP_X86_ROBUST_SINGLESTEP as u64,
+            51,
         ),
-        ("KVM_CAP_ENABLE_CAP", KVM_CAP_ENABLE_CAP as u64),
-        ("KVM_CAP_XSAVE", KVM_CAP_XSAVE as u64),
-        ("KVM_CAP_XCRS", KVM_CAP_XCRS as u64),
-        ("KVM_CAP_TSC_CONTROL", KVM_CAP_TSC_CONTROL as u64),
-        ("KVM_CAP_GET_TSC_KHZ", KVM_CAP_GET_TSC_KHZ as u64),
-        ("KVM_CAP_MAX_VCPUS", KVM_CAP_MAX_VCPUS as u64),
+        ("KVM_CAP_ENABLE_CAP", KVM_CAP_ENABLE_CAP as u64, 54),
+        ("KVM_CAP_XSAVE", KVM_CAP_XSAVE as u64, 55),
+        ("KVM_CAP_XCRS", KVM_CAP_XCRS as u64, 56),
+        ("KVM_CAP_TSC_CONTROL", KVM_CAP_TSC_CONTROL as u64, 60),
+        ("KVM_CAP_GET_TSC_KHZ", KVM_CAP_GET_TSC_KHZ as u64, 61),
+        ("KVM_CAP_MAX_VCPUS", KVM_CAP_MAX_VCPUS as u64, 66),
         (
             "KVM_CAP_TSC_DEADLINE_TIMER",
             KVM_CAP_TSC_DEADLINE_TIMER as u64,
+            72,
         ),
-        ("KVM_CAP_SYNC_REGS", KVM_CAP_SYNC_REGS as u64),
-        ("KVM_CAP_PCI_2_3", KVM_CAP_PCI_2_3 as u64),
-        ("KVM_CAP_KVMCLOCK_CTRL", KVM_CAP_KVMCLOCK_CTRL as u64),
-        ("KVM_CAP_SIGNAL_MSI", KVM_CAP_SIGNAL_MSI as u64),
-        ("KVM_CAP_READONLY_MEM", KVM_CAP_READONLY_MEM as u64),
-        ("KVM_CAP_IRQFD_RESAMPLE", KVM_CAP_IRQFD_RESAMPLE as u64),
-        ("KVM_CAP_EXT_EMUL_CPUID", KVM_CAP_EXT_EMUL_CPUID as u64),
+        ("KVM_CAP_SYNC_REGS", KVM_CAP_SYNC_REGS as u64, 74),
+        ("KVM_CAP_PCI_2_3", KVM_CAP_PCI_2_3 as u64, 75),
+        ("KVM_CAP_KVMCLOCK_CTRL", KVM_CAP_KVMCLOCK_CTRL as u64, 76),
+        ("KVM_CAP_SIGNAL_MSI", KVM_CAP_SIGNAL_MSI as u64, 77),
+        ("KVM_CAP_READONLY_MEM", KVM_CAP_READONLY_MEM as u64, 81),
+        ("KVM_CAP_IRQFD_RESAMPLE", KVM_CAP_IRQFD_RESAMPLE as u64, 82),
+        ("KVM_CAP_EXT_EMUL_CPUID", KVM_CAP_EXT_EMUL_CPUID as u64, 95),
         (
             "KVM_CAP_IOAPIC_POLARITY_IGNORED",
             KVM_CAP_IOAPIC_POLARITY_IGNORED as u64,
+            97,
         ),
-        ("KVM_CAP_ENABLE_CAP_VM", KVM_CAP_ENABLE_CAP_VM as u64),
+        ("KVM_CAP_ENABLE_CAP_VM", KVM_CAP_ENABLE_CAP_VM as u64, 98),
         (
             "KVM_CAP_IOEVENTFD_NO_LENGTH",
             KVM_CAP_IOEVENTFD_NO_LENGTH as u64,
+            100,
         ),
         (
             "KVM_CAP_CHECK_EXTENSION_VM",
             KVM_CAP_CHECK_EXTENSION_VM as u64,
+            105,
         ),
         (
             "KVM_CAP_IOEVENTFD_ANY_LENGTH",
             KVM_CAP_IOEVENTFD_ANY_LENGTH as u64,
+            122,
         ),
-        ("KVM_CAP_MAX_VCPU_ID", KVM_CAP_MAX_VCPU_ID as u64),
-        ("KVM_CAP_IMMEDIATE_EXIT", KVM_CAP_IMMEDIATE_EXIT as u64),
-        ("KVM_CAP_GET_MSR_FEATURES", KVM_CAP_GET_MSR_FEATURES as u64),
+        ("KVM_CAP_MAX_VCPU_ID", KVM_CAP_MAX_VCPU_ID as u64, 128),
+        ("KVM_CAP_IMMEDIATE_EXIT", KVM_CAP_IMMEDIATE_EXIT as u64, 136),
+        (
+            "KVM_CAP_GET_MSR_FEATURES",
+            KVM_CAP_GET_MSR_FEATURES as u64,
+            153,
+        ),
         (
             "KVM_CAP_EXCEPTION_PAYLOAD",
             KVM_CAP_EXCEPTION_PAYLOAD as u64,
+            164,
         ),
-        // Exit reasons, MP states, memory & eventfd flags
-        ("KVM_EXIT_UNKNOWN", KVM_EXIT_UNKNOWN as u64),
-        ("KVM_EXIT_EXCEPTION", KVM_EXIT_EXCEPTION as u64),
-        ("KVM_EXIT_IO", KVM_EXIT_IO as u64),
-        ("KVM_EXIT_HYPERCALL", KVM_EXIT_HYPERCALL as u64),
-        ("KVM_EXIT_DEBUG", KVM_EXIT_DEBUG as u64),
-        ("KVM_EXIT_HLT", KVM_EXIT_HLT as u64),
-        ("KVM_EXIT_MMIO", KVM_EXIT_MMIO as u64),
-        ("KVM_EXIT_IRQ_WINDOW_OPEN", KVM_EXIT_IRQ_WINDOW_OPEN as u64),
-        ("KVM_EXIT_SHUTDOWN", KVM_EXIT_SHUTDOWN as u64),
-        ("KVM_EXIT_FAIL_ENTRY", KVM_EXIT_FAIL_ENTRY as u64),
-        ("KVM_EXIT_INTR", KVM_EXIT_INTR as u64),
-        ("KVM_EXIT_SET_TPR", KVM_EXIT_SET_TPR as u64),
-        ("KVM_EXIT_TPR_ACCESS", KVM_EXIT_TPR_ACCESS as u64),
-        ("KVM_EXIT_NMI", KVM_EXIT_NMI as u64),
-        ("KVM_EXIT_INTERNAL_ERROR", KVM_EXIT_INTERNAL_ERROR as u64),
-        ("KVM_EXIT_SYSTEM_EVENT", KVM_EXIT_SYSTEM_EVENT as u64),
-        ("KVM_EXIT_IOAPIC_EOI", KVM_EXIT_IOAPIC_EOI as u64),
-        ("KVM_EXIT_IO_IN", KVM_EXIT_IO_IN as u64),
-        ("KVM_EXIT_IO_OUT", KVM_EXIT_IO_OUT as u64),
-        ("KVM_MEM_LOG_DIRTY_PAGES", KVM_MEM_LOG_DIRTY_PAGES as u64),
-        ("KVM_MEM_READONLY", KVM_MEM_READONLY as u64),
-        ("KVM_MP_STATE_RUNNABLE", KVM_MP_STATE_RUNNABLE as u64),
+        // run.rs exit reasons, PIO directions, internal errors, system events, sync_regs (30)
+        ("KVM_EXIT_UNKNOWN", KVM_EXIT_UNKNOWN as u64, 0),
+        ("KVM_EXIT_EXCEPTION", KVM_EXIT_EXCEPTION as u64, 1),
+        ("KVM_EXIT_IO", KVM_EXIT_IO as u64, 2),
+        ("KVM_EXIT_HYPERCALL", KVM_EXIT_HYPERCALL as u64, 3),
+        ("KVM_EXIT_DEBUG", KVM_EXIT_DEBUG as u64, 4),
+        ("KVM_EXIT_HLT", KVM_EXIT_HLT as u64, 5),
+        ("KVM_EXIT_MMIO", KVM_EXIT_MMIO as u64, 6),
+        (
+            "KVM_EXIT_IRQ_WINDOW_OPEN",
+            KVM_EXIT_IRQ_WINDOW_OPEN as u64,
+            7,
+        ),
+        ("KVM_EXIT_SHUTDOWN", KVM_EXIT_SHUTDOWN as u64, 8),
+        ("KVM_EXIT_FAIL_ENTRY", KVM_EXIT_FAIL_ENTRY as u64, 9),
+        ("KVM_EXIT_INTR", KVM_EXIT_INTR as u64, 10),
+        ("KVM_EXIT_SET_TPR", KVM_EXIT_SET_TPR as u64, 11),
+        ("KVM_EXIT_TPR_ACCESS", KVM_EXIT_TPR_ACCESS as u64, 12),
+        ("KVM_EXIT_NMI", KVM_EXIT_NMI as u64, 16),
+        (
+            "KVM_EXIT_INTERNAL_ERROR",
+            KVM_EXIT_INTERNAL_ERROR as u64,
+            17,
+        ),
+        ("KVM_EXIT_SYSTEM_EVENT", KVM_EXIT_SYSTEM_EVENT as u64, 24),
+        ("KVM_EXIT_IOAPIC_EOI", KVM_EXIT_IOAPIC_EOI as u64, 26),
+        ("KVM_EXIT_IO_IN", KVM_EXIT_IO_IN as u64, 0),
+        ("KVM_EXIT_IO_OUT", KVM_EXIT_IO_OUT as u64, 1),
+        (
+            "KVM_INTERNAL_ERROR_EMULATION",
+            KVM_INTERNAL_ERROR_EMULATION as u64,
+            1,
+        ),
+        (
+            "KVM_INTERNAL_ERROR_SIMUL_EX",
+            KVM_INTERNAL_ERROR_SIMUL_EX as u64,
+            2,
+        ),
+        (
+            "KVM_INTERNAL_ERROR_DELIVERY_EV",
+            KVM_INTERNAL_ERROR_DELIVERY_EV as u64,
+            3,
+        ),
+        (
+            "KVM_INTERNAL_ERROR_UNEXPECTED_EXIT_REASON",
+            KVM_INTERNAL_ERROR_UNEXPECTED_EXIT_REASON as u64,
+            4,
+        ),
+        (
+            "KVM_SYSTEM_EVENT_SHUTDOWN",
+            KVM_SYSTEM_EVENT_SHUTDOWN as u64,
+            1,
+        ),
+        ("KVM_SYSTEM_EVENT_RESET", KVM_SYSTEM_EVENT_RESET as u64, 2),
+        ("KVM_SYSTEM_EVENT_CRASH", KVM_SYSTEM_EVENT_CRASH as u64, 3),
+        ("KVM_SYNC_X86_REGS", KVM_SYNC_X86_REGS as u64, 1 << 0),
+        ("KVM_SYNC_X86_SREGS", KVM_SYNC_X86_SREGS as u64, 1 << 1),
+        ("KVM_SYNC_X86_EVENTS", KVM_SYNC_X86_EVENTS as u64, 1 << 2),
+        (
+            "KVM_SYNC_X86_VALID_FIELDS",
+            KVM_SYNC_X86_VALID_FIELDS as u64,
+            0x7,
+        ),
+        // irq.rs irqchip, PIT, routing, MSI, ioeventfd, irqfd constants (19)
+        ("KVM_IRQCHIP_PIC_MASTER", KVM_IRQCHIP_PIC_MASTER as u64, 0),
+        ("KVM_IRQCHIP_PIC_SLAVE", KVM_IRQCHIP_PIC_SLAVE as u64, 1),
+        ("KVM_IRQCHIP_IOAPIC", KVM_IRQCHIP_IOAPIC as u64, 2),
+        ("KVM_NR_IRQCHIPS", KVM_NR_IRQCHIPS as u64, 3),
+        ("KVM_IOAPIC_NUM_PINS", KVM_IOAPIC_NUM_PINS as u64, 24),
+        ("KVM_APIC_REG_SIZE", KVM_APIC_REG_SIZE as u64, 0x400),
+        ("KVM_PIT_SPEAKER_DUMMY", KVM_PIT_SPEAKER_DUMMY as u64, 1),
+        (
+            "KVM_PIT_FLAGS_HPET_LEGACY",
+            KVM_PIT_FLAGS_HPET_LEGACY as u64,
+            1 << 0,
+        ),
+        (
+            "KVM_PIT_FLAGS_SPEAKER_DATA_ON",
+            KVM_PIT_FLAGS_SPEAKER_DATA_ON as u64,
+            1 << 1,
+        ),
+        ("KVM_IRQ_ROUTING_IRQCHIP", KVM_IRQ_ROUTING_IRQCHIP as u64, 1),
+        ("KVM_IRQ_ROUTING_MSI", KVM_IRQ_ROUTING_MSI as u64, 2),
+        ("KVM_MSI_VALID_DEVID", KVM_MSI_VALID_DEVID as u64, 1 << 0),
+        (
+            "KVM_IOEVENTFD_FLAG_DATAMATCH",
+            KVM_IOEVENTFD_FLAG_DATAMATCH as u64,
+            1 << 0,
+        ),
+        (
+            "KVM_IOEVENTFD_FLAG_PIO",
+            KVM_IOEVENTFD_FLAG_PIO as u64,
+            1 << 1,
+        ),
+        (
+            "KVM_IOEVENTFD_FLAG_DEASSIGN",
+            KVM_IOEVENTFD_FLAG_DEASSIGN as u64,
+            1 << 2,
+        ),
+        (
+            "KVM_IOEVENTFD_FLAG_VIRTIO_CCW_NOTIFY",
+            KVM_IOEVENTFD_FLAG_VIRTIO_CCW_NOTIFY as u64,
+            1 << 3,
+        ),
+        (
+            "KVM_IOEVENTFD_VALID_FLAG_MASK",
+            KVM_IOEVENTFD_VALID_FLAG_MASK as u64,
+            0x1f,
+        ),
+        (
+            "KVM_IRQFD_FLAG_DEASSIGN",
+            KVM_IRQFD_FLAG_DEASSIGN as u64,
+            1 << 0,
+        ),
+        (
+            "KVM_IRQFD_FLAG_RESAMPLE",
+            KVM_IRQFD_FLAG_RESAMPLE as u64,
+            1 << 1,
+        ),
+        // x86.rs memory, coalesced MMIO, XCRS, CPUID, MP, events, guestdbg, clock (25)
+        (
+            "KVM_MEM_LOG_DIRTY_PAGES",
+            KVM_MEM_LOG_DIRTY_PAGES as u64,
+            1 << 0,
+        ),
+        ("KVM_MEM_READONLY", KVM_MEM_READONLY as u64, 1 << 1),
+        ("KVM_COALESCED_MMIO_MAX", KVM_COALESCED_MMIO_MAX as u64, 170),
+        ("KVM_MAX_XCRS", KVM_MAX_XCRS as u64, 16),
+        (
+            "KVM_CPUID_FLAG_SIGNIFCANT_INDEX",
+            KVM_CPUID_FLAG_SIGNIFCANT_INDEX as u64,
+            1 << 0,
+        ),
+        (
+            "KVM_CPUID_FLAG_STATEFUL_FUNC",
+            KVM_CPUID_FLAG_STATEFUL_FUNC as u64,
+            1 << 1,
+        ),
+        (
+            "KVM_CPUID_FLAG_STATE_READ_NEXT",
+            KVM_CPUID_FLAG_STATE_READ_NEXT as u64,
+            1 << 2,
+        ),
+        ("KVM_MP_STATE_RUNNABLE", KVM_MP_STATE_RUNNABLE as u64, 0),
         (
             "KVM_MP_STATE_UNINITIALIZED",
             KVM_MP_STATE_UNINITIALIZED as u64,
+            1,
         ),
         (
             "KVM_MP_STATE_INIT_RECEIVED",
             KVM_MP_STATE_INIT_RECEIVED as u64,
+            2,
         ),
-        ("KVM_MP_STATE_HALTED", KVM_MP_STATE_HALTED as u64),
+        ("KVM_MP_STATE_HALTED", KVM_MP_STATE_HALTED as u64, 3),
         (
             "KVM_MP_STATE_SIPI_RECEIVED",
             KVM_MP_STATE_SIPI_RECEIVED as u64,
+            4,
         ),
-        ("KVM_IRQ_ROUTING_IRQCHIP", KVM_IRQ_ROUTING_IRQCHIP as u64),
-        ("KVM_IRQ_ROUTING_MSI", KVM_IRQ_ROUTING_MSI as u64),
         (
-            "KVM_IOEVENTFD_FLAG_DATAMATCH",
-            KVM_IOEVENTFD_FLAG_DATAMATCH as u64,
+            "KVM_VCPUEVENT_VALID_NMI_PENDING",
+            KVM_VCPUEVENT_VALID_NMI_PENDING as u64,
+            1 << 0,
         ),
-        ("KVM_IOEVENTFD_FLAG_PIO", KVM_IOEVENTFD_FLAG_PIO as u64),
         (
-            "KVM_IOEVENTFD_FLAG_DEASSIGN",
-            KVM_IOEVENTFD_FLAG_DEASSIGN as u64,
+            "KVM_VCPUEVENT_VALID_SIPI_VECTOR",
+            KVM_VCPUEVENT_VALID_SIPI_VECTOR as u64,
+            1 << 1,
         ),
-        ("KVM_IRQFD_FLAG_DEASSIGN", KVM_IRQFD_FLAG_DEASSIGN as u64),
-        ("KVM_IRQFD_FLAG_RESAMPLE", KVM_IRQFD_FLAG_RESAMPLE as u64),
+        (
+            "KVM_VCPUEVENT_VALID_SHADOW",
+            KVM_VCPUEVENT_VALID_SHADOW as u64,
+            1 << 2,
+        ),
+        (
+            "KVM_VCPUEVENT_VALID_SMM",
+            KVM_VCPUEVENT_VALID_SMM as u64,
+            1 << 3,
+        ),
+        (
+            "KVM_VCPUEVENT_VALID_PAYLOAD",
+            KVM_VCPUEVENT_VALID_PAYLOAD as u64,
+            1 << 4,
+        ),
+        (
+            "KVM_VCPUEVENT_VALID_TRIPLE_FAULT",
+            KVM_VCPUEVENT_VALID_TRIPLE_FAULT as u64,
+            1 << 5,
+        ),
+        (
+            "KVM_X86_SHADOW_INT_MOV_SS",
+            KVM_X86_SHADOW_INT_MOV_SS as u64,
+            0x01,
+        ),
+        (
+            "KVM_X86_SHADOW_INT_STI",
+            KVM_X86_SHADOW_INT_STI as u64,
+            0x02,
+        ),
+        (
+            "KVM_GUESTDBG_ENABLE",
+            KVM_GUESTDBG_ENABLE as u64,
+            0x0000_0001,
+        ),
+        (
+            "KVM_GUESTDBG_SINGLESTEP",
+            KVM_GUESTDBG_SINGLESTEP as u64,
+            0x0000_0002,
+        ),
+        (
+            "KVM_GUESTDBG_USE_SW_BP",
+            KVM_GUESTDBG_USE_SW_BP as u64,
+            0x0001_0000,
+        ),
+        (
+            "KVM_GUESTDBG_USE_HW_BP",
+            KVM_GUESTDBG_USE_HW_BP as u64,
+            0x0002_0000,
+        ),
+        ("KVM_CLOCK_TSC_STABLE", KVM_CLOCK_TSC_STABLE as u64, 2),
+    ]
+}
+
+/// Returns `(rust_const_name, optional_linux_major_h_macro, rust_value, expected_value)`
+/// for the two project-named `/dev/kvm` character-device convenience constants
+/// that are not exported by `include/uapi/linux/kvm.h`.
+///
+/// - `KVM_DEV_MAJOR` aliases `MISC_MAJOR` (`10`) from `include/uapi/linux/major.h`
+///   and is checked against `<linux/major.h>` by the live C11 probe.
+/// - `KVM_DEV_MINOR` aliases `KVM_MINOR` (`232`) from kernel-internal
+///   `include/linux/miscdevice.h` and `Documentation/admin-guide/devices.txt`.
+fn derived_device_node_constants() -> Vec<(&'static str, Option<&'static str>, u64, u64)> {
+    vec![
+        (
+            "KVM_DEV_MAJOR",
+            Some("MISC_MAJOR"),
+            KVM_DEV_MAJOR as u64,
+            10,
+        ),
+        ("KVM_DEV_MINOR", None, KVM_DEV_MINOR as u64, 232),
     ]
 }
 
@@ -803,23 +1502,90 @@ fn frozen_lp64_wire_contract_and_intra_scope_uniqueness() {
         );
     }
 
-    for (label, _, _, actual, expected) in all_field_offsets() {
-        assert_eq!(actual, expected, "field offset {label} mismatch");
+    let offsets = all_field_offsets();
+    assert_eq!(offsets.len(), 262);
+    for spec in &offsets {
+        assert_eq!(
+            spec.rust_offset, spec.expected_offset,
+            "field offset {} mismatch",
+            spec.label
+        );
     }
 
-    assert_eq!(KVM_RUN_USER_OWNED_HEADER_BYTES, 8);
-    assert_eq!(KVM_VCPU_MMAP_PAGES, 3);
-    assert_eq!(KVM_COALESCED_MMIO_MAX, 170);
+    let uapi_consts = all_uapi_constants();
+    assert_eq!(uapi_consts.len(), 137);
+    for (name, actual, expected) in &uapi_consts {
+        assert_eq!(
+            actual, expected,
+            "UAPI constant {name} drifted from frozen Linux v6.12 x86_64 value"
+        );
+    }
 
-    // Exhaustiveness guard: every public struct and every ioctl / KVM_CAP_*
-    // constant declared in `src/` must appear in the verification tables above.
+    let derived_consts = derived_device_node_constants();
+    assert_eq!(derived_consts.len(), 2);
+    for (name, _, actual, expected) in &derived_consts {
+        assert_eq!(
+            actual, expected,
+            "derived device-node constant {name} drifted from assigned Linux misc number"
+        );
+    }
+
+    // Exhaustiveness guard: every `pub struct`, every public semantic struct
+    // field, and every `pub const` across all `src/*.rs` modules must appear in
+    // the verification tables above, with zero duplicates or stale entries.
     let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let covered_ioctls: BTreeSet<&str> = ioctls.iter().map(|(_, n, ..)| *n).collect();
-    let covered_structs: BTreeSet<&str> = structs.iter().map(|s| s.name).collect();
-    let covered_consts: BTreeSet<&str> = all_uapi_constants().into_iter().map(|(n, _)| n).collect();
+    let covered_structs: BTreeSet<String> = structs.iter().map(|s| s.name.to_string()).collect();
+    assert_eq!(covered_structs.len(), structs.len());
 
-    for file in ["ioctl.rs", "caps.rs", "run.rs", "irq.rs", "x86.rs"] {
-        let text = fs::read_to_string(src_dir.join(file)).expect("read kvm-uapi source file");
+    let covered_fields: BTreeSet<(String, String)> = offsets
+        .iter()
+        .filter_map(|f| {
+            f.rust_field
+                .map(|fld| (f.rust_struct.to_string(), fld.to_string()))
+        })
+        .collect();
+    assert_eq!(covered_fields.len(), 253);
+
+    let mut covered_consts: BTreeSet<String> = BTreeSet::new();
+    for (_, name, ..) in &ioctls {
+        assert!(
+            covered_consts.insert((*name).to_string()),
+            "duplicate ioctl entry `{name}` in verification table"
+        );
+    }
+    for (name, ..) in &uapi_consts {
+        assert!(
+            covered_consts.insert((*name).to_string()),
+            "duplicate UAPI constant `{name}` across verification tables"
+        );
+    }
+    for (name, ..) in &derived_consts {
+        assert!(
+            covered_consts.insert((*name).to_string()),
+            "duplicate derived constant `{name}` across verification tables"
+        );
+    }
+
+    let audited_padding_names: BTreeSet<&str> = [
+        "pad", "pad0", "pad1", "pad2", "padding", "padding1", "reserved",
+    ]
+    .into_iter()
+    .collect();
+
+    let mut discovered_structs: BTreeSet<String> = BTreeSet::new();
+    let mut discovered_fields: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut discovered_consts: BTreeSet<String> = BTreeSet::new();
+    for entry in fs::read_dir(&src_dir).expect("list kvm-uapi src directory") {
+        let path = entry.expect("read src dir entry").path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let file = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("<unknown>");
+        let text = fs::read_to_string(&path).expect("read kvm-uapi source file");
+        let mut active_struct: Option<String> = None;
         for line in text.lines() {
             let trimmed = line.trim_start();
             if let Some(rest) = trimmed.strip_prefix("pub struct ") {
@@ -831,89 +1597,146 @@ fn frozen_lp64_wire_contract_and_intra_scope_uniqueness() {
                     covered_structs.contains(name),
                     "public struct `{name}` in `{file}` is missing from linux_header_abi.rs"
                 );
-            } else if file == "ioctl.rs"
-                && let Some(rest) = trimmed.strip_prefix("pub const KVM_")
+                discovered_structs.insert(name.to_string());
+                active_struct = Some(name.to_string());
+            } else if active_struct.is_some() && trimmed.starts_with('}') {
+                active_struct = None;
+            } else if let Some(struct_name) = active_struct.as_deref()
+                && let Some(rest) = trimmed.strip_prefix("pub ")
+                && let Some((raw_field, raw_ty)) = rest.split_once(':')
             {
-                let suffix = rest.split(':').next().unwrap_or("").trim();
-                let name = format!("KVM_{suffix}");
-                assert!(
-                    covered_ioctls.contains(name.as_str()),
-                    "ioctl `{name}` in `ioctl.rs` is missing from linux_header_abi.rs"
-                );
-            } else if file == "caps.rs"
-                && let Some(rest) = trimmed.strip_prefix("pub const KVM_CAP_")
+                let field = raw_field.trim();
+                let ty = raw_ty.trim().trim_end_matches(',');
+                if audited_padding_names.contains(field) {
+                    let is_primitive_pad = matches!(ty, "u8" | "u16" | "u32" | "u64")
+                        || (ty.starts_with('[')
+                            && (ty.contains("u8;")
+                                || ty.contains("u16;")
+                                || ty.contains("u32;")
+                                || ty.contains("u64;")));
+                    assert!(
+                        is_primitive_pad,
+                        "padding field `{struct_name}.{field}` in `{file}` has non-padding type \
+                         `{ty}`"
+                    );
+                } else {
+                    let key = (struct_name.to_string(), field.to_string());
+                    assert!(
+                        covered_fields.contains(&key),
+                        "public semantic field `{struct_name}.{field}` in `{file}` is missing \
+                         from linux_header_abi.rs"
+                    );
+                    discovered_fields.insert(key);
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("pub const ")
+                && !rest.starts_with("fn ")
             {
-                let suffix = rest.split(':').next().unwrap_or("").trim();
-                let name = format!("KVM_CAP_{suffix}");
+                let name = rest.split(':').next().unwrap_or("").trim();
                 assert!(
-                    covered_consts.contains(name.as_str()),
-                    "capability `{name}` in `caps.rs` is missing from linux_header_abi.rs"
+                    covered_consts.contains(name),
+                    "public constant `{name}` in `{file}` is missing from linux_header_abi.rs"
                 );
+                discovered_consts.insert(name.to_string());
             }
         }
     }
+
+    assert_eq!(
+        discovered_structs, covered_structs,
+        "stale struct entries remain in linux_header_abi.rs"
+    );
+    assert_eq!(
+        discovered_fields, covered_fields,
+        "stale semantic field entries remain in linux_header_abi.rs"
+    );
+    assert_eq!(
+        discovered_consts, covered_consts,
+        "stale constant entries remain in linux_header_abi.rs"
+    );
 }
 
 #[test]
-fn matches_host_linux_kvm_headers_when_present() {
+fn matches_host_linux_kvm_headers() {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        println!(
+        emit_uncaptured_probe_log(&format!(
             "KVM_UAPI_LINUX_HEADER_PROBE_SKIPPED: reason=non-x86_64-linux-host target_os={} \
              target_arch={}",
             env::consts::OS,
             env::consts::ARCH
-        );
-        return;
-    }
-    let header = Path::new("/usr/include/linux/kvm.h");
-    if !header.is_file() {
-        println!(
-            "KVM_UAPI_LINUX_HEADER_PROBE_SKIPPED: reason=missing-header path={}",
-            header.display()
-        );
+        ));
         return;
     }
 
-    let compiler = ["CC", "HOST_CC"]
+    for required_header in [
+        "/usr/include/linux/kvm.h",
+        "/usr/include/linux/major.h",
+        "/usr/include/linux/version.h",
+    ] {
+        assert!(
+            Path::new(required_header).is_file(),
+            "x86_64 Linux host is missing required UAPI header `{required_header}`; kvm-uapi does \
+             not allow silent header-probe skips on x86_64 Linux"
+        );
+    }
+
+    let cc = ["CC", "HOST_CC"]
         .into_iter()
         .filter_map(|k| env::var(k).ok())
         .chain(["cc", "clang", "gcc"].into_iter().map(String::from))
-        .find(|bin| Command::new(bin).arg("--version").output().is_ok());
-    let Some(cc) = compiler else {
-        println!("KVM_UAPI_LINUX_HEADER_PROBE_SKIPPED: reason=no-host-c-compiler");
-        return;
-    };
+        .find(|bin| Command::new(bin).arg("--version").output().is_ok())
+        .unwrap_or_else(|| {
+            panic!(
+                "x86_64 Linux host is missing a working C compiler (`CC`, `cc`, `clang`, or \
+                 `gcc`); kvm-uapi does not allow silent header-probe skips on x86_64 Linux"
+            )
+        });
+
+    let ioctls = all_ioctls();
+    let structs = all_structs();
+    let offsets = all_field_offsets();
+    let uapi_consts = all_uapi_constants();
+    let derived_consts = derived_device_node_constants();
 
     let mut c_src = String::from(
-        "#include <linux/kvm.h>\n#include <stddef.h>\n#include <stdio.h>\n#ifndef \
-         PAGE_SIZE\n#define PAGE_SIZE 4096UL\n#endif\nint main(void) {\n",
+        "#include <linux/kvm.h>\n#include <linux/major.h>\n#include <linux/version.h>\n#include \
+         <stddef.h>\n#include <stdio.h>\n_Static_assert(LINUX_VERSION_CODE >= KERNEL_VERSION(5, \
+         19, 0), \"kvm-uapi live C11 header probe requires Linux UAPI headers >= 5.19 (reference \
+         tag v6.12)\");\n#ifndef PAGE_SIZE\n#define PAGE_SIZE 4096UL\n#endif\nint main(void) {\n    \
+         printf(\"version:major=%u\\nversion:patchlevel=%u\\nversion:sublevel=%u\\n\", \
+         (unsigned)(LINUX_VERSION_MAJOR), (unsigned)(LINUX_VERSION_PATCHLEVEL), \
+         (unsigned)(LINUX_VERSION_SUBLEVEL));\n",
     );
 
-    for (_, name, ..) in all_ioctls() {
+    for (_, name, ..) in &ioctls {
         c_src.push_str(&format!(
             "    printf(\"ioctl:{name}=%lu\\n\", (unsigned long)({name}));\n"
         ));
     }
-    for s in all_structs() {
+    for s in &structs {
         c_src.push_str(&format!(
             "    printf(\"size:{}=%zu\\nalign:{}=%zu\\n\", sizeof({}), _Alignof({}));\n",
             s.name, s.name, s.c_type, s.c_type
         ));
     }
-    for (label, c_ty, c_field, ..) in all_field_offsets() {
+    for spec in &offsets {
         c_src.push_str(&format!(
-            "    printf(\"offset:{label}=%zu\\n\", offsetof({c_ty}, {c_field}));\n"
+            "    printf(\"offset:{}=%zu\\n\", offsetof({}, {}));\n",
+            spec.label, spec.c_struct, spec.c_field
         ));
     }
-    for (name, _) in all_uapi_constants() {
+    for (name, ..) in &uapi_consts {
         c_src.push_str(&format!(
             "    printf(\"const:{name}=%llu\\n\", (unsigned long long)({name}));\n"
         ));
     }
-    c_src.push_str(
-        "    printf(\"const:KVM_COALESCED_MMIO_MAX=%llu\\n\", (unsigned long \
-         long)(KVM_COALESCED_MMIO_MAX));\nreturn 0;\n}\n",
-    );
+    for (rust_name, maybe_c_macro, ..) in &derived_consts {
+        if let Some(c_macro) = maybe_c_macro {
+            c_src.push_str(&format!(
+                "    printf(\"derived:{rust_name}=%llu\\n\", (unsigned long long)({c_macro}));\n"
+            ));
+        }
+    }
+    c_src.push_str("    return 0;\n}\n");
 
     let tmp = TempDirGuard::new();
     let src_path = tmp.path().join("probe.c");
@@ -950,15 +1773,15 @@ fn matches_host_linux_kvm_headers_when_present() {
         observed.insert(k.to_string(), parsed);
     }
 
-    for (_, name, rust_val, _) in all_ioctls() {
+    for (_, name, rust_val, _) in &ioctls {
         let key = format!("ioctl:{name}");
         assert_eq!(
             observed.get(&key).copied(),
-            Some(rust_val as u64),
+            Some(*rust_val as u64),
             "Linux header mismatch for {key}"
         );
     }
-    for s in all_structs() {
+    for s in &structs {
         let sz_key = format!("size:{}", s.name);
         let al_key = format!("align:{}", s.name);
         assert_eq!(
@@ -972,25 +1795,45 @@ fn matches_host_linux_kvm_headers_when_present() {
             "Linux header mismatch for {al_key}"
         );
     }
-    for (label, _, _, rust_off, _) in all_field_offsets() {
-        let key = format!("offset:{label}");
+    for spec in &offsets {
+        let key = format!("offset:{}", spec.label);
         assert_eq!(
             observed.get(&key).copied(),
-            Some(rust_off as u64),
+            Some(spec.rust_offset as u64),
             "Linux header mismatch for {key}"
         );
     }
-    for (name, rust_val) in all_uapi_constants() {
+    for (name, rust_val, _) in &uapi_consts {
         let key = format!("const:{name}");
         assert_eq!(
             observed.get(&key).copied(),
-            Some(rust_val),
+            Some(*rust_val),
             "Linux header mismatch for {key}"
         );
     }
-    assert_eq!(
-        observed.get("const:KVM_COALESCED_MMIO_MAX").copied(),
-        Some(KVM_COALESCED_MMIO_MAX as u64),
-        "Linux header mismatch for KVM_COALESCED_MMIO_MAX"
-    );
+    let mut verified_major_consts = 0usize;
+    for (rust_name, maybe_c_macro, rust_val, _) in &derived_consts {
+        if maybe_c_macro.is_some() {
+            let key = format!("derived:{rust_name}");
+            assert_eq!(
+                observed.get(&key).copied(),
+                Some(*rust_val),
+                "Linux <linux/major.h> mismatch for {key}"
+            );
+            verified_major_consts += 1;
+        }
+    }
+
+    let ver_major = observed.get("version:major").copied().unwrap_or(0);
+    let ver_patch = observed.get("version:patchlevel").copied().unwrap_or(0);
+    let ver_sub = observed.get("version:sublevel").copied().unwrap_or(0);
+    emit_uncaptured_probe_log(&format!(
+        "KVM_UAPI_LINUX_HEADER_PROBE_OK: compiler={cc} \
+         linux_headers={ver_major}.{ver_patch}.{ver_sub} ioctls={} structs={} offsets={} \
+         uapi_consts={} major_consts={verified_major_consts}",
+        ioctls.len(),
+        structs.len(),
+        offsets.len(),
+        uapi_consts.len(),
+    ));
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later WITH Linux-syscall-note
-//! Shared `struct kvm_run` page layout (`mmap` offset `0` on `vcpu_fd`) and
-//! typed `Pod` exit payload views.
+//! Wire layout of `struct kvm_run` (`mmap` offset `0` on `vcpu_fd`) and typed
+//! `Pod` exit payload views for kernel-private snapshots.
 
 use core::mem::size_of;
 
@@ -84,15 +84,38 @@ pub const KVM_SYNC_X86_EVENTS: u64 = 1 << 2;
 pub const KVM_SYNC_X86_VALID_FIELDS: u64 =
     KVM_SYNC_X86_REGS | KVM_SYNC_X86_SREGS | KVM_SYNC_X86_EVENTS;
 
-/// Leading byte count of `KvmRun` (`request_interrupt_window`, `immediate_exit`,
-/// and `padding1`) owned and written concurrently by userspace.
+/// Wire layout of `struct kvm_run` mapped at page `0` of `vcpu_fd` (`2352` bytes).
 ///
-/// Kernel exit writebacks into the shared `vcpu_fd` mapping must skip these
-/// leading `8` bytes so concurrent userspace updates to `immediate_exit` are
-/// never clobbered.
-pub const KVM_RUN_USER_OWNED_HEADER_BYTES: usize = 8;
-
-/// Shared `struct kvm_run` control block mapped at page 0 of `vcpu_fd` (`2352` bytes).
+/// # Shared-Page Safety Contract
+///
+/// `KvmRun` and its `Pod` helper methods operate strictly on **owned,
+/// kernel-private snapshots or buffers**. An OS device layer must never form
+/// `&KvmRun` or `&mut KvmRun` references directly over pages concurrently mapped
+/// writable into userspace:
+///
+/// - `read_volatile` / `write_volatile` and raw byte copies do not provide Rust
+///   memory-model synchronization against concurrent userspace threads or
+///   guarantee an atomic multi-field snapshot.
+/// - Field ownership across the shared `vcpu_fd` mapping depends on the
+///   `KVM_RUN` execution phase rather than a fixed byte prefix:
+///   1. **Pre-entry copy-in & validation**: copy only the phase-relevant
+///      userspace inputs (`request_interrupt_window`, `kvm_dirty_regs` and
+///      `sync_regs` when `KVM_CAP_SYNC_REGS` is enabled, and pending
+///      `KVM_EXIT_IO_IN` / `KVM_EXIT_MMIO` read-completion bytes when resuming
+///      an in-flight I/O exit) into private kernel storage, then validate all
+///      single-field and cross-field bounds on that private copy against
+///      concurrent userspace TOCTOU mutation.
+///   2. **In-flight execution**: `immediate_exit` may be written asynchronously
+///      by userspace; polling it requires audited atomic/synchronization
+///      primitives over the shared host mapping whose platform memory
+///      preconditions are upheld by the device layer's shared-page abstraction.
+///   3. **Exit writeback**: write back only the kernel-owned fields valid for
+///      the active exit transition (`exit_reason`,
+///      `ready_for_interrupt_injection`, `if_flag`, `flags`, `cr8`,
+///      `apic_base`, active `exit_payload` bytes, and `kvm_valid_regs` /
+///      `sync_regs` when advertised), without blindly overwriting
+///      `request_interrupt_window`, `immediate_exit`, `kvm_dirty_regs`, or
+///      unowned `sync_regs` and PIO regions.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct KvmRun {
@@ -125,7 +148,8 @@ pub struct KvmRun {
 }
 
 impl KvmRun {
-    /// Writes a typed `Pod` exit payload at offset 0 of `exit_payload`, zeroing trailing bytes.
+    /// Writes a typed `Pod` exit payload at offset 0 of an owned private
+    /// `KvmRun`'s `exit_payload`, zeroing trailing bytes.
     pub fn write_payload<T: Pod>(&mut self, payload: &T) {
         const {
             assert!(size_of::<T>() <= 256);
@@ -135,7 +159,8 @@ impl KvmRun {
         self.exit_payload[..bytes.len()].copy_from_slice(bytes);
     }
 
-    /// Reads a typed `Pod` exit payload from offset 0 of `exit_payload`.
+    /// Reads a typed `Pod` exit payload from offset 0 of an owned private
+    /// `KvmRun`'s `exit_payload`.
     pub fn read_payload<T: Pod>(&self) -> T {
         const {
             assert!(size_of::<T>() <= 256);
@@ -143,12 +168,12 @@ impl KvmRun {
         bytemuck::pod_read_unaligned(&self.exit_payload[..size_of::<T>()])
     }
 
-    /// Reads the `KvmSyncRegs` view from `sync_regs`.
+    /// Reads the `KvmSyncRegs` view from an owned private `KvmRun`'s `sync_regs`.
     pub fn read_sync_regs(&self) -> KvmSyncRegs {
         bytemuck::pod_read_unaligned(&self.sync_regs[..size_of::<KvmSyncRegs>()])
     }
 
-    /// Writes `KvmSyncRegs` into `sync_regs`.
+    /// Writes `KvmSyncRegs` into an owned private `KvmRun`'s `sync_regs`.
     pub fn write_sync_regs(&mut self, regs: &KvmSyncRegs) {
         let bytes = bytemuck::bytes_of(regs);
         self.sync_regs[..bytes.len()].copy_from_slice(bytes);
@@ -187,7 +212,8 @@ pub struct KvmExitIo {
     pub port: u16,
     /// Number of datum repetitions (`1` for scalar `IN`/`OUT`, `>= 1` for `REP INS`/`OUTS`).
     pub count: u32,
-    /// Byte offset from the start of `KvmRun` to the PIO data buffer (`4096`).
+    /// Byte offset from the start of `KvmRun` to the PIO data buffer within
+    /// the `vcpu_fd` mapping (typically `KVM_PIO_PAGE_OFFSET * PAGE_SIZE`).
     pub data_offset: u64,
 }
 

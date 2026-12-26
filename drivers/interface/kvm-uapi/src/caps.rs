@@ -10,22 +10,20 @@
 /// Frozen Linux KVM binary ABI version (`KVM_API_VERSION`).
 pub const KVM_API_VERSION: u32 = 12;
 
-/// Linux `misc` character device major number (`10`).
+/// Project convenience constant for the Linux `misc` character device major
+/// (`MISC_MAJOR = 10` in `include/uapi/linux/major.h`).
 pub const KVM_DEV_MAJOR: u32 = 10;
-/// Assigned Linux `misc` minor number for `/dev/kvm` (`232`).
+/// Project convenience constant for `/dev/kvm`'s assigned Linux `misc` minor
+/// (`KVM_MINOR = 232` in Linux `include/linux/miscdevice.h` and
+/// `Documentation/admin-guide/devices.txt`; not exported by `include/uapi/linux/kvm.h`).
 pub const KVM_DEV_MINOR: u32 = 232;
 
-/// Page index inside the `vcpu_fd` `mmap` region used for PIO data buffers.
+/// Page index inside the `vcpu_fd` `mmap` region used for x86 PIO data buffers
+/// when included in `KVM_GET_VCPU_MMAP_SIZE`.
 pub const KVM_PIO_PAGE_OFFSET: usize = 1;
-/// Page index inside the `vcpu_fd` `mmap` region reserved for coalesced MMIO.
+/// Page index inside the `vcpu_fd` `mmap` region used for the coalesced MMIO
+/// ring when included in `KVM_GET_VCPU_MMAP_SIZE`.
 pub const KVM_COALESCED_MMIO_PAGE_OFFSET: usize = 2;
-/// Total number of 4 KiB pages exposed when mapping a `vcpu_fd` (`12 KiB`:
-/// page `0` `KvmRun`, page `1` PIO data buffer, page `2` coalesced MMIO ring).
-///
-/// Backends that have not yet enabled coalesced MMIO still expose the 3-page
-/// (`12288`-byte) `KVM_GET_VCPU_MMAP_SIZE` arena while reporting `0` for
-/// `KVM_CAP_COALESCED_MMIO` and leaving page `2` zeroed.
-pub const KVM_VCPU_MMAP_PAGES: usize = 3;
 
 /// Architectural interrupt vector count on x86 (`256`).
 pub const KVM_NR_INTERRUPTS: usize = 256;

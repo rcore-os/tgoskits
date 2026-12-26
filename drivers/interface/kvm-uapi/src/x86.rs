@@ -210,6 +210,10 @@ pub struct KvmSregs {
 }
 
 /// `struct kvm_fpu` (`416` bytes) in `FXSAVE`-compatible layout.
+///
+/// [`KvmFpu::default`] returns an all-zero wire structure; architectural x87
+/// and SSE power-on reset values (`fcw = 0x037f`, `mxcsr = 0x1f80`) belong to
+/// the hypervisor's runtime vCPU initialization policy.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct KvmFpu {
@@ -239,10 +243,7 @@ pub struct KvmFpu {
 
 impl Default for KvmFpu {
     fn default() -> Self {
-        let mut fpu = Self::zeroed();
-        fpu.fcw = 0x037f;
-        fpu.mxcsr = 0x1f80;
-        fpu
+        Self::zeroed()
     }
 }
 

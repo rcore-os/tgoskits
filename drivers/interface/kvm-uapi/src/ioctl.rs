@@ -48,7 +48,7 @@ pub const KVM_CREATE_VM: u32 = io(0x01);
 pub const KVM_GET_MSR_INDEX_LIST: u32 = iowr::<KvmMsrListHeader>(0x02);
 /// Queries whether a `KVM_CAP_*` extension is supported.
 pub const KVM_CHECK_EXTENSION: u32 = io(0x03);
-/// Returns the byte length to `mmap` on a `vcpu_fd` (`12288`).
+/// Returns the byte length of the per-vCPU shared memory region to `mmap` on a `vcpu_fd`.
 pub const KVM_GET_VCPU_MMAP_SIZE: u32 = io(0x04);
 /// Fills `KvmCpuid2Header` and trailing `KvmCpuidEntry2` entries supported by hardware.
 pub const KVM_GET_SUPPORTED_CPUID: u32 = iowr::<KvmCpuid2Header>(0x05);

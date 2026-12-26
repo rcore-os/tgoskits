@@ -42,7 +42,7 @@ const _: () = {
     assert!(align_of::<KvmRun>() == 8);
     assert!(offset_of!(KvmRun, request_interrupt_window) == 0);
     assert!(offset_of!(KvmRun, immediate_exit) == 1);
-    assert!(offset_of!(KvmRun, exit_reason) == KVM_RUN_USER_OWNED_HEADER_BYTES);
+    assert!(offset_of!(KvmRun, exit_reason) == 8);
     assert!(offset_of!(KvmRun, ready_for_interrupt_injection) == 12);
     assert!(offset_of!(KvmRun, if_flag) == 13);
     assert!(offset_of!(KvmRun, flags) == 14);
@@ -175,5 +175,10 @@ mod tests {
         assert_eq!(out.base_address, 0xfec0_0000);
         assert_eq!(out.redirtbl[2], 0x0001_0032);
         assert!(chip.chip[216..].iter().all(|&b| b == 0));
+        assert!(
+            bytemuck::bytes_of(&KvmFpu::default())
+                .iter()
+                .all(|&b| b == 0)
+        );
     }
 }

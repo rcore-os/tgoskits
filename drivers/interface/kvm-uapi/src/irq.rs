@@ -328,7 +328,11 @@ pub const KVM_IOEVENTFD_FLAG_PIO: u32 = 1 << 1;
 pub const KVM_IOEVENTFD_FLAG_DEASSIGN: u32 = 1 << 2;
 /// VirtIO CCW notification (unused on x86_64).
 pub const KVM_IOEVENTFD_FLAG_VIRTIO_CCW_NOTIFY: u32 = 1 << 3;
-/// Mask of all defined `KVM_IOEVENTFD_FLAG_*` bits.
+/// Mask of all valid `kvm_ioeventfd_flag_nr_*` bits (`0x1f`, bits `0..=4`).
+///
+/// Upstream `include/uapi/linux/kvm.h` includes bit `4`
+/// (`kvm_ioeventfd_flag_nr_fast_mmio`) in `kvm_ioeventfd_flag_nr_max` without
+/// defining a public `KVM_IOEVENTFD_FLAG_*` macro for it.
 pub const KVM_IOEVENTFD_VALID_FLAG_MASK: u32 = (1 << 5) - 1;
 
 /// `struct kvm_ioeventfd` (`64` bytes) for `KVM_IOEVENTFD`.
