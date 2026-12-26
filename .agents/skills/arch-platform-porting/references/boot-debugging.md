@@ -488,9 +488,9 @@ BUSY/TXFF，且 entry/exit 仍增长，先核对重复初始化及发送使能�
 地址重绑重新初始化硬件。不要通过增加 timeout、丢弃输出或降低 vCPU 负载
 处理这一所有权错误，也不要在 SCTLR.M 开启到重定位之间新增串口探针。
 
-## AArch64 Linux Image 装载范围
+## AArch64 与 RISC-V 64 Linux Image 装载范围
 
-AArch64 的 `_head` 必须用 `__kernel_code_end - _head` 填写 Linux `Image` 头的 `image_size`，让内核段覆盖 `.bss`、CPU0 启动栈和页对齐末端。Linux arm64 kexec 把 initrd 放在 `kernel + image_size`；若该字段像基线一样止于 `_edata`，initrd 会落入新内核的 BSS 或启动栈，接收端在建立内存图时冲突。`__kernel_code_end` 由 `platforms/someboot/src/ld/bss.ld` 在 `.bss` 的 CPU0 栈和页对齐之后定义，字段位于 `platforms/someboot/src/arch/aarch64/head.rs`，与 Linux `arch/arm64/kernel/image.h` 的 `_end - _text` 内核大小约定一致。主 CI 通过 `platforms/someboot/tests/direct_boot_handoff_contract.rs` 与 `scripts/axbuild/src/starry/build.rs` 中的 `validate_aarch64_image_artifact()` 自动校验该头部契约。
+AArch64 与 RISC-V 64 的 `_head` 都必须用 `__kernel_code_end - _head` 填写 Linux `Image` 头的 `image_size`，让内核段覆盖 `.bss`、CPU0 启动栈和页对齐末端。Linux `kexec_file_load` 以及遵循 AArch64/RISC-V Image 引导协议的装载器会把 initrd / DTB 放在 `kernel + image_size` 之后；若该字段像旧基线一样止于 `__kernel_load_end`（`_edata`），initrd 或 DTB 会落入新内核的 BSS 或启动栈，在清零 `.bss` 或建立内存图时发生冲突。`__kernel_code_end` 由 `platforms/someboot/src/ld/bss.ld` 在 `.bss` 的 CPU0 栈和页对齐之后定义，字段分别位于 `platforms/someboot/src/arch/aarch64/head.rs` 与 `platforms/someboot/src/arch/riscv64/entry.rs`，分别与 Linux AArch64 `_end - _text` 及 RISC-V `_end - _start` 内核大小约定一致。主 CI 通过 `platforms/someboot/tests/direct_boot_handoff_contract.rs` 与 `scripts/axbuild/src/starry/build.rs` 中的 `validate_aarch64_image_artifact()` / `validate_riscv_image_artifact()` 自动校验该头部契约。
 
 ## GICv3 ITS 挂起表
 
