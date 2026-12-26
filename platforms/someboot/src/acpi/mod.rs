@@ -333,6 +333,18 @@ mod tests {
         assert!(unsafe { validate_warm_acpi(rsdp_address, reserved(xsdt.len())) }.is_some());
         // SAFETY: the same fixtures, with the XSDT covered short by one byte.
         assert!(unsafe { validate_warm_acpi(rsdp_address, reserved(xsdt.len() - 1)) }.is_none());
+        // The OEM field need not be UTF-8. Repair the legacy checksum so
+        // the full descriptor still has the same byte sum.
+        rsdp[9] = 0xff;
+        rsdp[8] = 0;
+        rsdp[8] = checksum(&rsdp[..20]);
+        // SAFETY: both complete tables remain backed by the stack fixtures.
+        assert!(unsafe { validate_warm_acpi(rsdp_address, reserved(xsdt.len())) }.is_some());
+        rsdp[32] ^= 1;
+        // SAFETY: only the extended checksum was corrupted.
+        assert!(unsafe { validate_warm_acpi(rsdp_address, reserved(xsdt.len())) }.is_none());
+        rsdp[32] ^= 1;
+
         xsdt[9] ^= 1;
         // SAFETY: the same fixtures, with the XSDT checksum corrupted.
         assert!(unsafe { validate_warm_acpi(rsdp_address, reserved(xsdt.len())) }.is_none());
