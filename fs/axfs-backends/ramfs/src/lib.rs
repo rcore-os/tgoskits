@@ -38,6 +38,7 @@ use transaction::retire_directory;
 const TMPFS_MAGIC: u32 = 0x0102_1994;
 const RAMFS_MAGIC: u32 = 0x8584_58f6;
 const STATFS_BLOCK_SIZE: u64 = 4096;
+const STAT_BLOCK_SIZE: u64 = 512;
 const DEFAULT_TMPFS_SIZE: u64 = 4 * 1024 * 1024 * 1024;
 
 const TMPFS_NESTED_DIR_ENTRIES_SUBCLASS: u32 = 1;
@@ -83,6 +84,8 @@ impl Borrow<str> for FileName {
 pub trait FileStorage: Any + Send + Sync {
     /// Returns the current byte length of the file.
     fn len(&self) -> u64;
+    /// Returns the number of bytes occupied by resident storage pages.
+    fn allocated_bytes(&self) -> u64;
     /// Returns whether the current byte length is zero.
     fn is_empty(&self) -> bool {
         self.len() == 0
@@ -796,13 +799,14 @@ impl NodeOps for MemoryNode {
             _ => metadata.size = self.inode.file_len(),
         }
 
-        // Set st_blocks according to Linux ramfs semantics:
-        // - ramfs regular files: st_blocks = ceil(size / 4096) * 8
-        // - all other cases (directories, symlinks, special files, tmpfs/devtmpfs): st_blocks = 0
+        // Report resident-page allocation for ramfs regular files only; other
+        // node types and the shared tmpfs/devtmpfs mounts keep the existing
+        // zero blocks value.
         metadata.blocks = 0;
-        if matches!(&self.inode.content, NodeContent::File(_)) && self.fs.fs_type == RAMFS_MAGIC {
-            // ceil(size / 4096) * 8; empty files stay 0
-            metadata.blocks = metadata.size.div_ceil(4096) * 8;
+        if let NodeContent::File(storage) = &self.inode.content
+            && self.fs.fs_type == RAMFS_MAGIC
+        {
+            metadata.blocks = storage.allocated_bytes().div_ceil(STAT_BLOCK_SIZE);
         }
         Ok(metadata)
     }

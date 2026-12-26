@@ -813,6 +813,11 @@ impl ResidentPages {
         self.len() == 0
     }
 
+    /// Returns the number of bytes occupied by resident cached pages.
+    pub fn allocated_bytes(&self) -> u64 {
+        self.shared.page_cache.lock().len() as u64 * PAGE_SIZE as u64
+    }
+
     /// Binds resident I/O to the inode being accessed.
     pub fn bind(&self, file: FileNode) -> CacheIo {
         CacheIo {
