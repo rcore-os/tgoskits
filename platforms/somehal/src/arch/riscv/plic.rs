@@ -209,6 +209,7 @@ pub(super) fn deactivate_guest_source(source: NonZeroU32) -> Result<(), crate::i
 fn get_irq_handler() -> Option<&'static RiscvPlicIrqHandler> {
     match external_backend()? {
         ExternalIrqBackend::Plic(handler) => Some(*handler),
+        #[cfg(target_arch = "riscv64")]
         ExternalIrqBackend::AplicImsic(_) => None,
     }
 }
