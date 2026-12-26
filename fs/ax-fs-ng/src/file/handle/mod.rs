@@ -399,6 +399,11 @@ impl Seek for &File {
             let new_pos = match pos {
                 SeekFrom::Start(pos) => pos,
                 SeekFrom::End(off) => {
+                    // Sequential files (seq_file) reject SEEK_END with EINVAL;
+                    // a failed lseek must not alter the current offset.
+                    if !self.inner.supports_seek_end() {
+                        return Err(ax_io::Error::InvalidInput);
+                    }
                     let size = self.inner.len().map_err(vfs_error_to_io_error)?;
                     size.checked_add_signed(off)
                         .ok_or(ax_io::Error::InvalidInput)?
@@ -1203,6 +1208,273 @@ mod tests {
             ));
             // A leaked writer lease would keep this inode out of new executors.
             assert!(crate::file::ExecutableFile::acquire(location).is_ok());
+        }
+
+        #[test]
+        fn seq_object_seek_end_rejected_and_side_effect_free() {
+            let _guard = DROP_METADATA_UPDATE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let counter = Arc::new(core::sync::atomic::AtomicUsize::new(1));
+            let counter_clone = counter.clone();
+            let filesystem = SimpleFs::new_with(
+                crate::filesystem_domain(),
+                "seq-seek-test".into(),
+                0,
+                move |fs| {
+                    let mut entries = DirSchema::new();
+                    let c = counter_clone.clone();
+                    entries.add(
+                        "seq",
+                        SpecialFsFile::new_regular_with_perm(
+                            fs.clone(),
+                            axfs_ng_vfs::tree::SeqObject::new(move || {
+                                let n = c.load(core::sync::atomic::Ordering::Relaxed);
+                                Ok(format!("content-v{}\n", n))
+                            }),
+                            NodePermission::from_bits_truncate(0o444),
+                        ),
+                    );
+                    SimpleDir::new_maker(fs, Arc::new(entries))
+                },
+            );
+            let location = Location::new(Mountpoint::new_root(&filesystem), filesystem.root_dir())
+                .lookup_no_follow("seq")
+                .unwrap();
+            let file = OpenOptions::new()
+                .read(true)
+                .open_loc(location)
+                .unwrap()
+                .into_file()
+                .unwrap();
+
+            // Read a few bytes to advance position.
+            let mut buf = [0u8; 4];
+            assert_eq!(file.read(&mut buf[..]).unwrap(), 4);
+            assert_eq!(file.position(), Some(4));
+
+            // SEEK_END must fail with InvalidInput.
+            let mut f = &file;
+            let result = f.seek(ax_io::SeekFrom::End(0));
+            assert!(
+                matches!(result, Err(ax_io::Error::InvalidInput)),
+                "expected InvalidInput, got {:?}",
+                result
+            );
+            // Position must be unchanged after a failed SEEK_END.
+            assert_eq!(file.position(), Some(4));
+
+            // SEEK_END(-1) also fails.
+            let result = (&file).seek(ax_io::SeekFrom::End(-1));
+            assert!(matches!(result, Err(ax_io::Error::InvalidInput)));
+            assert_eq!(file.position(), Some(4));
+
+            // Read after the failed SEEK_END continues from the cached content.
+            let mut rest = [0u8; 32];
+            let n = file.read(&mut rest[..]).unwrap();
+            assert!(n > 0);
+            assert!(
+                core::str::from_utf8(&rest[..n])
+                    .unwrap()
+                    .starts_with("ent-v1"),
+                "unexpected content: {:?}",
+                core::str::from_utf8(&rest[..n])
+            );
+        }
+
+        #[test]
+        fn seq_object_chunked_read_and_rewind_refreshes_content() {
+            let _guard = DROP_METADATA_UPDATE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let counter = Arc::new(core::sync::atomic::AtomicUsize::new(1));
+            let counter_clone = counter.clone();
+            let filesystem = SimpleFs::new_with(
+                crate::filesystem_domain(),
+                "seq-chunked-test".into(),
+                0,
+                move |fs| {
+                    let mut entries = DirSchema::new();
+                    let c = counter_clone.clone();
+                    entries.add(
+                        "seq",
+                        SpecialFsFile::new_regular_with_perm(
+                            fs.clone(),
+                            axfs_ng_vfs::tree::SeqObject::new(move || {
+                                let n = c.load(core::sync::atomic::Ordering::Relaxed);
+                                Ok(format!("line-v{}\n", n))
+                            }),
+                            NodePermission::from_bits_truncate(0o444),
+                        ),
+                    );
+                    SimpleDir::new_maker(fs, Arc::new(entries))
+                },
+            );
+            let location = Location::new(Mountpoint::new_root(&filesystem), filesystem.root_dir())
+                .lookup_no_follow("seq")
+                .unwrap();
+            let file = OpenOptions::new()
+                .read(true)
+                .open_loc(location)
+                .unwrap()
+                .into_file()
+                .unwrap();
+
+            // Chunked read: 3 bytes at a time until EOF.
+            let mut collected = Vec::new();
+            let mut chunk = [0u8; 3];
+            loop {
+                let n = file.read(&mut chunk[..]).unwrap();
+                if n == 0 {
+                    break;
+                }
+                collected.extend_from_slice(&chunk[..n]);
+            }
+            let text = core::str::from_utf8(&collected).unwrap();
+            assert_eq!(text, "line-v1\n");
+
+            // Update the content source.
+            counter.store(2, core::sync::atomic::Ordering::Relaxed);
+
+            // Seek to Start(0) must rewind and allow re-reading.
+            let new_pos = (&file).seek(ax_io::SeekFrom::Start(0)).unwrap();
+            assert_eq!(new_pos, 0);
+
+            // Read the updated content (cache refreshes at offset 0).
+            let mut buf = [0u8; 64];
+            let n = file.read(&mut buf[..]).unwrap();
+            let text = core::str::from_utf8(&buf[..n]).unwrap();
+            assert_eq!(text, "line-v2\n");
+
+            // SeekFrom::Current negative to 0 also triggers refresh.
+            counter.store(3, core::sync::atomic::Ordering::Relaxed);
+            // Read 4 bytes first to advance position.
+            let mut tmp = [0u8; 4];
+            let _ = file.read(&mut tmp[..]).unwrap();
+            let cur_pos = file.position().unwrap();
+            // Seek back to 0 via Current.
+            let new_pos = (&file)
+                .seek(ax_io::SeekFrom::Current(-(cur_pos as i64)))
+                .unwrap();
+            assert_eq!(new_pos, 0);
+            let n = file.read(&mut buf[..]).unwrap();
+            let text = core::str::from_utf8(&buf[..n]).unwrap();
+            assert_eq!(text, "line-v3\n");
+        }
+
+        #[test]
+        fn seq_object_independent_opens_have_isolated_caches() {
+            let _guard = DROP_METADATA_UPDATE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let counter = Arc::new(core::sync::atomic::AtomicUsize::new(1));
+            let counter_clone = counter.clone();
+            let filesystem = SimpleFs::new_with(
+                crate::filesystem_domain(),
+                "seq-open-isolation-test".into(),
+                0,
+                move |fs| {
+                    let mut entries = DirSchema::new();
+                    let c = counter_clone.clone();
+                    entries.add(
+                        "seq",
+                        SpecialFsFile::new_regular_with_perm(
+                            fs.clone(),
+                            axfs_ng_vfs::tree::SeqObject::new(move || {
+                                let n = c.load(core::sync::atomic::Ordering::Relaxed);
+                                Ok(format!("line-v{}\n", n))
+                            }),
+                            NodePermission::from_bits_truncate(0o444),
+                        ),
+                    );
+                    SimpleDir::new_maker(fs, Arc::new(entries))
+                },
+            );
+            let location = Location::new(Mountpoint::new_root(&filesystem), filesystem.root_dir())
+                .lookup_no_follow("seq")
+                .unwrap();
+
+            let open = || {
+                OpenOptions::new()
+                    .read(true)
+                    .open_loc(location.clone())
+                    .unwrap()
+                    .into_file()
+                    .unwrap()
+            };
+
+            // Open file1 and read only the first 5 bytes of "line-v1\n",
+            // leaving the read mid-buffer at offset 5.
+            let file1 = open();
+            let mut buf = [0u8; 64];
+            let n = file1.read(&mut buf[..5]).unwrap();
+            assert_eq!(n, 5);
+            assert_eq!(core::str::from_utf8(&buf[..n]).unwrap(), "line-");
+            assert_eq!(file1.position(), Some(5));
+
+            // Change the counter so a fresh open sees "line-v2\n".
+            counter.store(2, core::sync::atomic::Ordering::Relaxed);
+
+            // file2 is an independent open with its own empty cache.
+            // Reading from offset 0 must get the fresh content "line-v2\n".
+            let file2 = Arc::new(open());
+            let n = (&*file2).read(&mut buf[..]).unwrap();
+            assert_eq!(core::str::from_utf8(&buf[..n]).unwrap(), "line-v2\n");
+
+            // file1's cached buffer is independent: continuing from offset 5
+            // must yield the remaining bytes of the original "line-v1\n",
+            // proving file2's offset-0 read did not clobber file1's cache.
+            let n = file1.read(&mut buf[..]).unwrap();
+            assert_eq!(core::str::from_utf8(&buf[..n]).unwrap(), "v1\n");
+
+            // Rewind file1 to 0; it should refresh and get "line-v2\n".
+            let _ = (&file1).seek(ax_io::SeekFrom::Start(0)).unwrap();
+            let n = file1.read(&mut buf[..]).unwrap();
+            assert_eq!(core::str::from_utf8(&buf[..n]).unwrap(), "line-v2\n");
+
+            // Duplicate (Arc clone) of file2 shares position and cache.
+            let file2_dup = Arc::clone(&file2);
+            // file2 position is after "line-v2\n" (8 bytes). Rewind via dup.
+            let _ = (&*file2_dup).seek(ax_io::SeekFrom::Start(0)).unwrap();
+            // Both share position: file2.position() should also be 0.
+            assert_eq!(file2.position(), Some(0));
+            let n = (&*file2_dup).read(&mut buf[..]).unwrap();
+            assert_eq!(core::str::from_utf8(&buf[..n]).unwrap(), "line-v2\n");
+            // file2 also sees the updated position.
+            assert_eq!(file2.position(), Some(8));
+        }
+
+        #[test]
+        fn normal_regular_file_supports_seek_end() {
+            let _guard = DROP_METADATA_UPDATE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let state = Arc::new(PerOpenState::new());
+            {
+                let mut contents = state.contents.lock().unwrap();
+                contents.extend_from_slice(b"hello world");
+            }
+            let location = PerOpenTestFile::new(state).into_location();
+            let file = OpenOptions::new()
+                .read(true)
+                .open_loc(location)
+                .unwrap()
+                .into_file()
+                .unwrap();
+
+            // SEEK_END(0) must succeed for a normal regular file.
+            let pos = (&file).seek(ax_io::SeekFrom::End(0)).unwrap();
+            assert_eq!(pos, 11);
+
+            // SEEK_END(-5) must also succeed.
+            let pos = (&file).seek(ax_io::SeekFrom::End(-5)).unwrap();
+            assert_eq!(pos, 6);
+
+            // Read from position 6 should give "world".
+            let mut buf = [0u8; 5];
+            let n = file.read(&mut buf[..]).unwrap();
+            assert_eq!(n, 5);
+            assert_eq!(&buf, b"world");
         }
     }
 

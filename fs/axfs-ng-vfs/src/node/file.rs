@@ -105,6 +105,15 @@ pub trait RegularFileOps: NodeOps {
         Ok(None)
     }
 
+    /// Returns whether `SEEK_END` is accepted for this file.
+    ///
+    /// Sequential files (e.g. Linux `seq_file`) reject `SEEK_END` with
+    /// `EINVAL`; regular files accept it and compute the position from
+    /// `self.len()`. The default is `true`.
+    fn supports_seek_end(&self) -> bool {
+        true
+    }
+
     /// Pins this native file's data owner without resolving a name.
     ///
     /// The returned node must be this exact object. Its native length, data,

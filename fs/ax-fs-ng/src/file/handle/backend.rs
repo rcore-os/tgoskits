@@ -149,6 +149,22 @@ impl FileBackend {
         }
     }
 
+    /// Returns whether `SEEK_END` is accepted by this backend.
+    ///
+    /// Sequential files (e.g. Linux `seq_file`) reject `SEEK_END` with
+    /// `EINVAL`; regular files accept it and compute the position from
+    /// the file length.
+    pub fn supports_seek_end(&self) -> bool {
+        match self {
+            Self::OpenedRegular { operations, .. } => operations.inner().supports_seek_end(),
+            Self::Direct(location) => location
+                .entry()
+                .as_file()
+                .map_or(true, |f| f.inner().supports_seek_end()),
+            Self::Cached(_) | Self::Opened { .. } => true,
+        }
+    }
+
     fn regular_operations(&self) -> VfsResult<&FileNode> {
         match self {
             Self::OpenedRegular { operations, .. } => Ok(operations),
