@@ -15,6 +15,7 @@ use vstd::{
 
 verus! {
 
+
 pub open spec fn is_power_of_two(value: usize) -> bool {
     value != 0 && (value & ((value - 1) as usize)) == 0
 }
@@ -511,14 +512,150 @@ where
         && <usize as vstd::std_specs::convert::IntoSpec<A>>::obeys_into_spec()
         && forall|v: usize|
             #[trigger] addr_to_usize(usize_to_addr::<A>(v)) == v as int
+        && forall|a: A|
+            #[trigger] usize_to_addr::<A>(addr_usize(a)) == a
 }
 
-// Verus requires an external trait declaration before a production function
-// can use `MemoryAddr` as a generic bound. No methods are trusted or assumed
-// here; the concrete `usize` laws are proved by `lemma_usize_addr_laws`.
-#[verifier::external_trait_specification]
-pub trait ExMemoryAddr: Copy + From<usize> + Into<usize> + Ord {
-    type ExternalTraitSpecificationFor: crate::MemoryAddr;
+pub open spec fn addr_laws<A>() -> bool
+where
+    A: core::convert::Into<usize> + core::convert::From<usize> + core::cmp::Ord,
+{
+    addr_conversion_consistent::<A>() && addr_ordering_consistent::<A>()
+}
+
+pub open spec fn checked_add_matches<A: core::convert::Into<usize>>(
+    a: A,
+    rhs: usize,
+    result: Option<A>,
+) -> bool {
+    let x: int = addr_to_usize(a);
+    if x + rhs as int <= crate::verification::usize_max_as_int() {
+        result is Some && addr_to_usize(result->0) == x + rhs as int
+    } else {
+        result is None
+    }
+}
+
+pub open spec fn usize_max_as_int() -> int {
+    usize::MAX as int
+}
+
+pub open spec fn addr_usize<A: core::convert::Into<usize>>(a: A) -> usize {
+    <A as vstd::std_specs::convert::IntoSpec<usize>>::into_spec(a)
+}
+
+pub open spec fn into_usize_obeys<U: core::convert::Into<usize>>() -> bool {
+    <U as vstd::std_specs::convert::IntoSpec<usize>>::obeys_into_spec()
+}
+
+pub open spec fn checked_sub_matches<A: core::convert::Into<usize>>(
+    a: A,
+    rhs: usize,
+    result: Option<A>,
+) -> bool {
+    let x: int = addr_to_usize(a);
+    if x >= rhs as int {
+        result is Some && addr_to_usize(result->0) == x - rhs as int
+    } else {
+        result is None
+    }
+}
+
+pub open spec fn checked_sub_addr_matches<A: core::convert::Into<usize>>(
+    a: A,
+    b: A,
+    result: Option<usize>,
+) -> bool {
+    let x: int = addr_to_usize(a);
+    let y: int = addr_to_usize(b);
+    if x >= y {
+        result is Some && result->0 as int == x - y
+    } else {
+        result is None
+    }
+}
+
+pub open spec fn sub_addr_matches<A: core::convert::Into<usize>>(
+    a: A,
+    b: A,
+    result: usize,
+) -> bool {
+    addr_to_usize(a) >= addr_to_usize(b)
+        ==> result as int == addr_to_usize(a) - addr_to_usize(b)
+}
+
+pub open spec fn wrapping_sub_value(x: int, y: int) -> int {
+    if x >= y {
+        x - y
+    } else {
+        x + (crate::verification::usize_max_as_int() + 1) - y
+    }
+}
+
+pub open spec fn wrapping_sub_addr_matches<A: core::convert::Into<usize>>(
+    a: A,
+    b: A,
+    result: usize,
+) -> bool {
+    result as int == wrapping_sub_value(addr_to_usize(a), addr_to_usize(b))
+}
+
+pub open spec fn addr_align_offset_matches<A: core::convert::Into<usize>>(
+    a: A,
+    align: usize,
+    result: usize,
+) -> bool {
+    is_power_of_two(align) ==> result as int == addr_to_usize(a) % (align as int)
+}
+
+pub open spec fn addr_alignment_offset<A: core::convert::Into<usize>>(
+    a: A,
+    align: usize,
+) -> int {
+    addr_to_usize(a) % (align as int)
+}
+
+pub open spec fn addr_align_down_matches<A: core::convert::Into<usize>>(
+    a: A,
+    align: usize,
+    result: A,
+) -> bool {
+    is_power_of_two(align) ==> addr_to_usize(result) == addr_to_usize(a)
+        - addr_alignment_offset(a, align)
+}
+
+pub open spec fn addr_is_aligned_matches<A: core::convert::Into<usize>>(
+    a: A,
+    align: usize,
+    result: bool,
+) -> bool {
+    is_power_of_two(align) ==> result == (addr_alignment_offset(a, align) == 0)
+}
+
+pub open spec fn addr_align_up_matches<A: core::convert::Into<usize>>(
+    a: A,
+    align: usize,
+    result: A,
+) -> bool {
+    is_power_of_two(align) && align_up_value(addr_usize(a), align) <= usize::MAX as int
+        ==> addr_to_usize(result) == align_up_value(addr_usize(a), align)
+}
+
+pub open spec fn addr_range_is_empty_matches<A: core::convert::Into<usize>>(
+    start: A,
+    end: A,
+    result: bool,
+) -> bool {
+    result <==> (addr_to_usize(start) >= addr_to_usize(end))
+}
+
+pub open spec fn addr_range_size_matches<A: core::convert::Into<usize>>(
+    start: A,
+    end: A,
+    result: usize,
+) -> bool {
+    addr_to_usize(start) <= addr_to_usize(end)
+        ==> result as int == addr_to_usize(end) - addr_to_usize(start)
 }
 
 pub open spec fn ordering_is_lt(order: Option<core::cmp::Ordering>) -> bool {
@@ -792,6 +929,11 @@ pub proof fn lemma_usize_addr_laws()
             #[trigger] addr_to_usize(usize_to_addr::<usize>(v)) == v as int by {
             assert(usize_to_addr::<usize>(v) == v);
         }
+        assert forall|a: usize|
+            #[trigger] usize_to_addr::<usize>(addr_usize(a)) == a by {
+            assert(addr_usize(a) == a);
+            assert(usize_to_addr::<usize>(a) == a);
+        }
     }
     assert(addr_ordering_consistent::<usize>()) by {
         assert forall|a: usize, b: usize|
@@ -1057,6 +1199,329 @@ pub proof fn witness_exhausted_reads_twice() {
     let one_byte: usize = 1;
     assert(page_iter_step(0x1000, 0x1000, 0x1000, 0x1000, one_byte, false, 0));
     assert(page_iter_step(0x1000, 0x1000, 0x1000, 0x1000, one_byte, false, 0));
+}
+
+
+// ---------------------------------------------------------------------------
+// Concrete wrapper address views and std-spec bridges
+// ---------------------------------------------------------------------------
+
+pub open spec fn virt_addr_value(a: crate::VirtAddr) -> int {
+    a.0 as int
+}
+
+pub open spec fn phys_addr_value(a: crate::PhysAddr) -> int {
+    a.0 as int
+}
+
+pub open spec fn make_virt_addr(v: usize) -> crate::VirtAddr {
+    crate::VirtAddr(v)
+}
+
+pub open spec fn make_phys_addr(v: usize) -> crate::PhysAddr {
+    crate::PhysAddr(v)
+}
+
+#[cfg(verus_only)]
+impl vstd::std_specs::convert::FromSpecImpl<usize> for crate::VirtAddr {
+    open spec fn obeys_from_spec() -> bool {
+        true
+    }
+
+    open spec fn from_spec(v: usize) -> Self {
+        make_virt_addr(v)
+    }
+}
+
+#[cfg(verus_only)]
+impl vstd::std_specs::convert::FromSpecImpl<crate::VirtAddr> for usize {
+    open spec fn obeys_from_spec() -> bool {
+        true
+    }
+
+    open spec fn from_spec(a: crate::VirtAddr) -> Self {
+        virt_addr_value(a) as usize
+    }
+}
+
+#[cfg(verus_only)]
+impl vstd::std_specs::convert::FromSpecImpl<usize> for crate::PhysAddr {
+    open spec fn obeys_from_spec() -> bool {
+        true
+    }
+
+    open spec fn from_spec(v: usize) -> Self {
+        make_phys_addr(v)
+    }
+}
+
+#[cfg(verus_only)]
+impl vstd::std_specs::convert::FromSpecImpl<crate::PhysAddr> for usize {
+    open spec fn obeys_from_spec() -> bool {
+        true
+    }
+
+    open spec fn from_spec(a: crate::PhysAddr) -> Self {
+        phys_addr_value(a) as usize
+    }
+}
+
+#[cfg(verus_only)]
+impl vstd::std_specs::cmp::PartialEqSpecImpl for crate::VirtAddr {
+    open spec fn obeys_eq_spec() -> bool {
+        true
+    }
+
+    open spec fn eq_spec(&self, other: &Self) -> bool {
+        virt_addr_value(*self) == virt_addr_value(*other)
+    }
+}
+
+#[cfg(verus_only)]
+impl vstd::std_specs::cmp::PartialOrdSpecImpl for crate::VirtAddr {
+    open spec fn obeys_partial_cmp_spec() -> bool {
+        true
+    }
+
+    open spec fn partial_cmp_spec(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        if virt_addr_value(*self) < virt_addr_value(*other) {
+            Some(core::cmp::Ordering::Less)
+        } else if virt_addr_value(*self) > virt_addr_value(*other) {
+            Some(core::cmp::Ordering::Greater)
+        } else {
+            Some(core::cmp::Ordering::Equal)
+        }
+    }
+}
+
+#[cfg(verus_only)]
+impl vstd::std_specs::cmp::OrdSpecImpl for crate::VirtAddr {
+    open spec fn obeys_cmp_spec() -> bool {
+        true
+    }
+
+    open spec fn cmp_spec(&self, other: &Self) -> core::cmp::Ordering {
+        if virt_addr_value(*self) < virt_addr_value(*other) {
+            core::cmp::Ordering::Less
+        } else if virt_addr_value(*self) > virt_addr_value(*other) {
+            core::cmp::Ordering::Greater
+        } else {
+            core::cmp::Ordering::Equal
+        }
+    }
+}
+
+#[cfg(verus_only)]
+impl vstd::std_specs::cmp::PartialEqSpecImpl for crate::PhysAddr {
+    open spec fn obeys_eq_spec() -> bool {
+        true
+    }
+
+    open spec fn eq_spec(&self, other: &Self) -> bool {
+        phys_addr_value(*self) == phys_addr_value(*other)
+    }
+}
+
+#[cfg(verus_only)]
+impl vstd::std_specs::cmp::PartialOrdSpecImpl for crate::PhysAddr {
+    open spec fn obeys_partial_cmp_spec() -> bool {
+        true
+    }
+
+    open spec fn partial_cmp_spec(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        if phys_addr_value(*self) < phys_addr_value(*other) {
+            Some(core::cmp::Ordering::Less)
+        } else if phys_addr_value(*self) > phys_addr_value(*other) {
+            Some(core::cmp::Ordering::Greater)
+        } else {
+            Some(core::cmp::Ordering::Equal)
+        }
+    }
+}
+
+#[cfg(verus_only)]
+impl vstd::std_specs::cmp::OrdSpecImpl for crate::PhysAddr {
+    open spec fn obeys_cmp_spec() -> bool {
+        true
+    }
+
+    open spec fn cmp_spec(&self, other: &Self) -> core::cmp::Ordering {
+        if phys_addr_value(*self) < phys_addr_value(*other) {
+            core::cmp::Ordering::Less
+        } else if phys_addr_value(*self) > phys_addr_value(*other) {
+            core::cmp::Ordering::Greater
+        } else {
+            core::cmp::Ordering::Equal
+        }
+    }
+}
+
+pub proof fn lemma_virt_addr_laws()
+    ensures
+        addr_conversion_consistent::<crate::VirtAddr>(),
+        addr_ordering_consistent::<crate::VirtAddr>(),
+        addr_laws::<crate::VirtAddr>(),
+{
+    assert(addr_conversion_consistent::<crate::VirtAddr>()) by {
+        assert forall|v: usize|
+            #[trigger] addr_to_usize(usize_to_addr::<crate::VirtAddr>(v)) == v as int by {
+            assert(usize_to_addr::<crate::VirtAddr>(v) == make_virt_addr(v));
+            assert(addr_to_usize(make_virt_addr(v)) == v as int);
+        }
+        assert forall|a: crate::VirtAddr|
+            #[trigger] usize_to_addr::<crate::VirtAddr>(addr_usize(a)) == a by {
+            assert(addr_usize(a) == a.0);
+            assert(usize_to_addr::<crate::VirtAddr>(a.0) == make_virt_addr(a.0));
+            assert(make_virt_addr(a.0) == a);
+        }
+    }
+    assert(addr_ordering_consistent::<crate::VirtAddr>()) by {
+        assert forall|a: crate::VirtAddr, b: crate::VirtAddr|
+            #![trigger a.cmp_spec(&b)]
+            match a.cmp_spec(&b) {
+                core::cmp::Ordering::Less => addr_to_usize(a) < addr_to_usize(b),
+                core::cmp::Ordering::Equal => addr_to_usize(a) == addr_to_usize(b),
+                core::cmp::Ordering::Greater => addr_to_usize(a) > addr_to_usize(b),
+            } by {
+            assert(addr_to_usize(a) == virt_addr_value(a));
+            assert(addr_to_usize(b) == virt_addr_value(b));
+        }
+        assert forall|a: crate::VirtAddr, b: crate::VirtAddr|
+            #![trigger a.partial_cmp_spec(&b)]
+            a.partial_cmp_spec(&b) == Some(a.cmp_spec(&b)) by {
+            assert(addr_to_usize(a) == virt_addr_value(a));
+            assert(addr_to_usize(b) == virt_addr_value(b));
+        }
+    }
+    assert(addr_laws::<crate::VirtAddr>());
+}
+
+pub proof fn lemma_virt_addr_numeric(v: usize)
+    ensures
+        virt_addr_value(make_virt_addr(v)) == v as int,
+        addr_to_usize(make_virt_addr(v)) == v as int,
+{
+    lemma_virt_addr_laws();
+    assert(usize_to_addr::<crate::VirtAddr>(v) == make_virt_addr(v));
+    assert(addr_to_usize(make_virt_addr(v)) == v as int);
+}
+
+pub proof fn lemma_phys_addr_laws()
+    ensures
+        addr_conversion_consistent::<crate::PhysAddr>(),
+        addr_ordering_consistent::<crate::PhysAddr>(),
+        addr_laws::<crate::PhysAddr>(),
+{
+    assert(addr_conversion_consistent::<crate::PhysAddr>()) by {
+        assert forall|v: usize|
+            #[trigger] addr_to_usize(usize_to_addr::<crate::PhysAddr>(v)) == v as int by {
+            assert(usize_to_addr::<crate::PhysAddr>(v) == make_phys_addr(v));
+            assert(addr_to_usize(make_phys_addr(v)) == v as int);
+        }
+        assert forall|a: crate::PhysAddr|
+            #[trigger] usize_to_addr::<crate::PhysAddr>(addr_usize(a)) == a by {
+            assert(addr_usize(a) == a.0);
+            assert(usize_to_addr::<crate::PhysAddr>(a.0) == make_phys_addr(a.0));
+            assert(make_phys_addr(a.0) == a);
+        }
+    }
+    assert(addr_ordering_consistent::<crate::PhysAddr>()) by {
+        assert forall|a: crate::PhysAddr, b: crate::PhysAddr|
+            #![trigger a.cmp_spec(&b)]
+            match a.cmp_spec(&b) {
+                core::cmp::Ordering::Less => addr_to_usize(a) < addr_to_usize(b),
+                core::cmp::Ordering::Equal => addr_to_usize(a) == addr_to_usize(b),
+                core::cmp::Ordering::Greater => addr_to_usize(a) > addr_to_usize(b),
+            } by {
+            assert(addr_to_usize(a) == phys_addr_value(a));
+            assert(addr_to_usize(b) == phys_addr_value(b));
+        }
+        assert forall|a: crate::PhysAddr, b: crate::PhysAddr|
+            #![trigger a.partial_cmp_spec(&b)]
+            a.partial_cmp_spec(&b) == Some(a.cmp_spec(&b)) by {
+            assert(addr_to_usize(a) == phys_addr_value(a));
+            assert(addr_to_usize(b) == phys_addr_value(b));
+        }
+    }
+    assert(addr_laws::<crate::PhysAddr>());
+}
+
+pub proof fn witness_virt_addr_view_and_order()
+    ensures
+        addr_laws::<crate::VirtAddr>(),
+{
+    lemma_virt_addr_laws();
+    make_virt_addr(0x1000);
+    make_virt_addr(usize::MAX);
+}
+
+pub proof fn witness_phys_addr_view_and_order()
+    ensures
+        addr_laws::<crate::PhysAddr>(),
+{
+    lemma_phys_addr_laws();
+    make_phys_addr(0x1000);
+    make_phys_addr(usize::MAX);
+}
+
+pub proof fn witness_virt_addr_checked_arithmetic() {
+    let zero = make_virt_addr(0);
+    let one = make_virt_addr(1);
+    let max = make_virt_addr(usize::MAX);
+    assert(checked_add_matches(zero, 0, Some(zero)));
+    assert(checked_add_matches(max, 1, None));
+    assert(checked_sub_matches(zero, 1, None));
+    assert(checked_sub_matches(max, usize::MAX, Some(zero)));
+    assert(checked_sub_addr_matches(zero, one, None));
+    assert(checked_sub_addr_matches(max, zero, Some(usize::MAX)));
+    assert(sub_addr_matches(max, zero, usize::MAX));
+    assert(wrapping_sub_addr_matches(zero, one, usize::MAX));
+    assert(wrapping_sub_addr_matches(make_virt_addr(5), one, 4));
+    assert(checked_sub_addr_matches(make_virt_addr(5), one, Some(4)));
+    assert(sub_addr_matches(make_virt_addr(5), one, 4));
+    assert(addr_range_size_matches(
+        make_virt_addr(1),
+        make_virt_addr(5),
+        4,
+    ));
+}
+
+pub proof fn witness_virt_addr_alignment() {
+    let page: usize = crate::PAGE_SIZE_4K;
+    let aligned = make_virt_addr(0x1000);
+    let unaligned = make_virt_addr(0x1234);
+    lemma_is_power_of_two_4k();
+    assert(addr_align_offset_matches(unaligned, page, 0x234));
+    assert(addr_align_down_matches(unaligned, page, make_virt_addr(0x1000)));
+    assert(addr_align_up_matches(unaligned, page, make_virt_addr(0x2000)));
+    assert(addr_is_aligned_matches(aligned, page, true));
+    assert(addr_is_aligned_matches(unaligned, page, false));
+}
+
+pub proof fn witness_phys_addr_alignment() {
+    let page: usize = crate::PAGE_SIZE_4K;
+    let aligned = make_phys_addr(0x1000);
+    let unaligned = make_phys_addr(0x1234);
+    lemma_is_power_of_two_4k();
+    assert(addr_align_offset_matches(unaligned, page, 0x234));
+    assert(addr_align_down_matches(unaligned, page, make_phys_addr(0x1000)));
+    assert(addr_align_up_matches(unaligned, page, make_phys_addr(0x2000)));
+    assert(addr_is_aligned_matches(aligned, page, true));
+    assert(addr_is_aligned_matches(unaligned, page, false));
+}
+
+pub proof fn witness_phys_addr_checked_arithmetic() {
+    let zero = make_phys_addr(0);
+    let one = make_phys_addr(1);
+    let max = make_phys_addr(usize::MAX);
+    assert(checked_add_matches(zero, 0, Some(zero)));
+    assert(checked_add_matches(max, 1, None));
+    assert(checked_sub_matches(zero, 1, None));
+    assert(checked_sub_matches(max, usize::MAX, Some(zero)));
+    assert(checked_sub_addr_matches(zero, one, None));
+    assert(checked_sub_addr_matches(max, zero, Some(usize::MAX)));
+    assert(sub_addr_matches(max, zero, usize::MAX));
+    assert(wrapping_sub_addr_matches(zero, one, usize::MAX));
 }
 
 } // verus!

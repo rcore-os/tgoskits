@@ -2,67 +2,274 @@ use alloc::{collections::BTreeMap, vec::Vec};
 use core::fmt;
 
 use ax_memory_addr::{AddrRange, MemoryAddr};
+#[cfg(feature = "verus")]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::std_specs::iter::IteratorSpec;
 
 use crate::{MappingBackend, MappingError, MappingResult, MemoryArea, gaps::GapIndex};
 
-/// Reinstalls the portions of a preimage that were removed by an overlapping
-/// map.  This is deliberately backend-driven: `MemorySet` does not assume
-/// that physical pages are contiguous or that a page-table clone is
-/// available.  A `false` result means the materialized state is indeterminate
-/// and callers must quarantine/repair the range.
-fn restore_overlapped_mappings<B: MappingBackend>(
-    old: &BTreeMap<B::Addr, MemoryArea<B>>,
-    range: AddrRange<B::Addr>,
-    context: &mut B::MutationContext,
-    page_table: &mut B::PageTable,
-) -> bool {
-    for area in old.values() {
-        if area.start() >= range.end {
-            break;
-        }
-        if area.end() <= range.start {
-            continue;
-        }
-        let start = area.start().max(range.start);
-        let end = area.end().min(range.end);
-        let Some(fragment) = AddrRange::try_new(start, end) else {
-            return false;
-        };
-        if !area.backend().map(
-            fragment.start,
-            fragment.size(),
-            area.flags(),
-            context,
-            page_table,
-        ) {
-            return false;
-        }
+mod clear;
+mod extend;
+mod lookup;
+mod map;
+mod meta;
+mod protect;
+mod unmap;
+
+pub(crate) use self::lookup::{
+    clone_areas_audit, first_in_range_key_audit, first_key_audit, predecessor_le_key_audit,
+    predecessor_lt_key_audit, successor_ge_key_audit, successor_gt_key_audit,
+};
+#[cfg(verus_only)]
+pub(crate) use self::{
+    extend::{extend_area_applied, rollback_extend_applied},
+    meta::{metadata_areas_contain, metadata_replacement_result},
+    protect::{protect_op_valid, protect_result_areas, protect_updates_valid},
+    unmap::unmap_areas_result,
+};
+
+#[cfg(verus_only)]
+verus! {
+
+use crate::verification::{
+    area_covers_value, area_end_value, area_nonempty, area_overlaps_range, area_start_value,
+    areas_cover, areas_overlap_range, areas_well_formed,
+};
+use ax_memory_addr::verification::addr_to_usize;
+use vstd::map::Map;
+use vstd::std_specs::cmp::OrdSpec;
+
+broadcast use vstd::std_specs::iter::group_iter_axioms;
+
+pub closed spec fn set_areas<B: MappingBackend>(
+    set: &MemorySet<B>,
+) -> vstd::map::Map<B::Addr, MemoryArea<B>> {
+    set.areas@
+}
+
+pub closed spec fn set_areas_wf<B: MappingBackend>(set: &MemorySet<B>) -> bool {
+    vstd::std_specs::btree::btree_map_wf(&set.areas)
+}
+
+pub closed spec fn set_areas_inv<B: MappingBackend>(set: &MemorySet<B>) -> bool {
+    vstd::std_specs::btree::btree_map_inv(&set.areas)
+}
+
+impl<B: MappingBackend> MemorySet<B> {
+    pub closed spec fn view_areas(&self) -> Map<B::Addr, MemoryArea<B>> {
+        self.areas@
     }
-    true
+
+    pub closed spec fn view_len(&self) -> nat {
+        self.areas@.dom().len()
+    }
+
+    pub closed spec fn view_is_empty(&self) -> bool {
+        self.areas@.dom().is_empty()
+    }
+
+    pub closed spec fn view_contains(&self, addr: B::Addr) -> bool {
+        areas_cover(self.areas@, ax_memory_addr::verification::addr_to_usize(addr))
+    }
+
+    #[verifier::prophetic]
+    pub closed spec fn view_ok(&self) -> bool {
+        &&& ax_memory_addr::verification::addr_laws::<B::Addr>()
+        &&& vstd::laws_cmp::obeys_cmp::<B::Addr>()
+        &&& vstd::std_specs::btree::key_obeys_cmp_spec::<B::Addr>()
+        &&& vstd::pervasive::obeys_clone_eq::<B::Addr>()
+        &&& vstd::pervasive::obeys_clone_eq::<MemoryArea<B>>()
+        &&& vstd::std_specs::btree::btree_map_inv(&self.areas)
+        &&& areas_well_formed(self.areas@)
+        &&& crate::gaps::gap_index_ok(&self.gaps)
+        &&& forall|x: int| 0 <= x && x < usize::MAX as int ==> (
+            crate::gaps::gap_index_free(&self.gaps, x) <==> !areas_cover(self.areas@, x)
+        )
+    }
+
+    pub closed spec fn view_find_free_area_matches(
+        &self,
+        hint: B::Addr,
+        size: usize,
+        limit: AddrRange<B::Addr>,
+        align: usize,
+        ret: Option<B::Addr>,
+    ) -> bool {
+        crate::verification::find_free_area_matches_gap_index::<B>(
+            &self.gaps, hint, size, limit, align, ret,
+        )
+    }
+
+    pub closed spec fn view_gap_free(&self, x: int) -> bool {
+        crate::gaps::gap_index_free(&self.gaps, x)
+    }
+}
+
+#[verifier::prophetic]
+pub closed spec fn new_set_contract<B: MappingBackend>(set: &MemorySet<B>) -> bool {
+    &&& set.view_ok()
+    &&& set.view_areas() == Map::<B::Addr, MemoryArea<B>>::empty()
+    &&& set.view_is_empty()
+    &&& forall|x: int| 0 <= x && x < usize::MAX as int ==> set.view_gap_free(x)
+}
+
+pub proof fn lemma_new_set_contract_view_ok<B: MappingBackend>(set: &MemorySet<B>)
+    requires
+        new_set_contract(set),
+    ensures
+        set.view_ok(),
+        set.view_is_empty(),
+{
+}
+
+} // verus!
+
+/// Audited boundary for the unsupported `BTreeMap::range` primitive used to
+/// find the greatest published start not exceeding `key`.
+#[cfg_attr(
+    feature = "verus",
+    verus_spec(
+        ret => requires
+            ax_memory_addr::verification::addr_laws::<B::Addr>(),
+            vstd::laws_cmp::obeys_cmp::<B::Addr>(),
+            vstd::std_specs::btree::key_obeys_cmp_spec::<B::Addr>(),
+            vstd::std_specs::btree::btree_map_inv(areas),
+        ensures
+            match ret {
+                Some(found) => {
+                    &&& areas@.contains_key(found)
+                    &&& ax_memory_addr::verification::addr_to_usize(found)
+                        <= ax_memory_addr::verification::addr_to_usize(key)
+                    &&& forall|other: B::Addr| #[trigger] areas@.contains_key(other)
+                        && ax_memory_addr::verification::addr_to_usize(other)
+                            <= ax_memory_addr::verification::addr_to_usize(key)
+                        ==> ax_memory_addr::verification::addr_to_usize(other)
+                            <= ax_memory_addr::verification::addr_to_usize(found)
+                },
+                None => forall|other: B::Addr| #[trigger] areas@.contains_key(other)
+                    ==> ax_memory_addr::verification::addr_to_usize(other)
+                        > ax_memory_addr::verification::addr_to_usize(key),
+            },
+    )
+)]
+fn predecessor_le_key<B: MappingBackend>(
+    areas: &BTreeMap<B::Addr, MemoryArea<B>>,
+    key: B::Addr,
+) -> Option<B::Addr> {
+    predecessor_le_key_audit(areas, key)
 }
 
 /// A container that maintains memory mappings ([`MemoryArea`]).
 #[derive(Clone)]
+#[cfg_attr(feature = "verus", verus_verify)]
 pub struct MemorySet<B: MappingBackend> {
     areas: BTreeMap<B::Addr, MemoryArea<B>>,
     gaps: GapIndex,
 }
 
+#[cfg_attr(feature = "verus", verus_verify)]
 impl<B: MappingBackend> MemorySet<B> {
     /// Creates a new memory set.
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(
+            ret => requires
+                ax_memory_addr::verification::addr_laws::<B::Addr>(),
+                vstd::laws_cmp::obeys_cmp::<B::Addr>(),
+                vstd::std_specs::btree::key_obeys_cmp_spec::<B::Addr>(),
+                vstd::pervasive::obeys_clone_eq::<B::Addr>(),
+                vstd::pervasive::obeys_clone_eq::<MemoryArea<B>>(),
+            ensures
+                #[verifier::proof_note("memory_set_new_publishes_empty")]
+                new_set_contract(&ret),
+                #[verifier::proof_note("memory_set_concrete_virt_addr_contracts")]
+                crate::verification::virt_addr_memory_set_contracts(),
+        )
+    )]
     pub const fn new() -> Self {
-        Self {
+        let result = Self {
             areas: BTreeMap::new(),
             gaps: GapIndex::new(),
+        };
+        #[cfg(verus_only)]
+        proof! {
+            crate::verification::lemma_virt_addr_memory_set_laws();
+            let empty_areas = Map::<B::Addr, MemoryArea<B>>::empty();
+            assert(result.view_areas() == empty_areas);
+            assert(vstd::std_specs::btree::btree_map_wf(&result.areas));
+            assert(vstd::std_specs::btree::btree_map_inv(&result.areas));
+            assert(areas_well_formed(empty_areas)) by {
+                assert forall|key: B::Addr|
+                    #[trigger] empty_areas.dom().contains(key)
+                    implies {
+                        &&& area_start_value(&empty_areas[key]) == addr_to_usize(key)
+                        &&& area_nonempty(&empty_areas[key])
+                    }
+                by {};
+                assert forall|left: B::Addr, right: B::Addr|
+                    #[trigger] empty_areas.dom().contains(left)
+                        && #[trigger] empty_areas.dom().contains(right)
+                        && addr_to_usize(left) < addr_to_usize(right)
+                    implies area_end_value(&empty_areas[left])
+                        <= area_start_value(&empty_areas[right])
+                by {};
+            };
+            assert(crate::gaps::gap_index_ok(&result.gaps));
+            assert forall|x: int| 0 <= x && x < usize::MAX as int implies (
+                crate::gaps::gap_index_free(&result.gaps, x)
+                    <==> !areas_cover(empty_areas, x)
+            ) by {
+                assert(!areas_cover(empty_areas, x)) by {
+                    if areas_cover(empty_areas, x) {
+                        let k = choose|k: B::Addr|
+                            empty_areas.dom().contains(k)
+                                && area_covers_value(&empty_areas[k], x);
+                        assert(false);
+                    }
+                };
+            };
+            assert(result.view_ok());
+            assert(result.view_is_empty());
+            assert forall|x: int| 0 <= x && x < usize::MAX as int
+                implies result.view_gap_free(x)
+            by {};
+            assert(new_set_contract(&result));
+            assert(crate::verification::virt_addr_memory_set_contracts());
         }
+        result
     }
+}
 
+impl<B: MappingBackend> MemorySet<B> {
     /// Returns the number of memory areas in the memory set.
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret => requires
+            self.view_ok(),
+            ensures
+                #[verifier::proof_note("memory_set_metadata_view")]
+                match ret {
+                    result => result as nat == self.view_len(),
+                },
+        )
+    )]
     pub fn len(&self) -> usize {
         self.areas.len()
     }
 
     /// Returns `true` if the memory set contains no memory areas.
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret => requires
+            self.view_ok(),
+            ensures
+                #[verifier::proof_note("memory_set_metadata_view")]
+                match ret {
+                    result => result == self.view_is_empty(),
+                },
+        )
+    )]
     pub fn is_empty(&self) -> bool {
         self.areas.is_empty()
     }
@@ -96,45 +303,158 @@ impl<B: MappingBackend> MemorySet<B> {
     /// first prove that the current mapping was detached and that every old
     /// leaf/frame reference was restored.  Keeping that ordering explicit
     /// prevents a metadata rollback from masquerading as a complete rollback.
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(
+            requires
+                preimage.view_ok(),
+            ensures
+                #[verifier::proof_note("memory_set_restore_preimage")]
+                final(self).view_ok(),
+                final(self).view_areas() == preimage.view_areas(),
+        )
+    )]
     pub fn restore_metadata_preimage(&mut self, preimage: Self) {
         *self = preimage;
     }
 
     /// Returns whether the given address range overlaps with any existing area.
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(
+            ret => requires
+                self.view_ok(),
+                ax_memory_addr::verification::addr_to_usize(range.start)
+                    <= ax_memory_addr::verification::addr_to_usize(range.end),
+            ensures
+                #[verifier::proof_note("memory_set_metadata_view")]
+                match ret {
+                    result => result == crate::verification::areas_overlap_range(
+                        self.view_areas(),
+                        ax_memory_addr::verification::addr_to_usize(range.start),
+                        ax_memory_addr::verification::addr_to_usize(range.end),
+                    ),
+                },
+        )
+    )]
     pub fn overlaps(&self, range: AddrRange<B::Addr>) -> bool {
-        if let Some((_, before)) = self.areas.range(..range.start).last()
-            && before.va_range().overlaps(range)
-        {
-            return true;
+        if let Some(start) = predecessor_lt_key_audit(&self.areas, range.start) {
+            let before_opt = self.areas.get(&start);
+            if let Some(before) = before_opt {
+                let overlaps = before.va_range().overlaps(range);
+                if overlaps {
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(overlaps);
+                        assert(crate::verification::areas_overlap_range(
+                            self.view_areas(),
+                            ax_memory_addr::verification::addr_to_usize(range.start),
+                            ax_memory_addr::verification::addr_to_usize(range.end),
+                        ));
+                    }
+                    return true;
+                }
+            }
         }
-        if let Some((_, after)) = self.areas.range(range.start..).next()
-            && after.va_range().overlaps(range)
-        {
-            return true;
+        if let Some(start) = successor_ge_key_audit(&self.areas, range.start) {
+            let after_opt = self.areas.get(&start);
+            if let Some(after) = after_opt {
+                let overlaps = after.va_range().overlaps(range);
+                if overlaps {
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(overlaps);
+                        assert(crate::verification::areas_overlap_range(
+                            self.view_areas(),
+                            ax_memory_addr::verification::addr_to_usize(range.start),
+                            ax_memory_addr::verification::addr_to_usize(range.end),
+                        ));
+                    }
+                    return true;
+                }
+            }
+        }
+        #[cfg(verus_only)]
+        proof! {
+            assert(!crate::verification::areas_overlap_range(
+                self.view_areas(),
+                ax_memory_addr::verification::addr_to_usize(range.start),
+                ax_memory_addr::verification::addr_to_usize(range.end),
+            ));
         }
         false
     }
 
     /// Finds the memory area that contains the given address.
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(
+            ret => requires
+                self.view_ok(),
+            ensures
+                #[verifier::proof_note("memory_set_metadata_view")]
+                match ret {
+                    Some(area) => {
+                        &&& self.view_contains(addr)
+                        &&& crate::verification::area_covers_value(
+                            area,
+                            ax_memory_addr::verification::addr_to_usize(addr),
+                        )
+                    },
+                    None => !self.view_contains(addr),
+                },
+        )
+    )]
     pub fn find(&self, addr: B::Addr) -> Option<&MemoryArea<B>> {
-        let candidate = self.areas.range(..=addr).last().map(|(_, a)| a);
-        candidate.filter(|a| a.va_range().contains(addr))
+        if let Some(start) = predecessor_le_key(&self.areas, addr) {
+            let candidate_opt = self.areas.get(&start);
+            if let Some(area) = candidate_opt {
+                let contains = area.va_range().contains(addr);
+                if contains {
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(contains);
+                        assert(crate::verification::area_covers_value(
+                            area,
+                            ax_memory_addr::verification::addr_to_usize(addr),
+                        ));
+                        assert(self.view_contains(addr));
+                    }
+                    return Some(area);
+                }
+            }
+        }
+        #[cfg(verus_only)]
+        proof! {
+            assert(!self.view_contains(addr));
+        }
+        None
     }
 
     /// Finds a free area that can accommodate the given size.
     ///
-    /// The search starts from the given `hint` address, and the area should be
-    /// within the given `limit` range.
-    ///
-    /// # Notes
-    /// The `align` parameter specifies the alignment of the start address and
-    /// the size of the area. The start address of the resulting area will
-    /// be aligned to this value. Also, the size of the area must be a multiple
-    /// of this value.
+    /// The search starts at `max(hint, limit.start)` and treats `limit.end`
+    /// as exclusive. `align` must be a nonzero power of two, and `size` must
+    /// be a positive multiple of `align`.
     ///
     /// # Returns
-    /// Returns the start address of the free area. Returns `None` if no such
-    /// area is found.
+    /// Returns the lowest aligned start whose entire range is outside the
+    /// published areas. Returns `None` if the request is invalid or no range
+    /// fits.
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(
+            ret => requires
+                self.view_ok(),
+            ensures
+                #[verifier::proof_note("memory_set_find_free_area_matches_gap_index")]
+                self.view_find_free_area_matches(hint, size, limit, align, ret),
+                #[verifier::proof_note("memory_set_find_free_area_matches_direct_enumeration")]
+                crate::verification::find_free_area_matches_areas(
+                    self.view_areas(), hint, size, limit, align, ret,
+                ),
+        )
+    )]
     pub fn find_free_area(
         &self,
         hint: B::Addr,
@@ -142,189 +462,50 @@ impl<B: MappingBackend> MemorySet<B> {
         limit: AddrRange<B::Addr>,
         align: usize,
     ) -> Option<B::Addr> {
-        self.gaps
-            .find(hint.max(limit.start).into(), limit.end.into(), size, align)
-            .map(B::Addr::from)
-    }
-
-    /// Grows the area containing `addr` by `additional_size` at its end.
-    pub fn extend_area(
-        &mut self,
-        addr: B::Addr,
-        additional_size: usize,
-        context: &mut B::MutationContext,
-        page_table: &mut B::PageTable,
-    ) -> MappingResult {
-        if additional_size == 0 {
-            return Ok(());
+        #[cfg(verus_only)]
+        proof! {
+            assert(crate::gaps::gap_index_ok(&self.gaps));
         }
-
-        // Find the area containing addr.
-        let area_start = self
-            .areas
-            .range(..=addr)
-            .last()
-            .filter(|(_, a)| a.va_range().contains(addr))
-            .map(|(&start, _)| start)
-            .ok_or(MappingError::InvalidParam)?;
-
-        // Only the next area can conflict with a rightward extension.
-        let area_end = self.areas[&area_start].end();
-        let new_end = area_end
-            .checked_add(additional_size)
-            .ok_or(MappingError::InvalidParam)?;
-        if let Some((_, next)) = self.areas.range(area_end..).next()
-            && new_end > next.start()
-        {
-            return Err(MappingError::AlreadyExists);
+        let found = self
+            .gaps
+            .find(hint.max(limit.start).into(), limit.end.into(), size, align);
+        #[cfg(verus_only)]
+        proof! {
+            assert(crate::gaps::index_verification::gap_index_find_returns_lowest_candidate(
+                &self.gaps.root,
+                self.gaps.tail_start,
+                crate::verification::numeric_max_addr(hint, limit.start),
+                ax_memory_addr::verification::addr_usize(limit.end),
+                size,
+                align,
+                found,
+            ));
         }
-
-        self.areas
-            .get_mut(&area_start)
-            .ok_or(MappingError::BadState)?
-            .grow_right(additional_size, context, page_table)?;
-        self.gaps.occupy(area_end.into()..new_end.into());
-        Ok(())
-    }
-
-    /// Reverts a successful [`Self::extend_area`] before its surrounding
-    /// mutation is published.  The newly materialized suffix is unmapped
-    /// first, then the metadata is shortened.  A backend is allowed to report
-    /// that only a prefix was unmapped; in that case the caller receives
-    /// `NeedsRepair` and must not pretend that the preimage was restored.
-    pub fn rollback_extend_area(
-        &mut self,
-        addr: B::Addr,
-        additional_size: usize,
-        context: &mut B::MutationContext,
-        page_table: &mut B::PageTable,
-    ) -> MappingResult {
-        if additional_size == 0 {
-            return Ok(());
-        }
-        let area_start = self
-            .areas
-            .range(..=addr)
-            .last()
-            .filter(|(_, area)| area.va_range().contains(addr))
-            .map(|(&start, _)| start)
-            .ok_or(MappingError::InvalidParam)?;
-        let area = self.areas.get(&area_start).ok_or(MappingError::BadState)?;
-        if additional_size >= area.size() {
-            return Err(MappingError::InvalidParam);
-        }
-        let suffix_start = area
-            .end()
-            .checked_sub(additional_size)
-            .ok_or(MappingError::InvalidParam)?;
-        let backend = area.backend().clone();
-        if !backend.validate_unmap(suffix_start, additional_size, page_table) {
-            return Err(MappingError::BadState);
-        }
-        if !backend.unmap(suffix_start, additional_size, context, page_table) {
-            return Err(MappingError::NeedsRepair);
-        }
-        let area = self
-            .areas
-            .get_mut(&area_start)
-            .ok_or(MappingError::BadState)?;
-        let old_size = area.size();
-        let old_end = area.end();
-        area.shrink_right_metadata(old_size - additional_size)?;
-        self.gaps.release(suffix_start.into()..old_end.into());
-        Ok(())
-    }
-
-    /// Add a new memory mapping.
-    ///
-    /// The mapping is represented by a [`MemoryArea`].
-    ///
-    /// If the new area overlaps with any existing area, the behavior is
-    /// determined by the `unmap_overlap` parameter. If it is `true`, the
-    /// overlapped regions will be unmapped first. Otherwise, it returns an
-    /// error.
-    pub fn map(
-        &mut self,
-        area: MemoryArea<B>,
-        context: &mut B::MutationContext,
-        page_table: &mut B::PageTable,
-        unmap_overlap: bool,
-    ) -> MappingResult {
-        if area.va_range().is_empty() {
-            return Err(MappingError::InvalidParam);
-        }
-
-        let overlaps = self.overlaps(area.va_range());
-        let backup = overlaps.then(|| self.clone());
-        if overlaps {
-            if unmap_overlap {
-                self.unmap(area.start(), area.size(), context, page_table)?;
-            } else {
-                return Err(MappingError::AlreadyExists);
-            }
-        } else {
-            // Give the backend a read-only chance to reject a fresh mapping
-            // before any PTE is written.  Overlapping MAP_FIXED replacement
-            // intentionally skips this check because the existing leaves are
-            // expected to be present until the unmap phase above completes.
-            area.validate_map(page_table)?;
-        }
-
-        let area_start = area.start();
-        let area_size = area.size();
-        let area_backend = area.backend().clone();
-        if let Err(error) = area.map_area(context, page_table) {
-            // `map` is allowed to fail after writing a prefix.  Try the
-            // backend's inverse first; if that cannot prove a complete
-            // rollback, preserve the explicit NeedsRepair state instead of
-            // returning an ordinary error with a dangling PTE.
-            let reverted_new = area_backend.unmap(area_start, area_size, context, page_table);
-            let restored_old = backup.as_ref().is_none_or(|old| {
-                restore_overlapped_mappings(&old.areas, area.va_range(), context, page_table)
-            });
-            if !reverted_new || !restored_old {
-                if let Some(old) = backup {
-                    *self = old;
+        let result = match found {
+            Some(offset) => {
+                let addr = B::Addr::from(offset);
+                #[cfg(verus_only)]
+                proof! {
+                    assert(addr == ax_memory_addr::verification::usize_to_addr::<B::Addr>(offset));
+                    assert(ax_memory_addr::verification::addr_to_usize(addr) == offset as int);
+                    assert(ax_memory_addr::verification::addr_usize(addr) == offset);
                 }
-                return Err(MappingError::NeedsRepair);
+                Some(addr)
             }
-            if let Some(old) = backup {
-                *self = old;
-            }
-            return Err(error);
+            None => None,
+        };
+        #[cfg(verus_only)]
+        proof! {
+            assert(match result {
+                Some(addr) => Some(ax_memory_addr::verification::addr_usize(addr)),
+                None => None,
+            } == found);
+            assert(self.view_find_free_area_matches(hint, size, limit, align, result));
+            crate::verification::lemma_find_free_area_matches_areas(
+                &self.gaps, self.view_areas(), hint, size, limit, align, result,
+            );
         }
-
-        if self.areas.insert(area_start, area).is_some() {
-            // This should be impossible after the overlap removal, but avoid
-            // an assertion in a recovery path.  Restore both the newly mapped
-            // range and the old metadata if an allocator/tree invariant is
-            // violated.
-            let reverted_new = area_backend.unmap(area_start, area_size, context, page_table);
-            let restored_old = backup.as_ref().is_none_or(|old| {
-                restore_overlapped_mappings(
-                    &old.areas,
-                    AddrRange::from_start_size(area_start, area_size),
-                    context,
-                    page_table,
-                )
-            });
-            if let Some(old) = backup {
-                *self = old;
-            }
-            return Err(if reverted_new && restored_old {
-                MappingError::BadState
-            } else {
-                MappingError::NeedsRepair
-            });
-        }
-        self.gaps.occupy(
-            area_start.into()
-                ..area_start
-                    .checked_add(area_size)
-                    .ok_or(MappingError::InvalidParam)?
-                    .into(),
-        );
-        Ok(())
+        result
     }
 
     /// Publishes metadata without invoking the backend's mapping operation.
@@ -339,18 +520,321 @@ impl<B: MappingBackend> MemorySet<B> {
     /// would weaken every ordinary caller. The caller must retain rollback
     /// ownership for the prepared backend state until this insertion and its
     /// surrounding address-space publication complete.
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(
+            ret => requires
+                self.view_ok(),
+            ensures
+                #[verifier::proof_note("memory_set_insert_prepared_area")]
+                match ret {
+                    Ok(()) => {
+                        let s: int = area_start_value(&area);
+                        let e: int = area_end_value(&area);
+                        &&& final(self).view_ok()
+                        &&& s < e
+                        &&& !areas_overlap_range(
+                            old(self).view_areas(),
+                            s,
+                            e,
+                        )
+                        &&& final(self).view_areas()
+                            == old(self).view_areas().insert(
+                                crate::area_start(&area),
+                                area,
+                            )
+                        &&& forall|x: int| 0 <= x && x < usize::MAX as int ==> (
+                            final(self).view_gap_free(x) <==> (
+                                old(self).view_gap_free(x)
+                                    && !area_covers_value(&area, x)
+                            )
+                        )
+                    },
+                    Err(MappingError::InvalidParam) => {
+                        &&& final(self).view_ok()
+                        &&& area_start_value(&area) >= area_end_value(&area)
+                        &&& final(self).view_areas() == old(self).view_areas()
+                        &&& forall|x: int|
+                            final(self).view_gap_free(x) <==> old(self).view_gap_free(x)
+                    },
+                    Err(MappingError::AlreadyExists) => {
+                        &&& final(self).view_ok()
+                        &&& area_start_value(&area) < area_end_value(&area)
+                        &&& areas_overlap_range(
+                            old(self).view_areas(),
+                            area_start_value(&area),
+                            area_end_value(&area),
+                        )
+                        &&& final(self).view_areas() == old(self).view_areas()
+                        &&& forall|x: int|
+                            final(self).view_gap_free(x) <==> old(self).view_gap_free(x)
+                    },
+                    Err(_) => false,
+                }
+        )
+    )]
     pub fn insert_prepared_area(&mut self, area: MemoryArea<B>) -> MappingResult {
+        #[cfg(verus_only)]
+        proof_decl! {
+            let ghost before_areas: Map<B::Addr, MemoryArea<B>> = self.view_areas();
+            let ghost before_gaps: GapIndex = self.gaps;
+        }
         if area.va_range().is_empty() {
+            #[cfg(verus_only)]
+            proof! {
+                assert(area_start_value(&area) >= area_end_value(&area));
+            }
             return Err(MappingError::InvalidParam);
         }
         if self.overlaps(area.va_range()) {
+            #[cfg(verus_only)]
+            proof! {
+                assert(areas_overlap_range(
+                    self.view_areas(),
+                    area_start_value(&area),
+                    area_end_value(&area),
+                ));
+            }
             return Err(MappingError::AlreadyExists);
         }
         let range = area.va_range();
-        if self.areas.insert(area.start(), area).is_some() {
+        #[cfg(verus_only)]
+        proof! {
+            assert(area_start_value(&area) < area_end_value(&area));
+            assert(!areas_overlap_range(
+                self.view_areas(),
+                area_start_value(&area),
+                area_end_value(&area),
+            ));
+            assert(forall|x: int|
+                area_start_value(&area) <= x && x < area_end_value(&area)
+                ==> self.view_gap_free(x));
+        }
+        let insert_result = self.areas.insert(area.start(), area);
+        if insert_result.is_some() {
+            #[cfg(verus_only)]
+            proof! {
+                let key = crate::area_start(&area);
+                assert(before_areas.dom().contains(key));
+                assert(area_start_value(&before_areas[key])
+                    == area_start_value(&area));
+                assert(area_end_value(&before_areas[key])
+                    > area_start_value(&before_areas[key]));
+                assert(areas_overlap_range(
+                    before_areas,
+                    area_start_value(&area),
+                    area_end_value(&area),
+                ));
+                assert(false);
+            }
             return Err(MappingError::BadState);
         }
-        self.gaps.occupy(range.start.into()..range.end.into());
+        let occ_start: usize = range.start.into();
+        let occ_end: usize = range.end.into();
+        #[cfg(verus_only)]
+        proof! {
+            assert(occ_start as int == area_start_value(&area));
+            assert(occ_end as int == area_end_value(&area));
+            assert(occ_start < occ_end);
+            assert(crate::gaps::gap_index_ok(&self.gaps));
+            assert forall|x: int|
+                occ_start <= x && x < occ_end
+                implies crate::gaps::gap_index_free(&self.gaps, x)
+            by {
+                assert(area_start_value(&area) <= x && x < area_end_value(&area));
+                if areas_cover(before_areas, x) {
+                    let k = choose|k: B::Addr|
+                        before_areas.dom().contains(k)
+                            && area_covers_value(&before_areas[k], x);
+                    assert(area_start_value(&before_areas[k]) <= x
+                        && x < area_end_value(&before_areas[k]));
+                    assert(area_overlaps_range(
+                        &before_areas[k],
+                        area_start_value(&area),
+                        area_end_value(&area),
+                    ));
+                    assert(areas_overlap_range(
+                        before_areas,
+                        area_start_value(&area),
+                        area_end_value(&area),
+                    ));
+                    assert(false);
+                }
+                assert(!areas_cover(before_areas, x));
+                assert(0 <= x && x < usize::MAX as int);
+                assert(self.view_gap_free(x));
+                assert(crate::gaps::gap_index_free(&self.gaps, x));
+            };
+            assert(crate::gaps::index_verification::occupy_range_is_free(
+                &self.gaps.root,
+                self.gaps.tail_start,
+                occ_start,
+                occ_end,
+            )) by {
+                assert forall|x: int|
+                    occ_start <= x && x < occ_end
+                    implies crate::gaps::index_verification::index_free(
+                        &self.gaps.root,
+                        self.gaps.tail_start,
+                        x,
+                    )
+                by {
+                    assert(0 <= x && x < usize::MAX as int);
+                    assert(self.view_gap_free(x));
+                    assert(crate::gaps::gap_index_free(&self.gaps, x));
+                };
+            };
+        }
+        self.gaps.occupy(occ_start..occ_end);
+        #[cfg(verus_only)]
+        proof! {
+            let new_key = crate::area_start(&area);
+            let final_areas = final(self).view_areas();
+            assert(final_areas == before_areas.insert(new_key, area));
+            assert(insert_result is None);
+            assert(!before_areas.dom().contains(new_key));
+            assert(crate::gaps::index_verification::occupy_updates_coverage(
+                &before_gaps.root,
+                before_gaps.tail_start,
+                &final(self).gaps.root,
+                final(self).gaps.tail_start,
+                occ_start,
+                occ_end,
+            ));
+            assert(crate::gaps::index_verification::index_ok(
+                &final(self).gaps.root,
+                final(self).gaps.tail_start,
+            ));
+            assert(crate::gaps::gap_index_ok(&final(self).gaps));
+            assert(area_start_value(&final_areas[new_key])
+                == ax_memory_addr::verification::addr_to_usize(new_key));
+            assert(area_nonempty(&final_areas[new_key]));
+            assert(areas_well_formed(final_areas)) by {
+                assert forall|key: B::Addr|
+                    #[trigger] final_areas.dom().contains(key)
+                    implies (
+                        area_start_value(&final_areas[key])
+                            == ax_memory_addr::verification::addr_to_usize(key)
+                        && area_nonempty(&final_areas[key])
+                    )
+                by {
+                    if key == new_key {
+                        assert(final_areas[key] == area);
+                    } else {
+                        assert(before_areas.dom().contains(key));
+                    }
+                };
+                assert forall|left: B::Addr, right: B::Addr|
+                    #[trigger] final_areas.dom().contains(left)
+                        && #[trigger] final_areas.dom().contains(right)
+                        && addr_to_usize(left) < addr_to_usize(right)
+                    implies area_end_value(&final_areas[left])
+                        <= area_start_value(&final_areas[right])
+                by {
+                    if left == new_key {
+                        assert(right != new_key);
+                        assert(before_areas.dom().contains(right));
+                        let right_area = before_areas[right];
+                        assert(final_areas[right] == right_area);
+                        assert(area_start_value(&right_area)
+                            == ax_memory_addr::verification::addr_to_usize(right));
+                        assert(area_nonempty(&right_area));
+                        assert(!area_overlaps_range(
+                            &right_area,
+                            area_start_value(&area),
+                            area_end_value(&area),
+                        ));
+                        if area_end_value(&area) > area_start_value(&right_area) {
+                            assert(vstd::math::max(
+                                area_start_value(&area),
+                                area_start_value(&right_area),
+                            ) == area_start_value(&right_area));
+                            assert(vstd::math::min(
+                                area_end_value(&area),
+                                area_end_value(&right_area),
+                            ) > area_start_value(&right_area));
+                            assert(false);
+                        }
+                    } else if right == new_key {
+                        assert(before_areas.dom().contains(left));
+                        let left_area = before_areas[left];
+                        assert(final_areas[left] == left_area);
+                        assert(area_start_value(&left_area)
+                            == ax_memory_addr::verification::addr_to_usize(left));
+                        assert(area_nonempty(&left_area));
+                        assert(!area_overlaps_range(
+                            &left_area,
+                            area_start_value(&area),
+                            area_end_value(&area),
+                        ));
+                        if area_start_value(&area) < area_end_value(&left_area) {
+                            assert(vstd::math::max(
+                                area_start_value(&left_area),
+                                area_start_value(&area),
+                            ) == area_start_value(&area));
+                            assert(vstd::math::min(
+                                area_end_value(&left_area),
+                                area_end_value(&area),
+                            ) > area_start_value(&area));
+                            assert(false);
+                        }
+                    } else {
+                        assert(before_areas.dom().contains(left));
+                        assert(before_areas.dom().contains(right));
+                        assert(final_areas[left] == before_areas[left]);
+                        assert(final_areas[right] == before_areas[right]);
+                    }
+                };
+            };
+            assert forall|x: int|
+                0 <= x && x < usize::MAX as int
+                implies (
+                    final(self).view_gap_free(x) <==> !areas_cover(final_areas, x)
+                )
+            by {
+                assert(crate::gaps::gap_index_free(&final(self).gaps, x)
+                    <==> (
+                        crate::gaps::gap_index_free(&before_gaps, x)
+                        && !(occ_start <= x && x < occ_end)
+                    ));
+                assert(crate::gaps::gap_index_free(&before_gaps, x)
+                    <==> !areas_cover(before_areas, x));
+                if areas_cover(final_areas, x) {
+                    let k = choose|k: B::Addr|
+                        final_areas.dom().contains(k)
+                            && area_covers_value(&final_areas[k], x);
+                    if k == new_key {
+                        assert(final_areas[k] == area);
+                        assert(area_start_value(&area) <= x
+                            && x < area_end_value(&area));
+                    } else {
+                        assert(before_areas.dom().contains(k));
+                        assert(final_areas[k] == before_areas[k]);
+                        assert(areas_cover(before_areas, x));
+                    }
+                }
+                if areas_cover(before_areas, x) {
+                    let k = choose|k: B::Addr|
+                        before_areas.dom().contains(k)
+                            && area_covers_value(&before_areas[k], x);
+                    assert(k != new_key);
+                    assert(final_areas.dom().contains(k));
+                    assert(final_areas[k] == before_areas[k]);
+                    assert(areas_cover(final_areas, x));
+                }
+                if area_start_value(&area) <= x && x < area_end_value(&area) {
+                    assert(final_areas.dom().contains(new_key));
+                    assert(final_areas[new_key] == area);
+                    assert(areas_cover(final_areas, x));
+                }
+                assert(areas_cover(final_areas, x)
+                    <==> (areas_cover(before_areas, x)
+                        || (area_start_value(&area) <= x
+                            && x < area_end_value(&area))));
+            };
+            assert(final(self).view_ok());
+            assert(final(self).view_ok());
+        }
         Ok(())
     }
 
@@ -361,408 +845,204 @@ impl<B: MappingBackend> MemorySet<B> {
     /// transition (for example `Present -> Quarantined`) before a TLB
     /// acknowledgement. Requiring an exact range prevents a backend that does
     /// not support split ownership from being installed on a fragment.
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(
+            ret => requires
+                self.view_ok(),
+            ensures
+                #[verifier::proof_note("memory_set_replace_exact_backend")]
+                match ret {
+                    Ok(previous) => {
+                        let old_areas = old(self).view_areas();
+                        let new_areas = final(self).view_areas();
+                        &&& final(self).view_ok()
+                        &&& exists|key: B::Addr| {
+                            &&& old_areas.dom().contains(key)
+                            &&& ax_memory_addr::verification::addr_to_usize(key)
+                                == ax_memory_addr::verification::addr_to_usize(start)
+                            &&& previous == crate::area_backend(&old_areas[key])
+                            &&& new_areas.dom() == old_areas.dom()
+                            &&& crate::area_backend(&new_areas[key]) == backend
+                            &&& area_start_value(&new_areas[key])
+                                == area_start_value(&old_areas[key])
+                            &&& area_end_value(&new_areas[key])
+                                == area_end_value(&old_areas[key])
+                            &&& crate::area_flags(&new_areas[key])
+                                == crate::area_flags(&old_areas[key])
+                            &&& crate::area_reported_flags(&new_areas[key])
+                                == crate::area_reported_flags(&old_areas[key])
+                            &&& crate::area_max_flags(&new_areas[key])
+                                == crate::area_max_flags(&old_areas[key])
+                            &&& forall|other: B::Addr|
+                                #[trigger] old_areas.dom().contains(other)
+                                    && other != key
+                                ==> new_areas[other] == old_areas[other]
+                        }
+                        &&& forall|x: int|
+                            final(self).view_gap_free(x)
+                                <==> old(self).view_gap_free(x)
+                    },
+                    Err(MappingError::InvalidParam) => {
+                        &&& final(self).view_ok()
+                        &&& final(self).view_areas() == old(self).view_areas()
+                        &&& forall|x: int|
+                            final(self).view_gap_free(x)
+                                <==> old(self).view_gap_free(x)
+                    },
+                    Err(_) => false,
+                }
+        )
+    )]
     pub fn replace_exact_backend(
         &mut self,
         start: B::Addr,
         size: usize,
         backend: B,
     ) -> MappingResult<B> {
+        #[cfg(verus_only)]
+        proof_decl! {
+            let ghost before_areas: Map<B::Addr, MemoryArea<B>> = self.view_areas();
+        }
         let end = start.checked_add(size).ok_or(MappingError::InvalidParam)?;
-        let area = self
-            .areas
-            .get_mut(&start)
-            .filter(|area| area.end() == end)
-            .ok_or(MappingError::InvalidParam)?;
-        Ok(area.replace_backend(backend))
-    }
-
-    /// Removes one exact area without constructing the general unmap
-    /// operation vector.
-    ///
-    /// The exact form is useful in allocation-free retire paths whose owner
-    /// already proved that the mapping cannot be split. Metadata is removed
-    /// only after the backend has detached every materialized entry. The
-    /// returned owner lets the caller release resources outside its lock.
-    pub fn unmap_exact(
-        &mut self,
-        start: B::Addr,
-        size: usize,
-        context: &mut B::MutationContext,
-        page_table: &mut B::PageTable,
-    ) -> MappingResult<MemoryArea<B>> {
-        let end = start.checked_add(size).ok_or(MappingError::InvalidParam)?;
-        let area = self
-            .areas
-            .get(&start)
-            .filter(|area| area.end() == end)
-            .ok_or(MappingError::InvalidParam)?;
-        if area.validate_unmap_range(start, size, page_table).is_err() {
-            return Err(MappingError::BadState);
-        }
-        let backend = area.backend().clone();
-        if !backend.unmap(start, size, context, page_table) {
-            return Err(MappingError::BadState);
-        }
-        let area = self.areas.remove(&start).ok_or(MappingError::BadState)?;
-        self.gaps.release(start.into()..end.into());
-        Ok(area)
-    }
-
-    /// Remove memory mappings within the given address range.
-    ///
-    /// All memory areas that are fully contained in the range will be removed
-    /// directly. If the area intersects with the boundary, it will be shrinked.
-    /// If the unmapped range is in the middle of an existing area, it will be
-    /// split into two areas.
-    pub fn unmap(
-        &mut self,
-        start: B::Addr,
-        size: usize,
-        context: &mut B::MutationContext,
-        page_table: &mut B::PageTable,
-    ) -> MappingResult {
-        let range =
-            AddrRange::try_from_start_size(start, size).ok_or(MappingError::InvalidParam)?;
-        if range.is_empty() {
-            return Ok(());
-        }
-
-        self.validate_unmap(start, size, page_table)?;
-        let prepared = self.prepare_unmap_metadata(range)?;
-
-        // Publish every backend transition before changing any owner metadata.
-        // A later backend may still report resource pressure after an earlier
-        // one removed PTEs. Keeping the complete VMA set makes that state
-        // retryable and, more importantly, retains every backend until the
-        // caller's invalidation transaction has confirmed stale translations.
-        self.for_each_intersecting_area(range, |area, unmap_start, unmap_size| {
-            area.unmap_range(unmap_start, unmap_size, context, page_table)
-        })?;
-
-        // All fallible metadata surgery completed before the first PTE
-        // mutation. Publish the prepared ownership tree only after every
-        // backend accepted the detach.
-        self.areas = prepared;
-        self.gaps.release(range.start.into()..range.end.into());
-        Ok(())
-    }
-
-    /// Preflights every backend touched by an unmap without changing state.
-    pub fn validate_unmap(
-        &self,
-        start: B::Addr,
-        size: usize,
-        page_table: &B::PageTable,
-    ) -> MappingResult {
-        let range =
-            AddrRange::try_from_start_size(start, size).ok_or(MappingError::InvalidParam)?;
-        if range.is_empty() {
-            return Ok(());
-        }
-
-        // Reject predictable mapping-shape and ownership failures before the
-        // first PTE is removed. Commit still retains every backend owner until
-        // all disjoint subranges complete or the caller quarantines a partial
-        // published mutation.
-        self.for_each_intersecting_area(range, |area, unmap_start, unmap_size| {
-            area.validate_unmap_range(unmap_start, unmap_size, page_table)
-        })
-    }
-
-    /// Visits each VMA intersecting `range` with its clipped unmap interval.
-    ///
-    /// Keeping the range clipping in one place is important because both the
-    /// fallible preflight and the backend commit must describe exactly the same
-    /// subranges. The callback may fail; no metadata is changed by this helper.
-    fn for_each_intersecting_area(
-        &self,
-        range: AddrRange<B::Addr>,
-        mut visit: impl FnMut(&MemoryArea<B>, B::Addr, usize) -> MappingResult,
-    ) -> MappingResult {
-        if let Some(area) = self.find(range.start)
-            && area.end() >= range.end
-        {
-            return visit(area, range.start, range.size());
-        }
-        for area in self.iter_overlapping(range) {
-            let unmap_start = area.start().max(range.start);
-            let unmap_end = area.end().min(range.end);
-            visit(area, unmap_start, unmap_end.sub_addr(unmap_start))?;
-        }
-        Ok(())
-    }
-
-    /// Remove memory area metadata without calling the backend's unmap hook.
-    ///
-    /// This is intended for callers that have already moved or detached the
-    /// affected page-table entries and only need to update VMA bookkeeping.
-    pub fn unmap_metadata(&mut self, start: B::Addr, size: usize) -> MappingResult {
-        let range =
-            AddrRange::try_from_start_size(start, size).ok_or(MappingError::InvalidParam)?;
-        if range.is_empty() {
-            return Ok(());
-        }
-
-        self.areas = self.prepare_unmap_metadata(range)?;
-        self.gaps.release(range.start.into()..range.end.into());
-        Ok(())
-    }
-
-    /// Stages fallible splits in an unpublished tree, retaining the complete
-    /// preimage until the page-table operation has committed.
-    fn prepare_unmap_metadata(
-        &self,
-        range: AddrRange<B::Addr>,
-    ) -> MappingResult<BTreeMap<B::Addr, MemoryArea<B>>> {
-        let mut areas = self.areas.clone();
-        let start = range.start;
-        let end = range.end;
-        // Keep the unpublished preimage contract, but search only mappings
-        // whose start lies in this mutation. Unrelated VMAs need no comparison.
-        while let Some((&area_start, area)) = areas.range(start..end).next() {
-            if area.end() > end {
-                break;
-            }
-            areas.remove(&area_start);
-        }
-
-        if let Some((&before_start, before)) = areas.range_mut(..start).last() {
-            let before_end = before.end();
-            if before_end > start {
-                if before_end <= end {
-                    before.shrink_right_metadata(start.sub_addr(before_start))?;
-                } else {
-                    let right_part = before.split(end)?.ok_or(MappingError::BadState)?;
-                    before.shrink_right_metadata(start.sub_addr(before_start))?;
-                    if right_part.start() != end {
-                        return Err(MappingError::BadState);
-                    }
-                    areas.insert(end, right_part);
+        let area = match self.areas.get_mut(&start) {
+            Some(area) if area.end() == end => area,
+            _ => {
+                #[cfg(verus_only)]
+                proof! {
+                    assert(self.view_areas() == before_areas);
+                    assert(final(self).view_ok());
                 }
+                return Err(MappingError::InvalidParam);
             }
+        };
+        #[cfg(verus_only)]
+        proof_decl! {
+            let ghost stored_key: B::Addr = choose|key: B::Addr|
+                before_areas.dom().contains(key)
+                    && start.cmp_spec(&key) == core::cmp::Ordering::Equal;
         }
-
-        if let Some((&after_start, _)) = areas.range(start..).next()
-            && after_start < end
-        {
-            let mut new_area = areas.remove(&after_start).ok_or(MappingError::BadState)?;
-            let after_end = new_area.end();
-            new_area.shrink_left_metadata(after_end.sub_addr(end))?;
-            if new_area.start() != end {
-                return Err(MappingError::BadState);
-            }
-            areas.insert(end, new_area);
+        #[cfg(verus_only)]
+        proof! {
+            assert(before_areas.dom().contains(stored_key));
+            assert(start.cmp_spec(&stored_key) == core::cmp::Ordering::Equal);
+            assert(ax_memory_addr::verification::addr_to_usize(stored_key)
+                == ax_memory_addr::verification::addr_to_usize(start));
+            assert(area_start_value(&before_areas[stored_key])
+                == ax_memory_addr::verification::addr_to_usize(stored_key));
+            assert(area_end_value(&before_areas[stored_key])
+                == area_end_value(area));
         }
-        Ok(areas)
-    }
-
-    /// Finds the existing area that contains the replacement range.
-    fn containing_area_for_metadata_replacement(
-        &self,
-        area: &MemoryArea<B>,
-    ) -> MappingResult<B::Addr> {
-        if area.va_range().is_empty() {
-            return Err(MappingError::InvalidParam);
-        }
-
-        let start = area.start();
-        let end = area.end();
-
-        self.areas
-            .range(..=start)
-            .last()
-            .filter(|(_, old)| old.start() <= start && end <= old.end())
-            .map(|(&old_start, _)| old_start)
-            .ok_or(MappingError::InvalidParam)
-    }
-
-    /// Validates that `area` can replace one contained metadata range.
-    pub fn validate_area_metadata_replacement(&self, area: &MemoryArea<B>) -> MappingResult {
-        self.containing_area_for_metadata_replacement(area)
-            .map(|_| ())
-    }
-
-    /// Replaces area metadata without touching page-table entries.
-    pub fn replace_area_metadata(&mut self, area: MemoryArea<B>) -> MappingResult {
-        let start = area.start();
-        let end = area.end();
-        let old_start = self.containing_area_for_metadata_replacement(&area)?;
-
-        let backup = self.areas.clone();
-        let result = (|| {
-            let Some(mut old_area) = self.areas.remove(&old_start) else {
-                return Err(MappingError::BadState);
+        let previous = area.replace_backend(backend);
+        #[cfg(verus_only)]
+        proof! {
+            let final_areas = final(self).view_areas();
+            assert(previous == crate::area_backend(&before_areas[stored_key]));
+            assert(final_areas.dom() == before_areas.dom());
+            assert(crate::area_backend(&final_areas[stored_key]) == backend);
+            assert(area_start_value(&final_areas[stored_key])
+                == area_start_value(&before_areas[stored_key]));
+            assert(area_end_value(&final_areas[stored_key])
+                == area_end_value(&before_areas[stored_key]));
+            assert(crate::area_flags(&final_areas[stored_key])
+                == crate::area_flags(&before_areas[stored_key]));
+            assert(crate::area_reported_flags(&final_areas[stored_key])
+                == crate::area_reported_flags(&before_areas[stored_key]));
+            assert(crate::area_max_flags(&final_areas[stored_key])
+                == crate::area_max_flags(&before_areas[stored_key]));
+            assert forall|other: B::Addr|
+                #[trigger] before_areas.dom().contains(other)
+                    && other != stored_key
+                implies final_areas[other] == before_areas[other]
+            by {
+                assert(before_areas.dom().contains(other));
+                assert(final_areas[other] == before_areas[other]);
             };
-            if old_start < start {
-                let right_part = old_area.split(start)?.ok_or(MappingError::BadState)?;
-                self.areas.insert(old_start, old_area);
-                old_area = right_part;
-            }
-            if old_area.end() > end {
-                let right_part = old_area.split(end)?.ok_or(MappingError::BadState)?;
-                self.areas.insert(right_part.start(), right_part);
-            }
-            if self.areas.insert(start, area).is_some() {
-                return Err(MappingError::AlreadyExists);
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            self.areas = backup;
-        }
-        result
-    }
-
-    /// Remove all memory areas and the underlying mappings.
-    pub fn clear(
-        &mut self,
-        context: &mut B::MutationContext,
-        page_table: &mut B::PageTable,
-    ) -> MappingResult {
-        for area in self.areas.values() {
-            area.validate_unmap_range(area.start(), area.size(), page_table)?;
-        }
-        for (index, area) in self.areas.values().enumerate() {
-            if let Err(error) = area.unmap_area(context, page_table) {
-                return Err(if index == 0 {
-                    error
-                } else {
-                    MappingError::NeedsRepair
-                });
-            }
-        }
-        self.areas.clear();
-        self.gaps = GapIndex::new();
-        Ok(())
-    }
-
-    /// Change the flags of memory mappings within the given address range.
-    ///
-    /// `update_flags` is a function that receives old flags and processes
-    /// new flags (e.g., some flags can not be changed through this interface).
-    /// It returns [`None`] if there is no bit to change.
-    ///
-    /// Memory areas will be skipped according to `update_flags`. Memory areas
-    /// that are fully contained in the range or contains the range or
-    /// intersects with the boundary will be handled similarly to `munmap`.
-    pub fn protect(
-        &mut self,
-        start: B::Addr,
-        size: usize,
-        update_flags: impl Fn(B::Flags) -> Option<B::Flags>,
-        context: &mut B::MutationContext,
-        page_table: &mut B::PageTable,
-    ) -> MappingResult {
-        self.protect_with_reported_flags(
-            start,
-            size,
-            |flags, _reported_flags| update_flags(flags).map(|new_flags| (new_flags, new_flags)),
-            context,
-            page_table,
-        )
-    }
-
-    /// Change backend/page-table flags and reported flags within the given range.
-    pub fn protect_with_reported_flags(
-        &mut self,
-        start: B::Addr,
-        size: usize,
-        update_flags: impl Fn(B::Flags, B::Flags) -> Option<(B::Flags, B::Flags)>,
-        context: &mut B::MutationContext,
-        page_table: &mut B::PageTable,
-    ) -> MappingResult {
-        let end = start.checked_add(size).ok_or(MappingError::InvalidParam)?;
-        if size == 0 {
-            return Ok(());
-        }
-        let mut operations = Vec::new();
-        for (&area_start, area) in &self.areas {
-            let area_end = area.end();
-            if area_start >= end {
-                break;
-            }
-            if area_end <= start {
-                continue;
-            }
-            if let Some((new_flags, new_reported_flags)) =
-                update_flags(area.flags(), area.reported_flags())
-            {
-                let protect_start = area_start.max(start);
-                let protect_end = area_end.min(end);
-                operations.push((
-                    area_start,
-                    protect_start,
-                    protect_end,
-                    area.flags(),
-                    new_flags,
-                    new_reported_flags,
-                ));
-            }
-        }
-
-        // Splitting a backend is fallible. Prepare the complete metadata tree
-        // before publishing any PTE, retaining the original owners for rollback.
-        let mut prepared = self.areas.clone();
-        for &(area_start, protect_start, protect_end, _, new_flags, new_reported_flags) in
-            &operations
-        {
-            let original = &self.areas[&area_start];
-            if !original.backend().validate_protect(
-                protect_start,
-                protect_end.sub_addr(protect_start),
-                new_flags,
-                page_table,
-            ) {
-                return Err(MappingError::BadState);
-            }
-            let mut middle = prepared.remove(&area_start).ok_or(MappingError::BadState)?;
-            if area_start < protect_start {
-                let right = middle.split(protect_start)?.ok_or(MappingError::BadState)?;
-                prepared.insert(area_start, middle);
-                middle = right;
-            }
-            if protect_end < middle.end() {
-                let right = middle.split(protect_end)?.ok_or(MappingError::BadState)?;
-                prepared.insert(right.start(), right);
-            }
-            middle.set_flags_with_reported_flags(new_flags, new_reported_flags);
-            prepared.insert(middle.start(), middle);
-        }
-
-        for (index, &(area_start, protect_start, protect_end, _, new_flags, _)) in
-            operations.iter().enumerate()
-        {
-            let result = self.areas[&area_start].protect_range(
-                protect_start,
-                protect_end.sub_addr(protect_start),
-                new_flags,
-                context,
-                page_table,
-            );
-            if let Err(error) = result {
-                let mut restored = true;
-                for &(rollback_area_start, rollback_start, rollback_end, old_flags, ..) in
-                    operations[..=index].iter().rev()
-                {
-                    restored &= self.areas[&rollback_area_start]
-                        .protect_range(
-                            rollback_start,
-                            rollback_end.sub_addr(rollback_start),
-                            old_flags,
-                            context,
-                            page_table,
-                        )
-                        .is_ok();
+            assert(areas_well_formed(final_areas)) by {
+                assert forall|k: B::Addr|
+                    #[trigger] final_areas.dom().contains(k)
+                    implies {
+                        &&& area_start_value(&final_areas[k])
+                            == addr_to_usize(k)
+                        &&& area_nonempty(&final_areas[k])
+                    }
+                by {
+                    assert(before_areas.dom().contains(k));
+                    if k == stored_key {
+                        assert(area_start_value(&final_areas[k])
+                            == area_start_value(&before_areas[k]));
+                        assert(area_end_value(&final_areas[k])
+                            == area_end_value(&before_areas[k]));
+                    } else {
+                        assert(final_areas[k] == before_areas[k]);
+                    }
+                };
+                assert forall|left: B::Addr, right: B::Addr|
+                    #[trigger] final_areas.dom().contains(left)
+                        && #[trigger] final_areas.dom().contains(right)
+                        && addr_to_usize(left) < addr_to_usize(right)
+                    implies area_end_value(&final_areas[left])
+                        <= area_start_value(&final_areas[right])
+                by {
+                    assert(before_areas.dom().contains(left));
+                    assert(before_areas.dom().contains(right));
+                    if left == stored_key {
+                        assert(area_end_value(&final_areas[left])
+                            == area_end_value(&before_areas[left]));
+                    } else {
+                        assert(final_areas[left] == before_areas[left]);
+                    }
+                    if right == stored_key {
+                        assert(area_start_value(&final_areas[right])
+                            == area_start_value(&before_areas[right]));
+                    } else {
+                        assert(final_areas[right] == before_areas[right]);
+                    }
+                };
+            };
+            assert forall|x: int|
+                areas_cover(final_areas, x) <==> areas_cover(before_areas, x)
+            by {
+                if areas_cover(final_areas, x) {
+                    let k = choose|k: B::Addr|
+                        final_areas.dom().contains(k)
+                            && area_covers_value(&final_areas[k], x);
+                    assert(before_areas.dom().contains(k));
+                    if k == stored_key {
+                        assert(area_start_value(&final_areas[k])
+                            == area_start_value(&before_areas[k]));
+                        assert(area_end_value(&final_areas[k])
+                            == area_end_value(&before_areas[k]));
+                    } else {
+                        assert(final_areas[k] == before_areas[k]);
+                    }
+                    assert(area_covers_value(&before_areas[k], x));
+                    assert(areas_cover(before_areas, x));
                 }
-                return Err(if restored {
-                    error
-                } else {
-                    MappingError::NeedsRepair
-                });
-            }
+                if areas_cover(before_areas, x) {
+                    let k = choose|k: B::Addr|
+                        before_areas.dom().contains(k)
+                            && area_covers_value(&before_areas[k], x);
+                    assert(final_areas.dom().contains(k));
+                    if k == stored_key {
+                        assert(area_start_value(&final_areas[k])
+                            == area_start_value(&before_areas[k]));
+                        assert(area_end_value(&final_areas[k])
+                            == area_end_value(&before_areas[k]));
+                    } else {
+                        assert(final_areas[k] == before_areas[k]);
+                    }
+                    assert(area_covers_value(&final_areas[k], x));
+                    assert(areas_cover(final_areas, x));
+                }
+            };
+            assert forall|x: int|
+                final(self).view_gap_free(x)
+                    <==> old(self).view_gap_free(x)
+            by {};
+            assert(final(self).view_ok());
         }
-        self.areas = prepared;
-        Ok(())
+        Ok(previous)
     }
 }
 

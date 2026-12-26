@@ -24,7 +24,6 @@ verify = true
 
 [package.metadata.tgoskits.verification]
 features = ["verus"]
-exclusions = ["ax_memory_set::gaps::search::GapSearch::in_tree"]
 
 [[package.metadata.tgoskits.verification.properties]]
 id = "gap_search_request_validation"
@@ -54,6 +53,931 @@ proofs = [
     "ax_memory_set::gaps::verification::in_gap_candidate",
 ]
 note = "gap_search_none_implies_no_candidate"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "gap_tree_search_returns_lowest_candidate"
+production = ["ax_memory_set::gaps::search::GapSearch::in_tree"]
+proofs = [
+    "ax_memory_set::gaps::index_verification::gap_tree_search_returns_lowest_candidate",
+    "ax_memory_set::gaps::index_verification::lemma_link_candidate_width",
+    "ax_memory_set::gaps::index_verification::lemma_link_candidate_lt",
+    "ax_memory_set::gaps::index_verification::lemma_link_candidate_ge",
+    "ax_memory_set::gaps::index_verification::lemma_node_candidate_bounds",
+]
+note = "gap_tree_search_returns_lowest_candidate"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "gap_tree_search_none_implies_no_candidate"
+production = ["ax_memory_set::gaps::search::GapSearch::in_tree"]
+proofs = [
+    "ax_memory_set::gaps::index_verification::gap_tree_search_none_implies_no_candidate",
+    "ax_memory_set::gaps::index_verification::lemma_link_candidate_width",
+    "ax_memory_set::gaps::index_verification::lemma_link_candidate_lt_upper",
+    "ax_memory_set::gaps::index_verification::lemma_node_candidate_false_if_end_le_lower",
+    "ax_memory_set::gaps::index_verification::lemma_node_candidate_false_if_start_ge_upper",
+]
+note = "gap_tree_search_none_implies_no_candidate"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "gap_index_find_returns_lowest_candidate"
+production = ["ax_memory_set::gaps::GapIndex::find"]
+proofs = [
+    "ax_memory_set::gaps::index_verification::gap_index_find_returns_lowest_candidate",
+    "ax_memory_set::gaps::index_verification::gap_tree_search_returns_lowest_candidate",
+    "ax_memory_set::gaps::index_verification::gap_tree_search_none_implies_no_candidate",
+    "ax_memory_set::gaps::index_verification::lemma_index_ok_tree_covers_lt_tail",
+    "ax_memory_set::gaps::index_verification::lemma_in_gap_candidate_bounds",
+    "ax_memory_set::gaps::index_verification::lemma_link_candidate_lt",
+]
+note = "gap_index_find_returns_lowest_candidate"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "gap_index_new_covers_domain"
+production = ["ax_memory_set::gaps::GapIndex::new"]
+proofs = [
+    "ax_memory_set::gaps::index_verification::index_ok",
+    "ax_memory_set::gaps::index_verification::index_free",
+    "ax_memory_set::gaps::index_verification::link_is_none",
+]
+note = "gap_index_new_covers_domain"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "gap_index_occupy_updates_coverage"
+production = ["ax_memory_set::gaps::GapIndex::occupy"]
+proofs = [
+    "ax_memory_set::gaps::index_verification::occupy_updates_coverage",
+    "ax_memory_set::gaps::index_verification::occupy_range_is_free",
+    "ax_memory_set::gaps::index_verification::lemma_covering_interval",
+    "ax_memory_set::gaps::index_verification::lemma_interval_at_start_from_contained",
+    "ax_memory_set::gaps::index_verification::lemma_removed_gap_disjoint",
+    "ax_memory_set::gaps::index_verification::lemma_after_removed_interval_disjoint",
+    "ax_memory_set::gaps::index_verification::lemma_points_below_union",
+    "ax_memory_set::gaps::index_verification::lemma_points_below_subset",
+]
+note = "gap_index_occupy_updates_coverage"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "gap_index_release_updates_coverage"
+production = ["ax_memory_set::gaps::GapIndex::release"]
+proofs = [
+    "ax_memory_set::gaps::index_verification::release_updates_coverage",
+    "ax_memory_set::gaps::index_verification::lemma_release_union_step",
+    "ax_memory_set::gaps::index_verification::lemma_hull_range_covers",
+    "ax_memory_set::gaps::index_verification::lemma_disjoint_from_intervals",
+    "ax_memory_set::gaps::index_verification::lemma_interval_start_exists_option",
+    "ax_memory_set::gaps::index_verification::lemma_new_interval_within_old",
+    "ax_memory_set::gaps::index_verification::lemma_interval_at_start_from_contained",
+    "ax_memory_set::gaps::index_verification::lemma_points_below_union",
+    "ax_memory_set::gaps::index_verification::lemma_points_below_subset",
+]
+note = "gap_index_release_updates_coverage"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "gap_tree_operations_preserve_order_balance_and_coverage"
+production = [
+    "ax_memory_set::gaps::tree::GapNode::insert",
+    "ax_memory_set::gaps::tree::GapNode::remove",
+    "ax_memory_set::gaps::tree::GapNode::take_first",
+    "ax_memory_set::gaps::tree::GapNode::balance",
+    "ax_memory_set::gaps::tree::GapNode::rotate_left",
+    "ax_memory_set::gaps::tree::GapNode::rotate_right",
+    "ax_memory_set::gaps::tree::GapNode::refresh",
+    "ax_memory_set::gaps::tree::GapNode::predecessor",
+    "ax_memory_set::gaps::tree::GapNode::successor",
+    "ax_memory_set::gaps::GapIndex::insert",
+]
+proofs = [
+    "ax_memory_set::gaps::index_verification::insert_ok",
+    "ax_memory_set::gaps::index_verification::insert_root_ok",
+    "ax_memory_set::gaps::index_verification::remove_call_ok",
+    "ax_memory_set::gaps::index_verification::remove_count_ok",
+    "ax_memory_set::gaps::index_verification::take_first_ok",
+    "ax_memory_set::gaps::index_verification::predecessor_ok",
+    "ax_memory_set::gaps::index_verification::successor_ok",
+    "ax_memory_set::gaps::index_verification::node_ordered",
+    "ax_memory_set::gaps::index_verification::node_summary_ok",
+    "ax_memory_set::gaps::index_verification::node_balanced",
+    "ax_memory_set::gaps::index_verification::lemma_points_below_union",
+    "ax_memory_set::gaps::index_verification::lemma_points_above_union",
+    "ax_memory_set::gaps::index_verification::lemma_points_below_subset",
+    "ax_memory_set::gaps::index_verification::lemma_points_below_disjoint",
+    "ax_memory_set::gaps::index_verification::lemma_new_interval_within_old",
+    "ax_memory_set::gaps::index_verification::lemma_interval_at_start_from_contained",
+    "ax_memory_set::gaps::index_verification::lemma_interval_start_exists_option",
+    "ax_memory_set::gaps::index_verification::lemma_height_bound_node",
+    "ax_memory_set::gaps::index_verification::lemma_height_bound_link",
+    "ax_memory_set::gaps::index_verification::lemma_avl_count_lower_node",
+    "ax_memory_set::gaps::index_verification::lemma_count_bound_node",
+]
+note = "gap_tree_operations_preserve_order_balance_and_coverage"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_area_metadata_getters_match_fields"
+production = [
+    "ax_memory_set::area::MemoryArea::flags",
+    "ax_memory_set::area::MemoryArea::reported_flags",
+    "ax_memory_set::area::MemoryArea::max_flags",
+    "ax_memory_set::area::MemoryArea::start",
+    "ax_memory_set::area::MemoryArea::end",
+    "ax_memory_set::area::MemoryArea::backend",
+]
+proofs = [
+    "ax_memory_set::area::area_start",
+    "ax_memory_set::area::area_end",
+    "ax_memory_set::area::area_flags",
+    "ax_memory_set::area::area_reported_flags",
+    "ax_memory_set::area::area_max_flags",
+    "ax_memory_set::area::area_backend",
+]
+note = "memory_area_metadata_getters_match_fields"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_area_size_matches_address_view"
+production = ["ax_memory_set::area::MemoryArea::size"]
+proofs = [
+    "ax_memory_set::area::area_size",
+    "ax_memory_set::area::area_start_value",
+    "ax_memory_set::area::area_end_value",
+]
+note = "memory_area_size_matches_address_view"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_area_replace_backend_preserves_metadata"
+production = ["ax_memory_set::area::MemoryArea::replace_backend"]
+proofs = [
+    "ax_memory_set::area::area_backend",
+    "ax_memory_set::area::area_same_metadata",
+]
+note = "memory_area_replace_backend_preserves_metadata"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_area_set_flags_updates_both_flag_views"
+production = ["ax_memory_set::area::MemoryArea::set_flags_with_reported_flags"]
+proofs = [
+    "ax_memory_set::area::area_flags",
+    "ax_memory_set::area::area_reported_flags",
+    "ax_memory_set::area::area_max_flags",
+]
+note = "memory_area_set_flags_updates_both_flag_views"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_area_map_area_metadata_unchanged"
+production = ["ax_memory_set::area::MemoryArea::map_area"]
+proofs = [
+    "ax_memory_set::area::area_valid",
+    "ax_memory_set::area::area_same_metadata",
+]
+note = "memory_area_map_area_metadata_unchanged"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_area_validate_map_metadata_unchanged"
+production = ["ax_memory_set::area::MemoryArea::validate_map"]
+proofs = [
+    "ax_memory_set::area::area_valid",
+    "ax_memory_set::area::area_same_metadata",
+]
+note = "memory_area_validate_map_metadata_unchanged"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_area_unmap_area_preserves_metadata_result_shape"
+production = ["ax_memory_set::area::MemoryArea::unmap_area"]
+proofs = [
+    "ax_memory_set::area::area_valid",
+    "ax_memory_set::area::area_same_metadata",
+]
+note = "memory_area_unmap_area_preserves_metadata_result_shape"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_area_unmap_range_preserves_metadata_result_shape"
+production = ["ax_memory_set::area::MemoryArea::unmap_range"]
+proofs = [
+    "ax_memory_set::area::area_valid",
+    "ax_memory_set::area::area_subrange",
+    "ax_memory_set::area::area_same_metadata",
+]
+note = "memory_area_unmap_range_preserves_metadata_result_shape"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_area_validate_unmap_range_preserves_metadata_result_shape"
+production = ["ax_memory_set::area::MemoryArea::validate_unmap_range"]
+proofs = [
+    "ax_memory_set::area::area_valid",
+    "ax_memory_set::area::area_subrange",
+    "ax_memory_set::area::area_same_metadata",
+]
+note = "memory_area_validate_unmap_range_preserves_metadata_result_shape"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_area_shrink_left_metadata_preserves_right_subrange"
+production = ["ax_memory_set::area::MemoryArea::shrink_left_metadata"]
+proofs = ["ax_memory_set::area::area_same_metadata"]
+note = "memory_area_shrink_left_metadata_preserves_right_subrange"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_area_shrink_right_metadata_preserves_left_subrange"
+production = ["ax_memory_set::area::MemoryArea::shrink_right_metadata"]
+proofs = ["ax_memory_set::area::area_same_metadata"]
+note = "memory_area_shrink_right_metadata_preserves_left_subrange"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_area_grow_right_commits_only_after_backend_map"
+production = ["ax_memory_set::area::MemoryArea::grow_right"]
+proofs = ["ax_memory_set::area::area_grow_right_request"]
+note = "memory_area_grow_right_commits_only_after_backend_map"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_area_protect_range_preserves_metadata_result_shape"
+production = ["ax_memory_set::area::MemoryArea::protect_range"]
+proofs = [
+    "ax_memory_set::area::area_subrange",
+    "ax_memory_set::area::area_same_metadata",
+]
+note = "memory_area_protect_range_preserves_metadata_result_shape"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_area_split_preserves_subrange_mapping"
+production = ["ax_memory_set::area::MemoryArea::split"]
+proofs = ["ax_memory_set::area::area_same_metadata"]
+note = "memory_area_split_preserves_subrange_mapping"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_set_metadata_view"
+production = [
+    "ax_memory_set::set::MemorySet::len",
+    "ax_memory_set::set::MemorySet::is_empty",
+    "ax_memory_set::set::MemorySet::overlaps",
+    "ax_memory_set::set::MemorySet::find",
+]
+proofs = [
+    "ax_memory_set::verification::areas_cover",
+    "ax_memory_set::verification::areas_overlap_range",
+    "ax_memory_set::verification::area_overlaps_range",
+    "ax_memory_set::verification::area_covers_value",
+    "ax_memory_set::set::predecessor_le_key",
+    "ax_memory_set::set::MemorySet::view_ok",
+    "ax_memory_set::set::MemorySet::view_areas",
+    "ax_memory_set::set::lookup::scan_keys_audit",
+    "ax_memory_set::set::lookup::predecessor_le_key_audit",
+    "ax_memory_set::set::lookup::predecessor_lt_key_audit",
+    "ax_memory_set::set::lookup::successor_ge_key_audit",
+    "ax_memory_set::set::lookup::successor_gt_key_audit",
+    "ax_memory_set::set::lookup::first_key_audit",
+    "ax_memory_set::set::lookup::first_in_range_key_audit",
+]
+note = "memory_set_metadata_view"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_set_empty_initial_state"
+production = ["ax_memory_set::set::MemorySet::new"]
+proofs = [
+    "ax_memory_set::verification::areas_well_formed",
+    "ax_memory_set::verification::areas_cover",
+    "ax_memory_set::verification::area_covers_value",
+    "ax_memory_set::verification::lemma_virt_addr_memory_set_laws",
+    "ax_memory_set::set::new_set_contract",
+    "ax_memory_set::set::MemorySet::view_ok",
+    "ax_memory_set::set::MemorySet::view_areas",
+    "ax_memory_set::set::MemorySet::view_gap_free",
+]
+note = "memory_set_new_publishes_empty"
+witnesses = [
+    "ax_memory_set::verification::witness_empty_coverage_complement",
+    "ax_memory_set::verification::witness_virt_addr_memory_set_laws",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_set_concrete_virt_addr_contracts"
+production = ["ax_memory_set::set::MemorySet::new"]
+proofs = [
+    "ax_memory_set::verification::virt_addr_memory_set_contracts",
+    "ax_memory_set::verification::lemma_virt_addr_memory_set_laws",
+    "ax_memory_set::verification::witness_concrete_virt_addr_memory_set_contracts",
+    "ax_memory_set::area::lemma_memory_area_obeys_clone_eq",
+    "ax_memory_set::set::lemma_new_set_contract_view_ok",
+]
+note = "memory_set_concrete_virt_addr_contracts"
+witnesses = [
+    "ax_memory_set::verification::witness_virt_addr_memory_set_laws",
+    "ax_memory_set::verification::witness_concrete_virt_addr_memory_set_contracts",
+    "ax_memory_set::verification::witness_concrete_virt_addr_memory_set_instance",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_set_restore_preimage"
+production = ["ax_memory_set::set::MemorySet::restore_metadata_preimage"]
+proofs = [
+    "ax_memory_set::verification::areas_well_formed",
+    "ax_memory_set::set::MemorySet::view_ok",
+    "ax_memory_set::set::MemorySet::view_areas",
+    "ax_memory_set::set::MemorySet::view_gap_free",
+]
+note = "memory_set_restore_preimage"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_set_find_free_area_matches_gap_index"
+production = ["ax_memory_set::set::MemorySet::find_free_area"]
+proofs = [
+    "ax_memory_set::verification::find_free_area_matches_gap_index",
+    "ax_memory_set::verification::numeric_max_addr",
+    "ax_memory_set::gaps::index_verification::gap_index_find_returns_lowest_candidate",
+    "ax_memory_set::gaps::index_verification::index_ok",
+    "ax_memory_set::gaps::index_verification::index_free",
+    "ax_memory_set::gaps::GapIndex::find",
+    "ax_memory_set::set::MemorySet::view_find_free_area_matches",
+    "ax_memory_set::set::MemorySet::view_ok",
+]
+note = "memory_set_find_free_area_matches_gap_index"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_set_find_free_area_matches_direct_enumeration"
+production = ["ax_memory_set::set::MemorySet::find_free_area"]
+proofs = [
+    "ax_memory_set::verification::find_free_area_matches_areas",
+    "ax_memory_set::verification::areas_free_candidate",
+    "ax_memory_set::verification::areas_cover",
+    "ax_memory_set::verification::numeric_max_addr",
+    "ax_memory_set::verification::lemma_find_free_area_matches_areas",
+    "ax_memory_set::set::MemorySet::view_areas",
+    "ax_memory_set::set::MemorySet::view_ok",
+    "ax_memory_set::gaps::gap_index_free",
+    "ax_memory_set::gaps::verification::request_is_valid",
+    "ax_memory_set::gaps::index_verification::gap_index_find_returns_lowest_candidate",
+    "ax_memory_set::gaps::index_verification::index_pointwise_candidate",
+    "ax_memory_set::gaps::index_verification::lemma_index_candidate_matches_pointwise_free",
+    "ax_memory_set::gaps::index_verification::lemma_link_candidate_interval",
+    "ax_memory_set::gaps::index_verification::lemma_link_interval_is_candidate",
+    "ax_memory_set::gaps::index_verification::lemma_covering_interval",
+    "ax_memory_set::gaps::index_verification::lemma_points_below_member",
+    "ax_memory_set::gaps::index_verification::lemma_ordered_intervals_relation",
+    "ax_memory_set::gaps::index_verification::lemma_contains_point_covered",
+]
+note = "memory_set_find_free_area_matches_direct_enumeration"
+witnesses = [
+    "ax_memory_set::verification::witness_unmap_crosses_gap_contiguous",
+    "ax_memory_set::verification::witness_extend_rollback_boundary",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_set_insert_prepared_area"
+production = ["ax_memory_set::set::MemorySet::insert_prepared_area"]
+proofs = [
+    "ax_memory_set::verification::areas_cover",
+    "ax_memory_set::verification::areas_overlap_range",
+    "ax_memory_set::verification::area_overlaps_range",
+    "ax_memory_set::verification::area_nonempty",
+    "ax_memory_set::verification::areas_well_formed",
+    "ax_memory_set::gaps::index_verification::occupy_range_is_free",
+    "ax_memory_set::gaps::index_verification::occupy_updates_coverage",
+    "ax_memory_set::gaps::index_verification::index_ok",
+    "ax_memory_set::gaps::GapIndex::occupy",
+    "ax_memory_set::set::MemorySet::view_ok",
+    "ax_memory_set::set::MemorySet::view_areas",
+    "ax_memory_set::set::MemorySet::view_gap_free",
+]
+note = "memory_set_insert_prepared_area"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_set_replace_exact_backend"
+production = ["ax_memory_set::set::MemorySet::replace_exact_backend"]
+proofs = [
+    "ax_memory_set::area::MemoryArea::replace_backend",
+    "ax_memory_set::area::area_backend",
+    "ax_memory_set::verification::areas_cover",
+    "ax_memory_set::verification::areas_well_formed",
+    "ax_memory_set::verification::area_covers_value",
+    "ax_memory_set::set::MemorySet::view_ok",
+    "ax_memory_set::set::MemorySet::view_areas",
+    "ax_memory_set::set::MemorySet::view_gap_free",
+]
+note = "memory_set_replace_exact_backend"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_set_clear_transaction_outcome"
+production = ["ax_memory_set::set::MemorySet::clear"]
+proofs = [
+    "ax_memory_set::set::clear::clear_first_contract",
+    "ax_memory_set::set::clear::clear_successor_contract",
+    "ax_memory_set::set::clear::clear_traversal_ok",
+    "ax_memory_set::set::clear::clear_remaining_measure",
+    "ax_memory_set::set::clear::lemma_clear_same_addr_cmp_equal",
+    "ax_memory_set::set::clear::lemma_clear_same_addr_keys_equal",
+    "ax_memory_set::set::clear::lemma_clear_get_area",
+    "ax_memory_set::set::clear::lemma_clear_area_subrange",
+    "ax_memory_set::set::clear::lemma_clear_traversal_start",
+    "ax_memory_set::set::clear::lemma_clear_traversal_step",
+    "ax_memory_set::set::clear::lemma_clear_traversal_complete",
+    "ax_memory_set::set::clear::lemma_clear_set_len_two",
+    "ax_memory_set::set::MemorySet::view_ok",
+    "ax_memory_set::set::MemorySet::view_areas",
+    "ax_memory_set::set::MemorySet::view_gap_free",
+    "ax_memory_set::gaps::GapIndex::new",
+]
+note = "memory_set_clear_transaction_outcome"
+witnesses = [
+    "ax_memory_set::verification::witness_clear_success_empty",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_set_containing_area_lookup"
+production = ["ax_memory_set::set::MemorySet::containing_area_start"]
+proofs = [
+    "ax_memory_set::set::extend::lemma_btree_lookup_key_matches",
+    "ax_memory_set::set::extend::lemma_distinct_keys_distinct_addr",
+    "ax_memory_set::set::extend::areas_metadata_preserved",
+    "ax_memory_set::set::MemorySet::view_ok",
+]
+note = "memory_set_containing_area_lookup"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_set_extend_area_transaction"
+production = ["ax_memory_set::set::MemorySet::extend_area"]
+proofs = [
+    "ax_memory_set::set::extend::extend_area_applied",
+    "ax_memory_set::set::extend::areas_metadata_preserved",
+    "ax_memory_set::set::extend::lemma_no_overlap_from_first_in_range",
+    "ax_memory_set::set::extend::lemma_btree_lookup_key_matches",
+    "ax_memory_set::area::MemoryArea::grow_right",
+    "ax_memory_set::area::area_grow_right_request",
+    "ax_memory_set::gaps::GapIndex::occupy",
+    "ax_memory_set::set::MemorySet::view_ok",
+]
+note = "memory_set_extend_area_transaction"
+witnesses = [
+    "ax_memory_set::verification::witness_extend_rollback_boundary",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_set_rollback_extend_area_transaction"
+production = ["ax_memory_set::set::MemorySet::rollback_extend_area"]
+proofs = [
+    "ax_memory_set::set::extend::rollback_extend_applied",
+    "ax_memory_set::set::extend::areas_metadata_preserved",
+    "ax_memory_set::area::MemoryArea::shrink_right_metadata",
+    "ax_memory_set::area::MemoryArea::validate_unmap_range",
+    "ax_memory_set::gaps::GapIndex::release",
+    "ax_memory_set::set::MemorySet::view_ok",
+]
+note = "memory_set_rollback_extend_area_transaction"
+witnesses = [
+    "ax_memory_set::verification::witness_extend_rollback_boundary",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_set_restore_overlapped_mappings"
+production = ["ax_memory_set::set::map::restore_overlapped_mappings"]
+proofs = [
+    "ax_memory_set::set::map::remaining_has_key",
+    "ax_memory_set::set::map::lemma_distinct_key_numeric",
+    "ax_memory_set::set::map::restore_event_sequence_ok",
+    "ax_memory_set::set::map::restore_event_ranges_ok",
+    "ax_memory_set::set::map::restore_event_order_ok",
+    "ax_memory_set::set::map::restore_events_before_remaining",
+    "ax_memory_set::set::map::lemma_restore_events_before_drop",
+    "ax_memory_set::set::map::restore_events_cover",
+    "ax_memory_set::set::map::restore_remaining_safe",
+    "ax_memory_set::set::map::restore_remaining_increasing",
+    "ax_memory_set::set::map::lemma_restore_remaining_drop",
+    "ax_memory_set::verification::areas_well_formed",
+    "ax_memory_set::verification::area_overlaps_range",
+]
+note = "memory_set_restore_overlapped_mappings"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_set_rebuild_gaps_from_areas"
+production = ["ax_memory_set::set::map::rebuild_gaps_from_areas"]
+proofs = [
+    "ax_memory_set::set::map::remaining_has_key",
+    "ax_memory_set::set::map::lemma_distinct_key_numeric",
+    "ax_memory_set::gaps::GapIndex::new",
+    "ax_memory_set::gaps::GapIndex::occupy",
+    "ax_memory_set::gaps::index_verification::occupy_updates_coverage",
+    "ax_memory_set::gaps::index_verification::index_ok",
+    "ax_memory_set::gaps::index_verification::index_free",
+]
+note = "memory_set_rebuild_gaps_from_areas"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_set_restore_map_backup"
+production = ["ax_memory_set::set::map::restore_map_backup"]
+proofs = [
+    "ax_memory_set::set::map::lemma_distinct_key_numeric",
+    "ax_memory_set::set::MemorySet::view_ok",
+    "ax_memory_set::set::MemorySet::view_areas",
+    "ax_memory_set::set::MemorySet::view_gap_free",
+]
+note = "memory_set_restore_map_backup"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_set_map_transactional_metadata"
+production = ["ax_memory_set::set::MemorySet::map"]
+proofs = [
+    "ax_memory_set::set::map::lemma_distinct_key_numeric",
+    "ax_memory_set::set::unmap::lemma_unmap_areas_result_no_overlap",
+    "ax_memory_set::set::map::restore_overlapped_mappings",
+    "ax_memory_set::set::map::rebuild_gaps_from_areas",
+    "ax_memory_set::set::map::restore_map_backup",
+    "ax_memory_set::set::unmap::unmap_range_covers",
+    "ax_memory_set::area::MemoryArea::validate_map",
+    "ax_memory_set::area::MemoryArea::map_area",
+    "ax_memory_set::gaps::GapIndex::occupy",
+    "ax_memory_set::set::MemorySet::overlaps",
+    "ax_memory_set::set::MemorySet::unmap",
+    "ax_memory_set::set::lookup::clone_areas_audit",
+    "ax_memory_set::set::MemorySet::view_ok",
+    "ax_memory_set::set::MemorySet::view_areas",
+    "ax_memory_set::set::MemorySet::view_gap_free",
+]
+note = "memory_set_map_transactional_metadata"
+witnesses = [
+    "ax_memory_set::verification::witness_map_rejects_overlap_without_force",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "metadata_replacement_remove_exact_key"
+production = ["ax_memory_set::set::meta::remove_area_map_entry"]
+proofs = [
+    "ax_memory_set::set::meta::lemma_cmp_equal_self",
+    "ax_memory_set::set::meta::lemma_cmp_equal_symmetric",
+    "ax_memory_set::verification::areas_well_formed",
+]
+note = "metadata_replacement_remove_exact_key"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "metadata_replacement_insert_fresh_key"
+production = ["ax_memory_set::set::meta::insert_area_map_entry"]
+proofs = [
+    "ax_memory_set::set::meta::lemma_cmp_equal_self",
+    "ax_memory_set::set::meta::lemma_cmp_equal_symmetric",
+    "ax_memory_set::verification::areas_well_formed",
+]
+note = "metadata_replacement_insert_fresh_key"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "metadata_replacement_containing_area_unique"
+production = ["ax_memory_set::set::MemorySet::containing_area_for_metadata_replacement"]
+proofs = [
+    "ax_memory_set::set::meta::metadata_area_contains",
+    "ax_memory_set::set::meta::metadata_areas_contain",
+    "ax_memory_set::set::meta::metadata_replacement_required",
+    "ax_memory_set::set::meta::lemma_expected_key_in_before",
+    "ax_memory_set::set::MemorySet::view_ok",
+]
+note = "metadata_replacement_containing_area_unique"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "metadata_replacement_validation_matches_containment"
+production = ["ax_memory_set::set::MemorySet::validate_area_metadata_replacement"]
+proofs = [
+    "ax_memory_set::set::meta::metadata_area_contains",
+    "ax_memory_set::set::meta::metadata_areas_contain",
+    "ax_memory_set::set::meta::metadata_replacement_required",
+    "ax_memory_set::set::MemorySet::containing_area_for_metadata_replacement",
+]
+note = "metadata_replacement_validation_matches_containment"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_set_metadata_replacement_step_partition"
+production = ["ax_memory_set::set::MemorySet::replace_area_metadata_inner"]
+proofs = [
+    "ax_memory_set::set::meta::metadata_replacement_result",
+    "ax_memory_set::set::meta::metadata_replacement_required",
+    "ax_memory_set::area::MemoryArea::split",
+    "ax_memory_set::set::meta::remove_area_map_entry",
+    "ax_memory_set::set::meta::insert_area_map_entry",
+    "ax_memory_set::set::MemorySet::view_ok",
+]
+note = "memory_set_metadata_replacement_step_partition"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_set_metadata_replacement_partition_and_rollback"
+production = ["ax_memory_set::set::MemorySet::replace_area_metadata"]
+proofs = [
+    "ax_memory_set::set::meta::metadata_replacement_result",
+    "ax_memory_set::set::meta::metadata_area_contains",
+    "ax_memory_set::set::meta::metadata_areas_contain",
+    "ax_memory_set::set::meta::metadata_replacement_required",
+    "ax_memory_set::set::meta::lemma_cmp_equal_self",
+    "ax_memory_set::set::meta::lemma_cmp_equal_symmetric",
+    "ax_memory_set::set::meta::lemma_addr_equal_numeric",
+    "ax_memory_set::set::meta::lemma_expected_key_in_before",
+    "ax_memory_set::set::MemorySet::replace_area_metadata_inner",
+    "ax_memory_set::set::MemorySet::containing_area_for_metadata_replacement",
+    "ax_memory_set::set::lookup::clone_areas_audit",
+    "ax_memory_set::set::MemorySet::view_ok",
+]
+note = "memory_set_metadata_replacement_partition_and_rollback"
+witnesses = [
+    "ax_memory_set::verification::witness_metadata_middle_replacement",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_set_protect_remove_entry"
+production = ["ax_memory_set::set::protect::remove_area_map_entry"]
+proofs = [
+    "ax_memory_set::set::protect::lemma_cmp_equal_self",
+    "ax_memory_set::set::protect::lemma_cmp_equal_symmetric",
+]
+note = "memory_set_protect_remove_entry"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_set_protect_insert_entry"
+production = ["ax_memory_set::set::protect::insert_area_map_entry"]
+proofs = [
+    "ax_memory_set::set::protect::lemma_cmp_equal_self",
+    "ax_memory_set::set::protect::lemma_cmp_equal_symmetric",
+]
+note = "memory_set_protect_insert_entry"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_set_protect_transaction"
+production = ["ax_memory_set::set::MemorySet::protect"]
+proofs = [
+    "ax_memory_set::set::protect::protect_traversal_first_contract",
+    "ax_memory_set::set::protect::protect_traversal_successor_contract",
+    "ax_memory_set::set::protect::protect_traversal_ok",
+    "ax_memory_set::set::protect::protect_remaining_measure",
+    "ax_memory_set::set::protect::lemma_protect_same_addr_cmp_equal",
+    "ax_memory_set::set::protect::lemma_protect_same_addr_keys_equal",
+    "ax_memory_set::set::protect::lemma_protect_get_area",
+    "ax_memory_set::set::protect::lemma_protect_area_subrange",
+    "ax_memory_set::set::protect::lemma_protect_traversal_start",
+    "ax_memory_set::set::protect::lemma_protect_traversal_step",
+    "ax_memory_set::set::protect::lemma_cmp_equal_self",
+    "ax_memory_set::set::protect::lemma_cmp_equal_symmetric",
+    "ax_memory_set::set::protect::lemma_addr_equal_numeric",
+    "ax_memory_set::set::protect::lemma_addr_cmp_ne_from_values",
+    "ax_memory_set::set::protect::lemma_addr_ne_from_values",
+    "ax_memory_set::set::protect::protect_clip_start",
+    "ax_memory_set::set::protect::protect_clip_end",
+    "ax_memory_set::set::protect::protect_piece_left",
+    "ax_memory_set::set::protect::protect_piece_middle",
+    "ax_memory_set::set::protect::protect_piece_right",
+    "ax_memory_set::set::protect::protect_piece_matches",
+    "ax_memory_set::set::protect::protect_span_exists",
+    "ax_memory_set::set::protect::protect_updates_valid",
+    "ax_memory_set::set::protect::protect_result_areas",
+    "ax_memory_set::set::protect::protect_op_valid",
+    "ax_memory_set::set::protect::protect_ok_relation",
+    "ax_memory_set::set::protect::protect_callback_relation",
+    "ax_memory_set::set::protect::protect_single_callback_relation",
+    "ax_memory_set::set::protect::protect_callback_updates",
+    "ax_memory_set::set::protect::protect_callback_map_ok",
+    "ax_memory_set::set::protect::protect_callbacks_subset_visited",
+    "ax_memory_set::set::protect::protect_callbacks_cover_visited",
+    "ax_memory_set::set::protect::protect_callbacks_cover_all",
+    "ax_memory_set::set::protect::protect_ops_callbacks_link",
+    "ax_memory_set::set::protect::protect_callbacks_some_in_ops",
+    "ax_memory_set::set::protect::protect_single_callback_updates",
+    "ax_memory_set::set::protect::applied_keys_prefix",
+    "ax_memory_set::set::protect::lemma_applied_keys_prefix_step",
+    "ax_memory_set::set::protect::lemma_visited_covers_overlaps",
+    "ax_memory_set::set::protect::lemma_protect_callback_final",
+    "ax_memory_set::verification::lemma_virt_addr_memory_set_laws",
+    "ax_memory_set::set::protect::distinct_key_values",
+    "ax_memory_set::set::protect::lemma_btree_inv_distinct_values",
+    "ax_memory_set::set::protect::lemma_protect_piece_bounds",
+    "ax_memory_set::set::protect::lemma_same_old_pieces_order",
+    "ax_memory_set::set::protect::lemma_protect_result_nonempty",
+    "ax_memory_set::set::protect::lemma_protect_result_ordered",
+    "ax_memory_set::set::protect::lemma_protect_result_well_formed",
+    "ax_memory_set::set::protect::protect_apply_map",
+    "ax_memory_set::set::protect::protect_apply_pre",
+    "ax_memory_set::set::protect::lemma_protect_apply_preserved_key",
+    "ax_memory_set::set::protect::lemma_protect_apply_origin_key",
+    "ax_memory_set::set::protect::lemma_protect_apply_old_keys",
+    "ax_memory_set::set::protect::lemma_protect_apply_new_keys",
+    "ax_memory_set::set::protect::lemma_protect_apply_update",
+    "ax_memory_set::set::protect::lemma_protect_result_coverage",
+    "ax_memory_set::set::protect::lemma_protect_unapplied_outside",
+    "ax_memory_set::set::protect::lemma_protect_result_empty_updates",
+    "ax_memory_set::set::protect::lemma_protect_prepare_start",
+    "ax_memory_set::set::protect::lemma_protect_no_cmp_equal_for_numeric",
+    "ax_memory_set::set::protect::lemma_protect_applied_update",
+    "ax_memory_set::set::protect::lemma_protect_apply_update_ready",
+    "ax_memory_set::set::MemorySet::protect_with_reported_flags",
+    "ax_memory_set::set::protect::remove_area_map_entry",
+    "ax_memory_set::set::protect::insert_area_map_entry",
+    "ax_memory_set::set::lookup::clone_areas_audit",
+    "ax_memory_set::set::MemorySet::view_ok",
+]
+note = "memory_set_protect_transaction"
+witnesses = [
+    "ax_memory_set::verification::witness_protect_intersection_clips",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_set_protect_with_reported_flags_transaction"
+production = ["ax_memory_set::set::MemorySet::protect_with_reported_flags"]
+proofs = [
+    "ax_memory_set::set::protect::protect_traversal_first_contract",
+    "ax_memory_set::set::protect::protect_traversal_successor_contract",
+    "ax_memory_set::set::protect::protect_traversal_ok",
+    "ax_memory_set::set::protect::protect_remaining_measure",
+    "ax_memory_set::set::protect::lemma_protect_same_addr_cmp_equal",
+    "ax_memory_set::set::protect::lemma_protect_same_addr_keys_equal",
+    "ax_memory_set::set::protect::lemma_protect_get_area",
+    "ax_memory_set::set::protect::lemma_protect_area_subrange",
+    "ax_memory_set::set::protect::lemma_protect_traversal_start",
+    "ax_memory_set::set::protect::lemma_protect_traversal_step",
+    "ax_memory_set::set::protect::lemma_cmp_equal_self",
+    "ax_memory_set::set::protect::lemma_cmp_equal_symmetric",
+    "ax_memory_set::set::protect::lemma_addr_equal_numeric",
+    "ax_memory_set::set::protect::lemma_addr_cmp_ne_from_values",
+    "ax_memory_set::set::protect::lemma_addr_ne_from_values",
+    "ax_memory_set::set::protect::protect_clip_start",
+    "ax_memory_set::set::protect::protect_clip_end",
+    "ax_memory_set::set::protect::protect_piece_left",
+    "ax_memory_set::set::protect::protect_piece_middle",
+    "ax_memory_set::set::protect::protect_piece_right",
+    "ax_memory_set::set::protect::protect_piece_matches",
+    "ax_memory_set::set::protect::protect_span_exists",
+    "ax_memory_set::set::protect::protect_updates_valid",
+    "ax_memory_set::set::protect::protect_result_areas",
+    "ax_memory_set::set::protect::protect_op_valid",
+    "ax_memory_set::set::protect::protect_ok_relation",
+    "ax_memory_set::set::protect::protect_callback_relation",
+    "ax_memory_set::set::protect::protect_single_callback_relation",
+    "ax_memory_set::set::protect::protect_callback_updates",
+    "ax_memory_set::set::protect::protect_callback_map_ok",
+    "ax_memory_set::set::protect::protect_callbacks_subset_visited",
+    "ax_memory_set::set::protect::protect_callbacks_cover_visited",
+    "ax_memory_set::set::protect::protect_callbacks_cover_all",
+    "ax_memory_set::set::protect::protect_ops_callbacks_link",
+    "ax_memory_set::set::protect::protect_callbacks_some_in_ops",
+    "ax_memory_set::set::protect::protect_single_callback_updates",
+    "ax_memory_set::set::protect::applied_keys_prefix",
+    "ax_memory_set::set::protect::lemma_applied_keys_prefix_step",
+    "ax_memory_set::set::protect::lemma_visited_covers_overlaps",
+    "ax_memory_set::set::protect::lemma_protect_callback_final",
+    "ax_memory_set::verification::lemma_virt_addr_memory_set_laws",
+    "ax_memory_set::set::protect::distinct_key_values",
+    "ax_memory_set::set::protect::lemma_btree_inv_distinct_values",
+    "ax_memory_set::set::protect::lemma_protect_piece_bounds",
+    "ax_memory_set::set::protect::lemma_same_old_pieces_order",
+    "ax_memory_set::set::protect::lemma_protect_result_nonempty",
+    "ax_memory_set::set::protect::lemma_protect_result_ordered",
+    "ax_memory_set::set::protect::lemma_protect_result_well_formed",
+    "ax_memory_set::set::protect::protect_apply_map",
+    "ax_memory_set::set::protect::protect_apply_pre",
+    "ax_memory_set::set::protect::lemma_protect_apply_preserved_key",
+    "ax_memory_set::set::protect::lemma_protect_apply_origin_key",
+    "ax_memory_set::set::protect::lemma_protect_apply_old_keys",
+    "ax_memory_set::set::protect::lemma_protect_apply_new_keys",
+    "ax_memory_set::set::protect::lemma_protect_apply_update",
+    "ax_memory_set::set::protect::lemma_protect_result_coverage",
+    "ax_memory_set::set::protect::lemma_protect_unapplied_outside",
+    "ax_memory_set::set::protect::lemma_protect_result_empty_updates",
+    "ax_memory_set::set::protect::lemma_protect_prepare_start",
+    "ax_memory_set::set::protect::lemma_protect_no_cmp_equal_for_numeric",
+    "ax_memory_set::set::protect::lemma_protect_applied_update",
+    "ax_memory_set::set::protect::lemma_protect_apply_update_ready",
+    "ax_memory_set::set::protect::remove_area_map_entry",
+    "ax_memory_set::set::protect::insert_area_map_entry",
+    "ax_memory_set::set::lookup::clone_areas_audit",
+    "ax_memory_set::set::MemorySet::view_ok",
+]
+note = "memory_set_protect_with_reported_flags_transaction"
+witnesses = [
+    "ax_memory_set::verification::witness_protect_intersection_clips",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_set_unmap_exact_owner_and_coverage"
+production = ["ax_memory_set::set::MemorySet::unmap_exact"]
+proofs = [
+    "ax_memory_set::set::unmap::unmap_range_covers",
+    "ax_memory_set::set::unmap::area_intersects_unmap_range",
+    "ax_memory_set::set::unmap::clipped_unmap_args",
+    "ax_memory_set::set::unmap::unmap_old_entry_ok",
+    "ax_memory_set::set::unmap::unmap_new_entry_ok",
+    "ax_memory_set::set::unmap::unmap_areas_result",
+    "ax_memory_set::set::unmap::lemma_unmap_old_entry_cover",
+    "ax_memory_set::set::unmap::lemma_unmap_areas_well_formed",
+    "ax_memory_set::set::unmap::lemma_addr_cmp_law_components",
+    "ax_memory_set::set::unmap::lemma_addr_eq_spec_matches_value",
+    "ax_memory_set::set::MemorySet::view_ok",
+    "ax_memory_set::gaps::GapIndex::release",
+]
+note = "memory_set_unmap_exact_owner_and_coverage"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_set_unmap_exact_transaction"
+production = ["ax_memory_set::set::MemorySet::unmap"]
+proofs = [
+    "ax_memory_set::set::unmap::unmap_range_covers",
+    "ax_memory_set::set::unmap::area_intersects_unmap_range",
+    "ax_memory_set::set::unmap::clipped_unmap_args",
+    "ax_memory_set::set::unmap::visited_key_args",
+    "ax_memory_set::set::unmap::no_intersecting_before_start",
+    "ax_memory_set::set::unmap::first_intersecting_key_ensures",
+    "ax_memory_set::set::unmap::earlier_intersecting_keys_ok",
+    "ax_memory_set::set::unmap::lemma_addr_cmp_law_components",
+    "ax_memory_set::set::unmap::lemma_addr_eq_spec_matches_value",
+    "ax_memory_set::set::unmap::lemma_addr_same_value_cmp_equal",
+    "ax_memory_set::set::unmap::lemma_addr_cmp_self_equal",
+    "ax_memory_set::set::unmap::lemma_addr_not_lt_ge",
+    "ax_memory_set::set::unmap::lemma_fast_path_unique",
+    "ax_memory_set::set::unmap::lemma_btree_keys_unique_cmp",
+    "ax_memory_set::set::unmap::area_fragment_flags_preserved",
+    "ax_memory_set::set::unmap::unmap_old_entry_ok",
+    "ax_memory_set::set::unmap::unmap_new_entry_ok",
+    "ax_memory_set::set::unmap::unmap_removed_stage",
+    "ax_memory_set::set::unmap::unmap_areas_result",
+    "ax_memory_set::set::unmap::lemma_unmap_old_entry_cover",
+    "ax_memory_set::set::unmap::lemma_unmap_areas_cover",
+    "ax_memory_set::set::unmap::keys_have_unique_numeric_values",
+    "ax_memory_set::set::unmap::lemma_unmap_areas_well_formed",
+    "ax_memory_set::set::MemorySet::validate_unmap",
+    "ax_memory_set::set::MemorySet::prepare_unmap_metadata",
+    "ax_memory_set::set::MemorySet::for_each_intersecting_area_unmap",
+    "ax_memory_set::gaps::GapIndex::release",
+    "ax_memory_set::set::MemorySet::view_ok",
+]
+note = "memory_set_unmap_exact_transaction"
+witnesses = [
+    "ax_memory_set::verification::witness_unmap_crosses_gap_contiguous",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_set_validate_unmap_preflight_only"
+production = ["ax_memory_set::set::MemorySet::validate_unmap"]
+proofs = [
+    "ax_memory_set::set::unmap::unmap_range_covers",
+    "ax_memory_set::set::unmap::area_intersects_unmap_range",
+    "ax_memory_set::set::unmap::clipped_unmap_args",
+    "ax_memory_set::set::unmap::visited_key_args",
+    "ax_memory_set::set::unmap::no_intersecting_before_start",
+    "ax_memory_set::set::unmap::first_intersecting_key_ensures",
+    "ax_memory_set::set::unmap::earlier_intersecting_keys_ok",
+    "ax_memory_set::set::unmap::lemma_fast_path_unique",
+    "ax_memory_set::set::MemorySet::for_each_intersecting_area_validate",
+    "ax_memory_set::set::MemorySet::view_ok",
+]
+note = "memory_set_validate_unmap_preflight_only"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_set_first_intersecting_key_from_successor"
+production = ["ax_memory_set::set::MemorySet::first_intersecting_key_from_successor"]
+proofs = [
+    "ax_memory_set::set::unmap::no_intersecting_before_start",
+    "ax_memory_set::set::unmap::first_intersecting_key_ensures",
+    "ax_memory_set::set::unmap::lemma_addr_cmp_law_components",
+    "ax_memory_set::set::unmap::lemma_btree_keys_unique_cmp",
+]
+note = "memory_set_first_intersecting_key_from_successor"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_set_first_intersecting_key"
+production = ["ax_memory_set::set::MemorySet::first_intersecting_key"]
+proofs = [
+    "ax_memory_set::set::unmap::first_intersecting_key_ensures",
+    "ax_memory_set::set::unmap::earlier_intersecting_keys_ok",
+    "ax_memory_set::set::MemorySet::first_intersecting_key_from_successor",
+]
+note = "memory_set_first_intersecting_key"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_set_for_each_intersecting_area_unmap_order"
+production = ["ax_memory_set::set::MemorySet::for_each_intersecting_area_unmap"]
+proofs = [
+    "ax_memory_set::set::unmap::clipped_unmap_args",
+]
+note = "memory_set_for_each_intersecting_area_unmap_order"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_set_for_each_intersecting_area_validate_order"
+production = ["ax_memory_set::set::MemorySet::for_each_intersecting_area_validate"]
+proofs = [
+    "ax_memory_set::set::unmap::clipped_unmap_args",
+]
+note = "memory_set_for_each_intersecting_area_validate_order"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_set_unmap_metadata_exact_coverage"
+production = ["ax_memory_set::set::MemorySet::unmap_metadata"]
+proofs = [
+    "ax_memory_set::set::unmap::unmap_range_covers",
+    "ax_memory_set::set::unmap::unmap_areas_result",
+    "ax_memory_set::set::MemorySet::prepare_unmap_metadata",
+    "ax_memory_set::gaps::GapIndex::release",
+    "ax_memory_set::set::MemorySet::view_ok",
+]
+note = "memory_set_unmap_metadata_exact_coverage"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "memory_set_prepare_unmap_metadata_exact_staging"
+production = ["ax_memory_set::set::MemorySet::prepare_unmap_metadata"]
+proofs = [
+    "ax_memory_set::set::unmap::unmap_range_covers",
+    "ax_memory_set::set::unmap::unmap_removed_stage",
+    "ax_memory_set::set::unmap::unmap_areas_result",
+    "ax_memory_set::set::unmap::lemma_unmap_areas_well_formed",
+    "ax_memory_set::set::lookup::clone_areas_audit",
+    "ax_memory_set::set::lookup::first_in_range_key_audit",
+    "ax_memory_set::set::lookup::predecessor_lt_key_audit",
+    "ax_memory_set::set::lookup::successor_ge_key_audit",
+]
+note = "memory_set_prepare_unmap_metadata_exact_staging"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }

@@ -245,3 +245,120 @@ witnesses = [
     "ax_memory_addr::verification::witness_a11_one_byte_page_nonempty",
     "ax_memory_addr::verification::witness_exhausted_reads_twice",
 ]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "addr_wrapper_conversion_matches_view"
+production = [
+    "ax_memory_addr::addr::VirtAddr::from_usize",
+    "ax_memory_addr::addr::VirtAddr::as_usize",
+    "ax_memory_addr::addr::PhysAddr::from_usize",
+    "ax_memory_addr::addr::PhysAddr::as_usize",
+]
+proofs = [
+    "ax_memory_addr::verification::virt_addr_value",
+    "ax_memory_addr::verification::phys_addr_value",
+    "ax_memory_addr::verification::make_virt_addr",
+    "ax_memory_addr::verification::make_phys_addr",
+    "ax_memory_addr::verification::lemma_virt_addr_numeric",
+    "ax_memory_addr::verification::lemma_phys_addr_laws",
+    "ax_memory_addr::verification::lemma_virt_addr_laws",
+]
+note = "addr_wrapper_conversion_matches_view"
+witnesses = [
+    "ax_memory_addr::verification::witness_virt_addr_view_and_order",
+    "ax_memory_addr::verification::witness_phys_addr_view_and_order",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "addr_view_and_order_matches_numeric_view"
+production = [
+    "ax_memory_addr::range::AddrRange::is_empty",
+    "ax_memory_addr::range::AddrRange::size",
+]
+proofs = [
+    "ax_memory_addr::verification::addr_conversion_consistent",
+    "ax_memory_addr::verification::addr_ordering_consistent",
+    "ax_memory_addr::verification::addr_to_usize",
+    "ax_memory_addr::verification::usize_to_addr",
+    "ax_memory_addr::verification::addr_laws",
+    "ax_memory_addr::verification::lemma_addr_le_matches",
+    "ax_memory_addr::verification::lemma_addr_lt_matches",
+    "ax_memory_addr::verification::lemma_virt_addr_laws",
+    "ax_memory_addr::verification::lemma_phys_addr_laws",
+    "ax_memory_addr::addr::VirtAddr::from",
+    "ax_memory_addr::addr::VirtAddr::as_usize",
+    "ax_memory_addr::addr::VirtAddr::from_usize",
+    "ax_memory_addr::addr::PhysAddr::from",
+    "ax_memory_addr::addr::PhysAddr::as_usize",
+    "ax_memory_addr::addr::PhysAddr::from_usize",
+]
+note = "addr_view_and_order_matches_numeric_view"
+witnesses = [
+    "ax_memory_addr::verification::witness_virt_addr_view_and_order",
+    "ax_memory_addr::verification::witness_phys_addr_view_and_order",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "addr_alignment_matches_numeric_view"
+production = [
+    "ax_memory_addr::addr::MemoryAddr::align_down",
+    "ax_memory_addr::addr::MemoryAddr::align_up",
+    "ax_memory_addr::addr::MemoryAddr::align_offset",
+    "ax_memory_addr::addr::MemoryAddr::is_aligned",
+    "ax_memory_addr::addr::MemoryAddr::align_down_4k",
+    "ax_memory_addr::addr::MemoryAddr::align_up_4k",
+    "ax_memory_addr::addr::MemoryAddr::align_offset_4k",
+    "ax_memory_addr::addr::MemoryAddr::is_aligned_4k",
+]
+proofs = [
+    "ax_memory_addr::verification::addr_alignment_offset",
+    "ax_memory_addr::verification::addr_align_offset_matches",
+    "ax_memory_addr::verification::addr_align_down_matches",
+    "ax_memory_addr::verification::addr_align_up_matches",
+    "ax_memory_addr::verification::addr_is_aligned_matches",
+    "ax_memory_addr::verification::addr_conversion_consistent",
+    "ax_memory_addr::verification::addr_laws",
+    "ax_memory_addr::verification::into_usize_obeys",
+    "ax_memory_addr::verification::align_down_value",
+    "ax_memory_addr::verification::align_up_value",
+    "ax_memory_addr::verification::alignment_offset",
+    "ax_memory_addr::verification::lemma_align_down_mask",
+    "ax_memory_addr::verification::lemma_align_mask_mod",
+    "ax_memory_addr::verification::lemma_align_up_mask",
+    "ax_memory_addr::verification::lemma_align_up_safe_from_ceiling",
+    "ax_memory_addr::verification::lemma_next_multiple_props",
+    "ax_memory_addr::verification::lemma_is_power_of_two_4k",
+]
+note = "addr_alignment_matches_numeric_view"
+witnesses = [
+    "ax_memory_addr::verification::witness_virt_addr_alignment",
+    "ax_memory_addr::verification::witness_phys_addr_alignment",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "addr_arithmetic_matches_numeric_view"
+production = [
+    "ax_memory_addr::addr::MemoryAddr::checked_add",
+    "ax_memory_addr::addr::MemoryAddr::checked_sub",
+    "ax_memory_addr::addr::MemoryAddr::checked_sub_addr",
+    "ax_memory_addr::addr::MemoryAddr::sub_addr",
+    "ax_memory_addr::addr::MemoryAddr::wrapping_sub_addr",
+]
+proofs = [
+    "ax_memory_addr::verification::addr_laws",
+    "ax_memory_addr::verification::addr_usize",
+    "ax_memory_addr::verification::addr_to_usize",
+    "ax_memory_addr::verification::checked_add_matches",
+    "ax_memory_addr::verification::checked_sub_matches",
+    "ax_memory_addr::verification::checked_sub_addr_matches",
+    "ax_memory_addr::verification::sub_addr_matches",
+    "ax_memory_addr::verification::wrapping_sub_value",
+    "ax_memory_addr::verification::wrapping_sub_addr_matches",
+    "ax_memory_addr::verification::lemma_virt_addr_laws",
+    "ax_memory_addr::verification::lemma_phys_addr_laws",
+]
+note = "addr_arithmetic_matches_numeric_view"
+witnesses = [
+    "ax_memory_addr::verification::witness_virt_addr_checked_arithmetic",
+    "ax_memory_addr::verification::witness_phys_addr_checked_arithmetic",
+]
