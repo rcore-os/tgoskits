@@ -52,15 +52,25 @@ cargo doc -p axvm --no-deps
 
 ## 集成方式
 
-### 示例
+### 直通中断配置迁移
+
+原先调用 `AxVMConfig::add_pass_through_irq(source, trigger)` 的集成方需要改为按设备树路径选择设备。AxVM 在启动准备阶段解析中断路由。仅凭中断号和触发方式无法确定宿主控制器，当前没有按裸 IRQ 号添加路由的公开接口。批量方法 `add_pass_through_irqs()` 仅供 AxVM 内部使用。
+
+使用 AxVisor 时，在客户机 TOML 的 `[devices]` 中填写 `passthrough`。例如，[K3 网卡配置](../../test-suit/axvisor/board/bananapi-k3/passthrough/linux-gmac.toml) 用 `{ path = "/soc/ethernet@cac82000" }` 选择网卡，并列出板上所需的时钟、引脚等依赖。RISC-V 直通需要宿主 DTB 提供物理资源，客户机 PLIC 的中断源号须与宿主逐项一致。
+
+下面的示例适用于显式指定直通设备路径的配置。若 `guest_type = "passthrough"` 且设备列表为空，[AxVisor 的配置构造流程](../../os/axvisor/src/config.rs) 会在机器提供默认路径时补入该路径。AArch64 和 RISC-V 的[默认路径](src/machine/mod.rs)为根节点 `/`。直接集成 AxVM 时，`unresolved_host_devices()` 只转换显式路径，需要调用方自行补入默认路径才能复现这一行为。
+
+示例假定 `guest` 是已解析的 `axvmconfig::GuestConfig`，`params` 是已填好其他字段的可变 `AxVMConfigParams`，`provider` 是 `&dyn axvm::boot::BootImageProvider`。启动准备成功后，从 `vm_config` 读取路由。
 
 ```rust
-use axvm as _;
-
-fn main() {
-    // 在这里将 `axvm` 集成到你的项目中。
-}
+params.pass_through_devices = guest.devices.unresolved_host_devices();
+params.excluded_devices = guest.devices.disabled_device_paths();
+let mut vm_config = axvm::config::AxVMConfig::new(params);
+let boot = axvm::boot::prepare_guest_boot(&mut vm_config, guest, provider)?;
+let routes = vm_config.pass_through_irqs();
 ```
+
+只读取路由的调用方可以继续使用 `pass_through_irqs()`。若原来完整解构 [`PassthroughInterrupt`](src/config.rs)，可改用 `PassthroughInterrupt { source, trigger, .. }`。新增的 `controller_trigger` 保存物理控制器的触发方式，RISC-V 还通过 `host_controller` 保存宿主 DTB 中控制器的 phandle。原来手动构造路由的代码应改为读取解析结果，避免猜测这些字段。
 
 ### 文档
 

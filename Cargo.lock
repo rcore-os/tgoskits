@@ -378,10 +378,17 @@ dependencies = [
  "acpica-interpreter",
  "arceos-test-build",
  "ax-alloc",
+ "ax-crate-interface",
  "ax-driver",
  "ax-hal",
+ "ax-mm",
+ "ax-plat",
  "ax-runtime",
  "ax-std",
+ "ax-sync",
+ "rdrive",
+ "somehal",
+ "virtio-drivers",
 ]
 
 [[package]]
@@ -1936,6 +1943,7 @@ dependencies = [
  "fdt-raw",
  "irq-framework",
  "log",
+ "loom",
  "mmio-api",
  "page-table-generic",
  "paste",
