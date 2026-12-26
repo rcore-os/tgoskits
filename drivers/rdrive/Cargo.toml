@@ -13,7 +13,7 @@ version = "0.25.0"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(axtest)'] }
 
 [dependencies]
-acpi.workspace = true
+acpi = { workspace = true, optional = true }
 ax-sync = { workspace = true }
 ax-lazyinit.workspace = true
 fdt-edit.workspace = true
@@ -38,6 +38,8 @@ rdif-iommu = { workspace = true }
 x86.workspace = true
 
 [features]
+default = ["acpi"]
+acpi = ["dep:acpi"]
 # Pull ax-sync's host-test interface for the crate's host-test composition.
 host-test = ["ax-sync/host-test"]
 
