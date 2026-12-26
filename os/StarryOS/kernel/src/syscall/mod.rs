@@ -427,6 +427,13 @@ pub fn handle_syscall(
         Sysno::utime => sys_utime(current, uctx.arg0() as _, uctx.arg1() as _),
         #[cfg(target_arch = "x86_64")]
         Sysno::utimes => sys_utimes(current, uctx.arg0() as _, uctx.arg1() as _),
+        #[cfg(target_arch = "x86_64")]
+        Sysno::futimesat => sys_futimesat(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+        ),
         Sysno::utimensat => sys_utimensat(
             current,
             uctx.arg0() as _,
