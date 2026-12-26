@@ -796,6 +796,75 @@ where
         }
         Ok(())
     }
+
+    /// Merge the part of a source entry intersecting an entry-relative range.
+    pub(crate) fn copy_missing_leaves_from(
+        &mut self,
+        source: &Self,
+        entry: T::P,
+        index: usize,
+        level: usize,
+        range: core::ops::Range<usize>,
+        changed: &mut bool,
+    ) -> PagingResult {
+        let target = self.as_slice()[index];
+        if entry.unused()
+            || (!target.unused() && (level == 1 || !target.present() || target.huge(true)))
+        {
+            return Ok(());
+        }
+        let block = entry.huge(level > 1);
+        if level == 1 || (block && target.unused() && range == (0..Self::level_size(level))) {
+            self.as_slice_mut()[index] = entry;
+            *changed = true;
+            return Ok(());
+        }
+        if !block && !entry.present() {
+            return Err(PagingError::hierarchy_error(
+                "Non-present intermediate entry is not a leaf",
+            ));
+        }
+
+        let source_child =
+            (!block).then(|| Self::from_pte(&entry, level, source.allocator.clone()));
+        let stride = Self::level_size(level - 1);
+        let merge = |child: &mut Self, changed: &mut bool| {
+            for slot in range.start / stride..range.end.div_ceil(stride) {
+                let offset = slot * stride;
+                let part = range.start.saturating_sub(offset)..(range.end - offset).min(stride);
+                let item = if let Some(table) = &source_child {
+                    table.as_slice()[slot]
+                } else {
+                    let addr = entry
+                        .paddr(true)
+                        .as_usize()
+                        .checked_add(offset)
+                        .ok_or_else(|| PagingError::address_overflow("source block offset"))?;
+                    T::P::new_page(PhysAddr::from_usize(addr), entry.config(true), level > 2)
+                };
+                child.copy_missing_leaves_from(source, item, slot, level - 1, part, changed)?;
+            }
+            Ok(())
+        };
+
+        if !target.unused() {
+            let mut child = Self::from_pte(&target, level, self.allocator.clone());
+            return merge(&mut child, changed);
+        }
+
+        // Changes inside a detached subtree are private until the parent
+        // descriptor is installed. Failed or empty subtrees never need a flush.
+        let mut child = Self::new(self.allocator.clone())?;
+        let mut populated = false;
+        let result = merge(&mut child, &mut populated);
+        if result.is_ok() && populated {
+            self.as_slice_mut()[index] = T::P::new_table(child.paddr);
+            *changed = true;
+        } else {
+            child.deallocate_recursive(level - 1);
+        }
+        result
+    }
 }
 
 const fn cal_index_bits<T: TableMeta>() -> usize {
