@@ -3601,6 +3601,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "esp32s31-es8311"
+version = "0.1.0"
+dependencies = [
+ "rdif-audio",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "eth-intel"
 version = "0.2.4"
 dependencies = [
