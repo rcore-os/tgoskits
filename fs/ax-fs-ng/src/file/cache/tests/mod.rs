@@ -2597,3 +2597,66 @@ fn raw_backing_clone_and_page_pin_defer_reclaim_and_retire_discards_dirty_cleanl
         }
     });
 }
+
+#[test]
+fn cached_write_applies_permissions_on_first_successful_input() {
+    use axfs_ng_vfs::{CreateAttr, CreateSpec};
+
+    struct FaultAfter(usize);
+    impl IoBuf for FaultAfter {
+        fn remaining(&self) -> usize {
+            self.0 + 1
+        }
+    }
+    impl Read for FaultAfter {
+        fn read(&mut self, bytes: &mut [u8]) -> ax_io::IoResult<usize> {
+            if self.0 == 0 {
+                return Err(ax_io::IoError::BadAddress);
+            }
+            let n = bytes.len().min(self.0);
+            bytes[..n].fill(42);
+            self.0 -= n;
+            Ok(n)
+        }
+    }
+    with_test_page_provider(true, |_| {
+        let fs = crate::test_memory::tmpfs_with_limits(Some(2 * PAGE_SIZE as u64), None);
+        let root = Mountpoint::new_root(&fs).root_location();
+        let entry = root
+            .create(
+                "input",
+                CreateSpec::Regular,
+                CreateAttr::new(NodePermission::default(), 0, 0),
+            )
+            .unwrap();
+        let file = CachedFile::get_or_create(entry.clone()).unwrap();
+        file.set_len(2 * PAGE_SIZE as u64).unwrap();
+        for mode in [0o6755, 0o6644] {
+            entry
+                .update_metadata(MetadataUpdate {
+                    mode: Some(NodePermission::from_bits_truncate(mode)),
+                    ..Default::default()
+                })
+                .unwrap();
+            let before = entry.metadata().unwrap();
+            assert_eq!(file.append(&b"x"[..]), Err(VfsError::StorageFull));
+            let after = entry.metadata().unwrap();
+            assert_eq!(after.mode.bits(), mode);
+            assert_eq!((after.mtime, after.ctime), (before.mtime, before.ctime));
+            assert_eq!(file.append(FaultAfter(0)), Err(VfsError::BadAddress));
+            assert_eq!(file.len(), 2 * PAGE_SIZE as u64);
+            let after = entry.metadata().unwrap();
+            assert_eq!((after.mtime, after.ctime), (before.mtime, before.ctime));
+            assert_eq!(file.write_at(FaultAfter(0), 0), Err(VfsError::BadAddress));
+            assert_eq!(entry.metadata().unwrap().mode.bits(), mode);
+            assert_eq!(
+                file.write_at(FaultAfter(PAGE_SIZE), 0),
+                Err(VfsError::BadAddress)
+            );
+            assert_eq!(entry.metadata().unwrap().mode.bits(), mode & 0o777);
+            let mut bytes = [0; 2];
+            file.read_at(&mut bytes[..], PAGE_SIZE as u64 - 1).unwrap();
+            assert_eq!(bytes, [42, 0]);
+        }
+    });
+}

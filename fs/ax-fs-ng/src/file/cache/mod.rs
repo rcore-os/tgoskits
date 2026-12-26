@@ -1305,6 +1305,7 @@ impl CacheIo {
     /// Marks one cached mmap page dirty through the shared cached-I/O protocol.
     pub fn mark_mmap_dirty_page(&self, pn: u32) -> VfsResult<()> {
         let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
+        self.file.prepare_cached_write()?;
         if self.in_memory() {
             return Ok(());
         }
@@ -1417,6 +1418,26 @@ impl CacheIo {
         )))
     }
 
+    fn grow_for_write(&self, old_len: u64, end: u64) -> VfsResult<()> {
+        let _writeback = self.shared.writeback_lock.lock();
+        let _update = self.shared.lock_for_update();
+        let next_epoch = self.shared.prepare_mapping_epoch()?;
+        if !old_len.is_multiple_of(PAGE_SIZE as u64) {
+            let page_number = (old_len / PAGE_SIZE as u64) as u32;
+            let page_start = u64::from(page_number) * PAGE_SIZE as u64;
+            self.zero_partial_page_locked(
+                &self.file,
+                page_number,
+                (old_len - page_start) as usize,
+                (end - page_start).min(PAGE_SIZE as u64) as usize,
+            )?;
+        }
+        self.resize_backing(end)?;
+        self.shared.update_len_max(end);
+        self.shared.publish_mapping_epoch(next_epoch);
+        Ok(())
+    }
+
     fn write_at_locked(
         &self,
         mut buf: impl Read + IoBuf,
@@ -1431,28 +1452,6 @@ impl CacheIo {
         let file = &self.file;
         let end = offset.saturating_add(buf.remaining() as u64);
         let old_len = self.shared.len();
-        if end > old_len {
-            update.without_io(|| -> VfsResult<()> {
-                let _writeback = self.shared.writeback_lock.lock();
-                let _update = self.shared.lock_for_update();
-                let next_epoch = self.shared.prepare_mapping_epoch()?;
-                if !old_len.is_multiple_of(PAGE_SIZE as u64) {
-                    let page_number = (old_len / PAGE_SIZE as u64) as u32;
-                    let page_start = u64::from(page_number) * PAGE_SIZE as u64;
-                    self.zero_partial_page_locked(
-                        file,
-                        page_number,
-                        (old_len - page_start) as usize,
-                        (end - page_start).min(PAGE_SIZE as u64) as usize,
-                    )?;
-                }
-                self.resize_backing(end)?;
-                self.shared.update_len_max(end);
-                self.shared.publish_mapping_epoch(next_epoch);
-                Ok(())
-            })?;
-        }
-
         let mut scratch = OwnedPage::zeroed()?;
         let bytes = scratch.bytes_mut();
         let mut written = 0;
@@ -1468,6 +1467,14 @@ impl CacheIo {
                 .map_err(crate::io_error_to_vfs_error)?;
             if n == 0 {
                 break;
+            }
+            if written == 0 {
+                update.without_io(|| -> VfsResult<()> {
+                    if end > old_len {
+                        self.grow_for_write(old_len, end)?;
+                    }
+                    file.prepare_cached_write()
+                })?;
             }
             self.shared.update_len_max(current + n as u64);
 

@@ -126,6 +126,16 @@ pub trait RegularFileOps: NodeOps {
     /// Writes a number of bytes starting from a given offset.
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize>;
 
+    /// Persists cache data whose logical write has already been accounted for.
+    fn writeback_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
+        self.write_at(buf, offset)
+    }
+
+    /// Applies write metadata before cached contents become writable.
+    fn prepare_cached_write(&self) -> VfsResult<()> {
+        Ok(())
+    }
+
     /// Appends data to the file.
     ///
     /// Returns `(written, offset)` where `written` is the number of bytes

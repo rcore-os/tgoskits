@@ -156,6 +156,19 @@ where
     /// Returns the data/metadata failure or rejects a foreign/consumed receipt.
     /// Dropping an unaccepted receipt keeps its lease pending, not successful.
     pub fn finish_inode_write(&mut self, receipt: &mut CompletedInodeWrite) -> Ext4Result<()> {
+        self.finish_write(receipt, WriteMetadataPolicy::UpdateWriteAccess)
+    }
+
+    /// Publishes completed cache I/O while retaining current inode metadata.
+    pub fn finish_inode_writeback(&mut self, receipt: &mut CompletedInodeWrite) -> Ext4Result<()> {
+        self.finish_write(receipt, WriteMetadataPolicy::Preserve)
+    }
+
+    fn finish_write(
+        &mut self,
+        receipt: &mut CompletedInodeWrite,
+        policy: WriteMetadataPolicy,
+    ) -> Ext4Result<()> {
         if !self.device.owns_read_mount(&receipt.mount) {
             return Err(Ext4Error::invalid_input().with_operation("inode:foreign_write_receipt"));
         }
@@ -165,7 +178,7 @@ where
         })?;
         let result = completed.io_result().and_then(|()| {
             self.ensure_writable("inode:finish_write")?;
-            completed.finish(&mut self.device, &mut self.filesystem)
+            completed.finish(&mut self.device, &mut self.filesystem, policy)
         });
         if !result
             .as_ref()

@@ -58,9 +58,10 @@ pub(super) fn write_inode_data_through_unwritten<B: BlockIo>(
     fs: &mut Ext4FileSystem,
     target: WriteTarget,
     write: &WriteSlice<'_>,
+    policy: WriteMetadataPolicy,
 ) -> Ext4Result<()> {
     let prepared = prepare::prepare_unwritten_write(device, fs, target)?;
     prepared
         .execute_serialized(device, fs, write)
-        .finish(device, fs, write.end)
+        .finish(device, fs, write.end, policy)
 }
