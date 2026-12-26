@@ -13,10 +13,10 @@ arceos:
   permalink: /arceos
   description: 与 ArceOS 相关的文章
 
-starryos:
-  label: StarryOS
-  permalink: /starryos
-  description: 与 StarryOS 相关的文章
+starry:
+  label: Starry
+  permalink: /starry
+  description: 与 Starry 相关的文章
 
 axvisor:
   label: Axvisor

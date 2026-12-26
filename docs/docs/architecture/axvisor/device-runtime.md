@@ -15,11 +15,11 @@ sidebar_label: "设备运行时与中断"
 
 | 位置 | owner 与职责 | 主要阶段 |
 | --- | --- | --- |
-| `virtualization/axdevice_base` | 通用 `Device`、`DeviceAccess`、`DeviceContext` 契约，grant token、`IrqLine`、`WiredIrqInput` 和中断控制器能力 | build、访问热路径、中断电平变化 |
-| `virtualization/axdevice` | `DeviceRuntime`、bundle 注册、MMIO/PIO/SysReg 索引、串口寄存器核心、pollable/lifecycle/typed services | build、seal、VM-exit、vCPU0 poll |
-| `virtualization/axvm/src/vm/prepare` | 消费 `AxVMResources` 中的 resolved graph，构建设备和 vCPU，并把 sealed runtime 放回 Machine resources | VM prepare |
-| `virtualization/axvm/src/runtime`、`architecture`、`arch/*` | DMA/定时器/唤醒/停止接线，vCPU 轮询，四架构 exit 解码，架构 service 消费和设备 activate/deactivate | VM start、run、pause/reset/stop |
-| `virtualization/arm_vgic` | AArch64 虚拟 GIC 的 distributor/redistributor/ITS 状态，以及物理 SPI backing 的规范状态 | build、vCPU attach、IRQ、EOI、teardown |
+| `components/virtualization/axdevice_base` | 通用 `Device`、`DeviceAccess`、`DeviceContext` 契约，grant token、`IrqLine`、`WiredIrqInput` 和中断控制器能力 | build、访问热路径、中断电平变化 |
+| `components/virtualization/axdevice` | `DeviceRuntime`、bundle 注册、MMIO/PIO/SysReg 索引、串口寄存器核心、pollable/lifecycle/typed services | build、seal、VM-exit、vCPU0 poll |
+| `components/virtualization/axvm/src/vm/prepare` | 消费 `AxVMResources` 中的 resolved graph，构建设备和 vCPU，并把 sealed runtime 放回 Machine resources | VM prepare |
+| `components/virtualization/axvm/src/runtime`、`architecture`、`arch/*` | DMA/定时器/唤醒/停止接线，vCPU 轮询，四架构 exit 解码，架构 service 消费和设备 activate/deactivate | VM start、run、pause/reset/stop |
+| `components/virtualization/arm_vgic` | AArch64 虚拟 GIC 的 distributor/redistributor/ITS 状态，以及物理 SPI backing 的规范状态 | build、vCPU attach、IRQ、EOI、teardown |
 | `kernels/axvisor/src/guest_console` | 唯一宿主控制台 reader、VM 选择、输入队列、输出仲裁，以及 backend active generation/stable identity 的创建和显式失效 | configured device 实例化、应用层 `mark_stopped()`/`remove()` |
 
 依赖方向仍是 `axvm -> axdevice -> axdevice_base`。`arm_vgic` 实现通用中断控制器边界；`guest_console` 实现 `SerialBackendFactory`，但不进入 UART 寄存器状态机，也不拥有虚拟 IRQ。
@@ -103,7 +103,7 @@ lifecycle capability 的调用顺序由通用 runtime 固定：
 
 ## 4. 四架构 VM-exit 分派
 
-公共 MMIO handler 位于 `virtualization/axvm/src/architecture/exit.rs`。它根据当前 vCPU、总线、地址和宽度构造 `DeviceAccess`，读路径调用 runtime 的 `try_read()`，写路径经 `AxVM::try_write_device()` 调用 `try_write()`。strict 入口 `handle_mmio_read/write()` 若地址未命中，会构造：
+公共 MMIO handler 位于 `components/virtualization/axvm/src/architecture/exit.rs`。它根据当前 vCPU、总线、地址和宽度构造 `DeviceAccess`，读路径调用 runtime 的 `try_read()`，写路径经 `AxVM::try_write_device()` 调用 `try_write()`。strict 入口 `handle_mmio_read/write()` 若地址未命中，会构造：
 
 ```text
 DeviceManagerError::Access {

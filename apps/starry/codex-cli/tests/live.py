@@ -37,7 +37,7 @@ def completed_turn(data, reply):
 
 
 def exercise(master, log):
-    # Drive the host terminal so the StarryOS test covers the QEMU serial input
+    # Drive the host terminal so the Starry test covers the QEMU serial input
     # path as well as the Codex TUI. Only consume output from the current step.
     pending = b''
     cursor = b'\x1b[6n'

@@ -1,4 +1,4 @@
-# Real-robot AxVisor + StarryOS guest. The guest kernel is built from this
+# Real-robot AxVisor + Starry guest. The guest kernel is built from this
 # checkout with:
 # cargo xtask starry build --config apps/axvisor/normal/board-ballpick-robot/robot-real-starry/configs/starry-guest-build.toml --smp 1
 
@@ -12,10 +12,10 @@ phys_cpu_ids = [0x00]
 [kernel]
 entry_point = 0x4008_0000
 kernel_load_addr = 0x4008_0000
-kernel_path = "${workspace}/target/aarch64-unknown-none-softfloat/release/starryos.bin"
+kernel_path = "${workspace}/target/aarch64-unknown-none-softfloat/release/starry.bin"
 dtb_load_addr = 0x4000_0000
 # Without an explicit cmdline the guest inherits the board's stale Armbian
-# /chosen bootargs and starts systemd as PID 1, which StarryOS cannot bring up.
+# /chosen bootargs and starts systemd as PID 1, which Starry cannot bring up.
 # Keep PID 1 waiting while a new session leader acquires the console tty.
 # The interactive shell can then deliver Ctrl+C to foreground applications.
 # The host retains eMMC; the guest mounts its private ext4 image over VirtIO.

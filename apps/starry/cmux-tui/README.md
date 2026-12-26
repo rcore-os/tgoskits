@@ -1,6 +1,6 @@
-# StarryOS 多终端代理复用应用
+# Starry 多终端代理复用应用
 
-本目录在 StarryOS `x86_64` 与 `aarch64` QEMU 客户机中集成上游未修改的 `cmux-tui` 终端复用器（来自 `manaflow-ai/cmux` 仓库下的跨平台 Rust 与 `libghostty-vt` 终端子项目 `cmux-tui/`，官方提供 `cmux-tui-linux-x64` 与 `cmux-tui-linux-arm64` 静态 `musl` 发行包，独立于该仓库根目录的 macOS 桌面应用）以及 Node.js 24 LTS、`dropbear` SSH 等客户机工具；在 `x86_64` 目标上同时复用仓库现有的 Claude Code 与 Codex CLI 产物。默认入口执行零外网依赖的五阶段离线验收，同时提供交互式端口转发配置，支持宿主机或局域网机器通过原生 `cmux remote` WebSocket 与 SSH 跨终端、跨机器协同。
+本目录在 Starry `x86_64` 与 `aarch64` QEMU 客户机中集成上游未修改的 `cmux-tui` 终端复用器（来自 `manaflow-ai/cmux` 仓库下的跨平台 Rust 与 `libghostty-vt` 终端子项目 `cmux-tui/`，官方提供 `cmux-tui-linux-x64` 与 `cmux-tui-linux-arm64` 静态 `musl` 发行包，独立于该仓库根目录的 macOS 桌面应用）以及 Node.js 24 LTS、`dropbear` SSH 等客户机工具；在 `x86_64` 目标上同时复用仓库现有的 Claude Code 与 Codex CLI 产物。默认入口执行零外网依赖的五阶段离线验收，同时提供交互式端口转发配置，支持宿主机或局域网机器通过原生 `cmux remote` WebSocket 与 SSH 跨终端、跨机器协同。
 
 ## 1. 组件构成
 
@@ -56,7 +56,7 @@ sequenceDiagram
 
 ### 2.1 离线冒烟验收
 
-通过仓库统一任务入口分别构建 `x86_64` 或 `aarch64` StarryOS 内核、准备叠加层并在 QEMU 中启动自动验收：
+通过仓库统一任务入口分别构建 `x86_64` 或 `aarch64` Starry 内核、准备叠加层并在 QEMU 中启动自动验收：
 
 ```bash
 cargo xtask starry app qemu -t cmux-tui --arch x86_64

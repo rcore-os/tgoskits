@@ -5,7 +5,7 @@ sidebar_label: "概览"
 
 # 平台工程和内核库
 
-平台工程控制启动、链接和最终镜像。沿用通用固件启动流程时，从 `platforms/examples/axplat-dyn` 的三个项目选择入口。已知硬件布局的项目可以参考 `platforms/examples/static`，使用自己的启动代码和链接脚本。
+平台工程控制启动、链接和最终镜像。沿用通用固件启动流程时，从 `platforms/axplat-dyn/bin` 的三个项目选择入口。已知硬件布局的项目可以参考 `platforms/static-virt`，使用自己的启动代码和链接脚本。
 
 ## 1. 使用者要解决的问题
 
@@ -13,12 +13,12 @@ sidebar_label: "概览"
 
 ### 1.1 选择内核
 
-平台按业务需求选用已经组装好的内核。以串口输出程序为例，板卡工程提供启动入口和硬件实现，把应用库的 `run` 传给 `arceos::start`。以后同一块板卡需要运行用户进程时，可增加地址空间隔离、异常处理和用户态调用约定，再选用 StarryOS。
+平台按业务需求选用已经组装好的内核。以串口输出程序为例，板卡工程提供启动入口和硬件实现，把应用库的 `run` 传给 `arceos::start`。以后同一块板卡需要运行用户进程时，可增加地址空间隔离、异常处理和用户态调用约定，再选用 Starry。
 
 | 交付目标 | 平台选择 | 最小验收 |
 | --- | --- | --- |
 | 单一内核态程序 | `arceos` 和应用库 | 单核、无分页，能调度任务、计时、输出并退出 |
-| Linux 兼容用户程序 | `starryos` | 从内存根文件系统启动首个进程，无需网卡、图形、输入、USB |
+| Linux 兼容用户程序 | `starry` | 从内存根文件系统启动首个进程，无需网卡、图形、输入、USB |
 | 虚拟机 | `axvisor` | 保留文件系统，在关闭网络和网页管理后启动客户机 |
 
 不具备虚拟化能力的平台可以完全跳过 Axvisor。下游通过所选内核重新导出的接口、宏和类型接入，暂不提供直接基于 `ax-runtime` 自行组装的下游入口。
@@ -32,7 +32,7 @@ flowchart TD
     B["平台工程 · 最终可执行文件"] --> K{"选择内核库"}
     B --> A["ArceOS 应用库 · run"]
     K --> R["ArceOS"]
-    K --> S["StarryOS · 用户进程"]
+    K --> S["Starry · 用户进程"]
     K --> V["Axvisor · 虚拟机"]
     R --> C["ax-runtime · 公共启动与调度"]
     S --> C
@@ -61,15 +61,15 @@ flowchart TD
 
 | 归属 | 负责的工作 |
 | --- | --- |
-| `components/ax-plat` | 启动凭证、内存描述、控制台、时间源、中断、处理器等接口 |
-| `components/ax-cpu` | 已支持指令集的具体操作，供架构实现复用 |
-| `components/ax-irq`、`ax-time` | 中断分发、处理器间中断、时钟换算和计时 |
-| `memory/ax-mm` | 页表、地址转换缓存同步和映射生命周期 |
-| `components/ax-runtime` | 公共启动顺序、调度、内核服务，使用内核传入的根文件系统策略 |
+| `components/platform/ax-plat` | 启动凭证、内存描述、控制台、时间源、中断、处理器等接口 |
+| `components/arch/ax-cpu` | 已支持指令集的具体操作，供架构实现复用 |
+| `components/runtime/ax-irq`、`ax-time` | 中断分发、处理器间中断、时钟换算和计时 |
+| `components/memory/ax-mm` | 页表、地址转换缓存同步和映射生命周期 |
+| `components/runtime/ax-runtime` | 公共启动顺序、调度、内核服务，使用内核传入的根文件系统策略 |
 | `kernels/` | 三个内核的能力组合、专属接口和启动策略 |
 | `platforms/axplat-dyn` | 通用固件交接、设备发现和硬件实现 |
-| `platforms/examples/axplat-dyn/` | 三个正式二进制入口、构建配置、最终链接 |
-| `compat/` | 标准库、C 和原有应用接口适配 |
+| `platforms/axplat-dyn/bin/` | 三个正式二进制入口、构建配置、最终链接 |
+| `components/compat/` | 标准库、C 和原有应用接口适配 |
 
 保留原有命令、默认运行效果和旧应用需要的行为，仓库内部源码与配置统一迁移。正式示例可导出为独立工程，避免要求下游复制整个工作区或依赖私有目录。
 

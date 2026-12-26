@@ -14,66 +14,87 @@ lto = "fat"
 [workspace]
 resolver = "3"
 members = [
-    "benchmarks/starry/orangepi-5-plus-uvc/rust",
-    "benchmarks/arceos/runtime-memory/guest",
-    "bootloader/axloader",
-    "bootloader/axloader/test-payloads/riscv64-efi",
-
-    "components/axtest/axtest",
-    "components/axtest/axtest_macros",
-    "components/cpu-local",
-    "components/ax-cgroup",
-    "components/ax-config",
-    "components/ax-lazyinit",
-    "components/ax-task",
-    "components/ax-lock-api",
-    "components/axbacktrace",
-    "components/ax-cpu",
-    "components/axio",
-    "components/axklib",
-    "components/axpanic",
-    "components/axpoll",
-    "components/ax-tracepoint",
-    "components/axpoll-set",
-    "components/axsched",
-    "components/cpumask",
-    "components/linux-drm-uapi",
-    "components/efi-boot",
-    "components/crate_interface",
-    "components/trait-ffi/trait-ffi",
-    "components/trait-ffi/trait-ffi-macros",
-    "components/trait-ffi/test_crates/*",
-    "components/irq-framework",
-    "components/kasm-aarch64",
-    "components/kernutil",
-    "components/linked_list_r4l",
-    "components/scope-local",
-    "components/timer_list",
-    "components/ax-plat",
-    "platforms/arch",
     "platforms/axplat-dyn",
-    "platforms/someboot",
-    "platforms/somehal",
-    "platforms/somehal-macros",
-    "components/crate_interface/test_crates/*",
-    "components/ctor_bare/ctor_bare",
-    "components/ctor_bare/ctor_bare_macros",
-    "fs/ax-fs-ng",
-    "fs/axfs-backends",
-    "fs/axfs-backends/ramfs",
-    "fs/ax-block",
-    "fs/axfs-ng-vfs",
-    "fs/fatfs",
-    "fs/rsext4",
-    "memory/*",
-    "virtualization/*",
-    "virtualization/test_crates/axvm-kernel-tests",
-    "virtualization/test_crates/virtualization-tests",
-    "components/percpu/percpu",
-    "components/percpu/percpu_macros",
+    "platforms/axplat-dyn/adapters/arceos-c",
+    "platforms/axplat-dyn/bin/arceos",
+    "platforms/axplat-dyn/bin/axvisor",
+    "platforms/axplat-dyn/bin/starry",
+    "platforms/axplat-dyn/boards/raspberry-pi-4/boot/chainloader",
+    "platforms/common/axplat-arch",
+    "platforms/common/somehal",
+    "platforms/common/somehal-macros",
 
+    "kernels/arceos",
+    "kernels/axvisor",
+    "kernels/starry",
+    "kernels/starry/lkm/hello",
+    "kernels/starry/lkm/kprobe_test",
+
+    "boot/axloader",
+    "boot/axloader/test-payloads/riscv64-efi",
+    "boot/efi-boot",
+    "boot/someboot",
+
+    "components/arch/ax-cpu",
+    "components/arch/cpumask",
+    "components/arch/kasm-aarch64",
+    "components/base/ax-lazyinit",
+    "components/base/axio",
+    "components/base/axklib",
+    "components/base/axpoll",
+    "components/base/axpoll-set",
+    "components/base/crate_interface",
+    "components/base/crate_interface/test_crates/*",
+    "components/base/ctor_bare/ctor_bare",
+    "components/base/ctor_bare/ctor_bare_macros",
+    "components/base/kernutil",
+    "components/base/linked_list_r4l",
+    "components/base/trait-ffi/test_crates/*",
+    "components/base/trait-ffi/trait-ffi",
+    "components/base/trait-ffi/trait-ffi-macros",
+    "components/compat/*",
+    "components/diagnostics/ax-log",
+    "components/diagnostics/ax-tracepoint",
+    "components/diagnostics/axbacktrace",
+    "components/diagnostics/axpanic",
+    "components/fs/ax-block",
+    "components/fs/ax-fs-ng",
+    "components/fs/axfs-backends",
+    "components/fs/axfs-backends/ramfs",
+    "components/fs/axfs-ng-vfs",
+    "components/fs/fatfs",
+    "components/fs/rsext4",
+    "components/graphics/ax-graphics",
+    "components/graphics/linux-drm-uapi",
+    "components/input/ax-input",
+    "components/memory/*",
+    "components/net/ax-net",
+    "components/platform/ax-plat",
+    "components/runtime/ax-cgroup",
+    "components/runtime/ax-config",
+    "components/runtime/ax-irq",
+    "components/runtime/ax-runtime",
+    "components/runtime/ax-task",
+    "components/runtime/ax-time",
+    "components/runtime/axsched",
+    "components/runtime/irq-framework",
+    "components/runtime/timer_list",
+    "components/sync/ax-lock-api",
+    "components/sync/ax-sync",
+    "components/sync/cpu-local",
+    "components/sync/percpu/percpu",
+    "components/sync/percpu/percpu_macros",
+    "components/sync/scope-local",
+    "components/testing/axtest/axtest",
+    "components/testing/axtest/axtest_macros",
+    "components/virtualization/*",
+    "components/virtualization/test_crates/axvm-kernel-tests",
+    "components/virtualization/test_crates/virtualization-tests",
+
+    "drivers/audio/intel-hda",
+    "drivers/audio/sg200x-audio",
+    "drivers/audio/virtio-snd",
     "drivers/ax-driver",
-    "drivers/virtio-queue",
     "drivers/blk/*",
     "drivers/examples/*",
     "drivers/firmware/*",
@@ -89,170 +110,149 @@ members = [
     "drivers/rdrive*",
     "drivers/rtc/*",
     "drivers/serial/*",
-    "drivers/soc/rockchip/*",
     "drivers/soc/cv181x-clock",
-    "drivers/audio/intel-hda",
-    "drivers/audio/sg200x-audio",
-    "drivers/audio/virtio-snd",
+    "drivers/soc/rockchip/*",
     "drivers/test_crates/*",
     "drivers/tpu/*",
-    "drivers/vpu/*",
     "drivers/usb/test_crates/*",
-    "drivers/watchdog/intel-itco",
     "drivers/usb/usb-device/hid/*",
     "drivers/usb/usb-device/uvc",
     "drivers/usb/usb-host",
     "drivers/usb/usb-if",
-    "drivers/usb/uvc-if",
     "drivers/usb/usb-serial",
     "drivers/usb/utils/*",
+    "drivers/usb/uvc-if",
+    "drivers/virtio-queue",
+    "drivers/vpu/*",
+    "drivers/watchdog/intel-itco",
 
-    "kernels/starryos/kernel",
-    "kernels/starryos/signal",
-    "platforms/examples/axplat-dyn/starryos",
-    "platforms/examples/axplat-dyn/axvisor",
-    "platforms/examples/axplat-dyn/arceos",
-    "platforms/examples/axplat-dyn/arceos-c",
-    "kernels/starryos/vm",
-    "compat/*",
-    "components/ax-display",
-    "components/ax-graphics",
-    "components/ax-input",
-    "components/ax-irq",
-    "components/ax-time",
-    "components/ax-log",
-    "memory/ax-mm",
-    "net/ax-net",
-    "components/ax-runtime",
-    "components/ax-sync",
-    "kernels/arceos/tools/bwbench_client",
-    "kernels/arceos/tools/raspi4/chainloader",
-    "kernels/axvisor",
-    "kernels/arceos",
-    "scripts/axbuild",
-    "test-suit/arceos/build-support",
-    "test-suit/arceos/cpu",
-    "test-suit/arceos/cpu/normal/std",
-    "test-suit/arceos/cpu/normal/freestanding",
-    "test-suit/arceos/rust",
-    "test-suit/arceos/drivers",
     "apps/arceos/*",
-    "apps/common/ivshmem/demo-protocol",
-    "apps/linux/ivshmem/message-peer",
-    "apps/zephyr/ivshmem/rust",
     "apps/axvisor/normal/board-ballpick-robot/kernel-types/arceos/guest",
     "apps/axvisor/normal/board-ballpick-robot/task-switch/zephyr/host",
-    "benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/guest",
-    "apps/starry/qemu/rust-hello/rust",
-    "tools/hardware-kit",
+    "apps/common/ivshmem/demo-protocol",
+    "apps/linux/ivshmem/message-peer",
     "apps/starry/claude-code/runner",
     "apps/starry/harness-suite/terminal",
+    "apps/starry/qemu/rust-hello/rust",
+    "apps/zephyr/ivshmem/rust",
+
+    "tests/benchmarks/arceos/bwbench-client",
+    "tests/benchmarks/arceos/runtime-memory/guest",
+    "tests/benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/guest",
+    "tests/benchmarks/starry/orangepi-5-plus-uvc/rust",
+    "tests/system/arceos/build-support",
+    "tests/system/arceos/cpu",
+    "tests/system/arceos/cpu/normal/freestanding",
+    "tests/system/arceos/cpu/normal/std",
+    "tests/system/arceos/drivers",
+    "tests/system/arceos/rust",
+
+    "tools/axbuild",
+    "tools/hardware-kit",
     "tools/qperf",
     "tools/qperf/analyzer",
-    "xtask",
-    "kernels/starryos/lkm/*",
+    "tools/xtask",
 ]
 exclude = [
-    "kernels/starryos/lkm/linux-hello",
-    "virtualization/test_crates",
+    "kernels/starry/lkm/linux-hello",
+    "components/virtualization/test_crates",
 ]
 
 [workspace.dependencies]
 acpi = "=7.0.0-pre2"
 cc = "1"
-ax-sched = { path = "components/axsched", version = "0.5.11" }
+ax-sched = { path = "components/runtime/axsched", version = "0.5.11" }
 # Local workspace crates
 # Keep local dependency requirements at major.minor precision so release-plz does not
 # propagate patch-only releases to dependent workspace crates.
-aarch64_sysreg = { version = "0.3", path = "virtualization/aarch64_sysreg" }
+aarch64_sysreg = { version = "0.3", path = "components/virtualization/aarch64_sysreg" }
 alsa-pcm-uapi = { version = "0.1", path = "drivers/interface/alsa-pcm-uapi" }
 arm-scmi-rs = { version = "0.1", path = "drivers/firmware/arm-scmi-rs" }
-arm_vgic = { version = "0.6", path = "virtualization/arm_vgic" }
-ax-alloc = { version = "0.9", path = "memory/ax-alloc", default-features = false }
-ax-api = { version = "0.9", path = "compat/ax-api" }
+arm_vgic = { version = "0.6", path = "components/virtualization/arm_vgic" }
+ax-alloc = { version = "0.9", path = "components/memory/ax-alloc", default-features = false }
+ax-api = { version = "0.9", path = "components/compat/ax-api" }
 ax-arm-pl031 = { version = "0.4", path = "drivers/rtc/arm_pl031" }
-cpu-local = { version = "0.4.3", path = "components/cpu-local" }
-ax-cpu = { version = "0.10.3", path = "components/ax-cpu" }
-ax-cpumask = { version = "0.4", path = "components/cpumask" }
-ax-config = { version = "0.1", path = "components/ax-config" }
-ax-crate-interface = { version = "0.5", path = "components/crate_interface" }
-ax-cgroup = { version = "0.3", path = "components/ax-cgroup" }
-ax-ctor-bare = { version = "0.4", path = "components/ctor_bare/ctor_bare" }
-ax-ctor-bare-macros = { version = "0.4", path = "components/ctor_bare/ctor_bare_macros" }
-ax-display = { version = "0.7", path = "components/ax-display" }
-ax-graphics = { version = "0.1", path = "components/ax-graphics" }
-linux-drm-uapi = { version = "0.1", path = "components/linux-drm-uapi" }
+cpu-local = { version = "0.4.3", path = "components/sync/cpu-local" }
+ax-cpu = { version = "0.10.3", path = "components/arch/ax-cpu" }
+ax-cpumask = { version = "0.4", path = "components/arch/cpumask" }
+ax-config = { version = "0.1", path = "components/runtime/ax-config" }
+ax-crate-interface = { version = "0.5", path = "components/base/crate_interface" }
+ax-cgroup = { version = "0.3", path = "components/runtime/ax-cgroup" }
+ax-ctor-bare = { version = "0.4", path = "components/base/ctor_bare/ctor_bare" }
+ax-ctor-bare-macros = { version = "0.4", path = "components/base/ctor_bare/ctor_bare_macros" }
+ax-graphics = { version = "0.1", path = "components/graphics/ax-graphics" }
+linux-drm-uapi = { version = "0.1", path = "components/graphics/linux-drm-uapi" }
 ax-driver = { version = "0.18", path = "drivers/ax-driver" }
 virtio-drivers = { version = "0.13.0", default-features = false }
 ax-virtio-queue = { version = "0.1", path = "drivers/virtio-queue" }
 virtio-gpu = { version = "0.1", path = "drivers/gpu/virtio-gpu" }
-ax-block = { version = "0.1", path = "fs/ax-block" }
-ax-fs-ng = { version = "0.11", path = "fs/ax-fs-ng" }
-axfs-backends = { version = "0.1", path = "fs/axfs-backends" }
-axfs-ramfs = { version = "0.1", path = "fs/axfs-backends/ramfs" }
-irq-framework = { version = "0.5", path = "components/irq-framework" }
-ax-input = { version = "0.7", path = "components/ax-input" }
-ax-io = { version = "0.7", path = "components/axio" }
-ax-irq = { version = "0.7", path = "components/ax-irq" }
-ax-time = { version = "0.1", path = "components/ax-time" }
-ax-lazyinit = { version = "0.5", path = "components/ax-lazyinit" }
+ax-block = { version = "0.1", path = "components/fs/ax-block" }
+ax-fs-ng = { version = "0.11", path = "components/fs/ax-fs-ng" }
+axfs-backends = { version = "0.1", path = "components/fs/axfs-backends" }
+axfs-ramfs = { version = "0.1", path = "components/fs/axfs-backends/ramfs" }
+irq-framework = { version = "0.5", path = "components/runtime/irq-framework" }
+ax-input = { version = "0.7", path = "components/input/ax-input" }
+ax-io = { version = "0.7", path = "components/base/axio" }
+ax-irq = { version = "0.7", path = "components/runtime/ax-irq" }
+ax-time = { version = "0.1", path = "components/runtime/ax-time" }
+ax-lazyinit = { version = "0.5", path = "components/base/ax-lazyinit" }
 libc = { version = "0.2.18", default-features = false }
-ax-linked-list-r4l = { version = "0.5", path = "components/linked_list_r4l" }
-ax-log = { version = "0.6", path = "components/ax-log" }
-ax-memory-addr = { version = "0.7", path = "memory/memory_addr" }
-ax-memory-set = { version = "0.8", path = "memory/memory_set" }
-axpanic = { version = "0.1", path = "components/axpanic" }
-axpoll-set = { version = "0.1", path = "components/axpoll-set" }
-ax-mm = { version = "0.8", path = "memory/ax-mm" }
-ax-net = { version = "0.13", path = "net/ax-net" }
-ax-percpu = { version = "0.4", path = "components/percpu/percpu" }
-ax-percpu-macros = { version = "0.4", path = "components/percpu/percpu_macros" }
-ax-plat = { version = "0.16", path = "components/ax-plat" }
-axplat-arch = { version = "0.1", path = "platforms/arch" }
-ax-posix-api = { version = "0.6.8", path = "compat/ax-posix-api" }
+ax-linked-list-r4l = { version = "0.5", path = "components/base/linked_list_r4l" }
+ax-log = { version = "0.6", path = "components/diagnostics/ax-log" }
+ax-memory-addr = { version = "0.7", path = "components/memory/memory_addr" }
+ax-memory-set = { version = "0.8", path = "components/memory/memory_set" }
+axpanic = { version = "0.1", path = "components/diagnostics/axpanic" }
+axpoll-set = { version = "0.1", path = "components/base/axpoll-set" }
+ax-mm = { version = "0.8", path = "components/memory/ax-mm" }
+ax-net = { version = "0.13", path = "components/net/ax-net" }
+ax-percpu = { version = "0.4", path = "components/sync/percpu/percpu" }
+ax-percpu-macros = { version = "0.4", path = "components/sync/percpu/percpu_macros" }
+ax-plat = { version = "0.16", path = "components/platform/ax-plat" }
+axplat-arch = { version = "0.1", path = "platforms/common/axplat-arch" }
+ax-posix-api = { version = "0.6.8", path = "components/compat/ax-posix-api" }
 ax-riscv-plic = { version = "0.4", path = "drivers/intc/riscv_plic" }
-ax-runtime = { version = "0.13.5", path = "components/ax-runtime" }
-ax-libc = { version = "0.5.41", path = "compat/ax-libc" }
-ax-std = { version = "0.7.5", path = "compat/ax-std", default-features = false }
-ax-sync = { version = "0.7", path = "components/ax-sync" }
-ax-lock-api = { version = "0.1", path = "components/ax-lock-api" }
-ax-task = { version = "0.9", path = "components/ax-task" }
-ax-tracepoint = { version = "0.6", path = "components/ax-tracepoint" }
-axtest = { version = "0.5", path = "components/axtest/axtest" }
-axtest-macros = { version = "0.5", path = "components/axtest/axtest_macros" }
-axaddrspace = { version = "0.6", path = "virtualization/axaddrspace" }
-axbacktrace = { version = "0.4", path = "components/axbacktrace" }
-axbuild = { version = "0.9.1", path = "scripts/axbuild" }
-axdevice = { version = "0.8", path = "virtualization/axdevice" }
-axdevice_base = { version = "0.7", path = "virtualization/axdevice_base" }
-axfs-ng-vfs = { version = "0.8", path = "fs/axfs-ng-vfs" }
-axhvc = { version = "0.5", path = "virtualization/axhvc" }
-axivshmem = { version = "0.1", path = "virtualization/axivshmem" }
-axklib = { version = "0.9", path = "components/axklib" }
+ax-runtime = { version = "0.13.5", path = "components/runtime/ax-runtime" }
+ax-libc = { version = "0.5.41", path = "components/compat/ax-libc" }
+ax-std = { version = "0.7.5", path = "components/compat/ax-std", default-features = false }
+ax-sync = { version = "0.7", path = "components/sync/ax-sync" }
+ax-lock-api = { version = "0.1", path = "components/sync/ax-lock-api" }
+ax-task = { version = "0.9", path = "components/runtime/ax-task" }
+ax-tracepoint = { version = "0.6", path = "components/diagnostics/ax-tracepoint" }
+axtest = { version = "0.5", path = "components/testing/axtest/axtest" }
+axtest-macros = { version = "0.5", path = "components/testing/axtest/axtest_macros" }
+axaddrspace = { version = "0.6", path = "components/virtualization/axaddrspace" }
+axbacktrace = { version = "0.4", path = "components/diagnostics/axbacktrace" }
+axbuild = { version = "0.9.1", path = "tools/axbuild" }
+axdevice = { version = "0.8", path = "components/virtualization/axdevice" }
+axdevice_base = { version = "0.7", path = "components/virtualization/axdevice_base" }
+axfs-ng-vfs = { version = "0.8", path = "components/fs/axfs-ng-vfs" }
+axhvc = { version = "0.5", path = "components/virtualization/axhvc" }
+axivshmem = { version = "0.1", path = "components/virtualization/axivshmem" }
+axklib = { version = "0.9", path = "components/base/axklib" }
 axplat-dyn = { version = "0.10.4", path = "platforms/axplat-dyn", default-features = false }
-axpoll = { version = "0.7", path = "components/axpoll" }
-axvirtio-blk = { version = "0.4", path = "virtualization/axvirtio-blk" }
-axvirtio-common = { version = "0.2", path = "virtualization/axvirtio-common" }
-axvirtio-net = { version = "0.2", path = "virtualization/axvirtio-net" }
-axvm = { version = "0.8", path = "virtualization/axvm", default-features = false }
-axvm-types = { version = "0.7", path = "virtualization/axvm-types" }
-axvmconfig = { version = "0.8", path = "virtualization/axvmconfig", default-features = false }
+axpoll = { version = "0.7", path = "components/base/axpoll" }
+axvirtio-blk = { version = "0.4", path = "components/virtualization/axvirtio-blk" }
+axvirtio-common = { version = "0.2", path = "components/virtualization/axvirtio-common" }
+axvirtio-net = { version = "0.2", path = "components/virtualization/axvirtio-net" }
+axvm = { version = "0.8", path = "components/virtualization/axvm", default-features = false }
+axvm-types = { version = "0.7", path = "components/virtualization/axvm-types" }
+axvmconfig = { version = "0.8", path = "components/virtualization/axvmconfig", default-features = false }
 ahci-driver = { version = "0.2", path = "drivers/blk/ahci-driver" }
 cqhci-host = { version = "0.1", path = "drivers/blk/cqhci-host" }
 
-define-simple-traits = { version = "0.3", path = "components/crate_interface/test_crates/define-simple-traits" }
-define-weak-traits = { version = "0.3", path = "components/crate_interface/test_crates/define-weak-traits" }
-fatfs = { package = "starry-fatfs", version = "0.5.0", path = "fs/fatfs", default-features = false, features = ["alloc", "lfn", "log_level_trace", "unicode"] }
+define-simple-traits = { version = "0.3", path = "components/base/crate_interface/test_crates/define-simple-traits" }
+define-weak-traits = { version = "0.3", path = "components/base/crate_interface/test_crates/define-weak-traits" }
+fatfs = { package = "starry-fatfs", version = "0.5.0", path = "components/fs/fatfs", default-features = false, features = ["alloc", "lfn", "log_level_trace", "unicode"] }
 fxmac_rs = { version = "0.7", path = "drivers/net/fxmac_rs" }
-impl-simple-traits = { version = "0.3", path = "components/crate_interface/test_crates/impl-simple-traits" }
-impl-weak-partial = { version = "0.3", path = "components/crate_interface/test_crates/impl-weak-partial" }
-impl-weak-traits = { version = "0.3", path = "components/crate_interface/test_crates/impl-weak-traits" }
+impl-simple-traits = { version = "0.3", path = "components/base/crate_interface/test_crates/impl-simple-traits" }
+impl-weak-partial = { version = "0.3", path = "components/base/crate_interface/test_crates/impl-weak-partial" }
+impl-weak-traits = { version = "0.3", path = "components/base/crate_interface/test_crates/impl-weak-traits" }
 arm-gic-driver = { version = "0.18.1", path = "drivers/intc/arm-gic-driver" }
 riscv-aia-driver = { version = "0.1.0", path = "drivers/intc/riscv-aia-driver" }
 loongarch-intc-driver = { version = "0.1", path = "drivers/intc/loongarch-intc-driver" }
 x86-apic-driver = { version = "0.2", path = "drivers/intc/x86-apic-driver" }
 eth-intel = { version = "0.2", path = "drivers/net/eth-intel" }
-riscv_vplic = { version = "0.5", path = "virtualization/riscv_vplic" }
+riscv_vplic = { version = "0.5", path = "components/virtualization/riscv_vplic" }
 nvme-driver = { version = "0.8", path = "drivers/blk/nvme-driver" }
 intel-itco-watchdog = { version = "0.1", path = "drivers/watchdog/intel-itco" }
 intel-hda = { version = "0.1", path = "drivers/audio/intel-hda" }
@@ -298,8 +298,8 @@ rockchip-soc = { version = "0.4", path = "drivers/soc/rockchip/rockchip-soc" }
 sg2002-tpu = { version = "0.4", path = "drivers/tpu/sg2002-tpu" }
 rdrive = { version = "0.25", path = "drivers/rdrive" }
 rdrive-macros = { version = "0.4", path = "drivers/rdrive-macros" }
-rsext4 = { version = "0.10", path = "fs/rsext4" }
-scope-local = { version = "0.6", path = "components/scope-local" }
+rsext4 = { version = "0.10", path = "components/fs/rsext4" }
+scope-local = { version = "0.6", path = "components/sync/scope-local" }
 sdmmc-host = { version = "0.1", path = "drivers/blk/sdmmc-host" }
 aic8800 = { version = "0.3", path = "drivers/net/aic8800" }
 crab-usb = { version = "0.12", path = "drivers/usb/usb-host" }
@@ -315,21 +315,19 @@ sdhci-host = { version = "0.5", path = "drivers/blk/sdhci-host", default-feature
 sdmmc-protocol = { version = "0.5", path = "drivers/blk/sdmmc-protocol", default-features = false }
 starfive-jh7110-dwmmc = { version = "0.1", path = "drivers/blk/starfive-jh7110-dwmmc", default-features = false }
 smoltcp = { version = "0.13.1", default-features = false }
-starryos = { version = "0.12", path = "kernels/starryos/kernel", default-features = false }
+starry = { version = "0.12", path = "kernels/starry", default-features = false }
 axvisor = { version = "0.8.2", path = "kernels/axvisor", default-features = false }
 arceos = { version = "0.1", path = "kernels/arceos", default-features = false }
-starry-signal = { version = "0.10", path = "kernels/starryos/signal", default-features = false }
-starry-vm = { version = "0.6", path = "kernels/starryos/vm" }
 httpboot-protocol = { version = "0.6.0", default-features = false, features = ["alloc", "json"] }
-x86_vlapic = { version = "0.5", path = "virtualization/x86_vlapic" }
-page-table-generic = { version = "0.9", path = "memory/page-table-generic" }
-someboot = { version = "0.7.2", path = "platforms/someboot" }
-efi-boot = { version = "0.1", path = "components/efi-boot" }
+x86_vlapic = { version = "0.5", path = "components/virtualization/x86_vlapic" }
+page-table-generic = { version = "0.9", path = "components/memory/page-table-generic" }
+someboot = { version = "0.7.2", path = "boot/someboot" }
+efi-boot = { version = "0.1", path = "boot/efi-boot" }
 some-serial = { version = "0.7", path = "drivers/serial/some-serial" }
-kernutil = { path = "components/kernutil", version = "0.3" }
-ranges-ext = { version = "0.6", path = "memory/ranges-ext" }
-somehal-macros = { path = "platforms/somehal-macros", version = "0.1" }
-somehal = { version = "0.11.3", path = "platforms/somehal" }
+kernutil = { path = "components/base/kernutil", version = "0.3" }
+ranges-ext = { version = "0.6", path = "components/memory/ranges-ext" }
+somehal-macros = { path = "platforms/common/somehal-macros", version = "0.1" }
+somehal = { version = "0.11.3", path = "platforms/common/somehal" }
 
 # External crates
 aarch64-cpu = "11.2"
@@ -368,11 +366,10 @@ zerocopy = { version = "0.8.26", default-features = false }
 byte-unit = { version = "5", default-features = false, features = ["byte"] }
 derive_more = { version = "2.1", default-features = false, features = ["full"] }
 bindgen = { version = "0.73", default-features = false, features = ["runtime"] }
-buddy-slab-allocator = { version = "0.6", path = "memory/buddy-slab-allocator" }
+buddy-slab-allocator = { version = "0.6", path = "components/memory/buddy-slab-allocator" }
 cfg-if = "1.0"
 chrono = { version = "0.4.38", default-features = false }
 env_logger = "0.11"
-extern-trait = "0.5.0"
 futures = { version = "0.3", default-features = false }
 figment = { version = "0.10.19", default-features = false }
 getrandom = "0.4"
@@ -394,8 +391,8 @@ sha1 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
 syn = "3.0.3"
 subtle = { version = "2.6.1", default-features = false }
 toml = { version = "1", default-features = false }
-dma-api = { version = "0.10", path = "memory/dma-api" }
-mmio-api = { version = "0.3", path = "memory/mmio-api" }
+dma-api = { version = "0.10", path = "components/memory/dma-api" }
+mmio-api = { version = "0.3", path = "components/memory/mmio-api" }
 mbarrier = "0.1"
 cvi-vdec-uapi = { version = "0.1", path = "drivers/interface/cvi-vdec-uapi" }
 lock_api = { version = "0.4", default-features = false }
@@ -411,8 +408,8 @@ uefi-raw = "0.14.0"
 fdt-edit = "0.2.3"
 fdt-raw = "0.3"
 thiserror = { version = "2", default-features = false }
-trait-ffi = { version = "0.3.1", path = "components/trait-ffi/trait-ffi" }
-trait-ffi-macros = { version = "=0.4.0", path = "components/trait-ffi/trait-ffi-macros" }
+trait-ffi = { version = "0.3.1", path = "components/base/trait-ffi/trait-ffi" }
+trait-ffi-macros = { version = "=0.4.0", path = "components/base/trait-ffi/trait-ffi-macros" }
 tock-registers = "0.10"
 zeroize = { version = "1.9.0", default-features = false }
 sg200x-bsp = { version = "0.7.1", default-features = false }
@@ -427,6 +424,6 @@ kprobe = "0.6"
 private-lock-types = ["KprobeLock", "BpfMapLock", "MutexBackend", "RwSemaphoreBackend"]
 
 [workspace.metadata.axbuild.sync-lint.lock-adapters]
-"components/ax-lock-api/src/lib.rs" = ["SleepingMutexAdapter"]
-"kernels/starryos/kernel/src/compat/probe_locks.rs" = ["KprobeLock", "BpfMapLock"]
-"test-suit/arceos/rust/src/lockdep/detect.rs" = []
+"components/sync/ax-lock-api/src/lib.rs" = ["SleepingMutexAdapter"]
+"kernels/starry/src/compat/probe_locks.rs" = ["KprobeLock", "BpfMapLock"]
+"tests/system/arceos/rust/src/lockdep/detect.rs" = []

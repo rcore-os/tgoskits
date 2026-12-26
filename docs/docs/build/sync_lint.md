@@ -75,13 +75,13 @@ flowchart LR
 
 | 代码位置 | 作用 |
 |----------|------|
-| `scripts/axbuild/src/cli/mod.rs` | `SyncLintArgs` 参数定义与命令分派 |
-| `scripts/axbuild/src/checks/sync_lint/mod.rs` | 检查入口、结果打印与退出码 |
-| `scripts/axbuild/src/checks/sync_lint/git.rs` | 通过 cargo metadata 枚举 workspace 包和 Rust 源文件；`--since` 增量选择 |
-| `scripts/axbuild/src/checks/sync_lint/locks.rs` | 读取工作区锁适配策略，检查依赖、源码路径、实现与导出 |
-| `scripts/axbuild/src/checks/sync_lint/parser.rs` | `syn` 语法分析与 `Analyzer` 访问者，产生 `Finding` |
-| `scripts/axbuild/src/checks/sync_lint/rules.rs` | 规则枚举、`AtomicAccess` / `AccessSummary` / `AnalysisResult` 数据模型 |
-| `scripts/axbuild/src/checks/sync_lint/tests.rs` | 每条规则的回归用例 |
+| `tools/axbuild/src/cli/mod.rs` | `SyncLintArgs` 参数定义与命令分派 |
+| `tools/axbuild/src/checks/sync_lint/mod.rs` | 检查入口、结果打印与退出码 |
+| `tools/axbuild/src/checks/sync_lint/git.rs` | 通过 cargo metadata 枚举 workspace 包和 Rust 源文件；`--since` 增量选择 |
+| `tools/axbuild/src/checks/sync_lint/locks.rs` | 读取工作区锁适配策略，检查依赖、源码路径、实现与导出 |
+| `tools/axbuild/src/checks/sync_lint/parser.rs` | `syn` 语法分析与 `Analyzer` 访问者，产生 `Finding` |
+| `tools/axbuild/src/checks/sync_lint/rules.rs` | 规则枚举、`AtomicAccess` / `AccessSummary` / `AnalysisResult` 数据模型 |
+| `tools/axbuild/src/checks/sync_lint/tests.rs` | 每条规则的回归用例 |
 
 ## 语法分析架构
 

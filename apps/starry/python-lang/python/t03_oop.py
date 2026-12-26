@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""OOP machinery (MRO/super/metaclass/abc/property/slots/dataclass/enum/namedtuple) — carpet coverage for StarryOS python-lang (#764)."""
+"""OOP machinery (MRO/super/metaclass/abc/property/slots/dataclass/enum/namedtuple) — carpet coverage for Starry python-lang (#764)."""
 import sys
 _ok = True
 def chk(name, cond, info=""):
@@ -13,7 +13,7 @@ def chk(name, cond, info=""):
 # Inheritance + C3 linearization (MRO)
 # Ref: docs "The Python 2.3 Method Resolution Order" / data model "__mro__".
 # How: build a diamond (D->B,C->A); expect C3 order D,B,C,A,object.
-# Why: StarryOS must compute MRO identically; broken C3 = wrong dispatch.
+# Why: Starry must compute MRO identically; broken C3 = wrong dispatch.
 # =====================================================================
 class A_d:
     def label(self):
@@ -63,7 +63,7 @@ chk("class_subclasses", set(A_d.__subclasses__()) == {B_d, C_d}
 # Ref: builtins "super", language ref "super and method resolution".
 # How: zero-arg uses __class__ cell; explicit super(B, self); classmethod form.
 # Why: zero-arg super relies on the __class__ closure cell injected by the
-#      compiler — a subtle compile-time feature StarryOS's CPython must honor.
+#      compiler — a subtle compile-time feature Starry's CPython must honor.
 # =====================================================================
 class SBase:
     def greet(self):

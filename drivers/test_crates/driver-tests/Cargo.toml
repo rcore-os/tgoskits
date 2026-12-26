@@ -11,10 +11,10 @@ autotests = false
 
 [dev-dependencies]
 ax-driver = { path = "../../ax-driver", features = ["serial"] }
-ax-lazyinit = { path = "../../../components/ax-lazyinit" }
-ax-sync = { path = "../../../components/ax-sync", features = ["host-test"] }
-axklib = { path = "../../../components/axklib" }
-dma-api = { path = "../../../memory/dma-api" }
+ax-lazyinit = { path = "../../../components/base/ax-lazyinit" }
+ax-sync = { path = "../../../components/sync/ax-sync", features = ["host-test"] }
+axklib = { path = "../../../components/base/axklib" }
+dma-api = { path = "../../../components/memory/dma-api" }
 eth-intel = { path = "../../net/eth-intel" }
 fdt-edit.workspace = true
 pcie = { path = "../../pci/pcie" }

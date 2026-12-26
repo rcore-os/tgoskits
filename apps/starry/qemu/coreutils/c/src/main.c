@@ -1,5 +1,5 @@
 /*
- * coreutils-test.c -- GNU coreutils 9.x validation for StarryOS
+ * coreutils-test.c -- GNU coreutils 9.x validation for Starry
  *
  * Key dependencies: stat, readlink, chmod, chown, mkfifo, mknod
  * Acceptance criteria: ls -la /usr, cp -r, mv, rm -rf work correctly

@@ -5,13 +5,13 @@ sidebar_label: "概览"
 
 # 文件系统概览
 
-TGOSKits 的文件系统分为公共组件和系统适配层。`axfs-ng-vfs` 维护节点、路径位置和挂载拓扑等 Virtual Filesystem（虚拟文件系统，VFS）语义，`ax-fs-ng` 负责文件句柄和页缓存，`ax-block` 负责卷发现和块设备运行时，`axfs-backends` 将 `rsext4` 和 `starry-fatfs` 接入 VFS。ArceOS 提供任务、内存、DMA、IRQ 和时间能力，StarryOS 在公共边界之上实现 Linux syscall、伪文件系统和 mount ABI。
+TGOSKits 的文件系统分为公共组件和系统适配层。`axfs-ng-vfs` 维护节点、路径位置和挂载拓扑等 Virtual Filesystem（虚拟文件系统，VFS）语义，`ax-fs-ng` 负责文件句柄和页缓存，`ax-block` 负责卷发现和块设备运行时，`axfs-backends` 将 `rsext4` 和 `starry-fatfs` 接入 VFS。ArceOS 提供任务、内存、DMA、IRQ 和时间能力，Starry 在公共边界之上实现 Linux syscall、伪文件系统和 mount ABI。
 
 `Filesystem`、`DirEntry`、`Location`、`FsContext`、`CachedFileShared` 和 `DeviceRef` 分别持有文件系统实例、节点名字、命名空间位置、任务视图、缓存内容和设备运行时。理解这些对象之间的所有权关系，是判断路径、挂载、缓存或块 I/O 改动影响范围的基础。
 
 ## 1. 架构边界
 
-文件系统架构按 VFS 机制、文件访问策略、磁盘格式和系统适配划分职责。公共层通过 trait 与 provider 连接具体实现，使 StarryOS 的 Linux 语义和 ArceOS 的平台能力不会进入可复用 VFS 对象。
+文件系统架构按 VFS 机制、文件访问策略、磁盘格式和系统适配划分职责。公共层通过 trait 与 provider 连接具体实现，使 Starry 的 Linux 语义和 ArceOS 的平台能力不会进入可复用 VFS 对象。
 
 ### 1.1 总体分层
 
@@ -19,7 +19,7 @@ TGOSKits 的文件系统分为公共组件和系统适配层。`axfs-ng-vfs` 维
 
 ```mermaid
 flowchart TB
-    Apps["ArceOS API / ax-std / StarryOS syscall"]
+    Apps["ArceOS API / ax-std / Starry syscall"]
     Context["ax-fs-ng\nFsContext / File / OpenOptions"]
     Vfs["axfs-ng-vfs\nLocation / Mountpoint / DirEntry"]
     Cache["ax-fs-ng file cache\nbuffered I/O / mmap listener / reclaim"]
@@ -41,7 +41,7 @@ flowchart TB
     OsCaps -.-> Runtime
 ```
 
-分层中的核心规则是“上层选择策略，底层维护机制”。VFS 不知道 ext4、FAT、StarryOS syscall 或块设备型号；具体文件系统不直接注册平台 IRQ；块运行时不解释路径、inode 或 mount。这个依赖方向使内存文件系统、磁盘文件系统和 StarryOS 伪文件系统可以共享同一套目录项与挂载语义。
+分层中的核心规则是“上层选择策略，底层维护机制”。VFS 不知道 ext4、FAT、Starry syscall 或块设备型号；具体文件系统不直接注册平台 IRQ；块运行时不解释路径、inode 或 mount。这个依赖方向使内存文件系统、磁盘文件系统和 Starry 伪文件系统可以共享同一套目录项与挂载语义。
 
 ### 1.2 公共组件
 
@@ -49,13 +49,13 @@ flowchart TB
 
 | Crate | 负责的事实 | 不负责的事实 |
 | --- | --- | --- |
-| `fs/axfs-ng-vfs` | `VfsError`、节点 trait、`DirEntry`、`Location`、目录项缓存、挂载树、传播关系、卸载事务 | 页缓存、块 I/O、root 选择、OS 任务上下文、Linux errno |
-| `fs/ax-fs-ng` | `FsContext`、文件打开与游标、buffered/direct I/O、页缓存、根请求、文件镜像与 VFS 错误适配 | 平台 probe、具体硬件寄存器、StarryOS syscall 编解码 |
-| `fs/axfs-backends` | ext4 和 FAT 格式探测、挂载、VFS 节点适配 | 设备发现、根卷选择 |
-| `fs/rsext4`、`fs/fatfs` | 磁盘格式、空间分配、目录及文件读写 | VFS 挂载策略、设备驱动 |
-| `fs/ax-block` | 物理块运行时、块缓存、卷扫描与块 OS capability 接口 | VFS 节点、路径、文件镜像、文件系统格式 |
+| `components/fs/axfs-ng-vfs` | `VfsError`、节点 trait、`DirEntry`、`Location`、目录项缓存、挂载树、传播关系、卸载事务 | 页缓存、块 I/O、root 选择、OS 任务上下文、Linux errno |
+| `components/fs/ax-fs-ng` | `FsContext`、文件打开与游标、buffered/direct I/O、页缓存、根请求、文件镜像与 VFS 错误适配 | 平台 probe、具体硬件寄存器、Starry syscall 编解码 |
+| `components/fs/axfs-backends` | ext4 和 FAT 格式探测、挂载、VFS 节点适配 | 设备发现、根卷选择 |
+| `components/fs/rsext4`、`components/fs/fatfs` | 磁盘格式、空间分配、目录及文件读写 | VFS 挂载策略、设备驱动 |
+| `components/fs/ax-block` | 物理块运行时、块缓存、卷扫描与块 OS capability 接口 | VFS 节点、路径、文件镜像、文件系统格式 |
 
-`axfs-ng-vfs` 是纯 `no_std` 机制层。`ax-fs-ng` 同样默认 `no_std`，但通过 `os/` 下的小能力接口取得页、DMA、时间、任务通知和 IRQ 注册能力。ArceOS 的适配位于 `components/ax-runtime/src/fs/`，因此公共文件系统 crate 不依赖 `ax-plat`、`ax-task` 或 `ax-alloc`。
+`axfs-ng-vfs` 是纯 `no_std` 机制层。`ax-fs-ng` 同样默认 `no_std`，但通过 `os/` 下的小能力接口取得页、DMA、时间、任务通知和 IRQ 注册能力。ArceOS 的适配位于 `components/runtime/ax-runtime/src/fs/`，因此公共文件系统 crate 不依赖 `ax-plat`、`ax-task` 或 `ax-alloc`。
 
 ### 1.3 核心对象
 
@@ -123,7 +123,7 @@ rdrive probe
 
 ### 3.1 能力范围
 
-能力矩阵区分公共机制、具体格式和 StarryOS 适配，避免把某个 Cargo feature 或单个 trait 方法误认为完整的系统支持。
+能力矩阵区分公共机制、具体格式和 Starry 适配，避免把某个 Cargo feature 或单个 trait 方法误认为完整的系统支持。
 
 | 能力 | 当前路径 | 边界或限制 |
 | --- | --- | --- |
@@ -133,7 +133,7 @@ rdrive probe
 | 挂载 | 普通、bind、recursive bind、move、pivot_root | mount topology mutation 使用全局事务 guard |
 | mount namespace | clone tree、task-local context、shared/slave/private/unbindable | namespace clone 复制挂载节点，底层文件系统对象保持共享 |
 | 磁盘文件系统 | ext4、FAT | 由 Cargo feature 选择；ext4 支持错误态只读回退 |
-| 内存/伪文件系统 | StarryOS tmpfs、ramfs、procfs、sysfs、devfs 等 | 实现位于 StarryOS；通过公共 VFS trait 接入 |
+| 内存/伪文件系统 | Starry tmpfs、ramfs、procfs、sysfs、devfs 等 | 实现位于 Starry；通过公共 VFS trait 接入 |
 | 页缓存 | 4 KiB 页、磁盘文件 512 页 LRU、顺序预读、写回、干净页回收 | tmpfs/ramfs 使用无界 cache，不能回收干净页，否则数据会丢失 |
 | 块 I/O | 多 hardware context、per-CPU 有界提交 channel、IRQ completion、flush barrier | 文件系统只消费 `DeviceRef`，不直接进入硬件 queue |
 | 卷发现 | GPT、MBR/EBR、raw fallback、PARTUUID/PARTLABEL | `BlockRegion` 对文件系统裁剪可见 LBA，并检查越界 |

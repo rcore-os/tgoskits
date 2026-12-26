@@ -1,4 +1,0 @@
-features = []
-log = "Info"
-target = "aarch64-unknown-none-softfloat"
-vm_configs = ["platforms/examples/axplat-dyn/axvisor/configs/vms/rdk-s100/linux-smp1.toml"]

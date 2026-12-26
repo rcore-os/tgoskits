@@ -5,15 +5,15 @@ sidebar_label: "项目架构"
 
 # 项目架构
 
-ArceOS、StarryOS 和 Axvisor 共用一个 Cargo 工作区，在同一套工具链下组合文件系统、网络、驱动和虚拟化组件。项目通过 `cargo xtask` 统一提供构建、运行和测试入口。
+ArceOS、Starry 和 Axvisor 共用一个 Cargo 工作区，在同一套工具链下组合文件系统、网络、驱动和虚拟化组件。项目通过 `cargo xtask` 统一提供构建、运行和测试入口。
 
 ## 1. 架构与平台 {#platforms}
 
-三套系统都提供 AArch64、RISC-V 64、x86_64 和 LoongArch64 的 QEMU 预设。目标规格规定可用指令和调用约定，系统预设选择需要编入镜像的能力。各系统的启动方式与开发板支持见 [ArceOS](./arceos.md)、[StarryOS](./starryos.md) 和 [Axvisor](./axvisor.md)。
+三套系统都提供 AArch64、RISC-V 64、x86_64 和 LoongArch64 的 QEMU 预设。目标规格规定可用指令和调用约定，系统预设选择需要编入镜像的能力。各系统的启动方式与开发板支持见 [ArceOS](./arceos.md)、[Starry](./starry.md) 和 [Axvisor](./axvisor.md)。
 
 ### 1.1 裸机目标
 
-裸机目标规格集中在 `scripts/targets/bare/`。其中的浮点 ABI 决定浮点参数和返回值如何传递，目标特性决定编译器默认可以使用哪些指令。
+裸机目标规格集中在 `tools/targets/bare/`。其中的浮点 ABI 决定浮点参数和返回值如何传递，目标特性决定编译器默认可以使用哪些指令。
 
 | 架构 | 裸机逻辑目标 | 浮点 ABI 与默认指令集 |
 | --- | --- | --- |
@@ -50,7 +50,7 @@ RISC-V 沿用 `riscv64gc` 的硬浮点基线。AArch64 和 LoongArch64 的裸机
 
 ### 3.2 容器镜像
 
-标准镜像基于 Ubuntu 24.04，内置 QEMU 11.1.1、四种架构的 musl 交叉工具链和仓库指定的 Rust 工具链，工作目录为 `/workspace`。`container/Dockerfile` 定义标准镜像，`container/Dockerfile.axvisor-lvz` 提供 Axvisor 在 LoongArch64 上运行客户机所需的 LVZ 扩展。 [容器发布说明](../ci/publishing/containers.md)
+标准镜像基于 Ubuntu 24.04，内置 QEMU 11.1.1、四种架构的 musl 交叉工具链和仓库指定的 Rust 工具链，工作目录为 `/workspace`。`tools/containers/Dockerfile` 定义标准镜像，`tools/containers/Dockerfile.axvisor-lvz` 提供 Axvisor 在 LoongArch64 上运行客户机所需的 LVZ 扩展。 [容器发布说明](../ci/publishing/containers.md)
 
 ## 4. 核心架构
 
@@ -74,11 +74,11 @@ flowchart TD
 
 | 层次 | 代表目录 | 职责 |
 | --- | --- | --- |
-| 系统入口 | `apps/arceos/`、`platforms/examples/axplat-dyn/starryos/`、`kernels/axvisor/` | 启动 ArceOS 应用、StarryOS 用户态或 Axvisor 管理程序 |
-| 系统能力 | `kernels/arceos/modules/`、`kernels/starryos/kernel/`、`kernels/axvisor/src/` | 运行时、调度、系统调用与虚拟机管理 |
-| 平台与硬件抽象 | `platforms/`、`components/ax-cpu/` | 固件交接、CPU 与平台适配 |
+| 系统入口 | `platforms/axplat-dyn/bin/` | 启动 ArceOS 应用、Starry 用户态或 Axvisor 管理程序 |
+| 系统能力 | `kernels/arceos/src/`、`kernels/starry/`、`kernels/axvisor/src/` | 运行时、调度、系统调用与虚拟机管理 |
+| 平台与硬件抽象 | `platforms/`、`components/arch/ax-cpu/` | 固件交接、CPU 与平台适配 |
 | 设备驱动实现 | `drivers/blk/`、`drivers/net/`、`drivers/intc/` 等 | 控制实体或模拟设备 |
-| 共享组件 | `components/`、`fs/`、`memory/`、`net/`、`virtualization/`、`drivers/interface/` | 提供共享实现与设备接口 |
+| 共享组件 | `components/`、`components/fs/`、`components/memory/`、`components/net/`、`components/virtualization/`、`drivers/interface/` | 提供共享实现与设备接口 |
 
 ### 4.2 启动顺序
 
@@ -92,39 +92,28 @@ flowchart LR
   smp --> system["进入系统入口"]
 ```
 
-进入系统入口后，ArceOS 运行应用，StarryOS 从根文件系统启动首个用户进程，Axvisor 启动虚拟机管理程序。 [动态平台启动设计](../architecture/platform/dynamic.md)
+进入系统入口后，ArceOS 运行应用，Starry 从根文件系统启动首个用户进程，Axvisor 启动虚拟机管理程序。 [动态平台启动设计](../architecture/platform/dynamic.md)
 
 ## 5. 仓库结构
 
-系统实现集中在 `os/`，文件系统、内存和网络等共享能力各有独立目录。应用场景、系统回归和性能基准分别放在 `apps/`、`test-suit/` 和 `benchmarks/`。
+平台目录同时包含平台实现、板卡资料和可执行程序入口。三个内核库按需使用共享组件，宿主工具、测试和应用各有独立目录。详细的依赖和维护方式见[仓库管理指南](../contributing/repo.md)。
 
 ```text
 tgoskits/
-├── apps/                      # 可运行应用、客户机示例与手动场景
-│   ├── arceos/
-│   ├── starry/
-│   ├── axvisor/
-│   └── suite/
-├── benchmarks/                # StarryOS 与 Axvisor 性能用例
-├── bootloader/                # 引导程序（axloader）
-├── components/                # 调度、同步、CPU 抽象和中断等通用组件
-├── container/                 # CI 与开发容器
-├── docs/                      # 文档站点、设计文档和社区资料
-├── drivers/                   # 驱动核心、设备接口和具体实现
-├── fs/                        # 文件系统、VFS、块 I/O 与存储后端
-├── memory/                    # 分配器、页表、地址空间、DMA 与 MMIO API
-├── net/                       # ax-net 网络栈
-├── nixos-tests/               # StarryOS 上的 NixOS 集成测试
-├── os/
-│   ├── arceos/
-│   ├── StarryOS/
-│   └── axvisor/
-├── platforms/                 # 启动、固件交接与平台适配
-├── scripts/                   # 构建编排、目标规格与仓库维护
-├── test-suit/                 # 三套系统的系统级回归测试
-├── tools/                     # qperf 等开发工具
-├── virtualization/            # VM、vCPU、虚拟中断控制器与虚拟设备
-└── xtask/                     # 工作区命令入口
+├── platforms/
+│   ├── axplat-dyn/
+│   │   ├── src/
+│   │   ├── bin/{arceos,starry,axvisor}/src/main.rs
+│   │   ├── boards/
+│   │   └── adapters/arceos-c/
+│   ├── static-virt/
+│   └── common/
+├── kernels/{arceos,starry,axvisor}/src/lib.rs
+├── components/{platform,arch,runtime,memory,fs,net,virtualization,...}/
+├── drivers/
+├── boot/
+├── apps/
+├── tests/{system,contracts,benchmarks,fixtures}/
+├── tools/{xtask,axbuild,targets,ci,hardware-kit,...}/
+└── docs/
 ```
-
-测试套件的英文为 *test suite*，仓库路径使用 `test-suit/`。各类用例的执行入口见[项目概览](./overview.md)和[性能基准验证](../ci/testing/benchmarks.md)。

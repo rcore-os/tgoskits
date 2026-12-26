@@ -65,7 +65,7 @@ trim_whitespace() {
     printf '%s' "$value"
 }
 
-# 解析 Alpine 镜像基地址，与 axbuild 的 apk 区域机制（scripts/axbuild/src/starry/apk.rs）
+# 解析 Alpine 镜像基地址，与 axbuild 的 apk 区域机制（tools/axbuild/src/starry/apk.rs）
 # 保持一致，优先级从高到低：PIPUV_APK_MIRROR（本应用单独覆盖）、STARRY_APK_MIRROR、
 # STARRY_APK_REGION 区域表（china/cn、local/lan、us/usa）、默认 dl-cdn。
 # 非法的 STARRY_APK_REGION 与 apk.rs 一样直接报错，不静默回退。

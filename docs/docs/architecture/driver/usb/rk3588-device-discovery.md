@@ -97,7 +97,7 @@ flowchart TD
 
 `src/host.rs` 的 `USBHost::open_device()` 请求后端取得设备对象，再初始化面向调用者的 `Device`。描述符快照用于识别设备，不拥有任意重开次数的硬件控制权。
 
-StarryOS 的 `kernels/starryos/kernel/src/pseudofs/usbfs/manager.rs` 组织主机与设备管理，`tree.rs` 保存对外树结构，`irq.rs` 连接事件处理。Linux 用户态 USBFS 行为在系统层实现，不属于 DWC3 PHY 初始化。
+Starry 的 `kernels/starry/src/pseudofs/usbfs/manager.rs` 组织主机与设备管理，`tree.rs` 保存对外树结构，`irq.rs` 连接事件处理。Linux 用户态 USBFS 行为在系统层实现，不属于 DWC3 PHY 初始化。
 
 ### 4.2 断开与故障定位
 

@@ -1,0 +1,9 @@
+# Starry benchmark apps skipped by default app discovery. Nightly benchmarks
+# run only when explicitly selected as `-t benchmark/<case>`; listing them here
+# also keeps them out of the default `starry app list` output.
+tests/benchmarks/starry/orangepi-5-plus-uvc
+tests/benchmarks/starry/orangepi-5-plus-uvc-rknn
+tests/benchmarks/starry/aka00-tennis-yolo
+tests/benchmarks/starry/qemu/ltp-hackbench
+tests/benchmarks/starry/qemu/ltp-netstress
+tests/benchmarks/starry/sysbench

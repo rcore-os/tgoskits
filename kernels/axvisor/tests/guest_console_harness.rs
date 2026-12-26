@@ -2,7 +2,8 @@
 
 #![allow(
     dead_code,
-    reason = "the harness compiles the complete production module but tests its private state machine"
+    reason = "the harness compiles the complete production module but tests its private state \
+              machine"
 )]
 
 pub(crate) mod host {

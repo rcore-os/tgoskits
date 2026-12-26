@@ -12,7 +12,7 @@ phys_cpu_ids = [0x400]
 cmdline = 'root=/dev/vda rootfstype=ext4 earlycon=uart8250,mmio32,0xfeb50000 rw init=/bin/sh HOME=/root USER=root HOSTNAME=starry -- -c "cd /root; export PS1=$USER@$HOSTNAME:~#; exec /usr/bin/setsid --fork --wait --ctty /bin/sh -i"'
 entry_point = 0x4008_0000
 kernel_load_addr = 0x4008_0000
-kernel_path = "/guest/robot-real-starry-zephyr/starryos.bin"
+kernel_path = "/guest/robot-real-starry-zephyr/starry.bin"
 dtb_load_addr = 0x4000_0000
 
 memory_regions = [

@@ -88,7 +88,7 @@ pub(crate) fn inspect(ws: &Workspace, preset: &str) -> Result<Value> {
     };
     let mut catalog = json!({"preset": preset, "target": target, "status": "configured"});
     let mut tests = Vec::new();
-    let base = ws.root.join("test-suit/starryos/board").join(preset);
+    let base = ws.root.join("tests/system/starry/board").join(preset);
     if base.is_dir() {
         for dir in children(&base)?.into_iter().filter(|d| d.is_dir()) {
             let name = dir.file_name().context("无效测试目录")?.to_string_lossy();
@@ -113,10 +113,10 @@ pub(crate) fn inspect(ws: &Workspace, preset: &str) -> Result<Value> {
                 }));
                 if name == "uvc-v4l2" {
                     for build in &builds {
-                        if fs::read_to_string(ws.root.join(build))?.contains("starryos/uvc") {
+                        if fs::read_to_string(ws.root.join(build))?.contains("starry/uvc") {
                             catalog["uvc"] = json!({
                                 "route": "R0",
-                                "feature": "starryos/uvc",
+                                "feature": "starry/uvc",
                                 "evidence": config,
                                 "device_verified": false
                             });

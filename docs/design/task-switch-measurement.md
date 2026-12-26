@@ -2,7 +2,7 @@
 
 ## 1. 测量对象
 
-测量对象是 AxVisor 上 ArceOS 客户机的任务切换。`apps/arceos/task-switch` 的 `bench_switch()` 测量主任务与 peer 的 yield 往返，`virtualization/axvm/tests/task_switch.rs` 负责客户机生命周期和输出完整性；这与宿主 vCPU 的调度切换不是同一个指标。
+测量对象是 AxVisor 上 ArceOS 客户机的任务切换。`apps/arceos/task-switch` 的 `bench_switch()` 测量主任务与 peer 的 yield 往返，`components/virtualization/axvm/tests/task_switch.rs` 负责客户机生命周期和输出完整性；这与宿主 vCPU 的调度切换不是同一个指标。
 
 ### 1.1 工作量与单位
 
@@ -38,7 +38,7 @@
 
 本应用使用真实 Rust 标准库，`std::thread::yield_now()` 经 `ax_std::os::libc_compat::sched_yield()`、`ax_posix_api::sys_sched_yield()` 进入调度器，并非直接调用 mini-std 的线程入口。编译器生成的聚合值转移也会调用同一兼容层导出的 `memcpy()`，因此内存复制属于客户机执行路径的一部分。
 
-内存复制由 `compat/ax-std/src/os/libc_compat.rs::memcpy()` 负责，而不是调度器。其既有 C ABI、返回目标地址、不重叠内存复制语义和任意字节对齐输入保持不变；不创建新的公共 API、不分配内存、不改变锁或任务状态。复制必须允许源对象包含未初始化 padding，不把原始存储解释成已经初始化的整数或引用；任何宽标量访问都要求已证明的源、目标对齐与完整长度，不越界读取或写入。零长度不访问内存。不同对齐关系继续使用合法的窄访问，不能通过关闭严格对齐、开启内核 SIMD 或访问 MMIO 获得收益。
+内存复制由 `components/compat/ax-std/src/os/libc_compat.rs::memcpy()` 负责，而不是调度器。其既有 C ABI、返回目标地址、不重叠内存复制语义和任意字节对齐输入保持不变；不创建新的公共 API、不分配内存、不改变锁或任务状态。复制必须允许源对象包含未初始化 padding，不把原始存储解释成已经初始化的整数或引用；任何宽标量访问都要求已证明的源、目标对齐与完整长度，不越界读取或写入。零长度不访问内存。不同对齐关系继续使用合法的窄访问，不能通过关闭严格对齐、开启内核 SIMD 或访问 MMIO 获得收益。
 
 Linux v7.1 的 `lib/string.c` 定义正常内存复制契约，`arch/arm64/lib/memcpy.S` 以标量批量转移避免逐字节循环。后者依赖普通内存未对齐访问的实现选择不能直接用于本项目 MMU 前的严格对齐路径。此处复用现有兼容层边界，以符合 Rust 原始存储规则的标量访问实现同一契约；不照搬 Linux 的未对齐访问，也不调整调度算法。
 
@@ -76,16 +76,16 @@ Linux v7.1 `drivers/gpio/gpio-rockchip.c` 的 `rockchip_gpio_writel_bit()` 对 V
 
 ### 3.2 基准入口
 
-`benchmarks/axvisor/board-orangepi-5-plus/task-switch/` 维护持续集成性能入口。其 `guest-build.toml`、`task-switch.toml` 与应用入口保持相同的工作量、客户机构建参数和测量语义；板卡类型及相对资源路径按基准场景配置，不从服务名称推断硬件兼容性。
+`tests/benchmarks/axvisor/board-orangepi-5-plus/task-switch/` 维护持续集成性能入口。其 `guest-build.toml`、`task-switch.toml` 与应用入口保持相同的工作量、客户机构建参数和测量语义；板卡类型及相对资源路径按基准场景配置，不从服务名称推断硬件兼容性。
 
 ### 3.3 专用时延配置
 
-`benchmarks/axvisor/board-orangepi-5-plus/task-switch/latency/` 提供独立宿主和客户机构建，用于复现实板短窗口的 FIFO 切换峰值。两份构建都显式选择 `task-switch-latency` 并把 `runtime.scheduler_tick_ms` 设为 60000。设备与任务的一次性定时器仍由原有 clockevent 管理。该周期也影响常规任务的调度与均衡，因此配置只用于固定到 A76 的单 vCPU 基准。
+`tests/benchmarks/axvisor/board-orangepi-5-plus/task-switch/latency/` 提供独立宿主和客户机构建，用于复现实板短窗口的 FIFO 切换峰值。两份构建都显式选择 `task-switch-latency` 并把 `runtime.scheduler_tick_ms` 设为 60000。设备与任务的一次性定时器仍由原有 clockevent 管理。该周期也影响常规任务的调度与均衡，因此配置只用于固定到 A76 的单 vCPU 基准。
 
 从仓库根目录执行以下命令。主线配置的镜像与完整 30 轮用例仍可按上一节运行。
 
 ```bash
-profile=benchmarks/axvisor/board-orangepi-5-plus/task-switch/latency
+profile=tests/benchmarks/axvisor/board-orangepi-5-plus/task-switch/latency
 cargo xtask ktest board -p axvm --test task_switch -b orangepi-5-plus \
   --config "$profile/host.toml" --board-config "$profile/run.toml"
 ```

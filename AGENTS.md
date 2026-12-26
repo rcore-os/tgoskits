@@ -7,7 +7,7 @@
 - 仓库中的 Python 脚本统一使用 `python3` 运行；系统自带的 `python` 是 Python 2。
 - 使用仓库固定的 Rust 2024 夜间工具链和 `rustfmt` 配置作为格式化事实来源。
 - 可复用的内核、组件、内存、虚拟化和可移植驱动软件包优先使用 `#![no_std]`；只有软件包边界确实需要时才增加 `alloc`、`std` 或受功能开关控制的支持。
-- 软件包和模块边界应与 TGOSKits 分层一致：可复用逻辑放在 `components/`、`drivers/`、`memory/` 或 `virtualization/`，操作系统适配代码放在使用它的 ArceOS、StarryOS、Axvisor 或平台层附近。
+- 软件包和模块边界应与 TGOSKits 分层一致：可复用逻辑放在 `components/` 的相应分组或 `drivers/`，操作系统适配代码放在使用它的 ArceOS、Starry、Axvisor 或平台层附近。
 - `axbuild` 必须作为可独立发布、可由外部项目正常依赖的宿主工具库维护，其编译不得要求 TGOSKits 源码树或调用方私有目录存在。仓库专用测试组织与策略通过显式声明或仓库适配提供；包边界及验收遵循 [独立宿主工具库](.agents/skills/rust-api-design/references/modules-and-dependencies.md#13-独立宿主工具库)。
 - 公共接口和共享代码中的注释使用英文；面向项目的文档、拉取请求、议题、审查回复和讨论使用中文说明技术逻辑，命令、路径、代码标识符和标准正式名称可以保留原文。
 - 判断项目技能是否适用时以行为语义为准，不以文件路径、拉取请求标题或作者声明代替判断。上下文被压缩或无法确信仍完整记得适用技能时，继续前重新读取相应技能。
@@ -24,13 +24,13 @@
 
 - 按实际改动选择能覆盖受影响行为、功能组合和目标的验证，完成本节及适用技能要求的检查。检查通过后，仅在新增改动、失败或未解决风险需要时扩大或重复验证；纯文档或技能说明修改只检查差异、引用及适用的文档或技能校验，不运行 Rust 构建和测试。
 - 修改 Rust 代码后使用项目适配的 `cargo xtask clippy` 检查受影响的软件包及功能组合。未提交的改动使用 `cargo xtask clippy --package <软件包>`；`cargo xtask clippy --since <引用>` 只选择相对引用已提交的差异，使用前须确认本次改动已提交且选中受影响软件包。只有改动范围确实涉及全工作区时才使用 `cargo xtask clippy` 或 `cargo xtask clippy --all`，不得用原生 `cargo clippy` 命令代替。
-- 改动需要标准库测试证明行为时，使用 `cargo xtask test --since <引用>` 验证受影响的软件包，并确认本次改动已提交且相应软件包被选中。直接修改 `scripts/test/std_crates.csv` 白名单时，白名单路径本身不会被 `--since` 选中；按 `update-std-tests` 验证变更条目。该入口不支持按软件包选择，不得用原生 `cargo test` 命令代替。
+- 改动需要标准库测试证明行为时，使用 `cargo xtask test --since <引用>` 验证受影响的软件包，并确认本次改动已提交且相应软件包被选中。直接修改 `tools/ci/std_crates.csv` 白名单时，白名单路径本身不会被 `--since` 选中；按 `update-std-tests` 验证变更条目。该入口不支持按软件包选择，不得用原生 `cargo test` 命令代替。
 - 不得通过增加 `allow` 属性来回避静态检查警告；除非用户明确要求，否则应修复根因。
 - 编辑 Rust 代码后运行 `cargo fmt`。
 - 测试设计、必要性、去重和 Rust 测试布局统一遵循 `test-quality` 技能。以最少且充分的测试证明完整通用功能；新增配置、参数取值、平台实例或历史问题不自动要求新增测试。
 - 新增用例先确认所属语义契约及现有 suite，默认复用既有 CI 检查和启动批次；应用专属检查与性能测量不得进入主 CI。涉及共享可变资源时，明确所有权、失败清理和状态恢复，按 `test-quality` 验证重复及相邻用例顺序独立性。
 - 修复错误时，优先复用已有通用功能测试，必要时增强其判定；只有缺少独立行为证明时才新增。先确认同一测试在错误实现上必然失败，再实现或恢复修复，最后验证通过。不得只依赖修复后的证明、概率性复现程序或放宽后的测试。
-- 构建、测试或运行 ArceOS、StarryOS 和 Axvisor 时，使用 `cargo xtask` 命令族，不直接使用 `cargo build`、`cargo test` 或 `cargo run`。
+- 构建、测试或运行 ArceOS、Starry 和 Axvisor 时，使用 `cargo xtask` 命令族，不直接使用 `cargo build`、`cargo test` 或 `cargo run`。
 - 只有项目任务工具没有相应入口且任务明确需要特殊配置时，才检查 `xtask` 实现并使用原生 Cargo 命令手工匹配参数；不得把任务工具内部调用的原生命令当作项目验证入口。
 - 解决变基或合并冲突时，不得手工合并发生冲突的 `Cargo.lock` 内容。先解决其他冲突，再用 Cargo 重新生成 `Cargo.lock` 并验证生成的锁文件。
 

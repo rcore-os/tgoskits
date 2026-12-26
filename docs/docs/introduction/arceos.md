@@ -27,11 +27,11 @@ flowchart TD
 
 ### 1.2 运行时
 
-`ax-runtime` 的 `rust_main()` 初始化调度、中断和设备，再进入应用入口。它按 `fs` 和 `net` feature 装配 `fs/ax-fs-ng` 与 `net/ax-net`。StarryOS 和 Axvisor 也使用这套运行时初始化基础。 [ArceOS 架构](../architecture/arceos/overview.md)
+`ax-runtime` 的 `rust_main()` 初始化调度、中断和设备，再进入应用入口。它按 `fs` 和 `net` feature 装配 `components/fs/ax-fs-ng` 与 `components/net/ax-net`。Starry 和 Axvisor 也使用这套运行时初始化基础。 [ArceOS 架构](../architecture/arceos/overview.md)
 
 ## 2. 架构与平台
 
-`scripts/axbuild/src/arceos/config/presets/` 提供目标和默认应用选择，`platforms/examples/axplat-dyn/arceos/configs/qemu/` 中的 TOML 决定模拟器参数、启动方式和运行设备。更换应用时可以用 `--package` 指定同一平台上的其他包。
+`tools/axbuild/src/arceos/config/presets/` 提供目标和默认应用选择，`platforms/axplat-dyn/boards/qemu-<arch>/arceos/` 中的 TOML 决定模拟器参数、启动方式和运行设备。更换应用时可以用 `--package` 指定同一平台上的其他包。
 
 ### 2.1 QEMU
 
@@ -55,4 +55,4 @@ cargo xtask arceos qemu
 
 ### 2.2 实体板卡
 
-`cargo xtask arceos test board --list` 列出从 `test-suit/arceos/` 下各测试分组发现的用例。OrangePi 5 Plus 通过 `board-orangepi-5-plus/suite.toml` 声明内核态和用户态 PMU 测试批次，龙芯 3A6000 LL 则在 `board-loongson-3a6000-ll/http-boot/` 中以板卡配置验证 `axloader` 加载 ArceOS。常规板卡预设由 `config ls` 列出，运行配置位于 `platforms/examples/axplat-dyn/arceos/configs/`。 [ArceOS 测试](../build/arceos/test.md)
+`cargo xtask arceos test board --list` 列出从 `tests/system/arceos/` 下各测试分组发现的用例。OrangePi 5 Plus 通过 `board-orangepi-5-plus/suite.toml` 声明内核态和用户态 PMU 测试批次，龙芯 3A6000 LL 则在 `board-loongson-3a6000-ll/http-boot/` 中以板卡配置验证 `axloader` 加载 ArceOS。常规板卡预设由 `config ls` 列出，运行配置位于 `platforms/axplat-dyn/bin/arceos/configs/`。 [ArceOS 测试](../build/arceos/test.md)

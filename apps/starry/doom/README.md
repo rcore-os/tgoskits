@@ -1,6 +1,6 @@
 # doomgeneric Wayland 集成测试
 
-在 StarryOS 上运行 Weston (DRM backend + GL/llvmpipe 渲染器) 作为 Wayland
+在 Starry 上运行 Weston (DRM backend + GL/llvmpipe 渲染器) 作为 Wayland
 compositor，然后通过 doomgeneric (SDL2 Wayland 输出) 运行 Doom 游戏，
 验证从内核 DRM 到用户态渲染的全链路连通性。
 
@@ -78,7 +78,7 @@ cargo xtask starry app qemu -t doom --arch x86_64
 ```
 
 这会依次：
-- 构建 StarryOS 内核（含 DRM display + PRIME dma-buf 支持）
+- 构建 Starry 内核（含 DRM display + PRIME dma-buf 支持）
 - 运行 `prebuild.sh` 构建 rootfs overlay（安装 Alpine 包、编译 doomgeneric、复制运行时库、复制 Freedoom WAD）
 - 启动 QEMU（virtio-gpu-pci，VNC :0，4 核 2G，214x120 分辨率，TCG 加速）
 - 等待测试结果（QEMU 进程超时 180 秒）

@@ -914,7 +914,7 @@ fn generate_flamegraph(
             .with_context(|| format!("failed to create {}", svg_path.display()))?;
         let mut opts = inferno::flamegraph::Options::default();
         opts.count_name = "samples".to_string();
-        opts.title = "StarryOS qperf Flame Graph".to_string();
+        opts.title = "Starry qperf Flame Graph".to_string();
         opts.image_width = Some(3200);
         opts.frame_height = 24;
         opts.font_size = 13;

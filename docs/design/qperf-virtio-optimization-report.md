@@ -1,8 +1,8 @@
-# 基于 qperf 的 StarryOS VirtIO 性能优化报告
+# 基于 qperf 的 Starry VirtIO 性能优化报告
 
 ## 1. 引言
 
-本报告研究如何利用 qperf（QEMU TCG 插件式性能分析器）对 StarryOS 的 VirtIO 子系统（vsock、net、blk）进行非侵入式热点分析，并参考 x-kernel 项目的 VSOCK TX 性能优化经验，探讨 StarryOS 中的具体优化机会。
+本报告研究如何利用 qperf（QEMU TCG 插件式性能分析器）对 Starry 的 VirtIO 子系统（vsock、net、blk）进行非侵入式热点分析，并参考 x-kernel 项目的 VSOCK TX 性能优化经验，探讨 Starry 中的具体优化机会。
 
 ### 1.1 x-kernel 优化回顾
 
@@ -38,7 +38,7 @@ qperf 作为 QEMU TCG 插件运行，具有以下独特优势：
 │                   QEMU (TCG)                     │
 │  ┌───────────┐    ┌──────────────────────────┐   │
 │  │ Guest OS  │    │    qperf Plugin (libqperf.so)   │
-│  │ (StarryOS)│───>│  TB 级回调 → 采样 IP+栈帧 │   │
+│  │ (Starry)│───>│  TB 级回调 → 采样 IP+栈帧 │   │
 │  │  .text    │    │  → bounded channel → writer│   │
 │  └───────────┘    └──────────────┬───────────┘   │
 └──────────────────────────────────┼───────────────┘
@@ -67,7 +67,7 @@ qperf 作为 QEMU TCG 插件运行，具有以下独特优势：
 
 ## 3. VirtIO 子系统锁竞争分析
 
-通过代码审查，StarryOS 的 VirtIO 子系统存在以下锁竞争热点：
+通过代码审查，Starry 的 VirtIO 子系统存在以下锁竞争热点：
 
 ### 3.1 VSOCK — 最高竞争风险
 
@@ -76,7 +76,7 @@ VSOCK 路径有三层锁嵌套，是所有 VirtIO 设备中锁竞争最严重的
 #### 3.1.1 全局设备锁
 
 ```rust
-// net/ax-net/src/device/vsock.rs
+// components/net/ax-net/src/device/vsock.rs
 static VSOCK_DEVICE: Mutex<Option<AxVsockDevice>> = Mutex::new(None);
 static PENDING_EVENTS: Mutex<VecDeque<VsockDriverEvent>> = Mutex::new(VecDeque::new());
 ```
@@ -86,7 +86,7 @@ static PENDING_EVENTS: Mutex<VecDeque<VsockDriverEvent>> = Mutex::new(VecDeque::
 #### 3.1.2 全局连接管理器锁
 
 ```rust
-// net/ax-net/src/vsock/connection_manager.rs
+// components/net/ax-net/src/vsock/connection_manager.rs
 pub static VSOCK_CONN_MANAGER: Mutex<VsockConnectionManager> = ...;
 ```
 
@@ -166,14 +166,14 @@ qperf 采样的是整个内核 .text 段，热点分析的效果取决于运行�
 
 #### 4.2.1 VSOCK 性能分析
 
-在 StarryOS shell 中运行 VSOCK 吞吐测试：
+在 Starry shell 中运行 VSOCK 吞吐测试：
 
 ```bash
 # 步骤 1: 启动 qperf 采样（一个终端）
 cargo starry perf --arch riscv64 --timeout 60 --freq 199 --format all \
   --out target/qperf/vsock-throughput
 
-# 步骤 2: 在 StarryOS shell 中运行 vsock 负载（另一个终端或 --shell-init-cmd）
+# 步骤 2: 在 Starry shell 中运行 vsock 负载（另一个终端或 --shell-init-cmd）
 # 例如：发送大量数据通过 vsock 连接
 dd if=/dev/zero bs=1M count=100 | vsock-send <cid> <port>
 ```
@@ -192,7 +192,7 @@ dd if=/dev/zero bs=1M count=100 | vsock-send <cid> <port>
 cargo starry perf --arch riscv64 --timeout 60 --freq 199 --format all \
   --out target/qperf/net-throughput
 
-# 在 StarryOS 中触发网络流量
+# 在 Starry 中触发网络流量
 # iperf3、wget、或自定义 TCP 吞吐测试
 ```
 
@@ -209,7 +209,7 @@ cargo starry perf --arch riscv64 --timeout 60 --freq 199 --format all \
 cargo starry perf --arch riscv64 --timeout 60 --freq 199 --format all \
   --out target/qperf/blk-throughput
 
-# 在 StarryOS 中触发块 I/O
+# 在 Starry 中触发块 I/O
 dd if=/dev/vda of=/dev/null bs=4k count=10000
 ```
 
@@ -378,7 +378,7 @@ qperf-analyzer diff --baseline <folded1> --compare <folded2>
 
 ## 8. 结论
 
-qperf 作为非侵入式 TCG 插件性能分析器，为 StarryOS VirtIO 性能优化提供了以下关键能力：
+qperf 作为非侵入式 TCG 插件性能分析器，为 Starry VirtIO 性能优化提供了以下关键能力：
 
 1. **热点发现**：无需修改内核代码，即可发现 VirtIO 路径中的高占用函数。地址范围过滤确保采样集中在内核空间，排除 OpenSBI 干扰。
 
@@ -388,4 +388,4 @@ qperf 作为非侵入式 TCG 插件性能分析器，为 StarryOS VirtIO 性能�
 
 4. **与手动探针互补**：qperf 用于快速发现瓶颈（回答"哪里慢"），手动计时代码用于精确定量（回答"慢多少"）。两者结合构成完整的性能优化工作流。
 
-参考 x-kernel 的经验（VSOCK TX 从 5 MB/s 到 42 MB/s），StarryOS 的 VSOCK 全局锁拆分和异步 credit 更新预计可带来数倍的性能提升。建议按 P0 → P1 → P2 优先级逐步实施，每次优化后使用 qperf 验证效果。
+参考 x-kernel 的经验（VSOCK TX 从 5 MB/s 到 42 MB/s），Starry 的 VSOCK 全局锁拆分和异步 credit 更新预计可带来数倍的性能提升。建议按 P0 → P1 → P2 优先级逐步实施，每次优化后使用 qperf 验证效果。

@@ -8,13 +8,13 @@
     "preset": "orangepi-5-plus",
     "identity": "设计样例 · Orange Pi 5 Plus / RK3588 · 假想 USB 转串口外设，芯片型号及修订待确认"
   },
-  "goal": "从 StarryOS 用户态经目标 USB 转串口设备完成双向收发。以独立回环夹具核对数据，板载调试串口另行记录启动日志。",
+  "goal": "从 Starry 用户态经目标 USB 转串口设备完成双向收发。以独立回环夹具核对数据，板载调试串口另行记录启动日志。",
   "routes": ["R0", "R1"],
   "facts": [
     {
       "id": "board-preset",
       "status": "supported",
-      "source": "tgoskits@e5ae3f32 · scripts/axbuild/src/starry/config/presets/orangepi_5_plus.rs 声明了板级预设和 USB 控制器相关特性，实机能力待测。"
+      "source": "tgoskits@e5ae3f32 · tools/axbuild/src/starry/config/presets/orangepi_5_plus.rs 声明了板级预设和 USB 控制器相关特性，实机能力待测。"
     },
     {
       "id": "usb-identity",
@@ -49,7 +49,7 @@
     },
     {
       "id": "integrate",
-      "title": "复用驱动或补齐协议并接入 StarryOS",
+      "title": "复用驱动或补齐协议并接入 Starry",
       "needs": ["match"],
       "requires": ["usb-identity", "protocol"],
       "acceptance": "R0 仅补配置。R1 将可移植协议逻辑与 OS 绑定分离，核对短传输和断开处理。提供定向测试、配置和镜像摘要。"
@@ -66,7 +66,7 @@
       "title": "验证用户态读写与重新连接",
       "needs": ["loopback"],
       "requires": ["fixture"],
-      "acceptance": "在同一实机镜像下，StarryOS 用户进程关闭本地回显与行转换后收发 4096 字节已知序列，逐字节比对夹具记录。断开时旧句柄报告设备失效，重连并重新打开后复测通过，归档绑定、日志和清理结果。"
+      "acceptance": "在同一实机镜像下，Starry 用户进程关闭本地回显与行转换后收发 4096 字节已知序列，逐字节比对夹具记录。断开时旧句柄报告设备失效，重连并重新打开后复测通过，归档绑定、日志和清理结果。"
     }
   ]
 }

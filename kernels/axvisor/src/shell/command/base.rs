@@ -12,27 +12,30 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeMap;
-use std::fs::{self, File, FileType};
 #[cfg(target_os = "none")]
 use std::fs::{FileTypeExt, PermissionsExt};
-use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::string::{String, ToString};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, FileType},
+    io::{self, Read, Write},
+    string::{String, ToString},
+};
 
-use super::HISTORY_USAGE;
-use crate::shell::command::{CommandNode, FlagDef, OptionDef, ParsedCommand};
 use axvisor::shell_fs::{
     CopyMode, RemoveOptions, collect_directory_entry_names, copy_operands, copy_path,
     move_file_or_dir, path_basename, remove_path, touch_file,
 };
 
+use super::HISTORY_USAGE;
+use crate::shell::command::{CommandNode, FlagDef, OptionDef, ParsedCommand};
+
 macro_rules! print_err {
-    ($cmd: literal, $msg: expr) => {
+    ($cmd:literal, $msg:expr) => {
         println!("{}: {}", $cmd, $msg);
     };
-    ($cmd: literal, $arg: expr, $err: expr) => {
+    ($cmd:literal, $arg:expr, $err:expr) => {
         println!("{}: {}: {}", $cmd, $arg, $err);
     };
 }

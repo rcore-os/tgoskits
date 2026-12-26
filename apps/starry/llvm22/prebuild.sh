@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # prebuild.sh - provision the musl-native LLVM 22 toolchain (lli / llc / opt / clang / clang++ /
 # lld / llvm-as / llvm-dis / llvm-config / FileCheck / llvm-link / llvm-nm / llvm-objdump /
-# llvm-ar) and stage the exact-assertion carpet for StarryOS.
+# llvm-ar) and stage the exact-assertion carpet for Starry.
 #
 # Portable, reproducible model (mirrors the merged python-lang / python-net / py-sci apps):
 # extract the base Alpine rootfs into a staging tree, point apk at Alpine edge (llvm22 22.1.x

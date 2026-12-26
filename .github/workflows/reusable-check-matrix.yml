@@ -9,7 +9,7 @@ on:
         type: string
         default: ""
       matrix_json:
-        description: JSON matrix emitted by scripts/test/ci_plan.py.
+        description: JSON matrix emitted by tools/ci/ci_plan.py.
         required: true
         type: string
       fail_fast:
@@ -206,7 +206,7 @@ jobs:
           CHECK_NAME: ${{ matrix.name }}
         run: |
           set -euo pipefail
-          python3 scripts/test/ci_perf_report.py \
+          python3 tools/ci/ci_perf_report.py \
             --check-id "${CHECK_ID}" \
             --check-name "${CHECK_NAME}" \
             --log "${RUNNER_TEMP}/reusable-command.log" \

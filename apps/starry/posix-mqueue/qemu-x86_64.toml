@@ -1,4 +1,4 @@
-# posix-mqueue x86_64 - POSIX message queue (mq_*) carpet on StarryOS.
+# posix-mqueue x86_64 - POSIX message queue (mq_*) carpet on Starry.
 # All test binaries are static musl, injected into the managed Alpine rootfs overlay
 # by prebuild.sh.
 args = [

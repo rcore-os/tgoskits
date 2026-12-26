@@ -1,5 +1,5 @@
 #!/bin/sh
-# run-nweb.sh — on-target gate for the StarryOS node-web framework carpet.
+# run-nweb.sh — on-target gate for the Starry node-web framework carpet.
 # Industrial-grade carpets for pug (template engine), express (web framework over IPv4
 # loopback) and Kotlin/JS (host-precompiled module run on node). Each carpet self-checks
 # (XXX_RESULT ok=N fail=0 then XXX_DONE); TEST PASSED only when every module passes.

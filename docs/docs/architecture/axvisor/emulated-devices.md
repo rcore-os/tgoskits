@@ -7,7 +7,7 @@ sidebar_label: "模拟设备"
 
 Axvisor 的模拟设备由 Hypervisor 在软件中实现，客户机通过 MMIO、x86 Port I/O 或架构系统寄存器访问这些设备。用户配置描述稳定 ID、model 名和设备语义参数；串口 model 允许专有的固定 `address`，最终地址、中断、MSI、host IRQ 与固件 identity 由设备图统一规划。
 
-这套框架主要分布在 `virtualization/axdevice_base`、`virtualization/axdevice`、`virtualization/axvmconfig` 和 `virtualization/axvm` 中。本文以现有代码为准，说明配置解析、设备型号注册、设备图构建、资源规划、运行时注册、访问分派、直接内存访问授权、中断连接、固件生成以及各架构现有设备实现。架构能力与设备能力为什么采用不同的分层方法，见[《AxVM 分层能力接口设计》](https://github.com/rcore-os/tgoskits/blob/dev/docs/design/axvm-capability-layering.md)。
+这套框架主要分布在 `components/virtualization/axdevice_base`、`components/virtualization/axdevice`、`components/virtualization/axvmconfig` 和 `components/virtualization/axvm` 中。本文以现有代码为准，说明配置解析、设备型号注册、设备图构建、资源规划、运行时注册、访问分派、直接内存访问授权、中断连接、固件生成以及各架构现有设备实现。架构能力与设备能力为什么采用不同的分层方法，见[《AxVM 分层能力接口设计》](https://github.com/rcore-os/tgoskits/blob/dev/docs/design/axvm-capability-layering.md)。
 
 设备体系不因架构接口重构而机械拆分。同一设备模型必须先声明命名资源，再消费由同一计划签发的资源完成构建；资源需求、申请方式、节点种类和解析后资源表示规划状态与所有权，适合使用封闭数据类型。设备访问、轮询、中断控制和生命周期等“能做什么”才使用可选能力接口。这个边界保证设备主线继续保持“设备图解析 → 一次性资源申请 → 原子注册 → 封存运行期”，也保留原有失败回滚语义。
 
@@ -21,18 +21,18 @@ Axvisor 的模拟设备由 Hypervisor 在软件中实现，客户机通过 MMIO�
 
 | 位置 | 主要内容 | 运行阶段 |
 | --- | --- | --- |
-| `virtualization/axdevice_base/src/lib.rs` | `Device`、`DeviceAccess`、`DeviceContext`、`GuestMemoryAccess`、`Resource`、grant、IRQ 与 MSI 基础接口 | 注册与访问热路径 |
-| `virtualization/axdevice/src/model.rs` | `DeviceModel`、`DeviceFirmwareSpec` | 设备声明与构建 |
-| `virtualization/axdevice/src/graph/*` | `DeviceNodeSpec`、`DeviceGraphBuilder`、`ResolvedDeviceGraph` | VM prepare |
-| `virtualization/axdevice/src/resources/*` | `DeviceRequirements`、`ResourcePools`、`VmResourcePlanner`、claim/lease | 资源规划与构建校验 |
-| `virtualization/axdevice/src/device.rs` | `DeviceRuntime`、资源索引、总线分派、grant 校验 | VM prepare 与 VM-exit |
-| `virtualization/axdevice/src/registration.rs` | `DeviceBundle`、pollable、DMA pollable、lifecycle、interrupt-controller 能力 | 设备构建与 VM 生命周期 |
-| `virtualization/axdevice/src/fw_cfg/*`、`serial/*`、`x86/*` | 通用和 x86 设备实现 | 设备构建与访问 |
-| `virtualization/axvmconfig/src/lib.rs` | `GuestDevices`、`VirtualDeviceRequest` 配置入口 | TOML 解析 |
-| `virtualization/axvm/src/configured*` | 空 `ConfiguredDeviceCatalog`、显式注册与 configured device 构造 | 配置请求转设备图节点 |
-| `virtualization/axvm/src/configured/devices/*` | ivshmem PCI 端点、virtio-blk、virtio-net model 与 runtime glue | 配置实例化、设备构建与访问 |
-| `virtualization/axvm/src/vm/prepare/device_plan/*` | 设备图合成、guest RAM 保留、host passthrough 节点、资源池接入 | VM prepare |
-| `virtualization/axvm/src/arch/*` | 架构默认节点、资源池、固件 plan、VM-exit 接入 | VM prepare 与 vCPU 运行期 |
+| `components/virtualization/axdevice_base/src/lib.rs` | `Device`、`DeviceAccess`、`DeviceContext`、`GuestMemoryAccess`、`Resource`、grant、IRQ 与 MSI 基础接口 | 注册与访问热路径 |
+| `components/virtualization/axdevice/src/model.rs` | `DeviceModel`、`DeviceFirmwareSpec` | 设备声明与构建 |
+| `components/virtualization/axdevice/src/graph/*` | `DeviceNodeSpec`、`DeviceGraphBuilder`、`ResolvedDeviceGraph` | VM prepare |
+| `components/virtualization/axdevice/src/resources/*` | `DeviceRequirements`、`ResourcePools`、`VmResourcePlanner`、claim/lease | 资源规划与构建校验 |
+| `components/virtualization/axdevice/src/device.rs` | `DeviceRuntime`、资源索引、总线分派、grant 校验 | VM prepare 与 VM-exit |
+| `components/virtualization/axdevice/src/registration.rs` | `DeviceBundle`、pollable、DMA pollable、lifecycle、interrupt-controller 能力 | 设备构建与 VM 生命周期 |
+| `components/virtualization/axdevice/src/fw_cfg/*`、`serial/*`、`x86/*` | 通用和 x86 设备实现 | 设备构建与访问 |
+| `components/virtualization/axvmconfig/src/lib.rs` | `GuestDevices`、`VirtualDeviceRequest` 配置入口 | TOML 解析 |
+| `components/virtualization/axvm/src/configured*` | 空 `ConfiguredDeviceCatalog`、显式注册与 configured device 构造 | 配置请求转设备图节点 |
+| `components/virtualization/axvm/src/configured/devices/*` | ivshmem PCI 端点、virtio-blk、virtio-net model 与 runtime glue | 配置实例化、设备构建与访问 |
+| `components/virtualization/axvm/src/vm/prepare/device_plan/*` | 设备图合成、guest RAM 保留、host passthrough 节点、资源池接入 | VM prepare |
+| `components/virtualization/axvm/src/arch/*` | 架构默认节点、资源池、固件 plan、VM-exit 接入 | VM prepare 与 vCPU 运行期 |
 
 下图按 VM 边界划分各层职责。箭头表示构建期注入或运行时调用，不表示完整 Rust 依赖图。
 
@@ -566,7 +566,7 @@ reset 和 resume 按注册顺序执行，suspend 按逆序执行。pollable 去�
 
 ### 8.1 用户可配置设备
 
-设备选项由所属 model 解析。virtio-blk 的后端选项由 `virtualization/axvm/src/configured/devices/virtio_blk/options.rs` 中的 `parse_backend()` 校验，文件后端还通过 `image.rs` 中的 `inspect_file_image()` 检查已有镜像。
+设备选项由所属 model 解析。virtio-blk 的后端选项由 `components/virtualization/axvm/src/configured/devices/virtio_blk/options.rs` 中的 `parse_backend()` 校验，文件后端还通过 `image.rs` 中的 `inspect_file_image()` 检查已有镜像。
 
 | model | 构建结果 | 关键 options |
 | --- | --- | --- |
@@ -696,7 +696,7 @@ DMA 失败时应额外检查：设备是否注册了同一个 `DmaGrant`，本�
 
 ### 9.4 测试覆盖
 
-设备框架相关测试分布在 `virtualization/axdevice`、`virtualization/axdevice_base`、`virtualization/axvm` 和具体架构/设备 crate 中。测试重点覆盖如下。
+设备框架相关测试分布在 `components/virtualization/axdevice`、`components/virtualization/axdevice_base`、`components/virtualization/axvm` 和具体架构/设备 crate 中。测试重点覆盖如下。
 
 | 测试范围 | 代表性检查 |
 | --- | --- |

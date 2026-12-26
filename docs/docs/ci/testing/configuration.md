@@ -11,7 +11,7 @@ sidebar_label: "配置维护"
 
 `load_catalog()` 读取传入的清单列表，展开 profile 后执行字段、影响范围、artifact 和 suite 注册校验。主计划使用 `MAIN_PLAN_MANIFESTS`，它在 `MAIN_MANIFESTS` 之外附加 `starry-apps.toml`、`axvisor-nightly.toml` 与共享的 `benchmarks.toml`，以便把 `benchmarks/{arceos,axvisor,starry}/**`、`apps/arceos/component-bench/**` 和 AxVisor nightly suite 路径的改动路由到对应 check；这些 check 的 phase 与自动 nightly 语义不会让它们进入静态或常规测试矩阵。仅把新的 TOML 文件放进目录，不会自动进入 `MAIN_MANIFESTS`。跨 OS 的 UEFI/AxLoader 启动检查由 `boot.toml` 登记在 Workspace；原生 Starry 板测归 `starry.toml`。有意的跨 OS 机器人对照场景仍保留其联合 suite 注册。
 
-新增用例优先使用已有 suite 注册和发现机制，不新增 CI 行。相同 runner/profile 与影响域的命令可以合并，例如 AxVisor AArch64 的多个 QEMU 组共用一次调用，按 Cargo identity 复用构建，独立准备各运行环境；ArceOS CPU/driver 套件可与相同 runner 的普通套件同一行运行。KVM/LVZ、时序特殊、物理板卡等不同条件不能强行合并。主 CI 规划器拒绝仅由 `apps/` 或 `benchmarks/` 路径/包触发且没有系统目标的独立检查；应用专属检查和 benchmark host 检查归对应工作流，工具本身的回归仍属 Workspace。
+新增用例优先使用已有 suite 注册和发现机制，不新增 CI 行。相同 runner/profile 与影响域的命令可以合并，例如 AxVisor AArch64 的多个 QEMU 组共用一次调用，按 Cargo identity 复用构建，独立准备各运行环境；ArceOS CPU/driver 套件可与相同 runner 的普通套件同一行运行。KVM/LVZ、时序特殊、物理板卡等不同条件不能强行合并。主 CI 规划器拒绝仅由 `apps/` 或 `tests/benchmarks/` 路径/包触发且没有系统目标的独立检查；应用专属检查和 benchmark host 检查归对应工作流，工具本身的回归仍属 Workspace。
 
 新增成员时，说明现有契约与 suite 的缺口、独有失败信号、最小覆盖、资源 owner 和失败后的回滚。保留等价证据时优先复用启动：suite 建立共享 fixture，case 回滚自身资源。命名空间不能替代全局状态回滚；只有被测全局语义无法安全恢复或启动条件确实不兼容时才拆分启动。独立启动也不自动要求独立 CI 行。
 
@@ -63,9 +63,9 @@ arch = "x86_64"
 
 位于 `apps/axvisor/<组>/` 下、仅由人工发起的用例，可以在用例目录放置 `ci.toml`，内容为 `mode = "manual"`。该声明覆盖目录内的配置和用例文件。CI 优先按已有登记选择任务，只有未命中任何登记的路径才使用这项声明。手工运行仍使用原来的 AxVisor app 入口。
 
-ArceOS 的 QEMU 性能基准使用 `arceos-benchmark-qemu` 注册。`cases` 填写相对 `benchmarks/arceos` 的用例目录，`arch` 必须与目录内 `arceos-build.toml` 的 `target` 匹配。例如 `runtime-memory` 的命令是 `bash benchmarks/arceos/runtime-memory/benchmark.sh`，不会加入普通 PR 的运行矩阵。
+ArceOS 的 QEMU 性能基准使用 `arceos-benchmark-qemu` 注册。`cases` 填写相对 `tests/benchmarks/arceos` 的用例目录，`arch` 必须与目录内 `arceos-build.toml` 的 `target` 匹配。例如 `runtime-memory` 的命令是 `bash tests/benchmarks/arceos/runtime-memory/benchmark.sh`，不会加入普通 PR 的运行矩阵。
 
-Starry 的性能应用通过 `cargo xtask starry app ...` 运行，使用单独的 `starry-app-qemu` 和 `starry-app-board` 注册。此时 `cases` 填写相对 `benchmarks/starry` 的用例目录（例如 `block-rw-bench`、`qemu/ltp-hackbench`），命中该目录的 PR 改动会路由到注册它的性能 check；这些 check 只由基准工作流的定时或手动入口运行，PR 上解析为仅静态检查。
+Starry 的性能应用通过 `cargo xtask starry app ...` 运行，使用单独的 `starry-app-qemu` 和 `starry-app-board` 注册。此时 `cases` 填写相对 `tests/benchmarks/starry` 的用例目录（例如 `block-rw-bench`、`qemu/ltp-hackbench`），命中该目录的 PR 改动会路由到注册它的性能 check；这些 check 只由基准工作流的定时或手动入口运行，PR 上解析为仅静态检查。
 
 ArceOS 的板卡基准是 `apps/arceos` 下的实际应用，由应用自己的运行脚本执行，使用单独的 `arceos-app-board` 注册。此时 `cases` 填写相对 `apps/arceos` 的应用路径（例如 `component-bench`、`component-bench/board-orangepi-5-plus.toml`），既可以是目录也可以是单个配置或脚本文件，每条都必须已经存在。路由按最深命中路径决定：共享的应用目录选中所有声明它的基准 check，模式专属的板卡或构建配置只选中加载它的那一条 check。命中 `apps/arceos/component-bench` 的 PR 改动会保留在 CI 影响面统计中并进入套件路由；这些 check 同样只在基准工作流的定时或手动入口运行。
 
@@ -77,7 +77,7 @@ ArceOS 的板卡基准是 `apps/arceos` 下的实际应用，由应用自己的�
 2. 选择已有 profile；只有机器能力确实不同才新增 profile。
 3. 在所属 manifest 添加唯一 `id`、显示名称、命令及影响范围；需要精确 suite 路由时同步注册 `check.suite`。
 4. 核对 artifact、缓存、超时和凭据。主 CI 必须恰好有一个静态阶段的任务工具 producer，不能让新消费者引用不存在的 artifact。
-5. 修改路由逻辑时补充必要的能力回归，并使用 uv 自动发现运行 `scripts/test` 下的 CI 配置测试；不要为新增 case 添加固定名称或数量断言。
+5. 修改路由逻辑时补充必要的能力回归，并使用 uv 自动发现运行 `tools/ci` 下的 CI 配置测试；不要为新增 case 添加固定名称或数量断言。
 
 检查数量不是覆盖完整性的证明。一个新 case 即使能在本地运行，没有对应 CI suite 注册时仍可能在精确规划阶段失败；反过来，注册一个名称也不能代替真实测试入口。
 

@@ -1,7 +1,7 @@
 # python-net — Python web-framework carpet
 
 Industrial-grade, on-target test of a set of Python web / ASGI / GraphQL frameworks, run by
-**CPython 3.14** (musl-native) on StarryOS across all four architectures (x86_64 / aarch64 /
+**CPython 3.14** (musl-native) on Starry across all four architectures (x86_64 / aarch64 /
 riscv64 / loongarch64).
 
 Each module is a self-contained carpet that exercises one framework's public API surface

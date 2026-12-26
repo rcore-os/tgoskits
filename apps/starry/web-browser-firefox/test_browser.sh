@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-# Firefox-ESR (Gecko: SpiderMonkey + WebRender) on StarryOS, under a Weston
+# Firefox-ESR (Gecko: SpiderMonkey + WebRender) on Starry, under a Weston
 # compositor on the DRM backend, rendering the full https://www.4399.com/ page.
 # WEB_BROWSER_RENDERER picks the graphics path: pixman (the default) keeps Weston
 # and WebRender in software on a 2D virtio-gpu; gl sends both through virgl on a
@@ -258,7 +258,7 @@ fi
 export MOZ_ENABLE_WAYLAND=1
 export GDK_BACKEND=wayland
 # Firefox's WaylandProxy relays the compositor connection over an internal socket
-# using an op StarryOS returns ENOTSUP for ("ProxiedConnection ... Not supported").
+# using an op Starry returns ENOTSUP for ("ProxiedConnection ... Not supported").
 # Disable it so each process connects to Weston directly, like GTK/NetSurf does.
 export MOZ_DISABLE_WAYLAND_PROXY=1
 export WAYLAND_DISPLAY="$disp"

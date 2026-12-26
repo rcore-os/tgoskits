@@ -5,12 +5,11 @@ extern crate alloc;
 #[cfg(feature = "web")]
 use alloc::collections::BTreeSet;
 use alloc::{vec, vec::Vec};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use anyhow::{Context, Result};
-use anyhow::{anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use axvisor::builtin::BuiltinCatalog;
 use axvm::{StopReason, VMId, VmHandle, VmManager, VmOperation};
-use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::{
     backend::{GuestBackend, GuestConfig, GuestInfo, GuestOperation, StartupSelection},
@@ -114,8 +113,8 @@ impl AxvmManager {
         if let Some(owner) = axvm::native_power::host_native_power_policy().delegated_id() {
             if catalog.get(owner).is_none() {
                 bail!(
-                    "host bootarg axvisor.native_cpu_dvfs_owner={owner} does not name a builtin VM \
-                     configuration"
+                    "host bootarg axvisor.native_cpu_dvfs_owner={owner} does not name a builtin \
+                     VM configuration"
                 );
             }
             axvm::native_power::ensure_delegated_platform_supported()

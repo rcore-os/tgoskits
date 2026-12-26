@@ -515,7 +515,7 @@ mod tests {
     #[test]
     fn protected_clock_ids_guard_cpu_memory_and_console_consumers() {
         let bytes = include_bytes!(
-            "../../../../platforms/examples/axplat-dyn/axvisor/configs/board/orangepi-5-plus.dtb"
+            "../../../../platforms/axplat-dyn/boards/orangepi-5-plus/hardware/orangepi-5-plus.dtb"
         );
         let fdt = fdt_edit::Fdt::from_bytes(bytes).unwrap();
         let protocol_phandle = fdt

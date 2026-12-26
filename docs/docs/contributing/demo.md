@@ -2,7 +2,7 @@
 
 TGOSKits 的顶层 `examples/` 目录用于放置可运行的场景示例，而不是通用
 workspace 组件模板。系统级或组件级示例仍应优先放在对应子系统目录中，例如
-`apps/arceos/`、`components/*/examples/` 或 `test-suit/`。
+`apps/arceos/`、`components/*/examples/` 或 `tests/system/`。
 
 本文中的数学组件仅演示贡献流程；测试设计遵循仓库 [test-quality](https://github.com/rcore-os/tgoskits/blob/dev/.agents/skills/test-quality/SKILL.md)，不要求为每个函数同时创建单元与集成测试。
 
@@ -77,7 +77,7 @@ TGOSKits 的组件按职责分布在不同目录中，正式添加组件应该�
 | 通用基础能力（错误、锁、容器等） | `components/` |
 | ArceOS 内核模块 | `kernels/arceos/modules/` |
 | ArceOS API / 用户库 | `kernels/arceos/api/` 或 `kernels/arceos/ulib/` |
-| StarryOS 内核 | `kernels/starryos/kernel/` |
+| Starry 内核 | `kernels/starry/` |
 | Axvisor 运行时 | `kernels/axvisor/src/` |
 | 平台适配 | `platforms/` |
 
@@ -199,21 +199,9 @@ members = [
 
 注册后按 [标准库测试维护流程](../build/test) 判断软件包是否适合进入宿主允许列表。通过正式 profile 验证后再维护白名单；不为进入白名单补无独立价值的测试。
 
-### 2.7 Subtree 组件（可选）
+### 2.7 记录来源
 
-如果新组件有独立仓库，则需要使用 `scripts/repo/repo.py` 工具，将独立仓库的组件显示添加到当前主仓库中。
-
-```bash
-python3 scripts/repo/repo.py add \
-  --url https://github.com/<org>/tgmath \
-  --target examples/tgmath \
-  --branch dev \
-  --category ArceOS
-```
-
-> 本例中 `tgmath` 仅作为演示，不需要注册 subtree。
-
----
+引入其他项目的代码时，在 `docs/design/component-origins.md` 记录来源并保留原许可证。此后的源码、依赖和测试变更使用同一个拉取请求提交。
 
 ## 3. 场景 B：修改已有 demo
 
@@ -408,9 +396,9 @@ cargo starry app board -t <case>
 
 `init.sh` 会被 `cargo starry app board` 读取并作为 Starry shell 的启动命令发送到
 板端；`board-<board>.toml` 继续提供 board type、shell prefix、匹配规则和超时；
-`build-<target>.toml` 提供 StarryOS 内核构建配置。
+`build-<target>.toml` 提供 Starry 内核构建配置。
 
-第一个 StarryOS 场景示例是：
+第一个 Starry 场景示例是：
 
 ```bash
 cargo starry app board -t benchmark/orangepi-5-plus-uvc
@@ -425,6 +413,6 @@ workspace 自动构建。
 - 新增通用可复用组件时，放到合适的 `components/`、`drivers/`、`platforms/` 或
   `os/*/modules/` 子目录，并同步 workspace、文档和验证白名单。
 - 新增 ArceOS 应用示例时，优先使用 `apps/arceos/`。
-- 新增 StarryOS 板端场景时，使用 `apps/starry/<case>/`，并确保 case 可以通过
+- 新增 Starry 板端场景时，使用 `apps/starry/<case>/`，并确保 case 可以通过
   `cargo starry app board -t <case>` 被发现。
-- 新增 CI 回归用例时，使用 `test-suit/`，不要把 CI-only 行为混入顶层 examples。
+- 新增 CI 回归用例时，使用 `tests/system/`，不要把 CI-only 行为混入顶层 examples。

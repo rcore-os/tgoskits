@@ -2,7 +2,7 @@
 
 ## 文档状态
 
-本文定义 ax-task 迁移后的 timer、hard IRQ、CPU-local 和物理 clockevent 所有权边界。它正式替代“`components/ax-task` 必须与 PR #1596 字节一致”的旧要求。
+本文定义 ax-task 迁移后的 timer、hard IRQ、CPU-local 和物理 clockevent 所有权边界。它正式替代“`components/runtime/ax-task` 必须与 PR #1596 字节一致”的旧要求。
 
 设计同时覆盖任务调度期限和内核 callback timer。两者共享同一个 per-CPU deadline owner
 和物理 clockevent，但使用相互独立的 typed clock base。普通 callback 由

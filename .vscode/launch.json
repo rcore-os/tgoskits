@@ -44,7 +44,7 @@
       "postRunCommands": [
         // "breakpoint set --file ${workspaceFolder}/platforms/axplat-dyn/src/boot.rs --line 8",
         "breakpoint set --name ax_plat::call_main",
-        "breakpoint set --file ${workspaceFolder}/components/ax-runtime/src/lib.rs --line 141",
+        "breakpoint set --file ${workspaceFolder}/components/runtime/ax-runtime/src/lib.rs --line 141",
         "breakpoint set --file ${workspaceFolder}/apps/arceos/helloworld/src/main.rs --line 30"
       ],
       "sourceLanguages": [
@@ -102,17 +102,17 @@
       ]
     },
     {
-      "name": "StarryOS Main (AArch64)",
+      "name": "Starry Main (AArch64)",
       "type": "lldb",
       "request": "custom",
       "initCommands": [
         "process handle SIGINT -p false -s false -n false"
       ],
-      "preLaunchTask": "TGOS: Prepare StarryOS QEMU debug",
-      "postDebugTask": "TGOS: Stop StarryOS QEMU debug",
+      "preLaunchTask": "TGOS: Prepare Starry QEMU debug",
+      "postDebugTask": "TGOS: Stop Starry QEMU debug",
       "targetCreateCommands": [
-        "target create ${workspaceFolder}/target/aarch64-unknown-none-softfloat/debug/starryos",
-        "target modules load --file ${workspaceFolder}/target/aarch64-unknown-none-softfloat/debug/starryos --slide 0"
+        "target create ${workspaceFolder}/target/aarch64-unknown-none-softfloat/debug/starry",
+        "target modules load --file ${workspaceFolder}/target/aarch64-unknown-none-softfloat/debug/starry --slide 0"
       ],
       "processCreateCommands": [
         "gdb-remote 127.0.0.1:1234"
@@ -126,17 +126,17 @@
       ]
     },
     {
-      "name": "StarryOS Boot (AArch64)",
+      "name": "Starry Boot (AArch64)",
       "type": "lldb",
       "request": "custom",
       "initCommands": [
         "process handle SIGINT -p false -s false -n false"
       ],
-      "preLaunchTask": "TGOS: Prepare StarryOS QEMU debug",
-      "postDebugTask": "TGOS: Stop StarryOS QEMU debug",
+      "preLaunchTask": "TGOS: Prepare Starry QEMU debug",
+      "postDebugTask": "TGOS: Stop Starry QEMU debug",
       "targetCreateCommands": [
-        "target create ${workspaceFolder}/target/aarch64-unknown-none-softfloat/debug/starryos",
-        "target modules load --file ${workspaceFolder}/target/aarch64-unknown-none-softfloat/debug/starryos --slide 0"
+        "target create ${workspaceFolder}/target/aarch64-unknown-none-softfloat/debug/starry",
+        "target modules load --file ${workspaceFolder}/target/aarch64-unknown-none-softfloat/debug/starry --slide 0"
       ],
       "processCreateCommands": [
         "gdb-remote 127.0.0.1:1234"
@@ -144,7 +144,7 @@
       "postRunCommands": [
         // "breakpoint set --file ${workspaceFolder}/platforms/axplat-dyn/src/boot.rs --line 8",
         "breakpoint set --name ax_plat::call_main",
-        "breakpoint set --file ${workspaceFolder}/components/ax-runtime/src/lib.rs --line 141",
+        "breakpoint set --file ${workspaceFolder}/components/runtime/ax-runtime/src/lib.rs --line 141",
         "breakpoint set --name starry_kernel::entry::init",
         "breakpoint set --hardware true --name main"
       ],

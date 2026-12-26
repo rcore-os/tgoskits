@@ -1,6 +1,6 @@
 # ax-cpu 重构验证记录
 
-本记录区分已取得的目标执行证据与仍需完成的验收。CPU 用例位于 `test-suit/arceos/cpu`，板卡入口位于 `test-suit/arceos/board-orangepi-5-plus/kernel`（`--test-case pmu`保留为单项诊断）；ax-cpu 本身不包含测试入口或硬件替身。
+本记录区分已取得的目标执行证据与仍需完成的验收。CPU 用例位于 `tests/system/arceos/cpu`，板卡入口位于 `tests/system/arceos/board-orangepi-5-plus/kernel`（`--test-case pmu`保留为单项诊断）；ax-cpu 本身不包含测试入口或硬件替身。
 
 ## 1. 验证基线
 
@@ -100,7 +100,7 @@ LoongArch `guest-entry` 增加相同 guest ID、相同根下的实际数据页�
 
 以下表格只评价本次已核验路径，不代表整个系统调用的所有参数组合已经完整兼容。
 
-| 系统调用/编号 | Linux 基准与稳定链接 | Linux 可观察语义 | StarryOS 入口与调用链 | 实现结论 | 测试与证据 |
+| 系统调用/编号 | Linux 基准与稳定链接 | Linux 可观察语义 | Starry 入口与调用链 | 实现结论 | 测试与证据 |
 | --- | --- | --- | --- | --- | --- |
 | `perf_event_open/aarch64-241` | [Linux v7.1 ARM PMUv3](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/drivers/perf/arm_pmuv3.c) | 普通计数事件不因创建而取得 EL0 直接读取权限 | perf open → HwPerfEventState / task CountingState → owner CPU | 正确 | 本次仅核对普通 cycles 事件；实际创建及 read 回归通过 |
 | `mmap/aarch64-222` | [Linux v7.1 arch_perf_update_userpage](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/drivers/perf/arm_pmuv3.c) | 未授权事件的 metadata 不发布 cap_user_rdpmc | device_mmap_rdpmc → RdpmcMapping::install → PerfRdpmcPage | 正确 | 同一 ArceOS CPU 重构下，Starry cycles 用例取得确定性红绿 |
@@ -115,7 +115,7 @@ LoongArch `guest-entry` 增加相同 guest ID、相同根下的实际数据页�
 
 该回归同时覆盖 `perf_event_open(采样)/241` → task CountingState → owner PMU、`mmap(采样环)/222` → VMA/ring、`ioctl(ENABLE)/29` → 调度启用 → overflow IRQ → ring 可见记录的正常路径。周期上限仍为上层 u32 策略，CPU preload 使用本核实际宽度；溢出状态保留 u64，不截断硬件位 32。
 
-| 系统调用/编号 | Linux 基准与稳定链接 | Linux 可观察语义 | StarryOS 入口与调用链 | 实现结论 | 测试与证据 |
+| 系统调用/编号 | Linux 基准与稳定链接 | Linux 可观察语义 | Starry 入口与调用链 | 实现结论 | 测试与证据 |
 | --- | --- | --- | --- | --- | --- |
 | `perf_event_open(采样)/aarch64-241` | [Linux v7.1 PMUv3](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/drivers/perf/arm_pmuv3.c) | 任务采样在拥有的 CPU 上编程并产生溢出 | task CountingState → perf_sched_in → hw_owner::on_pmu | 正确 | perf-hw-sample 无样本红、真实样本绿；仅本次固定周期正常路径 |
 | `mmap(采样环)/aarch64-222` | [Linux v7.1 perf core](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/kernel/events/core.c) | 映射环包含完整 SAMPLE 与实际 PC | event ring → IRQ sampling registry → VMA 可见 metadata/data | 正确 | 真实用例检查非空记录及非零 PC |

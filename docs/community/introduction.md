@@ -4,7 +4,7 @@ sidebar_label: "关于我们"
 
 # 关于我们
 
-TGOSKits 是一个面向操作系统与虚拟化方向的开源社区，由来自高校、科研机构和企业的开发者共同参与。社区维护统一的代码工作区，将 ArceOS、StarryOS、Axvisor 和共享组件组织在一起，支持跨系统开发、集成验证与工程实践。
+TGOSKits 是一个面向操作系统与虚拟化方向的开源社区，由来自高校、科研机构和企业的开发者共同参与。社区维护统一的代码工作区，将 ArceOS、Starry、Axvisor 和共享组件组织在一起，支持跨系统开发、集成验证与工程实践。
 
 ## 1. 社区目标
 
@@ -16,7 +16,7 @@ TGOSKits 是一个面向操作系统与虚拟化方向的开源社区，由来�
 
 ### 1.2 复用共同能力
 
-内存管理、任务调度和设备驱动等基础能力可以跨系统复用。例如，StarryOS 和 Axvisor 都使用 ArceOS 的运行时软件包 `ax-runtime`，并按各自的运行场景选择所需能力。StarryOS 在此基础上实现 Linux 用户态所需的系统调用，Axvisor 则组合虚拟化组件管理客户机。更多层次关系见[总体架构](/docs/architecture/overview)。
+内存管理、任务调度和设备驱动等基础能力可以跨系统复用。例如，Starry 和 Axvisor 都使用 ArceOS 的运行时软件包 `ax-runtime`，并按各自的运行场景选择所需能力。Starry 在此基础上实现 Linux 用户态所需的系统调用，Axvisor 则组合虚拟化组件管理客户机。更多层次关系见[总体架构](/docs/architecture/overview)。
 
 ### 1.3 学习与实践
 
@@ -40,13 +40,13 @@ TGOSKits 是一个面向操作系统与虚拟化方向的开源社区，由来�
 
 ## 3. 相关项目
 
-ArceOS、StarryOS 和 Axvisor 在同一个工作区提供不同的运行环境，用于组件化内核开发、Linux 应用兼容和虚拟化。
+ArceOS、Starry 和 Axvisor 在同一个工作区提供不同的运行环境，用于组件化内核开发、Linux 应用兼容和虚拟化。
 
 | 项目 | 定位 |
 | --- | --- |
 | [TGOSKits](https://github.com/rcore-os/tgoskits) | 社区维护的统一工作区 |
 | [ArceOS](https://github.com/arceos-org/arceos) | 按应用需要组合内核组件，可独立运行，也为其他系统提供基础运行时 |
-| [StarryOS](https://github.com/Starry-OS/StarryOS) | 提供 Linux 兼容的系统调用和运行环境，用于运行 Linux 用户态程序 |
+| [Starry](https://github.com/Starry-OS/Starry) | 提供 Linux 兼容的系统调用和运行环境，用于运行 Linux 用户态程序 |
 | [Axvisor](https://github.com/arceos-hypervisor/axvisor) | 基于 ArceOS 的虚拟机监控器，负责创建和运行客户机 |
 
 [rcore-os 组织](https://github.com/rcore-os)还维护操作系统、虚拟化和教学方向的相关仓库。合作或定制需求的联系入口见[获取帮助](/community/support#32-合作与定制)。

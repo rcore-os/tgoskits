@@ -1,6 +1,6 @@
 # Starry apps skipped by default app discovery. Nightly benchmark apps live
-# under `benchmarks/starry` and carry their own ignore list in
-# `benchmarks/.ignore`.
+# under `tests/benchmarks/starry` and carry their own ignore list in
+# `tests/benchmarks/.ignore`.
 apps/starry/llama-cpp
 apps/starry/doom
 apps/starry/gdb-smoke

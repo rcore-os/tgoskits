@@ -8,7 +8,7 @@
 # after each step through textual's own `App.run_test()` virtual-terminal driver, `textual` is proven.
 #
 # textual-tetris is 100% pure-Python (textual + rich + markdown-it stack, py3-none-any), so it is
-# architecture-independent across the four StarryOS target arches and needs NO C-extension. It pins
+# architecture-independent across the four Starry target arches and needs NO C-extension. It pins
 # textual 8.2.8 (same as leg A) but is installed into its OWN pip --target dir (/opt/pytui-game) to
 # keep it isolated from every other leg-B app's textual pin.
 #

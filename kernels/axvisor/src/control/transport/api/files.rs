@@ -16,15 +16,19 @@
 use alloc::{collections::BTreeMap, format};
 use core::fmt::Display;
 
-use axum::Json;
-use axum::body::{Body, to_bytes};
-use axum::extract::{Path, Query, Request};
-use axum::http::{StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::{
+    Json,
+    body::{Body, to_bytes},
+    extract::{Path, Query, Request},
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+};
 use serde_json::{Value, json};
 
-use crate::control::domain::files::{self, CHUNK_LIMIT, FileError, SessionView};
-use crate::control::domain::pool::{self, IssueKind};
+use crate::control::domain::{
+    files::{self, CHUNK_LIMIT, FileError, SessionView},
+    pool::{self, IssueKind},
+};
 
 /// `GET /api/files/browse?path=...` — what one folder holds.
 ///

@@ -10,17 +10,17 @@ Linux 基准是 `8cd9520d35a6c38db6567e97dd93b1f11f185dc6`。arm64 的 [`__set_p
 
 ### 1.2 页所有者承担同步
 
-[`PageObject::prepare_executable_mapping`](../../kernels/starryos/kernel/src/mm/aspace/objects.rs) 借用现有 `FrameLease`，验证待映射物理范围属于该页，缺页/预填充事务保留拥有型页框或文件缓存 pin，mprotect 的 MappingSlot 与 MM 变更锁排除驱逐，直到缓存维护完成。借用型 FrameLease 本身不承担外部页缓存的生命周期证明。普通 RAM 的可执行映射执行 `clean_dcache_range_to_pou`，随后执行 `flush_icache_all`；非执行映射和 DEVICE/UNCACHED 映射不进入该路径。不增加页面引用计数或缓存完成标志，因而没有新的失效状态需要与文件写入协调。
+[`PageObject::prepare_executable_mapping`](../../kernels/starry/src/mm/aspace/objects.rs) 借用现有 `FrameLease`，验证待映射物理范围属于该页，缺页/预填充事务保留拥有型页框或文件缓存 pin，mprotect 的 MappingSlot 与 MM 变更锁排除驱逐，直到缓存维护完成。借用型 FrameLease 本身不承担外部页缓存的生命周期证明。普通 RAM 的可执行映射执行 `clean_dcache_range_to_pou`，随后执行 `flush_icache_all`；非执行映射和 DEVICE/UNCACHED 映射不进入该路径。不增加页面引用计数或缓存完成标志，因而没有新的失效状态需要与文件写入协调。
 
-[`AddrSpace::apply_prepared_page_fault`](../../kernels/starryos/kernel/src/mm/aspace/mod.rs) 在 PTE 前像复核通过后、安装或替换 PTE 前同步。同步依据最终 PTE 的 EXECUTE 权限，不能只依据本次缺页是否属于取指；用户可能先读可执行文件页，再执行它。COW、文件和共享内存的预填充与克隆发布也在写 PTE 前同步；mprotect 使用已捕获的叶子前像和现有 MappingSlot 页所有者，在授予执行权限前同步。取消或安装失败可以留下无害的缓存维护结果，不发布未完成的 PTE。
+[`AddrSpace::apply_prepared_page_fault`](../../kernels/starry/src/mm/aspace/mod.rs) 在 PTE 前像复核通过后、安装或替换 PTE 前同步。同步依据最终 PTE 的 EXECUTE 权限，不能只依据本次缺页是否属于取指；用户可能先读可执行文件页，再执行它。COW、文件和共享内存的预填充与克隆发布也在写 PTE 前同步；mprotect 使用已捕获的叶子前像和现有 MappingSlot 页所有者，在授予执行权限前同步。取消或安装失败可以留下无害的缓存维护结果，不发布未完成的 PTE。
 
-[`AArch64::flush_icache_all`](../../components/ax-cpu/src/arch/aarch64/asm.rs) 使用 `ic ialluis; dsb ish; isb`。这与 Linux arm64 的 Inner Shareable 指令缓存失效范围一致；其他 CPU 返回用户态时的异常返回提供 context synchronization。它不使用 IPI 回调，因此不在页表临界区等待需要取得该锁的远端任务。RISC-V 保留其原有的每次返回用户态 `fence.i`；本次没有将 VisionFive2 的停滞归因于 AArch64 的缓存机制。
+[`AArch64::flush_icache_all`](../../components/arch/ax-cpu/src/arch/aarch64/asm.rs) 使用 `ic ialluis; dsb ish; isb`。这与 Linux arm64 的 Inner Shareable 指令缓存失效范围一致；其他 CPU 返回用户态时的异常返回提供 context synchronization。它不使用 IPI 回调，因此不在页表临界区等待需要取得该锁的远端任务。RISC-V 保留其原有的每次返回用户态 `fence.i`；本次没有将 VisionFive2 的停滞归因于 AArch64 的缓存机制。
 
 ## 2. 缺陷证据与边界
 
 ### 2.1 实机回归
 
-[`syscall-test-exec-cache`](../../test-suit/starryos/board/orangepi-5-plus/exec-cache/c/src/main.c) 建立 memfd 的共享可执行映射，执行返回 42 的指令，解除映射，通过 pwrite 写入返回 99 的指令并验证文件读回内容，然后在原虚拟地址重新映射并执行。第二次执行前不由用户程序清缓存：内容由内核写入，新的可执行文件映射必须观察已经完成的文件写入。这不同于要求用户程序自行同步的任意 JIT 自修改代码。
+[`syscall-test-exec-cache`](../../tests/system/starry/board/orangepi-5-plus/exec-cache/c/src/main.c) 建立 memfd 的共享可执行映射，执行返回 42 的指令，解除映射，通过 pwrite 写入返回 99 的指令并验证文件读回内容，然后在原虚拟地址重新映射并执行。第二次执行前不由用户程序清缓存：内容由内核写入，新的可执行文件映射必须观察已经完成的文件写入。这不同于要求用户程序自行同步的任意 JIT 自修改代码。
 
 同一 OrangePi-5-Plus-1 实机、同一程序获得以下结果。修复只增加缓存维护，没有改变文件页身份、内容、映射选择或测试判据。
 
@@ -29,7 +29,7 @@ Linux 基准是 `8cd9520d35a6c38db6567e97dd93b1f11f185dc6`。arm64 的 [`__set_p
 | `857f05f59c`，未修复 | `expected=99 actual=42`；`STARRY_EXEC_CACHE_FAILED errno=0` | 会话 `21987e27-2ad2-4e17-852a-9e0a09da4c08` |
 | 本次缓存修复 | `expected=99 actual=99`；`STARRY_EXEC_CACHE_OK errno=0` | 会话 `43e6431f-b5c3-425d-8086-2399519f6a31` |
 
-板卡用例通过会话文件下发静态程序。Orange Pi CI 命令 `cargo xtask starry test board --board orangepi-5-plus --test-case exec-cache,native-hardware-smoke,native-network-smoke,pwm-sysfs,rknpu-resources` 自动发现 [`exec-cache`](../../test-suit/starryos/board/orangepi-5-plus/exec-cache/board-orangepi-5-plus.toml)。QEMU 门禁迁移到 LTP 后由 `mmap01`、`mmap02` 和 `mmap06` 覆盖通用文件映射。物理上重新映射可执行页的指令缓存行为由板测验证。
+板卡用例通过会话文件下发静态程序。Orange Pi CI 命令 `cargo xtask starry test board --board orangepi-5-plus --test-case exec-cache,native-hardware-smoke,native-network-smoke,pwm-sysfs,rknpu-resources` 自动发现 [`exec-cache`](../../tests/system/starry/board/orangepi-5-plus/exec-cache/board-orangepi-5-plus.toml)。QEMU 门禁迁移到 LTP 后由 `mmap01`、`mmap02` 和 `mmap06` 覆盖通用文件映射。物理上重新映射可执行页的指令缓存行为由板测验证。
 
 ### 2.2 原始停滞与未证明事项
 
@@ -41,7 +41,7 @@ Linux 基准是 `8cd9520d35a6c38db6567e97dd93b1f11f185dc6`。arm64 的 [`__set_p
 
 本表只评价可执行页发布时的缓存行为，不评价这些系统调用的全部 ABI。编号依次为 AArch64/RISC-V64/LoongArch64/x86_64；`—` 表示该体系结构没有独立入口。除明确的 AArch64 共享文件重新取指回归外，尚未获得的完整路径验证标记为无法确认。
 
-| 系统调用/编号 | Linux 基准与稳定链接 | Linux 可观察语义 | StarryOS 入口与调用链 | 实现结论 | 测试与证据 |
+| 系统调用/编号 | Linux 基准与稳定链接 | Linux 可观察语义 | Starry 入口与调用链 | 实现结论 | 测试与证据 |
 | --- | --- | --- | --- | --- | --- |
 | mmap(PROT_EXEC, MAP_SHARED)/222/222/222/9 | [8cd9520d arm64 set_ptes](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/arch/arm64/include/asm/pgtable.h) | 新的可执行文件映射观察已完成的文件写入 | sys_mmap → 文件缺页事务 → PageObject 同步 → PTE 安装；每 MM 与文件页所有者 | 无法确认 | AArch64 实机同一回归红绿通过；其余架构执行验证待完成 |
 | mmap(PROT_EXEC, MAP_PRIVATE)/222/222/222/9 | [8cd9520d arm64 cache sync](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/arch/arm64/mm/flush.c) | 私有文件页/COW 拷贝须在可执行 PTE 发布前同步 | sys_mmap → CowBackend → fault/populate → PageObject 同步；每 MM 页所有者 | 无法确认 | 已检查缺页与预填充调用点；完整 COW 可执行拷贝回归待完成 |

@@ -1,4 +1,4 @@
-// JavaLangCarpet.java — CARPET-LEVEL Java language + core stdlib test for StarryOS #764.
+// JavaLangCarpet.java — CARPET-LEVEL Java language + core stdlib test for Starry #764.
 //
 // Doc-grounded against the Java Language Specification (docs.oracle.com/javase/specs JLS)
 // and the java.base API. Exhaustively exercises, item-by-item:
@@ -32,7 +32,7 @@
 // then run on java 17. JDK21+ language features cannot be in a --release 17 class, so JDK21+
 // *stdlib* deltas (List.getFirst/getLast/reversed, Math.clamp, Thread.ofVirtual, SequencedCollection)
 // are reached via REFLECTION and only execute when Runtime.version().feature() >= 21 (on
-// StarryOS JDK21/23/25). On java 17 they report ABSENT and are counted as version-gated skips,
+// Starry JDK21/23/25). On java 17 they report ABSENT and are counted as version-gated skips,
 // not failures. JDK21+ language *syntax* (record patterns, switch patterns, virtual threads) lives
 // in the separate Jdk21Features.java compiled with --release 21 in the openjdk-multi rootfs.
 //

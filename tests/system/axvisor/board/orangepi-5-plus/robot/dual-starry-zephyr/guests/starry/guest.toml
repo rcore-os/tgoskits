@@ -1,0 +1,69 @@
+[base]
+id = 1
+name = "starry"
+guest_type = "passthrough"
+cpu_num = 1
+phys_cpu_ids = [0x00]
+
+[kernel]
+entry_point = 0x4008_0000
+kernel_load_addr = 0x4008_0000
+kernel_path = "/guest/robot-dual/starry/starry.bin"
+# AxVM replaces host bootargs with this value, so repeat the SD-root and RK3588
+# console semantics needed by this guest. The explicit shell is the test PID 1,
+# not the board's normal system init.
+# Expand PS1 in the guest shell so printed bootargs cannot match its prompt.
+cmdline = "root=/dev/mmcblk0p2 rw console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 cpuidle.off=1 rodata=off rootwait rootfstype=ext4 cma=128M init=/bin/sh HOME=/root USER=root HOSTNAME=starry TERM=linux PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin PS1=\"$USER@$HOSTNAME:# \""
+# Keep the DTB in the last 2 MiB of the first reserved memory region.
+dtb_load_addr = 0x4fe0_0000
+
+memory_regions = [
+  { gpa = 0x4000_0000, size = 0x1000_0000, physical_range = [0x4000_0000, 0x5000_0000] },
+  { size = 0x8000_0000, placement = "identity", physical_range = [0x1_0000_0000, 0x4_0000_0000] },
+]
+
+[devices]
+passthrough = []
+# AxVisor owns the PCIe controllers and RTL8125 NICs used by the browser console.
+disabled = [
+  { path = "/serial@feb90000" },
+  { path = "/pcie@fe150000" },
+  { path = "/pcie@fe160000" },
+  { path = "/pcie@fe170000" },
+  { path = "/pcie@fe180000" },
+  { path = "/pcie@fe190000" },
+  { path = "/phy@fee00000" },
+  { path = "/phy@fee10000" },
+  { path = "/phy@fee20000" },
+  { path = "/phy@fee80000" },
+  # Keep the unused USB0 controller and its Combo PHY with the AxVisor host.
+  # Starry still owns the robot camera on USB1.
+  { path = "/usbdrd3_0" },
+  { path = "/phy@fed80000" },
+  # The FUSB302 connector's remote-endpoint refers to the disabled USB0 PHY
+  # above, which AxVisor keeps for the host; the guest must not parse it.
+  { path = "/i2c@fec80000/fusb302@22" },
+  # The guest does not use this DisplayPort node, so keep it out to avoid its
+  # references to the AxVisor-owned /phy@fed80000/dp-port.
+  { path = "/dp@fde50000" },
+  # The guest does not use the VOP display pipeline, so keep it out to avoid
+  # its references to the AxVisor-owned DisplayPort provider above.
+  { path = "/vop@fdd90000" },
+  # The guest does not use this HDMI output node, so keep it out to avoid its
+  # references to the AxVisor-owned VOP provider above.
+  { path = "/hdmi@fdea0000" },
+  # The guest does not use this HDMI output node, so keep it out to avoid its
+  # references to the AxVisor-owned VOP provider above.
+  { path = "/hdmi@fde80000" },
+  # The guest does not use the host IOMMU, so keep it out to avoid the
+  # passthrough sharing an AxVisor-owned interrupt source.
+  { path = "/iommu@fdd97e00" },
+]
+
+[[devices.virtual]]
+id = "robot-ivshmem"
+model = "ivshmem-pci"
+group_id = 9
+peer_id = 0
+max_peers = 3
+output_size = 0x18000

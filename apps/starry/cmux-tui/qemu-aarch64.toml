@@ -1,4 +1,4 @@
-# StarryOS aarch64 QEMU configuration for cmux-tui multi-terminal and remote bridge smoke.
+# Starry aarch64 QEMU configuration for cmux-tui multi-terminal and remote bridge smoke.
 # -cpu cortex-a72 brings up a 64-bit ARMv8 core on the dynamic raw-binary boot path.
 args = [
     "-nographic",

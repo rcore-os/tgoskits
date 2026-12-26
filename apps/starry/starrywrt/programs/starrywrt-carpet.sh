@@ -3,10 +3,10 @@
 # opkg-carpet.sh exercise the two tools in isolation, this confirms the assembled distribution:
 # the OpenWrt identity files, the busybox base, the shipped /etc/config parsed by uci, the
 # OpenWrt-style init framework (/etc/rc.common + /etc/init.d), and the dropbear + dnsmasq
-# service stacks - i.e. that a StarryWRT rootfs "is" an OpenWrt system on the StarryOS kernel.
+# service stacks - i.e. that a StarryWRT rootfs "is" an OpenWrt system on the Starry kernel.
 #
 # Prints "STARRYWRT CARPET OK <n>" iff every assertion passed AND the count equals the pinned
-# total. Runs on-target (single-core StarryOS) and is hermetic/offline.
+# total. Runs on-target (single-core Starry) and is hermetic/offline.
 set -u
 export PATH=/usr/local/bin:/usr/bin:/usr/sbin:/bin:/sbin
 
@@ -26,7 +26,7 @@ rm -rf "$WORK"; mkdir -p "$WORK"
 [ -f /etc/openwrt_release ] && pass || fail "/etc/openwrt_release missing"
 . /etc/openwrt_release 2>/dev/null || true
 eq  "DISTRIB_ID"          "${DISTRIB_ID:-}"      "StarryWRT"
-has "DISTRIB_DESCRIPTION" "${DISTRIB_DESCRIPTION:-}" "StarryOS"
+has "DISTRIB_DESCRIPTION" "${DISTRIB_DESCRIPTION:-}" "Starry"
 [ -f /etc/os-release ] && pass || fail "/etc/os-release missing"
 has "os-release ID_LIKE"  "$(. /etc/os-release 2>/dev/null; echo "${ID_LIKE:-}")" "openwrt"
 [ -f /etc/banner ] && has "banner names StarryWRT" "$(cat /etc/banner)" "StarryWRT" || fail "/etc/banner missing"
@@ -101,7 +101,7 @@ if have dnsmasq; then
 	dnsmasq --test -C "$DC" >/dev/null 2>&1 && pass || fail "dnsmasq --test rejected a valid config"
 	# dnsmasq is validated here at the binary + config level (it runs and parses the OpenWrt
 	# config). Bringing the daemon up to bind and serve live DNS/DHCP needs kernel support
-	# (TUN/TAP + IP_MTU_DISCOVER over the loopback datapath) that StarryOS is still landing, so
+	# (TUN/TAP + IP_MTU_DISCOVER over the loopback datapath) that Starry is still landing, so
 	# daemon-level serving is exercised by the dedicated dnsmasq deliverable rather than asserted
 	# here - the distribution does not silently skip it, it scopes it to what the kernel allows.
 else

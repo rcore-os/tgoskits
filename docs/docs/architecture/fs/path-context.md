@@ -111,7 +111,7 @@ parent component 同时受 `Location` 的 mount 语义和 `FsContext::root_dir` 
 
 ### 3.1 受限解析
 
-`resolve_parent_beneath_no_symlinks()` 为 StarryOS `openat2` 的 `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` 组合提供底层保证。它按相对深度拒绝逃逸，并在到达最后名字前拒绝任何中间 symlink。
+`resolve_parent_beneath_no_symlinks()` 为 Starry `openat2` 的 `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` 组合提供底层保证。它按相对深度拒绝逃逸，并在到达最后名字前拒绝任何中间 symlink。
 
 | 输入情况 | 结果 |
 | --- | --- |

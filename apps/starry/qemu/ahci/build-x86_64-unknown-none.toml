@@ -2,7 +2,7 @@ target = "x86_64-unknown-none"
 log = "Info"
 features = [
   "ax-driver/ahci",
-  "starryos/fat",
+  "starry/fat",
 ]
 max_cpu_num = 4
 

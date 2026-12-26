@@ -1,7 +1,7 @@
-# dropbear - StarryOS SSH suite carpet
+# dropbear - Starry SSH suite carpet
 
 A carpet-level test of the [dropbear](https://matt.ucc.asn.au/dropbear/dropbear.html) SSH
-suite on StarryOS. Every component - the server (`dropbear`), client (`dbclient`), key
+suite on Starry. Every component - the server (`dropbear`), client (`dbclient`), key
 generator (`dropbearkey`), key-format converter (`dropbearconvert`), scp and the
 `ssh`->`dbclient` symlink - is driven single-node over IPv4 loopback: keys of every type are
 generated, the server is brought up under several policies, `dbclient` runs real

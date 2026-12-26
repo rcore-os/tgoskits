@@ -6,7 +6,7 @@ features = [
   "ax-driver/virtio-gpu",
   "ax-driver/virtio-input",
   "ax-driver/virtio-socket",
-  "starryos/memtrack",
+  "starry/memtrack",
 ]
 log = "Warn"
 target = "aarch64-unknown-none-softfloat"

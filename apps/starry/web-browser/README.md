@@ -1,6 +1,6 @@
-# web-browser — NetSurf software-rendered web browser on StarryOS
+# web-browser — NetSurf software-rendered web browser on Starry
 
-Runs the [NetSurf](https://www.netsurf-browser.org/) web browser on StarryOS to
+Runs the [NetSurf](https://www.netsurf-browser.org/) web browser on Starry to
 render real HTML/CSS pages, under a Weston compositor (DRM backend + pixman
 software renderer) presented through virtio-gpu and viewable over QEMU VNC. This
 is the CPU-rasterization + remote-view path: no GPU acceleration, everything
@@ -33,7 +33,7 @@ cargo xtask starry app qemu -t web-browser --arch x86_64
 
 To watch the rendered page, connect a VNC viewer to the QEMU display (`-vnc :0`
 = `127.0.0.1:5900`) while the guest is running, or capture a frame with
-`scripts/visual-test/rfb_capture.py`.
+`tools/visual-test/rfb_capture.py`.
 
 ## Test flow
 

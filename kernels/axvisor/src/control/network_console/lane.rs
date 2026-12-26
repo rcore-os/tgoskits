@@ -4,8 +4,8 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use anyhow::{Context, Result};
+use ax_task::sync::irq::{IrqWaitCell, IrqWorkerWaiter};
 use axvisor::console_mux::HostOutputQueue;
-use {ax_task::sync::irq::IrqWaitCell, ax_task::sync::irq::IrqWorkerWaiter};
 
 use crate::sync::MutexExt;
 

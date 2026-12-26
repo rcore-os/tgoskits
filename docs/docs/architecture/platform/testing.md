@@ -13,7 +13,7 @@ sidebar_label: "验证与调试"
 
 ```bash
 cargo xtask platform export --platform axplat-dyn --kernel arceos --package arceos-helloworld --output /tmp/platform-arceos
-cargo xtask platform export --kernel starryos --output /tmp/platform-starry
+cargo xtask platform export --kernel starry --output /tmp/platform-starry
 cargo xtask platform export --kernel axvisor --output /tmp/platform-axvisor
 ```
 
@@ -25,7 +25,7 @@ cargo xtask platform export --kernel axvisor --output /tmp/platform-axvisor
 (cd /tmp/platform-axvisor && cargo xtask axvisor build --arch aarch64)
 ```
 
-固定硬件平台可从 `platforms/examples/static` 的独立清单开始。先确认依赖树中没有动态平台、设备树解析器或固件发现组件，再按该目录的说明验证定时器、任务切换和异常返回。启用分页后还要检查页表切换及失效操作。
+固定硬件平台可从 `platforms/static-virt` 的独立清单开始。先确认依赖树中没有动态平台、设备树解析器或固件发现组件，再按该目录的说明验证定时器、任务切换和异常返回。启用分页后还要检查页表切换及失效操作。
 
 ## 2. QEMU 验证
 
@@ -39,7 +39,7 @@ cargo xtask starry test qemu --arch aarch64 --test-case qemu/host-initramfs
 cargo xtask starry test qemu --arch aarch64 --test-case qemu/minimal/host-initramfs-minimal
 ```
 
-StarryOS 两条命令都从内存盘运行 `/init`。精简配置的首进程应输出 `STARRY_INITRAMFS_MINIMAL_PASSED`，证明归档可读、本地套接字可用，外部网络和选定外设已关闭。
+Starry 两条命令都从内存盘运行 `/init`。精简配置的首进程应输出 `STARRY_INITRAMFS_MINIMAL_PASSED`，证明归档可读、本地套接字可用，外部网络和选定外设已关闭。
 
 验证 Axvisor 从文件系统启动客户机时，可以在构建配置中关闭默认功能。以下命令需要预设对应的客户机内核和 Alpine 根文件系统镜像。
 
@@ -48,7 +48,7 @@ mkdir -p target
 printf 'no_default_features = true\n' > target/axvisor-no-web.toml
 cargo xtask axvisor qemu --preset qemu-aarch64 \
   --config target/axvisor-no-web.toml \
-  --vmconfig platforms/examples/axplat-dyn/axvisor/configs/vms/qemu/aarch64/linux-virtio-blk-fs.toml
+  --vmconfig platforms/axplat-dyn/boards/qemu-aarch64/axvisor/guests/linux-virtio-blk-fs.toml
 ```
 
 在客户机中执行 `uname -m` 和 `cat /etc/alpine-release`，确认客户机能从虚拟块设备读取根文件系统。宿主机进入管理命令行只证明宿主启动完成。

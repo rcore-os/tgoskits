@@ -3,7 +3,7 @@
 //! The application only supports the AArch64 RK3588 board guest. Its tasks run
 //! at EL1: they read the PMU cycle counter and the System Counter, and drive the
 //! physical GPIO3_C6 pin through direct memory-mapped I/O. The build inputs live
-//! in `benchmarks/axvisor/board-orangepi-5-plus/task-switch/`.
+//! in `tests/benchmarks/axvisor/board-orangepi-5-plus/task-switch/`.
 //!
 //! Only the pure counter/time conversions in [`convert`] build on their own;
 //! they are what `cargo xtask cross-test --no-default-features` exercises. The
@@ -405,7 +405,7 @@ pub fn run() {
             return;
         }
 
-        // Legacy performance-report marker. `scripts/test/ci_perf_report.py`
+        // Legacy performance-report marker. `tools/ci/ci_perf_report.py`
         // keys the nightly `task-switch/avg_cycles/index-<n>` metric on this
         // line, so the prefix and field names stay as they were when the
         // benchmark ran as the Rust-Shyper guest. `samples_per_direction`

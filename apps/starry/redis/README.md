@@ -1,6 +1,6 @@
 # Starry Redis App
 
-This case runs Redis inside StarryOS through the app runner.
+This case runs Redis inside Starry through the app runner.
 
 Default QEMU configs run the functional Redis app checks:
 
@@ -33,4 +33,4 @@ rootfs overlay.
 
 Legacy C reproduction assets live under `regressions/`; they are kept with the
 Redis app because they require Redis binaries and are not part of the Starry
-system test-suit grouped runner.
+system tests/system grouped runner.

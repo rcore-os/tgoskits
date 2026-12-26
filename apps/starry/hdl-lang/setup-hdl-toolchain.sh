@@ -3,7 +3,7 @@
 #
 # WHY: apps/starry/hdl-lang/prebuild.sh generates the DUT golden + the on-target
 # simulation binaries on the HOST using verilator / iverilog / yosys / bsc, then
-# injects them into the StarryOS rootfs. A reviewer therefore needs these exact
+# injects them into the Starry rootfs. A reviewer therefore needs these exact
 # host tools to run `cargo xtask starry app qemu -t hdl-lang --arch <arch>` to
 # `TEST PASSED`. This script installs the PINNED versions the committed goldens
 # were generated with, so the run is reproducible from a clean machine.

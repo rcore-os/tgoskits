@@ -1,0 +1,4 @@
+features = []
+log = "Info"
+target = "aarch64-unknown-none-softfloat"
+vm_configs = ["platforms/axplat-dyn/boards/rdk-s100/axvisor/guests/linux-smp1.toml"]

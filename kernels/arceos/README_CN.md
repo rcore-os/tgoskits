@@ -6,7 +6,7 @@ ArceOS 是集成在 TGOSKits 根工作区 `kernels/arceos` 下的组件化 Unike
 
 ## 1. 工作区定位
 
-应用提供一个库函数，平台负责启动硬件并把应用交给内核。板卡工程可以只依赖 `arceos`，从 `arceos::platform` 取得平台接口和实现宏。StarryOS 和 Axvisor 分别使用自己的内核库，三个内核复用公共组件。
+应用提供一个库函数，平台负责启动硬件并把应用交给内核。板卡工程可以只依赖 `arceos`，从 `arceos::platform` 取得平台接口和实现宏。Starry 和 Axvisor 分别使用自己的内核库，三个内核复用公共组件。
 
 ### 1.1 源码目录
 
@@ -16,10 +16,11 @@ ArceOS 是集成在 TGOSKits 根工作区 `kernels/arceos` 下的组件化 Unike
 | --- | --- |
 | `kernels/arceos/src` | 内核入口和面向平台的公开接口 |
 | `apps/arceos` | 提供 `run` 函数的 Rust 应用库和 C 应用 |
-| `platforms/examples/axplat-dyn/arceos` | 选择应用、提供可执行入口和板卡配置 |
-| `platforms/examples/static` | 独立的静态平台，演示自带处理器实现和复用内置实现两种方式 |
-| `components/ax-runtime` | 内存、调度、中断和设备初始化顺序 |
-| `compat` | Rust 标准库及 C 接口适配 |
+| `platforms/axplat-dyn/bin/arceos` | 选择应用并提供最终可执行入口 |
+| `platforms/axplat-dyn/boards` | 按板卡保存运行预设及硬件描述 |
+| `platforms/static-virt` | 独立的静态平台，演示自带处理器实现和复用内置实现两种方式 |
+| `components/runtime/ax-runtime` | 内存、调度、中断和设备初始化顺序 |
+| `components/compat` | Rust 标准库及 C 接口适配 |
 
 ### 1.2 能力选择
 
@@ -42,6 +43,8 @@ cargo xtask arceos qemu --package arceos-helloworld --arch aarch64
 ```
 
 需要交互式 Shell 时，把包名改为 `arceos-shell`。QEMU、板卡和构建配置的完整选择方式见 [ArceOS 构建概览](../../docs/docs/build/arceos/overview.md) 与 [命令索引](../../docs/docs/build/commands.md)。
+
+C 应用在构建配置中使用 `app-c` 选择源文件目录，配置中的相对路径以配置文件所在目录为基准。使用同一组 `cargo xtask arceos build` 和 `cargo xtask arceos qemu` 命令，并通过 `--config` 指定该文件。具体字段见[C 应用构建](../../docs/docs/build/arceos/build.md#2-c-应用构建)。
 
 ### 2.2 验证入口
 

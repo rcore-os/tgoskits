@@ -252,7 +252,7 @@ zerocopy = { workspace = true, optional = true }
 [dev-dependencies]
 ax-virtio-queue = { workspace = true, features = ["test-support"] }
 ax-crate-interface.workspace = true
-ax-sync = { path = "../../components/ax-sync", features = ["host-test"] }
+ax-sync = { path = "../../components/sync/ax-sync", features = ["host-test"] }
 # The VirtIO transport trait states its configuration-space bounds in terms of
 # these traits, so a host-side transport double has to name them.
 zerocopy.workspace = true

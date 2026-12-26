@@ -1,0 +1,5 @@
+arceos_build_configs = ["guest-build.toml"]
+host_prepare = [
+    "python3",
+    "tests/system/axvisor/qemu/aarch64/ivshmem-mesh/prepare-vms.py",
+]

@@ -1,6 +1,6 @@
 # java-web riscv64 — JEE framework carpet on OpenJDK 17.
 # Alpine ships no riscv64 openjdk17, so JDK17 is the downloadable prebuilt GLIBC build (Adoptium
-# Temurin 17.0.19+10), bridged by a staged real Debian glibc runtime closure — StarryOS runs both
+# Temurin 17.0.19+10), bridged by a staged real Debian glibc runtime closure — Starry runs both
 # musl and glibc (see prebuild.sh / programs/SOURCES.md). The JIT is forced off via -Xint by
 # run-jweb.sh (RV64GC baseline; no vector/bitmanip extension emitted). MyBatis/Hibernate's
 # sqlite-jdbc loads the jar's bundled glibc riscv64 JNI staged at /root/jweb/native. The rootfs is

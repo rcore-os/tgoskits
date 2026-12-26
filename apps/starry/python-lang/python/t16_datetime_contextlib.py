@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""datetime/time/calendar/zoneinfo + contextlib/signal/subprocess — carpet coverage for StarryOS python-lang (#764)."""
+"""datetime/time/calendar/zoneinfo + contextlib/signal/subprocess — carpet coverage for Starry python-lang (#764)."""
 import sys
 _ok = True
 def chk(name, cond, info=""):
@@ -407,7 +407,7 @@ def cm_swallow():
     except ValueError:
         pass
 # Capture suppression explicitly: if the exception escaped, _swallowed stays
-# False and the check FAILS (a no-op suppress in StarryOS would be caught here).
+# False and the check FAILS (a no-op suppress in Starry would be caught here).
 _swallowed = False
 try:
     with cm_swallow():

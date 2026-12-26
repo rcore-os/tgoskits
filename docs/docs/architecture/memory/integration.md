@@ -3,13 +3,13 @@ sidebar_position: 14
 sidebar_label: "系统集成"
 ---
 
-# ArceOS、StarryOS 与 Axvisor 内存集成
+# ArceOS、Starry 与 Axvisor 内存集成
 
-三套系统共享启动内存、运行时分配器和页表机制，但不共享同一套地址空间策略。ArceOS 使用 `ax-mm`，StarryOS 在公共机制上增加 Linux 虚拟内存策略，Axvisor 使用 `axaddrspace` 管理客户机第二阶段地址转换；设备分别通过 `dma-api` 和 `mmio-api` 获取 DMA 内存与 MMIO 寄存器能力。
+三套系统共享启动内存、运行时分配器和页表机制，但不共享同一套地址空间策略。ArceOS 使用 `ax-mm`，Starry 在公共机制上增加 Linux 虚拟内存策略，Axvisor 使用 `axaddrspace` 管理客户机第二阶段地址转换；设备分别通过 `dma-api` 和 `mmio-api` 获取 DMA 内存与 MMIO 寄存器能力。
 
 ## 1. 启动顺序
 
-系统集成从 `someboot` 已交接的内存图开始，不重复解释固件扫描、区间裁剪或 Buddy 内部算法。组件边界和禁止依赖见[内存管理源码结构](./source-map.md)，本章只说明 ArceOS、StarryOS 与 Axvisor 如何按顺序接入公共机制。
+系统集成从 `someboot` 已交接的内存图开始，不重复解释固件扫描、区间裁剪或 Buddy 内部算法。组件边界和禁止依赖见[内存管理源码结构](./source-map.md)，本章只说明 ArceOS、Starry 与 Axvisor 如何按顺序接入公共机制。
 
 ### 1.1 引导处理器路径
 
@@ -81,9 +81,9 @@ runtime page-fault handler 先诊断 kernel stack guard，再把其他 fault 交
 
 驱动 core 不依赖 `ax-mm` 或 `ax-alloc`，只依赖 `dma-api`。OS glue 不能把 allocator raw page token泄露给 portable driver。
 
-## 3. StarryOS 集成
+## 3. Starry 集成
 
-StarryOS 复用 ArceOS 运行时、主机页表、分配器与驱动框架，再通过 Starry kernel `mm/`、syscall 和 procfs 接线提供 Linux 进程虚拟内存。
+Starry 复用 ArceOS 运行时、主机页表、分配器与驱动框架，再通过 Starry kernel `mm/`、syscall 和 procfs 接线提供 Linux 进程虚拟内存。
 
 ### 3.1 进程虚拟内存
 
@@ -194,7 +194,7 @@ Starry 和 hypervisor 在同一底座上增加所需策略，不迫使嵌入式�
 
 ## 6. 资源路径实例
 
-三套系统共享物理页和页表机制，但它们的最终 owner、错误翻译和 teardown 顺序不同。同一个“需要 16 KiB memory”的规模请求会在 ArceOS、StarryOS 与 Axvisor 中走过不同的实际路径。
+三套系统共享物理页和页表机制，但它们的最终 owner、错误翻译和 teardown 顺序不同。同一个“需要 16 KiB memory”的规模请求会在 ArceOS、Starry 与 Axvisor 中走过不同的实际路径。
 
 ### 6.1 ArceOS 映射
 

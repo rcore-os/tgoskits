@@ -1,4 +1,4 @@
-# The StarryOS PIE kernel uses the x86_64 UEFI handoff.
+# The Starry PIE kernel uses the x86_64 UEFI handoff.
 # Claude Code native linux-x64-musl requires AVX/AVX2 (-cpu Haswell).
 args = [
     "-machine",

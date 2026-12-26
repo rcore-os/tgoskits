@@ -1,6 +1,6 @@
 # Starry PostgreSQL 应用
 
-这个用例通过 StarryOS 的 app runner 运行 PostgreSQL 冒烟测试。
+这个用例通过 Starry 的 app runner 运行 PostgreSQL 冒烟测试。
 
 ## 自动化测试
 
@@ -24,12 +24,12 @@ Guest 内的测试安装 `postgresql17`，通过 `initdb` 初始化全新的数�
 
 ## 手动复现（不使用测试脚本）
 
-以下步骤让你在 StarryOS 中交互式运行 PostgreSQL，用于演示或调试。
-所有命令在 StarryOS shell 提示符（`root@starry:`）下输入。
+以下步骤让你在 Starry 中交互式运行 PostgreSQL，用于演示或调试。
+所有命令在 Starry shell 提示符（`root@starry:`）下输入。
 
 ### 准备工作
 
-构建并启动带网络的 StarryOS：
+构建并启动带网络的 Starry：
 
 ```bash
 # 准备 rootfs（仅需执行一次）

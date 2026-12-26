@@ -1,6 +1,6 @@
 # posix-mqueue
 
-Carpet coverage for the StarryOS POSIX message queue subsystem (`mq_open`,
+Carpet coverage for the Starry POSIX message queue subsystem (`mq_open`,
 `mq_unlink`, `mq_timedsend`, `mq_timedreceive`, `mq_notify`, `mq_getsetattr`
 and the `/dev/mqueue` pseudo filesystem).
 
@@ -45,11 +45,11 @@ self-written carpet passes and no conformance case reports `PTS_FAIL`.
 ## Ground truth
 
 Both layers are validated against the reference implementation (Linux
-`ipc/mqueue.c`): the self-written carpet passes 48/48 on StarryOS. On a glibc
+`ipc/mqueue.c`): the self-written carpet passes 48/48 on Starry. On a glibc
 host it passes 47/48 - the one host miss is the embedded-slash `mq_open`
 (`ok 5`), a documented glibc-vs-musl divergence (glibc rejects the interior
 slash before the syscall with `EACCES`, whereas musl passes the bare name
-through so the kernel returns `EINVAL`); StarryOS uses musl and returns
+through so the kernel returns `EINVAL`); Starry uses musl and returns
 `EINVAL`. The Open POSIX conformance suite passes 119/119 with zero skips on all
 four architectures (x86_64 / aarch64 / riscv64 / loongarch64); the runner counts
 any skip or `PTS_UNRESOLVED` as a failure, so a green run means every one of the
@@ -88,7 +88,7 @@ repository-root license.
 
 ## Kernel implementation
 
-The subsystem lives in the StarryOS kernel:
+The subsystem lives in the Starry kernel:
 
 - `kernel/src/ipc/mqueue.rs` - the queue object (a `FileLike` fd target), the
   global name registry, priority-ordered storage, blocking/timeout via
@@ -98,7 +98,7 @@ The subsystem lives in the StarryOS kernel:
 - `kernel/src/syscall/ipc/mqueue.rs` - the six syscalls and their ABI glue.
 - `kernel/src/pseudofs/mqueue.rs` - the `/dev/mqueue` mqueuefs (real inode
   mode/uid/gid/timestamps per queue).
-- `kernels/starryos/kernel/src/pseudofs/proc/sysctl.rs` - the writable `/proc/sys/fs/mqueue/*` tunables.
+- `kernels/starry/src/pseudofs/proc/sysctl.rs` - the writable `/proc/sys/fs/mqueue/*` tunables.
 
 Limits follow Linux defaults: `msg_default`=10, `msgsize_default`=8192,
 `msg_max`=10, `msgsize_max`=8192, `queues_max`=256, with a privileged caller

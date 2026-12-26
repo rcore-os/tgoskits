@@ -3,7 +3,7 @@
 ## 背景与目标
 
 axtest 原先同时存在 crate 内 `src/axtest.rs`、ArceOS 目录扫描，以及
-StarryOS/Axvisor 聚合测试三种发现方式。测试所有权、Cargo feature、运行时和架构选择
+Starry/Axvisor 聚合测试三种发现方式。测试所有权、Cargo feature、运行时和架构选择
 因此分散在目录约定与 runner 特例中；同一个 crate 的测试还可能被聚合内核重复带入。
 
 本设计把 Cargo metadata 作为唯一事实来源：
@@ -14,11 +14,11 @@ StarryOS/Axvisor 聚合测试三种发现方式。测试所有权、Cargo featur
 - `cargo xtask ktest qemu` 负责 workspace 发现、筛选、构建、运行与汇总；
 - QEMU 支持矩阵优先来自 `[package.metadata.axtest].target_triples`，未声明时读取 `[package.metadata.docs.rs].targets`，CI 按架构串行执行计划。
 
-目标用户是维护通用 crate、ArceOS、StarryOS、Axvisor 与板卡测试的开发者。成功标准是
+目标用户是维护通用 crate、ArceOS、Starry、Axvisor 与板卡测试的开发者。成功标准是
 Cargo 能识别每个测试 target，workspace 运行不会遗漏或重复，显式选择错误能尽早报告，
 并且每个 QEMU 运行单元可以独立定位失败与覆盖率产物。
 
-本次不改变 axtest descriptor、KTAP 输出、StarryOS syscall/Linux ABI、平台启动顺序，
+本次不改变 axtest descriptor、KTAP 输出、Starry syscall/Linux ABI、平台启动顺序，
 也不合并 ArceOS 原有 Rust/C suite。真实板卡调度仍由 `ktest board` 和 ostool 负责。
 
 ## 测试选择边界
@@ -33,7 +33,7 @@ preempt/per-CPU 运行时状态、内核任务调度、真实块设备/文件系
 host-test 能以项目已有的正式 adapter 安装所需上下文，则仍属于标准测试，不应仅为复用
 旧入口而启动 QEMU。axtest 启动依赖链上的库本身不拥有 axtest target：纯逻辑留在所属
 源码文件末尾，依赖真实 ArceOS 调度、IRQ、SMP 或目标架构的行为由
-`test-suit/arceos/rust` 通过生产公开 API 覆盖。不得新增只为让测试通过而模拟内核全局
+`tests/system/arceos/rust` 通过生产公开 API 覆盖。不得新增只为让测试通过而模拟内核全局
 状态的临时 fake runtime。
 
 标准测试继续遵守 Cargo/Rust 的测试边界：验证私有规则的单元测试放在所属实现源文件
@@ -53,9 +53,9 @@ host-test 能以项目已有的正式 adapter 安装所需上下文，则仍属�
 axtest = []
 
 [dev-dependencies]
-axtest = { path = "<relative-path>/components/axtest/axtest" }
+axtest = { path = "<relative-path>/components/testing/axtest/axtest" }
 ax-hal = { path = "<relative-path>/components/ax-hal" }
-ax-std = { path = "<relative-path>/compat/ax-std" }
+ax-std = { path = "<relative-path>/components/compat/ax-std" }
 
 [[test]]
 name = "axtest"
@@ -92,7 +92,7 @@ runtime = "arceos" # 或 starry、axvisor、board
 ```
 
 - `arceos` 复用 ArceOS build/QEMU 配置；
-- `starry` 保留 StarryOS 的 rootfs、AXBT map 和镜像后处理；
+- `starry` 保留 Starry 的 rootfs、AXBT map 和镜像后处理；
 - `axvisor` 保留 Axvisor 的 rootfs 与镜像契约；
 - `board` 不进入 workspace QEMU 计划，只能通过 `cargo xtask ktest board` 执行。
 
@@ -207,13 +207,13 @@ coverage/<package>-<test>-<target>-html/index.html
 
 ArceOS 的四个 QEMU 架构 job 运行 Rust/C suites。启动依赖库原先需要真实运行时的 case
 迁入 Rust suite 后，不再追加 workspace 级 ktest；这避免为每个底层库重复启动同一套
-ArceOS。StarryOS、Axvisor 和 SG2002 板卡测试包保留各自专属 axtest 验收；self-hosted CI
+ArceOS。Starry、Axvisor 和 SG2002 板卡测试包保留各自专属 axtest 验收；self-hosted CI
 的 `cache_key` 继续为空字符串。
 
 迁移时先把可在宿主运行的部分改为普通 `#[test]`，只有剩余的目标运行时测试才移入
 `tests/axtest.rs`。Starry kernel 的白盒 case 位于所属实现文件末尾，由
 `src/axtest_kernel.rs` 的单一 target 共享内部 root；该 runner 不包含测试 façade。
-StarryOS/Axvisor 聚合 bin 不再通过 feature、dev-dependency 或 link-only import 捎带其他
+Starry/Axvisor 聚合 bin 不再通过 feature、dev-dependency 或 link-only import 捎带其他
 crate descriptor。SG2002 测试标记为 `board` runtime。
 
 旧的 `cargo xtask arceos test qemu --test-group axtest` 目录发现入口已移除并只给出迁移

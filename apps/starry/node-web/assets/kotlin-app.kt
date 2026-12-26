@@ -1,4 +1,4 @@
-// kotlin-app.kt — source for the StarryOS node-web Kotlin/JS carpet.
+// kotlin-app.kt — source for the Starry node-web Kotlin/JS carpet.
 //
 // Compiled by the Kotlin 2.0.21 Kotlin/JS IR backend to a self-contained commonjs
 // module (kotlin-app.js) that self-executes main() on load and prints six golden

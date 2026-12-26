@@ -38,9 +38,8 @@ use alloc::vec::Vec;
 use axum::Json;
 use serde_json::{Value, json};
 
-use crate::control::domain::host;
-
 use super::table;
+use crate::control::domain::host;
 
 /// Control-plane contract version. Bumped when the response shape changes in a
 /// way an older frontend cannot ignore.

@@ -5,11 +5,11 @@ sidebar_label: "环境准备"
 
 # 环境准备
 
-ArceOS、StarryOS 和 Axvisor 共用同一套宿主工具链、QEMU 环境和 `cargo xtask` 命令入口。
+ArceOS、Starry 和 Axvisor 共用同一套宿主工具链、QEMU 环境和 `cargo xtask` 命令入口。
 
 :::tip 快速开始
 
-在支持项目技能的智能体中打开 TGOSKits 仓库，发送 `$studio 运行 StarryOS`。在浏览器所在电脑的终端执行返回的一行命令，从总览打开运行中的实验。看到 Shell 提示符后点击「接管输入」即可操作。[复制提示词或终端命令](/agent)
+在支持项目技能的智能体中打开 TGOSKits 仓库，发送 `$studio 运行 Starry`。在浏览器所在电脑的终端执行返回的一行命令，从总览打开运行中的实验。看到 Shell 提示符后点击「接管输入」即可操作。[复制提示词或终端命令](/agent)
 
 :::
 
@@ -20,7 +20,7 @@ flowchart LR
   A[环境准备] --> B[QEMU 验证]
   B --> C{选择系统}
   C --> D[ArceOS]
-  C --> E[StarryOS]
+  C --> E[Starry]
   C --> F[Axvisor]
 ```
 
@@ -31,7 +31,7 @@ flowchart LR
 | 方式 | 适用场景 | 成本 |
 | --- | --- | --- |
 | 预构建容器 | 第一次启动系统，或希望使用与容器 CI 同类的工具链 | 需要 Docker 和访问镜像仓库，下载后即可检查环境 |
-| 本地构建容器 | 需要修改 `container/Dockerfile`，或按当前源码中的版本构建镜像 | 初次构建需要下载依赖和编译 QEMU 等工具，占用较多时间和空间 |
+| 本地构建容器 | 需要修改 `tools/containers/Dockerfile`，或按当前源码中的版本构建镜像 | 初次构建需要下载依赖和编译 QEMU 等工具，占用较多时间和空间 |
 | 手动安装 | 已有 Linux 工具链，或需要在宿主直接调试 | 自行维护 QEMU、Rust 和额外构建依赖 |
 
 ### 1.1 最低要求
@@ -57,7 +57,7 @@ cd tgoskits
 
 先按发行版安装 Docker Engine，并在宿主机运行 `docker run --rm hello-world`。出现 `Hello from Docker!` 表示 Docker 能启动容器。若命令无法连接 Docker daemon，检查服务是否运行以及当前账户是否有访问权限。[Docker Engine 安装说明](https://docs.docker.com/engine/install/)
 
-标准镜像由 `container/Dockerfile` 构建，已包含 QEMU、Rust 和交叉工具链。拉取后从仓库根目录启动容器，将源码挂载到容器的 `/workspace`。
+标准镜像由 `tools/containers/Dockerfile` 构建，已包含 QEMU、Rust 和交叉工具链。拉取后从仓库根目录启动容器，将源码挂载到容器的 `/workspace`。
 
 ```bash
 # 拉取预构建镜像
@@ -89,7 +89,7 @@ qemu-system-riscv64 --version
 在仓库根目录运行 `docker build`，使用当前检出中的 Dockerfile 和工具链版本。镜像构建完成后会标记为 `tgoskits-env`，启动后同样使用上一节的检查命令验证 `/workspace`。
 
 ```bash
-docker build -t tgoskits-env -f container/Dockerfile .
+docker build -t tgoskits-env -f tools/containers/Dockerfile .
 docker run -it --rm -v "$(pwd)":/workspace -w /workspace tgoskits-env
 ```
 
@@ -173,5 +173,5 @@ cargo starry --help
 | 目标 | 文档 | 常用命令 |
 |------|------|----------|
 | ArceOS | [ArceOS 快速上手](./arceos) | `cargo arceos defconfig qemu-riscv64` |
-| StarryOS | [StarryOS 快速上手](./starryos) | `cargo starry defconfig qemu-riscv64` |
+| Starry | [Starry 快速上手](./starry) | `cargo starry defconfig qemu-riscv64` |
 | Axvisor | [Axvisor 快速上手](./axvisor) | `cargo axvisor defconfig qemu-aarch64` |

@@ -15,9 +15,9 @@ target = "aarch64-unknown-none-softfloat"
 # The same three guests the non-intlog case registers: one layout, two
 # hypervisor builds, so the guest configs live once in the shared library.
 vm_configs = [
-    "platforms/examples/axplat-dyn/axvisor/configs/vms/qemu/aarch64/arceos-fs-guest1.toml",
-    "platforms/examples/axplat-dyn/axvisor/configs/vms/qemu/aarch64/arceos-fs-guest2.toml",
-    "platforms/examples/axplat-dyn/axvisor/configs/vms/qemu/aarch64/arceos-fs-guest3.toml",
+    "platforms/axplat-dyn/boards/qemu-aarch64/axvisor/guests/arceos-fs-guest1.toml",
+    "platforms/axplat-dyn/boards/qemu-aarch64/axvisor/guests/arceos-fs-guest2.toml",
+    "platforms/axplat-dyn/boards/qemu-aarch64/axvisor/guests/arceos-fs-guest3.toml",
 ]
 
 [env]

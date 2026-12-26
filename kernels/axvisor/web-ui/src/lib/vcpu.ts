@@ -1,8 +1,8 @@
 //! vCPU presentation helpers.
 //!
 //! The control plane reports one vCPU's CPU affinity as AxVisor's
-//! `phys_cpu_set: Option<usize>` (`virtualization/axvm/src/vcpu.rs`), i.e. a
-//! **bitmask**: `phys_cpu_ids = [1]` becomes `0b10` (`virtualization/axvm/src/config.rs`
+//! `phys_cpu_set: Option<usize>` (`components/virtualization/axvm/src/vcpu.rs`), i.e. a
+//! **bitmask**: `phys_cpu_ids = [1]` becomes `0b10` (`components/virtualization/axvm/src/config.rs`
 //! documents the mapping) and `None` becomes `null`. Everything here works on
 //! that mask — the panel must never treat it as a list of CPU ids.
 

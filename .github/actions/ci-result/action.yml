@@ -44,4 +44,4 @@ runs:
         if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
           args+=(--summary-file "$GITHUB_STEP_SUMMARY")
         fi
-        python3 scripts/test/ci_result.py "${args[@]}"
+        python3 tools/ci/ci_result.py "${args[@]}"

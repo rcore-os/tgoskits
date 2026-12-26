@@ -1,7 +1,7 @@
 #!/bin/sh
 # go-cli-carpet.sh — INDUSTRIAL-GRADE, DOC-GROUNDED carpet for the Go toolchain CLI.
 #
-# StarryOS #764 Go-1.26 language delivery. The existing go126test (main.go) covers the
+# Starry #764 Go-1.26 language delivery. The existing go126test (main.go) covers the
 # RUNTIME/LANGUAGE layer (goroutines/channels/generics/errors/1.26 features) but exercises
 # ZERO `go` CLI subcommands. THIS carpet covers the `go` command surface exhaustively:
 # every documented subcommand, every nested subcommand (go mod <sub>, go work <sub>,

@@ -3,7 +3,7 @@
 // The Alpine base rootfs busybox is built without the `httpd` applet, so the
 // gateway's upstream backends are provided by this self-contained server
 // instead. It is cross-compiled to a static musl binary at prebuild time (no
-// runtime dependency, runs directly on StarryOS), and forks one child per
+// runtime dependency, runs directly on Starry), and forks one child per
 // connection. The reply body echoes the received method, request URI and a few
 // request headers so the carpet can assert routing, path/host rewriting and
 // request-header mutation; a fixed `X-Backend-Secret` response header lets it

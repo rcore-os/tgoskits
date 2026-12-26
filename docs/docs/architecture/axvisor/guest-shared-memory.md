@@ -410,11 +410,11 @@ output_size = 0x18000
 | 客户机 | 发现与映射 | 通知与对上接口 |
 | --- | --- | --- |
 | ArceOS | [共享 PCI 驱动](https://github.com/rcore-os/tgoskits/blob/dev/drivers/ax-driver/src/pci/ivshmem.rs)及 [ArceOS 适配](https://github.com/rcore-os/tgoskits/blob/dev/apps/arceos/ivshmem-pci/src/arceos.rs)提供接入入口；适配有 `discover()` 与 `discover_auto()`。 | 可使用 MSI-X 或轮询；[Rust 会话适配](https://github.com/rcore-os/tgoskits/blob/dev/apps/arceos/ivshmem-pci/src/ivshmem.rs)对接协议核心。 |
-| StarryOS | [内核适配](https://github.com/rcore-os/tgoskits/blob/dev/kernels/starryos/kernel/src/pseudofs/dev/ivshmem.rs)按 profile 提供 `/dev/ivshmem` 和 `/dev/ivshmem-peer<N>`；通过 `ioctl` 与受限 `mmap` 对接用户态。 | 内核把设备事件交给会话和等待者，用户态通过 [C 适配](https://github.com/rcore-os/tgoskits/blob/dev/apps/starry/ivshmem/src/starry_ivshmem.c)使用公共接口。 |
+| Starry | [内核适配](https://github.com/rcore-os/tgoskits/blob/dev/kernels/starry/kernel/src/pseudofs/dev/ivshmem.rs)按 profile 提供 `/dev/ivshmem` 和 `/dev/ivshmem-peer<N>`；通过 `ioctl` 与受限 `mmap` 对接用户态。 | 内核把设备事件交给会话和等待者，用户态通过 [C 适配](https://github.com/rcore-os/tgoskits/blob/dev/apps/starry/ivshmem/src/starry_ivshmem.c)使用公共接口。 |
 | Zephyr | 编译期设备树的 ECAM、PCI 内存窗口和 ITS 接线须与运行时规划匹配。[Zephyr 驱动](https://github.com/rcore-os/tgoskits/blob/dev/apps/zephyr/ivshmem/src/tgos_ivshmem_zephyr.c)负责枚举、验证能力与 MMU 映射。 | 支持 MSI-X 唤醒或轮询，由 [C 适配](https://github.com/rcore-os/tgoskits/blob/dev/apps/zephyr/ivshmem/src/ivshmem_zephyr.c)向应用提供接口。 |
 | Linux | 用户态经 [sysfs 发现与校验](https://github.com/rcore-os/tgoskits/blob/dev/apps/linux/ivshmem/lib/discovery.c)选择设备。NC 使用 `resource2_wc`；WB 用[配套 `ivshmem.ko`](https://github.com/rcore-os/tgoskits/blob/dev/apps/linux/ivshmem/bar2-wb/ivshmem.c)提供的 `/dev/tgos-ivshmem-<BDF>`，不回退到 `resource2_wc`。 | 四端用例使用[轮询后端](https://github.com/rcore-os/tgoskits/blob/dev/apps/linux/ivshmem/lib/backend_polling.c)，使用门铃与来源位图；公共 C 接口由客户机适配实现。 |
 
-StarryOS 的[会话层](https://github.com/rcore-os/tgoskits/blob/dev/kernels/starryos/kernel/src/pseudofs/dev/ivshmem_session.rs)会对共享映射检查会话代际和读写方向；设备节点不是任意 BAR2 读写入口。Zephyr 的设备树描述的是 PCI 枚举资源，不需要把 ivshmem 端点再声明成独立 MMIO 设备。
+Starry 的[会话层](https://github.com/rcore-os/tgoskits/blob/dev/kernels/starry/kernel/src/pseudofs/dev/ivshmem_session.rs)会对共享映射检查会话代际和读写方向；设备节点不是任意 BAR2 读写入口。Zephyr 的设备树描述的是 PCI 枚举资源，不需要把 ivshmem 端点再声明成独立 MMIO 设备。
 
 ### 6.4 公共 C ABI
 
@@ -434,7 +434,7 @@ StarryOS 的[会话层](https://github.com/rcore-os/tgoskits/blob/dev/kernels/st
 
 ### 6.5 验证用例
 
-在仓库根目录可用以下命令选择 QEMU 用例：smoke 面向基本发布与订阅，mesh 面向 `99` 个 ArceOS 客户机的两两消息和确认，[mix](https://github.com/rcore-os/tgoskits/blob/dev/test-suit/axvisor/qemu/aarch64/ivshmem-mix/README.md) 面向 ArceOS、Zephyr、StarryOS、Linux 四端的两两通信。
+在仓库根目录可用以下命令选择 QEMU 用例：smoke 面向基本发布与订阅，mesh 面向 `99` 个 ArceOS 客户机的两两消息和确认，[mix](https://github.com/rcore-os/tgoskits/blob/dev/test-suit/axvisor/qemu/aarch64/ivshmem-mix/README.md) 面向 ArceOS、Zephyr、Starry、Linux 四端的两两通信。
 
 下表按用例列出拓扑、覆盖点与仓库根目录命令的选择项。这些是验证入口，不是运行结果。
 
@@ -442,7 +442,7 @@ StarryOS 的[会话层](https://github.com/rcore-os/tgoskits/blob/dev/kernels/st
 | --- | --- | --- | --- |
 | [QEMU smoke](https://github.com/rcore-os/tgoskits/blob/dev/test-suit/axvisor/qemu/aarch64/ivshmem-smoke/README.md) | 两个 ArceOS 客户机、raw 配对 | `48 B` 请求和应答、最后一条消息、关闭后重新打开检查。 | `--test-case qemu/aarch64/ivshmem-smoke` |
 | [QEMU mesh](https://github.com/rcore-os/tgoskits/blob/dev/test-suit/axvisor/qemu/aarch64/ivshmem-mesh/tests/ivshmem-mesh.toml) | 99 个 ArceOS 客户机 | 各端完成与 98 个远端的消息和确认；不等于验证 100 端上限。 | `--test-case qemu/aarch64/ivshmem-mesh` |
-| [QEMU mix](https://github.com/rcore-os/tgoskits/blob/dev/test-suit/axvisor/qemu/aarch64/ivshmem-mix/tests/ivshmem-mix.toml) | 四类客户机各一个 | 各端与三个远端通信；StarryOS 另有权限断言。 | `--test-case qemu/aarch64/ivshmem-mix` |
+| [QEMU mix](https://github.com/rcore-os/tgoskits/blob/dev/test-suit/axvisor/qemu/aarch64/ivshmem-mix/tests/ivshmem-mix.toml) | 四类客户机各一个 | 各端与三个远端通信；Starry 另有权限断言。 | `--test-case qemu/aarch64/ivshmem-mix` |
 | Orange Pi 5 Plus 板卡基准 | Linux 发起，Zephyr 暂存并回显 | 共享载荷往返，Linux 做完整内容校验。 | `--board orangepi-5-plus --test-case ivshmem-benchmark` |
 
 smoke 和 mesh 从当前检出的工作树构建 ArceOS；mix 的 ArceOS 端也从当前检出的工作树构建，另外三个客户机使用由测试工具取得的预制镜像包（managed bundle）。

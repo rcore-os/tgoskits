@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# prebuild.sh - provision the StarryOS tun-tap carpet.
+# prebuild.sh - provision the Starry tun-tap carpet.
 #
 # Cross-compiles the self-contained tun-echo probe to a static musl binary for
 # the target arch and stages it plus the driver script into the overlay. No

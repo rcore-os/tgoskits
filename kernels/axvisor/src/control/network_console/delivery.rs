@@ -106,8 +106,10 @@ mod tests {
         use core::sync::atomic::{AtomicBool, Ordering};
         use std::{sync::Arc, thread, time::Duration};
 
-        use ax_task::sync::irq::{IrqWaitCell, IrqWorkerWaiter};
-        use ax_task::thread::current::current_thread_handle;
+        use ax_task::{
+            sync::irq::{IrqWaitCell, IrqWorkerWaiter},
+            thread::current::current_thread_handle,
+        };
 
         let signal = Arc::new(IrqWaitCell::new());
         let waiting = Arc::new(AtomicBool::new(false));

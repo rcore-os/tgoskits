@@ -92,20 +92,19 @@ const iconLibrary = {
 /* ── Component Workspace Diagram ─────────────────────────── */
 function ComponentWorkspaceDiagram() {
   const repos = [
-    { name: 'axcpu', path: 'components/ax-cpu', tone: 'memory' },
-    { name: 'arm_vgic', path: 'virtualization/arm_vgic', tone: 'virtualization' },
-    { name: 'rockchip-npu', path: 'drivers/npu/rockchip-npu', tone: 'driver' },
+    { name: 'arceos', path: 'kernels/arceos', tone: 'memory' },
+    { name: 'starry', path: 'kernels/starry', tone: 'driver' },
+    { name: 'axvisor', path: 'kernels/axvisor', tone: 'virtualization' },
   ];
-
   const hubItems = [
-    { title: '外部仓库汇聚', desc: ['登记上游来源与目标目录', '按领域分类维护组件映射'] },
-    { title: 'Subtree 同步工具', desc: ['repo.py list / pull / push', '集成验证后同步回上游'] },
-    { title: '来源边界清晰', desc: ['repos.csv · target_dir · category'] },
+    { title: '平台实现', desc: ['src/'] },
+    { title: '板卡资料', desc: ['boards/'] },
+    { title: '可执行程序入口', desc: ['bin/'] },
   ];
 
   return (
-    <div className="workspace-diagram" aria-label="Git Subtree component workspace workflow">
-      <div className="workspace-diagram__title">Git Subtree 映射：外部仓库 ↔ 统一工作区 ↔ 上游</div>
+    <div className="workspace-diagram" aria-label="平台选择内核库并链接生成可执行文件">
+      <div className="workspace-diagram__title">三个内核库和对应的平台入口</div>
       <div className="workspace-diagram__flow">
         <div className="workspace-diagram__repos workspace-diagram__repos--source">
           {repos.map((repo) => (
@@ -120,8 +119,8 @@ function ComponentWorkspaceDiagram() {
           <span /><span /><span />
         </div>
         <div className="workspace-diagram__hub">
-          <strong>TGOSKits</strong>
-          <span>统一集成工作区</span>
+          <strong>axplat-dyn</strong>
+          <span>动态平台</span>
           <div className="workspace-diagram__hub-divider" />
           {hubItems.map((item, index) => (
             <div className="workspace-diagram__hub-item" key={item.title}>
@@ -138,24 +137,14 @@ function ComponentWorkspaceDiagram() {
             <div className={`workspace-diagram__repo workspace-diagram__repo--${repo.tone}`} key={`${repo.name}-upstream`}>
               <span className="workspace-diagram__repo-mark" aria-hidden="true" />
               <code className="workspace-diagram__repo-name">{repo.name}</code>
-              <span className="workspace-diagram__repo-path">独立仓库</span>
+              <span className="workspace-diagram__repo-path">{`bin/${repo.name}/src/main.rs`}</span>
             </div>
           ))}
         </div>
       </div>
       <div className="workspace-diagram__command">
-        <code>$ python3 scripts/repo/repo.py list</code>
-        <span>查看组件仓库映射与同步状态</span>
-      </div>
-      <div className="workspace-diagram__lineage">
-        <span>← 组件仓库</span>
-        <strong>集成验证</strong>
-        <span>上游仓库 →</span>
-      </div>
-      <div className="workspace-diagram__tools">
-        <code>$ repo.py pull</code>
-        <code>$ repo.py push</code>
-        <code>repos.csv</code>
+        <code>$ cargo xtask starry build --arch aarch64</code>
+        <span>构建 Starry 镜像</span>
       </div>
     </div>
   );
@@ -237,7 +226,7 @@ function CapabilityIllustration() {
   ];
   const systems = [
     { className: 'arceos', name: 'ArceOS', detail: '模块化运行时' },
-    { className: 'starry', name: 'StarryOS', detail: 'Linux 用户态兼容' },
+    { className: 'starry', name: 'Starry', detail: 'Linux 用户态兼容' },
     { className: 'axvisor', name: 'Axvisor', detail: 'Type-I Hypervisor' },
   ];
   const architectures = ['AArch64', 'RISC-V', 'x86_64', 'LoongArch'];
@@ -246,7 +235,7 @@ function CapabilityIllustration() {
       <div className="capability-art-scroll" tabIndex={0} role="region" aria-label="系统与七类组件能力图，窄屏可横向滚动">
         <svg aria-labelledby="capability-art-title capability-art-description" className="capability-art" role="img" viewBox="0 0 1440 860">
           <title id="capability-art-title">TGOSKits 系统与组件能力全景</title>
-          <desc id="capability-art-description">左侧七类领域组件汇聚至中央 TGOSKits 工作区，右侧连接 ArceOS、StarryOS 与 Axvisor。上方 cargo xtask 编排构建与验证，下方列出四种目标架构。连线表示能力组合，不是逐包依赖图。</desc>
+          <desc id="capability-art-description">左侧七类领域组件汇聚至中央 TGOSKits 工作区，右侧连接 ArceOS、Starry 与 Axvisor。上方 cargo xtask 编排构建与验证，下方列出四种目标架构。连线表示能力组合，不是逐包依赖图。</desc>
           <rect className="capability-art__frame" x="1" y="1" width="1438" height="858" rx="28" />
           <g className="capability-art__connections">
             <path d="M785 136V245" />
@@ -302,7 +291,7 @@ function CapabilitySection() {
     { icon: 'orbit', title: '统一工程编排', desc: 'cargo xtask 是三套系统共用的命令入口，覆盖配置生成、构建、镜像处理、QEMU 与板卡运行以及分层测试，同一条命令在不同目标架构间保持相同的参数约定与判定方式。', to: '/docs/build/overview' },
     { icon: 'grid', title: '内存基础能力', desc: 'memory/ 收录分配器、地址类型、memory set、多架构页表以及 DMA 与 MMIO API，把物理地址转换和资源映射的差异收敛在明确的能力边界内。', to: '/docs/architecture/memory/overview' },
     { icon: 'layers', title: '任务与调度原语', desc: 'ax-task、axsched、cpumask、ax-lazyinit 与 timer_list 提供与具体系统无关的任务调度核心、调度算法、CPU 掩码、惰性初始化和定时事件。', to: '/docs/architecture/overview' },
-    { icon: 'server', title: '文件与进程组件', desc: 'axfs-ng-vfs、ax-fs-ng 与 rsext4 组成文件系统层，StarryOS 侧的 starry-kernel、starry-signal 与 starry-vm 承载进程、信号和地址空间语义。', to: '/docs/architecture/fs/overview' },
+    { icon: 'server', title: '文件与进程组件', desc: 'axfs-ng-vfs、ax-fs-ng 与 rsext4 组成文件系统层，Starry 侧的 starry、starry::signal 与 starry::user_abi 承载进程、信号和地址空间语义。', to: '/docs/architecture/fs/overview' },
     { icon: 'chip', title: '虚拟化基础对象', desc: 'virtualization/ 提供 axvm、axaddrspace 与 axdevice 等基础对象，以及 arm_vgic、riscv_vplic、x86_vlapic 虚拟中断控制器，由 Axvisor 组合成完整的 VMM。', to: '/docs/architecture/axvisor' },
     { icon: 'plug', title: '设备能力接口', desc: 'dma-api、mmio-api、irq-framework 与 drivers/interface/ 下的 rdif-* 接口 crate 描述设备能力，使具体驱动实现不必依赖某一个系统的运行时。', to: '/docs/architecture/driver/overview' },
   ];
@@ -382,7 +371,7 @@ function ArchitectureIllustration() {
 function ArchitectureSection() {
   const architectureFlow = [
     { index: '04', code: 'ENTRY', label: '场景入口', desc: '定义目标系统的能力选择、构建参数与运行场景，同一批领域实现通过不同的 package 与 feature 组合装配成面向该场景的镜像。', items: ['feature / package selection', 'board / VM configuration'], tone: 'entry' },
-    { index: '03', code: 'SYSTEM', label: '系统语义', desc: '实现内核生命周期、接口语义与运行策略：ArceOS 的模块化运行时、StarryOS 的 Linux 兼容语义和 Axvisor 的 VMM 都位于这一层。', items: ['OS lifecycle / syscall semantics', 'crate composition / policy'], tone: 'system' },
+    { index: '03', code: 'SYSTEM', label: '系统语义', desc: '实现内核生命周期、接口语义与运行策略：ArceOS 的模块化运行时、Starry 的 Linux 兼容语义和 Axvisor 的 VMM 都位于这一层。', items: ['OS lifecycle / syscall semantics', 'crate composition / policy'], tone: 'system' },
     { index: '02', code: 'SHARED', label: '领域能力', desc: '沉淀跨系统复用的内存、调度、I/O 与虚拟化机制，通过 no_std crate 与 trait 暴露能力，不引入具体系统的运行策略。', items: ['no_std reusable crates', 'traits / capability APIs'], tone: 'shared' },
     { index: '01', code: 'PLATFORM', label: '平台边界', desc: '适配 CPU 架构、固件、板级资源与设备访问，把启动、内存布局、时钟、中断和设备发现事实转换为上层可消费的稳定接口。', items: ['arch / board adapters', 'MMIO / DMA / IRQ contracts'], tone: 'platform' },
   ];
@@ -442,8 +431,8 @@ function ComponentWorkspaceSection() {
       id="component-workspace"
       className="section-shell--component-workspace"
       eyebrow="Component Workspace"
-      title="Git Subtree 组件同步工作流"
-      description="scripts/repo/repos.csv 登记组件来源映射，每条记录包含上游地址、分支、目标目录与分类；同步前应先确认目标目录有效。同步动作由维护者通过 repo.py 显式执行，组件改动不会自动写回上游仓库。"
+      title="从内核库到平台入口"
+      description="平台负责硬件启动与最终链接。选择系统后，先看 platforms/axplat-dyn/bin 下对应的 main.rs，再沿着启动函数进入 kernels 下的内核实现。"
     >
       <ComponentWorkspaceDiagram />
     </SectionShell>
@@ -461,9 +450,9 @@ function SystemsSection() {
       desc: '在 ArceOS 运行时之上组合虚拟机、客户机地址空间与虚拟设备，通过板级配置和 VM 配置描述 Guest 的资源与设备，并在 shell 或控制平面中管理其生命周期。',
       layers: [['Guest 01', 'Guest 02'], ['AxvmManager · axvm'], ['vCPU', '地址空间', '虚拟设备']], foundation: 'ArceOS · 宿主平台',
       items: ['客户机资源与生命周期管理', '多架构虚拟化组件'] },
-    { id: 'starry', accent: 'accent-starry', name: 'StarryOS', subtitle: 'Linux 兼容操作系统',
+    { id: 'starry', accent: 'accent-starry', name: 'Starry', subtitle: 'Linux 兼容操作系统',
       desc: '在 ArceOS 基础设施之上实现 Linux 兼容的进程、syscall、文件系统与 rootfs 语义，使未修改的 Linux 用户态程序可以直接运行在共享组件提供的底层机制之上。',
-      layers: [['Linux 用户态 · Rootfs'], ['starry-kernel · syscall'], ['进程 / 信号', '内存 / 文件']], foundation: 'ArceOS · 共享组件与平台',
+      layers: [['Linux 用户态 · Rootfs'], ['starry · syscall'], ['进程 / 信号', '内存 / 文件']], foundation: 'ArceOS · 共享组件与平台',
       items: ['Linux 用户态接口兼容', '进程与资源管理语义'] },
   ];
 
@@ -485,8 +474,8 @@ function DocsSection() {
   const docs = [
     { title: '入门与运行', desc: '了解项目结构和目标架构，准备宿主环境，再运行第一份系统镜像。', links: [{ label: '项目概览', to: '/docs/introduction/overview' }, { label: '快速开始', to: '/docs/quickstart/overview' }, { label: '项目架构', to: '/docs/introduction/project' }] },
     { title: '构建与验证', desc: '查询可用板卡名、写入构建配置、生成系统镜像，并通过命令参考和测试入口确认判定规则。', links: [{ label: '命令参考', to: '/docs/build/commands' }, { label: '配置系统', to: '/docs/build/configuration' }, { label: '测试入口', to: '/docs/build/test' }] },
-    { title: '系统上手', desc: '分别查阅 ArceOS、StarryOS 与 Axvisor 的环境准备、rootfs 或 Guest 准备以及 QEMU 启动步骤。', links: [{ label: 'ArceOS', to: '/docs/quickstart/arceos' }, { label: 'StarryOS', to: '/docs/quickstart/starryos' }, { label: 'Axvisor', to: '/docs/quickstart/axvisor' }] },
-    { title: '扩展与贡献', desc: '理解分层架构与目录边界，掌握 Git Subtree 组件同步机制以及代码和文档的贡献规范。', links: [{ label: '架构设计', to: '/docs/architecture/overview' }, { label: '仓库结构', to: '/docs/contributing/repo' }, { label: '文档贡献', to: '/docs/contributing/docs' }] },
+    { title: '系统上手', desc: '分别查阅 ArceOS、Starry 与 Axvisor 的环境准备、rootfs 或 Guest 准备以及 QEMU 启动步骤。', links: [{ label: 'ArceOS', to: '/docs/quickstart/arceos' }, { label: 'Starry', to: '/docs/quickstart/starry' }, { label: 'Axvisor', to: '/docs/quickstart/axvisor' }] },
+    { title: '扩展与贡献', desc: '理解分层架构与目录边界，了解组件来源与统一维护流程。', links: [{ label: '架构设计', to: '/docs/architecture/overview' }, { label: '仓库结构', to: '/docs/contributing/repo' }, { label: '文档贡献', to: '/docs/contributing/docs' }] },
   ];
 
   return (
@@ -578,7 +567,7 @@ function VerificationIllustration({ type }) {
 function QualitySection() {
   const lanes = [
     { type: 'host', status: 'Local', scope: 'Crate', signal: '快速反馈', title: 'Host 侧组件验证', desc: '按 std_crates.csv 白名单在宿主机上运行标准库测试，并对改动包执行静态检查，不需要目标系统或模拟器即可发现组件级问题。', items: ['cargo xtask clippy', 'cargo xtask test', '按项目清单展开功能与目标组合'] },
-    { type: 'qemu', status: 'System', scope: 'System image', signal: '完整语义', title: 'QEMU 系统级验证', desc: '构建目标系统镜像并在 QEMU 中运行，由 test-suit 配置中的成功与失败规则判定 syscall、进程、设备和 Guest 引导行为是否符合预期。', items: ['ArceOS Rust / C / axtest 用例', 'StarryOS grouped system + TTY 输入', 'Axvisor Guest 引导与交互'] },
+    { type: 'qemu', status: 'System', scope: 'System image', signal: '完整语义', title: 'QEMU 系统级验证', desc: '构建目标系统镜像并在 QEMU 中运行，由 tests/system 配置中的成功与失败规则判定 syscall、进程、设备和 Guest 引导行为是否符合预期。', items: ['ArceOS Rust / C / axtest 用例', 'Starry grouped system + TTY 输入', 'Axvisor Guest 引导与交互'] },
     { type: 'board', status: 'Scenario', scope: 'Physical board', signal: '真实设备', title: '板级场景回归', desc: '在自托管板卡上执行端到端场景，确认启动、设备与 Guest 行为在真实硬件上与 QEMU 的结论一致；执行与否取决于硬件可用性。', items: ['platforms/* 编译与启动验证', 'VM / Guest 配置兼容性回归', '共享 crate 的多系统影响面检查'] },
   ];
 
@@ -613,10 +602,10 @@ function QualitySection() {
 /* ── Hardware Enablement Section ─────────────────────────── */
 function HardwareSection() {
   const architectures = [
-    { arch: 'aarch64', target: 'aarch64-unknown-none-softfloat', platform: 'QEMU virt；板卡验证以 OrangePi-5-Plus 为主', note: 'ArceOS · StarryOS · Axvisor' },
-    { arch: 'riscv64', target: 'riscv64gc-unknown-none-elf', platform: 'QEMU virt；Axvisor 启用 sstc', note: 'ArceOS · StarryOS · Axvisor' },
-    { arch: 'x86_64', target: 'x86_64-unknown-none', platform: 'q35 · ACPI；Axvisor 的 QEMU 用例需要 KVM 与 Intel VMX / AMD SVM', note: 'ArceOS · StarryOS · Axvisor' },
-    { arch: 'loongarch64', target: 'loongarch64-unknown-none-softfloat', platform: 'QEMU virt；Axvisor 使用动态 UEFI/OVMF，需要 LVZ 容器', note: 'ArceOS · StarryOS · Axvisor' },
+    { arch: 'aarch64', target: 'aarch64-unknown-none-softfloat', platform: 'QEMU virt；板卡验证以 OrangePi-5-Plus 为主', note: 'ArceOS · Starry · Axvisor' },
+    { arch: 'riscv64', target: 'riscv64gc-unknown-none-elf', platform: 'QEMU virt；Axvisor 启用 sstc', note: 'ArceOS · Starry · Axvisor' },
+    { arch: 'x86_64', target: 'x86_64-unknown-none', platform: 'q35 · ACPI；Axvisor 的 QEMU 用例需要 KVM 与 Intel VMX / AMD SVM', note: 'ArceOS · Starry · Axvisor' },
+    { arch: 'loongarch64', target: 'loongarch64-unknown-none-softfloat', platform: 'QEMU virt；Axvisor 使用动态 UEFI/OVMF，需要 LVZ 容器', note: 'ArceOS · Starry · Axvisor' },
   ];
 
   const driverCategories = [
@@ -630,13 +619,13 @@ function HardwareSection() {
   ];
 
   const boardEvidence = [
-    { board: 'OrangePi-5-Plus', systems: 'ArceOS PMU · StarryOS suites · Axvisor Linux/Starry Guest' },
+    { board: 'OrangePi-5-Plus', systems: 'ArceOS PMU · Starry suites · Axvisor Linux/Starry Guest' },
     { board: 'Phytium Pi', systems: 'Axvisor Linux Guest' },
     { board: 'ROC-RK3568-PC', systems: 'Axvisor Linux Guest' },
     { board: 'ASUS NUC15 CRH', systems: 'Axvisor Linux Guest' },
-    { board: 'AKA-00-SG2002', systems: 'StarryOS suites' },
-    { board: 'VisionFive 2', systems: 'StarryOS suites' },
-    { board: 'JL LSGD2K10', systems: 'StarryOS suites' },
+    { board: 'AKA-00-SG2002', systems: 'Starry suites' },
+    { board: 'VisionFive 2', systems: 'Starry suites' },
+    { board: 'JL LSGD2K10', systems: 'Starry suites' },
   ];
 
   return (
@@ -645,7 +634,7 @@ function HardwareSection() {
       className="section-shell--hardware"
       eyebrow="Hardware Enablement"
       title="四架构平台与设备使能"
-      description="四种架构都具备 ArceOS、StarryOS 与 Axvisor 的 QEMU 构建与测试入口，差异集中在虚拟平台模型和启动路径上。drivers/ 按设备类型组织驱动核心与具体实现，通过 rdif-* 等能力接口接入系统。物理板卡用例登记在 CI 清单中，实际执行取决于变更路由、自托管运行器和硬件可用性。"
+      description="四种架构都具备 ArceOS、Starry 与 Axvisor 的 QEMU 构建与测试入口，差异集中在虚拟平台模型和启动路径上。drivers/ 按设备类型组织驱动核心与具体实现，通过 rdif-* 等能力接口接入系统。物理板卡用例登记在 CI 清单中，实际执行取决于变更路由、自托管运行器和硬件可用性。"
     >
       <div className="hardware-layout">
         <div className="hardware-platforms">
@@ -713,7 +702,7 @@ export default function Home() {
       <main ref={pageRef}>
         <QuickStart>
           <h1>TGOSKits</h1>
-          <p>在同一个 Rust 工作区开发 ArceOS、StarryOS 和 Axvisor。用 QEMU 启动 StarryOS，直接进入 Shell，无需开发板。</p>
+          <p>在同一个 Rust 工作区开发 ArceOS、Starry 和 Axvisor。用 QEMU 启动 Starry，直接进入 Shell，无需开发板。</p>
           <div className={layout.actions}>
             <Link className={layout.primaryButton} to="/agent">探索 Studio</Link>
             <Link className={layout.secondaryButton} to="/docs/introduction/overview">项目概览</Link>

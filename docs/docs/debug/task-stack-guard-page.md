@@ -9,7 +9,7 @@ sidebar_label: "Task Stack Guard Page"
 
 ## 1. 分配与释放
 
-`components/ax-task` 只持有 opaque `StackHandle`，不参与 VMA 或物理页分配。`axruntime/src/thread/resources.rs` 的 `RuntimeStack` 持有 heap 或 virtual backing，线程 resource reaper 负责在上下文停止使用后消费 handle。
+`components/runtime/ax-task` 只持有 opaque `StackHandle`，不参与 VMA 或物理页分配。`axruntime/src/thread/resources.rs` 的 `RuntimeStack` 持有 heap 或 virtual backing，线程 resource reaper 负责在上下文停止使用后消费 handle。
 
 ### 1.1 虚拟栈布局
 
@@ -83,11 +83,11 @@ task stack guard page hit: fault_addr=0x..., stack=[0x.....0x...), guard=[0x....
 cargo xtask arceos test qemu --arch x86_64 --test-group rust --test-case task-stack-guard-page
 ```
 
-运行器规则位于 `scripts/axbuild/src/test/normal/arceos/rust_suite/profile.rs`。正则使用 ASCII 单词边界，与实际匹配器的 DFA 能力一致。
+运行器规则位于 `tools/axbuild/src/test/normal/arceos/rust_suite/profile.rs`。正则使用 ASCII 单词边界，与实际匹配器的 DFA 能力一致。
 
 ### 3.2 系统配置
 
-Starry 的 `paging` 由 `starryos`、`starryos` 和 axbuild 构建入口统一传递；不再设置单独的栈保护 feature。默认 Starry 构建已经包含 guard 分配、fault 诊断和编译器栈保护。
+Starry 的 `paging` 由 `starry`、`starry` 和 axbuild 构建入口统一传递；不再设置单独的栈保护 feature。默认 Starry 构建已经包含 guard 分配、fault 诊断和编译器栈保护。
 
 ```bash
 cargo xtask starry test qemu --arch x86_64 -c qemu/system

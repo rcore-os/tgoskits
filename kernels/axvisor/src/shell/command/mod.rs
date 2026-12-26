@@ -16,17 +16,16 @@ mod base;
 mod history;
 mod vm;
 
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    string::{String, ToString},
+    sync::LazyLock,
+    vec::Vec,
+};
+
 pub use base::*;
 pub use history::{CommandHistory, redraw_line};
 pub use vm::*;
-
-use std::string::String;
-use std::sync::LazyLock;
-use std::vec::Vec;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    string::ToString,
-};
 
 pub static COMMAND_TREE: LazyLock<BTreeMap<String, CommandNode>> =
     LazyLock::new(build_command_tree);
@@ -572,8 +571,9 @@ pub fn handle_builtin_commands(input: &str, history: Option<&mut CommandHistory>
 
 #[cfg(all(target_arch = "aarch64", feature = "rt-trace"))]
 fn trace_capture(args: &[String]) {
-    use ax_runtime::rt_trace;
     use std::io::{BufWriter, Write};
+
+    use ax_runtime::rt_trace;
 
     let write_capture = |path: &str| -> std::io::Result<()> {
         let records = rt_trace::stop();

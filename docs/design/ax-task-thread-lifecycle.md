@@ -6,7 +6,7 @@
 
 ### 1.1 所有权分层
 
-核心调度组件（ax-task）拥有调度状态和公共线程执行生命周期；运行时装配层（ax-runtime）提供架构资源装配；StarryOS 的线程对象持有 Linux 每线程状态并引用共享的进程数据。操作系统扩展直接安装到线程规格上，不经过内核线程或运行时线程的外层扩展转发。公共创建统一走装配器（builder）入口，运行队列和唤醒句柄保持非泛型，避免把操作系统差异扩散进调度器。
+核心调度组件（ax-task）拥有调度状态和公共线程执行生命周期；运行时装配层（ax-runtime）提供架构资源装配；Starry 的线程对象持有 Linux 每线程状态并引用共享的进程数据。操作系统扩展直接安装到线程规格上，不经过内核线程或运行时线程的外层扩展转发。公共创建统一走装配器（builder）入口，运行队列和唤醒句柄保持非泛型，避免把操作系统差异扩散进调度器。
 
 ### 1.2 顺序对照
 
@@ -263,7 +263,7 @@ idle 入睡前必须在关中断的等待边界重检待处理工作：测试邮
 
 ### 10.1 已验证范围
 
-四架构（x86_64、AArch64、RISC-V64、LoongArch64）在真实 QEMU 执行下通过：ArceOS 完整 Rust 套件与生命周期、PI 互斥、CPU 生命周期专项组；StarryOS 内核 axtest（约 180 项量级，覆盖装配回滚、切换矩阵、信号、robust、PI）与系统用例（clone 浮点继承、clone TLS 与 pidfd/parent_tid 错误顺序、execve、线程生命周期 exec、等待选项、vfork、组退出 SIGCHLD、seccomp TSYNC、信号队列 ABI、共享内存族、消息队列、futex 同键重排、socketpair 顺序、exec robust、多线程 exec）；Axvisor 的 GICv3 ITS 定时器压力场景；增量标准库测试与定向静态检查。调度延迟微基准在单 CPU TCG、交错启动三次、每次七轮取中位数的条件下测得：
+四架构（x86_64、AArch64、RISC-V64、LoongArch64）在真实 QEMU 执行下通过：ArceOS 完整 Rust 套件与生命周期、PI 互斥、CPU 生命周期专项组；Starry 内核 axtest（约 180 项量级，覆盖装配回滚、切换矩阵、信号、robust、PI）与系统用例（clone 浮点继承、clone TLS 与 pidfd/parent_tid 错误顺序、execve、线程生命周期 exec、等待选项、vfork、组退出 SIGCHLD、seccomp TSYNC、信号队列 ABI、共享内存族、消息队列、futex 同键重排、socketpair 顺序、exec robust、多线程 exec）；Axvisor 的 GICv3 ITS 定时器压力场景；增量标准库测试与定向静态检查。调度延迟微基准在单 CPU TCG、交错启动三次、每次七轮取中位数的条件下测得：
 
 | 指标 | 基线 | 重构后 | 变化 | 三次启动中位数范围（基线 / 重构后） |
 | --- | --- | --- | --- | --- |

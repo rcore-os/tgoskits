@@ -5,7 +5,7 @@ sidebar_label: "概览"
 
 # Rootfs 处理实现
 
-Rootfs 是 TGOSKits 运行 StarryOS、Axvisor、部分 ArceOS 场景和 QEMU 测试用例时共享的文件系统资产。当前实现由 `scripts/axbuild/src/image/` 管理镜像来源和本地存储，由 `scripts/axbuild/src/rootfs/` 管理镜像内容注入、扩容和 QEMU drive 补丁，再由 `starry/`、`axvisor/`、`arceos/` 与 `test/case/` 按各自语义消费这些能力。
+Rootfs 是 TGOSKits 运行 Starry、Axvisor、部分 ArceOS 场景和 QEMU 测试用例时共享的文件系统资产。当前实现由 `tools/axbuild/src/image/` 管理镜像来源和本地存储，由 `tools/axbuild/src/rootfs/` 管理镜像内容注入、扩容和 QEMU drive 补丁，再由 `starry/`、`axvisor/`、`arceos/` 与 `test/case/` 按各自语义消费这些能力。
 
 ## 1. 总体模型
 
@@ -18,7 +18,7 @@ Rootfs 处理链路分为“镜像来源”“工作镜像”“运行时改写�
 | 层级 | 默认位置 | 主要代码 | 作用 |
 | --- | --- | --- | --- |
 | 下载缓存 | `/tmp/tgosimages` | `image/config.rs`、`image/storage.rs` | 保存 registry 副本和已校验的压缩归档 |
-| 工作 rootfs | `<target_directory>/axbuild/rootfs` | `Storage::pull_rootfs_image()` | 保存可被 StarryOS、Axvisor、app 和调试命令修改的 `.img` |
+| 工作 rootfs | `<target_directory>/axbuild/rootfs` | `Storage::pull_rootfs_image()` | 保存可被 Starry、Axvisor、app 和调试命令修改的 `.img` |
 | app 工作区 | `<workspace>/tmp/axbuild/starry-app/<app>` | `starry/app/rootfs.rs` | 保存 app prebuild 的 `staging-root` 和 `overlay` |
 | QEMU case 工作区 | `<workspace>/target/<target>/qemu-cases/<case>` | `test/case/layout.rs` | 保存测试构建目录、overlay、per-case rootfs 和 rootfs 缓存 |
 | board case 工作区 | `<workspace>/target/<target>/board-cases/<case>` | `board_case_asset_layout()` | 保存板卡测试上传目录和构建中间产物 |
@@ -33,7 +33,7 @@ Rootfs 处理链路分为“镜像来源”“工作镜像”“运行时改写�
 flowchart LR
     REG["tgosimages registry"] --> DL["download_dir 归档"]
     DL --> EXT["extract_dir 工作 rootfs"]
-    EXT --> STARRY["StarryOS qemu/rootfs"]
+    EXT --> STARRY["Starry qemu/rootfs"]
     EXT --> AXVISOR["Axvisor qemu"]
     EXT --> APP["Starry app rootfs"]
     EXT --> CASE["QEMU case rootfs"]
@@ -106,7 +106,7 @@ flowchart TD
 
 ### 2.4 架构映射
 
-默认 rootfs 名称来自 `context/arch.rs` 的 `ARCH_SPECS`。`default_rootfs_image_for_arch()` 被 StarryOS、Axvisor、ArceOS 显式 rootfs 和 `cargo xtask image pull --arch` 共同使用。
+默认 rootfs 名称来自 `context/arch.rs` 的 `ARCH_SPECS`。`default_rootfs_image_for_arch()` 被 Starry、Axvisor、ArceOS 显式 rootfs 和 `cargo xtask image pull --arch` 共同使用。
 
 | 架构 | Rust target | 默认 rootfs | qemu-user 候选 |
 | --- | --- | --- | --- |
@@ -119,11 +119,11 @@ flowchart TD
 
 ## 3. 内容改写
 
-Rootfs 内容改写统一经过 `scripts/axbuild/src/rootfs/inject.rs`。这层只面向 ext 类镜像，通过 `debugfs` 读取文件、替换文件、导出整棵 rootfs 或注入 overlay，不直接处理 QEMU 参数。
+Rootfs 内容改写统一经过 `tools/axbuild/src/rootfs/inject.rs`。这层只面向 ext 类镜像，通过 `debugfs` 读取文件、替换文件、导出整棵 rootfs 或注入 overlay，不直接处理 QEMU 参数。
 
 ### 3.1 读取和替换
 
-`read_text_file()`、`read_binary_file()` 和 `replace_file()` 用于定点读取或替换 guest 内文件。StarryOS 的 `ensure_apk_region_in_rootfs()` 依赖这些接口读取 `/etc/apk/repositories`、写回区域镜像源，并同步 `/etc/resolv.conf` 为 QEMU slirp 可用的 `10.0.2.3`。
+`read_text_file()`、`read_binary_file()` 和 `replace_file()` 用于定点读取或替换 guest 内文件。Starry 的 `ensure_apk_region_in_rootfs()` 依赖这些接口读取 `/etc/apk/repositories`、写回区域镜像源，并同步 `/etc/resolv.conf` 为 QEMU slirp 可用的 `10.0.2.3`。
 
 | 函数 | 行为 | 典型使用 |
 | --- | --- | --- |
@@ -195,8 +195,8 @@ QEMU rootfs 挂载由 `rootfs/qemu::patch_rootfs()` 统一处理。它解析 `-d
 
 | 模式 | 选择规则 | 使用场景 |
 | --- | --- | --- |
-| `EnsureDiskBootNet` | 优先 `id=disk0`，再选直接 block interface，再选已被 device 引用的 drive；缺失时补 NVMe、drive 和 netdev | StarryOS 默认 QEMU、ArceOS 显式 rootfs |
-| `ReplaceDriveOnly` | 替换 `disk0` 或其别名 drive；缺失但有 matching block device 时插入 drive | Axvisor、StarryOS 动态平台、测试配置 |
+| `EnsureDiskBootNet` | 优先 `id=disk0`，再选直接 block interface，再选已被 device 引用的 drive；缺失时补 NVMe、drive 和 netdev | Starry 默认 QEMU、ArceOS 显式 rootfs |
+| `ReplaceDriveOnly` | 替换 `disk0` 或其别名 drive；缺失但有 matching block device 时插入 drive | Axvisor、Starry 动态平台、测试配置 |
 
 默认 wiring 使用 `disk0`、`nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65` 和 `user,id=net0`。如果配置使用 `if=sd` 这类直接挂载接口，patcher 会尊重已有块设备语义。
 
@@ -209,7 +209,7 @@ QEMU rootfs 挂载由 `rootfs/qemu::patch_rootfs()` 统一处理。它解析 `-d
 | `Discard` | rootfs drive 增加 `snapshot=on` | 会移除全局 `-snapshot` |
 | `Persist` | 不添加 drive snapshot | 若全局 `-snapshot` 存在或 rootfs drive 已有非 off snapshot，则报错 |
 
-StarryOS 普通 QEMU 和 Axvisor 普通 QEMU 使用 persist，让用户显式运行后的 rootfs 改动保留。QEMU 测试路径使用 discard，避免一次测试的写入影响下一次测试或共享镜像。
+Starry 普通 QEMU 和 Axvisor 普通 QEMU 使用 persist，让用户显式运行后的 rootfs 改动保留。QEMU 测试路径使用 discard，避免一次测试的写入影响下一次测试或共享镜像。
 
 ### 4.3 路径重写
 
@@ -219,9 +219,9 @@ Checked-in QEMU TOML 可以使用 `${workspace}/target/axbuild/rootfs/<name>.img
 
 ## 5. 系统消费
 
-三套系统对 rootfs 的所有权不同：StarryOS 默认依赖 managed Alpine rootfs，Axvisor 可以从 VM 配置推导 guest rootfs，ArceOS 默认运行仍保留 FAT32 兼容镜像。文档和配置应按系统边界描述行为，避免把一种系统的 rootfs 语义套到另一个系统。
+三套系统对 rootfs 的所有权不同：Starry 默认依赖 managed Alpine rootfs，Axvisor 可以从 VM 配置推导 guest rootfs，ArceOS 默认运行仍保留 FAT32 兼容镜像。文档和配置应按系统边界描述行为，避免把一种系统的 rootfs 语义套到另一个系统。
 
-### 5.1 StarryOS
+### 5.1 Starry
 
 `cargo xtask starry rootfs` 调用 `ensure_rootfs_in_tmp_dir()`，按 arch 准备默认 managed rootfs，并在 ext 镜像上同步 APK 镜像源和 QEMU slirp DNS。`cargo xtask starry qemu` 也会先调用 `ensure_qemu_rootfs_ready()`，再用 `patch_qemu_rootfs()` 把 QEMU 配置指向默认或显式 rootfs。
 
@@ -234,7 +234,7 @@ Checked-in QEMU TOML 可以使用 `${workspace}/target/axbuild/rootfs/<name>.img
 
 `ArgsQemu::resolved_rootfs_write_policy()` 优先使用显式的 `--rootfs-write-policy`。试用外部发行版镜像时，可以加上 `--rootfs-write-policy discard`，让 QEMU 将客户机写入留在临时磁盘快照中。
 
-StarryOS 动态平台通过 feature 判断选择 `ReplaceDriveOnly`，避免 rootfs patcher 擅自添加不属于动态平台配置的设备。非动态平台则使用 `EnsureDiskBootNet`，保证默认 QEMU 参数包含根盘和用户网络。
+Starry 动态平台通过 feature 判断选择 `ReplaceDriveOnly`，避免 rootfs patcher 擅自添加不属于动态平台配置的设备。非动态平台则使用 `EnsureDiskBootNet`，保证默认 QEMU 参数包含根盘和用户网络。
 
 ### 5.2 Starry App
 
@@ -279,13 +279,13 @@ Axvisor 使用 `ReplaceDriveOnly`，因为 VM 配置、firmware、CPU 和设备�
 
 ### 5.5 ArceOS
 
-ArceOS 默认 QEMU rootfs 不走 managed Alpine 镜像，而是由 `prepare_default_qemu_fat32_rootfs()` 为 QEMU 配置中命名为 `disk.img` 或 `arceos-*-fat32.img` 的 drive 创建 64 MiB FAT32 镜像。这个兼容路径保留到 ArceOS、StarryOS 和 Axvisor 的文件系统契约统一之后。
+ArceOS 默认 QEMU rootfs 不走 managed Alpine 镜像，而是由 `prepare_default_qemu_fat32_rootfs()` 为 QEMU 配置中命名为 `disk.img` 或 `arceos-*-fat32.img` 的 drive 创建 64 MiB FAT32 镜像。这个兼容路径保留到 ArceOS、Starry 和 Axvisor 的文件系统契约统一之后。
 
 显式 `cargo xtask arceos qemu --rootfs ...` 会进入 `arceos/rootfs.rs` 的 managed rootfs 解析和 `EnsureDiskBootNet` patch 流程。ArceOS QEMU 测试如果识别到 FAT32 rootfs，则通过 `isolate_qemu_test_rootfs()` 给 rootfs drive 设置 discard 策略。
 
 ## 6. 测试资产
 
-QEMU case 的 rootfs 处理位于 `scripts/axbuild/src/execution/case/`，被 StarryOS 和 Axvisor 测试复用。它把“case 资产构建”和“QEMU 写入隔离”分开：前者决定是否生成 per-case rootfs，后者由 rootfs patcher 设置 drive snapshot。
+QEMU case 的 rootfs 处理位于 `tools/axbuild/src/execution/case/`，被 Starry 和 Axvisor 测试复用。它把“case 资产构建”和“QEMU 写入隔离”分开：前者决定是否生成 per-case rootfs，后者由 rootfs patcher 设置 drive snapshot。
 
 ### 6.1 Pipeline 选择
 
@@ -331,7 +331,7 @@ target/<target>/qemu-cases/<case>/
 | --- | --- | --- |
 | 架构和 target | `arch`、`target` | 交叉工具链和 guest ABI 变化 |
 | pipeline | `CasePipeline::as_str()` | 不同资产构建方式产物不同 |
-| 环境变量 | `CaseAssetConfig::cache_env_vars` | StarryOS 包含 `STARRY_APK_REGION` |
+| 环境变量 | `CaseAssetConfig::cache_env_vars` | Starry 包含 `STARRY_APK_REGION` |
 | pipeline 版本 | `PYTHON_PIPELINE_CACHE_VERSION` 等常量 | 构建脚本格式或依赖闭包规则变化 |
 | rootfs 指纹 | `hash_rootfs_fingerprint()` | 共享 rootfs 内容或大小变化 |
 | case 文件树 | `hash_tree()` | 测试源码、脚本或配置变化 |
@@ -346,9 +346,9 @@ cache hit 时，`prepare_case_assets_sync()` 直接把 `cache/rootfs/<sha256>.im
 
 ### 6.5 系统差异
 
-StarryOS 测试的 `starry_case_asset_config()` 会在 staging root 内写入 host DNS，并通过 `starry_guest_package_env()` 按 `STARRY_APK_REGION` 改写 APK repository。Axvisor 测试的 `axvisor_case_asset_config()` 不准备 guest package 环境，也不把额外环境变量纳入 rootfs cache key。
+Starry 测试的 `starry_case_asset_config()` 会在 staging root 内写入 host DNS，并通过 `starry_guest_package_env()` 按 `STARRY_APK_REGION` 改写 APK repository。Axvisor 测试的 `axvisor_case_asset_config()` 不准备 guest package 环境，也不把额外环境变量纳入 rootfs cache key。
 
-Axvisor 测试在 build 阶段还会准备 configured BusyBox initramfs，并在运行阶段用 `rootfs::patch_qemu_rootfs_path()` 对准备好的 case rootfs 设置 discard。StarryOS 测试则会先收集所有 QEMU 配置里的 managed rootfs 路径，统一确保这些 rootfs 已经存在，再逐 case 准备资产。
+Axvisor 测试在 build 阶段还会准备 configured BusyBox initramfs，并在运行阶段用 `rootfs::patch_qemu_rootfs_path()` 对准备好的 case rootfs 设置 discard。Starry 测试则会先收集所有 QEMU 配置里的 managed rootfs 路径，统一确保这些 rootfs 已经存在，再逐 case 准备资产。
 
 ## 7. 专用场景
 
@@ -364,7 +364,7 @@ Axvisor 测试在 build 阶段还会准备 configured BusyBox initramfs，并在
 
 `apps/starry/nixos` 使用 app-owned rootfs preparation。`build-rootfs.sh` 根据 `flake.lock` 构建 x86_64 NixOS-style userspace 镜像，并发布到 QEMU 配置引用的 managed rootfs 路径；`STARRY_NIXOS_REUSE_ROOTFS=1` 只允许复用带 manifest 且通过校验的既有镜像。
 
-这个流程不执行 Alpine APK 安装、repository rewrite 或 overlay 注入。它的成功条件、manifest 字段和回滚方式应以 `apps/starry/nixos/README.md` 和 `architecture/starryos/nixos-stage2.md` 为准。
+这个流程不执行 Alpine APK 安装、repository rewrite 或 overlay 注入。它的成功条件、manifest 字段和回滚方式应以 `apps/starry/nixos/README.md` 和 `architecture/starry/nixos-stage2.md` 为准。
 
 ### 7.3 大型应用
 
@@ -386,7 +386,7 @@ Rootfs 相关变更应先确认它修改的是镜像来源、内容注入、QEMU
 
 新增 distro 关键字需要同时考虑 registry 文件名、`resolve_rootfs_path()` 的裸参数扩展、QEMU TOML 中的 managed 路径和测试缓存失效。仅向 registry 添加 `rootfs-<arch>-<distro>.img` 不会自动让 CLI 裸参数识别 `<distro>`。
 
-如果新发行版不是 ext 镜像，`inject.rs` 的 debugfs 注入、StarryOS APK rewrite、test case overlay 和 `image resize` 都不能直接套用。维护者应为对应文件系统新增明确能力边界，而不是让 ext 专用函数静默跳过关键步骤。
+如果新发行版不是 ext 镜像，`inject.rs` 的 debugfs 注入、Starry APK rewrite、test case overlay 和 `image resize` 都不能直接套用。维护者应为对应文件系统新增明确能力边界，而不是让 ext 专用函数静默跳过关键步骤。
 
 ### 8.3 新增测试资产
 

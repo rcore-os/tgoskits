@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 'use strict';
 /*
- * node-carpet.js — INDUSTRIAL-GRADE Node.js language + stdlib carpet for StarryOS #764.
+ * node-carpet.js — INDUSTRIAL-GRADE Node.js language + stdlib carpet for Starry #764.
  *
  * Doc-grounded against https://nodejs.org/api/ (full module index) and the ES2023+ language
  * surface. Every assertion is observable; every version-gated feature is guarded against the

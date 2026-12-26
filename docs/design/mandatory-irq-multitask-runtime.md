@@ -12,7 +12,7 @@
 
 `irq` 与 `multitask` Cargo feature 被彻底删除，不提供 deprecated 或 no-op 兼容层。
 所有真实平台必须实现 IRQ framework、timer 和公共 dispatch 能力；所有 ArceOS、
-StarryOS 与 Axvisor 构建都使用完整多任务运行时。裸 `irq`、`multitask` 以及
+Starry 与 Axvisor 构建都使用完整多任务运行时。裸 `irq`、`multitask` 以及
 `ax-*/irq`、`ax-*/multitask` 等旧输入不做 axbuild 特判，由 Cargo 按未知 feature
 正常报错；调用方应直接删除它们。
 

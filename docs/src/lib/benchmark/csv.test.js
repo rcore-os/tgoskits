@@ -6,7 +6,7 @@ import {comparisonCsv} from './csv.js';
 test('comparisonCsv writes a header and one line per row', () => {
   const csv = comparisonCsv([
     {
-      source: 'StarryOS',
+      source: 'Starry',
       case: 'sysbench',
       group: 'sysbench',
       metric: 'sysbench/cpu-1',
@@ -21,7 +21,7 @@ test('comparisonCsv writes a header and one line per row', () => {
   assert.equal(
     csv,
     '系统,用例,分组,指标,单位,方向,当前值,基线,变化(%),状态\r\n' +
-      'StarryOS,sysbench,sysbench,sysbench/cpu-1,events/s,越高越好,251.16,248.5,1.07,持平\r\n',
+      'Starry,sysbench,sysbench,sysbench/cpu-1,events/s,越高越好,251.16,248.5,1.07,持平\r\n',
   );
 });
 

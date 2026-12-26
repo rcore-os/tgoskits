@@ -149,7 +149,7 @@
       "options": {
         "cwd": "${workspaceFolder}",
         "env": {
-          "TGOS_DEBUG_COMMAND": "cargo xtask axvisor qemu --debug --preset qemu-aarch64 --qemu-config platforms/examples/axplat-dyn/axvisor/configs/qemu/qemu-aarch64.toml",
+          "TGOS_DEBUG_COMMAND": "cargo xtask axvisor qemu --debug --preset qemu-aarch64 --qemu-config platforms/axplat-dyn/boards/qemu-aarch64/axvisor/qemu-aarch64.toml",
           "TGOS_DEBUG_PORT": "1234",
           "TGOS_DEBUG_SESSION": "axvisor",
           "TGOS_DEBUG_STATE_DIR": "${workspaceFolder}/target/qemu-debug"
@@ -200,7 +200,7 @@
       }
     },
     {
-      "label": "TGOS: Build StarryOS debug image",
+      "label": "TGOS: Build Starry debug image",
       "hide": true,
       "type": "process",
       "command": "cargo",
@@ -225,17 +225,17 @@
       }
     },
     {
-      "label": "TGOS: Prepare StarryOS QEMU debug",
+      "label": "TGOS: Prepare Starry QEMU debug",
       "hide": true,
       "dependsOrder": "sequence",
       "dependsOn": [
-        "TGOS: Build StarryOS debug image",
-        "TGOS: Start StarryOS QEMU debug"
+        "TGOS: Build Starry debug image",
+        "TGOS: Start Starry QEMU debug"
       ],
       "problemMatcher": []
     },
     {
-      "label": "TGOS: Start StarryOS QEMU debug",
+      "label": "TGOS: Start Starry QEMU debug",
       "hide": true,
       "isBackground": true,
       "type": "process",
@@ -274,7 +274,7 @@
       }
     },
     {
-      "label": "TGOS: Stop StarryOS QEMU debug",
+      "label": "TGOS: Stop Starry QEMU debug",
       "hide": true,
       "type": "process",
       "command": "python3",

@@ -1,25 +1,25 @@
 ---
 name: starry-test-suit
-description: 在本仓库中新增、重新分组、适配或验证 StarryOS 测试套件用例。处理 `test-suit/starryos`、Starry 的 `qemu-*.toml` 或 `board-*.toml`、QEMU 构建包装目录、分组系统用例、成功或失败匹配规则、C、命令行、Python 或分组用例文件，以及 Starry 测试套件的持续集成或 `xtask` 行为时使用。
+description: 在本仓库中新增、重新分组、适配或验证 Starry 测试套件用例。处理 `tests/system/starry`、Starry 的 `qemu-*.toml` 或 `board-*.toml`、QEMU 构建包装目录、分组系统用例、成功或失败匹配规则、C、命令行、Python 或分组用例文件，以及 Starry 测试套件的持续集成或 `xtask` 行为时使用。
 ---
 
 # Starry 测试套件
 
 ## 概述
 
-StarryOS 测试由数据驱动。用例位于 `test-suit/starryos`，发现与执行逻辑主要位于：
+Starry 测试由数据驱动。用例位于 `tests/system/starry`，发现与执行逻辑主要位于：
 
-- `scripts/axbuild/src/test/normal/starry/mod.rs`
-- `scripts/axbuild/src/execution/qemu/mod.rs`
-- `scripts/axbuild/src/execution/case/mod.rs`
-- `scripts/axbuild/src/execution/build/mod.rs`
+- `tools/axbuild/src/test/normal/starry/mod.rs`
+- `tools/axbuild/src/execution/qemu/mod.rs`
+- `tools/axbuild/src/execution/case/mod.rs`
+- `tools/axbuild/src/execution/build/mod.rs`
 
-QEMU 用例构建 `starryos` 软件包，并运行对应体系结构的 `qemu-<arch>.toml`。板卡用例针对板卡目标构建 StarryOS，再通过板卡运行器执行 `board-<board>.toml`。
+QEMU 用例构建 `starry` 软件包，并运行对应体系结构的 `qemu-<arch>.toml`。板卡用例针对板卡目标构建 Starry，再通过板卡运行器执行 `board-<board>.toml`。
 
 ## 与其他测试层的边界
 
-- 宿主 `std` 只验证算法、数据结构、状态机、协议解析和错误转换；不能用 fake runtime、fake IRQ、fake timer 或 shell prompt 代替 StarryOS 运行证据。
-- ArceOS 的真实调度、IPI、IRQ、timer、SMP、affinity 和上下文切换优先放在 `test-suit/arceos/rust`，使用 `cargo xtask arceos test qemu ...`。
+- 宿主 `std` 只验证算法、数据结构、状态机、协议解析和错误转换；不能用 fake runtime、fake IRQ、fake timer 或 shell prompt 代替 Starry 运行证据。
+- ArceOS 的真实调度、IPI、IRQ、timer、SMP、affinity 和上下文切换优先放在 `tests/system/arceos/rust`，使用 `cargo xtask arceos test qemu ...`。
 - Starry kernel 私有 Linux ABI、namespace、procfs、pipe、epoll 和内核生命周期语义保留在本 suite 或 Starry kernel axtest；Axvisor 和板卡专有行为分别使用 `cargo xtask ktest qemu`/`cargo xtask ktest board`。
 - 同一 crate 可以同时有 std 模型测试和 QEMU/axtest 集成测试；按独立行为与故障种类去重，上层只补充低层无法证明的真实装配或运行时行为。不能用 host 编译、fake runtime 或 shell prompt 替代目标运行时证据。
 
@@ -31,19 +31,19 @@ ArceOS Rust QEMU 的发现与 runner 契约见 `arceos-test-adapter`。
 
 ## 工作流程
 
-1. 检查 `test-suit/starryos` 下的目标目录，以及 `scripts/axbuild/src/test/normal/starry/mod.rs` 中当前测试流程。
-2. 判断用例运行于 QEMU 还是板卡，再选择根级用例或 `test-suit/starryos` 下的构建包装目录。
-3. QEMU 用例可以直接位于 `test-suit/starryos/<case>` 并带匹配的 `build-*.toml`，也可以位于含相应构建配置的包装目录下。只为实际通过的体系结构添加 `qemu-<arch>.toml`。`qemu/standard` 包装目录根部保存构建配置，`system/` 是分组 QEMU 用例。
+1. 检查 `tests/system/starry` 下的目标目录，以及 `tools/axbuild/src/test/normal/starry/mod.rs` 中当前测试流程。
+2. 判断用例运行于 QEMU 还是板卡，再选择根级用例或 `tests/system/starry` 下的构建包装目录。
+3. QEMU 用例可以直接位于 `tests/system/starry/<case>` 并带匹配的 `build-*.toml`，也可以位于含相应构建配置的包装目录下。只为实际通过的体系结构添加 `qemu-<arch>.toml`。`qemu/standard` 包装目录根部保存构建配置，`system/` 是分组 QEMU 用例。
 4. 客户机需要附加文件时，只能选择一种处理流水线：`c/`、`sh/`、`python/`，或使用子用例目录与 `test_commands` 的分组方式。
 5. 板卡用例在用例目录中添加 `board-<board>.toml`，并确认本目录或最近的构建包装目录提供所需 `build-*.toml`。
 6. 使用匹配的 `cargo xtask starry test ...` 命令验证。
-7. 发现规则、持续集成预期或目录约定变化时，同步更新 `test-suit/starryos/GUIDE.md` 和相关文档。
+7. 发现规则、持续集成预期或目录约定变化时，同步更新 `tests/system/starry/GUIDE.md` 和相关文档。
 
 ## 目录规则
 
-- Starry 测试套件不再使用 `normal`、`stress` 等一级测试分组。QEMU 和板卡用例直接从 `test-suit/starryos` 发现。
-- QEMU 配置位于 `test-suit/starryos/<case>/qemu-<arch>.toml`，或 `test-suit/starryos/<build-wrapper>/<case>/qemu-<arch>.toml`。
-- 板卡配置位于 `test-suit/starryos/<case>/board-<board>.toml`，或 `test-suit/starryos/<build-wrapper>/<case>/board-<board>.toml`。
+- Starry 测试套件不再使用 `normal`、`stress` 等一级测试分组。QEMU 和板卡用例直接从 `tests/system/starry` 发现。
+- QEMU 配置位于 `tests/system/starry/<case>/qemu-<arch>.toml`，或 `tests/system/starry/<build-wrapper>/<case>/qemu-<arch>.toml`。
+- 板卡配置位于 `tests/system/starry/<case>/board-<board>.toml`，或 `tests/system/starry/<build-wrapper>/<case>/board-<board>.toml`。
 - 板卡用例依赖非空宿主环境变量时，在同一 case 目录的 `requirements.toml` 中以 `required_env = ["NAME", ...]` 声明。缺失或空值必须明确记为 skipped，不能从发现或 `--list` 中静默删除，也不能构建或占用板卡。
 - 构建配置位于用例目录或最近的构建包装目录，命名为 `build-<target>.toml`；存在时也识别 `build-<arch>.toml`。
 - 构建包装目录保存共享构建配置和多个用例。目录同时含 `build-*` 与 `qemu-*` 或 `board-*` 时，该目录本身也是用例。
@@ -51,7 +51,7 @@ ArceOS Rust QEMU 的发现与 runner 契约见 `arceos-test-adapter`。
 - 板卡发现扫描 `board-*.toml`，并从用例目录或最近的构建包装目录解析构建配置。
 - 发现阶段解析得到的 `ConfigInput` 必须完整保留到请求准备阶段，不能只保留文件路径后再次读取；批次环境在发现前捕获，并由后续请求复用。构建配置缺少必需的 target 时，返回含源文件路径的普通错误，不能使用 `expect` 终止进程。相关入口为 `starry/test/board.rs` 与 `context/resolve.rs`。
 - 批量 QEMU 运行跳过缺少所需 `qemu-<arch>.toml` 的目录。显式 `-c/--test-case` 要求匹配构建包装目录下同时存在用例与配置。Starry QEMU 还接受 `-c qemu/<subcase>` 和 `-c qemu/system/<subcase>`，用于运行 `qemu/system` 中的单个分组子用例。
-- 旧的 `--test-group` 和 `--stress` 入口已删除。普通大型应用、压力、K230 和图形功能工作负载位于 `apps/starry`；nightly 性能及基准图像工作负载位于 `benchmarks/starry`，通过 `cargo xtask starry app ... -t benchmark/<case>` 显式选择或运行各自脚本。
+- 旧的 `--test-group` 和 `--stress` 入口已删除。普通大型应用、压力、K230 和图形功能工作负载位于 `apps/starry`；nightly 性能及基准图像工作负载位于 `tests/benchmarks/starry`，通过 `cargo xtask starry app ... -t benchmark/<case>` 显式选择或运行各自脚本。
 - `-l/--list` 列出所有发现的 Starry QEMU 或板卡用例。`qemu` 等构建包装目录本身没有运行配置时不进入列表。
 - 公开 ID `qemu/system` 对应实体 `qemu/standard/system`。其功能分类下的子项目保留 `CMakeLists.txt` 与 `src/`，不再放独立 QEMU 配置；发现以当前叶目录 ID 为准，重复 ID 必须拒绝。按契约改名时同时核对 target、安装名、定向选择、profile 前缀与超时特例；旧名仅作历史记录，不另建 alias 或副本。
 - 分组父配置可以用 `[[grouped_qemu_profiles]]` 的 `name`、`subcase_prefix`、`config` 将不同模拟器要求拆成互斥启动。`qemu_profiles::expand()` 保留全部未匹配项，并让定向子用例选择使用同一配置；不得用拆分跳过用例。AArch64 `perf-*` 独立使用 icount，普通 system 测试保留默认 MTTCG。
@@ -90,7 +90,7 @@ ArceOS Rust QEMU 的发现与 runner 契约见 `arceos-test-adapter`。
 - `fail_regex`；
 - `timeout`。
 
-命令步骤使用 `[[shell_check_steps]]`。当前 ostool 配置解析器拒绝顶层的 `shell_prefix`、`shell_init_cmd` 和 `shell_init_steps`。较长命令优先使用多行 TOML 字符串。失败匹配规则要收窄，成功标记应稳定且唯一。具体配置见 [Starry 测试套件指南](../../../test-suit/starryos/GUIDE.md)。
+命令步骤使用 `[[shell_check_steps]]`。当前 ostool 配置解析器拒绝顶层的 `shell_prefix`、`shell_init_cmd` 和 `shell_init_steps`。较长命令优先使用多行 TOML 字符串。失败匹配规则要收窄，成功标记应稳定且唯一。具体配置见 [Starry 测试套件指南](../../../tests/system/starry/GUIDE.md)。
 
 真实输入需要客户机先发布准备标记，再由配置中的 `qmp_steps` 发送宿主 QMP 命令。
 分组交互声明真实 `subcase`，由 `prepare_configured_checks()` 按同一子用例选择过滤；
@@ -134,7 +134,7 @@ shell 命令、单步超时或 `shell_check_groups` 的成员预算混用。
 - 板卡用例可声明相对 `board-<board>.toml` 所在目录的 `session_files`。从本地查找到会话端点始终保持原相对路径，不添加别名或远端名称。需要下载会话文件或访问板卡侧服务地址时，在检查步骤的 `shell_cmd` 中使用 `${sessionFile:<relative-path>}`、`${boardServerIp}` 或 `${boardServerHttpBaseUrl}`。
 - 目标具备可用网络驱动时，临时板卡测试文件默认使用会话文件。网络连接或动态主机配置协议路由可能晚于命令行提示符，应使用有界下载重试。只有目标无法取得会话文件，或正在验证持久共享根文件系统状态时才写入 Linux 根文件系统。
 - 含 `c/CMakeLists.txt` 的板卡用例安装到 `target/<target>/board-cases/<case>/runs/<run-id>/upload/`。所有普通文件保持相对路径自动上传。生成文件不要列入 `session_files`；`ostool` 不会自动执行，仍需在检查步骤的 `shell_cmd` 中明确写出 `wget`、`chmod` 和运行命令。
-- 普通大型板卡功能工作负载保留在 `apps/starry`；nightly 性能板卡基准位于 `benchmarks/starry`，通过 `-t benchmark/<case>` 显式选择。含 `rust/Cargo.toml` 的 Starry 应用可用 `starry app board` 把静态辅助程序交叉编译到逐次运行的会话上传根目录；其 `init.sh` 必须通过超文本传输协议显式下载 `${sessionFile:usr/bin/<program>}`、设置可执行位并运行，禁止通过安全外壳协议部署或预装到持久根文件系统。
+- 普通大型板卡功能工作负载保留在 `apps/starry`；nightly 性能板卡基准位于 `tests/benchmarks/starry`，通过 `-t benchmark/<case>` 显式选择。含 `rust/Cargo.toml` 的 Starry 应用可用 `starry app board` 把静态辅助程序交叉编译到逐次运行的会话上传根目录；其 `init.sh` 必须通过超文本传输协议显式下载 `${sessionFile:usr/bin/<program>}`、设置可执行位并运行，禁止通过安全外壳协议部署或预装到持久根文件系统。
 
 ## 验证
 
@@ -148,7 +148,7 @@ cargo xtask starry app qemu -t stress/git --arch riscv64
 cargo xtask starry test board --board orangepi-5-plus --test-case <case>
 ```
 
-修改 `scripts/axbuild` 下 Rust 逻辑时，还要按仓库规则运行格式化和定向静态检查：
+修改 `tools/axbuild` 下 Rust 逻辑时，还要按仓库规则运行格式化和定向静态检查：
 
 ```bash
 cargo fmt
@@ -158,7 +158,7 @@ cargo xtask clippy --package axbuild
 ## 常见错误
 
 - 同一工作区检出中不得并行运行多个 `cargo xtask starry test qemu`。
-- `test-suit/starryos` 不是 Cargo 软件包，不要在其中添加 `Cargo.toml` 或 `src/`。
+- `tests/system/starry` 不是 Cargo 软件包，不要在其中添加 `Cargo.toml` 或 `src/`。
 - 不要依靠构建分组名区分 QEMU 与板卡；前者由 `qemu-<arch>.toml` 发现，后者由 `board-<board>.toml` 发现。
-- 普通大型应用、压力、K230 和图形功能工作负载留在 `apps/starry`；nightly 性能及基准图像工作负载放在 `benchmarks/starry`，不要移入 `test-suit/starryos`。
+- 普通大型应用、压力、K230 和图形功能工作负载留在 `apps/starry`；nightly 性能及基准图像工作负载放在 `tests/benchmarks/starry`，不要移入 `tests/system/starry`。
 - 用例需要对称多处理时，应选用合适的构建分组或配置，例如 `qemu`，不能只添加 QEMU `-smp` 参数。

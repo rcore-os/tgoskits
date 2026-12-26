@@ -259,7 +259,7 @@ jobs:
           if [ "${INCLUDE_STARRY}" = "true" ]; then
             args+=(--source "starry=${STARRY_REPORTS}")
           fi
-          uv run --python 3.13 --no-project python3 scripts/test/ci_perf_updates.py "${args[@]}"
+          uv run --python 3.13 --no-project python3 tools/ci/ci_perf_updates.py "${args[@]}"
           test -s "${output}/arceos.json"
 
       - name: Upload benchmark updates

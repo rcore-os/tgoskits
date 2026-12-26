@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # PrometheusCarpet.py -- industrial end-to-end carpet for the Prometheus monitoring stack on
-# StarryOS. prometheus + promtool are fully-static, CGO-disabled Go binaries (netgo,builtinassets =>
+# Starry. prometheus + promtool are fully-static, CGO-disabled Go binaries (netgo,builtinassets =>
 # embedded web UI, no libc/ld-musl wiring). node_exporter 1.11.1 (the simplest exporter, also a
 # static Go binary) is run as a REAL scrape target so the CORE scrape->ingest->query pipeline is
 # exercised, not just a synthetic scalar.

@@ -14,9 +14,7 @@ license = "Apache-2.0"
 autotests = false
 autobins = false
 include = [
-    ".cargo/config.toml",
     "src/**",
-    "xtask/src/**",
     "README.md",
     "LICENSE*",
     # The dashboard sources ship with the crate so a registry consumer can
@@ -26,12 +24,6 @@ include = [
     "!web-ui/node_modules/**",
     "!web-ui/design/**",
 ]
-
-[[bin]]
-name = "xtask"
-path = "xtask/src/main.rs"
-test = false
-required-features = ["host-xtask"]
 
 [[test]]
 name = "axtest"
@@ -89,7 +81,6 @@ axvm = [
 lockdep = ["axvm", "ax-std/lockdep"]
 net = ["axvm", "ax-std/net", "dep:ax-net"]
 rtc = ["axvm", "ax-std/rtc"]
-host-xtask = ["dep:axbuild", "dep:clap", "dep:tokio"]
 axtest = ["axvm", "dep:axtest"]
 # Exposes `vm test-ram-aperture`, the opt-in owned-RAM aperture probe the
 # AArch64 pool QEMU case drives against a real running guest.
@@ -168,13 +159,7 @@ axvm = { workspace = true, default-features = false, optional = true, features =
 
 [dev-dependencies]
 axfs-backends = { workspace = true, features = ["memory"] }
-axtest = { path = "../../components/axtest/axtest" }
+axtest = { path = "../../components/testing/axtest/axtest" }
 
 [target.'cfg(target_env = "musl")'.dev-dependencies]
 axplat-dyn = { workspace = true, features = ["hv", "smp", "tls"] }
-
-# xtask dependencies (only used on host platforms)
-[target.'cfg(any(windows, all(unix, not(target_env = "musl"))))'.dependencies]
-axbuild = { workspace = true, optional = true }
-clap = { workspace = true, optional = true, features = ["derive"] }
-tokio = { workspace = true, optional = true, features = ["full"] }

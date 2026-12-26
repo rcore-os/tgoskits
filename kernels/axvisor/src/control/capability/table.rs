@@ -44,22 +44,19 @@
 //! the matching candidate on demand, while all other lifecycle actions operate
 //! on VMs already registered in the manager.
 
-use alloc::collections::BTreeSet;
-use alloc::vec::Vec;
+use alloc::{collections::BTreeSet, vec::Vec};
 
-use axum::Router;
-use axum::extract::DefaultBodyLimit;
-use axum::routing::get;
-use axum::routing::{delete, post};
-use axum::routing::{head, patch};
-
-use crate::control::transport::api::files;
-use crate::control::transport::api::host;
-use crate::control::transport::api::vm;
-use crate::control::transport::browser_console;
-use crate::control::transport::events;
+use axum::{
+    Router,
+    extract::DefaultBodyLimit,
+    routing::{delete, get, head, patch, post},
+};
 
 use super::{Endpoint, MANIFEST_PATH, Method, Resource, Verb};
+use crate::control::transport::{
+    api::{files, host, vm},
+    browser_console, events,
+};
 
 /// The router for everything this build serves.
 ///

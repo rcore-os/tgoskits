@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# prebuild.sh — provision the JEE framework carpet for StarryOS.
+# prebuild.sh — provision the JEE framework carpet for Starry.
 #
 # A set of real JEE/JVM frameworks — Jetty (embedded HTTP over loopback), Netty
 # (EmbeddedChannel unit tests + real TCP echo / HTTP-codec loopback servers), MyBatis /
@@ -24,7 +24,7 @@
 #   four per-arch prebuild runs compile it at most once.
 #
 # ── Per-arch JDK17 source — a fresh checkout provisions EVERY arch with a download ──────
-#   StarryOS is libc-agnostic (it runs BOTH musl and glibc binaries), so any prebuilt JDK17
+#   Starry is libc-agnostic (it runs BOTH musl and glibc binaries), so any prebuilt JDK17
 #   with matching major version works, regardless of the libc it was built against:
 #     x86_64 / aarch64 : Alpine v3.22/community openjdk17 apks   (musl native)
 #     loongarch64      : Alpine edge/community openjdk17-loongarch apks (musl native)
@@ -162,7 +162,7 @@ ensure_host_tools() {
     if [[ "$arch" == loongarch64 ]]; then
         # cross-compiling the musl loongarch64 sqlite JNI needs unzip (SQLite amalgamation zip) +
         # perl (the two sqlite3.c source patches xerial applies). The loongarch64-linux-musl-gcc
-        # cross-toolchain is provided out-of-band (StarryOS .starry-env.sh PATH), not apt.
+        # cross-toolchain is provided out-of-band (Starry .starry-env.sh PATH), not apt.
         command -v unzip >/dev/null 2>&1 || missing+=(unzip)
         command -v perl  >/dev/null 2>&1 || missing+=(perl)
     fi
@@ -250,7 +250,7 @@ ensure_jdk17() {
             ensure_asset "$d/openjdk17-loongarch-jre-${v}.apk"          "$ALPINE_CDN/edge/community/loongarch64/openjdk17-loongarch-jre-${v}.apk"          9f867f80ce79cbffe51623e38b3085cb62e6d0d98e459425d8452a24e275f26f ;;
         riscv64)
             # Alpine ships NO riscv64 openjdk17 (only 21/25), so use a DOWNLOADABLE prebuilt GLIBC
-            # riscv64 JDK17 (Adoptium Temurin). StarryOS runs both musl and glibc; the JDK's own
+            # riscv64 JDK17 (Adoptium Temurin). Starry runs both musl and glibc; the JDK's own
             # ld-linux interp is satisfied by the Debian glibc closure staged by
             # stage_glibc_runtime_rv. The prebuilt JDK statically bundles zlib/libstdc++/libgcc,
             # so libc6 is its entire external closure.
@@ -290,7 +290,7 @@ stage_jdk17() {
 # ld-linux-riscv64-lp64d.so.1 references. This MIRRORS the merged java-lang app's
 # stage_real_glibc_rv byte-for-byte (the SAME Debian trixie libc6 deb + sha256): extract the
 # libc6 deb and drop libc/libm/libpthread/librt/libdl into the multiarch search path plus the
-# loader at its interp path (/lib/ld-linux-riscv64-lp64d.so.1). StarryOS runs BOTH musl and
+# loader at its interp path (/lib/ld-linux-riscv64-lp64d.so.1). Starry runs BOTH musl and
 # glibc, so the glibc JDK uses its own interp + this closure while the base rootfs stays musl.
 # The prebuilt JDK statically bundles zlib/libstdc++/libgcc, so libc6 is the ENTIRE external
 # closure it needs (verified via the JDK's readelf NEEDED: libc.so.6 libm.so.6 libpthread.so.0

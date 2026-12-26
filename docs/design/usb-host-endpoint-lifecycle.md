@@ -2,7 +2,7 @@
 
 ## 背景与问题
 
-本设计统一 `crab-usb`、xHCI、EHCI、DWC2、libusb 后端及 StarryOS usbfs 对 USB interface、alternate setting 和 endpoint 的生命周期管理。
+本设计统一 `crab-usb`、xHCI、EHCI、DWC2、libusb 后端及 Starry usbfs 对 USB interface、alternate setting 和 endpoint 的生命周期管理。
 
 直接触发本次重构的问题发生在 OrangePi-5-Plus Starry robot 流程。合入 #1970 后，第二次 UVC `PUT_BALL` 在 pause 阶段打印：
 
@@ -38,7 +38,7 @@ usb queue: completion address 0x18a95e0 is not registered
 - xHCI、EHCI、DWC2 和 umod/libusb 后端；
 - Hub 拓扑断连传播；
 - UVC、HID、USB serial、usbfs 和仓库内 USB 测试调用方；
-- StarryOS UVC 板卡生命周期回归。
+- Starry UVC 板卡生命周期回归。
 
 本次不增加 EHCI 或 DWC2 isochronous 支持。两个后端仍显式返回 `NotSupported`，避免把不完整的调度、带宽和完成语义混入生命周期修复。umod 使用 libusb 的 claim/cancel/event/release 能力，不模拟内核 HCD 命令。
 

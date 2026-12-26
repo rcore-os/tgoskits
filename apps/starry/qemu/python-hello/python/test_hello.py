@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Simple Python test running inside StarryOS."""
+"""Simple Python test running inside Starry."""
 
 import sys
 import os
 
 def main():
-    print(f"Hello from Python {sys.version} on StarryOS!")
+    print(f"Hello from Python {sys.version} on Starry!")
     print(f"PID: {os.getpid()}")
     print(f"CWD: {os.getcwd()}")
     print(f"Platform: {sys.platform}")

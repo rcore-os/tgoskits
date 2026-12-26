@@ -3,10 +3,10 @@ slug: may-2026-retrospective
 title: 2026 年 5 月开发月报
 date: 2026-06-01T23:00:00+08:00
 authors: [tgoskits-team]
-tags: [monthly-report, arceos, starryos, axvisor, axbuild, testing]
+tags: [monthly-report, arceos, starry, axvisor, axbuild, testing]
 ---
 
-2026 年 5 月是 TGOSKits 工作区持续扩展系统能力和工程基础设施的一月。全月共产生 **469 次非合并提交**、**390 次合并 PR**，涉及 **60 位贡献者**。本月的主要工作集中在 StarryOS Linux 兼容性和真实应用支持、Axvisor x86_64/loongarch64 虚拟化能力、RK3588/SG2002/K230 板级支持、图形桌面能力、rsext4 与 SD/MMC 存储路径、以及 axbuild/rootfs/CI 测试基础设施。
+2026 年 5 月是 TGOSKits 工作区持续扩展系统能力和工程基础设施的一月。全月共产生 **469 次非合并提交**、**390 次合并 PR**，涉及 **60 位贡献者**。本月的主要工作集中在 Starry Linux 兼容性和真实应用支持、Axvisor x86_64/loongarch64 虚拟化能力、RK3588/SG2002/K230 板级支持、图形桌面能力、rsext4 与 SD/MMC 存储路径、以及 axbuild/rootfs/CI 测试基础设施。
 
 <!-- truncate -->
 
@@ -23,16 +23,16 @@ tags: [monthly-report, arceos, starryos, axvisor, axbuild, testing]
 
 | 贡献者 | 提交数 | 主要方向 |
 |--------|--------|----------|
-| 周睿 (ZR233) | 117 | StarryOS USB/网络/板级支持、CI、组件发布、驱动迁移 |
+| 周睿 (ZR233) | 117 | Starry USB/网络/板级支持、CI、组件发布、驱动迁移 |
 | eternalcomet | 46 | ArceOS Rust std 支持、示例应用与接口适配 |
 | ZCShou | 40 | axbuild、rootfs、文档、平台配置、CI 与 Axvisor 重构 |
-| 禾可 (Lfan-ke) | 22 | StarryOS loongarch64、OpenJDK、信号、内存与 runtime 修复 |
-| Hong Deyao | 18 | StarryOS 文件系统、procfs、busybox 兼容性 |
+| 禾可 (Lfan-ke) | 22 | Starry loongarch64、OpenJDK、信号、内存与 runtime 修复 |
+| Hong Deyao | 18 | Starry 文件系统、procfs、busybox 兼容性 |
 | Joseph Joshua Anggita | 13 | DRM/KMS、memfd、timerfd、AF_NETLINK、HVF 与图形 bringup |
-| 杨凯森 (yks23) | 12 | StarryOS syscall 上下文、SMP/HVF、axsync/axtask 修复 |
+| 杨凯森 (yks23) | 12 | Starry syscall 上下文、SMP/HVF、axsync/axtask 修复 |
 | CN-TangLin | 10 | eBPF 观测、JIT、用户态测试与 kprobe |
-| Zitao Chen、YanLien、Shuo Zhang、Jiaxin2006、Feiran Qin、CharlieV | 9/人 | StarryOS syscall、rsext4、K230、backtrace、procfs、timer/TTY/网络 |
-| 其他贡献者 | 若干 | StarryOS、Axvisor、ArceOS、网络、文件系统、测试与 CI 修复 |
+| Zitao Chen、YanLien、Shuo Zhang、Jiaxin2006、Feiran Qin、CharlieV | 9/人 | Starry syscall、rsext4、K230、backtrace、procfs、timer/TTY/网络 |
+| 其他贡献者 | 若干 | Starry、Axvisor、ArceOS、网络、文件系统、测试与 CI 修复 |
 
 ---
 
@@ -40,7 +40,7 @@ tags: [monthly-report, arceos, starryos, axvisor, axbuild, testing]
 
 ### 构建系统与 rootfs 流程
 
-5 月 axbuild 的重点是统一 StarryOS、Axvisor 和板级测试场景中的 rootfs、QEMU 和平台配置流程。我们重构了 Axvisor 与 Starry 的 rootfs 处理和 QEMU 配置，将启动参数、磁盘镜像准备、临时配置生成和测试入口集中到更一致的流程中。随后，QEMU 构建配置和测试执行逻辑也完成整理，使托管的 QEMU drive rootfs 镜像可以在 CI 和本地测试中被稳定准备。
+5 月 axbuild 的重点是统一 Starry、Axvisor 和板级测试场景中的 rootfs、QEMU 和平台配置流程。我们重构了 Axvisor 与 Starry 的 rootfs 处理和 QEMU 配置，将启动参数、磁盘镜像准备、临时配置生成和测试入口集中到更一致的流程中。随后，QEMU 构建配置和测试执行逻辑也完成整理，使托管的 QEMU drive rootfs 镜像可以在 CI 和本地测试中被稳定准备。
 
 - [PR #433](https://github.com/rcore-os/tgoskits/pull/433) — Axvisor 与 Starry rootfs / QEMU 配置重构（ZCShou）
 - [PR #527](https://github.com/rcore-os/tgoskits/pull/527) — QEMU 构建配置与测试执行流程重构（ZCShou）
@@ -66,9 +66,9 @@ CI 方面，本月继续围绕 release、fork、hosted Axvisor 测试和 runner 
 
 ### 测试基础设施
 
-测试基础设施继续向真实应用和系统调用覆盖扩展。StarryOS QEMU 测试新增 Rust 用户程序交叉编译流水线，并将 PostgreSQL 覆盖保留在 stress 分组中。随后，Redis、SQLite、MariaDB、DeepSeek TUI、GCC、sched-family、futex、socket、qperf 等应用和系统调用覆盖陆续进入测试矩阵，使 normal/stress 分组更接近真实发行版工作负载。
+测试基础设施继续向真实应用和系统调用覆盖扩展。Starry QEMU 测试新增 Rust 用户程序交叉编译流水线，并将 PostgreSQL 覆盖保留在 stress 分组中。随后，Redis、SQLite、MariaDB、DeepSeek TUI、GCC、sched-family、futex、socket、qperf 等应用和系统调用覆盖陆续进入测试矩阵，使 normal/stress 分组更接近真实发行版工作负载。
 
-- [PR #471](https://github.com/rcore-os/tgoskits/pull/471) — StarryOS QEMU 测试用例 Rust 交叉编译流水线（CharlieV）
+- [PR #471](https://github.com/rcore-os/tgoskits/pull/471) — Starry QEMU 测试用例 Rust 交叉编译流水线（CharlieV）
 - [PR #436](https://github.com/rcore-os/tgoskits/pull/436) — PostgreSQL 覆盖保留在 stress 分组（周睿）
 - [PR #802](https://github.com/rcore-os/tgoskits/pull/802) — Redis app 测试支持（Kevin Choo）
 - [PR #895](https://github.com/rcore-os/tgoskits/pull/895) — sqlite3 CLI 多架构压力测试配置（Hong Song）
@@ -122,9 +122,9 @@ ArceOS 本月继续加强运行时错误发现能力。lockdep 扩展了 task-he
 
 ---
 
-## 三、StarryOS
+## 三、Starry
 
-5 月是 StarryOS Linux 兼容性和真实应用 bringup 快速推进的一月。系统调用、procfs、文件系统、网络、图形、调试、板级支持和测试覆盖都取得了持续进展，工作重点从单点 syscall 修复扩展到更完整的发行版应用运行环境。
+5 月是 Starry Linux 兼容性和真实应用 bringup 快速推进的一月。系统调用、procfs、文件系统、网络、图形、调试、板级支持和测试覆盖都取得了持续进展，工作重点从单点 syscall 修复扩展到更完整的发行版应用运行环境。
 
 ### 进程、信号与系统调用兼容性
 
@@ -182,7 +182,7 @@ rsext4 继续强化异常恢复和高压场景下的稳定性。journal recovery
 
 ### 图形、桌面与应用 bringup
 
-图形桌面相关工作在 5 月从预研进入核心路径合入阶段。DRM dumb buffer、KMS、evdev、sysfs/udev、Weston bringup、AF_UNIX cmsg、memfd seal 和 Apple HVF native execution 等支撑能力陆续进入 dev，使 StarryOS 具备更完整的图形栈 bringup 基础。
+图形桌面相关工作在 5 月从预研进入核心路径合入阶段。DRM dumb buffer、KMS、evdev、sysfs/udev、Weston bringup、AF_UNIX cmsg、memfd seal 和 Apple HVF native execution 等支撑能力陆续进入 dev，使 Starry 具备更完整的图形栈 bringup 基础。
 
 - [PR #506](https://github.com/rcore-os/tgoskits/pull/506)、[PR #514](https://github.com/rcore-os/tgoskits/pull/514) — DRM dumb buffer 与 KMS 能力（Joseph Joshua Anggita）
 - [PR #508](https://github.com/rcore-os/tgoskits/pull/508)、[PR #509](https://github.com/rcore-os/tgoskits/pull/509) — sysfs/udev 与 Weston bringup（Joseph Joshua Anggita）
@@ -202,7 +202,7 @@ rsext4 继续强化异常恢复和高压场景下的稳定性。journal recovery
 
 ### 并发调试与运行时观测
 
-并发与可诊断性方面，StarryOS 受益于工作区 lockdep 和运行时检查增强。futex/robust-list 的关键修复、动态调试控制、raw backtrace、memtrack alloc backtrace、qperf profiling、ax-task wake/preempt 修复和若干 SMP 调度改进，为定位长尾卡死问题提供了更细粒度的观测和回归路径。
+并发与可诊断性方面，Starry 受益于工作区 lockdep 和运行时检查增强。futex/robust-list 的关键修复、动态调试控制、raw backtrace、memtrack alloc backtrace、qperf profiling、ax-task wake/preempt 修复和若干 SMP 调度改进，为定位长尾卡死问题提供了更细粒度的观测和回归路径。
 
 - [PR #415](https://github.com/rcore-os/tgoskits/pull/415) — lockdep task-held tracking 与 QEMU 回归覆盖（Shi Lei）
 - [PR #446](https://github.com/rcore-os/tgoskits/pull/446) — Starry runtime dynamic debug control（linfeng）
@@ -214,7 +214,7 @@ rsext4 继续强化异常恢复和高压场景下的稳定性。journal recovery
 
 ### 板级支持
 
-围绕 RK3588 和 OrangePi 5 Plus，本月继续补齐 USB、网络和板级测试路径。StarryOS 可以通过 usbfs / sysfs 暴露 USB 设备，并添加 USB audio、storage、UVC 与 RKNN 示例；Realtek RTL8125 驱动完成 OrangePi board bringup，RK3588 PCIe clock gates 和 USB PHY clocks 也得到修复。SG2002 平台支持和 RISC-V 动态平台适配也进入 dev。
+围绕 RK3588 和 OrangePi 5 Plus，本月继续补齐 USB、网络和板级测试路径。Starry 可以通过 usbfs / sysfs 暴露 USB 设备，并添加 USB audio、storage、UVC 与 RKNN 示例；Realtek RTL8125 驱动完成 OrangePi board bringup，RK3588 PCIe clock gates 和 USB PHY clocks 也得到修复。SG2002 平台支持和 RISC-V 动态平台适配也进入 dev。
 
 - [PR #404](https://github.com/rcore-os/tgoskits/pull/404) — realtek-rtl8125 OrangePi board bringup（周睿）
 - [PR #474](https://github.com/rcore-os/tgoskits/pull/474) — RK3588 PCIe clock gates（周睿）
@@ -294,7 +294,7 @@ loongarch64 方向从任务拆分推进到部分 vCPU 和平台修复落地。gu
 
 ### RK3588、USB 与 OrangePi 5 Plus
 
-RK3588 和 OrangePi 5 Plus 相关驱动继续补齐。RTL8125 网络驱动完成 OrangePi board bringup，RK3588 PCIe clock gates 和 USB PHY clocks 得到修复，USB host 集成、USB board 支持和 usbfs/sysfs 暴露路径也支撑了 StarryOS 侧的 USB audio、storage、UVC 与 RKNN 示例。
+RK3588 和 OrangePi 5 Plus 相关驱动继续补齐。RTL8125 网络驱动完成 OrangePi board bringup，RK3588 PCIe clock gates 和 USB PHY clocks 得到修复，USB host 集成、USB board 支持和 usbfs/sysfs 暴露路径也支撑了 Starry 侧的 USB audio、storage、UVC 与 RKNN 示例。
 
 - [PR #404](https://github.com/rcore-os/tgoskits/pull/404) — realtek-rtl8125 OrangePi board bringup（周睿）
 - [PR #474](https://github.com/rcore-os/tgoskits/pull/474) — RK3588 PCIe clock gates（周睿）
@@ -305,7 +305,7 @@ RK3588 和 OrangePi 5 Plus 相关驱动继续补齐。RTL8125 网络驱动完成
 
 ### SD/MMC 与板级存储
 
-SD/MMC 方向开始抽象可复用 host backend，完整的可复用 SD/MMC 协议和 host 驱动进入 dev。后续板级测试围绕 PhytiumPi、ROC-RK3568 和 Axvisor board test 展开，为 StarryOS 与 Axvisor 共用存储路径提供基础。
+SD/MMC 方向开始抽象可复用 host backend，完整的可复用 SD/MMC 协议和 host 驱动进入 dev。后续板级测试围绕 PhytiumPi、ROC-RK3568 和 Axvisor board test 展开，为 Starry 与 Axvisor 共用存储路径提供基础。
 
 - reusable SD/MMC host backends 初步实现（YanLien）
 - [PR #538](https://github.com/rcore-os/tgoskits/pull/538) — 可复用 SD/MMC 协议与 host 驱动（YanLien）
@@ -313,7 +313,7 @@ SD/MMC 方向开始抽象可复用 host backend，完整的可复用 SD/MMC 协�
 
 ### SG2002 与 RISC-V 动态平台
 
-SG2002 方向在 5 月进入 dev。平台支持合入后，CI build 修复和 RISC-V 动态平台适配继续补齐，为后续实际板级 smoke、外设覆盖和 StarryOS 测试矩阵联动做准备。
+SG2002 方向在 5 月进入 dev。平台支持合入后，CI build 修复和 RISC-V 动态平台适配继续补齐，为后续实际板级 smoke、外设覆盖和 Starry 测试矩阵联动做准备。
 
 - [PR #554](https://github.com/rcore-os/tgoskits/pull/554) — SG2002 平台支持（周睿）
 - [PR #929](https://github.com/rcore-os/tgoskits/pull/929) — SG2002 CI build 修复（周睿）
@@ -325,7 +325,7 @@ SG2002 方向在 5 月进入 dev。平台支持合入后，CI build 修复和 RI
 
 5 月的工作主要围绕以下几个方向展开：
 
-1. **Linux 兼容性与真实应用**：StarryOS 在进程、信号、内存、文件系统、procfs、TTY、网络、busybox、Debian/Alpine 应用和多架构测试覆盖上继续补齐。
+1. **Linux 兼容性与真实应用**：Starry 在进程、信号、内存、文件系统、procfs、TTY、网络、busybox、Debian/Alpine 应用和多架构测试覆盖上继续补齐。
 2. **图形与桌面能力**：DRM/KMS、evdev、sysfs/udev、Weston、memfd seal 和 Apple HVF 相关支撑进入核心路径。
 3. **虚拟化能力**：Axvisor x86_64 SVM/VMX guest boot、loongarch64 guest timer/IPI、board tests、allocator、IRQ/FDT 和 rootfs/QEMU 配置持续完善。
 4. **构建与测试基础设施**：axbuild/rootfs/QEMU 配置进一步统一，CI 对 release、fork、safe.directory、hosted/self-hosted runner、Starry grouped tests 和真实应用压力测试做了加固。

@@ -9,9 +9,9 @@ sidebar_label: "设备发现"
 
 ## 初始化与探测
 
-动态平台的后期初始化通过 `somehal::post_paging()` 调用 `platforms/somehal/src/driver.rs` 的 `rdrive_setup()`。该函数优先使用设备树，其次使用 ACPI 根指针。两者均不可用时会记录警告并跳过初始化。固定硬件平台可以自行调用 `rdrive::init(rdrive::Platform::Static)` 并注册静态设备。
+动态平台的后期初始化通过 `somehal::post_paging()` 调用 `platforms/common/somehal/src/driver.rs` 的 `rdrive_setup()`。该函数优先使用设备树，其次使用 ACPI 根指针。两者均不可用时会记录警告并跳过初始化。固定硬件平台可以自行调用 `rdrive::init(rdrive::Platform::Static)` 并注册静态设备。
 
-启用驱动的运行时会在平台完成初始化后装载链接器注册项。中断与调度器就绪后，`components/ax-runtime/src/devices.rs` 的 `probe_all_devices()` 统一触发探测。未初始化设备框架时跳过探测，发现后端返回错误时终止启动。平台无需再次触发探测。
+启用驱动的运行时会在平台完成初始化后装载链接器注册项。中断与调度器就绪后，`components/runtime/ax-runtime/src/devices.rs` 的 `probe_all_devices()` 统一触发探测。未初始化设备框架时跳过探测，发现后端返回错误时终止启动。平台无需再次触发探测。
 
 ## Probe 来源
 
@@ -51,9 +51,9 @@ somehal 的架构后端通过 `rdrive::module_driver!` 注册一系列内置 dri
 
 | 驱动 | compatible / AcpiId | 源码 |
 | --- | --- | --- |
-| ARMv8 通用 timer | `arm,armv8-timer` | `platforms/somehal/src/arch/aarch64/systick.rs` |
-| ARM GIC（v2/v3） | 由 `arm_gic_driver` crate 注册 | `platforms/somehal/src/arch/aarch64/gic/mod.rs` |
-| x86 ACPI IOAPIC | `ACPIIOAP` | `platforms/somehal/src/arch/x86_64/mod.rs` |
+| ARMv8 通用 timer | `arm,armv8-timer` | `platforms/common/somehal/src/arch/aarch64/systick.rs` |
+| ARM GIC（v2/v3） | 由 `arm_gic_driver` crate 注册 | `platforms/common/somehal/src/arch/aarch64/gic/mod.rs` |
+| x86 ACPI IOAPIC | `ACPIIOAP` | `platforms/common/somehal/src/arch/x86_64/mod.rs` |
 
 `module_driver!` 在编译期生成一个 `DriverRegister` 项并放到 `.init_array`/特殊段中，`rdrive::init` 完成后会扫描这些项并建立索引。
 
@@ -70,7 +70,7 @@ somehal 的架构后端通过 `rdrive::module_driver!` 注册一系列内置 dri
 
 ### IRQ domain 与设备绑定
 
-`platforms/somehal/src/irq.rs` 维护 `IRQ_DOMAINS: Mutex<Vec<IrqDomain>>`，每个 domain 归属于一个 `rdrive::Device<Intc>`。当驱动需要把硬件 IRQ 转成全局 `IrqId` 时：
+`platforms/common/somehal/src/irq.rs` 维护 `IRQ_DOMAINS: Mutex<Vec<IrqDomain>>`，每个 domain 归属于一个 `rdrive::Device<Intc>`。当驱动需要把硬件 IRQ 转成全局 `IrqId` 时：
 
 1. 通过 `domain_by_kind_fast(IrqDomainKind::AArch64Gic)` 等拿到 domain id。
 2. `IrqId::new(domain_id, HwIrq(hwirq))` 构造全局 IRQ 标识。

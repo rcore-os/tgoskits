@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Aggregate runner for the StarryOS python-lang carpet suite (#764).
+"""Aggregate runner for the Starry python-lang carpet suite (#764).
 
 Runs every t<NN>_*.py carpet module (plus test_lang.py) as a child interpreter,
 reports per-file PASS/FAIL with the failing tail, and prints `TEST PASSED` on the

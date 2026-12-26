@@ -5,7 +5,7 @@ sidebar_label: "总体架构"
 
 # 总体架构
 
-`ax-net` 是 ArceOS/StarryOS 的网络协议栈 crate。它以 smoltcp 作为单一 TCP/IP 协议核心，在外层补齐多接口、多设备、路由、DNS、DHCP、Linux socket 语义和设备驱动适配。
+`ax-net` 是 ArceOS/Starry 的网络协议栈 crate。它以 smoltcp 作为单一 TCP/IP 协议核心，在外层补齐多接口、多设备、路由、DNS、DHCP、Linux socket 语义和设备驱动适配。
 
 整体设计可以概括为：
 
@@ -56,7 +56,7 @@ sidebar_label: "总体架构"
 | Device layer | Ethernet 封装/解封装、ARP、consumable `rd-net` parts | `device/`, `rd-net`, `rdif-eth` | [多设备实现](devices.md) |
 | Locking and concurrency | 单协议 owner、同核 IRQ/queue owner、原子状态与 generation 协调 | `lib.rs`, `queue_runtime/`, `service.rs`, `router.rs` | [锁与并发](locks.md) |
 | Configuration | 静态网络配置、DHCP、MTU、缓冲区、feature | `config.rs`, `consts.rs`, `Cargo.toml` | [配置参考](configuration.md) |
-| Integration and tests | OS 集成、启动流程、测试范围 | `ax-runtime`, `starryos`, `ax-api` | [集成](integration.md), [测试](testing.md) |
+| Integration and tests | OS 集成、启动流程、测试范围 | `ax-runtime`, `starry`, `ax-api` | [集成](integration.md), [测试](testing.md) |
 
 分层表用于定位职责，并不表示调用只能逐层向下：控制面快照会被 ABI 直接查询，设备事件也会跨层唤醒网络任务。下一节按 TCP/IP 语义重新映射同一组对象，用于区分协议职责与工程模块边界。
 
@@ -75,7 +75,7 @@ smoltcp 负责 TCP/IP 协议核心；`ax-net` 负责多接口、多设备、设�
 
 ## 2. 公共 API
 
-Public API 是上层 OS 模块进入 `ax-net` 的边界，主要定义在 `lib.rs`、`socket.rs` 和 `options.rs`。它不暴露 smoltcp 的内部类型，而是提供面向 ArceOS/StarryOS 的稳定能力：
+Public API 是上层 OS 模块进入 `ax-net` 的边界，主要定义在 `lib.rs`、`socket.rs` 和 `options.rs`。它不暴露 smoltcp 的内部类型，而是提供面向 ArceOS/Starry 的稳定能力：
 
 | API 类别 | 代表接口 | 架构作用 |
 | --- | --- | --- |

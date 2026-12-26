@@ -1,6 +1,6 @@
-# monitor - Prometheus 监控栈 + Grafana + 系统监控 TUI（StarryOS 四架构地毯测试）
+# monitor - Prometheus 监控栈 + Grafana + 系统监控 TUI（Starry 四架构地毯测试）
 
-本 app 在 StarryOS 四架构（x86_64 / aarch64 / riscv64 / loongarch64）单核 qemu 上，对主流监控软件做工业级、端到端、逐断言的地毯测试（非 “进程能起来” 的冒烟）：
+本 app 在 Starry 四架构（x86_64 / aarch64 / riscv64 / loongarch64）单核 qemu 上，对主流监控软件做工业级、端到端、逐断言的地毯测试（非 “进程能起来” 的冒烟）：
 
 - **Prometheus**（CNCF 监控系统：拉取式指标抓取 + TSDB + PromQL 引擎；`prometheus` 3.11.3 + `promtool`，CGO-free 纯静态 Go 二进制）＋ **node_exporter** 1.11.1（最简 exporter，作为真实抓取目标）。
 - **Grafana**（观测/可视化 web 应用，13.0.1；单个 CGO-free 纯静态 Go 二进制 + 内嵌前端 SPA + 内嵌 SQLite） - headless 起 server + HTTP 断言（无浏览器、无 TUI）。
@@ -43,11 +43,11 @@ Grafana 是单个纯静态 Go 二进制（`grafana server` 子命令），serve 
 glances 是全屏 curses 程序。本 carpet 用**离线终端仿真（pyte）**对其做真实断言，而不是 “进程起来了” 的冒烟：
 
 1. **真 PTY 驱动**：`pty.fork` 在真伪终端里跑 glances（走 initscr → smkx → 备用屏的生产渲染路径），用 `TIOCSWINSZ` 设窗口尺寸，持续抽取它写回的原始 ANSI 字节流。
-2. **SS3 方向键（关键事实）**：glances 调 `keypad(True)` → 进入应用光标键模式（DECCKM），它期望的方向键是 **SS3 形式 `ESC O A/B/C/D`**，不是 CSI 形式 `ESC [ A`。若发 CSI，ncurses 把落单的 ESC 当 “退出” → glances 立刻退出。因此驱动器发 SS3 方向键；PgUp/PgDn/功能键用各自的 terminfo 序列。**“glances 熬过整个方向键 soak 没退出” 本身就是对 StarryOS pty 正确投递 SS3 的硬断言**。
+2. **SS3 方向键（关键事实）**：glances 调 `keypad(True)` → 进入应用光标键模式（DECCKM），它期望的方向键是 **SS3 形式 `ESC O A/B/C/D`**，不是 CSI 形式 `ESC [ A`。若发 CSI，ncurses 把落单的 ESC 当 “退出” → glances 立刻退出。因此驱动器发 SS3 方向键；PgUp/PgDn/功能键用各自的 terminfo 序列。**“glances 熬过整个方向键 soak 没退出” 本身就是对 Starry pty 正确投递 SS3 的硬断言**。
 3. **交互中显示**：发排序热键 `m` / `c` / `a`，断言屏上 “Threads sorted …” 状态行相应变为 memory / CPU / automatic（交互真落地且屏幕连贯重绘）。
 4. **pyte 三重断言**（对捕获流做离线重建）：
-   - **golden 静态骨架（core 硬断言）**：进程表表头（CPU% / MEM% / PID / USER / TIME+ / Command）＋核心区块 TASKS / MEM / LOAD 确实被画出。这些读的是 StarryOS 稳定提供的核心 /proc（`/proc/[pid]/stat`、`/proc/stat`、`/proc/meminfo`、`/proc/loadavg` - headless carpet 已在 on-target 证明）。
-   - **左侧栏 procfs 区块（硬断言）**：NETWORK（`/proc/net/dev`）/ DISK I/O（`/proc/diskstats`）/ FILE SYS（`/proc/mounts`+statfs）。StarryOS 现真实渲染这三个 `/proc` 源（procfs 已补齐真数据），glances 仅当插件有非空 stats 时才画出该区块，故重建屏幕里出现这三个区块标签本身就是插件读到真数据的证据：NETWORK 带回环接口、DISK I/O 带根 NVMe 盘 `nvme0n1`、FILE SYS 带 ext4 根挂载。三区块作**硬门控**断言（非 best-effort），并额外断言区块内出现具体数据 token（`nvme0n1` 在 DISK I/O 与 FILE SYS 根行 `/ (nvme0n1)`；`eth0` 在 NETWORK）。headless carpet 对同样三区块做数值级硬断言（`lo` 累计字节 >0 / `nvme0n1` 累计 read_bytes >0 / 根 fs size >0）。
+   - **golden 静态骨架（core 硬断言）**：进程表表头（CPU% / MEM% / PID / USER / TIME+ / Command）＋核心区块 TASKS / MEM / LOAD 确实被画出。这些读的是 Starry 稳定提供的核心 /proc（`/proc/[pid]/stat`、`/proc/stat`、`/proc/meminfo`、`/proc/loadavg` - headless carpet 已在 on-target 证明）。
+   - **左侧栏 procfs 区块（硬断言）**：NETWORK（`/proc/net/dev`）/ DISK I/O（`/proc/diskstats`）/ FILE SYS（`/proc/mounts`+statfs）。Starry 现真实渲染这三个 `/proc` 源（procfs 已补齐真数据），glances 仅当插件有非空 stats 时才画出该区块，故重建屏幕里出现这三个区块标签本身就是插件读到真数据的证据：NETWORK 带回环接口、DISK I/O 带根 NVMe 盘 `nvme0n1`、FILE SYS 带 ext4 根挂载。三区块作**硬门控**断言（非 best-effort），并额外断言区块内出现具体数据 token（`nvme0n1` 在 DISK I/O 与 FILE SYS 根行 `/ (nvme0n1)`；`eth0` 在 NETWORK）。headless carpet 对同样三区块做数值级硬断言（`lo` 累计字节 >0 / `nvme0n1` 累计 read_bytes >0 / 根 fs size >0）。
    - **跨帧稳定性**：稳定锚点用**始终渲染的 core 进程表表头**，每帧落在**同一行同一列** - 无闪烁 / 无残影 / 无错位刷新（左侧栏行的数值随刷新变化，故不作定位锚点）。
    - **差分渲染不变量**：把字节流按任意分块边界喂 pyte，得到的屏幕矩阵与整块一次性喂**逐格完全一致** - 任何转义序列被切断 / 丢失 / 损坏都会被抓出。
 5. **大区域重绘**：`-2`（左侧栏）/ `-3`（quicklook）开关来回，断言 **core 骨架**重绘回来、无残影。
@@ -64,7 +64,7 @@ glances 是全屏 curses 程序。本 carpet 用**离线终端仿真（pyte）**
 | grafana | 13.0.1 | 官方预编译 | 官方预编译 | **官方预编译**（上游发 riscv64）| **Go 交叉编译后端** + 嫁接官方前端（上游无 loong64；v13 后端不嵌前端，只交叉编译 `bin/grafana`，无需 Node）|
 | glances + psutil + FastAPI/uvicorn 栈 | 4.4.1 | apk | apk | apk | apk |
 
-- prometheus / node_exporter / grafana 为 CGO-free 纯静态 Go 二进制，在 musl/StarryOS 直接跑，无需 libc；四架构均运行，无任何 SKIP。amd64/arm64/riscv64 走官方 release（prometheus/node_exporter 的 URL + sha256 与上游 `sha256sums.txt` 逐字一致；grafana 与 dl.grafana.com `*.tar.gz.sha256` 一致），loong64 从源码 Go 交叉编译（`assets/build-loong-binaries.sh`）。逐档 URL/sha256 见 `assets/MANIFEST.md`。
+- prometheus / node_exporter / grafana 为 CGO-free 纯静态 Go 二进制，在 musl/Starry 直接跑，无需 libc；四架构均运行，无任何 SKIP。amd64/arm64/riscv64 走官方 release（prometheus/node_exporter 的 URL + sha256 与上游 `sha256sums.txt` 逐字一致；grafana 与 dl.grafana.com `*.tar.gz.sha256` 一致），loong64 从源码 Go 交叉编译（`assets/build-loong-binaries.sh`）。逐档 URL/sha256 见 `assets/MANIFEST.md`。
 - glances 及其闭包（psutil native、FastAPI/Starlette/pydantic、jinja2、shtab）由 `apk add` 解析当前版本 + 目标架构 musl `.so` 全闭包，四架构均有；Alpine v3.23 未收录的 `pyte` / `uvicorn` 为纯 python（noarch）wheel，按钉死 URL + sha256 取回校验后解包进 site-packages。
 - **无任何二进制入 git**；全部构建期抓取 + 校验（见 `prebuild.sh`）。
 
@@ -82,7 +82,7 @@ cargo xtask starry app qemu -t monitor --arch <x86_64|aarch64|riscv64|loongarch6
 ## 确定性与说明
 
 - **网络/容器探测插件**：TUI/headless/web/cs carpet 均禁用会在离线 SLIRP guest 上阻塞首帧的环境探测插件（`ip` 公网 IP 查询、`cloud` 169.254 元数据、`containers`/`docker` socket、`ports`/`folders`/`connections`/`sensors` 扫描）。核心仪表盘（cpu/mem/load/quicklook/uptime/processlist）照常渲染，正是 golden 所硬断言的对象。golden 全为结构性（标签/列位），从不钉死宿主相关的数值。
-- **左侧栏 procfs 区块（硬断言，据实真渲染）**：TUI/headless carpet 的 NETWORK/DISK I/O/FILE SYS 区块读 `/proc/net/dev`·`/proc/diskstats`·`/proc/mounts`+statfs。StarryOS 现真实渲染这三个源（`/proc/net/dev` 真 RX/TX 计数、`/proc/diskstats` 根盘 `nvme0n1` 真请求/扇区计数、`/proc/mounts` 真挂载表 + `statfs` 真容量），故三区块**硬门控**断言其真渲染 + 携带真数据：TUI 断言三区块标签 + `nvme0n1`/`eth0` 数据 token 出现，headless 断言 `lo` 累计字节 >0、`nvme0n1` 累计 read_bytes >0、根 fs size >0；node_exporter 同时启 vmstat/netdev/diskstats/filesystem collector 并断言 `node_vmstat_pgfault>0`、`node_network_receive_bytes_total{lo}>0`、`node_disk_reads_completed_total{nvme0n1}>0`、`node_filesystem_size_bytes{"/"}>0`。core 区块（进程表 + MEM/LOAD/TASKS）一并硬断言。仍是长 soak + 三态 + 四不变量，非降级 smoke。
-- **loopback**：grafana / glances web（uvicorn/ASGI）/ client-server（XML-RPC）均在 guest 内 loopback 上 bind/listen/accept，压 StarryOS 网络栈。
+- **左侧栏 procfs 区块（硬断言，据实真渲染）**：TUI/headless carpet 的 NETWORK/DISK I/O/FILE SYS 区块读 `/proc/net/dev`·`/proc/diskstats`·`/proc/mounts`+statfs。Starry 现真实渲染这三个源（`/proc/net/dev` 真 RX/TX 计数、`/proc/diskstats` 根盘 `nvme0n1` 真请求/扇区计数、`/proc/mounts` 真挂载表 + `statfs` 真容量），故三区块**硬门控**断言其真渲染 + 携带真数据：TUI 断言三区块标签 + `nvme0n1`/`eth0` 数据 token 出现，headless 断言 `lo` 累计字节 >0、`nvme0n1` 累计 read_bytes >0、根 fs size >0；node_exporter 同时启 vmstat/netdev/diskstats/filesystem collector 并断言 `node_vmstat_pgfault>0`、`node_network_receive_bytes_total{lo}>0`、`node_disk_reads_completed_total{nvme0n1}>0`、`node_filesystem_size_bytes{"/"}>0`。core 区块（进程表 + MEM/LOAD/TASKS）一并硬断言。仍是长 soak + 三态 + 四不变量，非降级 smoke。
+- **loopback**：grafana / glances web（uvicorn/ASGI）/ client-server（XML-RPC）均在 guest 内 loopback 上 bind/listen/accept，压 Starry 网络栈。
 - **grafana SQLite 迁移**：grafana 首启要跑 709 个 SQLite 迁移（重压 ext4/fsync）。prebuild **构建期尽力预迁移**架构无关的 `grafana.db` 播种，on-target 跳过这 709 个迁移；carpet 用 WAL 模式 + 对前端端点做退避重试化解启动期 `SQLITE_BUSY` 争用。若预迁移未成，on-target 现场迁移（更慢但仍能过）。
 - **超时**：本 app 单次启动跑 prometheus 冷启动 + scrape + grafana server（SQLite 迁移/启动）+ glances 五形态（含 TUI soak + web + c/s），故 `timeout` 取较大值（慢架构 TCG 下 Go/SQLite 冷启动需足够长，非真 hang）。

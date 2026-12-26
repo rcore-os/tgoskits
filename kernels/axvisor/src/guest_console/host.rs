@@ -1,8 +1,11 @@
 //! Physical host-console ownership.
 
 use alloc::{format, sync::Arc, task::Wake};
-use core::sync::atomic::{AtomicBool, Ordering};
-use core::task::Waker;
+use core::{
+    sync::atomic::{AtomicBool, Ordering},
+    task::Waker,
+};
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result, anyhow, bail};
 use ax_runtime::{
@@ -16,13 +19,11 @@ use ax_runtime::{
 };
 use ax_std::os::arceos::task::sched::housekeeping_cpu_set;
 use ax_task::sync::WaitQueue;
-use std::sync::{Mutex, OnceLock};
-
-use crate::sync::MutexExt;
 use axvisor::console_mux::HostOutputQueue;
 use axvm::VmLifecycleSubscription;
 
 use super::terminal::TerminalNewlineNormalizer;
+use crate::sync::MutexExt;
 
 const HOST_OUTPUT_QUEUE_CAPACITY: usize = 64 * 1024;
 const HOST_OUTPUT_BATCH_CAPACITY: usize = 512;

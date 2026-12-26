@@ -368,6 +368,11 @@ fn read_guest_configs(context: &FsContext, directory: &str) -> Result<Vec<Parsed
         .collect()
 }
 
+#[cfg(target_env = "musl")]
+pub(crate) fn load_current_catalog() -> Result<BuiltinCatalog> {
+    load_catalog(&current_fs_context().lock())
+}
+
 /// Loads and validates the builtin catalog without creating any VM.
 pub fn load_catalog(context: &FsContext) -> Result<BuiltinCatalog> {
     let directory = format!("{BUILTIN_GUEST_DIR}/configs");

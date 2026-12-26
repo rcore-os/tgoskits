@@ -5,7 +5,7 @@ sidebar_label: "Panic 递归保护"
 
 # Panic 递归保护
 
-TGOSKits、ArceOS 和 StarryOS 的 panic/oops 递归保护用于避免异常处理再次进入带锁输出、backtrace 或 panic 主路径，降低次生故障覆盖原始故障信息的风险。
+TGOSKits、ArceOS 和 Starry 的 panic/oops 递归保护用于避免异常处理再次进入带锁输出、backtrace 或 panic 主路径，降低次生故障覆盖原始故障信息的风险。
 
 ## 目的与意义
 

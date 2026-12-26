@@ -50,7 +50,7 @@ PWM 控制由每控制器互斥锁串行化，锁顺序为 sysfs 控制器状态
 
 ### 3.2 构建与回滚
 
-`starry-kernel` 和 `starryos` 不再接受 `rk3588-pwm`，板卡构建配置同步删除该 feature；`rdif-pwm` 和 `ax-driver/pwm` 是内核必选依赖。回滚须同时回滚源码、Cargo 配置和板卡配置，不保留旧 feature 别名。新增软件包加入工作区和宿主测试清单；不改变持久磁盘格式。
+`starry-kernel` 和 `starry` 不再接受 `rk3588-pwm`，板卡构建配置同步删除该 feature；`rdif-pwm` 和 `ax-driver/pwm` 是内核必选依赖。回滚须同时回滚源码、Cargo 配置和板卡配置，不保留旧 feature 别名。新增软件包加入工作区和宿主测试清单；不改变持久磁盘格式。
 
 ## 4. 验证
 

@@ -1,7 +1,7 @@
 #!/bin/sh
 set -u
 
-# Install openssh only inside StarryOS (Alpine) when sshd is absent;
+# Install openssh only inside Starry (Alpine) when sshd is absent;
 # host Linux runs reuse the system openssh binaries.
 if ! command -v sshd >/dev/null 2>&1; then
     if command -v apk >/dev/null 2>&1; then
@@ -71,7 +71,7 @@ print(" ".join(ports))
         fi
     fi
 
-    # Fallback without python3 (e.g., StarryOS Alpine guest): probe /proc/net/tcp
+    # Fallback without python3 (e.g., Starry Alpine guest): probe /proc/net/tcp
     # starting from a PID-derived offset.
     cand=$((20000 + (($$ * 13) % 30000)))
     picked=""

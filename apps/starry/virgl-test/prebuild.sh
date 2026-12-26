@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# StarryOS VirGL 测试 - 宿主机预构建脚本
+# Starry VirGL 测试 - 宿主机预构建脚本
 # 用 qemu-user-static 在宿主机直接安装 Alpine 包到 rootfs
 # 参照 qt-calc/prebuild.sh 的架构
 set -euo pipefail
@@ -198,7 +198,7 @@ WEOF
     mkdir -p "$overlay_dir/etc/profile.d"
     cat > "$overlay_dir/etc/profile.d/virgl-autostart.sh" <<'PROFILEOF'
 #!/bin/sh
-# StarryOS virgl-test 登录自启脚本（由 prebuild.sh 注入，不要手工编辑）。
+# Starry virgl-test 登录自启脚本（由 prebuild.sh 注入，不要手工编辑）。
 #
 # 目标：root 交互登录 shell 出现时，仅在后台启动一次 virgl 人工验收 runner。
 # 兼容 Alpine BusyBox /bin/sh（ash）。

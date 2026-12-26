@@ -152,7 +152,7 @@ pending 容器只在 mutex 内 take/restore，listener 回调始终在 mutex 外
 
 ### 3.2 用户映射
 
-用户 buffer read/write 可能触发缺页并取得 StarryOS `AddrSpace` 锁。cached I/O 使用 kernel scratch 将顺序改为：
+用户 buffer read/write 可能触发缺页并取得 Starry `AddrSpace` 锁。cached I/O 使用 kernel scratch 将顺序改为：
 
 ```text
 用户 -> scratch（不持 file cache lock）

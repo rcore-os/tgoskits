@@ -71,7 +71,7 @@ pub(super) fn execute(
     fs::create_dir_all(ws.runs())?;
     fs::create_dir(&dir)?;
     let elf = dir.join("kernel.elf");
-    fs::copy(target.join("x86_64-unknown-none/release/starryos"), &elf)?;
+    fs::copy(target.join("x86_64-unknown-none/release/starry"), &elf)?;
     let config = prepare(snapshot, &dir, &disk)?;
     let git = |args: &[&str]| output(Command::new("git").current_dir(&ws.root).args(args));
     let project = json!({

@@ -4,7 +4,7 @@ sidebar_label: "虚拟交换与物理上联"
 
 # 虚拟交换与物理上联
 
-AxVisor 的 virtio-net 设备通过 `VirtualSwitch` 连接到一个由宿主网络栈管理的物理接口。上联只借用该接口已经存在的 queue owner，不复制驱动或 DMA 队列；`net/ax-net/src/uplink.rs` 负责有界的异步交接，`virtualization/axvm/src/configured/devices/virtio_net.rs` 负责虚拟交换和宿主接口之间的能力边界。
+AxVisor 的 virtio-net 设备通过 `VirtualSwitch` 连接到一个由宿主网络栈管理的物理接口。上联只借用该接口已经存在的 queue owner，不复制驱动或 DMA 队列；`components/net/ax-net/src/uplink.rs` 负责有界的异步交接，`components/virtualization/axvm/src/configured/devices/virtio_net.rs` 负责虚拟交换和宿主接口之间的能力边界。
 
 ## 1. 运行时边界
 

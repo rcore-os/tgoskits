@@ -4,7 +4,7 @@
 # Runs the static setsockopt(TCP_DEFER_ACCEPT) probe and maps its result onto
 # the runner PASS/FAIL markers so it can be driven by a qemu debug config.
 #
-# This isolates the StarryOS syscall behaviour from Apache: it does not depend
+# This isolates the Starry syscall behaviour from Apache: it does not depend
 # on which apache2/APR build the Alpine mirror happens to serve.
 
 PROBE=/usr/bin/tcp-defer-accept-probe

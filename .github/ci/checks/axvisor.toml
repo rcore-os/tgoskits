@@ -26,8 +26,8 @@ echo "==> axvm aarch64 two-vCPU guest runtime axtest"
 # The guest and its resources are prepared by the adjacent `guest-builds.toml`
 # `host_prepare` entry; the case needs no host root disk.
 cargo xtask ktest qemu -p axvm --test vcpu_runtime --arch aarch64 \
-  --config virtualization/axvm/tests/vcpu-runtime/aarch64/build.toml \
-  --qemu-config virtualization/axvm/tests/vcpu-runtime/aarch64/qemu.toml || status=1
+  --config components/virtualization/axvm/tests/vcpu-runtime/aarch64/build.toml \
+  --qemu-config components/virtualization/axvm/tests/vcpu-runtime/aarch64/qemu.toml || status=1
 echo "==> axvm aarch64 library tests"
 cargo xtask cross-test --arch aarch64 --package axvm \
   --features axvm/host-test --no-default-features --lib || status=1
@@ -66,8 +66,8 @@ kind = "ktest-qemu"
 package = "axvm"
 test = "vcpu_runtime"
 arch = "aarch64"
-config = "virtualization/axvm/tests/vcpu-runtime/aarch64/build.toml"
-qemu_config = "virtualization/axvm/tests/vcpu-runtime/aarch64/qemu.toml"
+config = "components/virtualization/axvm/tests/vcpu-runtime/aarch64/build.toml"
+qemu_config = "components/virtualization/axvm/tests/vcpu-runtime/aarch64/qemu.toml"
 
 [[check]]
 id = "test-axvisor-web-ui-assets"
@@ -97,8 +97,8 @@ echo "==> axvisor riscv64 smoke + PLIC/APLIC passthrough + guest SMP IPI"
 cargo xtask axvisor test qemu --arch riscv64 --test-case qemu/riscv64/smoke,qemu/riscv64/aia,qemu/riscv64/aplic-passthrough,qemu/riscv64/plic-passthrough
 echo "==> axvm riscv64 remote fence and legacy fault runtime"
 cargo xtask ktest qemu -p axvm --test vcpu_runtime --arch riscv64 \
-  --config virtualization/axvm/tests/vcpu-runtime/riscv64/build.toml \
-  --qemu-config virtualization/axvm/tests/vcpu-runtime/riscv64/qemu.toml
+  --config components/virtualization/axvm/tests/vcpu-runtime/riscv64/build.toml \
+  --qemu-config components/virtualization/axvm/tests/vcpu-runtime/riscv64/qemu.toml
 echo "==> axvm riscv64 library tests"
 cargo xtask cross-test --arch riscv64 --package axvm \
   --features axvm/host-test --no-default-features --lib
@@ -114,8 +114,8 @@ kind = "ktest-qemu"
 package = "axvm"
 test = "vcpu_runtime"
 arch = "riscv64"
-config = "virtualization/axvm/tests/vcpu-runtime/riscv64/build.toml"
-qemu_config = "virtualization/axvm/tests/vcpu-runtime/riscv64/qemu.toml"
+config = "components/virtualization/axvm/tests/vcpu-runtime/riscv64/build.toml"
+qemu_config = "components/virtualization/axvm/tests/vcpu-runtime/riscv64/qemu.toml"
 
 [[check]]
 id = "test-axvisor-loongarch64-qemu"
@@ -133,8 +133,8 @@ echo "==> axvisor loongarch64 Linux guests"
 cargo xtask axvisor test qemu --arch loongarch64
 echo "==> axvm loongarch64 IOCSR isolation axtest"
 cargo xtask ktest qemu --package axvm-kernel-tests --test loongarch_iocsr --arch loongarch64 \
-  --config virtualization/test_crates/axvm-kernel-tests/build-loongarch64-unknown-none-softfloat.toml \
-  --qemu-config virtualization/test_crates/axvm-kernel-tests/qemu-loongarch64.toml
+  --config components/virtualization/test_crates/axvm-kernel-tests/build-loongarch64-unknown-none-softfloat.toml \
+  --qemu-config components/virtualization/test_crates/axvm-kernel-tests/qemu-loongarch64.toml
 '''
 
 [[check.suite]]
@@ -147,8 +147,8 @@ kind = "ktest-qemu"
 package = "axvm-kernel-tests"
 test = "loongarch_iocsr"
 arch = "loongarch64"
-config = "virtualization/test_crates/axvm-kernel-tests/build-loongarch64-unknown-none-softfloat.toml"
-qemu_config = "virtualization/test_crates/axvm-kernel-tests/qemu-loongarch64.toml"
+config = "components/virtualization/test_crates/axvm-kernel-tests/build-loongarch64-unknown-none-softfloat.toml"
+qemu_config = "components/virtualization/test_crates/axvm-kernel-tests/qemu-loongarch64.toml"
 
 [[check]]
 id = "test-axvisor-self-hosted-x86-64-svm"
@@ -257,7 +257,7 @@ cases = ["board/asus-nuc15crh/linux"]
 [[check]]
 id = "test-orangepi-5-plus-robot-axvisor-guests"
 impact_targets = ["axvisor:aarch64", "starry:aarch64"]
-name = "Board OrangePi 5 Plus · Native StarryOS + AxVisor Linux/StarryOS guests UVC/NPU + FT232 loopback"
+name = "Board OrangePi 5 Plus · Native Starry + AxVisor Linux/Starry guests UVC/NPU + FT232 loopback"
 runner = "board"
 resource_group = "orangepi-5-plus"
 timeout_minutes = 90
@@ -283,16 +283,16 @@ board = "orangepi-5-plus"
 cases = ["board/orangepi-5-plus/robot/robot-virtual-linux"]
 
 # The dual-guest cases are declared by
-# both test-suit/axvisor/board/orangepi-5-plus/robot/dual-linux-zephyr and
+# both tests/system/axvisor/board/orangepi-5-plus/robot/dual-linux-zephyr and
 # .../dual-starry-zephyr, so this single check runs the Linux+Zephyr and the
-# StarryOS+Zephyr robot variants sequentially. The runner releases and
+# Starry+Zephyr robot variants sequentially. The runner releases and
 # reacquires the physical board for each case. Allow two independent
 # 30-minute allocation waits plus preparation and board execution time.
 # Boot images and perception programs must be installed on the board before CI.
 [[check]]
 id = "test-orangepi-5-plus-dualguest-robot"
 impact_targets = ["axvisor:aarch64", "starry:aarch64"]
-name = "Board OrangePi 5 Plus DualGuest robot · Linux/StarryOS + Zephyr"
+name = "Board OrangePi 5 Plus DualGuest robot · Linux/Starry + Zephyr"
 runner = "board"
 resource_group = "orangepi-5-plus-robot-uart6"
 timeout_minutes = 90
@@ -304,9 +304,9 @@ board = "orangepi-5-plus"
 cases = ["board/orangepi-5-plus/robot/dual-linux-zephyr", "board/orangepi-5-plus/robot/dual-starry-zephyr"]
 
 [[check]]
-id = "test-orangepi-5-plus-robot-real-axvisor-starryos"
+id = "test-orangepi-5-plus-robot-real-axvisor-starry"
 impact_targets = ["axvisor:aarch64", "starry:aarch64"]
-name = "Board OrangePi 5 Plus robot UART6 · AxVisor StarryOS guest"
+name = "Board OrangePi 5 Plus robot UART6 · AxVisor Starry guest"
 runner = "board"
 resource_group = "orangepi-5-plus-robot-uart6"
 timeout_minutes = 90

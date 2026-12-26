@@ -7,7 +7,7 @@ sidebar_label: "动态平台"
 
 官方的三个[平台工程](contract.md)共用 `platforms/axplat-dyn`。例如，运行同一个 ArceOS 应用时，RISC-V 平台可以从设备树读取硬件布局，x86_64 平台可以从 ACPI 表获取设备资源。应用依赖内核提供的服务，无需解析这两种固件数据。
 
-最终可执行文件由 `platforms/examples/axplat-dyn` 下的工程生成。工程同时选择内核、硬件能力和入口函数。`axplat-dyn` 是这些工程共用的硬件实现库。固定硬件可以自行实现[平台契约](contract.md)，省去固件发现流程。
+最终可执行文件由 `platforms/axplat-dyn/bin` 下的工程生成。工程同时选择内核、硬件能力和入口函数。`axplat-dyn` 是这些工程共用的硬件实现库。固定硬件可以自行实现[平台契约](contract.md)，省去固件发现流程。
 
 ## 平台能力
 
@@ -29,8 +29,8 @@ sidebar_label: "动态平台"
 
 | 组件 | 职责 |
 | --- | --- |
-| `someboot`（`platforms/someboot`） | 处理固件入口、设备树、重定位、早期页表、零初始化数据段和多核启动准备 |
-| `somehal`（`platforms/somehal`） | 提供内存图、控制台、定时器、中断、电源和处理器拓扑信息，详见 [somehal](somehal.md) |
+| `someboot`（`boot/someboot`） | 处理固件入口、设备树、重定位、早期页表、零初始化数据段和多核启动准备 |
+| `somehal`（`platforms/common/somehal`） | 提供内存图、控制台、定时器、中断、电源和处理器拓扑信息，详见 [somehal](somehal.md) |
 | `axplat-dyn` | 实现板卡接口，交接启动资源，准备设备发现并提供链接脚本 |
 | `axplat-arch` | 用 `ax-cpu` 的指令实现处理器契约，核对当前执行环境 |
 | `ax-plat` | 定义硬件接口，供各内核库重新导出 |

@@ -2,8 +2,8 @@
 
 > Alpine/musl 用户态动态链接兼容性 smoke workflow
 
-This case is an operator-facing StarryOS app workflow, not a unit test.
-It verifies that StarryOS can boot a QEMU guest, prepare a rootfs overlay,
+This case is an operator-facing Starry app workflow, not a unit test.
+It verifies that Starry can boot a QEMU guest, prepare a rootfs overlay,
 install the musl dynamic loader and shared libraries, and execute a dynamically
 linked Linux user program through PT_INTERP.
 
@@ -56,7 +56,7 @@ DYNAMIC_MUSL_TEST_DONE RC=0
 
 ## 结论
 
-StarryOS can load a dynamic musl ELF through PT_INTERP on aarch64, riscv64, and x86_64.
+Starry can load a dynamic musl ELF through PT_INTERP on aarch64, riscv64, and x86_64.
 No missing syscall or loader blocker observed.
 
 | 架构 | INTERP | NEEDED |

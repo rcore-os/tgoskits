@@ -1,4 +1,4 @@
-# StarryWRT loongarch64 - OpenWrt-userland distribution on StarryOS. Platform: dynamic
+# StarryWRT loongarch64 - OpenWrt-userland distribution on Starry. Platform: dynamic
 # (axplat-dyn) - build-loongarch64*.toml carries no ax-hal/plat-static; uefi=true / to_bin=true
 # supplies the PIE/host-initramfs UEFI handoff, and the build pulls ax-driver/serial for the
 # console. prebuild cross-compiles uci + opkg (loongarch64-linux-musl, out-of-band) and

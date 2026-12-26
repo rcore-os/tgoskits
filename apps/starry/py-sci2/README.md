@@ -1,25 +1,25 @@
 # py-sci2 - Python 科学计算 + 机器学习地毯式测试（第二批）
 
 py-sci 的姊妹套件，把 py-sci 暂缓的科学栈补全并一路推到机器学习。它由**两个独立配置、各自计入门控**的
-栈组成，在 StarryOS 上真跑：
+栈组成，在 Starry 上真跑：
 
 - **musl 栈**（Alpine `apk add py3-scipy py3-sympy`）：**SciPy + SymPy**，四个架构
   （x86_64 / aarch64 / riscv64 / loongarch64）全部覆盖。
 - **glibc conda 栈**（Miniforge + conda-forge 预构建二进制）：**Numba（@njit MCJIT JIT）、pandas、
   scikit-learn、matplotlib、networkx、statsmodels**，覆盖 conda 官方发行的两个架构 **x86_64 / aarch64**。
-  StarryOS 运行 glibc 用户态（gcompat 加载器 + 随附的 Debian libc6 闭包），因此一个可重定位的 Miniforge
-  CPython 加上 conda-forge 预构建轮子，就能在 StarryOS 上跑起完整的 CPU 侧科学 + ML 栈。
+  Starry 运行 glibc 用户态（gcompat 加载器 + 随附的 Debian libc6 闭包），因此一个可重定位的 Miniforge
+  CPython 加上 conda-forge 预构建轮子，就能在 Starry 上跑起完整的 CPU 侧科学 + ML 栈。
 
 断言全部采用与库补丁版本无关的精确不变量（闭式解析值容差比较 / 精确整数与结构比较 / 定点高精度前缀 /
 分类器在种子固定数据集上的确定预测），因此宿主参照库与（更新的）目标端库给出逐字相同的结果，不依赖浮点
 repr、默认 dtype 宽度或打印格式。
 
-## 破墙：Numba 的 @njit JIT 在 StarryOS 上真编译真执行
+## 破墙：Numba 的 @njit JIT 在 Starry 上真编译真执行
 
 py-sci 把 numba 记为墙 - musl 上无 `py3-numba` / `py3-llvmlite` 的 apk，也无 musllinux/riscv64/loongarch64
 轮子，源码构建又对 LLVM 大版本极度敏感。本套件换一条路把它破了：**conda-forge 为 glibc 提供预构建的
 numba 0.65.1 + llvmlite 0.47.0**，其中 `libllvmlite.so` 把 **LLVM 20 静态编进自身**（无需外部 `libLLVM`）。
-StarryOS 通过随附的 Debian glibc 闭包运行这份 glibc Miniforge Python，`@njit` 经 llvmlite 把 Python 字节码
+Starry 通过随附的 Debian glibc 闭包运行这份 glibc Miniforge Python，`@njit` 经 llvmlite 把 Python 字节码
 即时编译为原生机器码（LLVM MCJIT：`mmap` 可执行页 + 重定位），在目标机上**真编译、真执行**，结果与解释执行
 逐字一致。numba 因此从"暂缓"变成**计入门控的地毯**。
 
@@ -51,20 +51,20 @@ run / search / update / env / export / doctor / repoquery / activate / deactivat
 `-h` 都必须打印其 `usage: conda <sub>` 横幅并退出 0；再加上信息类命令返回真实、结构良好的输出
 （`--version` 解析成 N.N.N、`info` / `info --json` 报版本与平台、`list` / `list numba` 列已装包、
 `config --show` / `--show-sources` / `--describe`、`env list`、`run --help`、`doctor --help`）。共 102 条断言，
-证明在 StarryOS 上跑起来的 conda 是一个功能完整、可自省的包管理器 - 而不仅仅是能 import 的 Python 库。
+证明在 Starry 上跑起来的 conda 是一个功能完整、可自省的包管理器 - 而不仅仅是能 import 的 Python 库。
 
-## glibc-on-StarryOS 机制
+## glibc-on-Starry 机制
 
 conda 栈的每个二进制都是 glibc 动态链接的 aarch64/x86_64 ELF，其 ELF 解释器烘焙为
 `/lib64/ld-linux-x86-64.so.2`（x86）/ `/lib/ld-linux-aarch64.so.1`（aa）。`prebuild.sh` 的
 `stage_conda_glibc` 从 Debian trixie 的 `libc6` 包取出真实加载器 + `libc.so.6` 及其同伴
 （`libm`/`libpthread`/`libdl`/`librt`/…），按多架构路径注入 overlay，并把加载器复制到烘焙的解释器路径。
 
-此外它注入 Debian `libc-bin` 里的 **static-pie `ldconfig`**（无 `NEEDED`/`INTERP`，可在 StarryOS 上裸跑）
+此外它注入 Debian `libc-bin` 里的 **static-pie `ldconfig`**（无 `NEEDED`/`INTERP`，可在 Starry 上裸跑）
 以及一份 `ld.so.conf`；启动器 `run-pysci2.sh` 在跑地毯前先执行一次 `ldconfig` 生成 `/etc/ld.so.cache`。
 这样 `ctypes.util.find_library("c")`（scikit-learn 依赖的 `threadpoolctl` 用它定位 libc 的
 `dl_iterate_phdr` 来枚举 BLAS/OpenMP 线程池）会像一台正常 glibc 机器那样解析出 `libc.so.6`，而不是返回
-`None` 再走一条在 StarryOS 上失败的 `dlopen(NULL)` 路径。
+`None` 再走一条在 Starry 上失败的 `dlopen(NULL)` 路径。
 
 ## 运行
 
@@ -103,7 +103,7 @@ glibc 缓存、把 BLAS/OpenMP 线程固定为 1，然后执行 `run_pysci2.py`�
 
 在 x86_64 原生 Alpine v3.23 chroot（`apk add python3 py3-scipy py3-sympy`）中解析到 python 3.12 /
 scipy 1.16.3 / sympy 1.14.0，scipy 76/76、sympy 68/68。conda 栈在 conda-forge 环境（python 3.13 /
-numpy 2.4 / numba 0.65.1 / scikit-learn）中，七个地毯逐一 fail=0。StarryOS 四架构运行验证在 qemu 阶段进行。
+numpy 2.4 / numba 0.65.1 / scikit-learn）中，七个地毯逐一 fail=0。Starry 四架构运行验证在 qemu 阶段进行。
 
 ## 架构说明
 

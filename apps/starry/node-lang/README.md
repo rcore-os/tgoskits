@@ -1,7 +1,7 @@
 # Starry node-lang App — Node.js 24 language + stdlib carpet suite
 
 This app runs an industrial, carpet-coverage **Node.js 24 (V8)** language + core
-API test suite inside StarryOS QEMU, across `x86_64 / aarch64 / riscv64 /
+API test suite inside Starry QEMU, across `x86_64 / aarch64 / riscv64 /
 loongarch64`. It validates the *language/runtime layer* (V8, the ES2023+ language
 surface and the `node:*` core modules). The `node` CLI option surface is
 separately validated as host-side auxiliary evidence. This app does NOT cover
@@ -43,7 +43,7 @@ and Node 24. The default remains Node 24.
 ```text
 apps/starry/node-lang/
   prebuild.sh                  # install Node 24 + ICU data + stage carpets (overlay)
-  build-<target>.toml          # StarryOS build config (4 targets)
+  build-<target>.toml          # Starry build config (4 targets)
   qemu-<arch>.toml             # QEMU run config (4 arches)
   node/
     run_node_carpet.sh         # on-target gate: runs node-carpet.js, prints TEST PASSED iff it printed NODE_CARPET_OK
@@ -62,9 +62,9 @@ both logged. It prints `NODE_CARPET_OK` on its final line iff zero failures.
 `NODE_*` env var (`node --help` / cli.html), each with an observable assertion or
 an explicit, reasoned skip; version-specific flags are gated against the running
 major. It is **host-validated** and
-staged into the rootfs for inspection, but is NOT part of the StarryOS on-target
+staged into the rootfs for inspection, but is NOT part of the Starry on-target
 gate: a few options (e.g. `--watch`) drive fork/exec of a child node + fs-watch
-(inotify), which are known StarryOS process-model gaps, so its full surface is
+(inotify), which are known Starry process-model gaps, so its full surface is
 validated on the host build machine rather than gated in QEMU.
 
 ## Run
@@ -98,15 +98,15 @@ Success criterion: `run_node_carpet.sh` prints `TEST PASSED` on its final line i
 > run skipped `http/loopback-roundtrip` at the 4 s native default while a rerun
 > passed 367/367, so the target budget is widened while staying bounded.
 
-> **Known risk — StarryOS V8 mmap pressure (#242).** Node/V8 reserves a large
+> **Known risk — Starry V8 mmap pressure (#242).** Node/V8 reserves a large
 > virtual-memory "cage" at startup and is sensitive to the kernel `mmap` policy;
-> StarryOS issue #242 tracks V8 mmap pressure that has blocked heavier Node
+> Starry issue #242 tracks V8 mmap pressure that has blocked heavier Node
 > workloads (npm/vite/astro). This carpet uses **no native addons and no heavy JS
 > graph**, so it is the lightest possible Node workload — but the on-target boot
-> is still the real test of whether plain `node` starts and runs under StarryOS.
+> is still the real test of whether plain `node` starts and runs under Starry.
 > The host stage (below) validates that the staged binary + closure are correct
 > and the carpet is green under qemu-user; whether V8 initializes under the
-> StarryOS kernel mmap path is verified by the on-target run.
+> Starry kernel mmap path is verified by the on-target run.
 
 > x86_64 and loongarch64 boot through UEFI (the app runner fetches the OVMF
 > firmware automatically); riscv64/aarch64 use the direct `-kernel` path.

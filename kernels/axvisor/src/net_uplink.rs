@@ -62,8 +62,8 @@ pub(crate) fn start() {
     // left with the filter enabled.
     let Some(physical) = physical_interface() else {
         warn!(
-            "AxVisor physical uplink skipped: no Ethernet host interface accepts guest \
-             MACs (no RX address-filter control)"
+            "AxVisor physical uplink skipped: no Ethernet host interface accepts guest MACs (no \
+             RX address-filter control)"
         );
         return;
     };

@@ -1,7 +1,6 @@
 //! Completion for unquoted command words and filesystem paths.
 
-use std::string::String;
-use std::string::ToString;
+use std::string::{String, ToString};
 
 use super::{command, prompt_string, redraw_shell_line};
 

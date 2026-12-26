@@ -38,7 +38,7 @@ flowchart TD
 默认 QEMU 模板位于：
 
 ```text
-platforms/examples/axplat-dyn/axvisor/configs/qemu/qemu-<arch>.toml
+platforms/axplat-dyn/boards/qemu-<arch>/axvisor/qemu-<arch>.toml
 ```
 
 QEMU TOML 拥有 machine、CPU、accelerator、firmware、device、UEFI 和 `to_bin`。x86 VMX、SVM、UEFI 等场景分别通过对应 test case 的 build/QEMU TOML 表达。
@@ -55,7 +55,7 @@ QEMU rootfs 路径的选择顺序为：
 
 磁盘根上的自带资源目录固定为 `/guest/builtin`。源目录存在时整包替换；空包清空旧资源，源目录缺失时保留已安装版本。Ext4 使用 `EXCHANGE` 发布；FAT 使用备份与失败回滚，不保证断电原子性。安装失败时不切根、不启动客户机。可写客户机磁盘不参与替换。
 
-AxVisor 的 `builtin::prepare_root()` 使用 `ax_fs_ng::root::prepare_block_root()`：先解析根身份和挂载方式，再执行独立的启动扩容步骤，最后安装自带资源并发布根目录。StarryOS 的 ax-runtime 根初始化共用该流程。`root=` 明确选根和默认选中的磁盘根使用相同扩容策略；`ro` 保持只读且不增长，内存根不进入磁盘扩容，未指定 `axvisor.vm_start` 时仍保持零个已创建 VM。
+AxVisor 的 `builtin::prepare_root()` 使用 `ax_fs_ng::root::prepare_block_root()`：先解析根身份和挂载方式，再执行独立的启动扩容步骤，最后安装自带资源并发布根目录。Starry 的 ax-runtime 根初始化共用该流程。`root=` 明确选根和默认选中的磁盘根使用相同扩容策略；`ro` 保持只读且不增长，内存根不进入磁盘扩容，未指定 `axvisor.vm_start` 时仍保持零个已创建 VM。
 
 `RootRequest::parse_bootargs()` 只生成 `RootSelector` 与 `RootAction::MountReadOnly`/`MountReadWrite`。`root=... rw` 的含义是读写挂载，无需额外扩容参数。自动扩容参考 Linux 发行版 [cloud-init 26.1 的 growpart](https://github.com/canonical/cloud-init/blob/26.1/cloudinit/config/cc_growpart.py) 与 [resizefs](https://github.com/canonical/cloud-init/blob/26.1/cloudinit/config/cc_resizefs.py)：分区增长和文件系统增长是独立阶段，普通 mount 接口不执行该启动策略。
 
@@ -230,12 +230,12 @@ cat /etc/alpine-release
 ```bash
 # aarch64 QEMU guest
 cargo xtask axvisor qemu \
-  --vmconfigs platforms/examples/axplat-dyn/axvisor/configs/vms/qemu/aarch64/linux-smp1.toml
+  --vmconfigs platforms/axplat-dyn/boards/qemu-aarch64/axvisor/guests/linux-smp1.toml
 
 # x86 UEFI/VMX case 验证宿主启动与宿主 NVMe 文件读写
 cargo xtask axvisor test qemu --arch x86_64 --test-case qemu/x86_64/vmx/smoke
 
 # LoongArch LVZ
 cargo xtask axvisor qemu --arch loongarch64 \
-  --vmconfigs platforms/examples/axplat-dyn/axvisor/configs/vms/qemu/loongarch64/linux-rootfs-smp1.toml
+  --vmconfigs platforms/axplat-dyn/boards/qemu-loongarch64/axvisor/guests/linux-rootfs-smp1.toml
 ```

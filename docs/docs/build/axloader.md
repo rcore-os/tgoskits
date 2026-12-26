@@ -9,7 +9,7 @@ sidebar_label: "Axloader"
 
 ## 1. 构建入口
 
-本地入口由 `scripts/axbuild/src/axloader/mod.rs` 提供。网络启动目标为 `x86_64-unknown-uefi` 与 `loongarch64-unknown-uefi`，产物包含负责选择 A/B 槽的启动器和提供设备接口的装载器。LoongArch 和 RISC-V 使用自定义 ELF/PIC target，再由 `llvm-objcopy` 生成零 ImageBase、无 PE base relocation 的 EFI。
+本地入口由 `tools/axbuild/src/axloader/mod.rs` 提供。网络启动目标为 `x86_64-unknown-uefi` 与 `loongarch64-unknown-uefi`，产物包含负责选择 A/B 槽的启动器和提供设备接口的装载器。LoongArch 和 RISC-V 使用自定义 ELF/PIC target，再由 `llvm-objcopy` 生成零 ImageBase、无 PE base relocation 的 EFI。
 
 ### 1.1 命令
 
@@ -48,7 +48,7 @@ RISC-V 和 LoongArch64 原生加载器都要求保留 `__rela_dyn_begin` 和
 RISC-V 测试默认通过 ostool 获取 EDK II，缓存目录可用 `TGOS_OVMF_DIR` 指定。
 也可用 `--firmware-code` 和 `--firmware-vars` 指定一对本地固件文件。
 每次启动使用独立的变量文件副本，默认超时为 90 秒，可用 `AXBUILD_TEST_TIMEOUT_SCALE` 放大。
-RISC-V 测试内核和配置位于 `bootloader/axloader/test-payloads/riscv64-efi/`。
+RISC-V 测试内核和配置位于 `boot/axloader/test-payloads/riscv64-efi/`。
 `build-flat.toml` 构建平坦地址的 Hello World，
 `build-runtime.toml` 构建高地址的运行时服务测试内核。
 拒绝用例复用第二次构建的 ELF，只修改内存副本中的一条重定位记录。
@@ -81,9 +81,9 @@ target/loongarch64-unknown-uefi/release/axloader-launcher.efi
 ### 1.4 Legacy LoongArch EFI
 
 LoongArch 目标使用 `loongarch64-unknown-none-softfloat` 和 `arceos-efi`，由
-`bootloader/axloader/build-loongarch64-unknown-none-softfloat.toml` 选择
+`boot/axloader/build-loongarch64-unknown-none-softfloat.toml` 选择
 axstd、FAT/NVMe 和 `efi-handoff` 能力，再由
-`bootloader/axloader/qemu-loongarch64.toml` 配置 `virt`、virtio-net、NVMe/FAT
+`boot/axloader/qemu-loongarch64.toml` 配置 `virt`、virtio-net、NVMe/FAT
 磁盘、`uefi = true` 和 `to_bin = true`。`axstd_loader::run()` 负责单任务轮询
 发现和 HTTP 路由。`TargetSpec::LOONGARCH64_EFI` 固定 ELF machine 为
 `EM_LOONGARCH`，入口为 `efi_pe_entry`。someboot 准备类型化资源并定义共享的
@@ -115,21 +115,21 @@ axloader 是可选加载应用。直接启动时，固件从 ESP 启动内核自
 ```bash
 cargo xtask arceos build \
   --package axloader \
-  --config bootloader/axloader/build-loongarch64-unknown-none-softfloat.toml
+  --config boot/axloader/build-loongarch64-unknown-none-softfloat.toml
 cargo xtask arceos qemu \
   --package axloader \
-  --config bootloader/axloader/build-loongarch64-unknown-none-softfloat.toml \
-  --qemu-config bootloader/axloader/qemu-loongarch64.toml
+  --config boot/axloader/build-loongarch64-unknown-none-softfloat.toml \
+  --qemu-config boot/axloader/qemu-loongarch64.toml
 ```
 
 要验证目标 ELF 的正向交接，先构建独立的 ArceOS EFI 应用并打包宿主归档：
 
 ```bash
-cargo xtask image pack-initramfs test-suit/host-initramfs \
+cargo xtask image pack-initramfs tests/fixtures/host-initramfs \
   target/axbuild/host-initramfs/loong-host.cpio
 cargo xtask arceos build \
   --package arceos-helloworld \
-  --config bootloader/axloader/build-loongarch64-helloworld-efi.toml
+  --config boot/axloader/build-loongarch64-helloworld-efi.toml
 ```
 
 该配置启用 `loong-efi-smoke`，使用 `loongarch64-unknown-none-softfloat`、
@@ -140,7 +140,7 @@ cargo xtask arceos build \
 完整 LoongArch 回归由以下入口统一构建并运行，不需要手动保留后台 QEMU：
 
 ```bash
-python3 bootloader/axloader/scripts/loong-qemu-smoke.py
+python3 boot/axloader/scripts/loong-qemu-smoke.py
 ```
 
 脚本先执行 `boot-resources` 独立资源应用，再根据 `qemu-loongarch64-http.toml`
@@ -260,7 +260,7 @@ Loong axstd 路径在 runtime 停稳及 seal 前释放普通 heap 上的 server/
 
 ### 2.3 OTA 事务
 
-OTA 实现集中在 `bootloader/axloader/src/ota/`。`state.rs` 维护纯状态机与记录编解码，`disk.rs` 独占 ESP 文件访问，`runtime.rs` 的 `OtaController` 负责当前运行槽、上传失败原因和确认操作。该分层让宿主测试可以验证状态机，同时把 UEFI I/O 限制在目标专用模块。
+OTA 实现集中在 `boot/axloader/src/ota/`。`state.rs` 维护纯状态机与记录编解码，`disk.rs` 独占 ESP 文件访问，`runtime.rs` 的 `OtaController` 负责当前运行槽、上传失败原因和确认操作。该分层让宿主测试可以验证状态机，同时把 UEFI I/O 限制在目标专用模块。
 
 | 接口 | 行为 |
 | --- | --- |
@@ -277,15 +277,15 @@ RISC-V 按第 1.2 节把装载器和内核放在同一 ESP 的 `EFI/BOOT/` 下�
 
 ```bash
 # 全新安装：不要求 ESP 中存在旧 BOOTX64.EFI
-./bootloader/axloader/scripts/build-install-efi.sh \
+./boot/axloader/scripts/build-install-efi.sh \
   --fresh --device /dev/sdb1
 
 # LoongArch64 全新安装
-./bootloader/axloader/scripts/build-install-efi.sh \
+./boot/axloader/scripts/build-install-efi.sh \
   --fresh --device /dev/sdb1 --target loongarch64-unknown-uefi
 
 # 迁移已有装载器：把旧 BOOTX64.EFI 保存为 A
-./bootloader/axloader/scripts/build-install-efi.sh \
+./boot/axloader/scripts/build-install-efi.sh \
   --device /dev/sdb1
 ```
 
@@ -302,7 +302,7 @@ RISC-V 按第 1.2 节把装载器和内核放在同一 ESP 的 `EFI/BOOT/` 下�
 A/B 均写入 native loader，旧 `BOOTLOONGARCH64.EFI` 只保存为
 `BOOTLOONGARCH64.PREVIOUS.EFI`，不进入 OTA 回退槽。
 
-x86_64 和 LoongArch64 的 QEMU 验证使用真实 FAT 磁盘、OVMF VARS 和 SLiRP `hostfwd`。`scripts/axbuild/src/test/ota/ota_qemu.rs` 负责创建 ESP、启动 QEMU、调用设备 HTTP 接口并跨多次启动复用同一磁盘。
+x86_64 和 LoongArch64 的 QEMU 验证使用真实 FAT 磁盘、OVMF VARS 和 SLiRP `hostfwd`。`tools/axbuild/src/test/ota/ota_qemu.rs` 负责创建 ESP、启动 QEMU、调用设备 HTTP 接口并跨多次启动复用同一磁盘。
 
 ### 3.1 执行链
 
@@ -310,11 +310,11 @@ x86_64 和 LoongArch64 的 QEMU 验证使用真实 FAT 磁盘、OVMF VARS 和 SL
 
 x86_64 和 LoongArch64 的 `test_direct_ota()` 在构建后执行网络启动测试。
 
-1. 准备 ArceOS 命令行和 initramfs 测试内核。x86_64 还准备 StarryOS、AxVisor guest ELF 与归档。
+1. 准备 ArceOS 命令行和 initramfs 测试内核。x86_64 还准备 Starry、AxVisor guest ELF 与归档。
 2. 把启动器、A/B 槽和双状态记录写入真实 FAT 镜像。
 3. 用 `hostfwd` 调用客户机 TCP `2999`，先读取状态并完成 `bound/direct` continue，再覆盖直连启动、OTA、重启确认和回滚。真实 UDP 广播需要隔离 TAP 或实机验证。
 4. 在五种可选载荷组合中观察启动后的内核输出。
-5. x86_64 继续上传 StarryOS 和 AxVisor guest 载荷。LoongArch64 直接启动 ArceOS 内核。
+5. x86_64 继续上传 Starry 和 AxVisor guest 载荷。LoongArch64 直接启动 ArceOS 内核。
 
 该流程不会安装 systemd 服务，不会修改 runner、板卡配置或实体设备。x86_64 需要 `qemu-system-x86_64`、KVM；LoongArch 使用 `qemu-system-loongarch64`、`virt`、`la464`、TCG、Loong UEFI CODE/VARS 和 `BOOTLOONGARCH64.EFI`。两种架构都由宿主侧 fatfs 创建真实 FAT ESP，不需要 mtools。
 
@@ -336,7 +336,7 @@ LoongArch QEMU 还分别上传错误 machine、缺失本地 EFI 符号、不可�
 - cmdline 场景输出精确的 `HOST_CMDLINE`。
 - initramfs 场景输出 `HOST_INITRAMFS_PASSED`。
 - initramfs 回退场景验证 ESP 上的 Linux EFI initrd provider。
-- StarryOS 必须运行归档中的 shell 脚本，检查 cmdline 参数并完成文件写读，输出完整行 `STARRY_AXLOADER_USERSPACE_PASSED`。
+- Starry 必须运行归档中的 shell 脚本，检查 cmdline 参数并完成文件写读，输出完整行 `STARRY_AXLOADER_USERSPACE_PASSED`。
 - AxVisor 必须消费宿主归档中的 builtin 配置和 Linux 镜像，按宿主参数 `axvisor.vm_start=1` 启动客体；测试等待管理 shell 后执行 `vm console 1`，客体脚本完成同样检查后输出完整行 `AXVISOR_GUEST_AXLOADER_USERSPACE_PASSED`。
 - LoongArch 必须从 HTTP loader 直接进入 ArceOS，并观察目标执行输出；`ready_to_handoff`、loader 网络状态或 AxVisor 宿主 banner 都不能替代目标结果。
 - OTA 场景跨 QEMU 启动验证坏摘要、短请求、未确认复位回滚、确认持久化和再次启动。

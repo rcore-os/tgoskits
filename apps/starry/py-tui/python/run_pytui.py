@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# run_pytui.py — on-target gate for the StarryOS Python TUI carpet (textual + casca).
+# run_pytui.py — on-target gate for the Starry Python TUI carpet (textual + casca).
 #
 # Runs each framework and application in its own subprocess. Each test
 # self-checks and prints `<LIB>_RESULT ok=N fail=F`, then `<LIB>_DONE` only when its fail count is

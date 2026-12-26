@@ -14,8 +14,8 @@ description: 设计、编写、重构或审查本 TGOSKits 仓库中的自动化
 下列语义出现时还要读取对应技能：
 
 - ArceOS Rust QEMU 用例、`qemu-*.toml` 与输出匹配：`arceos-test-adapter`；
-- StarryOS QEMU、板卡、分组系统用例与文件注入：`starry-test-suit`；
-- StarryOS 系统调用与 Linux 用户态可见语义：`starry-syscall-compatibility`；
+- Starry QEMU、板卡、分组系统用例与文件注入：`starry-test-suit`；
+- Starry 系统调用与 Linux 用户态可见语义：`starry-syscall-compatibility`；
 - 并发、原子操作、中断、调度和共享状态：`rust-concurrency-safety`；
 - `unsafe`、用户内存、内存映射输入输出、直接内存访问和外部函数接口：`rust-unsafe-safety`。
 

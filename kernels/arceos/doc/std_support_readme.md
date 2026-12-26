@@ -12,7 +12,7 @@ linux-musl targets directly.
 
 ## Run the std examples
 
-Examples are under `examples/std`.
+Applications are under [`apps/arceos`](../../../apps/arceos).
 
 Use `axbuild`/`xtask` instead of running Cargo in the example directory
 directly. `axbuild` maps the ArceOS bare-metal target to the matching built-in

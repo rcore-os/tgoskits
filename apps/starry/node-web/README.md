@@ -1,7 +1,7 @@
 # node-web — Node.js web-framework carpet
 
 Industrial-grade, on-target test of a set of real Node.js web frameworks, run by **Node.js
-22 LTS** (full V8 JIT, no kernel change) on StarryOS across all four architectures
+22 LTS** (full V8 JIT, no kernel change) on Starry across all four architectures
 (x86_64 / aarch64 / riscv64 / loongarch64).
 
 Each module is a self-contained carpet that exercises one framework's public API surface

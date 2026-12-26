@@ -1,4 +1,4 @@
-# Prometheus scrape config for the StarryOS `monitor` app carpet.
+# Prometheus scrape config for the Starry `monitor` app carpet.
 # A single `node` job points at the in-guest node_exporter on loopback :9100 so the case exercises
 # the CORE scrape -> ingest -> query pipeline (up{job="node"} == 1), not just a synthetic scalar.
 # scrape_interval 2s => the first scrape lands fast under TCG.

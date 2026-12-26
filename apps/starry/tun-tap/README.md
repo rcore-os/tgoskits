@@ -1,4 +1,4 @@
-# tun-tap - StarryOS `/dev/net/tun` TUN+TAP datapath and lifecycle carpet
+# tun-tap - Starry `/dev/net/tun` TUN+TAP datapath and lifecycle carpet
 
 Exercises both the layer-3 **TUN** (`IFF_TUN | IFF_NO_PI`) and layer-2 **TAP**
 (`IFF_TAP | IFF_NO_PI`) interfaces on all four architectures. Both probes are
@@ -7,7 +7,7 @@ endpoint, and no package fetch at runtime.
 
 Scope: this carpet covers end-to-end traffic and device lifecycle. Exact ioctl
 return values, flag semantics and error codes are covered by the system test
-`test-suit/starryos/qemu/standard/system/network`.
+`tests/system/starry/qemu/standard/system/network`.
 
 ## TUN (layer 3) - `programs/tun-echo.c`
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generators, the iterator protocol, and itertools — carpet coverage for StarryOS python-lang (#764)."""
+"""Generators, the iterator protocol, and itertools — carpet coverage for Starry python-lang (#764)."""
 import sys
 _ok = True
 def chk(name, cond, info=""):

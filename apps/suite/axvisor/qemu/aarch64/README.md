@@ -1,6 +1,6 @@
 # AxVisor 手动 QEMU 场景
 
-这些场景由人进入控制台或访问网页检查，不登记普通 CI、夜间或 benchmark。原 `test-suit/axvisor/manual` 的七份配置已迁到这里，原启动参数保持；自动步骤场景 `console/` 的运行规则仍见其独立 README。
+这些场景由人进入控制台或访问网页检查，不登记普通 CI、夜间或 benchmark。原 `tests/system/axvisor/manual` 的七份配置已迁到这里，原启动参数保持；自动步骤场景 `console/` 的运行规则仍见其独立 README。
 
 ## 1. 场景配置
 
@@ -12,14 +12,14 @@
 
 | 场景 | 构建输入 | 运行输入 | 人工检查 |
 | --- | --- | --- | --- |
-| http-control-plane | test-suit/axvisor/qemu/aarch64/http-control-plane的构建配置 | 本目录hostfwd配置 | API响应、启动与删除客户机后的状态 |
+| http-control-plane | tests/system/axvisor/qemu/aarch64/http-control-plane的构建配置 | 本目录hostfwd配置 | API响应、启动与删除客户机后的状态 |
 | web-ui-demo | demo-fs-build.toml | 本目录hostfwd配置 | 网页加载、动态池、客户机与终端交互 |
 
 API配方中的BusyBox initramfs等资产仍须按自动套件的构建条件准备；这里只移动手动入口，没有复制或重写那条准备链路。当前默认管理地址是`http://localhost:8080/`。
 
 ### 1.2 三客户机控制台
 
-`browser-console-3vm/`保留普通与`intlog`两套构建/运行配置，分别使用匹配的`build-*.toml`和`qemu-*.toml`。二者复用`platforms/examples/axplat-dyn/axvisor/configs/vms/qemu/aarch64/arceos-fs-guest{1,2,3}.toml`，启动命令行显式选择三个客户机。客户机可以打印后退出，人工检查关注独立控制台与输出归属，不是持续三客户机压力。
+`browser-console-3vm/`保留普通与`intlog`两套构建/运行配置，分别使用匹配的`build-*.toml`和`qemu-*.toml`。二者复用`platforms/axplat-dyn/boards/qemu-aarch64/axvisor/guests/arceos-fs-guest{1,2,3}.toml`，启动命令行显式选择三个客户机。客户机可以打印后退出，人工检查关注独立控制台与输出归属，不是持续三客户机压力。
 
 普通变体有NVMe、4GiB；intlog变体为2GiB、无NVMe，并开启QEMU中断/guest_errors日志。迁移保留了这些差异，未将intlog改成普通配置加日志。其磁盘与文件系统资产条件需要使用者在运行时核对，本次未实跑，不声明两个变体都可用。
 
@@ -34,7 +34,7 @@ API入口显式选择现有构建配方；网页和三客户机场景使用本�
 ```sh
 # 手动访问API，构建与客机资源复用现有配方。
 cargo xtask axvisor qemu --arch aarch64 \
-  -c test-suit/axvisor/qemu/aarch64/http-control-plane/build-aarch64-unknown-none-softfloat.toml \
+  -c tests/system/axvisor/qemu/aarch64/http-control-plane/build-aarch64-unknown-none-softfloat.toml \
   --qemu-config apps/suite/axvisor/qemu/aarch64/http-control-plane/qemu-aarch64-hostfwd.toml
 
 # 完整网页演示，不预置客户机。

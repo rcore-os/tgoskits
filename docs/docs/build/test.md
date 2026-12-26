@@ -31,7 +31,7 @@ flowchart TB
     end
 
     subgraph CSV["白名单加载"]
-        PATH["scripts/test/std_crates.csv"]
+        PATH["tools/ci/std_crates.csv"]
         READ["read_to_string"]
         PARSE["parse_std_crates_csv<br/>逐行解析 + 校验"]
         PACKAGES["Vec<String><br/>有序包名列表"]
@@ -65,7 +65,7 @@ flowchart TB
 
 ## 3. 白名单数据
 
-白名单位于 `scripts/test/std_crates.csv`，格式极简——每行一个包名，首行为表头 `package`：
+白名单位于 `tools/ci/std_crates.csv`，格式极简——每行一个包名，首行为表头 `package`：
 
 ```csv
 package
@@ -104,7 +104,7 @@ CSV 文件首行可能包含 UTF-8 BOM（`\u{feff}`），常见于 Windows 编�
 `run_std_test_command` 是 CLI 入口（`Commands::Test` → `test::std::run_std_test_command()`）。加载白名单后，`run_std_tests` 对普通 package 执行默认命令；对需要特定正式 host adapter 的 package 执行静态定义的 profile。例如：
 
 ```text
-cargo test -p starryos
+cargo test -p starry
 cargo test -p ax-fs-ng
 cargo test -p ax-irq --features host-test,ipi
 cargo test -p ax-task --features host-test
@@ -192,8 +192,8 @@ trait CargoRunner {
 
 | 代码位置 | 作用 |
 |----------|------|
-| `scripts/axbuild/src/test/std.rs` | 全部逻辑：CLI 入口 `run_std_test_command`、CSV 解析 `parse_std_crates_csv`、执行器 `run_std_tests` + `CargoRunner` trait、单元测试 |
-| `scripts/test/std_crates.csv` | 白名单数据（包名一行一个，首行表头 `package`） |
+| `tools/axbuild/src/test/std.rs` | 全部逻辑：CLI 入口 `run_std_test_command`、CSV 解析 `parse_std_crates_csv`、执行器 `run_std_tests` + `CargoRunner` trait、单元测试 |
+| `tools/ci/std_crates.csv` | 白名单数据（包名一行一个，首行表头 `package`） |
 
 ## 9. 命令示例
 
@@ -207,4 +207,4 @@ cargo xtask test
 cargo xtask test --since origin/dev
 ```
 
-要新增或移除白名单条目，编辑 `scripts/test/std_crates.csv`，并按 `update-std-tests` 技能流程验证对应默认命令或固定 profile。
+要新增或移除白名单条目，编辑 `tools/ci/std_crates.csv`，并按 `update-std-tests` 技能流程验证对应默认命令或固定 profile。

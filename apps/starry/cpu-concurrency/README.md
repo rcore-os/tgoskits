@@ -1,9 +1,9 @@
 # cpu-concurrency
 
-Pure-CPU single-core cooperative-concurrency correctness carpet for StarryOS. No GPU,
+Pure-CPU single-core cooperative-concurrency correctness carpet for Starry. No GPU,
 no networking - only the kernel's thread and synchronization primitives.
 
-StarryOS runs on one vCPU (SMP is off by default), so these sub-tests do not measure
+Starry runs on one vCPU (SMP is off by default), so these sub-tests do not measure
 throughput. Each drives a parallel pattern from multiple threads and asserts that the
 result equals a deterministic sequential reference: on a single core the threads
 interleave cooperatively through the RR scheduler and the blocking primitives, and a

@@ -31,8 +31,9 @@ impl TerminalNewlineNormalizer {
 
 #[cfg(any(test, axtest))]
 mod tests {
-    use super::*;
     use alloc::vec::Vec;
+
+    use super::*;
 
     #[cfg_attr(axtest, axtest::axtest)]
     #[cfg_attr(not(axtest), test)]

@@ -3,9 +3,9 @@ sidebar_position: 6
 sidebar_label: "性能剖析"
 ---
 
-# StarryOS 性能剖析
+# Starry 性能剖析
 
-`cargo xtask starry perf` 构建 StarryOS 并通过 qperf 进行性能剖析，输出火焰图（SVG/HTML/Folded）、Pprof 或 callchain 数据。这是 StarryOS 独有的命令，[ArceOS](../arceos/overview) 和 [Axvisor](../axvisor/overview) 没有。qperf 是运行在宿主 QEMU 中的 TCG translation-block profiler，不是 guest 的 Linux `perf_event_open(2)` 或 PMUv3；AArch64 guest perf 的 ABI、计数器、采样 ring 和 upstream `perf` 验证由 Starry system tests 与 `apps/starry/linux-perf` 承担。
+`cargo xtask starry perf` 构建 Starry 并通过 qperf 进行性能剖析，输出火焰图（SVG/HTML/Folded）、Pprof 或 callchain 数据。这是 Starry 独有的命令，[ArceOS](../arceos/overview) 和 [Axvisor](../axvisor/overview) 没有。qperf 是运行在宿主 QEMU 中的 TCG translation-block profiler，不是 guest 的 Linux `perf_event_open(2)` 或 PMUv3；AArch64 guest perf 的 ABI、计数器、采样 ring 和 upstream `perf` 验证由 Starry system tests 与 `apps/starry/linux-perf` 承担。
 
 目前支持 `riscv64`、`loongarch64` 和 `x86_64`，要求 QEMU 11.1.1（Plugin API v7）。
 x86_64 和 LoongArch 按用例的 UEFI 配置启动，并通过 Ostool 的固定版本和 SHA-256
@@ -24,12 +24,12 @@ x86_64 和 LoongArch 按用例的 UEFI 配置启动，并通过 Ostool 的固定
 
 ## 1. 剖析流程
 
-剖析流程先构建 qperf 工具链和 StarryOS 内核，再运行 QEMU 采样并生成报告。
+剖析流程先构建 qperf 工具链和 Starry 内核，再运行 QEMU 采样并生成报告。
 
 ```mermaid
 flowchart TD
     A["cargo xtask starry perf"] --> B["构建 qperf 工具链<br/>qperf + qperf-analyzer + flamegraph"]
-    B --> C["构建 StarryOS<br/>注入 qperf feature"]
+    B --> C["构建 Starry<br/>注入 qperf feature"]
     C --> D["准备 rootfs + QEMU 配置"]
     D --> E["运行 QEMU<br/>翻译块 / 指令采样"]
     E --> F{"QEMU 是否产出样本?"}
@@ -71,7 +71,7 @@ flowchart TD
 | `--perf-force-frame-pointers` | 强制帧指针以支持 FP 解栈 |
 | `--demangle` | 在 qperf-analyzer 中强制 Rust demangle |
 | `--no-truncate` | 火焰图中保留极小帧（min width 设为 0） |
-| `--include-kernel-symbols` | 包含内核符号（StarryOS 默认开启） |
+| `--include-kernel-symbols` | 包含内核符号（Starry 默认开启） |
 | `--include-user-symbols` | 包含用户符号 |
 | `--symbol-style` | 折叠栈符号风格：`Full`（默认）/`Short`/`Module` |
 | `--focus <REGEX>` | 为匹配正则的帧生成额外的聚焦折叠栈/火焰图 |

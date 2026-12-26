@@ -92,8 +92,9 @@ mod tests {
 
     #[test]
     fn console_event_wait_observes_published_records() {
-        use ax_runtime::console;
         use std::{sync::Arc, thread};
+
+        use ax_runtime::console;
 
         let input = console::take_input().unwrap();
         let logs = Arc::new(console::subscribe_logs().unwrap());
@@ -238,7 +239,17 @@ mod tests {
         std::fs::write("/guest/builtin/images/kernel", "kernel").unwrap();
         std::fs::write(
             "/guest/builtin/configs/default.toml",
-            "[base]\nid=1\nname='diskless'\ncpu_num=1\n[kernel]\nentry_point=0\nkernel_load_addr=0\nkernel_path='/guest/builtin/images/kernel'\ndtb_path='/board/missing.dtb'\n[devices]\n",
+            r#"[base]
+id=1
+name='diskless'
+cpu_num=1
+[kernel]
+entry_point=0
+kernel_load_addr=0
+kernel_path='/guest/builtin/images/kernel'
+dtb_path='/board/missing.dtb'
+[devices]
+"#,
         )
         .unwrap();
         axvisor::builtin::prepare_root().expect("external assets must not abort diskless boot");
@@ -273,7 +284,16 @@ mod tests {
                 )
                 .unwrap();
         }
-        let builtin = "[base]\nid=1\nname='builtin'\ncpu_num=1\n[kernel]\nentry_point=0\nkernel_load_addr=0\nkernel_path='/guest/builtin/images/kernel'\n[devices]\n";
+        let builtin = r#"[base]
+id=1
+name='builtin'
+cpu_num=1
+[kernel]
+entry_point=0
+kernel_load_addr=0
+kernel_path='/guest/builtin/images/kernel'
+[devices]
+"#;
         let user = builtin.replace("builtin'", "user'").replace("id=1", "id=2");
         context
             .write("/guest/builtin/configs/default.toml", builtin)
@@ -326,7 +346,16 @@ mod tests {
                     .unwrap();
             }
         }
-        let installed = "[base]\nid=1\nname='installed'\ncpu_num=1\n[kernel]\nentry_point=0\nkernel_load_addr=0\nkernel_path='/guest/builtin/images/kernel'\n[devices]\n";
+        let installed = r#"[base]
+id=1
+name='installed'
+cpu_num=1
+[kernel]
+entry_point=0
+kernel_load_addr=0
+kernel_path='/guest/builtin/images/kernel'
+[devices]
+"#;
         let incoming = installed
             .replace("installed'", "incoming'")
             .replace("[devices]", "dtb_path='/board/guest.dtb'\n[devices]");
@@ -382,8 +411,9 @@ mod tests {
         ax_assert!(target.resolve("/guest/builtin/images/obsolete").is_err());
     }
 
-    use crate::shell_fs::{RemoveOptions, remove_path};
     use ax_std::fs;
+
+    use crate::shell_fs::{RemoveOptions, remove_path};
 
     fn remove_guest_console(vm_id: usize) {
         use crate::guest_console_harness::mux;
@@ -533,9 +563,9 @@ mod tests {
         use core::sync::atomic::{AtomicBool, Ordering};
         use std::{sync::Arc, thread, time::Duration};
 
-        use {
-            ax_task::sync::irq::IrqWaitCell, ax_task::sync::irq::IrqWorkerWaiter,
-            ax_task::thread::current::current_thread_handle,
+        use ax_task::{
+            sync::irq::{IrqWaitCell, IrqWorkerWaiter},
+            thread::current::current_thread_handle,
         };
 
         let signal = Arc::new(IrqWaitCell::new());

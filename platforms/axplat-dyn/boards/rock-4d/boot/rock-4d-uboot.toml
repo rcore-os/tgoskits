@@ -1,0 +1,9 @@
+# Runtime U-Boot config template for booting Starry on Rock 4D.
+# This file is consumed by ostool's U-Boot runner, not by cargo build itself.
+serial = "/dev/ttyUSB0"
+baud_rate = "1500000"
+dtb_file = "platforms/axplat-dyn/boards/rock-4d/hardware/starry.dtb"
+
+fail_regex = [
+  "panicked at",
+]

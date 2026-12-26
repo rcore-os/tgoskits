@@ -17,15 +17,8 @@ extern crate alloc;
 use alloc::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use axvm::{AxVmError, AxVmResult};
-use axvm::{boot::*, config::*, *};
+use axvm::{AxVmError, AxVmResult, boot::*, config::*, *};
 use axvmconfig::{GuestConfig, GuestProfile, HostDeviceAssignment};
-
-pub fn load_builtin_catalog() -> Result<axvisor::builtin::BuiltinCatalog> {
-    init_guest_boot_resources();
-    let context = ax_fs_ng::current_fs_context();
-    axvisor::builtin::load_catalog(&context.lock())
-}
 
 pub(crate) struct PreparedGuestVm {
     pub plan: VmCreatePlan,

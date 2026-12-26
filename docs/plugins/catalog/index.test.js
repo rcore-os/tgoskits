@@ -8,7 +8,7 @@ const catalogPlugin = require('./index');
 test('catalog discovers layered packages and resolves declared local dependencies without test-only or external edges', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tgoskits-catalog-'));
   t.after(() => fs.rmSync(root, {recursive: true, force: true}));
-  for (const folder of ['components', 'drivers', 'memory', 'virtualization', 'fs', 'net', 'platforms', 'kernels/arceos', 'kernels/starryos', 'kernels/axvisor', 'apps']) {
+  for (const folder of ['components', 'drivers', 'boot', 'platforms', 'kernels/arceos', 'kernels/starry', 'kernels/axvisor', 'apps']) {
     fs.mkdirSync(path.join(root, folder), {recursive: true});
   }
   function write(file, content) {
@@ -21,23 +21,23 @@ test('catalog discovers layered packages and resolves declared local dependencie
   write('Cargo.toml', `[workspace.package]
 version = "1.0.0"
 [workspace.dependencies]
-renamed = { package = "storage-core", path = "memory/storage" }
+renamed = { package = "storage-core", path = "components/memory/storage" }
 `);
-  pkg('memory/storage', 'storage-core');
-  pkg('fs/volume', 'volume-core');
+  pkg('components/memory/storage', 'storage-core');
+  pkg('components/fs/volume', 'volume-core');
   pkg('components/dev-helper', 'dev-helper');
   pkg('components/test_crates/hidden', 'hidden-test');
   pkg('kernels/arceos/xtask', 'hidden-tool');
-  pkg('kernels/starryos/kernel', 'system-core', `[dependencies]
+  pkg('kernels/starry', 'system-core', `[dependencies]
 renamed = { workspace = true, optional = true }
 external = "1.0"
 [dev-dependencies]
-helper = { path = "../../../components/dev-helper" }
+helper = { path = "../../components/dev-helper" }
 [build-dependencies]
-helper = { path = "../../../components/dev-helper" }
+helper = { path = "../../components/dev-helper" }
 [target.'cfg(target_arch = "aarch64")'.dependencies]
-volume = { package = "volume-core", path = "../../../fs/volume" }
-storage-again = { package = "storage-core", path = "../../../memory/storage" }
+volume = { package = "volume-core", path = "../../components/fs/volume" }
+storage-again = { package = "storage-core", path = "../../components/memory/storage" }
 `);
   const {components} = catalogPlugin({siteDir: path.join(root, 'docs')}).loadContent();
   const entry = components.find(item => item.name === 'system-core');

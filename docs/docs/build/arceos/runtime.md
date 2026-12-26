@@ -14,7 +14,7 @@ QEMU 启动在读取 TOML 后才注入 SMP 和运行资产，因此 Cargo 构建
 ```mermaid
 flowchart TD
     A["arceos qemu"] --> B["解析请求和 Rust/C 构建路径"]
-    B --> C["读取 --qemu-config 或 configs/qemu/qemu-<arch>.toml"]
+    B --> C["读取 --qemu-config 或对应体系结构的默认启动模板"]
     C --> D["注入 --smp"]
     D --> E["按 drive 合同准备 FAT32 资产"]
     E --> F["ostool cargo_run / prepared QEMU"]
@@ -23,7 +23,7 @@ flowchart TD
 未传 `--qemu-config` 时，默认路径为：
 
 ```text
-platforms/examples/axplat-dyn/arceos/configs/qemu/qemu-<arch>.toml
+platforms/axplat-dyn/boards/qemu-<arch>/arceos/qemu-<arch>.toml
 ```
 
 典型配置明确给出：
@@ -41,7 +41,7 @@ to_bin = true
 
 ### 1.1 FAT32 资产
 
-ArceOS 默认 QEMU 路径不使用 StarryOS/Axvisor 的 managed Alpine rootfs。`run_qemu_request_with_cargo()` 调用 `prepare_default_qemu_fat32_rootfs()`，根据 QEMU `-drive` 参数中声明的文件路径准备一个新的 FAT32 盘，再将它连接到 NVMe `disk0`，使 app 的文件系统与 NVMe 能力有确定的启动介质。
+ArceOS 默认 QEMU 路径不使用 Starry/Axvisor 的 managed Alpine rootfs。`run_qemu_request_with_cargo()` 调用 `prepare_default_qemu_fat32_rootfs()`，根据 QEMU `-drive` 参数中声明的文件路径准备一个新的 FAT32 盘，再将它连接到 NVMe `disk0`，使 app 的文件系统与 NVMe 能力有确定的启动介质。
 
 因此，`--rootfs` 虽是共享 CLI 形态的一部分，当前 ArceOS 默认 QEMU 流程仍以 QEMU drive 合同和 FAT32 资产为准；它不应被理解为会把 Alpine rootfs 自动挂到 ArceOS 默认 QEMU 中。
 

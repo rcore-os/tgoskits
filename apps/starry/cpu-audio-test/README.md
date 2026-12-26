@@ -1,6 +1,6 @@
 # cpu-audio-test - the "pyte for audio"
 
-An industrial-grade audio test carpet for StarryOS. Where `pyte` gives a headless terminal you can assert
+An industrial-grade audio test carpet for Starry. Where `pyte` gives a headless terminal you can assert
 against cell-by-cell, this gives a headless audio pipeline you can assert against **in the signal domain**:
 every cell decodes audio to in-memory PCM and checks the result against an analytically-known or golden
 reference - FFT bins, magnitudes, SNR, THD+N, PSNR, and lossless byte-exact checks - never a smoke test.

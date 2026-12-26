@@ -1,0 +1,10 @@
+# Build-time config template for Starry on SG2002.
+target = "riscv64gc-unknown-none-elf"
+features = [
+  "starry/sg2002",
+  "axplat-dyn/thead-mae",
+  "ax-driver/serial",
+  "ax-driver/cv181x-sdhci",
+]
+log = "Info"
+max_cpu_num = 1

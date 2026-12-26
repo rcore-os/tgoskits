@@ -1,6 +1,6 @@
 # 通用 PCM 驱动接口
 
-`rdif-audio` v0.2 是独立于操作系统的 `no_std` 音频接口，提供双向交错 PCM、独立流控制和硬中断端点。平台通过 `rdrive` 发现设备并一次性移交 `AudioDevice`。ArceOS 与 StarryOS 使用同一个 `ax_driver::audio::take_rdif_audio_devices()` 入口。
+`rdif-audio` v0.2 是独立于操作系统的 `no_std` 音频接口，提供双向交错 PCM、独立流控制和硬中断端点。平台通过 `rdrive` 发现设备并一次性移交 `AudioDevice`。ArceOS 与 Starry 使用同一个 `ax_driver::audio::take_rdif_audio_devices()` 入口。
 
 ## 流与所有者
 
@@ -14,8 +14,8 @@
 
 ## 驱动与回滚
 
-Intel HDA 以播放和采集各自的流描述符实现数据组，VirtIO-Sound 按 TX/RX 物理队列拆分，SG2002 暴露单声道麦克风采集。ALSA 的用户态文件与状态由 StarryOS 适配层管理。DMA 映射、缓存同步、复制和错误隔离由各后端负责。
+Intel HDA 以播放和采集各自的流描述符实现数据组，VirtIO-Sound 按 TX/RX 物理队列拆分，SG2002 暴露单声道麦克风采集。ALSA 的用户态文件与状态由 Starry 适配层管理。DMA 映射、缓存同步、复制和错误隔离由各后端负责。
 
-VirtIO-Sound 根据 PCM 描述公开设备实际支持的流，当前支持 48 kHz、S16_LE 双声道。共享队列按流、会话和提交槽确认完成。停止时先发送 `STOP` 和 `RELEASE`，再回收该流的未完成缓冲。同队列的其他流可以继续推进。x86_64 和 aarch64 均可运行四流验收。 [ArceOS 驱动集成测试](../../../test-suit/arceos/drivers/README.md)
+VirtIO-Sound 根据 PCM 描述公开设备实际支持的流，当前支持 48 kHz、S16_LE 双声道。共享队列按流、会话和提交槽确认完成。停止时先发送 `STOP` 和 `RELEASE`，再回收该流的未完成缓冲。同队列的其他流可以继续推进。x86_64 和 aarch64 均可运行四流验收。 [ArceOS 驱动集成测试](../../../tests/system/arceos/drivers/README.md)
 
 v0.2 取代 v0.1 的 `Playback` 注册和轮询路径。外部依赖方需要把配置、启动和帧传输迁移到对应端点。各驱动仍由显式功能开关启用，回滚应一起恢复接口、后端、适配层与测试的匹配版本。

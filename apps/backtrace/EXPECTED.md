@@ -9,7 +9,7 @@ BT 0 ip=0x... fp=0x... symbol=... at ...:...
 BACKTRACE_END
 ```
 
-StarryOS memtrack demo 还应输出：
+Starry memtrack demo 还应输出：
 
 ```text
 Memory allocation sample recorded

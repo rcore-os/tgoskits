@@ -7,7 +7,7 @@ sidebar_label: "地址空间"
 
 `ax-memory-set` 提供与操作系统策略无关的 Virtual Memory Area（虚拟内存区域）集合。它保存连续虚拟范围、权限和 backend，不拥有物理页分配器，也不实现 Linux 系统调用级事务。
 
-ArceOS、StarryOS 和 Axvisor 分别在 `ax-mm`、StarryOS kernel 与 `axaddrspace` 中实现自己的物理页、文件映射、写时复制和客户机内存策略。
+ArceOS、Starry 和 Axvisor 分别在 `ax-mm`、Starry kernel 与 `axaddrspace` 中实现自己的物理页、文件映射、写时复制和客户机内存策略。
 
 ## 1. 组件边界
 
@@ -15,13 +15,13 @@ ArceOS、StarryOS 和 Axvisor 分别在 `ax-mm`、StarryOS kernel 与 `axaddrspa
 
 ![地址空间组件边界](./images/address-space-boundaries.svg)
 
-图中的向下依赖表示系统策略消费公共区域机制，而不是公共层回调某个固定操作系统。维护映射失败、缺页或销毁路径时，应先确认资源属于 ArceOS、StarryOS 还是 Axvisor，再检查相应 backend 的对称释放行为。
+图中的向下依赖表示系统策略消费公共区域机制，而不是公共层回调某个固定操作系统。维护映射失败、缺页或销毁路径时，应先确认资源属于 ArceOS、Starry 还是 Axvisor，再检查相应 backend 的对称释放行为。
 
 | 组件 | 保存的状态 | 不承担的职责 |
 | --- | --- | --- |
 | `ax-memory-set` | 有序虚拟内存区域、实际权限、报告权限、backend | 物理页分配、回收、跨核页表刷新、Linux 记账 |
 | `ax-mm` | ArceOS 内核页表、线性映射和按需分配映射 | 文件虚拟内存、写时复制、客户机第二阶段策略 |
-| StarryOS `AddrSpace` | 进程页表、常驻页统计、commit accounting、Linux 虚拟内存区域策略 | 通用 allocator 和架构页表项编码 |
+| Starry `AddrSpace` | 进程页表、常驻页统计、commit accounting、Linux 虚拟内存区域策略 | 通用 allocator 和架构页表项编码 |
 | `axaddrspace` | 客户机物理地址范围、线性或分配型客户机 RAM backend | Linux 虚拟内存区域、宿主内核 iomap |
 | `axcpu::paging` / `axvm` | 所属上下文的页表项、映射、权限修改和失效能力 | 虚拟内存区域策略和物理页回收策略 |
 
@@ -33,7 +33,7 @@ ArceOS、StarryOS 和 Axvisor 分别在 `ax-mm`、StarryOS kernel 与 `axaddrspa
 
 ### 2.1 区域对象
 
-`MemoryArea<B>` 是区域级不变量的所有者，源码位于 `memory/memory_set/src/area.rs`。它把半开虚拟范围、实际权限、报告权限和可拆分 backend 绑定在一起，使边界变化不会与物理偏移或写时复制报告语义分离。
+`MemoryArea<B>` 是区域级不变量的所有者，源码位于 `components/memory/memory_set/src/area.rs`。它把半开虚拟范围、实际权限、报告权限和可拆分 backend 绑定在一起，使边界变化不会与物理偏移或写时复制报告语义分离。
 
 `MemoryArea<B>` 描述一个半开区间 `[start, end)`：
 
@@ -52,7 +52,7 @@ pub struct MemoryArea<B: MappingBackend> {
 | --- | --- |
 | `va_range` | 连续虚拟地址范围 |
 | `flags` | backend 和页表实际使用的权限 |
-| `reported_flags` | StarryOS 等上层向用户报告的权限 |
+| `reported_flags` | Starry 等上层向用户报告的权限 |
 | `backend` | 线性映射、分配映射、写时复制、文件映射等策略 |
 
 实际权限和报告权限分离是为了支持写时复制。父子页表项可以暂时移除写权限，而 `/proc` 和 Linux 虚拟内存语义仍报告原始可写属性。
@@ -61,7 +61,7 @@ pub struct MemoryArea<B: MappingBackend> {
 
 ### 2.2 区域集合
 
-`MemorySet<B>` 是地址空间中的有序区域索引，源码位于 `memory/memory_set/src/set.rs`。它用区域起点作为 `BTreeMap` 键，集中实现查找、重叠判断、空洞搜索和跨区域拆分，但把页表与物理页动作委托给 backend。
+`MemorySet<B>` 是地址空间中的有序区域索引，源码位于 `components/memory/memory_set/src/set.rs`。它用区域起点作为 `BTreeMap` 键，集中实现查找、重叠判断、空洞搜索和跨区域拆分，但把页表与物理页动作委托给 backend。
 
 ```rust
 pub struct MemorySet<B: MappingBackend> {
@@ -79,11 +79,11 @@ pub struct MemorySet<B: MappingBackend> {
 | `find_free_area` | O(log n + k) | 从 hint 前驱开始扫描后续 gap |
 | 跨区域 unmap/protect | O(k log n) 或 O(n) | k 为受影响区域数量 |
 
-当前实现保留 `BTreeMap`。没有代表性 StarryOS 多虚拟内存区域基准前，不用排序 `Vec` 替换它，也不为了预留树节点引入第二套元数据 allocator。
+当前实现保留 `BTreeMap`。没有代表性 Starry 多虚拟内存区域基准前，不用排序 `Vec` 替换它，也不为了预留树节点引入第二套元数据 allocator。
 
 ## 3. 后端能力
 
-`MappingBackend` 定义于 `memory/memory_set/src/backend.rs`，是区域元数据与具体页表策略之间的最小能力边界。它要求每个消费者明确地址类型、权限类型和页表对象，并为 map、unmap、protect 与 split 提供系统专属实现。
+`MappingBackend` 定义于 `components/memory/memory_set/src/backend.rs`，是区域元数据与具体页表策略之间的最小能力边界。它要求每个消费者明确地址类型、权限类型和页表对象，并为 map、unmap、protect 与 split 提供系统专属实现。
 
 ```rust
 pub trait MappingBackend: Clone {
@@ -175,7 +175,7 @@ backend 可以让实际 PTE 权限与报告权限不同，例如保留逻辑可�
 
 `insert_prepared_area()` 发布已经由调用方准备好的区域描述，不再次执行 backend map。`ax-mm` 用它预留 kernel virtual allocation；未发布的 fork 地址空间也可使用该入口。调用方必须持有相应 backing，并在元数据发布失败时回滚或销毁未发布对象。
 
-StarryOS 的 typed VMA、`MappingSlot` 和 `MutationReceipt` 拥有 Linux fork/mremap 事务，不通过低层区域容器另外维护一套 Linux VMA 状态。
+Starry 的 typed VMA、`MappingSlot` 和 `MutationReceipt` 拥有 Linux fork/mremap 事务，不通过低层区域容器另外维护一套 Linux VMA 状态。
 
 ## 5. 覆盖映射和原子性边界
 
@@ -194,9 +194,9 @@ if overlaps && unmap_overlap
 - 失败后允许调用方重建映射；
 - 不要求 Linux 系统调用原子性的内部路径。
 
-这些条件是覆盖映射的使用边界，而不是三个任选其一即可忽略失败状态的豁免。Linux `MAP_FIXED`、mremap 等用户可见操作仍需在 StarryOS syscall 和 `AddrSpace` 层完成预检与专用恢复。
+这些条件是覆盖映射的使用边界，而不是三个任选其一即可忽略失败状态的豁免。Linux `MAP_FIXED`、mremap 等用户可见操作仍需在 Starry syscall 和 `AddrSpace` 层完成预检与专用恢复。
 
-StarryOS 的 `AddrSpace` 在调用低层操作前负责地址范围、`RLIMIT_AS`、commit delta、文件映射状态和页表移动预检。写时复制 clone 和 mremap 分别维护自己的有限回滚记录，不把通用逐页快照施加给所有地址空间消费者。
+Starry 的 `AddrSpace` 在调用低层操作前负责地址范围、`RLIMIT_AS`、commit delta、文件映射状态和页表移动预检。写时复制 clone 和 mremap 分别维护自己的有限回滚记录，不把通用逐页快照施加给所有地址空间消费者。
 
 普通跨区域 unmap/protect 当前不承诺 all-or-nothing。这一限制必须保留在设计、测试和错误报告中，不能仅通过文档声称已经具备事务保证。
 
@@ -230,7 +230,7 @@ backend 额外状态：常数
 
 ### 7.1 ArceOS ax-mm
 
-`memory/ax-mm/src/backend/` 提供线性与分配型两类 backend；其中分配型 eager populate 已为当前操作实现前缀回滚，懒分配则在缺页时补充单页。
+`components/memory/ax-mm/src/backend/` 提供线性与分配型两类 backend；其中分配型 eager populate 已为当前操作实现前缀回滚，懒分配则在缺页时补充单页。
 
 - `Linear`：虚拟地址按固定差值换算为物理地址；
 - `Alloc`：立即填充或缺页时分配物理页。
@@ -239,9 +239,9 @@ backend 额外状态：常数
 
 页帧使用 `global_allocator().allocate_pages(PageRequest)`，用途为 `UsageKind::VirtMem`。`OwnedPages` 负责释放，只有明确接收裸页的边界才需要按原用途显式归还；PA 放置条件不改变释放路由。
 
-### 7.2 StarryOS
+### 7.2 Starry
 
-`kernels/starryos/kernel/src/mm/aspace/` 保留 Linux 专属状态。`VmaMap` 是 VMA metadata 的 publication owner，`PageObject`/`FrameLease`/`MappingSlot`/`RmapSet` 共同表达 resident ownership，`MutationReceipt` 把页表变化、统计 generation 与 TLB retirement 关联起来。
+`kernels/starry/src/mm/aspace/` 保留 Linux 专属状态。`VmaMap` 是 VMA metadata 的 publication owner，`PageObject`/`FrameLease`/`MappingSlot`/`RmapSet` 共同表达 resident ownership，`MutationReceipt` 把页表变化、统计 generation 与 TLB retirement 关联起来。
 
 - 写时复制；
 - anonymous、file、shared mapping；
@@ -252,11 +252,11 @@ backend 额外状态：常数
 
 这些状态依赖 Linux ABI、进程 MM 生命周期和 active CPU 集合，不能下沉为所有 `MemorySet` 消费者都必须承担的字段。
 
-StarryOS 不再把通用 `MemorySet` 的直接 backend 调用当作 VMA 事实源。syscall 先准备 immutable VMA successor、PTE/slot preimage 与资源 reservation，再由 `AddrSpace` 的 mutation protocol 发布 root、mapping graph、resident delta 和 epoch。当前 RSS 从 published slot 派生，历史峰值由 `ResidentWatermark` 保存。
+Starry 不再把通用 `MemorySet` 的直接 backend 调用当作 VMA 事实源。syscall 先准备 immutable VMA successor、PTE/slot preimage 与资源 reservation，再由 `AddrSpace` 的 mutation protocol 发布 root、mapping graph、resident delta 和 epoch。当前 RSS 从 published slot 派生，历史峰值由 `ResidentWatermark` 保存。
 
 ### 7.3 Axvisor axaddrspace
 
-`virtualization/axaddrspace/src/address_space/backend/` 使用 `GuestPhysAddr` 和 `NestedPageTableOps`。Linear backend 映射外部客户机 RAM，Alloc backend 按需取得宿主页帧。
+`components/virtualization/axaddrspace/src/address_space/backend/` 使用 `GuestPhysAddr` 和 `NestedPageTableOps`。Linear backend 映射外部客户机 RAM，Alloc backend 按需取得宿主页帧。
 
 客户机生命周期、第二阶段页表失效和设备 DMA 停止顺序由 AxVM 管理，不进入 `ax-memory-set`。
 
@@ -267,7 +267,7 @@ StarryOS 不再把通用 `MemorySet` 的直接 backend 调用当作 VMA 事实�
 | 消费者 | 外层同步 |
 | --- | --- |
 | ArceOS kernel address space | `kernel_aspace()` 外层锁 |
-| StarryOS process address space | `MmHandle`/`MmPin`/`ActivationLease`；内部 `Mutex<AddrSpace>` + `MutationGate` + PTE stripe |
+| Starry process address space | `MmHandle`/`MmPin`/`ActivationLease`；内部 `Mutex<AddrSpace>` + `MutationGate` + PTE stripe |
 | Axvisor guest address space | VM/地址空间所有者的外层锁 |
 
 外层锁只串行化软件状态；页表项对其他 CPU 或虚拟处理器的可见性仍需由 Stage-1 或 Stage-2 失效协议完成。
@@ -282,12 +282,12 @@ StarryOS 不再把通用 `MemorySet` 的直接 backend 调用当作 VMA 事实�
 
 | 文件 | 内容 |
 | --- | --- |
-| `memory/memory_set/src/area.rs` | 虚拟内存区域、权限和 split/shrink/grow |
-| `memory/memory_set/src/set.rs` | `BTreeMap` 索引和 map/unmap/protect |
-| `memory/memory_set/src/backend.rs` | 直接 backend 能力边界 |
-| `memory/ax-mm/src/backend/` | ArceOS Linear/Alloc backend |
-| `kernels/starryos/kernel/src/mm/aspace/` | StarryOS Linux 虚拟内存策略和专用恢复 |
-| `virtualization/axaddrspace/src/address_space/` | 客户机地址空间策略 |
+| `components/memory/memory_set/src/area.rs` | 虚拟内存区域、权限和 split/shrink/grow |
+| `components/memory/memory_set/src/set.rs` | `BTreeMap` 索引和 map/unmap/protect |
+| `components/memory/memory_set/src/backend.rs` | 直接 backend 能力边界 |
+| `components/memory/ax-mm/src/backend/` | ArceOS Linear/Alloc backend |
+| `kernels/starry/src/mm/aspace/` | Starry Linux 虚拟内存策略和专用恢复 |
+| `components/virtualization/axaddrspace/src/address_space/` | 客户机地址空间策略 |
 
 相关测试需要同时覆盖 `memory_set` 的区域操作和具体 backend 的资源回滚；只运行公共容器测试无法证明系统页帧已经对称释放。
 

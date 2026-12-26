@@ -40,4 +40,4 @@ tock-registers.workspace = true
 
 [dev-dependencies]
 ax-crate-interface.workspace = true
-ax-sync = { path = "../../../components/ax-sync", features = ["host-test"] }
+ax-sync = { path = "../../../components/sync/ax-sync", features = ["host-test"] }

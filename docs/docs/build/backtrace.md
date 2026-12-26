@@ -13,7 +13,7 @@ TGOSKits 的 backtrace 在 target 内完成符号化。构建机从最终 ELF/DW
 
 ## 运行时格式
 
-`components/axbacktrace` 提供无分配解析器和全局 map provider。AXBT v1
+`components/diagnostics/axbacktrace` 提供无分配解析器和全局 map provider。AXBT v1
 包含 magic、版本、架构、build-id、text 地址范围、排序的函数区间以及
 NUL 结尾的函数名和文件名字符串。解析器拒绝截断头、错误架构、越界区间、
 无效 UTF-8 和未排序记录；地址查询使用有界二分查找。
@@ -32,7 +32,7 @@ BACKTRACE_END
 
 ## 构建和打包
 
-ArceOS、StarryOS 和 Axvisor 的最终 ELF 都经过同一套 map 生成接口。map
+ArceOS、Starry 和 Axvisor 的最终 ELF 都经过同一套 map 生成接口。map
 和不可变启动资源通过 initramfs/bundle 一起打包。Axvisor 的 guest 资源
 使用 `/guest/builtin/configs`、`images` 和 `symbols`；可写客户机磁盘、
 模型、标定及用户数据必须由 manifest 显式声明，默认留在外部路径。

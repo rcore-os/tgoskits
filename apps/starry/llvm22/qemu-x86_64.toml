@@ -8,7 +8,7 @@ args = [
     "-drive", "id=disk0,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-x86_64-alpine.img",
     "-device", "virtio-net-pci,netdev=net0", "-netdev", "user,id=net0",
 ]
-# StarryOS is a PIE image without the Xen PVH ELF note required by QEMU's
+# Starry is a PIE image without the Xen PVH ELF note required by QEMU's
 # direct `-kernel` ELF loader.  Use the existing x86_64 UEFI handoff instead.
 uefi = true
 to_bin = true

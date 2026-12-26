@@ -1,6 +1,6 @@
 # llama.cpp Alpine/musl Compatibility
 
-Tests llama.cpp (b5092) Alpine/musl static binary compatibility on StarryOS.
+Tests llama.cpp (b5092) Alpine/musl static binary compatibility on Starry.
 Covers binary execution, error handling, model loading, and token generation.
 
 ## Prerequisites

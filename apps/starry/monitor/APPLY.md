@@ -1,4 +1,4 @@
-# APPLY - 把 monitor app 落入 StarryOS / tgoskits 测试树
+# APPLY - 把 monitor app 落入 Starry / tgoskits 测试树
 
 ## 目录布局（apps/starry/monitor/）
 

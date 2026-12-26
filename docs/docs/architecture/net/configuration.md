@@ -327,7 +327,7 @@ rearm；随后唯一 protocol executor 提交 DHCP/static-address/DHCP-server �
 - API 没有 gateway 参数，因此不会增加 default route；需要默认网关的场景仍应使用启动期 `StaticIpConfig` 或 DHCP。
 - 删除必须精确匹配现有 IP/prefix，并会移除该接口的地址、路由、DHCP 状态和 DHCP DNS。
 
-StarryOS 的 `RTM_NEWADDR` / `RTM_DELADDR` 直接映射到这两个入口。
+Starry 的 `RTM_NEWADDR` / `RTM_DELADDR` 直接映射到这两个入口。
 
 ## 7. 资源预算
 

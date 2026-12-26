@@ -151,4 +151,4 @@ runs:
           export RUSTUP_TOOLCHAIN
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
         fi
-        python3 scripts/test/ci_plan.py "${args[@]}"
+        python3 tools/ci/ci_plan.py "${args[@]}"

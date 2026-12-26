@@ -1,0 +1,6 @@
+features = ["ax-driver/nvme"]
+log = "Info"
+target = "aarch64-unknown-none-softfloat"
+vm_configs = [
+    "platforms/axplat-dyn/boards/qemu-aarch64/axvisor/guests/arceos-virtio-blk-test.toml",
+]

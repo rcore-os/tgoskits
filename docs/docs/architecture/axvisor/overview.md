@@ -12,13 +12,13 @@ Axvisor 是基于 ArceOS 的统一组件化 Type-I Hypervisor。它既非直接�
 
 ## 系统定位
 
-Axvisor 与 ArceOS/StarryOS 的最大差异在于：**代码、配置和 Guest 镜像同等重要**。许多"看起来像代码 bug"的问题，根因通常是 `.build.toml`、`vm_configs`、`kernel_path` 或 `tmp/rootfs.img` 未对齐。
+Axvisor 与 ArceOS/Starry 的最大差异在于：**代码、配置和 Guest 镜像同等重要**。许多"看起来像代码 bug"的问题，根因通常是 `.build.toml`、`vm_configs`、`kernel_path` 或 `tmp/rootfs.img` 未对齐。
 
 | 目标 | 含义 | 典型落点 |
 | --- | --- | --- |
-| 统一 | 尽可能用同一套代码覆盖多架构平台 | `hal/arch/*`、`configs/board/*` |
-| 组件化 | 将 VM、vCPU、虚拟设备、地址空间、API 注入等能力拆成独立组件 | `virtualization/axvm`、`axvm-types`、各架构 `*_vcpu`、`axdevice`、`axaddrspace`、`axvisor_api` |
-| 可配置 | 通过静态预设、用户覆盖与独立 VM 配置控制构建和打包 | `axvisor/config/presets/`、`configs/vms/**/*.toml` |
+| 统一 | 尽可能用同一套代码覆盖多架构平台 | `hal/arch/*`、`platforms/axplat-dyn/boards/` |
+| 组件化 | 将 VM、vCPU、虚拟设备、地址空间、API 注入等能力拆成独立组件 | `components/virtualization/axvm`、`axvm-types`、各架构 `*_vcpu`、`axdevice`、`axaddrspace`、`axvisor_api` |
+| 可配置 | 通过静态预设、用户覆盖与独立 VM 配置控制构建和打包 | `tools/axbuild/src/axvisor/config/presets/`、`boards/<board>/axvisor/guests/` |
 | 可验证 | 通过 xtask、QEMU workflow 和统一测试入口形成闭环 | `cargo xtask axvisor test qemu ...` |
 
 ## 架构概览
@@ -59,10 +59,10 @@ Axvisor 从底部宿主运行时到顶部 Guest 系统，依次经过五层。�
 | 层次 | 目录 | 职责 |
 | --- | --- | --- |
 | 宿主运行时层 | `ax-std`、`ax-plat`、`ax-alloc`、`ax-task` | 提供宿主机上的调度、内存、时间、控制台与硬件抽象 |
-| 虚拟化能力层 | `virtualization/axvm`、`axvm-types`、各架构 `*_vcpu`、`axdevice`、`axaddrspace` | 抽象 VM、vCPU、设备模拟/直通与客户机地址空间 |
+| 虚拟化能力层 | `components/virtualization/axvm`、`axvm-types`、各架构 `*_vcpu`、`axdevice`、`axaddrspace` | 抽象 VM、vCPU、设备模拟/直通与客户机地址空间 |
 | API 注入层 | `virtualization/axvisor_api`、`src/hal` 中的 `api_mod_impl` | 将 ArceOS 的能力注入到更底层虚拟化组件 |
 | Axvisor 编排层 | `kernels/axvisor/src/*` | 初始化、VMM、shell、任务组织、Guest 启停 |
-| 配置与镜像层 | `configs/board/*`、`configs/vms/*`、`tmp/*`、镜像仓库 | 控制"构建什么"和"启动哪个 Guest" |
+| 配置与镜像层 | `platforms/axplat-dyn/boards/`、`tmp/`、镜像仓库 | 控制构建目标与客户机启动 |
 
 ## 运行时模块
 
@@ -141,26 +141,11 @@ AxVisor 的配置体系分为两层：板级配置控制 Hypervisor 本身的构
 
 板级配置控制 Hypervisor 自身的构建目标、feature 组合和日志级别。每份配置对应一种硬件平台（QEMU 虚拟机或物理开发板），决定最终编译出的 Hypervisor 镜像适配哪个目标。
 
-`configs/board/` 中当前包含 10 份板级配置文件（9 份 TOML 配置 + 1 份 DTB）：
-
-| 配置文件 | 目标 |
-| --- | --- |
-| `qemu-aarch64.toml` | AArch64 QEMU（默认推荐） |
-| `qemu-riscv64.toml` | RISC-V 64 QEMU |
-| `qemu-x86_64.toml` | x86_64 QEMU（stub） |
-| `qemu-loongarch64.toml` | LoongArch64 QEMU |
-| `orangepi-5-plus.toml` | Orange Pi 5 Plus (RK3588) |
-| `phytiumpi.toml` | 飞腾派 (E2000) |
-| `roc-rk3568-pc.toml` | RK3568 PC |
-| `rdk-s100.toml` | RDK-S100 |
-| `tac-e400.toml` | TAC-E400 |
-| `orangepi-5-plus.dtb` | Orange Pi 5 Plus 设备树 |
+构建预设位于 `tools/axbuild/src/axvisor/config/presets/`，可通过 `cargo xtask axvisor config ls` 枚举。`platforms/axplat-dyn/boards/qemu-<arch>/axvisor/qemu-<arch>.toml` 管理对应架构的 QEMU 宿主启动方式。实体板卡设备树位于 `platforms/axplat-dyn/boards/<board>/hardware/`。
 
 ### VM 配置
 
-VM 配置定义每个 Guest 的资源分配与运行参数，包括 CPU 数量、内存区域、内核镜像路径和设备直通规则。配置按平台优先组织：QEMU 配置放在 `configs/vms/qemu/<arch>/`，实体板卡配置放在 `configs/vms/<board>/`，文件名保留 Guest 和变体。
-
-`configs/vms/` 中包含多份 Guest VM 配置，覆盖 ArceOS、Linux、RT-Thread、FreeRTOS、Zephyr 等 Guest。
+VM 配置定义每个客户机的资源与运行参数，包括 CPU 数量、内存区域、内核镜像路径和设备直通规则。QEMU 客户机配置位于 `platforms/axplat-dyn/boards/qemu-<arch>/axvisor/guests/`，实体板卡客户机配置位于 `platforms/axplat-dyn/boards/<board>/axvisor/guests/`。文件名保留客户机系统和变体，覆盖 ArceOS、Linux、RT-Thread、FreeRTOS、Zephyr 等系统。
 
 单个 VM 配置通常包含三段：
 
@@ -298,4 +283,4 @@ Shell 命令的状态约束：
 
 ## VM 间共享内存通信
 
-在 AArch64 客户机清单中添加 `ivshmem-pci` 端点，同一 `group_id` 的客户机各用一个 `peer_id`。客户机通过 PCI 枚举端点，在 BAR2 中写自己的输出区、读对端的输出区，通过 BAR0 门铃通知对端。AxVisor 可经虚拟 ITS 投递 MSI-X，客户机也可轮询共享环。四端用例展示了 ArceOS、Zephyr、StarryOS 和 Linux 如何加入同一组。[客户机配置](./guest-configuration.md) · [四端用例](https://github.com/rcore-os/tgoskits/tree/dev/test-suit/axvisor/qemu/aarch64/ivshmem-mix)
+在 AArch64 客户机清单中添加 `ivshmem-pci` 端点，同一 `group_id` 的客户机各用一个 `peer_id`。客户机通过 PCI 枚举端点，在 BAR2 中写自己的输出区、读对端的输出区，通过 BAR0 门铃通知对端。AxVisor 可经虚拟 ITS 投递 MSI-X，客户机也可轮询共享环。四端用例展示了 ArceOS、Zephyr、Starry 和 Linux 如何加入同一组。[客户机配置](./guest-configuration.md) · [四端用例](https://github.com/rcore-os/tgoskits/tree/dev/test-suit/axvisor/qemu/aarch64/ivshmem-mix)

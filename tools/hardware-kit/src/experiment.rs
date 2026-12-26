@@ -18,6 +18,8 @@ use crate::{
     workspace::{Workspace, lock},
 };
 
+const BOARD_ASSET_DIR: &str = "platforms/axplat-dyn/boards";
+
 #[derive(clap::Subcommand)]
 pub enum Action {
     Templates {
@@ -80,8 +82,7 @@ fn query(ws: &Workspace, args: &[&str]) -> Result<Value> {
 }
 fn system(os: &str) -> Result<&str> {
     match os {
-        "arceos" | "axvisor" => Ok(os),
-        "starry" => Ok("starryos"),
+        "arceos" | "axvisor" | "starry" => Ok(os),
         _ => bail!("未知系统"),
     }
 }
@@ -491,18 +492,19 @@ fn sources(ws: &Workspace, os: &str) -> Result<Value> {
         Ok(())
     }
     let mut out = vec![];
+    let os = system(os)?;
+    let boards = ws.root.join(BOARD_ASSET_DIR);
+    if boards.is_dir() && !boards.is_symlink() {
+        for board in fs::read_dir(boards)? {
+            let board = board?;
+            if board.file_type()?.is_dir() {
+                visit(&ws.root, &board.path().join(os), os, &mut out)?;
+            }
+        }
+    }
     visit(
         &ws.root,
-        &ws.root
-            .join("platforms/examples/axplat-dyn")
-            .join(system(os)?)
-            .join("configs"),
-        os,
-        &mut out,
-    )?;
-    visit(
-        &ws.root,
-        &ws.root.join("test-suit").join(system(os)?.to_lowercase()),
+        &ws.root.join("tests/system").join(os),
         os,
         &mut out,
     )?;

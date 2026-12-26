@@ -1,4 +1,4 @@
-# StarryOS 挂载命名空间修复设计
+# Starry 挂载命名空间修复设计
 
 本文说明 PR #3166 挂载修复的状态归属、事务边界和验收要求。设计材料用于先审查整体方案，再核对具体实现；本地验证不替代最终提交的 CI 和领域审查。Linux 语义固定对照本地 Linux 7.1 `8cd9520d35a6c38db6567e97dd93b1f11f185dc6`。
 
@@ -86,7 +86,7 @@ sysfs 按捕获的 net namespace 通过弱缓存复用实例，第一次创建�
 
 ## 4. 验证与剩余边界
 
-系统用例位于 `test-suit/starryos/qemu/standard/system/`。下文列出当前源码入口。历史运行结果按当时的提交和用例名保存在[兼容性验证记录](starry-mount-namespace-validation.md)中。
+系统用例位于 `tests/system/starry/qemu/standard/system/`。下文列出当前源码入口。历史运行结果按当时的提交和用例名保存在[兼容性验证记录](starry-mount-namespace-validation.md)中。
 
 ### 4.1 回归证明
 

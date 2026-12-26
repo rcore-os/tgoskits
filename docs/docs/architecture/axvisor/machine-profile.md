@@ -13,20 +13,20 @@ Machine 事实、设备计划、地址布局和固件 composer 分处不同模�
 
 | 位置 | 主要类型或入口 | 阶段与职责 |
 | --- | --- | --- |
-| `virtualization/axvm/src/machine/mod.rs` | `MachineProfile`、`machine_profile_for()`、`current_machine_profile()` | 按架构和 vCPU 数生成 fallback 平台事实 |
-| `virtualization/axvm/src/machine/serial.rs` | `GuestSerialProfile`、`HostSerialSnapshot`、`GuestSerialFirmwareIdentity`、`ResolvedSerialDevice` | 表达串口模型/传输；保存 host FDT/ACPI identity；从 resolved graph 取最终串口 DTO |
-| `virtualization/axvm/src/machine/gic.rs` | `GuestGicProfile`、`GuestGicCpuRegion`、`GuestItsProfile` | 保存并校验 GICv2/v3、Redistributor 和 ITS 几何 |
-| `virtualization/axvm/src/machine/plic.rs` | `GuestPlicProfile` | 保存 PLIC 固件 identity 和 context 窗口 |
-| `virtualization/axvm/src/machine/timer.rs` | `GuestTimerProfile` | 保存 Arm architectural timer 的 FDT 节点、PPI specifier 与可选频率 |
-| `virtualization/axvm/src/boot/fdt/device.rs` | `ResolvedFdtDevice`、`resolve_fdt_devices()` | 从 frozen `DeviceFirmwareSpec` 与 resolved slot 生成架构中立的普通 FDT 设备 DTO |
-| `virtualization/axvm/src/vm/prepare/device_plan/mod.rs` | `VmDevicePlan`、`ArchitectureVmPlan`、`SimpleVmPlan` | 合成架构、用户和 host 节点，一次性 resolve；架构 plan 持有不可变图 |
-| `virtualization/axvm/src/arch/aarch64/vm_plan.rs` | `Aarch64VmPlan`、`Aarch64FirmwarePlan` | 同时冻结 VGIC、设备图和 AArch64 FDT 输入 |
-| `virtualization/axvm/src/arch/*/resource_pools.rs` | `ResourcePools` 构造函数 | 声明各架构自动 MMIO/PIO/wired/MSI 池；x86、AArch64、RISC-V 另预留已分配的物理 IRQ |
-| `virtualization/axvm/src/layout.rs` | `GuestLayoutPlanner`、`GuestLayout` | 校验租约、模拟 MMIO 与 GPA 保留区，生成最终布局 |
-| `virtualization/axvm/src/vm/prepare/address_space.rs` | `prepare_guest_address_space()` | 收集 RAM、boot description、Reserved 和 resolved graph 资源并安装映射 |
-| `virtualization/axvm/src/boot/fdt/core/create.rs` | `GuestFdtRuntimePatch`、`patch_guest_fdt_for_runtime()` | AArch64/RISC-V FDT composer：重建内存、控制器、普通配置设备、timer 和 serial 节点 |
-| `virtualization/axvm/src/arch/x86_64/boot/acpi/*` | `X86FirmwarePlan`、direct/fw_cfg ACPI builders | 从 resolved graph 生成 x86 ACPI 的直接启动镜像和 fw_cfg blobs |
-| `virtualization/axvm/src/arch/loongarch64/boot/{probe,fdt,acpi}/*` | `GuestPlatform`、host ACPI probe、FDT/ACPI composer | 归一化 LoongArch 平台快照，生成 UEFI FDT 与 fw_cfg ACPI blobs |
+| `components/virtualization/axvm/src/machine/mod.rs` | `MachineProfile`、`machine_profile_for()`、`current_machine_profile()` | 按架构和 vCPU 数生成 fallback 平台事实 |
+| `components/virtualization/axvm/src/machine/serial.rs` | `GuestSerialProfile`、`HostSerialSnapshot`、`GuestSerialFirmwareIdentity`、`ResolvedSerialDevice` | 表达串口模型/传输；保存 host FDT/ACPI identity；从 resolved graph 取最终串口 DTO |
+| `components/virtualization/axvm/src/machine/gic.rs` | `GuestGicProfile`、`GuestGicCpuRegion`、`GuestItsProfile` | 保存并校验 GICv2/v3、Redistributor 和 ITS 几何 |
+| `components/virtualization/axvm/src/machine/plic.rs` | `GuestPlicProfile` | 保存 PLIC 固件 identity 和 context 窗口 |
+| `components/virtualization/axvm/src/machine/timer.rs` | `GuestTimerProfile` | 保存 Arm architectural timer 的 FDT 节点、PPI specifier 与可选频率 |
+| `components/virtualization/axvm/src/boot/fdt/device.rs` | `ResolvedFdtDevice`、`resolve_fdt_devices()` | 从 frozen `DeviceFirmwareSpec` 与 resolved slot 生成架构中立的普通 FDT 设备 DTO |
+| `components/virtualization/axvm/src/vm/prepare/device_plan/mod.rs` | `VmDevicePlan`、`ArchitectureVmPlan`、`SimpleVmPlan` | 合成架构、用户和 host 节点，一次性 resolve；架构 plan 持有不可变图 |
+| `components/virtualization/axvm/src/arch/aarch64/vm_plan.rs` | `Aarch64VmPlan`、`Aarch64FirmwarePlan` | 同时冻结 VGIC、设备图和 AArch64 FDT 输入 |
+| `components/virtualization/axvm/src/arch/*/resource_pools.rs` | `ResourcePools` 构造函数 | 声明各架构自动 MMIO/PIO/wired/MSI 池；x86、AArch64、RISC-V 另预留已分配的物理 IRQ |
+| `components/virtualization/axvm/src/layout.rs` | `GuestLayoutPlanner`、`GuestLayout` | 校验租约、模拟 MMIO 与 GPA 保留区，生成最终布局 |
+| `components/virtualization/axvm/src/vm/prepare/address_space.rs` | `prepare_guest_address_space()` | 收集 RAM、boot description、Reserved 和 resolved graph 资源并安装映射 |
+| `components/virtualization/axvm/src/boot/fdt/core/create.rs` | `GuestFdtRuntimePatch`、`patch_guest_fdt_for_runtime()` | AArch64/RISC-V FDT composer：重建内存、控制器、普通配置设备、timer 和 serial 节点 |
+| `components/virtualization/axvm/src/arch/x86_64/boot/acpi/*` | `X86FirmwarePlan`、direct/fw_cfg ACPI builders | 从 resolved graph 生成 x86 ACPI 的直接启动镜像和 fw_cfg blobs |
+| `components/virtualization/axvm/src/arch/loongarch64/boot/{probe,fdt,acpi}/*` | `GuestPlatform`、host ACPI probe、FDT/ACPI composer | 归一化 LoongArch 平台快照，生成 UEFI FDT 与 fw_cfg ACPI blobs |
 
 ### 1.1 MachineProfile 拥有什么
 
@@ -180,7 +180,7 @@ MADT 发布 vCPU APIC IDs、local APIC 和 IOAPIC；FADT/DSDT 发布 PM timer、
 
 `GuestPlatform::discover()` 先调用 `resolved_fw_cfg()` 和 `resolved_serial()` 从 resolved graph 取得 `fw-cfg` 与 `console0`；graph 缺少 `fw-cfg` 会立即返回 `NotFound`，当前 discover 路径不会使用 `defaults.fw_cfg`。随后 host ACPI probe 才补充可复用的平台拓扑。这里要区分两种 ACPI 消费：创建 VM 前的 SPCR serial replacement 解析失败会返回错误；`GuestPlatformBuilder::apply_host_acpi()` 对 PCI、中断和固件设备的拓扑 probe 则是 best-effort。
 
-`apply_host_acpi()` 保留 collector 返回 `Err` 时记录 warning 的防御分支。当前 `host_acpi_resources()` 主要把 ACPI 字段不存在解释为资源缺失：PCI 和 interrupt 缺失由 `build()` 的 defaults 补齐；firmware devices 在 collector 内以 `QemuVirtDefaults` 为基线，再按探测结果覆盖。RTC 资源查询失败由 `.ok()?` 转成“没有 RTC snapshot”，不会触发该 warning。最终 IRQ routes 按补齐后的拓扑生成（`virtualization/axvm/src/arch/loongarch64/boot/probe.rs`）。
+`apply_host_acpi()` 保留 collector 返回 `Err` 时记录 warning 的防御分支。当前 `host_acpi_resources()` 主要把 ACPI 字段不存在解释为资源缺失：PCI 和 interrupt 缺失由 `build()` 的 defaults 补齐；firmware devices 在 collector 内以 `QemuVirtDefaults` 为基线，再按探测结果覆盖。RTC 资源查询失败由 `.ok()?` 转成“没有 RTC snapshot”，不会触发该 warning。最终 IRQ routes 按补齐后的拓扑生成（`components/virtualization/axvm/src/arch/loongarch64/boot/probe.rs`）。
 
 UEFI FDT 在 `0x0010_0000` 发布 memory、CPU、CPUIC/EIOINTC/PCH-PIC/PCH-MSI、PCI、RTC、flash、GED、fw_cfg、serial 和普通配置设备；fw_cfg ACPI composer 生成 FACS、DSDT、FADT、MADT、SRAT、SPCR、MCFG、RSDT、RSDP 及普通配置设备 AML。
 
@@ -213,7 +213,7 @@ Machine 层的失败大多发生在 VM prepare 阶段，错误信息通常能直
 | firmware plan missing device/slot、selected interface unsupported 或 transport mismatch | FDT/ACPI composer | composer 是否在读取同一 resolved graph；model 是否声明平台选中的 FDT/ACPI contribution；`console0` binding 是否仍与 host identity 匹配；LoongArch 是否误用了 PIO |
 | 地址存在但客户机访问 stage-2 fault | address layout | 该区间是否属于 disabled、host-owned、x86 local APIC、replacement hole，或超过所有目标 CPU 的最小 GPA 能力 |
 
-现有覆盖包括 machine fallback 常量、host serial/GIC/PLIC/timer 解析与畸形输入、设备图 fixed conflict 与 pool exhaustion、host-owned 显式选择、x86 local APIC hole、目标 CPU 最小能力和 FDT/ACPI composer 的表指针/checksum。`virtualization/axvm/src/configured/append.rs` 是 `console_override_and_extra_serial_share_deterministic_planning` 的位置。该测试只覆盖不兼容 model 的重新分配；兼容 model 保留 fixed resources 与 firmware identity 尚无直接测试。
+现有覆盖包括 machine fallback 常量、host serial/GIC/PLIC/timer 解析与畸形输入、设备图 fixed conflict 与 pool exhaustion、host-owned 显式选择、x86 local APIC hole、目标 CPU 最小能力和 FDT/ACPI composer 的表指针/checksum。`components/virtualization/axvm/src/configured/append.rs` 是 `console_override_and_extra_serial_share_deterministic_planning` 的位置。该测试只覆盖不兼容 model 的重新分配；兼容 model 保留 fixed resources 与 firmware identity 尚无直接测试。
 
 最小验证命令：
 
@@ -222,4 +222,4 @@ cargo test -p virtualization-tests --test configured_device_graph
 cargo xtask axvisor test qemu --list --arch aarch64
 ```
 
-涉及实际启动时，还应按受影响架构运行 `test-suit/axvisor/qemu/` 下相应启动组：AArch64 的 `general/shell-and-block`、RISC-V/LoongArch 的 `smoke/shell-and-block`、x86 的 `vmx/smoke` 或 `svm/smoke`；timer 变更再覆盖 `apps/axvisor/normal/qemu-timer-stress`。ivshmem 端点变更覆盖 `qemu/aarch64/ivshmem-mesh`，并在 `qemu-aarch64` 镜像包含配套 Linux、StarryOS 与 Zephyr 产物时运行 `qemu/aarch64/ivshmem-mix`。多成员组通过本目录 `boot-group.toml` 引用完整运行文件；公开组/成员选择名称保持。这里列出的是建议的 smoke 范围，不代表本文档修改已执行物理板或 QEMU 启动测试。
+涉及实际启动时，还应按受影响架构运行 `tests/system/axvisor/qemu/` 下相应启动组：AArch64 的 `general/shell-and-block`、RISC-V/LoongArch 的 `smoke/shell-and-block`、x86 的 `vmx/smoke` 或 `svm/smoke`；timer 变更再覆盖 `apps/axvisor/normal/qemu-timer-stress`。ivshmem 端点变更覆盖 `qemu/aarch64/ivshmem-mesh`，并在 `qemu-aarch64` 镜像包含配套 Linux、Starry 与 Zephyr 产物时运行 `qemu/aarch64/ivshmem-mix`。多成员组通过本目录 `boot-group.toml` 引用完整运行文件；公开组/成员选择名称保持。这里列出的是建议的 smoke 范围，不代表本文档修改已执行物理板或 QEMU 启动测试。

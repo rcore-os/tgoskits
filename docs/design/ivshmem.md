@@ -29,7 +29,7 @@
 
 ```mermaid
 flowchart TB
-    subgraph GuestA["客户机 A (ArceOS / StarryOS / Zephyr / Linux)"]
+    subgraph GuestA["客户机 A (ArceOS / Starry / Zephyr / Linux)"]
         AppA["应用层 (ivshmem.h / Rust API)"]
         AdaptA["OS 适配层 & PCI 驱动 (ax-driver / ko / uio)"]
         ProtoA["axivshmem 协议层 (Message V1 + Payload)"]
@@ -248,7 +248,7 @@ flowchart LR
 当某端 VM 关闭或释放最后一个持有槽位的所有权句柄时，`IvshmemLink` 按严格顺序执行回收：
 
 1. 由 VM control owner 确认该端旧 Stage-2 BAR2 映射退休，关闭并排空该端访问后再分离 `PeerAttachment`。尚未确认时保留槽位和 backing，不进入清零。
-2. [`IvshmemLink::release_slot()`](../../virtualization/axdevice/src/ivshmem/link.rs) 在链路锁内将槽位标记为正在回收，清除 `State` 表项并保留共享内存引用。槽位在此阶段不可预约，也会阻止链路提前回收。
+2. [`IvshmemLink::release_slot()`](../../components/virtualization/axdevice/src/ivshmem/link.rs) 在链路锁内将槽位标记为正在回收，清除 `State` 表项并保留共享内存引用。槽位在此阶段不可预约，也会阻止链路提前回收。
 3. 释放链路锁，再清零该槽位的整段 `Output(p)`。共享内存的访问锁每次只保护一页清零，不会为整段输出区关闭本地中断。
 4. 清零成功后重新取得链路锁，递增并发布 `peer_epoch`，再将槽位置为 `Vacant`。下一任 peer 不会读到前任遗留数据；清理失败不开放复用。
 5. 向组内其余仍在线的客户机发送 `peer_epoch_changed` 事件（置位其 `EVENT_STATUS.PEER_EPOCH` 并触发 MSI-X）。
@@ -351,7 +351,7 @@ Host 和遵守协议的 Guest 的有效内存属性必须相容。Stage-2 NC 本
 | 客户机 | 发现与映射路径 | 通知与同步方式 |
 | --- | --- | --- |
 | **ArceOS** | `ax-driver` 的 `pci::ivshmem` 通过 `rdrive` 探测唯一端点，由 `take_single_endpoint()` 移交寄存器与 BAR2 物理范围及策略；应用层由 `apps/arceos/ivshmem-pci` 封装为安全接口。 | 支持 MSI-X 中断绑定（`PciIrqLease`）与轮询回退。 |
-| **StarryOS** | 内核驱动挂载 `/dev/ivshmem`（管理节点）与 `/dev/ivshmem*`（peer/auto 节点）；通过 `ioctl`（`IVSHMEM_LIST_PEERS`、`IVSHMEM_PAYLOAD_INFO`、`IVSHMEM_SHARED_ARG`）及受限 `mmap` 暴露给用户态，内核在 `mmap` 与操作时校验 `peer_epoch` 租约与本端写/对端只读权限。 | 硬中断仅通过原子变量收集 `EVENT_STATUS` 与来源位图，交由延迟服务唤醒 `PollSet`；C 应用链接 `starry_ivshmem.c` 实现 `ivshmem.h`。 |
+| **Starry** | 内核驱动挂载 `/dev/ivshmem`（管理节点）与 `/dev/ivshmem*`（peer/auto 节点）；通过 `ioctl`（`IVSHMEM_LIST_PEERS`、`IVSHMEM_PAYLOAD_INFO`、`IVSHMEM_SHARED_ARG`）及受限 `mmap` 暴露给用户态，内核在 `mmap` 与操作时校验 `peer_epoch` 租约与本端写/对端只读权限。 | 硬中断仅通过原子变量收集 `EVENT_STATUS` 与来源位图，交由延迟服务唤醒 `PollSet`；C 应用链接 `starry_ivshmem.c` 实现 `ivshmem.h`。 |
 | **Zephyr** | 编译期设备树中的 ECAM、PCI 内存窗口与 ITS 资源必须与 AxVisor 的 `ResolvedDeviceGraph` 对齐；`tgos_ivshmem_zephyr.c` 负责 PCI 绑定、MMU 映射与 MSI-X 挂接，`ivshmem_zephyr.c` 实现公共 C ABI。 | 通过 Zephyr 原生 MSI-X IRQ 唤醒线程或轮询。 |
 | **Linux** | 用户态链接 `liblinux_ivshmem.a`：通过 sysfs 校验 `class=0xff0000`、`rev=3` 与 `AXIV v2`。**NC 模式** mmap sysfs `resource2_wc`（配合 `uio_ivshmem.ko` 收 MSI-X 中断或轮询）；**WB 模式**必须通过专用内核模块 [`ivshmem.ko`](../../apps/linux/ivshmem/bar2-wb/ivshmem.c) 提供的 `/dev/tgos-ivshmem-<BDF>` 获取 arm64 `Normal Inner Shareable WB` 映射，严禁回退使用 `resource2_wc`。 | `message_lanes` 多端默认使用带门铃与来源位图的轮询后端；双端 NC 演示使用 `uio_ivshmem.ko` 验证真实用户态 MSI-X 中断。 |
 
@@ -385,7 +385,7 @@ output_size = 0x18000
   ```sh
   cargo xtask axvisor test qemu --arch aarch64 --test-case qemu/aarch64/ivshmem-mesh
   ```
-- **QEMU 四 OS 异构互通（手工用例，需配套 Linux/Zephyr/StarryOS 镜像产物）**：验证 ArceOS、Zephyr、StarryOS、Linux 四个客户机两两双向互通：
+- **QEMU 四 OS 异构互通（手工用例，需配套 Linux/Zephyr/Starry 镜像产物）**：验证 ArceOS、Zephyr、Starry、Linux 四个客户机两两双向互通：
   ```sh
   cargo xtask axvisor test qemu --arch aarch64 --test-case qemu/aarch64/ivshmem-mix
   ```

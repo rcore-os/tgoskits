@@ -64,19 +64,19 @@ Second, AxVisor is written in the Rust programming language, so you need to inst
 
 ## Configuration Files
 
-AxVisor uses a layered configuration system, including hardware platform configuration and guest configuration, both in TOML format.
+AxVisor uses build presets, host runtime configurations, and guest configurations to select the build target, host boot method, and guest resources.
 
-### Hardware Platform Configuration
+### Host Configuration
 
-Hardware platform configuration files are located in the `configs/board/` directory, with each configuration file corresponding to a development board (or QEMU platform architecture) that we have verified. They specify the target architecture, feature sets, driver support, log levels, and build options.
+Presets under `tools/axbuild/src/axvisor/config/presets/` select the target, features, and drivers. The default QEMU runtime configurations under `platforms/axplat-dyn/boards/qemu-<arch>/axvisor/` define the emulator, firmware, and host devices.
 
 > The guest configuration item `vm_configs` is not specified by default and needs to be specified in actual use.
 
 ### Guest Configuration
 
-Guest configuration files are located in the `configs/vms/` directory, defining the runtime parameters of guests, including basic information, kernel configuration, memory regions, and device configuration details.
+Guest configuration files define the guest identity, kernel settings, memory regions, and devices.
 
-Guest configs are organized by platform first. QEMU configs live under `configs/vms/qemu/<arch>/`, while board configs live under `configs/vms/<board>/`. File names keep only the guest system and variant, such as `configs/vms/qemu/aarch64/arceos-smp1.toml` or `configs/vms/roc-rk3568-pc/linux-smp1.toml`.
+QEMU guest configurations live under `platforms/axplat-dyn/boards/qemu-<arch>/axvisor/guests/`. Physical board guest configurations live under `platforms/axplat-dyn/boards/<board>/axvisor/guests/`. File names identify the guest system and variant, such as `arceos-smp1.toml` or `linux-smp1.toml`.
 
 On x86_64, `boot_protocol` selects the guest firmware flow. `multiboot` keeps the legacy `axvm-bios` path and patches the generated multiboot info into the BIOS image, while `uefi` loads the external firmware from `uefi_firmware_path` without multiboot patching. Legacy UEFI configs that still use `bios_path` are accepted as a compatibility fallback.
 

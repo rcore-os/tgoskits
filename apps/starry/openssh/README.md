@@ -1,14 +1,14 @@
 # OpenSSH 应用测试
 
-在 StarryOS 的 Alpine musl 根文件系统中验证 OpenSSH 服务端（`sshd`）与客户端（`ssh`、`scp`、`sftp`、`ssh-agent`、`ssh-keygen`）的常用能力，覆盖 `x86_64`、`aarch64`、`riscv64` 与 `loongarch64` 四个架构。该应用目前位于 `apps/.ignore` 中，不会进入默认批量发现，需要通过 `-t openssh` 显式运行。
+在 Starry 的 Alpine musl 根文件系统中验证 OpenSSH 服务端（`sshd`）与客户端（`ssh`、`scp`、`sftp`、`ssh-agent`、`ssh-keygen`）的常用能力，覆盖 `x86_64`、`aarch64`、`riscv64` 与 `loongarch64` 四个架构。该应用目前位于 `apps/.ignore` 中，不会进入默认批量发现，需要通过 `-t openssh` 显式运行。
 
 ## 1. 运行方式
 
-本应用同时支持在 StarryOS QEMU 客户机内执行和在宿主机 Linux 上直接运行对照，两条路径共用同一份测试脚本 `openssh-test.sh`。
+本应用同时支持在 Starry QEMU 客户机内执行和在宿主机 Linux 上直接运行对照，两条路径共用同一份测试脚本 `openssh-test.sh`。
 
 ### 1.1 客户机运行
 
-通过 `cargo xtask starry app qemu` 显式选择 `-t openssh` 与目标架构，构建对应目标的 StarryOS 内核并引导 Alpine 根文件系统执行自动化验收。
+通过 `cargo xtask starry app qemu` 显式选择 `-t openssh` 与目标架构，构建对应目标的 Starry 内核并引导 Alpine 根文件系统执行自动化验收。
 
 ```bash
 cargo xtask starry app qemu -t openssh --arch x86_64
@@ -40,7 +40,7 @@ sh apps/starry/openssh/openssh-test.sh
 ```mermaid
 flowchart LR
     A["prebuild.sh"] --> B["overlay 注入 /usr/bin/openssh-test.sh"]
-    B --> C["QEMU 引导 StarryOS Alpine"]
+    B --> C["QEMU 引导 Starry Alpine"]
     C --> D["openssh-test.sh 安装并启动隔离 sshd"]
     D --> E["run_case 执行 14 项场景"]
     E --> F["success_regex 与 fail_regex 门禁判定"]

@@ -5,7 +5,7 @@ sidebar_label: "系统集成"
 
 # 文件系统系统集成
 
-公共文件系统机制同时服务 ArceOS 和 StarryOS；Axvisor 只在宿主需要文件或块设备时通过 ArceOS 间接使用。三者共享 VFS、页缓存和块运行时，但 API/ABI、伪文件系统和设备交接策略留在各自系统层。
+公共文件系统机制同时服务 ArceOS 和 Starry；Axvisor 只在宿主需要文件或块设备时通过 ArceOS 间接使用。三者共享 VFS、页缓存和块运行时，但 API/ABI、伪文件系统和设备交接策略留在各自系统层。
 
 ## 1. ArceOS 集成
 
@@ -38,19 +38,19 @@ ArceOS 上层接口按内核 facade、Rust API、POSIX API 和 std-like 用户�
 | 层 | 路径 | 角色 |
 | --- | --- | --- |
 | 内核 facade | `ax-fs-ng::api` | 全局 cwd、create/remove/rename/metadata |
-| Rust API | `compat/ax-api` | feature-gated ArceOS 能力 |
-| POSIX API | `compat/ax-posix-api` | fd table、flags 和 C ABI |
-| Rust std-like | `compat/ax-std/src/fs` | `File`、`OpenOptions`、`read_dir` 等 |
+| Rust API | `components/compat/ax-api` | feature-gated ArceOS 能力 |
+| POSIX API | `components/compat/ax-posix-api` | fd table、flags 和 C ABI |
+| Rust std-like | `components/compat/ax-std/src/fs` | `File`、`OpenOptions`、`read_dir` 等 |
 
 上层通过 `FsContext` 和 `File` 操作，不能直接取得 `DirNodeOps` 或块 handle。POSIX 层负责把 open flag 和错误转换到 ABI，公共文件系统继续使用 `VfsError`。
 
-## 2. StarryOS 集成
+## 2. Starry 集成
 
-StarryOS 复用 ArceOS 初始化的 rootfs 和 task、内存、驱动能力，再增加 Linux 进程可见的 fd、syscall、mount namespace、mmap 和伪文件系统语义。Linux-only 状态保留在 kernel adapter 中。
+Starry 复用 ArceOS 初始化的 rootfs 和 task、内存、驱动能力，再增加 Linux 进程可见的 fd、syscall、mount namespace、mmap 和伪文件系统语义。Linux-only 状态保留在 kernel adapter 中。
 
 ### 2.1 系统调用
 
-StarryOS 复用 ArceOS 初始化的 rootfs 和 task/内存/驱动能力，在其上增加 Linux 进程可见语义：
+Starry 复用 ArceOS 初始化的 rootfs 和 task/内存/驱动能力，在其上增加 Linux 进程可见语义：
 
 | 集成点 | 主要职责 |
 | --- | --- |
@@ -64,22 +64,22 @@ syscall 层执行 user pointer、credential、permission、fd flag、Linux errno
 
 ### 2.2 挂载命名空间
 
-进程/任务 clone 是否共享 `FsContext` 和 `MountNamespace` 由 StarryOS clone/unshare policy 决定。公共层只提供：共享 `Arc`、clone tree、rebind namespace、pivot 和 topology 操作。`/proc/<pid>/mountinfo` 必须从目标进程 namespace 的 `walk_tree()` 读取，不能遍历全局 root。
+进程/任务 clone 是否共享 `FsContext` 和 `MountNamespace` 由 Starry clone/unshare policy 决定。公共层只提供：共享 `Arc`、clone tree、rebind namespace、pivot 和 topology 操作。`/proc/<pid>/mountinfo` 必须从目标进程 namespace 的 `walk_tree()` 读取，不能遍历全局 root。
 
 ### 2.3 文件映射
 
-file-backed mapping 使用 `CachedFile` 的同一页 owner，注册 eviction 和 writeback-protect callback。页缓存不依赖 StarryOS `AddrSpace` 类型；StarryOS adapter负责：
+file-backed mapping 使用 `CachedFile` 的同一页 owner，注册 eviction 和 writeback-protect callback。页缓存不依赖 Starry `AddrSpace` 类型；Starry adapter负责：
 
 - eviction 时解除对应 PTE，失败则拒绝回收；
 - dirty writeback 前撤销 writable 映射；
 - 写 fault 后调用 `mark_mmap_dirty_page()`；
 - unmap/进程退出时删除 listener，保证 unsafe handle 只移除一次。
 
-这条 capability boundary 防止公共文件缓存反向依赖 StarryOS mm，同时维持 buffered write 和 MAP_SHARED 的一致性。
+这条 capability boundary 防止公共文件缓存反向依赖 Starry mm，同时维持 buffered write 和 MAP_SHARED 的一致性。
 
 ### 2.4 伪文件系统
 
-StarryOS 伪文件系统分为两类：
+Starry 伪文件系统分为两类：
 
 - 稳定目录结构：可以使用 `DirNode` dentry cache；
 - 动态查询视图：`DirNodeOps::is_cacheable()` 返回 false，每次 lookup/read_dir 根据当前 process/device/control state 生成。
@@ -92,7 +92,7 @@ rootfs 构建、Axvisor 设备交接和错误转换是公共文件系统与外�
 
 ### 3.1 根文件系统配置
 
-ArceOS 和 StarryOS 通过运行时的 `ext4fs` 和 `fatfs` 特性选择 `axfs-backends` 中的块文件系统适配器。运行时在扫描磁盘前登记适配器，启动代码只用已登记的格式识别根卷。rootfs 镜像、QEMU 块设备和 bootargs 需要选择一致的文件系统。
+ArceOS 和 Starry 通过运行时的 `ext4fs` 和 `fatfs` 特性选择 `axfs-backends` 中的块文件系统适配器。运行时在扫描磁盘前登记适配器，启动代码只用已登记的格式识别根卷。rootfs 镜像、QEMU 块设备和 bootargs 需要选择一致的文件系统。
 
 系统测试应优先使用 `cargo xtask`，由配置统一生成磁盘参数、rootfs 和 success regex。手工 QEMU 命令容易遗漏块设备型号、IRQ feature、root selector 或 mount 需要的用户态文件。
 
@@ -122,7 +122,7 @@ flowchart LR
     Driver["rdif-block BlkError"] --> Block["ax-fs-ng BlockError"]
     Block --> VFS["VfsError"]
     VFS --> IO["ax_io::IoError"]
-    VFS --> Starry["StarryOS Linux errno"]
+    VFS --> Starry["Starry Linux errno"]
     IO --> Arce["ArceOS / POSIX API"]
 ```
 

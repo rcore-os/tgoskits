@@ -9,11 +9,11 @@ edition = "2024"
 publish = false
 
 [dependencies]
-ax-sched = { path = "../../../../components/axsched" }
-ax-timer-list = { path = "../../../../components/timer_list" }
-ax-memory-set = { path = "../../../../memory/memory_set" }
-ax-io = { path = "../../../../components/axio" }
-ax-cpumask = { path = "../../../../components/cpumask" }
+ax-sched = { path = "../../../../components/runtime/axsched" }
+ax-timer-list = { path = "../../../../components/runtime/timer_list" }
+ax-memory-set = { path = "../../../../components/memory/memory_set" }
+ax-io = { path = "../../../../components/base/axio" }
+ax-cpumask = { path = "../../../../components/arch/cpumask" }
 
 [[bin]]
 name = "ax-sched-rr"

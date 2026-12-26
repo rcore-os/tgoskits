@@ -1,6 +1,6 @@
-# go-lang — Go 1.26 语言级地毯式测试 (StarryOS app)
+# go-lang — Go 1.26 语言级地毯式测试 (Starry app)
 
-面向 StarryOS 的 **Go 1.26**（go1.26.3）语言级测试 app，覆盖 Go 语言层全貌：语言特性、并发/异步、标准库、Go 1.26 新特性，以及主流框架运行时（gin / grpc / go-zero / gorm + SQLite）。**2018 个断言**，逐项对照 go.dev/ref/spec + pkg.go.dev/std + go1.26 release notes + 各框架文档。
+面向 Starry 的 **Go 1.26**（go1.26.3）语言级测试 app，覆盖 Go 语言层全貌：语言特性、并发/异步、标准库、Go 1.26 新特性，以及主流框架运行时（gin / grpc / go-zero / gorm + SQLite）。**2018 个断言**，逐项对照 go.dev/ref/spec + pkg.go.dev/std + go1.26 release notes + 各框架文档。
 
 ## 结构
 
@@ -27,4 +27,4 @@ cargo xtask starry app qemu -t go-lang --arch x86_64    # aarch64 / riscv64 / lo
 - **Go 1.26**：new(expr)、自引用泛型类型参数、errors.AsType[T]、bytes.Buffer.Peek、netip.Prefix.Compare、slog.NewMultiHandler、reflect 字段迭代、crypto/sha3。
 - **框架**（运行时确定化，无真实端口/外部依赖）：gin v1.12.0（路由/中间件/RouterGroup/渲染/绑定，httptest）、google.golang.org/grpc v1.81.1（一元/流式/health/status/metadata/拦截器，bufconn）、go-zero v1.10.2（rest + zrpc + logx/mr/fx/mapping/stringx/syncx/collection 等 core 包）、gorm v1.31.1 + SQLite（`glebarez/sqlite` → `modernc.org/sqlite`：AutoMigrate/CRUD/Where/Preload/Association/Transaction/Hooks/Migrator/clause；虚表 FTS5、DDL 约束、CTE/窗口/UPSERT、SAVEPOINT 嵌套、FK 原子回滚、`mode=ro`/`PRAGMA query_only` 权限）。
 
-> 说明：SQLite 用纯 Go `modernc.org/sqlite`（CGO=0），故能进全静态二进制并在 StarryOS 上真跑虚表/事务/外键，无需 libc。go-zero 在无 cgroup cpuset 的内核下导入时会打一条带 `@timestamp` 的 JSON 诊断（非断言输出），`run-go.sh` 已过滤以保持 golden 逐字节稳定。
+> 说明：SQLite 用纯 Go `modernc.org/sqlite`（CGO=0），故能进全静态二进制并在 Starry 上真跑虚表/事务/外键，无需 libc。go-zero 在无 cgroup cpuset 的内核下导入时会打一条带 `@timestamp` 的 JSON 诊断（非断言输出），`run-go.sh` 已过滤以保持 golden 逐字节稳定。

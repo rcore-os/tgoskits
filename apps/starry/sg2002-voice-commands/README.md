@@ -6,10 +6,10 @@
 
 固定文件识别可以独立运行，不依赖麦克风驱动。SG2002 的 `listen.sh` 实时采集
 依赖 [ALSA 麦克风支持 PR #2497](https://github.com/rcore-os/tgoskits/pull/2497)
-提供的当前设备接口；使用这一入口前，需要包含该支持的 StarryOS 内核与根文件系统。
+提供的当前设备接口；使用这一入口前，需要包含该支持的 Starry 内核与根文件系统。
 
 SG2002 实时采集使用 TPU 前端版本。它保留 CPU 上的流式解码，把卷积前端交给
-已有 CVI runtime，在 StarryOS 上通过了固定语音文件识别和连续 120 秒 ALSA 流处理。CPU 版本用于
+已有 CVI runtime，在 Starry 上通过了固定语音文件识别和连续 120 秒 ALSA 流处理。CPU 版本用于
 主机、QEMU 和固定录音验证，在本板持续采集时仍会溢出。实板测量见第 3.3 节。
 
 ## 1. 口令与音频
@@ -157,7 +157,7 @@ VOICE_BUNDLE_DIR="$PWD/target/voice-bundle" \
 ```
 
 QEMU 场景通过 `prebuild.sh` 将部署包放入独立运行镜像，以 `validate.sh` 检查实际
-StarryOS 用户态进程的输出，包括长静音后的连续两轮口令。成功时输出
+Starry 用户态进程的输出，包括长静音后的连续两轮口令。成功时输出
 `VOICE_COMMANDS_TEST_PASSED`。采集脚本的退出与进程回收另由
 `python3 "$app/tests/listen.py"` 检查。
 
@@ -203,10 +203,10 @@ python3 "$app/tests/frontend.py" target/voice-riscv-runtime/sdk/include/onnxrunt
 18.6 秒出现；`wait4()` 记录的峰值驻留内存约 67.5 MiB。
 
 CPU 版本按相邻识别事件的音频位置与墙钟时间计算，稳态处理一秒音频约需 1.6 秒。
-StarryOS 上的同一 CPU 包通过固定录音组，但 `listen.sh` 持续采集时因 `arecord`
+Starry 上的同一 CPU 包通过固定录音组，但 `listen.sh` 持续采集时因 `arecord`
 报溢出而退出，因此没有采用增大缓冲区来掩盖吞吐不足。
 
-同日 StarryOS 实板的八候选 TPU 基线通过五条口令、无关语音和十秒静音后的连续两轮口令。
+同日 Starry 实板的八候选 TPU 基线通过五条口令、无关语音和十秒静音后的连续两轮口令。
 相邻事件给出的稳态处理比约为 0.64～0.65 秒处理一秒音频；10.37 秒录音总耗时
 36.26 秒，其中首次事件在 29.14 秒出现。总耗时包含模型启动，不能当作稳态处理比。
 独立前端探针中，单次 TPU 推理约 4.7～4.9 毫秒，取回的两个输出张量与 CVI 模拟器逐元素相同；

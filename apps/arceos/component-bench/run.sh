@@ -5,7 +5,7 @@ workspace="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 cd -- "$workspace"
 
 app_dir="apps/arceos/component-bench"
-report_script="scripts/test/ci_perf_report.py"
+report_script="tools/ci/ci_perf_report.py"
 log_dir="target/arceos-component-bench"
 tail_lines=10
 

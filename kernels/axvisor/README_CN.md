@@ -64,19 +64,19 @@ AxVisor 基于 Rust 生态系统构建，通过扩展的 xtask 工具链提供�
 
 ## 配置文件
 
-AxVisor 使用分层配置系统，包含 board 运行配置和客户机配置两部分，均采用 TOML 格式。
+AxVisor 分别使用构建预设、宿主运行配置和客户机配置选择编译目标、宿主启动方式与客户机资源。
 
-### Board 运行配置
+### 宿主配置
 
-Board 运行配置位于 `configs/board/` 目录下，每个配置文件都对应了一个经过验证的开发板或 QEMU 架构组合。其中指定目标架构、功能特性、驱动支持、日志级别以及构建选项；平台实现本身固定走 `axplat-dyn`，不再由这里选择平台 crate。
+`tools/axbuild/src/axvisor/config/presets/` 中的预设描述编译目标、功能和驱动。默认 QEMU 运行配置位于 `platforms/axplat-dyn/boards/qemu-<arch>/axvisor/`，用于配置模拟器、固件和宿主运行设备。
 
 > 客户机配置项 `vm_configs` 默认并没有指定，在实际使用时需要进行指定!
 
 ### 客户机配置
 
-客户机配置文件位于 `configs/vms/` 目录下，定义了客户机的运行参数，包括基本信息、内核配置、内存区域以及设备配置等详细信息。
+客户机配置定义基本信息、内核配置、内存区域和设备。
 
-客户机配置按平台优先组织。QEMU 配置位于 `configs/vms/qemu/<arch>/`，实体板卡配置位于 `configs/vms/<board>/`。文件名只保留客户机系统和变体，例如 `configs/vms/qemu/aarch64/arceos-smp1.toml` 或 `configs/vms/roc-rk3568-pc/linux-smp1.toml`。
+QEMU 客户机配置位于 `platforms/axplat-dyn/boards/qemu-<arch>/axvisor/guests/`，实体板卡的客户机配置位于 `platforms/axplat-dyn/boards/<board>/axvisor/guests/`。文件名保留客户机系统和变体，例如 `arceos-smp1.toml` 或 `linux-smp1.toml`。
 
 ## 管理 Shell 语法
 

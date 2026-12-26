@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Every documented stdlib module is import-reachable — carpet coverage for
-StarryOS python-lang (#764).
+Starry python-lang (#764).
 
 The deep behavioral suites (t01–t20) exercise the heavily-used modules API-by-API.
 This module closes the *breadth* gap mandated by the docs library index

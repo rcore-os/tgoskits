@@ -9,7 +9,7 @@ args = [
   "2G",
   "-nographic",
   "-dtb",
-  "${workspace}/platforms/examples/axplat-dyn/starryos/configs/board/k230-canmv.dtb",
+  "${workspace}/platforms/axplat-dyn/boards/k230-canmv/hardware/k230-canmv.dtb",
   "-drive",
   "if=sd,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-riscv64-alpine.img",
 ]

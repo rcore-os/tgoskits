@@ -16,12 +16,12 @@ const remoteShells = [
 const examples = [
   {
     goal: '自己控制启停',
-    prompt: '$studio 配置 StarryOS',
+    prompt: '$studio 配置 Starry',
     result: '智能体只准备实验。在「实验」点击「运行」，用完后点击「停止」。',
   },
   {
     goal: '运行自动测试',
-    prompt: '$studio 测试 StarryOS 的 Rust Hello World',
+    prompt: '$studio 测试 Starry 的 Rust Hello World',
     result: '运行 rust-hello 应用并检查输出，测试完成后自动退出。',
   },
   {
@@ -33,11 +33,11 @@ const examples = [
 
 export default function AgentPage() {
   return (
-    <Layout title="Studio 快速开始" description="用 QEMU 启动 StarryOS，在 TGOS Studio 中接管 Shell、查看实验和开发进度。">
+    <Layout title="Studio 快速开始" description="用 QEMU 启动 Starry，在 TGOS Studio 中接管 Shell、查看实验和开发进度。">
       <main>
         <QuickStart>
           <h1>TGOS Studio</h1>
-          <p>在浏览器里操作 StarryOS 的原生 Shell，查看开发进度，或接管 QEMU 和开发板的控制台。</p>
+          <p>在浏览器里操作 Starry 的原生 Shell，查看开发进度，或接管 QEMU 和开发板的控制台。</p>
           <div className={layout.actions}>
             <Link className={layout.primaryButton} to="#tasks">更多任务</Link>
             <Link className={layout.secondaryButton} to="#connect">手动连接</Link>
@@ -56,9 +56,9 @@ export default function AgentPage() {
           </div>
           <figure>
             <a href={consoleImage} target="_blank" rel="noreferrer">
-              <img src={consoleImage} width="1366" height="850" loading="lazy" alt="查看完整截图，StarryOS 已进入原生 Shell，等待用户接管" />
+              <img src={consoleImage} width="1366" height="850" loading="lazy" alt="查看完整截图，Starry 已进入原生 Shell，等待用户接管" />
             </a>
-            <figcaption>StarryOS 启动后会停留在 Shell。刷新或关闭网页会保留会话，点击「停止」可结束运行。</figcaption>
+            <figcaption>Starry 启动后会停留在 Shell。刷新或关闭网页会保留会话，点击「停止」可结束运行。</figcaption>
           </figure>
         </GuideSection>
         <GuideSection id="connect">

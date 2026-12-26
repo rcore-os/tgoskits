@@ -5,7 +5,7 @@ sidebar_label: "MMIO 映射"
 
 # 内存映射输入输出与寄存器所有权
 
-Memory-Mapped Input/Output（内存映射输入输出，MMIO）把设备寄存器物理区间映射为内核可访问的虚拟地址。`memory/mmio-api` 只定义映射能力、映射结果和寄存器访问入口；`components/axklib/src/mmio.rs`、`ax-mm::iomap()` 与平台内存实现负责建立带设备属性的实际映射。MMIO 不分配设备传输缓冲区，也不能把设备寄存器区加入普通物理页分配器。
+Memory-Mapped Input/Output（内存映射输入输出，MMIO）把设备寄存器物理区间映射为内核可访问的虚拟地址。`components/memory/mmio-api` 只定义映射能力、映射结果和寄存器访问入口；`components/base/axklib/src/mmio.rs`、`ax-mm::iomap()` 与平台内存实现负责建立带设备属性的实际映射。MMIO 不分配设备传输缓冲区，也不能把设备寄存器区加入普通物理页分配器。
 
 ## 1. 分层边界
 
@@ -31,7 +31,7 @@ Direct Memory Access（直接内存访问，DMA）管理设备可访问的内存
 
 ![MMIO 寄存器映射与所有权边界](./images/mmio-architecture.svg)
 
-`platforms/axplat-dyn/src/boot.rs` 也实现 `MmioOp`，把动态平台探测阶段的请求转交给同一个 `axklib::mmio::op()`。`platforms/somehal/src/setup.rs::set_kernel_op()` 在平台与内核运行时接线时注册能力，平台驱动因此不需要直接引用 `ax-mm`。
+`platforms/axplat-dyn/src/boot.rs` 也实现 `MmioOp`，把动态平台探测阶段的请求转交给同一个 `axklib::mmio::op()`。`platforms/common/somehal/src/setup.rs::set_kernel_op()` 在平台与内核运行时接线时注册能力，平台驱动因此不需要直接引用 `ax-mm`。
 
 ### 1.3 架构差异
 
@@ -48,7 +48,7 @@ Direct Memory Access（直接内存访问，DMA）管理设备可访问的内存
 
 ## 2. 公共类型
 
-`memory/mmio-api/src/lib.rs` 的公共接口把物理寄存器地址、映射描述和自动释放所有者分成三个类型。类型分离能够区分“尚未映射的设备地址”和“已经可以由处理器访问的虚拟地址”。
+`components/memory/mmio-api/src/lib.rs` 的公共接口把物理寄存器地址、映射描述和自动释放所有者分成三个类型。类型分离能够区分“尚未映射的设备地址”和“已经可以由处理器访问的虚拟地址”。
 
 ### 2.1 地址与映射描述
 
@@ -250,13 +250,13 @@ Base Address Register（基址寄存器，BAR）只描述设备窗口的位置�
 
 | 源码 | 审计重点 |
 | --- | --- |
-| `memory/mmio-api/src/lib.rs` | 全局能力初始化、`MmioRaw` 安全契约、易失性访问和 `Mmio::drop()` |
-| `components/axklib/src/mmio.rs` | 零长度检查、错误转换和 `KlibMmio` 适配 |
-| `components/axklib/src/lib.rs` | `Klib::mem_iomap()` 能力边界 |
-| `components/ax-runtime/src/klib.rs` | 分页能力检查与 `ax_mm::iomap()` 接线 |
-| `memory/ax-mm/src/lib.rs` | 平台决策、受检地址计算、页对齐和设备属性 |
-| `platforms/somehal/src/setup.rs` | 动态平台 `KernelOp` 注册顺序 |
-| `platforms/somehal/src/common.rs` | 启动阶段物理地址规范化和裸映射 |
+| `components/memory/mmio-api/src/lib.rs` | 全局能力初始化、`MmioRaw` 安全契约、易失性访问和 `Mmio::drop()` |
+| `components/base/axklib/src/mmio.rs` | 零长度检查、错误转换和 `KlibMmio` 适配 |
+| `components/base/axklib/src/lib.rs` | `Klib::mem_iomap()` 能力边界 |
+| `components/runtime/ax-runtime/src/klib.rs` | 分页能力检查与 `ax_mm::iomap()` 接线 |
+| `components/memory/ax-mm/src/lib.rs` | 平台决策、受检地址计算、页对齐和设备属性 |
+| `platforms/common/somehal/src/setup.rs` | 动态平台 `KernelOp` 注册顺序 |
+| `platforms/common/somehal/src/common.rs` | 启动阶段物理地址规范化和裸映射 |
 | `drivers/ax-driver/src/pci/msi.rs` | Message Signaled Interrupts Extension（消息信号中断扩展，MSI-X）表映射所有权 |
 | `drivers/blk/nvme-driver/src/nvme.rs` | 寄存器指针与 `Mmio` 所有者共同保存 |
 | `drivers/pci/rk3588-pci/src/lib.rs` | 固定宽度寄存器访问和范围检查 |

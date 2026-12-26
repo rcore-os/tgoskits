@@ -1,5 +1,5 @@
 #!/bin/sh
-# node-cli-carpet.sh — INDUSTRIAL-GRADE carpet for the Node.js CLI option surface (StarryOS #764).
+# node-cli-carpet.sh — INDUSTRIAL-GRADE carpet for the Node.js CLI option surface (Starry #764).
 #
 # Doc-grounded against https://nodejs.org/api/cli.html and `node --help`. Exercises EVERY documented
 # node CLI option and NODE_* env var with an observable assertion OR an explicit, reasoned skip.
@@ -245,7 +245,7 @@ EOF
 # runner reports `spawn ENOEXEC`; that is an environment limitation, not a flag
 # defect. Probe once: if the test runner cannot spawn, SKIP the whole --test*
 # family with a clear reason (matching the carpet's spawn-restricted policy). On a
-# real kernel (the StarryOS target / native Linux) the child spawns and every
+# real kernel (the Starry target / native Linux) the child spawns and every
 # assertion below applies strictly.
 TEST_PROBE=$("$NODE" --test "$WORK/sample.test.js" 2>&1)
 case "$TEST_PROBE" in

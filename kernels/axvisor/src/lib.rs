@@ -48,8 +48,6 @@ pub mod console_mux;
 /// Filesystem operations backing the Axvisor shell commands.
 pub mod shell_fs;
 
-mod startup;
-
 cfg_select! {
     all(target_env = "musl", feature = "axvm", not(axtest)) => {
         // The kernel and its standalone axtest harness share the module sources.

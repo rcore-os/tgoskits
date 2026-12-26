@@ -65,9 +65,9 @@ rustup target add loongarch64-unknown-none-softfloat
 
 ## 系统运行资源
 
-### StarryOS
+### Starry
 
-StarryOS 首次运行可能需要准备 rootfs：
+Starry 首次运行可能需要准备 rootfs：
 
 ```bash
 cargo xtask starry rootfs --arch aarch64
@@ -75,7 +75,7 @@ cargo xtask starry rootfs --arch aarch64
 
 ### Axvisor
 
-Axvisor 除了构建本体，还通常依赖 Guest 镜像、VM 配置和 rootfs。当前这些运行资源已经由 `scripts/axbuild` 路径统一接管，因此不再要求开发者在调试前手工执行额外的准备脚本。
+Axvisor 除了构建本体，还通常依赖 Guest 镜像、VM 配置和 rootfs。当前这些运行资源已经由 `tools/axbuild` 路径统一接管，因此不再要求开发者在调试前手工执行额外的准备脚本。
 
 这里的核心设计点是：调试链路虽然仍然依赖这些运行时资源，但它们的准备逻辑已经被并入 `cargo xtask axvisor ...` 的实现路径，而不是要求开发者额外维护一套独立的预处理步骤。
 
@@ -86,5 +86,5 @@ Axvisor 除了构建本体，还通常依赖 Guest 镜像、VM 配置和 rootfs�
 1. 对应 target 是否已安装
 2. `python` 是否可用
 3. QEMU 是否在 `PATH` 中
-4. StarryOS / Axvisor 的运行资源准备逻辑是否在当前 `xtask` 路径中执行成功
+4. Starry / Axvisor 的运行资源准备逻辑是否在当前 `xtask` 路径中执行成功
 5. `target/qemu-debug/*.log` 中是否已经出现 `QEMU_DEBUG_FAILED`

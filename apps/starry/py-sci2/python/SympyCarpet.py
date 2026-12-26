@@ -357,7 +357,7 @@ chk("series_O_term", _ser_O.getO() is not None)
 # ---- HONEST SKIPS (documented, not asserted) ----
 # tensor (sympy.tensor / IndexedBase heavy symbolic manipulation) - out of carpet scope,
 #   large expression trees, no deterministic tiny golden; skipped per brief.
-# plotting (sympy.plotting) - requires a display/matplotlib backend; StarryOS has no
+# plotting (sympy.plotting) - requires a display/matplotlib backend; Starry has no
 #   display and this carpet targets pure-symbolic determinism; skipped per brief.
 # pdsolve (partial ODE) - heavy/version-sensitive solver output form; brief marks skippable.
 # aseries (asymptotic series) - output form is version-sensitive; covered instead by

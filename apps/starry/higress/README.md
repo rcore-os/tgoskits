@@ -1,11 +1,11 @@
 # higress
 
-> higress standalone gateway (Envoy data plane, static bootstrap) on StarryOS
+> higress standalone gateway (Envoy data plane, static bootstrap) on Starry
 
 higress is a cloud-native API gateway whose data plane is Envoy. In standalone
 mode it runs the stock Envoy binary against a static bootstrap (no xDS control
 plane), so a single process provides the gateway functionality. This app runs
-the official Envoy release directly on StarryOS as a glibc dynamic ELF and
+the official Envoy release directly on Starry as a glibc dynamic ELF and
 asserts the full documented gateway data path end to end (65 assertions).
 
 ## 架构矩阵
@@ -20,7 +20,7 @@ asserts the full documented gateway data path end to end (65 assertions).
 Envoy ships prebuilt binaries only for glibc x86_64 + aarch64
 (`github.com/envoyproxy/envoy/releases`). Upstream has no riscv64 / loongarch64
 port and no musl build, so those two architectures are out of scope here - this
-is an upstream ecosystem gap, not a StarryOS limitation. A source Bazel port to
+is an upstream ecosystem gap, not a Starry limitation. A source Bazel port to
 those targets is a separate long-horizon effort.
 
 Envoy binaries are pinned by version + SHA256 in `prebuild.sh`:
@@ -32,7 +32,7 @@ Envoy binaries are pinned by version + SHA256 in `prebuild.sh`:
 
 ## 运行方式
 
-StarryOS loads the glibc dynamic Envoy ELF through PT_INTERP, the same mechanism
+Starry loads the glibc dynamic Envoy ELF through PT_INTERP, the same mechanism
 proven by `apps/starry/glibc-dynamic-smoke`. `prebuild.sh` reads the interpreter
 and NEEDED sonames straight from the Envoy binary and stages them from the arch's
 `<arch>-linux-gnu` cross sysroot into the overlay:
@@ -71,7 +71,7 @@ requests go through `openssl s_client` against the downstream-TLS listener.
 
 Envoy defaults `enable_reuse_port=true` on Linux, so it calls
 `setsockopt(SO_REUSEPORT)` on every listener socket even with `--concurrency 1`.
-StarryOS previously returned `ENOPROTOOPT` for that option, which would fail
+Starry previously returned `ENOPROTOOPT` for that option, which would fail
 listener creation. The kernel now implements SO_REUSEPORT (accept + store the
 flag, and let a reuseport group share a bound port). The former
 `syscall-test-so-reuseport` system regression has been removed and its binding

@@ -87,7 +87,7 @@ There are many visualization options. Recommendations:
 
 - The default build options (`BACKTRACE=y`) should already enable all the debugging options qperf needs.
 - The plugin recognizes QEMU targets `riscv64`, `loongarch64`, and `x86_64`.
-- Prefer `cargo xtask starry perf`; it builds the plugin/analyzer, prepares the matching StarryOS QEMU
+- Prefer `cargo xtask starry perf`; it builds the plugin/analyzer, prepares the matching Starry QEMU
   boot flow, supplies kernel ranges, and generates the report artifacts.
 - For an x86_64 kernel boot profile, use:
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Serialization, encoding, hashing & compression — carpet coverage for StarryOS python-lang (#764)."""
+"""Serialization, encoding, hashing & compression — carpet coverage for Starry python-lang (#764)."""
 import sys
 _ok = True
 def chk(name, cond, info=""):

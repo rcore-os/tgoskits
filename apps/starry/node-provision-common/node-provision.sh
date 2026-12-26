@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared Node.js provisioning helpers sourced by StarryOS Node app prebuild scripts
+# Shared Node.js provisioning helpers sourced by Starry Node app prebuild scripts
 # (apps/starry/node-lang and apps/starry/node-lib). Each app retains its own default
 # Node major, Alpine package closure, and workload/carpet setup.
 

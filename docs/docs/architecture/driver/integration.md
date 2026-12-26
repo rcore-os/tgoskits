@@ -5,11 +5,11 @@ sidebar_label: "系统集成"
 
 # 系统启动与驱动集成
 
-系统集成连接平台初始化、设备发现和领域服务。三个内核共用的 `ax-runtime` 组织主要宿主启动流程，StarryOS 提供用户态设备语义，Axvisor 区分宿主资源与 guest 模型。集成层不重新实现设备描述符或领域调度算法。
+系统集成连接平台初始化、设备发现和领域服务。三个内核共用的 `ax-runtime` 组织主要宿主启动流程，Starry 提供用户态设备语义，Axvisor 区分宿主资源与 guest 模型。集成层不重新实现设备描述符或领域调度算法。
 
 ## 1. 启动依赖
 
-`components/ax-runtime/src/bootstrap.rs` 的 `ax_runtime::start()` 是主启动顺序的依据。内存、平台 IRQ 和调度基础设施需要在相应消费者使用之前就绪。
+`components/runtime/ax-runtime/src/bootstrap.rs` 的 `ax_runtime::start()` 是主启动顺序的依据。内存、平台 IRQ 和调度基础设施需要在相应消费者使用之前就绪。
 
 ### 1.1 早期与平台初始化
 
@@ -65,7 +65,7 @@ sequenceDiagram
 
 ### 2.2 资源与默认策略
 
-HAL IRQ 适配位于 `components/ax-runtime/src/irq.rs`，把领域注册要求映射为平台 action。网络适配明确提供固定 CPU 合同，USB 与串口有自己的事件 handler 和 bridge，不能互相替换。
+HAL IRQ 适配位于 `components/runtime/ax-runtime/src/irq.rs`，把领域注册要求映射为平台 action。网络适配明确提供固定 CPU 合同，USB 与串口有自己的事件 handler 和 bridge，不能互相替换。
 
 当前网络 `parse_network_config()` 返回默认配置，TX 选择 64 帧有界 FIFO；无物理网卡时建立空端口协议服务。显示输入也有空设备输入路径。根文件系统、控制台和网络配置的选择是不同策略，不由 `rdrive` 决定。
 
@@ -73,15 +73,15 @@ HAL IRQ 适配位于 `components/ax-runtime/src/irq.rs`，把领域注册要求�
 
 不同系统复用硬件能力，但保留不同用户接口、地址空间和生命周期。设备类别相同不能作为合并状态的理由。
 
-### 3.1 StarryOS
+### 3.1 Starry
 
-StarryOS 复用宿主绑定和领域模块，在内核系统层提供文件描述符、设备节点与相应 ABI。USBFS 的 `manager.rs`、`tree.rs` 和 `irq.rs` 位于 `kernels/starryos/kernel/src/pseudofs/usbfs/`，管理主机、枚举视图和事件接入。
+Starry 复用宿主绑定和领域模块，在内核系统层提供文件描述符、设备节点与相应 ABI。USBFS 的 `manager.rs`、`tree.rs` 和 `irq.rs` 位于 `kernels/starry/src/pseudofs/usbfs/`，管理主机、枚举视图和事件接入。
 
 块卷与文件系统、输入事件与用户读取、显示帧缓冲与用户映射分别存在适配边界。硬件核心不直接操作 Linux 文件描述符，系统也不为同一资源另建竞争的注册身份。
 
 ### 3.2 Axvisor
 
-Axvisor 宿主 HAL 可以按需要查询中断控制器等 provider，guest 模拟设备由 `virtualization/axdevice` 与 `virtualization/axdevice_base` 等组件实现。guest 设备不是 `probe_all()` 的普通宿主输出。
+Axvisor 宿主 HAL 可以按需要查询中断控制器等 provider，guest 模拟设备由 `components/virtualization/axdevice` 与 `components/virtualization/axdevice_base` 等组件实现。guest 设备不是 `probe_all()` 的普通宿主输出。
 
 设备直通涉及原 owner、IRQ、DMA 和地址空间交接，不能仅从宿主注册表移除一个对象就认定安全。块领域的 `release_block_irqs_for_passthrough()` 和时钟 provider 的寄存器保护各自覆盖不同边界。
 

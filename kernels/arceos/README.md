@@ -19,8 +19,7 @@ Working in progress.
 
 > **TGOSKits workspace note:** this is the upstream ArceOS README retained in
 > the `kernels/arceos` subtree. In this repository the supported build and run entry
-> point for Rust applications is the root `cargo xtask arceos` command. The
-> `make` recipes remain a compatibility path for C applications.
+> point for Rust and C applications is the root `cargo xtask arceos` command.
 
 ## TGOSKits workspace entry points
 
@@ -57,17 +56,16 @@ Use `cargo xtask arceos --help` for the current command and option set.
 
 Install [Docker](https://www.docker.com/) in your system.
 
-Then, from the workspace root, build all dependencies through the provided
-dockerfile:
+Build the shared development image from the workspace root:
 
 ```bash
-docker build -t arceos -f kernels/arceos/Dockerfile .
+docker build -t tgoskits-ci:base -f tools/containers/Dockerfile .
 ```
 
 Create a container and build/run app:
 
 ```bash
-docker run -it -v $(pwd):/arceos -w /arceos arceos bash
+docker run -it -v "$(pwd):/workspace" -w /workspace tgoskits-ci:base bash
 
 # Now build/run app in the container
 cargo xtask arceos build --package arceos-helloworld --arch aarch64
@@ -152,14 +150,13 @@ cargo xtask arceos qemu \
   --qemu-config apps/arceos/httpserver/qemu-aarch64.toml
 ```
 
-The QEMU config, rather than the legacy `NET` or `BLK` Make variables, selects
-devices and boot arguments.
+The QEMU config selects devices and boot arguments.
 
 ## How to write ArceOS apps
 
 ### Rust
 
-An application is a library. The platform calls its public `run` function after the kernel and standard library have initialized. See [Hello World](../../apps/arceos/helloworld) and the [platform binary](../../platforms/examples/axplat-dyn/arceos).
+An application is a library. The platform calls its public `run` function after the kernel and standard library have initialized. See [Hello World](../../apps/arceos/helloworld) and the [platform binary](../../platforms/axplat-dyn/bin/arceos).
 
 ```rust
 pub fn run() {
@@ -169,39 +166,26 @@ pub fn run() {
 
 ### C
 
-1. Create `axbuild.mk` and `features.txt` in your project:
+Put `main.c` and the other C sources in a single source directory. Set `app-c`
+to that directory relative to the build configuration file. For example,
+`c-app.toml` next to the `my-app` directory can contain:
 
-    ```bash
-    app/
-    ├── foo.c
-    ├── bar.c
-    ├── axbuild.mk      # optional, if there is only one `main.c`
-    └── features.txt    # optional, if only use default features
-    ```
+```toml
+app-c = "my-app"
+target = "aarch64-unknown-none-softfloat"
+features = ["alloc", "paging", "net"]
+```
 
-2. Add build targets to `axbuild.mk` and features to enable to `features.txt`
-   using the C application layout expected by `scripts/make`:
+From the workspace root, build and run the application:
 
-    ```bash
-    # in axbuild.mk
-    app-objs := foo.o bar.o
-    ```
+```bash
+cargo xtask arceos build --config c-app.toml
+cargo xtask arceos qemu --config c-app.toml \
+  --qemu-config platforms/axplat-dyn/boards/qemu-aarch64/arceos/qemu-aarch64.toml
+```
 
-    ```bash
-    # in features.txt
-    alloc
-    paging
-    net
-    ```
-
-3. Build the C application through the compatibility Make flow. This path
-   remains available for C apps and is not the Rust `std` PIE entry point:
-
-    ```bash
-    # in app directory
-    make -C /path/to/tgoskits/kernels/arceos A=$(pwd) ARCH=<arch> run
-    # more args: LOG=<log> SMP=<smp> NET=[y|n] ...
-    ```
+See the [C build configuration](../../docs/docs/build/arceos/build.md#2-c-应用构建)
+for source discovery and output formats.
 
 ## How to build ArceOS for specific devices
 
@@ -210,13 +194,12 @@ architectures. Board-specific support should extend the runtime discovery path
 through `somehal`, firmware tables, FDT/ACPI data, or device probes instead of
 selecting a platform crate or platform config file in the in-tree build flow.
 
-You may need to select the corresponding device drivers by setting the
-`FEATURES` variable. For x86_64 QEMU builds, prefer the `cargo xtask`
-`axplat-dyn` flow instead of the removed in-tree static PC platform.
+The build configuration selects the device drivers through `features`. Run
+`cargo xtask arceos config ls` to see the available presets.
 
 ## How to integrate a platform
 
-Depend on `arceos` and implement the traits exported through `arceos::platform`. The [standalone platform](../../platforms/examples/static) shows both an existing architecture with `builtin-arch` and a platform-supplied CPU backend. See the [kernel manifest](Cargo.toml) for optional capabilities.
+Depend on `arceos` and implement the traits exported through `arceos::platform`. The [standalone platform](../../platforms/static-virt) shows both an existing architecture with `builtin-arch` and a platform-supplied CPU backend. See the [kernel manifest](Cargo.toml) for optional capabilities.
 
 ## Design
 

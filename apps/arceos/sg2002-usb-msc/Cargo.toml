@@ -42,7 +42,7 @@ harness = false
 required-features = ["axtest"]
 
 [dev-dependencies]
-axtest = { path = "../../../components/axtest/axtest" }
+axtest = { path = "../../../components/testing/axtest/axtest" }
 
 [package.metadata.axtest]
 runtime = "board"

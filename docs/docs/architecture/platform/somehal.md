@@ -5,13 +5,13 @@ sidebar_label: "somehal 运行时 HAL"
 
 # somehal 运行时 HAL
 
-`platforms/somehal` 是位于 `someboot` 与 `axplat-dyn` 之间的多架构运行时 HAL。其设计目标是提供统一的 `PlatOp` 契约，覆盖 AArch64 / LoongArch64 / RISC-V / x86_64，并支持 GICv2/v3 运行时识别、rdrive 设备发现和 ACPI/FDT 双路径。
+`platforms/common/somehal` 是位于 `someboot` 与 `axplat-dyn` 之间的多架构运行时 HAL。其设计目标是提供统一的 `PlatOp` 契约，覆盖 AArch64 / LoongArch64 / RISC-V / x86_64，并支持 GICv2/v3 运行时识别、rdrive 设备发现和 ACPI/FDT 双路径。
 
 ## crate 概览
 
 `#![no_std]` + `#![cfg_attr(not(test), no_main)]` + `#![feature(used_with_arg)]`。`no_main` 是因为 `somehal` 本身不导出 Rust 入口，而是通过 `someboot::entry` 宏注入。
 
-`platforms/somehal/src/lib.rs` 的部分模块和导出如下。
+`platforms/common/somehal/src/lib.rs` 的部分模块和导出如下。
 
 ```rust
 mod boot_console;
@@ -77,7 +77,7 @@ pub extern "C" fn __somehal_secondary_default(_meta: &smp::PerCpuMeta) {
 
 ## setup.rs — `KernelOp` 契约
 
-`platforms/somehal/src/setup.rs`：
+`platforms/common/somehal/src/setup.rs`：
 
 ```rust
 pub use mmio_api::{MapError, MmioAddr, MmioOp, MmioRaw};
@@ -99,7 +99,7 @@ pub trait KernelOp: MmioOp {
 `rdrive_setup()` 是 somehal 的**唯一设备发现入口**，根据 `someboot` 暴露的事实选择 FDT 或 ACPI：
 
 ```rust
-// platforms/somehal/src/driver.rs（简化）
+// platforms/common/somehal/src/driver.rs（简化）
 pub fn rdrive_setup() {
     if let Some(addr) = someboot::fdt_addr() {
         rdrive::init(rdrive::Platform::Fdt {
@@ -117,13 +117,13 @@ pub fn rdrive_setup() {
 
 随后各架构模块用 `module_driver!`（来自 `rdrive`）注册 probe-time driver：
 
-- ARMv8 通用 timer：`compatible = "arm,armv8-timer"`，见 `platforms/somehal/src/arch/aarch64/systick.rs`。
-- x86 ACPI IOAPIC：`AcpiId { hid: "ACPIIOAP", ... }`，见 `platforms/somehal/src/arch/x86_64/mod.rs`。
+- ARMv8 通用 timer：`compatible = "arm,armv8-timer"`，见 `platforms/common/somehal/src/arch/aarch64/systick.rs`。
+- x86 ACPI IOAPIC：`AcpiId { hid: "ACPIIOAP", ... }`，见 `platforms/common/somehal/src/arch/x86_64/mod.rs`。
 - AArch64 GIC：通过 `arm_gic_driver` crate 注册，见下文。
 
 ## irq.rs — IRQ domain 注册表
 
-`platforms/somehal/src/irq.rs` 维护运行时 IRQ domain 表：
+`platforms/common/somehal/src/irq.rs` 维护运行时 IRQ domain 表：
 
 ```rust
 static IRQ_DOMAINS: Mutex<Vec<IrqDomain>> = Mutex::new(Vec::new());
@@ -154,7 +154,7 @@ pub struct IrqDomain {
 
 ### `PlatOp` 契约
 
-`platforms/somehal/src/common.rs` 是每个架构后端必须实现的契约：
+`platforms/common/somehal/src/common.rs` 是每个架构后端必须实现的契约：
 
 ```rust
 pub trait PlatOp {
@@ -185,14 +185,14 @@ pub trait PlatOp {
 
 ## irq_routing.rs — 架构无关 IRQ 工具
 
-`platforms/somehal/src/irq_routing.rs` 是与运行 arch 解耦的辅助逻辑（用 `cfg(any(test, target_arch = ...))` 控制），便于单元测试：
+`platforms/common/somehal/src/irq_routing.rs` 是与运行 arch 解耦的辅助逻辑（用 `cfg(any(test, target_arch = ...))` 控制），便于单元测试：
 
 - **LoongArch**：`classify_cpu_irq`、`cpu_local_hwirq_is_runtime_irq`、`AcpiControllerRoutes`（记录 `AcpiGsiRoute` ↔ `IrqId`，供 `controller_input` 反向查找）。
 - **RISC-V**：`RISCV_S_*_CAUSE` 常量、`classify_riscv_trap`、`riscv_cpu_local_hwirq_is_runtime_irq`、`riscv_cpu_local_irq_from_raw`、`riscv_local_irq_raw`、`riscv_plic_hwirq_from_source`、`riscv_resolve_controller_line`。
 
 ## boot_console.rs — 控制台解析
 
-`platforms/somehal/src/boot_console.rs` 的 `device_id()` 按以下顺序解析硬件 console：
+`platforms/common/somehal/src/boot_console.rs` 的 `device_id()` 按以下顺序解析硬件 console：
 
 1. **bootargs**：解析 `console=ttyS<n>`、`console=ttyAMA<n>`、`console=tty<n>`、`console=ttynull`。只读取独立 `--` 之前的参数，最后一个硬件选择生效。`ttyS<n>` 保留编号，由运行时按注册表精确匹配；纯 tty 配置返回 `NoHardwareDevice`。
 2. **ACPI SPCR**：通过 `rdrive::acpi_spcr_console_device_id()`，未指定控制台时优先使用，显式 `ttyAMA0` 无别名时也可使用。
@@ -202,7 +202,7 @@ pub trait PlatOp {
 
 ## 架构后端
 
-每个后端在 `platforms/somehal/src/arch/<arch>/mod.rs`（见 `platforms/somehal/src/arch`）定义 `pub struct Plat;` 并 `impl PlatOp for Plat`。
+每个后端在 `platforms/common/somehal/src/arch/<arch>/mod.rs`（见 `platforms/common/somehal/src/arch`）定义 `pub struct Plat;` 并 `impl PlatOp for Plat`。
 
 ### AArch64 (`arch/aarch64/mod.rs`)
 
@@ -239,7 +239,7 @@ pub trait PlatOp {
 
 ## build.rs
 
-`platforms/somehal/build.rs` 把 `link.ld` 拷贝到 `${OUT_DIR}/link.x`。`link.ld` 内 `INCLUDE "someboot.x"` 并提供 `__someboot_secondary` / `__somehal_secondary` 的默认回退实现。
+`platforms/common/somehal/build.rs` 把 `link.ld` 拷贝到 `${OUT_DIR}/link.x`。`link.ld` 内 `INCLUDE "someboot.x"` 并提供 `__someboot_secondary` / `__somehal_secondary` 的默认回退实现。
 
 ## 与上下游的契约
 

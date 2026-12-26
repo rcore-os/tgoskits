@@ -36,7 +36,7 @@ sidebar_label: "运行时与完成"
 
 ## 2. 控制器与批量请求
 
-块运行时位于 `fs/ax-block/src/block/runtime/`。`lifecycle/` 管理控制器与设备句柄，`hctx/` 维护队列提交，`completion.rs` 与 `waiters.rs` 关联完成和等待者。
+块运行时位于 `components/fs/ax-block/src/block/runtime/`。`lifecycle/` 管理控制器与设备句柄，`hctx/` 维护队列提交，`completion.rs` 与 `waiters.rs` 关联完成和等待者。
 
 ### 2.1 提交与空间
 
@@ -72,7 +72,7 @@ sequenceDiagram
 
 ### 3.1 串口维护
 
-`components/ax-runtime/src/serial/worker.rs` 的 `SerialWorker` 保存 IRQ RX 消费端、输出生产端、待发送帧、日志游标、控制命令和 rearm 状态。`run()` 合并 latch，处理控制请求、RX 和 TX，再根据预算及等待条件继续或休眠。
+`components/runtime/ax-runtime/src/serial/worker.rs` 的 `SerialWorker` 保存 IRQ RX 消费端、输出生产端、待发送帧、日志游标、控制命令和 rearm 状态。`run()` 合并 latch，处理控制请求、RX 和 TX，再根据预算及等待条件继续或休眠。
 
 `RX_BUDGET = 256`、`TX_BUDGET = 64` 是该实现的工作预算，不是 UART FIFO 深度。软件输出阻塞时保留 `pending_rx` 或发送游标，不能丢弃后半帧后仍宣称请求完整写入。
 
@@ -80,9 +80,9 @@ sequenceDiagram
 
 ### 3.2 显示、输入与连接
 
-`components/ax-display/src/rdif.rs` 将领域显示接口包装为 `DisplayDevice`，在 `need_flush()` 为真时执行 flush；构造时保存帧缓冲视图并由对象持有设备。这里没有自动创建网络式队列 owner。
+`components/ax-graphics/src/rdif.rs` 将领域显示接口包装为 `DisplayDevice`，在 `need_flush()` 为真时执行 flush；构造时保存帧缓冲视图并由对象持有设备。这里没有自动创建网络式队列 owner。
 
-`components/ax-input/src/rdif.rs` 只转换事件与能力查询，不保存接收策略。Starry 的 `kernels/starryos/kernel/src/pseudofs/dev/event.rs` 按所有者与通知分层推进输入：IRQ 在 `EventDev::handle_irq()` 中确认设备事件并发布 `irq_notify`，任务侧 `run_irq_service()` 收到通知后调用 `drain_irq_events()`，把事件写入 `read_ahead`，再通过 `PollSet` 唤醒读者。Starry 不使用按读者兴趣选择接收的周期 polling，也不按 waiter 数量或 IRQ stale 时间决定是否排水；IRQ notification 主动驱动任务侧 drain，而 `read()` 与 readiness 路径仍会同步排水当前驱动队列。`PollSet` 只负责把已有可读状态通知给等待者，不应被解释为周期设备接收的开关。
+`components/input/ax-input/src/rdif.rs` 只转换事件与能力查询，不保存接收策略。Starry 的 `kernels/starry/src/pseudofs/dev/event.rs` 按所有者与通知分层推进输入：IRQ 在 `EventDev::handle_irq()` 中确认设备事件并发布 `irq_notify`，任务侧 `run_irq_service()` 收到通知后调用 `drain_irq_events()`，把事件写入 `read_ahead`，再通过 `PollSet` 唤醒读者。Starry 不使用按读者兴趣选择接收的周期 polling，也不按 waiter 数量或 IRQ stale 时间决定是否排水；IRQ notification 主动驱动任务侧 drain，而 `read()` 与 readiness 路径仍会同步排水当前驱动队列。`PollSet` 只负责把已有可读状态通知给等待者，不应被解释为周期设备接收的开关。
 
 Linux 对照为固定提交 [`8cd9520d35a6c38db6567e97dd93b1f11f185dc6`](https://github.com/torvalds/linux/commit/8cd9520d35a6c38db6567e97dd93b1f11f185dc6)（v7.1），它提供的是 owner/notification 职责依据：[`virtinput_recv_events()`](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/drivers/virtio/virtio_input.c) 只从 virtqueue 取事件并交给输入核心，回调无条件上报，不查询 evdev 的 waiter 或 client；[`evdev_pass_values()`](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/drivers/input/evdev.c) 先把事件写入该 client 的队列，只有完整报告（`EV_SYN`/`SYN_REPORT`）到达后才 `wake_up_interruptible_poll()` 唤醒等待集合。也就是说，等待集合是已有可读状态的通知目标，不是设备是否接收事件的开关。
 
@@ -108,7 +108,7 @@ xHCI `EventHandler` 消费 Event Ring 并更新 ERDP，命令结果进入完成�
 
 ## 5. 固定 CPU 队列域
 
-网络 `net/ax-net/src/queue_runtime/` 使用固定 CPU owner 推进 poll group。该模型是网络当前实现，不是所有设备的统一运行时。
+网络 `components/net/ax-net/src/queue_runtime/` 使用固定 CPU owner 推进 poll group。该模型是网络当前实现，不是所有设备的统一运行时。
 
 ### 5.1 分组与执行器
 

@@ -134,7 +134,7 @@ flowchart TB
 
 验证按「接口契约、前端产物、自动化用例」三层组织。前两层可以在开发机上完成，第三层需要 QEMU 或板卡。
 
-接口契约的静态检查由 `scripts/test/check_axvisor_control_layers.py` 承担，它拒绝声明层之外出现路径字面量、拒绝传输层与资源层引用声明层、拒绝领域层引用上层，并比对前端引导路径与内核侧常量是否成对一致。
+接口契约的静态检查由 `tools/ci/check_axvisor_control_layers.py` 承担，它拒绝声明层之外出现路径字面量、拒绝传输层与资源层引用声明层、拒绝领域层引用上层，并比对前端引导路径与内核侧常量是否成对一致。
 
 内核侧测试位于 `kernels/axvisor/tests/axtest.rs`，覆盖登记表投影、通道分配与释放、通道满载、事件差量与传输会话校验等不需要创建客户机的路径，由 `cargo xtask ktest qemu -p axvisor --test axtest` 在目标内执行。
 

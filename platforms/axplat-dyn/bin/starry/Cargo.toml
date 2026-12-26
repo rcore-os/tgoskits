@@ -1,0 +1,82 @@
+[package]
+authors = [
+  "Azure-stars <Azure_stars@126.com>",
+  "Yuekai Jia <equation618@gmail.com>",
+  "KylinSoft Co., Ltd. <https://www.kylinos.cn/>",
+  "朝倉水希 <asakuramizu111@gmail.com>",
+  "Mivik <mivikq@gmail.com>",
+]
+description = "A Linux-compatible OS kernel built on ArceOS unikernel"
+edition.workspace = true
+license.workspace = true
+name = "axplat-dyn-starry"
+repository.workspace = true
+version = "0.5.39"
+
+[features]
+default = ["starry/dynamic_debug", "dev-log", "ext4", "fat", "net", "graphics", "input", "usb", "rtc", "ptrace-registers"]
+dev-log = ["starry/dev-log"]
+ext4 = ["starry/ext4"]
+fat = ["starry/fat"]
+net = ["starry/net"]
+graphics = ["starry/graphics"]
+input = ["starry/input"]
+usb = ["starry/usb"]
+rtc = ["starry/rtc", "axplat-dyn/rtc"]
+paging = ["starry/paging"]
+tls = ["starry/tls"]
+ptrace-registers = ["starry/ptrace-registers"]
+nixos = ["starry/nixos"]
+# The profiling command selects this package-level preset; axbuild must not assemble the
+# individual driver feature list at runtime.
+qperf = ["net", "ax-driver/nvme", "ax-driver/virtio-net", "ax-driver/virtio-socket"]
+qperf-metrics = ["starry/qperf-metrics"]
+lockdep = ["starry/lockdep"]
+axtest-coverage = ["starry/axtest-coverage"]
+
+k230 = [
+  "starry/k230-kpu",
+  "axplat-dyn/thead-mae",
+  "ax-driver/serial",
+  "ax-driver/k230-sdhci",
+]
+
+rknpu = ["ax-driver/rknpu", "starry/rknpu"]
+uvc = ["starry/uvc"]
+jpeg = ["ax-driver/jpeg", "starry/jpeg"]
+rga = ["ax-driver/rga", "starry/rga"]
+
+[[bin]]
+name = "starry"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+ax-driver.workspace = true
+axplat-arch = { workspace = true, features = ["uspace"] }
+axplat-dyn = { workspace = true, features = ["smp", "fp-simd", "uspace"] }
+starry = { workspace = true, features = ["linux", "smp", "paging"] }
+
+[package.metadata.vendor-filter]
+all-features = true
+platforms = ["riscv64gc-unknown-none-elf", "loongarch64-unknown-none-softfloat"]
+
+[[package.metadata.clippy.configurations]]
+name = "x86_64-platform"
+target = "x86_64-unknown-none"
+features = ["graphics", "input", "rtc"]
+
+[[package.metadata.clippy.configurations]]
+name = "aarch64-platform"
+target = "aarch64-unknown-none-softfloat"
+features = ["graphics", "input", "rtc"]
+
+[[package.metadata.clippy.configurations]]
+name = "riscv64gc-platform"
+target = "riscv64gc-unknown-none-elf"
+features = ["graphics", "input", "rtc"]
+
+[[package.metadata.clippy.configurations]]
+name = "loongarch64-platform"
+target = "loongarch64-unknown-none-softfloat"
+features = ["graphics", "input", "rtc"]

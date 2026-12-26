@@ -6,7 +6,7 @@ sidebar_label: "ostool 使用"
 
 `ostool` 是面向操作系统开发的构建和运行工具。它在本机准备内核产物，再通过 `ostool-server` 申请远程开发板、传输启动文件、控制启动流程并转发串口。使用公网租赁平台时，客户端还要先完成用户登录，平台再按有效租约决定是否允许创建板卡会话。
 
-本文先说明 `ostool` 的工作边界和配置文件，再以 Banana Pi BPI-SM10 运行 StarryOS 为完整示例。TGOSKits 对开发板命令的封装见[板卡管理](../build/board.md)。
+本文先说明 `ostool` 的工作边界和配置文件，再以 Banana Pi BPI-SM10 运行 Starry 为完整示例。TGOSKits 对开发板命令的封装见[板卡管理](../build/board.md)。
 
 ## 1. 工作方式
 
@@ -180,13 +180,13 @@ ostool board connect --board-type <开发板类型>
 
 会话创建后，`ostool` 会自动发送保活请求。正常退出串口终端时，客户端会停止保活并尝试释放会话。释放会话不会删除或结束管理员维护的租赁。
 
-## 5. StarryOS 板卡启动
+## 5. Starry 板卡启动
 
-本示例使用独立的 `ostool` 客户端部署已构建的 StarryOS 内核，分别检查构建产物和部署过程。第 5.4 节同时记录 `cargo xtask starry board` 入口及当前 `bananapi` 分支的已知限制。
+本示例使用独立的 `ostool` 客户端部署已构建的 Starry 内核，分别检查构建产物和部署过程。第 5.4 节同时记录 `cargo xtask starry board` 入口及当前 `bananapi` 分支的已知限制。
 
 ### 5.1 获取源码并构建
 
-克隆 TGOSKits 后切换到 `bananapi` 分支。示例中的 `bananapi-bpi-sm10.toml` 是 StarryOS 构建配置，它选择 RISC-V 目标、驱动功能和 CPU 数量，不是 `ostool` 的板卡运行配置。
+克隆 TGOSKits 后切换到 `bananapi` 分支。示例中的 `bananapi-bpi-sm10.toml` 是 Starry 构建配置，它选择 RISC-V 目标、驱动功能和 CPU 数量，不是 `ostool` 的板卡运行配置。
 
 该板卡配置目前位于 `bananapi` 分支，默认分支 `dev` 尚未包含它。示例以该分支为来源；板卡支持合入 `dev` 后，需要同步更新本文的分支选择说明。
 
@@ -198,7 +198,7 @@ cargo xtask starry build \
   --preset bananapi-bpi-sm10
 ```
 
-构建成功时，任务工具会打印 `[axbuild] starry artifact elf=...`，该路径是下一步要使用的 StarryOS ELF。如果没有看到这行或命令返回非零状态，先处理构建错误，不要继续申请板卡会话。
+构建成功时，任务工具会打印 `[axbuild] starry artifact elf=...`，该路径是下一步要使用的 Starry ELF。如果没有看到这行或命令返回非零状态，先处理构建错误，不要继续申请板卡会话。
 
 ### 5.2 准备运行配置
 
@@ -213,11 +213,11 @@ mkdir -p tmp
 ```toml
 [system.Custom]
 build_cmd = "true"
-elf_path = "target/riscv64gc-unknown-none-elf/release/starryos"
+elf_path = "target/riscv64gc-unknown-none-elf/release/starry"
 to_bin = true
 ```
 
-将以下内容保存为 `tmp/starry-bananapi-board.toml`。该配置申请 `BananaPi` 类型的板卡，并在 StarryOS shell 就绪后发送命令，通过完整的启动标记判断成功。镜像传输参数和板卡 DTB 由服务端的板卡配置提供，本地不需要另行下载 DTB。
+将以下内容保存为 `tmp/starry-bananapi-board.toml`。该配置申请 `BananaPi` 类型的板卡，并在 Starry shell 就绪后发送命令，通过完整的启动标记判断成功。镜像传输参数和板卡 DTB 由服务端的板卡配置提供，本地不需要另行下载 DTB。
 
 ```toml
 board_type = "BananaPi"
@@ -267,7 +267,7 @@ success_regex = ['(?m)^(?:\x1b\[[0-9;]*m)*STARRY_BPI_SM10_BOOT_OK[ \t]*\r?$']
 
 | 文件 | 命令行参数 | 职责 |
 | --- | --- | --- |
-| `starry-bananapi-prebuilt.toml` | `--config` | 使 `ostool` 使用上一步产生的 ELF，避免用另一套参数重新编译 StarryOS |
+| `starry-bananapi-prebuilt.toml` | `--config` | 使 `ostool` 使用上一步产生的 ELF，避免用另一套参数重新编译 Starry |
 | `starry-bananapi-board.toml` | `--board-config` | 指定 `board_type`、内核加载地址、U-Boot 启动方式、超时以及成败判定规则 |
 
 `starry-bananapi-prebuilt.toml` 使用 `Custom` 构建系统接入已有产物。这份文件的字段含义如下。
@@ -337,7 +337,7 @@ ostool board run \
 
 如果命令在申请会话前失败，优先检查两份 TOML 的路径和 `elf_path`。如果报租赁或板卡类型错误，使用 `ostool board ls` 确认服务地址、凭据和 `board_type`。已进入 U-Boot 但内核未启动时，则检查板卡配置中的加载地址、启动命令和服务端文件传输网络。
 
-看到 `root@starry:` 提示符，并收到独立一行的 `STARRY_BPI_SM10_BOOT_OK`，即可确认本示例已进入 StarryOS shell。TFTP 下载完成或出现 `Starting kernel ...` 只表示启动流程走到了对应阶段。
+看到 `root@starry:` 提示符，并收到独立一行的 `STARRY_BPI_SM10_BOOT_OK`，即可确认本示例已进入 Starry shell。TFTP 下载完成或出现 `Starting kernel ...` 只表示启动流程走到了对应阶段。
 
 #### DHCP 与 TFTP 的区别
 
@@ -348,7 +348,7 @@ DHCP 决定板卡如何获取 IP、掩码等网络参数，TFTP 负责传输 FIT
 | `EQOS_DMA_MODE_SWR stuck` | 网卡 DMA 软件复位未完成，发生在网络初始化阶段；不能据此判断 DHCP 服务器是否正常。若命令重试后能完成 TFTP 下载，说明后续尝试已恢复 |
 | `Board network ok` | 客户端完成了网络设备枚举，尚不能证明板卡可以下载镜像 |
 | `No TFTP config, using loady to upload FIT image...` | 客户端未取得可用的 TFTP 配置，改用串口 YMODEM；这条日志本身不表示 DHCP 失败 |
-| `Bytes transferred = ...`，随后 FIT 校验通过 | 镜像已传输到板卡，并通过对应校验；继续观察 StarryOS shell 检查结果 |
+| `Bytes transferred = ...`，随后 FIT 校验通过 | 镜像已传输到板卡，并通过对应校验；继续观察 Starry shell 检查结果 |
 
 出现串口回退时，管理员应检查服务端返回的 TFTP `available`、`server_ip` 及启动配置中的网络参数。仅启用 TFTP 服务还不够：服务端选择的网络接口必须实际存在，并能连接板卡所在网段。例如板卡位于 `192.168.1.0/24` 时，应选择服务端连到该网段的接口及其地址。网卡名称以运行 `ostool-server` 的主机为准。若 TFTP 进程正常但 `server_ip` 为空，应先检查服务端网卡选择和地址解析。服务端检查入口见[管理端使用说明](admin-guide.md)。
 
@@ -376,7 +376,7 @@ TGOSKits 同时提供顶层开发板管理命令和面向操作系统的开发�
 | ------------------------------ | ---------------------------------------------------------------------------------- | --------------------------------------------- |
 | `ostool board ...`           | 独立客户端直接执行`config`、`ls`、`connect` 或 `run`；本文说明的是这条入口 | 只有`ostool board run` 按项目配置构建并运行 |
 | `cargo xtask board ...`      | TGOSKits 顶层开发板管理，提供查询、配置和人工串口连接等仓库工作流                  | 不负责某个操作系统的完整构建和部署            |
-| `cargo xtask <os> board ...` | 按 ArceOS、StarryOS 或 Axvisor 的任务工具流程构建、部署并运行系统                  | 负责对应操作系统的完整开发板运行流程          |
+| `cargo xtask <os> board ...` | 按 ArceOS、Starry 或 Axvisor 的任务工具流程构建、部署并运行系统                  | 负责对应操作系统的完整开发板运行流程          |
 
 `cargo xtask board` 是仓库侧的薄封装，参数和附加能力可能不同于独立 `ostool` CLI。例如仓库命令可以带任务工具自己的会话文件参数，因此不要把本文的完整命令行直接复制到 `cargo xtask` 后面。
 

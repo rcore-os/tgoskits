@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # prebuild.sh - provision the higress standalone gateway (Envoy data plane) for
-# StarryOS.
+# Starry.
 #
 # higress standalone = the official Envoy release driven by a static bootstrap
 # (no xDS control plane). Envoy ships prebuilt ONLY for glibc x86_64 + aarch64
 # (github.com/envoyproxy/envoy/releases); there is no riscv64 / loongarch64 port
 # upstream, so this app is x86_64 + aarch64 only (see README.md).
 #
-# StarryOS runs the stock glibc-dynamic Envoy ELF directly. This script is fully
+# Starry runs the stock glibc-dynamic Envoy ELF directly. This script is fully
 # self-contained: it never relies on in-guest networking (apk) at runtime. It
 # stages, into the overlay:
 #   - the Envoy binary + the exact glibc runtime its ELF header asks for

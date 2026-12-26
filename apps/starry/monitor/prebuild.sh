@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# prebuild.sh -- provision the StarryOS `monitor` app overlay, reproducibly:
+# prebuild.sh -- provision the Starry `monitor` app overlay, reproducibly:
 #   * the Prometheus monitoring stack -- prometheus 3.11.3 + promtool (fully-static CGO-free Go
 #     binaries) + node_exporter 1.11.1 (the simplest exporter, a static Go binary), fetched at
 #     build time from the official GitHub releases (per-arch tarball, sha256-verified). loong64

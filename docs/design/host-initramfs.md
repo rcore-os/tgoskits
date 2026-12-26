@@ -3,7 +3,7 @@
 ## 1. 范围与共享边界
 
 宿主 initramfs 由 `ax-fs-ng::initramfs::unpack_sources()` 解包到未发布的
-`MemoryFs`。ArceOS、StarryOS 和 Axvisor 通过 `ax-runtime::fs::block::init()` 共用
+`MemoryFs`。ArceOS、Starry 和 Axvisor 通过 `ax-runtime::fs::block::init()` 共用
 解包、根文件系统选择和块设备注册流程。Axvisor VM 配置里的 `ramdisk_path`
 属于 Linux 客户机，不进入宿主 `InitramfsRange`。
 
@@ -39,7 +39,7 @@ LoongArch 的 UEFI 入口不再次清零已暂存的交接状态。
 UEFI 与 FDT 同时提供镜像时，优先使用 UEFI 交接。
 
 最终 ELF 的 AXBT sidecar 由构建器作为 `/symbols/kernel.axbt` 追加到同一
-initramfs；StarryOS 还追加同次构建的 `/symbols/kernel.axks` 类型化符号表。
+initramfs；Starry 还追加同次构建的 `/symbols/kernel.axks` 类型化符号表。
 `ax-runtime` 在回收归档页前复制并校验 map，之后 backtrace、Starry
 `/proc/kallsyms`、kprobe 和 kmod 都从这些 target-owned provider 读取；map 未就绪
 的早期故障只输出地址级帧。磁盘根准备阶段通过 `MigrationPlan` 把可选的 map、配置、
@@ -61,7 +61,7 @@ kernel、DTB、firmware 和 initrd 迁移到相同路径，验证或发布失败
 
 ```toml
 cmdline = "loglevel=7 init=/bin/sh"
-initramfs = "${workspace}/test-suit/host-initramfs.cpio"
+initramfs = "${workspace}/tests/fixtures/host-initramfs.cpio"
 ```
 
 两个字段可以分别省略；它们属于运行配置，不写入 `build-*.toml`。QEMU 直启
@@ -95,7 +95,7 @@ guest/data drive 不要求额外准备宿主根盘。显式 QEMU 配置未接宿
 
 ## 4. 验证入口与边界
 
-`cargo xtask image pack-initramfs test-suit/host-initramfs target/axbuild/host-initramfs/host-test.cpio`
+`cargo xtask image pack-initramfs tests/fixtures/host-initramfs target/axbuild/host-initramfs/host-test.cpio`
 生成供 ArceOS smoke 使用的归档。下面的 QEMU 命令均从工作区根目录执行：
 
 ```bash
@@ -157,7 +157,7 @@ Starry 早期 init 可挂载物理块设备的 Ext4，再切根并用 `umount2(M
 
 ```bash
 cargo xtask starry test qemu --arch aarch64 --test-case qemu/host-initramfs-switch-root
-cargo xtask image pack-initramfs test-suit/host-initramfs target/axbuild/host-initramfs/host-test.cpio
+cargo xtask image pack-initramfs tests/fixtures/host-initramfs target/axbuild/host-initramfs/host-test.cpio
 cargo xtask image pull --arch aarch64
 FEATURES=block-root-smoke cargo xtask arceos qemu -p arceos-helloworld --arch aarch64 --qemu-config apps/arceos/helloworld/qemu-host-initramfs-root-aarch64.toml
 cargo xtask axvisor test qemu --arch aarch64 --test-case qemu/aarch64/http-control-plane/control-plane
@@ -175,7 +175,7 @@ Axvisor HTTP 用例显式切到 NVMe 根，删除、重建并再次启动 VM，�
 
 `ensure_guest_image_bundles()` 识别 `${workspace}/target/axbuild/images/<image-name>/...`，复用镜像 registry、SHA-256 校验和解包缓存。kernel、DTB、BIOS、UEFI firmware 和客户机 initrd 均检查对应文件。virtio-net-peer 使用 `qemu-aarch64` 和 `initramfs-aarch64-busybox.cpio.gz`；Phytium Pi 使用 `phytiumpi`。构建目录改名时通过 `resolve_axbuild_artifact_path()` 转到实际 target 目录。
 
-Orange Pi 5 Plus 的 ivshmem 基准从板上 `/guest/ivshmem/benchmark/` 加载同批 Linux、Zephyr 资产。 [基准客户机清单与部署说明](../../benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/README.md)
+Orange Pi 5 Plus 的 ivshmem 基准从板上 `/guest/ivshmem/benchmark/` 加载同批 Linux、Zephyr 资产。 [基准客户机清单与部署说明](../../tests/benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/README.md)
 
 ### 7.2 定制镜像
 

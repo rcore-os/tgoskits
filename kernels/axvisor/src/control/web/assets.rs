@@ -26,7 +26,10 @@ const APP_SHELL_ENTRY: &str = "index.html";
 /// `ws:` is reserved for the terminal stage. `style-src 'unsafe-inline'`
 /// covers React inline style attributes while `script-src 'self'` stays strict
 /// because vite's production output has no inline scripts.
-const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' \
+                                       'unsafe-inline'; img-src 'self' data:; connect-src 'self' \
+                                       ws: wss:; font-src 'self'; object-src 'none'; base-uri \
+                                       'none'; frame-ancestors 'none'";
 
 /// The app shell names the content-hashed assets, so it must be revalidated on
 /// every load; the hashed assets themselves can be cached forever.
@@ -49,8 +52,8 @@ pub fn router() -> Router {
     PACKAGE_AVAILABLE.store(shell_available(&fs), Ordering::Release);
     if !PACKAGE_AVAILABLE.load(Ordering::Acquire) {
         log::warn!(
-            "web-ui: no dashboard package at {BUILTIN_WEB_UI_DIR}; the built-in initramfs \
-             bundle produced by `cargo axvisor build/qemu` is required to serve the UI"
+            "web-ui: no dashboard package at {BUILTIN_WEB_UI_DIR}; the built-in initramfs bundle \
+             produced by `cargo axvisor build/qemu` is required to serve the UI"
         );
     }
     Router::new()

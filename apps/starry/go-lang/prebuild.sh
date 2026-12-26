@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# prebuild.sh — provision the Go 1.26 language carpet for StarryOS.
+# prebuild.sh — provision the Go 1.26 language carpet for Starry.
 #
 # The carpet (go/*.go) is cross-compiled with the OFFICIAL go1.26.3 toolchain
 # as a FULLY STATIC binary (CGO_ENABLED=0 → no libc, no interpreter), so it runs
-# on StarryOS musl directly. Output is 100% deterministic, so the on-target run
+# on Starry musl directly. Output is 100% deterministic, so the on-target run
 # is asserted byte-for-byte against the host-generated golden (golden.txt).
 #
 # Env from the app runner: STARRY_ARCH, STARRY_OVERLAY_DIR, STARRY_APP_DIR,
@@ -36,7 +36,7 @@ if [[ "${TGOSKITS_PREBUILT_CONTAINER:-}" = 1 ]]; then
     goroot="$(go env GOROOT)"
 elif [[ ! -x "$goroot/bin/go" ]]; then
     workspace="${STARRY_WORKSPACE:-$(cd "$app_dir/../../.." && pwd)}"
-    bash "$workspace/container/install-go.sh" "$goroot"
+    bash "$workspace/tools/containers/install-go.sh" "$goroot"
 fi
 export GOROOT="$goroot" PATH="$goroot/bin:$PATH" GOTOOLCHAIN=local
 export GOPATH="$cache_root/gopath" GOCACHE="$cache_root/gocache"

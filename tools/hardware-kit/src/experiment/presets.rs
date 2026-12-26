@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Workspace, desktop, output, parse, query, read, system, xtask};
+use super::{BOARD_ASSET_DIR, Workspace, desktop, output, parse, query, read, system, xtask};
 
 #[derive(Deserialize)]
 struct Preset {
@@ -68,11 +68,7 @@ pub(super) fn generate(ws: &Workspace, dir: &Path, os: &str, name: &str) -> Resu
         .into_iter()
         .find(|p| p.name == name)
         .context("找不到模板")?;
-    let base = ws
-        .root
-        .join("platforms/examples/axplat-dyn")
-        .join(system(os)?)
-        .join("configs");
+    let base = ws.root.join(BOARD_ASSET_DIR).join(&preset.board).join(os);
     let kind = preset.kind();
     let shell = os == "starry" && kind == "qemu";
     let build = dir.join("build.toml");
@@ -86,7 +82,7 @@ pub(super) fn generate(ws: &Workspace, dir: &Path, os: &str, name: &str) -> Resu
         write_build(ws, dir, &base, os, &preset)?;
     }
     let runtime = if kind == "qemu" {
-        qemu_template(&base, &preset, shell)?
+        qemu_template(&ws.root, &base, os, &preset)?
     } else {
         board_template(&base, &preset.board)?
     };
@@ -133,7 +129,7 @@ fn write_build(ws: &Workspace, dir: &Path, base: &Path, os: &str, preset: &Prese
         &preset.name,
     ]))?)?;
     if let Some(vms) = build.get_mut("vm_configs").and_then(Value::as_array_mut) {
-        let guest = base.join(format!("vms/qemu/{}/arceos-smp1.toml", preset.arch()));
+        let guest = base.join("guests/arceos-smp1.toml");
         if vms.is_empty() && preset.kind() == "qemu" && guest.is_file() {
             vms.push(json!(guest))
         }
@@ -150,13 +146,20 @@ fn write_build(ws: &Workspace, dir: &Path, base: &Path, os: &str, preset: &Prese
     )?)
 }
 
-fn qemu_template(base: &Path, preset: &Preset, shell: bool) -> Result<String> {
-    let mut path = base.join(format!("qemu/{}.toml", preset.name));
-    if !path.exists() {
-        path = base.join(format!("qemu/qemu-{}.toml", preset.arch()));
-    }
+fn qemu_template(root: &Path, base: &Path, os: &str, preset: &Preset) -> Result<String> {
+    let filename = format!("{}.toml", preset.name);
+    let path = [
+        base.join(&filename),
+        root.join("tests/system")
+            .join(os)
+            .join("profiles")
+            .join(filename),
+    ]
+    .into_iter()
+    .find(|path| path.is_file())
+    .unwrap_or_else(|| base.join(format!("qemu-{}.toml", preset.arch())));
     let mut cfg: toml::Table = toml::from_str(&read(&path)?)?;
-    if shell {
+    if os == "starry" {
         // ostool requires this field even when no serial output should end the session.
         cfg.insert("fail_regex".into(), toml::Value::Array(Vec::new()));
         for key in ["shell_check_steps", "success_regex", "timeout"] {
@@ -172,7 +175,7 @@ fn qemu_template(base: &Path, preset: &Preset, shell: bool) -> Result<String> {
 }
 
 fn board_template(base: &Path, board: &str) -> Result<String> {
-    let path = base.join(format!("board/{board}-board.toml"));
+    let path = base.join(format!("{board}-board.toml"));
     if path.exists() {
         return read(&path);
     }

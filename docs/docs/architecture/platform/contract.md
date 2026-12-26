@@ -5,7 +5,7 @@ sidebar_label: "平台契约"
 
 # 平台契约
 
-以一个串口程序为例，板卡工程选择 ArceOS 和一个应用库，自己提供启动代码、链接脚本、可分配内存和中断控制器。内核建立任务运行环境，随后调用应用库的 `run`。固定板卡可以从 `platforms/examples/static` 开始，通用固件平台可直接参考 `platforms/examples/axplat-dyn/arceos`。
+以一个串口程序为例，板卡工程选择 ArceOS 和一个应用库，自己提供启动代码、链接脚本、可分配内存和中断控制器。内核建立任务运行环境，随后调用应用库的 `run`。固定板卡可以从 `platforms/static-virt` 开始，通用固件平台可直接参考 `platforms/axplat-dyn/bin/arceos`。
 
 ## 1. 最终程序
 
@@ -25,7 +25,7 @@ fn start(boot: PrimaryBoot) -> ! {
 }
 ```
 
-实际汇编入口在 `platforms/examples/static/src/aarch64.S` 和 `armv7.S`。平台在唯一的主处理器入口构造 `PrimaryBoot`。每个已获准启动的从处理器使用专属的 `SecondaryBoot`，两种凭证都只能在创建它的处理器上使用，不能复制、跨线程转交或共享。未建立相应硬件状态时构造凭证违反安全前提。
+实际汇编入口在 `platforms/static-virt/src/aarch64.S` 和 `armv7.S`。平台在唯一的主处理器入口构造 `PrimaryBoot`。每个已获准启动的从处理器使用专属的 `SecondaryBoot`，两种凭证都只能在创建它的处理器上使用，不能复制、跨线程转交或共享。未建立相应硬件状态时构造凭证违反安全前提。
 
 ### 1.2 动态平台
 
@@ -39,7 +39,7 @@ fn main() {
 }
 ```
 
-StarryOS 使用自己的内核启动函数。Axvisor 的标准库入口在初始化完成后运行客户机管理服务。C 程序的启动适配由 `platforms/examples/axplat-dyn/arceos-c` 提供，构建工具把该静态库和 C 对象链接成一个镜像。
+Starry 使用自己的内核启动函数。Axvisor 的标准库入口在初始化完成后运行客户机管理服务。C 程序的启动适配由 `platforms/axplat-dyn/adapters/arceos-c` 提供，构建工具把该静态库和 C 对象链接成一个镜像。
 
 ## 2. 硬件实现
 
@@ -68,22 +68,22 @@ StarryOS 使用自己的内核启动函数。Axvisor 的标准库入口在初始
 
 中断控制器需要在允许设备注册前准备就绪。单次定时事件应在重新编程前按硬件规则完成确认。处理器间中断以实际的 `IrqId` 派发，调用方不假设中断域编号或寄存器编码。
 
-三个内核都从根模块导出 `platform`、`percpu`、`cpu_local` 和 `irq`，其中 Axvisor 需启用 `runtime`。StarryOS 的内存管理和时钟分别通过 `paging`、`clock` 提供，关闭 `linux` 后这些底层接口仍然可用。ArceOS 分别在 `display` 和 `input` 启用时导出 `graphics` 和 `input`。
+三个内核都从根模块导出 `platform`、`percpu`、`cpu_local` 和 `irq`，其中 Axvisor 需启用 `runtime`。Starry 的内存管理和时钟分别通过 `paging`、`clock` 提供，关闭 `linux` 后这些底层接口仍然可用。ArceOS 分别在 `display` 和 `input` 启用时导出 `graphics` 和 `input`。
 
 ### 2.2 处理器接口
 
-`ax-plat/src/arch` 规定中断屏蔽、异常向量、处理器本地寄存器、内存屏障和上下文切换契约。`ax-cpu` 提供已有处理器的底层指令，`platforms/arch` 将这些指令接到公共契约。
+`ax-plat/src/arch` 规定中断屏蔽、异常向量、处理器本地寄存器、内存屏障和上下文切换契约。`ax-cpu` 提供已有处理器的底层指令，`platforms/common/axplat-arch` 将这些指令接到公共契约。
 
 任务创建时使用后端提供的内存布局保存寄存器，切换时复用已有存储。启用分页后，描述符编码、页表几何和失效操作需要相互匹配。页表修改必须在相关处理器完成失效后才能回收旧页。使用用户态时用户寄存器优先于内核线程局部存储，具体硬件配置由平台和处理器后端保持一致。
 
 ## 3. 下游扩展
 
-使用已有内核时，从该库的公开入口选择能力。无分页 ArceOS 无需设备树解析、动态驱动框架或虚拟化。StarryOS 的用户态扩展和 Axvisor 的客户机后端还需要各自的专属实现。
+使用已有内核时，从该库的公开入口选择能力。无分页 ArceOS 无需设备树解析、动态驱动框架或虚拟化。Starry 的用户态扩展和 Axvisor 的客户机后端还需要各自的专属实现。
 
 | 参考工程 | 可独立核对的契约 |
 | --- | --- |
-| `platforms/examples/static` | 已支持的处理器后端与外部 ARMv7-A 指令实现 |
-| `platforms/examples/starryos-abi-consumer` | 用户寄存器、系统调用和用户地址访问边界 |
-| `platforms/examples/axvisor-backend` | 客户机后端、生命周期动作和状态快照 |
+| `platforms/static-virt` | 已支持的处理器后端与外部 ARMv7-A 指令实现 |
+| `tests/contracts/starry-abi-consumer` | 用户寄存器、系统调用和用户地址访问边界 |
+| `tests/contracts/axvisor-backend` | 客户机后端、生命周期动作和状态快照 |
 
 接口消费工程用于检查内核导出的类型是否足够。某一指令集上的外部后端编译成功，只证明对应接口能够装配。该指令集上的用户程序或客户机仍需独立启动验证。

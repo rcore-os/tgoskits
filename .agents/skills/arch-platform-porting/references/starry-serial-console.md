@@ -8,9 +8,9 @@
 
 ### 1.1 控制台与登录服务
 
-以 [SerialRegistry::discover](../../../../kernels/starryos/kernel/src/pseudofs/dev/tty/serial.rs) 的绑定记录确认 `/dev/console` 对应的真实 `ttyS<N>`；x86 Ubuntu 场景已验证绑定到 `ttyS0`，其他平台仍按实际选择。内核控制台输出不代表 getty 已启动。
+以 [SerialRegistry::discover](../../../../kernels/starry/src/pseudofs/dev/tty/serial.rs) 的绑定记录确认 `/dev/console` 对应的真实 `ttyS<N>`；x86 Ubuntu 场景已验证绑定到 `ttyS0`，其他平台仍按实际选择。内核控制台输出不代表 getty 已启动。
 
-systemd v255 的 [getty-generator](https://github.com/systemd/systemd/blob/v255/src/getty-generator/getty-generator.c#L248) 从 `/sys/class/tty/console/active` 枚举活动串口。该文件缺失时，这条分支不能发现 `ttyS0`；其他配置仍可能提供 getty，应先查实际单元状态。节点是否存在，同时核对客户机与 Starry 的 [ClassDir](../../../../kernels/starryos/kernel/src/pseudofs/sysfs.rs)。
+systemd v255 的 [getty-generator](https://github.com/systemd/systemd/blob/v255/src/getty-generator/getty-generator.c#L248) 从 `/sys/class/tty/console/active` 枚举活动串口。该文件缺失时，这条分支不能发现 `ttyS0`；其他配置仍可能提供 getty，应先查实际单元状态。节点是否存在，同时核对客户机与 Starry 的 [ClassDir](../../../../kernels/starry/src/pseudofs/sysfs.rs)。
 
 已有串口登录服务时沿用它。只有确认缺少登录入口、`/dev/console` 已绑定目标串口且镜像含原有 `console-getty.service` 时，才可在本次启动参数中追加 `systemd.wants=console-getty.service`。v255 的 [debug-generator](https://github.com/systemd/systemd/blob/v255/src/debug-generator/debug-generator.c#L49) 处理该参数，原 [console-getty.service](https://github.com/systemd/systemd/blob/v255/units/console-getty.service.in) 使用 `/dev/console`。随后从单元状态、日志和登录提示确认结果；这个方案不表示 `/sys/class/tty/console/active` 的缺口已经修复。
 

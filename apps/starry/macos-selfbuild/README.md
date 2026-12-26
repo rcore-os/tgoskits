@@ -1,10 +1,10 @@
-# StarryOS macOS AArch64 Self-Build
+# Starry macOS AArch64 Self-Build
 
-This app reproduces the StarryOS self-build flow on Apple Silicon macOS, with
+This app reproduces the Starry self-build flow on Apple Silicon macOS, with
 validation performed on Apple M3. The flow reuses the existing Starry app
-runner: the host builds an AArch64 StarryOS seed kernel, host-side
+runner: the host builds an AArch64 Starry seed kernel, host-side
 `prebuild.sh` prepares the app overlay, the app runner injects that overlay and
-boots the StarryOS guest with QEMU HVF, and Cargo then runs directly inside the
+boots the Starry guest with QEMU HVF, and Cargo then runs directly inside the
 guest. After the build finishes, `full_self_build.sh` extracts the guest-built
 kernel from the rootfs used by the app runner and boots that kernel again with a
 normal QEMU command for verification.
@@ -19,7 +19,7 @@ as these stages:
 | Stage 1 | `prepare_host_tools.sh` | Prepares macOS host wrappers needed by the AArch64 seed-kernel build. |
 | Stage 2 | `cargo xtask starry app qemu -t macos-selfbuild --arch aarch64` | Uses the existing Starry app runner to build the seed kernel, ensure the rootfs, run `prebuild.sh`, inject the overlay through the internal `rootfs::inject::inject_overlay()` path, and launch QEMU/HVF. |
 | Stage 2 / prebuild | `cargo xtask image resize <ROOTFS> --size-mib 16384` | Host-side `prebuild.sh` grows the rootfs selected by the app runner before overlay injection. |
-| Stage 3 | QEMU/HVF guest Cargo build | After StarryOS boots, `shell_cmd` starts the guest runner, which runs `cargo build` directly inside the guest. |
+| Stage 3 | QEMU/HVF guest Cargo build | After Starry boots, `shell_cmd` starts the guest runner, which runs `cargo build` directly inside the guest. |
 | Stage 4 | `debugfs` artifact extraction | Extracts the guest-built kernel ELF and `.bin` from the app runner rootfs. |
 
 ## Script Roles
@@ -30,7 +30,7 @@ as these stages:
 | `prebuild.sh` | Host-side app-runner prebuild | Runs on the host OS from the app runner. It receives `STARRY_ROOTFS` and `STARRY_OVERLAY_DIR`, resizes the selected rootfs, assembles the overlay, copies the toolchain overlay, archives the current checkout, copies offline Cargo registry cache, and writes the guest runner plus source metadata. It does not inject the overlay or launch QEMU. |
 | `prepare_toolchain_overlay.sh` | Internal/debug script | Downloads and prepares guest Rust/Cargo, Rust source, LLVM/libclang, musl C tools, and Cargo cache. Its output is a filesystem tree, not a rootfs image, and it is invoked by `prebuild.sh` by default. |
 | `prepare_host_tools.sh` | Internal/debug script | Prepares AArch64 musl compiler wrappers and `rust-objcopy` for producing the bootable BIN; axbuild generates the AXBT map. |
-| `guest-selfbuild.sh` | Guest-side script | Runs inside the StarryOS guest to unpack source, write Cargo config, run Cargo, verify the AXBT sidecar map, and copy guest-built kernel artifacts. |
+| `guest-selfbuild.sh` | Guest-side script | Runs inside the Starry guest to unpack source, write Cargo config, run Cargo, verify the AXBT sidecar map, and copy guest-built kernel artifacts. |
 
 The rootfs is selected by axbuild image storage; this app does not maintain a
 separate rootfs copy. In a clean default run, the path is:
@@ -101,7 +101,7 @@ qemu-system-aarch64 \
   -smp 1 \
   -device nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65 \
   -drive id=disk0,if=none,format=raw,file=target/axbuild/rootfs/rootfs-aarch64-alpine.img,file.locking=off \
-  -kernel target/starry-macos-selfbuild/uploaded/starryos-aarch64-unknown-none-softfloat.bin \
+  -kernel target/starry-macos-selfbuild/uploaded/starry-aarch64-unknown-none-softfloat.bin \
   -netdev user,id=net0
 ```
 
@@ -152,7 +152,7 @@ qemu-system-aarch64 \
   -smp 1 \
   -device nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65 \
   -drive id=disk0,if=none,format=raw,file=target/axbuild/rootfs/rootfs-aarch64-alpine.img,file.locking=off \
-  -kernel target/starry-macos-selfbuild/uploaded/starryos-aarch64-unknown-none-softfloat.bin \
+  -kernel target/starry-macos-selfbuild/uploaded/starry-aarch64-unknown-none-softfloat.bin \
   -netdev user,id=net0
 ```
 
@@ -162,4 +162,4 @@ Boot verification of the self-built kernel reached:
 root@starry:~#
 ```
 
-This confirms that the guest-built `.bin` can boot as a normal StarryOS kernel.
+This confirms that the guest-built `.bin` can boot as a normal Starry kernel.

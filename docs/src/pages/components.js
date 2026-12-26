@@ -48,7 +48,7 @@ export default function ComponentsPage() {
           <p className={styles.intro}>按需组合，跨系统复用。</p>
           <p className={styles.heroDescription}>在统一 Cargo workspace 中组织三套系统、共享组件与平台适配，通过 feature 和目标配置装配所需能力。</p>
           <dl className={styles.frameworkSummary}>
-            <div><dt><span aria-hidden="true">01</span>三套系统，各有职责</dt><dd>ArceOS 提供运行时，StarryOS 实现 Linux 兼容，AxVisor 管理虚拟机。共享基础机制，独立维护系统语义。</dd></div>
+            <div><dt><span aria-hidden="true">01</span>三套系统，各有职责</dt><dd>ArceOS 提供运行时，Starry 实现 Linux 兼容，AxVisor 管理虚拟机。共享基础机制，独立维护系统语义。</dd></div>
             <div><dt><span aria-hidden="true">02</span>共享组件，按需组合</dt><dd>调度、内存、驱动、文件、网络与虚拟化按领域维护，由 Cargo feature 和目标配置选择装配。</dd></div>
             <div><dt><span aria-hidden="true">03</span>平台契约，连接硬件</dt><dd>ax-plat 定义契约，axplat-dyn、somehal 与 someboot 接入启动和硬件，支撑四种架构与实体板卡。</dd></div>
           </dl>

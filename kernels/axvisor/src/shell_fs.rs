@@ -333,12 +333,13 @@ fn remove_dir_recursive(path: &str) -> io::Result<()> {
 
 #[cfg(any(test, axtest))]
 mod tests {
-    use super::*;
     use std::{
         ffi::OsString,
         io::{self, ErrorKind},
         time::Duration,
     };
+
+    use super::*;
 
     fn reset_test_dir(path: &str) {
         let _ = remove_path(

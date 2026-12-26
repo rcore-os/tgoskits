@@ -6,10 +6,10 @@ on:
       - main
       - dev
     paths:
-      - "container/Dockerfile"
-      - "container/Dockerfile.axvisor-lvz"
-      - "container/formal-verification/**"
-      - "container/*.sh"
+      - "tools/containers/Dockerfile"
+      - "tools/containers/Dockerfile.axvisor-lvz"
+      - "tools/containers/formal-verification/**"
+      - "tools/containers/*.sh"
       - "apps/starry/hdl-lang/setup-hdl-toolchain.sh"
       - ".github/actions/publish-container/action.yml"
       - ".github/workflows/container-publish.yml"
@@ -55,17 +55,17 @@ jobs:
           token: ""
           filters: |
             base:
-              - "container/Dockerfile"
-              - "container/*.sh"
+              - "tools/containers/Dockerfile"
+              - "tools/containers/*.sh"
               - "apps/starry/hdl-lang/setup-hdl-toolchain.sh"
               - ".github/actions/publish-container/action.yml"
               - ".github/workflows/container-publish.yml"
               - "rust-toolchain.toml"
             axvisor:
-              - "container/Dockerfile.axvisor-lvz"
+              - "tools/containers/Dockerfile.axvisor-lvz"
               - "rust-toolchain.toml"
             formal:
-              - "container/formal-verification/**"
+              - "tools/containers/formal-verification/**"
 
       - name: Resolve publish targets
         id: plan
@@ -153,7 +153,7 @@ jobs:
         uses: ./.github/actions/publish-container
         with:
           image_name: ${{ steps.plan.outputs.base_image }}
-          dockerfile: container/Dockerfile
+          dockerfile: tools/containers/Dockerfile
           cache_scope: container
 
       - name: Publish AxVisor LVZ container image
@@ -161,7 +161,7 @@ jobs:
         uses: ./.github/actions/publish-container
         with:
           image_name: ${{ steps.plan.outputs.axvisor_image }}
-          dockerfile: container/Dockerfile.axvisor-lvz
+          dockerfile: tools/containers/Dockerfile.axvisor-lvz
           cache_scope: container-axvisor-lvz
           build_args: |
             BASE_IMAGE=${{ steps.base.outputs.image_ref || format('{0}:latest', steps.plan.outputs.base_image) }}
@@ -171,7 +171,7 @@ jobs:
         uses: ./.github/actions/publish-container
         with:
           image_name: ${{ steps.plan.outputs.formal_image }}
-          dockerfile: container/formal-verification/Dockerfile
+          dockerfile: tools/containers/formal-verification/Dockerfile
           cache_scope: container-formal-verification
           build_args: |
             BASE_IMAGE=${{ steps.base.outputs.image_ref || format('{0}:latest', steps.plan.outputs.base_image) }}

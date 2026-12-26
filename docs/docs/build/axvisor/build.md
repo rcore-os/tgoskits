@@ -51,5 +51,5 @@ CLI 的 `--vmconfig <PATH>` 可重复，`--vmconfigs` 为兼容别名；非空 C
 cargo xtask axvisor build --arch aarch64
 cargo xtask axvisor build --preset qemu-x86_64
 cargo xtask axvisor build --arch x86_64 \
-  --vmconfig platforms/examples/axplat-dyn/axvisor/configs/vms/qemu/x86_64/linux-smp1.toml
+  --vmconfig platforms/axplat-dyn/boards/qemu-x86_64/axvisor/guests/linux-smp1.toml
 ```

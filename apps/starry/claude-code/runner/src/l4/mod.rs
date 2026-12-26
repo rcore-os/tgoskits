@@ -1,6 +1,6 @@
 //! Level 4 six-dimension cross-platform automated verification suite (`l4`).
 //!
-//! Runs the exact same source and assertions on Standard Linux (golden oracle) and StarryOS:
+//! Runs the exact same source and assertions on Standard Linux (golden oracle) and Starry:
 //! - D1_FS:     File write/read/edit/read (`Write` -> `Read` -> `Edit` -> `Read`) + disk check
 //! - D2_SHELL:  Shell execution & C compilation (`Write` -> `Bash` gcc + run) via `l2::run_l2_checked`
 //! - D3_SEARCH: Code search (`Glob` -> `Grep` -> `Bash` `rg -n`) on seeded multi-dir tree

@@ -1,5 +1,5 @@
 #!/bin/sh
-# run_node_carpet.sh — on-target aggregator for the StarryOS node-lang carpet (#764).
+# run_node_carpet.sh — on-target aggregator for the Starry node-lang carpet (#764).
 #
 # #764 item: `nodejs <!-- v8 engine -->: cjs/esm · kotlin <!-- js --> · type <!-- typescript -->`
 # == the LANGUAGE layer. The on-target gated test is the language/runtime carpet:
@@ -12,15 +12,15 @@
 # documented --help flag, 184 checks) is staged at /usr/bin/node-cli-carpet.sh for
 # manual inspection but is NOT part of the on-target gate: a few CLI options (e.g.
 # --watch) drive kernel process-model features (fork/exec of a child node + fs
-# watch/inotify) that are KNOWN StarryOS gaps (the npm/astro V8-mmap / stack-growsdown
+# watch/inotify) that are KNOWN Starry gaps (the npm/astro V8-mmap / stack-growsdown
 # demand-paging kernel work), NOT the language layer. That CLI surface is fully
-# validated on the host build machine; its StarryOS coverage is tracked separately.
+# validated on the host build machine; its Starry coverage is tracked separately.
 set -u
 
 NODE=/usr/bin/node
 
 # The carpet's global watchdog is a hang detector, not a speed grade. This gate
-# runs inside a TCG-emulated StarryOS guest, where the 367 checks take far longer
+# runs inside a TCG-emulated Starry guest, where the 367 checks take far longer
 # than natively. Measured on riscv64 across two host/QEMU generations:
 #   - QEMU 8.2.2, Node 24.22.3: the carpet process took 43 s;
 #   - QEMU 11.1.1, Node 24.22.3: the whole app run took 161-165 s, with the

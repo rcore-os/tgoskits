@@ -940,8 +940,8 @@ version = "0.9.0"
 dependencies = [
  "ax-alloc",
  "ax-cpumask",
- "ax-display",
  "ax-fs-ng",
+ "ax-graphics",
  "ax-io",
  "ax-lazyinit",
  "ax-log",
@@ -1048,13 +1048,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "ax-display"
-version = "0.7.0"
-dependencies = [
- "ax-graphics",
 ]
 
 [[package]]
@@ -1838,17 +1831,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "axplat-dyn-starryos"
+name = "axplat-dyn-starry"
 version = "0.5.39"
 dependencies = [
- "anyhow",
  "ax-driver",
- "axbuild",
  "axplat-arch",
  "axplat-dyn",
- "clap",
- "starryos",
- "tokio",
+ "starry",
 ]
 
 [[package]]
@@ -2002,7 +1991,6 @@ dependencies = [
  "ax-std",
  "ax-task",
  "ax-time",
- "axbuild",
  "axfs-backends",
  "axfs-ng-vfs",
  "axplat-dyn",
@@ -2010,7 +1998,6 @@ dependencies = [
  "axum",
  "axvm",
  "axvmconfig",
- "clap",
  "cpu-local",
  "futures-util",
  "heapless",
@@ -3784,27 +3771,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "extern-trait"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f0ab10cbaef27c3483262069b23386596bb8e7dffaa1dfa8a30bb280ec8c4fb"
-dependencies = [
- "extern-trait-impl",
- "typeid",
-]
-
-[[package]]
-name = "extern-trait-impl"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f092b2f4f5a147bffe065e36530e12deb1ac666d215be0e68a970a95396ada1"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "fallible-iterator"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4386,7 +4352,7 @@ dependencies = [
  "ax-std",
  "axplat-dyn",
  "kmod-tools",
- "starryos",
+ "starry",
 ]
 
 [[package]]
@@ -5270,15 +5236,7 @@ dependencies = [
  "axplat-dyn",
  "kmod-tools",
  "kprobe",
- "starryos",
-]
-
-[[package]]
-name = "ktest-helper"
-version = "0.1.1"
-dependencies = [
- "crab-usb",
- "log",
+ "starry",
 ]
 
 [[package]]
@@ -8760,52 +8718,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "starry-fatfs"
-version = "0.5.0"
-dependencies = [
- "bitflags 2.13.2",
- "chrono",
- "env_logger",
- "log",
- "tempfile",
-]
-
-[[package]]
-name = "starry-harness-terminal"
-version = "0.1.0"
-dependencies = [
- "tempfile",
-]
-
-[[package]]
-name = "starry-signal"
-version = "0.10.5"
-dependencies = [
- "ax-cpu",
- "ax-runtime",
- "ax-task",
- "bitflags 2.13.2",
- "bytemuck",
- "cfg-if",
- "derive_more",
- "extern-trait",
- "linux-raw-sys",
- "log",
- "starry-vm",
- "strum 0.28.0",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "starry-vm"
-version = "0.6.0"
-dependencies = [
- "bytemuck",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "starryos"
+name = "starry"
 version = "0.12.1"
 dependencies = [
  "alsa-pcm-uapi",
@@ -8814,7 +8727,6 @@ dependencies = [
  "ax-block",
  "ax-cgroup",
  "ax-cpu",
- "ax-display",
  "ax-driver",
  "ax-fs-ng",
  "ax-graphics",
@@ -8856,6 +8768,7 @@ dependencies = [
  "crab-usb",
  "cvi-vdec-uapi",
  "ddebug",
+ "derive_more",
  "dma-api",
  "downcast-rs",
  "event-listener",
@@ -8900,8 +8813,6 @@ dependencies = [
  "slab",
  "some-serial",
  "somehal",
- "starry-signal",
- "starry-vm",
  "static-keys",
  "strum 0.28.0",
  "syscalls",
@@ -8913,6 +8824,24 @@ dependencies = [
  "xmas-elf",
  "zerocopy",
  "zeroize",
+]
+
+[[package]]
+name = "starry-fatfs"
+version = "0.5.0"
+dependencies = [
+ "bitflags 2.13.2",
+ "chrono",
+ "env_logger",
+ "log",
+ "tempfile",
+]
+
+[[package]]
+name = "starry-harness-terminal"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
 ]
 
 [[package]]
@@ -9909,12 +9838,6 @@ name = "typed-path"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e"
-
-[[package]]
-name = "typeid"
-version = "1.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc7d623258602320d5c55d1bc22793b57daff0ec7efc270ea7d55ce1d5f5471c"
 
 [[package]]
 name = "typenum"

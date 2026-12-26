@@ -12,8 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::io::Write;
-use std::{string::String, vec::Vec};
+use std::{io::Write, string::String, vec::Vec};
 
 use super::HISTORY_USAGE;
 

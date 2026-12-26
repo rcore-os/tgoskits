@@ -3,9 +3,9 @@ sidebar_position: 10
 sidebar_label: "K230 NNCase Runtime"
 ---
 
-# StarryOS K230 NNCase Runtime 运行链路
+# Starry K230 NNCase Runtime 运行链路
 
-StarryOS K230 NNCase Runtime 路径用于在 K230 QEMU guest 内加载真实 `yolov8n_320.kmodel`，由 K230 SDK NNCase runtime 生成 KPU command stream，并通过 StarryOS `/dev/kpu` 提交给 QEMU K230 KPU model 执行。该路径验证的是模型加载、runtime command 生成、KPU 设备提交、done/IRQ 和 output tensor 读取的端到端行为。
+Starry K230 NNCase Runtime 路径用于在 K230 QEMU guest 内加载真实 `yolov8n_320.kmodel`，由 K230 SDK NNCase runtime 生成 KPU command stream，并通过 Starry `/dev/kpu` 提交给 QEMU K230 KPU model 执行。该路径验证的是模型加载、runtime command 生成、KPU 设备提交、done/IRQ 和 output tensor 读取的端到端行为。
 
 应用入口位于 `apps/starry/k230-kpu-nncase`。K230 QEMU case 位于 `apps/starry/k230-qemu/qemu-k230/kpu-nncase-runtime`，复用同一份 app 源码、安装同一组 guest 文件，并运行同一个 `/usr/bin/k230-nncase-runtime-demo` wrapper。
 
@@ -15,10 +15,10 @@ runtime 主路径把模型加载、runtime command 生成、Starry 设备 ABI、
 
 ```text
 yolov8n_320.kmodel
-  -> StarryOS 用户态 K230 SDK NNCase interpreter
+  -> Starry 用户态 K230 SDK NNCase interpreter
   -> K230 SDK runtime 生成 KPU command stream
   -> compat shim 把 SDK 设备/MMZ 调用转接到 /dev/kpu
-  -> StarryOS KpuDevice ioctl/mmap
+  -> Starry KpuDevice ioctl/mmap
   -> QEMU K230 KPU model
   -> done/IRQ、output tensor hash 和 stats
 ```
@@ -35,7 +35,7 @@ yolov8n_320.kmodel
 
 ## 2. 代码与资源组成
 
-K230 NNCase runtime 路径横跨 app、QEMU case、Starry devfs、portable KPU driver crate 和 K230 DTB。用户态 compat 层和 `/dev/kpu` ABI 必须和 `drivers/npu/k230-kpu`、`kernels/starryos/kernel/src/pseudofs/dev/kpu.rs` 保持一致。
+K230 NNCase runtime 路径横跨 app、QEMU case、Starry devfs、portable KPU driver crate 和 K230 DTB。用户态 compat 层和 `/dev/kpu` ABI 必须和 `drivers/npu/k230-kpu`、`kernels/starry/src/pseudofs/dev/kpu.rs` 保持一致。
 
 ### 2.1 源码入口
 
@@ -53,8 +53,8 @@ K230 NNCase runtime 路径横跨 app、QEMU case、Starry devfs、portable KPU d
 | `apps/starry/k230-kpu-nncase/c/src/run-nncase-runtime-demo.sh` | guest 内顺序运行两个 demo 并打印总 PASS |
 | `apps/starry/k230-qemu/qemu-k230/kpu-nncase-runtime/` | 迁移后的 K230 QEMU case wrapper |
 | `drivers/npu/k230-kpu/src/lib.rs` | KPU 寄存器、ioctl、mmap offset 和 UAPI 常量 |
-| `kernels/starryos/kernel/src/pseudofs/dev/kpu.rs` | Starry devfs `/dev/kpu` 和 `/dev/kpu0` 实现 |
-| `platforms/examples/axplat-dyn/starryos/configs/board/k230-canmv.dts` | K230 KPU FDT 节点和 runtime scratch reserved-memory |
+| `kernels/starry/src/pseudofs/dev/kpu.rs` | Starry devfs `/dev/kpu` 和 `/dev/kpu0` 实现 |
+| `platforms/axplat-dyn/boards/k230-canmv/hardware/k230-canmv.dts` | K230 KPU FDT 节点和 runtime scratch reserved-memory |
 
 这些文件共同定义 guest 设备可见性、用户态 command 提交流程、rootfs 安装内容和 K230 QEMU 启动入口。任何一处改变，都应同步检查 compat shim 常量、`KPU_MMAP_*` offset 和对应 QEMU 配置。
 
@@ -80,7 +80,7 @@ apps/starry/k230-kpu-nncase/c/assets/bin/
 
 ## 3. Starry 设备语义
 
-K230 KPU 用户态接口由 `KpuDevice` 注册到 Starry devfs。启用 `k230-kpu` feature 时，StarryOS 在 `/dev` 下注册 `/dev/kpu` 和 `/dev/kpu0` 两个名字，它们指向同一个 `KpuDevice` 实例和同一个 character device id `240:1`。
+K230 KPU 用户态接口由 `KpuDevice` 注册到 Starry devfs。启用 `k230-kpu` feature 时，Starry 在 `/dev` 下注册 `/dev/kpu` 和 `/dev/kpu0` 两个名字，它们指向同一个 `KpuDevice` 实例和同一个 character device id `240:1`。
 
 ### 3.1 设备探测
 
@@ -107,7 +107,7 @@ kpu: kpu@80400000 {
 
 ### 3.2 ioctl 接口
 
-UAPI 常量定义在 `drivers/npu/k230-kpu/src/lib.rs`，当前值是手写稳定值，不是 Linux `_IOC()` 宏编码。`kernels/starryos/kernel/src/pseudofs/dev/kpu.rs` 在 `DeviceOps::ioctl()` 中按这些值分派到 `Kpu::status()`、`Kpu::run_command()`、`Kpu::wait_done()` 和 `copy_to_user()` 等实现。
+UAPI 常量定义在 `drivers/npu/k230-kpu/src/lib.rs`，当前值是手写稳定值，不是 Linux `_IOC()` 宏编码。`kernels/starry/src/pseudofs/dev/kpu.rs` 在 `DeviceOps::ioctl()` 中按这些值分派到 `Kpu::status()`、`Kpu::run_command()`、`Kpu::wait_done()` 和 `copy_to_user()` 等实现。
 
 | ioctl | 值 | 参数 | 作用 |
 | --- | ---: | --- | --- |
@@ -143,7 +143,7 @@ struct k230_kpu_command_range {
 | `0x5000` | `0x10500000` | `0xb00000` | runtime direct input/output |
 | `0x6000` | `0x3c000000` | `0x4000000` | runtime MMZ DDR bump allocator |
 
-这些物理区间在 `k230-canmv.dts` 的 `reserved-memory` 中声明为 `no-map`。StarryOS 内核不会把它们当普通 RAM 交给页分配器；用户态通过 `/dev/kpu` 显式映射后，才把它们交给 SDK runtime 或 demo 程序使用。
+这些物理区间在 `k230-canmv.dts` 的 `reserved-memory` 中声明为 `no-map`。Starry 内核不会把它们当普通 RAM 交给页分配器；用户态通过 `/dev/kpu` 显式映射后，才把它们交给 SDK runtime 或 demo 程序使用。
 
 ## 4. SDK 兼容层
 
@@ -163,7 +163,7 @@ struct k230_kpu_command_range {
 -Wl,--wrap=ioctl
 ```
 
-这些 wrapper 只存在于 demo 二进制内部，不会改变 StarryOS 内核 ABI。内核侧仍然只暴露 `/dev/kpu`，不会伪造 `/dev/gnne_device`、`/dev/ai_2d_device` 或通用 `/dev/mem`。
+这些 wrapper 只存在于 demo 二进制内部，不会改变 Starry 内核 ABI。内核侧仍然只暴露 `/dev/kpu`，不会伪造 `/dev/gnne_device`、`/dev/ai_2d_device` 或通用 `/dev/mem`。
 
 ### 4.2 兼容动作
 
@@ -171,7 +171,7 @@ compat 层的核心状态包括 fake fd、runtime window 表、MMZ bump allocati
 
 | SDK 行为 | compat 处理 |
 | --- | --- |
-| 打开 `/dev/gnne_device`、`/dev/ai_2d_device`、`/dev/mem` | 返回进程内 fake fd，不要求 StarryOS 真有这些节点 |
+| 打开 `/dev/gnne_device`、`/dev/ai_2d_device`、`/dev/mem` | 返回进程内 fake fd，不要求 Starry 真有这些节点 |
 | `mmap` fake GNNE/AI2D fd | 映射 `/dev/kpu` CFG window |
 | `mmap` fake `/dev/mem` | 按传入物理 offset 找 runtime window，再转成 `/dev/kpu` mmap |
 | `kd_mpi_sys_mmz_alloc_cached()` | 在 `KPU_RUNTIME_DDR_PADDR` 对应 64 MiB window 内 bump 分配 |
@@ -304,7 +304,7 @@ target/official-k230/k230-sdk-src/
 
 ## 7. 二进制构建
 
-guest demo 二进制推荐由仓库内脚本生成。脚本会把 StarryOS dev image 中的 RISC-V Linux musl sysroot 复制到 Docker volume，再进入 Kendryte SDK container 构建两个静态链接的 guest ELF。
+guest demo 二进制推荐由仓库内脚本生成。脚本会把 Starry dev image 中的 RISC-V Linux musl sysroot 复制到 Docker volume，再进入 Kendryte SDK container 构建两个静态链接的 guest ELF。
 
 ```sh
 bash apps/starry/k230-kpu-nncase/c/tools/build-nncase-runtime-binaries.sh
@@ -313,7 +313,7 @@ bash apps/starry/k230-kpu-nncase/c/tools/build-nncase-runtime-binaries.sh
 该脚本的构建步骤和输出位置由 `apps/starry/k230-kpu-nncase/c/tools/build-nncase-runtime-binaries.sh` 固定，主要用于保证 CMake、SDK toolchain 和 Linux musl sysroot 在不同机器上能找到同一套输入。
 
 1. 从当前 worktree 向上查找 `target/official-k230/k230-sdk-src`。
-2. 使用 `starryos-dev:ubuntu-qemu11.1.1` 把 `/opt/riscv64-linux-musl-cross` 复制到 Docker volume `tgoskits-riscv64-linux-musl-cross`。
+2. 使用 `starry-dev:ubuntu-qemu11.1.1` 把 `/opt/riscv64-linux-musl-cross` 复制到 Docker volume `tgoskits-riscv64-linux-musl-cross`。
 3. 进入 `ghcr.io/kendryte/k230_sdk:latest` amd64 容器。
 4. 调用 CMake，并显式设置 SDK C++ compiler 与 Linux musl sysroot。
 5. 静态链接 K230 SDK NNCase runtime、`rvv`、JPEG decode、K230 SDK C++ runtime、Linux musl libc、libgcc、libatomic 等库。
@@ -394,7 +394,7 @@ PATH="$PWD/target/qemu-k230-docker-build:$PATH" \
 -machine k230
 -smp 2
 -m 2G
--dtb platforms/examples/axplat-dyn/starryos/configs/board/k230-canmv.dtb
+-dtb platforms/axplat-dyn/boards/k230-canmv/hardware/k230-canmv.dtb
 -drive if=sd,format=raw,file=target/axbuild/rootfs/rootfs-riscv64-alpine.img
 timeout = 300
 
@@ -416,7 +416,7 @@ PATH="$PWD/target/qemu-k230-docker-build:$PATH" \
 
 ### 10.3 演示脚本
 
-`apps/starry/k230-kpu-nncase/demo-teacher.sh` 提供流式日志演示入口。脚本默认会在需要时进入 `starryos-dev:ubuntu-qemu11.1.1` Docker 环境，流式打印完整 QEMU/Cargo 输出，并保存 `target/k230-kpu-demo/teacher-nncase-runtime.log`。
+`apps/starry/k230-kpu-nncase/demo-teacher.sh` 提供流式日志演示入口。脚本默认会在需要时进入 `starry-dev:ubuntu-qemu11.1.1` Docker 环境，流式打印完整 QEMU/Cargo 输出，并保存 `target/k230-kpu-demo/teacher-nncase-runtime.log`。
 
 ```sh
 bash apps/starry/k230-kpu-nncase/demo-teacher.sh

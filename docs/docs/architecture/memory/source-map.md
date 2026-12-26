@@ -13,23 +13,23 @@ sidebar_label: "源码结构"
 
 ### 1.1 公共组件
 
-下表中的组件维护跨 ArceOS、StarryOS 和 Axvisor 共享的不变量。普通消费者只应依赖公共入口，不应直接访问 Buddy 或 Slab 的内部结构。
+下表中的组件维护跨 ArceOS、Starry 和 Axvisor 共享的不变量。普通消费者只应依赖公共入口，不应直接访问 Buddy 或 Slab 的内部结构。
 
 | 源码目录 | Crate 或模块 | 负责的事实 | 主要入口 |
 | --- | --- | --- | --- |
-| `memory/memory_addr/` | `ax-memory-addr` | 主机物理地址、虚拟地址、区间和页对齐 | `PhysAddr`、`VirtAddr`、`AddrRange` |
-| `components/kernutil/src/memory.rs` | `kernutil::memory` | 启动内存描述符类型与区间覆盖判定 | `MemoryDescriptor`、`MemoryType`、`RangeOp`（`overwritable()`/`mergeable()`） |
-| `memory/ranges-ext/src/lib.rs` | `ranges-ext` | 固定容量区间容器的合并与冲突处理 | `VecOp::merge_add()`、`RangeError` |
-| `memory/ax-alloc/` | `ax-alloc` | 运行时页、内核堆、全局分配器和统计 | `global_init()`、`allocate_pages(PageRequest)`、`OwnedPages` |
-| `memory/buddy-slab-allocator/` | `buddy-slab-allocator` | 多段 Buddy 与每 CPU Slab 算法 | `GlobalAllocator`，仅供 `ax-alloc` 集成 |
-| `memory/page-table-generic/` | `page-table-generic` | 无架构选择的递归页表遍历和页帧契约 | `FrameAllocator`、`TableMeta`、`PageTable` |
-| `components/ax-cpu/src/paging.rs`、`src/{aarch64,riscv,x86_64,loongarch64}/paging.rs` | `axcpu` | 主机页表项、几何常量和本 CPU 失效 | `MappingFlags`、`ArchPagingMeta`、`A64Pte`/`Rv64Pte`/`X64Pte`/`La64Pte` |
-| `virtualization/axvm/src/arch/*/` | `axvm` | 客户机第二阶段页表项、几何和失效 | `NestedPageTable`、`GenericNestedPageTable` |
-| `platforms/someboot/src/arch/*/paging*` | `someboot` | 启动页表项、几何和启用流程 | 架构 boot table adapter |
-| `memory/memory_set/` | `ax-memory-set` | 虚拟内存区域集合和直接 backend 操作 | `MemorySet`、`MemoryArea`、`MappingBackend` |
-| `kernels/starryos/kernel/src/mm/` | Starry kernel mm | Linux 兼容 MM 生命周期、persistent VMA、页对象/rmap、事务、缺页和 syscall 接线 | `MmHandle`、`VmaMap`、`MappingOperation`、`PageObject`、`MutationReceipt`、`ProcessVmStat` |
-| `memory/dma-api/` | `dma-api` | DMA 设备约束和资源所有权 | `DeviceDma`、`DmaAllocation`、`StreamingMap` |
-| `memory/mmio-api/` | `mmio-api` | 内存映射输入输出能力和易失性访问 | `Mmio`、`MmioRaw`、`MmioOp` |
+| `components/memory/memory_addr/` | `ax-memory-addr` | 主机物理地址、虚拟地址、区间和页对齐 | `PhysAddr`、`VirtAddr`、`AddrRange` |
+| `components/base/kernutil/src/memory.rs` | `kernutil::memory` | 启动内存描述符类型与区间覆盖判定 | `MemoryDescriptor`、`MemoryType`、`RangeOp`（`overwritable()`/`mergeable()`） |
+| `components/memory/ranges-ext/src/lib.rs` | `ranges-ext` | 固定容量区间容器的合并与冲突处理 | `VecOp::merge_add()`、`RangeError` |
+| `components/memory/ax-alloc/` | `ax-alloc` | 运行时页、内核堆、全局分配器和统计 | `global_init()`、`allocate_pages(PageRequest)`、`OwnedPages` |
+| `components/memory/buddy-slab-allocator/` | `buddy-slab-allocator` | 多段 Buddy 与每 CPU Slab 算法 | `GlobalAllocator`，仅供 `ax-alloc` 集成 |
+| `components/memory/page-table-generic/` | `page-table-generic` | 无架构选择的递归页表遍历和页帧契约 | `FrameAllocator`、`TableMeta`、`PageTable` |
+| `components/arch/ax-cpu/src/paging.rs`、`src/{aarch64,riscv,x86_64,loongarch64}/paging.rs` | `axcpu` | 主机页表项、几何常量和本 CPU 失效 | `MappingFlags`、`ArchPagingMeta`、`A64Pte`/`Rv64Pte`/`X64Pte`/`La64Pte` |
+| `components/virtualization/axvm/src/arch/*/` | `axvm` | 客户机第二阶段页表项、几何和失效 | `NestedPageTable`、`GenericNestedPageTable` |
+| `boot/someboot/src/arch/*/paging*` | `someboot` | 启动页表项、几何和启用流程 | 架构 boot table adapter |
+| `components/memory/memory_set/` | `ax-memory-set` | 虚拟内存区域集合和直接 backend 操作 | `MemorySet`、`MemoryArea`、`MappingBackend` |
+| `kernels/starry/src/mm/` | Starry kernel mm | Linux 兼容 MM 生命周期、persistent VMA、页对象/rmap、事务、缺页和 syscall 接线 | `MmHandle`、`VmaMap`、`MappingOperation`、`PageObject`、`MutationReceipt`、`ProcessVmStat` |
+| `components/memory/dma-api/` | `dma-api` | DMA 设备约束和资源所有权 | `DeviceDma`、`DmaAllocation`、`StreamingMap` |
+| `components/memory/mmio-api/` | `mmio-api` | 内存映射输入输出能力和易失性访问 | `Mmio`、`MmioRaw`、`MmioOp` |
 
 `buddy-slab-allocator` 是算法实现，不是第二个公共分配入口。若新消费者需要页，应扩展 `ax-alloc` 的类型化接口；若页表需要不同来源，应实现 `FrameAllocator`，而不是让页表 crate 反向依赖操作系统。
 
@@ -39,19 +39,19 @@ sidebar_label: "源码结构"
 
 | 源码目录 | 所属路径 | 主要职责 |
 | --- | --- | --- |
-| `platforms/someboot/src/fdt/memory.rs` | 动态设备树启动 | 收集全部 RAM bank、reservation block 和 `/reserved-memory` |
-| `platforms/someboot/src/source/efi/memmap/mod.rs` | UEFI 启动 | 归一描述符的所有权与映射属性，保留 `FirmwareRuntime` 区间 |
-| `platforms/someboot/src/mem/` | 早期启动 | 选择线性分配区、分配启动对象、发布最终内存图 |
+| `boot/someboot/src/fdt/memory.rs` | 动态设备树启动 | 收集全部 RAM bank、reservation block 和 `/reserved-memory` |
+| `boot/someboot/src/source/efi/memmap/mod.rs` | UEFI 启动 | 归一描述符的所有权与映射属性，保留 `FirmwareRuntime` 区间 |
+| `boot/someboot/src/mem/` | 早期启动 | 选择线性分配区、分配启动对象、发布最终内存图 |
 | `platforms/axplat-dyn/src/mem.rs` | 动态平台 | 把启动描述符转换为固定容量平台内存区 |
-| `components/ax-plat/src/mem.rs` | 平台内存契约 | 发布带有所有权和映射属性的物理内存清单 |
-| `components/ax-runtime/src/lib.rs` | ArceOS 运行时 | 初始化第一个 Buddy section，并加入其余不连续内存段 |
-| `memory/ax-mm/` | ArceOS 策略 | 内核和用户第一阶段地址空间、线性映射与按需分配后端 |
-| `kernels/starryos/kernel/src/mm/` | StarryOS 接线 | Linux 虚拟内存区域后端、文件系统、页缓存、系统调用和信号转换 |
-| `virtualization/axaddrspace/` | Axvisor 策略 | 客户机物理地址空间、客户机 RAM 和第二阶段映射 |
-| `components/axklib/src/dma.rs` | DMA 平台适配 | 把 `DeviceDma` 接到页分配、地址转换和缓存维护 |
-| `components/axklib/src/mmio.rs` | MMIO 平台适配 | 把设备寄存器窗口接到内核地址空间映射能力 |
+| `components/platform/ax-plat/src/mem.rs` | 平台内存契约 | 发布带有所有权和映射属性的物理内存清单 |
+| `components/runtime/ax-runtime/src/lib.rs` | ArceOS 运行时 | 初始化第一个 Buddy section，并加入其余不连续内存段 |
+| `components/memory/ax-mm/` | ArceOS 策略 | 内核和用户第一阶段地址空间、线性映射与按需分配后端 |
+| `kernels/starry/src/mm/` | Starry 接线 | Linux 虚拟内存区域后端、文件系统、页缓存、系统调用和信号转换 |
+| `components/virtualization/axaddrspace/` | Axvisor 策略 | 客户机物理地址空间、客户机 RAM 和第二阶段映射 |
+| `components/base/axklib/src/dma.rs` | DMA 平台适配 | 把 `DeviceDma` 接到页分配、地址转换和缓存维护 |
+| `components/base/axklib/src/mmio.rs` | MMIO 平台适配 | 把设备寄存器窗口接到内核地址空间映射能力 |
 
-StarryOS 的 Linux 语义留在 Starry kernel `mm/`、syscall 和 procfs 接线中，Axvisor 的客户机策略留在 `axaddrspace`。二者都可使用相同页表机制和物理页入口，但不会共享同一个虚拟内存策略对象。
+Starry 的 Linux 语义留在 Starry kernel `mm/`、syscall 和 procfs 接线中，Axvisor 的客户机策略留在 `axaddrspace`。二者都可使用相同页表机制和物理页入口，但不会共享同一个虚拟内存策略对象。
 
 ## 2. 依赖方向
 
@@ -67,16 +67,16 @@ StarryOS 的 Linux 语义留在 Starry kernel `mm/`、syscall 和 procfs 接线�
 
 ### 2.2 禁止的反向依赖
 
-反向依赖会制造第二份资源入口，或把 StarryOS、Axvisor 和驱动策略泄漏到可复用机制层。下表给出禁止方向、具体风险和应当使用的能力边界，新增依赖时需要逐项核对。
+反向依赖会制造第二份资源入口，或把 Starry、Axvisor 和驱动策略泄漏到可复用机制层。下表给出禁止方向、具体风险和应当使用的能力边界，新增依赖时需要逐项核对。
 
 | 禁止方向 | 原因 | 正确边界 |
 | --- | --- | --- |
 | `page-table-generic` 或 `axcpu → ax-alloc` | 启动页表尚不能使用运行时 allocator，CPU 层也不应选择系统 allocator | 上层实现 `FrameAllocator` |
 | `buddy-slab-allocator → ax-alloc` | 算法层不应知道公共用途和统计 | `ax-alloc` 包装算法层 |
-| 公共机制 crate → Starry kernel/VFS/task | 可复用机制不能依赖操作系统对象 | Starry 专属文件、COW 和 proc 策略留在 `kernels/starryos/kernel/src/mm` |
+| 公共机制 crate → Starry kernel/VFS/task | 可复用机制不能依赖操作系统对象 | Starry 专属文件、COW 和 proc 策略留在 `kernels/starry/src/mm` |
 | `dma-api → ax-alloc` | 设备能力接口不能选择全局 allocator | `axklib::dma` 或 OS adapter 实现 `DeviceDma` |
 | 驱动 → `ax-mm::iomap()` | 驱动不应绑定某个操作系统地址空间 | 驱动依赖 `mmio-api` |
-| ArceOS/StarryOS → Buddy 内部类型 | 绕过公共统计、zone 和所有权 | 只调用 `ax-alloc` |
+| ArceOS/Starry → Buddy 内部类型 | 绕过公共统计、zone 和所有权 | 只调用 `ax-alloc` |
 
 这些反向依赖即使能够编译，也会把 allocator、操作系统策略或设备生命周期绑定到错误层级；审查依赖树时应将它们视为边界退化，而不是普通重构差异。
 

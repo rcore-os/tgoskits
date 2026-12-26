@@ -5,21 +5,20 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-
-use anyhow::{Result, bail};
-use ax_runtime::RuntimeResult;
-use ax_std::os::arceos::sync::RawSpinLock;
-use axvm::{PollableDeviceOps, SerialBackend, SerialBackendFactory, VMId, VmStatus};
 use core::{
     ops::Bound::{Excluded, Unbounded},
     sync::atomic::{AtomicBool, Ordering},
 };
-use log::warn;
 use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use super::host::{notify_serial_worker, submit_host_bytes};
-
+use anyhow::{Result, bail};
+use ax_runtime::RuntimeResult;
+use ax_std::os::arceos::sync::RawSpinLock;
 use axvisor::console_mux::{GuestOutputMux, HostLogBacklog};
+use axvm::{PollableDeviceOps, SerialBackend, SerialBackendFactory, VMId, VmStatus};
+use log::warn;
+
+use super::host::{notify_serial_worker, submit_host_bytes};
 
 const CTRL_X: u8 = 0x18;
 const INPUT_QUEUE_CAPACITY: usize = 4096;

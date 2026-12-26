@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runs only inside the disposable StarryOS guest.
+# Runs only inside the disposable Starry guest.
 set -eu
 umask 077
 lib=/usr/libexec/codex-cli

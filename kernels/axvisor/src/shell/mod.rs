@@ -12,11 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::io::prelude::*;
-use std::string::{String, ToString};
-
 #[cfg(feature = "web")]
 use core::cell::Cell;
+use std::{
+    io::prelude::*,
+    string::{String, ToString},
+};
 
 #[cfg(feature = "web")]
 std::thread_local! {
@@ -77,10 +78,12 @@ mod completion;
 
 use completion::complete_line;
 
-use crate::guest_console::ConsoleInputEvent;
-use crate::shell::command::{
-    CommandHistory, handle_builtin_commands, print_prompt, prompt_string, redraw_line,
-    run_cmd_bytes,
+use crate::{
+    guest_console::ConsoleInputEvent,
+    shell::command::{
+        CommandHistory, handle_builtin_commands, print_prompt, prompt_string, redraw_line,
+        run_cmd_bytes,
+    },
 };
 
 const LF: u8 = b'\n';

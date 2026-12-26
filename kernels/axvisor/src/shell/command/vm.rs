@@ -22,13 +22,13 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs::read_to_string,
     string::{String, ToString},
     vec::Vec,
 };
 
 use anyhow::Context;
 use axvm::{RunRetirement, VmSnapshot, VmStatus, VmVcpuState};
-use std::fs::read_to_string;
 
 use crate::shell::command::{CommandNode, FlagDef, OptionDef, ParsedCommand};
 
@@ -620,14 +620,16 @@ fn delete_vm_by_id(vm_id: usize, force: bool, keep_data: bool) -> anyhow::Result
         VmStatus::Running => {
             anyhow::ensure!(
                 force,
-                "VM[{vm_id}] is currently running\n  Use 'vm stop {vm_id}' first, or use '--force' to force delete"
+                "VM[{vm_id}] is currently running\n  Use 'vm stop {vm_id}' first, or use \
+                 '--force' to force delete"
             );
             println!("⚠ Force deleting running VM[{vm_id}]...");
         }
         VmStatus::Stopping => {
             anyhow::ensure!(
                 force,
-                "VM[{vm_id}] is currently stopping\n  Wait for it to stop completely, or use '--force' to force delete"
+                "VM[{vm_id}] is currently stopping\n  Wait for it to stop completely, or use \
+                 '--force' to force delete"
             );
             println!("⚠ Force deleting stopping VM[{vm_id}]...");
         }

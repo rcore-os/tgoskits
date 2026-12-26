@@ -1,4 +1,4 @@
-# StarryOS 挂载兼容性验证记录
+# Starry 挂载兼容性验证记录
 
 ## 1. 基线与编号
 
@@ -12,7 +12,7 @@ Linux 基准为本地固定的 Linux 7.1，提交 `8cd9520d35a6c38db6567e97dd93b
 
 以下表格记录逐入口的支持范围和验收缺口。`无法确认` 表示本行全部入口、参数组合、错误优先级或架构证据尚不充分；相关整体功能用例通过不自动证明这一整行都兼容。执行记录只计已经结束的命令，静态复核、主机标准库测试和编译检查分别记录。
 
-当前系统用例以 `test-suit/starryos/qemu/standard/system/` 为根目录。原传播、绑定继承和 tmpfs 归属场景集中到 `fs/test-remount-flags`，对应 `src/propagation.c`、`src/bind_inheritance.c` 和 `src/tmpfs_ownership.c`。原挂载属性用例 `fs/mount-setattr` 已在 syscall 测试迁移中退出；下表涉及该用例的运行记录均为历史证据，不表示当前仍有该入口。未核实的参数与架构仍按表中缺口处理。
+当前系统用例以 `tests/system/starry/qemu/standard/system/` 为根目录。原传播、绑定继承和 tmpfs 归属场景集中到 `fs/test-remount-flags`，对应 `src/propagation.c`、`src/bind_inheritance.c` 和 `src/tmpfs_ownership.c`。原挂载属性用例 `fs/mount-setattr` 已在 syscall 测试迁移中退出；下表涉及该用例的运行记录均为历史证据，不表示当前仍有该入口。未核实的参数与架构仍按表中缺口处理。
 
 ## 2. 逐入口记录
 
@@ -22,7 +22,7 @@ Linux 基准为本地固定的 Linux 7.1，提交 `8cd9520d35a6c38db6567e97dd93b
 
 这些行区分挂载命名空间的管理权限、PID 命名空间的归属和路径引用的寿命。跨所有者复制时，挂载对象自身保存传播关系和继承限制。
 
-| 系统调用/编号 | Linux 基准与稳定链接 | Linux 可观察语义 | StarryOS 入口与调用链 | 实现结论 | 测试与证据 |
+| 系统调用/编号 | Linux 基准与稳定链接 | Linux 可观察语义 | Starry 入口与调用链 | 实现结论 | 测试与证据 |
 | --- | --- | --- | --- | --- | --- |
 | clone(CLONE_NEWNS；同 owner) / g:220；x86_64:56 | [Linux 7.1 `fs/namespace.c`](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/fs/namespace.c#L4228) | 复制挂载树，保留原 peer/master、属性锁与子挂载边界锁；复制根不携带 MNT_LOCKED。 | sys_clone→共同 CloneArgs→unshare_mount_namespace(Preserve)→FsContext clone→MountNamespace/Mountpoint 本体。 | 无法确认 | 3a0540e2 / x86_64 KVM：test-vfs-ownership、test-mount-propagation 退出0；整体用例通过不证明本行全部参数/架构。需核对的入口覆盖：test-remount-flags（传播）；test-remount-flags（tmpfs 归属）；此 syscall 参数组合须单独确认；未附本入口最终系统级结果 |
 | clone(CLONE_NEWUSER+CLONE_NEWNS) / g:220；x86_64:56 | [Linux 7.1 `fs/namespace.c`](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/fs/namespace.c#L4258) | 用所选新 userns 作为 owner；CL_SLAVE 接收源传播且不回传；lock_mnt_tree 冻结继承属性/非根边界。 | sys_clone→child_cred 选定 owner→SlaveAndLock→MountOwnerScope/每 mount 的 MountLocks；删除 e768 inherited 名单。 | 无法确认 | 3a0540e2 / x86_64 KVM：test-mount-propagation、test-nixpkgs-first-divergence 退出0；整体用例通过不证明本行全部参数/架构。需核对的入口覆盖：test-remount-flags（传播）；test-nixpkgs-first-divergence；该入口的跨 owner 证据；未附本入口最终系统级结果 |
@@ -44,7 +44,7 @@ Linux 基准为本地固定的 Linux 7.1，提交 `8cd9520d35a6c38db6567e97dd93b
 
 创建权限与共享实例管理权限已拆开。context owner 由实际 factory 捕获，instance owner 保存到 FilesystemMountState 扩展；共享 sysfs 的实例管理 owner 仍属于初始 userns。
 
-| 系统调用/编号 | Linux 基准与稳定链接 | Linux 可观察语义 | StarryOS 入口与调用链 | 实现结论 | 测试与证据 |
+| 系统调用/编号 | Linux 基准与稳定链接 | Linux 可观察语义 | Starry 入口与调用链 | 实现结论 | 测试与证据 |
 | --- | --- | --- | --- | --- | --- |
 | fsopen(tmpfs/ramfs/devpts) / g:430；x86_64:430 | [Linux 7.1 `fs/fs_context.c`](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/fs/fs_context.c#L282) | 新 context 捕获创建者 userns；新的实例以后保留此 owner。 | sys_fsopen→may_mount(current mntns owner)→registry.create_context→StarryMountContext::local→StarryMountContext(context_owner=instance_owner)；MemoryMount/DevPtsMount | 无法确认 | 需核对的入口覆盖：fsopen 对应类型的 owner/context fd 交接用例；未附本入口最终系统级结果 |
 | fsopen(proc) / g:430；x86_64:430 | [Linux 7.1 `fs/proc/root.c`](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/fs/proc/root.c#L330) | context 捕获 active PID namespace，并使用该 PID namespace 的 userns。 | sys_fsopen→may_mount(current mntns owner)→registry.create_context→NamespaceMount::Proc(pid_ns)→StarryMountContext::new(pid_ns.owner,pid_ns.owner) | 无法确认 | 需核对的入口覆盖：fsopen 对应类型的 owner/context fd 交接用例；未附本入口最终系统级结果 |
@@ -65,7 +65,7 @@ Linux 基准为本地固定的 Linux 7.1，提交 `8cd9520d35a6c38db6567e97dd93b
 
 `Mountpoint` 保存挂载边界锁和属性锁。`FilesystemMountState` 保存实例归属、重配置互斥锁和共享写策略。`reserve_namespace_write()` 在当前挂载与共享实例上预留目录写入。已有预留时，`reconfigure_mount()` 在进入后端前返回 `ResourceBusy`。反向次序下，写入方看到 `reconfiguring` 也返回 `ResourceBusy`。单个挂载的本地只读限制只与该挂载上的写入冲突。
 
-| 系统调用/编号 | Linux 基准与稳定链接 | Linux 可观察语义 | StarryOS 入口与调用链 | 实现结论 | 测试与证据 |
+| 系统调用/编号 | Linux 基准与稳定链接 | Linux 可观察语义 | Starry 入口与调用链 | 实现结论 | 测试与证据 |
 | --- | --- | --- | --- | --- | --- |
 | mount(新 tmpfs) / g:40；x86_64:165 | [Linux 7.1 `mm/shmem.c`](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/mm/shmem.c#L5357) | 本地新实例可由其 userns owner 创建，root/选项依所捕获身份。 | sys_mount→may_mount→context_owner→has_cap_in→MemoryMount::tmpfs→StarryMountContext::local→FsAuthority | 无法确认 | 3a0540e2 / x86_64 KVM：test-vfs-ownership 退出0；整体用例通过不证明本行全部参数/架构。需核对的入口覆盖：test-remount-flags（tmpfs 归属）；tmpfs mount/umount；未附本入口最终系统级结果 |
 | mount(新 ramfs) / g:40；x86_64:165 | [Linux 7.1 `fs/ramfs/inode.c`](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/fs/ramfs/inode.c#L322) | userns 可创建独立 ramfs；不能修改已有其他 owner 的共享实例。 | sys_mount→may_mount→context_owner→has_cap_in→MemoryMount::ramfs→StarryMountContext::local→新 Filesystem 状态 | 无法确认 | 需核对的入口覆盖：ramfs 直接挂载与重配授权；未附本入口最终系统级结果 |
@@ -100,7 +100,7 @@ Linux 基准为本地固定的 Linux 7.1，提交 `8cd9520d35a6c38db6567e97dd93b
 
 普通 `Location` 持有目录项和当前挂载。`MountUseGuard` 另计正常卸载所需的活动使用数。只有连续锁定的挂载边才使二者通过 `_locked_root` 额外持有锁定子树的顶层挂载。普通绑定挂载的路径不保留父树。overlay 私有路径和 loop 数据句柄分别保存所需的后备资源。
 
-| 系统调用/编号 | Linux 基准与稳定链接 | Linux 可观察语义 | StarryOS 入口与调用链 | 实现结论 | 测试与证据 |
+| 系统调用/编号 | Linux 基准与稳定链接 | Linux 可观察语义 | Starry 入口与调用链 | 实现结论 | 测试与证据 |
 | --- | --- | --- | --- | --- | --- |
 | open(路径/字符块设备) / g:—；x86_64:2 | [Linux 7.1 `fs/open.c`](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/fs/open.c#L1374) | 打开的路径应持有资源；intrinsic NODEV 与 mount NODEV 都约束设备打开。 | sys_open→OpenOptions→effective_mount_flags，FileBackend/Directory 持有 Location。 | 无法确认 | 需核对的入口覆盖：open/device 与 lazy detach 后打开句柄；未附本入口最终系统级结果 |
 | openat(dirfd/O_PATH/设备) / g:56；x86_64:257 | [Linux 7.1 `fs/open.c`](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/fs/open.c#L1381) | dirfd保持路径资源；O_PATH 不自动获得 detached attach 权限；设备打开遵守有效限制。 | sys_openat→OpenOptions→File/Directory，设备打开检查挂载与文件系统的有效限制。 | 无法确认 | 需核对的入口覆盖：dirfd/旧 fd 与设备 NODEV；未附本入口最终系统级结果 |
@@ -155,7 +155,7 @@ Linux 基准为本地固定的 Linux 7.1，提交 `8cd9520d35a6c38db6567e97dd93b
 
 本轮将 ioctl 与 sysfs 使用的接口选择收敛到 NetNamespaceView。下列行只记录接口可见性及所复用路径；其他历史网络写入能力、UTS 与 uevent 发送语义不在本次实现总结中重新宣称。
 
-| 系统调用/编号 | Linux 基准与稳定链接 | Linux 可观察语义 | StarryOS 入口与调用链 | 实现结论 | 测试与证据 |
+| 系统调用/编号 | Linux 基准与稳定链接 | Linux 可观察语义 | Starry 入口与调用链 | 实现结论 | 测试与证据 |
 | --- | --- | --- | --- | --- | --- |
 | ioctl(SIOCGIFCONF) / g:29；x86_64:16 | [Linux 7.1 `net/core/dev_ioctl.c`](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/net/core/dev_ioctl.c#L699) | 枚举当前netns可见IPv4接口；未知/不可见接口的错误与输出应正确。 | sys_ioctl→接口ioctl分派→write_ifconf→visible_interfaces→NetNamespaceView.interfaces；当前调用捕获view。 | 无法确认 | 需核对的入口覆盖：对应ioctl系统级证据；不能用sysfs枚举替代；历史返回值未重审；未附本入口最终系统级结果 |
 | ioctl(SIOCGIFNAME) / g:29；x86_64:16 | [Linux 7.1 `net/core/dev_ioctl.c`](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/net/core/dev_ioctl.c#L699) | 按可见index取名称；未知/不可见接口的错误与输出应正确。 | sys_ioctl→接口ioctl分派→visible_interface_by_id→view.interface_by_id；当前调用捕获view。 | 无法确认 | 需核对的入口覆盖：对应ioctl系统级证据；不能用sysfs枚举替代；历史返回值未重审；未附本入口最终系统级结果 |
@@ -184,7 +184,7 @@ Linux 基准为本地固定的 Linux 7.1，提交 `8cd9520d35a6c38db6567e97dd93b
 
 这些入口可能消费同一 FsContext/Location 或触发最后 owner 释放，因本轮没有展开其实现或取得直接证据，只记录影响边界。这里不根据共享下游推断执行兼容性。
 
-| 系统调用/编号 | Linux 基准与稳定链接 | Linux 可观察语义 | StarryOS 入口与调用链 | 实现结论 | 测试与证据 |
+| 系统调用/编号 | Linux 基准与稳定链接 | Linux 可观察语义 | Starry 入口与调用链 | 实现结论 | 测试与证据 |
 | --- | --- | --- | --- | --- | --- |
 | fork(共享/复制FsContext) / g:—；x86_64:57 | [Linux 7.1 `kernel/fork.c`](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/kernel/fork.c#L2831) | 线程/进程复制应保留原路径资源的正确共享层级。 | 共同 clone/FsContext 路径引用受影响；本轮未展开fork/vfork各自执行链。 | 无法确认 | 需核对的入口覆盖：该独立入口未核验；未附本入口最终系统级结果 |
 | vfork(共享/复制FsContext) / g:—；x86_64:58 | [Linux 7.1 `kernel/fork.c`](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/kernel/fork.c#L2831) | 线程/进程复制应保留原路径资源的正确共享层级。 | 共同 clone/FsContext 路径引用受影响；本轮未展开fork/vfork各自执行链。 | 无法确认 | 需核对的入口覆盖：该独立入口未核验；未附本入口最终系统级结果 |
@@ -240,7 +240,7 @@ KVM用例统一使用 `cargo xtask starry test qemu --arch x86_64 -c qemu/system
 | `detaching_releases_propagation_owners_after_topology_unlock` | 传播关系临时引用在拓扑解锁后释放 |
 | `detached_file_mount_propagates_only_after_all_targets_are_validated` | 所有目标验证通过后才传播文件挂载 |
 
-表中六项均位于 `fs/axfs-ng-vfs`。`kernels/starryos/kernel/src/pseudofs/dev/loop.rs` 中的 `prepared_loop_stack_retains_real_opens_and_revokes_old_snapshots` 另行检查叠加 loop 的实际打开引用、只读状态传播和旧快照撤销。
+表中六项均位于 `components/fs/axfs-ng-vfs`。`kernels/starry/src/pseudofs/dev/loop.rs` 中的 `prepared_loop_stack_retains_real_opens_and_revokes_old_snapshots` 另行检查叠加 loop 的实际打开引用、只读状态传播和旧快照撤销。
 
 ### 3.3 仍未覆盖的行为
 

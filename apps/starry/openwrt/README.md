@@ -1,12 +1,12 @@
-# openwrt - OpenWrt userland carpet (uci + opkg) on StarryOS
+# openwrt - OpenWrt userland carpet (uci + opkg) on Starry
 
 `uci` (the Unified Configuration Interface) and `opkg` (the `.ipk` package manager) are the two
 signature userland tools of an OpenWrt system - the config layer and the package layer that sit
-on top of the kernel. This app runs both, carpet-level, on StarryOS across all four
-architectures, proving StarryOS can host the OpenWrt userland tooling.
+on top of the kernel. This app runs both, carpet-level, on Starry across all four
+architectures, proving Starry can host the OpenWrt userland tooling.
 
 It joins the OpenWrt components already carried in `apps/starry`: `dropbear` (SSH) and `dnsmasq`
-(DNS/DHCP). Together they form the core of an OpenWrt-style userland running on the StarryOS
+(DNS/DHCP). Together they form the core of an OpenWrt-style userland running on the Starry
 kernel.
 
 ## Delivery model
@@ -15,7 +15,7 @@ Neither `uci` nor `opkg` is packaged by Alpine, so - unlike the apk-based apps -
 **cross-compiles them from the OpenWrt upstream C source in-prebuild**, the same way the language
 apps cross-build their native bits:
 
-- the per-arch musl cross-toolchain is supplied out-of-band (StarryOS `.starry-env.sh` PATH),
+- the per-arch musl cross-toolchain is supplied out-of-band (Starry `.starry-env.sh` PATH),
 - the sources are pinned to immutable commits (reproducible - no drifting `HEAD`, no committed
   binaries), and
 - only the resulting static-musl binaries are staged into the overlay.

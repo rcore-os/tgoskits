@@ -25,7 +25,7 @@ codex --version
 status=0
 timeout -k 5 380 codex exec --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox \
     --color never --json --output-last-message reply.txt -C "$work" \
-    'Boot the nested StarryOS guest and verify the result.' || status=$?
+    'Boot the nested Starry guest and verify the result.' || status=$?
 if test -f boot.log; then cat boot.log; fi
 test "$status" = 0
 id=$(cat /usr/libexec/nested-qemu/boot-id)

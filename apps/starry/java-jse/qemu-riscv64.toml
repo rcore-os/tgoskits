@@ -1,6 +1,6 @@
 # java-jse riscv64 — J2SE library + JSE standard-library carpet on OpenJDK 17.
 # Alpine ships no riscv64 openjdk17, so JDK17 is the downloadable prebuilt GLIBC build (Adoptium
-# Temurin 17.0.19+10), bridged by a staged real Debian glibc runtime closure — StarryOS runs both
+# Temurin 17.0.19+10), bridged by a staged real Debian glibc runtime closure — Starry runs both
 # musl and glibc (see prebuild.sh / programs/SOURCES.md). The JIT is forced off via -Xint by
 # run-jse.sh (RV64GC baseline; no vector/bitmanip extension emitted). sqlite-jdbc loads the jar's
 # bundled glibc riscv64 JNI staged at /root/jse/native. The rootfs is the per-app

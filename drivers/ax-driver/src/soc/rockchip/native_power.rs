@@ -661,7 +661,7 @@ mod tests {
     #[test]
     fn board_manifest_is_structurally_complete_and_fails_closed_for_native() {
         let bytes = include_bytes!(
-            "../../../../../platforms/examples/axplat-dyn/axvisor/configs/board/orangepi-5-plus.\
+            "../../../../../platforms/axplat-dyn/boards/orangepi-5-plus/hardware/orangepi-5-plus.\
              dtb"
         );
         let fdt = Fdt::from_bytes(bytes).unwrap();

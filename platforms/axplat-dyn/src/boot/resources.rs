@@ -1,0 +1,114 @@
+//! Boot resource access through the platform interface.
+
+use alloc::boxed::Box;
+use core::{fmt, num::NonZeroUsize, ptr::NonNull};
+
+use ax_lazyinit::{LazyLock, OnceLock};
+use ax_plat::{
+    boot::{
+        BootIf, Fdt, Initramfs, InitramfsOwner, InitramfsRange, InitramfsReclaim,
+        InitramfsReclaimError, InitramfsTransfer, PhysicalRange,
+    },
+    impl_plat_interface,
+    mem::PhysAddrRange,
+};
+
+static BOOTARG: OnceLock<usize> = OnceLock::new();
+
+pub(super) fn publish_bootarg() -> usize {
+    *BOOTARG.call_once(|| somehal::fdt_addr_phys().unwrap_or(0))
+}
+
+struct BootPlatform;
+
+#[impl_plat_interface]
+impl BootIf for BootPlatform {
+    fn bootargs() -> Option<&'static str> {
+        somehal::bootargs().or_else(|| Self::get_fdt()?.chosen()?.bootargs())
+    }
+
+    fn try_get_bootarg() -> Option<usize> {
+        BOOTARG.get().copied()
+    }
+
+    fn get_fdt() -> Option<&'static Fdt<'static>> {
+        static CACHED_FDT: LazyLock<Option<Fdt<'static>>> = LazyLock::new(|| {
+            let ptr = NonNull::new(somehal::fdt_addr()?)?;
+            Fdt::from_ptr(ptr).ok()
+        });
+        BOOTARG.get()?;
+        CACHED_FDT.as_ref()
+    }
+
+    fn boot_entropy() -> Option<[u8; 32]> {
+        somehal::boot_entropy()
+    }
+
+    fn initial_wb_root_retired() -> bool {
+        somehal::initial_wb_root_retired()
+    }
+
+    fn deferred_boot_console_failure() -> Option<&'static (dyn fmt::Display + Sync)> {
+        somehal::console::deferred_boot_console_failure()
+    }
+
+    fn initramfs_range() -> Option<InitramfsRange> {
+        somehal::initramfs_range().map(|range| InitramfsRange {
+            start: range.start,
+            end: range.end,
+            reclaimable: range.reclaimable,
+        })
+    }
+
+    fn take_initramfs_range() -> Option<Initramfs> {
+        somehal::take_initramfs_range().map(|owner| Initramfs::new(Box::new(Archive(owner))))
+    }
+
+    fn reclaimed_initramfs() -> Option<PhysicalRange> {
+        somehal::reclaimed_initramfs().map(|range| PhysicalRange::new(range.start, range.len))
+    }
+}
+
+#[derive(Debug)]
+struct Archive(somehal::Initramfs);
+
+impl InitramfsOwner for Archive {
+    fn bytes(&self) -> &[u8] {
+        self.0.bytes()
+    }
+
+    fn finish(self: Box<Self>) -> Option<InitramfsReclaim> {
+        self.0
+            .finish()
+            .map(|transfer| InitramfsReclaim::new(Box::new(ArchiveTransfer(transfer))))
+    }
+}
+
+#[derive(Debug)]
+struct ArchiveTransfer(somehal::InitramfsReclaim);
+
+// SAFETY: someboot consumes the unique archive owner before releasing
+// complete, permanently mapped RAM pages excluded from the initial heap.
+// somehal removes the prefix retained by the resource pool. Its one-shot
+// receipt updates ownership metadata without touching the released bytes.
+unsafe impl InitramfsTransfer for ArchiveTransfer {
+    fn range(&self) -> PhysAddrRange {
+        let range = self.0.range();
+        let start = usize::try_from(range.start).expect("archive address must fit the direct map");
+        let len = usize::try_from(range.len).expect("archive length must fit the direct map");
+        PhysAddrRange::from_start_size(start.into(), len)
+    }
+
+    unsafe fn complete(
+        self: Box<Self>,
+        managed: NonZeroUsize,
+    ) -> Result<(), InitramfsReclaimError> {
+        // SAFETY: the caller proved allocator acceptance of the entire offered range.
+        unsafe { self.0.complete(managed) }
+            .map_err(|_| InitramfsReclaimError::ResourcePoolRetirement)
+    }
+
+    fn retain(self: Box<Self>) {
+        self.0.retain();
+    }
+}

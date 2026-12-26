@@ -6,7 +6,7 @@ slug: /architecture/arceos
 
 # ArceOS 架构
 
-ArceOS 将内存分配、任务调度、中断和时间服务组装为内核库。板卡工程决定采用哪些硬件实现，选择应用库并生成最终镜像。StarryOS 和 Axvisor 直接复用公共组件，各自维护进程和客户机语义。
+ArceOS 将内存分配、任务调度、中断和时间服务组装为内核库。板卡工程决定采用哪些硬件实现，选择应用库并生成最终镜像。Starry 和 Axvisor 直接复用公共组件，各自维护进程和客户机语义。
 
 ## 1. 从应用到镜像
 
@@ -41,7 +41,7 @@ flowchart TD
 | `paging` | `ax-mm` | 地址空间和页表失效 |
 | `drivers` | `ax-driver` | 设备发现和运行时串口 |
 | `fs`、`net`、`display`、`input` | 文件系统、网络、图形和输入组件 | 按应用需要启用 |
-| `std-compat` | `compat/ax-std`、`compat/ax-posix-api` | 支持 Rust 标准库入口和系统服务 |
+| `std-compat` | `components/compat/ax-std`、`components/compat/ax-posix-api` | 支持 Rust 标准库入口和系统服务 |
 
 ## 2. 共享服务的边界
 

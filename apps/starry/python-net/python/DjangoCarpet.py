@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # INDUSTRIAL carpet for Django 4.2.30
-# Target runtime: musl-native CPython 3.14.3 on StarryOS.
+# Target runtime: musl-native CPython 3.14.3 on Starry.
 # Drives everything through django.test.Client (no real socket), in-memory sqlite.
 import os
 import sys

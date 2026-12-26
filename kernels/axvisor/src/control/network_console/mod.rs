@@ -21,12 +21,12 @@ mod layout;
 mod delivery;
 mod lane;
 
-use crate::sync::MutexExt;
-
 use delivery::{DeliveryFrame, DeliveryQueue};
 use lane::{NetworkOutputBatch, NetworkOutputLane};
 pub(crate) use layout::LaneAllocation;
 use layout::{ConsoleLane, Endpoint, Layout, LayoutFull, MAX_GUEST_CONSOLES};
+
+use crate::sync::MutexExt;
 
 const CONSOLE_LANE_COUNT: usize = ConsoleLane::COUNT;
 const OUTPUT_FRAME_TARGET_CAPACITY: usize = 4096;
@@ -265,7 +265,8 @@ fn pin_dispatcher_task() {
     };
     if cpu >= cpus.get() {
         warn!(
-            "browser console dispatcher CPU {cpu} is outside this build's {cpus} CPUs; leaving it unpinned"
+            "browser console dispatcher CPU {cpu} is outside this build's {cpus} CPUs; leaving it \
+             unpinned"
         );
         return;
     }

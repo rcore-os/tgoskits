@@ -730,7 +730,7 @@ fn set_spi2_pinmux() {
     }
 
     // MISO loopback probe (last untested register): force GPIO0_B3 (= SPI2_MISO) to
-    // INPUT direction. Linux leaves it input (GPIO0 DDR_L bit11 = 0); if StarryOS's
+    // INPUT direction. Linux leaves it input (GPIO0 DDR_L bit11 = 0); if Starry's
     // boot left B3 as a GPIO *output*, the pad would drive instead of sample, so the
     // controller reads its own TX shift register — exactly the observed rx==tx
     // loopback. The func-1 mux normally overrides GPIO direction, so this is a

@@ -32,7 +32,7 @@ The increment spans three layers:
 - `drivers/interface/rdif-gpu` grows `VirglOps` default methods
   (`submit_ring`, `map_blob`, `unmap_blob`, `host_memory_region`,
   `blob_alignment`); existing implementors are unaffected.
-- StarryOS `card0` admits venus contexts by the host's capset list, maps
+- Starry `card0` admits venus contexts by the host's capset list, maps
   venus blobs into recyclable hostmem BAR slots, and serves the syncobj
   family with retire-accurate semantics.
 
@@ -46,7 +46,7 @@ submission crosses; each box names the module that owns that stage.
 ```mermaid
 flowchart TD
     mesa["Mesa venus ICD (DRM ioctls)"] --> card0
-    subgraph kernel ["kernels/starryos/kernel/src/pseudofs/dev"]
+    subgraph kernel ["kernels/starry/src/pseudofs/dev"]
         card0["card0.rs — GEM/KMS/lifecycle, BAR slots, blob mmap routing"]
         virtgpu["card0/virtgpu.rs — VIRTGPU_* handlers, venus branch"]
         syncobj["card0/syncobj.rs — syncobj family + retire pump"]
@@ -95,7 +95,7 @@ before registration, so plain 2D devices degrade to "no mappable blobs".
 
 ### 2.3 Kernel card0
 
-`kernels/starryos/kernel/src/pseudofs/dev/card0.rs` (+ `card0/`) implements
+`kernels/starry/src/pseudofs/dev/card0.rs` (+ `card0/`) implements
 per-fd GEM handles, KMS and lifecycle. `GpuResource` carries
 `mapped_blob: Option<MappedBlobBar>`; PRIME exports wrap the same `Arc`
 (`HostResourceDmaBuf`) and same-device imports alias it under
@@ -293,7 +293,7 @@ Host unit tests (`drivers/gpu/virtio-gpu`, fake transport) cover boundary
 notify, queue-full parking, bounded waits and fence watermark advance;
 `drm.rs` unit tests pin the syncobj command words against the libdrm
 values. QEMU system regressions (`cargo xtask starry test qemu -c
-test-suit/starryos/qemu/standard/system/...`) run `drm-test-drm-atomic` (KMS +
+tests/system/starry/qemu/standard/system/...`) run `drm-test-drm-atomic` (KMS +
 deferred-release path) and the `drm-test-syncobj` conformance suite
 (host-3D-free; the check count grows with each Linux-semantics case
 added — see the suite source for the current set). The syncobj suite

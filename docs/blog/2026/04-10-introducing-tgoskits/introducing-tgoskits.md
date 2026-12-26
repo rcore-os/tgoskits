@@ -2,10 +2,10 @@
 slug: introducing-tgoskits
 title: 认识 TGOSKits
 authors: [tgoskits-team]
-tags: [tgoskits, workspace, arceos, starryos, axvisor]
+tags: [tgoskits, workspace, arceos, starry, axvisor]
 ---
 
-TGOSKits 是一个面向操作系统与虚拟化开发的统一工作区。它把 ArceOS、StarryOS、Axvisor 以及大量共享组件 crate 组织到同一个仓库中，让系统开发、平台适配、测试验证与文档维护可以围绕同一套目录结构与构建入口协同演进。
+TGOSKits 是一个面向操作系统与虚拟化开发的统一工作区。它把 ArceOS、Starry、Axvisor 以及大量共享组件 crate 组织到同一个仓库中，让系统开发、平台适配、测试验证与文档维护可以围绕同一套目录结构与构建入口协同演进。
 
 <!-- truncate -->
 
@@ -24,7 +24,7 @@ TGOSKits 的目标，就是把这些系统级研发动作放进一个统一语�
 当前工作区主要围绕三条系统路径和一层共享组件展开：
 
 - `ArceOS`：模块化内核路径，提供大量基础系统能力
-- `StarryOS`：建立在 ArceOS 之上的 Linux 兼容系统路径
+- `Starry`：建立在 ArceOS 之上的 Linux 兼容系统路径
 - `Axvisor`：基于 ArceOS 的 Type-I Hypervisor 路径
 - `components/*`：被多个系统复用的基础 crate
 
@@ -49,7 +49,7 @@ TGOSKits 在工程层面强调几件事：
 2. [快速开始](/docs/quickstart/overview)
 3. [仓库结构](/docs/contributing/repo)
 4. [架构设计](/docs/architecture/overview)
-5. 对应系统上手指南：[ArceOS](/docs/quickstart/arceos)、[StarryOS](/docs/quickstart/starryos)、[Axvisor](/docs/quickstart/axvisor)
+5. 对应系统上手指南：[ArceOS](/docs/quickstart/arceos)、[Starry](/docs/quickstart/starry)、[Axvisor](/docs/quickstart/axvisor)
 
 ## 后续会在 Blog 中写什么
 

@@ -5,7 +5,7 @@
 //! This crate validates the publisher requests and drives the subscriber's
 //! patterned data and acknowledgement messages over a logical
 //! [`MessageRecordEndpoint`]. It owns no device, mapping, or OS binding, so
-//! ArceOS, StarryOS, Zephyr, and Linux adapters share one framing state machine
+//! ArceOS, Starry, Zephyr, and Linux adapters share one framing state machine
 //! instead of importing each other's platform crates. Device discovery,
 //! Message V1, doorbells, waiting, and session lifetime remain owned by the
 //! endpoint implementation.

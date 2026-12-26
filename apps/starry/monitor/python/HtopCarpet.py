@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # HtopCarpet.py -- industrial, pyte-verified assertion carpet for the htop process-monitor TUI on
-# StarryOS (4 arches). Like the glances TUI carpet, htop is a full-screen ncurses program driven
+# Starry (4 arches). Like the glances TUI carpet, htop is a full-screen ncurses program driven
 # through a live pseudo-terminal over a soak, its raw ANSI output reconstructed by an offline
 # terminal emulator (pyte) and asserted cell-by-cell -- not a "process starts" smoke.
 #
 # WHAT IS EXERCISED:
 #   * htop is launched inside a REAL pty (pty.fork -> initscr -> keypad(True) -> alternate screen)
-#     with the window size set via TIOCSWINSZ, so it takes its production render path on StarryOS.
-#   * The dashboard reads the /proc sources StarryOS renders: the process table from
+#     with the window size set via TIOCSWINSZ, so it takes its production render path on Starry.
+#   * The dashboard reads the /proc sources Starry renders: the process table from
 #     /proc/[pid]/{stat,statm,cmdline,comm}, the CPU meter from /proc/stat, the Mem/Swp meters from
 #     /proc/meminfo, the Load-average meter from /proc/loadavg and the Uptime meter from /proc/uptime.
 #   * A scripted key soak drives every documented function surface and asserts the resulting screen:
@@ -18,7 +18,7 @@
 #       - F3 Search and F4 Filter incremental input bars;  F1 Help screen (version banner + legend);
 #       - F10 to quit.
 #     The F-keys are the xterm-256color terminfo sequences; htop only opens a panel when the exact
-#     bytes arrive, so a panel appearing after an F-key is itself proof StarryOS's pty delivered it
+#     bytes arrive, so a panel appearing after an F-key is itself proof Starry's pty delivered it
 #     intact (the function-key analogue of the SS3-arrow fact proven by the glances TUI carpet).
 #   * The captured raw stream is fed to pyte and asserted three ways (see pyte_assert.py):
 #       1. golden chrome present   (process-table header + meter labels + function bar painted)

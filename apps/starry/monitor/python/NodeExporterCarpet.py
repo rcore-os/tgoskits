@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# NodeExporterCarpet.py -- industrial CLI + live carpet for node_exporter 1.11.1 on StarryOS.
+# NodeExporterCarpet.py -- industrial CLI + live carpet for node_exporter 1.11.1 on Starry.
 # node_exporter is a fully-static, CGO-disabled Go binary (the same target-arch build the Prometheus
 # carpet scrapes at /usr/bin/node_exporter). It has NO subcommands: its whole surface is one flat
 # kingpin flag tree (`node_exporter [<flags>]`) plus a Prometheus /metrics HTTP endpoint. This carpet
@@ -16,7 +16,7 @@
 #   REJECT    -- bad enum values and invented flags are REJECTED with rc!=0 (the parser validates its
 #                own surface -- this is the guard that keeps every asserted flag a REAL one).
 #   LIVE      -- start the exporter headless on loopback with a curated collector set whose data comes
-#                from the /proc files StarryOS renders: cpu/stat (/proc/stat), meminfo (/proc/meminfo),
+#                from the /proc files Starry renders: cpu/stat (/proc/stat), meminfo (/proc/meminfo),
 #                loadavg (/proc/loadavg), vmstat (/proc/vmstat), netdev (/proc/net/dev),
 #                diskstats (/proc/diskstats), filesystem (/proc/mounts + statfs) plus the pure-syscall
 #                collectors uname/time. GET the metrics path and assert the documented node_* families
@@ -30,10 +30,10 @@
 # The vast majority of collectors (nvme/zfs/systemd/perf/ntp/supervisord/...) drive hardware, daemons
 # or subsystems that do not exist on-target, so their flag surface is asserted from `--help` only --
 # the help tree is the arch/kernel-independent ground truth. The live run enables exactly the /proc-
-# and syscall-backed collectors that StarryOS genuinely serves.
+# and syscall-backed collectors that Starry genuinely serves.
 #
 # Exercises the Go runtime (M:N scheduler, GC, futex, getrandom), the loopback net stack
-# (bind/listen/accept), block-device I/O accounting and the procfs reads on the StarryOS image. Emits
+# (bind/listen/accept), block-device I/O accounting and the procfs reads on the Starry image. Emits
 # `NE_RESULT ok=<N> fail=<F>` and, only when F==0, `NE_DONE`.
 import os, re, signal, subprocess, sys, time, urllib.request, urllib.error
 
@@ -251,10 +251,10 @@ def main():
     check(rc != 0 and "unknown long flag" in out, "invented global flag rejected (rc!=0 + 'unknown long flag')")
 
     # --- LIVE: headless exporter with /proc- and syscall-backed collectors only ---
-    # These are the collectors whose data StarryOS genuinely provides: cpu/stat/meminfo/loadavg read
+    # These are the collectors whose data Starry genuinely provides: cpu/stat/meminfo/loadavg read
     # /proc files the kernel renders; vmstat reads /proc/vmstat (its default field filter matches
     # pgfault, so node_vmstat_pgfault surfaces); netdev reads /proc/net/dev (procfs mode -- the netlink
-    # backend is disabled because StarryOS's rtnetlink does not carry per-link rtnl_link_stats64);
+    # backend is disabled because Starry's rtnetlink does not carry per-link rtnl_link_stats64);
     # diskstats reads /proc/diskstats; filesystem reads /proc/self/mountinfo and statfs()es each mount;
     # uname/time are pure syscalls. Custom telemetry path + accepted log/path/limit flags (server
     # coming up == those flags accepted).

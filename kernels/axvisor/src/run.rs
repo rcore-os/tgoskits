@@ -39,7 +39,6 @@ use crate::{
 ///    host command line, and report the dynamic pool for on-demand starts.
 /// 5. Create and start the selected builtin guests, then expose management
 ///    services and the physical-console shell for subsequent on-demand starts.
-///
 pub fn run() {
     // The boot instant is recorded before anything else so the control plane's
     // uptime counts from the kernel entry point rather than from the first
@@ -64,7 +63,8 @@ pub fn run() {
     // wire and guest MACs are validated against the reserved host MACs.
     #[cfg(feature = "net")]
     crate::net_uplink::start();
-    let catalog = crate::config::load_builtin_catalog()
+    axvm::boot::init_guest_boot_resources();
+    let catalog = builtin::load_current_catalog()
         .unwrap_or_else(|error| panic!("failed to index builtin guest configs: {error:#}"));
     let selection = prepare_builtin_guests(&*manager, catalog, ax_plat::boot::bootargs())
         .unwrap_or_else(|error| panic!("failed to prepare builtin VM startup: {error:#}"));
@@ -96,7 +96,8 @@ pub fn run() {
         .spawn(|| {
             if let Err(error) = control::serve() {
                 let message = format!(
-                    "\r\nAxvisor web console unavailable:\r\n  bind = {}\r\n  error = {error:#}\r\n",
+                    "\r\nAxvisor web console unavailable:\r\n  bind = {}\r\n  error = \
+                     {error:#}\r\n",
                     control::bind_addr()
                 );
                 guest_console::submit_host_bytes(message.as_bytes());

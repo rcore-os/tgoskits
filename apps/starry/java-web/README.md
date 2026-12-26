@@ -1,7 +1,7 @@
 # java-web — JEE framework carpet
 
 Industrial-grade, on-target test of a set of real JEE/JVM frameworks, run by **OpenJDK 17**
-on StarryOS across all four architectures (x86_64 / aarch64 / riscv64 / loongarch64).
+on Starry across all four architectures (x86_64 / aarch64 / riscv64 / loongarch64).
 
 Each module is a self-contained carpet that exercises one framework's public API surface
 (dozens-to-hundreds of exact-value assertions; HTTP servers are driven over real IPv4 loopback
@@ -27,9 +27,9 @@ dependency) is provisioned by a download; nothing is expected to pre-exist in a 
 provenance of the JDK17 and the sqlite JNI. A developer who already has the assets points
 `JAVA_DL_ROOT` at their cache and every fetch short-circuits.
 
-## JDK17 per arch (StarryOS runs both musl and glibc)
+## JDK17 per arch (Starry runs both musl and glibc)
 
-StarryOS is libc-agnostic, so any prebuilt JDK17 of the matching major version works regardless
+Starry is libc-agnostic, so any prebuilt JDK17 of the matching major version works regardless
 of the libc it was built against:
 
 - **x86_64 / aarch64** — Alpine v3.22/community `openjdk17-*` apks (musl). Run directly by the

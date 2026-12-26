@@ -23,4 +23,4 @@ dma-api = { workspace = true, features = ["pool"] }
 [target.'cfg(not(target_os = "none"))'.dev-dependencies]
 # Path-only test support is stripped from published packages, avoiding a cycle
 # through the runtime's driver dependencies.
-ax-runtime = { path = "../../../components/ax-runtime", features = ["host-test"] }
+ax-runtime = { path = "../../../components/runtime/ax-runtime", features = ["host-test"] }

@@ -18,9 +18,9 @@
 # application-mode terminfo (kcuu1=\EOA), times out on the lone ESC, and returns a bare ESC to the
 # app -- glances treats a bare ESC as "quit" and exits. So this driver sends SS3 arrows.
 # PgUp/PgDn/Home/End/function keys use their real terminfo sequences (still CSI/tilde forms, which
-# do not change under DECCKM). This was proven on StarryOS: SS3 -> program survives + keeps
-# redrawing; CSI -> program quits immediately. StarryOS's tty/pty layer delivers the bytes and
-# honours TIOCSWINSZ correctly, so the same SS3 sequences that work on Linux work on StarryOS.
+# do not change under DECCKM). This was proven on Starry: SS3 -> program survives + keeps
+# redrawing; CSI -> program quits immediately. Starry's tty/pty layer delivers the bytes and
+# honours TIOCSWINSZ correctly, so the same SS3 sequences that work on Linux work on Starry.
 # ============================================================================================
 import os, sys, pty, time, select, signal, fcntl, termios, struct
 

@@ -29,7 +29,7 @@ if [ -z "$archive" ]; then
         cat "$part" >> "$archive" || fail "join runtime archive"
     done
 fi
-# StarryOS intentionally does not yet implement every tar metadata operation.
+# Starry intentionally does not yet implement every tar metadata operation.
 # BusyBox tar may therefore report a non-fatal directory chmod error after it
 # has extracted the full tree.  Skip owner/time restoration and validate the
 # executable payload below instead of treating that metadata-only status as a
