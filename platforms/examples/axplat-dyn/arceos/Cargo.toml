@@ -10,12 +10,12 @@ name = "arceos"
 path = "src/main.rs"
 test = false
 
+# Use the same standard-library target as the AArch64-only board benchmarks.
+[package.metadata.docs.rs]
+targets = ["aarch64-unknown-linux-musl"]
+
 [features]
 default = ["app-arceos-helloworld"]
-efi = ["axplat-dyn/efi"]
-efi-handoff = ["efi", "axplat-dyn/efi-handoff"]
-fp-simd = ["axplat-dyn/fp-simd", "arceos/fp-simd"]
-rtc = ["axplat-dyn/rtc", "arceos/rtc"]
 app-arceos-arce-agent = ["dep:arceos-arce-agent", "arceos-arce-agent/arceos"]
 app-arceos-component-bench = ["dep:arceos-component-bench", "arceos-component-bench/arceos"]
 app-arceos-helloworld = ["dep:arceos-helloworld", "arceos-helloworld/arceos"]

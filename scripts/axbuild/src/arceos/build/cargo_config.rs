@@ -125,7 +125,12 @@ fn select_platform_application(cargo: &mut Cargo, metadata: &cargo_metadata::Met
         match feature.as_str() {
             "arceos" | "ax-std" => continue,
             "ax-std/efi" | "ax-std/efi-handoff" | "ax-std/fp-simd" | "ax-std/rtc" => {
-                features.push(feature.trim_start_matches("ax-std/").to_owned());
+                // The runtime and the platform must agree on these hardware capabilities.
+                let capability = feature.trim_start_matches("ax-std/");
+                if capability == "efi-handoff" {
+                    features.push("axplat-dyn/efi".into());
+                }
+                features.push(format!("axplat-dyn/{capability}"));
                 features.push(feature.clone());
             }
             other if other.contains('/') => features.push(feature.clone()),

@@ -100,18 +100,22 @@ ax_plat::arch::bind_native_backend! {
     }
 }
 
+fn native_storage(context: &context::TaskContext) -> core::ptr::NonNull<NativeTaskContext> {
+    if ax_plat::arch::HOST_TEST {
+        panic!("native registers are unavailable in a hosted task context")
+    } else {
+        context.storage().cast()
+    }
+}
+
 /// Borrows a native context for an architecture-specific kernel operation.
 ///
 /// # Safety
 /// The caller must link the official backend and exclude context mutation
 /// for the duration of the borrow.
 pub unsafe fn native_task_context(context: &context::TaskContext) -> &TaskContext {
-    assert!(
-        !ax_plat::arch::HOST_TEST,
-        "native registers are unavailable in a hosted task context"
-    );
     // SAFETY: the caller guarantees that the selected backend owns this storage.
-    unsafe { context.storage().cast::<NativeTaskContext>().as_ref() }
+    unsafe { native_storage(context).as_ref() }
 }
 
 /// Mutably borrows a native context for an architecture-specific operation.
@@ -119,10 +123,6 @@ pub unsafe fn native_task_context(context: &context::TaskContext) -> &TaskContex
 /// # Safety
 /// The caller must link the official backend and exclusively own the context.
 pub unsafe fn native_task_context_mut(context: &mut context::TaskContext) -> &mut TaskContext {
-    assert!(
-        !ax_plat::arch::HOST_TEST,
-        "native registers are unavailable in a hosted task context"
-    );
     // SAFETY: the caller guarantees exclusive access to this native allocation.
-    unsafe { context.storage().cast::<NativeTaskContext>().as_mut() }
+    unsafe { native_storage(context).as_mut() }
 }
