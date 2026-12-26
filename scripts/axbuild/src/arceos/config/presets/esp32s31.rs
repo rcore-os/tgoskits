@@ -12,6 +12,7 @@ pub(super) static ESP32S31: ArceosPreset = ArceosPreset {
             ..CommonDefaults::DEFAULT
         },
     )
+    .with_feature_sets(&[&["ax-std/net", "ax-std/esp32s31-dwmac"]])
     .with_env(&[
         ("SOMEBOOT_RISCV32_KERNEL_LOAD_PADDR", "0x50000000"),
         (
@@ -37,7 +38,7 @@ pub(super) static ESP32S31_USPACE: ArceosPreset = ArceosPreset {
             ..CommonDefaults::DEFAULT
         },
     )
-    .with_feature_sets(&[&["ax-std/uspace"]])
+    .with_feature_sets(&[&["ax-std/uspace", "ax-std/net", "ax-std/esp32s31-dwmac"]])
     .with_env(&[
         ("SOMEBOOT_RISCV32_KERNEL_LOAD_PADDR", "0x50000000"),
         ("SOMEBOOT_RISCV32_KERNEL_LOAD_VADDR", "0xC0000000"),
