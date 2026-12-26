@@ -10,7 +10,7 @@ args = [
 ]
 uefi = false
 to_bin = true
-cmdline = "earlycon=uart8250,mmio,0x10000000"
+cmdline = "quiet earlycon=uart8250,mmio,0x10000000"
 timeout = 120
 fail_regex = [
     '(?i)\bpanic(?:ked)?\b',

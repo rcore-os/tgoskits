@@ -10,11 +10,13 @@
  * keep answering and still deliver a line typed afterwards.
  */
 #define _GNU_SOURCE
+#include "starry_test_rounds.h"
 #include "test_framework.h"
 
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <sys/ioctl.h>
@@ -25,7 +27,7 @@
 
 #define READERS 2
 #define MOVERS 2
-#define MOVES_PER_MOVER 2000
+#define MOVES_PER_MOVER STARRY_TEST_ROUNDS(64, 2000)
 
 static char slave_name[128];
 static int master = -1;
@@ -85,6 +87,12 @@ static void *mover(void *arg)
     for (int i = 0; i < MOVES_PER_MOVER; i++) {
         if (setpgid(0, 0) != 0 || setpgid(0, foreground_pgid) != 0) {
             atomic_fetch_add(&move_errors, 1);
+        }
+        if (i == MOVES_PER_MOVER / 2) {
+            /* Require reader progress between two sets of group changes. */
+            unsigned long checkpoint = atomic_load(&reads);
+            while (atomic_load(&reads) == checkpoint)
+                sched_yield();
         }
     }
     atomic_fetch_sub(&movers_left, 1);

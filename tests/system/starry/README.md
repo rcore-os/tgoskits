@@ -54,7 +54,11 @@ cargo xtask starry test board --board orangepi-5-plus --list
 cargo xtask starry test board --board orangepi-5-plus -c exec-cache,pwm-sysfs --server <host> --port <port>
 ```
 
-当前默认QEMU预算：RISC-V 6、AArch64 14、x86_64 10、LoongArch64 6，共36次；CI另外每架构一次starry-kernel ktest，共4次。ARM system包括普通、perf icount、根扩容、重挂载及两次额外FAT根启动，共6次。GICv2 boot已并入ARM OpenRC，不再额外启动。没有把list行数、程序数或构建次数当启动数；失败/重试/条件跳过另计。
+当前默认QEMU预算：RISC-V 9、AArch64 15、x86_64 11、LoongArch64 6，共41次；CI另外每架构一次starry ktest，共4次。ARM system包括普通、perf icount、根扩容、重挂载及两次额外FAT根启动，共6次。GICv2 boot已并入ARM OpenRC，不再额外启动。没有把list行数、程序数或构建次数当启动数；失败/重试/条件跳过另计。
+
+同一架构按完整编译配置复用内核。RISC-V、x86_64、LoongArch64 各构建一次，AArch64 的独占处理器池另需一次构建。四个 PID 1 场景分别加载静态链接的 `/init`，无需磁盘。需要真实文件系统的场景仍使用隔离的磁盘副本。
+
+功能测试保留各架构的完整 LTP 清单。七项并发测试的完整轮次由夜间应用 `stress/system-concurrency` 执行。手动复现使用 `cargo xtask starry app qemu -t stress/system-concurrency --arch riscv64`。性能测量由 `benchmark/` 入口执行。`perf-*` 中的计数器、采样和事件检查继续参加功能验证。
 
 ## 板端共享启动
 

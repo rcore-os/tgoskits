@@ -161,6 +161,11 @@ ENV RUSTUP_AUTO_INSTALL=0 \
     GOTOOLCHAIN=local \
     PATH=/opt/go/bin:${PATH}
 
+ENV AIC8800_FIRMWARE_DIR=/opt/firmware/aic8800
+COPY drivers/net/aic8800/firmware.sha256 tools/containers/install-aic8800.sh /tmp/
+RUN bash /tmp/install-aic8800.sh /tmp/firmware.sha256 \
+    && rm /tmp/install-aic8800.sh /tmp/firmware.sha256
+
 COPY tools/containers/check-env.sh tools/containers/check-qemu.sh /usr/local/lib/tgoskits/
 RUN bash /usr/local/lib/tgoskits/check-env.sh
 

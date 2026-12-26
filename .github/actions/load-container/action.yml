@@ -1,0 +1,42 @@
+name: Load prepared CI image
+description: Resolve a pinned public image or import a same-run image archive.
+inputs:
+  name:
+    required: true
+    description: Image graph node
+  ref:
+    required: false
+    default: ""
+    description: Previously published digest, empty for a same-run build
+outputs:
+  ref:
+    value: ${{ steps.load.outputs.ref }}
+    description: Docker reference for this job
+runs:
+  using: composite
+  steps:
+    - if: inputs.ref == ''
+      uses: actions/download-artifact@v8
+      with:
+        name: ci-image-${{ inputs.name }}
+        path: ${{ runner.temp }}/ci-image-${{ inputs.name }}
+    - id: load
+      shell: bash
+      env:
+        IMAGE_NAME: ${{ inputs.name }}
+        IMAGE_REF: ${{ inputs.ref }}
+      run: |
+        set -euo pipefail
+        if [[ -z "$IMAGE_REF" ]]; then
+          cd "$RUNNER_TEMP/ci-image-$IMAGE_NAME"
+          IMAGE_REF=$(cat ref)
+          if [[ -f image.tar.zst ]]; then
+            sha256sum -c SHA256SUMS
+            zstd -dc image.tar.zst | docker load
+            test "$(docker image inspect --format '{{.Id}}' "$IMAGE_REF")" = "$(cat id)"
+            rm image.tar.zst
+          fi
+        fi
+        [[ "$IMAGE_REF" =~ ^ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ||
+           "$IMAGE_REF" == "local/$IMAGE_NAME:$GITHUB_RUN_ID" ]]
+        echo "ref=$IMAGE_REF" >> "$GITHUB_OUTPUT"

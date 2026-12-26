@@ -225,6 +225,10 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
 
 pub(super) fn start_init() {
     let options = init_options(ax_plat::boot::bootargs().unwrap_or(""));
+    // Preserve early device diagnostics and limit userspace tracing on quiet boots.
+    if options.quiet {
+        log::set_max_level(log::max_level().min(log::LevelFilter::Warn));
+    }
     let mut paths = Vec::new();
     if ax_fs_ng::root::root_kind() == Some(ax_fs_ng::root::RootKind::Memory) {
         paths.push(options.rdinit.unwrap_or_else(|| "/init".to_owned()));
@@ -241,6 +245,7 @@ const DEFAULT_INITS: &[&str] = &["/sbin/init", "/etc/init", "/bin/init", "/bin/s
 
 #[derive(Default)]
 struct InitOptions {
+    quiet: bool,
     rdinit: Option<String>,
     init: Option<String>,
     argv: Vec<String>,
@@ -267,6 +272,8 @@ fn init_options(bootargs: &str) -> InitOptions {
         } else if let Some(path) = token.strip_prefix("init=") {
             result.init = Some(path.to_owned());
             result.argv.clear();
+        } else if token == "quiet" {
+            result.quiet = true;
         } else if token == "kexec"
             || token.starts_with("BOOT_IMAGE=")
             || token
@@ -309,7 +316,6 @@ fn known_kernel_option(token: &str) -> bool {
             | "earlyprintk"
             | "keep_bootcon"
             | "loglevel"
-            | "quiet"
             | "debug"
             | "initcall_debug"
             | "oops"
@@ -329,9 +335,10 @@ mod tests {
     #[test]
     fn init_parameters_follow_boot_split() {
         let options = init_options(
-            "auto root=/dev/sda init=/bin/init nosmp nr_cpus=1 keep_bootcon earlyprintk=serial \
-             initcall_debug oops=panic foo=one foo=two -- hi X=1 nosmp",
+            "auto root=/dev/sda init=/bin/init quiet nosmp nr_cpus=1 keep_bootcon \
+             earlyprintk=serial initcall_debug oops=panic foo=one foo=two -- hi X=1 nosmp",
         );
+        assert!(options.quiet);
         assert_eq!(options.init.as_deref(), Some("/bin/init"));
         assert_eq!(options.argv, ["hi", "X=1", "nosmp"]);
         assert!(options.env.contains(&"foo=two".to_owned()));

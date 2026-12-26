@@ -30,6 +30,11 @@ pub(crate) fn run_guest_prebuild(request: GuestPrebuildRequest<'_>) -> anyhow::R
         .exec();
     }
 
+    ensure!(
+        crate::image::storage::prebuilt_assets()?.is_none(),
+        "offline prebuild requires qemu-user for {}",
+        request.arch
+    );
     system_prebuild::run_system_guest_prebuild(&request)
 }
 

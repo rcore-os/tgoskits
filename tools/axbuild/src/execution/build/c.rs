@@ -135,7 +135,7 @@ pub(crate) fn prepare_c_case_overlay_sync(
             ("phase", "extract-rootfs".to_string()),
         ],
     );
-    crate::rootfs::inject::extract_rootfs(case_rootfs, &layout.staging_root)?;
+    prepare_build_root(arch, case_rootfs, &layout.staging_root)?;
     timing_stage.finish();
     let timing_stage = timing::TimingStage::new(
         "qemu-asset-c",

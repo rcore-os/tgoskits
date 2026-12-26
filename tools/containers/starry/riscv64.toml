@@ -1,0 +1,17 @@
+[[images]]
+name = "rootfs-riscv64-alpine.img"
+version = "0.0.19"
+released_at = "2026-12-09T13:32:40Z"
+description = "Alpine rootfs image for riscv64"
+sha256 = "b5347750018be3bd972f88f9ed4d09df363d67480668b31cb6aea3810c34d199"
+arch = "riscv64"
+url = "https://github.com/rcore-os/tgosimages/releases/download/v0.0.19/rootfs-riscv64-alpine.img.tar.xz"
+
+[[images]]
+name = "rootfs-riscv64-busybox.img"
+version = "0.0.19"
+released_at = "2026-12-09T13:32:31Z"
+description = "BusyBox rootfs image for riscv64"
+sha256 = "09ff582ca32d7efe5dfe1a5bbd8e257632ff7d376ea8f6c00297bd5e7bd10f55"
+arch = "riscv64"
+url = "https://github.com/rcore-os/tgosimages/releases/download/v0.0.19/rootfs-riscv64-busybox.img.tar.xz"
