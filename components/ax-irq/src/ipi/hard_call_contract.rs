@@ -7,12 +7,17 @@ use std::{
     boxed::Box,
     cell::Cell,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, mpsc},
     thread,
+    time::Duration,
     vec::Vec,
 };
 
-use super::hard_call::{HardCall, HardCallQueue};
+use super::{
+    CpuEndpoint, IpiNotification, finish_hard_call,
+    hard_call::{HardCall, HardCallQueue},
+};
+use crate::IrqError;
 
 struct TrackingAllocator;
 
@@ -232,4 +237,87 @@ fn delivery_failure_cancels_a_published_stack_node_without_execution() {
     assert!(call.is_complete());
     assert_eq!(counter.load(Ordering::Relaxed), 0);
     assert_eq!(queue.drain(1).completed, 0);
+}
+
+#[test]
+fn failed_delivery_releases_its_caller_and_retries_the_coalesced_call() {
+    const TIMEOUT: Duration = Duration::from_secs(2);
+    let endpoint = CpuEndpoint::new();
+    let first_executions = AtomicUsize::new(0);
+    let second_executions = AtomicUsize::new(0);
+    let first = pin!(HardCall::new(
+        increment,
+        (&raw const first_executions).cast_mut().cast()
+    ));
+    let second = pin!(HardCall::new(
+        increment,
+        (&raw const second_executions).cast_mut().cast()
+    ));
+    let (first_sending, first_sending_rx) = mpsc::channel();
+    let (fail_first, fail_first_rx) = mpsc::channel();
+    let (first_finished, first_finished_rx) = mpsc::channel();
+    let (second_coalesced, second_coalesced_rx) = mpsc::channel();
+    let (retry_started, retry_started_rx) = mpsc::channel();
+    let (complete_send, complete_send_rx) = mpsc::channel();
+
+    let (coalesced, retried, cancelled, second_outcome) = thread::scope(|scope| {
+        let endpoint = &endpoint;
+        let first = first.as_ref();
+        scope.spawn(move || {
+            // SAFETY: the owning test holds the pinned request through join.
+            unsafe { endpoint.hard_calls.publish(first) };
+            let result = finish_hard_call(endpoint, first, || {
+                endpoint.edge.notify(|| {
+                    first_sending.send(()).unwrap();
+                    fail_first_rx.recv().unwrap();
+                    Err(IrqError::Controller)
+                })
+            });
+            first_finished.send(result).unwrap();
+        });
+        first_sending_rx.recv().unwrap();
+
+        let second = second.as_ref();
+        let second_thread = scope.spawn(move || {
+            // SAFETY: the owning test holds the pinned request through join.
+            unsafe { endpoint.hard_calls.publish(second) };
+            finish_hard_call(endpoint, second, || {
+                let result = endpoint.edge.notify(|| {
+                    retry_started.send(()).unwrap();
+                    complete_send_rx.recv().unwrap();
+                    Ok(())
+                });
+                if result == Ok(IpiNotification::Coalesced) {
+                    second_coalesced.send(()).unwrap();
+                }
+                result
+            })
+        });
+
+        let coalesced = second_coalesced_rx.recv_timeout(TIMEOUT);
+        fail_first.send(()).unwrap();
+        let retried = retry_started_rx.recv_timeout(TIMEOUT);
+        let cancelled = first_finished_rx.recv_timeout(TIMEOUT);
+        // Unblock both old and fixed transports even if a deadline elapsed.
+        // In the failing case this is a manual delivery of the stranded work.
+        complete_send.send(()).unwrap();
+        endpoint.edge.claim();
+        endpoint.hard_calls.drain(2);
+        (coalesced, retried, cancelled, second_thread.join().unwrap())
+    });
+
+    assert_eq!(coalesced, Ok(()));
+    assert_eq!(
+        retried,
+        Ok(()),
+        "the coalesced call needs a new physical IPI"
+    );
+    assert_eq!(
+        cancelled,
+        Ok(Err(IrqError::Controller)),
+        "the failed caller must be released before the other node drains"
+    );
+    assert_eq!(second_outcome, Ok(()));
+    assert_eq!(first_executions.load(Ordering::Relaxed), 0);
+    assert_eq!(second_executions.load(Ordering::Relaxed), 1);
 }

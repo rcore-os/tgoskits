@@ -12,7 +12,7 @@
 
 use alloc::{boxed::Box, vec::Vec};
 use core::{
-    pin::pin,
+    pin::{Pin, pin},
     sync::atomic::{AtomicU8, AtomicUsize, Ordering},
 };
 
@@ -204,13 +204,21 @@ pub unsafe fn call_on_cpu(
     }
 
     let call = pin!(HardCall::new(operation, arg));
-    let queue = &endpoint(cpu)?.hard_calls;
+    let endpoint = endpoint(cpu)?;
     // SAFETY: the request remains pinned on this stack and this function does
     // not return until the target or cancellation path marks it complete.
-    unsafe { queue.publish(call.as_ref()) };
+    unsafe { endpoint.hard_calls.publish(call.as_ref()) };
 
-    if let Err(error) = notify_cpu(cpu)
-        && queue.cancel_after_delivery_error(call.as_ref())
+    finish_hard_call(endpoint, call.as_ref(), || notify_cpu(cpu))
+}
+
+fn finish_hard_call(
+    endpoint: &CpuEndpoint,
+    call: Pin<&HardCall>,
+    notify: impl FnOnce() -> Result<IpiNotification, IrqError>,
+) -> Result<(), IrqError> {
+    if let Err(error) = notify()
+        && endpoint.hard_calls.cancel_after_delivery_error(call)
     {
         return Err(error);
     }
