@@ -263,8 +263,11 @@ static void check_namespace_owners(void)
 
     child = fork();
     if (child == 0) {
+        // PID 1 needs both IDs mapped to create its descendant user namespace.
         if (syscall(SYS_unshare, CLONE_NEWUSER) != 0 ||
             write_file("/proc/self/uid_map", "0 0 1") != 0 ||
+            write_file("/proc/self/setgroups", "deny") != 0 ||
+            write_file("/proc/self/gid_map", "0 0 1") != 0 ||
             syscall(SYS_unshare, CLONE_NEWPID) != 0)
             _exit(1);
         pid_t pid1 = fork();
