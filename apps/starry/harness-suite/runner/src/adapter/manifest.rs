@@ -160,6 +160,64 @@ impl ToolSpec {
     }
 }
 
+/// Map of concrete tool name → `input_template` for entries that define one.
+pub fn input_templates(manifest: &AgentManifest) -> BTreeMap<String, String> {
+    manifest
+        .tools
+        .values()
+        .filter_map(|spec| spec.as_ref())
+        .filter(|spec| !spec.input_template.is_empty())
+        .map(|spec| (spec.name.clone(), spec.input_template.clone()))
+        .collect()
+}
+
+/// Abstract→concrete tool translation for one batch of scripted tool calls.
+///
+/// Calls whose tool name carries an `input_template` get their input object
+/// rebuilt from the template: `{key}` placeholders are filled from the
+/// abstract key/value pairs, JSON-escaped (the template supplies the quotes).
+/// Anything else passes through unchanged.
+pub fn translate_tool_calls(
+    manifest: &AgentManifest,
+    calls: Vec<crate::protocol::ToolCall>,
+) -> Vec<crate::protocol::ToolCall> {
+    translate_calls(&input_templates(manifest), calls)
+}
+
+/// [`translate_tool_calls`] with a pre-extracted template map (for `'static`
+/// scripted handlers).
+pub fn translate_calls(
+    templates: &BTreeMap<String, String>,
+    calls: Vec<crate::protocol::ToolCall>,
+) -> Vec<crate::protocol::ToolCall> {
+    calls
+        .into_iter()
+        .map(|call| match templates.get(&call.name) {
+            Some(template) if !template.is_empty() => crate::protocol::ToolCall {
+                input_json: render_template(template, &call.input_json),
+                ..call
+            },
+            _ => call,
+        })
+        .collect()
+}
+
+/// Render `template` with `{key}` placeholders filled from the abstract input
+/// object's string values. Substituted values are JSON-escaped; surrounding
+/// quotes belong to the template. An unparseable input is returned untouched.
+fn render_template(template: &str, input_json: &str) -> String {
+    let Ok(crate::mock::json::Json::Obj(pairs)) = crate::mock::json::Json::parse(input_json) else {
+        return input_json.to_string();
+    };
+    let mut rendered = template.to_string();
+    for (key, value) in pairs {
+        if let crate::mock::json::Json::Str(text) = value {
+            rendered = rendered.replace(&format!("{{{key}}}"), &crate::mock::json::quote(&text));
+        }
+    }
+    rendered
+}
+
 /// Kind of interactive surface, driving D6 PASS/SKIP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UiKind {

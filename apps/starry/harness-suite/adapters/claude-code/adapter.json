@@ -1,0 +1,35 @@
+{
+  "id": "claude-code",
+  "display_name": "Claude Code",
+  "version": "2.1.331",
+  "protocol": "anthropic",
+  "launch": {
+    "mode": "exec",
+    "cmd": ["{home}/harness-cli/claude", "-p", "{prompt}"],
+    "env": {
+      "ANTHROPIC_BASE_URL": "{mock_url}",
+      "ANTHROPIC_API_KEY": "sk-mock",
+      "ANTHROPIC_SMALL_FAST_MODEL": "mock-model",
+      "CLAUDE_CONFIG_DIR": "{workdir}/.claude-home"
+    }
+  },
+  "config_files": [
+    {
+      "path": ".claude/settings.json",
+      "template": "{\"permissions\":{\"allow\":[\"Read\",\"Write\",\"Edit\",\"Bash\"]},\"env\":{\"ANTHROPIC_BASE_URL\":\"{mock_url}\",\"ANTHROPIC_API_KEY\":\"sk-mock\"}}"
+    }
+  ],
+  "tools": {
+    "write": { "name": "Write", "input_template": "{\"file_path\":\"{path}\",\"content\":\"{content}\"}" },
+    "read": { "name": "Read", "input_template": "{\"file_path\":\"{path}\"}" },
+    "edit": { "name": "Edit", "input_template": "{\"file_path\":\"{path}\",\"old_string\":\"{old}\",\"new_string\":\"{new}\"}" },
+    "shell": "Bash",
+    "search": null,
+    "git": null,
+    "fetch": null
+  },
+  "ui": { "kind": "none", "cmd": [], "exit": "" },
+  "caps": ["D1_FS", "D2_SHELL", "D3_SEARCH", "D4_GIT", "D5_NET"],
+  "markers": { "success": [], "exit_code": 0 },
+  "timeouts": { "default_ms": 180000, "d6_ms": 120000 }
+}

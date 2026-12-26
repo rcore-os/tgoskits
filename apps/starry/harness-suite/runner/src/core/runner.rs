@@ -134,7 +134,22 @@ pub fn run_dimension(
             );
         }
     };
-    let mut server = match MockServer::start(protocol, dim.script(manifest)) {
+    // The scripted handler speaks abstract tools (path/old/new...); translate
+    // each call into the concrete agent's tool names and input shapes before
+    // it reaches the wire.
+    let templates = crate::adapter::manifest::input_templates(manifest);
+    let mut inner_script = dim.script(manifest);
+    let script = Box::new(move |req: &crate::protocol::ModelRequest| {
+        match inner_script(req) {
+            crate::protocol::MockReply::Tools(calls) => {
+                crate::protocol::MockReply::Tools(crate::adapter::manifest::translate_calls(
+                    &templates, calls,
+                ))
+            }
+            other => other,
+        }
+    });
+    let mut server = match MockServer::start(protocol, script) {
         Ok(server) => server,
         Err(err) => {
             return stamp(
