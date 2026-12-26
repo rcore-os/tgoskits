@@ -1,35 +1,42 @@
 # block-io-bench
 
-`block-io-bench` is an operator-facing Starry QEMU app for collecting simple
+`block-io-bench` is an operator-facing StarryOS QEMU benchmark for collecting simple
 filesystem read/write throughput numbers from the current root block device.
 
-Run the same NVMe-backed workload on every supported QEMU architecture with:
+Use the unified benchmark entry to run the same NVMe-backed workload with a real
+Linux baseline followed by StarryOS on every supported QEMU architecture:
 
 ```bash
-cargo xtask starry app qemu -t benchmark/block-io-bench --arch x86_64
-cargo xtask starry app qemu -t benchmark/block-io-bench --arch aarch64
-cargo xtask starry app qemu -t benchmark/block-io-bench --arch riscv64
-cargo xtask starry app qemu -t benchmark/block-io-bench --arch loongarch64
+cargo xtask bench --os starry --test block-io --arch x86_64
+cargo xtask bench --os starry --test block-io --arch aarch64
+cargo xtask bench --os starry --test block-io --arch riscv64
+cargo xtask bench --os starry --test block-io --arch loongarch64
 ```
+
+The default `--os starry` mode boots Linux first and StarryOS second from the same
+rootfs, changing only the boot image and discarding writes. Use `--os linux` to
+run only the Linux side during bring-up; it is not a formal pair result.
 
 The x86_64 SMP matrix uses the same image, NVMe topology, and workload:
 
 ```bash
 for cpus in 1 2 4; do
-  cargo xtask starry app qemu \
-    -t benchmark/block-io-bench \
+  cargo xtask bench \
+    --os starry \
+    --test block-io \
     --arch x86_64 \
     --qemu-config "qemu-x86_64-smp${cpus}.toml"
 done
-cargo xtask starry app qemu -t benchmark/block-io-bench --arch x86_64
+cargo xtask bench --os starry --test block-io --arch x86_64
 ```
 
 To exercise the explicit single-queue INTx fallback with the same workload,
 run:
 
 ```bash
-cargo xtask starry app qemu \
-  -t benchmark/block-io-bench \
+cargo xtask bench \
+  --os starry \
+  --test block-io \
   --arch x86_64 \
   --qemu-config qemu-x86_64-nvme.toml
 ```

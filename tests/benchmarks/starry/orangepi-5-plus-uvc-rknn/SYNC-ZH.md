@@ -325,15 +325,17 @@ sudo -E ./rknn_yolov8_bench \
   --min-confidence 25
 ```
 
-Starry 板端 benchmark 使用单独的 board 配置：
+StarryOS 与 Linux 配对的板端 benchmark 使用统一入口：
 
 ```bash
-cargo xtask starry app board -t benchmark/orangepi-5-plus-uvc-rknn \
+cargo xtask bench --os starry --test uvc-rknn \
   --board-config configs/board-orangepi-5-plus-bench.toml \
-  -b OrangePi-5-Plus
+  --board-type OrangePi-5-Plus
 ```
 
-如果开发板通过非默认共享服务租用，再按实际服务地址追加 `--server` 和 `--port`。
+统一入口不支持 `--server`、`--port`。如果开发板通过非默认共享服务租用，改用底层单端诊断命令 `cargo xtask starry app board -t benchmark/orangepi-5-plus-uvc-rknn` 并追加对应服务和端口参数。
+
+统一性能入口只接受 `configs/board-orangepi-5-plus-bench.toml`。默认 smoke 配置和长跑配置仅用于原单端诊断，不能作为 `bench --board-config` 的性能配置。
 
 板端 benchmark 配置会先跑固定图片验证，再跑实时 UVC benchmark。结束时会输出固定图片验证通过标记、一行机器可解析的 UVC 摘要，以及完成标记：
 

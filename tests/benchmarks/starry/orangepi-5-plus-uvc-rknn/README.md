@@ -219,7 +219,31 @@ cargo xtask starry app board -t benchmark/orangepi-5-plus-uvc-rknn \
   -b OrangePi-5-Plus
 ```
 
-Run the Starry benchmark example on the local board service:
+Run the paired StarryOS/Linux benchmark through the unified entry:
+
+```bash
+cargo xtask bench --os starry --test uvc-rknn \
+  --board-config configs/board-orangepi-5-plus-bench.toml \
+  --board-type OrangePi-5-Plus
+```
+
+`--os starry` runs the benchmark board workload on the board's default Linux
+first, then boots StarryOS and runs the same UVC capture plus RKNN inference.
+The Linux side uses an auto-login ordinary user shell and verifies `uname` and
+`/proc/version`; it never elevates privileges. Both sides require the same
+Orange Pi 5 Plus, UVC camera and NPU with device access, a writable working
+directory, network access to download current-session assets, `sha256sum`,
+`mktemp`, and the predeployed runtime tree. Reading `/dev/video0` is not enough:
+libuvc needs USB interface access, and missing permission makes `uvc_open` fail.
+Do not replace the UVC measurement with a V4L2 smoke. Any upload must come from
+the current session, never an old program. `--os linux` runs only Linux for
+preflight and is not a formal pair. Only `configs/board-orangepi-5-plus-bench.toml`
+is the performance config for unified bench. The default smoke config
+`board-orangepi-5-plus.toml` and `configs/board-orangepi-5-plus-long-run.toml`
+remain original single-side diagnostics and are not valid `bench --board-config`
+values.
+
+For single-side protocol diagnostics, the underlying app command remains:
 
 ```bash
 cargo xtask starry app board -t benchmark/orangepi-5-plus-uvc-rknn \
@@ -227,8 +251,8 @@ cargo xtask starry app board -t benchmark/orangepi-5-plus-uvc-rknn \
   -b OrangePi-5-Plus
 ```
 
-If the board is leased through a non-default shared service, add the matching
-`--server` and `--port` values to either command.
+If the underlying app is leased through a non-default shared service, add the
+matching `--server` and `--port` values to that diagnostic command.
 
 The benchmark board config first runs fixed-image validation, then starts the
 realtime UVC benchmark. The UVC benchmark does not start the HTTP stream. It

@@ -10,11 +10,24 @@ the board session. `init.sh` downloads that session asset before starting the
 test, so the case does not depend on `/usr/bin/uvc-fps` or any other persistent
 board-rootfs preparation.
 
-Run the board example:
+Run the paired board benchmark:
 
 ```bash
-cargo xtask starry app board -t benchmark/orangepi-5-plus-uvc
+cargo xtask bench --os starry --test uvc --board-type OrangePi-5-Plus
 ```
+
+The default `--os starry` lifecycle runs the same workload on the board's
+default Linux first and then on StarryOS. The Linux side uses an auto-login
+ordinary user shell and verifies `uname` and `/proc/version`; it never elevates
+privileges. Reading `/dev/video0` is not sufficient by itself: libuvc also needs
+USB interface access, and missing permission makes `uvc_open` fail. Do not use a
+V4L2 smoke as a substitute for the UVC measurement. A board lease, a writable
+working directory, the same Orange Pi 5 Plus and UVC camera on both sides,
+network access to download current-session assets, `sha256sum`, and `mktemp`
+are required; never reuse an old program. `--os linux` runs only Linux for
+preflight and is not a formal pair. The underlying
+`cargo xtask starry app board -t benchmark/orangepi-5-plus-uvc` command remains
+available for single-side protocol diagnostics.
 
 The lifecycle regression keeps one libuvc device handle open while it executes
 three `streaming -> alt 0 -> streaming` rounds. Each round receives frames,

@@ -5,7 +5,7 @@ sidebar_label: "命令索引"
 
 # 命令索引
 
-所有命令由 `tools/axbuild` 实现，通过 `cargo xtask` 统一入口调用。本文是常用命令和核心参数的索引，帮助读者定位入口、了解常用选项并跳转到详细文档。完整参数、默认值、冲突规则和最新子命令以 `cargo xtask <命令> --help` 和对应系统的文档为准。
+共享构建与运行能力由 `tools/axbuild` 提供，通过 `cargo xtask` 统一入口调用；性能基准的用例选择和调度由 `tg-xtask` 负责，再调用 axbuild 的显式执行能力。本文是**完整的命令参考**：列出每个 `cargo xtask` 顶层命令及其全部子命令、参数和用法示例，并提供到详细原理文档的链接。
 
 ## 1. 调用方式
 
@@ -14,6 +14,8 @@ sidebar_label: "命令索引"
 ```text
 cargo xtask <cmd>  →  cargo run -p tg-xtask -- <cmd>  →  axbuild::run()
 ```
+
+`cargo xtask bench` 是例外：`tg-xtask` 先解析 `--os`、`--test`、`--list` 和 `--plan`，再把单一用例交给显式执行器，不由 axbuild 自行搜索或拼接性能命令。
 
 `.cargo/config.toml` 中预配置了以下别名，使命令更简洁：
 
@@ -44,6 +46,8 @@ cargo arceos qemu --package arceos-httpserver   # 同上
 | `cargo xtask clippy` | workspace clippy（feature × target 矩阵） | [Clippy 检查](./clippy) |
 | `cargo xtask sync-lint` | 可疑 `Relaxed` 原子序和第三方锁适配检查 | [Sync Lint](./sync_lint) |
 | `cargo xtask ci test` | 本地执行 `.github/ci/checks` 清单中的 CI 检查 | 本节 |
+| **性能基准** | | |
+| `cargo xtask bench` | 统一选择并执行 ArceOS、AxVisor、StarryOS 与 Linux 性能基准 | [基准验证](../ci/testing/benchmarks) |
 | **辅助工具** | | |
 | `cargo xtask board` | 远程板卡管理（ls/connect/config） | [板卡管理](./board) |
 | `cargo xtask image` | TGOS rootfs/guest 镜像管理 | [镜像管理](./image) |
@@ -251,6 +255,38 @@ cargo xtask agent-review-bench run --case <id> --agent codex --min-recall 100
 ```
 
 详见 [评审基准](./agent-review-bench)。
+
+### 4.7 性能基准
+
+`cargo xtask bench` 是所有性能测量的公开入口。它只接受显式单选的一个清单用例，按 `--os` 选择后端并沿用原性能清单的默认配置；`--list` 枚举可运行项，`--plan` 打印实际配置、执行器和配对顺序而不启动被测系统。
+
+```bash
+cargo xtask bench --list
+cargo xtask bench --os arceos --test task
+cargo xtask bench --os starry --test block-io --plan
+cargo xtask bench --os starry --test block-io
+cargo xtask bench --os linux --test block-io
+```
+
+参数按运行目标生效，配置覆盖只能使用该条目已有的性能配置，板卡覆盖参数仅用于 Starry/Linux 的板卡项。
+
+| 参数 | 说明 |
+|------|------|
+| `--os <os>` | 后端：`arceos`、`axvisor`、`starry` 或 `linux` |
+| `--test <name>` | 清单中的单一测试名，不接受应用路径、多选或任意命令 |
+| `--list` | 列出可用用例 |
+| `--plan` | 打印选中用例的实际执行计划 |
+| `--arch <ARCH>` | QEMU 项覆盖默认架构，ArceOS runtime-memory 不支持 |
+| `--qemu-config <PATH>` | QEMU 项选择该条目已有的性能配置，ArceOS runtime-memory 不支持 |
+| `--board-config <PATH>` | Starry/Linux 板卡项选择该条目已有的性能配置 |
+| `--board-type <TYPE>` | 仅 Starry/Linux 板卡项覆盖物理板卡类型 |
+| `--linux-kernel <PATH>` | Starry QEMU 配对或 ArceOS runtime-memory 指定内核 |
+
+`--qemu-config` 与 `--board-config` 只能选择当前条目已有的性能配置；`sysbench` 的 `qemu-aarch64.toml` 短烟测以及 `uvc-rknn` 的 smoke、长跑配置仅供单端诊断，不能传给 `bench`。ArceOS `runtime-memory` 只允许 `--linux-kernel` 覆盖，该参数也适用于 Starry QEMU 配对。ArceOS 与 AxVisor 的板卡项固定使用清单默认配置，`bench` 不接受 `--board-config` 或 `--board-type`，也不支持 `--server`、`--port`。需要非默认板卡服务时使用对应 `starry app board`、`axvisor test board` 或 `ktest board` 单端诊断命令。ArceOS 提供 `task`、`component-load`、`component-call` 和 `runtime-memory`，AxVisor 提供 `ivshmem`、`vcpu-perf` 和 `task-switch`。Starry 的 QEMU 项为 `block-io`、`compile-sim`、`ltp-hackbench`、`ltp-netstress`、`wakeup-latency`、`sysbench`，板卡项为 `block-rw`、`network-throughput`、`uvc`、`uvc-rknn`，另有手工项 `aka00-tennis-yolo` 和 `sysbench-board`。`--os starry` 默认先在同配置、同硬件输入上运行真实 Linux，再运行 StarryOS；`--os linux` 只运行 Linux 端，不生成正式双端对比。
+
+AxVisor 的 `task-switch` 正式运行沿用同一个 `axvm` `task_switch` ktest、Orange Pi 5 Plus、固定 CPU `@0x400` 的单 vCPU、FIFO(80)、PMU、`rdtsc`、500,000 次 `spawn` 与 30 轮每轮 10,000,000 次切换，使用 `benchmarks/axvisor/board-orangepi-5-plus/task-switch/pmu/{host.toml,run.toml,guest-builds.toml,guest-build.toml,vm.toml}` 的无 GPIO、无直通虚拟化客户机。它要求 `TASK_SWITCH_PROFILE=pmu` 且完整宿主 ktest 输出 `AXTEST_SUITE_OK`，正式历史指标为 `task-switch-pmu/avg_cycles/index-<n>`，与旧 GPIO 数据分离。原 root 直通和 `latency/` 仅保留为手工诊断，直通资源无法确认 DMA 停止会导致宿主销毁失败，guest 成功也不能视为正式有效测量，不能关闭清理门禁或把旧路径写成通过。
+
+普通 `starry app qemu/board`、`--all`、`--linux-stage`、`arceos board` 和 `ktest board` 行为保持不变，仍用于应用 smoke、单端排查或底层诊断；常规性能测量统一使用 `bench`。16 条 CI check 的清单映射、配对边界和报告规则见 [基准验证](../ci/testing/benchmarks)。
 
 ---
 

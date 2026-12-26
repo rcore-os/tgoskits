@@ -275,11 +275,11 @@ cargo xtask board connect -b JL-LSGD2K10
 
 ```bash
 cargo xtask starry test board --board jl-lsgd2k10
-cargo xtask starry app board -t benchmark/block-rw-bench \
-  --board-config board-jl-lsgd2k10.toml -b JL-LSGD2K10
+cargo xtask bench --os starry --test block-rw \
+  --board-config board-jl-lsgd2k10.toml --board-type JL-LSGD2K10
 ```
 
-启动用例必须输出 `STARRY_JL_LSGD2K10_BOOT_OK`，写测必须输出 `JL_LSGD2K10_BLOCK_RW_BENCH_PASSED`。LS2K1000 AHCI 没有 polling fallback，因此后一个标志同时覆盖真实 LIOINTC 中断链。写测结束后再次正常启动 Linux，并检查 ext4；若发现损坏，应保存串口日志、释放板卡租约并停止验证，不得把 OrangePi-5-Plus 专用的 U-Boot `fsckfix` 流程套到 JL-LSGD2K10。
+写盘基准默认在同一块板卡的默认 Linux 自动登录普通用户 shell 上运行，核对 `uname` 与 `/proc/version` 后再启动 StarryOS；不会自动提权，需预先具备设备访问和工作目录写权限，`HOME` 与 `/` 必须在同一根设备，且只使用本次重新上传的 helper。启动用例必须输出 `STARRY_JL_LSGD2K10_BOOT_OK`，Starry 写测必须输出 `JL_LSGD2K10_BLOCK_RW_BENCH_PASSED`。LS2K1000 AHCI 没有 polling fallback，因此后一个标志同时覆盖真实 LIOINTC 中断链。写测结束后再次正常启动 Linux并检查 ext4；若发现损坏，应保存串口日志、释放板卡租约并停止验证，不得把 OrangePi-5-Plus 专用的 U-Boot `fsckfix` 流程套到 JL-LSGD2K10。
 
 若静态 musl 程序在 `__malloc_allzerop` 内访问低地址失败，不应在 axstd 或应用中
 补同名接口。该符号是 musl mallocng 的内部实现；应先用同一 ELF 对照 QEMU、板端

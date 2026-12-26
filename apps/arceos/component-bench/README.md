@@ -1,16 +1,16 @@
 # ArceOS 组件调用与加载延迟基准
 
-`arceos-component-bench` 在 OrangePi 5 Plus 单核 unikernel 上提供两项**独立构建、独立运行**的基准。从仓库根目录按需选择一条命令：
+`arceos-component-bench` 在 OrangePi 5 Plus 单核 unikernel 上提供两项**独立构建、独立运行**的基准。从仓库根目录通过统一性能入口按需选择一条命令：
 
 ```bash
 # 五个 ELF 组件动态加载：31 轮，共 155 个样本、15 项中位数（μs）
-apps/arceos/component-bench/run.sh board load
+cargo xtask bench --os arceos --test component-load
 
 # 整数接口调用开销：3 项中位数（ns/次）
-apps/arceos/component-bench/run.sh board call
+cargo xtask bench --os arceos --test component-call
 ```
 
-`board` 后必须指定 `load` 或 `call`，没有双项联跑模式。缺少模式或使用未知模式都会显示用法并以非零状态退出，不会构建或申请板卡。用 `apps/arceos/component-bench/run.sh --help` 查看帮助。
+统一入口固定使用 OrangePi 5 Plus 单核默认构建和板卡配置，各运行一次，没有双项联跑模式，也不接受 `--board-config` 或 `--board-type` 覆盖。运行前需要已配置的板卡服务和可用实体板卡，无法自动启动时命令直接失败。它们是真实板卡微基准而不是 `ktest`，因此保留原板卡执行器。需要更换配置、查看主机侧摘要或原始透传时，底层 `apps/arceos/component-bench/run.sh board load` 与 `apps/arceos/component-bench/run.sh board call` 仍保留；缺少模式或使用未知模式时显示用法并以非零状态退出，不构建或申请板卡。
 
 ## 1. call：调用延迟
 
@@ -120,13 +120,13 @@ cargo test --manifest-path apps/arceos/component-bench/module/Cargo.toml --locke
 ```
 
 主 CI 的 `Workspace / Benchmark host checks` 在相关拉取请求中执行这两个宿主机测试命令。`module/` 是独立工作区，需要显式指定 `--manifest-path`。
-基准工作流直接运行板卡上的 `load` 和 `call`，各自构建所需组件。
+基准工作流通过 `cargo xtask bench --os arceos --test component-load` 或 `cargo xtask bench --os arceos --test component-call` 运行板卡上的 `load` 和 `call`，各自构建所需组件并保留原始协议输出。
 
 ### 本地摘要与原始输出
 
-不加 `--raw` 时，脚本用 `mktemp` 将完整构建与串口输出保存到本次运行的唯一日志 `target/arceos-component-bench/board.<模式>.XXXXXXXX.log`，不会覆盖旧日志。终端按收到的顺序实时显示构建、板卡分配、U-Boot、内核、ArceOS 启动和诊断，只隐藏基准机器记录、成功标记和样本。判断时先剥掉 `[VM 1] `、`[test_output] ` 行前缀、行尾 CR 和首尾空白再分类；行内提到这些关键字的诊断照常显示。过滤不改变日志。
+常规测量直接使用上一节的 `component-load` 或 `component-call` 命令，默认已经保持原始协议，不需要再加 `--raw`。若需要在主机侧使用现有过滤与摘要，可执行底层 `run.sh`：不加 `--raw` 时，脚本用 `mktemp` 将完整构建与串口输出保存到本次运行的唯一日志 `target/arceos-component-bench/board.<模式>.XXXXXXXX.log`，不会覆盖旧日志。终端按收到的顺序实时显示构建、板卡分配、U-Boot、内核、ArceOS 启动和诊断，只隐藏基准机器记录、成功标记和样本。判断时先剥掉 `[VM 1] `、`[test_output] ` 行前缀、行尾 CR 和首尾空白再分类；行内提到这些关键字的诊断照常显示。过滤不改变日志。
 
-用法为 `run.sh board load [--raw] [args...]` 或 `run.sh board call [--raw] [args...]`。只有紧跟 `load` 或 `call` 的 `--raw` 才切换到透传模式。此时直接执行 `cargo xtask arceos board`，不创建本地日志或生成摘要；CI 用它采集原始协议行。其他板卡参数追加到命令末尾：
+底层脚本用法为 `run.sh board load [--raw] [args...]` 或 `run.sh board call [--raw] [args...]`。只有紧跟 `load` 或 `call` 的 `--raw` 才切换到透传模式。此时直接执行 `cargo xtask arceos board`，不创建本地日志或生成摘要，便于排查构建或原始串口协议；其他板卡参数追加到命令末尾：
 
 ```bash
 apps/arceos/component-bench/run.sh board load --raw
@@ -174,7 +174,9 @@ python3 tools/ci/ci_perf_report.py --summary --mode call \
 
 xtask 退出码非零、`tee` 或终端过滤失败、日志未通过校验（含缺样本、缺少成功标记）时都不会打印 `PASS`：脚本向标准错误输出失败原因、日志末尾 10 行（去除 ANSI 控制符）和本次日志路径，并以非零状态退出；`cargo` 失败时优先保留它的退出码。过滤只影响终端显示，唯一日志始终是原始输出；默认模式不改变板端协议、计时、中位数算法或 JSON 指标。
 
-### 等价的板卡命令（原始输出）
+### 底层板卡诊断命令
+
+以下命令直接调用原板卡运行器，仅用于构建、固件或串口协议排查；常规性能测量使用 `cargo xtask bench --os arceos --test component-load` 或 `cargo xtask bench --os arceos --test component-call`。
 
 ```bash
 # load
@@ -190,4 +192,4 @@ cargo xtask arceos board \
   --smp 1
 ```
 
-板卡构建配置设置 `max_cpu_num = 1`，运行命令同时传入 `--smp 1`，不要求 OrangePi 5 Plus 以 8 核运行。脚本启用 `set -euo pipefail`，板卡构建或运行失败时原样向外返回非零状态。
+板卡构建配置设置 `max_cpu_num = 1`，运行命令同时传入 `--smp 1`，不要求 OrangePi 5 Plus 以 8 核运行。底层脚本启用 `set -euo pipefail`，板卡构建或运行失败时原样向外返回非零状态；统一入口同样向外传播准备、身份核对、运行和清理失败。

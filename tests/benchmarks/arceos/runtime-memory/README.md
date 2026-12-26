@@ -10,8 +10,10 @@ ArceOS 与 Linux 常驻同一份 Rust 合成工作负载时的宿主进程内存
 
 ## 1. 组成
 
-`benchmark.sh` 是 Benchmarks 工作流和本地复验共用的入口。它准备镜像与独立输出目录，
-调用 `run.py` 测量，正式通过后才为 `tools/ci/ci_perf_report.py` 输出机器标记。
+公开性能入口是 `cargo xtask bench --os arceos --test runtime-memory`；底层
+`benchmark.sh` 负责准备镜像与独立输出目录、调用 `run.py` 测量，并在正式通过后才为
+`tools/ci/ci_perf_report.py` 输出机器标记。脚本仍保留给需要查看宿主机日志或直接调用
+内部流程的诊断场景。
 
 - `guest/src/main.rs`：两端同源的常驻 Rust 工作负载。固定 2 MiB 工作集，
   逐请求重新写入确定性字节模式、按 `index % 256 + 1` 位置权重读回求和、
@@ -46,7 +48,8 @@ ArceOS 与 Linux 常驻同一份 Rust 合成工作负载时的宿主进程内存
   `summary.json` 的 `qemu_version`。
 - 默认使用 `cargo xtask image pull qemu-aarch64`，仅对该命令设置
   `TGOS_IMAGE_EXTRACT_DIR` 为 `${CARGO_TARGET_DIR:-target}/axbuild/images`，
-  从其中的 `qemu-aarch64/linux/linux-qemu` 读取内核。显式指定 `--linux-kernel` 可跳过拉取。
+  从其中的 `qemu-aarch64/linux/linux-qemu` 读取内核。统一入口和底层脚本都支持
+  `--linux-kernel PATH`，显式指定后跳过拉取。
 - `benchmark.sh` 在 `PATH` 中找到 `smem` 时将其路径传给 `run.py --smem`；
   找不到时会提示并继续，不影响正式判定。
 - 两端 QEMU 参数一致：解析后的真实 `qemu-system-aarch64` 作为 argv[0]，`-accel tcg`，
@@ -56,12 +59,22 @@ ArceOS 与 Linux 常驻同一份 Rust 合成工作负载时的宿主进程内存
 
 ## 3. 用法
 
-在仓库根目录执行。默认正式测量两端各 5 轮，每轮预热 30 秒、稳定 120 秒，
-每秒采样并发送 1 个请求。短跑只验证链路，不产生正式指标。
+从仓库根目录使用统一入口执行：
+
+```bash
+cargo xtask bench --os arceos --test runtime-memory
+```
+
+该基准本身已经在同一次测量中比较 Linux 与 ArceOS，因此不需要再指定 `--os linux`。
+默认正式测量两端各 5 轮，每轮预热 30 秒、稳定 120 秒，每秒采样并发送 1 个请求；
+可用 `--linux-kernel target/axbuild/images/qemu-aarch64/linux/linux-qemu` 指定已准备内核。
+统一入口对 `runtime-memory` 仅允许 `--linux-kernel` 这一项覆盖，其他配置保持清单默认值。
+短跑只验证链路，不产生正式指标。
 
 ### 3.1 复验 Benchmarks
 
-不带参数即复现 Benchmarks 中 ArceOS 分组的 `arceos-performance-runtime-memory-aarch64`。
+不带参数调用底层 `benchmark.sh` 即复现 Benchmarks 中 ArceOS 分组的
+`arceos-performance-runtime-memory-aarch64`。需要保留一份独立日志或手工生成报告时使用：
 每次在 `${CARGO_TARGET_DIR:-target}/benchmarks/runtime-memory.XXXXXXXX/results` 新建输出目录，
 实际路径见 `stderr`。正式复验连同报告生成可在 Bash 中执行：
 
@@ -80,7 +93,7 @@ python3 tools/ci/ci_perf_report.py \
 `runtime-memory/reduction` 直接取 `gate.improvement_percent`，单位为 %，越高越好。
 失败时保留非零退出码，不生成机器标记。
 
-本地短跑可使用同一入口。若已准备内核，可在任一模式后追加 `--linux-kernel PATH`：
+本地短跑直接调用底层脚本；若已准备内核，可在任一模式后追加 `--linux-kernel PATH`：
 
 ```bash
 bash tests/benchmarks/arceos/runtime-memory/benchmark.sh --smoke

@@ -70,13 +70,15 @@ export const CASES = {
     suite: {kind: 'ktest-board', package: 'axvm', test: 'vcpu_perf'},
     source: 'tests/benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf',
   },
-  'task-switch': {
-    title: '进程上下文切换开销',
+  'task-switch-pmu': {
+    title: '进程上下文切换开销（真实 PMU）',
     origin: 'custom',
-    description: 'AxVisor 进程上下文切换的平均 CPU 周期，按采样组分别记录。',
+    description:
+      'AxVisor 正式 axvm task_switch 系统 ktest：在 OrangePi 5 Plus 的 CPU 0x400 上以 FIFO(80) 执行 30 轮、每轮 10000000 次切换，读取真实 PMU 周期并聚合展示每次切换的平均值；无物理 GPIO 和设备直通。原 GPIO 口径保留为 task-switch 手工诊断历史记录。',
     category: 'virtualization',
     suite: {kind: 'ktest-board', package: 'axvm', test: 'task_switch'},
-    source: 'tests/benchmarks/axvisor/board-orangepi-5-plus/task-switch',
+    source: 'benchmarks/axvisor/board-orangepi-5-plus/task-switch/pmu',
+    groups: {avg_cycles: '每次切换平均 CPU 周期'},
     // index-0..29 are 30 rounds of the same measurement, not 30 metrics.
     aggregate: true,
   },
@@ -216,8 +218,7 @@ export const CASES = {
 
 /**
  * Cases the manifest no longer produces, kept so the history already stored
- * for them keeps rendering with the metadata and the group titles it was
- * published with.
+ * for them keeps rendering with dedicated metadata, group titles and ids.
  *
  * An entry here is read-only history. It is not a catalog entry, so it takes
  * no part in the manifest reconciliation; it carries neither `suite` nor
@@ -230,6 +231,14 @@ export const CASES = {
  * definitions because their stored ids, groups and series never merge.
  */
 const HISTORICAL_CASES = {
+  'task-switch': {
+    title: '进程上下文切换开销（GPIO 手工诊断）',
+    origin: 'custom',
+    description:
+      '原 AxVisor 物理 GPIO 与设备直通口径下的进程切换平均 CPU 周期，按 30 轮采样组记录，保留作手工诊断历史记录。',
+    category: 'virtualization',
+    aggregate: true,
+  },
   'ivc-bench': {
     title: 'IVSHMEM 通道带宽',
     origin: 'custom',
@@ -365,6 +374,8 @@ export const COMPARISONS = [
       // The report lists the ten maxima (287, 283, 265, 246, 254, 243, 237,
       // 253, 247, 249), so the reference is drawn as mean, minimum and
       // maximum, like the rounds of AxVisor.
+      // This reference belongs only to the historical GPIO path; the PMU
+      // case uses a different group key and must not inherit it.
       'task-switch/avg_cycles': {
         value: 256,
         min: 237,
@@ -513,6 +524,7 @@ export function categoryTitle(category) {
  * stay with the id itself.
  */
 const SORT_ANCHORS = {
+  'task-switch': 'task-switch-pmu',
   'ivc-bench': 'ivshmem-roundtrip',
   'ivshmem-bench': 'ivshmem-roundtrip',
 };

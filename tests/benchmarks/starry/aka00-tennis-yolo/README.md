@@ -136,7 +136,9 @@ akars_tennis/
 复用仓库中的 WiFi 凭据。缺少归档、下载失败、解包失败、验证标记缺失或
 汇总标记缺失都会输出失败标记，而不是退回到预装二进制继续跑。
 
-CI 中一次完整的构建与板端运行是：
+通过统一性能入口测量时，命令为 `cargo xtask bench --os starry --test aka00-tennis-yolo --board-type AKA-00-SG2002`。运行前需按上文准备部署归档，并预置串口自动登录的默认 Linux 和可用 TPU；两端会话脚本需要网络下载本轮资产，并依赖 `sha256sum`、`mktemp`。离线板不能以旧持久化程序参与配对；默认 Linux 出现登录提示时，流程会安全停止。
+
+该手工用例当前未激活 CI。一次完整的构建与板端功能验证是：
 
 ```bash
 tests/benchmarks/starry/aka00-tennis-yolo/scripts/setup.sh

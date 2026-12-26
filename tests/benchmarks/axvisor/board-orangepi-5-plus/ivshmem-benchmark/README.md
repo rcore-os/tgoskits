@@ -67,9 +67,15 @@ orangepi ALL=(root) NOPASSWD: /usr/sbin/insmod /guest/ivshmem/benchmark/linux/iv
 
 ## 3. 运行验收
 
-板端准备完成后，从 TGOSKits 仓库根目录运行板测。测试先准备 Linux，再启动 Zephyr，最后返回 Linux 执行往返基准并检查两端结果。
+板端准备完成后，从 TGOSKits 仓库根目录通过统一性能入口运行板测：
 
-下面的命令选择当前用例和板服务中注册的 Orange Pi 5 Plus 板卡类型，板级 TOML 控制整体超时与失败正则。
+```sh
+cargo xtask bench --os axvisor --test ivshmem
+```
+
+统一入口固定沿用基准清单中的 Orange Pi 5 Plus 构建和板卡配置，不接受 `--board-config` 或 `--board-type` 覆盖；需要显式指定配置时使用下面的底层板测入口。这里的“两端”是 AxVisor 下的 Linux 与 Zephyr 客户机，不走 Starry 与宿主 Linux 的配对路径。实体板卡必须由板卡服务分配，持久根分区中的 Linux、模块、程序和 Zephyr 资产必须与本次归档一致。
+
+需要排查固件、U-Boot、串口或原板测协议时，仍可直接运行底层 AxVisor 板测入口；下面的命令选择当前用例和板服务中的 Orange Pi 5 Plus 板卡类型，板级 TOML 控制整体超时与失败正则：
 
 ```sh
 cargo xtask axvisor test board \
