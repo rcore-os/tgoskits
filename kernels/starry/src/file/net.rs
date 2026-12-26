@@ -72,6 +72,8 @@ pub struct Socket {
     ip_domain: u32,
     async_mode: AtomicBool,
     owner: AtomicI32,
+    v6only: AtomicBool,
+    bound: AtomicBool,
 }
 
 impl Socket {
@@ -88,6 +90,8 @@ impl Socket {
             ip_domain,
             async_mode: AtomicBool::new(false),
             owner: AtomicI32::new(0),
+            v6only: AtomicBool::new(false),
+            bound: AtomicBool::new(false),
         }
     }
 
@@ -193,11 +197,10 @@ impl Socket {
             StarryError::WouldBlock,
             || self.inner.try_accept(),
         )?;
-        Ok(Self::in_network(
-            inner,
-            self.ip_domain,
-            self.network.clone(),
-        ))
+        let accepted = Self::in_network(inner, self.ip_domain, self.network.clone());
+        accepted.v6only.store(self.v6only.load(Ordering::Acquire), Ordering::Release);
+        accepted.mark_bound();
+        Ok(accepted)
     }
 
     pub fn ip_domain(&self) -> u32 {
@@ -213,6 +216,22 @@ impl Socket {
 
     pub(crate) fn is_unix(&self) -> bool {
         matches!(&self.inner, SocketInner::Unix(_))
+    }
+
+    pub(crate) fn v6only(&self) -> bool {
+        self.v6only.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_v6only(&self, enabled: bool) -> StarryResult<()> {
+        if self.bound.load(Ordering::Acquire) {
+            return Err(StarryError::InvalidInput);
+        }
+        self.v6only.store(enabled, Ordering::Release);
+        Ok(())
+    }
+
+    pub(crate) fn mark_bound(&self) {
+        self.bound.store(true, Ordering::Release);
     }
 
     /// Captures the current process generation for Unix socket ownership.

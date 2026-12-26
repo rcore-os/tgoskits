@@ -1,4 +1,5 @@
 use alloc::boxed::Box;
+use core::net::SocketAddr;
 
 #[cfg(feature = "net")]
 use ax_net::vsock::VsockSocket;
@@ -176,6 +177,7 @@ pub fn sys_bind(
     debug!("sys_bind <= fd: {fd}, addr: {addr:?}");
 
     socket.bind(addr)?;
+    socket.mark_bound();
 
     Ok(0)
 }
@@ -189,13 +191,27 @@ pub fn sys_connect(
     let socket = Socket::from_fd(fd)?;
     let mut addr = SocketAddrEx::read_from_user(current, addr, addrlen)?;
     if socket.ip_domain() == AF_INET6 {
+        if socket.v6only()
+            && let SocketAddrEx::Ip(SocketAddr::V6(addr)) = addr
+            && addr.ip().to_ipv4_mapped().is_some()
+        {
+            return Err(StarryError::from(Errno::ENETUNREACH));
+        }
         addr = normalize_socket_addr_ex_for_ip_stack(addr, false)?;
     }
     debug!("sys_connect <= fd: {fd}, addr: {addr:?}");
 
-    socket.connect_user(current, addr)?;
-
-    Ok(0)
+    match socket.connect_user(current, addr) {
+        Ok(()) => {
+            socket.mark_bound();
+            Ok(0)
+        }
+        Err(StarryError::InProgress) => {
+            socket.mark_bound();
+            Err(StarryError::InProgress)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 pub fn sys_listen(fd: i32, backlog: i32) -> StarryResult<isize> {

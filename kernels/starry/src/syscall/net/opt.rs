@@ -564,7 +564,6 @@ macro_rules! call_dispatch {
             // (PROTO_TCP, TCP_SYNCNT) => ...,         // TODO: needs kernel support
             // (PROTO_TCP, TCP_WINDOW_CLAMP) => ...,   // TODO: needs kernel support
             // (PROTO_IP, IP_OPTIONS) => ...,          // TODO: needs kernel support
-            // (IPPROTO_IPV6, IPV6_V6ONLY) => ...,     // TODO: currently hardcoded inline
         }
     }};
     ($dispatch:ident, $in:expr, $($pat:pat => $which:ident $(as $conv:ty)?),* $(,)?) => {
@@ -738,8 +737,14 @@ pub fn sys_getsockopt(
     }
 
     if level == IPPROTO_IPV6 as u32 && optname == IPV6_V6ONLY {
-        // TODO: Store and enforce IPV6_V6ONLY once native IPv6 sockets exist.
-        write_fixed(current, optval, optlen_ptr, optlen, 0_i32)?;
+        ensure_ipv6_socket(&socket)?;
+        write_fixed(
+            current,
+            optval,
+            optlen_ptr,
+            optlen,
+            i32::from(socket.v6only()),
+        )?;
         return Ok(0);
     }
 
@@ -980,8 +985,9 @@ pub fn sys_setsockopt(
     }
 
     if level == IPPROTO_IPV6 as u32 && optname == IPV6_V6ONLY {
-        // TODO: Store and enforce IPV6_V6ONLY once native IPv6 sockets exist.
-        let _ = get::<i32>(current, optval, optlen)?;
+        ensure_ipv6_socket(&socket)?;
+        let enabled = read_int_sockopt(current, optval, optlen)? != 0;
+        socket.set_v6only(enabled)?;
         return Ok(0);
     }
 
