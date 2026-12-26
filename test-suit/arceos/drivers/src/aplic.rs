@@ -1,3 +1,5 @@
+extern crate ax_std as std;
+
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use ax_irq::{self as host, AutoEnable, HwIrq, IrqError, IrqId, IrqRequest, IrqReturn, ShareMode};

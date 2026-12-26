@@ -12,7 +12,7 @@ virtio-snd = ["ax-driver/virtio-snd"]
 plic-retirement = ["dep:virtio-drivers", "ax-driver/virtio-core"]
 
 [dependencies]
-axplat-dyn = { workspace = true, features = [] }
+axplat-dyn.workspace = true
 arceos.workspace = true
 ax-cpu.workspace = true
 ax-irq.workspace = true
@@ -30,6 +30,8 @@ acpica-interpreter = { workspace = true, optional = true }
 
 [target.'cfg(target_arch = "riscv64")'.dependencies]
 ax-std = { workspace = true, optional = true, default-features = false, features = ["hv", "smp"] }
+axplat-dyn = { workspace = true, features = ["smp", "hv"] }
+arceos = { workspace = true, features = ["smp"] }
 ax-mm.workspace = true
 ax-sync.workspace = true
 rdrive.workspace = true

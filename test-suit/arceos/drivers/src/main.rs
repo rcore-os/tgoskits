@@ -45,5 +45,5 @@ fn main() {
 axplat_dyn::entry!(start, arceos::start_secondary);
 
 fn start(boot: arceos::PrimaryBoot) -> ! {
-    arceos::start(boot, || main())
+    arceos::start(boot, main)
 }
