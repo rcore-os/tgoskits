@@ -77,5 +77,5 @@ run terser  TERSER_DONE  carpets/TerserCarpet.js
 run eslint  ESLINT_DONE  carpets/EslintCarpet.js
 run cjsesm  CJSESM_DONE  carpets/CjsEsmCarpet.js
 echo "AGGREGATE: PASS=$PASS TOTAL=$TOTAL"
-[ "$PASS" -eq 7 ] || finish "only $PASS of $TOTAL node-lib modules passed"
+[ "$PASS" -eq "$TOTAL" ] && [ "$TOTAL" -gt 0 ] || finish "only $PASS of $TOTAL node-lib modules passed"
 finish ""
