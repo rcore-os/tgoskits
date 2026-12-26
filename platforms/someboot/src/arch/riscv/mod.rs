@@ -104,7 +104,7 @@ impl ArchTrait for Arch {
     -> Result<crate::mem::VirtualAddressSpaceLayout, crate::mem::VirtualAddressSpaceError> {
         crate::mem::VirtualAddressSpaceLayout::try_new(
             crate::mem::configured_user_space(if usize::BITS == 32 {
-                0xC000_0000
+                addrspace::PAGE_OFFSET
             } else {
                 1usize << 38
             }),
