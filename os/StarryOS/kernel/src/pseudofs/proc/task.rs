@@ -530,6 +530,15 @@ impl ProcDirOps for ThreadDir {
                     )),
                     SimpleFileOperation::Write(data) => {
                         if !data.is_empty() {
+                            // Linux oom_score_adj_write() uses
+                            // memdup_user_nul() + kstrtoint(): the first NUL
+                            // terminates the number. runc's nsexec writes its
+                            // bootstrap value verbatim as "0\0", so the write
+                            // must not treat the NUL as trailing garbage.
+                            let data = match data.iter().position(|&byte| byte == 0) {
+                                Some(end) => &data[..end],
+                                None => data,
+                            };
                             let value = str::from_utf8(data)
                                 .ok()
                                 .and_then(|it| it.trim_ascii_end().parse::<i32>().ok())
