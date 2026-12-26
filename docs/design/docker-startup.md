@@ -17,14 +17,14 @@
 
 ## 2. 现状基线：已具备的容器 ABI 能力
 
-以下结论基于对 `os/StarryOS/kernel`、`net/ax-net`、`fs/ax-fs-ng`、`components/ax-cgroup` 的代码核查（分支 `debin/docker-startup` 对应 `origin/dev` @ `eaa72c52b`）。
+以下结论基于对 `os/StarryOS/kernel`、`net/ax-net`、`fs/ax-fs-ng`、`components/ax-cgroup` 的代码核查（当前基线：`origin/dev`；下表区分主线已有能力与本 PR 补齐的容器缺口）。
 
 | 能力 | 状态 | 代码位置 |
 | --- | --- | --- |
 | PID/MNT/UTS/IPC/USER/CGROUP 命名空间 | ✅ 已实现 | `os/StarryOS/kernel/src/namespace/{pid 语义经 task、mnt.rs、uts.rs、ipc.rs、user.rs、cgroup.rs}` |
 | 网络命名空间（per-process） | ✅ 已实现 | `namespace/net.rs`（NetNamespace、初始 ns 仅 loopback） |
 | `unshare(2)` / `setns(2)` | ✅ 已实现（NsFd + PidFd 双通道，cap 校验） | `syscall/task/namespace.rs` |
-| `/proc/<pid>/ns/<type>` 文件 | ✅ 已实现（inode=ns id，可 bind-mount） | `pseudofs/proc.rs` `"ns"` `SimpleDir::new_maker` |
+| `/proc/<pid>/ns/<type>` 文件 | ✅ 已实现（inode=ns id；net/ipc 命名空间 id 从 1 起始，`st_ino` 非零，可 bind-mount） | `pseudofs/proc/magic.rs`、`file/nsfd.rs` |
 | PID 命名空间身份（每层 ns 一个号） | ✅ 已实现 | `task/pid.rs`（`starry-pid-namespace-identity.md`） |
 | cgroup v2 接口 + pids 控制器 | ✅ 已实现（controllers/subtree_control/pids.max 等） | `components/ax-cgroup`、`kernel/src/cgroup/mod.rs`、`sysfs.rs` 预建 `/sys/fs/cgroup` 挂载点 |
 | seccomp（STRICT/FILTER/TSYNC/GET_ACTION_AVAIL） | ✅ 已实现 | `syscall/sys.rs:981` |
@@ -32,7 +32,7 @@
 | ptrace | ✅ 已实现 | `syscall/task/ptrace.rs` |
 | `clone3` / `pidfd_open` / `waitid(P_PIDFD)` | ✅ 已实现 | `syscall/task/clone.rs`、`syscall/fs/pidfd.rs`、`syscall/task/wait.rs:129` |
 | `execveat(AT_EMPTY_PATH)` + memfd 执行 | ✅ 已实现（`/memfd:<name> (deleted)` 显示路径） | `syscall/task/execve.rs:116` |
-| `pivot_root` + `umount2(MNT_DETACH)` | ✅ 已实现（Linux 语义） | `syscall/fs/mount.rs:870` |
+| `pivot_root` + `umount2(MNT_DETACH)` | ✅ 已实现（Linux 语义） | `fs/ax-fs-ng/src/fs_core/context.rs` `pivot_root`、`syscall/fs/mount.rs` |
 | `mount(MS_SLAVE/MS_PRIVATE/MS_REC)` | ✅ 已实现 | `syscall/fs/mount.rs:53,629` |
 | tmpfs | ✅ 已实现（`/dev/shm`/`/run` 可用） | `pseudofs/tmp.rs` |
 | devpts（`/dev/ptmx` + `/dev/pts`） | ✅ 已实现 | `pseudofs/dev/mod.rs:551,560` |
@@ -40,11 +40,15 @@
 | `madvise` 提示字（NORMAL/RANDOM/SEQUENTIAL/WILLNEED） | ✅ 已接受（bbolt 依赖） | `syscall/mm/mmap.rs:997` |
 | `epoll_pwait` sigsetsize 条件校验 | ✅ 与 Linux 一致（仅 sigmask 非空时校验） | `syscall/io_mpx/epoll.rs` `do_epoll_wait` |
 | `/proc/<pid>/stat` starttime | ✅ 已填充（`ThreadAccounting::start_time_ns` 捕获，渲染为 ticks，单测覆盖） | `task/stat.rs`、`task/thread.rs` |
-| `openat2(2)` RESOLVE_* 约束（BENEATH/IN_ROOT/NO_XDEV/NO_SYMLINKS/NO_MAGICLINKS） | ✅ 已强制执行（`RESOLVE_CACHED` 暂不支持 dcache-only 查找，任何携带该标志的打开统一返回 EAGAIN——包括 Linux 会命中缓存的场景，调用方按 openat2(2) 约定去掉该标志重试；错误优先级对齐 `link_path_walk`） | `fs/ax-fs-ng/src/fs_core/{constraints.rs,context.rs}`、`file/open.rs`、`syscall/fs/fd_ops.rs` |
-| procfs magic link（`exe`/`fd/N`/`ns/<type>`）在 `openat2` 空间约束下的跳转 | ✅ 与 Linux `nd_jump_link()` 对齐：带 `RESOLVE_BENEATH`/`IN_ROOT` 时一律 `EXDEV`（`LOOKUP_IS_SCOPED`）；`RESOLVE_NO_XDEV` 仅在目标挂载不同时 `EXDEV`。`/proc/<pid>/fd/N` 与 `/proc/<pid>/exe` 携带目标 `Location`（fd 为 procfs 对象或 exe 位于 procfs 挂载时同挂载放行），匿名 pipe/socket 与 namespace 对象没有 VFS 挂载身份，按跨挂载处理 | `fs/axfs-ng-vfs/src/node/mod.rs` `NodeOps::magic_link_target`、`fs/ax-fs-ng/src/fs_core/context.rs` `try_resolve_symlink_constrained`、`os/StarryOS/kernel/src/pseudofs/{proc.rs,file.rs}` |
-| `pivot_root(".", ".")` 惯用法（runc/docker 标准 pivot 流程） | ✅ 已支持（old root 堆叠于新根 `/`，`umount2(".", MNT_DETACH)` 收尾） | `fs/axfs-ng-vfs/src/mount/mod.rs` `pivot_mount`、`syscall/fs/mount.rs` |
+| `openat2(2)` RESOLVE_* 约束（BENEATH/IN_ROOT/NO_XDEV/NO_SYMLINKS/NO_MAGICLINKS） | ✅ 已强制执行（`ResolveFlags` 统一路径遍历；`RESOLVE_CACHED` 暂不支持 dcache-only 查找，任何携带该标志的打开统一返回 EAGAIN——包括 Linux 会命中缓存的场景，调用方按 openat2(2) 约定去掉该标志重试） | `fs/ax-fs-ng/src/fs_core/walk.rs`、`file/open.rs`、`syscall/fs/fd_ops.rs` `open_path` |
+| procfs magic link（`exe`/`fd/N`/`ns/<type>`）的解析 | ✅ 由 `StarryLinkResolver` 解析到实际目标（`Location` 跳转或进程内终端对象），路径约束由 `walk.rs` 按 flag 执行；跨进程访问按 `PTRACE_MODE_READ_FSCREDS` 校验 | `os/StarryOS/kernel/src/pseudofs/proc/magic.rs`、`fs/ax-fs-ng/src/fs_core/walk.rs` |
+| `pivot_root(".", ".")` 惯用法（runc/docker 标准 pivot 流程） | ✅ 已支持（old root 堆叠于新根 `/`，`umount2(".", MNT_DETACH)` 收尾） | `fs/axfs-ng-vfs/src/mount/mod.rs` `pivot_mount_in`、`fs/ax-fs-ng/src/fs_core/context.rs` `pivot_root`、`syscall/fs/mount.rs` |
+| cgroup2 经 `fsopen`/`fsconfig`/`fsmount` 挂载 | ✅ 已实现（`cgroup2` 文件系统类型与 `nsdelegate` 选项） | `pseudofs/mount_types.rs`、`syscall/fs/mount.rs` |
 | cgroup v2 设备控制器 `bpf(2)`（`BPF_PROG_TYPE_CGROUP_DEVICE` / `BPF_CGROUP_DEVICE`） | ❌ 不实现，整族显式返回 `EOPNOTSUPP`，不伪造设备策略生效；非 rootless runc 的探针据此禁用设备过滤 | `os/StarryOS/kernel/src/ebpf/device_controller.rs` |
-| `/proc/<pid>/exe` magic link 直连后备文件 | ✅ 已实现（memfd 执行显示 `/memfd: (deleted)` 也能打开）；跨进程打开按 `PTRACE_MODE_READ_FSCREDS` 校验 fsUID/fsGID 三元组，非 dumpable 目标需 `CAP_SYS_PTRACE` | `syscall/fs/fd_ops.rs` `try_open_proc_exe` + `task/process_image.rs` `exe_location` |
+| `/proc/<pid>/exe` magic link 直连后备文件 | ✅ 已实现（memfd 执行显示 `/memfd: (deleted)` 也能打开）；跨进程打开按 `PTRACE_MODE_READ_FSCREDS` 校验 fsUID/fsGID 三元组，非 dumpable 目标需 `CAP_SYS_PTRACE` | `pseudofs/proc/magic.rs`、`mm/aspace` `executable_location` |
+| 匿名 pipe/socket 的 `fchown`/`fchmod`（本 PR） | ✅ 元数据由共享锁保护并原子提交；授权与提交在同一临界区；匿名 pipe 初始 owner 为创建者 fsuid/fsgid；`-1` 逐字段、set-id 清理对齐 `chown_common` | `file/{mod.rs,pipe.rs,net.rs}`、`syscall/fs/ctl.rs` |
+| `/proc/sys/net/ipv4/ip_forward`（本 PR） | ✅ 只读报告 `0`（内核不做 IPv4 转发）；写入返回 `EOPNOTSUPP` | `pseudofs/proc/sysctl.rs` |
+| `/proc/<pid>/oom_score_adj` 写入（本 PR） | ✅ 以首个 NUL 终止数字（runc 写入 `"0\0"`），越界仍 `EINVAL` | `pseudofs/proc/task.rs` |
 | `prctl` PDEATHSIG / NO_NEW_PRIVS | ✅ 已实现 | `syscall/task/ctl.rs:407,578` |
 | `copy_file_range` | ✅ 有真实实现；syscall 走 async 运行时（`block_on`/`poll_io`），无 Go netpoll M 线程阻塞风险 | `syscall/fs/io.rs:841` |
 | ext4（`rsext4`）含 jbd2 | ✅ 可用（无 credit 机制，不存在 journal 中毒类问题） | `fs/rsext4` |
@@ -98,14 +102,14 @@ runc 单容器（`qemu-docker/docker-runc-run`）、containerd `ctr run`（`qemu
 
 - [x] rootfs：Debian arm64 用户态；`/proc`、`/sys`、`/dev` 挂载，`/sys/fs/cgroup` 预建 cgroup2 挂载点。
 - [x] 验证 `/proc/self/ns/*` 可读、`unshare` / `setns` 回退、`mount -t tmpfs`、`/dev/ptmx`、AF_UNIX `SCM_RIGHTS` 传递。
-- [x] 配套内核修复：`/proc/filesystems` 补齐 ramfs/devpts/cgroup2/overlay、cgroup2 经 `fsopen` 挂载、net/ipc ns id 从 1 起始、axbuild 为 runtime-only rootfs 用例提取受管 Alpine 工具链 sysroot。
+- [x] 配套内核能力：`/proc/filesystems` 注册表与 cgroup2 `fsopen` 挂载（主线）、net/ipc ns id 从 1 起始（本 PR）、axbuild 为 runtime-only rootfs 用例提取受管 Alpine 工具链 sysroot（本 PR）。
 
 验收：`cargo xtask starry test qemu --arch aarch64 -c qemu-docker/docker-guest-env` 全绿。
 
 ### Phase 2 — runc 单容器（已完成 Stage A：`qemu-docker/docker-runc-run`）
 
 - [x] 静态部署官方 runc 1.1.15（构建时下载 + sha256 钉死）+ busybox OCI bundle（空 capabilities、pid/mount/uts/ipc ns、仅 /proc 挂载）。
-- [x] 补齐 runc 依赖的内核缺口：starttime 渲染、`oom_score_adj` NUL 结尾写入、memfd 0777、匿名 fd `fchown/fchmod`、`/proc/<pid>/exe` magic link 直连后备文件、`bpf(2)` cgroup-device 命令显式拒绝（`EOPNOTSUPP`，不伪造设备策略生效）、`pivot_root(".", ".")`、`openat2` RESOLVE_* 约束强制（见 §2 表格）。
+- [x] runc 依赖的内核缺口：starttime、`/proc/<pid>/exe`、`openat2`、`pivot_root` 等路径语义在主线已有；本 PR 补齐 `oom_score_adj` NUL 结尾写入、memfd 0777 与元数据解析、匿名 fd `fchown/fchmod`、`bpf(2)` cgroup-device 命令显式拒绝（`EOPNOTSUPP`，不伪造设备策略生效）、`/proc/sys/net/ipv4/ip_forward`（见 §2 表格）。
 - [x] `runc run` busybox 容器（Stage A，rootless）：`echo`、退出码传播、uts/pid/mount 隔离生效。
 - [ ] Stage B（cgroups 启用后 `pids.max=2` 超限 `fork` 返回 EAGAIN）：本内核不实现 cgroup 设备控制器，非 rootless runc 的 cgroup v2 设备策略初始化失败，因此 Stage B 暂不可执行、由用例显式跳过；待实现真实设备控制器后再作为验收项。
 
@@ -134,7 +138,7 @@ runc 单容器（`qemu-docker/docker-runc-run`）、containerd `ctr run`（`qemu
 
 本阶段未验证：容器的 `ctr tasks` 停止/删除生命周期、`ctr exec`、cgroup 资源限制（无 cpu、
 memory 控制器）、CRI/CNI 网络（内核无 netfilter/CNI）、`keyctl`（runc 调用，内核未实现，
-仅告告不阻塞）。
+仅警告不阻塞）。
 
 ### Phase 4 — dockerd
 
@@ -164,7 +168,7 @@ dockerd 的启动参数对应本内核的能力边界，每项都有具体原因
 
 本阶段未验证：`--network=host` 下的联网工作负载（内核无 netfilter，Docker 网络目前不可用），
 `docker ps`、`docker logs`、`docker exec` 等生命周期操作，seccomp 配置，以及 `quotactl`、`keyctl` 等
-内核未实现的系统调用（dockerd 与 runc 会调用，目前仅为告告，不阻塞启动和运行）。
+内核未实现的系统调用（dockerd 与 runc 会调用，目前仅为警告，不阻塞启动和运行）。
 
 ## 5. 验证矩阵
 
@@ -177,7 +181,6 @@ dockerd 的启动参数对应本内核的能力边界，每项都有具体原因
 | 内核 | seccomp FILTER | 白名单外 syscall 返回 `EPERM`/`SIGSYS` |
 | runc | busybox `runc run`（`qemu-docker/docker-runc-run`） | Stage A：init 起停正确，ns 隔离可见；Stage B（pids.max EAGAIN）因设备控制器未实现而跳过 |
 | runc | 内核语义探针（starttime/oom NUL/memfd/pipe fchown/bpf 设备控制器拒绝） | `docker-runc-run-probe` 全部断言通过 |
-| 内核 | openat2 RESOLVE_*（`qemu/system/bugfix-openat2-resolve-constraints`） | 合规路径成功，越界 EXDEV/ELOOP，错误优先级与 Linux 一致 |
 | containerd | `ctr run`（`qemu-docker/docker-containerd-run`） | 容器经 shim 与 rootless runc 启动并输出预期文本；停止/删除与 `ctr exec` 生命周期未验证 |
 | dockerd | `docker run hello-world`（`qemu-docker/docker-run`） | dockerd 启动并响应客户端，`docker load` 导入镜像，容器输出镜像自带文字并以 0 退出 |
 | dockerd | `docker run --network=host` | 未验证：内核无 netfilter，Docker 网络目前不可用 |
