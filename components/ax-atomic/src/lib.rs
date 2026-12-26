@@ -79,7 +79,8 @@ compile_error!("ax-atomic selects more than one bare-metal atomic backend");
 #[cfg(all(
     not(target_has_atomic = "64"),
     any(target_os = "linux", target_os = "android"),
-    not(feature = "fallback")
+    not(feature = "fallback"),
+    not(ax_atomic_riscv32_smode)
 ))]
 compile_error!("on Linux/Android targets without native 64-bit atomics, enable `fallback`");
 

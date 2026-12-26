@@ -10,8 +10,10 @@ categories = ["no-std", "hardware-support"]
 
 # Hosted Linux/Android targets keep the lock-based portable-atomic fallback
 # isolated from the bare-metal backend selected by `single-core` or `smp`.
-# The ArceOS riscv32 std build additionally opts into the S-mode backend via
-# the `ax_atomic_riscv32_smode` cfg injected by axbuild.
+# `fallback` is the explicit caller opt-in required by that hosted path; it
+# does not toggle the dependency. The ArceOS riscv32 std build instead opts
+# into the S-mode backend via the `ax_atomic_riscv32_smode` cfg injected by
+# axbuild.
 [target.'cfg(all(not(target_has_atomic = "64"), any(target_os = "linux", target_os = "android")))'.dependencies]
 portable-atomic = { version = "1", default-features = false, features = ["fallback"] }
 

@@ -816,19 +816,17 @@ pub(crate) fn resolve_std_cargo_config(
                  max_cpu_num must be 1"
             );
         }
-        if config
-            .features
-            .iter()
-            .any(|feature| feature == "smp" || feature.ends_with("/smp"))
-        {
+        if package_enables_feature(
+            package,
+            metadata,
+            &config.features,
+            include_default_features,
+            "ax-atomic",
+            "smp",
+        )? {
             bail!(
                 "target `{target}` uses the single-hart RISC-V32 S-mode atomic backend; remove \
-                 SMP feature `{}`",
-                config
-                    .features
-                    .iter()
-                    .find(|feature| feature.as_str() == "smp" || feature.ends_with("/smp"))
-                    .unwrap()
+                 SMP features or use a single-hart feature set"
             );
         }
     }
@@ -840,6 +838,10 @@ pub(crate) fn resolve_std_cargo_config(
     // environment override supersedes the generated target configuration.
     let mut extra_rustflags = std::mem::take(&mut config.rustflags);
     extra_rustflags.insert(0, format!("-Clink-args=-T{ARCEOS_LINKER_SCRIPT}"));
+    if target.starts_with("riscv32") {
+        extra_rustflags.push("--cfg".to_string());
+        extra_rustflags.push("ax_atomic_riscv32_smode".to_string());
+    }
     let mut cargo = into_base_cargo_config(
         config,
         package.to_string(),
@@ -864,11 +866,7 @@ pub(crate) fn resolve_std_cargo_config(
         .display()
         .to_string(),
     );
-    let mut rustflags = toolchain_rustflags_for_mmu(&cargo.env, mmu_enabled);
-    if target.starts_with("riscv32") {
-        rustflags.push("--cfg".to_string());
-        rustflags.push("ax_atomic_riscv32_smode".to_string());
-    }
+    let rustflags = toolchain_rustflags_for_mmu(&cargo.env, mmu_enabled);
     cargo.extra_config = Some(
         std_cargo_config_path(
             axbuild_dir,
@@ -951,18 +949,18 @@ pub(crate) fn into_prepared_no_std_cargo_config_with_metadata_and_defaults(
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
     let mut rustflags = toolchain_rustflags_for_mmu(&build_env, mmu_enabled);
+    let mut extra_rustflags = std::mem::take(&mut config.rustflags);
     apply_bare_atomic_backend(
         &config,
         package,
         target,
         metadata,
         include_default_features,
-        &mut rustflags,
+        &mut extra_rustflags,
     )?;
     rustflags.extend(link_mode.rustflags(target));
     let bare_target = freestanding_build_target_for(target);
     let args = build_cargo_args(target, &rustflags);
-    let extra_rustflags = std::mem::take(&mut config.rustflags);
     let mut cargo = into_base_cargo_config(
         config,
         package.to_string(),

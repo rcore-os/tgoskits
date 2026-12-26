@@ -276,21 +276,14 @@ fn std_riscv32_injects_smode_atomic_cfg_and_rejects_smp() {
     };
     let cargo = into_prepared_std_cargo_config_with_metadata(
         info,
-        "arceos-helloworld",
+        "arceos-test-suit",
         "riscv32imac-unknown-none-elf",
         &metadata,
         root.path(),
         default_runtime(),
     )
     .unwrap();
-    let source = fs::read_to_string(cargo.extra_config.as_ref().unwrap()).unwrap();
-    let config: toml::Table = toml::from_str(&source).unwrap();
-    let flags: Vec<&str> = config["target"]["riscv32gc-unknown-linux-musl"]["rustflags"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|flag| flag.as_str().unwrap())
-        .collect();
+    let flags = inline_target_rustflags(&cargo);
     assert!(
         flags
             .windows(2)
@@ -304,7 +297,7 @@ fn std_riscv32_injects_smode_atomic_cfg_and_rejects_smp() {
     };
     let error = into_prepared_std_cargo_config_with_metadata(
         multi_hart,
-        "arceos-helloworld",
+        "arceos-test-suit",
         "riscv32imac-unknown-none-elf",
         &metadata,
         root.path(),
@@ -321,6 +314,22 @@ fn std_riscv32_injects_smode_atomic_cfg_and_rejects_smp() {
     };
     let error = into_prepared_std_cargo_config_with_metadata(
         smp,
+        "arceos-test-suit",
+        "riscv32imac-unknown-none-elf",
+        &metadata,
+        root.path(),
+        default_runtime(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("remove SMP feature"), "{error}");
+
+    let indirect_smp = CommonConfig {
+        max_cpu_num: Some(1),
+        ..CommonConfig::default()
+    };
+    let error = into_prepared_std_cargo_config_with_metadata(
+        indirect_smp,
         "arceos-helloworld",
         "riscv32imac-unknown-none-elf",
         &metadata,
@@ -330,6 +339,73 @@ fn std_riscv32_injects_smode_atomic_cfg_and_rejects_smp() {
     .unwrap_err()
     .to_string();
     assert!(error.contains("remove SMP feature"), "{error}");
+}
+
+#[test]
+fn riscv32_atomic_cfgs_follow_active_environment_rustflags() {
+    let metadata = repo_metadata();
+    let root = tempfile::tempdir().unwrap();
+    let env =
+        std::collections::BTreeMap::from([("RUSTFLAGS".to_string(), "-Cdebuginfo=1".to_string())]);
+    let std_info = CommonConfig {
+        max_cpu_num: Some(1),
+        env: env.clone(),
+        ..CommonConfig::default()
+    };
+    let cargo = into_prepared_std_cargo_config_with_metadata(
+        std_info,
+        "arceos-test-suit",
+        "riscv32imac-unknown-none-elf",
+        &metadata,
+        root.path(),
+        default_runtime(),
+    )
+    .unwrap();
+    let encoded = cargo
+        .env
+        .get("CARGO_ENCODED_RUSTFLAGS")
+        .expect("environment rustflags must remain the active source");
+    let flags = encoded.split('\x1f').collect::<Vec<_>>();
+    assert!(
+        flags
+            .windows(2)
+            .any(|pair| pair == ["--cfg", "ax_atomic_riscv32_smode"]),
+        "missing riscv32 S-mode atomic cfg in active rustflags: {flags:?}"
+    );
+    assert!(!cargo.env.contains_key("RUSTFLAGS"));
+
+    let bare_info = CommonConfig {
+        max_cpu_num: Some(1),
+        env,
+        ..CommonConfig::default()
+    };
+    let cargo = into_prepared_no_std_cargo_config_with_metadata(
+        bare_info,
+        "ax-hal",
+        "riscv32imac-unknown-none-elf",
+        &metadata,
+        BareKernelLinkMode::Default,
+        default_runtime(),
+    )
+    .unwrap();
+    let encoded = cargo
+        .env
+        .get("CARGO_ENCODED_RUSTFLAGS")
+        .expect("environment rustflags must remain the active source");
+    let flags = encoded.split('\x1f').collect::<Vec<_>>();
+    assert!(
+        flags
+            .windows(2)
+            .any(|pair| pair == ["--cfg", "portable_atomic_unsafe_assume_single_core"]),
+        "missing single-core atomic cfg in active rustflags: {flags:?}"
+    );
+    assert!(
+        flags
+            .windows(2)
+            .any(|pair| pair == ["--cfg", "portable_atomic_s_mode"]),
+        "missing S-mode atomic cfg in active rustflags: {flags:?}"
+    );
+    assert!(!cargo.env.contains_key("RUSTFLAGS"));
 }
 
 #[test]
