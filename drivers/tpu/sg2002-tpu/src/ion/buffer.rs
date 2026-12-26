@@ -25,7 +25,7 @@ impl IonBufferManager {
     /// 创建新的缓冲区管理器
     pub fn new() -> Self {
         Self {
-            buffers: RawSpinLock::new(BTreeMap::new()),
+            buffers: RawSpinLock::new_initialized(BTreeMap::new()),
         }
     }
 

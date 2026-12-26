@@ -1017,10 +1017,9 @@ impl MmPin {
         match self.state() {
             MmState::Live => Ok(()),
             MmState::Freed => Err(RmapMmLookupError::Gone),
-            MmState::Retiring
-            | MmState::Retired
-            | MmState::Reclaiming
-            | MmState::NeedsRepair => Err(RmapMmLookupError::Busy),
+            MmState::Retiring | MmState::Retired | MmState::Reclaiming | MmState::NeedsRepair => {
+                Err(RmapMmLookupError::Busy)
+            }
         }
     }
 
@@ -1157,7 +1156,10 @@ impl MmPin {
             let mut aspace = self.0.aspace.lock();
             let outcome = aspace.apply_prepared_page_fault(&mut attempt);
             if under_pressure
-                && matches!(outcome, PageFaultApplyOutcome::Complete(FaultResult::Handled))
+                && matches!(
+                    outcome,
+                    PageFaultApplyOutcome::Complete(FaultResult::Handled)
+                )
             {
                 aspace.record_recent_fault_page(vaddr);
             }
@@ -2059,11 +2061,7 @@ mod tests {
         }
         let current_plan = pin
             .lock()
-            .plan_page_fault(
-                start + 4096,
-                write,
-                pin.0.transparent_huge_page_mode(),
-            )
+            .plan_page_fault(start + 4096, write, pin.0.transparent_huge_page_mode())
             .ok()
             .unwrap();
         let report_count = core::cell::Cell::new(0);
@@ -2349,7 +2347,8 @@ mod tests {
             assert_eq!(
                 space.swap_out_batch(64).unwrap(),
                 0,
-                "active anonymous working set must stay protected for its grace pass after file-backed faults"
+                "active anonymous working set must stay protected for its grace pass after \
+                 file-backed faults"
             );
             assert!(space.pt.query(a0).is_ok() && space.pt.query(a1).is_ok());
             // Subsequent background pass reclaims the now-aged anonymous pages.

@@ -2,7 +2,7 @@
 
 #[cfg(test)]
 mod tests {
-    use ax_sync::{RawSpinLock, interface::CONTEXT_PREEMPT_IRQSAVE};
+    use ax_sync::{RawSpinLock, context::CONTEXT_PREEMPT_IRQSAVE};
 
     use crate::host_lock_provider::{
         acquire_count, last_acquire_context, last_acquire_state, last_release_state, release_count,
@@ -10,7 +10,7 @@ mod tests {
 
     #[test]
     fn irqsave_guard_excludes_reentry_and_restores_its_context() {
-        let storage = RawSpinLock::new(0u32);
+        let storage = RawSpinLock::new_initialized(0u32);
         let acquires_before = acquire_count();
         let releases_before = release_count();
 

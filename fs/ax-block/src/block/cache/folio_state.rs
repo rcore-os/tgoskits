@@ -17,7 +17,7 @@ impl FrameBudget {
         Arc::new(Self {
             used: AtomicUsize::new(0),
             capacity,
-            waiters: TaskWaiters::new(),
+            waiters: TaskWaiters::new_initialized(),
         })
     }
 
@@ -60,7 +60,7 @@ pub(super) struct FolioEntry {
 impl FolioEntry {
     pub(super) fn new(data: CacheFolio, permit: FramePermit) -> Self {
         Self {
-            data: Mutex::new(data),
+            data: Mutex::new_initialized(data),
             _permit: permit,
         }
     }

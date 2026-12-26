@@ -148,7 +148,7 @@ impl LoongArchPchPic {
                 size: size as u64,
             }]
             .into_boxed_slice(),
-            state: RawSpinLock::new(PchPicState::default()),
+            state: RawSpinLock::new_initialized(PchPicState::default()),
         }
     }
 

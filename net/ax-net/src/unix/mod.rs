@@ -193,7 +193,7 @@ type AbstractBindMap = HashMap<Arc<[u8]>, BindSlot>;
 
 // Unlike filesystem paths, each abstract name can be bound once per socket kind.
 static ABSTRACT_BINDS: LazyLock<RawSpinLock<[AbstractBindMap; AbstractSocketKind::COUNT]>> =
-    LazyLock::new(|| RawSpinLock::new(Default::default()));
+    LazyLock::new(|| RawSpinLock::new_initialized(Default::default()));
 
 /// Resolves an existing bind slot and runs `f` with it.
 fn with_slot<R>(
@@ -262,8 +262,8 @@ impl UnixSocket {
     pub fn new(transport: impl Into<Transport>) -> Self {
         Self {
             transport: transport.into(),
-            local_addr: Mutex::new(UnixSocketAddr::Unnamed),
-            remote_addr: Mutex::new(None),
+            local_addr: Mutex::new_initialized(UnixSocketAddr::Unnamed),
+            remote_addr: Mutex::new_initialized(None),
             owns_bind: AtomicBool::new(false),
         }
     }
@@ -272,8 +272,8 @@ impl UnixSocket {
     pub fn new_connected(transport: impl Into<Transport>) -> Self {
         Self {
             transport: transport.into(),
-            local_addr: Mutex::new(UnixSocketAddr::Unnamed),
-            remote_addr: Mutex::new(Some(UnixSocketAddr::Unnamed)),
+            local_addr: Mutex::new_initialized(UnixSocketAddr::Unnamed),
+            remote_addr: Mutex::new_initialized(Some(UnixSocketAddr::Unnamed)),
             owns_bind: AtomicBool::new(false),
         }
     }
@@ -343,8 +343,8 @@ impl SocketOps for UnixSocket {
         let (transport, peer_addr) = self.transport.try_accept()?;
         Ok(Self {
             transport,
-            local_addr: Mutex::new(self.local_addr.lock().clone()),
-            remote_addr: Mutex::new(Some(peer_addr)),
+            local_addr: Mutex::new_initialized(self.local_addr.lock().clone()),
+            remote_addr: Mutex::new_initialized(Some(peer_addr)),
             owns_bind: AtomicBool::new(false),
         }
         .into())

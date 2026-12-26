@@ -28,7 +28,7 @@ static BOUND_IOMMU_DOMAINS: OnceLock<RawSpinLock<BTreeMap<PciAddress, Arc<dyn Io
     OnceLock::new();
 
 fn bound_domains() -> &'static RawSpinLock<BTreeMap<PciAddress, Arc<dyn IommuDomain>>> {
-    BOUND_IOMMU_DOMAINS.call_once(|| RawSpinLock::new(BTreeMap::new()))
+    BOUND_IOMMU_DOMAINS.call_once(|| RawSpinLock::new_initialized(BTreeMap::new()))
 }
 
 /// Return the domain bound before this endpoint's PCI probe callback ran.
@@ -72,7 +72,7 @@ fn pcie() -> &'static RawSpinLock<Vec<PcieEnumterator>> {
                 probed: BTreeSet::new(),
             });
         }
-        RawSpinLock::new(vec)
+        RawSpinLock::new_initialized(vec)
     })
 }
 pub(crate) fn probe_with(

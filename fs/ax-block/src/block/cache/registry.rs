@@ -49,7 +49,7 @@ impl DeviceCacheEntry {
 }
 
 static BLOCK_CACHE_REGISTRY: LazyLock<Mutex<Vec<DeviceCacheEntry>>> =
-    LazyLock::new(|| Mutex::new(Vec::new()));
+    LazyLock::new(|| Mutex::new_initialized(Vec::new()));
 
 #[cfg(test)]
 static FAIL_REGISTRY_RESERVE_FOR_KEY: AtomicUsize = AtomicUsize::new(0);

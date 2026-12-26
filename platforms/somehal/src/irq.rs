@@ -918,7 +918,7 @@ mod tests {
         let _guard = IRQ_ROUTES.lock();
         assert_eq!(
             crate::host_sync::last_acquire_context(),
-            Some(ax_sync::interface::CONTEXT_PREEMPT_IRQSAVE),
+            Some(ax_sync::context::CONTEXT_PREEMPT_IRQSAVE),
         );
     }
 

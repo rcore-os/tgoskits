@@ -21,6 +21,8 @@ use super::rules::{Finding, Rule};
 pub(super) struct Policy {
     lock_adapters: BTreeMap<PathBuf, Vec<String>>,
     #[serde(default)]
+    lock_api_reexports: BTreeMap<PathBuf, Vec<String>>,
+    #[serde(default)]
     private_lock_types: BTreeSet<String>,
     #[serde(skip)]
     dependencies: BTreeMap<PathBuf, Dependencies>,
@@ -29,7 +31,6 @@ pub(super) struct Policy {
 #[derive(Default)]
 struct Dependencies {
     lock_api: BTreeSet<String>,
-    adapter: BTreeSet<String>,
     spin: BTreeSet<String>,
 }
 
@@ -55,6 +56,17 @@ impl Policy {
             );
             policy.lock_adapters.insert(root.join(path), types);
         }
+        for (path, items) in std::mem::take(&mut policy.lock_api_reexports) {
+            ensure!(
+                path.components()
+                    .all(|part| matches!(part, Component::Normal(_)))
+                    && path.extension().is_some_and(|ext| ext == "rs")
+                    && root.join(&path).is_file(),
+                "lock-api re-export {} must name an existing workspace-relative Rust file",
+                path.display()
+            );
+            policy.lock_api_reexports.insert(root.join(path), items);
+        }
         // Validate direct dependencies even for manifest-only incremental diffs.
         // Use Cargo's original name for the policy and the alias for source lookup.
         for package in packages {
@@ -70,7 +82,6 @@ impl Policy {
                 }
                 let names = match dep.name.as_str() {
                     "lock_api" => &mut deps.lock_api,
-                    "ax-lock-api" => &mut deps.adapter,
                     "spinning_top" => anyhow::bail!(
                         "{}: spinning_top wraps lock_api outside the adapter boundary \
                          [foreign_lock_boundary]",
@@ -83,26 +94,16 @@ impl Policy {
             }
         }
         for (dir, deps) in &policy.dependencies {
-            // An empty list registers a client only. It may pass the sleeping
-            // adapter to a library, but cannot use lock_api or implement traits.
+            // An empty list registers a client only. It may consume lock_api
+            // types but cannot implement foreign lock traits.
             let owns = |path: &Path| {
                 path.ancestors()
                     .find(|p| policy.dependencies.contains_key(*p))
                     == Some(dir.as_path())
             };
             ensure!(
-                deps.lock_api.is_empty()
-                    || policy
-                        .lock_adapters
-                        .iter()
-                        .any(|(path, types)| !types.is_empty() && owns(path)),
+                deps.lock_api.is_empty() || policy.lock_adapters.keys().any(|path| owns(path)),
                 "{}: lock_api dependency outside registered adapter packages \
-                 [foreign_lock_boundary]",
-                dir.join("Cargo.toml").display()
-            );
-            ensure!(
-                deps.adapter.is_empty() || policy.lock_adapters.keys().any(|path| owns(path)),
-                "{}: ax-lock-api dependency outside registered third-party integrations \
                  [foreign_lock_boundary]",
                 dir.join("Cargo.toml").display()
             );
@@ -118,6 +119,7 @@ impl Policy {
             path,
             deps,
             allowed: self.lock_adapters.get(path).map(Vec::as_slice),
+            allowed_lock_api_reexports: self.lock_api_reexports.get(path).map(Vec::as_slice),
             private: &self.private_lock_types,
             findings,
         }
@@ -129,6 +131,7 @@ struct LockCheck<'a> {
     path: &'a Path,
     deps: &'a Dependencies,
     allowed: Option<&'a [String]>,
+    allowed_lock_api_reexports: Option<&'a [String]>,
     private: &'a BTreeSet<String>,
     findings: &'a mut Vec<Finding>,
 }
@@ -152,9 +155,7 @@ impl LockCheck<'_> {
     }
 
     fn check_root(&mut self, ident: &Ident) {
-        if (self.allowed.is_none_or(<[String]>::is_empty) && self.is_lock_api(ident))
-            || (self.allowed.is_none() && self.deps.adapter.iter().any(|name| ident == name))
-        {
+        if self.allowed.is_none() && self.is_lock_api(ident) {
             self.report(
                 ident,
                 "use native locks outside registered third-party adapters",
@@ -169,6 +170,11 @@ impl LockCheck<'_> {
         };
         self.allowed
             .is_some_and(|names| names.iter().any(|name| backend.ident == name))
+    }
+
+    fn allowed_lock_api_reexport(&self, ident: &Ident) -> bool {
+        self.allowed_lock_api_reexports
+            .is_some_and(|names| names.iter().any(|name| ident == name))
     }
 
     fn check_use(&mut self, tree: &UseTree, root: Option<&Ident>, public: bool) {
@@ -200,7 +206,7 @@ impl LockCheck<'_> {
         self.check_root(root);
         if public
             && (self.private.contains(&ident.to_string())
-                || (self.is_lock_api(root) && ident != "RawMutex"))
+                || (self.is_lock_api(root) && !self.allowed_lock_api_reexport(ident)))
         {
             self.report(ident, "do not re-export private lock backends");
         }

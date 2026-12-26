@@ -11,11 +11,12 @@ cache = ["dep:bitflags", "dep:hashbrown"]
 write-zeroes = ["cache"]
 reclaim = ["cache"]
 host-test = ["ax-sync/host-test"]
+lock-api = ["ax-sync/lock-api"]
 
 [dependencies]
 atomic-waker.workspace = true
 ax-lazyinit.workspace = true
-ax-sync = { workspace = true, features = ["sleep"] }
+ax-sync = { workspace = true, default-features = false, features = ["context", "mutex", "rwlock", "spin"] }
 bitflags = { workspace = true, optional = true }
 dma-api.workspace = true
 hashbrown = { workspace = true, optional = true }
@@ -26,7 +27,7 @@ thiserror.workspace = true
 
 [target.'cfg(not(target_os = "none"))'.dev-dependencies]
 ax-runtime = { path = "../../os/arceos/modules/axruntime", features = ["host-test"] }
-ax-sync = { workspace = true, features = ["host-test"] }
+ax-sync = { workspace = true, default-features = false, features = ["context", "mutex", "rwlock", "spin", "host-test"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(axtest)'] }

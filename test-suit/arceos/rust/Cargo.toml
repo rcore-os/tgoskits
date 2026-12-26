@@ -109,15 +109,15 @@ eventfd-epoll = ["ax-std", "ax-std/fd", "dep:libc"]
 exception-breakpoint = ["ax-std"]
 lockdep-baseline = ["ax-std", "dep:axfs-ramfs", "dep:axfs-ng-vfs", "ax-std/alloc"]
 lockdep-detect = [
-    "dep:ax-lock-api",
     "ax-std",
     "dep:ax-sync",
+    "ax-sync/lock-api",
+    "ax-sync/lockdep",
     "ax-std/alloc",
     "ax-std/lockdep",
 ]
 
 [dependencies]
-ax-lock-api = { workspace = true, optional = true }
 cpu-tests = { package = "arceos-cpu-tests", path = "../cpu", optional = true }
 ax-alloc = { workspace = true, optional = true }
 axklib = { workspace = true, optional = true }
@@ -128,7 +128,7 @@ virtio-drivers = { workspace = true, optional = true }
 zerocopy = { workspace = true, optional = true }
 ax-mm = { workspace = true, optional = true }
 ax-runtime = { workspace = true, optional = true }
-ax-sync = { workspace = true, optional = true }
+ax-sync = { workspace = true, default-features = false, features = ["context", "lock-api", "lockdep", "mutex", "rwlock", "spin"], optional = true }
 ax-task = { workspace = true, optional = true }
 ax-cpu = { workspace = true, optional = true }
 ax-driver = { workspace = true, optional = true }

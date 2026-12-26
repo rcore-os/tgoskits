@@ -80,7 +80,7 @@ impl VsockIrqRuntime {
             endpoints,
         } = input;
         let (mut hard_irq, irq_control) = endpoints.into_parts();
-        let device = Arc::new(Mutex::new(device));
+        let device = Arc::new(Mutex::new_initialized(device));
         let control = Arc::new(VsockWorkerControl::new(owner_cpu));
 
         let mut affinity = CpuSet::empty(topology_len);
@@ -536,7 +536,7 @@ impl VsockEventWorker {
 impl VsockEventWorker {
     /// Creates a worker over [`InertVsockDevice`].
     pub fn with_inert_device_for_test() -> Self {
-        Self::new(Arc::new(Mutex::new(Box::new(InertVsockDevice))))
+        Self::new(Arc::new(Mutex::new_initialized(Box::new(InertVsockDevice))))
     }
 
     /// Dispatches one device event through the real event path.

@@ -88,7 +88,7 @@ ArceOS 的内建运行时模块位于 `os/arceos/modules/`，而分配器、任�
 | `ax-runtime` | `modules/axruntime` | 运行时入口 | 启动、初始化顺序、线程与多核协同 |
 | `ax-hal` | `modules/axhal` | 运行时基线 | CPU、内存、时间、中断、页表、TLS、DTB 等硬件抽象 |
 | `ax-log` | `modules/axlog` | 运行时基线 | 多级日志与格式化输出 |
-| `ax-sync` | `modules/axsync` | 运行时基线 | mutex 等同步原语 |
+| `ax-sync` | `components/ax-sync` | 运行时基线 | mutex 等同步原语 |
 | `ax-mm` | `modules/axmm` | `paging` | 地址空间、页表与映射后端 |
 | `ax-graphics` | `modules/axgraphics` | `display`（运行时） | GPU 设备与资源运行时 |
 | `ax-display` | `modules/axdisplay` | `display`（API 层） | 基于 `ax-graphics` 的显示访问 |

@@ -56,6 +56,12 @@ mod tests {
             Self(ProductionRawSpinLock::new(value))
         }
 
+        /// Creates a host spin lock with the same preheated contract as ax-sync.
+        #[track_caller]
+        pub fn new_initialized(value: T) -> Self {
+            Self(ProductionRawSpinLock::new_initialized(value))
+        }
+
         pub fn into_inner(self) -> T {
             self.0.into_inner()
         }
@@ -130,6 +136,11 @@ mod tests {
             Self(std::sync::Mutex::new(value))
         }
 
+        /// Creates a host mutex with the same construction contract as ax-sync.
+        pub fn new_initialized(value: T) -> Self {
+            Self::new(value)
+        }
+
         pub fn into_inner(self) -> T {
             self.0.into_inner().unwrap_or_else(|err| err.into_inner())
         }
@@ -184,7 +195,7 @@ mod ownership_tests {
 
     #[test]
     fn irq_mutex_ownership_is_local_to_the_holding_thread() {
-        let lock = RawSpinLock::new(());
+        let lock = RawSpinLock::new_initialized(());
         assert!(!current_thread_holds_irq_mutex());
 
         let guard = lock.lock_irqsave();

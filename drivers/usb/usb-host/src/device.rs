@@ -501,7 +501,7 @@ impl Device {
             }
             Err(err) => return Err(err),
         };
-        let state = Arc::new(RawSpinLock::new(InterfaceSessionState::Active));
+        let state = Arc::new(RawSpinLock::new_initialized(InterfaceSessionState::Active));
         self.claimed_interfaces.insert(
             interface,
             InterfaceRegistration {

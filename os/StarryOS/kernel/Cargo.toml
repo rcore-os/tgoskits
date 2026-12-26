@@ -110,7 +110,7 @@ usb-serial.workspace = true
 rdrive.workspace = true
 ax-media = { workspace = true, optional = true }
 media-uvc = { workspace = true, optional = true }
-ax-sync = { workspace = true, features = ["sleep"] }
+ax-sync = { workspace = true, features = ["context", "mutex", "rwlock", "spin"] }
 anyhow.workspace = true
 
 axbacktrace = { workspace = true, features = ["alloc"] }
@@ -147,7 +147,7 @@ linux-raw-sys = { version = "0.12", default-features = false, features = [
     "loop_device",
     "io_uring",
 ] }
-lock_api.workspace = true
+lock_api = { version = "0.4", default-features = false }
 lz4_flex = { version = "0.14", default-features = false, features = ["safe-encode", "safe-decode"] }
 ax-memory-addr = { workspace = true }
 ax-memory-set = { workspace = true }

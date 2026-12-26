@@ -1,0 +1,22 @@
+[package]
+name = "ax-sync"
+version = "0.8.0"
+repository = "https://github.com/rcore-os/tgoskits"
+edition.workspace = true
+authors = ["Yuekai Jia <equation618@gmail.com>"]
+description = "Statically bound synchronization primitives"
+license.workspace = true
+
+[features]
+default = []
+mutex = []
+spin = []
+rwlock = []
+context = []
+lockdep = []
+lock-api = ["dep:lock_api"]
+host-test = []
+
+[dependencies]
+trait-ffi.workspace = true
+lock_api = { workspace = true, optional = true }

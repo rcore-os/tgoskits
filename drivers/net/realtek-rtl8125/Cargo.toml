@@ -10,7 +10,7 @@ license = "MIT"
 repository.workspace = true
 
 [dependencies]
-ax-sync.workspace = true
+ax-sync = { workspace = true, default-features = false, features = ["spin"] }
 dma-api.workspace = true
 log.workspace = true
 mbarrier = "0.1"

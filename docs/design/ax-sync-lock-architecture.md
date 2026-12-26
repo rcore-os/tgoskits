@@ -14,7 +14,7 @@
 
 成功标准是：
 
-1. 生产锁算法、执行上下文事务、PI 状态机和 lockdep 只有 `ax-task::sync` 一个实现所有者；
+1. TGOSKits 原生生产锁算法、执行上下文事务、PI 状态机和 lockdep 只有 `ax-task::sync` 一个实现所有者；
 2. `ax-sync` 不依赖 `ax-task`、`ax-hal`、`ax-runtime` 或其他 OS 组件；
 3. OS 无关组件仍可使用固定布局、稳定 API 的 `ax-sync` 锁；
 4. `ax-runtime` 是 ArceOS 唯一的 `ax-sync` 生产 provider，同时重导 `ax-task` 原生锁；
@@ -32,7 +32,7 @@ portable components / drivers / fs / net
                      v
                   ax-sync
                      ^
-                     | hidden provider ABI
+                     | trait-ffi (Rust ABI)
                      |
 ax-task <-------- ax-runtime --------> ArceOS / StarryOS facade
    ^                 |
@@ -47,7 +47,7 @@ Axvisor special contexts --------> ax_std::os::arceos::sync
 
 - `ax-task` 不依赖 `ax-sync`。锁的 native API、算法和 task-owned 状态都在
   `ax-task::sync`。
-- `ax-sync` 只依赖基础 crate；所有 OS 能力通过隐藏 provider ABI 请求。
+- `ax-sync` 只依赖基础 crate；所有 OS 能力通过按能力绑定的 provider 请求。
 - `ax-runtime` 同时依赖 `ax-task` 与 `ax-sync`：它从 `ax-task::sync::api` 重导原生锁，
   并用 `ax-task::sync::bridge` 实现 `ax-sync` provider。
 - Starry 内核的常规业务代码从 `crate::sync` 导入锁。`crate::sync` 只聚合
@@ -99,7 +99,7 @@ context capability 必须区分两种 IRQ 所有权：raw local-IRQ save/restore
 - `Deref`/`DerefMut`、RAII guard 和 guard 的 `Drop`；
 - provider 返回的固定布局 `ContextState`；其中 preempt token 与 raw local-IRQ state
   分占两个机器字，不能合并、复用或互相充当无效值；
-- 与 pinned toolchain 一起演进的隐藏内部 ABI。
+- 与 pinned toolchain 一起演进的 Rust ABI，不承诺跨编译器二进制兼容。
 
 它不拥有：
 
@@ -114,26 +114,81 @@ context capability 必须区分两种 IRQ 所有权：raw local-IRQ save/restore
 task-owned 状态，直接调整接口并迁移调用方；不得为兼容保留第二套实现、转发算法或双重
 事实源。
 
-隐藏接口按完整事务划分：
+### 4.1 组件声明最低能力，最终程序绑定实现
 
-- `ContextOps`：独立 context guard enter/exit；
-- `SpinOps`：spin acquire/try/release 与受控 force-release；
-- `RwLockOps`：read/write acquire/try/release 与受控 read decrement；
-- `MutexOps`：PI acquire/try/release/cancel/force-release、owner 查询和 external storage
-  销毁；
-- `LockdepOps`：不隶属单次获取的 trace 控制与 dump。
+`components/ax-sync` 默认不启用任何锁族。库按实际调用显式启用并重导出所需接口；
+不得在库内替最终程序绑定实现。相同接口在一次最终链接中只绑定一次。若实现来自
+独立的包，最终程序用 `use provider_crate as _;` 让它参与链接。没有弱默认实现。
 
-provider 必须完成一次操作的整个事务：进入 context、lockdep prepare、原子获取或 waiter
-注册、donation/park/handoff、lockdep commit、失败回滚、Release 解锁和 context 逆序恢复。
-不能把这些步骤拆回 `ax-sync`，也不能让 runtime 在两次 provider 调用之间保存中间事实。
+```mermaid
+flowchart TD
+  A[rsext4] --> M[mutex]
+  B[axfs-ng-vfs] --> M
+  B --> S[spin]
+  D[显式 IRQ 保护的驱动] --> S
+  D --> C[context]
+  E[并发读写组件] --> R[rwlock]
+  M --> MO[MutexOps]
+  S --> SO[SpinOps]
+  R --> RO[RwLockOps]
+  C --> CO[ContextOps]
+  MO --> T[trait-ffi 每族绑定一次]
+  SO --> T
+  RO --> T
+  CO --> OS[系统上下文实现]
+  T --> N[原生 Provider]
+  T --> L[lock_api 0.5 适配的锁 Provider]
+```
 
-raw context 不调用 provider，也不产生 restore state。组合 context 先取得 preempt token，
-再保存并关闭本地 IRQ；`ContextState` 必须同时保存二者，退出时先恢复 raw IRQ state，再
-消费 preempt token。该布局用于 pinned workspace 内部桥接，不是跨版本稳定 ABI。
+| feature | 类型或入口 | 使用时需要 | 可选扩展 | 场景 |
+| --- | --- | --- | --- | --- |
+| `mutex` | `Mutex` | `MutexOps` | owner 查询、强制释放 | 非递归独占，允许等待者睡眠 |
+| `spin` | `RawSpinLock` | `SpinOps` | `RawSpinOps`、强制释放、`context` | 禁止睡眠的短临界区 |
+| `rwlock` | `RawSpinRwLock` | `RwLockOps` | `RawRwLockOps`、读计数调整、`context` | 不可睡眠的共享读与独占写 |
+| `context` | 上下文守卫、配合锁族的 irqsave | `ContextOps` | 内核 hardirq 和 IRQ return hooks | 恢复进入前的本地状态 |
+| `lockdep` | 诊断控制 | `LockdepOps` | — | 跟踪和转储 |
+| `lock-api` | 已启用锁族的绑定宏和对应 trait | 所绑定锁族的接口 | 原生睡眠锁输出 | 接入 0.5 后端，不自动选择算法 |
+| `host-test` | 测试组合标记 | 无额外接口 | — | 不装配全局实现 |
 
-ABI 只传固定布局的原子引用、裸指针、整数模式、`Location` 和 `#[repr(C)]` 结果；泛型
-值、Rust guard、task handle 和 scheduler 对象不跨边界。所有 raw pointer 都必须在相邻
-代码记录生命周期、唯一性、对齐和别名不变量。
+Cargo 合并 feature 只扩展可用 API，不改变锁布局、方法表、链接身份或已用方法的语义。
+未调用的能力不要求实现。普通获取和守卫析构不经可选的上下文接口。`is_locked` 只报告
+瞬时状态，不证明任务所有权。只有显式 raw 获取才能要求完全不改变上下文的扩展。
+
+### 4.2 锁对象与每次获取的状态
+
+各族的内联存储分别按原生 PI 状态、独占锁字和读写状态字确定容量，不给自旋锁附加等待树。
+原生 `const new` 可直接使用。0.5 后端的动态对象用 `new_initialized`，静态对象在发布前
+独占调用 `init_backend`，写入真实的 `INIT` 后才标记就绪。重复预热不得覆盖活对象；
+未预热时 try 失败、查询返回 false、阻塞获取报告错误。销毁时只析构已初始化对象一次。
+
+```mermaid
+sequenceDiagram
+  participant C as 组件
+  participant A as ax-sync
+  participant P as 已绑定后端
+  C->>A: try_lock
+  A->>P: 尝试一次
+  alt 获取失败
+    P-->>A: 回滚本次状态并返回 None
+    A-->>C: None
+  else 获取成功
+    P-->>A: 返回本次状态
+    A-->>C: RAII Guard
+    C->>A: drop Guard
+    A->>P: 用同一状态释放
+    P-->>A: 恢复后端负责的上下文
+  end
+```
+
+请求只在调用期间借用存储、锁类、原锁地址、subclass 和调用位置。解锁不能把请求地址
+当作锁身份。每次获取的 Guard 载荷最多两个机器字，按机器字对齐，独立于上下文状态；
+即使是零大小值也必须原样消费。类型过大或对齐过高时由接入方提供小句柄，不隐式分配。
+成功获取具有 Acquire 语义，释放具有 Release 语义。只有绑定的后端能按原类型取回载荷。
+
+原生后端负责 lockdep、等待、捐赠、唤醒及失败回滚。普通 Mutex 不重复进入上下文；
+兼容自旋后端须自己确保普通获取禁止抢占。显式 irqsave 在调用后端前保存并禁用本地 IRQ，
+失败或展开时回滚，成功时先释放后端再恢复外层状态。后端若也保存状态，按严格逆序各恢复一次。
+原生组合上下文的 preempt token 与本地 IRQ 状态独立，不得相互充当无效值。
 
 ## 5. 公共锁语义
 
@@ -150,7 +205,7 @@ ABI 只传固定布局的原子引用、裸指针、整数模式、`Location` �
 `RawSpinRwLock<T>` 提供相同三种策略并保留非公平算法，不引入 writer preference。raw 获取
 保持 `unsafe`，调用方必须证明 UP 与 SMP 下都不会发生同 CPU 重入或违反共享/独占规则。
 
-所有 context guard 和锁 guard 都是 `!Send`。组合顺序固定为：
+所有 context guard 和锁 guard 都是 `!Send`。原生组合上下文的顺序为：
 
 ```text
 acquire: disable_preempt -> irq_save_and_disable
@@ -160,9 +215,13 @@ release: irq_restore -> enable_preempt
 try 失败、lockdep 诊断 panic 或部分获取 unwind 时，pending RAII 状态必须释放已取得的
 锁状态，并按相反顺序恢复 context。
 
+嵌套的 IRQ-save 守卫必须按获取顺序的逆序释放。每个守卫保存自己进入前的状态，
+不维护全局嵌套栈；若显式先丢弃外层守卫，可能在内层临界区仍活跃时提前开启中断。
+`!Send` 只能阻止跨线程转移，不能证明同一线程内的释放顺序。
+
 ### 5.2 PI mutex
 
-`ax_task::sync::Mutex<T>` 与 `ax_sync::Mutex<T>` 表示无 poison 的可睡眠 PI mutex；它们不会因 feature
+`ax_task::sync::Mutex<T>` 与绑定了 TGOSKits 原生实现的 `ax_sync::Mutex<T>` 表示无 poison 的可睡眠 PI mutex；它们不会因 feature
 退化为 spin lock。当前 PI 语义必须完整迁入 `ax-task::sync::mutex`：
 
 1. lock-local state 包含 owner word、waiter bit、generation 和固定大小的 opaque waiter
@@ -186,7 +245,7 @@ POSIX pthread 因 C ABI 无法保存 Rust guard，只能经专用 wrapper 泄漏
 
 `RtSpinLock` 与 `RtSpinRwLock` 由 native 任务同步实现，竞争可以睡眠，成功获取后保持迁移约束，硬件 IRQ 和任务抢占仍可发生。它们只提供普通获取接口；旧 `lock_irqsave` 拼写没有 IRQ 语义，已经删除。硬中断和调度器使用 raw 原语。
 
-公共名称按阻塞类别区分，facade 只重导标准名称；同名锁的 poison、PI 和运行时来源由模块说明。
+原生公共名称按阻塞类别区分，facade 只重导标准名称；同名锁的 poison、PI 和运行时来源由模块说明。
 
 | 名称 | 阻塞类别 | 内部所有者 |
 | --- | --- | --- |
@@ -207,15 +266,17 @@ POSIX pthread 因 C ABI 无法保存 Rust guard，只能经专用 wrapper 泄漏
 | `RwSemaphore::const_new(RwSemaphoreBackend::new(), data)` | `RwSemaphore::new(data)`，初始化位置决定锁类 |
 | `InterruptibleMutexExt`、`TimedMutexExt`、`LockdepMutexExt` | 删除扩展 trait 导入，直接调用 `lock_interruptible`、`lock_until`、`lock_nested` 等固有方法 |
 | `unsafe { lock.raw() }.is_owned_by_current()` | `lock.is_owned_by_current()`，查询不改变所有权 |
-| `ax-sync/lock-api` 与通用 IRQ 后端 | 删除该功能开关，逐个检查第三方调用上下文和嵌套关系 |
+| `ax-sync/sleep` | `ax-sync/mutex`；原来隐式获得的自旋和读写锁分别声明 `spin`、`rwlock` |
+| `ax-lock-api` | `ax_sync::lock_api`，显式开启 `mutex` 和 `lock-api` |
+| 原全量运行时接口 | 按族实现 `trait-ffi` 接口，或在最终程序使用 `bind_mutex!`、`bind_spin_lock!`、`bind_rwlock!` |
 
-第三方库要求 `lock_api::RawMutex`，且所有调用都允许睡眠时，传入 `ax-lock-api` 的 `SleepingMutexAdapter<C>`。它把获取、等待、优先级继承和释放交给 `ax_sync::Mutex<()>`。库使用 `RawMutex::INIT` 创建实例，无法从该常量获得各角色的初始化位置。因此每个角色在独立位置实现 `MutexClass::SITE = Location::caller()`。同一角色的实例共享锁类。若两个角色需要嵌套，库必须能分别传入类型或提供显式构造入口。
+第三方库要求 `lock_api::RawMutex`，且所有调用都允许睡眠时，由原生运行时为锁类显式 `unsafe impl SleepingMutexClass`，再传入 `ax_sync::lock_api` 的 `SleepingMutexAdapter<C>`。它把获取、等待、优先级继承和释放交给 `ax_sync::Mutex<()>`。库使用 `RawMutex::INIT` 创建实例，无法从该常量获得各角色的初始化位置。因此每个角色在独立位置实现 `MutexClass::SITE = Location::caller()`。同一角色的实例共享锁类。若两个角色需要嵌套，库必须能分别传入类型或提供显式构造入口。
 
-陷阱回调不能睡眠。Starry 在私有模块 `compat::probe_locks` 分别为 kprobe 和 eBPF 提供 `KprobeLock`、`BpfMapLock`。它们只共用原生 `RawSpinLockIrqSaveBackend` 的获取和释放协议。单核也保留互斥状态，只有获取成功才能存入本次 IRQ 和抢占状态。外层守卫仍存活时，失败的尝试必须恢复进入这次尝试时的状态。新库需要其他语义时，在集成层单独适配并登记到根清单的 `workspace.metadata.axbuild.sync-lint`。
+输出适配器消费实际获取状态，不得绑定回自身。`lock_api` 0.5 与 0.4 的 trait 不可互换；仅 Starry 的 kprobe 0.6 和 kbpf-basic 0.6 私有适配继续使用 0.4。陷阱回调不能睡眠。Starry 在私有模块 `compat::probe_locks` 分别为 kprobe 和 eBPF 提供 `KprobeLock`、`BpfMapLock`。它们只共用原生 `RawSpinLockIrqSaveBackend` 的获取和释放协议。单核也保留互斥状态，只有获取成功才能存入本次 IRQ 和抢占状态。外层守卫仍存活时，失败的尝试必须恢复进入这次尝试时的状态。新库需要其他语义时，在集成层单独适配并登记到根清单的 `workspace.metadata.axbuild.sync-lint`。
 
 ### 5.5 文件系统和音频
 
-`rsext4` 的 `SharedInodes.entries` 在复制或扩容时可能分配内存，写者使用睡眠互斥锁。`InodeCacheReader::try_get` 只尝试一次，遇到竞争、事务暂停、退役或缺失立即返回 `None`。慢路径由调用方串行查找。设备读写和修改回调在守卫释放后执行。独立宿主工具可启用 `std`，裸机需提供 `ax-sync` 的睡眠锁运行时。
+`rsext4` 的 `SharedInodes.entries` 在复制或扩容时可能分配内存，写者使用允许等待者睡眠的互斥锁。`InodeCacheReader::try_get` 只尝试一次，遇到竞争、事务暂停、退役或缺失立即返回 `None`。慢路径由调用方串行查找。设备读写和修改回调在守卫释放后执行。独立宿主工具可启用 `std`，裸机只需通过 `rsext4::sync` 绑定 `MutexOps`。若分配不阻塞、不会重入、持有者可前进且最坏 IRQ 延迟可接受，可选择保存 IRQ 的实现；分配可能睡眠或单核高优先级自旋会饿死持有者时，不可这样选。通用 Mutex 不保证 PI、公平性或 IRQ 安全。
 
 音频驱动通过 `rdif_audio::locking::AudioLocks` 选择平台提供的 `TaskMutex`。调度器就绪后，`ax-driver` 使用 `PlatformAudioLocks` 为控制和数据任务提供睡眠锁。IRQ 回调仅确认硬件事件和发布通知。关闭时先停止事件来源，再在任务上下文释放队列与 DMA 资源。
 
@@ -260,7 +321,7 @@ provider。未链接 provider 的独立 wrapper 测试只验证布局、RAII 类
 
 ## 8. 子系统规则与机器约束
 
-- OS 无关组件使用 `ax-sync`；可以阻塞的状态使用 PI mutex，IRQ/短临界区使用明确的
+- OS 无关组件使用 `ax-sync`；允许阻塞的状态声明 `mutex`，由原生运行时提供 PI，IRQ/短临界区使用明确的
   spin 获取策略。
 - StarryOS 常规路径使用 `crate::sync`。第三方探针的私有适配见第 5.4 节。
   DRM 的宿主测试使用 `ax-sync` 的宿主提供方。业务代码不能穿透 `ax-task::sync::bridge`。
@@ -307,7 +368,9 @@ task identity、runtime capability 和固定 external ABI 仍由本项目边界�
 
 ## 11. 迁移与验证
 
-迁移按可审计层次进行：
+以下是原生实现的分层基线。对 [#3589](https://github.com/rcore-os/tgoskits/issues/3589) 的接入，还须分别验证无绑定缺失符号、重复绑定失败、两种后端最终链接，以及内存盘挂载与 inode 读取。仅 `cargo check` 或宿主模拟 token 不能证明裸机链接或真实 IRQ 恢复。
+
+原生迁移按可审计层次进行：
 
 1. 建立 `ax-task::sync::{api,bridge}` 命名空间，runtime 只经 bridge 使用 task 能力；
 2. 迁移 context 与 native spin/rwlock；按单一实现需要同步破坏性调整 external
@@ -336,4 +399,4 @@ task identity、runtime capability 和固定 external ABI 仍由本项目边界�
 - 不为 Axvisor 普通路径引入内核锁；
 - 不使用 timeout、fallback、全局 task registry 或第二份 waiter 状态掩盖模型问题；
 - 不修改 `[patch.crates-io]`；
-- 不手工修改 crate 版本号，版本由 release-plz 维护。
+- 不更改发布流程；不兼容的接口迁移同步调整依赖版本约束。

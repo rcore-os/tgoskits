@@ -94,9 +94,9 @@ struct WorkerStartup {
 }
 
 impl WorkerStartup {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
-            state: Mutex::new(WorkerState::Idle),
+            state: Mutex::new_initialized(WorkerState::Idle),
         }
     }
 
@@ -132,21 +132,21 @@ struct BackgroundWritebackManager {
 }
 
 impl BackgroundWritebackManager {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self::new_with_scans(scan_requested_files, scan_all_registered_files)
     }
 
     #[cfg(test)]
-    const fn new_with_scan(scan: fn()) -> Self {
+    fn new_with_scan(scan: fn()) -> Self {
         Self::new_with_scans(scan, || {})
     }
 
-    const fn new_with_scans(scan: fn(), periodic_scan: fn()) -> Self {
+    fn new_with_scans(scan: fn(), periodic_scan: fn()) -> Self {
         Self {
             startup: WorkerStartup::new(),
             work: PendingWork::new(),
-            notification: Mutex::new(None),
-            _thread: Mutex::new(None),
+            notification: Mutex::new_initialized(None),
+            _thread: Mutex::new_initialized(None),
             scan,
             periodic_scan,
         }
@@ -385,7 +385,7 @@ pub(super) mod tests {
     }
 
     impl TestNotification {
-        const fn new() -> Self {
+        fn new() -> Self {
             Self {
                 pending: Mutex::new(false),
                 ready: Condvar::new(),

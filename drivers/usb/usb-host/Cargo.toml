@@ -16,7 +16,7 @@ libusb = ["umod"]
 umod = ["libusb1-sys"]
 
 [dependencies]
-ax-sync = { workspace = true }
+ax-sync = { workspace = true, default-features = false, features = ["context", "rwlock", "spin"] }
 bitflags.workspace = true
 crossbeam = {version = "0.8", features = ["alloc"], default-features = false}
 crossbeam-skiplist = {version = "0.1", features = [
@@ -40,4 +40,4 @@ tock-registers.workspace = true
 
 [dev-dependencies]
 ax-crate-interface.workspace = true
-ax-sync = { path = "../../../os/arceos/modules/axsync", features = ["host-test"] }
+ax-sync = { path = "../../../components/ax-sync", default-features = false, features = ["context", "rwlock", "spin", "host-test"] }

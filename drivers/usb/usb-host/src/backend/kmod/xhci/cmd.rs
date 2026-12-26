@@ -23,7 +23,7 @@ impl CommandRing {
     ) -> crate::err::Result<Self> {
         let ring = SendRing::new(direction, dma)?;
         let inner = Inner { ring, reg };
-        Ok(Self(Arc::new(RawSpinLock::new(inner))))
+        Ok(Self(Arc::new(RawSpinLock::new_initialized(inner))))
     }
 
     pub fn bus_addr(&self) -> crate::BusAddr {

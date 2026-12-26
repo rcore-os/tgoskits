@@ -24,7 +24,7 @@ vgicv3 = []
 rt-trace = []
 
 [dependencies]
-ax-sync = { workspace = true, features = ["sleep"] }
+ax-sync = { workspace = true, features = ["context", "mutex", "spin"] }
 axdevice_base = { workspace = true }
 axvm-types = { workspace = true }
 bitmaps.workspace = true
@@ -33,7 +33,7 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 ax-crate-interface = { workspace = true }
-ax-sync = { path = "../../os/arceos/modules/axsync", features = ["host-test"] }
+ax-sync = { path = "../../components/ax-sync", default-features = false, features = ["context", "mutex", "spin", "host-test"] }
 
 # The hosted model exposes fixture operations for staged LR observations.
 

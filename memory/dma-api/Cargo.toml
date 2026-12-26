@@ -16,7 +16,7 @@ host-test = ["pool", "ax-sync/host-test"]
 pool = ["dep:ax-sync"]
 
 [dependencies]
-ax-sync = { workspace = true, optional = true }
+ax-sync = { workspace = true, default-features = false, features = ["context", "spin"], optional = true }
 cfg-if.workspace = true
 derive_more.workspace = true
 log.workspace = true
@@ -25,7 +25,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 ax-crate-interface.workspace = true
-ax-sync = { path = "../../os/arceos/modules/axsync", features = ["host-test"] }
+ax-sync = { path = "../../components/ax-sync", default-features = false, features = ["context", "spin", "host-test"] }
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 aarch64-cpu-ext = "0.1"

@@ -166,7 +166,7 @@ static PROTOCOL_AFFINITY_STATUS: AtomicU8 = AtomicU8::new(0);
 type DeferredPollEntry = (Arc<PollSet>, IoEvents);
 static DEFERRED_POLL_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 static DEFERRED_POLL_WAKES: LazyLock<Mutex<Vec<DeferredPollEntry>>> =
-    LazyLock::new(|| Mutex::new(Vec::new()));
+    LazyLock::new(|| Mutex::new_initialized(Vec::new()));
 struct WifiInterfaceControl {
     ifname: alloc::string::String,
     device_index: usize,
@@ -195,7 +195,7 @@ impl WifiEntropy {
 fn next_wifi_connection_entropy() -> NetResult<[u8; 32]> {
     if WIFI_ENTROPY.get().is_none() {
         let seed = ax_hal::boot::boot_entropy().ok_or(NetError::EntropyUnavailable)?;
-        WIFI_ENTROPY.call_once(|| Mutex::new(WifiEntropy::from_seed(seed)));
+        WIFI_ENTROPY.call_once(|| Mutex::new_initialized(WifiEntropy::from_seed(seed)));
     }
     Ok(WIFI_ENTROPY
         .get()
@@ -412,7 +412,8 @@ pub fn init_network(
 
     validate_config(&config);
 
-    let routes: SharedRouteTable = Arc::new(ax_sync::RawSpinRwLock::new(RouteTable::new()));
+    let routes: SharedRouteTable =
+        Arc::new(ax_sync::RawSpinRwLock::new_initialized(RouteTable::new()));
     let mut router = Router::new(routes.clone());
     let mut interfaces = Vec::new();
     let mut dns = Vec::new();
@@ -571,9 +572,9 @@ pub fn init_network(
     let protocol_owner_cpu = queue_runtime.protocol_owner_cpu();
     queue_runtime.bind_published_interfaces(published_interfaces);
     NET_CONTROL.call_once(|| control);
-    SERVICE.call_once(|| Mutex::new(service));
+    SERVICE.call_once(|| Mutex::new_initialized(service));
     WIFI_INTERFACES.call_once(|| wifi_interfaces);
-    QUEUE_RUNTIME.call_once(|| Mutex::new(Some(queue_runtime)));
+    QUEUE_RUNTIME.call_once(|| Mutex::new_initialized(Some(queue_runtime)));
     start_protocol_executor(protocol_owner_cpu);
     if dhcp_enabled {
         wait_for_dhcp_bootstrap();
@@ -1190,7 +1191,7 @@ fn wait_for_dhcp_bootstrap() {
 #[cfg(test)]
 pub(crate) fn ensure_loopback_service_for_test() {
     SERVICE.call_once(|| {
-        let routes = Arc::new(ax_sync::RawSpinRwLock::new(RouteTable::new()));
+        let routes = Arc::new(ax_sync::RawSpinRwLock::new_initialized(RouteTable::new()));
         let mut router = Router::new(routes.clone());
         let mut interfaces = Vec::new();
         let lo_ip = register_loopback(&mut router, &mut interfaces);
@@ -1200,7 +1201,7 @@ pub(crate) fn ensure_loopback_service_for_test() {
             ip_addrs.push(lo_ip.into()).unwrap();
         });
         NET_CONTROL.call_once(|| control);
-        Mutex::new(service)
+        Mutex::new_initialized(service)
     });
 }
 

@@ -508,10 +508,10 @@ impl Mountpoint {
             mount_locks: RawSpinLock::default(),
             owner_scope: RawSpinLock::default(),
             root,
-            anchor: RawSpinLock::new(anchor),
+            anchor: RawSpinLock::new_initialized(anchor),
             anonymous_root: AtomicBool::new(false),
-            children: RawSpinLock::new(HashMap::default()),
-            namespaces: RawSpinLock::new(Vec::new()),
+            children: RawSpinLock::new_initialized(HashMap::default()),
+            namespaces: RawSpinLock::new_initialized(Vec::new()),
             device,
             source,
             mount_id: filesystem_state
@@ -520,11 +520,11 @@ impl Mountpoint {
                 .fetch_add(1, Ordering::Relaxed),
             peer_group_id: AtomicU64::new(0),
             filesystem_state,
-            active_uses: RawSpinLock::new(MountUseState::default()),
+            active_uses: RawSpinLock::new_initialized(MountUseState::default()),
             attach_intents: RawSpinLock::default(),
             access,
             expired: AtomicBool::new(false),
-            propagation: RawSpinLock::new(MountPropagation::Private),
+            propagation: RawSpinLock::new_initialized(MountPropagation::Private),
             peers: RawSpinLock::default(),
             slaves: RawSpinLock::default(),
             masters: RawSpinLock::default(),
@@ -1146,8 +1146,8 @@ impl MetadataTransaction<'_> {
 impl InodeLock {
     /// Creates a new inode-owned metadata lock.
     #[track_caller]
-    pub const fn new() -> Self {
-        Self(ax_sync::Mutex::new(()))
+    pub fn new() -> Self {
+        Self(ax_sync::Mutex::new_initialized(()))
     }
 
     #[track_caller]
@@ -2458,7 +2458,7 @@ mod tests {
         slave.set_slave();
         let domain = root.mountpoint().domain();
         let observer: Arc<dyn MountEventObserver> = Arc::new(CloseMaster {
-            master: RawSpinLock::new(Some(master)),
+            master: RawSpinLock::new_initialized(Some(master)),
             domain: domain.clone(),
         });
         namespace.observe(&observer);

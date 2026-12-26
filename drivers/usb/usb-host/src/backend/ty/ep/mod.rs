@@ -69,7 +69,7 @@ impl EndpointHandle {
     pub(crate) fn new(info: EndpointInfo, raw: impl EndpointOp) -> Self {
         Self {
             info,
-            inner: Arc::new(RawSpinLock::new(EndpointInner {
+            inner: Arc::new(RawSpinLock::new_initialized(EndpointInner {
                 raw: Box::new(raw),
                 lifecycle: EndpointLifecycle::Active,
             })),

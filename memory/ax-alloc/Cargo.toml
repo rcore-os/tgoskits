@@ -27,7 +27,7 @@ rustdoc-args = ["--cfg", "doc_cfg"]
 
 [dependencies]
 ax-crate-interface = { workspace = true, optional = true }
-ax-sync.workspace = true
+ax-sync = { workspace = true, default-features = false, features = ["context", "spin"] }
 ax-memory-addr.workspace = true
 ax-percpu = { workspace = true, optional = true }
 ax-plat = { workspace = true, optional = true }

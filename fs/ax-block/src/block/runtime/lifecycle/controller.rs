@@ -54,7 +54,7 @@ impl ControllerPort {
             .map_err(|_| BlkError::Other("block runtime adapter is not installed"))?
             .notification();
         let reply = Arc::new(ControllerReply {
-            result: RawSpinLock::new(None),
+            result: RawSpinLock::new_initialized(None),
             notification,
         });
         let command = ControllerCommand {

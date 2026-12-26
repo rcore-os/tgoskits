@@ -256,7 +256,7 @@ impl GicV3Native {
                 backend,
                 vcpus: redistributors.clone(),
                 distributor: distributor.clone(),
-                control: Mutex::new(ControllerState {
+                control: Mutex::new_initialized(ControllerState {
                     distributor,
                     redistributors,
                     msi_backings: CanonicalMap::with_capacity(0),
@@ -471,10 +471,9 @@ impl GicV3Native {
             lpis.iter()
                 .copied()
                 .map(|lpi| {
-                    let record = control
-                        .lpi_records
-                        .entry(lpi)
-                        .or_insert_with(|| Arc::new(RawSpinLock::new(LpiRecord::new(lpi, vcpu))));
+                    let record = control.lpi_records.entry(lpi).or_insert_with(|| {
+                        Arc::new(RawSpinLock::new_initialized(LpiRecord::new(lpi, vcpu)))
+                    });
                     (lpi, record.clone())
                 })
                 .collect()

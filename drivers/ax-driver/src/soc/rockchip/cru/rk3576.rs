@@ -53,7 +53,7 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         base_reg.size.unwrap_or(0x50000) as usize,
     )?;
     let grf_base = iomap(RK3576_PMU0_GRF_BASE, RK3576_PMU0_GRF_SIZE)?;
-    let cru = alloc::sync::Arc::new(RawSpinLock::new(Cru::new(
+    let cru = alloc::sync::Arc::new(RawSpinLock::new_initialized(Cru::new(
         SocType::Rk3576,
         window.as_nonnull_ptr(),
         grf_base,

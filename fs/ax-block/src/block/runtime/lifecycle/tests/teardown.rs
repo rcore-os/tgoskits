@@ -302,12 +302,12 @@ fn group_teardown_wakes_every_concurrent_waiter() {
     crate::os::task::install_test_runtime_ops();
     let group = Arc::new(BlockGroupHandle {
         name: String::from("concurrent-teardown"),
-        controller: RawSpinLock::new(None),
-        registrations: RawSpinLock::new(Vec::new()),
+        controller: RawSpinLock::new_initialized(None),
+        registrations: RawSpinLock::new_initialized(Vec::new()),
         members: Vec::new(),
         teardown_state: AtomicU8::new(GROUP_STOPPING),
-        teardown_waiters: TaskWaiters::new(),
-        retained: RawSpinLock::new(None),
+        teardown_waiters: TaskWaiters::new_initialized(),
+        retained: RawSpinLock::new_initialized(None),
         drop_shutdown_skipped: AtomicBool::new(false),
     });
     let (completed_tx, completed_rx) = mpsc::channel();
@@ -1036,14 +1036,14 @@ fn failed_terminal_teardown_quarantines_group_controller() {
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));
     let group = BlockGroupHandle {
         name: String::from("failed-group-drop-teardown"),
-        controller: RawSpinLock::new(Some(Box::new(DropTrackedShutdownFailureGroup {
+        controller: RawSpinLock::new_initialized(Some(Box::new(DropTrackedShutdownFailureGroup {
             log: Arc::clone(&log),
         }))),
-        registrations: RawSpinLock::new(Vec::new()),
+        registrations: RawSpinLock::new_initialized(Vec::new()),
         members: Vec::new(),
         teardown_state: AtomicU8::new(GROUP_RUNNING),
-        teardown_waiters: TaskWaiters::new(),
-        retained: RawSpinLock::new(None),
+        teardown_waiters: TaskWaiters::new_initialized(),
+        retained: RawSpinLock::new_initialized(None),
         drop_shutdown_skipped: AtomicBool::new(false),
     };
 

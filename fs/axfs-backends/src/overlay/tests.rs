@@ -927,7 +927,7 @@ pub(crate) fn assert_copy_up_after_publish_failure(
     assert!(backing_entry(held.entry()).unwrap().ptr_eq(source.entry()));
     let directory = merged.entry().downcast::<OverlayDir>().unwrap();
 
-    let reused = Arc::new(ax_sync::Mutex::new(None));
+    let reused = Arc::new(ax_sync::Mutex::new_initialized(None));
     let record = reused.clone();
     *directory.fs.fault.lock() = Some(Box::new(move |txn, work, from, upper, to, options| {
         let report = publish(txn, work, from, upper, to, options)?;

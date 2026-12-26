@@ -240,14 +240,14 @@ impl<D: VirtioDeviceCore> VirtioPciTransport<D> {
         }
         Ok(Self {
             device_config_size: core.device_config_size(),
-            state: Mutex::new(TransportState::new(queue_num_max, queue_size_max)),
+            state: Mutex::new_initialized(TransportState::new(queue_num_max, queue_size_max)),
             interrupts: Arc::new(VirtioPciInterruptCoordinator::new()),
             activity: Arc::new(QueueActivity::new()),
             core,
             #[cfg(test)]
-            notify_admission_hook: Mutex::new(None),
+            notify_admission_hook: Mutex::new_initialized(None),
             #[cfg(test)]
-            reset_before_core_hook: Mutex::new(None),
+            reset_before_core_hook: Mutex::new_initialized(None),
         })
     }
 

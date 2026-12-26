@@ -55,7 +55,7 @@ pub(crate) struct UdpIngress {
 impl UdpIngress {
     pub(crate) fn new() -> Self {
         Self {
-            candidate: RawSpinLock::new(IngressCandidate::default()),
+            candidate: RawSpinLock::new_initialized(IngressCandidate::default()),
         }
     }
 
@@ -148,7 +148,7 @@ impl UdpReceiver {
     ) -> Arc<Self> {
         Arc::new_cyclic(|receiver| Self {
             handle,
-            state: Mutex::new(ReceiveState {
+            state: Mutex::new_initialized(ReceiveState {
                 connected_peer: None,
                 buffer: PacketBuffer::new(
                     vec![PacketMetadata::EMPTY; 256],
@@ -338,7 +338,7 @@ mod tests {
 
     fn loopback_harness() -> LoopbackHarness {
         let local_addr = IpAddress::Ipv4(Ipv4Address::LOCALHOST);
-        let routes = Arc::new(RawSpinRwLock::new(RouteTable::new()));
+        let routes = Arc::new(RawSpinRwLock::new_initialized(RouteTable::new()));
         let mut router = Router::new(routes.clone());
         let lo_dev = router.add_device(InterfaceId::LOOPBACK, Box::new(LoopbackDevice::new()));
         let lo_ip = Ipv4Cidr::new(Ipv4Address::LOCALHOST, 8);

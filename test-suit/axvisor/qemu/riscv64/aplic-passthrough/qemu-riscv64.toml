@@ -81,5 +81,11 @@ success_regex = ['(?m)^✗ VM\[1\] failed to start: .*cannot confirm DMA retirem
 shell_cmd = "echo APLIC_PASSTHROUGH_PASSED"
 success_regex = ['(?m)^APLIC_PASSTHROUGH_PASSED\s*$']
 
+# Guest shutdown leaves AxVisor running. Exit the host after checking retirement.
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "exit"
+success_regex = ['(?m)^Goodbye!\s*$']
+
 [axbuild]
 id = "qemu/riscv64/aplic-passthrough"
