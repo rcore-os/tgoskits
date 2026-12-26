@@ -67,6 +67,7 @@ members = [
     "fs/rsext4",
     "memory/*",
     "virtualization/*",
+    "virtualization/axvm/execution",
     "virtualization/test_crates/axvm-kernel-tests",
     "virtualization/test_crates/virtualization-tests",
     "components/percpu/percpu",
@@ -231,6 +232,7 @@ axvirtio-blk = { version = "0.4", path = "virtualization/axvirtio-blk" }
 axvirtio-common = { version = "0.2", path = "virtualization/axvirtio-common" }
 axvirtio-net = { version = "0.2", path = "virtualization/axvirtio-net" }
 axvm = { version = "0.8", path = "virtualization/axvm", default-features = false }
+axvm-execution = { version = "0.1", path = "virtualization/axvm/execution" }
 axvm-types = { version = "0.7", path = "virtualization/axvm-types" }
 axvmconfig = { version = "0.8", path = "virtualization/axvmconfig", default-features = false }
 ahci-driver = { version = "0.2", path = "drivers/blk/ahci-driver" }

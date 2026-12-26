@@ -28,6 +28,7 @@ use ax_std::os::arceos::{
     guard::PreemptGuard,
     percpu::{self as ax_percpu, CpuAreaRef, CpuPin},
 };
+use axvm_execution::{Backend, GuestEntry, GuestMode};
 use axvm_types::{
     GuestPhysAddr, InterruptTriggerMode, NestedPagingConfig, VCpuId, VMId, VmArchPerCpuOps,
     VmArchVcpuOps, VmBackendError, VmVcpuState,
@@ -162,8 +163,6 @@ impl Drop for CurrentExecutionPublication<'_, '_> {
     }
 }
 
-const OUTSIDE_GUEST_MODE: usize = 0;
-const EXITING_GUEST_MODE_BIT: usize = 1;
 const ENTRY_PARKED: usize = 0;
 const ENTRY_OPEN: usize = 1;
 const ENTRY_STOPPED: usize = 2;
@@ -180,61 +179,36 @@ const ENTRY_STOPPED: usize = 2;
 /// racing the final entry check cannot be lost. `stop_requested` additionally
 /// closes the entry and park paths at once.
 pub(crate) struct VcpuSignals {
-    mode: AtomicUsize,
+    mode: GuestMode,
     exit_requested: AtomicBool,
     unblock_requested: AtomicBool,
     stop_requested: AtomicBool,
     admission: AtomicUsize,
     decode_memory: AtomicPtr<crate::guest_memory::DecodeMemory>,
     execution_target: AtomicPtr<crate::services::RunSignals>,
-    entry_loop_active: AtomicBool,
+    bindings: axvm_execution::Bindings,
 }
 
 impl VcpuSignals {
     pub(crate) const fn new() -> Self {
         Self {
-            mode: AtomicUsize::new(OUTSIDE_GUEST_MODE),
+            mode: GuestMode::new(),
             exit_requested: AtomicBool::new(false),
             unblock_requested: AtomicBool::new(false),
             stop_requested: AtomicBool::new(false),
             admission: AtomicUsize::new(ENTRY_PARKED),
             decode_memory: AtomicPtr::new(ptr::null_mut()),
             execution_target: AtomicPtr::new(ptr::null_mut()),
-            entry_loop_active: AtomicBool::new(false),
+            bindings: axvm_execution::Bindings::new(),
         }
     }
 
-    fn guest_mode(cpu_id: usize) -> usize {
-        cpu_id
-            .checked_add(1)
-            .and_then(|encoded| encoded.checked_shl(1))
-            .expect("host CPU id does not fit the vCPU guest-mode publication")
-    }
-
-    fn guest_cpu(mode: usize) -> usize {
-        (mode >> 1) - 1
-    }
-
-    fn enter(&self, cpu_id: usize) -> VcpuGuestEntry<'_> {
-        let guest_mode = Self::guest_mode(cpu_id);
-        self.mode
-            .compare_exchange(
-                OUTSIDE_GUEST_MODE,
-                guest_mode,
-                Ordering::Release,
-                Ordering::Acquire,
-            )
-            .unwrap_or_else(|mode| {
-                panic!("vCPU guest mode was not outside before entry: {mode:#x}")
-            });
-        // Paired with the producer's fence in request_exit: either the final
-        // request/admission check sees the publication or the producer sees
-        // IN_GUEST and leaves a doorbell pending for this entry.
-        std::sync::atomic::fence(Ordering::SeqCst);
-        VcpuGuestEntry {
-            signals: self,
-            guest_mode,
-        }
+    fn enter(&self, cpu_id: usize) -> GuestEntry<'_, impl Fn() -> bool> {
+        self.mode.enter(cpu_id, || {
+            !self.entry_is_open()
+                || self.stop_requested()
+                || self.exit_requested.swap(false, Ordering::AcqRel)
+        })
     }
 
     /// Publishes KVM_REQ_UNBLOCK-like work before waking this vCPU's thread.
@@ -305,84 +279,17 @@ impl VcpuSignals {
 
     /// Returns the remote CPU that must receive a guest-exit doorbell.
     pub(crate) fn request_exit(&self, current_cpu: usize) -> Option<usize> {
-        // The caller publishes canonical pending/request state before this
-        // fence. It pairs with the vCPU's publication and final entry check.
-        std::sync::atomic::fence(Ordering::SeqCst);
-        loop {
-            let mode = self.mode.load(Ordering::Acquire);
-            if mode == OUTSIDE_GUEST_MODE || mode & EXITING_GUEST_MODE_BIT != 0 {
-                return None;
-            }
-            let target_cpu = Self::guest_cpu(mode);
-            if self
-                .mode
-                .compare_exchange(
-                    mode,
-                    mode | EXITING_GUEST_MODE_BIT,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok()
-            {
-                return (target_cpu != current_cpu).then_some(target_cpu);
-            }
-        }
-    }
-
-    /// Claims the guest-entry loop for the current backend scope.
-    ///
-    /// Panics if the same execution already owns the loop, matching the
-    /// prohibition on nested guest-entry scopes.
-    fn begin_entry_loop(&self) {
-        assert!(
-            !self.entry_loop_active.swap(true, Ordering::AcqRel),
-            "nested vCPU entry loop"
-        );
-    }
-
-    fn end_entry_loop(&self) {
-        self.entry_loop_active.store(false, Ordering::Release);
+        self.mode.request_exit(current_cpu)
     }
 
     /// Whether this execution currently owns the guest-entry loop.
     #[cfg(target_arch = "aarch64")]
     pub(crate) fn entry_loop_is_active(&self) -> bool {
-        self.entry_loop_active.load(Ordering::Acquire)
+        self.bindings.active()
     }
 }
 
-struct VcpuGuestEntry<'signals> {
-    signals: &'signals VcpuSignals,
-    guest_mode: usize,
-}
-
-impl VcpuGuestEntry<'_> {
-    fn exit_requested(&self) -> bool {
-        !self.signals.entry_is_open()
-            || self.signals.stop_requested()
-            || self.signals.exit_requested.swap(false, Ordering::AcqRel)
-            || self.signals.mode.load(Ordering::Acquire) & EXITING_GUEST_MODE_BIT != 0
-    }
-}
-
-impl Drop for VcpuGuestEntry<'_> {
-    fn drop(&mut self) {
-        let previous = self
-            .signals
-            .mode
-            .swap(OUTSIDE_GUEST_MODE, Ordering::Release);
-        assert!(
-            previous == self.guest_mode || previous == self.guest_mode | EXITING_GUEST_MODE_BIT,
-            "vCPU guest-mode owner changed during one entry: {previous:#x}"
-        );
-    }
-}
-
-pub(crate) enum VcpuRunResult<E> {
-    Retry,
-    ExitRequested,
-    VmExit(E),
-}
+pub(crate) use axvm_execution::VcpuRunResult;
 
 fn reserve_cpu_on_state(state: &mut VmVcpuState) -> AxVmResult {
     if *state != VmVcpuState::Free {
@@ -658,23 +565,15 @@ impl<A: VmArchVcpuOps> AxVCpu<A> {
     /// backend uses that interval to switch host-owned syscall MSRs.
     pub(crate) fn run_loaded(
         &mut self,
-        mut retry_before_entry: impl FnMut() -> bool,
+        retry_before_entry: impl FnMut() -> bool,
     ) -> AxVmResult<VcpuRunResult<A::Exit>> {
         self.transition_state(VmVcpuState::Ready, VmVcpuState::Running)?;
         self.with_state_transition(VmVcpuState::Running, VmVcpuState::Ready, |vcpu| {
             let guest_entry = vcpu.run_state.enter(crate::host::task::current_cpu_id());
-            // Publish IN_GUEST before the final canonical-pending recheck.
-            // A producer before this point is observed by the recheck; a
-            // producer after it must observe IN_GUEST and request an exit.
-            if retry_before_entry() {
-                return Ok(VcpuRunResult::Retry);
-            }
-            if guest_entry.exit_requested() {
-                return Ok(VcpuRunResult::ExitRequested);
-            }
-            vcpu.arch_vcpu
-                .run_with_reentry(|| !retry_before_entry() && !guest_entry.exit_requested())
-                .map(VcpuRunResult::VmExit)
+            guest_entry
+                .run(retry_before_entry, |can_reenter| {
+                    vcpu.arch_vcpu.run_with_reentry(can_reenter)
+                })
                 .map_err(|error| map_vcpu_backend_error("run vCPU", error))
         })
     }
@@ -704,20 +603,13 @@ impl<A: VmArchVcpuOps> AxVCpu<A> {
     ) -> AxVmResult<T> {
         self.with_exclusive_scope(|vcpu| {
             let signals = Arc::clone(&vcpu.run_state);
-            let _entry_loop = EntryLoopGuard::new(&signals);
-            let mut binding = BackendBinding::bind(vcpu)?;
-
-            let result = binding.run(operation);
-            if let Err(error) = binding.finish() {
-                // A failed hardware retirement still owns this CPU and its
-                // control leases. Returning or unwinding would release the pin
-                // and permit migration with an active binding. This runtime
-                // cannot recover that ownership transition; abort without
-                // running the surrounding guard destructors.
-                error!("cannot retire vCPU hardware on its binding CPU: {error:?}");
-                std::process::abort();
-            }
-            result
+            let id = signals
+                .bindings
+                .try_begin(crate::host::task::current_cpu_id())
+                .expect("nested or exhausted vCPU entry loop");
+            axvm_execution::with_bound(id, &mut PinnedBackend(vcpu), |backend| {
+                operation(backend.0)
+            })?
         })
     }
 
@@ -844,71 +736,37 @@ impl Drop for DecodePublication<'_> {
     }
 }
 
-/// Owns one exclusive architecture backend binding on the current host CPU.
-///
-/// [`Self::bind`] loads the backend and [`Self::finish`] retires it on the
-/// normal path. If the guest-entry operation panics, `Drop` retires the backend
-/// before the surrounding CPU pin is released, so hardware ownership is never
-/// left active on a migrating host CPU.
-struct BackendBinding<'vcpu, A: VmArchVcpuOps> {
-    vcpu: &'vcpu mut AxVCpu<A>,
-    bound: bool,
-}
+// Keep load/unload private to the CPU-pinned path. Implementing Backend
+// on the public AxVCpu would let other crates bypass the exclusive scope.
+struct PinnedBackend<'a, A: VmArchVcpuOps>(&'a mut AxVCpu<A>);
 
-impl<'vcpu, A: VmArchVcpuOps> BackendBinding<'vcpu, A> {
-    fn bind(vcpu: &'vcpu mut AxVCpu<A>) -> AxVmResult<Self> {
-        vcpu.arch_vcpu
-            .bind()
-            .map_err(|error| map_vcpu_backend_error("load vCPU on host CPU", error))?;
-        Ok(Self { vcpu, bound: true })
-    }
+impl<A: VmArchVcpuOps> Backend for PinnedBackend<'_, A> {
+    type Error = AxVmError;
 
-    fn run<R>(&mut self, operation: impl FnOnce(&mut AxVCpu<A>) -> R) -> R {
-        operation(&mut *self.vcpu)
-    }
-
-    fn finish(mut self) -> AxVmResult {
-        self.bound = false;
-        self.vcpu
+    fn load(&mut self) -> AxVmResult {
+        self.0
             .arch_vcpu
-            .unbind()
+            .bind()
             .map_err(|error| map_vcpu_backend_error("load vCPU on host CPU", error))
     }
-}
 
-impl<A: VmArchVcpuOps> Drop for BackendBinding<'_, A> {
-    fn drop(&mut self) {
-        if self.bound
-            && let Err(error) = self.vcpu.arch_vcpu.unbind()
-        {
-            // Releasing the enclosing CPU pin after failed unloading could
-            // migrate an active hardware binding. Retirement is unrecoverable.
-            error!("vCPU unload during unwinding failed: {error:?}");
-            std::process::abort();
-        }
+    fn unload(&mut self) -> AxVmResult {
+        self.0
+            .arch_vcpu
+            .unbind()
+            .map_err(|error| map_vcpu_backend_error("unload vCPU from host CPU", error))
+    }
+
+    fn retirement_failed(&mut self, failure: axvm_execution::RetirementFailure<AxVmError>) -> ! {
+        // AxVM cannot prove that a failed architecture unbind leaves the
+        // host safe. Keep the CPU pin, control pages and execution owner live.
+        error!("cannot retire vCPU hardware on its binding CPU: {failure:?}");
+        std::process::abort()
     }
 }
 
 #[ax_percpu::def_percpu]
 static CURRENT_VCPU: usize = 0;
-
-/// Owns the guest-entry-loop flag for one backend scope.
-struct EntryLoopGuard<'signals> {
-    signals: &'signals VcpuSignals,
-}
-
-impl<'signals> EntryLoopGuard<'signals> {
-    fn new(signals: &'signals VcpuSignals) -> Self {
-        signals.begin_entry_loop();
-        Self { signals }
-    }
-}
-
-impl Drop for EntryLoopGuard<'_> {
-    fn drop(&mut self) {
-        self.signals.end_entry_loop();
-    }
-}
 
 /// Gets the current execution published on this physical CPU.
 fn get_current_execution<'pin>(pin: &'pin CpuPin<'_>) -> Option<&'pin ExecutionContext> {
@@ -1028,6 +886,7 @@ mod tests {
 
     struct TestVcpu {
         log: Arc<BindLog>,
+        unbind_error: Option<VmBackendError>,
     }
 
     impl VmArchVcpuOps for TestVcpu {
@@ -1036,7 +895,10 @@ mod tests {
         type Exit = ();
 
         fn new(_vm_id: VMId, _vcpu_id: VCpuId, log: Self::CreateConfig) -> VmBackendResult<Self> {
-            Ok(Self { log })
+            Ok(Self {
+                log,
+                unbind_error: None,
+            })
         }
 
         fn set_entry(&mut self, _entry: GuestPhysAddr) -> VmBackendResult {
@@ -1062,7 +924,7 @@ mod tests {
 
         fn unbind(&mut self) -> VmBackendResult {
             self.log.unbinds.fetch_add(1, AtomicOrdering::SeqCst);
-            Ok(())
+            self.unbind_error.take().map_or(Ok(()), Err)
         }
 
         fn set_gpr(&mut self, _reg: usize, _val: usize) {}
@@ -1084,9 +946,10 @@ mod tests {
     fn backend_binding_retires_exactly_once_on_the_normal_path() {
         let (mut vcpu, log) = test_vcpu();
 
-        let mut binding = BackendBinding::bind(&mut vcpu).unwrap();
-        let result: AxVmResult<u8> = binding.run(|_| Ok(7));
-        binding.finish().unwrap();
+        let signals = vcpu.run_state();
+        let id = signals.bindings.try_begin(1).unwrap();
+        let result: AxVmResult<u8> =
+            axvm_execution::with_bound(id, &mut PinnedBackend(&mut vcpu), |_| Ok(7)).unwrap();
 
         assert_eq!(result.unwrap(), 7);
         assert_eq!(log.binds.load(AtomicOrdering::SeqCst), 1);
@@ -1098,8 +961,11 @@ mod tests {
         let (mut vcpu, log) = test_vcpu();
 
         let result = catch_unwind(AssertUnwindSafe(|| {
-            let mut binding = BackendBinding::bind(&mut vcpu).unwrap();
-            let _ = binding.run(|_| -> AxVmResult<()> { panic!("exit interpretation failed") });
+            let signals = vcpu.run_state();
+            let id = signals.bindings.try_begin(1).unwrap();
+            let _ = axvm_execution::with_bound(id, &mut PinnedBackend(&mut vcpu), |_| {
+                panic!("exit interpretation failed")
+            });
         }));
 
         assert!(result.is_err());
@@ -1112,14 +978,49 @@ mod tests {
     }
 
     #[test]
-    fn backend_binding_does_not_unbind_twice_after_finish() {
+    fn entry_loop_stays_exclusive_after_guest_exit() {
+        let signals = VcpuSignals::new();
+        assert!(signals.open_entry());
+        let owner = signals.bindings.try_begin(7).unwrap();
+        drop(signals.enter(7));
+
+        // Leaving guest mode does not hand the surrounding loop to a new owner.
+        assert!(signals.bindings.try_begin(3).is_none());
+        drop(owner);
+        assert!(signals.bindings.try_begin(3).is_some());
+    }
+
+    #[test]
+    fn guest_exit_does_not_complete_a_failed_hardware_unload() {
         let (mut vcpu, log) = test_vcpu();
+        vcpu.arch_vcpu.unbind_error = Some(VmBackendError::InvalidState);
+        let signals = vcpu.run_state();
+        assert!(signals.open_entry());
+        let mut backend = PinnedBackend(&mut vcpu);
+        // Exercise the adapter directly. The production failure handler
+        // terminates the host and must never be installed by this unit test.
+        backend.load().unwrap();
+        {
+            let entry = signals.enter(7);
+            signals.close_entry();
+            assert_eq!(signals.request_exit(3), Some(7));
+            assert!(entry.exit_requested());
+        }
 
-        let binding = BackendBinding::bind(&mut vcpu).unwrap();
-        binding.finish().unwrap();
-
-        assert_eq!(log.binds.load(AtomicOrdering::SeqCst), 1);
+        // OUTSIDE no longer needs a kick, but the hardware still needs unloading.
+        assert!(signals.mode.outside());
+        assert_eq!(signals.request_exit(3), None);
+        assert_eq!(log.unbinds.load(AtomicOrdering::SeqCst), 0);
+        assert!(matches!(
+            backend.unload(),
+            Err(AxVmError::Backend {
+                source: VmBackendError::InvalidState,
+                operation: "unload vCPU from host CPU",
+            })
+        ));
+        // AxVM has no generic retry contract for architecture-specific errors.
         assert_eq!(log.unbinds.load(AtomicOrdering::SeqCst), 1);
+        assert!(!signals.entry_is_open());
     }
 
     #[test]
@@ -1145,6 +1046,50 @@ mod tests {
         assert!(entry.exit_requested());
 
         drop(entry);
+    }
+
+    #[test]
+    fn cancel_before_entry_and_during_reentry_preserves_host_work() {
+        let signals = VcpuSignals::new();
+        assert!(signals.open_entry());
+        signals.publish_exit_request();
+        // A host retry must not consume a sticky exit before the next check.
+        let run = |retry| -> Result<VcpuRunResult<()>, ()> {
+            signals
+                .enter(2)
+                .run(|| retry, |_| panic!("unexpected entry"))
+        };
+        assert!(matches!(run(true), Ok(VcpuRunResult::Retry)));
+        assert!(matches!(run(false), Ok(VcpuRunResult::ExitRequested)));
+        let exit = signals.enter(5).run(
+            || false,
+            |can_reenter| {
+                assert!(can_reenter());
+                assert_eq!(signals.request_exit(1), Some(5));
+                assert!(!can_reenter());
+                Ok::<_, ()>(42)
+            },
+        );
+        assert!(matches!(exit, Ok(VcpuRunResult::VmExit(42))));
+        assert!(signals.mode.outside());
+    }
+
+    #[test]
+    fn failed_entry_retires_the_binding_before_reuse() {
+        let (mut vcpu, log) = test_vcpu();
+        let signals = vcpu.run_state();
+        assert!(signals.open_entry());
+        let id = signals.bindings.try_begin(2).unwrap();
+        let result = axvm_execution::with_bound(id, &mut PinnedBackend(&mut vcpu), |_| {
+            signals.enter(2).run(|| false, |_| Err::<(), _>(7))
+        });
+        assert!(matches!(result, Ok(Err(7))));
+        assert!(signals.mode.outside());
+        assert_eq!(log.unbinds.load(AtomicOrdering::SeqCst), 1);
+        let next = signals.bindings.try_begin(3).unwrap();
+        axvm_execution::with_bound(next, &mut PinnedBackend(&mut vcpu), |_| ()).unwrap();
+        assert_eq!(log.binds.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(log.unbinds.load(AtomicOrdering::SeqCst), 2);
     }
 
     #[test]
