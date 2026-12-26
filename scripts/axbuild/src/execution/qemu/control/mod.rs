@@ -117,19 +117,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shutdown_stops_if_capabilities_are_rejected() {
+    fn shutdown_retries_a_stalled_greeting_but_stops_on_rejection() {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("qmp.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         thread::scope(|scope| {
             let client = scope.spawn(|| request_qmp_quit(&socket));
+            // Withhold the first greeting until the client abandons this connection.
+            let (stalled, _) = listener.accept().unwrap();
+            stalled
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = String::new();
+            assert_eq!(BufReader::new(stalled).read_line(&mut request).unwrap(), 0);
+
             let (stream, _) = listener.accept().unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             let mut peer = BufReader::new(stream);
             peer.get_mut().write_all(b"{\"QMP\":{}}\n").unwrap();
-            let mut request = String::new();
             peer.read_line(&mut request).unwrap();
             let request: serde_json::Value = serde_json::from_str(&request).unwrap();
             assert_eq!(request["execute"], "qmp_capabilities");
