@@ -37,7 +37,7 @@ uefi = false
 to_bin = true
 shell_check_steps = [
   { shell_prefix = "root@starry:", shell_cmd = "echo STARRY_AARCH64_GICV2_BOOT_PASSED", success_regex = ["(?m)^STARRY_AARCH64_GICV2_BOOT_PASSED\\s*$"], timeout = 120 },
-  { shell_prefix = "root@starry:", shell_cmd = "/usr/bin/tty-input-burst.sh", success_regex = ["(?m)^STARRY_TTY_INPUT_BURST_PASSED\\s*$"], timeout = 300 },
+  { shell_prefix = "root@starry:", shell_cmd = "/usr/bin/tty-input-burst.sh 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_.:/0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_.:/0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_.:/", success_regex = ["(?m)^STARRY_TTY_INPUT_BURST_PASSED\\s*$"], timeout = 300 },
   { shell_prefix = "root@starry:~#", shell_cmd = "/usr/bin/openrc-test.sh", timeout = 180, success_regex = ["(?m)^STARRY_OPENRC_PASSED\\s*$"] },
   { shell_prefix = "root@starry:", shell_cmd = "exit", timeout = 180, success_regex = ["Welcome to Starry OS!"] },
   { shell_prefix = "root@starry:", shell_cmd = "poweroff", timeout = 180, success_regex = ["(?m)^STARRY_OPENRC_SERVICE_STOPPED\\s*$"] },

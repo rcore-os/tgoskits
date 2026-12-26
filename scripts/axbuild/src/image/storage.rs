@@ -25,11 +25,40 @@ pub const REGISTRY_FILENAME: &str = "images.toml";
 pub struct Storage {
     download_dir: PathBuf,
     extract_dir: PathBuf,
+    prebuilt: Option<PathBuf>,
     pub image_registry: ImageRegistry,
+}
+
+/// Explicit opt-in. A missing directory must never enable network fallback.
+pub(crate) fn prebuilt_assets() -> anyhow::Result<Option<PathBuf>> {
+    let Some(value) = std::env::var_os("TGOS_PREBUILT_ASSETS_DIR") else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(value);
+    anyhow::ensure!(
+        path.is_absolute() && path.is_dir(),
+        "invalid TGOS_PREBUILT_ASSETS_DIR: {}",
+        path.display()
+    );
+    Ok(Some(path))
 }
 
 impl Storage {
     pub async fn new_from_config(config: &ImageConfig) -> anyhow::Result<Self> {
+        if let Some(dir) = prebuilt_assets()? {
+            let manifest = dir.join(REGISTRY_FILENAME);
+            let contents = fs::read_to_string(&manifest)
+                .with_context(|| format!("missing offline catalog {}", manifest.display()))?;
+            let image_registry =
+                toml::from_str(&contents).context("invalid offline image catalog")?;
+            fs::create_dir_all(&config.extract_dir)?;
+            return Ok(Self {
+                download_dir: config.download_dir.clone(),
+                extract_dir: config.extract_dir.clone(),
+                prebuilt: Some(dir),
+                image_registry,
+            });
+        }
         fs::create_dir_all(&config.download_dir)
             .with_context(|| format!("failed to create {}", config.download_dir.display()))?;
         fs::create_dir_all(&config.extract_dir)
@@ -48,6 +77,7 @@ impl Storage {
             download_dir: config.download_dir.clone(),
             extract_dir: config.extract_dir.clone(),
             image_registry,
+            prebuilt: None,
         })
     }
 
@@ -97,9 +127,25 @@ impl Storage {
     ) -> anyhow::Result<PathBuf> {
         let image = self.resolve_image(spec)?;
         ensure_rootfs_image_name(&image.name)?;
+        let rootfs_path = self.extract_dir.join(&image.name);
+        if let Some(dir) = &self.prebuilt {
+            anyhow::ensure!(
+                Path::new(&image.name).components().count() == 1,
+                "invalid offline image name"
+            );
+            let source = dir.join(&image.name);
+            let lock = acquire_path_lock(&rootfs_path).await?;
+            let destination = rootfs_path.clone();
+            tokio::task::spawn_blocking(move || {
+                let _lock = lock;
+                publish_prebuilt_rootfs(&source, &destination, prepare_new)
+            })
+            .await
+            .context("offline rootfs preparation failed")??;
+            return Ok(rootfs_path);
+        }
         let archive_path = self.download_dir.join(image_archive_filename(image, spec));
         let archive_outcome = self.ensure_archive(image, &archive_path).await?;
-        let rootfs_path = self.extract_dir.join(&image.name);
         let image_lock = acquire_path_lock(&rootfs_path).await?;
         let pending_path = rootfs_path.with_extension("img.pending");
 
@@ -152,12 +198,63 @@ impl Storage {
         image: &ImageEntry,
         archive_path: &Path,
     ) -> anyhow::Result<DownloadOutcome> {
+        anyhow::ensure!(
+            self.prebuilt.is_none(),
+            "archive {} unavailable offline",
+            image.name
+        );
         let client = http_client()?;
         let outcome =
             download_file_verified_sha256(&client, &image.url, archive_path, &image.sha256).await?;
         println!("image archive verified at {}", archive_path.display());
         Ok(outcome)
     }
+}
+
+/// Never mutate a shared image or reuse a copy left by a previous invocation.
+fn publish_prebuilt_rootfs(
+    source: &Path,
+    destination: &Path,
+    prepare: impl FnOnce(&Path) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let parent = destination.parent().context("missing rootfs directory")?;
+    anyhow::ensure!(
+        source
+            .canonicalize()
+            .with_context(|| format!("missing prebuilt image {}", source.display()))?
+            .parent()
+            != Some(parent.canonicalize()?.as_path()),
+        "offline sources and writable rootfs directory must be distinct"
+    );
+    let staging = tempfile::tempdir_in(parent)?;
+    let name = source.file_name().context("missing prebuilt image name")?;
+    let copy = staging.path().join(name);
+    crate::execution::case::copy_file_fast(source, &copy)?;
+    let sums = fs::read_to_string(source.with_file_name("SHA256SUMS"))?;
+    let checksum = sums
+        .lines()
+        .find_map(|line| {
+            let (digest, filename) = line.split_once("  ")?;
+            (name == filename).then_some(digest)
+        })
+        .with_context(|| format!("missing checksum for {}", source.display()))?;
+    // The host tool is commonly built in debug mode. Stream multi-GiB disks
+    // through the platform's optimized SHA implementation.
+    let output = std::process::Command::new("sha256sum")
+        .arg(&copy)
+        .output()
+        .context("failed to run sha256sum for offline rootfs")?;
+    anyhow::ensure!(
+        output.status.success()
+            && String::from_utf8_lossy(&output.stdout)
+                .split_whitespace()
+                .next()
+                == Some(checksum),
+        "offline rootfs checksum mismatch for {}",
+        source.display()
+    );
+    prepare(&copy)?;
+    replace_extracted_rootfs(&copy, destination)
 }
 
 /// Returns the default managed rootfs image filename for a given architecture.

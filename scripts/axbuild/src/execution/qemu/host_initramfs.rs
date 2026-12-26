@@ -14,6 +14,7 @@ struct HostInitramfsFixture {
     source: Option<String>,
     #[serde(default)]
     init_source: Option<String>,
+    init_project: Option<String>,
 }
 
 /// Builds a test archive before its boot payload is handed to a runner.
@@ -34,30 +35,21 @@ pub(crate) fn prepare_host_initramfs_payload(
     }
     let fixture: HostInitramfsFixture = toml::from_str(&fs::read_to_string(&manifest)?)
         .with_context(|| format!("failed to parse {}", manifest.display()))?;
-    let Some(source_path) = &fixture.source else {
+    ensure!(
+        fixture.init_project.is_none() || fixture.init_source.is_none(),
+        "init_project and init_source are mutually exclusive"
+    );
+    if fixture.source.is_none() && fixture.init_project.is_none() {
         ensure!(
             fixture.init_source.is_none(),
             "init_source requires a fixture source directory"
         );
         return Ok(false);
-    };
+    }
     ensure!(
         boot.initramfs.is_none(),
         "{} must not also set an initramfs in the run configuration",
         manifest.display()
-    );
-    // Fixtures may live in the build target directory, which a caller can move
-    // with `--target-dir`; the shared resolution keeps the declared
-    // `${workspace}/target/axbuild` paths pointing at the real target dir.
-    let source = crate::context::resolve_axbuild_artifact_path(
-        workspace_root,
-        target_dir,
-        &workspace_root.join(source_path),
-    );
-    ensure!(
-        source.is_dir(),
-        "missing initramfs source {}",
-        source.display()
     );
     let case_path = case_dir
         .strip_prefix(workspace_root)
@@ -68,7 +60,25 @@ pub(crate) fn prepare_host_initramfs_payload(
         .join(format!("{arch}.cpio"));
     fs::create_dir_all(output.parent().expect("archive has a parent"))?;
     let staging = tempfile::tempdir_in(output.parent().expect("archive has a parent"))?;
-    copy_fixture(&source, staging.path())?;
+    if let Some(source_path) = &fixture.source {
+        // Fixtures may live in the build target directory, which a caller can move
+        // with `--target-dir`; the shared resolution keeps the declared
+        // `${workspace}/target/axbuild` paths pointing at the real target dir.
+        let source = crate::context::resolve_axbuild_artifact_path(
+            workspace_root,
+            target_dir,
+            &workspace_root.join(source_path),
+        );
+        ensure!(
+            source.is_dir(),
+            "missing initramfs source {}",
+            source.display()
+        );
+        copy_fixture(&source, staging.path())?;
+    }
+    if let Some(project) = fixture.init_project {
+        build_init_project(arch, &case_dir.join(project), staging.path())?;
+    }
 
     if let Some(init_source) = fixture.init_source {
         ensure!(
@@ -187,6 +197,50 @@ pub(crate) fn prepare_initramfs_with_symbols(
     output.as_file().sync_all()?;
     println!("host initramfs: {}", output.path().display());
     Ok(Some(output))
+}
+
+/// Install a static Linux userspace directly into the archive without preparing a disk.
+fn build_init_project(arch: &str, source: &Path, staging: &Path) -> anyhow::Result<()> {
+    let spec = crate::context::cross_compile_spec_for_arch_checked(arch)?;
+    let build = tempfile::tempdir()?;
+    let mut configure = Command::new("cmake");
+    let mut compile = Command::new("cmake");
+    let mut install = Command::new("cmake");
+    let commands = [
+        configure
+            .arg("-S")
+            .arg(source)
+            .arg("-B")
+            .arg(build.path())
+            .arg("-DCMAKE_SYSTEM_NAME=Linux")
+            .arg(format!("-DCMAKE_SYSTEM_PROCESSOR={arch}"))
+            .arg(format!("-DCMAKE_C_COMPILER={}-gcc", spec.gnu_tool_prefix))
+            .arg("-DCMAKE_EXE_LINKER_FLAGS=-static"),
+        compile.arg("--build").arg(build.path()),
+        install
+            .arg("--install")
+            .arg(build.path())
+            .arg("--prefix")
+            .arg(staging),
+    ];
+    for command in commands {
+        let result = command
+            .output()
+            .context("failed to run CMake for initramfs")?;
+        ensure!(
+            result.status.success(),
+            "failed to build initramfs from {}: {}{}",
+            source.display(),
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    ensure!(
+        staging.join("init").is_file(),
+        "{} did not install /init",
+        source.display()
+    );
+    Ok(())
 }
 
 fn build_test_init(

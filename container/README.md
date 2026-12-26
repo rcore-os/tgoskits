@@ -4,7 +4,9 @@
 
 ## 1. 镜像准备
 
-固定宿主依赖在 Dockerfile 构建时准备，源码依赖和客户机根文件系统仍由当前提交的构建配置决定。
+固定宿主依赖在 Dockerfile 构建时准备，Starry 四架构的 QEMU 系统测试与内核测试还会预置锁定依赖与客户机资源。
+
+公共镜像按照 [驱动清单](../drivers/net/aic8800/firmware.sha256) 下载并校验 AIC8800 固件，设置 `AIC8800_FIRMWARE_DIR=/opt/firmware/aic8800`。同步检查把固件与 `tg-xtask` 一起打包。标准库测试和静态检查在自托管主机上按同一清单验证固件，使用工作目录中的副本。更新固件时只需修改驱动清单，公共镜像及其派生镜像会随之更新。
 
 ### 1.1 工具链
 
@@ -18,7 +20,21 @@ Node 24.11.1 自带 npm 11，宿主 JDK 17 编译 Java 测试资产，`container
 
 容器任务要求 `TGOSKITS_PREBUILT_CONTAINER=1`。缺少宿主工具、Rust target 或 `bpf-linker` 时，预构建脚本返回错误并要求修复镜像，不尝试调用包管理器。直接运行在裸机上的任务保留原有准备路径；Node 的 `setup-node` 也仅用于裸机任务，容器使用预装版本。
 
-`npm ci`、Nix devShell、客机根文件系统内的 `apk` 准备和客机安装测试继续使用当前源码或目标系统的依赖。它们不属于固定宿主环境，不预制到镜像中。
+其他系统和应用的 `npm ci`、Nix 开发环境和客户机安装流程仍按各自的配置运行。
+
+### 1.3 Starry 离线环境
+
+先构建公共镜像，再使用仓库根目录作为构建上下文。下面以 x86_64 为例，其他目标可将 `arch` 改成 `riscv64`、`aarch64` 或 `loongarch64`。
+
+```bash
+arch=x86_64
+docker build -f container/starry/Dockerfile.deps --build-arg BASE_IMAGE=tgoskits-ci:base -t tgoskits-ci:starry-deps .
+docker build -f container/starry/Dockerfile --build-arg BASE_IMAGE=tgoskits-ci:starry-deps --build-arg GUEST_ARCH="$arch" -t "tgoskits-ci:starry-$arch" .
+docker run --rm --network none -v "$PWD:/workspace:ro" -v /workspace/target -v /workspace/.tgos \
+  "tgoskits-ci:starry-$arch" cargo xtask starry test qemu --arch "$arch"
+```
+
+`TGOS_PREBUILT_ASSETS_DIR=/opt/starry` 让 `axbuild` 读取本地目录、校验磁盘并生成工作副本。`CARGO_NET_OFFLINE=true` 限制 Cargo 只使用预取依赖。修改下载资源时更新对应架构的 TOML 清单和校验值。修改软件包时同步更新 `packages.sh`，保留测试执行时的本地安装步骤。不要用在线下载掩盖缺失的资源。
 
 ## 2. 本地使用
 

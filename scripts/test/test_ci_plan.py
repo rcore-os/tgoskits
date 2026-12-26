@@ -169,6 +169,10 @@ command = "cargo xtask clippy --all"
         self.assertTrue(all(row["group"] == "Starry Apps" for row in rows))
         self.assertTrue({row["id"] for row in rows}.isdisjoint(benchmark_ids))
         self.assertFalse(any(row["performance_report"] for row in rows))
+        self.assertCountEqual(
+            [row["command"].split()[-1] for row in rows if "-t stress/system-concurrency " in row["command"]],
+            ["aarch64", "loongarch64", "riscv64", "x86_64"],
+        )
 
     def test_axvisor_nightly_plan_excludes_performance_checks(self):
         benchmark_ids = {
@@ -737,6 +741,8 @@ upload_xtask_bin_artifact = true
             for check_id in ("run-clippy", "test-with-std"):
                 row = rows[check_id]
                 with self.subTest(check=check_id, depth=expected_depth):
+                    self.assertIn("qcs", row["runs_on"])
+                    self.assertEqual(row["container_image"], "")
                     self.assertEqual(row["fetch_depth"], expected_depth)
                     self.assertTrue(row["download_xtask_bin_artifact"])
                     self.assertEqual(producers, [row["xtask_bin_artifact_name"]])

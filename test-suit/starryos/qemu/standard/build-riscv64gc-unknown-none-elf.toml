@@ -2,6 +2,7 @@ features = [
   "ax-runtime/display",
   "ax-runtime/rtc",
   "ax-driver/serial",
+  "ax-driver/virtio-blk",
   "ax-driver/nvme",
   "ax-driver/virtio-net",
   "ax-driver/virtio-gpu",
@@ -11,5 +12,5 @@ features = [
   "ax-runtime/tls",
 ]
 max_cpu_num = 4
-log = "Warn"
+log = "Info"
 target = "riscv64gc-unknown-none-elf"

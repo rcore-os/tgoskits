@@ -6,6 +6,7 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS ON)
 
 add_executable(mm-transition-safety src/main.c)
+target_include_directories(mm-transition-safety PRIVATE "${AXBUILD_HOST_ASSETS}/include")
 target_compile_options(mm-transition-safety PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(mm-transition-safety PRIVATE pthread)
 
