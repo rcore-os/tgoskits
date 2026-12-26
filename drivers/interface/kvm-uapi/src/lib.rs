@@ -162,6 +162,17 @@ mod tests {
         assert_eq!(decoded_io.data_offset, 4096);
         assert!(run.exit_payload[16..].iter().all(|&b| b == 0));
 
+        run.sync_regs.fill(0xCC);
+        let mut sync = KvmSyncRegs::default();
+        sync.regs.rax = 0x1234_5678;
+        run.write_sync_regs(&sync);
+        assert_eq!(run.read_sync_regs().regs.rax, 0x1234_5678);
+        assert!(
+            run.sync_regs[core::mem::size_of::<KvmSyncRegs>()..]
+                .iter()
+                .all(|&b| b == 0)
+        );
+
         let mut chip = KvmIrqchip {
             chip_id: KVM_IRQCHIP_IOAPIC,
             pad: 0,

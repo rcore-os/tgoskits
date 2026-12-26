@@ -1667,29 +1667,39 @@ fn matches_host_linux_kvm_headers() {
         return;
     }
 
-    for required_header in [
-        "/usr/include/linux/kvm.h",
-        "/usr/include/linux/major.h",
-        "/usr/include/linux/version.h",
-    ] {
-        assert!(
-            Path::new(required_header).is_file(),
-            "x86_64 Linux host is missing required UAPI header `{required_header}`; kvm-uapi does \
-             not allow silent header-probe skips on x86_64 Linux"
-        );
-    }
-
-    let cc = ["CC", "HOST_CC"]
+    // Delegate Linux UAPI header discovery (`<linux/kvm.h>`, `<linux/major.h>`,
+    // `<linux/version.h>`) directly to the host C compiler rather than pre-checking
+    // `/usr/include/...` on the filesystem, so non-FHS environments (Nix, custom
+    // `--sysroot`, `CPATH`, `C_INCLUDE_PATH`, `CPPFLAGS`, or `CFLAGS`) work while
+    // missing headers still fail compilation deterministically.
+    let (cc_bin, cc_extra_args) = ["CC", "HOST_CC"]
         .into_iter()
         .filter_map(|k| env::var(k).ok())
         .chain(["cc", "clang", "gcc"].into_iter().map(String::from))
-        .find(|bin| Command::new(bin).arg("--version").output().is_ok())
+        .find_map(|raw| {
+            let mut parts = raw.split_whitespace().map(String::from);
+            let bin = parts.next()?;
+            let extra: Vec<String> = parts.collect();
+            Command::new(&bin)
+                .args(&extra)
+                .arg("--version")
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .map(|_| (bin, extra))
+        })
         .unwrap_or_else(|| {
             panic!(
-                "x86_64 Linux host is missing a working C compiler (`CC`, `cc`, `clang`, or \
-                 `gcc`); kvm-uapi does not allow silent header-probe skips on x86_64 Linux"
+                "x86_64 Linux host is missing a working C compiler (`CC`, `HOST_CC`, `cc`, \
+                 `clang`, or `gcc`); kvm-uapi does not allow silent header-probe skips on x86_64 \
+                 Linux"
             )
         });
+    let env_flags: Vec<String> = ["CPPFLAGS", "CFLAGS"]
+        .into_iter()
+        .filter_map(|k| env::var(k).ok())
+        .flat_map(|v| v.split_whitespace().map(String::from).collect::<Vec<_>>())
+        .collect();
 
     let ioctls = all_ioctls();
     let structs = all_structs();
@@ -1743,7 +1753,9 @@ fn matches_host_linux_kvm_headers() {
     let bin_path = tmp.path().join("probe");
     fs::write(&src_path, c_src).expect("write C probe source");
 
-    let compile = Command::new(&cc)
+    let compile = Command::new(&cc_bin)
+        .args(&cc_extra_args)
+        .args(&env_flags)
         .args(["-std=gnu11", "-Wall", "-Wextra", "-Werror"])
         .arg(&src_path)
         .arg("-o")
@@ -1752,7 +1764,9 @@ fn matches_host_linux_kvm_headers() {
         .expect("invoke host C compiler for kvm-uapi header probe");
     assert!(
         compile.status.success(),
-        "failed to compile <linux/kvm.h> probe with {cc}:\nstdout: {}\nstderr: {}",
+        "failed to compile <linux/kvm.h> probe with `{cc_bin}` (ensure Linux UAPI headers >= 5.19 \
+         are visible to the compiler's include path or configured sysroot):\nstdout: {}\nstderr: \
+         {}",
         String::from_utf8_lossy(&compile.stdout),
         String::from_utf8_lossy(&compile.stderr)
     );
@@ -1828,7 +1842,7 @@ fn matches_host_linux_kvm_headers() {
     let ver_patch = observed.get("version:patchlevel").copied().unwrap_or(0);
     let ver_sub = observed.get("version:sublevel").copied().unwrap_or(0);
     emit_uncaptured_probe_log(&format!(
-        "KVM_UAPI_LINUX_HEADER_PROBE_OK: compiler={cc} \
+        "KVM_UAPI_LINUX_HEADER_PROBE_OK: compiler={cc_bin} \
          linux_headers={ver_major}.{ver_patch}.{ver_sub} ioctls={} structs={} offsets={} \
          uapi_consts={} major_consts={verified_major_consts}",
         ioctls.len(),

@@ -173,8 +173,10 @@ impl KvmRun {
         bytemuck::pod_read_unaligned(&self.sync_regs[..size_of::<KvmSyncRegs>()])
     }
 
-    /// Writes `KvmSyncRegs` into an owned private `KvmRun`'s `sync_regs`.
+    /// Writes `KvmSyncRegs` into an owned private `KvmRun`'s `sync_regs`,
+    /// zeroing trailing bytes.
     pub fn write_sync_regs(&mut self, regs: &KvmSyncRegs) {
+        self.sync_regs.fill(0);
         let bytes = bytemuck::bytes_of(regs);
         self.sync_regs[..bytes.len()].copy_from_slice(bytes);
     }
