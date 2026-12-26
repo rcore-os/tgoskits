@@ -7,7 +7,11 @@
 #[doc(hidden)]
 pub(crate) mod bridge;
 mod context;
+mod event_group;
 mod migration;
+pub use event_group::{
+    EventGroup, EventGroupError, EventGroupIrqError, EventGroupIrqQueue, WaitMode,
+};
 pub use migration::MigrationGuard;
 mod local_lock;
 #[cfg(feature = "lockdep")]

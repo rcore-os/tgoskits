@@ -131,4 +131,39 @@ impl Index {
         self.remove(&node);
         Some(node)
     }
+
+    pub(super) fn pop_matching(
+        &mut self,
+        frontier: u64,
+        mut predicate: impl FnMut(&WaitRegistration) -> bool,
+    ) -> Option<Arc<WaitRegistration>> {
+        let selected = if let Some(tree) = self.priority.as_ref() {
+            let mut cursor = tree.front();
+            let mut found = None;
+            while let Some(node) = cursor.get() {
+                if node.key.sequence.load(Relaxed) <= frontier && predicate(node) {
+                    found = cursor.clone_pointer();
+                    break;
+                }
+                cursor.move_next();
+            }
+            found?
+        } else {
+            let mut cursor = self.arrivals.front();
+            let mut found = None;
+            while let Some(node) = cursor.get() {
+                if node.key.sequence.load(Relaxed) > frontier {
+                    break;
+                }
+                if predicate(node) {
+                    found = cursor.clone_pointer();
+                    break;
+                }
+                cursor.move_next();
+            }
+            found?
+        };
+        self.remove(&selected);
+        Some(selected)
+    }
 }
