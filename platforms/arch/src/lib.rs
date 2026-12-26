@@ -4,7 +4,6 @@
 
 ax_plat::arch::bind_native_backend! {
     mod capabilities;
-    mod cpu_diagnostics;
     #[cfg(target_arch = "x86_64")]
     mod cpu_trap_storage;
     mod local;
@@ -12,6 +11,7 @@ ax_plat::arch::bind_native_backend! {
     mod user_mmu;
 }
 
+mod cpu_diagnostics;
 mod stage_one;
 
 pub mod context;
