@@ -101,7 +101,7 @@ nohz_full = ""
 ```bash
 cargo xtask ktest board -p axvm --test task_switch -b orangepi-5-plus \
   --config benchmarks/axvisor/board-orangepi-5-plus/task-switch/build-aarch64-unknown-none-softfloat.toml \
-  --board-config benchmarks/axvisor/board-orangepi-5-plus/task-switch/board-orangepi-5-plus-task-switch.toml
+  --board-config benchmarks/axvisor/board-orangepi-5-plus/task-switch/board-orangepi-5-plus.toml
 ```
 
 运行采样窗口停 tick 版时，使用上一节复制的宿主构建配置和板卡运行配置。`xtask` 会读取 `run.toml` 同目录的 `guest-builds.toml`，从而构建刚才修改的客户机。
@@ -129,13 +129,13 @@ cargo xtask cross-test --arch aarch64 -p task-switch --no-default-features
 ```text
 benchmarks/axvisor/board-orangepi-5-plus/task-switch/
 ├── README.md
-├── board-orangepi-5-plus-task-switch.toml     # 板卡运行配置与失败护栏
+├── board-orangepi-5-plus.toml     # 板卡运行配置与失败护栏
 ├── build-aarch64-unknown-none-softfloat.toml  # AxVisor 宿主构建
 ├── guest-build.toml                           # 客户机构建
 ├── guest-builds.toml                          # 板卡运行前先构建客户机
 └── task-switch.toml                           # AxVisor 客户机描述
 ```
 
-`test board` 的默认 `.` 组搜索 `test-suit/axvisor` 与 `benchmarks/axvisor`，因此 `cargo xtask axvisor test board --board orangepi-5-plus-task-switch` 仍能按 `board-orangepi-5-plus-task-switch.toml` 推导出的板卡名选中本用例。`discovery.rs::CaseSource` 将应用与测试分开，`apps/axvisor/` 下的应用通过 `cargo xtask axvisor app board -t <目录>` 运行，目录相对 `apps/axvisor/normal/`；CI 与本地基准则改用上面的 `cargo xtask ktest board` 入口，并在 `.github/ci/checks/benchmarks.toml` 中以 `ktest-board` 登记 `package`、`test`、`board` 与两个配置文件路径，规划器据此校验配置并把改动路由到同一作业。旧 `task-switch-overhead` 用例已由本 PR 删除并替换为本用例；nightly 与性能报告语义由 `benchmarks.toml` 清单统一提供，检查项本身不再写 `nightly_only`/`performance_report`。
+`test board` 的默认 `.` 组搜索 `test-suit/axvisor` 与 `benchmarks/axvisor`，因此 `cargo xtask axvisor test board --board orangepi-5-plus --test-case task-switch` 可按板卡名与用例名选中本用例。`discovery.rs::CaseSource` 将应用与测试分开，`apps/axvisor/` 下的应用通过 `cargo xtask axvisor app board -t <目录>` 运行，目录相对 `apps/axvisor/normal/`；CI 与本地基准则改用上面的 `cargo xtask ktest board` 入口，并在 `.github/ci/checks/benchmarks.toml` 中以 `ktest-board` 登记 `package`、`test`、`board` 与两个配置文件路径，规划器据此校验配置并把改动路由到同一作业。旧 `task-switch-overhead` 用例已由本 PR 删除并替换为本用例；nightly 与性能报告语义由 `benchmarks.toml` 清单统一提供，检查项本身不再写 `nightly_only`/`performance_report`。
 
 与 QEMU `scheduler-latency-bench` 的分工见 1.1：两者测量同类切换开销，本用例提供实体 RK3588 板卡上的 PMU/CNTVCT 计数与 GPIO 引脚证据，QEMU 用例提供宿主时钟下的快速回归，二者互补而不互为替代。

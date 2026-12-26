@@ -271,7 +271,7 @@ A55 约 1.827 GHz，大核约 2.241-2.252 GHz，三域最低档约 396 MHz。
 软件策略闭环测试，不是实体芯片在 9 °C 或 86 °C 环境下的热稳定性证明。
 StarryOS 的 `native-hardware-smoke` 在 `OrangePi-5-Plus-3` 通过，宿主启动
 `Ondemand`，筛得 1.8/2.256/2.256 GHz；Axvisor 的
-`orangepi-5-plus-linux` 冒烟用例在 `OrangePi-5-Plus-2` 通过，宿主启动
+`--board orangepi-5-plus --test-case linux` 冒烟用例在 `OrangePi-5-Plus-2` 通过，宿主启动
 `Ondemand`，筛得 1.8/2.352/2.352 GHz，Linux 客户机进入 shell。
 这两项启动用例没有逐簇切档与绑核频率测量；该行为由 ArceOS 板卡用例验证。
 实际环境中的高低温切换尚未完成，常温及合成温度结果不能替代该项证据。

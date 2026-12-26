@@ -340,7 +340,7 @@ pub(crate) fn discover_board_test_groups(
     let roots = board_test_group_roots(source, workspace_root, group)?;
     let mut groups = Vec::new();
     for root in &roots {
-        let mut found = collect_board_test_groups(workspace_root, root)?;
+        let mut found = collect_board_test_groups(source, workspace_root, root)?;
         if source.is_app() {
             for case in &mut found {
                 case.name = relative_app_name(
@@ -366,6 +366,15 @@ pub(crate) fn discover_board_test_groups(
         "axvisor",
         || format!("no Axvisor board test groups found under {searched}"),
     )?;
+    let resolved;
+    let selected_cases = if let [board] = boards
+        && !source.is_app()
+    {
+        resolved = board_test::resolve_board_cases(&groups, board, selected_cases)?;
+        &resolved
+    } else {
+        selected_cases
+    };
     let descriptors = groups
         .iter()
         .map(|case| (case.name.as_str(), case.board_test_config_path.as_path()))
@@ -417,11 +426,15 @@ fn benchmark_suite_root(workspace_root: &Path) -> PathBuf {
 }
 
 fn collect_board_test_groups(
+    source: CaseSource<'_>,
     workspace_root: &Path,
     test_suite_dir: &Path,
 ) -> anyhow::Result<Vec<BoardTestGroup>> {
     let mut groups = Vec::new();
     for info in board_test::discover_board_case_build_infos(test_suite_dir, "Axvisor")? {
+        if source == CaseSource::Tests {
+            info.validate_board_selector(test_suite_dir)?;
+        }
         ensure_board_run_config(&info.board_test_config_path)?;
         let build_config = resolve_workspace_path(workspace_root, info.build_config_path);
         ensure_file_exists(&build_config, "Axvisor board build group config")?;
@@ -456,14 +469,12 @@ pub(crate) fn discover_uboot_test_group(
     board: &str,
     guest: &str,
 ) -> anyhow::Result<BoardTestGroup> {
-    let board_name = format!("{board}-{guest}");
-    let selected_boards = vec![board_name];
     let mut groups = discover_board_test_groups(
         CaseSource::Tests,
         workspace_root,
         CaseSource::Tests.default_group(),
-        &[],
-        &selected_boards,
+        &[guest.to_owned()],
+        &[board.to_owned()],
     )?;
 
     if groups.len() == 1 {

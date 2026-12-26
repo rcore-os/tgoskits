@@ -107,7 +107,7 @@ U-Boot 和 Board 测试不属于普通 QEMU 快速上手的必做步骤。它们
 
 ## 3. U-Boot 测试
 
-需要验证 U-Boot 启动链路时，使用 `test uboot`。它沿用默认板测发现范围，并根据 `--board` 和 `--guest` 选择对应的 `board-<板卡>-<客户机>.toml`。例如 OrangePi 5 Plus 上的 Linux 启动配置名为 `board-orangepi-5-plus-linux.toml`。
+需要验证 U-Boot 启动链路时，使用 `test uboot`。它沿用默认板测发现范围，并根据 `--board` 和 `--guest` 选择对应的 `board/<板卡>/<客户机>/board-<板卡>.toml`。例如 OrangePi 5 Plus 上的 Linux 启动配置名为 `board-orangepi-5-plus.toml`。
 
 当前 `test uboot` 已维护的板型组合示例：
 
@@ -239,8 +239,8 @@ test-suit 中的板卡名选择平台；指定 `--board` 后，会依次运行�
 当前 `test board` 使用板卡名：
 
 ```bash
-cargo xtask axvisor test board --board orangepi-5-plus-linux
-cargo xtask axvisor test board --board rock-4d-linux
+cargo xtask axvisor test board --board orangepi-5-plus --test-case linux
+cargo xtask axvisor test board --board rock-4d --test-case linux
 ```
 
 应用使用独立的 `app` 入口。先列出应用，再运行 PCIe 网卡直通；`-t` 相对

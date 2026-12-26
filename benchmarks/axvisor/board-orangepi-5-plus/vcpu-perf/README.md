@@ -29,7 +29,7 @@ CI、单项与手工运行共用标准板卡命令。需要仓库固定 Rust 工
 ```bash
 cargo xtask ktest board -p axvm --test vcpu_perf -b orangepi-5-plus \
   --config benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/build-aarch64-unknown-none-softfloat.toml \
-  --board-config benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/performance/board-orangepi-5-plus-vcpu-perf.toml
+  --board-config benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/performance/board-orangepi-5-plus.toml
 ```
 
 同型号板卡可通过 `--board-type <注册名称> --server <服务地址> --port <端口>` 覆盖连接参数；`-b` 只用于板卡名称推导与资源分组，真正生效的构建与运行配置由两个显式路径给出。没有新增 U-Boot 入口适配，也没有外部 `run.sh` 或 `suite_preserve_command` 补偿逻辑。

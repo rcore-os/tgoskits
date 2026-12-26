@@ -17,6 +17,11 @@ pub(crate) fn discover_board_test_groups(
         .iter()
         .map(|case| super::layout::board_case_id(case))
         .collect::<Vec<_>>();
+    let selected_cases = if let Some(board) = selected_board {
+        board_test::resolve_board_cases(&groups, board, &selected_cases)?
+    } else {
+        selected_cases
+    };
     board_test::filter_board_test_groups_by_names(
         groups,
         &selected_cases,

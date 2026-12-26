@@ -26,7 +26,7 @@ axvisor/
 | --- | --- |
 | `build-<target>[-variant].toml` | AxVisor构建配置及原`vm_configs`，文件命名保持原契约 |
 | `qemu-<arch>[-variant].toml` | QEMU机器、启动参数、本项预算及检查 |
-| `board-<selector>.toml` | 板型、启动与连接参数、预算及本项检查 |
+| `board-<board>.toml` | 板型、启动与连接参数、预算及本项检查 |
 | `boot-group.toml` | 已有共享启动组的 ID、完整成员路径、顺序和整组 timeout |
 | `tests/<准备>.toml` | 需要共享的准备/恢复步骤及其预算；不是功能测试 |
 | `<功能>/*.py`等 | 原测试实现；跨组真实共用的实现只保留一份 |
@@ -95,7 +95,7 @@ AArch64 `ivshmem-mesh` 让 99 台 ArceOS 客户机通过 ivshmem 完成 Message 
 
 ```sh
 cargo xtask axvisor test qemu --arch aarch64 --test-case qemu/aarch64/general/shell-and-block,qemu/aarch64/memory-web
-cargo xtask axvisor test board --board orangepi-5-plus-triple-guest-functional --test-case board/orangepi-5-plus/triple-guest-functional
+cargo xtask axvisor test board --board orangepi-5-plus --test-case triple-guest-functional
 # 外部项目可以显式提供自己的套件根，包含所选分组，不要求TGOSKits目录布局：
 cargo xtask axvisor test qemu --test-root /path/to/suite --test-group custom --arch aarch64 --list
 ```
@@ -124,8 +124,7 @@ QEMU专用共享资源放`qemu/common`；跨板型共享放`board/common`；仅�
 
 ```sh
 # 原CI机器人：选择板端配置，执行其中一个实际测试
-cargo xtask axvisor test board --board orangepi-5-plus-robot-linux \
-  --test-case robot-virtual
+cargo xtask axvisor test board --board orangepi-5-plus --test-case board/orangepi-5-plus/robot/robot-virtual-linux/robot-virtual
 # 合批后的两个检查分别诊断，或一起执行
 cargo xtask axvisor test qemu --arch aarch64 \
   --test-case qemu/aarch64/memory-web/memory-root

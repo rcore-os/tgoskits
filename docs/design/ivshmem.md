@@ -392,7 +392,7 @@ output_size = 0x18000
 - **Orange Pi 5 Plus 实板基准测试**：验证 Linux ↔ Zephyr 双向大载荷零拷贝传输与带宽：
   ```sh
   cargo xtask axvisor test board \
-    --board orangepi-5-plus-ivshmem-benchmark \
+    --board orangepi-5-plus --test-case ivshmem-benchmark \
     --board-type OrangePi-5-Plus
   ```
 

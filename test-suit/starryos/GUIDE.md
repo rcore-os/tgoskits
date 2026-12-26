@@ -696,7 +696,7 @@ StarryOS 的同名 Rust 静态预设作为内核配置；只有 app 目录存在
 运行示例：
 
 ```bash
-cargo xtask starry test board --board orangepi-5-plus
+cargo xtask starry test board --board orangepi-5-plus --test-case exec-cache,native-hardware-smoke,native-network-smoke,pwm-sysfs,rknpu-resources
 cargo xtask starry test board -c native-hardware-smoke --board orangepi-5-plus
 cargo xtask starry app board -t benchmark/network-throughput -b OrangePi-5-Plus \
   --board-config board-orangepi-5-plus.toml
@@ -793,7 +793,7 @@ cargo xtask starry test qemu -l
 cargo xtask starry test board -l
 
 # board
-cargo xtask starry test board --board orangepi-5-plus
+cargo xtask starry test board --board orangepi-5-plus --test-case exec-cache,native-hardware-smoke,native-network-smoke,pwm-sysfs,rknpu-resources
 cargo xtask starry test board -c native-hardware-smoke --board orangepi-5-plus
 
 # 迁出的 heavy app

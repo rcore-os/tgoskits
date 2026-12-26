@@ -86,6 +86,7 @@ fn rejects_missing_mapped_board_build_config() {
     assert!(err.contains("not under a build wrapper"));
     assert!(err.contains("smoke"));
 }
+
 #[test]
 fn board_wrappers_keep_public_ids_after_layout_moves() {
     for directory in ["board-fixture/probe", "board/fixture/probe"] {
@@ -113,4 +114,37 @@ fn board_wrappers_keep_public_ids_after_layout_moves() {
             1
         );
     }
+}
+
+#[test]
+fn board_short_names_must_be_unique_on_the_selected_board() {
+    let root = tempdir().unwrap();
+    let add_probe = |dir: &str, board: &str| {
+        write_starry_board_build_config(root.path(), dir, "x86_64-unknown-none");
+        write_board_test_config(root.path(), dir, "", board);
+    };
+    let select =
+        |case: &str| discover_board_test_groups(root.path(), &[case.into()], Some("fixture"));
+
+    add_probe("board/fixture/probe", "fixture");
+    add_probe("board/other/probe", "other");
+    let groups = select("probe").unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].name, "board-fixture/probe");
+
+    let missing = select("missing").unwrap_err().to_string();
+    assert!(
+        missing.contains("unsupported Starry board test case(s) `missing`"),
+        "{missing}"
+    );
+
+    add_probe("board/fixture/nested/probe", "fixture");
+    let ambiguous = select("probe").unwrap_err().to_string();
+    assert!(
+        ambiguous.contains("ambiguous board case `probe` on `fixture`; use the full case path"),
+        "{ambiguous}"
+    );
+    let groups = select("board-fixture/nested/probe").unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].name, "board-fixture/nested/probe");
 }
