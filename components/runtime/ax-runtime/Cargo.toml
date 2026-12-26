@@ -1,6 +1,6 @@
 [package]
 authors = ["Yuekai Jia <equation618@gmail.com>"]
-description = "Runtime library of ArceOS"
+description = "Shared kernel startup, scheduling and system services for TGOSKits"
 edition.workspace = true
 license.workspace = true
 name = "ax-runtime"

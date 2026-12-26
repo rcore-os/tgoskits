@@ -14,11 +14,9 @@
 
 # 简介
 
-AxVisor 是一个基于 ArceOS 内核实现的 Hypervisor。其目标是利用 ArceOS 提供的基础操作系统功能作为基础，实现一个轻量级统一组件化 Hypervisor。
+Axvisor 是组件化的第一类虚拟机管理程序。平台工程依赖 `axvisor` 内核库，复用 `ax-runtime` 提供的任务、内存和文件系统服务。官方动态平台从[可执行程序入口](../../platforms/axplat-dyn/bin/axvisor/src/main.rs)启动宿主，随后进入[客户机管理流程](src/run.rs)。
 
-- **统一**是指使用同一套代码同时支持 x86_64、Arm(aarch64) 和 RISC-V 三种架构，以最大化复用架构无关代码，简化代码开发和维护成本。
-
-- **组件化**是指 Hypervisor 的功能被分解为多个可独立使用的组件，每个组件实现一个特定的功能，组件之间通过标准接口进行通信，以实现功能的解耦和复用。
+官方实现支持 x86_64、AArch64、RISC-V 和 LoongArch。自定义平台可以使用 [GuestBackend](src/backend/mod.rs) 接入自己的虚拟化后端。板卡和客户机配置见[动态平台](../../platforms/axplat-dyn/README.md)。
 
 ## 架构
 

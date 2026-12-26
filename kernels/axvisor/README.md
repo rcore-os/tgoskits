@@ -14,11 +14,9 @@ English | [中文](README_CN.md)
 
 # Introduction
 
-AxVisor is a Hypervisor implemented based on the ArceOS kernel. Its goal is to leverage the basic operating system functionalities provided by ArceOS as a foundation to implement a lightweight unified modular Hypervisor.
+Axvisor is a modular type-1 hypervisor library. The [platform binary](../../platforms/axplat-dyn/bin/axvisor/src/main.rs) binds the kernel to its boot implementation. The [guest manager](src/run.rs) uses scheduling, memory and filesystem services from the shared runtime.
 
-- **Unified** means using the same codebase to support three architectures: x86_64, Arm (aarch64), and RISC-V, maximizing the reuse of architecture-agnostic code and simplifying development and maintenance costs.
-
-- **Modular** means that the Hypervisor's functionalities are decomposed into multiple independently usable components. Each component implements a specific function, and components communicate through standardized interfaces to achieve decoupling and reusability.
+The built-in backend supports x86_64, AArch64, RISC-V and LoongArch. An external platform can supply its own [GuestBackend](src/backend/mod.rs). See the [dynamic platform](../../platforms/axplat-dyn/README.md) for board and guest configuration.
 
 ## Architecture
 

@@ -3,6 +3,7 @@ name = "axplat-dyn-axvisor"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Dynamic platform entry for the Axvisor hypervisor"
 publish = false
 
 [[bin]]

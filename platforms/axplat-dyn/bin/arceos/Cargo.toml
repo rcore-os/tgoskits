@@ -3,6 +3,7 @@ name = "axplat-dyn-arceos"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Dynamic platform entry for ArceOS and its selected application"
 publish = false
 
 [[bin]]

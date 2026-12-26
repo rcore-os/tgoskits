@@ -6,7 +6,7 @@ authors = [
   "朝倉水希 <asakuramizu111@gmail.com>",
   "Mivik <mivikq@gmail.com>",
 ]
-description = "A Linux-compatible OS kernel built on ArceOS unikernel"
+description = "Dynamic platform entry for the Starry kernel"
 edition.workspace = true
 license.workspace = true
 name = "axplat-dyn-starry"
