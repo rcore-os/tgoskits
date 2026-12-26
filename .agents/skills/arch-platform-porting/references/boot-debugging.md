@@ -1097,7 +1097,9 @@ OUT2 与所需 IER 来源，不能为此调用完整 startup 或重设波特率�
   排空并屏蔽串口，最后关闭本核 IRQ、抢占和 clockevent。VirtIO 网卡必须完成
   状态零的 reset 读回；仅关闭 socket、屏蔽中断或隔离旧 backing 都不能证明目标
   可重用原堆。任一步失败或目标返回都复位，不恢复已经退出的运行时。
-  `runtime_handoff_devices_stopped` 是设备停稳后的同步控制台记录，真实目标的
+  `runtime_handoff_devices_stopped` 在块设备、网络和非控制台串口停运后同步写出，
+  此时控制台仍需工作线程和中断完成排空。若出现 `runtime_handoff_failed`，按后面的
+  阶段和错误定位；只有停运标记不能证明目标已接管。真实目标的
   cmdline/initramfs 与执行输出仍是必需后置条件。
   封存被拒输出 `efi_handoff_seal_failed`，目标返回非 SUCCESS 输出
   `efi_handoff_entry_failed`，协作目标成功返回输出 `efi_handoff_entry_returned: SUCCESS`。
