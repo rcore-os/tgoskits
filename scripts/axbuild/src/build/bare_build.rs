@@ -12,6 +12,25 @@ pub(crate) struct CargoBuildTarget {
 
 /// Resolves workspace-owned freestanding and custom UEFI target specifications.
 pub(crate) fn bare_build_target_for(target: &str) -> Option<CargoBuildTarget> {
+    if target == "riscv32imac-unknown-none-elf" {
+        return Some(CargoBuildTarget {
+            target: Path::new("scripts/targets/bare")
+                .join(format!("{target}.json"))
+                .display()
+                .to_string(),
+            cargo_args: vec![
+                "-Z".to_string(),
+                "json-target-spec".to_string(),
+                "-Z".to_string(),
+                "build-std=core,alloc".to_string(),
+            ],
+            rustflags: Vec::new(),
+            env: HashMap::from([(
+                "CARGO_UNSTABLE_JSON_TARGET_SPEC".to_string(),
+                "true".to_string(),
+            )]),
+        });
+    }
     if matches!(target, "loongarch64-unknown-uefi" | "riscv64-unknown-uefi") {
         return Some(CargoBuildTarget {
             target: Path::new("scripts/targets/uefi")
