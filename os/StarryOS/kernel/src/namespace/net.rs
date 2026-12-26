@@ -6,7 +6,10 @@ use axfs_ng_vfs::WeakFilesystem;
 use super::{ROOT_USER_NS, UserNamespaceRef};
 use crate::sync::{Mutex, RawSpinLock};
 
-static NEXT_NET_NS_ID: AtomicU64 = AtomicU64::new(0);
+// Namespace ids double as the st_ino of /proc/<pid>/ns/net NsFds, and inode 0
+// is never a valid identity on Linux, so the counter starts at 1 like the
+// other namespace id counters.
+static NEXT_NET_NS_ID: AtomicU64 = AtomicU64::new(1);
 
 /// The initial root network namespace, shared by all processes until
 /// they call `unshare(CLONE_NEWNET)` or `clone(CLONE_NEWNET)`.
