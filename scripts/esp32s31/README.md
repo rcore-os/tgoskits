@@ -47,8 +47,11 @@ PY
 | rootfs | `0x710000` | 8 MiB |
 | data | `0xF10000` | 960 KiB |
 
-`partition-table.bin` 为 ESP-IDF 二进制格式（3072 字节，条目后 `0xEBEB` 结束标记，其余 `0xFF`），
-由 `partition-table.csv` 生成；写入偏移 `0x8000`。
+`partition-table.bin` 为 ESP-IDF 二进制格式（3072 字节，条目后的 MD5 条目为
+`0xEBEB + 14×0xFF + md5(前 7 项)`，其余填充 `0xFF`），由 `partition-table.csv` 生成；写入偏移 `0x8000`。
+
+`partition-table.csv` 是分区布局的唯一来源：`layout.py` 从该 CSV 导出偏移、分区大小与
+清单大小，供 `pack.py`、`board-test.py` 与 `extract-userland.sh` 共用。
 
 分区表变化后，厂商 `rootfs.squashfs` 必须移动到 `0x710000`；`data` 分区首次启动会重新格式化。
 
@@ -56,6 +59,7 @@ PY
 
 ```bash
 python3 - <<'PY'
+import hashlib
 import struct
 rows = []
 for line in open("scripts/esp32s31/partition-table.csv"):
@@ -70,7 +74,7 @@ buf = bytearray()
 for name, t, sub, off, size in rows:
     buf += struct.pack("<HBBII", 0x50AA, t, sub, off, size)
     buf += name.encode() + b"\0" * (16 - len(name)) + struct.pack("<I", 0)
-buf += b"\xEB\xEB" + b"\xff" * 30
+buf += b"\xEB\xEB" + b"\xff" * 14 + hashlib.md5(buf).digest()
 buf += b"\xff" * (0xC00 - len(buf))
 open("scripts/esp32s31/partition-table.bin", "wb").write(buf)
 PY
@@ -99,7 +103,7 @@ $FLASH write-bin -c esp32s31 -p $PORT -B 921600 0x70F000 linux.size   # 最后�
 |---|---|---|
 | `AXBUILD_POST_BUILD_ELF` | axbuild | 构建产出的 ELF |
 | `AXBUILD_POST_BUILD_TARGET_DIR` | axbuild | cargo target 目录 |
-| `ESP32S31_PARTITION_SIZE` | 预设 | `linux` 分区大小（字节） |
+| `ESP32S31_PARTITION_SIZE` | 可选环境变量 | 覆盖 `linux` 分区大小（字节），默认取 `partition-table.csv` 的 `0x500000` |
 | `ESP32S31_OUT_SUBDIR` | 预设 | 未设置 `ESP32S31_OUT_DIR` 时的子目录，默认 `esp32s31`；`esp32s31` 预设为 `esp32s31-arceos` |
 | `ESP32S31_OUT_DIR` | 可选 | 显式输出目录，覆盖 `<target>/<ESP32S31_OUT_SUBDIR>` |
 
@@ -114,10 +118,12 @@ $FLASH write-bin -c esp32s31 -p $PORT -B 921600 0x70F000 linux.size   # 最后�
 
 板级 Starry 从 ESP-Hosted 的 flash 窗口只读挂载 `rootfs` 分区中的 ext2：
 
-- 板级 DTB 增加 `espressif,esp32s31-flash` 节点；`ax-driver` 在 FDT 探测时读取
-  `0x2f050000` 的共享块，校验 magic、窗口地址/大小与 ext2 superblock magic；
+- `ax-driver` 的 ESP32-S31 flash 窗口驱动在根 compatible 匹配本板后读取 `0x2f050000`
+  的 ESP-Hosted 共享块，校验共享块 magic、窗口地址/大小与 ext2 superblock magic；
+  DTB 不描述该窗口；
+- `axruntime` 通过 `ax-driver` 的通用板级启动根镜像 hook 取得该只读窗口并只读挂载 ext2；
 - 块设备声明为只读，root 通过 `/chosen/bootargs = "ro"` 只读挂载；
-- 窗口或 ext2 校验失败时返回 `NotMatch`，继续使用内置 initramfs root，不会 panic。
+- 窗口或 ext2 校验失败时保留内置 initramfs root，不会 panic。
 
 生成 rootfs：
 
@@ -143,7 +149,8 @@ $FLASH write-bin -c esp32s31 -p $PORT -B 921600 0x70F000 linux.size   # 最后�
 espflash write-bin -c esp32s31 -p PORT -B 921600 0x710000 out/rootfs.ext2
 ```
 
-不需要重新烧写内核；`/dev/console` 仍由 UART0 `ttyS0` 提供。
+不需要重新烧写内核；`/dev/console` 仍由 UART0 `ttyS0` 提供，输出走 HAL console，
+输入走 UART0 RX IRQ；不注册独立的 ESP32 UART runtime controller。
 
 ## board-test.py（板级自动化验证）
 
@@ -151,15 +158,16 @@ espflash write-bin -c esp32s31 -p PORT -B 921600 0x710000 out/rootfs.ext2
 
 1. 可选执行 `cargo xtask starry build --preset esp32s31`；
 2. 首次烧写前校验串口可打开、波特率可解析、`espflash` 可执行、日志路径可写；
-3. 校验 `Image` 的 RISC-V 头 magic、span、载荷上限（`<= 0x500000 - 12`），以及
-   `linux.size` 恰好 4096 字节、magic、镜像大小与 CRC32；任一失败在烧写前拒绝；
+3. 校验 `Image` 的 RISC-V 头 magic、span、载荷上限（`<= 0x500000 - 4096`，即分区减去
+   4 KiB 清单），以及 `linux.size` 恰好 4096 字节、magic、镜像大小与 CRC32；任一失败在烧写前拒绝；
 4. 按顺序烧写分区表（可选）、rootfs（可选）、`Image`（`0x210000`）、
    清单 `linux.size`（`0x70F000`，最后写入）；
 5. 通过 CP210x 的 DTR/RTS 线复位进入正常启动，捕获 115200 8N1 串口日志；
 6. 检查 StarryOS RV32 banner、内核初始化日志、内置 initramfs、ext2 只读根挂载
    与用户态 init 标记 `STARRY_RV32_BOARD_INIT_PASSED`；
 7. 交互执行 `echo`，循环采样 `cat /proc/uptime` 直到跨过 32 位 tick 回绕
-   `13.42 s`（显式断言首采样 `< 13.42 s`、末采样 `> 13.42 s`，带超时），再执行
+   `13.42 s`（首采样早于回绕时显式断言首采样 `< 13.42 s`、末采样 `> 13.42 s`；
+   慢启动已在回绕之后时断言 uptime 继续单调前进，均带超时），再执行
    `uname -a` 与稳定标记，确认 CLIC timer、动态用户态与 shell 持续可用；
 8. 扫描日志中的 panic、未知 trap、未路由 CLIC 输入、init 查找失败与
    `RuntimeFailure(4)`，把完整串口日志写入 `target/esp32s31-starry/board-test.log`。
@@ -199,5 +207,3 @@ python3 scripts/esp32s31/board-test.py
 ```bash
 python3 scripts/esp32s31/board-test.py --no-flash
 ```
-
-说明：本次实板验证未走 `--partition-table` 分支，分区表沿用板上已写入版本。

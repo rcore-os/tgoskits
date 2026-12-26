@@ -8,8 +8,29 @@
 mod ahci;
 mod binding;
 #[cfg(target_arch = "riscv32")]
-pub mod esp32s31_flash;
+mod esp32s31_flash;
 mod irq_bound;
+
+/// A board firmware-published, memory-mapped read-only boot root image.
+pub struct BootRootImage {
+    pub name: &'static str,
+    pub base: usize,
+    pub len: usize,
+    pub block_size: usize,
+    pub filesystem: &'static str,
+}
+
+/// Returns the board firmware's memory-mapped read-only boot root image.
+pub fn boot_root_image() -> Option<BootRootImage> {
+    #[cfg(target_arch = "riscv32")]
+    {
+        esp32s31_flash::boot_root_image()
+    }
+    #[cfg(not(target_arch = "riscv32"))]
+    {
+        None
+    }
+}
 
 #[cfg(feature = "cv181x-sdhci")]
 mod cvsd;

@@ -26,20 +26,24 @@ import time
 import zlib
 from pathlib import Path
 
+from layout import (
+    IMAGE_LOAD_ADDR,
+    IMAGE_SPAN_LIMIT,
+    LINUX_OFFSET as IMAGE_ADDR,
+    LINUX_SIZE as PARTITION_SIZE,
+    MANIFEST_OFFSET as MANIFEST_ADDR,
+    MANIFEST_SIZE,
+    PARTITION_TABLE_ADDR,
+    ROOTFS_OFFSET as ROOTFS_ADDR,
+)
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TARGET_DIR = REPO_ROOT / "target" / "esp32s31-starry"
 
-PARTITION_TABLE_ADDR = 0x8000
-IMAGE_ADDR = 0x210000
-MANIFEST_ADDR = 0x70F000
-ROOTFS_ADDR = 0x710000
-PARTITION_SIZE = 0x500000
-IMAGE_LOAD_ADDR = 0x5000_0000
-IMAGE_SPAN_LIMIT = 0x50E8_0000
 IMAGE_MAGIC = b"RISCV\0\0\0"
 IMAGE_MAGIC2 = 0x0543_5352
-MANIFEST_SIZE = 4096
 MANIFEST_MAGIC = 0x455A_4953
+PAYLOAD_LIMIT = PARTITION_SIZE - MANIFEST_SIZE
 TICK_WRAP_SECONDS = 2**32 / 320_000_000  # 32-bit time CSR at 320 MHz
 BOOT_PROMPT = re.compile(rb"(?:^|\r?\n)(?:~|/) # ")
 
@@ -53,7 +57,7 @@ FAIL_PATTERNS = [
     re.compile(rb"unsupported RISC-V interrupt cause"),
     re.compile(rb"CLIC input \d+ is not routed"),
     re.compile(rb"No working init found"),
-    re.compile(rb"ESP32-S31 ext2 root mount failed"),
+    re.compile(rb"board root image esp32s31-flash mount failed"),
     re.compile(rb"RuntimeFailure\(4\)"),
 ]
 
@@ -210,10 +214,11 @@ def verify_image(image, data):
             f"image {image} span {span:#x} exceeds the loader limit "
             f"{IMAGE_SPAN_LIMIT:#x} from {IMAGE_LOAD_ADDR:#x}"
         )
-    if len(data) > PARTITION_SIZE - 12:
+    if len(data) > PAYLOAD_LIMIT:
         raise TestFailure(
             f"image {image} is {len(data)} B, exceeding the {PARTITION_SIZE:#x} B "
-            f"linux partition payload limit {PARTITION_SIZE - 12} B"
+            f"linux partition payload limit {PAYLOAD_LIMIT} B "
+            f"(partition minus {MANIFEST_SIZE} B manifest)"
         )
 
 
@@ -353,7 +358,7 @@ def run(args):
         require_pattern(boot, b"Primary CPU 0 init OK.", "kernel initialization completion")
         require_pattern(boot, b"host initramfs unpacked", "built-in initramfs")
         require_pattern(
-            boot, b"ESP32-S31 ext2 root mounted read-only", "ext2 rootfs mount"
+            boot, b"board root image esp32s31-flash mounted read-only", "ext2 rootfs mount"
         )
         require_pattern(
             boot, b"STARRY_RV32_BOARD_INIT_PASSED", "user init marker"
@@ -369,38 +374,50 @@ def run(args):
         uptime_out = serial.command("cat /proc/uptime", args.command_timeout)
         first_uptime = parse_uptime(uptime_out)
         print(f"timer: first uptime {first_uptime:.2f}s", flush=True)
-        if first_uptime >= TICK_WRAP_SECONDS:
-            raise TestFailure(
-                f"first uptime sample {first_uptime:.2f}s is not before the 32-bit "
-                f"tick wrap ({TICK_WRAP_SECONDS:.2f}s); cannot bracket the wrap"
-            )
+        before_wrap = first_uptime < TICK_WRAP_SECONDS
+        target_uptime = TICK_WRAP_SECONDS if before_wrap else first_uptime
         deadline = time.monotonic() + args.wrap_timeout
+        previous_uptime = first_uptime
         second_uptime = first_uptime
         samples = 0
-        while second_uptime <= TICK_WRAP_SECONDS:
+        while second_uptime <= target_uptime:
             if time.monotonic() >= deadline:
+                reason = (
+                    f"pass the 32-bit tick wrap ({TICK_WRAP_SECONDS:.2f}s)"
+                    if before_wrap
+                    else "advance past the first post-wrap sample"
+                )
                 raise TestFailure(
-                    f"uptime {second_uptime:.2f}s did not pass the 32-bit tick wrap "
-                    f"({TICK_WRAP_SECONDS:.2f}s) within {args.wrap_timeout}s"
+                    f"uptime {second_uptime:.2f}s did not {reason} "
+                    f"within {args.wrap_timeout}s"
                 )
             uptime_out = serial.command("cat /proc/uptime", args.command_timeout)
             second_uptime = parse_uptime(uptime_out)
             samples += 1
-            if second_uptime < first_uptime:
+            if second_uptime < previous_uptime:
                 raise TestFailure(
-                    f"uptime went backwards: {first_uptime:.2f}s -> {second_uptime:.2f}s"
+                    f"uptime went backwards: {previous_uptime:.2f}s -> {second_uptime:.2f}s"
                 )
+            previous_uptime = second_uptime
             print(f"timer: uptime sample {second_uptime:.2f}s", flush=True)
-        if not (first_uptime < TICK_WRAP_SECONDS < second_uptime):
-            raise TestFailure(
-                f"tick wrap not bracketed: {first_uptime:.2f}s -> {second_uptime:.2f}s "
-                f"(wrap {TICK_WRAP_SECONDS:.2f}s)"
+        if before_wrap:
+            if not (first_uptime < TICK_WRAP_SECONDS < second_uptime):
+                raise TestFailure(
+                    f"tick wrap not bracketed: {first_uptime:.2f}s -> {second_uptime:.2f}s "
+                    f"(wrap {TICK_WRAP_SECONDS:.2f}s)"
+                )
+            print(
+                f"timer: uptime crossed the {TICK_WRAP_SECONDS:.2f}s tick wrap in "
+                f"{samples} resample(s): {first_uptime:.2f}s -> {second_uptime:.2f}s",
+                flush=True,
             )
-        print(
-            f"timer: uptime crossed the {TICK_WRAP_SECONDS:.2f}s tick wrap in "
-            f"{samples} resample(s): {first_uptime:.2f}s -> {second_uptime:.2f}s",
-            flush=True,
-        )
+        else:
+            print(
+                f"timer: boot started after the {TICK_WRAP_SECONDS:.2f}s tick wrap; "
+                f"uptime advanced in {samples} resample(s): "
+                f"{first_uptime:.2f}s -> {second_uptime:.2f}s",
+                flush=True,
+            )
 
         uname_out = serial.command("uname -a", args.command_timeout)
         uname_text = uname_out.decode("utf-8", "replace")

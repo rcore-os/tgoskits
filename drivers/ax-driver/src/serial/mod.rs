@@ -8,7 +8,7 @@ use rdif_serial::{
 };
 use rdrive::{Device, DeviceId, DriverGeneric, probe::acpi::AcpiInfo, register::FdtInfo};
 
-#[cfg(target_arch = "riscv32")]
+#[cfg(any(target_arch = "riscv32", test))]
 pub mod esp32_poll;
 mod ns16550;
 mod pl011;

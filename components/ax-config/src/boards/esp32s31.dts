@@ -19,10 +19,6 @@
         };
     };
 
-    aliases {
-        serial0 = &uart0;
-    };
-
     chosen {
         bootargs = "ro";
     };
@@ -52,4 +48,9 @@
         reg-names = "clic", "intmatrix";
         interrupt-controller;
     };
+
+    /*
+     * UART0 and the ESP-Hosted flash window shared block are fixed board
+     * resources accessed by the ESP32-S31 drivers, not described in this FDT.
+     */
 };

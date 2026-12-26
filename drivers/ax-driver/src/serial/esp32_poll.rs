@@ -6,7 +6,12 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-const UART_PADDR: usize = 0x2038_a000;
+/// UART0 register page on the ESP32-S31.
+pub const UART0_PADDR: usize = 0x2038_a000;
+/// CLIC input line wired to the UART0 RX interrupt.
+pub const RX_IRQ_LINE: u32 = 32;
+/// Console UART line rate configured by the loader (8N1).
+pub const CONSOLE_BAUDRATE: u32 = 115_200;
 const REG_FIFO: usize = 0x00;
 const REG_INT_ENA: usize = 0x0c;
 const REG_INT_CLR: usize = 0x10;
@@ -27,7 +32,7 @@ fn base() -> Option<usize> {
     if base != 0 {
         return Some(base);
     }
-    let mapped = crate::mmio::iomap(UART_PADDR, 0x1000)
+    let mapped = crate::mmio::iomap(UART0_PADDR, 0x1000)
         .map_err(|error| log::warn!("ESP32-S31 UART RX mapping failed: {error:?}"))
         .ok()?;
     let base = mapped.as_ptr() as usize;
@@ -89,6 +94,16 @@ pub fn read_rx(out: &mut [u8]) -> usize {
     count
 }
 
+/// Initializes the receiver with its interrupt source masked and clears
+/// pending status before an IRQ handler is registered.
+pub fn mask_rx_irq() {
+    let Some(base) = base() else {
+        return;
+    };
+    write32(base, REG_INT_ENA, 0);
+    write32(base, REG_INT_CLR, u32::MAX);
+}
+
 /// Masks the UART receive interrupt source; called from hard IRQ context.
 pub fn disable_rx_irq() {
     let base = BASE.load(Ordering::Acquire);
@@ -114,4 +129,30 @@ pub fn discard_rx() {
         read32(base, REG_FIFO);
     }
     write32(base, REG_INT_CLR, u32::MAX);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receiver_masks_before_enabling() {
+        let mut regs = [0u32; 0x1000 / 4];
+        let vaddr = regs.as_mut_ptr() as usize;
+        crate::test_support::register_mmio_mapping(UART0_PADDR, 0x1000, vaddr);
+        // Simulate an armed receiver with a stale interrupt status.
+        regs[REG_INT_ENA / 4] = RX_IRQ_ENA;
+        regs[REG_INT_CLR / 4] = 0;
+
+        mask_rx_irq();
+        assert_eq!(regs[REG_INT_ENA / 4], 0);
+        assert_eq!(regs[REG_INT_CLR / 4], u32::MAX);
+
+        enable_rx_irq();
+        assert_eq!(regs[REG_INT_ENA / 4], RX_IRQ_ENA);
+        assert_eq!(regs[REG_INT_CLR / 4], u32::MAX);
+
+        disable_rx_irq();
+        assert_eq!(regs[REG_INT_ENA / 4], 0);
+    }
 }

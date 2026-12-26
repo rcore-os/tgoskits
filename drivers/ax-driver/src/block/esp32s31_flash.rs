@@ -4,21 +4,25 @@
 //! and publishes the window through the shared block. The caller mounts a
 //! read-only filesystem from the returned physical range.
 
+use super::BootRootImage;
+
 const SHM_ADDR: usize = 0x2f05_0000;
 const SHM_SIZE: usize = 0x1000;
 const SHM_MAGIC: u32 = 0x4d48_5345; // "ESHM"
 const SHM_FLASH: usize = 0x0300;
 const SHM_FLASH_SIZE: usize = SHM_FLASH;
 const SHM_FLASH_MAP: usize = SHM_FLASH + 0x14;
+const WINDOW_BLOCK_SIZE: usize = 512;
+const WINDOW_FILESYSTEM: &str = "ext4";
 
 fn read32(base: usize, offset: usize) -> u32 {
     // SAFETY: the caller mapped the complete shared-memory page.
     unsafe { core::ptr::read_volatile((base + offset) as *const u32) }
 }
 
-/// Returns the mapped flash window and its size when the firmware published a
-/// ready window containing an ext2 superblock.
-pub fn flash_window() -> Option<(usize, usize)> {
+/// Returns the mapped flash window when the firmware published a ready
+/// window containing an ext2 superblock.
+pub(super) fn boot_root_image() -> Option<BootRootImage> {
     let board = rdrive::with_fdt(|fdt| {
         fdt.node(fdt.root_id())
             .is_some_and(|node| node.compatibles().any(|name| name == "espressif,esp32s31"))
@@ -59,5 +63,11 @@ pub fn flash_window() -> Option<(usize, usize)> {
         return None;
     }
     log::info!("ESP32-S31 flash window: map={map:#x} size={size:#x} (read-only ext2)");
-    Some((window.as_ptr() as usize, size))
+    Some(BootRootImage {
+        name: "esp32s31-flash",
+        base: window.as_ptr() as usize,
+        len: size,
+        block_size: WINDOW_BLOCK_SIZE,
+        filesystem: WINDOW_FILESYSTEM,
+    })
 }

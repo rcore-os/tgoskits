@@ -4,7 +4,7 @@
 Driven by preset environment:
   AXBUILD_POST_BUILD_ELF          built ELF path (set by axbuild)
   AXBUILD_POST_BUILD_TARGET_DIR   cargo target directory (set by axbuild)
-  ESP32S31_PARTITION_SIZE         linux partition size in bytes (default 0x400000)
+  ESP32S31_PARTITION_SIZE         linux partition size in bytes (default from partition-table.csv)
   ESP32S31_OUT_SUBDIR             output subdirectory below target-dir when
                                   ESP32S31_OUT_DIR is unset (default esp32s31;
                                   the esp32s31 preset sets esp32s31-arceos)
@@ -18,9 +18,17 @@ import sys
 import zlib
 from pathlib import Path
 
-LOAD = 0x5000_0000
-SPAN_LIMIT = 0x50E8_0000
-LINUX_BASE = 0x210000
+from layout import (
+    IMAGE_LOAD_ADDR,
+    IMAGE_SPAN_LIMIT,
+    LINUX_OFFSET,
+    LINUX_SIZE,
+    MANIFEST_SIZE,
+)
+
+LOAD = IMAGE_LOAD_ADDR
+SPAN_LIMIT = IMAGE_SPAN_LIMIT
+LINUX_BASE = LINUX_OFFSET
 MANIFEST_MAGIC = 0x455A_4953  # "SIZE"
 IMAGE_MAGIC = b"RISCV\0\0\0"
 IMAGE_MAGIC2 = 0x0543_5352
@@ -49,7 +57,7 @@ def llvm_objcopy() -> str:
 def main() -> None:
     elf = Path(os.environ["AXBUILD_POST_BUILD_ELF"])
     target_dir = Path(os.environ["AXBUILD_POST_BUILD_TARGET_DIR"])
-    partition = int(os.environ.get("ESP32S31_PARTITION_SIZE", "0x400000"), 0)
+    partition = int(os.environ.get("ESP32S31_PARTITION_SIZE", hex(LINUX_SIZE)), 0)
     subdir = os.environ.get("ESP32S31_OUT_SUBDIR", "esp32s31")
     out_dir = Path(os.environ.get("ESP32S31_OUT_DIR", target_dir / subdir))
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -79,14 +87,16 @@ def main() -> None:
         fail(f"span {span:#x} is smaller than image size {len(data):#x}")
     if LOAD + span > SPAN_LIMIT:
         fail(f"span {span:#x} exceeds the loader limit")
-    if len(data) > partition - 12:
+    payload_limit = partition - MANIFEST_SIZE
+    if len(data) > payload_limit:
         fail(
-            f"image {len(data)} B does not fit the {partition:#x} B linux partition"
+            f"image {len(data)} B exceeds the {partition:#x} B linux partition "
+            f"payload limit {payload_limit} B (partition minus {MANIFEST_SIZE} B manifest)"
         )
 
     manifest = struct.pack("<III", MANIFEST_MAGIC, len(data), zlib.crc32(data))
     size = out_dir / "linux.size"
-    size.write_bytes(b"\xff" * (4096 - len(manifest)) + manifest)
+    size.write_bytes(b"\xff" * (MANIFEST_SIZE - len(manifest)) + manifest)
 
     print(f"payload: {image} ({len(data)} B, crc32={zlib.crc32(data):#010x})")
     print(f"manifest: {size} (linux partition {partition:#x} B)")
@@ -95,7 +105,7 @@ def main() -> None:
         "flash: "
         f"espflash write-bin -c esp32s31 -p PORT -B 921600 {LINUX_BASE:#x} {image} ; "
         f"espflash write-bin -c esp32s31 -p PORT -B 921600 "
-        f"{LINUX_BASE + partition - 4096:#x} {size}"
+        f"{LINUX_BASE + partition - MANIFEST_SIZE:#x} {size}"
     )
 
 
