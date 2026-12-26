@@ -1,21 +1,30 @@
 //! Disk encoding helpers for block group descriptors.
 
+#[cfg(feature = "verus")]
+use vstd::prelude::*;
+
 use super::desc::Ext4GroupDesc;
 use crate::{
     endian::{DiskFormat, read_u16_le, read_u32_le, write_u16_le, write_u32_le},
     error::{Ext4Error, Ext4Result},
 };
 
+#[cfg_attr(feature = "verus", verus_verify)]
 impl Ext4GroupDesc {
-    /// Largest group descriptor accepted by Linux ext4.
-    pub const MAX_DESC_SIZE: usize = crate::config::GROUP_DESC_SIZE_MAX as usize;
-
     /// Decodes one validated on-disk group descriptor record.
     ///
     /// Linux uses 32-byte descriptors without the `64bit` feature and a
     /// power-of-two size from 64 through 1024 bytes with it. Fields after the
     /// first 64 bytes are reserved for future extensions and are deliberately
     /// ignored by the typed view.
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret =>
+            ensures
+                #[verifier::proof_note("group_descriptor_decode_is_total_and_stays_in_its_record")]
+                super::verification::decode_checked_ensures(bytes@, ret)
+        )
+    )]
     pub fn decode_checked(bytes: &[u8]) -> Ext4Result<Self> {
         if !Self::is_supported_record_size(bytes.len()) {
             return Err(Ext4Error::corrupted().with_operation("group_descriptor:record_size"));
@@ -23,22 +32,26 @@ impl Ext4GroupDesc {
         Ok(Self::from_validated_disk_bytes(bytes))
     }
 
-    /// Encodes the known fields while retaining extension bytes beyond byte 64.
-    pub(crate) fn encode_checked(&self, bytes: &mut [u8]) -> Ext4Result<()> {
-        if !Self::is_supported_record_size(bytes.len()) {
-            return Err(Ext4Error::corrupted().with_operation("group_descriptor:record_size"));
-        }
-        self.write_validated_disk_bytes(bytes);
-        Ok(())
-    }
-
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret =>
+            ensures ret == super::verification::supported_record_size(size)
+        )
+    )]
     const fn is_supported_record_size(size: usize) -> bool {
         size == Self::GOOD_OLD_DESC_SIZE
             || (size >= Self::EXT4_DESC_SIZE_64BIT
                 && size <= Self::MAX_DESC_SIZE
-                && size.is_power_of_two())
+                && (size & (size - 1)) == 0)
     }
 
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret =>
+            requires bytes@.len() == Self::GOOD_OLD_DESC_SIZE || bytes@.len() >= Self::EXT4_DESC_SIZE_64BIT,
+            ensures super::verification::group_desc_decode_matches(bytes@, ret)
+        )
+    )]
     fn from_validated_disk_bytes(bytes: &[u8]) -> Self {
         if bytes.len() == Self::GOOD_OLD_DESC_SIZE {
             Self {
@@ -94,6 +107,21 @@ impl Ext4GroupDesc {
             }
         }
     }
+}
+
+impl Ext4GroupDesc {
+    /// Largest group descriptor accepted by Linux ext4.
+    #[cfg_attr(feature = "verus", verus_verify)]
+    pub const MAX_DESC_SIZE: usize = crate::config::GROUP_DESC_SIZE_MAX as usize;
+
+    /// Encodes the known fields while retaining extension bytes beyond byte 64.
+    pub(crate) fn encode_checked(&self, bytes: &mut [u8]) -> Ext4Result<()> {
+        if !Self::is_supported_record_size(bytes.len()) {
+            return Err(Ext4Error::corrupted().with_operation("group_descriptor:record_size"));
+        }
+        self.write_validated_disk_bytes(bytes);
+        Ok(())
+    }
 
     fn write_validated_disk_bytes(&self, bytes: &mut [u8]) {
         write_u32_le(self.bg_block_bitmap_lo, &mut bytes[0..4]);
@@ -135,6 +163,6 @@ impl DiskFormat for Ext4GroupDesc {
     }
 
     fn disk_size() -> usize {
-        64
+        Self::EXT4_DESC_SIZE_64BIT
     }
 }

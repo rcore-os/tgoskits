@@ -1,19 +1,34 @@
-//! Kani harness for the superblock decode: it reads only inside its 1024-byte record. Behind
-//! `#[cfg(kani)]`, so only `cargo kani` compiles it.
+//! Verus specifications for superblock decoding.
 
+use vstd::prelude::*;
+
+#[cfg(verus_only)]
 use super::Ext4Superblock;
-use crate::endian::DiskFormat;
+#[cfg(verus_only)]
+use crate::endian::verification::le_u16_at;
 
-/// **Decoding a superblock from its 1024 bytes, whatever they hold, does not panic**, so no read
-/// falls past the record: every field read indexes the slice, and an index past its end panics.
-#[kani::proof]
-fn superblock_decode_reads_only_its_record() {
-    const SIZE: usize = 1024;
-    let record: [u8; SIZE] = kani::any();
-    assert_eq!(Ext4Superblock::disk_size(), SIZE);
-    let superblock = Ext4Superblock::from_disk_bytes(&record);
-    assert_eq!(
-        superblock.s_magic,
-        u16::from_le_bytes([record[56], record[57]])
-    );
+verus! {
+
+/// Contract of decoding the 1024-byte superblock record.
+pub open spec fn superblock_decode_ensures(bytes: Seq<u8>, sb: Ext4Superblock) -> bool {
+    sb.s_magic == le_u16_at(bytes, 56)
 }
+
+pub open spec fn disk_size_ensures(ret: usize) -> bool {
+    ret == Ext4Superblock::SUPERBLOCK_SIZE
+}
+
+
+pub proof fn superblock_decode_reads_only_its_record(
+    bytes: Seq<u8>,
+    sb: Ext4Superblock,
+)
+    requires
+        bytes.len() >= Ext4Superblock::SUPERBLOCK_SIZE,
+        superblock_decode_ensures(bytes, sb),
+    ensures
+        sb.s_magic == le_u16_at(bytes, 56),
+{
+}
+
+} // verus!

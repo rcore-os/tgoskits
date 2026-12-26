@@ -762,11 +762,12 @@ struct AdmittedPath {
 #[cfg(test)]
 mod tests {
     use alloc::sync::Arc;
-    use core::{any::Any, time::Duration};
+    use core::any::Any;
 
     use axfs_ng_vfs::{
-        DeviceId, DirEntry, FileNode, Filesystem, FilesystemOps, Metadata, MetadataUpdate,
-        Mountpoint, NodeOps, NodePermission, NodeType, Reference, RegularFileOps, StatFs, VfsError,
+        DeviceId, DirEntry, FileNode, FileTime, Filesystem, FilesystemOps, Metadata,
+        MetadataUpdate, Mountpoint, NodeOps, NodePermission, NodeType, Reference, RegularFileOps,
+        StatFs, VfsError,
     };
 
     use super::*;
@@ -864,9 +865,9 @@ mod tests {
             block_size: 4096,
             blocks: 0,
             rdev: DeviceId::default(),
-            atime: Duration::ZERO,
-            mtime: Duration::ZERO,
-            ctime: Duration::ZERO,
+            atime: FileTime::ZERO,
+            mtime: FileTime::ZERO,
+            ctime: FileTime::ZERO,
         }
     }
 

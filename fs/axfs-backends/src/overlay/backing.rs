@@ -11,14 +11,14 @@ use core::any::Any;
 use ax_sync::{Mutex, RawSpinLock};
 use axfs_ng_vfs::{
     DirEntry, FileExtentMap, FileExtentTarget, FileNode, FileRangeOperation, FilesystemId,
-    FilesystemOps, InodeIdentityReservation, InodeIdentityToken, Location, Metadata,
+    FilesystemOps, InodeIdentityReservation, InodeIdentityToken, InodeLock, Location, Metadata,
     MetadataUpdate, NamespaceAccess, NamespaceWrite, NodeFlags, NodeOps, NodeType, Reference,
     RegularFileOps, SymlinkOps, TypeMap, VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
 };
 
 use super::{
     OverlayFs,
-    copy_up::{open_read, open_write},
+    copy_up::{apply_upper_metadata_raw, open_read, open_write},
     directory::lookup_native,
 };
 
@@ -637,8 +637,9 @@ struct InodeState {
 pub(super) struct InodeOwner {
     fs: Weak<OverlayFs>,
     identity: Arc<OverlayIdentity>,
-    user_data: RawSpinLock<TypeMap>,
-    origin: Location,
+    pub(super) user_data: RawSpinLock<TypeMap>,
+    pub(super) metadata_lock: InodeLock,
+    origin: Option<Location>,
     origin_is_upper: bool,
     registered: bool,
     state: Mutex<InodeState>,
@@ -706,7 +707,8 @@ impl InodeOwners {
             fs: Arc::downgrade(fs),
             identity,
             user_data: RawSpinLock::default(),
-            origin: location.clone(),
+            metadata_lock: InodeLock::new(),
+            origin: Some(location.clone()),
             origin_is_upper: upper,
             registered,
             state: Mutex::new(InodeState {
@@ -719,11 +721,73 @@ impl InodeOwners {
         drop(owners);
         Ok(owner)
     }
+
+    pub(super) fn select_dir(
+        &self,
+        fs: &Arc<OverlayFs>,
+        upper: Option<&Location>,
+        lowers: &[Location],
+    ) -> Arc<InodeOwner> {
+        let (identity, registered, origin, origin_is_upper) = if let Some(upper) = upper {
+            (
+                fs.identities.get_or_create_for_dir(fs, upper, true),
+                true,
+                Some(upper.clone()),
+                true,
+            )
+        } else if let Some(lower) = lowers.first() {
+            (
+                fs.identities.get_or_create_for_dir(fs, lower, false),
+                true,
+                Some(lower.clone()),
+                false,
+            )
+        } else {
+            (fs.identities.create_unindexed(fs), false, None, false)
+        };
+
+        let mut owners = self.0.lock();
+        if registered && let Some(owner) = owners.get(&identity.inode()).and_then(Weak::upgrade) {
+            drop(owners);
+            if let Some(upper) = upper {
+                owner.attach_upper(upper);
+            }
+            return owner;
+        }
+
+        identity.register_live_owner();
+        let owner = Arc::new(InodeOwner {
+            fs: Arc::downgrade(fs),
+            identity,
+            user_data: RawSpinLock::default(),
+            metadata_lock: InodeLock::new(),
+            origin,
+            origin_is_upper,
+            registered,
+            state: Mutex::new(InodeState {
+                upper: upper.cloned(),
+            }),
+        });
+        if registered {
+            owners.insert(owner.identity.inode(), Arc::downgrade(&owner));
+        }
+        drop(owners);
+        owner
+    }
 }
 
 impl InodeOwner {
+    pub(super) fn inode(&self) -> u64 {
+        self.identity.inode()
+    }
+
     fn current(&self) -> Location {
-        self.upper().unwrap_or_else(|| self.origin.clone())
+        self.upper()
+            .unwrap_or_else(|| self.origin.clone().expect("file owner has origin"))
+    }
+
+    pub(super) fn mark_dir_removed(&self, fs: &OverlayFs) {
+        let _ = self.identity.mark_retired_and_detach(fs);
     }
 
     pub(super) fn upper(&self) -> Option<Location> {
@@ -815,8 +879,9 @@ impl InodeOwner {
         } else {
             let initial_nlink = match cached_initial_nlink {
                 Some(nlink) => nlink,
-                None if !self.origin_is_upper => match self.origin.metadata() {
-                    Ok(meta) => {
+                None if !self.origin_is_upper => match self.origin.as_ref().map(Location::metadata)
+                {
+                    Some(Ok(meta)) => {
                         self.identity
                             .state
                             .lock_irqsave()
@@ -824,7 +889,7 @@ impl InodeOwner {
                             .initial_nlink = Some(meta.nlink);
                         meta.nlink
                     }
-                    Err(_) => return,
+                    Some(Err(_)) | None => return,
                 },
                 None => return,
             };
@@ -944,7 +1009,7 @@ impl NodeOps for OverlayFile {
     }
 
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
-        self.ensure_upper()?.update_metadata(update)
+        apply_upper_metadata_raw(&self.ensure_upper()?, update)
     }
 
     fn filesystem(&self) -> &dyn FilesystemOps {
@@ -969,6 +1034,10 @@ impl NodeOps for OverlayFile {
 
     fn retain_inode_identity(&self) -> Option<InodeIdentityToken> {
         Some(self.owner.retain_identity())
+    }
+
+    fn metadata_lock(&self) -> Option<&InodeLock> {
+        Some(&self.owner.metadata_lock)
     }
 
     fn xattr_ops(&self) -> Option<&dyn XattrOps> {

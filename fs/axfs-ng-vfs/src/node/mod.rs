@@ -22,9 +22,9 @@ use inherit_methods_macro::inherit_methods;
 use smallvec::SmallVec;
 
 use crate::{
-    FilesystemOps, InodeIdentityToken, Metadata, MetadataUpdate, NamespaceAccess, NodeType,
-    RawSpinLock, RawSpinLockGuard, VfsError, VfsResult, WritebackPolicy, namespace::BindingCheck,
-    path::PathBuf,
+    FilesystemOps, InodeIdentityToken, InodeLock, Metadata, MetadataUpdate, NamespaceAccess,
+    NodeType, RawSpinLock, RawSpinLockGuard, VfsError, VfsResult, WritebackPolicy,
+    namespace::BindingCheck, path::PathBuf,
 };
 
 bitflags! {
@@ -80,6 +80,12 @@ pub trait NodeOps: Send + Sync + 'static {
     fn metadata(&self) -> VfsResult<Metadata>;
 
     /// Updates the metadata of the node.
+    ///
+    /// Fields set to `Some(_)` are applied according to the backend's native
+    /// format capabilities; fields set to `None` must be preserved without
+    /// implicitly synthesizing logical timestamps such as `ctime`. Callers are
+    /// responsible for logical metadata policy (for example, stamping `ctime`
+    /// on mode, owner, or explicit timestamp updates).
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()>;
 
     /// Gets the filesystem
@@ -114,7 +120,12 @@ pub trait NodeOps: Send + Sync + 'static {
     }
 
     /// Returns inode-owned state that survives eviction of directory entries.
-    /// Memory filesystems use this for file contents shared by hard links.
+    ///
+    /// Backends that allow hard links or non-`Permanent` directory lookup
+    /// policies (`Revalidate` / `Ephemeral`), where independent lookups can
+    /// produce distinct live [`DirEntry`] handles for the same inode, must
+    /// expose shared inode state here so page caches and other VFS extensions
+    /// stay attached to the inode.
     fn inode_user_data(&self) -> Option<&RawSpinLock<TypeMap>> {
         None
     }
@@ -128,6 +139,19 @@ pub trait NodeOps: Send + Sync + 'static {
     /// not hold open file handles, data storage, or strong filesystem/mount
     /// references that would block unlink retirement or unmount.
     fn retain_inode_identity(&self) -> Option<InodeIdentityToken> {
+        None
+    }
+
+    /// Returns the inode-owned lock serializing logical metadata transactions
+    /// on this node, or `None` when mutable metadata transactions are not
+    /// supported (for example, read-only nodes such as SquashFS or synthetic
+    /// mount stubs).
+    ///
+    /// Every backend that supports mutable metadata must store a stable
+    /// [`InodeLock`] inside its canonical inode owner and return it here so
+    /// independent lookups, hard links, revalidated entries, and copy-up
+    /// transitions for the same inode always serialize on one lock.
+    fn metadata_lock(&self) -> Option<&InodeLock> {
         None
     }
 }
@@ -546,8 +570,7 @@ impl DirEntry {
     /// Returns the filesystem that owns this entry.
     pub fn filesystem(&self) -> &dyn FilesystemOps;
 
-    /// Applies `update` to the node's metadata.
-    pub fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()>;
+    pub(crate) fn metadata_lock(&self) -> Option<&InodeLock>;
 
     /// Returns the node's size in bytes.
     #[allow(clippy::len_without_is_empty)]
@@ -564,6 +587,20 @@ impl DirEntry {
 }
 
 impl DirEntry {
+    /// Low-level storage primitive that applies `update` directly to the
+    /// backing [`NodeOps::update_metadata`] without checking mount read-only
+    /// state or acquiring [`InodeLock`].
+    ///
+    /// Regular VFS callers must use [`crate::Location::update_metadata`],
+    /// [`crate::Location::set_times_with`], or
+    /// [`crate::Location::with_metadata_transaction`]. This primitive is
+    /// intended only for initializing unpublished entries before mount
+    /// publication and for backend-to-backend raw propagation where the outer
+    /// backend already holds its metadata transaction.
+    pub fn apply_metadata_raw(&self, update: MetadataUpdate) -> VfsResult<()> {
+        self.0.node.update_metadata(update)
+    }
+
     /// Creates a regular-file dentry for `node` with the supplied reference.
     pub fn new_file(node: FileNode, reference: Reference) -> Self {
         Self::new_file_cyclic(|_| node, reference)

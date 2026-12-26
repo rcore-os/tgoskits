@@ -7,8 +7,8 @@ use core::{
 };
 
 use axfs_ng_vfs::{
-    FileNode, FilesystemOps, InodeIdentityToken, Metadata, MetadataUpdate, NodeFlags, NodeOps,
-    NodeType, RegularFileOps, VfsResult,
+    FileNode, FilesystemOps, InodeIdentityToken, InodeLock, Metadata, MetadataUpdate, NodeFlags,
+    NodeOps, NodeType, RegularFileOps, VfsResult,
 };
 use fatfs::{Read, Seek, SeekFrom, Write};
 
@@ -23,6 +23,10 @@ pub struct FatFileNode {
     pub(super) inner: FsRef<ff::File<'static>>,
     identity: Arc<FatIdentity>,
     removed: AtomicBool,
+    // FAT uses NamespaceLookupPolicy::Permanent without hard links and caches
+    // one canonical DirEntry per live file, so FatFileNode is the sole
+    // canonical owner of its inode metadata lock.
+    metadata_lock: InodeLock,
 }
 
 impl FatFileNode {
@@ -38,6 +42,7 @@ impl FatFileNode {
             inner: FsRef::new(unsafe { mem::transmute::<ff::File, ff::File>(file) }),
             identity,
             removed: AtomicBool::new(false),
+            metadata_lock: InodeLock::new(),
         }))
     }
 
@@ -123,6 +128,10 @@ impl NodeOps for FatFileNode {
 
     fn retain_inode_identity(&self) -> Option<InodeIdentityToken> {
         Some(InodeIdentityToken::new(self.identity.clone()))
+    }
+
+    fn metadata_lock(&self) -> Option<&InodeLock> {
+        Some(&self.metadata_lock)
     }
 }
 

@@ -845,6 +845,9 @@ impl NodeOps for CompletionFaultDir {
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
         self.node.update_metadata(update)
     }
+    fn metadata_lock(&self) -> Option<&axfs_ng_vfs::InodeLock> {
+        self.node.metadata_lock()
+    }
     fn filesystem(&self) -> &dyn FilesystemOps {
         self.fs.as_ref()
     }
