@@ -9,6 +9,45 @@
 //! conservative: hard links are forced through upper, lower-backed directory
 //! rename is rejected, and index/redirect_dir are handled by mount option
 //! validation rather than by full semantic support here.
+//!
+//! # Identity Ownership, Retention, Retirement, and Lock Ordering
+//!
+//! - **Mount-scoped retention (`OverlayFs::retained_bindings`)**: keyed by
+//!   merged overlay inode ID and storing either
+//!   `RetainedBinding::Active(Arc<OverlayIdentity>)` or
+//!   `RetainedBinding::CleanupPending(PrivateBackingLocator)`. An `Active`
+//!   entry is retained *only* while an identity has a live private backing link
+//!   in `work_dir` to recover after cache eviction, or has hidden/consumed some
+//!   lower hardlink slots whose accounting surviving lower aliases still need.
+//!   Plain lookups, unmodified files, and single-link copy-ups are never
+//!   permanently cached. `OverlayIdentity` holds only `Weak<OverlayFs>` and
+//!   never retains `InodeOwner`, `Location`, open handles, or mount leases.
+//! - **Live owners (`InodeOwners`)**: keyed by merged inode ID with
+//!   `Weak<InodeOwner>`. Cache eviction and file closes drop `InodeOwner`
+//!   normally; lookup reconstructs a fresh `InodeOwner` from the retained
+//!   `OverlayIdentity` (recovering the verified `work_dir` private backing
+//!   outside table locks and double-checking before publication).
+//! - **Optional external identity tokens (`InodeIdentityToken`)**: hold only
+//!   `Arc<OverlayIdentity>` (and propagate native backend reservations) so
+//!   callers such as `inotify` keep stable inode numbers across eviction.
+//!   Tokens neither pin mounts/open handles nor delay terminal retirement.
+//! - **Retirement and cleanup**: once logical links reach zero under a
+//!   namespace write transaction, `OverlayIdentity` marks `retired`, detaches
+//!   its pointer-verified native keys, and moves any `PrivateBackingLocator`
+//!   from `Active` to `CleanupPending` (or removes the entry when none exists).
+//!   Terminal `VfsDomain::notify_inode_retired` fires at most once when logical
+//!   links are zero and the final live `InodeOwner` exits (`live_owners == 0`).
+//!   Normal retirement and `OverlayMountLease::drop` share
+//!   `remove_private_backing_in`, verifying `work_name` + `upper_key` before
+//!   unlinking; transient errors keep `CleanupPending` for retry during mount
+//!   lifetime, while final unmount drains both `Active` and `CleanupPending`
+//!   outside locks and logs diagnostics if a private link still cannot be
+//!   removed (no post-unmount automatic retry).
+//! - **Lock ordering**: VFS `NamespaceWrite` / `NamespaceAccess` is outermost.
+//!   When both spinlocks are needed, acquire `IdentityRegistry` before
+//!   `OverlayIdentity::state`. `retained_bindings` and `InodeOwners` are never
+//!   nested with those spinlocks. No VFS I/O, observer callbacks, waits, or
+//!   final `Arc` drops happen while holding any table lock.
 
 use alloc::{boxed::Box, collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 use core::{

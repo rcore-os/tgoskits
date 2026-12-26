@@ -1,3 +1,27 @@
+//! Linux-compatible `inotify` instance, watch indexing, and event dispatch.
+//!
+//! # Watch Indexing, Identity Tokens, and Event Ordering
+//!
+//! - **Bijective watch index**: `InotifyState` maintains both
+//!   `watches: BTreeMap<i32, Watch>` and `by_inode: BTreeMap<InodeKey, i32>`
+//!   under a single `RawSpinLock`. All create/update/remove transitions flow
+//!   through `watch_by_inode`, `insert_watch`, and `remove_watch` so explicit
+//!   `rm_watch`, `IN_ONESHOT`, and inode retirement share one removal path.
+//! - **Optional backend identity tokens**: each `Watch` may hold an
+//!   `InodeIdentityToken` obtained from the VFS entry without retaining mounts
+//!   or open file handles. Unused or retired `Watch` values (and their tokens)
+//!   are always dropped *outside* `self.state.lock_irqsave()` before waking
+//!   waiters on `poll_rx`.
+//! - **Zero-instance fast path**: notification entrypoints snapshot
+//!   `INOTIFY_INSTANCES` first and skip `Location::position()` when no live
+//!   inotify instances exist.
+//! - **Event ordering**: for `IN_MODIFY` and `IN_CLOSE_WRITE`, when a single
+//!   inotify fd watches both a parent directory and a child file, the named
+//!   parent event is queued before the unnamed self event regardless of `wd`
+//!   registration order. `unlink` parent `IN_DELETE` (from `RemovedEntry`) and
+//!   terminal `IN_DELETE_SELF` / `IN_IGNORED` (from `InodeLifecycleObserver`)
+//!   are dispatched independently by their real VFS lifecycle transitions.
+
 use alloc::{
     borrow::Cow,
     collections::{BTreeMap, VecDeque},
