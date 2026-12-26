@@ -48,6 +48,31 @@ cargo xtask arceos test qemu --test-group rust --arch riscv64 --test-case task-m
 
 `task-priority` 在同一CPU竞争并核对Fair权重的完成顺序；`task-rt-policy` 包含两个已就绪RR线程不主动yield的轮转检查；`task-yield` 强制两线程的真实FP状态重叠后比较硬件寄存器。`mem-stage1-transition` 同时检查远端写保护、TLB失效、重映射和未映射页故障恢复。网络组 `net-http` 在同一次启动验证真实HTTP与UDP往返。UDP临时端口及固定5555端口均发送两个不同数据报，核对回显来源、长度和二进制内容；POSIX poll等待读写事件、非阻塞收发，3秒期限到达即失败，不用send_to返回长度冒充送达。四架构原QEMU配置显式启用通用host_udp_echo夹具，与HTTP使用相同端口号的不同传输协议；退出或失败时停止回显线程并释放端口。该用例不声称DNS覆盖。
 
+`task-rt-policy` 还验证应用层 `ax_std::thread::Builder::policy` 经 `ax_spawn_with_policy`
+传递创建策略：CPU1 上两个 RR 50 线程使用非默认 10 ms quantum，准备完成后不主动
+yield，必须都取得运行机会，并校验 `base_policy()` 与传入策略一致。已有策略拒绝、
+affinity、FIFO 抢占与 runtime 级 quantum 精确计账和运行中更新实验仍保留。
+
+定向验收使用既有 case，不增加独立启动：
+
+```bash
+cargo xtask arceos test qemu --test-group rust --arch aarch64 --test-case task-rt-policy
+```
+
+通过时应看到 `RR_APP_ROTATION`（`SEEN=3`、`FAILED=0`）、`RT_STRESS_QEMU`、
+`ARCEOS_TEST_END feature=task-rt-policy` 的 `status=pass`、整批成功标记及外层退出码 0。
+这些日志以线程状态断言为前提，不是延迟基准；构建失败、panic 或超时均不能算通过。
+
+同一 case 的 `task/rt_policy/stress.rs` 继续在 CPU1 上运行 FIFO80 周期任务与两名
+RR50、10 ms quantum 的持续竞争者；采集 200 个绝对周期 release，采样期间不打印。
+`RT_STRESS_QEMU` 输出 release-to-start 的 P50/P95/P99/最大值、响应超过周期的 miss 数、
+补赶样本数和 RR 交接计数；设置编译期开关 `RT_STRESS_SAMPLES=1` 时可额外输出 200 条
+`RT_STRESS_SAMPLE` 供复算。两名 RR 在采样期间必须均有进度且重复轮转。时延与 miss
+属于 QEMU 客体时钟观测，不设微秒级通过门槛，也不代表实体板实时性能。
+
+设置编译期开关 `RT_STRESS_COMPARISON=1`（或 `true`）时才启用 `task/rt_policy/comparison.rs`
+的 Fair/FIFO 对照实验；它不改变 `suite.toml` 的批次、成员登记与默认启动数。
+
 ### 2.2 回归证据
 
 `runner.rs` 为每项测试输出 `ARCEOS_TEST_BEGIN` 和 `ARCEOS_TEST_END`，全部成功后输出 `ArceOS test suite run OK!`。测试失败或 panic 必须传播为最外层 `xtask` 的非零退出码，预期异常和 lockdep 检测则使用发现器配置的专用判定规则。panic仅接受本用例预期正文、panic回溯及符号/行号；终止式诊断可能在普通BEGIN送出前结束，按专用诊断和外层PASS验收。
