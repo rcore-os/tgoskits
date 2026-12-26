@@ -22,7 +22,7 @@ use linux_raw_sys::{
 
 use super::{FileLike, InodeKey, Kstat, StatfsIdentity, get_file_like};
 use crate::{
-    StarryError, StarryResult,
+    Errno, StarryError, StarryResult,
     device::{DeviceOpen, driver_at},
     file::{IoDst, IoSrc},
     mm::{SharedMapping, VmMutPtr, VmPtr},
@@ -397,6 +397,44 @@ impl File {
         result
     }
 
+
+    /// Reads from this file at `offset` without moving the file cursor.
+    ///
+    /// This is the `read_iter`-equivalent entry shared by io_uring and legacy
+    /// AIO: a tty has no seekable position, so the offset is ignored and the
+    /// read follows the line-discipline `VMIN`/`VTIME` rules. Synchronous
+    /// `pread64`/`preadv` apply the `FMODE_PREAD` capability gate separately
+    /// through [`File::check_positional_read`] before importing user buffers.
+    pub fn read_at<W: crate::file::WriteBuf>(&self, dst: W, offset: u64) -> StarryResult<usize> {
+        // TTY fds install a session and never reach this wrapper.
+        Ok(self.inner().read_at(dst, offset)?)
+    }
+
+    /// Rejects positioned reads on files without the `FMODE_PREAD` capability.
+    ///
+    /// `tty_open` calls `nonseekable_open`, which clears `FMODE_PREAD`, so
+    /// `ksys_pread64`/`do_preadv` report `ESPIPE` on a tty instead of consuming
+    /// terminal input (fs/open.c:1560-1563, fs/read_write.c:753-766). The
+    /// check runs before any user-buffer import because Linux tests the
+    /// capability before the iovec: an unreadable iovec still reports `ESPIPE`.
+    ///
+    /// The capability is `NodeFlags::NONSEEKABLE` — Linux turns `FMODE_PREAD`
+    /// **on** by default and only `nonseekable_open` clears it.  It is not
+    /// `NodeFlags::STREAM`: that flag only says the offset is ignored, so
+    /// `/dev/random` (`noop_llseek`, STREAM) accepts `pread(2)` and a bad user
+    /// buffer faults with `EFAULT` at copy time.  Conflating the two reported
+    /// `ESPIPE` on every stream device (review 6508366260 / F-001).
+    /// (TTY fds install a session and never reach this wrapper; `file_or_espipe`
+    /// already classifies them.  This guards plain `File` opens.)
+    pub fn check_positional_read(&self) -> StarryResult<()> {
+        if self.node_flags().contains(NodeFlags::NONSEEKABLE) {
+            return Err(StarryError::from(Errno::ESPIPE));
+        }
+        Ok(())
+    }
+
+
+
     fn stage_packet_record(src: &mut IoSrc<'_>) -> StarryResult<Vec<u8>> {
         let len = src.remaining();
         if len > ax_fs_ng::file::MAX_PACKET_RECORD {
@@ -412,10 +450,15 @@ impl File {
     }
 }
 
+
 fn path_for(loc: &Location) -> Cow<'static, str> {
     loc.absolute_path()
         .map_or_else(|_| "<error>".into(), |f| Cow::Owned(f.to_string()))
 }
+
+
+
+
 
 impl FileLike for File {
     fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
@@ -431,6 +474,9 @@ impl FileLike for File {
     }
 
     fn read(&self, dst: &mut IoDst) -> StarryResult<usize> {
+        // TTY fds install a session (DeviceOpenAction::Session); the
+        // terminal read state machine lives in tty::session::TtyFile
+        // (review ZR233 6434491303).
         let inner = self.inner();
         if likely(self.is_blocking()) {
             Ok(inner.read(dst)?)

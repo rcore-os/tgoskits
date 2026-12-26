@@ -159,7 +159,51 @@ int main(void)
         }
         CHECK_RET(read(rnd, a, 16), 16, "a blocking /dev/random read returns the full request");
         CHECK_RET(pread(rnd, a, 16, 0), 16, "pread on /dev/random returns the full request");
+        /* Linux FMODE_PREAD is on by default and only nonseekable_open clears
+         * it (fs/open.c).  /dev/random is a STREAM node -- its offset is
+         * ignored -- but it is NOT nonseekable (noop_llseek, not
+         * nonseekable_open), so a positioned read must deliver bytes and a bad
+         * user buffer must surface as EFAULT at copy time, never as ESPIPE.
+         * This is the negative pair for the tty ESPIPE case. */
+        CHECK_ERR(pread(rnd, (void *)0x10, 16, 0), EFAULT,
+                  "pread on /dev/random with a bad pointer is EFAULT, not ESPIPE");
         close(rnd);
+    }
+
+    /* The same FMODE_PREAD capability covers every STREAM-flagged char device
+     * that Linux leaves seekable-capable.  NodeFlags::STREAM means "no
+     * position", not "no pread"; conflating the two reports ESPIPE on devices
+     * Linux happily reads. */
+    {
+        int nul = open("/dev/null", O_RDONLY);
+        CHECK(nul >= 0, "open /dev/null");
+        CHECK_RET(pread(nul, a, 16, 0), 0, "pread on /dev/null returns zero");
+        /* /dev/null delivers zero bytes without touching the user buffer, so
+         * there is no copy to fault -- Linux returns 0 here too (probe row 12),
+         * not EFAULT.  What must NOT happen is ESPIPE: the capability gate is
+         * open, it just has nothing to copy. */
+        CHECK_RET(pread(nul, (void *)0x10, 16, 0), 0,
+                  "pread on /dev/null with a bad pointer stays 0, never ESPIPE");
+        close(nul);
+
+        int z = open("/dev/zero", O_RDONLY);
+        CHECK(z >= 0, "open /dev/zero");
+        CHECK_RET(pread(z, a, 16, 0), 16, "pread on /dev/zero returns the full request");
+        CHECK_ERR(pread(z, (void *)0x10, 16, 0), EFAULT,
+                  "pread on /dev/zero with a bad pointer is EFAULT, not ESPIPE");
+        close(z);
+
+        int u = open("/dev/urandom", O_RDONLY);
+        CHECK(u >= 0, "open /dev/urandom");
+        CHECK_RET(pread(u, a, 16, 0), 16, "pread on /dev/urandom returns the full request");
+        CHECK_ERR(pread(u, (void *)0x10, 16, 0), EFAULT,
+                  "pread on /dev/urandom with a bad pointer is EFAULT, not ESPIPE");
+        close(u);
+
+        int f = open("/dev/full", O_RDONLY);
+        CHECK(f >= 0, "open /dev/full");
+        CHECK_RET(pread(f, a, 16, 0), 16, "pread on /dev/full returns the full request");
+        close(f);
     }
 
     /* A blocking call returns once the CRNG is seeded, whether by firmware,

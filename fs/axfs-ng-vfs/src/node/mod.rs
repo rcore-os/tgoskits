@@ -66,6 +66,20 @@ bitflags! {
         /// This preserves device-defined read boundaries, such as PTY control
         /// notifications, without imposing record semantics on writes.
         const READ_ONCE = 0x0020;
+
+        /// Indicates that positioned reads and writes must be rejected.
+        ///
+        /// This is the `FMODE_PREAD`/`FMODE_PWRITE` capability gate, not the
+        /// absence of a position.  Linux turns those capabilities **on** by
+        /// default in `do_dentry_open` and only `nonseekable_open` clears them
+        /// (plus `FMODE_LSEEK`), so the flag is an explicit opt-in for drivers
+        /// that call `nonseekable_open` — `tty_open` being the one in tree.
+        ///
+        /// Orthogonal to [`NodeFlags::STREAM`], which only says the offset is
+        /// ignored: `/dev/random` is STREAM (`noop_llseek`) and still accepts
+        /// `pread(2)`.  Conflating the two reports `ESPIPE` on devices Linux
+        /// happily reads (review 6508366260 / F-001).
+        const NONSEEKABLE = 0x0040;
     }
 }
 
