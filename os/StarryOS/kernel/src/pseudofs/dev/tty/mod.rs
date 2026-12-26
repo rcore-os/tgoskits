@@ -269,7 +269,12 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
         // not keep positional state for it (review 6462325214; this override
         // was briefly dropped during the session refactor). READ_ONCE is
         // preserved from dev's Linux-alignment change (#3166).
-        NodeFlags::NON_CACHEABLE | NodeFlags::STREAM | NodeFlags::READ_ONCE
+        //
+        // NONSEEKABLE is the FMODE_PREAD gate: tty_open calls nonseekable_open
+        // (fs/open.c:1560-1563), so pread(2) must report ESPIPE.  It is a
+        // separate bit from STREAM -- that one only means the offset is
+        // ignored (review 6508366260 / F-001).
+        NodeFlags::NON_CACHEABLE | NodeFlags::STREAM | NodeFlags::READ_ONCE | NodeFlags::NONSEEKABLE
     }
 
     fn close(&self, _exclusive: bool) {
@@ -955,14 +960,20 @@ mod tests {
     }
 
     /// The VFS node contract (review 6462325214): a tty is a non-cacheable
-    /// stream node — no seekable position, no positional state in the VFS.
+    /// stream node — no seekable position, no positional state in the VFS —
+    /// and it is nonseekable, matching `tty_open` -> `nonseekable_open`
+    /// (review 6508366260 / F-001).
     #[axtest::axtest]
     fn tty_node_flags_mark_non_cacheable_stream() {
         let (tty, _observed) = probe_tty(false);
         assert!(
             DeviceDriver::flags(tty.as_ref()).bits()
-                == (NodeFlags::NON_CACHEABLE | NodeFlags::STREAM | NodeFlags::READ_ONCE).bits(),
-            "Tty must report NON_CACHEABLE | STREAM | READ_ONCE to the VFS"
+                == (NodeFlags::NON_CACHEABLE
+                    | NodeFlags::STREAM
+                    | NodeFlags::READ_ONCE
+                    | NodeFlags::NONSEEKABLE)
+                    .bits(),
+            "Tty must report NON_CACHEABLE | STREAM | READ_ONCE | NONSEEKABLE to the VFS"
         );
     }
 }

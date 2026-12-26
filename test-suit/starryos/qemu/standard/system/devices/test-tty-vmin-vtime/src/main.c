@@ -2077,25 +2077,44 @@ int main(void)
         free(back);
     }
 
-    // 26d. A Direct-opened stream node must reject positioned reads with
-    //      ESPIPE (nonseekable_open clears FMODE_PREAD; review 6462325214).
-    //      TTY fds install a session and never reach the File wrapper, so
-    //      /dev/kmsg pins the Direct stream path.
+    // 26d. The FMODE_PREAD gate is NONSEEKABLE, not STREAM.  A Direct-opened
+    //      STREAM node whose Linux counterpart is not nonseekable must NOT be
+    //      rejected here -- /dev/kmsg is STREAM and Linux gives it EINVAL from
+    //      its own offset policy (devkmsg_llseek), never ESPIPE (probe row 25;
+    //      the EINVAL policy is a separate kmsg quirk, registered as a
+    //      follow-up and out of this fix's scope).  This case used to assert
+    //      ESPIPE, which pinned exactly the bug under fix (review 6508366260).
     {
         int kmsg = open("/dev/kmsg", O_RDONLY | O_NONBLOCK);
         if (kmsg < 0) {
-            check("pread_kmsg_stream_returns_espipe", 0, "open /dev/kmsg failed");
+            check("pread_kmsg_stream_is_not_espipe", 0, "open /dev/kmsg failed");
         } else {
             char buf[8] = {0};
             errno = 0;
             ssize_t r = pread(kmsg, buf, sizeof buf, 0);
             char detail[96];
-            snprintf(detail, sizeof detail, "ret=%zd errno=%d (want -1, ESPIPE=%d)",
+            snprintf(detail, sizeof detail, "ret=%zd errno=%d (must not be ESPIPE=%d)",
                      r, errno, ESPIPE);
-            check("pread_kmsg_stream_returns_espipe",
-                  r == -1 && errno == ESPIPE, detail);
+            check("pread_kmsg_stream_is_not_espipe",
+                  !(r == -1 && errno == ESPIPE), detail);
             close(kmsg);
         }
+    }
+
+    // 26e. The PTY master is a Direct-opened pty node, but it is still a tty:
+    //      Linux ptmx_open -> tty_init_dev runs nonseekable_open on the whole
+    //      family, master included (probe row 7: pread on /dev/ptmx is ESPIPE).
+    //      The slave rides a session and is covered by case 18; this pins the
+    //      master's own node flags.
+    {
+        char mbuf[8] = {0};
+        errno = 0;
+        ssize_t r = pread(master_fd, mbuf, sizeof mbuf, 0);
+        char detail[96];
+        snprintf(detail, sizeof detail, "ret=%zd errno=%d (want -1, ESPIPE=%d)",
+                 r, errno, ESPIPE);
+        check("pread64_master_returns_espipe",
+              r == -1 && errno == ESPIPE, detail);
     }
 
     // 27. Once the last slave fd closes, a PTY master AIO read completes

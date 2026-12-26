@@ -417,12 +417,17 @@ impl File {
     /// terminal input (fs/open.c:1560-1563, fs/read_write.c:753-766). The
     /// check runs before any user-buffer import because Linux tests the
     /// capability before the iovec: an unreadable iovec still reports `ESPIPE`.
-    /// Stream nodes (`NodeFlags::STREAM`) are the non-seekable class: a plain
-    /// `File` over one must report `ESPIPE` rather than silently ignore the
-    /// offset (review 6462325214; TTY fds install a session and never reach
-    /// this wrapper, so this guards the Direct-open stream devices).
+    ///
+    /// The capability is `NodeFlags::NONSEEKABLE` — Linux turns `FMODE_PREAD`
+    /// **on** by default and only `nonseekable_open` clears it.  It is not
+    /// `NodeFlags::STREAM`: that flag only says the offset is ignored, so
+    /// `/dev/random` (`noop_llseek`, STREAM) accepts `pread(2)` and a bad user
+    /// buffer faults with `EFAULT` at copy time.  Conflating the two reported
+    /// `ESPIPE` on every stream device (review 6508366260 / F-001).
+    /// (TTY fds install a session and never reach this wrapper; `file_or_espipe`
+    /// already classifies them.  This guards plain `File` opens.)
     pub fn check_positional_read(&self) -> StarryResult<()> {
-        if self.node_flags().contains(NodeFlags::STREAM) {
+        if self.node_flags().contains(NodeFlags::NONSEEKABLE) {
             return Err(StarryError::from(Errno::ESPIPE));
         }
         Ok(())

@@ -178,8 +178,12 @@ int main(void)
         int nul = open("/dev/null", O_RDONLY);
         CHECK(nul >= 0, "open /dev/null");
         CHECK_RET(pread(nul, a, 16, 0), 0, "pread on /dev/null returns zero");
-        CHECK_ERR(pread(nul, (void *)0x10, 16, 0), EFAULT,
-                  "pread on /dev/null with a bad pointer is EFAULT, not ESPIPE");
+        /* /dev/null delivers zero bytes without touching the user buffer, so
+         * there is no copy to fault -- Linux returns 0 here too (probe row 12),
+         * not EFAULT.  What must NOT happen is ESPIPE: the capability gate is
+         * open, it just has nothing to copy. */
+        CHECK_RET(pread(nul, (void *)0x10, 16, 0), 0,
+                  "pread on /dev/null with a bad pointer stays 0, never ESPIPE");
         close(nul);
 
         int z = open("/dev/zero", O_RDONLY);
