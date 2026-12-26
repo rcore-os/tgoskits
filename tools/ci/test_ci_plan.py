@@ -248,7 +248,7 @@ command = "cargo xtask clippy --all"
             },
             {
                 f"arceos-performance-component-{mode}-orangepi-5-plus": (
-                    f"apps/arceos/component-bench/run.sh board {mode} --raw",
+                    f"cargo xtask bench --os arceos --test component-{mode}",
                     "orangepi-5-plus",
                 )
                 for mode in ("load", "call")
@@ -264,6 +264,12 @@ command = "cargo xtask clippy --all"
         rows = arceos_rows + axvisor_rows + starry_qemu_rows + starry_board_rows
         self.assertEqual(len(rows), len(expected_ids))
         self.assertEqual({row["id"] for row in rows}, expected_ids)
+        for row in rows:
+            command = shlex.split(row["command"])
+            self.assertEqual(command[:3], ["cargo", "xtask", "bench"], row["id"])
+            self.assertEqual(len(command), 7, row["id"])
+            self.assertEqual(command[3], "--os", row["id"])
+            self.assertEqual(command[5], "--test", row["id"])
         self.assertTrue(all(row["performance_report"] for row in rows))
         for row in arceos_rows:
             self.assertEqual(row["group"], "ArceOS")
@@ -294,6 +300,7 @@ command = "cargo xtask clippy --all"
         self.assertTrue(
             all("board" in row["runs_on"] for row in starry_board_rows)
         )
+        self.assertTrue(all("Linux" in row["name"] for row in starry_rows))
         for row in rows:
             self.assertFalse(row["download_xtask_bin_artifact"], row["id"])
             self.assertFalse(row["upload_xtask_bin_artifact"], row["id"])
@@ -320,6 +327,21 @@ command = "cargo xtask clippy --all"
             ci_plan.build_benchmarks_plan(
                 ci_plan.replace(context, event_name="pull_request")
             )
+
+    def test_benchmark_commands_require_the_single_bench_entry(self) -> None:
+        for command in (
+            "bash benchmarks/arceos/runtime-memory/benchmark.sh",
+            "cargo xtask bench --os axvisor --test runtime-memory",
+            "echo start\ncargo xtask bench --os arceos --test runtime-memory",
+        ):
+            with self.subTest(command=command), self.assertRaisesRegex(
+                ci_plan.PlanError,
+                "single canonical `cargo xtask bench",
+            ):
+                ci_plan._validate_benchmark_command(
+                    {"group": "ArceOS", "command": command},
+                    "benchmarks.toml:1",
+                )
 
     def test_axvisor_nightly_rejects_incremental_pr_mode(self):
         with self.assertRaises(ci_plan.PlanError):

@@ -23,8 +23,8 @@ from ci_suite_paths import (
 KTEST_QEMU_KIND = "ktest-qemu"
 KTEST_BOARD_KIND = "ktest-board"
 KTEST_SUITE_KINDS = frozenset({KTEST_QEMU_KIND, KTEST_BOARD_KIND})
-# Script-driven ArceOS QEMU benchmarks name their owning directory and supply
-# the complete command instead of running through the runtime test discovery.
+# Script-driven ArceOS QEMU benchmarks name their owning directory and use the
+# canonical bench entry instead of running through runtime test discovery.
 ARCEOS_BENCHMARK_KIND = "arceos-benchmark-qemu"
 ARCEOS_BENCHMARK_ROOT = Path("tests/benchmarks/arceos")
 BENCHMARK_CASE_ROOTS = {ARCEOS_BENCHMARK_KIND: ARCEOS_BENCHMARK_ROOT}
@@ -70,8 +70,8 @@ EXTRA_SUITE_ROOTS = {
     # AxVisor suites and must be discovered together.
     "axvisor": (Path("tests/benchmarks/axvisor"), AXVISOR_APP_SUITE_ROOT),
 }
-# Starry board/QEMU nightly measurements live under `tests/benchmarks/starry` and are
-# selected through `cargo xtask starry app ...`, so they need their own suite
+# Starry board/QEMU nightly measurements live under `benchmarks/starry` and are
+# selected through `cargo xtask bench ...`, so they need their own suite
 # kind instead of the `starry test` runtime discovery.
 STARRY_APP_SUITE_ROOT = Path("tests/benchmarks/starry")
 STARRY_APP_SUITE_KINDS = frozenset({"starry-app-qemu", "starry-app-board"})
@@ -662,9 +662,9 @@ def _starry_app_selections(
 ) -> list[SuiteSelection]:
     """Route a `tests/benchmarks/starry` change to its registered nightly check.
 
-    Starry benchmark cases run through `cargo xtask starry app ...`, so the
-    registration names the case directory relative to `tests/benchmarks/starry`
-    and the owning check contributes its own command unchanged.
+    Starry benchmark cases run through `cargo xtask bench`, so the registration
+    names the case directory relative to `benchmarks/starry` and the owning
+    check contributes its own command unchanged.
     """
     selections = []
     for check, registration in registrations:
@@ -897,6 +897,19 @@ def _runtime_selections(
             group=suite_group,
         )
         if template is None:
+            continue
+        if template.get("benchmark", False) or template.get("phase") == "benchmark":
+            # Benchmark manifest checks own one canonical command; emit it
+            # directly instead of synthesizing a per-case or batched command.
+            selections.append(
+                _selection(
+                    template,
+                    _platform_label(template),
+                    selector,
+                    template["command"].strip(),
+                    path,
+                )
+            )
             continue
 
         if runtime_case.kind in {"starry-board", "axvisor-board"}:
@@ -1501,9 +1514,10 @@ def _validate_benchmark_case_registration(
             script = directory / "benchmark.sh"
             if not (workspace_root / script).is_file():
                 raise SuiteRouteError(f"check '{check['id']}' requires `{script}`")
-            if check["command"].strip() != f"bash {script}":
+            expected = f"cargo xtask bench --os arceos --test {case}"
+            if check["command"].strip() != expected:
                 raise SuiteRouteError(
-                    f"check '{check['id']}' must run `bash {script}`"
+                    f"check '{check['id']}' must run the canonical bench command `{expected}`"
                 )
             _validate_qemu_target(
                 workspace_root, check, registration, directory / "arceos-build.toml"

@@ -69,6 +69,11 @@ BENCHMARK_GROUPS = {
     AXVISOR_BENCHMARK_GROUP,
     STARRY_APPS_BENCHMARK_GROUP,
 }
+BENCHMARK_GROUP_OS = {
+    ARCEOS_BENCHMARK_GROUP: "arceos",
+    AXVISOR_BENCHMARK_GROUP: "axvisor",
+    STARRY_APPS_BENCHMARK_GROUP: "starry",
+}
 # AxVisor scenarios that only run on the nightly schedule but produce no
 # performance report. Keeping them in their own manifest stops the default main
 # CI matrix from treating every `axvisor.toml` check as nightly coverage.
@@ -234,6 +239,7 @@ def load_catalog(
             check["group"] = check.get("group", group)
             check["source"] = str(manifest.relative_to(WORKSPACE_ROOT))
             if is_benchmark_manifest:
+                _validate_benchmark_command(check, location)
                 check["benchmark"] = True
                 check["nightly_only"] = True
                 check["performance_report"] = True
@@ -634,6 +640,31 @@ def _validate_check(
         _validate_suite_registrations(suite, location)
 
     return check
+
+
+def _validate_benchmark_command(check: dict[str, Any], location: str) -> None:
+    group = check["group"]
+    expected_os = BENCHMARK_GROUP_OS.get(group)
+    if expected_os is None:
+        raise PlanError(f"{location} has unsupported benchmark group '{group}'")
+    command = check["command"].strip()
+    try:
+        tokens = shlex.split(command)
+    except ValueError as error:
+        raise PlanError(
+            f"{location} benchmark command is not valid shell words: {error}"
+        ) from error
+    prefix = ["cargo", "xtask", "bench", "--os", expected_os, "--test"]
+    if (
+        len(tokens) != 7
+        or tokens[:6] != prefix
+        or re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", tokens[6]) is None
+        or command != shlex.join(tokens)
+    ):
+        raise PlanError(
+            f"{location} command must be a single canonical "
+            f"`cargo xtask bench --os {expected_os} --test <name>` invocation"
+        )
 
 
 def _load_runner_profiles(manifest: Path) -> dict[str, dict[str, Any]]:

@@ -349,7 +349,7 @@ class BenchmarkSuiteTests(unittest.TestCase):
             build.write_text('target = "aarch64-unknown-none-softfloat"\n')
             check = {
                 "id": "demo",
-                "command": f"bash {script}",
+                "command": "cargo xtask bench --os arceos --test demo",
                 "suite": [{
                     "kind": "arceos-benchmark-qemu",
                     "arch": "aarch64",
@@ -361,6 +361,11 @@ class BenchmarkSuiteTests(unittest.TestCase):
 
             (root / script).touch()
             ci_suite.validate_suite_catalog(root, [check])
+            with self.assertRaisesRegex(ci_suite.SuiteRouteError, "canonical bench command"):
+                ci_suite.validate_suite_catalog(
+                    root,
+                    [{**check, "command": f"bash {script}"}],
+                )
             selection, = ci_suite.resolve_suite_selections(
                 root, [check], [script.as_posix(), (case / "guest/src/main.rs").as_posix()]
             )
@@ -373,6 +378,51 @@ class BenchmarkSuiteTests(unittest.TestCase):
             build.write_text('target = "x86_64-unknown-none"\n')
             with self.assertRaisesRegex(ci_suite.SuiteRouteError, "x86_64-unknown-none"):
                 ci_suite.validate_suite_catalog(root, [check])
+
+    def test_benchmark_runtime_case_preserves_registered_command(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            write_board_case(root, "demo-package", "demo_case")
+            command = "cargo xtask bench --os axvisor --test demo"
+            check = {
+                "id": "benchmark-axvisor-demo",
+                "name": "Board Demo · benchmark",
+                "command": command,
+                "benchmark": True,
+                "phase": "benchmark",
+                "suite": [{
+                    "kind": "axvisor-board",
+                    "board": "demo",
+                    "cases": ["board-demo/demo"],
+                }],
+            }
+            ci_suite.validate_suite_catalog(root, [check])
+            selection, = ci_suite.resolve_suite_selections(root, [check], [DEMO_BOARD])
+
+        self.assertEqual(selection.template_id, check["id"])
+        self.assertEqual(selection.command, command)
+
+    def test_ordinary_axvisor_board_case_keeps_generated_batch_command(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            write_board_case(root, "demo-package", "demo_case")
+            check = {
+                "id": "axvisor-board-demo",
+                "name": "Board Demo · suites",
+                "command": "fixture",
+                "suite": [{
+                    "kind": "axvisor-board",
+                    "board": "demo",
+                    "cases": ["board-demo/demo"],
+                }],
+            }
+            ci_suite.validate_suite_catalog(root, [check])
+            selection, = ci_suite.resolve_suite_selections(root, [check], [DEMO_BOARD])
+
+        self.assertEqual(
+            selection.command,
+            "cargo xtask axvisor test board --test-case board-demo/demo --board demo",
+        )
 
 
 class CpuManifestRoutingTests(unittest.TestCase):
