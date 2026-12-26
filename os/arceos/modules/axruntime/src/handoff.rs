@@ -13,43 +13,6 @@ pub fn supported() -> bool {
     crate::hal::cpu_num() == 1 && crate::devices::supports_shutdown()
 }
 
-/// Stops runtime services and invokes `enter` with this CPU's IRQs and
-/// preemption disabled. A shutdown failure or a returning target resets the
-/// machine; the stopped runtime is never resumed.
-///
-/// This currently requires exactly one runtime CPU. Other initialized DMA
-/// subsystems must be added to the shutdown sequence before they can be used
-/// with this capability.
-///
-/// # Safety
-/// The application must have stopped its other tasks and I/O producers, closed
-/// network handles and committed persistent state. `enter` must only transfer
-/// control to an independently owned image; it must not sleep, allocate or use
-/// runtime services. That image must install its own exception/CPU-local state
-/// and stack before enabling interrupts or freeing inherited runtime memory.
-/// A returning entry must preserve the caller's stack, MMU mappings, CPU-local
-/// state and interrupt mask, as required by its calling convention. A kernel
-/// that has replaced that execution context must not return to this caller.
-pub unsafe fn enter(enter: impl FnOnce(ax_hal::boot::ExecutionSnapshot)) -> ! {
-    if cfg!(feature = "uspace") || !supported() {
-        reset_with_error("unsupported runtime handoff configuration");
-    }
-
-    #[cfg(feature = "fs")]
-    let filesystems = ax_fs_ng::prepare_filesystem_shutdown()
-        .unwrap_or_else(|error| reset_with_error(format_args!("filesystem preparation: {error}")));
-
-    // SAFETY: the configuration check excludes other CPUs and unsupported
-    // devices. The application has stopped its producers and owns the target.
-    unsafe {
-        enter_terminal(
-            #[cfg(feature = "fs")]
-            filesystems,
-            || enter(active_execution()),
-        )
-    }
-}
-
 /// Protects the current task's actual stack/TLS backing and all frames of the
 /// private terminal root before device shutdown. The same task must enter on
 /// this root; neither worker activity nor IRQs can extend its frame set.
@@ -91,10 +54,16 @@ pub unsafe fn enter_uspace(
     if !supported() {
         reset_with_error("unsupported kexec runtime configuration");
     }
-    // SAFETY: the caller has completed OS admission. Keep the IRQ and worker
-    // paths alive until device shutdown has drained outstanding requests.
+    // A final journal commit can still submit block I/O. Finish it before
+    // the common device shutdown path closes block admission.
+    if let Err(error) = filesystems.commit() {
+        reset_with_error(format_args!("filesystem: {error}"));
+    }
+
+    // SAFETY: the caller has excluded other producers on the only CPU.
+    // Filesystems are closed and the device workers and IRQs can still drain.
     unsafe {
-        enter_terminal(filesystems, || {
+        enter_terminal(|| {
             // SAFETY: the terminal guard excludes IRQs and preemption; the
             // caller retains the prepared task and its execution mappings.
             table.install();
@@ -103,29 +72,53 @@ pub unsafe fn enter_uspace(
     }
 }
 
+/// Stops runtime services and invokes `enter` with this CPU's IRQs and
+/// preemption disabled. A shutdown failure or a returning target resets the
+/// machine; the stopped runtime is never resumed.
+///
+/// This currently requires exactly one runtime CPU. Other initialized DMA
+/// subsystems must be added to the shutdown sequence before they can be used
+/// with this capability.
+///
+/// # Safety
+/// The application must have stopped its other tasks and I/O producers, closed
+/// network handles and committed persistent state. `enter` must only transfer
+/// control to an independently owned image; it must not sleep, allocate or use
+/// runtime services. That image must install its own exception/CPU-local state
+/// and stack before enabling interrupts or freeing inherited runtime memory.
+/// A returning entry must preserve the caller's stack, MMU mappings, CPU-local
+/// state and interrupt mask, as required by its calling convention. A kernel
+/// that has replaced that execution context must not return to this caller.
+pub unsafe fn enter(enter: impl FnOnce(ax_hal::boot::ExecutionSnapshot)) -> ! {
+    if cfg!(feature = "uspace") || !supported() {
+        reset_with_error("unsupported runtime handoff configuration");
+    }
+
+    // ArceOS owns the mounts and must finish writeback while block I/O works.
+    #[cfg(feature = "fs")]
+    if let Err(error) = ax_fs_ng::shutdown_filesystems() {
+        reset_with_error(format_args!("filesystem: {error}"));
+    }
+
+    // SAFETY: the configuration check excludes other CPUs and unsupported
+    // devices. The application has stopped its producers and owns the target
+    // under the entry contract above; filesystem shutdown is complete.
+    unsafe { enter_terminal(|| enter(active_execution())) }
+}
+
 /// Quiesces devices and transfers control once. No failure after this point
 /// can return to the caller.
 ///
 /// # Safety
 /// The caller must admit only a single CPU and devices covered by this
-/// shutdown sequence. It must exclude new work from application or user tasks
-/// throughout shutdown. IRQs and kernel workers must remain available to drain
-/// outstanding work. The target and callback must satisfy the execution and
-/// return requirements of [`enter`].
-unsafe fn enter_terminal(
-    #[cfg(feature = "fs")] filesystems: ax_fs_ng::FilesystemShutdown<'_>,
-    enter: impl FnOnce(),
-) -> ! {
+/// shutdown sequence. It must finish its filesystem policy and exclude new
+/// work from application or user tasks throughout shutdown. IRQs and kernel
+/// workers must remain available to drain outstanding device work. The target
+/// and callback must satisfy the execution and return requirements of [`enter`].
+unsafe fn enter_terminal(enter: impl FnOnce()) -> ! {
     #[cfg(feature = "fs")]
-    {
-        // A final journal commit may submit more I/O. Never close block
-        // admission until every filesystem has stopped its producers.
-        if let Err(error) = filesystems.commit() {
-            reset_with_error(format_args!("filesystem: {error}"));
-        }
-        if let Err(error) = ax_block::block::runtime::release_block_irqs_for_passthrough() {
-            reset_with_error(format_args!("block: {error}"));
-        }
+    if let Err(error) = ax_block::block::runtime::release_block_irqs_for_passthrough() {
+        reset_with_error(format_args!("block: {error}"));
     }
     #[cfg(feature = "net")]
     if let Err(error) = ax_net::shutdown_network() {
