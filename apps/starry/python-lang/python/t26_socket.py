@@ -13,6 +13,7 @@ Exit code: 0 iff every check passed.
 import errno
 import socket
 import sys
+import time
 
 FAILS = []
 
@@ -133,6 +134,7 @@ def check_udp():
         rx.settimeout(3)
         tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
+            tx.settimeout(3)
             tx.sendto(b"dgram", ("127.0.0.1", port))
             data, addr = rx.recvfrom(32)
             ok(data == b"dgram", "datagram payload survived")
@@ -150,10 +152,12 @@ def check_socketpair():
         missing("AF_UNIX socketpair unavailable (%s)" % e)
         return
     try:
+        a.settimeout(3)
+        b.settimeout(3)
         a.sendall(b"unix")
-        ok(b.recv(16) == b"unix", "socketpair carries data both ways")
+        ok(_recv_exact(b, 4) == b"unix", "socketpair carries data both ways")
         b.sendall(b"pair")
-        ok(a.recv(16) == b"pair", "socketpair reverse direction works")
+        ok(_recv_exact(a, 4) == b"pair", "socketpair reverse direction works")
     finally:
         a.close()
         b.close()
@@ -171,16 +175,23 @@ def check_recv_timeout():
                 missing("loopback unavailable for timeout test (%s)" % e)
                 return
             raise
-        s.settimeout(0.4)
+        deadline = 0.4
+        s.settimeout(deadline)
+        started = time.monotonic()
         try:
             s.accept()
             ok(False, "accept on a listening socket with no peer times out")
         except socket.timeout:
-            ok(True, "accept on a listening socket with no peer times out")
+            elapsed = time.monotonic() - started
+            # Only Python's timeout contract counts: the deadline must fire
+            # late but within a generous upper bound. A raw EAGAIN is a
+            # kernel gap, never a pass.
+            ok(0.3 <= elapsed <= 3.0,
+               "accept times out by the deadline (elapsed %.2fs)" % elapsed)
         except OSError as e:
-            # Some stacks surface the timeout as EAGAIN instead.
-            ok(e.errno in (errno.EAGAIN, errno.EWOULDBLOCK),
-               "accept on a listening socket with no peer times out")
+            ok(False,
+               "accept raised %s instead of socket.timeout (capability gap)"
+               % e)
     finally:
         s.close()
 

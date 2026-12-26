@@ -61,22 +61,26 @@ def check_setrlimit_roundtrip():
         print("  FAIL NOFILE soft limit too tight to probe safely (capability missing)")
         FAILS.append("NOFILE soft limit too tight to probe safely (capability missing)")
         return
-    # Bounded small limit: at most32, and never above the current soft.
-    target = 32 if soft > 32 else soft // 2
+    # Infinity-safe target: never feed RLIM_INFINITY//2 into setrlimit.
+    if soft == resource.RLIM_INFINITY or soft > 32:
+        target = 32
+    else:
+        target = soft // 2
     kept = []
     try:
         resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
         new_soft, new_hard = resource.getrlimit(resource.RLIMIT_NOFILE)
         ok(new_soft == target and new_hard == hard,
            "setrlimit lowered only the soft limit")
-        # Open until the kernel refuses: EMFILE with soft == target is the
-        # only accepted evidence that the lowered limit is actually live.
+        # Bounded open loop: at most target+1 attempts, and only an EMFILE
+        # refusal counts as evidence that the lowered limit is live.
         emfile = False
-        try:
-            while True:
+        for _ in range(target + 1):
+            try:
                 kept.append(os.open("/dev/null", os.O_RDONLY))
-        except OSError as exc:
-            emfile = exc.errno == errno.EMFILE
+            except OSError as exc:
+                emfile = exc.errno == errno.EMFILE
+                break
         ok(emfile, "opening past the lowered limit fails with EMFILE")
         ok(0 < len(kept) <= target,
            "fd count stays within the bounded lowered limit")
@@ -93,8 +97,9 @@ def check_setrlimit_roundtrip():
             resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
         except OSError:
             pass
-        ok(resource.getrlimit(resource.RLIMIT_NOFILE)[0] == soft,
-           "soft limit restored to the original value")
+        now_soft, now_hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        ok(now_soft == soft and now_hard == hard,
+           "soft and hard limits restored to the original values")
 
 
 def check_getrusage():
