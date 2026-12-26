@@ -249,6 +249,16 @@ impl Termios2 {
         self.termios.c_cc[linux_raw_sys::general::VTIME as usize] = vtime;
         self
     }
+
+    #[cfg(all(test, not(axtest)))]
+    pub(crate) fn with_onlcr(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.termios.c_oflag |= OPOST | ONLCR;
+        } else {
+            self.termios.c_oflag &= !(OPOST | ONLCR);
+        }
+        self
+    }
 }
 
 const BAUD_RATES: &[(speed_t, u32)] = &[

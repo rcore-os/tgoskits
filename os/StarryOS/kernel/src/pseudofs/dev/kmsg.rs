@@ -106,8 +106,15 @@ fn reports_no_readiness_without_read_side_for_test() -> bool {
 
 #[cfg(all(test, not(axtest)))]
 mod tests {
+    use crate::device::DeviceDriver;
+
     #[test]
     fn reports_no_readiness_without_read_side() {
         assert!(super::reports_no_readiness_without_read_side_for_test());
+    }
+
+    #[test]
+    fn kmsg_does_not_opt_into_tty_stream_writer() {
+        assert!(super::Kmsg.stream_writer().is_none());
     }
 }

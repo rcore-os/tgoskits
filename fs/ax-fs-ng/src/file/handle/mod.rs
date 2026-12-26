@@ -22,7 +22,10 @@ use crate::{
 
 mod backend;
 mod data;
-pub use backend::{FileBackend, MAX_PACKET_RECORD, OpenedFileIo};
+pub use backend::{
+    FileBackend, MAX_PACKET_RECORD, OpenedFileIo, StagedWritePolicy, is_staged_stream_flags,
+    write_staged,
+};
 pub use data::{FileDataBinding, FileDataHandle};
 
 /// Provides `std::fs::File`-like interface.
@@ -1615,5 +1618,74 @@ mod tests {
         );
         drop(direct_file);
         assert_eq!(direct_updates.load(Ordering::Relaxed), 0);
+
+        // 5. Out-of-bounds return from a stream backend is rejected as a contract error.
+        let (oob_loc, oob_updates) = make_location();
+        let oob_io = SpyOpenedIo::new(NodeFlags::NON_CACHEABLE | NodeFlags::STREAM, [Ok(99)]);
+        let oob_file =
+            File::new(FileBackend::new_direct(oob_loc), FileFlags::WRITE).bind_opened_io(oob_io);
+        assert_eq!(
+            oob_file.write_stream_once(b"ab"),
+            Err(VfsError::InvalidInput)
+        );
+        drop(oob_file);
+        assert_eq!(oob_updates.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn direct_file_write_preserves_offset_packet_single_shot_and_contract_errors() {
+        let _guard = DROP_METADATA_UPDATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        // 1. Positioned direct file advances offset across multi-chunk and partial writes,
+        //    preserves partial progress on WouldBlock, and propagates non-WouldBlock errors.
+        let loc = MetadataTrackingTestFile::fixture(false).into_location();
+        let io = SpyOpenedIo::new(
+            NodeFlags::NON_CACHEABLE,
+            [Ok(4), Ok(3), Err(VfsError::WouldBlock)],
+        );
+        let file =
+            File::new(FileBackend::new_direct(loc), FileFlags::WRITE).bind_opened_io(io.clone());
+        assert_eq!(file.write(&b"0123456789"[..]).unwrap(), 7);
+        assert_eq!(file.position(), Some(7));
+        assert_eq!(
+            *io.written.lock().unwrap(),
+            alloc::vec![
+                (0, b"0123456789".to_vec()),
+                (4, b"456789".to_vec()),
+                (7, b"789".to_vec()),
+            ]
+        );
+
+        let loc_err = MetadataTrackingTestFile::fixture(false).into_location();
+        let io_err = SpyOpenedIo::new(NodeFlags::NON_CACHEABLE, [Ok(3), Err(VfsError::Io)]);
+        let file_err =
+            File::new(FileBackend::new_direct(loc_err), FileFlags::WRITE).bind_opened_io(io_err);
+        assert!(file_err.write(&b"abcdef"[..]).is_err());
+
+        // Out-of-bounds return on direct write fails with InvalidInput without clamping.
+        let loc_oob = MetadataTrackingTestFile::fixture(false).into_location();
+        let io_oob = SpyOpenedIo::new(NodeFlags::NON_CACHEABLE, [Ok(10)]);
+        let file_oob =
+            File::new(FileBackend::new_direct(loc_oob), FileFlags::WRITE).bind_opened_io(io_oob);
+        assert_eq!(
+            file_oob.write_at(&b"abc"[..], 0),
+            Err(VfsError::InvalidInput)
+        );
+
+        // 2. PACKET file stages the entire record > DEFAULT_BUF_SIZE in a single write_at call.
+        let loc_pkt = MetadataTrackingTestFile::fixture(false).into_location();
+        let payload = alloc::vec![0x5a; ax_io::DEFAULT_BUF_SIZE + 128];
+        let io_pkt = SpyOpenedIo::new(NodeFlags::NON_CACHEABLE | NodeFlags::PACKET, []);
+        let file_pkt = File::new(FileBackend::new_direct(loc_pkt), FileFlags::WRITE)
+            .bind_opened_io(io_pkt.clone());
+        let slice: &[u8] = payload.as_slice();
+        assert_eq!(file_pkt.write(slice).unwrap(), payload.len());
+        assert_eq!(file_pkt.position(), Some(payload.len() as u64));
+        let recorded = io_pkt.written.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, 0);
+        assert_eq!(recorded[0].1.len(), payload.len());
     }
 }

@@ -16,10 +16,7 @@ use super::{
     PtsInstance, Tty,
     terminal::{
         Terminal,
-        ldisc::{
-            ProcessMode, TtyConfig, TtyRead, TtyWrite, output_newline_bytes,
-            translate_output_prefix,
-        },
+        ldisc::{ProcessMode, TtyConfig, TtyRead, TtyWrite, TxWindow},
         packet::PacketModeControl,
         termios::Termios2,
     },
@@ -392,6 +389,36 @@ impl PtyWriter {
     }
 }
 
+struct PtyTxWindow<'a> {
+    producer: &'a mut Prod<Buffer>,
+    room: usize,
+    written: usize,
+}
+
+impl TxWindow for PtyTxWindow<'_> {
+    fn room(&self) -> usize {
+        self.room
+    }
+
+    fn append_exact(&mut self, bytes: &[u8]) {
+        assert!(
+            bytes.len() <= self.room,
+            "PtyTxWindow::append_exact exceeded reserved room"
+        );
+        if bytes.is_empty() {
+            return;
+        }
+        let pushed = write_pty_buffer(self.producer, bytes);
+        assert_eq!(
+            pushed,
+            bytes.len(),
+            "PTY producer failed to accept reserved bytes"
+        );
+        self.room -= pushed;
+        self.written += pushed;
+    }
+}
+
 impl TtyWrite for PtyWriter {
     fn opened(&self) -> crate::StarryResult<()> {
         self.endpoint.link.opening(self.endpoint.master())
@@ -401,43 +428,26 @@ impl TtyWrite for PtyWriter {
         self.endpoint.link.closing(self.endpoint.master());
     }
 
-    fn try_write(&self, buf: &[u8]) -> usize {
-        let written = write_pty_buffer(&mut self.producer.lock(), buf);
+    fn with_tx<R>(&self, f: impl FnOnce(&mut dyn TxWindow) -> R) -> crate::StarryResult<R> {
+        if self.endpoint.slave_peer_gone() {
+            return Err(crate::StarryError::Io);
+        }
+        let (result, written) = {
+            let mut producer = self.producer.lock();
+            let room = producer.vacant_len().min(PTY_BUF_SIZE);
+            let mut window = PtyTxWindow {
+                producer: &mut producer,
+                room,
+                written: 0,
+            };
+            let result = f(&mut window);
+            (result, window.written)
+        };
         if written > 0 {
             // PTY bytes are committed before waking the peer reader.
             unsafe { self.endpoint.peer_readable.wake(IoEvents::IN) };
         }
-        written
-    }
-
-    fn write_user(&self, term: Option<&Termios2>, buf: &[u8]) -> crate::StarryResult<usize> {
-        if self.endpoint.slave_peer_gone() {
-            return Err(crate::StarryError::Io);
-        }
-        if buf.is_empty() {
-            return Ok(0);
-        }
-
-        let (consumed, remaining) = {
-            let mut producer = self.producer.lock();
-            let room = producer.vacant_len();
-            let consumed = translate_output_prefix(term, buf, room, |chunk| {
-                let _ = write_pty_buffer(&mut producer, chunk);
-            });
-            (consumed, producer.vacant_len())
-        };
-
-        if consumed == 0 {
-            return Err(crate::StarryError::WouldBlock);
-        }
-        unsafe { self.endpoint.peer_readable.wake(IoEvents::IN) };
-        if remaining > 0 {
-            // Relay remaining positive TX capacity to the next exclusive waiter
-            // so a short write cannot strand another blocked writer while space
-            // remains available.
-            unsafe { self.endpoint.self_writable.wake(IoEvents::OUT) };
-        }
-        Ok(consumed)
+        Ok(result)
     }
 
     fn poll_write(&self) -> bool {
@@ -453,6 +463,18 @@ impl TtyWrite for PtyWriter {
 
     fn peer_closed(&self) -> bool {
         self.endpoint.peer_closed.load(Ordering::Acquire)
+    }
+
+    fn notify_output_threshold_relaxed(&self) {
+        // Disabling OPOST/ONLCR lowers the atomic newline requirement from
+        // 2 bytes to 1 byte; notify any slave writer waiting for `\r\n`
+        // room regardless of which end ran tcsetattr.
+        let slave_tx = if self.endpoint.master() {
+            &self.endpoint.peer_writable
+        } else {
+            &self.endpoint.self_writable
+        };
+        unsafe { slave_tx.wake(IoEvents::OUT) };
     }
 
     fn discard_output(&self) -> crate::StarryResult<()> {
@@ -505,17 +527,6 @@ impl TtyWrite for PtyWriter {
             // link, buffer or line-discipline lock that the waker can re-enter.
             // Leaving canonical mode must release an already-buffered line.
             unsafe { self.endpoint.peer_readable.wake(IoEvents::IN) };
-        }
-        if output_newline_bytes(new) < output_newline_bytes(old) {
-            // Disabling OPOST/ONLCR lowers the atomic newline requirement from
-            // 2 bytes to 1 byte; notify any slave writer waiting for `\r\n`
-            // room regardless of which end ran tcsetattr.
-            let slave_tx = if self.endpoint.master() {
-                &self.endpoint.peer_writable
-            } else {
-                &self.endpoint.self_writable
-            };
-            unsafe { slave_tx.wake(IoEvents::OUT) };
         }
         let standard_flow = |term: &Termios2| {
             term.has_iflag(IXON)
@@ -635,6 +646,22 @@ fn build_pty_pair_configs() -> (
     };
 
     (master_cfg, slave_cfg, link)
+}
+
+#[cfg(all(test, not(axtest)))]
+pub(super) fn build_pty_pair_configs_for_test() -> (
+    TtyConfig<PtyReader, PtyWriter>,
+    TtyConfig<PtyReader, PtyWriter>,
+    Arc<PtyLink>,
+) {
+    build_pty_pair_configs()
+}
+
+#[cfg(all(test, not(axtest)))]
+impl PtyLink {
+    pub(super) fn set_slave_locked_for_test(&self, locked: bool) {
+        self.set_slave_locked(locked);
+    }
 }
 
 pub(crate) fn create_pty_pair() -> (Arc<PtyDriver>, Arc<PtyDriver>, Arc<PtyLink>) {
