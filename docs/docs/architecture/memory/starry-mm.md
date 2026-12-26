@@ -138,7 +138,7 @@ VMA metadata 使用不可变 root 发布，避免返回跨锁、跨 I/O 存活�
 
 ### 3.2 Mutation receipt
 
-所有 map、unmap、mprotect、mremap、brk、fault、fork 与 THP split 都围绕同一 epoch protocol 发布。operation-specific 代码先验证输入、预留资源、构造 VMA successor 和 PTE/mapping preimage，再在固定 stripe 内 materialize PTE；`MutationGate` 只负责短时间的 epoch 校验与 receipt publication。
+所有 map、unmap、mprotect、mremap、brk、fault、fork 与 THP split 都围绕同一 epoch protocol 发布。operation-specific 代码先验证输入、预留资源、构造 VMA successor 和 PTE/mapping preimage，再由 `PageTableDomain::lock_ranges` 保护页表更新；`MutationGate` 只负责短时间的 epoch 校验与 receipt publication。
 
 ```mermaid
 stateDiagram-v2
@@ -164,7 +164,7 @@ VMA publication、PTE、page rmap 与 page cache 是不同锁层，符合 Linux 
 | --- | --- | --- |
 | outer `AddrSpace` mutex | 组合 successor、preimage 与 syscall 事务 | 把内部引用返回给跨锁 reader |
 | `MutationGate::commit_lock` | 冻结 active CPU、CAS epoch、发布 receipt | PTE walk、文件 I/O、callback |
-| `PteStripeCursor` | bounded PTE read/write；多 stripe 升序获取 | `.await`、VFS、用户 copy、未知 callback |
+| `PteStripeCursor` | 单分区更新或跨分区独占更新 | `.await`、VFS、用户 copy、未知 callback |
 | structure cursor | attach/detach 中间页表节点 | 文件 I/O 与 page-cache lock |
 | `PageObject::mapping_graph` | slot、rmap 与 mapping ref 原子更新 | VMA publication 或 TLB IPI |
 | page-cache index lock | cache identity/index publication | 地址空间回入与阻塞 writeback |
@@ -242,7 +242,9 @@ clean file eviction 先取得 `EvictionLease`，再从 `RmapSet` 撤销所有 PT
 
 ### 5.1 PageTableDomain
 
-`PageTableDomain` 使用 64 个固定 PTE stripe。跨范围操作先计算去重的 stripe id 并按升序获取，source/destination 同时参与的 mremap 也遵循同一顺序；中间页表 attach/detach 另用 structure cursor。
+`PageTableDomain::lock_ranges` 在加锁前合并所有范围涉及的分区，`mremap` 同时计入源和目标。空范围不加锁。只涉及一个分区时，先以读模式取得 `range_gate`，再锁定 64 个分区中的目标分区。不同分区的单区操作可以并行。释放时先解开分区锁，再释放读锁并恢复进入时的中断状态。
+
+大页拆分、跨分区移动等操作需要同时保护多个分区。这时直接以写模式独占本地址空间的 `range_gate`，直到更新或回滚完成。跨区操作会阻塞本地址空间内其他分区的页表更新，持锁数量与覆盖的页数无关。涉及中间页表节点时，先取得结构锁。两条路径都在加锁前选定模式，持锁期间不升级读锁。
 
 `PteStripeCursor` 只证明锁已持有，不返回 `&mut PageTable`。通用页表中的 detached page-table frame token 隐藏物理地址、frame 数量和 allocator，调用方只能在证明 TLB quiescence 后消费 token 执行 `reclaim()`。正常 MM teardown 已由 `RetirePermit` 证明 active CPU 集为空，因此可直接消费 detached token；仍有 TLB obligation 的 mutation 则必须保留在 quarantine。page-table frame 与 data frame 都不会因一个裸地址被提前释放。
 

@@ -22,7 +22,7 @@ use ax_std::os::arceos::{
 
 use crate::{
     mm::{AddrSpace, SharedFutexIdentity, SharedFutexRegion},
-    sync::{LockdepMutexExt, Mutex, RawSpinLock},
+    sync::{Mutex, RawSpinLock},
     task::{ProcessData, UserTaskRef, future::WallClockWaiter, process_memory::ProcessMemoryShare},
     time::{ClockDeadline, ClockSnapshot},
 };
@@ -152,7 +152,10 @@ fn map_park_error(error: scheduler::thread::TaskError) -> FutexAccessError {
     error.into()
 }
 
-fn reserve_waiter_slot<T>(queue: &mut VecDeque<T>, additional: usize) -> Result<(), FutexAccessError> {
+fn reserve_waiter_slot<T>(
+    queue: &mut VecDeque<T>,
+    additional: usize,
+) -> Result<(), FutexAccessError> {
     queue
         .try_reserve(additional)
         .map_err(|_| FutexAccessError::Operation(crate::Errno::ENOMEM))
@@ -462,8 +465,7 @@ impl WaitQueue {
             // completed before this guard is acquired because VecDeque growth
             // may sleep; its bounded allocation failure is reported as
             // ENOMEM instead of entering the publication transaction.
-            let publication =
-                scheduler::thread::current::begin_current_park_with_preempt_guard()
+            let publication = scheduler::thread::current::begin_current_park_with_preempt_guard()
                 .map_err(map_park_error)?;
             if matches!(publication.start(), CurrentParkStart::Notified) {
                 let deadline_expired =
@@ -1081,8 +1083,7 @@ impl ResolvedFutex<'_> {
             // scheduler and domain-queue publication non-preemptible so a
             // same-CPU producer cannot observe the task as parked before its
             // waiter is authoritative.
-            let publication =
-                scheduler::thread::current::begin_current_park_with_preempt_guard()
+            let publication = scheduler::thread::current::begin_current_park_with_preempt_guard()
                 .map_err(map_park_error)?;
             if matches!(publication.start(), CurrentParkStart::Notified) {
                 let deadline_expired = deadline.is_some_and(|deadline| deadline.lag().is_some());

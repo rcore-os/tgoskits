@@ -433,3 +433,27 @@ stat02 2
 statfs02 6
 # statfs03: a path component lacks search permission.
 statfs03 1
+
+# creat01: two modes, each checking truncation, write and read rejection.
+creat01 6
+# getrlimit03: compare legacy and prlimit64 results for each Linux resource.
+getrlimit03 16
+
+# shutdown01: three shutdown operations and three expected send/receive errors.
+shutdown01 6
+
+# futex_cmp_requeue02: two invalid counts and one mismatched comparison.
+futex_cmp_requeue02 3
+
+# timer_gettime01: disarmed timer, invalid timer and invalid output pointer.
+timer_gettime01 3
+
+# timer_delete02: reject an invalid timer id.
+timer_delete02 1
+
+# pipe12: three nonblocking write scenarios and three pipe byte counts.
+pipe12 6
+kcmp02 6
+ioprio_get01 1
+ioprio_set02 3
+ioprio_set03 3

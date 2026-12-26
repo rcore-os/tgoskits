@@ -145,6 +145,8 @@ and prints its own `<NAME>_PASSED` marker.
 
 ### Covered semantics
 
+The former `test-pivot-root` system test was removed; its pivot and old-root detach checks have no selected LTP replacement.
+
 | Test | Kernel area | Marker |
 |------|-------------|--------|
 | `test-mountinfo` | `/proc/<pid>/mountinfo` Linux-compatible format and dynamic mounts | `TEST_MOUNTINFO_PASSED` |
@@ -154,7 +156,6 @@ and prints its own `<NAME>_PASSED` marker.
 | `ltp-syscalls-setns02` | Enter a UTS or IPC namespace through `setns` | `STARRY_SYSTEM_TEST_PASSED` |
 | `test-remount-flags` | `mount(MS_REMOUNT|MS_NOSUID)` reflected in mountinfo options | `TEST_REMOUNT_FLAGS_PASSED` |
 | `ltp-syscalls-mount05` | `mount(MS_BIND)` 的文件和目录绑定 | `STARRY_SYSTEM_TEST_PASSED` |
-| `test-pivot-root` | resolved-location `pivot_root(".", "old")` and old-root detach | `TEST_PIVOT_ROOT_PASSED` |
 | `test-cgroup-ns` | `unshare`/`clone`/`setns` for `CLONE_NEWCGROUP` + `/proc/self/ns/cgroup` | `TEST_CGROUP_NS_PASSED` |
 | `test-max-ns-entries` | All seven `/proc/sys/user/max_*_namespaces` files | `TEST_MAX_NS_ENTRIES_PASSED` |
 | `test-proc-environ` | `/proc/<pid>/environ` NUL-separated envp | `TEST_PROC_ENVIRON_PASSED` |

@@ -116,7 +116,11 @@ export function useJobs(enabled = true) {
       return items.sort((a, b) => b.project.started - a.project.started);
     },
     refetchInterval: (q) =>
-      q.state.data?.some((j) => j.job.phase === "running") ? 500 : 6000,
+      q.state.data?.some((j) => j.job.phase === "running" && !j.streams)
+        ? 500
+        : q.state.data?.some((j) => j.job.phase === "running")
+          ? 1500
+          : 6000,
   });
 }
 export function useLaunch() {
