@@ -39,7 +39,7 @@ fn append_previous(
 ) -> Result<(), HandoffError> {
     use memory_kind::{MMIO, RECLAIMABLE, RESERVED};
     let end = bank.end().ok_or(INVALID)?;
-    let mut covered = 0u64;
+    let mut cursor = bank.start;
     for desc in descriptors {
         let start = desc.physical_start as u64;
         let stop = start
@@ -80,11 +80,16 @@ fn append_previous(
         }
         let lo = start.max(bank.start);
         let hi = stop.min(end);
-        covered = covered.checked_add(hi - lo).ok_or(INVALID)?;
+        // The published map is ordered. No gap or overlap may be hidden by
+        // the target bank replacing this part of the current inventory.
+        if lo != cursor || hi <= lo {
+            return Err(INVALID);
+        }
+        cursor = hi;
         add(record, start, lo, kind)?;
         add(record, hi, stop, kind)?;
     }
-    if covered != bank.len {
+    if cursor != end {
         return Err(INVALID);
     }
     Ok(())
@@ -182,5 +187,44 @@ impl X86WarmHandoff {
             PhysicalRange::new(bank.start + (1 << 20), 1 << 20),
             entry,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use memory_kind::{MMIO, RECLAIMABLE, RESERVED};
+
+    use super::*;
+
+    #[test]
+    fn bank_removes_only_owned_pages_and_defers_both_sides() {
+        let bank = PhysicalRange::new(0x4000, 0x4000);
+        let region = MemoryDescriptor::new_with_range;
+        let mut entries = [
+            region(0x1000..0x2000, MemoryType::Reserved),
+            region(0x2000..0x6000, MemoryType::Free),
+            region(0x6000..0xa000, MemoryType::Free),
+            region(0xa000..0xb000, MemoryType::Mmio),
+        ];
+        let mut record = HandoffRecord::empty();
+        append_previous(&mut record, bank, &entries).unwrap();
+        assert_eq!(record.memory_map_len, 4);
+        for (r, (start, len, kind)) in record.memory_map[..4].iter().zip([
+            (0x1000, 0x1000, RESERVED),
+            (0x2000, 0x2000, RECLAIMABLE),
+            (0x8000, 0x2000, RECLAIMABLE),
+            (0xa000, 0x1000, MMIO),
+        ]) {
+            assert_eq!((r.range.start, r.range.len, r.kind), (start, len, kind));
+        }
+        for (start, kind) in [
+            (0x7000, MemoryType::Free),
+            (0x5000, MemoryType::Free),
+            (0x6000, MemoryType::Reserved),
+            (0x6000, MemoryType::BootData),
+        ] {
+            entries[2] = region(start..0xa000, kind);
+            assert!(append_previous(&mut HandoffRecord::empty(), bank, &entries).is_err());
+        }
     }
 }

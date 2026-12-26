@@ -57,15 +57,8 @@ pub unsafe extern "C" fn x86_64_warm_entry_rust(pointer: *const HandoffRecord, r
         pointer as u64,
         size_of::<HandoffRecord>() as u64,
     );
-    if !reserved(pointer as usize, size_of::<HandoffRecord>())
-        && !(record.pending_transition(storage)
-            && map.regions[..map.len].iter().any(|r| {
-                r.kind == memory_kind::RECLAIMABLE
-                    && r.range.start <= storage.start
-                    && r.range.end() >= storage.end()
-            }))
-    {
-        reject("record is not reserved");
+    if !record.transition_storage(&map, storage) {
+        reject("record is not protected through takeover");
     }
     // SAFETY: the loader guarantees mapped, readable retained firmware pages,
     // and `reserved` restricts both tables to the original RESERVED ranges.

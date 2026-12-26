@@ -1,6 +1,7 @@
 //! Prepare the last, allocation-free step of a single-CPU x86 handoff.
 use super::{
     HandoffError,
+    memory::BootMap,
     protocol::{HandoffRecord, memory_kind},
 };
 use crate::boot_resources::PhysicalRange;
@@ -16,21 +17,27 @@ pub struct X86WarmHandoff {
 }
 
 impl HandoffRecord {
-    // An explicit pending range can hold the temporary record and stack.
-    // Never infer that permission from a projected KImage/BootData range.
-    pub(crate) fn pending_transition(&self, range: PhysicalRange) -> bool {
-        self.memory_map
+    // The original record must grant temporary use explicitly. The receiver
+    // projection alone cannot distinguish this from retired image pages.
+    pub(crate) fn transition_storage(&self, map: &BootMap, range: PhysicalRange) -> bool {
+        if !range.valid() || range.overlaps(self.caller_image) {
+            return false;
+        }
+        let covers = |r: &super::protocol::MemoryRegion| {
+            r.range.start <= range.start && r.range.end() >= range.end()
+        };
+        let explicit = self
+            .memory_map
             .get(..self.memory_map_len as usize)
-            .is_some_and(|regions| {
-                regions.iter().any(|r| {
-                    r.kind == memory_kind::RECLAIMABLE
-                        && r.range.start <= range.start
-                        && range
-                            .end()
-                            .zip(r.range.end())
-                            .is_some_and(|(end, limit)| end <= limit)
-                })
-            })
+            .is_some_and(|rs| {
+                rs.iter()
+                    .any(|r| r.kind == memory_kind::RECLAIMABLE && covers(r))
+            });
+        map.regions[..map.len].iter().any(|r| {
+            covers(r)
+                && (r.kind == memory_kind::RESERVED
+                    || (explicit && r.kind == memory_kind::RECLAIMABLE))
+        })
     }
 }
 
@@ -73,19 +80,17 @@ impl X86WarmHandoff {
         // Projection coalesces adjacent reservations. It never creates or
         // reassigns RESERVED, whose map entries may start at physical zero.
         let map = record.receiver_map(&[])?;
-        for (range, temporary) in [(info, true), (rsdp, false), (stack, true)] {
-            let pending = temporary && record.pending_transition(range);
-            if !range.valid()
-                || range.overlaps(record.caller_image)
-                || !map.regions[..map.len].iter().any(|r| {
-                    (r.kind == memory_kind::RESERVED
-                        || (pending && r.kind == memory_kind::RECLAIMABLE))
-                        && r.range.start <= range.start
-                        && r.range.end() >= range.end()
-                })
-            {
-                return Err(HandoffError::InvalidTarget);
-            }
+        if !record.transition_storage(&map, info)
+            || !record.transition_storage(&map, stack)
+            || !rsdp.valid()
+            || rsdp.overlaps(record.caller_image)
+            || !map.regions[..map.len].iter().any(|r| {
+                r.kind == memory_kind::RESERVED
+                    && r.range.start <= rsdp.start
+                    && r.range.end() >= rsdp.end()
+            })
+        {
+            return Err(HandoffError::InvalidTarget);
         }
         Ok(Self {
             entry: entry as usize,
@@ -169,5 +174,24 @@ mod tests {
         let plan = check(0x1000, 0x9000, 0x20000, 0x40150).unwrap();
         assert_eq!((plan.entry, plan.stack_top), (0x40150, 0x20000));
         assert_eq!((plan.record, plan.rsdp), (0x1000, 0x9000));
+
+        // The stack and record may use temporary pages, but ACPI never can.
+        record.memory_map[0] = region(0x10000, 0x10000, memory_kind::RECLAIMABLE);
+        record.memory_map[1] = region(0x1000, 0x7000, memory_kind::RECLAIMABLE);
+        record.memory_map[2] = region(0x8000, 0x8000, memory_kind::RESERVED);
+        let prepare = |r: &HandoffRecord, rsdp| {
+            X86WarmHandoff::prepare(
+                r,
+                0x1000,
+                rsdp,
+                PhysicalRange::new(0x10000, 0x10000),
+                0x40150,
+            )
+        };
+        assert!(prepare(&record, 0x9000).is_ok());
+        assert!(prepare(&record, 0x7000).is_err());
+        // KIMAGE also projects to RECLAIMABLE but is not a transition lease.
+        record.memory_map[1].kind = memory_kind::KIMAGE;
+        assert!(prepare(&record, 0x9000).is_err());
     }
 }

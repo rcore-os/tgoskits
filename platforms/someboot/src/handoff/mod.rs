@@ -4,7 +4,11 @@
 //! loaders with `efi-handoff`.
 use crate::boot_resources::{PhysicalRange, ResourceError};
 
-#[cfg(all(feature = "x86_64-elf", target_arch = "x86_64", target_os = "none"))]
+#[cfg(all(
+    feature = "x86_64-elf",
+    target_arch = "x86_64",
+    any(test, target_os = "none")
+))]
 mod bank;
 #[cfg(all(target_arch = "x86_64", not(target_os = "uefi")))]
 mod x86_64;
