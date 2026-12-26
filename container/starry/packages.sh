@@ -8,7 +8,7 @@ repo=$PWD/apk/$apk_arch
 mirror=https://dl-cdn.alpinelinux.org/alpine/v3.23/main/$apk_arch
 mkdir -p "$repo"
 echo "$PWD/apk" > repositories
-curl -fsSL --connect-timeout 12 --max-time 60 --retry 4 "$mirror/APKINDEX.tar.gz" -o "$repo/APKINDEX.tar.gz"
+curl -fsSL --connect-timeout 12 --max-time 240 --retry 4 "$mirror/APKINDEX.tar.gz" -o "$repo/APKINDEX.tar.gz"
 packages=(curl e2fsprogs)
 if [[ $arch == x86_64 ]]; then packages+=(linux-headers); fi
 apk=("qemu-$arch" -L "$root" "$root/sbin/apk" --root "$root"
@@ -18,6 +18,6 @@ test -s packages.txt
 while read -r path; do
     [[ $path == "$repo/"*.apk && $path != *..* ]]
     echo "${path##*/}"
-done < packages.txt | xargs -r -P 4 -n 1 sh -ec 'curl -fsSL --connect-timeout 12 --max-time 60 --retry 4 "$1/$3" -o "$2/$3"' _ "$mirror" "$repo"
+done < packages.txt | xargs -r -P 4 -n 1 sh -ec 'curl -fsSL --connect-timeout 12 --max-time 240 --retry 4 "$1/$3" -o "$2/$3"' _ "$mirror" "$repo"
 "${apk[@]}" verify "$repo"/*.apk
 rm -f packages.txt repositories

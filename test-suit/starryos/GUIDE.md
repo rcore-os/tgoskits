@@ -178,12 +178,13 @@ STARRY_SYSTEM_TEST_SUMMARY: total=1 passed=1 failed=0 elapsed_s=0.012
 原内存策略 native 用例已退出；固定 LTP 构建未启用 NUMA 支持，
 当前没有相应的正式 LTP 覆盖。处置及验证边界见迁移账本。
 
-`qemu/system/ltp-syscalls` 使用 rootfs 中固定的 Linux Test Project
+`qemu/standard/system/ltp/ltp-syscalls` 使用根文件系统中的 Linux Test Project
 `20260529`（上游 commit `3a64d78f58bdceba93ed321e91215fb969a047ed`）。
-该目录不会复制 LTP 测试逻辑：`cases.txt` 中每个 testcase 会生成一个独立 wrapper，
-wrapper 在 guest 内依次确认 `/opt/ltp/Version`、`runtest/syscalls` 的唯一条目和对应
-可执行文件，然后原样运行上游命令并传播退出码；即使 LTP 返回 0，wrapper 也会检查
-输出并拒绝 `TCONF`、`TBROK`、`TFAIL`，并且至少出现一项 `TPASS`。
+进入 LTP 阶段时，系统测试程序核对一次 `/opt/ltp/Version`，扫描一次
+`runtest/syscalls`，为本次选中的每项测试记录唯一的非空命令。缺项、重复或版本不符均会使本批次失败。
+每项测试仍由独立脚本检查可执行文件，按 `STARRY_LTP_COMMAND` 传入的参数执行并传播退出码。
+脚本回放输出时同时检查结果。即使上游返回 0，出现 `TCONF`、`TBROK`、`TFAIL` 或缺少
+`TPASS` 也会失败。
 `minimum-passes.txt` 保存从固定上游源码核实的完成数量契约；例如 `execve03` 必须完成
 六个 errno 用例，不能把“前四项通过后进程被错误替换、随后退出 0”当成成功。
 `CMakeLists.txt` 把该门槛写入每个 wrapper，兼容新旧 LTP 输出中 `TPASS` 的空格差异。
