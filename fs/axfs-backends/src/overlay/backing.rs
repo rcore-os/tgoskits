@@ -211,7 +211,7 @@ impl LowerAliasState {
 /// `Mountpoint`, or `InodeOwner` strong references, and is unaffected by
 /// visible renames, parent directory moves, visible upper unlinks, or cache
 /// eviction.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct PrivateBackingLocator {
     pub(super) work_name: Arc<str>,
     pub(super) upper_key: NativeInode,
@@ -269,18 +269,17 @@ impl OverlayIdentity {
     }
 
     fn install_private_backing(&self, fs: &OverlayFs, locator: PrivateBackingLocator) {
-        let work_name = locator.work_name.clone();
-        let installed = {
+        let registered = {
             let mut state = self.state.lock_irqsave();
             if state.private_backing.is_none() && !state.retired {
-                state.private_backing = Some(locator);
-                true
+                state.private_backing = Some(locator.clone());
+                Some(locator)
             } else {
-                false
+                None
             }
         };
-        if installed {
-            fs.register_private_backing(work_name);
+        if let Some(locator) = registered {
+            fs.register_private_backing(locator);
         }
     }
 

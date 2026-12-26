@@ -20,8 +20,8 @@ use ax_fs_ng::file::{File, FileBackend, FileDataHandle, FileFlags, OpenOptions};
 use ax_sync::RawSpinLock;
 use axfs_ng_vfs::{
     DeviceId, DirEntry, Filesystem, FilesystemId, FilesystemMountLease, FilesystemOps, InodeId,
-    Location, MountConfigContext, MountParameter, MountRequest, NamespaceWrite, NodeType, StatFs,
-    VfsDomain, VfsError, VfsResult, WeakDirEntry, tree::dummy_stat_fs,
+    Location, MountConfigContext, MountParameter, MountRequest, NamespaceAccess, NamespaceWrite,
+    NodeType, StatFs, VfsDomain, VfsError, VfsResult, WeakDirEntry, tree::dummy_stat_fs,
 };
 
 mod backing;
@@ -217,6 +217,8 @@ fn new_overlayfs(domain: &Arc<VfsDomain>, mut options: OverlayOptions) -> VfsRes
             fault: ax_sync::Mutex::new(None),
             #[cfg(all(test, feature = "host-test"))]
             identity_rejected_drop_hook: ax_sync::Mutex::new(None),
+            #[cfg(all(test, feature = "host-test"))]
+            private_backing_remove_fault: ax_sync::Mutex::new(None),
         });
         let root = OverlayDir::entry(
             fs.clone(),
@@ -332,6 +334,12 @@ fn open_data_backing(file: &File, overlay: &OverlayFile, direct: bool) -> VfsRes
         .into_file()
 }
 
+#[cfg(all(test, feature = "host-test"))]
+enum PrivateBackingRemoveFault {
+    Lookup(VfsError),
+    Unlink(VfsError),
+}
+
 struct OverlayFs {
     domain: Arc<VfsDomain>,
     id: FilesystemId,
@@ -341,11 +349,13 @@ struct OverlayFs {
     next_inode: AtomicU64,
     owners: InodeOwners,
     identities: IdentityRegistry,
-    private_backings: ax_sync::Mutex<BTreeSet<Arc<str>>>,
+    private_backings: ax_sync::Mutex<BTreeSet<PrivateBackingLocator>>,
     #[cfg(all(test, feature = "host-test"))]
     fault: ax_sync::Mutex<Option<tests::RenameHook>>,
     #[cfg(all(test, feature = "host-test"))]
     identity_rejected_drop_hook: ax_sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(all(test, feature = "host-test"))]
+    private_backing_remove_fault: ax_sync::Mutex<Option<PrivateBackingRemoveFault>>,
 }
 
 impl OverlayFs {
@@ -354,74 +364,126 @@ impl OverlayFs {
             .notify_inode_retired(self.id, InodeId::new(inode));
     }
 
-    pub(super) fn register_private_backing(&self, work_name: Arc<str>) {
-        self.private_backings.lock().insert(work_name);
+    pub(super) fn register_private_backing(&self, locator: PrivateBackingLocator) {
+        self.private_backings.lock().insert(locator);
     }
 
+    fn lookup_private_backing(
+        &self,
+        access: NamespaceAccess<'_>,
+        work: &Location,
+        name: &str,
+    ) -> VfsResult<Option<Location>> {
+        #[cfg(all(test, feature = "host-test"))]
+        if let Some(err) = self.take_private_backing_lookup_fault() {
+            return Err(err);
+        }
+        lookup_native(access, work, name)
+    }
+
+    fn unlink_private_backing_in(
+        &self,
+        txn: &mut NamespaceWrite<'_>,
+        work: &Location,
+        name: &str,
+    ) -> VfsResult<()> {
+        #[cfg(all(test, feature = "host-test"))]
+        if let Some(err) = self.take_private_backing_unlink_fault() {
+            return Err(err);
+        }
+        work.unlink_in(txn, name, false).status
+    }
+
+    /// Verifies and removes an overlay-owned private backing link inside `txn`.
+    ///
+    /// Both normal retirement and unmount cleanup share this identity check:
+    /// the entry in `work_dir` is unlinked only when its current `NativeInode`
+    /// still matches `locator.upper_key`. The registration is removed only
+    /// once the entry is confirmed unlinked, already absent, or replaced by a
+    /// different object; temporary lookup/unlink errors leave the locator
+    /// registered so unmount cleanup can retry. No filesystem operations run
+    /// while holding `self.private_backings`.
     pub(super) fn remove_private_backing_in(
         &self,
         txn: &mut NamespaceWrite<'_>,
         locator: &PrivateBackingLocator,
     ) {
-        self.private_backings.lock().remove(&locator.work_name);
         let Some(work) = self.work_dir.as_ref() else {
+            self.private_backings.lock().remove(locator);
             return;
         };
-        match lookup_native(txn.access(), work, &locator.work_name) {
+        let resolved = match self.lookup_private_backing(txn.access(), work, &locator.work_name) {
             Ok(Some(found)) => {
                 let matches = NativeInode::of(&found, true) == locator.upper_key;
                 txn.access().defer_drop(found);
-                if matches {
-                    let outcome = work.unlink_in(txn, &locator.work_name, false);
-                    if let Err(error) = outcome.status
-                        && error != VfsError::NotFound
-                    {
-                        log::warn!(
-                            "cannot remove overlay private backing {}: {error:?}",
-                            locator.work_name
-                        );
+                if !matches {
+                    true
+                } else {
+                    match self.unlink_private_backing_in(txn, work, &locator.work_name) {
+                        Ok(()) | Err(VfsError::NotFound) => true,
+                        Err(error) => {
+                            log::warn!(
+                                "cannot remove overlay private backing {}: {error:?}",
+                                locator.work_name
+                            );
+                            false
+                        }
                     }
                 }
             }
-            Ok(None) => {}
+            Ok(None) | Err(VfsError::NotFound) => true,
             Err(error) => {
                 log::warn!(
                     "cannot inspect overlay private backing {}: {error:?}",
                     locator.work_name
                 );
+                false
             }
+        };
+        if resolved {
+            self.private_backings.lock().remove(locator);
         }
     }
 
     pub(super) fn cleanup_private_backings(&self) {
-        let names: Vec<Arc<str>> = {
-            let mut set = self.private_backings.lock();
-            core::mem::take(&mut *set).into_iter().collect()
-        };
-        if names.is_empty() {
+        let locators: Vec<PrivateBackingLocator> =
+            self.private_backings.lock().iter().cloned().collect();
+        if locators.is_empty() {
             return;
         }
-        let Some(work) = self.work_dir.as_ref() else {
-            return;
-        };
-        let mut txn = self.domain.write_namespace();
-        for name in names {
-            match lookup_native(txn.access(), work, &name) {
-                Ok(Some(found)) => {
-                    txn.access().defer_drop(found);
-                    let outcome = work.unlink_in(&mut txn, &name, false);
-                    if let Err(error) = outcome.status
-                        && error != VfsError::NotFound
-                    {
-                        log::warn!("cannot cleanup overlay private backing {name}: {error:?}");
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    log::warn!("cannot lookup overlay private backing {name}: {error:?}");
-                }
+        if self.work_dir.is_none() {
+            let mut registered = self.private_backings.lock();
+            for locator in &locators {
+                registered.remove(locator);
             }
+            return;
         }
+        let mut txn = self.domain.write_namespace();
+        for locator in &locators {
+            self.remove_private_backing_in(&mut txn, locator);
+        }
+    }
+
+    #[cfg(all(test, feature = "host-test"))]
+    fn take_private_backing_lookup_fault(&self) -> Option<VfsError> {
+        let mut guard = self.private_backing_remove_fault.lock();
+        if matches!(*guard, Some(PrivateBackingRemoveFault::Lookup(_)))
+            && let Some(PrivateBackingRemoveFault::Lookup(err)) = guard.take()
+        {
+            return Some(err);
+        }
+        None
+    }
+
+    #[cfg(all(test, feature = "host-test"))]
+    fn take_private_backing_unlink_fault(&self) -> Option<VfsError> {
+        let mut guard = self.private_backing_remove_fault.lock();
+        if matches!(*guard, Some(PrivateBackingRemoveFault::Unlink(_)))
+            && let Some(PrivateBackingRemoveFault::Unlink(err)) = guard.take()
+        {
+            return Some(err);
+        }
+        None
     }
 
     #[cfg(all(test, feature = "host-test"))]
