@@ -34,6 +34,7 @@ features = ["hv", "tls"]
 [features]
 efi = ["someboot/efi", "someboot/boot-resources"]
 efi-handoff = ["efi", "someboot/efi-handoff"]
+esp32p4-clic = ["ax-cpu/esp32p4-clic"]
 hv = ["mmu", "someboot/hv"]
 mmu = ["someboot/mmu"]
 thead-mae = ["someboot/thead-mae"]
@@ -56,7 +57,7 @@ page-table-generic = {workspace = true}
 rdif-intc.workspace = true
 rdif-serial.workspace = true
 rdif-msi.workspace = true
-rdrive = {workspace = true}
+rdrive = { workspace = true, default-features = false }
 someboot = {workspace = true}
 somehal-macros = {workspace = true}
 thiserror = {workspace = true}
@@ -75,6 +76,9 @@ ax-riscv-plic = { workspace = true }
 riscv-aia-driver.workspace = true
 riscv.workspace = true
 sbi-rt = { workspace = true, features = ["legacy"] }
+
+[target.'cfg(not(target_arch = "riscv32"))'.dependencies]
+rdrive = { workspace = true, features = ["acpi"] }
 
 [target.'cfg(target_arch = "loongarch64")'.dependencies]
 loongArch64 = "0.2"

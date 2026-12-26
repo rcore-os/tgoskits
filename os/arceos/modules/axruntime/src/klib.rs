@@ -170,10 +170,10 @@ unsafe impl NonCacheableDmaOwner for NonCacheableLeaseOwner {
 
 impl_trait! {
     impl Klib for KlibImpl {
-        /// Map a physical region by delegating to the memory manager (`axmm`).
+        /// Map a physical region for device access.
         ///
-        /// This function forwards the request to `ax_mm::iomap` and returns the
-        /// resulting virtual address wrapped in a `KlibResult`.
+        /// Without paging, only mappings explicitly supplied by the platform
+        /// are usable; generic mappings require a page-table-backed mapper.
         fn mem_iomap(addr: PhysAddr, size: usize) -> KlibResult<VirtAddr> {
             #[cfg(all(feature = "host-test", not(target_os = "none")))]
             if let Some(result) = try_host_iomap(addr, size) {
@@ -185,8 +185,15 @@ impl_trait! {
             }
             #[cfg(not(feature = "paging"))]
             {
-                let _ = (addr, size);
-                Err(KlibError::Unsupported)
+                if size == 0 || addr.as_usize().checked_add(size).is_none() {
+                    return Err(KlibError::InvalidInput);
+                }
+                match ax_hal::mem::prepare_iomap(addr, size, ax_hal::mem::IomapAttrs::DEVICE) {
+                    Ok(ax_hal::mem::IomapDecision::Mapped(vaddr)) => Ok(vaddr),
+                    Ok(ax_hal::mem::IomapDecision::UseGeneric(_))
+                    | Err(ax_hal::mem::IomapError::Unsupported) => Err(KlibError::Unsupported),
+                    Err(ax_hal::mem::IomapError::InvalidInput) => Err(KlibError::InvalidInput),
+                }
             }
         }
 

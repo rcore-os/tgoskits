@@ -25,6 +25,7 @@ tls = ["context"]
 uspace = ["context", "exception-table", "dep:bytemuck"]
 riscv-thead-mae = []
 riscv-sstc = []
+esp32p4-clic = []
 
 [dependencies]
 thiserror = { workspace = true, optional = true }

@@ -5,12 +5,10 @@ use log::info;
 use rdif_serial::SerialAddress;
 #[cfg(target_arch = "x86_64")]
 use rdrive::probe::acpi::AcpiResourceAddress;
+#[cfg(not(target_arch = "riscv32"))]
+use rdrive::probe::acpi::{AcpiId, AcpiInfo, AcpiSerialAddressSpace, ProbeAcpi};
 use rdrive::{
-    probe::{
-        OnProbeError,
-        acpi::{AcpiId, AcpiInfo, AcpiSerialAddressSpace, ProbeAcpi},
-        fdt::FdtInfo,
-    },
+    probe::{OnProbeError, fdt::FdtInfo},
     register::ProbeFdt,
 };
 use some_serial::ns16550::{
@@ -20,14 +18,16 @@ use some_serial::ns16550::{
 
 #[cfg(target_arch = "x86_64")]
 use super::BindingIrq;
-use super::{
-    PlatformSerialDevice, ProbedUart, acpi_serial_device_info, erase_uart, serial_device_info,
-};
+#[cfg(not(target_arch = "riscv32"))]
+use super::acpi_serial_device_info;
+use super::{PlatformSerialDevice, ProbedUart, erase_uart, serial_device_info};
 
 const STANDARD_COMPATIBLES: &[&str] = &["snps,dw-apb-uart", "ns16550a", "ns16550"];
 const XSCALE_COMPATIBLES: &[&str] = &["spacemit,k1-uart", "spacemit,k3-uart", "intel,xscale-uart"];
 
+#[cfg(not(target_arch = "riscv32"))]
 const ACPI_NS16550_CLOCK: u32 = 1_843_200;
+#[cfg(not(target_arch = "riscv32"))]
 const ACPI_NS16550_REG_WIDTH: usize = 1;
 #[cfg(target_arch = "x86_64")]
 const LEGACY_COM1_PORT: u16 = 0x3f8;
@@ -43,6 +43,7 @@ model_register!(
             compatibles: STANDARD_COMPATIBLES,
             on_probe: probe_standard
         },
+        #[cfg(not(target_arch = "riscv32"))]
         ProbeKind::Acpi {
             ids: &[
                 AcpiId {
@@ -235,99 +236,13 @@ fn probe_uart(probe: ProbeFdt<'_>, model: UartModel) -> Result<(), OnProbeError>
     Ok(())
 }
 
-fn uart_layout(
-    variant: UartVariant,
-    shift: Option<u32>,
-    width: Option<u32>,
-) -> Result<MmioLayout, OnProbeError> {
-    let layout = match (variant, shift, width) {
-        // Preserve the previous spacing shorthand for standard nodes that
-        // only provide reg-io-width. An explicit shift always wins for spacing.
-        (UartVariant::Standard, None, Some(width)) => {
-            MmioLayout::new(width as usize, width as usize)
-        }
-        _ => variant.mmio_layout(shift, width),
-    };
-    layout.map_err(|error| OnProbeError::other(format!("invalid NS16550 layout: {error}")))
-}
-
-fn uart_property(node: &Node, name: &str) -> Result<Option<u32>, OnProbeError> {
-    node.get_property(name)
-        .map(|property| {
-            property.get_u32().ok_or_else(|| {
-                OnProbeError::other(format!("invalid UART {name}: expected one cell"))
-            })
-        })
-        .transpose()
-}
-
-fn validate_uart_byte_order(node: &Node, access_width: u32) -> Result<(), OnProbeError> {
-    let foreign_order = if cfg!(target_endian = "little") {
-        "big-endian"
-    } else {
-        "little-endian"
-    };
-    // Byte accesses are independent of endianness. Wider backends use native MMIO.
-    if access_width > 1 && node.get_property(foreign_order).is_some() {
-        return Err(OnProbeError::Unsupported(
-            "non-native NS16550 register byte order",
-        ));
-    }
-    Ok(())
-}
-
-fn uart_clock_rate(info: &FdtInfo<'_>, model: UartModel) -> Result<u32, OnProbeError> {
-    let node = info.node.as_node();
-    if let Some(rate) = uart_property(node, "clock-frequency")?.filter(|rate| *rate != 0) {
-        return Ok(rate);
-    }
-    if let Some(clock) = info.find_optional_clock_line_by_name("core")? {
-        match clock.rate() {
-            Ok(rate) if rate != 0 => {
-                return u32::try_from(rate)
-                    .map_err(|_| OnProbeError::other("UART clock rate exceeds u32"));
-            }
-            Ok(_) => {}
-            Err(error) => log::warn!("failed to read UART core clock rate: {error}"),
-        }
-    }
-    let clocks = info.clocks()?;
-    let core = clocks
-        .iter()
-        .find(|clock| clock.name.as_deref() == Some("core"))
-        .or_else(|| match clocks.as_slice() {
-            [clock] if clock.name.is_none() => Some(clock),
-            _ => None,
-        });
-    let fixed = core
-        .filter(|clock| clock.cells == 0)
-        .and_then(|clock| info.get_by_phandle(clock.phandle))
-        .map(|provider| provider.as_node())
-        .filter(|node| node.compatibles().any(|name| name == "fixed-clock"));
-    if let Some(provider) = fixed
-        && let Some(rate) = uart_property(provider, "clock-frequency")?.filter(|rate| *rate != 0)
-    {
-        return Ok(rate);
-    }
-    Ok(match model {
-        UartModel::Standard => 24_000_000,
-        UartModel::XScale => 0, // Keep the firmware divisor when the rate is unknown.
-        UartModel::DwApb
-            if node
-                .compatibles()
-                .any(|name| name == "rockchip,rk3588-uart") =>
-        {
-            RK3588_UART_CLOCK
-        }
-        UartModel::DwApb => SG2002_UART_CLOCK,
-    })
-}
-
+#[cfg(not(target_arch = "riscv32"))]
 struct AcpiSerialResource {
     serial: ProbedUart,
     address: SerialAddress,
 }
 
+#[cfg(not(target_arch = "riscv32"))]
 fn probe_acpi(probe: ProbeAcpi<'_>) -> Result<(), OnProbeError> {
     let info = probe.info();
 
@@ -374,11 +289,15 @@ fn acpi_io_serial(info: &AcpiInfo<'_>) -> Result<Option<AcpiSerialResource>, OnP
     }))
 }
 
-#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+#[cfg(all(
+    not(target_arch = "riscv32"),
+    not(any(target_arch = "x86", target_arch = "x86_64"))
+))]
 fn acpi_io_serial(_info: &AcpiInfo<'_>) -> Result<Option<AcpiSerialResource>, OnProbeError> {
     Ok(None)
 }
 
+#[cfg(not(target_arch = "riscv32"))]
 fn acpi_mmio_serial(info: &AcpiInfo<'_>) -> Result<AcpiSerialResource, OnProbeError> {
     let range = info.memory_ranges().first().ok_or_else(|| {
         OnProbeError::other(format!(

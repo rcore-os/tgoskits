@@ -41,15 +41,16 @@ impl PowerIf for PowerImpl {
 #[cfg(feature = "smp")]
 fn start_secondary_cpu(cpu_id: usize) -> Result<(), CpuOnError> {
     let startup = somehal::power::start_secondary_cpu(cpu_id)?;
-    let start = somehal::timer::ticks();
-    let timeout_ticks = somehal::timer::freq().saturating_mul(CPU_ALIVE_TIMEOUT_SECONDS);
+    let start = somehal::timer::ticks64();
+    let timeout_ticks =
+        (somehal::timer::freq() as u64).saturating_mul(CPU_ALIVE_TIMEOUT_SECONDS as u64);
 
     loop {
         match startup.status() {
             SecondaryCpuStartupStatus::Alive => return startup.release(),
             SecondaryCpuStartupStatus::WaitingForAlive => {}
         }
-        if somehal::timer::ticks().wrapping_sub(start) >= timeout_ticks {
+        if somehal::timer::ticks64().wrapping_sub(start) >= timeout_ticks {
             return Err(CpuOnError::AliveTimeout {
                 logical_cpu: startup.logical_cpu(),
                 hardware_id: startup.hardware_id(),

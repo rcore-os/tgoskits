@@ -32,12 +32,12 @@ mod types;
 mod workspace;
 
 pub(crate) use arch::{
-    CrossCompileSpec, LinuxQemuSpec, arch_for_target_checked, arch_spec_for_target,
-    cross_compile_spec_for_arch_checked, default_rootfs_image_for_arch,
+    ARCEOS_RISCV32_TARGET, CrossCompileSpec, LinuxQemuSpec, arch_for_target_checked,
+    arch_spec_for_target, cross_compile_spec_for_arch_checked, default_rootfs_image_for_arch,
     linux_qemu_spec_for_arch_checked, resolve_arceos_arch_and_target,
     resolve_axvisor_arch_and_target, resolve_starry_arch_and_target,
     starry_arch_for_target_checked, starry_target_for_arch_checked, supported_arches,
-    supported_targets, validate_supported_target,
+    supported_targets, validate_arceos_target, validate_supported_target,
 };
 pub(crate) use resolve::snapshot_path_value;
 pub(crate) use snapshot::{export_config_only, export_config_with_snapshot};

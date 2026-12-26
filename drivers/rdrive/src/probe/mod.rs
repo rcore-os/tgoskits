@@ -7,6 +7,7 @@ use core::error::Error;
 use fdt_raw::FdtError;
 
 /// ACPI table discovery, AML resource evaluation, and IRQ routing.
+#[cfg(feature = "acpi")]
 pub mod acpi;
 /// Flattened device tree discovery and clock, reset, and power resources.
 pub mod fdt;

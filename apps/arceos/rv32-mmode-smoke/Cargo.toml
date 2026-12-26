@@ -1,0 +1,17 @@
+[package]
+name = "arceos-rv32-mmode-smoke"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[features]
+sched-proof = []
+
+[dependencies]
+ax-std = { workspace = true, default-features = false }
+ax-alloc = { workspace = true, features = ["global-allocator"] }
+
+[target.'cfg(target_arch = "riscv32")'.dependencies]
+ax-sync = { workspace = true, features = ["rv32-single-hart"] }
+ax-task = { workspace = true, features = ["rv32-single-hart"] }
+ax-plat = { workspace = true, features = ["rv32-single-hart"] }

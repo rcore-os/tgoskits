@@ -69,11 +69,13 @@ pub enum Platform {
         addr: NonNull<u8>,
     },
     /// Discovers devices from ACPI tables with an AML interpreter.
+    #[cfg(feature = "acpi")]
     Acpi(
         /// Root descriptor for locating and mapping ACPI tables.
         probe::acpi::AcpiRoot,
     ),
     /// Discovers devices from ACPI tables without loading AML.
+    #[cfg(feature = "acpi")]
     AcpiWithoutAml(
         /// Root descriptor for locating and mapping ACPI tables.
         probe::acpi::AcpiRoot,
@@ -93,11 +95,13 @@ pub enum PlatformSource {
         NonNull<u8>,
     ),
     /// Discovers devices from ACPI tables with an AML interpreter.
+    #[cfg(feature = "acpi")]
     Acpi(
         /// Root descriptor for locating and mapping ACPI tables.
         probe::acpi::AcpiRoot,
     ),
     /// Discovers devices from ACPI tables without loading AML.
+    #[cfg(feature = "acpi")]
     AcpiWithoutAml(
         /// Root descriptor for locating and mapping ACPI tables.
         probe::acpi::AcpiRoot,
@@ -141,7 +145,9 @@ pub fn init(platform: Platform) -> Result<(), DriverError> {
     match platform {
         Platform::Static => init_sources(&[PlatformSource::Static])?,
         Platform::Fdt { addr } => init_sources(&[PlatformSource::Fdt(addr)])?,
+        #[cfg(feature = "acpi")]
         Platform::Acpi(root) => init_sources(&[PlatformSource::Acpi(root)])?,
+        #[cfg(feature = "acpi")]
         Platform::AcpiWithoutAml(root) => init_sources(&[PlatformSource::AcpiWithoutAml(root)])?,
     }
     Ok(())
@@ -161,6 +167,7 @@ pub fn init_sources(sources: &[PlatformSource]) -> Result<(), DriverError> {
         match source {
             PlatformSource::Static => {}
             PlatformSource::Fdt(addr) => probe::fdt::check_addr(*addr)?,
+            #[cfg(feature = "acpi")]
             PlatformSource::Acpi(root) | PlatformSource::AcpiWithoutAml(root) => {
                 probe::acpi::check_root(*root)?
             }
@@ -171,7 +178,9 @@ pub fn init_sources(sources: &[PlatformSource]) -> Result<(), DriverError> {
         match source {
             PlatformSource::Static => probe::static_::init()?,
             PlatformSource::Fdt(addr) => probe::fdt::init(*addr)?,
+            #[cfg(feature = "acpi")]
             PlatformSource::Acpi(root) => probe::acpi::init(*root)?,
+            #[cfg(feature = "acpi")]
             PlatformSource::AcpiWithoutAml(root) => probe::acpi::init_without_aml(*root)?,
         }
     }
@@ -284,6 +293,7 @@ fn probe_priority_group(
         stop_if_fail,
     )?;
 
+    #[cfg(feature = "acpi")]
     for one in registers {
         probe_backend(one, probe::acpi::try_probe_register(one), stop_if_fail)?;
     }
@@ -402,6 +412,7 @@ pub fn note_fdt_device_path(path: &str, device_id: DeviceId) -> bool {
 ///
 /// Returns `None` when ACPI discovery is not initialized or the path has not
 /// been populated by a successful probe.
+#[cfg(feature = "acpi")]
 pub fn acpi_path_to_device_id(path: &str) -> Option<DeviceId> {
     probe::acpi::try_system().and_then(|system| system.path_to_device_id(path))
 }
@@ -410,6 +421,7 @@ pub fn acpi_path_to_device_id(path: &str) -> Option<DeviceId> {
 ///
 /// Returns `None` when ACPI discovery is not initialized or no registered
 /// device owns the address.
+#[cfg(feature = "acpi")]
 pub fn acpi_resource_address_to_device_id(
     address: probe::acpi::AcpiResourceAddress,
 ) -> Option<DeviceId> {
@@ -420,6 +432,7 @@ pub fn acpi_resource_address_to_device_id(
 ///
 /// Returns `None` when ACPI discovery is unavailable, the table is absent, or
 /// no populated ACPI device matches the console.
+#[cfg(feature = "acpi")]
 pub fn acpi_spcr_console_device_id() -> Option<DeviceId> {
     probe::acpi::spcr_console_device_id()
 }

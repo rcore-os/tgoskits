@@ -131,6 +131,9 @@ const SUPPORTED_TARGET_VALUES: &str = "x86_64-unknown-none, aarch64-unknown-none
                                        riscv64gc-unknown-none-elf, \
                                        loongarch64-unknown-none-softfloat";
 
+/// ArceOS-only target used for the initial RV32 M-mode bring-up.
+pub(crate) const ARCEOS_RISCV32_TARGET: &str = "riscv32imac-unknown-none-elf";
+
 pub(crate) fn supported_arches() -> Vec<&'static str> {
     ARCH_SPECS.iter().map(|spec| spec.arch).collect()
 }
@@ -201,6 +204,21 @@ pub(crate) fn resolve_arceos_arch_and_target(
     arch: Option<String>,
     target: Option<String>,
 ) -> anyhow::Result<(String, String)> {
+    match (arch.as_deref(), target.as_deref()) {
+        (Some("riscv32"), None) | (None, Some(ARCEOS_RISCV32_TARGET)) => {
+            return Ok(("riscv32".to_string(), ARCEOS_RISCV32_TARGET.to_string()));
+        }
+        (Some("riscv32"), Some(ARCEOS_RISCV32_TARGET)) => {
+            return Ok(("riscv32".to_string(), ARCEOS_RISCV32_TARGET.to_string()));
+        }
+        (Some("riscv32"), Some(target)) => {
+            anyhow::bail!(
+                "ArceOS arch `riscv32` maps to target `{ARCEOS_RISCV32_TARGET}`, but got \
+                 `{target}`"
+            );
+        }
+        _ => {}
+    }
     resolve_arch_and_target(
         arch,
         target,
@@ -208,6 +226,14 @@ pub(crate) fn resolve_arceos_arch_and_target(
         DEFAULT_ARCEOS_TARGET,
         "ArceOS",
     )
+}
+
+pub(crate) fn validate_arceos_target(target: &str) -> anyhow::Result<&'static str> {
+    if target == ARCEOS_RISCV32_TARGET {
+        Ok("riscv32")
+    } else {
+        arch_for_target_checked_impl(target, "ArceOS")
+    }
 }
 
 pub(crate) fn resolve_axvisor_arch_and_target(

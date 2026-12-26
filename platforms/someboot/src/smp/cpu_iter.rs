@@ -2,6 +2,7 @@ use crate::{ArchTrait, arch::Arch};
 
 #[derive(Clone)]
 enum CpuIdIterState {
+    #[cfg(not(target_arch = "riscv32"))]
     Acpi(CpuIdOrder),
     Fdt(CpuIdOrder),
     BootOnly(usize),
@@ -23,7 +24,11 @@ impl CpuIdIter {
     }
 
     pub(super) fn for_boot_hart(hart_id: usize) -> Self {
-        Self::from_sources(hart_id, crate::acpi::cpu_id_list(), crate::fdt::cpu_id_list)
+        #[cfg(not(target_arch = "riscv32"))]
+        let acpi_cpu_ids = crate::acpi::cpu_id_list();
+        #[cfg(target_arch = "riscv32")]
+        let acpi_cpu_ids = None::<core::iter::Empty<usize>>;
+        Self::from_sources(hart_id, acpi_cpu_ids, crate::fdt::cpu_id_list)
     }
 
     fn from_sources<FdtIds: Iterator<Item = usize>>(
@@ -31,6 +36,9 @@ impl CpuIdIter {
         acpi_cpu_ids: Option<impl Iterator<Item = usize>>,
         fdt_cpu_ids: impl FnOnce() -> Option<FdtIds>,
     ) -> Self {
+        #[cfg(target_arch = "riscv32")]
+        let _ = acpi_cpu_ids;
+        #[cfg(not(target_arch = "riscv32"))]
         let state = if let Some(cpu_ids) = acpi_cpu_ids
             && let Some(order) = CpuIdOrder::new(cpu_ids, boot_cpu_id)
         {
@@ -41,6 +49,14 @@ impl CpuIdIter {
             CpuIdIterState::Fdt(order)
         } else {
             CpuIdIterState::BootOnly(boot_cpu_id)
+        };
+        #[cfg(target_arch = "riscv32")]
+        let state = if let Some(cpu_ids) = fdt_cpu_ids()
+            && let Some(order) = CpuIdOrder::new(cpu_ids, boot_cpu_id)
+        {
+            CpuIdIterState::Fdt(order)
+        } else {
+            CpuIdIterState::Default
         };
         Self { state }
     }
@@ -65,6 +81,7 @@ impl Iterator for CpuIdIter {
 
     fn next(&mut self) -> Option<Self::Item> {
         let next_cpu_id = match &mut self.state {
+            #[cfg(not(target_arch = "riscv32"))]
             CpuIdIterState::Acpi(order) => {
                 crate::acpi::cpu_id_list().and_then(|cpu_ids| order.next(cpu_ids))
             }

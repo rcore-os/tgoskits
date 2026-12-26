@@ -49,6 +49,15 @@ features = ["boot-resources"]
 
 [features]
 efi = ["dep:efi-boot", "dep:uefi", "dep:uefi-raw"]
+esp32p4-ram-early = []
+esp32p4-runtime-entry = ["esp32p4-ram-early"]
+esp32p4-runtime-init = ["esp32p4-ram-early"]
+esp32p4-ram-loader = ["esp32p4-ram-early"]
+esp32p4-ram-trampoline = ["esp32p4-ram-early"]
+esp32p4-timer-test = ["esp32p4-ram-early"]
+esp32p4-psram-test = ["esp32p4-ram-early"]
+esp32p4-psram-loader = ["esp32p4-ram-early"]
+esp32p4-flash-loader = ["esp32p4-ram-early"]
 boot-resources = []
 test-fixtures = []
 efi-handoff = ["efi", "boot-resources"]
@@ -76,7 +85,6 @@ log.workspace = true
 [target.'cfg(not(target_os = "uefi"))'.dependencies]
 ax-cpu.workspace = true
 trait-ffi.workspace = true
-acpi.workspace = true
 anyhow = { workspace = true, default-features = false }
 arrayvec = { version = "0.7", default-features = false }
 bit_field.workspace = true
@@ -119,6 +127,9 @@ efi-boot = { workspace = true, optional = true }
 sbi-rt = { workspace = true, features = ["legacy"] }
 uefi = { workspace = true, optional = true }
 uefi-raw = { workspace = true, optional = true }
+
+[target.'cfg(all(not(target_arch = "riscv32"), not(target_os = "uefi")))'.dependencies]
+acpi.workspace = true
 
 [target.'cfg(target_os = "uefi")'.dependencies]
 efi-boot = { workspace = true, features = ["alloc"] }

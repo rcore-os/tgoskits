@@ -1,6 +1,11 @@
 //! Physical scheduler timer and IPI event delivery.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(target_arch = "riscv32"))]
+use core::sync::atomic::AtomicU64;
+use core::sync::atomic::Ordering;
+
+#[cfg(target_arch = "riscv32")]
+use ax_sync::atomic::AtomicU64;
 
 const TASK_CLOCK_EVENT_IRQ_BUDGET: usize = 64;
 

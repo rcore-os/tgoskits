@@ -29,7 +29,12 @@ impl ArceosConfig {
     /// Validate a fully selected configuration without reading process state.
     pub fn validate(&self) -> Result<(), ConfigError> {
         <Self as crate::build::BuildConfiguration>::validate_input(self)?;
-        crate::build::validate_config_target(&self.common)?;
+        let target = self.common.target.as_deref().ok_or_else(|| {
+            crate::build::invalid_config_value("target", "<unspecified>", "a resolved build target")
+        })?;
+        crate::context::validate_arceos_target(target).map_err(|_| {
+            crate::build::invalid_config_value("target", target, "a supported ArceOS build target")
+        })?;
         if self.app_c.is_none() && self.package.as_deref().is_none_or(str::is_empty) {
             return Err(crate::build::invalid_config_value(
                 "package",

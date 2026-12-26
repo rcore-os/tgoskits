@@ -29,21 +29,18 @@ typedef int64_t intmax_t;
 #define UINT32_MAX (0xffffffffu)
 #define UINT64_MAX (0xffffffffffffffffu)
 
-#define INTPTR_MIN  INT64_MIN
-#define INTPTR_MAX  INT64_MAX
-#define UINTPTR_MAX UINT64_MAX
-
-/* *
- * Pointers and addresses are 32 bits long.
- * We use pointer types to represent addresses,
- * uintptr_t to represent the numerical values of addresses.
- * */
 #if __riscv_xlen == 64 || defined(__x86_64__) || defined(__aarch64__) || defined(__loongarch__)
 typedef int64_t intptr_t;
 typedef uint64_t uintptr_t;
+#define INTPTR_MIN  INT64_MIN
+#define INTPTR_MAX  INT64_MAX
+#define UINTPTR_MAX UINT64_MAX
 #elif __riscv_xlen == 32 || defined(__i386__)
 typedef int32_t intptr_t;
 typedef uint32_t uintptr_t;
+#define INTPTR_MIN  INT32_MIN
+#define INTPTR_MAX  INT32_MAX
+#define UINTPTR_MAX UINT32_MAX
 #endif
 
 typedef uint8_t uint_fast8_t;
@@ -61,6 +58,6 @@ typedef uint64_t uint_fast64_t;
 #define UINTMAX_C(c) c##ULL
 #endif
 
-#define SIZE_MAX UINT64_MAX
+#define SIZE_MAX UINTPTR_MAX
 
 #endif // __STDINT_H__

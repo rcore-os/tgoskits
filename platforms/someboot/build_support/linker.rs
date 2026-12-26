@@ -3,6 +3,7 @@ pub enum LinkerArch {
     Aarch64,
     Loongarch64,
     X86_64,
+    Riscv32,
     Riscv64,
 }
 
@@ -178,7 +179,26 @@ const RISCV64_REPLACEMENTS: &[(&str, &str)] = &[
     ("${discard_dynamic_extra}", ""),
 ];
 
+const RISCV32_REPLACEMENTS: &[(&str, &str)] = &[
+    ("${text_output}", ""),
+    ("${rodata_extra}", "*(.srodata .srodata.*)"),
+    ("${data_extra}", ""),
+    ("${cpu_local_arch_symbols}", ""),
+    ("${post_tdata_sections}", ""),
+    ("${edata_align}", ""),
+    ("${bss_start_before_tbss}", ""),
+    ("${bss_start_after_tbss}", "__bss_start = .;"),
+    ("${pre_sbss_align}", ""),
+    ("${sbss_extra}", "*(.sbss.*)"),
+    ("${bss_output}", ""),
+    ("${cpu_stack_align}", ". = ALIGN(PAGE_SIZE);"),
+];
+
 pub fn render_linker_script(arch: LinkerArch, config: LinkerConfig) -> String {
+    assert!(
+        arch != LinkerArch::Riscv32 || !config.kernel_tls,
+        "riscv32 linker layout does not support kernel TLS"
+    );
     let template = arch.template();
     let mut script = template.content.to_string();
 
@@ -212,6 +232,7 @@ pub fn source_paths() -> Vec<&'static str> {
         LinkerArch::Aarch64.template().path,
         LinkerArch::Loongarch64.template().path,
         LinkerArch::X86_64.template().path,
+        LinkerArch::Riscv32.template().path,
         LinkerArch::Riscv64.template().path,
     ];
     paths.extend(FRAGMENTS.iter().map(|(path, ..)| *path));
@@ -228,7 +249,7 @@ impl LinkerArch {
         match self {
             Self::Aarch64 | Self::Loongarch64 => "\ttls PT_TLS FLAGS(4);\t/* R__ */",
             Self::X86_64 => "    tls PT_TLS FLAGS(4);",
-            Self::Riscv64 => "",
+            Self::Riscv32 | Self::Riscv64 => "",
         }
     }
 
@@ -248,6 +269,11 @@ impl LinkerArch {
                 path: "src/arch/x86_64/link.ld",
                 content: include_str!("../src/arch/x86_64/link.ld"),
                 replacements: X86_64_REPLACEMENTS,
+            },
+            LinkerArch::Riscv32 => LinkerTemplate {
+                path: "src/arch/riscv32/link.ld",
+                content: include_str!("../src/arch/riscv32/link.ld"),
+                replacements: RISCV32_REPLACEMENTS,
             },
             LinkerArch::Riscv64 => LinkerTemplate {
                 path: "src/arch/riscv64/link.ld",

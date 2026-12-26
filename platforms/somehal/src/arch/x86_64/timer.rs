@@ -6,7 +6,7 @@
 
 use core::{num::NonZeroU64, time::Duration};
 
-pub use someboot::timer::{CounterStability, ticks};
+pub use someboot::timer::{CounterStability, ticks, ticks64};
 use x86_apic_driver::{X86LocalApic, local_apic::cpu_has_tsc_deadline};
 
 use super::lapic::{

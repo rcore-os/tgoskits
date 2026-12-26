@@ -64,12 +64,14 @@ pub use host_initramfs::{
 pub use page_table_generic::{PagingError, PagingResult};
 pub use platform::platform_name;
 pub use setup::KernelOp;
+#[cfg(not(target_arch = "riscv32"))]
+pub use someboot::rsdp_addr_phys;
 pub use someboot::{
     InitramfsRange, boot_entropy,
     boot_resources::PhysicalRange,
     bootargs, entry, fdt_addr, fdt_addr_phys,
     handoff::{ExecutionSnapshot, HandoffError},
-    mem, rsdp_addr_phys, smp,
+    mem, smp,
 };
 /// Declares the callback that continues secondary CPU startup in the kernel.
 ///
