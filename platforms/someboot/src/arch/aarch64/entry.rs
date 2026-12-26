@@ -1,23 +1,35 @@
 use core::{arch::naked_asm, mem::offset_of};
 
+use crate::kernel_image::{
+    MACHINE_AARCH64, NOTE_DESC_SIZE, NOTE_FLAG_HOT_ENTRY, NOTE_MAGIC, NOTE_NAME_LEN, NOTE_TYPE,
+    NOTE_VERSION, RECORD_ABI,
+};
+
 core::arch::global_asm!(
     r#"
     .section .kexec.note,"a",@note
     .p2align 2
-    .word 9
-    .word 24
-    .word 0x53544B58
+    .word {note_name_len}
+    .word {note_desc_size}
+    .word {note_type}
     .asciz "Someboot"
     .p2align 2
-    .word 0x4B455843
-    .short 1
-    .short 24
-    .short 183
-    .short 1
+    .word {note_magic}
+    .short {note_version}
+    .short {note_desc_size}
+    .short {machine}
+    .short {note_flag}
     .quad _kexec_entry_offset
-    .word 1
-    .word 0
-    "#
+    .word {record_abi}
+    "#,
+    note_name_len = const NOTE_NAME_LEN,
+    note_desc_size = const NOTE_DESC_SIZE,
+    note_type = const NOTE_TYPE,
+    note_magic = const NOTE_MAGIC,
+    note_version = const NOTE_VERSION,
+    machine = const MACHINE_AARCH64,
+    note_flag = const NOTE_FLAG_HOT_ENTRY,
+    record_abi = const RECORD_ABI,
 );
 
 use aarch64_cpu::registers::{CurrentEL, Readable};

@@ -203,15 +203,6 @@ pub fn cpu_id_list() -> Option<impl Iterator<Item = usize>> {
     Some(cpu_id_list_from_fdt(fdt_base()?))
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-pub(crate) fn has_single_boot_cpu() -> bool {
-    let Some(fdt) = fdt_base() else { return false };
-    let mut cpus = cpu_nodes_from_fdt(fdt);
-    cpus.next()
-        .is_some_and(|cpu| cpu.reg().and_then(|mut regs| regs.next()).is_some())
-        && cpus.next().is_none()
-}
-
 /// Returns the platform model name from the FDT root node.
 ///
 /// The `model` property is preferred; if it is absent, the first `compatible`
@@ -446,20 +437,4 @@ pub fn has_compatible(compatible: &str) -> bool {
         fdt.all_nodes()
             .any(|node| node.compatibles().any(|candidate| candidate == compatible))
     })
-}
-
-/// Returns the first PCI host bridge's ECAM address and size.
-pub fn pci_ecam() -> Option<(usize, usize)> {
-    let fdt = fdt_base()?;
-    let mut host_bridges = fdt
-        .all_nodes()
-        .filter(|node| node.find_property_str("device_type") == Some("pci"));
-    let node = host_bridges.next()?;
-    if host_bridges.next().is_some() {
-        return None;
-    }
-    let reg = node.reg()?.next()?;
-    let address = usize::try_from(reg.address).ok()?;
-    let size = usize::try_from(reg.size?).ok()?;
-    (address != 0 && size != 0).then_some((address, size))
 }

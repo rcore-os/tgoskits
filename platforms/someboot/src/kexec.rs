@@ -52,8 +52,11 @@ pub const WINDOW_ALIGN: usize = 4096;
 pub const RECORD_MAGIC: u64 = 0x5342_4B45_5845_4331; // "SBKEXEC1"
 /// Version of the handoff record wire format.
 pub const RECORD_VERSION: u32 = 1;
-/// Version of the [`KexecBootInfo`] handoff ABI.
-pub const RECORD_ABI: u32 = 1;
+/// Note and record ABI constants owned by the kernel-image contract.
+pub use crate::kernel_image::{
+    MACHINE_AARCH64, MACHINE_RISCV64, NOTE_DESC_SIZE, NOTE_FLAG_HOT_ENTRY, NOTE_MAGIC, NOTE_NAME,
+    NOTE_NAME_LEN, NOTE_TYPE, NOTE_VERSION, RECORD_ABI,
+};
 
 const HEADER_SIZE: usize = 104;
 const MAP_ENTRY_SIZE: usize = 24;
@@ -67,24 +70,8 @@ pub const MAX_RECLAIM_RANGES: usize = 32;
 /// syscall.
 pub const MAX_CMDLINE: usize = 4095;
 
-/// Wire values shared with ELF note consumers.
-pub const NOTE_NAME: &[u8] = b"Someboot\0";
 /// The link-time load base; hot relocations convert `r_offset` with it.
 pub const VM_LOAD_ADDRESS: usize = crate::consts::VM_LOAD_ADDRESS;
-/// ELF note type for the Someboot hot-entry declaration.
-pub const NOTE_TYPE: u32 = 0x5354_4B58;
-/// Version encoded in the Someboot hot-entry ELF note.
-pub const NOTE_VERSION: u16 = 1;
-/// Size of the payload in the Someboot hot-entry ELF note.
-pub const NOTE_DESC_SIZE: u16 = 24;
-/// Magic value in the Someboot hot-entry ELF note payload.
-pub const NOTE_MAGIC: u32 = 0x4B45_5843;
-/// Flag marking a hot-entry declaration in the Someboot ELF note.
-pub const NOTE_FLAG_HOT_ENTRY: u16 = 1;
-/// ELF machine identifier for AArch64.
-pub const MACHINE_AARCH64: u16 = 183;
-/// ELF machine identifier for RISC-V64.
-pub const MACHINE_RISCV64: u16 = 243;
 
 /// Memory descriptor kinds in [`KexecBootInfo::map`].
 pub mod map_kind {
@@ -608,16 +595,6 @@ pub fn cmdline() -> Option<&'static str> {
     record().and_then(|record| record.cmdline().ok())
 }
 
-/// Returns the physical range of the initramfs inherited from the previous kernel.
-pub fn initrd() -> PhysicalRange {
-    record().map_or(PhysicalRange::new(0, 0), |record| record.initrd)
-}
-
-/// Returns the physical range of the FDT saved for this kernel.
-pub fn fdt() -> PhysicalRange {
-    record().map_or(PhysicalRange::new(0, 0), |record| record.fdt)
-}
-
 /// Physical range of the currently running image (including BSS).
 pub fn current_image_range() -> core::ops::Range<usize> {
     record().map_or_else(crate::mem::kimage_range, |record| {
@@ -630,50 +607,6 @@ pub fn current_fdt_range() -> Option<PhysicalRange> {
     let start = crate::fdt_addr_phys()? as u64;
     let len = crate::fdt::fdt_base()?.header().totalsize as u64;
     Some(PhysicalRange::new(start, len))
-}
-
-/// Checks the direct-boot facts visible to a guest, not the emulator's identity.
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-pub fn direct_virt_profile() -> bool {
-    let efi = crate::firmware_system_table().is_some();
-    let single_cpu = crate::fdt::has_single_boot_cpu();
-    let Some(tree) = crate::fdt::fdt_base() else {
-        return false;
-    };
-    let Some(root) = tree.find_by_path("/") else {
-        return false;
-    };
-    // QEMU virt advertises root `compatible = "riscv-virtio"` and keeps the
-    // `riscv-virtio,qemu` spelling in `model` (the banner/platform name).
-    // Accept both so the check follows the compatible property, not the model.
-    let machines: &[&str] = cfg_select! {
-        target_arch = "aarch64" => &["linux,dummy-virt"],
-        target_arch = "riscv64" => &["riscv-virtio,qemu", "riscv-virtio"],
-    };
-    let gic_supported = !cfg!(target_arch = "aarch64")
-        || (crate::fdt::has_compatible("arm,cortex-a15-gic")
-            && !crate::fdt::has_compatible("arm,gic-v3"));
-    !efi && single_cpu && gic_supported && root.compatibles().any(|kind| machines.contains(&kind))
-}
-
-/// Returns each virtio-mmio resource, including invalid declarations as `None`.
-pub fn virtio_mmio_registers() -> Option<impl Iterator<Item = Option<(usize, usize)>>> {
-    let tree = crate::fdt::fdt_base()?;
-    Some(tree.all_nodes().filter_map(|node| {
-        node.compatibles()
-            .any(|name| name == "virtio,mmio")
-            .then(|| {
-                let mut regs = node.reg()?;
-                let reg = regs.next()?;
-                if regs.next().is_some() {
-                    return None;
-                }
-                Some((
-                    usize::try_from(reg.address).ok()?,
-                    usize::try_from(reg.size?).ok()?,
-                ))
-            })
-    }))
 }
 
 fn memory_type(kind: u32) -> MemoryType {

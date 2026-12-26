@@ -1,23 +1,35 @@
 use core::{arch::naked_asm, mem::offset_of};
 
+use crate::kernel_image::{
+    MACHINE_RISCV64, NOTE_DESC_SIZE, NOTE_FLAG_HOT_ENTRY, NOTE_MAGIC, NOTE_NAME_LEN, NOTE_TYPE,
+    NOTE_VERSION, RECORD_ABI,
+};
+
 core::arch::global_asm!(
     r#"
     .section .kexec.note,"a",@note
     .p2align 2
-    .word 9
-    .word 24
-    .word 0x53544B58
+    .word {note_name_len}
+    .word {note_desc_size}
+    .word {note_type}
     .asciz "Someboot"
     .p2align 2
-    .word 0x4B455843
-    .short 1
-    .short 24
-    .short 243
-    .short 1
+    .word {note_magic}
+    .short {note_version}
+    .short {note_desc_size}
+    .short {machine}
+    .short {note_flag}
     .quad _kexec_entry_offset
-    .word 1
-    .word 0
-    "#
+    .word {record_abi}
+    "#,
+    note_name_len = const NOTE_NAME_LEN,
+    note_desc_size = const NOTE_DESC_SIZE,
+    note_type = const NOTE_TYPE,
+    note_magic = const NOTE_MAGIC,
+    note_version = const NOTE_VERSION,
+    machine = const MACHINE_RISCV64,
+    note_flag = const NOTE_FLAG_HOT_ENTRY,
+    record_abi = const RECORD_ABI,
 );
 
 use crate::{entry::PrimaryCpuInitInfo, smp::PerCpuMeta};
@@ -147,6 +159,12 @@ pub unsafe extern "C" fn _kexec_entry() -> ! {
         "sfence.vma zero, zero",
         "mv s0, a0",
         "mv s1, a1",
+        // Establish gp before the stack `lla`: without `norelax` the stack
+        // address may otherwise be relaxed to a gp-relative access first.
+        ".option push",
+        ".option norelax",
+        "lla gp, __global_pointer$",
+        ".option pop",
         // Install the same stack-resident CPU boot record the cold entry uses;
         // someboot's early identity and trap paths read it from sscratch.
         "lla sp, __cpu0_stack_top",
@@ -168,10 +186,6 @@ pub unsafe extern "C" fn _kexec_entry() -> ! {
         "li t0, 0x2000",
         "csrs sstatus, t0",
         "csrw fcsr, zero",
-        ".option push",
-        ".option norelax",
-        "lla gp, __global_pointer$",
-        ".option pop",
         // Clear BSS before the physical relocation pass: RELATIVE targets in
         // BSS must not be zeroed after the relocations write them. The bounds
         // arrive via PC-relative `lla` (resolved at link time): the GOT slots

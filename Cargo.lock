@@ -389,8 +389,11 @@ name = "arceos-helloworld"
 version = "0.1.0"
 dependencies = [
  "ax-alloc",
+ "ax-cpu",
  "ax-fs-ng",
  "ax-hal",
+ "ax-mm",
+ "ax-runtime",
  "ax-std",
  "some-serial",
  "someboot",
@@ -578,6 +581,16 @@ name = "arceos-vm-shell"
 version = "0.1.0"
 dependencies = [
  "ax-std",
+]
+
+[[package]]
+name = "arceos-warm-target"
+version = "0.1.0"
+dependencies = [
+ "ax-hal",
+ "ax-runtime",
+ "ax-std",
+ "someboot",
 ]
 
 [[package]]

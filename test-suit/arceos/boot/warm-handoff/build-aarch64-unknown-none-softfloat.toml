@@ -1,0 +1,7 @@
+package = "arceos-helloworld"
+features = ["warm-loader"]
+log = "Info"
+target = "aarch64-unknown-none-softfloat"
+max_cpu_num = 1
+to_bin = true
+env = { WARM_ELF = "test-suit/arceos/boot/warm-handoff/warm-target-aarch64.elf" }

@@ -78,6 +78,7 @@ pub(crate) async fn prepare_resolved_qemu_cases(
     } in cases
     {
         files.materialize()?;
+        run_case_host_prebuild(&case, &request.arch)?;
         let mut qemu = arceos
             .load_qemu_config(&request, &cargo)
             .await?
@@ -129,6 +130,27 @@ pub(crate) async fn prepare_resolved_qemu_cases(
         });
     }
     Ok(prepared)
+}
+
+fn run_case_host_prebuild(case: &ArceosQemuCase, arch: &str) -> anyhow::Result<()> {
+    let case_dir = &case.case.case_dir;
+    let script = case_dir.join("host-prebuild.sh");
+    if !script.is_file() {
+        return Ok(());
+    }
+    let status = std::process::Command::new("bash")
+        .arg(&script)
+        .current_dir(case_dir)
+        .env("AXBUILD_ARCH", arch)
+        .env("AXBUILD_CASE_DIR", case_dir)
+        .status()
+        .with_context(|| format!("failed to run {}", script.display()))?;
+    anyhow::ensure!(
+        status.success(),
+        "host prebuild for `{}` failed",
+        case.case.display_name
+    );
+    Ok(())
 }
 
 fn add_cargo_feature(cargo: &mut Cargo, feature: &str) {
