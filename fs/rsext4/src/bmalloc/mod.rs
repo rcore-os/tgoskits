@@ -22,6 +22,7 @@ pub use block::{BlockAlloc, BlockAllocator};
 pub(crate) use error::map_bitmap_error;
 pub use inode::{InodeAlloc, InodeAllocator};
 
+#[cfg_attr(feature = "verus", verus_verify)]
 fn overflow_error() -> Ext4Error {
     Ext4Error::overflow()
 }
@@ -124,11 +125,53 @@ impl fmt::Display for BGIndex {
 }
 
 /// Absolute physical block number in the filesystem.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "verus", verus_verify)]
-pub struct AbsoluteBN(u64);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AbsoluteBN(pub(crate) u64);
+
+#[cfg_attr(feature = "verus", verus_verify)]
+impl AbsoluteBN {
+    /// Creates a verified internal value from its raw encoding.
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret => ensures
+            #[verifier::proof_note("absolute_bn_checked_add")]
+            crate::verification::absolute_bn_constructed(ret, raw)
+        )
+    )]
+    pub(crate) const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    /// Adds `delta` after proving the raw addition stays in `u64`.
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(
+            ret => ensures
+                #[verifier::proof_note("absolute_bn_checked_add")]
+                crate::verification::absolute_bn_checked_add(self, delta, ret)
+        )
+    )]
+    pub(crate) fn checked_add_inner(self, delta: u32) -> Ext4Result<Self> {
+        match self.0.checked_add(u64::from(delta)) {
+            Some(raw) => Ok(Self(raw)),
+            None => Err(overflow_error()),
+        }
+    }
+}
 
 impl AbsoluteBN {
+    /// Returns a block number offset by `delta` blocks.
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret => ensures
+            #[verifier::proof_note("absolute_bn_checked_add")]
+            crate::verification::absolute_bn_checked_add(self, delta, ret)
+        )
+    )]
+    pub fn checked_add(self, delta: u32) -> Ext4Result<Self> {
+        self.checked_add_inner(delta)
+    }
     /// Converts this block number into `usize`.
     pub fn as_usize(self) -> Ext4Result<usize> {
         usize::try_from(self.0).map_err(|_| overflow_error())
@@ -137,14 +180,6 @@ impl AbsoluteBN {
     /// Converts this block number into `u32`, failing on overflow.
     pub fn to_u32(self) -> Ext4Result<u32> {
         u32::try_from(self.0).map_err(|_| overflow_error())
-    }
-
-    /// Returns a block number offset by `delta` blocks.
-    pub fn checked_add(self, delta: u32) -> Ext4Result<Self> {
-        self.0
-            .checked_add(u64::from(delta))
-            .map(Self)
-            .ok_or_else(overflow_error)
     }
 
     /// Returns a block number offset by `delta` blocks.
@@ -175,6 +210,19 @@ impl AbsoluteBN {
     }
 }
 
+#[cfg(feature = "verus")]
+verus! {
+    /// Equal raw block numbers denote the same absolute block number.
+    pub proof fn lemma_absolute_bn_raw_ext_equal(a: AbsoluteBN, b: AbsoluteBN)
+        requires
+            a.raw_spec() == b.raw_spec(),
+        ensures
+            a == b,
+    {
+        assert(a.0 == b.0);
+    }
+}
+
 #[cfg_attr(feature = "verus", verus_verify)]
 impl AbsoluteBN {
     /// Creates a new absolute block number.
@@ -183,7 +231,7 @@ impl AbsoluteBN {
         verus_spec(ret => ensures ret.raw_spec() == raw)
     )]
     pub const fn new(raw: u64) -> AbsoluteBN {
-        AbsoluteBN(raw)
+        Self::from_raw(raw)
     }
 
     /// Returns the underlying raw value.
@@ -195,7 +243,6 @@ impl AbsoluteBN {
         self.0
     }
 }
-
 impl From<u32> for AbsoluteBN {
     fn from(value: u32) -> Self {
         Self(u64::from(value))

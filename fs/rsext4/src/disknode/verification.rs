@@ -60,4 +60,148 @@ pub proof fn extent_records_decode_reads_only_twelve_bytes(
     assert(le_u32_at(record, 8) == le_u32_at(longer, 8));
 }
 
+/// Concrete codec boundary theorem corresponding to the ext4 15-bit length
+/// format: `0x8000` is initialized 32768, higher values are unwritten 1..=32767.
+pub proof fn extent_len_codec_matches_boundaries()
+    ensures
+        crate::verification::decode_extent_len(0u16) == 0u32,
+        crate::verification::decode_extent_len(0x8000u16) == 32768u32,
+        crate::verification::decode_extent_len(0x8001u16) == 1u32,
+        crate::verification::decode_extent_len(0xffffu16) == 32767u32,
+        crate::verification::extent_raw_is_unwritten(0x8000u16) == false,
+        crate::verification::extent_raw_is_unwritten(0x8001u16) == true,
+        crate::verification::encode_len_result(32768u32, false, Some(0x8000u16)),
+        crate::verification::encode_len_result(32767u32, true, Some(0xffffu16)),
+        crate::verification::encode_len_result(32768u32, true, None),
+{
+    witness_raw_zero_decodes_zero();
+    witness_decode_initialized_max();
+    witness_decode_unwritten_one();
+    witness_decode_unwritten_max();
+    witness_unwritten_flag_boundary();
+    witness_encode_initialized_max();
+    witness_encode_unwritten_max();
+    witness_encode_unwritten_over_max_rejected();
+}
+
+pub proof fn witness_raw_zero_decodes_zero()
+    ensures
+        crate::verification::decode_extent_len(0u16) == 0u32,
+{
+    assert(crate::verification::decode_extent_len(0u16) == 0u32) by (compute_only);
+}
+
+pub proof fn witness_decode_initialized_max()
+    ensures
+        crate::verification::decode_extent_len(0x8000u16) == 32768u32,
+{
+    assert(crate::verification::decode_extent_len(0x8000u16) == 32768u32) by (compute_only);
+}
+
+pub proof fn witness_decode_unwritten_one()
+    ensures
+        crate::verification::decode_extent_len(0x8001u16) == 1u32,
+{
+    assert(crate::verification::decode_extent_len(0x8001u16) == 1u32) by (compute_only);
+}
+
+pub proof fn witness_decode_unwritten_max()
+    ensures
+        crate::verification::decode_extent_len(0xffffu16) == 32767u32,
+{
+    assert(crate::verification::decode_extent_len(0xffffu16) == 32767u32) by (compute_only);
+}
+
+pub proof fn witness_unwritten_flag_boundary()
+    ensures
+        crate::verification::extent_raw_is_unwritten(0x8000u16) == false,
+        crate::verification::extent_raw_is_unwritten(0x8001u16) == true,
+{
+    assert(crate::verification::extent_raw_is_unwritten(0x8000u16) == false)
+        by (compute_only);
+    assert(crate::verification::extent_raw_is_unwritten(0x8001u16) == true)
+        by (compute_only);
+}
+
+pub proof fn witness_encode_initialized_max()
+    ensures
+        crate::verification::encode_len_result(32768u32, false, Some(0x8000u16)),
+{
+    assert(crate::verification::encode_len_result(32768u32, false, Some(0x8000u16)))
+        by (compute_only);
+}
+
+pub proof fn witness_encode_unwritten_max()
+    ensures
+        crate::verification::encode_len_result(32767u32, true, Some(0xffffu16)),
+{
+    assert(crate::verification::encode_len_result(32767u32, true, Some(0xffffu16)))
+        by (compute_only);
+}
+
+pub proof fn witness_encode_unwritten_over_max_rejected()
+    ensures
+        crate::verification::encode_len_result(32768u32, true, None),
+{
+    assert(crate::verification::encode_len_result(32768u32, true, None))
+        by (compute_only);
+}
+
+pub open spec fn highest_48_bit_extent() -> Ext4Extent {
+    Ext4Extent {
+        ee_block: 0u32,
+        ee_len: 1u16,
+        ee_start_hi: 0xffffu16,
+        ee_start_lo: 0xffff_ffffu32,
+    }
+}
+
+pub proof fn witness_constructed_highest_48_bit_physical_start()
+    ensures
+        crate::verification::extent_physical_start(highest_48_bit_extent())
+            == 0x0000_FFFF_FFFF_FFFF,
+        crate::verification::extent_constructed(
+            highest_48_bit_extent(),
+            0u32,
+            0x0000_FFFF_FFFF_FFFFu64,
+            1u16,
+        ),
+{
+    assert(crate::verification::extent_physical_start(highest_48_bit_extent())
+        == 0x0000_FFFF_FFFF_FFFF) by (compute_only);
+    assert(crate::verification::extent_constructed(
+        highest_48_bit_extent(),
+        0u32,
+        0x0000_FFFF_FFFF_FFFFu64,
+        1u16,
+    )) by (compute_only);
+}
+
+pub proof fn witness_unwritten_extent_encoding()
+    ensures
+        crate::verification::extent_new_unwritten_result(
+            0u32,
+            1u64,
+            1u32,
+            Some(Ext4Extent {
+                ee_block: 0u32,
+                ee_len: 0x8001u16,
+                ee_start_hi: 0u16,
+                ee_start_lo: 1u32,
+            }),
+        ),
+{
+    assert(crate::verification::extent_new_unwritten_result(
+        0u32,
+        1u64,
+        1u32,
+        Some(Ext4Extent {
+            ee_block: 0u32,
+            ee_len: 0x8001u16,
+            ee_start_hi: 0u16,
+            ee_start_lo: 1u32,
+        }),
+    )) by (compute_only);
+}
+
 } // verus!

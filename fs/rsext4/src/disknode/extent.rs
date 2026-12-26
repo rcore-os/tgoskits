@@ -5,7 +5,7 @@ use crate::endian::{read_u16_le, read_u32_le};
 
 /// Extent tree header.
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "verus", verus_verify)]
 pub struct Ext4ExtentHeader {
     /// Extent-tree magic value, always [`Ext4ExtentHeader::EXT4_EXT_MAGIC`] on
@@ -46,7 +46,7 @@ impl Ext4ExtentHeader {
 
 /// Extent tree index entry.
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "verus", verus_verify)]
 pub struct Ext4ExtentIdx {
     /// First logical block covered by the referenced child subtree.
@@ -61,7 +61,7 @@ pub struct Ext4ExtentIdx {
 
 /// Extent tree leaf entry.
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "verus", verus_verify)]
 pub struct Ext4Extent {
     /// First logical block covered by this extent.
@@ -86,6 +86,7 @@ impl Default for Ext4Extent {
     }
 }
 
+#[cfg_attr(feature = "verus", verus_verify)]
 impl Ext4Extent {
     /// Constructs an extent record packing `len` blocks starting at
     /// `logic_start` and mapping to `start_phy_block`.
@@ -93,9 +94,21 @@ impl Ext4Extent {
     /// `len` is stored as the raw `ee_len` encoding. Use [`Self::encode_len`]
     /// or [`Self::new_unwritten`] when length bounds and written state must be
     /// validated.
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret => ensures
+            #[verifier::proof_note("extent_format_codec")]
+            crate::verification::extent_constructed(
+                ret,
+                logic_start,
+                start_phy_block,
+                len,
+            )
+        )
+    )]
     pub fn new(logic_start: u32, start_phy_block: u64, len: u16) -> Self {
-        let high = (start_phy_block >> 32) as u16;
-        let low = (start_phy_block & 0xffff_ffff) as u32;
+        let high = ((start_phy_block / 0x1_0000_0000) % 0x1_0000) as u16;
+        let low = (start_phy_block % 0x1_0000_0000) as u32;
         Self {
             ee_block: logic_start,
             ee_len: len,
@@ -106,6 +119,18 @@ impl Ext4Extent {
 
     /// Creates an unwritten extent of `len` blocks, returning `None` when the
     /// length is zero or exceeds [`Self::EXT_UNINIT_MAX_LEN`].
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret => ensures
+            #[verifier::proof_note("extent_format_codec")]
+            crate::verification::extent_new_unwritten_result(
+                logic_start,
+                start_phy_block,
+                len,
+                ret,
+            )
+        )
+    )]
     pub fn new_unwritten(logic_start: u32, start_phy_block: u64, len: u32) -> Option<Self> {
         let mut extent = Self::new(logic_start, start_phy_block, 1);
         extent.ee_len = Self::encode_len(len, true)?;
@@ -118,6 +143,13 @@ impl Ext4Extent {
     }
 
     /// Returns whether this extent is marked unwritten.
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret => ensures
+            #[verifier::proof_note("extent_format_codec")]
+            (ret == crate::verification::extent_raw_is_unwritten(self.ee_len))
+        )
+    )]
     pub fn is_unwritten(&self) -> bool {
         self.ee_len > Self::EXT_UNWRITTEN_FLAG
     }
@@ -131,6 +163,13 @@ impl Ext4Extent {
     ///
     /// Returns `None` when `len` is zero or exceeds the maximum for the selected
     /// initialization state.
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret => ensures
+            #[verifier::proof_note("extent_format_codec")]
+            crate::verification::encode_len_result(len, unwritten, ret)
+        )
+    )]
     pub fn encode_len(len: u32, unwritten: bool) -> Option<u16> {
         if len == 0 {
             return None;
@@ -140,7 +179,7 @@ impl Ext4Extent {
             if len > Self::EXT_UNINIT_MAX_LEN as u32 {
                 return None;
             }
-            Some((len as u16) | Self::EXT_UNWRITTEN_FLAG)
+            Some((len as u16) + Self::EXT_UNWRITTEN_FLAG)
         } else {
             if len > Self::EXT_INIT_MAX_LEN as u32 {
                 return None;
@@ -154,6 +193,17 @@ impl Ext4Extent {
     }
 
     /// Encodes a new length using this extent's initialized or unwritten state.
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret => ensures
+            #[verifier::proof_note("extent_format_codec")]
+            crate::verification::encode_len_result(
+                len,
+                crate::verification::extent_raw_is_unwritten(self.ee_len),
+                ret,
+            )
+        )
+    )]
     pub fn build_len_like(&self, len: u32) -> Option<u16> {
         Self::encode_len(len, self.is_unwritten())
     }
@@ -233,22 +283,45 @@ impl Ext4Extent {
 
 #[cfg_attr(feature = "verus", verus_verify)]
 impl Ext4Extent {
-    #[cfg_attr(feature = "verus", verus_spec(ret => ensures true))]
+    /// Returns the 48-bit physical block number where this extent starts.
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret => ensures
+            #[verifier::proof_note("extent_format_codec")]
+            (ret == crate::verification::extent_physical_raw(*self))
+        )
+    )]
     pub fn start_block(&self) -> u64 {
-        (self.ee_start_hi as u64) << 32 | self.ee_start_lo as u64
+        u64::from(self.ee_start_hi) * 0x1_0000_0000 + u64::from(self.ee_start_lo)
     }
 
-    #[cfg_attr(feature = "verus", verus_spec(ret => ensures true))]
+    /// Returns the logical length encoded by ext4's initialized/unwritten extent format.
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret => ensures
+            #[verifier::proof_note("extent_format_codec")]
+            (ret == crate::verification::decode_extent_len(self.ee_len))
+        )
+    )]
     pub fn len(&self) -> u32 {
         Self::decode_len(self.ee_len)
     }
 
-    #[cfg_attr(feature = "verus", verus_spec(ret => ensures true))]
+    /// Decodes an ext4 extent length field into a logical block count.
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret => ensures
+            #[verifier::proof_note("extent_format_codec")]
+            (ret == crate::verification::decode_extent_len(raw_len))
+        )
+    )]
     pub fn decode_len(raw_len: u16) -> u32 {
         if raw_len == Self::EXT_INIT_MAX_LEN {
             Self::EXT_INIT_MAX_LEN as u32
+        } else if raw_len > Self::EXT_UNWRITTEN_FLAG {
+            u32::from(raw_len - Self::EXT_UNWRITTEN_FLAG)
         } else {
-            (raw_len & !Self::EXT_UNWRITTEN_FLAG) as u32
+            u32::from(raw_len)
         }
     }
 }

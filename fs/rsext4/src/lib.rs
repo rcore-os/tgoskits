@@ -15,6 +15,9 @@
 #![deny(unsafe_code)]
 extern crate alloc;
 
+#[cfg(feature = "verus")]
+pub(crate) mod verification;
+
 #[cfg(test)]
 extern crate std;
 #[cfg(test)]

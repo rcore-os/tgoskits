@@ -78,9 +78,20 @@ note = "extent_records_decode_reads_only_twelve_bytes"
 
 [[package.metadata.tgoskits.verification.properties]]
 id = "extent_node_parse_is_total"
-production = ["rsext4::extents_tree::root::ExtentTree::parse_node"]
-proofs = ["rsext4::extents_tree::verification::extent_node_parse_is_total"]
+production = [
+  "rsext4::extents_tree::root::ExtentTree::parse_node",
+  "rsext4::extents_tree::root::ExtentTree::parse_node_from_bytes",
+]
+proofs = [
+  "rsext4::extents_tree::verification::extent_node_parse_is_total",
+  "rsext4::extents_tree::verification::node_layout_valid",
+  "rsext4::extents_tree::verification::parsed_node_matches_bytes",
+]
 note = "extent_node_parse_is_total"
+witnesses = [
+  "rsext4::extents_tree::verification_witnesses::witness_parse_leaf_layout",
+  "rsext4::extents_tree::verification_witnesses::witness_parse_index_layout",
+]
 
 [[package.metadata.tgoskits.verification.properties]]
 id = "superblock_decode_reads_only_its_record"
@@ -178,3 +189,258 @@ witnesses = [
   "rsext4::bmalloc::verification::witness_allocator_no_solution",
   "rsext4::bmalloc::verification::witness_allocator_zero_count_rejected",
 ]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "absolute_bn_checked_add"
+production = [
+  "rsext4::bmalloc::AbsoluteBN::from_raw",
+  "rsext4::bmalloc::AbsoluteBN::checked_add_inner",
+  "rsext4::bmalloc::AbsoluteBN::checked_add",
+]
+proofs = [
+  "rsext4::verification::absolute_bn_raw",
+  "rsext4::verification::absolute_bn_constructed",
+  "rsext4::verification::absolute_bn_checked_add",
+]
+note = "absolute_bn_checked_add"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "extent_format_codec"
+production = [
+  "rsext4::disknode::extent::Ext4Extent::new",
+  "rsext4::disknode::extent::Ext4Extent::new_unwritten",
+  "rsext4::disknode::extent::Ext4Extent::start_block",
+  "rsext4::disknode::extent::Ext4Extent::len",
+  "rsext4::disknode::extent::Ext4Extent::is_unwritten",
+  "rsext4::disknode::extent::Ext4Extent::encode_len",
+  "rsext4::disknode::extent::Ext4Extent::decode_len",
+  "rsext4::disknode::extent::Ext4Extent::build_len_like",
+]
+proofs = [
+  "rsext4::verification::decode_extent_len",
+  "rsext4::verification::extent_raw_is_unwritten",
+  "rsext4::verification::encode_len_result",
+  "rsext4::verification::extent_constructed",
+  "rsext4::verification::extent_new_unwritten_result",
+  "rsext4::verification::extent_physical_raw",
+  "rsext4::verification::lemma_extent_len_bound",
+  "rsext4::verification::lemma_encode_len_properties",
+  "rsext4::verification::lemma_constructed_physical_start",
+  "rsext4::verification::lemma_decode_encode_len",
+  "rsext4::disknode::verification::extent_len_codec_matches_boundaries",
+]
+note = "extent_format_codec"
+witnesses = [
+  "rsext4::disknode::verification::witness_raw_zero_decodes_zero",
+  "rsext4::disknode::verification::witness_decode_initialized_max",
+  "rsext4::disknode::verification::witness_decode_unwritten_one",
+  "rsext4::disknode::verification::witness_decode_unwritten_max",
+  "rsext4::disknode::verification::witness_unwritten_flag_boundary",
+  "rsext4::disknode::verification::witness_encode_initialized_max",
+  "rsext4::disknode::verification::witness_encode_unwritten_max",
+  "rsext4::disknode::verification::witness_encode_unwritten_over_max_rejected",
+  "rsext4::disknode::verification::witness_constructed_highest_48_bit_physical_start",
+  "rsext4::disknode::verification::witness_unwritten_extent_encoding",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "extent_node_two_entry_validation"
+production = [
+  "rsext4::extents_tree::root::ExtentTree::validate_leaf_entries",
+  "rsext4::extents_tree::root::ExtentTree::validate_index_entries",
+]
+proofs = [
+  "rsext4::verification::lemma_leaf_entry_invalid_breaks_order",
+  "rsext4::verification::lemma_leaf_pair_overlap_breaks_order",
+  "rsext4::verification::lemma_leaf_prefix_extend",
+  "rsext4::verification::lemma_index_prefix_extend",
+  "rsext4::verification::lemma_index_order_breaks",
+]
+note = "extent_leaf_index_validation"
+witnesses = [
+  "rsext4::extents_tree::verification::witness_legal_two_entry_leaf",
+  "rsext4::extents_tree::verification::witness_overlapping_leaf_entries",
+  "rsext4::extents_tree::verification::witness_unwritten_leaf_entry",
+  "rsext4::extents_tree::verification::witness_legal_two_entry_index",
+  "rsext4::extents_tree::verification::witness_unordered_index_entries",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "extent_leaf_lookup"
+production = ["rsext4::extents_tree::parse::find_in_leaf_entries"]
+proofs = [
+  "rsext4::verification::find_in_leaf_result",
+  "rsext4::verification::extent_maps_block",
+]
+note = "extent_leaf_lookup"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "extent_child_selection"
+production = ["rsext4::extents_tree::parse::select_child_index"]
+proofs = [
+  "rsext4::verification::select_child_index_result",
+  "rsext4::verification::selected_child_index",
+  "rsext4::verification::index_entries_strictly_increasing",
+]
+note = "extent_child_selection"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "extent_block_mapping"
+production = ["rsext4::extents_tree::parse::map_extent_block"]
+proofs = [
+  "rsext4::verification::map_extent_result",
+  "rsext4::verification::extent_mapping_is",
+  "rsext4::verification::extent_physical_block",
+]
+note = "extent_block_mapping"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "extent_run_clipping"
+production = [
+  "rsext4::extents_tree::parse::normalize_run_range",
+  "rsext4::extents_tree::parse::clip_initialized_run",
+]
+proofs = [
+  "rsext4::verification::normalize_run_range_result",
+  "rsext4::verification::initialized_run_result",
+  "rsext4::verification::initialized_run_matches",
+  "rsext4::verification::lemma_extent_len_bound",
+  "rsext4::verification::lemma_extent_physical_start_bound",
+]
+note = "extent_run_clipping"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "extent_child_range"
+production = ["rsext4::extents_tree::parse::child_index_range"]
+proofs = ["rsext4::verification::child_index_range_result"]
+note = "extent_child_range"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "extent_leaf_rewrite_call_site"
+production = ["rsext4::extents_tree::convert::rewrite_leaf_entry"]
+proofs = ["rsext4::extents_tree::verification::rewrite_leaf_entry_result"]
+note = "extent_leaf_rewrite_call_site"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "extent_prepared_finish_call_site"
+production = ["rsext4::extents_tree::convert::initialize_prepared_leaf_entry"]
+proofs = ["rsext4::extents_tree::verification::initialize_prepared_leaf_entry_result"]
+note = "extent_prepared_finish_call_site"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "extent_tree_lookup"
+production = ["rsext4::extents_tree::parse::find_in_node_model"]
+proofs = [
+  "rsext4::extents_tree::verification::node_find_exec",
+  "rsext4::extents_tree::verification::reads_children_of",
+  "rsext4::extents_tree::verification::node_matches_model",
+  "rsext4::extents_tree::verification::model_valid",
+  "rsext4::extents_tree::verification::model_find_ok",
+  "rsext4::extents_tree::coverage::lemma_model_find_flat",
+]
+note = "extent_tree_lookup"
+witnesses = ["rsext4::extents_tree::reader_witnesses::witness_reader_paths"]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "extent_tree_block_mapping"
+production = ["rsext4::extents_tree::parse::map_block_from_node"]
+proofs = [
+  "rsext4::extents_tree::verification::node_map_exec",
+  "rsext4::extents_tree::verification::model_flat_mapping",
+  "rsext4::extents_tree::coverage::model_flat_find",
+  "rsext4::extents_tree::coverage::lemma_model_find_flat",
+]
+note = "extent_tree_block_mapping"
+witnesses = ["rsext4::extents_tree::reader_witnesses::witness_reader_paths"]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "extent_tree_range_collect"
+production = ["rsext4::extents_tree::parse::collect_runs_in_node_model"]
+proofs = [
+  "rsext4::extents_tree::collect_verification::node_collect_exec",
+  "rsext4::extents_tree::collect_verification::node_collect_children_exec",
+  "rsext4::extents_tree::collect_verification::node_collect_child_exec",
+  "rsext4::extents_tree::collect_verification::lemma_collect_children_error_prefix",
+  "rsext4::extents_tree::collect_verification::lemma_collect_model",
+  "rsext4::extents_tree::verification::model_collect_runs",
+  "rsext4::extents_tree::verification::clipped_runs",
+  "rsext4::extents_tree::coverage::model_flat_collect",
+  "rsext4::extents_tree::coverage::lemma_model_collect_flat",
+]
+note = "extent_tree_range_collect"
+witnesses = ["rsext4::extents_tree::reader_witnesses::witness_reader_paths"]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "extent_prepare_mode"
+production = [
+  "rsext4::extents_tree::convert::SplitMode::expected_unwritten",
+  "rsext4::extents_tree::convert::SplitMode::middle_unwritten",
+]
+proofs = [
+  "rsext4::verification::split_mode_expected_unwritten",
+  "rsext4::verification::split_mode_middle_unwritten",
+]
+note = "extent_prepare_mode"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "extent_segment_construction"
+production = ["rsext4::extents_tree::convert::build_extent_with_state"]
+proofs = [
+  "rsext4::verification::build_extent_result",
+  "rsext4::verification::extent_length_codec_accepts",
+  "rsext4::verification::lemma_encode_len_properties",
+  "rsext4::verification::lemma_constructed_physical_start",
+]
+note = "extent_segment_construction"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "extent_leaf_rewrite"
+production = ["rsext4::extents_tree::convert::rewrite_leaf_extents"]
+proofs = [
+  "rsext4::verification::rewrite_leaf_result",
+  "rsext4::verification::rewrite_conditions",
+  "rsext4::verification::rewrite_prefix_selected",
+  "rsext4::verification::rewrite_segment_at",
+  "rsext4::verification::rewrite_segments_count",
+  "rsext4::verification::rewrite_mapping_preserved",
+  "rsext4::verification::lemma_extent_len_bound",
+  "rsext4::verification::lemma_extent_physical_start_bound",
+  "rsext4::verification::lemma_rewrite_mapping_preserved",
+]
+note = "extent_leaf_rewrite"
+witnesses = ["rsext4::extents_tree::convert::witness_rewrite_physical_starts"]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "extent_prepared_finish"
+production = ["rsext4::extents_tree::convert::initialize_prepared_extent"]
+proofs = [
+  "rsext4::verification::initialize_prepared_result",
+  "rsext4::verification::initialize_prepared_extent_ok",
+  "rsext4::verification::lemma_encode_len_properties",
+]
+note = "extent_prepared_finish"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "extent_adjacent_merge"
+production = [
+  "rsext4::extents_tree::insert::merged_leaf_extent_len",
+  "rsext4::extents_tree::insert::merged_leaf_extent",
+  "rsext4::extents_tree::root::ExtentTree::merge_leaf_extent_right",
+  "rsext4::extents_tree::root::ExtentTree::merge_leaf_extent_neighbors",
+  "rsext4::extents_tree::root::ExtentTree::insert_and_merge_leaf_extent",
+]
+proofs = [
+  "rsext4::verification::merged_leaf_result",
+  "rsext4::verification::merge_conditions",
+  "rsext4::verification::merge_mapping_preserved",
+  "rsext4::verification::merged_extent_from",
+  "rsext4::verification::lemma_extent_len_bound",
+  "rsext4::verification::lemma_extent_physical_start_bound",
+  "rsext4::verification::lemma_encode_len_properties",
+  "rsext4::verification::lemma_merge_raw_len",
+  "rsext4::verification::lemma_merge_mapping_preserved",
+  "rsext4::extents_tree::merge_verification::leaf_blocks",
+  "rsext4::extents_tree::merge_verification::lemma_merge_leaf_blocks",
+  "rsext4::extents_tree::merge_verification::lemma_insert_merged_blocks",
+]
+note = "extent_adjacent_merge"
