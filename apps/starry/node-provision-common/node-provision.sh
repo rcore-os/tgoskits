@@ -15,6 +15,23 @@ node_resolve_alpine_branch() {
     esac
 }
 
+# Resolve the offline apk cache directory for a Node major.
+# Versioned layout: <cache>/<arch>-node<major>. Node 22 keeps the legacy
+# unversioned <cache>/<arch> fallback for pre-fetched v3.22 closures.
+node_resolve_offline_apk_dir() {
+    local cache_dir="${1:?}" arch="${2:?}" major="${3:?}"
+    local versioned="$cache_dir/$arch-node$major"
+    if [[ -d "$versioned" ]]; then
+        printf '%s\n' "$versioned"
+        return 0
+    fi
+    if [[ "$major" = "22" && -d "$cache_dir/$arch" ]]; then
+        printf '%s\n' "$cache_dir/$arch"
+        return 0
+    fi
+    return 1
+}
+
 node_verify_staged_binary() {
     local staging_root="${1:?}" arch="${2:?}" qemu_runner="${3:?}" node_major="${4:?}"
     [[ -x "$staging_root/usr/bin/node" ]] || { echo "prebuild: no /usr/bin/node after install" >&2; exit 4; }
@@ -22,7 +39,7 @@ node_verify_staged_binary() {
     # the requested major (instead of silently coming from a stale cache).
     # Fails fast on both probe failure and major mismatch.
     #
-    # On a same-arch host, run the staged binary through its own musl loade
+    # On a same-arch host, run the staged binary through its own musl loader
     # instead of qemu-user: no emulation is needed, and QEMU 8.2.2's x86_64
     # TCG internally SIGSEGVs on Node 24's V8 JIT.
     #

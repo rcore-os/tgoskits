@@ -21,8 +21,10 @@ copies the `node` binary, its
 shared-library closure (icu-libs/libssl3/libcrypto3/libstdc++/c-ares/brotli/
 simdjson/…), and the ICU data table into the app overlay alongside the two carpet
 sources under `/usr/bin`. If the build host has no network, the prebuild falls
-back to a documented pre-fetched apk cache (`download/nodejs-apks/<arch>/`,
-overridable via `NODE_APK_CACHE`) and installs the same closure offline.
+back to a documented pre-fetched apk cache
+(`download/nodejs-apks/<arch>-node<major>/`; Node 22 also accepts the legacy
+`<arch>/` directory; overridable via `NODE_APK_CACHE`) and installs the same
+closure offline.
 
 Set `NODE_LANG_NODE_MAJOR=22` to provision the previous Node 22 closure (Alpine
 v3.22) and run the very same carpet against it — useful for cross-major

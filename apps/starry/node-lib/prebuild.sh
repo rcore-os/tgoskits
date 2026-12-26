@@ -42,7 +42,7 @@ source "$(cd "$app_dir/../node-provision-common" && pwd)/node-provision.sh"
 node_major="${NODE_LIB_NODE_MAJOR:-22}"
 alpine_branch="$(node_resolve_alpine_branch "$node_major" "NODE_LIB_NODE_MAJOR")" || exit $?
 
-# Optional offline apk cache (versioned at <arch>-node<major>, with legacy <arch>/ fallback fo
+# Optional offline apk cache (versioned at <arch>-node<major>, with legacy <arch>/ fallback for
 # Node 22 v3.22 closures) — only used if the network apk path below fails. Overridable via
 # NODE_APK_CACHE (explicit dir) or NODE_DL_ROOT (its parent root).
 default_cache="$(cd "$app_dir/../../.." 2>/dev/null && pwd)/download/nodejs-apks"
@@ -95,7 +95,7 @@ extract_base_rootfs() {
 normalize_symlinks() {
     # qemu-user resolves ABSOLUTE symlink targets against the HOST root, so an alpine
     # `usr/lib/libz.so.1 -> /usr/lib/libz.so.1.3.2` dangles on a non-alpine build host and apk
-    # fails to load its libz/libssl closure ("symbol not found"). Rewrite absolute symlinks unde
+    # fails to load its libz/libssl closure ("symbol not found"). Rewrite absolute symlinks under
     # the staging lib dirs to relative targets that resolve inside the staging tree.
     local link tgt rel
     while IFS= read -r link; do
@@ -117,21 +117,9 @@ install_node() {
     then echo "prebuild: provisioned nodejs via network apk"
     else echo "prebuild: network apk failed; falling back to offline apk cache for Node $node_major ($alpine_branch)"; install_node_offline; fi
 }
-resolve_offline_apk_dir() {
-    local versioned="$apk_cache/$arch-node$node_major"
-    if [[ -d "$versioned" ]]; then
-        printf '%s\n' "$versioned"
-        return 0
-    fi
-    if [[ "$node_major" = "22" && -d "$apk_cache/$arch" ]]; then
-        printf '%s\n' "$apk_cache/$arch"
-        return 0
-    fi
-    return 1
-}
 install_node_offline() {
-    local di
-    if ! dir="$(resolve_offline_apk_dir)"; then
+    local dir
+    if ! dir="$(node_resolve_offline_apk_dir "$apk_cache" "$arch" "$node_major")"; then
         local hint="$apk_cache/$arch-node$node_major"
         [[ "$node_major" = "22" ]] && hint="$hint (or legacy $apk_cache/$arch)"
         echo "prebuild: offline apk cache for Node $node_major ($alpine_branch) missing: expected $hint" >&2

@@ -22,8 +22,9 @@
 # v3.22/Node 22 closure selectable for compatibility runs.
 #
 # If the build host has no network, the prebuild falls back to a documented,
-# pre-fetched apk cache at $NODE_APK_CACHE/<arch>/ (default
-# <repo>/download/nodejs-apks/<arch>), installing the same closure offline.
+# pre-fetched apk cache at $NODE_APK_CACHE/<arch>-node<major>/ (Node 22 also
+# accepts legacy <arch>/; default <repo>/download/nodejs-apks/), installing the
+# same closure offline.
 #
 # Env from the app runner: STARRY_ARCH, STARRY_ROOTFS (base alpine working copy),
 # STARRY_STAGING_ROOT (scratch extraction tree), STARRY_OVERLAY_DIR, STARRY_APP_DIR.
@@ -123,7 +124,7 @@ install_node() {
     then
         echo "prebuild: provisioned nodejs via network apk"
     else
-        echo "prebuild: network apk failed; falling back to offline apk cache $apk_cache/$arch"
+        echo "prebuild: network apk failed; falling back to offline apk cache for Node $node_major ($alpine_branch)"
         install_node_offline
     fi
 }
@@ -132,8 +133,13 @@ install_node() {
 # tree (each apk is a gzip-tar whose payload expands under /usr,/lib). Excludes
 # apk metadata members. Mirrors the documented prep-nodejs-rootfs injection.
 install_node_offline() {
-    local dir="$apk_cache/$arch"
-    [[ -d "$dir" ]] || { echo "prebuild: offline apk cache missing: $dir" >&2; exit 3; }
+    local dir
+    if ! dir="$(node_resolve_offline_apk_dir "$apk_cache" "$arch" "$node_major")"; then
+        local hint="$apk_cache/$arch-node$node_major"
+        [[ "$node_major" = "22" ]] && hint="$hint (or legacy $apk_cache/$arch)"
+        echo "prebuild: offline apk cache for Node $node_major ($alpine_branch) missing: expected $hint" >&2
+        exit 3
+    fi
     local apks=(
         musl libgcc "libstdc++" zlib zstd-libs brotli-libs c-ares nghttp2-libs
         ada-libs simdjson simdutf sqlite-libs libcrypto3 libssl3 ca-certificates
