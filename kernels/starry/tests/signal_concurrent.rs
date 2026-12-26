@@ -106,7 +106,7 @@ fn concurrent_check_signals() {
     let mut uctx = UserContext::new(0, initial_sp().into(), 0);
 
     let first = SignalInfo::new_user(Signo::SIGTERM, 9, 9, 0);
-    assert!(thr.send_signal(first.clone(), false));
+    assert!(thr.send_signal(first, false));
 
     let (si, action) = thr
         .check_signals(
