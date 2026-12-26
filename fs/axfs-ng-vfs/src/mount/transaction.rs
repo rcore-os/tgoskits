@@ -216,6 +216,8 @@ impl Location {
                 }
                 policy.check_hard_link(source)?;
                 policy.check_access(self, NodePermission::OTHER_WRITE)?;
+                let source_parent = source.parent().unwrap_or_else(|| source.clone());
+                policy.check_reparent(&source_parent, self)?;
                 Ok(admission)
             }))
     }
@@ -308,6 +310,7 @@ impl Location {
                         policy.check_sticky_delete(target_dir, &target_dir.wrap(to.clone()))?;
                     }
                 }
+                policy.check_reparent(self, target_dir)?;
                 self.mountpoint.reserve_namespace_write()
             },
         )

@@ -1873,3 +1873,117 @@ fn guarded_retries_are_bounded_and_unrecoverable_states_terminate_immediately() 
             .is_ok()
     );
 }
+
+#[cfg(feature = "vfs")]
+#[test]
+fn authorize_open_gates_non_path_opens_before_truncation() {
+    fn deny_all(_: &Location, _: crate::vfs::FileFlags) -> VfsResult<()> {
+        Err(VfsError::PermissionDenied)
+    }
+
+    let root = crate::test_memory::isolated_root();
+    let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0);
+    let file = root.create("file", CreateSpec::Regular, attr).unwrap();
+    root.create("dir", CreateSpec::Directory, attr).unwrap();
+    let fs = FsContext::new(root).unwrap();
+    assert_eq!(
+        file.entry()
+            .as_file()
+            .unwrap()
+            .write_at(b"keep", 0)
+            .unwrap(),
+        4
+    );
+
+    assert!(matches!(
+        OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .authorize_open(deny_all)
+            .open(&fs, "file"),
+        Err(VfsError::PermissionDenied)
+    ));
+    let mut buf = [0u8; 4];
+    assert_eq!(
+        file.entry()
+            .as_file()
+            .unwrap()
+            .read_at(&mut buf, 0)
+            .unwrap(),
+        4
+    );
+    assert_eq!(&buf, b"keep");
+
+    // O_PATH skips open authorization for both files and directories.
+    assert!(
+        OpenOptions::new()
+            .read(true)
+            .path(true)
+            .authorize_open(deny_all)
+            .open(&fs, "file")
+            .is_ok()
+    );
+    assert!(
+        OpenOptions::new()
+            .read(true)
+            .path(true)
+            .authorize_open(deny_all)
+            .open(&fs, "dir")
+            .is_ok()
+    );
+    // Writable directory opens still report EISDIR before authorize_open.
+    assert!(matches!(
+        OpenOptions::new()
+            .write(true)
+            .authorize_open(deny_all)
+            .open(&fs, "dir"),
+        Err(VfsError::IsADirectory)
+    ));
+}
+
+#[cfg(feature = "vfs")]
+#[test]
+fn check_reparent_rejects_cross_directory_link_and_rename() {
+    struct NoReparent;
+    impl AccessPolicy for NoReparent {
+        fn check_access(&self, _: &Location, _: NodePermission) -> VfsResult<()> {
+            Ok(())
+        }
+        fn check_sticky_delete(&self, _: &Location, _: &Location) -> VfsResult<()> {
+            Ok(())
+        }
+        fn check_hard_link(&self, _: &Location) -> VfsResult<()> {
+            Ok(())
+        }
+        fn check_reparent(&self, source: &Location, destination: &Location) -> VfsResult<()> {
+            if !source.ptr_eq(destination) {
+                return Err(VfsError::CrossesDevices);
+            }
+            Ok(())
+        }
+    }
+
+    let root = crate::test_memory::isolated_root();
+    let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0);
+    let src_dir = root.create("src", CreateSpec::Directory, attr).unwrap();
+    root.create("dst", CreateSpec::Directory, attr).unwrap();
+    src_dir.create("item", CreateSpec::Regular, attr).unwrap();
+    let fs = FsContext::new(root).unwrap();
+
+    // Same-directory rename and link remain allowed.
+    fs.rename("src/item", "src/renamed", &NoReparent).unwrap();
+    fs.link("src/renamed", "src/linked", &NoReparent).unwrap();
+
+    // Cross-directory rename and link are rejected with EXDEV without side effects.
+    assert_eq!(
+        fs.rename("src/renamed", "dst/moved", &NoReparent),
+        Err(VfsError::CrossesDevices)
+    );
+    assert!(fs.resolve("dst/moved").is_err());
+    assert!(fs.resolve("src/renamed").is_ok());
+    assert!(matches!(
+        fs.link("src/renamed", "dst/linked", &NoReparent),
+        Err(VfsError::CrossesDevices)
+    ));
+    assert!(fs.resolve("dst/linked").is_err());
+}
