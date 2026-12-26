@@ -98,7 +98,7 @@ impl NamespaceDirMutOps for Inode {
             self.check_namespace_access(txn.access())?;
             let entry = slot.entry().ok_or(VfsError::NotFound)?;
             let name = native_name(slot)?;
-            let (outcome, zero_link) = self.lifetime.mutate_namespace(
+            let (_operation, (mut outcome, zero_link)) = self.lifetime.mutate_namespace(
                 if entry.is_dir() {
                     NamespaceChange::Topology
                 } else {
@@ -142,14 +142,13 @@ impl NamespaceDirMutOps for Inode {
                     ))
                 },
             )?;
-            let mut outcome = outcome;
             self.defer_abort_persistence(txn, outcome.status);
             let retirement = self.finish_transaction_retirement(txn, zero_link);
             outcome.status = outcome
                 .status
                 .and(retirement)
                 .and_then(|()| match outcome.effect {
-                    RemoveEffect::Removed => self.finish_directory_change(),
+                    RemoveEffect::Removed => self.finish_directory_change(None),
                     _ => Err(VfsError::Io),
                 });
             Ok(outcome)
@@ -176,7 +175,7 @@ impl NamespaceDirMutOps for Inode {
             let core_options = Self::core_rename_options(options)?;
             let old_name = native_name(source)?;
             let new_name = native_name(target)?;
-            let (mut outcome, zero_link) =
+            let (_operation, (mut outcome, zero_link)) =
                 self.lifetime
                     .mutate_namespace(NamespaceChange::Topology, |state| {
                         state.ensure_linked_parent(destination.number())?;
@@ -220,7 +219,7 @@ impl NamespaceDirMutOps for Inode {
                 if matches!(outcome.effect.source, SlotAfter::Indeterminate) {
                     return Err(VfsError::Io);
                 }
-                self.finish_rename_change(&destination)
+                self.finish_directory_change(Some(&destination))
             });
             Ok(outcome)
         };
@@ -243,7 +242,7 @@ impl Inode {
         let mut run = || {
             self.check_namespace_access(txn.access())?;
             let name = native_name(slot)?;
-            let (lifetime, status) =
+            let (_operation, (lifetime, status)) =
                 self.lifetime
                     .mutate_namespace(NamespaceChange::Directory, |state| {
                         let raw = install(&mut state.ext4, name);
@@ -267,7 +266,7 @@ impl Inode {
             Ok(match entry {
                 Ok(entry) => NamespaceOutcome {
                     effect: InstallEffect::Installed(entry),
-                    status: status.and_then(|()| self.finish_directory_change()),
+                    status: status.and_then(|()| self.finish_directory_change(None)),
                 },
                 Err(error) => NamespaceOutcome {
                     effect: InstallEffect::Indeterminate,
@@ -291,18 +290,18 @@ impl Inode {
         txn: &mut NamespaceWrite<'_>,
         transition: ZeroLinkTransition,
     ) -> VfsResult<()> {
-        if let ZeroLinkTransition::MarkCacheUnlinked(inode) = transition {
-            // Cache notification can release owners. Do not run it while the
-            // VFS writer is held. The native tracker already owns the orphan.
-            let filesystem = self.fs().clone();
-            txn.defer(move || {
-                let _ = filesystem.finish_zero_link(ZeroLinkTransition::MarkCacheUnlinked(inode));
-            });
-            Ok(())
-        } else {
-            // In the normal case the selected DirEntry pins the inode, and
-            // only its final release can claim the reap.
-            self.fs().finish_zero_link(transition)
+        match transition {
+            ZeroLinkTransition::None => Ok(()),
+            ZeroLinkTransition::Reap(claim) => self.fs().reap_admitted(claim),
+            ZeroLinkTransition::MarkCacheUnlinked(_) => {
+                // Cache retirement can drop the last owner and enter admission
+                // again. Defer until both the operation and VFS writer are gone.
+                let filesystem = self.fs().clone();
+                txn.defer(move || {
+                    let _ = filesystem.finish_zero_link(transition);
+                });
+                Ok(())
+            }
         }
     }
 }

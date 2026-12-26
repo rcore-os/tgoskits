@@ -90,7 +90,7 @@ sysfs 按捕获的 net namespace 通过弱缓存复用实例，第一次创建�
 
 ### 4.1 回归证明
 
-`fs/test-remount-flags` 集中检查重新挂载、传播、绑定继承和 tmpfs 归属。其中 `src/propagation.c` 检查传播方向，`src/bind_inheritance.c` 检查继承限制，`src/tmpfs_ownership.c` 检查实例管理权限。挂载属性、sysfs 视图和 Nix 流程分别由 `fs/mount-setattr`、`fs/test-sysfs-mount` 和 `compat/test-nixpkgs-first-divergence` 检查。
+`fs/test-remount-flags` 集中检查重新挂载、传播、绑定继承和 tmpfs 归属。其中 `src/propagation.c` 检查传播方向，`src/bind_inheritance.c` 检查继承限制，`src/tmpfs_ownership.c` 检查实例管理权限。sysfs 视图和 Nix 流程分别由 `fs/test-sysfs-mount` 和 `compat/test-nixpkgs-first-divergence` 检查。原 `fs/mount-setattr` 已在 syscall 测试迁移中退出；挂载属性及跨命名空间描述符场景的覆盖损失见迁移账本。
 
 主机测试 `file_bind_anchor_does_not_keep_its_containing_mount_alive` 与 `namespace_copy_enforces_attributes_and_preserves_detached_locked_subtree` 分别检查普通父挂载释放和锁定子树存续。`readonly_publication_respects_active_namespace_writes` 检查只读发布与目录写入的互斥范围。`reconfiguration_commits_to_retained_mount_after_detach` 还覆盖两个别名间的双向互斥和回调期间卸载后的提交。
 
