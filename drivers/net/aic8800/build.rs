@@ -11,29 +11,46 @@
 //!   2. `$AIC8800_FIRMWARE_DIR/<name>` — explicit local cache / offline mirror.
 //!   3. `drivers/net/aic8800/firmware/<name>` — optional in-tree cache for
 //!      offline builds.
-//!   4. download from the pinned upstream commit over HTTPS.
+//!   4. download from the pinned upstream commit, trying three independent
+//!      sources in order: `raw.githubusercontent.com`, the jsDelivr CDN, and
+//!      the GitHub contents API raw media type.
 //!
 //! Every blob is verified byte-for-byte against its pinned SHA-256 before being
-//! copied into `OUT_DIR`, regardless of which source it came from.
+//! copied into `OUT_DIR`, regardless of which source it came from. If every
+//! source fails, the build fails with instructions for using an offline cache.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 /// Upstream firmware source: the repo referenced by the LicheeRV Nano
 /// buildroot package `aic8800-sdio-firmware`, pinned to a fixed commit.
 const FIRMWARE_REPO: &str = "lxowalle/aic8800-sdio-firmware";
 const FIRMWARE_COMMIT: &str = "c56f910044cc854d6c553bcb9a644f3bca5a4c38";
+const DOWNLOAD_ATTEMPTS: usize = 3;
+#[cfg(not(test))]
+const RETRY_DELAY: Duration = Duration::from_millis(250);
+#[cfg(test)]
+const RETRY_DELAY: Duration = Duration::from_millis(1);
 
-struct FirmwareFile {
+pub(crate) struct FirmwareFile {
     /// File name under `OUT_DIR/firmware/` and the in-tree firmware dir.
-    name: &'static str,
+    pub(crate) name: &'static str,
     /// Path within the upstream repo.
-    remote_path: &'static str,
+    pub(crate) remote_path: &'static str,
     /// Expected SHA-256 of the contents (lowercase hex).
-    sha256: &'static str,
+    pub(crate) sha256: &'static str,
+}
+
+/// One candidate download location for a firmware blob.
+pub(crate) struct DownloadSource {
+    pub(crate) url: String,
+    pub(crate) accept: Option<&'static str>,
 }
 
 /// The exact set of blobs referenced by `src/firmware/mod.rs`.
-const FIRMWARE_FILES: &[FirmwareFile] = &[
+pub(crate) const FIRMWARE_FILES: &[FirmwareFile] = &[
     FirmwareFile {
         name: "fmacfw_patch_8800dc_u02.bin",
         remote_path: "aic8800DC/fmacfw_patch_8800dc_u02.bin",
@@ -86,7 +103,7 @@ const FIRMWARE_FILES: &[FirmwareFile] = &[
     },
 ];
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -97,36 +114,106 @@ fn read_if_matches(path: &Path, expected_sha256: &str) -> Option<Vec<u8>> {
     (sha256_hex(&bytes) == expected_sha256).then_some(bytes)
 }
 
-/// Download a blob from the pinned upstream commit and verify its digest.
-fn download(file: &FirmwareFile) -> Vec<u8> {
-    assert!(
-        !file.remote_path.is_empty(),
-        "firmware {} has no upstream mirror (remote_path is empty) and was not found in the \
-         in-tree firmware dir or $AIC8800_FIRMWARE_DIR. This blob is vendored in \
-         drivers/net/aic8800/firmware/ — ensure it is checked out (it is allow-listed in that \
-         dir's .gitignore).",
-        file.name
-    );
-    let url = format!(
-        "https://raw.githubusercontent.com/{}/{}/{}",
-        FIRMWARE_REPO, FIRMWARE_COMMIT, file.remote_path
-    );
-    let mut resp = ureq::get(&url)
-        .call()
-        .unwrap_or_else(|e| panic!("failed to GET {url}: {e}"));
-    let bytes = resp
+/// Candidate download sources for one blob, in preference order.
+///
+/// The primary host is `raw.githubusercontent.com`; the jsDelivr CDN and the
+/// GitHub contents API (raw media type) are independent fallbacks so a outage
+/// or HTTP 503 on one source does not break host builds and doc scans (#3619).
+pub(crate) fn download_sources(file: &FirmwareFile) -> Vec<DownloadSource> {
+    vec![
+        DownloadSource {
+            url: format!(
+                "https://raw.githubusercontent.com/{FIRMWARE_REPO}/{FIRMWARE_COMMIT}/{}",
+                file.remote_path
+            ),
+            accept: None,
+        },
+        DownloadSource {
+            url: format!(
+                "https://cdn.jsdelivr.net/gh/{FIRMWARE_REPO}@{FIRMWARE_COMMIT}/{}",
+                file.remote_path
+            ),
+            accept: None,
+        },
+        DownloadSource {
+            url: format!(
+                "https://api.github.com/repos/{FIRMWARE_REPO}/contents/{}?ref={FIRMWARE_COMMIT}",
+                file.remote_path
+            ),
+            accept: Some("application/vnd.github.raw"),
+        },
+    ]
+}
+
+fn fetch_source(agent: &ureq::Agent, source: &DownloadSource) -> Result<Vec<u8>, String> {
+    let mut request = agent.get(&source.url);
+    if let Some(accept) = source.accept {
+        request = request.header("Accept", accept);
+    }
+    let mut response = request.call().map_err(|err| err.to_string())?;
+    response
         .body_mut()
         .read_to_vec()
-        .unwrap_or_else(|e| panic!("failed to read body of {url}: {e}"));
-    let actual = sha256_hex(&bytes);
-    assert!(
-        actual == file.sha256,
-        "firmware {} sha256 mismatch: expected {}, got {} (from {url})",
-        file.name,
-        file.sha256,
-        actual
-    );
-    bytes
+        .map_err(|err| err.to_string())
+}
+
+/// Download `expected_sha256`'s bytes by trying every source in order.
+///
+/// Transient request/read failures are retried on the same source. A payload
+/// with the wrong digest is rejected immediately and the next source is tried.
+pub(crate) fn download_bytes(
+    agent: &ureq::Agent,
+    sources: &[DownloadSource],
+    expected_sha256: &str,
+) -> Result<Vec<u8>, String> {
+    let mut failures = Vec::new();
+    for source in sources {
+        for attempt in 1..=DOWNLOAD_ATTEMPTS {
+            match fetch_source(agent, source) {
+                Ok(bytes) if sha256_hex(&bytes) == expected_sha256 => return Ok(bytes),
+                Ok(bytes) => {
+                    failures.push(format!(
+                        "{} (attempt {attempt}/{DOWNLOAD_ATTEMPTS}): sha256 mismatch, expected \
+                         {expected_sha256}, got {}",
+                        source.url,
+                        sha256_hex(&bytes)
+                    ));
+                    break;
+                }
+                Err(err) => {
+                    failures.push(format!(
+                        "{} (attempt {attempt}/{DOWNLOAD_ATTEMPTS}): {err}",
+                        source.url
+                    ));
+                    if attempt < DOWNLOAD_ATTEMPTS {
+                        std::thread::sleep(RETRY_DELAY * attempt as u32);
+                    }
+                }
+            }
+        }
+    }
+    Err(failures.join("; "))
+}
+
+/// Download one blob and include offline-cache guidance in the error message.
+pub(crate) fn download_with_sources(
+    agent: &ureq::Agent,
+    file: &FirmwareFile,
+    sources: &[DownloadSource],
+) -> Result<Vec<u8>, String> {
+    download_bytes(agent, sources, file.sha256).map_err(|err| {
+        format!(
+            "failed to provision AIC8800 firmware `{}` (pinned \
+             {FIRMWARE_REPO}@{FIRMWARE_COMMIT}).\nAll download sources failed:\n{err}\n\nFor \
+             offline builds, place the verified file at `$AIC8800_FIRMWARE_DIR/{}` or \
+             `drivers/net/aic8800/firmware/{}` with sha256 `{}`.",
+            file.name, file.name, file.name, file.sha256
+        )
+    })
+}
+
+fn download(agent: &ureq::Agent, file: &FirmwareFile) -> Result<Vec<u8>, String> {
+    download_with_sources(agent, file, &download_sources(file))
 }
 
 fn main() {
@@ -142,6 +229,12 @@ fn main() {
     // Optional in-tree cache for offline builds.
     let in_tree = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("firmware");
 
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_global(Some(Duration::from_secs(30)))
+        .build()
+        .into();
+
     for file in FIRMWARE_FILES {
         let dest = fw_out.join(file.name);
         if read_if_matches(&dest, file.sha256).is_some() {
@@ -153,7 +246,7 @@ fn main() {
             .as_ref()
             .and_then(|d| read_if_matches(&d.join(file.name), file.sha256))
             .or_else(|| read_if_matches(&in_tree.join(file.name), file.sha256))
-            .unwrap_or_else(|| download(file));
+            .unwrap_or_else(|| download(&agent, file).unwrap_or_else(|err| panic!("{err}")));
 
         std::fs::write(&dest, &bytes)
             .unwrap_or_else(|e| panic!("failed to write {}: {e}", dest.display()));

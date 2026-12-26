@@ -33,6 +33,8 @@ sha2 = "0.10"
 
 [dev-dependencies]
 dma-api = { workspace = true, features = ["pool"] }
+sha2 = "0.10"
+ureq = "3.6"
 
 [target.'cfg(not(target_os = "none"))'.dev-dependencies]
 # Path-only test support is stripped from published packages, avoiding a cycle
