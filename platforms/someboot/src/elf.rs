@@ -2,48 +2,65 @@ use core::ops::Range;
 
 // RELA 重定位结构 (参考 include/uapi/linux/elf.h)
 #[repr(C)]
-#[cfg(target_pointer_width = "64")]
-pub struct Rela {
-    pub r_offset: u64, // 需要重定位的地址
-    pub r_info: u64,   // 类型和符号索引
-    pub r_addend: i64, // 加数值
-}
-
-#[repr(C)]
-#[cfg(target_pointer_width = "32")]
-pub struct Rela {
+#[cfg(any(target_pointer_width = "32", test))]
+pub struct Rela32 {
     pub r_offset: u32, // 需要重定位的地址
     pub r_info: u32,   // 类型和符号索引
     pub r_addend: i32, // 加数值
 }
 
-#[cfg(target_pointer_width = "64")]
-impl Rela {
-    /// ELF64_R_TYPE: the type occupies the low 32 bits of `r_info`.
-    #[inline]
-    fn r_type_raw(&self) -> u32 {
-        self.r_info as u32
-    }
-
-    /// Whether `r_info` encodes exactly this relocation type with no symbol index.
-    #[inline]
-    fn r_info_matches(&self, r_type: u32) -> bool {
-        self.r_info == u64::from(r_type)
-    }
+#[repr(C)]
+#[cfg(any(target_pointer_width = "64", test))]
+pub struct Rela64 {
+    pub r_offset: u64, // 需要重定位的地址
+    pub r_info: u64,   // 类型和符号索引
+    pub r_addend: i64, // 加数值
 }
 
 #[cfg(target_pointer_width = "32")]
-impl Rela {
+pub type Rela = Rela32;
+#[cfg(target_pointer_width = "64")]
+pub type Rela = Rela64;
+
+const fn relocation_type_raw(r_info: u64, elf64: bool) -> u32 {
+    if elf64 {
+        r_info as u32
+    } else {
+        (r_info & 0xFF) as u32
+    }
+}
+
+const fn relocation_info_matches(r_info: u64, r_type: u32) -> bool {
+    r_info == r_type as u64
+}
+
+#[cfg(any(target_pointer_width = "32", test))]
+impl Rela32 {
     /// ELF32_R_TYPE: the type occupies the low 8 bits of `r_info`.
     #[inline]
     fn r_type_raw(&self) -> u32 {
-        (self.r_info & 0xFF) as u32
+        relocation_type_raw(u64::from(self.r_info), false)
     }
 
     /// Whether `r_info` encodes exactly this relocation type with no symbol index.
     #[inline]
     fn r_info_matches(&self, r_type: u32) -> bool {
-        self.r_info == r_type
+        relocation_info_matches(u64::from(self.r_info), r_type)
+    }
+}
+
+#[cfg(any(target_pointer_width = "64", test))]
+impl Rela64 {
+    /// ELF64_R_TYPE: the type occupies the low 32 bits of `r_info`.
+    #[inline]
+    fn r_type_raw(&self) -> u32 {
+        relocation_type_raw(self.r_info, true)
+    }
+
+    /// Whether `r_info` encodes exactly this relocation type with no symbol index.
+    #[inline]
+    fn r_info_matches(&self, r_type: u32) -> bool {
+        relocation_info_matches(self.r_info, r_type)
     }
 }
 
@@ -147,12 +164,12 @@ mod tests {
         let base = destination.as_mut_ptr() as usize;
         let mut records = [
             Rela {
-                r_offset: base as u64,
+                r_offset: base as _,
                 r_info: 3,
                 r_addend: 123,
             },
             Rela {
-                r_offset: (&raw mut outside) as usize as u64,
+                r_offset: (&raw mut outside) as usize as _,
                 r_info: 3,
                 r_addend: 456,
             },
@@ -171,14 +188,18 @@ mod tests {
         );
         assert_eq!(outside, 0, "writes must stay inside the image");
 
-        records[1].r_offset = (base + size_of::<usize>()) as u64;
+        records[1].r_offset = (base + size_of::<usize>()) as _;
         // SAFETY: the same owned table now targets only destination's words.
         assert!(unsafe { apply_reloc(0, start, end, 3, base..base + size_of_val(&destination)) });
         assert_eq!(destination, [123, 456]);
 
-        for info in [4, (1 << 32) | 3] {
+        #[cfg(target_pointer_width = "64")]
+        let rejected_infos = [4u64, (1u64 << 32) | 3];
+        #[cfg(target_pointer_width = "32")]
+        let rejected_infos = [4u64, (1u64 << 24) | 3];
+        for info in rejected_infos {
             destination = [0; 2];
-            records[1].r_info = info;
+            records[1].r_info = info as _;
             // SAFETY: the table and storage are unchanged; unsupported types
             // and symbol references must fail before the first valid write.
             assert!(!unsafe {
@@ -189,11 +210,31 @@ mod tests {
 
         records[0].r_info = 0;
         records[1].r_info = 3;
-        records[1].r_offset = start as usize as u64;
+        records[1].r_offset = start as usize as _;
         // SAFETY: the table is owned writable storage. Even when it is within
         // the permitted allocation, relocation must not overwrite records.
         assert!(!unsafe { apply_reloc(0, start, end, 3, start as usize..end as usize) });
-        assert_eq!(records[0].r_offset, base as u64);
+        assert_eq!(records[0].r_offset as usize, base);
+    }
+
+    #[test]
+    fn elf32_relative_relocation_encoding_matches_the_abi() {
+        assert_eq!(size_of::<Rela32>(), 12);
+        let relative = Rela32 {
+            r_offset: 0x1000,
+            r_info: 3,
+            r_addend: 42,
+        };
+        assert_eq!(relative.r_type_raw(), 3);
+        assert!(relative.r_info_matches(3));
+
+        let symbol_reference = Rela32 {
+            r_offset: 0x1000,
+            r_info: 0x103,
+            r_addend: 42,
+        };
+        assert_eq!(symbol_reference.r_type_raw(), 3);
+        assert!(!symbol_reference.r_info_matches(3));
     }
 
     #[cfg(all(
