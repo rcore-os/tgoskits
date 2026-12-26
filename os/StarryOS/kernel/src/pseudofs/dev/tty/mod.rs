@@ -416,20 +416,24 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                             false
                         }
                         TCOFLUSH => {
-                            self.ldisc.lock().discard_output(&self.writer)?;
+                            // Synchronize pending echo before dropping `ldisc`
+                            // so `writer.discard_output()` runs without holding
+                            // `ldisc` across backend flush or TX wakes.
+                            self.ldisc.lock().discard_pending_echo();
+                            self.writer.discard_output()?;
                             true
                         }
                         TCIOFLUSH => {
-                            let mut ldisc = self.ldisc.lock();
-                            ldisc.discard_output(&self.writer)?;
-                            ldisc.drain_input()?;
+                            self.ldisc.lock().discard_pending_echo();
+                            self.writer.discard_output()?;
+                            self.ldisc.lock().drain_input()?;
                             true
                         }
                         _ => return Err(StarryError::InvalidInput),
                     };
                     if wake_tx && let Some(source) = self.writer.tx_poll_source() {
-                        // Both `ldisc` and backend output locks have been
-                        // released, satisfying `PollSet::wake`'s re-entrancy
+                        // SAFETY: Neither `ldisc` nor any backend output lock
+                        // is held, satisfying `PollSet::wake`'s re-entrancy
                         // safety contract.
                         unsafe { source.wake(IoEvents::OUT) };
                     }

@@ -21,6 +21,21 @@ pub const fn is_staged_stream_flags(flags: NodeFlags) -> bool {
         && !flags.intersects(NodeFlags::PACKET.union(NodeFlags::BLOCKING))
 }
 
+/// Error classification for [`write_staged`].
+pub trait StagedWriteError: From<VfsError> {
+    /// Returns `true` when `self` represents a backend contract violation
+    /// (such as [`VfsError::InvalidInput`] for an out-of-bounds write count or
+    /// mismatched backend kind) that must never be masked by prior committed
+    /// progress in [`StagedWritePolicy::StreamProgressFirst`].
+    fn is_contract_error(&self) -> bool;
+}
+
+impl StagedWriteError for VfsError {
+    fn is_contract_error(&self) -> bool {
+        matches!(self, VfsError::InvalidInput)
+    }
+}
+
 /// Controls partial-write continuation, error reporting after committed
 /// progress, and zero-length probes for [`write_staged`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -34,7 +49,11 @@ pub enum StagedWritePolicy {
     /// - Empty sources invoke `write_chunk(&[])` once for terminal error
     ///   checks (e.g. `EIO`) without reading `src` or waiting for room.
     /// - Once `total > 0` input bytes have been committed, any subsequent
-    ///   source read error or backend error returns `Ok(total)`.
+    ///   source read error or non-contract backend error (such as `WouldBlock`,
+    ///   `Interrupted`, or `Io`) returns `Ok(total)`. Backend contract
+    ///   violations where [`StagedWriteError::is_contract_error`] returns
+    ///   `true` (such as [`VfsError::InvalidInput`] from an out-of-bounds
+    ///   write count) are never masked and always propagate as `Err`.
     /// - When `nonblocking` is `true`, a short write within a staged chunk
     ///   returns `Ok(total)` immediately, whereas a completely consumed
     ///   chunk may continue to the next chunk.
@@ -51,8 +70,9 @@ pub enum StagedWritePolicy {
 /// - `src` is read at most once per chunk; retries inside `write_chunk` only
 ///   observe `&scratch[offset..read]`.
 /// - `write_chunk` must return a byte count in `0..=slice.len()`. Returning a
-///   count larger than `slice.len()` is a backend contract violation and
-///   always fails with [`VfsError::InvalidInput`] without silent clamping.
+///   count larger than `slice.len()`, or propagating a contract error
+///   ([`StagedWriteError::is_contract_error`]), always fails with `Err` even
+///   after earlier chunks committed progress.
 /// - Returning `Ok(0)` terminates the loop cleanly with `Ok(total)`.
 pub fn write_staged<S, E, F>(
     src: &mut S,
@@ -62,7 +82,7 @@ pub fn write_staged<S, E, F>(
 ) -> Result<usize, E>
 where
     S: Read + IoBuf + ?Sized,
-    E: From<VfsError>,
+    E: StagedWriteError,
     F: FnMut(&[u8]) -> Result<usize, E>,
 {
     let progress_first = matches!(policy, StagedWritePolicy::StreamProgressFirst { .. });
@@ -100,7 +120,9 @@ where
             let remaining = &scratch[offset..read];
             let written = match write_chunk(remaining) {
                 Ok(written) => written,
-                Err(_) if progress_first && total > 0 => return Ok(total),
+                Err(err) if progress_first && total > 0 && !err.is_contract_error() => {
+                    return Ok(total);
+                }
                 Err(err) => return Err(err),
             };
             if written > remaining.len() {

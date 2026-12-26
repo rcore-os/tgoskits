@@ -23,8 +23,8 @@ use crate::{
 mod backend;
 mod data;
 pub use backend::{
-    FileBackend, MAX_PACKET_RECORD, OpenedFileIo, StagedWritePolicy, is_staged_stream_flags,
-    write_staged,
+    FileBackend, MAX_PACKET_RECORD, OpenedFileIo, StagedWriteError, StagedWritePolicy,
+    is_staged_stream_flags, write_staged,
 };
 pub use data::{FileDataBinding, FileDataHandle};
 
@@ -1630,6 +1630,47 @@ mod tests {
         );
         drop(oob_file);
         assert_eq!(oob_updates.load(Ordering::Relaxed), 0);
+
+        // 6. Through `write_staged(StreamProgressFirst)`, a contract violation
+        //    from `write_stream_once` after earlier committed progress still
+        //    propagates `InvalidInput`, whereas a recoverable `WouldBlock` / `Io`
+        //    returns the committed byte count.
+        let (staged_oob_loc, _) = make_location();
+        let staged_oob_io = SpyOpenedIo::new(
+            NodeFlags::NON_CACHEABLE | NodeFlags::STREAM,
+            [Ok(2), Ok(99)],
+        );
+        let staged_oob_file = File::new(FileBackend::new_direct(staged_oob_loc), FileFlags::WRITE)
+            .bind_opened_io(staged_oob_io);
+        let mut src = &b"abcdef"[..];
+        let mut scratch = [0u8; 4];
+        assert_eq!(
+            write_staged(
+                &mut src,
+                &mut scratch,
+                StagedWritePolicy::StreamProgressFirst { nonblocking: false },
+                |slice| staged_oob_file.write_stream_once(slice),
+            ),
+            Err(VfsError::InvalidInput)
+        );
+
+        let (staged_io_loc, _) = make_location();
+        let staged_io = SpyOpenedIo::new(
+            NodeFlags::NON_CACHEABLE | NodeFlags::STREAM,
+            [Ok(2), Err(VfsError::Io)],
+        );
+        let staged_io_file = File::new(FileBackend::new_direct(staged_io_loc), FileFlags::WRITE)
+            .bind_opened_io(staged_io);
+        let mut src_io = &b"abcdef"[..];
+        assert_eq!(
+            write_staged(
+                &mut src_io,
+                &mut scratch,
+                StagedWritePolicy::StreamProgressFirst { nonblocking: false },
+                |slice| staged_io_file.write_stream_once(slice),
+            ),
+            Ok(2)
+        );
     }
 
     #[test]

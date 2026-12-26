@@ -767,13 +767,12 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         Ok(())
     }
 
-    pub fn discard_output(&self, writer: &W) -> StarryResult<()> {
+    pub fn discard_pending_echo(&self) {
         if let Processor::InterruptDriven(reader) = &self.processor {
             // Synchronize with the input worker so echo generated before this
             // flush is either pending here or already queued in the backend.
             reader.lock().echo.discard_pending();
         }
-        writer.discard_output()
     }
 
     fn sync_termios_update_locked(&mut self, reader: &mut InputReader<R, W>) {

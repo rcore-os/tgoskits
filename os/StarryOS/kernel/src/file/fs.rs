@@ -476,6 +476,15 @@ impl File {
     }
 }
 
+impl ax_fs_ng::file::StagedWriteError for StarryError {
+    fn is_contract_error(&self) -> bool {
+        matches!(
+            self,
+            StarryError::InvalidInput | StarryError::Vfs(axfs_ng_vfs::VfsError::InvalidInput)
+        )
+    }
+}
+
 fn alloc_stream_write_scratch(remaining: usize) -> StarryResult<Vec<u8>> {
     let cap = remaining.min(ax_io::DEFAULT_BUF_SIZE);
     let mut scratch = Vec::new();
@@ -1165,6 +1174,46 @@ mod tests {
             res_oob,
             Err(StarryError::Vfs(VfsError::InvalidInput))
         ));
+
+        // Contract errors returned directly as Err(InvalidInput) (e.g. from
+        // `File::write_stream_once` detecting an out-of-bounds driver return)
+        // must also propagate instead of being masked by prior progress.
+        let mut src_vfs_invalid = CountingSrc::new(b"abcdef");
+        let mut invalid_step = 0usize;
+        let res_vfs_invalid = write_staged(
+            &mut src_vfs_invalid,
+            &mut scratch2,
+            StagedWritePolicy::StreamProgressFirst { nonblocking: false },
+            |_| {
+                invalid_step += 1;
+                if invalid_step == 1 {
+                    Ok::<usize, StarryError>(2)
+                } else {
+                    Err(StarryError::Vfs(VfsError::InvalidInput))
+                }
+            },
+        );
+        assert!(matches!(
+            res_vfs_invalid,
+            Err(StarryError::Vfs(VfsError::InvalidInput))
+        ));
+
+        let mut src_starry_invalid = CountingSrc::new(b"abcdef");
+        let mut starry_invalid_step = 0usize;
+        let res_starry_invalid = write_staged(
+            &mut src_starry_invalid,
+            &mut scratch2,
+            StagedWritePolicy::StreamProgressFirst { nonblocking: false },
+            |_| {
+                starry_invalid_step += 1;
+                if starry_invalid_step == 1 {
+                    Ok::<usize, StarryError>(2)
+                } else {
+                    Err(StarryError::InvalidInput)
+                }
+            },
+        );
+        assert!(matches!(res_starry_invalid, Err(StarryError::InvalidInput)));
     }
 
     #[test]

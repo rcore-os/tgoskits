@@ -139,7 +139,8 @@ struct UsbSerialSession {
 /// # Lock ordering
 /// 1. `Tty::write_lock` (user writes only; never acquired by TX worker, echo,
 ///    flush, drain, termios update, or teardown)
-/// 2. `Terminal::termios_update` / `Tty::ldisc`
+/// 2. `Terminal::termios_update` (never acquired by `Tty::poll` or TX wakers;
+///    `Tty::ldisc` is dropped before `discard_output`)
 /// 3. `UsbSerialBackendState::output_lock` (serializes `bulk_out`, `drain`,
 ///    `discard_output`, and `update_termios`; never acquired by `with_tx` or
 ///    `try_write`)
@@ -377,8 +378,10 @@ impl Drop for TxPauseGuard<'_> {
             st.free_room() > 0 && !self.backend.session_closing.load(Ordering::Acquire)
         };
         if should_wake {
-            // SAFETY: `tx_queue` spinlock has been dropped and unpaused state
-            // is published before waking TX waiters.
+            // SAFETY: `tx_queue` spinlock and `output_lock` have been released,
+            // unpaused state is published, and neither `Tty::ldisc` nor any
+            // lock re-entered by `Tty::poll()` or a TX waker is held
+            // (`Terminal::termios_update` is only used to serialize `TCSETS*`).
             unsafe { self.backend.output_source.wake(IoEvents::OUT) };
         }
     }

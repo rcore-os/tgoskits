@@ -483,8 +483,8 @@ impl TtyWrite for PtyWriter {
             self.consumer.lock().clear();
         }
         self.endpoint.notify_packet(TIOCPKT_FLUSHWRITE);
-        // `Tty::ioctl` wakes `tx_poll_source` after dropping both this lock
-        // scope and its enclosing `ldisc` lock.
+        // `Tty::ioctl` runs `discard_output` without holding `ldisc` and wakes
+        // `tx_poll_source` once this lock scope has been released.
         Ok(())
     }
 
