@@ -496,11 +496,23 @@ pub fn sys_mprotect(
         let Some(fragment) = aspace.next_advice_fragment(cursor, end) else {
             return Err(StarryError::NoMemory);
         };
+        if permission_flags.contains(MmapProt::GROWDOWN) {
+            // Linux's do_mprotect_pkey() locates the first VMA in [addr, end)
+            // via vma_find() before checking VM_GROWSDOWN, so a leading gap
+            // followed by a non-growable VMA returns EINVAL.
+            return Err(StarryError::InvalidInput);
+        }
         if fragment.gap_before {
             // Linux's do_mprotect_pkey() commits each VMA in address order and
             // returns ENOMEM when the next VMA does not begin at the cursor.
             // Earlier fragments deliberately remain published.
             return Err(StarryError::NoMemory);
+        }
+        if permission_flags.contains(MmapProt::GROWSUP) {
+            // StarryOS VMAs do not yet track VM_GROWSUP, so non-growable
+            // mappings beginning at cursor reject PROT_GROWSUP with EINVAL
+            // after the leading-gap ENOMEM check.
+            return Err(StarryError::InvalidInput);
         }
         let fragment_start = fragment.range.start;
         let fragment_size = fragment.range.size();

@@ -51,7 +51,7 @@ fn shared_tmpfs() -> StarryResult<Filesystem> {
     let filesystem = axfs_backends::memory::tmpfs();
     // Configure boot-owned shared directories before publishing their mounts.
     // Generic RAM filesystems retain their own root-directory policy.
-    filesystem.root_dir().update_metadata(MetadataUpdate {
+    filesystem.root_dir().apply_metadata_raw(MetadataUpdate {
         mode: Some(NodePermission::from_bits_truncate(0o1777)),
         owner: Some((0, 0)),
         ..Default::default()

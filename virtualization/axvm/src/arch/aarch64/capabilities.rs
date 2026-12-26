@@ -44,8 +44,8 @@ impl GuestBootPlatform for Aarch64Arch {
     }
 }
 
-pub(crate) fn host_fdt_bootarg() -> usize {
-    ax_std::os::arceos::modules::ax_hal::dtb::get_bootarg()
+pub(crate) fn host_fdt_bootarg() -> Option<usize> {
+    ax_std::os::arceos::modules::ax_hal::dtb::try_get_bootarg()
 }
 
 pub(crate) fn host_phys_to_virt(paddr: ax_memory_addr::PhysAddr) -> ax_memory_addr::VirtAddr {

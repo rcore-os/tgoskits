@@ -148,6 +148,7 @@ fn prepare_vm(policy: SchedulePolicy, bridge: Arc<Bridge>) -> Result<VmCreatePla
         images: Arc::new(Images),
         vcpu_schedule_policy: policy,
         cpu_freq_backend: None,
+        native_power_reservation: None,
     })
 }
 

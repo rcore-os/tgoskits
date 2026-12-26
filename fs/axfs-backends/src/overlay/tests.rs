@@ -1203,15 +1203,17 @@ fn borrowed_path_mount_admits_selected_parents_and_atomic_whiteout_replacement()
         .update_metadata(MetadataUpdate {
             mode: Some(NodePermission::from_bits_truncate(0o750)),
             owner: Some((11, 12)),
-            atime: Some(core::time::Duration::from_secs(13)),
-            mtime: Some(core::time::Duration::from_secs(14)),
+            atime: Some(axfs_ng_vfs::FileTime::from_secs(13)),
+            mtime: Some(axfs_ng_vfs::FileTime::from_secs(14)),
+            ctime: Some(axfs_ng_vfs::FileTime::from_secs(15)),
         })
         .unwrap();
     deep.update_metadata(MetadataUpdate {
         mode: Some(NodePermission::from_bits_truncate(0o711)),
         owner: Some((21, 22)),
-        atime: Some(core::time::Duration::from_secs(23)),
-        mtime: Some(core::time::Duration::from_secs(24)),
+        atime: Some(axfs_ng_vfs::FileTime::from_secs(23)),
+        mtime: Some(axfs_ng_vfs::FileTime::from_secs(24)),
+        ctime: Some(axfs_ng_vfs::FileTime::from_secs(25)),
     })
     .unwrap();
     deep.set_xattr(
@@ -1352,14 +1354,16 @@ fn borrowed_path_mount_admits_selected_parents_and_atomic_whiteout_replacement()
                 actual.uid,
                 actual.gid,
                 actual.atime,
-                actual.mtime
+                actual.mtime,
+                actual.ctime
             ),
             (
                 expected.mode.bits(),
                 expected.uid,
                 expected.gid,
                 expected.atime,
-                expected.mtime
+                expected.mtime,
+                expected.ctime
             )
         );
     }
@@ -1550,6 +1554,43 @@ fn lower_hard_links_in_distinct_directories_share_copy_up_but_not_bindings() {
     let alias = right.lookup_no_follow("alias").unwrap();
     assert!(!original.ptr_eq(&alias));
     assert_eq!(original.inode(), alias.inode());
+
+    // Lower hard links share one inode-owned metadata lock before copy-up,
+    // keep the exact same lock identity across copy-up and re-lookup, and
+    // remain isolated from distinct overlay inodes.
+    let lock_before = original
+        .entry()
+        .as_file()
+        .unwrap()
+        .inner()
+        .metadata_lock()
+        .unwrap();
+    assert!(core::ptr::eq(
+        lock_before,
+        alias
+            .entry()
+            .as_file()
+            .unwrap()
+            .inner()
+            .metadata_lock()
+            .unwrap()
+    ));
+    let left_lock_before = left
+        .entry()
+        .as_dir()
+        .unwrap()
+        .inner()
+        .metadata_lock()
+        .unwrap();
+    let right_lock = right
+        .entry()
+        .as_dir()
+        .unwrap()
+        .inner()
+        .metadata_lock()
+        .unwrap();
+    assert!(!core::ptr::eq(left_lock_before, right_lock));
+
     assert_eq!(
         open_write(original.clone())
             .unwrap()
@@ -1562,6 +1603,102 @@ fn lower_hard_links_in_distinct_directories_share_copy_up_but_not_bindings() {
         Ok(3)
     );
     assert_eq!(&bytes, b"new");
+
+    // Copy-up and fresh re-lookup preserve the file's and directory's
+    // canonical InodeOwner lock identity, and TypeMap mutation cannot replace it.
+    *original.entry().user_data() = axfs_ng_vfs::TypeMap::new();
+    let re_looked_file = left.lookup_no_follow("file").unwrap();
+    assert!(core::ptr::eq(
+        lock_before,
+        re_looked_file
+            .entry()
+            .as_file()
+            .unwrap()
+            .inner()
+            .metadata_lock()
+            .unwrap()
+    ));
+    let re_looked_left = merged.lookup_no_follow("left").unwrap();
+    assert!(core::ptr::eq(
+        left_lock_before,
+        re_looked_left
+            .entry()
+            .as_dir()
+            .unwrap()
+            .inner()
+            .metadata_lock()
+            .unwrap()
+    ));
+
+    // OverlayDir and OverlayFile metadata transactions commit through raw
+    // upper apply without nesting InodeLocks, serialize aliases, isolate
+    // distinct inodes, and release on error exit.
+    re_looked_left
+        .update_metadata(MetadataUpdate {
+            mode: Some(NodePermission::from_bits_truncate(0o750)),
+            ctime: Some(axfs_ng_vfs::FileTime::from_secs(42)),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(left.metadata().unwrap().mode.bits(), 0o750);
+    assert_eq!(
+        left.metadata().unwrap().ctime,
+        axfs_ng_vfs::FileTime::from_secs(42)
+    );
+    std::thread::scope(|scope| {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let orig_ref = &original;
+        let holder = scope.spawn(move || {
+            orig_ref
+                .with_metadata_transaction(|tx| -> VfsResult<()> {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    tx.update(MetadataUpdate {
+                        mode: Some(NodePermission::from_bits_truncate(0o640)),
+                        ..Default::default()
+                    })
+                })
+                .unwrap();
+        });
+        entered_rx.recv().unwrap();
+        // Distinct directory inode transaction completes while file lock is held.
+        right
+            .with_metadata_transaction(|tx| -> VfsResult<()> {
+                tx.update(MetadataUpdate {
+                    mode: Some(NodePermission::from_bits_truncate(0o700)),
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+        let alias_ref = &alias;
+        let waiter = scope.spawn(move || {
+            alias_ref
+                .with_metadata_transaction(|tx| -> VfsResult<()> {
+                    assert_eq!(tx.metadata()?.mode.bits(), 0o640);
+                    tx.update(MetadataUpdate {
+                        mode: Some(NodePermission::from_bits_truncate(0o600)),
+                        ..Default::default()
+                    })
+                })
+                .unwrap();
+        });
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        waiter.join().unwrap();
+    });
+    assert_eq!(
+        original
+            .with_metadata_transaction(|_| -> VfsResult<()> { Err(VfsError::PermissionDenied) }),
+        Err(VfsError::PermissionDenied)
+    );
+    assert_eq!(
+        alias
+            .with_metadata_transaction(|tx| -> VfsResult<u16> { Ok(tx.metadata()?.mode.bits()) })
+            .unwrap(),
+        0o600
+    );
+
     right.rename("alias", &right, "moved").unwrap();
     assert!(right.lookup_no_follow("moved").unwrap().ptr_eq(&alias));
     assert!(left.lookup_no_follow("file").unwrap().ptr_eq(&original));
