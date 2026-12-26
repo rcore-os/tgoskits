@@ -475,10 +475,7 @@ command = "cargo xtask clippy --all"
             "cargo xtask arceos test qemu --arch riscv32 --test-group rust",
         )
         self.assertTrue(riscv32[0]["require_qemu_riscv32"])
-        self.assertEqual(
-            riscv32[0]["container_image"],
-            "ghcr.io/rcore-os/tgoskits-container:latest",
-        )
+        self.assertEqual(riscv32[0]["container_image"], "base")
         self.assertTrue(plan["arceos_required"])
 
     def test_pull_request_crate_impact_selects_every_check_for_matching_os(
