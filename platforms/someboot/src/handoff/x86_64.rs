@@ -15,10 +15,30 @@ pub struct X86WarmHandoff {
     rsdp: usize,
 }
 
+impl HandoffRecord {
+    // An explicit pending range can hold the temporary record and stack.
+    // Never infer that permission from a projected KImage/BootData range.
+    pub(crate) fn pending_transition(&self, range: PhysicalRange) -> bool {
+        self.memory_map
+            .get(..self.memory_map_len as usize)
+            .is_some_and(|regions| {
+                regions.iter().any(|r| {
+                    r.kind == memory_kind::RECLAIMABLE
+                        && r.range.start <= range.start
+                        && range
+                            .end()
+                            .zip(r.range.end())
+                            .is_some_and(|(end, limit)| end <= limit)
+                })
+            })
+    }
+}
+
 impl X86WarmHandoff {
     /// Checks the layout before stopping any services. All addresses are physical.
     /// The record may still reside in the loader's virtual mapping. Its final
-    /// location, stack and RSDP must occupy disjoint reserved ranges.
+    /// location and stack must stay protected until takeover. The RSDP must
+    /// remain in a disjoint permanent firmware reservation.
     ///
     /// # Errors
     /// Propagates record validation errors. Returns [`HandoffError::InvalidTarget`]
@@ -53,11 +73,13 @@ impl X86WarmHandoff {
         // Projection coalesces adjacent reservations. It never creates or
         // reassigns RESERVED, whose map entries may start at physical zero.
         let map = record.receiver_map(&[])?;
-        for range in [info, rsdp, stack] {
+        for (range, temporary) in [(info, true), (rsdp, false), (stack, true)] {
+            let pending = temporary && record.pending_transition(range);
             if !range.valid()
                 || range.overlaps(record.caller_image)
                 || !map.regions[..map.len].iter().any(|r| {
-                    r.kind == memory_kind::RESERVED
+                    (r.kind == memory_kind::RESERVED
+                        || (pending && r.kind == memory_kind::RECLAIMABLE))
                         && r.range.start <= range.start
                         && r.range.end() >= range.end()
                 })

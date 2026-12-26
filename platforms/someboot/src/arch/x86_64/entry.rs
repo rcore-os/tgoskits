@@ -24,8 +24,9 @@ pub extern "C" fn kernel_entry() -> ! {
 /// # Safety
 /// A trusted loader verified relocation and identity mapping for one CPU with
 /// local interrupts masked and `RSP % 16 == 8`. RDI is a valid post-EBS v4
-/// `HandoffRecord` and RSI the ACPI 2 RSDP physical address. The record, stack
-/// and ACPI tables lie in RESERVED ranges and do not overlap the target image
+/// `HandoffRecord` and RSI the ACPI 2 RSDP physical address. Only the record and
+/// stack may use explicitly pending pages. ACPI tables require permanent
+/// reservations. These objects must not overlap the target image
 /// or one another; ACPI data referenced by those ranges is readable and
 /// immutable within the identity mapping, and the stack remains writable.
 #[unsafe(no_mangle)]
@@ -52,7 +53,18 @@ pub unsafe extern "C" fn x86_64_warm_entry_rust(pointer: *const HandoffRecord, r
         .receiver_map(&[])
         .unwrap_or_else(|_| reject("invalid receiver memory map"));
     let reserved = |start: usize, len: usize| reserved_contains(&map, start, len);
-    if !reserved(pointer as usize, size_of::<HandoffRecord>()) {
+    let storage = crate::boot_resources::PhysicalRange::new(
+        pointer as u64,
+        size_of::<HandoffRecord>() as u64,
+    );
+    if !reserved(pointer as usize, size_of::<HandoffRecord>())
+        && !(record.pending_transition(storage)
+            && map.regions[..map.len].iter().any(|r| {
+                r.kind == memory_kind::RECLAIMABLE
+                    && r.range.start <= storage.start
+                    && r.range.end() >= storage.end()
+            }))
+    {
         reject("record is not reserved");
     }
     // SAFETY: the loader guarantees mapped, readable retained firmware pages,

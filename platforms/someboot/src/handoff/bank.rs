@@ -1,5 +1,4 @@
-//! Restricted single-vCPU Q35 profile. Only the donated bank can be reused.
-use ranges_ext::RangeOp;
+//! Restricted single-vCPU Q35 profile. Only the donated bank is free before takeover.
 
 use super::{
     HandoffError, X86WarmHandoff,
@@ -7,7 +6,7 @@ use super::{
 };
 use crate::{
     boot_resources::{AllocationSnapshot, PhysicalRange},
-    mem::MemoryType,
+    mem::{MemoryCache, MemoryDescriptor, MemoryMapping, MemoryType},
 };
 
 const INVALID: HandoffError = HandoffError::InvalidTarget;
@@ -31,10 +30,70 @@ fn add(record: &mut HandoffRecord, start: u64, end: u64, kind: u32) -> Result<()
     Ok(())
 }
 
+// The frozen map describes ownership at boot, not current allocator use.
+// Only the exclusively leased target bank can be made free before takeover.
+fn append_previous(
+    record: &mut HandoffRecord,
+    bank: PhysicalRange,
+    descriptors: &[MemoryDescriptor],
+) -> Result<(), HandoffError> {
+    use memory_kind::{MMIO, RECLAIMABLE, RESERVED};
+    let end = bank.end().ok_or(INVALID)?;
+    let mut covered = 0u64;
+    for desc in descriptors {
+        let start = desc.physical_start as u64;
+        let stop = start
+            .checked_add(desc.size_in_bytes as u64)
+            .ok_or(INVALID)?;
+        let kind = match desc.memory_type {
+            MemoryType::Mmio => MMIO,
+            MemoryType::Reserved | MemoryType::FirmwareRuntime => RESERVED,
+            MemoryType::Free
+            | MemoryType::KImage
+            | MemoryType::PerCpuData
+            | MemoryType::BootData
+            | MemoryType::ReclaimableInitramfs
+                if matches!(
+                    desc.mapping,
+                    MemoryMapping::Mapped {
+                        cache: MemoryCache::Normal,
+                        writable: true,
+                        ..
+                    }
+                ) =>
+            {
+                RECLAIMABLE
+            }
+            // An address-space envelope is not an owned allocation.
+            MemoryType::Ram => continue,
+            _ => return Err(INVALID),
+        };
+        if stop <= bank.start || start >= end {
+            add(record, start, stop, kind)?;
+            continue;
+        }
+        if !matches!(
+            desc.memory_type,
+            MemoryType::Free | MemoryType::ReclaimableInitramfs
+        ) {
+            return Err(INVALID);
+        }
+        let lo = start.max(bank.start);
+        let hi = stop.min(end);
+        covered = covered.checked_add(hi - lo).ok_or(INVALID)?;
+        add(record, start, lo, kind)?;
+        add(record, hi, stop, kind)?;
+    }
+    if covered != bank.len {
+        return Err(INVALID);
+    }
+    Ok(())
+}
+
 impl X86WarmHandoff {
     /// Creates a post-EBS record for one isolated, contiguous low-memory bank.
-    /// The first 2 MiB hold transition tables, record and stack. No memory
-    /// outside this bank will enter the receiver's free list.
+    /// The first 2 MiB hold transition tables, record and stack. The receiver
+    /// must replace those and quiesce the old context before reusing them.
     ///
     /// # Errors
     /// Rejects missing ACPI, unsupported placement or an invalid v4 record.
@@ -51,7 +110,7 @@ impl X86WarmHandoff {
         cmdline: &str,
         entry: u64,
     ) -> Result<Self, HandoffError> {
-        use memory_kind::{BOOT_DATA, FREE, MMIO, RESERVED};
+        use memory_kind::{BOOT_DATA, FREE, RECLAIMABLE, RESERVED};
         let end = bank.end().ok_or(INVALID)?;
         if end > 1 << 31
             || !bank.valid()
@@ -76,7 +135,7 @@ impl X86WarmHandoff {
             range: image,
         };
         record.allocation_count = 1;
-        add(record, bank.start, image.start, RESERVED)?;
+        add(record, bank.start, image.start, RECLAIMABLE)?;
         let stop = image.end().ok_or(INVALID)?;
         add(record, image.start, stop, BOOT_DATA)?;
         if archive.len != 0 {
@@ -100,17 +159,7 @@ impl X86WarmHandoff {
         } else {
             add(record, stop, end, FREE)?;
         }
-        // Omit outgoing RAM entirely. Preserve firmware reservations and MMIO
-        // from the original platform map instead of guessing the ACPI range.
-        for desc in crate::mem::memory_map() {
-            let kind = match desc.memory_type {
-                MemoryType::Mmio => MMIO,
-                MemoryType::Reserved | MemoryType::FirmwareRuntime => RESERVED,
-                _ => continue,
-            };
-            let r = desc.range();
-            add(record, r.start as u64, r.end as u64, kind)?;
-        }
+        append_previous(record, bank, crate::mem::memory_map())?;
         let retained = |addr: usize, bytes: usize| {
             let range = PhysicalRange::new(addr as u64, bytes as u64);
             range.end().is_some_and(|limit| limit <= 1 << 31)
