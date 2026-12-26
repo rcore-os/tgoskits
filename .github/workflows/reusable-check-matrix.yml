@@ -140,6 +140,10 @@ jobs:
           test -f "${xtask_path}"
           chmod +x "${xtask_path}"
           test -x "${xtask_path}"
+          firmware="$GITHUB_WORKSPACE/target/aic8800-firmware"
+          awk '!/^#/ { sub(/^.*\//, "", $2); print $1 "  " $2 }' drivers/net/aic8800/firmware.sha256 |
+            (cd "$firmware" && sha256sum --strict --check -)
+          echo "AIC8800_FIRMWARE_DIR=$firmware" >> "$GITHUB_ENV"
 
       - name: Set up Node
         if: matrix.node_version != '' && matrix.container_image == ''
@@ -211,11 +215,16 @@ jobs:
               -v "$GITHUB_WORKSPACE:/workspace" -w /workspace
               -v "$command_file:/run-check.sh:ro"
               -e GITHUB_WORKSPACE=/workspace -e RUNNER_TEMP=/tmp
-              -e CI=true -e CARGO_TERM_COLOR -e SINCE_REF -e USE_XTASK_BIN
+              -e CI=true -e CARGO_TERM_COLOR -e SINCE_REF -e USE_XTASK_BIN -e OFFLINE
               -e STARRY_APK_REGION -e STARRY_APK_MIRROR
               "$PREPARED_IMAGE" bash -e -o pipefail -c '
                 test "$TGOSKITS_PREBUILT_CONTAINER" = 1
                 git config --global --add safe.directory /workspace
+                if [[ "$OFFLINE" == true ]]; then
+                  test "$CARGO_NET_OFFLINE" = true
+                  test -s "$TGOS_PREBUILT_ASSETS_DIR/images.toml"
+                  cargo metadata --locked --offline --format-version 1 > /dev/null
+                fi
                 source /run-check.sh')
           fi
           if [ "${PERFORMANCE_REPORT}" = "true" ]; then
@@ -263,7 +272,7 @@ jobs:
         run: |
           set -euo pipefail
           test -x target/debug/tg-xtask
-          tar -cf "${RUNNER_TEMP}/tg-xtask-bin.tar" target/debug/tg-xtask
+          tar -cf "${RUNNER_TEMP}/tg-xtask-bin.tar" target/debug/tg-xtask target/aic8800-firmware
 
       - name: Upload tg-xtask binary artifact
         if: success() && matrix.upload_xtask_bin_artifact

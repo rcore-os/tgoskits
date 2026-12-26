@@ -18,6 +18,7 @@ STARRY = tuple(f"starry-{arch}" for arch in ARCHES)
 IMAGES = {
     "base": (None, ("container/Dockerfile", "rust-toolchain.toml",
                     "apps/starry/hdl-lang/setup-hdl-toolchain.sh", "container/install-go.sh",
+                    "drivers/net/aic8800/firmware.sha256", "container/install-aic8800.sh",
                     "container/check-env.sh", "container/check-qemu.sh")),
     "axvisor-lvz": ("base", ("container/Dockerfile.axvisor-lvz",)),
     "formal-verification": ("base", ("container/formal-verification/Dockerfile",

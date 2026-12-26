@@ -25,6 +25,7 @@ FULL_PATHS = {
     Path("Cargo.toml"),
     Path("rust-toolchain"),
     Path("rust-toolchain.toml"),
+    Path("drivers/net/aic8800/firmware.sha256"),
     Path("apps/starry/hdl-lang/setup-hdl-toolchain.sh"),
 }
 SOFT_GLOBAL_PATHS = {Path("Cargo.lock")}

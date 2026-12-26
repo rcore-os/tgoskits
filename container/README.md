@@ -6,6 +6,8 @@
 
 固定宿主依赖在 Dockerfile 构建时准备，Starry 四架构的 QEMU 系统测试与内核测试还会预置锁定依赖与客户机资源。
 
+公共镜像按照 [驱动清单](../drivers/net/aic8800/firmware.sha256) 下载并校验 AIC8800 固件，设置 `AIC8800_FIRMWARE_DIR=/opt/firmware/aic8800`。同步检查把固件与 `tg-xtask` 一起打包。标准库测试和静态检查在自托管主机上按同一清单验证固件，使用工作目录中的副本。更新固件时只需修改驱动清单，公共镜像及其派生镜像会随之更新。
+
 ### 1.1 工具链
 
 基础镜像包含 Ubuntu 24.04、QEMU 11.1.1、四种架构的 musl C/C++ 交叉编译器、用户态静态 QEMU，以及 `rust-toolchain.toml` 指定的 Rust 工具链。额外安装四种架构的 musl Rust targets，供应用辅助程序使用。
