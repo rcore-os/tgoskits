@@ -10,6 +10,7 @@ use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, PhysAddr, PhysAddrRange, VirtAddr
 #[cfg(feature = "graphics")]
 use ax_mm::SharedBuffer;
 use ax_mm::paging::MappingFlags;
+#[cfg(feature = "graphics")]
 use dma_api::CpuMemoryType;
 
 use super::{MappingOperation, SharedMemoryObject};

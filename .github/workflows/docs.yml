@@ -21,8 +21,10 @@ on:
       - "net/**/README*.md"
       - "platforms/**/Cargo.toml"
       - "platforms/**/README*.md"
-      - "os/**/Cargo.toml"
-      - "os/**/README*.md"
+      - "compat/**/Cargo.toml"
+      - "compat/**/README*.md"
+      - "kernels/**/Cargo.toml"
+      - "kernels/**/README*.md"
       - "apps/**"
       - ".github/workflows/docs.yml"
   # Fallback for nights when the benchmark update job cannot dispatch this workflow.

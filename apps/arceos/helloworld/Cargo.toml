@@ -20,7 +20,7 @@ block-root-smoke = ["initramfs-smoke", "ax-std/ext4fs", "ax-std/nvme"]
 [dependencies]
 ax-std = { workspace = true, optional = true, features = ["default"] }
 ax-plat = { workspace = true, optional = true }
-axplat-dyn = { workspace = true, optional = true }
+axplat-dyn = { workspace = true, optional = true, features = ["smp"] }
 ax-fs-ng = { workspace = true, optional = true }
 
 someboot = { workspace = true, optional = true, features = ["boot-resources"] }

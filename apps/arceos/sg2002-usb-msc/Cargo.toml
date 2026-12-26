@@ -10,17 +10,15 @@ ax-std = ["dep:ax-irq", "dep:ax-time", "dep:ax-runtime", "dep:ax-std"]
 usb-msc = [
     "ax-std",
     "dep:ax-driver",
-    "dep:axplat-dyn",
     "dep:crab-usb",
     "dep:rdrive",
     "ax-std/paging",
     "ax-std/std-compat",
     "ax-driver/serial",
     "ax-driver/sg2002-dwc2",
-    "axplat-dyn/thead-mae",
 ]
 
-axtest = ["usb-msc", "dep:arceos", "arceos/smp", "axplat-dyn/smp", "axplat-dyn/tls"]
+axtest = ["usb-msc", "dep:arceos", "arceos/smp", "axplat-dyn/thead-mae", "axplat-dyn/smp", "axplat-dyn/tls"]
 arceos = ["usb-msc", "ax-std/arceos"]
 
 [lints.rust]
