@@ -55,6 +55,8 @@ struct ServerState {
     counters: Counters,
     stop: AtomicBool,
     sequence: AtomicU64,
+    /// Request-level evidence lines (`[mock] req#N ...`) for the report.
+    events: Mutex<Vec<String>>,
 }
 
 #[derive(Default)]
@@ -94,6 +96,7 @@ impl MockServer {
             counters: Counters::default(),
             stop: AtomicBool::new(false),
             sequence: AtomicU64::new(0),
+            events: Mutex::new(Vec::new()),
         });
         let accept_state = Arc::clone(&state);
         let accept_thread = thread::Builder::new()
@@ -114,6 +117,11 @@ impl MockServer {
     /// Snapshot of the protocol counters.
     pub fn stats(&self) -> MockStats {
         self.state.counters.snapshot()
+    }
+
+    /// Snapshot of the request-level evidence log (oldest first).
+    pub fn event_log(&self) -> Vec<String> {
+        lock(&self.state.events).clone()
     }
 
     /// Stop accepting connections and join the accept thread. Idempotent.
@@ -148,6 +156,10 @@ fn accept_loop(listener: TcpListener, state: Arc<ServerState>) {
 }
 
 impl ServerState {
+    fn record(&self, line: impl Into<String>) {
+        lock(&self.events).push(format!("[mock] {}", line.into()));
+    }
+
     fn handle_connection(&self, mut stream: TcpStream) {
         let request = match read_request(&mut stream) {
             Ok(request) => request,
@@ -177,10 +189,46 @@ impl ServerState {
         };
         model_request.request_index = self.sequence.fetch_add(1, Ordering::SeqCst);
 
+        self.record(format!(
+            "req#{} request tools={} tool_results={}",
+            model_request.request_index,
+            model_request.tools.len(),
+            model_request.tool_results.len()
+        ));
+        for result in &model_request.tool_results {
+            self.record(format!(
+                "req#{} tool_result id={} error={}",
+                model_request.request_index, result.id, result.is_error
+            ));
+        }
+
         let reply = {
             let mut handler = lock(&self.handler);
             handler(&model_request)
         };
+
+        match &reply {
+            MockReply::Tools(calls) => {
+                self.record(format!(
+                    "req#{} reply tools={}",
+                    model_request.request_index,
+                    calls.len()
+                ));
+                for call in calls {
+                    self.record(format!(
+                        "req#{} tool_call name={} id={}",
+                        model_request.request_index, call.name, call.id
+                    ));
+                }
+            }
+            MockReply::Text(_) => {
+                self.record(format!("req#{} reply text", model_request.request_index))
+            }
+            MockReply::HttpError { status, .. } => self.record(format!(
+                "req#{} reply error={}",
+                model_request.request_index, status
+            )),
+        }
 
         if model_request.stream {
             self.counters.sse_responses.fetch_add(1, Ordering::SeqCst);
