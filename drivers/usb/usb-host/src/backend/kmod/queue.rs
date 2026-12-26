@@ -44,6 +44,7 @@ const SLOT_READING: u8 = 3;
 
 pub struct FinishedData<C> {
     taken: AtomicBool,
+    abandoned: AtomicBool,
     state: AtomicU8,
     waker: AtomicWaker,
     data: UnsafeCell<Option<C>>,
@@ -54,6 +55,7 @@ impl<C> FinishedData<C> {
         Self {
             state: AtomicU8::new(SLOT_EMPTY),
             taken: AtomicBool::new(false),
+            abandoned: AtomicBool::new(false),
             waker: AtomicWaker::new(),
             data: UnsafeCell::new(None),
         }
@@ -134,14 +136,31 @@ impl<C> Finished<C> {
         if data.taken.swap(true, Ordering::AcqRel) {
             panic!("take_waiter called multiple times for the same addr");
         }
+        data.abandoned.store(false, Ordering::Release);
         TWaiter {
             finished: data.clone(),
+            completed: false,
         }
     }
 }
 
 pub struct TWaiter<C> {
     finished: Arc<FinishedData<C>>,
+    completed: bool,
+}
+
+impl<C> Drop for TWaiter<C> {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        self.finished.waker.take();
+        self.finished.abandoned.store(true, Ordering::SeqCst);
+        if self.finished.get_finished().is_some() {
+            self.finished.abandoned.store(false, Ordering::Release);
+            self.finished.taken.store(false, Ordering::Release);
+        }
+    }
 }
 
 impl<C> Future for TWaiter<C> {
@@ -150,11 +169,17 @@ impl<C> Future for TWaiter<C> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         if let Some(res) = this.finished.get_finished() {
+            this.completed = true;
+            this.finished.taken.store(false, Ordering::Release);
             return Poll::Ready(res);
         }
         this.finished.register(cx.waker());
         match this.finished.get_finished() {
-            Some(res) => Poll::Ready(res),
+            Some(res) => {
+                this.completed = true;
+                this.finished.taken.store(false, Ordering::Release);
+                Poll::Ready(res)
+            }
             None => Poll::Pending,
         }
     }
@@ -166,6 +191,9 @@ impl<C> FinishedData<C> {
     }
 
     fn clear(&self) {
+        if self.taken.load(Ordering::Acquire) {
+            return;
+        }
         loop {
             match self.state.load(Ordering::Acquire) {
                 SLOT_EMPTY => return,
@@ -216,7 +244,14 @@ impl<C> FinishedData<C> {
         unsafe {
             *self.data.get() = Some(value);
         }
-        self.state.store(SLOT_READY, Ordering::Release);
+        self.state.store(SLOT_READY, Ordering::SeqCst);
+        if self.abandoned.load(Ordering::SeqCst) {
+            if self.get_finished().is_some() {
+                self.abandoned.store(false, Ordering::Release);
+                self.taken.store(false, Ordering::Release);
+            }
+            return;
+        }
         self.waker.wake();
     }
 
@@ -236,5 +271,98 @@ impl<C> FinishedData<C> {
         let value = unsafe { (*self.data.get()).take() };
         self.state.store(SLOT_EMPTY, Ordering::Release);
         value
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use core::{
+        future::Future,
+        pin::Pin,
+        ptr,
+        task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
+    };
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use super::*;
+
+    fn noop_waker() -> Waker {
+        fn clone(_: *const ()) -> RawWaker {
+            RawWaker::new(ptr::null(), &VTABLE)
+        }
+        fn noop(_: *const ()) {}
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+        // SAFETY: VTABLE functions are stateless no-ops.
+        unsafe { Waker::from_raw(RawWaker::new(ptr::null(), &VTABLE)) }
+    }
+
+    #[test]
+    fn waiter_releases_slot_after_completion_for_address_reuse() {
+        let addr = BusAddr::from(0x1000u64);
+        let finished = Finished::<u32>::new([addr].into_iter());
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        let mut waiter = finished.take_waiter(addr);
+        assert_eq!(Pin::new(&mut waiter).poll(&mut cx), Poll::Pending);
+
+        finished.set_finished(addr, 1);
+        assert_eq!(Pin::new(&mut waiter).poll(&mut cx), Poll::Ready(1));
+        drop(waiter);
+
+        let mut reused = finished.take_waiter(addr);
+        assert_eq!(Pin::new(&mut reused).poll(&mut cx), Poll::Pending);
+        finished.set_finished(addr, 2);
+        assert_eq!(Pin::new(&mut reused).poll(&mut cx), Poll::Ready(2));
+    }
+
+    #[test]
+    fn cancelled_pending_waiter_blocks_reuse_until_delayed_completion() {
+        let addr = BusAddr::from(0x2000u64);
+        let finished = Finished::<u32>::new([addr].into_iter());
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        let mut waiter = finished.take_waiter(addr);
+        assert_eq!(Pin::new(&mut waiter).poll(&mut cx), Poll::Pending);
+        drop(waiter);
+
+        // Even if the ring calls clear_finished() before take_waiter(), the slot
+        // must remain occupied until hardware finishes the abandoned command.
+        finished.clear_finished(addr);
+        let reuse_before_completion = catch_unwind(AssertUnwindSafe(|| {
+            drop(finished.take_waiter(addr));
+        }));
+        assert!(reuse_before_completion.is_err());
+
+        // Delayed completion drains the stale event and releases the slot.
+        finished.set_finished(addr, 100);
+        finished.clear_finished(addr);
+
+        // Subsequent reuse must not observe the stale completion.
+        let mut next = finished.take_waiter(addr);
+        assert_eq!(Pin::new(&mut next).poll(&mut cx), Poll::Pending);
+        finished.set_finished(addr, 200);
+        assert_eq!(Pin::new(&mut next).poll(&mut cx), Poll::Ready(200));
+    }
+
+    #[test]
+    fn cancelled_waiter_after_completion_already_arrived_releases_slot() {
+        let addr = BusAddr::from(0x3000u64);
+        let finished = Finished::<u32>::new([addr].into_iter());
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        let waiter = finished.take_waiter(addr);
+        finished.set_finished(addr, 42);
+        // Drop without polling: stale completion should be drained and slot released.
+        drop(waiter);
+
+        let mut next = finished.take_waiter(addr);
+        assert_eq!(Pin::new(&mut next).poll(&mut cx), Poll::Pending);
+        finished.set_finished(addr, 99);
+        assert_eq!(Pin::new(&mut next).poll(&mut cx), Poll::Ready(99));
     }
 }
