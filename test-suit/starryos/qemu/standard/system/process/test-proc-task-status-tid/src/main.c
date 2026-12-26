@@ -794,6 +794,307 @@ static int wait_for_blocked_read(pid_t child)
     return ok;
 }
 
+static const char *unprivileged_runner_stage(int code)
+{
+    if (code >= 20 && code <= 26) {
+        return "setup";
+    }
+    if (code >= 27 && code <= 29) {
+        return "dumpable";
+    }
+    if (code >= 30 && code <= 33) {
+        return "attach";
+    }
+    if (code >= 34 && code <= 37) {
+        return "seize";
+    }
+    return "unknown";
+}
+
+/* Verify that a cached /proc/<pid>/syscall record bound to an open description
+ * cannot be read past a security-context transition (dumpable 0 -> 1 or exec),
+ * even when the inheriting reader is fully authorized on the target's NEW
+ * state; non-zero retries must not splice old and new snapshots, while
+ * restarting from offset 0 generates a fresh authorized snapshot. */
+static int check_cached_record_context_invalidation(void)
+{
+    int result = 1;
+
+    /* Subcase 1: target starts as UID 1000 with dumpable == 0. Root caches a
+     * 4-byte prefix; target then enables dumpable == 1 and enters phase 2.
+     * Unprivileged UID 1000 inheriting the same open fd is authorized on the
+     * NEW state, but MUST NOT read the cached dumpable == 0 tail (nor splice
+     * at non-zero offset), and MUST succeed when restarting at offset 0. */
+    int p1[2] = { -1, -1 };
+    int p2[2] = { -1, -1 };
+    unsigned char b1 = 0, b2 = 0;
+    if (pipe(p1) < 0 || pipe(p2) < 0) {
+        if (p1[0] >= 0) { close(p1[0]); close(p1[1]); }
+        return fail("create context-invalidation pipes");
+    }
+    int p1_rd = p1[0];
+    int p2_rd = p2[0];
+    pid_t target = fork();
+    if (target == 0) {
+        close(p1[1]);
+        close(p2[1]);
+        if (setgid(1000) < 0 || setuid(1000) < 0 ||
+            prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) < 0) {
+            _exit(50);
+        }
+        if (syscall(SYS_read, p1[0], &b1, 1UL, 0x101UL, 0x102UL, 0x103UL) != 1) {
+            _exit(51);
+        }
+        if (prctl(PR_SET_DUMPABLE, 1, 0, 0, 0) < 0) {
+            _exit(52);
+        }
+        if (syscall(SYS_read, p2[0], &b2, 1UL, 0x201UL, 0x202UL, 0x203UL) != 1) {
+            _exit(53);
+        }
+        _exit(0);
+    }
+    close(p1[0]);
+    close(p2[0]);
+    if (target < 0) {
+        close(p1[1]);
+        close(p2[1]);
+        return fail("fork dumpable-transition target");
+    }
+
+    char path[64], line[256];
+    snprintf(path, sizeof(path), "/proc/%ld/syscall", (long)target);
+    int fd_shared = open(path, O_RDONLY);
+    int fd_probe = open(path, O_RDONLY);
+    int p1_sent = 0;
+    if (fd_shared < 0 || fd_probe < 0) {
+        fail("open dumpable-transition target syscall");
+        goto cleanup_dumpable;
+    }
+    if (wait_until_blocked_read(fd_probe, p1_rd, (unsigned long)&b1,
+                                0x101UL, 0x102UL, 0x103UL, line, sizeof(line), NULL) != 0) {
+        printf("FAIL: dumpable-transition target never entered phase 1, last=%s\n", line);
+        goto cleanup_dumpable;
+    }
+    char head[8];
+    if (read(fd_shared, head, 4) != 4) {
+        fail("cache dumpable=0 prefix on fd_shared");
+        goto cleanup_dumpable;
+    }
+    if (write(p1[1], "1", 1) != 1) {
+        fail("advance dumpable-transition target to phase 2");
+        goto cleanup_dumpable;
+    }
+    p1_sent = 1;
+    char phase2_line[256];
+    if (wait_until_blocked_read(fd_probe, p2_rd, (unsigned long)&b2,
+                                0x201UL, 0x202UL, 0x203UL, phase2_line, sizeof(phase2_line),
+                                NULL) != 0) {
+        printf("FAIL: dumpable-transition target never entered phase 2, last=%s\n", phase2_line);
+        goto cleanup_dumpable;
+    }
+
+    pid_t reader_b = fork();
+    if (reader_b == 0) {
+        close(fd_probe);
+        close(p1[1]);
+        close(p2[1]);
+        if (setgid(1000) < 0 || setuid(1000) < 0 ||
+            prctl(PR_SET_DUMPABLE, 1, 0, 0, 0) < 0) {
+            _exit(60);
+        }
+        char tmp[256];
+        /* First contiguous read at offset 4 must reject the stale dumpable=0 cache. */
+        errno = 0;
+        if (!(read(fd_shared, tmp, sizeof(tmp) - 1) == -1 && errno == EPERM)) {
+            _exit(61);
+        }
+        /* Second retry at non-zero offset 4 must still fail (no splicing). */
+        errno = 0;
+        if (!(pread(fd_shared, tmp, sizeof(tmp) - 1, 4) == -1 && errno == EPERM)) {
+            _exit(62);
+        }
+        /* Restarting from offset 0 must succeed and expose phase 2's fresh snapshot. */
+        if (lseek(fd_shared, 0, SEEK_SET) != 0) {
+            _exit(63);
+        }
+        ssize_t n = read(fd_shared, tmp, sizeof(tmp) - 1);
+        if (n <= 0) {
+            _exit(64);
+        }
+        tmp[n] = '\0';
+        struct parsed_syscall snap;
+        if (parse_syscall_line(tmp, &snap) != 0 || snap.is_running ||
+            snap.nr != SYS_read || snap.args[3] != 0x201UL ||
+            snap.args[4] != 0x202UL || snap.args[5] != 0x203UL) {
+            _exit(65);
+        }
+        _exit(0);
+    }
+    int rb_st = 0;
+    if (reader_b < 0 || waitpid(reader_b, &rb_st, 0) != reader_b ||
+        !WIFEXITED(rb_st) || WEXITSTATUS(rb_st) != 0) {
+        printf("FAIL: cached record survived dumpable 0->1 transition (status=%#x code=%d)\n",
+               rb_st, WIFEXITED(rb_st) ? WEXITSTATUS(rb_st) : -1);
+        goto cleanup_dumpable;
+    }
+    result = 0;
+
+cleanup_dumpable:
+    if (fd_probe >= 0) close(fd_probe);
+    if (fd_shared >= 0) close(fd_shared);
+    if (!p1_sent && write(p1[1], "1", 1) != 1) {
+        kill(target, SIGKILL);
+        result = 1;
+    }
+    if (write(p2[1], "2", 1) != 1) {
+        kill(target, SIGKILL);
+        result = 1;
+    }
+    close(p1[1]);
+    close(p2[1]);
+    int tst = 0;
+    if (waitpid(target, &tst, 0) != target || !WIFEXITED(tst) || WEXITSTATUS(tst) != 0) {
+        kill(target, SIGKILL);
+        waitpid(target, &tst, 0);
+        result = 1;
+    }
+    if (result != 0) {
+        return 1;
+    }
+
+    /* Subcase 2: exec image transition within the same UID 1000 / dumpable == 1.
+     * Pre-exec cached tail must be rejected after execve; reading from offset 0
+     * must succeed and return a valid post-exec snapshot. */
+    result = 1;
+    int ep_in[2] = { -1, -1 };
+    int ep_ready[2] = { -1, -1 };
+    if (pipe(ep_in) < 0 || pipe(ep_ready) < 0) {
+        if (ep_in[0] >= 0) { close(ep_in[0]); close(ep_in[1]); }
+        return fail("create exec-invalidation pipes");
+    }
+    pid_t etarget = fork();
+    if (etarget == 0) {
+        close(ep_in[1]);
+        close(ep_ready[0]);
+        if (setgid(1000) < 0 || setuid(1000) < 0 ||
+            prctl(PR_SET_DUMPABLE, 1, 0, 0, 0) < 0) {
+            _exit(70);
+        }
+        unsigned char go = 0;
+        if (read(ep_in[0], &go, 1) != 1) {
+            _exit(71);
+        }
+        if (dup2(ep_in[0], 0) < 0 || dup2(ep_ready[1], 3) < 0) {
+            _exit(72);
+        }
+        if (ep_in[0] != 0 && ep_in[0] != 3) close(ep_in[0]);
+        if (ep_ready[1] != 0 && ep_ready[1] != 3) close(ep_ready[1]);
+        execl("/bin/sh", "sh", "-c", "printf R >&3; read _x", (char *)NULL);
+        _exit(73);
+    }
+    close(ep_in[0]);
+    close(ep_ready[1]);
+    if (etarget < 0) {
+        close(ep_in[1]);
+        close(ep_ready[0]);
+        return fail("fork exec-transition target");
+    }
+
+    char epath[64];
+    snprintf(epath, sizeof(epath), "/proc/%ld/syscall", (long)etarget);
+    int efd = open(epath, O_RDONLY);
+    int ep_go_sent = 0;
+    if (efd < 0) {
+        fail("open exec-transition target syscall");
+        goto cleanup_exec;
+    }
+    /* Wait until etarget dropped to UID 1000 and entered its pre-exec read. */
+    for (int attempt = 0; attempt < 3000; ++attempt) {
+        struct stat est;
+        struct parsed_syscall esnap;
+        if (stat(epath, &est) == 0 && est.st_uid == 1000 &&
+            read_syscall_snapshot_at0(efd, line, sizeof(line), &esnap) == 0 &&
+            !esnap.is_running && esnap.nr == SYS_read) {
+            break;
+        }
+        usleep(1000);
+    }
+    if (lseek(efd, 0, SEEK_SET) != 0 || read(efd, head, 4) != 4) {
+        fail("cache pre-exec prefix on efd");
+        goto cleanup_exec;
+    }
+    if (write(ep_in[1], "g", 1) != 1) {
+        fail("trigger execve in etarget");
+        goto cleanup_exec;
+    }
+    ep_go_sent = 1;
+    char ready_ch = 0;
+    if (read(ep_ready[0], &ready_ch, 1) != 1 || ready_ch != 'R') {
+        fail("wait for post-exec shell ready");
+        goto cleanup_exec;
+    }
+
+    pid_t ereader = fork();
+    if (ereader == 0) {
+        close(ep_in[1]);
+        close(ep_ready[0]);
+        if (setgid(1000) < 0 || setuid(1000) < 0 ||
+            prctl(PR_SET_DUMPABLE, 1, 0, 0, 0) < 0) {
+            _exit(74);
+        }
+        char tmp[256];
+        errno = 0;
+        if (!(read(efd, tmp, sizeof(tmp) - 1) == -1 && errno == EPERM)) {
+            _exit(75);
+        }
+        errno = 0;
+        if (!(pread(efd, tmp, sizeof(tmp) - 1, 4) == -1 && errno == EPERM)) {
+            _exit(76);
+        }
+        if (lseek(efd, 0, SEEK_SET) != 0) {
+            _exit(77);
+        }
+        ssize_t n = read(efd, tmp, sizeof(tmp) - 1);
+        if (n <= 0) {
+            _exit(78);
+        }
+        tmp[n] = '\0';
+        struct parsed_syscall snap;
+        if (parse_syscall_line(tmp, &snap) != 0) {
+            _exit(79);
+        }
+        _exit(0);
+    }
+    int er_st = 0;
+    if (ereader < 0 || waitpid(ereader, &er_st, 0) != ereader ||
+        !WIFEXITED(er_st) || WEXITSTATUS(er_st) != 0) {
+        printf("FAIL: cached record survived execve transition (status=%#x code=%d)\n",
+               er_st, WIFEXITED(er_st) ? WEXITSTATUS(er_st) : -1);
+        goto cleanup_exec;
+    }
+    result = 0;
+
+cleanup_exec:
+    if (efd >= 0) close(efd);
+    close(ep_ready[0]);
+    if (!ep_go_sent) {
+        kill(etarget, SIGKILL);
+    } else if (write(ep_in[1], "\n", 1) != 1) {
+        kill(etarget, SIGKILL);
+    }
+    close(ep_in[1]);
+    int est = 0;
+    if (waitpid(etarget, &est, 0) != etarget ||
+        (ep_go_sent && (!WIFEXITED(est) || WEXITSTATUS(est) != 0))) {
+        kill(etarget, SIGKILL);
+        waitpid(etarget, &est, 0);
+        if (result == 0) {
+            result = 1;
+        }
+    }
+    return result;
+}
+
 static int check_unprivileged_permissions(int *skipped_checks)
 {
     if (geteuid() != 0) {
@@ -936,11 +1237,14 @@ static int check_unprivileged_permissions(int *skipped_checks)
         if (seize_child == 0) {
             close(sp[1]);
             unsigned char got = 0;
-            ssize_t bn = 0;
-            int be = 0;
-            if (read_byte_eintr(sp[0], &got, &bn, &be) != 0) {
-                fprintf(stderr, "seize_child read failed: n=%zd errno=%d\n", bn, be);
-                _exit(bn == 0 ? 40 : 41);
+            /* No userspace EINTR retry loop: PTRACE_INTERRUPT + PTRACE_CONT /
+             * PTRACE_DETACH with no delivered signal must transparently restart
+             * the blocked read() without leaking a spurious EINTR. */
+            errno = 0;
+            ssize_t n = read(sp[0], &got, 1);
+            if (n != 1) {
+                fprintf(stderr, "seize_child read failed: n=%zd errno=%d\n", n, errno);
+                _exit(n == 0 ? 40 : (errno == EINTR ? 43 : 41));
             }
             if (got != 's') {
                 fprintf(stderr, "seize_child read mismatch: got=%#x\n", got);
@@ -983,7 +1287,9 @@ static int check_unprivileged_permissions(int *skipped_checks)
     int status = 0;
     if (runner < 0 || waitpid(runner, &status, 0) != runner ||
         !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        printf("FAIL: unprivileged same-UID / dumpable=0 check failed (status=%#x)\n", status);
+        int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        printf("FAIL: unprivileged same-UID / ptrace check failed (stage=%s code=%d status=%#x)\n",
+               unprivileged_runner_stage(code), code, status);
         return 1;
     }
 
@@ -1166,6 +1472,9 @@ cleanup_xtarget:
         } else {
             close(done_p[1]);
         }
+    }
+    if (result == 0 && check_cached_record_context_invalidation() != 0) {
+        result = 1;
     }
     return result;
 }

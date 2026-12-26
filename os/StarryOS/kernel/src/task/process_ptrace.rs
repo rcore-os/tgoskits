@@ -1,6 +1,6 @@
 //! Ptrace ownership, stop records, and architecture register snapshots.
 
-use alloc::{collections::BTreeMap, sync::Arc};
+use alloc::{collections::BTreeMap, string::String, sync::Arc};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use ax_runtime::hal::cpu::user::UserContext;
@@ -35,37 +35,104 @@ pub(crate) enum PtraceAccessMode {
     AttachReal,
 }
 
-/// Checks whether `caller` may inspect or attach to `target` under `mode`.
+/// Observed security context of one exact target task at the instant
+/// [`ptrace_authorize_context`] evaluated authorization.
+///
+/// Retaining the immutable `Arc`s (`target_identity`, `target_cred`, and
+/// `target_image`) prevents heap-address reuse while a cached record holds
+/// this context, so `Arc::ptr_eq` uniquely identifies the exact target thread,
+/// credential generation, and exec image generation (since every `execve`
+/// commit replaces `ProcessData::exe_path` with a newly allocated `Arc`).
+#[derive(Clone)]
+pub(crate) struct PtraceTargetContext {
+    target_identity: Arc<PidIdentity>,
+    target_cred: Arc<Cred>,
+    target_dumpable: i32,
+    target_image: Arc<String>,
+}
+
+impl PtraceTargetContext {
+    /// Captures the target thread's exact identity, immutable credential
+    /// snapshot, `dumpable` state, and exec image identity.
+    ///
+    /// Reads target credentials BEFORE `dumpable()` (SeqCst). Credential
+    /// setters clear `dumpable` before publishing new credentials, so any
+    /// observer that sees the new credentials is guaranteed to also observe
+    /// `dumpable == 0`.
+    pub(crate) fn capture(target: &UserTaskRef) -> Self {
+        let target_thread = target.as_thread();
+        let target_identity = target_thread.pid_identity();
+        let target_cred = target_thread.cred();
+        let target_dumpable = target_thread.proc_data.dumpable();
+        let target_image = target_thread.proc_data.exe_path();
+        Self {
+            target_identity,
+            target_cred,
+            target_dumpable,
+            target_image,
+        }
+    }
+
+    /// Returns whether two observations belong to the exact same target
+    /// security context (same thread identity, credential generation,
+    /// `dumpable` state, and exec image generation).
+    pub(crate) fn same_security_context(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.target_identity, &other.target_identity)
+            && Arc::ptr_eq(&self.target_cred, &other.target_cred)
+            && self.target_dumpable == other.target_dumpable
+            && Arc::ptr_eq(&self.target_image, &other.target_image)
+    }
+
+    fn authorizes(
+        &self,
+        caller: &UserTaskRef,
+        target: &UserTaskRef,
+        mode: PtraceAccessMode,
+    ) -> bool {
+        let caller_thread = caller.as_thread();
+        let target_thread = target.as_thread();
+        if Arc::ptr_eq(&caller_thread.proc_data, &target_thread.proc_data) {
+            return true;
+        }
+        let from = caller_thread.cred();
+        let same_user_ns = Arc::ptr_eq(from.user_namespace(), self.target_cred.user_namespace());
+        let has_cap_sys_ptrace = from.has_cap_in(
+            self.target_cred.user_namespace(),
+            linux_raw_sys::general::CAP_SYS_PTRACE,
+        );
+        ptrace_may_access_creds(
+            &from,
+            &self.target_cred,
+            same_user_ns,
+            has_cap_sys_ptrace,
+            self.target_dumpable,
+            mode,
+        )
+    }
+}
+
+/// Authorizes `caller` against `target` under `mode` and returns the exact
+/// [`PtraceTargetContext`] observation used to make that decision.
 ///
 /// Ptrace-relationship rules (such as rejecting self-attach or already-traced
 /// targets) belong to `ptrace(2)` itself and are intentionally excluded here so
 /// procfs readers only apply credential/dumpable/namespace authorization.
+pub(crate) fn ptrace_authorize_context(
+    caller: &UserTaskRef,
+    target: &UserTaskRef,
+    mode: PtraceAccessMode,
+) -> Option<PtraceTargetContext> {
+    let ctx = PtraceTargetContext::capture(target);
+    ctx.authorizes(caller, target, mode).then_some(ctx)
+}
+
+/// Checks whether `caller` may inspect or attach to `target` under `mode`.
 pub(crate) fn ptrace_may_access(
     caller: &UserTaskRef,
     target: &UserTaskRef,
     mode: PtraceAccessMode,
 ) -> bool {
-    let caller_thread = caller.as_thread();
-    let target_thread = target.as_thread();
-    if Arc::ptr_eq(&caller_thread.proc_data, &target_thread.proc_data) {
-        return true;
-    }
-    // Read target credentials BEFORE `dumpable()` (SeqCst). Credential setters
-    // clear `dumpable` before publishing new credentials, so any observer that
-    // sees the new credentials is guaranteed to also observe `dumpable == 0`.
-    let from = caller_thread.cred();
-    let to = target_thread.cred();
-    let same_user_ns = Arc::ptr_eq(from.user_namespace(), to.user_namespace());
-    let has_cap_sys_ptrace =
-        from.has_cap_in(to.user_namespace(), linux_raw_sys::general::CAP_SYS_PTRACE);
-    ptrace_may_access_creds(
-        &from,
-        &to,
-        same_user_ns,
-        has_cap_sys_ptrace,
-        target_thread.proc_data.dumpable(),
-        mode,
-    )
+    ptrace_authorize_context(caller, target, mode).is_some()
 }
 
 fn ptrace_may_access_creds(
