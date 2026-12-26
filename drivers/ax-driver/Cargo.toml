@@ -28,7 +28,7 @@ sg200x-audio = ["audio", "dep:sg200x-audio", "ax-sync/sleep"]
 virtio-snd = ["audio", "pci", "virtio", "dep:virtio-snd", "ax-sync/sleep"]
 # Use a weak feature edge to select the managed types without enabling the
 # same-named local feature that registers VirtIO GPU probes.
-display = ["dep:rdif-display", "dep:virtio-gpu", "virtio-gpu?/render"]
+display = ["dep:ax-sync", "dep:simple-display","dep:rdif-display", "dep:virtio-gpu", "virtio-gpu?/render"]
 gpu = ["display"]
 input = ["dep:rdif-input"]
 vsock = ["dep:rdif-vsock"]
@@ -209,6 +209,7 @@ rd-net = { workspace = true, optional = true }
 rdif-block = { workspace = true, optional = true }
 rdif-clk = { workspace = true, optional = true }
 rdif-cpufreq = { workspace = true, optional = true }
+simple-display = { workspace = true, optional = true }
 rdif-display = { workspace = true, optional = true }
 rdif-input = { workspace = true, optional = true }
 rdif-serial = { workspace = true, optional = true }

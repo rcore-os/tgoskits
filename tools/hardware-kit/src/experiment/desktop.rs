@@ -13,8 +13,86 @@ use super::{Workspace, lock, output, parse, read, xtask};
 use crate::workspace::{load, now, save};
 
 pub(super) const NAME: &str = "ubuntu-desktop";
+pub(super) const TERMINAL: &str = "local-terminal";
+const ALPINE: &str =
+    "id=disk0,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-x86_64-alpine.img";
 const APP: &str = "apps/starry/ubuntu-desktop";
 const DISK: &str = "id=disk0,if=none,format=raw,file=${workspace}/target/ubuntu-desktop/rootfs.raw";
+
+pub(super) fn graphical(meta: &Value) -> bool {
+    meta["os"] == "starry"
+        && meta["kind"] == "qemu"
+        && matches!(meta["preset"].as_str(), Some(NAME | TERMINAL))
+}
+
+/// Derive the graphical console from the ordinary StarryOS kernel and disk.
+pub(super) fn create_terminal(ws: &Workspace, dir: &Path) -> Result<()> {
+    let path = dir.join("build.toml");
+    output(
+        xtask(ws)?
+            .args(["starry", "defconfig", "qemu-x86_64", "--output"])
+            .arg(&path),
+    )?;
+    let mut build = parse(&read(&path)?)?;
+    let features = build["features"]
+        .as_array_mut()
+        .context("内核配置缺少 features")?;
+    for f in [
+        "local-terminal",
+        "ax-driver/virtio-gpu",
+        "ax-driver/virtio-input",
+    ] {
+        if !features.iter().any(|item| item == f) {
+            features.push(json!(f));
+        }
+    }
+    fs::write(path, toml::to_string_pretty(&build)?)?;
+    let mut cfg = parse(&read(
+        &ws.root.join("os/StarryOS/configs/qemu/qemu-x86_64.toml"),
+    )?)?;
+    let args = cfg["args"].as_array_mut().context("缺少 QEMU 参数")?;
+    let index = args
+        .iter()
+        .position(|s| s == "-nographic")
+        .context("预设显示参数已改变")?;
+    args.remove(index);
+    args.extend(
+        [
+            "-vnc",
+            "none",
+            "-serial",
+            "stdio",
+            "-vga",
+            "none",
+            "-device",
+            "virtio-gpu-pci,xres=1024,yres=768",
+            "-device",
+            "virtio-keyboard-pci",
+            // Studio forwards absolute pointer events even on text consoles.
+            "-device",
+            "virtio-tablet-pci",
+        ]
+        .map(Value::from),
+    );
+    // An explicit readiness check supports services without manual_desktop_v1.
+    cfg["shell_check_steps"] = json!([{"shell_prefix":"root@starry:", "shell_cmd":"test -c /dev/tty1 && echo READY_LOCAL","success_regex":[r"(?m)^READY_LOCAL\s*$"]}]);
+    fs::write(dir.join("qemu.toml"), toml::to_string_pretty(&cfg)?)?;
+    fs::write(
+        dir.join("experiment.toml"),
+        toml::to_string(&json!({"os":"starry","preset":TERMINAL,"kind":"qemu"}))?,
+    )?;
+    Ok(())
+}
+
+fn terminal_disk(ws: &Workspace) -> Result<PathBuf> {
+    crate::jobs::doctor()?;
+    let report = output(xtask(ws)?.args(["starry", "rootfs", "--arch", "x86_64"]))?;
+    let path = report
+        .lines()
+        .find_map(|line| line.strip_prefix("rootfs ready at "))
+        .context("未找到准备好的 Alpine 根镜像")?;
+    Path::new(path).canonicalize().map_err(Into::into)
+}
 
 pub(super) fn create(ws: &Workspace, dir: &Path) -> Result<()> {
     let app = ws.root.join(APP);
@@ -45,10 +123,17 @@ pub(super) fn execute(
     snapshot: &Path,
     name: &str,
     build_only: bool,
+    terminal: bool,
 ) -> Result<Value> {
     let target = ws.root.join("target/studio-desktop");
     let _guard = lock(&ws.home, "desktop.lock")?;
-    let disk = if build_only { None } else { Some(preflight()?) };
+    let disk = if build_only {
+        None
+    } else if terminal {
+        Some(terminal_disk(ws)?)
+    } else {
+        Some(preflight()?)
+    };
     let build = snapshot.join("build.toml");
     ensure!(
         parse(&read(&build)?)?["target"] == "x86_64-unknown-none",
@@ -72,12 +157,27 @@ pub(super) fn execute(
     fs::create_dir(&dir)?;
     let elf = dir.join("kernel.elf");
     fs::copy(target.join("x86_64-unknown-none/release/starryos"), &elf)?;
-    let config = prepare(snapshot, &dir, &disk)?;
+    let config = if terminal {
+        let mut cfg = parse(&read(&snapshot.join("qemu.toml"))?)?;
+        let args = cfg["args"].as_array_mut().context("缺少 QEMU 参数")?;
+        let drive = args
+            .iter_mut()
+            .find(|s| **s == ALPINE)
+            .context("请保留预设的 Alpine 系统盘")?;
+        ensure!(!disk.to_string_lossy().contains(','), "镜像路径不能含逗号");
+        *drive = json!(format!(
+            "id=disk0,if=none,format=raw,snapshot=on,file={}",
+            disk.display()
+        ));
+        cfg
+    } else {
+        prepare(snapshot, &dir, &disk)?
+    };
     let git = |args: &[&str]| output(Command::new("git").current_dir(&ws.root).args(args));
     let project = json!({
         "workspace": ws.id,
         "started": now(),
-        "profile": NAME,
+        "profile": if terminal {TERMINAL}else{NAME},
         "run_id": id,
         "experiment": name,
         "commit": git(&["rev-parse","HEAD"])?.trim(),

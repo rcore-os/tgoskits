@@ -508,7 +508,7 @@ SMP4、ITS、NVMe 测试停滞时，先采样各核调用栈和实际中断标�
 
 原生 EFI 入口在 `SetVirtualAddressMap` 成功后通过内核 DMW 发布 EFI 系统表，并归一化仍有效的表存储指针。EFI 函数入口沿用固件转换所得地址。StarryOS 的 LoongArch `qemu/openrc` 在内核初始化时调用 EFI `GetTime`，可用于验证离开固件恒等映射后仍能读取运行时服务表。
 
-LoongArch 固件通过硬件 DMW 访问缓存 RAM 和设备窗口。DMW 按窗口选择缓存类型和特权级，访问时绕过页表。清单中的 RO、XP 和 `no-map` 约束软件创建的映射与分配，无法为整个 DMW 提供逐页访问保护。发布 v4 继承记录时，将缓存固件运行时 RAM 编码为 `RESERVED`，将设备窗口编码为 `MMIO`。两类区间继续排除在回收分配之外。接收端通过保留的 DTB 重新应用 `no-map`。排查 `efi_handoff_seal_failed` 时，在串口按顺序确认 `ready_to_handoff`、`runtime_handoff_devices_stopped` 和目标内核输出，并检查运行时描述符能否保留原有 DMW 缓存策略。
+LoongArch 固件通过硬件 DMW 访问缓存 RAM 和设备窗口。DMW 按窗口选择缓存类型和特权级，访问时绕过页表。清单中的 RO、XP 和 `no-map` 约束软件创建的映射与分配，无法为整个 DMW 提供逐页访问保护。发布 v5 继承记录时，将缓存固件运行时 RAM 编码为 `RESERVED`，将设备窗口编码为 `MMIO`。两类区间继续排除在回收分配之外。接收端通过保留的 DTB 重新应用 `no-map`。排查 `efi_handoff_seal_failed` 时，在串口按顺序确认 `ready_to_handoff`、`runtime_handoff_devices_stopped` 和目标内核输出，并检查运行时描述符能否保留原有 DMW 缓存策略。
 
 ## Banana Pi BPI-SM10（K3）
 
@@ -1008,7 +1008,7 @@ OUT2 与所需 IER 来源，不能为此调用完整 startup 或重设波特率�
 - 目标退出 Boot Services 后的虚拟地址图不能假设只有 32 项；保留 descriptor stride、version 和尾随字节，避免早期堆分配。
 - `Exiting UEFI boot services...` 是视频 ConOut 关闭前的最后输出。3A6000 ArceOS 板测通过 HTTP job cmdline 传入 `earlycon=ns16550,mmio,0x1fe001e0`，让目标早期日志进入同一 UART；不能依赖 USB loader 的 cmdline 自动继承，也不猜测 console 或 guest selector。
 
-- 公共启动资源位于 `someboot::boot_resources`，交接描述、v4 协议和应用元数据位于
+- 公共启动资源位于 `someboot::boot_resources`，交接描述、v5 协议和应用元数据位于
   `someboot::handoff`。`boot-resources` 可独立于交接、网络和 OTA 使用；
   `efi-handoff = ["efi", "boot-resources"]` 只开启交接生产。普通 EFI 消费随构建脚本
   派生的 `cfg(efi)`，不能替换成 `feature = "efi"` 或依赖生产端。旧 `efi-loader`、
@@ -1039,12 +1039,12 @@ OUT2 与所需 IER 来源，不能为此调用完整 startup 或重设波特率�
   固件文件读取使用固件分配的单页缓冲，再 CPU 复制至内核直接映射；不要把内核
   虚拟地址交给固件 DMA。首个 A.EFI 必须保存原始文件，不能保存已修改的运行数据段，
   否则失败 trial 回滚时稳定槽可能无法重新执行。
-- `handoff::protocol::HandoffRecord` v4 沿用 GUID
+- `handoff::protocol::HandoffRecord` v5 沿用 GUID
   `7b9fa931-a25b-d043-b13c-63435428c473`，不包含固定池或 OTA 槽字段。固件活动模式
   不替换内存图；继承模式要求资源由保留的启动内存覆盖，目标及
   initramfs 位于显式存活分配内且不覆盖不可变前缀。调用方镜像可以占用资源池的空余容量；
   `HandoffRecord::validate()` 要求整个存活分配（含归档填充页）由原图的 `BootData` 覆盖，
-  且不能与 `caller_image` 重叠。v3 通过版本和大小拒绝，v2 旧 GUID
+  且不能与 `caller_image` 重叠。v3 和 v4 通过版本和大小拒绝，v2 旧 GUID
   继续明确拒绝。生产者、
   目标与 A/B 槽必须一起重建。`handoff/received/loongarch64.rs` 将完整记录复制，
   并由 `handoff/received` 保存元数据；内存图恢复属于交接消费，`boot_payload` 仅管理 initramfs。
@@ -1083,7 +1083,7 @@ OUT2 与所需 IER 来源，不能为此调用完整 startup 或重设波特率�
   `ax_hal::boot::boot_resources::snapshot()` 一次取得资源和存活分配记录。
   设备停稳、IRQ 和抢占关闭后，`ExecutionSnapshot` 由 ax-mm 的只读表帧遍历、栈与 TLS
   所有者形成，须包含根表跨度和全部中间表帧。someboot 的 `SealedHandoff::publish` 投影内存图并
-  无分配地发布 v4 记录，随后由 someboot 调用目标 EFI 入口。目标返回时 `SealedHandoff` 先清除
+  无分配地发布 v5 记录，随后由 someboot 调用目标 EFI 入口。目标返回时 `SealedHandoff` 先清除
   记录，再释放归档和租约。
   `BootData` 是本阶段启动占用，`BootReclaimable` 是旧上下文待回收内存，均不能供 early allocator 使用。
   目标在 `axplat-dyn::boot::main` 绑定 CPU-local 后、`call_main` 前调用 `complete_boot_takeover`，
@@ -1509,3 +1509,19 @@ QEMU 或实际分配到低地址作为替代证明。见
 普通 RAM 或固件表。验证要覆盖 EL1 和 EL2 SMP、EFI 与设备树启动、晚启动次核
 首次访问每 CPU 数据；`POST_PAGING` 发布旧启动根退役只是一项前提，不替代后续
 跨核失效确认。
+
+## 启动显示交接
+
+启用 `ax-runtime/boot-splash` 后，先核对最终目标的 `AX_BOOT_PRODUCT`、固件输出和启动参数。
+`splash=off` 只关闭绘制，不能授权释放扫描内存。原生 EFI 在退出启动服务前读取 GOP，
+DT 从 `/chosen` 获取 simple-framebuffer。核对最终候选内存图、no-map、实际启动页表和像素格式，
+只有覆盖与缓存策略一致时才能在主核写屏。跨映像交接双方使用同一 v5 记录，回滚时同步恢复。
+首帧在设备探测前结束借用，VirtIO 探测可重置设备。结合串口和连续画面分别判断固件帧、
+驱动首次绑定和应用接管，不能仅凭提交成功认定屏幕没有黑屏。
+
+### 启动资源和本地终端
+
+- 早期画面读取首段未压缩的 newc。用 `cargo xtask image pack-boot-assets THEME boot-assets.cpio` 生成，再用 `cargo xtask image compose-initramfs boot-assets.cpio ROOT OUTPUT` 拼接，保持原根归档和后续符号归档顺序。不能把整个组合再次压缩。
+- 直接 EFI 启动可以传 `splash.assets=esp` 并提供 `\EFI\BOOT\boot-assets.cpio`。LoadFile2 已交付 initrd 时由加载器组合，固件不插入 ESP 文件。核对串口的 external assets 字节数、首帧和原生帧，再核对根选择。测试坏包、没有显示器和禁用画面的分支。
+- `local-terminal` 需要可用的运行期显示和键盘。UEFI 下用标准 VGA 和 virtio-keyboard 检查 `Firmware framebuffer active`，再用 virtio-vga 和原生驱动检查 `native frame committed`。ArceOS Shell 的原生路径另开 `native-gpu`，Axvisor 固件路径显式开 `host-firmware` 并排除直通。检查本地键盘和独立串口。
+- 原生探测前必须结束早期借用。控制器复位前声明冲突，归属未知按冲突处理。已撤销的固件地址不能在探测失败后再用。无原生驱动时逐页核对新映射的物理地址、写权限和缓存属性，验证主平面恢复和脏行刷新。详见 `docs/design/early-display.md`。

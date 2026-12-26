@@ -1,4 +1,8 @@
 package
+ax-boot-splash
+ax-raster
+simple-display
+ax-terminal-core
 ax-net
 ax-hal
 ax-alloc

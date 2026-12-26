@@ -23,6 +23,11 @@ members = [
     "components/axtest/axtest_macros",
     "components/cpu-local",
     "components/ax-cgroup",
+    "components/ax-newc",
+    "components/ax-terminal-core",
+    "components/ax-terminal",
+    "components/ax-raster",
+    "components/ax-boot-splash",
     "components/ax-config",
     "components/ax-lazyinit",
     "components/ax-task",
@@ -75,6 +80,7 @@ members = [
     "drivers/ax-driver",
     "drivers/virtio-queue",
     "drivers/blk/*",
+    "drivers/display/*",
     "drivers/examples/*",
     "drivers/firmware/*",
     "drivers/gpu/*",
@@ -155,6 +161,17 @@ exclude = [
 ]
 
 [workspace.dependencies]
+ax-newc = { version = "0.1", path = "components/ax-newc" }
+ax-terminal-core = { version = "0.1", path = "components/ax-terminal-core" }
+ax-terminal = { version = "0.1", path = "components/ax-terminal" }
+ax-raster = { version = "0.1", path = "components/ax-raster" }
+ax-boot-splash = { version = "0.1", path = "components/ax-boot-splash" }
+vte = { version = "0.15", default-features = false }
+unicode-width = { version = "0.2", default-features = false }
+tinybmp = "0.6"
+image = { version = "0.25", default-features = false, features = ["png", "bmp"] }
+resvg = { version = "0.45", default-features = false }
+embedded-graphics = { version = "0.8.2", default-features = false }
 acpi = "=7.0.0-pre2"
 cc = "1"
 ax-sched = { path = "components/axsched", version = "0.5.11" }
@@ -266,6 +283,8 @@ rdif-cpufreq = { version = "0.1", path = "drivers/interface/rdif-cpufreq" }
 rdif-def = { version = "0.4", path = "drivers/interface/rdif-def" }
 rdif-display = { version = "0.5", path = "drivers/interface/rdif-display" }
 rdif-image = { version = "0.1", path = "drivers/interface/rdif-image" }
+rdif-image-core = { version = "0.1", path = "drivers/interface/rdif-image-core" }
+simple-display = { version = "0.1", path = "drivers/display/simple-display" }
 rdif-eth = { version = "0.6", path = "drivers/interface/rdif-eth" }
 rdif-input = { version = "0.3", path = "drivers/interface/rdif-input" }
 rdif-intc = { version = "0.16", path = "drivers/interface/rdif-intc" }

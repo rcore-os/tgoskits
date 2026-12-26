@@ -1,0 +1,11 @@
+[package]
+name = "ax-raster"
+version = "0.1.0"
+description = "Allocation-free linear scanout drawing for embedded-graphics"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+embedded-graphics.workspace = true
+rdif-image-core.workspace = true

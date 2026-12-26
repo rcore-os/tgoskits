@@ -7,12 +7,15 @@ license.workspace = true
 description = "ArceOS graphics device and resource runtime"
 
 [features]
+local-terminal = []
 host-test = ["ax-hal/host-test", "ax-task/host-test"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(axtest)'] }
 
 [dependencies]
+ax-alloc.workspace = true
+simple-display.workspace = true
 ax-driver = { workspace = true, features = ["display"] }
 ax-hal.workspace = true
 ax-lazyinit.workspace = true

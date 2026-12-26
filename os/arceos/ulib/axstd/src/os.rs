@@ -11,6 +11,8 @@
 pub mod arceos {
     /// ArceOS public API facade.
     pub use ax_api as api;
+    #[cfg(feature = "local-terminal")]
+    pub use ax_runtime::local_terminal;
 
     /// Guards for ArceOS interrupt and preemption contexts.
     pub mod guard {

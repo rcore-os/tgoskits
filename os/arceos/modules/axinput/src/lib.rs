@@ -37,3 +37,32 @@ pub fn init_input(input_devs: impl IntoIterator<Item = ErasedInputDevice>) {
 pub fn take_inputs() -> Vec<ErasedInputDevice> {
     mem::take(&mut DEVICES.lock())
 }
+
+/// Temporary ownership for an application that may later transfer its devices
+/// to another consumer. Devices return to discovery when the lease is dropped.
+pub struct InputLease(Vec<ErasedInputDevice>);
+
+impl InputLease {
+    /// Take the current device set without duplicating any event reader.
+    pub fn acquire() -> Option<Self> {
+        let devices = take_inputs();
+        if devices.is_empty() {
+            None
+        } else {
+            Some(Self(devices))
+        }
+    }
+
+    /// Borrow the devices for one polling pass.
+    pub fn devices(&mut self) -> &mut [ErasedInputDevice] {
+        &mut self.0
+    }
+}
+
+impl Drop for InputLease {
+    fn drop(&mut self) {
+        // Initial discovery runs once. No second non-empty lease can exist
+        // until this one publishes its devices again.
+        *DEVICES.lock() = mem::take(&mut self.0);
+    }
+}

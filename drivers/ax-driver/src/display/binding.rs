@@ -173,3 +173,25 @@ pub fn take_gpu_devices() -> crate::Result<Vec<TakenGpuDevice>> {
     }
     Ok(devices)
 }
+
+impl GraphicsOwner for simple_display::FixedOutput {
+    fn select_native_display(&mut self) -> Result<(), transaction::DisplayError> {
+        Ok(())
+    }
+    fn native_display(&mut self) -> Option<&mut dyn transaction::DisplayController> {
+        Some(self)
+    }
+    fn native_display_work_pending(&self) -> bool {
+        self.pending()
+    }
+    fn request_native_display_stop(&mut self) {
+        self.stop()
+    }
+    fn native_display_stopped(&self) -> bool {
+        self.stopped()
+    }
+    fn try_stop_dma(&mut self) -> bool {
+        self.stop();
+        true
+    }
+}

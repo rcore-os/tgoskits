@@ -31,7 +31,7 @@ pub const DRM_MINOR_PRIMARY: c_int = 0;
 
 pub const DRM_MINOR_RENDER: c_int = 2;
 
-// Each device owns a primary (0..64) and render (128..192) minor. Reserve
+// Each device owns a primary (0..64) and optionally a render (128..192) minor. Reserve
 // both at probe, publish together after registration and keep their numbers
 // until the last open file has released the device.
 const RENDER_BASE: u32 = 128;
@@ -72,7 +72,14 @@ unsafe fn reserve_minors(dev: *mut DrmDevice) -> Result<(), i32> {
     // SAFETY: The device owns the adjacent pair until release_minors.
     unsafe {
         (*dev).primary = primary;
-        (*dev).render = primary.add(1);
+        (*dev).render = if (*dev).driver_features
+            & crate::compat::drm::display::mode_object::DRIVER_RENDER
+            != 0
+        {
+            primary.add(1)
+        } else {
+            core::ptr::null_mut()
+        };
     }
     Ok(())
 }
@@ -469,7 +476,7 @@ mod tests {
     fn device_registration_unplug_and_final_release() {
         // SAFETY: `DrmDriver` is a POD-like C struct with optional function pointer fields, valid to zero-initialize.
         let mut driver: DrmDriver = unsafe { core::mem::zeroed() };
-        driver.driver_features = 0;
+        driver.driver_features = crate::compat::drm::display::mode_object::DRIVER_RENDER;
         driver.release = Some(test_driver_release);
         RELEASE_CALLED.store(false, Ordering::SeqCst);
 
@@ -498,7 +505,7 @@ mod tests {
             let primary = (*(*dev).primary).index;
             let render = (*(*dev).render).index;
             assert_ne!(primary, (*(*other).primary).index);
-            assert_ne!(render, (*(*other).render).index);
+            assert!((*other).render.is_null());
             assert!(drm_minor_acquire(primary as u32).is_none());
             assert!(drm_minor_acquire(render as u32).is_none());
             drm_dev_put(other);

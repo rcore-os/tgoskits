@@ -26,6 +26,13 @@ struct Route {
     mode: Mode,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum BootStorage<'a> {
+    Cpu,
+    Exclusive,
+    Mappable(&'a DeviceDma),
+}
+
 pub(super) enum BootPath {
     Native {
         boot: Option<Box<NativeBoot>>,
@@ -36,12 +43,14 @@ pub(super) enum BootPath {
     Stopped,
 }
 
+#[derive(Clone)]
 pub(super) enum BootMemory {
     Exclusive(DmaMapping),
     Shared(Arc<SharedFramebuffer>),
 }
 
 pub(super) struct NativeBoot {
+    pub(super) console: Option<Box<Self>>,
     route: Route,
     image: DisplayImageId,
     pub(super) memory: BootMemory,
@@ -52,10 +61,43 @@ impl NativeBoot {
     /// Bootstrap is exclusive and happens before the IRQ worker is running.
     pub(super) fn create(
         owner: &mut dyn GraphicsOwner,
-        shared: Option<&DeviceDma>,
+        storage: BootStorage<'_>,
+        paint: &mut Option<&mut dyn FnMut(&mut super::BootPixels<'_>)>,
+    ) -> Result<Self, DisplayError> {
+        let mut boot = Self::import(owner, storage, paint)?;
+        if cfg!(feature = "local-terminal") {
+            let private = match storage {
+                BootStorage::Cpu => BootStorage::Cpu,
+                _ => BootStorage::Exclusive,
+            };
+            match Self::import(owner, private, &mut None) {
+                Ok(console) => boot.console = Some(Box::new(console)),
+                Err(DisplayError::NotAvailable | DisplayError::Unsupported) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let display = owner.native_display().ok_or(DisplayError::NotAvailable)?;
+        let submission = display.submit(boot.bind()).map_err(rejection)?;
+        wait_exclusive(display, submission, commit_event)?;
+        Ok(boot)
+    }
+
+    fn import(
+        owner: &mut dyn GraphicsOwner,
+        storage: BootStorage<'_>,
+        paint: &mut Option<&mut dyn FnMut(&mut super::BootPixels<'_>)>,
     ) -> Result<Self, DisplayError> {
         let display = owner.native_display().ok_or(DisplayError::NotAvailable)?;
         let topology = display.topology();
+        if topology
+            .outputs
+            .iter()
+            .filter(|o| o.connection == ConnectionState::Connected)
+            .count()
+            != 1
+        {
+            *paint = None;
+        }
         let format = ImageFormat::linear(FourCc::XRGB8888);
         let (route, size) = topology
             .outputs
@@ -89,29 +131,62 @@ impl NativeBoot {
         if u16::try_from(size.width).is_err() || u16::try_from(size.height).is_err() {
             return Err(DisplayError::InvalidState);
         }
-        let (memory, mapping) = if let Some(dma) = shared {
-            let (storage, mapping) =
-                SharedFramebuffer::allocate(dma, bytes).map_err(|error| match error {
-                    tx::DisplayError::Unsupported => DisplayError::NotAvailable,
-                    error => display_error(error),
-                })?;
+        let info = DisplayInfo {
+            width: size.width,
+            height: size.height,
+            stride: stride as usize,
+            format: PixelFormat::Xrgb8888,
+            fb_size: bytes.get(),
+        };
+        let layout = ImageLayout {
+            size,
+            format,
+            planes: vec![PlaneLayout {
+                memory_index: 0,
+                offset: 0,
+                stride,
+            }],
+        };
+        if matches!(storage, BootStorage::Cpu) {
+            let storage = SharedFramebuffer::cpu_only(bytes)?;
+            if let Some(draw) = paint {
+                draw(&mut super::BootPixels::shared(&storage, info))
+            }
+            let image = display
+                .import_cpu_image(storage.clone(), &layout)
+                .map_err(display_error)?;
+            return Ok(Self {
+                console: None,
+                route,
+                image,
+                memory: BootMemory::Shared(storage),
+                info,
+            });
+        }
+        let (memory, mapping) = if let BootStorage::Mappable(dma) = storage {
+            let (storage, mapping) = SharedFramebuffer::allocate(dma, bytes, |storage| {
+                if let Some(draw) = paint {
+                    draw(&mut super::BootPixels::shared(storage, info));
+                }
+            })
+            .map_err(|error| match error {
+                tx::DisplayError::Unsupported => DisplayError::NotAvailable,
+                error => display_error(error),
+            })?;
             (BootMemory::Shared(storage), mapping)
         } else {
             let mapping = owner
                 .allocate_display_mapping(bytes, 64)
                 .map_err(display_error)?;
+            if let Some(draw) = paint {
+                mapping
+                    .with_cpu_bytes(|bytes| draw(&mut super::BootPixels::exclusive(bytes, info)))
+                    .map_err(|_| DisplayError::Busy)?;
+            }
             (BootMemory::Exclusive(mapping.clone()), mapping)
         };
         let request = ImageMapping {
-            layout: ImageLayout {
-                size,
-                format,
-                planes: vec![PlaneLayout {
-                    memory_index: 0,
-                    offset: 0,
-                    stride,
-                }],
-            },
+            layout,
             memories: vec![mapping],
         };
         let display = owner.native_display().ok_or(DisplayError::NotAvailable)?;
@@ -120,21 +195,13 @@ impl NativeBoot {
             DisplayEvent::ImageImported(result) => Some(result),
             _ => None,
         })?;
-        let boot = Self {
+        Ok(Self {
+            console: None,
             route,
             image,
             memory,
-            info: DisplayInfo {
-                width: size.width,
-                height: size.height,
-                stride: stride as usize,
-                format: PixelFormat::Xrgb8888,
-                fb_size: bytes.get(),
-            },
-        };
-        let submission = display.submit(boot.bind()).map_err(rejection)?;
-        wait_exclusive(display, submission, commit_event)?;
-        Ok(boot)
+            info,
+        })
     }
 
     fn bind(&self) -> DisplayTransaction {
@@ -182,34 +249,50 @@ impl NativeBoot {
         }
     }
 
+    pub(super) fn visible(&self, display: &dyn tx::DisplayController) -> bool {
+        display.state().layers.iter().any(|layer| {
+            layer.layer == self.route.layer
+                && matches!(layer.config, tx::LayerConfig::Surface { state, .. } if state.image == self.image)
+        })
+    }
+
     pub(super) fn transaction(
         &self,
         display: &dyn tx::DisplayController,
         restore: bool,
+        damage: Damage,
     ) -> Option<DisplayTransaction> {
         if restore {
             let mut transaction = self.bind();
             // Restore also takes down any cursor currently routed to the
             // boot pipeline; it must not leave another client's cursor up.
-            transaction.layers.extend(display.state().layers.iter().filter_map(|layer| {
-                match layer.config {
-                    tx::LayerConfig::Cursor { state, .. } if state.pipeline == self.route.pipeline => {
-                        Some(LayerChange::Cursor { layer: layer.layer, change: CursorChange::Hide })
-                    }
-                    _ => None,
-                }
-            }));
+            transaction
+                .layers
+                .extend(
+                    display
+                        .state()
+                        .layers
+                        .iter()
+                        .filter_map(|layer| match layer.config {
+                            tx::LayerConfig::Cursor { state, .. }
+                                if state.pipeline == self.route.pipeline =>
+                            {
+                                Some(LayerChange::Cursor {
+                                    layer: layer.layer,
+                                    change: CursorChange::Hide,
+                                })
+                            }
+                            _ => None,
+                        }),
+                );
             Some(transaction)
-        } else if display.state().layers.iter().any(|layer| {
-            layer.layer == self.route.layer
-                && matches!(layer.config, tx::LayerConfig::Surface { state, .. } if state.image == self.image)
-        }) {
+        } else if self.visible(display) {
             Some(DisplayTransaction {
                 outputs: vec![],
                 pipelines: vec![],
                 layers: vec![LayerChange::Surface {
                     layer: self.route.layer,
-                    change: SurfaceChange::Refresh(Damage::Full),
+                    change: SurfaceChange::Refresh(damage),
                 }],
                 policy: CommitPolicy::Ordered,
             })

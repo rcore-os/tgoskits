@@ -291,6 +291,18 @@ impl FirmwareBootContext {
     ///
     /// Returns `Status::NOT_FOUND` when no handle implements the protocol.
     pub fn get_handle_for_protocol<P: ProtocolPointer + ?Sized>(&self) -> Result<Handle> {
+        let mut first = None;
+        self.visit_protocol_handles::<P>(|handle| {
+            first.get_or_insert(handle);
+        })?;
+        first.ok_or_else(|| Status::NOT_FOUND.into())
+    }
+
+    /// Visit matching handles without retaining the firmware pool allocation.
+    pub fn visit_protocol_handles<P: ProtocolPointer + ?Sized>(
+        &self,
+        mut visit: impl FnMut(Handle),
+    ) -> Result<()> {
         const BY_PROTOCOL: i32 = 2;
         let services = self.services()?;
         let mut count = 0;
@@ -306,17 +318,18 @@ impl FirmwareBootContext {
             )
         }
         .to_result()?;
-        let handle = if count != 0 && !buffer.is_null() {
-            // SAFETY: the successful request returned at least one firmware handle.
-            unsafe { Handle::from_ptr(buffer.read()) }
-        } else {
-            None
-        };
         if !buffer.is_null() {
-            // SAFETY: the first handle is copied out and no reference into the owned buffer survives.
+            for index in 0..count {
+                // SAFETY: firmware returned an array of count handles. The
+                // visitor receives a copy, never a reference into the pool.
+                if let Some(handle) = unsafe { Handle::from_ptr(buffer.add(index).read()) } {
+                    visit(handle);
+                }
+            }
+            // SAFETY: no references into the owned array survive iteration.
             unsafe { (services.free_pool)(buffer.cast()) }.to_result()?;
         }
-        handle.ok_or_else(|| Status::NOT_FOUND.into())
+        Ok(())
     }
 
     /// Resolves `path` for protocol `P` and returns the matching device handle.

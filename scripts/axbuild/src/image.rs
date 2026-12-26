@@ -1,3 +1,5 @@
+mod assets;
+
 use std::{
     collections::BTreeMap,
     fs,
@@ -61,6 +63,10 @@ impl ConfigOverrides {
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Normalize external artwork into an early newc member.
+    PackBootAssets(assets::Pack),
+    /// Prefix a root archive without decompressing it.
+    ComposeInitramfs(assets::Compose),
     /// List available images from rcore-os/tgosimages registry.
     Ls(ArgsLs),
     /// Pull an image and verify its sha256 checksum.
@@ -160,6 +166,8 @@ async fn execute(args: ImageArgs) -> anyhow::Result<()> {
             }
         }
         Command::PackInitramfs(pack) => pack_initramfs(pack),
+        Command::PackBootAssets(pack) => pack.execute(),
+        Command::ComposeInitramfs(compose) => compose.execute(),
     }
 }
 

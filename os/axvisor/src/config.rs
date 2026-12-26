@@ -177,6 +177,13 @@ pub(crate) fn build_axvm_config(
             },
         );
     }
+    // Neither GOP nor simple-framebuffer identifies every controller register.
+    // An unresolved host assignment cannot prove isolation from the boot output.
+    if cfg!(feature = "host-firmware")
+        && (cfg.base.guest_type == GuestProfile::Passthrough || !passthrough_devices.is_empty())
+    {
+        bail!("host-firmware requires isolated guests without host device passthrough");
+    }
     let mut virtual_device_catalog = axvm::ConfiguredDeviceCatalog::new();
     axvm::machine::register_devices(&mut virtual_device_catalog)
         .context("register AxVM virtual-device models")?;

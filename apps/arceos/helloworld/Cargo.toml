@@ -9,6 +9,7 @@ publish = false
 default = ["arceos"]
 debugcon-smoke = ["arceos", "dep:some-serial"]
 arceos = ["dep:ax-std", "ax-std/arceos"]
+boot-splash = ["arceos", "ax-std/boot-splash", "ax-std/display", "ax-std/virtio-gpu"]
 loong-efi-cmdline-smoke = ["cmdline-smoke", "ax-std/efi", "dep:someboot"]
 loong-efi-initramfs-smoke = ["loong-efi-cmdline-smoke", "initramfs-smoke"]
 loong-efi-smoke = ["initramfs-smoke", "ax-std/efi", "dep:someboot", "dep:ax-alloc"]

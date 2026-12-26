@@ -1,0 +1,10 @@
+[package]
+authors.workspace = true
+categories = ["embedded", "no-std"]
+description = "Allocation-free image formats and geometry"
+edition.workspace = true
+keywords = ["graphics", "image", "no-std"]
+license.workspace = true
+name = "rdif-image-core"
+repository.workspace = true
+version = "0.1.0"

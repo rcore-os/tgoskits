@@ -15,8 +15,6 @@ use ruzstd::{decoding::StreamingDecoder, io::Read};
 
 use crate::{file::OpenOptions, highlevel::FsContext};
 
-const CPIO_HEADER_LEN: usize = 110;
-const MAX_NAME: usize = 4096;
 const ZSTD_MAGIC: &[u8] = b"\x28\xb5\x2f\xfd";
 // Bound history separately from total unpacked bytes on boot-memory budgets.
 const MAX_ZSTD_WINDOW_SIZE: usize = 32 * 1024 * 1024;
@@ -60,19 +58,16 @@ pub struct UnpackReport {
     pub entries: usize,
 }
 
-struct Entry<'a> {
-    name: &'a str,
-    data: &'a [u8],
-    ino: u32,
-    mode: u32,
-    uid: u32,
-    gid: u32,
-    nlink: u32,
-    mtime: u32,
-    dev_major: u32,
-    dev_minor: u32,
-    rdev_major: u32,
-    rdev_minor: u32,
+use ax_newc::{Entry, parse_newc};
+
+impl From<ax_newc::Error> for InitramfsError {
+    fn from(e: ax_newc::Error) -> Self {
+        match e {
+            ax_newc::Error::InvalidText => Self::InvalidText,
+            ax_newc::Error::TooLarge => Self::TooLarge,
+            ax_newc::Error::Corrupt(detail) => Self::Corrupt(detail),
+        }
+    }
 }
 
 /// Applies each archive to one unpublished memory root. Later entries may
@@ -146,118 +141,6 @@ fn unpack_stream(
         return Err(InitramfsError::Corrupt("no cpio archive"));
     }
     Ok(())
-}
-
-fn parse_newc<'a>(
-    input: &'a [u8],
-    mut consume: impl FnMut(Entry<'a>) -> Result<(), InitramfsError>,
-) -> Result<(usize, usize), InitramfsError> {
-    let mut pos: usize = 0;
-    let mut entries = 0;
-    loop {
-        if pos == input.len()
-            || input.get(pos) == Some(&0)
-            || input[pos..].starts_with(&[0x1f, 0x8b])
-            || input[pos..].starts_with(ZSTD_MAGIC)
-        {
-            return Ok((pos, entries));
-        }
-        let hdr = input
-            .get(
-                pos..pos
-                    .checked_add(CPIO_HEADER_LEN)
-                    .ok_or(InitramfsError::TooLarge)?,
-            )
-            .ok_or(InitramfsError::Corrupt("truncated cpio header"))?;
-        let checksum = match &hdr[..6] {
-            b"070701" => false,
-            b"070702" => true,
-            _ => return Err(InitramfsError::Corrupt("invalid cpio magic")),
-        };
-        let mut fields = [0u32; 13];
-        for (index, field) in fields.iter_mut().enumerate() {
-            *field = u32::from_str_radix(
-                str::from_utf8(&hdr[6 + index * 8..14 + index * 8])
-                    .map_err(|_| InitramfsError::Corrupt("non-hex cpio field"))?,
-                16,
-            )
-            .map_err(|_| InitramfsError::Corrupt("non-hex cpio field"))?;
-        }
-        let name_len = usize::try_from(fields[11]).map_err(|_| InitramfsError::TooLarge)?;
-        if !(1..=MAX_NAME).contains(&name_len) {
-            return Err(InitramfsError::Corrupt("invalid cpio name length"));
-        }
-        let name_start = pos
-            .checked_add(CPIO_HEADER_LEN)
-            .ok_or(InitramfsError::TooLarge)?;
-        let name_end = name_start
-            .checked_add(name_len)
-            .ok_or(InitramfsError::TooLarge)?;
-        let name = input
-            .get(name_start..name_end)
-            .ok_or(InitramfsError::Corrupt("truncated cpio filename"))?;
-        if name.last() != Some(&0) || name[..name_len - 1].contains(&0) {
-            return Err(InitramfsError::Corrupt("invalid cpio filename terminator"));
-        }
-        let name =
-            str::from_utf8(&name[..name_len - 1]).map_err(|_| InitramfsError::InvalidText)?;
-        let data_start = align4(name_end)?;
-        if !input
-            .get(name_end..data_start)
-            .is_some_and(|padding| padding.iter().all(|byte| *byte == 0))
-        {
-            return Err(InitramfsError::Corrupt("nonzero cpio name padding"));
-        }
-        let data_end = data_start
-            .checked_add(fields[6] as usize)
-            .ok_or(InitramfsError::TooLarge)?;
-        let data = input
-            .get(data_start..data_end)
-            .ok_or(InitramfsError::Corrupt("truncated cpio data"))?;
-        if checksum
-            && data
-                .iter()
-                .fold(0u32, |acc, byte| acc.wrapping_add(*byte as u32))
-                != fields[12]
-        {
-            return Err(InitramfsError::Corrupt("cpio checksum mismatch"));
-        }
-        pos = align4(data_end)?;
-        if pos > input.len() {
-            return Err(InitramfsError::Corrupt("truncated cpio padding"));
-        }
-        if input[data_end..pos].iter().any(|byte| *byte != 0) {
-            return Err(InitramfsError::Corrupt("nonzero cpio data padding"));
-        }
-        if name == "TRAILER!!!" {
-            if !data.is_empty() {
-                return Err(InitramfsError::Corrupt("trailer contains data"));
-            }
-            return Ok((pos, entries));
-        }
-        consume(Entry {
-            name,
-            data,
-            ino: fields[0],
-            mode: fields[1],
-            uid: fields[2],
-            gid: fields[3],
-            nlink: fields[4],
-            mtime: fields[5],
-            dev_major: fields[7],
-            dev_minor: fields[8],
-            rdev_major: fields[9],
-            rdev_minor: fields[10],
-        })?;
-        entries += 1;
-    }
-}
-
-fn align4(position: usize) -> Result<usize, InitramfsError> {
-    position
-        .checked_add(3)
-        .map(|position| position & !3)
-        .ok_or(InitramfsError::TooLarge)
 }
 
 fn archive_path(name: &str) -> Result<String, InitramfsError> {

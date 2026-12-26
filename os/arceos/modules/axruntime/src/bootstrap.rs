@@ -79,12 +79,43 @@ fn initialize_primary_platform(cpu_id: usize, arg: usize) {
 /// secondary cores call [`crate::rust_main_secondary`].
 #[cfg_attr(not(test), ax_plat::main)]
 pub fn rust_main(cpu_id: usize, arg: usize) -> ! {
+    initialize_primary(cpu_id, arg);
+    let archive = ax_hal::boot::take_initramfs_range();
+    #[cfg(feature = "boot-splash")]
+    let (scene, skip) = crate::splash::start(archive.as_ref());
+    #[cfg(not(feature = "boot-splash"))]
+    let skip = 0;
+    #[cfg(all(feature = "boot-splash", not(feature = "display")))]
+    let _ = scene;
+    log_boot(cpu_id, arg);
+    initialize_memory();
+    initialize_kernel_services(cpu_id, arg);
+    #[cfg(feature = "local-terminal")]
+    crate::local_terminal::load_font(archive.as_ref());
+    discover_devices(cpu_id);
+    #[cfg(all(feature = "display", feature = "boot-splash"))]
+    let animation = crate::splash::activate_display(scene, archive.as_ref());
+    #[cfg(all(feature = "display", not(feature = "boot-splash")))]
+    {
+        drop(crate::devices::init_gpu(None));
+        crate::gpu_irq_work::start();
+    }
+    initialize_system_services(cpu_id, archive, skip);
+    #[cfg(all(feature = "display", feature = "boot-splash"))]
+    crate::splash::finish(animation);
+    enter_system(cpu_id)
+}
+
+fn initialize_primary(cpu_id: usize, arg: usize) {
     ax_hal::percpu::init_primary(cpu_id);
     crate::guard::assert_boot_preemption_held();
     // After per-CPU init, before scheduler/IPI/IRQ paths can allocate.
     // This is a no-op for allocator backends that do not need per-CPU state.
     ax_alloc::init_percpu_slab(cpu_id);
     ax_hal::init_early(cpu_id, arg);
+}
+
+fn log_boot(cpu_id: usize, arg: usize) {
     let log_level = option_env!("AX_LOG").unwrap_or("info");
 
     ax_println!("{}", LOGO);
@@ -122,7 +153,9 @@ pub fn rust_main(cpu_id: usize, arg: usize) -> ! {
             region.flags
         );
     }
+}
 
+fn initialize_memory() {
     crate::boot_memory::init_allocator();
     // Fix native CPU DVFS ownership before any rdrive probe can touch power
     // hardware. Allocator initialization above is memory setup only.
@@ -192,6 +225,9 @@ pub fn rust_main(cpu_id: usize, arg: usize) -> ! {
         ax_mm::init_memory_management();
         ax_hal::trap::set_page_fault_handler(runtime_page_fault_handler);
     }
+}
+
+fn initialize_kernel_services(cpu_id: usize, arg: usize) {
     initialize_scheduler_before_platform(
         || crate::thread::initialize_primary(cpu_id),
         || initialize_primary_platform(cpu_id, arg),
@@ -228,7 +264,24 @@ pub fn rust_main(cpu_id: usize, arg: usize) -> ! {
     crate::guard::release_bootstrap_preemption();
     crate::thread::start_deferred_task_work_service()
         .expect("failed to start deferred scheduler task-work service");
+}
 
+fn discover_devices(cpu_id: usize) {
+    #[cfg(not(any(test, feature = "host-test")))]
+    {
+        // SAFETY: only the primary CPU has run, the boot artist has returned,
+        // and device discovery has not touched the controller yet.
+        let inherited = unsafe { ax_hal::boot::take_early_display() };
+        #[cfg(feature = "display")]
+        if let Some(resource) = inherited {
+            ax_driver::display::inherit_display(
+                resource.physical..resource.physical + resource.layout.len_bytes(),
+            );
+            crate::devices::FIRMWARE.call_once(|| resource);
+        }
+        #[cfg(not(feature = "display"))]
+        let _ = inherited;
+    }
     crate::devices::probe_all_devices();
     crate::serial::init(cpu_id);
     match crate::console::activate_before_smp() {
@@ -255,14 +308,14 @@ pub fn rust_main(cpu_id: usize, arg: usize) -> ! {
         "Boot at {}\n",
         chrono::DateTime::from_timestamp_nanos(ax_hal::time::wall_time_nanos() as _),
     );
+}
 
-    crate::fs::init(ax_hal::boot::bootargs());
-
-    #[cfg(feature = "display")]
-    {
-        crate::devices::init_gpu();
-        crate::gpu_irq_work::start();
-    }
+fn initialize_system_services(
+    _cpu_id: usize,
+    archive: Option<ax_hal::boot::Initramfs>,
+    skip: usize,
+) {
+    crate::fs::init(ax_hal::boot::bootargs(), archive, skip);
 
     #[cfg(feature = "input")]
     crate::devices::init_input();
@@ -274,8 +327,10 @@ pub fn rust_main(cpu_id: usize, arg: usize) -> ! {
     crate::devices::init_vsock();
 
     #[cfg(feature = "smp")]
-    crate::mp::start_secondary_cpus(cpu_id);
+    crate::mp::start_secondary_cpus(_cpu_id);
+}
 
+fn enter_system(cpu_id: usize) -> ! {
     ax_ctor_bare::call_ctors();
 
     info!("Primary CPU {cpu_id} init OK.");

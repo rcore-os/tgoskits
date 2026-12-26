@@ -1,0 +1,12 @@
+#!/bin/sh
+# Each local session opens its tty after setsid. Keep PID 1's serial fds intact.
+for tty in /dev/tty[1-6]; do
+    [ -c "$tty" ] || continue
+    (
+        while [ -c "$tty" ]; do
+            setsid /bin/sh -c 'exec /usr/libexec/starry/console <"$1" >"$1" 2>&1' sh "$tty"
+            sleep 1
+        done
+    ) &
+done
+wait

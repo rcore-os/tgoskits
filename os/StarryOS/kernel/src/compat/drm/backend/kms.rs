@@ -390,14 +390,20 @@ struct Resolved {
     /// Plane source crop in 16.16 image pixels.
     source: tx::Crop,
     primary_update: bool,
+    damage: tx::Damage,
     surface: Option<Surface>,
     cursor: Option<(tx::LayerId, cursor::Update)>,
+}
+
+enum Storage {
+    Native(BufferHandle),
+    Cpu(alloc::sync::Arc<ax_graphics::SharedFramebuffer>, u32),
 }
 
 struct Surface {
     object: *mut DrmGemObject,
     framebuffer: *mut DrmFramebuffer,
-    buffer: BufferHandle,
+    buffer: Storage,
     layout: tx::ImageLayout,
 }
 
@@ -407,7 +413,10 @@ impl Surface {
     fn candidate(&self, layer: tx::LayerId) -> tx::ImageCandidate {
         tx::ImageCandidate {
             layer,
-            resource: self.buffer.id().get(),
+            resource: match &self.buffer {
+                Storage::Native(b) => b.id().get(),
+                Storage::Cpu(_, id) => u64::from(*id),
+            },
             layout: self.layout.clone(),
         }
     }
@@ -508,6 +517,7 @@ unsafe fn resolve(
             width: 0,
             height: 0,
         },
+        damage: tx::Damage::Full,
         surface: None,
     };
     if !primary_update {
@@ -579,11 +589,16 @@ unsafe fn resolve(
         return Err(NEG_EOPNOTSUPP);
     }
     let object = fb.object(0);
-    // The legacy scanout accepted only device resources owned by this driver.
-    // Imported DMA-BUFs and backing-only dumb buffers stay rejected.
-    let buffer = match gem::framebuffer_handle(fb) {
-        Some(buffer) if !gem::is_imported(object) => buffer,
-        _ => return Err(NEG_EOPNOTSUPP),
+    let buffer = if let Some(pages) = gem::cpu_surface(fb) {
+        // SAFETY: this atomic state pins the plane and its immutable property blob
+        // until resolve returns. Copy rectangles without retaining blob pointers.
+        resolved.damage = unsafe { cpu_damage(plane, mode_size) }?;
+        Storage::Cpu(pages, fb.base.id)
+    } else {
+        if gem::is_imported(object) {
+            return Err(NEG_EOPNOTSUPP);
+        }
+        Storage::Native(gem::framebuffer_handle(fb).ok_or(NEG_EOPNOTSUPP)?)
     };
     // The GEM backing is fixed-size and is retained by the object through the
     // core framebuffer reference. Reject geometry exceeding that allocation.
@@ -625,6 +640,52 @@ unsafe fn resolve(
         height: src_height << 16,
     };
     Ok(resolved)
+}
+
+/// # Safety
+/// The atomic transaction must retain the state and its damage blob.
+unsafe fn cpu_damage(
+    plane: &crate::compat::drm::display::plane_types::DrmPlaneState,
+    size: tx::Size,
+) -> Result<tx::Damage, i32> {
+    use crate::compat::drm::display::plane::{
+        __drm_plane_get_damage_clips, drm_plane_get_damage_clips_count,
+    };
+    // SAFETY: the transaction holds the blob, whose byte length bounds count.
+    let (clips, count) = unsafe {
+        (
+            __drm_plane_get_damage_clips(plane),
+            drm_plane_get_damage_clips_count(plane) as usize,
+        )
+    };
+    if clips.is_null() || count == 0 {
+        return Ok(tx::Damage::Full);
+    }
+    let mut regions = Vec::new();
+    regions.try_reserve(count).map_err(|_| NEG_ENOMEM)?;
+    for i in 0..count {
+        // SAFETY: each complete rectangle lies in the retained byte blob;
+        // the property data need not have the alignment of the UAPI type.
+        let r = unsafe { clips.add(i).read_unaligned() };
+        let x = r.x1.max(0);
+        let y = r.y1.max(0);
+        let right = r.x2.min(size.width as i32);
+        let bottom = r.y2.min(size.height as i32);
+        if x < right && y < bottom {
+            regions.push(tx::Rect {
+                origin: tx::Point { x, y },
+                size: tx::Size {
+                    width: (right - x) as u32,
+                    height: (bottom - y) as u32,
+                },
+            });
+        }
+    }
+    Ok(if regions.is_empty() {
+        tx::Damage::Unchanged
+    } else {
+        tx::Damage::Regions(regions)
+    })
 }
 
 /// Lower one resolved commit into display intent. `image` is the view a commit
@@ -681,7 +742,7 @@ fn primary_transaction(
                         blend: tx::BlendMode::Opaque,
                     },
                 },
-                damage: tx::Damage::Full,
+                damage: resolved.damage.clone(),
             },
         }],
         policy,
@@ -939,10 +1000,15 @@ fn prepare_planes(
         });
         if let Some(surface) = surface {
             images[index] = Some(
-                private
-                    .session
-                    .render_image_view(surface.buffer, &surface.layout)
-                    .map_err(session_errno)?,
+                match &surface.buffer {
+                    Storage::Native(buffer) => {
+                        private.session.render_image_view(*buffer, &surface.layout)
+                    }
+                    Storage::Cpu(pages, _) => private
+                        .session
+                        .cpu_image_view(pages.clone(), &surface.layout),
+                }
+                .map_err(session_errno)?,
             );
         }
         entry.replacement = Some(Binding {

@@ -151,6 +151,20 @@ pub fn read_file_below_image(
     file: &mut RegularFile,
     size: usize,
 ) -> Result<LoadedPages> {
+    read_prefixed_file_below_image(boot, file, size, &[])
+}
+
+/// Read a file after an already validated in-memory prefix in a single allocation.
+/// The caller must either publish or release the returned pages.
+pub fn read_prefixed_file_below_image(
+    boot: &FirmwareBootContext,
+    file: &mut RegularFile,
+    size: usize,
+    prefix: &[u8],
+) -> Result<LoadedPages> {
+    let size = size
+        .checked_add(prefix.len())
+        .ok_or(Status::BAD_BUFFER_SIZE)?;
     if size == 0 || size > isize::MAX as usize {
         return Err(Status::BAD_BUFFER_SIZE.into());
     }
@@ -171,7 +185,8 @@ pub fn read_file_below_image(
         address.as_ptr().write_bytes(0, size);
         core::slice::from_raw_parts_mut(address.as_ptr(), size)
     };
-    if let Err(error) = read_exact_file(file, contents) {
+    contents[..prefix.len()].copy_from_slice(prefix);
+    if let Err(error) = read_exact_file(file, &mut contents[prefix.len()..]) {
         // SAFETY: the allocation has not been published.
         unsafe { boot.free_pages(address, pages) }?;
         return Err(error);

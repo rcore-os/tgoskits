@@ -233,6 +233,7 @@ fn project_memory_map(
     for range in execution.ranges() {
         map.assign(*range, RECLAIMABLE)?;
     }
+    record.display = crate::display::export();
     record.memory_map = map.regions;
     record.memory_map_len = map.len as u32;
     Ok(())

@@ -496,6 +496,21 @@ fn builder(
         )
         .into_ops(),
     );
+    #[cfg(feature = "local-terminal")]
+    for (number, driver) in tty::local::devices() {
+        root.add(
+            format!("tty{number}"),
+            DeviceNode::new(
+                fs.clone(),
+                SpecialNodeKind::CharacterDevice,
+                DeviceFamily::character(4, "tty")
+                    .register()
+                    .device_id(number),
+                driver,
+            )
+            .into_ops(),
+        );
+    }
     for entry in tty::serial_tty_entries() {
         let number = entry.number();
         let minor = u32::try_from(64 + number).unwrap_or(u32::MAX);

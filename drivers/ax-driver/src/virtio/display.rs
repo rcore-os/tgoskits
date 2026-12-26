@@ -160,12 +160,20 @@ fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeE
             "VirtIO GPU requires guest-physical DMA",
         ));
     }
+    if !pci_info.dma_coherent {
+        return Err(OnProbeError::other(
+            "VirtIO GPU queues require coherent DMA",
+        ));
+    }
+    // Sizing PCI BARs writes config space. VirtIO does not otherwise
+    // identify the physical scanout, so revoke before touching the BARs.
+    if !crate::display::claim_native_display(None) {
+        return Err(OnProbeError::other(
+            "firmware display owns the boot aperture",
+        ));
+    }
     let taken = crate::pci::take_virtio_gpu_transport(probe.endpoint_mut())?;
-    let coherency = if pci_info.dma_coherent {
-        DmaCoherency::Coherent
-    } else {
-        DmaCoherency::NonCoherent
-    };
+    let coherency = DmaCoherency::Coherent;
     register_transport_prepared(
         probe.into_platform_device(),
         taken.transport,
@@ -255,6 +263,11 @@ fn register_transport_prepared<T: Transport + Send + 'static>(
     if coherency != DmaCoherency::Coherent {
         return Err(OnProbeError::other(
             "VirtIO GPU queues require coherent DMA",
+        ));
+    }
+    if !matches!(bus, BusIdentity::Pci(_)) && !crate::display::claim_native_display(None) {
+        return Err(OnProbeError::other(
+            "firmware display owns the boot aperture",
         ));
     }
     let (transport, irq_endpoint) = SharedGpuTransport::new(transport);

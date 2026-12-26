@@ -13,6 +13,7 @@ static SNAPSHOT: BootCell<Option<HandoffRecord>> = BootCell::new(None);
 /// Early boot only, before consumers or SMP. The record has been validated as
 /// post-EBS. If publishing is enabled, its table slot must stay live for reuse.
 pub(crate) unsafe fn remember_inherited_payload(payload: &HandoffRecord) {
+    crate::display::inherit(payload.display);
     for resource in payload.resource_slice().expect("validated resource count") {
         assert!(
             resource.range.end().is_some_and(|end| end <= 1 << 48),
@@ -236,7 +237,7 @@ fn current_map<const N: usize>()
             // LoongArch EFI runtime accesses these regions through DMWs.
             // The windows select the cache policy and have no per-page
             // write or execute permissions. Preserve the actual window and
-            // reservation using the v4 record's existing kinds.
+            // reservation using the v5 record's existing kinds.
             (
                 MemoryType::FirmwareRuntime,
                 MemoryMapping::Mapped {

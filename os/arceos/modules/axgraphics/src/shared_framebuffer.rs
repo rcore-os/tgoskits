@@ -31,8 +31,10 @@ impl SharedFramebuffer {
     pub(super) fn allocate(
         dma: &DeviceDma,
         bytes: NonZeroUsize,
+        initialize: impl FnOnce(&Self),
     ) -> Result<(Arc<Self>, DmaMapping), DisplayError> {
         let framebuffer = Self::allocate_storage(dma, bytes)?;
+        initialize(&framebuffer);
         let storage = &framebuffer.storage;
         // The attachment is built by the owner of the same pages, so it reports
         // this exact capability and the sole storage gate. The display pool
@@ -83,6 +85,20 @@ impl SharedFramebuffer {
         // before any address leaves the owner.
         let storage = unsafe { SharedBuffer::from_fresh_pages(pages, bytes) }
             .map_err(|_| DisplayError::OutOfMemory)?;
+        Self::from_storage(storage)
+    }
+
+    /// Ordinary write-back pages never attached to a DMA requester.
+    pub fn cpu_only(bytes: NonZeroUsize) -> Result<Arc<Self>, super::DisplayError> {
+        let count = NonZeroUsize::new(bytes.get().div_ceil(PAGE_SIZE_4K))
+            .ok_or(super::DisplayError::InvalidState)?;
+        let pages = ax_alloc::PageRequest::contiguous(count, ax_alloc::UsageKind::VirtMem);
+        let storage = SharedBuffer::allocate(pages, bytes, dma_api::CpuMemoryType::WriteBack)
+            .map_err(|_| super::DisplayError::NotAvailable)?;
+        Self::from_storage(storage).map_err(|_| super::DisplayError::NotAvailable)
+    }
+
+    fn from_storage(storage: SharedBuffer) -> Result<Arc<Self>, DisplayError> {
         let storage = Arc::try_new(storage).map_err(|_| DisplayError::OutOfMemory)?;
         // The planned request is contiguous, so the whole mapping is one run and
         // its first address describes every page of it.
@@ -122,5 +138,25 @@ impl SharedFramebuffer {
     pub fn cpu_address(&self) -> NonNull<u8> {
         NonNull::new(self.cpu.as_usize() as *mut u8)
             .expect("a retained page run has a non-null kernel address")
+    }
+}
+
+impl rdif_display::transaction::CpuImage for SharedFramebuffer {
+    fn byte_len(&self) -> usize {
+        self.storage.len().get()
+    }
+    fn read_pixel(&self, index: usize) -> u32 {
+        if index >= self.byte_len() / 4 {
+            return 0;
+        }
+        // SAFETY: the retained contiguous page run is naturally aligned and
+        // covers this pixel. Read shared bytes without borrowing the mapping.
+        unsafe {
+            self.cpu_address()
+                .as_ptr()
+                .cast::<u32>()
+                .add(index)
+                .read_volatile()
+        }
     }
 }

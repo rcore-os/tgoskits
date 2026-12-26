@@ -68,6 +68,16 @@ pub trait TtyRead: Send + Sync + 'static {
     }
 }
 pub trait TtyWrite: Send + Sync + 'static {
+    #[cfg(feature = "local-terminal")]
+    fn device_ioctl(
+        &self,
+        _current: &crate::task::UserTaskRef,
+        _cmd: u32,
+        _arg: usize,
+    ) -> StarryResult<usize> {
+        Err(StarryError::NotATty)
+    }
+
     fn open(&self) -> StarryResult<()> {
         Ok(())
     }

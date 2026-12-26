@@ -70,29 +70,98 @@ fn load_efi_payload(boot: &FirmwareBootContext) -> Result {
         }
         crate::cmdline::set_cmdline(command.trim_end_matches(['\r', '\n']));
     }
-    if !archive_staged
-        && let Some(file) = optional_esp_file(volume.open(
-            uefi::cstr16!("\\EFI\\BOOT\\initramfs.cpio"),
-            FileMode::Read,
-            FileAttribute::empty(),
-        ))?
-    {
-        let mut file = files::regular_file(file)?;
-        let size = files::file_size(&mut file)?;
-        if size == 0 || size > MAX_UEFI_INITRAMFS_BYTES {
-            return Err(Status::BAD_BUFFER_SIZE.into());
-        }
-        let allocation = firmware_payload::read_file_below_image(boot, &mut file, size)?;
-        let start = allocation.address.as_ptr() as usize;
-        crate::boot_payload::stage_uefi(
-            start,
-            start
-                .checked_add(size)
-                .expect("host archive range overflows"),
-        );
-        println!("UEFI host initramfs loaded: {size} bytes");
+    if archive_staged {
+        return Ok(());
     }
+    let root = optional_esp_file(volume.open(
+        uefi::cstr16!("\\EFI\\BOOT\\initramfs.cpio"),
+        FileMode::Read,
+        FileAttribute::empty(),
+    ))?
+    .map(files::regular_file)
+    .transpose()?;
+    let mut assets = None;
+    if cfg!(feature = "boot-display")
+        && crate::cmdline::cmdline()
+            .unwrap_or_default()
+            .split_ascii_whitespace()
+            .take_while(|arg| *arg != "--")
+            .any(|arg| arg == "splash.assets=esp")
+    {
+        assets = read_assets(boot, &mut volume).ok();
+    }
+    let allocation = if let Some(mut file) = root {
+        let result = (|| {
+            let size = files::file_size(&mut file)?;
+            if size == 0 || size > MAX_UEFI_INITRAMFS_BYTES {
+                return Err(Status::BAD_BUFFER_SIZE.into());
+            }
+            if let Some(data) = assets
+                .as_ref()
+                .filter(|a| a.size <= MAX_UEFI_INITRAMFS_BYTES - size)
+            {
+                let result = firmware_payload::read_prefixed_file_below_image(
+                    boot,
+                    &mut file,
+                    size,
+                    asset_bytes(data),
+                );
+                if !matches!(&result,Err(e) if e.status()==Status::OUT_OF_RESOURCES) {
+                    return result;
+                }
+                file.set_position(0)?;
+            }
+            firmware_payload::read_file_below_image(boot, &mut file, size)
+        })();
+        if let Some(data) = assets {
+            release_assets(boot, data)?;
+        }
+        result?
+    } else if let Some(data) = assets {
+        data
+    } else {
+        return Ok(());
+    };
+    let start = allocation.address.as_ptr() as usize;
+    crate::boot_payload::stage_uefi(
+        start,
+        start
+            .checked_add(allocation.size)
+            .expect("host archive range overflows"),
+    );
+    println!("UEFI host initramfs loaded: {} bytes", allocation.size);
     Ok(())
+}
+
+fn read_assets(
+    boot: &FirmwareBootContext,
+    volume: &mut uefi::proto::media::file::Directory,
+) -> Result<firmware_payload::LoadedPages> {
+    let mut file = files::regular_file(volume.open(
+        uefi::cstr16!("\\EFI\\BOOT\\boot-assets.cpio"),
+        FileMode::Read,
+        FileAttribute::empty(),
+    )?)?;
+    let size = files::file_size(&mut file)?;
+    if size == 0 || size > ax_newc::MAX_ASSETS {
+        return Err(Status::BAD_BUFFER_SIZE.into());
+    }
+    let data = firmware_payload::read_file_below_image(boot, &mut file, size)?;
+    if ax_newc::BootAssets::open(asset_bytes(&data)).is_some_and(|a| a.prefix_len() == size) {
+        return Ok(data);
+    }
+    release_assets(boot, data)?;
+    Err(Status::COMPROMISED_DATA.into())
+}
+
+fn asset_bytes(data: &firmware_payload::LoadedPages) -> &[u8] {
+    // SAFETY: only called for live, initialized LoaderData from read_file_below_image.
+    unsafe { core::slice::from_raw_parts(data.address.as_ptr(), data.size) }
+}
+
+fn release_assets(boot: &FirmwareBootContext, data: firmware_payload::LoadedPages) -> Result {
+    // SAFETY: this temporary allocation was neither staged nor lent to the OS.
+    unsafe { boot.free_pages(data.address, data.size.div_ceil(crate::consts::PAGE_SIZE)) }
 }
 
 fn load_linux_initrd(boot: &FirmwareBootContext) -> Result<bool> {

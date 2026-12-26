@@ -15,6 +15,11 @@ pub enum DeviceOpenAction {
 
 /// Trait for device operations.
 pub trait DeviceDriver: Send + Sync {
+    /// Bind dynamic aliases to a single device for the lifetime of this open.
+    fn resolve_open(&self) -> Option<Arc<dyn DeviceDriver>> {
+        None
+    }
+
     /// Captures an already ACTIVE immutable backing, never a future binding.
     /// The DeviceOpen adapter retains the actual open lease in this snapshot.
     fn prepare_data(&self) -> VfsResult<ax_fs_ng::file::FileDataHandle> {

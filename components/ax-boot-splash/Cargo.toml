@@ -1,0 +1,13 @@
+[package]
+name = "ax-boot-splash"
+version = "0.1.0"
+description = "Allocation-free TGOSKits boot scenes for embedded-graphics targets"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+tinybmp.workspace = true
+ax-newc.workspace = true
+embedded-graphics.workspace = true
+ax-raster.workspace = true
