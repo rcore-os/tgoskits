@@ -27,7 +27,7 @@ use super::{
     abi::{
         KVM_EXIT_FAIL_ENTRY, KVM_EXIT_HLT, KVM_EXIT_INTERNAL_ERROR, KVM_EXIT_INTR, KVM_EXIT_IO,
         KVM_EXIT_IO_IN, KVM_EXIT_IO_OUT, KVM_EXIT_MMIO, KVM_EXIT_SHUTDOWN, KVM_EXIT_UNKNOWN,
-        KvmCpuidEntry2, KvmDebugregs, KvmFpu, KvmLapicState, KvmMpState, KvmMsrEntry, KvmRegs,
+        KVM_MP_STATE_HALTED, KVM_MP_STATE_RUNNABLE, KvmCpuidEntry2, KvmDebugregs, KvmFpu, KvmLapicState, KvmMpState, KvmMsrEntry, KvmRegs,
         KvmRun, KvmRunFailEntry, KvmRunInternalError, KvmRunIo, KvmRunMmio, KvmSegment, KvmSregs,
         KvmVcpuEvents, KvmXcr, KvmXcrs, KvmXsave,
     },
@@ -646,6 +646,17 @@ impl KvmVcpu {
                 self.mailbox.push_apic(timer_vec, false);
             }
 
+            if self.mailbox.mp_state.load(Ordering::Acquire) == KVM_MP_STATE_HALTED {
+                if self.mailbox.has_pending() {
+                    self.mailbox
+                        .mp_state
+                        .store(KVM_MP_STATE_RUNNABLE, Ordering::Release);
+                } else {
+                    run_mut.exit_reason = KVM_EXIT_HLT;
+                    return Ok(0);
+                }
+            }
+
             let ept_root = PhysAddr::from_usize(self.vm.ept_root.load(Ordering::Acquire) as usize);
 
             let capture = {
@@ -985,6 +996,9 @@ impl KvmVcpu {
                 if self.vm.irqchip.has_irqchip() && (inner.regs.rflags & (1 << 9)) != 0 {
                     Ok(RunLoopAction::HltWait)
                 } else {
+                    self.mailbox
+                        .mp_state
+                        .store(KVM_MP_STATE_HALTED, Ordering::Release);
                     Ok(RunLoopAction::ExitUserspace(UserspaceExit::Hlt))
                 }
             }

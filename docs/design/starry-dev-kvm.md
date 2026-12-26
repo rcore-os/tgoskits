@@ -52,5 +52,5 @@ StarryOS 在 `x86_64` 上缺少 `/dev/kvm` 硬件虚拟化接口，用户态 VMM
 
 ## 已知边界与后续方向
 
-- 当前主要面向 `x86_64` Intel VMX + EPT 嵌套虚拟化（主要验证单 vCPU `-machine pc` 与轻量 VMM 场景），尚未启用 `VMX_PREEMPTION_TIMER`，未配置内核 irqchip 时退出 `UserspaceExit::Hlt` 亦暂未同步更新 `KVM_MP_STATE_HALTED`。
+- 当前主要面向 `x86_64` Intel VMX + EPT 嵌套虚拟化（主要验证单 vCPU `-machine pc` 与轻量 VMM 场景），尚未启用 `VMX_PREEMPTION_TIMER`。
 - 若上游后续统一复用公共 `kvm-uapi` crate（如 #3596）或与 #3463 协调唯一设备入口，可在不改动核心执行语义的前提下对接共享 UAPI 定义或按默认关闭的 feature 隔离。
