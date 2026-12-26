@@ -24,7 +24,7 @@
 | PID/MNT/UTS/IPC/USER/CGROUP 命名空间 | ✅ 已实现 | `os/StarryOS/kernel/src/namespace/{pid 语义经 task、mnt.rs、uts.rs、ipc.rs、user.rs、cgroup.rs}` |
 | 网络命名空间（per-process） | ✅ 已实现 | `namespace/net.rs`（NetNamespace、初始 ns 仅 loopback） |
 | `unshare(2)` / `setns(2)` | ✅ 已实现（NsFd + PidFd 双通道，cap 校验） | `syscall/task/namespace.rs` |
-| `/proc/<pid>/ns/<type>` 文件 | ✅ 已实现（inode=ns id；net/ipc 命名空间 id 从 1 起始，`st_ino` 非零，可 bind-mount） | `pseudofs/proc/magic.rs`、`file/nsfd.rs` |
+| `/proc/<pid>/ns/<type>` 文件 | ✅ 已实现（inode=ns id；net/ipc 命名空间 id 从 1 起始（本 PR），`st_ino` 非零，可 bind-mount；nsfs 为 `0444`，非特权写方式打开 / `O_TRUNC` 返回 `EACCES`，root 凭 `CAP_DAC_OVERRIDE` 放行（本 PR）） | `pseudofs/proc/magic.rs`、`file/nsfd.rs`、`syscall/fs/fd_ops.rs` |
 | PID 命名空间身份（每层 ns 一个号） | ✅ 已实现 | `task/pid.rs`（`starry-pid-namespace-identity.md`） |
 | cgroup v2 接口 + pids 控制器 | ✅ 已实现（controllers/subtree_control/pids.max 等） | `components/ax-cgroup`、`kernel/src/cgroup/mod.rs`、`sysfs.rs` 预建 `/sys/fs/cgroup` 挂载点 |
 | seccomp（STRICT/FILTER/TSYNC/GET_ACTION_AVAIL） | ✅ 已实现 | `syscall/sys.rs:981` |
@@ -39,19 +39,20 @@
 | AF_UNIX `SCM_RIGHTS` fd 传递（含 stream） | ✅ 已实现（byte-marked cmsg、MSG_PEEK dup 语义） | `net/ax-net/src/unix/stream.rs` |
 | `madvise` 提示字（NORMAL/RANDOM/SEQUENTIAL/WILLNEED） | ✅ 已接受（bbolt 依赖） | `syscall/mm/mmap.rs:997` |
 | `epoll_pwait` sigsetsize 条件校验 | ✅ 与 Linux 一致（仅 sigmask 非空时校验） | `syscall/io_mpx/epoll.rs` `do_epoll_wait` |
-| `/proc/<pid>/stat` starttime | ✅ 已填充（`ThreadAccounting::start_time_ns` 捕获，渲染为 ticks，单测覆盖） | `task/stat.rs`、`task/thread.rs` |
+| `/proc/<pid>/stat` starttime（本 PR） | ✅ 已填充（`ThreadAccounting::start_time_ns` 捕获，渲染为 ticks，单测覆盖） | `task/stat.rs`、`task/thread.rs` |
 | `openat2(2)` RESOLVE_* 约束（BENEATH/IN_ROOT/NO_XDEV/NO_SYMLINKS/NO_MAGICLINKS） | ✅ 已强制执行（`ResolveFlags` 统一路径遍历；`RESOLVE_CACHED` 暂不支持 dcache-only 查找，任何携带该标志的打开统一返回 EAGAIN——包括 Linux 会命中缓存的场景，调用方按 openat2(2) 约定去掉该标志重试） | `fs/ax-fs-ng/src/fs_core/walk.rs`、`file/open.rs`、`syscall/fs/fd_ops.rs` `open_path` |
 | procfs magic link（`exe`/`fd/N`/`ns/<type>`）的解析 | ✅ 由 `StarryLinkResolver` 解析到实际目标（`Location` 跳转或进程内终端对象），路径约束由 `walk.rs` 按 flag 执行；跨进程访问按 `PTRACE_MODE_READ_FSCREDS` 校验 | `os/StarryOS/kernel/src/pseudofs/proc/magic.rs`、`fs/ax-fs-ng/src/fs_core/walk.rs` |
 | `pivot_root(".", ".")` 惯用法（runc/docker 标准 pivot 流程） | ✅ 已支持（old root 堆叠于新根 `/`，`umount2(".", MNT_DETACH)` 收尾） | `fs/axfs-ng-vfs/src/mount/mod.rs` `pivot_mount_in`、`fs/ax-fs-ng/src/fs_core/context.rs` `pivot_root`、`syscall/fs/mount.rs` |
 | cgroup2 经 `fsopen`/`fsconfig`/`fsmount` 挂载 | ✅ 已实现（`cgroup2` 文件系统类型与 `nsdelegate` 选项） | `pseudofs/mount_types.rs`、`syscall/fs/mount.rs` |
 | cgroup v2 设备控制器 `bpf(2)`（`BPF_PROG_TYPE_CGROUP_DEVICE` / `BPF_CGROUP_DEVICE`） | ❌ 不实现，整族显式返回 `EOPNOTSUPP`，不伪造设备策略生效；非 rootless runc 的探针据此禁用设备过滤 | `os/StarryOS/kernel/src/ebpf/device_controller.rs` |
-| `/proc/<pid>/exe` magic link 直连后备文件 | ✅ 已实现（memfd 执行显示 `/memfd: (deleted)` 也能打开）；跨进程打开按 `PTRACE_MODE_READ_FSCREDS` 校验 fsUID/fsGID 三元组，非 dumpable 目标需 `CAP_SYS_PTRACE` | `pseudofs/proc/magic.rs`、`mm/aspace` `executable_location` |
+| `/proc/<pid>/exe` magic link 直连后备文件 | ✅ 已实现（memfd 执行显示 `/memfd: (deleted)` 也能打开）；跨进程打开按 `PTRACE_MODE_READ_FSCREDS` 校验 fsUID/fsGID 三元组，非 dumpable 目标需 `CAP_SYS_PTRACE`；`exe`/`fd/N` 指向 memfd 时 `readlink` 返回 `/memfd:<name> (deleted)`（本 PR） | `pseudofs/proc/magic.rs`、`mm/aspace` `executable_location` |
 | 匿名 pipe/socket 的 `fchown`/`fchmod`（本 PR） | ✅ 元数据由共享锁保护并原子提交；授权与提交在同一临界区；匿名 pipe 初始 owner 为创建者 fsuid/fsgid；`-1` 逐字段、set-id 清理对齐 `chown_common` | `file/{mod.rs,pipe.rs,net.rs}`、`syscall/fs/ctl.rs` |
 | `/proc/sys/net/ipv4/ip_forward`（本 PR） | ✅ 只读报告 `0`（内核不做 IPv4 转发）；写入返回 `EOPNOTSUPP` | `pseudofs/proc/sysctl.rs` |
 | `/proc/<pid>/oom_score_adj` 写入（本 PR） | ✅ 以首个 NUL 终止数字（runc 写入 `"0\0"`），越界仍 `EINVAL` | `pseudofs/proc/task.rs` |
 | `prctl` PDEATHSIG / NO_NEW_PRIVS | ✅ 已实现 | `syscall/task/ctl.rs:407,578` |
 | `copy_file_range` | ✅ 有真实实现；syscall 走 async 运行时（`block_on`/`poll_io`），无 Go netpoll M 线程阻塞风险 | `syscall/fs/io.rs:841` |
 | ext4（`rsext4`）含 jbd2 | ✅ 可用（无 credit 机制，不存在 journal 中毒类问题） | `fs/rsext4` |
+| 全局 ELF 加载缓存不滞留可执行文件挂载（本 PR） | ✅ 缓存项仅以 `Weak<Mountpoint>`/`WeakDirEntry` 匹配，`CachedFile` 每次 exec 临时获取；容器退出后根挂载、子挂载与 cgroup2 挂载可释放，dockerd 删除 rootfs/cgroup 不再 `EBUSY` | `mm/loader.rs` |
 
 结论：**容器 ABI（命名空间、cgroup v2 接口、seccomp、capabilities、ptrace、进程/文件系统语义）层已经齐备**，多数功能比历史内核实现更完整。
 
@@ -109,7 +110,7 @@ runc 单容器（`qemu-docker/docker-runc-run`）、containerd `ctr run`（`qemu
 ### Phase 2 — runc 单容器（已完成 Stage A：`qemu-docker/docker-runc-run`）
 
 - [x] 静态部署官方 runc 1.1.15（构建时下载 + sha256 钉死）+ busybox OCI bundle（空 capabilities、pid/mount/uts/ipc ns、仅 /proc 挂载）。
-- [x] runc 依赖的内核缺口：starttime、`/proc/<pid>/exe`、`openat2`、`pivot_root` 等路径语义在主线已有；本 PR 补齐 `oom_score_adj` NUL 结尾写入、memfd 0777 与元数据解析、匿名 fd `fchown/fchmod`、`bpf(2)` cgroup-device 命令显式拒绝（`EOPNOTSUPP`，不伪造设备策略生效）、`/proc/sys/net/ipv4/ip_forward`（见 §2 表格）。
+- [x] runc 依赖的内核缺口：`/proc/<pid>/exe`、`openat2`、`pivot_root` 等路径语义在主线已有；本 PR 补齐 starttime、memfd 0777 与元数据解析、`/proc/<pid>/{exe,fd/N}` 的 memfd `readlink` 文本、nsfs 写权限 `EACCES`、`oom_score_adj` NUL 结尾写入、匿名 fd `fchown/fchmod`、`bpf(2)` cgroup-device 命令显式拒绝（`EOPNOTSUPP`，不伪造设备策略生效）、`/proc/sys/net/ipv4/ip_forward` 以及 ELF 缓存不钉住可执行文件挂载（见 §2 表格）。
 - [x] `runc run` busybox 容器（Stage A，rootless）：`echo`、退出码传播、uts/pid/mount 隔离生效。
 - [ ] Stage B（cgroups 启用后 `pids.max=2` 超限 `fork` 返回 EAGAIN）：本内核不实现 cgroup 设备控制器，非 rootless runc 的 cgroup v2 设备策略初始化失败，因此 Stage B 暂不可执行、由用例显式跳过；待实现真实设备控制器后再作为验收项。
 
