@@ -24,7 +24,7 @@ fn send_wakes_sets_pending() {
     let _thr = ThreadSignalManager::new(9, env.proc.clone()).unwrap();
     let sig = SignalInfo::new_user(Signo::SIGTERM, 0, 100, 0);
 
-    assert_eq!(env.proc.send_signal(sig.clone(), false), Some(9));
+    assert_eq!(env.proc.send_signal(sig, false), Some(9));
     assert!(env.proc.pending().has(Signo::SIGTERM));
 }
 

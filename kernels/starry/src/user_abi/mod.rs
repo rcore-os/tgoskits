@@ -1,6 +1,6 @@
 //! User-mode execution, memory access, signal frames, and syscall dispatch.
 
-#[cfg(all(feature = "linux", any(not(axtest), test)))]
+#[cfg(feature = "linux")]
 pub(crate) mod linux;
 mod memory;
 #[cfg(feature = "smp")]

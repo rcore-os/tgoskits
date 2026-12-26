@@ -5,7 +5,7 @@ use crate::signal::{SEGV_MAPERR, SI_USER, SignalInfo, SignalSet, Signo};
 fn standard_signal() {
     let mut ps = PendingSignals::default();
     let sig1 = SignalInfo::new_user(Signo::SIGINT, 9, 9, 0);
-    assert!(ps.put_signal(sig1.clone()));
+    assert!(ps.put_signal(sig1));
     assert!(!ps.put_signal(sig1));
     let sig2 = SignalInfo::new_user(Signo::SIGTERM, 9, 9, 0);
     let sig3 = SignalInfo::new_user(Signo::SIGHUP, 9, 9, 0);

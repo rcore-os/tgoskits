@@ -12,29 +12,28 @@
 //! ```
 
 #![no_std]
+// The freestanding test binary owns the entire kernel, including its signal
+// and ABI modules. Do not compile a second copy as Cargo's implicit library.
+#![cfg(not(axtest))]
 #![cfg_attr(
-    all(feature = "linux", not(axtest)),
-    feature(core_io, core_io_borrowed_buf)
+    feature = "linux",
+    feature(core_io, core_io_borrowed_buf, likely_unlikely)
 )]
-#![cfg_attr(all(feature = "linux", not(axtest)), feature(likely_unlikely))]
 #![feature(allocator_ext, maybe_uninit_as_bytes)]
 #![allow(missing_docs)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 extern crate alloc;
-#[cfg(all(test, not(axtest)))]
+#[cfg(test)]
 extern crate std;
 
-#[cfg(all(test, not(axtest)))]
+#[cfg(test)]
 mod host_alloc;
 
 mod signal;
 pub mod user_abi;
 
-// The freestanding axtest target includes `root.rs` directly so that module-local
-// tests and Linux kernel entry symbols are emitted exactly once. Keep the
-// Linux kernel out of Cargo's implicit library dependency in that build.
-#[cfg(all(feature = "linux", not(axtest)))]
+#[cfg(feature = "linux")]
 include!("root.rs");
 
 // Both startup paths need these services to install the CPU-local area,
