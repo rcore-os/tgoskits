@@ -124,26 +124,19 @@ pub(crate) struct RiscvVcpu {
 // banks of one hart and must be released on that same hart. That capability is
 // the only non-`Send` payload of this otherwise plain value.
 //
-// SAFETY: the type is crate-private and its binding API is crate-private, so no
-// downstream crate can name it. Within this crate a `GuestBinding` is installed
-// only by [`RiscvVcpu::bind`], whose sole caller is
-// `AxVCpu::with_backend_bound_current_cpu` through `BackendBinding::bind`
-// (`virtualization/axvm/src/vcpu.rs`). That scope holds the vCPU exclusively by
-// `&mut`, pins the host CPU, keeps the binding loaded until
-// `BackendBinding::finish`/`Drop` calls [`RiscvVcpu::unbind`] on the same hart,
-// and aborts the process if that retirement fails. The unique `&mut` borrow
-// means the value cannot be moved across the load/run/unload window, and
-// [`RiscvVcpu::bind`] rejects a second load, so the field carries a binding only
-// while the value is pinned. Moving the value between execution contexts
-// (construction, `Default`, and after `unbind`) always happens with an empty
-// binding. All other fields, including the owned vector banks in `regs` and
-// the integer `vector_host_cpu_id`, are `Send` and own no hart-local hardware
-// capability. Making the whole crate trusted is why this `unsafe impl` is
-// sound even though safe crate
-// code could, in principle, invoke `VmArchVcpuOps::bind` through the
-// `AxvmRiscvVcpu` wrapper; that is a private capability the engine never
-// exposes, and the review in the migration notes records this as the single
-// residual obligation on the engine.
+// SAFETY: This type and its `AxvmRiscvVcpu` adapter are crate-private. AxVM
+// moves the vCPU between threads only with an empty `binding`. Code inside
+// the crate must never move or replace the backend while it is bound.
+// `AxVCpu::with_backend_bound_current_cpu` uses `with_exclusive_scope` to
+// keep preemption disabled and the hart pinned across `Bindings::try_begin`
+// and `axvm_execution::with_bound`.
+// `PinnedBackend` forwards load and unload through `VmArchVcpuOps` to
+// `RiscvVcpu::bind` and `RiscvVcpu::unbind`. A second bind is rejected.
+// After a successful bind, cleanup restores the host CSR banks on the same
+// hart, including on error or unwind. If unloading fails,
+// `PinnedBackend::retirement_failed` aborts before the CPU pin is released.
+// All other fields are `Send`, including the owned vector banks in `regs`
+// and the CPU ID in `vector_host_cpu_id`.
 unsafe impl Send for RiscvVcpu {}
 
 #[derive(RustSBI)]
@@ -313,10 +306,9 @@ impl RiscvVcpu {
 
     /// Binds the vCPU to the current physical CPU.
     ///
-    /// Crate-private on purpose: the only caller is the CPU-pinned
-    /// `BackendBinding` scope, which owns the value by `&mut` and retires the
-    /// binding with [`Self::unbind`] before releasing the host CPU. No other
-    /// module may install a live binding and then move the value.
+    /// AxVM calls this through `PinnedBackend::load` in `axvm_execution::with_bound`.
+    /// Keep the backend on this hart until [`Self::unbind`] restores the host
+    /// CSR banks, even if guest entry fails.
     pub(crate) fn bind(&mut self) -> RiscvVcpuResult {
         if self.binding.is_some() {
             return Err(RiscvVcpuError::BadState);
