@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1](https://github.com/rcore-os/tgoskits/compare/rockchip-pwm-v0.2.0...rockchip-pwm-v0.2.1) - 2026-12-26
+
+### Other
+
+- Enhance documentation and improve error handling across modules ([#3437](https://github.com/rcore-os/tgoskits/pull/3437))
+
 ## [0.2.0] - 2026-09-18
 
 ### Breaking

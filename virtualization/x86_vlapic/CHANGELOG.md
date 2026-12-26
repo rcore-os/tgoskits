@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0](https://github.com/rcore-os/tgoskits/compare/x86_vlapic-v0.5.4...x86_vlapic-v0.6.0) - 2026-12-26
+
+### Fixed
+
+- *(x86_vlapic)* stop the APIC timer without yielding in the vCPU entry window ([#2819](https://github.com/rcore-os/tgoskits/pull/2819))
+- *(vlapic)* adjust ISR handling and improve error interrupt delivery logic ([#2804](https://github.com/rcore-os/tgoskits/pull/2804))
+- *(axvm)* preserve legacy PIC interrupt delivery ([#2518](https://github.com/rcore-os/tgoskits/pull/2518))
+
+### Other
+
+- Enhance documentation and improve error handling across modules ([#3437](https://github.com/rcore-os/tgoskits/pull/3437))
+- *(deps)* unify workspace versions and migrate dependency APIs ([#3409](https://github.com/rcore-os/tgoskits/pull/3409))
+- *(toolchain)* bump Rust nightly to nightly-2026-11-13 ([#2807](https://github.com/rcore-os/tgoskits/pull/2807))
+- *(axvm)* connect local and shared interrupt ownership ([#2594](https://github.com/rcore-os/tgoskits/pull/2594))
+- *(axvm)* enforce owner and lock boundaries ([#2579](https://github.com/rcore-os/tgoskits/pull/2579))
+
 ## [0.5.4](https://github.com/rcore-os/tgoskits/compare/x86_vlapic-v0.5.3...x86_vlapic-v0.5.4) - 2026-09-09
 
 ### Other

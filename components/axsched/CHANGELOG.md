@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.12](https://github.com/rcore-os/tgoskits/compare/ax-sched-v0.5.11...ax-sched-v0.5.12) - 2026-12-26
+
+### Other
+
+- Enhance documentation and improve error handling across modules ([#3437](https://github.com/rcore-os/tgoskits/pull/3437))
+
 ## [0.5.11](https://github.com/rcore-os/tgoskits/compare/ax-sched-v0.5.10...ax-sched-v0.5.11) - 2026-09-18
 
 ### Added

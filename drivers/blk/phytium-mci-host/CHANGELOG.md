@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.3](https://github.com/rcore-os/tgoskits/compare/phytium-mci-host-v0.4.2...phytium-mci-host-v0.4.3) - 2026-12-26
+
+### Added
+
+- *(sdhci-host)* enable RK3588 HS200 and owned CQHCI queues ([#2636](https://github.com/rcore-os/tgoskits/pull/2636))
+
+### Other
+
+- *(graphics)* migrate the display and shared buffer stack ([#3325](https://github.com/rcore-os/tgoskits/pull/3325))
+- Enhance documentation and improve error handling across modules ([#3437](https://github.com/rcore-os/tgoskits/pull/3437))
+- *(deps)* unify workspace versions and migrate dependency APIs ([#3409](https://github.com/rcore-os/tgoskits/pull/3409))
+
 ## [0.4.2](https://github.com/rcore-os/tgoskits/compare/phytium-mci-host-v0.4.1...phytium-mci-host-v0.4.2) - 2026-09-09
 
 ### Fixed

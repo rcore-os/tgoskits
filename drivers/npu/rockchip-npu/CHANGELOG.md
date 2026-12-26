@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0](https://github.com/rcore-os/tgoskits/compare/rockchip-npu-v0.7.0...rockchip-npu-v0.8.0) - 2026-12-26
+
+### Other
+
+- *(graphics)* migrate the display and shared buffer stack ([#3325](https://github.com/rcore-os/tgoskits/pull/3325))
+- Enhance documentation and improve error handling across modules ([#3437](https://github.com/rcore-os/tgoskits/pull/3437))
+- *(deps)* unify workspace versions and migrate dependency APIs ([#3409](https://github.com/rcore-os/tgoskits/pull/3409))
+- *(test)* organize Starry and AxVisor suites and reduce test boots ([#2813](https://github.com/rcore-os/tgoskits/pull/2813))
+
 ## [0.7.0](https://github.com/rcore-os/tgoskits/compare/rockchip-npu-v0.6.0...rockchip-npu-v0.7.0) - 2026-09-18
 
 ### Fixed

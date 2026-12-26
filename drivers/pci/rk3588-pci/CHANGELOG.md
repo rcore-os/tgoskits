@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.8](https://github.com/rcore-os/tgoskits/compare/rk3588-pci-v0.2.7...rk3588-pci-v0.2.8) - 2026-12-26
+
+### Other
+
+- Enhance documentation and improve error handling across modules ([#3437](https://github.com/rcore-os/tgoskits/pull/3437))
+- *(deps)* unify workspace versions and migrate dependency APIs ([#3409](https://github.com/rcore-os/tgoskits/pull/3409))
+
 ## [0.2.7](https://github.com/rcore-os/tgoskits/compare/rk3588-pci-v0.2.6...rk3588-pci-v0.2.7) - 2026-08-20
 
 ### Other

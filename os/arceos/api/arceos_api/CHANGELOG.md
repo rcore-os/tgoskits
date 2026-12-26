@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0](https://github.com/rcore-os/tgoskits/compare/ax-api-v0.8.6...ax-api-v0.9.0) - 2026-12-26
+
+### Added
+
+- *(starry-kernel)* align filesystem, network and input semantics with Linux ([#3166](https://github.com/rcore-os/tgoskits/pull/3166))
+- *(ax-std)* configure scheduling policy and CPU affinity at thread creation ([#3461](https://github.com/rcore-os/tgoskits/pull/3461))
+- *(starry)* enable the venus 3D face on card0 ([#2630](https://github.com/rcore-os/tgoskits/pull/2630))
+
+### Other
+
+- *(sync)* unify native kernel locks and isolate lock_api adapters ([#3572](https://github.com/rcore-os/tgoskits/pull/3572))
+- *(arceos)* expose current-thread scheduling policy changes ([#3352](https://github.com/rcore-os/tgoskits/pull/3352))
+- *(ax-task)* unify ordered waits and generation-safe handoff ([#3399](https://github.com/rcore-os/tgoskits/pull/3399))
+- *(axfs-ng-vfs)* isolate mount state and filesystem capabilities ([#2914](https://github.com/rcore-os/tgoskits/pull/2914))
+- *(ax-config)* unify build inputs and runtime configuration ([#2780](https://github.com/rcore-os/tgoskits/pull/2780))
+- *(axvm)* enforce owner and lock boundaries ([#2579](https://github.com/rcore-os/tgoskits/pull/2579))
+- *(gpu)* add portable GPU and display driver stack ([#2506](https://github.com/rcore-os/tgoskits/pull/2506))
+
 ## [0.8.6](https://github.com/rcore-os/tgoskits/compare/ax-api-v0.8.5...ax-api-v0.8.6) - 2026-09-22
 
 ### Other

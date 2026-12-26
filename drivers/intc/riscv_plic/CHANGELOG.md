@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.10](https://github.com/rcore-os/tgoskits/compare/ax-riscv-plic-v0.4.9...ax-riscv-plic-v0.4.10) - 2026-12-26
+
+### Added
+
+- *(axvisor)* support RISC-V physical device passthrough on K3 ([#2796](https://github.com/rcore-os/tgoskits/pull/2796))
+
+### Other
+
+- *(deps)* unify workspace versions and migrate dependency APIs ([#3409](https://github.com/rcore-os/tgoskits/pull/3409))
+
 ## [0.4.9](https://github.com/rcore-os/tgoskits/compare/ax-riscv-plic-v0.4.8...ax-riscv-plic-v0.4.9) - 2026-07-02
 
 ### Other

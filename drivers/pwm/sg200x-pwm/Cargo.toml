@@ -1,6 +1,6 @@
 [package]
 name = "sg200x-pwm"
-version = "0.1.0"
+version = "0.1.1"
 description = "Portable SG200x PWM controller driver"
 edition.workspace = true
 authors.workspace = true

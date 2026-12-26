@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/rcore-os/tgoskits/compare/ax-cgroup-v0.3.0...ax-cgroup-v0.4.0) - 2026-12-26
+
+### Added
+
+- *(starry-kernel)* align filesystem, network and input semantics with Linux ([#3166](https://github.com/rcore-os/tgoskits/pull/3166))
+- Refactor cgroup migration authorization and enhance signal handling
+- *(cgroup)* enhance process migration with authorization and permissions handling
+- *(cgroup)* enhance process migration with delegation root support
+
+### Other
+
+- Enhance documentation and improve error handling across modules ([#3437](https://github.com/rcore-os/tgoskits/pull/3437))
+- *(axvm)* enforce owner and lock boundaries ([#2579](https://github.com/rcore-os/tgoskits/pull/2579))
+
 ## [0.3.0](https://github.com/rcore-os/tgoskits/compare/ax-cgroup-v0.2.1...ax-cgroup-v0.3.0) - 2026-09-09
 
 ### Other

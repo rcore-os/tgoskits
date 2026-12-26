@@ -7,6 +7,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0](https://github.com/rcore-os/tgoskits/compare/ax-fs-ng-v0.11.2...ax-fs-ng-v0.12.0) - 2026-12-26
+
+### Added
+
+- *(vfs)* introduce FileTime, MetadataUpdate preservation, TimeUpdate, and InodeLock ([#3602](https://github.com/rcore-os/tgoskits/pull/3602))
+- *(starry-kernel)* align filesystem, network and input semantics with Linux ([#3166](https://github.com/rcore-os/tgoskits/pull/3166))
+- *(ax-fs-ng)* bind regular file I/O to each open description ([#3431](https://github.com/rcore-os/tgoskits/pull/3431))
+- *(cgroup)* enhance cgroup management with namespace delegation and mount options
+- *(axvisor)* add ivshmem PCI shared-memory communication ([#2239](https://github.com/rcore-os/tgoskits/pull/2239))
+- *(ax-fs-ng)* support boot-time root growth with exclusive block access ([#2706](https://github.com/rcore-os/tgoskits/pull/2706))
+- *(axloader)* add LoongArch EFI with shared someboot capabilities ([#2620](https://github.com/rcore-os/tgoskits/pull/2620))
+- *(axvisor)* add OrangePi application runners and fair console service ([#2646](https://github.com/rcore-os/tgoskits/pull/2646))
+- *(starry)* enable the venus 3D face on card0 ([#2630](https://github.com/rcore-os/tgoskits/pull/2630))
+- *(backtrace)* move symbolization into target runtime ([#2589](https://github.com/rcore-os/tgoskits/pull/2589))
+- *(initramfs)* unify host image boot flow ([#2528](https://github.com/rcore-os/tgoskits/pull/2528))
+- *(arm-smmu-v3)* support PCI DMA translation on ArceOS ([#2505](https://github.com/rcore-os/tgoskits/pull/2505))
+- *(net)* implement TUN/TAP virtual network devices ([#1566](https://github.com/rcore-os/tgoskits/pull/1566))
+
+### Fixed
+
+- *(ax-fs-ng)* fall back to guarded namespace locks on concurrent epoch churn ([#3459](https://github.com/rcore-os/tgoskits/pull/3459))
+- *(axfs-backends)* synchronize rsext4 write admission and shutdown drain ([#3369](https://github.com/rcore-os/tgoskits/pull/3369))
+- *(sync)* correct private page ownership, PI lock classes and PTE locking ([#3549](https://github.com/rcore-os/tgoskits/pull/3549))
+- *(axfs-ramfs)* update parent directory timestamps on namespace mutations ([#3441](https://github.com/rcore-os/tgoskits/pull/3441))
+- *(starry-kernel)* preserve sendfile input offset on backpressure ([#3340](https://github.com/rcore-os/tgoskits/pull/3340))
+- *(starry-kernel)* support file-backed MADV_WILLNEED prefetch ([#3173](https://github.com/rcore-os/tgoskits/pull/3173))
+- *(ax-fs-ng,rsext4)* discard closed unlinked dirty cache and reap immediately ([#3264](https://github.com/rcore-os/tgoskits/pull/3264))
+- *(ax-fs-ng)* preserve whole records when appending packet files ([#3139](https://github.com/rcore-os/tgoskits/pull/3139))
+- *(ax-fs-ng)* release FAT backing storage after the final root reference ([#2903](https://github.com/rcore-os/tgoskits/pull/2903))
+- *(rsext4)* [**breaking**] report whole inode times in InodeInfo ([#2840](https://github.com/rcore-os/tgoskits/pull/2840))
+- *(ax-fs-ng)* preserve file extent for empty writes ([#2852](https://github.com/rcore-os/tgoskits/pull/2852))
+- *(ax-fs-ng)* isolate cache reclaim tests from the global inode index ([#2667](https://github.com/rcore-os/tgoskits/pull/2667))
+- *(axvisor)* stabilize Orange Pi IVC and AKA guests ([#2632](https://github.com/rcore-os/tgoskits/pull/2632))
+
+### Other
+
+- *(graphics)* migrate the display and shared buffer stack ([#3325](https://github.com/rcore-os/tgoskits/pull/3325))
+- *(starry-fatfs)* share the in-tree FAT implementation across the workspace ([#3502](https://github.com/rcore-os/tgoskits/pull/3502))
+- Enhance documentation and improve error handling across modules ([#3437](https://github.com/rcore-os/tgoskits/pull/3437))
+- *(deps)* unify workspace versions and migrate dependency APIs ([#3409](https://github.com/rcore-os/tgoskits/pull/3409))
+- *(vfs)* unify path lookup and preserve open file identity across renames ([#3287](https://github.com/rcore-os/tgoskits/pull/3287))
+- *(axfs-ng-vfs)* isolate mount state and filesystem capabilities ([#2914](https://github.com/rcore-os/tgoskits/pull/2914))
+- *(toolchain)* bump Rust nightly to nightly-2026-11-13 ([#2807](https://github.com/rcore-os/tgoskits/pull/2807))
+- *(ax-fs-ng)* overlap file readahead and account device IO lifetimes ([#2635](https://github.com/rcore-os/tgoskits/pull/2635))
+- *(ax-fs-ng)* connect owned ext4 IO and writeback lifecycles ([#2526](https://github.com/rcore-os/tgoskits/pull/2526))
+- *(ax-fs-ng)* move cache IO outside locks and share private file pages ([#2524](https://github.com/rcore-os/tgoskits/pull/2524))
+- *(ci)* unify board builds and initramfs staging ([#2590](https://github.com/rcore-os/tgoskits/pull/2590))
+- *(axvm)* enforce owner and lock boundaries ([#2579](https://github.com/rcore-os/tgoskits/pull/2579))
+- *(axvisor)* install guest assets from initramfs ([#2567](https://github.com/rcore-os/tgoskits/pull/2567))
+- *(starry)* extend async block runtime performance coverage ([#2515](https://github.com/rcore-os/tgoskits/pull/2515))
+- *(ax-fs-ng)* batch contiguous dirty folio writeback ([#2492](https://github.com/rcore-os/tgoskits/pull/2492))
+
 ## [0.11.2](https://github.com/rcore-os/tgoskits/compare/ax-fs-ng-v0.11.1...ax-fs-ng-v0.11.2) - 2026-09-22
 
 ### Added

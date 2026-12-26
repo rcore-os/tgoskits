@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.11](https://github.com/rcore-os/tgoskits/compare/ax-plat-macros-v0.3.10...ax-plat-macros-v0.3.11) - 2026-12-26
+
+### Other
+
+- Enhance documentation and improve error handling across modules ([#3437](https://github.com/rcore-os/tgoskits/pull/3437))
+
 ## [0.3.10](https://github.com/rcore-os/tgoskits/compare/ax-plat-macros-v0.3.9...ax-plat-macros-v0.3.10) - 2026-08-09
 
 ### Other
