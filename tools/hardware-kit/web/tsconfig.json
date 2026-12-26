@@ -5,8 +5,10 @@
     "moduleResolution": "Bundler",
     "jsx": "react-jsx",
     "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
     "skipLibCheck": true,
     "types": ["vite/client"]
   },
-  "include": ["*.ts", "*.tsx"]
+  "include": ["src", "vite.config.ts"]
 }

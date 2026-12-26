@@ -6,6 +6,15 @@ use bitflags::bitflags;
 pub use rdif_serial::SerialAddress;
 pub use rdrive::DeviceId as ConsoleDeviceId;
 
+/// A platform device or a port number assigned by the serial runtime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsoleSelection {
+    /// Match the resolved firmware device.
+    Device(ConsoleDeviceId),
+    /// Match the registered ttyS number.
+    TtyS(usize),
+}
+
 /// Why the platform could not provide a hardware console device id.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConsoleDeviceIdError {
@@ -18,7 +27,7 @@ pub enum ConsoleDeviceIdError {
 }
 
 /// Result type returned by the platform console device selector.
-pub type ConsoleDeviceIdResult = core::result::Result<ConsoleDeviceId, ConsoleDeviceIdError>;
+pub type ConsoleDeviceIdResult = core::result::Result<ConsoleSelection, ConsoleDeviceIdError>;
 
 /// Error returned by an invalid early/runtime console ownership transition.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -55,7 +64,7 @@ pub trait ConsoleIf {
     /// Returns the number of bytes read.
     fn read_bytes(bytes: &mut [u8]) -> usize;
 
-    /// Returns the runtime-discovered hardware device selected as the console.
+    /// Returns the console selection for the serial runtime.
     ///
     /// Static platforms that do not have a runtime device manager should return
     /// [`ConsoleDeviceIdError::NotSpecified`].

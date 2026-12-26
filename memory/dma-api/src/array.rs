@@ -198,7 +198,7 @@ impl<T: DmaPod> ContiguousArray<T> {
     }
 
     /// Returns the address domain of the device that owns this array.
-    pub fn domain_id(&self) -> DmaDomainId {
+    pub const fn domain_id(&self) -> DmaDomainId {
         self.data.device.info().domain()
     }
 
@@ -207,11 +207,20 @@ impl<T: DmaPod> ContiguousArray<T> {
         self.data.device.info().coherency()
     }
 
+    /// Returns whether this allocation's real owner is the same DMA capability
+    /// instance as `device`.
+    ///
+    /// The check uses the backend owner retained by the allocation, not a
+    /// capability rebuilt from domain, coherency or constraint metadata.
+    pub fn belongs_to(&self, device: &DeviceDma) -> bool {
+        self.data.device.same_scope(device)
+    }
+
     /// Returns the transfer direction fixed when the array was allocated.
-    pub fn direction(&self) -> DmaDirection {
+    pub const fn direction(&self) -> DmaDirection {
         match self.data.kind {
             AllocationKind::Contiguous { direction } => direction,
-            AllocationKind::Coherent => unreachable!("ContiguousArray cannot hold coherent DMA"),
+            AllocationKind::Coherent => panic!("ContiguousArray cannot hold coherent DMA"),
         }
     }
 
@@ -441,7 +450,7 @@ fn array_layout<T>(len: usize, align: usize) -> Result<Layout, DmaError> {
         ))?;
     Ok(Layout::from_size_align(
         size,
-        align.max(core::mem::align_of::<T>()),
+        crate::dma_alignment(core::mem::align_of::<T>(), align)?,
     )?)
 }
 

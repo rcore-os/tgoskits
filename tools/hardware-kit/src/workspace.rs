@@ -12,6 +12,7 @@ use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+#[derive(Clone)]
 pub(crate) struct Workspace {
     pub root: PathBuf,
     pub home: PathBuf,
@@ -65,7 +66,11 @@ impl Workspace {
         let cwd = env::current_dir()?;
         let root = cwd
             .ancestors()
-            .find(|p| p.join("tools/hardware-kit").is_dir())
+            .find(|p| {
+                // An installed runtime must survive removal of the source package.
+                p.join("tools/hardware-kit").is_dir()
+                    || p.join(".tgos/studio/workspace.json").is_file()
+            })
             .context("请在 TGOSKits 工作区内运行")?
             .to_owned();
         let home = root.join(".tgos/studio");

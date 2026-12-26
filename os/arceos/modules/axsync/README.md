@@ -25,9 +25,12 @@ lock engine or fallback implementation.
 ## Features
 
 - `sleep`: enable the sleepable mutex interface.
-- `lock-api`: enable the IRQ-save raw mutex adapter required by `lock_api`.
 - `host-test`: mark a host test composition; provider selection remains external.
 - `axtest`: expose bare-metal coverage tests.
+
+## 第三方适配
+
+从 0.7 起移除 `lock-api` 功能。项目内部直接使用原生守卫。能在任务上下文睡眠的第三方库可使用 `ax-lock-api` 中的 `SleepingMutexAdapter<C>`，每个独立嵌套角色分别声明 `MutexClass::SITE`。中断或陷阱路径在库的集成模块内单独适配。
 
 ## License
 

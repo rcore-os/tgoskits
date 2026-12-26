@@ -18,7 +18,7 @@ cmdline = """\
   systemd.mask=systemd-resolved.service systemd.mask=systemd-hostnamed.service \
   systemd.mask=sysstat.service systemd.mask=dmesg.service"""
 memory_regions = [
-  [0x4000_0000, 0x4000_0000, 0x7, 0],
+  { gpa = 0x4000_0000, size = 0x4000_0000 },
 ]
 
 [devices]

@@ -3,9 +3,9 @@ mod msg;
 mod shm;
 
 pub use self::{mqueue::*, msg::*, shm::*};
+use crate::ipc::IPC_PRIVATE;
 
 // IPC command constants
-const IPC_PRIVATE: i32 = 0;
 const IPC_CREAT: i32 = 0o1000;
 const IPC_EXCL: i32 = 0o2000;
 const IPC_RMID: i32 = 0;

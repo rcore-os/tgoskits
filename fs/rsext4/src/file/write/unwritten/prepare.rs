@@ -23,16 +23,18 @@ pub(super) fn prepare_unwritten_write<B: BlockIo>(
         .checked_mul(block_bytes)
         .ok_or_else(Ext4Error::file_too_large)?;
 
-    // Fill every hole with an unwritten mapping first. A later data error can
-    // therefore leave a reachable reservation, but can never expose stale
-    // disk contents as initialized file data.
-    preallocate_inode(
+    // Fill every hole with an unwritten mapping first. Keep logical timestamps
+    // and set-id bits untouched during preparation so a cancelled or failed
+    // data transfer leaves them unchanged; completion applies the write policy
+    // once after data I/O succeeds.
+    crate::file::io::preallocate_inode_with_policy(
         device,
         fs,
         inode_num,
         aligned_offset,
         aligned_len,
         PreallocationOptions::KEEP_SIZE,
+        WriteMetadataPolicy::Preserve,
     )?;
     let mut inode = fs.get_inode_by_num(device, inode_num)?;
     let mut planned = Vec::new();

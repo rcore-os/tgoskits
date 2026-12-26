@@ -46,7 +46,13 @@ impl Owner {
     pub(super) fn pump_until(&mut self, complete: impl Fn(&Self) -> bool) -> AxVmResult {
         while !complete(self) {
             match self.shared.next_message() {
-                Some(ControlMessage::Command(command)) => self.deferred.push_back(command),
+                Some(
+                    message @ (ControlMessage::Command(_)
+                    | ControlMessage::Guest {
+                        request: crate::runtime::hvc::GuestRequest::OwnedConfigWrite(_),
+                        ..
+                    }),
+                ) => self.deferred.push_back(message),
                 Some(message) => self.internal(message),
                 None => {
                     return Err(AxVmError::EntryClosed {
@@ -96,7 +102,7 @@ impl Owner {
                 request,
                 completion,
             } => self.guest_request(instance, request, completion),
-            ControlMessage::Command(command) => self.deferred.push_back(command),
+            message @ ControlMessage::Command(_) => self.deferred.push_back(message),
         }
     }
 

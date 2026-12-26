@@ -393,15 +393,20 @@ impl Ext4Inode {
         self.i_mode & (Self::S_IXUSR | Self::S_IXGRP | Self::S_IXOTH) != 0
     }
 
-    /// Clears set-ID bits after file content changes.
+    /// Clears set-ID bits on regular files after content changes when no
+    /// caller credentials are supplied.
     ///
-    /// The set-user-ID bit is always cleared; the set-group-ID bit is cleared
-    /// only when the inode has at least one execute bit set.
+    /// Non-regular inodes (such as setgid directories) are left unchanged. On
+    /// regular files, this credential-less engine helper applies a conservative
+    /// security default by clearing both `S_ISUID` and `S_ISGID`: without
+    /// caller credentials (`CAP_FSETID` and group membership), `rsext4` cannot
+    /// prove that retaining either bit is permitted under Linux
+    /// `setattr_should_drop_suidgid`.
     pub fn clear_setid_bits_for_content_change(&mut self) {
-        self.i_mode &= !Self::S_ISUID;
-        if self.is_executable() {
-            self.i_mode &= !Self::S_ISGID;
+        if !self.is_file() {
+            return;
         }
+        self.i_mode &= !(Self::S_ISUID | Self::S_ISGID);
     }
 
     /// Clears both set-user-ID and set-group-ID bits after a UID or GID change.

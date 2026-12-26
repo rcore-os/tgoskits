@@ -1,35 +1,31 @@
 #!/usr/bin/env bash
-# Run on the browser host. Use the user's existing OpenSSH profile and trust store.
+# Optional local shortcut for users with a checkout on the browser host.
 set -euo pipefail
-umask 077
 host=${1:?Usage: studio-ssh HOST /absolute/checkout [LOCAL_PORT]}
 root=${2:?Missing checkout path}
+port=${3:-$((20000 + RANDOM % 30000))}
 [[ $host != -* && $root == /* && $root != *$'\n'* ]] || exit 2
-extra=
-if [[ -n ${3:-} ]]; then
-  [[ $3 =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$3 <= 65535 )) || exit 2
-  extra="--browser 127.0.0.1:$3"
-fi
-ssh -G "$host" >/dev/null
-# The remote path is one quoted shell word, including if it contains spaces.
+[[ $port =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$port <= 65535 )) || exit 2
 quoted=$(printf '%s' "$root" | sed "s/'/'\\\\''/g")
-info=$(ssh -T -o BatchMode=yes "$host" "cd '$quoted' && cargo xtask studio $extra")
-read -r local_port remote_port < <(printf '%s' "$info" | python3 -c '
-import json,sys
-d=json.load(sys.stdin)
-print(int(d["browser"]),int(d["port"]))')
-dir=$(mktemp -d "${TMPDIR:-/tmp}/tgos.XXXXXXXX")
-cleanup() {
-  if [[ -S $dir/ctl ]]; then ssh -S "$dir/ctl" -O exit "$host" >/dev/null 2>&1 || true; fi
-  rmdir "$dir" || true
-}
-trap cleanup EXIT
-ssh -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \
-  -M -S "$dir/ctl" -fNT -L "127.0.0.1:$local_port:127.0.0.1:$remote_port" "$host"
-url="http://127.0.0.1:$local_port/"
-curl --noproxy '*' -fsS --max-time 8 "$url" >/dev/null
-trap - EXIT
-printf '[打开 TGOS Studio](%s)\n' "$url"
-printf '直接配对链接  %s#pair=%s\n' "$url" "$(printf '%s' "$info" | python3 -c 'import json,sys; print(json.load(sys.stdin)["ticket"])')"
-printf '关闭转发  ssh -S %q -O exit %q && rmdir %q\n' "$dir/ctl" "$host" "$dir"
-printf '%s' "$info" | python3 -c 'import json,sys; print("一次性配对码 ",json.load(sys.stdin)["ticket"])'
+studio='"${XDG_DATA_HOME:-$HOME/.local/share}/tgos-studio/current/tg-studio"'
+remote="cd '$quoted' && $studio studio"
+info=$(ssh -T -o BatchMode=yes "$host" "$remote start --json")
+read -r target id < <(printf '%s' "$info" | python3 -c '
+import json,sys,uuid
+data=json.load(sys.stdin)
+print(int(data["port"]),uuid.UUID(data["id"]))')
+url=$(ssh -T -o BatchMode=yes "$host" "$remote ticket --workspace $id --port $target --browser 127.0.0.1:$port")
+ssh -NT -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \
+  -L "127.0.0.1:$port:127.0.0.1:$target" "$host" &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || :' EXIT
+for ((i=0; i<60; i++)); do
+  kill -0 "$pid"
+  if [[ $(curl --noproxy '*' -fs --max-time 2 "http://127.0.0.1:$port/identity") == "$id" ]]; then
+    if [[ $OSTYPE == darwin* ]]; then open "$url"; else xdg-open "$url"; fi
+    wait "$pid"
+    exit 0
+  fi
+  sleep .15
+done
+exit 1

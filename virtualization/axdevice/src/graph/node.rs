@@ -1,7 +1,7 @@
 //! Plain device-node declarations.
 
 use alloc::{string::String, sync::Arc, vec::Vec};
-use core::fmt;
+use core::{fmt, ops::Range};
 
 use crate::*;
 
@@ -43,7 +43,7 @@ impl fmt::Display for DeviceNodeId {
 pub enum DeviceNodeKind {
     /// A device built entirely by the VMM.
     Virtual,
-    /// A host device whose firmware identity and resources are preserved.
+    /// A physical device exposed by direct mapping or forwarded register access.
     HostPassthrough,
     /// A virtual implementation replacing a host firmware device.
     HostReplacement,
@@ -119,6 +119,107 @@ impl HostPassthroughMapping {
     }
 }
 
+/// Physical DMA retirement capability bound for one execution generation.
+#[derive(Clone, Default)]
+pub enum HostDmaCapability {
+    /// The complete exposure cannot initiate DMA to guest backing.
+    NoGuestDma,
+    /// The physical owner implements synchronous suspend and terminal stop.
+    Managed(Arc<dyn DeviceLifecycle>),
+    /// There is no usable physical DMA retirement proof.
+    #[default]
+    Unmanaged,
+}
+
+/// Per-run source of a managed host assignment's DMA retirement handle.
+///
+/// A frozen device plan outlives one execution generation, so it stores this
+/// binding source instead of a terminal capability handle.
+///
+/// # Safety
+///
+/// Every [`bind`](Self::bind) call must return a capability whose handle owns
+/// this physical device and its DMA for exactly one execution generation,
+/// confirms suspend and terminal stop synchronously, stays exclusive to that
+/// run and is shared by every range of the assignment. A handle that reached
+/// a terminal stop must never be returned again. A later run needs a fresh
+/// binding, and the handle must not be registered again as a modeled producer.
+pub unsafe trait HostDmaBinding: Send + Sync {
+    /// Binds this assignment for one execution generation.
+    fn bind(&self) -> HostDmaCapability;
+}
+
+/// DMA retirement evidence declared by a planned host assignment.
+#[derive(Clone, Default)]
+pub enum HostDmaEvidence {
+    /// The complete exposure cannot initiate DMA to guest backing.
+    NoGuestDma,
+    /// The physical owner supplies a fresh binding for every generation.
+    Managed(Arc<dyn HostDmaBinding>),
+    /// There is no usable physical DMA retirement proof.
+    #[default]
+    Unmanaged,
+}
+
+/// An original assignment's ownership of a span within a normalized host mapping.
+#[derive(Clone)]
+pub struct HostMappingOwner {
+    name: Arc<str>,
+    guest_range: Range<u64>,
+    evidence: HostDmaEvidence,
+}
+
+impl HostMappingOwner {
+    /// Records an assignment without a DMA retirement proof.
+    pub fn unmanaged(name: impl Into<Arc<str>>, mapping: HostPassthroughMapping) -> Self {
+        Self {
+            name: name.into(),
+            guest_range: mapping.guest_base()..mapping.guest_base() + mapping.length(),
+            evidence: HostDmaEvidence::Unmanaged,
+        }
+    }
+
+    /// Attaches platform evidence to this assignment.
+    ///
+    /// # Safety
+    ///
+    /// The caller must verify the complete guest exposure, including bytes
+    /// reached by page rounding, aliases and associated firmware calls. For
+    /// `Managed`, the binding must supply the exclusive single-run handle for
+    /// every execution generation, keep every range of this owner on that
+    /// handle, and never reuse a terminally stopped handle or register it
+    /// again as a modeled producer.
+    pub unsafe fn with_dma_evidence(mut self, evidence: HostDmaEvidence) -> Self {
+        self.evidence = evidence;
+        self
+    }
+
+    /// Returns the device or raw assignment identity used in diagnostics.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns the original guest span still covered by this assignment.
+    pub const fn guest_range(&self) -> &Range<u64> {
+        &self.guest_range
+    }
+
+    /// Returns this assignment's declared physical DMA retirement evidence.
+    pub const fn evidence(&self) -> &HostDmaEvidence {
+        &self.evidence
+    }
+
+    /// Carries only the part of this assignment surviving a layout cut.
+    pub fn clipped(&self, range: Range<u64>) -> Option<Self> {
+        let start = self.guest_range.start.max(range.start);
+        let end = self.guest_range.end.min(range.end);
+        (start < end).then(|| Self {
+            guest_range: start..end,
+            ..self.clone()
+        })
+    }
+}
+
 /// One unsealed device graph node.
 pub struct DeviceNodeSpec {
     pub(crate) id: DeviceNodeId,
@@ -130,6 +231,7 @@ pub struct DeviceNodeSpec {
     pub(crate) model: Option<Arc<dyn DeviceModel>>,
     pub(crate) requirements: Option<DeviceRequirements>,
     pub(crate) host_mapping: Option<HostPassthroughMapping>,
+    pub(crate) host_mapping_owners: Vec<HostMappingOwner>,
 }
 
 impl DeviceNodeSpec {
@@ -148,6 +250,11 @@ impl DeviceNodeSpec {
         Self::runtime(id, DeviceNodeKind::HostReplacement, model)
     }
 
+    /// Creates a passthrough node whose model forwards accesses to host hardware.
+    pub fn forwarded_host_device(id: DeviceNodeId, model: Arc<dyn DeviceModel>) -> Self {
+        Self::runtime(id, DeviceNodeKind::HostPassthrough, model)
+    }
+
     /// Creates a host passthrough node with fixed resource reservations.
     pub fn host_passthrough(id: DeviceNodeId, requirements: DeviceRequirements) -> Self {
         Self {
@@ -160,6 +267,7 @@ impl DeviceNodeSpec {
             model: None,
             requirements: Some(requirements),
             host_mapping: None,
+            host_mapping_owners: Vec::new(),
         }
     }
 
@@ -175,6 +283,7 @@ impl DeviceNodeSpec {
             model: None,
             requirements: Some(DeviceRequirements::new()),
             host_mapping: None,
+            host_mapping_owners: Vec::new(),
         }
     }
 
@@ -190,6 +299,7 @@ impl DeviceNodeSpec {
             model: Some(model),
             requirements: None,
             host_mapping: None,
+            host_mapping_owners: Vec::new(),
         }
     }
 
@@ -211,9 +321,20 @@ impl DeviceNodeSpec {
         self
     }
 
-    /// Retains the checked host mapping represented by this passthrough node.
-    pub fn with_host_mapping(mut self, mapping: HostPassthroughMapping) -> Self {
+    /// Retains the checked mapping and its original assignments.
+    ///
+    /// # Safety
+    ///
+    /// The supplied assignments must describe the entire mapping, follow the
+    /// same linear GPA/HPA relation, and carry every owner of overlapping
+    /// exposures. Omitting an unknown owner can allow unsafe DMA reclamation.
+    pub unsafe fn with_host_mapping(
+        mut self,
+        mapping: HostPassthroughMapping,
+        owners: Vec<HostMappingOwner>,
+    ) -> Self {
         self.host_mapping = Some(mapping);
+        self.host_mapping_owners = owners;
         self
     }
 }

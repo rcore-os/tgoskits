@@ -74,7 +74,7 @@ impl IonBuffer {
     ///
     /// The buffer receives a fresh [`IonHandle`]. `size` is stored as supplied;
     /// callers must keep it consistent with the storage they pass in.
-    pub fn new(dma: CoherentArray<u8>, size: usize) -> Self {
+    pub(super) fn new(dma: CoherentArray<u8>, size: usize) -> Self {
         Self {
             handle: IonHandle::new(),
             dma,
@@ -87,6 +87,11 @@ impl IonBuffer {
     /// The address remains valid while this buffer owns the storage.
     pub fn dma_addr(&self) -> DmaAddr {
         self.dma.dma_addr()
+    }
+
+    /// Includes zeroed padding up to the end of the last mapped page.
+    pub fn mapped_len(&self) -> usize {
+        self.dma.bytes_len()
     }
 
     /// Returns a non-null CPU pointer to the buffer's first byte.
@@ -254,98 +259,3 @@ macro_rules! ioctl_ior {
 
 pub(crate) use ioctl_iow;
 pub(crate) use ioctl_iowr;
-
-#[cfg(test)]
-mod tests {
-    extern crate std;
-
-    use alloc::sync::Arc;
-    use core::{
-        alloc::Layout,
-        num::NonZeroUsize,
-        ptr::NonNull,
-        sync::atomic::{AtomicUsize, Ordering},
-    };
-
-    use dma_api::{
-        DeviceDma, DmaAllocHandle, DmaConstraints, DmaDirection, DmaError, DmaMapHandle, DmaOp,
-    };
-
-    use self::std::alloc::{alloc_zeroed, dealloc};
-    use super::*;
-
-    struct TestDma;
-
-    static TEST_DMA: TestDma = TestDma;
-    static RELEASES: AtomicUsize = AtomicUsize::new(0);
-
-    impl DmaOp for TestDma {
-        fn page_size(&self) -> usize {
-            4096
-        }
-
-        unsafe fn alloc_contiguous(
-            &self,
-            _constraints: DmaConstraints,
-            _layout: Layout,
-        ) -> Option<DmaAllocHandle> {
-            None
-        }
-
-        unsafe fn dealloc_contiguous(&self, _handle: DmaAllocHandle) {}
-
-        unsafe fn alloc_coherent(
-            &self,
-            _constraints: DmaConstraints,
-            layout: Layout,
-        ) -> Option<DmaAllocHandle> {
-            let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
-            Some(unsafe { DmaAllocHandle::new(ptr, ptr, 0x4000_u64.into(), layout) })
-        }
-
-        unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
-            RELEASES.fetch_add(1, Ordering::SeqCst);
-            unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
-            Ok(())
-        }
-
-        unsafe fn map_streaming(
-            &self,
-            _constraints: DmaConstraints,
-            _addr: NonNull<u8>,
-            _size: NonZeroUsize,
-            _direction: DmaDirection,
-        ) -> Result<DmaMapHandle, DmaError> {
-            Err(DmaError::NoMemory)
-        }
-
-        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
-    }
-
-    #[test]
-    fn ion_buffer_preserves_size_address_and_last_arc_release() {
-        RELEASES.store(0, Ordering::SeqCst);
-        let dma = DeviceDma::new(
-            dma_api::DmaDeviceInfo::new(
-                dma_api::DmaDomainId::Direct,
-                dma_api::DmaCoherency::NonCoherent,
-                DmaConstraints::new(u64::MAX),
-            ),
-            &TEST_DMA,
-        )
-        .coherent_array_zero_with_align::<u8>(123, 8)
-        .unwrap();
-        let cpu_ptr = dma.as_ptr();
-        let buffer = Arc::new(IonBuffer::new(dma, 123));
-
-        assert_eq!(buffer.size, 123);
-        assert_eq!(buffer.dma_addr().as_u64(), 0x4000);
-        assert_eq!(buffer.cpu_ptr(), cpu_ptr);
-
-        let mmap_owner = buffer.clone();
-        drop(buffer);
-        assert_eq!(RELEASES.load(Ordering::SeqCst), 0);
-        drop(mmap_owner);
-        assert_eq!(RELEASES.load(Ordering::SeqCst), 1);
-    }
-}

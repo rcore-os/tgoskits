@@ -4,7 +4,7 @@ AxVM 在 AArch64 上把 stage-2 写权限错误转化为客户机可观察的同
 
 ## 1. 问题与边界
 
-AxVM 的 ivshmem BAR2 将状态表和其他 peer 的输出节映射为 stage-2 只读页。`IvshmemDirectPlan::derive()` 决定权限，`AxStage2Remap::update()` 安装映射。Linux 用户进程尝试写这些页时，EL2 收到 stage-2 permission fault。修复前 `handle_data_abort()` 返回 `ArmVcpuError::Unsupported`，`ArmVcpu::run()` 因而终止整个 VM；修复前的复现中，两个 VM 分别在 IPA `0x0c000000`、`0x0c000008` 触发写入权限错误，并在当时套例的 `profile` 检查后停机。现在该路径向客户机注入同步外部数据中止。清理前的合并套例曾通过 `expect_denied_write()` 确认客户机收到异常、共享数据保持不变，再继续轮询和 MSI-X 阶段。
+AxVM 的 ivshmem BAR2 将状态表和其他 peer 的输出节映射为 stage-2 只读页。`IvshmemDirectPlan::derive()` 从实际 grant 派生权限，VM control owner 安装和退休映射（见 [Stage-2 资源授权](axvisor-stage2-ownership.md)）。Linux 用户进程尝试写这些页时，EL2 收到 stage-2 permission fault。修复前 `handle_data_abort()` 返回 `ArmVcpuError::Unsupported`，`ArmVcpu::run()` 因而终止整个 VM；修复前的复现中，两个 VM 分别在 IPA `0x0c000000`、`0x0c000008` 触发写入权限错误，并在当时套例的 `profile` 检查后停机。现在该路径向客户机注入同步外部数据中止。清理前的合并套例曾通过 `expect_denied_write()` 确认客户机收到异常、共享数据保持不变，再继续轮询和 MSI-X 阶段。
 
 ### 1.1 必须保留的保证
 

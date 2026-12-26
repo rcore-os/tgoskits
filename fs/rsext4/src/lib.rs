@@ -9,6 +9,7 @@
 //! - Supporting configuration and utilities (`config`, `endian`, `tool`)
 
 #![no_std]
+#![cfg_attr(all(feature = "verus", verus_only), feature(proc_macro_hygiene))]
 // Unsafe code lives only in `crc32c`, which allows it for the CPU instructions of its hardware path,
 // the `unsafe fn` that turns that path on, and their tests; every other module is safe code.
 #![deny(unsafe_code)]

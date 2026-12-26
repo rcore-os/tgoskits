@@ -15,6 +15,23 @@ use rdrive::{
 
 use crate::{BindingIrq, binding_resolver::dma_coherency_from_fdt};
 
+/// Firmware facts one enumerated endpoint owns, as the device tree states them.
+///
+/// The reader is compiled for the crate tests and for the PCI controllers that
+/// resolve a requester's DMA, so its rules are exercised by the tests that run in
+/// the plain `pci` profile.
+#[cfg(any(
+    test,
+    feature = "arm-smmu-v3",
+    feature = "ahci",
+    feature = "intel-net",
+    feature = "nvme",
+    feature = "intel-hda",
+    feature = "realtek-rtl8125",
+    feature = "xhci-pci",
+    all(feature = "net", feature = "pci")
+))]
+pub(crate) mod endpoint;
 #[cfg(feature = "rk3588-pcie")]
 mod rk3588;
 

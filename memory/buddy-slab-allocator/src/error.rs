@@ -7,7 +7,10 @@ pub enum AllocError {
     InvalidParam,
     /// A global allocator instance has already been initialized.
     AlreadyInitialized,
-    /// A region overlaps with an existing managed region.
+    /// A region overlaps an existing managed region, virtually or physically.
+    ///
+    /// Physical overlap covers the whole linearly mapped region, including its
+    /// metadata prefix and alignment padding, not only the allocatable heap.
     MemoryOverlap,
     /// Not enough memory is available to satisfy the request.
     NoMemory,

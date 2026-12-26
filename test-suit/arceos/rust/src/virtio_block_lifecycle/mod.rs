@@ -57,9 +57,12 @@ fn request_with_direction(
     direction: Option<DmaDirection>,
 ) -> OwnedRequest {
     let data = direction.map(|direction| {
-        let device = axklib::dma::device(queue.info().limits.dma);
+        // The capability this queue accepts backing under comes from the real
+        // controller, not from the `QueueLimits` metadata the queue publishes:
+        // minting a capability from that metadata would create a different DMA
+        // scope even when its device info is identical.
         let mut buffer =
-            CpuDmaBuffer::new_zero(&device, NonZeroUsize::new(512).unwrap(), 512, direction)
+            CpuDmaBuffer::new_zero(queue.dma(), NonZeroUsize::new(512).unwrap(), 512, direction)
                 .unwrap();
         if op == RequestOp::Write {
             buffer.copy_from_slice_cpu(&payload());
@@ -235,8 +238,30 @@ fn exercise_stop(
     true
 }
 
-pub fn run() -> crate::TestResult {
-    fault::assert_rejection_checked();
+pub fn run_modern() -> crate::TestResult {
+    run(fault::Layout::Modern)
+}
+
+pub fn run_legacy() -> crate::TestResult {
+    run(fault::Layout::Legacy)
+}
+
+// Both launches exercise the same queue, I/O and reset behavior on real
+// hardware; only the negotiation negative case depends on the transport
+// generation. Each launch therefore proves which layout its devices reported
+// before that same code runs.
+fn run(layout: fault::Layout) -> crate::TestResult {
+    fault::assert_layout(layout);
+    match layout {
+        fault::Layout::Modern => fault::assert_rejection_checked(),
+        // Legacy MMIO has no FEATURES_OK handshake, so this launch supplies no
+        // device that hides it. That fixture asserts registration failure, so a
+        // legacy launch carrying it fails instead of skipping the check.
+        fault::Layout::Legacy => assert!(
+            !fault::rejection_fixture_present(),
+            "a legacy launch must not carry the FEATURES_OK rejection fixture"
+        ),
+    }
     let devices = rdrive::get_list::<PlatformBlockDevice>();
     assert_eq!(devices.len(), 3, "all block fixtures must be discovered");
     for device in devices {

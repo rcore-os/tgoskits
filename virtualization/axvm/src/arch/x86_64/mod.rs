@@ -377,6 +377,16 @@ fn retire_action(
 ) -> VcpuAction<X86Completion, GuestRequest> {
     match action {
         VcpuAction::Reenter(completion) => VcpuAction::Reenter(completion.retire(next_rip)),
+        // A pending control wait keeps this architecture's retirement with the
+        // vCPU task, so the held completion must carry the same `RIP` a
+        // synchronous reentry would have retired.
+        VcpuAction::ControlPending {
+            request,
+            completion,
+        } => VcpuAction::ControlPending {
+            request,
+            completion: completion.retire(next_rip),
+        },
         other => other,
     }
 }

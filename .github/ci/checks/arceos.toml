@@ -19,27 +19,51 @@ arch = "x86_64"
 [[check]]
 id = "test-arceos-riscv64-qemu"
 impact_targets = ["arceos:riscv64"]
-name = "QEMU riscv64 · Suites + task IPI"
+name = "QEMU riscv64 · Suites + CPU contracts + task IPI"
 command = '''
+status=0
+# The two former jobs boot independent guests; keep both results.
+bash -e -o pipefail -c '
 cargo xtask arceos test qemu --arch riscv64 --test-group rust
 cargo xtask arceos test qemu --arch riscv64 --test-group c
 cargo xtask arceos test qemu --arch riscv64 \
   --test-group rust --test-case task-ipi --host-cpu-affinity 0
+' || status=1
+cargo xtask arceos test qemu --arch riscv64 --test-group cpu || status=1
+cargo xtask arceos test qemu --arch riscv64 --test-group drivers || status=1
+exit "$status"
 '''
 
 [[check.suite]]
 kind = "arceos-qemu"
 arch = "riscv64"
 
+[[check.suite]]
+kind = "arceos-qemu"
+arch = "riscv64"
+group = "cpu"
+
+[[check.suite]]
+kind = "arceos-qemu"
+arch = "riscv64"
+group = "drivers"
+cases = ["riscv-aia", "riscv-plic"]
+
 [[check]]
 id = "test-arceos-aarch64-qemu-app-suites"
 impact_targets = ["arceos:aarch64"]
-name = "QEMU aarch64 · DTB and ACPI boot + SMP4 IPI + suites"
+name = "QEMU aarch64 · DTB and ACPI boot + SMP4 IPI + suites + drivers"
 runner = "ubuntu-base"
 command = '''
+status=0
+# The two former jobs boot independent guests; keep both results.
+bash -e -o pipefail -c '
 cargo xtask arceos test qemu --arch aarch64 --test-group boot
 cargo xtask arceos test qemu --arch aarch64 --test-group rust
 cargo xtask arceos test qemu --arch aarch64 --test-group c
+' || status=1
+cargo xtask arceos test qemu --arch aarch64 --test-group drivers || status=1
+exit "$status"
 '''
 
 [[check.suite]]
@@ -50,6 +74,11 @@ group = "boot"
 [[check.suite]]
 kind = "arceos-qemu"
 arch = "aarch64"
+
+[[check.suite]]
+kind = "arceos-qemu"
+arch = "aarch64"
+group = "drivers"
 
 [[check]]
 id = "test-arceos-loongarch64-qemu"
@@ -74,18 +103,6 @@ command = "cargo xtask arceos test qemu --arch aarch64 --test-group cpu"
 [[check.suite]]
 kind = "arceos-qemu"
 arch = "aarch64"
-group = "cpu"
-
-[[check]]
-id = "test-arceos-cpu-riscv64"
-impact_targets = ["arceos:riscv64"]
-name = "CPU riscv64 · Hardware contracts"
-timeout_minutes = 30
-command = "cargo xtask arceos test qemu --arch riscv64 --test-group cpu"
-
-[[check.suite]]
-kind = "arceos-qemu"
-arch = "riscv64"
 group = "cpu"
 
 [[check]]
@@ -126,19 +143,6 @@ command = "cargo xtask arceos test qemu --arch x86_64 --test-group drivers"
 [[check.suite]]
 kind = "arceos-qemu"
 arch = "x86_64"
-group = "drivers"
-
-[[check]]
-id = "test-arceos-drivers-aarch64"
-impact_targets = ["arceos:aarch64"]
-name = "QEMU aarch64 · Portable driver contracts"
-runner = "ubuntu-base"
-timeout_minutes = 30
-command = "cargo xtask arceos test qemu --arch aarch64 --test-group drivers"
-
-[[check.suite]]
-kind = "arceos-qemu"
-arch = "aarch64"
 group = "drivers"
 
 [[check]]

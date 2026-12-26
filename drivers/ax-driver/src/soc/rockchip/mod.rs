@@ -21,6 +21,11 @@ mod cru;
 #[cfg(feature = "rockchip-pm")]
 mod pm;
 
+#[cfg(feature = "rockchip-scmi")]
+pub(crate) mod native_power;
+#[cfg(feature = "rockchip-scmi")]
+pub(crate) mod pmic_spi;
+
 #[cfg(feature = "rockchip-soc")]
 mod pinctrl;
 

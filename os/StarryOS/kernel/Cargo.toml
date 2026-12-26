@@ -35,7 +35,7 @@ rknpu = ["ax-driver/rknpu"]
 jpeg = ["ax-driver/jpeg"]
 audio = ["ax-driver/audio", "dep:alsa-pcm-uapi", "dep:rdif-audio"]
 sg2002-audio = ["audio", "sg2002", "ax-driver/sg200x-audio"]
-rga = ["ax-driver/rga", "dep:rockchip-rga"]
+rga = ["ax-driver/rga", "dep:rockchip-rga", "dep:rdif-blit", "dep:rdif-image"]
 ivshmem = ["ax-driver/ivshmem-pci", "dep:axivshmem"]
 k230-kpu = ["ax-hal/riscv-thead-mae", "dep:k230-kpu"]
 dynamic_debug = []
@@ -65,17 +65,16 @@ ax-block = { workspace = true, features = ["cache"] }
 axtest = { workspace = true, optional = true }
 ax-alloc = { workspace = true }
 ax-display.workspace = true
-ax-gpu.workspace = true
-ax-drm.workspace = true
-kdrm-core.workspace = true
-drm-kapi.workspace = true
-axfs-backends = { workspace = true, features = ["overlay", "memory"] }
+ax-graphics.workspace = true
+linux-drm-uapi.workspace = true
+axfs-backends = { workspace = true, features = ["overlay", "memory", "squashfs"] }
 ax-fs-ng = { workspace = true, features = ["vfs"] }
 ax-cpu = { workspace = true, features = ["fp-simd", "exception-table"] }
 ax-hal = { workspace = true, features = ["fp-simd", "uspace"] }
 ax-input.workspace = true
 ax-lazyinit.workspace = true
 ax-log.workspace = true
+log.workspace = true
 ax-mm = { workspace = true, features = ["copy"] }
 ax-net = { workspace = true }
 ax-driver = { workspace = true, features = ["usb", "pwm"] }
@@ -101,6 +100,8 @@ ax-std = { workspace = true, default-features = false, features = [
     "paging",
     "smp",
 ] }
+rdif-blit = { workspace = true, optional = true }
+rdif-image = { workspace = true, optional = true }
 rockchip-rga = { workspace = true, optional = true }
 sg2002-tpu = { workspace = true, optional = true }
 k230-kpu = { workspace = true, optional = true }
@@ -116,7 +117,6 @@ axbacktrace = { workspace = true, features = ["alloc"] }
 ax-cgroup = { workspace = true }
 axfs-ng-vfs = { workspace = true }
 rdif-block = { workspace = true }
-rdif-gpu.workspace = true
 rdif-pinctrl = { workspace = true, optional = true }
 rdif-pwm.workspace = true
 ax-io = { workspace = true }
@@ -125,7 +125,7 @@ axpoll = { workspace = true }
 axpoll-set.workspace = true
 bitflags.workspace = true
 bitmaps.workspace = true
-bytemuck = { workspace = true, features = ["unsound_ptr_pod_impl", "derive"], default-features = true }
+bytemuck = { workspace = true, features = ["unsound_ptr_pod_impl", "derive", "min_const_generics"], default-features = true }
 cfg-if.workspace = true
 chrono.workspace = true
 downcast-rs = { version = "2.0", default-features = false, features = ["sync"] }
@@ -147,18 +147,22 @@ linux-raw-sys = { version = "0.12", default-features = false, features = [
     "loop_device",
     "io_uring",
 ] }
-lock_api = { version = "0.4", features = ["arc_lock"] }
+lock_api.workspace = true
 lz4_flex = { version = "0.14", default-features = false, features = ["safe-encode", "safe-decode"] }
 ax-memory-addr = { workspace = true }
 ax-memory-set = { workspace = true }
 num_enum = { version = "0.7", default-features = false }
 ouroboros = { version = "0.18", default-features = false }
 ax-percpu = { workspace = true }
+chacha20 = { version = "0.10", default-features = false, features = ["rng", "zeroize"] }
+ax-task.workspace = true
 rand = { version = "0.10", default-features = false, features = ["alloc", "chacha"] }
 ringbuf = { workspace = true, features = ["alloc"] }
 scope-local = { workspace = true }
+sha2 = { version = "0.10", default-features = false }
 slab.workspace = true
 starry-signal = { workspace = true }
+zeroize = { workspace = true }
 starry-vm = { workspace = true }
 strum = { workspace = true, features = ["derive"] }
 syscalls.workspace = true
@@ -196,6 +200,7 @@ ax-std = { path = "../../arceos/ulib/axstd", default-features = false, features 
 somehal.workspace = true
 
 [target.'cfg(not(target_os = "none"))'.dev-dependencies]
+ax-graphics = { workspace = true, features = ["host-test"] }
 loom.workspace = true
 ax-runtime = { workspace = true, features = ["host-test", "smp"] }
 

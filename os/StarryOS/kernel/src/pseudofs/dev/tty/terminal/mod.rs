@@ -12,6 +12,7 @@ pub mod job;
 #[cfg(all(test, axtest))]
 mod job_axtest;
 pub mod ldisc;
+pub mod packet;
 pub mod termios;
 
 #[repr(C)]

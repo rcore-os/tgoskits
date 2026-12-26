@@ -26,13 +26,7 @@ impl Ext4Inode {
 
 impl DiskFormat for Ext4ExtentHeader {
     fn from_disk_bytes(bytes: &[u8]) -> Self {
-        Self {
-            eh_magic: read_u16_le(&bytes[0..2]),
-            eh_entries: read_u16_le(&bytes[2..4]),
-            eh_max: read_u16_le(&bytes[4..6]),
-            eh_depth: read_u16_le(&bytes[6..8]),
-            eh_generation: read_u32_le(&bytes[8..12]),
-        }
+        Self::decode_disk_bytes(bytes)
     }
 
     fn to_disk_bytes(&self, bytes: &mut [u8]) {
@@ -50,12 +44,7 @@ impl DiskFormat for Ext4ExtentHeader {
 
 impl DiskFormat for Ext4ExtentIdx {
     fn from_disk_bytes(bytes: &[u8]) -> Self {
-        Self {
-            ei_block: read_u32_le(&bytes[0..4]),
-            ei_leaf_lo: read_u32_le(&bytes[4..8]),
-            ei_leaf_hi: read_u16_le(&bytes[8..10]),
-            ei_unused: read_u16_le(&bytes[10..12]),
-        }
+        Self::decode_disk_bytes(bytes)
     }
 
     fn to_disk_bytes(&self, bytes: &mut [u8]) {
@@ -72,12 +61,7 @@ impl DiskFormat for Ext4ExtentIdx {
 
 impl DiskFormat for Ext4Extent {
     fn from_disk_bytes(bytes: &[u8]) -> Self {
-        Self {
-            ee_block: read_u32_le(&bytes[0..4]),
-            ee_len: read_u16_le(&bytes[4..6]),
-            ee_start_hi: read_u16_le(&bytes[6..8]),
-            ee_start_lo: read_u32_le(&bytes[8..12]),
-        }
+        Self::decode_disk_bytes(bytes)
     }
 
     fn to_disk_bytes(&self, bytes: &mut [u8]) {

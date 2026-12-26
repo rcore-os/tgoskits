@@ -3,6 +3,10 @@
 const isFiniteNumber = (value) => typeof value === 'number' && Number.isFinite(value);
 
 const formatters = new Map();
+const microseconds = new Intl.NumberFormat('en-US', {
+  minimumFractionDigits: 3,
+  maximumFractionDigits: 3,
+});
 
 function formatter(digits) {
   if (!formatters.has(digits)) {
@@ -24,12 +28,14 @@ export function formatNumber(value, digits = 2) {
 export function formatValue(value, unit) {
   if (!isFiniteNumber(value)) return '—';
   if (unit === '×') return `${formatNumber(value, 3)}×`;
+  if (unit === 'μs') return microseconds.format(value);
   return formatNumber(value);
 }
 
 /** Compact axis label: 950, 1.7k, 1.55M. */
-export function formatTick(value) {
+export function formatTick(value, unit) {
   if (!isFiniteNumber(value)) return '';
+  if (unit === 'μs') return formatValue(value, unit);
   const absolute = Math.abs(value);
   if (absolute >= 1e9) return `${trim(value / 1e9)}G`;
   if (absolute >= 1e6) return `${trim(value / 1e6)}M`;

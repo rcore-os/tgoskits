@@ -46,6 +46,7 @@ CHECKS_ROOT = WORKSPACE_ROOT / ".github" / "ci" / "checks"
 MAIN_MANIFESTS = (
     CHECKS_ROOT / "static.toml",
     CHECKS_ROOT / "workspace.toml",
+    CHECKS_ROOT / "boot.toml",
     CHECKS_ROOT / "arceos.toml",
     CHECKS_ROOT / "axvisor.toml",
     CHECKS_ROOT / "starry.toml",
@@ -55,19 +56,24 @@ RUNNER_PROFILES_MANIFEST = CHECKS_ROOT.parent / "runner-profiles.toml"
 # Performance measurements live in one scope-clear `benchmarks.toml` manifest.
 # Loading a manifest with this file name is the single authority that makes
 # every check inside it a nightly benchmark that produces a performance report.
-# AxVisor and Starry benchmarks share the file, but only `build_benchmarks_plan`
-# owns their execution; each check's `group` selects the result matrix and
-# report artifact prefix.
+# ArceOS, AxVisor and Starry benchmarks share the file, but only
+# `build_benchmarks_plan` owns their execution; each check's `group` selects
+# the result matrix and report artifact prefix.
 BENCHMARK_MANIFEST = CHECKS_ROOT / "benchmarks.toml"
+ARCEOS_BENCHMARK_GROUP = "ArceOS"
 AXVISOR_BENCHMARK_GROUP = "AxVisor"
 STARRY_APPS_BENCHMARK_GROUP = "Starry Apps"
-BENCHMARK_GROUPS = {AXVISOR_BENCHMARK_GROUP, STARRY_APPS_BENCHMARK_GROUP}
+BENCHMARK_GROUPS = {
+    ARCEOS_BENCHMARK_GROUP,
+    AXVISOR_BENCHMARK_GROUP,
+    STARRY_APPS_BENCHMARK_GROUP,
+}
 # AxVisor scenarios that only run on the nightly schedule but produce no
 # performance report. Keeping them in their own manifest stops the default main
 # CI matrix from treating every `axvisor.toml` check as nightly coverage.
 AXVISOR_NIGHTLY_MANIFEST = CHECKS_ROOT / "axvisor-nightly.toml"
 BENCHMARK_MANIFEST_NAME = "benchmarks.toml"
-# The main plan must resolve `benchmarks/{axvisor,starry}` and AxVisor nightly
+# The main plan must resolve `benchmarks/**` and AxVisor nightly
 # changes to the checks that own those suite paths. Their `benchmark`/`nightly`
 # phases and automatic nightly-only semantics keep them out of the default
 # static/test matrices, so including the manifests only adds suite routing.
@@ -166,6 +172,15 @@ class PlanContext:
         )
 
 
+def _workspace_package_roots() -> dict[str, Path]:
+    # Configuration tests run on the same checkout as the planner. Temporary
+    # fixture workspaces must still resolve their own package identities.
+    packages = os.environ.get("CI_TEST_WORKSPACE_PACKAGES")
+    if packages and WORKSPACE_ROOT == Path(__file__).resolve().parents[2]:
+        return {name: Path(path) for name, path in json.loads(packages).items()}
+    return load_workspace_package_roots(WORKSPACE_ROOT)
+
+
 def load_catalog(
     manifests: Iterable[Path],
     *,
@@ -214,9 +229,7 @@ def load_catalog(
                 raise PlanError(f"duplicate check id '{check_id}' at {location}")
             seen_ids.add(check_id)
             check["phase"] = phase
-            # A check may override the manifest-level group. This lets one
-            # `benchmarks.toml` hold the AxVisor and Starry Apps performance
-            # checks while each workflow plan selects only its own group.
+            # A shared manifest can route checks to different matrix groups.
             check["group"] = check.get("group", group)
             check["source"] = str(manifest.relative_to(WORKSPACE_ROOT))
             if is_benchmark_manifest:
@@ -253,16 +266,20 @@ def _build_main_plan(
     )
     if suite_only:
         test_rows = _plan_suite_rows(checks, context)
-        static_rows = []
+        # A PR changing only nightly scenarios still receives static checks.
+        static_rows = [] if test_rows else _plan_phase(checks, "static", context)
+        # Suite selection must also honor explicit Workspace path dependencies.
+        path_checks = [
+            check for check in checks
+            if check["group"] == "Workspace" and check.get("impact_paths")
+        ]
+        test_rows.extend(_plan_phase(path_checks, "test", context))
     else:
         static_rows = _plan_phase(checks, "static", context)
         impact_rows = _plan_phase(checks, "test", context)
         test_rows = impact_rows + _plan_suite_rows(
             checks, context, {row["id"] for row in impact_rows}
         )
-    if suite_only and not test_rows:
-        # A PR changing only nightly scenarios still receives static checks.
-        static_rows = _plan_phase(checks, "static", context)
     if not test_rows and not suite_only:
         raise PlanError("main CI must resolve to a non-empty test matrix")
     if not suite_only and not static_rows:
@@ -400,6 +417,9 @@ def build_benchmarks_plan(context: PlanContext) -> dict[str, Any]:
             "Benchmarks contain unsupported groups: " + ", ".join(unknown_groups)
         )
 
+    arceos_rows = [
+        row for row in rows if row["group"] == ARCEOS_BENCHMARK_GROUP
+    ]
     axvisor_rows = [
         row for row in rows if row["group"] == AXVISOR_BENCHMARK_GROUP
     ]
@@ -412,28 +432,14 @@ def build_benchmarks_plan(context: PlanContext) -> dict[str, Any]:
     starry_board_rows = [
         row for row in starry_rows if "board" in row["runs_on"]
     ]
-    if not axvisor_rows or not starry_qemu_rows or not starry_board_rows:
+    if not all((arceos_rows, axvisor_rows, starry_qemu_rows, starry_board_rows)):
         raise PlanError(
-            "Benchmarks must resolve to non-empty AxVisor, Starry QEMU "
+            "Benchmarks must resolve to non-empty ArceOS, AxVisor, Starry QEMU "
             "and Starry board matrices"
         )
 
-    # Starry benchmark rows consume the standalone xtask artifact instead of
-    # rebuilding it in every matrix entry.
-    main_checks = load_catalog(MAIN_MANIFESTS)
-    producer = next(
-        check
-        for check in main_checks
-        if check.get("upload_xtask_bin_artifact")
-    )
-    prepare = _normalize_check(producer, context)
-    prepare.update(
-        id="benchmarks-build-xtask",
-        name="Build tg-xtask",
-        command="cargo build -p tg-xtask",
-    )
     return {
-        "prepare_matrix": {"include": [prepare]},
+        "arceos_performance_matrix": {"include": arceos_rows},
         "axvisor_performance_matrix": {"include": axvisor_rows},
         "starry_performance_matrix": {"include": starry_qemu_rows},
         "starry_board_performance_matrix": {"include": starry_board_rows},
@@ -710,12 +716,25 @@ def _validate_impact_contract(
         impact_packages = check.get("impact_packages", ())
         if impact_packages:
             if workspace_packages is None:
-                workspace_packages = load_workspace_package_roots(WORKSPACE_ROOT)
+                workspace_packages = _workspace_package_roots()
             unknown_packages = set(impact_packages) - workspace_packages.keys()
             if unknown_packages:
                 raise PlanError(
                     f"{check['source']}: check '{check['id']}' has unknown workspace "
                     f"packages in impact_packages: {', '.join(sorted(unknown_packages))}"
+                )
+        if check["phase"] in {"static", "test"} and not check.get("impact_targets"):
+            scope = [Path(path) for path in check.get("impact_paths", ())]
+            if impact_packages:
+                assert workspace_packages is not None
+                scope.extend(workspace_packages[package] for package in impact_packages)
+            if scope and all(
+                path.is_relative_to("apps") or path.is_relative_to("benchmarks")
+                for path in scope
+            ):
+                raise PlanError(
+                    f"check '{check['id']}' has application/benchmark-only impact; "
+                    "use the corresponding scheduled workflow"
                 )
         if check["phase"] != "test" or check["group"] == "Workspace":
             continue
@@ -1146,7 +1165,7 @@ def main() -> int:
     )
     try:
         if args.mode == "main":
-            workspace_packages = load_workspace_package_roots(WORKSPACE_ROOT)
+            workspace_packages = _workspace_package_roots()
             checks = load_catalog(
                 MAIN_PLAN_MANIFESTS, workspace_packages=workspace_packages
             )
@@ -1177,6 +1196,10 @@ def main() -> int:
         return 1
 
     if args.output_file is not None:
+        if args.mode == "main":
+            outputs["workspace_packages"] = {
+                name: path.as_posix() for name, path in workspace_packages.items()
+            }
         write_github_outputs(outputs, args.output_file)
     else:
         print(json.dumps(outputs, indent=2))

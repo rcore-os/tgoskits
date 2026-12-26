@@ -15,7 +15,7 @@ enable_bios = false
 boot_protocol = "direct"
 cmdline = "console=ttyS0 rdinit=/init devtmpfs.mount=1 nox2apic no_timer_check ibt=off initcall_blacklist=ahci_pci_driver_init"
 memory_regions = [
-  [0x0000_0000, 0x2000_0000, 0x7, 0],
+  { gpa = 0x0000_0000, size = 0x2000_0000 },
 ]
 
 [devices]

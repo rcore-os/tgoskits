@@ -5,7 +5,7 @@ use alloc::{boxed::Box, sync::Arc};
 use axdevice_base::*;
 
 use super::{ConfigOffset, PciBdf, PciRootBinding, PciSegment, all_ones};
-use crate::{DeviceLifecycle, DeviceManagerResult, PciError, PciResult};
+use crate::{DeviceLifecycle, DeviceManagerResult, DeviceWriteOutcome, PciError, PciResult};
 
 const ECAM_BUS_SIZE: u64 = 1 << 20;
 const ECAM_MAX_SIZE: u64 = 256 * ECAM_BUS_SIZE;
@@ -73,6 +73,40 @@ impl PciEcamConfigFrontend {
         let register = ConfigOffset::new(function_offset).map_err(pci_access_error)?;
         Ok((bdf, register))
     }
+
+    /// Dispatches one config write and returns the transition it owns.
+    ///
+    /// Only the sealed device runtime calls this, when it selected this frontend
+    /// for the access. A caller outside this crate has no dispatch identity to
+    /// hand an owned transition to, so neither a selection nor a root
+    /// preparation exists for it. It performs the same selection, uses the same
+    /// authenticated `DeviceContext`, and returns what the root prepared:
+    /// [`DeviceWriteOutcome::OwnedConfig`] when an endpoint handed the
+    /// transition to the VM control owner, and [`DeviceWriteOutcome::Complete`]
+    /// when the write needed no such handoff.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors [`Device::write`] returns for an ordinary
+    /// device: a rejected access selector or a refused configuration write.
+    pub(crate) fn write_owned(
+        &self,
+        access: &DeviceAccess,
+        value: u64,
+        context: &mut dyn DeviceContext,
+    ) -> DeviceResult<DeviceWriteOutcome> {
+        let (bdf, register) = self.selection(access)?;
+        match self.binding.write_config_with_context_owned(
+            bdf,
+            register,
+            access.width(),
+            value,
+            context,
+        )? {
+            Some(pending) => Ok(DeviceWriteOutcome::OwnedConfig(pending)),
+            None => Ok(DeviceWriteOutcome::Complete),
+        }
+    }
 }
 
 impl Device for PciEcamConfigFrontend {
@@ -96,9 +130,24 @@ impl Device for PciEcamConfigFrontend {
         value: u64,
         context: &mut dyn DeviceContext,
     ) -> DeviceResult {
-        let (bdf, register) = self.selection(access)?;
-        self.binding
-            .write_config_with_context(bdf, register, access.width(), value, context)
+        match self.write_owned(access, value, context)? {
+            DeviceWriteOutcome::Complete => Ok(()),
+            // A generic device write has no caller to return an owned
+            // transition to. Publishing it here would hand the guest an effect
+            // the VM control owner never proved, so the shape fails closed.
+            DeviceWriteOutcome::OwnedConfig(pending) => Err(DeviceError::InvalidState {
+                operation: "write PCI ECAM configuration",
+                detail: alloc::format!(
+                    "function {} hands this transition to the VM control owner, which a generic \
+                     device write cannot carry",
+                    pending.bdf()
+                ),
+            }),
+            DeviceWriteOutcome::Unmapped => Err(DeviceError::InvalidState {
+                operation: "write PCI ECAM configuration",
+                detail: "a selected ECAM frontend cannot report an unowned address".into(),
+            }),
+        }
     }
 }
 

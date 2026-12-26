@@ -44,7 +44,7 @@ pub(crate) enum PciConfigReadOutcome {
     },
 }
 
-pub(crate) enum PciConfigWriteOutcome<'a> {
+pub(crate) enum PciConfigWriteOutcome {
     Complete,
     Effect {
         token: EndpointRouteToken,
@@ -52,19 +52,53 @@ pub(crate) enum PciConfigWriteOutcome<'a> {
         effect: Box<PciConfigWriteEffect>,
     },
     CommandChanged {
-        transaction: Option<PciConfigWriteTransaction<'a>>,
         token: EndpointRouteToken,
         command: PciCommandState,
     },
     /// A bound endpoint observes a guest BAR relocation outside the root lock.
-    /// Delayed-commit endpoints carry a transaction; generic endpoints keep
-    /// the historical already-published decode route.
+    /// Generic endpoints keep the historical already-published decode route.
     BarRelocated {
-        transaction: Option<PciConfigWriteTransaction<'a>>,
         token: EndpointRouteToken,
         bar: PciBarIndex,
         gpa: u64,
         /// Root-linearized order of BAR relocations.
+        revision: PciBarRevision,
+    },
+    /// A BAR or Command transition whose publication belongs to the owner of
+    /// this intent.
+    ///
+    /// Only an endpoint that opts into delayed config commit produces this
+    /// outcome: its previous committed config and decode route stay published
+    /// until the intent is committed. Generic endpoints never produce it, and
+    /// they keep observing [`PciConfigWriteOutcome::CommandChanged`] or
+    /// [`PciConfigWriteOutcome::BarRelocated`].
+    Delayed(PciConfigWriteTransaction),
+}
+
+/// Read-only description of the config transition one delayed intent owns.
+///
+/// It records the committed state the intent was prepared from and the
+/// candidate state it would publish. It carries no write access to the root:
+/// publishing still runs through the owning intent, which re-validates its
+/// reservation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PciConfigWriteChange {
+    /// A Command-register write that changes decode or bus-master state.
+    Command {
+        /// Command snapshot the root currently publishes.
+        committed: PciCommandState,
+        /// Command snapshot the intent would publish.
+        candidate: PciCommandState,
+    },
+    /// A BAR relocation.
+    Bar {
+        /// Relocated BAR slot.
+        bar: PciBarIndex,
+        /// BAR address the root currently publishes.
+        committed: u64,
+        /// BAR address the intent would publish.
+        candidate: u64,
+        /// Root-linearized revision reserved for this relocation.
         revision: PciBarRevision,
     },
 }
@@ -85,6 +119,16 @@ enum ConfigWriteCommit {
     Bar(BarRelocation),
 }
 
+impl ConfigWriteCommit {
+    /// Returns the relocated BAR index when this commit publishes a BAR.
+    fn bar(&self) -> Option<usize> {
+        match self {
+            Self::Bar(relocation) => Some(relocation.bar),
+            Self::Command(_) => None,
+        }
+    }
+}
+
 /// Publishes one root config transition only after endpoint approval.
 ///
 /// The guard reserves the affected function, and BAR window when applicable,
@@ -92,54 +136,149 @@ enum ConfigWriteCommit {
 /// continue to observe the previous committed route. Dropping the guard
 /// without an explicit commit cancels the reservation and, for a BAR, discards
 /// the probe marker so configuration reads return the committed address again.
-pub(crate) struct PciConfigWriteTransaction<'a> {
-    root: &'a PciRootState,
+///
+/// The token owns everything it needs to resolve that reservation: it retains
+/// the root's existing state through an [`Arc`] instead of borrowing the root.
+/// It never holds that lock, an endpoint admission lease, or a per-BDF writer
+/// guard, so it can be handed to the executor that eventually commits or
+/// cancels it. The root stays the single authority over the reservation, and
+/// every later revision of the same function is still rejected through
+/// [`ConfigTransitionId`]. Because the token is `Send`, that handoff does not
+/// require the root borrow to stay alive.
+///
+/// The intent also records the exact endpoint route identity and a read-only
+/// description of the committed and candidate state, so a control owner does
+/// not need root access to learn what it is about to publish. Neither record
+/// grants root write access: committing and cancelling still re-validate the
+/// reservation of the root this intent was prepared from.
+pub(crate) struct PciConfigWriteTransaction {
+    state: Arc<RawSpinLock<RootState>>,
     bdf: PciBdf,
     id: ConfigTransitionId,
+    route: EndpointRouteToken,
+    change: PciConfigWriteChange,
+    /// BAR index of a delayed relocation. It is recorded separately so a
+    /// failed commit can still clear the matching probe marker after the
+    /// commit value that carried the index has been consumed.
+    bar: Option<usize>,
     commit: Option<ConfigWriteCommit>,
     resolved: bool,
 }
 
-impl<'a> PciConfigWriteTransaction<'a> {
+impl PciConfigWriteTransaction {
     fn new(
-        root: &'a PciRootState,
+        state: Arc<RawSpinLock<RootState>>,
         bdf: PciBdf,
         id: ConfigTransitionId,
+        route: EndpointRouteToken,
+        change: PciConfigWriteChange,
         commit: ConfigWriteCommit,
     ) -> Self {
         Self {
-            root,
+            state,
             bdf,
             id,
+            route,
+            change,
+            bar: commit.bar(),
             commit: Some(commit),
             resolved: false,
         }
     }
 
-    pub(crate) fn commit(mut self) -> PciResult {
-        let commit = self
-            .commit
-            .take()
-            .ok_or_else(|| PciError::ConfigTransitionExpired {
+    /// Returns the endpoint route identity this intent was prepared for.
+    ///
+    /// It names the device, binding generation, and routed admission epoch of
+    /// the endpoint that must approve the transition.
+    pub(crate) const fn route(&self) -> &EndpointRouteToken {
+        &self.route
+    }
+
+    /// Returns the function whose config transition is pending.
+    pub(crate) const fn bdf(&self) -> PciBdf {
+        self.bdf
+    }
+
+    /// Returns the read-only committed and candidate description.
+    pub(crate) const fn change(&self) -> PciConfigWriteChange {
+        self.change
+    }
+
+    /// Re-validates this intent against the root before a control owner
+    /// publishes it.
+    ///
+    /// A control owner calls this before it closes endpoint access for this
+    /// transition: it reports whether the root still holds this exact
+    /// reservation, whether the endpoint route recorded here is still the
+    /// function's current binding, and whether the committed config this intent
+    /// was prepared from is still the root's committed state.
+    ///
+    /// This is advisory. [`Self::commit`] repeats every check under the root
+    /// state lock that publishes, so a stale intent cannot be committed by
+    /// passing this early check first. Closing endpoint admissions is not a
+    /// state change either: a pause keeps the same binding and admission epoch,
+    /// so a paused intent still validates, while a reset, stop, or rebind does
+    /// not. Endpoint quiescence is the control owner's separate proof; nothing
+    /// here claims it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PciError::ConfigTransitionExpired`] when a reset, unbind,
+    /// later transition, or another root invalidated this intent.
+    pub(crate) fn recheck(&self) -> PciResult {
+        if self
+            .state
+            .lock_irqsave()
+            .prepared_transition_matches(self)
+            .is_some()
+        {
+            Ok(())
+        } else {
+            Err(self.expired())
+        }
+    }
+
+    fn expired(&self) -> PciError {
+        PciError::ConfigTransitionExpired {
+            function: self.bdf.to_string(),
+        }
+    }
+
+    /// Synchronous callers cannot publish a control-owned reservation.
+    pub(crate) fn commit(self) -> PciResult {
+        if self.route.defers_commit_to_control() {
+            return Err(PciError::ConfigTransitionInProgress {
                 function: self.bdf.to_string(),
-            })?;
-        let result = self
-            .root
-            .commit_config_transition(self.bdf, self.id, commit);
+            });
+        }
+        self.publish()
+    }
+
+    pub(super) fn commit_paused(self) -> PciResult {
+        if !self.route.defers_commit_to_control() || !self.route.is_drained() {
+            return Err(self.expired());
+        }
+        self.publish()
+    }
+
+    fn publish(mut self) -> PciResult {
+        let commit = self.commit.take().ok_or_else(|| self.expired())?;
+        let result = commit_config_transition(&self, commit);
         self.resolved = result.is_ok();
         result
     }
 
+    /// Releases this token's reservation while it is still the current one.
+    ///
+    /// The transition identifier carries the root-linearized revision, so a
+    /// token whose reservation was already committed, superseded, or cleared
+    /// cannot cancel the reservation of a later transition.
     fn cancel(&self) {
-        let bar = match self.commit.as_ref() {
-            Some(ConfigWriteCommit::Bar(transaction)) => Some(transaction.bar),
-            Some(ConfigWriteCommit::Command(_)) | None => None,
-        };
-        self.root.cancel_config_transition(self.bdf, self.id, bar);
+        cancel_config_transition(&self.state, self.bdf, self.id, self.bar);
     }
 }
 
-impl Drop for PciConfigWriteTransaction<'_> {
+impl Drop for PciConfigWriteTransaction {
     fn drop(&mut self) {
         if self.resolved {
             return;
@@ -160,7 +299,14 @@ pub struct PciRootState {
     /// delayed transaction. The writer lock is always acquired before the
     /// root's IRQ-saving state lock.
     config_write_locks: BTreeMap<PciBdf, Mutex<()>>,
-    state: RawSpinLock<RootState>,
+    /// Root-owned config, route, and reservation storage shared with every
+    /// delayed config token.
+    ///
+    /// The [`Arc`] is allocated once when the root is built. Preparing a
+    /// delayed write only clones it, so this ownership change adds no
+    /// allocation to an ordinary write and keeps one authority over the
+    /// reservations.
+    state: Arc<RawSpinLock<RootState>>,
 }
 
 /// Owns a pending endpoint binding until it is either published or dropped.
@@ -235,12 +381,12 @@ impl PciRootState {
             .collect();
         Self {
             config_write_locks,
-            state: RawSpinLock::new(RootState {
+            state: Arc::new(RawSpinLock::new(RootState {
                 functions,
                 bindings: BTreeMap::new(),
                 pending_bindings: BTreeSet::new(),
                 pending_config_transitions: BTreeMap::new(),
-            }),
+            })),
             topology,
         }
     }
@@ -290,7 +436,9 @@ impl PciRootState {
     /// Returns [`PciError::InvalidConfigAccess`] under the same conditions as
     /// [`PciRootState::read_config`]. Returns
     /// [`PciError::ConfigTransitionInProgress`] while a bound function's route
-    /// admission is closed or another configuration transition is pending.
+    /// admission is closed, another configuration transition is pending, or the
+    /// pending transition belongs to a route whose delayed commits the VM
+    /// control owner publishes.
     pub fn write_config(
         &self,
         bdf: PciBdf,
@@ -300,14 +448,21 @@ impl PciRootState {
     ) -> PciResult {
         match self.prepare_write_config(bdf, offset, width, value)? {
             PciConfigWriteOutcome::Complete => Ok(()),
-            PciConfigWriteOutcome::CommandChanged { transaction, .. }
-            | PciConfigWriteOutcome::BarRelocated { transaction, .. } => {
+            PciConfigWriteOutcome::CommandChanged { .. }
+            | PciConfigWriteOutcome::BarRelocated { .. } => {
                 // The guest-facing frontends always write config through the
                 // routed binding APIs, which deliver endpoint notifications.
                 // This direct root API has no router access, so the accepted
                 // transition stands without one.
-                transaction.map_or(Ok(()), |transaction| transaction.commit())
+                Ok(())
             }
+            // A delayed intent still owns the publication decision. Without a
+            // router this API cannot notify the endpoint, so it only publishes
+            // the root-owned config and decode route — and
+            // [`PciConfigWriteTransaction::commit`] refuses a transition whose
+            // route belongs to the VM control owner, because this direct API
+            // cannot present that handoff either.
+            PciConfigWriteOutcome::Delayed(pending) => pending.commit(),
             PciConfigWriteOutcome::Effect { .. } => Err(PciError::ConfigEffectUnavailable {
                 detail: "an endpoint binding is required for this config write",
             }),
@@ -416,7 +571,7 @@ impl PciRootState {
         offset: ConfigOffset,
         width: AccessWidth,
         value: u64,
-    ) -> PciResult<PciConfigWriteOutcome<'_>> {
+    ) -> PciResult<PciConfigWriteOutcome> {
         let (offset, size) = offset.validate_access(width)?;
         let (token, command, capability, effect, snapshot, effect_value) = {
             let mut state = self.state.lock_irqsave();
@@ -504,6 +659,12 @@ impl PciRootState {
                                     }
                                 })?;
                                 if delayed_commit && let Some(token) = admitted_binding.clone() {
+                                    // The committed decode address the intent
+                                    // would replace; preparation only reserves a
+                                    // revision and never publishes this address.
+                                    let committed = state.functions[function_index].bars()
+                                        [usize::from(bar.value())]
+                                    .committed_address();
                                     let transaction = state.functions[function_index]
                                         .prepare_bar_relocation(bar.value() as usize, candidate)?;
                                     let revision = transaction.revision;
@@ -519,24 +680,26 @@ impl PciRootState {
                                         ConfigTransitionId::Bar(revision),
                                         Some(candidate..end),
                                     )?;
-                                    return Ok(PciConfigWriteOutcome::BarRelocated {
-                                        transaction: Some(PciConfigWriteTransaction::new(
-                                            self,
+                                    return Ok(PciConfigWriteOutcome::Delayed(
+                                        PciConfigWriteTransaction::new(
+                                            Arc::clone(&self.state),
                                             bdf,
                                             ConfigTransitionId::Bar(revision),
+                                            token,
+                                            PciConfigWriteChange::Bar {
+                                                bar,
+                                                committed,
+                                                candidate,
+                                                revision,
+                                            },
                                             ConfigWriteCommit::Bar(transaction),
-                                        )),
-                                        token,
-                                        bar,
-                                        gpa: candidate,
-                                        revision,
-                                    });
+                                        ),
+                                    ));
                                 }
                                 let revision = state.functions[function_index]
                                     .apply_bar_relocation(bar.value() as usize, candidate)?;
                                 if let Some(token) = admitted_binding {
                                     return Ok(PciConfigWriteOutcome::BarRelocated {
-                                        transaction: None,
                                         token,
                                         bar,
                                         gpa: candidate,
@@ -559,6 +722,10 @@ impl PciRootState {
                     .as_ref()
                     .is_some_and(EndpointRouteToken::requires_delayed_config_commit);
                 if delayed_commit {
+                    // The committed Command snapshot the intent would replace.
+                    // `prepare_command_write` only reserves a revision; the
+                    // committed bytes and decode route stay published.
+                    let committed = state.functions[function_index].command_state();
                     if let Some(transaction) = state.functions[function_index]
                         .prepare_command_write(offset, size, value)?
                     {
@@ -571,16 +738,19 @@ impl PciRootState {
                                 ConfigTransitionId::Command(revision),
                                 None,
                             )?;
-                            return Ok(PciConfigWriteOutcome::CommandChanged {
-                                transaction: Some(PciConfigWriteTransaction::new(
-                                    self,
+                            return Ok(PciConfigWriteOutcome::Delayed(
+                                PciConfigWriteTransaction::new(
+                                    Arc::clone(&self.state),
                                     bdf,
                                     ConfigTransitionId::Command(revision),
+                                    token,
+                                    PciConfigWriteChange::Command {
+                                        committed,
+                                        candidate: command,
+                                    },
                                     ConfigWriteCommit::Command(transaction),
-                                )),
-                                token,
-                                command,
-                            });
+                                ),
+                            ));
                         }
                         state.functions[function_index].commit_command_write(transaction);
                     }
@@ -590,11 +760,7 @@ impl PciRootState {
                     state.functions[function_index].write_command(offset, size, value)?
                     && let Some(token) = admitted_binding
                 {
-                    return Ok(PciConfigWriteOutcome::CommandChanged {
-                        transaction: None,
-                        token,
-                        command,
-                    });
+                    return Ok(PciConfigWriteOutcome::CommandChanged { token, command });
                 }
                 return Ok(PciConfigWriteOutcome::Complete);
             }
@@ -614,54 +780,6 @@ impl PciRootState {
                 effect_value,
             )),
         })
-    }
-
-    fn commit_config_transition(
-        &self,
-        bdf: PciBdf,
-        id: ConfigTransitionId,
-        commit: ConfigWriteCommit,
-    ) -> PciResult {
-        let mut state = self.state.lock_irqsave();
-        let active = state
-            .pending_config_transitions
-            .get(&bdf)
-            .is_some_and(|pending| pending.id == id);
-        if !active {
-            return Err(PciError::ConfigTransitionExpired {
-                function: bdf.to_string(),
-            });
-        }
-        state.pending_config_transitions.remove(&bdf);
-        let function_index =
-            state
-                .function_index(bdf)
-                .ok_or_else(|| PciError::UnknownFunction {
-                    function: bdf.to_string(),
-                })?;
-        match commit {
-            ConfigWriteCommit::Command(transaction) => {
-                state.functions[function_index].commit_command_write(transaction)
-            }
-            ConfigWriteCommit::Bar(transaction) => {
-                state.functions[function_index].commit_bar_relocation(transaction)
-            }
-        }
-        Ok(())
-    }
-
-    fn cancel_config_transition(&self, bdf: PciBdf, id: ConfigTransitionId, bar: Option<usize>) {
-        let mut state = self.state.lock_irqsave();
-        if state
-            .pending_config_transitions
-            .get(&bdf)
-            .is_some_and(|pending| pending.id == id)
-        {
-            state.pending_config_transitions.remove(&bdf);
-            if let (Some(bar), Some(function_index)) = (bar, state.function_index(bdf)) {
-                state.functions[function_index].finish_relocation(bar, None);
-            }
-        }
     }
 
     /// Resolves one complete memory access against the current enabled BARs.
@@ -809,8 +927,10 @@ impl PciRootState {
     ///
     /// Pending config transitions are owned by their transaction guard while
     /// the corresponding routed callback lease is alive. Removing the root
-    /// route blocks new accesses, but must not expire that in-flight
-    /// transition; commit or cancellation removes the reservation later.
+    /// route blocks new accesses and makes a later publication of that
+    /// in-flight transition expire, because its recorded route identity no
+    /// longer matches the function; the reservation itself stays owned by its
+    /// guard until it commits or cancels.
     pub(crate) fn unbind_route_for_binding(&self, route: &EndpointRouteToken) {
         let device = route.device_id();
         let binding_generation = route.binding_generation();
@@ -955,6 +1075,55 @@ fn begin_config_transition(
     Ok(())
 }
 
+/// Publishes one reserved transition that the owning token still owns.
+///
+/// Every fallible check runs before the reservation is removed, so a rejected
+/// commit leaves the reservation and its BAR window for the token's own
+/// cancellation instead of dropping root state without publishing anything.
+/// Publishing itself cannot fail: both commit steps only write the prepared
+/// bytes or BAR route into the function they were prepared from.
+fn commit_config_transition(
+    intent: &PciConfigWriteTransaction,
+    commit: ConfigWriteCommit,
+) -> PciResult {
+    let mut state = intent.state.lock_irqsave();
+    // Validation and publication share one lock acquisition, so no reset,
+    // unbind, superseding revision, or baseline change can slip between them.
+    let Some(function_index) = state.prepared_transition_matches(intent) else {
+        return Err(intent.expired());
+    };
+    state.pending_config_transitions.remove(&intent.bdf);
+    match commit {
+        ConfigWriteCommit::Command(transaction) => {
+            state.functions[function_index].commit_command_write(transaction)
+        }
+        ConfigWriteCommit::Bar(transaction) => {
+            state.functions[function_index].commit_bar_relocation(transaction)
+        }
+    }
+    Ok(())
+}
+
+/// Releases one transition reservation that still matches the owner's
+/// revision, restoring the committed BAR readback for a delayed relocation.
+///
+/// A stale token names an older revision, so it never removes a reservation
+/// that belongs to a later transition of the same function.
+fn cancel_config_transition(
+    state: &RawSpinLock<RootState>,
+    bdf: PciBdf,
+    id: ConfigTransitionId,
+    bar: Option<usize>,
+) {
+    let mut state = state.lock_irqsave();
+    if state.transition_matches(bdf, id) {
+        state.pending_config_transitions.remove(&bdf);
+        if let (Some(bar), Some(function_index)) = (bar, state.function_index(bdf)) {
+            state.functions[function_index].finish_relocation(bar, None);
+        }
+    }
+}
+
 fn interrupt_status_mask(offset: usize, size: usize) -> Option<u64> {
     let status_offset = CONFIG_STATUS_OFFSET;
     if !(offset..offset + size).contains(&status_offset) {
@@ -984,6 +1153,55 @@ impl RootState {
         self.functions
             .binary_search_by_key(&bdf, FunctionState::bdf)
             .ok()
+    }
+
+    /// Reports whether `id` still names the reservation of `bdf`.
+    ///
+    /// Reservations are keyed per function and identified by the
+    /// root-linearized revision of the transition that created them, so a
+    /// token from a superseded, reset, or cancelled transition never matches a
+    /// later one.
+    fn transition_matches(&self, bdf: PciBdf, id: ConfigTransitionId) -> bool {
+        self.pending_config_transitions
+            .get(&bdf)
+            .is_some_and(|pending| pending.id == id)
+    }
+
+    /// Authoritative check of one prepared transition against this state.
+    ///
+    /// Returns the owning function index only when all three hold: the id still
+    /// names that function's reservation, the function's current binding is
+    /// still the endpoint route the intent recorded, and the committed baseline
+    /// the intent was prepared from is unchanged.
+    ///
+    /// A closed admission is not a difference: pausing a root closes admissions
+    /// in place and keeps the same binding and admission epoch, which is the
+    /// state a delayed publication is meant to run in. Reset replaces the
+    /// token, and stop or unbind removes the binding, so those never match.
+    fn prepared_transition_matches(&self, intent: &PciConfigWriteTransaction) -> Option<usize> {
+        if !self.transition_matches(intent.bdf, intent.id) {
+            return None;
+        }
+        if self.bindings.get(&intent.bdf) != Some(&intent.route) {
+            return None;
+        }
+        let function_index = self.function_index(intent.bdf)?;
+        // While the root holds the reservation no other writer can publish this
+        // function's config, so a changed committed state proves the intent no
+        // longer describes the root it would publish into.
+        let baseline_intact = match intent.change {
+            PciConfigWriteChange::Command { committed, .. } => {
+                let published = self.functions[function_index].command_state();
+                published.memory_space_enable() == committed.memory_space_enable()
+                    && published.bus_master_enable() == committed.bus_master_enable()
+                    && published.interrupt_disable() == committed.interrupt_disable()
+            }
+            PciConfigWriteChange::Bar { bar, committed, .. } => self.functions[function_index]
+                .bars()
+                .get(usize::from(bar.value()))
+                .is_some_and(|bar| bar.committed_address() == committed),
+        };
+        baseline_intact.then_some(function_index)
     }
 
     fn bar_address_available(

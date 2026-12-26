@@ -5,7 +5,7 @@ use core::io::{BorrowedBuf, BorrowedCursor};
 use ax_io::{IoBufMut, Write};
 use axfs_ng_vfs::{FileNode, VfsResult};
 
-use super::{CacheIo, PAGE_SIZE, PageCache};
+use super::{CacheIo, OwnedPage, PAGE_SIZE};
 
 /// Request-local position and readahead; no cache lock survives a page copy.
 struct CachedRead<'a> {
@@ -39,11 +39,10 @@ impl CacheIo {
         let Some(mut reader) = CachedRead::new(self, offset, dst.remaining_mut())? else {
             return Ok(0);
         };
-        let mut scratch = PageCache::new()?;
+        let mut scratch = OwnedPage::zeroed()?;
         let mut total = 0;
         while reader.current < reader.end {
-            let mut bytes = scratch.data();
-            let mut snapshot = BorrowedBuf::from(&mut *bytes);
+            let mut snapshot = BorrowedBuf::from(scratch.bytes_mut());
             let copied = reader.read_page(snapshot.unfilled())?;
             // A Writer may fault, block, or reenter this cache. read_page has
             // released every cache lock, and short writes consume this same

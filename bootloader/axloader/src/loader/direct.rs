@@ -3,7 +3,7 @@
 extern crate alloc;
 
 use alloc::{boxed::Box, format, vec::Vec};
-use core::ptr;
+use core::{ptr, time::Duration};
 
 use axloader::{
     boot_job::operation_error,
@@ -40,6 +40,15 @@ use super::{boot_server::BootServer, execution::BootExecution};
 const TCP4_BINDING_GUID: uefi::Guid = uefi::guid!("00720665-67eb-4a99-baf7-d3c33a1c7cc9");
 const TCP4_GUID: uefi::Guid = uefi::guid!("65530bc7-a359-410f-b010-5aadc7ec2b62");
 const IO_WAIT_POLLS: usize = 3000;
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+const IO_TIMEOUT: Duration = Duration::from_secs(30);
+const RECEIVE_WINDOW: usize = 64 * 1024;
+
+pub(super) enum Progress<'a> {
+    Tick,
+    Message(&'a str),
+}
+
 /// UEFI TCP4 reports peer FIN as implementation status `EFI_CONNECTION_FIN`.
 const TCP4_CONNECTION_FIN: Status = Status(Status::ERROR_BIT | 0x68);
 
@@ -169,7 +178,7 @@ impl Listener {
         &mut self,
         ota: &mut Option<OtaController>,
         boot_server: &mut BootServer,
-        progress: &mut impl FnMut(),
+        progress: &mut impl FnMut(Progress<'_>),
     ) -> Action {
         let tcp = self.protocol.as_mut().expect("open TCP protocol");
         // SAFETY: TCP polling only touches the configured passive instance.
@@ -279,14 +288,15 @@ struct Connection<'a> {
     child: Handle,
     protocol: Option<ScopedProtocol<Tcp>>,
     binding: &'a mut ScopedProtocol<TcpBinding>,
-    progress: &'a mut dyn FnMut(),
+    progress: &'a mut dyn FnMut(Progress<'_>),
+    until_tick: Duration,
 }
 
 impl<'a> Connection<'a> {
     fn new(
         child: Handle,
         binding: &'a mut ScopedProtocol<TcpBinding>,
-        progress: &'a mut dyn FnMut(),
+        progress: &'a mut dyn FnMut(Progress<'_>),
     ) -> uefi::Result<Self> {
         let protocol = match open_protocol::<Tcp>(child) {
             Ok(protocol) => protocol,
@@ -300,13 +310,19 @@ impl<'a> Connection<'a> {
             protocol: Some(protocol),
             binding,
             progress,
+            until_tick: POLL_INTERVAL,
         })
     }
 
     fn wait(&mut self, token: &mut Tcp4IoToken) -> uefi::Result<()> {
         let tcp = self.protocol.as_mut().expect("open TCP protocol");
         let status = &raw const token.completion_token.status;
-        for _ in 0..IO_WAIT_POLLS {
+        // Give burst traffic a few immediate polls. Budget stalls in time, not
+        // iterations, so faster polling never shortens the idle timeout.
+        let mut remaining = IO_TIMEOUT;
+        let mut spins = 4;
+        let mut delay = Duration::from_micros(50);
+        loop {
             // SAFETY: The stack token lives through this call and firmware may
             // update its aligned status while the I/O operation is pending.
             let current = unsafe { completion_status(status) };
@@ -319,8 +335,23 @@ impl<'a> Connection<'a> {
             if current != Status::NOT_READY {
                 return current.to_result();
             }
-            (self.progress)();
-            boot::stall(core::time::Duration::from_millis(10));
+            if remaining.is_zero() {
+                break;
+            }
+            if spins > 0 {
+                spins -= 1;
+                continue;
+            }
+            let pause = delay.min(remaining);
+            boot::stall(pause);
+            remaining -= pause;
+            delay = (delay * 2).min(POLL_INTERVAL);
+            // The announcer counts 10 ms ticks across successive short reads.
+            if pause >= self.until_tick {
+                self.until_tick += POLL_INTERVAL;
+                (self.progress)(Progress::Tick);
+            }
+            self.until_tick -= pause;
         }
         // SAFETY: Wait until Cancel has completed before stack-backed token
         // and fragment buffers are released. A firmware that cannot complete
@@ -367,8 +398,12 @@ impl<'a> Connection<'a> {
         let tcp = self.protocol.as_mut().expect("open TCP protocol");
         let started = unsafe { (tcp.0.receive)(&mut tcp.0, &mut token) }.to_result();
         let result = started.and_then(|()| {
-            self.wait(&mut token)
-                .map(|()| packet.header.data_length as usize)
+            self.wait(&mut token)?;
+            let received = packet.header.data_length as usize;
+            if received > buf.len() {
+                return Err(Status::BAD_BUFFER_SIZE.into());
+            }
+            Ok(received)
         });
         let _ = boot::close_event(event);
         result
@@ -421,22 +456,48 @@ impl<'a> Connection<'a> {
         self.reply(error_status(&error.code), &body)
     }
 
-    fn read_body(&mut self, length: usize, initial: &[u8]) -> uefi::Result<Vec<u8>> {
+    fn read_body(
+        &mut self,
+        length: usize,
+        initial: &[u8],
+        image: Option<&str>,
+    ) -> uefi::Result<Vec<u8>> {
         if initial.len() > length {
             return Err(Status::BAD_BUFFER_SIZE.into());
         }
         let mut body = Vec::new();
         body.try_reserve_exact(length)
             .map_err(|_| Status::OUT_OF_RESOURCES)?;
-        body.extend_from_slice(initial);
-        let mut chunk = [0; 8192];
-        while body.len() < length {
-            let limit = (length - body.len()).min(chunk.len());
-            let count = self.receive(&mut chunk[..limit])?;
+        // Keep the allocation stable and initialized for the entire TCP4 I/O.
+        // Only the bytes already received with the HTTP headers need a copy.
+        body.resize(length, 0);
+        body[..initial.len()].copy_from_slice(initial);
+        let mut received = initial.len();
+        let mut next_percent = 10;
+        if let Some(name) = image {
+            (self.progress)(Progress::Message(&format!(
+                "receiving {name} 0% ({length} bytes)"
+            )));
+        }
+        while received < length {
+            let end = (received + RECEIVE_WINDOW).min(length);
+            let count = self.receive(&mut body[received..end])?;
             if count == 0 {
                 return Err(Status::END_OF_FILE.into());
             }
-            body.extend_from_slice(&chunk[..count]);
+            received += count;
+            if let Some(name) = image {
+                let percent = received as u64 * 100 / length as u64;
+                if percent >= next_percent && percent < 100 {
+                    (self.progress)(Progress::Message(&format!("receiving {name} {percent}%")));
+                    next_percent = (percent / 10 + 1) * 10;
+                }
+            }
+        }
+        if let Some(name) = image {
+            (self.progress)(Progress::Message(&format!(
+                "received {name} 100%, verifying SHA-256"
+            )));
         }
         Ok(body)
     }
@@ -622,7 +683,7 @@ impl<'a> Connection<'a> {
                 ))?;
                 return Ok(Action::None);
             };
-            let body = self.read_body(length, initial)?;
+            let body = self.read_body(length, initial, None)?;
             let binding = match serde_json::from_slice::<httpboot_protocol::SerialBinding>(&body) {
                 Ok(binding) => binding,
                 Err(_) => {
@@ -667,7 +728,7 @@ impl<'a> Connection<'a> {
                     ))?;
                     return Ok(Action::None);
                 };
-                let body = self.read_body(length, initial)?;
+                let body = self.read_body(length, initial, None)?;
                 let value: serde_json::Value = match serde_json::from_slice(&body) {
                     Ok(value) => value,
                     Err(_) => {
@@ -841,7 +902,7 @@ impl<'a> Connection<'a> {
                 ))?;
                 return Ok(Action::None);
             };
-            let body = self.read_body(length, initial)?;
+            let body = self.read_body(length, initial, None)?;
             let manifest: DeviceBootJob = match serde_json::from_slice(&body) {
                 Ok(value) => value,
                 Err(_) => {
@@ -876,10 +937,17 @@ impl<'a> Connection<'a> {
         }
         if let Route::BootJobUpload { id, kind } = selected_route {
             let expected_size = upload_size.expect("upload preflight produced a descriptor size");
-            let data = match self.read_body(expected_size, initial) {
+            let name = match kind {
+                axloader::boot_job::FileKind::Kernel => "kernel",
+                axloader::boot_job::FileKind::Initramfs => "initramfs",
+            };
+            let data = match self.read_body(expected_size, initial, Some(name)) {
                 Ok(data) => data,
                 Err(error) => {
                     let status = error.status();
+                    (self.progress)(Progress::Message(&format!(
+                        "receiving {name} failed ({status:?})"
+                    )));
                     if matches!(
                         status,
                         Status::END_OF_FILE | TCP4_CONNECTION_FIN | Status::BAD_BUFFER_SIZE
@@ -916,17 +984,22 @@ impl<'a> Connection<'a> {
             };
             match boot_server.upload(id, kind, data) {
                 Ok(()) => {
+                    (self.progress)(Progress::Message(&format!("{name} verified")));
                     let status = boot_server.status_for(id).map_err(|_| Status::ABORTED)?;
                     self.reply(
                         "200 OK",
                         &serde_json::to_vec(&status).map_err(|_| Status::ABORTED)?,
                     )?;
                 }
-                Err(error) => self.reply_error(&error)?,
+                Err(error) => {
+                    (self.progress)(Progress::Message(&format!("{name} verification failed")));
+                    self.reply_error(&error)?;
+                }
             }
             return Ok(Action::None);
         }
         if let Route::BootJobStart { id } = selected_route {
+            (self.progress)(Progress::Message("preparing kernel handoff"));
             match boot_server.prepare(id, head.header("x-serial-binding")) {
                 Ok(execution) => {
                     let written = if qemu_202_write_failure(id) {

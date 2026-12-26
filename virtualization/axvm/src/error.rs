@@ -49,6 +49,14 @@ pub enum AxVmError {
         /// Most recently started run, or `None` if no run has started.
         current: Option<crate::RunId>,
     },
+    /// The operation describes a memory generation the run has already replaced.
+    #[error("stale memory revision {expected:?}; current revision is {current:?}")]
+    StaleRevision {
+        /// Memory revision the operation expected to observe.
+        expected: crate::MemoryRevision,
+        /// Most recently published memory revision.
+        current: crate::MemoryRevision,
+    },
     /// The control endpoint no longer admits commands for this instance.
     #[error("VM {vm:?} command entry is closed")]
     EntryClosed {
@@ -146,6 +154,16 @@ pub enum AxVmError {
     OutOfMemory {
         /// Operation whose host allocation failed.
         operation: &'static str,
+    },
+    /// The host could not serve a contiguous guest RAM request.
+    #[error("cannot allocate {pages} guest RAM pages with alignment {alignment:#x} in {range:?}")]
+    GuestRamAllocation {
+        /// Number of contiguous guest RAM pages that were requested.
+        pages: usize,
+        /// Required alignment of the guest RAM run in bytes.
+        alignment: usize,
+        /// Optional guest physical address window the run had to fit into.
+        range: Option<(usize, usize)>,
     },
     /// Guest boot preparation or image loading failed.
     #[error("guest boot operation {operation} failed: {detail}")]

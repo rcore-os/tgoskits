@@ -1,0 +1,5 @@
+package = "arceos-component-bench"
+target = "aarch64-unknown-none-softfloat"
+features = []
+log = "Info"
+max_cpu_num = 1

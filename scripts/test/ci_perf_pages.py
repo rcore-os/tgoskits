@@ -30,7 +30,7 @@ if str(MODULE_DIR) not in sys.path:
 import ci_perf_dashboard
 
 WORKSPACE_ROOT = MODULE_DIR.parents[1]
-BENCHMARK_SOURCES = ("axvisor", "starry")
+BENCHMARK_SOURCES = ("axvisor", "starry", "arceos")
 HISTORY_FILE = "history.json"
 
 LEGACY_COMPLETE = 0

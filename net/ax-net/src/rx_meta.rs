@@ -1,17 +1,37 @@
 //! Ingress packet metadata carried through smoltcp.
 //!
 //! smoltcp exposes only a small packet metadata id. ax-net uses that id to
-//! carry Linux-visible receive-side QoS metadata from the router RX token to
-//! datagram sockets without keeping a side table.
+//! carry receive-side TTL and traffic class from the router RX token without
+//! keeping a packet-id table. Full interface/address metadata is handed off
+//! synchronously into the UDP adapter's owned datagram queue.
+
+use core::net::Ipv4Addr;
 
 use smoltcp::{
     phy::PacketMeta,
     wire::{IpVersion, Ipv4Packet, Ipv6Packet},
 };
 
+use crate::InterfaceId;
+
+/// IPv4 local-address classification captured by the protocol owner.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Ipv4IngressPacketInfo {
+    pub local_address: Ipv4Addr,
+    pub destination: Ipv4Addr,
+}
+
+/// Context of exactly one packet consumed by `poll_ingress_single`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct IngressPacketMetadata {
+    pub interface: InterfaceId,
+    pub ipv4: Option<Ipv4IngressPacketInfo>,
+}
+
 const RX_QOS_META_MARK: u32 = 0xa7 << 24;
 const RX_QOS_META_MARK_MASK: u32 = 0xff << 24;
 const RX_QOS_META_VERSION_SHIFT: u32 = 8;
+const RX_META_HOP_LIMIT_SHIFT: u32 = 16;
 
 /// Received IP traffic-class metadata that can be reported through recvmsg cmsg.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,8 +45,9 @@ pub enum ReceivedTrafficClass {
 /// Builds smoltcp packet metadata for one received IP packet.
 pub(crate) fn packet_meta_for_rx_packet(packet: &[u8]) -> PacketMeta {
     let mut meta = PacketMeta::default();
-    if let Some(traffic_class) = traffic_class_from_packet(packet) {
-        meta.id = encode_traffic_class(traffic_class);
+    if let Some((traffic_class, hop_limit)) = ip_metadata_from_packet(packet) {
+        meta.id =
+            encode_traffic_class(traffic_class) | (u32::from(hop_limit) << RX_META_HOP_LIMIT_SHIFT);
     }
     meta
 }
@@ -45,17 +66,29 @@ pub(crate) fn received_traffic_class(meta: PacketMeta) -> Option<ReceivedTraffic
     }
 }
 
-fn traffic_class_from_packet(packet: &[u8]) -> Option<ReceivedTrafficClass> {
+/// Decodes the received IPv4 TTL, independent of the sending socket's defaults.
+pub(crate) fn received_ipv4_ttl(meta: PacketMeta) -> Option<u8> {
+    match received_traffic_class(meta) {
+        Some(ReceivedTrafficClass::Ipv4(_)) => Some((meta.id >> RX_META_HOP_LIMIT_SHIFT) as u8),
+        _ => None,
+    }
+}
+
+fn ip_metadata_from_packet(packet: &[u8]) -> Option<(ReceivedTrafficClass, u8)> {
     match IpVersion::of_packet(packet).ok()? {
         IpVersion::Ipv4 => {
             let packet = Ipv4Packet::new_checked(packet).ok()?;
-            Some(ReceivedTrafficClass::Ipv4(
-                (packet.dscp() << 2) | packet.ecn(),
+            Some((
+                ReceivedTrafficClass::Ipv4((packet.dscp() << 2) | packet.ecn()),
+                packet.hop_limit(),
             ))
         }
         IpVersion::Ipv6 => {
             let packet = Ipv6Packet::new_checked(packet).ok()?;
-            Some(ReceivedTrafficClass::Ipv6(packet.traffic_class()))
+            Some((
+                ReceivedTrafficClass::Ipv6(packet.traffic_class()),
+                packet.hop_limit(),
+            ))
         }
     }
 }
@@ -75,7 +108,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ipv4_tos_round_trips_through_packet_meta() {
+    fn ipv4_receive_metadata_round_trips_through_packet_meta() {
         let repr = Ipv4Repr {
             src_addr: Ipv4Address::new(127, 0, 0, 1),
             dst_addr: Ipv4Address::new(127, 0, 0, 1),
@@ -94,6 +127,10 @@ mod tests {
         assert_eq!(
             received_traffic_class(packet_meta_for_rx_packet(&packet)),
             Some(ReceivedTrafficClass::Ipv4(0x2e))
+        );
+        assert_eq!(
+            received_ipv4_ttl(packet_meta_for_rx_packet(&packet)),
+            Some(64)
         );
     }
 
@@ -117,11 +154,13 @@ mod tests {
             received_traffic_class(packet_meta_for_rx_packet(&packet)),
             Some(ReceivedTrafficClass::Ipv6(0x2e))
         );
+        assert_eq!(received_ipv4_ttl(packet_meta_for_rx_packet(&packet)), None);
     }
 
     #[test]
     fn unrelated_or_malformed_metadata_is_ignored() {
         assert_eq!(received_traffic_class(PacketMeta::default()), None);
+        assert_eq!(received_ipv4_ttl(PacketMeta::default()), None);
 
         let mut unknown_version = PacketMeta::default();
         unknown_version.id = RX_QOS_META_MARK | (9 << RX_QOS_META_VERSION_SHIFT);

@@ -174,7 +174,8 @@ fn aborted_owned_dma_is_returned_after_controller_quiesce() {
     let id = slot
         .start(BlockTransferMode::Dma, BlockTransferDirection::Write)
         .unwrap();
-    let dma = test_device_dma();
+    static DMA: TestDma = TestDma::new();
+    let dma = test_device_dma(&DMA);
     let prepared = CpuDmaBuffer::new_zero(
         &dma,
         NonZeroUsize::new(512).unwrap(),
@@ -205,13 +206,36 @@ fn aborted_owned_dma_is_returned_after_controller_quiesce() {
         .expect("abort must return the owned DMA token after quiesce");
     assert_eq!(completed.len().get(), 512);
     drop(completed);
-    assert_eq!(TEST_DMA_DEALLOCATIONS.load(Ordering::SeqCst), 1);
+    assert_eq!(DMA.deallocations.load(Ordering::SeqCst), 1);
 }
 
-struct TestDma;
+#[test]
+fn descriptor_reuse_publishes_each_table_without_coherent_memory() {
+    static DMA: TestDma = TestDma::new();
+    let dma = test_device_dma(&DMA);
+    for wide in [false, true] {
+        let mut table = Adma2DescriptorTable::allocate(&dma, wide).unwrap();
+        for base in [0x1000, 0x2000] {
+            DMA.published.store(0, Ordering::Relaxed);
+            table.build(base, 512, Phase::DataRead).unwrap();
+            assert_eq!(DMA.published.load(Ordering::Relaxed), table.bytes_len());
+        }
+    }
+}
 
-static TEST_DMA: TestDma = TestDma;
-static TEST_DMA_DEALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+struct TestDma {
+    deallocations: AtomicUsize,
+    published: AtomicUsize,
+}
+
+impl TestDma {
+    const fn new() -> Self {
+        Self {
+            deallocations: AtomicUsize::new(0),
+            published: AtomicUsize::new(0),
+        }
+    }
+}
 
 impl dma_api::DmaOp for TestDma {
     fn page_size(&self) -> usize {
@@ -230,16 +254,30 @@ impl dma_api::DmaOp for TestDma {
     }
 
     unsafe fn dealloc_contiguous(&self, handle: dma_api::DmaAllocHandle) {
-        TEST_DMA_DEALLOCATIONS.fetch_add(1, Ordering::SeqCst);
+        self.deallocations.fetch_add(1, Ordering::SeqCst);
         unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
     }
 
     unsafe fn alloc_coherent(
         &self,
-        constraints: dma_api::DmaConstraints,
-        layout: Layout,
+        _constraints: dma_api::DmaConstraints,
+        _layout: Layout,
     ) -> Option<dma_api::DmaAllocHandle> {
-        unsafe { self.alloc_contiguous(constraints, layout) }
+        None
+    }
+
+    fn sync_alloc_for_device(
+        &self,
+        handle: &dma_api::DmaAllocHandle,
+        offset: usize,
+        size: usize,
+        direction: DmaDirection,
+    ) {
+        assert_eq!(offset, 0);
+        assert!(size <= handle.size());
+        if direction == DmaDirection::ToDevice {
+            self.published.store(size, Ordering::Relaxed);
+        }
     }
 
     unsafe fn dealloc_coherent(
@@ -272,13 +310,13 @@ impl dma_api::DmaOp for TestDma {
     unsafe fn unmap_streaming(&self, _handle: dma_api::DmaMapHandle) {}
 }
 
-fn test_device_dma() -> DeviceDma {
+fn test_device_dma(provider: &'static TestDma) -> DeviceDma {
     DeviceDma::new(
         dma_api::DmaDeviceInfo::new(
             dma_api::DmaDomainId::Direct,
             dma_api::DmaCoherency::NonCoherent,
             dma_api::DmaConstraints::new(u64::MAX),
         ),
-        &TEST_DMA,
+        provider,
     )
 }

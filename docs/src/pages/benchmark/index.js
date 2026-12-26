@@ -435,7 +435,7 @@ export default function BenchmarkPage() {
   return (
     <Layout
       title="性能基准"
-      description="TGOSKits 每日性能基准结果：AxVisor 与 StarryOS 在 QEMU 和实体板卡上的吞吐、延迟与加速比趋势。">
+      description="TGOSKits 每日性能基准结果：AxVisor、StarryOS 和 ArceOS 在 QEMU 或实体板卡上的吞吐、延迟、加速比与内存占用趋势。">
       <main className={styles.page}>
         <h1 className={styles.srOnly}>性能基准</h1>
 

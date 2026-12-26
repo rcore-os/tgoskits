@@ -1,0 +1,34 @@
+[package]
+name = "starry-fatfs"
+version = "0.5.0"
+edition.workspace = true
+repository.workspace = true
+authors.workspace = true
+license = "MIT"
+description = "FAT12, FAT16 and FAT32 filesystem library for embedded and host systems"
+keywords = ["fat", "filesystem", "no_std", "embedded"]
+categories = ["filesystem", "no-std"]
+
+[lib]
+name = "fatfs"
+
+[features]
+default = ["chrono", "std", "alloc", "lfn", "unicode", "log_level_trace"]
+std = []
+alloc = []
+lfn = []
+unicode = []
+log_level_error = []
+log_level_warn = ["log_level_error"]
+log_level_info = ["log_level_warn"]
+log_level_debug = ["log_level_info"]
+log_level_trace = ["log_level_debug"]
+
+[dependencies]
+bitflags.workspace = true
+chrono = { workspace = true, features = ["clock"], optional = true }
+log.workspace = true
+
+[dev-dependencies]
+env_logger.workspace = true
+tempfile.workspace = true

@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "test_framework.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -17,6 +18,10 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#ifndef SYS_fchmodat2
+#define SYS_fchmodat2 452
+#endif
 
 #ifndef SYS_openat2
 #define SYS_openat2 437
@@ -68,12 +73,12 @@ static int expect_same_directory(int expected, int actual, const char *operation
 
 static int check_covered_root_boundary(const char *outside_marker)
 {
-    int dot = syscall(SYS_openat, AT_FDCWD, ".", O_PATH | O_DIRECTORY, 0);
-    int parent = syscall(SYS_openat, AT_FDCWD, "..", O_PATH | O_DIRECTORY, 0);
+    int dot = (int)syscall(SYS_openat, AT_FDCWD, ".", O_PATH | O_DIRECTORY, 0);
+    int parent = (int)syscall(SYS_openat, AT_FDCWD, "..", O_PATH | O_DIRECTORY, 0);
     int failed = expect_same_directory(dot, parent, "openat(..)");
     if (parent >= 0) {
         errno = 0;
-        int marker = syscall(SYS_openat, parent, outside_marker, O_RDONLY, 0);
+        int marker = (int)syscall(SYS_openat, parent, outside_marker, O_RDONLY, 0);
         if (marker >= 0 || errno != ENOENT) {
             fprintf(stderr, "FAIL: root-external marker reachable, fd=%d errno=%d\n",
                     marker, errno);
@@ -83,11 +88,11 @@ static int check_covered_root_boundary(const char *outside_marker)
         close(parent);
     }
     struct raw_open_how how = {.flags = O_PATH | O_DIRECTORY};
-    parent = syscall(SYS_openat2, AT_FDCWD, "../..", &how, sizeof(how));
+    parent = (int)syscall(SYS_openat2, AT_FDCWD, "../..", &how, sizeof(how));
     failed |= expect_same_directory(dot, parent, "openat2(../..)");
     if (parent >= 0) close(parent);
 #ifdef SYS_open
-    parent = syscall(SYS_open, "..", O_PATH | O_DIRECTORY, 0);
+    parent = (int)syscall(SYS_open, "..", O_PATH | O_DIRECTORY, 0);
     failed |= expect_same_directory(dot, parent, "open(..)");
     if (parent >= 0) close(parent);
 #endif
@@ -97,8 +102,8 @@ static int check_covered_root_boundary(const char *outside_marker)
         if (dot >= 0) close(dot);
         return 1;
     }
-    int child = syscall(SYS_openat, AT_FDCWD, "child", O_PATH | O_DIRECTORY, 0);
-    parent = syscall(SYS_openat, child, "..", O_PATH | O_DIRECTORY, 0);
+    int child = (int)syscall(SYS_openat, AT_FDCWD, "child", O_PATH | O_DIRECTORY, 0);
+    parent = (int)syscall(SYS_openat, child, "..", O_PATH | O_DIRECTORY, 0);
     failed |= expect_same_directory(dot, parent, "openat(child, ..)");
     if (parent >= 0) close(parent);
     if (child >= 0) close(child);
@@ -106,7 +111,7 @@ static int check_covered_root_boundary(const char *outside_marker)
         perror("FAIL: chdir(../..)");
         failed = 1;
     }
-    parent = syscall(SYS_openat, AT_FDCWD, ".", O_PATH | O_DIRECTORY, 0);
+    parent = (int)syscall(SYS_openat, AT_FDCWD, ".", O_PATH | O_DIRECTORY, 0);
     failed |= expect_same_directory(dot, parent, "chdir(../..)");
     if (parent >= 0) close(parent);
     if (dot >= 0) close(dot);
@@ -119,8 +124,13 @@ static int check_covered_root_cwd(const char *root, int outside, const char *out
     /* The saved process root is the covered location, not the new mount root.
      * Resolve relative to the outside cwd so lookup enters the new mount. */
     const char *relative_root = root + 1;
+    struct stat original;
+    if (stat(relative_root, &original) != 0) {
+        perror("FAIL: capture uncovered process root");
+        return 1;
+    }
     int mounted = 0;
-    int failed = 0;
+    int failed = 0, restored;
     for (; mounted < layers; ++mounted) {
         if (mount("tmpfs", relative_root, "tmpfs", 0, NULL) != 0) {
             perror("FAIL: mount over process root");
@@ -149,60 +159,73 @@ static int check_covered_root_cwd(const char *root, int outside, const char *out
             exit(check_covered_root_boundary(outside_marker));
         }
         int status = 0;
-        failed = child < 0 || waitpid(child, &status, 0) != child
-                 || !WIFEXITED(status) || WEXITSTATUS(status) != 0;
+        pid_t waited = -1;
+        if (child > 0) {
+            do {
+                waited = waitpid(child, &status, 0);
+            } while (waited < 0 && errno == EINTR);
+        }
+        failed = child < 0 || waited != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0;
     } else {
         failed = 1;
     }
 cleanup:
-    if (fchdir(outside) != 0) {
-        perror("FAIL: restore outside cwd for cleanup");
-        return 1;
-    }
+    restored = fchdir(outside) == 0;
+    CHECK_CLEANUP(restored, "restore outside cwd before detaching covering mounts");
+    if (!restored)
+        return 1; /* Relative lookup would target the wrong mount. */
     for (; mounted > 0; --mounted) {
-        if (umount(relative_root) != 0) {
-            perror("FAIL: detach covering mount");
-            failed = 1;
-        }
+        int detached = umount(relative_root) == 0;
+        CHECK_CLEANUP(detached, "detach owned covering tmpfs layer");
+        if (!detached)
+            return 1; /* Do not treat another attempt at the same layer as progress. */
     }
-    return failed;
+    struct stat uncovered;
+    errno = 0;
+    CHECK_CLEANUP(stat(relative_root, &uncovered) == 0 &&
+                  uncovered.st_dev == original.st_dev && uncovered.st_ino == original.st_ino,
+                  "read back the uncovered process root");
+    return failed || __cleanup_failure != 0;
 }
 
 static int check_chroot_cwd(const char *root, const char *outside_marker)
 {
+    int failed = 1;
     int outside = open("/", O_RDONLY | O_DIRECTORY);
     if (outside < 0 || syscall(SYS_chroot, root) != 0 || chdir("/") != 0) {
         perror("FAIL: prepare chroot cwd");
-        return 1;
+        goto cleanup;
     }
-    if (expect_raw_cwd("/") != 0) return 1;
+    if (expect_raw_cwd("/") != 0) goto cleanup;
     if (chdir("/nested") != 0) {
         perror("FAIL: chdir nested");
-        return 1;
+        goto cleanup;
     }
-    if (expect_raw_cwd("/nested") != 0) return 1;
+    if (expect_raw_cwd("/nested") != 0) goto cleanup;
     /* An open directory can remain outside the new process root. Test the raw
      * syscall because libc may reject Linux's non-absolute unreachable path. */
     if (fchdir(outside) != 0) {
         perror("FAIL: restore outside cwd");
-        return 1;
+        goto cleanup;
     }
-    if (expect_raw_cwd("(unreachable)/") != 0) return 1;
-    int failed = check_covered_root_cwd(root, outside, outside_marker, 1);
+    if (expect_raw_cwd("(unreachable)/") != 0) goto cleanup;
+    failed = check_covered_root_cwd(root, outside, outside_marker, 1);
     if (!failed) failed = check_covered_root_cwd(root, outside, outside_marker, 2);
-    if (close(outside) != 0) {
-        perror("FAIL: close outside directory");
-        return 1;
-    }
-    if (failed) return 1;
-    printf("INFO: raw getcwd respects the process root and unreachable cwd\n");
-    return 0;
+cleanup:
+    if (outside >= 0)
+        CHECK_CLEANUP(close(outside) == 0, "close saved outside directory");
+    if (!failed) printf("INFO: raw getcwd respects the process root and unreachable cwd\n");
+    return failed;
 }
 
 static int test_chroot_cwd(void)
 {
-    char root[] = "/tmp/starry-root-cwd-XXXXXX";
-    if (mkdtemp(root) == NULL) {
+    /* Parent owns the workspace paths; the child restores cwd and unmounts each
+     * covering layer before the parent reaps it and removes the fixtures. */
+    char root[PATH_MAX], marker[PATH_MAX];
+    if (test_workspace_path(root, sizeof(root), "root-cwd-XXXXXX") != 0 ||
+        test_workspace_path(marker, sizeof(marker), "root-outside-XXXXXX") != 0 ||
+        mkdtemp(root) == NULL) {
         perror("FAIL: mkdtemp");
         return 1;
     }
@@ -210,10 +233,9 @@ static int test_chroot_cwd(void)
     snprintf(nested, sizeof(nested), "%s/nested", root);
     if (mkdir(nested, 0700) != 0) {
         perror("FAIL: mkdir nested");
-        rmdir(root);
+        CHECK_CLEANUP(rmdir(root) == 0, "remove chroot directory");
         return 1;
     }
-    char marker[] = "/tmp/starry-root-outside-XXXXXX";
     int failed = 0;
     int marker_fd = mkstemp(marker);
     if (marker_fd < 0) {
@@ -221,32 +243,40 @@ static int test_chroot_cwd(void)
         failed = 1;
         goto cleanup_directories;
     }
-    if (close(marker_fd) != 0) {
-        perror("FAIL: close outside marker");
+    int closed = close(marker_fd) == 0;
+    CHECK_CLEANUP(closed, "close outside marker");
+    if (!closed) {
         failed = 1;
         goto cleanup_marker;
     }
     fflush(NULL);
     pid_t child = fork();
-    if (child == 0) exit(check_chroot_cwd(root, strrchr(marker, '/') + 1));
+    if (child == 0) {
+        int result = check_chroot_cwd(root, strrchr(marker, '/') + 1);
+        exit(__cleanup_failure ? STARRY_TEST_STATUS_CLEANUP_FAILED : result);
+    }
     int status = 0;
-    failed = child < 0 || waitpid(child, &status, 0) != child;
+    pid_t waited = -1;
+    if (child > 0) {
+        do {
+            waited = waitpid(child, &status, 0);
+        } while (waited < 0 && errno == EINTR);
+    }
+    failed = child < 0 || waited != child;
     if (failed) perror("FAIL: chroot child");
+    if (child > 0) {
+        CHECK_CLEANUP(waited == child, "reap owned chroot child");
+        errno = 0;
+        CHECK_CLEANUP(waited != child || !WIFEXITED(status) ||
+                      WEXITSTATUS(status) != STARRY_TEST_STATUS_CLEANUP_FAILED,
+                      "verify chroot child cleanup");
+    }
     failed = failed || !WIFEXITED(status) || WEXITSTATUS(status) != 0;
 cleanup_marker:
-    if (unlink(marker) != 0) {
-        perror("FAIL: clean outside marker");
-        failed = 1;
-    }
+    CHECK_CLEANUP(unlink(marker) == 0, "clean outside marker");
 cleanup_directories:
-    if (rmdir(nested) != 0) {
-        perror("FAIL: clean nested directory");
-        failed = 1;
-    }
-    if (rmdir(root) != 0) {
-        perror("FAIL: clean chroot directory");
-        failed = 1;
-    }
+    CHECK_CLEANUP(rmdir(nested) == 0, "clean nested directory");
+    CHECK_CLEANUP(rmdir(root) == 0, "clean chroot directory");
     return failed;
 }
 
@@ -292,11 +322,11 @@ enum {
 static void *check_thread_proc(void *opaque)
 {
     int *ok = opaque;
-    char thread[128], path[128], wanted[128];
+    char thread[128], path[128], wanted[64];
     long tid = syscall(SYS_gettid);
     snprintf(wanted, sizeof(wanted), "%d/task/%ld", getpid(), tid);
     snprintf(path, sizeof(path), "/proc/%ld/status", tid);
-    int fd = syscall(SYS_openat, AT_FDCWD, path, O_RDONLY, 0);
+    int fd = (int)syscall(SYS_openat, AT_FDCWD, path, O_RDONLY, 0);
     snprintf(path, sizeof(path), "/proc/%s/task", wanted);
     struct stat st;
     errno = 0;
@@ -348,7 +378,7 @@ static int check_proc_links_and_permissions(void)
         errno = 0;
         if (syscall(SYS_openat, AT_FDCWD, "/proc/cmdline", O_WRONLY, 0) != -1 || errno != EACCES)
             _exit(2);
-        int dir = syscall(SYS_openat, AT_FDCWD, "/proc/self/fd", O_RDONLY | O_DIRECTORY, 0);
+        int dir = (int)syscall(SYS_openat, AT_FDCWD, "/proc/self/fd", O_RDONLY | O_DIRECTORY, 0);
         if (dir < 0) _exit(3);
         char path[64];
         snprintf(path, sizeof(path), "/proc/%d/cwd", getppid());
@@ -361,51 +391,89 @@ static int check_proc_links_and_permissions(void)
     return 0;
 }
 
+#define FIXTURE_CHECK(expr) do { \
+    if (!(expr)) { \
+        fprintf(stderr, "FAIL: %s:%d: %s (errno=%d)\n", __func__, __LINE__, #expr, errno); \
+        goto cleanup; \
+    } \
+} while (0)
+
+static void fixture_release(int result, const char *operation, int *failed)
+{
+    CHECK_CLEANUP(result == 0, operation);
+    if (result != 0) {
+        *failed = 1;
+    }
+}
+
+static int close_owned(int *fd)
+{
+    int value = *fd;
+    *fd = -1;
+    return value < 0 ? 0 : close(value);
+}
+
 static int check_magic_target_identity(void)
 {
-    char tmp[] = "/tmp/proc-magic-XXXXXX";
-    MAGIC_CHECK(mkdtemp(tmp) != NULL);
-    int base = open(tmp, O_RDONLY | O_DIRECTORY);
-    MAGIC_CHECK(base >= 0 && mkdirat(base, "old", 0700) == 0);
-    int held = openat(base, "old", O_RDONLY | O_DIRECTORY);
-    MAGIC_CHECK(held >= 0);
-    int contents = openat(held, "probe", O_RDWR | O_CREAT | O_EXCL, 0600);
-    MAGIC_CHECK(contents >= 0 && write(contents, "live", 4) == 4);
-    MAGIC_CHECK(renameat(base, "old", base, "new") == 0);
+    char tmp[PATH_MAX];
+    int failed = 1, created = 0, old_dir = 0, new_dir = 0, changed_cwd = 0;
+    const char *payload = NULL;
+    int relative_link = 0, cwd = -1, base = -1, held = -1, contents = -1, reopened = -1;
+    int procfd = -1, deleted = -1, linkfd = -1, ns_link = -1, ns_path = -1, ns = -1;
+    int scoped = -1, mode_fd = -1, tree = -1, tree_link = -1, restricted_link = -1, reopened_ns = -1;
+
+    FIXTURE_CHECK(test_workspace_path(tmp, sizeof(tmp), "proc-magic-XXXXXX") == 0);
+    FIXTURE_CHECK((created = mkdtemp(tmp) != NULL));
+    base = open(tmp, O_RDONLY | O_DIRECTORY);
+    FIXTURE_CHECK(base >= 0 && (old_dir = mkdirat(base, "old", 0700) == 0));
+    held = openat(base, "old", O_RDONLY | O_DIRECTORY);
+    FIXTURE_CHECK(held >= 0);
+    contents = openat(held, "probe", O_RDWR | O_CREAT | O_EXCL, 0600);
+    FIXTURE_CHECK(contents >= 0);
+    payload = "probe";
+    FIXTURE_CHECK(write(contents, "live", 4) == 4);
+    FIXTURE_CHECK(renameat(base, "old", base, "new") == 0);
+    old_dir = 0;
+    new_dir = 1;
     /* A lookup that repeats the path string must not accidentally succeed. */
-    MAGIC_CHECK(mkdirat(base, "old", 0700) == 0);
+    FIXTURE_CHECK((old_dir = mkdirat(base, "old", 0700) == 0));
     char fdlink[128], nested[160], text[PATH_MAX];
     snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%d", held);
     snprintf(nested, sizeof(nested), "%s/probe", fdlink);
-    int reopened = syscall(SYS_openat, AT_FDCWD, nested, O_RDONLY, 0);
-    MAGIC_CHECK(reopened >= 0);
+    reopened = (int)syscall(SYS_openat, AT_FDCWD, nested, O_RDONLY, 0);
+    FIXTURE_CHECK(reopened >= 0);
     char data[8] = {0};
-    MAGIC_CHECK(read(reopened, data, 4) == 4 && !memcmp(data, "live", 4));
+    FIXTURE_CHECK(read(reopened, data, 4) == 4 && !memcmp(data, "live", 4));
     struct stat st, expected;
-    MAGIC_CHECK(fstat(contents, &expected) == 0 && fstatat(AT_FDCWD, nested, &st, 0) == 0);
-    MAGIC_CHECK(st.st_ino == expected.st_ino && st.st_dev == expected.st_dev);
+    FIXTURE_CHECK(fstat(contents, &expected) == 0 && fstatat(AT_FDCWD, nested, &st, 0) == 0);
+    FIXTURE_CHECK(st.st_ino == expected.st_ino && st.st_dev == expected.st_dev);
 #ifdef SYS_statx
     /* The minimal sysroot does not ship the statx UAPI header. */
     struct { uint64_t prefix[4]; uint64_t inode; uint64_t rest[27]; } stx;
-    MAGIC_CHECK(syscall(SYS_statx, AT_FDCWD, nested, 0, 0x100 /* STATX_INO */, &stx) == 0);
-    MAGIC_CHECK(stx.inode == expected.st_ino);
+    FIXTURE_CHECK(syscall(SYS_statx, AT_FDCWD, nested, 0, 0x100 /* STATX_INO */, &stx) == 0);
+    FIXTURE_CHECK(stx.inode == expected.st_ino);
 #endif
-    MAGIC_CHECK(readlink_to(fdlink, text, sizeof(text)) == 0 && strstr(text, "/new") != NULL);
-    MAGIC_CHECK(symlinkat("probe", held, "relative") == 0);
+    FIXTURE_CHECK(readlink_to(fdlink, text, sizeof(text)) == 0 && strstr(text, "/new") != NULL);
+    FIXTURE_CHECK((relative_link = symlinkat("probe", held, "relative") == 0));
     snprintf(nested, sizeof(nested), "%s/relative", fdlink);
-    MAGIC_CHECK(readlink_to(nested, text, sizeof(text)) == 0 && !strcmp(text, "probe"));
-    MAGIC_CHECK(syscall(SYS_chdir, fdlink) == 0);
-    MAGIC_CHECK(syscall(SYS_chdir, "/proc/self/cwd") == 0);
-    char newpath[PATH_MAX];
+    FIXTURE_CHECK(readlink_to(nested, text, sizeof(text)) == 0 && !strcmp(text, "probe"));
+    cwd = open(".", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+    FIXTURE_CHECK(cwd >= 0);
+    FIXTURE_CHECK((changed_cwd = syscall(SYS_chdir, fdlink) == 0));
+    FIXTURE_CHECK(syscall(SYS_chdir, "/proc/self/cwd") == 0);
+    char newpath[sizeof(tmp) + sizeof("/new")];
     snprintf(newpath, sizeof(newpath), "%s/new", tmp);
-    MAGIC_CHECK(expect_raw_cwd(newpath) == 0 && syscall(SYS_chdir, "/") == 0);
+    FIXTURE_CHECK(expect_raw_cwd(newpath) == 0);
+    FIXTURE_CHECK(fchdir(cwd) == 0);
+    changed_cwd = 0;
+    FIXTURE_CHECK(close_owned(&cwd) == 0);
 #ifdef SYS_open_tree
-    int tree = syscall(SYS_open_tree, AT_FDCWD, fdlink, 0);
-    MAGIC_CHECK(expect_same_directory(held, tree, "open_tree(procfd)") == 0);
-    close(tree);
+    tree = (int)syscall(SYS_open_tree, AT_FDCWD, fdlink, 0);
+    FIXTURE_CHECK(expect_same_directory(held, tree, "open_tree(procfd)") == 0);
+    FIXTURE_CHECK(close_owned(&tree) == 0);
 #endif
-    int procfd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY);
-    MAGIC_CHECK(procfd >= 0);
+    procfd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY);
+    FIXTURE_CHECK(procfd >= 0);
     char relative[48];
     snprintf(relative, sizeof(relative), "%d/probe", held);
     const struct { uint64_t flags; int error; } reject[] = {
@@ -419,113 +487,168 @@ static int check_magic_target_identity(void)
         if (fd != -1 || errno != reject[i].error) {
             fprintf(stderr, "FAIL: openat2 resolve=%#llx fd=%ld errno=%d expected=%d\n",
                     (unsigned long long)how.resolve, fd, errno, reject[i].error);
-            return 1;
+            if (fd >= 0) fixture_release(close((int)fd), "close unexpected traversal fd", &failed);
+            goto cleanup;
         }
     }
     struct raw_open_how how = {.flags = O_RDONLY, .resolve = WALK_IN_ROOT | WALK_NO_MAGICLINKS};
-    int scoped = syscall(SYS_openat2, held, "/../probe", &how, sizeof(how));
-    MAGIC_CHECK(scoped >= 0);
-    close(scoped);
+    scoped = (int)syscall(SYS_openat2, held, "/../probe", &how, sizeof(how));
+    FIXTURE_CHECK(scoped >= 0);
+    FIXTURE_CHECK(close_owned(&scoped) == 0);
 
     const int access[] = { O_RDONLY, O_WRONLY, O_RDWR, O_PATH };
     const mode_t permissions[] = { 0500, 0300, 0700, 0000 };
     for (size_t i = 0; i < sizeof(access) / sizeof(access[0]); ++i) {
-        int fd = openat(held, "probe", access[i]);
-        MAGIC_CHECK(fd >= 0);
-        snprintf(nested, sizeof(nested), "%d", fd);
-        MAGIC_CHECK(fstatat(procfd, nested, &st, AT_SYMLINK_NOFOLLOW) == 0);
-        MAGIC_CHECK(S_ISLNK(st.st_mode) && (st.st_mode & 0777) == permissions[i] && st.st_size == 64);
-        close(fd);
+        mode_fd = openat(held, "probe", access[i]);
+        FIXTURE_CHECK(mode_fd >= 0);
+        snprintf(nested, sizeof(nested), "%d", mode_fd);
+        FIXTURE_CHECK(fstatat(procfd, nested, &st, AT_SYMLINK_NOFOLLOW) == 0);
+        FIXTURE_CHECK(S_ISLNK(st.st_mode) && (st.st_mode & 0777) == permissions[i] && st.st_size == 64);
+        if (access[i] == O_PATH) {
+            FIXTURE_CHECK(syscall(SYS_fchmod, mode_fd, 0600) == -1 && errno == EBADF);
+            FIXTURE_CHECK(syscall(SYS_fchmodat2, mode_fd, "", 0600, AT_EMPTY_PATH) == 0);
+            FIXTURE_CHECK(fstat(mode_fd, &st) == 0 && (st.st_mode & 0777) == 0600);
+            FIXTURE_CHECK(syscall(SYS_fchmodat2, procfd, nested, 0640, 0) == 0);
+            FIXTURE_CHECK(syscall(SYS_fchmodat2, mode_fd, NULL, 0660, AT_EMPTY_PATH) == -1 && errno == EFAULT);
+            FIXTURE_CHECK(fstat(mode_fd, &st) == 0 && (st.st_mode & 0777) == 0640);
+        }
+        FIXTURE_CHECK(close_owned(&mode_fd) == 0);
     }
 
     snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%d", contents);
-    MAGIC_CHECK(renameat(held, "probe", held, "removed") == 0);
-    MAGIC_CHECK(unlinkat(held, "removed", 0) == 0);
-    MAGIC_CHECK(readlink_to(fdlink, text, sizeof(text)) == 0 && strstr(text, " (deleted)") != NULL);
-    int deleted = syscall(SYS_openat, AT_FDCWD, fdlink, O_RDONLY, 0);
-    MAGIC_CHECK(deleted >= 0 && read(deleted, data, 4) == 4 && !memcmp(data, "live", 4));
-    MAGIC_CHECK(syscall(SYS_openat, AT_FDCWD, fdlink, O_RDONLY | O_NOFOLLOW, 0) == -1 && errno == ELOOP);
-    int linkfd = syscall(SYS_openat, AT_FDCWD, fdlink, O_PATH | O_NOFOLLOW, 0);
-    MAGIC_CHECK(linkfd >= 0 && fstat(linkfd, &st) == 0 && S_ISLNK(st.st_mode));
+    FIXTURE_CHECK(renameat(held, "probe", held, "removed") == 0);
+    payload = "removed";
+    FIXTURE_CHECK(unlinkat(held, "removed", 0) == 0);
+    payload = NULL;
+    FIXTURE_CHECK(readlink_to(fdlink, text, sizeof(text)) == 0 && strstr(text, " (deleted)") != NULL);
+    deleted = (int)syscall(SYS_openat, AT_FDCWD, fdlink, O_RDONLY, 0);
+    FIXTURE_CHECK(deleted >= 0 && read(deleted, data, 4) == 4 && !memcmp(data, "live", 4));
+    FIXTURE_CHECK(syscall(SYS_openat, AT_FDCWD, fdlink, O_RDONLY | O_NOFOLLOW, 0) == -1 && errno == ELOOP);
+    linkfd = (int)syscall(SYS_openat, AT_FDCWD, fdlink, O_PATH | O_NOFOLLOW, 0);
+    FIXTURE_CHECK(linkfd >= 0 && fstat(linkfd, &st) == 0 && S_ISLNK(st.st_mode));
 #ifdef SYS_open_tree
-    int tree_link = syscall(SYS_open_tree, AT_FDCWD, fdlink, AT_SYMLINK_NOFOLLOW);
-    MAGIC_CHECK(tree_link >= 0 && fstat(tree_link, &st) == 0 && S_ISLNK(st.st_mode));
-    close(tree_link);
+    tree_link = (int)syscall(SYS_open_tree, AT_FDCWD, fdlink, AT_SYMLINK_NOFOLLOW);
+    FIXTURE_CHECK(tree_link >= 0 && fstat(tree_link, &st) == 0 && S_ISLNK(st.st_mode));
+    FIXTURE_CHECK(close_owned(&tree_link) == 0);
 #endif
     how.flags = O_PATH | O_NOFOLLOW;
     how.resolve = WALK_NO_MAGICLINKS | WALK_NO_SYMLINKS;
-    int restricted_link = syscall(SYS_openat2, procfd, strrchr(fdlink, '/') + 1, &how, sizeof(how));
-    MAGIC_CHECK(restricted_link >= 0 && fstat(restricted_link, &st) == 0 && S_ISLNK(st.st_mode));
-    close(restricted_link);
+    restricted_link = (int)syscall(SYS_openat2, procfd, strrchr(fdlink, '/') + 1, &how, sizeof(how));
+    FIXTURE_CHECK(restricted_link >= 0 && fstat(restricted_link, &st) == 0 && S_ISLNK(st.st_mode));
+    FIXTURE_CHECK(close_owned(&restricted_link) == 0);
     /* musl substitutes a one-byte buffer for zero-length readlinkat. */
-    MAGIC_CHECK(syscall(SYS_readlinkat, linkfd, "", text, 0) == -1 && errno == EINVAL);
+    FIXTURE_CHECK(syscall(SYS_readlinkat, linkfd, "", text, 0) == -1 && errno == EINVAL);
+    FIXTURE_CHECK(syscall(SYS_readlinkat, -1, NULL, NULL, 0) == -1 && errno == EINVAL);
+    FIXTURE_CHECK(syscall(SYS_readlinkat, -1, NULL, text, sizeof(text)) == -1 && errno == EFAULT);
+    FIXTURE_CHECK(syscall(SYS_readlinkat, -1, "", text, sizeof(text)) == -1 && errno == EBADF);
+    FIXTURE_CHECK(syscall(SYS_readlinkat, linkfd, "child", text, sizeof(text)) == -1 && errno == ENOTDIR);
+    FIXTURE_CHECK(syscall(SYS_readlinkat, held, "", text, sizeof(text)) == -1 && errno == ENOENT);
+    FIXTURE_CHECK(syscall(SYS_readlinkat, AT_FDCWD, "", text, sizeof(text)) == -1 && errno == ENOENT);
+    FIXTURE_CHECK(syscall(SYS_readlinkat, -1, "relative", NULL, sizeof(text)) == -1 && errno == EBADF);
+    FIXTURE_CHECK(syscall(SYS_readlinkat, -1, fdlink, NULL, sizeof(text)) == -1 && errno == EFAULT);
+    FIXTURE_CHECK(syscall(SYS_readlinkat, linkfd, "", NULL, sizeof(text)) == -1 && errno == EFAULT);
+    FIXTURE_CHECK(syscall(SYS_readlinkat, deleted, "", NULL, sizeof(text)) == -1 && errno == ENOENT);
+    FIXTURE_CHECK(syscall(SYS_readlinkat, held, "removed", NULL, sizeof(text)) == -1 && errno == ENOENT);
+    char prefix[5] = {0, 0, 0, 0, 1};
+    FIXTURE_CHECK(syscall(SYS_readlinkat, linkfd, "", prefix, 4) == 4 && prefix[4] == 1);
     ssize_t linklen = syscall(SYS_readlinkat, linkfd, "", text, sizeof(text) - 1);
-    MAGIC_CHECK(linklen > 0);
+    FIXTURE_CHECK(linklen > 4 && !memcmp(prefix, text, 4));
+#ifdef SYS_readlink
+    FIXTURE_CHECK(syscall(SYS_readlink, "", text, sizeof(text)) == -1 && errno == ENOENT);
+    FIXTURE_CHECK(syscall(SYS_readlink, NULL, NULL, 0) == -1 && errno == EINVAL);
+    FIXTURE_CHECK(syscall(SYS_readlink, fdlink, NULL, sizeof(text)) == -1 && errno == EFAULT);
+#endif
     text[linklen] = '\0';
     if (!strstr(text, "/new/removed (deleted)")) {
         fprintf(stderr, "FAIL: readlinkat after rename and unlink: %s\n", text);
-        return 1;
+        goto cleanup;
     }
-    MAGIC_CHECK(syscall(SYS_readlinkat, deleted, "", text, sizeof(text)) == -1 && errno == ENOENT);
+    FIXTURE_CHECK(syscall(SYS_readlinkat, deleted, "", text, sizeof(text)) == -1 && errno == ENOENT);
     snprintf(nested, sizeof(nested), "%s/", fdlink);
-    MAGIC_CHECK(syscall(SYS_openat, AT_FDCWD, nested, O_PATH, 0) == -1 && errno == ENOTDIR);
+    FIXTURE_CHECK(syscall(SYS_openat, AT_FDCWD, nested, O_PATH, 0) == -1 && errno == ENOTDIR);
 
-    MAGIC_CHECK(readlink_to("/proc/self/ns/mnt", text, sizeof(text)) == 0 && !strncmp(text, "mnt:[", 5));
-    MAGIC_CHECK(lstat("/proc/self/ns/mnt", &st) == 0 && S_ISLNK(st.st_mode) && (st.st_mode & 0777) == 0777);
-    int ns_link = syscall(SYS_openat, AT_FDCWD, "/proc/self/ns/mnt", O_PATH | O_NOFOLLOW, 0);
-    int ns_path = syscall(SYS_openat, AT_FDCWD, "/proc/self/ns/mnt", O_PATH, 0);
-    int ns = syscall(SYS_openat, AT_FDCWD, "/proc/self/ns/mnt", O_RDONLY, 0);
-    MAGIC_CHECK(ns_link >= 0 && ns_path >= 0 && ns >= 0);
-    MAGIC_CHECK(syscall(SYS_setns, ns_link, 0) == -1 && errno == EBADF);
-    MAGIC_CHECK(syscall(SYS_setns, ns_path, 0) == -1 && errno == EBADF);
-    MAGIC_CHECK(read(ns_path, data, sizeof(data)) == -1 && errno == EBADF);
-    MAGIC_CHECK(syscall(SYS_setns, ns, 0) == 0);
+    FIXTURE_CHECK(readlink_to("/proc/self/ns/mnt", text, sizeof(text)) == 0 && !strncmp(text, "mnt:[", 5));
+    FIXTURE_CHECK(lstat("/proc/self/ns/mnt", &st) == 0 && S_ISLNK(st.st_mode) && (st.st_mode & 0777) == 0777);
+    ns_link = (int)syscall(SYS_openat, AT_FDCWD, "/proc/self/ns/mnt", O_PATH | O_NOFOLLOW, 0);
+    ns_path = (int)syscall(SYS_openat, AT_FDCWD, "/proc/self/ns/mnt", O_PATH, 0);
+    ns = (int)syscall(SYS_openat, AT_FDCWD, "/proc/self/ns/mnt", O_RDONLY, 0);
+    FIXTURE_CHECK(ns_link >= 0 && ns_path >= 0 && ns >= 0);
+    FIXTURE_CHECK(syscall(SYS_setns, ns_link, 0) == -1 && errno == EBADF);
+    FIXTURE_CHECK(syscall(SYS_setns, ns_path, 0) == -1 && errno == EBADF);
+    FIXTURE_CHECK(read(ns_path, data, sizeof(data)) == -1 && errno == EBADF);
+    FIXTURE_CHECK(syscall(SYS_setns, ns, 0) == 0);
     snprintf(nested, sizeof(nested), "/proc/self/fd/%d", ns_path);
-    MAGIC_CHECK(readlink_to(nested, text, sizeof(text)) == 0 && !strncmp(text, "mnt:[", 5));
-    int reopened_ns = syscall(SYS_openat, AT_FDCWD, nested, O_RDONLY, 0);
-    MAGIC_CHECK(reopened_ns >= 0 && syscall(SYS_setns, reopened_ns, 0) == 0);
-    close(reopened_ns);
-    MAGIC_CHECK(syscall(SYS_openat, AT_FDCWD, "/proc/self/ns/mnt/foo", O_PATH, 0) == -1 && errno == ENOTDIR);
+    FIXTURE_CHECK(readlink_to(nested, text, sizeof(text)) == 0 && !strncmp(text, "mnt:[", 5));
+    reopened_ns = (int)syscall(SYS_openat, AT_FDCWD, nested, O_RDONLY, 0);
+    FIXTURE_CHECK(reopened_ns >= 0 && syscall(SYS_setns, reopened_ns, 0) == 0);
+    FIXTURE_CHECK(close_owned(&reopened_ns) == 0);
+    FIXTURE_CHECK(syscall(SYS_openat, AT_FDCWD, "/proc/self/ns/mnt/foo", O_PATH, 0) == -1 && errno == ENOTDIR);
 
-    close(ns); close(ns_path); close(ns_link); close(linkfd); close(deleted);
-    close(procfd); close(reopened); close(contents);
-    MAGIC_CHECK(unlinkat(held, "relative", 0) == 0);
-    close(held);
-    MAGIC_CHECK(unlinkat(base, "old", AT_REMOVEDIR) == 0 && unlinkat(base, "new", AT_REMOVEDIR) == 0);
-    close(base);
-    MAGIC_CHECK(rmdir(tmp) == 0);
-    return 0;
+    failed = 0;
+cleanup:
+    if (changed_cwd) fixture_release(fchdir(cwd), "restore cwd", &failed);
+    fixture_release(close_owned(&cwd), "close saved cwd", &failed);
+    fixture_release(close_owned(&reopened_ns), "close reopened namespace", &failed);
+    fixture_release(close_owned(&ns), "close namespace", &failed);
+    fixture_release(close_owned(&ns_path), "close namespace path", &failed);
+    fixture_release(close_owned(&ns_link), "close namespace link", &failed);
+    fixture_release(close_owned(&restricted_link), "close restricted link", &failed);
+    fixture_release(close_owned(&tree_link), "close tree link", &failed);
+    fixture_release(close_owned(&linkfd), "close link", &failed);
+    fixture_release(close_owned(&deleted), "close deleted file", &failed);
+    fixture_release(close_owned(&mode_fd), "close mode probe", &failed);
+    fixture_release(close_owned(&scoped), "close scoped file", &failed);
+    fixture_release(close_owned(&procfd), "close proc directory", &failed);
+    fixture_release(close_owned(&tree), "close mount tree", &failed);
+    fixture_release(close_owned(&reopened), "close reopened file", &failed);
+    if (relative_link) fixture_release(unlinkat(held, "relative", 0), "remove relative symlink", &failed);
+    fixture_release(close_owned(&contents), "close probe", &failed);
+    if (payload != NULL) fixture_release(unlinkat(held, payload, 0), "remove probe", &failed);
+    fixture_release(close_owned(&held), "close held directory", &failed);
+    if (old_dir) fixture_release(unlinkat(base, "old", AT_REMOVEDIR), "remove old directory", &failed);
+    if (new_dir) fixture_release(unlinkat(base, "new", AT_REMOVEDIR), "remove new directory", &failed);
+    fixture_release(close_owned(&base), "close fixture directory", &failed);
+    if (created) fixture_release(rmdir(tmp), "remove magic-link fixture", &failed);
+    return failed;
 }
 
 static int check_hardlink_path_identity(void)
 {
-    char path[] = "/tmp/proc-hardlink-XXXXXX";
-    int fd = mkstemp(path);
+    char path[PATH_MAX];
+    int failed = 1, fd = -1, named = 0, linked = 0, alias_fd = -1;
+    FIXTURE_CHECK(test_workspace_path(path, sizeof(path), "proc-hardlink-XXXXXX") == 0);
+    fd = mkstemp(path);
+    FIXTURE_CHECK((named = fd >= 0));
     char alias[sizeof(path) + 2], fdlink[64], link[PATH_MAX];
     snprintf(alias, sizeof(alias), "%s-b", path);
     snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%d", fd);
-    MAGIC_CHECK(fd >= 0 && linkat(AT_FDCWD, path, AT_FDCWD, alias, 0) == 0);
-    MAGIC_CHECK(renameat(AT_FDCWD, path, AT_FDCWD, alias) == 0);
+    FIXTURE_CHECK((linked = linkat(AT_FDCWD, path, AT_FDCWD, alias, 0) == 0));
+    FIXTURE_CHECK(renameat(AT_FDCWD, path, AT_FDCWD, alias) == 0);
     struct stat a, b;
-    MAGIC_CHECK(stat(path, &a) == 0 && stat(alias, &b) == 0 && a.st_ino == b.st_ino);
-    MAGIC_CHECK(readlink_to(fdlink, link, sizeof(link)) == 0 && !strcmp(link, path));
-    int alias_fd = open(alias, O_RDONLY);
-    MAGIC_CHECK(alias_fd >= 0);
+    FIXTURE_CHECK(stat(path, &a) == 0 && stat(alias, &b) == 0 && a.st_ino == b.st_ino);
+    FIXTURE_CHECK(readlink_to(fdlink, link, sizeof(link)) == 0 && !strcmp(link, path));
+    alias_fd = open(alias, O_RDONLY);
+    FIXTURE_CHECK(alias_fd >= 0);
     char alias_fdlink[64];
     snprintf(alias_fdlink, sizeof(alias_fdlink), "/proc/self/fd/%d", alias_fd);
-    MAGIC_CHECK(readlink_to(alias_fdlink, link, sizeof(link)) == 0 && !strcmp(link, alias));
+    FIXTURE_CHECK(readlink_to(alias_fdlink, link, sizeof(link)) == 0 && !strcmp(link, alias));
 
     /* Names of hard links are independent even when the inode stays live. */
-    MAGIC_CHECK(unlink(path) == 0);
-    MAGIC_CHECK(linkat(AT_FDCWD, alias, AT_FDCWD, path, 0) == 0);
+    FIXTURE_CHECK(unlink(path) == 0);
+    named = 0;
+    FIXTURE_CHECK((named = linkat(AT_FDCWD, alias, AT_FDCWD, path, 0) == 0));
     char deleted[sizeof(path) + sizeof(" (deleted)")];
     snprintf(deleted, sizeof(deleted), "%s (deleted)", path);
-    MAGIC_CHECK(readlink_to(fdlink, link, sizeof(link)) == 0 && !strcmp(link, deleted));
-    MAGIC_CHECK(readlink_to(alias_fdlink, link, sizeof(link)) == 0 && !strcmp(link, alias));
-    MAGIC_CHECK(fstat(fd, &a) == 0 && stat(path, &b) == 0 && a.st_ino == b.st_ino);
-    MAGIC_CHECK(close(alias_fd) == 0 && close(fd) == 0);
-    MAGIC_CHECK(unlink(alias) == 0 && unlink(path) == 0);
-    return 0;
+    FIXTURE_CHECK(readlink_to(fdlink, link, sizeof(link)) == 0 && !strcmp(link, deleted));
+    FIXTURE_CHECK(readlink_to(alias_fdlink, link, sizeof(link)) == 0 && !strcmp(link, alias));
+    FIXTURE_CHECK(fstat(fd, &a) == 0 && stat(path, &b) == 0 && a.st_ino == b.st_ino);
+    failed = 0;
+cleanup:
+    fixture_release(close_owned(&alias_fd), "close hardlink alias", &failed);
+    fixture_release(close_owned(&fd), "close hardlink source", &failed);
+    if (linked) fixture_release(unlink(alias), "remove hardlink alias", &failed);
+    if (named) fixture_release(unlink(path), "remove hardlink source", &failed);
+    return failed;
 }
 
 static int check_pipe_reopen_without_partner(void)
@@ -546,7 +669,7 @@ static int check_pipe_reopen_without_partner(void)
     MAGIC_CHECK(child >= 0);
     if (child == 0) {
         alarm(2);
-        int r = syscall(SYS_openat, AT_FDCWD, devfd, O_RDONLY, 0);
+        int r = (int)syscall(SYS_openat, AT_FDCWD, devfd, O_RDONLY, 0);
         if (r < 0) _exit(11);
         size_t total = 0;
         while (total < 2) {
@@ -556,7 +679,7 @@ static int check_pipe_reopen_without_partner(void)
         }
         if (memcmp(buf, "ab", 2) != 0) _exit(13);
         if (read(r, &byte, 1) != 0) _exit(14);
-        int r2 = syscall(SYS_openat, AT_FDCWD, procfd, O_RDONLY, 0);
+        int r2 = (int)syscall(SYS_openat, AT_FDCWD, procfd, O_RDONLY, 0);
         if (r2 < 0 || read(r2, &byte, 1) != 0) _exit(15);
         close(r2);
         close(r);
@@ -570,7 +693,7 @@ static int check_pipe_reopen_without_partner(void)
     MAGIC_CHECK(write(ends[1], "z", 1) == 1);
     MAGIC_CHECK(close(ends[1]) == 0);
     snprintf(devfd, sizeof(devfd), "/dev/fd/%d", ends[0]);
-    int r_nb = syscall(SYS_openat, AT_FDCWD, devfd, O_RDONLY | O_NONBLOCK, 0);
+    int r_nb = (int)syscall(SYS_openat, AT_FDCWD, devfd, O_RDONLY | O_NONBLOCK, 0);
     MAGIC_CHECK(r_nb >= 0);
     pfd.fd = r_nb;
     pfd.events = POLLIN;
@@ -589,7 +712,7 @@ static int check_pipe_reopen_without_partner(void)
     void (*old_sigpipe)(int) = signal(SIGPIPE, SIG_IGN);
     MAGIC_CHECK(old_sigpipe != SIG_ERR);
     snprintf(procfd, sizeof(procfd), "/proc/self/fd/%d", ends[1]);
-    int w_nb = syscall(SYS_openat, AT_FDCWD, procfd, O_WRONLY | O_NONBLOCK, 0);
+    int w_nb = (int)syscall(SYS_openat, AT_FDCWD, procfd, O_WRONLY | O_NONBLOCK, 0);
     MAGIC_CHECK(w_nb >= 0);
     pfd.fd = w_nb;
     pfd.events = POLLOUT;
@@ -603,7 +726,7 @@ static int check_pipe_reopen_without_partner(void)
     MAGIC_CHECK(child >= 0);
     if (child == 0) {
         alarm(2);
-        int w_blk = syscall(SYS_openat, AT_FDCWD, procfd, O_WRONLY, 0);
+        int w_blk = (int)syscall(SYS_openat, AT_FDCWD, procfd, O_WRONLY, 0);
         if (w_blk < 0) _exit(21);
         errno = 0;
         if (write(w_blk, "x", 1) != -1 || errno != EPIPE) _exit(22);
@@ -618,15 +741,15 @@ static int check_pipe_reopen_without_partner(void)
     MAGIC_CHECK(pipe2(ends, 0) == 0);
     MAGIC_CHECK(fstat(ends[0], &orig_st) == 0);
     snprintf(procfd, sizeof(procfd), "/proc/self/fd/%d", ends[0]);
-    int pathfd = syscall(SYS_openat, AT_FDCWD, procfd, O_PATH, 0);
+    int pathfd = (int)syscall(SYS_openat, AT_FDCWD, procfd, O_PATH, 0);
     MAGIC_CHECK(pathfd >= 0);
     MAGIC_CHECK(close(ends[0]) == 0 && close(ends[1]) == 0);
     snprintf(pathlink, sizeof(pathlink), "/proc/self/fd/%d", pathfd);
-    int w_only = syscall(SYS_openat, AT_FDCWD, pathlink, O_WRONLY | O_NONBLOCK, 0);
+    int w_only = (int)syscall(SYS_openat, AT_FDCWD, pathlink, O_WRONLY | O_NONBLOCK, 0);
     MAGIC_CHECK(w_only >= 0);
-    int r_only = syscall(SYS_openat, AT_FDCWD, pathlink, O_RDONLY, 0);
+    int r_only = (int)syscall(SYS_openat, AT_FDCWD, pathlink, O_RDONLY, 0);
     MAGIC_CHECK(r_only >= 0 && write(w_only, "k", 1) == 1 && read(r_only, &byte, 1) == 1 && byte == 'k');
-    int rw_fd = syscall(SYS_openat, AT_FDCWD, pathlink, O_RDWR, 0);
+    int rw_fd = (int)syscall(SYS_openat, AT_FDCWD, pathlink, O_RDWR, 0);
     MAGIC_CHECK(rw_fd >= 0 && fstat(rw_fd, &st) == 0 && S_ISFIFO(st.st_mode) && st.st_ino == orig_st.st_ino);
     MAGIC_CHECK(close(rw_fd) == 0 && close(r_only) == 0 && close(w_only) == 0 && close(pathfd) == 0);
 
@@ -639,7 +762,7 @@ static int check_pipe_reopen_without_partner(void)
     MAGIC_CHECK(poll(&pfd, 1, 0) == 1 && (pfd.revents & POLLHUP) == POLLHUP);
     MAGIC_CHECK(read(ends[0], &byte, 1) == 0);
     snprintf(procfd, sizeof(procfd), "/proc/self/fd/%d", ends[0]);
-    int w_revived = syscall(SYS_openat, AT_FDCWD, procfd, O_WRONLY | O_NONBLOCK, 0);
+    int w_revived = (int)syscall(SYS_openat, AT_FDCWD, procfd, O_WRONLY | O_NONBLOCK, 0);
     MAGIC_CHECK(w_revived >= 0);
     pfd.revents = 0;
     MAGIC_CHECK(poll(&pfd, 1, 0) == 0 && pfd.revents == 0);
@@ -666,7 +789,7 @@ static int check_pipe_reopen_without_partner(void)
     errno = 0;
     MAGIC_CHECK(write(ends[1], "x", 1) == -1 && errno == EPIPE);
     snprintf(procfd, sizeof(procfd), "/proc/self/fd/%d", ends[1]);
-    int r_revived = syscall(SYS_openat, AT_FDCWD, procfd, O_RDONLY | O_NONBLOCK, 0);
+    int r_revived = (int)syscall(SYS_openat, AT_FDCWD, procfd, O_RDONLY | O_NONBLOCK, 0);
     MAGIC_CHECK(r_revived >= 0);
     pfd.revents = 0;
     MAGIC_CHECK(poll(&pfd, 1, 0) == 1 && (pfd.revents & (POLLOUT | POLLERR)) == POLLOUT);
@@ -682,7 +805,7 @@ static int check_pipe_reopen_without_partner(void)
     /* 6. O_RDWR | O_NONBLOCK sole survivor after both original ends close. */
     MAGIC_CHECK(pipe2(ends, 0) == 0);
     snprintf(procfd, sizeof(procfd), "/proc/self/fd/%d", ends[0]);
-    int rw_nb = syscall(SYS_openat, AT_FDCWD, procfd, O_RDWR | O_NONBLOCK, 0);
+    int rw_nb = (int)syscall(SYS_openat, AT_FDCWD, procfd, O_RDWR | O_NONBLOCK, 0);
     MAGIC_CHECK(rw_nb >= 0);
     MAGIC_CHECK(close(ends[0]) == 0 && close(ends[1]) == 0);
     errno = 0;
@@ -695,7 +818,7 @@ static int check_pipe_reopen_without_partner(void)
     int fl = fcntl(rw_nb, F_GETFL);
     MAGIC_CHECK(fl >= 0 && (fl & O_ACCMODE) == O_RDWR && (fl & O_NONBLOCK) == O_NONBLOCK);
     snprintf(procfd, sizeof(procfd), "/proc/self/fd/%d", rw_nb);
-    int r_after_rw = syscall(SYS_openat, AT_FDCWD, procfd, O_RDONLY | O_NONBLOCK, 0);
+    int r_after_rw = (int)syscall(SYS_openat, AT_FDCWD, procfd, O_RDONLY | O_NONBLOCK, 0);
     MAGIC_CHECK(r_after_rw >= 0 && close(rw_nb) == 0);
     pfd.fd = r_after_rw;
     pfd.events = POLLIN;
@@ -707,7 +830,7 @@ static int check_pipe_reopen_without_partner(void)
     MAGIC_CHECK(pipe2(ends, O_NONBLOCK) == 0);
     MAGIC_CHECK(close(ends[1]) == 0);
     snprintf(procfd, sizeof(procfd), "/proc/self/fd/%d", ends[0]);
-    int w_cross = syscall(SYS_openat, AT_FDCWD, procfd, O_WRONLY | O_NONBLOCK, 0);
+    int w_cross = (int)syscall(SYS_openat, AT_FDCWD, procfd, O_WRONLY | O_NONBLOCK, 0);
     MAGIC_CHECK(w_cross >= 0);
     MAGIC_CHECK(write(w_cross, "c", 1) == 1 && read(ends[0], &byte, 1) == 1 && byte == 'c');
     MAGIC_CHECK(close(ends[0]) == 0);
@@ -728,7 +851,7 @@ static int check_pipe_reopen_without_partner(void)
     /* 8. Flag regressions for same-owner anonymous pipe reopen. */
     MAGIC_CHECK(pipe2(ends, O_NONBLOCK) == 0);
     snprintf(procfd, sizeof(procfd), "/proc/self/fd/%d", ends[0]);
-    int w_app = syscall(SYS_openat, AT_FDCWD, procfd, O_WRONLY | O_APPEND, 0);
+    int w_app = (int)syscall(SYS_openat, AT_FDCWD, procfd, O_WRONLY | O_APPEND, 0);
     MAGIC_CHECK(w_app >= 0);
     fl = fcntl(w_app, F_GETFL);
     MAGIC_CHECK(fl >= 0 && (fl & O_APPEND) == O_APPEND && (fl & O_ACCMODE) == O_WRONLY);
@@ -743,7 +866,7 @@ static int check_pipe_reopen_without_partner(void)
     errno = 0;
     MAGIC_CHECK(syscall(SYS_openat, AT_FDCWD, procfd, O_WRONLY | O_DIRECT, 0) == -1 &&
                 errno == EINVAL);
-    int r_trunc = syscall(SYS_openat, AT_FDCWD, procfd, O_RDONLY | O_TRUNC, 0);
+    int r_trunc = (int)syscall(SYS_openat, AT_FDCWD, procfd, O_RDONLY | O_TRUNC, 0);
     MAGIC_CHECK(r_trunc >= 0 && close(r_trunc) == 0);
     /* Pass raw kernel access-mode bits 3 directly: musl O_ACCMODE includes O_PATH. */
     errno = 0;
@@ -757,9 +880,9 @@ static int check_pipe_reopen_without_partner(void)
     errno = 0;
     MAGIC_CHECK(syscall(SYS_openat, AT_FDCWD, procfd, O_RDONLY | O_DIRECTORY, 0) == -1 &&
                 errno == ENOTDIR);
-    int r_coe = syscall(SYS_openat, AT_FDCWD, procfd, O_RDONLY | O_CLOEXEC, 0);
+    int r_coe = (int)syscall(SYS_openat, AT_FDCWD, procfd, O_RDONLY | O_CLOEXEC, 0);
     MAGIC_CHECK(r_coe >= 0 && fcntl(r_coe, F_GETFD) == FD_CLOEXEC && close(r_coe) == 0);
-    int r_nocoe = syscall(SYS_openat, AT_FDCWD, procfd, O_RDONLY, 0);
+    int r_nocoe = (int)syscall(SYS_openat, AT_FDCWD, procfd, O_RDONLY, 0);
     MAGIC_CHECK(r_nocoe >= 0 && fcntl(r_nocoe, F_GETFD) == 0 && close(r_nocoe) == 0);
     MAGIC_CHECK(close(ends[0]) == 0 && close(ends[1]) == 0);
 
@@ -778,7 +901,7 @@ static int check_pipe_reopen_dac(const char *path)
                 errno == EACCES);
     MAGIC_CHECK(syscall(SYS_openat, AT_FDCWD, path, 3 | O_NONBLOCK, 0) == -1 &&
                 errno == EACCES);
-    int fd = syscall(SYS_openat, AT_FDCWD, path, O_PATH, 0);
+    int fd = (int)syscall(SYS_openat, AT_FDCWD, path, O_PATH, 0);
     MAGIC_CHECK(fd >= 0 && close(fd) == 0);
     return 0;
 }
@@ -797,10 +920,10 @@ static int check_magic_pipe(void)
     MAGIC_CHECK(readlink_to(path, text, sizeof(text)) == 0 && !strncmp(text, "pipe:[", 6));
     snprintf(nested, sizeof(nested), "%s/child", path);
     MAGIC_CHECK(syscall(SYS_openat, AT_FDCWD, nested, O_PATH, 0) == -1 && errno == ENOTDIR);
-    int reader = syscall(SYS_openat, AT_FDCWD, path, O_RDONLY | O_NONBLOCK, 0);
+    int reader = (int)syscall(SYS_openat, AT_FDCWD, path, O_RDONLY | O_NONBLOCK, 0);
     MAGIC_CHECK(reader >= 0 && write(ends[1], "x", 1) == 1);
     MAGIC_CHECK(read(reader, &byte, 1) == 1 && byte == 'x' && close(reader) == 0);
-    int pathfd = syscall(SYS_openat, AT_FDCWD, path, O_PATH, 0);
+    int pathfd = (int)syscall(SYS_openat, AT_FDCWD, path, O_PATH, 0);
     MAGIC_CHECK(pathfd >= 0 && write(pathfd, "x", 1) == -1 && errno == EBADF);
     struct stat before, after;
     MAGIC_CHECK(fstat(ends[0], &before) == 0 && fstat(pathfd, &after) == 0);
@@ -812,7 +935,7 @@ static int check_magic_pipe(void)
     MAGIC_CHECK(fstatat(AT_FDCWD, path, &link_stat, AT_SYMLINK_NOFOLLOW) == 0 &&
                 S_ISLNK(link_stat.st_mode));
     MAGIC_CHECK(syscall(SYS_faccessat, AT_FDCWD, path, F_OK) == 0);
-    int linkfd = syscall(SYS_openat, AT_FDCWD, path, O_PATH | O_NOFOLLOW, 0);
+    int linkfd = (int)syscall(SYS_openat, AT_FDCWD, path, O_PATH | O_NOFOLLOW, 0);
     MAGIC_CHECK(linkfd >= 0 && fstat(linkfd, &after) == 0 && S_ISLNK(after.st_mode) &&
                 after.st_ino == link_stat.st_ino && close(linkfd) == 0);
     pid_t child = fork();
@@ -833,7 +956,7 @@ static int check_magic_pipe(void)
     close(pathfd);
     close(ends[0]);
 #ifdef SYS_eventfd2
-    int event = syscall(SYS_eventfd2, 0, 0);
+    int event = (int)syscall(SYS_eventfd2, 0, 0);
     MAGIC_CHECK(event >= 0);
     snprintf(path, sizeof(path), "/proc/self/fd/%d", event);
     MAGIC_CHECK(lstat(path, &after) == 0 && S_ISLNK(after.st_mode));
@@ -922,47 +1045,62 @@ static int check_live_proc_inodes(void)
 
 static int check_unix_magic_paths(void)
 {
-    char tmp[] = "/tmp/proc-unix-XXXXXX";
-    MAGIC_CHECK(mkdtemp(tmp) != NULL);
-    int cwd = open(".", O_RDONLY | O_DIRECTORY);
-    int dir = open(tmp, O_RDONLY | O_DIRECTORY);
-    MAGIC_CHECK(cwd >= 0 && dir >= 0 && fchdir(dir) == 0);
+    char tmp[PATH_MAX];
+    int failed = 1, created = 0, cwd = -1, dir = -1, entered = 0;
+    int listener = -1, client = -1, accepted = -1, receiver = -1, sender = -1;
+    int stream_bound = 0, dgram_bound = 0;
+    FIXTURE_CHECK(test_workspace_path(tmp, sizeof(tmp), "proc-unix-XXXXXX") == 0);
+    FIXTURE_CHECK((created = mkdtemp(tmp) != NULL));
+    cwd = open(".", O_RDONLY | O_DIRECTORY);
+    dir = open(tmp, O_RDONLY | O_DIRECTORY);
+    FIXTURE_CHECK(cwd >= 0 && dir >= 0 && (entered = fchdir(dir) == 0));
     struct sockaddr_un stream = {.sun_family = AF_UNIX, .sun_path = "/proc/self/cwd/stream"};
     struct sockaddr_un peer = {.sun_family = AF_UNIX};
     snprintf(peer.sun_path, sizeof(peer.sun_path), "/proc/self/fd/%d/stream", dir);
-    int listener = socket(AF_UNIX, SOCK_STREAM, 0);
-    int client = socket(AF_UNIX, SOCK_STREAM, 0);
-    MAGIC_CHECK(listener >= 0 && client >= 0);
+    listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    client = socket(AF_UNIX, SOCK_STREAM, 0);
+    FIXTURE_CHECK(listener >= 0 && client >= 0);
     mode_t mask = umask(0027);
-    MAGIC_CHECK(bind(listener, (struct sockaddr *)&stream, sizeof(stream)) == 0);
+    stream_bound = bind(listener, (struct sockaddr *)&stream, sizeof(stream)) == 0;
     umask(mask);
+    FIXTURE_CHECK(stream_bound);
     struct stat st;
-    MAGIC_CHECK(stat("stream", &st) == 0 && S_ISSOCK(st.st_mode) &&
+    FIXTURE_CHECK(stat("stream", &st) == 0 && S_ISSOCK(st.st_mode) &&
                 (st.st_mode & 0777) == 0750 && st.st_uid == geteuid() && st.st_gid == getegid());
-    MAGIC_CHECK(listen(listener, 1) == 0 && connect(client, (struct sockaddr *)&peer, sizeof(peer)) == 0);
-    int accepted = accept4(listener, NULL, NULL, SOCK_NONBLOCK);
+    FIXTURE_CHECK(listen(listener, 1) == 0 && connect(client, (struct sockaddr *)&peer, sizeof(peer)) == 0);
+    accepted = accept4(listener, NULL, NULL, SOCK_NONBLOCK);
     char byte;
-    MAGIC_CHECK(accepted >= 0 && write(client, "s", 1) == 1);
-    MAGIC_CHECK(read(accepted, &byte, 1) == 1 && byte == 's');
-    close(accepted);
-    close(client);
-    close(listener);
-    MAGIC_CHECK(unlink("stream") == 0);
+    FIXTURE_CHECK(accepted >= 0 && write(client, "s", 1) == 1);
+    FIXTURE_CHECK(read(accepted, &byte, 1) == 1 && byte == 's');
+    FIXTURE_CHECK(close_owned(&accepted) == 0);
+    FIXTURE_CHECK(close_owned(&client) == 0);
+    FIXTURE_CHECK(close_owned(&listener) == 0);
+    FIXTURE_CHECK(unlink("stream") == 0);
+    stream_bound = 0;
 
     struct sockaddr_un dgram = {.sun_family = AF_UNIX, .sun_path = "/proc/self/cwd/dgram"};
-    snprintf(peer.sun_path, sizeof(peer.sun_path), "/proc/self/root%s/dgram", tmp);
-    int receiver = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0);
-    int sender = socket(AF_UNIX, SOCK_DGRAM, 0);
-    MAGIC_CHECK(receiver >= 0 && sender >= 0);
-    MAGIC_CHECK(bind(receiver, (struct sockaddr *)&dgram, sizeof(dgram)) == 0);
-    MAGIC_CHECK(sendto(sender, "d", 1, 0, (struct sockaddr *)&peer, sizeof(peer)) == 1);
-    MAGIC_CHECK(recv(receiver, &byte, 1, 0) == 1 && byte == 'd');
-    close(sender);
-    close(receiver);
-    MAGIC_CHECK(unlink("dgram") == 0 && fchdir(cwd) == 0 && rmdir(tmp) == 0);
-    close(dir);
-    close(cwd);
-    return 0;
+    int len = snprintf(peer.sun_path, sizeof(peer.sun_path), "/proc/self/root%s/dgram", tmp);
+    FIXTURE_CHECK(len > 0 && (size_t)len < sizeof(peer.sun_path));
+    receiver = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    sender = socket(AF_UNIX, SOCK_DGRAM, 0);
+    FIXTURE_CHECK(receiver >= 0 && sender >= 0);
+    FIXTURE_CHECK((dgram_bound = bind(receiver, (struct sockaddr *)&dgram, sizeof(dgram)) == 0));
+    FIXTURE_CHECK(sendto(sender, "d", 1, 0, (struct sockaddr *)&peer, sizeof(peer)) == 1);
+    FIXTURE_CHECK(recv(receiver, &byte, 1, 0) == 1 && byte == 'd');
+    failed = 0;
+cleanup:
+    fixture_release(close_owned(&sender), "close datagram sender", &failed);
+    fixture_release(close_owned(&receiver), "close datagram receiver", &failed);
+    if (dgram_bound) fixture_release(unlinkat(dir, "dgram", 0), "remove datagram socket", &failed);
+    fixture_release(close_owned(&accepted), "close accepted stream", &failed);
+    fixture_release(close_owned(&client), "close stream client", &failed);
+    fixture_release(close_owned(&listener), "close stream listener", &failed);
+    if (stream_bound) fixture_release(unlinkat(dir, "stream", 0), "remove stream socket", &failed);
+    if (entered) fixture_release(fchdir(cwd), "restore cwd after socket fixture", &failed);
+    fixture_release(close_owned(&dir), "close socket fixture directory", &failed);
+    fixture_release(close_owned(&cwd), "close saved cwd", &failed);
+    if (created) fixture_release(rmdir(tmp), "remove socket fixture", &failed);
+    return failed;
 }
 
 static int check_proc_continuation(void)
@@ -1014,6 +1152,7 @@ static int check_proc_continuation(void)
 
 int main(void)
 {
+    TEST_START("test-proc-root-cwd");
     char buf[PATH_MAX];
     char cwd[PATH_MAX];
 
@@ -1073,15 +1212,19 @@ int main(void)
     }
     printf("INFO: after chdir(/), /proc/self/cwd -> /\n");
 
-    if (check_magic_target_identity() || check_proc_continuation()) return 1;
+    if (check_magic_target_identity() || check_proc_continuation())
+        return __cleanup_failure ? STARRY_TEST_STATUS_CLEANUP_FAILED : STARRY_TEST_STATUS_FAIL;
     int failed = check_hardlink_path_identity();
     failed |= check_magic_pipe();
     failed |= check_proc_links_and_permissions();
     failed |= check_live_proc_inodes();
     printf("INFO: checking AF_UNIX magic-link paths\n");
     failed |= check_unix_magic_paths();
-    if (failed) return 1;
-    if (test_chroot_cwd() != 0) return 1;
+    if (failed || __cleanup_failure)
+        return __cleanup_failure ? STARRY_TEST_STATUS_CLEANUP_FAILED : STARRY_TEST_STATUS_FAIL;
+    failed = test_chroot_cwd();
+    if (failed || __cleanup_failure)
+        return __cleanup_failure ? STARRY_TEST_STATUS_CLEANUP_FAILED : STARRY_TEST_STATUS_FAIL;
     printf("TEST_PROC_ROOT_CWD_PASSED\n");
     return 0;
 }

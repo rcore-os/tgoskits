@@ -4,7 +4,8 @@
 
 use alloc::{borrow::Cow, sync::Arc};
 
-use ax_memory_addr::PhysAddrRange;
+use ax_memory_addr::{PhysAddrRange, VirtAddr};
+use ax_runtime::hal::mem::virt_to_phys;
 use axpoll::{IoEvents, Pollable};
 use sg2002_tpu::ion::IonBuffer;
 
@@ -24,14 +25,6 @@ impl IonBufferFile {
     /// 创建新的 Ion Buffer 文件
     pub fn new(buffer: Arc<IonBuffer>) -> Self {
         Self { buffer }
-    }
-
-    /// 获取物理地址范围
-    pub fn phys_range(&self) -> PhysAddrRange {
-        PhysAddrRange::from_start_size(
-            ax_memory_addr::PhysAddr::from(self.buffer.dma_addr().as_u64() as usize),
-            self.buffer.size,
-        )
     }
 
     /// 获取底层缓冲区的强引用
@@ -86,14 +79,24 @@ impl FileLike for IonBufferFile {
         Cow::Borrowed("/dev/ion_buffer")
     }
 
-    fn shared_mapping(&self, _offset: u64, _length: u64) -> StarryResult<Option<SharedMapping>> {
-        Ok(Some(SharedMapping::linear(
-            self.phys_range(),
-            None,
-            crate::mm::OffsetMode::Bytes,
-            true,
-        )))
+    fn shared_mapping(&self, _offset: u64, length: u64) -> StarryResult<Option<SharedMapping>> {
+        if length > self.buffer.mapped_len() as u64 {
+            return Err(StarryError::InvalidInput);
+        }
+        Ok(Some(ion_mapping(self.buffer.clone())))
     }
+}
+
+/// Both the fd and the device handle already select the buffer. Keep the
+/// allocation alive independently of the fd and the handle registry.
+pub(crate) fn ion_mapping(buffer: Arc<IonBuffer>) -> SharedMapping {
+    let start = virt_to_phys(VirtAddr::from(buffer.cpu_ptr().as_ptr() as usize));
+    SharedMapping::linear(
+        PhysAddrRange::from_start_size(start, buffer.mapped_len()),
+        Some(buffer),
+        crate::mm::OffsetMode::Resolved,
+        true,
+    )
 }
 
 impl Drop for IonBufferFile {

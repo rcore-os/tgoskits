@@ -40,6 +40,7 @@ fn with_resident_ext4(test: impl FnOnce(Location)) {
             data,
             "resident-image".into(),
             BlockFilesystemType::new("ext4"),
+            alloc::sync::Arc::new(ax_block::VolumeAccess::ReadWrite),
             false,
         )
         .unwrap();

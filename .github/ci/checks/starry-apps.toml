@@ -6,6 +6,14 @@ group = "Starry Apps"
 apk_region = "us"
 
 [[check]]
+id = "test-linux-perf-download"
+name = "linux-perf board init download recovery"
+runner = "qcs"
+timeout_minutes = 10
+events = ["schedule"]
+command = "python3 apps/starry/linux-perf/test-download.py"
+
+[[check]]
 id = "starry-apps-clippy-all"
 name = "Workspace · Full Clippy"
 cache_key = "starry-apps-clippy-all"

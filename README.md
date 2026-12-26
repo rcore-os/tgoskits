@@ -1,6 +1,6 @@
 <h1 align="center">TGOSKits</h1>
 
-<p align="center">An integrated Rust workspace for operating system and virtualization development</p>
+<p align="center">A Rust workspace for ArceOS, StarryOS and Axvisor</p>
 
 <div align="center">
 
@@ -11,21 +11,98 @@
 
 </div>
 
-English | [中文](README_CN.md)
+English | [中文](README_CN.md) · [Website](https://rcore-os.cn/tgoskits/) · [Overview](https://rcore-os.cn/tgoskits/docs/introduction/overview)
 
-## Quick start
+## 1. Quick start
 
-For Studio, remote workspaces, test discovery, experiment configuration, QEMU runs, or physical-board tests, use the `hardware-adaptation` skill and describe the target system, architecture, board, and acceptance goal. You can also open the [AI Agent guide](https://rcore-os.cn/tgoskits/agent) and copy its prompt.
+Boot StarryOS in QEMU and explore its interactive shell. No board is required. Clone the repository on a Linux development machine, or open the root of an existing checkout.
 
-## 1. Introduction
+```bash
+git clone https://github.com/rcore-os/tgoskits.git
+cd tgoskits
+```
 
-TGOSKits is an integrated repository for operating system and virtualization development. It brings together ArceOS, StarryOS, Axvisor, shared components, platform crates, and driver infrastructure in one workspace. A unified `cargo xtask` entry point is used for build, run, debug, and test workflows, making the repository suitable for component development, cross-system integration, and system-level validation.
+### 1.1 Run with Studio
 
-Project site: [https://rcore-os.cn/tgoskits/](https://rcore-os.cn/tgoskits/). To understand the project scope and system relationships, start from the [TGOSKits documentation](https://rcore-os.cn/tgoskits/docs/introduction).
+Open the repository in a coding assistant that supports project skills. The [Studio skill](.agents/skills/studio/SKILL.md) is included. **Send this line in chat.**
 
-## 2. Repository
+```text
+$studio Run StarryOS
+```
 
-TGOSKits brings multiple standalone subprojects into the root repository through Git Subtree and provides unified entry points for building, running, testing, and documentation. The main directories are:
+The assistant prepares an experiment and boots StarryOS. If asked, specify your browser’s operating system, shell and SSH destination. Paste the returned command into **a terminal on the computer running your browser**. Open the active experiment on the Studio overview. When you see `root@starry:~#`, select **Take control** (接管输入). Refreshing or closing the page leaves the guest running. Select **Stop** (停止) to end the session.
+
+To prepare an experiment without starting QEMU, ask `$studio Configure StarryOS`. Select **Run** in Experiments when ready. You can also request a development task such as `$studio Develop an RK3588 Ethernet driver`. See the [Studio quick start](https://rcore-os.cn/tgoskits/agent) and [connection guide](tools/hardware-kit/README.md).
+
+### 1.2 Run in a terminal
+
+With the [toolchain and x86_64 QEMU](https://rcore-os.cn/tgoskits/docs/quickstart/overview) installed, run these commands from the repository root. The first updates the workspace’s default build configuration. The second boots StarryOS into its shell.
+
+```bash
+cargo xtask starry defconfig qemu-x86_64
+cargo xtask starry qemu
+```
+
+To run the automated Rust Hello World test, use `cargo xtask starry app qemu -t qemu/rust-hello --arch x86_64`. This test checks the output and exits.
+
+## 2. Development environment
+
+ArceOS, StarryOS and Axvisor share the `cargo xtask` commands for builds, QEMU runs and tests. The first Studio installation also requires Python 3, Node.js (24 recommended) and npm.
+
+### 2.1 Environment Setup
+
+The project container includes Rust, QEMU and cross-compilation tools. Start it from the repository root, then run the `defconfig` and `qemu` commands above inside the container.
+
+```bash
+docker pull ghcr.io/rcore-os/tgoskits-container:latest
+docker run -it --rm \
+  -v "$(pwd)":/workspace \
+  -w /workspace \
+  ghcr.io/rcore-os/tgoskits-container:latest
+```
+
+If you do not use the container, prepare at least Rust, basic build tools, and common QEMU packages. The recommended QEMU version is 11.1.1, matching the container and CI environment; distribution packages are usually enough for quick trials, but switch to the container if a target is missing or behavior differs. On Ubuntu, install the host tools with the following commands.
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+sudo apt update
+sudo apt install -y cmake make ninja-build pkg-config e2fsprogs fakeroot
+sudo apt install -y qemu-system-arm qemu-system-riscv64 qemu-system-x86
+cargo install cargo-binutils
+```
+
+See [quick start overview](https://rcore-os.cn/tgoskits/docs/quickstart/overview) and [container images](https://rcore-os.cn/tgoskits/docs/ci/publishing/containers) for the full environment guide.
+
+### 2.2 QEMU Verification
+
+First confirm that common QEMU commands are available, preferably matching QEMU 11.1.1 from the container and CI environment.
+
+```bash
+qemu-system-riscv64 --version
+qemu-system-aarch64 --version
+qemu-system-x86_64 --version
+qemu-system-loongarch64 --version
+```
+
+Run the following commands from the repository root to boot each system on AArch64 QEMU.
+
+```bash
+# ArceOS: run the default Hello World
+cargo xtask arceos qemu --arch aarch64
+
+# StarryOS: prepare rootfs before the first run
+cargo xtask starry rootfs --arch aarch64
+cargo xtask starry qemu --arch aarch64
+
+# Axvisor: run a Hypervisor QEMU scenario
+cargo xtask axvisor qemu --arch aarch64
+```
+
+For an interactive ArceOS shell, pass `--package arceos-shell`. For more systems, architecture combinations, and QEMU options, see the [quick start overview](https://rcore-os.cn/tgoskits/docs/quickstart/overview) and the [command reference](https://rcore-os.cn/tgoskits/docs/build/commands).
+
+## 3. Repository
+
+TGOSKits brings multiple standalone subprojects into the root repository through Git Subtree and provides unified entry points for building, running, testing, and documentation. The directories group code by system, component and tool.
 
 ```text
 tgoskits/
@@ -53,65 +130,9 @@ tgoskits/
 
 For subtree synchronization, component layering, and development conventions, see [repository structure and collaboration](https://rcore-os.cn/tgoskits/docs/contributing/repo) and the [architecture overview](https://rcore-os.cn/tgoskits/docs/architecture/overview).
 
-## 3. Quick Experience
-
-### 3.1 Environment Setup
-
-For a first run, the recommended path is to use the project container image. It already includes the Rust toolchain, QEMU, and common cross-compilation dependencies, matching the CI environment:
-
-```bash
-git clone https://github.com/rcore-os/tgoskits.git
-cd tgoskits
-
-docker pull ghcr.io/rcore-os/tgoskits-container:latest
-docker run -it --rm \
-  -v "$(pwd)":/workspace \
-  -w /workspace \
-  ghcr.io/rcore-os/tgoskits-container:latest
-```
-
-If you do not use the container, prepare at least Rust, basic build tools, and common QEMU packages. The recommended QEMU version is 11.1.1, matching the container and CI environment; distribution packages are usually enough for quick trials, but switch to the container if a target is missing or behavior differs:
-
-```bash
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-sudo apt update
-sudo apt install -y cmake make ninja-build pkg-config e2fsprogs fakeroot
-sudo apt install -y qemu-system-arm qemu-system-riscv64 qemu-system-x86
-cargo install cargo-binutils
-```
-
-See [quick start overview](https://rcore-os.cn/tgoskits/docs/quickstart/overview) and [CI and container images](https://rcore-os.cn/tgoskits/docs/build/ci) for the full environment guide.
-
-### 3.2 QEMU Verification
-
-First confirm that common QEMU commands are available, preferably matching QEMU 11.1.1 from the container and CI environment:
-
-```bash
-qemu-system-riscv64 --version
-qemu-system-aarch64 --version
-qemu-system-x86_64 --version
-qemu-system-loongarch64 --version
-```
-
-Then use the unified `cargo xtask` entry point to run the three system paths:
-
-```bash
-# ArceOS: run the default Hello World
-cargo xtask arceos qemu --arch aarch64
-
-# StarryOS: prepare rootfs before the first run
-cargo xtask starry rootfs --arch aarch64
-cargo xtask starry qemu --arch aarch64
-
-# Axvisor: run a Hypervisor QEMU scenario
-cargo xtask axvisor qemu --arch aarch64
-```
-
-If you only want the shortest path to a successful run, start with the default ArceOS Hello World app. Pass `--package arceos-shell` when you specifically need the interactive Shell. For more systems, architecture combinations, and QEMU options, see the [quick start overview](https://rcore-os.cn/tgoskits/docs/quickstart/overview) and the [command reference](https://rcore-os.cn/tgoskits/docs/build/commands).
-
 ## 4. Contributing
 
-Contributions through issues and pull requests should follow these rules:
+The scope of your change determines whether to open an issue before submitting a pull request.
 
 1. Open a PR directly for a small, clearly scoped bug fix. If you only want to report a bug, open an issue. For a larger fix or a new feature, discuss and agree on the approach in an issue before implementing it or opening a PR.
 2. Develop from `dev`.

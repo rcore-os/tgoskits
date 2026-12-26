@@ -1,6 +1,6 @@
 use ax_plat::console::{
-    ConsoleDeviceIdError, ConsoleDeviceIdResult, ConsoleHandoffError, ConsoleHandoffResult,
-    ConsoleIf, ConsoleIrqEvent, SerialAddress,
+    ConsoleDeviceIdResult, ConsoleHandoffError, ConsoleHandoffResult, ConsoleIf, ConsoleIrqEvent,
+    SerialAddress,
 };
 
 #[cfg(target_arch = "x86_64")]
@@ -51,13 +51,7 @@ impl ConsoleIf for ConsoleIfImpl {
     }
 
     fn device_id() -> ConsoleDeviceIdResult {
-        somehal::console_device_id().map_err(|err| match err {
-            somehal::ConsoleDeviceIdError::NotSpecified => ConsoleDeviceIdError::NotSpecified,
-            somehal::ConsoleDeviceIdError::NoHardwareDevice => {
-                ConsoleDeviceIdError::NoHardwareDevice
-            }
-            somehal::ConsoleDeviceIdError::DeviceNotFound => ConsoleDeviceIdError::DeviceNotFound,
-        })
+        somehal::console_device_id()
     }
 
     fn early_serial_address() -> Option<SerialAddress> {

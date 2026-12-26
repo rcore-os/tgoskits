@@ -1,6 +1,7 @@
 //! [ArceOS](https://github.com/arceos-org/arceos) memory management module.
 
 #![no_std]
+#![feature(allocator_ext)]
 
 #[macro_use]
 extern crate log;
@@ -10,8 +11,13 @@ extern crate std;
 
 mod aspace;
 mod backend;
+mod dma_memory;
 mod error;
 mod kernel_alloc;
+mod nc_extent;
+mod nc_pool;
+mod nc_provider;
+mod shared_buffer;
 mod tlb;
 
 use ax_hal::{
@@ -24,13 +30,22 @@ use ax_sync::RawSpinLock;
 
 #[cfg(feature = "copy")]
 pub use self::aspace::RootEntryShare;
+#[cfg(target_arch = "aarch64")]
+pub use self::dma_memory::LoanablePages;
 pub use self::{
     aspace::AddrSpace,
+    dma_memory::{NonCacheablePages, NonCacheableStats, non_cacheable_stats},
     error::{MmError, MmResult},
     kernel_alloc::{
         KernelVirtualAllocation, KernelVirtualAllocationLayout, KernelVirtualQuarantineRetry,
         KernelVirtualReleaseError, retry_kernel_virtual_quarantines,
     },
+    nc_pool::NonCacheableAllocation,
+    nc_provider::{
+        NonCacheableAllocationProvider, NonCacheableMemoryCapability, allocate_non_cacheable,
+        install_non_cacheable_allocation_provider,
+    },
+    shared_buffer::{CpuSyncPhase, SharedBuffer},
 };
 
 static KERNEL_ASPACE: LazyInit<RawSpinLock<AddrSpace>> = LazyInit::new();
@@ -53,6 +68,23 @@ fn reg_flag_to_map_flag(f: MemRegionFlags) -> MappingFlags {
         ret |= MappingFlags::UNCACHED;
     }
     ret
+}
+
+/// Largest block descriptor allowed for one boot direct-map region.
+///
+/// Allocatable RAM on the AArch64 4 KiB granule must stay mappable at 2 MiB
+/// granularity. A 1 GiB root leaf could not be replaced through a shared
+/// child table on Sv39. Keep the same 2 MiB ceiling on MAE platforms.
+fn boot_direct_map_max_leaf_size(flags: MemRegionFlags) -> Option<usize> {
+    let supports_conversion = cfg!(target_arch = "aarch64")
+        || (cfg!(target_arch = "riscv64") && ax_hal::mem::has_dma_cache_maintenance());
+    if supports_conversion
+        && flags.intersects(MemRegionFlags::FREE | MemRegionFlags::RECLAIMABLE)
+        && <ax_hal::paging::ArchPagingMeta as ax_hal::paging::TableMeta>::PAGE_SIZE == PAGE_SIZE_4K
+    {
+        return Some(ax_memory_addr::PAGE_SIZE_2M);
+    }
+    None
 }
 
 #[cfg(feature = "copy")]
@@ -93,7 +125,13 @@ pub fn new_kernel_aspace() -> MmResult<AddrSpace> {
         // inserted into this address space because their low VA bits can alias
         // real page-table mappings such as vmap.
         if aspace.contains_range(vaddr, size) {
-            aspace.map_boot_linear(vaddr, start, size, reg_flag_to_map_flag(r.flags))?;
+            aspace.map_boot_linear(
+                vaddr,
+                start,
+                size,
+                reg_flag_to_map_flag(r.flags),
+                boot_direct_map_max_leaf_size(r.flags),
+            )?;
         }
     }
     aspace
@@ -124,8 +162,31 @@ pub fn kernel_aspace() -> &'static RawSpinLock<AddrSpace> {
     &KERNEL_ASPACE
 }
 
+/// Returns whether the global kernel address space has been initialized.
+///
+/// The direct-map attribute switch has to know this before it takes the lock,
+/// because locking an uninitialized [`LazyInit`] panics.
+pub(crate) fn kernel_aspace_initialized() -> bool {
+    KERNEL_ASPACE.is_inited()
+}
+
 fn kernel_page_table_root() -> PhysAddr {
     KERNEL_ASPACE.lock_irqsave().page_table_root()
+}
+
+/// Switches this CPU to the global kernel root and invalidates local translations.
+///
+/// # Safety
+/// The kernel address space must be initialized. The caller must exclude
+/// context switches and ensure all live code, stack and data remain mapped
+/// across the switch, including until the local invalidation completes.
+unsafe fn install_kernel_page_table() {
+    let root = kernel_page_table_root();
+    // SAFETY: the global address space retains the root for the kernel's
+    // lifetime. The caller keeps the execution mappings valid across the
+    // switch, and the local flush removes translations from the previous root.
+    unsafe { ax_hal::KernelMmu::write_kernel_page_table(root) };
+    ax_hal::KernelMmu::flush_tlb(None);
 }
 
 /// Initializes virtual memory management.
@@ -138,18 +199,16 @@ pub fn init_memory_management() {
     let kernel_aspace = new_kernel_aspace().expect("failed to initialize kernel address space");
     debug!("kernel address space init OK: {kernel_aspace:#x?}");
     KERNEL_ASPACE.init_once(RawSpinLock::new(kernel_aspace));
-    unsafe {
-        ax_hal::KernelMmu::write_kernel_page_table(kernel_page_table_root());
-        ax_hal::KernelMmu::flush_tlb(None);
-    }
+    // SAFETY: before scheduler startup, the new kernel address space retains
+    // the boot mappings needed by the primary CPU, including its stack.
+    unsafe { install_kernel_page_table() };
 }
 
 /// Initializes kernel paging for secondary CPUs.
 pub fn init_memory_management_secondary() {
-    unsafe {
-        ax_hal::KernelMmu::write_kernel_page_table(kernel_page_table_root());
-        ax_hal::KernelMmu::flush_tlb(None);
-    }
+    // SAFETY: the primary published the kernel mappings before starting this
+    // CPU. Its boot stack and kernel code are mapped before scheduling starts.
+    unsafe { install_kernel_page_table() };
 }
 
 /// Maps a physical memory region to virtual address space for device access.

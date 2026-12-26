@@ -261,7 +261,7 @@ pub fn sys_capset(
 
     let adds_permitted = permitted & !old.cap_permitted;
     let adds_inheritable = inheritable & !old.cap_inheritable;
-    let may_expand = old.has_cap_setpcap();
+    let may_expand = old.has_local_cap_setpcap();
     if adds_permitted != 0 {
         return Err(StarryError::OperationNotPermitted);
     }
@@ -278,7 +278,7 @@ pub fn sys_capset(
     new.cap_permitted = permitted;
     new.cap_inheritable = inheritable;
     new.sanitize_capabilities();
-    thread.set_cred(new);
+    thread.set_thread_cred(new);
     Ok(0)
 }
 
@@ -445,6 +445,16 @@ pub fn sys_prctl(
     debug!("sys_prctl <= option: {option}, args: {arg2}, {arg3}, {arg4}, {arg5}");
 
     match option {
+        PR_GET_TIMERSLACK => {
+            let scheduling = current.as_thread().scheduling_state();
+            return Ok(scheduling.timer_slack_ns().min(usize::MAX as u64) as isize);
+        }
+        PR_SET_TIMERSLACK => {
+            current
+                .as_thread()
+                .scheduling_state()
+                .set_timer_slack_ns(arg2, current.base_policy());
+        }
         PR_SET_NAME => {
             let mut name = [0u8; 15];
             let mut user_name = VmBytes::new(current, arg2 as *const u8, name.len());
@@ -523,7 +533,7 @@ pub fn sys_prctl(
             let thread_ref = current;
             let thread = thread_ref.as_thread();
             let old = thread.cred();
-            if !old.has_cap_setpcap() {
+            if !old.has_local_cap_setpcap() {
                 return Err(StarryError::OperationNotPermitted);
             }
             let bit = cap_bit(arg2 as u32)?;
@@ -531,7 +541,7 @@ pub fn sys_prctl(
             new.cap_bounding &= !bit;
             new.cap_ambient &= !bit;
             new.sanitize_capabilities();
-            thread.set_cred(new);
+            thread.set_thread_cred(new);
         }
         PR_CAP_AMBIENT => {
             // Manage the ambient capability set.  Ambient capabilities are
@@ -561,7 +571,7 @@ pub fn sys_prctl(
                     let mut new = (*old).clone();
                     new.cap_ambient |= bit;
                     new.sanitize_capabilities();
-                    thread.set_cred(new);
+                    thread.set_thread_cred(new);
                 }
                 PR_CAP_AMBIENT_LOWER => {
                     if arg3 > CAP_LAST_CAP as usize || arg4 != 0 || arg5 != 0 {
@@ -570,7 +580,7 @@ pub fn sys_prctl(
                     let bit = cap_bit(arg3 as u32)?;
                     let mut new = (*old).clone();
                     new.cap_ambient &= !bit;
-                    thread.set_cred(new);
+                    thread.set_thread_cred(new);
                 }
                 PR_CAP_AMBIENT_CLEAR_ALL => {
                     if arg3 != 0 || arg4 != 0 || arg5 != 0 {
@@ -578,7 +588,7 @@ pub fn sys_prctl(
                     }
                     let mut new = (*old).clone();
                     new.cap_ambient = 0;
-                    thread.set_cred(new);
+                    thread.set_thread_cred(new);
                 }
                 _ => return Err(StarryError::InvalidInput),
             }
@@ -595,7 +605,7 @@ pub fn sys_prctl(
 
             let thread = current.as_thread();
             let old = thread.cred();
-            if !old.has_cap_setpcap() {
+            if !old.has_local_cap_setpcap() {
                 return Err(StarryError::OperationNotPermitted);
             }
 
@@ -608,7 +618,7 @@ pub fn sys_prctl(
 
             let mut new = (*old).clone();
             new.securebits = requested;
-            thread.set_cred(new);
+            thread.set_thread_cred(new);
         }
         PR_GET_DUMPABLE => {
             // man 2 prctl PR_GET_DUMPABLE: returns current dumpable value
@@ -759,8 +769,6 @@ fn mempolicy_validation_rules_hold_for_test() -> bool {
 
 #[cfg(all(test, not(axtest)))]
 fn capability_data_conversion_rules_hold_for_test() -> bool {
-    use alloc::sync::Arc;
-
     // cap_bit: rejects out-of-range cap numbers, returns the correct bit otherwise.
     matches!(cap_bit(0), Ok(value) if value == 1u64 << 0)
         && matches!(cap_bit(1), Ok(value) if value == 1u64 << 1)
@@ -785,7 +793,7 @@ fn capability_data_conversion_rules_hold_for_test() -> bool {
         // cap_data_from_cred: round-trips Cred capability fields into u32 pairs.
         && {
             let mut cred = Cred::root();
-            cred.groups = Arc::from([].as_slice());
+            cred.groups = alloc::sync::Arc::from([].as_slice());
             cred.cap_inheritable = 0x1234_5678_9abc_def0;
             cred.cap_permitted = 0xfedc_ba98_7654_3210;
             cred.cap_effective = 0x0fed_cba9_8765_4321;

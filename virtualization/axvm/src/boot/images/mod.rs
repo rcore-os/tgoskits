@@ -336,8 +336,9 @@ mod tests {
         let ram = [VMMemoryRegion {
             gpa: 0x1000.into(),
             hva: 0.into(),
-            layout: std::alloc::Layout::from_size_align(0x3000, 0x1000).unwrap(),
-            needs_dealloc: false,
+            hpa: 0.into(),
+            size: 0x3000,
+            access: axvm_types::GuestRamAccess::HostShared,
         }];
         let kernel = (0x1000, 0x1000);
         let initrd = Some((0x2000, 0x1000));
@@ -346,11 +347,11 @@ mod tests {
         let mut adjacent = [
             VMMemoryRegion {
                 gpa: 0x3000.into(),
-                layout: std::alloc::Layout::from_size_align(0x1000, 0x1000).unwrap(),
+                size: 0x1000,
                 ..ram[0].clone()
             },
             VMMemoryRegion {
-                layout: std::alloc::Layout::from_size_align(0x2000, 0x1000).unwrap(),
+                size: 0x2000,
                 ..ram[0].clone()
             },
         ];

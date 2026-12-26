@@ -53,7 +53,7 @@ ArceOS Rust QEMU 的发现与 runner 契约见 `arceos-test-adapter`。
 - 批量 QEMU 运行跳过缺少所需 `qemu-<arch>.toml` 的目录。显式 `-c/--test-case` 要求匹配构建包装目录下同时存在用例与配置。Starry QEMU 还接受 `-c qemu/<subcase>` 和 `-c qemu/system/<subcase>`，用于运行 `qemu/system` 中的单个分组子用例。
 - 旧的 `--test-group` 和 `--stress` 入口已删除。普通大型应用、压力、K230 和图形功能工作负载位于 `apps/starry`；nightly 性能及基准图像工作负载位于 `benchmarks/starry`，通过 `cargo xtask starry app ... -t benchmark/<case>` 显式选择或运行各自脚本。
 - `-l/--list` 列出所有发现的 Starry QEMU 或板卡用例。`qemu` 等构建包装目录本身没有运行配置时不进入列表。
-- 公开ID `qemu/system` 对应实体 `qemu/standard/system`。其功能分类下的子项目保留CMakeLists.txt与src，不再放独立qemu配置；原ID与程序名保持，重复叶项目ID必须拒绝。
+- 公开 ID `qemu/system` 对应实体 `qemu/standard/system`。其功能分类下的子项目保留 `CMakeLists.txt` 与 `src/`，不再放独立 QEMU 配置；发现以当前叶目录 ID 为准，重复 ID 必须拒绝。按契约改名时同时核对 target、安装名、定向选择、profile 前缀与超时特例；旧名仅作历史记录，不另建 alias 或副本。
 - 分组父配置可以用 `[[grouped_qemu_profiles]]` 的 `name`、`subcase_prefix`、`config` 将不同模拟器要求拆成互斥启动。`qemu_profiles::expand()` 保留全部未匹配项，并让定向子用例选择使用同一配置；不得用拆分跳过用例。AArch64 `perf-*` 独立使用 icount，普通 system 测试保留默认 MTTCG。
 
 ## 当前布局与共享启动
@@ -92,17 +92,29 @@ ArceOS Rust QEMU 的发现与 runner 契约见 `arceos-test-adapter`。
 
 命令步骤使用 `[[shell_check_steps]]`。当前 ostool 配置解析器拒绝顶层的 `shell_prefix`、`shell_init_cmd` 和 `shell_init_steps`。较长命令优先使用多行 TOML 字符串。失败匹配规则要收窄，成功标记应稳定且唯一。具体配置见 [Starry 测试套件指南](../../../test-suit/starryos/GUIDE.md)。
 
+真实输入需要客户机先发布准备标记，再由配置中的 `qmp_steps` 发送宿主 QMP 命令。
+分组交互声明真实 `subcase`，由 `prepare_configured_checks()` 按同一子用例选择过滤；
+不得在所有定向测试中等待一个未选择程序的输入标记。交互与结果共用原 QEMU 截止时间，
+不增加启动或关闭原失败匹配；只配合客户机自行启动的被动结果检查，不能与主动
+shell 命令、单步超时或 `shell_check_groups` 的成员预算混用。
+系统测试应读取真实事件并断言内容，不以 ioctl 或 QMP 接受命令替代功能结果。
+
 ## 失败传播
 
 - 本节主要约束 Starry QEMU 测试。板卡测试继续使用 `board-<board>.toml` 和板卡运行器，并通过 `shell_check_steps` 中的 `success_regex` 和顶层 `fail_regex` 判断结果；板卡用例可以复用 C 文件构建器填充会话上传根目录。
 - 真实失败必须传播到运行器。不得只打印失败消息，却让 `cargo xtask starry test qemu ...` 成功退出。
 - `success_regex` 与 `fail_regex` 必须可靠区分成功和失败。`STARRY_GROUPED_TEST_FAILED` 等失败标记必须被 `fail_regex` 命中；只有所有必需子用例通过后才能输出总成功标记。
 - 分组或系统包装脚本中，任一子用例失败都必须输出该子用例失败标记、抑制总成功标记、输出总失败标记，并向外层运行器返回非零结果。
-- `qemu/system` 中不同程序不能共享进程标识命名空间或 procfs 挂载。清理必须终止整个命名空间，不能只终止原始进程组或会话，否则后台化或 `setsid()` 后代会把锁和状态泄漏到下一用例。
+- `qemu/system` 中每个程序使用独立 PID/mount namespace 和 procfs；清理必须回收整个 PID namespace，而非只终止原始进程组或会话。namespace 不隔离所有全局内核状态；runner 遇到任一非零状态即结束本次启动的测试，不启动下一项，不因 namespace 已回收而继续。
+- system runner 同时提供每个 executable 独占的 `STARRY_TEST_TMPDIR`（不改写普通 `TMPDIR`，不替换 `/tmp` 挂载）。C case 可用 `common/include/test_framework.h` 的 `test_workspace_path()` 获得子路径；case 负责删除其中的文件和目录、卸载自建挂载及恢复外部状态，不能自行删除 runner 所有的根目录。namespace 回收后 runner 用 `rmdir` 验证目录为空，残留、无法清理或无法确认回收产生 `STARRY_SYSTEM_TEST_CLEANUP_FAILED`、状态 125，并停止后续 case。历史未迁移的固定路径和全局状态不会因此自动隔离，须逐项整理。
+- 优先使用 common 的 `test_framework.h`，不复制同名头文件。清理与回读用 `CHECK_CLEANUP`，保证成功与失败路径均执行必要的回滚；`TEST_DONE()` 将清理失败报告为 `125`，优先于普通断言失败 `1`。没有得到 case 最终回滚结果的超时也必须停止本批。
+- suite-owned fixture 负责显式建立共享基线，例如 cgroup2 根 `+pids` 与 `nsdelegate=false`；case-owned rollback 负责 case 自建挂载、子树、进程与临时状态。case 不得把恢复推迟到下一项，也不得把专用启动中的 suite 基线当成自己的资源去撤销。
+- 先找已有契约及 suite；应用自身验证留在应用。新增用例须说明必要性、独有失败信号、最小覆盖和资源 owner 的失败清理。优先补现有 native C/LTP 断言或加入既有 suite，不新增 CI 行；只有硬件、启动配置确实不兼容，或被测全局语义不能安全恢复时才独立启动。
+
 - 命令行包装脚本应在测试命令后立即保存 `$?`，再赋值、打印日志或清理。`status=failed` 等赋值会把 `$?` 重置为零，过早赋值会隐藏真实退出状态。
 - 日志保持紧凑且可追踪：每个程序前输出开始标记，结束时输出包含程序路径和耗时的一条通过或失败结果，最后只输出一次套件汇总。不要在末尾重复逐程序耗时。
 - 共享 `qemu/system` 运行器的逐程序默认超时保持 120 秒。只有确实同步密集的程序可以通过运行器内按名称匹配的明确条目延长，并通过运行器功能验证选择、生效和超时失败传播；复用通用规则测试，不按例外名称新增源码文本断言；不得提高默认值或把例外复制到各体系结构 TOML。`test-ext4-inode-unique` 为 240 秒。
-- 逐程序超时后的进程标识命名空间清理另设上限，当前为 30 秒。无法回收命名空间初始化进程时，输出 `STARRY_SYSTEM_TEST_CLEANUP_TIMEOUT`，并在启动下一程序前终止套件。隔离回归中的逃逸后代应阻塞在原始管道等待上，以迫使内核在发布不可捕获终止信号后唤醒它。
+- 逐程序超时后的 PID namespace 清理另有 30 秒上限。超时返回 `124` 表示回收已确认，但 case 自身回滚未获确认；回收超时还输出 `STARRY_SYSTEM_TEST_CLEANUP_TIMEOUT`，返回 `125`。两者均终止套件。隔离回归中的逃逸后代应阻塞在原始管道等待上，以迫使内核在发布不可捕获终止信号后唤醒它。
 - CMake 配置、构建和安装命令成功时保持安静；失败时必须重放命令、标准输出、标准错误、退出状态和阶段上下文。预构建及客户机或 QEMU 输出保持实时。
 - 启动 `debugfs` 前先决定根文件系统解压权限。直接执行 `rdump` 需要完整宿主所有权权限，否则先进入 `fakeroot`。Linux 上检查有效用户标识、完整用户与组标识映射以及有效 `CAP_CHOWN`；需要 `fakeroot` 但不可用时，在启动 `debugfs` 前失败；不得先输出再过滤所有权警告，也不得用更弱语义静默重试。非 Linux Unix 宿主（如 macOS）没有可用的 fakeroot：常见打包是 shell shim，会拆坏 `-R` 的引号参数并假成功退出 0，因此这些宿主直接执行 `debugfs`，解包后必须校验镜像顶层条目在暂存目录中存在，不得只信任退出码。
 - `write_cross_bin_wrappers()` 统一选择交叉 binutils：存在 qemu-user 时执行 staging root 内的工具，否则执行宿主原生 `<gnu_tool_prefix>-<tool>`。`prebuild.sh` 优先使用 qemu-user；缺少时使用目标 `qemu-system-*` 和 9P 挂载执行同一脚本。不得跳过脚本，system emulator 的失败、提前退出与超时必须传播。

@@ -3,7 +3,7 @@
 use core::{
     cell::Cell,
     ptr,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, Ordering},
 };
 
 use rdrive::{probe::OnProbeError, register::ProbeFdt};
@@ -14,7 +14,69 @@ use virtio_drivers::{
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 const REJECTED_BLOCKS: u64 = 32768;
+
+/// Layout value before any fixture device reported one.
+const LAYOUT_UNOBSERVED: u8 = 0;
+const LAYOUT_MODERN: u8 = 1;
+const LAYOUT_LEGACY: u8 = 2;
+
 static REJECTION_CHECKED: AtomicBool = AtomicBool::new(false);
+static OBSERVED_LAYOUT: AtomicU8 = AtomicU8::new(LAYOUT_UNOBSERVED);
+static REJECTION_FIXTURE_PRESENT: AtomicBool = AtomicBool::new(false);
+
+/// Transport generation one launch expects every fixture device to report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    Modern,
+    Legacy,
+}
+
+impl Layout {
+    const fn observed(self) -> u8 {
+        match self {
+            Self::Modern => LAYOUT_MODERN,
+            Self::Legacy => LAYOUT_LEGACY,
+        }
+    }
+}
+
+/// Records the generation the device itself reports during probing.
+///
+/// Fixtures of one launch must agree, so a configuration that mixes generations
+/// fails here instead of silently exercising an unexpected transport.
+fn record_layout(legacy: bool) {
+    let observed = if legacy { LAYOUT_LEGACY } else { LAYOUT_MODERN };
+    match OBSERVED_LAYOUT.compare_exchange(
+        LAYOUT_UNOBSERVED,
+        observed,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => {}
+        Err(previous) => assert_eq!(
+            previous, observed,
+            "block fixtures disagree on the virtio-mmio layout"
+        ),
+    }
+}
+
+/// Asserts the fixture devices really reported `expected`.
+///
+/// A launch that assumed its transport generation would pass here only by
+/// accident; the value comes from the devices through the same transport the
+/// driver programs.
+pub fn assert_layout(expected: Layout) {
+    assert_eq!(
+        OBSERVED_LAYOUT.load(Ordering::Acquire),
+        expected.observed(),
+        "device-reported virtio-mmio layout differs from the launch expectation"
+    );
+}
+
+/// Whether this launch included the device that hides `FEATURES_OK`.
+pub fn rejection_fixture_present() -> bool {
+    REJECTION_FIXTURE_PRESENT.load(Ordering::Acquire)
+}
 
 pub fn assert_rejection_checked() {
     assert!(
@@ -42,6 +104,7 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     if kind != DeviceType::Block {
         return Err(OnProbeError::NotMatch);
     }
+    record_layout(transport.requires_legacy_layout());
     let capacity: u32 = transport
         .read_config_space(0)
         .map_err(|_| OnProbeError::other("read test device capacity"))?;
@@ -58,17 +121,27 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         _ => Fault::DelayReset(Cell::new(3)),
     };
     let reject_features = matches!(fault, Fault::RejectFeatures);
-    let result = ax_driver::virtio::block::register_fdt_transport(
-        &info,
-        platform,
-        ResetFaultTransport {
-            inner: transport,
-            fault,
-            initialized: false,
-            reset_requested: false,
-            queue_memory: None,
-        },
-    );
+    if reject_features {
+        REJECTION_FIXTURE_PRESENT.store(true, Ordering::Release);
+    }
+    // SAFETY: The test takes the block transport from this same FDT probe and
+    // moves it into the only controller for the fixture. The wrapper does not
+    // redirect queue programming or delegate it to another driver. It may
+    // mask FEATURES_OK, suppress a reset write or keep reporting reset as
+    // pending, but it never reports completion before the real device stopped.
+    let result = unsafe {
+        ax_driver::virtio::block::register_fdt_transport(
+            &info,
+            platform,
+            ResetFaultTransport {
+                inner: transport,
+                fault,
+                initialized: false,
+                reset_requested: false,
+                queue_memory: None,
+            },
+        )
+    };
     if reject_features {
         assert!(
             result.is_err(),

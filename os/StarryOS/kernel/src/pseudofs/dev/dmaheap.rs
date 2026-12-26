@@ -1,18 +1,14 @@
-//! Real Linux dma-heap nodes (`/dev/dma_heap/<name>`) backing MPP buffer
-//! allocation for the JPEG decoder.
-//!
-//! `librockchip_mpp` prefers the dma-heap allocator: it checks that the
-//! `/dev/dma_heap` directory exists, opens a per-heap node (e.g. `cma`,
-//! `system`), and allocates with `DMA_HEAP_IOCTL_ALLOC`, receiving a dma-buf fd.
-//! Here every heap maps to one contiguous, DMA-coherent allocator
-//! ([`crate::file::dmabuf::DmaBufFile`]); the returned fd resolves to a physical
-//! base that `/dev/mpp_service` programs into the decoder.
+//! Linux dma-heap nodes. Rockchip bypass engines require a single low
+//! physical run even when their libraries select the system heap.
 
 use alloc::sync::Arc;
 
+use ax_alloc::Placement;
+use ax_memory_addr::{PhysAddr, PhysAddrRange};
 use axfs_ng_vfs::{DeviceId, VfsError, VfsResult};
 use bytemuck::{AnyBitPattern, NoUninit};
-use linux_raw_sys::general::O_CLOEXEC;
+use dma_api::CpuMemoryType;
+use linux_raw_sys::general::{O_ACCMODE, O_CLOEXEC};
 
 use crate::{
     device::DeviceDriver,
@@ -23,21 +19,16 @@ use crate::{
 /// Char-device id for the dma-heap nodes (opened by path; id is informational).
 pub const DMA_HEAP_DEVICE_ID: DeviceId = DeviceId::new(0xF1, 0x20);
 
-/// Heap node names exposed under `/dev/dma_heap/`. `librockchip_mpp` enumerates
-/// all of these (including the `-dma32` variants) at startup and picks one by
-/// buffer flags; exposing each as a node avoids the lib's fragile dup-a-sibling
-/// fallback. All map to the same contiguous coherent allocator, which always
-/// allocates below 4 GiB ([`DmaBufFile::alloc`] uses the dma32 page path) so the
-/// 32-bit IOMMU-bypassed accelerators can address every buffer.
-pub const HEAP_NAMES: &[&str] = &[
-    "system",
-    "system-uncached",
-    "system-dma32",
-    "system-uncached-dma32",
-    "cma",
-    "cma-uncached",
-    "cma-dma32",
-    "cma-uncached-dma32",
+/// Cache and placement policy is attached to the opened node.
+pub const HEAPS: &[(&str, DmaHeap)] = &[
+    ("system", DmaHeap::cached(false)),
+    ("system-uncached", DmaHeap::uncached(false)),
+    ("system-dma32", DmaHeap::cached(true)),
+    ("system-uncached-dma32", DmaHeap::uncached(true)),
+    ("cma", DmaHeap::cached(false)),
+    ("cma-uncached", DmaHeap::uncached(false)),
+    ("cma-dma32", DmaHeap::cached(true)),
+    ("cma-uncached-dma32", DmaHeap::uncached(true)),
 ];
 
 /// `DMA_HEAP_IOCTL_ALLOC = _IOWR('H', 0, struct dma_heap_allocation_data)` (24B).
@@ -54,7 +45,37 @@ struct DmaHeapAllocData {
 }
 
 /// A contiguous dma-buf heap node.
-pub struct DmaHeap;
+#[derive(Clone, Copy)]
+pub struct DmaHeap {
+    memory_type: CpuMemoryType,
+    dma32: bool,
+}
+
+impl DmaHeap {
+    const fn cached(dma32: bool) -> Self {
+        Self {
+            memory_type: CpuMemoryType::WriteBack,
+            dma32,
+        }
+    }
+    const fn uncached(dma32: bool) -> Self {
+        Self {
+            memory_type: CpuMemoryType::NonCacheable,
+            dma32,
+        }
+    }
+
+    fn placement(&self) -> Placement {
+        if self.dma32 || cfg!(any(feature = "jpeg", feature = "rknpu", feature = "rga")) {
+            Placement::Within(PhysAddrRange::new(
+                PhysAddr::from_usize(0),
+                PhysAddr::from_usize(1usize << 32),
+            ))
+        } else {
+            Placement::Anywhere
+        }
+    }
+}
 
 impl DeviceDriver for DmaHeap {
     fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
@@ -69,18 +90,20 @@ impl DeviceDriver for DmaHeap {
         if cmd != DMA_HEAP_IOCTL_ALLOC {
             return Err(VfsError::NotATty);
         }
-        if arg == 0 {
-            return Err(VfsError::InvalidInput);
-        }
 
         let mut data = copy_in(current, arg)?;
 
-        // Linux dma-heap rejects a zero-length allocation with EINVAL.
-        if data.len == 0 {
+        if data.fd != 0 || data.heap_flags != 0 || data.fd_flags & !(O_CLOEXEC | O_ACCMODE) != 0 {
             return Err(VfsError::InvalidInput);
         }
 
-        let buf = DmaBufFile::alloc(data.len as usize)?;
+        let len = usize::try_from(data.len).map_err(|_| VfsError::InvalidInput)?;
+        let buf = DmaBufFile::alloc(
+            len,
+            self.placement(),
+            self.memory_type,
+            data.fd_flags & O_ACCMODE,
+        )?;
         // Honour O_CLOEXEC from fd_flags, matching the dma-heap UAPI (otherwise the
         // fd would leak across exec).
         let cloexec = data.fd_flags & O_CLOEXEC != 0;
@@ -100,7 +123,7 @@ impl DeviceDriver for DmaHeap {
 fn copy_in(current: &crate::task::UserTaskRef, uaddr: usize) -> VfsResult<DmaHeapAllocData> {
     UserConstPtr::<DmaHeapAllocData>::from(uaddr)
         .read(current)
-        .map_err(|_| VfsError::InvalidData)
+        .map_err(|_| VfsError::BadAddress)
 }
 
 fn copy_out(
@@ -110,5 +133,5 @@ fn copy_out(
 ) -> VfsResult<()> {
     UserPtr::<DmaHeapAllocData>::from(uaddr)
         .write(current, *src)
-        .map_err(|_| VfsError::InvalidData)
+        .map_err(|_| VfsError::BadAddress)
 }

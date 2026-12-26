@@ -165,7 +165,10 @@ fn write(
     value: u64,
     memory: Option<&mut dyn GuestMemoryAccess>,
 ) {
-    assert!(runtime.try_write(&access, value, memory).unwrap());
+    assert!(matches!(
+        runtime.try_write(&access, value, memory).unwrap(),
+        crate::DeviceWriteOutcome::Complete
+    ));
 }
 
 #[cfg(feature = "host-test")]

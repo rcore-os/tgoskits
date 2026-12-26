@@ -5,5 +5,6 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
 add_executable(cgroup-pids src/main.c)
+target_include_directories(cgroup-pids PRIVATE "${AXBUILD_HOST_ASSETS}/include")
 target_compile_options(cgroup-pids PRIVATE -Wall -Wextra -Werror)
 install(TARGETS cgroup-pids RUNTIME DESTINATION usr/bin/starry-test-suit)

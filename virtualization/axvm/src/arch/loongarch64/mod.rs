@@ -420,7 +420,17 @@ impl ArchOps for LoongArch64Arch {
                 let access = MmioWriteExit { addr, width, data };
                 match fallback {
                     Some(access_flags) => {
-                        if !shared_exit::try_handle_mmio_write(services, vcpu_id, access)? {
+                        // A PCI endpoint transition handed to the VM control
+                        // owner cannot be emulated by this fault-fallback exit,
+                        // so it fails closed instead of reporting the store as
+                        // complete.
+                        let written =
+                            shared_exit::try_handle_mmio_write(services, vcpu_id, access)?
+                                .require_complete()
+                                .map_err(|error| {
+                                    crate::AxVmError::device("write LoongArch guest device", error)
+                                })?;
+                        if !written {
                             // No device accepted the decoded store: report the
                             // original nested page fault to the control owner.
                             return Ok(VcpuAction::Control(GuestRequest::NestedFault {
@@ -623,6 +633,19 @@ fn retire_device_action(
             advance_pc: true,
             ..completion
         }),
+        // A pending control wait keeps this architecture's retirement with the
+        // vCPU task, so the held completion retires the store exactly as a
+        // synchronous reentry would have.
+        VcpuAction::ControlPending {
+            request,
+            completion,
+        } => VcpuAction::ControlPending {
+            request,
+            completion: LoongArchCompletion {
+                advance_pc: true,
+                ..completion
+            },
+        },
         other => other,
     }
 }

@@ -1,0 +1,71 @@
+//! Shared file table for hosted PRIME and DMA buffer tests.
+
+use alloc::vec::Vec;
+use core::{
+    ffi::c_int,
+    ptr,
+    sync::atomic::{AtomicI32, Ordering},
+};
+
+use ax_sync::{Mutex, MutexGuard};
+
+use crate::compat::drm::{
+    runtime::config::is_err,
+    session::anon_file::{File, FileOperations, fput_file, get_file_file, new_file},
+};
+
+static TEST_LOCK: Mutex<()> = Mutex::new(());
+static FD_TABLE: Mutex<Vec<(c_int, usize)>> = Mutex::new(Vec::new());
+static NEXT_FD: AtomicI32 = AtomicI32::new(10);
+static PLAIN_FILE_OPS: FileOperations = FileOperations::new("anon_inode:plain");
+
+pub(crate) struct PendingFd(c_int);
+
+impl PendingFd {
+    pub(crate) fn fd(&self) -> c_int {
+        self.0
+    }
+
+    pub(crate) unsafe fn install(self, file: *mut File) {
+        FD_TABLE.lock().push((self.0, file as usize));
+    }
+}
+
+/// # Safety
+/// Callable via C ABI function pointer. If `fd` is present in `FD_TABLE`, its stored pointer must remain a valid `File`.
+pub(crate) unsafe extern "C" fn fget(fd: c_int) -> *mut File {
+    let table = FD_TABLE.lock();
+    match table.iter().find(|(entry, _)| *entry == fd) {
+        // SAFETY: `*file` was installed into FD_TABLE as a live `File` pointer; get_file_file increments its reference count.
+        Some((_, file)) => unsafe { get_file_file(*file as *mut File) },
+        None => ptr::null_mut(),
+    }
+}
+
+pub(crate) fn reserve_fd(_: c_int) -> Result<PendingFd, c_int> {
+    Ok(PendingFd(NEXT_FD.fetch_add(1, Ordering::Relaxed)))
+}
+
+pub(crate) fn serial() -> MutexGuard<'static, ()> {
+    TEST_LOCK.lock()
+}
+
+pub(crate) fn install_plain_file() -> c_int {
+    let slot = crate::compat::drm::session::descriptor::reserve_fd(0).unwrap();
+    let fd = slot.fd();
+    // SAFETY: The operations table is static and needs no payload.
+    let file = unsafe { new_file(&PLAIN_FILE_OPS, ptr::null_mut(), 0) };
+    assert!(!file.is_null() && !is_err(file));
+    // SAFETY: Transfer the newly allocated file into the reserved slot.
+    unsafe { slot.install(file) };
+    fd
+}
+
+pub(crate) fn close_fd(fd: c_int) {
+    let mut table = FD_TABLE.lock();
+    if let Some(index) = table.iter().position(|(entry, _)| *entry == fd) {
+        let (_, file) = table.remove(index);
+        // SAFETY: `file` was stored in FD_TABLE with an owned reference; fput_file releases that reference.
+        unsafe { fput_file(file as *mut File) };
+    }
+}

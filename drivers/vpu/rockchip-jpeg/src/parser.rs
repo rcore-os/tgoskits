@@ -1071,8 +1071,8 @@ mod tests {
     fn parses_generated_baseline_asset() {
         // Parse the full self-test stream that `crate::selftest` builds from source
         // (a 64x64 baseline 4:2:0 frame with the standard tables), end to end.
-        let mut buf = [0u8; crate::SELFTEST_JPEG_CAPACITY];
-        let n = crate::write_selftest_jpeg(&mut buf).expect("encode self-test JPEG");
+        let mut buf = [0u8; crate::selftest::SELFTEST_JPEG_CAPACITY];
+        let n = crate::selftest::write_selftest_jpeg(&mut buf).expect("encode self-test JPEG");
         let info = parse(&buf[..n]).expect("baseline 4:2:0 JPEG should parse");
         assert_eq!((info.width, info.height), (64, 64));
         assert_eq!(info.nb_components, 3);

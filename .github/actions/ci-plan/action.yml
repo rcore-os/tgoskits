@@ -1,5 +1,5 @@
 name: Plan CI checks
-description: Run the manifest-driven CI planner with the repository's uv Python runtime.
+description: Run the manifest-driven CI planner with Python 3.11 or newer.
 
 inputs:
   mode:
@@ -44,6 +44,9 @@ inputs:
     default: ''
 
 outputs:
+  workspace_packages:
+    description: Cargo member paths for configuration tests on the same commit.
+    value: ${{ steps.plan.outputs.workspace_packages }}
   static_matrix:
     description: Static/preflight matrix JSON.
     value: ${{ steps.plan.outputs.static_matrix }}
@@ -77,9 +80,9 @@ outputs:
   starry_apps_matrix:
     description: Starry Apps matrix JSON.
     value: ${{ steps.plan.outputs.starry_apps_matrix }}
-  prepare_matrix:
-    description: Benchmark preparation matrix JSON.
-    value: ${{ steps.plan.outputs.prepare_matrix }}
+  arceos_performance_matrix:
+    description: ArceOS performance matrix JSON.
+    value: ${{ steps.plan.outputs.arceos_performance_matrix }}
   axvisor_performance_matrix:
     description: AxVisor performance matrix JSON.
     value: ${{ steps.plan.outputs.axvisor_performance_matrix }}
@@ -93,11 +96,6 @@ outputs:
 runs:
   using: composite
   steps:
-    - name: Set up uv
-      uses: astral-sh/setup-uv@v6
-      with:
-        python-version: '3.13'
-
     - name: Run CI planner
       id: plan
       shell: bash
@@ -147,4 +145,10 @@ runs:
         if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
           args+=(--summary-file "$GITHUB_STEP_SUMMARY")
         fi
-        uv run --python 3.13 --no-project python3 scripts/test/ci_plan.py "${args[@]}"
+        if [[ "$MODE" == main ]]; then
+          # Avoid installing cross targets and developer tools for Cargo metadata.
+          RUSTUP_TOOLCHAIN="$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')"
+          export RUSTUP_TOOLCHAIN
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+        fi
+        python3 scripts/test/ci_plan.py "${args[@]}"

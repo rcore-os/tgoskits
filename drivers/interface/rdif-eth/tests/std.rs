@@ -175,9 +175,9 @@ impl IRxQueue for MockRxQueue {
     }
 
     fn reclaim(&mut self) -> Option<RxCompletion> {
-        self.completed.take().map(|buffer| RxCompletion {
-            packet_len: buffer.len() / 2,
-            buffer,
+        self.completed.take().map(|buffer| {
+            let len = buffer.len() / 2;
+            RxCompletion::from_cpu(buffer, len)
         })
     }
 }

@@ -17,11 +17,10 @@ fn workspace_root_from(cwd: &std::path::Path) -> Option<std::path::PathBuf> {
         .find(|root| root.join("scripts/axbuild/Cargo.toml").is_file())
 }
 
-/// Resolves the Studio web frontend inside the workspace the command runs in.
 #[cfg(any(windows, unix))]
-fn studio_web_dir(root: &std::path::Path) -> std::path::PathBuf {
-    root.join("tools/hardware-kit/web")
-}
+mod studio;
+#[cfg(any(windows, unix))]
+mod verify;
 
 #[cfg(any(windows, unix))]
 #[tokio::main]
@@ -44,64 +43,46 @@ async fn main() -> anyhow::Result<()> {
         }
         let cwd = std::env::current_dir()?;
         let root = workspace_root_from(&cwd).unwrap_or(cwd);
-        if record::selected(&argv)
-            && let Ok(code) = record::execute(&root, &argv).await
-        {
-            std::process::exit(code);
+        let managed = std::env::var_os("TG_STUDIO_MANAGED").is_some()
+            && std::env::var_os("TG_EXECUTION_DIR").is_none();
+        if record::selected(&argv) {
+            match record::execute(&root, &argv).await {
+                Ok(code) => std::process::exit(code),
+                Err(error) if managed => return Err(error),
+                Err(error) => eprintln!("运行记录不可用: {error}"),
+            }
+        } else if managed {
+            anyhow::bail!("不支持受管执行的命令")
         }
     }
     let mut args = std::env::args_os().skip(1);
     let Some(command) = args.next() else {
         return axbuild::run().await;
     };
+    #[cfg(any(windows, unix))]
+    if command.to_str() == Some("verify") {
+        let cwd = std::env::current_dir()?;
+        let root = workspace_root_from(&cwd).unwrap_or(cwd);
+        return verify::run(&root, &args.collect::<Vec<_>>());
+    }
     if command != "hardware" && command != "studio" && command != "experiment" {
         return axbuild::run().await;
     }
 
-    if command == "studio"
-        && matches!(
-            std::env::args_os()
-                .nth(2)
-                .and_then(|s| s.into_string().ok())
-                .as_deref(),
-            None | Some("start" | "restart")
-        )
-    {
-        let cwd = std::env::current_dir()?;
-        let Some(root) = workspace_root_from(&cwd) else {
-            anyhow::bail!("请在 TGOSKits 工作区内运行 `xtask studio`");
-        };
-        let web = studio_web_dir(&root);
-        if !web.join("dist/index.html").is_file() {
-            for step in [&["ci"][..], &["run", "build"][..]] {
-                let output = std::process::Command::new("npm")
-                    .args(step)
-                    .current_dir(&web)
-                    .output()
-                    .map_err(|e| anyhow::anyhow!("请安装 Node.js 和 npm: {e}"))?;
-                anyhow::ensure!(
-                    output.status.success(),
-                    "前端构建失败 {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-        }
-    }
-    // Build the host-only tool on demand so other xtask commands stay lightweight.
-    let status = std::process::Command::new("cargo")
-        .args(["run", "--quiet", "-p", "tg-studio", "--"])
-        .arg(command)
-        .args(args)
-        .env("TG_XTASK", std::env::current_exe()?)
-        .status()?;
-    std::process::exit(status.code().unwrap_or(1));
+    let cwd = std::env::current_dir()?;
+    let root = workspace_root_from(&cwd).unwrap_or(cwd);
+    std::process::exit(studio::dispatch(
+        &root,
+        &command,
+        &args.collect::<Vec<_>>(),
+    )?);
 }
 
 #[cfg(all(test, any(windows, unix)))]
 mod tests {
     use std::path::PathBuf;
 
-    use super::{studio_web_dir, workspace_root_from};
+    use super::workspace_root_from;
 
     struct Scratch(PathBuf);
 
@@ -125,13 +106,10 @@ mod tests {
     }
 
     #[test]
-    fn studio_web_dir_comes_from_the_invoking_workspace() {
+    fn resolve_root_from_the_invoking_workspace() {
         let (_scratch, root) = scratch_workspace("studio-web");
         let nested = root.join("apps/arceos/helloworld/nested");
         assert_eq!(workspace_root_from(&nested), Some(root.clone()));
-        let web = studio_web_dir(&root);
-        assert_eq!(web, root.join("tools/hardware-kit/web"));
-        assert!(web.join("dist/index.html").is_file());
     }
 }
 

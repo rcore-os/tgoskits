@@ -41,8 +41,8 @@ flowchart TD
 | Actions 分组  | 主要输入                      | 验证内容                                   |
 | ------------- | ----------------------------- | ------------------------------------------ |
 | `Plan CI`   | 工作流事件、Git 历史、CI 配置 | 来源限制、push/PR 去重、配置契约、影响分析 |
-| `Preflight` | `static.toml`               | 格式、软件包发布预检、AxVisor 控制面分层、增量同步检查 |
-| `Workspace` | `workspace.toml`            | Clippy、std 白名单测试、qperf 专项测试及同批附加回归 |
+| `Preflight` | `static.toml`               | 格式、软件包发布预检、AxVisor 控制面分层、同步检查、文档与安全代码比例 |
+| `Workspace` | `workspace.toml`、`boot.toml` | Clippy、std 白名单、工具/组件验证、跨 OS AxLoader 启动 |
 | `ArceOS`    | `arceos.toml`、独立测试声明 | QEMU 套件、启动与 SMP 场景、相关内核测试   |
 | `Starry`    | `starry.toml`               | QEMU 套件、内核测试、已注册板卡测试        |
 | `AxVisor`   | `axvisor.toml`              | QEMU、KVM 虚拟化场景及已注册板卡测试       |
@@ -51,13 +51,13 @@ flowchart TD
 
 ### 1.3 定时应用验证
 
-`starry-apps.yml` 为 Starry 应用提供独立于主 CI 的定时和手动验证。定时入口按 UTC 每日 18:00 运行四架构应用 smoke 和 NixOS 场景，手动入口可追加完整 Clippy。工作流只读取 `.github/ci/checks/starry-apps.toml`，由 `scripts/test/ci_plan.py` 的 `build_starry_apps_plan()` 规划，再交给 `reusable-check-matrix.yml` 执行；它不使用主 CI 的 PR 变更范围或 push/PR 去重结果，也不再承担性能矩阵。应用检查的结果不能替代主 CI 的系统套件或板卡测试，详见[应用验证](testing/applications.md)。
+`starry-apps.yml` 为 Starry 应用提供独立于主 CI 的定时和手动验证。定时入口按 UTC 每日 18:00 运行四架构应用 smoke、NixOS 场景和 linux-perf 下载恢复检查，手动入口可追加完整 Clippy。工作流只读取 `.github/ci/checks/starry-apps.toml`，由 `scripts/test/ci_plan.py` 的 `build_starry_apps_plan()` 规划，再交给 `reusable-check-matrix.yml` 执行；它不使用主 CI 的 PR 变更范围或 push/PR 去重结果，也不再承担性能矩阵。应用检查的结果不能替代主 CI 的系统套件或板卡测试，详见[应用验证](testing/applications.md)。
 
 ### 1.4 定时 nightly 与性能验证
 
-`axvisor-nightly.yml` 按 UTC 每日 19:20 运行 `axvisor-nightly.toml` 中的非性能 AxVisor 场景，由 `build_axvisor_nightly_plan()` 规划。`benchmarks.yml` 按 UTC 每日 21:40 运行统一 `benchmarks.toml` 中的全部性能 check，由 `build_benchmarks_plan()` 规划：`AxVisor` 组进入 `axvisor_performance_matrix`，`Starry Apps` 组按运行环境进入 QEMU 的 `starry_performance_matrix` 和 `max_parallel: 1` 的 `starry_board_performance_matrix`。
+`axvisor-nightly.yml` 按 UTC 每日 19:20 运行 `axvisor-nightly.toml` 中的非性能 AxVisor 场景，由 `build_axvisor_nightly_plan()` 规划。`benchmarks.yml` 按 UTC 每日 21:40 运行统一 `benchmarks.toml` 中的全部性能 check，由 `build_benchmarks_plan()` 规划：`ArceOS` 组进入 `arceos_performance_matrix`，`AxVisor` 组进入 `axvisor_performance_matrix`，`Starry Apps` 组按运行环境进入 `starry_performance_matrix` 和 `starry_board_performance_matrix`。
 
-三条日常入口不建立相互等待的 `needs` 门禁。AxVisor Nightly 只产生功能结果；Benchmarks 汇总两组性能报告，把本次 `axvisor` 与 `starry` 增量作为短生命周期 artifact 交给 docs workflow。docs 的 `Prepare performance dashboard` 步骤只准备环境变量并调用 `scripts/test/ci_perf_pages.py`，由脚本优先合并线上 Pages 历史，只在 Pages 双 404 时一次性只读旧分支完成 bootstrap；bootstrap 不完整时阻止部署，之后 Pages 始终是唯一持久历史。性能检查的名称、运行命令和维护边界详见[基准验证](testing/benchmarks.md)。
+三条日常入口不建立相互等待的 `needs` 门禁。AxVisor Nightly 只产生功能结果；Benchmarks 汇总三组性能结果，定时运行成功后把本次 `arceos`、`axvisor` 与 `starry` 增量作为短生命周期 artifact 交给 docs workflow。docs 的 `Prepare performance dashboard` 步骤只准备环境变量并调用 `scripts/test/ci_perf_pages.py`，由脚本优先合并线上 Pages 历史，只在 Pages 双 404 时一次性只读旧分支完成 bootstrap；bootstrap 不完整时阻止部署，之后 Pages 始终是唯一持久历史。性能检查的名称、运行命令和维护边界详见[基准验证](testing/benchmarks.md)。
 
 ## 2. 发布
 

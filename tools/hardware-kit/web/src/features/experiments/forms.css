@@ -1,0 +1,113 @@
+.bench {
+  min-width: 0;
+  flex: none;
+  overflow-wrap: anywhere;
+}
+.benchline,
+.benchTabs,
+.steps {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.benchline {
+  margin: 0 0 14px;
+}
+.benchline > :first-child:not(button, input, select) {
+  margin-right: auto;
+}
+.benchline b,
+.benchline small {
+  display: block;
+}
+.bench section .benchline {
+  padding-block: 10px;
+  margin: 0;
+}
+.benchline + .benchline {
+  border-top: 1px solid var(--line);
+}
+.bench section {
+  padding: 8px 20px;
+}
+.bench pre,
+.bench textarea {
+  margin: 14px 0;
+  width: 100%;
+  font:
+    13px/1.7 ui-monospace,
+    monospace;
+  border-radius: 10px;
+  padding: 16px;
+  background: var(--bg);
+  white-space: pre-wrap;
+  overflow: auto;
+  max-height: 48vh;
+  min-height: 180px;
+}
+.bench textarea {
+  height: 47vh;
+}
+.configForm {
+  max-height: 55vh;
+  overflow: auto;
+  padding: 0 14px 14px 0;
+}
+.configForm .vertical-layout > .vertical-layout-item,
+.configForm .control {
+  padding: 5px 0;
+}
+.configForm label {
+  display: block;
+  color: var(--muted);
+  font-size: 14px;
+}
+.configForm input:not([type="checkbox"]),
+.configForm select {
+  width: 100%;
+}
+.configForm fieldset {
+  border: 1px solid var(--line);
+  padding: 12px;
+  min-width: 0;
+  border-radius: 10px;
+}
+.configForm table {
+  width: 100%;
+}
+.configForm td button {
+  display: inline-flex;
+}
+.bench section {
+  margin-bottom: 14px;
+}
+.benchTabs {
+  background: var(--soft);
+  padding: 3px;
+  border-radius: 10px;
+  gap: 2px;
+}
+.benchTabs button {
+  border: 0;
+  background: none;
+}
+.benchTabs button[aria-pressed="true"] {
+  background: var(--panel);
+  color: var(--ink);
+  box-shadow: 0 1px 4px #0001;
+}
+.benchline > .primary:last-child {
+  margin-left: auto;
+}
+.bench > fieldset {
+  padding: 0;
+  border: none;
+  min-width: 0;
+}
+.bench .pass {
+  color: var(--green);
+}
+.bench .fail {
+  color: var(--danger);
+}

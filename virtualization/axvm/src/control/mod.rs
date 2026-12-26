@@ -13,12 +13,12 @@ use crate::{
     arch::current::CurrentArch,
     architecture::ArchOps,
     boot::{BootImageProvider, PreparedGuestBoot},
-    guest_memory::{DecodeMemory, MemoryRevision},
+    guest_memory::{CommittedMappings, DecodeMemory},
     identity::VcpuInstance,
     manager::{Command, ControlExit, ControlMessage, ControlShared, VmCreatePlan, VmHandle},
     operation::OperationCompletion,
     runtime::{
-        hvc::HyperCallAbi,
+        hvc::{GuestReply, HyperCallAbi},
         vcpus::{CpuOnArgs, VcpuPort},
     },
     services::{DevicePorts, RunServices, RunSignalWorker, RunSignals},
@@ -29,6 +29,7 @@ mod confirmations;
 mod memory;
 use confirmations::ConfirmationReceipt;
 mod events;
+mod host_dma;
 mod lifecycle;
 mod observations;
 mod participants;
@@ -50,7 +51,7 @@ struct Participant {
 
 struct StartupReply {
     operation: OperationId,
-    completion: OperationCompletion<usize>,
+    completion: OperationCompletion<GuestReply>,
     abi: HyperCallAbi,
     args: CpuOnArgs,
 }
@@ -64,7 +65,8 @@ struct RunState {
     services: Arc<RunServices>,
     architecture: Arc<<CurrentArch as ArchOps>::Entry>,
     admission: Arc<AtomicBool>,
-    revision: MemoryRevision,
+    /// Sole source of committed RAM, BAR views and the published revision.
+    committed: CommittedMappings,
     decode: Arc<DecodeMemory>,
     participants: BTreeMap<usize, Participant>,
     exclusive_cpus: Vec<Option<crate::host::task::ExclusiveCpuLease>>,
@@ -75,6 +77,9 @@ struct RunState {
     topology: Vec<(usize, u64)>,
     failure: Option<AxVmError>,
     retained_halt_started: bool,
+    host_dma_suspended: bool,
+    /// Managed owners whose terminal stop this run already confirmed.
+    stopped_host_dma: Vec<Arc<dyn axdevice::DeviceLifecycle>>,
     pending_memory: Option<memory::PreparedMemoryUpdate>,
     memory_operation: Option<OperationId>,
     retired_entries: u64,
@@ -156,7 +161,7 @@ struct Owner {
     last_failure: Option<AxVmError>,
     last_stop_reason: Option<crate::StopReason>,
     run_retirement: Option<crate::RunRetirement>,
-    deferred: VecDeque<Command>,
+    deferred: VecDeque<ControlMessage>,
     guest_stop: Option<RunId>,
     preparing_ports: Option<Arc<DevicePorts>>,
     cpu_freq_backend: Option<Arc<dyn crate::GuestCpuFreqBackend>>,
@@ -218,13 +223,28 @@ pub(crate) fn run(
     };
     match owner.prepare_run(first_run, signals, ports) {
         Ok(()) => {
-            owner.current_operation = None;
-            owner.publish();
-            creation.finish(Ok(shared.handle()));
+            let result = exit.promote_native_power_lease().map(|()| {
+                owner.current_operation = None;
+                owner.publish();
+            });
+            match result {
+                Ok(()) => creation.finish(Ok(shared.handle())),
+                Err(error) => {
+                    // Resources were installed but native authority failed to
+                    // promote. Keep the failed instance and its resources for
+                    // the normal destroy/exit cleanup path instead of
+                    // releasing authority before resource cleanup completes.
+                    owner.record_failure(error.clone());
+                    owner.current_operation = None;
+                    owner.publish();
+                    creation.finish(Err(error));
+                }
+            }
         }
         Err(error) => {
-            // The owner and reservation remain available for a retrying destroy.
-            // In particular, failed device teardown cannot release live backing.
+            // The owner and provisional reservation remain attached to the
+            // failed instance until its destroy/exit cleanup completes; a
+            // provisional reservation is not yet a runtime generation lease.
             owner.record_failure(error.clone());
             owner.current_operation = None;
             owner.publish();
@@ -254,11 +274,7 @@ pub(crate) fn run(
                 }
             }
         }
-        let message = owner
-            .deferred
-            .pop_front()
-            .map(ControlMessage::Command)
-            .or_else(|| shared.next_message());
+        let message = owner.deferred.pop_front().or_else(|| shared.next_message());
         match message {
             Some(ControlMessage::Command(command)) => {
                 if owner.command(command, &exit) {
@@ -278,10 +294,18 @@ impl Owner {
     fn command(&mut self, command: Command, exit: &ControlExit) -> bool {
         // Reject management requests before changing a live DMA owner's state.
         // Nonreturning guest resets instead stop execution and retain backing.
-        if matches!(
-            &command,
-            Command::Stop(..) | Command::Reset(..) | Command::Destroy(..)
-        ) && let Err(error) = self.require_host_dma_quiescence()
+        // A halted retained run may retry its unconfirmed managed owners while
+        // unknown assignments keep blocking release and later generations.
+        let (dma_operation, retries_retirement) = match &command {
+            Command::Pause(..) => (Some("pause VM devices"), false),
+            Command::Stop(..) => (Some("stop VM devices"), true),
+            Command::Reset(..) => (Some("reset VM devices"), true),
+            Command::Destroy(..) => (Some("destroy VM devices"), true),
+            _ => (None, false),
+        };
+        if let Some(operation) = dma_operation
+            && !(retries_retirement && self.halted_retained())
+            && let Err(error) = self.require_known_host_dma(operation)
         {
             command.reject(error);
             return false;
@@ -344,7 +368,7 @@ impl Owner {
                     // A reset guest must leave before stop can join it. Reply
                     // only after this FIFO command validates the original run.
                     self.last_stop_reason = Some(crate::StopReason::GuestReset);
-                    completion.finish(Ok(0));
+                    completion.finish(Ok(GuestReply::Stopped));
                     let result =
                         self.shutdown_run(operation)
                             .and_then(|retirement| match retirement {
@@ -357,20 +381,22 @@ impl Owner {
                 }
                 false
             }
-            Command::UpdateMemory {
-                expected_run,
-                update,
-                completion,
-            } => {
-                if self.run.as_ref().is_none_or(|run| run.id != expected_run) {
-                    completion.reject(AxVmError::StaleRun {
-                        expected: expected_run,
+            Command::UpdateOwnedRam { update, completion } => {
+                let expected = update.expected();
+                match self.run.as_ref() {
+                    Some(run) if run.id == expected.run && run.committed.revision() == expected => {
+                        completion.accept();
+                        let result = self.update_owned_ram(operation, update);
+                        self.finish(result, completion);
+                    }
+                    Some(run) => completion.reject(AxVmError::StaleRevision {
+                        expected,
+                        current: run.committed.revision(),
+                    }),
+                    None => completion.reject(AxVmError::StaleRun {
+                        expected: expected.run,
                         current: self.last_run,
-                    });
-                } else {
-                    completion.accept();
-                    let result = self.update_memory(operation, update);
-                    self.finish(result, completion);
+                    }),
                 }
                 false
             }
@@ -382,12 +408,21 @@ impl Owner {
                         self.current_operation = None;
                         self.publish();
                         exit.handoff(completion);
-                        for command in self.deferred.drain(..) {
-                            match command {
-                                Command::Destroy(completion) => exit.handoff(completion),
-                                command => command.reject(AxVmError::EntryClosed {
-                                    vm: self.shared.key(),
-                                }),
+                        for message in self.deferred.drain(..) {
+                            let closed = AxVmError::EntryClosed {
+                                vm: self.shared.key(),
+                            };
+                            match message {
+                                ControlMessage::Command(Command::Destroy(completion)) => {
+                                    exit.handoff(completion)
+                                }
+                                ControlMessage::Command(command) => command.reject(closed),
+                                ControlMessage::Guest { completion, .. } => {
+                                    completion.reject(closed)
+                                }
+                                _ => unreachable!(
+                                    "only commands and configuration writes are deferred"
+                                ),
                             }
                         }
                         self.shared.close_for_destroy(exit);

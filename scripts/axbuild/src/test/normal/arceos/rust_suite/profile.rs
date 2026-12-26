@@ -18,7 +18,7 @@ pub(crate) fn apply_rust_qemu_feature_overrides(qemu: &mut QemuConfig, feature: 
         Some(feature) if is_lockdep_detect_feature(feature) => {
             crate::support::qemu_success::replace_configured_success_regex(
                 qemu,
-                vec!["lockdep: lock order inversion detected".to_string()],
+                vec![r"(?s)LOCKDEP_TRYLOCK_OK.*lockdep: lock order inversion detected".to_string()],
             );
             qemu.fail_regex =
                 vec![r"lockdep did not report an expected .*lock order inversion".to_string()];

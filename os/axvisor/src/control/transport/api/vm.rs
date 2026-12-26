@@ -13,17 +13,15 @@ use axum::{
 };
 use axvisor::builtin::BuiltinCatalog;
 use axvm::{AxVmError, VmSnapshot};
-use axvmconfig::{GuestConfig, GuestType, VmMemConfig, VmMemMappingType};
+use axvmconfig::{GuestConfig, GuestProfile, GuestRamRequest};
 use serde_json::{Value, json};
 
 use crate::manager::{VmCandidateNotFound, manager};
 
-const GUEST_RAM_FLAGS: usize = 0x7;
-
 struct FormParams {
     id: Option<usize>,
     name: String,
-    guest_type: GuestType,
+    guest_type: GuestProfile,
     cpu_num: usize,
     entry_point: usize,
     kernel_path: String,
@@ -185,8 +183,8 @@ fn form_params(fields: &Value) -> Result<FormParams, String> {
         },
         name: text_field(fields, "name")?,
         guest_type: match fields.get("guest_type").and_then(Value::as_str) {
-            None | Some("virtualized") => GuestType::Virtualized,
-            Some("passthrough") => GuestType::Passthrough,
+            None | Some("virtualized") => GuestProfile::Virtualized,
+            Some("passthrough") => GuestProfile::Passthrough,
             Some(other) => return Err(format!("unknown guest type `{other}`")),
         },
         cpu_num,
@@ -257,13 +255,10 @@ fn form_config(params: FormParams, rootfs_path: Option<&str>) -> Result<GuestCon
             kernel_path: params.kernel_path,
             kernel_load_addr: params.kernel_load_addr,
             cmdline: params.cmdline,
-            memory_regions: vec![VmMemConfig {
-                gpa: params.memory_base,
-                size: params.memory_bytes,
-                flags: GUEST_RAM_FLAGS,
-                map_type: VmMemMappingType::MapAlloc,
-            }],
-            configured_memory_region_count: 1,
+            memory_regions: vec![
+                GuestRamRequest::fixed(params.memory_base, params.memory_bytes)
+                    .map_err(|error| error.to_string())?,
+            ],
             ..Default::default()
         },
         devices: Default::default(),

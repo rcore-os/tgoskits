@@ -17,7 +17,6 @@ use inherit_methods_macro::inherit_methods;
 
 use super::inode::ProcNode;
 use crate::{
-    file::FD_TABLE,
     pseudofs::{
         DirMaker, SimpleFs,
         static_dir::{FIRST_CHILD, child_reference},
@@ -100,8 +99,10 @@ impl ProcBinding {
                 let Some(task) = upgrade_lookup_task(task, access)? else {
                     return Ok(false);
                 };
-                let table = task.as_thread().clone_scope_item(&FD_TABLE);
-                let file = table.pin_proc_descriptor(*number, installation);
+                let Some(table) = task.as_thread().fd_table() else {
+                    return Ok(false);
+                };
+                let file = crate::file::pin_proc_descriptor(&table, *number, installation);
                 let current = file.is_some();
                 access.defer_drop((table, file));
                 Ok(current)
@@ -207,6 +208,7 @@ impl<C: ProcDirOps> NodeOps for ProcDirectory<C> {
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()>;
     fn filesystem(&self) -> &dyn FilesystemOps;
     fn sync(&self, data_only: bool) -> VfsResult<()>;
+    fn metadata_lock(&self) -> Option<&axfs_ng_vfs::InodeLock>;
 
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self

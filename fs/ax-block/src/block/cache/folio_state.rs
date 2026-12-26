@@ -51,9 +51,8 @@ impl Drop for FramePermit {
 }
 
 pub(super) struct FolioEntry {
-    // Lock order: range stripes, then io, then data. Index exclusion is never
-    // held while waiting for these locks or issuing device I/O.
-    pub(super) io: Mutex<()>,
+    // Fills and writeback reserve the I/O range before locking the data.
+    // Buffered writes need only the data lock once the folio is pinned.
     pub(super) data: Mutex<CacheFolio>,
     _permit: FramePermit,
 }
@@ -61,7 +60,6 @@ pub(super) struct FolioEntry {
 impl FolioEntry {
     pub(super) fn new(data: CacheFolio, permit: FramePermit) -> Self {
         Self {
-            io: Mutex::new(()),
             data: Mutex::new(data),
             _permit: permit,
         }

@@ -33,11 +33,24 @@ pub(crate) struct Options {
     listen: Option<u16>,
     #[arg(long,value_parser=address)]
     browser: Option<u16>,
+    #[arg(long, value_enum)]
+    shell: Option<crate::connection::Shell>,
+    #[arg(long)]
+    ssh: Option<String>,
+    #[arg(long, hide = true)]
+    workspace: Option<Uuid>,
 }
 
 #[derive(ValueEnum, Clone, Copy, PartialEq)]
 enum Action {
     Start,
+    Prepare,
+    Upgrade,
+    Rollback,
+    Doctor,
+    Connect,
+    #[value(hide = true)]
+    Ticket,
     List,
     Status,
     Stop,
@@ -191,7 +204,24 @@ pub(crate) fn token() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
-pub(crate) fn manage(ws: &Workspace, options: Options) -> Result<Value> {
+pub(crate) fn manage(options: Options) -> Result<Value> {
+    match options.action {
+        Action::Doctor => return crate::runtime::doctor(),
+        Action::Prepare | Action::Upgrade | Action::Rollback => {
+            return crate::runtime::prepare(
+                options
+                    .action
+                    .to_possible_value()
+                    .context("无效操作")?
+                    .get_name(),
+            );
+        }
+        _ => {}
+    }
+    let ws = &Workspace::open()?;
+    if let Some(id) = options.workspace {
+        ensure!(id == ws.id, "工作区已改变");
+    }
     let dir = registry()?;
     let _guard = lock(&dir, "instances.lock")?;
     fs::write(
@@ -221,7 +251,8 @@ pub(crate) fn manage(ws: &Workspace, options: Options) -> Result<Value> {
         } else {
             ensure!(old.root == ws.root, "工作区已移动，请使用 studio restart");
             ensure!(
-                port.is_none_or(|p| p == old.port) && browser.is_none_or(|p| p == old.browser),
+                port.is_none_or(|p| p == old.port)
+                    && (action == Action::Ticket || browser.is_none_or(|p| p == old.browser)),
                 "工作区已启动，如需修改端口请使用 restart"
             );
         }
@@ -236,19 +267,66 @@ pub(crate) fn manage(ws: &Workspace, options: Options) -> Result<Value> {
         Some(i) => i,
         None => launch(ws, port, browser)?,
     };
-    let ticket = token();
-    save(
-        dir.join(format!("{}.ticket", ws.id)),
-        &json!({"ticket": ticket, "expires": now()+120.0}),
-    )?;
+    if action == Action::Connect {
+        return crate::connection::connect(
+            &ws.root,
+            ws.id,
+            instance.port,
+            options
+                .shell
+                .context("请指定 --shell bash、zsh 或 powershell")?,
+            options.ssh.as_deref(),
+        );
+    }
+    let browser = browser.unwrap_or(instance.browser);
+    let ticket = mint(ws.id, browser)?;
+    let url = format!("http://127.0.0.1:{browser}/");
+    if action == Action::Ticket {
+        return Ok(json!({"pair_url":format!("{url}#pair={ticket}")}));
+    }
     let mut result = json!(instance);
     result["ticket"] = json!(ticket);
-    result["url"] = json!(format!("http://127.0.0.1:{}/", instance.browser));
-    result["ssh"] = json!(format!(
-        "ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:{}:127.0.0.1:{} linux-dev",
-        instance.browser, instance.port
-    ));
+    result["url"] = json!(url);
     Ok(result)
+}
+
+pub(crate) fn mint(id: Uuid, port: u16) -> Result<String> {
+    let dir = registry()?.join(id.to_string());
+    let _guard = lock(&dir, "tickets.lock")?;
+    let mut count = 0;
+    for file in fs::read_dir(&dir)? {
+        let path = file?.path();
+        if path.extension().is_some_and(|ext| ext == "ticket") {
+            if load(&path)?["expires"].as_f64().is_none_or(|t| t <= now()) {
+                fs::remove_file(path)?;
+            } else {
+                count += 1;
+            }
+        }
+    }
+    ensure!(count < 64, "待使用的配对链接过多，请稍后重试");
+    let ticket = token();
+    let path = dir.join(format!("{ticket}.ticket"));
+    save(path, &json!({"port":port,"expires":now()+120.0}))?;
+    Ok(ticket)
+}
+
+pub(crate) fn consume(id: Uuid, port: u16, ticket: &str) -> Result<bool> {
+    if ticket.len() != 64 || !ticket.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(false);
+    }
+    let dir = registry()?.join(id.to_string());
+    let _guard = lock(&dir, "tickets.lock")?;
+    let path = dir.join(format!("{ticket}.ticket"));
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let data = load(&path)?;
+    if data["port"] != port || data["expires"].as_f64().is_none_or(|t| t <= now()) {
+        return Ok(false);
+    }
+    fs::remove_file(path)?;
+    Ok(true)
 }
 
 pub(crate) fn serve(ws: Workspace, options: Options) -> Result<()> {
@@ -289,14 +367,19 @@ pub(crate) fn serve(ws: Workspace, options: Options) -> Result<()> {
         .worker_threads(2)
         .enable_all()
         .build()?;
-    let app = server::router(ws, &instance)?;
+    let app = runtime.block_on(async { server::router(ws, &instance) })?;
     println!("{}", serde_json::to_string(&instance)?);
     io::stdout().flush()?;
     let mut ack = String::new();
     io::stdin().read_line(&mut ack)?;
     ensure!(ack == "ok\n", "启动未确认");
-    runtime
-        .block_on(async { axum::serve(tokio::net::TcpListener::from_std(listener)?, app).await })?;
+    runtime.block_on(async {
+        use axum::serve::ListenerExt;
+        let listener = tokio::net::TcpListener::from_std(listener)?.tap_io(|tcp| {
+            let _ = tcp.set_nodelay(true);
+        });
+        axum::serve(listener, app).await
+    })?;
     Ok(())
 }
 

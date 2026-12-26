@@ -1,5 +1,6 @@
 [package]
 authors = ["周睿 <zrufo747@outlook.com>"]
+autotests = false
 categories.workspace = true
 description = "Trait for DMA alloc and some collections"
 edition.workspace = true
@@ -23,6 +24,7 @@ mbarrier = "0.1"
 thiserror.workspace = true
 
 [dev-dependencies]
+ax-crate-interface.workspace = true
 ax-sync = { path = "../../os/arceos/modules/axsync", features = ["host-test"] }
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]
@@ -31,4 +33,9 @@ aarch64-cpu-ext = "0.1"
 [[test]]
 name = "std"
 path = "tests/std.rs"
+required-features = ["host-test"]
+
+[[test]]
+name = "test"
+path = "tests/test.rs"
 required-features = ["host-test"]

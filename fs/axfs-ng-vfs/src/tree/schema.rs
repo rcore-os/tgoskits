@@ -12,13 +12,18 @@ use inherit_methods_macro::inherit_methods;
 use super::{DirMaker, NodeOpsMux, SchemaEntry, SimpleFs, SimpleFsNode};
 use crate::{
     DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileNode, FilesystemOps,
-    Metadata, MetadataUpdate, NameKey, NamespaceAccess, NodeOps, NodePermission, NodeType,
-    Reference, VfsError, VfsResult, WeakDirEntry,
+    InodeLock, Metadata, MetadataUpdate, NameKey, NamespaceAccess, NodeOps, NodePermission,
+    NodeType, Reference, VfsError, VfsResult, WeakDirEntry,
     path::{DOT, DOTDOT, ValidatedName},
 };
 
 /// Operations for a simple directory.
 pub trait SimpleDirOps: Send + Sync + 'static {
+    /// Whether this immutable schema can never contain ordinary entries.
+    fn is_permanently_empty(&self) -> bool {
+        false
+    }
+
     /// Get the names of all children in the directory.
     fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a>;
     /// Looks up a child without resolving another pathname or opening it.
@@ -60,6 +65,10 @@ pub trait SimpleDirOps: Send + Sync + 'static {
 }
 
 impl SimpleDirOps for DirSchema {
+    fn is_permanently_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
     fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
         Box::new(self.map.keys().map(|s| s.as_str().into()))
     }
@@ -195,12 +204,18 @@ impl<O: SimpleDirOps> NodeOps for SimpleDir<O> {
 
     fn sync(&self, data_only: bool) -> VfsResult<()>;
 
+    fn metadata_lock(&self) -> Option<&InodeLock>;
+
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self
     }
 }
 
 impl<O: SimpleDirOps> DirNodeOps for SimpleDir<O> {
+    fn is_permanently_empty(&self) -> bool {
+        self.ops.is_permanently_empty()
+    }
+
     fn read_dir(&self, cursor: DirectoryCursor, sink: &mut dyn DirEntrySink) -> VfsResult<usize> {
         let children = [DOT, DOTDOT]
             .into_iter()

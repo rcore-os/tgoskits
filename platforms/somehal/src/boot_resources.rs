@@ -102,9 +102,53 @@ pub fn initial_contents(id: ResourceId) -> Option<&'static [u8]> {
     Some(unsafe { core::slice::from_raw_parts(pointer.cast_const(), len) })
 }
 
+/// Without a platform pool no capacity was retained. An installed pool,
+/// however, must account for the inherited allocation in its live slots.
+pub(crate) fn archive_tail(range: PhysicalRange) -> Result<Option<PhysicalRange>, ResourceError> {
+    match ARENA.lock_irqsave().as_ref() {
+        Some(arena) => arena.transferable_tail(range),
+        None => Ok(Some(range)),
+    }
+}
+
+/// Retires the inherited archive allocation after an accepted transfer or
+/// when the whole allocation stays in the resource arena.
+///
+/// A missing archive slot is returned as an error instead of panicking. Once
+/// retired, the slot is gone, so a repeated call returns `Err` and cannot
+/// release the same inherited range twice.
+///
 /// # Safety
-/// All owners and byte borrows of the inherited archive must have ended.
-pub(crate) unsafe fn retire_archive(range: PhysicalRange) -> Option<PhysicalRange> {
-    // SAFETY: the caller consumed the unique archive owner before retirement.
-    unsafe { ARENA.lock_irqsave().as_mut()?.retire_transferred(range) }
+/// The unique archive owner must have ended its borrows and transferred any
+/// tail returned by `archive_tail` before releasing the retained prefix.
+pub(crate) unsafe fn retire_archive(range: PhysicalRange) -> Result<(), ResourceError> {
+    let mut pool = ARENA.lock_irqsave();
+    match pool.as_mut() {
+        Some(arena) => {
+            // SAFETY: only the unique archive owner can retire this inherited slot.
+            // The installed pool and its capacities never change after boot.
+            unsafe { arena.retire_transferred(range) }
+        }
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct InstalledTestArena {
+    previous: Option<BootResourceArena>,
+}
+
+#[cfg(test)]
+impl InstalledTestArena {
+    pub(crate) fn install(arena: BootResourceArena) -> Self {
+        let previous = ARENA.lock_irqsave().replace(arena);
+        Self { previous }
+    }
+}
+
+#[cfg(test)]
+impl Drop for InstalledTestArena {
+    fn drop(&mut self) {
+        *ARENA.lock_irqsave() = self.previous.take();
+    }
 }

@@ -14,6 +14,7 @@ use crate::{
 };
 
 mod pte;
+pub(crate) mod secondary;
 
 pub use pte::{Entry, Generic};
 

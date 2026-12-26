@@ -5,6 +5,8 @@ use core::ops::Range;
 
 mod search;
 mod tree;
+#[cfg(feature = "verus")]
+mod verification;
 
 use search::GapSearch;
 use tree::{GapNode, Link};

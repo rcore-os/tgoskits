@@ -126,8 +126,7 @@ pub(crate) fn prepare_case_assets_sync(
 
     // Pipeline cases need per-case layout for injection work; plain cases boot
     // directly from the shared image without any layout.
-    let needs_injection = pipeline != CasePipeline::Plain;
-    let layout = if needs_injection {
+    let (case_rootfs, run_directory, cache_hit) = if pipeline != CasePipeline::Plain {
         let timing_stage = timing::TimingStage::new(
             "qemu-asset",
             [
@@ -136,30 +135,7 @@ pub(crate) fn prepare_case_assets_sync(
                 ("pipeline", pipeline.as_str().to_string()),
             ],
         );
-        let layout = case_asset_layout(target_dir, target, &case.display_name)?;
-        timing_stage.finish();
-        Some(layout)
-    } else {
-        None
-    };
-
-    let (case_rootfs, run_directory, cache_hit) = if needs_injection {
-        let layout = layout.as_ref().expect("layout created above for injection");
-
-        // Compute the cache key once and derive the cached rootfs image path.
-        // The cached image is the post-injection rootfs -- ready for QEMU to
-        // boot from directly. On a cache hit we skip inject_overlay entirely,
-        // which is the dominant cost for Python/C pipeline cases.
-        let timing_stage = timing::TimingStage::new(
-            "qemu-asset",
-            [
-                ("case", case.display_name.clone()),
-                ("phase", "rootfs-cache-key".to_string()),
-                ("pipeline", pipeline.as_str().to_string()),
-            ],
-        );
-        let rootfs_cache_img =
-            rootfs_cache_image_path(layout, arch, target, pipeline, case, shared_rootfs, config)?;
+        let mut layout = case_asset_layout(target_dir, target, &case.display_name)?;
         timing_stage.finish();
 
         let timing_stage = timing::TimingStage::new(
@@ -171,6 +147,23 @@ pub(crate) fn prepare_case_assets_sync(
             ],
         );
         let run_directory = CaseRunDirectory::create(&layout.run_dir)?;
+        timing_stage.finish();
+
+        // External inputs may have changed even when the case tree has not.
+        // Stage them under the run guard before deciding whether to reuse an image.
+        layout.host_assets_dir =
+            case_builder::prepare_host_assets(pipeline, case, arch, target, &layout.run_dir)?;
+        let layout = &layout;
+        let timing_stage = timing::TimingStage::new(
+            "qemu-asset",
+            [
+                ("case", case.display_name.clone()),
+                ("phase", "rootfs-cache-key".to_string()),
+                ("pipeline", pipeline.as_str().to_string()),
+            ],
+        );
+        let rootfs_cache_img =
+            rootfs_cache_image_path(layout, arch, target, pipeline, case, shared_rootfs, config)?;
         timing_stage.finish();
 
         let cache_hit = if is_valid_rootfs_cache_image(&rootfs_cache_img) {

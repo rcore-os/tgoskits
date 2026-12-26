@@ -27,6 +27,8 @@
 use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use core::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    num::NonZeroU8,
+    sync::atomic::{AtomicBool, Ordering},
     task::Waker,
 };
 
@@ -35,7 +37,6 @@ use ax_sync::{Mutex, RawSpinLock};
 use axpoll::{ExclusiveRegistrationSink, IoEvents, Pollable, SharedRegistrationSink};
 use axpoll_set::PollSet;
 use smoltcp::{
-    iface::SocketHandle,
     phy::PacketMeta,
     socket::udp::{self as smol, UdpMetadata},
     storage::PacketMetadata,
@@ -43,7 +44,7 @@ use smoltcp::{
 };
 
 use crate::{
-    ConnectStatus, IpCmsg, NetError, NetResult, ReadinessVersion, RecvFlags, RecvOptions,
+    CMsgData, ConnectStatus, IpCmsg, NetError, NetResult, ReadinessVersion, RecvFlags, RecvOptions,
     SOCKET_SET, SendFlags, SendOptions, Shutdown, SocketAddrEx, SocketDeferPollWake, SocketOps,
     addr::allocate_ephemeral_port,
     config::{DeviceBinding, InterfaceId},
@@ -54,40 +55,46 @@ use crate::{
     ip_tos::{EgressIpTosKey, clear_egress_ip_tos, set_egress_ip_tos},
     options::{Configurable, GetSocketOption, SetSocketOption},
     request_poll,
-    rx_meta::{ReceivedTrafficClass, received_traffic_class},
+    rx_meta::{ReceivedTrafficClass, received_ipv4_ttl, received_traffic_class},
 };
 
-/// Buffered state for MSG_MORE corking: captures the target endpoint
-/// and source address at the first MSG_MORE call so the merged datagram
-/// is always delivered to the correct peer regardless of subsequent
-/// calls' addresses.
+pub(crate) mod receive;
+
+use receive::{ReceivedDatagram, UdpReceiver};
+
+/// Later MSG_MORE fragments inherit the first fragment's routing decision.
 struct CorkState {
     buf: Vec<u8>,
-    remote: IpEndpoint,
-    source: IpAddress,
+    metadata: UdpMetadata,
 }
 
 /// A UDP socket that provides POSIX-like APIs.
 pub struct UdpSocket {
-    /// Handle into the global smoltcp socket set.
-    handle: SocketHandle,
+    /// Owns the socket identity and all published receive datagrams.
+    receiver: Arc<UdpReceiver>,
     /// Serializes the multi-step public bind transaction.
     bind_lock: Mutex<()>,
     /// Bound local endpoint as exposed by POSIX socket calls.
     local_addr: Mutex<Option<IpEndpoint>>,
     /// Connected remote endpoint plus selected source address.
+    ///
+    /// `start_connect` writes this field before updating `UdpReceiver`, so the
+    /// only cross-lock order is `peer_addr -> UdpReceiver.state`; the receiver
+    /// never acquires `peer_addr`. Receive-path filtering runs on ingress under
+    /// the receiver's queue lock, and Linux-style retention keeps already
+    /// queued datagrams across connect and reconnect.
     peer_addr: Mutex<Option<(IpEndpoint, IpAddress)>>,
 
     /// Shared socket options and blocking helpers.
-    general: GeneralOptions,
+    general: Arc<GeneralOptions>,
+    /// Standalone receive switch; packet publication uses the socket-set lock.
+    recv_ttl: AtomicBool,
     /// Multiplexes protocol and timer wakeups to owned poll registrations.
     poll_state: Arc<PollSet>,
     /// Generation published for each socket readiness wake.
     readiness_version: ReadinessVersion,
     /// Egress IP_TOS policies registered for recently used UDP destinations.
     tos_keys: RawSpinLock<Vec<EgressIpTosKey>>,
-    /// MSG_MORE corking state: captures endpoint at first MSG_MORE
-    /// so the merged datagram always goes to the correct peer.
     // Linux serializes UDP corking with the process-context socket lock. This
     // state may remain held while the global protocol socket is contended, so
     // it must be sleepable rather than an IRQ-disabling raw spin lock.
@@ -97,18 +104,32 @@ pub struct UdpSocket {
 impl UdpSocket {
     /// Creates a new UDP socket.
     pub fn new() -> Self {
+        let general = Arc::new(GeneralOptions::new(2, 2, 17));
+        let poll_state = Arc::new(PollSet::new());
+        let readiness_version = ReadinessVersion::new();
+        let handle = SOCKET_SET.add(smol::Socket::new(
+            // Every ingress call transfers this one staging slot immediately.
+            smol::PacketBuffer::new(vec![PacketMetadata::EMPTY; 1], vec![0; UDP_RX_BUF_LEN]),
+            smol::PacketBuffer::new(vec![PacketMetadata::EMPTY; 256], vec![0; UDP_TX_BUF_LEN]),
+        ));
+        let receiver = UdpReceiver::new(
+            handle,
+            SOCKET_SET.udp_ingress.clone(),
+            general.clone(),
+            poll_state.clone(),
+            readiness_version.clone(),
+        );
+        SOCKET_SET.with_socket_mut::<smol::Socket, _, _>(handle, |socket| receiver.arm(socket));
         Self {
-            handle: SOCKET_SET.add(smol::Socket::new(
-                smol::PacketBuffer::new(vec![PacketMetadata::EMPTY; 256], vec![0; UDP_RX_BUF_LEN]),
-                smol::PacketBuffer::new(vec![PacketMetadata::EMPTY; 256], vec![0; UDP_TX_BUF_LEN]),
-            )),
+            receiver,
             bind_lock: Mutex::new(()),
             local_addr: Mutex::new(None),
             peer_addr: Mutex::new(None),
 
-            general: GeneralOptions::new(2, 2, 17), // SOCK_DGRAM
-            poll_state: Arc::new(PollSet::new()),
-            readiness_version: ReadinessVersion::new(),
+            general,
+            recv_ttl: AtomicBool::new(false),
+            poll_state,
+            readiness_version,
             tos_keys: RawSpinLock::new(Vec::new()),
             cork: Mutex::new(None),
         }
@@ -129,76 +150,6 @@ impl UdpSocket {
         });
         Ok(())
     }
-
-    /// Borrows the underlying smoltcp UDP socket by handle.
-    fn with_smol_socket<R>(&self, f: impl FnOnce(&mut smol::Socket) -> R) -> R {
-        SOCKET_SET.with_socket_mut::<smol::Socket, _, _>(self.handle, f)
-    }
-
-    /// Returns the connected peer and cached source address.
-    fn remote_endpoint(&self) -> NetResult<(IpEndpoint, IpAddress)> {
-        match self.peer_addr.try_lock() {
-            Some(addr) => addr.ok_or(NetError::NotConnected),
-            None => Err(NetError::NotConnected),
-        }
-    }
-
-    fn send_source_for_remote(&self, remote: &IpAddress) -> NetResult<IpAddress> {
-        self.source_and_binding_update_for_remote(remote)
-            .map(|(source, _)| source)
-    }
-
-    fn source_and_binding_update_for_remote(
-        &self,
-        remote: &IpAddress,
-    ) -> NetResult<(IpAddress, bool)> {
-        let source = self.general.select_datagram_source(remote)?;
-        if let Some(local_ep) = *self.local_addr.lock()
-            && !local_ep.addr.is_unspecified()
-        {
-            Ok((local_ep.addr, false))
-        } else {
-            Ok((source, true))
-        }
-    }
-
-    fn track_egress_ip_tos(&self, local_addr: Option<IpAddress>, remote: IpEndpoint) {
-        let tos = self.general.ip_tos();
-        if tos == 0 {
-            return;
-        }
-        let Some(local_addr) = local_addr else {
-            return;
-        };
-        let Some(local) = self.local_addr.lock().map(|endpoint| IpEndpoint {
-            addr: local_addr,
-            port: endpoint.port,
-        }) else {
-            return;
-        };
-        let Some(key) = EgressIpTosKey::exact(IpProtocol::Udp, local, remote) else {
-            return;
-        };
-
-        let mut keys = self.tos_keys.lock();
-        if !keys.contains(&key) {
-            keys.push(key);
-        }
-        set_egress_ip_tos(key, tos);
-    }
-
-    fn sync_tracked_egress_ip_tos(&self) {
-        let tos = self.general.ip_tos();
-        for key in self.tos_keys.lock().iter().copied() {
-            set_egress_ip_tos(key, tos);
-        }
-    }
-
-    fn clear_tracked_egress_ip_tos(&self) {
-        for key in self.tos_keys.lock().drain(..) {
-            clear_egress_ip_tos(key);
-        }
-    }
 }
 
 impl Configurable for UdpSocket {
@@ -209,10 +160,16 @@ impl Configurable for UdpSocket {
             return Ok(true);
         }
         match option {
+            O::RecvTtl(enabled) => {
+                **enabled = self.recv_ttl.load(Ordering::Relaxed);
+            }
             O::Ttl(ttl) => {
-                self.with_smol_socket(|socket| {
-                    **ttl = socket.hop_limit().unwrap_or(64);
-                });
+                **ttl = self.with_smol_socket(|socket| {
+                    socket
+                        .hop_limit()
+                        .map(|value| NonZeroU8::new(value).ok_or(NetError::InvalidInput))
+                        .transpose()
+                })?;
             }
             O::SendBuffer(size) => {
                 **size = UDP_TX_BUF_LEN;
@@ -238,9 +195,12 @@ impl Configurable for UdpSocket {
             return Ok(true);
         }
         match option {
+            O::RecvTtl(enabled) => {
+                self.recv_ttl.store(*enabled, Ordering::Relaxed);
+            }
             O::Ttl(ttl) => {
                 self.with_smol_socket(|socket| {
-                    socket.set_hop_limit(Some(*ttl));
+                    socket.set_hop_limit(ttl.map(NonZeroU8::get));
                 });
             }
             _ => return Ok(false),
@@ -266,7 +226,8 @@ impl SocketOps for UdpSocket {
             addr: (!local_endpoint.addr.is_unspecified()).then_some(local_endpoint.addr),
             port: local_endpoint.port,
         };
-        let binding = get_control().local_binding_for(&endpoint)?;
+        // Address ownership is validation, not an SO_BINDTODEVICE request.
+        get_control().local_binding_for(&endpoint)?;
 
         self.with_smol_socket(|socket| {
             socket.bind(endpoint).map_err(|e| match e {
@@ -275,20 +236,24 @@ impl SocketOps for UdpSocket {
             })
         })?;
         if let Err(err) = SOCKET_SET.udp_bind(
-            self.handle,
+            self.receiver.handle(),
             local_endpoint.addr,
             local_endpoint.port,
             self.general.reuse_port(),
         ) {
-            self.with_smol_socket(|socket| socket.close());
+            self.with_smol_socket(|socket| {
+                socket.close();
+                self.receiver.clear();
+            });
             return Err(err);
-        }
-        if binding.bound_if.is_some() {
-            self.general.set_device_binding(binding);
         }
 
         *self.local_addr.lock() = Some(local_endpoint);
-        info!("UDP socket {}: bound on {}", self.handle, endpoint);
+        info!(
+            "UDP socket {}: bound on {}",
+            self.receiver.handle(),
+            endpoint
+        );
         Ok(())
     }
 
@@ -297,285 +262,92 @@ impl SocketOps for UdpSocket {
         let remote_addr = remote_addr.into_ip()?;
         let mut guard = self.peer_addr.lock();
 
-        if self.local_addr.lock().is_none() {
-            self.bind(SocketAddrEx::Ip(SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                0,
-            )))?;
-        }
+        self.ensure_bound()?;
 
         let remote_addr = IpEndpoint::from(remote_addr);
-        let local_port = self.local_addr.lock().map_or(0, |endpoint| endpoint.port);
-        let (src, should_update_binding) =
-            self.source_and_binding_update_for_remote(&remote_addr.addr)?;
+        let source = self.send_source_for_remote(&remote_addr.addr)?;
+        *guard = Some((remote_addr, source));
+        // Keep the receiver's ingress filter in sync while holding `peer_addr`
+        // (lock order: `peer_addr -> UdpReceiver.state`). The receiver only
+        // filters new ingress packets; already queued datagrams stay readable
+        // across connect/reconnect like Linux `sk_receive_queue`.
+        self.receiver.set_connected_peer(Some(remote_addr));
 
-        *guard = Some((remote_addr, src));
-
-        if should_update_binding {
-            self.general
-                .set_device_binding(get_control().local_binding_for(&IpListenEndpoint {
-                    addr: Some(src),
-                    port: local_port,
-                })?);
-        }
-
-        debug!("UDP socket {}: connected to {}", self.handle, remote_addr);
+        debug!(
+            "UDP socket {}: connected to {}",
+            self.receiver.handle(),
+            remote_addr
+        );
         Ok(ConnectStatus::Connected)
     }
 
-    /// Sends one datagram, or appends to/flushed a MSG_MORE corked datagram.
-    fn try_send(&self, mut src: impl Read + IoBuf, options: &mut SendOptions) -> NetResult<usize> {
-        // MSG_OOB is only valid on stream sockets (SOCK_STREAM), not DGRAM.
+    /// Buffers MSG_MORE fragments or submits the complete datagram.
+    fn try_send(&self, src: impl Read + IoBuf, options: &mut SendOptions) -> NetResult<usize> {
         if options.flags.contains(SendFlags::OOB) {
             return Err(NetError::OperationNotSupported);
         }
+        self.ensure_bound()?;
 
-        if self.local_addr.lock().is_none() {
-            self.bind(SocketAddrEx::Ip(SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                0,
-            )))?;
-        }
-        // MSG_MORE corking: buffer data instead of sending immediately.
-        // Cap corked data to the UDP TX buffer size to prevent
-        // unbounded kernel memory allocation from user input.
-        const CORK_MAX: usize = UDP_TX_BUF_LEN;
-        let more = options.flags.contains(SendFlags::MORE);
-
-        if more {
-            let mut cork = self.cork.lock();
-            // Linux retains the first datagram's route and broadcast permission
-            // while appending to an already corked message.
-            let (remote_addr, source_addr) = if let Some(pending) = cork.as_ref() {
-                (pending.remote, pending.source)
-            } else {
-                match options.to.clone() {
-                    Some(addr) => {
-                        let addr = IpEndpoint::from(addr.into_ip()?);
-                        let src = self.send_source_for_remote(&addr.addr)?;
-                        (addr, src)
-                    }
-                    None => self
-                        .remote_endpoint()
-                        .map_err(|_| NetError::DestAddrRequired)?,
-                }
-            };
-            if remote_addr.port == 0 || remote_addr.addr.is_unspecified() {
-                return Err(NetError::InvalidInput);
-            }
-            let len = src.remaining();
-            let previous_len = cork.as_ref().map_or(0, |pending| pending.buf.len());
-            if previous_len
-                .checked_add(len)
-                .ok_or(NetError::MessageTooLong)?
-                > CORK_MAX
-            {
-                return Err(NetError::MessageTooLong);
-            }
-            let mut tmp = alloc::vec![0u8; len];
-            let read = src.read(&mut tmp)?;
-            if let Some(pending) = cork.as_mut() {
-                pending.buf.extend_from_slice(&tmp[..read]);
-            } else {
-                *cork = Some(CorkState {
-                    buf: tmp[..read].to_vec(),
-                    remote: remote_addr,
-                    source: source_addr,
-                });
-            }
-            return Ok(read);
-        }
-
-        request_poll();
-        let mut cork_guard = self.cork.lock();
-        // When flushing corked data, always use the endpoint captured
-        // at the first MSG_MORE call (matching Linux semantics).
-        let (endpoint, local_addr, payload_len) = if let Some(ref c) = *cork_guard {
-            let total = c
-                .buf
-                .len()
-                .checked_add(src.remaining())
-                .ok_or(NetError::MessageTooLong)?;
-            if total > CORK_MAX {
-                return Err(NetError::MessageTooLong);
-            }
-            (c.remote, Some(c.source), total)
-        } else {
-            let resolved = match options.to.clone() {
-                Some(addr) => {
-                    let addr = IpEndpoint::from(addr.into_ip()?);
-                    let src = self.send_source_for_remote(&addr.addr)?;
-                    Some((addr, src))
-                }
-                None => self.remote_endpoint().ok(),
-            };
-            match resolved {
-                Some((remote, source)) => {
-                    if remote.port == 0 || remote.addr.is_unspecified() {
-                        return Err(NetError::InvalidInput);
-                    }
-                    (remote, Some(source), src.remaining())
-                }
-                None => return Err(NetError::DestAddrRequired),
-            }
+        let mut cork = self.cork.lock();
+        let metadata = match cork.as_ref() {
+            Some(pending) => pending.metadata,
+            None => self.send_metadata(options)?,
         };
-        let result = self.with_smol_socket(|socket| {
-            if !socket.is_open() {
-                // not connected
-                Err(NetError::NotConnected)
-            } else if !socket.can_send() {
-                Err(NetError::WouldBlock)
-            } else {
-                self.track_egress_ip_tos(local_addr, endpoint);
-                // UDP allows zero-length payloads (IP header + UDP header only).
-                if payload_len == 0 {
-                    socket
-                        .send(
-                            0,
-                            UdpMetadata {
-                                endpoint,
-                                local_address: local_addr,
-                                meta: PacketMeta::default(),
-                            },
-                        )
-                        .map_err(|e| match e {
-                            smol::SendError::BufferFull => NetError::WouldBlock,
-                            smol::SendError::Unaddressable => NetError::ConnectionRefused,
-                        })?;
-                    *cork_guard = None;
-                    return Ok(0);
-                }
-                let buf = socket
-                    .send(
-                        payload_len,
-                        UdpMetadata {
-                            endpoint,
-                            local_address: local_addr,
-                            meta: PacketMeta::default(),
-                        },
-                    )
-                    .map_err(|e| match e {
-                        smol::SendError::BufferFull => NetError::WouldBlock,
-                        smol::SendError::Unaddressable => NetError::ConnectionRefused,
-                    })?;
-                let mut total_written = 0;
-                let mut cur_read = 0;
-                if let Some(ref c) = *cork_guard {
-                    let n = c.buf.len().min(buf.len());
-                    buf[..n].copy_from_slice(&c.buf[..n]);
-                    total_written += n;
-                }
-                if total_written < buf.len() {
-                    cur_read = src.read(&mut buf[total_written..])?;
-                    total_written += cur_read;
-                }
-                assert_eq!(total_written, buf.len());
-                // Success — clear cork state.
-                *cork_guard = None;
-                // Return only bytes consumed from the *current* user buffer.
-                Ok(cur_read)
-            }
-        })?;
+        let more = options.flags.contains(SendFlags::MORE);
+        let prefix = cork
+            .as_ref()
+            .map_or(&[][..], |pending| pending.buf.as_slice());
+        let len = src.remaining();
+        if (more || cork.is_some()) && len > UDP_TX_BUF_LEN - prefix.len() {
+            return Err(NetError::MessageTooLong);
+        }
+        if more {
+            return CorkState::append(&mut cork, metadata, src, len);
+        }
+
         request_poll();
-        Ok(result)
+        let written = self.enqueue_datagram(metadata, prefix, src, len)?;
+        *cork = None;
+        request_poll();
+        Ok(written)
     }
 
     /// Receives one datagram while honoring peer filters and recv flags.
     fn try_recv(&self, mut dst: impl Write, options: &mut RecvOptions) -> NetResult<usize> {
-        enum ExpectedRemote<'a> {
-            Any(&'a mut SocketAddrEx),
-            AnyDiscard,
-            Expecting(IpEndpoint),
-        }
-        let mut expected_remote = match options.from.as_deref_mut() {
-            Some(addr) => ExpectedRemote::Any(addr),
-            None => match self.remote_endpoint() {
-                Ok((endpoint, _)) => ExpectedRemote::Expecting(endpoint),
-                Err(_) => ExpectedRemote::AnyDiscard,
-            },
-        };
-
         request_poll();
-        self.with_smol_socket(|socket| {
-            if !socket.can_recv() {
-                Err(NetError::WouldBlock)
-            } else {
-                let result = if options.flags.contains(RecvFlags::PEEK) {
-                    socket.peek().map(|(data, meta)| (data, *meta))
-                } else {
-                    socket.recv()
-                };
-                match result {
-                    Ok((src, meta)) => {
-                        match &mut expected_remote {
-                            ExpectedRemote::Any(remote_addr) => {
-                                **remote_addr = SocketAddrEx::Ip(meta.endpoint.into());
-                            }
-                            ExpectedRemote::AnyDiscard => {
-                                // recv() with no addr buffer and no peer — accept from any
-                            }
-                            ExpectedRemote::Expecting(expected) => {
-                                if (!expected.addr.is_unspecified()
-                                    && expected.addr != meta.endpoint.addr)
-                                    || (expected.port != 0 && expected.port != meta.endpoint.port)
-                                {
-                                    return Err(NetError::WouldBlock);
-                                }
-                            }
-                        }
+        self.with_smol_socket(|_| {
+            self.receiver.with_datagram(options.flags, |meta, payload| {
+                let sender = meta.transport.endpoint;
+                if let Some(from) = options.from.as_deref_mut() {
+                    *from = SocketAddrEx::Ip(sender.into());
+                }
 
-                        let read = dst.write(src)?;
-                        if read < src.len() {
-                            trace!("UDP message truncated: {} -> {} bytes", src.len(), read);
-                            if let Some(ref mut truncated) = options.truncated {
-                                **truncated = true;
-                            }
-                        }
-
-                        if let Some(cmsg) = options.cmsg.as_deref_mut()
-                            && let Some(traffic_class) = received_traffic_class(meta.meta)
-                        {
-                            match traffic_class {
-                                ReceivedTrafficClass::Ipv4(tos)
-                                    if self.general.recv_traffic_class() =>
-                                {
-                                    cmsg.push(Box::new(IpCmsg::Ipv6TrafficClass(tos)));
-                                }
-                                ReceivedTrafficClass::Ipv4(tos) if self.general.recv_tos() => {
-                                    cmsg.push(Box::new(IpCmsg::Ipv4Tos(tos)));
-                                }
-                                ReceivedTrafficClass::Ipv6(tclass)
-                                    if self.general.recv_traffic_class() =>
-                                {
-                                    cmsg.push(Box::new(IpCmsg::Ipv6TrafficClass(tclass)));
-                                }
-                                _ => {}
-                            }
-                        }
-
-                        Ok(if options.flags.contains(RecvFlags::TRUNCATE) {
-                            src.len()
-                        } else {
-                            read
-                        })
-                    }
-                    Err(smol::RecvError::Exhausted) => Err(NetError::WouldBlock),
-                    Err(smol::RecvError::Truncated) => {
-                        unreachable!("UDP socket recv never returns Err(Truncated)")
+                let read = dst.write(payload)?;
+                if read < payload.len() {
+                    trace!("UDP message truncated: {} -> {} bytes", payload.len(), read);
+                    if let Some(truncated) = options.truncated.as_deref_mut() {
+                        *truncated = true;
                     }
                 }
-            }
+                if let Some(cmsg) = options.cmsg.as_deref_mut() {
+                    self.append_control_messages(meta, cmsg);
+                }
+                Ok(if options.flags.contains(RecvFlags::TRUNCATE) {
+                    payload.len()
+                } else {
+                    read
+                })
+            })
         })
     }
 
     fn local_addr(&self) -> NetResult<SocketAddrEx> {
-        match self.local_addr.try_lock() {
-            Some(addr) => addr
-                .map(Into::into)
-                .map(SocketAddrEx::Ip)
-                .ok_or(NetError::NotConnected),
-            None => Err(NetError::NotConnected),
-        }
+        let endpoint = *self.local_addr.lock();
+        // A name query must not bind the socket or allocate an ephemeral port.
+        let addr = endpoint
+            .map(Into::into)
+            .unwrap_or_else(|| SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0));
+        Ok(SocketAddrEx::Ip(addr))
     }
 
     fn peer_addr(&self) -> NetResult<SocketAddrEx> {
@@ -589,27 +361,231 @@ impl SocketOps for UdpSocket {
         request_poll();
 
         self.with_smol_socket(|socket| {
-            debug!("UDP socket {}: shutting down", self.handle);
+            debug!("UDP socket {}: shutting down", self.receiver.handle());
             socket.close();
+            self.receiver.close();
         });
         Ok(())
+    }
+}
+
+impl UdpSocket {
+    fn ensure_bound(&self) -> NetResult {
+        if self.local_addr.lock().is_none() {
+            self.bind(SocketAddrEx::Ip(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                0,
+            )))?;
+        }
+        Ok(())
+    }
+
+    fn send_metadata(&self, options: &SendOptions) -> NetResult<UdpMetadata> {
+        let (endpoint, cached_source) = if let Some(address) = options.to.clone() {
+            (IpEndpoint::from(address.into_ip()?), None)
+        } else {
+            let (endpoint, source) = self
+                .remote_endpoint()
+                .map_err(|_| NetError::DestAddrRequired)?;
+            (endpoint, Some(source))
+        };
+        // Destination validation precedes per-message source/interface lookup.
+        if endpoint.port == 0 || endpoint.addr.is_unspecified() {
+            return Err(NetError::InvalidInput);
+        }
+
+        let mut meta = PacketMeta::default();
+        let source = if let Some(packet_info) = options.ipv4_packet_info {
+            let IpAddress::Ipv4(destination) = endpoint.addr else {
+                return Err(NetError::AddressFamilyUnsupported);
+            };
+            let (source, interface) = get_control().ipv4_datagram_source(
+                destination,
+                self.general.device_binding(),
+                packet_info,
+                self.general.broadcast(),
+            )?;
+            meta.id = interface.get();
+            IpAddress::Ipv4(source)
+        } else if let Some(source) = cached_source {
+            source
+        } else {
+            self.send_source_for_remote(&endpoint.addr)?
+        };
+        Ok(UdpMetadata {
+            endpoint,
+            local_address: Some(source),
+            meta,
+        })
+    }
+
+    fn enqueue_datagram(
+        &self,
+        metadata: UdpMetadata,
+        prefix: &[u8],
+        mut src: impl Read,
+        len: usize,
+    ) -> NetResult<usize> {
+        self.with_smol_socket(|socket| {
+            if !socket.is_open() {
+                return Err(NetError::NotConnected);
+            }
+            if !socket.can_send() {
+                return Err(NetError::WouldBlock);
+            }
+            self.track_egress_ip_tos(metadata);
+            let buf = socket
+                .send(prefix.len() + len, metadata)
+                .map_err(|err| match err {
+                    smol::SendError::BufferFull => NetError::WouldBlock,
+                    smol::SendError::Unaddressable => NetError::ConnectionRefused,
+                })?;
+            let (buffered, current) = buf.split_at_mut(prefix.len());
+            buffered.copy_from_slice(prefix);
+            // A zero-length datagram still needs a queue entry.
+            if current.is_empty() {
+                return Ok(0);
+            }
+            let written = src.read(current)?;
+            assert_eq!(written, current.len());
+            Ok(written)
+        })
+    }
+
+    /// Borrows the underlying smoltcp UDP socket by handle.
+    fn with_smol_socket<R>(&self, f: impl FnOnce(&mut smol::Socket) -> R) -> R {
+        SOCKET_SET.with_socket_mut::<smol::Socket, _, _>(self.receiver.handle(), |socket| {
+            let result = f(socket);
+            // bind/close also consume the one-shot private receive registration.
+            self.receiver.arm(socket);
+            result
+        })
+    }
+
+    /// Returns the connected peer and cached source address.
+    fn remote_endpoint(&self) -> NetResult<(IpEndpoint, IpAddress)> {
+        match self.peer_addr.try_lock() {
+            Some(addr) => addr.ok_or(NetError::NotConnected),
+            None => Err(NetError::NotConnected),
+        }
+    }
+
+    fn send_source_for_remote(&self, remote: &IpAddress) -> NetResult<IpAddress> {
+        let source = self.general.select_datagram_source(remote)?;
+        if let Some(local_ep) = *self.local_addr.lock()
+            && !local_ep.addr.is_unspecified()
+        {
+            Ok(local_ep.addr)
+        } else {
+            Ok(source)
+        }
+    }
+
+    fn track_egress_ip_tos(&self, metadata: UdpMetadata) {
+        let tos = self.general.ip_tos();
+        if tos == 0 {
+            return;
+        }
+        let Some(local_addr) = metadata.local_address else {
+            return;
+        };
+        let Some(local) = self.local_addr.lock().map(|endpoint| IpEndpoint {
+            addr: local_addr,
+            port: endpoint.port,
+        }) else {
+            return;
+        };
+        let Some(key) = EgressIpTosKey::exact(IpProtocol::Udp, local, metadata.endpoint) else {
+            return;
+        };
+
+        let mut keys = self.tos_keys.lock();
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+        set_egress_ip_tos(key, tos);
+    }
+
+    fn sync_tracked_egress_ip_tos(&self) {
+        let tos = self.general.ip_tos();
+        for key in self.tos_keys.lock().iter().copied() {
+            set_egress_ip_tos(key, tos);
+        }
+    }
+
+    fn clear_tracked_egress_ip_tos(&self) {
+        for key in self.tos_keys.lock().drain(..) {
+            clear_egress_ip_tos(key);
+        }
+    }
+
+    fn append_control_messages(&self, meta: ReceivedDatagram, cmsg: &mut Vec<CMsgData>) {
+        if self.general.recv_packet_info()
+            && let Some(IpAddress::Ipv4(destination)) = meta.transport.local_address
+        {
+            let (interface, local_address) = meta
+                .packet_info
+                .map(|(interface, info)| (Some(interface), info.local_address))
+                .unwrap_or((None, Ipv4Addr::UNSPECIFIED));
+            cmsg.push(Box::new(IpCmsg::Ipv4PacketInfo {
+                interface,
+                local_address,
+                destination,
+            }));
+        }
+        if self.recv_ttl.load(Ordering::Relaxed)
+            && let Some(ttl) = received_ipv4_ttl(meta.transport.meta)
+        {
+            cmsg.push(Box::new(IpCmsg::Ipv4Ttl(ttl)));
+        }
+        if let Some(traffic_class) = received_traffic_class(meta.transport.meta) {
+            match traffic_class {
+                ReceivedTrafficClass::Ipv4(tos) | ReceivedTrafficClass::Ipv6(tos)
+                    if self.general.recv_traffic_class() =>
+                {
+                    cmsg.push(Box::new(IpCmsg::Ipv6TrafficClass(tos)));
+                }
+                ReceivedTrafficClass::Ipv4(tos) if self.general.recv_tos() => {
+                    cmsg.push(Box::new(IpCmsg::Ipv4Tos(tos)));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl CorkState {
+    fn append(
+        cork: &mut Option<Self>,
+        metadata: UdpMetadata,
+        mut src: impl Read,
+        len: usize,
+    ) -> NetResult<usize> {
+        let mut initial = Self {
+            buf: Vec::new(),
+            metadata,
+        };
+        let buf = &mut cork.as_mut().unwrap_or(&mut initial).buf;
+        let start = buf.len();
+        buf.resize(start + len, 0);
+        let result = src.read(&mut buf[start..]);
+        // Preserve earlier fragments on failure and discard any unused tail.
+        buf.truncate(start + result.as_ref().copied().unwrap_or(0));
+        let read = result?;
+        if cork.is_none() {
+            *cork = Some(initial);
+        }
+        Ok(read)
     }
 }
 
 impl Pollable for UdpSocket {
     fn poll(&self) -> IoEvents {
         request_poll();
-        let Some(local_addr) = self.local_addr.try_lock() else {
-            return IoEvents::empty();
-        };
-        if local_addr.is_none() {
-            return IoEvents::empty();
-        }
-        drop(local_addr);
-
+        // A first send can bind implicitly; writability only needs TX space.
         let mut events = IoEvents::empty();
         self.with_smol_socket(|socket| {
-            events.set(IoEvents::IN, socket.can_recv());
+            events.set(IoEvents::IN, self.receiver.can_recv());
             events.set(IoEvents::OUT, socket.can_send());
         });
         events
@@ -633,13 +609,6 @@ impl Pollable for UdpSocket {
 impl UdpSocket {
     fn arm_poll_sources(&self, events: IoEvents) {
         self.with_smol_socket(|socket| {
-            if events.contains(IoEvents::IN) {
-                socket.register_recv_waker(&Waker::from(Arc::new(SocketDeferPollWake::new(
-                    self.poll_state.clone(),
-                    IoEvents::IN,
-                    self.readiness_version.clone(),
-                ))));
-            }
             if events.contains(IoEvents::OUT) {
                 socket.register_send_waker(&Waker::from(Arc::new(SocketDeferPollWake::new(
                     self.poll_state.clone(),
@@ -674,7 +643,7 @@ impl Drop for UdpSocket {
         flush_egress();
         self.shutdown(Shutdown::Both).ok();
         self.clear_tracked_egress_ip_tos();
-        SOCKET_SET.remove(self.handle);
+        SOCKET_SET.remove(self.receiver.handle());
     }
 }
 

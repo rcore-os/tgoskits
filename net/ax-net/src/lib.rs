@@ -145,8 +145,9 @@ pub use self::{
     readiness::poll_socket_io,
     router::NetDevStats,
     socket::{
-        CMsgData, ConnectStatus, IpCmsg, RecvFlags, RecvOptions, SendFlags, SendOptions, Shutdown,
-        Socket, SocketAddrEx, SocketCmsg, SocketOps, SocketWaitPolicy,
+        CMsgData, ConnectStatus, IpCmsg, Ipv4SendPacketInfo, RecvFlags, RecvOptions,
+        SendCredentials, SendFlags, SendOptions, Shutdown, Socket, SocketAddrEx, SocketCmsg,
+        SocketOps, SocketWaitPolicy,
     },
 };
 
@@ -166,10 +167,6 @@ type DeferredPollEntry = (Arc<PollSet>, IoEvents);
 static DEFERRED_POLL_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 static DEFERRED_POLL_WAKES: LazyLock<Mutex<Vec<DeferredPollEntry>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
-/// `/dev/net/tun` state of every TUN and TAP interface, so `TUNSETIFF` can
-/// reattach a persistent one by name.
-static TUN_DEVICES: LazyLock<Mutex<Vec<Arc<TunShared>>>> = LazyLock::new(|| Mutex::new(Vec::new()));
-
 struct WifiInterfaceControl {
     ifname: alloc::string::String,
     device_index: usize,
@@ -533,6 +530,7 @@ pub fn init_network(
             );
         }
         interfaces.push(NetInterface {
+            tun: None,
             id,
             name,
             kind: InterfaceKind::Ethernet,
@@ -631,6 +629,7 @@ fn register_loopback(router: &mut Router, interfaces: &mut Vec<NetInterface>) ->
         0,
     ));
     interfaces.push(NetInterface {
+        tun: None,
         id: lo_id,
         name: "lo".to_owned(),
         kind: InterfaceKind::Loopback,
@@ -735,7 +734,7 @@ pub fn init_vsock(
 
 fn poll_protocol_until_idle(budget: &mut ProtocolPollBudget) {
     loop {
-        let more = get_service().poll(&mut SOCKET_SET.inner.lock());
+        let more = get_service().poll(&mut SOCKET_SET.inner.lock(), &SOCKET_SET.udp_ingress);
         if let Some(reason) = budget.consume(ax_hal::time::monotonic_time_nanos()) {
             // The protocol executor runs on the protocol owner CPU, and the
             // executor thread is pinned there, so the current CPU is its owner.
@@ -898,55 +897,44 @@ pub fn remove_interface_ipv4(interface_id: InterfaceId, ip: Ipv4Addr, prefix_len
 
 /// Creates a TUN or TAP interface driven by a `/dev/net/tun` file.
 pub fn create_tun(name: &str, kind: InterfaceKind) -> NetResult<Arc<TunShared>> {
-    let shared = get_service().create_tun(name, kind)?;
-    TUN_DEVICES.lock().push(shared.clone());
-    Ok(shared)
+    get_service().create_tun(name, kind)
 }
 
-/// Finds the `/dev/net/tun` state of an existing TUN or TAP interface.
-pub fn tun_shared_by_name(name: &str) -> Option<Arc<TunShared>> {
-    TUN_DEVICES
-        .lock()
-        .iter()
-        .find(|shared| shared.name() == name)
-        .cloned()
+/// Finds the queue of a registered TUN or TAP interface by its stable index.
+pub fn tun_shared_by_id(id: InterfaceId) -> Option<Arc<TunShared>> {
+    get_control().tun_by_id(id)
 }
 
-/// Unregisters a TUN or TAP interface once its last file is closed without
-/// `IFF_PERSIST`.
-pub fn destroy_tun(name: &str) {
-    let removed = {
-        let mut devices = TUN_DEVICES.lock();
-        devices
-            .iter()
-            .position(|shared| shared.name() == name)
-            .map(|index| devices.swap_remove(index))
-    };
-    if removed.is_none() {
-        return;
+/// Returns the current registration of a held TUN or TAP queue.
+pub fn tun_interface(shared: &Arc<TunShared>) -> Option<InterfaceInfo> {
+    get_control().tun_interface(shared)
+}
+
+/// Renames a TUN or TAP interface without changing its index or queues.
+pub fn rename_tun(id: InterfaceId, name: &str) -> NetResult {
+    get_service().rename_tun(id, name)
+}
+
+/// Removes only the interface still owning this non-persistent queue.
+pub fn destroy_tun(shared: &Arc<TunShared>) {
+    let mut service = get_service();
+    if let Some(interface) = tun_interface(shared) {
+        service.remove_tun_interface(interface.id);
+        drop(service);
+        request_poll();
     }
-    if let Some(interface) = interface_by_name(name) {
-        get_service().remove_tun_interface(interface.id);
-    }
-    request_poll();
 }
 
 /// Brings a TUN or TAP interface up or down (`SIOCSIFFLAGS`).
 pub fn set_interface_up(interface_id: InterfaceId, up: bool) -> NetResult {
-    let name = get_control().set_tun_up(interface_id, up)?;
-    if let Some(shared) = tun_shared_by_name(&name) {
-        shared.set_up(up);
-    }
+    get_control().set_tun_up(interface_id, up)?.set_up(up);
     request_poll();
     Ok(())
 }
 
 /// Sets the MTU of a TUN or TAP interface (`SIOCSIFMTU`).
 pub fn set_interface_mtu(interface_id: InterfaceId, mtu: usize) -> NetResult {
-    let name = get_control().set_tun_mtu(interface_id, mtu)?;
-    if let Some(shared) = tun_shared_by_name(&name) {
-        shared.set_mtu(mtu);
-    }
+    get_control().set_tun_mtu(interface_id, mtu)?.set_mtu(mtu);
     Ok(())
 }
 

@@ -4,8 +4,7 @@ use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering;
 
 use ax_lazyinit::LazyInit;
-use ax_runtime::hal::time::wall_time;
-use axfs_ng_vfs::{NodePermission, VfsError};
+use axfs_ng_vfs::VfsError;
 
 use super::proc_file;
 use crate::{
@@ -18,27 +17,19 @@ use crate::{
 
 static BOOT_ID: LazyInit<String> = LazyInit::new();
 fn boot_id_proc_file(fs: Arc<SimpleFs>) -> Option<Arc<SimpleFile>> {
-    let generated_boot_id = boot_id_from_entropy(ax_runtime::hal::boot::boot_entropy())?;
-    let boot_id = BOOT_ID.get_or_init(|| generated_boot_id).clone();
-    let file = SimpleFile::new_regular(fs, move || Ok(boot_id.clone()));
-    let now = wall_time();
-    file.set_attrs(
-        NodePermission::from_bits_truncate(0o444),
-        0,
-        0,
-        now,
-        now,
-        now,
-    );
-    Some(file)
-}
-
-fn boot_id_from_entropy(boot_entropy: Option<[u8; 32]>) -> Option<String> {
-    let boot_entropy = boot_entropy?;
-    let random_bytes = boot_entropy[..16]
-        .try_into()
-        .expect("boot entropy contains 16 UUID bytes");
-    Some(format_boot_id(random_bytes))
+    // Linux `proc_do_uuid()` draws boot_id from the CRNG. An unseeded CRNG
+    // would publish a predictable identifier, so the file stays absent.
+    if !crate::random::rng_is_initialized() {
+        return None;
+    }
+    let boot_id = BOOT_ID
+        .get_or_init(|| {
+            let mut random_bytes = [0; 16];
+            crate::random::get_random_bytes(&mut random_bytes);
+            format_boot_id(random_bytes)
+        })
+        .clone();
+    Some(proc_file(fs, 0o444, move || Ok(boot_id.clone())))
 }
 
 fn format_boot_id(mut random_bytes: [u8; 16]) -> String {
@@ -228,8 +219,20 @@ const SYSCTL_ROOT: &[SysctlEntry] = &[
     sysctl_entry!("user", |fs| sysctl_dir(fs, SYSCTL_USER)),
 ];
 
+/// Builds the read-only `/proc/sys/kernel/ngroups_max` file. The text is
+/// formatted at read time from `NGROUPS_MAX`, the same constant
+/// `sys_setgroups` enforces, so the published limit cannot drift from the
+/// real one. Mode `0o444` matches Linux's read-only exposure of this table
+/// entry on kernels where `ngroups_max` is not runtime-tunable.
+fn ngroups_max_proc_file(fs: &Arc<SimpleFs>) -> Arc<SimpleFile> {
+    proc_file(fs.clone(), 0o444, || {
+        Ok(format!("{}\n", crate::syscall::NGROUPS_MAX))
+    })
+}
+
 const SYSCTL_KERNEL: &[SysctlEntry] = &[
     sysctl_entry!("pid_max", |fs| unsupported_limit_sysctl_file(fs, "32768\n")),
+    sysctl_entry!("ngroups_max", |fs| ngroups_max_proc_file(fs)),
     sysctl_readonly!("osrelease", "6.6.0-starry\n"),
     sysctl_readonly!("ostype", "Linux\n"),
     sysctl_entry!("hostname", |fs| uts_name_proc_file(

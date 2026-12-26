@@ -14,8 +14,8 @@ use core::{
 use ax_io::{Cursor, IoBuf, IoBufMut, Read, Write};
 use ax_net::{
     ConnectStatus, InterfaceFlags, InterfaceId, InterfaceInfo, InterfaceKind, NetError, RecvFlags,
-    RecvOptions, SendFlags, SendOptions, Socket as SocketInner, SocketAddrEx, SocketOps,
-    SocketWaitPolicy,
+    RecvOptions, SendCredentials, SendFlags, SendOptions, Socket as SocketInner, SocketAddrEx,
+    SocketOps, SocketWaitPolicy,
     options::{Configurable, GetSocketOption, SetSocketOption, UnixCredentials},
     poll_socket_io,
 };
@@ -26,32 +26,23 @@ use linux_raw_sys::{
         FIONREAD, SIOCADDRT, SIOCDELRT, SIOCGIFADDR, SIOCGIFBRDADDR, SIOCGIFCONF, SIOCGIFDSTADDR,
         SIOCGIFFLAGS, SIOCGIFHWADDR, SIOCGIFINDEX, SIOCGIFMAP, SIOCGIFMETRIC, SIOCGIFMTU,
         SIOCGIFNETMASK, SIOCGIFSLAVE, SIOCGIFTXQLEN, SIOCSIFADDR, SIOCSIFFLAGS, SIOCSIFMTU,
-        SIOCSIFNETMASK,
+        SIOCSIFNAME, SIOCSIFNETMASK,
     },
-    net::{AF_INET, ifreq},
+    net::{AF_INET, ifreq, net_device_flags::IFF_UP},
 };
 
-use super::{FileLike, Kstat, StatfsIdentity};
+use super::{FileLike, InodeKey, Kstat, StatfsIdentity, allocate_socket_inode, link};
 use crate::{
     Errno, StarryError, StarryResult,
     file::{IoDst, IoSrc, get_file_like},
     mm::{VmMutPtr, vm_read_slice, vm_write_slice},
+    namespace::NetNamespaceView,
     task::{
         UserTaskRef, current_pid_view, current_user_task,
         future::{UserWaitOutcome, block_on_user_timeout},
     },
 };
 
-pub(super) const ARPHRD_ETHER: u16 = 1;
-pub(super) const ARPHRD_LOOPBACK: u16 = 772;
-const ARPHRD_NONE: u16 = 0xfffe;
-const IFF_UP: i16 = 0x0001;
-const IFF_BROADCAST: i16 = 0x0002;
-const IFF_LOOPBACK: i16 = 0x0008;
-const IFF_POINTOPOINT: i16 = 0x0010;
-const IFF_NOARP: i16 = 0x0080;
-const IFF_RUNNING: i16 = 0x0040;
-const IFF_MULTICAST: i16 = 0x1000;
 const IFREQ_NAME_LEN: usize = 16;
 const IFREQ_DATA_OFFSET: usize = 16;
 const IFREQ_COMPAT_LEN: usize = 40;
@@ -74,7 +65,9 @@ const RTF_HOST: u16 = 0x0004;
 const SOCKET_RECEIVE_STAGING_LIMIT: usize = 64 * 1024;
 
 pub struct Socket {
+    network: NetNamespaceView,
     inner: SocketInner,
+    inode: u64,
     ip_domain: u32,
     async_mode: AtomicBool,
     owner: AtomicI32,
@@ -82,12 +75,22 @@ pub struct Socket {
 
 impl Socket {
     pub fn new(inner: SocketInner, ip_domain: u32) -> Self {
+        Self::in_network(inner, ip_domain, NetNamespaceView::current())
+    }
+
+    fn in_network(inner: SocketInner, ip_domain: u32, network: NetNamespaceView) -> Self {
         Self {
+            network,
             inner,
+            inode: allocate_socket_inode(),
             ip_domain,
             async_mode: AtomicBool::new(false),
             owner: AtomicI32::new(0),
         }
+    }
+
+    pub(crate) fn network(&self) -> &NetNamespaceView {
+        &self.network
     }
 
     /// Copies a task-owned source into kernel memory before entering ax-net.
@@ -178,20 +181,36 @@ impl Socket {
     }
 
     /// Waits for and removes one accepted connection from a listener.
-    pub(crate) fn accept_user(&self, current: &UserTaskRef) -> StarryResult<SocketInner> {
+    pub(crate) fn accept_user(&self, current: &UserTaskRef) -> StarryResult<Self> {
         let policy = self.inner.recv_wait_policy(false)?;
-        wait_socket_io(
+        let inner = wait_socket_io(
             current,
             self,
             IoEvents::IN,
             policy,
             StarryError::WouldBlock,
             || self.inner.try_accept(),
-        )
+        )?;
+        Ok(Self::in_network(
+            inner,
+            self.ip_domain,
+            self.network.clone(),
+        ))
     }
 
     pub fn ip_domain(&self) -> u32 {
         self.ip_domain
+    }
+
+    pub(crate) fn is_inet(&self) -> bool {
+        matches!(
+            &self.inner,
+            SocketInner::Tcp(_) | SocketInner::Udp(_) | SocketInner::Raw(_)
+        )
+    }
+
+    pub(crate) fn is_unix(&self) -> bool {
+        matches!(&self.inner, SocketInner::Unix(_))
     }
 
     /// Captures the current process generation for Unix socket ownership.
@@ -209,7 +228,8 @@ impl Socket {
     }
 
     /// Projects a transport-owned process generation into the caller's active
-    /// PID namespace while retaining numeric credentials for generic users.
+    /// PID and user namespaces. Transport UID/GID values retain their stable
+    /// initial-namespace identity until this Linux ABI projection.
     pub(crate) fn project_unix_credentials(credentials: &UnixCredentials) -> UnixCredentials {
         let pid = credentials.identity::<crate::task::PidIdentity>().map_or(
             credentials.pid,
@@ -219,11 +239,20 @@ impl Socket {
                     .map_or(0, |number| number.get())
             },
         );
-        UnixCredentials::from_parts(pid, credentials.uid, credentials.gid)
+        let current = current_user_task();
+        let receiver = current.as_thread().cred();
+        let user_ns = receiver.user_namespace().lock_irqsave();
+        UnixCredentials::from_parts(
+            pid,
+            user_ns.project_kernel_uid(credentials.uid).unwrap_or(65534),
+            user_ns.project_kernel_gid(credentials.gid).unwrap_or(65534),
+        )
     }
 
     pub(crate) fn with_current_sender_credentials(mut options: SendOptions) -> SendOptions {
-        options.sender_credentials = Some(Self::current_unix_credentials());
+        options
+            .sender_credentials
+            .get_or_insert_with(|| SendCredentials::Implicit(Self::current_unix_credentials()));
         options
     }
 }
@@ -263,36 +292,6 @@ fn allocate_socket_staging(len: usize) -> StarryResult<Vec<u8>> {
     Ok(buffer)
 }
 
-/// Returns whether the calling task can observe the root network namespace.
-///
-/// This query remains at the file-object boundary because these methods are
-/// also invoked outside syscall dispatch. A future network-namespace ownership
-/// refactor should attach the namespace to each socket, as Linux does, instead
-/// of extending a syscall task capability into the portable socket layer.
-pub(super) fn in_root_net_ns() -> bool {
-    let current = current_user_task();
-    let namespace = current.as_thread().proc_data.namespace_snapshot();
-    namespace.net_ns.lock_irqsave().ns_id == 0
-}
-
-pub(super) fn visible_interfaces() -> impl Iterator<Item = InterfaceInfo> {
-    ax_net::interfaces()
-        .into_iter()
-        .filter(|info| in_root_net_ns() || info.kind == InterfaceKind::Loopback)
-}
-
-pub(super) fn visible_interface_by_id(id: InterfaceId) -> StarryResult<InterfaceInfo> {
-    ax_net::interface_by_id(id)
-        .filter(|info| in_root_net_ns() || info.kind == InterfaceKind::Loopback)
-        .ok_or(StarryError::NoSuchDevice)
-}
-
-pub(super) fn first_visible_ethernet() -> StarryResult<InterfaceInfo> {
-    visible_interfaces()
-        .find(|info| info.kind == InterfaceKind::Ethernet)
-        .ok_or(StarryError::NoSuchDevice)
-}
-
 fn read_user_bytes<const N: usize>(
     current: &crate::task::UserTaskRef,
     ptr: *const u8,
@@ -307,19 +306,23 @@ fn read_ifreq_name(
     arg: usize,
 ) -> StarryResult<alloc::string::String> {
     let name = read_user_bytes::<IFREQ_NAME_LEN>(current, arg as *const u8)?;
-    let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+    let end = name
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(IFREQ_NAME_LEN - 1);
     core::str::from_utf8(&name[..end])
         .map(str::to_owned)
         .map_err(|_| StarryError::InvalidInput)
 }
 
 fn read_ifreq_interface(
+    network: &NetNamespaceView,
     current: &crate::task::UserTaskRef,
     arg: usize,
 ) -> StarryResult<InterfaceInfo> {
     let name = read_ifreq_name(current, arg)?;
-    ax_net::interface_by_name(&name)
-        .filter(|info| in_root_net_ns() || info.kind == InterfaceKind::Loopback)
+    network
+        .interface_by_name(&name)
         .ok_or(StarryError::NoSuchDevice)
 }
 
@@ -364,13 +367,14 @@ fn write_ifreq_name(
 /// `Some(result)` when `cmd` is a device ioctl this layer owns, `None` otherwise
 /// so the caller can try family-specific commands or fall back to `ENOTTY`.
 pub(super) fn device_ioctl(
+    network: &NetNamespaceView,
     current: &crate::task::UserTaskRef,
     cmd: u32,
     arg: usize,
 ) -> Option<StarryResult<usize>> {
     let result = (|| -> StarryResult<usize> {
         match cmd {
-            SIOCGIFCONF => write_ifconf(current, arg)?,
+            SIOCGIFCONF => write_ifconf(network, current, arg)?,
             SIOCGIFNAME => {
                 // Map ifr_ifindex -> ifr_name (Linux dev_ifname); inverse of
                 // SIOCGIFINDEX. The index arrives in the ifr_ifru union.
@@ -378,48 +382,62 @@ pub(super) fn device_ioctl(
                     current,
                     (arg + IFREQ_DATA_OFFSET) as *const u8,
                 )?);
-                let info = visible_interface_by_id(InterfaceId::new(idx as u32))?;
+                let info = network
+                    .interface_by_id(InterfaceId::new(idx as u32))
+                    .ok_or(StarryError::NoSuchDevice)?;
                 write_ifreq_name(current, arg, &info.name)?;
             }
             SIOCGIFFLAGS => {
-                let info = read_ifreq_interface(current, arg)?;
-                write_ifreq_data(current, arg, &linux_flags(&info).to_ne_bytes())?;
+                let info = read_ifreq_interface(network, current, arg)?;
+                write_ifreq_data(current, arg, &link::ifreq_flags(info.flags).to_ne_bytes())?;
             }
             SIOCSIFFLAGS => {
                 let flags = read_ifreq_flags(current, arg)?;
-                require_net_admin(current)?;
-                let info = read_ifreq_interface(current, arg)?;
+                require_net_admin(network, current)?;
+                let info = read_ifreq_interface(network, current, arg)?;
                 if info.kind.is_tun_tap() {
-                    ax_net::set_interface_up(info.id, flags & IFF_UP != 0)?;
-                } else if flags != linux_flags(&info) {
+                    ax_net::set_interface_up(info.id, flags & IFF_UP as i16 != 0)?;
+                } else if flags != link::ifreq_flags(info.flags) {
                     return Err(StarryError::OperationNotSupported);
                 }
+            }
+            SIOCSIFNAME => {
+                require_net_admin(network, current)?;
+                require_initial_network_control(network)?;
+                let info = read_ifreq_interface(network, current, arg)?;
+                let name = read_ifreq_name(current, arg + IFREQ_DATA_OFFSET)?;
+                ax_net::rename_tun(info.id, &name)?;
             }
             SIOCSIFMTU => {
                 let mtu = i32::from_ne_bytes(read_user_bytes::<4>(
                     current,
                     (arg + IFREQ_DATA_OFFSET) as *const u8,
                 )?);
-                require_net_admin(current)?;
-                let info = read_ifreq_interface(current, arg)?;
+                require_net_admin(network, current)?;
+                let info = read_ifreq_interface(network, current, arg)?;
                 let mtu = usize::try_from(mtu).map_err(|_| StarryError::InvalidInput)?;
+                require_initial_network_control(network)?;
                 ax_net::set_interface_mtu(info.id, mtu)?;
             }
             SIOCSIFADDR => {
                 let sockaddr = read_ifreq_sockaddr(current, arg)?;
-                require_net_admin(current)?;
+                require_net_admin(network, current)?;
                 let ip = sockaddr_in_address(&sockaddr)?;
-                set_interface_address(&read_ifreq_interface(current, arg)?, ip)?;
+                let info = read_ifreq_interface(network, current, arg)?;
+                require_initial_network_control(network)?;
+                set_interface_address(&info, ip)?;
             }
             SIOCSIFNETMASK => {
                 let sockaddr = read_ifreq_sockaddr(current, arg)?;
-                require_net_admin(current)?;
+                require_net_admin(network, current)?;
                 let mask = sockaddr_in_address(&sockaddr)?;
-                set_interface_netmask(&read_ifreq_interface(current, arg)?, mask)?;
+                let info = read_ifreq_interface(network, current, arg)?;
+                require_initial_network_control(network)?;
+                set_interface_netmask(&info, mask)?;
             }
-            SIOCADDRT | SIOCDELRT => write_route(current, cmd, arg)?,
+            SIOCADDRT | SIOCDELRT => write_route(network, current, cmd, arg)?,
             SIOCGIFADDR => {
-                let info = read_ifreq_interface(current, arg)?;
+                let info = read_ifreq_interface(network, current, arg)?;
                 write_ifreq_sockaddr(
                     current,
                     arg,
@@ -427,7 +445,7 @@ pub(super) fn device_ioctl(
                 )?;
             }
             SIOCGIFDSTADDR => {
-                let info = read_ifreq_interface(current, arg)?;
+                let info = read_ifreq_interface(network, current, arg)?;
                 let addr = if matches!(info.kind, InterfaceKind::Loopback | InterfaceKind::Tun) {
                     interface_ipv4(&info)?.address.address().octets()
                 } else {
@@ -436,7 +454,7 @@ pub(super) fn device_ioctl(
                 write_ifreq_sockaddr(current, arg, addr)?;
             }
             SIOCGIFBRDADDR => {
-                let info = read_ifreq_interface(current, arg)?;
+                let info = read_ifreq_interface(network, current, arg)?;
                 let ipv4 = interface_ipv4(&info)?;
                 let addr = match info.kind {
                     InterfaceKind::Loopback => ipv4.address.address().octets(),
@@ -447,7 +465,7 @@ pub(super) fn device_ioctl(
                 write_ifreq_sockaddr(current, arg, addr)?;
             }
             SIOCGIFNETMASK => {
-                let info = read_ifreq_interface(current, arg)?;
+                let info = read_ifreq_interface(network, current, arg)?;
                 write_ifreq_sockaddr(
                     current,
                     arg,
@@ -455,28 +473,25 @@ pub(super) fn device_ioctl(
                 )?;
             }
             SIOCGIFHWADDR => {
-                let info = read_ifreq_interface(current, arg)?;
-                match info.kind {
+                let info = read_ifreq_interface(network, current, arg)?;
+                let address: &[u8] = match info.kind {
                     InterfaceKind::Ethernet | InterfaceKind::Tap => {
-                        let mac = info.mac.ok_or(StarryError::NoSuchDevice)?;
-                        write_ifreq_hwaddr(current, arg, ARPHRD_ETHER, &mac.0)?
+                        &info.mac.as_ref().ok_or(StarryError::NoSuchDevice)?.0
                     }
-                    InterfaceKind::Loopback => {
-                        write_ifreq_hwaddr(current, arg, ARPHRD_LOOPBACK, &[])?
-                    }
-                    InterfaceKind::Tun => write_ifreq_hwaddr(current, arg, ARPHRD_NONE, &[])?,
-                }
+                    InterfaceKind::Loopback | InterfaceKind::Tun => &[],
+                };
+                write_ifreq_hwaddr(current, arg, link::hardware_type(info.kind), address)?;
             }
             SIOCGIFMTU => {
-                let mtu = read_ifreq_interface(current, arg)?.mtu as i32;
+                let mtu = read_ifreq_interface(network, current, arg)?.mtu as i32;
                 write_ifreq_data(current, arg, &mtu.to_ne_bytes())?;
             }
             SIOCGIFMETRIC => {
-                read_ifreq_interface(current, arg)?;
+                read_ifreq_interface(network, current, arg)?;
                 write_ifreq_data(current, arg, &0i32.to_ne_bytes())?;
             }
             SIOCGIFMAP => {
-                read_ifreq_interface(current, arg)?;
+                read_ifreq_interface(network, current, arg)?;
                 write_ifreq_data(current, arg, &[0; 24])?;
             }
             // In the "can be done by all, return a value" read-only group with the
@@ -484,16 +499,16 @@ pub(super) fn device_ioctl(
             // report: an unknown name is ENODEV (read_ifreq_interface) and a resolved
             // interface is EINVAL (Linux net/core/dev_ioctl.c dev_ifsioc_locked).
             SIOCGIFSLAVE => {
-                read_ifreq_interface(current, arg)?;
+                read_ifreq_interface(network, current, arg)?;
                 return Err(StarryError::InvalidInput);
             }
             SIOCGIFTXQLEN => {
-                read_ifreq_interface(current, arg)?;
+                read_ifreq_interface(network, current, arg)?;
                 let qlen_ptr = (arg + offset_of!(ifreq, ifr_ifru)) as *mut i32;
                 qlen_ptr.vm_write(current, 1000)?;
             }
             SIOCGIFINDEX => {
-                let idx = read_ifreq_interface(current, arg)?.id.get() as i32;
+                let idx = read_ifreq_interface(network, current, arg)?.id.get() as i32;
                 write_ifreq_data(current, arg, &idx.to_ne_bytes())?;
             }
             // Link speed/duplex query. No PHY is emulated, so report "not supported" the way a
@@ -503,7 +518,7 @@ pub(super) fn device_ioctl(
             // yields ENODEV, then fault on a bad ifr_data pointer, keeping Linux's error priority
             // (ENODEV, then EFAULT, then EOPNOTSUPP) and parity with the sibling SIOC*IF* arms.
             SIOCETHTOOL => {
-                read_ifreq_interface(current, arg)?;
+                read_ifreq_interface(network, current, arg)?;
                 let data_ptr = usize::from_ne_bytes(read_user_bytes::<8>(
                     current,
                     (arg + IFREQ_DATA_OFFSET) as *const u8,
@@ -522,11 +537,26 @@ pub(super) fn device_ioctl(
 }
 
 /// `dev_ioctl` and `devinet_ioctl` require `CAP_NET_ADMIN` for changes.
-fn require_net_admin(current: &crate::task::UserTaskRef) -> StarryResult<()> {
-    if current.as_thread().cred().has_cap(CAP_NET_ADMIN) {
+pub(super) fn require_net_admin(
+    network: &NetNamespaceView,
+    current: &crate::task::UserTaskRef,
+) -> StarryResult<()> {
+    let owner = network.owner();
+    if current.as_thread().cred().has_cap_in(&owner, CAP_NET_ADMIN) {
         Ok(())
     } else {
         Err(StarryError::OperationNotPermitted)
+    }
+}
+
+/// Mutable interface and route state still belongs to the initial namespace.
+/// A child namespace may observe loopback and repeat its existing flags, but
+/// must not use its local capabilities to change the shared network service.
+pub(super) fn require_initial_network_control(network: &NetNamespaceView) -> StarryResult<()> {
+    if network.is_root() {
+        Ok(())
+    } else {
+        Err(StarryError::OperationNotSupported)
     }
 }
 
@@ -609,9 +639,14 @@ fn set_interface_netmask(info: &InterfaceInfo, mask: [u8; 4]) -> StarryResult<()
 }
 
 /// `SIOCADDRT` and `SIOCDELRT`: `ip_rt_ioctl` over `rtentry_to_fib_config`.
-fn write_route(current: &crate::task::UserTaskRef, cmd: u32, arg: usize) -> StarryResult<()> {
+fn write_route(
+    network: &NetNamespaceView,
+    current: &crate::task::UserTaskRef,
+    cmd: u32,
+    arg: usize,
+) -> StarryResult<()> {
     let rt = read_user_bytes::<RTENTRY_LEN>(current, arg as *const u8)?;
-    require_net_admin(current)?;
+    require_net_admin(network, current)?;
     let family = |offset: usize| u16::from_ne_bytes([rt[offset], rt[offset + 1]]);
     let address = |offset: usize| {
         [
@@ -651,10 +686,10 @@ fn write_route(current: &crate::task::UserTaskRef, cmd: u32, arg: usize) -> Star
     let info = core::str::from_utf8(&name[..len])
         .ok()
         .filter(|name| !name.contains(':'))
-        .and_then(ax_net::interface_by_name)
-        .filter(|info| in_root_net_ns() || info.kind == InterfaceKind::Loopback)
+        .and_then(|name| network.interface_by_name(name))
         .ok_or(StarryError::NoSuchDevice)?;
 
+    require_initial_network_control(network)?;
     let gateway = (family(RT_GATEWAY) == AF_INET as u16 && address(RT_GATEWAY) != [0; 4])
         .then(|| core::net::Ipv4Addr::from(address(RT_GATEWAY)));
     let destination = core::net::Ipv4Addr::from(destination);
@@ -730,46 +765,25 @@ fn ipv4_netmask(prefix_len: u8) -> [u8; 4] {
     (!0u32 << (32 - prefix_len)).to_be_bytes()
 }
 
-fn ipv4_broadcast(config: ax_net::Ipv4InterfaceConfig) -> [u8; 4] {
+pub(super) fn ipv4_broadcast(config: ax_net::Ipv4InterfaceConfig) -> [u8; 4] {
     let ip = u32::from_be_bytes(config.address.address().octets());
     let mask = u32::from_be_bytes(ipv4_netmask(config.address.prefix_len()));
     (ip | !mask).to_be_bytes()
 }
 
-fn linux_flags(info: &InterfaceInfo) -> i16 {
-    let mut flags = 0;
-    if info.flags.contains(InterfaceFlags::UP) {
-        flags |= IFF_UP;
-    }
-    if info.flags.contains(InterfaceFlags::RUNNING) {
-        flags |= IFF_RUNNING;
-    }
-    if info.flags.contains(InterfaceFlags::LOOPBACK) {
-        flags |= IFF_LOOPBACK;
-    }
-    if info.flags.contains(InterfaceFlags::BROADCAST) {
-        flags |= IFF_BROADCAST;
-    }
-    if info.flags.contains(InterfaceFlags::MULTICAST) {
-        flags |= IFF_MULTICAST;
-    }
-    if info.flags.contains(InterfaceFlags::POINTOPOINT) {
-        flags |= IFF_POINTOPOINT;
-    }
-    if info.flags.contains(InterfaceFlags::NOARP) {
-        flags |= IFF_NOARP;
-    }
-    flags
-}
-
-fn write_ifconf(current: &crate::task::UserTaskRef, arg: usize) -> StarryResult<()> {
+fn write_ifconf(
+    network: &NetNamespaceView,
+    current: &crate::task::UserTaskRef,
+    arg: usize,
+) -> StarryResult<()> {
     let mut len = read_user_bytes::<4>(current, (arg + IFCONF_LEN_OFFSET) as *const u8)?;
     let ifc_len = i32::from_ne_bytes(len);
     let buf = usize::from_ne_bytes(read_user_bytes::<{ core::mem::size_of::<usize>() }>(
         current,
         (arg + IFCONF_BUF_OFFSET) as *const u8,
     )?);
-    let interfaces: alloc::vec::Vec<_> = visible_interfaces()
+    let interfaces: alloc::vec::Vec<_> = network
+        .interfaces()
         .filter_map(|info| {
             info.ipv4
                 .map(|ipv4| (info.name, ipv4.address.address().octets()))
@@ -823,10 +837,15 @@ impl FileLike for Socket {
 
     fn stat(&self) -> StarryResult<Kstat> {
         Ok(Kstat {
+            ino: self.inode,
             mode: S_IFSOCK | 0o777u32,
             blksize: 4096,
             ..Default::default()
         })
+    }
+
+    fn inode_key(&self) -> Option<InodeKey> {
+        Some(InodeKey::Socket(self.inode))
     }
 
     fn nonblocking(&self) -> bool {
@@ -865,7 +884,7 @@ impl FileLike for Socket {
     }
 
     fn path(&self) -> Cow<'_, str> {
-        format!("socket:[{}]", self as *const _ as usize).into()
+        format!("socket:[{}]", self.inode).into()
     }
 
     fn open_flags(&self) -> u32 {
@@ -885,7 +904,7 @@ impl FileLike for Socket {
             (arg as *mut c_int).vm_write(current, available)?;
             return Ok(0);
         }
-        if let Some(result) = device_ioctl(current, cmd, arg) {
+        if let Some(result) = device_ioctl(&self.network, current, cmd, arg) {
             return result;
         }
         if super::wext::is_wext_ioctl(cmd) {

@@ -166,6 +166,15 @@ impl VmDevicePlan {
         Ok(Self { graph })
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_host_passthrough(&self) -> bool {
+        // Forwarded I/O ports can control a physical device without adding
+        // a stage-2 mapping. An explicit host mapping also grants access.
+        self.graph.nodes().any(|node| {
+            node.kind() == DeviceNodeKind::HostPassthrough || node.host_mapping().is_some()
+        })
+    }
+
     pub(crate) const fn graph(&self) -> &ResolvedDeviceGraph {
         &self.graph
     }
@@ -208,8 +217,6 @@ impl ArchitectureVmPlan for SimpleVmPlan {
 mod tests {
     use std::sync::Arc;
 
-    use axvm_types::{VmMemConfig, VmMemMappingType};
-
     use super::*;
     use crate::{
         AxVmError,
@@ -245,12 +252,7 @@ mod tests {
         let config = AxVMConfig::new(AxVMConfigParams {
             id: 1,
             phys_cpu_ls: PhysCpuList::new(1, None, None),
-            memory_regions: vec![VmMemConfig {
-                gpa: 0x8000_0000,
-                size: 0x2000,
-                flags: 0x7,
-                map_type: VmMemMappingType::MapIdentical,
-            }],
+            memory_regions: vec![axvm_types::GuestRamRequest::fixed(0x8000_0000, 0x2000).unwrap()],
             ..Default::default()
         });
         let nodes = vec![DeviceNodeSpec::virtual_device(

@@ -601,6 +601,16 @@ impl ThreadSignalManager {
     /// normal delivery path owns any subsequent fatal group decision.
     /// `is_traced` distinguishes Linux's protected-init rule from job stopping.
     pub fn force_signal(&self, sig: SignalInfo, is_traced: bool) {
+        self.force_signal_inner(sig, is_traced, false);
+    }
+
+    /// Forces a signal with `SIG_DFL` semantics, even if a handler is installed.
+    /// The disposition change and signal publication share the same locks.
+    pub fn force_signal_with_default_action(&self, sig: SignalInfo, is_traced: bool) {
+        self.force_signal_inner(sig, is_traced, true);
+    }
+
+    fn force_signal_inner(&self, sig: SignalInfo, is_traced: bool, use_default_action: bool) {
         let signo = sig.signo();
         let mut prepared = Some(crate::pending::PreparedSignalInfo::new(sig));
         let actions_owner = self.proc.actions();
@@ -608,7 +618,10 @@ impl ThreadSignalManager {
             let mut actions = actions_owner.lock_irqsave();
             let mut blocked = self.blocked.lock_irqsave();
             let action = &mut actions[signo];
-            if blocked.has(signo) || matches!(action.disposition, SignalDisposition::Ignore) {
+            if use_default_action
+                || blocked.has(signo)
+                || matches!(action.disposition, SignalDisposition::Ignore)
+            {
                 action.disposition = SignalDisposition::Default;
                 blocked.remove(signo);
             }
@@ -771,9 +784,14 @@ impl ThreadSignalManager {
         *depth = depth.saturating_sub(1);
     }
 
-    /// Gets current pending signals.
+    /// Gets signals pending for this thread or shared by its process.
     pub fn pending(&self) -> SignalSet {
         self.pending.lock_irqsave().set | self.proc.pending()
+    }
+
+    /// Gets the thread's private pending signals, excluding the process queue.
+    pub fn private_pending(&self) -> SignalSet {
+        self.pending.lock_irqsave().set
     }
 
     /// Resets the alternate signal stack to the default (disabled, addr=0)

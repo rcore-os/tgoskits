@@ -135,7 +135,9 @@ where
     A: Fn() -> bool,
 {
     let output = executor.run(future.into_future(), |condition| {
-        condition.park_until(deadline, &should_abort).expect("user executor park failed");
+        condition
+            .park_until(deadline, &should_abort)
+            .expect("user executor park failed");
     });
     drop(executor);
     output
@@ -203,7 +205,9 @@ impl IrqNotify {
     /// Blocks the sole service thread until one notification is available.
     #[track_caller]
     pub fn wait(&self) {
-        self.current_worker().wait(&self.event).expect("Starry IRQ worker wait failed");
+        self.current_worker()
+            .wait(&self.event)
+            .expect("Starry IRQ worker wait failed");
     }
 
     fn current_worker(&self) -> &IrqWorkerWaiter {
@@ -358,16 +362,6 @@ where
         }
     })
     .await
-}
-
-/// Waits until the relative duration elapses.
-pub async fn sleep(duration: Duration) {
-    sleep_until(monotonic_time().saturating_add(duration)).await;
-}
-
-/// Waits until a monotonic deadline.
-pub async fn sleep_until(deadline: TimeValue) {
-    TimerFuture::new(deadline).await;
 }
 
 /// Requires a future to complete before an optional monotonic deadline.

@@ -348,9 +348,8 @@ impl IRxQueue for E1000RxQueue {
         }
 
         self.next_reclaim = (idx + 1) % QUEUE_SIZE;
-        self.buffers[idx].take().map(|buffer| RxCompletion {
-            buffer,
-            packet_len: desc.length as usize,
-        })
+        self.buffers[idx]
+            .take()
+            .map(|buffer| RxCompletion::from_dma(buffer, desc.length as usize))
     }
 }

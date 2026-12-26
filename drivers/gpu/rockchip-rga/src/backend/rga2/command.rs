@@ -544,22 +544,6 @@ mod mmu_off_tests {
     }
 
     #[test]
-    fn imported_backing_phys_flows_into_command() {
-        let backing = crate::buffer::RgaBufferBacking::Imported {
-            phys_addr: 0x4002_0000,
-            len: 64 * 48 * 4,
-        };
-        let dst = ImageDesc::rgb(64, 48, 64 * 4, PixelFormat::Rgba8888, backing.phys_addr());
-        let cmd = encode_fill(dst, 0xAABB_CCDD).unwrap();
-        // `len` is for caller-side bounds checking, not command encoding — only phys_addr
-        // flows into the hardware register, which is what this test verifies.
-        assert_eq!(
-            cmd.register(registers::DST_Y_RGB_BASE_ADDR),
-            Some(0x4002_0000)
-        );
-    }
-
-    #[test]
     fn blit_downscale_programs_factor_and_mode() {
         let src = ImageDesc::rgb(1920, 1080, 1920 * 3, PixelFormat::Rgb888, 0x4000_0000);
         let dst = ImageDesc::rgb(640, 360, 640 * 3, PixelFormat::Rgb888, 0x4100_0000);

@@ -1,0 +1,31 @@
+schema_version = 3
+phase = "test"
+group = "Workspace"
+
+# Shared bootloader routes are not owned by any one OS.
+
+[[check]]
+id = "test-axloader-http-smoke"
+impact_packages = ["axloader", "someboot"]
+impact_targets = ["arceos:x86_64", "starry:x86_64", "axvisor:x86_64"]
+name = "UEFI x86_64 · AxLoader 3OS HTTP boot"
+runner = "kvm-intel"
+# Cold runners may spend most of the original 45-minute budget on checkout and builds.
+timeout_minutes = 90
+command = "cargo xtask axloader test qemu --target x86_64-unknown-uefi"
+
+[[check]]
+id = "test-axloader-riscv64-efi"
+impact_packages = ["axloader", "someboot", "arceos-riscv64-efi-test", "arceos-helloworld"]
+impact_targets = ["arceos:riscv64"]
+name = "UEFI riscv64 · AxLoader local ELF handoff"
+runner = "ubuntu-base"
+command = "cargo xtask axloader test qemu --target riscv64-unknown-uefi"
+
+[[check]]
+id = "test-axloader-loongarch64-efi"
+impact_packages = ["axloader", "someboot"]
+name = "UEFI loongarch64 · AxLoader HTTP boot"
+runner = "ubuntu-axvisor-lvz"
+timeout_minutes = 90
+command = "cargo xtask axloader test qemu --target loongarch64-unknown-none-softfloat"

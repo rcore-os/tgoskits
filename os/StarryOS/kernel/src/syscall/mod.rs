@@ -23,8 +23,8 @@ pub use self::{
 use crate::{
     Errno, StarryError,
     task::{
-        FutexContext, SECCOMP_AUDIT_ARCH, SeccompDecision, UserTaskRef, do_exit,
-        force_current_signal, seccomp_errno,
+        ForcedSignalDisposition, FutexContext, SECCOMP_AUDIT_ARCH, SeccompDecision, UserTaskRef,
+        do_exit, force_current_signal, seccomp_errno,
     },
 };
 
@@ -151,6 +151,7 @@ pub fn handle_syscall(
                         audit_arch: SECCOMP_AUDIT_ARCH,
                         data,
                     }),
+                    ForcedSignalDisposition::Current,
                 );
                 return SyscallRestart::Suppressed;
             }
@@ -987,6 +988,13 @@ pub fn handle_syscall(
             uctx.arg2() as _,
             uctx.arg3() as _,
         ),
+        Sysno::ioprio_get => sys_ioprio_get(current, uctx.arg0() as _, uctx.arg1() as _),
+        Sysno::ioprio_set => sys_ioprio_set(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+        ),
         Sysno::getpriority => sys_getpriority(current, uctx.arg0() as _, uctx.arg1() as _),
         Sysno::setpriority => sys_setpriority(
             current,
@@ -1254,6 +1262,14 @@ pub fn handle_syscall(
             uctx.arg1() as _,
             uctx.arg2() as _,
             uctx.arg3(),
+        ),
+        Sysno::kcmp => sys_kcmp(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3(),
+            uctx.arg4(),
         ),
         Sysno::getrandom => sys_getrandom(
             current,

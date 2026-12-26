@@ -26,6 +26,11 @@ name = "riscv64-runtime"
 target = "riscv64gc-unknown-none-elf"
 features = ["uspace"]
 
+[[package.metadata.clippy.configurations]]
+name = "riscv64-hypervisor"
+target = "riscv64gc-unknown-none-elf"
+features = ["hv", "tls"]
+
 [features]
 efi = ["someboot/efi", "someboot/boot-resources"]
 efi-handoff = ["efi", "someboot/efi-handoff"]
@@ -39,6 +44,7 @@ tls = ["someboot/tls"]
 uspace = ["mmu", "someboot/uspace"]
 
 [dependencies]
+ax-plat.workspace = true
 ax-cpu.workspace = true
 ax-lazyinit.workspace = true
 anyhow = {workspace = true}
@@ -85,3 +91,4 @@ x86-apic-driver = { workspace = true, features = ["rdif"] }
 riscv-aia-driver.workspace = true
 ax-crate-interface.workspace = true
 ax-sync = { path = "../../os/arceos/modules/axsync", features = ["host-test"] }
+someboot = { workspace = true, features = ["test-fixtures"] }

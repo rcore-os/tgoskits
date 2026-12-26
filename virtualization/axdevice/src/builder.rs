@@ -1,6 +1,6 @@
 //! Unsealed runtime construction controlled by each architecture.
 
-use alloc::sync::Arc;
+use alloc::{format, sync::Arc};
 
 use axdevice_base::DeviceId;
 
@@ -10,6 +10,7 @@ use crate::*;
 pub struct DeviceRuntimeBuilder {
     runtime: DeviceRuntime,
     stage2_remap: Option<Arc<dyn Stage2Remap>>,
+    stage2_port_requests: usize,
 }
 
 impl DeviceRuntimeBuilder {
@@ -20,13 +21,22 @@ impl DeviceRuntimeBuilder {
         Self {
             runtime,
             stage2_remap: None,
+            stage2_port_requests: 0,
         }
     }
 
-    /// Attaches the VM-wide stage-2 update port for direct-mapping devices.
+    /// Attaches the VM-wide stage-2 diagnosis port for direct-mapping devices.
     pub fn with_stage2_remap(mut self, remap: Arc<dyn Stage2Remap>) -> Self {
         self.stage2_remap = Some(remap);
         self
+    }
+
+    /// Returns how many device builds asked for the VM-wide stage-2 diagnosis port.
+    ///
+    /// An assembly that withheld the port must observe zero requests: a request
+    /// records that some model needed the port this run never issued.
+    pub fn stage2_port_requests(&self) -> usize {
+        self.stage2_port_requests
     }
 
     /// Atomically registers an architecture-created bundle.
@@ -55,15 +65,56 @@ impl DeviceRuntimeBuilder {
                 node.id().clone(),
             )
             .with_work_port(work_port, device_id);
-            let bundle = model.build(&mut context)?;
-            context.finish(bundle)?
+            let built = model.build(&mut context);
+            self.stage2_port_requests += context.stage2_requests();
+            context.finish(built?)?
         };
         self.runtime.register_graph_bundle(node, bundle)
     }
 
+    /// Builds all resolved graph nodes in order.
+    ///
+    /// If a later node cannot be built, every lifecycle-capable device already
+    /// registered into the unsealed runtime is stopped in reverse registration
+    /// order before the original error is returned. A rollback failure is
+    /// combined with the build error so preparation cannot report a clean
+    /// failure while device resources remain unconfirmed.
+    pub fn build_graph_nodes<'a>(
+        &mut self,
+        nodes: impl IntoIterator<Item = &'a ResolvedDeviceNode>,
+        plan: &VmResourcePlan,
+    ) -> DeviceManagerResult {
+        for node in nodes {
+            if let Err(error) = self.build_graph_node(node, plan) {
+                return Err(match self.runtime.stop_lifecycle_devices() {
+                    Ok(()) => error,
+                    Err(rollback) => DeviceManagerError::InvalidState {
+                        operation: "roll back unsealed device runtime",
+                        detail: format!(
+                            "device build failed with {error}; lifecycle rollback failed with \
+                             {rollback}"
+                        ),
+                    },
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Verifies all claims, seals the topology, and returns the runtime.
     pub fn finish(mut self, plan: &VmResourcePlan) -> DeviceManagerResult<DeviceRuntime> {
-        plan.verify_consumed()?;
+        if let Err(error) = plan.verify_consumed() {
+            return Err(match self.runtime.stop_lifecycle_devices() {
+                Ok(()) => error,
+                Err(rollback) => DeviceManagerError::InvalidState {
+                    operation: "roll back unsealed device runtime",
+                    detail: format!(
+                        "resource plan verification failed with {error}; lifecycle rollback \
+                         failed with {rollback}"
+                    ),
+                },
+            });
+        }
         self.runtime.seal();
         Ok(self.runtime)
     }

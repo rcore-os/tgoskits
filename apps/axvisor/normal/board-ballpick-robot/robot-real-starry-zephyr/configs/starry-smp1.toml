@@ -16,8 +16,8 @@ kernel_path = "/guest/robot-real-starry-zephyr/starryos.bin"
 dtb_load_addr = 0x4000_0000
 
 memory_regions = [
-  [0x4000_0000, 0x4000_0000, 0x7, 2],
-  [0x1_4000_0000, 0x8000_0000, 0x7, 1],
+  { gpa = 0x4000_0000, size = 0x4000_0000, physical_range = [0x4000_0000, 0x8000_0000] },
+  { size = 0x8000_0000, placement = "identity" },
 ]
 
 [devices]

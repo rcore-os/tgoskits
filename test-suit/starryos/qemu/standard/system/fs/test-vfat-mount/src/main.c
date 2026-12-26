@@ -1,4 +1,6 @@
 #define _GNU_SOURCE
+#include "test_framework.h"
+#include <limits.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -8,16 +10,11 @@
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <unistd.h>
-
-#define FIXTURE "/tmp/vfat-mount-test"
-#define VOLUME FIXTURE "/volume.img"
-#define BLOCK_NODE FIXTURE "/block"
-#define MOUNTPOINT FIXTURE "/mnt"
-#define DATA_FILE MOUNTPOINT "/value.txt"
 
 #define LOOP_SET_FD 0x4c00
 #define LOOP_CLR_FD 0x4c01
@@ -32,12 +29,35 @@
 #define RESOLVE_BENEATH 0x08ULL
 #endif
 
-static void require(int condition, const char *operation)
+static int checked(int condition, const char *operation)
 {
-    if (!condition) {
+    if (!condition)
         fprintf(stderr, "FAIL: %s: %s\n", operation, strerror(errno));
-        exit(1);
-    }
+    return condition;
+}
+
+#define REQUIRE(condition, operation) \
+    do { if (!checked((condition), (operation))) goto cleanup; } while (0)
+#define RELEASE(call, operation) \
+    do { \
+        errno = 0; \
+        int released = (call) == 0; \
+        CHECK_CLEANUP(released, operation); \
+        if (!released) failed = 1; \
+    } while (0)
+#define REQUIRE_RELEASE(call, operation) \
+    do { \
+        errno = 0; \
+        int released = (call) == 0; \
+        CHECK_CLEANUP(released, operation); \
+        if (!released) goto cleanup; \
+    } while (0)
+
+static int close_owned(int *fd)
+{
+    int value = *fd;
+    *fd = -1;
+    return value < 0 ? 0 : close(value);
 }
 
 /* The cross libc has no linux/loop.h. Keep the fixed-width Linux UAPI layout. */
@@ -49,35 +69,41 @@ struct loop_info64 {
 };
 _Static_assert(sizeof(struct loop_info64) == 232, "Linux loop_info64 ABI");
 
-static void release_loop(int fd, const char *path)
+static int release_loop(int *fd, int bound, const char *path)
 {
-    require(ioctl(fd, LOOP_CLR_FD, 0) == 0, "request loop autoclear");
-    require(close(fd) == 0, "close loop device");
+    int failed = 0;
+    if (bound)
+        RELEASE(ioctl(*fd, LOOP_CLR_FD, 0), "request loop autoclear");
+    RELEASE(close_owned(fd), "close loop device");
+    if (!bound)
+        return failed;
 
-    /* No other opener remains in this fixture. Verify release before a
-     * subsequent mount or sync can reclaim stale filesystem caches. */
+    /* Verify release before a subsequent mount or sync can reclaim stale caches. */
     struct loop_info64 info;
     int probe = open(path, O_RDONLY | O_CLOEXEC);
-    require(probe >= 0, "reopen loop device");
+    CHECK_CLEANUP(probe >= 0, "reopen loop device to verify detach");
+    if (probe < 0)
+        return 1;
     errno = 0;
-    if (ioctl(probe, LOOP_GET_STATUS64, &info) != -1 || errno != ENXIO) {
-        fprintf(stderr, "FAIL: %s expected unbound loop device (errno=%d)\n", path, errno);
-        exit(EXIT_FAILURE);
-    }
-    require(close(probe) == 0, "close loop probe");
+    int detached = ioctl(probe, LOOP_GET_STATUS64, &info) == -1 && errno == ENXIO;
+    CHECK_CLEANUP(detached, "loop device is unbound");
+    if (!detached)
+        failed = 1;
+    RELEASE(close(probe), "close loop probe");
+    return failed;
 }
 
 static void put_u16(uint8_t *field, uint16_t value)
 {
-    field[0] = value & 0xff;
-    field[1] = value >> 8;
+    field[0] = (uint8_t)(value & 0xff);
+    field[1] = (uint8_t)(value >> 8);
 }
 
-static void make_volume(int fd)
+static int make_volume(int fd)
 {
-    const int sectors = 32768;
-    const int fat_sectors = 128;
-    require(ftruncate(fd, sectors * 512) == 0, "size sparse FAT16 image");
+    const uint16_t sectors = 32768;
+    const uint16_t fat_sectors = 128;
+    REQUIRE(ftruncate(fd, sectors * 512) == 0, "size sparse FAT16 image");
 
     uint8_t boot[512] = {0xeb, 0x3c, 0x90};
     memcpy(boot + 3, "MSDOS5.0", 8);
@@ -98,19 +124,22 @@ static void make_volume(int fd)
     put_u16(boot + 510, 0xaa55);
 
     uint8_t reserved_entries[] = {0xf8, 0xff, 0xff, 0xff};
-    require(pwrite(fd, boot, sizeof boot, 0) == sizeof boot,
+    REQUIRE(pwrite(fd, boot, sizeof boot, 0) == sizeof boot,
             "write FAT16 boot sector");
-    require(pwrite(fd, reserved_entries, sizeof reserved_entries, 512) ==
+    REQUIRE(pwrite(fd, reserved_entries, sizeof reserved_entries, 512) ==
                 sizeof reserved_entries &&
             pwrite(fd, reserved_entries, sizeof reserved_entries, (1 + fat_sectors) * 512) ==
                 sizeof reserved_entries,
             "initialize reserved entries in both FAT copies");
+    return 0;
+cleanup:
+    return 1;
 }
 
-static void check_registry(void)
+static int check_registry(void)
 {
     FILE *types = fopen("/proc/filesystems", "r");
-    require(types != NULL, "open registered filesystem list");
+    REQUIRE(types != NULL, "open registered filesystem list");
     int ext4 = 0, vfat = 0, tmpfs = 0;
     char line[128];
     while (fgets(line, sizeof line, types) != NULL) {
@@ -118,11 +147,14 @@ static void check_registry(void)
         vfat |= strcmp(line, "\tvfat\n") == 0;
         tmpfs |= strcmp(line, "nodev\ttmpfs\n") == 0;
     }
-    fclose(types);
-    require(ext4 && vfat && tmpfs, "registry classifies block and nodev filesystems");
-    int fsfd = syscall(SYS_fsopen, "ext4", 0);
-    require(fsfd >= 0, "fsopen accepts listed ext4 type");
-    close(fsfd);
+    REQUIRE_RELEASE(fclose(types), "close filesystem registry");
+    REQUIRE(ext4 && vfat && tmpfs, "registry classifies block and nodev filesystems");
+    int fsfd = (int)syscall(SYS_fsopen, "ext4", 0);
+    REQUIRE(fsfd >= 0, "fsopen accepts listed ext4 type");
+    REQUIRE_RELEASE(close(fsfd), "close registry probe");
+    return 0;
+cleanup:
+    return 1;
 }
 
 /*
@@ -130,15 +162,18 @@ static void check_registry(void)
  * route. The shared system prebuild stages mkfs.ext4 when this case is selected.
  * No journal/fork endpoint is needed for this synchronous backing contract.
  */
-static void test_native_resident_ext4(void)
+static int test_native_resident_ext4(const char *fixture, const char *mountpoint)
 {
-    const char *image_path = FIXTURE "/ext4.img";
-    const char *block_path = FIXTURE "/ext4-block";
+    char image_path[PATH_MAX + sizeof("/ext4.img")], block_path[PATH_MAX + sizeof("/ext4-block")];
+    snprintf(image_path, sizeof image_path, "%s/ext4.img", fixture);
+    snprintf(block_path, sizeof block_path, "%s/ext4-block", fixture);
+    int failed = 1, block = 0, bound = 0, mounted = 0, dir = -1, fd = -1, loop = -1;
     int image = open(image_path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    require(image >= 0 && ftruncate(image, 16 * 1024 * 1024) == 0,
+    int named = image >= 0;
+    REQUIRE(named && ftruncate(image, 16 * 1024 * 1024) == 0,
             "size native tmpfs ext4 image");
     pid_t child = fork();
-    require(child >= 0, "start the guest ext4 formatter");
+    REQUIRE(child >= 0, "start the guest ext4 formatter");
     if (child == 0) {
         execl("/sbin/mkfs.ext4", "mkfs.ext4", "-q", "-F", "-b", "4096",
               "-I", "256", "-O", "none,filetype,extent", image_path, (char *)NULL);
@@ -146,73 +181,121 @@ static void test_native_resident_ext4(void)
         _exit(127);
     }
     int status;
-    require(waitpid(child, &status, 0) == child, "wait for mkfs.ext4");
+    pid_t waited;
+    do {
+        waited = waitpid(child, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    REQUIRE(waited == child, "wait for mkfs.ext4");
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         fprintf(stderr, "FAIL: mkfs.ext4 wait status %#x\n", status);
-        exit(EXIT_FAILURE);
+        goto cleanup;
     }
-    require(mknod(block_path, S_IFBLK | 0600, makedev(7, 14)) == 0,
+    REQUIRE((block = mknod(block_path, S_IFBLK | 0600, makedev(7, 14)) == 0),
             "create ext4 loop block inode");
-    int loop = open(block_path, O_RDWR | O_CLOEXEC);
-    require(loop >= 0 && ioctl(loop, LOOP_SET_FD, image) == 0,
+    loop = open(block_path, O_RDWR | O_CLOEXEC);
+    REQUIRE(loop >= 0 && (bound = ioctl(loop, LOOP_SET_FD, image) == 0),
             "bind the concrete native resident backing");
-    require(close(image) == 0 && unlink(image_path) == 0,
+    REQUIRE_RELEASE(close_owned(&image), "close original loop image fd");
+    REQUIRE(unlink(image_path) == 0,
             "loop retains backing after the original fd and name are gone");
-    require(mount(block_path, MOUNTPOINT, "ext4", 0, NULL) == 0,
+    named = 0;
+    REQUIRE((mounted = mount(block_path, mountpoint, "ext4", 0, NULL) == 0),
             "mount ext4 through the original Starry loop route");
 
-    int dir = open(MOUNTPOINT, O_PATH | O_DIRECTORY | O_CLOEXEC);
-    require(dir >= 0, "retain native-loop ext4 directory");
+    dir = open(mountpoint, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    REQUIRE(dir >= 0, "retain native-loop ext4 directory");
     const struct {
         uint64_t flags, mode, resolve;
     } how = {O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600, RESOLVE_BENEATH};
-    int fd = syscall(SYS_openat2, dir, "scoped", &how, sizeof how);
-    require(fd >= 0, "scoped create on native tmpfs loop ext4");
-    require(write(fd, "resident", 8) == 8 && fsync(fd) == 0,
+    fd = (int)syscall(SYS_openat2, dir, "scoped", &how, sizeof how);
+    REQUIRE(fd >= 0, "scoped create on native tmpfs loop ext4");
+    REQUIRE(write(fd, "resident", 8) == 8 && fsync(fd) == 0,
             "write and sync the scoped ext4 file");
     char bytes[8];
-    require(pread(fd, bytes, sizeof bytes, 0) == sizeof bytes &&
+    REQUIRE(pread(fd, bytes, sizeof bytes, 0) == sizeof bytes &&
                 memcmp(bytes, "resident", sizeof bytes) == 0,
             "read the exact scoped ext4 file");
     errno = 0;
-    require(syscall(SYS_openat2, dir, "scoped", &how, sizeof how) == -1 &&
-                errno == EEXIST, "exclusive create preserves an installed name");
-    require(close(fd) == 0 && close(dir) == 0 && umount(MOUNTPOINT) == 0,
-            "release native-loop ext4 file and mount");
-    release_loop(loop, block_path);
-    require(unlink(block_path) == 0, "remove ext4 loop block inode");
+    int duplicate = (int)syscall(SYS_openat2, dir, "scoped", &how, sizeof how);
+    int denied = duplicate == -1 && errno == EEXIST;
+    if (duplicate >= 0)
+        RELEASE(close(duplicate), "close unexpected duplicate");
+    REQUIRE(denied, "exclusive create preserves an installed name");
+    failed = 0;
+cleanup:
+    RELEASE(close_owned(&fd), "close native-loop ext4 file");
+    RELEASE(close_owned(&dir), "close native-loop ext4 directory");
+    if (mounted) RELEASE(umount(mountpoint), "unmount native-loop ext4");
+    if (release_loop(&loop, bound, block_path) != 0) failed = 1;
+    if (block) RELEASE(unlink(block_path), "remove ext4 loop block inode");
+    RELEASE(close_owned(&image), "close ext4 image");
+    if (named) RELEASE(unlink(image_path), "remove ext4 image");
+    return failed;
 }
 
 int main(void)
 {
-    check_registry();
-    require(mkdir(FIXTURE, 0700) == 0, "create mount fixture directory");
-    require(mount("tmpfs", FIXTURE, "tmpfs", 0, NULL) == 0 &&
-                mkdir(MOUNTPOINT, 0700) == 0,
+    TEST_START("test-vfat-mount");
+    char fixture[PATH_MAX], volume[PATH_MAX + sizeof("/volume.img")];
+    char block_node[PATH_MAX + sizeof("/block")], mountpoint[PATH_MAX + sizeof("/mnt")];
+    char data_file[sizeof(mountpoint) + sizeof("/value.txt")];
+    int failed = 1, made_fixture = 0, fixture_mounted = 0, made_target = 0;
+    int made_volume = 0, made_block = 0, bound = 0, mounted = 0;
+    int image = -1, loop = -1, dir = -1, file = -1, child = -1;
+    int replacement = -1, fsfd = -1, mountfd = -1;
+
+    /* Own tmpfs, images, loop bindings and data mounts; close/unmount/unbind before removing paths on either outcome. */
+    REQUIRE(check_registry() == 0, "check filesystem registry");
+    REQUIRE(test_workspace_path(fixture, sizeof fixture, "vfat") == 0, "locate VFAT fixture");
+    snprintf(mountpoint, sizeof mountpoint, "%s/mnt", fixture);
+    snprintf(volume, sizeof volume, "%s/volume.img", fixture);
+    snprintf(block_node, sizeof block_node, "%s/block", fixture);
+    snprintf(data_file, sizeof data_file, "%s/value.txt", mountpoint);
+    REQUIRE((made_fixture = mkdir(fixture, 0700) == 0), "create mount fixture directory");
+    REQUIRE((fixture_mounted = mount("tmpfs", fixture, "tmpfs", 0, NULL) == 0),
             "use the actual native tmpfs resident producer for loop images");
-    int image = open(VOLUME, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    require(image >= 0, "create sparse FAT image");
-    make_volume(image);
-    require(mknod(BLOCK_NODE, S_IFBLK | 0600, makedev(7, 15)) == 0,
+    REQUIRE((made_target = mkdir(mountpoint, 0700) == 0), "create filesystem mountpoint");
+    image = open(volume, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    REQUIRE((made_volume = image >= 0), "create sparse FAT image");
+    REQUIRE(make_volume(image) == 0, "populate sparse FAT image");
+    REQUIRE((made_block = mknod(block_node, S_IFBLK | 0600, makedev(7, 15)) == 0),
             "create alternate loop block node");
-    int loop = open(BLOCK_NODE, O_RDWR | O_CLOEXEC);
-    require(loop >= 0 && ioctl(loop, LOOP_SET_FD, image) == 0,
+    loop = open(block_node, O_RDWR | O_CLOEXEC);
+    REQUIRE(loop >= 0 && (bound = ioctl(loop, LOOP_SET_FD, image) == 0),
             "bind the image through the alternate block inode");
 
     errno = 0;
-    require(mount(VOLUME, MOUNTPOINT, "vfat", 0, NULL) == -1 && errno == ENOTBLK,
+    int rejected = mount(volume, mountpoint, "vfat", 0, NULL);
+    mounted = rejected == 0;
+    REQUIRE(rejected == -1 && errno == ENOTBLK,
             "vfat rejects a regular file as a block source");
-    require(mount(BLOCK_NODE, MOUNTPOINT, "vfat", 0, NULL) == 0,
+    struct stat block_stat, root;
+    struct statfs stats;
+    REQUIRE(fstat(loop, &block_stat) == 0 && S_ISBLK(block_stat.st_mode) &&
+            block_stat.st_rdev == makedev(7, 15), "alternate loop inode retains device identity");
+    REQUIRE((mounted = mount(block_node, mountpoint, "vfat", MS_RDONLY, NULL) == 0),
+            "mount read-only VFAT");
+    REQUIRE(statfs(mountpoint, &stats) == 0 && stats.f_type == 0x4d44 &&
+            stat(mountpoint, &root) == 0 && root.st_dev == block_stat.st_rdev,
+            "read-only VFAT reports the backing block device");
+    file = open(data_file, O_CREAT | O_WRONLY, 0600);
+    REQUIRE(file == -1 && errno == EROFS, "read-only VFAT rejects file creation");
+    REQUIRE_RELEASE(umount(mountpoint), "unmount read-only VFAT");
+    mounted = 0;
+    REQUIRE((mounted = mount(block_node, mountpoint, "vfat", 0, NULL) == 0),
             "mount VFAT through the registered block driver");
-    int dir = open(MOUNTPOINT, O_PATH | O_DIRECTORY | O_CLOEXEC);
-    require(dir >= 0, "hold the mounted VFAT directory");
+    REQUIRE(statfs(mountpoint, &stats) == 0 && stats.f_type == 0x4d44 &&
+            stat(mountpoint, &root) == 0 && root.st_dev == block_stat.st_rdev,
+            "VFAT reports the backing block device");
+    dir = open(mountpoint, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    REQUIRE(dir >= 0, "hold the mounted VFAT directory");
     const struct {
         uint64_t flags, mode, resolve;
     } how = {O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600, RESOLVE_BENEATH};
-    int file = syscall(SYS_openat2, dir, "value.txt", &how, sizeof how);
-    require(file >= 0 && write(file, "vfat", 4) == 4, "write file through scoped VFAT open");
+    file = (int)syscall(SYS_openat2, dir, "value.txt", &how, sizeof how);
+    REQUIRE(file >= 0 && write(file, "vfat", 4) == 4, "write file through scoped VFAT open");
     struct stat before, after;
-    require(fstat(file, &before) == 0 &&
+    REQUIRE(fstat(file, &before) == 0 &&
                 fstatat(dir, "VALUE.TXT", &after, 0) == 0 && before.st_ino == after.st_ino,
             "case aliases share the same VFAT object");
     /* A valid 208-character name needs 16 LFN records plus one short record.
@@ -220,82 +303,100 @@ int main(void)
     char too_long_for_root[209];
     memset(too_long_for_root, 'a', sizeof too_long_for_root - 1);
     too_long_for_root[sizeof too_long_for_root - 1] = 0;
-    require(fsync(file) == 0, "persist the source before exhausting root slots");
+    REQUIRE(fsync(file) == 0, "persist the source before exhausting root slots");
     errno = 0;
-    require(renameat(dir, "value.txt", dir, too_long_for_root) == -1 &&
+    REQUIRE(renameat(dir, "value.txt", dir, too_long_for_root) == -1 &&
                 (errno == EIO || errno == ENOSPC),
             "reject a rename that cannot fit in the fixed FAT16 root");
     char original[4];
-    require(pread(file, original, sizeof original, 0) == sizeof original &&
+    REQUIRE(pread(file, original, sizeof original, 0) == sizeof original &&
                 memcmp(original, "vfat", sizeof original) == 0 &&
                 pwrite(file, "v", 1, 0) == 1 && fsync(file) == 0,
             "failed rename preserves the open VFAT file");
-    require(fstatat(dir, "value.txt", &after, 0) == 0 && after.st_ino == before.st_ino,
+    REQUIRE(fstatat(dir, "value.txt", &after, 0) == 0 && after.st_ino == before.st_ino,
             "failed rename preserves the source name and identity");
-    require(mkdirat(dir, "child", 0700) == 0, "create VFAT subdirectory");
-    int child = openat(dir, "child", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    require(child >= 0, "open VFAT subdirectory");
+    REQUIRE(mkdirat(dir, "child", 0700) == 0, "create VFAT subdirectory");
+    child = openat(dir, "child", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    REQUIRE(child >= 0, "open VFAT subdirectory");
     errno = 0;
-    require(renameat(dir, "child", dir, too_long_for_root) == -1 &&
+    REQUIRE(renameat(dir, "child", dir, too_long_for_root) == -1 &&
                 (errno == EIO || errno == ENOSPC),
             "reject an oversized directory rename");
     char entries[512];
-    require(syscall(SYS_getdents64, child, entries, sizeof entries) > 0,
+    REQUIRE(syscall(SYS_getdents64, child, entries, sizeof entries) > 0,
             "failed rename preserves the open VFAT directory");
-    require(close(child) == 0 && unlinkat(dir, "child", AT_REMOVEDIR) == 0,
+    REQUIRE_RELEASE(close_owned(&child) == 0 && unlinkat(dir, "child", AT_REMOVEDIR),
             "remove original directory after failed rename");
-    require(renameat(dir, "VALUE.TXT", dir, "long filename.txt") == 0,
+    REQUIRE(renameat(dir, "VALUE.TXT", dir, "long filename.txt") == 0,
             "rename an open VFAT file");
-    int replacement = openat(dir, "value.txt", O_CREAT | O_EXCL | O_RDWR, 0600);
-    require(replacement >= 0 && write(replacement, "new", 3) == 3 &&
+    replacement = openat(dir, "value.txt", O_CREAT | O_EXCL | O_RDWR, 0600);
+    REQUIRE(replacement >= 0 && write(replacement, "new", 3) == 3 &&
                 write(file, "!", 1) == 1 && fsync(file) == 0,
             "write both the moved file and its replacement");
-    require(fstatat(dir, "LONGFI~1.TXT", &after, 0) == 0 &&
+    REQUIRE(fstatat(dir, "LONGFI~1.TXT", &after, 0) == 0 &&
                 before.st_ino == after.st_ino && after.st_size == 5 &&
                 fstat(replacement, &after) == 0 && after.st_size == 3,
             "short alias follows the moved cursor without changing its replacement");
     char fresh[3];
-    require(pread(replacement, fresh, sizeof fresh, 0) == sizeof fresh &&
+    REQUIRE(pread(replacement, fresh, sizeof fresh, 0) == sizeof fresh &&
                 memcmp(fresh, "new", sizeof fresh) == 0,
             "old cursor cannot overwrite replacement data");
     errno = 0;
-    require(unlinkat(dir, "value.txt", 0) == -1 && errno == EBUSY,
+    REQUIRE(unlinkat(dir, "value.txt", 0) == -1 && errno == EBUSY,
             "refuse to free clusters belonging to an open VFAT file");
-    close(replacement);
-    close(file);
-    require(unlinkat(dir, "value.txt", 0) == 0 &&
+    REQUIRE_RELEASE(close_owned(&replacement), "close replacement descriptor");
+    REQUIRE_RELEASE(close_owned(&file), "close file descriptor");
+    REQUIRE(unlinkat(dir, "value.txt", 0) == 0 &&
                 renameat(dir, "long filename.txt", dir, "value.txt") == 0,
             "restore the moved VFAT file before remount");
-    require(close(dir) == 0, "release the VFAT directory before unmount");
-    require(umount(MOUNTPOINT) == 0, "unmount after writing FAT data");
+    REQUIRE_RELEASE(close_owned(&dir), "release the VFAT directory before unmount");
+    REQUIRE_RELEASE(umount(mountpoint), "unmount after writing FAT data");
+    mounted = 0;
 
-    int fsfd = syscall(SYS_fsopen, "vfat", 0);
-    require(fsfd >= 0, "fsopen accepts listed VFAT type");
-    require(syscall(SYS_fsconfig, fsfd, FSCONFIG_SET_STRING, "source", BLOCK_NODE, 0) == 0 &&
+    fsfd = (int)syscall(SYS_fsopen, "vfat", 0);
+    REQUIRE(fsfd >= 0, "fsopen accepts listed VFAT type");
+    REQUIRE(syscall(SYS_fsconfig, fsfd, FSCONFIG_SET_STRING, "source", block_node, 0) == 0 &&
                 syscall(SYS_fsconfig, fsfd, FSCONFIG_CMD_CREATE, NULL, NULL, 0) == 0,
             "configure the same VFAT filesystem through the new API");
-    int mountfd = syscall(SYS_fsmount, fsfd, 0, 0);
-    require(mountfd >= 0, "create detached VFAT mount");
-    close(fsfd);
-    require(syscall(SYS_move_mount, mountfd, "", AT_FDCWD, MOUNTPOINT,
-                    MOVE_MOUNT_F_EMPTY_PATH) == 0,
+    mountfd = (int)syscall(SYS_fsmount, fsfd, 0, 0);
+    REQUIRE(mountfd >= 0, "create detached VFAT mount");
+    REQUIRE_RELEASE(close_owned(&fsfd), "close fsfd descriptor");
+    REQUIRE((mounted = syscall(SYS_move_mount, mountfd, "", AT_FDCWD, mountpoint,
+                    MOVE_MOUNT_F_EMPTY_PATH) == 0),
             "attach detached VFAT mount");
-    close(mountfd);
+    REQUIRE_RELEASE(close_owned(&mountfd), "close mountfd descriptor");
+    REQUIRE(statfs(mountpoint, &stats) == 0 && stats.f_type == 0x4d44 &&
+            stat(mountpoint, &root) == 0 && root.st_dev == block_stat.st_rdev,
+            "VFAT reports the backing block device");
     char buf[5];
-    file = open(DATA_FILE, O_RDONLY | O_CLOEXEC);
-    require(file >= 0 && read(file, buf, sizeof buf) == sizeof buf &&
+    file = open(data_file, O_RDONLY | O_CLOEXEC);
+    REQUIRE(file >= 0 && read(file, buf, sizeof buf) == sizeof buf &&
                 memcmp(buf, "vfat!", sizeof buf) == 0,
             "read bytes persisted by the legacy VFAT mount");
-    close(file);
-    require(umount(MOUNTPOINT) == 0, "unmount VFAT");
-    release_loop(loop, BLOCK_NODE);
-    require(close(image) == 0, "close VFAT image");
-    test_native_resident_ext4();
-    require(unlink(VOLUME) == 0, "unlink VFAT image");
-    require(unlink(BLOCK_NODE) == 0, "unlink VFAT loop node");
-    require(rmdir(MOUNTPOINT) == 0, "remove filesystem mountpoint");
-    require(umount(FIXTURE) == 0, "unmount fixture tmpfs");
-    require(rmdir(FIXTURE) == 0, "remove fixture directory");
-    puts("VFAT mount APIs and registry passed");
-    return 0;
+    REQUIRE_RELEASE(close_owned(&file), "close file descriptor");
+    REQUIRE_RELEASE(umount(mountpoint), "unmount VFAT");
+    mounted = 0;
+    int released = release_loop(&loop, bound, block_node);
+    bound = 0;
+    if (released != 0) goto cleanup;
+    REQUIRE_RELEASE(close_owned(&image), "close VFAT image");
+    REQUIRE(test_native_resident_ext4(fixture, mountpoint) == 0, "check native resident ext4");
+    failed = 0;
+cleanup:
+    RELEASE(close_owned(&replacement), "close replacement");
+    RELEASE(close_owned(&child), "close VFAT subdirectory");
+    RELEASE(close_owned(&file), "close VFAT file");
+    RELEASE(close_owned(&dir), "close VFAT directory");
+    RELEASE(close_owned(&mountfd), "close detached mount descriptor");
+    RELEASE(close_owned(&fsfd), "close filesystem context");
+    if (mounted) RELEASE(umount(mountpoint), "release remaining VFAT mount");
+    if (release_loop(&loop, bound, block_node) != 0) failed = 1;
+    if (made_block) RELEASE(unlink(block_node), "remove VFAT block node");
+    RELEASE(close_owned(&image), "close VFAT image");
+    if (made_volume) RELEASE(unlink(volume), "remove VFAT image");
+    if (made_target) RELEASE(rmdir(mountpoint), "remove mountpoint");
+    if (fixture_mounted) RELEASE(umount(fixture), "unmount fixture tmpfs");
+    if (made_fixture) RELEASE(rmdir(fixture), "remove fixture directory");
+    if (!failed && !__cleanup_failure) puts("VFAT mount APIs and registry passed");
+    return __cleanup_failure ? STARRY_TEST_STATUS_CLEANUP_FAILED : failed;
 }

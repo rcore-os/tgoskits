@@ -1,25 +1,24 @@
 use alloc::{borrow::Cow, collections::btree_map::BTreeMap, sync::Arc, vec::Vec};
-use core::{any::Any, convert::TryFrom, ffi::CStr, mem};
+use core::{convert::TryFrom, mem};
 
 use ax_driver::rknpu::{
-    self, GemCachePolicy, GemOwner, RKNPU_CORE0_MASK, RKNPU_CORE1_MASK, RKNPU_CORE2_MASK,
-    RknpuAction, RknpuMemCreate, RknpuMemDestroy, RknpuMemMap, RknpuMemSync, RknpuSubmit,
-    RknpuTask,
+    self, GemImport, GemOwner, RKNPU_CORE0_MASK, RKNPU_CORE1_MASK, RKNPU_CORE2_MASK, RknpuAction,
+    RknpuMemCreate, RknpuMemDestroy, RknpuMemMap, RknpuMemSync, RknpuSubmit, RknpuTask,
 };
-use ax_memory_addr::{PhysAddr, PhysAddrRange};
 use axfs_ng_vfs::{DeviceId, NodeFlags, VfsError, VfsResult};
 use axpoll::{IoEvents, Pollable};
 use bytemuck::{AnyBitPattern, NoUninit};
-use linux_raw_sys::general::{DMA_BUF_MAGIC, O_CLOEXEC};
+use dma_api::CpuMemoryType;
+use linux_raw_sys::general::O_CLOEXEC;
 
-use super::drm::{DrmUnique, DrmVersion};
 use crate::{
     StarryError, StarryResult,
+    compat::drm::DriverVersion,
     device::DeviceDriver,
     file::{
         File as KernelFile, FileLike, IoDst, IoSrc, Kstat, StatfsIdentity, add_file_like,
-        current_fd_table, dma_buf_seek,
-        dmabuf::{ContiguousDmaBuf, resolve_contiguous_dmabuf},
+        current_fd_table,
+        dmabuf::{DmaBufFile, resolve_contiguous_dmabuf},
         release_locks_on_close,
     },
     mm::{SharedMapping, vm_load, vm_write_slice},
@@ -28,12 +27,12 @@ use crate::{
     task::UserTaskRef,
 };
 
-/// Driver name for DRM device
-const DRM1_NAME: &CStr = c"rknpu";
-/// Driver date for DRM device
-const DRM1_DATE: &CStr = c"20240828";
-/// Driver description for DRM device
-const DRM1_DESC: &CStr = c"RKNPU driver";
+const VERSION: DriverVersion = DriverVersion {
+    numbers: [0, 9, 8],
+    name: c"rknpu",
+    date: c"20240828",
+    description: c"RKNPU driver",
+};
 
 /// Device ID for /dev/dri/card1
 pub const CARD1_SYSTEM_DEVICE_ID: DeviceId = DeviceId::new(0xe2, 1);
@@ -269,9 +268,12 @@ impl Card1File {
             .ok_or(VfsError::InvalidInput)
     }
 
-    fn exported_gem_buffer(&self, handle: u32) -> StarryResult<ExportedGemBuffer> {
+    fn exported_gem_buffer(&self, handle: u32) -> StarryResult<Arc<DmaBufFile>> {
         let global_handle = self.global_handle(handle)?;
-        exported_gem_buffer(global_handle)
+        rknpu::buffer_retainer(global_handle)
+            .map_err(map_rknpu_err)?
+            .downcast::<DmaBufFile>()
+            .map_err(|_| StarryError::BadState)
     }
 
     fn find_cpu_range(&self, address: u64, offset: u64, length: u64) -> bool {
@@ -569,8 +571,11 @@ impl FileLike for Card1File {
         copy_from_user(current, &mut stack_data.0[..in_size], arg)?;
         let mut prime_rollback = None;
         match nr {
-            DRM_IOCTL_VERSION_NR => drm_version(current, &mut stack_data.0)?,
-            DRM_IOCTL_GET_UNIQUE_NR => drm_get_unique(&mut stack_data.0)?,
+            DRM_IOCTL_VERSION_NR => VERSION
+                .query(current, &mut stack_data.0)
+                .map_err(StarryError::from)?,
+            // This platform device has no bus ID. Only unique_len is output.
+            DRM_IOCTL_GET_UNIQUE_NR => stack_data.0[..size_of::<usize>()].fill(0),
             DRM_IOCTL_GEM_FLINK_NR => {
                 drm_gem_flink_ioctl(&mut stack_data.0)?;
             }
@@ -597,9 +602,7 @@ impl FileLike for Card1File {
         let _operation = self.operation.lock();
         retry_deferred_gem_destroys();
         let handle = map_handle_from_offset(offset).ok_or(StarryError::InvalidInput)?;
-        Ok(self
-            .exported_gem_buffer(handle)?
-            .device_mmap_kind_resolved())
+        Ok(Some(self.exported_gem_buffer(handle)?.gem_mapping()))
     }
 
     fn open_flags(&self) -> u32 {
@@ -645,26 +648,7 @@ impl Card1File {
                 copy_to_user(current, arg, bytemuck::bytes_of(&submit_args))?;
                 submit_result?;
             }
-            RknpuCmd::MemCreate => {
-                let mut mem_create_args = RknpuMemCreate::default();
-                copy_from_user(current, bytemuck::bytes_of_mut(&mut mem_create_args), arg)?;
-                rknpu::mem_create(&self.owner, &mut mem_create_args).map_err(map_rknpu_err)?;
-                let global_handle = mem_create_args.handle;
-                let local_handle = match self.add_handle(global_handle) {
-                    Ok(handle) => handle,
-                    Err(error) => {
-                        destroy_gem_or_defer(global_handle);
-                        return Err(error);
-                    }
-                };
-                mem_create_args.handle = local_handle;
-                if let Err(error) = copy_to_user(current, arg, bytemuck::bytes_of(&mem_create_args))
-                {
-                    let global_handle = self.remove_handle(local_handle)?;
-                    destroy_gem_or_defer(global_handle);
-                    return Err(error);
-                }
-            }
+            RknpuCmd::MemCreate => self.create_or_query_gem(current, arg)?,
             RknpuCmd::MemMap => {
                 let mut mem_map = RknpuMemMap::default();
                 copy_from_user(current, bytemuck::bytes_of_mut(&mut mem_map), arg)?;
@@ -699,67 +683,99 @@ impl Card1File {
         Ok(0)
     }
 
-    fn drm_prime_handle_to_fd_ioctl(&self, data: &mut [u8]) -> VfsResult<PrimeRollback<'_>> {
-        let data = unsafe { &mut *(data.as_mut_ptr() as *mut DrmPrimeHande) };
-        let exported: Arc<dyn FileLike> = Arc::new(
-            self.exported_gem_buffer(data.handle)
-                .map_err(|_| VfsError::NotFound)?,
-        );
-        data.fd = add_file_like(exported.clone(), prime_fd_cloexec(data.flags))
-            .map_err(|_| VfsError::NoMemory)?;
-        Ok(PrimeRollback::new_fd(data.fd, exported))
+    /// Rockchip's MEM_CREATE also resolves a handle obtained through PRIME.
+    /// Lookup keeps both the exporting owner's quota and the existing mapping.
+    fn create_or_query_gem(&self, current: &UserTaskRef, arg: usize) -> VfsResult<()> {
+        let mut request = RknpuMemCreate::default();
+        copy_from_user(current, bytemuck::bytes_of_mut(&mut request), arg)?;
+        let (info, pending) = if request.handle == 0 {
+            const CACHEABLE: u32 = 1 << 1;
+            const WRITE_COMBINE: u32 = 1 << 2;
+            let memory_type = match request.flags & (CACHEABLE | WRITE_COMBINE) {
+                CACHEABLE => CpuMemoryType::WriteBack,
+                0 | WRITE_COMBINE => CpuMemoryType::NonCacheable,
+                _ => return Err(VfsError::InvalidInput),
+            };
+            let size = usize::try_from(request.size).map_err(|_| VfsError::InvalidInput)?;
+            let quota = rknpu::reserve_gem(&self.owner, size).map_err(map_rknpu_err)?;
+            let buffer = Arc::try_new(DmaBufFile::for_npu(quota, memory_type)?)
+                .map_err(|_| VfsError::NoMemory)?;
+            let info = buffer.info();
+            let rollback = self.install_gem(buffer, &mut request.handle)?;
+            (info, Some(rollback))
+        } else {
+            let handle = self.global_handle(request.handle)?;
+            (rknpu::buffer_info(handle).map_err(map_rknpu_err)?, None)
+        };
+        request.size = info.size as u64;
+        // These buffers are backed by system RAM, without on-chip SRAM.
+        request.sram_size = 0;
+        request.obj_addr = info.obj_addr as u64;
+        request.dma_addr = info.dma_addr;
+        copy_to_user(current, arg, bytemuck::bytes_of(&request))?;
+        if let Some(pending) = pending {
+            pending.commit();
+        }
+        Ok(())
     }
 
-    fn drm_prime_fd_to_handle_ioctl(&self, data: &mut [u8]) -> VfsResult<PrimeRollback<'_>> {
+    fn drm_prime_handle_to_fd_ioctl(&self, data: &mut [u8]) -> VfsResult<GemRollback<'_>> {
+        let data = unsafe { &mut *(data.as_mut_ptr() as *mut DrmPrimeHande) };
+        let exported: Arc<dyn FileLike> = self
+            .exported_gem_buffer(data.handle)
+            .map_err(|_| VfsError::NotFound)?;
+        data.fd = add_file_like(exported.clone(), prime_fd_cloexec(data.flags))
+            .map_err(|_| VfsError::NoMemory)?;
+        Ok(GemRollback::new_fd(data.fd, exported))
+    }
+
+    fn drm_prime_fd_to_handle_ioctl(&self, data: &mut [u8]) -> VfsResult<GemRollback<'_>> {
         let req = unsafe { &mut *(data.as_mut_ptr() as *mut DrmPrimeHande) };
         let buf = resolve_contiguous_dmabuf(req.fd).ok_or(VfsError::InvalidInput)?;
-        let global_handle = rknpu::mem_import(
-            buf.dma_phys_base() as u64,
-            buf.dma_cpu_base().ok_or(VfsError::InvalidInput)?,
-            buf.dma_size(),
-            0,
-            buf.dma_retainer(),
-        )
-        .map_err(map_rknpu_err)?;
-        req.handle = match self.add_handle(global_handle) {
-            Ok(handle) => handle,
+        self.install_gem(buf, &mut req.handle)
+    }
+
+    fn install_gem(&self, buffer: Arc<DmaBufFile>, handle: &mut u32) -> VfsResult<GemRollback<'_>> {
+        let global_handle = rknpu::mem_import(buffer).map_err(map_rknpu_err)?;
+        *handle = match self.add_handle(global_handle) {
+            Ok(local) => local,
             Err(error) => {
                 destroy_gem_or_defer(global_handle);
                 return Err(error);
             }
         };
-        Ok(PrimeRollback::new_import(self, req.handle, global_handle))
+        Ok(GemRollback::new_handle(self, *handle, global_handle))
     }
 }
 
-enum PrimeRollbackAction<'a> {
+enum GemRollbackAction<'a> {
     CloseFd {
         fd: i32,
         file: Arc<dyn FileLike>,
     },
-    DestroyImportedGem {
+    DestroyGem {
         file: &'a Card1File,
         local_handle: u32,
         global_handle: u32,
     },
 }
 
-struct PrimeRollback<'a> {
-    action: PrimeRollbackAction<'a>,
+struct GemRollback<'a> {
+    action: GemRollbackAction<'a>,
     committed: bool,
 }
 
-impl<'a> PrimeRollback<'a> {
+impl<'a> GemRollback<'a> {
     fn new_fd(fd: i32, file: Arc<dyn FileLike>) -> Self {
         Self {
-            action: PrimeRollbackAction::CloseFd { fd, file },
+            action: GemRollbackAction::CloseFd { fd, file },
             committed: false,
         }
     }
 
-    fn new_import(file: &'a Card1File, local_handle: u32, global_handle: u32) -> Self {
+    fn new_handle(file: &'a Card1File, local_handle: u32, global_handle: u32) -> Self {
         Self {
-            action: PrimeRollbackAction::DestroyImportedGem {
+            action: GemRollbackAction::DestroyGem {
                 file,
                 local_handle,
                 global_handle,
@@ -773,14 +789,14 @@ impl<'a> PrimeRollback<'a> {
     }
 }
 
-impl Drop for PrimeRollback<'_> {
+impl Drop for GemRollback<'_> {
     fn drop(&mut self) {
         if self.committed {
             return;
         }
         match &self.action {
-            PrimeRollbackAction::CloseFd { fd, file } => close_exported_fd(*fd, file),
-            PrimeRollbackAction::DestroyImportedGem {
+            GemRollbackAction::CloseFd { fd, file } => close_exported_fd(*fd, file),
+            GemRollbackAction::DestroyGem {
                 file,
                 local_handle,
                 global_handle,
@@ -788,7 +804,7 @@ impl Drop for PrimeRollback<'_> {
                 Ok(removed) if removed == *global_handle => destroy_gem_or_defer(*global_handle),
                 Ok(removed) => {
                     warn!(
-                        "rknpu: PRIME rollback handle mismatch: local={local_handle}, \
+                        "rknpu: GEM rollback handle mismatch: local={local_handle}, \
                          expected={global_handle}, actual={removed}"
                     );
                     destroy_gem_or_defer(removed);
@@ -798,7 +814,7 @@ impl Drop for PrimeRollback<'_> {
                     // Keep the global allocation recoverable even if local
                     // bookkeeping has already been changed unexpectedly.
                     warn!(
-                        "rknpu: PRIME rollback could not remove local handle {local_handle}: \
+                        "rknpu: GEM rollback could not remove local handle {local_handle}: \
                          {error:?}"
                     );
                     defer_gem_destroy(*global_handle);
@@ -815,9 +831,11 @@ fn close_exported_fd(fd: i32, expected: &Arc<dyn FileLike>) {
         let matches = table
             .get(fd as usize)
             .is_some_and(|descriptor| Arc::ptr_eq(&descriptor.inner, expected));
-        matches.then(|| table.remove(fd as usize)).flatten()
+        matches.then(|| table.remove(fd as usize))
     };
-    if let Some(descriptor) = removed {
+    // The detached slot carries its `/proc` identity token out of the table
+    // lock, so both halves are released here.
+    if let Some(descriptor) = removed.and_then(|slot| slot.into_descriptor()) {
         release_locks_on_close(descriptor);
     } else {
         // Another thread may have closed or reused the freshly exported fd;
@@ -886,91 +904,6 @@ fn retry_deferred_gem_destroys() {
     }
 }
 
-struct ExportedGemBuffer {
-    range: PhysAddrRange,
-    cache_policy: GemCachePolicy,
-    /// Keeps the backing GEM allocation alive for as long as a mapping derived
-    /// from this buffer exists, so a `MemDestroy` (or a closed source dma-buf fd)
-    /// cannot free pages that are still mapped (use-after-free guard).
-    retainer: Arc<dyn Any + Send + Sync>,
-}
-
-impl ExportedGemBuffer {
-    fn new(
-        range: PhysAddrRange,
-        cache_policy: GemCachePolicy,
-        retainer: Arc<dyn Any + Send + Sync>,
-    ) -> Self {
-        Self {
-            range,
-            cache_policy,
-            retainer,
-        }
-    }
-
-    fn device_mmap_kind(&self) -> Option<SharedMapping> {
-        // Anchor the mapping to the backing allocation so it cannot be freed while
-        // still mapped.
-        let anchor = Some(self.retainer.clone());
-        match self.cache_policy {
-            GemCachePolicy::Cacheable => Some(SharedMapping::linear(
-                self.range,
-                anchor,
-                crate::mm::OffsetMode::Bytes,
-                false,
-            )),
-            // Starry does not expose a write-combine PTE mode yet; keep it
-            // non-cacheable instead of accidentally upgrading it to cached.
-            GemCachePolicy::NonCacheable | GemCachePolicy::WriteCombine => Some(
-                SharedMapping::linear(self.range, anchor, crate::mm::OffsetMode::Bytes, true),
-            ),
-        }
-    }
-
-    /// Returns a mapping whose physical range has already been selected by the
-    /// GEM handle encoded in the file offset. The mmap layer must not add that
-    /// selector offset to the physical address a second time.
-    fn device_mmap_kind_resolved(&self) -> Option<SharedMapping> {
-        let anchor = Some(self.retainer.clone());
-        Some(SharedMapping::complete_pages(self.range, anchor))
-    }
-}
-
-impl FileLike for ExportedGemBuffer {
-    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
-        Some(StatfsIdentity::Pseudo(DMA_BUF_MAGIC))
-    }
-
-    fn seek(&self, pos: ax_io::SeekFrom) -> StarryResult<u64> {
-        dma_buf_seek(self.range.size() as u64, pos)
-    }
-
-    fn validate_write_access(&self) -> StarryResult {
-        Err(StarryError::InvalidInput)
-    }
-
-    fn path(&self) -> Cow<'_, str> {
-        "anon_inode:[rknpu-gem]".into()
-    }
-
-    fn shared_mapping(&self, _offset: u64, _length: u64) -> StarryResult<Option<SharedMapping>> {
-        Ok(self.device_mmap_kind())
-    }
-}
-
-impl Pollable for ExportedGemBuffer {
-    fn poll(&self) -> IoEvents {
-        IoEvents::IN | IoEvents::OUT
-    }
-
-    unsafe fn register_shared(
-        &self,
-        _sink: &mut dyn axpoll::SharedRegistrationSink,
-        _events: IoEvents,
-    ) {
-    }
-}
-
 fn prime_fd_cloexec(flags: u32) -> bool {
     flags & O_CLOEXEC != 0
 }
@@ -981,28 +914,6 @@ fn map_handle_from_offset(offset: u64) -> Option<u32> {
     }
     let handle = u32::try_from(offset >> PAGE_SHIFT).ok()?;
     (handle != 0).then_some(handle)
-}
-
-fn exported_gem_buffer(handle: u32) -> StarryResult<ExportedGemBuffer> {
-    let info = rknpu::buffer_info(handle)
-        .map_err(map_rknpu_err)
-        .map_err(|_| StarryError::NotFound)?;
-    // The NPU runs IOMMU-bypassed, so the GEM buffer's `dma_addr` is its physical
-    // base. Use it directly instead of `virt_to_phys(obj_addr)` so imported
-    // buffers (whose CPU va is not necessarily in the linear map) map correctly;
-    // for owned coherent buffers `dma_addr == phys(obj_addr)`, so this is
-    // equivalent.
-    // Hold a retainer for the backing allocation so a mapping of this handle
-    // survives a concurrent MemDestroy / source-fd close without dangling.
-    let retainer = rknpu::buffer_retainer(handle)
-        .map_err(map_rknpu_err)
-        .map_err(|_| StarryError::NotFound)?;
-    let paddr = PhysAddr::from(info.dma_addr as usize);
-    Ok(ExportedGemBuffer::new(
-        PhysAddrRange::from_start_size(paddr, info.size),
-        info.cache_policy,
-        retainer,
-    ))
 }
 
 fn map_rknpu_err(err: rknpu::Error) -> VfsError {
@@ -1064,136 +975,8 @@ struct DrmPrimeHande {
     fd: i32,
 }
 
-/// Rust implementation of Linux kernel's drm_copy_field function
-///
-/// This function safely copies a string value to user space buffer,
-/// similar to the Linux kernel implementation with proper error handling.
-///
-/// # Safety
-///
-/// The caller must provide a valid mutable kernel reference for `buf_len` and
-/// a valid, initialized, NUL-terminated kernel string at `value`. `buf` is a
-/// user address and is only passed to the checked user-memory writer.
-unsafe fn drm_copy_field(
-    current: &UserTaskRef,
-    buf: *mut u8,
-    buf_len: &mut usize,
-    value: *const u8,
-) -> Result<(), VfsError> {
-    // Handle NULL value case - same as kernel's WARN_ONCE check
-    if value.is_null() {
-        warn!("[drm_copy_field] BUG: the value to copy was not set!");
-        *buf_len = 0;
-        return Ok(());
-    }
-
-    // Calculate actual string length using C string semantics
-    let mut len = 0;
-    unsafe {
-        let mut ptr = value;
-        while *ptr != 0 {
-            len += 1;
-            ptr = ptr.add(1);
-        }
-    }
-
-    // Get the original buffer size
-    let original_buf_len = *buf_len;
-
-    // Update user's buffer length with actual string length (same as kernel)
-    *buf_len = len;
-
-    // Don't overflow user buffer - limit copy to available space
-    let copy_len = if len > original_buf_len {
-        original_buf_len
-    } else {
-        len
-    };
-
-    // Finally, try filling in the userbuf (same logic as kernel)
-    if copy_len > 0 && !buf.is_null() {
-        // SAFETY: `value` points to a NUL-terminated kernel string and the scan
-        // above established that `copy_len` bytes are within that string.
-        let value = unsafe { core::slice::from_raw_parts(value, copy_len) };
-        copy_to_user(current, buf as usize, value)?;
-    }
-
-    Ok(())
-}
-
-/// Sets the DRM version information for the device
-pub fn drm_version(current: &UserTaskRef, data: &mut [u8]) -> VfsResult<()> {
-    let data = unsafe { &mut *(data.as_mut_ptr() as *mut DrmVersion) };
-    info!("drm_version called: {:?}", data);
-
-    // Set version information
-    data.version_major = 0;
-    data.version_minor = 9;
-    data.version_patchlevel = 8;
-
-    // Use drm_copy_field to handle string copying properly
-    unsafe {
-        // Copy driver name
-        let ret = drm_copy_field(
-            current,
-            data.name as *mut u8,
-            &mut data.name_len,
-            DRM1_NAME.as_ptr().cast(),
-        );
-        if let Err(e) = ret {
-            warn!("[drm_version] Failed to copy driver name: {:?}", e);
-            return Err(VfsError::InvalidData);
-        }
-
-        // Copy driver date
-        let ret = drm_copy_field(
-            current,
-            data.date as *mut u8,
-            &mut data.date_len,
-            DRM1_DATE.as_ptr().cast(),
-        );
-        if let Err(e) = ret {
-            warn!("[drm_version] Failed to copy driver date: {:?}", e);
-            return Err(VfsError::InvalidData);
-        }
-
-        // Copy driver description
-        let ret = drm_copy_field(
-            current,
-            data.desc as *mut u8,
-            &mut data.desc_len,
-            DRM1_DESC.as_ptr().cast(),
-        );
-        if let Err(e) = ret {
-            warn!("[drm_version] Failed to copy driver description: {:?}", e);
-            return Err(VfsError::InvalidData);
-        }
-    }
-
-    info!(
-        "[drm_version] Set driver info: name_len={}, date_len={}, desc_len={}",
-        data.name_len, data.date_len, data.desc_len
-    );
-
-    Ok(())
-}
-
-/// DRM_GET_UNIQUE ioctl handler
-///
-/// This function handles DRM_IOCTL_GET_UNIQUE requests, returning the unique
-/// identifier for the DRM device (typically a bus ID or similar identifier).
-pub fn drm_get_unique(data: &mut [u8]) -> VfsResult<()> {
-    let unique_data = unsafe { &mut *(data.as_mut_ptr() as *mut DrmUnique) };
-    info!("drm_get_unique called: {:?}", unique_data);
-
-    unique_data.unique_len = 0;
-
-    Ok(())
-}
-
 #[cfg(all(test, not(axtest)))]
 mod tests {
-    use ax_memory_addr::PhysAddrRange;
 
     use super::*;
 
@@ -1209,67 +992,6 @@ mod tests {
         assert_eq!(map_handle_from_offset(0x2000), Some(2));
         assert_eq!(map_handle_from_offset(0), None);
         assert_eq!(map_handle_from_offset(0x1001), None);
-    }
-
-    #[test]
-    fn exported_buffer_maps_with_cache_policy_and_retains_its_allocation() {
-        use ax_memory_addr::{MemoryAddr, VirtAddr};
-        use ax_runtime::hal::paging::MappingFlags;
-
-        let range = PhysAddrRange::from_start_size(0x1234_5000.into(), 0x4000);
-        let address = VirtAddr::from(0x1000);
-        for (policy, uncached) in [
-            (GemCachePolicy::Cacheable, false),
-            (GemCachePolicy::NonCacheable, true),
-            (GemCachePolicy::WriteCombine, true),
-        ] {
-            let owner = Arc::new(());
-            let exported = ExportedGemBuffer::new(range, policy, owner.clone());
-            let mapping = exported
-                .shared_mapping(0x1000, 0x4000)
-                .unwrap()
-                .unwrap()
-                .finish(address, 0x1000, 0x4000, 0x1000)
-                .unwrap();
-            drop(exported);
-            assert_eq!(Arc::strong_count(&owner), 2);
-            assert_eq!(mapping.flags.contains(MappingFlags::UNCACHED), uncached);
-            assert_eq!(mapping.length, 0x3000);
-            assert_eq!(
-                mapping.backend.test_linear_physical_address(address),
-                range.start.checked_add(0x1000),
-            );
-        }
-    }
-
-    #[test]
-    fn exported_buffer_supports_dma_buf_size_probe() {
-        let range = PhysAddrRange::from_start_size(0x1234_5000.into(), 0x4000);
-        let exported = ExportedGemBuffer::new(range, GemCachePolicy::Cacheable, Arc::new(()));
-
-        assert_eq!(exported.seek(ax_io::SeekFrom::Start(0)).unwrap(), 0);
-        assert_eq!(exported.seek(ax_io::SeekFrom::End(0)).unwrap(), 0x4000);
-        assert!(exported.seek(ax_io::SeekFrom::Current(0)).is_err());
-    }
-
-    #[test]
-    fn card1_selector_mapping_uses_the_resolved_range_and_caps_incomplete_pages() {
-        use ax_memory_addr::VirtAddr;
-
-        let range = PhysAddrRange::from_start_size(0x1234_5000.into(), 0x4001);
-        let exported = ExportedGemBuffer::new(range, GemCachePolicy::Cacheable, Arc::new(()));
-        let address = VirtAddr::from(0x1000);
-
-        let mapping = exported
-            .device_mmap_kind_resolved()
-            .unwrap()
-            .finish(address, 0x10000, 0x5000, 0x1000)
-            .unwrap();
-        assert_eq!(
-            mapping.backend.test_linear_physical_address(address),
-            Some(range.start)
-        );
-        assert_eq!(mapping.length, 0x4000);
     }
 
     #[test]

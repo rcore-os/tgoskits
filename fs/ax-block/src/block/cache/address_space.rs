@@ -98,7 +98,11 @@ pub(crate) struct BlockAddressSpace {
     budget: Arc<FrameBudget>,
     // Serialize misses only. Hits and unrelated folio writeback bypass it.
     insertion: Mutex<()>,
+    // Direct requests exclude buffered access before flushing the range.
     ranges: RangeLocks,
+    // Fills and writeback reserve overlapping I/O independently of buffered
+    // access. Never acquire ranges or insertion while holding this reservation.
+    io_ranges: RangeLocks,
 }
 
 impl BlockAddressSpace {
@@ -114,6 +118,7 @@ impl BlockAddressSpace {
             budget: FrameBudget::new(capacity.get()),
             insertion: Mutex::new(()),
             ranges: RangeLocks::new(),
+            io_ranges: RangeLocks::new(),
         }
     }
 
@@ -155,7 +160,7 @@ impl BlockAddressSpace {
                 return Ok(());
             }
         }
-        let _io = pin.entry.io.lock();
+        let _io = self.io_ranges.lock(frame, frame)?;
         let mut folio = pin.entry.data.lock();
         fill_missing_slots(dev, &mut folio, &self.geometry, frame, slot, count)?;
         folio.copy_from_slots(slot, count, out);
@@ -217,7 +222,7 @@ impl BlockAddressSpace {
     }
 
     /// Copies contiguous full folios under the same budget as individual
-    /// snapshots. I/O owners are acquired in ascending frame order, while
+    /// snapshots. One reservation covers the run through completion, while
     /// ordinary writes remain free to redirty the data behind the snapshot.
     fn writeback_full_run<T: BlockDevice + ?Sized>(
         &self,
@@ -255,19 +260,19 @@ impl BlockAddressSpace {
         if pins.len() < 2 {
             return Ok(0);
         }
-        let mut owners = Vec::new();
         let mut generations = Vec::new();
         let mut bytes = Vec::new();
-        if owners.try_reserve_exact(pins.len()).is_err()
-            || generations.try_reserve_exact(pins.len()).is_err()
+        if generations.try_reserve_exact(pins.len()).is_err()
             || bytes
                 .try_reserve_exact(pins.len() * self.geometry.folio_size())
                 .is_err()
         {
             return Ok(0);
         }
+        // Pins cover a contiguous prefix. Recheck dirtiness after waiting
+        // for any overlapping fill or writeback to finish.
+        let _io = self.io_ranges.lock(frames[0], frames[pins.len() - 1])?;
         for pin in &pins {
-            owners.push(pin.entry.io.lock());
             let mut folio = pin.entry.data.lock();
             if folio.dirty_runs().next() != Some((0, self.geometry.slots())) {
                 return Ok(0);
@@ -471,7 +476,7 @@ impl BlockAddressSpace {
         frame: u64,
         entry: &FolioEntry,
     ) -> BlockResult<()> {
-        let _io = entry.io.lock();
+        let _io = self.io_ranges.lock(frame, frame)?;
         let mut folio = entry.data.lock();
         if !folio.has_dirty_slots() {
             return Ok(());

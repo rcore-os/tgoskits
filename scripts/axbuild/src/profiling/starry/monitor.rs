@@ -310,26 +310,15 @@ fn request_qemu_stop(
 fn request_qmp_quit(socket: &Path) -> anyhow::Result<()> {
     use std::os::unix::net::UnixStream;
 
-    let mut stream = UnixStream::connect(socket)
+    let stream = UnixStream::connect(socket)
         .with_context(|| format!("failed to connect QMP socket {}", socket.display()))?;
-    stream
-        .set_read_timeout(Some(Duration::from_millis(200)))
-        .ok();
-    stream
-        .set_write_timeout(Some(Duration::from_millis(200)))
-        .ok();
-    let mut buf = [0_u8; 512];
-    let _ = stream.read(&mut buf);
-    stream.write_all(b"{\"execute\":\"qmp_capabilities\"}\r\n")?;
-    let _ = stream.read(&mut buf);
-    stream.write_all(b"{\"execute\":\"quit\"}\r\n")?;
-    stream.flush()?;
+    crate::execution::qemu::control::begin_quit(stream)?;
     Ok(())
 }
 
 #[cfg(not(unix))]
 fn request_qmp_quit(_socket: &Path) -> anyhow::Result<()> {
-    bail!("QMP unix sockets are not supported on this host")
+    anyhow::bail!("QMP unix sockets are not supported on this host")
 }
 
 #[cfg(unix)]

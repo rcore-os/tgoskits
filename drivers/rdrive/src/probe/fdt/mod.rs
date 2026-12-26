@@ -1009,6 +1009,24 @@ pub fn child_nodes(node: NodeType<'_>) -> Vec<NodeType<'static>> {
         .collect()
 }
 
+/// Resolves one phandle against the loaded tree.
+///
+/// A chain walk that starts from a node it already holds, instead of from a
+/// probe's registered identity, needs the same lookup the probe uses. This
+/// exposes only that lookup: it reports the node the tree already contains and
+/// nothing about ownership or topology.
+pub fn by_phandle(phandle: Phandle) -> Option<NodeType<'static>> {
+    system().get_by_phandle(phandle)
+}
+
+/// Returns the node one already-published [`NodeId`] names.
+///
+/// This is identity resolution for an id a caller already holds, never a search
+/// by address or name, so a caller cannot discover a node it was not told about.
+pub fn node_by_id(id: NodeId) -> Option<NodeType<'static>> {
+    system().node_by_id(id)
+}
+
 impl<'a> FdtInfo<'a> {
     /// Returns the available direct children of the currently probed node.
     ///
@@ -1595,6 +1613,11 @@ impl System {
 
     fn node_to_device_id(&self, node_id: NodeId) -> DeviceId {
         self.node_2_device_id[&node_id]
+    }
+
+    /// Returns the view of one node the loaded tree already contains.
+    fn node_by_id(&self, id: NodeId) -> Option<NodeType<'_>> {
+        self.fdt.all_nodes().find(|node| node.id() == id)
     }
 
     /// Returns the device ID of a successfully probed node at `path`.

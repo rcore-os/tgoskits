@@ -8,6 +8,8 @@
 
 #![no_std]
 
+extern crate alloc;
+
 use core::fmt::Debug;
 
 mod def;
@@ -30,6 +32,150 @@ pub type PagingResult<T = ()> = Result<T, PagingError>;
 
 /// The opaque leaf-entry configuration used by a page-table metadata type.
 pub type PteConfigOf<T> = <<T as TableMeta>::P as PageTableEntry>::PteConfig;
+
+/// Failure of a whole-leaf descriptor transaction.
+///
+/// [`PageTableRef::replace_whole_leaf_attributes`], [`PageTableRef::revoke_whole_leaves`]
+/// and [`PageTableRef::restore_whole_leaves`] report through this type. The variants
+/// differ in whether the page table still describes the original mapping, so a
+/// caller must never treat them interchangeably.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum LeafReplacementError {
+    /// The transaction was rejected before any descriptor changed.
+    ///
+    /// Every leaf, page-table frame and cached translation still describes the
+    /// original mapping, so the caller may release its reservation and retry.
+    #[error("whole-leaf transaction rejected without changing a descriptor: {0}")]
+    NotStarted(
+        /// Failure that stopped the transaction before any descriptor changed:
+        /// an address width the metadata cannot form, a range the live leaves do
+        /// not cover exactly, an exhausted scratch reservation, or a rejected
+        /// architecture preflight.
+        PagingError,
+    ),
+    /// The original mapping was broken and the outcome is not confirmed.
+    ///
+    /// A pre-make invalidation or the publication step failed after the old
+    /// leaves had been cleared. The caller must retire the affected physical
+    /// memory permanently: neither the old nor any new translation may be used,
+    /// the old leaves must not be restored, and the physical frames must not be
+    /// returned to an allocator. A revocation reports this variant when the
+    /// descriptors are already withdrawn but the hardware range could not be
+    /// invalidated in the required flush domain. Neither transaction offers a
+    /// retry or restore path: only the caller's own stop/reset of the affected
+    /// users and a fresh mapping decision can establish a new mapping.
+    #[error("whole-leaf transaction cannot be confirmed: {0}")]
+    Unconfirmed(
+        /// Invalidation failure observed after the old leaves had already been
+        /// cleared.
+        PagingError,
+    ),
+}
+
+/// One leaf captured by a whole-leaf descriptor transaction.
+struct LeafReplacementSlot<T: TableMeta> {
+    /// Writer handle to a live leaf descriptor inside a page-table frame.
+    leaf: core::ptr::NonNull<T::P>,
+    /// Descriptor installed after the old leaf has been cleared.
+    ///
+    /// `None` captures a leaf that a transaction withdraws instead of
+    /// replacing, so the descriptor stays cleared after the break.
+    replacement: Option<T::P>,
+}
+
+/// Caller-owned storage for a whole-leaf descriptor transaction.
+///
+/// A whole-leaf replacement or revocation runs while the caller holds the
+/// page-table lock (with interrupts masked on the platforms that require it),
+/// so it must not allocate. This buffer is the only storage the transaction
+/// needs: capacity is reserved through [`Self::try_reserve`] before the call,
+/// and the transaction refuses to grow it, so an exhausted reservation fails
+/// the operation before any descriptor changes instead of allocating inside the
+/// critical section.
+///
+/// The buffer stores raw writer handles to leaf descriptors owned by a page
+/// table. A transaction installs a scope guard that empties the buffer when the
+/// transaction is entered and whenever it leaves, including an unwind from the
+/// caller's own callback; the guard allocates nothing, dereferences no captured
+/// handle and suppresses no panic. A buffer that is not inside a transaction
+/// therefore never carries a handle, which is what lets its owner move it between
+/// lock phases, and one scratch value can be reused for other ranges or tables.
+pub struct LeafReplacementScratch<T: TableMeta> {
+    slots: alloc::vec::Vec<LeafReplacementSlot<T>>,
+}
+
+impl<T: TableMeta> LeafReplacementScratch<T> {
+    /// Creates an empty reservation with no capacity.
+    pub const fn new() -> Self {
+        Self {
+            slots: alloc::vec::Vec::new(),
+        }
+    }
+
+    /// Reserves room for `additional` more leaves, in `Vec::try_reserve`
+    /// semantics: after a successful call `capacity() >= len() + additional`.
+    ///
+    /// This is the only allocating method. A caller that cannot yet observe
+    /// the live leaf layout reserves `size / T::PAGE_SIZE` slots, which covers
+    /// every possible leaf decomposition of a base-page-aligned range. The
+    /// reservation must happen before the page table is locked; failing to
+    /// reserve enough makes the replacement fail with
+    /// [`PagingError::NoMemory`] before touching a descriptor.
+    pub fn try_reserve(&mut self, additional: usize) -> PagingResult {
+        self.slots
+            .try_reserve(additional)
+            .map_err(|_| PagingError::NoMemory)
+    }
+
+    /// Returns how many leaves the reservation can hold.
+    pub fn capacity(&self) -> usize {
+        self.slots.capacity()
+    }
+
+    /// Returns how many leaves are currently captured.
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Returns whether no leaf is currently captured.
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    /// Drops every captured leaf while keeping the reserved capacity.
+    pub(crate) fn reset(&mut self) {
+        self.slots.clear();
+    }
+
+    /// Records one leaf without ever growing the buffer.
+    ///
+    /// Returns `false` when the caller's reservation is exhausted; the caller
+    /// aborts the transaction before any descriptor is modified.
+    pub(crate) fn try_push(
+        &mut self,
+        leaf: core::ptr::NonNull<T::P>,
+        replacement: Option<T::P>,
+    ) -> bool {
+        if self.slots.len() == self.slots.capacity() {
+            return false;
+        }
+        self.slots.push(LeafReplacementSlot { leaf, replacement });
+        true
+    }
+
+    /// Iterates the captured leaves in the order the walk collected them.
+    pub(crate) fn slots(
+        &self,
+    ) -> impl Iterator<Item = (core::ptr::NonNull<T::P>, Option<T::P>)> + '_ {
+        self.slots.iter().map(|slot| (slot.leaf, slot.replacement))
+    }
+}
+
+impl<T: TableMeta> Default for LeafReplacementScratch<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Allocator and address-translation provider for page-table frames.
 pub trait FrameAllocator: Clone + Sync + Send + 'static {
@@ -84,6 +230,20 @@ pub trait FrameAllocator: Clone + Sync + Send + 'static {
     }
 }
 
+/// Completes the metadata's own range invalidation for a whole-leaf transaction.
+///
+/// A single base page is invalidated by address and a wider request by the
+/// metadata-wide flush: the scope the whole-leaf transaction has always used.
+/// The pre-make and publication defaults share this implementation while keeping
+/// separate contracts and separate failure meanings.
+fn complete_range_invalidation<T: TableMeta>(vaddr: VirtAddr, page_size: usize) {
+    if page_size > T::PAGE_SIZE {
+        T::flush(None);
+    } else {
+        T::flush_leaf_batch(core::slice::from_ref(&vaddr));
+    }
+}
+
 /// Architecture-specific page-table geometry and TLB cooperation contract.
 pub trait TableMeta: Sync + Send + Clone + Copy + 'static {
     /// Page-table entry representation used at every level.
@@ -133,20 +293,46 @@ pub trait TableMeta: Sync + Send + Clone + Copy + 'static {
         Self::flush_batch(vaddrs);
     }
 
-    /// Completes invalidation after clearing an old descriptor and before
-    /// installing its replacement.
+    /// Completes invalidation after clearing an old descriptor, before its
+    /// replacement is installed or a withdrawal is reported as complete.
     ///
     /// The implementation must satisfy its architecture's pre-make ordering
-    /// in the required flush domain before this call returns. On failure the
-    /// caller restores the original descriptor and does not install a new one.
+    /// in the required flush domain before this call returns. An error means the
+    /// invalidation is not complete and must never be treated as one; what the
+    /// caller may still do with the cleared descriptor or its physical owner
+    /// belongs to each operation's own contract, not to this hook: a whole-leaf
+    /// replacement leaves the extent invalid and unconfirmed, while a single-leaf
+    /// path may restore its original descriptor and report a recoverable error.
     /// The default preserves the metadata's local flush domain. Reclaiming the
     /// old physical owner still requires separate shootdown confirmation.
     fn flush_before_make(vaddr: VirtAddr, page_size: usize) -> PagingResult {
-        if page_size > Self::PAGE_SIZE {
-            Self::flush(None);
-        } else {
-            Self::flush_leaf_batch(core::slice::from_ref(&vaddr));
-        }
+        complete_range_invalidation::<Self>(vaddr, page_size);
+        Ok(())
+    }
+
+    /// Completes publication of the replacement leaves of one whole-leaf
+    /// replacement transaction.
+    ///
+    /// Runs once per transaction with the whole request range, after every
+    /// replacement descriptor was written and after
+    /// [`Self::flush_before_make`] completed for the same range. The
+    /// implementation must make the new descriptors observable in the domain it
+    /// claims and return an error when it cannot confirm that. A returned error
+    /// makes the transaction unconfirmed: the new descriptors are already
+    /// installed, so they cannot be withdrawn, and the affected memory must be
+    /// retired.
+    ///
+    /// This is a publication hook, not a second pre-make hook: it does not
+    /// replace the ordering [`Self::flush_before_make`] provides and must not be
+    /// used for it. The provided default completes the same local invalidation
+    /// scope the metadata already uses for a single leaf or a wider range, which
+    /// keeps a metadata that does not distinguish the two phases behaving as
+    /// before. Metadata whose pre-make domain is wider than its local flush —
+    /// for example an implementation that validates and uses an inner-shareable
+    /// stage-1 domain — must override this hook with the same domain, otherwise
+    /// publication only completes locally.
+    fn flush_after_make(vaddr: VirtAddr, page_size: usize) -> PagingResult {
+        complete_range_invalidation::<Self>(vaddr, page_size);
         Ok(())
     }
 

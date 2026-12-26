@@ -26,6 +26,10 @@ struct FifoRegistry {
 }
 
 impl FifoRegistry {
+    fn live_channel(&self, key: InodeKey) -> Option<Arc<Shared>> {
+        self.channels.get(&key).and_then(Weak::upgrade)
+    }
+
     fn prune_stale(&mut self) {
         // Inspect two entries per open, advancing even past live channels.
         // This bounds lock work without allowing one long-lived first entry
@@ -53,6 +57,34 @@ static FIFOS: Mutex<FifoRegistry> = Mutex::new(FifoRegistry {
     cleanup_after: None,
 });
 
+fn allocate_fifo_channel() -> StarryResult<Arc<Shared>> {
+    let state = PipeState::try_empty().map_err(|_| StarryError::NoMemory)?;
+    Ok(Arc::new(Shared::new(state, None)))
+}
+
+fn fifo_channel(key: InodeKey) -> StarryResult<Arc<Shared>> {
+    {
+        let mut registry = FIFOS.lock();
+        registry.prune_stale();
+        if let Some(shared) = registry.live_channel(key) {
+            return Ok(shared);
+        }
+    }
+
+    // As in Linux fifo_open(), allocate before checking for readers.
+    // open_channel checks ENXIO against the selected channel's live state.
+    let candidate = allocate_fifo_channel()?;
+
+    // A concurrent open may have published its channel while we allocated.
+    // The registry guard drops before any unused candidate.
+    let mut registry = FIFOS.lock();
+    if let Some(shared) = registry.live_channel(key) {
+        return Ok(shared);
+    }
+    registry.channels.insert(key, Arc::downgrade(&candidate));
+    Ok(candidate)
+}
+
 impl Pipe {
     pub(crate) fn named_file(&self) -> Option<&Arc<File>> {
         self.named.as_ref()
@@ -64,24 +96,10 @@ impl Pipe {
         file: ax_fs_ng::File,
         flags: u32,
     ) -> StarryResult<Self> {
-        let access = pipe_access(flags)?;
+        pipe_access(flags)?;
         let key = InodeKey::for_location(file.location());
         let file = Arc::new(File::new(file, flags)?);
-        let shared = {
-            let mut registry = FIFOS.lock();
-            registry.prune_stale();
-            if let Some(shared) = registry.channels.get(&key).and_then(Weak::upgrade) {
-                shared
-            } else {
-                registry.channels.remove(&key);
-                if access == PipeAccess::Write && flags & O_NONBLOCK != 0 {
-                    return Err(StarryError::NoSuchDeviceOrAddress);
-                }
-                let shared = Arc::new(Shared::new(PipeState::empty(), None));
-                registry.channels.insert(key, Arc::downgrade(&shared));
-                shared
-            }
-        };
+        let shared = fifo_channel(key)?;
         Self::open_channel(Some(task), shared, Some(file), flags)
     }
 
@@ -177,5 +195,21 @@ fn pipe_access(flags: u32) -> StarryResult<PipeAccess> {
         O_WRONLY => Ok(PipeAccess::Write),
         O_RDWR => Ok(PipeAccess::ReadWrite),
         _ => Err(StarryError::InvalidInput),
+    }
+}
+
+#[cfg(all(test, not(axtest)))]
+mod tests {
+    use super::allocate_fifo_channel;
+    use crate::{Errno, file::pipe::RING_BUFFER_INIT_SIZE, host_alloc::with_allocation_failure};
+
+    #[test]
+    fn fifo_reports_enomem_on_ring_allocation_failure() {
+        let layout = core::alloc::Layout::array::<u8>(RING_BUFFER_INIT_SIZE).unwrap();
+        let (result, rejected, balance) =
+            with_allocation_failure(layout, allocate_fifo_channel);
+        assert!(rejected, "the initial FIFO ring allocation must actually fail");
+        assert!(matches!(result, Err(error) if error.linux_errno() == Errno::ENOMEM));
+        assert_eq!(balance, 0, "failed FIFO creation leaked an allocation");
     }
 }

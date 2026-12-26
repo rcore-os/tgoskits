@@ -13,7 +13,7 @@ dtb_load_addr = 0x8000_0000
 ramdisk_path = "${workspace}/tmp/axbuild/axvisor/qemu-timer-stress/initramfs-aarch64.cpio.gz"
 ramdisk_load_addr = 0x8400_0000
 memory_regions = [
-  [0x8000_0000, 0x4000_0000, 0x7, 0],
+  { gpa = 0x8000_0000, size = 0x4000_0000 },
 ]
 
 [devices]

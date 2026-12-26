@@ -20,6 +20,7 @@ mod write;
 mod writeback;
 pub(crate) use access::AccessGate;
 use admission::Admission;
+pub(crate) use admission::OperationGuard;
 use ax_block::{BlockDevice as FsBlockDevice, block::BlockRegion, os::sync::Mutex};
 use axfs_ng_vfs::{
     CacheHost, CacheWriteback, DirEntry, DirNode, Filesystem, FilesystemId, FilesystemMountLease,
@@ -202,6 +203,20 @@ impl Ext4State {
     }
 }
 
+pub(crate) struct InodeAccessState {
+    pub(crate) content: Arc<AccessGate>,
+    pub(crate) mutation: axfs_ng_vfs::InodeLock,
+}
+
+impl InodeAccessState {
+    fn new() -> Self {
+        Self {
+            content: Arc::new(AccessGate::new()),
+            mutation: axfs_ng_vfs::InodeLock::new(),
+        }
+    }
+}
+
 pub struct Ext4Filesystem {
     domain: Arc<VfsDomain>,
     id: FilesystemId,
@@ -214,7 +229,7 @@ pub struct Ext4Filesystem {
     inode_metadata: rsext4::InodeMetadataReader,
     mmp_worker: MountWorker,
     writeback: Writeback,
-    inode_access: Mutex<BTreeMap<InodeNumber, Weak<AccessGate>>>,
+    inode_access: Mutex<BTreeMap<InodeNumber, Weak<InodeAccessState>>>,
     namespace: Namespace,
     admission: Admission,
     cached_writes: Admission,
@@ -234,7 +249,11 @@ impl core::fmt::Debug for Ext4MountLease {
     }
 }
 
-impl FilesystemMountLease for Ext4MountLease {}
+impl FilesystemMountLease for Ext4MountLease {
+    fn directory_cache_ownership(&self) -> axfs_ng_vfs::DirectoryCacheOwnership {
+        axfs_ng_vfs::DirectoryCacheOwnership::BackendLease
+    }
+}
 
 impl Drop for Ext4MountLease {
     fn drop(&mut self) {
@@ -398,7 +417,7 @@ impl Ext4Filesystem {
         u64::from(self.inode_metadata.block_size())
     }
 
-    pub(crate) fn inode_access(&self, inode: InodeNumber) -> Arc<AccessGate> {
+    pub(crate) fn inode_access_state(&self, inode: InodeNumber) -> Arc<InodeAccessState> {
         // Registry lookup may nest under ext4 state, but never waits for an
         // inode lock. Content paths take inode exclusion before ext4 state.
         let mut locks = self.inode_access.lock();
@@ -406,9 +425,20 @@ impl Ext4Filesystem {
             return lock;
         }
         locks.retain(|_, lock| lock.strong_count() != 0);
-        let lock = Arc::new(AccessGate::new());
+        let lock = Arc::new(InodeAccessState::new());
         locks.insert(inode, Arc::downgrade(&lock));
         lock
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inode_access(&self, inode: InodeNumber) -> Arc<AccessGate> {
+        self.inode_access_state(inode).content.clone()
+    }
+
+    /// Hold one backend permit from the first possible metadata load through
+    /// the last required sync. Admitted helpers must not re-enter a paused gate.
+    pub(crate) fn admit_operation(&self) -> VfsResult<OperationGuard<'_>> {
+        self.admission.enter().map_err(into_vfs_err)
     }
 
     pub(crate) fn finish_zero_link(&self, transition: ZeroLinkTransition) -> VfsResult<()> {
@@ -438,7 +468,7 @@ impl Ext4Filesystem {
     }
 
     /// Called with operation admission or by the exclusive shutdown owner.
-    fn reap_admitted(&self, claim: ReapClaim) -> VfsResult<()> {
+    pub(crate) fn reap_admitted(&self, claim: ReapClaim) -> VfsResult<()> {
         // Reap continues across pressure after unlink has already published
         // the orphan. The lifetime claim excludes a second reaper.
         loop {
@@ -466,6 +496,10 @@ impl Ext4Filesystem {
                 && let Err(error) = self.start_mmp_worker()
             {
                 log::error!("ext4 MMP restart after failed shutdown: {error:?}");
+                self.admission
+                    .fail(rsext4::Ext4Error::unsupported_capability(
+                        "runtime:mmp_worker",
+                    ));
                 self.lock().ext4.report_mmp_runtime_failure(
                     rsext4::Ext4Error::unsupported_capability("runtime:mmp_worker"),
                 );
@@ -473,6 +507,12 @@ impl Ext4Filesystem {
             }
             if let Err(error) = self.start_writeback_worker() {
                 log::error!("ext4 writeback restart after failed shutdown: {error:?}");
+                // Cache writeback may have failed before backend closure.
+                // Do not admit direct mutations without their commit owner.
+                self.admission
+                    .fail(rsext4::Ext4Error::unsupported_capability(
+                        "runtime:writeback_worker",
+                    ));
                 return result;
             }
             // Reopen only after both required workers are live again. A

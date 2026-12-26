@@ -28,6 +28,16 @@ test('formatValue renders a speed-up ratio as a multiplier', () => {
   assert.equal(formatValue(null, 'ns'), '—');
 });
 
+test('microsecond values preserve all three nanosecond digits', () => {
+  assert.equal(formatValue(196.583, 'μs'), '196.583');
+  assert.equal(formatValue(0.001, 'μs'), '0.001');
+  assert.equal(formatValue(196, 'μs'), '196.000');
+  assert.equal(formatTick(196.583, 'μs'), '196.583');
+  assert.equal(formatUnit('μs'), '\u03bcs');
+  assert.equal(formatValue(196.583, 'us'), '196.58');
+  assert.equal(formatValue(196.583, 'ns'), '196.58');
+});
+
 test('formatTick compacts axis labels', () => {
   assert.equal(formatTick(950), '950');
   assert.equal(formatTick(1700), '1.7k');

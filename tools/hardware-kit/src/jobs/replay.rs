@@ -2,7 +2,6 @@
 use std::{
     fs,
     path::Path,
-    process::Command,
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -74,9 +73,9 @@ impl Job {
         }
         self.input(json!({"type": "release", "token": token}))?;
         self.wait_for(15, |_| {
-            Ok(output(&mut self.command("log"))?.contains("QT_RESULT 7 * 8 = 56"))
+            Ok(output(&mut self.command("log")?)?.contains("QT_RESULT 7 * 8 = 56"))
         })?;
-        let log = output(&mut self.command("log"))?;
+        let log = output(&mut self.command("log")?)?;
         let events: Vec<_> = log
             .lines()
             .filter_map(|line| {
@@ -96,9 +95,9 @@ impl Job {
     }
 
     fn cleanup(&self) -> Result<Value> {
-        output(&mut self.command("cancel"))?;
+        output(&mut self.command("cancel")?)?;
         let terminal: Value = serde_json::from_str(&output(
-            self.command("wait").args(["--until", "exit", "--json"]),
+            self.command("wait")?.args(["--until", "exit", "--json"]),
         )?)?;
         ensure!(
             terminal["intervened"] == false
@@ -116,6 +115,10 @@ pub(crate) fn replay(ws: &Workspace, parent_id: Uuid) -> Result<Value> {
     let parent = ws.runs().join(parent_id.to_string());
     let mut launch = load(parent.join("project.launch.json"))?;
     let project = &mut launch["project"];
+    ensure!(
+        project["profile"] != "ubuntu-desktop",
+        "请从实验重新启动 Ubuntu 桌面"
+    );
     ensure!(
         project["workspace"] == ws.id.to_string() && project["run_id"] == parent_id.to_string(),
         "旧工作区运行需要重新构建"
@@ -138,7 +141,7 @@ pub(crate) fn replay(ws: &Workspace, parent_id: Uuid) -> Result<Value> {
     let request = dir.join("project.launch.json");
     save(&request, &launch)?;
     logged(
-        Command::new("ostool")
+        crate::runtime::ostool()?
             .args(["studio", "--submit"])
             .arg(request),
         &dir,

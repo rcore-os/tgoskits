@@ -47,6 +47,22 @@ cargo test -p axfs-ng-vfs --features host-test
 
 用 `cargo xtask test --since <base-ref>` 运行受影响的宿主测试。用例配置由 `scripts/test/std_crates.csv` 和 `scripts/axbuild/src/test/std.rs` 提供，包含 `ax-fs-ng` 的启动选择和 `axfs-backends` 的 ext4、VFAT 镜像测试。
 
+### 1.3 FAT 格式
+
+`fs/fatfs/tests/` 直接验证 `starry-fatfs`。读写测试用 `mkfs.vfat` 在各自的临时目录中格式化 FAT16 和 FAT32 卷。`tests/common/mod.rs` 在编译时读入随包分发的 `samples.txt`，按清单顺序创建目录、写入文件并卸载卷。测试重新打开镜像，检查目录项、长文件名和簇分配。解包后运行这些测试无需 Bash 或其他工作区软件包。
+
+`format.rs` 调用 `format_volume()` 动态创建 FAT12、FAT16 和 FAT32 卷，验证格式化后的文件读写。Linux 上的 `fsck.rs` 和 `read.rs` 还用 `fsck.vfat -n` 独立检查写入后的卷。运行完整宿主测试前，请将 `dosfstools` 提供的 `mkfs.vfat` 和 Linux 所需的 `fsck.vfat` 放入 `PATH`。测试无需挂载或提权。
+
+在项目中手动生成镜像时，Bash 脚本 `fs/ax-fs-ng/resources/make_fs.sh` 通过同目录的 `samples.txt` 符号链接读取 `fs/fatfs/tests/common/samples.txt`。各模式都需要 `mkfs.vfat`，其余依赖取决于生成方式。
+
+| 调用方式 | 生成内容 | 额外依赖 |
+| --- | --- | --- |
+| `--prepare-fat 16 DIR` 或 `--prepare-fat 32 DIR` | 在已有空目录中生成空卷、样例树和目录项清单 | 无需 `mcopy` 或挂载 |
+| `--fat 16 OUTPUT` 或 `--fat 32 OUTPUT` | 将样例写入指定的 FAT 镜像 | `mtools` 的 `mcopy` |
+| 不传参数 | 在脚本目录中生成 FAT16、FAT32 和 ext4 镜像 | FAT 镜像需要 `mcopy`，ext4 镜像需要 `mkfs.ext4`、`sudo mount -o loop` 和 `sudo umount` |
+
+`axfs-backends` 的测试覆盖 VFS 挂载和块设备写权限。`axbuild` 的 OTA 镜像测试通过 `create_esp_image()` 创建 FAT32 分区，替换试运行镜像后重新打开分区，检查启动文件和状态文件是否保留。
+
 ## 2. 系统行为
 
 格式测试、ArceOS 系统测试和 StarryOS ABI 测试逐步扩大观察范围。`rsext4` 验证磁盘格式，ArceOS 验证公共 API 与真实 rootfs，StarryOS 则验证 Linux fd、namespace 和 syscall 语义。
@@ -88,13 +104,12 @@ StarryOS system 分组从用户态调用 Linux syscall，覆盖公共 VFS 无法
 | 测试类别 | 代表位置/名称 | 主要契约 |
 | --- | --- | --- |
 | namespace | `ltp-syscalls-unshare01`、`ltp-syscalls-unshare02`、`ltp-syscalls-setns02` | 创建命名空间的参数及权限，以及加入 UTS、IPC 命名空间 |
-| sync | `syscall-test-syncfs` | `SYS_sync` 返回 0；`syncfs` 对普通文件、目录和 pipe fd 返回 0，对无效或关闭 fd 返回 `EBADF` |
 | mount/umount | system mount cases | busy、flags、bind/move/lazy detach、mountinfo |
 | path/open | openat2、symlink、chroot/pivot cases | no-follow/beneath/root boundary |
 | file I/O | read/write/truncate/mmap/fsync cases | cache、EOF、MAP_SHARED 一致性 |
 | metadata | stat/xattr/link/rename cases | Linux-visible inode、mode、link count、errno |
 
-`syscall-test-syncfs` 只验证公共 ABI 的返回值和部分 fd 错误，不证明 page cache 或文件系统数据已写入块设备，也不覆盖写回失败的错误传播。LTP `sync01` 可检查块设备写出，但当前 guest 缺少它所需的 `/sys/block`，尚未接入运行集合。
+原 `syscall-test-syncfs` 已退出，公共 ABI 返回值和 fd 错误场景不再由该程序覆盖；它原来也不证明 page cache 或文件系统数据已写入块设备，也不覆盖写回失败的错误传播。LTP `sync01` 可检查块设备写出，但当前 guest 缺少它所需的 `/sys/block`，尚未接入运行集合。
 
 原 `syscall-test-overlayfs` 已部分迁移到 LTP `getxattr01`，仅承接扩展属性读取等行为。
 该程序的多层 lookup、copy-up 和 mount 断言随原程序清理，不再由这项替代提供；
@@ -167,8 +182,8 @@ rg -n 'TODO|FIXME|旧路径|ax-fs/' docs/docs/architecture/fs
 | path/dentry | `axfs-ng-vfs` tests | Starry path/open/rename cases |
 | mount/namespace | VFS mount tests | Starry unshare/mount/umount/mountinfo |
 | file handle/cache | `ax-fs-ng` cache tests | ArceOS fs + Starry mmap/fsync/truncate |
-| ext4 | `rsext4` + ax-fs-ng ext4 adapter | ext4 rootfs boot/write/sync；必要时 e2fsck |
-| FAT | ax-fs-ng FAT/disk tests | FAT root或附加卷读写/flush |
+| ext4 | `rsext4` 格式测试和 `axfs-backends` 的 ext4 适配测试 | ext4 rootfs boot/write/sync；必要时 e2fsck |
+| FAT | `starry-fatfs` 格式测试和 `axfs-backends` 块设备测试 | FAT root或附加卷读写/flush |
 | volume/root | volume + `root_selector` | 多盘/分区配置启动 |
 | block runtime | hctx/lifecycle/IRQ mock tests | 对应 QEMU/board block driver，多核 I/O + sync |
 | OS capability glue | targeted clippy/build | ArceOS 启动 + 一个上层系统 |

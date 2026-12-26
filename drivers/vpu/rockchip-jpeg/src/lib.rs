@@ -10,7 +10,7 @@
 //! - [`mpp`]: the Rockchip MPP `/dev/mpp_service` wire ABI (session state machine).
 //!
 //! [`JpuCore`] is the MMIO runtime (reset, program, poll, decode); [`RockchipJpeg`]
-//! is the probed device (engine + DMA capability + boot self-test).
+//! is the probed device (engine and DMA capability).
 
 #![no_std]
 
@@ -22,13 +22,13 @@ pub mod command;
 pub mod mpp;
 pub mod parser;
 pub mod registers;
-pub mod selftest;
+#[cfg(test)]
+mod selftest;
 pub mod status;
 
 use core::ptr::NonNull;
 
 use dma_api::DeviceDma;
-pub use selftest::{SELFTEST_JPEG_CAPACITY, write_selftest_jpeg};
 
 use crate::{
     parser::JpegInfo,
@@ -134,11 +134,21 @@ impl<M: JpuMmio> JpuCore<M> {
         clock: &mut C,
         timeout: u64,
     ) -> Result<(), JpuError> {
+        let control = offset(registers::REG_INT);
+        let status = self.mmio.read32(control);
+        // An idle decoder ignores the reset pulse unless SWREG2 forces it
+        // valid. Preserve the live control word when resetting an active job.
+        if status & registers::INT_DEC_E == 0 {
+            self.mmio.write32(
+                offset(registers::REG_SYS),
+                registers::SYS_FORCE_SOFTRESET_VALID,
+            );
+        }
         self.mmio
-            .write32(offset(registers::REG_INT), registers::INT_SOFTRESET);
+            .write32(control, status | registers::INT_SOFTRESET);
         let start = clock();
         loop {
-            if self.mmio.read32(offset(registers::REG_INT)) & registers::INT_SOFTRESET_RDY != 0 {
+            if self.mmio.read32(control) & registers::INT_SOFTRESET_RDY != 0 {
                 return Ok(());
             }
             if clock().wrapping_sub(start) >= timeout {
@@ -164,18 +174,14 @@ impl<M: JpuMmio> JpuCore<M> {
         clock: &mut C,
         timeout: u64,
     ) -> Result<DecodeStatus, JpuError> {
-        let start = clock();
-        loop {
-            let status = DecodeStatus::from_int(self.mmio.read32(offset(registers::REG_INT)));
-            if let Some(err) = status.error() {
-                return Err(JpuError::Decode(err));
-            }
-            if status.is_done() {
-                return Ok(status);
-            }
-            if clock().wrapping_sub(start) >= timeout {
-                return Err(JpuError::DecodeTimeout);
-            }
+        self.poll_terminal(clock, timeout)
+            .and_then(Self::check_status)
+    }
+
+    fn check_status(status: DecodeStatus) -> Result<DecodeStatus, JpuError> {
+        match status.error() {
+            Some(err) => Err(JpuError::Decode(err)),
+            None => Ok(status),
         }
     }
 
@@ -193,7 +199,8 @@ impl<M: JpuMmio> JpuCore<M> {
     }
 
     /// Build the register array for `info`, patch in the buffer addresses, start
-    /// the decode and wait for completion.
+    /// the decode and wait for completion. A failed recovery returns
+    /// [`JpuError::ResetTimeout`] even if the decode itself timed out.
     pub fn decode<C: FnMut() -> u64>(
         &mut self,
         info: &JpegInfo,
@@ -208,17 +215,8 @@ impl<M: JpuMmio> JpuCore<M> {
         regs[registers::REG_HUFFVAL_BASE] = addrs.table_phys + command::VALUE_TBL_OFFSET as u32;
         regs[registers::REG_STRM_BASE] = addrs.stream_phys + hw_strm_offset;
         regs[registers::REG_DEC_OUT_BASE] = addrs.output_phys;
-        self.program_and_start(&regs);
-        // Always clear the status bits (W1C) — even on error/timeout — so stale
-        // done/error bits can't be observed by the next decode.
-        let result = self.poll_complete(clock, timeout);
-        self.clear_status();
-        // On error or timeout the engine may be wedged mid-transaction; soft-reset
-        // it (best-effort) so the next decode starts from a clean state.
-        if result.is_err() {
-            let _ = self.soft_reset(clock, timeout);
-        }
-        result
+        self.run(&regs, None, clock, timeout)
+            .and_then(Self::check_status)
     }
 
     /// Run a pre-built register array (as supplied over the MPP ABI, with the
@@ -232,9 +230,21 @@ impl<M: JpuMmio> JpuCore<M> {
         clock: &mut C,
         timeout: u64,
     ) -> Result<DecodeStatus, JpuError> {
+        self.run(regs, Some(readback), clock, timeout)
+    }
+
+    fn run<C: FnMut() -> u64>(
+        &mut self,
+        regs: &[u32; registers::REG_COUNT],
+        readback: Option<&mut [u32; registers::REG_COUNT]>,
+        clock: &mut C,
+        timeout: u64,
+    ) -> Result<DecodeStatus, JpuError> {
         self.program_and_start(regs);
         let result = self.poll_terminal(clock, timeout);
-        self.read_regs(readback);
+        if let Some(readback) = readback {
+            self.read_regs(readback);
+        }
         // Always clear status (even on timeout) so stale bits don't leak.
         self.clear_status();
         // Recover a possibly-wedged engine after a timeout or a hardware error
@@ -244,7 +254,7 @@ impl<M: JpuMmio> JpuCore<M> {
             Ok(status) => status.error().is_some(),
         };
         if needs_reset {
-            let _ = self.soft_reset(clock, timeout);
+            self.soft_reset(clock, timeout)?;
         }
         result
     }
@@ -275,28 +285,6 @@ impl<M: JpuMmio> JpuCore<M> {
     }
 }
 
-/// Errors from the JPEG decode self-test path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum SelftestError {
-    /// The JPEG header could not be parsed.
-    #[error("self-test JPEG parsing failed: {0}")]
-    Parse(
-        /// Parser error describing the rejected JPEG header.
-        #[source]
-        parser::ParseError,
-    ),
-    /// A DMA buffer allocation failed.
-    #[error("self-test DMA allocation failed")]
-    Alloc,
-    /// The hardware decode failed.
-    #[error("self-test JPEG decode failed: {0}")]
-    Decode(
-        /// Engine error that caused the self-test decode to fail.
-        #[source]
-        JpuError,
-    ),
-}
-
 /// A probed RK3588 JPEG decoder device: the hardware engine plus a DMA
 /// capability for allocating contiguous decode buffers.
 pub struct RockchipJpeg {
@@ -313,6 +301,11 @@ impl RockchipJpeg {
         }
     }
 
+    /// DMA capability for attachments submitted to this decoder.
+    pub fn dma(&self) -> &DeviceDma {
+        &self.dma
+    }
+
     /// Access the underlying hardware engine.
     pub fn core(&mut self) -> &mut JpuCore<RawMmio> {
         &mut self.core
@@ -321,53 +314,6 @@ impl RockchipJpeg {
     /// Read the hardware ID register (upper half is `prod_num`).
     pub fn read_id(&self) -> u32 {
         self.core.read_id()
-    }
-
-    /// Decode a baseline JPEG into a freshly-allocated NV12 buffer using
-    /// contiguous (IOMMU-bypass) DMA buffers; returns the decode status.
-    pub fn decode_jpeg<C: FnMut() -> u64>(
-        &mut self,
-        jpeg: &[u8],
-        clock: &mut C,
-        timeout: u64,
-    ) -> Result<DecodeStatus, SelftestError> {
-        let info = parser::parse(jpeg).map_err(SelftestError::Parse)?;
-
-        let mut stream = self
-            .dma
-            .coherent_array_zero::<u8>(jpeg.len())
-            .map_err(|_| SelftestError::Alloc)?;
-        stream.copy_from_slice_cpu(jpeg);
-
-        let mut table_buf = [0u8; command::TABLE_SIZE];
-        command::build_table_buffer(&info, &mut table_buf);
-        let mut table = self
-            .dma
-            .coherent_array_zero::<u8>(command::TABLE_SIZE)
-            .map_err(|_| SelftestError::Alloc)?;
-        table.copy_from_slice_cpu(&table_buf);
-
-        let out_w = (info.width as usize + 15) & !15;
-        let out_h = (info.height as usize + 15) & !15;
-        let out_size = out_w * out_h * 3 / 2;
-        let output = self
-            .dma
-            .coherent_array_zero::<u8>(out_size)
-            .map_err(|_| SelftestError::Alloc)?;
-
-        let addrs = DecodeAddrs {
-            table_phys: table.dma_addr().as_u64() as u32,
-            stream_phys: stream.dma_addr().as_u64() as u32,
-            output_phys: output.dma_addr().as_u64() as u32,
-        };
-
-        // Buffers stay alive across the synchronous (poll-to-completion) decode.
-        let status = self
-            .core
-            .decode(&info, addrs, clock, timeout)
-            .map_err(SelftestError::Decode)?;
-        drop((stream, table, output));
-        Ok(status)
     }
 }
 
@@ -478,11 +424,20 @@ mod tests {
     }
 
     #[test]
-    fn soft_reset_succeeds_when_ready_bit_set() {
-        let fake = FakeMmio::new(std::vec![INT_SOFTRESET_RDY]);
-        let mut core = JpuCore::new(fake);
-        let mut clock = ticking_clock();
-        assert_eq!(core.soft_reset(&mut clock, 1000), Ok(()));
+    fn soft_reset_forces_idle_hardware_and_preserves_an_active_command() {
+        for status in [0, INT_DEC_E | INT_IRQ_DIS] {
+            let fake = FakeMmio::new(std::vec![status, INT_SOFTRESET_RDY]);
+            let mut core = JpuCore::new(fake);
+            assert_eq!(core.soft_reset(&mut ticking_clock(), 10), Ok(()));
+            let writes = core.mmio.writes.borrow();
+            if status == 0 {
+                assert_eq!(writes.as_slice(), &[REG_SYS, REG_INT]);
+                assert_eq!(core.mmio.reg(REG_SYS), 1 << 17);
+            } else {
+                assert_eq!(writes.as_slice(), &[REG_INT]);
+            }
+            assert_eq!(core.mmio.reg(REG_INT), status | INT_SOFTRESET);
+        }
     }
 
     #[test]
@@ -524,18 +479,19 @@ mod tests {
         );
     }
 
+    const TEST_ADDRS: DecodeAddrs = DecodeAddrs {
+        table_phys: 0x1000_0000,
+        stream_phys: 0x2000_0000,
+        output_phys: 0x3000_0000,
+    };
+
     #[test]
     fn decode_patches_addresses_and_starts_last() {
         let fake = FakeMmio::new(std::vec![INT_IRQ | INT_RDY_STA]);
         let mut core = JpuCore::new(fake);
         let mut clock = ticking_clock();
-        let addrs = DecodeAddrs {
-            table_phys: 0x1000_0000,
-            stream_phys: 0x2000_0000,
-            output_phys: 0x3000_0000,
-        };
         let st = core
-            .decode(&fixture_420(), addrs, &mut clock, 1000)
+            .decode(&fixture_420(), TEST_ADDRS, &mut clock, 1000)
             .unwrap();
         assert!(st.is_success());
         // Address registers patched (stream gets the 16-byte-floored offset of 44 -> 32).
@@ -567,7 +523,7 @@ mod tests {
 
     #[test]
     fn run_raw_reports_hw_error_via_status() {
-        let fake = FakeMmio::new(std::vec![INT_ERROR_STA]);
+        let fake = FakeMmio::new(std::vec![INT_ERROR_STA, INT_ERROR_STA, INT_SOFTRESET_RDY]);
         let mut core = JpuCore::new(fake);
         let mut clock = ticking_clock();
         let mut readback = [0u32; REG_COUNT];
@@ -579,8 +535,8 @@ mod tests {
     }
 
     #[test]
-    fn run_raw_times_out() {
-        let fake = FakeMmio::new(std::vec![0]);
+    fn run_raw_reports_decode_timeout_after_confirmed_reset() {
+        let fake = FakeMmio::new(std::vec![0, 0, 0, 0, 0, 0, INT_SOFTRESET_RDY]);
         let mut core = JpuCore::new(fake);
         let mut clock = ticking_clock();
         let mut readback = [0u32; REG_COUNT];
@@ -591,7 +547,7 @@ mod tests {
     }
 
     #[test]
-    fn run_raw_soft_resets_engine_after_timeout() {
+    fn decoder_reports_unconfirmed_reset_after_timeout() {
         // After a timeout the recovery path pulses a soft-reset, so the final
         // SWREG1 write is the soft-reset bit.
         let fake = FakeMmio::new(std::vec![0]);
@@ -600,9 +556,15 @@ mod tests {
         let mut readback = [0u32; REG_COUNT];
         assert_eq!(
             core.run_raw(&[0u32; REG_COUNT], &mut readback, &mut clock, 5),
-            Err(JpuError::DecodeTimeout)
+            Err(JpuError::ResetTimeout)
         );
         assert_eq!(core.mmio.reg(REG_INT), INT_SOFTRESET);
+
+        let mut core = JpuCore::new(FakeMmio::new(std::vec![0]));
+        assert_eq!(
+            core.decode(&fixture_420(), TEST_ADDRS, &mut clock, 5),
+            Err(JpuError::ResetTimeout)
+        );
     }
 
     #[test]

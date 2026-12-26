@@ -44,7 +44,7 @@ kernel_load_addr = 0x8020_0000
 dtb_load_addr = 0x8000_0000
 cmdline = "axvisor.ivshmem_case=arceos-ivshmem-mesh"
 memory_regions = [
-  [0x8000_0000, {GUEST_MEMORY_SIZE:#x}, 0x7, 0],
+  {{ gpa = 0x8000_0000, size = {GUEST_MEMORY_SIZE:#x} }},
 ]
 
 [devices]

@@ -6,13 +6,13 @@ pub(super) fn no_memory() -> TaskError {
     TaskError::RuntimeFailure(RuntimeStatus::NoMemory as u32)
 }
 
-pub(super) fn point() -> Result<(), TaskError> {
+pub(crate) fn point() -> Result<(), TaskError> {
     #[cfg(axtest)]
     ax_std::os::arceos::task::thread::ThreadAllocationProbe::allocation_point()?;
     Ok(())
 }
 
-pub(super) fn try_arc<T>(value: T) -> Result<Arc<T>, TaskError> {
+pub(crate) fn try_arc<T>(value: T) -> Result<Arc<T>, TaskError> {
     point()?;
     Arc::try_new(value).map_err(|_| no_memory())
 }

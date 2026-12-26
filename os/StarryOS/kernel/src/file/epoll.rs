@@ -34,19 +34,19 @@ use super::epoll_axtest::{
     epoll_add_test_barrier, epoll_callback_release_parked_owner_for_test,
     record_epoll_inner_drop_for_test, record_epoll_notify_worker_thread_for_test,
 };
+#[cfg(all(test, axtest))]
+use super::epoll_topology::epoll_topology_lock_is_held_for_test;
 use super::epoll_topology::{
     EpollTopology, EpollTopologyLink, commit_nested_link, detach_nested_link, lock_epoll_topology,
     prepare_nested_link, reserve_nested_link,
 };
-#[cfg(all(test, axtest))]
-use super::epoll_topology::epoll_topology_lock_is_held_for_test;
 #[cfg(not(all(test, not(axtest))))]
 use crate::sync::Mutex;
 use crate::{
     StarryError, StarryResult,
     file::{FileLike, get_file_like, signalfd::Signalfd},
     sync::RawSpinLock,
-    task::{ProcessData, current_user_task, future::IrqNotify},
+    task::{ProcessData, WeakUserTaskRef, current_user_task, future::IrqNotify},
 };
 
 static EPOLL_NOTIFY: IrqNotify = IrqNotify::new();
@@ -209,6 +209,34 @@ enum ConsumeResult {
     NoEvent,
 }
 
+/// Result of rechecking one interest's readiness in the calling task's
+/// context.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InterestReadiness {
+    /// The current context observed matching readiness.
+    Ready,
+    /// Not ready here, and this context owns the interest's registration, so
+    /// the candidate may be retired and its lease re-armed.
+    Stale,
+    /// Not ready here, but the registration lease belongs to another thread or
+    /// to the forked parent process, so this context must preserve the
+    /// candidate for its owner.
+    Foreign,
+}
+
+/// Whether a recheck found a matching event after a stale candidate was
+/// re-armed, or only cleaned it up. The stale handler decides the wake
+/// accounting from this outcome.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StaleCleanup {
+    /// The recheck observed a new match and restored the candidate at the
+    /// head of the queue.
+    Republished,
+    /// No match was visible; the candidate was released (or kept as a new tail
+    /// candidate when a notification arrived while it was owned).
+    Retired,
+}
+
 fn match_ready_events(current: IoEvents, interested: IoEvents) -> IoEvents {
     (current & interested) | (current & IoEvents::ALWAYS_POLL)
 }
@@ -282,6 +310,43 @@ impl PartialEq for EntryKey {
 
 impl Eq for EntryKey {}
 
+/// Membership of an interest in the epoll ready queue.
+///
+/// Every transition that also changes the queue contents runs while the
+/// `ready_queue` lock is held, so the queue contents and the membership always
+/// agree; the ownership-only transitions between `Claimed` and `Idle` run
+/// without that lock and rely on the same compare-and-swap protocol as the
+/// publishers:
+///
+/// * `Idle -> Queued` by the one publisher that marks the interest ready;
+/// * `Queued -> Claimed` by the scan that pops the entry to deliver it;
+/// * `Queued -> Idle` by the scan that drops a stale entry;
+/// * `Claimed -> ClaimedNotified` by a publisher that finds the interest owned
+///   by a delivering scan, remembering the new readiness;
+/// * `Claimed|ClaimedNotified -> Queued` when the delivering scan re-appends a
+///   level-ready entry or a readiness published while it owned the interest,
+///   and `Claimed|ClaimedNotified -> Idle` when it is done with it.
+///
+/// A publisher that finds `Queued` must not append a duplicate, one that finds
+/// `Claimed` records the readiness instead of appending, and a cleaner that
+/// finds `Claimed` must not touch the entry: the scan that claimed it owns the
+/// decision. The delivering scan is the only one that re-appends an interest it
+/// claimed, so one wait never delivers the same interest twice. This is Linux'
+/// `EP_UNACTIVE_PTR` link ownership expressed as an explicit state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum ReadyMembership {
+    /// Not linked in the ready queue and not owned by any scan.
+    Idle            = 0,
+    /// Linked in `EpollInner::ready_queue` exactly once.
+    Queued          = 1,
+    /// Popped from the ready queue and owned by the scanning waiter.
+    Claimed         = 2,
+    /// Owned by the scanning waiter, with a readiness published while the scan
+    /// still held the interest. The scan queues it for the next wait.
+    ClaimedNotified = 3,
+}
+
 struct EpollInterest {
     key: EntryKey,
     event: EpollEvent,
@@ -291,14 +356,15 @@ struct EpollInterest {
     // A weak owner preserves same-process waiter refreshes without extending
     // the originating process lifetime.
     signalfd_registration_owner: Option<Weak<ProcessData>>,
+    // Thread that owns the current signalfd registration lease. The reference
+    // is weak and generation-checked, so a dead thread or a reused registry
+    // slot never matches the caller. It is written together with the
+    // registration under the instance scan guard.
+    registration_thread: RawSpinLock<Option<WeakUserTaskRef>>,
     mode: RawSpinLock<TriggerMode>,
     exclusive: bool,
-    in_ready_queue: AtomicBool,
+    ready_membership: AtomicU8,
     owner_repoll_pending: AtomicBool,
-    #[cfg(not(all(test, not(axtest))))]
-    registration_refresh: Mutex<()>,
-    #[cfg(all(test, not(axtest)))]
-    registration_refresh: std::sync::Mutex<()>,
     registration: RawSpinLock<Option<InterestRegistration>>,
 }
 
@@ -318,17 +384,14 @@ impl EpollInterest {
         Self {
             signalfd_registration_owner: is_signalfd
                 .then(|| Arc::downgrade(&current_user_task().as_thread().proc_data)),
+            registration_thread: RawSpinLock::new(None),
             key,
             event,
             nested_link,
             mode: RawSpinLock::new(TriggerMode::from_flags(flags)),
             exclusive: flags.contains(EpollFlags::EXCLUSIVE),
-            in_ready_queue: AtomicBool::new(false),
+            ready_membership: AtomicU8::new(ReadyMembership::Idle as u8),
             owner_repoll_pending: AtomicBool::new(false),
-            #[cfg(not(all(test, not(axtest))))]
-            registration_refresh: Mutex::new(()),
-            #[cfg(all(test, not(axtest)))]
-            registration_refresh: std::sync::Mutex::new(()),
             registration: RawSpinLock::new(None),
         }
     }
@@ -349,25 +412,87 @@ impl EpollInterest {
     }
 
     #[inline]
+    fn ready_membership(&self) -> ReadyMembership {
+        match self.ready_membership.load(Ordering::Acquire) {
+            0 => ReadyMembership::Idle,
+            1 => ReadyMembership::Queued,
+            2 => ReadyMembership::Claimed,
+            3 => ReadyMembership::ClaimedNotified,
+            _ => unreachable!("invalid epoll ready membership"),
+        }
+    }
+
+    /// Whether this interest is linked in the ready queue.
+    #[cfg(all(test, not(axtest)))]
+    #[inline]
     fn is_in_queue(&self) -> bool {
-        self.in_ready_queue.load(Ordering::Acquire)
+        self.ready_membership() == ReadyMembership::Queued
     }
 
     #[inline]
-    fn try_mark_in_queue(&self) -> bool {
-        self.in_ready_queue
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+    fn transition_ready(&self, from: ReadyMembership, to: ReadyMembership) -> bool {
+        self.ready_membership
+            .compare_exchange(from as u8, to as u8, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
 
-    #[inline]
-    fn mark_not_in_queue(&self) {
-        self.in_ready_queue.store(false, Ordering::Release);
+    /// Returns the events of `file` that match this interest.
+    ///
+    /// A nested epoll target is rechecked through its depth-aware query
+    /// instead of `Pollable::poll`, so the child scan runs at the real nesting
+    /// depth and never re-enters the top-level entry point.
+    fn matched_events(&self, file: &dyn FileLike, depth: usize) -> IoEvents {
+        let current = match file.downcast_ref::<Epoll>() {
+            Some(child) => {
+                if child.inner.has_ready_events_at_depth(depth + 1) {
+                    IoEvents::IN
+                } else {
+                    IoEvents::empty()
+                }
+            }
+            None => file.poll(),
+        };
+        match_ready_events(current, self.event.events)
     }
 
-    fn consume(&self, file: &dyn FileLike) -> ConsumeResult {
-        let current_events = file.poll();
-        let matched = match_ready_events(current_events, self.event.events);
+    /// Classifies this interest's readiness in the calling task's context.
+    ///
+    /// The current context always governs readiness (signalfd readiness
+    /// includes the calling thread's pending signals), but it may only destroy
+    /// or re-arm a candidate it owns: another thread of the same process or a
+    /// forked child must not steal the owner's registration lease.
+    fn recheck_readiness(&self, file: &dyn FileLike, depth: usize) -> InterestReadiness {
+        if !self.matched_events(file, depth).is_empty() {
+            return InterestReadiness::Ready;
+        }
+        if self.registration_belongs_to_current_context() {
+            InterestReadiness::Stale
+        } else {
+            InterestReadiness::Foreign
+        }
+    }
+
+    /// Whether the current task may retire or re-arm this interest's
+    /// candidate when its own poll does not see readiness.
+    fn registration_belongs_to_current_context(&self) -> bool {
+        if self.signalfd_registration_owner.is_none() {
+            return true;
+        }
+        if !self.can_refresh_waker_from_current_process() {
+            return false;
+        }
+        match *self.registration_thread.lock_irqsave() {
+            Some(thread) => match thread.upgrade() {
+                Ok(Some(owner)) => owner.id() == current_user_task().id(),
+                _ => false,
+            },
+            // No lease is bound to a thread yet, so there is nothing to steal.
+            None => true,
+        }
+    }
+
+    fn consume(&self, file: &dyn FileLike, depth: usize) -> ConsumeResult {
+        let matched = self.matched_events(file, depth);
 
         // not ready
         if matched.is_empty() {
@@ -437,11 +562,43 @@ impl EpollInterest {
         }
     }
 
+    /// Whether the thread that installed the current signalfd registration
+    /// still exists. A lease bound to an exited thread can never wake any
+    /// waiter, so a legal epoll waiter may replace it even while armed.
+    fn registration_owner_thread_is_live(&self) -> bool {
+        if self.signalfd_registration_owner.is_none() {
+            return true;
+        }
+        match *self.registration_thread.lock_irqsave() {
+            Some(thread) => matches!(thread.upgrade(), Ok(Some(_))),
+            // No task-bound lease exists.
+            None => true,
+        }
+    }
+
     fn replace_registration(&self, registration: Option<InterestRegistration>) {
         let previous = core::mem::replace(&mut *self.registration.lock_irqsave(), registration);
         if let Some(mut previous) = previous {
             previous.clear();
         }
+    }
+
+    /// Releases the registration lease and the thread binding it carried.
+    fn clear_registration(&self) {
+        self.replace_registration(None);
+        *self.registration_thread.lock_irqsave() = None;
+    }
+
+    /// Records the calling thread as the owner of the registration lease that
+    /// was just installed. Only signalfd registrations bind to a thread; every
+    /// other registration leaves the binding empty.
+    fn record_registration_thread(&self) {
+        let binding = if self.signalfd_registration_owner.is_some() {
+            Some(current_user_task().downgrade())
+        } else {
+            None
+        };
+        *self.registration_thread.lock_irqsave() = binding;
     }
 }
 
@@ -550,11 +707,64 @@ pub(super) struct EpollInner {
     interests: RawSpinLock<HashMap<EntryKey, Arc<EpollInterest>>>,
     pub(super) topology: EpollTopology,
     ready_queue: RawSpinLock<VecDeque<Weak<EpollInterest>>>,
-    overflow_ready: AtomicBool,
+    /// Task-context owner of this instance's scan/delivery/control
+    /// transaction. `has_ready_events`, `poll_events_with`, ADD/MOD/DEL and the
+    /// task-context registration refresh all run under this guard, so at most
+    /// one task scans or mutates the ready queue at a time. Callbacks never
+    /// take it: they merge readiness using the short IRQ-safe `ready_queue`
+    /// critical section and hand references to the notification worker.
+    #[cfg(not(all(test, not(axtest))))]
+    scan_lock: Mutex<()>,
+    #[cfg(all(test, not(axtest)))]
+    scan_lock: std::sync::Mutex<()>,
     poll_ready: PollSet,
     pending_wakes: AtomicUsize,
     notify_state: AtomicUsize,
     notify_next: AtomicPtr<EpollInner>,
+}
+
+/// Outcome of appending an interest to the ready queue.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadyEnqueue {
+    /// The interest was appended to the ready queue.
+    Enqueued,
+    /// The interest was already queued, so nothing changed.
+    AlreadyQueued,
+    /// A scan owns the interest, so the readiness was recorded for it to queue
+    /// the interest for the next wait.
+    Noted,
+}
+
+/// Outcome of taking the next candidate from the ready queue.
+enum ReadyClaim {
+    /// The front candidate was popped and is now owned by the scanning task.
+    Claimed(Arc<EpollInterest>),
+    /// The front entry named an already destroyed interest and was discarded.
+    Skipped,
+    /// No queued entry remains.
+    Empty,
+}
+
+/// Queue position a finished candidate is linked back to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinkPosition {
+    /// Original FIFO position: used to restore a ready or failed candidate.
+    Front,
+    /// Behind every unvisited entry: used for LT re-arm, merged notifications,
+    /// and candidates preserved for another context.
+    Tail,
+}
+
+/// Result of finishing a claimed candidate by linking it back.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FinishLink {
+    /// The candidate was not owned by the scanner, so nothing was linked.
+    Ignored,
+    /// The scanner linked the candidate itself.
+    Linked,
+    /// A notification arrived while the scanner owned the candidate and was
+    /// merged into this single link; its callback already published the wake.
+    MergedNotified,
 }
 
 impl Default for EpollInner {
@@ -563,13 +773,35 @@ impl Default for EpollInner {
             interests: RawSpinLock::new(HashMap::new()),
             topology: EpollTopology::default(),
             ready_queue: RawSpinLock::new(VecDeque::new()),
-            overflow_ready: AtomicBool::new(false),
+            #[cfg(not(all(test, not(axtest))))]
+            scan_lock: Mutex::new(()),
+            #[cfg(all(test, not(axtest)))]
+            scan_lock: std::sync::Mutex::new(()),
             poll_ready: PollSet::new(),
             pending_wakes: AtomicUsize::new(0),
             notify_state: AtomicUsize::new(0),
             notify_next: AtomicPtr::new(ptr::null_mut()),
         }
     }
+}
+
+/// Acquires this instance's scan-owner lock for a task-context operation at
+/// `depth` (0 for a top-level operation, +1 per nested epoll edge for lockdep
+/// subclass validation).
+#[cfg(not(all(test, not(axtest))))]
+fn lock_epoll_scan(inner: &EpollInner, depth: usize) -> crate::sync::MutexGuard<'_, ()> {
+    if depth == 0 {
+        inner.scan_lock.lock()
+    } else {
+        inner.scan_lock.lock_nested(depth as u32)
+    }
+}
+
+/// Acquires this instance's scan-owner lock; the host test build has no
+/// lockdep subclass validation.
+#[cfg(all(test, not(axtest)))]
+fn lock_epoll_scan<'a>(inner: &'a EpollInner, _depth: usize) -> std::sync::MutexGuard<'a, ()> {
+    inner.scan_lock.lock().expect("epoll scan lock poisoned")
 }
 
 /// Records the releasing context of a watched epoll for the ownership-handoff
@@ -582,8 +814,118 @@ impl Drop for EpollInner {
 }
 
 impl EpollInner {
-    pub(super) fn has_ready_events(&self) -> bool {
-        !self.ready_queue.lock_irqsave().is_empty() || self.overflow_ready.load(Ordering::Acquire)
+    /// Reports whether at least one queued interest is still ready.
+    ///
+    /// A queued entry can go stale without an epoll_wait cycle: a direct
+    /// read() of the watched file drains the pending data, but the interest
+    /// stays in the ready queue. An entry that is no longer ready (or whose
+    /// target is gone or disabled) is dropped from the queue here, matching
+    /// Linux' `__ep_eventpoll_poll()` recheck: keeping its queue membership
+    /// would suppress the next legitimate wakeup.
+    ///
+    /// This is the query operation and owns nothing it finds: it holds this
+    /// instance's scan guard, claims the candidates present when the scan
+    /// starts in one bounded linear pass, and stops at the first entry that is
+    /// really ready (leaving the rest of the queue untouched). It never
+    /// consumes an event or changes an ONESHOT/EDGE commitment, and retires
+    /// only the candidates it may own; tombstones and rotations only move a
+    /// candidate that belongs to another context to the tail.
+    pub(super) fn has_ready_events(self: &Arc<Self>) -> bool {
+        self.has_ready_events_at_depth(0)
+    }
+
+    /// Depth-aware readiness query used for nested epoll edges; `depth` is the
+    /// current nesting depth for lockdep subclass validation.
+    pub(super) fn has_ready_events_at_depth(self: &Arc<Self>, depth: usize) -> bool {
+        let _scan = lock_epoll_scan(self, depth);
+        // Bound the walk by the entries present when the scan starts: every
+        // claim removes one entry, so candidates linked while the pass runs
+        // are never visited a second time.
+        let mut budget = self.ready_queue_len();
+        while budget > 0 {
+            let interest = match self.claim_next_ready() {
+                ReadyClaim::Claimed(interest) => interest,
+                ReadyClaim::Skipped => {
+                    budget -= 1;
+                    continue;
+                }
+                ReadyClaim::Empty => break,
+            };
+            budget -= 1;
+
+            if !interest.is_enabled() {
+                let _ = self.refresh_waker(&interest, false, depth);
+                self.finish_ready_discarded(&interest);
+                continue;
+            }
+            let Some(file) = interest.key.get_file() else {
+                let _ = self.refresh_waker(&interest, false, depth);
+                self.finish_ready_discarded(&interest);
+                continue;
+            };
+            match interest.recheck_readiness(file.as_ref(), depth) {
+                InterestReadiness::Ready => {
+                    // First confirmed ready entry: restore its position at the
+                    // head and stop; unvisited entries keep their order and a
+                    // repeated poll of a ready interest wakes nobody.
+                    let _ = self.finish_ready_linked(&interest, LinkPosition::Front);
+                    return true;
+                }
+                InterestReadiness::Foreign => {
+                    // The registration belongs to another thread or process:
+                    // report this context's real result and keep the candidate
+                    // by rotating it to the tail. A consumed lease is re-armed
+                    // by its owner, so only ask that owner to refresh once.
+                    let _ = self.finish_ready_linked(&interest, LinkPosition::Tail);
+                    if !interest.registration_is_armed() && interest.request_owner_repoll() {
+                        self.defer_ready_waiters(1);
+                    }
+                }
+                InterestReadiness::Stale => {
+                    if self.retire_stale_candidate(&interest, depth) == StaleCleanup::Republished {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Retires or re-arms one claimed candidate that was stale in the owning
+    /// context, then finishes it under the ready-queue lock.
+    ///
+    /// A source without a waiter-context binding can be re-armed from any
+    /// context. A signalfd lease belongs to the thread that installed it, so
+    /// only that owner thread reaches this path; another thread or a forked
+    /// child keeps the candidate in place through `InterestReadiness::Foreign`.
+    fn retire_stale_candidate(
+        self: &Arc<Self>,
+        interest: &Arc<EpollInterest>,
+        depth: usize,
+    ) -> StaleCleanup {
+        // Only a consumed lease is re-registered; an armed lease is kept.
+        let _ = self.refresh_waker(interest, false, depth);
+        let ready = interest.is_enabled()
+            && interest
+                .key
+                .get_file()
+                .is_some_and(|file| !interest.matched_events(file.as_ref(), depth).is_empty());
+        if ready {
+            // Readiness observed after the re-arm closes the retire window.
+            // Restore the candidate at the head and defer one wake for the
+            // new match unless a callback already published that wake.
+            let link = self.finish_ready_linked(interest, LinkPosition::Front);
+            if link == FinishLink::Linked {
+                self.defer_ready_waiters(1);
+            }
+            StaleCleanup::Republished
+        } else {
+            // A notification that arrived while the candidate was owned is
+            // kept as a new tail candidate; its callback already published
+            // that wake.
+            let _ = self.finish_ready_retired(interest);
+            StaleCleanup::Retired
+        }
     }
 
     pub(super) unsafe fn register_shared_poll_waiter(&self, sink: &mut dyn SharedRegistrationSink) {
@@ -597,31 +939,44 @@ impl EpollInner {
         unsafe { sink.register_exclusive(&self.poll_ready, IoEvents::IN) };
     }
 
-    fn register_waker(
+    /// Registers or replaces the source registration of one interest.
+    ///
+    /// This is the single task-context registration helper: callers already
+    /// hold this instance's scan guard, which serializes refreshes. A lease that
+    /// no source has notified is still queued on its source, so an armed lease
+    /// is kept unless `recheck` asks to replace it; disabled interests and
+    /// interests whose file is gone take the refresh to release their lease.
+    /// `recheck` also reports readiness observed right after registering.
+    fn refresh_waker(
         self: &Arc<Self>,
         interest: &Arc<EpollInterest>,
         recheck: bool,
+        depth: usize,
     ) -> Option<Arc<InterestWaker>> {
-        #[cfg(not(all(test, not(axtest))))]
-        let _refresh = interest.registration_refresh.lock();
-        #[cfg(all(test, not(axtest)))]
-        let _refresh = interest
-            .registration_refresh
-            .lock()
-            .expect("epoll registration refresh lock poisoned");
+        if !interest.can_refresh_waker_from_current_process() {
+            return None;
+        }
+        if !recheck
+            && interest.is_enabled()
+            && interest.key.is_live()
+            && interest.registration_is_armed()
+            && interest.registration_owner_thread_is_live()
+        {
+            return None;
+        }
         let Some(file) = interest.key.get_file() else {
-            interest.replace_registration(None);
+            interest.clear_registration();
             return None;
         };
 
         if !interest.is_enabled() {
-            interest.replace_registration(None);
+            interest.clear_registration();
             return None;
         }
 
         // A selected callback from the previous registration remains valid
-        // until it runs. Serialize refreshes so the stored ownership lease and
-        // the new callback cannot be reordered by concurrent epoll waiters.
+        // until it runs; replace_registration cancels the old lease after the
+        // new one is installed.
         let interest_waker = InterestWaker::new(self, interest);
         let waker = Waker::from(Arc::clone(&interest_waker));
         let events = register_events(interest.event.events);
@@ -635,7 +990,8 @@ impl EpollInner {
             InterestRegistration::Shared(registrar)
         };
         interest.replace_registration(Some(registration));
-        let ready = recheck && !match_ready_events(file.poll(), interest.event.events).is_empty();
+        interest.record_registration_thread();
+        let ready = recheck && !interest.matched_events(file.as_ref(), depth).is_empty();
         interest_waker.finish_register(ready);
         Some(interest_waker)
     }
@@ -698,20 +1054,168 @@ impl EpollInner {
         }
     }
 
-    fn enqueue_marked_ready_without_wake(&self, interest: &Arc<EpollInterest>) {
-        let queued = {
-            let mut queue = self.ready_queue.lock_irqsave();
-            if queue.len() < queue.capacity() {
-                queue.push_back(Arc::downgrade(interest));
-                true
-            } else {
+    fn ready_queue_len(&self) -> usize {
+        self.ready_queue.lock_irqsave().len()
+    }
+
+    /// Marks `interest` ready and appends it to the ready queue in one
+    /// `ready_queue` critical section. Only the publisher that wins the
+    /// `Idle -> Queued` transition may append, so a scan-owned interest is
+    /// never enqueued twice and the queue contents and the membership never
+    /// disagree with a concurrent cleanup.
+    fn try_enqueue_ready(&self, interest: &Arc<EpollInterest>) -> ReadyEnqueue {
+        let mut queue = self.ready_queue.lock_irqsave();
+        match interest.ready_membership() {
+            ReadyMembership::Idle => {
+                if !interest.transition_ready(ReadyMembership::Idle, ReadyMembership::Queued) {
+                    return ReadyEnqueue::AlreadyQueued;
+                }
+            }
+            ReadyMembership::Claimed => {
+                // The delivering scan owns this interest. Record the new
+                // readiness so it re-links the interest for the next wait
+                // instead of dropping the notification.
+                return if interest
+                    .transition_ready(ReadyMembership::Claimed, ReadyMembership::ClaimedNotified)
+                {
+                    ReadyEnqueue::Noted
+                } else {
+                    ReadyEnqueue::AlreadyQueued
+                };
+            }
+            ReadyMembership::Queued | ReadyMembership::ClaimedNotified => {
+                return ReadyEnqueue::AlreadyQueued;
+            }
+        }
+        debug_assert!(
+            queue.len() < queue.capacity(),
+            "epoll ready queue capacity is reserved for every registered interest"
+        );
+        queue.push_back(Arc::downgrade(interest));
+        ReadyEnqueue::Enqueued
+    }
+
+    /// Pops the front candidate and takes ownership of it for the scanning
+    /// task.
+    ///
+    /// The pop and the `Queued -> Claimed` transition happen in one
+    /// `ready_queue` critical section, so a publisher cannot append a duplicate
+    /// while the scan owns the interest. A tombstone or an interest that is
+    /// being destroyed is discarded and reported as `Skipped`, so the scan's
+    /// initial budget covers every entry it popped.
+    fn claim_next_ready(&self) -> ReadyClaim {
+        loop {
+            let head = {
+                let queue = self.ready_queue.lock_irqsave();
+                queue.front().cloned()
+            };
+            let Some(head) = head else {
+                return ReadyClaim::Empty;
+            };
+            // Upgrading under the queue lock could drop the last reference to
+            // an epoll interest, whose destructor may sleep.
+            let Some(interest) = head.upgrade() else {
+                let mut queue = self.ready_queue.lock_irqsave();
+                if queue
+                    .front()
+                    .is_some_and(|front| Weak::ptr_eq(front, &head))
+                {
+                    queue.pop_front();
+                    return ReadyClaim::Skipped;
+                }
+                continue;
+            };
+            let claimed = {
+                let mut queue = self.ready_queue.lock_irqsave();
+                if !queue
+                    .front()
+                    .is_some_and(|front| Weak::ptr_eq(front, &head))
+                {
+                    // A publisher replaced the entry; re-read the head instead
+                    // of processing a stale snapshot.
+                    continue;
+                }
+                queue.pop_front();
+                interest.transition_ready(ReadyMembership::Queued, ReadyMembership::Claimed)
+            };
+            if claimed {
+                return ReadyClaim::Claimed(interest);
+            }
+        }
+    }
+
+    /// Finishes a claimed candidate by linking it back into the ready queue at
+    /// `position`, merging a notification that arrived while the scanner owned
+    /// it into the same single entry.
+    ///
+    /// The membership transition and the queue mutation run in one
+    /// `ready_queue` critical section, so the queue contents and membership
+    /// never disagree. Capacity is reserved for every registered interest, and
+    /// a claimed interest holds no queue slot, so linking it always fits.
+    fn finish_ready_linked(
+        &self,
+        interest: &Arc<EpollInterest>,
+        position: LinkPosition,
+    ) -> FinishLink {
+        let mut queue = self.ready_queue.lock_irqsave();
+        let (from, link) = match interest.ready_membership() {
+            ReadyMembership::Claimed => (ReadyMembership::Claimed, FinishLink::Linked),
+            ReadyMembership::ClaimedNotified => {
+                (ReadyMembership::ClaimedNotified, FinishLink::MergedNotified)
+            }
+            // Another publisher already queued it, or it was never claimed.
+            _ => return FinishLink::Ignored,
+        };
+        if !interest.transition_ready(from, ReadyMembership::Queued) {
+            return FinishLink::Ignored;
+        }
+        debug_assert!(
+            queue.len() < queue.capacity(),
+            "epoll ready queue capacity is reserved for every registered interest"
+        );
+        let entry = Arc::downgrade(interest);
+        match position {
+            LinkPosition::Front => queue.push_front(entry),
+            LinkPosition::Tail => queue.push_back(entry),
+        }
+        link
+    }
+
+    /// Finishes a claimed candidate by retiring it. A notification recorded
+    /// while the scanner owned it becomes a fresh tail candidate; otherwise the
+    /// membership returns to `Idle` so the next readiness can enqueue again.
+    fn finish_ready_retired(&self, interest: &Arc<EpollInterest>) -> bool {
+        let mut queue = self.ready_queue.lock_irqsave();
+        match interest.ready_membership() {
+            ReadyMembership::Claimed => {
+                interest.transition_ready(ReadyMembership::Claimed, ReadyMembership::Idle);
                 false
             }
-        };
+            ReadyMembership::ClaimedNotified => {
+                if !interest
+                    .transition_ready(ReadyMembership::ClaimedNotified, ReadyMembership::Queued)
+                {
+                    return false;
+                }
+                debug_assert!(
+                    queue.len() < queue.capacity(),
+                    "epoll ready queue capacity is reserved for every registered interest"
+                );
+                queue.push_back(Arc::downgrade(interest));
+                true
+            }
+            _ => false,
+        }
+    }
 
-        if !queued {
-            interest.mark_not_in_queue();
-            self.overflow_ready.store(true, Ordering::Release);
+    /// Finishes a claimed candidate by dropping it without linking it back.
+    /// Used for disabled interests, deleted interests, and a fired ONESHOT
+    /// interest whose pending readiness must not resurrect it.
+    fn finish_ready_discarded(&self, interest: &Arc<EpollInterest>) {
+        let _queue = self.ready_queue.lock_irqsave();
+        if !interest.transition_ready(ReadyMembership::Claimed, ReadyMembership::Idle) {
+            let _ =
+                interest.transition_ready(ReadyMembership::ClaimedNotified, ReadyMembership::Idle);
         }
     }
 
@@ -794,21 +1298,18 @@ impl EpollInner {
         self.wake_ready_waiters(published);
     }
 
-    fn enqueue_marked_ready(&self, interest: &Arc<EpollInterest>) {
-        self.enqueue_marked_ready_without_wake(interest);
-        self.wake_ready_waiters(1);
-    }
-
     fn publish_ready_interest(self: &Arc<Self>, interest: &Arc<EpollInterest>) {
         let published = {
             let interests = self.interests.lock_irqsave();
             let is_current = interests
                 .get(&interest.key)
                 .is_some_and(|current| Arc::ptr_eq(current, interest));
-            if !is_current || !interest.is_enabled() || !interest.try_mark_in_queue() {
+            if !is_current
+                || !interest.is_enabled()
+                || self.try_enqueue_ready(interest) == ReadyEnqueue::AlreadyQueued
+            {
                 0
             } else {
-                self.enqueue_marked_ready_without_wake(interest);
                 1
             }
         };
@@ -834,10 +1335,18 @@ impl EpollInner {
             // is an additional case where doing so would steal the parent's
             // registration. Wake the original waiter and let it refresh exactly
             // once in context.
+            //
+            // An edge-triggered signalfd interest still publishes a verification
+            // candidate through the same reserved ready queue and records the
+            // owner recheck request. The owner context revalidates the candidate
+            // and restores the consumed registration, while a foreign context
+            // preserves it. Queue membership merging keeps one edge from being
+            // published twice.
             if interest.requires_owner_repoll() {
-                usize::from(interest.request_owner_repoll())
-            } else if interest.try_mark_in_queue() {
-                self.enqueue_marked_ready_without_wake(interest);
+                let repoll = interest.request_owner_repoll();
+                let queued = self.try_enqueue_ready(interest) != ReadyEnqueue::AlreadyQueued;
+                usize::from(repoll || queued)
+            } else if self.try_enqueue_ready(interest) != ReadyEnqueue::AlreadyQueued {
                 1
             } else {
                 0
@@ -846,27 +1355,28 @@ impl EpollInner {
         self.defer_ready_waiters(published);
     }
 
-    fn remove_ready_entries_for(&self, target: &Weak<EpollInterest>) {
-        self.ready_queue
-            .lock_irqsave()
-            .retain(|entry| entry.strong_count() != 0 && !Weak::ptr_eq(entry, target));
-    }
-
-    fn drain_ready_queue(&self) -> StarryResult<VecDeque<Weak<EpollInterest>>> {
-        loop {
-            let len = self.ready_queue.lock_irqsave().len();
-            let mut txlist = VecDeque::new();
-            txlist.try_reserve(len).map_err(|_| StarryError::NoMemory)?;
-
-            let mut queue = self.ready_queue.lock_irqsave();
-            if queue.len() > txlist.capacity() {
-                continue;
+    /// Removes every ready-queue entry that names `interest` and releases its
+    /// membership in the same `ready_queue` critical section, so the queue
+    /// contents and the membership cannot disagree. Returns whether an entry
+    /// was removed.
+    fn remove_ready_entries_for(&self, interest: &Arc<EpollInterest>) -> bool {
+        let target = Arc::downgrade(interest);
+        let mut queue = self.ready_queue.lock_irqsave();
+        let mut removed = false;
+        queue.retain(|entry| {
+            if entry.strong_count() == 0 {
+                return false;
             }
-            while let Some(entry) = queue.pop_front() {
-                txlist.push_back(entry);
+            if Weak::ptr_eq(entry, &target) {
+                removed = true;
+                return false;
             }
-            return Ok(txlist);
+            true
+        });
+        if removed {
+            interest.transition_ready(ReadyMembership::Queued, ReadyMembership::Idle);
         }
+        removed
     }
 
     fn snapshot_interests(&self) -> StarryResult<Vec<Arc<EpollInterest>>> {
@@ -887,38 +1397,6 @@ impl EpollInner {
             return Ok(snapshot);
         }
     }
-
-    fn enqueue_overflow_ready(&self) -> StarryResult<()> {
-        if !self.overflow_ready.swap(false, Ordering::AcqRel) {
-            return Ok(());
-        }
-
-        let result = (|| {
-            let interests = self.snapshot_interests()?;
-            self.reserve_ready_capacity(interests.len())?;
-            for interest in interests {
-                if interest.is_in_queue() || !interest.is_enabled() {
-                    continue;
-                }
-                let Some(file) = interest.key.get_file() else {
-                    self.remove_invalid_interest(&interest);
-                    continue;
-                };
-                if !match_ready_events(file.poll(), interest.event.events).is_empty()
-                    && interest.try_mark_in_queue()
-                {
-                    self.enqueue_marked_ready(&interest);
-                }
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            self.overflow_ready.store(true, Ordering::Release);
-            // Overflow state is published before waking one exclusive waiter.
-            unsafe { self.poll_ready.wake(IoEvents::IN) };
-        }
-        result
-    }
 }
 
 #[derive(Default)]
@@ -931,52 +1409,32 @@ impl Epoll {
         Self::default()
     }
 
-    // only register waker, not add to ready queue
-    fn register_waker_only(&self, interest: &Arc<EpollInterest>) {
-        if !interest.can_refresh_waker_from_current_process() {
-            return;
-        }
-
-        // A lease that no source has notified is still queued on its source,
-        // so replacing it on every wait only repeats the same registration.
-        // Disabled one-shot interests and interests whose file is gone still
-        // take the refresh below, which releases their leases.
-        if interest.is_enabled() && interest.key.is_live() && interest.registration_is_armed() {
-            return;
-        }
-
-        let _ = self.inner.register_waker(interest, false);
-    }
-
-    fn register_waker_and_recheck(&self, interest: &Arc<EpollInterest>) {
-        if !interest.can_refresh_waker_from_current_process() {
-            return;
-        }
-
-        let _ = self.inner.register_waker(interest, true);
-    }
-
     /// Registers enabled interests with the thread currently waiting in epoll.
+    #[cfg(all(test, not(axtest)))]
     pub fn register_waiter_wakers(&self) -> StarryResult {
+        let _scan = lock_epoll_scan(&self.inner, 0);
+        self.register_waiter_wakers_locked()
+    }
+
+    /// Refreshes waiter wakers for the task that already holds this instance's
+    /// scan-owner guard.
+    fn register_waiter_wakers_locked(&self) -> StarryResult {
         let interests = self.inner.snapshot_interests()?;
         for interest in &interests {
             if interest.take_owner_repoll_request() {
                 // A callback consumed outside owner context cannot safely poll
                 // signalfd readiness there. Recheck exactly once in the owner
                 // waiter without turning ordinary EPOLLET waits into LT polls.
-                if self.inner.register_waker(interest, false).is_some() {
+                let registered = self.inner.refresh_waker(interest, false, 0);
+                let live = interest.is_enabled() && interest.key.is_live();
+                if registered.is_some() || live {
                     self.inner.publish_ready_interest(interest);
                 }
             } else {
-                self.register_waker_only(interest);
+                let _ = self.inner.refresh_waker(interest, false, 0);
             }
         }
         Ok(())
-    }
-
-    // for add/modify
-    fn check_and_register_waker(&self, interest: &Arc<EpollInterest>) {
-        self.register_waker_and_recheck(interest);
     }
 
     pub fn add(&self, fd: i32, event: EpollEvent, flags: EpollFlags) -> StarryResult<()> {
@@ -990,6 +1448,7 @@ impl Epoll {
         event: EpollEvent,
         flags: EpollFlags,
     ) -> StarryResult<()> {
+        let _scan = lock_epoll_scan(&self.inner, 0);
         // Do not upgrade the target file under the epoll locks below: that
         // temporary strong reference may be the last one and its destructor
         // can sleep.
@@ -1058,7 +1517,7 @@ impl Epoll {
             "Epoll add fd: {} interest {:?} ",
             key.fd, interest.event.events
         );
-        self.check_and_register_waker(&interest);
+        let _ = self.inner.refresh_waker(&interest, true, 0);
         Ok(())
     }
 
@@ -1123,12 +1582,53 @@ impl Epoll {
     }
 
     #[cfg(all(test, not(axtest)))]
+    pub(super) fn modify_file_for_test(
+        &self,
+        fd: i32,
+        target: &Arc<dyn FileLike>,
+        user_data: u64,
+        flags: EpollFlags,
+    ) -> StarryResult<()> {
+        self.modify_interest(
+            EntryKey::for_test(fd, target),
+            EpollEvent {
+                events: IoEvents::IN,
+                user_data,
+            },
+            flags,
+        )
+    }
+
+    #[cfg(all(test, not(axtest)))]
     pub(super) fn flush_ready_waiters_for_test(&self) {
         self.inner.flush_ready_waiters();
     }
 
+    /// Reports how many ready-queue entries name `fd` and whether its interest
+    /// is marked as queued. The two values must always agree.
+    #[cfg(all(test, not(axtest)))]
+    pub(super) fn ready_queue_probe_for_test(&self, fd: i32) -> (usize, bool) {
+        let interest = {
+            let interests = self.inner.interests.lock_irqsave();
+            interests
+                .values()
+                .find(|interest| interest.key.fd == fd)
+                .cloned()
+        };
+        let Some(interest) = interest else {
+            return (0, false);
+        };
+        let target = Arc::downgrade(&interest);
+        let queue = self.inner.ready_queue.lock_irqsave();
+        let entries = queue
+            .iter()
+            .filter(|entry| Weak::ptr_eq(entry, &target))
+            .count();
+        (entries, interest.is_in_queue())
+    }
+
     /// Removes an interest by its synthetic key, mirroring EPOLL_CTL_DEL.
-    #[cfg(all(test, axtest))]
+    #[cfg(test)]
     pub(super) fn delete_file_for_test(
         &self,
         fd: i32,
@@ -1148,7 +1648,13 @@ impl Epoll {
     }
 
     // for modify
-    fn modify_interest(&self, key: EntryKey, event: EpollEvent, flags: EpollFlags) -> StarryResult<()> {
+    fn modify_interest(
+        &self,
+        key: EntryKey,
+        event: EpollEvent,
+        flags: EpollFlags,
+    ) -> StarryResult<()> {
+        let _scan = lock_epoll_scan(&self.inner, 0);
         // Classify the target before taking the topology mutex and the
         // interests spinlock: upgrading the file under them may release the
         // last reference to a file whose destructor can sleep.
@@ -1178,25 +1684,21 @@ impl Epoll {
         // ended up never waking the backend for the next client packet.
         // Push a fresh Weak for the replacement interest so poll_events()
         // still finds something to consume.
-        let was_in_queue = old.is_in_queue();
-        let old_ready_entry = Arc::downgrade(old);
-        if was_in_queue {
-            interest.in_ready_queue.store(true, Ordering::Release);
-        }
+        let was_in_queue = old.ready_membership() != ReadyMembership::Idle;
         let old_interest = core::mem::replace(old, Arc::clone(&interest));
         drop(guard);
         drop(topology);
         if was_in_queue {
-            self.inner.remove_ready_entries_for(&old_ready_entry);
-            self.inner.enqueue_marked_ready(&interest);
+            self.inner.remove_ready_entries_for(&old_interest);
+            self.inner.publish_ready_interest(&interest);
         }
         drop(old_interest);
         trace!(
             "Epoll: modify fd={}, events={:?}",
             key.fd, interest.event.events
         );
-        // reset waker
-        self.check_and_register_waker(&interest);
+        // Reset the waker and recheck the new interest once in task context.
+        let _ = self.inner.refresh_waker(&interest, true, 0);
         Ok(())
     }
 
@@ -1236,6 +1738,7 @@ impl Epoll {
 
     /// Removes one interest by key, without consulting the fd table.
     fn delete_interest(&self, key: &EntryKey) -> StarryResult<()> {
+        let _scan = lock_epoll_scan(&self.inner, 0);
         let topology = lock_epoll_topology();
         let (interest, nested_child) = self
             .inner
@@ -1245,9 +1748,7 @@ impl Epoll {
         // Dropping the child epoll may be the last reference to it, and its
         // destructor can sleep; it must run after the topology lock.
         drop(nested_child);
-        let ready_entry = Arc::downgrade(&interest);
-        self.inner.remove_ready_entries_for(&ready_entry);
-        interest.mark_not_in_queue();
+        self.inner.remove_ready_entries_for(&interest);
         trace!("Epoll: delete fd={}", key.fd);
         Ok(())
     }
@@ -1258,11 +1759,7 @@ impl Epoll {
     /// taken here is released before the deletion path runs, so a reference
     /// parked by the test remains the last external one.
     #[cfg(all(test, axtest))]
-    pub(super) fn delete_nested_for_test(
-        &self,
-        fd: i32,
-        target: &Weak<Epoll>,
-    ) -> StarryResult<()> {
+    pub(super) fn delete_nested_for_test(&self, fd: i32, target: &Weak<Epoll>) -> StarryResult<()> {
         let key = {
             let target = target
                 .upgrade()
@@ -1273,36 +1770,81 @@ impl Epoll {
         self.delete_interest(&key)
     }
 
+    #[cfg(test)]
     pub fn poll_events_with(
         &self,
         max_events: usize,
-        mut put_event: impl FnMut(usize, epoll_event) -> StarryResult<()>,
+        put_event: impl FnMut(usize, epoll_event) -> StarryResult<()>,
     ) -> StarryResult<usize> {
+        let outcome = {
+            let _scan = lock_epoll_scan(&self.inner, 0);
+            self.poll_events_with_locked(max_events, put_event)
+        };
+        self.inner.wake_ready_waiters(outcome.1);
+        outcome.0
+    }
+
+    /// Delivery entry used by `epoll_wait`: refreshes waiter waker
+    /// registrations and runs the delivery scan under one scan-owner guard, so
+    /// a refresh cannot interleave with another scan or control operation.
+    pub fn wait_events_with(
+        &self,
+        max_events: usize,
+        put_event: impl FnMut(usize, epoll_event) -> StarryResult<()>,
+    ) -> StarryResult<usize> {
+        let outcome = {
+            let _scan = lock_epoll_scan(&self.inner, 0);
+            match self.register_waiter_wakers_locked() {
+                Ok(()) => self.poll_events_with_locked(max_events, put_event),
+                Err(err) => (Err(err), 0),
+            }
+        };
+        self.inner.wake_ready_waiters(outcome.1);
+        outcome.0
+    }
+
+    /// Runs the delivery scan for a caller that already holds the scan guard
+    /// and returns its result together with the number of waiters to wake.
+    /// Waker notification stays outside the guard so a waker callback can
+    /// re-enter this epoll instance.
+    fn poll_events_with_locked(
+        &self,
+        max_events: usize,
+        mut put_event: impl FnMut(usize, epoll_event) -> StarryResult<()>,
+    ) -> (StarryResult<usize>, usize) {
         trace!("Epoll: poll_events_with called, max_events={max_events}");
 
-        self.inner.enqueue_overflow_ready()?;
+        // Mirrors Linux's ep_send_events: each interest queued when the wait
+        // starts is claimed and visited at most once; candidates linked while
+        // the scan runs land behind the unvisited entries of the initial list
+        // and stay for the next wait. Unvisited entries keep their position,
+        // so they are visited before the level-triggered entries this scan
+        // re-arms — that rotation lets successive epoll_wait callers make
+        // progress across the ready list.
+        let mut budget = self.inner.ready_queue_len();
+        let mut count = 0usize;
+        // Candidates linked back for another waiter: level-triggered re-arm,
+        // a failed copy restored at the head, and a readiness merged while the
+        // scan owned the interest. They are woken after the scan guard is
+        // released so a waker callback can re-enter this epoll instance.
+        let mut published = 0usize;
 
-        // Splice the entire ready_queue into a local txlist, mirroring
-        // Linux's ep_send_events. Visiting each interest at most once per
-        // epoll_wait prevents the LT path from re-feeding the same fd back
-        // into the loop and filling out[] with duplicates of one ready fd.
-        let mut txlist = self.inner.drain_ready_queue()?;
-        let mut count = 0;
-        let mut level_ready: VecDeque<Weak<EpollInterest>> = VecDeque::new();
-
-        while count < max_events {
-            let Some(weak_interest) = txlist.pop_front() else {
-                break;
+        while count < max_events && budget > 0 {
+            let interest = match self.inner.claim_next_ready() {
+                ReadyClaim::Claimed(interest) => interest,
+                ReadyClaim::Skipped => {
+                    budget -= 1;
+                    continue;
+                }
+                ReadyClaim::Empty => break,
             };
-
-            let Some(interest) = weak_interest.upgrade() else {
-                continue; // interest already removed
-            };
+            budget -= 1;
 
             let Some(file) = interest.key.get_file() else {
-                // file already closed remove interests
+                // Target already closed: remove the interest and drop the
+                // candidate; a deleted interest must not come back.
                 self.inner.remove_invalid_interest(&interest);
-                interest.mark_not_in_queue();
+                self.inner.finish_ready_discarded(&interest);
                 continue;
             };
 
@@ -1311,7 +1853,7 @@ impl Epoll {
                 interest.key.fd, interest.event.events
             );
 
-            match interest.consume(file.as_ref()) {
+            match interest.consume(file.as_ref(), 0) {
                 ConsumeResult::Event {
                     event,
                     old_mode,
@@ -1324,27 +1866,46 @@ impl Epoll {
 
                     if let Err(err) = put_event(count, event) {
                         interest.restore_mode(old_mode);
-                        interest.in_ready_queue.store(true, Ordering::Release);
-                        self.inner.enqueue_marked_ready_without_wake(&interest);
-                        let mut published = 1;
-                        for entry in txlist.into_iter().chain(level_ready) {
-                            if let Some(interest) = entry.upgrade()
-                                && interest.is_in_queue()
-                            {
-                                self.inner.enqueue_marked_ready_without_wake(&interest);
-                                published += 1;
-                            }
+                        // Restore the failed candidate at its original FIFO
+                        // position, merging a notification it received while
+                        // owned, so the next wait retries it first.
+                        if self
+                            .inner
+                            .finish_ready_linked(&interest, LinkPosition::Front)
+                            != FinishLink::Ignored
+                        {
+                            published += 1;
                         }
-                        self.inner.wake_ready_waiters(published);
-                        return if count == 0 { Err(err) } else { Ok(count) };
+                        let result = if count == 0 { Err(err) } else { Ok(count) };
+                        return (result, published);
                     }
 
                     count += 1;
                     if keep_ready {
-                        level_ready.push_back(Arc::downgrade(&interest));
+                        // Level-triggered: link the interest behind the
+                        // unvisited entries, so this wait cannot deliver it
+                        // twice and the next waiter makes progress.
+                        if self
+                            .inner
+                            .finish_ready_linked(&interest, LinkPosition::Tail)
+                            != FinishLink::Ignored
+                        {
+                            published += 1;
+                        }
                     } else {
-                        interest.mark_not_in_queue();
-                        self.register_waker_only(&interest);
+                        // Re-arm without polling again: an edge-triggered
+                        // readiness is delivered once per transition, so a
+                        // recheck would turn it into a level-triggered one.
+                        let _ = self.inner.refresh_waker(&interest, false, 0);
+                        if !interest.is_enabled() {
+                            // A fired ONESHOT interest is disabled: drop a
+                            // pending notification instead of resurrecting it.
+                            self.inner.finish_ready_discarded(&interest);
+                        } else if self.inner.finish_ready_retired(&interest) {
+                            // A readiness was published while this scan owned
+                            // the interest; it is now a fresh tail candidate.
+                            published += 1;
+                        }
                     }
                 }
                 ConsumeResult::NoEvent => {
@@ -1352,31 +1913,38 @@ impl Epoll {
                     // mask. This closes the consume-to-register lost-wakeup
                     // window without treating an unrelated persistent event
                     // such as EPOLLOUT as a phantom match.
-                    interest.mark_not_in_queue();
-                    self.register_waker_and_recheck(&interest);
+                    if !interest.is_enabled() {
+                        let _ = self.inner.refresh_waker(&interest, false, 0);
+                        self.inner.finish_ready_discarded(&interest);
+                        continue;
+                    }
+                    if !interest.registration_belongs_to_current_context() {
+                        // Foreign context: the owner's candidate must survive.
+                        // Keep it at the tail and let its owner refresh a
+                        // consumed lease once.
+                        let _ = self
+                            .inner
+                            .finish_ready_linked(&interest, LinkPosition::Tail);
+                        if !interest.registration_is_armed() && interest.request_owner_repoll() {
+                            self.inner.defer_ready_waiters(1);
+                        }
+                        continue;
+                    }
+                    // The stale handler re-arms a consumed lease, rechecks the
+                    // interest's own mask, and finishes the candidate (restored
+                    // at the head with a deferred wake, or retired with a merged
+                    // notification). It publishes that wake itself.
+                    let _ = self.inner.retire_stale_candidate(&interest, 0);
                 }
             }
         }
 
-        // Linux puts entries not visited because of maxevents before LT
-        // entries returned by this scan. That rotation lets successive
-        // epoll_wait callers make progress across the ready list.
-        let mut published = 0;
-        for entry in txlist.into_iter().chain(level_ready) {
-            if let Some(interest) = entry.upgrade()
-                && interest.is_in_queue()
-            {
-                self.inner.enqueue_marked_ready_without_wake(&interest);
-                published += 1;
-            }
-        }
-        self.inner.wake_ready_waiters(published);
-
-        if count == 0 {
+        let result = if count == 0 {
             Err(StarryError::WouldBlock)
         } else {
             Ok(count)
-        }
+        };
+        (result, published)
     }
 }
 

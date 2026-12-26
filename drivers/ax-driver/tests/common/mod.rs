@@ -1,6 +1,9 @@
 //! Host-only lock and kernel helper providers for deterministic driver tests.
 //! These do not model IRQ, preemption, scheduling, or hardware behavior.
 
+extern crate alloc;
+
+use alloc::boxed::Box;
 use core::{
     panic::Location,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -147,28 +150,15 @@ impl_trait! {
             PhysAddr::from_usize(addr.as_usize())
         }
 
-        fn mem_map_dma_coherent_uncached(
-            _addr: core::ptr::NonNull<u8>,
-            _size: usize,
-        ) -> axklib::DmaCoherentMappingOutcome {
-            axklib::DmaCoherentMappingOutcome::NotStarted(KlibError::Unsupported)
+        fn dma_has_cache_maintenance() -> bool {
+            false
         }
 
-        fn mem_unmap_dma_coherent(_addr: core::ptr::NonNull<u8>, _size: usize) -> KlibResult {
+        fn dma_alloc_non_cacheable(
+            _request: axklib::PageRequest,
+        ) -> KlibResult<Box<dyn axklib::dma::NonCacheableDmaOwner>> {
             Err(KlibError::Unsupported)
         }
-
-        fn dma_cache_clean(_addr: VirtAddr, _size: usize) {}
-
-        fn dma_cache_invalidate(_addr: VirtAddr, _size: usize) {}
-
-        fn dma_cache_clean_invalidate(_addr: VirtAddr, _size: usize) {}
-
-        fn dma_alloc_pages(_dma_mask: u64, _num_pages: usize, _align: usize) -> KlibResult<core::ptr::NonNull<u8>> {
-            Err(KlibError::Unsupported)
-        }
-
-        fn dma_dealloc_pages(_addr: core::ptr::NonNull<u8>, _num_pages: usize) {}
 
         fn time_busy_wait(_dur: Duration) {}
 

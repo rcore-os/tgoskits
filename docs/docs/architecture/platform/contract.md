@@ -100,7 +100,8 @@ pub enum IpiTarget {
 
 ```rust
 pub enum ConsoleDeviceIdError { NotSpecified, NoHardwareDevice, DeviceNotFound }
-pub type ConsoleDeviceIdResult = Result<DeviceId, ConsoleDeviceIdError>;
+pub enum ConsoleSelection { Device(ConsoleDeviceId), TtyS(usize) }
+pub type ConsoleDeviceIdResult = Result<ConsoleSelection, ConsoleDeviceIdError>;
 
 bitflags! ConsoleIrqEvent: u32 {
     const RX_READY = 1 << 0;

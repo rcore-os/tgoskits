@@ -280,6 +280,13 @@ pub enum ArmVmExit {
         value: u64,
     },
 
+    /// The guest issued an SMC that is not owned by the PSCI virtual lifecycle.
+    FirmwareCall {
+        /// SMC function identifier.
+        function_id: u64,
+        /// Complete argument registers x0 through x7.
+        args: [u64; 8],
+    },
     /// A guest WFI or WFE instruction was trapped.
     WaitForInterrupt,
     /// The guest wrote a GIC SGI system register.

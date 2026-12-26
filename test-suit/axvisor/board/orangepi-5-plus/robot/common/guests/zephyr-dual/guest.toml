@@ -16,7 +16,7 @@ dtb_path = "/guest/robot-ci/0.2.0/zephyr/orangepi-robot-control-sdk.dtb"
 dtb_load_addr = 0x47e0_0000
 
 memory_regions = [
-  [0x4000_0000, 0x0800_0000, 0x7, 0],
+  { gpa = 0x4000_0000, size = 0x0800_0000 },
 ]
 
 [devices]

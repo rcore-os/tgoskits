@@ -151,6 +151,28 @@ impl OsPayloads {
             } else {
                 boot_smoke(&qemu, client, port, root, scenario).await?;
             }
+            // Both OS scenarios transfer large files through the real TCP4 stack.
+            // A short read may skip a percentage, so check order rather than exact steps.
+            let log = fs::read_to_string(root.join("ota-qemu.log"))?;
+            let mut remaining = log.as_str();
+            for image in ["kernel", "initramfs"] {
+                let start = format!("axloader: receiving {image} 0%");
+                let end = format!("axloader: received {image} 100%, verifying SHA-256");
+                let verified = format!("axloader: {image} verified");
+                let (_, transfer) = remaining
+                    .split_once(&start)
+                    .with_context(|| format!("missing {image} start"))?;
+                let (updates, verification) = transfer
+                    .split_once(&end)
+                    .with_context(|| format!("missing {image} verification"))?;
+                ensure!(
+                    updates.contains(&format!("axloader: receiving {image} ")),
+                    "no intermediate {image} progress"
+                );
+                (_, remaining) = verification
+                    .split_once(&verified)
+                    .with_context(|| format!("missing {image} verification result"))?;
+            }
             drop(qemu);
         }
         Ok(())

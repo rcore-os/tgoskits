@@ -69,7 +69,7 @@ bitmap capacity exceeded: need 3145728 pages but CAP is 1048576
 
 **根因**: 旧默认 `page-alloc-4g` 使用 `BitAlloc1M`（1M bits = 4GB 最大容量）。8GB 需要 2M pages > 1M CAP。
 
-**当前状态**: `ax-alloc` 已不再依赖 `ax-allocator` / `bitmap-allocator`，主线改用 `tlsf` 或 `buddy-slab-allocator` 后端，因此不再通过 `page-alloc-*` feature 调整容量。
+**当前状态**: `ax-alloc` 已不再依赖 `ax-allocator` / `bitmap-allocator`，主线使用 `buddy-slab-allocator` 后端，因此不再通过 `page-alloc-*` feature 调整容量。
 
 ### 3. TMPFS 挂载失败
 

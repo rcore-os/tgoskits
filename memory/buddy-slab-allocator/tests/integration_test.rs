@@ -11,8 +11,9 @@ use buddy_slab_allocator::{
     SlabAllocator, SlabDeallocResult, slab::SlabPageHeader,
 };
 use common::{
-    GlobalTestContext, HostRegion, count_free_pages, global_test_context,
-    init_global as init_global_allocator, init_global_slice, set_current_cpu,
+    GlobalTestContext, HostRegion, buddy_section_in, count_free_pages, global_section_in,
+    global_test_context, init_global as init_global_allocator, init_global_slice, set_current_cpu,
+    virt_to_phys,
 };
 
 const PAGE_SIZE: usize = 0x1000;
@@ -285,7 +286,7 @@ fn buddy_add_region_enables_second_section_allocation() {
 
     unsafe { buddy.add_region(second.as_mut_slice()).unwrap() };
     assert_eq!(buddy.section_count(), 2);
-    let second_section = buddy.section(1).unwrap();
+    let second_section = buddy_section_in(&buddy, &second);
 
     let addr = buddy.alloc_pages(1, PAGE_SIZE).unwrap();
     assert!(addr >= second_section.start && addr < second_section.start + second_section.size);
@@ -304,30 +305,23 @@ fn buddy_add_region_overlap_rejected() {
 }
 
 #[test]
-fn buddy_alloc_pages_first_fit_by_registration_order() {
+fn buddy_alloc_pages_serves_lowest_physical_section() {
     let mut first = HostRegion::new(buddy_region_size(32 * PAGE_SIZE), PAGE_SIZE);
     let mut second = HostRegion::new(buddy_region_size(64 * PAGE_SIZE), PAGE_SIZE);
     let mut buddy = BuddyAllocator::<PAGE_SIZE>::new();
     let first_section = init_buddy(&mut buddy, &mut first);
     unsafe { buddy.add_region(second.as_mut_slice()).unwrap() };
+    let second_section = buddy_section_in(&buddy, &second);
+    // Registration order does not decide placement: the unconstrained baseline
+    // request takes the section with the lowest physical span.
+    let expected = if virt_to_phys(first_section.start) < virt_to_phys(second_section.start) {
+        first_section
+    } else {
+        second_section
+    };
 
     let addr = buddy.alloc_pages(1, PAGE_SIZE).unwrap();
-    assert!(addr >= first_section.start && addr < first_section.start + first_section.size);
-}
-
-#[test]
-fn buddy_lowmem_scans_across_sections() {
-    let mut first = HostRegion::new(buddy_region_size(16 * PAGE_SIZE), PAGE_SIZE);
-    let mut second = HostRegion::new(buddy_region_size(32 * PAGE_SIZE), PAGE_SIZE);
-    let mut buddy = BuddyAllocator::<PAGE_SIZE>::new();
-    let _first_section = init_buddy(&mut buddy, &mut first);
-
-    while buddy.alloc_pages_lowmem(1, PAGE_SIZE).is_ok() {}
-    unsafe { buddy.add_region(second.as_mut_slice()).unwrap() };
-    let second_section = buddy.section(1).unwrap();
-
-    let addr = buddy.alloc_pages_lowmem(1, PAGE_SIZE).unwrap();
-    assert!(addr >= second_section.start && addr < second_section.start + second_section.size);
+    assert!(addr >= expected.start && addr < expected.start + expected.size);
 }
 
 #[test]
@@ -339,7 +333,7 @@ fn buddy_dealloc_pages_finds_correct_section() {
     while buddy.alloc_pages(1, PAGE_SIZE).is_ok() {}
     unsafe { buddy.add_region(second.as_mut_slice()).unwrap() };
     let baseline = buddy.free_pages();
-    let second_section = buddy.section(1).unwrap();
+    let second_section = buddy_section_in(&buddy, &second);
 
     let addr = buddy.alloc_pages(1, PAGE_SIZE).unwrap();
     assert!(addr >= second_section.start && addr < second_section.start + second_section.size);
@@ -355,7 +349,7 @@ fn buddy_total_and_free_pages_are_aggregated() {
     let mut buddy = BuddyAllocator::<PAGE_SIZE>::new();
     let first_section = init_buddy(&mut buddy, &mut first);
     unsafe { buddy.add_region(second.as_mut_slice()).unwrap() };
-    let second_section = buddy.section(1).unwrap();
+    let second_section = buddy_section_in(&buddy, &second);
 
     assert_eq!(
         buddy.total_pages(),
@@ -374,7 +368,7 @@ fn buddy_managed_bytes_matches_all_sections() {
     let mut buddy = BuddyAllocator::<PAGE_SIZE>::new();
     let first_section = init_buddy(&mut buddy, &mut first);
     unsafe { buddy.add_region(second.as_mut_slice()).unwrap() };
-    let second_section = buddy.section(1).unwrap();
+    let second_section = buddy_section_in(&buddy, &second);
 
     assert_eq!(
         buddy.managed_bytes(),
@@ -1023,46 +1017,6 @@ fn global_cross_cpu_free_all_objects_recovers_backend_pages() {
 }
 
 #[test]
-fn global_lowmem_fragmentation_recovery() {
-    let _ctx;
-    const REGION_SIZE: usize = 8 * 1024 * 1024;
-
-    let mut region = HostRegion::new(REGION_SIZE, PAGE_SIZE * 4);
-    let allocator = GlobalAllocator::<PAGE_SIZE>::new();
-    _ctx = init_global_allocator(&allocator, &mut region, 1);
-
-    let mut addrs = Vec::new();
-    while let Ok(addr) = allocator.alloc_pages_lowmem(1, PAGE_SIZE) {
-        addrs.push(addr);
-    }
-    assert!(addrs.len() > 8);
-
-    for &addr in addrs.iter().step_by(2) {
-        allocator.dealloc_pages(addr, 1);
-    }
-    assert!(allocator.alloc_pages_lowmem(2, 2 * PAGE_SIZE).is_err());
-
-    for &addr in addrs.iter().skip(1).step_by(2) {
-        allocator.dealloc_pages(addr, 1);
-    }
-
-    let addr = allocator.alloc_pages_lowmem(2, 2 * PAGE_SIZE).unwrap();
-    allocator.dealloc_pages(addr, 2);
-}
-
-#[test]
-fn global_lowmem_pages() {
-    let _ctx;
-    let mut region = HostRegion::new(TEST_HEAP_SIZE, PAGE_SIZE * 4);
-    let allocator = GlobalAllocator::<PAGE_SIZE>::new();
-    _ctx = init_global_allocator(&allocator, &mut region, 1);
-
-    let addr = allocator.alloc_pages_lowmem(1, PAGE_SIZE).unwrap();
-    assert!(addr >= primary_section(&allocator).start);
-    allocator.dealloc_pages(addr, 1);
-}
-
-#[test]
 fn global_unaligned_region_start() {
     let _ctx;
     let mut region = HostRegion::new(TEST_HEAP_SIZE + PAGE_SIZE, PAGE_SIZE * 4);
@@ -1121,40 +1075,74 @@ fn global_add_compact_region_expands_page_and_aligned_capacity() {
     let mut tiny = HostRegion::new(PAGE_SIZE, PAGE_SIZE);
     let mut large = HostRegion::new(8 * 1024 * 1024 + PAGE_SIZE, ALIGN_2M);
     let allocator = GlobalAllocator::<PAGE_SIZE>::new();
+    let offered_start = second.addr() + PAGE_SIZE;
+    let offered_len = ALIGN_2M / 2;
+    // SAFETY: the initialized slice is inside a disjoint host allocation
+    // which outlives this allocator. Rejection leaves it with the caller.
+    let offered = unsafe { second.subslice(PAGE_SIZE, offered_len) };
+    // SAFETY: no allocator has accepted this region yet.
+    assert_eq!(
+        unsafe { allocator.add_compact_region(offered) },
+        Err(AllocError::NotInitialized)
+    );
+    offered.fill(0x31);
     _ctx = init_global(&allocator, &mut first, 1);
 
     let before = allocator.managed_bytes();
-    let unaligned = unsafe { second.subslice(PAGE_SIZE, ALIGN_2M / 2) };
-    let managed = unsafe { allocator.add_compact_region(unaligned).unwrap() };
-    assert!(managed > 0 && managed < ALIGN_2M / 2);
-    assert_eq!(allocator.managed_bytes(), before + managed);
-    assert_eq!(allocator.managed_section_count(), 2);
-
-    let reclaimed = allocator.managed_section(1).unwrap();
-    let mut pages = Vec::new();
-    let mut reused = false;
-    while let Ok(address) = allocator.alloc_pages(1, PAGE_SIZE) {
-        pages.push(address);
-        if reclaimed.start <= address && address < reclaimed.start + reclaimed.size {
-            // SAFETY: the ordinary page allocator exclusively owns this page.
-            let page = unsafe { core::slice::from_raw_parts_mut(address as *mut u8, PAGE_SIZE) };
-            page.fill(0xa5);
-            assert!(page.iter().all(|byte| *byte == 0xa5));
-            reused = true;
-            break;
-        }
+    let mut seed = Vec::new();
+    for _ in 0..before / PAGE_SIZE {
+        seed.push(allocator.alloc_pages(1, PAGE_SIZE).unwrap());
     }
-    assert!(reused, "compact memory must serve ordinary pages");
-    for address in pages {
-        allocator.dealloc_pages(address, 1);
-    }
-    // Duplicate insertion cannot publish overlapping allocator ownership.
-    let duplicate = unsafe { second.subslice(PAGE_SIZE, ALIGN_2M / 2) };
-    assert!(unsafe { allocator.add_compact_region(duplicate) }.is_err());
-
+    assert_eq!(
+        allocator.alloc_pages(1, PAGE_SIZE),
+        Err(AllocError::NoMemory)
+    );
+    // SAFETY: tiny is disjoint, writable and retained until teardown.
     let skipped = unsafe { allocator.add_compact_region(tiny.as_mut_slice()).unwrap() };
     assert_eq!(skipped, 0);
+    tiny.as_mut_slice().fill(0x52);
+    assert_eq!(allocator.managed_section_count(), 1);
+    assert_eq!(allocator.available_bytes(), 0);
+
+    // SAFETY: the rejected region remains exclusively owned, and does not
+    // overlap either the seed or the tiny fragment.
+    let managed = unsafe { allocator.add_compact_region(offered).unwrap() };
+    assert!(managed > 0 && managed < offered_len);
+    assert_eq!(allocator.managed_bytes(), before + managed);
+    assert_eq!(allocator.available_bytes(), managed);
     assert_eq!(allocator.managed_section_count(), 2);
+
+    let reclaimed = global_section_in(&allocator, &second);
+    assert_eq!(reclaimed.size, managed);
+    assert!(
+        offered_start <= reclaimed.start
+            && reclaimed.start + managed <= offered_start + offered_len
+    );
+    let page = allocator.alloc_pages(1, PAGE_SIZE).unwrap();
+    assert!(page.is_multiple_of(PAGE_SIZE));
+    assert!(reclaimed.start <= page && page + PAGE_SIZE <= reclaimed.start + managed);
+    assert_eq!(allocator.available_bytes(), managed - PAGE_SIZE);
+    let words = page as *mut usize;
+    let count = PAGE_SIZE / size_of::<usize>();
+    // SAFETY: this live allocation exclusively owns the complete aligned page
+    // inside the new heap. All words are initialized before the read pass.
+    unsafe {
+        for i in 0..count {
+            words.add(i).write_volatile(page ^ i);
+        }
+        for i in 0..count {
+            assert_eq!(words.add(i).read_volatile(), page ^ i);
+        }
+    }
+    allocator.dealloc_pages(page, 1);
+    assert_eq!(allocator.available_bytes(), managed);
+    for address in seed {
+        allocator.dealloc_pages(address, 1);
+    }
+    assert_eq!(allocator.available_bytes(), before + managed);
+    // Duplicate insertion cannot publish overlapping allocator ownership.
+    let duplicate = unsafe { second.subslice(PAGE_SIZE, offered_len) };
+    assert!(unsafe { allocator.add_compact_region(duplicate) }.is_err());
 
     // Exhaust aligned allocations from the original regions before hot-add.
     let mut held = Vec::new();
@@ -1193,7 +1181,7 @@ fn global_add_region_supports_discontiguous_regions() {
 
     while allocator.alloc_pages(1, PAGE_SIZE).is_ok() {}
     unsafe { allocator.add_region(second.as_mut_slice()).unwrap() };
-    let second_section = allocator.managed_section(1).unwrap();
+    let second_section = global_section_in(&allocator, &second);
 
     let addr = allocator.alloc_pages(1, PAGE_SIZE).unwrap();
     assert!(addr >= second_section.start && addr < second_section.start + second_section.size);
@@ -1209,7 +1197,7 @@ fn global_large_alloc_can_come_from_added_region() {
 
     while allocator.alloc_pages(1, PAGE_SIZE).is_ok() {}
     unsafe { allocator.add_region(second.as_mut_slice()).unwrap() };
-    let second_section = allocator.managed_section(1).unwrap();
+    let second_section = global_section_in(&allocator, &second);
 
     let layout = Layout::from_size_align(8 * PAGE_SIZE, PAGE_SIZE).unwrap();
     let ptr = allocator.alloc(layout).unwrap();
@@ -1228,8 +1216,8 @@ fn global_managed_section_queries_report_all_sections() {
     unsafe { allocator.add_region(second.as_mut_slice()).unwrap() };
 
     assert_eq!(allocator.managed_section_count(), 2);
-    let first_section = allocator.managed_section(0).unwrap();
-    let second_section = allocator.managed_section(1).unwrap();
+    let first_section = global_section_in(&allocator, &first);
+    let second_section = global_section_in(&allocator, &second);
     assert!(first_section.size > 0);
     assert!(second_section.size > 0);
 }

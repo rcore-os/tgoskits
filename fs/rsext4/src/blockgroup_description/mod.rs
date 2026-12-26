@@ -11,5 +11,5 @@ pub use table::{BlockGroupDescIter, BlockGroupDescTable, BlockGroupDescTableMut}
 
 #[cfg(test)]
 mod tests;
-#[cfg(kani)]
+#[cfg(feature = "verus")]
 mod verification;

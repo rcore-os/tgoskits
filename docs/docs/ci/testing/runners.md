@@ -48,7 +48,7 @@ QEMU 的目标架构不等于 runner 的宿主架构。例如 AArch64 测试可�
 | `ci.yml / plan_ci` | 去重、清理旧 run、配置校验和规划 | 主 CI 矩阵之前执行；跨仓 PR 不分配 |
 | `starry-apps.yml / plan` | 定时或手动应用矩阵规划 | 应用矩阵之前执行 |
 | `axvisor-nightly.yml / plan` | AxVisor 非性能 nightly 矩阵规划 | nightly 矩阵之前执行 |
-| `benchmarks.yml / plan` | 统一性能清单的 AxVisor、Starry QEMU 和 Starry 板卡矩阵规划 | 性能矩阵之前执行 |
+| `benchmarks.yml / plan` | 统一性能清单的 ArceOS、AxVisor、Starry QEMU 和 Starry 板卡矩阵规划 | 性能矩阵之前执行 |
 | `container-publish.yml / publish` | 构建并发布测试容器 | 独立工作流，不是主 CI 的前置 job |
 | `docs.yml / build` | 构建文档并上传 Pages artifact | 文档工作流的构建阶段 |
 | `docs.yml / deploy` | 部署 Pages artifact | 等待文档构建成功 |
@@ -67,13 +67,13 @@ QEMU 的目标架构不等于 runner 的宿主架构。例如 AArch64 测试可�
 
 | Profile | 主 CI | Starry Apps | AxVisor Nightly | Benchmarks | 任务范围 |
 | --- | --- | --- | --- | --- | --- |
-| `qcs` | 12 | 0 | 1 | 6 | Formatting/publish 预检，Workspace Clippy/std，ArceOS 四架构套件，AxVisor AArch64/RISC-V 场景，Starry QEMU 性能 |
+| `qcs` | 12 | 0 | 1 | 7 | Formatting/publish 预检，Workspace Clippy/std，ArceOS 四架构套件，AxVisor AArch64/RISC-V 场景，ArceOS 运行时内存与 Starry QEMU 性能 |
 | `ubuntu-base` | 6 | 5 | 0 | 0 | sync-lint、ArceOS AArch64 应用套件、Starry 四架构套件；应用 smoke/完整 Clippy |
 | `ubuntu-host` | 0 | 1 | 0 | 0 | Starry NixOS x86_64 Stage-2 |
 | `ubuntu-axvisor-lvz` | 2 | 0 | 0 | 0 | ArceOS/AxVisor LoongArch QEMU 套件 |
 | `kvm-intel` | 3 | 0 | 0 | 0 | VMX、ACPI/MP/OVMF、Web UI 和 AxLoader UEFI HTTP 启动 |
 | `kvm-amd` | 1 | 0 | 0 | 0 | SVM smoke、direct/OVMF ACPI、PCI 枚举和 PCI block RW/RO |
-| `board` | 9 | 0 | 3 | 8 | 主 CI、AxVisor nightly 和性能清单中的板卡场景 |
+| `board` | 9 | 0 | 3 | 9 | 主 CI、AxVisor nightly 和性能清单中的 ArceOS 组件、AxVisor 与 Starry 板卡场景 |
 
 修改清单时应同步更新这张表。`qcs` 在普通外部 fork 上回退为托管环境，表中仍按声明的 profile 分类；它不表示外部 fork 可以使用组织的 QCS 机器。
 
@@ -88,11 +88,11 @@ Starry 的四个架构 QEMU 套件使用托管 base 环境，并在普通 QEMU �
 RGA 与 kernel-TLS 配置，不会退回默认无 RGA 的 kernel 构建。不能因为它们运行内核就推断
 必须申请自托管 runner。
 
-Benchmarks 清单中的六个 Starry QEMU 性能 check 显式选择 `qcs`，直接使用自托管 host 环境；Starry 板卡性能 check 继续使用 `board` profile。
+Benchmarks 清单中的 ArceOS 运行时内存对照和六个 Starry QEMU 性能 check 使用 `qcs`，直接使用自托管 host 环境；ArceOS 组件、AxVisor 与 Starry 的九个板卡性能 check 继续使用 `board` profile。
 
 ### 2.3 KVM 任务
 
-Intel 和 AMD 使用不同标签，测试命令也分别选择 VMX 或 SVM 场景。`axvisor.toml` 中的实际检查分配如下。
+Intel 和 AMD 使用不同标签，测试命令也分别选择 VMX 或 SVM 场景。`axvisor.toml` 与跨 OS 的 `boot.toml` 中的实际检查分配如下。
 
 | Profile | Check ID | 主要内容 |
 | --- | --- | --- |

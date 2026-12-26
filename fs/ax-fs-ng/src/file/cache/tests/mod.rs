@@ -11,9 +11,9 @@ use std::sync::Mutex as StdMutex;
 use std::sync::mpsc;
 
 use axfs_ng_vfs::{
-    DeviceId, DirEntry, FileRangeOperation, Filesystem, FilesystemOps, Metadata, MetadataUpdate,
-    Mountpoint, NodeFlags, NodeOps, NodePermission, NodeType, PreallocationMode, Reference,
-    RegularFileOps, StatFs,
+    DeviceId, DirEntry, FileRangeOperation, FileTime, Filesystem, FilesystemOps, Metadata,
+    MetadataUpdate, Mountpoint, NodeFlags, NodeOps, NodePermission, NodeType, PreallocationMode,
+    Reference, RegularFileOps, StatFs,
 };
 
 use super::*;
@@ -214,9 +214,9 @@ impl NodeOps for CacheTestFile {
             block_size: PAGE_SIZE as u64,
             blocks: state.physical_data.len().div_ceil(512) as u64,
             rdev: DeviceId::default(),
-            atime: Duration::ZERO,
-            mtime: Duration::ZERO,
-            ctime: Duration::ZERO,
+            atime: FileTime::ZERO,
+            mtime: FileTime::ZERO,
+            ctime: FileTime::ZERO,
         })
     }
 
@@ -982,9 +982,17 @@ fn writeback_protect_endpoint_runs_without_endpoint_lock() {
 
 #[test]
 fn partial_cached_write_reads_backing_without_cache_index_lock() {
-    with_test_page_provider(true, |_| {
+    with_test_page_provider(true, |provider| {
         let backing = Arc::new(CacheTestFile::new(vec![0x5a; PAGE_SIZE]));
         let cached = reopen_cached_file(backing.clone());
+
+        // Neither the input snapshot nor the candidate frame may survive
+        // a failed backing read. A retry must still populate the original page.
+        backing.fail_next_read.store(true, Ordering::Release);
+        assert_eq!(cached.write_at(&[0xc3][..], 1), Err(VfsError::Io));
+        assert!(!cached.is_page_cached(0));
+        assert_eq!(provider.alloc_count(), provider.dealloc_count());
+
         let called = Arc::new(AtomicBool::new(false));
         let observed_unlocked = Arc::new(AtomicBool::new(false));
         let observed_layout_locked = Arc::new(AtomicBool::new(false));
@@ -1006,6 +1014,10 @@ fn partial_cached_write_reads_backing_without_cache_index_lock() {
 
         assert_eq!(cached.write_at(&[0xc3][..], 1).unwrap(), 1);
         backing.set_read_observer(None);
+
+        let mut bytes = [0; 3];
+        assert_eq!(cached.read_at(&mut bytes[..], 0), Ok(3));
+        assert_eq!(bytes, [0x5a, 0xc3, 0x5a]);
 
         assert!(called.load(Ordering::Acquire));
         assert!(
@@ -1672,13 +1684,18 @@ fn capacity_writeback_revalidates_a_mapping_installed_during_the_writeback() {
             }));
         })));
 
-        assert_eq!(
-            cached.write_at(
-                &data[INITIAL_PAGE_COUNT * PAGE_SIZE..],
-                (INITIAL_PAGE_COUNT * PAGE_SIZE) as u64,
-            ),
-            Ok(PAGE_SIZE)
-        );
+        // Exercise synchronous capacity writeback. An already running global
+        // worker may otherwise own writeback_lock and legally defer this call
+        // before the observer has published the competing mapping.
+        super::writeback_worker::tests::with_forced_worker_result(false, || {
+            assert_eq!(
+                cached.write_at(
+                    &data[INITIAL_PAGE_COUNT * PAGE_SIZE..],
+                    (INITIAL_PAGE_COUNT * PAGE_SIZE) as u64,
+                ),
+                Ok(PAGE_SIZE)
+            );
+        });
         backing.set_write_observer(None);
         assert!(cached.is_page_cached(0));
         assert!(

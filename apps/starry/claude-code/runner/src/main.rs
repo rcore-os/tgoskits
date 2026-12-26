@@ -6,10 +6,10 @@ mod l2;
 mod l3;
 mod l4;
 mod mock;
-mod pty;
 mod workdir;
-
 use std::{path::PathBuf, process::ExitCode};
+
+use starry_harness_terminal as pty;
 
 fn parse_common_args<I>(subcmd: &str, mut args: I) -> Result<(Option<PathBuf>, String), String>
 where

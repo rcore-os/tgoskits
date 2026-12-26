@@ -1,8 +1,10 @@
 //! Generation-specific RGA hardware backends behind one trait (spec §20.1).
 pub mod rga2;
-pub mod rga3;
 
-use crate::{RgaHardwareVersion, RgaVersion, error::Result, operation::RgaOperation};
+use crate::{
+    RgaHardwareVersion, RgaVersion,
+    error::{Result, RgaError},
+};
 
 /// Hardware completion status, polled out of hard-IRQ context in PR-1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,8 +34,6 @@ pub struct RgaDiag {
     pub status: u32,
     /// Raw hardware version register value.
     pub version: u32,
-    /// Device physical address of the backend's command buffer, or zero if none is allocated.
-    pub cmd_phys: u64,
 }
 
 /// A generation-specific RGA core controller. Owns its MMIO region and DMA context.
@@ -42,15 +42,24 @@ pub trait RgaBackend: Send {
     fn generation(&self) -> RgaVersion;
     /// Reads and decodes the hardware version register during core initialization.
     fn read_version(&self) -> RgaHardwareVersion;
-    /// Returns Ok(()) if this backend can execute `op`, else `RgaError::Unsupported`.
-    fn supports(&self, op: &RgaOperation) -> Result<()>;
-    /// Program registers/command for a validated `op` and start the engine (non-blocking).
-    fn submit(&mut self, op: &RgaOperation) -> Result<()>;
+    /// Publish a prepared command address. Errors must precede publication.
+    ///
+    /// # Safety
+    /// The command list and all image addresses encoded in it must be
+    /// device-accessible and retained until their hardware access has ended.
+    unsafe fn start_command(&mut self, _cmd_addr: u32) -> Result<()> {
+        Err(RgaError::Unsupported)
+    }
+
     /// Poll hardware completion (non-blocking).
     fn poll(&self) -> RgaStatus;
+    /// Poll with an unacknowledged diagnostic snapshot.
+    fn poll_with_diag(&self) -> (RgaStatus, RgaDiag) {
+        (self.poll(), self.diag())
+    }
     /// Acknowledge/clear the interrupt/status after a completed or errored job.
     fn ack(&mut self);
-    /// Reset the core for recovery (timeout/fatal error).
+    /// Reset the core. A successful return does not prove that in-flight DMA has stopped.
     fn reset(&mut self) -> Result<()>;
     /// Read-only engine-state snapshot for diagnostics (default zeroed for backends without MMIO).
     fn diag(&self) -> RgaDiag {

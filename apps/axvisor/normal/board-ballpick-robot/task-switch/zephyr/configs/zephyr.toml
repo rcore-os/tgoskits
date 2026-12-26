@@ -10,7 +10,7 @@ entry_point = 0x40000000
 kernel_load_addr = 0x40000000
 kernel_path = "/guest/zephyr/task-switch/zephyr.bin"
 dtb_path = "/guest/zephyr/task-switch/zephyr.dtb"
-memory_regions = [[0x40000000, 0x08000000, 0x7, 0]]
+memory_regions = [{ gpa = 0x40000000, size = 0x08000000 }]
 
 [devices]
 passthrough = []

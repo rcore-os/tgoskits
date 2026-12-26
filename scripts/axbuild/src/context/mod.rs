@@ -40,7 +40,7 @@ pub(crate) use arch::{
     supported_targets, validate_supported_target,
 };
 pub(crate) use resolve::snapshot_path_value;
-pub(crate) use snapshot::export_config_with_snapshot;
+pub(crate) use snapshot::{export_config_only, export_config_with_snapshot};
 pub(crate) use types::RequestEnvironment;
 pub use types::{
     ARCEOS_SNAPSHOT_FILE, AXVISOR_SNAPSHOT_FILE, ArceosCommandSnapshot, ArceosQemuSnapshot,
@@ -85,6 +85,26 @@ pub struct AppContext {
     workspace: WorkspaceContext,
     original_path: OsString,
     debug: bool,
+}
+
+/// Select the frontend only for interactive runs. A recorder can explicitly
+/// preserve keyboard input while it owns stdout.
+async fn qemu_terminal(config: &QemuConfig) -> anyhow::Result<ostool_qemu::QemuTerminal> {
+    use ostool_qemu::QemuTerminal;
+    if !config.shell_check_steps.is_empty() {
+        return Ok(QemuTerminal::Disabled);
+    }
+    #[cfg(unix)]
+    if let Some(path) = std::env::var_os("AXBUILD_QEMU_SOCKET") {
+        let stream = tokio::net::UnixStream::connect(path)
+            .await
+            .context("connecting QEMU console")?;
+        return Ok(QemuTerminal::External(Box::new(stream)));
+    }
+    if std::env::var_os("AXBUILD_QEMU_KEYBOARD").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        return Ok(QemuTerminal::Local);
+    }
+    Ok(QemuTerminal::Auto)
 }
 
 impl AppContext {
@@ -306,10 +326,11 @@ impl AppContext {
             .transpose()
             .context("failed to install QEMU output capture")?;
         self.activate_cargo_build_context(cargo)?;
-        let result = ostool_qemu::run_qemu(
+        let result = ostool_qemu::run_qemu_with_terminal(
             &mut self.invocation,
             &qemu,
             RunQemuOptions { dtb_dump: false },
+            qemu_terminal(&qemu).await?,
         )
         .await;
         drop(output_capture);
@@ -385,10 +406,11 @@ impl AppContext {
             .transpose()
             .context("failed to install QEMU output capture")?;
         let stage = StageLog::start("qemu run prepared artifact");
-        let result = ostool_qemu::run_qemu(
+        let result = ostool_qemu::run_qemu_with_terminal(
             &mut self.invocation,
             &qemu,
             RunQemuOptions { dtb_dump: false },
+            qemu_terminal(&qemu).await?,
         )
         .await;
         drop(output_capture);

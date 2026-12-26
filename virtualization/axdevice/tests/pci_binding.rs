@@ -424,6 +424,17 @@ fn graph_bundles_bind_and_dispatch_with_the_endpoint_device_identity() {
 }
 
 #[test]
+fn a_pci_graph_keeps_a_runtime_direct_mapping_writer() {
+    let endpoint = RecordingEndpoint::shared();
+    let (graph, ..) = resolved_graph(endpoint, false);
+    assert!(graph.host_mappings().next().is_none());
+    assert!(
+        graph.declares_runtime_direct_mapping_writer(),
+        "a PCI-hosted plan may require owner-managed direct mappings"
+    );
+}
+
+#[test]
 fn failed_bundle_registration_invalidates_the_provisional_route() {
     let endpoint = RecordingEndpoint::shared();
     let (graph, root_slot, binding_slot) = resolved_graph(endpoint, true);

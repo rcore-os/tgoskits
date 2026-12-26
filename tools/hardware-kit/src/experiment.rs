@@ -9,6 +9,10 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
+mod desktop;
+mod presets;
+use presets::{generate, templates};
+
 use crate::{
     runs,
     workspace::{Workspace, lock},
@@ -25,8 +29,12 @@ pub enum Action {
         name: String,
         #[arg(long)]
         os: String,
-        #[arg(long)]
-        preset: String,
+        #[arg(long, required_unless_present = "app", conflicts_with = "app")]
+        preset: Option<String>,
+        #[arg(long, requires = "arch")]
+        app: Option<String>,
+        #[arg(long, requires = "app")]
+        arch: Option<String>,
     },
     Clone {
         name: String,
@@ -52,11 +60,7 @@ pub enum Action {
 }
 
 pub fn xtask(ws: &Workspace) -> Result<Command> {
-    let mut cmd = Command::new(
-        env::var_os("TG_XTASK")
-            .map(PathBuf::from)
-            .unwrap_or(env::current_exe()?.with_file_name("tg-xtask")),
-    );
+    let mut cmd = crate::runtime::runner()?;
     cmd.current_dir(&ws.root);
     Ok(cmd)
 }
@@ -80,10 +84,6 @@ fn system(os: &str) -> Result<&str> {
         "starry" => Ok("StarryOS"),
         _ => bail!("未知系统"),
     }
-}
-fn templates(ws: &Workspace, os: &str) -> Result<Value> {
-    system(os)?;
-    query(ws, &[os, "config", "ls"])
 }
 fn catalog(ws: &Workspace, os: &str, kind: &str) -> Result<Value> {
     system(os)?;
@@ -129,6 +129,9 @@ fn info(dir: &Path) -> Result<Value> {
     Ok(meta)
 }
 fn files(dir: &Path) -> Result<Vec<String>> {
+    if info(dir)?.get("app").is_some() {
+        return Ok(vec!["qemu".into()]);
+    }
     let mut names = vec![
         "build".to_owned(),
         info(dir)?["kind"].as_str().unwrap().to_owned(),
@@ -150,12 +153,34 @@ fn copy(dir: &Path, dest: &Path) -> Result<()> {
     }
     Ok(())
 }
+// The QEMU frontend reserves serial input for automated shell steps.
+fn interactive(dir: &Path, meta: &Value) -> Result<bool> {
+    if meta["kind"] != "qemu" || meta.get("app").is_some() {
+        return Ok(false);
+    }
+    let cfg = parse(&read(&dir.join("qemu.toml"))?)?;
+    Ok(cfg
+        .get("shell_check_steps")
+        .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty)))
+}
+
+pub(crate) fn has_shell(ws: &Workspace, name: &str) -> Result<bool> {
+    let dir = folder(ws, name)?;
+    let meta = info(&dir)?;
+    Ok(meta["preset"] != desktop::NAME && interactive(&dir, &meta)?)
+}
+
 fn list(ws: &Workspace) -> Result<Value> {
     let mut result = vec![];
     for entry in fs::read_dir(folder(ws, "_")?.parent().unwrap())?.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if let Ok(dir) = folder(ws, &name) {
-            let mut row = info(&dir).unwrap_or_else(|e| json!({"error":e.to_string()}));
+            let mut row = info(&dir)
+                .and_then(|mut meta| {
+                    meta["interactive"] = json!(interactive(&dir, &meta)?);
+                    Ok(meta)
+                })
+                .unwrap_or_else(|e| json!({"error":e.to_string()}));
             row["name"] = json!(name);
             result.push(row)
         }
@@ -172,73 +197,64 @@ fn create(ws: &Workspace, name: &str, init: impl FnOnce(&Path) -> Result<()>) ->
     fs::rename(tmp.path(), &dir)?;
     Ok(json!({"name":name,"path":dir}))
 }
-fn generate(ws: &Workspace, dir: &Path, os: &str, preset: &str) -> Result<()> {
-    let choices = templates(ws, os)?;
-    let choice = choices
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["name"] == preset)
-        .context("找不到模板")?;
-    let base = ws.root.join("os").join(system(os)?).join("configs");
-    let board = choice["board"].as_str().unwrap();
-    let arch = choice["target"]
-        .as_str()
-        .unwrap()
-        .split('-')
-        .next()
-        .unwrap()
-        .trim_end_matches("gc");
-    let kind = if board.starts_with("qemu-") {
-        "qemu"
-    } else {
-        "board"
-    };
-    let mut build = parse(&output(
-        xtask(ws)?.args([os, "config", "show", "--preset", preset]),
-    )?)?;
-    if let Some(vms) = build.get_mut("vm_configs").and_then(Value::as_array_mut) {
-        let guest = base.join(format!("vms/qemu/{arch}/arceos-smp1.toml"));
-        if vms.is_empty() && kind == "qemu" && guest.is_file() {
-            vms.push(json!(guest))
+fn applications(ws: &Workspace) -> Result<Value> {
+    let list = output(xtask(ws)?.args(["starry", "app", "list", "--kind", "qemu"]))?;
+    let mut choices = Vec::new();
+    for line in list.lines() {
+        let Some(name) = line
+            .strip_prefix("qemu\t")
+            .and_then(|s| s.split_whitespace().next())
+        else {
+            continue;
+        };
+        if !name.split('/').all(|p| {
+            !p.is_empty()
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                && !p.starts_with('.')
+        }) {
+            continue;
         }
-        for (index, vm) in vms.iter_mut().enumerate() {
-            let path = ws.root.join(vm.as_str().context("无效 VM 配置")?);
-            let file = format!("guest-{index}.toml");
-            fs::write(dir.join(&file), read(&path)?)?;
-            *vm = json!(file);
+        let base = ws.root.join("apps/starry").join(name);
+        for arch in ["x86_64", "aarch64", "riscv64", "loongarch64"] {
+            if base.join(format!("qemu-{arch}.toml")).is_file() {
+                choices.push(json!({"app":name,"arch":arch}));
+            }
         }
     }
-    fs::write(dir.join("build.toml"), toml::to_string_pretty(&build)?)?;
-    let run = if kind == "qemu" {
-        let mut path = base.join(format!("qemu/{preset}.toml"));
-        if !path.exists() {
-            path = base.join(format!("qemu/qemu-{arch}.toml"))
-        }
-        let mut cfg = parse(&read(&path)?)?;
-        if let Some(args) = cfg["args"].as_array_mut()
-            && !args.iter().any(|s| s == "-snapshot")
-        {
-            args.push(json!("-snapshot"))
-        }
-        toml::to_string_pretty(&cfg)?
-    } else {
-        let path = base.join(format!("board/{board}-board.toml"));
-        if path.exists() {
-            read(&path)?
-        } else {
-            let ty = match board {
-                "orangepi-5-plus" => "OrangePi-5-Plus",
-                "rock-4d" => "Rock-4D",
-                _ => board,
-            };
-            toml::to_string(&json!({"board_type":ty,"timeout":300}))?
-        }
-    };
-    fs::write(dir.join(format!("{kind}.toml")), run)?;
+    Ok(json!(choices))
+}
+
+fn initialize(
+    ws: &Workspace,
+    dir: &Path,
+    os: &str,
+    preset: &str,
+    app: &str,
+    arch: &str,
+) -> Result<()> {
+    if app.is_empty() {
+        return generate(ws, dir, os, preset);
+    }
+    ensure!(
+        os == "starry"
+            && preset.is_empty()
+            && applications(ws)?
+                .as_array()
+                .is_some_and(|rows| rows.contains(&json!({"app":app,"arch":arch}))),
+        "应用或架构不在目录中"
+    );
+    let path = ws
+        .root
+        .join("apps/starry")
+        .join(app)
+        .join(format!("qemu-{arch}.toml"));
+    let raw = read(&path)?;
+    parse(&raw)?;
+    fs::write(dir.join("qemu.toml"), raw)?;
     fs::write(
         dir.join("experiment.toml"),
-        toml::to_string(&json!({"os":os,"preset":preset,"kind":kind}))?,
+        toml::to_string(&json!({"os":os,"kind":"qemu","app":app,"arch":arch}))?,
     )?;
     Ok(())
 }
@@ -295,6 +311,48 @@ fn execute(ws: &Workspace, name: &str, build: bool, server: &str, ty: &str) -> R
         let _guard = lock(&ws.home, "experiment.lock")?;
         copy(&dir, &snapshot)?;
     }
+    ensure!(info(&snapshot)? == meta, "实验已改变，请重新运行");
+    if meta["os"] == "starry" && meta["preset"] == desktop::NAME && meta["kind"] == "qemu" {
+        return desktop::execute(ws, &snapshot, name, build);
+    }
+    let mut cmd = xtask(ws)?;
+    if mode == "qemu"
+        && env::var_os("OSTOOL_SERVICE_DIR").is_none()
+        && let Some(run) = env::var_os("TG_EXECUTION_DIR")
+    {
+        cmd.env("OSTOOL_SERVICE_DIR", PathBuf::from(run).join("service"));
+    }
+    if meta["os"] == "starry" && meta["kind"] == "qemu" {
+        cmd.env("AXBUILD_NO_SNAPSHOT", "1");
+    }
+    if let Some(app) = meta["app"].as_str() {
+        ensure!(
+            mode == "qemu" && meta["os"] == "starry",
+            "应用需要通过 QEMU 运行"
+        );
+        let arch = meta["arch"].as_str().context("缺少应用架构")?;
+        ensure!(
+            applications(ws)?
+                .as_array()
+                .is_some_and(|rows| rows.contains(&json!({"app":app,"arch":arch}))),
+            "应用或架构已改变"
+        );
+        let status = cmd
+            .args([
+                "starry",
+                "app",
+                "qemu",
+                "-t",
+                app,
+                "--arch",
+                arch,
+                "--qemu-config",
+            ])
+            .arg(snapshot.join("qemu.toml"))
+            .status()?;
+        ensure!(status.success(), "应用运行失败");
+        return Ok(json!({"name":name}));
+    }
     let path = snapshot.join("build.toml");
     let mut config = parse(&read(&path)?)?;
     if let Some(vms) = config.get_mut("vm_configs").and_then(Value::as_array_mut) {
@@ -309,13 +367,6 @@ fn execute(ws: &Workspace, name: &str, build: bool, server: &str, ty: &str) -> R
             *file = json!(snapshot.join(n));
         }
         fs::write(&path, toml::to_string_pretty(&config)?)?;
-    }
-    let mut cmd = xtask(ws)?;
-    if mode == "qemu"
-        && env::var_os("OSTOOL_SERVICE_DIR").is_none()
-        && let Some(run) = env::var_os("TG_EXECUTION_DIR")
-    {
-        cmd.env("OSTOOL_SERVICE_DIR", PathBuf::from(run).join("service"));
     }
     cmd.args([meta["os"].as_str().unwrap(), mode, "--config"])
         .arg(path);
@@ -333,7 +384,22 @@ pub fn cli(ws: &Workspace, action: Action) -> Result<Value> {
     match action {
         Templates { os } => templates(ws, &os),
         List => list(ws),
-        Create { name, os, preset } => create(ws, &name, |dir| generate(ws, dir, &os, &preset)),
+        Create {
+            name,
+            os,
+            preset,
+            app,
+            arch,
+        } => create(ws, &name, |dir| {
+            initialize(
+                ws,
+                dir,
+                &os,
+                &preset.unwrap_or_default(),
+                &app.unwrap_or_default(),
+                &arch.unwrap_or_default(),
+            )
+        }),
         Clone { name, new } => create(ws, &new, |dir| copy(&folder(ws, &name)?, dir)),
         Show { name } => {
             let dir = folder(ws, &name)?;
@@ -361,7 +427,7 @@ pub fn cli(ws: &Workspace, action: Action) -> Result<Value> {
 
 fn ostool(args: &[&str]) -> Result<Value> {
     Ok(serde_json::from_str(&output(
-        Command::new("ostool").args(args),
+        crate::runtime::ostool()?.args(args),
     )?)?)
 }
 fn boards(server: &str) -> Result<Value> {
@@ -371,11 +437,13 @@ fn boards(server: &str) -> Result<Value> {
     let mut args = vec![];
     options(&mut args, server, "")?;
     Ok(serde_json::from_str(&output(
-        Command::new("ostool").args(["board", "types"]).args(args),
+        crate::runtime::ostool()?
+            .args(["board", "types"])
+            .args(args),
     )?)?)
 }
 fn register(id: &str, value: &Value) -> Result<Value> {
-    let mut cmd = Command::new("ostool");
+    let mut cmd = crate::runtime::ostool()?;
     cmd.args(["board", "local"]);
     if id.is_empty() {
         cmd.arg("--create");
@@ -571,9 +639,9 @@ fn launch_test(ws: &Workspace, r: &Value) -> Result<Value> {
             .unwrap()
             .into(),
     ]);
-    runs::launch(ws, &args, r)
+    runs::launch(ws, &args, r, None)
 }
-pub fn request(ws: &Workspace, r: Value) -> Result<Value> {
+pub fn request(ws: &Workspace, consoles: &crate::console::Consoles, r: Value) -> Result<Value> {
     let get = |k: &str| r[k].as_str().unwrap_or_default();
     let name = get("name");
     let os = get("os");
@@ -585,7 +653,10 @@ pub fn request(ws: &Workspace, r: Value) -> Result<Value> {
         "test" => launch_test(ws, &r),
         "sources" => sources(ws, os),
         "list" => list(ws),
-        "create" => create(ws, name, |dir| generate(ws, dir, os, get("preset"))),
+        "applications" => applications(ws),
+        "create" => create(ws, name, |dir| {
+            initialize(ws, dir, os, get("preset"), get("app"), get("arch"))
+        }),
         "clone" => create(ws, get("new"), |dir| copy(&folder(ws, name)?, dir)),
         "files" => Ok(json!(files(&folder(ws, name)?)?)),
         "edit" | "save" | "preview" => edit(ws, &r),
@@ -598,7 +669,7 @@ pub fn request(ws: &Workspace, r: Value) -> Result<Value> {
                 }
                 options(&mut args, "", get("boardType"))?;
             }
-            runs::launch(ws, &args, &r)
+            runs::launch(ws, &args, &r, Some(consoles))
         }
         "boards" => boards(get("server")),
         "local" => ostool(&["board", "local"]),
@@ -611,7 +682,7 @@ pub fn request(ws: &Workspace, r: Value) -> Result<Value> {
                 matches!(saved["action"].as_str(), Some("run" | "build" | "test")),
                 "无效记录"
             );
-            request(ws, saved)
+            request(ws, consoles, saved)
         }
         "runs" => runs::list(ws),
         "log" => runs::details(ws, id, r["offset"].as_u64()),

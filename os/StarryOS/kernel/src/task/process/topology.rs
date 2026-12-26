@@ -571,10 +571,7 @@ mod tests {
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{PreparedFork, Process, ProcessGroup};
-    use crate::{
-        sync::LockdepMutexExt,
-        task::{PidIdentity, PidNamespaceRef, PidRoleLease, Tgid},
-    };
+    use crate::task::{PidIdentity, PidNamespaceRef, PidRoleLease, Tgid};
 
     const NESTED_CHILDREN_LOCK_SUBCLASS: u32 = 1;
     const NESTED_GROUP_MEMBERS_LOCK_SUBCLASS: u32 = 1;

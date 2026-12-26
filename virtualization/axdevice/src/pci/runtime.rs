@@ -25,6 +25,7 @@ mod routing;
 
 pub(crate) use cleanup::PciBindingLease;
 pub use cleanup::PciRootBindingKey;
+pub use dispatch::{PausedPciWrite, PciDirectChange, PciOwnedConfigWrite};
 pub use endpoint::{
     BarAssignment, EndpointIrqTransitionPermit, PciBarAccess, PciBarRevision, PciCommandRevision,
     PciCommandState, PciConfigReadEffect, PciConfigWriteEffect, PciEndpointContext, PciFunction,

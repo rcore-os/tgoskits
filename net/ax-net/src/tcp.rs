@@ -27,9 +27,10 @@
 
 pub(crate) mod ip_options;
 
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{sync::Arc, vec::Vec};
 use core::{
     net::{Ipv4Addr, SocketAddr},
+    num::NonZeroU8,
     sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
     task::Waker,
 };
@@ -98,7 +99,7 @@ pub struct TcpSocket {
     registered_bound_endpoint: RawSpinLock<Option<IpListenEndpoint>>,
 
     /// Shared socket options and blocking helpers.
-    general: GeneralOptions,
+    general: Arc<GeneralOptions>,
     /// IPv4 option state shared only with this socket's listener registration.
     ip_options: Arc<TcpIpOptions>,
     /// Pending Linux errno-style connection error.
@@ -127,20 +128,27 @@ unsafe impl Sync for TcpSocket {}
 
 impl TcpSocket {
     /// Creates a new TCP socket.
-    pub fn new() -> Self {
-        Self {
+    ///
+    /// Returns [`NetError::NoMemory`] if either stream buffer cannot be
+    /// allocated. Both buffers are acquired before registering the socket.
+    pub fn new() -> NetResult<Self> {
+        let rx_buffer = allocate_stream_buffer(TCP_RX_BUF_LEN)?;
+        let tx_buffer = allocate_stream_buffer(TCP_TX_BUF_LEN)?;
+        let general = Arc::new(GeneralOptions::new(1, 2, 6));
+        let ip_options = Arc::new(TcpIpOptions::new(Default::default(), general.clone()));
+        Ok(Self {
             state: StateLock::new(State::Idle),
             handle: SOCKET_SET.add(smol::Socket::new(
-                smol::SocketBuffer::new(vec![0; TCP_RX_BUF_LEN]),
-                smol::SocketBuffer::new(vec![0; TCP_TX_BUF_LEN]),
+                smol::SocketBuffer::new(rx_buffer),
+                smol::SocketBuffer::new(tx_buffer),
             )),
             bound_endpoint: RawSpinLock::new(empty_endpoint()),
             peer_endpoint: RawSpinLock::new(None),
             tos_key: RawSpinLock::new(None),
             registered_bound_endpoint: RawSpinLock::new(None),
 
-            general: GeneralOptions::new(1, 2, 6), // SOCK_STREAM
-            ip_options: Arc::default(),
+            general,
+            ip_options,
             pending_error: AtomicI32::new(0),
             keep_idle_secs: AtomicU32::new(TCP_KEEPIDLE_DEFAULT_SECS),
             keep_interval_secs: AtomicU32::new(TCP_KEEPINTVL_DEFAULT_SECS),
@@ -151,7 +159,7 @@ impl TcpSocket {
             poll_tx: Arc::new(PollSet::new()),
             poll_rx_closed: PollSet::new(),
             readiness_version: ReadinessVersion::new(),
-        }
+        })
     }
 
     /// Restricts this socket to one interface for route selection.
@@ -167,6 +175,8 @@ impl TcpSocket {
 
     /// Creates a new TCP socket that is already connected.
     fn new_connected(accepted: AcceptedTcp) -> Self {
+        let general = Arc::new(GeneralOptions::new(1, 2, 6));
+        let ip_options = Arc::new(TcpIpOptions::new(accepted.ip_options, general.clone()));
         let result = Self {
             state: StateLock::new(State::Connected),
             handle: accepted.handle,
@@ -175,8 +185,8 @@ impl TcpSocket {
             tos_key: RawSpinLock::new(None),
             registered_bound_endpoint: RawSpinLock::new(None),
 
-            general: GeneralOptions::new(1, 2, 6), // SOCK_STREAM
-            ip_options: Arc::new(TcpIpOptions::new(accepted.ip_options)),
+            general,
+            ip_options,
             pending_error: AtomicI32::new(0),
             keep_idle_secs: AtomicU32::new(TCP_KEEPIDLE_DEFAULT_SECS),
             keep_interval_secs: AtomicU32::new(TCP_KEEPINTVL_DEFAULT_SECS),
@@ -207,10 +217,13 @@ impl TcpSocket {
     }
 }
 
-impl Default for TcpSocket {
-    fn default() -> Self {
-        Self::new()
-    }
+fn allocate_stream_buffer(len: usize) -> NetResult<Vec<u8>> {
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(len)
+        .map_err(|_| NetError::NoMemory)?;
+    buffer.resize(len, 0);
+    Ok(buffer)
 }
 
 /// Private methods
@@ -381,6 +394,9 @@ impl Configurable for TcpSocket {
         }
 
         match option {
+            O::Ttl(ttl) => {
+                **ttl = self.ip_options.ttl();
+            }
             O::RecvTtl(enabled) => {
                 **enabled = self.ip_options.recv_ttl();
             }
@@ -435,11 +451,31 @@ impl Configurable for TcpSocket {
             return Ok(true);
         }
 
+        if let O::RecvPacketInfo(enabled) = option {
+            let sockets = SOCKET_SET.inner.lock();
+            LISTEN_TABLE.freeze_ready_ip_options(&self.ip_options, &sockets);
+            self.general.set_recv_packet_info(*enabled);
+            return Ok(true);
+        }
+
         if self.general.set_option_inner(option)? {
             return Ok(true);
         }
 
         match option {
+            O::Ttl(ttl) => {
+                let mut sockets = SOCKET_SET.inner.lock();
+                LISTEN_TABLE.freeze_ready_ip_options(&self.ip_options, &sockets);
+                self.ip_options.set_ttl(*ttl);
+                let socket: &mut smol::Socket = sockets.get_mut(self.handle);
+                if socket
+                    .remote_endpoint()
+                    .is_some_and(|peer| matches!(peer.addr, IpAddress::Ipv4(_)))
+                {
+                    socket.set_hop_limit(ttl.map(NonZeroU8::get));
+                }
+                LISTEN_TABLE.sync_pending_ipv4_ttl(&self.ip_options, &mut sockets);
+            }
             O::RecvTtl(enabled) => {
                 let sockets = SOCKET_SET.inner.lock();
                 LISTEN_TABLE.freeze_ready_ip_options(&self.ip_options, &sockets);
@@ -1068,6 +1104,9 @@ impl TcpSocket {
                     let mut service = get_service();
                     let context = service.iface.context();
                     self.with_smol_socket(|socket| {
+                        if matches!(remote_endpoint.addr, IpAddress::Ipv4(_)) {
+                            socket.set_hop_limit(self.ip_options.ttl().map(NonZeroU8::get));
+                        }
                         socket
                             .connect(context, remote_endpoint, bound_endpoint)
                             .map_err(|e| match e {
@@ -1203,7 +1242,7 @@ mod tests {
     #[test]
     fn half_shutdown_keeps_connected_public_state() {
         for how in [Shutdown::Read, Shutdown::Write] {
-            let socket = TcpSocket::new();
+            let socket = TcpSocket::new().unwrap();
             socket.state.set(State::Connected);
 
             socket.shutdown(how).unwrap();
@@ -1222,7 +1261,7 @@ mod tests {
 
         // 1. Failed connect preserves an explicit wildcard bind, and subsequent
         // connect + drop releases the original wildcard registration.
-        let socket = TcpSocket::new();
+        let socket = TcpSocket::new().unwrap();
         socket.bind(wildcard.clone()).unwrap();
         assert_eq!(
             socket.start_connect(SocketAddrEx::Ip(
@@ -1231,7 +1270,7 @@ mod tests {
             Err(NetError::NoSuchDeviceOrAddress)
         );
         assert_eq!(
-            TcpSocket::new().bind(specific.clone()),
+            TcpSocket::new().unwrap().bind(specific.clone()),
             Err(NetError::AddrInUse)
         );
 
@@ -1243,22 +1282,25 @@ mod tests {
         drop(socket);
 
         assert!(tcp_port_available(port));
-        let rebound_specific = TcpSocket::new();
+        let rebound_specific = TcpSocket::new().unwrap();
         rebound_specific.bind(specific).unwrap();
         drop(rebound_specific);
 
         // 2. Full shutdown after wildcard bind + connect also releases the port
         // immediately, and dropping the closed socket does not evict a new owner.
-        let socket = TcpSocket::new();
+        let socket = TcpSocket::new().unwrap();
         socket.bind(wildcard.clone()).unwrap();
         socket.start_connect(peer).unwrap();
         socket.state.set(State::Connected);
         socket.shutdown(Shutdown::Both).unwrap();
 
-        let new_owner = TcpSocket::new();
+        let new_owner = TcpSocket::new().unwrap();
         new_owner.bind(wildcard.clone()).unwrap();
         drop(socket);
-        assert_eq!(TcpSocket::new().bind(wildcard), Err(NetError::AddrInUse));
+        assert_eq!(
+            TcpSocket::new().unwrap().bind(wildcard),
+            Err(NetError::AddrInUse)
+        );
         drop(new_owner);
         assert!(tcp_port_available(port));
     }

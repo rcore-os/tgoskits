@@ -57,4 +57,4 @@ cargo xtask starry qemu
 | ROCK 4D | AArch64 / RK3576 | 可手动运行的启动用例 | 未登记 |
 | K230 CanMV | RISC-V 64 / K230 | `k230-canmv` 构建预设 | 未登记 |
 
-常规 CI 板测清单位于 `.github/ci/checks/starry.toml`，OrangePi 5 Plus 的 StarryOS 检查登记在 `.github/ci/checks/axvisor.toml`。
+常规 CI 板测清单（包含 OrangePi 5 Plus 原生 StarryOS 套件）位于 `.github/ci/checks/starry.toml`；跨 OS 机器人对照场景仍由 `.github/ci/checks/axvisor.toml` 联合登记。

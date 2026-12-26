@@ -170,7 +170,10 @@ static WORKSPACE: BootCell<MappingWorkspace> = BootCell::new(MappingWorkspace {
 
 /// Exclusive ownership of the boot CPU's mapping request workspace.
 #[derive(Debug)]
-pub(crate) struct MappingPlan(());
+pub(crate) struct MappingPlan {
+    #[cfg(target_arch = "aarch64")]
+    secondary: Option<crate::arch::paging::secondary::TransitionPlan>,
+}
 
 impl MappingPlan {
     /// # Safety
@@ -183,7 +186,10 @@ impl MappingPlan {
                     return Err(super::NoMapError::MappingPlanBusy);
                 }
                 workspace.occupied = true;
-                Ok(Self(()))
+                Ok(Self {
+                    #[cfg(target_arch = "aarch64")]
+                    secondary: None,
+                })
             })
         }
     }
@@ -210,6 +216,13 @@ impl MappingPlan {
                 #[cfg(target_arch = "loongarch64")]
                 native_stack: platform.inputs.native_stack.clone(),
             };
+            #[cfg(target_arch = "aarch64")]
+            {
+                self.secondary = Some(
+                    crate::arch::paging::secondary::plan(&inputs)
+                        .map_err(|_| super::NoMapError::InvalidRange)?,
+                );
+            }
             self.fit(plan, |requests| {
                 crate::arch::visit_boot_mappings(map, &inputs, |purpose, mapping| {
                     record_boot_mapping(requests, purpose, mapping)
@@ -235,6 +248,13 @@ impl MappingPlan {
                 mapping_frames(requests)
             })
         }?;
+        #[cfg(target_arch = "aarch64")]
+        let frames = if let Some(plan) = &self.secondary {
+            let extra = plan.frames().map_err(|_| NoMapError::InvalidRange)?;
+            frames.checked_add(extra).ok_or(NoMapError::InvalidRange)?
+        } else {
+            frames
+        };
         let table_bytes = frames
             .checked_mul(crate::consts::PAGE_SIZE)
             .ok_or(NoMapError::InvalidRange)?;
@@ -288,8 +308,19 @@ impl MappingPlan {
     }
 
     pub(crate) fn build(self) -> PagingResult<ArchPageTable<Ram>> {
+        #[cfg(target_arch = "aarch64")]
+        let (plan, secondary) = {
+            let mut plan = self;
+            let secondary = plan
+                .secondary
+                .take()
+                .expect("selected AArch64 boot mappings");
+            (plan, secondary)
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let plan = self;
         let mut table = new_boot_table();
-        self.install(&mut table, |request| {
+        plan.install(&mut table, |request| {
             let config = &request.config;
             crate::console::print_mapping(
                 request.purpose.name(),
@@ -298,6 +329,8 @@ impl MappingPlan {
                 config.size,
             );
         })?;
+        #[cfg(target_arch = "aarch64")]
+        secondary.install()?;
         // SAFETY: the boot CPU has finished allocating frames and no
         // runtime consumer has observed the physical inventory yet.
         unsafe {

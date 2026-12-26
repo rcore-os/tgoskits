@@ -19,7 +19,7 @@ use super::{
     schema::{NamespaceEntry, ThreadDirectoryKind, ThreadEntry},
 };
 use crate::{
-    file::{Directory, FD_TABLE, File, FileLike, MountTableFile, NsFd, Pipe, memfd::Memfd},
+    file::{Directory, File, FileLike, MountTableFile, NsFd, Pipe, memfd::Memfd},
     pseudofs::static_dir::mode,
     task::{UserTaskRef, WeakUserTaskRef, try_current_user_task},
 };
@@ -80,8 +80,8 @@ pub(super) fn magic_fd_entry(
     let task = require_lookup_task(&weak, access)?;
     let thread = task.as_thread();
     let cred = thread.cred();
-    let table = thread.clone_scope_item(&FD_TABLE);
-    let (file, slot) = table.proc_descriptor(fd).ok_or(VfsError::NotFound)?;
+    let table = thread.fd_table().ok_or(VfsError::NotFound)?;
+    let (file, slot) = crate::file::sample_proc_descriptor(&table, fd).ok_or(VfsError::NotFound)?;
     let flags = file.open_flags();
     access.defer_drop((file, table));
     let bits = if flags & O_PATH != 0 {
@@ -147,6 +147,7 @@ impl NodeOps for ProcMagicLink {
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()>;
     fn filesystem(&self) -> &dyn FilesystemOps;
     fn sync(&self, data_only: bool) -> VfsResult<()>;
+    fn metadata_lock(&self) -> Option<&axfs_ng_vfs::InodeLock>;
 
     fn metadata(&self) -> VfsResult<Metadata> {
         let mut metadata = self.node.metadata()?;
@@ -176,10 +177,8 @@ fn check_access(current: &UserTaskRef, target: &UserTaskRef) -> VfsResult<()> {
     }
     let from = caller.cred();
     let to = target.cred();
-    let caller_ns = caller.proc_data.namespace_snapshot();
-    let target_ns = target.proc_data.namespace_snapshot();
-    let same_ns = Arc::ptr_eq(&caller_ns.user_ns, &target_ns.user_ns);
-    if from.has_cap_sys_ptrace() && (same_ns || caller_ns.in_initial_user_ns()) {
+    let same_ns = Arc::ptr_eq(from.user_namespace(), to.user_namespace());
+    if from.has_cap_in(to.user_namespace(), linux_raw_sys::general::CAP_SYS_PTRACE) {
         return Ok(());
     }
     if same_ns
@@ -249,9 +248,8 @@ impl ProcMagicLink {
             MagicKind::Fd { fd, installation } => {
                 // Revalidate the installation after checking permission. The
                 // link itself owns neither the task nor the installed file.
-                let table = thread.clone_scope_item(&FD_TABLE);
-                let file = table
-                    .pin_proc_descriptor(*fd, installation)
+                let table = thread.fd_table().ok_or(VfsError::NotFound)?;
+                let file = crate::file::pin_proc_descriptor(&table, *fd, installation)
                     .ok_or(VfsError::NotFound)?;
                 return Ok(match file_location(file.as_ref()) {
                     Some(location) => Target::Location(location),
@@ -287,7 +285,7 @@ impl ProcMagicLink {
                     }
                     NamespaceEntry::Pid => NsFd::Pid(thread.active_pid_namespace()),
                     NamespaceEntry::Net => NsFd::Net(ns.net_ns.clone()),
-                    NamespaceEntry::User => NsFd::User(ns.user_ns.clone()),
+                    NamespaceEntry::User => NsFd::User(thread.cred().user_namespace().clone()),
                     NamespaceEntry::Cgroup => NsFd::Cgroup(ns.cgroup_ns.clone()),
                 };
                 return Ok(Target::Opaque(ProcTerminal::Namespace(Arc::new(value))));

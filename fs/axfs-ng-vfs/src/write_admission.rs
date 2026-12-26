@@ -18,6 +18,9 @@ pub trait CachedWriteAdmission: Send + Sync {
 /// Retains a filesystem's cached-write admission until a mutation completes.
 /// Internal page writeback does not acquire this guard: shutdown must still
 /// flush existing dirty pages after preventing new cached mutations.
+/// This covers VFS dirtying operations, not stores through already writable
+/// page tables. Before shutdown the OS must stop those producers or revoke
+/// write access, including any required TLB invalidation.
 #[must_use]
 pub struct CachedWriteGuard<'a> {
     admission: Option<&'a dyn CachedWriteAdmission>,

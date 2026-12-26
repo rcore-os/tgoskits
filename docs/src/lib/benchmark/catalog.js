@@ -31,6 +31,7 @@ export const CATEGORIES = {
   virtualization: '虚拟化',
   scheduling: '调度与延迟',
   cpu: 'CPU',
+  memory: '内存',
   storage: '文件系统与块设备',
   network: '网络',
   media: '多媒体与 AI',
@@ -55,7 +56,7 @@ export const CASES = {
     description:
       'AxVisor 上 Linux 与 Zephyr 客户机经 IVSHMEM 共享内存往返通信的带宽，按 Linux 发送与接收方向、数据块大小分别记录，单位 MiB/s。',
     category: 'virtualization',
-    suite: {kind: 'axvisor-board', board: 'orangepi-5-plus-ivshmem-benchmark'},
+    suite: {kind: 'axvisor-board', board: 'orangepi-5-plus', cases: ['board-orangepi-5-plus/ivshmem-benchmark']},
     source: 'benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark',
     // The report writes the two directions of the roundtrip as
     // `ivshmem-roundtrip/linux-send/<size>` and `.../linux-receive/<size>`.
@@ -78,6 +79,15 @@ export const CASES = {
     source: 'benchmarks/axvisor/board-orangepi-5-plus/task-switch',
     // index-0..29 are 30 rounds of the same measurement, not 30 metrics.
     aggregate: true,
+  },
+  'component-bench': {
+    title: '组件调用与动态加载延迟',
+    origin: 'custom',
+    description:
+      'ArceOS 单核环境下的组件调用延迟对比（ns）。ax-sched-rr、ax-timer-list、ax-memory-set、ax-io 和 ax-cpumask 各加载 31 轮（合计 155 次），分别统计 ELF 装载、初始化与首次功能验证、加载至就绪的耗时中位数（μs），不含磁盘读取和卸载。',
+    category: 'cpu',
+    suite: {kind: 'arceos-app-board', board: 'orangepi-5-plus'},
+    source: 'apps/arceos/component-bench',
   },
   sysbench: {
     title: 'sysbench CPU',
@@ -192,6 +202,16 @@ export const CASES = {
     // is fixed, so the case is hidden instead of shown with stale numbers.
     disabled: true,
   },
+  'runtime-memory': {
+    title: '运行时内存占用',
+    origin: 'custom',
+    description:
+      '在相同工作负载下，比较 Linux 和 ArceOS 对应的 QEMU 宿主进程稳态 PSS，以及 ArceOS 相对 Linux 的 PSS 降幅。',
+    category: 'memory',
+    suite: {kind: 'arceos-benchmark-qemu', arch: 'aarch64', cases: ['runtime-memory']},
+    source: 'benchmarks/arceos/runtime-memory',
+    groups: {pss: '稳态 PSS', '': 'ArceOS 相对 Linux 的 PSS 降幅'},
+  },
 };
 
 /**
@@ -238,9 +258,10 @@ const HIGHER_IS_BETTER = new Set([
   'frames/s',
   'inferences/s',
   'x1000',
+  '%',
 ]);
 
-const LOWER_IS_BETTER = new Set(['ns', 'us', 'ms', 's', 'cycles']);
+const LOWER_IS_BETTER = new Set(['ns', 'us', 'μs', 'ms', 's', 'cycles', 'MiB']);
 
 /**
  * Units the page shows instead of the published one, with the factor that
@@ -386,6 +407,27 @@ export function comparisonsFor(key) {
 }
 
 const SERIES_LABELS = {
+  component_minus_inline_median_ns_per_call: '组件调用相对内联',
+  direct_minus_inline_median_ns_per_call: '直接调用相对内联',
+  extra_abstraction_median_ns_per_call: '组件调用相对直接调用',
+  ax_sched_rr_dynamic_load_median_us: 'ax-sched-rr · ELF 装载',
+  ax_sched_rr_dynamic_init_median_us: 'ax-sched-rr · 初始化与验证',
+  ax_sched_rr_dynamic_load_to_ready_median_us: 'ax-sched-rr · 加载至就绪',
+  ax_timer_list_dynamic_load_median_us: 'ax-timer-list · ELF 装载',
+  ax_timer_list_dynamic_init_median_us: 'ax-timer-list · 初始化与验证',
+  ax_timer_list_dynamic_load_to_ready_median_us: 'ax-timer-list · 加载至就绪',
+  ax_memory_set_dynamic_load_median_us: 'ax-memory-set · ELF 装载',
+  ax_memory_set_dynamic_init_median_us: 'ax-memory-set · 初始化与验证',
+  ax_memory_set_dynamic_load_to_ready_median_us: 'ax-memory-set · 加载至就绪',
+  ax_io_dynamic_load_median_us: 'ax-io · ELF 装载',
+  ax_io_dynamic_init_median_us: 'ax-io · 初始化与验证',
+  ax_io_dynamic_load_to_ready_median_us: 'ax-io · 加载至就绪',
+  ax_cpumask_dynamic_load_median_us: 'ax-cpumask · ELF 装载',
+  ax_cpumask_dynamic_init_median_us: 'ax-cpumask · 初始化与验证',
+  ax_cpumask_dynamic_load_to_ready_median_us: 'ax-cpumask · 加载至就绪',
+  linux: 'Linux',
+  arceos: 'ArceOS',
+  reduction: 'PSS 降幅',
   blocks_per_second: '整数运算吞吐',
   write_mib_s: '写入',
   read_mib_s: '读取',
@@ -442,8 +484,9 @@ export function caseTitle(caseId) {
 export const ORIGIN_LABELS = {suite: '通用', custom: '自研'};
 
 /**
- * Whether a case is a common benchmark suite or a measurement AxVisor or
- * StarryOS implemented itself. A case the catalog does not know has none.
+ * Whether a case is a common benchmark suite or a measurement AxVisor,
+ * StarryOS or ArceOS implemented itself. A case the catalog does not know has
+ * none.
  */
 export function caseOrigin(caseId) {
   return definitionOf(caseId)?.origin ?? '';
@@ -528,9 +571,9 @@ function detailLabels(segment) {
  */
 export function groupTitleParts(caseId, subPath) {
   const definition = definitionOf(caseId);
-  if (!subPath) return {title: caseTitle(caseId), details: []};
   const direct = definition?.groups?.[subPath];
   if (direct) return {title: direct, details: []};
+  if (!subPath) return {title: caseTitle(caseId), details: []};
   const parts = definition?.groupParts;
   const names = [];
   const details = [];
@@ -572,14 +615,9 @@ export function matchChecks(suite, checks) {
   );
 }
 
-function baseBoard(board) {
-  if (BOARDS[board]) return board;
-  return Object.keys(BOARDS).find((known) => board.startsWith(`${known}-`)) ?? board;
-}
-
 function environmentOf(suite) {
   const onBoard = String(suite.kind ?? '').includes('board');
-  const board = onBoard && suite.board ? baseBoard(suite.board) : null;
+  const board = onBoard && suite.board ? suite.board : null;
   const known = board ? BOARDS[board] : null;
   const arch = suite.arch ?? known?.arch ?? null;
   if (board) {

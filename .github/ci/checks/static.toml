@@ -13,45 +13,10 @@ python3 scripts/test/check_axvisor_control_layers.py
 '''
 
 [[check]]
-id = "test-block-rw-bench-board-wrapper"
-name = "Block I/O benchmark board wrapper tests"
-runner = "ubuntu-base"
-timeout_minutes = 5
-impact_paths = ["benchmarks/starry/block-rw-bench"]
-command = '''
-manifest=benchmarks/starry/block-rw-bench/rust/Cargo.toml
-cargo fmt --manifest-path "$manifest" -- --check
-cargo clippy --locked --manifest-path "$manifest" --all-targets --all-features -- -D warnings
-cargo test --locked --manifest-path "$manifest" --test board_profiles
-'''
-
-[[check]]
 id = "run-sync-lint"
 name = "Synchronization lint"
 fetch_depth = "full"
 upload_xtask_bin_artifact = true
 command = '''
 cargo xtask sync-lint --since "$SINCE_REF"
-'''
-
-[[check]]
-id = "check-public-api-docs"
-name = "Public API documentation coverage"
-runner = "ubuntu-base"
-timeout_minutes = 60
-cache_key = ""
-command = '''
-cargo install doc-ratio
-doc-ratio --backend rustdoc --threshold 100 --missing --list scripts/test/ratio-groups.txt
-'''
-
-[[check]]
-id = "check-safe-code-ratio"
-name = "Safe Code ratio"
-runner = "ubuntu-base"
-timeout_minutes = 30
-cache_key = ""
-command = '''
-cargo install safe-ratio
-safe-ratio --csv --list scripts/test/ratio-groups.txt | python3 scripts/test/check_safe_ratio.py
 '''

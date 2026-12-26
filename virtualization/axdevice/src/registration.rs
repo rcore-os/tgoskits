@@ -18,7 +18,7 @@ use alloc::{sync::Arc, vec::Vec};
 
 use axdevice_base::*;
 
-use crate::{interrupt::*, *};
+use crate::{PciEcamConfigFrontend, interrupt::*, *};
 
 /// A capability that advances device work in a schedulable context.
 ///
@@ -106,6 +106,12 @@ pub struct DeviceBundle {
     pub(crate) services: DeviceServices,
     pub(crate) planned: PlannedBundleResources,
     pub(crate) pci_function: Option<BundlePciFunction>,
+    /// Bundle-local index and concrete frontend of the PCI ECAM config target.
+    ///
+    /// The runtime turns this index into the owned-config dispatch slot once,
+    /// so no later call has to rediscover the frontend from an address, a name
+    /// or an identifier.
+    pub(crate) pci_ecam_config: Option<(usize, Arc<PciEcamConfigFrontend>)>,
 }
 
 pub(crate) struct BundlePciFunction {
@@ -128,6 +134,7 @@ impl DeviceBundle {
             services: DeviceServices::new(),
             planned: PlannedBundleResources::new(),
             pci_function: None,
+            pci_ecam_config: None,
         }
     }
 
@@ -174,6 +181,36 @@ impl DeviceBundle {
             function,
         });
         Ok(device_index)
+    }
+
+    /// Adds the PCI ECAM config frontend as this bundle's owned config target.
+    ///
+    /// The frontend is registered like every other device: its MMIO window
+    /// takes part in access routing and it receives the same access context.
+    /// The returned index is that device's bundle-local index, and the runtime
+    /// records the concrete frontend for it exactly once, so a config write to
+    /// this device returns the transition it owns instead of only reporting the
+    /// store as consumed.
+    ///
+    /// A bundle declares at most one such target.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DeviceManagerError::ResourceConflict`] when this bundle already
+    /// declares one.
+    pub fn add_pci_ecam_config(
+        &mut self,
+        frontend: Arc<PciEcamConfigFrontend>,
+    ) -> DeviceManagerResult<usize> {
+        if self.pci_ecam_config.is_some() {
+            return Err(DeviceManagerError::ResourceConflict {
+                operation: "declare PCI ECAM config target",
+                detail: "a device bundle may declare at most one PCI ECAM config frontend".into(),
+            });
+        }
+        let index = self.add_device(frontend.clone());
+        self.pci_ecam_config = Some((index, frontend));
+        Ok(index)
     }
 
     /// Grants guest-memory access to an already-added bundle-local device.

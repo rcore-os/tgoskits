@@ -1,4 +1,4 @@
-//! Per-core capability snapshot (seeds the spec §11.2 matrix). PR-1: copy/fill only.
+//! Operations implemented by each hardware generation.
 use crate::{RgaHardwareVersion, RgaVersion};
 
 /// Per-core hardware capabilities detected during core construction.
@@ -29,14 +29,34 @@ impl CoreCapabilities {
     /// Both generations report copy support and an 8192-pixel dimension limit. The RGA3
     /// skeleton reports fill, resize, and CSC as unavailable until its backend is implemented.
     pub fn detect(generation: RgaVersion, version: RgaHardwareVersion) -> Self {
+        let supported = matches!(generation, RgaVersion::Rga2);
         Self {
             generation,
             version,
-            max_dimension: 8192,
-            copy: true,
-            fill: matches!(generation, RgaVersion::Rga2),
-            resize: matches!(generation, RgaVersion::Rga2),
-            csc: matches!(generation, RgaVersion::Rga2),
+            max_dimension: if supported { 8192 } else { 0 },
+            copy: supported,
+            fill: supported,
+            resize: supported,
+            csc: supported,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unimplemented_generation_advertises_no_operations() {
+        let caps = CoreCapabilities::detect(
+            RgaVersion::Rga3,
+            RgaHardwareVersion {
+                raw: 0,
+                major: 0,
+                minor: 0,
+            },
+        );
+        assert!(!(caps.copy || caps.fill || caps.resize || caps.csc));
+        assert_eq!(caps.max_dimension, 0);
     }
 }

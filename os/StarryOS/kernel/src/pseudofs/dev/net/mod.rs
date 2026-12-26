@@ -6,7 +6,7 @@ use alloc::sync::Arc;
 
 use axfs_ng_vfs::{DeviceId, SpecialNodeKind};
 
-use self::tun::TunFile;
+use self::tun::TunDevice;
 use crate::{
     device::DeviceNode,
     pseudofs::{DirSchema, SimpleFs},
@@ -17,17 +17,15 @@ const TUN_DEVICE_ID: DeviceId = DeviceId::new(10, 200);
 
 pub(super) fn net_dir(fs: Arc<SimpleFs>) -> DirSchema {
     let mut dir = DirSchema::new();
-    dir.add_dynamic("tun", move || {
+    dir.add(
+        "tun",
         DeviceNode::new(
-            fs.clone(),
+            fs,
             SpecialNodeKind::CharacterDevice,
             TUN_DEVICE_ID,
-            Arc::new(TunFile::new()),
+            Arc::new(TunDevice),
         )
-        .into_ops()
-    });
-    // `tun_chr_open` gives every open its own file; a cached node would share
-    // one attachment between unrelated opens.
-    dir.set_cacheable(false);
+        .into_ops(),
+    );
     dir
 }

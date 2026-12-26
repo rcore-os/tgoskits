@@ -31,6 +31,15 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+struct drm_mode_cursor {
+    uint32_t flags, crtc_id;
+    int32_t x, y;
+    uint32_t width, height, handle;
+};
+#define DRM_MODE_CURSOR_BO 1
+#define DRM_MODE_CURSOR_MOVE 2
+#define DRM_IOCTL_MODE_CURSOR _IOWR('d', 0xA3, struct drm_mode_cursor)
+
 struct drm_mode_create_dumb {
     uint32_t height; uint32_t width; uint32_t bpp; uint32_t flags;
     uint32_t handle; uint32_t pitch; uint64_t size;
@@ -45,6 +54,10 @@ struct drm_mode_mode_info {
     uint16_t hdisplay, hsync_start, hsync_end, htotal, hskew;
     uint16_t vdisplay, vsync_start, vsync_end, vtotal, vscan;
     uint32_t vrefresh, flags, kind; char name[32];
+};
+struct drm_mode_crtc_lut {
+    uint32_t crtc_id, gamma_size;
+    uint64_t red, green, blue;
 };
 struct drm_mode_crtc {
     uint64_t set_connectors_ptr; uint32_t count_connectors;
@@ -114,6 +127,8 @@ struct drm_event_vblank {
 };
 
 #define DRM_IOCTL_MODE_GETRESOURCES      _IOWR('d', 0xA0, struct drm_mode_card_res)
+#define DRM_IOCTL_MODE_GETGAMMA          _IOWR('d', 0xA4, struct drm_mode_crtc_lut)
+#define DRM_IOCTL_MODE_SETGAMMA          _IOWR('d', 0xA5, struct drm_mode_crtc_lut)
 #define DRM_IOCTL_MODE_GETCRTC           _IOWR('d', 0xA1, struct drm_mode_crtc)
 #define DRM_IOCTL_MODE_SETCRTC           _IOWR('d', 0xA2, struct drm_mode_crtc)
 #define DRM_IOCTL_MODE_RMFB              _IOWR('d', 0xAF, uint32_t)
@@ -125,7 +140,10 @@ struct drm_event_vblank {
 #define DRM_IOCTL_MODE_GETPLANE          _IOWR('d', 0xB6, struct drm_mode_get_plane)
 #define DRM_IOCTL_MODE_ADDFB2            _IOWR('d', 0xB8, struct drm_mode_fb_cmd2)
 #define DRM_IOCTL_MODE_ATOMIC            _IOWR('d', 0xBC, struct drm_mode_atomic)
+#define DRM_IOCTL_GEM_CLOSE              _IOW('d', 0x09, struct drm_gem_close)
 #define DRM_IOCTL_SET_CLIENT_CAP         _IOW('d', 0x0d, struct drm_set_client_cap)
+#define DRM_IOCTL_MODE_DESTROY_DUMB      _IOWR('d', 0xB4, struct drm_mode_destroy_dumb)
+#define DRM_IOCTL_MODE_DESTROYPROPBLOB   _IOWR('d', 0xBE, struct drm_mode_destroy_blob)
 #define DRM_IOCTL_MODE_CREATEPROPBLOB    _IOWR('d', 0xBD, struct drm_mode_create_blob)
 #define DRM_IOCTL_MODE_OBJ_GETPROPERTIES _IOWR('d', 0xB9, struct drm_mode_obj_get_properties)
 #define DRM_IOCTL_WAIT_VBLANK            _IOWR('d', 0x3A, union drm_wait_vblank)
@@ -136,8 +154,10 @@ struct drm_event_vblank {
 #define DRM_MODE_OBJECT_CRTC        0xcccccccc
 #define DRM_MODE_OBJECT_CONNECTOR   0xc0c0c0c0
 #define DRM_PLANE_TYPE_PRIMARY      1
+#define DRM_PLANE_TYPE_CURSOR       2
 #define DRM_CLIENT_CAP_UNIVERSAL_PLANES 2
 #define DRM_CLIENT_CAP_ATOMIC        3
+#define DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT 6
 #define DRM_MODE_PAGE_FLIP_EVENT    0x01
 #define DRM_MODE_ATOMIC_ALLOW_MODESET 0x0400
 #define DRM_MODE_PROP_ENUM          (1 << 3)
@@ -154,6 +174,9 @@ struct drm_crtc_queue_sequence {
     uint32_t crtc_id; uint32_t flags;
     uint64_t sequence; uint64_t user_data;
 };
+struct drm_mode_destroy_dumb { uint32_t handle; };
+struct drm_gem_close { uint32_t handle, pad; };
+struct drm_mode_destroy_blob { uint32_t blob_id; };
 struct drm_mode_create_blob { uint64_t data; uint32_t length; uint32_t blob_id; };
 struct drm_event_crtc_sequence {
     struct drm_event base; int64_t user_data; int64_t tv_ns; uint64_t sequence;
@@ -221,26 +244,53 @@ static uint64_t object_property_value(int fd, uint32_t obj_id,
     return ~0ULL;
 }
 
-static int is_primary_plane(int fd, uint32_t plane_id)
+/* Linux exposes the same cursor through the legacy and universal plane APIs. */
+static void check_cursor(int fd, uint32_t crtc, uint32_t plane)
 {
-    uint32_t ids[32] = {0};
-    uint64_t values[32] = {0};
-    struct drm_mode_obj_get_properties props = {
-        .props_ptr = (uint64_t)(uintptr_t)ids,
-        .prop_values_ptr = (uint64_t)(uintptr_t)values,
-        .count_props = 32,
-        .obj_id = plane_id,
-        .obj_type = DRM_MODE_OBJECT_PLANE,
+    struct drm_mode_create_dumb image = { .width = 64, .height = 64, .bpp = 32 };
+    int created = ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &image);
+    CHECK(created == 0, "create cursor buffer");
+    if (created != 0)
+        return;
+    struct drm_mode_cursor cursor = {
+        .flags = DRM_MODE_CURSOR_BO, .crtc_id = crtc, .width = image.width,
+        .height = image.height, .handle = image.handle,
     };
-    if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &props) != 0)
-        return 0;
-    for (uint32_t i = 0; i < props.count_props; i++) {
-        struct drm_mode_get_property property = { .prop_id = ids[i] };
-        if (ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &property) == 0 &&
-            strcmp(property.name, "type") == 0)
-            return values[i] == DRM_PLANE_TYPE_PRIMARY;
-    }
-    return 0;
+    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_CURSOR, &cursor), 0, "set cursor");
+    struct drm_mode_get_plane state = { .plane_id = plane };
+    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &state), 0, "get cursor binding");
+    CHECK(state.crtc_id == crtc && state.fb_id != 0, "cursor plane is attached");
+    uint32_t original = state.fb_id;
+    uint32_t x = find_object_property(fd, plane, DRM_MODE_OBJECT_PLANE, "CRTC_X");
+    uint32_t y = find_object_property(fd, plane, DRM_MODE_OBJECT_PLANE, "CRTC_Y");
+    cursor.flags = DRM_MODE_CURSOR_MOVE;
+    cursor.x = 37;
+    cursor.y = 53;
+    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_CURSOR, &cursor), 0, "move cursor");
+    state = (struct drm_mode_get_plane){ .plane_id = plane };
+    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &state), 0, "get moved cursor");
+    CHECK(state.fb_id == original && state.crtc_id == crtc, "move preserves cursor image");
+    CHECK(object_property_value(fd, plane, DRM_MODE_OBJECT_PLANE, x) == 37 &&
+          object_property_value(fd, plane, DRM_MODE_OBJECT_PLANE, y) == 53,
+          "universal cursor position matches legacy move");
+    cursor.flags = DRM_MODE_CURSOR_BO;
+    cursor.handle = 0;
+    CHECK_CLEANUP(ioctl(fd, DRM_IOCTL_MODE_CURSOR, &cursor) == 0, "hide cursor");
+    state = (struct drm_mode_get_plane){ .plane_id = plane };
+    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &state), 0, "get hidden cursor");
+    CHECK(state.crtc_id == 0 && state.fb_id == 0, "hide detaches the cursor plane");
+    struct drm_mode_destroy_dumb dumb = { .handle = image.handle };
+    CHECK_CLEANUP(ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dumb) == 0,
+                  "destroy cursor buffer");
+}
+
+static pid_t reap_waiter(pid_t child, int *status)
+{
+    pid_t result;
+    do {
+        result = waitpid(child, status, 0);
+    } while (result < 0 && errno == EINTR);
+    return result;
 }
 
 static volatile sig_atomic_t vblank_signal_seen;
@@ -315,13 +365,13 @@ static int interrupted_vblank_child(int fd, int ready_fd)
     return 0;
 }
 
-static void check_vblank_signal_interrupt(int fd)
+static int check_vblank_signal_interrupt(int fd)
 {
     int ready_pipe[2];
     int piped = pipe(ready_pipe);
     CHECK(piped == 0, "create vblank signal synchronization pipe");
     if (piped != 0)
-        return;
+        return 0;
     pid_t child = fork();
     if (child == 0) {
         close(ready_pipe[0]);
@@ -329,23 +379,27 @@ static void check_vblank_signal_interrupt(int fd)
     }
     CHECK(child >= 0, "fork vblank waiter");
     if (child < 0) {
-        close(ready_pipe[0]);
-        close(ready_pipe[1]);
-        return;
+        CHECK_CLEANUP(close(ready_pipe[1]) == 0, "close signal waiter pipe writer");
+        CHECK_CLEANUP(close(ready_pipe[0]) == 0, "close signal waiter pipe reader");
+        return 0;
     }
-    close(ready_pipe[1]);
+    int closed_write = close(ready_pipe[1]);
+    CHECK_CLEANUP(closed_write == 0, "close signal waiter pipe writer");
     char ready;
     ssize_t n = read(ready_pipe[0], &ready, 1);
-    close(ready_pipe[0]);
+    int closed_read = close(ready_pipe[0]);
+    CHECK_CLEANUP(closed_read == 0, "close signal waiter pipe reader");
     int blocked = n == 1 && ready == 'R' && wait_for_vblank_sleep(child) == 0;
     CHECK(blocked, "WAIT_VBLANK enters an interruptible wait");
     if (!blocked || kill(child, SIGUSR1) != 0) {
-        kill(child, SIGKILL);
+        CHECK_CLEANUP(kill(child, SIGKILL) == 0 || errno == ESRCH, "stop signal waiter");
     }
     int status;
-    int waited = waitpid(child, &status, 0);
-    CHECK(blocked && waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
-          "signal interrupts WAIT_VBLANK without writing a reply");
+    pid_t waited = reap_waiter(child, &status);
+    CHECK_CLEANUP(waited == child, "reap signal waiter holding card0");
+    int ok = blocked && waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    CHECK(ok, "signal interrupts WAIT_VBLANK without writing a reply");
+    return ok && closed_write == 0 && closed_read == 0;
 }
 
 static int timed_vblank_child(int fd)
@@ -378,18 +432,20 @@ static int timed_vblank_child(int fd)
     return 1;
 }
 
-static void check_vblank_timeout(int fd)
+static int check_vblank_timeout(int fd)
 {
     pid_t child = fork();
     CHECK(child >= 0, "fork long vblank waiter");
     if (child < 0)
-        return;
+        return 0;
     if (child == 0)
         _exit(timed_vblank_child(fd));
     int status;
-    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
-          WEXITSTATUS(status) == 0,
-          "WAIT_VBLANK times out with EBUSY near the 3-second deadline");
+    pid_t waited = reap_waiter(child, &status);
+    CHECK_CLEANUP(waited == child, "reap timeout waiter holding card0");
+    int ok = waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    CHECK(ok, "WAIT_VBLANK times out with EBUSY near the 3-second deadline");
+    return ok;
 }
 
 static long query_vblank(int fd, union drm_wait_vblank *query)
@@ -408,8 +464,7 @@ static long queue_immediate_sequence(int fd, uint32_t crtc_id, uint64_t user_dat
     return syscall(SYS_ioctl, fd, DRM_IOCTL_CRTC_QUEUE_SEQUENCE, &event);
 }
 
-static int vblank_wait_child(int fd, uint32_t crtc_id, int ready_fd,
-                             int expect_disable_wake)
+static int vblank_wait_child(int fd, uint32_t crtc_id, int ready_fd)
 {
     struct drm_crtc_get_sequence before = { .crtc_id = crtc_id };
     if (syscall(SYS_ioctl, fd, DRM_IOCTL_CRTC_GET_SEQUENCE, &before) != 0)
@@ -419,159 +474,170 @@ static int vblank_wait_child(int fd, uint32_t crtc_id, int ready_fd,
     wait.req.sequence = 100000;
     if (write(ready_fd, "R", 1) != 1)
         return 1;
-    if (!expect_disable_wake)
-        close(ready_fd);
     alarm(5);
     long result = syscall(SYS_ioctl, fd, DRM_IOCTL_WAIT_VBLANK, &wait);
     alarm(0);
-    if (expect_disable_wake) {
-        ssize_t copied = write(ready_fd, &wait.reply, sizeof(wait.reply));
-        close(ready_fd);
-        return result == 0 && copied == (ssize_t)sizeof(wait.reply) &&
-               (uint32_t)(wait.reply.sequence - (uint32_t)before.sequence) < 100000 ? 0 : 1;
-    }
-    return result < 0 && errno == EBUSY ? 0 : 1;
+    ssize_t copied = write(ready_fd, &wait.reply, sizeof(wait.reply));
+    close(ready_fd);
+    return result == 0 && copied == (ssize_t)sizeof(wait.reply) &&
+           (uint32_t)(wait.reply.sequence - (uint32_t)before.sequence) < 100000 ? 0 : 1;
 }
 
-static void check_vblank_disable_reenable(int fd, uint32_t crtc_id,
-                                          struct drm_mode_crtc *enabled)
+#define REQUIRE(cond, msg) do { \
+    int ok = !!(cond); \
+    CHECK(ok, msg); \
+    if (!ok) goto cleanup; \
+} while (0)
+
+#define REQUIRE_ZERO(call, msg) do { \
+    long result = (call); \
+    REQUIRE(result == 0, msg); \
+} while (0)
+
+/* GET_SEQUENCE returns the last published edge, which can predate the
+ * ioctl under load. Bracket an actual refresh with CLOCK_MONOTONIC. A
+ * callback already in flight may still publish an older edge first. */
+static int sample_sequence(int fd, struct drm_crtc_get_sequence *seq,
+                           uint64_t *lo_ns, uint64_t *hi_ns)
 {
-    cpu_set_t saved_affinity, pinned;
-    int affinity_ok = sched_getaffinity(0, sizeof(saved_affinity), &saved_affinity) == 0;
-    int cpu = 0;
-    if (affinity_ok) {
-        while (cpu < CPU_SETSIZE && !CPU_ISSET(cpu, &saved_affinity))
-            cpu++;
-        affinity_ok = cpu < CPU_SETSIZE;
-    }
-    if (affinity_ok) {
-        CPU_ZERO(&pinned);
-        CPU_SET(cpu, &pinned);
-        affinity_ok = sched_setaffinity(0, sizeof(pinned), &pinned) == 0;
-    }
-    CHECK(affinity_ok, "pin quick re-enable test to one CPU");
-    if (!affinity_ok)
-        return;
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+        return -1;
+    *lo_ns = (uint64_t)now.tv_sec * 1000000000ULL + now.tv_nsec;
+    do {
+        union drm_wait_vblank next = {0};
+        next.req.type = _DRM_VBLANK_RELATIVE;
+        next.req.sequence = 1;
+        if (syscall(SYS_ioctl, fd, DRM_IOCTL_WAIT_VBLANK, &next) != 0 ||
+            ioctl(fd, DRM_IOCTL_CRTC_GET_SEQUENCE, seq) != 0 ||
+            clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+            return -1;
+        *hi_ns = (uint64_t)now.tv_sec * 1000000000ULL + now.tv_nsec;
+        if (seq->sequence_ns >= 0 && (uint64_t)seq->sequence_ns >= *lo_ns)
+            return (uint64_t)seq->sequence_ns <= *hi_ns ? 0 : -1;
+    } while (*hi_ns - *lo_ns < 1000000000ULL);
+    return -1;
+}
 
-    int ready_pipe[2];
-    int piped = pipe(ready_pipe);
-    CHECK(piped == 0, "create quick re-enable waiter pipe");
-    if (piped != 0) {
-        sched_setaffinity(0, sizeof(saved_affinity), &saved_affinity);
-        return;
-    }
-    pid_t waiter = fork();
-    CHECK(waiter >= 0, "fork quick re-enable waiter");
-    if (waiter < 0) {
-        close(ready_pipe[0]);
-        close(ready_pipe[1]);
-        sched_setaffinity(0, sizeof(saved_affinity), &saved_affinity);
-        return;
-    }
-    if (waiter == 0) {
-        close(ready_pipe[0]);
-        _exit(vblank_wait_child(fd, crtc_id, ready_pipe[1], 0));
-    }
-    close(ready_pipe[1]);
-    char ready;
-    int blocked = read(ready_pipe[0], &ready, 1) == 1 && ready == 'R' &&
-                  wait_for_vblank_sleep(waiter) == 0;
-    close(ready_pipe[0]);
-    CHECK(blocked, "quick re-enable waiter is blocked before disable");
+static int close_owned(int *fd)
+{
+    int owned = *fd;
+    *fd = -1;
+    return close(owned);
+}
 
-    int saved_policy = -1;
-    struct sched_param saved_param, fifo = { .sched_priority = 80 };
-    int fifo_stage = 0;
-    int fifo_ready = 0;
-    if (blocked) {
-        saved_policy = syscall(SYS_sched_getscheduler, 0);
-        fifo_stage = 1;
-        if (saved_policy >= 0) {
-            int got_param = syscall(SYS_sched_getparam, 0, &saved_param) == 0;
-            fifo_stage = 2;
-            if (got_param) {
-                fifo_ready = syscall(SYS_sched_setscheduler, 0, SCHED_FIFO, &fifo) == 0;
-                fifo_stage = 3;
-            }
+static int read_properties(int fd, uint32_t obj, uint32_t type,
+                           const uint32_t *ids, uint64_t *out, uint32_t count)
+{
+    uint32_t found_ids[32] = {0};
+    uint64_t values[32] = {0};
+    struct drm_mode_obj_get_properties query = {
+        .obj_id = obj, .obj_type = type, .count_props = 32,
+        .props_ptr = (uint64_t)(uintptr_t)found_ids,
+        .prop_values_ptr = (uint64_t)(uintptr_t)values,
+    };
+    if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &query) != 0)
+        return -1;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t j = 0;
+        while (j < query.count_props && j < 32 && found_ids[j] != ids[i])
+            j++;
+        if (j == query.count_props || j == 32) {
+            errno = ENOENT;
+            return -1;
         }
+        out[i] = values[j];
     }
-    if (!fifo_ready)
-        fprintf(stderr, "FAIL: FIFO setup stage=%d errno=%d\n", fifo_stage, errno);
-    long disable_result = -1, enable_result = -1;
-    int policy_restored = 0;
-    if (fifo_ready) {
-        struct drm_mode_crtc disabled = { .crtc_id = crtc_id };
-        disable_result = syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_SETCRTC, &disabled);
-        enable_result = syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_SETCRTC, enabled);
-        policy_restored = syscall(SYS_sched_setscheduler, 0, saved_policy, &saved_param) == 0;
-    } else {
-        kill(waiter, SIGKILL);
-    }
-    CHECK(fifo_ready && policy_restored, "keep switcher at FIFO priority through both ioctls");
-    if (fifo_ready) {
-        CHECK(disable_result == 0, "disable CRTC before immediate re-enable");
-        CHECK(enable_result == 0, "immediately re-enable CRTC");
-    }
-    int status;
-    CHECK(waitpid(waiter, &status, 0) == waiter && blocked &&
-          WIFEXITED(status) && WEXITSTATUS(status) == 0,
-          "WAIT_VBLANK remains pending after an unobserved disable/re-enable");
-    CHECK(sched_setaffinity(0, sizeof(saved_affinity), &saved_affinity) == 0,
-          "restore affinity after quick re-enable test");
+    return 0;
 }
 
 int main(void)
 {
     TEST_START("drm-modeset");
 
-    int fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC | O_NONBLOCK);
-    CHECK(fd >= 0, "open /dev/dri/card0");
-    if (fd < 0) {
-        TEST_DONE();
-    }
+    int render_seq = -1, other = -1, other_disable = -1, render = -1;
+    int ready_pipe[2] = { -1, -1 };
+    pid_t waiter = -1;
+    void *guard = MAP_FAILED;
+    uint32_t handle = 0, xrgb_fb_id = 0, argb_fb_id = 0, flip_fb_id = 0, blob_id = 0;
+    uint32_t render_handle = 0;
+    int scanout_touched = 0, lastclose_attempted = 0, reopen_attempted = 0;
 
-    struct drm_set_client_cap client_cap = {
+    int fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC | O_NONBLOCK);
+    REQUIRE(fd >= 0, "open /dev/dri/card0");
+
+    const struct drm_set_client_cap universal_cap = {
         .capability = DRM_CLIENT_CAP_UNIVERSAL_PLANES,
         .value = 1,
     };
-    CHECK_RET(ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &client_cap), 0,
-              "SET_CLIENT_CAP UNIVERSAL_PLANES before plane enumeration");
-    client_cap.capability = DRM_CLIENT_CAP_ATOMIC;
-    CHECK_RET(ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &client_cap), 0,
-              "SET_CLIENT_CAP ATOMIC before atomic KMS use");
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &universal_cap),
+                 "SET_CLIENT_CAP UNIVERSAL_PLANES before plane enumeration");
+    /* Universal planes expose the cursor before atomic clients opt in to
+     * hotspot handling. Compare both views so a missing opt-in cannot skip
+     * the actual cursor ioctls on a capable device. */
+    struct drm_mode_get_plane_res universal = {0};
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &universal),
+              "probe universal planes before atomic mode");
+    struct drm_set_client_cap hotspot_cap = {
+        .capability = DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT, .value = 1,
+    };
+    CHECK_ERR(ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &hotspot_cap),
+              universal.count_planes == 2 ? EINVAL : EOPNOTSUPP,
+              "cursor hotspots require an atomic client and a capable device");
+    const struct drm_set_client_cap atomic_cap = {
+        .capability = DRM_CLIENT_CAP_ATOMIC, .value = 1,
+    };
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &atomic_cap),
+                 "SET_CLIENT_CAP ATOMIC before atomic KMS use");
+
+    if (universal.count_planes == 2) {
+        hotspot_cap.value = 2;
+        CHECK_ERR(ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &hotspot_cap), EINVAL,
+                  "hotspot opt-in accepts only boolean values");
+        hotspot_cap.value = 1;
+    }
+    int hotspot = ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &hotspot_cap);
+    if (universal.count_planes == 2) {
+        CHECK_RET(hotspot, 0, "enable virtual cursor hotspots");
+    } else {
+        CHECK(hotspot == -1 && errno == EOPNOTSUPP, "no virtual cursor on this device");
+    }
 
     /* --- plane enumeration --- */
     struct drm_mode_get_plane_res pres = {0};
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pres), 0,
-              "GETPLANERESOURCES probe");
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pres), "GETPLANERESOURCES probe");
     /* This virtio-gpu configuration has a primary plane, and may add a cursor
      * plane; don't assume IDs or enumeration order are stable. */
-    CHECK(pres.count_planes >= 1 && pres.count_planes <= 2,
-          "plane count in [1, 2]");
+    REQUIRE(pres.count_planes >= 1 && pres.count_planes <= 2 &&
+              pres.count_planes == universal.count_planes,
+          "atomic and universal clients see the same planes after opt-in");
     uint32_t plane_ids[2] = {0};
     pres.plane_id_ptr = (uint64_t)(uintptr_t)plane_ids;
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pres), 0,
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pres),
               "GETPLANERESOURCES fetch");
-    uint32_t primary_plane_id = 0;
+    uint32_t primary_plane_id = 0, cursor_plane_id = 0;
     for (uint32_t i = 0; i < pres.count_planes && i < 2; i++) {
-        if (is_primary_plane(fd, plane_ids[i])) {
-            primary_plane_id = plane_ids[i];
-            break;
-        }
+        uint32_t id = plane_ids[i];
+        uint32_t type = find_object_property(fd, id, DRM_MODE_OBJECT_PLANE, "type");
+        uint64_t value = object_property_value(fd, id, DRM_MODE_OBJECT_PLANE, type);
+        if (value == DRM_PLANE_TYPE_PRIMARY)
+            primary_plane_id = id;
+        if (value == DRM_PLANE_TYPE_CURSOR)
+            cursor_plane_id = id;
     }
-    CHECK(primary_plane_id != 0, "find primary plane by its KMS type property");
+    REQUIRE(pres.count_planes == 1 || cursor_plane_id != 0, "identify optional cursor plane");
+    REQUIRE(primary_plane_id != 0, "find primary plane by its KMS type property");
     plane_ids[0] = primary_plane_id;
 
     uint32_t formats[64] = {0};
     struct drm_mode_get_plane pl = {0};
     pl.plane_id = plane_ids[0];
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &pl), 0,
-              "GETPLANE primary format probe");
-    CHECK(pl.count_format_types >= 1 && pl.count_format_types <= 64,
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &pl), "GETPLANE primary format probe");
+    REQUIRE(pl.count_format_types >= 1 && pl.count_format_types <= 64,
           "primary plane reports a bounded format list");
     pl.count_format_types = 64;
     pl.format_type_ptr = (uint64_t)(uintptr_t)formats;
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &pl), 0, "GETPLANE primary");
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &pl), "GETPLANE primary");
     CHECK(pl.possible_crtcs == 1, "primary plane possible_crtcs == 0b1");
     int has_xrgb8888 = 0;
     for (uint32_t i = 0; i < pl.count_format_types && i < 64; i++)
@@ -588,8 +654,7 @@ int main(void)
     props.count_props = 32;
     props.props_ptr = (uint64_t)(uintptr_t)prop_ids;
     props.prop_values_ptr = (uint64_t)(uintptr_t)prop_vals;
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &props), 0,
-              "OBJ_GETPROPERTIES on plane");
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &props), "OBJ_GETPROPERTIES on plane");
     CHECK(props.count_props >= 1, "plane reports >=1 prop");
 
     /* 找 type 属性，校验值是 PRIMARY。prop id 不在 stable uapi 中，靠名字匹配。 */
@@ -612,7 +677,7 @@ int main(void)
             src_x_prop_id = prop_ids[i];
         }
     }
-    CHECK(type_prop_id != 0, "plane has 'type' property");
+    REQUIRE(type_prop_id != 0, "plane has 'type' property");
     CHECK(fb_prop_id != 0, "plane has 'FB_ID' property");
     CHECK(plane_crtc_id_prop != 0, "plane has 'CRTC_ID' property");
     CHECK(src_x_prop_id != 0, "plane has 'SRC_X' property");
@@ -621,19 +686,25 @@ int main(void)
     struct drm_property_enum enums[3] = {0};
     struct drm_mode_get_property prop = {0};
     prop.prop_id = type_prop_id;
+    uint64_t type_values[3] = {0};
+    prop.values_ptr = (uint64_t)(uintptr_t)type_values;
+    prop.count_values = 3;
     prop.count_enum_blobs = 3;
     prop.enum_blob_ptr = (uint64_t)(uintptr_t)enums;
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &prop), 0,
-              "GETPROPERTY type");
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &prop), "GETPROPERTY type");
     CHECK((prop.flags & DRM_MODE_PROP_ENUM) != 0, "type prop is ENUM");
-    CHECK(prop.count_enum_blobs == 3, "type prop has 3 enum entries");
+    CHECK(prop.count_values == 3 && prop.count_enum_blobs == 3,
+          "type prop has three value/name pairs");
+    for (unsigned i = 0; i < 3; ++i) {
+        CHECK(type_values[i] == i && enums[i].value == type_values[i],
+              "plane types retain the advertised order in both arrays");
+    }
     CHECK(strcmp(enums[1].name, "Primary") == 0,
           "type enum[1].name == 'Primary'");
 
     /* --- prep a scanout fb so PAGE_FLIP has a target --- */
     struct drm_mode_card_res res = {0};
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res), 0,
-              "GETRESOURCES probe");
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res), "GETRESOURCES probe");
     /* Counts are input capacities on each call, not just probe results. */
     res.count_fbs = 0;
     res.count_encoders = 0;
@@ -642,68 +713,131 @@ int main(void)
     uint32_t crtc_ids[1] = {0}, conn_ids[1] = {0};
     res.crtc_id_ptr = (uint64_t)(uintptr_t)crtc_ids;
     res.connector_id_ptr = (uint64_t)(uintptr_t)conn_ids;
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res), 0,
-              "GETRESOURCES");
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res), "GETRESOURCES");
 
+    REQUIRE(res.count_crtcs == 1 && res.count_connectors == 1 &&
+            crtc_ids[0] != 0 && conn_ids[0] != 0, "device exposes the QEMU scanout");
     struct drm_mode_mode_info modes[64] = {0};
+    /* This suite owns an initially idle QEMU scanout. A foreign framebuffer
+     * cannot in general be restored through this file (or across lastclose). */
+    struct drm_mode_crtc initial = { .crtc_id = crtc_ids[0] };
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &initial), "read initial CRTC state");
+    REQUIRE(initial.mode_valid == 0 && initial.fb_id == 0 &&
+            pl.crtc_id == 0 && pl.fb_id == 0, "test owns an idle scanout");
+
     struct drm_mode_get_connector conn = {0};
     conn.connector_id = conn_ids[0];
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn), 0,
-              "GETCONNECTOR probe");
-    CHECK(conn.count_modes > 0 && conn.count_modes <= 64,
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn), "GETCONNECTOR probe");
+    REQUIRE(conn.count_modes > 0 && conn.count_modes <= 64,
           "connector reports a bounded mode list");
     conn.count_props = 0;
     conn.count_encoders = 0;
     conn.count_modes = 64;
     conn.modes_ptr = (uint64_t)(uintptr_t)modes;
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn), 0,
-              "GETCONNECTOR");
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn), "GETCONNECTOR");
     uint32_t connector_crtc_id_prop = find_object_property(
         fd, conn_ids[0], DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID");
-    CHECK(connector_crtc_id_prop != 0,
-          "connector exposes CRTC_ID property for state readback");
+    REQUIRE(connector_crtc_id_prop != 0,
+            "connector exposes CRTC_ID property for state readback");
+    uint32_t mode_prop = find_object_property(fd, crtc_ids[0], DRM_MODE_OBJECT_CRTC,
+                                              "MODE_ID");
+    uint32_t active_prop = find_object_property(fd, crtc_ids[0], DRM_MODE_OBJECT_CRTC,
+                                                "ACTIVE");
+    uint32_t objects[] = { conn_ids[0], crtc_ids[0], plane_ids[0] };
+    const uint32_t object_types[] = {
+        DRM_MODE_OBJECT_CONNECTOR, DRM_MODE_OBJECT_CRTC, DRM_MODE_OBJECT_PLANE,
+    };
+    uint32_t counts[] = { 1, 2, 10 };
+    uint32_t snapshot_props[] = {
+        connector_crtc_id_prop, active_prop, mode_prop,
+        fb_prop_id, plane_crtc_id_prop, src_x_prop_id,
+        0, 0, 0, 0, 0, 0, 0,
+    };
+    const char *const geometry[] = {
+        "SRC_Y", "SRC_W", "SRC_H", "CRTC_X", "CRTC_Y", "CRTC_W", "CRTC_H",
+    };
+    for (unsigned i = 0; i < sizeof(geometry) / sizeof(*geometry); i++)
+        snapshot_props[6 + i] = find_object_property(fd, plane_ids[0],
+                                                    DRM_MODE_OBJECT_PLANE, geometry[i]);
+    for (unsigned i = 0; i < sizeof(snapshot_props) / sizeof(*snapshot_props); i++)
+        REQUIRE(snapshot_props[i] != 0, "scanout snapshot property is discoverable");
+    uint64_t initial_props[sizeof(snapshot_props) / sizeof(*snapshot_props)] = {0};
+    for (unsigned i = 0, offset = 0; i < 3; offset += counts[i++]) {
+        REQUIRE_ZERO(read_properties(fd, objects[i], object_types[i],
+                                     snapshot_props + offset, initial_props + offset,
+                                     counts[i]), "snapshot scanout object properties");
+    }
+    REQUIRE(initial_props[0] == 0, "idle connector is not routed to a CRTC");
+    REQUIRE(initial_props[1] == 0 && initial_props[2] == 0 &&
+            initial_props[3] == 0 && initial_props[4] == 0,
+            "atomic properties agree that CRTC and plane are idle");
+    REQUIRE(conn.count_modes > 0 && conn.count_modes <= 64 &&
+            modes[0].hdisplay > 0 && modes[0].vdisplay > 0,
+            "connector supplies a usable mode");
+
     uint64_t period_ns = modes[0].clock != 0
         ? (uint64_t)modes[0].htotal * modes[0].vtotal * 1000000ULL / modes[0].clock
         : 1000000000ULL / (modes[0].vrefresh ? modes[0].vrefresh : 60);
     CHECK(period_ns > 0, "advertised mode has a valid vblank period");
-    if (period_ns == 0) period_ns = 1;
+    if (period_ns == 0) goto cleanup;
 
     struct drm_mode_create_dumb cdumb = {
         .width = modes[0].hdisplay, .height = modes[0].vdisplay, .bpp = 32,
     };
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &cdumb), 0, "CREATE_DUMB");
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &cdumb), "CREATE_DUMB");
+    handle = cdumb.handle;
+    REQUIRE(handle != 0, "scanout dumb buffer has a valid handle");
     struct drm_mode_fb_cmd2 fb = {
         .width = cdumb.width, .height = cdumb.height,
         .pixel_format = DRM_FORMAT_XRGB8888,
         .handles = { cdumb.handle, 0, 0, 0 },
         .pitches = { cdumb.pitch, 0, 0, 0 },
     };
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &fb), 0, "ADDFB2 XRGB view");
-    uint32_t xrgb_fb_id = fb.fb_id;
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &fb), "ADDFB2 XRGB view");
+    xrgb_fb_id = fb.fb_id;
+    REQUIRE(xrgb_fb_id != 0, "XRGB view has a valid framebuffer ID");
     /* Keep the XRGB view live while using ARGB views of the same allocation. */
     fb.fb_id = 0;
     fb.pixel_format = DRM_FORMAT_ARGB8888;
-    CHECK_RET(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_ADDFB2, &fb), 0,
-              "ADDFB2 ARGB view of the same dumb buffer");
+    REQUIRE_ZERO(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_ADDFB2, &fb), "ADDFB2 ARGB view of the same dumb buffer");
+    REQUIRE(fb.fb_id != xrgb_fb_id, "ARGB and XRGB views have distinct framebuffer IDs");
+    argb_fb_id = fb.fb_id;
+    REQUIRE(argb_fb_id != 0, "ARGB view has a valid framebuffer ID");
     struct drm_mode_crtc setcrtc = {
         .crtc_id = crtc_ids[0], .fb_id = fb.fb_id,
         .mode_valid = 1, .mode = modes[0],
         .set_connectors_ptr = (uint64_t)(uintptr_t)conn_ids,
         .count_connectors = 1,
     };
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &setcrtc), 0, "SETCRTC");
+    /* Even an ioctl that reports failure might have changed hardware state. */
+    scanout_touched = 1;
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &setcrtc), "SETCRTC");
 
+    if (cursor_plane_id)
+        check_cursor(fd, crtc_ids[0], cursor_plane_id);
     check_binding(fd, plane_ids[0], crtc_ids[0], fb.fb_id);
 
     /* A different FB ID is essential: flipping to the original buffer cannot
      * detect stale bindings. Both framebuffers may share the same GEM pages. */
     struct drm_mode_fb_cmd2 next_fb = fb;
     next_fb.fb_id = 0;
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &next_fb), 0, "ADDFB2 ARGB flip target");
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &next_fb), "ADDFB2 ARGB flip target");
+
+    REQUIRE(next_fb.fb_id != argb_fb_id && next_fb.fb_id != xrgb_fb_id,
+            "flip target is a distinct framebuffer");
+    flip_fb_id = next_fb.fb_id;
+    REQUIRE(flip_fb_id != 0, "flip target has a valid framebuffer ID");
+
+    /* The virtual output has no legacy gamma table. A zero-sized read
+     * needs no storage. A write checks support before validating length. */
+    struct drm_mode_crtc_lut lut = { .crtc_id = crtc_ids[0] };
+    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETGAMMA, &lut), 0, "empty gamma read");
+    lut.gamma_size = 1;
+    CHECK_ERR(ioctl(fd, DRM_IOCTL_MODE_GETGAMMA, &lut), EINVAL, "wrong gamma length");
+    CHECK_ERR(ioctl(fd, DRM_IOCTL_MODE_SETGAMMA, &lut), ENOSYS, "no legacy gamma support");
 
     struct drm_crtc_get_sequence before_flip = { .crtc_id = crtc_ids[0] };
-    CHECK_RET(ioctl(fd, DRM_IOCTL_CRTC_GET_SEQUENCE, &before_flip), 0,
-              "GET_SEQUENCE before flip");
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_CRTC_GET_SEQUENCE, &before_flip), "GET_SEQUENCE before flip");
 
     /* --- page flip with event --- */
     struct drm_mode_crtc_page_flip flip = {
@@ -719,17 +853,16 @@ int main(void)
     unsupported_flip.reserved = 1;
     CHECK_ERR(ioctl(fd, DRM_IOCTL_MODE_PAGE_FLIP, &unsupported_flip), EINVAL,
               "PAGE_FLIP rejects nonzero reserved field");
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_PAGE_FLIP, &flip), 0,
-              "PAGE_FLIP (with event)");
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_PAGE_FLIP, &flip), "PAGE_FLIP (with event)");
     check_binding(fd, plane_ids[0], crtc_ids[0], next_fb.fb_id);
 
     struct pollfd pfd = { .fd = fd, .events = POLLIN };
     int pr = poll(&pfd, 1, 2000);
-    CHECK(pr == 1 && (pfd.revents & POLLIN), "poll returns POLLIN");
+    REQUIRE(pr == 1 && (pfd.revents & POLLIN), "poll returns POLLIN");
 
     struct drm_event_vblank ev = {0};
     ssize_t n = read(fd, &ev, sizeof(ev));
-    CHECK(n == (ssize_t)sizeof(ev), "read returns full drm_event_vblank");
+    REQUIRE(n == (ssize_t)sizeof(ev), "read returns full drm_event_vblank");
     CHECK(ev.base.type == DRM_EVENT_FLIP_COMPLETE,
           "event type == FLIP_COMPLETE");
     CHECK(ev.base.length == sizeof(ev), "event length == sizeof(event)");
@@ -751,12 +884,10 @@ int main(void)
     CHECK(wv2.reply.sequence >= seq1, "vblank seq >= flip seq");
 
     /* --- CRTC_GET_SEQUENCE：active 报告 + 序列号推进率 --- */
-    struct timespec t1_lo = {0}, t1_hi = {0};
+    uint64_t t1_lo_ns, t1_hi_ns, t2_lo_ns, t2_hi_ns;
     struct drm_crtc_get_sequence gseq1 = { .crtc_id = crtc_ids[0] };
-    clock_gettime(CLOCK_MONOTONIC, &t1_lo);
-    CHECK_RET(ioctl(fd, DRM_IOCTL_CRTC_GET_SEQUENCE, &gseq1), 0,
-              "CRTC_GET_SEQUENCE works");
-    clock_gettime(CLOCK_MONOTONIC, &t1_hi);
+    REQUIRE_ZERO(sample_sequence(fd, &gseq1, &t1_lo_ns, &t1_hi_ns),
+                 "CRTC_GET_SEQUENCE works");
     CHECK(gseq1.active == 1, "GET_SEQUENCE active == 1 after SETCRTC");
     CHECK(gseq1.sequence_ns > 0, "GET_SEQUENCE timestamp positive");
     CHECK(gseq1.sequence >= seq1, "GET_SEQUENCE sequence >= flip seq");
@@ -772,23 +903,50 @@ int main(void)
     CHECK(expected_edge_ns >= flip_edge_ns && expected_edge_ns - flip_edge_ns < 1000,
           "flip timestamp identifies its sequence's vblank edge");
 
-    usleep(120000); /* 至少推进多个 vblank 周期，按实测单调时钟校验速率 */
-    struct timespec t2_lo = {0}, t2_hi = {0};
+    /* Wait for frame progress, then check the rate against an independent clock.
+     * The poll timeout only bounds a stalled display. */
+    const uint64_t frames = 8;
+    struct drm_crtc_queue_sequence qseq = {
+        .crtc_id = crtc_ids[0],
+        .flags = DRM_CRTC_SEQUENCE_RELATIVE,
+        .sequence = frames,
+        .user_data = 0xfeedfacefeedfaceULL,
+    };
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_CRTC_QUEUE_SEQUENCE, &qseq),
+                 "QUEUE_SEQUENCE accepts relative target");
+    CHECK(qseq.sequence >= gseq1.sequence + frames,
+          "relative QUEUE_SEQUENCE returns an absolute target");
+    struct pollfd qpfd = { .fd = fd, .events = POLLIN };
+    pr = poll(&qpfd, 1, 1000);
+    REQUIRE(pr == 1 && (qpfd.revents & POLLIN), "poll wakes for queued sequence event");
+    struct drm_event_crtc_sequence seq_ev = {0};
+    n = read(fd, &seq_ev, sizeof(seq_ev));
+    REQUIRE(n == (ssize_t)sizeof(seq_ev), "read returns drm_event_crtc_sequence");
+    CHECK(seq_ev.base.type == DRM_EVENT_CRTC_SEQUENCE,
+          "event type == CRTC_SEQUENCE");
+    CHECK(seq_ev.base.length == sizeof(seq_ev),
+          "crtc_sequence event length == sizeof(struct)");
+    CHECK((uint64_t)seq_ev.user_data == 0xfeedfacefeedfaceULL,
+          "sequence event user_data round-trips");
+    CHECK(seq_ev.sequence >= qseq.sequence,
+          "sequence event fired at or after target");
+
     struct drm_crtc_get_sequence gseq2 = { .crtc_id = crtc_ids[0] };
-    clock_gettime(CLOCK_MONOTONIC, &t2_lo);
-    CHECK_RET(ioctl(fd, DRM_IOCTL_CRTC_GET_SEQUENCE, &gseq2), 0,
-              "CRTC_GET_SEQUENCE second query");
-    clock_gettime(CLOCK_MONOTONIC, &t2_hi);
+    REQUIRE_ZERO(sample_sequence(fd, &gseq2, &t2_lo_ns, &t2_hi_ns),
+                 "CRTC_GET_SEQUENCE second query");
+    CHECK(seq_ev.tv_ns >= gseq1.sequence_ns && seq_ev.tv_ns <= gseq2.sequence_ns,
+          "sequence event timestamp monotonic");
+    REQUIRE(gseq2.sequence >= seq_ev.sequence && gseq2.sequence >= gseq1.sequence,
+            "GET_SEQUENCE covers the delivered event");
     uint64_t seq_delta = gseq2.sequence - gseq1.sequence;
-    uint64_t t1_lo_ns = (uint64_t)t1_lo.tv_sec * 1000000000ULL + (uint64_t)t1_lo.tv_nsec;
-    uint64_t t1_hi_ns = (uint64_t)t1_hi.tv_sec * 1000000000ULL + (uint64_t)t1_hi.tv_nsec;
-    uint64_t t2_lo_ns = (uint64_t)t2_lo.tv_sec * 1000000000ULL + (uint64_t)t2_lo.tv_nsec;
-    uint64_t t2_hi_ns = (uint64_t)t2_hi.tv_sec * 1000000000ULL + (uint64_t)t2_hi.tv_nsec;
     uint64_t min_elapsed_ns = t2_lo_ns > t1_hi_ns ? t2_lo_ns - t1_hi_ns : 0;
     uint64_t max_elapsed_ns = t2_hi_ns > t1_lo_ns ? t2_hi_ns - t1_lo_ns : 0;
     uint64_t min_expected = min_elapsed_ns / period_ns;
     uint64_t max_expected = max_elapsed_ns / period_ns;
-    CHECK(seq_delta >= 2 &&
+    printf("  INFO | measured frames=%llu expected=%llu..%llu period_ns=%llu\n",
+           (unsigned long long)seq_delta, (unsigned long long)min_expected,
+           (unsigned long long)max_expected, (unsigned long long)period_ns);
+    CHECK(seq_delta >= frames &&
               seq_delta + 2 >= min_expected &&
               seq_delta <= max_expected + 2,
           "sequence advances at the advertised mode rate for measured elapsed time");
@@ -806,35 +964,8 @@ int main(void)
     CHECK_ERR(ioctl(fd, DRM_IOCTL_CRTC_GET_SEQUENCE, &gseq_bad), ENOENT,
               "GET_SEQUENCE rejects unknown crtc");
 
-    /* --- CRTC_QUEUE_SEQUENCE：相对目标两个周期后投递事件 --- */
-    struct drm_crtc_queue_sequence qseq = {
-        .crtc_id = crtc_ids[0],
-        .flags = DRM_CRTC_SEQUENCE_RELATIVE,
-        .sequence = 2,
-        .user_data = 0xfeedfacefeedfaceULL,
-    };
-    CHECK_RET(ioctl(fd, DRM_IOCTL_CRTC_QUEUE_SEQUENCE, &qseq), 0,
-              "QUEUE_SEQUENCE accepts relative target");
-    CHECK(qseq.sequence >= gseq2.sequence + 2,
-          "relative QUEUE_SEQUENCE returns an absolute target");
-    struct pollfd qpfd = { .fd = fd, .events = POLLIN };
-    pr = poll(&qpfd, 1, 1000);
-    CHECK(pr == 1, "poll wakes for queued sequence event");
-    struct drm_event_crtc_sequence seq_ev = {0};
-    n = read(fd, &seq_ev, sizeof(seq_ev));
-    CHECK(n == (ssize_t)sizeof(seq_ev), "read returns drm_event_crtc_sequence");
-    CHECK(seq_ev.base.type == DRM_EVENT_CRTC_SEQUENCE,
-          "event type == CRTC_SEQUENCE");
-    CHECK(seq_ev.base.length == sizeof(seq_ev),
-          "crtc_sequence event length == sizeof(struct)");
-    CHECK((uint64_t)seq_ev.user_data == 0xfeedfacefeedfaceULL,
-          "sequence event user_data round-trips");
-    CHECK(seq_ev.sequence >= qseq.sequence,
-          "sequence event fired at or after target");
-    CHECK(seq_ev.tv_ns >= gseq2.sequence_ns, "sequence event timestamp monotonic");
-
-    int render_seq = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
-    CHECK(render_seq >= 0, "open render node for sequence permissions");
+    render_seq = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+    REQUIRE(render_seq >= 0, "open render node for sequence permissions");
     struct drm_crtc_get_sequence render_get = { .crtc_id = crtc_ids[0] };
     CHECK_ERR(ioctl(render_seq, DRM_IOCTL_CRTC_GET_SEQUENCE, &render_get), EACCES,
               "render node rejects GET_SEQUENCE");
@@ -853,9 +984,15 @@ int main(void)
     CHECK_ERR(ioctl(render_seq, DRM_IOCTL_MODE_SETCRTC, &render_crtc), EACCES,
               "render node cannot change the scanout");
     struct drm_mode_create_dumb render_dumb = { .width = 1, .height = 1, .bpp = 32 };
-    CHECK_ERR(ioctl(render_seq, DRM_IOCTL_MODE_CREATE_DUMB, &render_dumb), EACCES,
-              "render node rejects KMS buffer creation");
-    close(render_seq);
+    errno = 0;
+    int render_create = ioctl(render_seq, DRM_IOCTL_MODE_CREATE_DUMB, &render_dumb);
+    if (render_create == 0)
+        render_handle = render_dumb.handle;
+    REQUIRE(render_create == -1 && errno == EACCES, "render node rejects KMS buffer creation");
+    int render_seq_close = close_owned(&render_seq);
+    CHECK_CLEANUP(render_seq_close == 0, "close render sequence probe");
+    if (render_seq_close != 0)
+        goto cleanup;
 
     /* --- QUEUE_SEQUENCE 错误路径 --- */
     struct drm_crtc_queue_sequence bad_flags = {
@@ -890,14 +1027,13 @@ int main(void)
     CHECK(vev.crtc_id == crtc_ids[0], "vblank event crtc_id matches");
 
     /* Each fresh open owns its event space; close cancels unexpired events. */
-    int other = open("/dev/dri/card0", O_RDWR | O_CLOEXEC | O_NONBLOCK);
-    CHECK(other >= 0, "open independent card0 file");
+    other = open("/dev/dri/card0", O_RDWR | O_CLOEXEC | O_NONBLOCK);
+    REQUIRE(other >= 0, "open independent card0 file");
     struct drm_crtc_queue_sequence immediate = {
         .crtc_id = crtc_ids[0], .flags = DRM_CRTC_SEQUENCE_RELATIVE,
         .user_data = 0xace0, .sequence = 0,
     };
-    CHECK_RET(queue_immediate_sequence(other, crtc_ids[0], 0xace0), 0,
-              "queue immediate event on other open");
+    REQUIRE_ZERO(queue_immediate_sequence(other, crtc_ids[0], 0xace0), "queue immediate event on other open");
     CHECK_ERR(read(fd, buf, sizeof(buf)), EAGAIN, "other open's event is isolated");
     n = read(other, &seq_ev, sizeof(seq_ev));
     CHECK(n == (ssize_t)sizeof(seq_ev) && seq_ev.user_data == 0xace0,
@@ -907,8 +1043,7 @@ int main(void)
             .crtc_id = crtc_ids[0], .flags = DRM_CRTC_SEQUENCE_RELATIVE,
             .sequence = 100000, .user_data = i,
         };
-        CHECK_RET(ioctl(other, DRM_IOCTL_CRTC_QUEUE_SEQUENCE, &future), 0,
-                  "reserve future event space");
+        REQUIRE_ZERO(ioctl(other, DRM_IOCTL_CRTC_QUEUE_SEQUENCE, &future), "reserve future event space");
         if (i == 0) {
             struct pollfd future_pfd = { .fd = other, .events = POLLIN };
             CHECK(poll(&future_pfd, 1, 0) == 0,
@@ -917,7 +1052,10 @@ int main(void)
     }
     CHECK_ERR(ioctl(other, DRM_IOCTL_CRTC_QUEUE_SEQUENCE, &immediate), ENOMEM,
               "ready and future events share a per-open budget");
-    close(other);
+    int other_close = close_owned(&other);
+    CHECK_CLEANUP(other_close == 0, "close independent event file");
+    if (other_close != 0)
+        goto cleanup;
     struct pollfd isolated = { .fd = fd, .events = POLLIN };
     CHECK(poll(&isolated, 1, 100) == 0, "closing other open cancels its events");
 
@@ -925,8 +1063,8 @@ int main(void)
               "queue first immediate event for partial read");
     CHECK_RET(queue_immediate_sequence(fd, crtc_ids[0], 0xface02), 0,
               "queue second immediate event for partial read");
-    void *guard = mmap(NULL, sizeof(seq_ev), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    CHECK(guard != MAP_FAILED, "map inaccessible destination for partial read");
+    guard = mmap(NULL, sizeof(seq_ev), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    REQUIRE(guard != MAP_FAILED, "map inaccessible destination for partial read");
     if (guard != MAP_FAILED) {
         struct drm_event_crtc_sequence first_read = {0}, second_read = {0};
         struct iovec read_iov[2] = {
@@ -939,7 +1077,11 @@ int main(void)
         n = syscall(SYS_read, fd, &second_read, sizeof(second_read));
         CHECK(n == (ssize_t)sizeof(second_read) && second_read.user_data == 0xface02,
               "partial read leaves the faulted event queued");
-        munmap(guard, sizeof(seq_ev));
+        int unmapped = munmap(guard, sizeof(seq_ev));
+        CHECK_CLEANUP(unmapped == 0, "unmap partial read guard");
+        if (unmapped != 0)
+            goto cleanup;
+        guard = MAP_FAILED;
     }
 
     /* --- 相对阻塞等待按周期睡眠 --- */
@@ -1037,7 +1179,8 @@ int main(void)
     CHECK(reply_timestamp_valid && edge_matches_sequence,
           "relative WAIT_VBLANK reply timestamp matches its sequence edge");
 
-    check_vblank_signal_interrupt(fd);
+    if (!check_vblank_signal_interrupt(fd))
+        goto cleanup;
 
     /* --- 队列再次清空 --- */
     CHECK_ERR(read(fd, buf, sizeof(buf)), EAGAIN, "event queue drained");
@@ -1054,8 +1197,7 @@ int main(void)
         .props_ptr = (uint64_t)(uintptr_t)plane_state_props,
         .prop_values_ptr = (uint64_t)(uintptr_t)plane_state_values,
     };
-    CHECK_RET(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_ATOMIC, &detach_fb), 0,
-              "atomic disable primary plane while CRTC stays active");
+    REQUIRE_ZERO(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_ATOMIC, &detach_fb), "atomic disable primary plane while CRTC stays active");
     struct drm_mode_get_plane disabled_plane = { .plane_id = plane_ids[0] };
     CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &disabled_plane), 0,
               "GETPLANE after primary plane disable");
@@ -1089,8 +1231,7 @@ int main(void)
           "unbound CRTC sequence event is readable");
     plane_state_values[0] = next_fb.fb_id;
     plane_state_values[1] = crtc_ids[0];
-    CHECK_RET(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_ATOMIC, &detach_fb), 0,
-              "atomic restore primary FB");
+    REQUIRE_ZERO(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_ATOMIC, &detach_fb), "atomic restore primary FB");
     check_binding(fd, plane_ids[0], crtc_ids[0], next_fb.fb_id);
 
     /* GETCRTC returns CRTC mode/framebuffer only. Connector attachment is
@@ -1137,7 +1278,8 @@ int main(void)
               "disable CRTC rejects connectors");
     check_binding(fd, plane_ids[0], crtc_ids[0], next_fb.fb_id);
 
-    check_vblank_timeout(fd);
+    if (!check_vblank_timeout(fd))
+        goto cleanup;
     struct drm_crtc_get_sequence before_disable = { .crtc_id = crtc_ids[0] };
     CHECK_RET(ioctl(fd, DRM_IOCTL_CRTC_GET_SEQUENCE, &before_disable), 0,
               "query sequence before disable");
@@ -1147,36 +1289,40 @@ int main(void)
     };
     CHECK_RET(ioctl(fd, DRM_IOCTL_CRTC_QUEUE_SEQUENCE, &suspended), 0,
               "queue event before disabling CRTC");
-    int other_disable = open("/dev/dri/card0", O_RDWR | O_CLOEXEC | O_NONBLOCK);
-    CHECK(other_disable >= 0, "open independent file for disable event");
+    other_disable = open("/dev/dri/card0", O_RDWR | O_CLOEXEC | O_NONBLOCK);
+    REQUIRE(other_disable >= 0, "open independent file for disable event");
     union drm_wait_vblank other_pending = {0};
     other_pending.req.type = _DRM_VBLANK_RELATIVE | _DRM_VBLANK_EVENT;
     other_pending.req.sequence = 100000;
     other_pending.req.signal = 0xadd00fe;
-    CHECK_RET(syscall(SYS_ioctl, other_disable, DRM_IOCTL_WAIT_VBLANK, &other_pending), 0,
-              "queue vblank event on independent file");
-    int ready_pipe[2];
-    CHECK(pipe(ready_pipe) == 0, "create disable waiter synchronization pipe");
-    pid_t waiter = fork();
-    CHECK(waiter >= 0, "fork waiter for concurrent CRTC disable");
+    REQUIRE_ZERO(syscall(SYS_ioctl, other_disable, DRM_IOCTL_WAIT_VBLANK, &other_pending), "queue vblank event on independent file");
+    REQUIRE_ZERO(pipe(ready_pipe), "create disable waiter synchronization pipe");
+    waiter = fork();
+    REQUIRE(waiter >= 0, "fork waiter for concurrent CRTC disable");
     if (waiter == 0) {
         close(ready_pipe[0]);
-        _exit(vblank_wait_child(fd, crtc_ids[0], ready_pipe[1], 1));
+        _exit(vblank_wait_child(fd, crtc_ids[0], ready_pipe[1]));
     }
-    close(ready_pipe[1]);
+    int closed_write = close_owned(&ready_pipe[1]);
+    CHECK_CLEANUP(closed_write == 0, "close parent disable waiter pipe writer");
+    if (closed_write != 0)
+        goto cleanup;
     char ready;
     int blocked = read(ready_pipe[0], &ready, 1) == 1 && ready == 'R' &&
                   wait_for_vblank_sleep(waiter) == 0;
-    CHECK(blocked, "WAIT_VBLANK is blocked before CRTC disable");
+    REQUIRE(blocked, "WAIT_VBLANK is blocked before CRTC disable");
     struct drm_mode_crtc disable = { .crtc_id = crtc_ids[0] };
-    CHECK_RET(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_SETCRTC, &disable), 0, "disable CRTC");
+    REQUIRE_ZERO(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_SETCRTC, &disable), "disable CRTC");
     int wait_status;
-    CHECK(waitpid(waiter, &wait_status, 0) == waiter && WIFEXITED(wait_status) &&
-          WEXITSTATUS(wait_status) == 0,
-          "concurrent disable completes WAIT_VBLANK with frozen sequence");
+    pid_t waited = reap_waiter(waiter, &wait_status);
+    int reaped = waited == waiter;
+    if (reaped || errno == ECHILD)
+        waiter = -1;
+    REQUIRE(reaped && WIFEXITED(wait_status) && WEXITSTATUS(wait_status) == 0,
+            "concurrent disable completes WAIT_VBLANK with frozen sequence");
     struct drm_wait_vblank_reply completed_wait = {0};
     ssize_t completed_wait_bytes = read(ready_pipe[0], &completed_wait, sizeof(completed_wait));
-    close(ready_pipe[0]);
+    CHECK_CLEANUP(close_owned(&ready_pipe[0]) == 0, "close disable waiter pipe reader");
     check_binding(fd, plane_ids[0], crtc_ids[0], 0);
     struct drm_mode_crtc disabled_crtc = { .crtc_id = crtc_ids[0] };
     CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &disabled_crtc), 0,
@@ -1210,7 +1356,10 @@ int main(void)
           resumed_event.tv_ns - ((int64_t)other_event.tv_sec * 1000000000LL +
           (int64_t)other_event.tv_usec * 1000) < 1000,
           "both disabled events describe the same frozen edge");
-    close(other_disable);
+    int other_disable_close = close_owned(&other_disable);
+    CHECK_CLEANUP(other_disable_close == 0, "close independent disable event file");
+    if (other_disable_close != 0)
+        goto cleanup;
     uint32_t plane = plane_ids[0], count = 1;
     uint64_t src_x = 1;
     struct drm_mode_atomic plane_only = {
@@ -1220,19 +1369,20 @@ int main(void)
         .props_ptr = (uint64_t)(uintptr_t)&src_x_prop_id,
         .prop_values_ptr = (uint64_t)(uintptr_t)&src_x,
     };
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &plane_only), 0,
-              "inactive plane property update");
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &plane_only), "inactive plane property update");
     struct drm_crtc_get_sequence inactive = { .crtc_id = crtc_ids[0] };
     CHECK_ERR(ioctl(fd, DRM_IOCTL_CRTC_GET_SEQUENCE, &inactive), EINVAL,
               "plane-only update does not activate CRTC");
     setcrtc.fb_id = next_fb.fb_id;
     struct timespec reenable_start, reenable_end;
-    clock_gettime(CLOCK_MONOTONIC, &reenable_start);
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &setcrtc), 0, "re-enable CRTC");
+    REQUIRE_ZERO(clock_gettime(CLOCK_MONOTONIC, &reenable_start),
+                 "read clock before re-enable measurement");
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &setcrtc), "re-enable CRTC");
     struct drm_crtc_get_sequence after_enable = { .crtc_id = crtc_ids[0] };
     CHECK_RET(ioctl(fd, DRM_IOCTL_CRTC_GET_SEQUENCE, &after_enable), 0,
               "query sequence after re-enable");
-    clock_gettime(CLOCK_MONOTONIC, &reenable_end);
+    REQUIRE_ZERO(clock_gettime(CLOCK_MONOTONIC, &reenable_end),
+                 "read clock after re-enable measurement");
     uint64_t reenabled_ns = (uint64_t)(reenable_end.tv_sec - reenable_start.tv_sec)
                             * 1000000000ULL + reenable_end.tv_nsec - reenable_start.tv_nsec;
     CHECK(after_enable.sequence >= resumed_event.sequence &&
@@ -1248,12 +1398,10 @@ int main(void)
           (int64_t)(resumed_event.sequence - before_disable.sequence) * (int64_t)period_ns,
           "disabled event timestamp identifies the frozen edge");
 
-    check_vblank_disable_reenable(fd, crtc_ids[0], &setcrtc);
-    check_binding(fd, plane_ids[0], crtc_ids[0], next_fb.fb_id);
-
     /* --- RMFB detaches the removed FB while the active CRTC remains enabled --- */
     uint32_t old_fb_id = next_fb.fb_id;
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_RMFB, &old_fb_id), 0, "RMFB");
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_RMFB, &flip_fb_id), "RMFB");
+    flip_fb_id = 0;
     /* Linux atomic_remove_fb first detaches planes; this backend accepts an
      * active CRTC without a primary FB, so removal need not disable the CRTC
      * or detach its connector. */
@@ -1281,8 +1429,11 @@ int main(void)
     CHECK_ERR(ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &bad_fb), ENOENT,
               "SETCRTC rejects nonexistent fb_id");
 
-    CHECK_RET(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_RMFB, &xrgb_fb_id), 0,
-              "release the independent XRGB view");
+    int xrgb_removed = syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_RMFB, &xrgb_fb_id);
+    CHECK_CLEANUP(xrgb_removed == 0, "release the independent XRGB view");
+    if (xrgb_removed != 0)
+        goto cleanup;
+    xrgb_fb_id = 0;
 
     /* Linux lastclose restores an in-kernel DRM client when one exists, but
      * does not promise to reset user KMS state on drivers without such a client. */
@@ -1290,25 +1441,9 @@ int main(void)
         .data = (uint64_t)(uintptr_t)&modes[0],
         .length = sizeof(modes[0]),
     };
-    CHECK_RET(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_CREATEPROPBLOB, &mode_blob), 0,
-              "CREATEPROPBLOB for unbound mode");
-    uint32_t crtc_prop_ids[32] = {0};
-    uint64_t crtc_prop_vals[32] = {0};
-    struct drm_mode_obj_get_properties crtc_props = {
-        .obj_id = crtc_ids[0], .obj_type = DRM_MODE_OBJECT_CRTC,
-        .count_props = 32,
-        .props_ptr = (uint64_t)(uintptr_t)crtc_prop_ids,
-        .prop_values_ptr = (uint64_t)(uintptr_t)crtc_prop_vals,
-    };
-    CHECK_RET(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &crtc_props), 0,
-              "OBJ_GETPROPERTIES on CRTC");
-    uint32_t mode_prop = 0;
-    for (uint32_t i = 0; i < crtc_props.count_props && i < 32; i++) {
-        struct drm_mode_get_property probe = { .prop_id = crtc_prop_ids[i] };
-        if (syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_GETPROPERTY, &probe) == 0 &&
-            strcmp(probe.name, "MODE_ID") == 0)
-            mode_prop = crtc_prop_ids[i];
-    }
+    REQUIRE_ZERO(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_CREATEPROPBLOB, &mode_blob), "CREATEPROPBLOB for unbound mode");
+    blob_id = mode_blob.blob_id;
+    REQUIRE(blob_id != 0, "unbound CRTC mode has a valid blob ID");
     CHECK(mode_prop != 0, "CRTC has 'MODE_ID' property");
     uint32_t crtc_obj = crtc_ids[0], crtc_count = 1;
     uint64_t mode_value = mode_blob.blob_id;
@@ -1320,23 +1455,130 @@ int main(void)
         .props_ptr = (uint64_t)(uintptr_t)&mode_prop,
         .prop_values_ptr = (uint64_t)(uintptr_t)&mode_value,
     };
-    CHECK_RET(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_ATOMIC, &unbound_mode), 0,
-              "commit unbound CRTC mode");
+    REQUIRE_ZERO(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_ATOMIC, &unbound_mode), "commit unbound CRTC mode");
     struct drm_mode_crtc before_close = { .crtc_id = crtc_ids[0] };
-    CHECK_RET(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_GETCRTC, &before_close), 0,
-              "GETCRTC before final close");
-    CHECK(before_close.mode_valid == 1 && before_close.fb_id == 0,
+    REQUIRE_ZERO(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_GETCRTC, &before_close), "GETCRTC before final close");
+    REQUIRE(before_close.mode_valid == 1 && before_close.fb_id == 0,
           "unbound mode is committed before close");
-    int render = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
-    CHECK(render >= 0, "render node opens for device-wide lastclose test");
-    close(fd);
-    close(render);
+    render = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+    REQUIRE(render >= 0, "render node opens for device-wide lastclose test");
+    /* Intentionally release the card file's remaining FB, handle and blob
+     * ownership via close, leaving the unbound CRTC mode for lastclose. */
+    lastclose_attempted = 1;
+    int card_closed = close_owned(&fd);
+    CHECK_CLEANUP(card_closed == 0, "close original card0 for lastclose test");
+    argb_fb_id = handle = blob_id = 0;
+    int render_closed = close_owned(&render);
+    CHECK_CLEANUP(render_closed == 0, "close render node to trigger device lastclose");
+    if (card_closed != 0 || render_closed != 0)
+        goto cleanup;
+    reopen_attempted = 1;
     fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC | O_NONBLOCK);
-    CHECK(fd >= 0, "reopen card0 after device lastclose");
+    CHECK_CLEANUP(fd >= 0, "reopen card0 after device lastclose");
+    if (fd < 0)
+        goto cleanup;
     struct drm_mode_crtc after_close = { .crtc_id = crtc_ids[0] };
-    CHECK_RET(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_GETCRTC, &after_close), 0,
-              "GETCRTC after device lastclose");
+    REQUIRE_ZERO(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_GETCRTC, &after_close),
+                 "GETCRTC after device lastclose");
     check_binding(fd, plane_ids[0], crtc_ids[0], after_close.fb_id);
-    close(fd);
+
+cleanup:
+    if (scanout_touched) {
+        /* Lastclose is a behavior under test, never proof of restoration. */
+        if (lastclose_attempted && !reopen_attempted) {
+            fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC | O_NONBLOCK);
+            CHECK_CLEANUP(fd >= 0, "reopen card0 for scanout cleanup");
+        }
+        if (fd >= 0) {
+            if (lastclose_attempted) {
+                struct drm_mode_crtc reset = { .crtc_id = initial.crtc_id };
+                CHECK_CLEANUP(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_SETCRTC, &reset) == 0,
+                              "restore initially disabled CRTC after lastclose test");
+                CHECK_CLEANUP(ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &atomic_cap) == 0,
+                              "re-enable ATOMIC on reopened card0 for scanout cleanup");
+            }
+            struct drm_mode_atomic restore = {
+                .flags = DRM_MODE_ATOMIC_ALLOW_MODESET, .count_objs = 3,
+                .objs_ptr = (uint64_t)(uintptr_t)objects,
+                .count_props_ptr = (uint64_t)(uintptr_t)counts,
+                .props_ptr = (uint64_t)(uintptr_t)snapshot_props,
+                .prop_values_ptr = (uint64_t)(uintptr_t)initial_props,
+            };
+            CHECK_CLEANUP(ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &restore) == 0,
+                          "restore connector, CRTC and primary plane snapshot");
+            const char *const names[] = { "connector", "CRTC", "primary plane" };
+            uint64_t values[10] = {0};
+            for (unsigned i = 0, offset = 0; i < 3; offset += counts[i++]) {
+                char msg[96];
+                snprintf(msg, sizeof(msg), "read back restored %s properties", names[i]);
+                errno = 0;
+                int readback = read_properties(fd, objects[i], object_types[i],
+                                               snapshot_props + offset, values, counts[i]);
+                CHECK_CLEANUP(readback == 0, msg);
+                if (readback == 0) {
+                    snprintf(msg, sizeof(msg), "%s properties match snapshot", names[i]);
+                    errno = 0;
+                    CHECK_CLEANUP(memcmp(values, initial_props + offset,
+                                         counts[i] * sizeof(*values)) == 0, msg);
+                }
+            }
+            struct drm_mode_get_plane plane_back = { .plane_id = plane_ids[0] };
+            struct drm_mode_crtc crtc_back = { .crtc_id = initial.crtc_id };
+            int plane_read = ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &plane_back);
+            CHECK_CLEANUP(plane_read == 0, "GETPLANE after scanout restore");
+            int crtc_read = ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &crtc_back);
+            CHECK_CLEANUP(crtc_read == 0, "GETCRTC after scanout restore");
+            if (plane_read == 0 && crtc_read == 0) {
+                errno = 0;
+                CHECK_CLEANUP(crtc_back.mode_valid == initial.mode_valid &&
+                              crtc_back.fb_id == initial.fb_id &&
+                              plane_back.fb_id == pl.fb_id && plane_back.crtc_id == pl.crtc_id,
+                              "legacy CRTC and plane bindings match the snapshot");
+            }
+        }
+    }
+    if (render >= 0)
+        CHECK_CLEANUP(close_owned(&render) == 0, "close lastclose test render fd");
+    if (waiter > 0) {
+        CHECK_CLEANUP(kill(waiter, SIGKILL) == 0 || errno == ESRCH, "stop disable waiter");
+        pid_t result = reap_waiter(waiter, NULL);
+        CHECK_CLEANUP(result == waiter, "reap disable waiter before closing card0");
+    }
+    if (ready_pipe[1] >= 0)
+        CHECK_CLEANUP(close_owned(&ready_pipe[1]) == 0, "close disable waiter pipe writer");
+    if (ready_pipe[0] >= 0)
+        CHECK_CLEANUP(close_owned(&ready_pipe[0]) == 0, "close disable waiter pipe reader");
+    if (other_disable >= 0)
+        CHECK_CLEANUP(close_owned(&other_disable) == 0, "close independent disable event file");
+    if (guard != MAP_FAILED)
+        CHECK_CLEANUP(munmap(guard, sizeof(struct drm_event_crtc_sequence)) == 0,
+                      "unmap partial read guard");
+    if (other >= 0)
+        CHECK_CLEANUP(close_owned(&other) == 0, "close independent event file");
+    if (render_handle) {
+        struct drm_gem_close gem = { .handle = render_handle };
+        CHECK_CLEANUP(ioctl(render_seq, DRM_IOCTL_GEM_CLOSE, &gem) == 0,
+                      "close unexpected render GEM handle");
+    }
+    if (render_seq >= 0)
+        CHECK_CLEANUP(close_owned(&render_seq) == 0, "close render sequence probe");
+    if (blob_id) {
+        struct drm_mode_destroy_blob blob = { .blob_id = blob_id };
+        CHECK_CLEANUP(ioctl(fd, DRM_IOCTL_MODE_DESTROYPROPBLOB, &blob) == 0,
+                      "destroy unbound CRTC mode blob");
+    }
+    if (flip_fb_id)
+        CHECK_CLEANUP(ioctl(fd, DRM_IOCTL_MODE_RMFB, &flip_fb_id) == 0, "remove flip target FB");
+    if (argb_fb_id)
+        CHECK_CLEANUP(ioctl(fd, DRM_IOCTL_MODE_RMFB, &argb_fb_id) == 0, "remove ARGB view");
+    if (xrgb_fb_id)
+        CHECK_CLEANUP(ioctl(fd, DRM_IOCTL_MODE_RMFB, &xrgb_fb_id) == 0, "remove XRGB view");
+    if (handle) {
+        struct drm_mode_destroy_dumb dumb = { .handle = handle };
+        CHECK_CLEANUP(ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dumb) == 0,
+                      "destroy scanout dumb handle");
+    }
+    if (fd >= 0)
+        CHECK_CLEANUP(close_owned(&fd) == 0, "close card0");
     TEST_DONE();
 }

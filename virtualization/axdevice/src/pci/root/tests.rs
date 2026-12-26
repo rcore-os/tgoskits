@@ -108,6 +108,16 @@ fn absent_functions_read_all_ones_and_ignore_writes() {
 }
 
 #[test]
+fn delayed_config_transaction_is_owned_and_send() {
+    fn assert_send_static<T: Send + 'static>() {}
+
+    // The delayed-config token is resolved by whichever executor commits or
+    // cancels it, so it must neither borrow the root nor retain the root state
+    // lock, an admission lease, or a BDF writer guard.
+    assert_send_static::<PciConfigWriteTransaction>();
+}
+
+#[test]
 fn binding_reservation_releases_command_gate_when_dropped() {
     let (root, endpoint_bdf, _) = root_with_bar();
     let function_id = node("endpoint");

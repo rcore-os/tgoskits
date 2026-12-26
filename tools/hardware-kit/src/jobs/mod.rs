@@ -40,9 +40,7 @@ fn logged(cmd: &mut Command, dir: &Path) -> Result<()> {
 }
 
 fn xtask(ws: &Workspace) -> Result<Command> {
-    let mut cmd = Command::new(
-        std::env::var_os("TG_XTASK").context("请通过 cargo xtask hardware 执行构建或配置查询")?,
-    );
+    let mut cmd = crate::runtime::runner()?;
     cmd.current_dir(&ws.root);
     Ok(cmd)
 }
@@ -50,7 +48,7 @@ fn xtask(ws: &Workspace) -> Result<Command> {
 pub(crate) fn doctor() -> Result<Value> {
     output(Command::new("qemu-system-x86_64").arg("--version"))?;
     let mut service: Value = serde_json::from_str(
-        &output(Command::new("ostool").args(["studio", "--doctor"]))
+        &output(crate::runtime::ostool()?.args(["studio", "--doctor"]))
             .context("请检查配套 ostool CLI 和设备服务")?,
     )?;
     let caps = service["capabilities"].as_array().context("缺少服务能力")?;
@@ -65,7 +63,7 @@ pub(crate) fn doctor() -> Result<Value> {
             "服务缺少能力 {required}"
         );
     }
-    service["version"] = json!(output(Command::new("ostool").arg("--version"))?);
+    service["version"] = json!(output(crate::runtime::ostool()?.arg("--version"))?);
     Ok(service)
 }
 
@@ -224,14 +222,64 @@ pub(crate) fn run(ws: &Workspace, path: &Path, profile: &str) -> Result<Value> {
     Ok(receipt)
 }
 
+// Keep the device observer separate from any browser input lease.
+pub(crate) async fn observe(ws: Workspace) {
+    let mut known = std::collections::HashSet::new();
+    loop {
+        if let Ok(mut dirs) = tokio::fs::read_dir(ws.runs()).await {
+            while let Ok(Some(dir)) = dirs.next_entry().await {
+                let file = dir.path().join("project.launch.receipt.json");
+                if known.contains(&file) || !file.is_file() {
+                    continue;
+                }
+                let Ok(project) = load(dir.path().join("project.json")) else {
+                    continue;
+                };
+                if project["workspace"] != ws.id.to_string() {
+                    continue;
+                }
+                let Ok(job) = load(&file).and_then(|v| Job::from_receipt(&v)) else {
+                    continue;
+                };
+                known.insert(file);
+                tokio::spawn(async move {
+                    loop {
+                        let Ok(cmd) = job.command("inspect") else {
+                            break;
+                        };
+                        let mut cmd = tokio::process::Command::from(cmd);
+                        let output = tokio::time::timeout(
+                            std::time::Duration::from_secs(8),
+                            cmd.kill_on_drop(true).output(),
+                        )
+                        .await;
+                        let Ok(Ok(out)) = output else { break };
+                        let Ok(state) = serde_json::from_slice::<Value>(&out.stdout) else {
+                            break;
+                        };
+                        if state["project"]["workspace"] != project["workspace"]
+                            || state["project"]["run_id"] != project["run_id"]
+                            || !matches!(state["job"]["phase"].as_str(), Some("running" | "queued"))
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(45)).await;
+                    }
+                });
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    }
+}
+
 struct Job(Uuid);
 impl Job {
     fn from_receipt(receipt: &Value) -> Result<Self> {
         Ok(Self(serde_json::from_value(receipt["job_id"].clone())?))
     }
 
-    fn command(&self, action: &str) -> Command {
-        let mut cmd = Command::new("ostool");
+    fn command(&self, action: &str) -> Result<Command> {
+        let mut cmd = crate::runtime::ostool()?;
         cmd.args([
             "job",
             "--server",
@@ -239,18 +287,18 @@ impl Job {
             action,
             &self.0.to_string(),
         ]);
-        cmd
+        Ok(cmd)
     }
 
     fn status(&self) -> Result<Value> {
         Ok(serde_json::from_str(&output(
-            &mut self.command("inspect"),
+            &mut self.command("inspect")?,
         )?)?)
     }
 
     fn frame(&self, dir: &Path) -> Result<()> {
         output(
-            self.command("frame")
+            self.command("frame")?
                 .arg("--output")
                 .arg(dir.join("frame.png")),
         )?;
@@ -259,7 +307,7 @@ impl Job {
 
     fn input(&self, event: Value) -> Result<Value> {
         let mut child = self
-            .command("input")
+            .command("input")?
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;

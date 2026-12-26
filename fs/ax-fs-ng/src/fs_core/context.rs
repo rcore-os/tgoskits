@@ -10,13 +10,13 @@ use core::ops::ControlFlow;
 
 use ax_io::{Read, Write};
 use ax_lazyinit::OnceLock;
-#[cfg(feature = "vfs")]
-use axfs_ng_vfs::MountNamespace;
 use axfs_ng_vfs::{
     DirectoryCursor, DirectoryReadState, Location, Metadata, NodeType, PinnedLocation, VfsError,
     VfsResult,
     path::{Path, PathBuf},
 };
+#[cfg(feature = "vfs")]
+use axfs_ng_vfs::{MountNamespace, MountNamespaceCloneMode, MountOwnerScope};
 
 use super::{
     DefaultLinkResolver, LinkResolver, ResolveFlags,
@@ -302,10 +302,34 @@ impl FsContext {
     /// Rebind this context to a freshly cloned mount namespace.
     #[cfg(feature = "vfs")]
     pub fn unshare_mount_namespace(&mut self) -> VfsResult<()> {
+        self.clone_mount_namespace(None)
+    }
+
+    /// Clones into an explicitly selected ownership and propagation boundary.
+    #[cfg(feature = "vfs")]
+    pub fn unshare_mount_namespace_in(
+        &mut self,
+        mode: MountNamespaceCloneMode,
+        owner: MountOwnerScope,
+    ) -> VfsResult<()> {
+        self.clone_mount_namespace(Some((mode, owner)))
+    }
+
+    #[cfg(feature = "vfs")]
+    fn clone_mount_namespace(
+        &mut self,
+        policy: Option<(MountNamespaceCloneMode, MountOwnerScope)>,
+    ) -> VfsResult<()> {
         let mut paths = self.paths.as_ref().clone();
-        paths.mnt_ns = paths
-            .mnt_ns
-            .clone_with_locations(&mut [&mut paths.root_dir, &mut paths.current_dir])?;
+        let mut locations = [&mut paths.root_dir, &mut paths.current_dir];
+        paths.mnt_ns = match policy {
+            Some((mode, owner)) => {
+                paths
+                    .mnt_ns
+                    .clone_with_locations_in(&mut locations, mode, owner)
+            }
+            None => paths.mnt_ns.clone_with_locations(&mut locations),
+        }?;
         self.paths = Arc::new(paths);
         Ok(())
     }
@@ -482,10 +506,11 @@ impl FsContext {
         path: impl AsRef<Path>,
         flags: ResolveFlags,
         intent: WalkIntent,
+        mode: super::walk::WalkMode,
         resolver: &mut dyn LinkResolver<T>,
         check_search: impl Fn(&Location) -> VfsResult<()>,
     ) -> super::walk::WalkResult<PreparedPath<T>> {
-        PathWalk::new(self, flags, resolver, &check_search)?.prepare(path.as_ref(), intent)
+        PathWalk::new(self, flags, resolver, &check_search)?.prepare(path.as_ref(), intent, mode)
     }
 
     /// Resolves a path while checking each searched directory before traversal.
@@ -543,11 +568,15 @@ impl FsContext {
         if scoped && Self::at_lookup_root(&dir, self.current_dir()) {
             return Ok((dir, Cow::Borrowed(".")));
         }
+        let read = dir.mountpoint().domain().read_namespace();
+        dir.validate_namespace_origin_in(read.access())?;
         if !scoped && Self::at_lookup_root(&dir, self.root_dir()) {
             return Err(VfsError::InvalidInput);
         }
         let parent = dir.parent().ok_or(VfsError::InvalidInput)?;
-        Ok((parent, dir.name().into_owned().into()))
+        let derived = dir.name().into_owned();
+        drop(read);
+        Ok((parent, Cow::Owned(derived)))
     }
 
     /// Resolves a path starting from the current directory and returns its
@@ -654,6 +683,9 @@ impl FsContext {
         let old_root_mp = old_root.mountpoint().clone();
         let new_root_mp = new_root.mountpoint().clone();
         let new_root_loc = PinnedLocation::new(new_root_mp.root_location())?;
+        #[cfg(feature = "vfs")]
+        old_root_mp.pivot_mount_in(&self.paths.mnt_ns, &new_root_mp, &put_old)?;
+        #[cfg(not(feature = "vfs"))]
         old_root_mp.pivot_mount(&new_root_mp, &put_old)?;
         let paths = Arc::make_mut(&mut self.paths);
         paths.root_dir = new_root_loc.clone();

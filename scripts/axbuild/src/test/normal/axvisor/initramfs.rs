@@ -55,7 +55,7 @@ const X86_PCI_MEMORY_APERTURE_START: &str = "0xc0000000";
 const X86_PCI_MEMORY_APERTURE_END: &str = "0xd0000000";
 // Keep the ECAM resource assertion synchronized with the fixed Q35 window in
 // virtualization/axvm/src/arch/x86_64/pci_config.rs.
-const X86_PCI_ECAM_IOMEM_ENTRY: &str = "b0000000-bfffffff : PCI ECAM 0000 [bus 00-ff]";
+const X86_PCI_ECAM_IOMEM_ENTRY: &str = "e0000000-efffffff : PCI ECAM 0000 [bus 00-ff]";
 const INIT_SCRIPT_TEMPLATE: &str = r#"#!/bin/busybox sh
 /bin/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 /bin/busybox mount -t proc proc /proc 2>/dev/null || true

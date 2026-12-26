@@ -42,7 +42,8 @@ cargo arceos qemu --package arceos-httpserver   # 同上
 | `cargo xtask cross-test` | 通过 qemu-user 运行静态链接的 workspace crate 测试 | 本节 |
 | `cargo xtask ktest` | 在 QEMU 或板卡运行 harness=false 内核 axtest | [内核测试](./ktest) |
 | `cargo xtask clippy` | workspace clippy（feature × target 矩阵） | [Clippy 检查](./clippy) |
-| `cargo xtask sync-lint` | 可疑 `Relaxed` 原子序检查 | [Sync Lint](./sync_lint) |
+| `cargo xtask sync-lint` | 可疑 `Relaxed` 原子序和第三方锁适配检查 | [Sync Lint](./sync_lint) |
+| `cargo xtask ci test` | 本地执行 `.github/ci/checks` 清单中的 CI 检查 | 本节 |
 | **辅助工具** | | |
 | `cargo xtask board` | 远程板卡管理（ls/connect/config） | [板卡管理](./board) |
 | `cargo xtask image` | TGOS rootfs/guest 镜像管理 | [镜像管理](./image) |
@@ -139,6 +140,33 @@ cargo xtask cross-test --arch riscv64 --package axvm --features host-test --lib
 ```
 
 该入口不替代 QEMU 系统启动或板卡测试。组件测试证明目标用户态下的库逻辑，真实运行路径仍需由对应系统测试覆盖。
+
+### 3.6 本地 CI 检查
+
+`cargo xtask ci test` 读取 `.github/ci/checks/*.toml`，按清单文件名排序，再按清单内的声明顺序，在仓库根目录用 `bash -e -o pipefail` 逐项执行 `command`。首个检查失败后，命令立即停止并返回非零。
+
+省略筛选参数等价于 `--group all`，只运行 `phase` 为 `static`、`test` 或 `starry_apps` 的常规清单。基准检查需要显式指定 `--group benchmarks` 或 `--manifest benchmarks.toml`；夜间检查只能通过 `--manifest` 指定。
+
+| 参数 | 说明 |
+|------|------|
+| `--group <GROUP>` | 按常规清单名（不含扩展名）、清单分组或检查项分组筛选；也可用 `benchmarks` 单独选择基准清单 |
+| `--manifest <FILE>`（可重复） | 指定 `.github/ci/checks` 下的清单文件名，可省略 `.toml`；与 `--group` 互斥 |
+| `--include-board` | 显式包含 runner profile 中需要实体板卡的检查 |
+
+`--group` 匹配时忽略大小写和分隔符。`Starry Apps` 与 `starry-apps` 等价，都不会选中基准清单里的同名分组。即使显式指定清单，命令仍会根据 `.github/ci/runner-profiles.toml` 跳过 `runs_on` 包含 `board` 的检查，并在执行前列出跳过项；运行这些检查需要加上 `--include-board`。
+
+```bash
+cargo xtask ci test --group arceos      # 运行 ArceOS 分组检查
+cargo xtask ci test --group benchmarks  # 运行 benchmarks.toml 检查
+cargo xtask ci test --group all         # 运行常规检查，仍跳过实体板卡检查
+cargo xtask ci test --manifest axvisor-nightly.toml  # 运行 AxVisor 夜间检查
+cargo xtask ci test --manifest arceos.toml --manifest benchmarks.toml   # 指定清单
+cargo xtask ci test --group arceos --include-board                      # 包含板卡测试
+```
+
+本地始终执行 `command`，不切换到 `pull_request_command`，也不自动设置 `SINCE_REF`。如果当前环境没有设置 `SINCE_REF`，`sync-lint` 和 `axbuild` 独立构建检查会按全量执行，可能比 CI 的增量检查耗时更长。
+
+本地只校验选择和执行所需的字段，完整的清单与 runner 配置校验由 `scripts/test/ci_plan.py` 和 `scripts/test/ci_runner_profiles.py` 负责。本地不模拟 GitHub CI 的事件调度、容器环境、密钥注入、产物传输、runner 预检或性能报告聚合；依赖这些能力的检查仍需在对应工作流中验证。
 
 ## 4. 工程工具
 

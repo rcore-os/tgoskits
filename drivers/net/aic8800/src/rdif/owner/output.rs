@@ -259,10 +259,7 @@ impl OwnerOutputs {
         debug_assert!(frame.len() <= buffer.capacity());
         buffer.complete_for_cpu(buffer.capacity());
         buffer.write_with_cpu(|target| target[..frame.len()].copy_from_slice(&frame));
-        let completion = RxCompletion {
-            buffer,
-            packet_len: frame.len(),
-        };
+        let completion = RxCompletion::from_cpu(buffer, frame.len());
         match self.queues.rx_complete.try_push(completion) {
             Ok(()) => {
                 self.queue_progress = true;

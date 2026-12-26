@@ -17,8 +17,8 @@ use std::{
 use ax_cpu::{VirtAddr, paging::MappingFlags, user::UserContext};
 
 use super::{
-    CODE, DATA, ORIGINAL_WORD, REPLACEMENT_WORD, STACK, STACK_TOP, cpu_pmu_user_end,
-    cpu_user_load_word, load_user_word,
+    CODE, DATA, ORIGINAL_WORD, REPLACEMENT_WORD, STACK, STACK_TOP, allocate_zeroed,
+    cpu_pmu_user_end, cpu_user_load_word, load_user_word,
 };
 
 struct Alternation {
@@ -104,12 +104,9 @@ fn alternate(index: usize, word: usize, shared: Arc<Alternation>) {
 }
 
 fn address_space(index: usize, word: usize) -> thread::TaskAddressSpace {
-    let mut code = ax_alloc::GlobalPage::alloc_contiguous(1, 4096).unwrap();
-    let mut stack = ax_alloc::GlobalPage::alloc_contiguous(1, 4096).unwrap();
-    let mut data = ax_alloc::GlobalPage::alloc_contiguous(1, 4096).unwrap();
-    code.zero();
-    stack.zero();
-    data.zero();
+    let (code, code_block) = allocate_zeroed(1);
+    let (stack, stack_block) = allocate_zeroed(1);
+    let (data, data_block) = allocate_zeroed(1);
     let start = cpu_user_load_word as *const () as usize;
     let length = (cpu_pmu_user_end as *const () as usize)
         .checked_sub(start)
@@ -118,34 +115,44 @@ fn address_space(index: usize, word: usize) -> thread::TaskAddressSpace {
     // SAFETY: code and data are disjoint unpublished, initialized allocations.
     // The linker labels bound static instructions; the word is naturally aligned.
     unsafe {
-        core::ptr::copy_nonoverlapping(start as *const u8, code.start_vaddr().as_mut_ptr(), length);
-        data.start_vaddr()
+        core::ptr::copy_nonoverlapping(
+            start as *const u8,
+            code_block.virtual_start.as_mut_ptr(),
+            length,
+        );
+        data_block
+            .virtual_start
             .as_mut_ptr()
             .cast::<usize>()
             .write_volatile(word);
         ax_cpu::cache::clean_dcache_range_to_pou(
-            ax_cpu::cache::CacheRange::new(code.start_vaddr().as_usize().into(), length).unwrap(),
+            ax_cpu::cache::CacheRange::new(code_block.virtual_start.as_usize().into(), length)
+                .unwrap(),
         );
     }
     ax_cpu::cache::flush_icache_all();
     let mut table = ax_hal::paging::PageTable::new(ax_hal::paging::PagingAllocator).unwrap();
-    for (virtual_address, page, flags) in [
+    for (virtual_address, physical, flags) in [
         (
             CODE,
-            &code,
+            code_block.physical_start,
             MappingFlags::READ | MappingFlags::EXECUTE | MappingFlags::USER,
         ),
         (
             STACK,
-            &stack,
+            stack_block.physical_start,
             MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER,
         ),
-        (DATA, &data, MappingFlags::READ | MappingFlags::USER),
+        (
+            DATA,
+            data_block.physical_start,
+            MappingFlags::READ | MappingFlags::USER,
+        ),
     ] {
         table
             .map(&ax_hal::paging::MapConfig {
                 vaddr: virtual_address.into(),
-                paddr: ax_hal::mem::virt_to_phys(page.start_vaddr().as_usize().into()),
+                paddr: physical,
                 size: 4096,
                 pte: flags,
                 allow_huge: false,

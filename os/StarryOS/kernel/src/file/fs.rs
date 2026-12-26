@@ -17,7 +17,7 @@ use axfs_ng_vfs::{
 use axpoll::{IoEvents, Pollable};
 use linux_raw_sys::{
     general::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW, O_APPEND, O_EXCL},
-    ioctl::TIOCSCTTY,
+    ioctl::{FIONREAD, TIOCSCTTY},
 };
 
 use super::{FileLike, InodeKey, Kstat, StatfsIdentity, get_file_like};
@@ -25,7 +25,7 @@ use crate::{
     StarryError, StarryResult,
     device::{DeviceOpen, driver_at},
     file::{IoDst, IoSrc},
-    mm::{SharedMapping, VmPtr},
+    mm::{SharedMapping, VmMutPtr, VmPtr},
     pseudofs::StarryLinkResolver,
     sync::Mutex,
     task::{
@@ -94,24 +94,26 @@ impl ResolveAtResult {
 
 /// Resolves an actual file descriptor without interpreting AT_FDCWD.
 pub fn resolve_fd(fd: c_int) -> StarryResult<ResolveAtResult> {
-    let file_like = get_file_like(fd)?;
-    let f = file_like.clone();
-    Ok(if let Some(file) = f.downcast_ref::<File>() {
+    Ok(resolve_open_file(get_file_like(fd)?))
+}
+
+pub(crate) fn resolve_open_file(file_like: Arc<dyn FileLike>) -> ResolveAtResult {
+    if let Some(file) = file_like.downcast_ref::<File>() {
         // Use location() directly: backend() rejects PATH-only fds
         // (BadFileDescriptor) which would break fstat(O_PATH-fd).
         // man "O_PATH": fstat(2) is in the allowed-operations list.
         // Fixes bug-open-path-fstat-ebadf.
         ResolveAtResult::File(file.inner().location().clone())
-    } else if let Some(file) = f
+    } else if let Some(file) = file_like
         .downcast_ref::<super::Pipe>()
         .and_then(super::Pipe::named_file)
     {
         ResolveAtResult::File(file.inner().location().clone())
-    } else if let Some(dir) = f.downcast_ref::<Directory>() {
+    } else if let Some(dir) = file_like.downcast_ref::<Directory>() {
         ResolveAtResult::File(dir.inner().clone())
     } else {
         ResolveAtResult::Other(file_like)
-    })
+    }
 }
 
 /// Resolves the same dirfd/empty-path contract with directory search admission.
@@ -332,14 +334,24 @@ impl File {
 
 impl File {
     fn node_flags(&self) -> NodeFlags {
-        self.device.as_ref().map_or_else(
-            || self.inner.io_flags(),
-            |device| device.driver.flags(),
-        )
+        self.device
+            .as_ref()
+            .map_or_else(|| self.inner.io_flags(), |device| device.driver.flags())
     }
 
     fn is_blocking(&self) -> bool {
         self.node_flags().contains(NodeFlags::BLOCKING)
+    }
+
+    /// Runs a device's own wait ahead of a blocking read; O_NONBLOCK readers
+    /// skip it and take the device's EAGAIN.
+    pub fn wait_device_readable(&self, task: &crate::task::UserTaskRef) -> StarryResult {
+        if !self.nonblocking()
+            && let Some(device) = &self.device
+        {
+            device.driver.wait_readable(task)?;
+        }
+        Ok(())
     }
 
     /// Use the borrowed writer for an ordered transfer, including poll retries.
@@ -424,6 +436,7 @@ impl FileLike for File {
             Ok(inner.read(dst)?)
         } else {
             let task = current_user_task();
+            self.wait_device_readable(&task)?;
             block_on_user(
                 &task,
                 poll_io(self, IoEvents::IN, self.nonblocking(), || {
@@ -461,6 +474,15 @@ impl FileLike for File {
         match cmd {
             DFS_IOCTL_ATOMIC_WRITE_SET => {
                 let _enabled: u32 = (arg as *const u32).vm_read(current)?;
+                Ok(0)
+            }
+            FIONREAD if !self.inner.is_path() && loc.node_type() == NodeType::RegularFile => {
+                // Linux do_vfs_ioctl reports inode size minus the open file position as a
+                // signed 32-bit int, keeping the difference through truncation.
+                let position = self.inner.position().ok_or(StarryError::NotATty)?;
+                let size = loc.len()?;
+                let available = (size as i128).wrapping_sub(position as i128) as i32;
+                (arg as *mut i32).vm_write(current, available)?;
                 Ok(0)
             }
             _ => {
@@ -736,9 +758,7 @@ impl Pollable for Directory {
 }
 #[cfg(all(test, not(axtest)))]
 fn metadata_to_kstat_conversion_rules_hold_for_test() -> bool {
-    use core::time::Duration;
-
-    use axfs_ng_vfs::{DeviceId, Metadata};
+    use axfs_ng_vfs::{DeviceId, FileTime, Metadata};
 
     // Create a Metadata with known values.
     let meta = Metadata {
@@ -753,9 +773,9 @@ fn metadata_to_kstat_conversion_rules_hold_for_test() -> bool {
         block_size: 512,
         blocks: 8,
         rdev: DeviceId::default(),
-        atime: Duration::from_secs(1000),
-        mtime: Duration::from_millis(2000500),
-        ctime: Duration::from_nanos(3000999999000),
+        atime: FileTime::from_secs(1000),
+        mtime: FileTime::new(2000, 500_000_000).unwrap(),
+        ctime: FileTime::new(-1, 999_000_000).unwrap(),
     };
 
     let kstat = metadata_to_kstat(&meta);
@@ -769,6 +789,7 @@ fn metadata_to_kstat_conversion_rules_hold_for_test() -> bool {
         && kstat.size == 4096
         && kstat.blksize == 512
         && kstat.blocks == 8
+        && kstat.ctime == FileTime::new(-1, 999_000_000).unwrap()
         // mode should have type bits (S_IFREG=0100000) OR'd with 0644.
         && (kstat.mode >> 12) == (axfs_ng_vfs::NodeType::RegularFile as u32)
 }

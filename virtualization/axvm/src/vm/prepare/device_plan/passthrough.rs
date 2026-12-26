@@ -71,8 +71,12 @@ fn add_host_mapping_node(
     let mut firmware_paths = mapping_node.firmware_paths.into_iter();
     let first_firmware_path = firmware_paths.next();
     let requirements = fixed_mmio(mapping)?;
-    let mut node =
-        DeviceNodeSpec::host_passthrough(id.clone(), requirements).with_host_mapping(mapping);
+    // SAFETY: merging joins only linearly identical assignments and keeps
+    // every original span. A split clips those spans to the surviving bytes.
+    let mut node = unsafe {
+        DeviceNodeSpec::host_passthrough(id.clone(), requirements)
+            .with_host_mapping(mapping, mapping_node.owners)
+    };
     if let Some(path) = first_firmware_path {
         node = node.with_firmware_binding(DeviceFirmwareBinding::FdtNode(path));
     }
@@ -100,14 +104,13 @@ fn add_host_mapping_node(
 #[derive(Clone)]
 struct HostMappingNode {
     mapping: HostPassthroughMapping,
-    owners: BTreeSet<String>,
+    owners: Vec<HostMappingOwner>,
     firmware_paths: BTreeSet<String>,
 }
 
 impl HostMappingNode {
     fn new(mapping: HostPassthroughMapping, owner: String, firmware_path: Option<String>) -> Self {
-        let mut owners = BTreeSet::new();
-        owners.insert(owner);
+        let owners = std::vec![HostMappingOwner::unmanaged(owner, mapping)];
         let mut firmware_paths = BTreeSet::new();
         firmware_paths.extend(firmware_path);
         Self {
@@ -129,9 +132,16 @@ impl HostMappingNode {
                 "host passthrough GPA range {:#x}..{self_end:#x} owned by {:?} conflicts with \
                  {:#x}..{other_end:#x} owned by {:?}: host mappings have different offsets",
                 self.mapping.guest_base(),
-                self.owners,
+                self.owners
+                    .iter()
+                    .map(HostMappingOwner::name)
+                    .collect::<Vec<_>>(),
                 other.mapping.guest_base(),
-                other.owners,
+                other
+                    .owners
+                    .iter()
+                    .map(HostMappingOwner::name)
+                    .collect::<Vec<_>>(),
             )));
         }
         let adjacent =
@@ -179,7 +189,11 @@ impl HostMappingNode {
             .ok_or_else(|| AxVmError::invalid_config("host mapping fragment overflows HPA"))?;
         Ok(Self {
             mapping: HostPassthroughMapping::new(guest_base, host_base, guest_end - guest_base)?,
-            owners: self.owners.clone(),
+            owners: self
+                .owners
+                .iter()
+                .filter_map(|owner| owner.clipped(guest_base..guest_end))
+                .collect(),
             firmware_paths: self.firmware_paths.clone(),
         })
     }
@@ -276,6 +290,7 @@ mod tests {
     #[test]
     fn host_replacement_range_is_not_reserved_as_passthrough() {
         use crate::{
+            guest_memory::{CommittedMappings, MemoryRevision},
             layout::build_address_layout,
             vm::{HostDmaBlocker, host_access::HostAccess},
         };
@@ -309,29 +324,53 @@ mod tests {
             let mut pools = ResourcePools::new();
             super::super::pools::allow_fixed_requirements(&requests, &mut pools).unwrap();
             let graph = declared.resolve(pools).unwrap();
-            let mappings = graph
-                .host_mappings()
-                .map(|mapping| HostDeviceAssignment {
-                    base_gpa: mapping.guest_base() as usize,
-                    base_hpa: mapping.host_base() as usize,
-                    length: mapping.length() as usize,
-                    ..Default::default()
-                })
-                .collect::<Vec<_>>();
-            let layout = build_address_layout(
-                config.address_space_policy(),
-                0,
-                0x1_0000_0000,
-                &mappings,
-                &[],
-                &[],
-                &[],
+            let layout =
+                build_address_layout(0, 0x1_0000_0000, graph.host_mappings(), &[], &[]).unwrap();
+            let vm = VmKey::new(11, 1);
+            let _reservation = HostAccess::reserve_mappings(vm, &layout, &[]).unwrap();
+            let revision = MemoryRevision {
+                run: crate::RunId::new(vm, 1),
+                sequence: 1,
+            };
+            let committed = CommittedMappings::from_leases(revision, &[])
+                .unwrap()
+                .with_device_windows(&[], layout.mappings(), Some(&graph), true, None);
+            assert_eq!(
+                committed
+                    .active_host_windows()
+                    .next()
+                    .map(|(range, owners)| {
+                        assert_eq!(owners.len(), 1);
+                        assert_eq!(owners[0].name(), "clock-controller@fd7c0000");
+                        range
+                    }),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn replacement_does_not_attribute_removed_owner_to_survivors() {
+        let mapping = |base| HostPassthroughMapping::new(base, base, 0x1000).unwrap();
+        let mut nodes = Vec::new();
+        for (base, owner) in [(0x1000, "left"), (0x2000, "removed"), (0x3000, "right")] {
+            insert_host_mapping(
+                &mut nodes,
+                HostMappingNode::new(mapping(base), owner.into(), None),
             )
             .unwrap();
-            let mut reserved =
-                HostAccess::reserve_mappings(VmKey::new(11, 1), &layout, &[]).unwrap();
-            assert_eq!(reserved.activate(), layout.mappings());
-            assert_eq!(reserved.dma_blocker(), expected);
+        }
+        assert_eq!(nodes.len(), 1);
+        subtract_replacement_ranges(&mut nodes, std::vec![0x2000..0x3000]).unwrap();
+        assert_eq!(nodes.len(), 2);
+        for (node, expected) in nodes.iter().zip(["left", "right"]) {
+            assert_eq!(
+                node.owners
+                    .iter()
+                    .map(HostMappingOwner::name)
+                    .collect::<Vec<_>>(),
+                [expected]
+            );
         }
     }
 }

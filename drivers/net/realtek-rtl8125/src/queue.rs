@@ -347,10 +347,7 @@ impl IRxQueue for Rtl8125RxQueue {
                 self.rx_errors,
                 read_status(self.regs),
             );
-            return Some(RxCompletion {
-                buffer,
-                packet_len: 0,
-            });
+            return Some(RxCompletion::from_dma(buffer, 0));
         }
         let len = desc.packet_len();
         self.reclaimed = self.reclaimed.saturating_add(1);
@@ -363,10 +360,7 @@ impl IRxQueue for Rtl8125RxQueue {
                 read_status(self.regs),
             );
         }
-        Some(RxCompletion {
-            buffer,
-            packet_len: len,
-        })
+        Some(RxCompletion::from_dma(buffer, len))
     }
 }
 

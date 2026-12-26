@@ -1,9 +1,43 @@
-use alloc::sync::Arc;
-use core::sync::atomic::Ordering;
+use alloc::{sync::Arc, vec::Vec};
+use core::{any::Any, sync::atomic::Ordering};
 
 use inherit_methods_macro::inherit_methods;
 
-use crate::{CachedWriteAdmission, DirEntry, RawSpinLock, VfsError, VfsResult};
+use crate::{
+    CachedWriteAdmission, DirEntry, MountFlags, RawSpinLock, TypeMap, VfsError, VfsResult,
+};
+
+/// Stable identity shared by instances created by one filesystem factory.
+#[derive(Debug)]
+pub struct FilesystemTypeIdentity(());
+
+impl FilesystemTypeIdentity {
+    /// Creates the identity once at the factory's ownership boundary.
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self(()))
+    }
+}
+
+/// Admission required before making another filesystem root visible.
+#[derive(Clone, Debug, Default)]
+pub enum MountVisibility {
+    /// Allow publication without an existing root of the same filesystem type.
+    #[default]
+    Unrestricted,
+    /// A complete root of this factory must already be visible in the target
+    /// namespace. Type identity does not depend on an instance's display name.
+    ExistingRoot(Arc<FilesystemTypeIdentity>),
+}
+
+/// Immutable restrictions intrinsic to a filesystem instance.
+#[derive(Clone, Debug, Default)]
+pub struct FilesystemMountPolicy {
+    /// Intrinsic `NO_EXEC` and `NO_DEV` checks, separate from reported mount flags.
+    /// Read-only instance state is managed by filesystem reconfiguration.
+    pub intrinsic_restrictions: MountFlags,
+    /// Visibility check applied when publishing a root in a restricted namespace.
+    pub visibility: MountVisibility,
+}
 
 /// Filesystem-wide statistics returned by [`FilesystemOps::stat`].
 pub struct StatFs {
@@ -33,7 +67,24 @@ pub struct StatFs {
 ///
 /// Implementations may retire filesystem caches on final release. Destruction
 /// can perform blocking I/O and must occur outside mount topology locks.
-pub trait FilesystemMountLease: Send + Sync + core::fmt::Debug {}
+pub trait FilesystemMountLease: Send + Sync + core::fmt::Debug {
+    /// Names the owner of directory-cache retirement, independently of backing
+    /// resource ownership. Opaque resource leases use VFS retirement by default.
+    fn directory_cache_ownership(&self) -> DirectoryCacheOwnership {
+        DirectoryCacheOwnership::Vfs
+    }
+}
+
+/// Owner of the final directory-cache retirement transaction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DirectoryCacheOwnership {
+    /// VFS serializes final cache detachment with mount registration.
+    Vfs,
+    /// The backend lease serializes retirement with reacquisition, completes
+    /// writeback before dropping dentries, and retains dirty owners on failure
+    /// so a later lease can retry. The mere presence of a lease is insufficient.
+    BackendLease,
+}
 
 bitflags::bitflags! {
     /// Optional semantics that a filesystem provides to its consumers.
@@ -99,6 +150,13 @@ pub trait FilesystemOps: Send + Sync {
     }
 
     /// Flushes and shuts down the filesystem before its backing device becomes unavailable.
+    ///
+    /// Device-backed implementations must exclude new operations, drain
+    /// admitted ones (including cached mutations), complete internal writeback
+    /// and stop their workers before returning success. The default is for
+    /// backends with no independent I/O lifetime. On error the owner retains
+    /// this instance and its backing resources; retry must not repeat an
+    /// irreversible clean publication. This is not an ordinary unmount.
     fn shutdown(&self) -> VfsResult<()> {
         self.flush()
     }
@@ -187,33 +245,56 @@ pub trait CacheHost: Send + Sync {
 }
 
 /// VFS superblock flags shared by every mount of a filesystem instance.
-#[derive(Debug)]
 pub(crate) struct FilesystemMountState {
     pub(crate) id: FilesystemId,
     pub(crate) domain: Arc<crate::VfsDomain>,
-    anonymous_device: u64,
-    /// Orders VFS read-only publication and namespace write admission across aliases.
+    pub(crate) anonymous_device: u64,
     pub(crate) write_policy: RawSpinLock<FilesystemWritePolicy>,
+    root_inode: Option<u64>,
+    policy: FilesystemMountPolicy,
+    extensions: RawSpinLock<TypeMap>,
+    reconfiguration: ax_sync::Mutex<()>,
     _instance_lease: Option<Arc<dyn FilesystemMountLease>>,
+    device: RawSpinLock<Option<u64>>,
+    cache: ax_sync::Mutex<MountedCache>,
 }
 
-#[derive(Debug)]
-pub(crate) struct FilesystemWritePolicy {
-    pub(crate) readonly: bool,
-    pub(crate) namespace_writers: usize,
-}
-
-impl FilesystemWritePolicy {
-    pub(crate) fn set_readonly(&mut self, readonly: bool) -> VfsResult<()> {
-        if readonly && !self.readonly && self.namespace_writers != 0 {
-            return Err(VfsError::ResourceBusy);
-        }
-        self.readonly = readonly;
-        Ok(())
+impl core::fmt::Debug for FilesystemMountState {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("FilesystemMountState")
+            .field("id", &self.id)
+            .field("readonly", &self.write_policy)
+            .finish_non_exhaustive()
     }
 }
 
+#[derive(Debug, Default)]
+struct MountedCache {
+    mounts: usize,
+    root: Option<DirEntry>,
+}
+
+#[derive(Debug)]
+pub(crate) struct MountedCacheLease(Arc<FilesystemMountState>);
+
 impl FilesystemMountState {
+    pub(crate) fn lock_reconfiguration(&self) -> ax_sync::MutexGuard<'_, ()> {
+        self.reconfiguration.lock()
+    }
+
+    pub(crate) fn mount_policy(&self) -> &FilesystemMountPolicy {
+        &self.policy
+    }
+
+    pub(crate) fn root_inode(&self) -> Option<u64> {
+        self.root_inode
+    }
+
+    pub(crate) fn extension<T: Any + Send + Sync>(&self, initialize: impl FnOnce() -> T) -> Arc<T> {
+        self.extensions.lock().get_or_insert_with(initialize)
+    }
+
     pub(crate) fn new(
         domain: &Arc<crate::VfsDomain>,
         id: FilesystemId,
@@ -227,9 +308,39 @@ impl FilesystemMountState {
             write_policy: RawSpinLock::new(FilesystemWritePolicy {
                 readonly,
                 namespace_writers: 0,
+                reconfiguring: false,
             }),
+            root_inode: None,
+            policy: FilesystemMountPolicy::default(),
+            extensions: RawSpinLock::new(TypeMap::new()),
+            reconfiguration: ax_sync::Mutex::new(()),
             _instance_lease: lease,
+            device: RawSpinLock::new(None),
+            cache: ax_sync::Mutex::default(),
         }
+    }
+
+    pub(crate) fn retain_cache(self: &Arc<Self>, root: &DirEntry) -> MountedCacheLease {
+        let mut cache = self.cache.lock();
+        if cache.mounts == 0 {
+            cache.root = Some(root.clone());
+        }
+        cache.mounts += 1;
+        MountedCacheLease(self.clone())
+    }
+
+    /// Selects the device identity on first publication, shared by all mounts.
+    pub(crate) fn device(&self, suggested: u64) -> u64 {
+        *self.device.lock().get_or_insert(suggested)
+    }
+
+    fn select_device(&self, device: crate::DeviceId) -> VfsResult<()> {
+        let mut selected = self.device.lock();
+        if selected.is_some_and(|current| current != device.0) {
+            return Err(crate::VfsError::ResourceBusy);
+        }
+        *selected = Some(device.0);
+        Ok(())
     }
 
     pub(crate) fn is_readonly(&self) -> bool {
@@ -241,6 +352,53 @@ impl FilesystemMountState {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct FilesystemWritePolicy {
+    pub(crate) readonly: bool,
+    pub(crate) namespace_writers: usize,
+    pub(crate) reconfiguring: bool,
+}
+
+impl FilesystemWritePolicy {
+    pub(crate) fn set_readonly(&mut self, readonly: bool) -> VfsResult<()> {
+        if readonly && !self.readonly && self.namespace_writers != 0 {
+            return Err(VfsError::ResourceBusy);
+        }
+        self.readonly = readonly;
+        Ok(())
+    }
+}
+
+impl Drop for MountedCacheLease {
+    fn drop(&mut self) {
+        let (root, retired) = {
+            let mut cache = self.0.cache.lock();
+            cache.mounts -= 1;
+            if cache.mounts != 0 {
+                return;
+            }
+            let root = cache.root.take().expect("mounted cache has a root");
+            // Registration waits until the entire old generation is detached.
+            // Retain every removed entry until after unlocking: its destructor
+            // may flush data or call back into the filesystem.
+            let mut retired = Vec::new();
+            if let Ok(directory) = root.as_dir() {
+                retired.extend(directory.take_cached_entries());
+            }
+            let mut next = 0;
+            while next < retired.len() {
+                if let Ok(directory) = retired[next].as_dir() {
+                    let children = directory.take_cached_entries();
+                    retired.extend(children);
+                }
+                next += 1;
+            }
+            (root, retired)
+        };
+        drop(retired);
+        drop(root);
+    }
+}
 /// A shared handle to a mounted filesystem instance within one VFS domain.
 ///
 /// Clones share the filesystem identity, mount state, and lifecycle lease.
@@ -344,6 +502,42 @@ impl Filesystem {
         Ok(Self { ops, mount_state })
     }
 
+    /// Selects the device identity before publishing this filesystem's mounts.
+    ///
+    /// Block adapters supply their source device here. Anonymous filesystems
+    /// retain the domain-allocated identity when first mounted. Selecting the
+    /// same identity again is allowed; replacing a selected identity returns
+    /// `ResourceBusy`, including after any mount has published it.
+    pub fn with_device(self, device: crate::DeviceId) -> VfsResult<Self> {
+        self.mount_state.select_device(device)?;
+        Ok(self)
+    }
+
+    /// Sets intrinsic policy before sharing or publishing this instance.
+    /// Existing-root visibility requires both intrinsic restrictions. A shared
+    /// instance cannot be reclassified and returns `ResourceBusy`.
+    pub fn with_mount_policy(mut self, policy: FilesystemMountPolicy) -> VfsResult<Self> {
+        let intrinsic = MountFlags::NO_EXEC | MountFlags::NO_DEV;
+        if !(policy.intrinsic_restrictions - intrinsic).is_empty()
+            || matches!(&policy.visibility, MountVisibility::ExistingRoot(_))
+                && !policy.intrinsic_restrictions.contains(intrinsic)
+        {
+            return Err(VfsError::InvalidInput);
+        }
+        let state = Arc::get_mut(&mut self.mount_state).ok_or(VfsError::ResourceBusy)?;
+        let root_inode = matches!(&policy.visibility, MountVisibility::ExistingRoot(_))
+            .then(|| self.ops.root_dir().inode());
+        state.root_inode = root_inode;
+        state.policy = policy;
+        Ok(self)
+    }
+
+    /// Returns adapter-owned state shared by all aliases of this instance.
+    /// The initializer runs under a spin lock and must not block.
+    pub fn extension<T: Any + Send + Sync>(&self, initialize: impl FnOnce() -> T) -> Arc<T> {
+        self.mount_state.extension(initialize)
+    }
+
     /// Returns the identity shared by every mount of this filesystem instance.
     pub fn id(&self) -> FilesystemId {
         self.mount_state.id
@@ -357,6 +551,12 @@ impl Filesystem {
     /// Returns the VFS read-only state shared by all mounts of this instance.
     pub fn is_readonly(&self) -> bool {
         self.mount_state.is_readonly()
+    }
+
+    /// Serializes a write-policy change with backend reconfiguration.
+    pub fn reconfigure_readonly(&self, readonly: bool) -> VfsResult<()> {
+        let _configuration = self.mount_state.lock_reconfiguration();
+        self.set_readonly(readonly)
     }
 
     /// Configures shared VFS write protection without reconfiguring the device.

@@ -1,3 +1,4 @@
+use ax_alloc::AllocError;
 use ax_memory_set::MappingError;
 
 /// Errors produced by address-space and kernel-mapping operations.
@@ -35,6 +36,22 @@ impl From<MappingError> for MmError {
             MappingError::BadState => Self::BadState("mapping backend"),
             MappingError::NeedsRepair => Self::BadState("mapping backend requires repair"),
         }
+    }
+}
+
+/// Maps a page-allocator failure onto the memory-management error type.
+///
+/// Every allocation path shares this classification so an unrepresentable
+/// request, exhaustion and an unavailable backend stay distinguishable.
+pub(crate) fn map_alloc_error(error: AllocError) -> MmError {
+    match error {
+        // The backend is unavailable or exhausted: another window may still have
+        // memory for this transfer.
+        AllocError::NoMemory | AllocError::NotInitialized => MmError::NoMemory,
+        // The request itself is unrepresentable, such as a block order above the
+        // backend's maximum.
+        AllocError::InvalidParam => MmError::InvalidInput("page request"),
+        _ => MmError::BadState("page allocator"),
     }
 }
 

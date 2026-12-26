@@ -20,13 +20,6 @@ command = "cargo xtask test"
 pull_request_command = 'cargo xtask test --since "$SINCE_REF" --fallback-full'
 
 [[check]]
-id = "test-task-switch-cross"
-name = "task-switch cross-test"
-download_xtask_bin_artifact = true
-impact_paths = ["apps/arceos/task-switch"]
-command = "cargo xtask cross-test --arch aarch64 -p task-switch --no-default-features"
-
-[[check]]
 id = "test-qperf"
 name = "qperf host regression and prebuild"
 impact_paths = ["tools/qperf", "apps/qperf"]
@@ -34,12 +27,6 @@ command = '''
 cargo test -p qperf --test reg
 python3 tools/qperf/tests/prebuild.py
 '''
-
-[[check]]
-id = "test-linux-perf-download"
-name = "linux-perf board init download recovery"
-impact_paths = ["apps/starry/linux-perf"]
-command = "python3 apps/starry/linux-perf/test-download.py"
 
 [[check]]
 id = "check-posix-bindings"
@@ -72,4 +59,30 @@ impact_packages = ["rsext4"]
 impact_paths = ["fs/rsext4"]
 command = '''
 cargo build --manifest-path fs/rsext4/fuzz/Cargo.toml --bins
+'''
+
+[[check]]
+id = "benchmark-host-checks"
+name = "Benchmark host checks"
+runner = "ubuntu-base"
+impact_paths = [
+    "scripts/axbuild",
+    "benchmarks",
+    "apps/arceos/task-switch",
+    "apps/arceos/component-bench",
+]
+command = '''
+status=0
+echo "==> task-switch conversion tests"
+cargo xtask cross-test --arch aarch64 -p task-switch --no-default-features || status=1
+echo "==> block I/O board wrapper host checks"
+manifest=benchmarks/starry/block-rw-bench/rust/Cargo.toml
+cargo fmt --manifest-path "$manifest" -- --check || status=1
+cargo clippy --locked --manifest-path "$manifest" --all-targets --all-features -- -D warnings || status=1
+cargo test --locked --manifest-path "$manifest" --test board_profiles || status=1
+echo "==> ArceOS component benchmark loader host tests"
+cargo test -p arceos-component-bench --no-default-features --lib || status=1
+echo "==> ArceOS component module tests (independent workspace)"
+cargo test --manifest-path apps/arceos/component-bench/module/Cargo.toml --locked --bins || status=1
+exit "$status"
 '''

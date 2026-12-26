@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::Context;
 use sha2::{Digest, Sha256};
-use walkdir::WalkDir;
+use walkdir::{DirEntry, WalkDir};
 
 use super::types::{
     CaseAssetConfig, CasePipeline, GROUPED_RUNNER_SCRIPT_FORMAT_VERSION, GroupedCaseExecution,
@@ -110,6 +110,56 @@ fn case_asset_cache_key_with_lookup(
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+/// Walks a tree without following nested links and returns entries in a
+/// deterministic full-path order. Callers choose whether a symlink root path
+/// itself is followed and retain their own file, path and permission policies.
+fn sorted_tree_entries(root: &Path, follow_root_links: bool) -> anyhow::Result<Vec<DirEntry>> {
+    let mut entries = WalkDir::new(root)
+        .follow_links(false)
+        .follow_root_links(follow_root_links)
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .with_context(|| format!("failed to walk {}", root.display()))?;
+    entries.sort_by_key(|entry| entry.path().to_path_buf());
+    Ok(entries)
+}
+
+/// Hash exactly the staged inputs, not the unique run path or modification times.
+pub(super) fn with_host_assets(base_key: &str, root: &Path) -> anyhow::Result<String> {
+    let mut hasher = Sha256::new();
+    hash_token(&mut hasher, "host-assets-v1");
+    hash_token(&mut hasher, base_key);
+    let mut populated = false;
+    for entry in sorted_tree_entries(root, false)? {
+        let path = entry.path();
+        let relative = path.strip_prefix(root)?.as_os_str().as_encoded_bytes();
+        hasher.update(relative.len().to_le_bytes());
+        hasher.update(relative);
+        if entry.file_type().is_dir() {
+            hash_token(&mut hasher, "dir");
+            continue;
+        }
+        anyhow::ensure!(
+            entry.depth() > 0 && entry.file_type().is_file(),
+            "expected a regular host asset inside {}: {}",
+            root.display(),
+            path.display()
+        );
+        hash_token(&mut hasher, "file");
+        let metadata = entry.metadata()?;
+        #[cfg(unix)]
+        {
+            use walkdir::os::unix::PermissionsExt;
+            hasher.update((metadata.permissions().mode() & 0o777).to_le_bytes());
+        }
+        hasher.update(metadata.len().to_le_bytes());
+        hash_file(&mut hasher, path)?;
+        populated = true;
+    }
+    anyhow::ensure!(populated, "no host assets prepared in {}", root.display());
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
 fn hash_grouped_execution(hasher: &mut Sha256, execution: &GroupedCaseExecution) {
     match execution {
         GroupedCaseExecution::GuestInit(config) => {
@@ -146,14 +196,7 @@ fn hash_grouped_subcase_filter(hasher: &mut Sha256, filter: Option<&BTreeSet<Str
 }
 
 fn hash_tree(hasher: &mut Sha256, root: &Path) -> anyhow::Result<()> {
-    let mut files = WalkDir::new(root)
-        .follow_links(false)
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>()
-        .with_context(|| format!("failed to walk {}", root.display()))?;
-    files.sort_by_key(|entry| entry.path().to_path_buf());
-
-    for entry in files {
+    for entry in sorted_tree_entries(root, true)? {
         let path = entry.path();
         if path == root || !entry.file_type().is_file() {
             continue;

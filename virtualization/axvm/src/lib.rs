@@ -30,6 +30,8 @@ mod configured;
 mod control;
 mod engine;
 mod error;
+#[cfg(any(target_arch = "aarch64", test))]
+mod guest_firmware;
 mod guest_memory;
 pub mod host;
 mod identity;
@@ -38,6 +40,9 @@ pub mod layout;
 pub mod lifecycle;
 pub mod machine;
 mod manager;
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", test))]
+mod mediated_regulator;
+pub mod native_power;
 mod npt;
 mod operation;
 mod percpu;
@@ -54,8 +59,8 @@ pub use ax_cpumask::CpuMask;
 pub use ax_std::os::arceos::task::sched::{RtPriority, SchedulePolicy};
 pub use axdevice::{IvshmemLinkRegistry, PollableDeviceOps, SerialBackend, SerialBackendFactory};
 pub use axvm_types::{
-    AccessWidth, GuestPhysAddr, HostPhysAddr, InterruptTriggerMode, MappingFlags, Port, SysRegAddr,
-    VMId, VmBackendError, VmVcpuState,
+    AccessWidth, GuestPhysAddr, GuestRamAccess, HostPhysAddr, InterruptTriggerMode, MappingFlags,
+    Port, SysRegAddr, VMId, VmBackendError, VmVcpuState,
 };
 pub use configured::{
     ConfiguredDeviceCatalog, ConfiguredDeviceError, ConfiguredModelConstructor,
@@ -67,7 +72,7 @@ pub use configured::{
 };
 pub use error::{AxVmError, AxVmResult};
 pub(crate) use error::{ax_err, ax_err_type};
-pub use guest_memory::{GuestMemoryPort, GuestRange, MappingLease, MemoryRevision, MemoryUpdate};
+pub use guest_memory::{GuestMemoryPort, GuestRange, MemoryRevision, OwnedRamUpdate};
 pub(crate) use host::{
     paging::HostPagingHandler,
     task::{ThreadHandle, WaitQueueHandle as HostWaitQueueHandle},
@@ -82,6 +87,7 @@ pub use manager::{
     CpuObservation, DeviceObservation, GuestCpuFreqBackend, GuestCpuFreqError, MemoryObservation,
     VmConfigSnapshot, VmCreatePlan, VmHandle, VmLifecycleSubscription, VmManager, VmSnapshot,
 };
+pub use native_power::{NativePowerGrant, NativePowerLease, NativePowerReservation};
 pub use operation::VmOperation;
 pub use runtime::queue::SignalError;
 pub use services::VcpuInterruptPort;

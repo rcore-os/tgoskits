@@ -63,8 +63,7 @@ pub(crate) fn reconfigure_mount_policy(current: &UserTaskRef, target: &Location,
 fn replace_mount_policy(current: &UserTaskRef, nsdelegate: bool) {
     let thread = current.as_thread();
     let namespaces = thread.proc_data.namespace_snapshot();
-    // The kernel does not scope capability bits to user namespaces yet.
-    if namespaces.in_initial_user_ns()
+    if thread.cred().in_initial_user_namespace()
         && Arc::ptr_eq(&namespaces.cgroup_ns, &ROOT_CGROUP_NS)
         && thread.cred().has_cap_sys_admin()
     {
@@ -164,6 +163,9 @@ struct CgroupFile {
 
 impl CgroupFile {
     fn read_content(&self) -> VfsResult<Vec<u8>> {
+        if !self.cgroup.is_online() {
+            return Err(VfsError::NoSuchDevice);
+        }
         Ok(match self.kind {
             CgroupFileKind::Controllers => crate::cgroup::controllers_text(&self.cgroup)
                 .as_bytes()
@@ -186,6 +188,9 @@ impl CgroupFile {
         })
     }
     fn write_content(&self, buf: &[u8]) -> VfsResult<usize> {
+        if !self.cgroup.is_online() {
+            return Err(VfsError::NoSuchDevice);
+        }
         match self.kind {
             CgroupFileKind::Controllers => {
                 return Err(VfsError::PermissionDenied);
@@ -243,6 +248,7 @@ impl NodeOps for CgroupProcsInode {
     fn sync(&self, data_only: bool) -> VfsResult<()>;
     fn len(&self) -> VfsResult<u64>;
     fn flags(&self) -> NodeFlags;
+    fn metadata_lock(&self) -> Option<&axfs_ng_vfs::InodeLock>;
 
     fn metadata(&self) -> VfsResult<Metadata> {
         let mut metadata = self.file.metadata()?;
@@ -284,6 +290,10 @@ struct ProcsOpenAuthority {
     root: Option<Arc<CgroupNode>>,
 }
 
+pub(crate) fn clone_scope(task: &UserTaskRef) -> Option<Arc<CgroupNode>> {
+    delegated_root(task).filter(|_| NSDELEGATE.load(Ordering::Acquire))
+}
+
 fn delegated_root(task: &UserTaskRef) -> Option<Arc<CgroupNode>> {
     let snapshot = task.as_thread().proc_data.namespace_snapshot();
     if Arc::ptr_eq(&snapshot.cgroup_ns, &ROOT_CGROUP_NS) {
@@ -314,6 +324,9 @@ impl OpenedFileIo for OpenedCgroupControl {
     }
 
     fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
+        if !self.control.cgroup.is_online() {
+            return Err(VfsError::NoSuchDevice);
+        }
         let nsdelegate = NSDELEGATE.load(Ordering::Acquire);
         if let Some(opener) = &self.procs {
             let writer = crate::task::current_user_task();
@@ -539,13 +552,30 @@ impl CgroupDir {
 impl NodeOps for CgroupDir {
     fn inode(&self) -> u64;
 
-    fn metadata(&self) -> VfsResult<Metadata>;
+    fn metadata(&self) -> VfsResult<Metadata> {
+        let mut metadata = self.node.metadata()?;
+        let permissions = self.cgroup.directory_permissions();
+        metadata.uid = permissions.uid;
+        metadata.gid = permissions.gid;
+        metadata.mode = NodePermission::from_bits_truncate(permissions.mode);
+        Ok(metadata)
+    }
 
-    fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()>;
+    fn update_metadata(&self, mut update: MetadataUpdate) -> VfsResult<()> {
+        let mode = update.mode.take().map(|mode| mode.bits());
+        let owner = update.owner.take();
+        self.node.update_metadata(update)?;
+        if mode.is_some() || owner.is_some() {
+            self.cgroup.update_directory_permissions(mode, owner);
+        }
+        Ok(())
+    }
 
     fn filesystem(&self) -> &dyn FilesystemOps;
 
     fn sync(&self, data_only: bool) -> VfsResult<()>;
+
+    fn metadata_lock(&self) -> Option<&axfs_ng_vfs::InodeLock>;
 
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self
@@ -639,7 +669,7 @@ impl NamespaceDirMutOps for CgroupDir {
         _txn: &mut NamespaceWrite<'_>,
         slot: &CanonicalSlot<'_>,
         spec: CreateSpec<'_>,
-        _attr: CreateAttr,
+        attr: CreateAttr,
     ) -> NamespaceOutcome<InstallEffect> {
         let name = slot.key().as_str();
         if crate::cgroup::is_interface_file_name(name) {
@@ -653,7 +683,14 @@ impl NamespaceDirMutOps for CgroupDir {
         }
         // Prepare the known VFS parent before the atomic native publication.
         let reference = Reference::new(Some(slot.parent().clone()), name.into());
-        match self.cgroup.create_child(name) {
+        match self.cgroup.create_child_with_permissions(
+            name,
+            ax_cgroup::CgroupPermissions {
+                uid: attr.uid,
+                gid: attr.gid,
+                mode: attr.permission.bits(),
+            },
+        ) {
             Ok(child) => NamespaceOutcome::committed(InstallEffect::Installed(
                 self.child_dir_entry(reference, child),
             )),
@@ -688,6 +725,9 @@ impl NamespaceDirMutOps for CgroupDir {
         // All native namespace writers use this domain. The selected name
         // still denotes the same child until remove_child commits.
         match self.cgroup.remove_child(name) {
+            Err(CgroupError::DirectoryNotEmpty) => {
+                NamespaceOutcome::rejected(RemoveEffect::Unchanged, VfsError::ResourceBusy)
+            }
             Ok(()) => NamespaceOutcome::committed(RemoveEffect::Removed),
             Err(error) => NamespaceOutcome::rejected(
                 RemoveEffect::Unchanged,

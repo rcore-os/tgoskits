@@ -40,7 +40,7 @@ pub use reclaim::{page_cache_reclaim, sync_all_cached_files, sync_filesystem_cac
 #[cfg(feature = "vfs")]
 pub(crate) use writeback_worker::start_background_writeback;
 
-use super::page::{CachedPageBacking, PageCache};
+use super::page::{CachedPageBacking, OwnedPage, PageCache};
 use crate::os::{
     memory::PAGE_SIZE,
     sync::{Mutex, MutexGuard},
@@ -1225,20 +1225,15 @@ impl CacheIo {
         pn: u32,
         read_backing: bool,
     ) -> VfsResult<PageCache> {
-        let mut page = PageCache::new()?;
         if self.in_memory() || !read_backing {
-            page.data().fill(0);
-        } else {
-            // `PageCache::new()` does not zero the freshly allocated frame, and
-            // `RegularFileOps::read_at` short-reads at EOF (rsext4/fat return only the
-            // bytes actually read, leaving the rest of the buffer untouched). Zero the
-            // tail beyond the read length so a partial last page never exposes stale
-            // physical memory past EOF — POSIX/Linux require those bytes to read as 0
-            // (e.g. an mmap of a 100-byte file must see `[100, PAGE_SIZE)` as zero).
-            let read = file.read_at(&mut page.data(), pn as u64 * PAGE_SIZE as u64)?;
-            page.data()[read..].fill(0);
+            return PageCache::new();
         }
-        Ok(page)
+        // Only the returned prefix is valid, even if the backend touched the tail.
+        let mut page = OwnedPage::zeroed()?;
+        let bytes = page.bytes_mut();
+        let read = file.read_at(bytes, pn as u64 * PAGE_SIZE as u64)?;
+        bytes.get_mut(read..).ok_or(VfsError::Io)?.fill(0);
+        Ok(PageCache::from_page(page))
     }
 
     /// Updates an existing page or publishes one fully prepared cache page.
@@ -1458,7 +1453,8 @@ impl CacheIo {
             })?;
         }
 
-        let mut scratch = PageCache::new()?;
+        let mut scratch = OwnedPage::zeroed()?;
+        let bytes = scratch.bytes_mut();
         let mut written = 0;
         let mut current = offset;
         while current < end && buf.remaining() > 0 {
@@ -1468,7 +1464,7 @@ impl CacheIo {
             let chunk_len =
                 ((PAGE_SIZE - page_offset).min(buf.remaining())).min((end - current) as usize);
             let n = buf
-                .read(&mut scratch.data()[..chunk_len])
+                .read(&mut bytes[..chunk_len])
                 .map_err(crate::io_error_to_vfs_error)?;
             if n == 0 {
                 break;
@@ -1477,7 +1473,7 @@ impl CacheIo {
 
             let read_backing = page_start < old_len && !(page_offset == 0 && n == PAGE_SIZE);
             self.with_page_or_insert(file, pn, read_backing, |page, _| {
-                page.data()[page_offset..page_offset + n].copy_from_slice(&scratch.data()[..n]);
+                page.data()[page_offset..page_offset + n].copy_from_slice(&bytes[..n]);
                 if !self.in_memory() {
                     page.mark_dirty();
                 }

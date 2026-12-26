@@ -8,11 +8,10 @@ use alloc::{
 use core::{
     any::Any,
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
-    time::Duration,
 };
 
 use axfs_ng_vfs::{
-    CanonicalSlot, CreateAttr, CreateSpec, InstallEffect, NameKey, NamespaceAccess,
+    CanonicalSlot, CreateAttr, CreateSpec, FileTime, InstallEffect, NameKey, NamespaceAccess,
     NamespaceDirMutOps, NamespaceOutcome, NamespaceWrite, RemoveEffect, RenameEffect, SlotAfter,
 };
 
@@ -209,9 +208,9 @@ fn axfs_ng_vfs_file_node_defaults_hold() {
                 block_size: 4096,
                 blocks: 1,
                 rdev: DeviceId::default(),
-                atime: Duration::from_secs(1),
-                mtime: Duration::from_secs(2),
-                ctime: Duration::from_secs(3),
+                atime: FileTime::from_secs(1),
+                mtime: FileTime::from_secs(2),
+                ctime: FileTime::from_secs(3),
             })
         }
 
@@ -370,9 +369,9 @@ fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
                 block_size: 4096,
                 blocks: 0,
                 rdev: DeviceId::default(),
-                atime: Duration::ZERO,
-                mtime: Duration::ZERO,
-                ctime: Duration::ZERO,
+                atime: FileTime::ZERO,
+                mtime: FileTime::ZERO,
+                ctime: FileTime::ZERO,
             })
         }
 
@@ -453,9 +452,9 @@ fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
                 block_size: 4096,
                 blocks: 0,
                 rdev: DeviceId::default(),
-                atime: Duration::ZERO,
-                mtime: Duration::ZERO,
-                ctime: Duration::ZERO,
+                atime: FileTime::ZERO,
+                mtime: FileTime::ZERO,
+                ctime: FileTime::ZERO,
             })
         }
 
@@ -931,9 +930,9 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
             block_size: 4096,
             blocks: 0,
             rdev: DeviceId::default(),
-            atime: Duration::ZERO,
-            mtime: Duration::ZERO,
-            ctime: Duration::ZERO,
+            atime: FileTime::ZERO,
+            mtime: FileTime::ZERO,
+            ctime: FileTime::ZERO,
         }
     }
 
@@ -1484,9 +1483,9 @@ fn more_metadata(inode: u64, node_type: axfs_ng_vfs::NodeType) -> axfs_ng_vfs::M
         block_size: 4096,
         blocks: 0,
         rdev: axfs_ng_vfs::DeviceId::default(),
-        atime: Duration::ZERO,
-        mtime: Duration::ZERO,
-        ctime: Duration::ZERO,
+        atime: FileTime::ZERO,
+        mtime: FileTime::ZERO,
+        ctime: FileTime::ZERO,
     }
 }
 
@@ -1554,14 +1553,15 @@ fn new_more_fs(
 
 #[test]
 fn independent_domains_reject_cross_domain_mounts() {
-    use axfs_ng_vfs::{Mountpoint, VfsDomain, VfsError};
+    use axfs_ng_vfs::{DetachedMount, MountOptions, Mountpoint, VfsDomain, VfsError};
 
     let first = VfsDomain::new();
     let second = VfsDomain::new();
     let first_fs = new_more_fs(&first, "first", false, 100, &["target"], &[]);
     let second_fs = new_more_fs(&second, "second", false, 200, &[], &[]);
     let root = Mountpoint::new_root(&first_fs);
-    let detached = Mountpoint::new_root(&second_fs);
+    let detached_handle = DetachedMount::new(&second_fs, "second", MountOptions::default());
+    let detached = detached_handle.root_location().mountpoint().clone();
     let target = root.root_location().lookup_no_follow("target").unwrap();
 
     assert!(matches!(
@@ -1573,7 +1573,7 @@ fn independent_domains_reject_cross_domain_mounts() {
         Err(VfsError::CrossesDevices)
     ));
     assert_eq!(
-        detached.attach_detached(&target),
+        detached_handle.attach(&target),
         Err(VfsError::CrossesDevices)
     );
     root.set_shared();
@@ -1752,7 +1752,14 @@ fn detached_file_mount_propagates_only_after_all_targets_are_validated() {
     use axfs_ng_vfs::{Mountpoint, VfsError};
 
     let domain = axfs_ng_vfs::VfsDomain::new();
-    let files = new_more_fs(&domain, "files", false, 100, &[], &["source", "target"]);
+    let files = new_more_fs(
+        &domain,
+        "files",
+        false,
+        100,
+        &[],
+        &["source", "target", "later"],
+    );
     let directories = new_more_fs(&domain, "directories", false, 200, &["target"], &[]);
     let source = Mountpoint::new_root(&files);
     let peer = Mountpoint::new_root(&files);
@@ -1764,6 +1771,7 @@ fn detached_file_mount_propagates_only_after_all_targets_are_validated() {
     let from = source.root_location().lookup_no_follow("source").unwrap();
     let target = source.root_location().lookup_no_follow("target").unwrap();
     let peer_target = peer.root_location().lookup_no_follow("target").unwrap();
+    let anonymous_target = target.clone_detached_mount(false).unwrap();
     let detached = from.clone_detached_mount(false).unwrap();
 
     assert_eq!(detached.attach(&target), Err(VfsError::NotADirectory));
@@ -1779,9 +1787,73 @@ fn detached_file_mount_propagates_only_after_all_targets_are_validated() {
         assert!(mounted.is_root_of_mount());
         assert!(mounted.entry().ptr_eq(from.entry()));
     }
+    assert!(
+        anonymous_target
+            .root_location()
+            .resolve_mountpoint()
+            .entry()
+            .ptr_eq(target.entry()),
+        "an anonymous peer keeps its original file view until attachment"
+    );
+
+    let later_target = source.root_location().lookup_no_follow("later").unwrap();
+    let later = from.clone_detached_mount(false).unwrap();
+    later.attach(&later_target).unwrap();
+    for parent in [&source, &peer] {
+        let mounted = parent.root_location().lookup_no_follow("later").unwrap();
+        assert!(mounted.is_root_of_mount());
+        assert!(mounted.entry().ptr_eq(from.entry()));
+    }
+    later_target.resolve_mountpoint().detach_mount().unwrap();
+    drop(later);
     drop(detached);
     target.resolve_mountpoint().detach_mount().unwrap();
     assert!(!peer_target.is_mountpoint());
+}
+
+#[test]
+fn shared_subdirectory_bind_receives_only_mounts_below_its_root() {
+    use axfs_ng_vfs::{Mountpoint, VfsDomain};
+
+    let domain = VfsDomain::new();
+    let fs = new_more_fs(&domain, "shared", false, 100, &["user", "other"], &[]);
+    let outer = new_more_fs(&domain, "outer", false, 200, &["bind"], &[]);
+    let inner = new_more_fs(&domain, "inner", false, 300, &[], &[]);
+    let root = Mountpoint::new_root(&fs);
+    let destination = Mountpoint::new_root(&outer);
+    root.set_shared();
+    let source = root.root_location();
+    let user = source.lookup_no_follow("user").unwrap();
+    user.entry()
+        .as_dir()
+        .unwrap()
+        .create(
+            "session",
+            CreateSpec::Directory,
+            CreateAttr::new(axfs_ng_vfs::NodePermission::default(), 0, 0),
+        )
+        .unwrap();
+    let bound = destination
+        .root_location()
+        .lookup_no_follow("bind")
+        .unwrap()
+        .bind_mount(&user, false)
+        .unwrap();
+    let alias = bound.root_location();
+    let outside = source
+        .lookup_no_follow("other")
+        .unwrap()
+        .mount(&inner)
+        .unwrap();
+    assert!(bound.children().is_empty());
+    let target = user.lookup_no_follow("session").unwrap();
+    let mounted = target.mount(&inner).unwrap();
+    let counterpart = alias.lookup_no_follow("session").unwrap();
+    assert!(counterpart.is_root_of_mount());
+    assert_eq!(counterpart.mountpoint().device(), mounted.device());
+    mounted.root_location().unmount().unwrap();
+    assert!(bound.children().is_empty());
+    outside.root_location().unmount().unwrap();
 }
 
 #[test]

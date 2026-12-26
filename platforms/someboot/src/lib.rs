@@ -18,6 +18,8 @@ extern crate core;
 
 pub mod boot_resources;
 pub mod handoff;
+#[cfg(not(target_os = "uefi"))]
+pub mod kernel_image;
 
 cfg_select! {
     not(target_os = "uefi") => {
@@ -229,6 +231,29 @@ cfg_select! {
             /// Returns the virtual address of the secondary-CPU entry stub.
             fn secondary_entry_fn_address() -> *const ();
 
+            /// Returns the entry a secondary CPU calls once it runs at its final
+            /// virtual address.
+            ///
+            /// The default is the shared secondary entry. An architecture that
+            /// must install its final address-space root before any shared code
+            /// runs overrides this with its own transition entry.
+            fn secondary_kernel_entry_fn_address() -> *const () {
+                crate::entry::secondary_entry as *const ()
+            }
+
+            /// Selects the page-table root recorded for secondary CPU startup.
+            ///
+            /// `None` keeps the boot root, which is what every architecture
+            /// hands to a secondary CPU today and what a build without an
+            /// independent final page table must keep. An architecture that
+            /// keeps a smaller permanent root for the transition window returns
+            /// that root; the caller reports that same decision as the boot
+            /// root's retirement instead of republishing it elsewhere.
+            fn secondary_boot_table_paddr(boot_table: usize, final_table: usize) -> Option<usize> {
+                let _ = (boot_table, final_table);
+                None
+            }
+
             /// Delivers the architecture-specific wake request to one secondary CPU.
             ///
             /// # Safety
@@ -250,17 +275,6 @@ cfg_select! {
             /// `addr` is the range start and `size` is its length in bytes;
             /// the caller must provide a mapped range that does not wrap.
             fn dcache_range(op: DCacheOp, addr: usize, size: usize);
-
-            /// Prepare cached pages before creating an uncached DMA alias.
-            fn dma_coherent_before_map_uncached(addr: usize, size: usize) {
-                Self::dcache_range(DCacheOp::CleanInvalidate, addr, size);
-            }
-
-            /// Order accesses before removing an uncached DMA alias.
-            fn dma_coherent_before_unmap_uncached(_addr: usize, _size: usize) {}
-
-            /// Complete ordering after a DMA coherent alias update.
-            fn dma_coherent_after_mapping_update() {}
 
             /// Continues kernel entry using the firmware boot state.
             ///
@@ -370,11 +384,14 @@ cfg_select! {
 
         /// Finalizes secondary page-table metadata on the primary CPU.
         ///
+        /// Returns whether the wide boot root has been retired. The primary
+        /// switched roots and no later secondary startup can load the old one.
+        ///
         /// # Safety
         /// Call once with local IRQs masked, after installing the primary page
         /// table and before any secondary can access its boot metadata.
-        pub unsafe fn post_allocator() {
-            smp::finalize_secondary_boot_metadata();
+        pub unsafe fn post_allocator() -> bool {
+            smp::finalize_secondary_boot_metadata()
         }
 
         /// Returns boot arguments captured from FDT, UEFI load options, or built into the image.

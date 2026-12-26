@@ -21,7 +21,7 @@ MODULE_PATH = Path(__file__).with_name("ci_plan.py")
 sys.path.insert(0, str(MODULE_PATH.parent))
 
 from ci_impact import analyze_changed_paths
-from ci_suite import SUITE_ROOTS
+from ci_suite import SUITE_ROOTS, _discover_runtime_cases
 from check_ci_routing import mapping_block, named_step_block
 IMPACT_SPEC = importlib.util.spec_from_file_location(
     "ci_impact", MODULE_PATH.with_name("ci_impact.py")
@@ -49,13 +49,14 @@ def main_test_rows(plan: dict) -> list[dict]:
     ]
 
 
-def board_type_by_board_name() -> dict[str, str]:
-    """Map registered board routes to their physical board_type declarations."""
-    board_types: dict[str, str] = {}
-    for suite_root in SUITE_ROOTS.values():
-        for config in (ci_plan.WORKSPACE_ROOT / suite_root).rglob("board-*.toml"):
-            name = config.stem.removeprefix("board-")
-            board_types.setdefault(name, tomllib.loads(config.read_text()).get("board_type", ""))
+def board_types_by_case() -> dict[tuple[str, str, str], str]:
+    """A board model can have different physical fixtures for different cases."""
+    board_types = {}
+    for os_name, suite_root in SUITE_ROOTS.items():
+        for case in _discover_runtime_cases(ci_plan.WORKSPACE_ROOT / suite_root, os_name):
+            if case.board:
+                config = tomllib.loads(case.runtime_config.read_text())
+                board_types[case.kind, case.board, case.case] = config.get("board_type", case.board)
     return board_types
 
 
@@ -208,27 +209,68 @@ command = "cargo xtask clippy --all"
         )
 
         plan = ci_plan.build_benchmarks_plan(context)
+        manual = ci_plan.build_benchmarks_plan(
+            ci_plan.replace(context, event_name="workflow_dispatch")
+        )
+        self.assertEqual(manual, plan)
 
         self.assertEqual(
             set(plan),
             {
-                "prepare_matrix",
+                "arceos_performance_matrix",
                 "axvisor_performance_matrix",
                 "starry_performance_matrix",
                 "starry_board_performance_matrix",
             },
         )
+        arceos_rows = plan["arceos_performance_matrix"]["include"]
         axvisor_rows = plan["axvisor_performance_matrix"]["include"]
         starry_qemu_rows = plan["starry_performance_matrix"]["include"]
         starry_board_rows = plan["starry_board_performance_matrix"]["include"]
+        self.assertTrue(arceos_rows)
         self.assertTrue(axvisor_rows)
         self.assertTrue(starry_qemu_rows)
         self.assertTrue(starry_board_rows)
 
-        rows = axvisor_rows + starry_qemu_rows + starry_board_rows
+        component_rows = {
+            row["id"]: row
+            for row in arceos_rows
+            if row["id"].startswith("arceos-performance-component-")
+        }
+        self.assertEqual(
+            {
+                row["id"]: (row["command"], row["resource_group"])
+                for row in component_rows.values()
+            },
+            {
+                f"arceos-performance-component-{mode}-orangepi-5-plus": (
+                    f"apps/arceos/component-bench/run.sh board {mode} --raw",
+                    "orangepi-5-plus",
+                )
+                for mode in ("load", "call")
+            },
+        )
+        runtime_rows = [
+            row
+            for row in arceos_rows
+            if row["id"] == "arceos-performance-runtime-memory-aarch64"
+        ]
+        self.assertEqual(len(runtime_rows), 1)
+        runtime_row = runtime_rows[0]
+        rows = arceos_rows + axvisor_rows + starry_qemu_rows + starry_board_rows
         self.assertEqual(len(rows), len(expected_ids))
         self.assertEqual({row["id"] for row in rows}, expected_ids)
         self.assertTrue(all(row["performance_report"] for row in rows))
+        for row in arceos_rows:
+            self.assertEqual(row["group"], "ArceOS")
+            self.assertEqual(row["performance_artifact_prefix"], "arceos-nightly-performance")
+            self.assertEqual(row["cache_key"], "")
+        for row in component_rows.values():
+            self.assertIn("board", row["runs_on"])
+            self.assertTrue(row["resource_group"])
+        self.assertNotIn("board", runtime_row["runs_on"])
+        self.assertIn("qcs", runtime_row["runs_on"])
+        self.assertEqual(runtime_row["resource_group"], "")
         self.assertTrue(
             all(
                 row["group"] == ci_plan.AXVISOR_BENCHMARK_GROUP
@@ -248,13 +290,19 @@ command = "cargo xtask clippy --all"
         self.assertTrue(
             all("board" in row["runs_on"] for row in starry_board_rows)
         )
-        self.assertTrue(
-            all(row["download_xtask_bin_artifact"] for row in starry_rows)
-        )
+        for row in rows:
+            self.assertFalse(row["download_xtask_bin_artifact"], row["id"])
+            self.assertFalse(row["upload_xtask_bin_artifact"], row["id"])
         self.assertTrue(
             all(
                 row["performance_artifact_prefix"] == "axvisor-nightly-performance"
                 for row in axvisor_rows
+            )
+        )
+        self.assertTrue(
+            all(
+                row["performance_artifact_prefix"] == "arceos-nightly-performance"
+                for row in arceos_rows
             )
         )
         self.assertTrue(
@@ -264,15 +312,6 @@ command = "cargo xtask clippy --all"
                 for row in starry_rows
             )
         )
-        producer, = plan["prepare_matrix"]["include"]
-        self.assertTrue(producer["upload_xtask_bin_artifact"])
-        self.assertEqual(producer["command"], "cargo build -p tg-xtask")
-        for row in starry_rows:
-            self.assertEqual(
-                row["xtask_bin_artifact_name"],
-                producer["xtask_bin_artifact_name"],
-            )
-
         with self.assertRaises(ci_plan.PlanError):
             ci_plan.build_benchmarks_plan(
                 ci_plan.replace(context, event_name="pull_request")
@@ -281,6 +320,91 @@ command = "cargo xtask clippy --all"
     def test_axvisor_nightly_rejects_incremental_pr_mode(self):
         with self.assertRaises(ci_plan.PlanError):
             ci_plan.build_axvisor_nightly_plan(self.upstream)
+
+    def test_component_benchmark_suite_paths_select_the_matching_modes(self) -> None:
+        checks = ci_plan.load_catalog(ci_plan.MAIN_PLAN_MANIFESTS)
+        for check in checks:
+            if (
+                check["phase"] != "benchmark"
+                or check["group"] != ci_plan.ARCEOS_BENCHMARK_GROUP
+                or not check["id"].startswith("arceos-performance-component-")
+            ):
+                continue
+            suite, = check["suite"]
+            self.assertEqual(suite["kind"], "arceos-app-board")
+            self.assertTrue(suite["cases"])
+            for case in suite["cases"]:
+                with self.subTest(check_id=check["id"], case=case):
+                    selections = ci_plan.resolve_suite_selections(
+                        ci_plan.WORKSPACE_ROOT,
+                        checks,
+                        [f"apps/arceos/{case}"],
+                    )
+                    self.assertIn(
+                        check["id"],
+                        [selection.template_id for selection in selections],
+                    )
+
+        # The shared application directory selects both modes, while each mode's
+        # own board and build configuration selects only that check.
+        for filename, modes in (
+            (None, ("load", "call")),
+            ("run.sh", ("load", "call")),
+            ("board-orangepi-5-plus.toml", ("load",)),
+            ("build-aarch64-unknown-none-softfloat.toml", ("load",)),
+            ("module/src/rr.rs", ("load",)),
+            ("src/dynamic.rs", ("load",)),
+            ("call-board.toml", ("call",)),
+            ("call-build.toml", ("call",)),
+            ("src/call.rs", ("call",)),
+        ):
+            path = "apps/arceos/component-bench" + (
+                f"/{filename}" if filename else ""
+            )
+            with self.subTest(path=path):
+                selections = ci_plan.resolve_suite_selections(
+                    ci_plan.WORKSPACE_ROOT,
+                    checks,
+                    [path],
+                )
+                self.assertCountEqual(
+                    [selection.template_id for selection in selections],
+                    [
+                        f"arceos-performance-component-{mode}-orangepi-5-plus"
+                        for mode in modes
+                    ],
+                )
+
+    def test_component_benchmark_path_reaches_main_plan_impact(self) -> None:
+        path = "apps/arceos/component-bench/src/dynamic.rs"
+        impact = analyze_changed_paths(
+            ci_plan.WORKSPACE_ROOT,
+            [Path(path)],
+            {},
+        )
+        self.assertFalse(impact.full, impact.reason)
+        self.assertTrue(impact.exclusive)
+        self.assertEqual(impact.ignored_apps, ())
+        self.assertEqual(impact.test_suite_paths, (path,))
+
+        context = ci_plan.PlanContext(
+            repository="rcore-os/tgoskits",
+            repository_owner="rcore-os",
+            event_name="pull_request",
+            head_repository="rcore-os/tgoskits",
+            impact=impact,
+        )
+        plan = ci_plan.build_main_plan(context)
+        selected_ids = [
+            row["id"]
+            for row in plan["static_matrix"]["include"]
+            + main_test_rows(plan)
+        ]
+        summary = ci_plan.render_summary(impact, selected_ids, [])
+        self.assertIn("benchmark-host-checks", selected_ids)
+        self.assertIn(f"- Test suites: `{path}`", summary)
+        self.assertIn("- Ignored apps: none", summary)
+        self.assertTrue(plan["static_required"])
 
     def test_axvisor_nightly_preserves_runner_owner_restrictions(self):
         context = ci_plan.PlanContext(
@@ -830,6 +954,28 @@ upload_xtask_bin_artifact = true
         with self.assertRaisesRegex(ci_plan.PlanError, "not registered"):
             ci_plan.build_main_plan(context)
 
+    def test_benchmark_changes_run_host_checks_without_measurements_on_pr(self) -> None:
+        for path, suite_only in (
+            ("benchmarks/arceos/runtime-memory/benchmark.sh", True),
+            ("benchmarks/starry/block-rw-bench/rust/tests/board_profiles.rs", True),
+            ("apps/arceos/component-bench/module/src/rr.rs", True),
+            ("apps/arceos/task-switch/src/convert.rs", False),
+            ("scripts/axbuild/src/execution/board.rs", False),
+        ):
+            with self.subTest(path=path):
+                impact = analyze_changed_paths(ci_plan.WORKSPACE_ROOT, [Path(path)], {})
+                self.assertEqual(impact.exclusive, suite_only)
+                plan = ci_plan.build_main_plan(ci_plan.replace(self.upstream, impact=impact))
+                self.assertTrue(plan["static_required"])
+                rows = self.assert_unique_ids(main_test_rows(plan))
+                self.assertFalse(any(row["performance_report"] for row in rows.values()))
+                if suite_only:
+                    self.assertEqual(set(rows), {"benchmark-host-checks"})
+                host = rows["benchmark-host-checks"]
+                self.assertEqual(host["group"], "Workspace")
+                self.assertEqual(host["runs_on"], ["ubuntu-latest"])
+                self.assertFalse(host["download_xtask_bin_artifact"])
+
     def test_manual_axvisor_app_paths_do_not_require_ci_registration(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -1159,7 +1305,8 @@ command = "true"
         ]
         benchmark_plan = ci_plan.build_benchmarks_plan(context)
         benchmark_rows = (
-            benchmark_plan["axvisor_performance_matrix"]["include"]
+            benchmark_plan["arceos_performance_matrix"]["include"]
+            + benchmark_plan["axvisor_performance_matrix"]["include"]
             + benchmark_plan["starry_performance_matrix"]["include"]
             + benchmark_plan["starry_board_performance_matrix"]["include"]
         )
@@ -1172,37 +1319,25 @@ command = "true"
             for check in catalog.values()
             if check.get("resource_group")
         }
-        board_types = board_type_by_board_name()
+        board_types = board_types_by_case()
         board_groups: dict[str, set[str]] = {}
         for row in (*main_rows, *nightly_rows, *benchmark_rows):
             check = catalog[row["id"]]
             boards = {
-                registration["board"]
+                board_types.get((registration["kind"], registration["board"], case), registration["board"]).lower()
                 for registration in check.get("suite", ())
                 if "board" in registration
+                for case in registration.get("cases", [None])
             }
             if boards:
                 self.assertIn("board", row["runs_on"])
+                possible_groups = declared_groups.copy()
                 for board in boards:
-                    board_groups.setdefault(board, set()).add(
-                        row["resource_group"]
-                    )
-                possible_groups = set.intersection(
-                    *(
-                        {
-                            group
-                            for group in declared_groups
-                            # The suite name can identify a shared runner group
-                            # even when the case leases a registered board alias.
-                            if any(
-                                name.lower() == group.lower()
-                                or name.lower().startswith(f"{group.lower()}-")
-                                for name in (board, board_types.get(board, board))
-                            )
-                        }
-                        for board in boards
-                    )
-                )
+                    board_groups.setdefault(board, set()).add(row["resource_group"])
+                    # Prefer the specific fixture over a shared model prefix.
+                    matches = {group for group in declared_groups
+                               if board == group or board.startswith(f"{group}-")}
+                    possible_groups &= {max(matches, key=len)} if matches else set()
                 if possible_groups:
                     self.assertTrue(
                         row["resource_group"],
@@ -1322,6 +1457,34 @@ node_version = "latest"
                         "command"
                     ],
                     selection.command,
+                )
+
+    def test_main_check_cannot_have_application_only_impact(self) -> None:
+        check = {
+            "id": "fixture", "source": "fixture.toml", "phase": "test",
+            "group": "Workspace",
+        }
+        packages = {"app": Path("apps/demo"), "tool": Path("tools/demo")}
+        for scope in (
+            {"impact_paths": ["benchmarks/example"]},
+            {"impact_packages": ["app"]},
+            {"impact_paths": ["apps/example"], "impact_packages": ["app"]},
+        ):
+            with self.subTest(scope=scope):
+                scoped = dict(check, **scope)
+                with self.assertRaisesRegex(ci_plan.PlanError, "application/benchmark-only impact"):
+                    ci_plan._validate_impact_contract([scoped], packages)
+                # Real OS contracts may use applications as fixtures, and a
+                # tool's own regression may consume an app wrapper.
+                ci_plan._validate_impact_contract(
+                    [dict(scoped, impact_targets=["starry:x86_64"])], packages
+                )
+                ci_plan._validate_impact_contract(
+                    [dict(scoped, phase="starry_apps")], packages
+                )
+                ci_plan._validate_impact_contract(
+                    [dict(scoped, impact_paths=[*scope.get("impact_paths", []), "tools/demo"])],
+                    packages,
                 )
 
     def test_manifest_defaults_and_impact_paths(self) -> None:

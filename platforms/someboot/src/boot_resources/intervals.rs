@@ -17,7 +17,7 @@ pub struct BootResourceArena {
     generation: u64,
 }
 impl BootResourceArena {
-    #[cfg(any(feature = "boot-resources", test))]
+    #[cfg(any(feature = "boot-resources", test, feature = "test-fixtures"))]
     pub(super) const fn new() -> Self {
         Self {
             resources: [ResourceSnapshot {
@@ -36,7 +36,7 @@ impl BootResourceArena {
         }
     }
 
-    #[cfg(any(test, all(efi, feature = "boot-resources")))]
+    #[cfg(any(test, feature = "test-fixtures", all(efi, feature = "boot-resources")))]
     pub(super) fn restore(
         &mut self,
         resources: &[ResourceSnapshot],
@@ -59,17 +59,7 @@ impl BootResourceArena {
             next.resources[i] = *resource;
         }
         for allocation in live {
-            if allocation.resource_id == 0
-                || !allocation.range.valid()
-                || !allocation.range.start.is_multiple_of(super::PAGE_SIZE)
-                || !allocation.range.len.is_multiple_of(super::PAGE_SIZE)
-            {
-                return Err(ResourceError::InvalidSnapshot);
-            }
-            if let Some(resource) = resources.iter().find(|r| r.id == allocation.resource_id)
-                && resource.range.overlaps(allocation.range)
-                && allocation.range.start < resource.range.start + resource.initialized
-            {
+            if !allocation.valid_for(resources) {
                 return Err(ResourceError::InvalidSnapshot);
             }
             // Detached or truncated arenas still have live objects. Keep those
@@ -78,6 +68,20 @@ impl BootResourceArena {
         }
         *self = next;
         Ok(())
+    }
+
+    /// Restores resource and live-allocation snapshots for host tests.
+    ///
+    /// This uses the same validation and bounded slot storage as the boot
+    /// handoff restore path, without requiring firmware.
+    #[cfg(feature = "test-fixtures")]
+    pub fn from_snapshots(
+        resources: &[ResourceSnapshot],
+        live: &[AllocationSnapshot],
+    ) -> Result<Self, ResourceError> {
+        let mut arena = Self::new();
+        arena.restore(resources, live)?;
+        Ok(arena)
     }
 
     fn insert(&mut self, allocation: AllocationSnapshot) -> Result<(usize, u64), ResourceError> {
@@ -166,26 +170,47 @@ impl BootResourceArena {
         Ok(())
     }
 
-    /// Retires a range inherited from the previous image and returns its arena.
+    /// Returns the pages outside retained arena capacity without releasing the
+    /// live allocation. `None` means the entire allocation stays in the arena.
+    pub fn transferable_tail(
+        &self,
+        range: PhysicalRange,
+    ) -> Result<Option<PhysicalRange>, ResourceError> {
+        let slot = self.transferred_slot(range)?;
+        let id = self.slots[slot].allocation.resource_id;
+        // Restoration excludes overlaps with other arenas and guarantees the
+        // receiver can retain only a prefix of this live allocation.
+        let start = match self
+            .resources
+            .iter()
+            .find(|r| r.id == id && r.range.overlaps(range))
+        {
+            Some(resource) => resource.range.end().ok_or(ResourceError::InvalidSnapshot)?,
+            None => range.start,
+        };
+        let end = range.end().ok_or(ResourceError::InvalidSnapshot)?;
+        Ok((start < end).then(|| PhysicalRange::new(start, end - start)))
+    }
+
+    fn transferred_slot(&self, range: PhysicalRange) -> Result<usize, ResourceError> {
+        self.slots
+            .iter()
+            .position(|s| s.allocation.resource_id != 0 && s.allocation.range == range)
+            .ok_or(ResourceError::InvalidSnapshot)
+    }
+
+    /// Retires the original reservation, including any retained prefix.
+    ///
+    /// Retiring consumes the live slot. Repeated calls, or calls for a range
+    /// that is no longer a live allocation, return `InvalidSnapshot`.
     ///
     /// # Safety
-    /// All owners and byte borrows of the inherited allocation must have ended.
-    /// A subsequent allocation may reuse this range immediately.
-    pub unsafe fn retire_transferred(&mut self, range: PhysicalRange) -> Option<PhysicalRange> {
-        if let Some(slot) = self
-            .slots
-            .iter_mut()
-            .find(|s| s.allocation.resource_id != 0 && s.allocation.range == range)
-        {
-            let resource_id = slot.allocation.resource_id;
-            slot.allocation = AllocationSnapshot::default();
-            self.resources
-                .iter()
-                .find(|r| r.id == resource_id)
-                .map(|r| r.range)
-        } else {
-            None
-        }
+    /// The caller must be the unique owner of this inherited allocation, with
+    /// no remaining archive borrows. Any pages outside the arena must already
+    /// have transferred to their new owner.
+    pub unsafe fn retire_transferred(&mut self, range: PhysicalRange) -> Result<(), ResourceError> {
+        let slot = self.transferred_slot(range)?;
+        self.release(slot, self.slots[slot].generation)
     }
 
     /// Returns the resource reservations transferred into this arena.
@@ -229,11 +254,17 @@ mod tests {
             )
             .unwrap();
         assert_eq!(arenas.allocate(ResourceId(1), 4096, 4096).unwrap().0, a);
+        assert_eq!(arenas.transferable_tail(b), Ok(None));
         // SAFETY: the test has no mappings or byte borrows of the inherited range.
-        unsafe {
-            assert!(arenas.retire_transferred(b).is_some());
-            assert!(arenas.retire_transferred(b).is_none());
-        }
+        unsafe { arenas.retire_transferred(b) }.unwrap();
+        assert_eq!(
+            unsafe { arenas.retire_transferred(b) },
+            Err(ResourceError::InvalidSnapshot)
+        );
+        assert_eq!(
+            arenas.transferable_tail(b),
+            Err(ResourceError::InvalidSnapshot)
+        );
         for _ in 1..MAX_ALLOCATIONS {
             arenas.allocate(ResourceId(1), 1, 1).unwrap();
         }
@@ -246,6 +277,7 @@ mod tests {
             range: b,
         };
         arenas.restore(&[], &[survivor]).unwrap();
+        assert_eq!(arenas.transferable_tail(b), Ok(Some(b)));
         assert_eq!(
             arenas.allocate(ResourceId(1), 4096, 4096),
             Err(ResourceError::Unavailable)
@@ -262,15 +294,37 @@ mod tests {
             arenas.allocate(ResourceId(1), 1, 1).unwrap().0,
             smaller.range
         );
+        assert_eq!(arenas.transferable_tail(b), Ok(Some(b)));
         // SAFETY: neither range has any live mapping or byte borrow.
-        unsafe {
-            arenas.retire_transferred(b);
-            assert!(
-                arenas
-                    .retire_transferred(PhysicalRange::default())
-                    .is_none()
-            );
-        }
+        unsafe { arenas.retire_transferred(b) }.unwrap();
         assert!(!arenas.live_allocations().contains(&survivor));
+
+        let crossing = AllocationSnapshot {
+            range: PhysicalRange::new(smaller.range.start, 3 * 4096),
+            ..survivor
+        };
+        arenas.restore(&[smaller], &[crossing]).unwrap();
+        let tail = PhysicalRange::new(smaller.range.start + 4096, 2 * 4096);
+        assert_eq!(arenas.transferable_tail(crossing.range), Ok(Some(tail)));
+        // An abandoned offer must still pin the prefix and survive a snapshot.
+        assert!(arenas.live_allocations().contains(&crossing));
+        assert_eq!(
+            arenas.allocate(ResourceId(1), 1, 1),
+            Err(ResourceError::Capacity)
+        );
+        // SAFETY: this metadata-only transfer has no active byte borrows.
+        unsafe { arenas.retire_transferred(crossing.range) }.unwrap();
+        assert_eq!(
+            unsafe { arenas.retire_transferred(crossing.range) },
+            Err(ResourceError::InvalidSnapshot)
+        );
+        assert_eq!(
+            arenas.transferable_tail(crossing.range),
+            Err(ResourceError::InvalidSnapshot)
+        );
+        assert_eq!(
+            arenas.allocate(ResourceId(1), 1, 1).unwrap().0,
+            smaller.range
+        );
     }
 }

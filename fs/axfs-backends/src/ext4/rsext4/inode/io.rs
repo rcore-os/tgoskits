@@ -9,7 +9,7 @@ use axfs_ng_vfs::{
 };
 use rsext4::{PreallocationOptions, RangeOperation, ZeroRangeOptions};
 
-use super::{Inode, into_vfs_err};
+use super::{super::fs::OperationGuard, Inode, into_vfs_err};
 
 impl SymlinkOps for Inode {
     fn has_immutable_target(&self) -> bool {
@@ -32,7 +32,7 @@ impl SymlinkOps for Inode {
 
 impl RegularFileOps for Inode {
     fn pin_data(self: Arc<Self>) -> VfsResult<axfs_ng_vfs::FileNode> {
-        self.require_regular_data()?;
+        self.admit_regular_data()?;
         // InodeLifetime owns this filesystem and inode number, including after
         // rename/unlink. All native data methods below use that held number.
         // The block stack's preparation remains the image/loop owner's duty.
@@ -46,7 +46,7 @@ impl RegularFileOps for Inode {
 
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
         let _inode = self.content_access().write()?;
-        self.require_regular_data()?;
+        let (_operation, _) = self.admit_regular_data()?;
         // Use inode-number-based write so open-unlinked regular files remain
         // writable after their directory entry has been removed.
         self.write_locked(buf, offset).map_err(into_vfs_err)?;
@@ -56,16 +56,9 @@ impl RegularFileOps for Inode {
 
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
         let _inode = self.content_access().write()?;
-        self.require_regular_data()?;
         // The chosen append offset is stable across log-space waits. Every
         // independently opened handle for this inode shares content-write exclusion.
-        let length = self
-            .fs()
-            .lock()
-            .ext4
-            .inode(self.number())
-            .map_err(into_vfs_err)?
-            .size;
+        let (_operation, length) = self.admit_regular_data()?;
         self.write_locked(buf, length).map_err(into_vfs_err)?;
         self.finish_metadata_change()?;
         let end = length
@@ -76,7 +69,7 @@ impl RegularFileOps for Inode {
 
     fn set_len(&self, len: u64) -> VfsResult<()> {
         let _inode = self.content_access().write()?;
-        self.require_regular_data()?;
+        let (_operation, _) = self.admit_regular_data()?;
         // An open-unlinked regular file stays alive by inode number, not by a
         // directory entry.
         let mut resize = rsext4::InodeResize::new(self.number(), len);
@@ -100,7 +93,7 @@ impl RegularFileOps for Inode {
             VfsRangeOperation::InsertRange => RangeOperation::Insert,
         };
         let _inode = self.content_access().write()?;
-        self.require_regular_data()?;
+        let (_operation, _) = self.admit_regular_data()?;
         self.mutate(|ext4| ext4.operate_inode_range(self.number(), offset, len, operation))
             .map_err(into_vfs_err)?;
         self.finish_metadata_change()
@@ -118,11 +111,18 @@ impl RegularFileOps for Inode {
 }
 
 impl Inode {
-    fn require_regular_data(&self) -> VfsResult<()> {
-        if self.metadata()?.node_type != axfs_ng_vfs::NodeType::RegularFile {
+    /// Type validation can fault in a cold inode. Keep the same admission
+    /// through mutation and sync, and reuse the validated size for append.
+    fn admit_regular_data(&self) -> VfsResult<(OperationGuard<'_>, u64)> {
+        let operation = self.fs().admit_operation()?;
+        let inode = self
+            .fs()
+            .read_admitted_live_inode_info(self.number())
+            .map_err(into_vfs_err)?;
+        if inode.file_type() != rsext4::DirectoryEntryType::RegularFile {
             return Err(VfsError::OperationNotSupported);
         }
-        Ok(())
+        Ok((operation, inode.size))
     }
 
     fn write_locked(&self, bytes: &[u8], offset: u64) -> rsext4::Ext4Result<()> {
@@ -132,9 +132,11 @@ impl Inode {
             .ext4
             .inode_has_restartable_writes(self.number())?
         {
-            self.fs().write_extent_inode(self.number(), offset, bytes)
+            self.fs()
+                .write_admitted_extent_inode(self.number(), offset, bytes)
         } else {
-            self.fs().write_legacy_inode(self.number(), offset, bytes)
+            self.fs()
+                .write_admitted_legacy_inode(self.number(), offset, bytes)
         }
     }
 }

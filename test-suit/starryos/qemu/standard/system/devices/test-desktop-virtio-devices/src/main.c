@@ -20,6 +20,8 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <stdint.h>
+#include <string.h>
+#include <sys/syscall.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -180,6 +182,50 @@ static void test_drm_device(void)
     close(fd);
 }
 
+static int read_event_attr(const char *event, const char *attr, char *buf, size_t size)
+{
+    char path[256];
+    snprintf(path, sizeof(path), "/sys/class/input/%s/%s", event, attr);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0, "open an attribute of the registered input device");
+    if (fd < 0) return -1;
+    ssize_t n = syscall(SYS_read, fd, buf, size - 1);
+    CHECK_CLEANUP(close(fd) == 0, "close attribute descriptor");
+    CHECK(n > 0 && (size_t)n < size - 1, "read complete input attribute");
+    if (n <= 0 || (size_t)n >= size - 1) return -1;
+    buf[n] = 0;
+    return 0;
+}
+
+static void check_input_identity(const char *event, const char *name, struct input_id id,
+                                 unsigned events, int keyboard, int mouse)
+{
+    char text[2048], expected[256];
+    if (read_event_attr(event, "device/name", text, sizeof(text))) return;
+    snprintf(expected, sizeof(expected), "%s\n", name);
+    CHECK(!strcmp(text, expected), "evdev and sysfs return the same input name");
+    if (read_event_attr(event, "device/capabilities/ev", text, sizeof(text))) return;
+    snprintf(expected, sizeof(expected), "%x\n", events);
+    CHECK(!strcmp(text, expected), "sysfs event types match EVIOCGBIT");
+    if (read_event_attr(event, "device/uevent", text, sizeof(text))) return;
+    snprintf(expected, sizeof(expected), "PRODUCT=%x/%x/%x/%x\n",
+             id.bustype, id.vendor, id.product, id.version);
+    CHECK(strstr(text, expected) != NULL, "input uevent product matches EVIOCGID");
+    snprintf(expected, sizeof(expected), "NAME=\"%s\"\n", name);
+    CHECK(strstr(text, expected) != NULL, "input uevent name matches EVIOCGNAME");
+    snprintf(expected, sizeof(expected), "EV=%x\n", events);
+    CHECK(strstr(text, expected) != NULL, "input uevent advertises actual event types");
+    CHECK((strstr(text, "KEY=") != NULL) == !!(events & (1U << EV_KEY)),
+          "KEY bitmap is present only when key events are supported");
+    for (int child = 0; child < 2; ++child) {
+        if (child && read_event_attr(event, "uevent", text, sizeof(text))) return;
+        CHECK((strstr(text, "ID_INPUT_KEYBOARD=1\n") != NULL) == keyboard,
+              "input keyboard tag matches keyboard capabilities");
+        CHECK((strstr(text, "ID_INPUT_MOUSE=1\n") != NULL) == mouse,
+              "input mouse tag matches pointer capabilities");
+    }
+}
+
 static int classify_event_device(const char *path)
 {
     int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
@@ -194,18 +240,18 @@ static int classify_event_device(const char *path)
     CHECK(major(st.st_rdev) == 13 && minor(st.st_rdev) >= 64,
           "event device uses Linux evdev major/minor range");
 
-    char name[128] = {0};
-    int rc = ioctl(fd, EVIOCGNAME(sizeof(name)), name);
-    CHECK(rc >= 0, "EVIOCGNAME succeeds");
+    char name[130] = {0};
+    int rc = syscall(SYS_ioctl, fd, EVIOCGNAME(sizeof(name) - 1), name);
+    CHECK(rc > 0 && (size_t)rc == strlen(name) + 1, "EVIOCGNAME includes its terminator");
     if (rc >= 0) {
         printf("  INFO | %s | name=%s\n", path, name);
     }
 
     struct input_id id = {0};
-    CHECK_RET(ioctl(fd, EVIOCGID, &id), 0, "EVIOCGID succeeds");
+    CHECK_RET(syscall(SYS_ioctl, fd, EVIOCGID, &id), 0, "EVIOCGID succeeds");
 
     unsigned char ev_bits[(EV_MAX + 8) / 8] = {0};
-    rc = ioctl(fd, EVIOCGBIT(0, sizeof(ev_bits)), ev_bits);
+    rc = syscall(SYS_ioctl, fd, EVIOCGBIT(0, sizeof(ev_bits)), ev_bits);
     CHECK(rc >= 0, "EVIOCGBIT(0) succeeds");
     int has_keys = rc >= 0 && has_bit(ev_bits, sizeof(ev_bits), EV_KEY);
     int has_rel = rc >= 0 && has_bit(ev_bits, sizeof(ev_bits), EV_REL);
@@ -246,6 +292,10 @@ static int classify_event_device(const char *path)
         CHECK(rc >= 0, "EVIOCGPROP succeeds on pointer candidate");
         is_pointer = rc >= 0 && has_bit(prop_bits, sizeof(prop_bits), INPUT_PROP_POINTER);
     }
+
+    uint32_t events;
+    memcpy(&events, ev_bits, sizeof(events));
+    check_input_identity(strrchr(path, '/') + 1, name, id, events, is_keyboard, is_pointer);
 
     struct pollfd pfd = { .fd = fd, .events = POLLIN };
     rc = poll(&pfd, 1, 0);

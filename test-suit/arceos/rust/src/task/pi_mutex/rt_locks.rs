@@ -19,7 +19,7 @@ pub(super) fn run() {
 fn pi_timeout_preserves_other_donation() {
     use ax_std::os::arceos::{
         api::time::ax_monotonic_time,
-        sync::{PiWaitError, TimedMutexExt},
+        sync::PiWaitError,
         task::thread::{ThreadState, current},
     };
 
@@ -690,7 +690,7 @@ fn pi_deadline() -> ax_task::time::MonotonicDeadline {
 
 fn timed_pi_cleanup() {
     use ax_task::{
-        sync::{Mutex, PiWaitError, TimedMutexExt, fail_next_park_timer_registration},
+        sync::{Mutex, PiWaitError, fail_next_park_timer_registration},
         thread::{TaskError, current::current_thread_handle},
         time::MonotonicDeadline,
     };
@@ -728,7 +728,6 @@ fn timed_pi_cleanup() {
 fn pi_handoff_wins_over_timeout() {
     use ax_std::os::arceos::{
         api::time::ax_monotonic_time,
-        sync::TimedMutexExt,
         task::thread::{ThreadState, current},
     };
 
@@ -780,7 +779,7 @@ fn pi_handoff_wins_over_timeout() {
 // must change its selection key, without propagating PI into the semaphore.
 fn donation_reorders_blocked_owner() {
     use ax_task::{
-        sync::{InterruptibleMutexExt, Mutex, PiWaitError, Semaphore, WaitOrder},
+        sync::{Mutex, PiWaitError, Semaphore, WaitOrder},
         thread::ThreadState,
     };
 

@@ -10,7 +10,7 @@ entry_point = 0x4008_0000
 kernel_path = "arceos-aarch64.bin"
 kernel_load_addr = 0x4008_0000
 memory_regions = [
-    [0x8000_0000, 0x4000_0000, 0x7, 1],
+    { size = 0x4000_0000, placement = "identity" },
 ]
 
 # The virtual UART and interrupt controller are supplied by the machine profile.

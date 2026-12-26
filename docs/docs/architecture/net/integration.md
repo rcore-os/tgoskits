@@ -155,7 +155,7 @@ API 层只做语言级或 POSIX 风格的入口适配。具体协议状态、端
 
 | 上层操作 | `ax-net` 入口 | 说明 |
 | --- | --- | --- |
-| `socket(AF_INET, SOCK_STREAM)` | `Socket::Tcp(TcpSocket::new())` | 创建 TCP socket，加入统一 socket facade |
+| `socket(AF_INET, SOCK_STREAM)` | `TcpSocket::new()?.into()` | 创建 TCP socket，流缓冲区分配失败沿现有错误转换返回 `ENOMEM`；成功后加入统一 socket facade |
 | `connect()` | `SocketOps::connect()` | TCP/UDP/raw 各自根据地址族和 route decision 处理 |
 | `bind()` | `SocketOps::bind()` | 绑定本地地址时可推导 `DeviceBinding` |
 | `poll()` / `select()` / `epoll()` | `SocketOps::poll()` | 查询 readiness 并注册 waker |

@@ -1,0 +1,147 @@
+.hero {
+  background: radial-gradient(ellipse at 5% 0%, color-mix(in srgb, var(--site-accent) 9%, transparent), transparent 65%),
+    var(--ifm-background-color);
+  border-bottom: 1px solid var(--site-border);
+}
+.inner {
+  width: min(88%, 1280px);
+  margin-inline: auto;
+  padding-block: clamp(3rem, 6vw, 6.5rem);
+  display: grid;
+  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
+  align-items: center;
+  gap: clamp(2rem, 5vw, 6rem);
+}
+.intro h1 {
+  font-size: clamp(3rem, 5.2vw, 5rem);
+  letter-spacing: -.055em;
+  line-height: 1.1;
+  margin: 0 0 1.1rem;
+}
+.intro p {
+  max-width: 28em;
+  color: var(--site-muted);
+  font-size: clamp(1rem, 1.25vw, 1.2rem);
+  line-height: 1.8;
+  margin-bottom: 1.8rem;
+  text-wrap: pretty;
+}
+.guide {
+  min-width: 0;
+  background: var(--site-surface);
+  padding: clamp(1.25rem, 2.3vw, 2.25rem);
+  border: 1px solid var(--site-border);
+  border-radius: var(--site-card-radius);
+  box-shadow: 0 14px 48px -24px rgb(18 63 72 / 30%);
+}
+.guide header, .guide footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+}
+.guide h2 { margin: 0; font-size: 1.5rem; }
+.switcher {
+  display: flex;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--ifm-color-emphasis-100);
+}
+.switcher button, .snippet button {
+  cursor: pointer;
+  border: 0;
+  color: var(--site-muted);
+  background: transparent;
+  border-radius: 7px;
+}
+.switcher button { min-height: 36px; padding: 0 .95rem; font-size: .92rem; font-weight: 600; }
+.switcher button[aria-pressed='true'] { color: var(--site-on-accent); background: var(--site-accent); }
+.guide ol {
+  padding: 0;
+  margin: 1.5rem 0 1.25rem;
+  list-style: none;
+  counter-reset: step;
+  display: grid;
+  gap: 1.25rem;
+}
+.guide li { position: relative; padding-left: 2.2rem; margin: 0; }
+.guide li::before {
+  counter-increment: step;
+  content: counter(step);
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: grid;
+  place-items: center;
+  width: 1.55rem;
+  height: 1.55rem;
+  font-size: .85rem;
+  font-weight: 700;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--site-accent) 10%, transparent);
+  color: var(--site-accent);
+}
+.guide h3 { font-size: 1rem; line-height: 1.55; margin: 0 0 .5rem; }
+.guide p { font-size: .95rem; color: var(--site-muted); margin: 0; }
+.guide p code { overflow-wrap: anywhere; }
+.guide footer { padding-top: 1rem; border-top: 1px solid var(--site-border); font-size: .85rem; color: var(--site-muted); }
+.guide footer a { font-weight: 600; }
+.snippet {
+  display: flex;
+  align-items: center;
+  background: var(--ifm-color-emphasis-100);
+  border-radius: var(--site-control-radius);
+  padding: .25rem;
+}
+.snippet code {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  color: var(--site-text);
+  background: transparent;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: .35rem .55rem;
+  line-height: 1.65;
+  font-size: .875rem;
+}
+.snippet button {
+  position: relative;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 44px;
+  height: 44px;
+}
+.snippet button:hover { color: var(--site-accent); background: var(--site-surface); }
+.snippet span:not(:empty) {
+  position: absolute;
+  bottom: 100%;
+  right: 0;
+  white-space: nowrap;
+  color: var(--site-on-accent);
+  background: var(--site-accent);
+  border-radius: 6px;
+  padding: .25rem .5rem;
+}
+@media (max-width: 1100px) {
+  .inner { width: min(94%, 1000px); gap: 1.5rem; grid-template-columns: .8fr 1.2fr; }
+}
+@media (max-width: 850px) {
+  .inner { width: min(calc(100% - 2rem), 620px); grid-template-columns: minmax(0, 1fr); padding-block: 2rem; }
+  .intro h1 { font-size: 2.6rem; margin-bottom: .6rem; }
+  .intro p { max-width: none; margin-bottom: 1rem; line-height: 1.6; }
+  .intro a { padding: .55rem .9rem; }
+}
+@media (max-width: 520px) {
+  .inner { padding-block: 1.25rem; gap: 1.25rem; }
+  .intro h1 { font-size: 2.2rem; }
+  .guide { padding: 1rem; }
+  .guide h2 { font-size: 1.25rem; }
+  .switcher button { padding: 0 .7rem; }
+  .guide ol { gap: 1rem; margin-block: 1rem; }
+  .guide li { padding: 0; }
+  .guide h3 { padding-left: 2rem; font-size: .95rem; }
+  .snippet code { font-size: .85rem; }
+}

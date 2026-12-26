@@ -2,14 +2,14 @@ use alloc::{ffi::CString, string::ToString, vec, vec::Vec};
 use core::{
     ffi::{c_char, c_int},
     mem::{offset_of, size_of},
-    time::Duration,
 };
 
 use ax_fs_ng::vfs::{current_fs_context, sync_all_cached_files};
 use ax_runtime::hal::time::wall_time;
 use axfs_ng_vfs::{
-    CreateAttr, CreateSpec, DeviceId, DirectoryCursor, FileExtentTarget, MetadataUpdate,
-    NodePermission, NodeType, PinnedLocation, RemoveEffect, RenameOptions, VfsError, path::Path,
+    CreateAttr, CreateSpec, DeviceId, DirectoryCursor, FileExtentTarget, FileTime, Location,
+    Metadata, MetadataUpdate, NodePermission, NodeType, PinnedLocation, RemoveEffect,
+    RenameOptions, TimeUpdate, VfsError, path::Path,
 };
 use linux_raw_sys::{
     general::*,
@@ -19,13 +19,16 @@ use linux_raw_sys::{
 use crate::{
     Errno, StarryError, StarryResult,
     file::{
-        Directory, FileLike, current_fd_table, fd_is_path, fs_snapshot, get_file_like, resolve_at,
-        with_fs_snapshot,
+        Directory, FileLike, current_fd_table, fs_snapshot, get_file_like, resolve_at,
+        resolve_open_file, with_fs_snapshot,
     },
     mm::{VmMutPtr, VmPtr, vm_load_path_string, vm_load_string, vm_write_slice},
-    task::UserTaskRef,
-    time::TimeValueLike,
+    task::{Cred, UserTaskRef},
 };
+
+fn current_file_time() -> FileTime {
+    FileTime::from_duration_saturating(wall_time())
+}
 
 /// `FIOCLEX` / `FIONCLEX`: set / clear the close-on-exec flag on a file descriptor
 /// via `ioctl` (the ioctl spelling of `fcntl(fd, F_SETFD, ...)`). libc/musl and CPython
@@ -280,7 +283,7 @@ pub fn sys_chroot(current: &UserTaskRef, path: *const c_char) -> StarryResult<is
     let loc = snapshot.resolve_checked(path, check_search)?;
     loc.check_is_dir()?;
     check_search(&loc)?;
-    if !credentials.has_cap_sys_chroot() {
+    if !credentials.has_local_cap(linux_raw_sys::general::CAP_SYS_CHROOT) {
         return Err(StarryError::OperationNotPermitted);
     }
     let root = loc.absolute_path()?.to_string();
@@ -803,57 +806,61 @@ pub fn sys_fchownat(
     let loc = resolve_at(dirfd, path.as_deref(), flags, &cred)?
         .into_file()
         .ok_or(StarryError::BadFileDescriptor)?;
-    let meta = loc.metadata()?;
 
-    // Permission checks following Linux semantics:
-    // - Changing the file owner (uid) requires CAP_CHOWN.
-    // - Changing the file group (gid) without CAP_CHOWN is allowed only if
-    //   the caller owns the file and the target group is one the caller
-    //   belongs to.
-    let changing_owner = uid != -1 && uid as u32 != meta.uid;
-    let changing_group = gid != -1 && gid as u32 != meta.gid;
+    loc.with_metadata_transaction(|tx| {
+        let meta = tx.metadata()?;
 
-    if changing_owner && !cred.has_cap_chown() {
-        return Err(StarryError::OperationNotPermitted);
-    }
+        // Permission checks following Linux semantics:
+        // - Changing the file owner (uid) requires CAP_CHOWN.
+        // - Changing the file group (gid) without CAP_CHOWN is allowed only if
+        //   the caller owns the file and the target group is one the caller
+        //   belongs to.
+        let changing_owner = uid != -1 && uid as u32 != meta.uid;
+        let changing_group = gid != -1 && gid as u32 != meta.gid;
 
-    if changing_group && !cred.has_cap_chown() {
-        // Non-root: must own the file and target group must be in our groups.
-        if cred.fsuid != meta.uid {
+        if changing_owner && !cred.has_cap_chown() {
             return Err(StarryError::OperationNotPermitted);
         }
-        if !cred.in_group(gid as u32) {
-            return Err(StarryError::OperationNotPermitted);
+
+        if changing_group && !cred.has_cap_chown() {
+            // Non-root: must own the file and target group must be in our groups.
+            if cred.fsuid != meta.uid {
+                return Err(StarryError::OperationNotPermitted);
+            }
+            if !cred.in_group(gid as u32) {
+                return Err(StarryError::OperationNotPermitted);
+            }
         }
-    }
 
-    let mut mode = meta.mode;
-    // Linux chown_common() semantics for clearing setuid/setgid on
-    // non-directory files:
-    //   - ATTR_KILL_SUID is set unconditionally for all non-dir chown,
-    //     regardless of whether uid/gid participates (i.e. even chown
-    //     with -1/-1 clears SUID).
-    //   - After SUID clearing adds ATTR_MODE to ia_valid, notify_change()
-    //     calls should_remove_sgid() which strips SGID on non-directory
-    //     files only when GROUP_EXEC (S_IXGRP) is set.
-    // Directories preserve SETGID (used for new-file group inheritance).
-    let is_dir = meta.node_type == NodeType::Directory;
+        let mut mode = meta.mode;
+        // Linux chown_common() semantics for clearing setuid/setgid on
+        // non-directory files:
+        //   - ATTR_KILL_SUID is set unconditionally for all non-dir chown,
+        //     regardless of whether uid/gid participates (i.e. even chown
+        //     with -1/-1 clears SUID).
+        //   - After SUID clearing adds ATTR_MODE to ia_valid, notify_change()
+        //     calls should_remove_sgid() which strips SGID on non-directory
+        //     files only when GROUP_EXEC (S_IXGRP) is set.
+        // Directories preserve SETGID (used for new-file group inheritance).
+        let is_dir = meta.node_type == NodeType::Directory;
 
-    if !is_dir {
-        mode.remove(NodePermission::SET_UID);
-        if mode.contains(NodePermission::GROUP_EXEC) {
-            mode.remove(NodePermission::SET_GID);
+        if !is_dir {
+            mode.remove(NodePermission::SET_UID);
+            if mode.contains(NodePermission::GROUP_EXEC) {
+                mode.remove(NodePermission::SET_GID);
+            }
         }
-    }
 
-    let uid = if uid == -1 { meta.uid } else { uid as _ };
-    let gid = if gid == -1 { meta.gid } else { gid as _ };
-    loc.update_metadata(MetadataUpdate {
-        owner: Some((uid, gid)),
-        mode: Some(mode),
-        ..Default::default()
-    })?;
-    Ok(0)
+        let uid = if uid == -1 { meta.uid } else { uid as _ };
+        let gid = if gid == -1 { meta.gid } else { gid as _ };
+        tx.update(MetadataUpdate {
+            owner: Some((uid, gid)),
+            mode: Some(mode),
+            ctime: Some(current_file_time()),
+            ..Default::default()
+        })?;
+        Ok(0)
+    })
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -862,10 +869,14 @@ pub fn sys_chmod(current: &UserTaskRef, path: *const c_char, mode: u32) -> Starr
 }
 
 pub fn sys_fchmod(current: &UserTaskRef, fd: i32, mode: u32) -> StarryResult<isize> {
-    if fd < 0 {
+    let file = get_file_like(fd)?;
+    if file.open_flags() & O_PATH != 0 {
         return Err(StarryError::BadFileDescriptor);
     }
-    sys_fchmodat(current, fd, core::ptr::null(), mode, AT_EMPTY_PATH)
+    let loc = resolve_open_file(file)
+        .into_file()
+        .ok_or(StarryError::BadFileDescriptor)?;
+    chmod_location(current, loc, mode)
 }
 
 pub fn sys_fchmodat(
@@ -880,53 +891,72 @@ pub fn sys_fchmodat(
         return Err(StarryError::InvalidInput);
     }
 
-    let path = path
-        .nullable()
-        .map(|path| vm_load_path_string(current, path))
-        .transpose()?;
+    // fchmodat2 requires a readable pathname even with AT_EMPTY_PATH.
+    let path = vm_load_path_string(current, path)?;
 
-    // man 2 open §"O_PATH": "other file operations (e.g., read(2), write(2),
-    // fchmod(2), fchown(2), fgetxattr(2), ioctl(2), mmap(2)) fail with the
-    // error EBADF." Fixes bug-open-path-fchmod-bypass.
-    //
-    // Three paths reach fchmod on a PATH fd; all three must be rejected to
-    // match Linux:
-    //   (1) Direct: SYS_fchmod(fd) — implemented as fchmodat(fd, NULL,
-    //       mode, AT_EMPTY_PATH).
-    //   (2) musl libc fallback: when (1) returns EBADF, musl re-tries
-    //       fchmodat(AT_FDCWD, "/proc/self/fd/<n>", mode, 0). Linux's procfs
-    //       propagates the PATH-handle restriction through the symlink.
-    //   (3) (theoretical) Direct user use of /proc/self/fd/<n>.
-    let path_is_empty = path.as_deref().is_none_or(|s| s.is_empty());
-    if path_is_empty && flags & AT_EMPTY_PATH != 0 && fd_is_path(dirfd) {
-        return Err(StarryError::BadFileDescriptor); // (1)
-    }
-    if let Some(p) = path.as_deref()
-        && let Some(rest) = p.strip_prefix("/proc/self/fd/")
-        && let Ok(n) = rest.parse::<i32>()
-        && fd_is_path(n)
-    {
-        return Err(StarryError::BadFileDescriptor); // (2) and (3)
-    }
-
-    let cred = current.as_thread().cred();
-    let loc = resolve_at(dirfd, path.as_deref(), flags, &cred)?
+    let loc = resolve_at(dirfd, Some(&path), flags, &current.as_thread().cred())?
         .into_file()
         .ok_or(StarryError::BadFileDescriptor)?;
+    chmod_location(current, loc, mode)
+}
 
+fn chmod_location(current: &UserTaskRef, loc: Location, mode: u32) -> StarryResult<isize> {
+    let cred = current.as_thread().cred();
     // Only the file owner or a process with CAP_FOWNER may change mode bits.
-    if !cred.has_cap_fowner() {
-        let meta = loc.metadata()?;
-        if cred.fsuid != meta.uid {
-            return Err(StarryError::OperationNotPermitted);
+    loc.with_metadata_transaction(|tx| {
+        if !cred.has_cap_fowner() {
+            let meta = tx.metadata()?;
+            if cred.fsuid != meta.uid {
+                return Err(StarryError::OperationNotPermitted);
+            }
         }
-    }
 
-    loc.update_metadata(MetadataUpdate {
-        mode: Some(NodePermission::from_bits_truncate(mode as u16)),
-        ..Default::default()
-    })?;
-    Ok(0)
+        tx.update(MetadataUpdate {
+            mode: Some(NodePermission::from_bits_truncate(mode as u16)),
+            ctime: Some(current_file_time()),
+            ..Default::default()
+        })?;
+        Ok(0)
+    })
+}
+
+fn check_utime_permissions(
+    cred: &Cred,
+    meta: &Metadata,
+    write_permission_suffices: bool,
+) -> StarryResult<()> {
+    if cred.has_cap_fowner() || cred.fsuid == meta.uid {
+        return Ok(());
+    }
+    if !write_permission_suffices {
+        return Err(StarryError::OperationNotPermitted);
+    }
+    let has_write = if cred.has_cap_dac_override() {
+        true
+    } else if cred.in_group(meta.gid) {
+        meta.mode.contains(NodePermission::GROUP_WRITE)
+    } else {
+        meta.mode.contains(NodePermission::OTHER_WRITE)
+    };
+    if !has_write {
+        return Err(StarryError::PermissionDenied);
+    }
+    Ok(())
+}
+
+fn update_location_times(
+    cred: &Cred,
+    loc: &Location,
+    atime: TimeUpdate,
+    mtime: TimeUpdate,
+    write_permission_suffices: bool,
+) -> StarryResult<()> {
+    loc.set_times_with(
+        atime,
+        mtime,
+        |meta| check_utime_permissions(cred, meta, write_permission_suffices),
+        current_file_time,
+    )
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -934,23 +964,20 @@ fn update_times(
     current: &UserTaskRef,
     dirfd: i32,
     path: *const c_char,
-    atime: Option<Duration>,
-    mtime: Option<Duration>,
+    atime: TimeUpdate,
+    mtime: TimeUpdate,
     flags: u32,
+    write_permission_suffices: bool,
 ) -> StarryResult<()> {
     let path = path
         .nullable()
         .map(|path| vm_load_string(current, path))
         .transpose()?;
-    resolve_at(dirfd, path.as_deref(), flags, &current.as_thread().cred())?
+    let cred = current.as_thread().cred();
+    let loc = resolve_at(dirfd, path.as_deref(), flags, &cred)?
         .into_file()
-        .ok_or(StarryError::BadFileDescriptor)?
-        .update_metadata(MetadataUpdate {
-            atime,
-            mtime,
-            ..Default::default()
-        })?;
-    Ok(())
+        .ok_or(StarryError::BadFileDescriptor)?;
+    update_location_times(&cred, &loc, atime, mtime, write_permission_suffices)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -968,19 +995,27 @@ pub fn sys_utime(
     path: *const c_char,
     times: *const utimbuf,
 ) -> StarryResult<isize> {
+    let write_permission_suffices = times.is_null();
     let (atime, mtime) = if let Some(times) = times.nullable() {
         // SAFETY: `utimbuf` is #[repr(C)] with only integer fields;
         // any bit pattern is a valid value.
         let times = unsafe { times.vm_read_uninit(current)?.assume_init() };
         (
-            Duration::from_secs(times.actime as _),
-            Duration::from_secs(times.modtime as _),
+            TimeUpdate::Set(FileTime::from_secs(times.actime)),
+            TimeUpdate::Set(FileTime::from_secs(times.modtime)),
         )
     } else {
-        let time = wall_time();
-        (time, time)
+        (TimeUpdate::Now, TimeUpdate::Now)
     };
-    update_times(current, AT_FDCWD, path, Some(atime), Some(mtime), 0)?;
+    update_times(
+        current,
+        AT_FDCWD,
+        path,
+        atime,
+        mtime,
+        0,
+        write_permission_suffices,
+    )?;
     Ok(0)
 }
 
@@ -990,16 +1025,34 @@ pub fn sys_utimes(
     path: *const c_char,
     times: *const [linux_raw_sys::general::timeval; 2],
 ) -> StarryResult<isize> {
+    fn timeval_to_file_time(tv: linux_raw_sys::general::timeval) -> StarryResult<FileTime> {
+        if !(0..1_000_000).contains(&tv.tv_usec) {
+            return Err(StarryError::InvalidInput);
+        }
+        FileTime::new(tv.tv_sec, (tv.tv_usec as u32) * 1_000).ok_or(StarryError::InvalidInput)
+    }
+
+    let write_permission_suffices = times.is_null();
     let (atime, mtime) = if let Some(times) = times.nullable() {
         // SAFETY: `timeval` is #[repr(C)] with only integer fields;
         // any bit pattern is a valid value.
         let [atime, mtime] = unsafe { times.vm_read_uninit(current)?.assume_init() };
-        (atime.try_into_time_value()?, mtime.try_into_time_value()?)
+        (
+            TimeUpdate::Set(timeval_to_file_time(atime)?),
+            TimeUpdate::Set(timeval_to_file_time(mtime)?),
+        )
     } else {
-        let time = wall_time();
-        (time, time)
+        (TimeUpdate::Now, TimeUpdate::Now)
     };
-    update_times(current, AT_FDCWD, path, Some(atime), Some(mtime), 0)?;
+    update_times(
+        current,
+        AT_FDCWD,
+        path,
+        atime,
+        mtime,
+        0,
+        write_permission_suffices,
+    )?;
     Ok(0)
 }
 
@@ -1014,11 +1067,14 @@ pub fn sys_utimensat(
     if path.is_null() && dirfd != AT_FDCWD {
         flags |= AT_EMPTY_PATH;
     }
-    fn utime_to_duration(time: &timespec) -> Option<StarryResult<Duration>> {
+    fn utime_to_update(time: &timespec) -> StarryResult<TimeUpdate> {
         match time.tv_nsec {
-            val if val == UTIME_OMIT as _ => None,
-            val if val == UTIME_NOW as _ => Some(Ok(wall_time())),
-            _ => Some(time.try_into_time_value()),
+            val if val == UTIME_OMIT as _ => Ok(TimeUpdate::Omit),
+            val if val == UTIME_NOW as _ => Ok(TimeUpdate::Now),
+            nsec if (0..1_000_000_000).contains(&nsec) => Ok(TimeUpdate::Set(
+                FileTime::new(time.tv_sec, nsec as u32).ok_or(StarryError::InvalidInput)?,
+            )),
+            _ => Err(StarryError::InvalidInput),
         }
     }
 
@@ -1029,15 +1085,14 @@ pub fn sys_utimensat(
         let write_permission_suffices =
             atime.tv_nsec == UTIME_NOW as _ && mtime.tv_nsec == UTIME_NOW as _;
         (
-            utime_to_duration(&atime).transpose()?,
-            utime_to_duration(&mtime).transpose()?,
+            utime_to_update(&atime)?,
+            utime_to_update(&mtime)?,
             write_permission_suffices,
         )
     } else {
-        let time = wall_time();
-        (Some(time), Some(time), true)
+        (TimeUpdate::Now, TimeUpdate::Now, true)
     };
-    if atime.is_none() && mtime.is_none() {
+    if atime.is_omit() && mtime.is_omit() {
         // Linux returns this no-op before validating flags.
         return Ok(0);
     }
@@ -1058,30 +1113,7 @@ pub fn sys_utimensat(
         .into_file()
         .ok_or(StarryError::BadFileDescriptor)?;
 
-    if !cred.has_cap_fowner() {
-        let meta = loc.metadata()?;
-        if cred.fsuid != meta.uid {
-            if !write_permission_suffices {
-                return Err(StarryError::OperationNotPermitted);
-            }
-            let has_write = if cred.has_cap_dac_override() {
-                true
-            } else if cred.in_group(meta.gid) {
-                meta.mode.contains(NodePermission::GROUP_WRITE)
-            } else {
-                meta.mode.contains(NodePermission::OTHER_WRITE)
-            };
-            if !has_write {
-                return Err(StarryError::PermissionDenied);
-            }
-        }
-    }
-
-    loc.update_metadata(MetadataUpdate {
-        atime,
-        mtime,
-        ..Default::default()
-    })?;
+    update_location_times(&cred, &loc, atime, mtime, write_permission_suffices)?;
     Ok(0)
 }
 

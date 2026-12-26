@@ -17,9 +17,10 @@ dtb_load_addr = 0x9300_0000
 
 # System RAM, identity-mapped for DMA-capable passthrough.
 memory_regions = [
-    [0x9000_0000, 0x0800_0000, 0x7, 1],
+    { size = 0x0800_0000, placement = "identity" },
 ]
 
 [devices]
 passthrough = []
-disabled = []
+# Keep QEMU's machine power control in the host; Linux should power off via SBI.
+disabled = [{ path = "/poweroff" }, { path = "/reboot" }, { path = "/soc/test@100000" }]

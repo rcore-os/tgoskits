@@ -214,6 +214,7 @@ mod reap_test_support {
             process.clone(),
             Arc::new(PollSet::new()),
             ZombieSnapshot {
+                cgroup: crate::cgroup::MembershipSnapshot::new(crate::cgroup::root()),
                 cred: Arc::new(Cred::default()),
                 nice: 0,
                 ptrace_tracer: None,
@@ -326,6 +327,7 @@ mod reap_test_support {
             child.clone(),
             Arc::new(PollSet::new()),
             ZombieSnapshot {
+                cgroup: crate::cgroup::MembershipSnapshot::new(crate::cgroup::root()),
                 cred: Arc::new(Cred::default()),
                 nice: 0,
                 ptrace_tracer: None,
@@ -385,6 +387,7 @@ mod tests {
             process.clone(),
             Arc::new(PollSet::new()),
             ZombieSnapshot {
+                cgroup: crate::cgroup::MembershipSnapshot::new(crate::cgroup::root()),
                 cred: Arc::new(Cred::default()),
                 nice: 0,
                 ptrace_tracer: None,
@@ -447,6 +450,7 @@ mod tests {
             process.clone(),
             Arc::new(PollSet::new()),
             ZombieSnapshot {
+                cgroup: crate::cgroup::MembershipSnapshot::new(crate::cgroup::root()),
                 cred: Arc::new(Cred::default()),
                 nice: 0,
                 ptrace_tracer: None,

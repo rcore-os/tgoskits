@@ -33,7 +33,7 @@ kernel_path = "/guest/linux/orangepi-5-plus-6.1.99-virtualized"
 cmdline = "root=/dev/vda rw console=ttyS0 earlycon=uart8250,mmio32,0xfeb50000 rootwait rootfstype=ext4 devtmpfs.mount=1 init=/bin/sh ignore_loglevel loglevel=8"
 dtb_load_addr = 0x8000_0000
 memory_regions = [
-  [0x8000_0000, 0x4000_0000, 0x7, 0],
+  { gpa = 0x8000_0000, size = 0x4000_0000 },
 ]
 
 [devices]

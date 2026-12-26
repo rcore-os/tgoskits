@@ -19,7 +19,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
 };
 
-use ax_memory_addr::{PhysAddr, VirtAddr};
+use ax_memory_addr::{MemoryAddr, PhysAddr, VirtAddr};
 use ax_runtime::{hal::trap::PageFaultFlags, task::sync::WaitQueue};
 
 use super::{
@@ -1000,7 +1000,7 @@ impl MmPin {
 
     /// Returns the lifecycle state of the pinned process address space.
     ///
-    /// LinuxKPI's current-mm adapter uses this to stop user copies as soon as
+    /// DRM's current-mm adapter uses this to stop user copies as soon as
     /// the last process owner begins retiring the address space.
     pub fn state(&self) -> MmState {
         self.0.state()
@@ -1056,15 +1056,27 @@ impl MmPin {
         access_flags: PageFaultFlags,
         available: usize,
     ) -> FaultResult {
+        const DIRECT_SWAP_SCAN_LIMIT: usize = 64;
+        const DIRECT_SWAP_RECLAIM_LIMIT: usize = 8;
+
+        let total = ax_runtime::hal::mem::total_ram_size();
+        let under_pressure = available < total / 4;
+        let fault_page = vaddr.align_down_4k();
         let plan = {
             let mut aspace = self.0.aspace.lock();
-            if available < ax_runtime::hal::mem::total_ram_size() / 8 {
+            if available < total / 8 {
                 // Couple reclaim to allocation when the background worker
-                // cannot keep up. Scan only this MM and only one bounded
-                // anonymous batch: user-copy faults may already hold file
-                // locks, so invoking file-cache reclaim here could deadlock.
+                // cannot keep up. Scan only this MM for a small cold anonymous
+                // batch while excluding the faulting page and recently faulted
+                // working-set pages: user-copy faults may already hold file
+                // locks, so invoking file-cache reclaim here could deadlock,
+                // and evicting hot pages would livelock multi-page accesses.
                 // Take the fault preimage after any swap epoch publication.
-                if let Err(error) = aspace.swap_out_batch(128) {
+                if let Err(error) = aspace.swap_out_batch_with_limits(
+                    DIRECT_SWAP_SCAN_LIMIT,
+                    DIRECT_SWAP_RECLAIM_LIMIT,
+                    Some(fault_page),
+                ) {
                     debug!(
                         "direct anonymous swap for MM {} deferred: {error}",
                         self.id().get()
@@ -1077,7 +1089,7 @@ impl MmPin {
                 Err(result) => return result,
             }
         };
-        self.resolve_page_fault_plan(plan, vaddr)
+        self.resolve_page_fault_plan_with_pressure(plan, vaddr, under_pressure)
     }
 
     fn finish_page_fault_prepare_error_with(
@@ -1103,7 +1115,16 @@ impl MmPin {
         AddrSpace::finish_fault_prepare_error_with(plan, error, report)
     }
 
-    fn resolve_page_fault_plan(&self, mut plan: PageFaultPlan, vaddr: VirtAddr) -> FaultResult {
+    fn resolve_page_fault_plan(&self, plan: PageFaultPlan, vaddr: VirtAddr) -> FaultResult {
+        self.resolve_page_fault_plan_with_pressure(plan, vaddr, false)
+    }
+
+    fn resolve_page_fault_plan_with_pressure(
+        &self,
+        mut plan: PageFaultPlan,
+        vaddr: VirtAddr,
+        under_pressure: bool,
+    ) -> FaultResult {
         // Allocation, file I/O and page-cache reservation happen with no
         // address-space metadata lock held. The apply phase below rechecks the
         // exact VMA epoch and PTE preimage before publishing anything.
@@ -1134,7 +1155,13 @@ impl MmPin {
         let mut attempt = prepared.into_apply_attempt();
         let outcome = {
             let mut aspace = self.0.aspace.lock();
-            aspace.apply_prepared_page_fault(&mut attempt)
+            let outcome = aspace.apply_prepared_page_fault(&mut attempt);
+            if under_pressure
+                && matches!(outcome, PageFaultApplyOutcome::Complete(FaultResult::Handled))
+            {
+                aspace.record_recent_fault_page(vaddr);
+            }
+            outcome
         };
         let result = match outcome {
             PageFaultApplyOutcome::Complete(result) => result,
@@ -1168,11 +1195,14 @@ impl MmPin {
                 {
                     FaultResult::Retry
                 } else {
-                    let aspace = self.0.aspace.lock();
+                    let mut aspace = self.0.aspace.lock();
                     if aspace
                         .acknowledge_tlb_requests(core::slice::from_ref(&request))
                         .is_ok()
                     {
+                        if under_pressure {
+                            aspace.record_recent_fault_page(vaddr);
+                        }
                         FaultResult::Handled
                     } else {
                         FaultResult::Retry
@@ -1686,11 +1716,46 @@ pub fn spawn_reclaimer_task() {
         .expect("MM reclaimer thread must start before userspace");
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReclaimerWaitAction {
+    Yield,
+    Sleep,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ReclaimerPressureState {
+    pressure: bool,
+}
+
+impl ReclaimerPressureState {
+    fn step(
+        &mut self,
+        total_ram: usize,
+        mut available_bytes: impl FnMut() -> usize,
+        mut reclaim_pass: impl FnMut() -> usize,
+    ) -> ReclaimerWaitAction {
+        let available = available_bytes();
+        if available < total_ram / 4 {
+            self.pressure = true;
+        } else if available >= total_ram / 3 {
+            self.pressure = false;
+        }
+        if self.pressure {
+            let reclaimed = reclaim_pass();
+            let available_after = available_bytes();
+            if reclaimed != 0 && available_after > available {
+                return ReclaimerWaitAction::Yield;
+            }
+        }
+        ReclaimerWaitAction::Sleep
+    }
+}
+
 // The bounded pass and sleep belong to one implementation. Runtime tests use
 // the same worker with a stop condition and fixed affinity for isolation.
 fn run_reclaimer(mut stop: impl FnMut() -> bool) {
     let total = ax_runtime::hal::mem::total_ram_size();
-    let mut pressure = false;
+    let mut pressure = ReclaimerPressureState::default();
     while !stop() {
         let _ = ax_mm::retry_kernel_virtual_quarantines(16);
         let _ = LAZY_FREE_RECLAIM.run_one_batch(16, reclaim_live_lazy_free_pages);
@@ -1702,45 +1767,50 @@ fn run_reclaimer(mut stop: impl FnMut() -> bool) {
                 let _ = permit.retry();
             }
         }
-        let available = ax_alloc::global_allocator().available_bytes();
-        if available < total / 4 {
-            pressure = true;
-        } else if available >= total / 3 {
-            pressure = false;
-        }
-        if pressure {
-            // Clean cache is cheaper than compressing anonymous working sets.
-            let clean = ax_alloc::try_page_reclaim(256);
-            let swapped = reclaim_registered_items(
-                128,
-                8,
-                &SWAP_SCAN_CURSOR,
-                next_registered_mm_after,
-                |inner, remaining| {
-                    let Some(inner) = inner else {
-                        return 0;
-                    };
-                    let Ok(pin) = MmInner::try_pin(&inner) else {
-                        return 0;
-                    };
-                    let Some(mut aspace) = pin.try_lock() else {
-                        return 0;
-                    };
-                    match aspace.swap_out_batch(remaining) {
-                        Ok(pages) => pages,
-                        Err(error) => {
-                            debug!("anonymous swap for MM {} deferred: {error}", pin.id().get());
-                            0
+        match pressure.step(
+            total,
+            || ax_alloc::global_allocator().available_bytes(),
+            || {
+                // Clean cache is cheaper than compressing anonymous working sets.
+                let clean = ax_alloc::try_page_reclaim(256);
+                let swapped = reclaim_registered_items(
+                    128,
+                    8,
+                    &SWAP_SCAN_CURSOR,
+                    next_registered_mm_after,
+                    |inner, remaining| {
+                        let Some(inner) = inner else {
+                            return 0;
+                        };
+                        let Ok(pin) = MmInner::try_pin(&inner) else {
+                            return 0;
+                        };
+                        let Some(mut aspace) = pin.try_lock() else {
+                            return 0;
+                        };
+                        match aspace.swap_out_batch(remaining) {
+                            Ok(pages) => pages,
+                            Err(error) => {
+                                debug!(
+                                    "anonymous swap for MM {} deferred: {error}",
+                                    pin.id().get()
+                                );
+                                0
+                            }
                         }
-                    }
-                },
-            );
-            if clean != 0 || swapped != 0 {
+                    },
+                );
+                clean + swapped
+            },
+        ) {
+            ReclaimerWaitAction::Yield => {
                 ax_std::thread::yield_now();
                 continue;
             }
+            ReclaimerWaitAction::Sleep => {
+                ax_std::thread::sleep(core::time::Duration::from_millis(10));
+            }
         }
-        ax_std::thread::sleep(core::time::Duration::from_millis(10));
     }
 }
 
@@ -2033,6 +2103,335 @@ mod tests {
         let permit = handle.release_user_ref().unwrap();
         drop(handle);
         permit.reclaim().unwrap();
+    }
+
+    #[axtest::axtest]
+    fn low_memory_faults_preserve_recent_working_set_and_faulting_page() {
+        use ax_memory_addr::{PAGE_SIZE_4K, VirtAddrRange};
+        use ax_runtime::hal::paging::MappingFlags;
+
+        let start = VirtAddr::from(0x7540_0000);
+        let p0 = start;
+        let p1 = start + PAGE_SIZE_4K;
+        let p2 = start + 2 * PAGE_SIZE_4K;
+        let p3 = start + 3 * PAGE_SIZE_4K;
+        let aspace = Arc::new(Mutex::new(
+            AddrSpace::new_empty(start, 4 * PAGE_SIZE_4K).unwrap(),
+        ));
+        let handle = MmHandle::from_arc(aspace).unwrap();
+        let pin = handle.pin().unwrap();
+        let flags = MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER;
+        let write = PageFaultFlags::WRITE | PageFaultFlags::USER;
+
+        {
+            let mut space = pin.lock();
+            space
+                .map(
+                    start,
+                    2 * PAGE_SIZE_4K,
+                    flags,
+                    true,
+                    MappingOperation::new_alloc(start, PAGE_SIZE_4K, "[cold-pages]"),
+                )
+                .unwrap();
+            space.write(p0, &[0x11; PAGE_SIZE_4K]).unwrap();
+            space.write(p1, &[0x22; PAGE_SIZE_4K]).unwrap();
+            space
+                .map(
+                    p2,
+                    2 * PAGE_SIZE_4K,
+                    flags,
+                    false,
+                    MappingOperation::new_alloc(p2, PAGE_SIZE_4K, "[hot-pages]"),
+                )
+                .unwrap();
+        }
+
+        // First low-memory fault reclaims cold pages (p0, p1) and protects p2.
+        assert_eq!(
+            pin.handle_page_fault_with_available_memory(p2, write, 0),
+            FaultResult::Handled
+        );
+        {
+            let space = pin.lock();
+            assert!(space.pt.query(p0).is_err());
+            assert!(space.pt.query(p1).is_err());
+            assert!(space.pt.query(p2).is_ok());
+            assert_eq!(space.swapped_page_count(), 2);
+        }
+
+        // Second low-memory fault on p3 must NOT evict recently faulted p2:
+        // both pages must remain simultaneously resident for multi-page instructions.
+        assert_eq!(
+            pin.handle_page_fault_with_available_memory(p3, write, 0),
+            FaultResult::Handled
+        );
+        {
+            let mut space = pin.lock();
+            space.write(p2, &[0x33; PAGE_SIZE_4K]).unwrap();
+            space.write(p3, &[0x44; PAGE_SIZE_4K]).unwrap();
+            assert!(space.pt.query(p2).is_ok());
+            assert!(space.pt.query(p3).is_ok());
+
+            // Write-protect p2 and take a low-memory write fault on p2:
+            // direct reclaim must exclude the faulting page itself and keep
+            // recently faulted p3 resident without aging it away.
+            let key = super::super::MappingSlotKey {
+                space_id: space.id,
+                va: p2,
+            };
+            let page = space.mapping_slots.get(&key).unwrap().page.clone();
+            space.protect_mapping_slots(&[(key, page)]).unwrap();
+        }
+        assert_eq!(
+            pin.handle_page_fault_with_available_memory(p2 + 0x100, write, 0),
+            FaultResult::Handled
+        );
+        {
+            let mut space = pin.lock();
+            let (_, p2_flags, _) = space.pt.query(p2).unwrap();
+            assert!(p2_flags.contains(MappingFlags::WRITE));
+            assert!(space.pt.query(p3).is_ok());
+
+            // First background pass provides finite short-term protection and
+            // ages p2/p3 along the scan cursor instead of pinning them forever.
+            assert_eq!(space.swap_out_batch(16).unwrap(), 0);
+            assert!(space.pt.query(p2).is_ok());
+            assert!(space.pt.query(p3).is_ok());
+
+            // Refreshing p2 extends its short-term grace while cold p3 is
+            // reclaimed on the next background pass.
+            space.record_recent_fault_page(p2);
+            assert_eq!(space.swap_out_batch(16).unwrap(), 1);
+            assert!(space.pt.query(p2).is_ok());
+            assert!(space.pt.query(p3).is_err());
+            assert_eq!(space.swapped_page_count(), 3);
+
+            // Once p2 stops faulting and finishes aging, the next background
+            // pass reclaims it too.
+            assert_eq!(space.swap_out_batch(16).unwrap(), 1);
+            assert!(space.pt.query(p2).is_err());
+            assert_eq!(space.swapped_page_count(), 4);
+        }
+
+        // Fault p2/p3 back in under pressure so both hold fresh recent-fault
+        // protection, then verify explicit MADV_PAGEOUT still evicts them.
+        assert_eq!(
+            pin.handle_page_fault_with_available_memory(p2, write, 0),
+            FaultResult::Handled
+        );
+        assert_eq!(
+            pin.handle_page_fault_with_available_memory(p3, write, 0),
+            FaultResult::Handled
+        );
+        {
+            let mut space = pin.lock();
+            assert!(space.pt.query(p2).is_ok());
+            assert!(space.pt.query(p3).is_ok());
+            let hot_range = VirtAddrRange::from_start_size(p2, 2 * PAGE_SIZE_4K);
+            assert_eq!(
+                space.pageout_anonymous_batch(hot_range).unwrap(),
+                hot_range.end
+            );
+            assert!(space.pt.query(p2).is_err());
+            assert!(space.pt.query(p3).is_err());
+            assert_eq!(space.swapped_page_count(), 4);
+        }
+
+        drop(pin);
+        let permit = handle.release_user_ref().unwrap();
+        drop(handle);
+        permit.reclaim().unwrap();
+    }
+
+    #[axtest::axtest]
+    fn file_backed_faults_do_not_evict_anonymous_recent_fault_window() {
+        use ax_fs_ng::vfs::FileFlags;
+        use ax_memory_addr::PAGE_SIZE_4K;
+        use ax_runtime::hal::paging::MappingFlags;
+        use axfs_ng_vfs::{Location, Mountpoint, NodePermission};
+
+        let file_pages = super::super::swap::RECENT_FAULT_WINDOW_CAPACITY + 8;
+        let (filesystem, memory_fs) = axfs_backends::memory::tmpfs_with_handle();
+        let entry = memory_fs
+            .create_anonymous_file(
+                "mixed-recent-window",
+                NodePermission::from_bits_truncate(0o600),
+                0,
+                0,
+            )
+            .unwrap();
+        let cache = ax_fs_ng::file::CachedFile::get_or_create(Location::new(
+            Mountpoint::new_root(&filesystem),
+            entry,
+        ))
+        .unwrap();
+        let file_data = alloc::vec![0x7au8; file_pages * PAGE_SIZE_4K];
+        cache.write_at(file_data.as_slice(), 0).unwrap();
+
+        let start = VirtAddr::from(0x7550_0000);
+        let a0 = start;
+        let a1 = start + PAGE_SIZE_4K;
+        let file_base = start + 2 * PAGE_SIZE_4K;
+        let total_size = (2 + file_pages) * PAGE_SIZE_4K;
+        let aspace = Arc::new(Mutex::new(AddrSpace::new_empty(start, total_size).unwrap()));
+        let handle = MmHandle::from_arc(aspace).unwrap();
+        let pin = handle.pin().unwrap();
+        let flags = MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER;
+        let read = PageFaultFlags::READ | PageFaultFlags::USER;
+        let write = PageFaultFlags::WRITE | PageFaultFlags::USER;
+
+        {
+            let mut space = pin.lock();
+            space
+                .map(
+                    a0,
+                    2 * PAGE_SIZE_4K,
+                    flags,
+                    false,
+                    MappingOperation::new_alloc(a0, PAGE_SIZE_4K, "[mixed-anon]"),
+                )
+                .unwrap();
+            space
+                .map(
+                    file_base,
+                    file_pages * PAGE_SIZE_4K,
+                    flags,
+                    false,
+                    MappingOperation::new_file(
+                        file_base,
+                        cache,
+                        FileFlags::READ | FileFlags::WRITE,
+                        0,
+                        false,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+
+        // Fault two private anonymous pages under pressure so both enter the window.
+        assert_eq!(
+            pin.handle_page_fault_with_available_memory(a0, write, 0),
+            FaultResult::Handled
+        );
+        assert_eq!(
+            pin.handle_page_fault_with_available_memory(a1, write, 0),
+            FaultResult::Handled
+        );
+        {
+            let mut space = pin.lock();
+            space.write(a0, &[0x12; PAGE_SIZE_4K]).unwrap();
+            space.write(a1, &[0x34; PAGE_SIZE_4K]).unwrap();
+        }
+
+        // Fault more than RECENT_FAULT_WINDOW_CAPACITY file-backed pages (both
+        // clean reads and private-file COW writes). None are eligible for
+        // automatic anonymous swap, so none may displace a0/a1 from the window.
+        for i in 0..file_pages {
+            let va = file_base + i * PAGE_SIZE_4K;
+            let access = if i % 4 == 0 { write } else { read };
+            assert_eq!(
+                pin.handle_page_fault_with_available_memory(va, access, 0),
+                FaultResult::Handled
+            );
+        }
+
+        {
+            let mut space = pin.lock();
+            assert!(
+                space.pt.query(a0).is_ok() && space.pt.query(a1).is_ok(),
+                "file-backed faults displaced active anonymous pages under direct reclaim"
+            );
+            // First background pass honors the surviving anonymous protection
+            // (proving file-backed faults did not evict a0/a1 from the window)
+            // while aging both pages toward reclaimability.
+            assert_eq!(
+                space.swap_out_batch(64).unwrap(),
+                0,
+                "active anonymous working set must stay protected for its grace pass after file-backed faults"
+            );
+            assert!(space.pt.query(a0).is_ok() && space.pt.query(a1).is_ok());
+            // Subsequent background pass reclaims the now-aged anonymous pages.
+            assert_eq!(
+                space.swap_out_batch(64).unwrap(),
+                2,
+                "cooled anonymous pages must regain automatic reclaim eligibility after aging"
+            );
+            assert!(space.pt.query(a0).is_err() && space.pt.query(a1).is_err());
+        }
+
+        drop(pin);
+        let permit = handle.release_user_ref().unwrap();
+        drop(handle);
+        permit.reclaim().unwrap();
+    }
+
+    #[axtest::axtest]
+    fn reclaimer_pressure_backs_off_without_net_available_gain_and_yields_on_progress() {
+        let total_ram = 512 * 1024 * 1024;
+        let mut state = super::ReclaimerPressureState::default();
+
+        // Below total/4: enters pressure. When reclaim reports swapped pages
+        // but available_bytes does not increase (e.g. un-reclaimable tmpfs +
+        // active refaults), it MUST sleep instead of spinning via yield_now.
+        let mut samples = [total_ram / 5, total_ram / 5].into_iter();
+        let mut passes = 0usize;
+        assert_eq!(
+            state.step(
+                total_ram,
+                || samples.next().unwrap(),
+                || {
+                    passes += 1;
+                    128
+                },
+            ),
+            super::ReclaimerWaitAction::Sleep
+        );
+        assert_eq!(passes, 1);
+
+        // Even if available_bytes decreases during the pass, still back off.
+        let mut samples = [total_ram / 5, total_ram / 6].into_iter();
+        assert_eq!(
+            state.step(total_ram, || samples.next().unwrap(), || 64),
+            super::ReclaimerWaitAction::Sleep
+        );
+
+        // If no pages were reclaimed, sleep even when another task freed RAM.
+        let mut samples = [total_ram / 5, total_ram / 5 + 4096].into_iter();
+        assert_eq!(
+            state.step(total_ram, || samples.next().unwrap(), || 0),
+            super::ReclaimerWaitAction::Sleep
+        );
+
+        // When pages were reclaimed AND available_bytes strictly increased,
+        // yield to keep draining cold memory without the 10ms sleep delay.
+        let mut samples = [total_ram / 5, total_ram / 5 + 64 * 4096].into_iter();
+        assert_eq!(
+            state.step(total_ram, || samples.next().unwrap(), || 64),
+            super::ReclaimerWaitAction::Yield
+        );
+
+        // Hysteresis: stays in pressure between total/4 and total/3, then exits at >= total/3.
+        let mut samples = [total_ram / 3 - 4096, total_ram / 3].into_iter();
+        assert_eq!(
+            state.step(total_ram, || samples.next().unwrap(), || 16),
+            super::ReclaimerWaitAction::Yield
+        );
+        let mut ran_after_recovery = false;
+        let mut samples = [total_ram / 3].into_iter();
+        assert_eq!(
+            state.step(
+                total_ram,
+                || samples.next().unwrap(),
+                || {
+                    ran_after_recovery = true;
+                    16
+                },
+            ),
+            super::ReclaimerWaitAction::Sleep
+        );
+        assert!(!ran_after_recovery);
     }
 
     #[axtest::axtest]
@@ -2496,5 +2895,60 @@ mod tests {
         assert!(reclaimed >= 1);
         assert_eq!(failed, 0);
         assert_eq!(handle.state(), MmState::Freed);
+    }
+}
+
+#[cfg(all(test, not(axtest)))]
+mod reclaimer_policy_tests {
+    use super::{ReclaimerPressureState, ReclaimerWaitAction};
+
+    #[test]
+    fn reclaimer_pressure_backs_off_without_net_available_gain_and_yields_on_progress() {
+        let total_ram = 512 * 1024 * 1024;
+        let mut state = ReclaimerPressureState::default();
+
+        // No net gain despite swapped pages => Sleep (back off).
+        let mut samples = [total_ram / 5, total_ram / 5].into_iter();
+        assert_eq!(
+            state.step(total_ram, || samples.next().unwrap(), || 128),
+            ReclaimerWaitAction::Sleep
+        );
+
+        // Decreased available bytes => Sleep (back off).
+        let mut samples = [total_ram / 5, total_ram / 6].into_iter();
+        assert_eq!(
+            state.step(total_ram, || samples.next().unwrap(), || 64),
+            ReclaimerWaitAction::Sleep
+        );
+
+        // Zero reclaimed pages even if available increased externally => Sleep.
+        let mut samples = [total_ram / 5, total_ram / 5 + 4096].into_iter();
+        assert_eq!(
+            state.step(total_ram, || samples.next().unwrap(), || 0),
+            ReclaimerWaitAction::Sleep
+        );
+
+        // Reclaimed pages + net available increase => Yield (continue draining).
+        let mut samples = [total_ram / 5, total_ram / 5 + 64 * 4096].into_iter();
+        assert_eq!(
+            state.step(total_ram, || samples.next().unwrap(), || 64),
+            ReclaimerWaitAction::Yield
+        );
+
+        // Hysteresis exits at >= total_ram / 3 and skips reclaim pass.
+        let mut ran = false;
+        let mut samples = [total_ram / 3].into_iter();
+        assert_eq!(
+            state.step(
+                total_ram,
+                || samples.next().unwrap(),
+                || {
+                    ran = true;
+                    16
+                },
+            ),
+            ReclaimerWaitAction::Sleep
+        );
+        assert!(!ran);
     }
 }

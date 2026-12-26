@@ -52,8 +52,28 @@ model_register!(
 
 mod binding_info;
 mod binding_resolver;
+
 #[cfg(any(feature = "cv181x-sdhci", feature = "aic8800-wifi"))]
 mod cv181x;
+/// `dma-ranges` window composition for the two requesters that own it.
+///
+/// The VirtIO MMIO binder and the PCI requester path are the only callers of the
+/// composition, and the crate tests drive both, so the module exists exactly where
+/// one of them does. The DMA parent-chain walk it shares with the coherency reader
+/// lives in [`binding_resolver`], which the coherency consumers already compile.
+#[cfg(any(
+    test,
+    all(feature = "net", feature = "pci"),
+    feature = "ahci",
+    feature = "arm-smmu-v3",
+    feature = "intel-hda",
+    feature = "intel-net",
+    feature = "nvme",
+    feature = "realtek-rtl8125",
+    feature = "virtio-blk",
+    feature = "xhci-pci",
+))]
+mod dma_windows;
 /// Host driver discovery and binding error types.
 pub mod error;
 mod irq_binding;
@@ -99,6 +119,7 @@ pub mod jpeg;
 #[cfg(feature = "pci")]
 /// PCI endpoint discovery, ECAM registration, and interrupt binding.
 pub mod pci;
+pub mod platform_dma;
 #[cfg(feature = "pwm")]
 /// PWM controller discovery and registration.
 pub mod pwm;
@@ -139,32 +160,6 @@ pub use binding_resolver::{
 };
 pub use error::{Error, Result};
 pub use irq_binding::IrqBindingLease;
-
-/// Resolves a portable device's DMA metadata to the ArceOS-owned backend.
-///
-/// Block runtimes must retain the bound backend when they allocate I/O
-/// buffers; rebuilding a direct capability from translated metadata would
-/// hand a physical address to an IOMMU-managed PCI device.
-pub fn dma_device_for_info(
-    info: dma_api::DmaDeviceInfo,
-) -> core::result::Result<dma_api::DeviceDma, dma_api::DmaError> {
-    match info.domain() {
-        dma_api::DmaDomainId::Direct => Ok(axklib::dma::device(info)),
-        dma_api::DmaDomainId::Translated(_) => {
-            #[cfg(feature = "arm-smmu-v3")]
-            {
-                pci::dma_for_info(info)
-            }
-            #[cfg(not(feature = "arm-smmu-v3"))]
-            {
-                Err(dma_api::DmaError::DomainMismatch {
-                    requested: info.domain(),
-                    backend: dma_api::DmaDomainId::Direct,
-                })
-            }
-        }
-    }
-}
 
 #[cfg(test)]
 #[path = "../tests/common/mod.rs"]

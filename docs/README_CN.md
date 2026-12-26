@@ -129,7 +129,7 @@ OSs 菜单进入 `/oss`，由 `src/pages/oss.js` 按 ArceOS、AxVisor、Starry �
 
 ## 性能基准页面
 
-导航中的 Benchmarks 进入 `/benchmark`。页面默认显示跨来源的性能总览；左侧是层级树导航，第一级是总览、告警和各数据源，点击数据源切换到它并紧接着展开它的分类（URL 参数 `cat`），点击分类把页面筛选到该分类并紧接着展开它的用例（URL 参数 `cases`），点击用例选中它并滚动到该用例区块，再点一次取消选中。侧栏高度固定为视口高度减去导航栏高度并在内部滚动，右边框因此通到窗口底部。顶部控制条只保留当前构建、趋势范围和视图。告警页（URL 参数 `page=alerts`）与总览、数据源并列，列出 AxVisor 与 StarryOS 中相对基线变化超过 5% 的指标，默认显示最新一次构建当天的告警，可按时间范围或指定日期查看历史，并可从任一条告警跳到对应图表。页面在浏览器里读取 `benchmark/history.json`，该文件由 `scripts/test/ci_perf_pages.py` 在 Pages 构建时维护；`plugins/benchmark` 在构建后把页面同时发布到 `benchmark/index.html`，所以旧的目录地址 `/benchmark/` 也是同一份页面。
+导航中的 Benchmarks 进入 `/benchmark`。页面默认显示跨来源的性能总览；左侧是层级树导航，第一级是总览、告警和各数据源，点击数据源切换到它并紧接着展开它的分类（URL 参数 `cat`），点击分类把页面筛选到该分类并紧接着展开它的用例（URL 参数 `cases`），点击用例选中它并滚动到该用例区块，再点一次取消选中。侧栏高度固定为视口高度减去导航栏高度并在内部滚动，右边框因此通到窗口底部。顶部控制条只保留当前构建、趋势范围和视图。告警页（URL 参数 `page=alerts`）与总览、数据源并列，列出 ArceOS、AxVisor 与 StarryOS 中相对基线变化超过 5% 的指标，默认显示最新一次构建当天的告警，可按时间范围或指定日期查看历史，并可从任一条告警跳到对应图表。页面在浏览器里读取 `benchmark/history.json`，该文件由 `scripts/test/ci_perf_pages.py` 在 Pages 构建时维护；`plugins/benchmark` 在构建后把页面同时发布到 `benchmark/index.html`，所以旧的目录地址 `/benchmark/` 也是同一份页面。
 
 `src/lib/benchmark/` 是不依赖 React 的纯函数数据层：归一化历史数据、用例目录、基线对比、格式化、视图状态、跨来源总览、告警和 CSV 导出，测试用 `node --test` 运行。`src/components/benchmark/` 提供层级树导航、控制栏、跨来源总览、告警看板、概览、筛选、SVG 趋势图和表格；趋势图不引入图表库。`plugins/benchmark` 读取 `.github/ci/checks/benchmarks.toml`，把用例和 check、架构或板卡对应起来；`yarn test` 同时校验用例目录、清单和仓库目录一致。新增性能用例时，在 `src/lib/benchmark/catalog.js` 补一条目录项即可获得标题、分类和源码入口，不补也能显示；折线默认一个指标一张图，同一路径与单位下有多条折线就逐条拆开，只有目录项带 `aggregate` 的用例（重复采样轮次）才聚合成均值带，带 `disabled` 的用例不进入归一化后的数据。
 

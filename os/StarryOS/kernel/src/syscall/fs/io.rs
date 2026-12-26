@@ -502,6 +502,7 @@ pub fn sys_pread64(
         return Err(StarryError::InvalidInput);
     }
     let f = file_or_espipe(fd)?;
+    f.wait_device_readable(current)?;
     let read = f
         .inner()
         .read_at(VmBytesMut::new(current, buf, len), offset as _)?;
@@ -523,6 +524,7 @@ pub fn sys_pwrite64(
     // as they do to seq writes; otherwise `pwrite64` would silently
     // bypass the seal by writing straight to the inner file.
     if let Ok(memfd) = Memfd::from_fd(fd) {
+        memfd.validate_write_access()?;
         if len == 0 {
             return Ok(0);
         }
@@ -609,6 +611,7 @@ pub fn sys_preadv2(
         f.read(&mut destination.into_io()).map(|n| n as _)
     } else {
         let f = file_or_espipe(fd)?;
+        f.wait_device_readable(current)?;
         Ok(f.inner()
             .read_at(destination.into_io(), offset as _)
             .map(|n| n as _)?)
@@ -746,6 +749,7 @@ impl SendFileSource<'_> {
     ) -> StarryResult<(usize, usize)> {
         let read = match self {
             Self::Implicit(input) => {
+                input.wait_device_readable(current)?;
                 let SendFileDestination::Direct(output) = dst else {
                     return Err(StarryError::InvalidInput);
                 };
@@ -776,6 +780,7 @@ impl SendFileSource<'_> {
                 file.read(&mut remaining)?
             }
             Self::Offset { file, position, .. } => {
+                file.wait_device_readable(current)?;
                 if matches!(mode, TransferMode::Sendfile) {
                     file.inner().read_for_io(&mut *buf, **position)?
                 } else {

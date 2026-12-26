@@ -225,6 +225,8 @@ impl CasePipeline {
 pub(crate) struct CaseAssetLayout {
     pub(crate) work_dir: PathBuf,
     pub(crate) run_dir: PathBuf,
+    /// Per-run inputs shared by the rootfs cache key and CMake configure step.
+    pub(crate) host_assets_dir: Option<PathBuf>,
     pub(crate) cache_dir: PathBuf,
     /// Directory holding pre-injected rootfs cache images (`{hash}.img`).
     pub(crate) rootfs_cache_dir: PathBuf,

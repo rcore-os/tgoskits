@@ -24,7 +24,10 @@ extern crate alloc;
 mod error;
 
 use alloc::string::String;
-use core::fmt::{Debug, Formatter, LowerHex, UpperHex};
+use core::{
+    fmt::{Debug, Formatter, LowerHex, UpperHex},
+    num::NonZeroUsize,
+};
 
 use ax_memory_addr::{AddrRange, PhysAddr, VirtAddr, def_usize_addr, def_usize_addr_formatter};
 pub use error::{VmBackendError, VmBackendResult};
@@ -144,6 +147,9 @@ pub type GuestVirtAddrRange = AddrRange<GuestVirtAddr>;
 
 /// Guest physical address range.
 pub type GuestPhysAddrRange = AddrRange<GuestPhysAddr>;
+
+/// Host physical address range.
+pub type PhysAddrRange = AddrRange<PhysAddr>;
 
 /// The width of a guest bus access.
 ///
@@ -587,44 +593,342 @@ impl From<VMType> for usize {
     }
 }
 
-/// Guest physical address space population policy.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum AddressSpacePolicy {
-    /// Start from an empty guest physical address space and map only explicit
-    /// guest memory, boot-description regions, and explicitly configured
-    /// passthrough resources.
-    #[default]
-    Virtualized,
-    /// Start from a host-physical identity passthrough address space, then
-    /// punch holes for guest memory, boot-description regions, emulated
-    /// devices, and reserved ranges.
-    Passthrough,
+/// Identifier of one named RAM region a platform owner can assign.
+///
+/// The name carries no address and proves nothing by itself: a platform
+/// provider must recognize the name and sign a lease for the bytes behind it
+/// before any guest can reach them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RamRegionId(String);
+
+impl RamRegionId {
+    /// Wraps a provider-recognized region name.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self(name.into())
+    }
+
+    /// Returns the region name.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
-/// The type of memory mapping used for VM memory regions.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-#[repr(u8)]
-pub enum VmMemMappingType {
-    /// The memory region is allocated by the VM monitor.
-    #[default]
-    MapAlloc     = 0,
-    /// The memory region is identical to the host physical memory region.
-    MapIdentical = 1,
-    /// The memory region is reserved memory for the guest OS.
-    MapReserved  = 2,
+/// Placement constraints for one guest RAM allocation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PageConstraints {
+    alignment: usize,
+    physical_range: Option<PhysAddrRange>,
 }
 
-/// Configuration for a virtual machine memory region.
-#[derive(Debug, Default, Clone)]
-pub struct VmMemConfig {
-    /// The start address of the memory region in GPA (Guest Physical Address).
-    pub gpa: usize,
-    /// The size of the memory region in bytes.
-    pub size: usize,
-    /// The mappings flags of the memory region.
-    pub flags: usize,
-    /// The type of memory mapping.
-    pub map_type: VmMemMappingType,
+impl PageConstraints {
+    /// Builds constraints from a byte alignment and an optional half-open range.
+    pub const fn new(alignment: usize, physical_range: Option<PhysAddrRange>) -> Self {
+        Self {
+            alignment,
+            physical_range,
+        }
+    }
+
+    /// Builds constraints from raw half-open bounds.
+    ///
+    /// The bounds are kept as given; a malformed range is rejected when the
+    /// request that carries them is validated.
+    pub fn from_bounds(alignment: usize, physical_range: Option<(usize, usize)>) -> Self {
+        Self {
+            alignment,
+            physical_range: physical_range.map(|(start, end)| PhysAddrRange {
+                start: PhysAddr::from_usize(start),
+                end: PhysAddr::from_usize(end),
+            }),
+        }
+    }
+
+    /// Required byte alignment of the allocation.
+    pub const fn alignment(&self) -> usize {
+        self.alignment
+    }
+
+    /// Half-open host physical range the whole allocation must fit in.
+    pub const fn physical_range(&self) -> Option<PhysAddrRange> {
+        self.physical_range
+    }
+}
+
+/// Where the host bytes of one guest RAM region come from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RamSource {
+    /// The host provider allocates the bytes that satisfy these constraints.
+    Allocate {
+        /// Placement the provider must satisfy.
+        constraints: PageConstraints,
+    },
+    /// A platform owner assigns bytes behind a named region.
+    ///
+    /// The name alone is not authorization evidence. Until a real provider
+    /// signs a lease for it, a request in this form is rejected instead of
+    /// being mapped.
+    Assigned {
+        /// Provider-recognized region name.
+        region: RamRegionId,
+    },
+}
+
+/// Where the guest physical address of one RAM region comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestPlacement {
+    /// The guest physical address is configured.
+    Fixed(
+        /// Configured guest physical address of the region's first byte.
+        GuestPhysAddr,
+    ),
+    /// The guest physical address is the host physical address the provider
+    /// really served, never an address derived from the host virtual view.
+    Identity,
+}
+
+/// Permissions one guest RAM region grants to the guest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestPermissions {
+    read: bool,
+    write: bool,
+    execute: bool,
+}
+
+impl GuestPermissions {
+    /// Builds one permission set.
+    pub const fn new(read: bool, write: bool, execute: bool) -> Self {
+        Self {
+            read,
+            write,
+            execute,
+        }
+    }
+
+    /// Read, write and execute, the configured default.
+    pub const fn read_write_execute() -> Self {
+        Self::new(true, true, true)
+    }
+
+    /// Whether the guest may read the region.
+    pub const fn read(&self) -> bool {
+        self.read
+    }
+
+    /// Whether the guest may write the region.
+    pub const fn write(&self) -> bool {
+        self.write
+    }
+
+    /// Whether the guest may execute from the region.
+    pub const fn execute(&self) -> bool {
+        self.execute
+    }
+}
+
+impl Default for GuestPermissions {
+    fn default() -> Self {
+        Self::read_write_execute()
+    }
+}
+
+/// CPU access contract for a guest RAM allocation while the guest runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GuestRamAccess {
+    /// A trusted guest shares write-back RAM with host software devices.
+    #[default]
+    HostShared,
+    /// The guest controls cache attributes after the host withdraws its mapping.
+    GuestExclusive,
+}
+
+/// One guest RAM region described by source and placement, which stay
+/// orthogonal: an allocation may be placed at a configured GPA, and an assigned
+/// region may be identity placed, without either choice implying the other.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuestRamRequest {
+    access: GuestRamAccess,
+    size: NonZeroUsize,
+    source: RamSource,
+    placement: GuestPlacement,
+    permissions: GuestPermissions,
+}
+
+impl GuestRamRequest {
+    /// Requests ordinary read/write/execute RAM at a fixed guest address.
+    pub fn fixed(gpa: usize, size: usize) -> Result<Self, GuestRamRequestError> {
+        Self::try_new(
+            NonZeroUsize::new(size).ok_or(GuestRamRequestError::EmptyRegion)?,
+            RamSource::Allocate {
+                constraints: PageConstraints::new(0x20_0000, None),
+            },
+            GuestPlacement::Fixed(gpa.into()),
+            GuestPermissions::default(),
+        )
+    }
+
+    /// Returns a fixed guest interval. Construction already checked its end.
+    pub fn fixed_range(&self) -> Option<(u64, u64)> {
+        let start = self.fixed_gpa()?.as_usize();
+        Some((start as u64, (start + self.size_bytes()) as u64))
+    }
+
+    /// Validates and builds one guest RAM request.
+    ///
+    /// An allocation must name a page alignment and a non-empty half-open range
+    /// wide enough for the request, and an assigned region must name a
+    /// non-empty region. A fixed placement must not overflow its address, and a
+    /// permission set must grant at least one access.
+    pub fn try_new(
+        size: NonZeroUsize,
+        source: RamSource,
+        placement: GuestPlacement,
+        permissions: GuestPermissions,
+    ) -> Result<Self, GuestRamRequestError> {
+        const PAGE_SIZE: usize = 4096;
+
+        match &source {
+            RamSource::Allocate { constraints } => {
+                let alignment = constraints.alignment();
+                if alignment == 0 {
+                    return Err(GuestRamRequestError::ZeroAlignment);
+                }
+                if !alignment.is_power_of_two() {
+                    return Err(GuestRamRequestError::AlignmentNotPowerOfTwo);
+                }
+                if alignment < PAGE_SIZE {
+                    return Err(GuestRamRequestError::AlignmentBelowPage);
+                }
+                if let Some(range) = constraints.physical_range() {
+                    if range.start >= range.end {
+                        return Err(GuestRamRequestError::EmptyPhysicalRange);
+                    }
+                    if !range.start.as_usize().is_multiple_of(PAGE_SIZE)
+                        || !range.end.as_usize().is_multiple_of(PAGE_SIZE)
+                    {
+                        return Err(GuestRamRequestError::PhysicalRangeNotPageAligned);
+                    }
+                    if range.end.as_usize() - range.start.as_usize() < size.get() {
+                        return Err(GuestRamRequestError::PhysicalRangeTooSmall);
+                    }
+                }
+            }
+            RamSource::Assigned { region } => {
+                if region.as_str().is_empty() {
+                    return Err(GuestRamRequestError::EmptyRegionId);
+                }
+            }
+        }
+
+        if let GuestPlacement::Fixed(gpa) = placement
+            && gpa.as_usize().checked_add(size.get()).is_none()
+        {
+            return Err(GuestRamRequestError::FixedAddressOverflow);
+        }
+
+        if !permissions.read() && !permissions.write() && !permissions.execute() {
+            return Err(GuestRamRequestError::NoPermission);
+        }
+
+        Ok(Self {
+            size,
+            source,
+            placement,
+            permissions,
+            access: GuestRamAccess::HostShared,
+        })
+    }
+
+    /// Selects the required access contract independently of physical placement.
+    #[must_use]
+    pub const fn with_access(mut self, access: GuestRamAccess) -> Self {
+        self.access = access;
+        self
+    }
+
+    /// Contract the host must establish before admitting a vCPU.
+    pub const fn access(&self) -> GuestRamAccess {
+        self.access
+    }
+
+    /// Bytes the guest sees for this region.
+    pub const fn size_bytes(&self) -> usize {
+        self.size.get()
+    }
+
+    /// Configured size.
+    pub const fn size(&self) -> NonZeroUsize {
+        self.size
+    }
+
+    /// Where the host bytes come from.
+    pub const fn source(&self) -> &RamSource {
+        &self.source
+    }
+
+    /// Where the guest physical address comes from.
+    pub const fn placement(&self) -> GuestPlacement {
+        self.placement
+    }
+
+    /// Configured GPA of a fixed placement.
+    pub const fn fixed_gpa(&self) -> Option<GuestPhysAddr> {
+        match self.placement {
+            GuestPlacement::Fixed(gpa) => Some(gpa),
+            GuestPlacement::Identity => None,
+        }
+    }
+
+    /// Permissions granted to the guest.
+    pub const fn permissions(&self) -> GuestPermissions {
+        self.permissions
+    }
+}
+
+/// Rejection reason of one guest RAM request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestRamRequestError {
+    /// The region contains no bytes.
+    EmptyRegion,
+    /// Allocation alignment is zero.
+    ZeroAlignment,
+    /// Allocation alignment is not a power of two.
+    AlignmentNotPowerOfTwo,
+    /// Allocation alignment is smaller than one base page.
+    AlignmentBelowPage,
+    /// The physical range is empty or inverted.
+    EmptyPhysicalRange,
+    /// A physical range bound is not page aligned.
+    PhysicalRangeNotPageAligned,
+    /// The physical range is narrower than the request.
+    PhysicalRangeTooSmall,
+    /// The assigned region name is empty.
+    EmptyRegionId,
+    /// A fixed placement overflows the address space.
+    FixedAddressOverflow,
+    /// The request grants no access at all.
+    NoPermission,
+}
+
+impl core::fmt::Display for GuestRamRequestError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> core::fmt::Result {
+        let text = match self {
+            Self::EmptyRegion => "guest RAM size must be non-zero",
+            Self::ZeroAlignment => "guest RAM alignment must not be zero",
+            Self::AlignmentNotPowerOfTwo => "guest RAM alignment must be a power of two",
+            Self::AlignmentBelowPage => "guest RAM alignment must cover at least one base page",
+            Self::EmptyPhysicalRange => "guest RAM physical range must not be empty",
+            Self::PhysicalRangeNotPageAligned => {
+                "guest RAM physical range bounds must be page aligned"
+            }
+            Self::PhysicalRangeTooSmall => {
+                "guest RAM physical range is narrower than the requested size"
+            }
+            Self::EmptyRegionId => "assigned guest RAM requires a non-empty region name",
+            Self::FixedAddressOverflow => "fixed guest RAM address overflows the address space",
+            Self::NoPermission => "guest RAM must grant at least one access",
+        };
+        formatter.write_str(text)
+    }
 }
 
 /// One host-firmware device assignment normalized before VM planning.

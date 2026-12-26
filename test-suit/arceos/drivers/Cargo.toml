@@ -9,6 +9,8 @@ ax-std = ["dep:ax-std"]
 acpica = ["dep:acpica-interpreter"]
 intel-hda = ["ax-driver/intel-hda"]
 virtio-snd = ["ax-driver/virtio-snd"]
+plic-retirement = ["dep:virtio-drivers", "ax-driver/virtio-core"]
+
 [dependencies]
 ax-alloc = { workspace = true, features = ["global-allocator"] }
 ax-driver = { workspace = true, features = ["list-pci-devices"] }
@@ -21,8 +23,18 @@ ax-std = { workspace = true, optional = true, default-features = false, features
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 acpica-interpreter = { workspace = true, optional = true }
 
+[target.'cfg(target_arch = "riscv64")'.dependencies]
+ax-std = { workspace = true, optional = true, default-features = false, features = ["hv", "smp"] }
+ax-crate-interface.workspace = true
+ax-mm.workspace = true
+ax-plat.workspace = true
+ax-sync.workspace = true
+rdrive.workspace = true
+somehal.workspace = true
+virtio-drivers = { workspace = true, optional = true }
+
 [package.metadata.docs.rs]
-targets = ["x86_64-unknown-none", "aarch64-unknown-none-softfloat"]
+targets = ["x86_64-unknown-none", "aarch64-unknown-none-softfloat", "riscv64gc-unknown-none-elf"]
 features = ["ax-std"]
 
 [build-dependencies]

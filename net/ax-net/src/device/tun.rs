@@ -117,7 +117,7 @@ impl TunShared {
         Self::new(name, 0)
     }
 
-    /// Returns the interface name shared by the router device and TUN file.
+    /// Returns the initial driver label. Use `tun_interface` for the live network name.
     pub fn name(&self) -> &str {
         &self.name
     }

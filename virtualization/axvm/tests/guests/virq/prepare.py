@@ -337,7 +337,7 @@ entry_point = 0x{entry:x}
 kernel_path = "{relative_kernel.as_posix()}"
 kernel_load_addr = 0x{GUEST_RAM_START:x}
 dtb_load_addr = 0x{DTB_LOAD_ADDR:x}
-memory_regions = [[0x{GUEST_RAM_START:x}, 0x{GUEST_RAM_SIZE:08x}, 0x7, 0]]
+memory_regions = [{{ gpa = 0x{GUEST_RAM_START:x}, size = 0x{GUEST_RAM_SIZE:08x} }}]
 [devices]
 passthrough = []
 disabled = []

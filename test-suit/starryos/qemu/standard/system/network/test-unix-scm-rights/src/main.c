@@ -308,9 +308,12 @@ static void queued_rights_released_by_stream_shutdown(void)
     CHECK_RET(close(sv[0]), 0, "close shut-down stream socket");
 }
 
+int test_receive_queue(void);
+
 int main(void)
 {
     TEST_START("AF_UNIX SOCK_STREAM SCM_RIGHTS round-trip");
+    CHECK_RET(test_receive_queue(), 0, "receive queue");
 
     queued_rights_released_by_datagram_close();
 

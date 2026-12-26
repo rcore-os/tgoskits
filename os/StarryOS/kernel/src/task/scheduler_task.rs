@@ -15,7 +15,10 @@ use ax_std::os::arceos::task as scheduler;
 use super::{PidIdentity, PidSnapshot, Thread};
 #[cfg(target_arch = "aarch64")]
 use super::{PidNamespaceId, TgidNumber, TidNumber};
-use crate::sync::{Mutex, PreemptIrqSaveGuard};
+use crate::{
+    file::PreparedFileTable,
+    sync::{Mutex, PreemptIrqSaveGuard},
+};
 
 const TASK_COMM_LEN: usize = 16;
 
@@ -73,6 +76,20 @@ impl StagedUserTask {
     pub fn with_task<R>(&self, operation: impl FnOnce(&UserTaskRef) -> R) -> R {
         let task = finish_published_user_thread(self.scheduler.thread_handle());
         operation(&task)
+    }
+
+    /// Installs a prepared fd-table owner before PID attachment or activation.
+    pub(crate) fn install_file_table(&self, owner: PreparedFileTable) {
+        assert_eq!(
+            self.scheduler.thread_handle().state(),
+            scheduler::thread::ThreadState::New,
+            "file table may only be installed on a New staged task"
+        );
+        // SAFETY: borrowing this StagedUserTask retains its unique staged
+        // start token, so activation cannot consume the token concurrently.
+        // The state check above proves the scheduler has not started the task.
+        // Clone publication invokes this before attaching the PID runtime link.
+        self.with_task(|task| unsafe { task.as_thread().install_staged_file_table(owner) });
     }
 
     /// Commits first runqueue admission after all Linux-visible state is committed.
@@ -977,25 +994,9 @@ fn unpublished_extension_allocation_releases_process() {
         thread::{TaskError, ThreadAllocationProbe},
     };
 
-    use crate::task::{PidReservation, PidReservationKind, ROOT_PID_NS, Tgid, Tid};
-
     for failure in 0..4 {
-        let reservation =
-            PidReservation::reserve(&ROOT_PID_NS, PidReservationKind::ProcessLeader).unwrap();
-        let identity = reservation.identity();
-        let tid = identity.acquire_role::<Tid>().unwrap();
-        let tgid = identity.acquire_role::<Tgid>().unwrap();
-        let process = crate::task::new_test_process_data(identity.clone(), tgid);
-        let retired_process = Arc::downgrade(&process);
-        let thread = Thread::new(
-            identity,
-            tid,
-            process,
-            None,
-            Default::default(),
-            scope_local::Scope::new(),
-        )
-        .unwrap();
+        let (reservation, thread) = crate::task::new_test_user_thread(scope_local::Scope::new());
+        let retired_process = Arc::downgrade(&thread.proc_data);
         let mm =
             ax_runtime::thread::TaskAddressSpace::new(ax_cpu::mmu::read_kernel_page_table(), ())
                 .unwrap();

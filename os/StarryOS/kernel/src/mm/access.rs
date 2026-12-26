@@ -158,7 +158,7 @@ impl UserAccess<Faultable> {
             .proc_data
             .pin_aspace()
             .map_err(|_| VmError::AccessDenied)?;
-        if unsafe { aspace_pin.raw() }.is_owned_by_current() {
+        if aspace_pin.is_owned_by_current() {
             return Err(VmError::AccessDenied);
         }
 
@@ -837,7 +837,7 @@ pub(crate) fn handle_page_fault(vaddr: VirtAddr, access_flags: PageFaultFlags) -
     let Ok(aspace_arc) = thr.proc_data.pin_aspace() else {
         return false;
     };
-    if unsafe { aspace_arc.raw() }.is_owned_by_current() {
+    if aspace_arc.is_owned_by_current() {
         return false;
     }
     PAGE_FAULT_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -1339,24 +1339,7 @@ mod tests {
     #[cfg(all(test, axtest))]
     #[axtest::axtest]
     fn no_fault_read_marker_outranks_active_user_memory_scope() {
-        use crate::task::{PidReservation, PidReservationKind, ROOT_PID_NS, Tgid, Thread, Tid};
-
-        // A synthetic thread with a real process, as in the clone axtests.
-        let reservation =
-            PidReservation::reserve(&ROOT_PID_NS, PidReservationKind::ProcessLeader).unwrap();
-        let identity = reservation.identity();
-        let tid = identity.acquire_role::<Tid>().unwrap();
-        let tgid = identity.acquire_role::<Tgid>().unwrap();
-        let process = crate::task::new_test_process_data(identity.clone(), tgid);
-        let thread = Thread::new(
-            identity,
-            tid,
-            process,
-            None,
-            Default::default(),
-            scope_local::Scope::new(),
-        )
-        .unwrap();
+        let (_reservation, thread) = crate::task::new_test_user_thread(scope_local::Scope::new());
 
         // An outer faultable scope alone allows the faultable service path.
         let _scope = thread.enter_user_memory_access();

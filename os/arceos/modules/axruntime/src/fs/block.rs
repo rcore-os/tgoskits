@@ -1,7 +1,7 @@
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
-use core::time::Duration;
+use core::{num::NonZeroUsize, time::Duration};
 
-use ax_alloc::UsageKind;
+use ax_alloc::{PageRequest, PageSegment, UsageKind};
 use ax_block::{
     BlockError, BlockResult,
     block::runtime::{BlockIrqAction, BlockIrqSource, RdifBlockDevice, RdifBlockGroup},
@@ -40,14 +40,39 @@ struct RuntimePageProvider;
 
 impl FsPageProvider for RuntimePageProvider {
     fn alloc_page(&self) -> axfs_ng_vfs::VfsResult<FsPage> {
-        let addr = ax_alloc::global_allocator()
-            .alloc_pages(1, ax_fs_ng::os::memory::PAGE_SIZE, UsageKind::PageCache)
+        // The page-cache token carries only the kernel virtual address of its
+        // page, so the allocation moves into the single-page raw segment that
+        // `dealloc_page` returns to the allocator.
+        let pages = ax_alloc::global_allocator()
+            .allocate_pages(PageRequest::contiguous(
+                NonZeroUsize::MIN,
+                UsageKind::PageCache,
+            ))
             .map_err(|_| axfs_ng_vfs::VfsError::NoMemory)?;
-        Ok(unsafe { FsPage::from_raw(addr) })
+        let Ok(segment) = pages.into_raw_contiguous() else {
+            return Err(axfs_ng_vfs::VfsError::NoMemory);
+        };
+        // SAFETY: the segment is one writable, page-sized, page-aligned kernel
+        // mapping whose release obligation moves into the returned `FsPage`;
+        // `dealloc_page` releases exactly that segment once.
+        Ok(unsafe { FsPage::from_raw(segment.virtual_start.as_usize()) })
     }
 
     fn dealloc_page(&self, page: FsPage) {
-        ax_alloc::global_allocator().dealloc_pages(page.addr(), 1, UsageKind::PageCache);
+        let virtual_start = ax_hal::mem::VirtAddr::from(page.addr());
+        let segment = PageSegment {
+            physical_start: ax_hal::mem::virt_to_phys(virtual_start),
+            virtual_start,
+            page_count: NonZeroUsize::MIN,
+        };
+        // SAFETY: `page` holds the one-page segment that `alloc_page`
+        // transferred, restored here from its kernel virtual address and that
+        // address's direct-map physical start. The page-cache owner reaches
+        // this point only after the page was unused and evicted, so no
+        // reference into it is live, and the requested page count stays one.
+        unsafe {
+            ax_alloc::global_allocator().release_raw_contiguous(segment, UsageKind::PageCache)
+        }
     }
 
     fn virt_to_phys(&self, vaddr: usize) -> Option<usize> {
@@ -312,12 +337,10 @@ pub(super) fn init(bootargs: Option<&str>) {
     #[cfg(feature = "fatfs")]
     axfs_backends::register_vfat().expect("register the VFAT backend before disk discovery");
 
-    ax_block::os::install_dma_device_resolver(ax_driver::dma_device_for_info);
     ax_fs_ng::os::install(
         &TIME_PROVIDER,
         &PAGE_PROVIDER,
         &TASK_OPS,
-        axklib::dma::op(),
         irq_registrar(),
         None,
     );
@@ -403,27 +426,40 @@ pub(super) fn init(bootargs: Option<&str>) {
     info!("host root selected: {kind:?}");
 }
 
+/// Attempts archive page reclamation once during boot.
+///
+/// Allocator acceptance commits the transfer by consuming the pending
+/// credential. Rejection records a terminal retained state instead of
+/// retrying; the inherited resource-pool record stays live as ownership
+/// traceability and is not a retry credential for this stage. A retirement
+/// failure after allocator acceptance is an unrecoverable internal invariant
+/// violation and stops boot instead of leaving duplicate ownership.
 fn release_archive_pages(archive: ax_hal::boot::Initramfs) {
     let Some(reclaim) = archive.finish() else {
         return;
     };
     let range = reclaim.range();
-    let address = ax_hal::mem::phys_to_virt(ax_hal::mem::PhysAddr::from(range.start.as_usize()));
-    // SAFETY: finish consumed the unique archive owner; all byte borrows have
-    // ended and these complete pages were excluded from boot allocator regions.
-    let managed = unsafe { ax_alloc::global_add_memory_compact(address.as_usize(), range.size()) }
-        .expect("failed to reclaim host initramfs pages");
-    if managed != 0 {
-        // SAFETY: the complete range was transferred successfully above.
-        unsafe { reclaim.complete() };
+    // SAFETY: finish consumed the only archive owner. These complete pages
+    // remain mapped RAM, excluded from the seed and all retained resources.
+    match unsafe { crate::boot_memory::add_boot_memory(range.start, range.size()) } {
+        Ok(Some(managed)) => {
+            // SAFETY: compact insertion accepted this exact section above.
+            if let Err(error) = unsafe { reclaim.complete(managed) } {
+                panic!(
+                    "host initramfs transferred to allocator but failed to retire inherited \
+                     allocation: {error}"
+                );
+            }
+        }
+        Ok(None) => {
+            warn!("host initramfs pages retained: compact allocator metadata does not fit");
+            reclaim.retain();
+        }
+        Err(error) => {
+            warn!("host initramfs pages retained: {error}");
+            reclaim.retain();
+        }
     }
-    if managed == 0 {
-        warn!("host initramfs pages retained: compact allocator metadata does not fit");
-    }
-    info!(
-        "host initramfs reclaimed {managed} of {} complete archive bytes",
-        range.size()
-    );
 }
 
 #[cfg(all(feature = "smp", feature = "ipi"))]

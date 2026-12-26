@@ -237,9 +237,20 @@ impl TaskContext {
         Self::default()
     }
 
-    /// Initializes the context for a new task, with the given entry point and
-    /// kernel stack.
-    pub fn init(&mut self, entry: usize, kstack_top: VirtAddr, kernel_tls: KernelTlsBase) {
+    /// [`Self::init`] sets the entry point in a register and reserves no stack bytes.
+    pub const INITIAL_STACK_SIZE: usize = 0;
+
+    /// Initializes a new task with its entry point, stack and kernel TLS base.
+    ///
+    /// # Safety
+    ///
+    /// `kstack_top` must be the 16-byte-aligned end of a writable kernel
+    /// stack allocation with at least [`Self::INITIAL_STACK_SIZE`] bytes
+    /// available immediately below it. This size covers initialization only.
+    /// The caller must also provide enough stack space for `entry` and its
+    /// callees. Keep the stack live and exclusively reserved for this task
+    /// until its context can no longer run.
+    pub unsafe fn init(&mut self, entry: usize, kstack_top: VirtAddr, kernel_tls: KernelTlsBase) {
         self.sp = kstack_top.as_usize() as u64;
         self.lr = entry as u64;
         self.task_local.set_kernel_tls(kernel_tls);

@@ -449,9 +449,9 @@ impl X86DeliveryPort {
 /// The run's single deferred signal worker is started by the control task
 /// before this hook, so enabling physical IRQ input here only installs the
 /// QEMU block-passthrough route and the host IRQ forwarding leases for the boot
-/// vCPU when the VM uses a passthrough address space.
+/// vCPU when the VM selects the host machine profile.
 pub fn enter_runtime(vm: &mut crate::AxVM, _signals: &Arc<RunSignals>) -> AxVmResult {
-    let passthrough = vm.uses_passthrough_address_space();
+    let passthrough = vm.uses_host_profile();
     let Some(domain) = interrupt_domain_for_vm(vm) else {
         return Ok(());
     };

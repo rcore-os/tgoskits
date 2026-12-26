@@ -38,6 +38,7 @@ const config = {
   },
   themes: ['@docusaurus/theme-mermaid'],
   plugins: [
+    './plugins/clean-html',
     './plugins/catalog',
     './plugins/benchmark',
     [
@@ -123,6 +124,7 @@ const config = {
         src: 'images/site/logo.svg',
       },
       items: [
+        {to: routes.agent, activeBasePath: 'agent', label: 'Studio', position: 'left'},
         {to: routes.components, activeBasePath: 'components', label: 'Components', position: 'left'},
         {to: routes.oss, activeBasePath: 'oss', label: 'OSs', position: 'left'},
         {to: routes.apps, activeBasePath: 'apps', label: 'Showcase', position: 'left'},
@@ -160,7 +162,7 @@ const config = {
           items: [
             {label: '项目概览', to: routes.docsOverview},
             {label: '快速开始', to: routes.quickstart},
-            {label: 'AI Agent 使用', to: routes.agent},
+            {label: 'Studio 快速开始', to: routes.agent},
             {label: '架构设计', to: routes.architecture},
             {label: '构建与运行', to: routes.build},
           ],

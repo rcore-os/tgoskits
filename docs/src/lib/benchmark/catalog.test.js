@@ -38,7 +38,7 @@ const checks = [
     id: 'test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem-benchmark',
     name: 'Board OrangePi 5 Plus · IVSHMEM Linux-Zephyr roundtrip',
     runner: 'board',
-    suites: [{kind: 'axvisor-board', board: 'orangepi-5-plus-ivshmem-benchmark'}],
+    suites: [{kind: 'axvisor-board', board: 'orangepi-5-plus', cases: ['board-orangepi-5-plus/ivshmem-benchmark']}],
   },
   {
     id: 'test-axvisor-self-hosted-board-orangepi-5-plus-vcpu-perf',
@@ -49,10 +49,10 @@ const checks = [
 ];
 
 test('directionOf maps throughput units to higher, latency units to lower, and unknown to neutral', () => {
-  for (const unit of ['MB/s', 'MiB/s', 'Mbps', 'Gbps', 'blocks/s', 'events/s', 'frames/s', 'inferences/s', '×', 'ops/s']) {
+  for (const unit of ['MB/s', 'MiB/s', 'Mbps', 'Gbps', 'blocks/s', 'events/s', 'frames/s', 'inferences/s', '×', 'ops/s', '%']) {
     assert.equal(directionOf(unit), 'higher', unit);
   }
-  for (const unit of ['ns', 'us', 'ms', 's', 'cycles']) {
+  for (const unit of ['ns', 'us', 'μs', 'ms', 's', 'cycles', 'MiB']) {
     assert.equal(directionOf(unit), 'lower', unit);
   }
   assert.equal(directionOf('ops'), 'neutral');
@@ -129,6 +129,52 @@ test('matchChecks requires every declared suite field to match', () => {
   assert.deepEqual(matchChecks({kind: 'starry-app-qemu', cases: ['sysbench']}, checks), []);
   assert.deepEqual(matchChecks(null, checks), []);
   assert.deepEqual(matchChecks({kind: 'starry-app-qemu'}, []), []);
+});
+
+test('component-bench maps its OrangePi 5 Plus board check', () => {
+  const definition = caseDefinition('component-bench');
+  assert.equal(definition.category, 'cpu');
+  assert.equal(definition.source, 'apps/arceos/component-bench');
+  for (const module of ['ax-sched-rr', 'ax-timer-list', 'ax-memory-set', 'ax-io', 'ax-cpumask']) {
+    assert.ok(definition.description.includes(module), module);
+  }
+  assert.equal(definition.description.includes('ax-net'), false);
+  assert.ok(definition.description.includes('155'), definition.description);
+  assert.equal(definition.description.includes('124'), false);
+  assert.equal(seriesLabel('ax_io_dynamic_load_median_us'), 'ax-io · ELF 装载');
+  assert.equal(seriesLabel('ax_io_dynamic_init_median_us'), 'ax-io · 初始化与验证');
+  assert.equal(seriesLabel('ax_io_dynamic_load_to_ready_median_us'), 'ax-io · 加载至就绪');
+  assert.equal(seriesLabel('ax_cpumask_dynamic_load_median_us'), 'ax-cpumask · ELF 装载');
+  assert.equal(seriesLabel('ax_cpumask_dynamic_init_median_us'), 'ax-cpumask · 初始化与验证');
+  assert.equal(
+    seriesLabel('ax_cpumask_dynamic_load_to_ready_median_us'),
+    'ax-cpumask · 加载至就绪',
+  );
+
+  const arceosChecks = [
+    {
+      id: 'arceos-board',
+      name: 'Board',
+      runner: 'board',
+      suites: [{kind: 'arceos-app-board', board: 'orangepi-5-plus'}],
+    },
+    {
+      id: 'other-board',
+      name: 'Other board',
+      runner: 'board',
+      suites: [{kind: 'arceos-app-board', board: 'aka-00-sg2002'}],
+    },
+  ];
+  assert.deepEqual(
+    matchChecks(definition.suite, arceosChecks).map((check) => check.id),
+    ['arceos-board'],
+  );
+
+  const provenance = describeProvenance('component-bench', arceosChecks);
+  assert.deepEqual(provenance.checks.map((check) => check.id), ['arceos-board']);
+  assert.deepEqual(provenance.environments.map((environment) => environment.id), [
+    'board:orangepi-5-plus',
+  ]);
 });
 
 test('describeProvenance resolves checks, physical environments, and source directory', () => {

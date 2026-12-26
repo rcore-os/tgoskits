@@ -53,6 +53,21 @@ struct drm_set_client_cap {
     uint64_t capability;
     uint64_t value;
 };
+struct drm_mode_obj_get_properties {
+    uint64_t props_ptr, prop_values_ptr;
+    uint32_t count_props, obj_id, obj_type;
+};
+struct drm_mode_get_property {
+    uint64_t values_ptr, enum_blob_ptr;
+    uint32_t prop_id, flags;
+    char name[32];
+    uint32_t count_values, count_enum_blobs;
+};
+struct drm_mode_atomic {
+    uint32_t flags, count_objs;
+    uint64_t objs_ptr, count_props_ptr, props_ptr, prop_values_ptr;
+    uint64_t reserved, user_data;
+};
 struct drm_mode_create_lease {
     uint64_t object_ids; uint32_t object_count; uint32_t flags;
     uint32_t lessee_id; uint32_t fd;
@@ -66,6 +81,16 @@ struct drm_mode_get_lease {
 struct drm_mode_revoke_lease {
     uint32_t lessee_id;
 };
+
+#define DRM_MODE_OBJECT_CONNECTOR        0xc0c0c0c0
+#define DRM_MODE_OBJECT_CRTC             0xcccccccc
+#define DRM_MODE_OBJECT_PLANE            0xeeeeeeee
+#define DRM_PLANE_TYPE_PRIMARY           1
+#define DRM_CLIENT_CAP_ATOMIC            3
+#define DRM_MODE_ATOMIC_ALLOW_MODESET    0x0400
+#define DRM_IOCTL_MODE_GETPROPERTY       _IOWR('d', 0xAA, struct drm_mode_get_property)
+#define DRM_IOCTL_MODE_OBJ_GETPROPERTIES _IOWR('d', 0xB9, struct drm_mode_obj_get_properties)
+#define DRM_IOCTL_MODE_ATOMIC            _IOWR('d', 0xBC, struct drm_mode_atomic)
 
 #define DRM_CLIENT_CAP_UNIVERSAL_PLANES  2
 #define DRM_IOCTL_SET_CLIENT_CAP         _IOW('d', 0x0d, struct drm_set_client_cap)
@@ -119,50 +144,230 @@ static int contains(const uint32_t *ids, uint32_t count, uint32_t id)
     return 0;
 }
 
+#define REQUIRE(cond, msg) do { \
+    int ok = !!(cond); \
+    CHECK(ok, msg); \
+    if (!ok) goto cleanup; \
+} while (0)
+
+#define REQUIRE_ZERO(call, msg) do { \
+    long result = (call); \
+    REQUIRE(result == 0, msg); \
+} while (0)
+
+static int close_owned(int *fd)
+{
+    int owned = *fd;
+    *fd = -1;
+    return close(owned);
+}
+
+static int read_properties(int fd, uint32_t obj, uint32_t type,
+                           const uint32_t *ids, uint64_t *out, uint32_t count)
+{
+    uint32_t found_ids[32] = {0};
+    uint64_t values[32] = {0};
+    struct drm_mode_obj_get_properties query = {
+        .obj_id = obj, .obj_type = type, .count_props = 32,
+        .props_ptr = (uint64_t)(uintptr_t)found_ids,
+        .prop_values_ptr = (uint64_t)(uintptr_t)values,
+    };
+    if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &query) != 0)
+        return -1;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t j = 0;
+        while (j < query.count_props && j < 32 && found_ids[j] != ids[i])
+            j++;
+        if (j == query.count_props || j == 32) {
+            errno = ENOENT;
+            return -1;
+        }
+        out[i] = values[j];
+    }
+    return 0;
+}
+
+static uint32_t find_object_property(int fd, uint32_t obj_id, uint32_t obj_type,
+                                     const char *name)
+{
+    uint32_t ids[32] = {0};
+    uint64_t values[32] = {0};
+    struct drm_mode_obj_get_properties props = {
+        .props_ptr = (uint64_t)(uintptr_t)ids,
+        .prop_values_ptr = (uint64_t)(uintptr_t)values,
+        .count_props = 32,
+        .obj_id = obj_id,
+        .obj_type = obj_type,
+    };
+    if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &props) != 0)
+        return 0;
+
+    for (uint32_t i = 0; i < props.count_props && i < 32; i++) {
+        struct drm_mode_get_property property = { .prop_id = ids[i] };
+        if (ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &property) == 0 &&
+            strcmp(property.name, name) == 0)
+            return ids[i];
+    }
+    return 0;
+}
+
 /* SETCRTC implicitly uses the primary plane. A lease listing only a CRTC
  * and connector must therefore authorize more than GET_LEASE enumeration. */
-static void check_legacy_scanout(int fd, uint32_t crtc, uint32_t connector)
+static int check_legacy_scanout(int fd, uint32_t crtc, uint32_t connector)
 {
-    struct drm_mode_mode_info mode = {0};
+    uint32_t handle = 0, fb_id = 0;
+    int touched = 0, passed = 0;
+    struct drm_mode_crtc initial = { .crtc_id = crtc };
+    REQUIRE_ZERO(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_GETCRTC, &initial),
+                 "read initial leased CRTC");
+    REQUIRE(initial.mode_valid == 0 && initial.fb_id == 0, "leased scanout starts disabled");
+
+    /* The implicit lease includes the primary plane. Enable property queries
+     * only for the snapshot, not for the legacy SETCRTC exercise. */
+    struct drm_set_client_cap cap = { .capability = DRM_CLIENT_CAP_ATOMIC, .value = 1 };
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &cap),
+                 "enable atomic property queries for the leased snapshot");
+    uint32_t planes[4] = {0}, primary = 0;
+    struct drm_mode_get_plane_res resources = {
+        .plane_id_ptr = (uint64_t)(uintptr_t)planes, .count_planes = 4,
+    };
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &resources),
+                 "enumerate leased planes for snapshot");
+    for (uint32_t i = 0; i < resources.count_planes && i < 4; i++) {
+        uint32_t id = find_object_property(fd, planes[i], DRM_MODE_OBJECT_PLANE, "type");
+        uint64_t value;
+        if (id && read_properties(fd, planes[i], DRM_MODE_OBJECT_PLANE, &id, &value, 1) == 0 &&
+            value == DRM_PLANE_TYPE_PRIMARY) {
+            primary = planes[i];
+            break;
+        }
+    }
+    REQUIRE(primary != 0, "find leased primary plane");
+    uint32_t objects[] = { connector, crtc, primary };
+    const uint32_t types[] = {
+        DRM_MODE_OBJECT_CONNECTOR, DRM_MODE_OBJECT_CRTC, DRM_MODE_OBJECT_PLANE,
+    };
+    const char *const names[] = {
+        "CRTC_ID", "ACTIVE", "MODE_ID", "FB_ID", "CRTC_ID",
+        "SRC_X", "SRC_Y", "SRC_W", "SRC_H", "CRTC_X", "CRTC_Y", "CRTC_W", "CRTC_H",
+    };
+    uint32_t counts[] = { 1, 2, 10 }, props[13] = {0};
+    uint64_t saved[13] = {0};
+    for (unsigned i = 0, offset = 0; i < 3; offset += counts[i++]) {
+        for (uint32_t j = 0; j < counts[i]; j++) {
+            props[offset + j] = find_object_property(fd, objects[i], types[i], names[offset + j]);
+            REQUIRE(props[offset + j] != 0, "leased scanout snapshot property is discoverable");
+        }
+        REQUIRE_ZERO(read_properties(fd, objects[i], types[i], props + offset,
+                                     saved + offset, counts[i]), "snapshot leased scanout properties");
+    }
+    REQUIRE(saved[0] == 0 && saved[1] == 0 && saved[2] == 0 &&
+            saved[3] == 0 && saved[4] == 0, "leased connector, CRTC and plane are idle");
+    cap.value = 0;
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &cap),
+                 "return to legacy mode before testing leased SETCRTC");
+
+    struct drm_mode_mode_info modes[64] = {0};
     struct drm_mode_get_connector conn = {
-        .connector_id = connector, .count_modes = 1,
-        .modes_ptr = (uint64_t)(uintptr_t)&mode,
+        .connector_id = connector, .count_modes = 64,
+        .modes_ptr = (uint64_t)(uintptr_t)modes,
     };
-    CHECK_RET(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn), 0,
-              "legacy lessee reads its connector mode");
-    CHECK(conn.count_modes > 0 && mode.hdisplay > 0 && mode.vdisplay > 0,
-          "legacy lessee has a scanout mode");
+    REQUIRE_ZERO(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn),
+                 "legacy lessee reads its connector mode");
+    REQUIRE(conn.count_modes > 0 && conn.count_modes <= 64 &&
+            modes[0].hdisplay > 0 && modes[0].vdisplay > 0, "legacy lessee has a scanout mode");
     struct drm_mode_create_dumb dumb = {
-        .width = mode.hdisplay, .height = mode.vdisplay, .bpp = 32,
+        .width = modes[0].hdisplay, .height = modes[0].vdisplay, .bpp = 32,
     };
-    CHECK_RET(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_CREATE_DUMB, &dumb), 0,
-              "legacy lessee creates a scanout buffer");
+    REQUIRE_ZERO(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_CREATE_DUMB, &dumb),
+                 "legacy lessee creates a scanout buffer");
+    handle = dumb.handle;
+    REQUIRE(handle != 0, "leased dumb buffer has a valid handle");
     struct drm_mode_fb_cmd fb = {
         .width = dumb.width, .height = dumb.height, .pitch = dumb.pitch,
         .bpp = 32, .depth = 24, .handle = dumb.handle,
     };
-    CHECK_RET(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_ADDFB, &fb), 0,
-              "legacy lessee creates its framebuffer");
+    REQUIRE_ZERO(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_ADDFB, &fb),
+                 "legacy lessee creates its framebuffer");
+    fb_id = fb.fb_id;
+    REQUIRE(fb_id != 0, "leased framebuffer has a valid ID");
     struct drm_mode_crtc enable = {
         .set_connectors_ptr = (uint64_t)(uintptr_t)&connector,
         .count_connectors = 1, .crtc_id = crtc, .fb_id = fb.fb_id,
-        .mode_valid = 1, .mode = mode,
+        .mode_valid = 1, .mode = modes[0],
     };
-    CHECK_RET(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_SETCRTC, &enable), 0,
-              "implicit primary-plane lease permits real scanout");
+    touched = 1;
+    REQUIRE_ZERO(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_SETCRTC, &enable),
+                 "implicit primary-plane lease permits real scanout");
     struct drm_mode_crtc observed = { .crtc_id = crtc };
-    CHECK_RET(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_GETCRTC, &observed), 0,
-              "read back leased CRTC after scanout");
-    CHECK(observed.mode_valid && observed.fb_id == fb.fb_id,
-          "leased CRTC actually presents the submitted framebuffer");
-    struct drm_mode_crtc disable = { .crtc_id = crtc };
-    CHECK_RET(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_SETCRTC, &disable), 0,
-              "disable leased scanout before releasing its framebuffer");
-    CHECK_RET(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_RMFB, &fb.fb_id), 0,
-              "remove leased framebuffer");
-    struct drm_mode_destroy_dumb destroy = { .handle = dumb.handle };
-    CHECK_RET(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy), 0,
-              "release leased scanout buffer");
+    REQUIRE_ZERO(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_GETCRTC, &observed),
+                 "read back leased CRTC after scanout");
+    REQUIRE(observed.mode_valid && observed.fb_id == fb.fb_id,
+            "leased CRTC actually presents the submitted framebuffer");
+    passed = 1;
+
+cleanup:
+    if (touched) {
+        struct drm_mode_crtc disable = { .crtc_id = crtc };
+        int ret = syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_SETCRTC, &disable);
+        CHECK_CLEANUP(ret == 0, "disable leased scanout before releasing its framebuffer");
+        passed &= ret == 0;
+
+        cap.value = 1;
+        ret = ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &cap);
+        CHECK_CLEANUP(ret == 0, "enable atomic property queries for leased scanout restore");
+        passed &= ret == 0;
+        if (ret == 0) {
+            struct drm_mode_atomic restore = {
+                .flags = DRM_MODE_ATOMIC_ALLOW_MODESET, .count_objs = 3,
+                .objs_ptr = (uint64_t)(uintptr_t)objects,
+                .count_props_ptr = (uint64_t)(uintptr_t)counts,
+                .props_ptr = (uint64_t)(uintptr_t)props,
+                .prop_values_ptr = (uint64_t)(uintptr_t)saved,
+            };
+            ret = ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &restore);
+            CHECK_CLEANUP(ret == 0, "restore leased connector, CRTC and primary plane snapshot");
+            passed &= ret == 0;
+            const char *const objects_names[] = { "connector", "CRTC", "primary plane" };
+            uint64_t values[10] = {0};
+            for (unsigned i = 0, offset = 0; i < 3; offset += counts[i++]) {
+                char msg[96];
+                snprintf(msg, sizeof(msg), "read restored leased %s properties", objects_names[i]);
+                errno = 0;
+                ret = read_properties(fd, objects[i], types[i], props + offset, values, counts[i]);
+                CHECK_CLEANUP(ret == 0, msg);
+                passed &= ret == 0;
+                if (ret == 0) {
+                    snprintf(msg, sizeof(msg), "leased %s properties match snapshot", objects_names[i]);
+                    errno = 0;
+                    int matches = memcmp(values, saved + offset, counts[i] * sizeof(*values)) == 0;
+                    CHECK_CLEANUP(matches, msg);
+                    passed &= matches;
+                }
+            }
+        }
+        ret = syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_GETCRTC, &disable);
+        CHECK_CLEANUP(ret == 0, "read restored leased CRTC");
+        passed &= ret == 0;
+        if (ret == 0) {
+            errno = 0;
+            int matches = disable.mode_valid == initial.mode_valid && disable.fb_id == initial.fb_id;
+            CHECK_CLEANUP(matches, "leased scanout restored to its initial state");
+            passed &= matches;
+        }
+    }
+    if (fb_id) {
+        int ret = ioctl(fd, DRM_IOCTL_MODE_RMFB, &fb_id);
+        CHECK_CLEANUP(ret == 0, "remove leased framebuffer");
+        passed &= ret == 0;
+    }
+    if (handle) {
+        struct drm_mode_destroy_dumb destroy = { .handle = handle };
+        int ret = ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
+        CHECK_CLEANUP(ret == 0, "release leased scanout buffer");
+        passed &= ret == 0;
+    }
+    return passed;
 }
 
 /* Adjacent mappings with different backing must not be treated as one Rust
@@ -171,7 +376,11 @@ static void check_legacy_scanout(int fd, uint32_t crtc, uint32_t connector)
 static void check_query_mappings(int master, int lessee, const uint32_t *objects,
                                   uint32_t lessee_id)
 {
-    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    long page_size = sysconf(_SC_PAGESIZE);
+    CHECK(page_size > 0, "query page size for adjacent lease mappings");
+    if (page_size <= 0)
+        return;
+    size_t page = (size_t)page_size;
     void *region = mmap(NULL, page * 2, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     CHECK(region != MAP_FAILED, "reserve adjacent query mappings");
     if (region == MAP_FAILED)
@@ -199,7 +408,7 @@ static void check_query_mappings(int master, int lessee, const uint32_t *objects
     };
     CHECK_RET(syscall(SYS_ioctl, lessee, DRM_IOCTL_MODE_GET_LEASE, &get), 0,
               "GET_LEASE writes across independent mappings");
-    uint32_t ids[3];
+    uint32_t ids[3] = {0};
     memcpy(ids, (void *)(uintptr_t)get.objects_ptr, sizeof(ids));
     CHECK(get.count_objects == 3 && contains(ids, 3, objects[0]) &&
           contains(ids, 3, objects[1]) && contains(ids, 3, objects[2]),
@@ -227,14 +436,14 @@ static void check_query_mappings(int master, int lessee, const uint32_t *objects
         CHECK_ERR(syscall(SYS_ioctl, master, DRM_IOCTL_MODE_LIST_LESSEES, &list),
                   EFAULT, "LIST_LESSEES faults on a split output ID");
         CHECK(list.count_lessees == 4, "split output fault preserves lessee count");
-        CHECK_RET(mprotect(second, page, PROT_READ | PROT_WRITE), 0,
-                  "restore query mapping permissions before teardown");
+        CHECK_CLEANUP(mprotect(second, page, PROT_READ | PROT_WRITE) == 0,
+                      "restore query mapping permissions before teardown");
     }
 out:
-    CHECK_RET(munmap(region, page), 0, "release private query mapping");
-    CHECK_RET(munmap((void *)boundary, page), 0, "release file-backed query mapping");
+    CHECK_CLEANUP(munmap((void *)boundary, page) == 0, "release file-backed query mapping");
+    CHECK_CLEANUP(munmap(region, page) == 0, "release private query mapping");
     if (backing >= 0)
-        CHECK_RET(close(backing), 0, "close query mapping backing");
+        CHECK_CLEANUP(close(backing) == 0, "close query mapping backing");
 }
 
 int main(void)
@@ -242,10 +451,12 @@ int main(void)
     TEST_START("drm-lease");
 
     int master = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
-    CHECK(master >= 0, "open /dev/dri/card0 as the lessor");
-    if (master < 0) {
-        TEST_DONE();
-    }
+    int lessee = -1, unexpected = -1;
+    uint32_t initial_lessees = UINT32_MAX;
+    int lease_touched = 0;
+    REQUIRE(master >= 0, "open /dev/dri/card0 as the lessor");
+    initial_lessees = count_lessees(master, NULL);
+    REQUIRE(initial_lessees == 0, "lessor starts with an empty lease list");
     uint32_t crtcs[4] = {0}, connectors[4] = {0};
     struct drm_mode_card_res res = {
         .crtc_id_ptr = (uint64_t)(uintptr_t)crtcs,
@@ -253,25 +464,28 @@ int main(void)
         .count_crtcs = 4,
         .count_connectors = 4,
     };
-    CHECK_RET(ioctl(master, DRM_IOCTL_MODE_GETRESOURCES, &res), 0,
-              "lessor GETRESOURCES");
-    CHECK(res.count_crtcs >= 1 && res.count_connectors >= 1,
+    REQUIRE_ZERO(ioctl(master, DRM_IOCTL_MODE_GETRESOURCES, &res), "lessor GETRESOURCES");
+    REQUIRE(res.count_crtcs >= 1 && res.count_connectors >= 1 && crtcs[0] && connectors[0],
           "device exposes a CRTC and connector for legacy leasing");
     struct drm_mode_list_lessees invalid_list = { .pad = 1 };
     CHECK_ERR(syscall(SYS_ioctl, master, DRM_IOCTL_MODE_LIST_LESSEES,
                       &invalid_list), EINVAL, "LIST_LESSEES rejects nonzero pad");
     uint32_t legacy_objects[2] = { crtcs[0], connectors[0] };
     struct drm_mode_create_lease legacy;
+    lease_touched = 1;
     int legacy_result = create_lease(master, legacy_objects, 2, O_CLOEXEC, &legacy);
-    CHECK(legacy_result == 0,
+    REQUIRE(legacy_result == 0,
           "default client leases CRTC and connector without explicit planes");
-    if (legacy_result == 0) {
+    {
+        REQUIRE((int)legacy.fd >= 0 && (int)legacy.fd != master,
+                "legacy lease returns a distinct owned descriptor");
+        lessee = (int)legacy.fd;
         uint32_t legacy_ids[4] = {0};
         struct drm_mode_get_lease legacy_get = {
             .count_objects = 4, .objects_ptr = (uint64_t)(uintptr_t)legacy_ids,
         };
-        CHECK_RET(syscall(SYS_ioctl, legacy.fd, DRM_IOCTL_MODE_GET_LEASE,
-                          &legacy_get), 0, "GET_LEASE includes implicit objects");
+        REQUIRE_ZERO(syscall(SYS_ioctl, legacy.fd, DRM_IOCTL_MODE_GET_LEASE,
+                          &legacy_get), "GET_LEASE includes implicit objects");
         CHECK(legacy_get.count_objects >= 3 &&
               contains(legacy_ids, 4, crtcs[0]) &&
               contains(legacy_ids, 4, connectors[0]),
@@ -280,25 +494,32 @@ int main(void)
         int busy_result = create_lease(master, legacy_objects, 2, 0, &busy);
         CHECK(busy_result == -1 && errno == EBUSY,
               "active legacy lease rejects a second lease with EBUSY");
+        if (busy_result == 0 && (int)busy.fd != master && (int)busy.fd != lessee)
+            unexpected = (int)busy.fd;
         if (busy_result == 0)
-            close((int)busy.fd);
+            goto cleanup;
         CHECK(count_lessees(master, NULL) == 1,
               "conflicting lease leaves the original lessee intact");
-        check_legacy_scanout((int)legacy.fd, crtcs[0], connectors[0]);
-        CHECK_RET(close((int)legacy.fd), 0, "close legacy lease");
+        int restored = check_legacy_scanout(lessee, crtcs[0], connectors[0]);
+        int closed = close_owned(&lessee);
+        CHECK_CLEANUP(closed == 0, "close legacy lease");
+        if (!restored || closed != 0)
+            goto cleanup;
     }
     CHECK(count_lessees(master, NULL) == 0, "legacy lease releases its objects");
     struct drm_set_client_cap cap = {
         .capability = DRM_CLIENT_CAP_UNIVERSAL_PLANES, .value = 1,
     };
-    CHECK_RET(ioctl(master, DRM_IOCTL_SET_CLIENT_CAP, &cap), 0,
-              "lessor enables universal planes so planes can be leased");
+    REQUIRE_ZERO(ioctl(master, DRM_IOCTL_SET_CLIENT_CAP, &cap), "lessor enables universal planes so planes can be leased");
     struct drm_mode_create_lease missing_plane;
     int missing_result = create_lease(master, legacy_objects, 2, 0, &missing_plane);
     CHECK(missing_result == -1 && errno == EINVAL,
           "universal-plane lease without an explicit plane is EINVAL");
-    if (missing_result == 0)
-        close((int)missing_plane.fd);
+    if (missing_result == 0) {
+        if ((int)missing_plane.fd != master)
+            unexpected = (int)missing_plane.fd;
+        goto cleanup;
+    }
     CHECK(count_lessees(master, NULL) == 0,
           "rejected incomplete lease leaves no published lessee");
 
@@ -307,35 +528,40 @@ int main(void)
         .plane_id_ptr = (uint64_t)(uintptr_t)planes,
         .count_planes = 4,
     };
-    CHECK_RET(ioctl(master, DRM_IOCTL_MODE_GETPLANERESOURCES, &pres), 0,
-              "lessor GETPLANERESOURCES");
-    CHECK(res.count_crtcs >= 1 && res.count_connectors >= 1 && pres.count_planes >= 1,
+    REQUIRE_ZERO(ioctl(master, DRM_IOCTL_MODE_GETPLANERESOURCES, &pres), "lessor GETPLANERESOURCES");
+    REQUIRE(res.count_crtcs >= 1 && res.count_connectors >= 1 && pres.count_planes >= 1 && planes[0],
           "device exposes a CRTC, a connector and a plane to lease");
 
     uint32_t objects[3] = { crtcs[0], connectors[0], planes[0] };
     struct drm_mode_create_lease cl;
     cap.value = 0;
-    CHECK_RET(ioctl(master, DRM_IOCTL_SET_CLIENT_CAP, &cap), 0,
-              "disable universal planes to exercise implicit-ID collision");
+    REQUIRE_ZERO(ioctl(master, DRM_IOCTL_SET_CLIENT_CAP, &cap), "disable universal planes to exercise implicit-ID collision");
     /* The CRTC adds its primary plane before the same explicit ID is visited.
      * Failure must discard the partially populated set, not publish a lessee. */
     int duplicate_result = create_lease(master, objects, 3, 0, &cl);
     CHECK(duplicate_result == -1 && errno == ENOSPC,
           "duplicate explicit and implicit plane IDs reject the lease");
-    if (duplicate_result == 0)
-        close((int)cl.fd);
+    if (duplicate_result == 0) {
+        if ((int)cl.fd != master)
+            unexpected = (int)cl.fd;
+        goto cleanup;
+    }
     CHECK(count_lessees(master, NULL) == 0,
           "failed implicit-plane insertion rolls back the unpublished lease");
     cap.value = 1;
-    CHECK_RET(ioctl(master, DRM_IOCTL_SET_CLIENT_CAP, &cap), 0,
-              "restore universal planes before retrying an explicit lease");
-    CHECK_ERR(create_lease(master, objects, 3, O_APPEND, &cl), EINVAL,
-              "CREATE_LEASE rejects flags other than O_CLOEXEC and O_NONBLOCK");
+    REQUIRE_ZERO(ioctl(master, DRM_IOCTL_SET_CLIENT_CAP, &cap), "restore universal planes before retrying an explicit lease");
+    int cl_result = create_lease(master, objects, 3, O_APPEND, &cl);
+    CHECK(cl_result == -1 && errno == EINVAL, "CREATE_LEASE rejects flags other than O_CLOEXEC and O_NONBLOCK");
+    if (cl_result == 0) {
+        if ((int)cl.fd != master && (int)cl.fd != lessee)
+            unexpected = (int)cl.fd;
+        goto cleanup;
+    }
 
-    CHECK_RET(create_lease(master, objects, 3, O_CLOEXEC, &cl), 0, "CREATE_LEASE");
-    int lessee = (int)cl.fd;
-    CHECK(cl.lessee_id != 0, "lease reports a lessee id");
-    CHECK(lessee >= 0 && lessee != master, "lease returns a new descriptor");
+    REQUIRE_ZERO(create_lease(master, objects, 3, O_CLOEXEC, &cl), "CREATE_LEASE");
+    REQUIRE((int)cl.fd >= 0 && (int)cl.fd != master, "lease returns a new descriptor");
+    lessee = (int)cl.fd;
+    REQUIRE(cl.lessee_id != 0, "lease reports a lessee id");
     CHECK(fcntl(lessee, F_GETFD) == FD_CLOEXEC, "lessee descriptor honours O_CLOEXEC");
 
     uint32_t leased[4] = {0};
@@ -346,7 +572,7 @@ int main(void)
     struct drm_mode_get_lease invalid_get = { .pad = 1 };
     CHECK_ERR(syscall(SYS_ioctl, lessee, DRM_IOCTL_MODE_GET_LEASE, &invalid_get),
               EINVAL, "GET_LEASE rejects nonzero pad");
-    CHECK_RET(ioctl(lessee, DRM_IOCTL_MODE_GET_LEASE, &gl), 0, "lessee GET_LEASE");
+    REQUIRE_ZERO(ioctl(lessee, DRM_IOCTL_MODE_GET_LEASE, &gl), "lessee GET_LEASE");
     CHECK(gl.count_objects == 3 && contains(leased, 3, crtcs[0]) &&
           contains(leased, 3, connectors[0]) && contains(leased, 3, planes[0]),
           "lessee holds exactly the leased objects");
@@ -356,14 +582,18 @@ int main(void)
         .crtc_id_ptr = (uint64_t)(uintptr_t)lessee_crtcs,
         .count_crtcs = 4,
     };
-    CHECK_RET(ioctl(lessee, DRM_IOCTL_MODE_GETRESOURCES, &lres), 0,
-              "lessee GETRESOURCES");
+    REQUIRE_ZERO(ioctl(lessee, DRM_IOCTL_MODE_GETRESOURCES, &lres), "lessee GETRESOURCES");
     CHECK(lres.count_crtcs == 1 && lessee_crtcs[0] == crtcs[0],
           "lessee only sees its leased CRTC");
 
     struct drm_mode_create_lease sublease;
-    CHECK_ERR(create_lease(lessee, objects, 3, 0, &sublease), EINVAL,
-              "lessee is a master but may not sub-lease");
+    int sublease_result = create_lease(lessee, objects, 3, 0, &sublease);
+    CHECK(sublease_result == -1 && errno == EINVAL, "lessee is a master but may not sub-lease");
+    if (sublease_result == 0) {
+        if ((int)sublease.fd != master && (int)sublease.fd != lessee)
+            unexpected = (int)sublease.fd;
+        goto cleanup;
+    }
 
     uint32_t listed = 0;
     CHECK(count_lessees(master, &listed) == 1 && listed == cl.lessee_id,
@@ -378,7 +608,9 @@ int main(void)
     CHECK(object_count.count_objects == 3, "count-only query reports the leased objects");
     /* A zero-capacity query only counts. With capacity, both null and
      * inaccessible arrays must fail without rewriting the input count. */
-    for (uintptr_t address = 0; address <= 1; address++) {
+    const uintptr_t invalid_arrays[] = {0, 1, UINTPTR_MAX - 2};
+    for (size_t i = 0; i < sizeof(invalid_arrays) / sizeof(invalid_arrays[0]); i++) {
+        uintptr_t address = invalid_arrays[i];
         struct drm_mode_list_lessees bad_list = {
             .count_lessees = 4, .lessees_ptr = address,
         };
@@ -395,14 +627,19 @@ int main(void)
               "failed GET_LEASE preserves the input count");
     }
     check_query_mappings(master, lessee, objects, cl.lessee_id);
-    close(lessee);
+    int lessee_closed = close_owned(&lessee);
+    CHECK_CLEANUP(lessee_closed == 0, "close explicit lease");
+    if (lessee_closed != 0)
+        goto cleanup;
     CHECK(count_lessees(master, NULL) == 0, "closing the lessee file ends the lease");
 
-    CHECK_RET(create_lease(master, objects, 3, 0, &cl), 0, "CREATE_LEASE again");
+    REQUIRE_ZERO(create_lease(master, objects, 3, 0, &cl), "CREATE_LEASE again");
+    REQUIRE((int)cl.fd >= 0 && (int)cl.fd != master, "second lease returns its descriptor");
     lessee = (int)cl.fd;
+    REQUIRE(cl.lessee_id != 0, "second lease returns its ID");
     CHECK(fcntl(lessee, F_GETFD) == 0, "lessee descriptor without O_CLOEXEC");
     struct drm_mode_revoke_lease revoke = { .lessee_id = cl.lessee_id };
-    CHECK_RET(ioctl(master, DRM_IOCTL_MODE_REVOKE_LEASE, &revoke), 0, "REVOKE_LEASE");
+    REQUIRE_ZERO(ioctl(master, DRM_IOCTL_MODE_REVOKE_LEASE, &revoke), "REVOKE_LEASE");
     gl.count_objects = 4;
     CHECK_RET(ioctl(lessee, DRM_IOCTL_MODE_GET_LEASE, &gl), 0,
               "revoked lessee GET_LEASE");
@@ -412,11 +649,28 @@ int main(void)
     int replacement_result = create_lease(master, objects, 3, 0, &replacement);
     CHECK(replacement_result == 0,
           "revoked objects can be leased again before the old fd closes");
-    if (replacement_result == 0)
-        CHECK_RET(close((int)replacement.fd), 0, "close replacement lease");
-    close(lessee);
+    if (replacement_result == 0) {
+        REQUIRE((int)replacement.fd >= 0 && (int)replacement.fd != master &&
+                (int)replacement.fd != lessee, "replacement lease returns its own fd");
+        CHECK_CLEANUP(close((int)replacement.fd) == 0, "close replacement lease");
+    }
+    lessee_closed = close_owned(&lessee);
+    CHECK_CLEANUP(lessee_closed == 0, "close revoked lessee");
+    if (lessee_closed != 0)
+        goto cleanup;
     CHECK_ERR(ioctl(master, DRM_IOCTL_MODE_REVOKE_LEASE, &revoke), ENOENT,
               "revoking a closed lessee reports ENOENT");
-    close(master);
+cleanup:
+    if (unexpected >= 0)
+        CHECK_CLEANUP(close_owned(&unexpected) == 0, "close unexpectedly created lease");
+    if (lessee >= 0)
+        CHECK_CLEANUP(close_owned(&lessee) == 0, "close owned lessee");
+    if (lease_touched) {
+        errno = 0;
+        CHECK_CLEANUP(count_lessees(master, NULL) == initial_lessees,
+                      "lessor lease list matches its initial empty state");
+    }
+    if (master >= 0)
+        CHECK_CLEANUP(close_owned(&master) == 0, "close lessor card0");
     TEST_DONE();
 }

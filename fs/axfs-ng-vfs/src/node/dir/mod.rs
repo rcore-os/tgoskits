@@ -374,7 +374,12 @@ pub trait DirNodeOps: NodeOps {
     fn is_cacheable_child(&self, _name: &str) -> bool {
         self.is_cacheable()
     }
-    /// Returns whether this directory has child entries relevant to rmdir.
+    /// Whether this immutable directory can never contain ordinary entries.
+    fn is_permanently_empty(&self) -> bool {
+        false
+    }
+
+    /// Checks whether the directory currently has children.
     fn has_children(&self) -> VfsResult<bool> {
         let mut has_children = false;
         self.read_dir(DirectoryCursor::START, &mut |name: &[u8], _, _, _| {
@@ -415,6 +420,7 @@ impl From<OpenCreateKind> for CreateSpec<'static> {
 
 /// A directory node with cache state and an optional mountpoint attachment.
 pub struct DirNode {
+    permanently_empty: bool,
     ops: Arc<dyn DirNodeOps>,
     cache: RawSpinLock<DirectoryCache>,
     this: Option<WeakDirEntry>,
@@ -439,6 +445,7 @@ impl DirNode {
     /// Wraps `ops` with an empty dentry cache and no mountpoint.
     pub fn new(ops: Arc<dyn DirNodeOps>) -> Self {
         Self {
+            permanently_empty: ops.is_permanently_empty(),
             this: None,
             ops,
             cache: RawSpinLock::new(DirectoryCache::default()),
@@ -519,7 +526,12 @@ impl DirNode {
         .status
     }
 
-    /// Returns whether the directory contains children.
+    /// Returns the structural guarantee captured at construction.
+    pub fn is_permanently_empty(&self) -> bool {
+        self.permanently_empty
+    }
+
+    /// Checks whether the directory currently has children.
     pub fn has_children(&self) -> VfsResult<bool> {
         self.ops.has_children()
     }

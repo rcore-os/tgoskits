@@ -1,6 +1,9 @@
 //! Linux host entry point for project plans, evidence and the local dashboard.
 #![cfg(target_os = "linux")]
 
+mod agent;
+mod connection;
+mod console;
 mod device;
 mod experiment;
 mod instance;
@@ -8,8 +11,10 @@ mod jobs;
 mod plan;
 mod report;
 mod runs;
+mod runtime;
 mod server;
 mod store;
+mod video;
 mod workspace;
 
 use std::{fs, path::PathBuf};
@@ -43,6 +48,44 @@ enum Command {
 
 #[derive(Subcommand)]
 enum Hardware {
+    /// Connect an existing board session's full-duplex serial bridge.
+    Uart {
+        #[arg(long)]
+        run: Uuid,
+        #[arg(long)]
+        socket: PathBuf,
+    },
+    /// Attach V4L2 or an MJPEG pipe to the active run until it exits.
+    Video {
+        #[arg(long)]
+        run: Uuid,
+        #[arg(long)]
+        source: PathBuf,
+    },
+    /// Launch one managed xtask execution and return its durable run ID.
+    Execute {
+        #[arg(long, requires = "node")]
+        plan: Option<String>,
+        #[arg(long, requires = "plan")]
+        node: Option<String>,
+        #[arg(last = true, required = true)]
+        args: Vec<String>,
+    },
+    Input {
+        #[arg(long)]
+        run: Uuid,
+        #[arg(long)]
+        text: String,
+    },
+    /// Request cancellation of a managed run. Inspect its final state separately.
+    Stop {
+        #[arg(long)]
+        run: Uuid,
+    },
+    Release {
+        #[arg(long)]
+        run: Uuid,
+    },
     Doctor,
     Inspect {
         #[arg(long)]
@@ -155,10 +198,17 @@ pub fn run() -> Result<()> {
     let response = match cli.command {
         Command::Experiment(action) => experiment::cli(&Workspace::open()?, action)?,
         Command::Serve(options) => return instance::serve(Workspace::open()?, options),
-        Command::Studio(options) => instance::manage(&Workspace::open()?, options)?,
+        Command::Studio(options) => instance::manage(options)?,
         Command::Hardware(action) => hardware(action)?,
     };
-    if cli.json {
+    if !cli.json
+        && let Some(s) = response
+            .get("command")
+            .or_else(|| response.get("pair_url"))
+            .and_then(Value::as_str)
+    {
+        println!("{s}")
+    } else if cli.json {
         println!("{response}")
     } else {
         println!("{}", serde_json::to_string_pretty(&response)?)
@@ -169,6 +219,15 @@ pub fn run() -> Result<()> {
 fn hardware(action: Hardware) -> Result<Value> {
     use Hardware::*;
     match action {
+        Execute { plan, node, args } => agent::call(agent::Request::Execute { plan, node, args }),
+        Input { run, text } => agent::call(agent::Request::Input { run, text }),
+        Release { run } => agent::call(agent::Request::Release { run }),
+        Video { run, source } => video::publish(&Workspace::open()?, run, source),
+        Uart { run, socket } => agent::call(agent::Request::Uart {
+            run,
+            socket: socket.canonicalize()?,
+        }),
+        Stop { run } => runs::cancel(&Workspace::open()?, &run.to_string()),
         Doctor => jobs::doctor(),
         Inspect { preset } => jobs::inspect(&Workspace::open()?, &preset),
         Run { plan, profile, .. } => jobs::run(&Workspace::open()?, &plan, &profile),

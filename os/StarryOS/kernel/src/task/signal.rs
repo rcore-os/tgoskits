@@ -892,17 +892,34 @@ pub(crate) fn send_signal_to_process_group_ref(
     Ok(())
 }
 
+/// Selects which disposition a forced signal may use.
+pub(crate) enum ForcedSignalDisposition {
+    /// Preserve a reachable user handler.
+    Current,
+    /// Use `SIG_DFL` even if a user handler is reachable.
+    Default,
+}
+
 /// Publishes a forced signal for the pinned current user task.
 ///
 /// Only this already-owned thread's pending queue is changed. The signal owner
 /// serializes shared dispositions with its mask and pending record; the normal
 /// return-to-user path owns any later group exit. No recipient selection or
 /// group-exit publication requires the clone/exit gate here.
-pub(crate) fn force_current_signal(current: &UserTaskRef, sig: SignalInfo) {
+pub(crate) fn force_current_signal(
+    current: &UserTaskRef,
+    sig: SignalInfo,
+    disposition: ForcedSignalDisposition,
+) {
     let thread = current.as_thread();
     let signo = sig.signo();
     let is_traced = thread.proc_data.ptrace_tracer_identity().is_some();
-    thread.signal().force_signal(sig, is_traced);
+    match disposition {
+        ForcedSignalDisposition::Current => thread.signal().force_signal(sig, is_traced),
+        ForcedSignalDisposition::Default => thread
+            .signal()
+            .force_signal_with_default_action(sig, is_traced),
+    }
     thread.signal().wake_sigwait(signo);
     if !wake_exiting_signal_group(&thread.proc_data) {
         current.interrupt();

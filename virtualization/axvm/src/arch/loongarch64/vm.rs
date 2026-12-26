@@ -40,6 +40,9 @@ impl LoongArch64Arch {
         fw_cfg_payload: Arc<axdevice::FwCfgPayloadSlot>,
         vcpu_mappings: &[(usize, Option<usize>, usize)],
     ) -> AxVmResult<AxVMResources> {
+        // Firmware flash sizing and ACPI passthrough occupancy need a
+        // configured GPA, so reject an identity placement before the plan.
+        crate::vm::memory::require_fixed_ram(config.memory_regions(), "LoongArch")?;
         super::boot::probe::apply_host_serial(config)?;
         let device_plan = plan_devices(config, fw_cfg_payload)?;
         let levels = guest_page_table_levels(vcpu_mappings)?;

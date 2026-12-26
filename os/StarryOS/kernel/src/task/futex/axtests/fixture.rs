@@ -1,4 +1,4 @@
-use alloc::{string::String, sync::Arc, vec::Vec};
+use alloc::{string::String, sync::Arc};
 use core::{
     sync::atomic::{AtomicBool, Ordering as AtomicOrdering},
     time::Duration,
@@ -12,13 +12,10 @@ use ax_std::os::arceos::{
 
 use super::super::WAIT_IDLE;
 use crate::{
-    mm::{MmHandle, copy_from_kernel, new_user_aspace_empty},
-    namespace::NsProxy,
-    sync::{Mutex, RawSpinLock},
+    sync::RawSpinLock,
     task::{
-        PidReservation, PidReservationKind, Process, ProcessData, ProcessDataInit, ProcessImage,
-        ROOT_PID_NS, StagedUserTask, Tgid, Thread, Tid, TidNumber, UserTaskRef,
-        UserThreadOptions, current_user_task, prepare_user_thread, sleep, yield_now,
+        PidReservation, StagedUserTask, UserTaskRef, UserThreadOptions, current_user_task,
+        new_test_user_thread, prepare_user_thread, sleep, yield_now,
     },
 };
 
@@ -38,59 +35,12 @@ pub(super) struct ActiveUserWorker<T> {
     outcome: Arc<RawSpinLock<Option<T>>>,
 }
 
-fn create_test_user_thread() -> (PidReservation, Thread) {
-    let reservation = PidReservation::reserve(&ROOT_PID_NS, PidReservationKind::ProcessLeader)
-        .expect("futex axtest must reserve a test identity");
-    let identity = reservation.identity();
-    let tid = identity
-        .acquire_role::<Tid>()
-        .expect("futex axtest must reserve a TID");
-    let tgid = identity
-        .acquire_role::<Tgid>()
-        .expect("futex axtest must reserve a TGID");
-    let mut aspace = new_user_aspace_empty().expect("test MM must be allocated");
-    copy_from_kernel(&mut aspace).expect("test MM must retain kernel mappings");
-    let mm = MmHandle::from_arc(Arc::new(Mutex::new(aspace)))
-        .expect("test MM identity must be unique");
-    let parent = TidNumber::from(identity.root_number());
-    let process = ProcessData::new(
-        Process::new_for_axtest(identity.clone()),
-        identity.clone(),
-        tgid,
-        ProcessDataInit::new(
-            ProcessImage::new(
-                String::new(),
-                Arc::new(Vec::new()),
-                Arc::new(Vec::new()),
-                Vec::new(),
-                String::from("/"),
-                String::from("/"),
-            ),
-            mm,
-            Arc::default(),
-            NsProxy::new_root(),
-            None,
-            parent,
-        ),
-    );
-    let thread = Thread::new(
-        identity,
-        tid,
-        process,
-        None,
-        Default::default(),
-        scope_local::Scope::new(),
-    )
-    .expect("futex axtest must create a test thread");
-    (reservation, thread)
-}
-
 pub(super) fn spawn_staged_user_task<T, F>(name: &str, entry: F) -> StagedUserWorker<T>
 where
     T: Send + 'static,
     F: FnOnce(UserTaskRef, Arc<AtomicBool>) -> T + Send + 'static,
 {
-    let (reservation, thread) = create_test_user_thread();
+    let (reservation, thread) = new_test_user_thread(scope_local::Scope::new());
     let entering_wait = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
     let outcome = Arc::new(RawSpinLock::new(None));

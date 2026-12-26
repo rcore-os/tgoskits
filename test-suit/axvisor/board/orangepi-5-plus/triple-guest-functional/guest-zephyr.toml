@@ -34,7 +34,7 @@ kernel_load_addr = 0x4000_0000
 kernel_path = "/guest/zephyr/zephyr-triple-guest-functional"
 dtb_path = "/guest/zephyr/zephyr-triple-guest-functional.dtb"
 memory_regions = [
-  [0x4000_0000, 0x0800_0000, 0x7, 0],
+  { gpa = 0x4000_0000, size = 0x0800_0000 },
 ]
 
 [devices]

@@ -15,6 +15,7 @@ lto = "fat"
 resolver = "3"
 members = [
     "benchmarks/starry/orangepi-5-plus-uvc/rust",
+    "benchmarks/arceos/runtime-memory/guest",
     "bootloader/axloader",
     "bootloader/axloader/test-payloads/riscv64-efi",
 
@@ -25,6 +26,7 @@ members = [
     "components/ax-config",
     "components/ax-lazyinit",
     "components/ax-task",
+    "components/ax-lock-api",
     "components/axbacktrace",
     "components/axcpu",
     "components/axio",
@@ -35,8 +37,7 @@ members = [
     "components/axpoll-set",
     "components/axsched",
     "components/cpumask",
-    "components/kdrm-core",
-    "components/drm-kapi",
+    "components/linux-drm-uapi",
     "components/efi-boot",
     "components/crate_interface",
     "components/trait-ffi/trait-ffi",
@@ -62,6 +63,7 @@ members = [
     "fs/axfs-backends/ramfs",
     "fs/ax-block",
     "fs/axfs-ng-vfs",
+    "fs/fatfs",
     "fs/rsext4",
     "memory/*",
     "virtualization/*",
@@ -71,6 +73,7 @@ members = [
     "components/percpu/percpu_macros",
 
     "drivers/ax-driver",
+    "drivers/virtio-queue",
     "drivers/blk/*",
     "drivers/examples/*",
     "drivers/firmware/*",
@@ -110,8 +113,7 @@ members = [
     "os/StarryOS/vm",
     "os/arceos/api/*",
     "os/arceos/modules/axdisplay",
-    "os/arceos/modules/axdrm",
-    "os/arceos/modules/axgpu",
+    "os/arceos/modules/axgraphics",
     "os/arceos/modules/axhal",
     "os/arceos/modules/axinput",
     "os/arceos/modules/axipi",
@@ -141,6 +143,7 @@ members = [
     "apps/starry/qemu/rust-hello/rust",
     "tools/hardware-kit",
     "apps/starry/claude-code/runner",
+    "apps/starry/harness-suite/terminal",
     "tools/qperf",
     "tools/qperf/analyzer",
     "xtask",
@@ -163,7 +166,7 @@ alsa-pcm-uapi = { version = "0.1", path = "drivers/interface/alsa-pcm-uapi" }
 arm-scmi-rs = { version = "0.1", path = "drivers/firmware/arm-scmi-rs" }
 arm_vgic = { version = "0.6", path = "virtualization/arm_vgic" }
 ax-alloc = { version = "0.9", path = "memory/ax-alloc", default-features = false }
-ax-api = { version = "0.8", path = "os/arceos/api/arceos_api" }
+ax-api = { version = "0.9", path = "os/arceos/api/arceos_api" }
 ax-arm-pl031 = { version = "0.4", path = "drivers/rtc/arm_pl031" }
 cpu-local = { version = "0.4.3", path = "components/cpu-local" }
 ax-cpu = { version = "0.10.3", path = "components/axcpu" }
@@ -174,12 +177,11 @@ ax-cgroup = { version = "0.3", path = "components/ax-cgroup" }
 ax-ctor-bare = { version = "0.4", path = "components/ctor_bare/ctor_bare" }
 ax-ctor-bare-macros = { version = "0.4", path = "components/ctor_bare/ctor_bare_macros" }
 ax-display = { version = "0.7", path = "os/arceos/modules/axdisplay" }
-ax-gpu = { version = "0.1", path = "os/arceos/modules/axgpu" }
-ax-drm = { version = "0.1", path = "os/arceos/modules/axdrm" }
-kdrm-core = { version = "0.1", path = "components/kdrm-core" }
-drm-kapi = { version = "0.1", path = "components/drm-kapi" }
+ax-graphics = { version = "0.1", path = "os/arceos/modules/axgraphics" }
+linux-drm-uapi = { version = "0.1", path = "components/linux-drm-uapi" }
 ax-driver = { version = "0.18", path = "drivers/ax-driver" }
 virtio-drivers = { version = "0.13.0", default-features = false }
+ax-virtio-queue = { version = "0.1", path = "drivers/virtio-queue" }
 virtio-gpu = { version = "0.1", path = "drivers/gpu/virtio-gpu" }
 ax-block = { version = "0.1", path = "fs/ax-block" }
 ax-fs-ng = { version = "0.11", path = "fs/ax-fs-ng" }
@@ -208,8 +210,9 @@ ax-posix-api = { version = "0.6.8", path = "os/arceos/api/arceos_posix_api" }
 ax-riscv-plic = { version = "0.4", path = "drivers/intc/riscv_plic" }
 ax-runtime = { version = "0.13.5", path = "os/arceos/modules/axruntime" }
 ax-std = { version = "0.7.5", path = "os/arceos/ulib/axstd", default-features = false }
-ax-sync = { version = "0.6", path = "os/arceos/modules/axsync" }
-ax-task = { version = "0.8", path = "components/ax-task" }
+ax-sync = { version = "0.7", path = "os/arceos/modules/axsync" }
+ax-lock-api = { version = "0.1", path = "components/ax-lock-api" }
+ax-task = { version = "0.9", path = "components/ax-task" }
 ax-tracepoint = { version = "0.6", path = "components/ax-tracepoint" }
 axtest = { version = "0.5", path = "components/axtest/axtest" }
 axtest-macros = { version = "0.5", path = "components/axtest/axtest_macros" }
@@ -235,6 +238,7 @@ cqhci-host = { version = "0.1", path = "drivers/blk/cqhci-host" }
 
 define-simple-traits = { version = "0.3", path = "components/crate_interface/test_crates/define-simple-traits" }
 define-weak-traits = { version = "0.3", path = "components/crate_interface/test_crates/define-weak-traits" }
+fatfs = { package = "starry-fatfs", version = "0.5.0", path = "fs/fatfs", default-features = false, features = ["alloc", "lfn", "log_level_trace", "unicode"] }
 fxmac_rs = { version = "0.7", path = "drivers/net/fxmac_rs" }
 impl-simple-traits = { version = "0.3", path = "components/crate_interface/test_crates/impl-simple-traits" }
 impl-weak-partial = { version = "0.3", path = "components/crate_interface/test_crates/impl-weak-partial" }
@@ -248,19 +252,20 @@ riscv_vplic = { version = "0.5", path = "virtualization/riscv_vplic" }
 nvme-driver = { version = "0.8", path = "drivers/blk/nvme-driver" }
 intel-itco-watchdog = { version = "0.1", path = "drivers/watchdog/intel-itco" }
 intel-hda = { version = "0.1", path = "drivers/audio/intel-hda" }
-sg200x-audio = { version = "0.1", path = "drivers/audio/sg200x-audio" }
-virtio-snd = { version = "0.1", path = "drivers/audio/virtio-snd" }
+sg200x-audio = { version = "0.2", path = "drivers/audio/sg200x-audio" }
+virtio-snd = { version = "0.2", path = "drivers/audio/virtio-snd" }
 acpica-interpreter = { version = "0.1", path = "drivers/firmware/acpica-interpreter" }
 pcie = { version = "0.7", path = "drivers/pci/pcie" }
 rd-net = { version = "0.3", path = "drivers/net/rd-net" }
-rdif-audio = { version = "0.2", path = "drivers/interface/rdif-audio" }
+rdif-audio = { version = "0.2.1", path = "drivers/interface/rdif-audio" }
 rdif-base = { version = "0.9", path = "drivers/interface/rdif-base" }
+rdif-blit = { version = "0.1", path = "drivers/interface/rdif-blit" }
 rdif-block = { version = "0.13", path = "drivers/interface/rdif-block" }
 rdif-clk = { version = "0.5", path = "drivers/interface/rdif-clk" }
 rdif-cpufreq = { version = "0.1", path = "drivers/interface/rdif-cpufreq" }
 rdif-def = { version = "0.4", path = "drivers/interface/rdif-def" }
 rdif-display = { version = "0.5", path = "drivers/interface/rdif-display" }
-rdif-gpu = { version = "0.1", path = "drivers/interface/rdif-gpu" }
+rdif-image = { version = "0.1", path = "drivers/interface/rdif-image" }
 rdif-eth = { version = "0.6", path = "drivers/interface/rdif-eth" }
 rdif-input = { version = "0.3", path = "drivers/interface/rdif-input" }
 rdif-intc = { version = "0.16", path = "drivers/interface/rdif-intc" }
@@ -289,7 +294,7 @@ rockchip-soc = { version = "0.4", path = "drivers/soc/rockchip/rockchip-soc" }
 sg2002-tpu = { version = "0.4", path = "drivers/tpu/sg2002-tpu" }
 rdrive = { version = "0.25", path = "drivers/rdrive" }
 rdrive-macros = { version = "0.4", path = "drivers/rdrive-macros" }
-rsext4 = { version = "0.9", path = "fs/rsext4" }
+rsext4 = { version = "0.10", path = "fs/rsext4" }
 scope-local = { version = "0.6", path = "components/scope-local" }
 sdmmc-host = { version = "0.1", path = "drivers/blk/sdmmc-host" }
 aic8800 = { version = "0.3", path = "drivers/net/aic8800" }
@@ -388,14 +393,11 @@ mmio-api = { version = "0.3", path = "memory/mmio-api" }
 mbarrier = "0.1"
 cvi-vdec-uapi = { version = "0.1", path = "drivers/interface/cvi-vdec-uapi" }
 lock_api = { version = "0.4", default-features = false }
-spin = { version = "0.9", default-features = false, features = ["mutex", "spin_mutex", "rwlock", "once", "lazy"] }
-printf-compat = { version = "0.4", default-features = false }
-spinning_top = { version = "0.3", default-features = false }
 log = "0.4.21"
 loom = "0.7.2"
 # Remote U-Boot sessions use the WebSocket endpoint in ostool-server 0.11.
-ostool = "0.33.1"
-ostool-service = "0.1.1"
+ostool = "0.33.3"
+ostool-service = "0.1.2"
 riscv = { version = "0.16.1", default-features = false }
 sbi-rt = { version = "0.0.4", default-features = false }
 uefi = "0.37.0"
@@ -414,3 +416,11 @@ x86 = "0.52"
 x2apic = "0.5.1"
 kmod-tools = "0.3"
 kprobe = "0.6"
+
+[workspace.metadata.axbuild.sync-lint]
+private-lock-types = ["KprobeLock", "BpfMapLock", "MutexBackend", "RwSemaphoreBackend"]
+
+[workspace.metadata.axbuild.sync-lint.lock-adapters]
+"components/ax-lock-api/src/lib.rs" = ["SleepingMutexAdapter"]
+"os/StarryOS/kernel/src/compat/probe_locks.rs" = ["KprobeLock", "BpfMapLock"]
+"test-suit/arceos/rust/src/lockdep/detect.rs" = []

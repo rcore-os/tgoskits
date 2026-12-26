@@ -50,7 +50,7 @@ pub trait FrameAllocator: Clone + Sync + Send + 'static {
 }
 ```
 
-运行时 `os/arceos/modules/axhal/src/paging.rs::PagingAllocator` 使用 `global_allocator().alloc_pages(num, align, UsageKind::PageTable)`。启动期 `Ram` provider 从 early bump 分配且不逐 frame 释放。AxVM 的 `GenericFrameAllocator` 则把调用转交给 `PagingHandler`。
+运行时 `os/arceos/modules/axhal/src/paging.rs::PagingAllocator` 通过 `allocate_pages(PageRequest)` 取得 `UsageKind::PageTable` 的页，再按 `FrameAllocator` 契约显式移交和归还裸页。启动期 `Ram` provider 从 early bump 分配且不逐 frame 释放。AxVM 的 `GenericFrameAllocator` 则把调用转交给 `PagingHandler`。
 
 ### 2.2 页表项配置与错误
 
@@ -304,7 +304,7 @@ ArceOS/Starry production tree 不应直接依赖 `axvm` 的第二阶段实现；
 
 ### 8.2 页帧来源交接
 
-`FrameAllocator` 的接口已在 2.1 节定义，本节只比较不同实现的所有权结果。页表算法既不知道 DMA32 低地址路径，也不知道 boot bump 或 Guest owner。
+`FrameAllocator` 的接口已在 2.1 节定义，本节只比较不同实现的所有权结果。页表算法既不决定 PA 放置范围，也不知道 boot bump 或 Guest owner。
 
 三个典型 provider 对同一个“需要一页 L1 table”的请求有不同所有权结果。
 

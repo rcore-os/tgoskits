@@ -24,7 +24,7 @@ use crate::{
     StarryError, StarryResult,
     config::USER_HEAP_BASE,
     mm::{ProcessVmStat, ProcessVmStatSnapshot, UserVirtualAddressLayout},
-    sync::{LockdepMutexExt, Mutex, RawSpinLock, try_reserve_irq_vec},
+    sync::{Mutex, RawSpinLock, try_reserve_irq_vec},
 };
 
 fn complete_page_fault_with(
@@ -49,19 +49,9 @@ pub(crate) mod mutation;
 pub(crate) mod objects;
 pub(crate) mod vma;
 
-pub(crate) use self::{
-    domain::PageTableDomain,
-    objects::{FaultPteGuardError, FaultSlotPublication},
-};
 // These are intentionally exported as the new ownership/transaction surface;
 // they are consumed by the migration work as call sites leave the legacy
 // `MappingOperation` facade.
-pub use self::mutation::{
-    AppliedMutation, EvictionResult, MappingDelta, MutationError, MutationGate, MutationReceipt,
-    MutationState, PreparedMutation, PteDelta, PublishEvent, PublishedMutation,
-    PublishedPendingTlb, QuarantineError, QuarantineFailure, ResidentDelta, TlbQuarantine,
-    TlbRange, TlbRequest, VmaDelta,
-};
 use self::{
     accounting::ResidentWatermark,
     backend::{
@@ -73,11 +63,21 @@ use self::{
 pub use self::{
     backend::*,
     lifecycle::*,
+    mutation::{
+        AppliedMutation, EvictionResult, MappingDelta, MutationError, MutationGate,
+        MutationReceipt, MutationState, PreparedMutation, PteDelta, PublishEvent,
+        PublishedMutation, PublishedPendingTlb, QuarantineError, QuarantineFailure, ResidentDelta,
+        TlbQuarantine, TlbRange, TlbRequest, VmaDelta,
+    },
     objects::{
         EvictionError, EvictionLease, FrameLease, MappingGraphError, MappingSlot, MappingSlotKey,
         PageId, PageObject, PageState, RmapSet, SlotState, WritebackError, WritebackLease,
     },
     vma::*,
+};
+pub(crate) use self::{
+    domain::PageTableDomain,
+    objects::{FaultPteGuardError, FaultSlotPublication},
 };
 
 #[cfg(all(test, axtest))]
@@ -843,6 +843,7 @@ pub struct AddrSpace {
     mapping_slots: BTreeMap<MappingSlotKey, Arc<MappingSlot>>,
     swapped_pages: BTreeMap<VirtAddr, Arc<swap::SwapPage>>,
     swap_scan_cursor: Option<MappingSlotKey>,
+    recent_fault_pages: swap::RecentFaultWindow,
     #[cfg(all(test, axtest))]
     fail_eviction_after_unmap: bool,
     #[cfg(all(test, axtest))]
@@ -1699,6 +1700,7 @@ impl AddrSpace {
             mapping_slots: BTreeMap::new(),
             swapped_pages: BTreeMap::new(),
             swap_scan_cursor: None,
+            recent_fault_pages: swap::RecentFaultWindow::new(),
             #[cfg(all(test, axtest))]
             fail_eviction_after_unmap: false,
             #[cfg(all(test, axtest))]
@@ -2575,7 +2577,7 @@ impl AddrSpace {
     /// Returns the physical 4 KiB page base and effective flags for a
     /// materialized mapping at vaddr.
     ///
-    /// This narrow query is used by the LinuxKPI current-mm adapter. It does
+    /// This narrow query is used by the DRM current-mm adapter. It does
     /// not fault the address in and does not expose the page-table owner.
     pub fn query_mapping(&self, vaddr: VirtAddr) -> Option<(usize, MappingFlags)> {
         let (physical, flags, _) = self.pt.query(vaddr).ok()?;
@@ -2631,28 +2633,6 @@ impl AddrSpace {
                 false
             });
         fragment
-    }
-
-    pub(crate) fn validate_mprotect_mapping_capabilities(
-        &self,
-        start: VirtAddr,
-        size: usize,
-        flags: MappingFlags,
-    ) -> StarryResult<Vec<SharedFileMappingLease>> {
-        let range =
-            VirtAddrRange::try_from_start_size(start, size).ok_or(StarryError::InvalidInput)?;
-        let operations = self.mapping_operation_fragments(range, true)?;
-        let mut files = Vec::new();
-        files
-            .try_reserve(operations.len())
-            .map_err(|_| StarryError::NoMemory)?;
-        for (_, operation) in operations {
-            operation.check_mprotect_flags(flags)?;
-            if let Some(file) = operation.shared_file_lease() {
-                files.push(file);
-            }
-        }
-        Ok(files)
     }
 
     pub(crate) fn shared_futex_identity(&self, address: VirtAddr) -> Option<SharedFutexIdentity> {
@@ -4410,7 +4390,7 @@ impl AddrSpace {
         // event before the VMA/PTE apply would make an allocation failure
         // externally visible despite the old mapping being restored.
         let touched_memfds = if replace {
-            crate::syscall::memfd_collect_metas_touching_mprotect_range(self, start, size)
+            crate::syscall::memfd_collect_metas_for_replacement(self, start, size, &backend)
         } else {
             Vec::new()
         };
@@ -4937,7 +4917,7 @@ impl AddrSpace {
             if !flags.contains(MappingFlags::WRITE) {
                 continue;
             }
-            // The ordered stripe cursor borrows only the lock domain; the
+            // The stripe cursor borrows only the lock domain; the
             // page table remains exclusively borrowed throughout apply.
             if pt
                 .remap_page(va, paddr, flags - MappingFlags::WRITE)
@@ -4964,7 +4944,7 @@ impl AddrSpace {
                 let _stripes = self.pte_domain.lock_range(range);
                 for &(va, paddr, flags, _) in &candidates {
                     if flags.contains(MappingFlags::WRITE) {
-                        // Covered by the ordered stripe cursor.
+                        // Covered by the stripe cursor.
                         let _ = pt.remap_page(va, paddr, flags);
                     }
                 }
@@ -5754,7 +5734,7 @@ impl AddrSpace {
             self,
             target,
             target_size,
-            permissions.current,
+            permissions.maximum,
             &target_backend,
         );
         if dontunmap {
@@ -5763,7 +5743,7 @@ impl AddrSpace {
                     self,
                     src,
                     move_size,
-                    permissions.current,
+                    permissions.maximum,
                     replacement,
                 ));
             }
@@ -6344,6 +6324,7 @@ impl AddrSpace {
             slot.detach();
         }
         self.swapped_pages.clear();
+        self.recent_fault_pages.clear();
         self.resident_watermark.reset();
         self.vm_stat.on_clear();
         self.vma_root = Arc::new(VmaMap::default());
@@ -6705,8 +6686,7 @@ impl AddrSpace {
                 ) {
                     trace!(
                         "retrying page fault preparation for {:?} ({:?}): {cause}",
-                        plan.vaddr,
-                        plan.vma_flags,
+                        plan.vaddr, plan.vma_flags,
                     );
                 } else {
                     report(plan, &cause);
@@ -6766,8 +6746,7 @@ impl AddrSpace {
         plan: &mut PageFaultPlan,
         mm_pin: Option<&MmPin>,
     ) -> Result<(FaultMaterialization, Option<PageTableMapDeposit>), FaultPrepareError> {
-        let mut materialization =
-            Self::prepare_fault_materialization(plan, mm_pin, plan.request)?;
+        let mut materialization = Self::prepare_fault_materialization(plan, mm_pin, plan.request)?;
         let installed_owner = materialization.owner().and_then(|owner| {
             (owner.transition == PteOwnerTransition::Installed).then_some((
                 owner.va,
@@ -6862,9 +6841,7 @@ impl AddrSpace {
                                     owner.va
                                 );
                                 Self::cancel_fault_materialization(plan, materialization)?;
-                                return Err(
-                                    Self::classify_fault_error(false, &error.into()).into(),
-                                );
+                                return Err(Self::classify_fault_error(false, &error.into()).into());
                             }
                         }
                     }
@@ -7457,8 +7434,7 @@ impl AddrSpace {
         let pt = &mut self.pt;
         let pte_stripes = self.pte_domain.lock_ranges(&ranges);
         // The outer `&mut self` excludes other address-space mutations,
-        // and `pte_stripes` covers every captured parent leaf in ascending
-        // stripe order.
+        // and one cursor covers every captured parent leaf through rollback.
         let cursor = pt;
         for (applied, protection) in ptes.iter().enumerate() {
             let preimage_matches =
@@ -7495,7 +7471,7 @@ impl AddrSpace {
                 let pt = &mut self.pt;
                 let _pte_stripes = self.pte_domain.lock_ranges(&ranges);
                 // Disjoint field borrows exclude competing address-space
-                // mutations and the ordered stripe cursor covers every leaf
+                // mutations and the stripe cursor covers every leaf
                 // whose preimage is restored below.
                 let restored = Self::rollback_fork_parent_ptes(pt, &ptes);
                 if restored {
@@ -7583,7 +7559,7 @@ impl AddrSpace {
                 // empty root. No prior child mapping can be replaced here.
                 if let Some(delta) = crate::syscall::memfd_prepare_new_mapping_delta(
                     guard.address_space_id(),
-                    entry.rights(),
+                    entry.max_rights(),
                     &new_backend,
                 ) {
                     child_memfd_deltas.push(delta);

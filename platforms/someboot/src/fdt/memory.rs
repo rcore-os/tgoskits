@@ -128,6 +128,8 @@ pub(crate) fn reserve_fdt_initramfs(
         MemoryType::Reserved,
         PAGE_SIZE,
     );
+    // Reserve the entire span here. The common archive planner marks only
+    // eligible interior pages as ReclaimableInitramfs after platform checks.
     archive.reclaimable = archive_reservation_was_free(map, &reservation);
     let requested = reservation.range();
     if let Err(error) = crate::mem::insert_memory_descriptor(map, reservation) {
@@ -155,14 +157,23 @@ fn archive_reservation_was_free(
     let Some(end) = start.checked_add(reservation.size_in_bytes) else {
         return false;
     };
-    memory_map.iter().any(|entry| {
-        entry.memory_type == MemoryType::Free
-            && entry.physical_start <= start
-            && entry
-                .physical_start
-                .checked_add(entry.size_in_bytes)
-                .is_some_and(|free_end| end <= free_end)
-    })
+    let mut covered = false;
+    for entry in memory_map {
+        let Some(limit) = entry.physical_start.checked_add(entry.size_in_bytes) else {
+            return false;
+        };
+        if entry.physical_start < end && start < limit {
+            if covered
+                || entry.memory_type != MemoryType::Free
+                || entry.physical_start > start
+                || limit < end
+            {
+                return false;
+            }
+            covered = true;
+        }
+    }
+    covered
 }
 
 /// Gates every raw token/name/block read without constructing a second tree.
@@ -1021,6 +1032,14 @@ mod tests {
             MemoryDescriptor::new_aligned(0x2000, 0x1000, MemoryType::Reserved, PAGE_SIZE);
         let free = MemoryDescriptor::new_with_range(0x1000..0x4000, MemoryType::Free);
         let reserved = MemoryDescriptor::new_with_range(0x1000..0x4000, MemoryType::Reserved);
+        assert!(!archive_reservation_was_free(
+            &[free.clone(), archive.clone()],
+            &archive
+        ));
+        assert!(!archive_reservation_was_free(
+            &[free.clone(), free.clone()],
+            &archive
+        ));
         assert!(archive_reservation_was_free(&[free], &archive));
         assert!(!archive_reservation_was_free(&[reserved], &archive));
         assert!(!archive_reservation_was_free(

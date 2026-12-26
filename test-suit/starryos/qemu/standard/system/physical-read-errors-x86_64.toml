@@ -1,0 +1,15 @@
+# LBA 8 begins a new 4 KiB page. The preceding page must remain readable.
+# null-co owns the ephemeral disk; no host file or shared filesystem is modified.
+args = [
+    "-nographic", "-no-reboot", "-cpu", "Haswell,+avx", "-m", "512M", "-smp", "4",
+    "-device", "nvme,serial=deadbeef,drive=nvm,max_ioqpairs=64,msix_qsize=65",
+    "-drive", "id=nvm,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-x86_64-alpine.img",
+    "-blockdev", '{"driver":"raw","node-name":"fault","file":{"driver":"blkdebug","image":{"driver":"null-co","size":1048576,"read-zeroes":true},"inject-error":[{"event":"read_aio","sector":8,"errno":5,"immediately":true}]}}',
+    "-device", "nvme,serial=starry-read-fault,drive=fault,max_ioqpairs=64,msix_qsize=65",
+]
+uefi = true
+to_bin = true
+test_commands = ["exec /usr/bin/starry-run-system-tests"]
+grouped_command_selection = "preserve_all"
+fail_regex = ['(?i)\bpanic(?:ked)?\b', "(?m)^lockdep fatal violation\\s*$", '(?m)^STARRY_GROUPED_TEST_FAILED:']
+timeout = 1800

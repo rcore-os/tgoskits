@@ -17,9 +17,10 @@ ramdisk_path = "/guest/robot-dual/linux/initramfs.cpio"
 ramdisk_load_addr = 0xc000_0000
 
 memory_regions = [
-  [0xb000_0000, 0x1000_0000, 0x7, 2],
-  [0xc000_0000, 0x3000_0000, 0x7, 2],
-  [0x2_4000_0000, 0x8000_0000, 0x7, 1],
+  { gpa = 0xb000_0000, size = 0x1000_0000, physical_range = [0xb000_0000, 0xc000_0000] },
+  { gpa = 0xc000_0000, size = 0x2000_0000, physical_range = [0xc000_0000, 0xe000_0000] },
+  { gpa = 0xa000_0000, size = 0x1000_0000, physical_range = [0xa000_0000, 0xb000_0000] },
+  { size = 0x8000_0000, placement = "identity" },
 ]
 
 [devices]

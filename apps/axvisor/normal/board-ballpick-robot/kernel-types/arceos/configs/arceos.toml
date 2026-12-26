@@ -11,7 +11,7 @@ kernel_load_addr = 0x8020_0000
 # Shell image deployed on the board's eMMC.
 kernel_path = "/guest/arceos/arceos-vm-shell.bin"
 dtb_load_addr = 0x8000_0000
-memory_regions = [[0x8000_0000, 0x0800_0000, 0x7, 0]]
+memory_regions = [{ gpa = 0x8000_0000, size = 0x0800_0000 }]
 
 [devices]
 passthrough = []

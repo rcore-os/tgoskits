@@ -1,191 +1,164 @@
-//! Shared BAR2 backing of one ivshmem link.
+//! Trap-side access and ownership of one ivshmem link's shared BAR2.
 //!
-//! The backing owns physically contiguous host memory with a permanent
-//! hypervisor virtual mapping, so guests can map the host-physical address
-//! directly into their stage-2 (F6) while trap-side writes (state-table
-//! publish) keep working through the virtual view. Allocation goes through
-//! the [`SharedBackingAllocator`] port injected at registry creation.
+//! The backing is the only conversion point between the host memory a
+//! [`SharedMemoryProvider`] hands over and the volatile accesses the trap side
+//! performs: guest BAR2 accesses, the state-table publish, the epoch store and
+//! the lifecycle scrub all go through it. It keeps the validated
+//! [`SharedMemoryGrant`], so every address it reads or writes stays valid while
+//! the link, its stage-2 plans and their retained `Arc` exist.
+//!
+//! The host lock below serializes single hypervisor accesses only. It is not a
+//! DMA authorization gate and does not exclude guest stage-2 accesses: those are
+//! external MMU accesses to the mapped sections and follow the section protocol
+//! (write payload, publish state, ring the doorbell) instead.
+//!
+//! A completed link returns storage when its final borrower leaves. Every
+//! installed translation retains a plan through vCPU and TLB retirement.
+//! Unpublished storage is returned explicitly by the construction path.
 
-use alloc::sync::Arc;
 #[cfg(test)]
-use core::sync::atomic::AtomicBool;
+use alloc::sync::Arc;
 use core::{
     mem::{align_of, size_of},
     ops::Range,
-    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 
 use ax_sync::RawSpinLock;
 
-use super::error::IvshmemError;
-
-/// Host memory behind one link's shared BAR2.
-///
-/// The allocation is physically contiguous and carries a permanent
-/// hypervisor virtual mapping, so trap-side writes (state table publish)
-/// keep working while guests map the HPA directly into stage-2.
-pub struct BackingAllocation {
-    hpa_base: u64,
-    size: u64,
-    virtual_base: *mut u8,
-}
-
-impl BackingAllocation {
-    /// Creates a move-only allocation handle from its parts.
-    ///
-    /// Implementors of [`SharedBackingAllocator`] assemble the handle after
-    /// reserving the frames.
-    ///
-    /// # Safety
-    ///
-    /// `virtual_base` must be a non-null, writable, permanent hypervisor
-    /// mapping of `size` physically contiguous, 4 KiB aligned, guest-mappable
-    /// bytes. `hpa_base` must be the host-physical base of that exact
-    /// allocation. The caller must transfer the only ownership of those frames
-    /// to the returned value; no other owner may free or remap them.
-    pub unsafe fn from_raw_parts(hpa_base: u64, size: u64, virtual_base: *mut u8) -> Self {
-        Self {
-            hpa_base,
-            size,
-            virtual_base,
-        }
-    }
-
-    /// Returns the host-physical base of the allocation.
-    pub const fn hpa_base(&self) -> u64 {
-        self.hpa_base
-    }
-
-    /// Returns the allocation size in bytes.
-    pub const fn size(&self) -> u64 {
-        self.size
-    }
-
-    /// Returns the hypervisor virtual base owned by this token.
-    ///
-    /// The pointer remains valid until the token is passed to its allocator's
-    /// [`SharedBackingAllocator::release`](crate::SharedBackingAllocator::release).
-    /// Dereferencing it requires the caller to uphold the token's allocation
-    /// range and exclusive ownership.
-    pub const fn virtual_base(&self) -> *mut u8 {
-        self.virtual_base
-    }
-}
-
-/// Host memory provider for link backing, injected at registry creation.
-///
-/// # Safety
-///
-/// Every returned [`BackingAllocation`] must own a unique physically
-/// contiguous RAM allocation that is 4 KiB aligned, guest-mappable, and
-/// backed by a permanent writable hypervisor virtual mapping for exactly
-/// `size` bytes. The allocation must remain live until [`Self::release`] is
-/// called with that exact token after all host and guest accesses have ceased.
-/// Implementations must not return aliases of the same allocation.
-pub unsafe trait SharedBackingAllocator: Send + Sync {
-    /// Allocates `size` bytes of physically contiguous, guest-mappable RAM
-    /// with a permanent hypervisor virtual mapping. The memory is not
-    /// guaranteed zeroed; callers clear it through the virtual view.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`IvshmemError::AllocationFailed`] when the request cannot be
-    /// satisfied or `size` is not 4 KiB aligned.
-    fn allocate(&self, size: u64) -> Result<BackingAllocation, IvshmemError>;
-
-    /// Releases a previously returned allocation.
-    ///
-    /// # Safety
-    ///
-    /// `allocation` must be the exact move-only token returned by this
-    /// allocator, must still be live, and must not have any outstanding host
-    /// or guest access. This method consumes the token and must be called at
-    /// most once for it.
-    unsafe fn release(&self, allocation: BackingAllocation);
-}
+use super::{
+    error::IvshmemError,
+    shared_memory::{
+        SharedMemoryGrant, SharedMemoryProvider, SharedMemoryRequest, SharedMemoryType,
+    },
+};
 
 /// Shared BAR2 backing behind every peer BAR2 of one link.
 ///
-/// The lock only serializes single accesses; guest-visible ordering is a
+/// The lock only serializes single host accesses; guest-visible ordering is a
 /// protocol contract (write data, publish state, then ring the doorbell), not
 /// an implementation detail of this lock.
 pub struct SharedBarBacking {
-    size: u64,
-    allocation: Option<BackingAllocation>,
-    allocator: Arc<dyn SharedBackingAllocator>,
+    grant: Option<SharedMemoryGrant>,
+    ended: AtomicBool,
     /// Serializes hypervisor-side multi-byte accesses. Guest accesses are
     /// outside this lock and follow the section/protocol ownership rules.
     lock: RawSpinLock<()>,
 }
 
-// SAFETY: the move-only allocation token is the unique owner of the mapped
-// frames. No method creates a Rust reference into the shared memory: exact
-// ranges are accessed through raw volatile pointers, and host-owned words are
-// atomic. The host lock only orders hypervisor accesses; guest direct accesses
-// are external MMU accesses to the section-mapped ranges, so no Rust `&mut`
-// alias is claimed over them. Teardown revokes direct mappings before the
-// endpoint releases its final plan/backing reference.
-unsafe impl Send for SharedBarBacking {}
-unsafe impl Sync for SharedBarBacking {}
+// No manual `Send`/`Sync` implementation is needed: the grant owns the storage
+// through the `Send + Sync` owner contract and this type keeps no raw pointer,
+// so no Rust reference into the shared bytes is ever formed here. Exact ranges
+// are accessed through raw volatile pointers and naturally aligned atomics, and
+// teardown revokes the direct mappings before the storage is retired.
+
+impl Drop for SharedBarBacking {
+    fn drop(&mut self) {
+        if !self.ended.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(grant) = self.grant.take() {
+            // SAFETY: link admission is closed. Every VM retains a strong
+            // plan reference from before installation until all vCPUs leave
+            // and the root is invalidated. Host accesses also borrow an Arc.
+            // This transport never publishes DMA attachments.
+            if let Err(error) = unsafe { grant.retire() } {
+                warn!("could not retire closed shared BAR: {error}");
+            }
+        }
+    }
+}
 
 impl SharedBarBacking {
-    /// Allocates a zeroed backing of `size` bytes through `allocator`.
+    /// Takes over `request` bytes from `provider` as one link's shared BAR2.
+    ///
+    /// The provider initializes the bytes before handing the owner over, so no
+    /// guest and no peer can observe a previous tenant's data.
     ///
     /// # Errors
     ///
-    /// Returns [`IvshmemError::AllocationFailed`] when the allocation fails
-    /// or `size` is not 4 KiB aligned.
+    /// Returns the provider's acquisition error, or
+    /// [`IvshmemError::InvalidBacking`] when the returned storage does not meet
+    /// the request.
     pub fn try_new(
-        size: u64,
-        allocator: Arc<dyn SharedBackingAllocator>,
+        request: SharedMemoryRequest,
+        provider: &dyn SharedMemoryProvider,
     ) -> Result<Self, IvshmemError> {
-        if size == 0 || !size.is_multiple_of(0x1000) || usize::try_from(size).is_err() {
-            return Err(IvshmemError::AllocationFailed {
-                operation: "allocate ivshmem shared memory (size must be a non-zero, addressable \
-                            4 KiB multiple)",
-            });
-        }
-        let allocation = allocator.allocate(size)?;
-        // Clear the freshly reserved frames through the permanent virtual
-        // view so the shared region starts zeroed. No guest mapping can exist
-        // before this allocation is attached to a link, so a raw bulk zero is
-        // both alias-safe and substantially faster for large BAR2 profiles.
-        // SAFETY: the allocation contract guarantees the pointer is valid and
-        // writable for exactly `size` bytes; the backing exclusively owns it
-        // until release and has not published it to a guest yet.
-        let base = allocation.virtual_base();
-        unsafe { core::ptr::write_bytes(base, 0, size as usize) };
+        let owner = provider.acquire(request)?;
         Ok(Self {
-            size,
-            allocation: Some(allocation),
-            allocator,
+            grant: Some(SharedMemoryGrant::new(owner, request)?),
+            ended: AtomicBool::new(false),
             lock: RawSpinLock::new(()),
         })
     }
 
-    /// Returns the host-physical base of the backing.
-    pub fn hpa_base(&self) -> u64 {
-        self.allocation().hpa_base()
+    const fn grant(&self) -> &SharedMemoryGrant {
+        self.grant
+            .as_ref()
+            .expect("only retirement takes the grant")
     }
 
-    fn allocation(&self) -> &BackingAllocation {
-        self.allocation
-            .as_ref()
-            .expect("shared backing allocation exists until drop")
+    /// Called outside the link lock after the final reservation and endpoint
+    /// have both left. Outstanding plans still hold the backing itself.
+    pub(super) fn end_link(&self) {
+        self.zero();
+        self.ended.store(true, Ordering::Release);
+    }
+
+    /// Returns the host-physical base of the backing.
+    pub const fn hpa_base(&self) -> u64 {
+        self.grant().hpa_base()
+    }
+
+    /// Returns the cache attributes the backing really carries.
+    ///
+    /// Stage-2 plans and the PCI transport capability publish this value, so a
+    /// peer never maps bytes with attributes the storage does not have.
+    pub const fn memory_type(&self) -> SharedMemoryType {
+        self.grant().memory_type()
+    }
+
+    /// Returns the kernel-visible base of the retained storage.
+    ///
+    /// Only bounded raw accesses may use it: the bytes are shared with guests
+    /// and devices, so no Rust reference or slice may describe them.
+    pub(crate) fn cpu_virtual_base(&self) -> *mut u8 {
+        self.grant().cpu_virtual_base()
+    }
+
+    /// Consumes the backing and gives its storage back to the provider.
+    ///
+    /// This is the only path that returns the frames. A link keeps them while
+    /// any guest mapping, vCPU access or device transaction could still reach
+    /// them, so the caller has to hold the control-side retirement evidence for
+    /// every one of those.
+    ///
+    /// # Safety
+    ///
+    /// The caller must guarantee that nothing reaches the bytes any more: no
+    /// guest stage-2 mapping of any section is installed, no vCPU executes an
+    /// access through one, every affected TLB entry is invalidated, and every
+    /// device attachment is dropped with no address of the run programmed
+    /// anywhere.
+    pub unsafe fn retire(mut self) -> Result<(), IvshmemError> {
+        // SAFETY: the caller passed the retirement proof through this call.
+        unsafe { self.grant.take().expect("live grant").retire() }
     }
 
     /// Clears every byte of the backing through the permanent virtual view.
     ///
     /// Called when a link lifecycle ends so a later reactivation cannot
     /// observe state from the previous lifecycle. The caller must have
-    /// retired this allocation first and must not hold the link lifecycle
-    /// lock. Pages are serialized against every previously issued `Arc` one
-    /// at a time, keeping each IRQ-off critical section bounded to 4 KiB.
+    /// detached this backing from every peer, so no new guest access can
+    /// start, and must not hold the link lifecycle lock. Clearing is not
+    /// retirement: the storage stays with its owner until the control side
+    /// retires it. Pages are serialized against every previously issued `Arc`
+    /// one at a time, keeping each IRQ-off critical section bounded to 4 KiB.
     pub fn zero(&self) {
         // The construction path admits only non-zero page-multiple extents, so
         // the full-extent range is always valid; a rejection would be a
         // construction bug rather than a caller error.
-        let zeroed = self.zero_range(0, self.size).is_ok();
+        let zeroed = self.zero_range(0, self.size()).is_ok();
         debug_assert!(zeroed, "a constructed backing extent must be zeroable");
     }
 
@@ -210,11 +183,14 @@ impl SharedBarBacking {
         if !offset.is_multiple_of(PAGE_SIZE) || !len.is_multiple_of(PAGE_SIZE) {
             return Err(IvshmemError::UnalignedSharedMemoryAccess { offset, width });
         }
-        if !offset.checked_add(len).is_some_and(|end| end <= self.size) {
+        if !offset
+            .checked_add(len)
+            .is_some_and(|end| end <= self.size())
+        {
             return Err(IvshmemError::SharedMemoryOutOfRange {
                 offset,
                 width,
-                size: self.size,
+                size: self.size(),
             });
         }
         // `try_new` rejected any extent that does not fit `usize`, so the
@@ -222,10 +198,10 @@ impl SharedBarBacking {
         let start = usize::try_from(offset).map_err(|_| IvshmemError::SharedMemoryOutOfRange {
             offset,
             width,
-            size: self.size,
+            size: self.size(),
         })?;
         let page_count = usize::try_from(len / PAGE_SIZE).unwrap_or(0);
-        let base = self.allocation().virtual_base();
+        let base = self.cpu_virtual_base();
         for page in 0..page_count {
             let _lock = self.lock.lock_irqsave();
             // SAFETY: `end` was proved to stay inside the live allocation and
@@ -245,7 +221,7 @@ impl SharedBarBacking {
 
     /// Returns the backing size in bytes.
     pub const fn size(&self) -> u64 {
-        self.size
+        self.grant().size()
     }
 
     /// Reads `width` bytes at `offset` as one little-endian value.
@@ -290,14 +266,8 @@ impl SharedBarBacking {
         // checked for atomic alignment. The allocation base is page aligned.
         // Host-owned state words are only written atomically; the volatile
         // guest readers are external to the Rust alias model.
-        let state = unsafe {
-            AtomicU32::from_ptr(
-                self.allocation()
-                    .virtual_base()
-                    .add(range.start)
-                    .cast::<u32>(),
-            )
-        };
+        let state =
+            unsafe { AtomicU32::from_ptr(self.cpu_virtual_base().add(range.start).cast::<u32>()) };
         state.store(value.to_le(), Ordering::Release);
         Ok(())
     }
@@ -320,14 +290,8 @@ impl SharedBarBacking {
         // for u64 alignment, and allocation bases are page aligned. The
         // backing lock excludes every host-side non-atomic access to this
         // word while the release store executes.
-        let epoch = unsafe {
-            AtomicU64::from_ptr(
-                self.allocation()
-                    .virtual_base()
-                    .add(range.start)
-                    .cast::<u64>(),
-            )
-        };
+        let epoch =
+            unsafe { AtomicU64::from_ptr(self.cpu_virtual_base().add(range.start).cast::<u64>()) };
         epoch.store(value.to_le(), Ordering::Release);
         Ok(())
     }
@@ -345,14 +309,8 @@ impl SharedBarBacking {
         let _lock = self.lock.lock_irqsave();
         // SAFETY: the same alignment, extent, base, and lock proof as the
         // release store applies; this path only observes the atomic word.
-        let epoch = unsafe {
-            AtomicU64::from_ptr(
-                self.allocation()
-                    .virtual_base()
-                    .add(range.start)
-                    .cast::<u64>(),
-            )
-        };
+        let epoch =
+            unsafe { AtomicU64::from_ptr(self.cpu_virtual_base().add(range.start).cast::<u64>()) };
         Ok(u64::from_le(epoch.load(Ordering::Acquire)))
     }
 
@@ -367,7 +325,7 @@ impl SharedBarBacking {
     ) -> Result<[u8; 8], IvshmemError> {
         let mut buffer = [0u8; 8];
         let _lock = self.lock.lock_irqsave();
-        let base = self.allocation().virtual_base();
+        let base = self.cpu_virtual_base();
         if WRITE {
             let byte_count = range.len();
             buffer[..byte_count].copy_from_slice(&value.unwrap_or(0).to_le_bytes()[..byte_count]);
@@ -398,10 +356,10 @@ impl SharedBarBacking {
         let out_of_range = || IvshmemError::SharedMemoryOutOfRange {
             offset,
             width: len as usize,
-            size: self.size,
+            size: self.size(),
         };
         let end = offset.checked_add(len).ok_or_else(out_of_range)?;
-        if end > self.size {
+        if end > self.size() {
             return Err(out_of_range());
         }
         let start = usize::try_from(offset).map_err(|_| out_of_range())?;
@@ -409,91 +367,226 @@ impl SharedBarBacking {
     }
 }
 
-impl Drop for SharedBarBacking {
-    fn drop(&mut self) {
-        // The whole link is going away: the frames return to the platform
-        // allocator, and guests lose access because their stage-2 mappings
-        // are torn down with the VM.
-        let allocation = self
-            .allocation
-            .take()
-            .expect("shared backing allocation is released exactly once");
-        // SAFETY: this object owns the exact token returned by the allocator
-        // stored beside it, and dropping the backing transfers the final host
-        // access. The endpoint revokes its direct plan during stop and VM reset
-        // clears stage-2 before returning the device runtime for release.
-        unsafe { self.allocator.release(allocation) };
-    }
-}
-
-/// Page-aligned heap allocator for in-crate tests: the returned HPA is the
-/// virtual address, which pure derivation paths never dereference.
+/// Ledger shared by one test provider and every owner it handed out.
 #[cfg(test)]
 #[derive(Default)]
-pub(crate) struct TestAllocator {
+struct TestLedger {
+    /// Page-aligned bases this provider acquired and no owner retired.
     live: RawSpinLock<alloc::vec::Vec<usize>>,
+    /// Requested sizes, in acquisition order.
     requested_sizes: RawSpinLock<alloc::vec::Vec<u64>>,
     fail_next: AtomicBool,
 }
 
+/// One deliberate disagreement between a model owner and the link request.
 #[cfg(test)]
-impl TestAllocator {
-    pub(crate) fn allocated_sizes(&self) -> alloc::vec::Vec<u64> {
-        self.requested_sizes.lock_irqsave().clone()
-    }
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ModelMismatch {
+    /// Report cache attributes other than the requested ones.
+    MemoryType(SharedMemoryType),
+    /// Report fewer bytes than the request asked for.
+    SmallerSize(u64),
+    /// Report a base that is not aligned to the requested alignment.
+    MisalignedBase(u64),
+}
 
-    pub(crate) fn fail_next_allocation(&self) {
-        self.fail_next.store(true, Ordering::Release);
+/// Model provider for in-crate tests: it owns real heap memory per request.
+///
+/// The memory type it reports is model evidence only. A production provider
+/// proves its attributes against the platform; this model states them so the
+/// grant and the stage-2 plans can be exercised for both kinds of storage
+/// without a platform. [`TestMemoryProvider::misreport`] makes the model state
+/// one deliberate disagreement, which the grant must refuse.
+#[cfg(test)]
+pub(crate) struct TestMemoryProvider {
+    ledger: Arc<TestLedger>,
+    mismatch: RawSpinLock<Option<ModelMismatch>>,
+}
+
+#[cfg(test)]
+impl Default for TestMemoryProvider {
+    fn default() -> Self {
+        Self {
+            ledger: Arc::new(TestLedger::default()),
+            mismatch: RawSpinLock::new(None),
+        }
     }
 }
 
 #[cfg(test)]
-unsafe impl SharedBackingAllocator for TestAllocator {
-    fn allocate(&self, size: u64) -> Result<BackingAllocation, IvshmemError> {
-        if self.fail_next.swap(false, Ordering::AcqRel) {
+impl TestMemoryProvider {
+    /// Returns the sizes of every acquisition, in acquisition order.
+    pub(crate) fn allocated_sizes(&self) -> alloc::vec::Vec<u64> {
+        self.ledger.requested_sizes.lock_irqsave().clone()
+    }
+
+    /// Returns how many acquisitions have not been retired yet.
+    pub(crate) fn live_allocations(&self) -> usize {
+        self.ledger.live.lock_irqsave().len()
+    }
+
+    /// Makes the next acquisition fail.
+    pub(crate) fn fail_next_allocation(&self) {
+        self.ledger.fail_next.store(true, Ordering::Release);
+    }
+
+    /// Makes every later owner state `mismatch` instead of what it holds.
+    pub(crate) fn misreport(&self, mismatch: ModelMismatch) {
+        *self.mismatch.lock_irqsave() = Some(mismatch);
+    }
+}
+
+/// One real heap allocation owned by the test provider.
+///
+/// Both addresses are stored as values, not as pointers, so the owner is
+/// `Send + Sync` without a manual implementation: the bytes it names are shared
+/// and no Rust reference is ever formed over them.
+#[cfg(test)]
+struct TestSharedMemory {
+    /// Start of the real heap block, which is the only address freed on
+    /// retirement.
+    base: usize,
+    /// Exact size of that block, which is the layout it was allocated with.
+    allocation_size: u64,
+    /// Base this owner reports to the link.
+    reported_base: usize,
+    /// Byte count this owner reports to the link.
+    reported_size: u64,
+    memory_type: SharedMemoryType,
+    ledger: Arc<TestLedger>,
+}
+
+// SAFETY: `base` is the start of the page-aligned heap block `alloc_zeroed`
+// returned for this owner and `allocation_size` is its exact size, so the
+// reported descriptors name that one block (or a deliberately wrong value the
+// grant refuses before any access). The block is zeroed before the owner leaves
+// the provider, the owner holds no Rust reference into it, and the reported
+// memory type is the model evidence the test stated.
+#[cfg(test)]
+unsafe impl super::shared_memory::SharedMemory for TestSharedMemory {
+    fn hpa_base(&self) -> u64 {
+        self.reported_base as u64
+    }
+
+    fn cpu_virtual_base(&self) -> *mut u8 {
+        self.reported_base as *mut u8
+    }
+
+    fn size(&self) -> u64 {
+        self.reported_size
+    }
+
+    fn memory_type(&self) -> SharedMemoryType {
+        self.memory_type
+    }
+
+    unsafe fn retire(self: alloc::boxed::Box<Self>) -> Result<(), IvshmemError> {
+        let Ok(size) = usize::try_from(self.allocation_size) else {
+            return Err(IvshmemError::InvalidBacking {
+                detail: alloc::format!(
+                    "test allocation size {:#x} does not fit usize",
+                    self.allocation_size
+                ),
+            });
+        };
+        let Ok(layout) = core::alloc::Layout::from_size_align(size, 0x1000) else {
+            return Err(IvshmemError::InvalidBacking {
+                detail: alloc::format!("test allocation layout of {size:#x} bytes"),
+            });
+        };
+        // The ledger decides whether this owner still holds the block, so a
+        // repeated retirement cannot free the same bytes twice.
+        if !self.ledger.live.lock_irqsave().contains(&self.base) {
+            return Ok(());
+        }
+        // SAFETY: `base` came from `alloc_zeroed` with this exact layout, the
+        // ledger proves this owner still holds it, and the caller proved that
+        // nothing reaches the bytes any more.
+        unsafe { std::alloc::dealloc(self.base as *mut u8, layout) };
+        self.ledger
+            .live
+            .lock_irqsave()
+            .retain(|base| *base != self.base);
+        Ok(())
+    }
+}
+
+// SAFETY: every owner is the unique handle to one page-aligned heap block of
+// exactly the requested size, both descriptors name that block, the block is
+// zeroed before the owner leaves this provider, and no alias of it exists. The
+// model states the requested memory type as its evidence and never retypes a
+// block.
+#[cfg(test)]
+unsafe impl SharedMemoryProvider for TestMemoryProvider {
+    fn acquire(
+        &self,
+        request: SharedMemoryRequest,
+    ) -> Result<alloc::boxed::Box<dyn super::shared_memory::SharedMemory>, IvshmemError> {
+        if self.ledger.fail_next.swap(false, Ordering::AcqRel) {
             return Err(IvshmemError::AllocationFailed {
-                operation: "test allocator forced failure",
+                operation: "test provider forced failure",
             });
         }
-        let layout = core::alloc::Layout::from_size_align(size as usize, 0x1000).map_err(|_| {
-            IvshmemError::AllocationFailed {
-                operation: "test allocator layout",
+        let size = usize::try_from(request.size()).map_err(|_| IvshmemError::InvalidBacking {
+            detail: alloc::format!("requested size {:#x} does not fit usize", request.size()),
+        })?;
+        let Ok(alignment) = usize::try_from(request.alignment()) else {
+            return Err(IvshmemError::InvalidBacking {
+                detail: alloc::format!(
+                    "requested alignment {:#x} does not fit usize",
+                    request.alignment()
+                ),
+            });
+        };
+        let layout = core::alloc::Layout::from_size_align(size, alignment).map_err(|_| {
+            IvshmemError::InvalidBacking {
+                detail: alloc::format!(
+                    "test allocation of {size:#x} bytes aligned to {alignment:#x}"
+                ),
             }
         })?;
+        // SAFETY: `alloc_zeroed` is called with the checked layout and its
+        // result is tested for null before it becomes an owner.
         let pointer = unsafe { std::alloc::alloc_zeroed(layout) };
         if pointer.is_null() {
             return Err(IvshmemError::AllocationFailed {
-                operation: "test allocator alloc",
+                operation: "test provider alloc",
             });
         }
-        self.live.lock_irqsave().push(pointer as usize);
-        self.requested_sizes.lock_irqsave().push(size);
-        // SAFETY: `alloc_zeroed` returned the unique allocation represented by
-        // this token, with the requested size and page alignment.
-        Ok(unsafe { BackingAllocation::from_raw_parts(pointer as usize as u64, size, pointer) })
-    }
-
-    unsafe fn release(&self, allocation: BackingAllocation) {
-        let layout =
-            core::alloc::Layout::from_size_align(allocation.size() as usize, 0x1000).unwrap();
-        let live = self.live.lock_irqsave();
-        if !live.contains(&(allocation.hpa_base() as usize)) {
-            return;
-        }
-        drop(live);
-        // SAFETY: the pointer came from alloc_zeroed with the same layout
-        // and was returned exactly once.
-        unsafe { std::alloc::dealloc(allocation.virtual_base(), layout) };
-        self.live
+        self.ledger.live.lock_irqsave().push(pointer as usize);
+        self.ledger
+            .requested_sizes
             .lock_irqsave()
-            .retain(|p| *p != allocation.hpa_base() as usize);
+            .push(request.size());
+        let mismatch = *self.mismatch.lock_irqsave();
+        let mut reported_base = pointer as usize;
+        let mut reported_size = request.size();
+        let mut memory_type = request.memory_type();
+        match mismatch {
+            None => {}
+            Some(ModelMismatch::MemoryType(reported)) => memory_type = reported,
+            Some(ModelMismatch::SmallerSize(reported)) => {
+                reported_size = reported.min(request.size());
+            }
+            Some(ModelMismatch::MisalignedBase(offset)) => {
+                reported_base = reported_base.wrapping_add(offset as usize);
+            }
+        }
+        Ok(alloc::boxed::Box::new(TestSharedMemory {
+            base: pointer as usize,
+            allocation_size: request.size(),
+            reported_base,
+            reported_size,
+            memory_type,
+            ledger: Arc::clone(&self.ledger),
+        }))
     }
 }
 
-/// Creates one page-aligned heap test allocator.
+/// Creates one page-aligned heap test provider.
 #[cfg(test)]
-pub(crate) fn test_allocator() -> Arc<dyn SharedBackingAllocator> {
-    Arc::new(TestAllocator::default())
+pub(crate) fn test_provider() -> Arc<dyn SharedMemoryProvider> {
+    Arc::new(TestMemoryProvider::default())
 }
 
 #[cfg(test)]
@@ -501,12 +594,19 @@ mod tests {
     use alloc::{format, sync::Arc};
 
     use super::*;
-    use crate::ivshmem::backing::{TestAllocator, test_allocator};
+    use crate::ivshmem::{
+        backing::{ModelMismatch, TestMemoryProvider, test_provider},
+        shared_memory::SharedMemoryType,
+    };
+
+    fn request(size: u64) -> SharedMemoryRequest {
+        SharedMemoryRequest::new(size, 0x1000, SharedMemoryType::NonCacheable)
+    }
 
     fn backing() -> SharedBarBacking {
-        // The allocator contract requires page-aligned sizes because the
-        // backing maps into stage-2 at page granularity.
-        SharedBarBacking::try_new(0x1000, test_allocator()).unwrap()
+        // The link profile requires page-aligned extents because every section
+        // maps into stage-2 at page granularity.
+        SharedBarBacking::try_new(request(0x1000), test_provider().as_ref()).unwrap()
     }
 
     #[test]
@@ -517,16 +617,68 @@ mod tests {
     }
 
     #[test]
-    fn exposes_the_allocation_base() {
+    fn exposes_the_confirmed_allocation_and_attributes() {
         let backing = backing();
         assert!(backing.hpa_base() != 0);
         assert_eq!(backing.size(), 0x1000);
+        assert_eq!(backing.memory_type(), SharedMemoryType::NonCacheable);
+        // The confirmed type follows the storage the provider really handed
+        // over, not the request alone.
+        let write_back = SharedBarBacking::try_new(
+            SharedMemoryRequest::new(0x1000, 0x1000, SharedMemoryType::WriteBack),
+            test_provider().as_ref(),
+        )
+        .unwrap();
+        assert_eq!(write_back.memory_type(), SharedMemoryType::WriteBack);
     }
 
     #[test]
-    fn rejects_unaligned_sizes() {
-        assert!(SharedBarBacking::try_new(0, test_allocator()).is_err());
-        assert!(SharedBarBacking::try_new(0x180, test_allocator()).is_err());
+    fn rejects_requests_the_grant_cannot_describe() {
+        let provider = Arc::new(TestMemoryProvider::default());
+        for bad in [
+            request(0),
+            request(0x180),
+            SharedMemoryRequest::new(0x1000, 0x800, SharedMemoryType::NonCacheable),
+            SharedMemoryRequest::new(0x1000, 0x1800, SharedMemoryType::NonCacheable),
+        ] {
+            assert!(matches!(
+                SharedBarBacking::try_new(bad, provider.as_ref()),
+                Err(IvshmemError::InvalidBacking { .. })
+            ));
+        }
+        // A construction that cannot publish bytes never keeps them either: the
+        // rejected storage came back to the provider.
+        assert_eq!(provider.live_allocations(), 0);
+    }
+
+    #[test]
+    fn refuses_storage_whose_real_attributes_disagree() {
+        for mismatch in [
+            ModelMismatch::MemoryType(SharedMemoryType::WriteBack),
+            ModelMismatch::SmallerSize(0x800),
+            ModelMismatch::MisalignedBase(0x100),
+        ] {
+            let provider = Arc::new(TestMemoryProvider::default());
+            provider.misreport(mismatch);
+            let rejected = SharedBarBacking::try_new(request(0x1000), provider.as_ref());
+            assert!(
+                matches!(rejected, Err(IvshmemError::InvalidBacking { .. })),
+                "{mismatch:?} must be refused"
+            );
+            // The refused storage is retired instead of being kept behind.
+            assert_eq!(provider.live_allocations(), 0, "{mismatch:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_acquisition_reports_the_provider_error() {
+        let provider = Arc::new(TestMemoryProvider::default());
+        provider.fail_next_allocation();
+        assert!(matches!(
+            SharedBarBacking::try_new(request(0x1000), provider.as_ref()),
+            Err(IvshmemError::AllocationFailed { .. })
+        ));
+        assert_eq!(provider.live_allocations(), 0);
     }
 
     #[test]
@@ -614,19 +766,27 @@ mod tests {
     }
 
     #[test]
-    fn released_allocations_return_to_the_allocator() {
-        let allocator = Arc::new(TestAllocator::default());
-        {
-            let backing = SharedBarBacking::try_new(0x1000, allocator.clone()).unwrap();
-            backing.write(0, 4, 0x1234).unwrap();
-            assert_eq!(allocator.live.lock_irqsave().len(), 1);
-        }
-        assert_eq!(allocator.live.lock_irqsave().len(), 0);
+    fn dropping_a_backing_keeps_its_storage_until_retirement() {
+        let provider = Arc::new(TestMemoryProvider::default());
+        let dropped = SharedBarBacking::try_new(request(0x1000), provider.as_ref()).unwrap();
+        dropped.write(0, 4, 0x1234).unwrap();
+        drop(dropped);
+        // A destructor cannot prove that no guest mapping and no device
+        // transaction still reaches the bytes, so the storage stays with its
+        // owner instead of returning to the provider.
+        assert_eq!(provider.live_allocations(), 1);
+
+        let retired = SharedBarBacking::try_new(request(0x4000), provider.as_ref()).unwrap();
+        assert_eq!(provider.live_allocations(), 2);
+        // SAFETY: no guest and no device ever received the addresses of this
+        // backing, which this test created and retired alone.
+        unsafe { retired.retire() }.unwrap();
+        assert_eq!(provider.live_allocations(), 1);
     }
 
     #[test]
     fn zero_range_clears_exactly_the_requested_pages() {
-        let backing = SharedBarBacking::try_new(0x4000, test_allocator()).unwrap();
+        let backing = SharedBarBacking::try_new(request(0x4000), test_provider().as_ref()).unwrap();
         for page in 0..4u64 {
             backing
                 .write(page * 0x1000, 8, 0x1122_3344_5566_7788 + page)

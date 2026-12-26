@@ -1,0 +1,41 @@
+# Isolated from axbuild's kernel linker, feature unification and LTO.
+[workspace]
+resolver = "3"
+
+[package]
+name = "component-bench-modules"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+ax-sched = { path = "../../../../components/axsched" }
+ax-timer-list = { path = "../../../../components/timer_list" }
+ax-memory-set = { path = "../../../../memory/memory_set" }
+ax-io = { path = "../../../../components/axio" }
+ax-cpumask = { path = "../../../../components/cpumask" }
+
+[[bin]]
+name = "ax-sched-rr"
+path = "src/rr.rs"
+
+[[bin]]
+name = "ax-timer-list"
+path = "src/timer.rs"
+
+[[bin]]
+name = "ax-memory-set"
+path = "src/memory.rs"
+
+[[bin]]
+name = "ax-io"
+path = "src/io.rs"
+
+[[bin]]
+name = "ax-cpumask"
+path = "src/cpumask.rs"
+
+[profile.release]
+panic = "abort"
+lto = true
+strip = true

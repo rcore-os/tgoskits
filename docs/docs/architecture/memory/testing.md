@@ -40,12 +40,12 @@ host test 使用可控内存 slice 建立多个 section，覆盖 page、lowmem�
 | add overlap | 返回 `MemoryOverlap` |
 | too-small added region | 明确 skip，不产生无效 section |
 | Normal page | size/alignment 满足，free 后可合并 |
-| Dma32 page | allocation 最后一个 byte 小于 4 GiB |
+| 低地址页 | 受限请求的整个实际 Buddy 块都在半开 `[0, 4 GiB)` 内 |
 | large contiguous | 不跨 section；无单 section 可满足时 内存不足 |
 | all size classes | round-up、bitmap 和 empty-slab return正确 |
 | cross-CPU free | remote stack只消费一次，owner drain 后可复用 |
 
-字节分配失败不触发 callback、虚拟文件系统、阻塞或隐式 retry。显式页分配（`alloc_pages()` / `alloc_dma32_pages()`）失败则会在释放 allocator 锁后调用已注册的 page reclaim callback 并最多重试 4 轮；使用 fake reclaim counter 可以验证“锁外执行、重试有界、回收 0 页即返回 `NoMemory`”。
+字节分配失败不触发 callback、虚拟文件系统、阻塞或隐式 retry。显式页分配 `allocate_pages()` 遇到 `NoMemory`则会在释放 allocator 锁后调用已注册的 page reclaim callback 并最多重试 4 轮；使用 fake reclaim counter 可以验证“锁外执行、重试有界、回收 0 页即返回 `NoMemory`”。
 
 ## 2. 页表与地址空间测试
 
@@ -163,7 +163,7 @@ cargo test -p ax-memory-set
 cargo test -p dma-api
 ```
 
-修改公共 walker 时运行 `page-table-generic` 测试；修改主机页表时按目标架构验证 `ax-cpu`；修改第二阶段或启动页表时分别验证 `axvm` 或 `someboot`。修改 `ax-alloc` 时覆盖实际存在的 feature 组合：`global-allocator`、`tlsf`、`buddy-slab` 与 `tracking`。hard-实时 与 reserve 尚不是 Cargo feature，只有增加真实消费者和构建配置后才加入对应矩阵。
+修改公共 walker 时运行 `page-table-generic` 测试；修改主机页表时按目标架构验证 `ax-cpu`；修改第二阶段或启动页表时分别验证 `axvm` 或 `someboot`。修改 `ax-alloc` 时覆盖实际存在的 feature 组合：`global-allocator`、`buddy-slab`、`tracking` 与 `alloc-audit`。hard-实时 与 reserve 尚不是 Cargo feature，只有增加真实消费者和构建配置后才加入对应矩阵。
 
 ### 4.2 工作区与系统测试
 

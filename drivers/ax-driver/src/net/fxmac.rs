@@ -421,10 +421,7 @@ impl IRxQueue for FxmacRxQueue {
         let mut buffer = rx_state.rx_buffers.pop_front()?;
         let len = cmp::min(packet.len(), buffer.capacity());
         buffer.write_with_cpu(|target| target[..len].copy_from_slice(&packet[..len]));
-        Some(RxCompletion {
-            buffer,
-            packet_len: len,
-        })
+        Some(RxCompletion::from_cpu(buffer, len))
     }
 }
 

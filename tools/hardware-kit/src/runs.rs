@@ -6,7 +6,7 @@ use std::{
     process::Stdio,
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -15,7 +15,7 @@ use crate::{
     workspace::{Workspace, load},
 };
 
-fn directory(ws: &Workspace, id: &str) -> Result<PathBuf> {
+pub(crate) fn directory(ws: &Workspace, id: &str) -> Result<PathBuf> {
     let dir = ws
         .root
         .join(".tgos/runs")
@@ -24,10 +24,36 @@ fn directory(ws: &Workspace, id: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn summary(ws: &Workspace, id: &str) -> Result<Value> {
+pub(crate) fn attachment(ws: &Workspace, id: &str) -> Result<Option<String>> {
+    let path = ws.runs().join(id);
+    let wid = ws.id.to_string();
+    if path.join("project.json").is_file() {
+        ensure!(path.canonicalize()? == path, "无效设备目录");
+        let project = load(path.join("project.json"))?;
+        ensure!(
+            project["workspace"] == wid && project["run_id"] == id,
+            "运行不属于当前工作区"
+        );
+        let receipt = load(path.join("project.launch.receipt.json"))?;
+        return Ok(Some(
+            receipt["job_id"]
+                .as_str()
+                .context("缺少作业 ID")?
+                .to_owned(),
+        ));
+    }
+    let run = summary(ws, id)?;
+    ensure!(run["workspace"] == wid, "运行不属于当前工作区");
+    Ok(None)
+}
+
+pub(crate) fn summary(ws: &Workspace, id: &str) -> Result<Value> {
     let dir = directory(ws, id)?;
     let mut run = load(dir.join("run.json"))?;
-    ensure!(run["id"] == id, "无效记录");
+    ensure!(
+        run["id"] == id && (run["workspace"].is_null() || run["workspace"] == ws.id.to_string()),
+        "无效记录"
+    );
     if run["ended"].is_null() {
         let stat = fs::read_to_string(format!("/proc/{}/stat", run["pid"].as_u64().unwrap_or(0)))
             .unwrap_or_default();
@@ -36,8 +62,39 @@ fn summary(ws: &Workspace, id: &str) -> Result<Value> {
             .and_then(|(_, s)| s.split_whitespace().nth(19));
         run["active"] = json!(ticks.is_some() && ticks == run["start"].as_str());
     }
+    if run["active"] == true && crate::video::available(&dir) {
+        run["display"] = json!(true)
+    }
+    if let Some(job) = device_job(ws, &run) {
+        run["job"] = json!(job);
+    }
     run["uri"] = json!(format!("tgos://workspace/{}/run/{id}", ws.id));
     Ok(run)
+}
+
+fn device_job(ws: &Workspace, run: &Value) -> Option<Uuid> {
+    if run["args"][0] == "experiment" && run["args"][1] == "run" {
+        let id = run["id"].as_str()?;
+        if ws
+            .runs()
+            .join(id)
+            .join("project.launch.receipt.json")
+            .is_file()
+        {
+            return attachment(ws, id).ok()??.parse().ok();
+        }
+        return None;
+    }
+    let arg = run["args"]
+        .as_array()?
+        .windows(2)
+        .find(|pair| pair[0] == "--studio-request")?;
+    let path = std::path::Path::new(arg[1].as_str()?);
+    let id = path.parent()?.file_name()?.to_str()?.parse::<Uuid>().ok()?;
+    if path != ws.runs().join(id.to_string()).join("project.json") {
+        return None;
+    }
+    attachment(ws, &id.to_string()).ok()??.parse().ok()
 }
 
 pub fn list(ws: &Workspace) -> Result<Value> {
@@ -55,7 +112,7 @@ pub fn list(ws: &Workspace) -> Result<Value> {
             .partial_cmp(&a["started"].as_f64())
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    rows.truncate(100);
+    rows.sort_by_key(|r| r["active"] != true);
     Ok(Value::Array(rows))
 }
 
@@ -76,6 +133,21 @@ pub fn details(ws: &Workspace, id: &str, offset: Option<u64>) -> Result<Value> {
     let dir = directory(ws, id)?;
     let mut run = summary(ws, id)?;
     let (text, next) = tail(dir.join("output.log"), offset)?;
+    let config = dir.join("config");
+    if config.is_dir() && config.canonicalize()? == config {
+        let mut files = json!({});
+        for entry in fs::read_dir(config)?.flatten() {
+            let file = entry.path();
+            if file.extension().is_some_and(|e| e == "toml")
+                && entry.file_type()?.is_file()
+                && entry.metadata()?.len() <= 524288
+            {
+                files[entry.file_name().to_string_lossy().as_ref()] =
+                    json!(fs::read_to_string(file)?);
+            }
+        }
+        run["config"] = files;
+    }
     run["repeatable"] = json!(dir.join("request.json").is_file());
     run["log"] = json!(text);
     run["offset"] = json!(next);
@@ -94,10 +166,15 @@ pub fn context(ws: &Workspace, id: &str) -> Result<Value> {
 pub fn cancel(ws: &Workspace, id: &str) -> Result<Value> {
     let run = summary(ws, id)?;
     ensure!(
-        run["active"] == true && run["source"] == "gui",
-        "只能停止网页启动的运行"
+        run["active"] == true && (run["managed"] == true || run["source"] == "gui"),
+        "只能停止受管运行"
     );
-    fs::File::create_new(directory(ws, id)?.join("cancel"))?;
+    let cancel = directory(ws, id)?.join("cancel");
+    if let Err(e) = fs::File::create_new(cancel)
+        && e.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(e.into());
+    }
     Ok(json!(true))
 }
 
@@ -109,20 +186,73 @@ pub fn repeat(ws: &Workspace, id: &str) -> Result<Value> {
     );
     load(directory(ws, id)?.join("request.json"))
 }
-pub fn launch(ws: &Workspace, args: &[String], request: &Value) -> Result<Value> {
+pub fn launch(
+    ws: &Workspace,
+    args: &[String],
+    request: &Value,
+    consoles: Option<&crate::console::Consoles>,
+) -> Result<Value> {
+    start(ws, args, request, consoles, None)
+}
+pub(crate) fn start(
+    ws: &Workspace,
+    args: &[String],
+    request: &Value,
+    consoles: Option<&crate::console::Consoles>,
+    agent: Option<&str>,
+) -> Result<Value> {
     let id = Uuid::new_v4().to_string();
-    let mut child = xtask(ws)?
+    let _launch = crate::workspace::lock(&ws.home, "launch.lock")?;
+    if let [group, _, name, ..] = args
+        && group == "experiment"
+    {
+        ensure!(
+            !list(ws)?
+                .as_array()
+                .context("运行记录无效")?
+                .iter()
+                .any(|r| r["active"] == true
+                    && r["args"][0] == "experiment"
+                    && r["args"][2] == *name),
+            "实验正在运行，请查看已有会话"
+        );
+    }
+    let consoles = match args {
+        [group, action, name, ..] if group == "experiment" => {
+            if action == "run" && crate::experiment::has_shell(ws, name)? {
+                consoles
+            } else {
+                None
+            }
+        }
+        _ if args.get(1).is_some_and(|action| action == "qemu") => consoles,
+        _ => None,
+    };
+    let mut command = xtask(ws)?;
+    command.env_remove("AXBUILD_QEMU_SOCKET");
+    let done = consoles
+        .map(|hub| hub.prepare(id.clone(), &mut command))
+        .transpose()?;
+    command.env_remove("TG_TASK_REF");
+    if let Some(reference) = agent.filter(|s| !s.is_empty()) {
+        command.env("TG_TASK_REF", reference);
+    }
+    let mut child = command
         .args(args)
-        .env("TG_RUN_SOURCE", "gui")
+        .env(
+            "TG_RUN_SOURCE",
+            if agent.is_some() { "agent" } else { "gui" },
+        )
+        .env("TG_STUDIO_MANAGED", "1")
         .env("TG_RUN_ID", &id)
         .env_remove("TG_EXECUTION_DIR")
-        .env_remove("TG_TASK_REF")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
     std::thread::spawn(move || {
         let _ = child.wait();
+        drop(done);
     });
     // Only replay typed selections. Re-check the catalog and endpoint at each launch.
     let mut selected = json!({});
@@ -144,8 +274,13 @@ pub fn launch(ws: &Workspace, args: &[String], request: &Value) -> Result<Value>
         if let Ok(dir) = directory(ws, &id)
             && dir.join("run.json").exists()
         {
-            crate::workspace::save(dir.join("request.json"), &selected)?;
-            return Ok(json!({"id":id}));
+            let mut result = json!({"id":id,"uri":format!("tgos://workspace/{}/run/{id}",ws.id)});
+            if agent.is_none()
+                && let Err(e) = crate::workspace::save(dir.join("request.json"), &selected)
+            {
+                result["warning"] = json!(e.to_string());
+            }
+            return Ok(result);
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }

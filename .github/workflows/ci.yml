@@ -61,15 +61,12 @@ env:
   CARGO_TERM_COLOR: always
   CI_INCREMENTAL_FETCH_DEPTH: '50'
 
+# PR refs are refs/pull/<number>/merge for both local and fork PRs.
+# Keep the existing main/dev groups shared by pushes and manual runs.
 concurrency:
-  group: >-
-    ${{
-      github.event_name != 'pull_request'
-      && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
-      && format('ci-{0}-{1}', github.workflow, github.ref)
-      || format('ci-{0}-{1}', github.workflow, github.run_id)
-    }}
-  queue: max
+  group: ci-${{ github.workflow }}-${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && github.ref || format('{0}-{1}', github.event_name, github.ref) }}
+  queue: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && 'max' || 'single' }}
+  cancel-in-progress: ${{ !(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') }}
 
 jobs:
   plan_ci:
@@ -80,13 +77,14 @@ jobs:
       github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     permissions:
-      actions: write
+      actions: read
       contents: read
       pull-requests: read
     outputs:
       should_run: ${{ steps.route.outputs.should_run }}
       since_ref: ${{ steps.since.outputs.since_ref }}
       save_cache: ${{ steps.since.outputs.save_cache }}
+      workspace_packages: ${{ steps.matrix.outputs.workspace_packages }}
       static_matrix: ${{ steps.matrix.outputs.static_matrix }}
       static_required: ${{ steps.matrix.outputs.static_required }}
       workspace_matrix: ${{ steps.matrix.outputs.workspace_matrix }}
@@ -179,6 +177,7 @@ jobs:
                         -f per_page=100 \
                         --jq '.jobs[] | select(
                           .name != "Plan CI"
+                          and .name != "CI Configuration"
                           and .conclusion != "skipped"
                           and .conclusion != "cancelled"
                         ) | .id' 2>&1
@@ -220,97 +219,11 @@ jobs:
           fi
           echo "should_run=${should_run}" >> "$GITHUB_OUTPUT"
 
-      - name: Cancel older queued or running runs
-        if: >-
-          (github.event_name == 'pull_request' &&
-           github.event.pull_request.head.repo.full_name == github.repository) ||
-          (github.event_name != 'pull_request' &&
-           github.ref != 'refs/heads/main' && github.ref != 'refs/heads/dev')
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CURRENT_RUN_NUMBER: ${{ github.run_number }}
-          EVENT_NAME: ${{ github.event_name }}
-          PR_HEAD_REF: ${{ github.event.pull_request.head.ref || '' }}
-          PR_HEAD_REPOSITORY_ID: ${{ github.event.pull_request.head.repo.id || '' }}
-          REF_NAME: ${{ github.ref_name }}
-          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
-        run: |
-          set -uo pipefail
-
-          statuses=(queued in_progress waiting requested)
-
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            selector='select(
-              .run_number < (env.CURRENT_RUN_NUMBER | tonumber)
-              and .event == "pull_request"
-              and (
-                any(.pull_requests[]?; .number == (env.PR_NUMBER | tonumber))
-                or (
-                  (.pull_requests | length) == 0
-                  and env.PR_HEAD_REF != ""
-                  and env.PR_HEAD_REPOSITORY_ID != ""
-                  and .head_branch == env.PR_HEAD_REF
-                  and .head_repository.id == (env.PR_HEAD_REPOSITORY_ID | tonumber)
-                )
-              )
-            )'
-          else
-            selector='select(
-              .run_number < (env.CURRENT_RUN_NUMBER | tonumber)
-              and .head_branch == env.REF_NAME
-              and .event == env.EVENT_NAME
-            )'
-          fi
-
-          for status in "${statuses[@]}"; do
-            if ! runs="$(
-              gh api \
-                --paginate \
-                "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?status=${status}&per_page=100" \
-                --jq ".workflow_runs[] | ${selector} | [.id, .run_number, .html_url] | @tsv" 2>&1
-            )"; then
-              echo "::warning::Failed to query stale CI runs with status '${status}': ${runs}"
-              continue
-            fi
-
-            while IFS=$'\t' read -r run_id run_number run_url; do
-              if [ -z "$run_id" ]; then
-                continue
-              fi
-              if ! gh api \
-                --method POST \
-                "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/cancel" >/dev/null; then
-                echo "::warning::Failed to cancel stale CI run #${run_number}: ${run_url}"
-              fi
-              sleep 2
-              if ! run_status="$(
-                gh api \
-                  --method GET \
-                  "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}" \
-                  --jq '.status' 2>&1
-              )"; then
-                echo "::warning::Failed to recheck stale CI run #${run_number}: ${run_status}"
-                continue
-              fi
-              if [ "$run_status" != "completed" ] && ! gh api \
-                --method POST \
-                "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/force-cancel" >/dev/null; then
-                echo "::warning::Failed to force-cancel stale CI run #${run_number}: ${run_url}"
-              fi
-            done <<< "$runs"
-          done
-
       - name: Checkout code
         if: steps.route.outputs.should_run == 'true'
         uses: actions/checkout@v6
         with:
           fetch-depth: ${{ env.CI_INCREMENTAL_FETCH_DEPTH }}
-
-      - name: Set up uv for CI configuration
-        if: steps.route.outputs.should_run == 'true'
-        uses: astral-sh/setup-uv@v6
-        with:
-          python-version: '3.13'
 
       - name: Resolve incremental base revision
         id: since
@@ -326,15 +239,42 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
         run: bash scripts/test/ci_resolve_since.sh
 
-      - name: Validate CI configuration
+      - name: Plan check matrices
+        id: matrix
         if: steps.route.outputs.should_run == 'true'
+        uses: ./.github/actions/ci-plan
+        with:
+          mode: main
+          git-ref: ${{ github.ref }}
+          repository: ${{ github.repository }}
+          repository-owner: ${{ github.repository_owner }}
+          event-name: ${{ github.event_name }}
+          head-repository: ${{ github.event.pull_request.head.repo.full_name || '' }}
+          base-ref: ${{ github.base_ref }}
+          since-ref: ${{ steps.since.outputs.since_ref }}
+
+  ci_configuration:
+    name: CI Configuration
+    needs: plan_ci
+    if: needs.plan_ci.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: ${{ env.CI_INCREMENTAL_FETCH_DEPTH }}
+
+      - name: Validate CI configuration
         env:
           EVENT_NAME: ${{ github.event_name }}
           GIT_REF: ${{ github.ref }}
-          SINCE_REF: ${{ steps.since.outputs.since_ref }}
+          SINCE_REF: ${{ needs.plan_ci.outputs.since_ref }}
+          CI_TEST_WORKSPACE_PACKAGES: ${{ needs.plan_ci.outputs.workspace_packages }}
         run: |
           set -euo pipefail
-          uv run --python 3.13 --no-project python3 scripts/test/check_ci_routing.py
+          python3 scripts/test/check_ci_routing.py
           run_ci_tests=false
           if [ "$EVENT_NAME" = "workflow_dispatch" ] \
             || [ "$GIT_REF" = "refs/heads/dev" ] \
@@ -350,7 +290,7 @@ jobs:
           fi
           if [ "$run_ci_tests" = "true" ]; then
             test_log="$RUNNER_TEMP/ci-tests.log"
-            if ! uv run --python 3.13 --no-project python3 -m unittest discover \
+            if ! python3 -m unittest discover \
               -s scripts/test -p 'test_ci_*.py' >"$test_log" 2>&1; then
               cat "$test_log"
               exit 1
@@ -361,20 +301,6 @@ jobs:
               exit 1
             }
           fi
-
-      - name: Plan check matrices
-        id: matrix
-        if: steps.route.outputs.should_run == 'true'
-        uses: ./.github/actions/ci-plan
-        with:
-          mode: main
-          git-ref: ${{ github.ref }}
-          repository: ${{ github.repository }}
-          repository-owner: ${{ github.repository_owner }}
-          event-name: ${{ github.event_name }}
-          head-repository: ${{ github.event.pull_request.head.repo.full_name || '' }}
-          base-ref: ${{ github.base_ref }}
-          since-ref: ${{ steps.since.outputs.since_ref }}
 
   static_checks:
     name: Preflight
@@ -393,10 +319,12 @@ jobs:
     name: Workspace
     needs:
       - plan_ci
+      - ci_configuration
       - static_checks
     if: >-
       !cancelled() &&
       needs.plan_ci.result == 'success' &&
+      needs.ci_configuration.result == 'success' &&
       needs.plan_ci.outputs.should_run == 'true' &&
       needs.plan_ci.outputs.workspace_required == 'true' &&
       (needs.static_checks.result == 'success' ||
@@ -404,7 +332,7 @@ jobs:
     uses: ./.github/workflows/reusable-check-matrix.yml
     with:
       matrix_json: ${{ needs.plan_ci.outputs.workspace_matrix }}
-      fail_fast: true
+      fail_fast: false
       save_cache: ${{ needs.plan_ci.outputs.save_cache == 'true' }}
       since_ref: ${{ needs.plan_ci.outputs.since_ref }}
 
@@ -412,10 +340,12 @@ jobs:
     name: ArceOS
     needs:
       - plan_ci
+      - ci_configuration
       - static_checks
     if: >-
       !cancelled() &&
       needs.plan_ci.result == 'success' &&
+      needs.ci_configuration.result == 'success' &&
       needs.plan_ci.outputs.should_run == 'true' &&
       needs.plan_ci.outputs.arceos_required == 'true' &&
       (needs.static_checks.result == 'success' ||
@@ -423,7 +353,7 @@ jobs:
     uses: ./.github/workflows/reusable-check-matrix.yml
     with:
       matrix_json: ${{ needs.plan_ci.outputs.arceos_matrix }}
-      fail_fast: true
+      fail_fast: false
       save_cache: ${{ needs.plan_ci.outputs.save_cache == 'true' }}
       since_ref: ${{ needs.plan_ci.outputs.since_ref }}
 
@@ -431,10 +361,12 @@ jobs:
     name: Starry
     needs:
       - plan_ci
+      - ci_configuration
       - static_checks
     if: >-
       !cancelled() &&
       needs.plan_ci.result == 'success' &&
+      needs.ci_configuration.result == 'success' &&
       needs.plan_ci.outputs.should_run == 'true' &&
       needs.plan_ci.outputs.starry_required == 'true' &&
       (needs.static_checks.result == 'success' ||
@@ -454,10 +386,12 @@ jobs:
     name: AxVisor
     needs:
       - plan_ci
+      - ci_configuration
       - static_checks
     if: >-
       !cancelled() &&
       needs.plan_ci.result == 'success' &&
+      needs.ci_configuration.result == 'success' &&
       needs.plan_ci.outputs.should_run == 'true' &&
       needs.plan_ci.outputs.axvisor_required == 'true' &&
       (needs.static_checks.result == 'success' ||

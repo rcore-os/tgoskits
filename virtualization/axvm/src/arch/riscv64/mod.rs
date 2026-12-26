@@ -8,7 +8,6 @@
 
 use std::sync::Arc;
 
-use ax_memory_addr::VirtAddr;
 use axvm_types::{VmBackendError as BackendError, VmBackendResult as BackendResult, *};
 use rustsbi::SbiRet;
 
@@ -18,7 +17,6 @@ use crate::{
     AxVM, AxVmResult, StopReason,
     architecture::ops::CpuOn,
     engine::{VcpuAction, WaitReason},
-    host::*,
     irq::model::{PendingVcpuInterrupt, VcpuLocalInterrupts, VcpuLocalTimer},
     runtime::{
         QueuedVcpuInterrupt,
@@ -30,6 +28,7 @@ use crate::{
 
 mod capabilities;
 mod console;
+pub(crate) use console::ConsoleBuffers;
 pub(crate) mod fdt;
 mod hsm;
 mod ipi;
@@ -374,7 +373,8 @@ impl ArchOps for Riscv64Arch {
                     width: riscv_access_width_to_ax(width),
                     data,
                 };
-                if !try_handle_mmio_write(services, vcpu_id, access)? {
+                let written = try_handle_mmio_write(services, vcpu_id, access)?;
+                if matches!(written, axdevice::DeviceWriteOutcome::Unmapped) {
                     // No device accepted the decoded store; report the
                     // original nested page fault with the instruction pointer
                     // still parked on the store.
@@ -388,9 +388,25 @@ impl ArchOps for Riscv64Arch {
                 }
                 // Retire the completed store by stepping over it; it has no
                 // destination register.
-                Ok(VcpuAction::Reenter(
-                    RiscvCompletion::default().retire(advance),
-                ))
+                let completion = RiscvCompletion::default().retire(advance);
+                match written {
+                    axdevice::DeviceWriteOutcome::Complete => Ok(VcpuAction::Reenter(completion)),
+                    // The store is not guest-visible yet: the vCPU holds this
+                    // architecture's retirement until the control owner
+                    // confirms that exact transition was published.
+                    axdevice::DeviceWriteOutcome::OwnedConfig(pending) => {
+                        Ok(VcpuAction::ControlPending {
+                            request: GuestRequest::OwnedConfigWrite(pending),
+                            completion,
+                        })
+                    }
+                    axdevice::DeviceWriteOutcome::Unmapped => {
+                        Ok(VcpuAction::Control(GuestRequest::NestedFault {
+                            addr: riscv_guest_phys_addr_to_ax(addr),
+                            access_flags: MappingFlags::WRITE,
+                        }))
+                    }
+                }
             }
             RiscvExit::NestedPageFault { addr, access_flags } => {
                 Ok(VcpuAction::Control(GuestRequest::NestedFault {
@@ -439,7 +455,9 @@ impl ArchOps for Riscv64Arch {
             RiscvExit::CpuOff => Ok(VcpuAction::Control(GuestRequest::CpuOff {
                 abi: HyperCallAbi::native(),
             })),
-            RiscvExit::SbiCall(call) => Ok(VcpuAction::Reenter(console::handle(call, services))),
+            RiscvExit::SbiCall(call) => Ok(VcpuAction::Reenter(console::handle(
+                call, vcpu_id, services,
+            ))),
             RiscvExit::RemoteFence(_) => Err(AxVmError::invalid_state(
                 "handle RISC-V exit",
                 "remote fence was not completed by the vCPU owner",
@@ -564,20 +582,8 @@ fn vplic_runtime(vm: &AxVM) -> AxVmResult<Arc<irq::RiscvPlicRuntime>> {
         .map_err(Into::into)
 }
 
-struct AxvmRiscvHostOps;
-
-impl RiscvHostOps for AxvmRiscvHostOps {
-    fn virt_to_phys(vaddr: RiscvHostVirtAddr) -> RiscvHostPhysAddr {
-        RiscvHostPhysAddr::from_usize(
-            default_host()
-                .virt_to_phys(VirtAddr::from(vaddr.as_usize()))
-                .as_usize(),
-        )
-    }
-}
-
 pub(crate) struct AxvmRiscvVcpu {
-    backend: RiscvVcpu<AxvmRiscvHostOps>,
+    backend: RiscvVcpu,
 }
 
 impl AxvmRiscvVcpu {

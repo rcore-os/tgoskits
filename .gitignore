@@ -90,3 +90,7 @@ offline-monitor-analysis*.html
 
 /.tgos/runs/
 /.tgos/experiments/
+/.tgos/plans/
+/tools/hardware-kit/web/test-results/
+
+apps/arceos/component-bench/module/target/

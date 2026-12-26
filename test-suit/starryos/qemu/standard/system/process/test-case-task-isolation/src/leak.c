@@ -5,6 +5,8 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
 #include <sys/file.h>
 #include <sys/prctl.h>
 #include <sys/types.h>
@@ -14,15 +16,17 @@
 #define LOCK_PATH "/tmp/starry-case-task-isolation.lock"
 #define LEAK_COMM "case-leak-child"
 
-static int acquire_lifetime_lock(void)
+static int acquire_lifetime_lock(const char *workspace)
 {
-    int fd = open(LOCK_PATH, O_RDWR | O_CREAT, 0600);
+    int fd = open(LOCK_PATH, O_RDWR | O_CREAT | O_EXCL, 0600);
     if (fd < 0) {
         return -1;
     }
-    if (flock(fd, LOCK_EX) != 0) {
+    size_t length = strlen(workspace) + 1;
+    if (flock(fd, LOCK_EX) != 0 || write(fd, workspace, length) != (ssize_t)length) {
         int saved_errno = errno;
         close(fd);
+        (void)unlink(LOCK_PATH);
         errno = saved_errno;
         return -1;
     }
@@ -38,6 +42,13 @@ static void stop_child(pid_t child)
 
 int main(void)
 {
+    const char *workspace = getenv("STARRY_TEST_TMPDIR");
+    struct stat metadata;
+    if (workspace == NULL || stat(workspace, &metadata) != 0 ||
+        !S_ISDIR(metadata.st_mode)) {
+        fprintf(stderr, "case-isolation workspace missing\n");
+        return 1;
+    }
     int ready[2];
     if (pipe(ready) != 0) {
         perror("pipe");
@@ -50,7 +61,6 @@ int main(void)
         close(ready[1]);
         return 1;
     }
-    (void)unlink(LOCK_PATH);
 
     pid_t child = fork();
     if (child < 0) {
@@ -66,7 +76,7 @@ int main(void)
         if (setsid() < 0 || prctl(PR_SET_NAME, LEAK_COMM, 0, 0, 0) != 0) {
             _exit(2);
         }
-        int lock_fd = acquire_lifetime_lock();
+        int lock_fd = acquire_lifetime_lock(workspace);
         if (lock_fd < 0) {
             _exit(2);
         }

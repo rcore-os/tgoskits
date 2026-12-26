@@ -100,7 +100,7 @@ qemu/standard/system/<功能分类>/<subcase>/
 `/usr/bin/starry-run-system-tests`。该 runner 稳定排序并扫描
 `/usr/bin/starry-test-suit/*`，为每个 binary 建立独立 PID 和 mount namespace，并重挂载
 绑定该 PID namespace 的 procfs。最小 namespace-init supervisor 等待 binary 主进程并保留
-其退出结果，随后以该结果退出；每个子测例最多运行 120 秒，超时后 outer runner 会杀死
+其退出结果，随后以该结果退出；每个子测例默认最多运行 120 秒，超时后 outer runner 会杀死
 namespace init，内核通过 PID namespace shutdown 路径清理并回收全部 descendants。后代即使
 调用 `setpgid()` 或 `setsid()` 也不能逃出这个所有权边界。所有子测例
 通过后打印：
@@ -117,6 +117,33 @@ system runner 会为每个 binary 单独创建 PID namespace 和 mount namespace
 普通测试进程；这样测试不会受到 PID 1 特殊信号语义影响。测试进程结束或超时后，退出
 namespace init 会统一终止并回收该 namespace 中的全部后代，包括调用 `setsid()` 逃离
 原进程组的进程。不得把跨 binary 的清理建立在 process group 或 session 上。
+
+runner 同时为每个 binary 创建独占的 `STARRY_TEST_TMPDIR`，它是共享根文件系统中的
+普通目录，不会改变 `TMPDIR` 或覆盖 `/tmp` 挂载。新 C 用例使用
+`test_workspace_path(buf, sizeof(buf), "resource")`（来自 `common/include/test_framework.h`）
+获得独占子路径；参考 `system/devices/test-tty-foreground-read` 的 devpts 生命周期。
+case 负责删除自己创建的所有子项、卸载挂载、恢复全局状态，但不删除 runner 拥有的根目录。
+namespace 回收后 runner 用 `rmdir` 检查它为空；失败时记录
+`STARRY_SYSTEM_TEST_CLEANUP_FAILED`（包含 case、路径和原退出状态），返回 `125`。
+不能通过递归删除残留或在下一测试 setup 中补偿清理。旧测试不使用该目录的资源仍需显式清理。
+
+PID/mount namespace 不等于全局隔离。采用 **suite-owned fixture** 与
+**case-owned rollback**：选中 `cgroup-basic`、`cgroup-pids` 或 `test-cgroup-ns` 时，
+suite 在首个 case 前建立 cgroup2 根 `+pids`、`nsdelegate=false` 基线并撤下准备挂载。
+根 `+pids` 在本次启动内不可逆，由 suite 而非单个 case 拥有；case 仍须回收自己创建的
+进程、子树、挂载等资源。`cgroup-pids` 若临时切换 `nsdelegate`，应恢复 suite 建立的
+`false` 基线，通过 delegated root 的写入权限验证恢复，不声称还原任意外部原值。
+需要验证不可恢复的全局变更时使用独立启动，不把它夹在共享批次中。
+
+成功或失败都要执行回滚并核验恢复后的状态。C 用例用 `CHECK_CLEANUP` 检查清理和回读；
+`TEST_DONE()` 对普通断言失败返回 `1`，清理失败优先返回 `125`。runner 基础设施失败也
+返回 `125`；逐程序超时即使已回收 namespace，仍不能证明 case 自身回滚，返回 `124`。
+任何非零状态都 fail-stop：保留失败诊断，打印 `STARRY_SYSTEM_TEST_ABORTED` 的
+`not_run`（未执行数），不再运行本次启动的后续 case，也不输出整批成功标记。
+
+`test-case-task-isolation` 是有意跨 binary 的顺序场景：第一个程序发布锁以及自己的
+workspace 路径，第二个检查后代已释放锁、前一个 workspace 已不存在且当前路径不同，
+并删除共享 marker。独立普通用例不应采用这种跨程序状态共享方式。
 
 日志为每个 binary 保留一条开始标记和一条带耗时的完成结果，失败结果还包含退出码；
 suite 结束时只打印一条总数、成功数、失败数和总耗时汇总，不再重复输出一份逐项
@@ -142,6 +169,14 @@ STARRY_SYSTEM_TEST_SUMMARY: total=1 passed=1 failed=0 elapsed_s=0.012
 [`NEXT.md`](../../scripts/test/ltp-syscalls/NEXT.md)。2026-09-14 全量续迁从
 85 个共同 LTP 用例、2 个 x86_64 旧入口用例的基线开始；该数量是迁移前累计集合，
 不是本轮成功数量。两个 native 隔离回归单独计数，本轮结果见该文档第 5 节。
+
+账本的 `source`、`program`、原处置和验证记录描述迁移时的事实，不是当前选择器。
+以 `qemu/standard/system/<功能分类>/<叶目录>/CMakeLists.txt` 核对当前 target 和安装名，
+定向执行用 `-c qemu/system/<叶目录>`。按契约重命名不减少测例数量；迁移中退出的未覆盖场景以账本为准。新增测试先说明已有契约及 suite 的缺口、
+独有失败信号、最小覆盖和失败回滚所有权；应用自身验证归应用，默认只增加 suite 成员。
+
+原内存策略 native 用例已退出；固定 LTP 构建未启用 NUMA 支持，
+当前没有相应的正式 LTP 覆盖。处置及验证边界见迁移账本。
 
 `qemu/system/ltp-syscalls` 使用 rootfs 中固定的 Linux Test Project
 `20260529`（上游 commit `3a64d78f58bdceba93ed321e91215fb969a047ed`）。
@@ -175,6 +210,18 @@ system runner 即使使用 `--capture-failures`，也会回放 LTP 阶段成功�
 捕获文件的写入权阻止测试将 `/tmp` 重新挂载为只读。`run_isolated_case` 在创建
 命名空间前清空输出并回绕偏移，防止启动失败时混入前一程序的日志；创建、重置或
 回放失败均使运行器返回错误。
+
+需要宿主交互的原生 C 程序可用 `--live-control <binary-name>` 显式取得实时控制通道；
+该选择只作用于本批次实际包含的同名程序，不改变其他程序的文件描述符。
+运行器在该子进程 exec 前复制原 stdout，通过 `STARRY_TEST_CONTROL_FD` 传递描述符，
+普通 stdout/stderr 仍按原策略写入 memfd。程序调用 `test_control.h` 的
+`test_control_ready()` 发送准备标记并关闭这条一次性通道，使宿主能在程序等待期间响应。
+直接运行时没有该环境变量则使用 stdout；显式但无效的变量会报错，不会退回捕获输出。
+默认 runner 只扫描 `/usr/bin/starry-test-suit/`。`test-io-pgetevents`、
+`test-io-getevents` 和 `test-io-submit` 都是默认成员：前两者在
+`min_nr`/`nr` 与有界完成等待对齐后，已在 x86_64 与 aarch64 客机上全量通过并迁回
+分组；安装到 `/usr/bin/starry-known-fail/` 的探针不计入默认 guest 执行，编译成功
+或旧失败记录都不等于当前提交已实跑。
 
 system runner 固定分成两个顺序阶段：先按名称执行剩余的原生 C binary，再执行所有
 `ltp-syscalls-*` wrapper。两个阶段仍对每个 binary 分配独立 PID/mount namespace，日志用
@@ -364,6 +411,30 @@ qemu-user 执行 staging root 内的工具，否则使用宿主原生 `<gnu_tool
 | `fail_regex` | 任一匹配即 FAIL |
 | `timeout` | 超时时间，单位秒 |
 
+需要实际按键等宿主输入时，`qmp_steps` 在客户机打印 `ready_regex` 后发送声明的
+QMP 命令，再继续等待原有成功判定。`prepare_configured_checks()` 沿用一个 QEMU
+和串口监视器，输入等待、命令回复和最终结果共用原 `timeout`；QMP 错误、提前断开、
+取消或超时都会失败。`subcase` 指向分组中的真实子用例名，未知名字在启动前拒绝；
+定向运行其他子用例时不执行该输入，也不等待其标记。此配置不能与
+`shell_check_groups` 的独立成员预算混用。交互只配合客户机自行启动、由被动
+`shell_check_steps` 等待结果的用例；主动发送命令或单步超时的配置会在启动前拒绝。
+
+例如输入用例先输出准备标记，宿主才投递按键；测试仍须通过 `read` 验证真实事件，
+不能把 QMP 命令返回成功当作功能通过：
+
+```toml
+[[qmp_steps]]
+subcase = "my-input-test"
+ready_regex = '(?m)^INPUT_READY\s*$'
+
+[[qmp_steps.commands]]
+execute = "input-send-event"
+arguments = { events = [{ type = "key", data = { down = true, key = { type = "qcode", data = "f10" } } }] }
+```
+
+输入交互使用调用方这次 QEMU 的 Unix socket，回复按请求编号匹配并有消息大小上限。
+已有 `fail_regex` 在等待输入和最终结果期间继续生效；未配置输入时沿用原运行路径。
+
 示例：
 
 ```toml
@@ -417,6 +488,22 @@ install(TARGETS mytest RUNTIME DESTINATION usr/bin)
 
 如果该 C case 是 `qemu/system` 的子测例，安装目录必须改成
 `usr/bin/starry-test-suit`。
+
+QEMU 的 C 工程若依赖用例目录外的文件，可添加 `c/prepare-host.sh`。有根 CMake
+工程的 grouped 用例把脚本放在根 `CMakeLists.txt` 旁，例如 `system/prepare-host.sh`。
+axbuild 每次查询 rootfs 缓存前，都会在脚本所在目录用宿主机的 `sh` 执行它，并传入
+`AX_ARCH`、`AX_TARGET` 和本次运行独占的绝对路径 `AXBUILD_HOST_ASSETS`。
+
+脚本只向 `AXBUILD_HOST_ASSETS` 写入确定性的构建输入，CMake 通过同名变量读取这些
+副本，不再直接引用外部源文件。该目录既是构建输入，也是缓存散列的唯一输入来源：
+axbuild 只按其中的相对路径、内容和权限计算缓存键，不额外维护第二套公共输入键。
+例如 `system` 和 `e1000/system` 的 `prepare-host.sh` 会把共享的
+`cmake/starry_arch_filter.cmake`、其依赖的 `cmake/arch_skip.c`、
+`cmake/starry_system_test_runner.cmake` 以及 `runner/`、`include/` 下的共享文件复制到
+`AXBUILD_HOST_ASSETS` 的 `cmake/`、`runner/` 和 `include/` 目录，工程通过
+`${AXBUILD_HOST_ASSETS}` 读取。用例目录不变而任一公共输入
+文件的相对路径或内容变化都会使缓存失效。脚本失败、未产出普通文件或包含符号链接等
+特殊文件时，准备失败，不复用或发布镜像。运行结束或准备失败时自动清理该目录。
 
 如果需要在 staging rootfs 中安装额外包，可添加 `c/prebuild.sh`：
 
@@ -609,7 +696,7 @@ StarryOS 的同名 Rust 静态预设作为内核配置；只有 app 目录存在
 运行示例：
 
 ```bash
-cargo xtask starry test board --board orangepi-5-plus
+cargo xtask starry test board --board orangepi-5-plus --test-case exec-cache,native-hardware-smoke,native-network-smoke,pwm-sysfs,rknpu-resources
 cargo xtask starry test board -c native-hardware-smoke --board orangepi-5-plus
 cargo xtask starry app board -t benchmark/network-throughput -b OrangePi-5-Plus \
   --board-config board-orangepi-5-plus.toml
@@ -706,7 +793,7 @@ cargo xtask starry test qemu -l
 cargo xtask starry test board -l
 
 # board
-cargo xtask starry test board --board orangepi-5-plus
+cargo xtask starry test board --board orangepi-5-plus --test-case exec-cache,native-hardware-smoke,native-network-smoke,pwm-sysfs,rknpu-resources
 cargo xtask starry test board -c native-hardware-smoke --board orangepi-5-plus
 
 # 迁出的 heavy app

@@ -2,22 +2,25 @@
 
 use super::{DOT, DOTDOT, Location};
 use crate::{
-    AccessPolicy, AllowAllPolicy, CreateAttr, CreateSpec, InstallEffect, NamespaceAccess,
-    NamespaceOutcome, NamespaceWrite, NodePermission, RemoveEffect, RenameEffect, RenameOptions,
-    VfsError, VfsResult, namespace::BindingCheck,
+    AccessPolicy, AllowAllPolicy, CreateAttr, CreateSpec, DentryPosition, InstallEffect,
+    NamespaceAccess, NamespaceOutcome, NamespaceWrite, NodePermission, NodeType, RemoveEffect,
+    RenameEffect, RenameOptions, VfsError, VfsResult, namespace::BindingCheck,
 };
 
 impl Location {
-    /// Checks a selected final object. A typed jump may select an open file
-    /// whose name has been removed; its data owner remains valid, but it
-    /// cannot be used as the origin of a pathname lookup.
+    /// Validates a held final object, including a file reached by a typed jump.
+    /// Anonymous regular files never had a name, and unlinked files lost theirs.
+    /// Neither can serve as an origin for further pathname lookup.
     pub fn validate_namespace_object_in(&self, access: NamespaceAccess<'_>) -> VfsResult<()> {
-        if !self.entry.is_dir()
-            && matches!(
-                self.entry.position(),
-                crate::DentryPosition::Disconnected { .. }
-            )
-        {
+        let nameless = match self.entry.position() {
+            DentryPosition::Anonymous { .. } => self.node_type() == NodeType::RegularFile,
+            DentryPosition::Disconnected { .. } => !self.entry.is_dir(),
+            _ => false,
+        };
+        if nameless {
+            if !core::ptr::addr_eq(self.entry.filesystem(), self.mountpoint.root.filesystem()) {
+                return Err(VfsError::CrossesDevices);
+            }
             access.check_domain(self.mountpoint.domain())?;
             return self.check_attachments(BindingCheck::Guarded(access));
         }
@@ -54,7 +57,13 @@ impl Location {
 
     fn check_attachments(&self, check: BindingCheck<'_>) -> VfsResult<()> {
         let mut mount = self.mountpoint.clone();
-        while let Some((parent, anchor)) = mount.binding() {
+        loop {
+            if mount.active_uses.lock().normally_unmounted {
+                return Err(VfsError::NotFound);
+            }
+            let Some((parent, anchor)) = mount.binding() else {
+                break;
+            };
             check.check_domain(parent.domain())?;
             // Location::parent skips the covered object. Validate that
             // object as well as its containing mount's ancestor segment.

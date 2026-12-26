@@ -1,67 +1,112 @@
-//! Platform implementation of the ivshmem shared-backing allocator.
-//!
-//! Link backing must be physically contiguous and guest-mappable, so the
-//! allocator reserves contiguous DMA frames from the platform frame
-//! allocator and hands out the host-physical base plus the permanent
-//! hypervisor virtual view. The frames return to the platform allocator on
-//! release.
+//! Supply ivshmem BAR2 from the canonical ArceOS shared page owner.
 
-use std::sync::Arc;
+use core::{mem::ManuallyDrop, num::NonZeroUsize};
+use std::{format, sync::Arc};
 
-use axdevice::{BackingAllocation, IvshmemError, SharedBackingAllocator};
-use axvm_types::HostPhysAddr;
+use ax_api::modules::{
+    ax_alloc::{PageRequest, UsageKind},
+    ax_mm::{MmError, SharedBuffer},
+    dma_api::CpuMemoryType,
+};
+use ax_memory_addr::PAGE_SIZE_4K;
+use axdevice::{
+    IvshmemError, SharedMemory, SharedMemoryProvider, SharedMemoryRequest, SharedMemoryType,
+};
 
-use super::{HostMemory, default_host};
+struct PlatformSharedMemoryProvider;
 
-const PAGE_SIZE: u64 = 0x1000;
+/// Creates the provider shared by all ivshmem links in this registry.
+pub fn platform_shared_memory_provider() -> Arc<dyn SharedMemoryProvider> {
+    Arc::new(PlatformSharedMemoryProvider)
+}
 
-/// Platform backing allocator over the ArceOS frame allocator.
-pub struct PlatformSharedBackingAllocator;
-
-// SAFETY: the platform frame allocator returns one physically contiguous,
-// page-aligned reservation and `phys_to_virt` provides its permanent writable
-// hypervisor mapping. The move-only token transfers that reservation to the
-// link backing.
-unsafe impl SharedBackingAllocator for PlatformSharedBackingAllocator {
-    fn allocate(&self, size: u64) -> Result<BackingAllocation, IvshmemError> {
-        const OPERATION: &str = "allocate ivshmem link backing";
-        if size == 0 || !size.is_multiple_of(PAGE_SIZE) {
-            return Err(IvshmemError::AllocationFailed {
-                operation: "allocate ivshmem link backing (size must be a non-zero 4 KiB multiple)",
-            });
-        }
-        let num_frames = (size / PAGE_SIZE) as usize;
-        // The platform allocator returns the host-physical base of the
-        // contiguous reservation; phys_to_virt yields its permanent
-        // hypervisor virtual view.
-        let Some(hpa) = default_host().alloc_contiguous_frames(num_frames, PAGE_SIZE as usize)
-        else {
-            return Err(IvshmemError::AllocationFailed {
-                operation: OPERATION,
-            });
+// SAFETY: each answer owns a fresh contiguous run. Both bases and the cache
+// policy come from the same zeroed buffer, held until explicit retirement.
+unsafe impl SharedMemoryProvider for PlatformSharedMemoryProvider {
+    fn acquire(&self, request: SharedMemoryRequest) -> Result<Box<dyn SharedMemory>, IvshmemError> {
+        let invalid = || IvshmemError::InvalidBacking {
+            detail: format!("invalid ivshmem extent {request:?}"),
         };
-        let virt = default_host().phys_to_virt(hpa);
-        // SAFETY: `hpa` and `virt` identify the unique contiguous reservation
-        // just obtained above, whose complete `size` is mapped by the host.
-        Ok(unsafe {
-            BackingAllocation::from_raw_parts(
-                hpa.as_usize() as u64,
-                size,
-                virt.as_usize() as *mut u8,
-            )
-        })
-    }
-
-    unsafe fn release(&self, allocation: BackingAllocation) {
-        // SAFETY: the caller passes the exact token returned by this allocator
-        // after all accesses have ceased, as required by the allocator trait.
-        let hpa = HostPhysAddr::from(allocation.hpa_base() as usize);
-        let num_frames = (allocation.size() / PAGE_SIZE) as usize;
-        default_host().dealloc_contiguous_frames(hpa, num_frames);
+        let size = usize::try_from(request.size()).map_err(|_| invalid())?;
+        let alignment = usize::try_from(request.alignment()).map_err(|_| invalid())?;
+        if !size.is_multiple_of(PAGE_SIZE_4K)
+            || alignment < PAGE_SIZE_4K
+            || !alignment.is_power_of_two()
+        {
+            return Err(invalid());
+        }
+        let len = NonZeroUsize::new(size).ok_or_else(invalid)?;
+        let count = NonZeroUsize::new(size / PAGE_SIZE_4K).ok_or_else(invalid)?;
+        let mut pages = PageRequest::contiguous(count, UsageKind::VirtMem);
+        pages.physical_alignment = alignment;
+        pages.virtual_alignment = alignment;
+        let memory_type = match request.memory_type() {
+            SharedMemoryType::WriteBack => CpuMemoryType::WriteBack,
+            SharedMemoryType::NonCacheable => CpuMemoryType::NonCacheable,
+        };
+        let buffer =
+            SharedBuffer::allocate(pages, len, memory_type).map_err(|error| match error {
+                MmError::Unsupported => IvshmemError::UnsupportedSharedMemory {
+                    detail: "host cannot provide the requested ivshmem cache policy",
+                },
+                MmError::NoMemory => IvshmemError::AllocationFailed {
+                    operation: "allocate ivshmem pages",
+                },
+                _ => IvshmemError::InvalidBacking {
+                    detail: format!("cannot initialize ivshmem backing: {error}"),
+                },
+            })?;
+        let Some(segment) = buffer.contiguous_segment() else {
+            // SAFETY: no address has left this function.
+            unsafe { buffer.release_after_retirement() }.map_err(retirement_error)?;
+            return Err(invalid());
+        };
+        Ok(Box::new(SharedBufferOwner {
+            buffer: ManuallyDrop::new(buffer),
+            hpa: segment.physical_start.as_usize() as u64,
+            cpu: segment.virtual_start.as_usize(),
+        }))
     }
 }
 
-/// Creates the process-wide shared-backing allocator for ivshmem links.
-pub fn platform_shared_backing_allocator() -> Arc<dyn SharedBackingAllocator> {
-    Arc::new(PlatformSharedBackingAllocator)
+fn retirement_error(error: ax_api::modules::ax_mm::MmError) -> IvshmemError {
+    IvshmemError::InvalidBacking {
+        detail: format!("ivshmem retirement failed: {error}"),
+    }
+}
+
+struct SharedBufferOwner {
+    // Dropping a link alone does not invalidate guest translations.
+    buffer: ManuallyDrop<SharedBuffer>,
+    hpa: u64,
+    cpu: usize,
+}
+
+// SAFETY: the two bases describe the same contiguous run. Only retire can
+// release this owner, and no Rust references to guest bytes are exposed.
+unsafe impl SharedMemory for SharedBufferOwner {
+    fn hpa_base(&self) -> u64 {
+        self.hpa
+    }
+
+    fn cpu_virtual_base(&self) -> *mut u8 {
+        self.cpu as *mut u8
+    }
+
+    fn size(&self) -> u64 {
+        self.buffer.mapped_len() as u64
+    }
+
+    fn memory_type(&self) -> SharedMemoryType {
+        match self.buffer.cpu_memory_type() {
+            CpuMemoryType::WriteBack => SharedMemoryType::WriteBack,
+            CpuMemoryType::NonCacheable => SharedMemoryType::NonCacheable,
+        }
+    }
+
+    unsafe fn retire(self: Box<Self>) -> Result<(), IvshmemError> {
+        let buffer = ManuallyDrop::into_inner(self.buffer);
+        // SAFETY: the caller has retired all guest, host and device access.
+        unsafe { buffer.release_after_retirement() }.map_err(retirement_error)
+    }
 }

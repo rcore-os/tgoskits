@@ -5,7 +5,7 @@ use rdrive::probe::{OnProbeError, pci::ProbePci};
 use virtio_drivers::transport::DeviceType;
 use virtio_snd::VirtioSound;
 
-use super::PlatformDeviceAudio;
+use super::{PlatformDeviceAudio, locking::PlatformAudioLocks};
 use crate::{PciIrqRequirement, binding_info_from_pci, virtio::VirtIoHalImpl};
 
 crate::model_register!(
@@ -38,7 +38,7 @@ fn probe_pci(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
     // decoding disabled and restored the assigned ranges. ioremap uses device
     // memory attributes. The platform checked direct and coherent PCI DMA.
     let device = unsafe {
-        VirtioSound::<VirtIoHalImpl>::new_pci(
+        VirtioSound::<VirtIoHalImpl, PlatformAudioLocks>::new_pci(
             config,
             bdf,
             bars,

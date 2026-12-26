@@ -16,6 +16,8 @@ pub mod shm;
 pub use permission::IpcPerm;
 pub(crate) use permission::has_ipc_permission;
 
+pub(crate) const IPC_PRIVATE: i32 = 0;
+
 static IPC_ID: AtomicI32 = AtomicI32::new(0);
 
 pub(crate) fn next_ipc_id() -> i32 {

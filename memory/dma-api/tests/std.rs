@@ -1,8 +1,12 @@
 extern crate alloc;
 
+#[path = "support/host_sync.rs"]
+mod host_sync;
+
 use alloc::{
     alloc::{alloc_zeroed, dealloc},
     boxed::Box,
+    sync::Arc,
     vec,
 };
 use core::{
@@ -13,7 +17,7 @@ use core::{
 };
 
 use dma_api::{
-    DeviceDma, DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDirection,
+    DeviceDma, DmaAddr, DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDirection,
     DmaDomainId, DmaError, DmaMapHandle, DmaOp,
 };
 
@@ -495,4 +499,49 @@ fn dma_api_rejects_mask_alignment_segment_boundary_and_zero_sized_errors() {
         matches!(zero_result, Err(DmaError::ZeroSizedBuffer)),
         "streaming map should reject zero-sized buffers"
     );
+}
+
+/// Backend-owned bounce bytes behind one streaming mapping. Its drop releases
+/// those bytes, so a premature or duplicated release is observable.
+struct Bounce {
+    released: Arc<AtomicUsize>,
+    bytes: Box<[u8; 8]>,
+}
+
+impl Drop for Bounce {
+    fn drop(&mut self) {
+        self.released.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn streaming_handle_keeps_a_foreign_owner_and_returns_it_once() {
+    let released = Arc::new(AtomicUsize::new(0));
+    // The mapping holds a real caller-owned source buffer and real
+    // backend-owned bounce bytes: the record owns exactly the live allocation
+    // its published bounce pointer names.
+    let mut source = [0_u8; 8];
+    let src = NonNull::from_mut(&mut source[0]);
+    let mut bounce = Box::new(Bounce {
+        released: Arc::clone(&released),
+        bytes: Box::new([0_u8; 8]),
+    });
+    let bounce_ptr = NonNull::from_mut(&mut bounce.bytes[0]);
+    let layout = Layout::from_size_align(source.len(), 1).unwrap();
+    let handle = unsafe {
+        DmaMapHandle::new_with_owner(src, DmaAddr::from(0x3000), layout, Some(bounce_ptr), bounce)
+    };
+
+    // A foreign type keeps the mapping and its metadata claimable.
+    let handle = unsafe { handle.into_backend_owner::<u64>() }.unwrap_err();
+    assert_eq!(handle.as_ptr(), src);
+    assert_eq!(handle.dma_addr(), DmaAddr::from(0x3000));
+    assert_eq!(handle.bounce_ptr(), Some(bounce_ptr));
+    assert_eq!(handle.size(), layout.size());
+    assert_eq!(released.load(Ordering::SeqCst), 0);
+
+    let owner = unsafe { handle.into_backend_owner::<Bounce>() }.unwrap();
+    assert_eq!(released.load(Ordering::SeqCst), 0);
+    drop(owner);
+    assert_eq!(released.load(Ordering::SeqCst), 1);
 }

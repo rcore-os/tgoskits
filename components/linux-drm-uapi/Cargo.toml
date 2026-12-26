@@ -1,0 +1,10 @@
+[package]
+name = "linux-drm-uapi"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "no_std definitions for the Linux DRM userspace ABI"
+
+[dependencies]
+bytemuck = { workspace = true, features = ["derive"] }

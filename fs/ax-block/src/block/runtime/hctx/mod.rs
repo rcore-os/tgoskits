@@ -13,6 +13,7 @@ use core::{
     time::Duration,
 };
 
+use dma_api::DeviceDma;
 use rdif_block::{
     BatchSubmitDisposition, BlkError, CompletedRequest, CompletionSink, ControllerEvent,
     HardwareQueue, OwnedRequest, OwnedRequestBatch, QueueInfo, RequestFlags, RequestId, RequestOp,
@@ -53,6 +54,7 @@ pub(super) struct Submission {
 pub(super) struct Hctx {
     id: usize,
     cpu: usize,
+    dma: DeviceDma,
     state: Arc<HctxState>,
     thread: RawSpinLock<Option<Box<dyn BlockThread>>>,
 }
@@ -152,6 +154,9 @@ impl Hctx {
         controller: Arc<dyn ControllerEventPort>,
     ) -> Result<PreparedHctx, HctxStartError> {
         let info = queue.info();
+        // The capability belongs to this exact queue. Payloads are later
+        // narrowed from it, so queue metadata never rebuilds a device scope.
+        let dma = queue.dma().clone();
         if info.limits.max_inflight == 0
             || info.limits.max_submit_batch == 0
             || info.limits.max_submit_batch > info.limits.max_inflight
@@ -194,6 +199,7 @@ impl Hctx {
         let hctx = Arc::new(Self {
             id: info.id,
             cpu,
+            dma,
             state: Arc::clone(&state),
             thread: RawSpinLock::new(None),
         });
@@ -261,6 +267,11 @@ impl Hctx {
 
     pub(super) const fn cpu(&self) -> usize {
         self.cpu
+    }
+
+    /// DMA capability of the queue this context owns.
+    pub(super) fn dma(&self) -> &DeviceDma {
+        &self.dma
     }
 
     pub(super) fn info(&self) -> QueueInfo {

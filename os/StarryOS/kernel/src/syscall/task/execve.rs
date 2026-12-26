@@ -13,6 +13,7 @@ use ax_runtime::hal::cpu::user::UserContext;
 use axfs_ng_vfs::Location;
 use kernel_elf_parser::AuxType;
 use linux_raw_sys::general::{AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW};
+use starry_signal::{SignalInfo, Signo};
 use starry_vm::VmError;
 
 use crate::{
@@ -22,9 +23,45 @@ use crate::{
         MAX_EXEC_ARG_BYTES, MmHandle, load_user_app, new_user_image_builder,
         validate_exec_arg_size, vm_load_string, vm_load_until_nul,
     },
-    sync::{InterruptibleMutexExt, Mutex},
-    task::{TidNumber, future::block_on, zap_thread},
+    sync::Mutex,
+    task::{
+        ForcedSignalDisposition, TidNumber, UserTaskRef, force_current_signal, future::block_on,
+        zap_thread,
+    },
 };
+
+#[cfg(all(test, axtest))]
+scope_local::scope_local! {
+    static FAIL_EXEC_FILE_TABLE_SNAPSHOT: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
+}
+
+#[cfg(all(test, axtest))]
+pub(crate) fn fail_next_exec_file_table_snapshot_for_test() {
+    FAIL_EXEC_FILE_TABLE_SNAPSHOT.with(|armed| {
+        assert!(!armed.swap(true, core::sync::atomic::Ordering::Relaxed));
+    });
+}
+
+/// Mirrors Linux `do_execveat_common` after `point_of_no_return`. The old
+/// image must not resume, even if it had installed a SIGSEGV handler.
+fn irreversible_exec_failure(current: &UserTaskRef, error: StarryError) -> StarryError {
+    // Linux's fatal_signal_pending() checks the thread's private SIGKILL bit.
+    // Process-directed SIGKILL can still be pending only in the shared queue.
+    if !current
+        .as_thread()
+        .signal()
+        .private_pending()
+        .has(Signo::SIGKILL)
+    {
+        force_current_signal(
+            current,
+            SignalInfo::new_kernel(Signo::SIGSEGV),
+            ForcedSignalDisposition::Default,
+        );
+    }
+    error
+}
 
 fn commit_address_space_handoff<OldAddressSpace>(
     publish_new: impl FnOnce() -> OldAddressSpace,
@@ -153,7 +190,7 @@ pub fn sys_execveat(
 /// funnel it plus the raw `argv` / `envp` user pointers here to be loaded once.
 /// `path` is the display name (used for argv0-independent `comm`/`exe_path` and
 /// the loader's shebang handling), not re-resolved against the FS.
-fn do_execve(
+pub(crate) fn do_execve(
     current: &crate::task::UserTaskRef,
     uctx: &mut UserContext,
     loc: Location,
@@ -233,9 +270,20 @@ fn do_execve(
     // pinned now, so the post-teardown commit phase doesn't re-resolve
     // the pathname (the FS could change while siblings are being reaped).
     let mut image_builder = new_user_image_builder()?;
-    let loaded_image = load_user_app(&mut image_builder, loc, &path, &args, &envs, &thr.cred())?;
+    let loaded_image = load_user_app(
+        &mut image_builder,
+        loc,
+        &path,
+        &args,
+        &envs,
+        crate::mm::ExecCredentialContext {
+            credentials: &thr.cred(),
+            no_new_privileges: thr.no_new_privs(),
+        },
+    )?;
     let prepared_image = image_builder.finish(loaded_image)?;
-    let (new_aspace, entry_point, user_stack_base, auxv) = prepared_image.into_parts();
+    let (new_aspace, entry_point, user_stack_base, auxv, prepared_credentials) =
+        prepared_image.into_parts();
 
     // Registration, runtime ownership and process metadata must all be ready
     // before the first sibling is killed, which is already irreversible.
@@ -306,8 +354,43 @@ fn do_execve(
 
     // ----------------------------------------------------------------
     // Phase 2: point of no return — commit all changes.
-    // Nothing below may fail; errors here would leave the process broken.
+    // Any failure from here must use irreversible_exec_failure: the normal
+    // return-to-user path must terminate the task instead of resuming it.
     // ----------------------------------------------------------------
+
+    // Linux takes the exec file-table snapshot at this single point: the
+    // siblings are gone, so the table the new image inherits is exactly the one
+    // present now. A table this task owns alone is already private and copies
+    // nothing; a table still shared with another owner (a `CLONE_FILES` process
+    // outside this thread group) is copied once, here, so the new image sees the
+    // siblings' last CLOEXEC changes and closes. The retired installed owner is
+    // released outside the scope mutation guard through the shared retirement
+    // entry.
+    let replacement = {
+        // Start the allocation probe here, not before the loader: only the
+        // first allocation of the real file-table snapshot should fail.
+        #[cfg(all(test, axtest))]
+        let probe = FAIL_EXEC_FILE_TABLE_SNAPSHOT
+            .with(|armed| armed.swap(false, core::sync::atomic::Ordering::Relaxed))
+            .then(|| ax_std::os::arceos::task::thread::ThreadAllocationProbe::fail_at(0).unwrap());
+        let result = crate::file::prepare_private_file_table(None);
+        #[cfg(all(test, axtest))]
+        if let Some(probe) = probe {
+            assert_eq!(
+                probe.attempts(),
+                1,
+                "exec snapshot allocation was not reached"
+            );
+        }
+        result
+    };
+    if let Some(replacement) = replacement.map_err(|error| {
+        warn!("execve: private file table snapshot failed: {error:?}");
+        irreversible_exec_failure(curr, error)
+    })? && let Some(retired) = crate::file::replace_current_file_table(thr, replacement)
+    {
+        crate::file::retire_file_table_scope(retired);
+    }
 
     // de_thread leader transfer (non-leader caller only).
     //
@@ -343,6 +426,15 @@ fn do_execve(
     // Shared robust locks must report owner death before that mapping is lost.
     crate::task::release_robust_futexes(curr);
 
+    // Revoke inspection and parent-death policy before publishing the new
+    // image or credential. All fallible preparation and sibling teardown ended.
+    if !prepared_credentials.dumpable {
+        proc_data.set_dumpable(0);
+    }
+    if prepared_credentials.clear_parent_death_signal {
+        thr.set_pdeathsig(0);
+    }
+
     // Publish only this process's new MM. CLONE_VM peers keep their owner.
     commit_address_space_handoff(
         || proc_data.stage_memory_replacement(prepared_memory),
@@ -350,14 +442,11 @@ fn do_execve(
         |old_memory| old_memory.retire(),
     );
 
-    // PR_SET_KEEPCAPS is deliberately not inherited by a new executable
-    // image. Do this only after crossing the point of no return so a failed
-    // exec leaves the caller's credential state untouched.
-    let old_cred = thr.cred();
-    if old_cred.keep_capabilities() {
-        let mut new_cred = (*old_cred).clone();
-        new_cred.set_keep_capabilities(false);
-        thr.set_cred(new_cred);
+    // Publish the already prepared, namespace-scoped credential only after
+    // the executable image is committed. Failed exec retains the old snapshot.
+    thr.set_cred_single(prepared_credentials.credentials);
+    if prepared_credentials.dumpable {
+        proc_data.set_dumpable(1);
     }
 
     curr.set_name(&new_name);
@@ -395,26 +484,12 @@ fn do_execve(
     thr.set_clear_child_tid(0);
     thr.clear_rseq_state();
 
-    // Scan after sibling teardown so their final CLOEXEC changes are visible.
-    // As in Linux do_close_on_exec, detach one owner under the table lock and
-    // perform filp_close-equivalent callbacks after unlocking. No temporary
-    // Vec allocation or last descriptor drop occurs under the table guard.
-    let fd_table_owner = crate::file::current_fd_table();
-    let mut cursor = 0;
-    loop {
-        let closing = {
-            let mut table = fd_table_owner.write();
-            let next = table
-                .ids()
-                .find(|fd| *fd >= cursor && table.get(*fd).is_some_and(|entry| entry.cloexec));
-            next.and_then(|fd| table.remove(fd).map(|descriptor| (fd, descriptor)))
-        };
-        let Some((fd, descriptor)) = closing else {
-            break;
-        };
-        cursor = fd + 1;
-        crate::file::release_locks_on_close(descriptor);
-    }
+    // Close every close-on-exec descriptor on the final private table through
+    // the shared range operation. It walks installed bits with a cursor from
+    // the table bitmap, detaches one descriptor under each short write guard,
+    // and runs the filp_close-equivalent callbacks after unlocking, so no
+    // allocation or descriptor destruction happens under the table guard.
+    crate::file::close_cloexec_descriptors(&crate::file::current_fd_table());
 
     // Reset every user-visible register to a fresh-process state, not
     // just IP/SP. Linux's `start_thread()` clears all GP registers,

@@ -582,12 +582,12 @@ impl TransportOps for StreamTransport {
             if count == 0 {
                 Err(NetError::WouldBlock)
             } else {
-                if chan.peer_receive_credentials.load(Ordering::Acquire)
-                    && let Some(credentials) = options.sender_credentials.clone()
-                {
-                    options
-                        .cmsg
-                        .push(Box::new(crate::SocketCmsg::Credentials(credentials)));
+                if let Some(credentials) = options.sender_credentials.as_ref().and_then(|sender| {
+                    sender.for_peer(chan.peer_receive_credentials.load(Ordering::Acquire))
+                }) {
+                    options.cmsg.push(Box::new(crate::SocketCmsg::Credentials(
+                        credentials.clone(),
+                    )));
                 }
                 let cmsg = core::mem::take(&mut options.cmsg);
                 if !cmsg.is_empty() {
@@ -610,6 +610,18 @@ impl TransportOps for StreamTransport {
             unsafe { poll.wake(IoEvents::IN) };
         }
         result
+    }
+
+    fn recv_available(&self) -> NetResult<usize> {
+        if self.is_listening() {
+            return Err(NetError::InvalidInput);
+        }
+        Ok(self
+            .endpoint
+            .lock()
+            .as_ref()
+            .and_then(|endpoint| endpoint.channel.as_ref())
+            .map_or(0, |channel| channel.rx.occupied_len()))
     }
 
     fn try_recv(&self, mut dst: impl Write, options: &mut RecvOptions) -> NetResult<usize> {

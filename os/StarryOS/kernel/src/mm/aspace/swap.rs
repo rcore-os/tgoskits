@@ -7,7 +7,7 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use ax_memory_addr::{PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
+use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
 use ax_runtime::hal::{mem::phys_to_virt, trap::PageFaultFlags};
 
 use super::{
@@ -20,6 +20,124 @@ static STORED_BYTES: AtomicUsize = AtomicUsize::new(0);
 static PAGE_INS: AtomicUsize = AtomicUsize::new(0);
 static PAGE_OUTS: AtomicUsize = AtomicUsize::new(0);
 const MAX_COMPRESSED_BYTES: usize = PAGE_SIZE_4K / 2;
+pub(super) const RECENT_FAULT_WINDOW_CAPACITY: usize = 32;
+/// Number of background scan visits a recently faulted anonymous page survives
+/// before cooling down and regaining automatic reclaim eligibility.
+pub(super) const RECENT_FAULT_PROTECTION_PASSES: u8 = 1;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RecentFaultEntry {
+    va: VirtAddr,
+    remaining_passes: u8,
+}
+
+impl RecentFaultEntry {
+    const EMPTY: Self = Self {
+        va: VirtAddr::from_usize(0),
+        remaining_passes: 0,
+    };
+}
+
+/// Fixed-capacity LRU window of recently faulted-in anonymous base pages.
+///
+/// Direct reclaim respects active entries without aging them so multi-page
+/// instructions and syscalls cannot livelock by evicting their own working set.
+/// Background reclaim ages visited entries along the existing scan cursor so
+/// cooled pages return to automatic reclaim candidacy after a finite lifetime.
+#[derive(Clone, Debug)]
+pub(super) struct RecentFaultWindow {
+    entries: [RecentFaultEntry; RECENT_FAULT_WINDOW_CAPACITY],
+    len: usize,
+}
+
+impl RecentFaultWindow {
+    pub(super) const fn new() -> Self {
+        Self {
+            entries: [RecentFaultEntry::EMPTY; RECENT_FAULT_WINDOW_CAPACITY],
+            len: 0,
+        }
+    }
+
+    pub(super) fn record(&mut self, address: VirtAddr) {
+        let page = address.align_down_4k();
+        if let Some(pos) = self.entries[..self.len]
+            .iter()
+            .position(|entry| entry.va == page)
+        {
+            self.entries[pos].remaining_passes = RECENT_FAULT_PROTECTION_PASSES;
+            self.entries[pos..self.len].rotate_left(1);
+            return;
+        }
+        let fresh = RecentFaultEntry {
+            va: page,
+            remaining_passes: RECENT_FAULT_PROTECTION_PASSES,
+        };
+        if self.len < RECENT_FAULT_WINDOW_CAPACITY {
+            self.entries[self.len] = fresh;
+            self.len += 1;
+        } else {
+            self.entries.copy_within(1.., 0);
+            self.entries[RECENT_FAULT_WINDOW_CAPACITY - 1] = fresh;
+        }
+    }
+
+    pub(super) fn is_protected(&self, address: VirtAddr) -> bool {
+        let page = address.align_down_4k();
+        self.entries[..self.len]
+            .iter()
+            .any(|entry| entry.va == page && entry.remaining_passes > 0)
+    }
+
+    /// Advances background aging for `address` during a cursor visit.
+    ///
+    /// Returns `true` if the page is still within its grace lifetime and should
+    /// be skipped on this pass; when the remaining grace reaches zero the entry
+    /// is retired so the next background pass can reclaim it if still cold.
+    pub(super) fn age_visit(&mut self, address: VirtAddr) -> bool {
+        let page = address.align_down_4k();
+        let Some(pos) = self.entries[..self.len]
+            .iter()
+            .position(|entry| entry.va == page)
+        else {
+            return false;
+        };
+        let remaining = self.entries[pos].remaining_passes;
+        if remaining == 0 {
+            self.remove_at(pos);
+            return false;
+        }
+        let next = remaining - 1;
+        if next == 0 {
+            self.remove_at(pos);
+        } else {
+            self.entries[pos].remaining_passes = next;
+        }
+        true
+    }
+
+    fn remove_at(&mut self, pos: usize) {
+        if pos + 1 < self.len {
+            self.entries.copy_within((pos + 1)..self.len, pos);
+        }
+        self.len -= 1;
+    }
+
+    pub(super) fn remove_range(&mut self, range: VirtAddrRange) {
+        let mut write = 0;
+        for read in 0..self.len {
+            let entry = self.entries[read];
+            if !range.contains(entry.va) {
+                self.entries[write] = entry;
+                write += 1;
+            }
+        }
+        self.len = write;
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.len = 0;
+    }
+}
 
 fn available_swap_bytes(total_ram: usize, stored_pages: usize, stored_bytes: usize) -> usize {
     let pages = (total_ram / 2 / PAGE_SIZE_4K).saturating_sub(stored_pages);
@@ -134,13 +252,25 @@ impl AddrSpace {
     }
 
     pub(super) fn forget_swap_range(&mut self, range: VirtAddrRange) {
+        self.recent_fault_pages.remove_range(range);
         while let Some((&address, _)) = self.swapped_pages.range(range.start..range.end).next() {
             self.swapped_pages.remove(&address);
         }
     }
 
+    pub(super) fn record_recent_fault_page(&mut self, address: VirtAddr) {
+        let key = MappingSlotKey {
+            space_id: self.id,
+            va: address.align_down_4k(),
+        };
+        if matches!(self.is_swap_candidate(key), Ok(true)) {
+            self.recent_fault_pages.record(key.va);
+        }
+    }
+
     pub(super) fn finish_swap_in(&mut self, address: VirtAddr) {
         if self.swapped_pages.remove(&address).is_some() {
+            self.record_recent_fault_page(address);
             PAGE_INS.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -160,16 +290,38 @@ impl AddrSpace {
     }
 
     /// Scan a bounded number of resident slots, resuming after the last visit.
-    /// This first backend skips shared, pinned, huge, locked and file pages.
+    /// Background reclaim ages recently faulted working-set entries along the
+    /// scan cursor so cooled anonymous pages regain reclaim eligibility.
     pub(crate) fn swap_out_batch(&mut self, scan_limit: usize) -> StarryResult<usize> {
-        let scan_limit = scan_limit.min(SwapPage::available_pages());
-        if scan_limit == 0 {
+        self.swap_out_batch_with_limits(scan_limit, scan_limit, None)
+    }
+
+    /// Scan up to `scan_limit` resident slots and evict at most `reclaim_limit`
+    /// cold anonymous pages.
+    ///
+    /// Direct reclaim (`exclude_va = Some(fault_page)`) protects `fault_page`
+    /// and the short-term recent-fault working set without aging it away.
+    /// Background reclaim (`exclude_va = None`) ages visited recent-fault
+    /// entries so cooled pages re-enter automatic reclaim on the next pass.
+    pub(crate) fn swap_out_batch_with_limits(
+        &mut self,
+        scan_limit: usize,
+        reclaim_limit: usize,
+        exclude_va: Option<VirtAddr>,
+    ) -> StarryResult<usize> {
+        let reclaim_limit = reclaim_limit.min(SwapPage::available_pages());
+        if scan_limit == 0 || reclaim_limit == 0 {
             return Ok(0);
         }
+        let exclude_page = exclude_va.map(MemoryAddr::align_down_4k);
+        let age_recent_window = exclude_page.is_none();
         let mut keys = Vec::new();
-        keys.try_reserve(scan_limit)
+        keys.try_reserve(reclaim_limit.min(scan_limit))
             .map_err(|_| StarryError::NoMemory)?;
         for _ in 0..scan_limit {
+            if keys.len() >= reclaim_limit {
+                break;
+            }
             let next = match self.swap_scan_cursor {
                 Some(after) => self
                     .mapping_slots
@@ -185,14 +337,31 @@ impl AddrSpace {
                 break;
             };
             self.swap_scan_cursor = Some(key);
+            if !self.is_swap_candidate(key)? {
+                continue;
+            }
+            if exclude_page == Some(key.va) {
+                continue;
+            }
+            let protected = if age_recent_window {
+                self.recent_fault_pages.age_visit(key.va)
+            } else {
+                self.recent_fault_pages.is_protected(key.va)
+            };
+            if protected {
+                continue;
+            }
             keys.push(key);
+        }
+        if keys.is_empty() {
+            return Ok(0);
         }
         self.swap_out_pages(&keys)
     }
 
-    fn swap_candidate(&self, key: MappingSlotKey) -> StarryResult<Option<Arc<super::PageObject>>> {
+    fn is_swap_candidate(&self, key: MappingSlotKey) -> StarryResult<bool> {
         let Some(slot) = self.mapping_slots.get(&key) else {
-            return Ok(None);
+            return Ok(false);
         };
         if slot.page_order != PageOrder::BASE
             || slot.resident_kind() != Some(RssKind::Anon)
@@ -201,15 +370,19 @@ impl AddrSpace {
             || !slot.page.frame().is_exclusive_base_allocation()
             || Arc::strong_count(&slot.page) != 1
         {
-            return Ok(None);
+            return Ok(false);
         }
         let Some(entry) = self.vma_root.lookup_entry(key.va) else {
             return Err(StarryError::BadState);
         };
-        if entry.snapshot().lock_mode.is_locked() || !entry.operation().is_private_anonymous() {
+        Ok(!entry.snapshot().lock_mode.is_locked() && entry.operation().is_private_anonymous())
+    }
+
+    fn swap_candidate(&self, key: MappingSlotKey) -> StarryResult<Option<Arc<super::PageObject>>> {
+        if !self.is_swap_candidate(key)? {
             return Ok(None);
         }
-        Ok(Some(slot.page.clone()))
+        Ok(self.mapping_slots.get(&key).map(|slot| slot.page.clone()))
     }
 
     fn swap_out_pages(&mut self, keys: &[MappingSlotKey]) -> StarryResult<usize> {
@@ -321,6 +494,12 @@ impl AddrSpace {
             range.end
         };
         self.swap_out_pages(&keys)?;
+        if let Some(covered) = VirtAddrRange::try_from_start_size(
+            range.start,
+            cursor.as_usize().saturating_sub(range.start.as_usize()),
+        ) {
+            self.recent_fault_pages.remove_range(covered);
+        }
         Ok(cursor)
     }
 }
@@ -627,5 +806,89 @@ mod tests {
             space.mutation_gate.clear_repair();
             space.reset_uninstalled_for_loader().unwrap();
         }
+    }
+}
+
+#[cfg(all(test, not(axtest)))]
+mod unit_tests {
+    use ax_memory_addr::{PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
+
+    use super::{
+        RECENT_FAULT_PROTECTION_PASSES, RECENT_FAULT_WINDOW_CAPACITY, RecentFaultWindow,
+    };
+
+    #[test]
+    fn recent_fault_window_tracks_lru_and_evicts_oldest() {
+        let base = VirtAddr::from(0x1000_0000usize);
+        let mut window = RecentFaultWindow::new();
+
+        for i in 0..RECENT_FAULT_WINDOW_CAPACITY {
+            // Unaligned addresses must normalize to their base page.
+            window.record(base + i * PAGE_SIZE_4K + 0x123);
+        }
+        assert!(window.is_protected(base));
+        assert!(window.is_protected(base + (RECENT_FAULT_WINDOW_CAPACITY - 1) * PAGE_SIZE_4K));
+
+        // Re-recording the oldest page promotes it to MRU so page 1 is evicted next.
+        window.record(base + 0x77);
+        window.record(base + RECENT_FAULT_WINDOW_CAPACITY * PAGE_SIZE_4K);
+        assert!(window.is_protected(base));
+        assert!(!window.is_protected(base + PAGE_SIZE_4K));
+        assert!(window.is_protected(base + RECENT_FAULT_WINDOW_CAPACITY * PAGE_SIZE_4K));
+    }
+
+    #[test]
+    fn recent_fault_window_ages_out_after_grace_passes_and_refreshes_on_refault() {
+        let base = VirtAddr::from(0x1800_0000usize);
+        let p0 = base;
+        let p1 = base + PAGE_SIZE_4K;
+        let mut window = RecentFaultWindow::new();
+
+        window.record(p0);
+        window.record(p1);
+        assert!(window.is_protected(p0));
+        assert!(window.is_protected(p1));
+
+        // Direct reclaim checks do not consume the grace lifetime.
+        for _ in 0..4 {
+            assert!(window.is_protected(p0));
+        }
+
+        // Background visits protect the page for RECENT_FAULT_PROTECTION_PASSES
+        // and then retire it so the next background pass can reclaim it.
+        for _ in 0..RECENT_FAULT_PROTECTION_PASSES {
+            assert!(window.age_visit(p0));
+            assert!(window.age_visit(p1));
+        }
+        assert!(!window.is_protected(p0));
+        assert!(!window.is_protected(p1));
+
+        // Re-recording p0 restores full grace, while cold p1 stays reclaimable.
+        window.record(p0);
+        assert!(window.age_visit(p0));
+        assert!(!window.age_visit(p1));
+        // Once p0 finishes its renewed grace pass, it becomes reclaimable too.
+        assert!(!window.age_visit(p0));
+    }
+
+    #[test]
+    fn recent_fault_window_removes_ranges_and_clears() {
+        let base = VirtAddr::from(0x2000_0000usize);
+        let mut window = RecentFaultWindow::new();
+        for i in 0..6 {
+            window.record(base + i * PAGE_SIZE_4K);
+        }
+        let remove = VirtAddrRange::from_start_size(base + PAGE_SIZE_4K, 3 * PAGE_SIZE_4K);
+        window.remove_range(remove);
+        assert!(window.is_protected(base));
+        assert!(!window.is_protected(base + PAGE_SIZE_4K));
+        assert!(!window.is_protected(base + 2 * PAGE_SIZE_4K));
+        assert!(!window.is_protected(base + 3 * PAGE_SIZE_4K));
+        assert!(window.is_protected(base + 4 * PAGE_SIZE_4K));
+        assert!(window.is_protected(base + 5 * PAGE_SIZE_4K));
+
+        window.clear();
+        assert!(!window.is_protected(base));
+        assert!(!window.is_protected(base + 5 * PAGE_SIZE_4K));
     }
 }

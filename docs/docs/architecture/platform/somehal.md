@@ -27,7 +27,7 @@ pub mod setup;
 #[cfg(target_arch = "...")]
 pub mod arch; // 按目标架构条件编译
 
-pub use boot_console::{ConsoleDeviceIdError, device_id as console_device_id};
+pub use boot_console::{ConsoleDeviceIdError, ConsoleSelection, device_id as console_device_id};
 pub use page_table_generic::{PagingError, PagingResult};
 pub use platform::platform_name;
 pub use setup::KernelOp;
@@ -194,8 +194,8 @@ pub trait PlatOp {
 
 `platforms/somehal/src/boot_console.rs` 的 `device_id()` 按以下顺序解析硬件 console：
 
-1. **bootargs**：解析 `console=ttyS<n>`、`console=ttyAMA<n>`、`console=tty<n>`、`console=ttynull`。最后一个**硬件** serial 胜出；纯 tty 配置返回 `NoHardwareDevice`。
-2. **ACPI SPCR**：通过 `rdrive::acpi_spcr_console_device_id()`，仅 serial index 0。
+1. **bootargs**：解析 `console=ttyS<n>`、`console=ttyAMA<n>`、`console=tty<n>`、`console=ttynull`。只读取独立 `--` 之前的参数，最后一个硬件选择生效。`ttyS<n>` 保留编号，由运行时按注册表精确匹配；纯 tty 配置返回 `NoHardwareDevice`。
+2. **ACPI SPCR**：通过 `rdrive::acpi_spcr_console_device_id()`，未指定控制台时优先使用，显式 `ttyAMA0` 无别名时也可使用。
 3. **FDT stdout-path**：读 `/chosen/stdout-path` 或 `linux,stdout-path`，并解析 alias。
 
 该模块的测试用于验证控制台解析与选择规则；质量取决于能否识别选择错误，不以输入组合或用例数量衡量。

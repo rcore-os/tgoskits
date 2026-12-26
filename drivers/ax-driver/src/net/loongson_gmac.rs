@@ -1089,10 +1089,7 @@ impl IRxQueue for GmacRxQueue {
                 inner.rx_errors,
                 inner.regs.dma.read(DMA_STATUS),
             );
-            return Some(RxCompletion {
-                buffer,
-                packet_len: 0,
-            });
+            return Some(RxCompletion::from_cpu(buffer, 0));
         }
 
         let len = desc.rx_length().min(buffer.capacity());
@@ -1111,10 +1108,7 @@ impl IRxQueue for GmacRxQueue {
                 inner.regs.dma.read(DMA_STATUS),
             );
         }
-        Some(RxCompletion {
-            buffer,
-            packet_len: len,
-        })
+        Some(RxCompletion::from_cpu(buffer, len))
     }
 }
 

@@ -32,7 +32,7 @@ pub fn sys_pipe2(
 
     let cloexec = flags.contains(PipeFlags::CLOEXEC);
     let cred = current.as_thread().cred();
-    let (read_end, write_end) = Pipe::new_owned((cred.fsuid, cred.fsgid));
+    let (read_end, write_end) = Pipe::new_owned((cred.fsuid, cred.fsgid))?;
     if flags.contains(PipeFlags::NONBLOCK) {
         read_end.set_nonblocking(true)?;
         write_end.set_nonblocking(true)?;

@@ -202,6 +202,15 @@ impl DirNode {
     /// observed before this clear and recreate parent/child reference cycles.
     /// A mount anchor retains its ordered shadow in the name cache.
     pub fn clear_cached_entries(&self) {
+        for entry in self.take_cached_entries() {
+            if let Ok(dir) = entry.as_dir() {
+                dir.clear_cached_entries();
+            }
+        }
+    }
+
+    /// Retire one generation without dropping descendant owners under the cache lock.
+    pub(crate) fn take_cached_entries(&self) -> impl Iterator<Item = DirEntry> + use<> {
         let (children, transient_mounts, identities) = {
             let mut cache = self.cache.lock();
             cache.generation = cache.generation.wrapping_add(1);
@@ -218,20 +227,18 @@ impl DirNode {
                     .collect::<alloc::vec::Vec<_>>(),
             )
         };
-        drop(transient_mounts);
-        let weak_only = identities
+        let mut retired: alloc::vec::Vec<_> = identities
             .into_iter()
             .filter_map(|weak| weak.upgrade())
             .filter(|child| {
                 !children
                     .get(child.name().as_ref())
                     .is_some_and(|entry| entry.ptr_eq(child))
-            });
-        for child in weak_only.chain(children.values().cloned()) {
-            if let Ok(dir) = child.as_dir() {
-                dir.clear_cached_entries();
-            }
-        }
+            })
+            .collect();
+        retired.extend(children.into_values());
+        retired.extend(transient_mounts.into_iter().map(|(_, shadow)| shadow));
+        retired.into_iter()
     }
 }
 

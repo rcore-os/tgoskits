@@ -2,7 +2,8 @@ use alloc::sync::Arc;
 
 use axfs_backends::memory;
 use axfs_ng_vfs::{
-    CreateAttr, CreateSpec, Location, Mountpoint, NodePermission, UnmountKind, VfsError,
+    CreateAttr, CreateSpec, DetachedMount, Location, MountOptions, Mountpoint, NodePermission,
+    UnmountKind, VfsError,
 };
 
 fn directory(parent: &Location, name: &str) -> Location {
@@ -21,6 +22,14 @@ fn mounted_tree() -> (Location, Arc<Mountpoint>) {
         .mount(&memory::tmpfs())
         .expect("mount tmpfs");
     (root, mounted)
+}
+
+fn mounted_handle_tree() -> (Location, DetachedMount) {
+    let root = Mountpoint::new_root(&memory::tmpfs()).root_location();
+    let target = directory(&root, "mnt");
+    let mount = DetachedMount::new(&memory::tmpfs(), "tmpfs", MountOptions::default());
+    mount.attach(&target).expect("attach anonymous tmpfs");
+    (root, mount)
 }
 
 #[axtest::axtest]
@@ -118,7 +127,8 @@ fn admitted_unmount_rejects_new_child_mount() {
 
 #[axtest::axtest]
 fn active_use_revalidates_normal_unmount_and_rejects_late_admission() {
-    let (_root, mount) = mounted_tree();
+    let (_root, handle) = mounted_handle_tree();
+    let mount = handle.root_location().mountpoint().clone();
     let location = mount.location().unwrap();
     let plan = mount.plan_unmount(UnmountKind::Normal).unwrap();
     let active = mount.acquire_use().unwrap();
@@ -134,27 +144,24 @@ fn active_use_revalidates_normal_unmount_and_rejects_late_admission() {
     drop(active);
     mount.root_location().unmount().unwrap();
     assert!(matches!(mount.acquire_use(), Err(VfsError::NotFound)));
-    assert_eq!(
-        mount.attach_detached(&location),
-        Err(VfsError::InvalidInput)
-    );
+    assert_eq!(handle.attach(&location), Err(VfsError::InvalidInput));
 }
 
 #[axtest::axtest]
-fn active_use_survives_lazy_detach_and_reattachment() {
-    let (_root, mount) = mounted_tree();
+fn active_use_survives_lazy_detach_without_reusing_anonymous_handle() {
+    let (_root, handle) = mounted_handle_tree();
+    let mount = handle.root_location().mountpoint().clone();
     let location = mount.location().unwrap();
     let active = mount.acquire_use().unwrap();
     mount.detach().unwrap();
     let detached_use = mount.acquire_use().unwrap();
-    mount.attach_detached(&location).unwrap();
+    assert_eq!(handle.attach(&location), Err(VfsError::InvalidInput));
     assert!(matches!(
         mount.plan_unmount(UnmountKind::Normal),
-        Err(VfsError::ResourceBusy)
+        Err(VfsError::InvalidInput)
     ));
     drop(detached_use);
     drop(active);
-    mount.root_location().unmount().unwrap();
 }
 
 #[axtest::axtest]

@@ -17,6 +17,7 @@ fn buffered_checks(text: &str) -> Checks {
         prefix: None,
         require_newline: false,
         active_failures: Vec::new(),
+        cleaning_up: false,
     }
 }
 
@@ -76,6 +77,7 @@ fn serial_checks_preserve_commands_and_monitor_failures_after_completion() {
         &[r"(?i)\bPANIC\b".into()],
         Arc::new(AtomicBool::new(false)),
         Duration::from_secs(2),
+        None,
         io::sink(),
     )
     .unwrap();
@@ -123,6 +125,7 @@ fn serial_result_after_a_prefix_is_not_discarded_before_sending() {
         &[],
         Arc::new(AtomicBool::new(false)),
         Duration::from_secs(2),
+        None,
         io::sink(),
     )
     .unwrap();
@@ -174,6 +177,7 @@ fn finish_drains_queued_serial_errors_after_the_last_check() {
         &["PANIC:".into()],
         Arc::new(AtomicBool::new(false)),
         Duration::from_secs(2),
+        None,
         io::sink(),
     )
     .unwrap();
@@ -219,6 +223,7 @@ fn serial_step_failure_wins_over_a_success_in_the_same_output() {
         &[],
         Arc::new(AtomicBool::new(false)),
         Duration::from_secs(2),
+        None,
         io::sink(),
     )
     .unwrap();
@@ -285,6 +290,7 @@ fn failure_only_command_observes_errors_until_its_completion_prompt() {
             &[],
             Arc::new(AtomicBool::new(false)),
             Duration::from_secs(2),
+            None,
             io::sink(),
         )
         .unwrap();

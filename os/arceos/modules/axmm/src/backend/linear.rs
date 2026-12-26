@@ -4,6 +4,17 @@ use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, PhysAddr, VirtAddr};
 use super::Backend;
 use crate::tlb::TlbGather;
 
+/// Descriptor sizes a linear mapping may install.
+#[derive(Clone, Copy)]
+pub(crate) enum LinearLeafPolicy {
+    /// Base-page leaves only, as the mutable linear backend requires.
+    BasePages,
+    /// Block descriptors up to the architecture's block level.
+    ArchitectureBlocks,
+    /// Block descriptors no larger than the given size.
+    MaxLeaf(usize),
+}
+
 impl Backend {
     /// Creates a new linear mapping backend.
     pub fn new_linear(start_vaddr: VirtAddr, start_paddr: PhysAddr) -> Self {
@@ -12,9 +23,14 @@ impl Backend {
         }
     }
 
-    pub(crate) fn new_boot_linear(start_vaddr: VirtAddr, start_paddr: PhysAddr) -> Self {
+    pub(crate) fn new_boot_linear(
+        start_vaddr: VirtAddr,
+        start_paddr: PhysAddr,
+        max_leaf_size: Option<usize>,
+    ) -> Self {
         Self::BootLinear {
             pa_to_va_delta: pa_to_va_delta(start_vaddr, start_paddr),
+            max_leaf_size,
         }
     }
 
@@ -25,7 +41,7 @@ impl Backend {
         flags: MappingFlags,
         pt: &mut PageTable,
         pa_to_va_delta: i128,
-        allow_huge: bool,
+        leaf_policy: LinearLeafPolicy,
     ) -> bool {
         let Some((end, start_paddr, end_paddr)) =
             linear_paddr(start, pa_to_va_delta).and_then(|start_paddr| {
@@ -42,8 +58,18 @@ impl Backend {
             "map_linear: [{:#x}, {:#x}) -> [{:#x}, {:#x}) {:?}",
             start, end, start_paddr, end_paddr, flags
         );
-        pt.map_linear_pages(start, start_paddr, size, flags, allow_huge)
-            .is_ok()
+        let mapping = match leaf_policy {
+            LinearLeafPolicy::BasePages => {
+                pt.map_linear_pages(start, start_paddr, size, flags, false)
+            }
+            LinearLeafPolicy::ArchitectureBlocks => {
+                pt.map_linear_pages(start, start_paddr, size, flags, true)
+            }
+            LinearLeafPolicy::MaxLeaf(max_leaf_size) => {
+                pt.map_linear_pages_with_leaf_limit(start, start_paddr, size, flags, max_leaf_size)
+            }
+        };
+        mapping.is_ok()
     }
 
     pub(crate) fn unmap_linear(

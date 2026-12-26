@@ -29,7 +29,7 @@ flowchart LR
     reusableCrates["ReusableCrates: components/*"]
     platformLayer["PlatformLayer: axplat-* + platforms/*"]
     requiredModules["RuntimeBaseline: ax-runtime ax-hal ax-log ax-task ax-sync ax-alloc + ax-driver/serial"]
-    optionalModules["OptionalFeatures: ax-mm ax-gpu ax-fs-ng ax-net ax-input ax-ipi"]
+    optionalModules["OptionalFeatures: ax-mm ax-graphics ax-fs-ng ax-net ax-input ax-ipi"]
     publicApi["PublicApi: ax-runtime ax-api ax-posix-api"]
     userLib["UserLib: ax-std ax-libc"]
     appsAndTests["AppsAndTests: apps/arceos/* + test-suit/arceos/*"]
@@ -81,7 +81,7 @@ ArceOS 的内建运行时模块位于 `os/arceos/modules/`，而分配器、任�
 
 ### 内建模块与共享 crate
 
-`os/arceos/modules/` 中的模块直接参与 ArceOS 运行时装配，其中 `ax-mm`、`ax-gpu`、`ax-display`、`ax-input` 和 `ax-ipi` 由 feature 或上层 crate 选择；`ax-hal`、`ax-log`、`ax-runtime` 和 `ax-sync` 构成固定的运行时结构。共享 crate 则由 `ax-runtime` 按 feature 引入，并可被其他系统直接依赖。
+`os/arceos/modules/` 中的模块直接参与 ArceOS 运行时装配，其中 `ax-mm`、`ax-graphics`、`ax-display`、`ax-input` 和 `ax-ipi` 由 feature 或上层 crate 选择；`ax-hal`、`ax-log`、`ax-runtime` 和 `ax-sync` 构成固定的运行时结构。共享 crate 则由 `ax-runtime` 按 feature 引入，并可被其他系统直接依赖。
 
 | 内建模块 | 目录 | feature 边界 | 作用 |
 | --- | --- | --- | --- |
@@ -90,8 +90,8 @@ ArceOS 的内建运行时模块位于 `os/arceos/modules/`，而分配器、任�
 | `ax-log` | `modules/axlog` | 运行时基线 | 多级日志与格式化输出 |
 | `ax-sync` | `modules/axsync` | 运行时基线 | mutex 等同步原语 |
 | `ax-mm` | `modules/axmm` | `paging` | 地址空间、页表与映射后端 |
-| `ax-gpu` | `modules/axgpu` | `display`（运行时） | GPU 设备与资源运行时 |
-| `ax-display` | `modules/axdisplay` | `display`（API 层） | 基于 `ax-gpu` 的显示访问 |
+| `ax-graphics` | `modules/axgraphics` | `display`（运行时） | GPU 设备与资源运行时 |
+| `ax-display` | `modules/axdisplay` | `display`（API 层） | 基于 `ax-graphics` 的显示访问 |
 | `ax-input` | `modules/axinput` | `input` | 输入设备管理与事件分发 |
 | `ax-ipi` | `modules/axipi` | `ipi` / `wake-ipi` | 处理器间中断管理 |
 
@@ -102,7 +102,8 @@ ArceOS 的内建运行时模块位于 `os/arceos/modules/`，而分配器、任�
 | `ax-alloc` | `memory/ax-alloc` | 运行时基线 | 全局堆分配与 DMA 相关地址转换 |
 | `ax-task` | `components/ax-task` | 运行时基线；`smp` | OS 无关调度、线程句柄、等待队列、timer/PI/task-work |
 | `ax-driver` | `drivers/ax-driver` | `serial` 基线；`block`、`gpu`、`net`、`input`、`rtc`、`vsock` | 设备探测与驱动初始化 |
-| `ax-fs-ng` | `fs/ax-fs-ng` | `fs`；`ext4fs` / `fatfs` | 文件系统、页缓存与块设备运行时 |
+| `ax-fs-ng` | `fs/ax-fs-ng` | `fs` | 文件访问、页缓存和根卷选择 |
+| `axfs-backends` | `fs/axfs-backends` | `fs`、`ext4fs`、`fatfs` | 内存文件系统以及 `rsext4` 和 `starry-fatfs` 的 VFS 适配 |
 | `axfs-ng-vfs` | `fs/axfs-ng-vfs` | `fs` | VFS 节点、目录项与挂载拓扑 |
 | `ax-net` | `net/ax-net` | `net`；`vsock` | 统一网络栈与 socket 抽象 |
 
@@ -121,7 +122,7 @@ flowchart TD
     runtimeGate["ax-runtime: 根据 feature 选择模块"]
     memPath["MemoryPath: paging -> ax-mm; ax-alloc is runtime baseline"]
     taskPath["TaskPath: baseline task/sync; optional smp and scheduler policy"]
-    ioPath["IoPath: fs net display input -> ax-driver + ax-fs-ng ax-net ax-gpu ax-input"]
+    ioPath["IoPath: fs net display input -> ax-driver + ax-fs-ng ax-net ax-graphics ax-input"]
     platformInit["PlatformInit: ax-hal init_early/init_later"]
     finalImage["FinalImage: 编译得到目标镜像"]
 
@@ -147,13 +148,16 @@ ipi = ["dep:ax-ipi", "ax-hal/ipi"]
 fs = [
   "paging",
   "dep:ax-fs-ng",
+  "dep:ax-block",
   "ax-fs-ng/vfs",
   "dep:axfs-ng-vfs",
+  "axfs-backends/memory",
   "dep:rdif-block",
   "ax-driver/block",
+  "axbacktrace/alloc",
 ]
 net = ["paging", "dep:ax-net", "dep:rd-net", "ax-driver/net"]
-display = ["paging", "dep:ax-gpu", "ax-driver/gpu"]
+display = ["paging", "dep:ax-graphics", "ax-driver/gpu"]
 input = ["paging", "dep:ax-input", "ax-driver/input"]
 ext4fs = ["fs", "dep:axfs-backends", "axfs-backends/ext4", "axfs-backends/vfs"]
 fatfs = ["fs", "dep:axfs-backends", "axfs-backends/fat"]

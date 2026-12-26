@@ -13,7 +13,7 @@ use crate::{
         TaskError, ThreadId, ThreadWakeHandle, WaitWakeClaim, WaitWakeClaimState, WaitWakeDelivery,
         WakeIntent,
         current::{
-            CurrentParkStart, acquire_blocking_permit, current_thread_handle,
+            CurrentParkStart, PreparedCurrentPark, acquire_blocking_permit, current_thread_handle,
             park::begin_current_park_with_permit,
         },
     },
@@ -340,7 +340,7 @@ impl WaitQueue {
         let mut node = self
             .waiters
             .prepare(current_thread_handle()?.into_wake_handle());
-        let CurrentParkStart::Prepared(mut park) = begin_current_park_with_permit(&permit)? else {
+        let CurrentParkStart::Prepared(park) = begin_current_park_with_permit(&permit)? else {
             return Ok(WaitOutcome::OtherWake);
         };
         node.start(&park);
@@ -355,13 +355,7 @@ impl WaitQueue {
         }
         #[cfg(feature = "fault-injection")]
         crate::diagnostics::park_wake_race::receiver_registered(park.thread_id());
-        let result = if let Some(end) = deadline
-            && let Err(error) = park.arm_deadline(end)
-        {
-            park.cancel().and(Err(error))
-        } else {
-            park.commit().map(|_| ())
-        };
+        let result = commit_wait_park(park, deadline);
         let delivered = {
             let _guard = self.publication.lock_irqsave();
             node.unlink();
@@ -390,12 +384,16 @@ impl WaitQueue {
 
 /// Blocks until `condition` is true while publishing one exact wake token.
 ///
-/// `acquire` must return the external queue lock that protects `condition` and
-/// waiter publication. The lock is held while the scheduler park is prepared
-/// and `register` publishes the token, then released before the park commits.
+/// `acquire` returns the caller's publication guard. If it locks the external
+/// queue protecting `condition`, that lock is held while the scheduler park is
+/// prepared and `register` publishes the token, then released before commit.
 /// This is the Linux waitqueue order: a contending rtmutex can sleep while the
 /// caller is still `Running`, while the lock closes the predicate-to-enqueue
 /// race before `Parking` becomes visible.
+///
+/// Sources that instead publish their state before looking for a token may use
+/// a unit guard and have `register` publish the token, recheck the state, and
+/// return [`WaitQueueRegistration::Retry`] if publication raced a state change.
 ///
 /// The returned registration lease keeps the token in the caller's sole
 /// ordered source until this attempt resumes or is cancelled. No second
@@ -405,7 +403,54 @@ impl WaitQueue {
 /// waited. Callers may use that result to continue Linux-style exclusive
 /// handoff when the condition remains consumable.
 #[track_caller]
-pub fn wait_until_registered<F, L, R, G, H>(condition: F, mut acquire: L, mut register: R) -> bool
+pub fn wait_until_registered<F, L, R, G, H>(condition: F, acquire: L, register: R) -> bool
+where
+    F: Fn() -> bool,
+    L: FnMut() -> G,
+    R: FnMut(&mut G, WaitQueueWakeToken) -> WaitQueueRegistration<H>,
+{
+    matches!(
+        wait_until_registered_inner(None, condition, acquire, register),
+        RegisteredWaitOutcome::Condition { selected: true }
+    )
+}
+
+/// Registered counterpart of [`WaitQueue::wait_until_deadline`].
+///
+/// Uses the publication and lease contract of [`wait_until_registered`]. The
+/// same absolute monotonic `deadline` applies to every park attempt. Returns
+/// `true` for timeout and `false` when `condition` is met. The final predicate
+/// check at expiry runs without the publication guard.
+#[track_caller]
+pub fn wait_until_registered_deadline<F, L, R, G, H>(
+    deadline: MonotonicDeadline,
+    condition: F,
+    acquire: L,
+    register: R,
+) -> bool
+where
+    F: Fn() -> bool,
+    L: FnMut() -> G,
+    R: FnMut(&mut G, WaitQueueWakeToken) -> WaitQueueRegistration<H>,
+{
+    matches!(
+        wait_until_registered_inner(Some(deadline), condition, acquire, register),
+        RegisteredWaitOutcome::TimedOut
+    )
+}
+
+enum RegisteredWaitOutcome {
+    Condition { selected: bool },
+    TimedOut,
+}
+
+#[track_caller]
+fn wait_until_registered_inner<F, L, R, G, H>(
+    deadline: Option<MonotonicDeadline>,
+    condition: F,
+    mut acquire: L,
+    mut register: R,
+) -> RegisteredWaitOutcome
 where
     F: Fn() -> bool,
     L: FnMut() -> G,
@@ -413,10 +458,17 @@ where
 {
     let mut selected = false;
     loop {
-        match wait_once_registered(&condition, &mut acquire, &mut register)
+        if deadline.is_some_and(|end| task_runtime::monotonic_now().reached(end)) {
+            return if condition() {
+                RegisteredWaitOutcome::Condition { selected }
+            } else {
+                RegisteredWaitOutcome::TimedOut
+            };
+        }
+        match wait_once_registered(deadline, &condition, &mut acquire, &mut register)
             .expect("registered conditional wait must satisfy scheduler invariants")
         {
-            WaitOutcome::Condition => return selected,
+            WaitOutcome::Condition => return RegisteredWaitOutcome::Condition { selected },
             WaitOutcome::Notified => selected = true,
             WaitOutcome::OtherWake => {}
         }
@@ -424,6 +476,7 @@ where
 }
 
 fn wait_once_registered<F, L, R, G, H>(
+    deadline: Option<MonotonicDeadline>,
     condition: &F,
     acquire: &mut L,
     register: &mut R,
@@ -459,29 +512,31 @@ where
         WaitQueueRegistration::Retry(registration) => (registration, true),
     };
 
-    if retry {
+    let (removal, result) = if retry {
         let removal = token.waiter.deactivate();
-        let cancelled = park.cancel();
-        drop(registration);
-        cancelled?;
-        return Ok(if removal == WaiterRemoval::Delivered {
-            WaitOutcome::Notified
-        } else {
-            WaitOutcome::OtherWake
-        });
-    }
-
-    if let Err(error) = park.commit() {
-        token.waiter.deactivate();
-        drop(registration);
-        return Err(error);
-    }
-    let removal = token.waiter.deactivate();
+        (removal, park.cancel())
+    } else {
+        let result = commit_wait_park(park, deadline);
+        (token.waiter.deactivate(), result)
+    };
     drop(registration);
+    result?;
     Ok(match removal {
         WaiterRemoval::Delivered => WaitOutcome::Notified,
         WaiterRemoval::OtherWake => WaitOutcome::OtherWake,
     })
+}
+
+fn commit_wait_park(
+    mut park: PreparedCurrentPark,
+    deadline: Option<MonotonicDeadline>,
+) -> Result<(), TaskError> {
+    if let Some(end) = deadline
+        && let Err(error) = park.arm_deadline(end)
+    {
+        return park.cancel().and(Err(error));
+    }
+    park.commit().map(|_| ())
 }
 
 struct ActiveWaitAttempt<'a> {

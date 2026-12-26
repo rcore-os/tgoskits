@@ -28,11 +28,13 @@ flowchart TD
 
 ### 1.1 配置装载
 
-`--preset` 选择 `starry/config/presets/` 中的静态配方；`--config` 选择稀疏覆盖或完全自定义 TOML。没有来源选择时，resolver 按 target 的明确映射选择标准 QEMU 预设，不创建配置文件。只有显式 `defconfig` 才导出到：
+`--preset` 选择 `starry/config/presets/` 中的静态配方；`--config` 选择稀疏覆盖或完全自定义 TOML。没有来源选择时，resolver 按 target 的明确映射选择标准 QEMU 预设，不创建配置文件。默认执行 `cargo xtask starry defconfig <preset>` 时会更新工作区选择，并将配置写到下列路径。
 
 ```text
 tmp/axbuild/config/starryos/build-<target>.toml
 ```
+
+需要独立副本时，执行 `cargo xtask starry defconfig qemu-x86_64 --output my-experiment/build.toml`。`--output` 使用相同的预设展开和校验，只创建指定文件，不更新命令快照或默认构建配置。目标文件已存在时会报错。Studio 以这种方式准备交互实验。
 
 `load_config_input()` 只读取本次选中的用户文件一次；显式文件缺失报错。CLI 与文件都声明 preset 时必须一致，预设 target 不能被文件或 CLI 改为另一架构。
 

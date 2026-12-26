@@ -34,6 +34,15 @@ where
     Ok(path)
 }
 
+/// Publish a new standalone configuration without changing the selected preset.
+pub(crate) fn export_config_only(path: &Path, config: &impl Serialize) -> anyhow::Result<()> {
+    stage_file(path, &toml::to_string_pretty(config)?)?
+        .persist_noclobber(path)
+        .map_err(|error| error.error)
+        .with_context(|| format!("failed to create {}", path.display()))?;
+    Ok(())
+}
+
 /// Publish an expanded configuration and its selection, restoring the previous
 /// configuration if snapshot publication fails. This is not crash-atomic and
 /// requires exclusive access to these paths for the duration of the command.

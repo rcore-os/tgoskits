@@ -1,17 +1,14 @@
 //! Physical spin and read-write lock state transitions.
 
-#[cfg(feature = "smp")]
-use core::sync::atomic::AtomicBool;
 use core::{
     hint::spin_loop,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 const READER: usize = 1;
 const WRITER: usize = 1 << (usize::BITS - 1);
 const MAX_READER: usize = 1 << (usize::BITS - 2);
 
-#[cfg(feature = "smp")]
 #[inline(always)]
 pub(crate) fn spin_try_acquire_weak(locked: &AtomicBool) -> bool {
     locked
@@ -19,7 +16,6 @@ pub(crate) fn spin_try_acquire_weak(locked: &AtomicBool) -> bool {
         .is_ok()
 }
 
-#[cfg(feature = "smp")]
 #[inline(always)]
 pub(crate) fn spin_try_acquire_strong(locked: &AtomicBool) -> bool {
     locked
@@ -27,7 +23,6 @@ pub(crate) fn spin_try_acquire_strong(locked: &AtomicBool) -> bool {
         .is_ok()
 }
 
-#[cfg(feature = "smp")]
 #[inline(always)]
 pub(crate) fn spin_acquire(locked: &AtomicBool, mut acquire_once: impl FnMut() -> bool) {
     while !acquire_once() {
@@ -35,13 +30,11 @@ pub(crate) fn spin_acquire(locked: &AtomicBool, mut acquire_once: impl FnMut() -
     }
 }
 
-#[cfg(feature = "smp")]
 #[inline(always)]
 pub(crate) fn spin_is_locked(locked: &AtomicBool) -> bool {
     locked.load(Ordering::Acquire)
 }
 
-#[cfg(feature = "smp")]
 #[inline(always)]
 pub(crate) fn spin_wait_until_unlocked(locked: &AtomicBool) {
     while spin_is_locked(locked) {
@@ -49,7 +42,6 @@ pub(crate) fn spin_wait_until_unlocked(locked: &AtomicBool) {
     }
 }
 
-#[cfg(feature = "smp")]
 #[inline(always)]
 pub(crate) fn spin_release(locked: &AtomicBool) {
     locked.store(false, Ordering::Release);
@@ -141,7 +133,6 @@ pub(crate) fn rw_force_read_decrement(state: &AtomicUsize) -> bool {
 mod tests {
     use super::*;
 
-    #[cfg(feature = "smp")]
     #[test]
     fn spin_state_uses_one_shared_acquire_release_algorithm() {
         let locked = AtomicBool::new(false);

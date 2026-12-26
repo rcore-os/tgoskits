@@ -177,6 +177,15 @@ pub struct InodeMetadataUpdate {
     pub atime: Option<Ext4Timestamp>,
     /// Replacement modification timestamp.
     pub mtime: Option<Ext4Timestamp>,
+    /// Replacement status-change timestamp.
+    ///
+    /// When `None`, the inode is left unchanged if all other fields are also
+    /// `None`, and otherwise `ctime` advances to the filesystem clock.
+    /// `Some(Ext4TimeSpec::Omit)` preserves the existing `ctime` (and is a
+    /// no-op when all other fields are `None`); `Some(Ext4TimeSpec::Now)`
+    /// advances `ctime` even when all other fields are `None`;
+    /// `Some(Ext4TimeSpec::Set(ts))` stores `ts` explicitly.
+    pub ctime: Option<Ext4TimeSpec>,
     /// Replacement project identifier when supported by the filesystem.
     pub project_id: Option<u32>,
     /// Replacement user-modifiable inode flags; non-modifiable bits are
@@ -299,7 +308,12 @@ where
         if !has_project_feature && update.project_id == Some(0) {
             update.project_id = None;
         }
-        if update == InodeMetadataUpdate::default() {
+        let no_field_changes = update
+            == InodeMetadataUpdate {
+                ctime: update.ctime,
+                ..Default::default()
+            };
+        if no_field_changes && matches!(update.ctime, None | Some(Ext4TimeSpec::Omit)) {
             return Ok(current);
         }
         self.ensure_writable("inode:update_metadata")?;
@@ -328,6 +342,11 @@ where
             Some((uid, gid)) => (Some(uid), Some(gid)),
             None => (None, None),
         };
+        let ctime = match update.ctime {
+            None => Some(Ext4TimeSpec::Now),
+            Some(Ext4TimeSpec::Omit) => None,
+            Some(spec) => Some(spec),
+        };
         self.filesystem.finalize_inode_update(
             &mut self.device,
             number,
@@ -341,7 +360,7 @@ where
                 gid,
                 atime: update.atime.map(Ext4TimeSpec::Set),
                 mtime: update.mtime.map(Ext4TimeSpec::Set),
-                ctime: Some(Ext4TimeSpec::Now),
+                ctime,
                 clear_suid_sgid_on_chown: update.owner.is_some(),
                 ..Default::default()
             },

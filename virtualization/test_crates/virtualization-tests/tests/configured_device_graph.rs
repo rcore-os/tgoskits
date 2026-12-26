@@ -1,4 +1,7 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 use axdevice::*;
 use axdevice_base::*;
@@ -646,4 +649,174 @@ fn axvm_common_registration_rolls_back_the_complete_batch() {
         catalog.instantiate_node(&serial, &DeviceInstantiationContext::new()),
         Err(ConfiguredDeviceError::UnknownVirtualDeviceModel { .. })
     ));
+}
+
+/// Records whether the assembly handed this build the stage-2 diagnosis port.
+struct WriterProbe {
+    saw_writer: Arc<AtomicBool>,
+}
+
+impl Default for WriterProbe {
+    fn default() -> Self {
+        Self {
+            saw_writer: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+impl DeviceModel for WriterProbe {
+    fn requirements(&self) -> axdevice::DeviceManagerResult<DeviceRequirements> {
+        Ok(DeviceRequirements::new())
+    }
+
+    fn firmware(&self) -> DeviceFirmwareSpec {
+        DeviceFirmwareSpec::None
+    }
+
+    fn build(
+        &self,
+        context: &mut DeviceBuildContext<'_>,
+    ) -> axdevice::DeviceManagerResult<DeviceBundle> {
+        self.saw_writer
+            .store(context.stage2_remap().is_some(), Ordering::SeqCst);
+        Ok(DeviceBundle::new())
+    }
+}
+
+struct IdleWriter;
+
+impl Stage2Remap for IdleWriter {
+    fn diagnose(&self, _gpa: u64) -> Option<DirectMappingFault> {
+        None
+    }
+}
+
+fn probe_graph(probe: Arc<WriterProbe>) -> ResolvedDeviceGraph {
+    let mut graph = DeviceGraphBuilder::new();
+    graph
+        .add(DeviceNodeSpec::virtual_device(
+            DeviceNodeId::new("probe").unwrap(),
+            probe,
+        ))
+        .unwrap();
+    graph
+        .declare()
+        .unwrap()
+        .resolve(ResourcePools::new())
+        .unwrap()
+}
+
+fn config_graph(config: &GuestConfig) -> ResolvedDeviceGraph {
+    let context = DeviceInstantiationContext::new().with_default_wired_controller(
+        DeviceNodeId::new("controller").unwrap(),
+        InterruptControllerId::new(0),
+    );
+    let mut catalog = ConfiguredDeviceCatalog::new();
+    axvm::machine::register_devices(&mut catalog).unwrap();
+    let mut graph = DeviceGraphBuilder::new();
+    graph
+        .add(DeviceNodeSpec::virtual_device(
+            DeviceNodeId::new("controller").unwrap(),
+            Arc::new(ControllerModel),
+        ))
+        .unwrap();
+    for request in &config.devices.virtual_devices {
+        graph
+            .add(catalog.instantiate_node(request, &context).unwrap())
+            .unwrap();
+    }
+    let mut pools = ResourcePools::new();
+    pools.add_auto_mmio(0x1000_0000..0x1002_0000).unwrap();
+    pools
+        .add_auto_controller_inputs(
+            InterruptControllerId::new(0),
+            ControllerInputId::new(32)..ControllerInputId::new(64),
+        )
+        .unwrap();
+    graph.declare().unwrap().resolve(pools).unwrap()
+}
+
+/// The pool suite profile is the shape this stage must stop issuing the port for.
+#[test]
+fn pool_profile_plan_declares_no_runtime_direct_mapping_writer() {
+    let raw = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../test-suit/axvisor/qemu/aarch64/general/sh/pool-guest-1.toml"
+    ))
+    .expect("the pool case fixture is part of the repository");
+    let config = GuestConfig::from_toml(&raw).unwrap();
+    let graph = config_graph(&config);
+    assert!(graph.host_mappings().next().is_none());
+    assert!(!graph.declares_runtime_direct_mapping_writer());
+}
+
+fn build_without_port(graph: &ResolvedDeviceGraph) -> (DeviceRuntime, usize) {
+    let mut runtime = DeviceRuntimeBuilder::new(Default::default());
+    for node in graph.nodes() {
+        runtime
+            .build_graph_node(node, graph.resource_plan())
+            .unwrap();
+    }
+    let requests = runtime.stage2_port_requests();
+    (runtime.finish(graph.resource_plan()).unwrap(), requests)
+}
+
+#[test]
+fn a_withheld_assembly_hands_no_writer_to_the_build_context() {
+    let probe = Arc::new(WriterProbe::default());
+    let graph = probe_graph(probe.clone());
+    assert!(!graph.declares_runtime_direct_mapping_writer());
+    let (devices, requests) = build_without_port(&graph);
+    assert!(
+        !probe.saw_writer.load(Ordering::SeqCst),
+        "a withheld assembly must not hand the stage-2 diagnosis port to a build"
+    );
+    assert_eq!(
+        requests, 1,
+        "a build that asks for the withheld port must be counted, so nonissuance cannot be \
+         claimed for a device that needed it"
+    );
+    assert!(devices.direct_mappings().is_empty());
+}
+
+#[test]
+fn a_software_only_assembly_asks_for_no_port() {
+    let config = GuestConfig::from_toml(
+        r#"
+[devices]
+[[devices.virtual]]
+id = "disk0"
+model = "virtio-blk"
+backend = "ramdisk"
+capacity = "1MiB"
+"#,
+    )
+    .unwrap();
+    let graph = config_graph(&config);
+    assert!(!graph.declares_runtime_direct_mapping_writer());
+    let (devices, requests) = build_without_port(&graph);
+    assert_eq!(
+        requests, 0,
+        "a software-only assembly must leave the withheld port unrequested"
+    );
+    assert!(devices.direct_mappings().is_empty());
+}
+
+#[test]
+fn an_issued_port_still_reaches_the_build_context() {
+    let issued = Arc::new(WriterProbe::default());
+    let graph = probe_graph(issued.clone());
+    let mut runtime = DeviceRuntimeBuilder::new(Default::default())
+        .with_stage2_remap(Arc::new(IdleWriter) as Arc<dyn Stage2Remap>);
+    for node in graph.nodes() {
+        runtime
+            .build_graph_node(node, graph.resource_plan())
+            .unwrap();
+    }
+    assert_eq!(runtime.stage2_port_requests(), 1);
+    runtime.finish(graph.resource_plan()).unwrap();
+    assert!(
+        issued.saw_writer.load(Ordering::SeqCst),
+        "a writer-capable assembly keeps the read-only diagnosis port"
+    );
 }

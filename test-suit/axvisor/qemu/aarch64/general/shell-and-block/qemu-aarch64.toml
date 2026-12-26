@@ -29,6 +29,7 @@ fail_regex = [
     "(?i)kernel panic",
 ]
 timeout = 300
+cleanup_timeout = 40
 to_bin = true
 uefi = false
 
@@ -259,7 +260,7 @@ shell_prefix = "~ #"
 shell_cmd = "mkdir -p /mnt/v"
 
 [[shell_check_steps]]
-shell_cmd = "mount -t ext4 -o rw /dev/vda /mnt/v"
+shell_cmd = "mount -t ext4 -o rw /dev/vda /mnt/v # VM 3"
 success_regex = ["EXT4-fs \\(vda\\): mounted filesystem .* r/w "]
 fail_regex = ["mount:"]
 timeout = 60
@@ -271,7 +272,7 @@ fail_regex = ["cat:"]
 timeout = 60
 
 [[shell_check_steps]]
-shell_cmd = "mkdir -p /tmp /mnt/v/tmp"
+shell_cmd = "mkdir -p /tmp"
 
 [[shell_check_steps]]
 shell_cmd = "dd if=/dev/zero of=/tmp/av-ref bs=4096 count=1024 2>/tmp/av-dd-ref.log; echo AXVISOR_REF_STATUS=$?"
@@ -331,7 +332,7 @@ shell_prefix = "~ #"
 shell_cmd = "mkdir -p /mnt/v"
 
 [[shell_check_steps]]
-shell_cmd = "mount -t ext4 -o rw /dev/vda /mnt/v"
+shell_cmd = "mount -t ext4 -o rw /dev/vda /mnt/v # VM 4"
 success_regex = ["EXT4-fs \\(vda\\): mounted filesystem .* r/w "]
 fail_regex = ["mount:"]
 timeout = 60
@@ -358,6 +359,115 @@ shell_prefix = "~ #"
 shell_cmd = "\u0018h"
 success_regex = ["detached VM\\[4\\] console"]
 timeout = 30
+
+# Unwind from bottom to top: return to AxVisor, release both guest mounts
+# and detach, delete the VMs, then remove the AxVisor-side test file.
+[[case_cleanup_steps]]
+after_shell_cmd = "echo AXVISOR_NVME_RW_PAYLOAD > /tmp/axvisor-nvme-rw"
+shell_prefix = "axvisor:/$"
+shell_cmd = "rm -f /tmp/axvisor-nvme-rw\necho AXVISOR_HOST_FILES_CLEAN"
+success_regex = ["(?m)^AXVISOR_HOST_FILES_CLEAN\\s*$"]
+fail_regex = ["(?m)^rm:"]
+timeout = 3
+
+# VM 3 and 4 are exclusive lazy builtin VMs, not part of the initial
+# registry. A start attempt can leave a VM registered even if its check fails.
+[[case_cleanup_steps]]
+after_shell_cmd = "vm start 3"
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete --force 3"
+success_regex = ["(?m)^(?:✓ VM\\[3\\] deleted completely|✗ VM\\[3\\] not found)\\s*$"]
+fail_regex = ['(?m)^(?:✗ Failed to remove VM\[3\]|Error:)']
+timeout = 4
+
+[[case_cleanup_steps]]
+after_shell_cmd = "vm start 4"
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete --force 4"
+success_regex = ["(?m)^(?:✓ VM\\[4\\] deleted completely|✗ VM\\[4\\] not found)\\s*$"]
+fail_regex = ['(?m)^(?:✗ Failed to remove VM\[4\]|Error:)']
+timeout = 4
+
+[[case_cleanup_steps]]
+after_shell_cmd = "mount -t ext4 -o rw /dev/vda /mnt/v # VM 3"
+shell_prefix = ""
+shell_cmd = "\u0018h"
+timeout = 1
+
+[[case_cleanup_steps]]
+# The private disk may already be unmounted, but the isolation marker can
+# still be on it. Reopen only the owned mount; never unmount an unexpected
+# source, and distinguish a failed mount-table read from an absent mount.
+after_shell_cmd = "mount -t ext4 -o rw /dev/vda /mnt/v # VM 3"
+shell_prefix = "~ #"
+shell_cmd = """\
+    block_mount() { /bin/busybox awk '$2 == "/mnt/v" {print $1, $3}' /proc/mounts; }; \
+    clean_block() { p=/mnt/v; rm -f /tmp/av-ref /tmp/av-dd-ref.log /tmp/av-dd-copy.log; ram=$?; \
+    m=$(block_mount) || return; \
+    if [ -z "$m" ]; then mount -t ext4 -o rw /dev/vda "$p" || return; m=$(block_mount) || return; fi; \
+    [ "$m" = '/dev/vda ext4' ] || { echo "Unexpected mount at $p: $m"; return 1; }; \
+    rm -f "$p/tmp/axvisor-vm1-isolation" "$p/tmp/av-rw"; disk=$?; umount "$p" || return; \
+    m=$(block_mount) || return; [ -z "$m" ] && [ "$ram" = 0 ] && [ "$disk" = 0 ]; }; \
+    clean_block; echo AXVISOR_BLOCK3_CLEAN_STATUS=$?"""
+success_regex = ['(?m)^AXVISOR_BLOCK3_CLEAN_STATUS=0\s*$']
+fail_regex = ['(?m)^AXVISOR_BLOCK3_CLEAN_STATUS=[1-9][0-9]*\s*$']
+timeout = 8
+
+[[case_cleanup_steps]]
+# A blank line elicits a fresh BusyBox prompt after reattaching.
+after_shell_cmd = "mount -t ext4 -o rw /dev/vda /mnt/v # VM 3"
+shell_prefix = ""
+shell_cmd = ""
+timeout = 1
+
+[[case_cleanup_steps]]
+after_shell_cmd = "mount -t ext4 -o rw /dev/vda /mnt/v # VM 3"
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 3"
+success_regex = ['(?m)^✓ Attached VM\[3\] console;']
+fail_regex = ['(?m)^✗ Failed to attach VM\[3\] console:']
+timeout = 3
+
+[[case_cleanup_steps]]
+after_shell_cmd = "mount -t ext4 -o rw /dev/vda /mnt/v # VM 4"
+shell_prefix = ""
+shell_cmd = "\u0018h"
+timeout = 1
+
+[[case_cleanup_steps]]
+after_shell_cmd = "mount -t ext4 -o rw /dev/vda /mnt/v # VM 4"
+shell_prefix = "~ #"
+shell_cmd = """\
+    block_mount() { /bin/busybox awk '$2 == "/mnt/v" {print $1, $3}' /proc/mounts; }; \
+    clean_block() { p=/mnt/v; m=$(block_mount) || return; [ -z "$m" ] && return 0; \
+    [ "$m" = '/dev/vda ext4' ] || { echo "Unexpected mount at $p: $m"; return 1; }; \
+    umount "$p" || return; m=$(block_mount) || return; [ -z "$m" ]; }; \
+    clean_block; echo AXVISOR_BLOCK4_CLEAN_STATUS=$?"""
+success_regex = ['(?m)^AXVISOR_BLOCK4_CLEAN_STATUS=0\s*$']
+fail_regex = ['(?m)^AXVISOR_BLOCK4_CLEAN_STATUS=[1-9][0-9]*\s*$']
+timeout = 8
+
+[[case_cleanup_steps]]
+# A blank line elicits a fresh BusyBox prompt after reattaching.
+after_shell_cmd = "mount -t ext4 -o rw /dev/vda /mnt/v # VM 4"
+shell_prefix = ""
+shell_cmd = ""
+timeout = 1
+
+[[case_cleanup_steps]]
+after_shell_cmd = "mount -t ext4 -o rw /dev/vda /mnt/v # VM 4"
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 4"
+success_regex = ['(?m)^✓ Attached VM\[4\] console;']
+fail_regex = ['(?m)^✗ Failed to attach VM\[4\] console:']
+timeout = 3
+
+[[case_cleanup_steps]]
+# The mux consumes this shortcut even if the console is already detached.
+# Always return here before deleting either VM, even if no mount was attempted.
+shell_prefix = ""
+shell_cmd = "\u0018h"
+timeout = 1
 
 [axbuild]
 id = "qemu/aarch64/general/shell-and-block"

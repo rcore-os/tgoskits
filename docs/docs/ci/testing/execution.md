@@ -46,9 +46,15 @@ identity。该行随后使用同一份 `test-suit/starryos/qemu/standard/build-a
 
 ### 1.3 并行与失败范围
 
-主 CI 为各组启用 `fail_fast`，执行器默认 `max_parallel=256`。一个矩阵行失败可能取消该组剩余行，但不会通过这一设置取消其他 caller 的矩阵；等待标签匹配的行也不意味着存在 256 台机器。
+主 CI 仅 Preflight 启用 `fail_fast`，Workspace、ArceOS、Starry、AxVisor 的独立矩阵行均继续运行并保留失败证据；执行器默认 `max_parallel=256`。等待标签匹配的行不意味着存在 256 台机器。预检失败仍阻止依赖它的测试组启动。
 
 已取消的兄弟行没有完成验证，不能和 success 一起计为通过。工作流级队列及取消旧 run 的机制见[事件与调度](events.md)，它们与这里的组内 fail-fast 是不同层次。
+
+矩阵行继续调度不表示同一 guest 可以带着失败继续执行。共享运行环境对任一非零 case
+结果执行 fail-stop，同一启动中的后续成员记为未运行。Starry system 用 `125` 表示清理
+或基础设施失败，区别于普通断言失败和 `124` 超时；namespace 回收成功不证明全局状态已恢复。
+AxVisor 在下一窗口开始前完成当前 owner 的收尾，即使失败的是 prerequisite；检查或收尾
+任一失败都会停止本次启动的后续成员。
 
 AxVisor 功能夜测关闭矩阵 fail-fast，GICv2、GICv3 压力测试以及原生 StarryOS、
 AxVisor+StarryOS、AxVisor+Linux 真机器人场景各使用独立矩阵行。每行有自己的
