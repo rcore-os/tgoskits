@@ -180,6 +180,10 @@ init_module02
 inotify01
 inotify02
 inotify04
+inotify07
+inotify08
+inotify10
+inotify12
 inotify_init1_01
 inotify_init1_02
 io_destroy02

@@ -457,3 +457,17 @@ kcmp02 6
 ioprio_get01 1
 ioprio_set02 3
 ioprio_set03 3
+# inotify01: seven file events (ATTRIB, OPEN, ACCESS, CLOSE_NOWRITE, OPEN, MODIFY, CLOSE_WRITE).
+inotify01 7
+# inotify02: nine directory events (ISDIR|ATTRIB, CREATE, OPEN, CLOSE_WRITE, MOVED_FROM/TO, MOVE_SELF, DELETE, coalesced MOVE_SELF).
+inotify02 9
+# inotify04: rmdir DELETE_SELF/IGNORED and unlink ATTRIB/DELETE_SELF/IGNORED.
+inotify04 5
+# inotify07: four overlay directory events after drop_caches and copy-up.
+inotify07 4
+# inotify08: three overlay file events after drop_caches and copy-up.
+inotify08 3
+# inotify10: ten parent/child interest-matched IN_ATTRIB events across four subcases.
+inotify10 10
+# inotify12: three mask-flag subcases checking proc fdinfo and first/second events (3 TPASS each).
+inotify12 9

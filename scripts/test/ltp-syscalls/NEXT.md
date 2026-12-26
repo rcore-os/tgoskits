@@ -1,5 +1,23 @@
 # Starry syscall 测试续迁记录
 
+## inotify_add_watch 与 LTP 20260529 候选探测
+
+按固定 LTP `20260529`（`3a64d78f58bdceba93ed321e91215fb969a047ed`）源码补充 `inotify07`、`inotify08`、`inotify10`、`inotify12` 至 `probe-cases.txt`，并在 `minimum-passes.txt` 中按源码核定 7 项完成门槛（`inotify01: 7`、`inotify02: 9`、`inotify04: 5`、`inotify07: 4`、`inotify08: 3`、`inotify10: 10`、`inotify12: 9`）。现有共同清单中的 `inotify_init1_01`/`inotify_init1_02` 仅覆盖描述符初始化标志，不接管 `inotify_add_watch` 与生命周期语义。
+
+在 `x86_64` 临时选入 7 项候选后逐项执行 `cargo xtask starry test qemu --arch x86_64 -c qemu/system/ltp-syscalls/<case>`，实测结果如下（日志位于实施机 `/tmp/starry-inotify-ltp-probes/x86_64-<case>.log`）：
+
+| 候选 | 源码门槛 | `x86_64` 实测结果 | 失败原因（独立设施缺口，非 PR #3268 语义缺陷） |
+| --- | --- | --- | --- |
+| `inotify01` | 7 TPASS | 0 TPASS / 7 TFAIL（status=1） | StarryOS 正常发出 `IN_MODIFY`/`IN_CLOSE_WRITE`，但尚未实现 `IN_ATTRIB`、`IN_OPEN`、`IN_ACCESS`、`IN_CLOSE_NOWRITE` |
+| `inotify02` | 9 TPASS | 0 TPASS / 9 TFAIL（status=1） | StarryOS 正常发出 `IN_CREATE`/`IN_CLOSE_WRITE`/`IN_DELETE`，但尚未实现 `IN_ISDIR\|IN_ATTRIB`、`IN_OPEN`、`IN_MOVED_FROM`、`IN_MOVED_TO`、`IN_MOVE_SELF` |
+| `inotify04` | 5 TPASS | 2 TPASS / 3 TFAIL（status=1） | `rmdir` 的 `IN_DELETE_SELF` 与 `IN_IGNORED` 2/2 `TPASS`；`unlink` 阶段缺少 Linux `fsnotify_link_count` 的 `IN_ATTRIB` |
+| `inotify07` | 4 TPASS | 0 TPASS / 1 TCONF（status=32） | `tst_test.c:1576: TCONF: The ext2 filesystem is not supported`（上游 `.mount_device=1` 默认挂载 ext2，且后续依赖 `/proc/sys/vm/drop_caches` 与 `IN_ATTRIB`/`IN_OPEN`） |
+| `inotify08` | 3 TPASS | 0 TPASS / 1 TCONF（status=32） | 同 `inotify07`，`TCONF: The ext2 filesystem is not supported` |
+| `inotify10` | 10 TPASS | 0 TPASS / 1 TBROK（status=2） | 仅监听 `IN_ATTRIB`/`IN_OPEN` 并阻塞 `read()`，30s 后触发 `Test timeouted, sending SIGKILL!` |
+| `inotify12` | 9 TPASS | 6 TPASS / 3 TFAIL（status=1） | 3 组事件的 6 项 `IN_MODIFY` / `IN_ONESHOT` / `IN_EXCL_UNLINK` 断言 **6/6 `TPASS`**；3 项 `TFAIL: Could not parse inotify fdinfo` 因 `/proc/<pid>/fdinfo/<fd>` 尚未输出 `inotify wd:... ino:... sdev:... mask:...` |
+
+因上述 7 项候选均受超出本 PR 范围的独立设施缺口阻塞（未修改上游、未放宽 wrapper 或超时），均保留在 `probe-cases.txt` 与 `minimum-passes.txt` 作为候选，不加入 `cases.txt`。原生回归 `test-suit/starryos/qemu/standard/system/fs/bugfix-inotify-add-watch` 的 12 项系统级场景（掩码与 `fd`/`path` 错误优先级、`IN_ONLYDIR`/`IN_DONT_FOLLOW`/`IN_MASK_CREATE`/`IN_MASK_ADD`/`IN_ONESHOT`/`IN_EXCL_UNLINK`、`MAY_READ` 权限校验、硬链接与 `dup` 最后关闭延迟退休、`rmdir` 清 `IN_ISDIR`、`rename` 与同名替换、单 fd `unlink` 事件顺序、短缓冲 `EINVAL` 与 `PROT_NONE` copy-fault `EFAULT`、无 `IN_DELETE_SELF` 仍发 `IN_IGNORED`）无正式 LTP 接管，全部保留；内部双索引一致性与父子写事件派发顺序由 `os/StarryOS/kernel/src/file/inotify.rs` 单元测试确定性覆盖。
+
 ## TCP 半关闭与 IPv6 地址探针
 
 合入 `dev 33ab5505f7` 后，继续对照两个原生 socket 测试。原
