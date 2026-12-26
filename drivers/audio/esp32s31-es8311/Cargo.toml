@@ -20,3 +20,4 @@ target = "riscv32imac-unknown-none-elf"
 
 [dependencies]
 rdif-audio.workspace = true
+thiserror.workspace = true
