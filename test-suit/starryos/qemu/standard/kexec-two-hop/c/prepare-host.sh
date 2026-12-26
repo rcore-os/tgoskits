@@ -5,24 +5,29 @@ set -eu
 exec python3 - <<'PY'
 import fcntl
 import filecmp
-import struct
+import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 
 arch = os.environ['AX_ARCH']
 target = os.environ['AX_TARGET']
 assets = Path(os.environ['AXBUILD_HOST_ASSETS'])
-cache = Path(os.environ['AXBUILD_HOST_CACHE'])
 standard = Path.cwd().parents[1]
 workspace = standard.parents[3]
 config = (standard / f'build-{target}.toml').read_text()
 if config.splitlines().count('log = "Warn"') != 1:
     raise SystemExit('Expected the standard Warn kernel configuration')
 
-# A is already built and other cases may be using it. Never build either
-# target in A's Cargo output tree or update the caller's command snapshot.
+# Keep Cargo intermediates out of the per-run asset hash. Let Cargo resolve
+# target-dir overrides and isolate B/C from the running case's kernel A.
+target_dir = json.loads(subprocess.check_output(
+    ['cargo', 'metadata', '--no-deps', '--format-version=1'], cwd=workspace,
+))['target_directory']
+cache = Path(target_dir) / target / 'kexec-two-hop'
+cache.mkdir(parents=True, exist_ok=True)
 cargo_dir = (cache / 'cargo').resolve()
 env = dict(os.environ, CARGO_TARGET_DIR=str(cargo_dir), CARGO_BUILD_TARGET_DIR=str(cargo_dir),
            CARGO_BUILD_BUILD_DIR=str(cargo_dir), AXBUILD_NO_SNAPSHOT='1')

@@ -815,13 +815,10 @@ Nix 环境按 [`qemu-nix.lock.json`](qemu/qemu-nix.lock.json) 校验软件包及
   两次都须在热入口前输出 `runtime_handoff_devices_stopped`。第二跳保留可写共享映射，目标内核须读回映射写入的内容。
   Debug 内核挂载 ext4 时必须出现 `Mount(Succeeded)`；若出现 `Recovery(Required)`，说明旧内核没有完成干净卸载，即使能回放日志也判失败。
   默认批次会运行本用例，单独复现使用 `cargo xtask starry test qemu --arch <arch> -c kexec-two-hop`。
-  `c/prepare-host.sh` 在独立的 Cargo 输出目录构建 Info 和 Debug 目标内核，避免覆盖冷启动镜像。
+  `c/prepare-host.sh` 在 Cargo 目标目录下按 `AX_TARGET` 隔离两跳构建，避免覆盖冷启动镜像。
+  构建中间文件留在该目录，只有本次运行的配置、目标 ELF 和首跳归档写入 `AXBUILD_HOST_ASSETS`。
   每跳的 `kexec admitted` 只证明分配器接纳了非零字节，不证明旧页已再次分配。
 - `qemu/kexec-its`、`qemu/kexec-unsupported`：客体设备门禁（额外 PCIe 端点、ITS 启用等返回 `EOPNOTSUPP`）。
-
-需要宿主资产的 C 用例可提供 `c/prepare-host.sh`。查找根文件系统缓存前，脚本从 `c/` 运行，
-用 `AX_ARCH`、`AX_TARGET` 选择目标，将本次输入写入隔离目录 `AXBUILD_HOST_ASSETS`。
-CMake 通过同名变量读取该目录。产物相对路径和内容参与缓存判定，`AXBUILD_HOST_CACHE` 仅供复用构建中间文件。
 
 镜像必须是带 `StarryOS` `PT_NOTE` 的私有 ELF64，不能用 Linux bzImage/Image、PE、普通 ELF 或
 `kexec-tools` 替代。切换成功必须由新内核的执行结果证明（如 `KEXEC_SECOND_HOP_OK`）；
