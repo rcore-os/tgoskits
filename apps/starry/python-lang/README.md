@@ -48,6 +48,12 @@ apps/starry/python-lang/
     t19_cli.py                 # the `python3` CLI: every --help option + -m stdlib + REPL (-i) + multi-entry + PYTHON* env + exit codes
     t20_dash_m.py              # every `python3 -m` stdlib CLI tool (json.tool/base64/dis/tokenize/pydoc/zipfile/tarfile/gzip/timeit/cProfile/unittest/…)
     t21_stdlib_import.py       # docs library-index breadth: every public stdlib module import-reachable + subpackage entry points
+    t22_select.py              # select / poll / epoll object semantics + fd & file-object integration
+    t23_mmap.py                # mmap object contract: slicing, bounds, memoryview, resize, use-after-close
+    t24_resource.py            # resource: getrlimit/setrlimit roundtrip, getrusage for self and children
+    t25_fcntl.py               # fcntl: FD_CLOEXEC / O_NONBLOCK via F_GETFD/F_SETFD/F_GETFL/F_SETFL
+    t26_socket.py              # socket: TCP/UDP loopback, AF_UNIX socketpair, options, timeouts
+    t27_pwd_grp.py             # pwd/grp record fields, name/id roundtrips, lookup exceptions, enumeration
     test_lang.py               # cross-cutting smoke + `python3 -m venv`
 ```
 
