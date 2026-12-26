@@ -1,13 +1,17 @@
 //! Shared TTY output-path contract suite driving the real `PtyWriter`,
 //! `SerialWriter`, and `UsbSerialWriter` commit adapters against fake hardware
-//! boundaries, plus concurrent multi-chunk serialization checks.
+//! boundaries.
+//!
+//! Endpoint-level `Tty::write_lock` serialization across concurrent multi-chunk
+//! writers, non-blocking contention (`EAGAIN` without consuming `src`), signal
+//! cancellation, and unlock-then-wake are verified end-to-end in the real
+//! StarryOS kernel by `bugfix-pty-write-backpressure` (`case9`, `case12`,
+//! `case13`, and `case17`).
 
 use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Barrier, Mutex as StdMutex};
+use std::sync::Mutex as StdMutex;
 
-use ax_fs_ng::file::{StagedWritePolicy, write_staged};
-use ax_io::{IoBuf, Read};
 use ax_runtime::serial::Config;
 use axfs_ng_vfs::VfsError;
 use axpoll::{IoEvents, PollRegistrar, SharedObserver};
@@ -608,105 +612,4 @@ fn shared_tty_write_contract_holds_for_pty_serial_and_usb() {
     assert_shared_contract_on(&PtyContractHarness::new());
     assert_shared_contract_on(&SerialContractHarness::new());
     assert_shared_contract_on(&UsbContractHarness::new());
-}
-
-struct SliceSrc<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl IoBuf for SliceSrc<'_> {
-    fn remaining(&self) -> usize {
-        self.bytes.len() - self.pos
-    }
-}
-
-impl Read for SliceSrc<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> ax_io::Result<usize> {
-        let n = buf.len().min(self.remaining());
-        buf[..n].copy_from_slice(&self.bytes[self.pos..self.pos + n]);
-        self.pos += n;
-        Ok(n)
-    }
-}
-
-/// Verifies Suite 3: two concurrent writers sharing one endpoint write lock
-/// writing >2 chunks of distinct patterns always serialize as A+B or B+A with
-/// zero chunk interleaving, and non-blocking contention returns WouldBlock
-/// without consuming `src`.
-#[test]
-fn concurrent_two_fd_multi_chunk_writes_do_not_interleave() {
-    let endpoint_lock = Arc::new(StdMutex::new(()));
-    let output = Arc::new(StdMutex::new(Vec::<u8>::new()));
-    let barrier = Arc::new(Barrier::new(2));
-
-    let chunk_size = 64usize;
-    let payload_a = alloc::vec![b'A'; chunk_size * 3 + 17];
-    let payload_b = alloc::vec![b'B'; chunk_size * 3 + 17];
-
-    // Verify non-blocking contention returns WouldBlock without reading src.
-    {
-        let _held = endpoint_lock.lock().unwrap();
-        let mut src = SliceSrc {
-            bytes: b"untouched",
-            pos: 0,
-        };
-        let try_res: StarryResult<usize> = match endpoint_lock.try_lock() {
-            Ok(_g) => unreachable!(),
-            Err(_) => Err(StarryError::WouldBlock),
-        };
-        assert!(matches!(try_res, Err(StarryError::WouldBlock)));
-        assert_eq!(src.pos, 0, "failed non-blocking lock must not consume src");
-        let _ = &mut src;
-    }
-
-    let spawn_writer = |payload: Vec<u8>,
-                        lock: Arc<StdMutex<()>>,
-                        out: Arc<StdMutex<Vec<u8>>>,
-                        bar: Arc<Barrier>| {
-        std::thread::spawn(move || {
-            bar.wait();
-            let _guard = lock.lock().unwrap();
-            let mut src = SliceSrc {
-                bytes: &payload,
-                pos: 0,
-            };
-            let mut scratch = alloc::vec![0u8; chunk_size];
-            let written = write_staged(
-                &mut src,
-                &mut scratch,
-                StagedWritePolicy::StreamProgressFirst { nonblocking: false },
-                |slice| {
-                    // Yield between partial chunks while holding the endpoint
-                    // write lock to expose any missing serialization.
-                    let take = slice.len().min(29);
-                    out.lock().unwrap().extend_from_slice(&slice[..take]);
-                    std::thread::yield_now();
-                    Ok::<usize, StarryError>(take)
-                },
-            )
-            .unwrap();
-            assert_eq!(written, payload.len());
-        })
-    };
-
-    let t1 = spawn_writer(
-        payload_a.clone(),
-        endpoint_lock.clone(),
-        output.clone(),
-        barrier.clone(),
-    );
-    let t2 = spawn_writer(payload_b.clone(), endpoint_lock, output.clone(), barrier);
-    t1.join().unwrap();
-    t2.join().unwrap();
-
-    let combined = output.lock().unwrap();
-    let mut ab = payload_a.clone();
-    ab.extend_from_slice(&payload_b);
-    let mut ba = payload_b;
-    ba.extend_from_slice(&payload_a);
-    assert!(
-        *combined == ab || *combined == ba,
-        "concurrent multi-chunk writes must produce A+B or B+A without interleaving"
-    );
 }

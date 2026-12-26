@@ -24,7 +24,7 @@ pub use cache::{
 pub use cache::{page_cache_reclaim, sync_all_cached_files, sync_filesystem_cached_files};
 pub use handle::{
     File, FileBackend, FileCursor, FileDataBinding, FileDataHandle, MAX_PACKET_RECORD,
-    OpenedFileIo, StagedWritePolicy, is_staged_stream_flags, write_staged,
+    OpenedFileIo, StagedWriteError, StagedWritePolicy, is_staged_stream_flags, write_staged,
 };
 #[cfg(feature = "native-resident")]
 pub use native_resident::resident_file;
