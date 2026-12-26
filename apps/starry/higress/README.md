@@ -73,9 +73,9 @@ Envoy defaults `enable_reuse_port=true` on Linux, so it calls
 `setsockopt(SO_REUSEPORT)` on every listener socket even with `--concurrency 1`.
 StarryOS previously returned `ENOPROTOOPT` for that option, which would fail
 listener creation. The kernel now implements SO_REUSEPORT (accept + store the
-flag, and let a reuseport group share a bound port); see
-`test-suit/starryos/qemu-smp1/system/syscall-test-so-reuseport` for the
-regression test. The baseline `conf/bootstrap.yaml` pins
+flag, and let a reuseport group share a bound port). The former
+`syscall-test-so-reuseport` system regression has been removed and its binding
+boundary checks are not covered by the selected LTP cases. The baseline `conf/bootstrap.yaml` pins
 `enable_reuse_port:false` so the gateway features can be exercised independently;
 the carpet then restarts Envoy against the generated `bootstrap-reuseport.yaml`
 (`enable_reuse_port:true`) to prove the option is accepted.

@@ -1,11 +1,11 @@
 //! Host initramfs archives, unpacked before the global root is published.
 
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
-use core::{str, time::Duration};
+use core::str;
 
 use axfs_ng_vfs::{
-    AccessPolicy, AllowAllPolicy, CreateAttr, CreateSpec, DeviceId, Filesystem, MetadataUpdate,
-    Mountpoint, NodePermission, NodeType, VfsError,
+    AccessPolicy, AllowAllPolicy, CreateAttr, CreateSpec, DeviceId, FileTime, Filesystem,
+    MetadataUpdate, Mountpoint, NodePermission, NodeType, VfsError,
 };
 use miniz_oxide::{
     DataFormat, MZFlush, MZStatus,
@@ -291,10 +291,14 @@ fn apply_entry(
         if ty != NodeType::Directory {
             return Err(InitramfsError::InvalidPath);
         }
+        // Archive metadata restoration intentionally preserves the root's
+        // creation ctime (cpio has no ctime field and this is not a runtime
+        // chmod/chown state change).
         context.root_dir().update_metadata(MetadataUpdate {
             mode: Some(mode),
             owner: Some((entry.uid, entry.gid)),
-            mtime: Some(Duration::from_secs(entry.mtime as u64)),
+            mtime: Some(FileTime::from_secs(i64::from(entry.mtime))),
+            ctime: None,
             ..MetadataUpdate::default()
         })?;
         return Ok(());
@@ -365,10 +369,12 @@ fn apply_entry(
     if linked_from.is_some() && ty == NodeType::RegularFile && !entry.data.is_empty() {
         write_file(context, &path, entry.data, true)?;
     }
+    // Archive metadata restoration intentionally preserves creation ctime.
     location.update_metadata(MetadataUpdate {
         mode: Some(mode),
         owner: Some((entry.uid, entry.gid)),
-        mtime: Some(Duration::from_secs(entry.mtime as u64)),
+        mtime: Some(FileTime::from_secs(i64::from(entry.mtime))),
+        ctime: None,
         ..MetadataUpdate::default()
     })?;
     Ok(())

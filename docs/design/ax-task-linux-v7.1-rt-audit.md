@@ -1518,8 +1518,7 @@ metadata 下重新验证。这样不会把可伪造的裸 `ThreadId` 暴露成�
 current-handle/owner snapshot 从 1 降为 0，注册阶段的 task-preempt transaction 从 2 降为
 1；剩余一次属于 PI metadata lock 本身。
 
-解锁权限单独来自 `lock_api::RawMutex::unlock` 的 unsafe owner contract，而不是再次捕获
-current。`PiMutexCore::try_release_owned()` 只能在该 contract 下调用：无争用时直接对 owner
+解锁权限来自当前任务持有的原生 `MutexGuard`。分离式接口通过 `force_unlock` 承接同一份释放责任。`PiMutexCore::try_release_owned()` 只能在该所有权约束下调用：无争用时直接对 owner
 word 做 release-CAS；发现 waiter bit 后返回 owner word 中的 generation-bearing identity，
 调用方从 scheduler deboost、ownerless handoff 到锁外 targeted wake 全程保持 preempt pin。
 这对应 Linux v7.1 `__rt_mutex_unlock()` 的 owner-word fast path，以及 slow path 在
@@ -3500,7 +3499,7 @@ writer 先把完整 snapshot 放入生命周期 owner，再以 Release 发布同
 dev 的性能目标与回归范围，保留本分支更强的单一 publication owner，不新增第二状态源，
 也继续沿用 syscall entry 传入的 `UserTaskRef`，不重新读取 `ax_task::current()`。合并后的
 `cargo xtask clippy --package starry-kernel` 为 26/26，x86_64
-`qemu/system/syscall-test-seccomp` 在真实 guest 中完成全部 strict/filter、fork inheritance、
+历史用例 `qemu/system/syscall-test-seccomp`（现已退出）当时在真实 guest 中完成全部 strict/filter、fork inheritance、
 TSYNC、KILL_THREAD/KILL_PROCESS 与 action precedence 检查，xtask 为 1/1。
 
 四架构 current-head 的 `task-ipi` 与 `task-kernel-timer` 已经逐项串行验证，x86_64、

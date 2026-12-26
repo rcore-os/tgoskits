@@ -106,6 +106,18 @@ impl Devices {
         Ok(Session { url, key })
     }
 
+    async fn session(&self, actor: &Actor) -> Result<Session, Code> {
+        let mut slot = actor.session.lock().await;
+        if slot.is_none() {
+            *slot = Some(
+                self.connect()
+                    .await
+                    .map_err(|_| Code::SERVICE_UNAVAILABLE)?,
+            );
+        }
+        slot.clone().ok_or(Code::SERVICE_UNAVAILABLE)
+    }
+
     async fn request(
         &self,
         actor: Actor,
@@ -113,17 +125,7 @@ impl Devices {
         path: String,
         body: Bytes,
     ) -> Result<Response, Code> {
-        let device = {
-            let mut slot = actor.session.lock().await;
-            if slot.is_none() {
-                *slot = Some(
-                    self.connect()
-                        .await
-                        .map_err(|_| Code::SERVICE_UNAVAILABLE)?,
-                );
-            }
-            slot.clone().ok_or(Code::SERVICE_UNAVAILABLE)?
-        };
+        let device = self.session(&actor).await?;
         let response = self
             .client
             .request(method, format!("{}{path}", device.url))
@@ -180,4 +182,74 @@ pub(crate) async fn proxy(
     app.devices
         .request(actor, method, format!("/jobs/{id}/{action}"), body)
         .await
+}
+
+pub(crate) async fn stream(
+    State(app): State<Arc<App>>,
+    Extension(actor): Extension<Actor>,
+    Path((id, kind)): Path<(Uuid, String)>,
+    upgrade: axum::extract::WebSocketUpgrade,
+) -> Result<Response, Code> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    if !matches!(kind.as_str(), "rfb" | "rtc" | "input") {
+        return Err(Code::NOT_FOUND);
+    }
+    let device = app.devices.session(&actor).await?;
+    let url = device.url.replacen("http://", "ws://", 1);
+    let mut request = format!("{url}/jobs/{id}/stream/{kind}")
+        .into_client_request()
+        .map_err(|_| Code::BAD_GATEWAY)?;
+    request.headers_mut().insert(
+        header::ORIGIN,
+        device.url.parse().map_err(|_| Code::BAD_GATEWAY)?,
+    );
+    request.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {}", device.key)
+            .parse()
+            .map_err(|_| Code::BAD_GATEWAY)?,
+    );
+    let (upstream, _) = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio_tungstenite::connect_async_with_config(request, None, true),
+    )
+    .await
+    .map_err(|_| Code::GATEWAY_TIMEOUT)?
+    .map_err(|_| Code::BAD_GATEWAY)?;
+    Ok(upgrade
+        .protocols(["console.v1"])
+        .max_message_size(65536)
+        .max_frame_size(65536)
+        .on_upgrade(move |browser| async move {
+            let lifetime =
+                Duration::from_secs_f64((actor.expires - crate::workspace::now()).max(0.0));
+            let _ = tokio::time::timeout(lifetime, relay(browser, upstream)).await;
+        }))
+}
+
+async fn relay(
+    mut browser: axum::extract::ws::WebSocket,
+    mut upstream: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) -> Result<()> {
+    use axum::extract::ws::Message as Browser;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as Device;
+    loop {
+        tokio::select! {
+            message = browser.recv() => match message.transpose()? {
+                Some(Browser::Binary(data)) => upstream.send(Device::Binary(data)).await?,
+                Some(Browser::Text(data)) => upstream.send(Device::text(data.as_str())).await?,
+                Some(Browser::Ping(_) | Browser::Pong(_)) => continue,
+                _ => return Ok(()),
+            },
+            message = upstream.next() => match message.transpose()? {
+                Some(Device::Binary(data)) => browser.send(Browser::Binary(data)).await?,
+                Some(Device::Text(data)) => browser.send(Browser::Text(data.as_str().into())).await?,
+                Some(Device::Ping(_) | Device::Pong(_)) => continue,
+                _ => return Ok(()),
+            }
+        }
+    }
 }

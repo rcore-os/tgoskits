@@ -1,6 +1,6 @@
 [package]
 name = "sg200x-audio"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 authors.workspace = true
 repository.workspace = true
@@ -16,4 +16,6 @@ dma-api.workspace = true
 mmio-api.workspace = true
 mbarrier.workspace = true
 rdif-audio.workspace = true
-spin.workspace = true
+
+[dev-dependencies]
+rdif-audio = { workspace = true, features = ["host-test"] }

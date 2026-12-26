@@ -31,7 +31,7 @@
 | 物理位置 | 选择ID |
 | --- | --- |
 | `qemu/standard/system` | `qemu/system` |
-| `system/memory/syscall-test-brk` | `qemu/syscall-test-brk`或`qemu/system/syscall-test-brk` |
+| `system/devices/test-dev-kmsg` | `qemu/test-dev-kmsg`或`qemu/system/test-dev-kmsg` |
 | `qemu/x86_64/ahci-single` | `ahci-single` |
 | `qemu/x86_64/timer-preemption` | `timer-preemption-x86` |
 | `qemu/x86_64/e1000/system` | `qemu-e1000/system` |
@@ -48,7 +48,7 @@ ARM的旧`gicv2-boot`、`qemu/gicv2-boot`、`qemu/standard/gicv2-boot`选择运�
 cargo xtask starry test qemu --arch riscv64
 cargo xtask starry test qemu --arch aarch64 --list
 cargo xtask starry test qemu --arch riscv64 -c qemu/system
-cargo xtask starry test qemu --arch riscv64 -c qemu/syscall-test-brk
+cargo xtask starry test qemu --arch riscv64 -c qemu/test-dev-kmsg
 cargo xtask starry test qemu --arch x86_64 -c timer-preemption-x86
 cargo xtask starry test board --board orangepi-5-plus --list
 cargo xtask starry test board --board orangepi-5-plus -c exec-cache,pwm-sysfs --server <host> --port <port>

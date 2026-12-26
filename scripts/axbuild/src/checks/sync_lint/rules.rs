@@ -10,6 +10,7 @@ pub(super) enum Rule {
     WaitCondition,
     PublishBeforeNotify,
     MixedOrdering,
+    LockBoundary,
 }
 
 impl Rule {
@@ -18,6 +19,7 @@ impl Rule {
             Self::WaitCondition => "suspicious_relaxed_wait_condition",
             Self::PublishBeforeNotify => "suspicious_relaxed_publish_before_notify",
             Self::MixedOrdering => "suspicious_relaxed_mixed_ordering",
+            Self::LockBoundary => "foreign_lock_boundary",
         }
     }
 }

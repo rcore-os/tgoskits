@@ -109,6 +109,16 @@ impl AxvmManager {
     /// Indexes builtin configurations only; it never creates or starts a VM.
     pub fn init_builtin_catalog(&self) -> Result<()> {
         let catalog = crate::config::load_builtin_catalog()?;
+        if let Some(owner) = axvm::native_power::host_native_power_policy().delegated_id() {
+            if catalog.get(owner).is_none() {
+                bail!(
+                    "host bootarg axvisor.native_cpu_dvfs_owner={owner} does not name a builtin VM \
+                     configuration"
+                );
+            }
+            axvm::native_power::ensure_delegated_platform_supported()
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+        }
         self.builtin
             .set(catalog)
             .map_err(|_| anyhow!("builtin guest catalog is already initialized"))?;
@@ -121,11 +131,16 @@ impl AxvmManager {
             .expect("builtin guest catalog is initialized before services start")
     }
 
-    fn create_vm_from_toml_locked(&self, raw_cfg: &str) -> Result<(VmOperation<VmHandle>, bool)> {
+    fn create_vm_from_toml_locked(
+        &self,
+        raw_cfg: &str,
+        is_builtin: bool,
+    ) -> Result<(VmOperation<VmHandle>, bool)> {
         let prepared = crate::config::prepare_guest_vm(
             raw_cfg,
             self.cpu_freq_backend.clone(),
             &Self::ivshmem_registry(),
+            is_builtin,
         )?;
         let release_host_filesystem = prepared.release_host_filesystem;
         let operation = self.create_plan_locked(prepared.plan)?;
@@ -135,7 +150,8 @@ impl AxvmManager {
     /// Creates one VM and waits until its control task has finished setup.
     pub fn create_vm_from_toml_and_wait(&self, raw_cfg: &str) -> Result<VmHandle> {
         let _lifecycle = self.lifecycle.lock_unpoisoned();
-        let (operation, release_host_filesystem) = self.create_vm_from_toml_locked(raw_cfg)?;
+        let (operation, release_host_filesystem) =
+            self.create_vm_from_toml_locked(raw_cfg, false)?;
         self.complete_created_vm_locked(operation, release_host_filesystem)
     }
 
@@ -160,7 +176,7 @@ impl AxvmManager {
         }
         config.base.id = id;
         let raw = toml::to_string(&config).context("serialize automatically numbered VM")?;
-        let (operation, release_host_filesystem) = self.create_vm_from_toml_locked(&raw)?;
+        let (operation, release_host_filesystem) = self.create_vm_from_toml_locked(&raw, false)?;
         self.complete_created_vm_locked(operation, release_host_filesystem)
     }
 
@@ -282,7 +298,7 @@ impl AxvmManager {
 
         if let Some(entry) = self.builtin_catalog().get(vm_id) {
             let (operation, release_host_filesystem) = self
-                .create_vm_from_toml_locked(entry.toml())
+                .create_vm_from_toml_locked(entry.toml(), true)
                 .with_context(|| format!("create builtin VM[{vm_id}] from `{}`", entry.path()))?;
             return self
                 .complete_created_vm_locked(operation, release_host_filesystem)
@@ -295,7 +311,7 @@ impl AxvmManager {
             return Err(anyhow!(VmCandidateNotFound { vm_id }));
         };
         let (operation, release_host_filesystem) = self
-            .create_vm_from_toml_locked(entry.toml())
+            .create_vm_from_toml_locked(entry.toml(), false)
             .with_context(|| format!("create VM[{vm_id}] from VM pool entry `{}`", entry.path()))?;
         self.complete_created_vm_locked(operation, release_host_filesystem)
             .with_context(|| {
@@ -335,7 +351,7 @@ impl AxvmManager {
                     .get(vm_id)
                     .expect("builtin ID was validated above");
                 let (operation, needs_release) = self
-                    .create_vm_from_toml_locked(entry.toml())
+                    .create_vm_from_toml_locked(entry.toml(), true)
                     .with_context(|| {
                         format!("create builtin VM[{vm_id}] from `{}`", entry.path())
                     })?;
