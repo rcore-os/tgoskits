@@ -1306,7 +1306,7 @@ static int test_fchdir_deleted_dir(const char *base_dir)
     char buf[PATH_MAX + 16];
     int del_fd = -1;
     int failed = 0;
-    int recreated = 0;
+    int exists = 0;
 
     snprintf(del_dir, sizeof(del_dir), "%s/deleted-dir", base_dir);
     snprintf(expected, sizeof(expected), "%s/deleted-dir (deleted)", base_dir);
@@ -1315,17 +1315,19 @@ static int test_fchdir_deleted_dir(const char *base_dir)
         perror("FAIL: mkdir deleted-dir");
         return 1;
     }
+    exists = 1;
     del_fd = open(del_dir, O_RDONLY | O_DIRECTORY);
     if (del_fd < 0) {
         perror("FAIL: open deleted-dir");
-        rmdir(del_dir);
-        return 1;
+        failed = 1;
+        goto cleanup;
     }
     if (rmdir(del_dir) != 0) {
         perror("FAIL: rmdir deleted-dir while fd open");
         failed = 1;
         goto cleanup;
     }
+    exists = 0;
     if (syscall(SYS_fchdir, del_fd) != 0) {
         perror("FAIL: fchdir(deleted dir fd)");
         failed = 1;
@@ -1347,7 +1349,7 @@ static int test_fchdir_deleted_dir(const char *base_dir)
         failed = 1;
         goto cleanup;
     }
-    recreated = 1;
+    exists = 1;
     if (readlink_to("/proc/self/cwd", buf, sizeof(buf)) < 0) {
         failed = 1;
         goto cleanup;
@@ -1361,12 +1363,11 @@ static int test_fchdir_deleted_dir(const char *base_dir)
     }
 
 cleanup:
-    if (chdir(base_dir) != 0) {
-        perror("FAIL: restore cwd after deleted-dir fchdir test");
-        failed = 1;
+    fixture_release(chdir(base_dir), "restore cwd after deleted-dir fchdir test", &failed);
+    fixture_release(close_owned(&del_fd), "close deleted-dir descriptor", &failed);
+    if (exists) {
+        fixture_release(rmdir(del_dir), "remove deleted-dir fixture", &failed);
     }
-    if (del_fd >= 0) close(del_fd);
-    if (recreated) rmdir(del_dir);
     return failed;
 }
 
@@ -1381,6 +1382,9 @@ static int test_cwd_renamed_dir(const char *base_dir)
     char child_in_new[PATH_MAX];
     char expected_deleted[PATH_MAX + 16];
     char buf[PATH_MAX + 16];
+    const char *live_dir = NULL;
+    const char *live_child = NULL;
+    int dst_parent_created = 0;
     int failed = 0;
 
     snprintf(old_dir, sizeof(old_dir), "%s/rename-old", base_dir);
@@ -1392,11 +1396,18 @@ static int test_cwd_renamed_dir(const char *base_dir)
     snprintf(child_in_new, sizeof(child_in_new), "%s/rename-new/child", base_dir);
     snprintf(expected_deleted, sizeof(expected_deleted), "%s/rename-new (deleted)", base_dir);
 
-    if (mkdir(old_dir, 0755) != 0 || mkdir(dst_parent, 0755) != 0) {
-        perror("FAIL: prepare rename cwd directories");
+    if (mkdir(old_dir, 0755) != 0) {
+        perror("FAIL: prepare rename-old directory");
         failed = 1;
         goto cleanup;
     }
+    live_dir = old_dir;
+    if (mkdir(dst_parent, 0755) != 0) {
+        perror("FAIL: prepare rename-dst directory");
+        failed = 1;
+        goto cleanup;
+    }
+    dst_parent_created = 1;
     if (chdir(old_dir) != 0) {
         perror("FAIL: chdir(old_dir)");
         failed = 1;
@@ -1411,6 +1422,7 @@ static int test_cwd_renamed_dir(const char *base_dir)
         failed = 1;
         goto cleanup;
     }
+    live_dir = mid_dir;
     if (assert_cwd_matches(mid_dir, "after first cwd rename") < 0) {
         failed = 1;
         goto cleanup;
@@ -1420,6 +1432,7 @@ static int test_cwd_renamed_dir(const char *base_dir)
         failed = 1;
         goto cleanup;
     }
+    live_dir = new_dir;
     if (assert_cwd_matches(new_dir, "after second cwd rename") < 0) {
         failed = 1;
         goto cleanup;
@@ -1429,12 +1442,19 @@ static int test_cwd_renamed_dir(const char *base_dir)
         failed = 1;
         goto cleanup;
     }
+    live_dir = moved_dir;
     if (assert_cwd_matches(moved_dir, "after cross-parent cwd rename") < 0) {
         failed = 1;
         goto cleanup;
     }
 
-    if (mkdir(child_in_moved, 0755) != 0 || chdir(child_in_moved) != 0) {
+    if (mkdir(child_in_moved, 0755) != 0) {
+        perror("FAIL: create child directory for ancestor rename");
+        failed = 1;
+        goto cleanup;
+    }
+    live_child = child_in_moved;
+    if (chdir(child_in_moved) != 0) {
         perror("FAIL: enter child directory for ancestor rename");
         failed = 1;
         goto cleanup;
@@ -1444,15 +1464,24 @@ static int test_cwd_renamed_dir(const char *base_dir)
         failed = 1;
         goto cleanup;
     }
+    live_dir = new_dir;
+    live_child = child_in_new;
     if (assert_cwd_matches(child_in_new, "after ancestor directory rename") < 0) {
         failed = 1;
         goto cleanup;
     }
-    if (chdir(new_dir) != 0 || rmdir(child_in_new) != 0 || rmdir(new_dir) != 0) {
+    if (chdir(new_dir) != 0 || rmdir(child_in_new) != 0) {
+        perror("FAIL: rmdir renamed cwd child directory");
+        failed = 1;
+        goto cleanup;
+    }
+    live_child = NULL;
+    if (rmdir(new_dir) != 0) {
         perror("FAIL: rmdir renamed cwd directory");
         failed = 1;
         goto cleanup;
     }
+    live_dir = NULL;
     if (readlink_to("/proc/self/cwd", buf, sizeof(buf)) < 0) {
         failed = 1;
         goto cleanup;
@@ -1465,21 +1494,20 @@ static int test_cwd_renamed_dir(const char *base_dir)
     }
 
 cleanup:
-    if (chdir(base_dir) != 0) {
-        perror("FAIL: restore cwd after rename cwd test");
-        failed = 1;
+    fixture_release(chdir(base_dir), "restore cwd after rename cwd test", &failed);
+    if (live_child != NULL) {
+        fixture_release(rmdir(live_child), "remove renamed cwd child fixture", &failed);
     }
-    rmdir(child_in_new);
-    rmdir(child_in_moved);
-    rmdir(moved_dir);
-    rmdir(new_dir);
-    rmdir(mid_dir);
-    rmdir(old_dir);
-    rmdir(dst_parent);
+    if (live_dir != NULL) {
+        fixture_release(rmdir(live_dir), "remove renamed cwd directory fixture", &failed);
+    }
+    if (dst_parent_created) {
+        fixture_release(rmdir(dst_parent), "remove rename destination parent fixture", &failed);
+    }
     return failed;
 }
 
-static int test_fchdir_unprivileged_eacces(const char *nox_path, const char *expected_cwd)
+static int test_fchdir_unprivileged_eacces(int nox_fd, int nox_path_fd, const char *expected_cwd)
 {
     if (geteuid() == 0) {
         if (setgid(65534) != 0 || setuid(65534) != 0) {
@@ -1488,30 +1516,18 @@ static int test_fchdir_unprivileged_eacces(const char *nox_path, const char *exp
         }
     }
 
-    int fd = open(nox_path, O_RDONLY | O_DIRECTORY);
-    if (fd < 0) {
-        perror("FAIL: open non-executable dir O_RDONLY|O_DIRECTORY");
-        return 1;
-    }
     errno = 0;
-    long ret = syscall(SYS_fchdir, fd);
+    long ret = syscall(SYS_fchdir, nox_fd);
     int saved_errno = errno;
-    close(fd);
     if (ret != -1 || saved_errno != EACCES) {
         fprintf(stderr, "FAIL: fchdir(0444 dir) returned %ld errno=%d (expected -1 EACCES)\n",
                 ret, saved_errno);
         return 1;
     }
 
-    int path_fd = open(nox_path, O_PATH | O_DIRECTORY);
-    if (path_fd < 0) {
-        perror("FAIL: open non-executable dir O_PATH|O_DIRECTORY");
-        return 1;
-    }
     errno = 0;
-    ret = syscall(SYS_fchdir, path_fd);
+    ret = syscall(SYS_fchdir, nox_path_fd);
     saved_errno = errno;
-    close(path_fd);
     if (ret != -1 || saved_errno != EACCES) {
         fprintf(stderr,
                 "FAIL: fchdir(O_PATH 0444 dir) returned %ld errno=%d (expected -1 EACCES)\n",
@@ -1525,17 +1541,22 @@ static int test_fchdir_unprivileged_eacces(const char *nox_path, const char *exp
 
 static int test_fchdir(void)
 {
-    char base[] = "/tmp/starry-fchdir-XXXXXX";
-    if (mkdtemp(base) == NULL) {
+    char base[PATH_MAX];
+    if (test_workspace_path(base, sizeof(base), "fchdir-XXXXXX") != 0 || mkdtemp(base) == NULL) {
         perror("FAIL: mkdtemp for fchdir");
         return 1;
     }
 
     int failed = 0;
+    int sub_created = 0;
+    int nox_created = 0;
+    int reg_created = 0;
     int reg_fd = -1;
     int reg_path_fd = -1;
     int sub_fd = -1;
     int base_path_fd = -1;
+    int nox_fd = -1;
+    int nox_path_fd = -1;
     char sub[PATH_MAX];
     char nox[PATH_MAX];
     char reg[PATH_MAX];
@@ -1544,9 +1565,20 @@ static int test_fchdir(void)
     snprintf(nox, sizeof(nox), "%s/nox", base);
     snprintf(reg, sizeof(reg), "%s/reg", base);
 
-    if (chmod(base, 0755) != 0 || mkdir(sub, 0755) != 0 || mkdir(nox, 0444) != 0
-        || chmod(nox, 0444) != 0) {
-        perror("FAIL: prepare fchdir test directories");
+    if (chmod(base, 0755) != 0 || mkdir(sub, 0755) != 0) {
+        perror("FAIL: prepare fchdir base/sub directories");
+        failed = 1;
+        goto cleanup;
+    }
+    sub_created = 1;
+    if (mkdir(nox, 0444) != 0) {
+        perror("FAIL: create fchdir nox directory");
+        failed = 1;
+        goto cleanup;
+    }
+    nox_created = 1;
+    if (chmod(nox, 0444) != 0) {
+        perror("FAIL: chmod fchdir nox directory");
         failed = 1;
         goto cleanup;
     }
@@ -1556,6 +1588,7 @@ static int test_fchdir(void)
         failed = 1;
         goto cleanup;
     }
+    reg_created = 1;
 
     if (assert_cwd_matches("/", "before fchdir tests") < 0) {
         failed = 1;
@@ -1661,10 +1694,18 @@ static int test_fchdir(void)
         goto cleanup;
     }
 
+    nox_fd = open(nox, O_RDONLY | O_DIRECTORY);
+    nox_path_fd = open(nox, O_PATH | O_DIRECTORY);
+    if (nox_fd < 0 || nox_path_fd < 0) {
+        perror("FAIL: open non-executable dir for fchdir EACCES check");
+        failed = 1;
+        goto cleanup;
+    }
+
     fflush(NULL);
     child = fork();
     if (child == 0) {
-        _exit(test_fchdir_unprivileged_eacces(nox, base));
+        _exit(test_fchdir_unprivileged_eacces(nox_fd, nox_path_fd, base));
     }
     status = 0;
     if (child < 0 || waitpid(child, &status, 0) != child
@@ -1676,19 +1717,24 @@ static int test_fchdir(void)
     printf("INFO: fchdir validates fd/type/permission and updates /proc/self/cwd\n");
 
 cleanup:
-    if (reg_fd >= 0) close(reg_fd);
-    if (reg_path_fd >= 0) close(reg_path_fd);
-    if (sub_fd >= 0) close(sub_fd);
-    if (base_path_fd >= 0) close(base_path_fd);
-    if (chdir("/") != 0) {
-        perror("FAIL: restore cwd to / after fchdir tests");
-        failed = 1;
+    fixture_release(close_owned(&nox_fd), "close fchdir nox descriptor", &failed);
+    fixture_release(close_owned(&nox_path_fd), "close fchdir nox O_PATH descriptor", &failed);
+    fixture_release(close_owned(&reg_fd), "close fchdir reg descriptor", &failed);
+    fixture_release(close_owned(&reg_path_fd), "close fchdir reg O_PATH descriptor", &failed);
+    fixture_release(close_owned(&sub_fd), "close fchdir sub descriptor", &failed);
+    fixture_release(close_owned(&base_path_fd), "close fchdir base O_PATH descriptor", &failed);
+    fixture_release(chdir("/"), "restore cwd to / after fchdir tests", &failed);
+    if (reg_created) {
+        fixture_release(unlink(reg), "remove fchdir reg fixture", &failed);
     }
-    unlink(reg);
-    chmod(nox, 0755);
-    rmdir(nox);
-    rmdir(sub);
-    rmdir(base);
+    if (nox_created) {
+        fixture_release(chmod(nox, 0755), "restore fchdir nox mode", &failed);
+        fixture_release(rmdir(nox), "remove fchdir nox fixture", &failed);
+    }
+    if (sub_created) {
+        fixture_release(rmdir(sub), "remove fchdir sub fixture", &failed);
+    }
+    fixture_release(rmdir(base), "remove fchdir base fixture", &failed);
     return failed;
 }
 
