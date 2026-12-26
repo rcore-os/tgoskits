@@ -25,10 +25,10 @@ RUNTIME_MEMORY_PATTERN = re.compile(
     r"reduction_percent=(?P<reduction>\S+)"
 )
 STARRY_SYSBENCH_PATTERN = re.compile(
-    r"METRIC\s+(?P<case>\S+)\s+events_per_second\s+(?P<value>[-+]?\d+(?:\.\d+)?)"
+    r"\bMETRIC\s+(?P<case>\S+)\s+events_per_second\s+(?P<value>[-+]?\d+(?:\.\d+)?)(?!\S)"
 )
 STARRY_BLOCK_IO_PATTERN = re.compile(
-    r"BLOCK_BENCH_RESULT\s+op=(?P<case>\S+).*?mib_s=(?P<value>[-+]?\d+(?:\.\d+)?)"
+    r"\bBLOCK_BENCH_RESULT\s+op=(?P<case>\S+)\s+(?:\S+\s+)*?mib_s=(?P<value>[-+]?\d+(?:\.\d+)?)(?!\S)"
 )
 STARRY_BLOCK_RW_PATTERN = re.compile(
     r"block-rw-bench:\s+case=(?P<case>\S+)(?P<fields>.*)"
@@ -40,22 +40,22 @@ STARRY_BLOCK_RW_CONFIG_PATTERN = re.compile(
     r"boundary_coverage=(?P<boundary_coverage>\S+)\s+"
 )
 STARRY_COMPILE_PATTERN = re.compile(
-    r"COMPILE_SIM_RESULT\s+jobs=(?P<jobs>\d+).*?median_us=(?P<value>\d+)"
+    r"\bCOMPILE_SIM_RESULT\s+jobs=(?P<jobs>\d+)\s+(?:\S+\s+)*?median_us=(?P<value>\d+)(?!\S)"
 )
 STARRY_COMPILE_SPEEDUP_PATTERN = re.compile(
-    r"COMPILE_SIM_SPEEDUP\s+.*?speedup_milli=(?P<value>\d+)"
+    r"\bCOMPILE_SIM_SPEEDUP\s+(?:\S+\s+)*?speedup_milli=(?P<value>\d+)(?!\S)"
 )
 STARRY_HACKBENCH_PATTERN = re.compile(
-    r"LTP_HACKBENCH_RESULT\s+mode=(?P<mode>\S+)\s+cpus=(?P<cpus>\d+).*?median_us=(?P<value>\d+)"
+    r"\bLTP_HACKBENCH_RESULT\s+mode=(?P<mode>\S+)\s+cpus=(?P<cpus>\d+)\s+(?:\S+\s+)*?median_us=(?P<value>\d+)(?!\S)"
 )
 STARRY_HACKBENCH_SPEEDUP_PATTERN = re.compile(
-    r"LTP_HACKBENCH_SPEEDUP\s+mode=(?P<mode>\S+).*?speedup_milli=(?P<value>\d+)"
+    r"\bLTP_HACKBENCH_SPEEDUP\s+mode=(?P<mode>\S+)\s+(?:\S+\s+)*?speedup_milli=(?P<value>\d+)(?!\S)"
 )
 STARRY_NETSTRESS_PATTERN = re.compile(
-    r"LTP_NETSTRESS_RESULT\s+case=(?P<case>\S+)\s+median_ms=(?P<value>[-+]?\d+(?:\.\d+)?)"
+    r"\bLTP_NETSTRESS_RESULT\s+case=(?P<case>\S+)\s+median_ms=(?P<value>[-+]?\d+(?:\.\d+)?)(?!\S)"
 )
 STARRY_WAKEUP_PATTERN = re.compile(
-    r"WAKEUP_LATENCY_RESULT\s+(?P<payload>\{.*\})"
+    r"\bWAKEUP_LATENCY_RESULT\s+(?P<payload>\{.*\})"
 )
 STARRY_UVC_PATTERN = re.compile(
     r"UVC_RKNN_BENCH_RESULT\s+(?P<fields>.*)"
@@ -64,7 +64,7 @@ STARRY_TENNIS_PATTERN = re.compile(
     r"AKARS_TENNIS_BENCH_RESULT\s+(?P<fields>.*)"
 )
 STARRY_NETWORK_PATTERN = re.compile(
-    r"STARRY_NETWORK_BENCH_RESULT\s+case=(?P<case>\S+)\s+direction=(?P<direction>\S+)\s+median_mbps=(?P<value>[-+]?\d+(?:\.\d+)?)"
+    r"\bSTARRY_NETWORK_BENCH_RESULT\s+case=(?P<case>\S+)\s+direction=(?P<direction>\S+)\s+median_mbps=(?P<value>[-+]?\d+(?:\.\d+)?)(?!\S)"
 )
 STARRY_UVC_FPS_PATTERN = re.compile(r"uvc-fps:\s+done\s+(?P<fields>.*)")
 COMPONENT_CHECK_MODES = {
@@ -400,7 +400,9 @@ def _runtime_memory_metrics(
     return metrics
 
 
-def render_report(check_id: str, check_name: str, log_text: str) -> str:
+def render_report(
+    check_id: str, check_name: str, log_text: str, metric_family: str | None = None
+) -> str:
     mode = _component_mode(check_id)
     component_metrics, axvisor_results, starry_metrics = _parse_results(log_text, mode)
     runtime_metrics = _runtime_memory_metrics(
@@ -409,6 +411,11 @@ def render_report(check_id: str, check_name: str, log_text: str) -> str:
     vcpu_samples, vcpu_results, ivshmem_cases, ivshmem_results, task_switch_groups = axvisor_results
     roundtrip_cases = [case for case in ivshmem_cases if case.get("mode") == "roundtrip"]
     legacy_cases = [case for case in ivshmem_cases if "mode" not in case]
+
+    if metric_family and not any(
+        item["name"].startswith(f"{metric_family}/") for item in starry_metrics
+    ):
+        raise ValueError(f"missing Starry benchmark metrics for {metric_family}")
 
     sections = [
         section
@@ -553,11 +560,13 @@ def render_benchmarks(log_text: str, check_id: str = "") -> list[dict[str, objec
 def _append_metric(
     metrics: list[dict[str, object]], name: str, unit: str, value: str | int | float
 ) -> None:
+    if isinstance(value, bool):
+        return
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return
-    if not number == number or number in (float("inf"), float("-inf")):
+    if not math.isfinite(number):
         return
     metrics.append({"name": name, "unit": unit, "value": number})
 
@@ -706,6 +715,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Render CI performance results")
     parser.add_argument("--check-id")
     parser.add_argument("--check-name")
+    parser.add_argument("--metric-family", help="Require this Starry metric family in the log")
     parser.add_argument("--log", type=Path, required=True)
     parser.add_argument("--output", type=Path)
     parser.add_argument(
@@ -721,6 +731,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mode", choices=("load", "call"), help="Required with --summary")
     args = parser.parse_args()
     if args.summary:
+        if args.metric_family is not None:
+            parser.error("--summary does not accept --metric-family")
         if args.mode is None:
             parser.error("--summary requires --mode load or --mode call")
         if args.check_id is not None or args.check_name is not None:
@@ -744,7 +756,7 @@ def main() -> int:
                 sys.stdout.reconfigure(encoding="utf-8")
             print(summary)
             return 0
-        report = render_report(args.check_id, args.check_name, log_text)
+        report = render_report(args.check_id, args.check_name, log_text, args.metric_family)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(report, encoding="utf-8")
         if args.json_output is not None:

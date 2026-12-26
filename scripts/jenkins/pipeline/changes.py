@@ -1,20 +1,21 @@
 """Select Jenkins checks using the repository's package graph and test discovery."""
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 import os
 import re
 import subprocess
 import sys
+import tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "test"))
 from ci_impact import ImpactError, analyze_pull_request, load_workspace_package_roots, test_suite_os
 from ci_suite import (KTEST_SUITE_KINDS, SuiteRouteError, _ktest_selections,
                       check_matches_input, resolve_suite_selections)
-from routing import route_checks
+from routing import guest_builds, route_checks
 
 
-def match_reason(check, impact, inputs):
+def match_reason(check, impact, inputs, *, path_only=False):
     # Registered ktests may live in standalone packages outside the OS suite roots.
     registrations = [(check, entry) for entry in check.get("suite", ()) if entry["kind"] in KTEST_SUITE_KINDS]
     if registrations and (
@@ -26,6 +27,9 @@ def match_reason(check, impact, inputs):
     paths = check.get("impact_paths", ())
     if any(Path(path).is_relative_to(prefix) for prefix in paths for path in impact.changed_paths):
         return "path"
+    # Application-only edits keep explicit dependencies such as qperf above.
+    if path_only:
+        return None
     if impact.exclusive and impact.test_suite_paths:
         return None
     targets = set(check.get("impact_targets", ()))
@@ -37,7 +41,9 @@ def match_reason(check, impact, inputs):
     systems = {target.partition(":")[0] for target in targets}
     if systems.intersection(impact.affected_oses):
         return "system"
-    if not impact.input_selections and targets.intersection(impact.targets):
+    # Inputs alone can identify a specific board or QEMU suite. With package
+    # changes, targets also include independent axtest architectures.
+    if (not impact.input_selections or impact.changed_packages) and targets.intersection(impact.targets):
         return "target"
     if any(check_matches_input(check, key) or
            (key.endswith(":all") and key.partition(":")[0] in systems) for key in inputs):
@@ -89,6 +95,31 @@ def comparison_base(root, since, report, *, event):
         return ""
 
 
+def guest_lock_only(root, base, packages):
+    """Ignore only dependency lists of standalone guests, never shared resolutions."""
+    def snapshot(revision):
+        data = subprocess.check_output(["git", "show", f"{revision}:Cargo.lock"],
+                                       cwd=root, timeout=30, text=True)
+        lock = tomllib.loads(data)
+        if lock.get("version") not in (3, 4):
+            raise ValueError("Unsupported Cargo.lock format")
+        found = set()
+        for entry in lock["package"]:
+            deps = entry.get("dependencies", [])
+            if not isinstance(deps, list) or not all(isinstance(dep, str) for dep in deps):
+                raise ValueError("Invalid Cargo.lock dependencies")
+            if entry["name"] in packages and "source" not in entry:
+                found.add(entry["name"])
+                entry.pop("dependencies", None)
+            elif any(dep.partition(" ")[0] in packages for dep in deps):
+                raise ValueError("Guest package has other consumers")
+        if found != packages:
+            raise ValueError("Missing guest in Cargo.lock")
+        return lock
+
+    return snapshot(base) == snapshot("HEAD")
+
+
 def incremental(root, checks, base, report):
     try:
         # The selected commit's history includes this base on every host.
@@ -100,17 +131,60 @@ def incremental(root, checks, base, report):
     except (ImpactError, OSError, subprocess.TimeoutExpired) as error:
         return full(checks, report, error)
     report.update(asdict(impact), strategy="incremental")
-    if impact.full:
+    # The shared classifier ignores some app inputs before considering Cargo.lock.
+    # Defer only that fallback until Jenkins has resolved the exact Guest owners.
+    if impact.full and not (impact.ignored_apps and set(impact.changed_paths).difference(
+            impact.ignored_apps, impact.ignored_markdown) == {"Cargo.lock"}):
         return full(checks, report, impact.reason)
     if any(p.startswith(("jenkins/", "scripts/jenkins/")) for p in impact.changed_paths):
         return full(checks, report, "Jenkins configuration changed")
 
-    return select(root, checks, impact, base, report)
+    return select(root, checks, impact, base, report, roots=roots)
 
 
-def select(root, checks, impact, since, report=None):
+def select(root, checks, impact, since, report=None, *, roots=None):
     report = {} if report is None else report
     checks, broad, narrowable = route_checks(root, checks)
+    app_paths = {Path(p) for p in impact.changed_paths
+                 if p.startswith("apps/") and p not in impact.ignored_markdown}
+    guests, covered, packages = set(), set(), set()
+    if app_paths:
+        try:
+            if roots is None:
+                roots = load_workspace_package_roots(root)
+            for check in checks:
+                for package, config in guest_builds(root, check):
+                    directory = roots[package]
+                    matches = {p for p in app_paths if p == config or p.is_relative_to(directory)}
+                    if matches:
+                        guests.add(check["id"])
+                        packages.add(package)
+                        covered.update(map(str, matches))
+            if guests and "Cargo.lock" in impact.changed_paths:
+                if not guest_lock_only(root, since, packages):
+                    return full(checks, report, "Cargo.lock changes outside selected guests")
+                covered.add("Cargo.lock")
+                report["guest_lock_packages"] = sorted(packages)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            return full(checks, report, f"cannot resolve AxVisor guests: {error}")
+    # Nightly suites do not provide daily coverage for a soft global input.
+    nightly = {p for p in impact.test_suite_paths if p.startswith(("apps/", "benchmarks/"))}
+    if nightly:
+        report["nightly_paths"] = sorted(nightly)
+        daily = set(impact.changed_paths).difference(nightly, impact.ignored_apps, impact.ignored_markdown)
+        if daily == {"Cargo.lock"} and "Cargo.lock" not in covered:
+            return full(checks, report, "Cargo.lock has no accompanying daily input")
+    if impact.full:
+        if "Cargo.lock" not in covered:
+            return full(checks, report, impact.reason)
+        impact = replace(impact, full=False, targets=(), affected_oses=(), reason="Guest-only lockfile change")
+        report.update(asdict(impact))
+    # Suppress coarse architecture matches only when every other input has
+    # its own explicit path or suite route. Keep mixed package changes broad.
+    remaining = set(impact.changed_paths).difference(
+        covered, impact.ignored_apps, impact.ignored_markdown, impact.test_suite_paths)
+    path_only = (not remaining and not impact.changed_packages
+                 and any(p.startswith("apps/") for p in impact.changed_paths))
     inputs = {system + ":all" for system in broad
               if any(target.startswith(system + ":") for target in impact.targets)}
     for key in impact.input_selections:
@@ -120,10 +194,11 @@ def select(root, checks, impact, since, report=None):
 
     selected = {}
     for check in checks:
-        reason = match_reason(check, impact, inputs)
+        reason = ("guest" if check["id"] in guests else
+                  match_reason(check, impact, inputs, path_only=path_only))
         if reason:
             # A ktest registration owns the full command of its template.
-            command = check["command"] if reason == "ktest" else check.get("incremental_command", check["command"])
+            command = check["command"] if reason in ("ktest", "guest") else check.get("incremental_command", check["command"])
             selected[check["id"]] = dict(check, command=command, reason=reason)
 
     paths_by_system = {}
@@ -131,6 +206,10 @@ def select(root, checks, impact, since, report=None):
         system = test_suite_os(Path(path))
         if not system:
             return full(checks, report, f"unknown suite {path}")
+        # The shared resolver also knows nightly suites. They have no daily
+        # template, so resolving them here would expand the whole OS.
+        if path in nightly:
+            continue
         if system not in impact.affected_oses:
             paths_by_system.setdefault(system, []).append(path)
 
@@ -150,12 +229,21 @@ def select(root, checks, impact, since, report=None):
                 return full(checks, report, f"no checks for {system}")
             selected.update((c["id"], dict(c, reason="system-fallback")) for c in matches)
             continue
+        # Common inputs fan out to all suites before the resolver deduplicates
+        # leaves. Network fixtures only affect boards, even in a mixed change.
+        common = Path("test-suit/starryos/common")
+        all_suites = system == "starry" and any(
+            Path(path).is_relative_to(common) and not Path(path).is_relative_to(common / "network")
+            for path in paths
+        )
+        shared = {case.template_id for case in cases
+                  if system == "starry" and Path(case.source_path).match("starryos/qemu/standard/build-*.toml")}
         for case in cases:
             if case.template_id in selected:
                 continue
             template = templates[case.template_id]
             # Preserve extra invocations and lab-specific flags once per check.
-            if case.template_id not in narrowable:
+            if all_suites or case.template_id in shared or case.template_id not in narrowable:
                 selected[case.template_id] = dict(template, reason="suite")
                 continue
             selected[case.row_id] = dict(template, id=case.row_id, name=case.leaf_name,

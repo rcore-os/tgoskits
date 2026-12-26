@@ -30,7 +30,7 @@ flowchart TD
     J -.-> R
 ```
 
-[维护任务](../../jenkins/pipelines/system/maintenance.groovy)从[节点清单](pipeline/layout.py)读取主机分组。[健康报告](runtime/health.py)中的 `docker_daemon` 是 Docker 守护进程 ID 的短摘要，可对照同一主机上各节点的报告。标准镜像与 LVZ 镜像分别记录在 `standard` 和 `lvz`。节点名用于调度，不能直接当作容器名。需要查看容器时，在对应 Agent 的 Docker 上下文中执行第一条命令。将目标容器 ID 设为 `CONTAINER_ID` 后，用第二条命令检查是否自动回收。
+[维护任务](../../jenkins/pipelines/system/maintenance.groovy)从[节点清单](pipeline/layout.py)读取主机分组。[健康报告](runtime/health.py)中的 `docker_daemon` 是 Docker 守护进程 ID 的短摘要，可对照同一主机上各节点的报告。标准镜像、LVZ 镜像和 NixOS 镜像分别记录在 `standard`、`lvz` 和 `nix`。维护任务比对三种镜像的 ID，只对标准镜像和 LVZ 镜像探测 LoongArch QEMU 版本。节点名用于调度，不能直接当作容器名。需要查看容器时，在对应 Agent 的 Docker 上下文中执行第一条命令。将目标容器 ID 设为 `CONTAINER_ID` 后，用第二条命令检查是否自动回收。
 
 ```bash
 docker ps -a --format '{{.ID}} {{.Names}} {{.State}} {{.Image}}'
@@ -80,15 +80,17 @@ GitHub Runner 负责提交请求和跟踪输出，Jenkins Executor 负责实际�
 
 [主流水线](../../jenkins/pipelines/pipeline.groovy) 默认用 `controlRevision()` 从计划节点已获取的 SCM 配置分支解析控制脚本提交号。`snapshotControl()` 通过 `git archive` 将该提交的 Groovy、Python、变更分析工具和[固件清单](../../drivers/net/aic8800/firmware.sha256)提取到 `CONTROL_DIR`。子任务按父构建号取回这一份脚本，执行节点使用 `stash` 和 `unstash` 传递。控制快照中的 `cache-generation-ms` 记录生成该快照的 Jenkins 构建启动时间。主任务、子任务和执行节点传递同一份记录，复用 Maintenance 快照时也保留其原始时间。固件、Zephyr 和 ARM GCC 的入口只接受更新的时间戳，镜像仍使用索引时间。配置分支必须受信任且可解析。更新流水线后，先让旧构建排空，避免新旧版本混用父任务制品。
 
+子任务可能在升级后才开始执行，仍需调用父构建归档的[报告脚本](../../jenkins/pipelines/common/report.groovy)。入口保留 `runTest(command, minutes)` 两参数接口。只有 StarryOS Benchmark 工具构建阶段才在检查范围内设置 `CI_STASH_XTASK=true`，无需管理员配置。新版报告脚本在发布 JUnit 前保存工具并返回 `prepared-xtask`。旧脚本没有这个返回值，入口会在命令成功后补做传递，不会重复执行测试。旧报告脚本仍按原有顺序先发布 JUnit，再由入口传递工具。
+
 部署后手动运行 `tgoskits-ci`，如果提供完整 `EXPECTED_SHA` 并留空 `SINCE_REF`、`BASE_REF` 和 `CI_REF`，`auditedControl()` 会通过 [Copy Artifact](https://www.jenkins.io/doc/pipeline/steps/copyartifact/) 读取最近一次成功巡检的控制脚本。归档须在 24 小时内生成，仓库地址、配置分支和提交必须完全匹配，否则仍走 SCM。每台主机在锁内核对本地 24 小时内的同一巡检引用及 SHA，命中后为本次 CI 建立单独的构建引用，缺失时照常同步。Jenkins 读取流水线定义和维护任务预热仍需访问远端。推送、PR、定时任务和未指定 SHA 的手动构建保持原有流程。
 
 借用 Git 缓存时，如果检出或提取控制脚本失败，`checkoutRevision()` 清空控制目录和工作区，释放借用后独立检出一次。待测源码和控制脚本各自沿用已解析的提交。如果原提交无法获取，构建失败。收到中断信号时直接退出重试流程。
 
 ### 2.2 容器生命周期
 
-[执行脚本](pipeline/run_check.py) 读取计划中的镜像配置。普通任务使用标准镜像，LVZ 任务可在同一 Linux 节点上使用预缓存的专用镜像。普通任务统一使用 `linux`，板测仍限定在八个指定节点上。测试容器映射 `/dev/kvm`，QEMU 按测例参数选择加速方式。当前没有 AMD KVM 节点，暂停 AxVisor 的 AMD SVM 测例。
+[执行脚本](pipeline/run_check.py) 读取计划中的镜像配置。普通任务使用标准镜像，LVZ 任务可在同一 Linux 节点上使用预缓存的专用镜像。计划、检查和结果汇总统一限定在八个配置了 `linux` 标签的指定节点上。测试容器映射 `/dev/kvm`，QEMU 按测例参数选择加速方式。当前没有 AMD KVM 节点，暂停 AxVisor 的 AMD SVM 测例。
 
-[矩阵脚本](pipeline/matrix.py) 将 NixOS 测例的 `image = "nix"` 映射到 `docker.io/nixos/nix:2.33.1`。宿主机通过 [launch_nix()](runtime/docker_run.py) 启动容器，清单里的命令在容器内执行。[managed_run()](runtime/docker_run.py) 为标准、LVZ 和 NixOS 容器统一处理取消信号，保留各自的工具链和挂载方式。
+[矩阵脚本](pipeline/matrix.py) 将 NixOS 测例的 `image = "nix"` 映射到 `docker.io/nixos/nix:2.33.1`。宿主机通过 [launch_nix()](runtime/docker_run.py) 启动容器，容器内的登录 Shell 先执行 `set -e`，前置命令失败时停止执行，避免后续命令覆盖失败状态。[managed_run()](runtime/docker_run.py) 为标准、LVZ 和 NixOS 容器统一处理取消信号，保留各自的工具链和挂载方式。
 
 [容器脚本](runtime/docker_run.py) 通过 `--pull=never` 使用本地镜像，通过 `--rm` 在任务退出后回收容器。每项检查单独挂载工作区，启动时试写构建、缓存和输出目录。Rootless Docker 将容器 UID 0 映射到宿主机上的普通用户。
 
@@ -96,19 +98,33 @@ GitHub Runner 负责提交请求和跟踪输出，Jenkins Executor 负责实际�
 
 [流水线入口](../../jenkins/pipelines/pipeline.groovy)中的 `groups` 将子任务相对路径映射到计划阶段。主任务用这份映射配置制品复制权限，[控制器](../../jenkins/pipelines/common/controller.groovy)用相同路径触发子任务。发现无法映射的阶段时，控制器会在调度前报错。选中 Preflight 时必须先通过检查，其余选中的阶段才会并行启动。
 
-[主任务](../../jenkins/pipelines/common/controller.groovy) 固定提交后生成一次测试计划。子任务通过 [Copy Artifact](https://www.jenkins.io/doc/pipeline/steps/copyartifact/) 按父构建号读取归档，校验提交、请求编号、测试范围、事件和基准提交。任一标识不符或归档缺失时终止构建。校验通过后，Python 只为当前子任务生成执行记录，Groovy 按这些记录调度。手动独立运行子任务时重新计算计划。需要 Preflight 时先等其通过，再并行执行工作区、ArceOS、StarryOS 和 AxVisor 中有匹配检查的任务。手动范围只适用于手动事件，空计划会报错。
+[主任务](../../jenkins/pipelines/common/controller.groovy) 固定提交后生成一次测试计划。子任务通过 [Copy Artifact](https://www.jenkins.io/doc/pipeline/steps/copyartifact/) 按父构建号读取归档，校验提交、请求编号、测试范围、事件和基准提交。任一标识不符或归档缺失时终止构建。校验通过后，Python 只为当前子任务生成执行记录，Python 会用当前节点池更新历史计划中的标签。Groovy 最终按执行入口配置的节点池调度，旧控制快照中的通用 `linux` 标签不会扩大调度范围。手动独立运行子任务时重新计算计划。需要 Preflight 时先等其通过，再并行执行工作区、ArceOS、StarryOS 和 AxVisor 中有匹配检查的任务。手动范围只适用于手动事件，空计划会报错。
 
 [Sync lint](../../jenkins/checks/common/lint.toml) 成功后，容器内的 [执行脚本](pipeline/run_check.py) 去掉 `tg-xtask` 的调试符号。主任务等整个 Preflight 成功，再按它返回的构建号复制并归档二进制。下游先从同一父构建复制矩阵并核对身份，只有计划包含 Sync lint 且当前子任务需要 `cargo xtask` 时才复制工具。跨任务用 Copy Artifact，同一子任务内用 stash 分发。工具随构建制品轮转，不写入宿主机共享缓存。
 
+[单项重跑](README.md#按原计划重跑一项检查)在源码检出前将原主构建的 `matrix.json` 复制到独立控制目录。流水线验证构建编号、提交、阶段和检查 ID 后才允许 Git 缓存记录该提交。检出后复用同一份计划，恢复原触发类型和选测上下文。
+
 只有容器会运行制品。执行脚本用 `--help` 验证工具能否启动，成功时只在本次检查的 Bash 命令中转发 `cargo xtask`，其他 Cargo 命令保持原样。日常 CI 的工具打包、归档、传输或启动探测失败时，受影响的检查使用原始 `cargo xtask` 命令。矩阵传递失败、构建取消和真实测试失败仍向上传播，检查不会重跑。Benchmark 中显式依赖工具的检查仍要求构建成功。若要暂停复用，可停用主任务的工具复制步骤。Starry Apps、AxVisor 夜间任务和 Benchmark 沿用各自的执行路径。
 
-[StarryOS QEMU](../../jenkins/checks/test-suit/starryos/qemu.toml) 按架构拆分系统套件和内核测试，每个检查有独立工作区和报告。相同架构的系统用例仍由一次 xtask 调用分组构建。增量选择完成后，`also_run` 按检查 ID 补齐同阶段的关联检查，不支持链式引用。对比拆分前后的耗时时，应看两项检查各自的排队和结束时间，避免把重叠时间重复计入流水线耗时。
+[StarryOS QEMU](../../jenkins/checks/test-suit/starryos/qemu.toml) 按架构拆分系统套件和内核测试，每个检查有独立工作区和报告。修改 `test-suit/starryos/common/` 下的公共代码时，每个架构只调度一次系统套件和一次内核测试，并保留板测。其中 `common/network/` 只影响板测。修改 `test-suit/starryos/qemu/standard/build-*.toml` 时，对应架构的完整系统套件由一次 xtask 调用分组构建。同架构的单项变更已包含在内，其他架构仍可按用例选测。增量选择完成后，`also_run` 按检查 ID 补齐同阶段的关联检查，不支持链式引用。对比拆分前后的耗时时，应看两项检查各自的排队和结束时间，避免把重叠时间重复计入流水线耗时。
 
 [测试计划](pipeline/matrix.py) 读取 `jenkins/checks/` 下的独立清单。GitHub Actions 通过桥接脚本传入提交和事件，Jenkins 负责筛选检查、分配节点、选择镜像和汇总结果。两套 CI 共享仓库的包依赖分析、用例发现和性能报告工具。板测通过 Jenkins 全局变量 `OSTOOL_SERVER` 指定服务。配置、单板选择及历史记录复查见[接入指南](README.md)。
 
 [增量筛选](pipeline/changes.py) 用 `git merge-base --all` 计算触发基准与当前提交的合并基准。PR 按目标分支与当前提交的分叉点计算累计差异。父任务把分叉点的 SHA 写入每项增量命令的 `since` 字段，即使目标分支随后改写历史，其他宿主机也能从当前提交的完整历史中取得该基准。
 
+主 CI 在套件解析前分离 `apps/` 和 `benchmarks/` 下的夜间套件路径，记录在增量报告的 `nightly_paths` 中。显式路径和日常运行依赖独立匹配，混合提交中的系统测例仍按原规则选测。定时计划不使用这项筛选。如果排除夜间套件和忽略项后只剩 `Cargo.lock`，且没有已验证的 Guest 专属依赖变化，主 CI 仍执行全量检查。
+
+日常 AxVisor QEMU 检查从已注册测例的 `guest-builds.toml` 或 `prepare.toml` 读取 `arceos_builds` 和 `arceos_build_configs`。构建配置或 Cargo 包目录发生变更时，选中使用它的检查。Guest 目录下的 Markdown 文件不触发 Guest 测试，显式声明的路径检查仍然有效。
+
+如果提交只涉及这些 Guest 和可独立选测的套件，就不再额外选择整个架构的 QEMU 检查。混合提交包含其他包或无法精确归属的输入时，保留公共选测规则。解析失败或包目录无法确定时，主 CI 回退到全量检查。
+
+单独修改 `Cargo.lock` 仍跑全量。与 Guest 一起修改时，Jenkins 比较增量基准和 HEAD 的锁文件。只有差异局限于已命中且没有其他包依赖的 Guest 的依赖列表时，才保留精确选测。新增依赖包、变更共享包版本或无法验证锁文件时，回退到全量检查。
+
+只修改已知运行输入时，按输入选择对应的板卡或 QEMU 套件。若同一提交还修改了软件包，计划会同时纳入受影响架构的检查，避免遗漏独立的 axtest 软件包。这种混合变更可能多执行同一架构的其他检查。
+
 独立的内核测试包可能位于常规测试套件目录之外。`match_reason()` 会将 `suite` 登记的 `ktest` 软件包与 `affected_packages` 对照，并用[共享套件规则](../test/ci_suite.py)检查配置目录下的变更。命中时，`select()` 按检查 ID 保留一次完整命令和原有执行环境，同时保留其他规则选中的检查。
+
+手动筛选、板测校验和增量选测共用 [Cargo 命令解析器](pipeline/cargo_command.py)。解析时识别环境变量、工具链和常见全局选项，执行时保留这些前缀及原始命令。
 
 [`route_checks()`](pipeline/routing.py) 解析清单命令，记录哪些单条 QEMU 命令可以按用例执行。只有解析结果与唯一的套件声明完全一致时，`select()` 才使用用例发现器生成的命令。其余检查沿用清单中的脚本，多个用例命中同一个脚本时只运行一次，保留附加步骤和运行参数。
 
@@ -118,11 +134,11 @@ GitHub Runner 负责提交请求和跟踪输出，Jenkins Executor 负责实际�
 
 普通检查按退出码生成一项 JUnit 结果。Workspace 的 Clippy 在容器内将 `TG_EXECUTION_DIR` 指向本次检查目录，直接使用 Jenkins 的合并日志，避免重复转发标准输出和错误输出时截断进度行。[容器启动器](runtime/docker_run.py)不从节点传入 `TG_EXECUTION_DIR` 和 `OSTOOL_SERVICE_DIR`。[xtask](../../xtask/src/record.rs) 为每次 QEMU 命令创建独立运行目录，并在其中的 `service` 子目录启动[内置服务](../../xtask/src/foreground.rs)。预设其他服务目录会让命令尝试启动镜像中可能没有的外部 `ostool`。
 
-常规板测由 [execution()](pipeline/matrix.py) 标记 `board_events`。[执行脚本](pipeline/run_check.py) 将 `TG_EXECUTION_DIR` 指向本次检查的独立输出目录，拒绝沿用已有的事件文件。[板测运行器](../axbuild/src/execution/board.rs)为每组写入一次 `running` 和一次 `passed`、`failed` 或 `skipped`。[board_groups()](runtime/junit.py) 按组名配对，允许各组交错完成。组数与 `total` 不一致、事件缺失或重复时，报告记录失败。如果命令中断、超时或返回非零退出码，报告会同时保留执行失败原因和事件校验错误。
+常规板测由 [execution()](pipeline/matrix.py) 标记 `board_events`。[board_selection()](pipeline/matrix.py) 从最终执行命令提取板型和 StarryOS 显式指定的测例，随矩阵归档。子任务和单项重跑通过 [`validate()`](pipeline/matrix.py) 重新解析归档命令。板测命令与 `runs_on`、`board_events` 或 `board_selection` 不一致时，计划阶段直接失败。[执行脚本](pipeline/run_check.py) 将 `TG_EXECUTION_DIR` 指向本次检查的独立输出目录，拒绝沿用已有的事件文件。[板测运行器](../axbuild/src/execution/board.rs)为每组写入一次 `running` 和一次 `passed`、`failed` 或 `skipped`。[board_groups()](runtime/junit.py) 按组名配对，允许各组交错完成。事件名按最后一个斜杠拆成组名和板型。实际板型集合必须与计划一致。StarryOS 指定 `--test-case` 或 `-c` 时，组名集合也必须与选择一致。ArceOS 和 AxVisor 可能把多个成员合并成一组上报，Jenkins 只核对板型，成员选择由 axbuild 负责。组数与 `total` 不一致、事件缺失或重复时，报告记录失败。如果命令中断、超时或返回非零退出码，报告会同时保留执行失败原因和事件校验错误。
 
-[子任务](../../jenkins/pipelines/common/report.groovy)先发布 JUnit，再检查命令和报告脚本的退出码。命令失败、存在失败组或全部跳过都会阻止该项通过。部分跳过时保留各组状态。性能测试沿用原有的命令和指标报告。
+[子任务](../../jenkins/pipelines/common/report.groovy)先发布 JUnit，再检查命令和报告脚本的退出码。命令失败、存在失败组或全部跳过都会阻止该项通过。部分跳过时保留各组状态。全部跳过时保留原始跳过记录，并补一条执行失败记录。命令本身失败时优先报告退出状态。性能测试沿用原有的命令和指标报告。
 
-主任务的 JUnit 每项对应一个已执行的子任务，任一必需任务未成功时构建失败。主任务把所有已执行子任务的项目路径和构建号归档为 `jenkins-children.json`。[report_children()](github_bridge.py) 只在配置的 Jenkins 控制器上读取这些构建的 JUnit，逐项显示通过、失败和跳过数，在报告齐全时给出明细总计。已选流水线必须全部执行。即使 Jenkins 显示成功，主任务 JUnit 出现跳过、子任务报告存在失败或某项检查全部跳过时，桥接脚本仍返回失败。增量计划未选中的流水线不计入主任务 JUnit。明细缺失时保留任务名和构建号，GitHub 门禁失败。
+主任务的 JUnit 每项对应一个已执行的子任务，任一必需任务未成功时构建失败。主任务在各子任务返回时记录项目路径和构建号，先归档 `jenkins-children.json`，再发布 JUnit。调度异常或等待中断时，主任务最多用一分钟尝试归档已返回的子任务，并在 JUnit 增加一条汇总未完成的失败记录。仍在排队、尚未返回的子任务没有可归档的编号。如果此时没有可用节点，报告可能无法生成。补充归档超时或中断时记录告警，主任务继续抛出最初的调度错误或中断。[report_children()](github_bridge.py) 只在配置的 Jenkins 控制器上读取这些构建的 JUnit，逐项显示通过、失败和跳过数，在报告齐全时给出明细总计。已选流水线必须全部执行。即使 Jenkins 显示成功，主任务 JUnit 出现跳过、子任务报告存在失败或某项检查全部跳过时，桥接脚本仍返回失败。增量计划未选中的流水线不计入主任务 JUnit。明细缺失时保留任务名和构建号，GitHub 门禁失败。
 
 `scripts/jenkins/` 下的执行脚本统一使用 Python 3。容器中由 Python 检查挂载目录、执行测试、过滤板测日志并保留退出码。清单里的命令由 Bash 解释，支持环境变量和管道。增量计划优先按用例筛选，无法定位用例时扩大到已知系统，无法确定系统时运行完整主任务。启用定时任务后每天北京时间 00:00 执行完整主任务。
 
@@ -147,6 +163,8 @@ GitHub 在内网运行器上通过 `JENKINS_JOB_URL` 访问控制器，任务地
 [单项判定](github_logs.py)核对构建身份、计划范围和 JUnit 计数，再根据该检查的所有测试组判定结果。单项日志不参与判定。Summary 独立核对整轮构建和完整报告。
 
 ### 4.2 取消与回收
+
+固件和系统镜像服务共用关闭流程。固件请求串行处理，系统镜像可并发下载。服务关闭时中断本地套接字读写，通知工作线程退出，等待所有请求结束后再释放资源。缓存锁等待每 0.1 秒检查一次取消信号，下载每次读取前也会检查。主动取消不会写入下载失败标记。正在进行的网络读取仍须等待读取返回或超时。最后一个读取者即使被取消，也会尝试回收已被替换的旧镜像。若发布锁正忙，取消流程不再等待，未回收文件仍受缓存容量和过期策略约束。
 
 同一并发组的新运行会替换旧运行。手动取消时也由桥接脚本接收信号。[桥接脚本](github_bridge.py)通过 [Jenkins 远程接口](https://www.jenkins.io/doc/book/using/remote-access-api/)跟踪队列和构建。提交响应丢失时，`recover_submission()` 查询队列和该任务最近 30 个构建，按任务、`REQUEST_ID` 和其余提交参数定位唯一请求。已知队列项返回 HTTP 404 或临时故障重试耗尽时，优先查最近 30 个构建，并要求 `queueId` 与原队列 ID 一致。
 
@@ -185,7 +203,7 @@ Jenkins 给每个并行任务分配独立工作区。[计划和测试任务](../
 | 主任务汇总 | 发布按子任务计数的 JUnit，归档 `jenkins-children.json` 后清理工作区 |
 | 检出、测试或归档失败，或构建被取消 | 仍尝试清理。失联时由下一次工作区分配或满足回收条件的定时巡检处理 |
 
-清理只在当前节点的工作区租约内执行。脚本核对当前路径与 Jenkins 工作区，拒绝清理包含外部缓存的目录。计划与测试任务还会检查 Docker 挂载和 NixOS 容器标签，目录仍被占用或 Docker 查询失败时会停止清理。源码检出和容器启动是两个独立步骤。清理编译产物会增加下一次编译耗时，不影响按 Git 差异选择测例。
+清理只在当前节点的工作区租约内执行。脚本核对当前路径与 Jenkins 工作区，拒绝清理包含外部缓存的目录。计划与测试任务还会检查 Docker 挂载和 NixOS 容器标签，目录仍被占用或 Docker 查询失败时会停止清理。定时巡检回收残留容器时会检查全部绑定挂载。只有明确挂载该工作区且构建和路径标签匹配时才允许停止容器。仅挂载子目录或同时挂载上级目录时保留现场。源码检出和容器启动是两个独立步骤。清理编译产物会增加下一次编译耗时，不影响按 Git 差异选择测例。
 
 ### 5.2 Rust 缓存
 
@@ -197,14 +215,14 @@ Jenkins 给每个并行任务分配独立工作区。[计划和测试任务](../
 | 固件、镜像与 ARM GCC 压缩包 | `assets/blobs/<SHA-256>/data` | 共享摘要校验、下载锁和容量预算，详见[客户机缓存](README.md#axvm-的-zephyr-客户机缓存) |
 | 默认共享下载 | `cargo-v1/shared-<工具链文件摘要>/` | 同一宿主机上使用相同 `rust-toolchain.toml` 的容器共用下载 |
 | `TGOSKITS_CARGO_SHARED=false` | `cargo-v1/<工作区路径摘要>/` | 仅同一工作区路径复用下载 |
-| 常规 StarryOS QEMU 编译缓存 | `sccache-v1/<StarryOS 检查标识摘要>/data/` | 同一宿主机上相同检查串行复用，架构间隔离 |
+| 常规 StarryOS QEMU 编译缓存 | `sccache-v1/<StarryOS 检查标识摘要>/data/` | 同一宿主机上相同架构的完整套件和增量用例串行复用 |
 | 其他编译缓存 | `sccache-v1/<节点和执行器摘要>/data/` | 同一执行器串行复用，每个目录由一个容器独占 |
 
 `downloads()` 只持久化 `registry`、`git` 和共享模式需要的两个锁文件。当前 [Cargo.lock](../../Cargo.lock) 中的 `httpboot-protocol 0.6.1` 同时来自 crates.io 和 Git，单次 `cargo vendor` 无法把两份同名同版本的包放入一个目录。保留 Cargo 原生来源解析，锁文件变化时可补充缺失的包，发布检查和工具安装仍可联网。
 
 共享模式下，容器挂载同一对 `.package-cache` 和 `.package-cache-mutate` 文件，由 [Cargo 文件锁](https://doc.rust-lang.org/nightly/nightly-rustc/cargo/util/cache_lock/index.html)协调下载和读取。Jenkins 对目录持共享锁，维护任务以独占锁回收。每项任务的配置、凭据、工具安装、用量数据库和 `target/` 仍在工作区。单个任务无法知道其他任务的用量，因此设置 `CARGO_CACHE_AUTO_CLEAN_FREQUENCY=never`。活跃工具链目录内的旧包会累积，需观察 `cargo_kib`。升级工具链时复查锁文件名称和并发行为。
 
-`compiler_cache()` 为 `starry` 阶段中 常规 QEMU 检查按架构复用旧 ID 对应的目录，并用 [`SCCACHE_BASEDIRS`](https://github.com/mozilla/sccache/blob/v0.22.0/docs/Configuration.md) 消除工作区绝对路径变化对缓存键的影响。其他检查继续按 `NODE_NAME` 和 `EXECUTOR_NUMBER` 分配。每个目录的容量目标为 5 GiB。按每台主机 16 个执行器和 4 个 StarryOS QEMU 检查估算，全部使用时的容量目标合计约 100 GiB，按需写入。
+`compiler_cache()` 根据执行计划的 `template` 字段为 StarryOS QEMU 复用对应架构的旧缓存目录，并用 [`SCCACHE_BASEDIRS`](https://github.com/mozilla/sccache/blob/v0.22.0/docs/Configuration.md) 消除工作区绝对路径变化对缓存键的影响。其他检查继续按 `NODE_NAME` 和 `EXECUTOR_NUMBER` 分配。每个目录的容量目标为 5 GiB。按每台主机 16 个执行器和 4 个 StarryOS QEMU 检查估算，全部使用时的容量目标合计约 100 GiB，按需写入。
 
 [sccache 本地存储](https://github.com/mozilla/sccache/blob/v0.22.0/docs/Local.md)由单个服务独占。任务退出后保留缓存，服务随容器退出。二进制缺失、目录忙、残留容器占用或服务启动失败时记录原因并直接编译。任务开始后不自动重跑失败的命令，避免重复下发板测。链接和部分检查无法命中，详见 [Rust 缓存限制](https://github.com/mozilla/sccache/blob/v0.22.0/docs/Rust.md)。
 
@@ -216,23 +234,30 @@ Jenkins 给每个并行任务分配独立工作区。[计划和测试任务](../
 
 [维护任务](../../jenkins/pipelines/system/maintenance.groovy)通过 `fetchAuditFiles()` 独立获取指定分支的最新提交，用稀疏检出提取 Python 脚本、检查配置和板型清单。临时工作区只取一层历史，跳过标签，并通过 `--filter=blob:none` 按需下载文件内容。即使参考仓库损坏，巡检仍可取得脚本。该工作区不调用 `seed`，也不参与 PR 增量分析。
 
-八个节点使用同一份文件和固定的 `AUDIT_SHA`。[`auditHost()`](../../jenkins/pipelines/system/maintenance.groovy) 在两台主机上并行运行。每台主机用 `linux` 和本机四个 Agent 名称组成节点表达式，Jenkins 为这次维护分配一个可用节点。该节点执行 [Git 预热](runtime/git_reference.py)、缓存维护和 [宿主机检查](runtime/health.py)，日志记录实际节点，报告标记 `host_check=true`。每台主机仅执行一次预热，首次创建或重建缓存需要完整历史。Git GC 遇到占用时释放执行器，重试仍限定在同一宿主机。
+八个节点使用同一份文件和固定的 `AUDIT_SHA`。[`auditHost()`](../../jenkins/pipelines/system/maintenance.groovy) 在两台主机上并行运行。定时巡检先让同机四个 Agent 并行处理各自的旧工作区，等该阶段结束后再并行巡检。手动巡检在各节点检查时只列出旧工作区。每台主机由首个进入共享维护步骤的节点负责本轮宿主机维护。该节点执行 [Git 预热](runtime/git_reference.py)、缓存维护和 [宿主机检查](runtime/health.py)，日志记录实际节点，报告标记 `host_check=true`。首次创建或重建缓存需要完整历史。定时维护遇到占用时释放执行器，由原节点重试 `warm --maintain`。已经记录本次构建 SHA 时复用该记录并重新校验，未完成预热时补做同步。首次遇到 Git 忙碌时，[audit()](../../jenkins/pipelines/system/maintenance.groovy) 在等待前完成其他缓存维护和非 Git 探测，并归档 `pending/health-<节点名>.json`。同一次巡检通过 stash 保存探测结果和镜像、守护进程摘要。
 
-其余三个节点随后并行检查各自的工作区、镜像和板型，避免同一次巡检重复维护共享目录。维护任务在同机节点间比较 Docker 守护进程摘要，不一致时标记为 `UNSTABLE`。容器镜像 ID 先在主机内比较，再跨主机比较。镜像缺失、ID 不一致、预热或回收失败都会标记为 `UNSTABLE`。某个节点离线不会阻止同机其他节点先执行宿主机维护，但该节点的独立检查仍受 10 分钟超时限制。
+补跑成功后，[health.py](runtime/health.py) 使用 `--finish-git` 校验节点名、提交和待补状态，只补充 Git 探测。最终结果写入 `health-<节点名>.json`。持续占用时保留 `git_pending=true`，不读取忙碌的 Git 仓库，该报告不能作为部署通过依据。若原节点在补跑前离线，仍可查阅首次归档的部分报告。
 
-[部署脚本](deploy.py)把启动时读到的远端分支提交与每份报告中的 `audit_sha` 比较。检查已有巡检时使用最近一次构建的固定编号，触发新巡检后改用对应队列项返回的构建号。全部节点的报告都要与目标提交匹配。旧报告缺少版本证据时重新巡检，已有报告和 Git 缓存无需迁移。
+各节点独立巡检并归档报告。负责共享维护的节点发生异常时，其他节点继续巡检，整次维护仍会失败。本轮不重复执行已认领的共享维护。维护任务比较 Docker 守护进程摘要。同机摘要不一致或跨主机摘要相同时标记为 `UNSTABLE`。部署脚本在复用旧报告和验证新报告时均复核该约束。标准和 LVZ 镜像的引用与 ID 先在主机内比较，再跨主机比较。部署脚本独立验证八份报告中的引用和 ID，拒绝两个镜像共用同一 ID，并核对每台主机在标准镜像和 LVZ 镜像中的 QEMU 启动记录。标准镜像或 LVZ 镜像缺失、ID 不一致、预热或回收失败都会标记为 `UNSTABLE`。NixOS 镜像独立比对，缺失或 ID 不一致只告警。节点报告将阻断部署的问题记入 `blockers`，将可降级的问题记入 `warnings`。每次节点分配和执行共用 10 分钟。定时巡检中，[`isolateNode()`](../../jenkins/pipelines/system/maintenance.groovy) 借助 Jenkins 的 [retry](https://www.jenkins.io/doc/pipeline/steps/workflow-basic-steps/#retry-retry-the-body-up-to-n-times) 区分节点超时和用户主动取消。超时或普通异常后，第二次进入时仅标记 `UNSTABLE`，不重复执行维护操作。其他可用节点继续巡检。没有可用节点时该主机维护失败。两台主机独立执行。用户取消会向上传播，清理时的普通异常不会覆盖原有取消。
+
+[部署脚本](deploy.py)把启动时读到的远端分支提交与每份报告中的 `audit_sha` 比较。检查已有巡检时使用最近一次构建的固定编号，触发新巡检后改用对应队列项返回的构建号。每台宿主机必须恰好有一份 `host_check=true` 的报告，且其中的 Git `reference` 与目标提交一致。全部节点的报告都要与目标提交匹配，`warnings` 和 `blockers` 必须是字符串列表。普通告警逐节点输出。阻断项、报告缺失或旧报告缺少分级字段时重新巡检。新巡检仍未通过校验时部署失败。
 
 手动巡检会预热 Git 缓存、执行完整性检查并尝试恢复损坏的仓库，跳过定时回收。启用 `TGOSKITS_SCHEDULES=true` 后，每天北京时间 10:00 清理空闲超过 14 天的 Cargo 下载目录和 sccache 执行器目录。清理前检查目录锁、最后使用时间、容器标签和目录内容，跳过正在使用、包含未知文件或指向符号链接的缓存。维护任务不会扫描删除其他 Jenkins 工作区、Docker 镜像或历史归档。
 
-[sweep()](runtime/cargo_cache.py) 统计受管 Cargo 下载目录占用，默认每台主机 20 GiB，可用 `TGOSKITS_CARGO_CACHE_GIB` 调整。过期回收后仍超出预算时，优先删除最久未使用的空闲目录。独占锁获取失败或测量后又被使用的目录会保留。单个工具链超出预算时，可能整目录回收并在下次构建重新下载。
+[资源维护入口](runtime/resources.py) 分别调用 Cargo 下载、sccache、Zephyr 源码和构建输入的维护逻辑，汇总各项结果。[公共缓存模块](runtime/cache.py) 负责目录定位、加锁、挂载检查和空闲回收。各类缓存自行定义受管文件和版本规则。
 
-定时清理和磁盘使用率达到 85% 时触发的回收都执行这项预算。若 `du` 统计单个目录失败，即使该目录已过期也会保留，日志只报告已知占用下限。巡检会将本轮统计不完整标为 `UNSTABLE`，并另行比较整个下载根目录的 `cargo_kib` 和 `cargo_limit_kib`。启动任务时，[admit()](runtime/resources.py) 在回收后重新读取实际磁盘和 inode 使用率，再决定是否放行。
+[sweep()](runtime/cache.py) 统计受管 Cargo 下载目录占用，默认每台主机 20 GiB，可用 `TGOSKITS_CARGO_CACHE_GIB` 调整。过期回收后仍超出预算时，优先删除最久未使用的空闲目录。独占锁获取失败或测量后又被使用的目录会保留。单个工具链超出预算时，可能整目录回收并在下次构建重新下载。
 
-定时巡检在预热成功后调用 [maintain()](runtime/git_reference.py)。Git 维护与检出共用宿主机的 `git/tgoskits.lock`，以下条件决定是否执行回收。
+Cargo 和 sccache 释放缓存前会更新目录的最后使用时间。更新时间失败时记录告警，保留测试退出码或取消状态，并继续释放锁。该目录的时间戳可能偏旧，后续清理仍会核对目录锁和容器挂载。
+
+定时清理和磁盘使用率达到 85% 时触发的回收都执行这项预算。若 `du` 统计单个目录失败，即使该目录已过期也会保留，日志只报告已知占用下限。统计不完整或回收后仍超额时，维护任务标记为 `UNSTABLE`。手动巡检按预计可回收量计算。健康报告展示整个下载目录的 `cargo_kib` 和受管缓存预算 `cargo_limit_kib`，只由维护模块判定预算是否满足。启动任务时，[admit()](runtime/resources.py) 在回收后重新读取实际磁盘和 inode 使用率，再决定是否放行。
+
+定时巡检使用 [warm --maintain](runtime/git_reference.py)，取得宿主机锁后先检查活动引用。存在借用者时直接返回 75，跳过同步和完整性校验。空闲时在同一把锁内完成同步、校验和回收，回收前再次确认没有借用者。正常情况下只执行一次 `git fsck`，首次建库、重建和 GC 到期时执行完整校验，其他定时巡检检查连通性。手动预热保留完整校验。补跑维护时重新取得锁并独立校验，不能沿用此前的校验结果。Git 维护与检出共用宿主机的 `git/tgoskits.lock`，以下条件决定是否执行回收。
 
 | 条件 | 维护行为 |
 | --- | --- |
-| 其他进程持锁或存在任一工作区借用 | 返回 `EX_TEMPFAIL`（75），释放执行器后每隔 30 分钟仅补跑该主机的 Git 维护，最多两次。仍忙则标记 `UNSTABLE` |
+| 取得仓库锁后，`refs/jenkins/active/` 仍有 Git 无法识别的目录项 | 保留现场，停止回收或替换并报错。健康报告用 `unresolved` 单独计数 |
+| 其他进程持锁或活跃工作区阻止回收或修复 | 返回 `EX_TEMPFAIL`（75），释放执行器后每隔 30 分钟仅补跑该主机的 Git 维护，最多两次。仍忙则标记 `UNSTABLE` |
 | 仓库可用且空闲 | 校验对象连通性，仅释放创建超过 24 小时的构建记录。此期限覆盖主任务 4 小时的正常运行预算 |
 | 尚未执行 GC 或上次成功已超过 7 天 | 先执行完整 `git fsck`，通过后在锁内运行 `git gc --prune=2.weeks.ago`。只在成功后记录时间 |
 | 完整性检查确认对象损坏 | 暂停借用和 GC，等活动工作区释放后重建 |
@@ -242,7 +267,7 @@ Jenkins 给每个并行任务分配独立工作区。[计划和测试任务](../
 
 手动巡检仅列出超过 24 小时的记录。[`stale()`](runtime/resources.py) 逐条校验，损坏记录保留并标记 `UNSTABLE`，其余记录继续处理。定时巡检在原节点用 [Jenkins ws](https://www.jenkins.io/doc/pipeline/steps/workflow-durable-task-step/#ws-allocate-workspace) 申请原目录，实际分配到其他路径时跳过。宿主机维护可以换节点，工作区回收只在原节点执行。
 
-`release()` 根据维护工作区所在目录、[受管任务清单](pipeline/layout.py)、路径摘要和构建标识验证归属。存在宿主机嵌套挂载、未知 Docker 挂载或缓存目录重叠时保留现场。只有工作区与构建标签均匹配的容器才允许停止。确认挂载消失后，脚本在 Git 锁内复核记录与挂载，使用基于文件描述符的目录删除操作清理源码和编译产物，记录清理前占用的 KiB 数，再释放对应 Git 引用和记录。清理失败时保留记录，下一次定时巡检可以重试。
+`release()` 根据维护工作区所在目录、[受管任务清单](pipeline/layout.py)、路径摘要和构建标识验证归属。存在宿主机嵌套挂载、未知 Docker 挂载或缓存目录重叠时保留现场。只有工作区与构建标签均匹配的容器才允许停止。确认挂载消失后，脚本尝试获取宿主机 Git 锁。锁被占用时，依次等待 1、2、4 秒后重试。三次重试仍未获得锁时，脚本保留工作区和引用，返回 75。[`recoverWorkspaces()`](../../jenkins/pipelines/system/maintenance.groovy) 释放执行器，30 秒后回到原节点，重新扫描并申请旧工作区，最多重试两次。持续争锁时 Maintenance 将本次巡检标记为 `UNSTABLE`。获得锁后，脚本在锁内复核记录与挂载，使用基于文件描述符的目录删除操作清理源码和编译产物，记录清理前占用的 KiB 数，再释放对应 Git 引用和记录。清理失败时保留记录，下一次定时巡检可以重试。
 
 工作区只保存可重建内容，删除后需重新检出和编译。要暂停回收，关闭 `TGOSKITS_SCHEDULES` 并刷新计时配置，核对已排队或运行中的维护任务。回退脚本时同步回退流水线，已有工作区记录和 Git 引用格式保持不变。
 
@@ -259,5 +284,7 @@ Jenkins 给每个并行任务分配独立工作区。[计划和测试任务](../
 确认损坏且没有工作区借用时，`seed` 直接用独立检出的完整源码重建缓存。若仍有借用，最后一个工作区正常释放时由 [recoverGitCache()](../../jenkins/pipelines/pipeline.groovy) 触发 `repair`，从 SCM 获取记录的提交。取消或超时时优先停止构建，下一次检出或巡检接手恢复。恢复与检出共用主机锁，无需开启定时任务。
 
 `publish()` 在锁内复核借用状态。确认空闲后，它在同一文件系统创建临时裸仓库，核对目标 SHA 并执行 `git fsck --full`。验证通过后，Linux `renameat2(RENAME_EXCHANGE)` 原子交换目录，随后清理损坏的仓库。重建期间需要额外的临时磁盘空间，其他准备检出的任务可能等待主机锁。
+
+如果发布前或原子交换后进程意外退出，下次重建或定时维护会在宿主机 Git 锁内调用 [`discard_staging()`](runtime/git_reference.py)。它只回收 `git/tgoskits-seed-*` 下带有匹配的 `.owner` 标记且目录结构符合预期的暂存目录。脚本先删除 `seed.git`，最后移除标记，便于清理中断后继续回收。遇到挂载点时停止清理。旧版 `tmp*/seed.git` 没有归属标记，需要管理员核对后处理。
 
 若磁盘空间不足、文件系统不支持原子交换或远端已无法提供指定提交，原目录和待恢复标记保持不变，下一次检出或预热会重试。若仓库归属、版本标记或借用状态无法确认，流水线保留现场并降级。管理员核对目录归属及挂载后，可以按升级步骤清理并重新预热。

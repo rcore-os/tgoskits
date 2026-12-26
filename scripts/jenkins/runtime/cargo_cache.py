@@ -2,7 +2,6 @@
 
 import argparse
 from contextlib import ExitStack, contextmanager
-import fcntl
 import hashlib
 import os
 from pathlib import Path
@@ -11,70 +10,34 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
+
+import cache
+from cache import cache_root, locked
 
 LABEL = "org.tgoskits.jenkins.cargo"
 COMPILER_LABEL = "org.tgoskits.jenkins.sccache"
 DOWNLOADS = ("git", "registry")
 PACKAGE_LOCKS = (".package-cache", ".package-cache-mutate")
-ZEPHYR_LABEL = "org.tgoskits.jenkins.zephyr"
-RETENTION_DAYS = 14
 SCCACHE = "/usr/local/bin/sccache"
 SCCACHE_DIR = "/tmp/jenkins-sccache"
 SCCACHE_SIZE = "5G"
-
-
-def cache_root(name="cargo-v1"):
-    base = Path(os.getenv("TGOSKITS_CACHE_DIR") or Path.home() / ".cache/tgoskits-jenkins")
-    if not base.is_absolute():
-        raise ValueError("TGOSKITS_CACHE_DIR must be absolute")
-    root = base.resolve() / name
-    # Keep using existing stores until an offline move. Never rename a live mount.
-    asset = {"inputs": "metadata", "inputs-v1": "blobs", "zephyr-v1": "sources"}.get(name)
-    if asset:
-        target = cache_root("assets") / asset
-        if not (root.exists() or root.is_symlink()):
-            root = target
-    if root.is_symlink():
-        raise ValueError("Unsafe Cargo cache root")
-    return root
 
 
 def shared_downloads_enabled():
     return os.getenv("TGOSKITS_CARGO_SHARED", "true") == "true"
 
 
-@contextmanager
-def locked(path, *, create=False, shared=False, wait=False):
-    # Lock the directory itself. A concurrent sweep may have removed it
-    # between lookup and lock acquisition.
-    while True:
-        if create:
-            path.mkdir(mode=0o700, parents=True, exist_ok=True)
-        try:
-            fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
-            try:
-                mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
-                fcntl.flock(fd, mode if wait else mode | fcntl.LOCK_NB)
-                if os.path.samestat(os.fstat(fd), path.lstat()):
-                    break
-                raise FileNotFoundError(path)
-            except BaseException:
-                os.close(fd)
-                raise
-        except FileNotFoundError:
-            if not create:
-                raise
+def mark_last_use(path):
+    # A stale eviction timestamp must not replace the container's exit status.
     try:
-        # A publisher may downgrade to a read lease before leaving this scope.
-        yield fd
-    finally:
-        os.close(fd)
+        os.utime(path)
+    except OSError as exc:
+        print(f"WARNING: Could not update {path.parent.name} last use: {exc}", file=sys.stderr)
 
 
 @contextmanager
 def downloads(workspace, cargo_home):
-    root = cache_root()
+    root = cache_root("cargo-v1")
     if root.is_relative_to(workspace):
         raise ValueError("Cargo cache must be outside the Jenkins workspace")
     if cargo_home.resolve() != cargo_home or not cargo_home.is_relative_to(workspace):
@@ -118,14 +81,7 @@ def downloads(workspace, cargo_home):
         try:
             yield options
         finally:
-            os.utime(path)
-
-
-def mounted(key, label=LABEL):
-    # A Docker container may outlive its launcher after agent failure.
-    return bool(subprocess.check_output([
-        "docker", "ps", "-aq", "--filter", f"label={label}={key}",
-    ], timeout=30).strip())
+            mark_last_use(path)
 
 
 def compiler_binary():
@@ -154,6 +110,7 @@ def compiler_cache():
         return
     # Jenkins may assign a long Starry QEMU suite to a different executor
     # on every build. Reuse its host-local cache under the same exclusive lease.
+    check = os.getenv("MATRIX_TEMPLATE") or check
     # Preserve the cache key and lease across the catalog rename.
     arch = re.fullmatch(r"starry-qemu-([a-z0-9-]+)", check)
     if arch:
@@ -165,7 +122,7 @@ def compiler_cache():
     with ExitStack() as stack:
         try:
             stack.enter_context(locked(path, create=True))
-            if mounted(key, COMPILER_LABEL):
+            if cache.mounted(key, COMPILER_LABEL):
                 raise BlockingIOError("container still attached")
             data = path / "data"
             data.mkdir(exist_ok=True)
@@ -185,7 +142,7 @@ def compiler_cache():
                 options.extend(["-e", f"SCCACHE_BASEDIRS={Path.cwd()}"])
             yield options
         finally:
-            os.utime(path)
+            mark_last_use(path)
 
 
 @contextmanager
@@ -226,96 +183,23 @@ def compiler_server():
                 print(f"sccache statistics unavailable: {exc}", file=sys.stderr)
 
 
-def limit_gib(variable):
-    gib = int(os.getenv(variable, "20"))
-    if gib < 1:
-        raise ValueError(f"{variable} must be a positive integer")
-    return gib
-
-
 def download_limit_kib():
-    return limit_gib("TGOSKITS_CARGO_CACHE_GIB") * 1024**2
+    return cache.limit_gib("TGOSKITS_CARGO_CACHE_GIB") * 1024**2
 
 
-def usage_kib(path):
-    size, *_ = subprocess.check_output(["du", "-sk", "--", path], text=True, timeout=60).split()
-    return int(size)
+def sweep_downloads(delete):
+    return cache.sweep(cache_root("cargo-v1"), LABEL, "(?:shared-)?[0-9a-f]{64}",
+                       DOWNLOADS + PACKAGE_LOCKS, delete, download_limit_kib())
 
 
-def evict_idle(candidates, *, excess, delete, eligible):
-    """Apply the same age and budget policy to downloads, compiler data and inputs.
-
-    Each inventory supplies sizes and excess in the same unit. Recheck use and
-    ownership under the directory lock, including during a dry run.
-    """
-    cutoff = (time.time() - RETENTION_DAYS * 86400) * 1_000_000_000
-    complete = True
-    for stamp, path, size in sorted(candidates):
-        expired = stamp < cutoff
-        if not expired and excess <= 0:
-            break
-        if not expired and not size:
-            continue
-        try:
-            with locked(path):
-                if path.stat().st_mtime_ns != stamp or not eligible(path):
-                    continue
-                reason = "Expired" if expired else "Over budget"
-                print(f"{reason} {path.parent.name} cache: {path.name}, delete={delete}")
-                if delete:
-                    shutil.rmtree(path)
-                excess -= size
-        except (BlockingIOError, FileNotFoundError):
-            continue
-        except (OSError, subprocess.SubprocessError) as exc:
-            print(f"WARNING: Cannot reclaim {path.name} ({type(exc).__name__})", file=sys.stderr)
-            complete = False
-    return complete
-
-
-def sweep(root, label, pattern, allowed, delete, limit_kib=None):
-    print(f"Cache: {root}, retention={RETENTION_DAYS} days, delete={delete}")
-    if not root.exists():
-        return True
-
-    def managed(path):
-        return all(p.name in allowed and not p.is_symlink() for p in path.iterdir())
-
-    # Count only managed downloads. A lease may be acquired between measurement
-    # and eviction, so recheck the directory under an exclusive lock below.
-    candidates = []
-    complete = True
-    for path in root.iterdir():
-        if not re.fullmatch(pattern, path.name) or path.is_symlink() or not path.is_dir():
-            continue
-        try:
-            if not managed(path):
-                continue
-            stamp = path.stat().st_mtime_ns
-        except FileNotFoundError:
-            continue
-        try:
-            size = usage_kib(path) if limit_kib else 0
-        except (OSError, subprocess.SubprocessError, ValueError) as exc:
-            # A concurrent download can change the tree while du walks it.
-            print(f"WARNING: Cannot measure {path.name}, retaining cache ({type(exc).__name__})", file=sys.stderr)
-            complete = False
-            continue
-        candidates.append((stamp, path, size))
-    total = sum(size for _, _, size in candidates)
-    if limit_kib:
-        print(f"Managed downloads: {'' if complete else 'at least '}{total} KiB, limit={limit_kib} KiB")
-    reclaimed = evict_idle(candidates, delete=delete, excess=total - limit_kib if limit_kib else 0,
-                           eligible=lambda path: managed(path) and not mounted(path.name, label))
-    return complete and reclaimed
+def sweep_compiler(delete):
+    return cache.sweep(cache_root("sccache-v1"), COMPILER_LABEL, "[0-9a-f]{64}", ("data",), delete)
 
 
 def maintain(delete=False):
-    downloads_ok = sweep(cache_root(), LABEL, "(?:shared-)?[0-9a-f]{64}", DOWNLOADS + PACKAGE_LOCKS,
-                         delete, download_limit_kib())
-    compiler_ok = sweep(cache_root("sccache-v1"), COMPILER_LABEL, "[0-9a-f]{64}", ("data",), delete)
-    zephyr_ok = sweep(cache_root("zephyr-v1"), ZEPHYR_LABEL, "[0-9a-f]{40}", ("source", "partial"), delete)
-    return downloads_ok and compiler_ok and zephyr_ok
+    downloads_ok = sweep_downloads(delete)
+    compiler_ok = sweep_compiler(delete)
+    return downloads_ok and compiler_ok
 
 
 if __name__ == "__main__":

@@ -51,6 +51,47 @@ class GitReferenceTest(unittest.TestCase):
         return self.git(self.repo, "for-each-ref", "--format=%(refname)",
                         "refs/jenkins/" + namespace).splitlines()
 
+    def test_maintenance_recovers_interrupted_publication(self):
+        worker = self.root / "audit"
+        worker.mkdir()
+        self.env.update(AUDIT_SHA=self.second, GIT_CI_RUN="tgoskits-maintenance-1")
+        def interrupt_after(operation):
+            script = """
+import os, sys, git_reference as cache
+operation = sys.argv.pop()
+original = getattr(cache, operation)
+def interrupt(*args, **kwargs):
+    original(*args, **kwargs)
+    os._exit(137)
+setattr(cache, operation, interrupt)
+cache.main()
+"""
+            interrupted = subprocess.run(
+                [sys.executable, "-c", script, "warm", operation], cwd=worker, timeout=20,
+                env=dict(self.env, PYTHONPATH=str(Path(git_reference.__file__).parent)))
+            self.assertEqual(interrupted.returncode, 137)
+            [staged] = self.repo.parent.glob("*/seed.git")
+            return staged
+
+        staged = interrupt_after("synchronize")
+        self.assertFalse(self.repo.exists())
+        self.run_git_cache(worker, "warm")
+        self.assertFalse(staged.exists())
+        self.assertEqual(cached_revision(self.repo, self.second), self.second)
+        (self.repo / git_reference.REPAIR).write_text(f"tgoskits-ci-1 {self.second}\n")
+        staged = interrupt_after("exchange")
+        self.assertTrue((staged / git_reference.REPAIR).exists())
+        self.assertFalse((self.repo / git_reference.REPAIR).exists())
+        link = self.repo.parent / "tgoskits-seed-link"
+        link.symlink_to(staged.parent, target_is_directory=True)
+        unmarked = self.repo.parent / "tgoskits-seed-unmarked" / "seed.git"
+        unmarked.mkdir(parents=True)
+        self.run_git_cache(worker, "warm", "--maintain")
+        self.assertTrue(unmarked.exists())
+        self.assertTrue(link.is_symlink())
+        self.assertFalse(staged.exists())
+        self.assertEqual(cached_revision(self.repo, self.second), self.second)
+
     def test_shared_history(self):
         # A real upload-pack trace distinguishes a local hit from a second fetch.
         trace = self.root / "trace"
@@ -66,7 +107,7 @@ class GitReferenceTest(unittest.TestCase):
             list(pool.map(lambda work: self.run_git_cache(work, "checkout"), [a, b]))
         self.assertEqual(uploads(), 1)
         self.assertEqual(cache_stats(self.repo), {
-            "state": "ready", "active": 2, "runs": 1, "last_gc_unix": None,
+            "state": "ready", "active": 2, "unresolved": 0, "runs": 1, "last_gc_unix": None,
         })
         self.assertEqual(self.git(a, "merge-base", self.first, "HEAD"), self.first)
         self.assertEqual(self.git(b, "rev-parse", "origin/obsolete"), self.first)
@@ -93,7 +134,7 @@ class GitReferenceTest(unittest.TestCase):
         self.assertIn(f"REVISION_UNAVAILABLE {self.second}", failed.exception.stderr)
         self.assertFalse((old / ".git").exists())
         self.assertEqual(cache_stats(other_repo), {
-            "state": "ready", "active": 1, "runs": 1, "last_gc_unix": None,
+            "state": "ready", "active": 1, "unresolved": 0, "runs": 1, "last_gc_unix": None,
         })
         self.origin.rename(self.root / "offline")
         with self.assertRaises(subprocess.CalledProcessError):
@@ -106,6 +147,26 @@ class GitReferenceTest(unittest.TestCase):
         self.assertEqual((self.root / "c/value").read_text(), "rewritten")
         self.assertFalse((self.repo / "objects/info/alternates").exists())
         self.git(self.repo, "fsck", "--full")
+
+    def test_scheduled_sync_verifies_once_before_collection(self):
+        audit = self.root / "audit"
+        self.run_git_cache(audit, "warm", AUDIT_SHA=self.second)
+        with (self.repo.parent / "tgoskits.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            busy = subprocess.run(
+                [sys.executable, git_reference.__file__, "warm", "--maintain"], cwd=audit,
+                env=self.env | dict(GIT_CI_RUN="tgoskits-maintenance-2", AUDIT_SHA=self.second),
+                timeout=3, capture_output=True)
+            self.assertEqual(busy.returncode, os.EX_TEMPFAIL)
+            self.assertEqual(len(self.refs("runs")), 1)
+        for number, expected in enumerate(("--full", "--connectivity-only"), start=2):
+            trace = self.root / f"trace-{number}"
+            output = self.run_git_cache(audit, "warm", "--maintain", AUDIT_SHA=self.second,
+                                        GIT_CI_RUN=f"tgoskits-maintenance-{number}", GIT_TRACE2_EVENT=str(trace))
+            starts = [event["argv"] for event in map(json.loads, trace.read_text().splitlines())
+                      if event["event"] == "start"]
+            self.assertEqual([args[2] for args in starts if args[1:2] == ["fsck"]], [expected])
+            self.assertEqual("Git GC completed" in output, expected == "--full")
 
     def test_seed_and_maintenance(self):
         plan = self.root / "plan"
@@ -127,15 +188,35 @@ class GitReferenceTest(unittest.TestCase):
         # An expired sync record is not evidence that a borrower has stopped.
         old = "refs/jenkins/runs/tgoskits-ci-99/1000000000"
         self.git(self.repo, "update-ref", old, self.first)
-        with self.assertRaises(subprocess.CalledProcessError) as busy:
-            self.run_git_cache(self.root / "audit", "maintain")
-        self.assertEqual(busy.exception.returncode, 75)
-        self.assertIn(old, self.refs("runs"))
+        trace = self.root / "busy-trace"
+        for command, run in ((("maintain",), audit), (("warm", "--maintain"), audit),
+                             (("warm", "--maintain"), "tgoskits-maintenance-13")):
+            with self.subTest(command=command), self.assertRaises(subprocess.CalledProcessError) as busy:
+                self.run_git_cache(self.root / "audit", *command, AUDIT_SHA=self.second,
+                                   GIT_CI_RUN=run, GIT_TRACE2_EVENT=str(trace))
+            self.assertEqual(busy.exception.returncode, 75)
+            self.assertIn(old, self.refs("runs"))
+        starts = [item["argv"][1] for item in map(json.loads, trace.read_text().splitlines())
+                  if item["event"] == "start"]
+        self.assertFalse({"fetch", "fsck", "gc"}.intersection(starts), starts)
         self.assertEqual(self.git(work, "show", "HEAD:value"), "second")
         shutil.rmtree(work)
         # Jenkins releases the workspace ref after guarded deletion.
         self.git(self.repo, "update-ref", "-d", self.refs("active")[0])
         self.assertFalse(self.refs("active"))
+        readers = self.repo / "refs/jenkins/active"
+        readers.mkdir(parents=True, exist_ok=True)
+        pending = readers / ("a" * 64 + ".lock")
+        pending.touch()
+        stats = cache_stats(self.repo)
+        self.assertEqual(stats["state"], "blocked")
+        self.assertEqual(stats["active"], 0)
+        self.assertEqual(stats["unresolved"], 1)
+        with self.assertRaises(subprocess.CalledProcessError) as blocked:
+            self.run_git_cache(self.root / "audit", "maintain", stderr=subprocess.PIPE)
+        self.assertIn("refs/jenkins/active", blocked.exception.stderr)
+        self.assertIn(old, self.refs("runs"))
+        pending.unlink()
         with (self.repo.parent / "tgoskits.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             with self.assertRaises(subprocess.CalledProcessError) as busy:
@@ -188,6 +269,10 @@ class GitReferenceTest(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             self.run_git_cache(self.root / "blocked", "checkout")
         self.assertEqual(len(self.refs("active")), 2)
+        with self.assertRaises(subprocess.CalledProcessError) as busy:
+            self.run_git_cache(self.root / "audit", "warm", "--maintain", AUDIT_SHA=self.second,
+                               GIT_CI_RUN="tgoskits-maintenance-2")
+        self.assertEqual(busy.exception.returncode, os.EX_TEMPFAIL)
         self.run_git_cache(self.root / "audit", "repair")
         self.assertEqual(self.repo.stat().st_ino, original)
         self.assertEqual(self.git(reader, "show", "HEAD^:value"), "first")

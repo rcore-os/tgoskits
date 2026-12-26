@@ -1,9 +1,9 @@
-def downstream(String job, String path, List inputs) {
+def downstream(String job, String path, List inputs, Map results) {
     return {
         stage(job) {
             def child = build job: path, parameters: inputs, wait: true, propagate: false
+            results[job] = [result: child.result, project: child.fullProjectName, number: child.number]
             echo "${job} #${child.number} ${child.result}"
-            return [result: child.result, project: child.fullProjectName, number: child.number]
         }
     }
 }
@@ -23,6 +23,29 @@ def execute(List rows, String sha, Map groups, String event, Closure withReportW
         string(name: 'CI_REF', value: params.CI_REF ?: '')
     ]
     def results = [:]
+    try {
+        dispatch(rows, groups, inputs, results, withReportWorkspace)
+    } catch (Exception stopped) {
+        // Keep the original interruption or scheduling error, even if no agent is free.
+        try {
+            timeout(time: 1, unit: 'MINUTES') {
+                publishResults(results, true, withReportWorkspace)
+            }
+        } catch (InterruptedException reportStop) {
+            echo 'Partial CI report interrupted or timed out. Preserving the original build outcome.'
+        } catch (Exception unavailable) {
+            echo 'Partial CI report unavailable'
+        }
+        throw stopped
+    }
+    if (!results) { error 'Empty controller result' }
+    publishResults(results, false, withReportWorkspace)
+    if (results.values().any { it.result != 'SUCCESS' }) {
+        error "Required pipelines failed: ${results}"
+    }
+}
+
+def dispatch(List rows, Map groups, List inputs, Map results, Closure withReportWorkspace) {
     def branches = [:]
     for (String path : groups.keySet()) {
         String job = path.tokenize('/').last()
@@ -32,9 +55,9 @@ def execute(List rows, String sha, Map groups, String event, Closure withReportW
             continue
         }
         if (phase == 'static') {
-            results[job] = downstream(job, path, inputs)()
+            downstream(job, path, inputs, results)()
         } else {
-            branches[job] = downstream(job, path, inputs)
+            branches[job] = downstream(job, path, inputs, results)
         }
     }
     if (!results.values().any { it.result != 'SUCCESS' } && branches) {
@@ -54,12 +77,13 @@ def execute(List rows, String sha, Map groups, String event, Closure withReportW
                 }
             }
         }
-        results.putAll(parallel(branches))
+        parallel(branches)
     } else if (branches) {
         echo "Preflight blocked: ${branches.keySet().join(', ')}"
     }
-    // Publish one parent test per downstream job. Individual tests stay on the child.
-    if (!results) { error 'Empty controller result' }
+}
+
+def publishResults(Map results, boolean incomplete, Closure withReportWorkspace) {
     int failures = 0
     def children = []
     String cases = ''
@@ -76,14 +100,17 @@ def execute(List rows, String sha, Map groups, String event, Closure withReportW
         }
         cases += '</testcase>'
     }
+    if (incomplete) {
+        failures++
+        cases += "<testcase classname='jenkins' name='controller'><failure message='Incomplete child results'/></testcase>"
+    }
     stage('CI Result') {
         withReportWorkspace {
-            writeFile file: 'jenkins-groups.xml', text: "<testsuite name='groups' tests='${results.size()}' failures='${failures}'>${cases}</testsuite>"
-            junit testResults: 'jenkins-groups.xml'
             writeFile file: 'jenkins-children.json', text: '{' + children.join(',') + '}'
             archiveArtifacts artifacts: 'jenkins-children.json'
+            writeFile file: 'jenkins-groups.xml', text: "<testsuite name='groups' tests='${results.size() + (incomplete ? 1 : 0)}' failures='${failures}'>${cases}</testsuite>"
+            junit testResults: 'jenkins-groups.xml'
         }
-        if (failures) { error "Required pipelines failed: ${results}" }
     }
 }
 

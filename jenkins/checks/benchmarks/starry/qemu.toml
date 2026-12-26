@@ -3,7 +3,7 @@ id = "bench-qemu-block-io-x86-64"
 name = "QEMU x86_64 · Block IO"
 phase = "starry_performance"
 timeout_minutes = 35
-performance_report = true
+performance_report = "block-io"
 suite = [{ kind = "starry-app-qemu", arch = "x86_64", cases = ["block-io-bench"] }]
 command = "target/jenkins/prepared/tg-xtask starry app qemu -t benchmark/block-io-bench --arch x86_64"
 
@@ -12,7 +12,7 @@ id = "bench-qemu-compile-sim-x86-64"
 name = "QEMU x86_64 · Compile sim"
 phase = "starry_performance"
 timeout_minutes = 35
-performance_report = true
+performance_report = "compile-sim"
 suite = [{ kind = "starry-app-qemu", arch = "x86_64", cases = ["qemu/compile-sim-bench"] }]
 command = '''
 target/jenkins/prepared/tg-xtask starry app qemu \
@@ -26,7 +26,7 @@ id = "bench-qemu-hackbench-x86-64"
 name = "QEMU x86_64 · LTP hackbench"
 phase = "starry_performance"
 timeout_minutes = 60
-performance_report = true
+performance_report = "hackbench"
 suite = [{ kind = "starry-app-qemu", arch = "x86_64", cases = ["qemu/ltp-hackbench"] }]
 command = '''
 target/jenkins/prepared/tg-xtask starry app qemu \
@@ -40,7 +40,7 @@ id = "bench-qemu-netstress-x86-64"
 name = "QEMU x86_64 · LTP netstress"
 phase = "starry_performance"
 timeout_minutes = 45
-performance_report = true
+performance_report = "netstress"
 suite = [{ kind = "starry-app-qemu", arch = "x86_64", cases = ["qemu/ltp-netstress"] }]
 command = '''
 target/jenkins/prepared/tg-xtask starry app qemu \
@@ -54,7 +54,7 @@ id = "bench-qemu-wakeup-x86-64"
 name = "QEMU x86_64 · Wakeup latency"
 phase = "starry_performance"
 timeout_minutes = 35
-performance_report = true
+performance_report = "wakeup"
 suite = [{ kind = "starry-app-qemu", arch = "x86_64", cases = ["wakeup-latency-bench"] }]
 command = "target/jenkins/prepared/tg-xtask starry app qemu -t benchmark/wakeup-latency-bench --arch x86_64"
 
@@ -63,7 +63,7 @@ id = "bench-qemu-sysbench-aarch64"
 name = "QEMU aarch64 · sysbench"
 phase = "starry_performance"
 timeout_minutes = 25
-performance_report = true
+performance_report = "sysbench"
 suite = [{ kind = "starry-app-qemu", arch = "aarch64", cases = ["sysbench"] }]
 command = '''
 target/jenkins/prepared/tg-xtask starry app qemu \

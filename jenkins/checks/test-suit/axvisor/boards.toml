@@ -7,7 +7,7 @@
 id = "axvisor-board-nuc15crh"
 name = "Board · ASUS NUC15CRH"
 timeout_minutes = 45
-command = 'cargo xtask axvisor test board --board asus-nuc15crh-linux --server "$OSTOOL_SERVER"'
+command = 'cargo xtask axvisor test board --board asus-nuc15crh --test-case linux --server "$OSTOOL_SERVER"'
 
 # Paused pending a fix for the D3 EFI SetVirtualAddressMap hang.
 # [[check]]

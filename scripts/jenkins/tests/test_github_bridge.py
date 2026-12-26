@@ -144,6 +144,8 @@ class Handler(BaseHTTPRequestHandler):
             failure = {"className": "checks.check-public-api-docs", "status": "FAILED"}
             if "errorDetails" in self.path:
                 failure["errorDetails"] = "check failed (exit 1) [node=qcls1-04]"
+                if case == "preflight-partial":
+                    failure["errorDetails"] = "Infrastructure failure during checkout [node=qcls1-04]"
             response = {"passCount": 0, "failCount": 1, "skipCount": 0, "suites": [{"cases": [failure]}]}
         elif self.path.startswith("/ci/job/TGOSKits/job/ArceOS/job/tgoskits-arceos/7/testReport/api/json?"):
             failed = case in ("FAILURE", "child-failed", "UNSTABLE")
@@ -328,6 +330,10 @@ class BridgeTest(unittest.TestCase):
                 self.assertNotIn("127.0.0.1", text)
                 self.assertNotIn("qcls1-04", text)
 
+        _, _, output = self.execute("preflight-partial", "ci", GITHUB_ACTIONS="true")
+        self.assertIn("Git checkout failed", output)
+        self.assertNotIn("qcls1-04", output)
+
     def test_progress_matches_request_and_parent(self):
         sys.path.insert(0, str(SCRIPT.parent))
         try:
@@ -358,6 +364,7 @@ class BridgeTest(unittest.TestCase):
         self.assertNotIn("Incomplete child reports", gated)
         self.assertIn("**FAILURE**", gated)
         _, _, partial = self.execute("preflight-partial", "ci")
+        self.assertIn("Git checkout failed · qcls1-04", partial)
         self.assertIn("Missing check reports", partial)
         self.assertIn("formatting", partial)
         self.assertIn("2 downstream pipelines did not run", partial)

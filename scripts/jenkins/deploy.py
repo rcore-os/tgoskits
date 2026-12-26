@@ -14,15 +14,16 @@ import time
 from urllib.parse import urlencode, urlsplit
 from xml.etree import ElementTree as ET
 
-from pipeline.layout import AGENTS, HOSTS, MAINTENANCE, PROJECTS, TEST_JOBS
+from pipeline.layout import AGENTS, HOSTS, IMAGE_REPOS, MAINTENANCE, PROJECTS, TEST_JOBS, valid_image_reference
 
 ROOT = Path(__file__).resolve().parents[2]
 REPO = "https://github.com/rcore-os/tgoskits.git"
 BRANCH = "jenkins-test"
 BASE = "/job/TGOSKits/"
 FOLDER = "com.cloudbees.hudson.plugins.folder.Folder"
+# Reconcile folders first, then gate all test jobs on the host audit.
 JOBS = {path.split("tgoskits-")[-1]: "/job/" + path.replace("/", "/job/") + "/"
-        for path in (*TEST_JOBS, MAINTENANCE)}
+        for path in (MAINTENANCE, *TEST_JOBS)}
 CRON = {"ci": "0 0", "starry-apps": "0 2", "axvisor-nightly": "20 3",
         "benchmarks": "40 5", "maintenance": "0 10"}
 REGISTER = "register-only"
@@ -53,18 +54,14 @@ def preflight(client, *, maintenance=False):
         if not online:
             unavailable.append(f"{name}: offline")
         if not linux:
-            warnings.append(f"{name}: missing linux label")
+            unavailable.append(f"{name}: missing linux label")
         if type(executors) is not int or executors < 1:
             unavailable.append(f"{name}: no usable executors")
         elif online and linux:
             available.add(name)
         if executors != 4:
             warnings.append(f"{name}: expected 4 executors, found {executors}")
-    if maintenance:
-        for host, pool in HOSTS.items():
-            if available.isdisjoint(pool):
-                blockers.append(f"{host}: no linux agent available for host maintenance")
-    elif not available:
+    if not maintenance and not available:
         blockers.append("No configured linux agent is online with at least one executor")
     return blockers, warnings
 
@@ -159,11 +156,18 @@ def inspect_job(xml, role, enabled):
         name = field.findtext("name")
         if name in fields:
             raise ValueError(f"Duplicate Jenkins parameter {name} in {role}")
+        # Registration must deliver the literal sentinel to the existing job.
+        if name == "EXPECTED_SHA" and field.tag != "hudson.model.StringParameterDefinition":
+            raise ValueError(f"Expected a Jenkins string parameter for EXPECTED_SHA in {role}")
         kind = field.tag.split(".")[-1].removesuffix("ParameterDefinition")
         fields[name] = kind, [item.text for item in field.findall("./choices//string")]
         if kind in ("String", "Boolean"):
             defaults_ok &= (field.findtext("defaultValue") or "") == ("false" if kind == "Boolean" else "")
-    timers = [item.text for item in xml.findall(".//hudson.triggers.TimerTrigger/spec")]
+    timers = []
+    for trigger in xml.findall("./triggers/*") + xml.findall("./properties/*/triggers/*"):
+        if trigger.tag != "hudson.triggers.TimerTrigger":
+            raise ValueError(f"Unmanaged trigger {trigger.tag} in {role}. Review it before deployment.")
+        timers.append(trigger.findtext("spec"))
     cron = schedule(role, enabled)
     drift = (fields != parameters(role) or not defaults_ok or timers != ([cron] if cron else [])
              or not policies_match(xml, role))
@@ -174,22 +178,107 @@ def inspect_job(xml, role, enabled):
 
 def audit_matches(client, build, revision):
     """Read the reports of one concrete build, never a moving lastBuild alias."""
+    # A failed registration can request diagnostics without verifying a revision.
+    valid = revision is not None
+    missing = []
+    host_checks = set()
+    daemons = {}
+    images = {}
     for node in AGENTS:
         path = f"{build}artifact/health-{node}.json"
-        code, data, _ = client.request(path, statuses=(200, 404))
+        try:
+            code, data, _ = client.request(path, statuses=(200, 404))
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            if revision is not None:
+                raise
+            print(f"Audit report unavailable for {node}: {type(exc).__name__}")
+            continue
         if code == 404:
-            print("Missing audit report", path)
-            return False
+            missing.append(node)
+            continue
         try:
             report = json.loads(data)
         except ValueError:
             print("Invalid audit report", path)
-            return False
+            valid = False
+            continue
         if (not isinstance(report, dict) or report.get("node") != node
-                or report.get("audit_sha") != revision):
+                or (revision is not None and report.get("audit_sha") != revision)):
             print(f"Audit report {path} does not confirm {node} at {revision}")
-            return False
-    return True
+            valid = False
+            continue
+        if revision is not None:
+            if report.get("git_pending", False) is not False:
+                print(f"Unfinished Git maintenance in audit report {path}")
+                valid = False
+            if type(report.get("kvm_api")) is not int or report["kvm_api"] != 12:
+                print(f"Missing or invalid KVM API version in audit report {path}")
+                valid = False
+            if report.get("standard") == report.get("lvz"):
+                print(f"Standard and LVZ images resolve to the same ID in {path}")
+                valid = False
+            for key, repository in IMAGE_REPOS.items():
+                ref = report.get(key + "_reference")
+                if not valid_image_reference(repository, ref):
+                    print(f"Invalid {key} image reference in audit report {path}")
+                    valid = False
+                image = report.get(key)
+                if not isinstance(image, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
+                    print(f"Invalid {key} image ID in audit report {path}")
+                    valid = False
+                elif key not in images:
+                    images[key] = ((ref, image), node)
+                elif images[key][0] != (ref, image):
+                    print(f"Different {key} images or references on {images[key][1]} and {node}")
+                    valid = False
+            daemon = report.get("docker_daemon")
+            if isinstance(daemon, str) and re.fullmatch(r"[0-9a-f]{12}", daemon):
+                daemons[node] = daemon
+            else:
+                print(f"Invalid Docker daemon identifier in audit report {path}")
+                valid = False
+            if type(report.get("host_check")) is not bool:
+                print(f"Invalid host_check in audit report {path}")
+                valid = False
+            elif report["host_check"]:
+                host_checks.add(node)
+                for key in IMAGE_REPOS:
+                    version = report.get(key + "_qemu")
+                    if not isinstance(version, str) or not version.strip():
+                        print(f"Missing {key} QEMU probe in {path}")
+                        valid = False
+                if report.get("reference") != revision:
+                    print(f"Git reference on {node} does not confirm {revision}")
+                    valid = False
+        for field, level in (("blockers", "ERROR"), ("warnings", "WARNING")):
+            issues = report.get(field)
+            if not isinstance(issues, list) or not all(isinstance(item, str) for item in issues):
+                print(f"Invalid {field} in audit report {path}")
+                valid = False
+                continue
+            for issue in issues:
+                print(f"{level} {node}: {issue}")
+            if field == "blockers" and issues:
+                valid = False
+    if missing:
+        print(f"Missing audit reports for {build}: {', '.join(missing)}")
+    if revision is not None:
+        owners = {}
+        for host, pool in HOSTS.items():
+            ids = {daemons[node] for node in pool if node in daemons}
+            if len(ids) > 1:
+                print(f"{host}: agents use different Docker daemons")
+                valid = False
+            for daemon in ids:
+                if daemon in owners:
+                    print(f"{host} and {owners[daemon]} share a Docker daemon")
+                    valid = False
+                owners[daemon] = host
+            count = len(host_checks.intersection(pool))
+            if count != 1:
+                print(f"{host}: expected one host audit, found {count}")
+                valid = False
+    return valid and not missing
 
 
 def sync(client, path, role, enabled, *, apply, revision=None):
@@ -207,20 +296,27 @@ def sync(client, path, role, enabled, *, apply, revision=None):
     drift, registered = inspect_job(xml, role, enabled)
     action = "create" if create else "refresh" if drift else "unchanged"
     if role == "maintenance" and not create:
-        state = client.state(path, "inQueue,lastBuild[number,building,result]")
+        state = client.state(path, "inQueue,lastBuild[number,building,result,timestamp]")
         last = state.get("lastBuild") or {}
         if state["inQueue"] or last.get("building"):
             if apply:
                 raise ValueError("Maintenance already queued or running")
             return "busy"
         number = last.get("number")
-        if not drift and (last.get("result") != "SUCCESS" or type(number) is not int or number < 1
-                          or not audit_matches(client, f"{path}{number}/", revision)):
-            action = "recheck"
+        if not drift:
+            build = f"{path}{number}/" if type(number) is int and number > 0 else None
+            timestamp = last.get("timestamp")
+            fresh = type(timestamp) is int and 0 <= int(time.time() * 1000) - timestamp < 86_400_000
+            if not build or last.get("result") != "SUCCESS" or not fresh:
+                action = "recheck"
+                if build and not apply and last.get("result") in ("UNSTABLE", "FAILURE"):
+                    audit_matches(client, build, None)
+            elif not audit_matches(client, build, revision):
+                action = "recheck"
     if apply and role and action != "unchanged":
         build = client.register(path, registered, role == "maintenance")
         if role == "maintenance" and not audit_matches(client, build, revision):
-            raise ValueError(f"Cannot verify audit_sha={revision} for {build}. Check reports and branch head.")
+            raise ValueError(f"Cannot confirm clean audit for audit_sha={revision} at {build}. Check reports and branch head.")
         current = client.config(path)
         if current is None or inspect_job(current, role, enabled)[0]:
             raise ValueError(f"Configuration drift after refresh: {path}. Check job properties and TGOSKITS_SCHEDULES.")
@@ -292,6 +388,8 @@ class Jenkins:
             if status["building"] or not status.get("result"):
                 continue
             if status["result"] != ("SUCCESS" if maintenance else "NOT_BUILT"):
+                if maintenance:
+                    audit_matches(self, build, None)
                 raise ValueError("Check " + build + "console")
             return build
         raise ValueError(f"Registration unconfirmed for queue {queue}, inspect Jenkins before retrying")

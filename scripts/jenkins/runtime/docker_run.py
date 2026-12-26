@@ -144,35 +144,43 @@ def inside(args):
     os.execv(sys.executable, [sys.executable, *args])
 
 
-def exists(*args):
-    return subprocess.run(["docker", *args], stdout=subprocess.DEVNULL,
-                          stderr=subprocess.DEVNULL).returncode == 0
+def image_id(image):
+    result = subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}}", image],
+                            capture_output=True, text=True, timeout=30)
+    digest = result.stdout.strip()
+    if result.returncode or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        raise SystemExit(f"Cannot resolve cached image on {os.getenv('NODE_NAME', 'local')}: {image}")
+    return digest
 
 
-def task_options(workspace):
-    options = ["--device=/dev/kvm",
+def task_options(workspace, image):
+    # Use the resolved ID for both execution and reporting, even if the tag moves.
+    digest = image_id(image)
+    if control := os.getenv("CONTROL_DIR"):
+        (Path(control) / "image-id").write_text(digest)
+    print(f"Jenkins Docker image: {image} {digest}", file=sys.stderr)
+    options = ["--pull=never", "--device=/dev/kvm",
                "--label", f"org.tgoskits.jenkins.workspace={workspace}",
                "--label", "org.tgoskits.jenkins.owner=" + os.getenv("BUILD_TAG", "")]
     objects = object_mount(workspace)
     if objects:
         options.extend(["--mount", objects])
-    return options
+    return options, digest
 
 
 def launch_nix(image, command):
     """Keep the Nix image's user, entrypoint and isolated toolchain."""
     workspace = Path.cwd()
-    options = [*task_options(workspace),
+    base, digest = task_options(workspace, image)
+    options = [*base,
                "--env", "NIX_CONFIG=experimental-features = nix-command flakes\nsandbox = false",
                "--volume", f"{workspace}:/workspace", "--workdir", "/workspace"]
-    return managed_run(options, [image, "sh", "-lc", command], (mount_inputs(workspace, images=False),))
+    return managed_run(options, [digest, "sh", "-lc", "set -e\n" + command], (mount_inputs(workspace, images=False),))
 
 
 def launch(args):
     image = os.environ["MATRIX_IMAGE"]
     node = os.getenv("NODE_NAME", "local")
-    if not exists("image", "inspect", image):
-        raise SystemExit(f"Required image is not cached on {node}: {image}")
     workspace = Path.cwd()
     isolated = os.getenv("CI_EVENT") == "pull_request"
     control = Path(os.environ["CONTROL_DIR"]) if os.getenv("CONTROL_DIR") else None
@@ -191,7 +199,8 @@ def launch(args):
     user = "0:0" if rootless else host
     print(f"CI identity: agent={node} host={host} container={user}", file=sys.stderr)
     print(f"CI environment: docker run --pull=never --device=/dev/kvm {image} (agent {node})", file=sys.stderr)
-    options = ["--pull=never", *task_options(workspace),
+    base, digest = task_options(workspace, image)
+    options = [*base,
                "--user", user, "--cap-drop=ALL", "--security-opt=no-new-privileges",
                "--mount", f"type=bind,src={workspace},dst={workspace}", "--workdir", str(workspace),
                "-e", f"HOME={home}", "-e", f"CARGO_HOME={home}/.cargo"]
@@ -219,7 +228,7 @@ def launch(args):
     if control:
         options.extend(["--mount", f"type=bind,src={control},dst={control},readonly"])
         entry = str(control / entry)
-    command = ["--entrypoint", "python3", image, entry, "--inside", *args]
+    command = ["--entrypoint", "python3", digest, entry, "--inside", *args]
     mounts = [build_inputs(workspace, os.getenv("MATRIX_PHASE"))]
     if not isolated:
         mounts.extend([downloads(workspace, home / ".cargo"), compiler_cache()])

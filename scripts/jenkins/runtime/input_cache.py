@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import socketserver
 import subprocess
 import sys
@@ -21,10 +22,10 @@ from typing import NamedTuple
 
 import asset_store
 import blob_cache as blobs
-import cargo_cache
+import cache
 from git_reference import git
 from blob_cache import FETCH_ERRORS, SPACE_ERRORS, RateLimited, warn
-from cargo_cache import cache_root, locked
+from cache import cache_root, locked
 
 PAGE_BASE = "https://raw.githubusercontent.com/rcore-os/tgosimages/refs/heads/main/registry/"
 REGISTRY = PAGE_BASE + "default.toml"
@@ -44,6 +45,7 @@ class FirmwareSnapshot(NamedTuple):
     files: tuple[FirmwarePin, ...]
     protected: frozenset[str] | None
     copy_only: bool
+    current: tuple[FirmwarePin, ...]
 
 
 def control_stamp():
@@ -96,12 +98,12 @@ def firmware_snapshot(workspace):
             # but leave their normal download fallback intact.
             copy_only = not manifest and (workspace / FIRMWARE_MANIFEST.with_name("build.rs")).is_file()
         control = os.getenv("CONTROL_DIR")
-        pinned = firmware_manifest(Path(control)) if control and control != str(workspace) else ()
-        protected = frozenset(pin.digest for pin in manifest + pinned)
-        return FirmwareSnapshot(pinned if copy_only else manifest, protected or None, copy_only)
+        current = firmware_manifest(Path(control)) if control and control != str(workspace) else manifest
+        protected = frozenset(pin.digest for pin in manifest + current)
+        return FirmwareSnapshot(current if copy_only else manifest, protected or None, copy_only, current)
     except (OSError, ValueError) as exc:
         warn(f"Keeping complete inputs without reliable firmware pins ({type(exc).__name__})")
-        return FirmwareSnapshot(manifest, None, copy_only)
+        return FirmwareSnapshot((), None, copy_only, ())
 
 
 def pressure_sweep():
@@ -109,37 +111,64 @@ def pressure_sweep():
 
 
 @contextmanager
-def serve_socket(server):
-    with server:
+def serve_socket(sock, respond, *, timeout, threaded=False):
+    """Stop local I/O and lock waits before releasing the service's leases."""
+    stop = threading.Event()
+    active = set()
+    guard = threading.Lock()
+
+    class Request(socketserver.StreamRequestHandler):
+        def handle(self):
+            with guard:
+                if stop.is_set():
+                    return
+                active.add(self.connection)
+            token = cache.lock_stop.set(stop)
+            try:
+                self.connection.settimeout(timeout)
+                digest = self.rfile.readline(66).strip().decode("ascii", "replace")
+                if not stop.is_set():
+                    respond(self, digest)
+            except cache.LockCancelled:
+                return
+            except FETCH_ERRORS as exc:
+                if not stop.is_set():
+                    warn(str(exc) if isinstance(exc, RateLimited) else
+                         f"{sock.name} request failed ({type(exc).__name__})")
+            finally:
+                cache.lock_stop.reset(token)
+                with guard:
+                    active.remove(self.connection)
+
+    # ThreadingMixIn joins non-daemon handlers on close. Firmware requests
+    # stay serial because they share seekable streams and an ExitStack.
+    server_type = socketserver.ThreadingUnixStreamServer if threaded else socketserver.UnixStreamServer
+    with server_type(str(sock), Request) as server:
         thread = threading.Thread(target=server.serve_forever, args=(0.1,), daemon=True)
         thread.start()
         try:
             yield
         finally:
+            with guard:
+                stop.set()
+                for connection in active:
+                    with suppress(OSError):
+                        connection.shutdown(socket.SHUT_RDWR)
             server.shutdown()
             thread.join()
 
 
 def firmware_server(sock, pending, resolve):
     """Only a pinned digest may be requested. The build script verifies the reply."""
-    class Firmware(socketserver.StreamRequestHandler):
-        def handle(self):
-            self.connection.settimeout(10)
-            try:
-                digest = self.rfile.readline(66).strip().decode("ascii", "replace")
-                if digest in pending:
-                    self.connection.sendfile(resolve(digest))
-            except FETCH_ERRORS as exc:
-                warn(str(exc) if isinstance(exc, RateLimited) else
-                     f"Firmware request failed ({type(exc).__name__})")
+    def respond(request, digest):
+        if digest in pending:
+            request.connection.sendfile(resolve(digest))
 
-    # One worker owns the leased streams until shutdown joins it, before
-    # firmware() closes any streams or releases their object locks.
-    return serve_socket(socketserver.UnixStreamServer(str(sock), Firmware))
+    return serve_socket(sock, respond, timeout=10)
 
 
 @contextmanager
-def firmware(manifest, dest=None, *, evict=True, protected=frozenset(), copy_only=False):
+def firmware(manifest, dest=None, *, evict=True, protected=frozenset(), copy_only=False, current=None):
     """Lease firmware for copying, serving a trusted check or warming the host."""
     if not manifest:
         raise FileNotFoundError(FIRMWARE_MANIFEST)
@@ -149,28 +178,31 @@ def firmware(manifest, dest=None, *, evict=True, protected=frozenset(), copy_onl
     if legacy.is_symlink():
         raise ValueError("Unsafe firmware seed")
     sources = {pin.digest: pin for pin in manifest}
-    control = os.getenv("CONTROL_DIR")
-    current = firmware_manifest(Path(control)) if control and not copy_only else manifest
+    if current is None:
+        current = manifest
     names = {digest: [("firmware", pin.name) for pin in manifest
                       if pin.digest == digest and pin in current] for digest in sources}
     stamp = control_stamp()
     missing, pending = [], set()
     throttled = False
     with ExitStack() as leases:
+        def acquire(digest, url=None, **options):
+            if copy_only:
+                lease = blobs.open_blob(url, digest, **options)
+            else:
+                lease = asset_store.blob(names[digest], url, digest, stamp=stamp, evict=evict, **options)
+            return leases.enter_context(lease)
+
         # Pin all valid hits before even the first repair can trigger eviction.
         cached = {}
         for digest in sources:
             with suppress(FileNotFoundError, BlockingIOError):
-                lease = (blobs.open_blob(None, digest) if copy_only else
-                         asset_store.blob(names[digest], None, digest, stamp=stamp))
-                cached[digest] = leases.enter_context(lease)
+                cached[digest] = acquire(digest)
 
         def resolve(digest):
             if digest not in cached:
                 pin = sources[digest]
-                cached[digest] = leases.enter_context(
-                    asset_store.blob(names[digest], pin.url, digest, seed=legacy / pin.name,
-                                     evict=evict, protected=protected, stamp=stamp))
+                cached[digest] = acquire(digest, pin.url, seed=legacy / pin.name, protected=protected)
             return cached[digest]
 
         for name, _, digest in manifest:
@@ -235,6 +267,7 @@ def fetch_registry():
             raise ValueError("Untrusted registry include")
         with blobs.open_raw(url) as response:
             raw = response.read(2**20 + 1)
+            cache.check_cancelled()
             if len(raw) > 2**20:
                 raise ValueError("Registry page too large")
             page = tomllib.loads(raw.decode())
@@ -312,6 +345,7 @@ def registry(*, evict=True):
                 retry.unlink(missing_ok=True)
                 return ImageIndex(items, path)
             except FETCH_ERRORS as exc:
+                cache.check_cancelled()
                 if getattr(exc, "errno", None) in SPACE_ERRORS:
                     raise
                 # A slow refresh consumes neither the backoff nor extra index lifetime.
@@ -368,27 +402,22 @@ def archive_server(images, *, protected=frozenset()):
                 images = items
             return catalog
 
-    class Download(socketserver.StreamRequestHandler):
-        def handle(self):
-            self.connection.settimeout(60)
-            digest = self.rfile.readline(66).strip().decode("ascii", "replace")
-            try:
-                if digest == "INDEX":
-                    self.wfile.write(snapshot_index())
-                    return
-                with image_blob(images, digest, protected=protected) as src:
-                    self.wfile.write(f"{os.fstat(src.fileno()).st_size}\n".encode())
-                    self.connection.sendfile(src)
-            except FETCH_ERRORS as exc:
-                warn(f"Archive {digest[:12]} unavailable ({type(exc).__name__})")
-                if getattr(exc, "errno", None) in SPACE_ERRORS:
-                    self.wfile.write(b"NO_SPACE\n")
+    def respond(request, digest):
+        if digest == "INDEX":
+            request.wfile.write(snapshot_index())
+            return
+        try:
+            with image_blob(images, digest, protected=protected) as src:
+                request.wfile.write(f"{os.fstat(src.fileno()).st_size}\n".encode())
+                request.connection.sendfile(src)
+        except OSError as exc:
+            if exc.errno not in SPACE_ERRORS:
+                raise
+            request.wfile.write(b"NO_SPACE\n")
 
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "archive.sock"
-        server = socketserver.ThreadingUnixStreamServer(str(path), Download)
-        server.daemon_threads = True
-        with serve_socket(server):
+        with serve_socket(path, respond, timeout=60, threaded=True):
             yield path
 
 
@@ -410,7 +439,7 @@ def clean_zephyr(source, rev):
 
 def publish_zephyr(source, partial, rev):
     """Replace only an idle checkout, and only after verifying its replacement."""
-    if cargo_cache.mounted(rev, cargo_cache.ZEPHYR_LABEL):
+    if cache.mounted(rev, asset_store.ZEPHYR_LABEL):
         raise OSError("Zephyr checkout still mounted")
     if blobs.disk_headroom(source.parent) <= 0:
         raise OSError(errno.ENOSPC, "No space for a new Zephyr checkout")
@@ -476,7 +505,7 @@ def guest_inputs(workspace, stack, options, protected):
         source = stack.enter_context(asset_store.publish(
             [("sources", "zephyr")] if current else [], cache_root("zephyr-v1") / rev / "source",
             zephyr_source(rev), stamp=stamp))
-        options.extend(["--label", f"{cargo_cache.ZEPHYR_LABEL}={rev}",
+        options.extend(["--label", f"{asset_store.ZEPHYR_LABEL}={rev}",
                         "--mount", f"type=bind,src={source},dst=/tmp/jenkins-zephyr,readonly",
                         "-e", "ZEPHYR_BASE=/tmp/jenkins-zephyr"])
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -491,8 +520,8 @@ def guest_inputs(workspace, stack, options, protected):
         warn(f"Using guest toolchain fallback ({type(exc).__name__})")
 
 
-def needs_images(phase):
-    return phase not in ("static", "workspace", "starry_build", "arceos_host", "axvisor_host", "starry_host")
+def needs_images(phase, host_only=False):
+    return not host_only and phase not in ("static", "workspace", "starry_build", "arceos_host", "axvisor_host", "starry_host")
 
 
 def build_inputs(workspace, phase):
@@ -500,7 +529,8 @@ def build_inputs(workspace, phase):
     if not phase:
         return nullcontext([])
     guest = phase == "axvisor" and os.getenv("MATRIX_VIRQ") == "true"
-    return mount_inputs(workspace, images=needs_images(phase), guest=guest)
+    images = needs_images(phase, os.getenv("MATRIX_HOST_ONLY") == "true")
+    return mount_inputs(workspace, images=images, guest=guest)
 
 
 @contextmanager
@@ -517,13 +547,14 @@ def mount_inputs(workspace, *, images, guest=False):
         return
     # Only a build that actually needs missing firmware should fail. Keep it
     # from bypassing the host's download locks, disk budget and retry deadline.
-    options = [] if snapshot.copy_only else ["-e", "AIC8800_FIRMWARE_OFFLINE=1"]
+    offline = not snapshot.copy_only
+    options = []
     with ExitStack() as stack:
         try:
             dest = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "aic8800"
             # Hold pins for the lifetime of a trusted check's download services.
             stack.enter_context(firmware(snapshot.files, dest, protected=snapshot.protected,
-                                         copy_only=snapshot.copy_only))
+                                         copy_only=snapshot.copy_only, current=snapshot.current))
             if dest.is_dir() and any(dest.iterdir()):
                 options.extend(["--mount", f"type=bind,src={dest},dst=/tmp/aic8800,readonly",
                                 "-e", "AIC8800_FIRMWARE_DIR=/tmp/aic8800"])
@@ -532,7 +563,13 @@ def mount_inputs(workspace, *, images, guest=False):
                 options.extend(["--mount", f"type=bind,src={firmware_sock},dst={FIRMWARE_SOCKET},readonly",
                                 "-e", f"AIC8800_FIRMWARE_SOCKET={FIRMWARE_SOCKET}"])
         except FETCH_ERRORS as exc:
-            warn(f"Firmware staging failed, using driver fallback ({type(exc).__name__})")
+            # Never bypass disk pressure or an invalid manifest with a direct download.
+            if snapshot.files and getattr(exc, "errno", None) not in SPACE_ERRORS:
+                offline = False
+            mode = "keeping offline mode" if offline else "using driver fallback"
+            warn(f"Firmware staging failed, {mode} ({type(exc).__name__})")
+        if offline:
+            options.extend(["-e", "AIC8800_FIRMWARE_OFFLINE=1"])
         if guest and not isolated:
             guest_inputs(workspace, stack, options, snapshot.protected)
         if not isolated and images and not (workspace / IMAGE_CONFIG).exists():

@@ -15,7 +15,9 @@ import xml.etree.ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "pipeline"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "runtime"))
+from layout import AGENT_POOL
 import docker_run
+import matrix
 import resources
 import run_check
 
@@ -63,7 +65,7 @@ class PipelineTest(unittest.TestCase):
             self.assertEqual(board["phase"], "arceos")
             qemu = by_command[commands["test-suit/starryos/network"]]
             self.assertEqual(qemu["phase"], "starry")
-            self.assertEqual(qemu["label"], "linux")
+            self.assertEqual(qemu["label"], AGENT_POOL)
             self.assertNotEqual(board["id"], qemu["id"])
             self.assertEqual(qemu["name"], qemu["id"])
             nightly_rows = self.plan("axvisor-nightly", root=root)
@@ -95,7 +97,6 @@ class PipelineTest(unittest.TestCase):
         self.assertIn("posix-abi", by_id)
         self.assertEqual(by_id["clippy"]["command"],
                          'cargo xtask clippy --since "$SINCE_REF" --fallback-full --jobs 4')
-        self.assertEqual(by_id["arceos-qemu-cpu-loongarch64"]["label"], "linux")
         self.assertIn("axvisor-lvz", by_id["arceos-qemu-cpu-loongarch64"]["container_image"])
         self.assertNotIn("axvisor-qemu-svm-x86-64", by_id)
         with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, CARGO_HOME=home, clear=True):
@@ -110,8 +111,7 @@ class PipelineTest(unittest.TestCase):
             self.assertEqual(run_check.execute(dict(by_id["clippy"], command=probe)), 0)
         for row in rows:
             self.assertNotIn("require_kvm", row)
-            if "board" not in row["runs_on"]:
-                self.assertEqual(row["label"], "linux")
+            self.assertEqual(row["label"], AGENT_POOL)
         self.assertEqual(len(rows), len(by_id))
         self.assertTrue(all(0 < r["timeout_minutes"] <= (60 if r["phase"] == "static" else 120)
                             for r in rows))
@@ -152,9 +152,37 @@ class PipelineTest(unittest.TestCase):
             self.assertEqual(execute(), fallback)
             binary.write_text('#!/bin/bash\n[[ "$1" == --help ]] && exit 0\necho "$*" >> calls\n')
             self.assertEqual(execute(), (0, ["starry --arch aarch64", "cargo metadata"]))
+            # A cross-node restore can lose the executable bit.
+            binary.chmod(0o644)
+            benchmark = dict(row, phase="starry_performance", command=f"{binary} starry app qemu")
+            self.assertEqual(run_check.execute(benchmark), 0)
+            self.assertEqual(Path("calls").read_text().splitlines()[-1], "starry app qemu")
             with binary.open("a") as stream:
                 stream.write("exit 9\n")
             self.assertEqual(execute(), (9, ["starry --arch aarch64"]))
+
+    def test_board_command_validation(self):
+        command = "cargo xtask starry test board --board a"
+        check = dict(id="board", phase="starry", board=True, timeout_minutes=30)
+        matrix.validate([dict(check, command="cargo xtask image pull rootfs && " + command)])
+        matrix.validate([dict(check, board=False, command="echo xtask board; cargo xtask starry test qemu --arch riscv64")])
+        with self.assertRaisesRegex(ValueError, "board"):
+            matrix.validate([dict(check, command=command + "; echo release#1; " + command)])
+        with self.assertRaisesRegex(ValueError, "board"):
+            matrix.validate([dict(check, command=command, board=False)])
+        with self.assertRaisesRegex(ValueError, "board"):
+            matrix.validate([dict(check, command="cargo xtask axvisor test board --board a")])
+        for script in (command + " && cargo --quiet xtask starry test board --board b",
+                       command + " && cargo +nightly xtask starry test board --board b",
+                       command + " && cargo --unknown xtask starry test board --board b",
+                       command + " && env FOO=1 " + command, command + "\nFOO=bar " + command,
+                       command + " && env -u FOO " + command, command[:-1] + '"$BOARD"',
+                       command + " && " + command, command + ",b", command + " --board=b",
+                       "cargo xtask starry test board"):
+            with self.subTest(script=script), self.assertRaisesRegex(ValueError, "board"):
+                matrix.validate([dict(check, command=script)])
+        with self.assertRaisesRegex(ValueError, "board"):
+            matrix.validate([dict(check, phase="arceos", command="cargo xtask arceos test board --board=a,b")])
 
     def test_board_server_and_logs(self):
         [row] = self.plan("main", TEST_SCOPE="sg2002")
@@ -195,7 +223,6 @@ exit 7
             record = out / "check.json"
             env = dict(PATH=os.environ["PATH"], CARGO_HOME=tmp, OUT=tmp,
                        OSTOOL_SERVER="https://lab.invalid", JOB_KEY="checks/demo", DURATION="2", NODE_NAME="qcls1-03")
-            row["command"] = 'cp "$OUT/input" "$TG_EXECUTION_DIR/events.jsonl"'
             record.write_text(json.dumps(row))
 
             def event(name, status, total=1):
@@ -213,8 +240,15 @@ exit 7
                 report = ET.parse(out / "report.xml").getroot()
                 return result.returncode, report
 
-            start = event("boot", "running")
-            passed = event("boot", "passed")
+            boot = "boot/licheerv-nano-sg2002"
+            for wrong in ("boot/visionfive2", "other/licheerv-nano-sg2002", "boot"):
+                with self.subTest(wrong=wrong):
+                    code, report = publish(event(wrong, "running") + event(wrong, "passed"))
+                    self.assertNotEqual(code, 0)
+                    self.assertIn("mismatch", report.find("testcase/failure").get("message"))
+            start = event(boot, "running")
+            passed = event(boot, "passed")
+            self.assertEqual(publish(start + passed)[0], 0)
             for incomplete in (None, "", start):
                 with self.subTest(interrupted=incomplete):
                     code, report = publish(incomplete, -1)
@@ -224,17 +258,19 @@ exit 7
                     self.assertIn("interrupted or timed out", failure.get("message"))
                     self.assertTrue(failure.get("message").endswith("[node=qcls1-03]"))
             for invalid in (None, "", start, passed, start + passed + passed, "bad-json",
-                            start + event("boot", "passed", 2),
-                            event("boot", "running", 2) + event("boot", "passed", 2),
-                            start + event("other", "passed"), start + event("boot", "failed")):
+                            start + event(boot, "passed", 2),
+                            event(boot, "running", 2) + event(boot, "passed", 2),
+                            start + event("other", "passed"), start + event(boot, "failed")):
                 with self.subTest(events=invalid):
                     code, report = publish(invalid)
                     self.assertNotEqual(code, 0)
                     self.assertIsNotNone(report.find("testcase/failure"))
-            code, report = publish(start + event("boot", "skipped"))
+            code, report = publish(start + event(boot, "skipped"))
             self.assertNotEqual(code, 0)
             self.assertEqual(report.get("skipped"), "1")
             self.assertIsNotNone(report.find("testcase/skipped"))
+            self.assertEqual([report.get(k) for k in ("tests", "failures")], ["2", "1"])
+            self.assertIn("No board group executed", report.find("testcase/failure").get("message"))
             code, report = publish(start + passed, 7)
             self.assertNotEqual(code, 0)
             self.assertIsNotNone(report.find("testcase/failure"))
@@ -242,18 +278,21 @@ exit 7
             (out / "test.log").write_text(
                 "[ 25.44 1:4294967360 starry_kernel::task::signal:944] "
                 "Synchronous-exception fatal signal SIGILL on tid=2\n")
-            code, report = publish(start + event("boot", "failed"), 1)
+            code, report = publish(start + event(boot, "failed"), 1)
             self.assertEqual(code, 1)
             self.assertEqual(report.find("testcase/failure").get("message"),
                              "Board group failed (SIGILL) [node=qcls1-03]")
 
-            events = (event("boot", "running", 2) + event("wifi", "running", 2)
-                      + event("wifi", "skipped", 2) + event("boot", "passed", 2))
+            [vision] = self.plan("main", TEST_SCOPE="visionfive2")
+            record.write_text(json.dumps(vision))
+            boot = "boot/visionfive2"
+            events = (event(boot, "running", 2) + event("wifi/visionfive2", "running", 2)
+                      + event("wifi/visionfive2", "skipped", 2) + event(boot, "passed", 2))
             code, report = publish(events)
             self.assertEqual(code, 0)
             self.assertEqual([report.get(k) for k in ("tests", "failures", "skipped")], ["2", "0", "1"])
-            self.assertIsNotNone(report.find("testcase[@name='wifi']/skipped"))
-            self.assertIsNotNone(report.find("testcase[@name='boot']"))
+            self.assertIsNotNone(report.find("testcase[@name='wifi/visionfive2']/skipped"))
+            self.assertIsNotNone(report.find("testcase[@name='boot/visionfive2']"))
             self.assertEqual(report.get("time"), "2")
             self.assertFalse(any(case.get("time") for case in report.findall("testcase")))
             code, report = publish(events.replace("passed", "failed"), 1)
@@ -261,12 +300,25 @@ exit 7
             self.assertEqual(report.find("testcase/failure").get("message"),
                              "Board group failed [node=qcls1-03]")
 
+            vision["command"] = 'cp "$OUT/input" "$TG_EXECUTION_DIR/events.jsonl"'
+            record.write_text(json.dumps(vision))
             (out / "events.jsonl").unlink()
             (out / "input").write_text(events)
             result = subprocess.run([sys.executable, "scripts/jenkins/pipeline/run_check.py", record,
                                      "--inside"], env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
             self.assertEqual((out / "events.jsonl").read_text(), events)
+
+    def test_required_tool_transfer_gates_successful_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(OUT=tmp, JOB_KEY="checks/bench-starry-build-xtask", RUN_STATUS="0",
+                       DURATION="4", NODE_NAME="worker", XTASK_STASH_FAILED="true")
+            result = subprocess.run([sys.executable, ROOT / "scripts/jenkins/runtime/junit.py"], env=env)
+            self.assertEqual(result.returncode, 1)
+            report = ET.parse(Path(tmp, "report.xml"))
+            self.assertEqual(len(report.findall("testcase")), 1)
+            self.assertEqual(report.find("testcase/failure").get("message"),
+                             "Infrastructure failure during xtask stash [node=worker]")
 
     def test_check_metrics_preserve_missing_measurements(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -279,11 +331,20 @@ exit 7
                 subprocess.run([sys.executable, ROOT / "scripts/jenkins/runtime/junit.py"], env=env, check=True)
                 return json.loads((out / "metrics.json").read_text())
 
+            env["CONTROL_DIR"] = tmp
             empty = metrics()
+            self.assertIsNone(empty["docker_image_id"])
+            (out / "image-id").write_text("sha256:" + "a" * 64)
             self.assertEqual(ET.parse(out / "report.xml").find("testcase").get("time"), "82")
             self.assertIsNone(empty["sccache_hit_rate"])
             self.assertIsNone(empty["memory_peak_bytes"])
             self.assertEqual(empty["axbuild_seconds"], {})
+            self.assertNotIn("host_load", empty)
+            (out / "test.log").write_text("Benchmark host load: 2.50 3.00 1.25 cpus=16\n")
+            sample = metrics()["host_load"]
+            self.assertEqual(sample["start"], [2.5, 3.0, 1.25])
+            self.assertEqual(sample["cpus"], 16)
+            self.assertEqual(len(sample["end"]), 3)
             (out / "cpu.stat").write_text("usage_usec 5230000\nsystem_usec 30000\n")
             (out / "memory.peak").write_text("1048576\n")
             (out / "io.pressure").write_text("some avg10=0.00 total=40000\nfull avg10=0.00 total=90\n")
@@ -302,6 +363,7 @@ exit 7
                 "Cache hits                     9\nCache misses                   3\n"
                 + run_check.container_usage(out, out / "cgroup") + "\n")
             data = metrics()
+            self.assertEqual(data["docker_image_id"], "sha256:" + "a" * 64)
             self.assertEqual(data["node"], "worker")
             self.assertEqual(data["requested_cargo_jobs"], 4)
             self.assertEqual(data["cpu_seconds"], 5.23)
@@ -337,6 +399,7 @@ exit 7
         env = dict(TGOSKITS_STANDARD_DIGEST="sha256:" + "a" * 64,
                    TGOSKITS_LVZ_DIGEST="sha256:" + "b" * 64)
         rows = self.plan("main", **env)
+        matrix.validate(rows, archived=True)
         images = {r["container_image"] for r in rows}
         base = "ghcr.io/rcore-os/tgoskits-container"
         self.assertEqual(images, {base + "@" + env["TGOSKITS_STANDARD_DIGEST"],
@@ -357,6 +420,22 @@ exit 7
                 run_check.configure_jobs("clippy-all")
 
     def test_manual_scope(self):
+        for command, expected in (
+            ("  cargo xtask starry test \\\n  qemu --arch aarch64", True),
+            ("echo 'first\nsecond'\ncargo xtask starry test qemu --arch riscv64", True),
+            ("echo start && cargo xtask ktest qemu -p kernel", True),
+            ("echo release#1; cargo xtask ktest qemu -p kernel", True),
+            ("echo '# not a comment'; cargo xtask ktest qemu -p kernel", True),
+            ("echo release # ignore; cargo xtask ktest qemu -p kernel", False),
+            ("# ignored " + chr(92) + "\ncargo xtask ktest qemu -p kernel", True),
+            ("env RUST_LOG=info cargo +nightly --quiet xtask starry test qemu --arch riscv64", True),
+            ("cargo xtask image pull qemu-test", False),
+            ("cargo xtask image pull foo # qemu", False),
+            ("echo 'cargo xtask starry test qemu'", False),
+        ):
+            with self.subTest(command=command):
+                check = dict(phase="starry", command=command)
+                self.assertEqual(bool(matrix.manual(check, "qemu")), expected)
         board = self.plan("main", TEST_SCOPE="sg2002")
         self.assertEqual([r["id"] for r in board], ["starry-board-sg2002"])
         cargo = self.plan("main", TEST_SCOPE="cargo")
@@ -380,11 +459,41 @@ exit 7
         })
         self.assertLess(len(standard), len(qemu))
 
+    def test_manual_app_selection_stops_at_application_root(self):
+        [app] = self.plan("starry-apps", APPS="linux-perf")
+        self.assertIn("--arch aarch64", app["command"])
+        with self.assertRaisesRegex(AssertionError, "venus-regression.*virgl"):
+            self.plan("starry-apps", APPS="venus-regression")
+        for nested in ("linux-perf/rust", "qemu/dual-net/c"):
+            with self.subTest(app=nested), self.assertRaisesRegex(AssertionError, "Unknown Starry application"):
+                self.plan("starry-apps", APPS=nested)
+
+    def test_benchmark_requires_its_own_metrics(self):
+        rows = self.plan("benchmarks")
+        for case in ("block-io", "netstress"):
+            [row] = [r for r in rows if f"bench-qemu-{case}-" in r["id"]]
+            row["command"] = "echo 'LTP_NETSTRESS_RESULT case=tcp-rr median_ms=2'"
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                result = subprocess.run(
+                    [sys.executable, "-c", "import json,sys,run_check; sys.exit(run_check.execute(json.load(sys.stdin)))"],
+                    input=json.dumps(row), cwd=ROOT, capture_output=True, text=True,
+                    env=dict(os.environ, PYTHONPATH="scripts/jenkins/pipeline", OUT=tmp, CARGO_HOME=tmp),
+                )
+                if case == "netstress":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertTrue(Path(tmp, "performance.json").is_file())
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("block-io", result.stderr)
+                    self.assertFalse(Path(tmp, "performance.json").exists())
+
     def test_specialized_plans(self):
         apps = self.plan("starry-apps", ARCHES="riscv64")
         self.assertEqual([a["id"] for a in apps], ["starry-qemu-apps-riscv64"])
         scheduled = self.plan("starry-apps", CI_EVENT="schedule")
         main = self.plan("main")
+        self.assertEqual({r["id"] for r in scheduled if r.get("host_only")},
+                         {"clippy-all", "linux-perf-download"})
         daily = {r["id"] for r in main}
         self.assertIn("qperf", daily)
         self.assertIn("linux-perf-download", {r["id"] for r in scheduled})
@@ -469,6 +578,7 @@ id = "starry-nixos-x86-64-qemu"
               patch.object(resources, "admit"),
               patch.object(os, "execlp", side_effect=AssertionError("unmanaged host command")),
               patch.object(os, "execv", side_effect=AssertionError("unexpected launcher")),
+              patch.object(docker_run, "image_id", return_value="sha256:" + "a" * 64) as cached,
               patch.object(docker_run, "run_container", side_effect=cancel) as run):
             objects = Path(tmp) / "cache/git/tgoskits.git/objects"
             objects.mkdir(parents=True)
@@ -487,13 +597,48 @@ id = "starry-nixos-x86-64-qemu"
             run.assert_called_once()
             args = run.call_args.args[0]
             self.assertEqual(args.count("--device=/dev/kvm"), 1)
+            self.assertIn("--pull=never", args)
+            cached.assert_called_with(row["container_image"])
             self.assertIn(f"org.tgoskits.jenkins.workspace={Path.cwd()}", args)
             self.assertIn("org.tgoskits.jenkins.owner=jenkins-apps-5", args)
             self.assertIn(f"type=bind,src={objects},dst={objects},readonly", args)
             self.assertIn(f"{Path.cwd()}:/workspace", args)
-            self.assertEqual(args[-4:-1], ["docker.io/nixos/nix:2.33.1", "sh", "-lc"])
+            self.assertEqual(args[-4:-1], ["sha256:" + "a" * 64, "sh", "-lc"])
             self.assertIn("cargo xtask starry app qemu -t nixos", args[-1])
             self.assertNotIn("docker run", args[-1])
+            # Exercise the launcher's shell without running the real app.
+            payload = args[-1].replace(row["command"], "false\ntrue")
+            self.assertIn("false\ntrue", payload)
+            self.assertNotEqual(subprocess.run(["/bin/sh", args[-2], payload]).returncode, 0)
+
+    def test_replay_before_checkout(self):
+        # No repository helpers exist at bootstrap. Exercise the inline reader
+        # with only the archived matrix and Jenkins parameters available.
+        pipeline = (ROOT / "jenkins/pipelines/pipeline.groovy").read_text()
+        script = pipeline.split("def replayContext()", 1)[1].split("'''", 2)[1]
+        env = dict(PATH=os.environ["PATH"], PLAN_PHASE="starry", PARENT_BUILD="7", CHECK_ID="leaf")
+        identity = dict(PLAN_SHA="a"*40, PLAN_BUILD="7", PLAN_REQUEST="original", TEST_SCOPE="ci",
+                        CI_EVENT="pull_request", SINCE_REF="b"*40)
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = Path(tmp) / "target/jenkins/report/matrix.json"
+            plan.parent.mkdir(parents=True)
+            plan.write_text(json.dumps(dict(identity=identity, rows=[dict(phase="starry", id="leaf")])))
+
+            def read(**params):
+                return subprocess.run(["sh", "-c", script], cwd=tmp, env=env | params, capture_output=True, text=True)
+
+            result = read()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            sha, *context = result.stdout.splitlines()
+            self.assertEqual(sha, identity["PLAN_SHA"])
+            self.assertIn("CI_EVENT=pull_request", context)
+            self.assertEqual(read(EXPECTED_SHA=sha).stdout, result.stdout)
+            for bad in (dict(EXPECTED_SHA="c"*40), dict(PARENT_BUILD="8"), dict(PLAN_PHASE="static"),
+                        dict(CHECK_ID="other")):
+                with self.subTest(bad=bad):
+                    result = read(**bad)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(result.stdout)
 
     def test_parent_plan_reuse(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -515,11 +660,23 @@ id = "starry-nixos-x86-64-qemu"
             self.assertNotIn(b"\txtask", result.stdout)
             # A board-only plan has no producer. A full plan can request the optional tool.
             bundle = json.loads(plan.read_text())
+            for change in (dict(container_image=""), dict(container_image=matrix.NIX),
+                           dict(container_image=matrix.BASE + "-invalid"), dict(phase="starry_apps"),
+                           dict(board_events=False), dict(runs_on=["linux"]),
+                           dict(board_selection={"boards": ["other"], "cases": []})):
+                with self.subTest(change=change), patch.dict(bundle["rows"][0], change):
+                    plan.write_text(json.dumps(bundle))
+                    invalid = subprocess.run(cmd, cwd=base, env=env, capture_output=True)
+                    self.assertNotEqual(invalid.returncode, 0)
+                    self.assertFalse(invalid.stdout)
+            # Older controllers serialized a generic label. Scheduling belongs to the current lab.
+            bundle["rows"][0]["label"] = "linux"
             bundle["rows"].append(next(row for row in self.plan("main") if row["id"] == "sync-lint"))
             plan.write_text(json.dumps(bundle))
             result = subprocess.run(cmd, cwd=base, env=dict(env, PLAN_PHASE="starry"),
                                     capture_output=True, check=True)
             self.assertIn(b"\txtask", result.stdout)
+            self.assertEqual(result.stdout.decode().split("\t")[2], AGENT_POOL)
             self.assertNotIn(b"sync-lint", result.stdout)
             # A child absent from the parent plan must not receive another phase's checks.
             result = subprocess.run(cmd, cwd=base, env=dict(env, PLAN_PHASE="workspace"),
@@ -528,6 +685,21 @@ id = "starry-nixos-x86-64-qemu"
             self.assertFalse(result.stdout)
             self.assertEqual(next((base / "child").glob("*.json")).read_bytes(),
                              next((base / "parent").glob("*.json")).read_bytes())
+            leaf = dict(bundle["rows"][0], id="suite-starry-qemu-aarch64-qemu-pid1",
+                        command="cargo xtask starry test qemu --arch aarch64 --test-case qemu/pid1",
+                        runs_on=["linux"], board_events=False, board_selection=None)
+            bundle["rows"].append(leaf)
+            plan.write_text(json.dumps(bundle))
+            replay = dict(env, PLAN_PHASE="starry", CHECK_ID=leaf["id"])
+            result = subprocess.run(cmd, cwd=base, env=replay, capture_output=True, check=True)
+            self.assertEqual([line.split()[1] for line in result.stdout.decode().splitlines()], [leaf["id"]])
+            self.assertEqual(json.loads((base / "child" / (leaf["id"] + ".json")).read_text())["command"],
+                             leaf["command"])
+            for override in (dict(CHECK_ID="missing"), dict(PLAN_PHASE="static"), dict(PLAN_SHA="b"*40),
+                             dict(CI_EVENT="pull_request")):
+                result = subprocess.run(cmd, cwd=base, env=replay | override, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(result.stdout)
             for key in ("PLAN_SHA", "PLAN_BUILD", "PLAN_REQUEST", "TEST_SCOPE", "SINCE_REF", "CI_EVENT"):
                 wrong = {"PLAN_SHA": "b"*40, "PLAN_BUILD": "8"}.get(key, "wrong")
                 result = subprocess.run(cmd, cwd=base, env=dict(env, **{key: wrong}),

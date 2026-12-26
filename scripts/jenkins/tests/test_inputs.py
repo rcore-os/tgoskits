@@ -15,7 +15,7 @@ import socket
 import subprocess
 import sys
 import tempfile
-from threading import Event
+from threading import Event, current_thread
 import time
 import tomllib
 import unittest
@@ -25,7 +25,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "runtime"))
 import blob_cache as blobs
-import cargo_cache
+import cache as shared_cache
 import docker_run
 import input_cache as inputs
 import resources
@@ -87,7 +87,7 @@ class InputTest(unittest.TestCase):
         self.remote[url] = BLOB
         self.enterContext(patch.dict(os.environ, MATRIX_VIRQ="true"))
         self.enterContext(patch.object(inputs, "ZEPHYR_URL", str(upstream), create=True))
-        self.enterContext(patch.object(cargo_cache, "mounted", return_value=False))
+        self.enterContext(patch.object(shared_cache, "mounted", return_value=False))
         work = [self.root / name for name in ("first", "second")]
         for root in work:
             pins = root / "virtualization/axvm/tests/guests/virq/inputs.toml"
@@ -113,7 +113,7 @@ class InputTest(unittest.TestCase):
                 self.assertEqual(mount(second, "/tmp/jenkins-arm.tar.xz"), archive)
                 for folder in (source.parent, archive.parent):
                     os.utime(folder, (1, 1))
-                cargo_cache.maintain(delete=True)
+                inputs.asset_store.sweep_sources(delete=True)
                 blobs.sweep(delete=True)
                 self.assertTrue(source.exists() and archive.exists())
         archive.write_bytes(b"broken")
@@ -130,7 +130,7 @@ class InputTest(unittest.TestCase):
         with patch.dict(os.environ, MATRIX_VIRQ="false"), inputs.build_inputs(work[0], "axvisor") as args:
             self.assertNotIn("ZEPHYR_BASE=/tmp/jenkins-zephyr", args)
         os.utime(source.parent, (1, 1))
-        cargo_cache.maintain(delete=True)
+        inputs.asset_store.sweep_sources(delete=True)
         self.assertFalse(source.exists())
         # An unusable Git cache must not block other inputs or unrelated phases.
         root = source.parent.parent
@@ -164,7 +164,7 @@ class InputTest(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), version.encode())
                 yield path
 
-        current = cargo_cache.cache_root("assets") / "toolchains/arm-gcc"
+        current = shared_cache.cache_root("assets") / "toolchains/arm-gcc"
         with build("1700000000001") as old:
             with build("1700000000002") as new:
                 self.assertTrue(current.samefile(new))
@@ -173,6 +173,15 @@ class InputTest(unittest.TestCase):
                 self.assertTrue(old.exists())
         self.assertTrue(current.samefile(new))
         self.assertFalse(old.exists())
+
+        os.utime(new.parent, (1, 1))
+        inputs.asset_store.sweep(delete=True)
+        self.assertFalse(current.is_symlink())
+        with build("1700000000001") as late:
+            self.assertFalse(current.is_symlink())
+        self.assertFalse(late.exists())
+        with build("1700000000002") as restored:
+            self.assertTrue(current.samefile(restored))
 
     def test_shared_download_repair_and_sweep(self):
         def read(_):
@@ -184,7 +193,7 @@ class InputTest(unittest.TestCase):
         # A second reader must finish before the first releases its lease.
         with ThreadPoolExecutor(1) as pool, blobs.open_blob(URL, SHA):
             self.assertEqual(pool.submit(read, 1).result(timeout=2), BLOB)
-        folder = cargo_cache.cache_root("inputs-v1") / SHA
+        folder = shared_cache.cache_root("inputs-v1") / SHA
         path = folder / "data"
         path.write_bytes(b"damage")
         self.remote[URL] = b"bad download"
@@ -209,7 +218,7 @@ class InputTest(unittest.TestCase):
         self.assertFalse(folder.exists())
 
     def test_sweep_during_retirement(self):
-        folder = cargo_cache.cache_root("inputs-v1") / SHA
+        folder = shared_cache.cache_root("inputs-v1") / SHA
         folder.mkdir(parents=True)
         data = folder / "data"
         data.write_bytes(BLOB)
@@ -219,14 +228,14 @@ class InputTest(unittest.TestCase):
             yield from entries(path)
             if path == folder:
                 with patch.object(Path, "iterdir", entries):
-                    inputs.asset_store.retire(cargo_cache.cache_root("assets"), data)
+                    inputs.asset_store.retire(shared_cache.cache_root("assets"), data)
 
         with patch.object(Path, "iterdir", retire_after_listing):
             self.assertTrue(blobs.sweep(delete=True))
         self.assertFalse(folder.exists())
 
     def test_corrupt_cache_waits_for_readers_before_repair(self):
-        folder = cargo_cache.cache_root("inputs-v1") / SHA
+        folder = shared_cache.cache_root("inputs-v1") / SHA
         folder.mkdir(parents=True)
         (folder / "data").write_bytes(b"corrupt")
         first, repeated = Event(), Event()
@@ -243,7 +252,7 @@ class InputTest(unittest.TestCase):
                 return stream.read()
 
         with ThreadPoolExecutor(4) as pool:
-            with cargo_cache.locked(folder, shared=True), patch.object(blobs, "verified", observe):
+            with shared_cache.locked(folder, shared=True), patch.object(blobs, "verified", observe):
                 reader = pool.submit(read)
                 self.assertTrue(first.wait(3))
                 self.assertFalse(repeated.wait(0.2), "rehashing while another reader holds the lease")
@@ -252,7 +261,7 @@ class InputTest(unittest.TestCase):
         self.assertEqual(self.fetches, [URL])
 
     def test_first_reader_cannot_lose_a_just_published_download(self):
-        folder = cargo_cache.cache_root("inputs-v1") / SHA
+        folder = shared_cache.cache_root("inputs-v1") / SHA
         other = b"other"
         other_url = URL + ".other"
         self.remote[other_url] = other
@@ -268,7 +277,7 @@ class InputTest(unittest.TestCase):
 
         @contextmanager
         def on_release(path, **kwargs):
-            with cargo_cache.locked(path, **kwargs) as fd:
+            with shared_cache.locked(path, **kwargs) as fd:
                 yield fd
             # Force a competing reservation at the earliest possible unlock.
             if path == folder and not attempted and (folder / "data").exists():
@@ -295,7 +304,7 @@ class InputTest(unittest.TestCase):
             with self.assertRaises(ValueError), blobs.open_blob(URL, SHA):
                 self.fail("truncated content was served")
             # A request during backoff must not postpone the next attempt.
-            retry = cargo_cache.cache_root("inputs-v1") / SHA / "retry"
+            retry = shared_cache.cache_root("inputs-v1") / SHA / "retry"
             started = time.time() - 6
             os.utime(retry, (started, started))
             with self.assertRaises(OSError), blobs.open_blob(URL, SHA):
@@ -314,17 +323,17 @@ class InputTest(unittest.TestCase):
             return int(stopped.exception.code), log.getvalue()
 
         work, url = self.firmware_fixture()
-        folder = cargo_cache.cache_root("inputs-v1") / SHA
+        folder = shared_cache.cache_root("inputs-v1") / SHA
         folder.mkdir(parents=True)
         part = folder / "part"
         part.write_bytes(b"previous download")
-        index_part = cargo_cache.cache_root("inputs") / "images.part"
+        index_part = shared_cache.cache_root("inputs") / "images.part"
         index_part.parent.mkdir(exist_ok=True)
         index_part.write_bytes(b"previous index")
-        expired = cargo_cache.cache_root("sccache-v1") / ("a" * 64)
+        expired = shared_cache.cache_root("sccache-v1") / ("a" * 64)
         (expired / "data").mkdir(parents=True)
         os.utime(expired, (1, 1))
-        self.enterContext(patch.object(cargo_cache, "mounted", return_value=False))
+        self.enterContext(patch.object(shared_cache, "mounted", return_value=False))
         with chdir(work), patch.object(blobs, "urlopen", side_effect=OSError("offline")):
             with patch.dict(os.environ, TGOSKITS_CARGO_CACHE_GIB="0"):
                 result, log = audit()
@@ -358,7 +367,7 @@ class InputTest(unittest.TestCase):
             with patch.object(blobs, "urlopen", side_effect=OSError("offline")):
                 self.assertEqual(audit()[0], 0)
                 self.assertTrue(expired.exists())
-                (cargo_cache.cache_root("inputs-v1") / SHA / "data").unlink()
+                (shared_cache.cache_root("inputs-v1") / SHA / "data").unlink()
                 result, log = audit()
                 self.assertNotEqual(result, 0)
                 self.assertIn("Missing build inputs: test.bin", log)
@@ -381,7 +390,7 @@ class InputTest(unittest.TestCase):
                         self.fail("download exceeded the disk headroom")
                 self.assertEqual(error.exception.errno, errno.ENOSPC)
                 fetch.assert_not_called()
-                folder = cargo_cache.cache_root("inputs-v1") / SHA
+                folder = shared_cache.cache_root("inputs-v1") / SHA
                 self.assertFalse((folder / "part").exists() or (folder / "data").exists())
         with blobs.open_blob(URL, SHA) as data:
             self.assertEqual(data.read(), BLOB)
@@ -406,7 +415,7 @@ class InputTest(unittest.TestCase):
 
     def test_archive_reclaims_only_the_abandoned_transfer_beside_leased_firmware(self):
         work, _ = self.firmware_fixture()
-        folder = cargo_cache.cache_root("inputs-v1") / SHA
+        folder = shared_cache.cache_root("inputs-v1") / SHA
         folder.mkdir(parents=True)
         part = folder / "part"
         part.write_bytes(b"interrupted")
@@ -462,26 +471,33 @@ class InputTest(unittest.TestCase):
             self.assertTrue(any("jenkins-archive.sock" in flag for flag in flags))
 
     def test_admission_evicts_only_idle_downloads(self):
-        root = cargo_cache.cache_root("inputs-v1")
+        root = shared_cache.cache_root("inputs-v1")
         old, busy = (root / (key * 64) for key in "ab")
         for folder in (old, busy):
             folder.mkdir(parents=True)
             (folder / "data").write_bytes(b"x" * 8192)
         os.utime(busy, (1, 1))
-        with (cargo_cache.locked(busy, shared=True),
+        assets = shared_cache.cache_root("assets")
+        key = ("images", "x86_64", "old")
+        inputs.asset_store.replace_link(assets, key, old / "data", 123000000000)
+        link = assets.joinpath(*key)
+        with (shared_cache.locked(busy, shared=True),
               patch.object(blobs, "limit_bytes", return_value=16384)):
             with self.assertRaises(OSError) as error:
                 with blobs.open_blob(URL, SHA, evict=False):
                     self.fail("manual audit exceeded its budget")
             self.assertEqual(error.exception.errno, errno.ENOSPC)
             self.assertTrue(old.exists())
-            with blobs.open_blob(URL, SHA) as data:
+            self.assertTrue(link.exists())
+            with inputs.image_blob(inputs.registry(), SHA) as data:
                 self.assertEqual(data.read(), BLOB)
                 self.assertTrue(busy.exists())
                 self.assertFalse(old.exists())
+                self.assertFalse(link.is_symlink())
+                self.assertEqual(link.with_name(".evicted-old").lstat().st_mtime_ns, 123000000000)
 
     def test_admission_stops_as_soon_as_disk_headroom_recovers(self):
-        root = cargo_cache.cache_root("inputs-v1")
+        root = shared_cache.cache_root("inputs-v1")
         old, recent = (root / (key * 64) for key in "ab")
         for folder, size in ((old, 32), (recent, 1024)):
             folder.mkdir(parents=True)
@@ -500,7 +516,7 @@ class InputTest(unittest.TestCase):
 
         # The newer entry cannot be counted towards a reservation while leased.
         large = self.remote[URL] = b"z" * (128 * 1024)
-        with (patch.object(os, "statvfs", side_effect=disk), cargo_cache.locked(recent, shared=True),
+        with (patch.object(os, "statvfs", side_effect=disk), shared_cache.locked(recent, shared=True),
               self.assertRaises(OSError) as blocked):
             with blobs.open_blob(URL, hashlib.sha256(large).hexdigest()):
                 self.fail("admitted an impossible reservation")
@@ -515,13 +531,15 @@ class InputTest(unittest.TestCase):
         self.assertTrue((recent / "data").is_file())
 
     def test_abandoned_reservations_are_reclaimed_without_touching_live_downloads(self):
-        folder = cargo_cache.cache_root("inputs-v1") / ("a" * 64)
+        folder = shared_cache.cache_root("inputs-v1") / ("a" * 64)
         part = folder / "part"
         audit_part = folder / ("part." + "c" * 16)
-        with cargo_cache.locked(folder, create=True):
+        with shared_cache.locked(folder, create=True):
             part.write_bytes(b"x" * 8192)
             audit_part.write_bytes(b"partial audit")
-            blobs.sweep(True)
+            with patch.object(blobs, "limit_bytes", return_value=8192), redirect_stderr(io.StringIO()) as log:
+                self.assertFalse(blobs.sweep(True))
+                self.assertIn("13 bytes", log.getvalue())
             self.assertTrue(part.is_file() and audit_part.is_file())
         blobs.sweep(False)
         self.assertTrue(part.is_file() and audit_part.is_file())
@@ -549,7 +567,7 @@ class InputTest(unittest.TestCase):
                 self.fail("manual audit spent space reserved by an abandoned download")
             self.assertEqual(refused.exception.errno, errno.ENOSPC)
             self.assertTrue(part.exists())
-            with cargo_cache.locked(folder), self.assertRaises(OSError) as busy:
+            with shared_cache.locked(folder), self.assertRaises(OSError) as busy:
                 with blobs.open_blob(URL, SHA, protected=None):
                     self.fail("reclaimed a live download")
             self.assertEqual(busy.exception.errno, errno.ENOSPC)
@@ -582,7 +600,7 @@ class InputTest(unittest.TestCase):
     def test_maintenance_cannot_evict_its_own_firmware_during_warmup(self):
         extra = b"another file"
         work, _ = self.firmware_fixture(extra=extra)
-        root = cargo_cache.cache_root("inputs-v1")
+        root = shared_cache.cache_root("inputs-v1")
         with chdir(work), patch.object(blobs, "limit_bytes", return_value=len(BLOB)):
             self.assertFalse(inputs.maintain(delete=True))
             self.assertTrue(blobs.verified(root / SHA / "data", SHA))
@@ -598,7 +616,7 @@ class InputTest(unittest.TestCase):
     def test_offline_maintenance_preserves_pinned_firmware_and_expires_unused_files(self):
         work, _ = self.firmware_fixture()
         with chdir(work):
-            root = cargo_cache.cache_root("inputs-v1")
+            root = shared_cache.cache_root("inputs-v1")
             part = root / SHA / "part"
             part.parent.mkdir(parents=True)
             part.write_bytes(b"interrupted")
@@ -629,7 +647,7 @@ class InputTest(unittest.TestCase):
         digest = hashlib.sha256(archive).hexdigest()
         self.remote[URL] = archive
         self.remote[inputs.PAGE_BASE + "v1.toml"] = PAGE.replace(SHA.encode(), digest.encode())
-        root = cargo_cache.cache_root("inputs-v1")
+        root = shared_cache.cache_root("inputs-v1")
         # The older checkout has no driver, so only the trusted snapshot knows
         # that the firmware must survive this archive's reservation.
         with chdir(control):
@@ -665,7 +683,7 @@ class InputTest(unittest.TestCase):
         manifest = Path("drivers/net/aic8800/firmware.sha256")
         (pr / manifest).parent.mkdir(parents=True)
         (pr / manifest).write_text((work / manifest).read_text().replace(SHA, "b" * 64))
-        root = cargo_cache.cache_root("inputs-v1")
+        root = shared_cache.cache_root("inputs-v1")
         for workspace, event in ((empty, "push"), (work, "push"), (pr, "pull_request")):
             with chdir(work):
                 self.assertTrue(inputs.maintain())
@@ -673,7 +691,7 @@ class InputTest(unittest.TestCase):
                   patch.dict(os.environ, CONTROL_DIR=str(work), CI_EVENT=event),
                   patch.object(blobs, "urlopen", side_effect=OSError("offline")) as fetch,
                   patch.object(resources, "pressure", return_value=86)):
-                (cargo_cache.cache_root("pressure") / "last-sweep").unlink(missing_ok=True)
+                (shared_cache.cache_root("pressure") / "last-sweep").unlink(missing_ok=True)
                 unused = root / ("b" * 64)
                 unused.mkdir(exist_ok=True)
                 (unused / "data").write_bytes(b"unused")
@@ -691,7 +709,7 @@ class InputTest(unittest.TestCase):
         self.assertEqual(old[0]["url"], URL)
         self.assertEqual(inputs.registry(), old)
         self.assertEqual(len(self.fetches), 2)
-        cache = cargo_cache.cache_root("inputs") / "images.toml"
+        cache = shared_cache.cache_root("inputs") / "images.toml"
         cache.write_bytes(cache.read_bytes().replace(b"file.tar.xz", b"other.tar.xz"))
         self.assertEqual(inputs.registry(), old)
         self.assertEqual(len(self.fetches), 4)
@@ -721,7 +739,7 @@ class InputTest(unittest.TestCase):
     def test_image_snapshot_only_serves_the_index_during_the_check(self):
         work = self.root / "work"
         work.mkdir()
-        cache = cargo_cache.cache_root("inputs") / "images.toml"
+        cache = shared_cache.cache_root("inputs") / "images.toml"
         cache.parent.mkdir(parents=True)
         with chdir(work):
             for invalid in ("[[images", "images = []", 'includes = ["remote"]\n[[images]]'):
@@ -762,7 +780,7 @@ class InputTest(unittest.TestCase):
             self.assertEqual(current.read_bytes(), BLOB)
             original = Path(reader.name)
             self.assertEqual(original, self.root / "cache/assets/blobs" / SHA / "data")
-            index = cargo_cache.cache_root("inputs") / "images.toml"
+            index = shared_cache.cache_root("inputs") / "images.toml"
             os.utime(index, (1, 1))
             self.remote[inputs.PAGE_BASE + "v1.toml"] = inputs.encode([item, old[0]])
             updated = inputs.registry()
@@ -781,6 +799,27 @@ class InputTest(unittest.TestCase):
                 self.assertEqual(previous.read(), BLOB)
                 self.assertEqual(current.read_bytes(), newer)
             self.assertFalse(original.exists())
+
+    def test_cancel_last_reader_after_image_upgrade(self):
+        payload = b"a" * (4 * 1024 * 1024)
+        digest = hashlib.sha256(payload).hexdigest()
+        url = URL.replace("v1", "old")
+        self.remote[url] = payload
+        current = list(inputs.registry())
+        old = [dict(current[0], sha256=digest, url=url)]
+        previous = shared_cache.cache_root("inputs-v1") / digest / "data"
+        with socket.socket(socket.AF_UNIX) as client, ExitStack() as service:
+            client.settimeout(2)
+            client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            sock = service.enter_context(inputs.archive_server(old))
+            client.connect(str(sock))
+            client.sendall((digest + "\n").encode())
+            # Leave the body unread while another build switches the image.
+            self.assertEqual(client.recv(1), str(len(payload))[0].encode())
+            with inputs.image_blob(current, SHA):
+                self.assertTrue(previous.exists())
+        self.assertFalse(previous.exists())
+        self.assertEqual((shared_cache.cache_root("assets") / "images/x86_64/file").read_bytes(), BLOB)
 
     def test_shared_digest_and_same_version_replacement(self):
         old = inputs.registry()
@@ -830,7 +869,7 @@ class InputTest(unittest.TestCase):
                     with client.open(entry["url"], timeout=3) as response:
                         self.assertEqual(response.read(), BLOB)
                 self.assertEqual(self.fetches.count(URL), 1)
-                (cargo_cache.cache_root("inputs-v1") / SHA / "data").unlink()
+                (shared_cache.cache_root("inputs-v1") / SHA / "data").unlink()
                 with patch.object(blobs, "limit_bytes", return_value=1):
                     for _ in range(5):
                         with self.assertRaises(HTTPError) as raised:
@@ -864,9 +903,69 @@ class InputTest(unittest.TestCase):
         (source / "firmware.sha256").write_text("\n".join(rows))
         return work, base + "test.bin"
 
+    def test_preview_warms_firmware_without_retiring_current_version(self):
+        work, url = self.firmware_fixture()
+        current = shared_cache.cache_root("assets") / "firmware/test.bin"
+        with chdir(work):
+            self.assertTrue(inputs.maintain(delete=True))
+            original = current.resolve(strict=True)
+            self.remote[url] = b"replacement"
+            digest = hashlib.sha256(self.remote[url]).hexdigest()
+            manifest = work / inputs.FIRMWARE_MANIFEST
+            manifest.write_text(manifest.read_text().replace(SHA, digest))
+            for _ in range(2):
+                self.assertTrue(inputs.maintain(delete=False))
+                self.assertTrue(original.exists())
+                self.assertTrue(current.samefile(original))
+            self.assertTrue(inputs.maintain(delete=True))
+            self.assertFalse(original.exists())
+            self.assertEqual(current.read_bytes(), self.remote[url])
+            self.assertEqual(self.fetches.count(url), 2)
+
+    def test_staging_failure_allows_driver_download(self):
+        work, _ = self.firmware_fixture()
+        unmanaged = shared_cache.cache_root("assets") / "firmware/test.bin"
+        unmanaged.parent.mkdir(parents=True)
+        unmanaged.touch()
+        with inputs.build_inputs(work, "workspace") as flags:
+            self.assertFalse(any("AIC8800_FIRMWARE_" in flag for flag in flags))
+        self.assertTrue(unmanaged.is_file())
+        self.assertFalse(self.fetches)
+
+    def test_failed_publication_preserves_verified_download(self):
+        data = shared_cache.cache_root("inputs-v1") / SHA / "data"
+        data.parent.mkdir(parents=True)
+        data.write_bytes(BLOB)
+        with patch.object(Path, "replace", side_effect=OSError(errno.EIO, "publish")):
+            with self.assertRaises(OSError), inputs.asset_store.blob([("firmware", "test.bin")], None, SHA):
+                self.fail("publication should fail")
+        self.assertEqual(data.read_bytes(), BLOB)
+        with inputs.asset_store.blob([("firmware", "test.bin")], None, SHA) as cached:
+            self.assertEqual(cached.read(), BLOB)
+        self.assertFalse(self.fetches)
+
+    def test_firmware_audits_reject_broken_publication_metadata(self):
+        work, _ = self.firmware_fixture()
+        folder = shared_cache.cache_root("assets") / "firmware"
+        folder.mkdir(parents=True)
+        with chdir(work):
+            self.assertTrue(inputs.maintain())
+            self.fetches.clear()
+            for name in ("test.bin", ".evicted-test.bin"):
+                invalid = folder / name
+                invalid.write_bytes(b"unmanaged")
+                for delete in (False, True):
+                    with self.subTest(name=name, delete=delete):
+                        self.assertFalse(inputs.maintain(delete=delete))
+                        self.assertEqual(invalid.read_bytes(), b"unmanaged")
+                        self.assertTrue(blobs.verified(shared_cache.cache_root("inputs-v1") / SHA / "data", SHA))
+                invalid.unlink()
+            self.assertTrue(inputs.maintain(delete=True))
+            self.assertFalse(self.fetches)
+
     def test_firmware_follows_pinned_manifest(self):
         work, url = self.firmware_fixture()
-        seed = cargo_cache.cache_root("inputs") / "aic8800"
+        seed = shared_cache.cache_root("inputs") / "aic8800"
         seed.mkdir(parents=True)
         (seed / "test.bin").write_bytes(b"damaged seed")
         with inputs.build_inputs(work, "static") as flags:
@@ -884,7 +983,7 @@ class InputTest(unittest.TestCase):
         self.assertFalse(path.exists())
         # A verified legacy seed can bootstrap an empty agent without network access.
         (seed / "test.bin").write_bytes(BLOB)
-        (cargo_cache.cache_root("inputs-v1") / SHA / "data").unlink()
+        (shared_cache.cache_root("inputs-v1") / SHA / "data").unlink()
         with (patch.object(blobs, "limit_bytes", return_value=1),
               inputs.build_inputs(work, "workspace") as args):
             mount = next(x for x in args if "dst=/tmp/aic8800,readonly" in x)
@@ -893,7 +992,7 @@ class InputTest(unittest.TestCase):
             self.assertIn("AIC8800_FIRMWARE_DIR=/tmp/aic8800", args)
         with chdir(work):
             self.assertTrue(inputs.maintain())
-        self.assertTrue(blobs.verified(cargo_cache.cache_root("inputs-v1") / SHA / "data", SHA))
+        self.assertTrue(blobs.verified(shared_cache.cache_root("inputs-v1") / SHA / "data", SHA))
         self.assertEqual(self.fetches.count(url), 1)
 
     def test_legacy_build_can_reuse_control_pins_without_forcing_offline(self):
@@ -902,7 +1001,7 @@ class InputTest(unittest.TestCase):
         driver = work / "drivers/net/aic8800"
         driver.mkdir(parents=True)
         (driver / "build.rs").write_text("// Before firmware.sha256")
-        cached = cargo_cache.cache_root("inputs-v1") / SHA
+        cached = shared_cache.cache_root("inputs-v1") / SHA
         cached.mkdir(parents=True)
         (cached / "data").write_bytes(BLOB)
         with (patch.dict(os.environ, CONTROL_DIR=str(control)),
@@ -920,6 +1019,13 @@ class InputTest(unittest.TestCase):
         with chdir(work):
             self.assertTrue(inputs.maintain())
             self.fetches.clear()
+            control = self.root / "control"
+            broken = control / inputs.FIRMWARE_MANIFEST
+            broken.parent.mkdir(parents=True)
+            broken.write_text("invalid")
+            with patch.dict(os.environ, CONTROL_DIR=str(control)), inputs.build_inputs(work, "workspace") as flags:
+                self.assertIn("AIC8800_FIRMWARE_OFFLINE=1", flags)
+                self.assertFalse(any("src=" in flag for flag in flags))
             for row in (f"{SHA}  ../other.bin", f"{SHA}  second/test.bin",
                         "invalid  board/other.bin", f"{SHA} board/other.bin"):
                 with self.subTest(row=row):
@@ -928,7 +1034,7 @@ class InputTest(unittest.TestCase):
                     with inputs.build_inputs(work, "workspace") as flags:
                         self.assertIn("AIC8800_FIRMWARE_OFFLINE=1", flags)
                         self.assertFalse(any("src=" in flag for flag in flags))
-                    self.assertTrue(blobs.verified(cargo_cache.cache_root("inputs-v1") / SHA / "data", SHA))
+                    self.assertTrue(blobs.verified(shared_cache.cache_root("inputs-v1") / SHA / "data", SHA))
             self.assertFalse(self.fetches)
 
     def test_rate_limit_is_shared_across_pins_checks_and_maintenance(self):
@@ -948,7 +1054,7 @@ class InputTest(unittest.TestCase):
                         self.assertIn("AIC8800_FIRMWARE_OFFLINE=1", flags)
                         self.assertNotIn("AIC8800_FIRMWARE_DIR=/tmp/aic8800", flags)
                     clock.return_value = now + delay - 1
-                    seed = cargo_cache.cache_root("inputs") / "aic8800"
+                    seed = shared_cache.cache_root("inputs") / "aic8800"
                     seed.mkdir(parents=True, exist_ok=True)
                     (seed / "second.bin").write_bytes(self.remote[second])
                     with inputs.build_inputs(work, "static") as flags:
@@ -1013,10 +1119,10 @@ class InputTest(unittest.TestCase):
     def test_optional_firmware_cannot_block_admitted_checks_under_disk_pressure(self):
         work, _ = self.firmware_fixture(available=b"cached")
         digest = hashlib.sha256(b"cached").hexdigest()
-        cached = cargo_cache.cache_root("inputs-v1") / digest
+        cached = shared_cache.cache_root("inputs-v1") / digest
         cached.mkdir(parents=True)
         (cached / "data").write_bytes(b"cached")
-        gate = cargo_cache.cache_root("pressure")
+        gate = shared_cache.cache_root("pressure")
         gate.mkdir()
         (gate / "last-sweep").touch()
         with (chdir(work), patch.object(os, "statvfs", return_value=os.statvfs_result(
@@ -1052,7 +1158,7 @@ class InputTest(unittest.TestCase):
         with (chdir(work), patch.dict(os.environ, CI_EVENT="workflow_dispatch",
               CHECK_ID="new-check", MATRIX_IMAGE="test", MATRIX_PHASE="static",
               TGOSKITS_CARGO_SHARED="false", TGOSKITS_SCCACHE="false"),
-              patch.object(docker_run, "exists", return_value=True),
+              patch.object(docker_run, "image_id", return_value="sha256:" + "a" * 64),
               patch.object(docker_run.subprocess, "check_output", return_value="[]"),
               patch.object(docker_run, "run_container", side_effect=inspect)):
             with inputs.build_inputs(work, None) as args:
@@ -1064,9 +1170,12 @@ class InputTest(unittest.TestCase):
                 self.assertFalse(missing)
             with self.subTest(launcher="standard"):
                 self.assertEqual(docker_run.launch(["check.py"]), 0)
+            with (patch.dict(os.environ, MATRIX_PHASE="starry_apps", MATRIX_HOST_ONLY="true"),
+                  patch.object(inputs, "registry", side_effect=AssertionError("unexpected image index"))):
+                self.assertEqual(docker_run.launch(["check.py"]), 0)
             with self.subTest(launcher="nix"):
                 self.assertEqual(docker_run.launch_nix("nix", "check"), 0)
-        self.assertEqual(len(copies), 2)
+        self.assertEqual(len(copies), 3)
         self.assertFalse(any(path.exists() for path in copies))
         self.assertEqual(self.fetches, [url])
 
@@ -1076,7 +1185,7 @@ class InputTest(unittest.TestCase):
         manifest = Path("drivers/net/aic8800/firmware.sha256")
         (checkout / manifest).parent.mkdir(parents=True)
         (checkout / manifest).write_text((control / manifest).read_text().replace("test.bin", "other.bin"))
-        root = cargo_cache.cache_root("inputs-v1")
+        root = shared_cache.cache_root("inputs-v1")
         for digest, data in ((SHA, BLOB), (hashlib.sha256(b"original").hexdigest(), b"damaged")):
             (root / digest).mkdir(parents=True)
             (root / digest / "data").write_bytes(data)
@@ -1090,19 +1199,115 @@ class InputTest(unittest.TestCase):
             snapshot = Path(mount.split("src=")[1].split(",")[0])
             self.assertEqual({p.name: p.read_bytes() for p in snapshot.iterdir()}, {"test.bin": BLOB})
             self.assertFalse((snapshot / "test.bin").samefile(root / SHA / "data"))
-            with cargo_cache.locked(root / SHA):
+            with shared_cache.locked(root / SHA):
                 self.assertFalse((snapshot.parent / "firmware.sock").exists())
             copies.append(snapshot)
             return 0
 
         with (chdir(checkout), patch.dict(os.environ, CI_EVENT="pull_request", CONTROL_DIR=str(control),
               MATRIX_IMAGE="test", MATRIX_PHASE="arceos"),
-              patch.object(docker_run, "exists", return_value=True),
+              patch.object(docker_run, "image_id", return_value="sha256:" + "a" * 64),
               patch.object(docker_run.subprocess, "check_output", return_value="[]"),
               patch.object(docker_run, "run_container", side_effect=inspect)):
             self.assertEqual(docker_run.launch(["check.py"]), 0)
         self.assertFalse(copies[0].exists())
         self.assertFalse(self.fetches)
+
+    def test_archive_shutdown_cancels_pending_download(self):
+        images = inputs.registry()
+        started = Event()
+        workers = []
+        original = inputs.image_blob
+
+        def request(*args, **kwargs):
+            workers.append(current_thread())
+            started.set()
+            return original(*args, **kwargs)
+
+        with patch.object(inputs, "image_blob", side_effect=request), ThreadPoolExecutor(1) as pool:
+            with shared_cache.locked(shared_cache.cache_root("assets"), create=True):
+                with ExitStack() as stack, socket.socket(socket.AF_UNIX) as client:
+                    sock = stack.enter_context(inputs.archive_server(images))
+                    client.connect(str(sock))
+                    client.sendall((SHA + "\n").encode())
+                    self.assertTrue(started.wait(2))
+                    pool.submit(stack.close).result(timeout=2)
+                    stopped = not workers[0].is_alive()
+            workers[0].join(2)
+            self.assertTrue(stopped)
+            self.assertNotIn(URL, self.fetches)
+            self.assertFalse((shared_cache.cache_root("inputs-v1") / SHA / "retry").exists())
+
+    def test_archive_cancel_during_read_does_not_back_off_next_job(self):
+        images = inputs.registry()
+        started, release = Event(), Event()
+
+        class SlowResponse(io.BytesIO):
+            def read(self, size):
+                started.set()
+                release.wait(4)
+                raise TimeoutError("Read finished after cancellation")
+
+        with patch.object(blobs, "urlopen", return_value=SlowResponse()), ThreadPoolExecutor(1) as pool, \
+                ExitStack() as stack, socket.socket(socket.AF_UNIX) as client:
+            sock = stack.enter_context(inputs.archive_server(images))
+            client.settimeout(2)
+            client.connect(str(sock))
+            client.sendall((SHA + "\n").encode())
+            self.assertTrue(started.wait(2))
+            closing = pool.submit(stack.close)
+            try:
+                self.assertEqual(client.recv(1), b"")
+            finally:
+                release.set()
+            closing.result(timeout=2)
+        folder = shared_cache.cache_root("inputs-v1") / SHA
+        self.assertFalse((folder / "part").exists())
+        with inputs.image_blob(images, SHA) as data:
+            self.assertEqual(data.read(), BLOB)
+
+    def test_firmware_shutdown_interrupts_partial_request(self):
+        ready = Event()
+        handler = inputs.socketserver.StreamRequestHandler
+        setup = handler.setup
+
+        def signal_ready(request):
+            setup(request)
+            ready.set()
+
+        sock = self.root / "firmware.sock"
+        with ThreadPoolExecutor(1) as pool, socket.socket(socket.AF_UNIX) as client, \
+                patch.object(handler, "setup", signal_ready), ExitStack() as stack:
+            stack.enter_context(inputs.firmware_server(sock, {SHA}, self.fail))
+            client.connect(str(sock))
+            client.sendall(SHA[:8].encode())
+            self.assertTrue(ready.wait(2))
+            pool.submit(stack.close).result(timeout=2)
+
+    def test_firmware_shutdown_cancels_lock_wait(self):
+        work, _ = self.firmware_fixture()
+        folder = shared_cache.cache_root("inputs-v1") / SHA
+        started = Event()
+        original = blobs.open_blob
+
+        def acquire(url, *args, **kwargs):
+            if url:
+                started.set()
+            return original(url, *args, **kwargs)
+
+        with ThreadPoolExecutor(1) as pool, shared_cache.locked(folder, create=True), \
+                patch.object(blobs, "open_blob", side_effect=acquire):
+            stack = ExitStack()
+            stack.enter_context(inputs.firmware(inputs.firmware_manifest(work), self.root / "stage"))
+            try:
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.connect(str(self.root / "firmware.sock"))
+                    client.sendall((SHA + "\n").encode())
+                    self.assertTrue(started.wait(2))
+            finally:
+                pool.submit(stack.close).result(timeout=2)
+            self.assertFalse(self.fetches)
+            self.assertFalse((folder / "retry").exists())
 
     def test_cancellation_during_registry_setup_removes_staged_firmware(self):
         work, _ = self.firmware_fixture()
@@ -1127,7 +1332,7 @@ class InputTest(unittest.TestCase):
             signal.signal(signal.SIGTERM, signal.SIG_DFL)
             with (chdir(work), patch.object(tempfile, "tempdir", str(staging)),
                   patch.dict(os.environ, MATRIX_IMAGE="test", MATRIX_PHASE="arceos"),
-                  patch.object(docker_run, "exists", return_value=True),
+                  patch.object(docker_run, "image_id", return_value="sha256:" + "a" * 64),
                   patch.object(docker_run.subprocess, "check_output", return_value="[]"),
                   patch.object(inputs, "registry", side_effect=interrupt),
                   patch.object(docker_run, "run_container", side_effect=AssertionError("Docker started"))):
@@ -1140,8 +1345,8 @@ class InputTest(unittest.TestCase):
             job.join(timeout=5)
             self.assertEqual(job.exitcode, 143)
             self.assertEqual(list(staging.iterdir()), [])
-            pin = cargo_cache.cache_root("inputs-v1") / SHA
-            with cargo_cache.locked(pin):
+            pin = shared_cache.cache_root("inputs-v1") / SHA
+            with shared_cache.locked(pin):
                 self.assertTrue(blobs.verified(pin / "data", SHA))
         finally:
             if job.is_alive():
@@ -1152,13 +1357,13 @@ class InputTest(unittest.TestCase):
     def test_docker_mounts_only_verified_snapshots_for_image_jobs(self):
         work = self.root / "checkout"
         work.mkdir()
-        folder = cargo_cache.cache_root("inputs")
+        folder = shared_cache.cache_root("inputs")
         folder.mkdir(parents=True)
         index = folder / "images.toml"
         index.write_bytes(PAGE)
         with (chdir(work), patch.dict(os.environ, MATRIX_IMAGE="test", MATRIX_PHASE="arceos",
               TGOSKITS_CARGO_SHARED="false", TGOSKITS_SCCACHE="false"),
-              patch.object(docker_run, "exists", return_value=True),
+              patch.object(docker_run, "image_id", return_value="sha256:" + "a" * 64),
               patch.object(docker_run.subprocess, "check_output", return_value="[]"),
               patch.object(docker_run, "run_container") as run):
             docker_run.launch(["check.py"])

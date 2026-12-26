@@ -11,7 +11,8 @@ import sys
 import textwrap
 import tomllib
 
-from layout import AGENTS
+from cargo_command import cargo_commands
+from layout import AGENT_POOL, IMAGE_REPOS, valid_image_reference
 
 ROOT = Path.cwd()
 CATALOGS = {
@@ -25,6 +26,10 @@ CATALOGS = {
     "starry-apps": {"starry_apps": "apps/starry"},
     "axvisor-nightly": {"axvisor": "apps/axvisor"},
     "benchmarks": {"performance": "benchmarks"},
+}
+BENCHMARK_PHASES = {
+    "starry_build", "benchmark", "arceos_host", "axvisor_host", "starry_host",
+    "axvisor_performance", "starry_performance", "starry_board_performance",
 }
 # The controller may plan an older checkout. Its system directories also
 # contain scheduled checks, so they must never be scanned as main CI.
@@ -51,15 +56,14 @@ def docker_image(repository, variable):
     return f"{repository}@{digest}"
 
 
-BASE = docker_image("ghcr.io/rcore-os/tgoskits-container", "TGOSKITS_STANDARD_DIGEST")
-LVZ = docker_image("ghcr.io/rcore-os/tgoskits-container-axvisor-lvz", "TGOSKITS_LVZ_DIGEST")
+BASE = docker_image(IMAGE_REPOS["standard"], "TGOSKITS_STANDARD_DIGEST")
+LVZ = docker_image(IMAGE_REPOS["lvz"], "TGOSKITS_LVZ_DIGEST")
 NIX = "docker.io/nixos/nix:2.33.1"
 # Historical builds read the catalog from the requested revision.
 NIX_CHECKS = {"nixos-qemu-x86-64", "starry-nixos-x86-64-qemu"}
 APP_CLIPPY_CHECKS = {"clippy-all", "starry-apps-clippy-all"}
 CLIPPY_CHECKS = {"clippy", "run-clippy"}
 IMAGES = {"lvz": LVZ, "nix": NIX}
-BOARD_POOL = "linux && (" + " || ".join(AGENTS) + ")"
 
 
 def check_defaults(item, catalog_name, phase):
@@ -67,6 +71,8 @@ def check_defaults(item, catalog_name, phase):
     command = item["command"].strip()
     if not command:
         raise ValueError(f"Empty command in {catalog_name}")
+    if phase == "starry_apps" and catalog_name.endswith("/host"):
+        item["host_only"] = True
     if catalog_name.endswith("/boards"):
         item["board"] = True
     if phase == "performance":
@@ -112,17 +118,13 @@ def catalog(mode):
             checks.extend(check_defaults(item, name, phase) for item in items)
         if len(checks) == start:
             raise ValueError(f"No Jenkins checks for {phase} in {folder}")
-    if mode == "benchmarks":
-        phases = {"starry_build", "benchmark", "arceos_host", "axvisor_host", "starry_host",
-                  "axvisor_performance",
-                  "starry_performance", "starry_board_performance"}
-        if any(c["phase"] not in phases for c in checks):
-            raise ValueError("Invalid benchmark phase")
+    if mode == "benchmarks" and any(c["phase"] not in BENCHMARK_PHASES for c in checks):
+        raise ValueError("Invalid benchmark phase")
     validate(checks)
     return checks
 
 
-def validate(checks):
+def validate(checks, *, archived=False):
     by_id = {}
     for check in checks:
         key = check["id"]
@@ -138,6 +140,28 @@ def validate(checks):
         limit = 60 if check["phase"] == "static" else 120
         if not check["command"].strip() or type(minutes) is not int or not 0 < minutes <= limit:
             raise ValueError(f"Missing command or invalid timeout: {key}")
+        if check["phase"] in ("arceos", "starry", "axvisor"):
+            declared = check.get("board_events" if archived else "board", False)
+            selection = board_selection(check, required=declared)
+            if archived:
+                if (declared is not bool(selection)
+                        or ("board" in check["runs_on"]) != bool(selection)
+                        or check.get("board_selection") != selection):
+                    raise ValueError(f"Archived board selection mismatch for {key}")
+            elif declared is not bool(selection):
+                raise ValueError(f"Expected one board command per board check in boards.toml: {key}")
+        report = check.get("performance_report", False)
+        # Older catalogs only requested a generic report.
+        if not isinstance(report, bool) and not (isinstance(report, str) and re.fullmatch("[a-z0-9-]+", report)):
+            raise ValueError(f"Invalid performance metric family: {key}")
+        if archived:
+            # Only main CI hands its resolved plan to downstream jobs.
+            if check["phase"] not in CATALOGS["main"]:
+                raise ValueError(f"Invalid archived CI phase for {key}")
+            ref = check.get("container_image")
+            if not any(valid_image_reference(repo, ref) for repo in IMAGE_REPOS.values()):
+                raise ValueError(f"Invalid archived CI image for {key}")
+            continue
         image = check.get("image")
         if image is not None and (not isinstance(image, str) or image not in IMAGES):
             raise ValueError(f"Unknown execution environment: {key}")
@@ -171,15 +195,19 @@ def execution(check, since):
     tags = ["linux"]
     if check.get("board"):
         tags.append("board")
+    board = "board" in tags and check["phase"] in ("arceos", "starry", "axvisor")
     return dict(
         id=check["id"], name=check["name"], phase=check["phase"],
+        template=check.get("template_id", check["id"]),
         command=check["command"].strip(), since=since, runs_on=tags,
-        board_events="board" in tags and check["phase"] in ("arceos", "starry", "axvisor"),
+        host_only=check.get("host_only", False),
+        board_events=board, board_selection=board_selection(check) if board else None,
         virq_guest=any((s.get("kind"), s.get("package"), s.get("test"), s.get("arch"))
                        == ("ktest-qemu", "axvm", "vcpu_runtime", "aarch64")
                        for s in check.get("suite", ())),
-        label=BOARD_POOL if "board" in tags else "linux",
+        label=AGENT_POOL,
         timeout_minutes=check["timeout_minutes"],
+        benchmark=check["phase"] in BENCHMARK_PHASES,
         container_image=IMAGES.get(check.get("image"), BASE),
         performance_report=check.get("performance_report", False),
         apk_region=check.get("apk_region", ""), apk_mirror=check.get("apk_mirror", ""),
@@ -187,20 +215,70 @@ def execution(check, since):
     )
 
 
+def board_selection(check, *, required=True):
+    """One board invocation owns the event stream for this check."""
+    commands = [args for args in cargo_commands(check["command"], board_check=required)
+                if args[1:2] == ["xtask"] and args[3:5] == ["test", "board"]]
+    if not commands and not required:
+        return None
+    if len(commands) != 1:
+        raise ValueError(f"Expected one board test command in {check['id']}")
+    args = commands[0]
+    if args[2] != check["phase"]:
+        raise ValueError(f"Wrong system for board command in {check['id']}")
+    names, cases = [], []
+    for index, arg in enumerate(args):
+        if arg in ("--board", "--test-case", "-c"):
+            value = args[index + 1] if index + 1 < len(args) else ""
+        elif arg.startswith(("--board=", "--test-case=")):
+            value = arg.partition("=")[2]
+        elif arg.startswith("-c"):
+            value = arg[2:].removeprefix("=")
+        else:
+            continue
+        target = names if arg == "--board" or arg.startswith("--board=") else cases
+        target.extend(value.split(","))
+    if (not names or any(not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name) for name in names)
+            or (args[2] != "axvisor" and len(names) != 1)):
+        raise ValueError(f"Invalid --board selection in {check['id']}")
+    # Starry reports one group per case. ArceOS and AxVisor may report
+    # a batch name for several individually selected members.
+    if args[2] == "starry":
+        if any(not c or "$" in c for c in cases):
+            raise ValueError(f"Invalid board test case in {check['id']}")
+        cases = [re.sub(r"^board/", "board-", c) for c in cases]
+    else:
+        cases = []
+    return dict(boards=names, cases=cases)
+
+
 def manual(check, scope):
     if scope == "ci":
         return True
     if scope == "cargo":
-        return check["phase"] in ("static", "workspace") and re.search(r"^cargo\s", check["command"], re.M)
+        return check["phase"] in ("static", "workspace") and any(cargo_commands(check["command"]))
     if scope in ("qemu", "qemu-standard"):
         if scope == "qemu-standard" and check.get("image") == "lvz":
             return False
-        return not check.get("board") and re.search(r"^cargo xtask .*\bqemu\b", check["command"], re.M)
+        return not check.get("board") and any(
+            args[1:4] == ["xtask", "ktest", "qemu"]
+            or (args[1:2] == ["xtask"] and args[3:5] == ["test", "qemu"])
+            for args in cargo_commands(check["command"])
+        )
     return check.get("scope") == scope
 
 
 def names(key):
     return list(dict.fromkeys(x.strip() for x in os.getenv(key, "").split(",") if x.strip()))
+
+
+def app_targets(path, selected):
+    """Mirror axbuild discovery. None means a grouping directory, [] a non-matching app."""
+    if any(p.is_file() for p in path.glob("qemu-*.toml")):
+        return [arch for arch in selected if (path / f"qemu-{arch}.toml").is_file()]
+    if (path / "init.sh").is_file() and any(p.is_file() for p in path.glob("board-*.toml")):
+        return []
+    return selected if (path / "prebuild.sh").is_file() else None
 
 
 def apps_plan(checks, event):
@@ -229,11 +307,19 @@ def apps_plan(checks, event):
                 or set(app.split("/")) & {".", ".."} or not path.is_dir()
                 or not path.resolve().is_relative_to(root.resolve())):
             raise ValueError(f"Unknown Starry application: {app}")
-        default = ((path / "prebuild.sh").is_file() and not any(path.glob("qemu-*.toml"))
-                   and not ((path / "init.sh").is_file() and any(path.glob("board-*.toml"))))
-        supported = [a for a in selected if default or (path / f"qemu-{a}.toml").is_file()]
+        supported = app_targets(path, selected)
+        if supported is None or any(app_targets(parent, selected) is not None
+                                    for parent in path.parents[:app.count("/")]):
+            raise ValueError(f"Unknown Starry application: {app}")
         if not supported or (arches and supported != selected):
             raise ValueError(f"Unsupported application/architecture pair: {app}, {selected}")
+        # Generic manual templates pass no --cap. NixOS has its own launcher.
+        requires = path / "requires"
+        if requires.is_file():
+            caps = [line for line in map(str.strip, requires.read_text().splitlines())
+                    if line and not line.startswith("#")]
+            if caps:
+                raise ValueError(f"Starry application {app} requires unavailable capabilities: {', '.join(caps)}")
         for arch in supported:
             template = templates[arch]
             yield dict(template, template_id=template["id"], id=f"{template['id']}-app-{index}", name=f"QEMU {arch} · {app}",
@@ -347,10 +433,18 @@ def main():
                 or not expected["PLAN_REQUEST"] or bundle["identity"] != expected):
             parser.error("Parent plan does not match this build")
         rows = bundle["rows"]
-        validate(rows)
+        validate(rows, archived=True)
         reuse_tool = any(row["id"] == "sync-lint" and row["phase"] == "static" for row in rows)
         if phase := os.getenv("PLAN_PHASE"):
             rows = [row for row in rows if row["phase"] == phase]
+        if exact := os.getenv("CHECK_ID"):
+            if not phase:
+                parser.error("A replay requires a pipeline phase")
+            rows = [row for row in rows if row["id"] == exact]
+            if not rows:
+                parser.error(f"Check {exact} is absent from the archived {phase} plan")
+        for row in rows:
+            row["label"] = AGENT_POOL
     else:
         rows = plan(args.mode, report)
     if not rows:

@@ -7,7 +7,6 @@ import os
 import re
 import signal
 import sys
-import threading
 import time
 import uuid
 from urllib.parse import urlencode, urlsplit
@@ -220,10 +219,22 @@ def failure_label(detail):
     if not isinstance(detail, str):
         return ""
     labels = []
-    if detail.startswith("check interrupted or timed out"):
+    infrastructure = {
+        "checkout": "Git checkout failed",
+        "plan restore": "plan restore failed",
+        "xtask restore": "xtask restore failed",
+        "check setup": "check setup failed",
+        "xtask stash": "xtask stash failed",
+    }
+    stage = detail.partition(" [node=")[0].removeprefix("Infrastructure failure during ")
+    if detail.startswith("Infrastructure failure during ") and stage in infrastructure:
+        labels.append(infrastructure[stage])
+    elif detail.startswith("check interrupted or timed out"):
         labels.append("interrupted or timed out")
     elif match := re.match(r"check failed \(exit ([0-9]{1,3})\)", detail):
         labels.append(f"exit {match[1]}")
+    elif stage == "No board group executed":
+        labels.append("no board group executed")
     elif detail.startswith("Board group failed"):
         labels.append("board group failed")
         if match := re.match(r"Board group failed \((SIGILL|SIGSEGV|SIGBUS|SIGFPE)\)", detail):
@@ -608,6 +619,28 @@ class Jenkins:
                 print(f"Requested stop of Jenkins build #{number}", flush=True)
 
 
+class Cancellation:
+    """Signal handlers must not acquire a lock held by the interrupted wait."""
+
+    def __init__(self):
+        self.requested = False
+
+    def request(self, signum, frame):
+        self.requested = True
+
+    def is_set(self):
+        return self.requested
+
+    def wait(self, timeout):
+        deadline = time.monotonic() + timeout
+        while not self.requested:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(remaining, 0.1))
+        return self.requested
+
+
 def run():
     required = ("JENKINS_JOB_URL", "JENKINS_USER", "JENKINS_API_TOKEN", "TEST_SHA", "TEST_SELECTION")
     missing = [key for key in required if not os.getenv(key)]
@@ -618,9 +651,9 @@ def run():
     params = parameters(selection, sha)
     client = Jenkins(os.environ["JENKINS_JOB_URL"], os.environ["JENKINS_USER"],
                      os.environ["JENKINS_API_TOKEN"])
-    cancelled = threading.Event()
+    cancelled = Cancellation()
     for sig in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(sig, lambda *_: cancelled.set())
+        signal.signal(sig, cancelled.request)
     report(f"### {selection} · `{sha}`")
     report(f"Jenkins request ID: `{params['REQUEST_ID']}`")
     if selection == "qemu-standard":

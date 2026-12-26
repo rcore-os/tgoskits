@@ -17,7 +17,7 @@ import time
 from urllib.error import HTTPError
 from urllib.request import urlopen
 
-from cargo_cache import cache_root, evict_idle, limit_gib, locked
+from cache import acquire_lock, cache_root, check_cancelled, evict_idle, limit_gib, locked
 
 RELEASE = "https://github.com/rcore-os/tgosimages/releases/download/"
 DIGEST = r"[0-9a-f]{64}"
@@ -102,7 +102,7 @@ def inventory(root, *, delete, protected, preview=False):
     return used, candidates
 
 
-def admit_download(root, limit, needed, *, evict, protected, probe):
+def admit_download(root, limit, needed, *, evict, protected, probe, evicted):
     """Lock enough eligible entries before sacrificing any verified downloads."""
     used, candidates = inventory(root, delete=evict, protected=protected)
     over_budget = used + needed - limit
@@ -141,6 +141,7 @@ def admit_download(root, limit, needed, *, evict, protected, probe):
                 return
             print(f"Reclaiming idle input cache: {folder.name}")
             shutil.rmtree(folder)
+            evicted.add(folder.name)
             used -= size
         if used + needed > limit or disk_headroom(root) < needed:
             raise OSError(errno.ENOSPC, "Insufficient disk space or cache budget")
@@ -167,7 +168,7 @@ class ReservationError(OSError):
         self.size = size
 
 
-def reserve(stream, size, *, evict, protected):
+def reserve(stream, size, *, evict, protected, on_evict):
     """With no output stream, only check feasibility before a new transfer."""
     start = stream.tell() if stream is not None else 0
     if size <= start:
@@ -176,15 +177,22 @@ def reserve(stream, size, *, evict, protected):
     if size > limit:
         raise ReservationError(size, "Input exceeds the host cache budget")
     needed = size - start
-    with locked(root, wait=True):
-        try:
-            admit_download(root, limit, needed, evict=evict, protected=protected, probe=stream is None)
-        except OSError as exc:
-            if exc.errno != errno.ENOSPC:
-                raise
-            raise ReservationError(size, exc.strerror) from exc
-        if stream is not None:
-            os.posix_fallocate(stream.fileno(), start, needed)
+    evicted = set()
+    try:
+        with locked(root, wait=True):
+            try:
+                admit_download(root, limit, needed, evict=evict, protected=protected,
+                               probe=stream is None, evicted=evicted)
+            except OSError as exc:
+                if exc.errno != errno.ENOSPC:
+                    raise
+                raise ReservationError(size, exc.strerror) from exc
+            if stream is not None:
+                os.posix_fallocate(stream.fileno(), start, needed)
+    finally:
+        # Release inventory and object eviction locks before taking the asset lock.
+        if evicted and on_evict:
+            on_evict(evicted)
 
 
 def prepare_partial(path, *, evict):
@@ -214,7 +222,9 @@ def stage(src, dst, size, allocate):
         if size < 0:
             raise ValueError("Negative input length")
         allocate(dst, size)
+    check_cancelled()
     while chunk := src.read(4 * 1024 * 1024):
+        check_cancelled()
         end = dst.tell() + len(chunk)
         if size is None:
             allocate(dst, end)
@@ -301,7 +311,7 @@ def open_raw(url):
             raise RateLimited(deadline) from exc
 
 
-def fill(url, digest, folder, seed, *, evict, protected):
+def fill(url, digest, folder, seed, *, evict, protected, on_evict):
     """Called with the exclusive object lock. A competing writer may have finished."""
     data, part, retry = folder / "data", folder / "part", folder / "retry"
     space = folder / "space"
@@ -313,7 +323,7 @@ def fill(url, digest, folder, seed, *, evict, protected):
         data.unlink(missing_ok=True)
     temp = prepare_partial(part, evict=evict)
     # The probe and every chunk must use the same cleanup policy.
-    allocate = partial(reserve, evict=evict, protected=protected)
+    allocate = partial(reserve, evict=evict, protected=protected, on_evict=on_evict)
     local = seed is not None and verified(seed, digest)
     archive = not url.startswith("https://raw.githubusercontent.com/")
     if not local:
@@ -339,6 +349,7 @@ def fill(url, digest, folder, seed, *, evict, protected):
                 with seed.open("rb") as src:
                     stage(src, output, os.fstat(src.fileno()).st_size, allocate)
             else:
+                check_cancelled()
                 with (urlopen(url, timeout=45) if archive else open_raw(url)) as src:
                     warn(f"downloading {url.rsplit('/', 1)[-1]} ({digest[:12]})")
                     length = getattr(src, "headers", {}).get("Content-Length")
@@ -352,6 +363,7 @@ def fill(url, digest, folder, seed, *, evict, protected):
         retry.unlink(missing_ok=True)
         space.unlink(missing_ok=True)
     except FETCH_ERRORS as exc:
+        check_cancelled()
         if not local and getattr(exc, "errno", None) in SPACE_ERRORS:
             # A kernel quota or allocation failure may not be visible in statvfs.
             with suppress(OSError):
@@ -362,7 +374,7 @@ def fill(url, digest, folder, seed, *, evict, protected):
 
 
 @contextmanager
-def open_blob(url, digest, *, seed=None, evict=True, protected=frozenset()):
+def open_blob(url, digest, *, seed=None, evict=True, protected=frozenset(), on_evict=None):
     """Lease a verified blob. Without a URL, only accept a local hit."""
     if not re.fullmatch(DIGEST, digest):
         raise ValueError("Invalid input digest")
@@ -384,13 +396,13 @@ def open_blob(url, digest, *, seed=None, evict=True, protected=frozenset()):
         # Wait without a shared lease. Only one contender queues for exclusive
         # access, and the others can read the replacement concurrently.
         try:
-            fcntl.flock(writer, fcntl.LOCK_EX)
+            acquire_lock(writer, fcntl.LOCK_EX)
             if not os.fstat(writer).st_nlink:
                 continue
             with locked(folder, create=True, wait=True) as lease:
                 if not os.fstat(writer).st_nlink:
                     continue
-                fill(url, digest, folder, seed, evict=evict, protected=protected)
+                fill(url, digest, folder, seed, evict=evict, protected=protected, on_evict=on_evict)
                 # flock conversion may briefly drop the directory lock. Keep
                 # eviction out until the first reader owns a shared lease.
                 with locked(folder.parent, shared=True, wait=True):

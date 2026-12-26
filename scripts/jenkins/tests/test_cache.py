@@ -3,6 +3,7 @@
 from contextlib import chdir, redirect_stderr
 import io
 import os
+import signal
 from pathlib import Path
 import subprocess
 import sys
@@ -11,6 +12,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "runtime"))
+import cache as shared_cache
 import cargo_cache
 import docker_run
 
@@ -65,10 +67,42 @@ class CacheTest(unittest.TestCase):
                     self.assertIn("Could not confirm", log.getvalue())
                     self.assertIn(cid, log.getvalue())
 
+    def test_cache_timestamp_errors_preserve_container_outcome(self):
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.dict(os.environ, TGOSKITS_CACHE_DIR=tmp, NODE_NAME="qcls1-01",
+                         EXECUTOR_NUMBER="0", CHECK_ID="test", clear=True),
+              patch.object(shared_cache, "mounted", return_value=False)):
+            root = Path(tmp)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            (workspace / "rust-toolchain.toml").write_text("test")
+            (root / "bin").mkdir()
+            (root / "bin/sccache").touch(mode=0o755)
+
+            for expected in (0, 7, 143):
+                def run(args, cancelled):
+                    self.assertIn("TGOSKITS_SCCACHE=true", args)
+                    if expected == 143:
+                        signal.raise_signal(signal.SIGTERM)
+                        self.assertEqual(cancelled(), 143)
+                        return 0
+                    return expected
+
+                mounts = (cargo_cache.downloads(workspace, workspace / ".cargo"), cargo_cache.compiler_cache())
+                with (self.subTest(status=expected), redirect_stderr(io.StringIO()) as log,
+                      patch.object(docker_run, "run_container", side_effect=run),
+                      patch.object(os, "utime", side_effect=[None, None, OSError("compiler"), OSError("cargo")])):
+                    self.assertEqual(docker_run.managed_run([], [], mounts), expected)
+                    self.assertIn("cargo-v1", log.getvalue())
+                    self.assertIn("sccache-v1", log.getvalue())
+                for folder in ("cargo-v1", "sccache-v1"):
+                    with shared_cache.locked(next((root / folder).iterdir())):
+                        pass
+
     def test_download_limit_reclaims_only_idle_managed_generations(self):
         with tempfile.TemporaryDirectory() as tmp, \
                 patch.dict(os.environ, TGOSKITS_CACHE_DIR=tmp, TGOSKITS_CARGO_CACHE_GIB="1", clear=True), \
-                patch.object(cargo_cache, "mounted", return_value=False):
+                patch.object(shared_cache, "mounted", return_value=False):
             root = Path(tmp) / "cargo-v1"
             old, recent, unknown = [root / ("shared-" + char * 64) for char in "abc"]
             for path in (old, recent, unknown):
@@ -77,13 +111,13 @@ class CacheTest(unittest.TestCase):
             (unknown / "unmanaged").touch()
             os.utime(old, (recent.stat().st_mtime - 60,) * 2)
             # Count disk blocks without allocating gigabytes in the test workspace.
-            with patch.object(cargo_cache, "usage_kib", return_value=600 * 1024):
-                cargo_cache.maintain(delete=False)
+            with patch.object(shared_cache, "usage_kib", return_value=600 * 1024):
+                self.assertTrue(cargo_cache.maintain(delete=False))
                 self.assertTrue(old.exists() and recent.exists())
-                with cargo_cache.locked(old, shared=True), patch.object(cargo_cache, "mounted", return_value=True):
-                    cargo_cache.maintain(delete=True)
+                with shared_cache.locked(old, shared=True), patch.object(shared_cache, "mounted", return_value=True):
+                    self.assertFalse(cargo_cache.maintain(delete=True))
                     self.assertTrue(old.exists() and recent.exists())
-                cargo_cache.maintain(delete=True)
+                self.assertTrue(cargo_cache.maintain(delete=True))
                 self.assertFalse(old.exists())
                 self.assertTrue(recent.exists() and unknown.exists())
                 with patch.dict(os.environ, TGOSKITS_CARGO_CACHE_GIB="0"):
@@ -96,7 +130,10 @@ class CacheTest(unittest.TestCase):
             (compiler / "data").mkdir(parents=True)
             for item in (recent, compiler):
                 os.utime(item, (1, 1))
-            with patch.object(cargo_cache, "mounted", side_effect=[subprocess.CalledProcessError(1, "docker"), False]):
+            with patch.object(shared_cache, "mounted", side_effect=FileNotFoundError("docker")):
+                self.assertFalse(cargo_cache.maintain(delete=True))
+                self.assertTrue(recent.exists() and compiler.exists())
+            with patch.object(shared_cache, "mounted", side_effect=[subprocess.CalledProcessError(1, "docker"), False]):
                 self.assertFalse(cargo_cache.maintain(delete=True))
             self.assertTrue(recent.exists())
             self.assertFalse(compiler.exists())
@@ -112,11 +149,13 @@ class CacheTest(unittest.TestCase):
                   CONTROL_DIR=str(tools), TGOSKITS_CACHE_DIR=str(cache), MATRIX_IMAGE="test", MATRIX_PHASE="arceos",
                   MATRIX_WIFI="true", STARRY_WIFI_PASSWORD="private",
                   TG_EXECUTION_DIR="/host/run", OSTOOL_SERVICE_DIR="/host/service"),
-                  patch.object(docker_run, "exists", return_value=True),
+                  patch.object(docker_run, "image_id", return_value="sha256:" + "a" * 64),
                   patch.object(docker_run.subprocess, "check_output", return_value="[]"),
                   patch.object(docker_run, "run_container") as run):
                 docker_run.launch(["check.py"])
                 args = run.call_args.args[0]
+                self.assertIn("sha256:" + "a" * 64, args)
+                self.assertEqual((tools / "image-id").read_text().strip(), "sha256:" + "a" * 64)
                 self.assertIn(f"type=bind,src={tools},dst={tools},readonly", args)
                 self.assertNotIn("STARRY_WIFI_PASSWORD", args)
                 self.assertNotIn("TG_EXECUTION_DIR", args)
@@ -146,7 +185,7 @@ class CacheTest(unittest.TestCase):
             cache = root / "cache"
             with patch.dict(os.environ, clear=True, TGOSKITS_CACHE_DIR=str(cache), MATRIX_IMAGE="test",
                             TGOSKITS_CARGO_SHARED="false", TGOSKITS_SCCACHE="false"), \
-                    patch.object(docker_run, "exists", return_value=True), \
+                    patch.object(docker_run, "image_id", return_value="sha256:" + "a" * 64), \
                     patch.object(docker_run, "run_container") as run:
                 def sources(name):
                     workspace = root / name
@@ -168,13 +207,13 @@ class CacheTest(unittest.TestCase):
                 other.mkdir()
                 for folder in (old, other):
                     os.utime(folder, (1, 1))
-                with patch.object(cargo_cache, "mounted", return_value=True):
+                with patch.object(shared_cache, "mounted", return_value=True):
                     cargo_cache.maintain(delete=True)
                     self.assertTrue(old.exists())
-                with patch.object(cargo_cache, "mounted", return_value=False):
+                with patch.object(shared_cache, "mounted", return_value=False):
                     cargo_cache.maintain(delete=False)
                     self.assertTrue(old.exists())
-                    with cargo_cache.locked(old):
+                    with shared_cache.locked(old):
                         cargo_cache.maintain(delete=True)
                         self.assertTrue(old.exists())
                     cargo_cache.maintain(delete=True)
@@ -184,7 +223,7 @@ class CacheTest(unittest.TestCase):
     def test_shared_downloads_have_common_cargo_locks_and_private_homes(self):
         with tempfile.TemporaryDirectory() as tmp, \
                 patch.dict(os.environ, TGOSKITS_CACHE_DIR=tmp + "/cache", clear=True), \
-                patch.object(cargo_cache, "mounted", return_value=False):
+                patch.object(shared_cache, "mounted", return_value=False):
             a, b = Path(tmp) / "a", Path(tmp) / "b"
             for workspace in (a, b):
                 workspace.mkdir()
@@ -217,7 +256,7 @@ class CacheTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, \
                 patch.dict(os.environ, TGOSKITS_CACHE_DIR=tmp, NODE_NAME="qcls1-01",
                            EXECUTOR_NUMBER="0", CHECK_ID="test", clear=True), \
-                patch.object(cargo_cache, "mounted", return_value=False):
+                patch.object(shared_cache, "mounted", return_value=False):
             root = Path(tmp)
             with cargo_cache.compiler_cache() as missing:
                 self.assertFalse(missing)
@@ -249,16 +288,20 @@ class CacheTest(unittest.TestCase):
                     self.assertIn(f"SCCACHE_BASEDIRS={root}", reused)
                     self.assertEqual([arg for arg in starry if arg.startswith("type=bind,")],
                                      [arg for arg in reused if arg.startswith("type=bind,")])
+                with (chdir(root), patch.dict(os.environ, CHECK_ID="suite-starry-qemu-riscv64-qemu-pid1",
+                                              MATRIX_TEMPLATE="starry-qemu-riscv64"),
+                      cargo_cache.compiler_cache() as leaf):
+                    self.assertEqual(leaf, reused)
                 with patch.dict(os.environ, CHECK_ID="starry-qemu-aarch64"):
                     with cargo_cache.compiler_cache() as other_arch:
                         self.assertNotEqual(other_arch, starry)
             os.utime(data.parent, (1, 1))
-            with patch.object(cargo_cache, "mounted", return_value=True):
+            with patch.object(shared_cache, "mounted", return_value=True):
                 with cargo_cache.compiler_cache() as orphan:
                     self.assertFalse(orphan)
                 cargo_cache.maintain(delete=True)
                 self.assertTrue(data.is_dir())
-            with patch.object(cargo_cache, "mounted", side_effect=subprocess.TimeoutExpired("docker ps", 30)):
+            with patch.object(shared_cache, "mounted", side_effect=subprocess.TimeoutExpired("docker ps", 30)):
                 with cargo_cache.compiler_cache() as unavailable:
                     self.assertFalse(unavailable)
                 self.assertFalse(cargo_cache.maintain(delete=True))

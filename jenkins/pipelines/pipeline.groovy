@@ -20,6 +20,17 @@ fi
     referenceLease('release')
 }
 
+// A finalizer is required on success. On failure, keep the original exception
+// (including Jenkins timeout and cancellation metadata) and log the secondary error.
+def finishStep(boolean completed, String label, Closure action) {
+    try {
+        action()
+    } catch (Exception failure) {
+        if (completed) { throw failure }
+        echo "WARNING: ${label} also failed. Preserving the original failure."
+    }
+}
+
 def temporaryNode(String label, Closure body) {
     long requested = System.currentTimeMillis()
     node(label) {
@@ -29,17 +40,25 @@ def temporaryNode(String label, Closure body) {
         withEnv(["CONTROL_DIR=${control}", "GIT_CI_URL=${scm.userRemoteConfigs[0].url}", "CI_QUEUE_MS=${queued}"]) {
             dir(control) { deleteDir() }
             boolean interrupted = false
+            boolean completed = false
             try {
                 referenceLease('start')
                 body()
+                completed = true
             } catch (InterruptedException stop) {
                 interrupted = true
                 throw stop
             } finally {
+                boolean cleaned = false
                 try {
-                    if (cleanWorkspaceFiles() == 'repair' && !interrupted) { recoverGitCache() }
+                    finishStep(completed, 'Workspace cleanup') {
+                        if (cleanWorkspaceFiles() == 'repair' && !interrupted) { recoverGitCache() }
+                    }
+                    cleaned = true
                 } finally {
-                    dir(control) { deleteDir() }
+                    finishStep(completed && cleaned, 'Control directory cleanup') {
+                        dir(control) { deleteDir() }
+                    }
                 }
             }
         }
@@ -301,39 +320,83 @@ def optionalTool(Closure transfer) {
     }
 }
 
+// Checkout can fail before any Python helpers are available. Write only trusted
+// identifiers in the control directory, never the raw SCM exception or partial checkout.
+def preparationFailure(String id, String step) {
+    String agent = env.NODE_NAME ==~ /[A-Za-z0-9_.-]+/ ? env.NODE_NAME : 'unknown'
+    String message = "Infrastructure failure during ${step} [node=${agent}]"
+    String folder = "target/jenkins/checks/${id}"
+    dir(env.CONTROL_DIR) {
+        writeFile file: "${folder}/test.log", text: "${message}. See the Jenkins stage console.\n"
+        writeFile file: "${folder}/report.xml", text: """<testsuite name="checks/${id}" tests="1" failures="1">
+<testcase classname="checks.${id}" name="preparation"><failure message="${message}"/></testcase>
+</testsuite>"""
+        try {
+            junit testResults: "${folder}/report.xml"
+        } finally {
+            archiveArtifacts artifacts: "${folder}/report.xml,${folder}/test.log", followSymlinks: false
+        }
+    }
+}
+
 def checkBranch(Map row, String sha) {
     return {
         stage(row.id) {
             temporaryNode(row.label) {
-                long started = System.currentTimeMillis()
-                checkoutRevision(sha)
-                long checkoutMs = System.currentTimeMillis() - started
-                sh 'test ! -e target && test ! -L target'
-                unstash 'matrix'
-                if (row.xtask) {
-                    if (!optionalTool({ unstash 'prepared-xtask' })) {
-                        dir('target/jenkins/prepared') { deleteDir() }
-                    }
-                } else if (row.phase in ['starry_performance', 'starry_board_performance']) {
-                    unstash 'prepared-xtask'
-                }
-                def dirName = "target/jenkins/checks/${row.id}"
-                withEnv(["OUT=${pwd()}/${dirName}", "JOB_KEY=checks/${row.id}", "CHECK_ID=${row.id}",
-                         "CI_CHECKOUT_MS=${checkoutMs}"]) {
-                    sh 'mkdir -p "$OUT" && cp "target/jenkins/plan/$CHECK_ID.json" "$CONTROL_DIR/record.json"'
+                String dirName = "target/jenkins/checks/${row.id}"
+                withEnv(["OUT=${pwd()}/${dirName}", "JOB_KEY=checks/${row.id}", "CHECK_ID=${row.id}"]) {
+                    String step = 'checkout'
+                    long checkoutMs
+                    def reporter
                     try {
-                        def reporter = loadControl('common/report')
-                        reporter.runTest('python3 "$CONTROL_DIR/scripts/jenkins/pipeline/run_check.py" "$CONTROL_DIR/record.json"', row.minutes)
+                        long started = System.currentTimeMillis()
+                        checkoutRevision(sha)
+                        checkoutMs = System.currentTimeMillis() - started
+                        step = 'plan restore'
+                        sh 'test ! -e target && test ! -L target'
+                        unstash 'matrix'
+                        step = 'xtask restore'
+                        if (row.xtask) {
+                            if (!optionalTool({ unstash 'prepared-xtask' })) {
+                                dir('target/jenkins/prepared') { deleteDir() }
+                            }
+                        } else if (row.phase in ['starry_performance', 'starry_board_performance']) {
+                            unstash 'prepared-xtask'
+                        }
+                        step = 'check setup'
+                        sh 'mkdir -p "$OUT" && cp "target/jenkins/plan/$CHECK_ID.json" "$CONTROL_DIR/record.json"'
+                        reporter = loadControl('common/report')
+                    } catch (InterruptedException stop) {
+                        throw stop
+                    } catch (Exception failure) {
+                        finishStep(false, "Preparation report for ${row.id}") {
+                            preparationFailure(row.id, step)
+                        }
+                        throw failure
+                    }
+                    boolean completed = false
+                    try {
+                        boolean needsTool = row.phase == 'starry_build'
+                        withEnv(["CI_CHECKOUT_MS=${checkoutMs}", "CI_STASH_XTASK=${needsTool}"]) {
+                            // Queued children can load a two-argument reporter from an older parent.
+                            def published = reporter.runTest(
+                                'python3 "$CONTROL_DIR/scripts/jenkins/pipeline/run_check.py" "$CONTROL_DIR/record.json"',
+                                row.minutes)
+                            if (needsTool && published != 'prepared-xtask') {
+                                // Legacy reporters leave the mandatory transfer to the caller.
+                                stash name: 'prepared-xtask', includes: 'target/jenkins/prepared/tg-xtask'
+                            }
+                        }
                         if (row.id == 'sync-lint' && row.phase == 'static' && params.PARENT_BUILD) {
                             optionalTool {
                                 archiveArtifacts artifacts: 'target/jenkins/prepared/tg-xtask', followSymlinks: false
                             }
                         }
-                        if (row.phase == 'starry_build') {
-                            stash name: 'prepared-xtask', includes: 'target/jenkins/prepared/tg-xtask'
-                        }
+                        completed = true
                     } finally {
-                        archiveArtifacts artifacts: "${dirName}/*.*", allowEmptyArchive: true, followSymlinks: false
+                        finishStep(completed, "Log archive for ${row.id}") {
+                            archiveArtifacts artifacts: "${dirName}/*.*", allowEmptyArchive: true, followSymlinks: false
+                        }
                     }
                 }
             }
@@ -347,6 +410,37 @@ def runRows(List rows, String sha) {
     for (def row in rows) { tasks[row.id] = checkBranch(row, sha) }
     tasks.failFast = false
     parallel tasks
+}
+
+// Verify the archived plan before checkout can pin a revision in the host cache.
+def replayContext() {
+    return sh(returnStdout: true, script: '''python3 - <<'PY'
+import json
+import os
+import re
+from pathlib import Path
+plan = json.loads(Path("target/jenkins/report/matrix.json").read_text())
+identity = plan["identity"]
+sha = identity["PLAN_SHA"]
+if identity["PLAN_BUILD"] != os.environ["PARENT_BUILD"] or not re.fullmatch("[0-9a-f]{40}", sha):
+    raise SystemExit("Invalid archived build or revision")
+if os.getenv("EXPECTED_SHA") and os.environ["EXPECTED_SHA"] != sha:
+    raise SystemExit("EXPECTED_SHA does not match the archived build")
+checks = [row for row in plan["rows"] if row["id"] == os.environ["CHECK_ID"]]
+if len(checks) != 1 or checks[0]["phase"] != os.environ["PLAN_PHASE"]:
+    raise SystemExit("Expected exactly one matching archived check in this pipeline")
+if identity["CI_EVENT"] not in ("pull_request", "push", "workflow_dispatch", "schedule"):
+    raise SystemExit("Unknown archived CI event")
+if not identity["PLAN_REQUEST"]:
+    raise SystemExit("Missing archived request ID")
+print(sha)
+for key in ("CI_EVENT", "TEST_SCOPE", "SINCE_REF", "PLAN_REQUEST"):
+    value = identity[key]
+    if not isinstance(value, str) or len(value.splitlines()) > 1 or value != value.strip():
+        raise SystemExit(f"Invalid archived {key}")
+    print(f"{key}={value}")
+PY
+''').readLines()
 }
 
 // Paths are relative to Common. Dispatch and artifact permissions must agree.
@@ -381,8 +475,10 @@ if (job == 'tgoskits-starry-apps') {
 }
 if (phase) {
     fields += [string(name: 'CHECK_ID', defaultValue: '', description: 'Optional exact check ID'),
-               string(name: 'PARENT_BUILD', defaultValue: '', description: 'Controller only. Leave empty for standalone runs.')]
+               string(name: 'PARENT_BUILD', defaultValue: '', description: 'Replay one CHECK_ID from this tgoskits-ci build. EXPECTED_SHA is optional and must match if supplied.')]
 }
+// Bootstrap before layout.py is available. Verified against the deployment inventory.
+String agentPool = 'linux && (qcls1-01 || qcls1-02 || qcls1-03 || qcls1-04 || qcls2-01 || qcls2-02 || qcls2-03 || qcls2-04)'
 def triggers = []
 if (schedules[job] && env.TGOSKITS_SCHEDULES == 'true') {
     triggers << cron("TZ=Asia/Shanghai\n${schedules[job]}")
@@ -410,13 +506,29 @@ def coordinator
 def rows = []
 int budget = phase == 'static' ? 75 : (phase ? 150 : 240)
 String parent = params.PARENT_BUILD ?: ''
-if (parent && (!phase || !(parent ==~ /[1-9][0-9]*/) || !params.EXPECTED_SHA || !params.REQUEST_ID || params.CHECK_ID)) {
+boolean replay = parent && params.CHECK_ID
+def context = ["CI_EVENT=${event}", "TEST_SCOPE=${params.TEST_SCOPE ?: 'ci'}",
+               "PLAN_REQUEST=${params.REQUEST_ID ?: env.BUILD_TAG}"]
+if (parent && (!phase || !(parent ==~ /[1-9][0-9]*/) || (!replay && (!params.EXPECTED_SHA || !params.REQUEST_ID)))) {
     error 'Invalid controller plan parameters'
 }
 timeout(time: budget, unit: 'MINUTES') {
     stage('Plan') {
-        temporaryNode('linux') {
-            sha = checkoutRevision(params.EXPECTED_SHA ?: '', true)
+        temporaryNode(agentPool) {
+            String expected = params.EXPECTED_SHA ?: ''
+            if (replay) {
+                dir(env.CONTROL_DIR) {
+                    copyArtifacts projectName: '/TGOSKits/Common/tgoskits-ci', selector: specific(parent),
+                                  filter: 'target/jenkins/report/matrix.json', fingerprintArtifacts: false
+                    def archived = withEnv(["PLAN_PHASE=${phase}", "CHECK_ID=${params.CHECK_ID}",
+                                            "PARENT_BUILD=${parent}", "EXPECTED_SHA=${expected}"]) {
+                        replayContext()
+                    }
+                    expected = archived[0]
+                    context = archived.drop(1)
+                }
+            }
+            sha = checkoutRevision(expected, true)
             sh 'test ! -e target && test ! -L target'
             dir(env.CONTROL_DIR) {
                 // A late child must keep the ordering of its parent's control snapshot.
@@ -427,12 +539,14 @@ timeout(time: budget, unit: 'MINUTES') {
                 else { stash name: 'control', includes: controlFiles() }
             }
             currentBuild.description = "${sha.take(12)} · ${event}"
-            if (parent) {
+            if (replay) {
+                sh 'mkdir -p target/jenkins/report && cp "$CONTROL_DIR/target/jenkins/report/matrix.json" target/jenkins/report/'
+                currentBuild.description = "${sha.take(12)} · replay #${parent} · ${params.CHECK_ID}"
+            } else if (parent) {
                 copyArtifacts projectName: '/TGOSKits/Common/tgoskits-ci', selector: specific(parent),
                               filter: 'target/jenkins/report/matrix.json', fingerprintArtifacts: false
             }
-            withEnv(["CI_EVENT=${event}", "PLAN_MODE=${mode}", "TEST_SCOPE=${params.TEST_SCOPE ?: 'ci'}",
-                     "PLAN_SHA=${sha}", "PLAN_REQUEST=${params.REQUEST_ID ?: env.BUILD_TAG}",
+            withEnv(context + ["PLAN_MODE=${mode}", "PLAN_SHA=${sha}",
                      "PARENT_BUILD=${parent}", "PLAN_BUILD=${parent ?: env.BUILD_NUMBER}",
                      "PLAN_PHASE=${phase ?: ''}", "CHECK_ID=${params.CHECK_ID ?: ''}"]) {
                 if (job == 'tgoskits-ci') {
@@ -447,7 +561,13 @@ timeout(time: budget, unit: 'MINUTES') {
                         !(parts[1] ==~ /[a-z0-9][a-z0-9-]*/)) {
                         error 'Invalid matrix record'
                     }
-                    rows << [phase: parts[0], id: parts[1], label: parts[2], minutes: parts[3].toInteger(), xtask: parts.size() == 5]
+                    // The control snapshot may predate the current lab inventory.
+                    rows << [phase: parts[0], id: parts[1], label: agentPool, minutes: parts[3].toInteger(), xtask: parts.size() == 5]
+                }
+                if (replay) {
+                    // Older archived planners return every row for this phase.
+                    rows = rows.findAll { it.phase == phase && it.id == params.CHECK_ID }
+                    if (rows.size() != 1) { error 'Expected exactly one matching archived check' }
                 }
             }
             if (!parent) {
@@ -469,11 +589,11 @@ timeout(time: budget, unit: 'MINUTES') {
     }
     if (job == 'tgoskits-ci') {
         coordinator.execute(rows, sha, groups, event) { Closure report ->
-            temporaryNode('linux', report)
+            temporaryNode(agentPool, report)
         }
     } else if (mode == 'benchmarks') {
         coordinator.execute(rows, sha) { entries, revision -> runRows(entries, revision) }
     } else {
-        runRows(rows, sha)
+        withEnv(context) { runRows(rows, sha) }
     }
 }

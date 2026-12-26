@@ -440,8 +440,9 @@ command = "cargo xtask clippy --all"
             plan = ci_plan._build_main_plan(checks, event)
             ids = {row["id"] for row in ci_plan._matrix_rows(plan)}
             self.assertFalse(plan["static_required"])
-            self.assertFalse(plan["workspace_required"])
+            self.assertTrue(plan["workspace_required"])
             self.assertEqual(ids, {
+                "benchmark-host-checks",
                 "test-arceos-cpu-orangepi-5-plus",
                 "test-starry-self-hosted-board-aka-00-sg2002",
                 "test-starry-self-hosted-board-jl-lsgd2k10",
@@ -468,7 +469,7 @@ command = "cargo xtask clippy --all"
 
         consumer = next(c for c in checks if c["id"] == "run-clippy")
         plan = ci_plan._build_main_plan(checks + [dict(consumer, id="new-check")], push)
-        self.assertEqual([r["id"] for r in plan["workspace_matrix"]["include"]], ["new-check"])
+        self.assertEqual([r["id"] for r in plan["workspace_matrix"]["include"]], ["benchmark-host-checks", "new-check"])
         self.assertEqual([r["id"] for r in plan["static_matrix"]["include"]], ["run-sync-lint"])
 
         paths = ("test-suit/arceos/cpu/normal/configs/x86_64/x86-pge/qemu.toml",)

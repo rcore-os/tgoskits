@@ -196,6 +196,19 @@ class PerformanceReportTests(unittest.TestCase):
             ],
         )
 
+        # Partial numbers and lookalike fields must not satisfy a required family.
+        for family, malformed in (
+            ("netstress", "LTP_NETSTRESS_RESULT case=tcp-rr median_ms=2oops"),
+            ("sysbench", "NOT_METRIC cpu events_per_second 4.0"),
+            ("block-io", "BLOCK_BENCH_RESULT op=read read_mib_s=123.4"),
+            ("compile-sim", "COMPILE_SIM_RESULT jobs=4 median_us=12.3"),
+            ("wakeup", 'WAKEUP_LATENCY_RESULT {"case":"foo","p50_ns":true}'),
+        ):
+            with self.subTest(family=family):
+                self.assertEqual(ci_perf_report.render_benchmarks(malformed), [])
+                with self.assertRaisesRegex(ValueError, "missing Starry benchmark metrics"):
+                    ci_perf_report.render_report("starry-performance", "Starry", malformed, family)
+
     def test_block_rw_non_default_profile_is_part_of_metric_names(self):
         log_text = "\n".join(
             [

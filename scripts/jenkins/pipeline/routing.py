@@ -1,9 +1,9 @@
 """Derive incremental selectors from literal xtask commands without executing them."""
 
 import re
-import shlex
 import tomllib
 
+from cargo_command import cargo_words, shell_commands
 from ci_impact import ARCH_TARGETS, OS_ROOT_PACKAGES
 from ci_suite import _discover_os_runtime_cases
 
@@ -24,7 +24,10 @@ def selectors(check, root, boards):
     command = check["command"].strip()
     if "\n" in command:
         return None
-    words = shlex.split(command)
+    commands = list(shell_commands(command))
+    if len(commands) != 1:
+        return None
+    words = cargo_words(commands[0])
     if words[:5] != ["cargo", "xtask", system, "test", mode] or len(words[5:]) % 2:
         return None
     flags = {}
@@ -48,6 +51,11 @@ def selectors(check, root, boards):
             return None
         arch = next(iter(arches))
         suite["board"] = board
+        if system == "axvisor" and "cases" in suite:
+            suite["cases"] = [
+                case if case.startswith("board/") else f"board/{board}/{case}"
+                for case in suite["cases"]
+            ]
     else:
         arch = flags.pop("--arch", "")
         suite["arch"] = arch
@@ -55,7 +63,31 @@ def selectors(check, root, boards):
             suite["group"] = flags.pop("--test-group")
     if flags or arch not in ARCH_TARGETS:
         return None
-    return suite, f"{system}:{arch}"
+    return suite, f"{system}:{arch}", words == commands[0]
+
+
+def guest_builds(root, check):
+    """Mirror axbuild's adjacent Guest manifests and config lookup order."""
+    for suite in check.get("suite", ()):
+        if suite["kind"] != "axvisor-qemu":
+            continue
+        for case in suite.get("cases", ()):
+            directory = root / "test-suit/axvisor" / case
+            manifests = [directory / name for name in ("guest-builds.toml", "prepare.toml")
+                         if (directory / name).is_file()]
+            if not manifests:
+                continue
+            manifest, = manifests
+            spec = tomllib.loads(manifest.read_text())
+            builds = [dict(config=name) for name in spec.get("arceos_build_configs", ())]
+            for build in [*builds, *spec.get("arceos_builds", ())]:
+                config = directory / build["config"]
+                if not config.exists():
+                    config = root / build["config"]
+                config = config.resolve(strict=True)
+                relative = config.relative_to(root.resolve())
+                package = build.get("package") or tomllib.loads(config.read_text())["package"]
+                yield package, relative
 
 
 def route_checks(root, checks):
@@ -74,13 +106,13 @@ def route_checks(root, checks):
         except (ValueError, OSError):
             result = None
         if result:
-            suite, target = result
+            suite, target, plain = result
             if "suite" not in check:
                 check["suite"] = [suite]
                 check.setdefault("impact_targets", [target])
             # A suite declaration identifies the owner, but may cover only
             # one part of its script. Rewrite only an equivalent QEMU command.
-            if not check.get("board") and check["suite"] == [suite]:
+            if plain and not check.get("board") and check["suite"] == [suite]:
                 narrowable.add(check["id"])
         elif "suite" not in check and not any(k.startswith("impact_") for k in check):
             broad.add(system)

@@ -10,7 +10,17 @@ import subprocess
 import time
 
 import blob_cache as blobs
-from cargo_cache import ZEPHYR_LABEL, cache_root, locked, mounted
+import cache
+from cache import cache_root, locked
+
+ZEPHYR_LABEL = "org.tgoskits.jenkins.zephyr"
+SOURCE_FILES = ("source", "partial")
+REVISION = r"[0-9a-f]{40}"
+EVICTED = ".evicted-"
+
+
+def sweep_sources(delete):
+    return cache.sweep(cache_root("zephyr-v1"), ZEPHYR_LABEL, REVISION, SOURCE_FILES, delete)
 
 
 def entry(root, key):
@@ -37,7 +47,7 @@ def links(root, categories):
             folders = (folder,)
         for directory in folders:
             for path in directory.iterdir():
-                if path.is_symlink():
+                if path.is_symlink() and not path.name.startswith(EVICTED):
                     yield path
 
 
@@ -56,21 +66,36 @@ def sweep(*, delete, protected=frozenset()):
     return healthy
 
 
-def prune_links():
-    """Remove abandoned publication links and pointers to evicted cache entries."""
+def prune_links(evicted=None):
+    """Keep the generation of an evicted entry without retaining its payload."""
     root = cache_root("assets")
     if not root.is_dir():
         return
+    categories = ("images", "firmware", "toolchains")
+    if evicted is None:
+        categories += ("sources",)
     with locked(root, wait=True):
-        for path in links(root, ("images", "firmware", "toolchains", "sources")):
+        for path in links(root, categories):
+            if evicted is not None and Path(os.readlink(path)).parent.name not in evicted:
+                continue
             if re.fullmatch(r"\.next-[0-9a-f]{16}", path.name):
                 path.unlink()
             elif not path.exists():
                 source = path.parent == root / "sources"
                 store = cache_root("zephyr-v1" if source else "inputs-v1")
                 with suppress(ValueError):
-                    previous(path, store / "placeholder" / ("source" if source else "data"))
-                    path.unlink()
+                    payload = store / "placeholder" / ("source" if source else "data")
+                    marker = path.with_name(EVICTED + path.name)
+                    previous(path, payload)
+                    previous(marker, payload)
+                    path.replace(marker)
+
+
+def after_eviction(evicted):
+    try:
+        prune_links(evicted)
+    except (OSError, ValueError) as exc:
+        blobs.warn(f"Asset link cleanup deferred to maintenance ({type(exc).__name__})")
 
 
 def retire(root, payload):
@@ -81,9 +106,9 @@ def retire(root, payload):
     with suppress(BlockingIOError, FileNotFoundError):
         with locked(folder):
             if payload.name == "source":
-                if any(p.name not in ("source", "partial") or p.is_symlink() for p in folder.iterdir()):
+                if not cache.managed_directory(folder, SOURCE_FILES):
                     return
-                if mounted(folder.name, ZEPHYR_LABEL):
+                if cache.mounted(folder.name, ZEPHYR_LABEL):
                     return
             elif not blobs.managed(folder):
                 return
@@ -96,7 +121,7 @@ def previous(link, payload):
             raise ValueError("Unmanaged asset entry")
         return None
     target = Path(os.readlink(link))
-    pattern = r"[0-9a-f]{40}" if payload.name == "source" else blobs.DIGEST
+    pattern = REVISION if payload.name == "source" else blobs.DIGEST
     digest = target.parent.name
     old = payload.parent.parent / digest / payload.name
     if not re.fullmatch(pattern, digest) or str(target) != os.path.relpath(old, link.parent):
@@ -104,18 +129,30 @@ def previous(link, payload):
     return old
 
 
+def publication_state(link, payload):
+    """Validate both names under the asset lock, including during preview."""
+    marker = link.with_name(EVICTED + link.name)
+    return previous(link, payload), marker, previous(marker, payload)
+
+
 def replace_link(root, key, payload, stamp):
     """Publish under the asset lock without letting a slower, older reader roll back a pin."""
     link = entry(root, key)
     link.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    old = previous(link, payload)
+    old, marker, evicted = publication_state(link, payload)
     if old and link.lstat().st_mtime_ns >= stamp:
         return
+    if evicted:
+        generation = marker.lstat().st_mtime_ns
+        if stamp < generation or (stamp == generation and evicted != payload):
+            return
     temp = link.with_name(".next-" + secrets.token_hex(8))
     temp.symlink_to(os.path.relpath(payload, link.parent))
     try:
         os.utime(temp, ns=(stamp, stamp), follow_symlinks=False)
         temp.replace(link)
+        if evicted:
+            marker.unlink()
     finally:
         temp.unlink(missing_ok=True)
     if old and old != payload:
@@ -134,29 +171,34 @@ def publish(keys, payload, lease, *, stamp=None):
     try:
         with lease as value:
             with locked(root, create=True, wait=True):
-                ready = True
                 for key in keys:
                     replace_link(root, key, payload, stamp)
+                ready = True
             yield value
     finally:
         if ready:
             try:
-                with locked(root, wait=True):
+                # Cancellation stops downloads, but the last reader must still
+                # retire a superseded payload if the publication lock is free.
+                stop = cache.lock_stop.get()
+                with locked(root, wait=stop is None or not stop.is_set()):
                     retire(root, payload)
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 blobs.warn(f"Asset cleanup deferred ({type(exc).__name__})")
 
 
 @contextmanager
-def blob(keys, url, digest, *, keep=(), protected=frozenset(), stamp=None, **options):
+def blob(keys, url, digest, *, keep=(), protected=frozenset(), stamp=None, evict=True, **options):
     root = cache_root("assets")
     payload = cache_root("inputs-v1") / digest / "data"
     with locked(root, create=True, wait=True):
         pins = set(protected or ())
         for key in set(keys).union(keep):
-            old = previous(entry(root, key), payload)
+            old, _, _ = publication_state(entry(root, key), payload)
             if old:
                 pins.add(old.parent.name)
-    lease = blobs.open_blob(url, digest, protected=pins if protected is not None else None, **options)
-    with publish(keys, payload, lease, stamp=stamp) as src:
+    lease = blobs.open_blob(url, digest, evict=evict, protected=pins if protected is not None else None,
+                            on_evict=after_eviction, **options)
+    # Warming during preview must not switch names or retire previous versions.
+    with (publish(keys, payload, lease, stamp=stamp) if evict else lease) as src:
         yield src

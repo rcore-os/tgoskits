@@ -47,6 +47,11 @@ def container_usage(root=Path("/sys/fs/cgroup"), membership=Path("/proc/self/cgr
 def shell_command(row):
     command = row["command"]
     binary = Path("target/jenkins/prepared/tg-xtask")
+    if row["phase"] in ("starry_performance", "starry_board_performance") and str(binary) in command:
+        if not binary.is_file() or binary.is_symlink():
+            raise SystemExit("Missing or invalid StarryOS benchmark tg-xtask")
+        binary.chmod(0o755)
+        return command
     if (row["phase"] not in ("workspace", "starry", "axvisor", "arceos")
             or "cargo xtask" not in command or not binary.is_file() or binary.is_symlink()):
         return command
@@ -113,6 +118,7 @@ def execute(row):
     if report:
         return subprocess.call([sys.executable, "scripts/test/ci_perf_report.py",
                                 "--check-id", row["id"], "--check-name", row["name"],
+                                *(["--metric-family", report] if isinstance(report, str) else []),
                                 "--log", log, "--output", log.with_suffix(".md"),
                                 "--json-output", log.with_suffix(".json")])
     if row["phase"] == "starry_build" or row.get("id") == "sync-lint":
@@ -136,7 +142,7 @@ def main():
         from cargo_cache import compiler_server
         from docker_run import image_registry
         from input_cache import needs_images
-        registry = image_registry() if needs_images(row["phase"]) else nullcontext()
+        registry = image_registry() if needs_images(row["phase"], row.get("host_only")) else nullcontext()
         try:
             with compiler_server(), registry:
                 sys.exit(execute(row))
@@ -144,8 +150,11 @@ def main():
             usage = container_usage()
             if usage:
                 print("\n" + usage, file=sys.stderr)
-    from matrix import BASE, NIX, NIX_CHECKS
+    from matrix import NIX, NIX_CHECKS
     from resources import admit
+    if row.get("benchmark"):
+        load = " ".join(f"{value:.2f}" for value in os.getloadavg())
+        print(f"Benchmark host load: {load} cpus={os.cpu_count() or 0}", flush=True)
     if jobs := configure_jobs(row["id"]):
         print(f"Clippy Cargo jobs: {jobs}", flush=True)
     admit(heavy=row["id"] not in ("jenkins-tests", "test-jenkins", "ci-config"))
@@ -157,8 +166,10 @@ def main():
         sys.exit(launch_nix(NIX, row["command"]))
     os.environ.update(
         MATRIX_PHASE=row["phase"],
+        MATRIX_HOST_ONLY=str(row.get("host_only", False)).lower(),
+        MATRIX_TEMPLATE=row.get("template", row["id"]),
         MATRIX_VIRQ=str(row.get("virq_guest", False)).lower(),
-        MATRIX_IMAGE=row["container_image"] or BASE,
+        MATRIX_IMAGE=row["container_image"],
         MATRIX_WIFI=str(row["wifi_secrets"]).lower(),
         SINCE_REF=row["since"], STARRY_APK_REGION=row["apk_region"] or "china",
         STARRY_APK_MIRROR=row["apk_mirror"],

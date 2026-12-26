@@ -11,6 +11,9 @@ import subprocess
 import sys
 import time
 
+import asset_store
+import cache
+from cache import mounted_paths
 import cargo_cache
 import git_reference
 import input_cache
@@ -20,22 +23,38 @@ from layout import MAINTENANCE, TEST_JOBS
 
 LABEL = "org.tgoskits.jenkins."
 STALE_SECONDS = 24 * 3600
+DISK_WARN_PERCENT = 80
+HEAVY_STOP_PERCENT = 90
+
+
+def command(*args):
+    return subprocess.check_output(args, text=True, stderr=subprocess.DEVNULL, timeout=30, env=dict(os.environ, LC_ALL="C")).strip()
+
+
+def disk(path):
+    while not path.exists():
+        path = path.parent
+    stat = os.statvfs(path)
+    result = {"free_bytes": stat.f_bavail * stat.f_frsize,
+              "used_percent": 100 * (stat.f_blocks - stat.f_bavail) / stat.f_blocks}
+    if stat.f_files:
+        result["inode_percent"] = 100 * (stat.f_files - stat.f_favail) / stat.f_files
+    if command("stat", "-f", "-c", "%T", str(path)) == "btrfs":
+        usage = command("btrfs", "filesystem", "usage", "-b", str(path))
+        metadata = re.findall(r"Metadata,.*?Size:\s*(\d+), Used:\s*(\d+)", usage)
+        if not metadata:
+            raise ValueError("Missing Btrfs metadata usage")
+        result["metadata_percent"] = max(100 * int(u) / int(n) for n, u in metadata)
+    return result
 
 
 def pressure():
-    values = []
-    for path in (Path.cwd(), cargo_cache.cache_root()):
-        while not path.exists():
-            path = path.parent
-        usage = os.statvfs(path)
-        values.append(100 * (1 - usage.f_bavail / usage.f_blocks))
-        if usage.f_files:
-            values.append(100 * (1 - usage.f_favail / usage.f_files))
-    return max(values)
+    return max(value for path in (Path.cwd(), cache.cache_root("cargo-v1"))
+               for metric, value in disk(path).items() if metric.endswith("_percent"))
 
 
 def maintain_caches(*, delete, warm=True):
-    """Run both checks even when one fails. Disk pressure never starts downloads."""
+    """Run every sweep even when one fails. Disk pressure never starts downloads."""
     def check(name, task):
         try:
             if task():
@@ -46,17 +65,19 @@ def maintain_caches(*, delete, warm=True):
             print(f"{name} maintenance incomplete", file=sys.stderr)
         return False
 
-    cargo = check("Cargo", lambda: cargo_cache.maintain(delete))
+    cargo = check("Cargo", lambda: cargo_cache.sweep_downloads(delete))
+    compiler = check("sccache", lambda: cargo_cache.sweep_compiler(delete))
+    sources = check("Zephyr", lambda: asset_store.sweep_sources(delete))
     inputs = check("Build inputs", lambda: input_cache.maintain(delete) if warm else input_cache.pressure_sweep())
-    return cargo and inputs
+    return cargo and compiler and sources and inputs
 
 
 def reclaim():
     # At most one sweep per host per five minutes. Only expired or over-budget
     # managed caches are candidates, with their normal lock and Docker checks.
-    gate = cargo_cache.cache_root("pressure")
+    gate = cache.cache_root("pressure")
     try:
-        with cargo_cache.locked(gate, create=True):
+        with cache.locked(gate, create=True):
             stamp = gate / "last-sweep"
             if stamp.is_symlink():
                 raise ValueError("Invalid disk pressure marker")
@@ -69,13 +90,13 @@ def reclaim():
 
 def admit(*, heavy):
     used = pressure()
-    if used >= 80:
-        print(f"Workspace/cache disk or inode usage {used:.1f}%", file=sys.stderr)
+    if used >= DISK_WARN_PERCENT:
+        print(f"Workspace/cache storage pressure {used:.2f}%", file=sys.stderr)
     if used >= 85:
         reclaim()
         used = pressure()
-    if used >= (90 if heavy else 95):
-        raise OSError(f"Insufficient disk or free inodes ({used:.1f}% used). Check host maintenance.")
+    if used >= (HEAVY_STOP_PERCENT if heavy else 95):
+        raise OSError(f"Insufficient disk, metadata or free inodes ({used:.2f}% used). Check host maintenance.")
 
 
 def docker(*args):
@@ -96,21 +117,20 @@ def containers(work):
     for cid, row in zip(ids, rows):
         mounts, pos = json.JSONDecoder().raw_decode(row)
         labels = json.loads(row[pos:]) or {}
-        for mount in mounts:
-            if mount["Type"] != "bind":
-                continue
-            src = Path(mount["Source"])
-            if src.is_relative_to(work) or work.is_relative_to(src):
-                tagged = src == work and labels.get(LABEL + "workspace") == str(work)
-                found.append((cid, labels.get(LABEL + "owner") if tagged else None))
-                break
+        sources = {Path(m["Source"]) for m in mounts if m["Type"] == "bind"}
+        # A parent bind may cover unrelated jobs. A child bind alone cannot
+        # establish ownership, regardless of Docker's mount ordering.
+        broader = not sources.isdisjoint(work.parents)
+        if broader or any(src.is_relative_to(work) for src in sources):
+            tagged = not broader and work in sources and labels.get(LABEL + "workspace") == str(work)
+            found.append((cid, labels.get(LABEL + "owner") if tagged else None))
     return found
 
 
 def marker(key):
     if not re.fullmatch("[0-9a-f]{64}", key):
         raise ValueError("Invalid workspace key")
-    return cargo_cache.cache_root("workspaces") / key
+    return cache.cache_root("workspaces") / key
 
 
 def owner(key):
@@ -131,10 +151,10 @@ def owner(key):
     audit = Path(os.environ.get("LEASE_AUDIT") or os.environ["WORKSPACE"]).resolve()
     root = audit.parent.parent
     job = str(Path(root.name, work.parent.name, work.name.split("@")[0]))
-    cache = record.parent.parent
+    cache_dir = record.parent.parent
     if (not re.fullmatch(re.escape(MAINTENANCE) + r"(?:@[0-9]+)?", str(audit.relative_to(root.parent)))
             or work.parent.parent != root or work != work.resolve() or job not in TEST_JOBS
-            or cache.is_relative_to(work) or work.is_relative_to(cache)
+            or cache_dir.is_relative_to(work) or work.is_relative_to(cache_dir)
             or not re.fullmatch(r"tgoskits-[a-z-]+(?:@[0-9]+)?", work.name)
             or hashlib.sha256(os.fsencode(work)).hexdigest() != key
             or not re.fullmatch("jenkins-" + re.escape(job.replace("/", "-")) + "-[0-9]+", build)):
@@ -143,7 +163,7 @@ def owner(key):
 
 
 def stale():
-    root = cargo_cache.cache_root("workspaces")
+    root = cache.cache_root("workspaces")
     if root.is_dir():
         for record in sorted(root.iterdir()):
             if re.fullmatch("[0-9a-f]{64}", record.name):
@@ -158,13 +178,6 @@ def stale():
                     continue
                 if entry:
                     yield record.name, entry[0]
-
-
-def mounted_paths():
-    # st_dev cannot identify a bind mount on the same filesystem.
-    for line in Path("/proc/self/mountinfo").read_text(errors="surrogateescape").splitlines():
-        path = line.split(" ")[4]
-        yield Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), path))
 
 
 def release(key, leased):
@@ -184,9 +197,9 @@ def release(key, leased):
     if containers(work):
         return False
     # Do the potentially slow size scan before acquiring the host Git lock.
-    size = cargo_cache.usage_kib(work) if work.exists() else 0
+    size = cache.usage_kib(work) if work.exists() else 0
     repo = git_reference.reference()
-    with git_reference.locked(repo, wait=False):
+    with git_reference.locked(repo, wait=False, retry_delays=(1, 2, 4)):
         if containers(work) or owner(key) != entry or any(path.is_relative_to(work) for path in mounted_paths()):
             return False
         if work.exists():
@@ -216,6 +229,10 @@ if __name__ == "__main__":
     elif args.action == "release":
         if not os.environ.get("LEASE_AUDIT") or os.environ["WORKSPACE"] != os.environ["LEASE_PATH"]:
             raise SystemExit("Jenkins did not allocate the requested workspace")
-        sys.exit(not release(os.environ["LEASE_KEY"], Path(os.environ["LEASE_PATH"])))
+        try:
+            sys.exit(not release(os.environ["LEASE_KEY"], Path(os.environ["LEASE_PATH"])))
+        except git_reference.CacheBusy:
+            print("Workspace recovery deferred, host Git lock busy", file=sys.stderr)
+            sys.exit(os.EX_TEMPFAIL)
     else:
         admit(heavy=args.action == "check")

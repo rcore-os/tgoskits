@@ -1,4 +1,6 @@
 // Probe every agent. Update shared storage only once per Docker host.
+// Bootstrap before layout.py is available. Verified against the deployment inventory.
+String agentPool = 'linux && (qcls1-01 || qcls1-02 || qcls1-03 || qcls1-04 || qcls2-01 || qcls2-02 || qcls2-03 || qcls2-04)'
 def triggers = []
 if (env.TGOSKITS_SCHEDULES == 'true') {
     triggers << cron("TZ=Asia/Shanghai\n0 10 * * *")
@@ -19,15 +21,25 @@ cache=$(realpath -m "${TGOSKITS_CACHE_DIR:-$HOME/.cache/tgoskits-jenkins}")
 case "$cache/" in "$work/"*) echo "Cache inside workspace" >&2; exit 1 ;; esac
 '''
         deleteDir()
+        boolean completed = false
         try {
             body()
+            completed = true
         } finally {
-            deleteDir()
+            try {
+                deleteDir()
+            } catch (InterruptedException stop) {
+                throw stop
+            } catch (Exception failure) {
+                if (completed) { throw failure }
+                echo 'Workspace cleanup also failed. Preserving the original interruption or failure.'
+            }
         }
     }
 }
 
 def checkLeases(boolean expire) {
+    boolean busy = false
     String auditDir = pwd()
     String auditWorkspace = env.WORKSPACE
     String pending = sh(returnStdout: true, script: 'python3 scripts/jenkins/runtime/resources.py list')
@@ -46,7 +58,10 @@ def checkLeases(boolean expire) {
             if (pwd() == work) {
                 dir(auditDir) {
                     withEnv(["LEASE_KEY=${key}", "LEASE_PATH=${work}", "LEASE_AUDIT=${auditWorkspace}"]) {
-                        if (sh(returnStatus: true, script: 'python3 scripts/jenkins/runtime/resources.py release') != 0) {
+                        int status = sh(returnStatus: true, script: 'python3 scripts/jenkins/runtime/resources.py release')
+                        if (status == 75) {
+                            busy = true
+                        } else if (status != 0) {
                             unstable("Workspace recovery deferred: ${work}")
                         }
                     }
@@ -56,95 +71,148 @@ def checkLeases(boolean expire) {
             }
         }
     }
+    return busy
 }
 
-def audit(String label, boolean expire, List pool = []) {
+// Leave the executor and workspace before waiting. Only a transient lock
+// conflict returns null. Exceptions and cancellations propagate immediately.
+def onAgent(String agent, String phase, int delaySeconds, Closure action) {
     return {
-        String name
-        int gc = 0
-        String signature
-        String daemon
-        boolean primary = !pool.isEmpty()
-        timeout(time: 10, unit: 'MINUTES') {
-            auditNode(label) {
-                name = env.NODE_NAME
-                if (primary ? !pool.contains(name) : name != label) {
-                    error "Unexpected maintenance node: ${name}"
-                }
-                stage(name) {
-                    dir('node-audit') {
-                        unstash 'audit'
-                        checkLeases(expire)
-                        if (primary) {
-                            int warm = sh(returnStatus: true, script: 'python3 scripts/jenkins/runtime/git_reference.py warm')
-                            if (warm != 0) {
-                                unstable("Git warmup failed on ${name}")
-                            } else if (expire) {
-                                gc = sh(returnStatus: true, script: 'python3 scripts/jenkins/runtime/git_reference.py maintain')
-                            }
-                            int caches = sh(returnStatus: true, script: "python3 scripts/jenkins/runtime/resources.py maintain ${expire ? '--delete-expired' : ''}")
-                            if (caches != 0) {
-                                unstable("Cache maintenance incomplete on ${name}. Check the Cargo and build input logs.")
-                            }
+        def result = null
+        for (int attempt = 0; attempt <= 2 && result == null; attempt++) {
+            if (attempt > 0) {
+                echo "Git cache busy on ${agent}. Retry ${phase} ${attempt}/2 in ${delaySeconds} seconds."
+                sleep(time: delaySeconds, unit: 'SECONDS')
+            }
+            timeout(time: 10, unit: 'MINUTES') {
+                auditNode("linux && ${agent}") {
+                    if (env.NODE_NAME != agent) { error "Unexpected maintenance node: ${env.NODE_NAME}" }
+                    stage("${agent} ${phase}" + (attempt ? " retry ${attempt}" : '')) {
+                        dir('node-audit') {
+                            unstash 'audit'
+                            result = action(attempt)
                         }
-                        int status = sh(returnStatus: true, script: "python3 scripts/jenkins/runtime/health.py ${primary ? '--host' : ''}")
-                        archiveArtifacts artifacts: "health-${name}.json"
-                        if (status != 0) { unstable("Check health report for ${name}") }
-                        signature = readFile('agent-inputs.json').trim()
-                        daemon = readFile('docker-daemon').trim()
-                        if (primary) { sh 'docker system df' }
                     }
                 }
             }
         }
-        return [name: name, signature: signature, daemon: daemon, gc: gc]
+        return result
     }
 }
 
-def retryMaintenance(String label, List pool) {
-    // Release the executor during backoff. Retry only this host's Git GC.
-    int gc = 75
-    for (int attempt = 1; gc == 75 && attempt <= 2; attempt++) {
-        echo "Git cache busy on ${label}. Retry ${attempt}/2 in 30 minutes."
-        sleep(time: 30, unit: 'MINUTES')
-        timeout(time: 10, unit: 'MINUTES') {
-            auditNode(label) {
-                if (!pool.contains(env.NODE_NAME)) { error "Unexpected maintenance node: ${env.NODE_NAME}" }
-                unstash 'audit'
-                gc = sh(returnStatus: true, script: 'python3 scripts/jenkins/runtime/git_reference.py maintain')
+// Jenkins retry propagates user aborts but handles a step's own timeout.
+// Its second invocation records the unavailable node without repeating work.
+def isolateNode(String agent, Closure action) {
+    return {
+        boolean started = false
+        def result = null
+        retry(2) {
+            if (started) {
+                unstable("Maintenance unavailable on ${agent}")
+            } else {
+                started = true
+                result = action()
             }
         }
+        return result
     }
-    if (gc != 0) { unstable("Git maintenance on ${label} exited with ${gc}") }
+}
+
+def recoverWorkspaces(String agent) {
+    def recover = onAgent(agent, 'workspaces', 30) { attempt ->
+        if (checkLeases(true)) {
+            if (attempt < 2) { return null }
+            unstable("Workspace recovery still busy on ${agent}")
+        }
+        return true
+    }
+    return isolateNode(agent, recover)
+}
+
+def audit(String agent, boolean expire, Map host) {
+    def inspect = onAgent(agent, 'audit', 1800) { attempt ->
+        if (!expire) { checkLeases(false) }
+        // No Pipeline step between testing and claiming ownership.
+        if (host.owner == null) { host.owner = agent }
+        if (host.owner != agent) {
+            probeHealth(agent, '')
+            return publishHealth(agent)
+        }
+
+        int status = sh(returnStatus: true, script: "python3 scripts/jenkins/runtime/git_reference.py warm ${expire ? '--maintain' : ''}")
+        boolean busy = expire && status == 75
+        if (attempt == 0) {
+            int caches = sh(returnStatus: true, script: "python3 scripts/jenkins/runtime/resources.py maintain ${expire ? '--delete-expired' : ''}")
+            if (caches != 0) { unstable("Cache maintenance incomplete on ${agent}. Check the Cargo and build input logs.") }
+            if (busy) {
+                probeHealth(agent, '--host --defer-git')
+                // Keep the partial report even if this agent goes offline during backoff.
+                sh 'mkdir -p pending && cp "health-$NODE_NAME.json" pending/'
+                archiveArtifacts artifacts: "pending/health-${agent}.json"
+                stash name: "probes-${agent}", includes: "health-${agent}.json,agent-inputs.json,nix-image,docker-daemon"
+                return null
+            }
+        }
+        if (busy && attempt < 2) { return null }
+        if (status != 0) { unstable("Git maintenance on ${agent} exited with ${status}") }
+        if (attempt > 0) { unstash "probes-${agent}" }
+        if (!busy) { probeHealth(agent, attempt == 0 ? '--host' : '--finish-git') }
+        return publishHealth(agent)
+    }
+    return expire ? isolateNode(agent, inspect) : inspect
+}
+
+def probeHealth(String name, String options) {
+    int status = sh(returnStatus: true, script: "python3 scripts/jenkins/runtime/health.py ${options}")
+    if (status != 0) { unstable("Check health report for ${name}") }
+}
+
+def publishHealth(String name) {
+    archiveArtifacts artifacts: "health-${name}.json"
+    return [name: name, signature: readFile('agent-inputs.json').trim(),
+            nix: readFile('nix-image').trim(), daemon: readFile('docker-daemon').trim()]
+}
+
+def compareImages(Map left, Map right) {
+    if (left.signature != right.signature) {
+        unstable("Required Docker image references or IDs differ on ${left.name} and ${right.name}.")
+    }
+    if (left.nix != right.nix) {
+        echo "WARNING: NixOS images differ on ${left.name} and ${right.name}. Check health reports."
+    }
 }
 
 def auditHost(String host, List pool, boolean expire) {
     return {
-        String label = 'linux && (' + pool.join(' || ') + ')'
-        // Let Jenkins allocate one available agent. Only the original node
-        // can claim its own old workspaces, including on the other agents.
-        def first = audit(label, expire, pool)()
-        echo "Host maintenance on ${host}: ${first.name}"
+        // Finish each node's own releases before this host acquires the Git lock.
+        def available = pool
+        if (expire) {
+            def recoveries = [:]
+            for (String name : pool) { recoveries[name] = recoverWorkspaces(name) }
+            def recovered = parallel(recoveries)
+            available = []
+            for (String name : pool) {
+                if (recovered[name] == true) { available << name }
+            }
+            if (!available) { error "No maintenance node available on ${host}" }
+        }
+        def state = [owner: null]
         def peers = [:]
-        for (String name : pool) {
-            if (name != first.name) { peers[name] = audit(name, expire) }
+        for (String name : available) {
+            peers[name] = audit(name, expire, state)
         }
-        if (first.gc == 75) {
-            peers['Retry Git GC'] = { retryMaintenance(label, pool) }
-        } else if (first.gc != 0) {
-            unstable("Git maintenance on ${first.name} exited with ${first.gc}")
-        }
-        def results = peers ? parallel(peers) : [:]
-        for (String name : pool) {
-            if (name == first.name) { continue }
+        def results = parallel(peers)
+        if (!state.owner || !results[state.owner]) { error "Host maintenance unavailable on ${host}" }
+        def first = results[state.owner]
+        echo "Host maintenance on ${host}: ${first.name}"
+        for (String name : available) {
+            if (name == first.name || !results[name]) { continue }
             if (results[name].daemon != first.daemon) {
                 unstable("Docker daemons differ on ${name} and ${first.name}.")
             }
-            if (results[name].signature != first.signature) {
-                unstable("Docker images differ on ${name} and ${first.name}.")
-            }
+            compareImages(first, results[name])
         }
-        return first.signature
+        return first
     }
 }
 
@@ -193,7 +261,7 @@ String run = "GIT_CI_RUN=tgoskits-maintenance-${env.BUILD_NUMBER}"
 timeout(time: 10, unit: 'MINUTES') {
     stage('Fetch audit files') {
         retry(2) {
-            auditNode('linux') {
+            auditNode(agentPool) {
                 sha = fetchAuditFiles()
                 layout = sh(returnStdout: true, script: 'python3 scripts/jenkins/pipeline/layout.py')
                 if (!layout.trim()) { error 'No maintenance hosts configured' }
@@ -207,8 +275,18 @@ withEnv([run, "AUDIT_SHA=${sha}", "GIT_CI_URL=${scm.userRemoteConfigs[0].url}"])
         def fields = line.tokenize(' ')
         hosts[fields[0]] = auditHost(fields[0], fields.tail(), expire)
     }
-    def signatures = parallel(hosts)
-    if (signatures.values().toSet().size() != 1) {
-        unstable('Docker images differ across hosts. Compare their health reports.')
+    def results = parallel(hosts)
+    def first = null
+    def owners = [:]
+    for (String host : hosts.keySet()) {
+        String daemon = results[host].daemon
+        if (daemon) {
+            if (owners.containsKey(daemon)) {
+                unstable("Hosts ${owners[daemon]} and ${host} share a Docker daemon.")
+            }
+            owners[daemon] = host
+        }
+        if (first == null) { first = results[host] }
+        else { compareImages(first, results[host]) }
     }
 }
