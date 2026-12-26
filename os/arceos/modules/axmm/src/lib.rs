@@ -7,7 +7,12 @@
 extern crate log;
 extern crate alloc;
 #[cfg(test)]
+extern crate ax_task as _;
+#[cfg(test)]
 extern crate std;
+
+#[cfg(test)]
+mod test_init;
 
 mod aspace;
 mod backend;
@@ -159,6 +164,8 @@ pub fn new_kernel_aspace() -> MmResult<AddrSpace> {
 
 /// Returns the globally unique kernel address space.
 pub fn kernel_aspace() -> &'static RawSpinLock<AddrSpace> {
+    #[cfg(test)]
+    test_init::ensure_kernel_aspace_for_test();
     &KERNEL_ASPACE
 }
 

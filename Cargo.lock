@@ -1270,6 +1270,7 @@ dependencies = [
  "ax-memory-addr",
  "ax-memory-set",
  "ax-sync",
+ "ax-task",
  "dma-api",
  "log",
  "page-table-generic",
@@ -1469,7 +1470,9 @@ dependencies = [
 name = "ax-task"
 version = "0.9.0"
 dependencies = [
+ "ax-crate-interface",
  "ax-sched",
+ "ax-sync",
  "axpanic",
  "intrusive-collections",
  "loom",

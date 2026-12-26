@@ -23,5 +23,7 @@ dma-api.workspace = true
 page-table-generic = { workspace = true, optional = true }
 thiserror.workspace = true
 
-[dev-dependencies]
+[target.'cfg(not(target_os = "none"))'.dev-dependencies]
 ax-hal = { path = "../axhal", features = ["host-test"] }
+ax-sync = { workspace = true, features = ["host-test"] }
+ax-task = { workspace = true, features = ["host-sync-provider"] }

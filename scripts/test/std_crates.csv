@@ -26,6 +26,7 @@ ax-fs-ng
 ax-io
 axfs-ng-vfs
 ax-graphics
+ax-mm
 ax-memory-set
 ax-task
 ax-sched

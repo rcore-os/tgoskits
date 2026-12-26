@@ -262,11 +262,58 @@ fn linear_physical_interval(area: &MemoryArea<Backend>) -> Option<(i128, i128)> 
     ))
 }
 
+#[cfg(not(test))]
+type PageTableSlot = PageTable;
+
+#[cfg(not(test))]
+const fn new_page_table_slot(pt: PageTable) -> PageTableSlot {
+    pt
+}
+
+#[cfg(test)]
+struct PageTableSlot(Option<PageTable>);
+
+#[cfg(test)]
+fn new_page_table_slot(pt: PageTable) -> PageTableSlot {
+    PageTableSlot(Some(pt))
+}
+
+#[cfg(test)]
+impl PageTableSlot {
+    const fn empty_for_test() -> Self {
+        Self(None)
+    }
+
+    const fn is_empty_for_test(&self) -> bool {
+        self.0.is_none()
+    }
+}
+
+#[cfg(test)]
+impl core::ops::Deref for PageTableSlot {
+    type Target = PageTable;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+            .as_ref()
+            .expect("test address space has no hardware page table")
+    }
+}
+
+#[cfg(test)]
+impl core::ops::DerefMut for PageTableSlot {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0
+            .as_mut()
+            .expect("test address space has no hardware page table")
+    }
+}
+
 /// The virtual memory address space.
 pub struct AddrSpace {
     va_range: VirtAddrRange,
     areas: MemorySet<Backend>,
-    pt: PageTable,
+    pt: PageTableSlot,
     tlb_quarantine: TlbQuarantine,
     /// Physical ranges whose kernel direct-map leaves are not write-back.
     direct_map_records: DirectMapTable,
@@ -315,8 +362,16 @@ impl AddrSpace {
 
     /// Borrows the bounded root-entry sharing capability for this address
     /// space without exposing its page table.
-    #[cfg(feature = "copy")]
+    #[cfg(all(feature = "copy", not(test)))]
     pub const fn root_entry_share(&self) -> RootEntryShare<'_> {
+        RootEntryShare {
+            source: &self.pt,
+            range: self.va_range,
+        }
+    }
+
+    #[cfg(all(feature = "copy", test))]
+    pub fn root_entry_share(&self) -> RootEntryShare<'_> {
         RootEntryShare {
             source: &self.pt,
             range: self.va_range,
@@ -361,12 +416,24 @@ impl AddrSpace {
     /// mapping paths: the whole-leaf attribute switch has to reach the descriptors
     /// of a recorded range. Every other caller inherits the same obligations, and a
     /// mapping installed through this borrow is invisible to that guard.
+    #[cfg(not(test))]
     pub(crate) const fn page_table_mut(&mut self) -> &mut PageTable {
         &mut self.pt
     }
 
+    #[cfg(test)]
+    pub(crate) fn page_table_mut(&mut self) -> &mut PageTable {
+        &mut self.pt
+    }
+
     /// Returns the root physical address of the inner page table.
+    #[cfg(not(test))]
     pub(crate) const fn page_table_root(&self) -> PhysAddr {
+        self.pt.root_paddr()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn page_table_root(&self) -> PhysAddr {
         self.pt.root_paddr()
     }
 
@@ -518,13 +585,32 @@ impl AddrSpace {
 
     /// Creates a new empty address space.
     pub(crate) fn new_empty(base: VirtAddr, size: usize) -> MmResult<Self> {
-        Ok(Self {
-            va_range: VirtAddrRange::from_start_size(base, size),
+        let pt = PageTable::new(PagingAllocator).map_err(|_| MmError::NoMemory)?;
+        Ok(Self::from_parts(
+            VirtAddrRange::from_start_size(base, size),
+            new_page_table_slot(pt),
+        ))
+    }
+
+    fn from_parts(va_range: VirtAddrRange, pt: PageTableSlot) -> Self {
+        Self {
+            va_range,
             areas: MemorySet::new(),
-            pt: PageTable::new(PagingAllocator).map_err(|_| MmError::NoMemory)?,
+            pt,
             tlb_quarantine: TlbQuarantine::new(),
             direct_map_records: DirectMapTable::default(),
-        })
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_empty_kernel_virtual_for_test(base: VirtAddr, size: usize) -> Self {
+        Self {
+            va_range: VirtAddrRange::from_start_size(base, size),
+            areas: MemorySet::new(),
+            pt: PageTableSlot::empty_for_test(),
+            tlb_quarantine: TlbQuarantine::new(),
+            direct_map_records: DirectMapTable::default(),
+        }
     }
 
     /// Rejects a mapping or permission change that would touch a registered
@@ -1019,11 +1105,7 @@ impl AddrSpace {
         // as Linux vunmap_pte_range does. This also accepts the holes left by
         // a failed allocation. The metadata still owns every data frame until
         // the later shootdown acknowledges the entire usable range.
-        if !Backend::KernelVirtualAllocation(allocation).unmap_kernel_virtual_allocation(
-            start,
-            size,
-            &mut self.pt,
-        ) {
+        if !self.detach_kernel_virtual_leaves(allocation, start, size) {
             return Err(MmError::BadState("failed to detach kernel virtual leaves"));
         }
         Ok(VirtAddrRange::from_start_size(mapped_start, mapped_size))
@@ -1039,6 +1121,74 @@ impl AddrSpace {
         if allocation.state() != KernelVirtualAllocationState::Quarantined {
             return Err(MmError::BadState(
                 "kernel virtual allocation was not quarantined",
+            ));
+        }
+        #[cfg(not(test))]
+        {
+            self.unmap_kernel_virtual_area(start, size)
+        }
+        #[cfg(test)]
+        {
+            self.unmap_kernel_virtual_area(start, size, allocation)
+        }
+    }
+
+    #[cfg(not(test))]
+    fn detach_kernel_virtual_leaves(
+        &mut self,
+        allocation: KernelVirtualAllocationBackend,
+        start: VirtAddr,
+        size: usize,
+    ) -> bool {
+        Backend::KernelVirtualAllocation(allocation).unmap_kernel_virtual_allocation(
+            start,
+            size,
+            &mut self.pt,
+        )
+    }
+
+    #[cfg(test)]
+    fn detach_kernel_virtual_leaves(
+        &mut self,
+        _allocation: KernelVirtualAllocationBackend,
+        _start: VirtAddr,
+        _size: usize,
+    ) -> bool {
+        if self.pt.is_empty_for_test() {
+            return true;
+        }
+        unreachable!("test address space has no hardware page table to detach")
+    }
+
+    #[cfg(not(test))]
+    fn unmap_kernel_virtual_area(
+        &mut self,
+        start: VirtAddr,
+        size: usize,
+    ) -> MmResult<MemoryArea<Backend>> {
+        let mut gather = TlbGather::new();
+        self.areas
+            .unmap_exact(start, size, &mut gather, &mut self.pt)
+            .map_err(Into::into)
+    }
+
+    #[cfg(test)]
+    fn unmap_kernel_virtual_area(
+        &mut self,
+        start: VirtAddr,
+        size: usize,
+        allocation: KernelVirtualAllocationBackend,
+    ) -> MmResult<MemoryArea<Backend>> {
+        if self.pt.is_empty_for_test() {
+            // Remove the exact area from `MemorySet` and return a clone holding the
+            // final `Arc<KernelVirtualFrameSet>` reference so the caller releases
+            // backing frames after dropping the `kernel_aspace()` lock.
+            self.areas.unmap_metadata(start, size)?;
+            return Ok(MemoryArea::new(
+                start,
+                size,
+                MappingFlags::empty(),
+                Backend::KernelVirtualAllocation(allocation),
             ));
         }
         let mut gather = TlbGather::new();
@@ -1261,18 +1411,48 @@ impl AddrSpace {
     }
 }
 
+impl AddrSpace {
+    fn page_table_root_if_present(&self) -> Option<PhysAddr> {
+        #[cfg(test)]
+        if self.pt.is_empty_for_test() {
+            return None;
+        }
+        Some(self.pt.root_paddr())
+    }
+
+    fn clear_without_page_table(&mut self) -> bool {
+        #[cfg(test)]
+        if self.pt.is_empty_for_test() {
+            let ranges: Vec<_> = self
+                .areas
+                .iter()
+                .map(|area| (area.start(), area.size()))
+                .collect();
+            for (start, size) in ranges {
+                let _ = self.areas.unmap_metadata(start, size);
+            }
+            return true;
+        }
+        false
+    }
+}
+
 impl fmt::Debug for AddrSpace {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.debug_struct("AddrSpace")
-            .field("va_range", &self.va_range)
-            .field("page_table_root", &self.pt.root_paddr())
-            .field("areas", &self.areas)
-            .finish()
+        let mut s = f.debug_struct("AddrSpace");
+        s.field("va_range", &self.va_range);
+        if let Some(root) = self.page_table_root_if_present() {
+            s.field("page_table_root", &root);
+        }
+        s.field("areas", &self.areas).finish()
     }
 }
 
 impl Drop for AddrSpace {
     fn drop(&mut self) {
+        if self.clear_without_page_table() {
+            return;
+        }
         if let Err(error) = self.clear() {
             error!(
                 "address-space teardown retained quarantined TLB resources: root={:#x}, \

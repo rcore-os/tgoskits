@@ -1,11 +1,15 @@
 //! Scheduler capabilities consumed by the runtime lock provider.
 //!
-//! This module is public only because the provider lives in `ax-runtime`.
-//! Lock algorithms and OS consumers must use [`super::api`] instead. These
-//! exports retain the task scheduler as the sole owner of PI waiter nodes,
-//! donation chains, and park/wake handshakes. Lockdep state is consumed
-//! directly by the task-owned algorithms and is not a provider surface.
+//! This module is public only because the production provider lives in
+//! `ax-runtime`, with an opt-in non-bare-metal `host-sync-provider` adapter
+//! for host tests. Lock algorithms and OS consumers must use [`super::api`]
+//! instead. These exports retain the task scheduler as the sole owner of PI
+//! waiter nodes, donation chains, and park/wake handshakes. Lockdep state is
+//! consumed directly by the task-owned algorithms and is not a provider
+//! surface.
 mod context;
+#[cfg(all(feature = "host-sync-provider", not(target_os = "none")))]
+mod host_provider;
 mod lockdep;
 mod mutex;
 mod spin;

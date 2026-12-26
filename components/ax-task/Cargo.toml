@@ -15,6 +15,7 @@ current-thread-exit-hook = []
 host-test = ["smp"]
 lockdep = ["dep:axpanic"]
 smp = []
+host-sync-provider = ["dep:ax-sync", "host-test", "dep:ax-crate-interface"]
 
 [dependencies]
 ax-sched.workspace = true
@@ -22,6 +23,10 @@ intrusive-collections = { version = "0.9.7", default-features = false, features 
 axpanic = { workspace = true, optional = true }
 thiserror.workspace = true
 trait-ffi.workspace = true
+
+[target.'cfg(not(target_os = "none"))'.dependencies]
+ax-crate-interface = { workspace = true, optional = true }
+ax-sync = { workspace = true, optional = true }
 
 [target.'cfg(target_arch = "riscv64")'.dependencies]
 sbi-rt = { workspace = true, features = ["legacy"] }
