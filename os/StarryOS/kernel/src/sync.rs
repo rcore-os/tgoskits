@@ -86,3 +86,27 @@ pub(crate) fn try_push_irq_vec<T>(queue: &RawSpinLock<Vec<T>>, value: T) -> Resu
         return Ok(());
     }
 }
+
+/// Acquires a sleepable PI [`Mutex`] on behalf of a Starry user task.
+///
+/// Non-blocking callers fail immediately with [`crate::StarryError::WouldBlock`].
+/// Blocking callers wait interruptibly with the same pending-interruption
+/// condition as [`crate::task::future::block_on_user`], consuming the pending
+/// interruption only when cancellation wins over lock handoff.
+#[track_caller]
+pub(crate) fn lock_mutex_for_user<'a, T: ?Sized>(
+    mutex: &'a Mutex<T>,
+    task: &crate::task::UserTaskRef,
+    nonblocking: bool,
+) -> crate::StarryResult<MutexGuard<'a, T>> {
+    if let Some(guard) = mutex.try_lock() {
+        return Ok(guard);
+    }
+    if nonblocking {
+        return Err(crate::StarryError::WouldBlock);
+    }
+    mutex.lock_interruptible(|| task.interrupted()).map_err(|_| {
+        let _ = task.take_interrupt();
+        crate::StarryError::Interrupted
+    })
+}

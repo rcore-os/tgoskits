@@ -9,7 +9,7 @@ mod driver;
 mod node;
 mod registry;
 
-pub use self::driver::{DeviceDriver, DeviceOpenAction};
+pub use self::driver::{DeviceDriver, DeviceOpenAction, StreamWrite};
 pub(crate) use self::{
     node::DeviceNode,
     registry::{

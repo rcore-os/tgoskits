@@ -23,6 +23,7 @@ use core::{
 use ax_driver::serial::SerialDevice;
 pub use ax_driver::serial::SerialDeviceInfo;
 use ax_lazyinit::OnceLock;
+use ax_sync::{Mutex as SleepMutex, MutexGuard as SleepMutexGuard};
 use axpoll::IoEvents;
 use axpoll_set::PollSet;
 use rdif_serial::UartRegisterGate;
@@ -87,8 +88,12 @@ impl RuntimeLifecycle {
         self.0.load(Ordering::Acquire) == RUNTIME_STARTED
     }
 
+    fn is_available(&self) -> bool {
+        self.0.load(Ordering::Acquire) != RUNTIME_FAILED_CLOSED
+    }
+
     fn ensure_available(&self) -> RuntimeResult {
-        (self.0.load(Ordering::Acquire) != RUNTIME_FAILED_CLOSED)
+        self.is_available()
             .then_some(())
             .ok_or(RuntimeError::ConsoleFailedClosed)
     }
@@ -259,9 +264,11 @@ struct RuntimeShared {
     rx_progress: WaitQueue,
     console_progress: WaitQueue,
     tx_progress: WaitQueue,
-    tty_output_lock: Mutex<()>,
+    tty_output_lock: SleepMutex<()>,
+    tty_output_contended: AtomicBool,
     log_barriers: AtomicUsize,
     lifecycle: RuntimeLifecycle,
+    faulted: AtomicBool,
     startup_baudrate: AtomicU32,
     irq_handle: OnceLock<ax_hal::irq::IrqHandle>,
 }
@@ -351,6 +358,7 @@ impl RuntimeShared {
     }
 
     fn fail_closed(&self) {
+        self.faulted.store(true, Ordering::Release);
         self.lifecycle.fail_closed();
         self.disable_irq();
         // `FailedClosed` is not merely an API state. Terminally claim the
@@ -369,6 +377,12 @@ impl RuntimeShared {
         self.rx_progress.notify_all();
         self.console_progress.notify_all();
         self.tx_progress.notify_all();
+        // SAFETY: failed-closed state has been published and no PollSet lock is held.
+        unsafe {
+            self.rx_source.wake_all(IoEvents::ERR | IoEvents::HUP);
+            self.tx_source
+                .wake_all(IoEvents::OUT | IoEvents::ERR | IoEvents::HUP);
+        }
     }
 
     fn publish_tx_space(&self) {
@@ -835,6 +849,70 @@ impl Drop for SerialLogSubscription {
     }
 }
 
+const SERIAL_TX_WINDOW_BYTES: usize = 4 * ingress::TX_FRAME_BYTES;
+
+/// Bounded non-allocating transmit window staged inside [`SerialTaskOutput`]'s
+/// producer synchronization domain and committed atomically to [`TxIngress`].
+pub struct SerialTxWindow {
+    buf: [u8; SERIAL_TX_WINDOW_BYTES],
+    cap: usize,
+    len: usize,
+}
+
+impl SerialTxWindow {
+    fn new(cap: usize) -> Self {
+        Self {
+            buf: [0; SERIAL_TX_WINDOW_BYTES],
+            cap: cap.min(SERIAL_TX_WINDOW_BYTES),
+            len: 0,
+        }
+    }
+
+    /// Remaining byte capacity guaranteed to commit atomically on window exit.
+    pub fn room(&self) -> usize {
+        self.cap - self.len
+    }
+
+    /// Appends `bytes` within [`Self::room`].
+    ///
+    /// # Panics
+    /// Panics if `bytes.len() > self.room()`.
+    pub fn append_exact(&mut self, bytes: &[u8]) {
+        assert!(
+            bytes.len() <= self.room(),
+            "SerialTxWindow::append_exact exceeded reserved room"
+        );
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+struct TtyOutputGuard<'a> {
+    shared: &'a RuntimeShared,
+    guard: Option<SleepMutexGuard<'a, ()>>,
+    always_wake: bool,
+}
+
+impl Drop for TtyOutputGuard<'_> {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        let wake = self.always_wake
+            || self
+                .shared
+                .tty_output_contended
+                .swap(false, Ordering::SeqCst);
+        if wake && self.shared.ingress.write_room() > 0 {
+            // SAFETY: `tty_output_lock` has been released and queue room is
+            // visible before waking task-context TX waiters.
+            unsafe { self.shared.tx_source.wake(IoEvents::OUT) };
+        }
+    }
+}
+
 /// Cloneable task-context output capability for one runtime UART.
 #[derive(Clone)]
 pub struct SerialTaskOutput {
@@ -842,6 +920,95 @@ pub struct SerialTaskOutput {
 }
 
 impl SerialTaskOutput {
+    fn lock_tty_output(&self) -> TtyOutputGuard<'_> {
+        let guard = self.shared.tty_output_lock.lock();
+        TtyOutputGuard {
+            shared: &self.shared,
+            guard: Some(guard),
+            always_wake: true,
+        }
+    }
+
+    fn try_lock_tty_output(&self) -> Option<TtyOutputGuard<'_>> {
+        if let Some(guard) = self.shared.tty_output_lock.try_lock() {
+            return Some(TtyOutputGuard {
+                shared: &self.shared,
+                guard: Some(guard),
+                always_wake: false,
+            });
+        }
+        // Publish contention before a final retry so a holder releasing
+        // `tty_output_lock` concurrently cannot miss waking `tx_source`.
+        self.shared
+            .tty_output_contended
+            .store(true, Ordering::SeqCst);
+        self.shared
+            .tty_output_lock
+            .try_lock()
+            .map(|guard| TtyOutputGuard {
+                shared: &self.shared,
+                guard: Some(guard),
+                always_wake: false,
+            })
+    }
+
+    /// Returns whether this UART runtime has faulted or failed closed.
+    pub fn is_faulted(&self) -> bool {
+        self.shared.faulted.load(Ordering::Acquire) || !self.shared.lifecycle.is_available()
+    }
+
+    /// Returns an advisory snapshot of immediately available transmit capacity
+    /// in bytes (`0` while stopped, faulted, or while another task owns the
+    /// exclusive output lock).
+    pub fn write_room(&self) -> usize {
+        if !self.shared.started() || self.shared.tty_output_lock.is_locked() {
+            return 0;
+        }
+        self.shared.ingress.write_room()
+    }
+
+    /// Runs `f` with a bounded non-allocating [`SerialTxWindow`] inside the
+    /// producer synchronization domain and atomically commits any appended
+    /// bytes into [`TxIngress`].
+    ///
+    /// - Validates port liveness first, so zero-length probes still observe
+    ///   stopped / failed-closed faults without waiting.
+    /// - If another task holds `tty_output_lock` (e.g. `reconfigure`,
+    ///   `wait_idle`, or shared console output), exposes a zero-capacity window
+    ///   and arms a wake on lock release so callers can cleanly back off with
+    ///   `WouldBlock` while empty probes still succeed.
+    /// - Never splits an appended payload across partial ring reservations.
+    pub fn try_with_tx_window<R>(
+        &self,
+        f: impl FnOnce(&mut SerialTxWindow) -> R,
+    ) -> RuntimeResult<R> {
+        if self.is_faulted() {
+            return Err(RuntimeError::ConsoleFailedClosed);
+        }
+        self.shared.ensure_started()?;
+        let guard = self.try_lock_tty_output();
+        let cap = if guard.is_some() {
+            self.shared.ingress.write_room().min(SERIAL_TX_WINDOW_BYTES)
+        } else {
+            0
+        };
+        let mut window = SerialTxWindow::new(cap);
+        let result = f(&mut window);
+        if !window.as_slice().is_empty()
+            && !self
+                .shared
+                .ingress
+                .try_write_exact(window.as_slice(), || self.shared.bridge.notify())
+        {
+            if self.is_faulted() {
+                return Err(RuntimeError::ConsoleFailedClosed);
+            }
+            self.shared.ensure_started()?;
+            return Err(RuntimeError::WouldBlock);
+        }
+        Ok(result)
+    }
+
     /// Attempts to submit raw bytes without blocking.
     ///
     /// Returns the number of bytes accepted, which may be less than
@@ -849,7 +1016,7 @@ impl SerialTaskOutput {
     /// no capacity. No CR/LF translation is performed. Returns an error if the
     /// runtime has stopped or failed closed.
     pub fn try_write(&self, bytes: &[u8]) -> RuntimeResult<usize> {
-        let Some(_output) = self.shared.tty_output_lock.try_lock() else {
+        let Some(_output) = self.try_lock_tty_output() else {
             return Err(RuntimeError::WouldBlock);
         };
         SerialTxSender {
@@ -863,7 +1030,7 @@ impl SerialTaskOutput {
     ///
     /// Returns the number of bytes accepted or an error if the runtime stops.
     pub fn write_all(&self, bytes: &[u8]) -> RuntimeResult<usize> {
-        let _output = self.shared.tty_output_lock.lock();
+        let _output = self.lock_tty_output();
         SerialTxSender {
             shared: self.shared.clone(),
         }
@@ -876,7 +1043,7 @@ impl SerialTaskOutput {
     /// Returns the number of input bytes consumed, or an error if the runtime
     /// stops.
     pub fn write_text_all(&self, bytes: &[u8]) -> RuntimeResult<usize> {
-        let _output = self.shared.tty_output_lock.lock();
+        let _output = self.lock_tty_output();
         SerialTxSender {
             shared: self.shared.clone(),
         }
@@ -888,7 +1055,7 @@ impl SerialTaskOutput {
     ///
     /// Returns `fmt::Error` if the runtime stops while the text is written.
     pub fn write_fmt(&self, args: fmt::Arguments<'_>) -> fmt::Result {
-        let _output = self.shared.tty_output_lock.lock();
+        let _output = self.lock_tty_output();
         let mut writer = ActiveConsoleWriter {
             sender: SerialTxSender {
                 shared: self.shared.clone(),
@@ -905,7 +1072,7 @@ impl SerialTaskOutput {
     ///
     /// Returns an error if the runtime is stopped or failed closed.
     pub fn wait_idle(&self) -> RuntimeResult {
-        let _output = self.shared.tty_output_lock.lock();
+        let _output = self.lock_tty_output();
         SerialOutputBarrier::new(self.shared.clone()).wait_idle()
     }
 
@@ -915,7 +1082,7 @@ impl SerialTaskOutput {
     /// Returns `OperationNotSupported` if the driver cannot discard transmit
     /// state, or a runtime error if the port is stopped or failed closed.
     pub fn discard_pending(&self) -> RuntimeResult {
-        let _output = self.shared.tty_output_lock.lock();
+        let _output = self.lock_tty_output();
         self.shared.ensure_started()?;
         self.shared
             .control
@@ -935,7 +1102,7 @@ impl SerialTaskOutput {
         drain: bool,
         publish: impl FnOnce(),
     ) -> RuntimeResult {
-        let _output = self.shared.tty_output_lock.lock();
+        let _output = self.lock_tty_output();
         let barrier = SerialOutputBarrier::new(self.shared.clone());
         if drain {
             barrier.wait_idle()?;
@@ -1159,9 +1326,11 @@ fn build_runtime(
         rx_progress: WaitQueue::new(),
         console_progress: WaitQueue::new(),
         tx_progress: WaitQueue::new(),
-        tty_output_lock: Mutex::new(()),
+        tty_output_lock: SleepMutex::new(()),
+        tty_output_contended: AtomicBool::new(false),
         log_barriers: AtomicUsize::new(0),
         lifecycle: RuntimeLifecycle::new(),
+        faulted: AtomicBool::new(false),
         startup_baudrate: AtomicU32::new(0),
         irq_handle: OnceLock::new(),
     });

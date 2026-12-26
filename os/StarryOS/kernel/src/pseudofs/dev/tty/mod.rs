@@ -4,6 +4,8 @@ mod pty;
 mod serial;
 mod terminal;
 mod usb_serial;
+#[cfg(all(test, not(axtest)))]
+mod contract_tests;
 
 use alloc::{
     format,
@@ -23,7 +25,10 @@ use starry_signal::{SignalInfo, Signo};
 pub(crate) use self::pts::{DevPtsOptions, PtsInstance};
 use self::terminal::{
     Terminal, WindowSize,
-    ldisc::{LineDiscipline, ProcessMode, TtyConfig, TtyRead, TtyWrite, write_output_bytes},
+    ldisc::{
+        LineDiscipline, ProcessMode, TtyConfig, TtyRead, TtyWrite, output_newline_bytes,
+        write_tty_output,
+    },
     termios::{Termios, Termios2},
 };
 pub use self::{
@@ -34,9 +39,9 @@ pub use self::{
 };
 use crate::{
     StarryError, StarryResult,
-    device::DeviceDriver,
+    device::{DeviceDriver, StreamWrite},
     mm::{VmMutPtr, VmPtr},
-    sync::{Mutex, RawSpinLock},
+    sync::{Mutex, MutexGuard, RawSpinLock},
     task::{
         PgidNumber, PidView, Process, current_user_task, send_signal_to_process_group,
         send_signal_to_process_group_ref,
@@ -93,6 +98,7 @@ pub struct Tty<R, W> {
     terminal: Arc<Terminal>,
     ldisc: Mutex<LineDiscipline<R, W>>,
     writer: W,
+    write_lock: Mutex<()>,
     is_ptm: bool,
     origin: TtyOrigin,
     open_count: AtomicUsize,
@@ -109,6 +115,7 @@ impl<R: TtyRead, W: TtyWrite + Clone> Tty<R, W> {
             terminal,
             ldisc,
             writer,
+            write_lock: Mutex::new(()),
             is_ptm,
             origin,
             open_count: AtomicUsize::new(0),
@@ -299,13 +306,8 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
     }
 
     fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
-        if self.is_ptm {
-            self.writer.write(buf);
-        } else {
-            let term = self.terminal.load_termios();
-            write_output_bytes(&self.writer, term.as_ref(), buf);
-        }
-        Ok(buf.len())
+        let term = (!self.is_ptm).then(|| self.terminal.load_termios());
+        write_tty_output(&self.writer, term.as_deref(), buf).map_err(VfsError::from)
     }
 
     fn ioctl(&self, current: &crate::task::UserTaskRef, cmd: u32, arg: usize) -> VfsResult<usize> {
@@ -407,16 +409,35 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                     self.writer.drain()?;
                     return Err(StarryError::Unsupported);
                 }
-                TCFLSH => match arg {
-                    TCIFLUSH => self.ldisc.lock().drain_input()?,
-                    TCOFLUSH => self.ldisc.lock().discard_output(&self.writer)?,
-                    TCIOFLUSH => {
-                        let mut ldisc = self.ldisc.lock();
-                        ldisc.discard_output(&self.writer)?;
-                        ldisc.drain_input()?;
+                TCFLSH => {
+                    let wake_tx = match arg {
+                        TCIFLUSH => {
+                            self.ldisc.lock().drain_input()?;
+                            false
+                        }
+                        TCOFLUSH => {
+                            // Synchronize pending echo before dropping `ldisc`
+                            // so `writer.discard_output()` runs without holding
+                            // `ldisc` across backend flush or TX wakes.
+                            self.ldisc.lock().discard_pending_echo();
+                            self.writer.discard_output()?;
+                            true
+                        }
+                        TCIOFLUSH => {
+                            self.ldisc.lock().discard_pending_echo();
+                            self.writer.discard_output()?;
+                            self.ldisc.lock().drain_input()?;
+                            true
+                        }
+                        _ => return Err(StarryError::InvalidInput),
+                    };
+                    if wake_tx && let Some(source) = self.writer.tx_poll_source() {
+                        // SAFETY: Neither `ldisc` nor any backend output lock
+                        // is held, satisfying `PollSet::wake`'s re-entrancy
+                        // safety contract.
+                        unsafe { source.wake(IoEvents::OUT) };
                     }
-                    _ => return Err(StarryError::InvalidInput),
-                },
+                }
                 TIOCPKT => {
                     let packet = self.writer.packet_mode().ok_or(StarryError::NotATty)?;
                     let enabled = (arg as *const i32).vm_read(current)?;
@@ -517,6 +538,52 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
     fn flags(&self) -> NodeFlags {
         NodeFlags::NON_CACHEABLE | NodeFlags::STREAM | NodeFlags::READ_ONCE
     }
+
+    fn stream_writer(&self) -> Option<&dyn StreamWrite> {
+        Some(self)
+    }
+}
+
+/// Scoped guard for `Tty::write_lock` that guarantees unlock-then-notify on
+/// every exit path (success, short write, error, or signal interruption).
+struct TtyWriteGuard<'a, R: TtyRead, W: TtyWrite> {
+    tty: &'a Tty<R, W>,
+    guard: Option<MutexGuard<'a, ()>>,
+}
+
+impl<R: TtyRead, W: TtyWrite> Drop for TtyWriteGuard<'_, R, W> {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        self.tty.notify_write_unlocked();
+    }
+}
+
+impl<R: TtyRead, W: TtyWrite> Tty<R, W> {
+    fn notify_write_unlocked(&self) {
+        if self.writer.poll_write()
+            && let Some(source) = self.writer.tx_poll_source()
+        {
+            // `write_lock` has already been released; wake `poll`/`epoll`
+            // observers that saw `!OUT` while another write held the lock.
+            unsafe { source.wake(IoEvents::OUT) };
+        }
+    }
+}
+
+impl<R: TtyRead, W: TtyWrite> StreamWrite for Tty<R, W> {
+    fn with_write(
+        &self,
+        task: &crate::task::UserTaskRef,
+        nonblocking: bool,
+        run: &mut dyn FnMut() -> StarryResult<usize>,
+    ) -> StarryResult<usize> {
+        let guard = crate::sync::lock_mutex_for_user(&self.write_lock, task, nonblocking)?;
+        let _session = TtyWriteGuard {
+            tty: self,
+            guard: Some(guard),
+        };
+        run()
+    }
 }
 
 fn apply_termios_update<W: TtyWrite>(
@@ -528,13 +595,25 @@ fn apply_termios_update<W: TtyWrite>(
     let old = terminal.load_termios();
     writer.update_termios(old.as_ref(), termios.as_ref(), drain, &mut || {
         *terminal.termios.lock_irqsave() = termios.clone();
-    })
+    })?;
+    if output_newline_bytes(termios.as_ref()) < output_newline_bytes(old.as_ref()) {
+        writer.notify_output_threshold_relaxed();
+    }
+    Ok(())
 }
 
 impl<R: TtyRead, W: TtyWrite> Pollable for Tty<R, W> {
     fn poll(&self) -> IoEvents {
-        let _ = self.writer.open();
-        let mut events = IoEvents::OUT | self.terminal.job_control.poll();
+        let mut events = self.terminal.job_control.poll();
+        // Match Linux `n_tty_poll()` (`tty_write_room() > 0 && !tty_is_writelocked()`):
+        // suppress `OUT` while a staged write holds `write_lock` so an event loop
+        // polling `POLLOUT` does not busy-spin on `EAGAIN` (for example when a
+        // blocked `OPOST|ONLCR` newline write waits with 1 byte free). Releasing
+        // `write_lock` wakes TX observers via `TtyWriteGuard::drop()`.
+        events.set(
+            IoEvents::OUT,
+            self.writer.poll_write() && !self.write_lock.is_locked(),
+        );
         if self.is_ptm || events.contains(IoEvents::IN) {
             events.set(IoEvents::IN, self.ldisc.lock().poll_read());
         }
@@ -545,6 +624,12 @@ impl<R: TtyRead, W: TtyWrite> Pollable for Tty<R, W> {
         {
             events |= IoEvents::IN | IoEvents::PRI;
         }
+        if self.writer.peer_closed() {
+            events.insert(IoEvents::HUP);
+        }
+        if self.writer.tx_faulted() {
+            events.insert(IoEvents::ERR | IoEvents::HUP);
+        }
         events
     }
 
@@ -553,15 +638,27 @@ impl<R: TtyRead, W: TtyWrite> Pollable for Tty<R, W> {
         sink: &mut dyn axpoll::SharedRegistrationSink,
         events: IoEvents,
     ) {
-        let _ = self.writer.open();
         if !self.is_ptm {
+            // SAFETY: Caller upholds `Pollable::register_shared`'s task/deferred-context
+            // precondition; no TTY lock is held across registration.
             unsafe { self.terminal.job_control.register_shared(sink, events) };
         }
-        let read_events = events & (IoEvents::IN | IoEvents::PRI);
-        if !read_events.is_empty() {
+        let rx_events = events & (IoEvents::IN | IoEvents::PRI | IoEvents::HUP | IoEvents::ERR);
+        if !rx_events.is_empty() {
             let source = self.ldisc.lock().rx_poll_source();
-            // The line discipline owns this source for the full registration.
-            unsafe { sink.register_shared(&source, read_events) };
+            // SAFETY: Caller upholds task/deferred-context registration; `ldisc` lock
+            // has been released, `source` is an `Arc<PollSet>` owned by the TTY reader,
+            // and readiness is recomputed by `Tty::poll()` after wakeup.
+            unsafe { sink.register_shared(&source, rx_events | IoEvents::HUP | IoEvents::ERR) };
+        }
+        let tx_events = events & (IoEvents::OUT | IoEvents::HUP | IoEvents::ERR);
+        if !tx_events.is_empty()
+            && let Some(source) = self.writer.tx_poll_source()
+        {
+            // SAFETY: Caller upholds task/deferred-context registration; no TTY lock is
+            // held, `source` is an `Arc<PollSet>` owned by the TTY writer, and readiness
+            // is recomputed by `Tty::poll()` after wakeup.
+            unsafe { sink.register_shared(&source, tx_events | IoEvents::HUP | IoEvents::ERR) };
         }
     }
 
@@ -570,19 +667,38 @@ impl<R: TtyRead, W: TtyWrite> Pollable for Tty<R, W> {
         sink: &mut dyn axpoll::ExclusiveRegistrationSink,
         events: IoEvents,
     ) {
-        let _ = self.writer.open();
         if !self.is_ptm {
+            // SAFETY: Caller upholds `Pollable::register_exclusive`'s task/deferred-context
+            // precondition; no TTY lock is held across registration.
             unsafe {
                 self.terminal
                     .job_control
                     .register_shared(sink.as_shared(), events)
             };
         }
-        let read_events = events & (IoEvents::IN | IoEvents::PRI);
-        if !read_events.is_empty() {
+        let rx_events = events & (IoEvents::IN | IoEvents::PRI | IoEvents::HUP | IoEvents::ERR);
+        if !rx_events.is_empty() {
             let source = self.ldisc.lock().rx_poll_source();
-            // The line discipline owns this source for the full registration.
-            unsafe { sink.register_exclusive(&source, read_events) };
+            // SAFETY: Caller upholds task/deferred-context registration; `ldisc` lock
+            // has been released, `source` is an `Arc<PollSet>` owned by the TTY reader,
+            // and readiness is recomputed by `Tty::poll()` after wakeup.
+            unsafe { sink.register_exclusive(&source, rx_events | IoEvents::HUP | IoEvents::ERR) };
+        }
+        let tx_events = events & (IoEvents::OUT | IoEvents::HUP | IoEvents::ERR);
+        if !tx_events.is_empty()
+            && let Some(source) = self.writer.tx_poll_source()
+        {
+            // Register TX waiters non-exclusively (matching Linux `n_tty_write`'s
+            // shared `write_wait` queue) so a wake is never lost if one woken
+            // waiter needs 2 bytes under `OPOST|ONLCR` or is cancelled by signal.
+            //
+            // SAFETY: Caller upholds task/deferred-context registration; no TTY lock is
+            // held, `source` is an `Arc<PollSet>` owned by the TTY writer, and readiness
+            // is recomputed by `Tty::poll()` after wakeup.
+            unsafe {
+                sink.as_shared()
+                    .register_shared(&source, tx_events | IoEvents::HUP | IoEvents::ERR)
+            };
         }
     }
 }
@@ -645,7 +761,20 @@ mod tests {
     }
 
     impl TtyWrite for TermiosOrderWriter {
-        fn write(&self, _buf: &[u8]) {}
+        fn with_tx<R>(
+            &self,
+            f: impl FnOnce(&mut dyn super::terminal::ldisc::TxWindow) -> R,
+        ) -> StarryResult<R> {
+            struct SinkWindow;
+            impl super::terminal::ldisc::TxWindow for SinkWindow {
+                fn room(&self) -> usize {
+                    usize::MAX
+                }
+                fn append_exact(&mut self, _bytes: &[u8]) {}
+            }
+            let mut win = SinkWindow;
+            Ok(f(&mut win))
+        }
 
         fn drain(&self) -> StarryResult<()> {
             self.events

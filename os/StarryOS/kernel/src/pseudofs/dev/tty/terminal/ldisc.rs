@@ -67,6 +67,39 @@ pub trait TtyRead: Send + Sync + 'static {
         false
     }
 }
+/// Bounded non-blocking transmit window held inside a TTY backend's producer
+/// critical section.
+///
+/// The backend reserves up to [`Self::room`] bytes in its ordered output queue
+/// before invoking the line-discipline closure. [`Self::append_exact`] must
+/// accept every slice within the remaining room without allocating, waiting on
+/// hardware or user locks, or triggering re-entrant wakes.
+pub trait TxWindow {
+    /// Remaining byte capacity guaranteed to be accepted by
+    /// [`Self::append_exact`] during this transaction.
+    fn room(&self) -> usize;
+
+    /// Appends `bytes` into the reserved output window.
+    ///
+    /// # Panics
+    /// Panics if `bytes.len() > self.room()`.
+    fn append_exact(&mut self, bytes: &[u8]);
+}
+
+/// Backend output contract shared by PTY, hardware serial, and USB serial TTYs.
+///
+/// # Commit point and lock ordering
+/// - User writes are serialized per endpoint by [`crate::device::StreamWrite`]
+///   (`Tty::write_lock`) outside all backend locks. Backends, TX workers, echo,
+///   input readers, flush, termios updates, and close must never wait on the
+///   user write lock.
+/// - Asynchronous backends (PTY, UART, USB serial) treat acceptance into their
+///   ordered output queue inside [`Self::with_tx`] as the user-visible commit
+///   point. Subsequent hardware faults are reported through [`Self::tx_faulted`],
+///   later writes, and [`Self::drain`] without rolling back returned input counts.
+/// - Readiness snapshots ([`Self::poll_write`], [`Self::tx_faulted`],
+///   [`Self::peer_closed`]) are advisory for `poll`/`epoll`; actual writes
+///   always re-validate state inside [`Self::with_tx`].
 pub trait TtyWrite: Send + Sync + 'static {
     fn open(&self) -> StarryResult<()> {
         Ok(())
@@ -85,11 +118,74 @@ pub trait TtyWrite: Send + Sync + 'static {
     /// peer reader can be woken for POLLHUP/EOF. Default: no-op.
     fn close(&self) {}
 
-    fn write(&self, buf: &[u8]);
+    /// Enters the backend's non-blocking producer critical section with a
+    /// bounded [`TxWindow`].
+    ///
+    /// Implementations must:
+    /// - Validate terminal / faulted state before exposing room (even if `f`
+    ///   appends zero bytes, so empty writes observe `EIO` / hardware faults).
+    /// - Never allocate, block on hardware I/O or `Tty::write_lock`, or invoke
+    ///   re-entrant wakes while holding producer locks.
+    /// - Commit appended bytes atomically in FIFO order and notify consumers
+    ///   only after releasing producer locks.
+    fn with_tx<R>(&self, f: impl FnOnce(&mut dyn TxWindow) -> R) -> StarryResult<R>
+    where
+        Self: Sized;
 
-    fn try_write(&self, buf: &[u8]) -> usize {
-        self.write(buf);
-        buf.len()
+    /// Best-effort, non-blocking kernel-internal output (used by line
+    /// discipline echo). Thin adapter over [`Self::with_tx`] that submits
+    /// already-encoded echo bytes without re-running output translation.
+    fn try_write(&self, buf: &[u8]) -> usize
+    where
+        Self: Sized,
+    {
+        if buf.is_empty() {
+            return 0;
+        }
+        self.with_tx(|window| {
+            let take = buf.len().min(window.room());
+            if take > 0 {
+                window.append_exact(&buf[..take]);
+            }
+            take
+        })
+        .unwrap_or(0)
+    }
+
+    /// Returns whether the output path can accept at least one ordinary byte
+    /// (Linux `tty_write_room() > 0`), or preserves PTY slave hangup
+    /// compatibility where `POLLOUT | POLLHUP` is reported after master close.
+    fn poll_write(&self) -> bool {
+        true
+    }
+
+    /// Poll source notified whenever output buffer space is released (including
+    /// `1 -> 2` transitions needed by `OPOST | ONLCR` newline writers), output
+    /// is flushed, reconfigure resumes, `termios` relaxes newline width,
+    /// `Tty::write_lock` unlocks, or a terminal close/fault occurs.
+    fn tx_poll_source(&self) -> Option<Arc<PollSet>> {
+        None
+    }
+
+    /// Returns whether the peer end of this terminal has closed (Linux
+    /// `TTY_OTHER_CLOSED`), so `Tty::poll()` reports `IoEvents::HUP`.
+    fn peer_closed(&self) -> bool {
+        false
+    }
+
+    /// Returns whether the transmit backend has entered a faulted/stopped
+    /// terminal state, so `Tty::poll()` reports `IoEvents::ERR | IoEvents::HUP`.
+    fn tx_faulted(&self) -> bool {
+        false
+    }
+
+    /// Notifies TX waiters after a `termios` update lowers the atomic newline
+    /// byte count (for example disabling `OPOST | ONLCR` from 2 bytes to 1).
+    fn notify_output_threshold_relaxed(&self) {
+        if let Some(source) = self.tx_poll_source() {
+            // SAFETY: called after termios publication released backend locks.
+            unsafe { source.wake(IoEvents::OUT) };
+        }
     }
 
     fn flush_echo_before_input(&self) -> bool {
@@ -152,31 +248,97 @@ pub trait TtyWrite: Send + Sync + 'static {
     }
 }
 
-pub fn write_output_bytes<W: TtyWrite + ?Sized>(writer: &W, term: &Termios2, buf: &[u8]) {
-    if !term.has_oflag(OPOST) || !term.has_oflag(ONLCR) {
-        writer.write(buf);
-        return;
+/// Returns whether `OPOST | ONLCR` (`\n` -> `\r\n`) output translation is active.
+pub(crate) fn onlcr_enabled(term: &Termios2) -> bool {
+    term.has_oflag(OPOST) && term.has_oflag(ONLCR)
+}
+
+/// Returns the byte count required to emit a single `\n` atomically under
+/// `term` (`2` when `OPOST | ONLCR` expands `\n` to `\r\n`, else `1`).
+///
+/// General `POLLOUT` readiness uses positive write room (`> 0`) to match Linux
+/// `n_tty_poll` / `pty_write_room`; this helper is used only to decide whether
+/// a `termios` update may unblock a writer waiting for `\r\n` room.
+pub(crate) fn output_newline_bytes(term: &Termios2) -> usize {
+    if onlcr_enabled(term) { 2 } else { 1 }
+}
+
+/// Translates the longest prefix of `buf` whose output fits in `max_out` bytes
+/// without splitting `\r\n`, emitting contiguous slices to `emit` and
+/// returning the exact number of consumed input bytes.
+pub(crate) fn translate_output_prefix(
+    term: Option<&Termios2>,
+    buf: &[u8],
+    max_out: usize,
+    mut emit: impl FnMut(&[u8]),
+) -> usize {
+    if buf.is_empty() || max_out == 0 {
+        return 0;
+    }
+    if !term.is_some_and(onlcr_enabled) {
+        let n = buf.len().min(max_out);
+        emit(&buf[..n]);
+        return n;
     }
 
-    // Collect output with \n -> \r\n translation into a single buffer so the
-    // underlying writer sees exactly one call per write_output_bytes() instead
-    // of one call per newline.  A TUI frame typically contains many cursor-
-    // movement newlines; the per-newline approach forced the UART driver to
-    // acquire/release its lock dozens of times for a single frame and made
-    // terminal emulators render the frame line-by-line (visible flicker).
-    let extra = buf.iter().filter(|&&b| b == b'\n').count();
-    if extra == 0 {
-        writer.write(buf);
-        return;
-    }
-    let mut out = alloc::vec::Vec::with_capacity(buf.len() + extra);
-    for &byte in buf {
-        if byte == b'\n' {
-            out.push(b'\r');
+    let mut used = 0usize;
+    let mut consumed = 0usize;
+    let mut run_start = 0usize;
+    while consumed < buf.len() {
+        if buf[consumed] == b'\n' {
+            if used + 2 > max_out {
+                break;
+            }
+            if run_start < consumed {
+                emit(&buf[run_start..consumed]);
+            }
+            emit(b"\r\n");
+            used += 2;
+            consumed += 1;
+            run_start = consumed;
+        } else {
+            if used + 1 > max_out {
+                break;
+            }
+            used += 1;
+            consumed += 1;
         }
-        out.push(byte);
     }
-    writer.write(&out);
+    if run_start < consumed {
+        emit(&buf[run_start..consumed]);
+    }
+    consumed
+}
+
+/// Translates and commits the longest prefix of `buf` accepted by `writer`'s
+/// bounded non-blocking [`TxWindow`], applying `OPOST | ONLCR` when `term` is
+/// `Some`.
+///
+/// - Empty `buf` still enters [`TtyWrite::with_tx`] once so terminal errors
+///   (`EIO`, hardware fault) are checked without waiting for capacity.
+/// - Non-empty `buf` returns `Ok(consumed)` with `1 <= consumed <= buf.len()`,
+///   or `Err(StarryError::WouldBlock)` when the current window cannot accept
+///   even the first input byte (including `room == 1` when the first byte is
+///   `\n` under `OPOST | ONLCR`).
+pub(crate) fn write_tty_output<W: TtyWrite>(
+    writer: &W,
+    term: Option<&Termios2>,
+    buf: &[u8],
+) -> StarryResult<usize> {
+    if buf.is_empty() {
+        writer.with_tx(|_| ())?;
+        return Ok(0);
+    }
+    let consumed = writer.with_tx(|window| {
+        let room = window.room();
+        translate_output_prefix(term, buf, room, |chunk| {
+            window.append_exact(chunk);
+        })
+    })?;
+    if consumed == 0 {
+        return Err(StarryError::WouldBlock);
+    }
+    Ok(consumed)
 }
 
 struct InputReader<R, W> {
@@ -605,13 +767,12 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         Ok(())
     }
 
-    pub fn discard_output(&self, writer: &W) -> StarryResult<()> {
+    pub fn discard_pending_echo(&self) {
         if let Processor::InterruptDriven(reader) = &self.processor {
             // Synchronize with the input worker so echo generated before this
             // flush is either pending here or already queued in the backend.
             reader.lock().echo.discard_pending();
         }
-        writer.discard_output()
     }
 
     fn sync_termios_update_locked(&mut self, reader: &mut InputReader<R, W>) {
@@ -695,7 +856,15 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
                 } else {
                     0
                 };
-                return Ok(prefix_len + self.buf_rx.pop_slice(&mut buf[prefix_len..]));
+                let consumed = self.buf_rx.pop_slice(&mut buf[prefix_len..]);
+                if consumed > 0 {
+                    // Refill the passive upper buffer immediately after
+                    // consuming payload bytes so freed capacity propagates to
+                    // the underlying reader (and wakes blocked PTY writers)
+                    // without waiting for another read/poll.
+                    reader.poll();
+                }
+                return Ok(prefix_len + consumed);
             }
             // An empty stream has no data header, including at EOF.
             return if reader.closed() {
@@ -753,8 +922,8 @@ mod tests {
     use ringbuf::traits::{Observer, Split};
 
     use super::{
-        BUF_SIZE, EchoQueue, InputReader, LineDiscipline, ProcessMode, ReadBuf, TtyConfig, TtyRead,
-        TtyWrite,
+        BUF_SIZE, EchoQueue, InputReader, LineDiscipline, ProcessMode, ReadBuf, Termios2,
+        TtyConfig, TtyRead, TtyWrite, TxWindow,
     };
     use crate::{StarryResult, pseudofs::dev::tty::terminal::Terminal};
 
@@ -799,9 +968,44 @@ mod tests {
         }
     }
 
+    struct UnlimitedTxWindow {
+        written: usize,
+    }
+
+    impl TxWindow for UnlimitedTxWindow {
+        fn room(&self) -> usize {
+            usize::MAX - self.written
+        }
+
+        fn append_exact(&mut self, bytes: &[u8]) {
+            assert!(bytes.len() <= self.room());
+            self.written += bytes.len();
+        }
+    }
+
+    struct BudgetTxWindow {
+        remaining: usize,
+        written: usize,
+    }
+
+    impl TxWindow for BudgetTxWindow {
+        fn room(&self) -> usize {
+            self.remaining
+        }
+
+        fn append_exact(&mut self, bytes: &[u8]) {
+            assert!(bytes.len() <= self.remaining);
+            self.remaining -= bytes.len();
+            self.written += bytes.len();
+        }
+    }
+
     struct MockWriter;
     impl TtyWrite for MockWriter {
-        fn write(&self, _buf: &[u8]) {}
+        fn with_tx<R>(&self, f: impl FnOnce(&mut dyn TxWindow) -> R) -> StarryResult<R> {
+            let mut win = UnlimitedTxWindow { written: 0 };
+            Ok(f(&mut win))
+        }
     }
 
     struct CountingWriter {
@@ -810,14 +1014,12 @@ mod tests {
     }
 
     impl TtyWrite for CountingWriter {
-        fn write(&self, buf: &[u8]) {
+        fn with_tx<R>(&self, f: impl FnOnce(&mut dyn TxWindow) -> R) -> StarryResult<R> {
             self.calls.fetch_add(1, Ordering::Relaxed);
-            self.bytes.fetch_add(buf.len(), Ordering::Relaxed);
-        }
-
-        fn try_write(&self, buf: &[u8]) -> usize {
-            self.write(buf);
-            buf.len()
+            let mut win = UnlimitedTxWindow { written: 0 };
+            let out = f(&mut win);
+            self.bytes.fetch_add(win.written, Ordering::Relaxed);
+            Ok(out)
         }
     }
 
@@ -827,14 +1029,12 @@ mod tests {
     }
 
     impl TtyWrite for OrderedEchoWriter {
-        fn write(&self, buf: &[u8]) {
+        fn with_tx<R>(&self, f: impl FnOnce(&mut dyn TxWindow) -> R) -> StarryResult<R> {
             self.calls.fetch_add(1, Ordering::Relaxed);
-            self.bytes.fetch_add(buf.len(), Ordering::Relaxed);
-        }
-
-        fn try_write(&self, buf: &[u8]) -> usize {
-            self.write(buf);
-            buf.len()
+            let mut win = UnlimitedTxWindow { written: 0 };
+            let out = f(&mut win);
+            self.bytes.fetch_add(win.written, Ordering::Relaxed);
+            Ok(out)
         }
 
         fn flush_echo_before_input(&self) -> bool {
@@ -849,14 +1049,12 @@ mod tests {
     }
 
     impl TtyWrite for LimitedEchoWriter {
-        fn write(&self, buf: &[u8]) {
+        fn with_tx<R>(&self, f: impl FnOnce(&mut dyn TxWindow) -> R) -> StarryResult<R> {
             self.calls.fetch_add(1, Ordering::Relaxed);
-            self.bytes.fetch_add(buf.len(), Ordering::Relaxed);
-        }
-
-        fn try_write(&self, buf: &[u8]) -> usize {
-            self.write(buf);
-            buf.len()
+            let mut win = UnlimitedTxWindow { written: 0 };
+            let out = f(&mut win);
+            self.bytes.fetch_add(win.written, Ordering::Relaxed);
+            Ok(out)
         }
 
         fn max_sync_echo_bytes(&self) -> usize {
@@ -871,17 +1069,17 @@ mod tests {
     }
 
     impl TtyWrite for BackpressuredWriter {
-        fn write(&self, _buf: &[u8]) {
-            panic!("echo flushing must use non-blocking try_write");
-        }
-
-        fn try_write(&self, buf: &[u8]) -> usize {
+        fn with_tx<R>(&self, f: impl FnOnce(&mut dyn TxWindow) -> R) -> StarryResult<R> {
             self.calls.fetch_add(1, Ordering::Relaxed);
-            let budget = self.budget.load(Ordering::Acquire);
-            let written = buf.len().min(budget);
-            self.budget.fetch_sub(written, Ordering::AcqRel);
-            self.bytes.fetch_add(written, Ordering::Relaxed);
-            written
+            let avail = self.budget.load(Ordering::Acquire);
+            let mut win = BudgetTxWindow {
+                remaining: avail,
+                written: 0,
+            };
+            let out = f(&mut win);
+            self.budget.fetch_sub(win.written, Ordering::AcqRel);
+            self.bytes.fetch_add(win.written, Ordering::Relaxed);
+            Ok(out)
         }
 
         fn flush_echo_before_input(&self) -> bool {
@@ -891,7 +1089,7 @@ mod tests {
 
     struct PanicWriter;
     impl TtyWrite for PanicWriter {
-        fn write(&self, _buf: &[u8]) {
+        fn with_tx<R>(&self, _f: impl FnOnce(&mut dyn TxWindow) -> R) -> StarryResult<R> {
             panic!("canonical input drain must not synchronously write echo bytes");
         }
     }
@@ -1391,5 +1589,154 @@ mod tests {
         unsafe { passive_reg.register(passive_ldisc.input_ready.as_ref(), axpoll::IoEvents::IN) };
         passive_ldisc.on_termios_updated();
         assert!(!passive_flag.0.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn translate_output_prefix_preserves_crlf_atomicity_and_counts_input() {
+        let onlcr = Termios2::default();
+        assert_eq!(super::output_newline_bytes(&onlcr), 2);
+
+        // 1 byte free: ordinary char fits, newline does not split.
+        let mut out = Vec::new();
+        assert_eq!(
+            super::translate_output_prefix(Some(&onlcr), b"\n", 1, |c| out.extend_from_slice(c)),
+            0
+        );
+        assert!(out.is_empty());
+
+        assert_eq!(
+            super::translate_output_prefix(Some(&onlcr), b"a\n", 2, |c| out.extend_from_slice(c)),
+            1
+        );
+        assert_eq!(out, b"a");
+
+        out.clear();
+        assert_eq!(
+            super::translate_output_prefix(Some(&onlcr), b"a\nb", 3, |c| out.extend_from_slice(c)),
+            2
+        );
+        assert_eq!(out, b"a\r\n");
+
+        // Disabled ONLCR passes through 1:1.
+        let raw: Termios2 = bytemuck::Zeroable::zeroed();
+        assert_eq!(super::output_newline_bytes(&raw), 1);
+        out.clear();
+        assert_eq!(
+            super::translate_output_prefix(Some(&raw), b"a\nb", 2, |c| out.extend_from_slice(c)),
+            2
+        );
+        assert_eq!(out, b"a\n");
+    }
+
+    struct TrackingReader {
+        data: Vec<u8>,
+        pos: Arc<AtomicUsize>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl TrackingReader {
+        fn new(data: Vec<u8>, pos: Arc<AtomicUsize>, calls: Arc<AtomicUsize>) -> Self {
+            Self { data, pos, calls }
+        }
+    }
+
+    impl TtyRead for TrackingReader {
+        fn read(&mut self, buf: &mut [u8]) -> usize {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let cur = self.pos.load(Ordering::Acquire);
+            let remaining = &self.data[cur..];
+            let n = remaining.len().min(buf.len());
+            buf[..n].copy_from_slice(&remaining[..n]);
+            self.pos.store(cur + n, Ordering::Release);
+            n
+        }
+
+        fn discard_input(&mut self) -> StarryResult<()> {
+            self.pos.store(self.data.len(), Ordering::Release);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn passive_read_refills_underlying_reader_after_consuming_from_full_buffer() {
+        let payload: Vec<u8> = (0..(BUF_SIZE + 64)).map(|i| (i % 251) as u8).collect();
+        let pos = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut ldisc = LineDiscipline::new(
+            Arc::new(Terminal::default()),
+            TtyConfig {
+                reader: TrackingReader::new(payload.clone(), pos.clone(), calls.clone()),
+                writer: MockWriter,
+                process_mode: ProcessMode::Passive(Arc::new(PollSet::new())),
+            },
+        );
+
+        // Pre-fill upper buf_rx completely; 64 bytes remain in lower reader.
+        assert!(ldisc.poll_read());
+        assert_eq!(pos.load(Ordering::Acquire), BUF_SIZE);
+
+        // A single 16-byte read must return 16 bytes and immediately refill 16
+        // bytes from the underlying reader without waiting for another read/poll.
+        let mut first = [0u8; 16];
+        assert_eq!(ldisc.read(&mut first).unwrap(), 16);
+        assert_eq!(&first, &payload[..16]);
+        assert_eq!(pos.load(Ordering::Acquire), BUF_SIZE + 16);
+
+        let mut received = first.to_vec();
+        let mut chunk = [0u8; 64];
+        while received.len() < payload.len() {
+            let n = ldisc.read(&mut chunk).unwrap();
+            assert!(n > 0);
+            received.extend_from_slice(&chunk[..n]);
+        }
+        assert_eq!(received, payload);
+        assert_eq!(pos.load(Ordering::Acquire), payload.len());
+    }
+
+    #[test]
+    fn passive_read_packet_header_only_skips_refill_and_data_read_has_single_header() {
+        let payload: Vec<u8> = (0..(BUF_SIZE + 64))
+            .map(|i| ((i + 7) % 251) as u8)
+            .collect();
+        let pos = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut ldisc = LineDiscipline::new(
+            Arc::new(Terminal::default()),
+            TtyConfig {
+                reader: TrackingReader::new(payload.clone(), pos.clone(), calls.clone()),
+                writer: MockWriter,
+                process_mode: ProcessMode::Passive(Arc::new(PollSet::new())),
+            },
+        );
+
+        assert!(ldisc.poll_read());
+        assert_eq!(pos.load(Ordering::Acquire), BUF_SIZE);
+        let calls_before_hdr = calls.load(Ordering::Relaxed);
+
+        // 1-byte TIOCPKT read returns only the header with 0 payload consumed
+        // and must NOT trigger a post-pop refill against the lower reader.
+        let mut hdr_only = [0xffu8; 1];
+        assert_eq!(ldisc.read_packet(&mut hdr_only).unwrap(), 1);
+        assert_eq!(hdr_only[0], linux_raw_sys::general::TIOCPKT_DATA as u8);
+        assert_eq!(pos.load(Ordering::Acquire), BUF_SIZE);
+        assert_eq!(calls.load(Ordering::Relaxed), calls_before_hdr);
+
+        // Data-frame read returns one TIOCPKT_DATA header + 16 payload bytes
+        // and immediately refills 16 bytes from the lower reader.
+        let mut frame = [0xffu8; 17];
+        assert_eq!(ldisc.read_packet(&mut frame).unwrap(), 17);
+        assert_eq!(frame[0], linux_raw_sys::general::TIOCPKT_DATA as u8);
+        assert_eq!(&frame[1..], &payload[..16]);
+        assert_eq!(pos.load(Ordering::Acquire), BUF_SIZE + 16);
+
+        let mut received = frame[1..].to_vec();
+        let mut big_frame = [0u8; 65];
+        while received.len() < payload.len() {
+            let n = ldisc.read_packet(&mut big_frame).unwrap();
+            assert!(n >= 2);
+            assert_eq!(big_frame[0], linux_raw_sys::general::TIOCPKT_DATA as u8);
+            received.extend_from_slice(&big_frame[1..n]);
+        }
+        assert_eq!(received, payload);
     }
 }

@@ -13,6 +13,31 @@ pub enum DeviceOpenAction {
     Session(Arc<dyn crate::file::FileLike>),
 }
 
+/// Optional write-session capability for backpressured byte-stream devices.
+///
+/// Implementors (all TTY endpoints) serialize an entire user `write()` —
+/// including staging, chunking, and readiness waits — across all descriptors
+/// targeting the same endpoint, and notify write-readiness observers after
+/// releasing the write lock on every exit path.
+///
+/// Lock ordering: this write session sits outside line-discipline, backend
+/// queue, and hardware I/O locks. Echo, input readers, TX workers, flush,
+/// termios updates, and close must never wait on this user write lock.
+pub trait StreamWrite: Send + Sync {
+    /// Acquires the endpoint's user write lock on behalf of `task` (returning
+    /// `WouldBlock` immediately when `nonblocking` and contended, or
+    /// `Interrupted` if cancelled while waiting), executes `run` once, drops
+    /// the write lock, and notifies TX observers before returning.
+    ///
+    /// If lock acquisition fails, `run` is not called.
+    fn with_write(
+        &self,
+        task: &crate::task::UserTaskRef,
+        nonblocking: bool,
+        run: &mut dyn FnMut() -> crate::StarryResult<usize>,
+    ) -> crate::StarryResult<usize>;
+}
+
 /// Trait for device operations.
 pub trait DeviceDriver: Send + Sync {
     /// Captures an already ACTIVE immutable backing, never a future binding.
@@ -75,6 +100,18 @@ pub trait DeviceDriver: Send + Sync {
     /// Returns the flags for the device node.
     fn flags(&self) -> NodeFlags {
         NodeFlags::empty()
+    }
+
+    /// Returns the per-endpoint byte-stream write session capability when
+    /// `File::write` should stage and chunk writes into this device with
+    /// readiness-driven retry on `WouldBlock`.
+    ///
+    /// Record-oriented and single-shot devices (such as `/dev/kmsg`,
+    /// `/dev/pinmux`, and `NodeFlags::PACKET` devices) keep `None` so user
+    /// writes are never split across multiple backend calls. All TTY endpoints
+    /// (PTY, serial, and USB serial) return `Some(self)`.
+    fn stream_writer(&self) -> Option<&dyn StreamWrite> {
+        None
     }
 
     /// Selects the open file implementation after VFS authorization.
