@@ -124,16 +124,20 @@ pub(super) fn patch_runtime_fdt(
                 format!("Failed to parse host FDT while updating guest FDT: {err:#?}")
             )
         })?;
-    let machine_plic =
+    let aia = vm.config().virtual_aia.is_some();
+    let mut machine_plic =
         vm.config().plic_profile().cloned().ok_or_else(|| {
             crate::AxVmError::invalid_config("RISC-V machine profile has no PLIC")
         })?;
+    if aia {
+        machine_plic.length = 0x5000;
+    }
     let (serial_profile, serial_path, additional_serials, devices, plic_profile) = vm
         .with_planned_device_graph(|graph| {
             let serials = crate::machine::resolved_serial_devices(graph)?;
             let firmware = crate::boot::fdt::device::resolve_fdt_firmware(graph)?;
             let plic_profile =
-                plic_profile_from_contribution(&firmware.specials, &serials, &machine_plic)?;
+                controller_from_contribution(&firmware.specials, &serials, &machine_plic, aia)?;
             let serial = serials
                 .iter()
                 .find(|serial| serial.id() == "console0")
@@ -181,51 +185,68 @@ pub(super) fn patch_runtime_fdt(
             create_chosen: false,
         },
     )?;
+    let guest_fdt = if let Some(file) = vm.config().virtual_aia {
+        super::fdt::install_aia(
+            file.max_id,
+            &guest_fdt,
+            &plic_profile,
+            crate_config,
+            &devices,
+        )?
+    } else {
+        guest_fdt
+    };
     super::fdt::ensure_chosen_from_host(guest_fdt, host_fdt.as_ref())
 }
 
-fn plic_profile_from_contribution(
+fn controller_from_contribution(
     specials: &[crate::boot::fdt::device::ResolvedFdtSpecial],
     serials: &[crate::machine::ResolvedSerialDevice],
     machine: &crate::machine::GuestPlicProfile,
+    aia: bool,
 ) -> AxVmResult<crate::machine::GuestPlicProfile> {
     use crate::boot::fdt::device::ResolvedFdtSpecialKind;
 
     let mut controllers = specials
         .iter()
         .filter(|special| matches!(special.kind, ResolvedFdtSpecialKind::InterruptController(_)));
-    let controller = controllers
-        .next()
-        .ok_or_else(|| crate::AxVmError::invalid_config("RISC-V FDT has no PLIC contribution"))?;
+    let controller = controllers.next().ok_or_else(|| {
+        crate::AxVmError::invalid_config("RISC-V FDT has no interrupt controller contribution")
+    })?;
     if controllers.next().is_some() {
         return Err(crate::AxVmError::unsupported(
             "resolve RISC-V FDT topology",
             "multiple interrupt-controller contributions are not supported",
         ));
     }
+    let (name, compatible) = if aia {
+        ("aplic", "riscv,aplic")
+    } else {
+        ("plic", "riscv,plic0")
+    };
     if controller.kind
         != ResolvedFdtSpecialKind::InterruptController(axdevice_base::InterruptControllerId::new(0))
-        || controller.node_name != "plic"
+        || controller.node_name != name
         || controller.compatible.len() != 1
         || controller
             .compatible
             .first()
-            .is_none_or(|compatible| compatible != "riscv,plic0")
+            .is_none_or(|value| value != compatible)
         || !controller.interrupts.is_empty()
         || !controller.properties.is_empty()
     {
         return Err(crate::AxVmError::invalid_config(
-            "RISC-V FDT PLIC identity differs from the runtime controller",
+            "RISC-V FDT interrupt controller identity differs from the runtime controller",
         ));
     }
     let [(base, length)] = controller.registers.as_slice() else {
         return Err(crate::AxVmError::invalid_config(
-            "RISC-V FDT PLIC contribution must resolve one MMIO window",
+            "RISC-V FDT interrupt controller contribution must resolve one MMIO window",
         ));
     };
     if (*base, *length) != (machine.base as u64, machine.length as u64) {
         return Err(crate::AxVmError::invalid_config(
-            "RISC-V FDT PLIC resources differ from the machine profile",
+            "RISC-V FDT interrupt controller resources differ from the machine profile",
         ));
     }
     let consoles = specials

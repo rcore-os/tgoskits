@@ -1,0 +1,12 @@
+[package]
+name = "riscv_vaplic"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "RISC-V virtual APLIC MSI domain for hypervisors"
+
+[dependencies]
+riscv-aia-driver.workspace = true
+axdevice_base.workspace = true
+ax-sync = { workspace = true, features = ["spin", "context"] }

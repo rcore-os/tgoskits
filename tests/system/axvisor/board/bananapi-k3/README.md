@@ -1,6 +1,6 @@
-# K3 双客户机启动与物理直通测试
+# K3 双客户机启动、虚拟 AIA 与物理直通测试
 
-`smoke` 在 BananaPi-K3 上启动 Linux 和 Starry 两个虚拟化客户机，验证串口交互和双 vCPU 启动，再切回 Linux 确认其仍能响应。`passthrough/gmac` 和 `passthrough/ufs` 分别验证网卡和存储直通。三个用例通过 `cargo xtask axvisor test board` 手动执行，不注册到 CI。
+`smoke` 在 BananaPi-K3 上启动 Linux 和 Starry 两个虚拟化客户机，验证串口交互和双 vCPU 启动，再切回 Linux 确认其仍能响应。`passthrough/gmac` 和 `passthrough/ufs` 分别验证网卡和存储直通。`aia` 验证单核 Linux 客户机的虚拟 APLIC 和硬件辅助 IMSIC。四个用例通过 `cargo xtask axvisor test board` 手动执行，不注册到 CI。
 
 ## 1. 板上资源
 
@@ -32,7 +32,7 @@
 
 ## 2. 手动运行
 
-`smoke/board-bananapi-k3.toml` 指定 `BananaPi-K3` 板卡类型，使用 `earlycon=xscale,mmio32,0xd4017000` 维持早期串口输出，并通过 `axvisor.vm_start=1,2` 同时启动两个客户机。三个用例均省略 `dtb_file`，由 `ostool-server` 提供租用板卡的宿主 DTB，无需准备或上传本地 `board.dtb`。各 VM 的 `dtb_path` 仍指向客户机自己的设备树。请按 [Starry 原生板测说明](../../../../../.agents/skills/arch-platform-porting/references/boot-debugging.md#starry-原生启动)核对 UART0 和监管者 APLIC 的中断配置。`initramfs` 选择缓存的板上内存根，运行器在独立归档中追加本次客户机配置和宿主符号，不修改缓存输入。
+`smoke/board-bananapi-k3.toml` 指定 `BananaPi-K3` 板卡类型，使用 `earlycon=xscale,mmio32,0xd4017000` 维持早期串口输出，并通过 `axvisor.vm_start=1,2` 同时启动两个客户机。四个用例均省略 `dtb_file`，由 `ostool-server` 提供租用板卡的宿主 DTB，无需准备或上传本地 `board.dtb`。各 VM 的 `dtb_path` 仍指向客户机自己的设备树。请按 [Starry 原生板测说明](../../../../../.agents/skills/arch-platform-porting/references/boot-debugging.md#starry-原生启动)核对 UART0 和监管者 APLIC 的中断配置。`smoke` 的 `initramfs` 选择缓存的板上内存根，运行器在独立归档中追加本次客户机配置和宿主符号，不修改缓存输入。
 
 ### 2.1 命令入口
 
@@ -62,6 +62,16 @@ cargo xtask axvisor test board --board bananapi-k3 \
 运行器依次接入两个客户机控制台，检查 `uname -m` 为 `riscv64`，以及 `/sys/devices/system/cpu/online` 为 `0-1`。只有 Linux 和 Starry 分别输出 `K3_LINUX_READY`、`K3_STARRY_READY`，且重新接入 Linux 后输出 `K3_MULTI_GUEST_PASSED`，整项检查才通过；任何检查失败均输出 `K3_MULTI_GUEST_FAILED` 并使运行器失败。
 
 本用例仅验证多客户机启动与串口交互，不进行物理设备直通、网络、磁盘读写或持久化验证。缺少板上资源或宿主无法访问这些路径时，应修复板卡环境后重跑，不能把配置发现成功当作实板运行通过。
+
+### 2.3 虚拟 AIA
+
+按 [Linux 配置](aia/linux.toml)准备与 `qemu/riscv64/aia` 相同的 RISC-V Linux 和 BusyBox 镜像。宿主和客户机各自解包一份 BusyBox 镜像，避免板上缓存残留的旧虚拟机配置参与启动。客户机 hart 0 固定到宿主 CPU 1，使用 512 MiB 内存和 24 MHz 时基。修改[客户机模板](aia/guest.dts)后在其目录执行 `dtc -I dts -O dtb -o guest.dtb guest.dts`。
+
+```bash
+cargo xtask axvisor test board --board bananapi-k3 --test-case board/bananapi-k3/aia --server "$K3_SERVER"
+```
+
+客户机的 `dmesg` 必须显示 IMSIC 有 63 个中断 ID 且 APLIC 已启用 MSI 转发。用例分两次向虚拟串口发送输入，核对 `/proc/interrupts` 中唯一的 `ttyS0` 计数增长，打印 `K3_AIA_IRQ` 和 `K3_AIA_PASSED` 后退出客户机控制台。
 
 ## 3. 物理直通
 

@@ -497,6 +497,16 @@ impl RunSignals {
     /// entry barrier. A remote guest receives the host's non-blocking IPI
     /// notification immediately; the worker performs the task wake separately.
     pub(crate) fn kick_from_irq(&self, vcpu_id: usize) -> Result<(), SignalError> {
+        self.publish_and_kick_from_irq(vcpu_id, || {})
+    }
+
+    /// Publish IRQ-safe controller state inside the run's producer lifetime.
+    /// An inactive target retains the state for its next activation.
+    pub(crate) fn publish_and_kick_from_irq(
+        &self,
+        vcpu_id: usize,
+        publish: impl FnOnce(),
+    ) -> Result<(), SignalError> {
         let Some(bit) = self.vcpu_bit(vcpu_id) else {
             return Err(SignalError::InvalidTarget);
         };
@@ -505,6 +515,7 @@ impl RunSignals {
         };
 
         let producer = IrqProducerGuard::new(self)?;
+        publish();
         let Some(target) = slot.target() else {
             drop(producer);
             return Err(SignalError::InactiveTarget);
@@ -1036,6 +1047,10 @@ mod tests {
         assert_eq!(run.notify_work(), Err(SignalError::Closed));
         assert_eq!(run.publish_queued(0, edge(1)), Err(SignalError::Closed));
         assert_eq!(run.kick_from_irq(0), Err(SignalError::Closed));
+        assert_eq!(
+            run.publish_and_kick_from_irq(0, || panic!("retired run accepted controller state")),
+            Err(SignalError::Closed)
+        );
         // `kick` is task-only and is not part of the closed boundary: it still
         // reports the missing target and the out-of-range id.
         assert_eq!(run.kick(0), Err(SignalError::InactiveTarget));

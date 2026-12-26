@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! RISC-V virtual PLIC interrupt backend.
+//! RISC-V wired interrupt ingress and VM-local PLIC or AIA delivery.
 
 use std::{
     boxed::Box,
@@ -41,9 +41,44 @@ use crate::{
     services::{RunSignals, SignalError},
 };
 
-#[cfg(all(feature = "fault-injection", not(feature = "host-test")))]
+mod aia;
+#[cfg(all(
+    feature = "fault-injection",
+    not(feature = "host-test"),
+    not(feature = "aia-runtime-test")
+))]
 mod hardware_tests;
 mod physical;
+
+#[derive(Clone)]
+enum Controller {
+    Plic(Arc<VPlicGlobal>),
+    Aia(Arc<aia::Aia>),
+}
+
+impl Controller {
+    fn drive(&self, source: usize, level: Option<bool>) -> AxVmResult {
+        match self {
+            Self::Aia(aia) => {
+                aia.line(source, level);
+                Ok(())
+            }
+            Self::Plic(plic) => match level {
+                Some(high) => plic.set_irq_line_level(source, high).map(|_| ()),
+                None => plic.set_pending(source),
+            }
+            .map_err(|e| AxVmError::interrupt("drive RISC-V controller input", e)),
+        }
+    }
+
+    #[cfg(test)]
+    fn is_pending(&self, source: usize) -> VplicResult<bool> {
+        match self {
+            Self::Plic(p) => p.is_pending(source),
+            Self::Aia(_) => unreachable!(),
+        }
+    }
+}
 
 /// Run-bound vCPU wake target captured for one execution period.
 ///
@@ -84,13 +119,13 @@ impl RunKickBinding {
     }
 }
 
-/// Typed VM-local access to vPLIC state and run-bound wake lifecycle.
-pub(crate) struct RiscvPlicRuntimeKey;
+/// Typed VM-local access to interrupt state and run-bound wake lifecycle.
+pub(crate) struct RiscvIrqRuntimeKey;
 
-impl ServiceKey for RiscvPlicRuntimeKey {
-    type Service = RiscvPlicRuntime;
+impl ServiceKey for RiscvIrqRuntimeKey {
+    type Service = RiscvIrqRuntime;
 
-    const NAME: &'static str = "riscv-vplic-runtime";
+    const NAME: &'static str = "riscv-irq-runtime";
     const CARDINALITY: ServiceCardinality = ServiceCardinality::Single;
 }
 
@@ -102,13 +137,13 @@ impl ServiceKey for RiscvPlicRuntimeKey {
 /// entries retain source state until a task owner drains them. A PLIC exposes a
 /// pending bit per source, so repeated edge raises coalesce while the source is
 /// pending instead of creating a finite software counter that can overflow.
-struct RiscvPlicIngress {
+struct RiscvIrqIngress {
     edge_pending: Box<[AtomicBool]>,
     level_state: Box<[AtomicBool]>,
     level_dirty: Box<[AtomicBool]>,
 }
 
-impl RiscvPlicIngress {
+impl RiscvIrqIngress {
     fn new() -> Self {
         let mut edge_pending = Vec::with_capacity(PLIC_NUM_SOURCES);
         let mut level_state = Vec::with_capacity(PLIC_NUM_SOURCES);
@@ -173,22 +208,18 @@ impl RiscvPlicIngress {
 
 /// VM-owned RISC-V interrupt-controller runtime.
 ///
-/// `VPlicGlobal` is the sole owner of pending, active, enable, priority,
-/// threshold, and level state. A wake carries only the identity of a vCPU that
-/// must rederive its VSEIP from that state and is published through the
-/// run-bound target captured at activation. `apply_source` and the vPLIC MMIO
-/// adapter are task-context operations because they may take the sleepable
-/// vPLIC state mutex; wired and physical IRQ callbacks use `RiscvPlicIngress`
-/// until the owner task drains them.
-pub(crate) struct RiscvPlicRuntime {
-    vplic: Arc<VPlicGlobal>,
-    ingress: Arc<RiscvPlicIngress>,
-    sink: Arc<RiscvPlicWiredSink>,
+/// Wired callbacks enqueue source changes. The task-side owner updates
+/// either PLIC state or the APLIC domain before waking the target. Only
+/// the PLIC backend can install a physical IRQ bridge.
+pub(crate) struct RiscvIrqRuntime {
+    controller: Controller,
+    ingress: Arc<RiscvIrqIngress>,
+    sink: Arc<RiscvWiredSink>,
     /// Task-side registration table. Hard IRQ paths use the fixed physical
     /// ingress and never acquire this sleepable mutex.
     inputs: Mutex<BTreeMap<usize, (InterruptTriggerMode, WiredIrqInput)>>,
     kick: Arc<RunKickBinding>,
-    physical: physical::PhysicalIrqBridge,
+    physical: Option<physical::PhysicalIrqBridge>,
     vcpu_count: usize,
     /// True only while the physical bridge is admitted to publish this run.
     run_active: AtomicBool,
@@ -196,11 +227,11 @@ pub(crate) struct RiscvPlicRuntime {
     has_activated: AtomicBool,
 }
 
-impl RiscvPlicRuntime {
+impl RiscvIrqRuntime {
     fn new(
         vm_id: usize,
         vcpu_count: usize,
-        vplic: Arc<VPlicGlobal>,
+        controller: Controller,
         physical_irqs: physical::Mappings,
         physical_target_cpu: usize,
     ) -> AxVmResult<Arc<Self>> {
@@ -218,19 +249,22 @@ impl RiscvPlicRuntime {
             );
         }
         let kick = Arc::new(RunKickBinding::new());
-        let ingress = Arc::new(RiscvPlicIngress::new());
-        let physical = physical::PhysicalIrqBridge::new(
-            vm_id,
-            vplic.clone(),
-            kick.clone(),
-            vcpu_count,
-            physical_irqs,
-            physical_target_cpu,
-        );
+        let ingress = Arc::new(RiscvIrqIngress::new());
+        let physical = match &controller {
+            Controller::Aia(_) => None,
+            Controller::Plic(vplic) => Some(physical::PhysicalIrqBridge::new(
+                vm_id,
+                vplic.clone(),
+                kick.clone(),
+                vcpu_count,
+                physical_irqs,
+                physical_target_cpu,
+            )),
+        };
         Ok(Arc::new_cyclic(|runtime| Self {
-            vplic,
+            controller,
             ingress: ingress.clone(),
-            sink: Arc::new(RiscvPlicWiredSink {
+            sink: Arc::new(RiscvWiredSink {
                 runtime: runtime.clone(),
                 ingress: ingress.clone(),
             }),
@@ -254,7 +288,7 @@ impl RiscvPlicRuntime {
             return Err(error);
         }
         self.run_active.store(true, Ordering::Release);
-        if let Err(error) = self.physical.start() {
+        if let Err(error) = self.physical.as_ref().map_or(Ok(()), |p| p.start()) {
             self.run_active.store(false, Ordering::Release);
             self.ingress.clear();
             self.kick.clear();
@@ -277,28 +311,24 @@ impl RiscvPlicRuntime {
         }
         for (source, edge_pending, level) in changes {
             if edge_pending {
-                self.vplic.set_pending(source).map_err(|error| {
-                    AxVmError::interrupt("drain RISC-V vPLIC edge ingress", error)
-                })?;
+                self.controller.drive(source, None)?;
             }
-            if let Some(asserted) = level {
-                self.vplic
-                    .set_irq_line_level(source, asserted)
-                    .map_err(|error| {
-                        AxVmError::interrupt("drain RISC-V vPLIC level ingress", error)
-                    })?;
+            if let Some(high) = level {
+                self.controller.drive(source, Some(high))?;
             }
         }
         for vcpu_id in 0..self.vcpu_count {
             if let Err(error) = self.kick.kick(vcpu_id) {
-                trace!("RISC-V vPLIC deferred ingress could not wake vCPU {vcpu_id}: {error:?}");
+                trace!(
+                    "RISC-V controller deferred ingress could not wake vCPU {vcpu_id}: {error:?}"
+                );
             }
         }
         Ok(())
     }
 
     pub(crate) fn deactivate(&self) -> AxVmResult {
-        let physical = self.physical.stop();
+        let physical = self.physical.as_ref().map_or(Ok(()), |p| p.stop());
         if physical.is_ok() {
             // Physical input is quiesced before the run binding and fixed
             // source state are retired. A callback after this point belongs to
@@ -312,13 +342,11 @@ impl RiscvPlicRuntime {
 
     /// Extracts the narrow delivery capability carried by an entry or exit.
     ///
-    /// The returned port reaches only the VM-local vPLIC controller, never the
-    /// physical IRQ bridge, run services, or the sleeping registration locks,
-    /// so a hardware entry can rederive VSEIP without acquiring a sleepable
-    /// lock or querying the complete VM.
-    pub(crate) fn delivery_port(&self) -> VplicDeliveryPort {
-        VplicDeliveryPort {
-            vplic: Arc::clone(&self.vplic),
+    /// The port retains only the selected backend. Registration locks,
+    /// run services and the physical bridge stay outside guest entry.
+    pub(crate) fn delivery_port(&self) -> DeliveryPort {
+        DeliveryPort {
+            controller: self.controller.clone(),
             vcpu_count: self.vcpu_count,
         }
     }
@@ -339,6 +367,29 @@ impl RiscvPlicRuntime {
         if signals.epoch() != epoch {
             return Err(SignalError::StaleInstance);
         }
+        // The APLIC detects transitions, so a final-level mailbox would
+        // lose a deassert/reassert after the previous MSI was consumed.
+        // Its raw lock serializes input and MMIO. Release it before the kick.
+        if let Controller::Aia(aia) = &self.controller {
+            let (source, level) = match event {
+                SourceEvent::Level {
+                    source, asserted, ..
+                } => (source, Some(asserted)),
+                SourceEvent::Pulse { source, .. } => (source, None),
+                SourceEvent::Eoi { .. } => return Err(SignalError::InvalidSource),
+            };
+            if source.controller != VirtualInterruptController::id(self)
+                || !(1..=1023).contains(&source.source)
+            {
+                return Err(SignalError::InvalidSource);
+            }
+            return match signals
+                .publish_and_kick_from_irq(0, || aia.line(source.source as usize, level))
+            {
+                Err(SignalError::InactiveTarget) => Ok(()),
+                result => result,
+            };
+        }
         signals.publish_controller_event(event)
     }
 
@@ -348,25 +399,34 @@ impl RiscvPlicRuntime {
             return ax_err!(
                 InvalidInput,
                 std::format!(
-                    "RISC-V vPLIC event targets controller {:?}, expected {:?}",
+                    "RISC-V controller event targets controller {:?}, expected {:?}",
                     source.controller,
                     controller
                 )
             );
         }
         let source_id = usize::try_from(source.source).map_err(|_| {
-            AxVmError::invalid_input("submit RISC-V vPLIC event", "source does not fit usize")
+            AxVmError::invalid_input(
+                "submit RISC-V controller event",
+                "source does not fit usize",
+            )
         })?;
         if source_id == 0 || source_id >= PLIC_NUM_SOURCES {
             return ax_err!(
                 InvalidInput,
-                std::format!("RISC-V vPLIC source {source_id} is outside 1..{PLIC_NUM_SOURCES}")
+                std::format!(
+                    "RISC-V controller source {source_id} is outside 1..{PLIC_NUM_SOURCES}"
+                )
             );
         }
         // Physical inputs are reachable only through a live claim slot.
         // A virtual producer or a copyable software EOI cannot stand in for
         // the real gateway request or the guest's MMIO completion.
-        if self.physical.owns_source(source_id) {
+        if self
+            .physical
+            .as_ref()
+            .is_some_and(|bridge| bridge.owns_source(source_id))
+        {
             return Err(AxVmError::resource_conflict(
                 "RISC-V vPLIC input",
                 std::format!("source {source_id} belongs to a physical device"),
@@ -376,27 +436,35 @@ impl RiscvPlicRuntime {
     }
 }
 
-/// Narrow read-only vPLIC delivery capability owned by an entry and its exits.
-///
-/// It exposes only the two controller-derived queries the RISC-V adapter needs
-/// and owns nothing but the immutable vPLIC controller plus the fixed vCPU
-/// count, so no sleeping lock is reachable through it.
+/// VM-local port for checking wake conditions and draining queued MSIs.
+/// It cannot reach the physical bridge or the registration mutex.
 #[derive(Clone)]
-pub(crate) struct VplicDeliveryPort {
-    vplic: Arc<VPlicGlobal>,
+pub(crate) struct DeliveryPort {
+    controller: Controller,
     vcpu_count: usize,
 }
 
-impl VplicDeliveryPort {
-    /// Returns whether `addr` belongs to this VM's vPLIC register window.
-    pub(crate) fn contains_guest_addr(&self, addr: GuestPhysAddr) -> bool {
-        let base = self.vplic.addr.as_usize();
-        let end = base.saturating_add(self.vplic.size);
+impl DeliveryPort {
+    pub(super) fn take_msi(&self) -> Option<[usize; 4]> {
+        match &self.controller {
+            Controller::Aia(a) => Some(a.take()),
+            Controller::Plic(_) => None,
+        }
+    }
+
+    /// A PLIC write can affect other vCPUs. Single-hart AIA writes are
+    /// consumed by the exiting vCPU before its next guest entry.
+    pub(crate) fn needs_mmio_wake(&self, addr: GuestPhysAddr) -> bool {
+        let (base, len) = match &self.controller {
+            Controller::Plic(p) => (p.addr.as_usize(), p.size),
+            Controller::Aia(_) => return false,
+        };
+        let end = base.saturating_add(len);
         let addr = addr.as_usize();
         addr >= base && addr < end
     }
 
-    /// Returns the controller-derived VSEIP state for one vCPU.
+    /// Returns the PLIC level or the presence of queued guest MSIs.
     pub(crate) fn vcpu_has_deliverable_irq(&self, vcpu_id: usize) -> AxVmResult<bool> {
         if vcpu_id >= self.vcpu_count {
             return ax_err!(
@@ -407,17 +475,17 @@ impl VplicDeliveryPort {
                 )
             );
         }
-        let context_id = vcpu_id
-            .checked_mul(2)
-            .and_then(|context| context.checked_add(1))
-            .ok_or_else(|| ax_err_type!(InvalidInput, "RISC-V vPLIC context ID overflow"))?;
-        self.vplic
-            .context_deliverable(context_id)
+        let plic = match &self.controller {
+            Controller::Plic(plic) => plic,
+            Controller::Aia(aia) => return Ok(aia.pending()),
+        };
+        let context_id = 2 * vcpu_id + 1;
+        plic.context_deliverable(context_id)
             .map_err(|error| AxVmError::interrupt("derive RISC-V VSEIP state", error))
     }
 }
 
-impl Drop for RiscvPlicRuntime {
+impl Drop for RiscvIrqRuntime {
     fn drop(&mut self) {
         if let Err(error) = self.deactivate() {
             error!("dropping RISC-V vPLIC with outstanding physical IRQ resources: {error}");
@@ -425,7 +493,7 @@ impl Drop for RiscvPlicRuntime {
     }
 }
 
-impl VirtualInterruptController for RiscvPlicRuntime {
+impl VirtualInterruptController for RiscvIrqRuntime {
     fn id(&self) -> InterruptControllerId {
         InterruptControllerId::new(0)
     }
@@ -442,14 +510,18 @@ impl VirtualInterruptController for RiscvPlicRuntime {
                     controller: <Self as VirtualInterruptController>::id(self),
                     input,
                 },
-                operation: "open RISC-V vPLIC input",
+                operation: "open RISC-V controller input",
                 detail: std::format!(
                     "source {source} is outside the valid range 1..{PLIC_NUM_SOURCES}"
                 ),
             });
         }
 
-        if self.physical.owns_source(source) {
+        if self
+            .physical
+            .as_ref()
+            .is_some_and(|bridge| bridge.owns_source(source))
+        {
             return Err(IrqError::InvalidInput {
                 endpoint: InterruptEndpoint::Wired {
                     controller: <Self as VirtualInterruptController>::id(self),
@@ -468,7 +540,7 @@ impl VirtualInterruptController for RiscvPlicRuntime {
                         controller: <Self as VirtualInterruptController>::id(self),
                         input,
                     },
-                    operation: "open RISC-V vPLIC input",
+                    operation: "open RISC-V controller input",
                     detail: std::format!(
                         "source {source} is already registered as {registered_trigger:?}"
                     ),
@@ -489,7 +561,7 @@ impl VirtualInterruptController for RiscvPlicRuntime {
     }
 }
 
-impl InterruptControllerEndpoint for RiscvPlicRuntime {
+impl InterruptControllerEndpoint for RiscvIrqRuntime {
     type Error = AxVmError;
 
     fn id(&self) -> InterruptControllerId {
@@ -525,19 +597,14 @@ impl InterruptControllerEndpoint for RiscvPlicRuntime {
         if let SourceEvent::Pulse { source, .. } | SourceEvent::Level { source, .. } = event {
             self.validate_source(source)?;
         }
-        match self
-            .kick
-            .current()
-            .ok_or_else(|| AxVmError::interrupt("submit RISC-V interrupt", "no active run"))?
-            .publish_controller_event(event)
-        {
+        match self.publish_source_event(event) {
             Ok(()) | Err(SignalError::Closed) => Ok(()),
             Err(error) => Err(AxVmError::interrupt("queue RISC-V interrupt event", error)),
         }
     }
 }
 
-impl InterruptControllerOwner for RiscvPlicRuntime {
+impl InterruptControllerOwner for RiscvIrqRuntime {
     type Error = AxVmError;
 
     fn apply_source(&self, event: SourceEvent) -> AxVmResult {
@@ -562,35 +629,36 @@ impl InterruptControllerOwner for RiscvPlicRuntime {
         match event {
             SourceEvent::Pulse { source, .. } => {
                 let source_id = self.validate_source(source)?;
-                self.vplic
-                    .set_pending(source_id)
-                    .map_err(|error| AxVmError::interrupt("pulse RISC-V vPLIC input", error))?;
+                self.controller.drive(source_id, None)?;
             }
             SourceEvent::Level {
                 source, asserted, ..
             } => {
-                let source_id = self.validate_source(source)?;
-                self.vplic
-                    .set_irq_line_level(source_id, asserted)
-                    .map_err(|error| AxVmError::interrupt("set RISC-V vPLIC line level", error))?;
+                self.controller
+                    .drive(self.validate_source(source)?, Some(asserted))?;
             }
             SourceEvent::Eoi { token, .. } => {
                 if token.target.run != epoch.run {
                     return Err(AxVmError::invalid_input(
-                        "complete RISC-V vPLIC source",
+                        "complete RISC-V controller source",
                         "delivery token belongs to a different VM run",
                     ));
                 }
                 if token.target.vcpu_id >= self.vcpu_count {
                     return Err(AxVmError::invalid_input(
-                        "complete RISC-V vPLIC source",
+                        "complete RISC-V controller source",
                         "delivery token targets an unknown vCPU",
                     ));
                 }
                 let source_id = self.validate_source(token.source)?;
-                self.vplic
-                    .complete_source(source_id)
-                    .map_err(|error| AxVmError::interrupt("complete RISC-V vPLIC source", error))?;
+                let Controller::Plic(plic) = &self.controller else {
+                    return Err(AxVmError::invalid_config(
+                        "APLIC does not accept PLIC completions",
+                    ));
+                };
+                plic.complete_source(source_id).map_err(|error| {
+                    AxVmError::interrupt("complete RISC-V controller source", error)
+                })?;
             }
         }
 
@@ -605,19 +673,19 @@ impl InterruptControllerOwner for RiscvPlicRuntime {
         // mutex from an IRQ/raw guard.
         for vcpu_id in 0..self.vcpu_count {
             if let Err(error) = self.kick.kick(vcpu_id) {
-                trace!("RISC-V vPLIC event could not wake vCPU {vcpu_id}: {error:?}");
+                trace!("RISC-V controller event could not wake vCPU {vcpu_id}: {error:?}");
             }
         }
         Ok(())
     }
 }
 
-struct RiscvPlicWiredSink {
-    runtime: Weak<RiscvPlicRuntime>,
-    ingress: Arc<RiscvPlicIngress>,
+struct RiscvWiredSink {
+    runtime: Weak<RiscvIrqRuntime>,
+    ingress: Arc<RiscvIrqIngress>,
 }
 
-impl RiscvPlicWiredSink {
+impl RiscvWiredSink {
     fn endpoint(input: ControllerInputId) -> InterruptEndpoint {
         InterruptEndpoint::Wired {
             controller: InterruptControllerId::new(0),
@@ -637,122 +705,80 @@ impl RiscvPlicWiredSink {
         }
     }
 
-    fn defer_level(
+    fn drive(
         &self,
         input: ControllerInputId,
-        asserted: bool,
+        level: Option<bool>,
         operation: &'static str,
     ) -> IrqResult {
-        if self.ingress.record_level(input.value(), asserted) {
-            Ok(())
-        } else {
-            Err(Self::backend_error(
-                input,
-                operation,
-                "source is outside the fixed ingress",
-            ))
-        }
-    }
+        let runtime = self
+            .runtime
+            .upgrade()
+            .ok_or_else(|| Self::backend_error(input, operation, "controller is closed"))?;
+        let defer = || match level {
+            Some(asserted) => self.ingress.record_level(input.value(), asserted),
+            None => self.ingress.record_edge(input.value()),
+        };
 
-    fn defer_edge(&self, input: ControllerInputId, operation: &'static str) -> IrqResult {
-        if self.ingress.record_edge(input.value()) {
-            Ok(())
-        } else {
-            Err(Self::backend_error(
-                input,
-                operation,
-                "source is outside the fixed ingress",
-            ))
+        // Serialize the initial line update with bind. An APLIC transition
+        // takes only IRQ-safe locks and must never be replayed over a newer
+        // level. The PLIC's sleepable backend still needs its fixed ingress.
+        let epoch = {
+            let binding = runtime.kick.signals.lock_irqsave();
+            let Some(signals) = binding.as_ref() else {
+                if runtime.has_activated.load(Ordering::Acquire)
+                    && !runtime.run_active.load(Ordering::Acquire)
+                {
+                    return Ok(());
+                }
+                if let Controller::Aia(aia) = &runtime.controller {
+                    aia.line(input.value(), level);
+                    return Ok(());
+                }
+                let recorded = defer();
+                drop(binding);
+                return recorded.then_some(()).ok_or_else(|| {
+                    Self::backend_error(input, operation, "source is outside the fixed ingress")
+                });
+            };
+            signals.epoch()
+        };
+
+        // Publish and wake outside the binding lock. An epoch change or a
+        // closed producer gate retires this callback with the old run.
+        let source = InterruptSourceId::new(
+            VirtualInterruptController::id(runtime.as_ref()),
+            input.value() as u32,
+            None,
+        );
+        let event = match level {
+            Some(asserted) => SourceEvent::Level {
+                epoch,
+                source,
+                asserted,
+            },
+            None => SourceEvent::Pulse { epoch, source },
+        };
+        match runtime.publish_source_event(event) {
+            Ok(()) | Err(SignalError::Closed | SignalError::StaleInstance) => Ok(()),
+            Err(SignalError::Capacity) if defer() => Ok(()),
+            Err(error) => Err(Self::backend_error(input, operation, error)),
         }
     }
 }
 
-impl WiredIrqSink for RiscvPlicWiredSink {
+impl WiredIrqSink for RiscvWiredSink {
     fn set_level(&self, input: ControllerInputId, asserted: bool) -> IrqResult {
-        let runtime = self.runtime.upgrade().ok_or_else(|| {
-            Self::backend_error(input, "set RISC-V vPLIC line level", "controller is closed")
-        })?;
-        let Some(epoch) = runtime.current_epoch() else {
-            if runtime.has_activated.load(Ordering::Acquire)
-                && !runtime.run_active.load(Ordering::Acquire)
-            {
-                // The physical bridge has already been quiesced. This callback
-                // belongs to the retired run and is intentionally discarded;
-                // retaining it would allow a successor run to inherit it.
-                return Ok(());
-            }
-            return self.defer_level(input, asserted, "set RISC-V vPLIC line level");
-        };
-        let event = SourceEvent::Level {
-            epoch,
-            source: InterruptSourceId::new(
-                <RiscvPlicRuntime as VirtualInterruptController>::id(runtime.as_ref()),
-                input.value() as u32,
-                None,
-            ),
-            asserted,
-        };
-        match runtime.publish_source_event(event) {
-            Ok(()) => Ok(()),
-            Err(SignalError::Capacity) => {
-                self.defer_level(input, asserted, "set RISC-V vPLIC line level")
-            }
-            Err(SignalError::Closed | SignalError::StaleInstance) => {
-                // The run binding changed or closed after the epoch snapshot.
-                // This callback belongs to the retired run; retaining it in a
-                // run-independent slot would let it cross the epoch boundary.
-                Ok(())
-            }
-            Err(error) => Err(Self::backend_error(
-                input,
-                "set RISC-V vPLIC line level",
-                error,
-            )),
-        }
+        self.drive(input, Some(asserted), "set RISC-V controller line level")
     }
 
     fn pulse(&self, input: ControllerInputId) -> IrqResult {
-        let runtime = self.runtime.upgrade().ok_or_else(|| {
-            Self::backend_error(input, "pulse RISC-V vPLIC input", "controller is closed")
-        })?;
-        let Some(epoch) = runtime.current_epoch() else {
-            if runtime.has_activated.load(Ordering::Acquire)
-                && !runtime.run_active.load(Ordering::Acquire)
-            {
-                // The physical bridge has already been quiesced. This callback
-                // belongs to the retired run and is intentionally discarded;
-                // retaining it would allow a successor run to inherit it.
-                return Ok(());
-            }
-            return self.defer_edge(input, "pulse RISC-V vPLIC input");
-        };
-        let event = SourceEvent::Pulse {
-            epoch,
-            source: InterruptSourceId::new(
-                <RiscvPlicRuntime as VirtualInterruptController>::id(runtime.as_ref()),
-                input.value() as u32,
-                None,
-            ),
-        };
-        match runtime.publish_source_event(event) {
-            Ok(()) => Ok(()),
-            Err(SignalError::Capacity) => self.defer_edge(input, "pulse RISC-V vPLIC input"),
-            Err(SignalError::Closed | SignalError::StaleInstance) => {
-                // The run binding changed or closed after the epoch snapshot.
-                // This callback belongs to the retired run; retaining it in a
-                // run-independent slot would let it cross the epoch boundary.
-                Ok(())
-            }
-            Err(error) => Err(Self::backend_error(
-                input,
-                "pulse RISC-V vPLIC input",
-                error,
-            )),
-        }
+        self.drive(input, None, "pulse RISC-V controller input")
     }
 }
 
-struct RiscvPlicFactory {
+struct RiscvIrqFactory {
+    aia: Option<super::GuestImsic>,
     vm_id: usize,
     vcpu_count: usize,
     base: usize,
@@ -762,49 +788,53 @@ struct RiscvPlicFactory {
     physical_target_cpu: usize,
 }
 
-struct RiscvPlicDevice {
-    runtime: Arc<RiscvPlicRuntime>,
+struct RiscvIrqDevice {
+    runtime: Arc<RiscvIrqRuntime>,
 }
 
-impl Device for RiscvPlicDevice {
+impl Device for RiscvIrqDevice {
     fn name(&self) -> &str {
-        "riscv-vplic"
+        match self.runtime.controller {
+            Controller::Plic(_) => "riscv-vplic",
+            Controller::Aia(_) => "riscv-vaplic",
+        }
     }
 
     fn resources(&self) -> &[axdevice_base::Resource] {
-        self.runtime.vplic.resources()
+        match &self.runtime.controller {
+            Controller::Plic(p) => p.resources(),
+            Controller::Aia(a) => &a.resources,
+        }
     }
 
-    fn read(&self, access: &DeviceAccess, _context: &mut dyn DeviceContext) -> DeviceResult<u64> {
+    fn read(&self, access: &DeviceAccess, context: &mut dyn DeviceContext) -> DeviceResult<u64> {
         if access.bus() != BusKind::Mmio {
             return Err(DeviceError::OutOfRange {
                 addr: access.address(),
             });
         }
-        // The vPLIC remains the sole owner of pending, active, enable,
-        // priority, and threshold state. The accessing vCPU rederives VSEIP
-        // from this controller on its next bound guest entry.
-        self.runtime
-            .vplic
-            .read_register(
-                GuestPhysAddr::from_usize(access.address() as usize),
-                access.width(),
-            )
-            .map(|value| value as u64)
+        match &self.runtime.controller {
+            Controller::Plic(p) => p.read(access, context),
+            Controller::Aia(a) => a.read(access, context),
+        }
     }
 
     fn write(
         &self,
         access: &DeviceAccess,
         value: u64,
-        _context: &mut dyn DeviceContext,
+        context: &mut dyn DeviceContext,
     ) -> DeviceResult {
         if access.bus() != BusKind::Mmio {
             return Err(DeviceError::OutOfRange {
                 addr: access.address(),
             });
         }
-        let completion = self.runtime.vplic.write_register_with_completion(
+        let plic = match &self.runtime.controller {
+            Controller::Aia(a) => return a.write(access, value, context),
+            Controller::Plic(p) => p,
+        };
+        let completion = plic.write_register_with_completion(
             GuestPhysAddr::from_usize(access.address() as usize),
             access.width(),
             value as usize,
@@ -812,6 +842,8 @@ impl Device for RiscvPlicDevice {
         if let Some(completion) = completion {
             self.runtime
                 .physical
+                .as_ref()
+                .ok_or(DeviceError::Internal)?
                 .complete_source(completion.source())
                 .map_err(|error| DeviceError::Backend {
                     operation: "complete physical PLIC claim",
@@ -822,7 +854,7 @@ impl Device for RiscvPlicDevice {
     }
 }
 
-impl DeviceModel for RiscvPlicFactory {
+impl DeviceModel for RiscvIrqFactory {
     fn requirements(&self) -> DeviceManagerResult<DeviceRequirements> {
         DeviceRequirements::new().with_mmio(
             ResourceSlot::new("registers")?,
@@ -836,10 +868,15 @@ impl DeviceModel for RiscvPlicFactory {
         DeviceFirmwareSpec::interfaces(
             Some(std::vec![FdtContributionSpec::InterruptController {
                 controller: axdevice_base::InterruptControllerId::new(0),
-                node: FdtNodeSpec::new("plic")
-                    .with_compatible("riscv,plic0")
+                node: FdtNodeSpec::new(if self.aia.is_some() { "aplic" } else { "plic" })
+                    .with_compatible(if self.aia.is_some() {
+                        "riscv,aplic"
+                    } else {
+                        "riscv,plic0"
+                    })
                     .with_register(
-                        ResourceSlot::new("registers").expect("static PLIC slot is valid"),
+                        ResourceSlot::new("registers")
+                            .expect("static interrupt register slot is valid"),
                     ),
             }]),
             None,
@@ -850,46 +887,50 @@ impl DeviceModel for RiscvPlicFactory {
         let (base, length) = context.mmio(&ResourceSlot::new("registers")?)?;
         if base != self.base as u64 || length != self.length as u64 {
             return Err(DeviceManagerError::InvalidConfig {
-                operation: "build RISC-V virtual PLIC",
+                operation: "build RISC-V interrupt controller",
                 detail: "planned MMIO range differs from the machine descriptor".into(),
             });
         }
         let base = usize::try_from(base).map_err(|_| DeviceManagerError::InvalidConfig {
-            operation: "build RISC-V virtual PLIC",
+            operation: "build RISC-V interrupt controller",
             detail: "planned MMIO base does not fit the target address width".into(),
         })?;
         let length = usize::try_from(length).map_err(|_| DeviceManagerError::InvalidConfig {
-            operation: "build RISC-V virtual PLIC",
+            operation: "build RISC-V interrupt controller",
             detail: "planned MMIO length does not fit the target address width".into(),
         })?;
-        let vplic = Arc::new(
-            VPlicGlobal::new(base.into(), Some(length), self.contexts_num).map_err(|error| {
-                DeviceManagerError::InvalidConfig {
-                    operation: "build RISC-V virtual PLIC",
-                    detail: std::format!("{error}"),
-                }
-            })?,
-        );
-        let runtime = RiscvPlicRuntime::new(
+        let controller = if let Some(file) = self.aia {
+            Controller::Aia(Arc::new(aia::Aia::new(base, file.max_id)?))
+        } else {
+            Controller::Plic(Arc::new(
+                VPlicGlobal::new(base.into(), Some(length), self.contexts_num).map_err(
+                    |error| DeviceManagerError::InvalidConfig {
+                        operation: "build RISC-V interrupt controller",
+                        detail: std::format!("{error}"),
+                    },
+                )?,
+            ))
+        };
+        let runtime = RiscvIrqRuntime::new(
             self.vm_id,
             self.vcpu_count,
-            vplic,
+            controller,
             self.physical_irqs.clone(),
             self.physical_target_cpu,
         )
         .map_err(|error| DeviceManagerError::InvalidConfig {
-            operation: "build RISC-V virtual PLIC",
+            operation: "build RISC-V interrupt controller",
             detail: std::format!("{error}"),
         })?;
-        let device: Arc<dyn Device> = Arc::new(RiscvPlicDevice {
+        let device: Arc<dyn Device> = Arc::new(RiscvIrqDevice {
             runtime: runtime.clone(),
         });
         let controller: Arc<dyn VirtualInterruptController> = runtime.clone();
         let mut bundle = DeviceBundle::from_registration(DeviceRegistration::Device(device))
-            .with_service::<RiscvPlicRuntimeKey>(runtime.clone())?;
+            .with_service::<RiscvIrqRuntimeKey>(runtime.clone())?;
         bundle.push(DeviceRegistration::InterruptController(
             ControllerRegistration::new(
-                <RiscvPlicRuntime as VirtualInterruptController>::id(&runtime),
+                <RiscvIrqRuntime as VirtualInterruptController>::id(&runtime),
                 controller,
             ),
         ));
@@ -919,21 +960,24 @@ fn validate_vplic_layout(base: usize, length: usize, contexts_num: usize) -> AxV
     Ok(())
 }
 
-/// Creates the canonical vPLIC and registers its only construction path.
+/// Plans the VM-local interrupt controller at the firmware window.
 pub(crate) fn model(
+    aia: Option<super::GuestImsic>,
     vm_id: usize,
     vcpu_count: usize,
-    base: usize,
-    length: usize,
+    (base, length): (usize, usize),
     physical_irqs: &[crate::config::PassthroughInterrupt],
     physical_target_cpu: usize,
     usage: GuestIrqUse,
 ) -> AxVmResult<Arc<dyn DeviceModel>> {
     let expected_contexts = vcpu_count
         .checked_mul(2)
-        .ok_or_else(|| ax_err_type!(InvalidInput, "RISC-V vPLIC context count overflow"))?;
-    validate_vplic_layout(base, length, expected_contexts)?;
-    Ok(Arc::new(RiscvPlicFactory {
+        .ok_or_else(|| ax_err_type!(InvalidInput, "RISC-V controller context count overflow"))?;
+    if aia.is_none() {
+        validate_vplic_layout(base, length, expected_contexts)?;
+    }
+    Ok(Arc::new(RiscvIrqFactory {
+        aia,
         vm_id,
         vcpu_count,
         base,
@@ -962,14 +1006,14 @@ mod tests {
 
     use super::*;
 
-    fn runtime() -> Arc<RiscvPlicRuntime> {
+    fn runtime() -> Arc<RiscvIrqRuntime> {
         let vplic = Arc::new(
             VPlicGlobal::new(GuestPhysAddr::from(0x0c00_0000), Some(0x60_0000), 4).unwrap(),
         );
-        RiscvPlicRuntime::new(
+        RiscvIrqRuntime::new(
             7,
             2,
-            vplic,
+            Controller::Plic(vplic),
             physical::resolve_mappings(&[], GuestIrqUse::InterruptOnly).unwrap(),
             0,
         )
@@ -1020,13 +1064,13 @@ mod tests {
         // A callback without a bound run must not take the task-only state
         // mutex. The next task owner drains the fixed ingress instead.
         line.assert().unwrap();
-        assert!(!runtime.vplic.is_pending(10).unwrap());
+        assert!(!runtime.controller.is_pending(10).unwrap());
         runtime.drain_deferred_ingress().unwrap();
-        assert!(runtime.vplic.is_pending(10).unwrap());
+        assert!(runtime.controller.is_pending(10).unwrap());
 
         line.deassert().unwrap();
         runtime.drain_deferred_ingress().unwrap();
-        assert!(!runtime.vplic.is_pending(10).unwrap());
+        assert!(!runtime.controller.is_pending(10).unwrap());
     }
 
     #[test]
@@ -1046,7 +1090,7 @@ mod tests {
         assert!(runtime.ingress.edge_pending[10].load(Ordering::Acquire));
         runtime.drain_deferred_ingress().unwrap();
         assert!(!runtime.ingress.edge_pending[10].load(Ordering::Acquire));
-        assert!(runtime.vplic.is_pending(10).unwrap());
+        assert!(runtime.controller.is_pending(10).unwrap());
     }
 
     #[test]
@@ -1084,7 +1128,7 @@ mod tests {
         .unwrap();
         runtime.kick.clear();
         assert!(!runtime.ingress.edge_pending[100].load(Ordering::Acquire));
-        assert!(runtime.vplic.is_pending(100).unwrap());
+        assert!(runtime.controller.is_pending(100).unwrap());
     }
 
     #[test]

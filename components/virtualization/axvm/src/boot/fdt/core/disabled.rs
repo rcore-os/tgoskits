@@ -127,7 +127,7 @@ pub(super) fn remove_matching(
 }
 
 /// Device-model installation must not resurrect an explicitly disabled path.
-pub(super) fn validate_runtime(fdt: &fdt_edit::Fdt, config: &GuestConfig) -> AxVmResult {
+pub(crate) fn validate_runtime(fdt: &fdt_edit::Fdt, config: &GuestConfig) -> AxVmResult {
     for device in &config.devices.disabled {
         if fdt
             .iter_node_ids()

@@ -44,6 +44,26 @@ fail_regex = ['(?m)^AXVISOR_VM1_MARKER_STATUS=[^0]\s*$']
 
 [[shell_check_steps]]
 shell_prefix = "~ #"
+shell_cmd = '''
+plic_irq_count() {
+    awk '/virtio[0-9]+/ { count++; total += $2 } END { if (count != 1) exit 1; print total + 0 }' /proc/interrupts
+}
+check_guest_plic() {
+    dmesg | grep -q 'riscv-plic: .*mapped .* interrupts' || return 1
+    before=$(plic_irq_count) || return 1
+    echo 3 > /proc/sys/vm/drop_caches || return 1
+    dd if=/dev/vda of=/dev/null bs=4096 count=32 || return 1
+    after=$(plic_irq_count) || return 1
+    echo "GUEST_PLIC_IRQ before=$before after=$after"
+    test "$after" -gt "$before"
+}
+check_guest_plic; echo AXVISOR_GUEST_PLIC=$?
+'''
+success_regex = ['(?m)^AXVISOR_GUEST_PLIC=0\s*$']
+fail_regex = ['(?m)^AXVISOR_GUEST_PLIC=[^0]\s*$']
+
+[[shell_check_steps]]
+shell_prefix = "~ #"
 shell_cmd = "\u0018h"
 success_regex = ['detached VM\[1\] console']
 timeout = 30

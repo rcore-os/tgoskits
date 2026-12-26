@@ -11,7 +11,7 @@ use axvm as _;
 #[path = "vcpu-runtime/aarch64/mod.rs"]
 mod aarch64;
 
-// The RISC-V cases are registered beside the private RFENCE and PLIC implementations.
+// The RISC-V cases are registered beside the private RFENCE, PLIC and IMSIC implementations.
 #[cfg(target_arch = "riscv64")]
 #[axtest::tests]
 mod tests {}

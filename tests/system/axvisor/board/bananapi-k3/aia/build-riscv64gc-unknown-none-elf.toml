@@ -1,0 +1,7 @@
+target = "riscv64gc-unknown-none-elf"
+features = ["sstc"]
+log = "Info"
+max_cpu_num = 16
+vm_configs = [
+    "tests/system/axvisor/board/bananapi-k3/aia/linux.toml",
+]

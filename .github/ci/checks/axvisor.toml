@@ -101,6 +101,10 @@ echo "==> axvm riscv64 remote fence and legacy fault runtime"
 cargo xtask ktest qemu -p axvm --test vcpu_runtime --arch riscv64 \
   --config components/virtualization/axvm/tests/vcpu-runtime/riscv64/build.toml \
   --qemu-config components/virtualization/axvm/tests/vcpu-runtime/riscv64/qemu.toml
+
+cargo xtask ktest qemu -p axvm --test vcpu_runtime --arch riscv64 \
+  --config components/virtualization/axvm/tests/vcpu-runtime/riscv64/build-aia.toml \
+  --qemu-config components/virtualization/axvm/tests/vcpu-runtime/riscv64/qemu-aia.toml
 echo "==> axvm riscv64 library tests"
 cargo xtask cross-test --arch riscv64 --package axvm \
   --features axvm/host-test --no-default-features --lib
@@ -118,6 +122,14 @@ test = "vcpu_runtime"
 arch = "riscv64"
 config = "components/virtualization/axvm/tests/vcpu-runtime/riscv64/build.toml"
 qemu_config = "components/virtualization/axvm/tests/vcpu-runtime/riscv64/qemu.toml"
+
+[[check.suite]]
+kind = "ktest-qemu"
+package = "axvm"
+test = "vcpu_runtime"
+arch = "riscv64"
+config = "components/virtualization/axvm/tests/vcpu-runtime/riscv64/build-aia.toml"
+qemu_config = "components/virtualization/axvm/tests/vcpu-runtime/riscv64/qemu-aia.toml"
 
 [[check]]
 id = "test-axvisor-loongarch64-qemu"

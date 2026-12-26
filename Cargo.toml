@@ -280,6 +280,7 @@ riscv-aia-driver = { version = "0.1.0", path = "drivers/intc/riscv-aia-driver" }
 loongarch-intc-driver = { version = "0.1", path = "drivers/intc/loongarch-intc-driver" }
 x86-apic-driver = { version = "0.2", path = "drivers/intc/x86-apic-driver" }
 eth-intel = { version = "0.2", path = "drivers/net/eth-intel" }
+riscv_vaplic = { version = "0.1.0", path = "components/virtualization/riscv_vaplic" }
 riscv_vplic = { version = "0.5", path = "components/virtualization/riscv_vplic" }
 nvme-driver = { version = "0.8", path = "drivers/blk/nvme-driver" }
 intel-itco-watchdog = { version = "0.1", path = "drivers/watchdog/intel-itco" }

@@ -120,6 +120,192 @@ impl PerCpu {
         Ok(())
     }
 
+    /// Probe implemented guest external interrupt lines. Bit zero is reserved.
+    ///
+    /// # Safety
+    /// Run once on this enabled hart with interrupts masked, before publishing
+    /// any guest file or registering a notification handler. The platform must
+    /// provide H. HGEIE alone does not prove that guest files exist.
+    pub unsafe fn guest_file_mask(&self) -> Result<usize, VirtualizationError> {
+        if !self.is_enabled() {
+            return Err(VirtualizationError::NotEnabled);
+        }
+        let saved: usize = read_csr!("hgeie");
+        write_csr!("hgeie", usize::MAX);
+        let mask: usize = read_csr!("hgeie");
+        write_csr!("hgeie", saved);
+        Ok(mask & !1)
+    }
+
+    /// Measure the full RV64 guest file in 64-bit banks. Zero means
+    /// the file is inaccessible or has an unsupported layout.
+    ///
+    /// # Safety
+    /// Run on this enabled hart with interrupts masked and exclusive H/VS
+    /// ownership, before any guest file or notification handler is active.
+    pub unsafe fn probe_guest_file(&self, index: usize) -> usize {
+        use super::{super::capability, binding::HSTATEEN0_AIA};
+
+        if !self.is_enabled() || !(1..=63).contains(&index) {
+            return 0;
+        }
+        // SAFETY: HGEIE is part of H. The caller excludes live notifications.
+        let mask = unsafe { self.guest_file_mask() }.unwrap_or(0);
+        if mask & (1 << index) == 0 {
+            return 0;
+        }
+        let Some(selector) = capability::read_vsiselect() else {
+            return 0;
+        };
+        if let Some(saved) = capability::read_hstateen0() {
+            write_csr!("0x60c", saved | HSTATEEN0_AIA);
+            let actual: usize = read_csr!("0x60c");
+            write_csr!("0x60c", saved);
+            if actual & HSTATEEN0_AIA != HSTATEEN0_AIA {
+                return 0;
+            }
+        }
+        let saved: usize = read_csr!("hstatus");
+        write_csr!("hstatus", (saved & !(63 << 12)) | (index << 12));
+        let actual: usize = read_csr!("hstatus");
+        let accessible = |reg: usize| {
+            write_csr!("0x250", reg);
+            let selected: usize = read_csr!("0x250");
+            selected == reg && capability::vsireg_accessible()
+        };
+        let mut count = 0;
+        if (actual >> 12) & 63 == index && accessible(0x72) && accessible(0x70) {
+            // Disable delivery while testing EIE. Unimplemented identities
+            // may read as zero even when their selector is accessible.
+            let delivery: usize = read_csr!("0x251");
+            write_csr!("0x251", 0usize);
+            for bank in 0..32 {
+                if !accessible(0xc0 + 2 * bank) {
+                    break;
+                }
+                let enabled: usize = read_csr!("0x251");
+                write_csr!("0x251", usize::MAX);
+                let implemented: usize = read_csr!("0x251");
+                write_csr!("0x251", enabled);
+                if implemented == 0 {
+                    break;
+                }
+                // AIA defines contiguous IDs starting at one. A partial
+                // bank or an inaccessible matching EIP cannot be swapped.
+                let expected = if bank == 0 { !1usize } else { usize::MAX };
+                if implemented != expected || !accessible(0x80 + 2 * bank) {
+                    count = 0;
+                    break;
+                }
+                count += 1;
+            }
+            write_csr!("0x250", 0x70usize);
+            write_csr!("0x251", delivery);
+        }
+        write_csr!("0x250", selector);
+        write_csr!("hstatus", saved);
+        count
+    }
+
+    /// Arm one file after publishing its waiter, or disarm it on cancellation.
+    /// Returns whether an interrupt is already pending. In that case the
+    /// notification is left masked and the waiter must not sleep. Otherwise
+    /// recheck software work before committing the wait.
+    ///
+    /// # Safety
+    /// The caller owns this implemented file on the enabled hart with IRQs
+    /// and migration disabled. A host guest-external interrupt handler and
+    /// its owner table must be ready before arming any file.
+    pub unsafe fn set_guest_notification(
+        &self,
+        index: usize,
+        armed: bool,
+    ) -> Result<bool, VirtualizationError> {
+        if !self.is_enabled() {
+            return Err(VirtualizationError::NotEnabled);
+        }
+        if !(1..=63).contains(&index) {
+            return Err(VirtualizationError::Unavailable);
+        }
+        let bit = 1usize << index;
+        // SAFETY: IRQ exclusion serializes this hart's notification owner.
+        if armed {
+            unsafe { asm!("csrs hgeie, {}", in(reg) bit, options(nostack)) };
+            let enabled: usize = read_csr!("hgeie");
+            if enabled & bit == 0 {
+                return Err(VirtualizationError::Unavailable);
+            }
+        }
+        let pending: usize = read_csr!("hgeip");
+        if !armed || pending & bit != 0 {
+            // SAFETY: the caller still owns the same file.
+            unsafe { asm!("csrc hgeie, {}", in(reg) bit, options(nostack)) };
+        }
+        Ok(pending & bit != 0)
+    }
+
+    /// Mask and return the notified file bitmap without claiming any EIID.
+    /// The handler must wake the published owners before returning.
+    ///
+    /// # Safety
+    /// The caller owns the enabled hart's entire notification bank with
+    /// migration and local IRQs disabled. All armed file owners remain live.
+    pub unsafe fn take_guest_notifications(&self) -> Result<usize, VirtualizationError> {
+        if !self.is_enabled() {
+            return Err(VirtualizationError::NotEnabled);
+        }
+        let enabled: usize = read_csr!("hgeie");
+        let pending: usize = read_csr!("hgeip");
+        let ready = enabled & pending & !1;
+        // SAFETY: only this hart's owner modifies HGEIE in this window.
+        unsafe { asm!("csrc hgeie, {}", in(reg) ready, options(nostack)) };
+        Ok(ready)
+    }
+
+    /// Disable delivery and reset a quiescent IMSIC file on this hart.
+    ///
+    /// # Safety
+    /// The caller exclusively owns this implemented nonzero file and the
+    /// HS/VS CSR banks with interrupts and migration disabled. No binding,
+    /// guest mapping, notification or in-flight device write may reference
+    /// the file. Supply its full hardware identity limit, even if the guest
+    /// was advertised a smaller range. Smaia must be accessible from HS.
+    pub unsafe fn clear_guest_file(
+        &self,
+        index: usize,
+        max_id: usize,
+    ) -> Result<(), VirtualizationError> {
+        if !self.is_enabled() {
+            return Err(VirtualizationError::NotEnabled);
+        }
+        if !(1..=63).contains(&index)
+            || !(63..=2047).contains(&max_id)
+            || !(max_id + 1).is_multiple_of(64)
+        {
+            return Err(VirtualizationError::Unavailable);
+        }
+        let status: usize = read_csr!("hstatus");
+        let selector: usize = read_csr!("0x250");
+        write_csr!("hstatus", (status & !(63 << 12)) | (index << 12));
+        let actual: usize = read_csr!("hstatus");
+        if (actual >> 12) & 63 != index {
+            write_csr!("hstatus", status);
+            return Err(VirtualizationError::Unavailable);
+        }
+        // VSIREG accesses the selected physical file directly. RV64
+        // implements even-numbered EIP and EIE selectors only.
+        for register in [0x70usize, 0x72]
+            .into_iter()
+            .chain((0..=max_id / 64).flat_map(|word| [0xc0 + 2 * word, 0x80 + 2 * word]))
+        {
+            write_csr!("0x250", register);
+            write_csr!("0x251", 0usize);
+        }
+        write_csr!("0x250", selector);
+        write_csr!("hstatus", status);
+        Ok(())
+    }
+
     /// Restores the hardware state saved by `enable`.
     ///
     /// # Safety

@@ -1,0 +1,10 @@
+// Regenerate with dtc -I dts -O dtb -o riscv-aia-guest.dtb riscv-aia-guest.dts
+/include/ "../../../../../../platforms/axplat-dyn/boards/qemu-riscv64/axvisor/guests/riscv-plic-guest.dts"
+
+/ {
+    axvisor,virtual-aia;
+};
+
+&{/cpus/cpu@0} {
+    riscv,isa = "rv64imafdc_zicsr_zifencei_ssaia_sstc";
+};

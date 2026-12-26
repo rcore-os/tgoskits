@@ -30,8 +30,13 @@ mod capabilities;
 mod console;
 pub(crate) use console::ConsoleBuffers;
 pub(crate) mod fdt;
-#[cfg(all(feature = "fault-injection", not(feature = "host-test")))]
+#[cfg(all(
+    feature = "fault-injection",
+    not(feature = "host-test"),
+    not(feature = "aia-runtime-test")
+))]
 mod hardware_guest;
+pub(crate) use fdt::{GuestImsic, validate_imsic_host};
 mod hsm;
 mod ipi;
 mod irq;
@@ -50,7 +55,7 @@ pub(crate) fn apply_interrupt_event(
 ) -> AxVmResult {
     let owner = devices
         .services()
-        .require::<irq::RiscvPlicRuntimeKey>()
+        .require::<irq::RiscvIrqRuntimeKey>()
         .map_err(|error| AxVmError::device("resolve RISC-V interrupt owner", error))?;
     crate::irq::model::InterruptControllerOwner::apply_source(owner.as_ref(), event)
         .map_err(|error| AxVmError::interrupt("apply RISC-V interrupt event", error))
@@ -58,12 +63,12 @@ pub(crate) fn apply_interrupt_event(
 
 /// Per-runtime entry payload for the RISC-V architecture.
 ///
-/// It retains only the fixed guest-hart topology and a narrow VM-local vPLIC
+/// It retains only the fixed guest-hart topology and a narrow VM-local interrupt
 /// delivery port extracted from the owning resources. The complete VM,
 /// `RunServices`, device runtime, physical IRQ bridge, and sleepable state locks
 /// are never reachable from a hardware entry.
 pub(crate) struct RiscvEntry {
-    plic: irq::VplicDeliveryPort,
+    interrupts: irq::DeliveryPort,
     topology: hsm::HartTopology,
 }
 
@@ -101,9 +106,9 @@ impl RiscvEntry {
                 width,
                 data,
                 advance,
-                touches_vplic: self
-                    .plic
-                    .contains_guest_addr(riscv_guest_phys_addr_to_ax(addr)),
+                wake_controller_targets: self
+                    .interrupts
+                    .needs_mmio_wake(riscv_guest_phys_addr_to_ax(addr)),
             },
             RiscvVmExit::NestedPageFault { addr, access_flags } => {
                 RiscvExit::NestedPageFault { addr, access_flags }
@@ -169,10 +174,10 @@ impl ArchOps for Riscv64Arch {
         resources: &AxVMResources,
         _signals: Arc<RunSignals>,
     ) -> AxVmResult<Self::Entry> {
-        let plic = resources
+        let interrupts = resources
             .devices()?
             .services()
-            .require::<irq::RiscvPlicRuntimeKey>()
+            .require::<irq::RiscvIrqRuntimeKey>()
             .map_err(|error| {
                 crate::AxVmError::device("resolve RISC-V interrupt controller", error)
             })?
@@ -180,15 +185,18 @@ impl ArchOps for Riscv64Arch {
         let topology = hsm::HartTopology::new(&crate::vm::prepare::vcpus::VcpuPlacement::mappings(
             &resources.vcpu_placements,
         ));
-        Ok(RiscvEntry { plic, topology })
+        Ok(RiscvEntry {
+            interrupts,
+            topology,
+        })
     }
 
     fn enter_runtime(vm: &mut AxVM, signals: &Arc<RunSignals>) -> AxVmResult {
-        vplic_runtime(vm)?.activate(signals.clone())
+        irq_runtime(vm)?.activate(signals.clone())
     }
 
     fn exit_runtime(vm: &mut AxVM, _signals: &Arc<RunSignals>) -> AxVmResult {
-        vplic_runtime(vm)?.deactivate()
+        irq_runtime(vm)?.deactivate()
     }
 
     fn prepare_vcpu(
@@ -199,12 +207,8 @@ impl ArchOps for Riscv64Arch {
         Ok(())
     }
 
-    /// Rederives VSEIP from the VM-local vPLIC on the loaded owner.
-    ///
-    /// The vPLIC remains the sole owner of pending and delivery state, and no
-    /// remote register write ever reaches a different vCPU. This hook runs
-    /// inside the engine's loaded scope, so the controller-derived level is
-    /// committed to this vCPU's saved CSR image and reflected into hardware.
+    /// Synchronize the PLIC level or merge queued identities into the
+    /// bound IMSIC. Only the current vCPU may modify its live CSR bank.
     fn before_guest(vcpu: &mut Self::VCpu, vcpu_id: usize, entry: &Self::Entry) -> AxVmResult {
         VcpuLocalInterrupts::prepare_entry(vcpu).map_err(|error| {
             crate::vcpu::map_vcpu_backend_error(
@@ -212,7 +216,15 @@ impl ArchOps for Riscv64Arch {
                 riscv_error_to_backend(error),
             )
         })?;
-        let asserted = entry.plic.vcpu_has_deliverable_irq(vcpu_id)?;
+        if let Some(words) = entry.interrupts.take_msi() {
+            return vcpu.backend.post_msi(words).map_err(|error| {
+                crate::vcpu::map_vcpu_backend_error(
+                    "post guest IMSIC identities",
+                    riscv_error_to_backend(error),
+                )
+            });
+        }
+        let asserted = entry.interrupts.vcpu_has_deliverable_irq(vcpu_id)?;
         vcpu.sync_vseip_level(asserted)
             .map_err(|error| crate::vcpu::map_vcpu_backend_error("synchronize RISC-V VSEIP", error))
     }
@@ -368,7 +380,7 @@ impl ArchOps for Riscv64Arch {
                 width,
                 data,
                 advance,
-                touches_vplic,
+                wake_controller_targets,
             } => {
                 let access = MmioWriteExit {
                     addr: riscv_guest_phys_addr_to_ax(addr),
@@ -385,8 +397,8 @@ impl ArchOps for Riscv64Arch {
                         access_flags: MappingFlags::WRITE,
                     }));
                 }
-                if touches_vplic {
-                    wake_vplic_targets(services)?;
+                if wake_controller_targets {
+                    wake_irq_targets(services)?;
                 }
                 // Retire the completed store by stepping over it; it has no
                 // destination register.
@@ -529,15 +541,22 @@ impl ArchOps for Riscv64Arch {
     }
 
     fn wait_for_event(
-        _vcpu: &mut Self::VCpu,
+        vcpu: &mut Self::VCpu,
         vcpu_id: usize,
         entry: &Self::Entry,
         wait: &VcpuWait,
     ) -> AxVmResult {
-        let plic = entry.plic.clone();
+        if vcpu.backend.imsic_ready() {
+            return Ok(());
+        }
+        let interrupts = entry.interrupts.clone();
         // The canonical predicate owns the wake, park, IRQ, and work atomics;
         // only the controller-derived VSEIP state is added here.
-        wait.wait_until(move || plic.vcpu_has_deliverable_irq(vcpu_id).unwrap_or(false));
+        wait.wait_until(move || {
+            interrupts
+                .vcpu_has_deliverable_irq(vcpu_id)
+                .unwrap_or(false)
+        });
         Ok(())
     }
 }
@@ -554,33 +573,25 @@ impl CpuOn for Riscv64Arch {
     }
 }
 
-/// Wakes every run-bound vCPU after a guest vPLIC register access.
-///
-/// An enable, priority, threshold, or claim/complete write can make *other*
-/// vCPUs deliverable, so the exiting issuer alone is not enough. The vPLIC is
-/// still the sole owner of pending and delivery state: it published the new
-/// state before this call, and each woken owner rederives VSEIP from the
-/// controller at its next bound `before_guest`. Wakes happen here in task
-/// context, outside every controller raw guard, and are derived from the
-/// run's fixed active-vCPU mask rather than the complete VM. A vCPU with no
-/// live activation is simply not deliverable yet and is skipped.
-fn wake_vplic_targets(services: &RunServices) -> AxVmResult {
+/// Publish wakeups after MMIO has updated controller state and released
+/// its locks. A PLIC register change can affect other active vCPUs too.
+fn wake_irq_targets(services: &RunServices) -> AxVmResult {
     let signals = services.signals();
     let mut active = services.active_mask();
     while active != 0 {
         let vcpu_id = active.trailing_zeros() as usize;
         active &= active - 1;
         if let Err(error) = signals.kick(vcpu_id) {
-            trace!("RISC-V vPLIC change could not wake vCPU {vcpu_id}: {error:?}");
+            trace!("RISC-V controller change could not wake vCPU {vcpu_id}: {error:?}");
         }
     }
     Ok(())
 }
 
-fn vplic_runtime(vm: &AxVM) -> AxVmResult<Arc<irq::RiscvPlicRuntime>> {
+fn irq_runtime(vm: &AxVM) -> AxVmResult<Arc<irq::RiscvIrqRuntime>> {
     vm.get_devices()?
         .services()
-        .require::<irq::RiscvPlicRuntimeKey>()
+        .require::<irq::RiscvIrqRuntimeKey>()
         .map_err(Into::into)
 }
 
@@ -723,21 +734,36 @@ impl VmArchVcpuOps for AxvmRiscvVcpu {
     }
 }
 
-pub(crate) struct AxvmRiscvPerCpu(ax_cpu::virtualization::PerCpu);
+pub(crate) struct AxvmRiscvPerCpu {
+    cpu: ax_cpu::virtualization::PerCpu,
+    imsic_banks: usize,
+}
+
+impl AxvmRiscvPerCpu {
+    pub(crate) fn imsic_banks(&self) -> usize {
+        self.imsic_banks
+    }
+}
 
 impl VmArchPerCpuOps for AxvmRiscvPerCpu {
     fn new(_cpu_id: usize) -> BackendResult<Self> {
-        Ok(Self(ax_cpu::virtualization::PerCpu::new()))
+        Ok(Self {
+            cpu: ax_cpu::virtualization::PerCpu::new(),
+            imsic_banks: 0,
+        })
     }
 
     fn is_enabled(&self) -> bool {
-        self.0.is_enabled()
+        self.cpu.is_enabled()
     }
 
     fn hardware_enable(&mut self) -> BackendResult {
         // SAFETY: AxVM's current-percpu mutation holds its IRQ/preemption guard
         // and exclusively owns this hart before any vCPU can bind.
-        unsafe { self.0.enable() }.map_err(cpu_virtualization_error)?;
+        unsafe { self.cpu.enable() }.map_err(cpu_virtualization_error)?;
+        // SAFETY: the hart is pinned and IRQs are masked. No vCPU or
+        // notification handler has been published on this hart yet.
+        self.imsic_banks = unsafe { self.cpu.probe_guest_file(1) };
         // Physical IRQ source ownership remains in the host integration.
         unsafe {
             ax_cpu::interrupt::enable_source(ax_cpu::interrupt::Interrupt::SupervisorExternal);
@@ -749,15 +775,15 @@ impl VmArchPerCpuOps for AxvmRiscvPerCpu {
 
     fn hardware_disable(&mut self) -> BackendResult {
         // SAFETY: AxVM retires the current per-CPU owner with all vCPUs unloaded.
-        unsafe { self.0.disable() }.map_err(cpu_virtualization_error)
+        unsafe { self.cpu.disable() }.map_err(cpu_virtualization_error)
     }
 
     fn max_guest_page_table_levels(&self) -> usize {
-        self.0.max_guest_page_table_levels()
+        self.cpu.max_guest_page_table_levels()
     }
 
     fn guest_phys_addr_bits(&self) -> usize {
-        self.0.guest_phys_addr_bits()
+        self.cpu.guest_phys_addr_bits()
     }
 }
 

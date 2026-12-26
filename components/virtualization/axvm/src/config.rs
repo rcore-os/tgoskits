@@ -118,6 +118,8 @@ pub struct AxVMConfig {
     serial_profile: GuestSerialProfile,
     serial_firmware_identity: Option<GuestSerialFirmwareIdentity>,
     gic_profile: Option<GuestGicProfile>,
+    #[cfg(target_arch = "riscv64")]
+    pub(crate) virtual_aia: Option<crate::arch::current::GuestImsic>,
     plic_profile: Option<GuestPlicProfile>,
     timer_profile: Option<GuestTimerProfile>,
     serial_backend_factory: Arc<dyn SerialBackendFactory>,
@@ -206,6 +208,8 @@ impl AxVMConfig {
             serial_profile,
             serial_firmware_identity: None,
             gic_profile: machine.gic,
+            #[cfg(target_arch = "riscv64")]
+            virtual_aia: None,
             plic_profile: machine.plic,
             timer_profile: machine.timer,
             serial_backend_factory: params

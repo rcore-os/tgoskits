@@ -112,6 +112,7 @@ pub(crate) struct RiscvVcpu {
     regs: Vcpu<VectorMemory>,
     sbi: RISCVVCpuSbi,
     binding: Option<GuestBinding>,
+    imsic: Option<super::imsic::File>,
     hart_id: usize,
     /// The last guest comparator written through SBI/SSTC.  Keeping this in
     /// the owner value lets pause/resume re-install the same deadline without
@@ -210,6 +211,7 @@ impl RiscvVcpu {
             regs,
             sbi: RISCVVCpuSbi::default(),
             binding: None,
+            imsic: config.imsic.map(super::imsic::File::new),
             hart_id: config.hart_id,
             timer_deadline: None,
             vector_host_cpu_id,
@@ -323,9 +325,21 @@ impl RiscvVcpu {
                 return Err(RiscvVcpuError::Unsupported);
             }
         }
+        if let Some(file) = &self.imsic {
+            use crate::host::HostCpu;
+            if crate::host::default_host().this_cpu_id() != file.cpu {
+                return Err(RiscvVcpuError::Unsupported);
+            }
+            self.regs.guest_regs.hstatus |= 1 << 12;
+        }
         // SAFETY: AxVM holds the current-CPU scope through the matching unload;
         // this vCPU's roots remain owned by the VM for that complete scope.
-        self.binding = Some(unsafe { GuestBinding::load(&self.regs) }.map_err(binding_error)?);
+        let binding = unsafe { GuestBinding::load(&self.regs) }.map_err(binding_error)?;
+        if let Some(file) = &mut self.imsic {
+            // SAFETY: exclusive binding on the validated pinned hart.
+            unsafe { file.exchange()? };
+        }
+        self.binding = Some(binding);
         self.sbi.pmu.backend_bind();
         Ok(())
     }
@@ -334,12 +348,30 @@ impl RiscvVcpu {
     pub(crate) fn unbind(&mut self) -> RiscvVcpuResult {
         let binding = self.binding.take().ok_or(RiscvVcpuError::BadState)?;
         self.sbi.pmu.backend_unbind();
+        if let Some(file) = &mut self.imsic {
+            // SAFETY: this binding owns the file until the bank is saved.
+            unsafe { file.exchange()? };
+        }
         // SAFETY: the caller retains the same current-CPU scope and excludes
         // concurrent access to the register image being captured.
         unsafe {
             binding.unload(&mut self.regs);
         }
         Ok(())
+    }
+
+    pub(crate) fn post_msi(&mut self, words: [usize; 4]) -> RiscvVcpuResult {
+        if self.binding.is_none() {
+            return Err(RiscvVcpuError::BadState);
+        }
+        self.imsic
+            .as_mut()
+            .ok_or(RiscvVcpuError::BadState)?
+            .post(words)
+    }
+
+    pub(crate) fn imsic_ready(&self) -> bool {
+        self.imsic.as_ref().is_some_and(super::imsic::File::ready)
     }
 
     /// Set one of the vCPU's general purpose registers.

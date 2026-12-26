@@ -205,5 +205,9 @@ mod tests {
     }
 }
 
-#[cfg(all(feature = "fault-injection", not(feature = "host-test")))]
+#[cfg(all(
+    feature = "fault-injection",
+    not(feature = "host-test"),
+    not(feature = "aia-runtime-test")
+))]
 mod hardware_tests;

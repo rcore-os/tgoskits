@@ -519,6 +519,22 @@ impl<A: VmArchVcpuOps> AxVCpu<A> {
         operation(&mut self.arch_vcpu)
     }
 
+    #[cfg(all(
+        target_arch = "riscv64",
+        feature = "aia-runtime-test",
+        not(feature = "host-test")
+    ))]
+    pub(crate) fn with_backend_bound_current_cpu<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> T,
+    ) -> AxVmResult<T> {
+        PinnedBackend(self).with_pin(|backend, cpu| {
+            let bindings = axvm_execution::Bindings::new();
+            let binding = bindings.try_begin(cpu).unwrap();
+            axvm_execution::with_bound(binding, backend, |pinned| operation(pinned.0))
+        })
+    }
+
     /// Installs a nested page-table configuration through the owner boundary.
     pub(crate) fn set_nested_page_table(&mut self, config: NestedPagingConfig) -> AxVmResult {
         self.with_backend(|backend| {

@@ -60,6 +60,7 @@ impl Riscv64Arch {
                     dtb_addr: dtb_addr.as_usize(),
                     vector_register_bytes,
                     vector_host_cpu_id,
+                    imsic: config.virtual_aia,
                 })
             })?;
             let devices = PreparedDevices::build_planned(resources, ports)?;
@@ -127,6 +128,25 @@ fn plan_devices(
         .filter(|mask| *mask != 0)
         .map(|mask| mask.trailing_zeros() as usize)
         .ok_or_else(|| AxVmError::invalid_config("missing RISC-V boot vCPU placement"))?;
+    if let Some(file) = config.virtual_aia
+        && (placements.len() != 1
+            || placements[0].1 != Some(1 << physical_target_cpu)
+            || file.cpu != physical_target_cpu
+            || !config.pass_through_irqs().is_empty()
+            || !config.pass_through_addresses().is_empty())
+    {
+        return Err(AxVmError::invalid_config(
+            "virtual AIA requires one pinned vCPU without passthrough",
+        ));
+    }
+    if let Some(file) = config.virtual_aia
+        && crate::percpu::cpu_imsic_banks(file.cpu) != Some(file.banks())
+    {
+        return ax_err!(
+            Unsupported,
+            "IMSIC guest file capacity does not match the target CPU"
+        );
+    }
     use ax_irq::riscv64_hv::GuestIrqUse;
 
     // Only an interrupt input with no guest access to physical I/O may
@@ -140,22 +160,30 @@ fn plan_devices(
     } else {
         GuestIrqUse::AssignedDevice
     };
-    let controller_id = DeviceNodeId::new("plic")?;
+    let length = if config.virtual_aia.is_some() {
+        0x5000
+    } else {
+        profile.length
+    };
+    let controller_id = DeviceNodeId::new(if config.virtual_aia.is_some() {
+        "aplic"
+    } else {
+        "plic"
+    })?;
     let controller = DeviceNodeSpec::host_replacement(
         controller_id.clone(),
         irq::model(
+            config.virtual_aia,
             config.id(),
             placements.len(),
-            profile.base,
-            profile.length,
+            (profile.base, length),
             config.pass_through_irqs(),
             physical_target_cpu,
             usage,
         )?,
     )
     .with_firmware_binding(DeviceFirmwareBinding::FdtNode(profile.node_path.clone()));
-    let replacement_ranges =
-        std::vec![profile.base as u64..profile.base as u64 + profile.length as u64,];
+    let replacement_ranges = std::vec![profile.base as u64..profile.base as u64 + length as u64,];
     let mut nodes = std::vec![controller];
     crate::configured::append_configured_devices(
         config,
@@ -212,3 +240,6 @@ fn nested_paging_config(
         _ => ax_err!(InvalidInput, "unsupported RISC-V G-stage levels"),
     }
 }
+
+#[cfg(all(feature = "aia-runtime-test", not(feature = "host-test")))]
+mod aia_tests;

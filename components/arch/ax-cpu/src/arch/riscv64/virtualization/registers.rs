@@ -24,7 +24,7 @@ impl<M: StateMemory> Vcpu<M> {
         self.guest_regs.hstatus = (1 << 7) | (1 << 8) | (2 << 32);
         self.virtual_hs_csrs.hie = (1 << 2) | (1 << 6) | (1 << 10);
         self.virtual_hs_csrs.hvip = 0;
-        self.virtual_hs_csrs.hgeie = 0;
+        self.vs_csrs.vsiselect = 0;
         #[cfg(feature = "riscv-sstc")]
         {
             self.vs_csrs.vstimecmp = usize::MAX;

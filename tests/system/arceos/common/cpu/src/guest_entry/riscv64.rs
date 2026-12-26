@@ -1,3 +1,6 @@
+#[cfg(feature = "guest-imsic")]
+mod aia;
+
 use core::{cell::UnsafeCell, num::NonZeroUsize};
 
 use ax_alloc::{OwnedPages, PageRequest, UsageKind, global_allocator};
@@ -324,6 +327,8 @@ pub fn run() {
         registers::sstatus::set_fs(registers::FS::Dirty);
         original_fp.save();
         core::arch::asm!("csrrw {}, sie, zero", out(reg) saved_sie, options(nostack));
+        #[cfg(feature = "guest-imsic")]
+        aia::check(&cpu);
         // No address translation or delegation is needed by this trusted
         // straight-line guest. There is no live VM or vCPU on this test hart.
         core::arch::asm!("csrw hgatp, zero", "csrw vsatp, zero",

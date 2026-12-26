@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 
 [dev-dependencies]
+riscv_vaplic.workspace = true
 ax-plat = { path = "../../../platform/ax-plat" }
 axdevice = { path = "../../axdevice" }
 axdevice_base = { path = "../../axdevice_base" }

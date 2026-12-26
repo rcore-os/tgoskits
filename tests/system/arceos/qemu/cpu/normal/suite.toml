@@ -186,7 +186,7 @@ mode = "normal"
 build_config = "configs/riscv64/riscv-sstc/build.toml"
 qemu_config = "configs/riscv64/riscv-sstc/qemu.toml"
 pin_to_boot_cpu = false
-features = ["cpu-tests/sstc"]
+features = ["cpu-tests/sstc", "cpu-tests/guest-imsic"]
 
 [[batches.riscv-sstc.tests]]
 id = "guest-entry"

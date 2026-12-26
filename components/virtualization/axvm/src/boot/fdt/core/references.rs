@@ -63,6 +63,73 @@ fn interrupt_parent(
     Err(invalid())
 }
 
+/// Expand one-cell PLIC references before changing the provider's cell count.
+/// Resolve both encodings against the original tree, including fallback
+/// interrupts on nodes which also carry interrupts-extended.
+#[cfg(target_arch = "riscv64")]
+pub(crate) fn expand_plic_interrupts(
+    tree: &mut super::tree::FdtTree,
+    controller: NodeId,
+    flags: impl Fn(u32) -> AxVmResult<u32>,
+) -> AxVmResult {
+    let fdt = tree.inner();
+    let handles = phandle_index(fdt)?;
+    if cell_count(fdt, controller, "#interrupt-cells", None)? != 1 {
+        return Err(invalid_reference(fdt, controller, "#interrupt-cells"));
+    }
+    let mut changes = Vec::new();
+    for id in fdt.iter_node_ids() {
+        let node = fdt.node(id).unwrap();
+        if let Some(property) = node.get_property("interrupts")
+            && interrupt_parent(fdt, &handles, id)? == controller
+        {
+            if property.data.is_empty() || !property.data.len().is_multiple_of(4) {
+                return Err(invalid_reference(fdt, id, "interrupts"));
+            }
+            let mut cells = Vec::new();
+            for source in property.get_u32_iter() {
+                cells.extend([source, flags(source)?]);
+            }
+            changes.push((id, "interrupts", cells));
+        }
+        for name in ["interrupts-extended", "interrupt-map"] {
+            let Some(property) = node.get_property(name) else {
+                continue;
+            };
+            let offsets = reference_offsets(fdt, &handles, id, property)?
+                .ok_or_else(|| invalid_reference(fdt, id, name))?;
+            let input = property.get_u32_iter().collect::<Vec<_>>();
+            let mut cells = Vec::new();
+            let mut start = 0;
+            for offset in offsets {
+                if handles[&input[offset]] != controller {
+                    continue;
+                }
+                // A nexus also needs address and mask translation.
+                if name == "interrupt-map" {
+                    return Err(crate::AxVmError::invalid_config(
+                        "virtual AIA cannot translate PLIC interrupt-map entries",
+                    ));
+                }
+                let end = offset + 2;
+                cells.extend_from_slice(&input[start..end]);
+                cells.push(flags(input[offset + 1])?);
+                start = end;
+            }
+            if start != 0 {
+                cells.extend_from_slice(&input[start..]);
+                changes.push((id, name, cells));
+            }
+        }
+    }
+    for (id, name, cells) in changes {
+        let mut property = Property::new(name, Vec::new());
+        property.set_u32_ls(&cells);
+        tree.set_property(id, property)?;
+    }
+    Ok(())
+}
+
 /// Reads the effective interrupt references used by the device driver.
 pub(super) fn interrupts(
     source: &Fdt,

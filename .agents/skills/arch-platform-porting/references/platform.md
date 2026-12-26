@@ -42,6 +42,8 @@ AArch64 客户机请求固件服务时，PSCI 生命周期由虚拟机处理。�
 
 RISC-V 直通由 `GuestFdtPolicy` 要求宿主设备树确认物理资源。`resolve_projected_passthrough()` 使用相同的设备选择结果核对中断源、寄存器和 PCI 窗口，拒绝部分重叠的总线翻译。APLIC 的触发方式来自宿主，客户机 PLIC 只声明来源号。先用 `cargo xtask axvisor test qemu --arch riscv64 --test-case qemu/riscv64/aplic-passthrough,qemu/riscv64/plic-passthrough` 核对磁盘读写、中断计数和关机后的资源保留，再按 [K3 板测说明](../../../../tests/system/axvisor/board/bananapi-k3/README.md) 核对 GMAC、UFS 和跨 VM 占用冲突。客户机停止不能证明设备 DMA 已停稳，缺少回收证明时必须保留内存和设备租约。
 
+RISC-V 虚拟 AIA 使用显式客户机 DTB 根属性 `axvisor,virtual-aia`。按[设备树身份设计](../../../../docs/design/axvisor-fdt-identity.md#risc-v-虚拟-aia)核对单 vCPU 绑核、目标核的 IMSIC 和客户机 phandle。运行 `cargo xtask axvisor test qemu --arch riscv64 --test-case qemu/riscv64/aia`，核对 VM1 的虚拟 PLIC、VM2 的 APLIC MSI 转发和 IMSIC 探测，并分别检查两台客户机的 VirtIO 读盘中断增量。仅有宿主 AIA 探测日志不能证明客户机使用了 AIA。 在 BananaPi-K3 上按[K3 板测说明](../../../../tests/system/axvisor/board/bananapi-k3/README.md#23-虚拟-aia)检查 `riscv,num-guest-ids` 和客户机串口中断增量。确认客户机使用 63 个 ID，宿主的 `riscv,num-ids` 为 511。
+
 ## 对称多处理前的运行时控制台
 
 派生客户机设备树过滤 CPU 依赖节点时，同时移除失效的 `cpu-idle-states` 与 `next-level-cache` 引用。客户机已有有效 `stdout-path` 时，不根据 runtime 自动分配的 ttyS 编号硬编码 `console=ttyS<n>`；显式 ttyS 编号必须匹配运行时注册表，解析失败不应由操作系统侧单串口兜底掩盖。

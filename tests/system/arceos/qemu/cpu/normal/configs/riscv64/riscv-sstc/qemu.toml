@@ -1,4 +1,4 @@
-args = ["-cpu", "rv64,h=true,sstc=true", "-m", "1G", "-smp", "1", "-display", "none", "-serial", "mon:stdio"]
+args = ["-machine", "virt,aia=aplic-imsic,aia-guests=7", "-cpu", "rv64,h=true,sstc=true", "-m", "1G", "-smp", "1", "-display", "none", "-serial", "mon:stdio"]
 timeout = 60
 uefi = false
 to_bin = true

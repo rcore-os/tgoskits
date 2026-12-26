@@ -36,6 +36,7 @@ expect-h = []
 expect-svm = []
 stage2-tlb = ["guest-entry", "ax-std/smp", "ax-std/ipi"]
 sstc = ["guest-entry", "ax-cpu/riscv-sstc"]
+guest-imsic = ["guest-entry", "dep:riscv_vaplic", "dep:ax-mm", "dep:axdevice_base"]
 expect-no-sstc = ["sstc"]
 # Keep runtime paging without pulling in the paging suite's fault injection.
 boot-trap = ["ax-std/paging"]
@@ -46,6 +47,8 @@ ax-irq.workspace = true
 ax-percpu.workspace = true
 ax-plat.workspace = true
 ax-time.workspace = true
+riscv_vaplic = { workspace = true, optional = true }
+axdevice_base = { workspace = true, optional = true }
 ax-alloc.workspace = true
 ax-cpu.workspace = true
 ax-std = { workspace = true, default-features = false, features = ["alloc"] }

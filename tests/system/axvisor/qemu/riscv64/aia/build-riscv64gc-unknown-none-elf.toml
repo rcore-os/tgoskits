@@ -1,5 +1,4 @@
-# Host compilation matches the PLIC smoke case; these guests use an explicit
-# virtual PLIC DTB independently of the host APLIC/IMSIC topology.
+# VM1 keeps the virtual PLIC on an AIA host. VM2 opts into APLIC and IMSIC.
 # See the aarch64 unified QEMU build for why `web-ui` rides along here.
 features = [
     "ax-driver/nvme",

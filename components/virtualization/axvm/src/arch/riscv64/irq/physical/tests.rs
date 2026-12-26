@@ -22,7 +22,7 @@ use axvm_types::{GuestPhysAddr, InterruptTriggerMode};
 use riscv_vplic::*;
 
 use super::{
-    super::{RiscvPlicDevice, RiscvPlicRuntime},
+    super::{Controller, RiscvIrqDevice, RiscvIrqRuntime},
     *,
 };
 
@@ -250,7 +250,7 @@ impl Worker {
     }
 }
 
-fn runtime(sources: &[u32]) -> AxVmResult<Arc<RiscvPlicRuntime>> {
+fn runtime(sources: &[u32]) -> AxVmResult<Arc<RiscvIrqRuntime>> {
     initialize_platform();
     let vplic = Arc::new(VPlicGlobal::new(GuestPhysAddr::from(BASE), Some(0x60_0000), 2).unwrap());
     let mappings = sources
@@ -262,10 +262,10 @@ fn runtime(sources: &[u32]) -> AxVmResult<Arc<RiscvPlicRuntime>> {
             trigger: InterruptTriggerMode::LevelTriggered,
         })
         .collect::<Vec<_>>();
-    RiscvPlicRuntime::new(
+    RiscvIrqRuntime::new(
         7,
         1,
-        vplic,
+        Controller::Plic(vplic),
         resolve_mappings(&mappings, GuestIrqUse::InterruptOnly)?,
         0,
     )
@@ -278,10 +278,10 @@ fn inputs(bridge: &PhysicalIrqBridge) -> Arc<RunInputs> {
     }
 }
 
-fn start(source: usize) -> RiscvPlicDevice {
+fn start(source: usize) -> RiscvIrqDevice {
     let runtime = runtime(&[source as u32]).unwrap();
-    let device = RiscvPlicDevice { runtime };
-    device.runtime.physical.start().unwrap();
+    let device = RiscvIrqDevice { runtime };
+    device.runtime.physical.as_ref().unwrap().start().unwrap();
     write(&device, source * 4, 1).unwrap();
     write(
         &device,
@@ -309,7 +309,7 @@ fn access(offset: usize) -> DeviceAccess {
     )
 }
 
-fn claim(device: &RiscvPlicDevice) -> u64 {
+fn claim(device: &RiscvIrqDevice) -> u64 {
     device
         .read(
             &access(CLAIM),
@@ -318,7 +318,7 @@ fn claim(device: &RiscvPlicDevice) -> u64 {
         .unwrap()
 }
 
-fn write(device: &RiscvPlicDevice, offset: usize, value: u64) -> DeviceResult {
+fn write(device: &RiscvIrqDevice, offset: usize, value: u64) -> DeviceResult {
     device.write(
         &access(offset),
         value,
@@ -329,8 +329,10 @@ fn write(device: &RiscvPlicDevice, offset: usize, value: u64) -> DeviceResult {
 #[test]
 fn one_host_level_claim_cannot_be_claimed_again_before_host_completion() {
     let device = start(8);
-    let bridge = &device.runtime.physical;
-    let vplic = &device.runtime.vplic;
+    let bridge = device.runtime.physical.as_ref().unwrap();
+    let Controller::Plic(vplic) = &device.runtime.controller else {
+        unreachable!()
+    };
     let port = device.runtime.delivery_port();
     publish_physical_external_claim(issue(8, 1, None)).unwrap();
     assert!(!vplic.is_pending(8).unwrap());
@@ -396,14 +398,14 @@ fn physical_input_cannot_be_reused_by_a_virtual_producer() {
     };
     assert!(runtime.submit(pulse).is_err());
     assert!(runtime.apply_source(pulse).is_err());
-    assert!(!runtime.vplic.is_pending(17).unwrap());
+    assert!(!runtime.controller.is_pending(17).unwrap());
     runtime.deactivate().unwrap();
 }
 
 #[test]
 fn failed_mask_keeps_stop_retryable() {
     let device = start(9);
-    let bridge = &device.runtime.physical;
+    let bridge = device.runtime.physical.as_ref().unwrap();
     let line = &LINES[9];
     publish_physical_external_claim(issue(9, 91, None)).unwrap();
     line.fail_mask.store(true, Ordering::Release);
@@ -419,7 +421,7 @@ fn failed_mask_keeps_stop_retryable() {
 #[test]
 fn eoi_during_injection_is_retained_by_the_worker() {
     let device = start(10);
-    let bridge = &device.runtime.physical;
+    let bridge = device.runtime.physical.as_ref().unwrap();
     let run = inputs(bridge);
     let (injecting, pending, resume_injection) = Pause::new();
     let (completing, active, resume_completion) = Pause::new();
@@ -460,7 +462,7 @@ fn eoi_during_injection_is_retained_by_the_worker() {
 #[test]
 fn failed_eoi_reports_the_backend_error_and_preserves_the_claim_for_stop() {
     let device = start(11);
-    let bridge = &device.runtime.physical;
+    let bridge = device.runtime.physical.as_ref().unwrap();
     let line = &LINES[11];
     publish_physical_external_claim(issue(11, 44, None)).unwrap();
     inputs(bridge).inject_pending();
@@ -483,11 +485,11 @@ fn failed_eoi_reports_the_backend_error_and_preserves_the_claim_for_stop() {
 fn partial_start_rolls_back_only_owned_sources_and_keeps_failed_release() {
     let owner = start(13);
     let other = runtime(&[12, 13, 14]).unwrap();
-    let bridge = &other.physical;
+    let bridge = other.physical.as_ref().unwrap();
     assert!(bridge.start().is_err());
     assert!(LINES[13].enabled.load(Ordering::Acquire));
     assert_eq!(LINES[12].masks.load(Ordering::Relaxed), 0);
-    owner.runtime.physical.stop().unwrap();
+    owner.runtime.physical.as_ref().unwrap().stop().unwrap();
     LINES[13].fail_enable.store(true, Ordering::Release);
     LINES[12].fail_release.store(true, Ordering::Release);
     assert!(matches!(
@@ -546,7 +548,7 @@ fn a_busy_delivery_returns_the_new_owner_unchanged_even_during_retry() {
 #[test]
 fn route_rejects_other_issuers_and_waits_for_a_reader_before_draining() {
     let device = start(15);
-    let bridge = &device.runtime.physical;
+    let bridge = device.runtime.physical.as_ref().unwrap();
     for domain in [3, 4] {
         let other = HostClaimSlot::new();
         let irq = IrqId::new(IrqDomainId(domain), HwIrq(15));
@@ -579,10 +581,10 @@ fn ambiguous_domains_are_rejected_before_installing_any_mapping() {
             })
             .collect::<Vec<_>>();
         let planned = super::super::model(
+            None,
             7,
             1,
-            BASE,
-            0x60_0000,
+            (BASE, 0x60_0000),
             &mappings,
             0,
             GuestIrqUse::AssignedDevice,
@@ -592,7 +594,7 @@ fn ambiguous_domains_are_rejected_before_installing_any_mapping() {
     assert!(runtime(&[16, 16]).is_err());
     assert!(runtime(&[0]).is_err());
     let device = start(16);
-    device.runtime.physical.stop().unwrap();
+    device.runtime.physical.as_ref().unwrap().stop().unwrap();
 }
 
 fn acquire(source: u32, usage: GuestIrqUse) -> Result<GuestIrqLease, IrqError> {
@@ -644,7 +646,7 @@ fn invalid_groups_do_not_program_or_consume_reserved_lines() {
 #[test]
 fn group_shutdown_retries_only_unfinished_masks_and_entry_fences() {
     let runtime = runtime(&[22, 23, 24]).unwrap();
-    let bridge = &runtime.physical;
+    let bridge = runtime.physical.as_ref().unwrap();
     bridge.start().unwrap();
     let counts = || {
         [22usize, 23, 24].map(|i| {

@@ -22,6 +22,18 @@ static CPU_GPA_BITS: [AtomicUsize; MAX_TRACKED_CPUS] =
 static CPU_TIMER_FREQUENCY_HZ: [AtomicU64; MAX_TRACKED_CPUS] =
     [const { AtomicU64::new(0) }; MAX_TRACKED_CPUS];
 #[cfg(target_arch = "riscv64")]
+static CPU_IMSIC_BANKS: [AtomicUsize; MAX_TRACKED_CPUS] =
+    [const { AtomicUsize::new(0) }; MAX_TRACKED_CPUS];
+
+#[cfg(target_arch = "riscv64")]
+pub(crate) fn cpu_imsic_banks(cpu_id: usize) -> Option<usize> {
+    cpu_enabled(cpu_id)?;
+    CPU_IMSIC_BANKS
+        .get(cpu_id)
+        .map(|banks| banks.load(Ordering::Acquire))
+}
+
+#[cfg(target_arch = "riscv64")]
 static CPU_VECTOR_REGISTER_BYTES: [AtomicUsize; MAX_TRACKED_CPUS] =
     [const { AtomicUsize::new(0) }; MAX_TRACKED_CPUS];
 
@@ -83,9 +95,10 @@ pub(crate) fn enable_current_cpu() -> AxVmResult {
     })
 }
 
-fn record_capabilities(cpu_id: usize, arch: &impl VmArchPerCpuOps) {
+fn record_capabilities(cpu_id: usize, arch: &crate::arch::current::ArchPerCpu) {
     #[cfg(target_arch = "riscv64")]
     if let Some(bytes) = CPU_VECTOR_REGISTER_BYTES.get(cpu_id) {
+        CPU_IMSIC_BANKS[cpu_id].store(arch.imsic_banks(), Ordering::Release);
         bytes.store(
             ax_cpu::capability::vector_register_bytes().unwrap_or(0),
             Ordering::Release,

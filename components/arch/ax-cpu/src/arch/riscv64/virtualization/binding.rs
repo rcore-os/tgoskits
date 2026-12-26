@@ -23,6 +23,10 @@ const HENVCFG_CBIE: usize = 3 << 4;
 const HENVCFG_CBCFE: usize = 1 << 6;
 const HENVCFG_CBZE: usize = 1 << 7;
 const HENVCFG_PBMTE: usize = 1 << 62;
+// IMSIC, AIA and indirect CSR access in Smstateen.
+pub(super) const HSTATEEN0_AIA: usize = 7 << 58;
+const HIE_SGEIE: usize = 1 << 12;
+const HSTATUS_VGEIN: usize = 0x3f << 12;
 const HSTATEEN0_ENVCFG: usize = 1 << 62;
 #[cfg(feature = "riscv-sstc")]
 const HENVCFG_STCE: usize = 1 << 63;
@@ -52,6 +56,7 @@ pub struct GuestBinding {
     host_hs: GuestVirtualHsCsrs,
     host_henvcfg: usize,
     host_hstateen0: Option<usize>,
+    host_vsiselect: Option<usize>,
     _not_send_sync: PhantomData<*mut ()>,
 }
 
@@ -64,6 +69,8 @@ impl GuestBinding {
     /// binding. No other guest binding may overlap it. Guest roots and referenced
     /// memory must remain valid and owned until the binding has been destroyed.
     /// All register values must satisfy the implemented CSR modes and permissions.
+    /// A nonzero HSTATUS.VGEIN must refer to an exclusively leased IMSIC
+    /// guest file on this hart for the entire binding, with Smaia available.
     pub unsafe fn load<M: StateMemory>(registers: &Vcpu<M>) -> Result<Self, VirtualizationError> {
         let _irqs = LocalIrqs::disable();
         let host_henvcfg = {
@@ -88,17 +95,29 @@ impl GuestBinding {
         };
         // SAFETY: the caller owns the live HS and VS CSR banks exclusively.
         let (host_vs, host_hs) = unsafe { capture_banks() };
-        let binding = Self {
+        let imsic = registers.guest_regs.hstatus & HSTATUS_VGEIN != 0;
+        let mut binding = Self {
             host_vs,
+            host_vsiselect: None,
             host_hs,
             host_henvcfg,
             host_hstateen0: super::super::capability::read_hstateen0(),
             _not_send_sync: PhantomData,
         };
         if let Some(saved) = binding.host_hstateen0 {
-            // Permit VS to configure its own userspace environment. All other
-            // state-enable permissions retain the host's existing policy.
-            write_csr!("0x60c", saved | HSTATEEN0_ENVCFG);
+            let permissions = if imsic { HSTATEEN0_AIA } else { 0 };
+            write_csr!("0x60c", saved | HSTATEEN0_ENVCFG | permissions);
+            if imsic {
+                let actual: usize = read_csr!("0x60c");
+                if actual & permissions != permissions {
+                    return Err(VirtualizationError::Unavailable);
+                }
+            }
+        }
+        if imsic {
+            // The per-hart probe established HS access before VM creation.
+            binding.host_vsiselect = Some(read_csr!("0x250"));
+            write_csr!("0x250", registers.vs_csrs.vsiselect);
         }
         // SAFETY: the caller validated the guest register image and its roots.
         unsafe {
@@ -115,7 +134,10 @@ impl GuestBinding {
     pub unsafe fn unload<M: StateMemory>(self, registers: &mut Vcpu<M>) {
         let _irqs = LocalIrqs::disable();
         // SAFETY: the caller retains this binding's exclusive current-hart scope.
-        let (vs, hs) = unsafe { capture_banks() };
+        let (mut vs, hs) = unsafe { capture_banks() };
+        if self.host_vsiselect.is_some() {
+            vs.vsiselect = read_csr!("0x250");
+        }
         registers.vs_csrs = vs;
         registers.virtual_hs_csrs = hs;
         drop(self);
@@ -133,6 +155,9 @@ impl Drop for GuestBinding {
         write_csr!("henvcfg", self.host_henvcfg);
         unsafe {
             install_banks(&self.host_vs, &self.host_hs);
+        }
+        if let Some(saved) = self.host_vsiselect {
+            write_csr!("0x250", saved);
         }
         if let Some(saved) = self.host_hstateen0 {
             write_csr!("0x60c", saved);
@@ -156,6 +181,7 @@ unsafe fn capture_banks() -> (GuestVsCsrs, GuestVirtualHsCsrs) {
             vscause: read_csr!("vscause"),
             vstval: read_csr!("vstval"),
             vsatp: read_csr!("vsatp"),
+            vsiselect: 0,
             vstimecmp: {
                 #[cfg(feature = "riscv-sstc")]
                 {
@@ -170,7 +196,6 @@ unsafe fn capture_banks() -> (GuestVsCsrs, GuestVirtualHsCsrs) {
         GuestVirtualHsCsrs {
             hie: read_csr!("hie"),
             hvip: read_csr!("hvip"),
-            hgeie: read_csr!("hgeie"),
             hgatp: read_csr!("hgatp"),
         },
     )
@@ -190,9 +215,11 @@ unsafe fn install_banks(vs: &GuestVsCsrs, hs: &GuestVirtualHsCsrs) {
     write_csr!("vsatp", vs.vsatp);
     #[cfg(feature = "riscv-sstc")]
     write_csr!("vstimecmp", vs.vstimecmp);
-    write_csr!("hie", hs.hie);
+    // HGEIE and the guest external interrupt enable belong to this hart.
+    // A vCPU switch must not mask notifications for another sleeping vCPU.
+    let live_hie: usize = read_csr!("hie");
+    write_csr!("hie", (hs.hie & !HIE_SGEIE) | (live_hie & HIE_SGEIE));
     write_csr!("hvip", hs.hvip);
-    write_csr!("hgeie", hs.hgeie);
     write_csr!("hgatp", hs.hgatp);
     // SAFETY: installing another VS root/VMID requires local two-stage
     // translation invalidation before any subsequent guest memory access.

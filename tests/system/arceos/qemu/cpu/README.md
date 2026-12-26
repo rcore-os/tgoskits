@@ -115,3 +115,11 @@ PMU与cpufreq由Rust标准库kernel批次复用CPU库，IPI复用原Rust实现�
 cargo xtask arceos test qemu --arch loongarch64 --test-group cpu
 cargo xtask arceos test qemu --arch loongarch64 --test-group cpu --test-case unaligned-fixup
 ```
+
+## RISC-V VS 外部中断
+
+运行 `cargo xtask arceos test qemu --arch riscv64 --test-group cpu --test-case riscv-sstc`。现有单核 SSTC 批次同时打开 `guest-imsic`，使用 QEMU virt 的 `aia=aplic-imsic,aia-guests=7`。其他批次保留原有中断控制器。
+
+测试通过 `Device` 访问虚拟 APLIC，配置源 5 向客户机 hart 0 发送 EIID 12。宿主把它写入第二个硬件文件。测试在关中断窗口内同步检查 HGEIE 和 HGEIP，验证通知只取一次、晚于消息开放通知时能发现 pending，以及另一个文件的通知位不受影响。第一个 VS 上下文运行时必须看不到这条中断，第二个必须进入 VS 外部中断向量，读写 `stopei` 后不能重复领取。宿主清理并回收两个文件，第三个上下文检查复用后的投递、使能和高位待处理寄存器。全部断言通过后输出 `CPU_GUEST_IMSIC_OK`，整批仍以 `CPU_BATCH_OK` 为准。
+
+地址和容量只用于这个 QEMU 机型。用例由宿主发起设备访问，可信 VS 代码使用 Bare 地址转换。它不覆盖 AxVM 设备树生成、客户机 MMIO 缺页转发、WFI 唤醒、设备直通和跨核迁移。

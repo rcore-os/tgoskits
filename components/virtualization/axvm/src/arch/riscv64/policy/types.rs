@@ -382,7 +382,7 @@ pub enum RiscvExit {
         data: u64,
         /// Instruction length retired only after the device access succeeds.
         advance: usize,
-        touches_vplic: bool,
+        wake_controller_targets: bool,
     },
     /// Guest-stage page fault that was not decoded as an MMIO access.
     NestedPageFault {

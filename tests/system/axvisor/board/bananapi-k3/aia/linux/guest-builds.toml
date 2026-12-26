@@ -1,0 +1,9 @@
+# Check the two local assets before allocating the board.
+host_prepare = ["sh", "-ec", '''
+for image in qemu-riscv64/linux/linux-qemu initramfs-riscv64-busybox.cpio.gz/initramfs-riscv64-busybox.cpio.gz; do
+    test -s "target/axbuild/images/$image" || {
+        echo "Missing RISC-V image: target/axbuild/images/$image" >&2
+        exit 1
+    }
+done
+''']

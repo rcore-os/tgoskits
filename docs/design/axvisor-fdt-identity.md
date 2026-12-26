@@ -108,3 +108,17 @@ AArch64 QEMU smoke 通过 1/1。RISC-V smoke 首次在第二个客户机启动�
 2026-10-02 CPU cooling 与定时器禁用修复：增强现有 CPU 投影及定时器安装测试，先在未修复实现上分别确认 cooling-map 残留和普通定时器禁用被拒绝，两种 AxVM 功能组合均出现这两个确定性失败。修复后以隔离工作树提交快照运行 `cargo xtask test --since bbb89d8ee`，两个组合分别通过 455、472 项，关联集成测试通过 10 项；主工作区源码与该快照一致。测试同时验证混合 cooling-map 的非 CPU 条目和参数得到保留、最终树可再次解析依赖，以及架构定时器仍禁止显式禁用。
 
 本轮 `cargo fmt --package axvm`、差异检查及 `cargo xtask clippy --package axvm` 的 25 项检查通过。AArch64 和 RISC-V 的 `cargo xtask axvisor test qemu --arch <arch> --test-case smoke` 均通过 1/1，完成双客户机启动与磁盘隔离检查；实体板卡未运行。此前 RISC-V 超时的根因仍未定位，本轮通过不改变该限制。
+
+## RISC-V 虚拟 AIA
+
+AxVM 默认使用 PLIC。QEMU virt 和 BananaPi-K3 上可以在显式客户机 DTB 的根节点声明布尔属性 `axvisor,virtual-aia`。参考[客户机模板](../../tests/system/axvisor/qemu/riscv64/aia/riscv-aia-guest.dts)。每台虚拟机只配置一个固定到单个宿主核的 vCPU。QEMU 宿主启动参数需要开启 `aia=aplic-imsic,aia-guests=7`。不满足绑核条件、宿主目标核没有对应的 S 级 IMSIC 或请求了物理中断、地址直通时，创建失败。要使用虚拟 PLIC，可直接选用[PLIC 模板](../../platforms/axplat-dyn/boards/qemu-riscv64/axvisor/guests/riscv-plic-guest.dts)对应的 DTB。
+
+启用虚拟 AIA 的客户机 CPU 必须声明 `ssaia`。存在 `riscv,isa-extensions` 时以该列表为准，缺少列表时检查旧式 `riscv,isa`。模板沿用现有 PLIC 的地址、phandle 和控制台源号。AxVM 在同一窗口安排 16 KiB APLIC 和紧随其后的 4 KiB IMSIC 门铃。最终树删除选择属性和 PLIC 专用属性，APLIC 保留原控制器 phandle，`msi-parent` 引用在客户机树中新分配的 IMSIC phandle。IMSIC 的 `interrupts-extended` 指向客户机 CPU 中断控制器的外部中断 9。串口采用高电平，配置设备按设备图中的触发方式生成两单元说明符。转换前先按 PLIC 的单单元格式解析直接声明或继承的 `interrupt-parent`，以及 `interrupts-extended` 中每条引用。混合引用只扩展指向该 PLIC 的条目，其他控制器的参数和顺序保持不变。当前不支持将 `interrupt-map` 中的 PLIC 路由转换为 APLIC 路由，遇到此类模板时拒绝创建。最终树再次检查禁用路径和 phandle。
+
+首次绑定之前，设备回调持有运行绑定锁直接更新虚拟 APLIC 的线路。绑定后没有旧电平需要重放。运行结束后丢弃未绑定的回调。活动运行期内，设备在中断发布保护范围内同步更新虚拟 APLIC，再释放域锁并唤醒 vCPU。同一线路先撤销再拉高时，APLIC 能观察到两次变化。单 vCPU 对 APLIC 或 IMSIC 门铃的 MMIO 写入由当前 vCPU 在下次进入客户机时处理，无需额外唤醒自己。PLIC 继续使用原有队列。控制器把生成的 EIID 合并到本虚拟机的待处理位图，客户机写门铃也经过同一位图。客户机对 4 KiB 门铃页的访问必须为自然对齐的 32 位读写。读取返回零，偏移量 `0` 和 `4` 的写入分别按小端和大端解析，其他位置的写入忽略。宿主不向客户机或物理设备开放硬件门铃。运行期先发布状态再唤醒 vCPU，等待条件同时检查软件位图和卸载后保存的 IMSIC 快照。投递开关开启且同一非零 ID 同时处于使能和待处理状态时，若阈值为零或 ID 小于阈值，vCPU 就不能休眠。该判断无需等待 HGEIP 更新。
+
+AxVM 从目标核对应的 S 级 IMSIC 读取 `riscv,num-guest-ids`，仅在该属性缺失时使用 `riscv,num-ids`。K3 的宿主有 511 个中断 ID，客户机只有 63 个。QEMU 用例的客户机有 255 个。客户机容量必须满足 `64 × n − 1`，其中 `n` 为 1 到 4，且容量不得超过宿主。客户机设备树、APLIC 目标和门铃使用同一上限。[K3 板测](../../tests/system/axvisor/board/bananapi-k3/README.md#23-虚拟-aia)通过串口输入验证中断投递。
+
+每个宿主核在启用虚拟化时检查 HGEIE、VGEIN、状态使能权限及 VS 间接寄存器访问，在临时关闭投递时写入并回读文件 1 的 EIE，检验有效位和对应的 EIP 寄存器，随后恢复使能位及投递开关。设备规划要求目标核已启用且实测容量等于固件声明值。即使固件少报，客户机仍可能通过间接 CSR 操作高位寄存器，因此容量不一致时拒绝创建虚拟机。每次绑定独占当前核的第一个 VS 文件，只访问硬件实际提供的 `n` 组使能和待处理寄存器。绑定和卸载时交换投递开关、阈值、使能位和待处理位，交换过程中先关闭投递，最后恢复投递开关。进入 VS 前，vCPU 将排队的 EIID 合入硬件待处理位，客户机通过 `stopei` 自行领取。跨核迁移、直接映射 MSI 门铃和设备 DMA 需要独立的所有权协议，当前路径不开放这些能力。
+
+运行 `cargo xtask axvisor test qemu --arch riscv64 --test-case qemu/riscv64/aia`。在同一台 AIA 宿主上，VM1 使用宿主核 1 和虚拟 PLIC，VM2 使用宿主核 2 和虚拟 APLIC、硬件辅助 IMSIC。VM1 必须检测到 PLIC，VM2 必须检测到 IMSIC 和 APLIC 的 MSI 转发。两台客户机各自清除页缓存并读取 `/dev/vda`，检查唯一的 VirtIO 中断计数是否增加。VM1 写入的磁盘标记在 VM2 上应不可见。兼容性验证使用 `qemu/riscv64/smoke/shell-and-block` 和 `qemu/riscv64/smoke/smp-ipi`。

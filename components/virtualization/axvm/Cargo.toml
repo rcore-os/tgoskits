@@ -63,6 +63,7 @@ ram-aperture-test = []
 task-switch-latency = ["axtest"]
 # Private real-kernel regressions, selected by vcpu_runtime.
 fault-injection = ["dep:axtest"]
+aia-runtime-test = ["fault-injection"]
 sstc = ["ax-cpu/riscv-sstc"]
 tls = ["ax-std/tls", "cpu-local/tls"]
 
@@ -135,6 +136,7 @@ rustsbi = { version = "0.4.0", features = ["forward"] }
 sbi-rt = { workspace = true, features = ["integer-impls"] }
 sbi-spec = { version = "0.0.9", features = ["legacy"] }
 riscv_vplic = { workspace = true }
+riscv_vaplic.workspace = true
 [target.'cfg(target_arch = "loongarch64")'.dependencies]
 tock-registers.workspace = true
 [target.'cfg(target_arch = "aarch64")'.dependencies]

@@ -3,7 +3,7 @@ args = [
   "-cpu",
   "rv64",
   "-machine",
-  "virt,aia=aplic-imsic",
+  "virt,aia=aplic-imsic,aia-guests=7",
   "-bios",
   "default",
   "-smp",
@@ -28,6 +28,27 @@ fail_regex = [
 timeout = 60
 to_bin = true
 uefi = false
+
+[[shell_check_steps]]
+shell_prefix = "~ #"
+shell_cmd = '''
+aia_irq_count() {
+    awk '/virtio[0-9]+/ { count++; total += $2 } END { if (count != 1) exit 1; print total + 0 }' /proc/interrupts
+}
+check_guest_aia() {
+    dmesg | grep -q 'riscv-imsic: .*per-CPU IDs 255' || return 1
+    dmesg | grep -q 'riscv-aplic .*interrupts forwarded to MSI base' || return 1
+    before=$(aia_irq_count) || return 1
+    echo 3 > /proc/sys/vm/drop_caches || return 1
+    dd if=/dev/vda of=/dev/null bs=4096 count=32 || return 1
+    after=$(aia_irq_count) || return 1
+    echo "GUEST_AIA_IRQ before=$before after=$after"
+    test "$after" -gt "$before"
+}
+check_guest_aia; echo AXVISOR_GUEST_AIA=$?
+'''
+success_regex = ['(?m)^AXVISOR_GUEST_AIA=0\s*$']
+fail_regex = ['(?m)^AXVISOR_GUEST_AIA=[^0]\s*$']
 
 [[shell_check_steps]]
 shell_cmd = "test ! -e /mnt/v/tmp/axvisor-vm1-isolation; echo AXVISOR_VM2_ISOLATED=$?"

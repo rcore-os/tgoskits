@@ -1,0 +1,10 @@
+// Regenerate with dtc -I dts -O dtb -o guest.dtb guest.dts
+/include/ "../../../qemu/riscv64/aia/riscv-aia-guest.dts"
+
+&{/cpus} {
+    timebase-frequency = <24000000>;
+};
+
+&{/memory@90000000} {
+    reg = <0 0x90000000 0 0x20000000>;
+};

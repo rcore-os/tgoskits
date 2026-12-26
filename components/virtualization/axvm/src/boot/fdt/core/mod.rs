@@ -22,6 +22,8 @@ mod device;
 #[cfg(target_arch = "riscv64")]
 pub(crate) use device::node_enabled;
 mod disabled;
+#[cfg(target_arch = "riscv64")]
+pub(crate) use disabled::validate_runtime;
 mod import;
 pub(crate) mod interrupt;
 mod parser;
@@ -30,6 +32,8 @@ pub(crate) mod pci;
 mod policy;
 mod print;
 mod references;
+#[cfg(target_arch = "riscv64")]
+pub(crate) use references::expand_plic_interrupts;
 mod registers;
 mod reserved;
 pub(crate) mod serial;
@@ -70,6 +74,31 @@ pub fn prepare_dtb_guest(
     // firmware overwrites the machine profiles, so the controller baseline is
     // captured first: the console contract has to be serviceable by the
     // controller this VM would otherwise provide.
+    #[cfg(target_arch = "riscv64")]
+    if let Some(bytes) = provided_dtb.as_deref() {
+        let template = tree::FdtTree::from_bytes(bytes)?;
+        if template
+            .inner()
+            .node(template.inner().root_id())
+            .is_some_and(|node| node.get_property("axvisor,virtual-aia").is_some())
+        {
+            let placements = vm_config.phys_cpu_ls.get_vcpu_affinities_pcpu_ids();
+            let mask = placements
+                .first()
+                .and_then(|p| p.1)
+                .filter(|m| m.count_ones() == 1)
+                .ok_or_else(|| {
+                    crate::AxVmError::invalid_config("virtual AIA requires a pinned vCPU")
+                })?;
+            let host = try_get_host_fdt().ok_or_else(|| {
+                crate::AxVmError::invalid_config("virtual AIA requires host firmware")
+            })?;
+            vm_config.virtual_aia = Some(crate::arch::current::validate_imsic_host(
+                mask.trailing_zeros() as usize,
+                host,
+            )?);
+        }
+    }
     let baseline_gic = vm_config.gic_profile().cloned();
     let baseline_plic = vm_config.plic_profile().cloned();
     if !uefi {

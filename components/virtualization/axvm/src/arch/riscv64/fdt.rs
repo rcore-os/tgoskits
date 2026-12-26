@@ -241,6 +241,265 @@ fn minimum_vector_bits(extension: &str) -> Option<usize> {
     bits.parse().ok()
 }
 
+/// Validated VS file on the pinned host hart.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GuestImsic {
+    pub cpu: usize,
+    pub max_id: u32,
+}
+
+impl GuestImsic {
+    pub(super) fn banks(self) -> usize {
+        (self.max_id as usize + 1) / 64
+    }
+}
+
+pub(crate) fn validate_imsic_host(cpu: usize, bytes: &[u8]) -> AxVmResult<GuestImsic> {
+    let error = || {
+        crate::AxVmError::invalid_config(
+            "virtual AIA requires a supervisor IMSIC with 1 to 4 RV64 guest register banks",
+        )
+    };
+    let host = core::tree::FdtTree::from_bytes(bytes)?;
+    let cpu_node = core::tree::cpu_nodes(host.inner())
+        .find(|&(id, hart)| {
+            core::node_enabled(host.inner(), id)
+                && super::capabilities::resolve_cpu_index(hart as usize) == Some(cpu)
+        })
+        .ok_or_else(error)?
+        .0;
+    let intc = host
+        .inner()
+        .node(cpu_node)
+        .ok_or_else(error)?
+        .children()
+        .iter()
+        .find(|id| {
+            host.inner()
+                .node(**id)
+                .is_some_and(|n| n.compatibles().any(|c| c == "riscv,cpu-intc"))
+        })
+        .ok_or_else(error)?;
+    let phandle = host.node_phandle(*intc)?.ok_or_else(error)?;
+    let id = host
+        .inner()
+        .iter_node_ids()
+        .find(|&id| {
+            let Some(node) = host.inner().node(id) else {
+                return false;
+            };
+            core::node_enabled(host.inner(), id)
+                && node
+                    .compatibles()
+                    .any(|c| matches!(c, "riscv,imsics" | "qemu,imsics"))
+                && node.get_property("interrupts-extended").is_some_and(|p| {
+                    let (pairs, tail) = p.data.as_chunks::<8>();
+                    tail.is_empty()
+                        && pairs.iter().any(|pair| pair[..4] == phandle.to_be_bytes())
+                        && pairs.iter().all(|pair| pair[4..] == 9u32.to_be_bytes())
+                })
+        })
+        .ok_or_else(error)?;
+    let node = host.inner().node(id).ok_or_else(error)?;
+    let cell = |name: &str| -> AxVmResult<u32> {
+        let prop = node.get_property(name).ok_or_else(error)?;
+        Ok(u32::from_be_bytes(
+            prop.data.as_slice().try_into().map_err(|_| error())?,
+        ))
+    };
+    let supervisor = cell("riscv,num-ids")?;
+    // K3 has smaller VS files than its supervisor file. Only an absent
+    // override implies the same capacity for both privilege levels.
+    let max_id = if node.get_property("riscv,num-guest-ids").is_some() {
+        cell("riscv,num-guest-ids")?
+    } else {
+        supervisor
+    };
+    if !(1..=7).contains(&cell("riscv,guest-index-bits")?)
+        || supervisor > 2047
+        || supervisor % 64 != 63
+        || max_id > supervisor
+        || max_id > 255
+        || max_id % 64 != 63
+    {
+        return Err(error());
+    }
+    Ok(GuestImsic { cpu, max_id })
+}
+
+/// Project the template's single interrupt domain onto a supervisor APLIC
+/// and its MSI parent, preserving all assigned source IDs and phandles.
+pub(super) fn install_aia(
+    max_id: u32,
+    bytes: &[u8],
+    profile: &crate::machine::GuestPlicProfile,
+    config: &axvmconfig::GuestConfig,
+    devices: &[crate::boot::fdt::device::ResolvedFdtDevice],
+) -> AxVmResult<Vec<u8>> {
+    use core::tree::{FdtTree, prop_string};
+
+    use fdt_edit::Property;
+    use fdt_raw::RegInfo;
+    fn cells(name: &str, values: &[u32]) -> Property {
+        let mut prop = Property::new(name, std::vec![]);
+        prop.set_u32_ls(values);
+        prop
+    }
+    let bad =
+        || crate::AxVmError::invalid_config("invalid single-hart virtual AIA firmware template");
+    let mut tree = FdtTree::from_bytes(bytes)?;
+    let root = tree.inner().root_id();
+    tree.inner_mut()
+        .node_mut(root)
+        .ok_or_else(bad)?
+        .remove_property("axvisor,virtual-aia");
+    let aplic = tree
+        .inner()
+        .get_by_path_id(&profile.node_path)
+        .ok_or_else(bad)?;
+    tree.node_phandle(aplic)?.ok_or_else(bad)?;
+    core::expand_plic_interrupts(&mut tree, aplic, |source| {
+        if !(1..=1023).contains(&source) {
+            return Err(bad());
+        }
+        // The template UART uses an active-high level. Configured devices
+        // retain the trigger assigned by the device graph.
+        Ok(
+            match devices
+                .iter()
+                .flat_map(|device| &device.interrupts)
+                .find(|irq| irq.input == source)
+                .map(|irq| irq.trigger)
+            {
+                Some(axdevice_base::InterruptTrigger::EdgeTriggered) => 1,
+                _ => 4,
+            },
+        )
+    })?;
+    let cpu_intc = {
+        let mut cpus = core::tree::cpu_nodes(tree.inner())
+            .filter(|&(id, _)| core::node_enabled(tree.inner(), id));
+        let (id, _) = cpus.next().ok_or_else(bad)?;
+        if cpus.next().is_some() {
+            return Err(bad());
+        }
+        let cpu = tree.inner().node(id).ok_or_else(bad)?;
+        // Linux prefers the extension list. A legacy string must not
+        // override an explicit list that omits Ssaia.
+        let ssaia = if let Some(list) = cpu.get_property("riscv,isa-extensions") {
+            list.as_str_iter().any(|ext| ext == "ssaia")
+        } else {
+            cpu.get_property("riscv,isa")
+                .and_then(|p| p.as_str())
+                .is_some_and(|isa| {
+                    isa.split('_')
+                        .any(|ext| matches!(ext, "ssaia" | "ssaia1" | "ssaia1p0"))
+                })
+        };
+        if !ssaia {
+            return Err(crate::AxVmError::invalid_config(
+                "virtual AIA requires the guest CPU to advertise ssaia",
+            ));
+        }
+        let mut cpu_intcs = tree.inner().iter_node_ids().filter(|id| {
+            tree.inner()
+                .node(*id)
+                .is_some_and(|n| n.compatibles().any(|c| c == "riscv,cpu-intc"))
+        });
+        let cpu_intc = cpu_intcs.next().ok_or_else(bad)?;
+        if cpu_intcs.next().is_some() || !cpu.children().contains(&cpu_intc) {
+            return Err(bad());
+        }
+        cpu_intc
+    };
+    let intc = tree.node_phandle(cpu_intc)?.ok_or_else(bad)?;
+    let msi = tree.allocate_phandle()?;
+    let base = profile.base as u64;
+    let path = std::format!("/soc/imsics@{:x}", base + 0x4000);
+    if tree.inner().get_by_path_id(&path).is_some() {
+        return Err(bad());
+    }
+    let imsic = tree.ensure_path(&path)?;
+    for prop in [
+        prop_string("compatible", "riscv,imsics"),
+        Property::new("interrupt-controller", std::vec![]),
+        Property::new("msi-controller", std::vec![]),
+        cells("#interrupt-cells", &[0]),
+        cells("phandle", &[msi]),
+        cells("riscv,num-ids", &[max_id]),
+        cells("interrupts-extended", &[intc, 9]),
+    ] {
+        tree.set_property(imsic, prop)?;
+    }
+    tree.inner_mut()
+        .view_typed_mut(imsic)
+        .ok_or_else(bad)?
+        .set_regs(&[RegInfo::new(base + 0x4000, Some(4096))]);
+    let node = tree.inner_mut().node_mut(aplic).ok_or_else(bad)?;
+    node.remove_property("interrupts-extended");
+    node.remove_property("riscv,ndev");
+    for prop in [
+        prop_string("compatible", "riscv,aplic"),
+        cells("#interrupt-cells", &[2]),
+        cells("riscv,num-sources", &[1023]),
+        cells("msi-parent", &[msi]),
+    ] {
+        tree.set_property(aplic, prop)?;
+    }
+    tree.inner_mut()
+        .view_typed_mut(aplic)
+        .ok_or_else(bad)?
+        .set_regs(&[RegInfo::new(base, Some(0x4000))]);
+    // Rename last: fdt-edit caches child names until serialization.
+    let name = std::format!("aplic@{base:x}");
+    let parent = tree.inner().parent_of(aplic).ok_or_else(bad)?;
+    if tree
+        .inner()
+        .node(parent)
+        .ok_or_else(bad)?
+        .get_child(&name)
+        .is_some_and(|id| id != aplic)
+    {
+        return Err(bad());
+    }
+    let old = tree.inner().path_of(aplic);
+    tree.inner_mut().node_mut(aplic).ok_or_else(bad)?.name = name;
+    let new = tree.inner().path_of(aplic);
+    rewrite_controller_paths(&mut tree, &old, &new)?;
+    core::validate_runtime(tree.inner(), config)?;
+    tree.validate_phandles()?;
+    Ok(tree.finish())
+}
+
+// Aliases and overlay symbols store absolute paths instead of phandles.
+fn rewrite_controller_paths(tree: &mut core::tree::FdtTree, old: &str, new: &str) -> AxVmResult {
+    for path in ["/aliases", "/__symbols__"] {
+        let Some(node) = tree.inner().get_by_path(path) else {
+            continue;
+        };
+        let id = node.id();
+        let updates = node
+            .as_node()
+            .properties()
+            .iter()
+            .filter_map(|property| {
+                let suffix = property.as_str()?.strip_prefix(old)?;
+                if !suffix.is_empty() && !suffix.starts_with('/') {
+                    return None;
+                }
+                Some(core::tree::prop_string(
+                    property.name(),
+                    &std::format!("{new}{suffix}"),
+                ))
+            })
+            .collect::<Vec<_>>();
+        for property in updates {
+            tree.set_property(id, property)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

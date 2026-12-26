@@ -15,6 +15,7 @@
 mod consts;
 /// The Control and Status Registers (CSRs) for a RISC-V hypervisor.
 mod guest_mem;
+mod imsic;
 pub(super) mod sbi_console;
 mod sbi_ipi;
 pub mod types;
@@ -48,6 +49,8 @@ pub struct RiscvVcpuCreateConfig {
     pub vector_register_bytes: usize,
     /// Fixed physical CPU owning the vector execution contract.
     pub vector_host_cpu_id: Option<usize>,
+    /// Host CPU with an exclusive guest IMSIC file during execution.
+    pub imsic: Option<super::GuestImsic>,
 }
 
 impl Default for RiscvVcpuCreateConfig {
@@ -57,6 +60,7 @@ impl Default for RiscvVcpuCreateConfig {
             dtb_addr: 0x9000_0000,
             vector_register_bytes: 0,
             vector_host_cpu_id: None,
+            imsic: None,
         }
     }
 }

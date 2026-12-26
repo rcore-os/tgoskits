@@ -91,6 +91,8 @@ pub struct GuestVsCsrs {
     pub vstval: usize,
     /// Saved `vsatp` register state.
     pub vsatp: usize,
+    /// Virtual supervisor indirect register selector for an assigned IMSIC.
+    pub vsiselect: usize,
     /// Saved `vstimecmp` register state.
     pub vstimecmp: usize,
 }
@@ -106,8 +108,6 @@ pub struct GuestVirtualHsCsrs {
     // virtual interrupts the guest will observe after the next VM entry.
     /// Saved `hvip` register state.
     pub hvip: usize,
-    /// Saved `hgeie` register state.
-    pub hgeie: usize,
     /// Saved `hgatp` register state.
     pub hgatp: usize,
 }

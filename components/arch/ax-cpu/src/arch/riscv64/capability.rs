@@ -61,6 +61,19 @@ pub(crate) fn read_hstateen0() -> Option<usize> {
     (cause == 0).then_some(value)
 }
 
+/// Probe HS access before selecting a guest interrupt file.
+#[cfg(feature = "virtualization")]
+pub(super) fn read_vsiselect() -> Option<usize> {
+    let (cause, value) = with_detect_trap::<0x250>();
+    (cause == 0).then_some(value)
+}
+
+/// A nonzero VGEIN and valid selector are required for an IMSIC read.
+#[cfg(feature = "virtualization")]
+pub(super) fn vsireg_accessible() -> bool {
+    with_detect_trap::<0x251>().0 == 0
+}
+
 /// Probes a CSR while preserving the kernel register contract.
 ///
 /// The caller owns the meaning of `sscratch`. The probe temporarily points
