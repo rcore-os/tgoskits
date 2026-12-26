@@ -83,7 +83,7 @@ pub(crate) fn create_directory_at_with_effect<'a, B: BlockIo>(
     let counters_before = fs.group_counter_snapshot();
     let mut progress = CreateProgress::default();
     let completion =
-        fs.with_metadata_transaction(device, MKDIR_TRANSACTION_CREDITS, |fs, device| {
+        fs.with_allocating_transaction(device, MKDIR_TRANSACTION_CREDITS, 0, |fs, device| {
             let created = create_directory_at_inner(device, fs, request, &mut progress)?;
             fs.inodetable_cache.flush(device, created.number)?;
             fs.inodetable_cache.flush(device, request.parent)?;

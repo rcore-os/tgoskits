@@ -139,7 +139,7 @@ fn rebuild_shifted_extent_mapping<B: BlockIo>(
     };
     let credits = shifted_extent_transaction_credits(fs, &plan)?;
     let original_inode = *inode;
-    let rebuilt = fs.with_metadata_transaction(device, credits, |fs, device| {
+    let rebuilt = fs.with_allocating_transaction(device, credits, 0, |fs, device| {
         rebuild_shifted_extent_mapping_transaction(
             device,
             fs,
