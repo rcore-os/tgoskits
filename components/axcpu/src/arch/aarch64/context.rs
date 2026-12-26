@@ -315,6 +315,12 @@ impl TaskContext {
         self.fp_state.restore();
     }
 
+    /// Replaces this task's user FP/SIMD state with the architecture initial image.
+    #[cfg(all(feature = "fp-simd", feature = "uspace"))]
+    pub fn reset_user_fp_state(&mut self) {
+        self.replace_user_fp_state(FpState::default());
+    }
+
     /// Completes FP/SIMD work before current-context publication.
     pub fn prepare_switch_to(&mut self, _next_ctx: &Self) {
         #[cfg(feature = "fp-simd")]

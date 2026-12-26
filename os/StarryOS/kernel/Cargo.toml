@@ -69,8 +69,8 @@ ax-graphics.workspace = true
 linux-drm-uapi.workspace = true
 axfs-backends = { workspace = true, features = ["overlay", "memory", "squashfs"] }
 ax-fs-ng = { workspace = true, features = ["vfs"] }
-ax-cpu = { workspace = true, features = ["fp-simd", "exception-table"] }
-ax-hal = { workspace = true, features = ["fp-simd", "uspace"] }
+ax-cpu = { workspace = true, features = ["exception-table"] }
+ax-hal = { workspace = true, features = ["uspace"] }
 ax-input.workspace = true
 ax-lazyinit.workspace = true
 ax-log.workspace = true
