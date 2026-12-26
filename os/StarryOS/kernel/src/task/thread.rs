@@ -249,6 +249,7 @@ struct ThreadSecurity {
     pdeathsig: AtomicU32,
     no_new_privs: AtomicBool,
     seccomp: SeccompStateStore,
+    landlock: Mutex<Option<Arc<crate::landlock::Domain>>>,
     cred: Mutex<Arc<Cred>>,
 }
 
@@ -259,6 +260,7 @@ impl ThreadSecurity {
             pdeathsig: AtomicU32::new(0),
             no_new_privs: AtomicBool::new(false),
             seccomp: SeccompStateStore::new()?,
+            landlock: Mutex::new(None),
             cred: Mutex::new(match parent_cred {
                 Some(cred) => cred,
                 None => super::allocation::try_arc(Cred::root())?,
@@ -970,6 +972,15 @@ impl Thread {
         self.security.no_new_privs.store(true, Ordering::Relaxed);
     }
 
+    pub(crate) fn landlock_domain(&self) -> Option<Arc<crate::landlock::Domain>> {
+        self.security.landlock.lock().clone()
+    }
+
+    /// Only the running thread may attach a new layer to its own domain.
+    pub(crate) fn install_landlock_domain(&self, domain: Arc<crate::landlock::Domain>) {
+        *self.security.landlock.lock() = Some(domain);
+    }
+
     /// Returns a snapshot of the seccomp state.
     pub fn seccomp_state(&self) -> Arc<SeccompState> {
         self.security.seccomp.snapshot()
@@ -996,6 +1007,8 @@ impl Thread {
         let state = parent.seccomp_state();
         let active = state.is_active();
         self.security.seccomp.inherit(state)?;
+        let domain = parent.landlock_domain();
+        *self.security.landlock.lock() = domain;
         if parent.no_new_privs() {
             self.set_no_new_privs();
         }

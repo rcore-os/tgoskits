@@ -9,8 +9,8 @@ use axpoll::{IoEvents, Pollable};
 use linux_raw_sys::general::{
     AT_EMPTY_PATH, AT_FDCWD, AT_NO_AUTOMOUNT, AT_RECURSIVE, AT_SYMLINK_NOFOLLOW, FSMOUNT_CLOEXEC,
     FSOPEN_CLOEXEC, MOUNT_ATTR__ATIME, MOUNT_ATTR_NOATIME, MOUNT_ATTR_NODEV, MOUNT_ATTR_NOEXEC,
-    MOUNT_ATTR_NOSUID, MOUNT_ATTR_RDONLY, MOUNT_ATTR_STRICTATIME, MOVE_MOUNT_F_EMPTY_PATH, O_PATH,
-    OPEN_TREE_CLOEXEC, OPEN_TREE_CLONE, fsconfig_command,
+    MOUNT_ATTR_NOSUID, MOUNT_ATTR_RDONLY, MOUNT_ATTR_STRICTATIME, MOVE_MOUNT_F_EMPTY_PATH,
+    MS_NOUSER, O_PATH, OPEN_TREE_CLOEXEC, OPEN_TREE_CLONE, fsconfig_command,
 };
 
 use crate::{
@@ -460,6 +460,7 @@ pub fn sys_move_mount(
     };
     let target =
         crate::file::fs_snapshot(dirfd)?.resolve_checked(&path, |dir| cred.check_search(dir))?;
+    crate::landlock::check_mount_change(current)?;
     mount.attach_in(&namespace, &target)?;
     Ok(0)
 }
@@ -591,6 +592,11 @@ pub fn sys_mount(
     } else {
         flags
     };
+    let target = fs_context.resolve_checked(target, |dir| cred.check_search(dir))?;
+    if flags as u32 & MS_NOUSER != 0 {
+        return Err(StarryError::InvalidInput);
+    }
+    crate::landlock::check_mount_change(current)?;
 
     let propagation = flags & PROPAGATION_FLAGS;
 
@@ -604,7 +610,6 @@ pub fn sys_mount(
             return Err(StarryError::InvalidInput);
         }
 
-        let target = fs_context.resolve_checked(target, |dir| cred.check_search(dir))?;
         if !target.is_root_of_mount() {
             return Err(StarryError::InvalidInput);
         }
@@ -625,7 +630,6 @@ pub fn sys_mount(
     }
 
     if (flags & MS_REMOUNT) != 0 {
-        let target = fs_context.resolve_checked(target, |dir| cred.check_search(dir))?;
         if !target.is_root_of_mount() {
             return Err(StarryError::InvalidInput);
         }
@@ -670,7 +674,6 @@ pub fn sys_mount(
 
     if (flags & MS_MOVE) != 0 {
         let source = fs_context.resolve_checked(source, |dir| cred.check_search(dir))?;
-        let target = fs_context.resolve_checked(target, |dir| cred.check_search(dir))?;
         may_change_mount(&cred, fs_context.mount_namespace(), source.mountpoint())?;
         source.move_mount_in(fs_context.mount_namespace(), &target)?;
         return Ok(0);
@@ -678,7 +681,6 @@ pub fn sys_mount(
 
     if (flags & MS_BIND) != 0 {
         let source = fs_context.resolve_checked(source, |dir| cred.check_search(dir))?;
-        let target = fs_context.resolve_checked(target, |dir| cred.check_search(dir))?;
         may_change_mount(&cred, fs_context.mount_namespace(), source.mountpoint())?;
         target.bind_mount_in(fs_context.mount_namespace(), &source, (flags & MS_REC) != 0)?;
         return Ok(0);
@@ -693,7 +695,6 @@ pub fn sys_mount(
     let filesystem = mount_types::registry()
         .find(&fs_type)
         .ok_or(StarryError::NoSuchDevice)?;
-    let target = fs_context.resolve_checked(target, |dir| cred.check_search(dir))?;
     let mut backend = filesystem.create_context()?;
     if !cred.has_cap_in(
         &backend.context_owner,
@@ -763,6 +764,7 @@ pub fn sys_umount2(
         return Err(StarryError::InvalidInput);
     }
 
+    crate::landlock::check_mount_change(current)?;
     if (flags & MNT_EXPIRE) != 0 && !target.mountpoint().mark_expired() {
         return Err(StarryError::from(Errno::EAGAIN));
     }
@@ -827,6 +829,7 @@ pub fn sys_pivot_root(
     new_root_loc.check_is_dir()?;
     let put_old_loc = snapshot.resolve_checked(&put_old, |dir| cred.check_search(dir))?;
     put_old_loc.check_is_dir()?;
+    crate::landlock::check_mount_change(current)?;
 
     if !put_old_loc.is_descendant_of(&new_root_loc) {
         return Err(StarryError::InvalidInput);

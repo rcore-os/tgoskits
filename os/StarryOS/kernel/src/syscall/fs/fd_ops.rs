@@ -29,7 +29,10 @@ use crate::{
 fn flags_to_options(flags: c_int, mode: __kernel_mode_t, (uid, gid): (u32, u32)) -> OpenOptions {
     let flags = flags as u32;
     let mut options = OpenOptions::new();
-    options.mode(mode).user(uid, gid);
+    options
+        .mode(mode)
+        .user(uid, gid)
+        .authorize_open(crate::landlock::check_open);
     match flags & 0b11 {
         O_RDONLY => options.read(true),
         O_WRONLY => options.write(true),

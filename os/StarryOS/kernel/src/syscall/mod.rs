@@ -189,6 +189,22 @@ pub fn handle_syscall(
     let prev_ip = uctx.ip();
 
     let result = match sysno {
+        Sysno::landlock_create_ruleset => crate::landlock::create(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+        ),
+        Sysno::landlock_add_rule => crate::landlock::add(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+        ),
+        Sysno::landlock_restrict_self => {
+            crate::landlock::restrict(current, uctx.arg0() as _, uctx.arg1() as _)
+        }
         // fs ctl
         Sysno::ioctl => sys_ioctl(
             current,
