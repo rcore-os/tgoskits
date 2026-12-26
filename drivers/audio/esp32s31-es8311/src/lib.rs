@@ -192,27 +192,6 @@ pub const PCM_CONFIG: Config = Config {
     period_frames: 400,
     periods: 5,
 };
-/// Number of PCM frames in each period.
-pub const PERIOD_FRAMES: usize = 400;
-/// Number of periods in the PCM ring buffer.
-pub const PERIODS: usize = 5;
-/// Host-side bytes in one mono S16 PCM period.
-pub const PERIOD_BYTES: usize = PERIOD_FRAMES * 2;
-/// Wire-side bytes reserved for one period in the DMA layout.
-pub const WIRE_PERIOD_BYTES: usize = PERIOD_FRAMES * 4;
-/// Bytes occupied by one DMA descriptor.
-pub const DESCRIPTOR_BYTES: usize = 16;
-/// Bytes reserved for the complete descriptor area.
-pub const DESCRIPTOR_REGION_BYTES: usize = 256;
-/// SRAM bytes required by descriptors and both DMA directions.
-pub const REQUIRED_SRAM_BYTES: usize = DESCRIPTOR_REGION_BYTES + 2 * PERIODS * WIRE_PERIOD_BYTES;
-/// SRAM pool available to the fixed audio layout.
-pub const SRAM_BYTES: usize = 16 * 1024;
-
-const _: () = assert!(PERIOD_BYTES == 800);
-const _: () = assert!(PERIOD_BYTES * PERIODS == 4000);
-const _: () = assert!(REQUIRED_SRAM_BYTES <= SRAM_BYTES);
-
 /// Minimal register transport required by [`Es8311Codec`].
 pub trait RegisterBus {
     /// Transport-specific error returned by a register operation.
@@ -225,11 +204,13 @@ pub trait RegisterBus {
 }
 
 /// Errors returned while probing or configuring the codec.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq, thiserror::Error)]
 pub enum CodecError<E> {
     /// The register transport failed.
+    #[error("register bus error")]
     Bus(#[doc = "Transport-specific error value."] E),
     /// The probed identifier did not match [`CHIP_ID`].
+    #[error("wrong codec ID: expected {expected:#06x}, found {found:#06x}")]
     WrongChip {
         /// Identifier expected by this driver.
         expected: u16,
@@ -237,6 +218,7 @@ pub enum CodecError<E> {
         found: u16,
     },
     /// A configuration register did not retain the expected value.
+    #[error("register {register:#04x} mismatch: expected {expected:#04x}, found {actual:#04x}")]
     RegisterMismatch {
         /// Register whose value was checked.
         register: u8,
@@ -330,28 +312,6 @@ pub fn accepts_pcm(config: Config) -> bool {
         && config.periods == PCM_CONFIG.periods
 }
 
-/// Returns the descriptor byte offset for a period slot and DMA direction.
-///
-/// `tx = true` selects the playback half of the descriptor area. Returns
-/// `None` when `slot` is outside the [`PERIODS`] range.
-pub const fn descriptor_offset(tx: bool, slot: usize) -> Option<usize> {
-    if slot >= PERIODS {
-        return None;
-    }
-    Some((slot + if tx { PERIODS } else { 0 }) * DESCRIPTOR_BYTES)
-}
-
-/// Returns the sample byte offset for a period slot and DMA direction.
-///
-/// `tx = true` selects the playback half of the sample area. Returns `None`
-/// when `slot` is outside the [`PERIODS`] range.
-pub const fn sample_offset(tx: bool, slot: usize) -> Option<usize> {
-    if slot >= PERIODS {
-        return None;
-    }
-    Some(DESCRIPTOR_REGION_BYTES + (slot + if tx { PERIODS } else { 0 }) * WIRE_PERIOD_BYTES)
-}
-
 #[cfg(test)]
 mod tests {
     use std::{collections::BTreeMap, vec::Vec};
@@ -390,15 +350,21 @@ mod tests {
     }
 
     #[test]
-    fn fixed_geometry_fits_the_sram_pool() {
+    fn fixed_geometry_is_accepted_and_mismatches_are_rejected() {
         assert!(accepts_pcm(PCM_CONFIG));
-        assert_eq!(PERIOD_BYTES, 800);
-        assert_eq!(WIRE_PERIOD_BYTES, 1600);
-        assert_eq!(REQUIRED_SRAM_BYTES, 16_256);
-        assert_eq!(descriptor_offset(false, 0), Some(0));
-        assert_eq!(descriptor_offset(true, 4), Some(144));
-        assert_eq!(sample_offset(false, 0), Some(256));
-        assert_eq!(sample_offset(true, 4), Some(14_656));
+
+        let mut mismatch = PCM_CONFIG;
+        mismatch.channels = 2;
+        assert!(!accepts_pcm(mismatch));
+        mismatch = PCM_CONFIG;
+        mismatch.rate_hz += 1;
+        assert!(!accepts_pcm(mismatch));
+        mismatch = PCM_CONFIG;
+        mismatch.period_frames += 1;
+        assert!(!accepts_pcm(mismatch));
+        mismatch = PCM_CONFIG;
+        mismatch.periods += 1;
+        assert!(!accepts_pcm(mismatch));
     }
 
     #[test]
@@ -419,7 +385,7 @@ mod tests {
     }
 
     #[test]
-    fn configure_mutes_before_dma_and_readback_is_checked() {
+    fn configure_mutes_and_unmutes_and_readback_is_checked() {
         let mut codec = Es8311Codec::probe(bus()).unwrap();
         codec.configure().unwrap();
         assert_eq!(
@@ -427,6 +393,16 @@ mod tests {
             Some(&RegisterWrite {
                 register: OUTPUT_MUTE,
                 value: OUTPUT_MUTED,
+            })
+        );
+
+        let mut codec = Es8311Codec::probe(bus()).unwrap();
+        codec.set_output_muted(false).unwrap();
+        assert_eq!(
+            codec.into_inner().writes.last(),
+            Some(&RegisterWrite {
+                register: OUTPUT_MUTE,
+                value: OUTPUT_UNMUTED,
             })
         );
 
