@@ -8799,6 +8799,7 @@ dependencies = [
  "axbuild",
  "axplat-dyn",
  "clap",
+ "log",
  "starry-kernel",
  "tokio",
 ]

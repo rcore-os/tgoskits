@@ -1017,7 +1017,10 @@ def _normalize_check(check: dict[str, Any], context: PlanContext) -> dict[str, A
         if re.fullmatch(r"[1-9][0-9]*", fetch_depth) is None:
             raise PlanError("CI_INCREMENTAL_FETCH_DEPTH must be a positive integer")
 
-    container_image = _container_image(environment, context.repository)
+    container_image = "" if environment == "host" else environment
+    for suite in check.get("suite", []):
+        if suite["kind"] == "starry-qemu" and environment == "base":
+            container_image = f"starry-{suite['arch']}"
 
     download_xtask = check.get("download_xtask_bin_artifact", False)
     if fallback and check["phase"] == "test":
@@ -1056,17 +1059,6 @@ def _normalize_check(check: dict[str, Any], context: PlanContext) -> dict[str, A
         "xtask_bin_artifact_name": check.get("xtask_bin_artifact_name", "tg-xtask-bin"),
         "source": check["source"],
     }
-
-
-def _container_image(environment: str, repository: str) -> str:
-    repository = repository.lower()
-    if environment == "host":
-        return ""
-    if environment == "base":
-        return f"ghcr.io/{repository}-container:latest"
-    if environment == "axvisor-lvz":
-        return f"ghcr.io/{repository}-container-axvisor-lvz:latest"
-    raise PlanError(f"unsupported environment: {environment}")
 
 
 def _matrix_rows(outputs: dict[str, Any]) -> list[dict[str, Any]]:

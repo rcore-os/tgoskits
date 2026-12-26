@@ -1,57 +1,97 @@
-name: Publish container image
-description: Build and publish one TGOSKits container image with GHA caching.
-
+name: Prepare CI image
+description: Build one graph node and hand off an immutable reference or a private archive.
 inputs:
-  image_name:
-    description: Full image name to publish.
+  name:
     required: true
-  dockerfile:
-    description: Dockerfile path relative to the repository root.
-    required: true
-  cache_scope:
-    description: GHA cache scope for docker build cache.
-    required: true
-  build_args:
-    description: Optional docker build arguments.
+    description: Image graph node
+  parent:
     required: false
     default: ""
-
-outputs:
-  image_ref:
-    description: Published image pinned to its content digest.
-    value: ${{ steps.prep.outputs.image }}@${{ steps.build.outputs.digest }}
-
+    description: Parent node
+  parent_ref:
+    required: false
+    default: ""
+    description: Parent digest, empty for a same-run parent
+  publish:
+    required: true
+    description: Only publish from dev or main
 runs:
   using: composite
   steps:
-    - name: Normalize image name
-      id: prep
+    - id: parent
+      if: inputs.parent != ''
+      uses: ./.github/actions/load-container
+      with:
+        name: ${{ inputs.parent }}
+        ref: ${{ inputs.parent_ref }}
+
+    - id: config
       shell: bash
       env:
-        IMAGE_NAME: ${{ inputs.image_name }}
-      run: |
-        set -euo pipefail
-        image="$(printf '%s' "$IMAGE_NAME" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
-        echo "image=${image}" >> "$GITHUB_OUTPUT"
+        IMAGE_NAME: ${{ inputs.name }}
+        PARENT_REF: ${{ steps.parent.outputs.ref }}
+      run: python3 scripts/test/ci_images.py --build "$IMAGE_NAME" >> "$GITHUB_OUTPUT"
 
-    - name: Extract image metadata
-      id: meta
-      uses: docker/metadata-action@v6
+    - if: inputs.publish == 'true'
+      uses: docker/login-action@v4
       with:
-        images: ${{ steps.prep.outputs.image }}
-        tags: |
-          type=ref,event=tag
-          type=raw,value=latest
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
 
-    - name: Build and push container image
-      id: build
+    - if: inputs.publish == 'true'
+      uses: docker/setup-buildx-action@v4
+
+    - if: inputs.publish == 'true'
+      id: push
       uses: docker/build-push-action@v7
       with:
         context: .
-        file: ${{ inputs.dockerfile }}
+        file: ${{ steps.config.outputs.dockerfile }}
         push: true
-        tags: ${{ steps.meta.outputs.tags }}
-        labels: ${{ steps.meta.outputs.labels }}
-        build-args: ${{ inputs.build_args }}
-        cache-from: type=gha,scope=${{ inputs.cache_scope }}
-        cache-to: type=gha,mode=max,scope=${{ inputs.cache_scope }}
+        tags: |
+          ${{ steps.config.outputs.image }}:${{ steps.config.outputs.tag }}
+          ${{ steps.config.outputs.image }}:${{ steps.config.outputs.prefix }}${{ github.ref_name }}
+          ${{ steps.config.outputs.image }}:${{ steps.config.outputs.prefix }}latest
+        build-args: |
+          BASE_IMAGE=${{ steps.parent.outputs.ref }}
+          GUEST_ARCH=${{ steps.config.outputs.arch }}
+        cache-from: type=gha,scope=container-${{ inputs.name }}
+        cache-to: type=gha,mode=max,scope=container-${{ inputs.name }}
+
+    - name: Prepare image handoff
+      shell: bash
+      env:
+        NAME: ${{ inputs.name }}
+        PUBLISH: ${{ inputs.publish }}
+        IMAGE: ${{ steps.config.outputs.image }}
+        DIGEST: ${{ steps.push.outputs.digest }}
+        DOCKERFILE: ${{ steps.config.outputs.dockerfile }}
+        BASE_IMAGE: ${{ steps.parent.outputs.ref }}
+        GUEST_ARCH: ${{ steps.config.outputs.arch }}
+      run: |
+        set -euo pipefail
+        out="$RUNNER_TEMP/image-handoff"
+        mkdir "$out"
+        if [[ "$PUBLISH" == true ]]; then
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "$IMAGE@$DIGEST" > "$out/ref"
+        else
+          ref="local/$NAME:$GITHUB_RUN_ID"
+          # The local Docker driver can consume an imported, unpublished parent.
+          docker build -t "$ref" -f "$DOCKERFILE" --build-arg BASE_IMAGE --build-arg GUEST_ARCH .
+          docker image inspect --format '{{.Id}}' "$ref" > "$out/id"
+          echo "$ref" > "$out/ref"
+          cd "$out"
+          docker save "$ref" | zstd -T0 -3 -o image.tar.zst
+          sha256sum image.tar.zst > SHA256SUMS
+        fi
+
+    - uses: actions/upload-artifact@v7
+      with:
+        name: ci-image-${{ inputs.name }}
+        path: ${{ runner.temp }}/image-handoff/
+        if-no-files-found: error
+        compression-level: 0
+        overwrite: true
+        retention-days: 1

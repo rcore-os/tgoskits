@@ -169,6 +169,10 @@ command = "cargo xtask clippy --all"
         self.assertTrue(all(row["group"] == "Starry Apps" for row in rows))
         self.assertTrue({row["id"] for row in rows}.isdisjoint(benchmark_ids))
         self.assertFalse(any(row["performance_report"] for row in rows))
+        self.assertCountEqual(
+            [row["command"].split()[-1] for row in rows if "-t stress/system-concurrency " in row["command"]],
+            ["aarch64", "loongarch64", "riscv64", "x86_64"],
+        )
 
     def test_axvisor_nightly_plan_excludes_performance_checks(self):
         benchmark_ids = {

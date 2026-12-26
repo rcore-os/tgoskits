@@ -21,12 +21,25 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       revision: ${{ steps.revision.outputs.sha }}
+      images: ${{ steps.images.outputs.images }}
       axvisor_matrix: ${{ steps.matrix.outputs.axvisor_matrix }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: Pin triggering revision
         id: revision
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Pin the base image for this checkout
+        id: images
+        run: python3 scripts/test/ci_images.py --target nightly >> "$GITHUB_OUTPUT"
+      - name: Prepare missing base for a manual branch run
+        if: contains(fromJSON(steps.images.outputs.images).missing, 'base')
+        uses: ./.github/actions/publish-container
+        with:
+          name: base
+          publish: "false"
+
       - name: Plan AxVisor nightly checks
         id: matrix
         uses: ./.github/actions/ci-plan
@@ -42,6 +55,7 @@ jobs:
     uses: ./.github/workflows/reusable-check-matrix.yml
     with:
       checkout_ref: ${{ needs.plan.outputs.revision }}
+      images: ${{ needs.plan.outputs.images }}
       matrix_json: ${{ needs.plan.outputs.axvisor_matrix }}
       fail_fast: false
       save_cache: ${{ github.event_name == 'schedule' }}

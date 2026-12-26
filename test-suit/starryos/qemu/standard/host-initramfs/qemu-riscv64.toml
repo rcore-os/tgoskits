@@ -1,4 +1,4 @@
-cmdline = "root=/dev/sda rdinit=/init nosmp nr_cpus=1 keep_bootcon earlyprintk=serial initcall_debug oops=panic memmap=exactmap HOST_ENV=ready -- from-dashes"
+cmdline = "quiet root=/dev/sda rdinit=/init nosmp nr_cpus=1 keep_bootcon earlyprintk=serial initcall_debug oops=panic memmap=exactmap HOST_ENV=ready -- from-dashes"
 args = [
   "-machine", "virt",
   "-cpu", "rv64",

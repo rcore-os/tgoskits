@@ -161,8 +161,7 @@ pub(super) fn write_apk_wrapper_script(
     let body = format!(
         "export QEMU_LD_PREFIX={root}\nexport LD_LIBRARY_PATH={lib_path}\nexec {qemu} -L {root} \
          {apk} --root {root} --repositories-file {repositories} --keys-dir {keys} --cache-dir \
-         {cache} --update-cache --timeout 60 --no-interactive --force-no-chroot --scripts=no \
-         \"$@\"\n",
+         {cache} {network} --timeout 60 --no-interactive --force-no-chroot --scripts=no \"$@\"\n",
         root = shell_single_quote(staging_root),
         lib_path = shell_single_quote(guest_library_path(staging_root)),
         qemu = shell_single_quote(qemu_runner),
@@ -170,6 +169,11 @@ pub(super) fn write_apk_wrapper_script(
         repositories = shell_single_quote(staging_root.join("etc/apk/repositories")),
         keys = shell_single_quote(staging_root.join("etc/apk/keys")),
         cache = shell_single_quote(&layout.apk_cache_dir),
+        network = if crate::image::storage::prebuilt_assets()?.is_some() {
+            "--no-network"
+        } else {
+            "--update-cache"
+        },
     );
     write_wrapper_script(path, &body)
 }

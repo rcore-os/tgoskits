@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "starry_test_rounds.h"
 #include "test_framework.h"
 
 #include <errno.h>
@@ -34,7 +35,7 @@
 
 #define NUM_WORKERS 2
 #define WAITERS_PER_ROUND 4
-#define ROUNDS_PER_WORKER 128
+#define ROUNDS_PER_WORKER STARRY_TEST_ROUNDS(8, 128)
 #define MAX_BURST_ITERS 65536U
 #define REGION_SIZE 4096
 #define LOCK_A_OFFSET ((off_t)0)

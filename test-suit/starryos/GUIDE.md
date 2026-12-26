@@ -74,7 +74,7 @@ starryos/
 
 ### AArch64特殊执行环境
 
-GICv2/SMP4启动检查已并入ARM OpenRC；旧`qemu/gicv2-boot`选择仅在aarch64运行完整OpenRC复合case，其他架构拒绝。OpenRC显式指定`virt,gic-version=2`，保留原boot命令/标记及后续TTY/服务/终端/关机，原独立目录已移除；普通system仍用GICv3，二者共享内核构建。ARM system仍展开perf icount、根扩容和只读挂载profile；后者额外运行两种FAT根场景。普通QEMU默认36次（ARM14），只有配置实际兼容才共享启动，不能按目录或list行数计算启动。
+GICv2/SMP4启动检查已并入ARM OpenRC；旧`qemu/gicv2-boot`选择仅在aarch64运行完整OpenRC复合case，其他架构拒绝。OpenRC显式指定`virt,gic-version=2`，保留原boot命令/标记及后续TTY/服务/终端/关机，原独立目录已移除；普通system仍用GICv3，二者共享内核构建。ARM system仍展开perf icount、根扩容和只读挂载profile；后者额外运行两种FAT根场景。普通QEMU默认41次（ARM15），只有配置实际兼容才共享启动，不能按目录或list行数计算启动。
 
 ### CI路径路由
 
@@ -345,12 +345,12 @@ cargo xtask starry test qemu --arch riscv64 -c qemu/riscv64-serial-irq
 
 默认 Alpine 镜像在启动前准备 BusyBox init 与 OpenRC。分组 runner 由
 `starry-autorun` 服务执行，终端由 BusyBox init 重新拉起；测试命令结束不再等同于
-根 PID 1 退出。`qemu/pid1`、`qemu/pid1-exit`、`qemu/pid1-exit-thread` 和 `qemu/pid1-fault` 安装专用
-`/sbin/init`，验证根 PID 1 的信号、回收语义、两种退出入口与同步缺页；`qemu/openrc` 验证服务管理和终端重新拉起。
+根 PID 1 退出。`qemu/pid1`、`qemu/pid1-exit`、`qemu/pid1-exit-thread` 和 `qemu/pid1-fault` 通过 `host-initramfs.toml` 的 `init_project` 指定用例目录下的 CMake 工程，
+将静态链接程序安装到归档的 `/init`，验证根 PID 1 的信号、回收语义、两种退出入口与同步缺页；`qemu/openrc` 验证服务管理和终端重新拉起。
 
 `qemu/host-initramfs`、`qemu/host-initramfs-disk-fallback` 与 `qemu/host-initramfs-switch-root` 在 case 目录放置
 `host-initramfs.toml`，其中 `source` 指向工作区内的归档目录；可选的
-`init_source` 指向 AArch64 `/init` 的 C 源码，同目录须有 `entry-aarch64.S`。
+`init_source` 指向 AArch64 或 RISC-V 的独立 C 源码，同目录须有对应的入口汇编。该选项与 `init_project` 互斥。
 axbuild 在运行前用 clang/lld 编译 `/init`、构建 `newc` 归档，再交给 QEMU。
 运行配置不要再写固定 `initramfs` 路径。内存根用例不接磁盘，磁盘回退用例
 显式配置主 rootfs drive；两者分别检查 `/init` 优先和无 `/init` 时的 `root=`。

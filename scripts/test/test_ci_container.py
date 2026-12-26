@@ -1,72 +1,63 @@
 #!/usr/bin/env python3
-
-import os
-import subprocess
-import tempfile
-import textwrap
+import json
 import unittest
-from pathlib import Path
 
-from check_ci_routing import named_step_block
-
-WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
+from ci_images import IMAGES, STARRY, image_tag, jobs, resolve
+from ci_plan import PlanContext, build_main_plan
 
 
-class ContainerPublishTests(unittest.TestCase):
-    def assert_targets(self, expected: set[str], **inputs: str) -> None:
-        workflow = (
-            WORKSPACE_ROOT / ".github/workflows/container-publish.yml"
-        ).read_text(encoding="utf-8")
-        step = named_step_block(workflow, "Resolve publish targets")
-        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
-        with tempfile.TemporaryDirectory() as temporary:
-            output = Path(temporary) / "output"
-            environment = {
-                **os.environ,
-                "EVENT_NAME": "push",
-                "REF_NAME": "dev",
-                "MANUAL_TARGET": "both",
-                "FILTER_BASE": "false",
-                "FILTER_AXVISOR": "false",
-                "FILTER_FORMAL": "false",
-                "GITHUB_REPOSITORY": "Example/Project",
-                "GITHUB_OUTPUT": str(output),
-                **inputs,
-            }
-            subprocess.run(
-                ["bash", "-euo", "pipefail", "-c", script],
-                env=environment,
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            targets = dict(line.split("=", 1) for line in output.read_text().splitlines())
-        for target in ("base", "axvisor", "formal"):
-            self.assertEqual(targets[target], "true" if target in expected else "false", target)
-        self.assertEqual(targets["any"], "true" if expected else "false")
+class ContainerTests(unittest.TestCase):
+    def test_rebuilds_only_changed_node_and_descendants(self):
+        def missing(*changed):
+            def lookup(name, parent):
+                return "" if name in changed else f"pinned-{name}"
+            return set(resolve("auto", lookup)["missing"])
 
-    def test_changed_base_rebuilds_lvz_but_not_formal_verification(self) -> None:
-        for filters, expected in (
-            ({}, set()),
-            ({"FILTER_BASE": "true"}, {"base", "axvisor"}),
-            ({"FILTER_AXVISOR": "true"}, {"axvisor"}),
-            ({"FILTER_FORMAL": "true"}, {"formal"}),
-            ({"FILTER_BASE": "true", "FILTER_FORMAL": "true"}, {"base", "axvisor", "formal"}),
-        ):
-            with self.subTest(filters=filters):
-                self.assert_targets(expected, **filters)
+        self.assertEqual(missing(), set())
+        self.assertEqual(missing("base"), set(IMAGES))
+        self.assertEqual(missing("starry-deps"), {"starry-deps", *STARRY})
+        self.assertEqual(missing("starry-x86_64"), {"starry-x86_64"})
+        self.assertEqual(missing("axvisor-lvz"), {"axvisor-lvz"})
+        self.assertNotEqual(image_tag("starry-aarch64", "one"), image_tag("starry-aarch64", "two"))
 
-    def test_manual_selection_preserves_explicit_targets_and_branch_gate(self) -> None:
+    def test_manual_selection_and_missing_parent(self):
         for target, expected in (
             ("base", {"base"}),
-            ("axvisor-lvz", {"axvisor"}),
-            ("both", {"base", "axvisor"}),
-            ("formal-verification", {"formal"}),
-            ("all", {"base", "axvisor", "formal"}),
+            ("both", {"base", "axvisor-lvz"}),
+            ("formal-verification", {"formal-verification"}),
+            ("starry", set(STARRY)),
+            ("all", set(IMAGES)),
         ):
             with self.subTest(target=target):
-                self.assert_targets(expected, EVENT_NAME="workflow_dispatch", MANUAL_TARGET=target)
-        self.assert_targets(set(), EVENT_NAME="workflow_dispatch", REF_NAME="feature", MANUAL_TARGET="all")
+                plan = resolve(target, lambda name, _: name)
+                self.assertEqual(set(plan["missing"]), expected)
+        self.assertEqual(resolve("starry-riscv64", lambda *_: "")["missing"],
+                         ["base", "starry-deps", "starry-riscv64"])
+        self.assertEqual(resolve("nightly", lambda *_: "", allow_temporary_base=True)["missing"], ["base"])
+        with self.assertRaises(RuntimeError):
+            resolve("nightly", lambda *_: "")
+
+    def test_untrusted_builds_cannot_publish(self):
+        plan = resolve("auto", lambda *_: "")
+        inputs = dict(IMAGES=json.dumps(plan), GROUP="starry", PUBLISH="true")
+        for ref, event in (("refs/heads/dev", "pull_request"), ("refs/heads/topic", "push")):
+            env = dict(inputs, GITHUB_REF=ref, GITHUB_EVENT_NAME=event)
+            with self.assertRaises(ValueError):
+                jobs(env)
+            result = jobs(dict(env, PUBLISH="false"))
+            self.assertEqual(result["publish"], "false")
+            self.assertEqual(result["deps"], "true")
+            self.assertEqual({row["name"] for row in json.loads(result["leaves"])}, set(STARRY))
+        for branch in ("dev", "main"):
+            result = jobs(dict(inputs, GITHUB_REF="refs/heads/" + branch, GITHUB_EVENT_NAME="push"))
+            self.assertEqual(result["publish"], "true")
+
+    def test_guest_architecture_selects_offline_environment(self):
+        plan = build_main_plan(PlanContext(repository="rcore-os/tgoskits",
+                                           repository_owner="rcore-os", event_name="push"))
+        images = {row["container_image"] for row in plan["starry_matrix"]["include"]
+                  if "starry test qemu" in row["command"]}
+        self.assertEqual(images, set(STARRY))
 
 
 if __name__ == "__main__":

@@ -15,6 +15,9 @@ Starry 发行版调试涉及串口登录、交互日志或从串口启动 Waylan
 
 ## 初步检查
 
+Starry 四架构 PID 1 测试由 `host-initramfs.toml` 的 `init_project` 安装静态 `/init`，AArch64、RISC-V 使用直接启动，x86_64、LoongArch64 使用 UEFI。RISC-V 的标准和串口配置共享带 VirtIO 块驱动的内核，启动阶段保留 Info 级设备注册日志。Starry 进入用户态前处理 `--` 之前的 `quiet`，将后续日志上限降至 Warn，不能以该选项替代串口注册和中断断言。
+
+
 Starry AArch64 Linux perf 的 `perf-*` 子用例通过 `grouped_qemu_profiles` 使用独立的 `perf-aarch64.toml`；该配置与 `apps/starry/linux-perf` 使用 `-icount shift=auto,align=off,sleep=on`，避免 QEMU PMU 定时器插入异常返回前后计数基线转换的空窗。不得把 icount 加到整个 system suite：普通时间与设备测试保留默认 MTTCG 配置。保留 guest SMP4，但不把 icount 结果解释成 MTTCG 宿主并行或真实 PMU 性能证明；计数跳变时检查 `docs/design/starry-aarch64-linux-perf.md` 的模拟器边界，不放宽组计数断言。
 
 Starry perf 使用 `ax_cpu::pmu::Pmu` 的有作用域会话；Linux event/cache 与 cluster 策略保留在 `perf::event_map`，不恢复已删除的 `ax_cpu::pmu::counter/cycles/overflow` 自由函数。IRQ 现场由 `ax_cpu::trap::InterruptedContext` 经 HAL 按值保留，AArch64 LR 必须来自入口保存的 x30，不能另建 PMU 专属逐核现场。计数器停止后先结算 pending wrap，再调用会清除标志的 `disable_overflow_irq()`。Starry 的 32 位软件扩展要求首次 reset 后、发布任何事件前选择短计数模式；其他 PMU 消费者继续使用自己的宽度策略。
