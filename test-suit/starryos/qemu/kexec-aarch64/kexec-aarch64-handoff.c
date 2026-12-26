@@ -7,6 +7,8 @@
 #include <string.h>
 #include <sys/reboot.h>
 #include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int receive(const char *expected)
@@ -31,6 +33,35 @@ static long execute(void)
                    (long)LINUX_REBOOT_CMD_KEXEC, 0L);
 }
 
+/* An unprivileged caller must be rejected before any image validation. */
+static int check_unprivileged(void)
+{
+    pid_t child = fork();
+    if (child < 0)
+        return 1;
+    if (child == 0) {
+        if (setgid(1000) != 0 || setuid(1000) != 0)
+            _exit(2);
+        errno = 0;
+        long result = syscall(SYS_kexec_file_load, -1L, -1L, 0UL, NULL, 0UL);
+        _exit(result == -1 && errno == EPERM ? 0 : 3);
+    }
+
+    int status = 0;
+    if (waitpid(child, &status, 0) != child)
+        return 1;
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : 1;
+}
+
+/* Without the opt-in boot argument the handoff must fail closed. */
+static int probe_disabled(void)
+{
+    errno = 0;
+    long result = syscall(SYS_kexec_file_load, -1L, -1L, 0UL, NULL, 0UL);
+    printf("STARRY_KEXEC_PROBE_DISABLED errno=%d\n", errno);
+    return result == -1 && errno == EOPNOTSUPP ? 0 : 1;
+}
+
 static int send(const char *token)
 {
     int image = open("/next.Image", O_RDONLY);
@@ -53,6 +84,10 @@ static int send(const char *token)
     int error = errno;
     if (result != 0) {
         printf("STARRY_KEXEC_LOAD_FAILED errno=%d\n", error);
+        return 1;
+    }
+    if (check_unprivileged() != 0) {
+        printf("STARRY_KEXEC_UNPRIVILEGED_FAILED\n");
         return 1;
     }
 
@@ -85,6 +120,8 @@ int main(int argc, char **argv)
             failed = receive(argv[2]);
         else if (strcmp(argv[1], "sender") == 0)
             failed = send(argv[2]);
+        else if (strcmp(argv[1], "disabled") == 0)
+            failed = probe_disabled();
     }
     if (failed)
         puts("STARRY_KEXEC_FIXTURE_FAILED");

@@ -1,3 +1,11 @@
+//! Opt-in AArch64 `kexec_file_load(2)` and `reboot(LINUX_REBOOT_CMD_KEXEC)`.
+//!
+//! The handoff accepts raw Linux arm64 `Image` payloads and is restricted to a
+//! single-CPU EL1 QEMU `virt` machine without active DMA devices. Userspace
+//! enables it with the `starry.kexec=1` boot argument. Images, optional
+//! initramfs data and an updated FDT are staged in kernel-owned contiguous
+//! pages; executing the handoff keeps those pages alive and enters the next
+//! image from an identity-mapped trampoline with the MMU disabled.
 use alloc::{sync::Arc, vec, vec::Vec};
 use core::{arch::asm, num::NonZeroUsize, slice};
 

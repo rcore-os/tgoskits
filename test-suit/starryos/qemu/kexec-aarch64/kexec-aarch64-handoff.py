@@ -12,6 +12,8 @@ import subprocess
 
 def boot(image, initramfs, mode, token, log):
     opt_in = "starry.kexec=1 " if mode == "sender" else ""
+    # QEMU virt exposes its PL011 through the FDT stdout-path only, so do not
+    # override the console with a ttyAMA0 argument.
     command = [
         "qemu-system-aarch64", "-machine", "virt", "-cpu", "cortex-a72",
         "-m", "512M", "-smp", "1", "-display", "none", "-monitor", "none",
@@ -80,6 +82,9 @@ def main():
     else:
         check_serial(observed, [sender_marker, "STARRY_KEXEC_IMAGE_STATE_OK",
                                 f"STARRY_KEXEC_EXECUTE token={token}", receiver_marker])
+        disabled = boot(args.receiver_image, receiver_archive, "disabled", token,
+                        args.output / "disabled-probe.log")
+        check_serial(disabled, [f"STARRY_KEXEC_PROBE_DISABLED errno={errno.EOPNOTSUPP}"])
         print("STARRY_KEXEC_HANDOFF_PASSED")
 
 
