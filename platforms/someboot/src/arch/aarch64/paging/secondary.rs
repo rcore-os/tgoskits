@@ -44,7 +44,7 @@ use crate::{
     arch::elx::{flush_tlb, set_kernal_table},
     boot_cell::BootCell,
     mem::{
-        MemoryCache, PageTableInfo, PteConfig, cpu_area_phys_to_virt,
+        MemoryCache, PageTableInfo, PteConfig,
         mmu::{ArchPageTable, new_boot_table},
         phys_to_virt,
         ram::Ram,
@@ -176,18 +176,8 @@ fn root_paddr(slot: &BootCell<Option<ArchPageTable<Ram>>>) -> usize {
 
 /// Only the kernel image and CPU-local data can be touched by the trampoline.
 pub(crate) fn plan(inputs: &crate::mem::mmu::MappingInputs<'_>) -> PagingResult<TransitionPlan> {
-    let image = inputs.kernel.clone();
-    let cpu_area = inputs.percpu.clone();
-    let image_alias = alias_range(
-        "secondary kernel image alias",
-        inputs.kernel_va,
-        image.len(),
-    )?;
-    let cpu_alias = alias_range(
-        "secondary CPU-area alias",
-        cpu_area_phys_to_virt(cpu_area.start) as usize,
-        cpu_area.len(),
-    )?;
+    let image = &inputs.layout.image;
+    let cpu_area = &inputs.layout.cpu_area;
     // The selector only states the EL convention: EL1 reaches the aliases
     // through a sign-extended address and EL2 keeps one zero-extended 48-bit
     // root. It does not separate the windows, because the trampoline installs
@@ -198,14 +188,14 @@ pub(crate) fn plan(inputs: &crate::mem::mmu::MappingInputs<'_>) -> PagingResult<
     #[cfg(feature = "hv")]
     let alias_selector = identity_selector;
     validate_windows([
-        (&image, identity_selector),
-        (&cpu_area, identity_selector),
-        (&image_alias, alias_selector),
-        (&cpu_alias, alias_selector),
+        (&image.phys, identity_selector),
+        (&cpu_area.phys, identity_selector),
+        (&image.virt, alias_selector),
+        (&cpu_area.virt, alias_selector),
     ])?;
 
     // Use the same normal memory attributes as the wide boot root.
-    let window = |vaddr: Range<usize>, paddr: usize| MapConfig {
+    let window = |vaddr: &Range<usize>, paddr: usize| MapConfig {
         vaddr: VirtAddr::from_usize(vaddr.start),
         paddr: paddr.into(),
         size: vaddr.len(),
@@ -214,18 +204,11 @@ pub(crate) fn plan(inputs: &crate::mem::mmu::MappingInputs<'_>) -> PagingResult<
         flush: false,
     };
     Ok(TransitionPlan([
-        window(image.clone(), image.start),
-        window(cpu_area.clone(), cpu_area.start),
-        window(image_alias, image.start),
-        window(cpu_alias, cpu_area.start),
+        window(&image.phys, image.phys.start),
+        window(&cpu_area.phys, cpu_area.phys.start),
+        window(&image.virt, image.phys.start),
+        window(&cpu_area.virt, cpu_area.phys.start),
     ]))
-}
-
-fn alias_range(what: &'static str, start: usize, size: usize) -> PagingResult<Range<usize>> {
-    let end = start
-        .checked_add(size)
-        .ok_or_else(|| PagingError::address_overflow(what))?;
-    Ok(start..end)
 }
 
 /// Stage-one table selector carried by the top sixteen virtual-address bits.

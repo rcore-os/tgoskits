@@ -15,7 +15,7 @@ use some_serial::{
 use crate::{
     boot_cell::{BootCell, BootLocalWord},
     cmdline::{EarlyconConfig, EarlyconIo},
-    mem::{_fixmap_io, mmu::PagingError, page_size},
+    mem::{_fixmap_io, mmu::PagingError, no_map::page_range},
 };
 
 mod error;
@@ -61,16 +61,6 @@ pub const CONSOLE_IRQ_RX_READY: u32 = 1 << 0;
 pub const CONSOLE_IRQ_RX_ERROR: u32 = 1 << 1;
 /// Console interrupt event bit indicating that the receive queue overflowed.
 pub const CONSOLE_IRQ_OVERRUN: u32 = 1 << 2;
-
-pub(crate) fn early_mmio_region(paddr: usize, len: usize) -> Option<MemoryDescriptor> {
-    let align = page_size();
-    let start = paddr & !(align - 1);
-    let end = paddr.checked_add(len)?.checked_next_multiple_of(align)?;
-    Some(MemoryDescriptor::new_with_range(
-        start..end,
-        MemoryType::Mmio,
-    ))
-}
 
 #[cfg(not(test))]
 /// Formats and writes output to the runtime console hook or the boot console.
@@ -640,9 +630,23 @@ pub(crate) struct MmioUart {
 }
 
 impl MmioUart {
-    pub(crate) fn registers(self) -> Range<usize> {
-        // Discovery validates the exact register span before selecting it.
-        self.paddr..self.paddr + self.kind.register_len()
+    pub(crate) fn registers(self) -> Result<Range<usize>, EarlyUartInitError> {
+        let end = self
+            .paddr
+            .checked_add(self.kind.register_len())
+            .ok_or(EarlyUartInitError::InvalidMmioPageRange)?;
+        Ok(self.paddr..end)
+    }
+
+    pub(crate) fn mmio_region(self) -> Result<MemoryDescriptor, EarlyUartInitError> {
+        let pages =
+            page_range(self.registers()?).map_err(|_| EarlyUartInitError::InvalidMmioPageRange)?;
+        // The uncached DMW drops high physical bits, even for a reserved UART.
+        #[cfg(target_arch = "loongarch64")]
+        if !crate::arch::dmw_contains(&pages) {
+            return Err(EarlyUartInitError::InvalidMmioPageRange);
+        }
+        Ok(MemoryDescriptor::new_with_range(pages, MemoryType::Mmio))
     }
 }
 
@@ -1095,6 +1099,46 @@ mod binding_tests {
                 );
             }
         }
+    }
+
+    #[cfg(target_arch = "loongarch64")]
+    #[test]
+    fn early_uart_requires_all_register_pages_in_the_dmw() {
+        let region = |address| {
+            parse_cmdline_console(EarlyconConfig {
+                uart_type: "ns16550",
+                io_type: Some(EarlyconIo::Mmio),
+                base_addr: Some(address),
+                options: None,
+            })
+            .and_then(|ConsoleSpec::Mmio(uart)| uart.mmio_region())
+        };
+        let limit = 1usize << loongArch64::cpu::get_palen().min(48);
+        let last = limit - MmioLayout::new(1, 1).unwrap().required_len();
+        assert_eq!(
+            region(0x8000_0000_0000_0000 | last),
+            Ok(MemoryDescriptor::new_with_range(
+                limit - crate::consts::PAGE_SIZE..limit,
+                MemoryType::Mmio,
+            ))
+        );
+        for address in [last + 1, limit, 0x9001_0000_1fe0_01e0] {
+            assert_eq!(
+                region(address),
+                Err(EarlyUartInitError::InvalidMmioPageRange),
+                "address={address:#x}"
+            );
+        }
+
+        let overflowing_uart = MmioUart {
+            paddr: usize::MAX - 3,
+            clock: 0,
+            kind: UartKind::Pl011,
+        };
+        assert_eq!(
+            overflowing_uart.mmio_region(),
+            Err(EarlyUartInitError::InvalidMmioPageRange)
+        );
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use core::ops::Range;
 
-use page_table_generic::{MapConfig, PageTable};
+use page_table_generic::{MapConfig, PageTable, PageTableEntry};
 pub use page_table_generic::{PagingError, PagingResult};
 
 use crate::{boot_cell::BootCell, mem::ram::Ram};
@@ -13,7 +13,10 @@ pub type ArchPageTable<A> = PageTable<<crate::arch::Arch as crate::ArchTrait>::P
 /// Page-table leaf entry type used by the active architecture.
 pub type ArchPte = <<crate::arch::Arch as crate::ArchTrait>::P as page_table_generic::TableMeta>::P;
 
-use super::MemoryCache;
+use super::{
+    MemoryCache,
+    layout::{BootLayout, plan_layout},
+};
 
 /// Boot-time leaf descriptor attributes interpreted by each architecture.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -83,10 +86,7 @@ pub(crate) fn apply_mapping_policy(
 const MAX_BOOT_MAPPINGS: usize = 2 * super::MEMORY_MAP_CAPACITY + 2 + 2;
 pub(crate) struct MappingInputs<'a> {
     pub(crate) excluded: &'a super::NoMapRegions,
-    pub(crate) kernel: Range<usize>,
-    pub(crate) kernel_va: usize,
-    #[cfg(not(target_arch = "loongarch64"))]
-    pub(crate) percpu: Range<usize>,
+    pub(crate) layout: &'a BootLayout,
     #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     pub(crate) uart: Option<&'a super::MemoryDescriptor>,
     #[cfg(target_arch = "loongarch64")]
@@ -140,15 +140,37 @@ struct BootMappingRequest {
     table_address: usize,
 }
 
+impl BootMappingRequest {
+    fn table_end(&self) -> usize {
+        self.table_address
+            .checked_add(self.config.size)
+            .expect("validated page-table range")
+    }
+}
+
 fn record_boot_mapping(
     requests: &mut MappingRequests,
     purpose: MappingPurpose,
     config: MapConfig<PteConfig>,
 ) -> Result<(), super::NoMapError> {
-    if !config.size.is_multiple_of(crate::consts::PAGE_SIZE) {
+    let page = crate::consts::PAGE_SIZE;
+    let physical = config.paddr.as_usize();
+    if !config.size.is_multiple_of(page)
+        || !physical.is_multiple_of(page)
+        || !config.vaddr.as_usize().is_multiple_of(page)
+    {
         return Err(super::NoMapError::InvalidRange);
     }
     let table_address = boot_table_range(config.vaddr.as_usize(), config.size)?.start;
+    // The last page of a contiguous range must fit the native PTE without truncation.
+    let last = physical
+        .checked_add(config.size)
+        .and_then(|end| end.checked_sub(page))
+        .ok_or(super::NoMapError::InvalidRange)?
+        .into();
+    if ArchPte::new_page(last, config.pte, false).paddr(false) != last {
+        return Err(super::NoMapError::InvalidRange);
+    }
     requests
         .push(BootMappingRequest {
             purpose,
@@ -171,8 +193,14 @@ static WORKSPACE: BootCell<MappingWorkspace> = BootCell::new(MappingWorkspace {
 /// Exclusive ownership of the boot CPU's mapping request workspace.
 #[derive(Debug)]
 pub(crate) struct MappingPlan {
+    selected: Option<SelectedMappings>,
+}
+
+#[derive(Debug)]
+struct SelectedMappings {
+    layout: BootLayout,
     #[cfg(target_arch = "aarch64")]
-    secondary: Option<crate::arch::paging::secondary::TransitionPlan>,
+    secondary: crate::arch::paging::secondary::TransitionPlan,
 }
 
 impl MappingPlan {
@@ -186,10 +214,7 @@ impl MappingPlan {
                     return Err(super::NoMapError::MappingPlanBusy);
                 }
                 workspace.occupied = true;
-                Ok(Self {
-                    #[cfg(target_arch = "aarch64")]
-                    secondary: None,
-                })
+                Ok(Self { selected: None })
             })
         }
     }
@@ -203,37 +228,44 @@ impl MappingPlan {
         platform: &super::BootPlatform,
         _uart: Option<&super::MemoryDescriptor>,
     ) -> Result<super::ram::BootAllocations, super::NoMapError> {
-        let kernel_va = super::__kimage_va(kernel.start) as usize;
+        self.selected = None;
         super::ram::select_boot_allocations(map.iter(), excluded, fdt, platform.cpus, |plan| {
+            let layout = plan_layout(map, kernel.clone(), plan.percpu.clone())?;
             let inputs = MappingInputs {
                 excluded,
-                kernel: kernel.clone(),
-                kernel_va,
-                #[cfg(not(target_arch = "loongarch64"))]
-                percpu: plan.percpu.clone(),
+                layout: &layout,
                 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
                 uart: _uart,
                 #[cfg(target_arch = "loongarch64")]
                 native_stack: platform.inputs.native_stack.clone(),
             };
             #[cfg(target_arch = "aarch64")]
-            {
-                self.secondary = Some(
-                    crate::arch::paging::secondary::plan(&inputs)
-                        .map_err(|_| super::NoMapError::InvalidRange)?,
-                );
-            }
-            self.fit(plan, |requests| {
+            let secondary = crate::arch::paging::secondary::plan(&inputs)
+                .map_err(|_| super::NoMapError::InvalidRange)?;
+            #[cfg(target_arch = "aarch64")]
+            let extra = secondary
+                .frames()
+                .map_err(|_| super::NoMapError::InvalidRange)?;
+            #[cfg(not(target_arch = "aarch64"))]
+            let extra = 0;
+            let allocations = self.fit(plan, extra, |requests| {
                 crate::arch::visit_boot_mappings(map, &inputs, |purpose, mapping| {
                     record_boot_mapping(requests, purpose, mapping)
                 })
-            })
+            })?;
+            self.selected = Some(SelectedMappings {
+                layout,
+                #[cfg(target_arch = "aarch64")]
+                secondary,
+            });
+            Ok(allocations)
         })
     }
 
     fn fit(
         &mut self,
         mut allocations: super::ram::BootAllocations,
+        extra_frames: usize,
         generate: impl FnOnce(&mut MappingRequests) -> Result<(), super::NoMapError>,
     ) -> Result<super::ram::BootAllocations, super::NoMapError> {
         use super::NoMapError;
@@ -248,15 +280,9 @@ impl MappingPlan {
                 mapping_frames(requests)
             })
         }?;
-        #[cfg(target_arch = "aarch64")]
-        let frames = if let Some(plan) = &self.secondary {
-            let extra = plan.frames().map_err(|_| NoMapError::InvalidRange)?;
-            frames.checked_add(extra).ok_or(NoMapError::InvalidRange)?
-        } else {
-            frames
-        };
         let table_bytes = frames
-            .checked_mul(crate::consts::PAGE_SIZE)
+            .checked_add(extra_frames)
+            .and_then(|count| count.checked_mul(crate::consts::PAGE_SIZE))
             .ok_or(NoMapError::InvalidRange)?;
         let end = allocations
             .tables
@@ -286,20 +312,22 @@ impl MappingPlan {
             return false;
         };
         let requests = WORKSPACE.requests.as_slice();
-        let first = requests.partition_point(|r| r.table_address + r.config.size <= keys.start);
+        let first = requests.partition_point(|r| r.table_end() <= keys.start);
         let mut cursor = keys.start;
         for request in &requests[first..] {
-            if request.table_address > cursor
-                || !request.config.pte.read
+            let at_cursor = |base: usize, start| base.checked_add(cursor.checked_sub(start)?);
+            let Some(pa) = at_cursor(request.config.paddr.as_usize(), request.table_address) else {
+                return false;
+            };
+            if !request.config.pte.read
                 || request.config.pte.cache != expected.cache
                 || request.config.pte.writable != expected.writable
                 || request.config.pte.executable != expected.executable
-                || request.config.paddr.as_usize() + (cursor - request.table_address)
-                    != physical.start + (cursor - keys.start)
+                || Some(pa) != at_cursor(physical.start, keys.start)
             {
                 return false;
             }
-            cursor = request.table_address + request.config.size;
+            cursor = request.table_end();
             if cursor >= keys.end {
                 return true;
             }
@@ -307,20 +335,13 @@ impl MappingPlan {
         false
     }
 
-    pub(crate) fn build(self) -> PagingResult<ArchPageTable<Ram>> {
-        #[cfg(target_arch = "aarch64")]
-        let (plan, secondary) = {
-            let mut plan = self;
-            let secondary = plan
-                .secondary
-                .take()
-                .expect("selected AArch64 boot mappings");
-            (plan, secondary)
-        };
-        #[cfg(not(target_arch = "aarch64"))]
-        let plan = self;
+    pub(crate) fn build(mut self) -> PagingResult<(ArchPageTable<Ram>, BootLayout)> {
+        let selected = self
+            .selected
+            .take()
+            .expect("boot mappings must be selected before installation");
         let mut table = new_boot_table();
-        plan.install(&mut table, |request| {
+        self.install(&mut table, |request| {
             let config = &request.config;
             crate::console::print_mapping(
                 request.purpose.name(),
@@ -330,14 +351,14 @@ impl MappingPlan {
             );
         })?;
         #[cfg(target_arch = "aarch64")]
-        secondary.install()?;
+        selected.secondary.install()?;
         // SAFETY: the boot CPU has finished allocating frames and no
         // runtime consumer has observed the physical inventory yet.
         unsafe {
             super::MEMORY_MAP
                 .update(|map| super::finish_table_allocation(map, super::ram::used_range()));
         }
-        Ok(table)
+        Ok((table, selected.layout))
     }
 
     fn install<A: page_table_generic::FrameAllocator>(
@@ -366,12 +387,20 @@ impl Drop for MappingPlan {
     }
 }
 
-fn boot_table_range(start: usize, size: usize) -> Result<Range<usize>, super::NoMapError> {
+pub(super) fn boot_table_range(
+    start: usize,
+    size: usize,
+) -> Result<Range<usize>, super::NoMapError> {
     let width = if cfg!(target_arch = "riscv64") {
         39
     } else {
         48
     };
+    // Only EL1 can select the shared boot root through TTBR1. Reject a
+    // nonzero EL2 selector before table_range folds aliases to table indexes.
+    if cfg!(all(target_arch = "aarch64", feature = "hv")) && start >> width != 0 {
+        return Err(super::NoMapError::InvalidRange);
+    }
     table_range(start, size, width, cfg!(target_arch = "aarch64"))
 }
 
@@ -397,7 +426,7 @@ fn table_range(
         return Err(NoMapError::InvalidRange);
     }
     let key = start & (lower_end - 1);
-    Ok(key..key + size)
+    Ok(key..key.checked_add(size).ok_or(NoMapError::InvalidRange)?)
 }
 
 fn mapping_frames(requests: &mut MappingRequests) -> Result<usize, super::NoMapError> {
@@ -430,7 +459,7 @@ fn mapping_frames(requests: &mut MappingRequests) -> Result<usize, super::NoMapE
         if request.table_address < previous_end {
             return Err(NoMapError::ReservationConflict);
         }
-        previous_end = request.table_address + request.config.size;
+        previous_end = request.table_end();
         let count = ArchPageTable::<Ram>::mapping_table_frames(&request.config)
             .map_err(|_| NoMapError::InvalidRange)?;
         frames = frames.checked_add(count).ok_or(NoMapError::InvalidRange)?;
@@ -438,7 +467,16 @@ fn mapping_frames(requests: &mut MappingRequests) -> Result<usize, super::NoMapE
     Ok(frames)
 }
 
-static BOOT_TABLE: BootCell<Option<ArchPageTable<Ram>>> = BootCell::new(None);
+struct BootTable {
+    table: ArchPageTable<Ram>,
+    layout: BootLayout,
+}
+
+static BOOT_TABLE: BootCell<Option<BootTable>> = BootCell::new(None);
+
+pub(super) fn boot_layout() -> Option<&'static BootLayout> {
+    BOOT_TABLE.as_ref().map(|boot| &boot.layout)
+}
 
 pub(crate) fn new_boot_table() -> ArchPageTable<Ram> {
     ArchPageTable::<Ram>::new(Ram).unwrap_or_else(|error| {
@@ -457,13 +495,13 @@ pub fn new_page_table<A: page_table_generic::FrameAllocator>(
     ArchPageTable::<A>::new(allocator)
 }
 
-pub(crate) fn set_boot_table(table: ArchPageTable<Ram>) {
-    // SAFETY: the primary installs the table before enabling paging or
-    // publishing secondary boot metadata.
+pub(crate) fn set_boot_table(table: ArchPageTable<Ram>, layout: BootLayout) {
+    // SAFETY: the primary owns the empty slot until this one installation.
+    // The table and its layout remain immutable through secondary startup.
     unsafe {
         BOOT_TABLE.update(|current| {
             assert!(current.is_none(), "boot page table already installed");
-            *current = Some(table);
+            *current = Some(BootTable { table, layout });
         });
     }
 }
@@ -471,7 +509,7 @@ pub(crate) fn set_boot_table(table: ArchPageTable<Ram>) {
 pub(crate) fn boot_table_addr() -> usize {
     BOOT_TABLE
         .as_ref()
-        .map_or(0, |table| table.root_paddr().as_usize())
+        .map_or(0, |boot| boot.table.root_paddr().as_usize())
 }
 
 /// Checks every page through the address the relocated console will use.
@@ -488,7 +526,7 @@ pub(crate) fn verify_uart_mapping(
         let (phys, flags, _) = table.query(address.into())?;
         // RISC-V without the MAE extension relies on the device's PMA.
         let check_device = cfg!(any(target_arch = "aarch64", feature = "thead-mae"));
-        if phys.as_usize() != region.physical_start + offset
+        if Some(phys.as_usize()) != region.physical_start.checked_add(offset)
             || !flags.read
             || !flags.writable
             || flags.executable
@@ -524,10 +562,15 @@ pub trait PageTableOp {
 
 #[cfg(test)]
 mod tests {
-    use page_table_generic::{MapConfig, TableMeta, VirtAddr};
+    use core::alloc::Layout;
+
+    use page_table_generic::{FrameAllocator, MapConfig, PhysAddr, TableMeta, VirtAddr};
 
     use super::PteConfig;
-    use crate::mem::{GB, MB, MemoryDescriptor, MemoryType, ram};
+    use crate::{
+        consts::PAGE_SIZE as PAGE,
+        mem::{GB, MB, MemoryDescriptor, MemoryType, ram},
+    };
 
     #[derive(Clone, Copy)]
     struct ThreeLevelPages;
@@ -556,6 +599,25 @@ mod tests {
                 .unwrap();
         assert_eq!(device.pte.cache, super::MemoryCache::Device);
         assert!(device.pte.read && device.pte.writable && !device.pte.executable);
+        #[cfg(target_arch = "riscv64")]
+        {
+            let limit = 1usize << 56;
+            let mut requests = super::MappingRequests::new();
+            let mut record = |physical| {
+                let config =
+                    super::sv39_boot_mapping(high, physical, super::MemoryCache::Device).unwrap();
+                super::record_boot_mapping(
+                    &mut requests,
+                    super::MappingPurpose::RuntimeDevice,
+                    config,
+                )
+            };
+            record(limit - page..limit).unwrap();
+            let invalid = Err(crate::mem::NoMapError::InvalidRange);
+            assert_eq!(record(limit - page..limit + page), invalid);
+            assert_eq!(record(high..high + page), invalid);
+            assert_eq!(requests.len(), 1);
+        }
         for (start, len) in [
             (half, page),
             (half - page, 2 * page),
@@ -596,8 +658,20 @@ mod tests {
         super::record_boot_mapping(&mut requests, purpose, ram).unwrap();
         assert!(super::mapping_frames(&mut requests).is_ok());
         assert_eq!(requests.len(), 2);
-        // AArch64 uses both virtual halves with a single boot root.
         let alias = 0xffff_0000_0000_0000 | ram.vaddr.as_usize();
+        #[cfg(all(target_arch = "aarch64", feature = "hv"))]
+        {
+            // EL2 uses bit 47 as an index but has no TTBR1 alias.
+            let high = 1usize << 47;
+            let limit = 1usize << 48;
+            let invalid = Err(crate::mem::NoMapError::InvalidRange);
+            assert_eq!(super::boot_table_range(high, limit - high), Ok(high..limit));
+            assert_eq!(super::boot_table_range(limit - PAGE, 2 * PAGE), invalid);
+            assert_eq!(super::boot_table_range(alias, ram.size), invalid);
+            let space = crate::mem::virtual_address_space().unwrap();
+            assert_eq!(space.kernel(), 0..limit);
+        }
+        // EL1 shares a boot root between TTBR0 and TTBR1.
         let key = super::table_range(alias, ram.size, 48, true).unwrap();
         assert_eq!(key.start, ram.vaddr.as_usize());
         requests[1].table_address = key.start;
@@ -608,36 +682,81 @@ mod tests {
         assert!(super::table_range(1 << 47, 4096, 48, false).is_err());
     }
 
-    #[test]
-    fn frozen_mappings_fit_the_budget_and_survive_input_changes() {
-        use core::alloc::Layout;
+    #[derive(Clone, Copy)]
+    struct HostFrames;
 
-        use page_table_generic::{FrameAllocator, PhysAddr};
-
-        #[derive(Clone, Copy)]
-        struct HostFrames;
-
-        const PAGE: usize = crate::consts::PAGE_SIZE;
-        impl FrameAllocator for HostFrames {
-            fn alloc_frame(&self) -> Option<PhysAddr> {
-                let layout = Layout::from_size_align(PAGE, PAGE).unwrap();
-                // SAFETY: every successful allocation backs one aligned table
-                // and is returned exactly once by the test page table.
-                let ptr = unsafe { alloc::alloc::alloc_zeroed(layout) };
-                (!ptr.is_null()).then(|| PhysAddr::from_usize(ptr as usize))
-            }
-
-            fn dealloc_frame(&self, frame: PhysAddr) {
-                let layout = Layout::from_size_align(PAGE, PAGE).unwrap();
-                // SAFETY: the test table releases its own frames after use.
-                unsafe { alloc::alloc::dealloc(frame.as_usize() as *mut u8, layout) };
-            }
-
-            fn phys_to_virt(&self, frame: PhysAddr) -> *mut u8 {
-                frame.as_usize() as *mut u8
-            }
+    impl FrameAllocator for HostFrames {
+        fn alloc_frame(&self) -> Option<PhysAddr> {
+            let layout = Layout::from_size_align(PAGE, PAGE).unwrap();
+            // SAFETY: every successful allocation backs one aligned table
+            // and is returned exactly once by the test page table.
+            let ptr = unsafe { alloc::alloc::alloc_zeroed(layout) };
+            (!ptr.is_null()).then(|| PhysAddr::from_usize(ptr as usize))
         }
 
+        fn dealloc_frame(&self, frame: PhysAddr) {
+            let layout = Layout::from_size_align(PAGE, PAGE).unwrap();
+            // SAFETY: the test table releases its own frames after use.
+            unsafe { alloc::alloc::dealloc(frame.as_usize() as *mut u8, layout) };
+        }
+
+        fn phys_to_virt(&self, frame: PhysAddr) -> *mut u8 {
+            frame.as_usize() as *mut u8
+        }
+    }
+
+    #[cfg(any(target_arch = "x86_64", all(target_arch = "riscv64", any(uspace, hv))))]
+    #[test]
+    fn cpu_area_preserves_the_direct_map_of_discontiguous_ram() {
+        use crate::mem::{__va, BootMapView, NoMapRegions, cpu_area_phys_to_virt};
+
+        // The former CPU area alias of the low bank landed on the high bank's direct map.
+        let low = 32 * MB;
+        #[cfg(target_arch = "x86_64")]
+        let high = low + 127 * 1024 * GB;
+        #[cfg(target_arch = "riscv64")]
+        let high = low + 128 * GB;
+        let kernel = low - 2 * MB..low;
+        let map = [
+            MemoryDescriptor::new_with_range(kernel.clone(), MemoryType::KImage),
+            MemoryDescriptor::new_with_range(low..low + 2 * MB, MemoryType::Free),
+            MemoryDescriptor::new_with_range(high..high + 2 * MB, MemoryType::Free),
+        ];
+        let layout = super::plan_layout(BootMapView::new(&map), kernel, low..low + PAGE).unwrap();
+        let inputs = super::MappingInputs {
+            excluded: &NoMapRegions::default(),
+            layout: &layout,
+            #[cfg(target_arch = "riscv64")]
+            uart: None,
+        };
+        let mut requests = super::MappingRequests::new();
+        crate::arch::visit_boot_mappings(BootMapView::new(&map), &inputs, |purpose, config| {
+            super::record_boot_mapping(&mut requests, purpose, config)
+        })
+        .unwrap();
+        super::mapping_frames(&mut requests).expect("CPU area must not overlap high RAM");
+        let mut table = super::ArchPageTable::new(HostFrames).unwrap();
+        for request in &requests {
+            table.map(&request.config).unwrap();
+        }
+
+        assert_eq!(cpu_area_phys_to_virt(low), __va(low));
+        for pa in [low, low + PAGE, high, high + PAGE] {
+            let va = __va(pa) as usize;
+            assert_eq!(layout.virt_to_phys(va, &map), Some(pa));
+            let (physical, flags, _) = table.query(va.into()).unwrap();
+            assert_eq!(physical.as_usize(), pa);
+            assert!(flags.read && flags.writable);
+            #[cfg(target_arch = "x86_64")]
+            assert!(!flags.executable);
+        }
+        let hole = __va(low + 2 * MB) as usize;
+        assert_eq!(layout.virt_to_phys(hole, &map), None);
+        assert_eq!(table.query(hole.into()), Err(super::PagingError::NotMapped));
+    }
+
+    #[test]
+    fn frozen_mappings_fit_the_budget_and_survive_input_changes() {
         let mut mapping = MapConfig {
             vaddr: (2 * MB).into(),
             paddr: (4 * MB).into(),
@@ -678,7 +797,7 @@ mod tests {
             super::record_boot_mapping(requests, purpose, mapping)
         };
         assert!(matches!(
-            plan.fit(arena(frames - 1), generate),
+            plan.fit(arena(frames - 1), 0, generate),
             Err(crate::mem::NoMapError::Capacity)
         ));
         // A failed EBS candidate relinquishes all its requests on drop.
@@ -687,7 +806,7 @@ mod tests {
         #[cfg(all(efi, not(target_arch = "loongarch64")))]
         {
             let purpose = super::MappingPurpose::Memory(MemoryType::Ram);
-            plan.fit(arena(frames), |requests| {
+            plan.fit(arena(frames), 0, |requests| {
                 super::record_boot_mapping(requests, purpose, mapping)?;
                 super::record_boot_mapping(
                     requests,
@@ -705,7 +824,7 @@ mod tests {
                 MemoryType::Free.default_mapping()
             ));
         }
-        let chosen = plan.fit(arena(frames), generate).unwrap();
+        let chosen = plan.fit(arena(frames), 0, generate).unwrap();
         assert_eq!(chosen.tables.len(), frames * PAGE);
         #[cfg(all(efi, not(target_arch = "loongarch64")))]
         {
@@ -741,6 +860,58 @@ mod tests {
         assert_eq!(physical.as_usize(), 4 * MB);
         assert_ne!(physical, mapping.paddr);
         assert_eq!(table.query(adjacent.vaddr).unwrap().0, adjacent.paddr);
+
+        #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
+        check_uart_fallback(acquire().unwrap());
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
+    fn check_uart_fallback(mut plan: super::MappingPlan) {
+        use crate::mem::{
+            __va, BootMapView, BootPlatform, EarlyMmioAuthorization::ConfirmedDevice, MemoryMap,
+            NoMapError, NoMapRegions, prepare_boot_mmio,
+        };
+
+        let kernel = 30 * MB..32 * MB;
+        let mut map = MemoryMap::new();
+        map.extend([
+            MemoryDescriptor::new_with_range(kernel.clone(), MemoryType::KImage),
+            MemoryDescriptor::new_with_range(32 * MB..34 * MB, MemoryType::Free),
+        ]);
+        let uart = MemoryDescriptor::new_with_range(33 * MB - PAGE..33 * MB, MemoryType::Mmio);
+        let excluded = NoMapRegions::default();
+        let platform = BootPlatform {
+            #[cfg(target_arch = "x86_64")]
+            lapic: 0xfee0_0000,
+            cpus: crate::smp::BootCpuLayout::test_layout(MB - PAGE),
+        };
+        let select = |plan: &mut super::MappingPlan,
+                      view: BootMapView<'_>,
+                      uart: Option<&MemoryDescriptor>| {
+            plan.select(view, &excluded, &kernel, None, &platform, uart)
+        };
+        select(&mut plan, BootMapView::new(&map), None).unwrap();
+        assert!(plan.selected.is_some());
+        {
+            // Only the upper fragment fits the CPU area and a root, with no child frames.
+            let edit = prepare_boot_mmio(&mut map, uart.clone(), ConfirmedDevice).unwrap();
+            assert!(matches!(
+                select(&mut plan, edit.candidate(), Some(&uart)),
+                Err(NoMapError::Capacity)
+            ));
+            assert!(plan.selected.is_none());
+        }
+        let chosen = select(&mut plan, BootMapView::new(&map), None).unwrap();
+        let layout = &plan.selected.as_ref().unwrap().layout;
+        assert_eq!(chosen.percpu.start, 32 * MB);
+        assert_eq!(layout.cpu_area.phys, chosen.percpu);
+        let va = __va(uart.physical_start) as usize;
+        assert_eq!(layout.virt_to_phys(va, &map), Some(uart.physical_start));
+        let mut table = super::ArchPageTable::new(HostFrames).unwrap();
+        plan.install(&mut table, |_| {}).unwrap();
+        let (physical, flags, _) = table.query(va.into()).unwrap();
+        assert_eq!(physical.as_usize(), uart.physical_start);
+        assert_eq!(flags.cache, super::MemoryCache::Normal);
     }
 
     #[test]
@@ -765,8 +936,21 @@ mod tests {
         let second = 64 * MB..96 * MB;
         let third = 128 * MB..160 * MB;
         let payload = first.len() - page;
-        let map = [first.clone(), second.clone(), third]
-            .map(|range| MemoryDescriptor::new_with_range(range, MemoryType::Free));
+        // Both intervening banks have room, but neither can back writable normal RAM.
+        let mut map = [
+            first.clone(),
+            first.end..53 * MB,
+            53 * MB..second.start,
+            second.clone(),
+            third,
+        ]
+        .map(|range| MemoryDescriptor::new_with_range(range, MemoryType::Free));
+        map[1].mapping = crate::mem::MemoryMapping::Mapped {
+            cache: super::MemoryCache::Normal,
+            writable: false,
+            executable: false,
+        };
+        map[2].mapping = MemoryType::Mmio.default_mapping();
         let fdt = core::alloc::Layout::from_size_align(payload - page, page).unwrap();
         let cpus = crate::smp::BootCpuLayout::test_layout(page);
         let select = |map: &[MemoryDescriptor]| {
