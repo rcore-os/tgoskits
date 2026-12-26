@@ -181,6 +181,13 @@ impl AppContext {
         stage.done();
         let map_path = output.elf_path().with_extension("axbt");
         crate::build::symbol_map::generate_axbt_map(output.elf_path(), &map_path)?;
+        crate::build::post_build::run_for_cargo(
+            &cargo,
+            self.workspace.root(),
+            output.elf_path(),
+            &cargo.package,
+            self.workspace.target_dir(),
+        )?;
         println!("[axbuild] cargo build elf={}", output.elf_path().display());
         if cargo.to_bin {
             println!(

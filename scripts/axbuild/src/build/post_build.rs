@@ -1,15 +1,32 @@
 //! Preset-driven post-build packaging hooks.
 
-use std::{collections::BTreeMap, path::Path, process::Command};
+use std::{collections::HashMap, path::Path, process::Command};
 
 use anyhow::{Context, bail};
+use ostool::build::config::Cargo;
 
 /// Environment key naming a workspace-relative script to run after a build.
 pub(crate) const ENV_SCRIPT: &str = "AXBUILD_POST_BUILD";
 
+/// Runs the post-build hook configured in a build's environment map.
+pub(crate) fn run_for_cargo(
+    cargo: &Cargo,
+    workspace_root: &Path,
+    elf: &Path,
+    package: &str,
+    target_dir: &Path,
+) -> anyhow::Result<()> {
+    let target = cargo
+        .env
+        .get("AX_TARGET")
+        .map(String::as_str)
+        .unwrap_or(&cargo.target);
+    run(&cargo.env, workspace_root, elf, target, package, target_dir)
+}
+
 /// Runs the preset's post-build script with build context in its environment.
 pub(crate) fn run(
-    env: &BTreeMap<String, String>,
+    env: &HashMap<String, String>,
     workspace_root: &Path,
     elf: &Path,
     target: &str,
@@ -69,7 +86,7 @@ mod tests {
         let elf = root.path().join("app");
         assert!(
             run(
-                &BTreeMap::new(),
+                &HashMap::new(),
                 root.path(),
                 &elf,
                 "target",
@@ -78,7 +95,7 @@ mod tests {
             )
             .is_ok()
         );
-        let env = BTreeMap::from([(ENV_SCRIPT.to_string(), "   ".to_string())]);
+        let env = HashMap::from([(ENV_SCRIPT.to_string(), "   ".to_string())]);
         assert!(run(&env, root.path(), &elf, "target", "pkg", root.path()).is_ok());
     }
 
@@ -107,7 +124,7 @@ mod tests {
 
         let elf = root.path().join("app");
         let target_dir = root.path().join("target");
-        let mut env = BTreeMap::from([
+        let mut env = HashMap::from([
             (ENV_SCRIPT.to_string(), "hook.sh".to_string()),
             ("CUSTOM".to_string(), "preset-value".to_string()),
         ]);
@@ -146,5 +163,49 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("is not a file"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_build_env_drives_the_post_build_hook() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempdir().unwrap();
+        let script = root.path().join("hook.sh");
+        let observed = root.path().join("observed.txt");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$AXBUILD_POST_BUILD_TARGET\" \
+                 \"$AXBUILD_POST_BUILD_PACKAGE\" \"$CUSTOM\" > '{}'\n",
+                observed.display()
+            ),
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&script, permissions).unwrap();
+
+        let cargo = Cargo {
+            env: HashMap::from([
+                (ENV_SCRIPT.to_string(), "hook.sh".to_string()),
+                (
+                    "AX_TARGET".to_string(),
+                    "riscv32imac-unknown-none-elf".to_string(),
+                ),
+                ("CUSTOM".to_string(), "preset-value".to_string()),
+            ]),
+            target: "scripts/targets/bare/riscv32imac-unknown-none-elf.json".to_string(),
+            package: "arceos-helloworld".to_string(),
+            ..Default::default()
+        };
+        let elf = root.path().join("app");
+        run_for_cargo(&cargo, root.path(), &elf, "packed-app", root.path()).unwrap();
+
+        let observed_text = fs::read_to_string(&observed).unwrap();
+        let lines: Vec<_> = observed_text.lines().collect();
+        assert_eq!(lines[0], "riscv32imac-unknown-none-elf");
+        assert_eq!(lines[1], "packed-app");
+        assert_eq!(lines[2], "preset-value");
     }
 }
