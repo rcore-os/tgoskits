@@ -15,6 +15,8 @@ use ax_plat::{
 #[cfg(feature = "ipi")]
 pub mod ipi;
 mod registry;
+#[cfg(test)]
+mod test_sync;
 
 pub use ax_percpu::CpuPin;
 #[cfg(feature = "smp")]

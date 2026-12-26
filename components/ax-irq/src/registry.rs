@@ -479,44 +479,13 @@ mod tests {
             TrapVector, send_ipi,
         },
     };
-    use ax_sync::interface::{CONTEXT_IRQSAVE, CONTEXT_PREEMPT_IRQSAVE, ContextState};
 
     use super::*;
+    use crate::test_sync::IRQS_ENABLED;
 
     static ENABLE_CALLS: AtomicUsize = AtomicUsize::new(0);
     static FAIL_ENABLE: AtomicUsize = AtomicUsize::new(0);
     static FAIL_SEND_IPI: AtomicUsize = AtomicUsize::new(0);
-
-    std::thread_local! {
-        static IRQS_ENABLED: core::cell::Cell<bool> = const { core::cell::Cell::new(true) };
-    }
-
-    struct TestContextOps;
-
-    #[ax_crate_interface::impl_interface]
-    impl ax_sync::interface::ContextOps for TestContextOps {
-        fn enter(context: u8) -> ContextState {
-            let irqs_enabled = matches!(context, CONTEXT_IRQSAVE | CONTEXT_PREEMPT_IRQSAVE)
-                && IRQS_ENABLED.replace(false);
-            ContextState::new(0, usize::from(irqs_enabled))
-        }
-
-        fn exit(context: u8, state: ContextState) {
-            if matches!(context, CONTEXT_IRQSAVE | CONTEXT_PREEMPT_IRQSAVE) {
-                IRQS_ENABLED.set(state.irq() != 0);
-            }
-        }
-
-        fn irq_return_preempt_enter() -> usize {
-            0
-        }
-
-        fn irq_return_preempt_exit(_state: usize) {}
-
-        fn hardirq_enter() {}
-
-        fn hardirq_exit() {}
-    }
 
     struct TestIrqIf;
 
