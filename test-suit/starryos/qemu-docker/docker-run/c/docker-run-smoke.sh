@@ -52,27 +52,35 @@ dockerd_pid=$!
 echo "dockerd pid=$dockerd_pid"
 
 i=0
-while [ "$i" -lt 60 ]; do
-    [ -S /run/docker.sock ] && break
-    if ! kill -0 "$dockerd_pid" 2>/dev/null; then
-        echo "---- dockerd log ----"
-        tail -n 8 /tmp/dockerd.log | cut -c1-300
-        echo "---- end dockerd log ----"
-        mark dockerd-exited
-        break
-    fi
+while [ "$i" -lt 60 ] && [ ! -S /run/docker.sock ]; do
     sleep 1
     i=$((i + 1))
 done
 
 if [ -S /run/docker.sock ]; then
     echo "DOCKER_RUN_SOCKET_READY"
-    cli version >/tmp/docker-version.log 2>&1 ||
-        {
-            mark docker-version
-            cat /tmp/docker-version.log
-        }
-    grep -q '^Server:' /tmp/docker-version.log && echo "DOCKER_RUN_SERVER_OK"
+    # The socket file appears before the daemon serves requests; poll until
+    # `docker version` reports the server instead of racing the API startup.
+    ready=0
+    i=0
+    while [ "$i" -lt 60 ]; do
+        if timeout -k 2 3 "$DOCKER_DIR/docker" version >/tmp/docker-version.log 2>&1 &&
+            grep -q '^Server:' /tmp/docker-version.log; then
+            ready=1
+            break
+        fi
+        sleep 1
+        i=$((i + 1))
+    done
+    if [ "$ready" = "1" ]; then
+        echo "DOCKER_RUN_SERVER_OK"
+    else
+        cat /tmp/docker-version.log
+        echo "---- dockerd log ----"
+        tail -n 15 /tmp/dockerd.log | cut -c1-1000
+        echo "---- end dockerd log ----"
+        mark docker-version
+    fi
 
     cli load -i "$DOCKER_DIR/hello-world-load.tar" || mark docker-load
     cli image ls 2>/dev/null | grep -q hello-world || mark docker-image-listed
