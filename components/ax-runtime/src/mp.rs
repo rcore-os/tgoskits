@@ -20,31 +20,26 @@ const fn secondary_cpu_is_usable(cpu_id: usize, runtime_cpu_count: usize) -> boo
     cpu_id < runtime_cpu_count
 }
 
-#[allow(clippy::absurd_extreme_comparisons)]
 pub fn start_secondary_cpus(primary_cpu_id: usize) {
-    let mut slot = 0;
     let cpu_num = ax_percpu::cpu_num();
     assert_eq!(
         ax_plat::mem::cpu_shared_memory_model(),
         ax_plat::mem::CpuSharedMemoryModel::Coherent,
         "SMP requires coherent cacheable memory shared by all CPUs"
     );
-    for i in 0..cpu_num {
-        if i != primary_cpu_id && slot < cpu_num.saturating_sub(1) {
-            debug!("starting CPU {i}...");
-            ax_plat::power::cpu_boot(i);
-            slot += 1;
+    let secondaries = (0..cpu_num).filter(|&id| id != primary_cpu_id);
+    for (started, id) in secondaries.enumerate() {
+        debug!("starting CPU {id}...");
+        ax_plat::power::cpu_boot(id);
 
-            while ENTERED_CPUS.load(Ordering::Acquire) <= slot {
-                core::hint::spin_loop();
-            }
+        // ENTERED_CPUS includes the primary and all earlier secondaries.
+        while ENTERED_CPUS.load(Ordering::Acquire) == started + 1 {
+            core::hint::spin_loop();
         }
     }
 }
 
-/// The main entry point of the ArceOS runtime for secondary cores.
-///
-/// It is called from the bootstrapping code in the specific platform crate.
+/// Enters the shared runtime on a secondary CPU released by the platform.
 pub fn start_secondary(boot: ax_plat::boot::SecondaryBoot) -> ! {
     let cpu_id = boot.cpu_id();
     // The platform may enter more harts than the runtime topology selected.
@@ -56,14 +51,7 @@ pub fn start_secondary(boot: ax_plat::boot::SecondaryBoot) -> ! {
             ax_plat::arch::interrupt::wait_for_irqs();
         }
     }
-    ax_percpu::init_secondary(cpu_id);
-    crate::guard::assert_boot_preemption_held();
-    // After per-CPU init, before scheduler/IPI/IRQ paths can allocate.
-    // This is a no-op for allocator backends that do not need per-CPU state.
-    ax_alloc::init_percpu_slab(cpu_id);
-    // SAFETY: SecondaryBoot witnesses the live CPU-local area and masked IRQs.
-    unsafe { ax_plat::arch::trap::init_cpu_traps() };
-    ax_plat::init::init_early_secondary(cpu_id);
+    super::bootstrap::initialize_current_cpu(super::bootstrap::BootCpu::Secondary(boot));
 
     #[cfg(kernel_tls)]
     crate::thread::initialize_early_bootstrap_tls()

@@ -11,11 +11,10 @@ pub(super) const CURRENT_SOURCE: CurrentContextSource = if KERNEL_TLS {
     CurrentContextSource::ArchitectureRegister
 };
 
-pub(super) fn validate_environment() -> Result<(), CpuLocalRegisterError> {
-    Ok(())
-}
-
-pub(super) unsafe fn install_cpu_base(area_base: usize, boot_context: usize) {
+pub(super) unsafe fn install_cpu_base(
+    area_base: usize,
+    boot_context: usize,
+) -> Result<(), CpuLocalRegisterError> {
     // SAFETY: the caller owns offline CPU initialization with traps disabled.
     unsafe {
         if KERNEL_TLS {
@@ -25,6 +24,7 @@ pub(super) unsafe fn install_cpu_base(area_base: usize, boot_context: usize) {
             registers::write_sscratch(0);
         }
     }
+    Ok(())
 }
 
 pub(super) unsafe fn read_cpu_base() -> Result<usize, CpuLocalRegisterError> {

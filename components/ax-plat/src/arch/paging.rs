@@ -87,7 +87,11 @@ pub trait KernelMmu {
     /// Invalidates all local translations intersecting a range.
     fn flush_tlb_range(start: VirtAddr, size: usize);
 
-    /// Returns the number of hardware translation tags visible on this CPU.
+    /// Returns the number of translation tags visible on this CPU, including
+    /// reserved tag zero.
+    ///
+    /// The count is a power of two. A backend with no allocatable tags returns
+    /// one, selecting the runtime's full-flush mode.
     fn address_space_tag_capacity() -> u32;
 
     /// Publishes a fault-installed leaf before retrying the local access.

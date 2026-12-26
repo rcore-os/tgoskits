@@ -52,7 +52,7 @@ pub(crate) fn try_init_epoch_offset_from_firmware() -> bool {
         return false;
     };
 
-    if ax_time::try_init_epoch_offset(epoch_time_nanos) {
+    if axklib::time::try_init_epoch_offset(epoch_time_nanos) {
         info!("axplat-dyn: initialized wall clock from firmware RTC");
         true
     } else {

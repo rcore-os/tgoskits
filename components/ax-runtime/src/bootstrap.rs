@@ -1,4 +1,4 @@
-//! Primary CPU boot orchestration.
+//! Runtime startup and common CPU initialization.
 
 use core::sync::atomic::Ordering;
 
@@ -17,7 +17,7 @@ d88P     888 888      "Y8888P  "Y8888   "Y88888P"   "Y8888P"
 pub fn start(boot: ax_plat::boot::PrimaryBoot, root: crate::RootPolicy, entry: impl FnOnce()) -> ! {
     let cpu_id = boot.cpu_id();
     let arg = boot.arg();
-    initialize_boot_cpu(cpu_id, arg);
+    initialize_current_cpu(BootCpu::Primary(boot));
     initialize_logging(cpu_id, arg);
     initialize_memory();
     start_scheduler(cpu_id, arg);
@@ -27,16 +27,46 @@ pub fn start(boot: ax_plat::boot::PrimaryBoot, root: crate::RootPolicy, entry: i
     crate::terminate();
 }
 
-fn initialize_boot_cpu(cpu_id: usize, arg: usize) {
-    let cpu_limit = ax_plat::power::cpu_num().min(crate::CPU_CAPACITY);
-    ax_percpu::init_primary(cpu_id, cpu_limit);
+/// Either token proves this CPU has a live stack and cannot migrate.
+pub(super) enum BootCpu {
+    Primary(ax_plat::boot::PrimaryBoot),
+    #[cfg(feature = "smp")]
+    Secondary(ax_plat::boot::SecondaryBoot),
+}
+
+pub(super) fn initialize_current_cpu(boot: BootCpu) {
+    // SAFETY: the platform handed off an offline CPU with local IRQs masked.
+    // Verify the installed area and record its role under the same pin.
+    let cpu_id = unsafe {
+        ax_percpu::with_cpu_pin(|pin| match &boot {
+            BootCpu::Primary(primary) => {
+                let limit = ax_plat::power::cpu_num().min(crate::CPU_CAPACITY);
+                ax_percpu::init_primary(pin, primary.cpu_id(), limit);
+                primary.cpu_id()
+            }
+            #[cfg(feature = "smp")]
+            BootCpu::Secondary(secondary) => {
+                ax_percpu::init_secondary(pin, secondary.cpu_id());
+                secondary.cpu_id()
+            }
+        })
+    }
+    .expect("the selected platform must install its CPU-local area");
+
     crate::guard::assert_boot_preemption_held();
-    // After per-CPU init, before scheduler/IPI/IRQ paths can allocate.
-    // This is a no-op for allocator backends that do not need per-CPU state.
     ax_alloc::init_percpu_slab(cpu_id);
-    // SAFETY: PrimaryBoot witnesses a live boot stack, the CPU anchor and masked IRQs.
+    // SAFETY: the boot token and verified CPU binding cover this trap table.
     unsafe { ax_plat::arch::trap::init_cpu_traps() };
-    ax_plat::init::init_early(cpu_id, arg);
+    match boot {
+        BootCpu::Primary(primary) => ax_plat::init::init_early(cpu_id, primary.arg()),
+        #[cfg(feature = "smp")]
+        BootCpu::Secondary(_) => ax_plat::init::init_early_secondary(cpu_id),
+    }
+    // SAFETY: the platform counter is now readable. This CPU is still
+    // offline, with preemption and local IRQs disabled until publication.
+    unsafe { ax_time::init_scheduler_clock(cpu_id) }.unwrap_or_else(|error| {
+        panic!("failed to initialize CPU {cpu_id} scheduler clock: {error}")
+    });
 }
 
 fn initialize_logging(cpu_id: usize, arg: usize) {

@@ -1,7 +1,7 @@
 //! Platform boot data and ownership passed to the kernel.
 
 use alloc::boxed::Box;
-use core::{fmt, num::NonZeroUsize};
+use core::{fmt, marker::PhantomData, num::NonZeroUsize};
 
 #[cfg(feature = "fdt")]
 pub use fdt_parser::Fdt;
@@ -10,10 +10,18 @@ use trait_ffi::def_extern_trait;
 use crate::mem::PhysAddrRange;
 
 /// Arguments passed to the kernel by the platform on the primary CPU.
+///
+/// The token represents the current CPU's live stack and local state.
+///
+/// ```compile_fail
+/// fn send<T: Send>() {}
+/// send::<ax_plat::boot::PrimaryBoot>();
+/// ```
 #[derive(Debug)]
 pub struct PrimaryBoot {
     cpu_id: usize,
     arg: usize,
+    _cpu_local: PhantomData<*mut ()>,
 }
 
 impl PrimaryBoot {
@@ -21,11 +29,16 @@ impl PrimaryBoot {
     ///
     /// # Safety
     /// Only the platform may construct this value, once on the primary CPU
-    /// after installing its boot stack, address translation, exception vectors
-    /// and CPU-local state, with local IRQs masked. `cpu_id` identifies that
-    /// CPU and `arg` is the boot argument selected by the platform.
+    /// after installing its boot stack, any required address translation,
+    /// exception vectors and CPU-local state. Keep this state installed and
+    /// local IRQs masked through kernel entry. `cpu_id` identifies that CPU
+    /// and `arg` is the boot argument selected by the platform.
     pub const unsafe fn new(cpu_id: usize, arg: usize) -> Self {
-        Self { cpu_id, arg }
+        Self {
+            cpu_id,
+            arg,
+            _cpu_local: PhantomData,
+        }
     }
 
     /// Returns the logical CPU identifier.
@@ -40,9 +53,17 @@ impl PrimaryBoot {
 }
 
 /// Arguments passed to the kernel by the platform on a secondary CPU.
+///
+/// Each released CPU enters the runtime using its own token.
+///
+/// ```compile_fail
+/// fn send<T: Send>() {}
+/// send::<ax_plat::boot::SecondaryBoot>();
+/// ```
 #[derive(Debug)]
 pub struct SecondaryBoot {
     cpu_id: usize,
+    _cpu_local: PhantomData<*mut ()>,
 }
 
 impl SecondaryBoot {
@@ -50,11 +71,14 @@ impl SecondaryBoot {
     ///
     /// # Safety
     /// Only the platform may construct this value, once on the released CPU
-    /// identified by `cpu_id`. The CPU must have its boot stack, runtime page
-    /// table, exception vectors, CPU-local state and boot IRQs installed, with
-    /// local IRQs still masked.
+    /// identified by `cpu_id`. Keep its boot stack, any required page table,
+    /// exception vectors, CPU-local state and boot IRQs installed, with
+    /// local IRQs masked through kernel entry.
     pub const unsafe fn new(cpu_id: usize) -> Self {
-        Self { cpu_id }
+        Self {
+            cpu_id,
+            _cpu_local: PhantomData,
+        }
     }
 
     /// Returns the logical CPU identifier.
@@ -199,7 +223,16 @@ impl InitramfsReclaim {
 }
 
 /// Platform ownership of a pending, one-shot archive page transfer.
-pub trait InitramfsTransfer: fmt::Debug + Send + Sync {
+///
+/// # Safety
+///
+/// The offered range must be stable, exclusively owned, page-aligned RAM
+/// with a contiguous writable direct mapping for the allocator's lifetime.
+/// It must not overlap managed memory, retained boot resources or any live
+/// references. The allocator can overwrite it as soon as it reads the range.
+/// Neither completion nor destruction may access the offered bytes or
+/// authorize another transfer of the same pages.
+pub unsafe trait InitramfsTransfer: fmt::Debug + Send + Sync {
     /// Returns the page-aligned physical range offered to the allocator.
     fn range(&self) -> PhysAddrRange;
 

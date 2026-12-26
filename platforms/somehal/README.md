@@ -14,7 +14,7 @@
 | 运行时硬件抽象 | FDT/ACPI 设备发现、中断域、定时器、控制台选择和架构后端 | `platforms/somehal/src/lib.rs` |
 | 操作系统平台适配 | 实现 `KernelOp`，接入 CPU-local 和内核 MMIO，并导出 `ax-plat` 接口 | `platforms/axplat-dyn/src/boot.rs`、`platforms/axplat-dyn/src/init.rs` |
 
-集成时不要绕过 `axplat-dyn` 复制平台初始化流程。现有 `InitIfImpl` 已规定 `somehal::timer::enable()`、调度时钟初始化以及分页后 `somehal::post_paging()` 的调用位置。
+动态平台在早期初始化时调用 `somehal::timer::enable()`。计数器可读后，`ax-runtime` 负责各处理器的调度时钟。主核在调度器就绪后调用 `somehal::post_paging()`。
 
 ### 1.1 公共接口
 

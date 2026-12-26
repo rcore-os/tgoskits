@@ -33,7 +33,6 @@ ax-lazyinit.workspace = true
 axklib = { workspace = true, features = ["buddy-slab"] }
 ax-plat = {workspace = true, features = ["fdt"]}
 ax-irq.workspace = true
-ax-time.workspace = true
 axplat-arch.workspace = true
 heapless = "0.9"
 log.workspace = true

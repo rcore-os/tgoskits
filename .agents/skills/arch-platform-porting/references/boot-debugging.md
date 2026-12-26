@@ -278,8 +278,8 @@ RISC-V H 扩展的异常探测由 `ax_cpu::capability::has_hypervisor_extension`
 ## AArch64 Axvisor 异常级 2 检查
 
 - `ax_cpu::virtualization::PerCpu` 替换当前物理处理器正在使用的 `VBAR_EL2` 时，先发布当前异常级宿主中断处理函数，再写入 `VBAR_EL2` 并执行指令同步屏障，随后更新 `HCR_EL2` 并再次执行指令同步屏障。否则异常可能观察到从未设计为同时生效的向量、处理函数和控制寄存器组合。当前异常级同步异常的内核恐慌报告至少包含 `ESR_EL2`、`FAR_EL2`、`ELR_EL2`、`SPSR_EL2` 和 `HCR_EL2`，以便把偶发宿主地址转换错误追溯到第一次无效访问，而不是只根据综合征分类。
-- 保持 `axplat-dyn/hv -> somehal/hv` 的平台交接链。AArch64 的 `ax_plat::arch::paging::KernelMmu` 在该模式选择 `ax_cpu::mmu::El2`，页表选择 `El2PagingMeta`，向量安装调用 `boot::El2::init_trap`。CPU 同时提供 EL1/EL2 类型，没有 `arm-el2` feature；不得恢复以全包 feature 改变 PTE 编码的方式。
-- 异常级 2 映像若编译了异常级 1 页表路径，`ax-mm` 可能看似成功初始化，却把新页表根写入 `TTBR1_EL1`。活动 `TTBR0_EL2` 仍指向 someboot 页表，第一次访问动态映射设备时就会错误或挂起。PhytiumPi 的典型停点是 `rdrive` 扁平设备树初始化消息后的第一次 GIC 分发器读取。
+- `axplat-dyn/hv` 同时启用 `somehal/hv` 和 `axplat-arch/hv`。AArch64 的 `ax_plat::arch::paging::KernelMmu` 在该模式选择 `ax_cpu::mmu::El2`，页表选择 `El2PagingMeta`，向量安装调用 `boot::El2::init_trap`。EL1 和 EL2 各用自己的页表项类型。
+- 官方后端在安装主从处理器的本地区域前核对 `CurrentEL`。启用 `hv` 时检查 EL2，其他配置检查 EL1。EL2 启动交接须建立非 VHE 模式。若安装返回 `UnsupportedHostLevel`，先核对平台入口切换的异常级和 `axplat-arch/hv` 设置，再检查运行时向量或页表。
 - 确认运行时报告 `EL: 2`，检查 `ax_plat::arch::paging::KernelMmu`、页表元数据与向量安装均选择 EL2，并在插桩驱动前验证 `ioremap` 后的设备访问。
 - Axvisor QEMU 和板卡用例独占处理器数量契约。测试请求必须丢弃交互快照中的 `smp`，否则陈旧 `tmp/axbuild/.axvisor.toml` 会静默缩小宿主。Phytium 客户机分配逻辑处理器 2 时会退回处理器 0，并可能停在第一次虚拟定时中断，即使虚拟处理器切换本身正确。
 
@@ -342,6 +342,8 @@ RISC-V 主核直接入口 `kernel_entry` 在目标启用 F 扩展时，先在汇
 主核跳转到 `__someboot_main` 后，`somehal` 使用预留区域直接调用 `ax_percpu::initialize_layout()`，随后 someboot 冻结逐处理器数量和启动记录。在启动任何次核前，主核补齐 `PerCpuMeta` 的页表根并清理对应记录的缓存。次核读取物理启动记录并开启分页，从 `__someboot_secondary` 进入 somehal 的握手，再绑定逐处理器区域和内核页表。
 
 使用动态平台的最终二进制通过 `axplat_dyn::entry!(primary, secondary)` 绑定入口。主核回调接收 `ax_plat::boot::PrimaryBoot`，次核回调接收 `SecondaryBoot`。动态平台未启用对称多处理时可省略次核回调。动态平台继续负责移交早期控制台、启动资源和启动内存，完成后才调用主核回调。内核通过 `ax_plat::boot` 查询启动信息和领取初始内存文件系统，通过 `ax_plat::mem` 查询启动栈与内存映射。资源池操作保留在动态平台，由需要装载下一阶段的二进制显式调用。
+
+主核和从核凭证都绑定到创建凭证的处理器。排查早期停顿时，先核对本地存储与逻辑编号，再检查异常向量和 `InitIf` 早期钩子返回时的计数器读数。运行时此时在本地中断关闭的条件下调用一次 `ax_time::init_scheduler_clock`。平台只负责开启硬件计数器。不要在平台重复初始化调度时钟，或在后期钩子中提前开放中断。
 
 ### 早期串口的资源登记与重定位
 

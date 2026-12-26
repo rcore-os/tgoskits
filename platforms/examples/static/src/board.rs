@@ -96,11 +96,6 @@ impl CpuTopologyIf for VirtBoard {
 #[platform::impl_plat_interface]
 impl InitIf for VirtBoard {
     fn init_early(cpu_id: usize, _arg: usize) {
-        // SAFETY: board entry installed this CPU's area and IRQs remain masked.
-        unsafe { arceos::time::init_scheduler_clock(cpu_id) }.expect("initialize local clock");
-    }
-
-    fn init_later(cpu_id: usize, _arg: usize) {
         assert_eq!(cpu_id, 0, "static virt admits one CPU");
     }
 }

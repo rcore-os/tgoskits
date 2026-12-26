@@ -202,10 +202,16 @@ impl InitramfsOwner for Archive {
 #[derive(Debug)]
 struct ArchiveTransfer(somehal::InitramfsReclaim);
 
-impl InitramfsTransfer for ArchiveTransfer {
+// SAFETY: someboot consumes the unique archive owner before releasing
+// complete, permanently mapped RAM pages excluded from the initial heap.
+// somehal removes the prefix retained by the resource pool. Its one-shot
+// receipt updates ownership metadata without touching the released bytes.
+unsafe impl InitramfsTransfer for ArchiveTransfer {
     fn range(&self) -> PhysAddrRange {
         let range = self.0.range();
-        PhysAddrRange::from_start_size((range.start as usize).into(), range.len as usize)
+        let start = usize::try_from(range.start).expect("archive address must fit the direct map");
+        let len = usize::try_from(range.len).expect("archive length must fit the direct map");
+        PhysAddrRange::from_start_size(start.into(), len)
     }
 
     unsafe fn complete(

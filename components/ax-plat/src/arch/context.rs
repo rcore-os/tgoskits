@@ -5,19 +5,6 @@ use core::{alloc::Layout, ptr::NonNull};
 
 use ax_memory_addr::VirtAddr;
 
-/// Architecture-specific execution state used by a kernel build.
-///
-/// Concrete register layouts are selected by the platform adapter at compile
-/// time. The common contract never erases context storage or assumes its size.
-pub trait ExecutionContext {
-    /// Saved state used when switching kernel tasks.
-    type Task;
-    /// Register image owned by the interrupted user context.
-    type UserRegisters;
-    /// Callback view of an active kernel trap frame.
-    type KernelTrapFrame<'trap>;
-}
-
 /// Thread-local storage base owned by the executing kernel context.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -46,9 +33,9 @@ impl TaskAnchor {
         Self(pointer.cast())
     }
 
-    /// Returns the erased header address.
-    pub const fn as_ptr(self) -> *mut () {
-        self.0.as_ptr()
+    /// Returns the non-null erased header address.
+    pub const fn as_non_null(self) -> NonNull<()> {
+        self.0
     }
 }
 
@@ -120,8 +107,9 @@ impl TaskContext {
     ///
     /// # Safety
     ///
-    /// The caller must own an IRQ-masked scheduler switch and keep both
-    /// contexts and their task anchors live until the switch tail completes.
+    /// The caller must own an IRQ-masked scheduler switch between distinct
+    /// contexts and keep both contexts and their task anchors live until the
+    /// switch tail completes.
     pub unsafe fn prepare_switch_to(&mut self, next: &Self) -> PreparedTaskContext {
         // SAFETY: the caller retains both contexts through the switch.
         unsafe { task_context_backend::prepare_switch(self.storage, next.storage) };
@@ -216,7 +204,7 @@ pub unsafe trait TaskContextBackend {
     /// The caller must have exclusive access to a live initialized context.
     unsafe fn set_task_anchor(storage: NonNull<TaskContextStorage>, anchor: TaskAnchor);
 
-    /// Reads the context's bound header.
+    /// Reads the context's bound header without altering the register image.
     ///
     /// # Safety
     /// The storage must contain a live initialized context.

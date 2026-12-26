@@ -57,12 +57,9 @@ returns `PendingPreemption` without consuming the last depth. The runtime must
 first claim its scheduler baton, then call `release` and enter its safe point.
 Task policy and baton state never enter this crate.
 
-The architecture register backend exposes one current-preemption snapshot
-operation. Its trait default follows the current execution-context header, so
-new load/store backends inherit the portable behavior. A backend may override
-that operation when its selected owner has a cheaper native representation;
-the override must retain the same read-only, advisory snapshot contract. This
-keeps architecture choices below the shared CPU-local and runtime APIs.
+默认从当前执行上下文头读取抢占快照。选择处理器本地抢占字的处理器后端通过
+`CpuOwnedPreemption` 提供同一只读观察，并保证更新在本核中断边界内不可分割。
+抢占深度、待处理标志和令牌生命周期由 `cpu-local` 管理。
 
 On a CPU-owned preemption architecture, the exclusion covering a raw context
 switch belongs to the CPU where each side executes. If a suspended context
@@ -81,20 +78,22 @@ those capabilities but does not itself mask interrupts.
 
 Low-level owner code that must select CPU-owned state before constructing a
 `CpuPin` can use the hidden, non-escaping `CurrentCpuArea` boundary. This path
-reads the architecture CPU-area base directly and deliberately does not validate
-current execution-context publication. The caller must keep the selected CPU
-fixed; mutable access additionally excludes IRQ/re-entry and remote conflicts.
-No runtime path uses this boundary yet; it is reserved for future low-level
-execution-context owners and offline CPU bootstrap integration.
+reads the architecture CPU-area base directly without sampling the current
+execution context. The caller keeps the selected CPU fixed. Mutable access also
+requires IRQ, re-entry, and remote access exclusion. The runtime uses this path
+to read the CPU remote handle, and the x86 platform uses it for local APIC state.
 
-The exact initialized `CpuAreaRef` address is the layout identity. There is no
-ABI version, layout generation, owner cookie, or provider FFI inside one final
-image. `someboot` still performs only raw area allocation and CPU startup;
-`axplat-dyn` validates the frozen layout before binding each `CpuAreaRef`.
+初始化后的 `CpuAreaRef` 地址标识其运行期布局。最终镜像通过 `ax-plat` 的
+`CpuLocalRegisters` 绑定一个处理器寄存器实现。官方动态平台由 `someboot`
+分配原始区域并启动处理器，`axplat-dyn` 验证布局后安装各个 `CpuAreaRef`。
 
-CPU 入口状态的字段布局由 `ax_cpu::registers::CpuEntryState` 定义；RISC-V 另有 `TaskEntryState`。`cpu-local` 依赖这些类型，在 `src/cpu_entry.rs` 核对预留空间的大小、对齐和立即数范围，并从自身真实布局生成隐藏的绝对链接符号。ax-cpu 不依赖 `cpu-local`，也不定义其 `ExecutionContextHeader` 或区域前缀。
+官方入口状态由 `ax_cpu::registers::CpuEntryState` 描述，RISC-V 另有
+`TaskEntryState`。`platforms/arch/src/local/entry.rs` 将这些类型与 `cpu-local`
+预留区的大小、对齐和指令立即数范围逐项核对，再根据实际布局生成隐藏的绝对链接符号。
 
-四架构的生产寄存器访问也统一调用 `ax_cpu::registers`。本包继续决定寄存器的运行期用途、验证 CPU 区域与当前任务，并向 x86 GS 相对原语提交真实字段偏移。`increment_gs_u32`、`decrement_gs_u32` 和 `compare_exchange_gs_u32` 只执行机器操作，抢占深度、pending 位和 token 生命周期仍由本包管理。原有宿主模型保留在本包的测试边界，ax-cpu 不提供模型或测试替身。
+官方四种架构的后端由 `axplat-arch` 选择寄存器并调用 `ax_cpu::registers`。
+其中 x86 后端把预留区的字段偏移传给 GS 相对读写原语。`cpu-local` 负责核对区域
+和当前执行上下文，并通过 `host-test` 提供线程局部寄存器模型。
 
 `__AX_CPU_AREA_ARCH_STATE_OFFSET` 定位每核入口状态；RISC-V 的 `__AX_CPU_TASK_ARCH_STATE_OFFSET` 和 `__AX_CPU_TASK_CPU_BASE_OFFSET` 分别定位任务暂存区和 CPU 基址字段。入口汇编只读取链接后的立即数，不增加运行期初始化、动态重定位或恢复 TLS 之前的 Rust 回调。RISC-V 的整个预留区必须位于正的 12 位有符号立即数范围内，防止 `%lo` 截断后变为负偏移。LoongArch 的共享 scratch CSR 分配从 `ax_cpu::registers` 取得。
 

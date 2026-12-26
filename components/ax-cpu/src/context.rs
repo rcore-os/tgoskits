@@ -23,6 +23,11 @@ impl TaskAnchor {
     pub const fn as_ptr(self) -> *mut () {
         self.0.as_ptr()
     }
+
+    /// Returns the non-null runtime address.
+    pub const fn as_non_null(self) -> core::ptr::NonNull<()> {
+        self.0
+    }
 }
 
 /// Kernel task-local storage base owned by one execution context.

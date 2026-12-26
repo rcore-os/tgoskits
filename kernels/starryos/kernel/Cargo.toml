@@ -38,18 +38,16 @@ linux = [
     "dep:ax-driver",
     "dep:ax-fs-ng",
     "dep:ax-io",
-    "dep:ax-irq",
+    "ax-irq/ipi",
     "dep:ax-lazyinit",
     "dep:ax-log",
     "dep:ax-memory-addr",
     "dep:ax-memory-set",
-    "dep:ax-mm",
+    "ax-mm/copy",
     "dep:ax-net",
-    "dep:ax-percpu",
     "dep:ax-std",
     "dep:ax-sync",
     "dep:ax-task",
-    "dep:ax-time",
     "dep:ax-tracepoint",
     "dep:axbacktrace",
     "dep:axfs-backends",
@@ -168,14 +166,14 @@ linux-drm-uapi = { workspace = true, optional = true }
 axfs-backends = { optional = true, workspace = true, features = ["overlay", "memory", "squashfs"] }
 ax-fs-ng = { optional = true, workspace = true, features = ["vfs"] }
 ax-cpu = { optional = true, workspace = true, features = ["fp-simd", "exception-table"] }
-ax-irq = { optional = true, workspace = true, features = ["ipi"] }
+ax-irq.workspace = true
 ax-plat.workspace = true
-ax-time = { workspace = true, optional = true }
+ax-time.workspace = true
 ax-input = { workspace = true, optional = true }
 ax-lazyinit = { workspace = true, optional = true }
 ax-log = { workspace = true, optional = true }
 log = { workspace = true, optional = true }
-ax-mm = { optional = true, workspace = true, features = ["copy"] }
+ax-mm.workspace = true
 ax-net = { optional = true, workspace = true }
 ax-driver = { optional = true, workspace = true, features = ["pwm"] }
 axklib = { workspace = true, optional = true }
@@ -238,7 +236,8 @@ lz4_flex = { optional = true, version = "0.14", default-features = false, featur
 ax-memory-addr = { optional = true, workspace = true }
 ax-memory-set = { optional = true, workspace = true }
 ouroboros = { optional = true, version = "0.18", default-features = false }
-ax-percpu = { optional = true, workspace = true }
+ax-percpu.workspace = true
+cpu-local.workspace = true
 chacha20 = { optional = true, version = "0.10", default-features = false, features = ["rng", "zeroize"] }
 ax-task = { workspace = true, optional = true }
 rand = { optional = true, version = "0.10", default-features = false, features = ["alloc", "chacha"] }

@@ -41,10 +41,8 @@ ax_plat::arch::local::cpu_local_registers::impl_trait! {
             area_base: NonZeroUsize,
             boot_context: NonNull<()>,
         ) -> Result<(), CpuLocalRegisterError> {
-            current::validate_environment()?;
             // SAFETY: forwarded from the offline CPU installation contract.
-            unsafe { current::install_cpu_base(area_base.get(), boot_context.as_ptr() as usize) };
-            Ok(())
+            unsafe { current::install_cpu_base(area_base.get(), boot_context.as_ptr() as usize) }
         }
 
         unsafe fn read_cpu_base() -> Result<usize, CpuLocalRegisterError> {

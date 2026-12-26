@@ -27,11 +27,18 @@
 // would duplicate trap handlers, allocators, and runtime state.
 /// Interfaces for entering user mode and handling user traps.
 pub mod user_abi;
-/// Platform contracts used by the generic and Linux startup paths.
+// Both startup paths need these services to install the CPU-local area,
+// supply page tables and dispatch interrupts before user-mode entry.
+pub use ax_alloc as memory;
+pub use ax_irq as irq;
+pub use ax_mm as paging;
+pub use ax_percpu as percpu;
 pub use ax_plat as platform;
 pub use ax_plat::boot::PrimaryBoot;
 #[cfg(feature = "smp")]
 pub use ax_plat::boot::SecondaryBoot;
+pub use ax_time as clock;
+pub use cpu_local;
 
 #[cfg(all(feature = "linux", not(axtest)))]
 include!("root.rs");

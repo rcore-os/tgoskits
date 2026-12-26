@@ -41,8 +41,8 @@ static ADMITTED_CPUS: ax_lazyinit::OnceLock<usize> = ax_lazyinit::OnceLock::new(
 ///
 /// This function should be called as early as possible, as other
 /// initializations may access the CPU-local data.
-pub fn init_primary(cpu_id: usize, cpu_limit: usize) {
-    verify_platform_binding(cpu_id);
+pub fn init_primary(pin: &ax_percpu::CpuPin<'_>, cpu_id: usize, cpu_limit: usize) {
+    verify_platform_binding(pin, cpu_id);
     let admitted = cpu_limit.min(crate::layout().expect("verified layout").area_count() as usize);
     assert!(
         cpu_id < admitted,
@@ -54,43 +54,27 @@ pub fn init_primary(cpu_id: usize, cpu_limit: usize) {
         admitted,
         "CPU limit changed"
     );
-    // SAFETY: primary runtime initialization is serialized before IRQs and
-    // scheduling can expose this CPU-local flag.
-    unsafe { ax_percpu::with_cpu_pin(|pin| IS_BSP.write_current(pin, true)) }
-        .expect("primary CPU-local area must be installed");
+    IS_BSP.write_current(pin, true);
 }
 
-/// Initializes CPU-local data structures for a secondary core.
-///
-/// This function should be called as early as possible, as other
-/// initializations may access the CPU-local data.
+/// Verifies the platform binding before the secondary CPU becomes schedulable.
 #[cfg(feature = "smp")]
-pub fn init_secondary(cpu_id: usize) {
-    verify_platform_binding(cpu_id);
-    // SAFETY: secondary runtime initialization is serialized before the CPU is
-    // published online.
-    unsafe { ax_percpu::with_cpu_pin(|pin| IS_BSP.write_current(pin, false)) }
-        .expect("secondary CPU-local area must be installed");
+pub fn init_secondary(pin: &ax_percpu::CpuPin<'_>, cpu_id: usize) {
+    verify_platform_binding(pin, cpu_id);
+    IS_BSP.write_current(pin, false);
 }
 
-fn verify_platform_binding(cpu_id: usize) {
+fn verify_platform_binding(pin: &ax_percpu::CpuPin<'_>, cpu_id: usize) {
     let cpu_index = ax_percpu::CpuIndex::try_from(cpu_id)
         .expect("logical CPU index must fit the CPU-local range");
     let expected = ax_percpu::area(cpu_index)
         .expect("the selected platform must install its CPU-local layout before ax-runtime");
-    // SAFETY: runtime per-CPU initialization precedes scheduler publication and
-    // IRQ enablement, so this CPU cannot migrate for the verification window.
-    unsafe {
-        ax_percpu::with_cpu_pin(|pin| {
-            let actual = ax_percpu::current_area(pin)
-                .expect("the selected platform must expose the current CPU area");
-            assert_eq!(
-                actual, expected,
-                "the selected platform bound the wrong CPU-local area"
-            );
-        })
-    }
-    .expect("the selected platform must install its CPU-local area");
+    let actual = ax_percpu::current_area(pin)
+        .expect("the selected platform must expose the current CPU area");
+    assert_eq!(
+        actual, expected,
+        "the selected platform bound the wrong CPU-local area"
+    );
 }
 
 /// Number of CPUs admitted to the runtime, bounded by the platform CPU areas.

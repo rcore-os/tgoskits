@@ -75,7 +75,8 @@ crate::arch::paging::kernel_mmu::impl_trait! {
         }
 
         fn address_space_tag_capacity() -> u32 {
-            0
+            // The host model uses only the reserved, untagged translation state.
+            1
         }
 
         fn update_mmu_cache(_addr: VirtAddr) {

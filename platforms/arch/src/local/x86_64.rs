@@ -13,13 +13,13 @@ use super::{CpuLocalRegisterError, CurrentContextSource};
 
 pub(super) const CURRENT_SOURCE: CurrentContextSource = CurrentContextSource::CpuSelectedAnchor;
 
-pub(super) fn validate_environment() -> Result<(), CpuLocalRegisterError> {
-    Ok(())
-}
-
-pub(super) unsafe fn install_cpu_base(area_base: usize, _boot_context: usize) {
+pub(super) unsafe fn install_cpu_base(
+    area_base: usize,
+    _boot_context: usize,
+) -> Result<(), CpuLocalRegisterError> {
     // SAFETY: the caller owns installation of this permanent CPU area.
     unsafe { registers::write_gs_base(area_base) };
+    Ok(())
 }
 
 pub(super) unsafe fn read_cpu_base() -> Result<usize, CpuLocalRegisterError> {

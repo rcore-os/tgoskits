@@ -123,12 +123,9 @@ fn platform_name() -> &'static str {
 
 ## init.rs — 两阶段初始化
 
-`platforms/axplat-dyn/src/init.rs`：
+主核和从核在早期初始化时都调用 `somehal::timer::enable()`，使硬件计数器可读。AArch64 和 LoongArch64 启用 `fp-simd` 时还会打开对应的硬件能力。此时本地中断仍处于屏蔽状态。钩子返回后，`ax-runtime` 用统一的流程为当前处理器建立调度时钟。
 
-- `init_early`：在 aarch64/loongarch64 且开启 `fp-simd` 时启用 FP/SIMD；调用 `somehal::timer::enable()` 启动系统时钟。
-- `init_later`：调用 `somehal::post_paging()`（内部完成 `someboot::post_allocator()` + `driver::rdrive_setup()`）；若启用 `rtc` feature 且目标是 loongarch64，则通过 `try_init_epoch_offset()` 从固件 RTC 读取 epoch。
-
-`init_early_secondary` / `init_later_secondary` 在 `smp` feature 下处理从核镜像逻辑。
+主核调度器就绪后，`init_later` 调用 `somehal::post_paging()`，完成分配器交接和设备发现环境初始化。随后平台安装内置设备的直接内存访问支持。在启用 `rtc` 的 LoongArch64 上，平台还会从固件读取实时时钟，通过 `axklib::time::try_init_epoch_offset` 初始化系统时间。从核无需重复配置共享设备。
 
 ## mem.rs — 内存视图构造
 

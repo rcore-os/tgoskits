@@ -21,8 +21,8 @@ fs = ["drivers", "paging", "ax-runtime/fs", "dep:ax-fs-ng"]
 ext4fs = ["fs", "ax-runtime/ext4fs"]
 fatfs = ["fs", "ax-runtime/fatfs"]
 net = ["drivers", "paging", "ax-runtime/net", "dep:ax-net"]
-display = ["drivers", "paging", "ax-runtime/display"]
-input = ["drivers", "paging", "ax-runtime/input"]
+display = ["drivers", "paging", "ax-runtime/display", "dep:ax-graphics"]
+input = ["drivers", "paging", "ax-runtime/input", "dep:ax-input"]
 rtc = ["drivers", "ax-runtime/rtc"]
 host-test = ["ax-runtime/host-test", "ax-std?/host-test"]
 
@@ -30,6 +30,8 @@ host-test = ["ax-runtime/host-test", "ax-std?/host-test"]
 ax-alloc = { workspace = true, features = ["buddy-slab"] }
 ax-driver = { workspace = true, optional = true }
 ax-fs-ng = { workspace = true, optional = true }
+ax-graphics = { workspace = true, optional = true }
+ax-input = { workspace = true, optional = true }
 ax-irq.workspace = true
 ax-log.workspace = true
 ax-mm = { workspace = true, optional = true }

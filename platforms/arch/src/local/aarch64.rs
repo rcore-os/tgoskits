@@ -4,34 +4,43 @@ use super::{CpuLocalRegisterError, CurrentContextSource};
 
 pub(super) const CURRENT_SOURCE: CurrentContextSource = CurrentContextSource::ArchitectureRegister;
 
-fn current_el() -> Result<usize, CpuLocalRegisterError> {
+// The vector and stage-one bindings use the same image-wide EL selection.
+const HOST_EXCEPTION_LEVEL: usize = if cfg!(feature = "hv") { 2 } else { 1 };
+
+fn check_host_exception_level() -> Result<(), CpuLocalRegisterError> {
     let level = registers::current_exception_level();
-    if matches!(level, 1 | 2) {
-        Ok(level)
+    if level == HOST_EXCEPTION_LEVEL {
+        Ok(())
     } else {
         Err(CpuLocalRegisterError::UnsupportedHostLevel { level })
     }
 }
 
-pub(super) fn validate_environment() -> Result<(), CpuLocalRegisterError> {
-    current_el().map(|_| ())
-}
-
-pub(super) unsafe fn install_cpu_base(area_base: usize, boot_context: usize) {
-    match current_el().expect("validated EL1 or EL2") {
-        1 => unsafe { registers::write_tpidr_el1(area_base) },
-        2 => unsafe { registers::write_tpidr_el2(area_base) },
-        _ => unreachable!(),
+pub(super) unsafe fn install_cpu_base(
+    area_base: usize,
+    boot_context: usize,
+) -> Result<(), CpuLocalRegisterError> {
+    check_host_exception_level()?;
+    // SAFETY: installation owns the offline CPU, and we validated the
+    // exception level before writing the banked register or current anchor.
+    unsafe {
+        if HOST_EXCEPTION_LEVEL == 2 {
+            registers::write_tpidr_el2(area_base);
+        } else {
+            registers::write_tpidr_el1(area_base);
+        }
+        registers::write_sp_el0(boot_context);
     }
-    unsafe { registers::write_sp_el0(boot_context) };
+    Ok(())
 }
 
 pub(super) unsafe fn read_cpu_base() -> Result<usize, CpuLocalRegisterError> {
-    match current_el()? {
-        1 => Ok(registers::read_tpidr_el1()),
-        2 => Ok(registers::read_tpidr_el2()),
-        _ => unreachable!(),
-    }
+    check_host_exception_level()?;
+    Ok(if HOST_EXCEPTION_LEVEL == 2 {
+        registers::read_tpidr_el2()
+    } else {
+        registers::read_tpidr_el1()
+    })
 }
 
 pub(super) unsafe fn read_current_context() -> usize {

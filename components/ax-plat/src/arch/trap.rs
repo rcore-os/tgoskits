@@ -143,13 +143,3 @@ pub fn dispatch_page_fault(addr: VirtAddr, flags: PageFaultFlags) -> bool {
     };
     handler(addr, flags)
 }
-
-/// Dispatches an IRQ to the installed trap hook.
-pub fn irq_handler(irq: usize) -> bool {
-    dispatch_irq(irq, TrapOrigin::Kernel, None)
-}
-
-/// Dispatches a page fault to the installed trap hook.
-pub fn page_fault_handler(addr: VirtAddr, flags: PageFaultFlags) -> bool {
-    dispatch_page_fault(addr, flags)
-}
