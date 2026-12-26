@@ -177,8 +177,16 @@ fn classify_error(err: ureq::Error) -> SourceFailure {
     }
 }
 
-fn fetch_source(agent: &ureq::Agent, source: &DownloadSource) -> Result<Vec<u8>, SourceFailure> {
-    let mut request = agent.get(&source.url);
+fn fetch_source(
+    agent: &ureq::Agent,
+    source: &DownloadSource,
+    request_timeout: Duration,
+) -> Result<Vec<u8>, SourceFailure> {
+    let mut request = agent
+        .get(&source.url)
+        .config()
+        .timeout_global(Some(request_timeout))
+        .build();
     if let Some(accept) = source.accept {
         request = request.header("Accept", accept);
     }
@@ -206,11 +214,43 @@ pub(crate) fn download_bytes(
     if sources.is_empty() {
         return Err("no download sources configured".to_owned());
     }
-    let started = Instant::now();
+    if policy.total_wait_budget.is_zero() {
+        return Err("per-file wait budget is zero; no download requests issued".to_owned());
+    }
+    let file_deadline = Instant::now() + policy.total_wait_budget;
     let mut failures = Vec::new();
-    for source in sources {
+    for (index, source) in sources.iter().enumerate() {
+        let remaining_sources = sources.len() - index;
+        let now = Instant::now();
+        let file_remaining = file_deadline.saturating_duration_since(now);
+        if file_remaining.is_zero() {
+            failures.push(format!(
+                "per-file wait budget {:?} exhausted",
+                policy.total_wait_budget
+            ));
+            break;
+        }
+        // Reserve a fair share of the remaining file budget for this source;
+        // time saved by an earlier source is left to the later sources.
+        let source_deadline = now + file_remaining / remaining_sources as u32;
         for attempt in 1..=policy.attempts {
-            match fetch_source(agent, source) {
+            let now = Instant::now();
+            if now >= file_deadline {
+                failures.push(format!(
+                    "per-file wait budget {:?} exhausted",
+                    policy.total_wait_budget
+                ));
+                return Err(failures.join("; "));
+            }
+            if now >= source_deadline {
+                break;
+            }
+            let source_remaining = source_deadline.saturating_duration_since(now);
+            let request_timeout = source_remaining.min(REQUEST_TIMEOUT);
+            if request_timeout.is_zero() {
+                break;
+            }
+            match fetch_source(agent, source, request_timeout) {
                 Ok(bytes) if sha256_hex(&bytes) == expected_sha256 => return Ok(bytes),
                 Ok(bytes) => {
                     failures.push(format!(
@@ -231,27 +271,25 @@ pub(crate) fn download_bytes(
                         break;
                     }
                     if attempt < policy.attempts {
-                        let elapsed = started.elapsed();
-                        if elapsed >= policy.total_wait_budget {
+                        let now = Instant::now();
+                        let remaining = source_deadline.saturating_duration_since(now);
+                        let backoff = policy.retry_delay * attempt as u32;
+                        if remaining <= backoff {
+                            // This source has no budget for another backoff;
+                            // leave any remaining time to the following source.
+                            break;
+                        }
+                        if now + backoff >= file_deadline {
                             failures.push(format!(
                                 "per-file wait budget {:?} exhausted",
                                 policy.total_wait_budget
                             ));
                             return Err(failures.join("; "));
                         }
-                        let remaining = policy.total_wait_budget - elapsed;
-                        let delay = (policy.retry_delay * attempt as u32).min(remaining);
-                        std::thread::sleep(delay);
+                        std::thread::sleep(backoff);
                     }
                 }
             }
-        }
-        if started.elapsed() >= policy.total_wait_budget {
-            failures.push(format!(
-                "per-file wait budget {:?} exhausted",
-                policy.total_wait_budget
-            ));
-            break;
         }
     }
     Err(failures.join("; "))
@@ -325,8 +363,41 @@ mod tests {
         handle: Option<JoinHandle<()>>,
     }
 
+    #[derive(Clone, Copy)]
+    struct TestReply {
+        status: u16,
+        body: &'static [u8],
+        delay: Duration,
+    }
+
     impl LoopbackServer {
         fn new(responses: Vec<(u16, &'static [u8])>) -> Self {
+            Self::with_replies(
+                responses
+                    .into_iter()
+                    .map(|(status, body)| TestReply {
+                        status,
+                        body,
+                        delay: Duration::ZERO,
+                    })
+                    .collect(),
+            )
+        }
+
+        fn new_delayed(responses: Vec<(u16, &'static [u8], Duration)>) -> Self {
+            Self::with_replies(
+                responses
+                    .into_iter()
+                    .map(|(status, body, delay)| TestReply {
+                        status,
+                        body,
+                        delay,
+                    })
+                    .collect(),
+            )
+        }
+
+        fn with_replies(responses: Vec<TestReply>) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback server");
             listener
                 .set_nonblocking(true)
@@ -345,26 +416,40 @@ mod tests {
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                             let mut request = [0u8; 1024];
                             let _ = stream.read(&mut request);
-                            let (status, body) = responses
+                            let reply = responses
                                 .get(index)
                                 .copied()
                                 .or_else(|| responses.last().copied())
-                                .unwrap_or((503, b""));
+                                .unwrap_or(TestReply {
+                                    status: 503,
+                                    body: b"",
+                                    delay: Duration::ZERO,
+                                });
                             index += 1;
                             thread_requests.fetch_add(1, Ordering::AcqRel);
-                            let reason = match status {
+                            let mut delay = reply.delay;
+                            while !delay.is_zero() && !thread_stop.load(Ordering::Acquire) {
+                                let step = delay.min(Duration::from_millis(5));
+                                thread::sleep(step);
+                                delay = delay.saturating_sub(step);
+                            }
+                            if thread_stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let reason = match reply.status {
                                 200 => "OK",
                                 404 => "Not Found",
                                 503 => "Service Unavailable",
                                 _ => "Error",
                             };
                             let response = format!(
-                                "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: \
+                                "HTTP/1.1 {} {reason}\r\nContent-Length: {}\r\nConnection: \
                                  close\r\n\r\n",
-                                body.len()
+                                reply.status,
+                                reply.body.len()
                             );
                             let _ = stream.write_all(response.as_bytes());
-                            let _ = stream.write_all(body);
+                            let _ = stream.write_all(reply.body);
                             let _ = stream.flush();
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -520,7 +605,7 @@ mod tests {
     }
 
     #[test]
-    fn per_file_wait_budget_stops_retries_and_backup() {
+    fn zero_wait_budget_issues_no_requests() {
         let primary = LoopbackServer::new(vec![(503, b"unavailable".as_slice())]);
         let backup = LoopbackServer::new(vec![(200, b"firmware-bytes".as_slice())]);
         let expected = sha256_hex(b"firmware-bytes");
@@ -536,11 +621,63 @@ mod tests {
             &expected,
             policy,
         )
-        .expect_err("a zero wait budget must stop after the first failure");
+        .expect_err("a zero wait budget must issue no requests");
 
         assert!(err.contains("per-file wait budget"), "{err}");
-        assert_eq!(primary.requests(), 1);
+        assert_eq!(primary.requests(), 0);
         assert_eq!(backup.requests(), 0);
+    }
+
+    #[test]
+    fn delayed_primary_leaves_budget_for_backup() {
+        let primary = LoopbackServer::new_delayed(vec![(
+            200,
+            b"firmware-bytes".as_slice(),
+            Duration::from_secs(2),
+        )]);
+        let backup = LoopbackServer::new(vec![(200, b"firmware-bytes".as_slice())]);
+        let expected = sha256_hex(b"firmware-bytes");
+        let policy = RetryPolicy {
+            attempts: DOWNLOAD_ATTEMPTS,
+            retry_delay: Duration::from_millis(1),
+            total_wait_budget: Duration::from_millis(600),
+        };
+
+        let bytes = download_bytes(
+            &test_agent(),
+            &[primary.source(), backup.source()],
+            &expected,
+            policy,
+        )
+        .expect("the backup source must receive the leftover budget");
+
+        assert_eq!(bytes, b"firmware-bytes");
+        assert!(primary.requests() >= 1);
+        assert_eq!(backup.requests(), 1);
+    }
+
+    #[test]
+    fn backoff_larger_than_source_budget_skips_retry() {
+        let primary = LoopbackServer::new(vec![(503, b"unavailable".as_slice())]);
+        let backup = LoopbackServer::new(vec![(200, b"firmware-bytes".as_slice())]);
+        let expected = sha256_hex(b"firmware-bytes");
+        let policy = RetryPolicy {
+            attempts: DOWNLOAD_ATTEMPTS,
+            retry_delay: Duration::from_secs(1),
+            total_wait_budget: Duration::from_millis(400),
+        };
+
+        let bytes = download_bytes(
+            &test_agent(),
+            &[primary.source(), backup.source()],
+            &expected,
+            policy,
+        )
+        .expect("the backup source should be tried when backoff does not fit");
+
+        assert_eq!(bytes, b"firmware-bytes");
+        assert_eq!(primary.requests(), 1);
+        assert_eq!(backup.requests(), 1);
     }
 
     #[test]
