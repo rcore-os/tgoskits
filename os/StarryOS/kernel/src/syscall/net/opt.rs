@@ -11,8 +11,8 @@ use ax_net::{
 use bytemuck::AnyBitPattern;
 use linux_raw_sys::net::{
     AF_INET, AF_INET6, IP_RECVTTL, IP_TOS, IP_TTL, IPPROTO_IPV6, IPV6_RECVTCLASS, IPV6_TCLASS,
-    IPV6_V6ONLY, TCP_CONGESTION, TCP_INFO, TCPI_OPT_ECN, TCPI_OPT_ECN_SEEN, TCPI_OPT_SACK,
-    TCPI_OPT_SYN_DATA, TCPI_OPT_TIMESTAMPS, TCPI_OPT_WSCALE, socklen_t, tcp_info,
+    IPV6_V6ONLY, SOL_SOCKET, TCP_CONGESTION, TCP_INFO, TCPI_OPT_ECN, TCPI_OPT_ECN_SEEN,
+    TCPI_OPT_SACK, TCPI_OPT_SYN_DATA, TCPI_OPT_TIMESTAMPS, TCPI_OPT_WSCALE, socklen_t, tcp_info,
 };
 
 use crate::{
@@ -560,6 +560,10 @@ const ABI_SO_SNDTIMEO_NEW: u32 = 67;
 const ABI_SO_TIMESTAMP_OLD: u32 = 29;
 const ABI_SO_TIMESTAMP_NEW: u32 = 63;
 
+fn timestamp_option_enabled(enabled: bool, new: bool, optname: u32) -> bool {
+    enabled && new == (optname == ABI_SO_TIMESTAMP_NEW)
+}
+
 macro_rules! call_dispatch {
     ($dispatch:ident, $pat:expr) => {{
         use conv::*;
@@ -580,8 +584,6 @@ macro_rules! call_dispatch {
             (SOL_SOCKET, ABI_SO_SNDTIMEO_OLD) => SendTimeout as Duration,
             (SOL_SOCKET, ABI_SO_SNDTIMEO_NEW) => SendTimeout as Duration64,
             (SOL_SOCKET, SO_PASSCRED) => PassCredentials as IntBool, // TODO: set accepted but no-op for non-unix
-            (SOL_SOCKET, ABI_SO_TIMESTAMP_OLD) => ReceiveTimestamp as IntBool,
-            (SOL_SOCKET, ABI_SO_TIMESTAMP_NEW) => ReceiveTimestamp as IntBool,
             (SOL_SOCKET, SO_PEERCRED) => PeerCredentials as Ucred,
             (SOL_SOCKET, SO_TYPE) => SocketType as Int<i32>,       // read-only
             (SOL_SOCKET, SO_PROTOCOL) => SocketProtocol as Int<i32>,// read-only
@@ -732,6 +734,14 @@ pub fn sys_getsockopt(
         }
     }
     let socket = socket_file.into_network()?;
+
+    if level == SOL_SOCKET && matches!(optname, ABI_SO_TIMESTAMP_OLD | ABI_SO_TIMESTAMP_NEW) {
+        let mut enabled = false;
+        socket.get_option(GetSocketOption::ReceiveTimestamp(&mut enabled))?;
+        let value = timestamp_option_enabled(enabled, socket.receive_timestamp_new(), optname);
+        write_fixed(current, optval, optlen_ptr, optlen, i32::from(value))?;
+        return Ok(0);
+    }
 
     if level == PROTO_IP && optname == IP_RECVTTL {
         let mut enabled = false;
@@ -1005,6 +1015,13 @@ pub fn sys_setsockopt(
         unsafe { val.cast().read_abi(current) }
     }
 
+    if level == SOL_SOCKET && matches!(optname, ABI_SO_TIMESTAMP_OLD | ABI_SO_TIMESTAMP_NEW) {
+        let enabled = get::<i32>(current, optval, optlen)? != 0;
+        socket.set_option(SetSocketOption::ReceiveTimestamp(&enabled))?;
+        socket.set_receive_timestamp_new(enabled && optname == ABI_SO_TIMESTAMP_NEW);
+        return Ok(0);
+    }
+
     if level == PROTO_IP && optname == IP_TTL {
         let ttl = read_ip_ttl(current, optval, optlen)?;
         socket.set_option(SetSocketOption::Ttl(&ttl))?;
@@ -1115,6 +1132,13 @@ fn net_opt_normalization_rules_hold_for_test() -> bool {
     // normalize_ipv6_tclass: out of range fails
     assert!(normalize_ipv6_tclass(256).is_err());
     assert!(normalize_ipv6_tclass(-2).is_err());
+
+    // SO_TIMESTAMP_OLD and SO_TIMESTAMP_NEW report independent flavors.
+    assert!(timestamp_option_enabled(true, false, ABI_SO_TIMESTAMP_OLD));
+    assert!(!timestamp_option_enabled(true, false, ABI_SO_TIMESTAMP_NEW));
+    assert!(!timestamp_option_enabled(true, true, ABI_SO_TIMESTAMP_OLD));
+    assert!(timestamp_option_enabled(true, true, ABI_SO_TIMESTAMP_NEW));
+    assert!(!timestamp_option_enabled(false, true, ABI_SO_TIMESTAMP_NEW));
 
     const {
         assert!(IP_TOS_ECN_MASK == 0x03);

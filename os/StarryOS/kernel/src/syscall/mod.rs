@@ -101,8 +101,6 @@ pub fn syscall_allows_signal_restart(sysno: usize) -> bool {
             | Sysno::msgsnd
             | Sysno::msgrcv
             | Sysno::io_pgetevents_time64
-            | Sysno::mq_timedsend_time64
-            | Sysno::mq_timedreceive_time64
             | Sysno::rt_sigtimedwait_time64
     ) {
         return false;
@@ -576,7 +574,7 @@ pub fn handle_syscall(
         Sysno::truncate64 => sys_truncate(
             current,
             uctx.arg0() as _,
-            (((uctx.arg2() as u64) << 32) | uctx.arg1() as u64) as i64,
+            offset_from_hilo(uctx.arg1() as _, uctx.arg2()),
         ),
 
         #[cfg(not(target_pointer_width = "32"))]
@@ -584,22 +582,38 @@ pub fn handle_syscall(
         #[cfg(target_pointer_width = "32")]
         Sysno::ftruncate64 => sys_ftruncate(
             uctx.arg0() as _,
-            (((uctx.arg2() as u64) << 32) | uctx.arg1() as u64) as i64,
+            offset_from_hilo(uctx.arg1() as _, uctx.arg2()),
         ),
 
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::fallocate => sys_fallocate(
             uctx.arg0() as _,
             uctx.arg1() as _,
-            uctx.arg2() as _,
-            uctx.arg3() as _,
+            uctx.arg2() as i64,
+            uctx.arg3() as i64,
+        ),
+        #[cfg(target_pointer_width = "32")]
+        Sysno::fallocate => sys_fallocate(
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            offset_from_hilo(uctx.arg2() as _, uctx.arg3()),
+            offset_from_hilo(uctx.arg4() as _, uctx.arg5()),
         ),
         Sysno::fsync => sys_fsync(uctx.arg0() as _),
         Sysno::fdatasync => sys_fdatasync(uctx.arg0() as _),
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::sync_file_range => sys_sync_file_range(
             uctx.arg0() as _,
-            uctx.arg1() as _,
-            uctx.arg2() as _,
+            uctx.arg1() as i64,
+            uctx.arg2() as i64,
             uctx.arg3() as _,
+        ),
+        #[cfg(target_pointer_width = "32")]
+        Sysno::sync_file_range => sys_sync_file_range(
+            uctx.arg0() as _,
+            offset_from_hilo(uctx.arg1() as _, uctx.arg2()),
+            offset_from_hilo(uctx.arg3() as _, uctx.arg4()),
+            uctx.arg5() as _,
         ),
         #[cfg(not(target_pointer_width = "32"))]
         Sysno::fadvise64 => sys_fadvise64(
@@ -611,8 +625,8 @@ pub fn handle_syscall(
         #[cfg(target_pointer_width = "32")]
         Sysno::fadvise64_64 => sys_fadvise64(
             uctx.arg0() as _,
-            (((uctx.arg2() as u64) << 32) | uctx.arg1() as u64) as i64,
-            (((uctx.arg4() as u64) << 32) | uctx.arg3() as u64) as i64,
+            offset_from_hilo(uctx.arg1() as _, uctx.arg2()),
+            offset_from_hilo(uctx.arg3() as _, uctx.arg4()),
             uctx.arg5() as _,
         ),
 
@@ -630,7 +644,7 @@ pub fn handle_syscall(
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
-            (((uctx.arg4() as u64) << 32) | uctx.arg3() as u64) as i64,
+            offset_from_hilo(uctx.arg3() as _, uctx.arg4()),
         ),
         #[cfg(not(target_pointer_width = "32"))]
         Sysno::pwrite64 => sys_pwrite64(
@@ -646,7 +660,7 @@ pub fn handle_syscall(
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
-            (((uctx.arg4() as u64) << 32) | uctx.arg3() as u64) as i64,
+            offset_from_hilo(uctx.arg3() as _, uctx.arg4()),
         ),
         Sysno::preadv => sys_preadv(
             current,
@@ -1591,7 +1605,7 @@ pub fn handle_syscall(
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
-            uctx.arg3() as _,
+            msgtyp_from_arg(uctx.arg3()),
             uctx.arg4() as _,
         ),
         Sysno::msgctl => sys_msgctl(

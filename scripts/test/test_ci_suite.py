@@ -548,6 +548,10 @@ entry = "crate::task::delivery::run"
 returns = "result"
 features = []
 ''')
+        rust_group = root / "test-suit/arceos/rust"
+        rust_group.mkdir(parents=True)
+        for arch in ("aarch64", "x86_64", "riscv64", "loongarch64"):
+            (rust_group / f"qemu-{arch}.toml").write_text("args = []\n", encoding="utf-8")
         checks = [
             {
                 "id": f"arceos-{arch}",
@@ -604,6 +608,53 @@ features = []
                 root, checks, ["test-suit/arceos/rust/suite.toml"]
             )
             self.assertIn("arceos-board", {item.template_id for item in shared})
+
+
+class ArceosGroupArchRoutingTests(unittest.TestCase):
+    def test_group_without_riscv32_config_does_not_select_riscv32(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            checks = [
+                {
+                    "id": f"arceos-{arch}",
+                    "name": f"QEMU {arch}",
+                    "command": "fixture",
+                    "suite": [{"kind": "arceos-qemu", "arch": arch}],
+                }
+                for arch in ("aarch64", "riscv64", "riscv32")
+            ]
+            rust_group = root / "test-suit/arceos/rust"
+            rust_group.mkdir(parents=True)
+            for arch in ("aarch64", "riscv64", "riscv32"):
+                (rust_group / f"qemu-{arch}.toml").write_text(
+                    "args = []\n", encoding="utf-8"
+                )
+            c_group = root / "test-suit/arceos/c"
+            c_group.mkdir(parents=True)
+            for arch in ("aarch64", "riscv64"):
+                (c_group / f"qemu-{arch}.toml").write_text(
+                    "args = []\n", encoding="utf-8"
+                )
+
+            c_rows = ci_suite.resolve_suite_selections(
+                root, checks, ["test-suit/arceos/c/src/main.c"]
+            )
+            self.assertEqual(
+                {row.template_id for row in c_rows},
+                {"arceos-aarch64", "arceos-riscv64"},
+            )
+            self.assertTrue(all("--test-group c" in row.command for row in c_rows))
+            self.assertTrue(all("riscv32" not in row.command for row in c_rows))
+
+            rust_rows = ci_suite.resolve_suite_selections(
+                root,
+                checks,
+                ["test-suit/arceos/rust/src/task/yield_now/fp/riscv32.rs"],
+            )
+            self.assertEqual(
+                {row.template_id for row in rust_rows}, {"arceos-riscv32"}
+            )
+            self.assertIn("--arch riscv32 --test-group rust", rust_rows[0].command)
 
 
 class DriverBatchRoutingTests(unittest.TestCase):

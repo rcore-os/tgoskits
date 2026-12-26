@@ -563,7 +563,7 @@ def _selections_for_path(
                 return _runtime_selections(registrations, path,
                     _matching_runtime_cases(cases, workspace_root / path, workspace_root) or cases)
             return _discovered_selections(workspace_root, registrations, path, "arceos")
-        selections = _arceos_selections(registrations, path)
+        selections = _arceos_selections(workspace_root, registrations, path)
         if relative.parts and relative.parts[0] == "rust":
             selections += _rust_board_selections(workspace_root, registrations, path)
         return selections
@@ -683,6 +683,7 @@ def _arceos_app_selections(
 
 
 def _arceos_selections(
+    workspace_root: Path,
     registrations: Sequence[tuple[dict[str, Any], dict[str, Any]]],
     path: Path,
 ) -> list[SuiteSelection]:
@@ -701,12 +702,18 @@ def _arceos_selections(
         case = relative.parts[2]
         display_case = f"rust/{case}"
 
-    registered_arches = _registered_arches(registrations, "arceos-qemu")
+    group_root = workspace_root / SUITE_ROOTS["arceos"] / group
+    registered_arches = {
+        arch
+        for arch in _registered_arches(registrations, "arceos-qemu")
+        if (group_root / f"qemu-{arch}.toml").is_file()
+    }
     arches = _arches_for_path(path) & registered_arches
     if not arches:
-        # An architecture without a registered ArceOS QEMU check (for example
-        # riscv32) conservatively selects every registered ArceOS QEMU suite
-        # instead of dropping the path or routing it to board checks.
+        # An architecture without a registered ArceOS QEMU check at this group
+        # (for example riscv32 for the C suite) conservatively selects every
+        # registered ArceOS QEMU suite for the group instead of dropping the
+        # path or routing it to board checks.
         arches = registered_arches
 
     selections = []

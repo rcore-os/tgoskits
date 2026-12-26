@@ -237,9 +237,9 @@ pub fn sys_llseek(
     result: *mut i64,
     whence: c_int,
 ) -> StarryResult<isize> {
-    let offset = (((offset_high as u64) << 32) | offset_low as u64) as i64;
+    let offset = offset_from_hilo(offset_low as __kernel_off_t, offset_high as usize);
     let pos = lseek_i64(fd, offset, whence)?;
-    let result = result.nullable().ok_or(StarryError::InvalidInput)?;
+    let result = result.nullable().ok_or(StarryError::BadAddress)?;
     result.vm_write(current, pos)?;
     Ok(0)
 }
@@ -314,12 +314,7 @@ pub fn sys_ftruncate(fd: c_int, length: i64) -> StarryResult<isize> {
     Ok(0)
 }
 
-pub fn sys_fallocate(
-    fd: c_int,
-    mode: u32,
-    offset: __kernel_off_t,
-    len: __kernel_off_t,
-) -> StarryResult<isize> {
+pub fn sys_fallocate(fd: c_int, mode: u32, offset: i64, len: i64) -> StarryResult<isize> {
     debug!("sys_fallocate <= fd: {fd}, mode: {mode}, offset: {offset}, len: {len}");
     // Linux resolves the descriptor before entering vfs_fallocate, but range
     // and mode checks precede write access and inode-type checks after that.

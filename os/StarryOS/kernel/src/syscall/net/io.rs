@@ -1,8 +1,4 @@
 use crate::syscall::AbiTimespec;
-#[cfg(target_pointer_width = "32")]
-const SCM_TIMESTAMP: u32 = 29;
-#[cfg(not(target_pointer_width = "32"))]
-use linux_raw_sys::net::SCM_TIMESTAMP;
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{net::Ipv4Addr, time::Duration};
@@ -14,11 +10,11 @@ use ax_net::{
 };
 use ax_runtime::hal::time::monotonic_time;
 use linux_raw_sys::{
-    general::timeval,
+    general::{__kernel_sock_timeval, timeval},
     net::{
         IP_PKTINFO, IP_TOS, IP_TTL, IPPROTO_IPV6, IPV6_TCLASS, MSG_CMSG_CLOEXEC, MSG_CTRUNC,
-        MSG_DONTWAIT, MSG_OOB, MSG_PEEK, MSG_TRUNC, SCM_CREDENTIALS, SOL_SOCKET, cmsghdr, mmsghdr,
-        msghdr, sockaddr, socklen_t, ucred,
+        MSG_DONTWAIT, MSG_OOB, MSG_PEEK, MSG_TRUNC, SCM_CREDENTIALS, SOL_SOCKET, SO_TIMESTAMP_NEW,
+        SO_TIMESTAMP_OLD, cmsghdr, mmsghdr, msghdr, sockaddr, socklen_t, ucred,
     },
 };
 
@@ -548,25 +544,13 @@ fn recv_impl(
                                     },
                                 )?
                             }
-                            SocketCmsg::Timestamp(timestamp) => builder.push_sized(
-                                SOL_SOCKET,
-                                SCM_TIMESTAMP,
-                                size_of::<timeval>(),
-                                |data| {
-                                    let timestamp = timeval::from_time_value(timestamp);
-                                    // SAFETY: `timestamp` lives through the
-                                    // copy, and `timeval` is a plain C ABI
-                                    // record with no padding requirements for
-                                    // reading its initialized byte layout.
-                                    data.copy_from_slice(unsafe {
-                                        core::slice::from_raw_parts(
-                                            (&timestamp as *const timeval).cast::<u8>(),
-                                            size_of::<timeval>(),
-                                        )
-                                    });
-                                    Ok(size_of::<timeval>())
-                                },
-                            )?,
+                            SocketCmsg::Timestamp(timestamp) => {
+                                push_timestamp(
+                                    &mut builder,
+                                    timestamp,
+                                    socket.receive_timestamp_new(),
+                                )?
+                            }
                         },
                         Err(_) => {
                             warn!("received unexpected cmsg");
@@ -598,6 +582,45 @@ fn push_credentials(builder: &mut CMsgBuilder<'_, '_>, credentials: ucred) -> St
         });
         Ok(size_of::<ucred>())
     })
+}
+
+fn push_timestamp(
+    builder: &mut CMsgBuilder<'_, '_>,
+    timestamp: Duration,
+    new: bool,
+) -> StarryResult<bool> {
+    if new {
+        builder.push_sized(
+            SOL_SOCKET,
+            SO_TIMESTAMP_NEW,
+            size_of::<__kernel_sock_timeval>(),
+            |data| {
+                let sec = timestamp.as_secs() as i64;
+                let usec = timestamp.subsec_micros() as i64;
+                data[..8].copy_from_slice(&sec.to_ne_bytes());
+                data[8..].copy_from_slice(&usec.to_ne_bytes());
+                Ok(size_of::<__kernel_sock_timeval>())
+            },
+        )
+    } else {
+        builder.push_sized(
+            SOL_SOCKET,
+            SO_TIMESTAMP_OLD,
+            size_of::<timeval>(),
+            |data| {
+                let timestamp = timeval::from_time_value(timestamp);
+                // SAFETY: `timestamp` lives through the copy, and `timeval`
+                // is a plain C ABI record with only initialized integer bytes.
+                data.copy_from_slice(unsafe {
+                    core::slice::from_raw_parts(
+                        (&timestamp as *const timeval).cast::<u8>(),
+                        size_of::<timeval>(),
+                    )
+                });
+                Ok(size_of::<timeval>())
+            },
+        )
+    }
 }
 
 pub fn sys_recvfrom(

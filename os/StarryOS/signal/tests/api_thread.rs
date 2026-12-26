@@ -197,15 +197,31 @@ fn restore() {
     assert_eq!(action, SignalOSAction::NoFurtherAction);
 
     prepare_restore_context(&mut uctx);
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
     let return_status = {
-        use ax_cpu::registers::sstatus::XLEN;
+        #[cfg(target_arch = "riscv64")]
+        {
+            use ax_cpu::registers::sstatus::XLEN;
 
-        // A child cloned in the handler returns through the inherited signal frame.
-        assert_eq!(initial.sstatus.uxl(), XLEN::XLEN64);
-        uctx.sstatus.set_uxl(XLEN::XLEN32);
-        assert!(!uctx.has_interruptible_user_return_mode());
-        uctx.sstatus.set_sie(true);
+            // A child cloned in the handler returns through the inherited signal frame.
+            assert_eq!(initial.sstatus.uxl(), XLEN::XLEN64);
+            uctx.sstatus.set_uxl(XLEN::XLEN32);
+            assert!(!uctx.has_interruptible_user_return_mode());
+            uctx.sstatus.set_sie(true);
+        }
+        #[cfg(target_arch = "riscv32")]
+        {
+            use ax_cpu::registers::sstatus::SPP;
+
+            // A child cloned in the handler returns through the inherited signal frame.
+            assert!(uctx.has_interruptible_user_return_mode());
+            uctx.sstatus.set_spp(SPP::Supervisor);
+            assert!(!uctx.has_interruptible_user_return_mode());
+            uctx.sstatus.set_spie(false);
+            assert!(!uctx.has_interruptible_user_return_mode());
+            uctx.sstatus.set_spp(SPP::User);
+            uctx.sstatus.set_sie(true);
+        }
         uctx.prepare_clone_child_return_state();
         assert!(uctx.has_interruptible_user_return_mode());
 
