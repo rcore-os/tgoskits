@@ -68,9 +68,9 @@ TGOSKits 包含三套独立的系统实现，它们共享同一套组件基础�
 
 ArceOS 是组件化 Unikernel，同时充当三个角色：独立运行时、示例应用平台和共享能力提供者。它通过 Cargo feature 做编译期装配，只链接被选中的子系统，避免不需要的运行时负担。Starry 和 Axvisor 均复用其 HAL、调度、内存、驱动等基础能力。
 
-- 17 个内核模块（`kernels/arceos/modules/`）
-- 3 个 API crate（`kernels/arceos/api/`）
-- 2 个用户库（`kernels/arceos/ulib/`）
+- 17 个内核模块（`components/runtime/`）
+- 3 个 API crate（`components/compat/ax-api/`）
+- 2 个用户库（`components/compat/`）
 - 9 个 Rust std 应用（`apps/arceos/`）
 
 → 详细架构见 [ArceOS 架构](./arceos)
@@ -126,9 +126,9 @@ TGOSKits 按职责将 crate 组织为七个核心层次和一个辅助层，每�
 | 层次 | 路径 | 角色 | 规模 |
 |------|------|------|------|
 | 共享组件 | `components/` | 独立可复用 crate：架构组件、内存管理、设备抽象、同步原语、工具库 | 54 个目录，77 个 crate |
-| ArceOS 内核 | `kernels/arceos/modules/` | ArceOS 内核模块：HAL、调度、内存、驱动、文件系统、网络 | 17 个模块 |
-| ArceOS API | `kernels/arceos/api/` | Feature 聚合与 API 封装 | 3 个 crate |
-| ArceOS 用户库 | `kernels/arceos/ulib/` | 应用开发接口 | 2 个 crate |
+| ArceOS 内核 | `components/runtime/` | ArceOS 内核模块：HAL、调度、内存、驱动、文件系统、网络 | 17 个模块 |
+| ArceOS API | `components/compat/ax-api/` | Feature 聚合与 API 封装 | 3 个 crate |
+| ArceOS 用户库 | `components/compat/` | 应用开发接口 | 2 个 crate |
 | Starry 领域 crate | `kernels/starry/{process,signal,vm}` | 可独立发布的进程、信号与虚拟内存抽象 | 3 个 crate |
 | Starry 内核 | `kernels/starry/` | 宏内核逻辑：syscall、进程、信号、内存管理、文件系统 | 10 个子系统 |
 | Axvisor 运行时 | `kernels/axvisor/` | Hypervisor 运行时：HAL 适配、VMM、shell、配置 | 6 个模块 |
@@ -189,7 +189,7 @@ flowchart LR
 |----------|---------|---------|
 | `components/` | 跨系统基础设施，三个系统都可能受影响 | 至少验证 ArceOS + 一个上游系统 |
 | `kernels/starry/{process,signal,vm}` | Starry 领域抽象及其独立 crate 使用者 | 验证对应 crate，并验证 Starry kernel 集成 |
-| `kernels/arceos/modules/` | ArceOS 本身 + Starry/Axvisor 的复用路径 | 不要只测 ArceOS，补跑上游系统最小用例 |
+| `components/runtime/` | ArceOS 本身 + Starry/Axvisor 的复用路径 | 不要只测 ArceOS，补跑上游系统最小用例 |
 | `kernels/starry/` | 仅 Starry | 重点关注 rootfs 和 Linux 兼容行为 |
 | `kernels/axvisor/` | 仅 Axvisor | 代码、配置和 Guest 镜像要一起验证 |
 | `platforms/` | 所有使用该平台的系统 | 至少验证对应架构的 ArceOS 基础启动 |

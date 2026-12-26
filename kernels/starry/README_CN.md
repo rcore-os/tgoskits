@@ -6,7 +6,7 @@ Starry 是集成在 TGOSKits 根工作区 `kernels/starry` 下的 Linux 兼容�
 
 ## 1. 工作区定位
 
-Starry 在 ArceOS 提供的运行时、硬件抽象和设备能力之上，实现进程、地址空间、信号、文件系统和 Linux 系统调用语义。内核和平台入口均参加根 Cargo 工作区。
+Starry 在共享运行时、平台契约和设备能力之上，实现进程、地址空间、信号、文件系统和 Linux 系统调用语义。内核和平台入口均参加根 Cargo 工作区。
 
 ### 1.1 软件包
 
@@ -27,7 +27,7 @@ Starry 在 ArceOS 提供的运行时、硬件抽象和设备能力之上，实�
 
 `src/boot/` 包含内核启动入口与首个用户进程初始化，`src/signal/` 实现信号，`src/user_abi/memory/` 实现用户态内存访问。平台负责最终镜像链接，通过链接参数选用内核提供的 `linker.x`。`lkm/` 保存可加载内核模块，`docs/` 保存子系统说明。
 
-Starry 应用和运行场景位于仓库根目录的 `apps/starry/`。ArceOS 提供的运行时、驱动、文件系统和网络 crate 仍位于各自的工作区目录，并通过 Cargo feature 参与 Starry 构建。
+Starry 应用和运行场景位于仓库根目录的 `apps/starry/`。共享运行时、文件系统和网络组件位于 `components/`，设备驱动位于 `drivers/`。
 
 ## 2. 快速开始
 

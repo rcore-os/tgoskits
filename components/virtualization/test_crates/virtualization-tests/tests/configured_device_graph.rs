@@ -741,7 +741,7 @@ fn config_graph(config: &GuestConfig) -> ResolvedDeviceGraph {
 fn pool_profile_plan_declares_no_runtime_direct_mapping_writer() {
     let raw = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../../tests/system/axvisor/qemu/aarch64/general/sh/pool-guest-1.toml"
+        "/../../../../tests/system/axvisor/qemu/aarch64/general/sh/pool-guest-1.toml"
     ))
     .expect("the pool case fixture is part of the repository");
     let config = GuestConfig::from_toml(&raw).unwrap();

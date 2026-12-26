@@ -218,8 +218,8 @@ fn typed_initializer_registration_is_an_explicit_unsafe_boundary() {
 fn workspace_dir(crate_dir: &Path) -> &Path {
     crate_dir
         .ancestors()
-        .nth(3)
-        .expect("ax-percpu must remain under components/sync/percpu/percpu")
+        .find(|root| root.join("tools/axbuild/Cargo.toml").is_file())
+        .expect("the test requires a TGOSKits checkout")
 }
 
 fn read(path: &Path) -> String {

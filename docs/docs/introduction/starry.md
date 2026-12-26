@@ -17,7 +17,7 @@ Starry 是一个以 Linux 用户态兼容为目标的多进程操作系统。它
 
 ### 1.2 用户态启动
 
-运行时建立根文件系统后，系统入口解析 `rdinit=` 或 `init=` 等启动参数，并用 `starry::entry::init_candidates()` 选择第一个用户程序。默认 QEMU 流程可使用按架构准备的 Alpine rootfs，`apps/starry/` 中的应用用例进一步验证实际用户态负载。 [Starry 架构](../architecture/starry/overview.md) · [Starry 应用命令](../build/starry/app.md)
+运行时建立根文件系统后，系统入口解析 `rdinit=` 或 `init=` 等启动参数，并用 `starry::boot::init_candidates()` 选择第一个用户程序。默认 QEMU 流程可使用按架构准备的 Alpine rootfs，`apps/starry/` 中的应用用例进一步验证实际用户态负载。 [Starry 架构](../architecture/starry/overview.md) · [Starry 应用命令](../build/starry/app.md)
 
 ## 2. 架构与平台
 

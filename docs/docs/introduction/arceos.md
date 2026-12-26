@@ -9,7 +9,7 @@ ArceOS 是一个模块化 Unikernel。应用与所需内核组件链接成一个
 
 ## 1. 系统组成
 
-ArceOS 的运行时、系统 API 和应用库分别由 `kernels/arceos/modules/`、`kernels/arceos/api/` 和 `kernels/arceos/ulib/` 维护。应用通过 `ax-std` 或 `ax-libc` 接入这些接口，根据 Cargo feature 选择所需能力。
+ArceOS 的运行时、系统 API 和应用库分别由 `components/runtime/`、`components/compat/ax-api/` 和 `components/compat/` 维护。应用通过 `ax-std` 或 `ax-libc` 接入这些接口，根据 Cargo feature 选择所需能力。
 
 ### 1.1 应用与系统接口
 

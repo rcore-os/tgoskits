@@ -2,7 +2,7 @@
 name = "starry"
 version = "0.12.1"
 edition.workspace = true
-description = "A Linux-compatible OS kernel built on ArceOS unikernel"
+description = "A Linux-compatible kernel library built on ax-runtime"
 authors = [
     "Azure-stars <Azure_stars@126.com>",
     "Yuekai Jia <equation618@gmail.com>",

@@ -17,7 +17,7 @@ while (($#)); do
     esac
 done
 
-cd "$(dirname "${BASH_SOURCE[0]}")/../../.."
+cd "$(dirname "${BASH_SOURCE[0]}")/../../../.."
 for tool in python3 cargo rustc aarch64-linux-musl-gcc qemu-system-aarch64; do
     command -v "$tool" >/dev/null || die "$tool not found on PATH"
 done

@@ -146,7 +146,7 @@ Axvisor 的 `Build` 与 `Start` 任务都显式使用 `--preset qemu-aarch64`，
 | Axvisor Main | 单个软件断点与 `continue` | `axvisor::run::run` |
 | Axvisor Boot | 多个软件断点，手动继续 | `axplat_dyn::boot::start_primary`、`axvisor::run::run` |
 | Starry Main | **单个硬件断点** + `continue` | `platforms/axplat-dyn/bin/starry/src/main.rs` |
-| Starry Boot | 混合符号/行号断点（不自动 continue） | `ax_plat::call_main`、`components/runtime/ax-runtime/src/lib.rs`、`starry::entry::init`、`platforms/axplat-dyn/bin/starry/src/main.rs` |
+| Starry Boot | 混合符号/行号断点（不自动 continue） | `ax_plat::call_main`、`components/runtime/ax-runtime/src/lib.rs`、`starry::boot::init`、`platforms/axplat-dyn/bin/starry/src/main.rs` |
 
 #### Starry 硬件断点
 

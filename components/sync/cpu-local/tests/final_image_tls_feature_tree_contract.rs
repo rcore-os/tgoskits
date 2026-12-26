@@ -140,7 +140,7 @@ fn assert_lacks_feature(
 fn workspace_root() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
-        .nth(2)
-        .expect("cpu-local must be nested under the workspace components directory")
+        .find(|root| root.join("tools/axbuild/Cargo.toml").is_file())
+        .expect("the test requires a TGOSKits checkout")
         .to_path_buf()
 }

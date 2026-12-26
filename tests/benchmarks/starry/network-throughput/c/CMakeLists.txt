@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 project(starry_network_benchmark C)
-set(common "${CMAKE_CURRENT_SOURCE_DIR}/../../../../tests/system/starry/common/network")
+set(common "${CMAKE_CURRENT_SOURCE_DIR}/../../../../system/starry/common/network")
 include("${common}/curl-bundle.cmake")
 install_starry_curl_bundle()
 

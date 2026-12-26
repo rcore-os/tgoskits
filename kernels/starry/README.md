@@ -6,7 +6,7 @@ Starry is the Linux-compatible kernel integrated under `kernels/starry` in the T
 
 ## 1. Workspace Role
 
-Starry combines shared ArceOS runtime capabilities with Linux-oriented process, memory, signal, filesystem, and syscall layers. The kernel participates in the root Cargo workspace.
+Starry combines the shared runtime with Linux-oriented process, memory, signal, filesystem, and syscall layers. The kernel participates in the root Cargo workspace.
 
 ### 1.1 Packages
 
@@ -23,7 +23,7 @@ The dynamic platform package always enables `starry/linux`, which selects the bu
 
 The `src/boot/` directory contains the kernel entry points and first-process initialization. Signal management lives in `src/signal/`, and user-memory access lives in `src/user_abi/memory/`. The platform owns the final image link and selects the kernel's `linker.x` through its linker flags. The `lkm/` directory contains loadable kernel modules and `docs/` stores subsystem notes.
 
-The repository-level `apps/starry/` tree contains applications and scenarios that run on top of the kernel. ArceOS-derived runtime, driver, filesystem, and network crates remain in their workspace directories and are selected through Cargo features.
+The repository-level `apps/starry/` tree contains applications and scenarios that run on top of the kernel. The kernel selects shared services from `components/` and device drivers from `drivers/` through Cargo features.
 
 ## 2. Quick Start
 

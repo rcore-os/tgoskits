@@ -75,8 +75,8 @@ TGOSKits 的组件按职责分布在不同目录中，正式添加组件应该�
 | 你的目标 | 修改位置 |
 | --- | --- |
 | 通用基础能力（错误、锁、容器等） | `components/` |
-| ArceOS 内核模块 | `kernels/arceos/modules/` |
-| ArceOS API / 用户库 | `kernels/arceos/api/` 或 `kernels/arceos/ulib/` |
+| ArceOS 内核模块 | `components/runtime/` |
+| ArceOS API / 用户库 | `components/compat/ax-api/` 或 `components/compat/` |
 | Starry 内核 | `kernels/starry/` |
 | Axvisor 运行时 | `kernels/axvisor/src/` |
 | 平台适配 | `platforms/` |
