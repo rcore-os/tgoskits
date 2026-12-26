@@ -463,20 +463,62 @@ fn read_user_region(aspace: &MmPin, start: VirtAddr, len: usize) -> StarryResult
     Ok(data)
 }
 
-// Build a one-segment user buffer descriptor.
-fn user_buffer_from_linear(
-    aspace: &MmPin,
-    ptr: u64,
-    len: usize,
-    flags: MappingFlags,
-) -> StarryResult<UserBuffer> {
-    let start = VirtAddr::from(usize::try_from(ptr).map_err(|_| StarryError::BadAddress)?);
-    prepare_user_region(aspace, start, len, flags)?;
+// Linux clamps user buffer lengths to MAX_RW_COUNT (`INT_MAX & PAGE_MASK`)
+// in `import_ubuf`/`__import_iovec` before any transfer. Probes: S1/S1b
+// (write(/dev/null, n = 1<<40) returns 2147479552), S3/S4/S6 (writev totals
+// truncate to the cap in segment order, the tail dropped), H1/H5 (an AIO
+// PREAD with a huge `aio_nbytes` is accepted and transfers the clamped
+// amount). The cap also bounds the kernel allocation such a request can ask
+// for.
+const MAX_RW_COUNT: usize = 0x7fff_f000;
+
+// Linux `access_ok` at request import: kernel-segment addresses and ranges
+// that wrap are rejected up front — probe H7/H8 (io_submit fails with EFAULT)
+// and S5 (the synchronous write does the same) — and the check applies even
+// to zero-length requests (probe Z6). Mapped-ness is deliberately NOT probed
+// here: probe H9/A2/Z2 show an unmapped user target (even PROT_NONE) imports
+// fine and faults at the copy, which is what the lazy descriptor is for.
+// Like `access_ok` only the upper bound is enforced; anything below the
+// address space base is left to the completion-time copy.
+fn check_user_range(end: usize, start: usize, len: usize) -> StarryResult<()> {
+    let stop = start.checked_add(len).ok_or(StarryError::BadAddress)?;
+    if stop > end {
+        return Err(StarryError::BadAddress);
+    }
+    Ok(())
+}
+
+// The import-time user range bounds come from the pinned address space
+// (Linux TASK_SIZE; see mm/layout.rs).
+fn user_range_bounds(aspace: &MmPin) -> (usize, usize) {
+    let guard = aspace.lock();
+    (guard.base().as_usize(), guard.end().as_usize())
+}
+
+// Build a destination descriptor without touching the mapping: Linux
+// io_submit neither faults in nor validates the read destination at submit
+// (probe A2: a fully PROT_NONE target still submits and completes with
+// -EFAULT), so the completion-time copy owns the whole fault contract.
+// Import follows `import_ubuf` exactly: clamp the length to MAX_RW_COUNT
+// first, then `access_ok` the clamped range (probe S8: clamped before
+// access_ok).
+fn user_buffer_lazy(aspace: &MmPin, ptr: u64, len: usize) -> StarryResult<UserBuffer> {
+    let (_base, end) = user_range_bounds(aspace);
+    user_buffer_lazy_in(end, ptr, len)
+}
+
+fn user_buffer_lazy_in(end: usize, ptr: u64, len: usize) -> StarryResult<UserBuffer> {
+    let start = usize::try_from(ptr).map_err(|_| StarryError::BadAddress)?;
+    let len = len.min(MAX_RW_COUNT);
+    check_user_range(end, start, len)?;
     Ok(UserBuffer {
         segments: if len == 0 {
             Vec::new()
         } else {
-            vec![UserSegment { start, len }]
+            vec![UserSegment {
+                start: VirtAddr::from(start),
+                len,
+            }]
         },
         len,
     })
@@ -506,6 +548,49 @@ fn read_iov(
         }
     }
     Ok(segments)
+}
+
+// Multi-segment destination variant of [`user_buffer_lazy`]: the iovec array
+// itself is imported at submit time, but its segments stay unfaulted.
+// `__import_iovec` semantics (probes S4/S6/S7): every segment is imported
+// like `import_ubuf` — clamp then access_ok — before the running total is
+// truncated to MAX_RW_COUNT in segment order; a bad tail segment still fails
+// the import even though the cap would have dropped it.
+fn user_buffer_from_iov_lazy(
+    current: &crate::task::UserTaskRef,
+    aspace: &MmPin,
+    iov: *const IoVec,
+    iovcnt: usize,
+) -> crate::StarryResult<UserBuffer> {
+    let segments = read_iov(current, iov, iovcnt)?;
+    let (_base, end) = user_range_bounds(aspace);
+    for segment in &segments {
+        let len = segment.len.min(MAX_RW_COUNT);
+        check_user_range(end, segment.start.as_usize(), len)?;
+    }
+    let (segments, len) = cap_user_segments(segments);
+    Ok(UserBuffer { segments, len })
+}
+
+// `__import_iovec` total truncation: the segments are consumed in order, the
+// running total stops at MAX_RW_COUNT, and the tail is dropped (probe S4:
+// 2x2^32 imports as MAX_RW_COUNT; S6: a trailing 8-byte segment after a
+// 1<<40 segment never participates).
+fn cap_user_segments(segments: Vec<UserSegment>) -> (Vec<UserSegment>, usize) {
+    let mut total = 0usize;
+    let mut capped = Vec::with_capacity(segments.len());
+    for segment in segments {
+        if total >= MAX_RW_COUNT {
+            break;
+        }
+        let len = segment.len.min(MAX_RW_COUNT - total);
+        capped.push(UserSegment {
+            start: segment.start,
+            len,
+        });
+        total += len;
+    }
+    (capped, total)
 }
 
 // Build a multi-segment user buffer from an iovec array.
@@ -546,22 +631,27 @@ fn read_user_segments(aspace: &MmPin, buf: &UserBuffer) -> StarryResult<Vec<u8>>
     Ok(data)
 }
 
-// Copy a kernel buffer back into user segments.
-fn write_user_segments(aspace: &MmPin, buf: &UserBuffer, data: &[u8]) -> StarryResult<()> {
-    let mut offset = 0usize;
-    let mut guard = aspace.lock();
-    for segment in &buf.segments {
-        if offset >= data.len() {
-            break;
-        }
-        let len = segment.len.min(data.len() - offset);
-        if !guard.can_access_range(segment.start, len, MappingFlags::WRITE) {
-            return Err(StarryError::BadAddress);
-        }
-        guard.write(segment.start, &data[offset..offset + len])?;
-        offset += len;
-    }
-    Ok(())
+// Copy a kernel buffer back into user segments through the shared
+// destination cursor (mm::copy_cursor): prefix commit, a fault before the
+// first byte is BadAddress. Linux `filemap_read` reports
+// `already_read ? already_read : error` — a torn destination short-counts
+// with the delivered prefix (probe A1/Z3: res=4096), and only zero delivery
+// with data available is -EFAULT (probe Z1/Z2). EOF and zero-length requests
+// complete with 0 (probe Z1b/Z4/Z5).
+fn user_dst_cursor<'s, 'a>(
+    aspace: &'a MmPin,
+    segments: &'s [crate::mm::copy_cursor::CopySegment],
+) -> crate::mm::copy_cursor::CopyCursor<'s, crate::mm::aspace_target::AspaceCopyTarget<'a>> {
+    use crate::mm::aspace_target::AspaceCopyTarget;
+    use crate::mm::copy_cursor::CopyCursor;
+
+    CopyCursor::new(
+        segments,
+        AspaceCopyTarget {
+            aspace,
+            access: MappingFlags::WRITE,
+        },
+    )
 }
 
 // Resolve an fd that can be used by asynchronous writes.
@@ -653,12 +743,7 @@ fn prepare_request(
             AioOperation::Read {
                 file: read_file_from_fd(fd)?,
                 offset: u64_to_offset(cb.offset)?,
-                dst: user_buffer_from_linear(
-                    &context.aspace,
-                    cb.buf,
-                    u64_to_usize(cb.nbytes)?,
-                    MappingFlags::WRITE,
-                )?,
+                dst: user_buffer_lazy(&context.aspace, cb.buf, u64_to_usize(cb.nbytes)?)?,
             }
         }
         IOCB_CMD_PWRITE => {
@@ -701,12 +786,11 @@ fn prepare_request(
             AioOperation::Read {
                 file: read_file_from_fd(fd)?,
                 offset: u64_to_offset(cb.offset)?,
-                dst: user_buffer_from_iov(
+                dst: user_buffer_from_iov_lazy(
                     current,
                     &context.aspace,
                     cb.buf as *const IoVec,
                     u64_to_usize(cb.nbytes)?,
-                    MappingFlags::WRITE,
                 )?,
             }
         }
@@ -749,17 +833,56 @@ fn notify_resfd(resfd: &EventFd) -> crate::StarryResult<()> {
     resfd.signal_kernel(1)
 }
 
-// Execute a positioned read and copy the bytes into the original user buffer.
+// Execute a positioned read and stream the bytes into the original user
+// buffer. Linux `filemap_read` never allocates the request size — it copies
+// through the user iterator in bounded pieces — so neither does the worker:
+// probe H1 (aio_nbytes = 1<<40 on an 8-byte file) completes with res = 8
+// instead of asking the kernel for a terabyte. The delivered count is
+// `already_read ? already_read : error`: a torn destination short-counts
+// with the delivered prefix (probe Z3: res = 4096), zero delivery with data
+// available is -EFAULT (probe Z2), and EOF or a zero-length request
+// completes with 0 (probe Z1b/Z4).
 fn execute_read(
     context: &AioContext,
     file: &Arc<File>,
     offset: u64,
     dst: &UserBuffer,
 ) -> StarryResult<isize> {
-    let mut data = vec![0; dst.len];
-    let read = file.inner().read_at(&mut data[..], offset)?;
-    write_user_segments(&context.aspace, dst, &data[..read])?;
-    Ok(read as isize)
+    use crate::mm::copy_cursor::CopySegment;
+
+    const READ_CHUNK: usize = 64 * 1024;
+
+    let segments: Vec<CopySegment> = dst
+        .segments
+        .iter()
+        .map(|s| CopySegment {
+            addr: s.start,
+            len: s.len,
+        })
+        .collect();
+    let mut cursor = user_dst_cursor(&context.aspace, &segments);
+    let mut delivered = 0usize;
+    let mut chunk = vec![0u8; READ_CHUNK];
+    while delivered < dst.len {
+        let want = READ_CHUNK.min(dst.len - delivered);
+        let read = file
+            .inner()
+            .read_at(&mut chunk[..want], offset + delivered as u64)?;
+        if read == 0 {
+            break;
+        }
+        match cursor.write_partial(&chunk[..read]) {
+            Ok(copied) => {
+                delivered += copied;
+                if copied < read {
+                    break;
+                }
+            }
+            Err(err) if delivered == 0 => return Err(StarryError::from(err)),
+            Err(_) => break,
+        }
+    }
+    Ok(delivered as isize)
 }
 
 // Execute a positioned write to a regular file or memfd.
@@ -1565,9 +1688,65 @@ fn aio_iocb_validation_rules_hold_for_test() -> bool {
 }
 
 #[cfg(all(test, not(axtest)))]
+fn aio_user_buffer_import_rules_hold_for_test() -> bool {
+    // A fake TASK_SIZE large enough that the clamped MAX_RW_COUNT request
+    // fits (real layouts are ~2^47; 2^32 keeps the arithmetic readable).
+    let end = 0x1_0000_0000usize;
+
+    // S1/H5: the length is clamped to MAX_RW_COUNT, not rejected.
+    let buf = user_buffer_lazy_in(end, 0x2000, 1 << 40).unwrap();
+    if buf.len != MAX_RW_COUNT || buf.segments.len() != 1 || buf.segments[0].len != MAX_RW_COUNT {
+        return false;
+    }
+    // An ordinary request is untouched, including at the range edges.
+    if user_buffer_lazy_in(end, 0x2000, 8).map(|b| b.len).ok() != Some(8)
+        || user_buffer_lazy_in(end, (end - 8) as u64, 8).map(|b| b.len).ok() != Some(8)
+    {
+        return false;
+    }
+    // Z4: a zero-length request imports empty and succeeds.
+    if user_buffer_lazy_in(end, 0x2000, 0).map(|b| b.len).ok() != Some(0) {
+        return false;
+    }
+    // H7/Z6: kernel-segment ranges are rejected at import, even for
+    // zero-length requests; a wrapping range is rejected too (H8).
+    if user_buffer_lazy_in(end, end as u64 + 0x1000, 8).is_ok()
+        || user_buffer_lazy_in(end, end as u64 + 0x1000, 0).is_ok()
+        || user_buffer_lazy_in(end, u64::MAX - 4, MAX_RW_COUNT).is_ok()
+    {
+        return false;
+    }
+    // The same range rule is reachable directly.
+    if check_user_range(end, end, 1).is_ok() || check_user_range(end, 0x2000, 8).is_err() {
+        return false;
+    }
+    // S4/S6: totals truncate to MAX_RW_COUNT in segment order and the tail
+    // is dropped; ordinary mixes are untouched.
+    let seg = |start: usize, len: usize| UserSegment {
+        start: ax_memory_addr::VirtAddr::from(start),
+        len,
+    };
+    let (capped, total) = cap_user_segments(vec![seg(0x2000, 1 << 32), seg(0x9000, 1 << 32)]);
+    if total != MAX_RW_COUNT || capped.len() != 1 || capped[0].len != MAX_RW_COUNT {
+        return false;
+    }
+    let (capped, total) = cap_user_segments(vec![seg(0x2000, 1 << 40), seg(0x9000, 8)]);
+    if total != MAX_RW_COUNT || capped.len() != 1 || capped[0].len != MAX_RW_COUNT {
+        return false;
+    }
+    let (capped, total) = cap_user_segments(vec![seg(0x2000, 8), seg(0x9000, 8)]);
+    total == 16 && capped.len() == 2 && capped[1].len == 8
+}
+
+#[cfg(all(test, not(axtest)))]
 mod tests {
     #[test]
     fn aio_iocb_validation_rules_hold() {
         assert!(super::aio_iocb_validation_rules_hold_for_test());
+    }
+
+    #[test]
+    fn aio_user_buffer_import_rules_hold() {
+        assert!(super::aio_user_buffer_import_rules_hold_for_test());
     }
 }

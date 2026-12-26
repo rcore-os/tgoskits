@@ -583,7 +583,13 @@ impl PerfEvent {
             return Err(StarryError::StorageFull);
         }
         for value in fields {
-            dst.write(&value.to_ne_bytes())?;
+            // A fixed-size record copy must fail as a whole: a short write
+            // means a torn u64 reached user memory and must report EFAULT,
+            // like Linux's copy_to_user, instead of Ok(total).
+            let copied = dst.write(&value.to_ne_bytes())?;
+            if copied != core::mem::size_of::<u64>() {
+                return Err(StarryError::BadAddress);
+            }
         }
         Ok(total)
     }
@@ -779,7 +785,13 @@ impl FileLike for PerfEvent {
             return Err(StarryError::InvalidInput);
         }
         for value in &fields[..n] {
-            dst.write(&value.to_ne_bytes())?;
+            // Same all-or-error rule as read_group: with read_format == 0
+            // every mid-field fault is a final-field fault, so a torn u64
+            // must surface as EFAULT, never as Ok(total).
+            let copied = dst.write(&value.to_ne_bytes())?;
+            if copied != core::mem::size_of::<u64>() {
+                return Err(StarryError::BadAddress);
+            }
         }
         Ok(total)
     }
@@ -814,8 +826,13 @@ impl FileLike for PerfEvent {
                 // `mmap` to build its id→event map; rejecting it makes perf abort
                 // with the misleading "failed to mmap" error.
                 PERF_IOC_NR_ID => {
-                    VmBytesMut::new(current, arg as *mut u8, core::mem::size_of::<u64>())
+                    // A fixed-size record copy must fail as a whole: a torn
+                    // u64 in user memory is EFAULT, like Linux's copy_to_user.
+                    let copied = VmBytesMut::new(current, arg as *mut u8, core::mem::size_of::<u64>())
                         .write(&self.id.to_ne_bytes())?;
+                    if copied != core::mem::size_of::<u64>() {
+                        return Err(StarryError::BadAddress);
+                    }
                     return Ok(0);
                 }
                 // `PERF_EVENT_IOC_SET_OUTPUT`: redirect this event's records into
