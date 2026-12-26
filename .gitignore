@@ -94,3 +94,6 @@ offline-monitor-analysis*.html
 /tools/hardware-kit/web/test-results/
 
 apps/arceos/component-bench/module/target/
+
+# Local codegraph index cache
+.codegraph/
