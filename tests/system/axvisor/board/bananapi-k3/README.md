@@ -13,7 +13,9 @@
 | 客户机 | 内核 | 设备树 | 初始内存文件系统 |
 | --- | --- | --- | --- |
 | Linux | `/guest/linux/Image` | `/guest/linux/guest.dtb` | `/guest/linux/initramfs.cpio.gz` |
-| Starry | `/guest/starry/starry.bin` | `/guest/starry/guest.dtb` | `/guest/starry/initramfs.cpio.gz` |
+| Starry | `/guest/starry/starryos.bin` | `/guest/starry/guest.dtb` | `/guest/starry/initramfs.cpio.gz` |
+
+本地构建生成 `starry.bin`。制作宿主内存根时，按上表将它存为 `starryos.bin`，以便复用板上已有镜像。
 
 两份初始内存文件系统均须提供 `/init`、`/bin/busybox` 和已挂载的 `/sys`；宿主内存根另须提供 `/bin/sh`。检查步骤等待 Linux 的 `~ #`、Starry 的 `starry-bpi>` 提示符；使用不同初始化脚本时同步调整 `smoke/board-bananapi-k3.toml` 中的 `shell_prefix`。更新板上镜像后，应同步重打包 `/guest/axvisor-host.cpio.gz` 并刷新本地缓存。
 

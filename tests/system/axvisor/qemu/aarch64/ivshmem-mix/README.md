@@ -82,6 +82,8 @@ clean/dirty worktree 状态、`ivshmem_mix_starry_permissions=true` 和 Zephyr �
 测试仓库不硬编码源码提交，以便后续修复重建同一 image 条目；归档的 SHA-256 由 registry
 条目校验。v0.0.17 的其他资产不变，测试侧仍只通过 registry 拉取这一既有条目。
 
+归档内的 `starryos.bin` 是 TGOSImages 发布的文件名。工作区构建的 `starry.bin` 不参与这个用例。
+
 更新 bundle 时在 tgosimages 中生成下列六个 payload，放入归档根的
 `ivshmem-mix/{linux,starry,zephyr}/`，连同 `metadata.toml` 替换 v0.0.17 的
 `qemu-aarch64.tar.xz`。发布前可在 ignored 的 `tmp/axbuild/.image.toml` 中把 `registry`
@@ -92,7 +94,7 @@ clean/dirty worktree 状态、`ivshmem_mix_starry_permissions=true` 和 Zephyr �
 | 路径 | 消费者 |
 | --- | --- |
 | `ivshmem-mix/linux/Image`、`ivshmem-mix/linux/initramfs.cpio.gz` | Linux peer |
-| `ivshmem-mix/starry/starry.bin`、`ivshmem-mix/starry/initramfs.cpio.gz` | Starry peer |
+| `ivshmem-mix/starry/starryos.bin`、`ivshmem-mix/starry/initramfs.cpio.gz` | Starry peer |
 | `ivshmem-mix/zephyr/zephyr.bin`、`ivshmem-mix/zephyr/zephyr-runtime.dtb` | Zephyr peer |
 
 Zephyr 的加载和入口地址由 `configs/peer-1-zephyr.toml` 声明。镜像构建时用 ELF

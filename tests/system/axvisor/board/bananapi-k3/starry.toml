@@ -8,7 +8,8 @@ phys_cpu_sets = [0x8, 0x10]
 
 [kernel]
 entry_point = 0x9020_0000
-kernel_path = "/guest/starry/starry.bin"
+# The provisioned guest filesystem supplies this filename independently of the local build.
+kernel_path = "/guest/starry/starryos.bin"
 kernel_load_addr = 0x9020_0000
 dtb_path = "/guest/starry/guest.dtb"
 dtb_load_addr = 0x9300_0000

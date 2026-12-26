@@ -8,7 +8,8 @@ phys_cpu_ids = [0x00]
 [kernel]
 entry_point = 0x4008_0000
 kernel_load_addr = 0x4008_0000
-kernel_path = "/guest/robot-dual/starry/starry.bin"
+# The provisioned guest filesystem supplies this filename independently of the local build.
+kernel_path = "/guest/robot-dual/starry/starryos.bin"
 # AxVM replaces host bootargs with this value, so repeat the SD-root and RK3588
 # console semantics needed by this guest. The explicit shell is the test PID 1,
 # not the board's normal system init.

@@ -34,10 +34,10 @@ TGOSImages 使用 TGOSKits 的测例配方构建 Starry。配方保留单 vCPU �
   --source-mode local --src-dir ../tgoskits \
   --config tests/system/axvisor/board/orangepi-5-plus/robot/dual-starry-zephyr/starry-guest-build.toml \
   --images-dir IMAGES/orangepi/dualguest-robot-starry \
-  --image-name starry.bin --smp 1
+  --image-name starryos.bin --smp 1
 ```
 
-将生成的内核复制到板端 `/guest/robot-dual/starry/starry.bin`。`guests/starry/guest.toml` 从这个位置读取内核，`dtb_load_addr = 0x4fe0_0000` 对应首段保留内存的最后 2 MiB。
+这里的 `--image-name` 指定板端文件名。若使用工作区构建的 `starry.bin`，复制时也要使用板端路径 `/guest/robot-dual/starry/starryos.bin`。`guests/starry/guest.toml` 从这个位置读取内核，`dtb_load_addr = 0x4fe0_0000` 对应首段保留内存的最后 2 MiB。
 
 Zephyr 继续使用 TGOSImages 的标准构建入口：
 

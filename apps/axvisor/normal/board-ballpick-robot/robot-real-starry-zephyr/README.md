@@ -8,7 +8,7 @@ Starry 使用 USB 摄像头和 NPU 识别网球，通过 IVSHMEM 向 Zephyr 发�
 
 | 板端路径 | 内容 |
 | --- | --- |
-| `/guest/robot-real-starry-zephyr/starry.bin` | 带 IVSHMEM、UVC 和 NPU 支持的 Starry 内核 |
+| `/guest/robot-real-starry-zephyr/starryos.bin` | 带 IVSHMEM、UVC 和 NPU 支持的 Starry 内核 |
 | `/guest/robot-real-starry-zephyr/zephyr` | 带 `aka run` 和 IVSHMEM 控制端的 Zephyr 二进制 |
 | `/guest/robot-real-starry-zephyr/zephyr.dtb` | 同次构建生成的运行时设备树 |
 | `/guest/rootfs-aarch64-orangepi-jammy-1.img` | 以 VirtIO 块设备提供给 Starry 的 ext4 根盘 |
@@ -22,7 +22,7 @@ cargo xtask starry build \
   --smp 1
 ```
 
-以 `target/aarch64-unknown-none-softfloat/release/starry.bin` 部署 Starry。使用配置好的 Zephyr SDK、Python 环境及同一版 AKA 源码构建控制固件。
+将本地生成的 `target/aarch64-unknown-none-softfloat/release/starry.bin` 复制到上表的板端路径，目标文件名保留为 `starryos.bin`。使用配置好的 Zephyr SDK、Python 环境及同一版 AKA 源码构建控制固件。
 
 ```sh
 apps/axvisor/normal/board-ballpick-robot/robot-real-starry-zephyr/build-zephyr.sh \
