@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: GPL-2.0-or-later WITH Linux-syscall-note
+//! Wire layout of `struct kvm_run` (`mmap` offset `0` on `vcpu_fd`) and typed
+//! `Pod` exit payload views for kernel-private snapshots.
+
+use core::mem::size_of;
+
+use bytemuck::{Pod, Zeroable};
+
+use crate::x86::{KvmRegs, KvmSregs, KvmVcpuEvents};
+
+// --- KVM_EXIT_* reason codes ---
+
+/// Unclassified hardware exit (`KvmExitHw`).
+pub const KVM_EXIT_UNKNOWN: u32 = 0;
+/// Unhandled guest exception.
+pub const KVM_EXIT_EXCEPTION: u32 = 1;
+/// x86 port I/O (`IN` / `OUT` / `INS` / `OUTS`) requiring userspace emulation.
+pub const KVM_EXIT_IO: u32 = 2;
+/// Guest hypercall (`VMMCALL` / `VMCALL`).
+pub const KVM_EXIT_HYPERCALL: u32 = 3;
+/// Guest debug breakpoint or single-step trap (`KvmExitDebug`).
+pub const KVM_EXIT_DEBUG: u32 = 4;
+/// Guest executed `HLT` without in-kernel irqchip handling.
+pub const KVM_EXIT_HLT: u32 = 5;
+/// Memory-mapped I/O read or write requiring userspace emulation (`KvmExitMmio`).
+pub const KVM_EXIT_MMIO: u32 = 6;
+/// Guest `RFLAGS.IF` opened while `request_interrupt_window` was active.
+pub const KVM_EXIT_IRQ_WINDOW_OPEN: u32 = 7;
+/// Triple fault / guest shutdown reset request.
+pub const KVM_EXIT_SHUTDOWN: u32 = 8;
+/// Hardware rejected guest entry (`KvmExitFailEntry`).
+pub const KVM_EXIT_FAIL_ENTRY: u32 = 9;
+/// Interrupted by a pending host POSIX signal (`-EINTR`).
+pub const KVM_EXIT_INTR: u32 = 10;
+/// Guest TPR access trap.
+pub const KVM_EXIT_SET_TPR: u32 = 11;
+/// Guest TPR access reporting payload.
+pub const KVM_EXIT_TPR_ACCESS: u32 = 12;
+/// Guest NMI window or intercept.
+pub const KVM_EXIT_NMI: u32 = 16;
+/// Unrecoverable emulation or VM-exit error (`KvmExitInternal`).
+pub const KVM_EXIT_INTERNAL_ERROR: u32 = 17;
+/// Guest poweroff, reset, or crash request (`KvmExitSystemEvent`).
+pub const KVM_EXIT_SYSTEM_EVENT: u32 = 24;
+/// Guest Local APIC EOI broadcast notification (`KvmExitEoi`).
+pub const KVM_EXIT_IOAPIC_EOI: u32 = 26;
+
+// --- KVM_EXIT_IO directions ---
+
+/// Port read (`IN` / `INS`: device -> guest).
+pub const KVM_EXIT_IO_IN: u8 = 0;
+/// Port write (`OUT` / `OUTS`: guest -> device).
+pub const KVM_EXIT_IO_OUT: u8 = 1;
+
+// --- KVM_INTERNAL_ERROR_* suberrors ---
+
+/// Instruction decoding or emulation failed.
+pub const KVM_INTERNAL_ERROR_EMULATION: u32 = 1;
+/// Unexpected simultaneous exceptions.
+pub const KVM_INTERNAL_ERROR_SIMUL_EX: u32 = 2;
+/// Unexpected VM-exit while delivering an event.
+pub const KVM_INTERNAL_ERROR_DELIVERY_EV: u32 = 3;
+/// Unexpected hardware VM-exit code.
+pub const KVM_INTERNAL_ERROR_UNEXPECTED_EXIT_REASON: u32 = 4;
+
+// --- KVM_SYSTEM_EVENT_* types ---
+
+/// System poweroff event.
+pub const KVM_SYSTEM_EVENT_SHUTDOWN: u32 = 1;
+/// System reset event.
+pub const KVM_SYSTEM_EVENT_RESET: u32 = 2;
+/// System crash event.
+pub const KVM_SYSTEM_EVENT_CRASH: u32 = 3;
+
+// --- KVM_SYNC_X86_* register synchronization flags ---
+
+/// Synchronize `KvmSyncRegs::regs`.
+pub const KVM_SYNC_X86_REGS: u64 = 1 << 0;
+/// Synchronize `KvmSyncRegs::sregs`.
+pub const KVM_SYNC_X86_SREGS: u64 = 1 << 1;
+/// Synchronize `KvmSyncRegs::events`.
+pub const KVM_SYNC_X86_EVENTS: u64 = 1 << 2;
+/// Mask of all valid `KVM_SYNC_X86_*` bits.
+pub const KVM_SYNC_X86_VALID_FIELDS: u64 =
+    KVM_SYNC_X86_REGS | KVM_SYNC_X86_SREGS | KVM_SYNC_X86_EVENTS;
+
+/// Wire layout of `struct kvm_run` mapped at page `0` of `vcpu_fd` (`2352` bytes).
+///
+/// # Shared-Page Safety Contract
+///
+/// `KvmRun` and its `Pod` helper methods operate strictly on **owned,
+/// kernel-private snapshots or buffers**. An OS device layer must never form
+/// `&KvmRun` or `&mut KvmRun` references directly over pages concurrently mapped
+/// writable into userspace:
+///
+/// - `read_volatile` / `write_volatile` and raw byte copies do not provide Rust
+///   memory-model synchronization against concurrent userspace threads or
+///   guarantee an atomic multi-field snapshot.
+/// - Field ownership across the shared `vcpu_fd` mapping depends on the
+///   `KVM_RUN` execution phase rather than a fixed byte prefix:
+///   1. **Pre-entry copy-in & validation**: copy only the phase-relevant
+///      userspace inputs (`request_interrupt_window`, `kvm_dirty_regs` and
+///      `sync_regs` when `KVM_CAP_SYNC_REGS` is enabled, and pending
+///      `KVM_EXIT_IO_IN` / `KVM_EXIT_MMIO` read-completion bytes when resuming
+///      an in-flight I/O exit) into private kernel storage, then validate all
+///      single-field and cross-field bounds on that private copy against
+///      concurrent userspace TOCTOU mutation.
+///   2. **In-flight execution**: `immediate_exit` may be written asynchronously
+///      by userspace; polling it requires audited atomic/synchronization
+///      primitives over the shared host mapping whose platform memory
+///      preconditions are upheld by the device layer's shared-page abstraction.
+///   3. **Exit writeback**: write back only the kernel-owned fields valid for
+///      the active exit transition (`exit_reason`,
+///      `ready_for_interrupt_injection`, `if_flag`, `flags`, `cr8`,
+///      `apic_base`, active `exit_payload` bytes, and `kvm_valid_regs` /
+///      `sync_regs` when advertised), without blindly overwriting
+///      `request_interrupt_window`, `immediate_exit`, `kvm_dirty_regs`, or
+///      unowned `sync_regs` and PIO regions.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct KvmRun {
+    /// Userspace request to exit as soon as guest interrupts become unmasked.
+    pub request_interrupt_window: u8,
+    /// Userspace flag polled on `KVM_RUN` entry to return `-EINTR` immediately.
+    pub immediate_exit: u8,
+    /// Explicit alignment padding; must remain zeroed in kernel writes.
+    pub padding1: [u8; 6],
+    /// `KVM_EXIT_*` reason populated by the kernel on exit.
+    pub exit_reason: u32,
+    /// Non-zero when userspace may inject an external interrupt immediately.
+    pub ready_for_interrupt_injection: u8,
+    /// Snapshot of guest `RFLAGS.IF` (`1` if interrupts enabled, `0` otherwise).
+    pub if_flag: u8,
+    /// `KVM_RUN_X86_*` status flags (e.g. SMM state).
+    pub flags: u16,
+    /// Guest `CR8` (Task Priority Register) synchronized across `KVM_RUN`.
+    pub cr8: u64,
+    /// Guest `IA32_APIC_BASE` MSR synchronized across `KVM_RUN`.
+    pub apic_base: u64,
+    /// Fixed 256-byte union storage holding the active `KvmExit*` payload.
+    pub exit_payload: [u8; 256],
+    /// Bitmask of `KVM_SYNC_X86_*` classes populated by the kernel on exit.
+    pub kvm_valid_regs: u64,
+    /// Bitmask of `KVM_SYNC_X86_*` classes modified by userspace before `KVM_RUN`.
+    pub kvm_dirty_regs: u64,
+    /// Fixed 2048-byte union storage holding `KvmSyncRegs`.
+    pub sync_regs: [u8; 2048],
+}
+
+impl KvmRun {
+    /// Writes a typed `Pod` exit payload at offset 0 of an owned private
+    /// `KvmRun`'s `exit_payload`, zeroing trailing bytes.
+    pub fn write_payload<T: Pod>(&mut self, payload: &T) {
+        const {
+            assert!(size_of::<T>() <= 256);
+        }
+        self.exit_payload.fill(0);
+        let bytes = bytemuck::bytes_of(payload);
+        self.exit_payload[..bytes.len()].copy_from_slice(bytes);
+    }
+
+    /// Reads a typed `Pod` exit payload from offset 0 of an owned private
+    /// `KvmRun`'s `exit_payload`.
+    pub fn read_payload<T: Pod>(&self) -> T {
+        const {
+            assert!(size_of::<T>() <= 256);
+        }
+        bytemuck::pod_read_unaligned(&self.exit_payload[..size_of::<T>()])
+    }
+
+    /// Reads the `KvmSyncRegs` view from an owned private `KvmRun`'s `sync_regs`.
+    pub fn read_sync_regs(&self) -> KvmSyncRegs {
+        bytemuck::pod_read_unaligned(&self.sync_regs[..size_of::<KvmSyncRegs>()])
+    }
+
+    /// Writes `KvmSyncRegs` into an owned private `KvmRun`'s `sync_regs`,
+    /// zeroing trailing bytes.
+    pub fn write_sync_regs(&mut self, regs: &KvmSyncRegs) {
+        self.sync_regs.fill(0);
+        let bytes = bytemuck::bytes_of(regs);
+        self.sync_regs[..bytes.len()].copy_from_slice(bytes);
+    }
+}
+
+/// Payload for `KVM_EXIT_UNKNOWN` (`8` bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct KvmExitHw {
+    /// Raw hardware VM-exit code.
+    pub hardware_exit_reason: u64,
+}
+
+/// Payload for `KVM_EXIT_FAIL_ENTRY` (`16` bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct KvmExitFailEntry {
+    /// Hardware reason code explaining why guest entry was rejected.
+    pub hardware_entry_failure_reason: u64,
+    /// Host or virtual CPU index where entry failed.
+    pub cpu: u32,
+    /// Explicit tail padding.
+    pub pad: u32,
+}
+
+/// Payload for `KVM_EXIT_IO` (`16` bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct KvmExitIo {
+    /// `KVM_EXIT_IO_IN` (`0`) or `KVM_EXIT_IO_OUT` (`1`).
+    pub direction: u8,
+    /// Access width in bytes (`1`, `2`, or `4`).
+    pub size: u8,
+    /// Target 16-bit x86 I/O port address.
+    pub port: u16,
+    /// Number of datum repetitions (`1` for scalar `IN`/`OUT`, `>= 1` for `REP INS`/`OUTS`).
+    pub count: u32,
+    /// Byte offset from the start of `KvmRun` to the PIO data buffer within
+    /// the `vcpu_fd` mapping (typically `KVM_PIO_PAGE_OFFSET * PAGE_SIZE`).
+    pub data_offset: u64,
+}
+
+/// Payload for `KVM_EXIT_MMIO` (`24` bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct KvmExitMmio {
+    /// Guest physical address accessed by the faulted instruction.
+    pub phys_addr: u64,
+    /// Little-endian data bytes transferred (`1..=8` valid bytes).
+    pub data: [u8; 8],
+    /// Access width in bytes (`1`, `2`, `4`, or `8`).
+    pub len: u32,
+    /// `1` for MMIO write, `0` for MMIO read.
+    pub is_write: u8,
+    /// Explicit tail padding.
+    pub pad: [u8; 3],
+}
+
+/// Payload for `KVM_EXIT_DEBUG` on x86_64 (`32` bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct KvmExitDebug {
+    /// Exception vector (`#DB = 1` or `#BP = 3`).
+    pub exception: u32,
+    /// Explicit alignment padding.
+    pub pad: u32,
+    /// Guest instruction pointer where the debug trap fired.
+    pub pc: u64,
+    /// Guest `DR6` status value.
+    pub dr6: u64,
+    /// Guest `DR7` control value.
+    pub dr7: u64,
+}
+
+/// Payload for `KVM_EXIT_INTERNAL_ERROR` (`136` bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct KvmExitInternal {
+    /// `KVM_INTERNAL_ERROR_*` classification.
+    pub suberror: u32,
+    /// Number of valid elements in `data`.
+    pub ndata: u32,
+    /// Diagnostic words describing the internal error.
+    pub data: [u64; 16],
+}
+
+/// Payload for `KVM_EXIT_SYSTEM_EVENT` (`136` bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct KvmExitSystemEvent {
+    /// `KVM_SYSTEM_EVENT_*` event kind.
+    pub event_type: u32,
+    /// Number of valid elements in `data`.
+    pub ndata: u32,
+    /// Event flags and optional arguments.
+    pub data: [u64; 16],
+}
+
+/// Payload for `KVM_EXIT_IOAPIC_EOI` (`1` byte).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct KvmExitEoi {
+    /// Vector whose level-triggered EOI was broadcast by the Local APIC.
+    pub vector: u8,
+}
+
+/// Shared x86 register bank embedded in `KvmRun::sync_regs` (`520` bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct KvmSyncRegs {
+    /// General-purpose registers, `rip`, and `rflags` (`144` bytes).
+    pub regs: KvmRegs,
+    /// Segment, descriptor-table, and control registers (`312` bytes).
+    pub sregs: KvmSregs,
+    /// Pending and injected exception/interrupt/NMI events (`64` bytes).
+    pub events: KvmVcpuEvents,
+}

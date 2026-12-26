@@ -90,6 +90,7 @@ riscv-h
 virtualization-tests
 acpica-interpreter
 alsa-pcm-uapi
+kvm-uapi
 ax-media
 media-uvc
 sg2002-tpu
