@@ -80,5 +80,8 @@ fn find_in_fdt(fdt: &Fdt) -> Option<NodeId> {
 }
 
 pub(super) fn is_supported(compatible: &str) -> bool {
-    matches!(compatible, "riscv,plic0" | "sifive,plic-1.0.0")
+    matches!(
+        compatible,
+        "riscv,plic0" | "sifive,plic-1.0.0" | "starfive,jh7110-plic"
+    )
 }

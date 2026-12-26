@@ -80,13 +80,13 @@ echo "==> axvisor web UI typecheck, unit tests, and bundle"
 [[check]]
 id = "test-axvisor-riscv64-qemu-smoke-ipi"
 impact_targets = ["axvisor:riscv64"]
-name = "QEMU riscv64 · Smoke + IPI + RFENCE"
+name = "QEMU riscv64 · Smoke + PLIC/APLIC passthrough + IPI"
 timeout_minutes = 30
 # The unified QEMU smoke build carries `web-ui`, so axbuild runs npm.
 node_version = "24"
 command = '''
-echo "==> axvisor riscv64 smoke + guest SMP IPI"
-cargo xtask axvisor test qemu --arch riscv64 --test-case qemu/riscv64/smoke
+echo "==> axvisor riscv64 smoke + PLIC/APLIC passthrough + guest SMP IPI"
+cargo xtask axvisor test qemu --arch riscv64 --test-case qemu/riscv64/smoke,qemu/riscv64/aia,qemu/riscv64/aplic-passthrough,qemu/riscv64/plic-passthrough
 echo "==> axvm riscv64 remote fence and legacy fault runtime"
 cargo xtask ktest qemu -p axvm --test vcpu_runtime --arch riscv64 \
   --config virtualization/axvm/tests/vcpu-runtime/riscv64/build.toml \
@@ -99,7 +99,7 @@ cargo xtask cross-test --arch riscv64 --package axvm \
 [[check.suite]]
 kind = "axvisor-qemu"
 arch = "riscv64"
-cases = ["qemu/riscv64/smoke"]
+cases = ["qemu/riscv64/smoke", "qemu/riscv64/aia", "qemu/riscv64/aplic-passthrough", "qemu/riscv64/plic-passthrough"]
 
 [[check.suite]]
 kind = "ktest-qemu"
