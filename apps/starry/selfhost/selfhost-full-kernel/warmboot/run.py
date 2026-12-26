@@ -14,7 +14,18 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 
 
+def compile_static(source, output):
+    subprocess.run([
+        "x86_64-linux-musl-gcc", "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        source, "-o", output,
+    ], check=True)
+
+
 def prepare(run):
+    # Earlier runners ignore arguments and unconditionally start a full build.
+    publisher = HERE.parent / "guest-selfbuild.sh"
+    if "--publish-only" not in publisher.read_text():
+        raise ValueError("selfhost requires the --publish-only interface")
     run.mkdir(mode=0o700)
     assets = run / "assets"
     assets.mkdir()
@@ -22,15 +33,13 @@ def prepare(run):
     (run / "expected").write_text(identity)
     (assets / "boot-id").write_text(identity)
     shutil.copyfile(HERE / "guest.sh", assets / "guest.sh")
-    shutil.copyfile(HERE.parent / "guest-selfbuild.sh", assets / "guest-selfbuild.sh")
+    shutil.copyfile(publisher, assets / publisher.name)
+    compile_static(HERE / "transfer.c", assets / "transfer")
     with tempfile.TemporaryDirectory(dir=run) as tmp:
         root = Path(tmp)
         (root / "tmp").mkdir()
         shutil.copyfile(assets / "boot-id", root / "boot-id")
-        subprocess.run([
-            "x86_64-linux-musl-gcc", "-static", "-O2", "-Wall", "-Wextra", "-Werror",
-            HERE.parents[2] / "nested-qemu/init.c", "-o", root / "init",
-        ], check=True)
+        compile_static(HERE.parents[2] / "nested-qemu/init.c", root / "init")
         subprocess.run([
             "cargo", "xtask", "image", "pack-initramfs", root, assets / "init.cpio",
         ], check=True)

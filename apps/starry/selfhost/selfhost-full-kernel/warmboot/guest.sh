@@ -30,6 +30,9 @@ cmp "$output" "$work/kernel.elf"
 strings "$work/kernel.elf" | grep -Fq "SELFHOST_WARM_KERNEL $id"
 echo "SELFHOST_WARM_PUBLISHED $id"
 phase=transfer
+# Retain ELF headers, the entry note and relocation symbols. A raw .bin
+# or a fully stripped file cannot be used by the warm-image parser.
+objcopy --strip-debug "$work/kernel.elf" "$work/warm.elf"
 sync
 echo "SELFHOST_WARM_TRANSFER $id"
-exec "$transfer" "$work/kernel.elf" "$assets/init.cpio" "$id"
+exec "$transfer" "$work/warm.elf" "$assets/init.cpio" "$id"

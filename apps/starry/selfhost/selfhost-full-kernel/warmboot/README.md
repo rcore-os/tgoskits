@@ -2,7 +2,14 @@
 
 这个自选测试检查一次 StarryOS → StarryOS 热切换。普通发布测试检查 ELF 的路径、内容和权限。这里额外检查编译进内核的编号、启动参数、初始内存盘和 PID 1 的结果来自同一次运行，并确认期间 QEMU 没有复位。
 
-需要已具备热启动能力的单核测试环境。当前 dev 不提供完整的 x86_64 发送端。用例只规定编译和移交两个适配器的接口，不自行解释 ELF、不选择入口协议、不实现设备停运。没有适配器时只能准备输入和复核既有记录。不要把它注册到默认 CI。
+实验范围为单核 x86_64 Q35、EFI/ACPI 2、4 级页表和可停运的 NVMe。只在隔离的 QEMU 临时盘启用 `starry-kernel/x86-warm-boot`。普通构建不启用此功能。测试不自行解释 ELF 或实现设备停运，默认 CI 不运行此应用。
+
+## 启动契约
+
+1. 发送端在初始用户及 PID 命名空间中检查 CAP_SYS_BOOT，按文件偏移读取内核和内存盘。在旧镜像仍可用时，用 `probe_x86_acpi` 和 `Probe::prepare` 验证声明、装载跨度及重定位。只在全部准备成功后替换系统级候选槽，失败或卸载在锁外释放候选。
+2. 调用者负责同步。进入不可逆阶段前要确认只剩初始任务、块设备可停运且目标有效。运行时复用终态停运顺序。停运后失败不能恢复原来的任务。禁止在宿主机上运行客机脚本。
+3. 低 2 GiB 内的独占连续内存容纳过渡表、记录、栈及目标。镜像只获得该区内的可用页，旧内核的其他 RAM 不交给新分配器。固件和 MMIO 按原图保留。接收方读取 v4 记录和 RSDP。实验声明尚未分配正式 ABI 编号。
+4. 当前只覆盖受信任的本地测试输入，不覆盖多核、通用 PCI 设备、崩溃转储、签名策略或生产 Linux 的完整系统调用语义。不同于 Linux，装载含有超出实验范围的标志可能返回 EOPNOTSUPP，传入的命令行限制为可打印 ASCII。生产启用前仍需审查内存所有权、用户任务准入和终态停运。
 
 ## 准备
 
@@ -14,19 +21,19 @@ run=$(mktemp -d)/run
 python3 "$case_dir/run.py" prepare "$run"
 ```
 
-宿主保留 `expected`。只把 `assets/` 的内容传给独占的临时客机。准备步骤从 `apps/starry/nested-qemu/init.c` 构建原版静态 PID 1，再用 `cargo xtask image pack-initramfs` 将其与本轮编号一起打包。每次都要重新准备。不可复用别轮的可写盘、变量盘或日志。
+宿主保留 `expected`。将 `assets/` 的内容传给独占临时客机的 `/opt/`，保留 `transfer` 可执行权限。在部署前验证发布脚本提供 `--publish-only`。准备步骤从 `apps/starry/nested-qemu/init.c` 构建原版静态 PID 1，再用 `cargo xtask image pack-initramfs` 将其与本轮编号一起打包。每次都要重新准备。不可复用别轮的可写盘、变量盘或日志。
 
 ## 客机接口
 
-客机已有可写的一次性源码副本、工具链、sh、sed、grep、cmp、strings、mktemp 和 sync。源码中不应存在顶层内核产物，允许带依赖缓存。客机 PID 1 完成准备后执行以下命令。路径均为客机内的绝对路径，禁止在宿主机执行。
+客机已有可写的一次性源码副本、工具链、sh、sed、grep、cmp、strings、objcopy、mktemp 和 sync。源码中不应存在顶层内核产物，允许带依赖缓存。客机 PID 1 完成准备后执行以下命令。路径均为客机内的绝对路径，禁止在宿主机执行。
 
 ```sh
 exec /bin/sh /opt/guest.sh /tmp/src /opt/build /opt/transfer
 ```
 
 - `build SOURCE_DIR` 在客机内编译已写入编号的源码，成功后保留 `target/x86_64-unknown-none/release/starryos`。正式全量环境应使用 selfhost 的目标配置。适配器应明确记录是否使用预编译依赖。
-- `guest.sh` 调用已有的 `guest-selfbuild.sh --publish-only`，比较发布前后 ELF，并核对本轮编号。源码变更仅用于打印内核身份，不改变内核参数的语义。
-- `transfer ELF INITRAMFS ID` 接替 PID 1，移交给指定内核，传递 `console=ttyS0 rdinit=/init -- ID`，其中 ID 替换为第三个参数。只允许在隔离的测试虚拟机中执行。移交成功后不再返回。
+- `guest.sh` 调用已有的 `guest-selfbuild.sh --publish-only`，比较发布前后 ELF，并核对本轮编号。使用 `objcopy --strip-debug` 减少装载占用并保留入口声明和重定位符号。源码变更仅用于打印内核身份，不改变内核参数的语义。
+- `transfer ELF INITRAMFS ID` 接替 PID 1，移交给指定内核，传递 `console=ttyS0 rdinit=/init -- ID`，其中 ID 替换为第三个参数。`prepare` 会把 `transfer.c` 编译为此程序。它验证无目标、未知标志、错误文件、卸载、替换失败保留原目标、保留文件偏移和存在其他任务时拒绝移交。最后关闭文件、同步并在同一客机请求切换。成功后不再返回。
 
 ## 判定
 
