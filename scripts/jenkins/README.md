@@ -4,7 +4,7 @@
 
 ## 任务布局
 
-安装 [Copy Artifact](https://plugins.jenkins.io/copyartifact/) 插件。主任务把计划和可信控制脚本归档到当前构建，五个子任务按父构建编号读取对应制品。已有任务升级时先刷新五个子任务的参数定义，再启动主任务。保留 `/TGOSKits/Common/tgoskits-ci` 路径和下表的文件夹层级。主任务只授权这五个子任务复制制品。
+安装 [Copy Artifact](https://plugins.jenkins.io/copyartifact/) 插件。主任务把计划和可信控制脚本归档到当前构建，五个子任务按父构建编号读取对应制品。已有任务升级时先刷新五个子任务的参数定义，再启动主任务。保留 `/TGOSKits/Common/tgoskits-ci` 路径和下表的文件夹层级。主任务只授权这五个子任务复制制品。Preflight 只授权同一文件夹下的 `tgoskits-ci` 复制制品。
 
 [Job DSL 清单](../../jenkins/pipelines/jobs.groovy)声明 6 个子文件夹和 10 个独立任务。首次部署前先确认 SCM 分支能检出本版文件。可以在 Jenkins 根目录运行经过审核的 Job DSL，也可以手动创建同名文件夹和 Pipeline。控制器通过相对路径调用子任务，请保留表中的层级。
 
@@ -20,6 +20,10 @@
 前九个任务的 Script Path 使用 [jenkins/pipelines/pipeline.groovy](../../jenkins/pipelines/pipeline.groovy)，维护任务使用 [jenkins/pipelines/system/maintenance.groovy](../../jenkins/pipelines/system/maintenance.groovy)。选择 Pipeline script from SCM，配置受信任的 Git 仓库和明确的分支，例如 `*/jenkins-test`。计划和测试任务保留完整历史。先依次初始化子任务，再初始化主任务。首次无参数执行只注册参数并标记 `NOT_BUILT`。手动运行维护任务会检查磁盘、预热并尝试修复 Git 参考仓库，跳过定时回收。
 
 主任务固定提交后，按 [Jenkins 测试计划](pipeline/matrix.py)选择任务组。需要 Preflight 时必须成功才会继续。Workspace、ArceOS、StarryOS 和 AxVisor 随后并行。父任务的 JUnit 每项对应一个子任务，详细结果保存在子任务。手动运行子任务时留空 `PARENT_BUILD`，可用 `CHECK_ID` 精确筛选一项。Starry Apps 支持 `APPS`、`ARCHES` 和 `RUN_CLIPPY_ALL`。
+
+当计划包含 `sync-lint` 时，Preflight 会保留执行该检查时编译的 `tg-xtask`。下游容器打印 `Using tg-xtask from Preflight` 表示已使用同一次主构建的工具。独立启动子任务、计划跳过 Sync lint 或镜像无法启动该工具时，检查仍可通过原有 `cargo xtask` 命令运行。无需新增全局变量或单独的准备任务。
+
+StarryOS 每个架构的系统套件和内核测试分别调度。例如，`starry-qemu-riscv64` 运行系统套件，`starry-ktest-riscv64` 运行内核测试。增量计划选中系统套件的单个用例时，`also_run` 会把相同架构的内核测试纳入计划。同一次计划内只添加一次。手动指定 `CHECK_ID` 仍只运行指定检查。
 
 所有触发方式下，[同组并行检查](../../jenkins/pipelines/pipeline.groovy)都会各自运行到结束。一项失败不会中断其他并行检查，任一必需检查失败仍会使整轮失败。Preflight 失败会阻止下游任务，主动取消和超时仍然生效。
 
@@ -41,9 +45,9 @@ python3 scripts/jenkins/deploy.py --deploy --schedules off
 
 `--check` 和 `--deploy` 启动时，[`target_revision()`](deploy.py) 通过 `git ls-remote` 读取 `jenkins-test` 已发布的提交，整个命令使用同一个目标 SHA。运行这两条命令的机器需要能访问 GitHub 和 Jenkins。`--plan` 仍可离线运行。
 
-`--check` 只读取远端。退出码 0 表示当前检查全部通过，2 表示需要处理配置、节点或巡检状态，1 表示读取或验证失败。`preflight()` 核对必需插件、八个 Agent 的在线状态、`linux` 标签以及每个 Agent 的四个 Executor。节点配置偏差会产生告警。
+`--check` 只读取远端。退出码 0 表示当前检查全部通过，2 表示需要处理配置、节点或巡检状态，1 表示读取或验证失败。`preflight()` 核对必需插件、八个 Agent 的在线状态、`linux` 标签以及每个 Agent 的四个 Executor。执行器数量偏离四个时会产生告警。同一任务出现重名参数时，检查和部署都会报出任务及参数名称并停止。请先在 Jenkins 删除重复定义，再执行检查。
 
-`--deploy` 要求八个指定节点中至少有一个在线、带有 `linux` 标签且配置了至少一个 Executor。执行器暂时忙碌不影响预检。没有可用节点、必需插件未启用或维护任务正在排队、运行时，脚本在写入前以退出码 2 停止。部分节点离线时仍可更新任务，但新巡检需要全部八个节点返回报告。脚本不会安装插件或更改节点配置。
+`--deploy` 要求八个指定节点中至少有一个在线、带有 `linux` 标签且配置了至少一个 Executor。执行器暂时忙碌不影响预检。没有可用节点、必需插件未启用或维护任务正在排队、运行时，脚本在写入前以退出码 2 停止。只更新普通任务时允许部分节点离线。如果本次部署需要创建、刷新或重新运行 Maintenance，所有指定节点必须在线且各有至少一个执行器，每台宿主机至少有一个节点带有 `linux` 标签，否则在写入任何任务前停止。脚本不会安装插件或更改节点配置。
 
 `--deploy` 会写入 Jenkins。先把 Jenkins 全局变量 `TGOSKITS_SCHEDULES` 设为预期值，启用时两条命令都传 `--schedules on`。该参数用于核对计时配置，不会改写 Jenkins 全局变量。发布前脚本核对本地分支、提交及 Jenkins 目录状态。
 
@@ -104,7 +108,7 @@ Workspace 的 Clippy 使用 `--jobs 4`，在同一容器内同时执行最多 4 
 
 手动运行 `tgoskits-maintenance`，在 Artifacts 中查看八份 `health-<节点名>.json`。各节点检查 Docker、两种镜像和 OSTool 板型。每台宿主机由 Jenkins 从四个 Agent 中选择一个执行宿主机维护。该节点的报告包含 `host_check=true`，它还会启动本地镜像检查 QEMU 版本，检查工作区与缓存分区、Git 参考仓库及 Cargo 缓存用量。Btrfs 需要安装 `btrfs-progs`。容量、inode 或 Btrfs 元数据使用率达到 80% 时标记不稳定。巡检不申请板卡，不自动下线节点。
 
-同一次巡检的八份报告应具有相同的 `audit_sha`。维护任务比较各节点的 `standard`、`lvz` 镜像 ID。镜像缺失或 ID 不一致时，构建会标记为 `UNSTABLE`。按日志中的节点名比较报告，确认需要更新的主机。巡检不会自动拉取容器镜像。某个 Agent 一直离线时，同机其他 Agent 可以先完成宿主机维护，离线节点自己的工作区保留，等待该节点巡检的分支仍可能超时。
+同一次巡检的八份报告应具有相同的 `audit_sha`。维护任务比较同一宿主机内各节点的 `docker_daemon` 摘要，并在全部节点间比较 `standard`、`lvz` 镜像 ID。同机 Docker 守护进程不同、镜像缺失或镜像 ID 不一致时，构建会标记为 `UNSTABLE`。按日志中的节点名比较报告，确认需要更新的主机。巡检不会自动拉取容器镜像。某个 Agent 一直离线时，同机其他 Agent 可以先完成宿主机维护，离线节点自己的工作区保留，等待该节点巡检的分支仍可能超时。
 
 两份 `host_check=true` 报告中的 `reference` 应与 `audit_sha` 一致，表示参考仓库能解析本次提交。`reference_kib` 和 `cargo_kib` 分别记录两种缓存的磁盘占用，单位为 KiB。`git_cache.active` 是工作区借用数，`git_cache.runs` 是保留的构建记录数，`git_cache.last_gc_unix` 是上次成功回收的 Unix 时间戳，首次回收前为 `null`。
 
@@ -142,7 +146,7 @@ PR 不挂载这两项。宿主机无法准备某一项时，客户机脚本自�
 
 [输入准备脚本](runtime/input_cache.py)负责确定测例需要的固件和镜像，给容器提供只读副本或本地下载服务。[文件缓存](runtime/blob_cache.py)按 SHA-256 复用文件，统一处理下载、校验、重试和占用空间。新宿主机将资源统一放在 `$TGOSKITS_CACHE_DIR/assets/` 下。
 
-[版本管理脚本](runtime/asset_store.py)为每个镜像的架构和名称保留一个当前入口 `images/<arch>/<name>`。固件、工具链和源码分别使用 `firmware/<文件名>`、`toolchains/arm-gcc` 和 `sources/zephyr`。下载和校验成功后才切换链接。仍有任务读取的旧版会等到释放后再回收。多个名称共用同一份文件时，最后一个引用消失后才能删除。重跑指定旧版镜像的任务只临时使用旧版。
+[版本管理脚本](runtime/asset_store.py)为每个镜像的架构和名称保留一个当前入口 `images/<arch>/<name>`。固件、工具链和源码分别使用 `firmware/<文件名>`、`toolchains/arm-gcc` 和 `sources/zephyr`。下载和校验成功后才切换链接。仍有任务读取的旧版会等到释放后再回收。多个名称共用同一份文件时，最后一个引用消失后才能删除。重跑指定旧版镜像的任务只临时使用旧版。固件、ARM GCC 和 Zephyr 使用控制快照所属构建的启动时间决定更新顺序。排队较久的旧子任务仍可读取自己指定的版本，无法覆盖较新构建已发布的入口。
 
 已有宿主机继续使用原有的资源目录，避免移动正在挂载的文件。如需统一路径，在首次运行新版前暂停该宿主机上的任务，等容器和维护任务结束后，把 `inputs`、`inputs-v1` 和 `zephyr-v1` 分别移到 `assets/metadata`、`assets/blobs` 和 `assets/sources`。只迁移存在且目标尚未创建的目录。原有未关联名称的文件仍按容量和空闲时间回收。
 

@@ -44,10 +44,36 @@ def container_usage(root=Path("/sys/fs/cgroup"), membership=Path("/proc/self/cgr
     return f"Jenkins cgroup: cpu_usec={cpu} memory_peak_bytes={peak} io_stall_usec={stall}"
 
 
+def shell_command(row):
+    command = row["command"]
+    binary = Path("target/jenkins/prepared/tg-xtask")
+    if (row["phase"] not in ("workspace", "starry", "axvisor", "arceos")
+            or "cargo xtask" not in command or not binary.is_file() or binary.is_symlink()):
+        return command
+    try:
+        binary.chmod(0o755)
+        subprocess.run([binary, "--help"], check=True, timeout=15, stdout=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        print("Preflight tg-xtask unavailable in this image; using cargo xtask", flush=True)
+        return command
+    print("Using tg-xtask from Preflight", flush=True)
+    # Only intercept this shell's xtask alias. Never retry a failed test.
+    return """readonly prepared_xtask="$PWD/target/jenkins/prepared/tg-xtask"
+cargo() {
+    if [[ "${1:-}" == xtask ]]; then
+        shift
+        "$prepared_xtask" "$@"
+    else
+        command cargo "$@"
+    fi
+}
+""" + command
+
+
 def execute(row):
     os.environ["PATH"] = os.environ["CARGO_HOME"] + "/bin:" + os.environ["PATH"]
     board = "board" in row["runs_on"]
-    if row["phase"] == "starry" and not board:
+    if (row["phase"] == "starry" and not board) or row.get("id") == "sync-lint":
         # Keep dev assertions but avoid generating debug symbols for the host xtask.
         os.environ.setdefault("CARGO_PROFILE_DEV_DEBUG", "0")
     server = os.getenv("OSTOOL_SERVER", "")
@@ -68,7 +94,7 @@ def execute(row):
         os.environ["TG_EXECUTION_DIR"] = str(Path(os.environ["OUT"]).resolve())
     report = row["performance_report"]
     log = Path(os.environ["OUT"]) / "performance.log" if report else None
-    command = ["bash", "-euo", "pipefail", "-c", row["command"]]
+    command = ["bash", "-euo", "pipefail", "-c", shell_command(row)]
     if board or report:
         with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
             with log.open("wb") if report else nullcontext() as output:
@@ -89,10 +115,17 @@ def execute(row):
                                 "--check-id", row["id"], "--check-name", row["name"],
                                 "--log", log, "--output", log.with_suffix(".md"),
                                 "--json-output", log.with_suffix(".json")])
-    if row["phase"] == "starry_build":
+    if row["phase"] == "starry_build" or row.get("id") == "sync-lint":
         dest = Path("target/jenkins/prepared")
-        dest.mkdir(parents=True, exist_ok=True)
-        return subprocess.call(["strip", "-o", dest / "tg-xtask", "target/debug/tg-xtask"])
+        try:
+            dest.mkdir(parents=True, exist_ok=True)
+            partial = dest / "tg-xtask.tmp"
+            subprocess.run(["strip", "-o", partial, "target/debug/tg-xtask"], check=True)
+            partial.replace(dest / "tg-xtask")
+        except (OSError, subprocess.CalledProcessError):
+            if row["phase"] == "starry_build":
+                return 1
+            print("Preflight tool unavailable; downstream checks will use cargo xtask", file=sys.stderr)
     return 0
 
 

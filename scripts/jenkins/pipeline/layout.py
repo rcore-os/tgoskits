@@ -11,4 +11,10 @@ TEST_JOBS = (*PROJECTS.values(), "TGOSKits/StarryOS/tgoskits-starry-apps",
              "TGOSKits/AxVisor/tgoskits-axvisor-nightly", "TGOSKits/Performance/tgoskits-benchmarks",
              "TGOSKits/Common/tgoskits-ci")
 MAINTENANCE = "TGOSKits/System/tgoskits-maintenance"
-AGENTS = [f"qcls{host}-{slot:02}" for host in (1, 2) for slot in range(1, 5)]
+HOSTS = {host: [f"{host}-{slot:02}" for slot in range(1, 5)] for host in ("qcls1", "qcls2")}
+AGENTS = [agent for pool in HOSTS.values() for agent in pool]
+
+
+if __name__ == "__main__":
+    for host, pool in HOSTS.items():
+        print(host, *pool)

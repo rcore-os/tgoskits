@@ -1,6 +1,5 @@
 [[check]]
 id = "qperf"
-name = "qperf"
 impact_paths = ["tools/qperf", "apps/qperf"]
 command = '''
 cargo test -p qperf --test reg

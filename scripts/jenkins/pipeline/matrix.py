@@ -123,12 +123,17 @@ def catalog(mode):
 
 
 def validate(checks):
-    seen = set()
+    by_id = {}
     for check in checks:
         key = check["id"]
-        if not re.fullmatch("[a-z0-9][a-z0-9-]*", key) or key in seen:
+        if not re.fullmatch("[a-z0-9][a-z0-9-]*", key) or key in by_id:
             raise ValueError(f"Invalid or duplicate check ID: {key}")
-        seen.add(key)
+        by_id[key] = check
+    for key, check in by_id.items():
+        if "also_run" in check:
+            other = by_id.get(check["also_run"])
+            if not other or other["phase"] != check["phase"] or "also_run" in other:
+                raise ValueError(f"Invalid companion check for {key}")
         minutes = check["timeout_minutes"]
         limit = 60 if check["phase"] == "static" else 120
         if not check["command"].strip() or type(minutes) is not int or not 0 < minutes <= limit:
@@ -263,7 +268,8 @@ def plan(mode, report=None):
         base = comparison_base(ROOT, since, report, event=event)
         if base and (event == "pull_request" or topic):
             checks, selected_since = incremental(ROOT, checks, base, report)
-    validate(checks)
+    if checks is not original:
+        validate(checks)
     phase, exact = os.getenv("PLAN_PHASE"), os.getenv("CHECK_ID")
     chosen = [c for c in checks if manual(c, scope) and (not phase or c["phase"] == phase)
               and (not exact or c["id"] == exact)]
@@ -332,6 +338,7 @@ def main():
     parser.add_argument("--reuse", type=Path)
     args = parser.parse_args()
     report = {}
+    reuse_tool = False
     if args.reuse:
         bundle = json.loads(args.reuse.read_text())
         expected = identity()
@@ -341,6 +348,9 @@ def main():
             parser.error("Parent plan does not match this build")
         rows = bundle["rows"]
         validate(rows)
+        reuse_tool = any(row["id"] == "sync-lint" and row["phase"] == "static" for row in rows)
+        if phase := os.getenv("PLAN_PHASE"):
+            rows = [row for row in rows if row["phase"] == phase]
     else:
         rows = plan(args.mode, report)
     if not rows:
@@ -352,7 +362,10 @@ def main():
     for row in rows:
         if args.output:
             (args.output / (row["id"] + ".json")).write_text(json.dumps(row))
-        print(row["phase"], row["id"], row["label"], row["timeout_minutes"], sep="\t")
+        fields = [row["phase"], row["id"], row["label"], row["timeout_minutes"]]
+        if reuse_tool and row["phase"] != "static" and "cargo xtask" in row["command"]:
+            fields.append("xtask")
+        print(*fields, sep="\t")
 
 
 if __name__ == "__main__":

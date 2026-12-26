@@ -129,7 +129,7 @@ def checkedHead(String expected) {
 // The test revision never supplies code to load or execute on the agent.
 // Use the configured SCM branch already fetched by the planning checkout.
 def controlFiles() {
-    return 'jenkins/pipelines/**/*.groovy,scripts/jenkins/**/*.py,scripts/test/ci_impact.py,scripts/test/ci_suite.py,drivers/net/aic8800/firmware.sha256,virtualization/axvm/tests/guests/virq/inputs.toml,audit-run'
+    return 'jenkins/pipelines/**/*.groovy,scripts/jenkins/**/*.py,scripts/test/ci_impact.py,scripts/test/ci_suite.py,drivers/net/aic8800/firmware.sha256,virtualization/axvm/tests/guests/virq/inputs.toml,audit-run,cache-generation-ms'
 }
 
 // A manual deployment may already have verified this exact control revision on both hosts.
@@ -288,6 +288,19 @@ def checkoutRevision(String sha, boolean planning = false) {
     }
 }
 
+// Only the daily build optimization is optional. Never catch a test or a cancellation.
+def optionalTool(Closure transfer) {
+    try {
+        transfer()
+        return true
+    } catch (InterruptedException stop) {
+        throw stop
+    } catch (Exception unavailable) {
+        echo 'Preflight tool transfer failed. Falling back to cargo xtask.'
+        return false
+    }
+}
+
 def checkBranch(Map row, String sha) {
     return {
         stage(row.id) {
@@ -297,7 +310,11 @@ def checkBranch(Map row, String sha) {
                 long checkoutMs = System.currentTimeMillis() - started
                 sh 'test ! -e target && test ! -L target'
                 unstash 'matrix'
-                if (row.phase in ['starry_performance', 'starry_board_performance']) {
+                if (row.xtask) {
+                    if (!optionalTool({ unstash 'prepared-xtask' })) {
+                        dir('target/jenkins/prepared') { deleteDir() }
+                    }
+                } else if (row.phase in ['starry_performance', 'starry_board_performance']) {
                     unstash 'prepared-xtask'
                 }
                 def dirName = "target/jenkins/checks/${row.id}"
@@ -307,6 +324,11 @@ def checkBranch(Map row, String sha) {
                     try {
                         def reporter = loadControl('common/report')
                         reporter.runTest('python3 "$CONTROL_DIR/scripts/jenkins/pipeline/run_check.py" "$CONTROL_DIR/record.json"', row.minutes)
+                        if (row.id == 'sync-lint' && row.phase == 'static' && params.PARENT_BUILD) {
+                            optionalTool {
+                                archiveArtifacts artifacts: 'target/jenkins/prepared/tg-xtask', followSymlinks: false
+                            }
+                        }
                         if (row.phase == 'starry_build') {
                             stash name: 'prepared-xtask', includes: 'target/jenkins/prepared/tg-xtask'
                         }
@@ -371,6 +393,8 @@ def settings = [parameters(fields), pipelineTriggers(triggers),
 if (special[job]) { settings << disableConcurrentBuilds() }
 if (job == 'tgoskits-ci') {
     settings << copyArtifactPermission(groups.keySet().join(','))
+} else if (phase == 'static') {
+    settings << copyArtifactPermission('tgoskits-ci')
 }
 properties(settings)
 if (registering) {
@@ -395,6 +419,10 @@ timeout(time: budget, unit: 'MINUTES') {
             sha = checkoutRevision(params.EXPECTED_SHA ?: '', true)
             sh 'test ! -e target && test ! -L target'
             dir(env.CONTROL_DIR) {
+                // A late child must keep the ordering of its parent's control snapshot.
+                if (!parent && !fileExists('cache-generation-ms')) {
+                    writeFile file: 'cache-generation-ms', text: currentBuild.startTimeInMillis.toString()
+                }
                 if (job == 'tgoskits-ci') { archiveArtifacts artifacts: controlFiles(), followSymlinks: false }
                 else { stash name: 'control', includes: controlFiles() }
             }
@@ -406,7 +434,7 @@ timeout(time: budget, unit: 'MINUTES') {
             withEnv(["CI_EVENT=${event}", "PLAN_MODE=${mode}", "TEST_SCOPE=${params.TEST_SCOPE ?: 'ci'}",
                      "PLAN_SHA=${sha}", "PLAN_REQUEST=${params.REQUEST_ID ?: env.BUILD_TAG}",
                      "PARENT_BUILD=${parent}", "PLAN_BUILD=${parent ?: env.BUILD_NUMBER}",
-                     "PLAN_PHASE=${phase ?: ''}"]) {
+                     "PLAN_PHASE=${phase ?: ''}", "CHECK_ID=${params.CHECK_ID ?: ''}"]) {
                 if (job == 'tgoskits-ci') {
                     coordinator = loadControl('common/controller')
                 } else if (mode == 'benchmarks') {
@@ -415,10 +443,11 @@ timeout(time: budget, unit: 'MINUTES') {
                 def output = sh(returnStdout: true, script: 'python3 "$CONTROL_DIR/scripts/jenkins/pipeline/plan.py"')
                 for (String line : output.readLines()) {
                     def parts = line.split('\\t')
-                    if (parts.size() != 4 || !(parts[1] ==~ /[a-z0-9][a-z0-9-]*/)) {
+                    if ((parts.size() != 4 && !(parts.size() == 5 && parts[4] == 'xtask')) ||
+                        !(parts[1] ==~ /[a-z0-9][a-z0-9-]*/)) {
                         error 'Invalid matrix record'
                     }
-                    rows << [phase: parts[0], id: parts[1], label: parts[2], minutes: parts[3].toInteger()]
+                    rows << [phase: parts[0], id: parts[1], label: parts[2], minutes: parts[3].toInteger(), xtask: parts.size() == 5]
                 }
             }
             if (!parent) {
@@ -426,6 +455,15 @@ timeout(time: budget, unit: 'MINUTES') {
             }
             if (job != 'tgoskits-ci') {
                 stash name: 'matrix', includes: 'target/jenkins/plan/*.json'
+                if (rows.any { it.xtask }) {
+                    boolean ready = optionalTool {
+                        String tool = 'target/jenkins/prepared/tg-xtask'
+                        copyArtifacts projectName: '/TGOSKits/Common/tgoskits-ci', selector: specific(parent),
+                                      filter: tool, fingerprintArtifacts: false
+                        stash name: 'prepared-xtask', includes: tool
+                    }
+                    if (!ready) { rows.each { it.xtask = false } }
+                }
             }
         }
     }
@@ -436,7 +474,6 @@ timeout(time: budget, unit: 'MINUTES') {
     } else if (mode == 'benchmarks') {
         coordinator.execute(rows, sha) { entries, revision -> runRows(entries, revision) }
     } else {
-        def selected = rows.findAll { (!phase || it.phase == phase) && (!params.CHECK_ID || it.id == params.CHECK_ID) }
-        runRows(selected, sha)
+        runRows(rows, sha)
     }
 }

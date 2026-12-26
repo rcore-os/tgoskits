@@ -64,6 +64,15 @@ class ChangesTest(unittest.TestCase):
                 rows = self.select(test_suite_paths=(config,), exclusive=True)
                 self.assertEqual(rows, {"guest": command})
 
+    def test_starry_suite_keeps_matching_kernel_check(self):
+        self.checks = matrix.catalog("main")
+        path = "test-suit/starryos/qemu/standard/pid1/qemu-aarch64.toml"
+        rows = self.select(changed_paths=(path,), test_suite_paths=(path,), exclusive=True)
+        self.assertEqual(len(rows), 3)
+        self.assertIn("ci-config", rows)
+        self.assertIn("cargo xtask starry test qemu --arch aarch64 --test-case qemu/pid1", rows.values())
+        self.assertIn("starry-ktest-aarch64", rows)
+
     def test_registered_ktest_outside_suite_roots_keeps_its_owning_check(self):
         self.checks.append(dict(
             id="guest", name="Guest tests", phase="axvisor", command="run-guest",

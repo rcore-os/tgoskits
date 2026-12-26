@@ -7,7 +7,6 @@ command = "cargo xtask sync-lint"
 [[check]]
 id = "safe-code"
 name = "Safe code ratio"
-timeout_minutes = 30
 command = '''
 cargo install safe-ratio
 safe-ratio --csv --list scripts/test/ratio-groups.txt | python3 scripts/test/check_safe_ratio.py

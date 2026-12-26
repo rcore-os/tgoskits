@@ -46,6 +46,21 @@ class FirmwareSnapshot(NamedTuple):
     copy_only: bool
 
 
+def control_stamp():
+    """Order pinned assets by the original build, never by a delayed child."""
+    control = os.getenv("CONTROL_DIR")
+    if not control and not os.getenv("AUDIT_SHA"):
+        return time.time_ns()
+    try:
+        value = (Path(control or ".") / "cache-generation-ms").read_text().strip()
+    except FileNotFoundError:
+        # An older control snapshot may read its pins but cannot supersede newer ones.
+        return 0
+    if not re.fullmatch(r"[1-9][0-9]{0,12}", value):
+        raise ValueError("Invalid Jenkins cache generation")
+    return int(value) * 1_000_000
+
+
 def firmware_manifest(workspace):
     """Read driver pins without running repository code on the agent."""
     source = workspace / FIRMWARE_MANIFEST
@@ -138,7 +153,7 @@ def firmware(manifest, dest=None, *, evict=True, protected=frozenset(), copy_onl
     current = firmware_manifest(Path(control)) if control and not copy_only else manifest
     names = {digest: [("firmware", pin.name) for pin in manifest
                       if pin.digest == digest and pin in current] for digest in sources}
-    stamp = time.time_ns()
+    stamp = control_stamp()
     missing, pending = [], set()
     throttled = False
     with ExitStack() as leases:
@@ -454,7 +469,7 @@ def guest_inputs(workspace, stack, options, protected):
     control = os.getenv("CONTROL_DIR")
     trusted = Path(control) / GUEST_PINS if control else manifest
     current = trusted.is_file() and trusted.read_bytes() == manifest.read_bytes()
-    stamp = time.time_ns()
+    stamp = control_stamp()
     try:
         if cache_root("zephyr-v1").is_relative_to(workspace):
             raise ValueError("Zephyr cache must be outside the workspace")

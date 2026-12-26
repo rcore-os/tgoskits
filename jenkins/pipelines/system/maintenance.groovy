@@ -63,6 +63,7 @@ def audit(String label, boolean expire, List pool = []) {
         String name
         int gc = 0
         String signature
+        String daemon
         boolean primary = !pool.isEmpty()
         timeout(time: 10, unit: 'MINUTES') {
             auditNode(label) {
@@ -90,12 +91,13 @@ def audit(String label, boolean expire, List pool = []) {
                         archiveArtifacts artifacts: "health-${name}.json"
                         if (status != 0) { unstable("Check health report for ${name}") }
                         signature = readFile('agent-inputs.json').trim()
+                        daemon = readFile('docker-daemon').trim()
                         if (primary) { sh 'docker system df' }
                     }
                 }
             }
         }
-        return [name: name, signature: signature, gc: gc]
+        return [name: name, signature: signature, daemon: daemon, gc: gc]
     }
 }
 
@@ -116,12 +118,11 @@ def retryMaintenance(String label, List pool) {
     if (gc != 0) { unstable("Git maintenance on ${label} exited with ${gc}") }
 }
 
-def auditHost(String host, boolean expire) {
+def auditHost(String host, List pool, boolean expire) {
     return {
-        def pool = ['01', '02', '03', '04'].collect { host + '-' + it }
         String label = 'linux && (' + pool.join(' || ') + ')'
         // Let Jenkins allocate one available agent. Only the original node
-        // can claim its own old workspaces, including on the other three agents.
+        // can claim its own old workspaces, including on the other agents.
         def first = audit(label, expire, pool)()
         echo "Host maintenance on ${host}: ${first.name}"
         def peers = [:]
@@ -133,9 +134,13 @@ def auditHost(String host, boolean expire) {
         } else if (first.gc != 0) {
             unstable("Git maintenance on ${first.name} exited with ${first.gc}")
         }
-        def results = parallel(peers)
+        def results = peers ? parallel(peers) : [:]
         for (String name : pool) {
-            if (name != first.name && results[name].signature != first.signature) {
+            if (name == first.name) { continue }
+            if (results[name].daemon != first.daemon) {
+                unstable("Docker daemons differ on ${name} and ${first.name}.")
+            }
+            if (results[name].signature != first.signature) {
                 unstable("Docker images differ on ${name} and ${first.name}.")
             }
         }
@@ -173,8 +178,9 @@ date +%s > audit-time
     }
     String revision = sh(script: 'git rev-parse HEAD', returnStdout: true).trim()
     echo "Audit revision: ${revision}"
-    stash name: 'audit', includes: files.join(',')
-    archiveArtifacts artifacts: (control + shared + ['audit-key', 'audit-run', 'audit-time']).join(','),
+    writeFile file: 'cache-generation-ms', text: currentBuild.startTimeInMillis.toString()
+    stash name: 'audit', includes: (files + ['cache-generation-ms']).join(',')
+    archiveArtifacts artifacts: (control + shared + ['audit-key', 'audit-run', 'audit-time', 'cache-generation-ms']).join(','),
                      followSymlinks: false
     return revision
 }
@@ -182,17 +188,27 @@ date +%s > audit-time
 boolean expire = env.TGOSKITS_SCHEDULES == 'true' &&
     !currentBuild.getBuildCauses('hudson.triggers.TimerTrigger$TimerTriggerCause').isEmpty()
 String sha
+String layout
 String run = "GIT_CI_RUN=tgoskits-maintenance-${env.BUILD_NUMBER}"
 timeout(time: 10, unit: 'MINUTES') {
     stage('Fetch audit files') {
         retry(2) {
-            auditNode('linux') { sha = fetchAuditFiles() }
+            auditNode('linux') {
+                sha = fetchAuditFiles()
+                layout = sh(returnStdout: true, script: 'python3 scripts/jenkins/pipeline/layout.py')
+                if (!layout.trim()) { error 'No maintenance hosts configured' }
+            }
         }
     }
 }
 withEnv([run, "AUDIT_SHA=${sha}", "GIT_CI_URL=${scm.userRemoteConfigs[0].url}"]) {
-    def signatures = parallel(qcls1: auditHost('qcls1', expire), qcls2: auditHost('qcls2', expire))
-    if (signatures.qcls1 != signatures.qcls2) {
-        unstable('Docker images differ between qcls1 and qcls2. Compare their health reports.')
+    def hosts = [:]
+    for (String line : layout.readLines()) {
+        def fields = line.tokenize(' ')
+        hosts[fields[0]] = auditHost(fields[0], fields.tail(), expire)
+    }
+    def signatures = parallel(hosts)
+    if (signatures.values().toSet().size() != 1) {
+        unstable('Docker images differ across hosts. Compare their health reports.')
     }
 }

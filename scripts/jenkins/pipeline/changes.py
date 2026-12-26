@@ -160,6 +160,11 @@ def select(root, checks, impact, since, report=None):
                 continue
             selected[case.row_id] = dict(template, id=case.row_id, name=case.leaf_name,
                                          command=case.command, template_id=case.template_id, reason="suite")
+    # A narrowed suite still owns its companion. Run it once across all leaves.
+    for item in list(selected.values()):
+        companion = item.get("also_run")
+        if companion:
+            selected.setdefault(companion, dict(templates[companion], reason="companion"))
     if not selected:
         return full(checks, report, "no check matched this change")
     return list(selected.values()), since

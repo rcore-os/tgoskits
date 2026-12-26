@@ -38,6 +38,22 @@ def execute(List rows, String sha, Map groups, String event, Closure withReportW
         }
     }
     if (!results.values().any { it.result != 'SUCCESS' } && branches) {
+        if (rows.any { it.phase == 'static' && it.id == 'sync-lint' }) {
+            // Publish only this controller's successful Preflight artifact, alongside its plan.
+            String sourceBuild = results['tgoskits-preflight'].number.toString()
+            withReportWorkspace {
+                String tool = 'target/jenkins/prepared/tg-xtask'
+                try {
+                    copyArtifacts projectName: 'tgoskits-preflight', selector: specific(sourceBuild),
+                                  filter: tool, fingerprintArtifacts: false
+                    archiveArtifacts artifacts: tool, followSymlinks: false
+                } catch (InterruptedException stop) {
+                    throw stop
+                } catch (Exception unavailable) {
+                    echo 'Preflight tool unavailable. Downstream checks will use cargo xtask.'
+                }
+            }
+        }
         results.putAll(parallel(branches))
     } else if (branches) {
         echo "Preflight blocked: ${branches.keySet().join(', ')}"

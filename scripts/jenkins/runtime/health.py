@@ -1,6 +1,7 @@
 """Inspect one Jenkins agent without acquiring a board or pulling images."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,15 @@ from matrix import BASE, LVZ, catalog
 
 def command(*args):
     return subprocess.check_output(args, text=True, stderr=subprocess.DEVNULL, timeout=30).strip()
+
+
+def docker_info():
+    daemon, security = json.loads(command("docker", "info", "--format",
+                                          "[{{json .ID}},{{json .SecurityOptions}}]"))
+    if not daemon:
+        raise ValueError("Missing Docker daemon ID")
+    return {"docker_daemon": hashlib.sha256(daemon.encode()).hexdigest()[:12],
+            "docker_security": security or []}
 
 
 def compiler_version():
@@ -94,9 +104,9 @@ def main():
             warnings.append(f"{key}: {type(exc).__name__}")
         return result.get(key)
 
-    security = probe("docker_security", lambda: json.loads(command("docker", "info", "--format",
-                                                                   "{{json .SecurityOptions}}")))
-    if "name=rootless" not in (security or []):
+    probe("docker_info", docker_info)
+    result.update(result.pop("docker_info", {}))
+    if "name=rootless" not in result.get("docker_security", []):
         warnings.append("Rootless Docker not confirmed")
     for key, image in (("standard", BASE), ("lvz", LVZ)):
         result[key + "_reference"] = image
@@ -133,6 +143,7 @@ def main():
     data = json.dumps(result, indent=2)
     print(data)
     Path(f"health-{node}.json").write_text(data + "\n")
+    Path("docker-daemon").write_text(result.get("docker_daemon", ""))
     inputs = {key: result.get(key) for key in ("standard", "lvz")}
     Path("agent-inputs.json").write_text(json.dumps(inputs, sort_keys=True))
     return int(bool(warnings))

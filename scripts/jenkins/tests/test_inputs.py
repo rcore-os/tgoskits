@@ -1,7 +1,7 @@
 """Exercise the Jenkins input cache with real locks and local I/O."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import chdir, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, chdir, contextmanager, redirect_stderr, redirect_stdout
 from email.utils import formatdate
 import errno
 import hashlib
@@ -142,6 +142,38 @@ class InputTest(unittest.TestCase):
             self.assertNotIn("ZEPHYR_BASE=/tmp/jenkins-zephyr", args)
             self.assertEqual(mount(args, "/tmp/jenkins-arm.tar.xz").read_bytes(), BLOB)
 
+    def test_late_guest_check_keeps_newer_toolchain(self):
+        url = "https://armkeil.blob.core.windows.net/developer/Files/downloads/gnu-a/"
+        self.enterContext(patch.object(inputs, "zephyr_source", side_effect=OSError("offline")))
+
+        @contextmanager
+        def build(version):
+            work = self.root / version
+            pins = work / inputs.GUEST_PINS
+            pins.parent.mkdir(parents=True, exist_ok=True)
+            (work / "cache-generation-ms").write_text(version)
+            tool = url + version + ".tar.xz"
+            self.remote[tool] = version.encode()
+            digest = hashlib.sha256(self.remote[tool]).hexdigest()
+            pins.write_text(f'zephyr = "{"a"*40}"\nurl = "{tool}"\nsha256 = "{digest}"\n')
+            args = []
+            with patch.dict(os.environ, CONTROL_DIR=str(work)), ExitStack() as stack:
+                inputs.guest_inputs(work, stack, args, frozenset())
+                mount = next(arg for arg in args if "dst=/tmp/jenkins-arm.tar.xz" in arg)
+                path = Path(mount.split("src=")[1].split(",")[0])
+                self.assertEqual(path.read_bytes(), version.encode())
+                yield path
+
+        current = cargo_cache.cache_root("assets") / "toolchains/arm-gcc"
+        with build("1700000000001") as old:
+            with build("1700000000002") as new:
+                self.assertTrue(current.samefile(new))
+            with build("1700000000001"):
+                self.assertTrue(current.samefile(new))
+                self.assertTrue(old.exists())
+        self.assertTrue(current.samefile(new))
+        self.assertFalse(old.exists())
+
     def test_shared_download_repair_and_sweep(self):
         def read(_):
             with blobs.open_blob(URL, SHA) as data:
@@ -174,6 +206,23 @@ class InputTest(unittest.TestCase):
         blobs.sweep(False)
         self.assertTrue(path.exists())
         blobs.sweep(True)
+        self.assertFalse(folder.exists())
+
+    def test_sweep_during_retirement(self):
+        folder = cargo_cache.cache_root("inputs-v1") / SHA
+        folder.mkdir(parents=True)
+        data = folder / "data"
+        data.write_bytes(BLOB)
+        entries = Path.iterdir
+
+        def retire_after_listing(path):
+            yield from entries(path)
+            if path == folder:
+                with patch.object(Path, "iterdir", entries):
+                    inputs.asset_store.retire(cargo_cache.cache_root("assets"), data)
+
+        with patch.object(Path, "iterdir", retire_after_listing):
+            self.assertTrue(blobs.sweep(delete=True))
         self.assertFalse(folder.exists())
 
     def test_corrupt_cache_waits_for_readers_before_repair(self):

@@ -109,7 +109,7 @@ def replace_link(root, key, payload, stamp):
     link = entry(root, key)
     link.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     old = previous(link, payload)
-    if old and link.lstat().st_mtime_ns > stamp:
+    if old and link.lstat().st_mtime_ns >= stamp:
         return
     temp = link.with_name(".next-" + secrets.token_hex(8))
     temp.symlink_to(os.path.relpath(payload, link.parent))

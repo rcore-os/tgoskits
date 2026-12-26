@@ -14,7 +14,7 @@ import time
 from urllib.parse import urlencode, urlsplit
 from xml.etree import ElementTree as ET
 
-from pipeline.layout import AGENTS, MAINTENANCE, PROJECTS, TEST_JOBS
+from pipeline.layout import AGENTS, HOSTS, MAINTENANCE, PROJECTS, TEST_JOBS
 
 ROOT = Path(__file__).resolve().parents[2]
 REPO = "https://github.com/rcore-os/tgoskits.git"
@@ -33,31 +33,38 @@ REQUIRED_PLUGINS = {
 }
 
 
-def preflight(client):
+def preflight(client, *, maintenance=False):
     plugins = client.state("/pluginManager/", "plugins[shortName,active]")["plugins"]
     missing = REQUIRED_PLUGINS - {p["shortName"] for p in plugins if p.get("active") is True}
     blockers = ["Missing or inactive plugins: " + ", ".join(sorted(missing))] if missing else []
     warnings = []
     fields = "computer[displayName,offline,numExecutors,assignedLabels[name]]"
     nodes = {item["displayName"]: item for item in client.state("/computer/", fields)["computer"]}
-    available = False
+    unavailable = blockers if maintenance else warnings
+    available = set()
     for name in AGENTS:
         node = nodes.get(name)
         if not node:
-            warnings.append(f"{name}: agent missing")
+            unavailable.append(f"{name}: agent missing")
             continue
         online = node.get("offline") is False
         linux = any(label["name"] == "linux" for label in node.get("assignedLabels", []))
         executors = node.get("numExecutors")
         if not online:
-            warnings.append(f"{name}: offline")
+            unavailable.append(f"{name}: offline")
         if not linux:
             warnings.append(f"{name}: missing linux label")
+        if type(executors) is not int or executors < 1:
+            unavailable.append(f"{name}: no usable executors")
+        elif online and linux:
+            available.add(name)
         if executors != 4:
             warnings.append(f"{name}: expected 4 executors, found {executors}")
-        if online and linux and type(executors) is int and executors > 0:
-            available = True
-    if not available:
+    if maintenance:
+        for host, pool in HOSTS.items():
+            if available.isdisjoint(pool):
+                blockers.append(f"{host}: no linux agent available for host maintenance")
+    elif not available:
         blockers.append("No configured linux agent is online with at least one executor")
     return blockers, warnings
 
@@ -113,9 +120,12 @@ def policies_match(xml, role):
     if serial is not None and serial.findtext("abortPrevious", "false") != "false":
         return False
     permissions = xml.findall("./properties/hudson.plugins.copyartifact.CopyArtifactPermissionProperty")
-    if role != "ci":
+    if role in ("preflight", "maintenance"):
+        expected = ["../Common/tgoskits-ci" if role == "maintenance" else "tgoskits-ci"]
+    elif role == "ci":
+        expected = sorted(posixpath.relpath(project, "TGOSKits/Common") for project in PROJECTS.values())
+    else:
         return not permissions
-    expected = sorted(posixpath.relpath(project, "TGOSKits/Common") for project in PROJECTS.values())
     return len(permissions) == 1 and sorted(
         n.text or "" for n in permissions[0].findall("./projectNameList/string")
     ) == expected
@@ -147,6 +157,8 @@ def inspect_job(xml, role, enabled):
     defaults_ok = True
     for field in xml.findall("./properties/hudson.model.ParametersDefinitionProperty/parameterDefinitions/*"):
         name = field.findtext("name")
+        if name in fields:
+            raise ValueError(f"Duplicate Jenkins parameter {name} in {role}")
         kind = field.tag.split(".")[-1].removesuffix("ParameterDefinition")
         fields[name] = kind, [item.text for item in field.findall("./choices//string")]
         if kind in ("String", "Boolean"):
@@ -327,19 +339,22 @@ def main():
     client = Jenkins(url, user, token)
     if not client.state("/whoAmI/", "authenticated,anonymous").get("authenticated"):
         raise ValueError("Jenkins authentication failed")
-    blockers, warnings = preflight(client)
-    if not blockers and not warnings:
-        print(f"Required plugins active. {len(AGENTS)} linux agents online, {4 * len(AGENTS)} executors.")
-    for warning in warnings:
-        print("WARNING", warning)
     pending = []
+    audit_action = "unchanged"
     for path, role in items.items():
         action = sync(client, path, role, enabled, apply=False, revision=revision)
         print(action, path)
         if action != "unchanged":
             pending.append((path, role))
-        if action == "busy":
-            blockers.append("Maintenance busy")
+        if role == "maintenance":
+            audit_action = action
+    blockers, warnings = preflight(client, maintenance=audit_action in ("create", "refresh", "recheck"))
+    if not blockers and not warnings:
+        print(f"Required plugins active. {len(AGENTS)} linux agents online, {4 * len(AGENTS)} executors.")
+    for warning in warnings:
+        print("WARNING", warning)
+    if audit_action == "busy":
+        blockers.append("Maintenance busy")
     if blockers:
         for problem in blockers:
             print("ERROR", problem)

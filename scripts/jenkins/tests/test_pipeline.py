@@ -124,6 +124,38 @@ class PipelineTest(unittest.TestCase):
             if " test board " in row["command"]:
                 self.assertIn("board", row["runs_on"], row["id"])
 
+    def test_preflight_tool_reuse_and_fallback(self):
+        row = next(r for r in self.plan("main") if r["id"] == "starry-qemu-aarch64")
+        with tempfile.TemporaryDirectory() as tmp, chdir(tmp), patch.dict(
+                os.environ, PATH=os.defpath, CARGO_HOME=tmp, clear=True):
+            cargo = Path("bin/cargo")
+            cargo.parent.mkdir()
+            cargo.write_text('#!/bin/bash\necho "cargo $*" >> calls\n')
+            cargo.chmod(0o755)
+            binary = Path("target/jenkins/prepared/tg-xtask")
+            binary.parent.mkdir(parents=True)
+            lint = dict(row, phase="static", id="sync-lint", command="true")
+            self.assertEqual(run_check.execute(lint), 0)
+            self.assertFalse(binary.exists())
+            self.assertEqual(run_check.execute(dict(lint, command="exit 7")), 7)
+            build = dict(lint, id="bench-starry-build-xtask", phase="starry_build")
+            self.assertNotEqual(run_check.execute(build), 0)
+            command = 'cargo xtask starry --arch "$STARRY_APK_REGION"\ncargo metadata'
+            os.environ["STARRY_APK_REGION"] = "aarch64"
+            def execute():
+                Path("calls").write_text("")
+                status = run_check.execute(dict(row, command=command))
+                return status, Path("calls").read_text().splitlines()
+            fallback = (0, ["cargo xtask starry --arch aarch64", "cargo metadata"])
+            self.assertEqual(execute(), fallback)
+            binary.write_text("#!/bin/bash\nexit 127\n")
+            self.assertEqual(execute(), fallback)
+            binary.write_text('#!/bin/bash\n[[ "$1" == --help ]] && exit 0\necho "$*" >> calls\n')
+            self.assertEqual(execute(), (0, ["starry --arch aarch64", "cargo metadata"]))
+            with binary.open("a") as stream:
+                stream.write("exit 9\n")
+            self.assertEqual(execute(), (9, ["starry --arch aarch64"]))
+
     def test_board_server_and_logs(self):
         [row] = self.plan("main", TEST_SCOPE="sg2002")
         with tempfile.TemporaryDirectory() as tmp:
@@ -330,6 +362,15 @@ exit 7
         cargo = self.plan("main", TEST_SCOPE="cargo")
         self.assertEqual({r["phase"] for r in cargo}, {"static", "workspace"})
         qemu = self.plan("main", TEST_SCOPE="qemu")
+        for arch in ("riscv64", "aarch64", "loongarch64", "x86_64"):
+            guest = f"cargo xtask starry test qemu --arch {arch}"
+            kernel = f"cargo xtask ktest qemu -p starry-kernel --arch {arch}"
+            suites = [r for r in qemu if guest in r["command"]]
+            tests = [r for r in qemu if kernel in r["command"]]
+            self.assertEqual((len(suites), len(tests)), (1, 1))
+            self.assertNotEqual(suites[0]["id"], tests[0]["id"])
+            if arch == "aarch64":
+                self.assertIn("--config test-suit/starryos/qemu/standard/build-aarch64-", tests[0]["command"])
         standard = self.plan("main", TEST_SCOPE="qemu-standard")
         self.assertTrue(standard)
         self.assertFalse(any("board" in r["runs_on"] for r in qemu))
@@ -470,7 +511,21 @@ id = "starry-nixos-x86-64-qemu"
             self.assertTrue(skipped and all(s["reason"] for s in skipped))
             cmd += ["--reuse", plan, "--output", base / "child"]
             # No catalog or Cargo metadata exists on the receiving side.
-            subprocess.run(cmd, cwd=base, env=env, capture_output=True, check=True)
+            result = subprocess.run(cmd, cwd=base, env=env, capture_output=True, check=True)
+            self.assertNotIn(b"\txtask", result.stdout)
+            # A board-only plan has no producer. A full plan can request the optional tool.
+            bundle = json.loads(plan.read_text())
+            bundle["rows"].append(next(row for row in self.plan("main") if row["id"] == "sync-lint"))
+            plan.write_text(json.dumps(bundle))
+            result = subprocess.run(cmd, cwd=base, env=dict(env, PLAN_PHASE="starry"),
+                                    capture_output=True, check=True)
+            self.assertIn(b"\txtask", result.stdout)
+            self.assertNotIn(b"sync-lint", result.stdout)
+            # A child absent from the parent plan must not receive another phase's checks.
+            result = subprocess.run(cmd, cwd=base, env=dict(env, PLAN_PHASE="workspace"),
+                                    capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(result.stdout)
             self.assertEqual(next((base / "child").glob("*.json")).read_bytes(),
                              next((base / "parent").glob("*.json")).read_bytes())
             for key in ("PLAN_SHA", "PLAN_BUILD", "PLAN_REQUEST", "TEST_SCOPE", "SINCE_REF", "CI_EVENT"):

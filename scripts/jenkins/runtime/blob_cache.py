@@ -57,7 +57,11 @@ def inventory(root, *, delete, protected, preview=False):
     for folder in root.iterdir():
         if not re.fullmatch(DIGEST, folder.name) or folder.is_symlink() or not folder.is_dir():
             continue
-        parts = [p for p in folder.iterdir() if is_partial(p)]
+        # Asset publication can retire a superseded folder under its own lock.
+        try:
+            parts = [p for p in folder.iterdir() if is_partial(p)]
+        except FileNotFoundError:
+            continue
         if parts and (delete or preview):
             try:
                 # The root lock serializes sweeps. A shared object lock excludes
@@ -80,7 +84,10 @@ def inventory(root, *, delete, protected, preview=False):
             except (BlockingIOError, FileNotFoundError):
                 pass
         # Use payload bytes consistently, including any active fallocate reservation.
-        stamp = folder.stat().st_mtime_ns
+        try:
+            stamp = folder.stat().st_mtime_ns
+        except FileNotFoundError:
+            continue
         size = 0
         for path in (*parts, folder / "data"):
             try:

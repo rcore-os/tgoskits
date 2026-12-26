@@ -20,15 +20,28 @@ def configured(role):
       </strategy>"""))
     if role == "maintenance":
         ET.SubElement(props, "org.jenkinsci.plugins.workflow.job.properties.DisableConcurrentBuildsJobProperty")
-    if role == "ci":
+    if role in ("maintenance", "ci"):
         permission = ET.SubElement(props, "hudson.plugins.copyartifact.CopyArtifactPermissionProperty")
         entries = ET.SubElement(permission, "projectNameList")
-        for path in deploy.PROJECTS.values():
-            ET.SubElement(entries, "string").text = path.replace("TGOSKits/Common/", "").replace("TGOSKits/", "../")
+        if role == "maintenance":
+            ET.SubElement(entries, "string").text = "../Common/tgoskits-ci"
+        else:
+            for path in deploy.PROJECTS.values():
+                ET.SubElement(entries, "string").text = path.replace("TGOSKits/Common/", "").replace("TGOSKits/", "../")
     return xml
 
 
 class DeployTest(unittest.TestCase):
+    def test_preflight_artifacts_are_only_shared_with_controller(self):
+        xml = configured("preflight")
+        self.assertFalse(deploy.policies_match(xml, "preflight"))
+        prop = ET.SubElement(xml.find("properties"), "hudson.plugins.copyartifact.CopyArtifactPermissionProperty")
+        entry = ET.SubElement(ET.SubElement(prop, "projectNameList"), "string")
+        entry.text = "tgoskits-ci"
+        self.assertTrue(deploy.policies_match(xml, "preflight"))
+        entry.text = "*"
+        self.assertFalse(deploy.policies_match(xml, "preflight"))
+
     def test_update_existing_job_without_triggering_tests(self):
         job = deploy.JOBS["ci"]
         current = configured("ci")
@@ -47,6 +60,13 @@ class DeployTest(unittest.TestCase):
         client = Mock()
         client.config.side_effect = lambda path: ET.fromstring(ET.tostring(current))
         self.assertEqual(deploy.sync(client, job, "ci", True, apply=True), "unchanged")
+        duplicate = ET.fromstring(ET.tostring(definitions.find("*[name='TEST_SCOPE']")))
+        duplicate.find("choices/string").text = "sg2002"
+        definitions.insert(0, duplicate)
+        with self.assertRaisesRegex(ValueError, "Duplicate.*TEST_SCOPE"):
+            deploy.sync(client, job, "ci", True, apply=True)
+        client.register.assert_not_called()
+        definitions.remove(duplicate)
         remote = current.find("definition/scm/userRemoteConfigs/*")
         name = ET.SubElement(remote, "name")
         refspec = ET.SubElement(remote, "refspec")
@@ -137,7 +157,10 @@ class DeployTest(unittest.TestCase):
             sync(apply=True)
         client.state.return_value["inQueue"] = False
         props = current.find("properties")
-        props.remove(props[-1])
+        permission = props.find("hudson.plugins.copyartifact.CopyArtifactPermissionProperty")
+        permission.find("projectNameList/string").text = "*"
+        self.assertEqual(sync(), "refresh")
+        props.remove(permission)
         self.assertEqual(sync(), "refresh")
 
     def test_preflight_reports_unavailable_workers_and_plugins(self):
@@ -171,4 +194,15 @@ class DeployTest(unittest.TestCase):
         blockers, warnings = deploy.preflight(client)
         self.assertFalse(blockers)
         self.assertTrue(warnings)
+        self.assertTrue(deploy.preflight(client, maintenance=True)[0])
+        for node in nodes:
+            node.update(offline=False, numExecutors=1, assignedLabels=[dict(name="linux")])
+        self.assertFalse(deploy.preflight(client, maintenance=True)[0])
+        nodes[-2]["offline"] = True
+        self.assertTrue(deploy.preflight(client, maintenance=True)[0])
+        nodes[-2]["offline"] = False
+        for node in nodes:
+            if node["displayName"].startswith("qcls2-"):
+                node["assignedLabels"] = []
+        self.assertTrue(deploy.preflight(client, maintenance=True)[0])
         client.register.assert_not_called()
