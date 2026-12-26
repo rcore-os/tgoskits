@@ -1,3 +1,4 @@
+mod priority_change;
 mod round_robin;
 mod tick_accounting;
 
@@ -104,16 +105,29 @@ fn initial_policy_and_affinity(cpu_count: usize) {
     let worker = Builder::new()
         .policy(policy)
         .affinity(AxCpuMask::one_shot(1))
-        .spawn(|| {
+        .spawn(move || {
             let cpu = this_cpu_id();
             let current = current_thread_handle().unwrap();
-            (cpu, current.base_policy(), current.affinity().unwrap())
+            assert_eq!(current.base_policy(), policy);
+            // Include a value that would truncate to a valid priority as u8.
+            for invalid in [0, 100, 257] {
+                assert!(matches!(
+                    ax_std::thread::set_current_priority(invalid),
+                    Err(StdError::Api(ApiError::InvalidInput))
+                ));
+                assert_eq!(current.base_policy(), policy);
+            }
+            ax_std::thread::set_current_priority(99).unwrap();
+            let raised =
+                SchedulePolicy::round_robin_with_quantum(RtPriority::new(99).unwrap(), 7_000_000)
+                    .unwrap();
+            assert_eq!(current.base_policy(), raised);
+            ax_std::thread::set_current_priority(99).unwrap();
+            assert_eq!(current.base_policy(), raised);
+            (cpu, current.affinity().unwrap())
         })
         .unwrap();
-    assert_eq!(
-        worker.join().unwrap(),
-        (1, policy, single_cpu(cpu_count, 1))
-    );
+    assert_eq!(worker.join().unwrap(), (1, single_cpu(cpu_count, 1)));
 }
 
 fn higher_priority_wake_preempts_current() {
@@ -146,7 +160,7 @@ fn higher_priority_wake_preempts_current() {
     let current = current_thread_id().expect("RT controller must have a thread identity");
     let handle = ThreadHandle::lookup(current).expect("RT controller must have a thread handle");
     let saved_policy = handle.base_policy();
-    let fifo = SchedulePolicy::fifo(RtPriority::new(10).expect("priority 10 must be valid"));
+    let fifo = SchedulePolicy::fifo(RtPriority::new(90).expect("priority 90 must be valid"));
     ax_std::thread::set_current_policy(fifo).expect("RT controller must enter FIFO policy");
     assert_eq!(handle.base_policy(), fifo);
 
@@ -155,6 +169,12 @@ fn higher_priority_wake_preempts_current() {
         Err(ax_std::os::arceos::api::ApiError::OperationNotSupported)
     ));
     assert_eq!(handle.base_policy(), fifo);
+    // Drop below the sleeping FIFO-80 worker without changing scheduling class.
+    api::ax_set_current_priority(10).expect("lower the FIFO controller priority");
+    assert_eq!(
+        handle.base_policy(),
+        SchedulePolicy::fifo(RtPriority::new(10).unwrap())
+    );
     WAKE_GO.store(true, Ordering::Release);
     wait_until(
         || api::ax_wait_queue_wake(&WAKE_WAIT, 1) == 1,
@@ -371,6 +391,7 @@ pub fn run() -> crate::TestResult {
         "task-rt-policy requires at least three CPUs"
     );
     initial_policy_and_affinity(cpu_count);
+    priority_change::run(cpu_count);
     tick_accounting::run(cpu_count);
     higher_priority_wake_preempts_current();
     preempted_rt_donor_is_pushed_to_a_lower_priority_cpu(cpu_count);

@@ -7,6 +7,17 @@ use ax_api::task as api;
 pub use ax_api::task::{AxCpuMask, RtPriority, SchedulePolicy};
 pub use multi::*;
 
+/// Changes the current thread's base priority without switching policies.
+///
+/// For FIFO and RoundRobin, higher values in `1..=99` take precedence.
+/// For Fair, the value is a nice level in `-20..=19` (lower is more urgent).
+/// A priority change can cause the calling thread to be preempted.
+///
+/// See [`ax_api::task::ax_set_current_priority`] for context and error semantics.
+pub fn set_current_priority(prio: isize) -> crate::StdResult {
+    Ok(api::ax_set_current_priority(prio)?)
+}
+
 /// Sets the scheduling policy and parameters of the current thread.
 ///
 /// See [`ax_api::task::ax_set_current_policy`] for context and error semantics.

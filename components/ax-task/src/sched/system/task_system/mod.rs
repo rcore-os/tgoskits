@@ -125,13 +125,18 @@ struct UnpublishedThreadGuard<'system> {
     spec: Option<ThreadSpec>,
 }
 
+/// Keep the actual RT node even if the PI donor or FIFO/RR mode changes.
+fn same_rt_priority(old: SchedulePolicy, new: SchedulePolicy) -> bool {
+    old.rt_priority().is_some() && old.rt_priority() == new.rt_priority()
+}
+
 fn apply_pi_schedule_update(
     sched: &mut ThreadSchedState,
-    mut active: ActiveSchedulingState,
+    active: &mut ActiveSchedulingState,
     update: PiScheduleUpdate,
     owner_now_ns: u64,
     fair_placement: Option<FairPolicyPlacement>,
-) -> Result<ActiveSchedulingState, TaskError> {
+) -> Result<(), TaskError> {
     if update.generation != sched.policy.dispatch_generation {
         return Err(TaskError::InvalidPiState);
     }
@@ -227,7 +232,7 @@ fn apply_pi_schedule_update(
     sched.pi.donor = donor;
     sched.pi.deadline_donor = deadline_donor;
     sched.pi.deadline_donor_core = deadline_donor_core;
-    Ok(active)
+    Ok(())
 }
 
 fn pi_reuses_base_entity(base: SchedulePolicy, effective: SchedulePolicy) -> bool {

@@ -6,7 +6,7 @@ use crate::{
     sched::policy::SchedulePolicy,
     thread::{
         current::{current_thread_id, set_current_thread_affinity, validate_blocking_context},
-        error::TaskError,
+        error::{SetPriorityError, TaskError},
         spec::CpuSet,
     },
 };
@@ -23,6 +23,20 @@ impl ThreadHandle {
         let thread = self.id();
         validate_task_context()?;
         runtime_task_system()?.set_thread_policy(thread, policy)
+    }
+
+    /// Updates the base priority without replacing the scheduling class.
+    ///
+    /// The scheduler interprets the value under the policy writer lock, even
+    /// during PI. Fair uses nice (-20..=19), FIFO and RR use RT priority (1..=99).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SetPriorityError`] for an invalid value, an unsupported class
+    /// or a context or scheduler failure as in [`Self::set_policy`].
+    pub fn set_priority(&self, priority: isize) -> Result<(), SetPriorityError> {
+        validate_task_context()?;
+        runtime_task_system()?.set_thread_priority(self.id(), priority)
     }
 
     /// Returns a copy of a thread's CPU affinity.

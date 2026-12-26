@@ -253,6 +253,7 @@ pub fn run() -> crate::TestResult {
     ownerless_lock_rekey_wakes_new_top();
 
     let mutex = Arc::new(Mutex::new(()));
+    let donated_policy = SchedulePolicy::fifo(RtPriority::new(80).expect("priority 80 is valid"));
     let owner_locked = Arc::new(AtomicBool::new(false));
     let owner_identity = Arc::new(AtomicU64::new(0));
     let release_owner = Arc::new(AtomicBool::new(false));
@@ -263,19 +264,24 @@ pub fn run() -> crate::TestResult {
         let release_owner = Arc::clone(&release_owner);
         thread::spawn(move || {
             pin_current_to_cpu(0);
-            let current = current_thread_id().expect("PI owner must have a thread identity");
-            ax_std::os::arceos::task::thread::ThreadHandle::lookup(current)
-                .and_then(|thread| {
-                    thread.set_policy(SchedulePolicy::fair(Nice::ZERO, FairMode::Idle))
-                })
+            let owner = ax_std::os::arceos::task::thread::current::current_thread_handle().unwrap();
+            owner
+                .set_policy(SchedulePolicy::fair(Nice::ZERO, FairMode::Idle))
                 .expect("PI owner must enter the idle Fair class");
             let guard = mutex.lock();
-            owner_identity.store(current.as_u64(), Ordering::Relaxed);
+            owner_identity.store(owner.id().as_u64(), Ordering::Relaxed);
             owner_locked.store(true, Ordering::Release);
             while !release_owner.load(Ordering::Acquire) {
                 core::hint::spin_loop();
             }
+            // The FIFO waiter has donated priority. A negative nice value
+            // must still target the owner's underlying Fair policy.
+            ax_std::thread::set_current_priority(-5).unwrap();
+            let updated = SchedulePolicy::fair(Nice::new(-5).unwrap(), FairMode::Idle);
+            assert_eq!(owner.base_policy(), updated);
+            assert_eq!(owner.effective_policy(), donated_policy);
             drop(guard);
+            assert_eq!(owner.effective_policy(), updated);
         })
     };
     wait_until(
@@ -324,11 +330,7 @@ pub fn run() -> crate::TestResult {
             pin_current_to_cpu(1);
             let current = current_thread_id().expect("PI waiter must have a thread identity");
             ax_std::os::arceos::task::thread::ThreadHandle::lookup(current)
-                .and_then(|thread| {
-                    thread.set_policy(SchedulePolicy::fifo(
-                        RtPriority::new(80).expect("priority 80 must be valid"),
-                    ))
-                })
+                .and_then(|thread| thread.set_policy(donated_policy))
                 .expect("PI waiter must enter FIFO policy");
             started.store(true, Ordering::Release);
             drop(mutex.lock());
@@ -340,7 +342,6 @@ pub fn run() -> crate::TestResult {
         || waiter_started.load(Ordering::Acquire),
         "PI waiter did not start",
     );
-    let donated_policy = SchedulePolicy::fifo(RtPriority::new(80).expect("priority 80 is valid"));
     wait_until(
         || {
             ax_std::os::arceos::task::thread::ThreadHandle::lookup(owner_id)

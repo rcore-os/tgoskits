@@ -540,6 +540,35 @@ impl RunQueue {
             .map(|thread| (thread.policy, thread.entity))
     }
 
+    /// Keep both intrusive links and the arrival sequence intact. The current
+    /// dispatch borrows this same node but caches its exemption and publication.
+    pub(crate) fn update_linked_rt<R>(
+        &mut self,
+        id: ThreadId,
+        update: impl FnOnce(&mut ActiveSchedulingState) -> (R, bool),
+    ) -> R {
+        let Some(QueueMembershipClass::Realtime(key)) = self.membership_class(id) else {
+            panic!("in-place RT update requires RT membership");
+        };
+        let task = self
+            .rt
+            .get_mut(key)
+            .expect("RT membership must retain its node");
+        let priority = task.policy().rt_priority();
+        let (result, exempt) = update(&mut task.active);
+        assert_eq!(priority, task.policy().rt_priority());
+        task.remote_publication = CurrentRemotePublication::task(task.policy(), &task.metadata);
+        self.rt.set_exempt(key, exempt);
+        if self.linked_current() == Some(id) {
+            let linked = LinkedRqTaskRef::from(self.rt.get(key).unwrap());
+            self.current_mut()
+                .unwrap()
+                .install_reclassified_linked(linked);
+        }
+        self.mark_publication_dirty();
+        result
+    }
+
     /// Installs a newly applied RT/DL policy as the physically linked current.
     pub(crate) fn link_running(
         &mut self,

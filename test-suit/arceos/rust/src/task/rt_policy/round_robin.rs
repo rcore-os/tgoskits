@@ -120,6 +120,8 @@ pub(super) fn run() -> crate::TestResult {
     creation_quantum_switches(tick_ns, tick_ns / 2, 1, cpu_count)?;
     creation_quantum_switches(tick_ns, 2 * tick_ns + tick_ns / 2, 3, cpu_count)?;
     running_quantum_replacement(tick_ns, cpu_count)?;
+    priority_change_preserves_slice(tick_ns, cpu_count, false);
+    priority_change_preserves_slice(tick_ns, cpu_count, true);
     Ok(())
 }
 
@@ -419,6 +421,89 @@ fn running_quantum_replacement(tick_ns: u64, cpu_count: usize) -> crate::TestRes
         return Err("running RR set_policy did not start a full configured quantum");
     }
     Ok(())
+}
+
+/// The first switch to a same-priority peer must occur at the original
+/// tick boundary. Under PI the peer is already a peer before the change.
+fn priority_change_preserves_slice(tick_ns: u64, cpu_count: usize, inherit: bool) {
+    use ax_std::os::arceos::{sync::Mutex, thread::builder};
+
+    let quantum = 20 * tick_ns;
+    let rr = move |p| SchedulePolicy::round_robin_with_quantum(rr_priority(p), quantum).unwrap();
+    let accounting = Arc::new(SchedulerTickCpuTime::new());
+    CREATION_LATCHED_NS.store(u64::MAX, Ordering::Release);
+    static COMMITS: AtomicU64 = AtomicU64::new(0);
+    COMMITS.store(0, Ordering::Relaxed);
+    // SAFETY: the callback ignores the extension data and only increments a
+    // static counter. Each leader exits before the next case uses the counter.
+    let extension = unsafe {
+        accounting_extension(Arc::clone(&accounting)).with_running_policy_applied_hook(
+            |_, _, _, _| {
+                COMMITS.fetch_add(1, Ordering::Relaxed);
+            },
+        )
+    };
+    let leader = builder("rr-priority".into())
+        .affinity(super::single_cpu(cpu_count, 1))
+        .policy(rr(if inherit { 20 } else { 60 }))
+        .extension(extension)
+        .spawn(move || {
+            let current = super::current_thread_handle().unwrap();
+            let mutex = Arc::new(Mutex::new(()));
+            let guard = mutex.lock();
+            let donor = inherit.then(|| {
+                let mutex = Arc::clone(&mutex);
+                let waiter = builder("rr-donor".into())
+                    .affinity(super::single_cpu(cpu_count, 1))
+                    .policy(SchedulePolicy::fifo(rr_priority(50)))
+                    .spawn(move || drop(mutex.lock()))
+                    .unwrap();
+                assert!(super::wait_for_preemption(
+                    || current.effective_policy() == rr(50)
+                ));
+                waiter
+            });
+            let peer = builder("rr-priority-peer".into())
+                .affinity(super::single_cpu(cpu_count, 1))
+                .policy(rr(50))
+                .extension(creation_peer_extension(Arc::clone(&accounting)))
+                .spawn(|| {})
+                .unwrap();
+
+            assert!(super::wait_for_preemption(|| accounting
+                .snapshot()
+                .system_ns()
+                >= 5 * tick_ns));
+            let priority = if inherit { 30 } else { 50 };
+            {
+                let _irq = PreemptIrqSaveGuard::new();
+                assert!(accounting.snapshot().system_ns() < quantum);
+                ax_std::thread::set_current_priority(priority).unwrap();
+                ax_std::thread::set_current_priority(priority).unwrap();
+                current.set_policy(current.base_policy()).unwrap();
+                assert_eq!(COMMITS.load(Ordering::Relaxed), 1);
+                assert_eq!(current.effective_policy(), rr(50));
+            }
+            assert!(super::wait_for_preemption(|| CREATION_LATCHED_NS
+                .load(Ordering::Acquire)
+                != u64::MAX));
+            assert_eq!(CREATION_LATCHED_NS.load(Ordering::Acquire), quantum);
+            peer.join().unwrap();
+            if inherit {
+                current.set_priority(70).unwrap();
+                assert_eq!(current.effective_policy(), rr(70));
+                current.set_priority(30).unwrap();
+                assert_eq!(current.effective_policy(), rr(50));
+            }
+            drop(guard);
+            if let Some(waiter) = donor {
+                waiter.join().unwrap();
+                assert_eq!(current.effective_policy(), rr(30));
+            }
+        })
+        .unwrap();
+    leader.join().unwrap();
+    println!("RR priority change: inherited={inherit} first_peer_ns={quantum}");
 }
 
 fn accounting_extension(accounting: Arc<SchedulerTickCpuTime>) -> ThreadExtension {

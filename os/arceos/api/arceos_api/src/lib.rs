@@ -138,7 +138,16 @@ pub mod task {
         /// argument of [`ax_exit`]).
         #[track_caller]
         pub fn ax_wait_for_exit(task: AxTaskHandle) -> i32;
-        /// Sets the priority of the current task.
+        /// Changes the current task's base priority in task context.
+        ///
+        /// Fair takes a nice value (`-20..=19`, lower is more urgent). FIFO and
+        /// RoundRobin take a real-time priority (`1..=99`, higher is more urgent).
+        /// Fair mode and the configured RoundRobin quantum are preserved.
+        /// Priority inheritance can keep the effective priority elevated.
+        ///
+        /// Out-of-range values return `InvalidInput`. Deadline and KernelStop
+        /// return `OperationNotSupported`. The base policy is read and updated
+        /// in the same scheduler transaction. Scheduler errors propagate.
         pub fn ax_set_current_priority(prio: isize) -> crate::ApiResult;
         /// Sets the scheduling policy and parameters of the current task.
         ///

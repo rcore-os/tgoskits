@@ -37,6 +37,71 @@ impl TaskSystem {
             }
             _ => None,
         };
+        // Resolve before unlinking either current or queued RT work. Only a
+        // Deadline base needs its newly activated server to compute urgency.
+        let base = sched.policy.requested_policy();
+        let resolve = |urgency, dispatch_generation| {
+            self.resolved_pi_schedule_update(base, urgency, donor.as_ref(), dispatch_generation)
+                .unwrap_or_else(|_| {
+                    task_runtime::fatal_invariant(0x5251_1206, core.id().as_u64() as usize)
+                })
+        };
+        let old = core.effective_policy_snapshot();
+        let prepared = (rq_state.is_runnable()
+            && old.rt_priority().is_some()
+            && !matches!(base, SchedulePolicy::Deadline(_)))
+        .then(|| {
+            resolve(
+                base.scheduling_urgency(),
+                sched.policy.dispatch_generation + 1,
+            )
+        });
+        let keep_position = prepared
+            .as_ref()
+            .is_some_and(|update| same_rt_priority(old, update.policy));
+        let apply = |sched: &mut ThreadSchedState, active: &mut ActiveSchedulingState| {
+            let commit = self
+                .apply_policy_generation_locked(
+                    sched,
+                    active,
+                    generation,
+                    owner_now_ns,
+                    fair_placement,
+                    PolicyApplication::from_rq_state(rq_state, owner_now_ns),
+                )
+                .unwrap_or_else(|_| {
+                    task_runtime::fatal_invariant(0x5251_1203, core.id().as_u64() as usize)
+                })
+                .unwrap_or_else(|| {
+                    task_runtime::fatal_invariant(0x5251_1204, core.id().as_u64() as usize)
+                });
+            let pi_update = prepared.unwrap_or_else(|| {
+                resolve(
+                    active.base_entity().scheduling_urgency(base),
+                    sched.policy.dispatch_generation,
+                )
+            });
+            apply_pi_schedule_update(sched, active, pi_update, owner_now_ns, fair_placement)
+                .unwrap_or_else(|_| {
+                    task_runtime::fatal_invariant(0x5251_1207, core.id().as_u64() as usize)
+                });
+            commit
+        };
+        if keep_position {
+            let (commit, reschedule) = transaction.update_linked_rt(core.id(), |active| {
+                let commit = apply(sched, active);
+                core.publish_base_policy(sched.policy.base);
+                core.publish_effective_schedule(active.policy(), active.entity());
+                (commit, sched.is_pi_boosted_rt_owner_for(active.policy()))
+            });
+            transaction.commit();
+            return Ok(OwnerPolicyApply {
+                commit,
+                reschedule,
+                scheduler_deadline_refresh_required: false,
+                rt_period_started: false,
+            });
+        }
         let mut active = match rq_state {
             OwnerRqTaskState::Current => transaction.detach_current_schedule(core.id()),
             OwnerRqTaskState::Queued { outgoing } => {
@@ -52,36 +117,7 @@ impl TaskSystem {
             OwnerRqTaskState::Inactive => core.sched().take_active(sched),
         };
         Self::detach_owner_deadline_bandwidth_in_rq(core, sched, remote, &mut transaction);
-        let commit = self
-            .apply_policy_generation_locked(
-                sched,
-                &mut active,
-                generation,
-                owner_now_ns,
-                fair_placement,
-                PolicyApplication::from_rq_state(rq_state, owner_now_ns),
-            )
-            .unwrap_or_else(|_| {
-                task_runtime::fatal_invariant(0x5251_1203, core.id().as_u64() as usize)
-            })
-            .unwrap_or_else(|| {
-                task_runtime::fatal_invariant(0x5251_1204, core.id().as_u64() as usize)
-            });
-        let base_entity = active.base_entity().clone();
-        let pi_update = self
-            .resolved_pi_schedule_update(
-                sched.policy.base,
-                base_entity,
-                donor,
-                sched.policy.dispatch_generation,
-            )
-            .unwrap_or_else(|_| {
-                task_runtime::fatal_invariant(0x5251_1206, core.id().as_u64() as usize)
-            });
-        active = apply_pi_schedule_update(sched, active, pi_update, owner_now_ns, fair_placement)
-            .unwrap_or_else(|_| {
-                task_runtime::fatal_invariant(0x5251_1207, core.id().as_u64() as usize)
-            });
+        let commit = apply(sched, &mut active);
         let effective_policy = active.policy();
         let effective_entity = active.entity().clone();
         let enqueue = match rq_state {

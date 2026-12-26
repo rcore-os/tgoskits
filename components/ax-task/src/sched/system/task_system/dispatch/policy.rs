@@ -33,6 +33,14 @@ impl TaskSystem {
                     destination_virtual_time,
                 ))
             }
+            // A priority-only update keeps the partially consumed slice,
+            // including while PI uses the base entity. A new quantum resets it.
+            (
+                rr @ SchedulingEntity::RoundRobin { .. },
+                SchedulePolicy::RoundRobin { quantum_ns, .. },
+            ) if matches!(sched.policy.base, SchedulePolicy::RoundRobin { quantum_ns: old, .. } if old == quantum_ns) => {
+                rr
+            }
             _ => SchedulingEntity::new_with_deadline_server(
                 base_policy,
                 self.config.fair_slice_ns(),
