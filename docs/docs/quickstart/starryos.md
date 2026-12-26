@@ -131,8 +131,7 @@ cargo starry qemu
 
 ### 2.4 LoongArch64
 
-`qemu-loongarch64` 使用 LoongArch64 target，运行环境需要提供 `qemu-system-loongarch64`。
-
+`qemu-loongarch64` 使用 LoongArch64 target，运行环境需要提供标准 `qemu-system-loongarch64`；这与 Axvisor 需要专用 QEMU-LVZ 的路径不同。
 ```bash
 cargo starry defconfig qemu-loongarch64
 cargo starry qemu
@@ -203,8 +202,8 @@ cargo starry defconfig ls2k1000
 cargo starry build
 ```
 
-也可以不修改默认配置，直接选择内置构建预设：
 
+也可以不修改默认配置，直接通过 `--preset` 选择内置构建预设：
 ```bash
 cargo starry build \
   --preset ls2k1000
@@ -237,7 +236,7 @@ setenv loadaddr 0x9000000098000000
 setenv fdt_addr 0x900000000a000000
 ```
 
-可以一次性保存下面的启动脚本：
+在 U-Boot 命令行中，可以一次性保存下面的启动脚本：
 
 ```console
 setenv starry_fdt_addr 'fdt addr ${fdtcontroladdr}'
@@ -280,7 +279,7 @@ cargo xtask starry app board -t benchmark/block-rw-bench \
   --board-config board-jl-lsgd2k10.toml -b JL-LSGD2K10
 ```
 
-启动用例必须输出 `STARRY_JL_LSGD2K10_BOOT_OK`，写测必须输出 `JL_LSGD2K10_BLOCK_RW_BENCH_PASSED`。LS2K1000 AHCI 没有 polling fallback，因此后一个标志同时覆盖真实 LIOINTC 中断链。写测结束后再次正常启动 Linux并检查 ext4；若发现损坏，应保存串口日志、释放板卡租约并停止验证，不得把 OrangePi-5-Plus 专用的 U-Boot `fsckfix` 流程套到 JL-LSGD2K10。
+启动用例必须输出 `STARRY_JL_LSGD2K10_BOOT_OK`，写测必须输出 `JL_LSGD2K10_BLOCK_RW_BENCH_PASSED`。LS2K1000 AHCI 没有 polling fallback，因此后一个标志同时覆盖真实 LIOINTC 中断链。写测结束后再次正常启动 Linux，并检查 ext4；若发现损坏，应保存串口日志、释放板卡租约并停止验证，不得把 OrangePi-5-Plus 专用的 U-Boot `fsckfix` 流程套到 JL-LSGD2K10。
 
 若静态 musl 程序在 `__malloc_allzerop` 内访问低地址失败，不应在 axstd 或应用中
 补同名接口。该符号是 musl mallocng 的内部实现；应先用同一 ELF 对照 QEMU、板端
