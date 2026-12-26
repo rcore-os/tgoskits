@@ -86,18 +86,19 @@ fn check_console_tables(address: usize, pages: &Range<usize>) -> Option<()> {
     Some(())
 }
 
+// ACPI 1.0 stops immediately before the extended Length field.
+const LEGACY_RSDP_LEN: usize = offset_of!(Rsdp, length);
+
 /// # Safety
 /// `pointer` must map the firmware RSDP at `address` for the extent required
 /// by its revision, except for any overlap with the excluded `pages`.
 unsafe fn read_rsdp(pointer: NonNull<u8>, address: usize, pages: &Range<usize>) -> Option<Rsdp> {
-    // ACPI 1.0 stops immediately before the extended Length field.
-    const LEGACY_LEN: usize = offset_of!(Rsdp, length);
-    let legacy_end = address.checked_add(LEGACY_LEN)?;
+    let legacy_end = address.checked_add(LEGACY_RSDP_LEN)?;
     if address == 0 || crate::mem::overlaps(pages, &(address..legacy_end)) {
         return None;
     }
     // SAFETY: this part exists for every RSDP revision and is outside the UART pages.
-    let legacy = unsafe { pointer.cast::<[u8; LEGACY_LEN]>().as_ref() };
+    let legacy = unsafe { pointer.cast::<[u8; LEGACY_RSDP_LEN]>().as_ref() };
     if legacy[offset_of!(Rsdp, revision)] > 1 {
         let end = address.checked_add(size_of::<Rsdp>())?;
         if crate::mem::overlaps(pages, &(legacy_end..end)) {
@@ -108,7 +109,7 @@ unsafe fn read_rsdp(pointer: NonNull<u8>, address: usize, pages: &Range<usize>) 
         return Some(unsafe { pointer.cast::<Rsdp>().as_ptr().read_unaligned() });
     }
     let mut bytes = [0; size_of::<Rsdp>()];
-    bytes[..LEGACY_LEN].copy_from_slice(legacy);
+    bytes[..LEGACY_RSDP_LEN].copy_from_slice(legacy);
     // SAFETY: Rsdp is packed and all its fields accept every bit pattern.
     Some(unsafe { bytes.as_ptr().cast::<Rsdp>().read_unaligned() })
 }
@@ -135,16 +136,17 @@ pub(crate) unsafe fn validate_warm_acpi(
     if rsdp.revision() != 2 || rsdp.length() as usize != size_of::<Rsdp>() {
         return None;
     }
+    // SAFETY: the full descriptor was checked above and remains mapped and
+    // immutable under the warm boot contract.
+    let bytes = unsafe { pointer.cast::<[u8; size_of::<Rsdp>()]>().as_ref() };
+    // `acpi` only sums the 36-byte extended descriptor for revision 2, while
+    // ACPI 6.5 Table 5.3 also requires the 20-byte legacy prefix sum to be zero.
+    valid_checksum(&bytes[..LEGACY_RSDP_LEN])?;
     match rsdp.validate() {
         Ok(()) => {}
-        // The library checks the signature first, but returns on invalid
+        // The library checks the signature first, then returns on invalid
         // OEM text before checking the full ACPI 2.0 descriptor checksum.
-        Err(AcpiError::RsdpInvalidOemId) => {
-            // SAFETY: the full descriptor was checked above and remains
-            // mapped and immutable under the warm boot contract.
-            let bytes = unsafe { pointer.cast::<[u8; size_of::<Rsdp>()]>().as_ref() };
-            valid_checksum(bytes)?;
-        }
+        Err(AcpiError::RsdpInvalidOemId) => valid_checksum(bytes)?,
         Err(_) => return None,
     }
     let xsdt = rsdp.xsdt_address() as usize;
@@ -332,35 +334,48 @@ mod tests {
         rsdp[8] = checksum(&rsdp[..20]);
         rsdp[32] = checksum(&rsdp);
 
-        let rsdp_address = rsdp.as_ptr() as usize;
-        let xsdt_address = xsdt.as_ptr() as usize;
         let rsdp_len = rsdp.len();
-        let reserved = move |xsdt_len: usize| {
-            move |start: usize, len: usize| {
+        let check_warm_acpi = |rsdp: &[u8; 36], xsdt: &[u8; 44], xsdt_len: usize| {
+            let rsdp_address = rsdp.as_ptr() as usize;
+            let xsdt_address = xsdt.as_ptr() as usize;
+            let reserved = move |start: usize, len: usize| {
                 (start == rsdp_address && len <= rsdp_len)
                     || (start == xsdt_address && len <= xsdt_len)
-            }
+            };
+            // SAFETY: the stack fixtures back the complete tables, `reserved`
+            // limits access to their extents, and phys_to_virt is identity
+            // before relocation in host tests.
+            unsafe { validate_warm_acpi(rsdp_address, reserved) }
         };
-        // SAFETY: the stack fixtures back the complete tables, `reserved`
-        // limits access to their extents, and phys_to_virt is identity before
-        // relocation in host tests.
-        assert!(unsafe { validate_warm_acpi(rsdp_address, reserved(xsdt.len())) }.is_some());
-        // SAFETY: the same fixtures, with the XSDT covered short by one byte.
-        assert!(unsafe { validate_warm_acpi(rsdp_address, reserved(xsdt.len() - 1)) }.is_none());
+        let assert_rejects_broken_prefix_checksum = |rsdp: &mut [u8; 36], xsdt: &[u8; 44]| {
+            let saved = (rsdp[8], rsdp[32]);
+            rsdp[8] = rsdp[8].wrapping_add(1);
+            rsdp[32] = 0;
+            rsdp[32] = checksum(rsdp);
+            assert!(valid_checksum(rsdp).is_some());
+            assert!(valid_checksum(&rsdp[..LEGACY_RSDP_LEN]).is_none());
+            assert!(check_warm_acpi(rsdp, xsdt, xsdt.len()).is_none());
+            (rsdp[8], rsdp[32]) = saved;
+        };
+
+        assert!(check_warm_acpi(&rsdp, &xsdt, xsdt.len()).is_some());
+        assert_rejects_broken_prefix_checksum(&mut rsdp, &xsdt);
+        assert!(check_warm_acpi(&rsdp, &xsdt, xsdt.len() - 1).is_none());
         // The OEM field need not be UTF-8. Repair the legacy checksum so
         // the full descriptor still has the same byte sum.
         rsdp[9] = 0xff;
         rsdp[8] = 0;
-        rsdp[8] = checksum(&rsdp[..20]);
-        // SAFETY: both complete tables remain backed by the stack fixtures.
-        assert!(unsafe { validate_warm_acpi(rsdp_address, reserved(xsdt.len())) }.is_some());
+        rsdp[8] = checksum(&rsdp[..LEGACY_RSDP_LEN]);
+        assert!(check_warm_acpi(&rsdp, &xsdt, xsdt.len()).is_some());
+        assert_rejects_broken_prefix_checksum(&mut rsdp, &xsdt);
         rsdp[32] ^= 1;
-        // SAFETY: only the extended checksum was corrupted.
-        assert!(unsafe { validate_warm_acpi(rsdp_address, reserved(xsdt.len())) }.is_none());
+        assert!(check_warm_acpi(&rsdp, &xsdt, xsdt.len()).is_none());
         rsdp[32] ^= 1;
 
         xsdt[9] ^= 1;
-        // SAFETY: the same fixtures, with the XSDT checksum corrupted.
-        assert!(unsafe { validate_warm_acpi(rsdp_address, reserved(xsdt.len())) }.is_none());
+        rsdp[24..32].copy_from_slice(&(xsdt.as_ptr() as u64).to_le_bytes());
+        rsdp[32] = 0;
+        rsdp[32] = checksum(&rsdp);
+        assert!(check_warm_acpi(&rsdp, &xsdt, xsdt.len()).is_none());
     }
 }
