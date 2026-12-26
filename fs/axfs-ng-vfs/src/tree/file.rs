@@ -561,30 +561,39 @@ impl DirectRwFsFileOps for SeqObject {
             return Ok(0);
         }
         let mut state = self.state.lock();
-        if offset == 0 {
-            state.invalidated_err = None;
-        } else if let Some(err) = state.invalidated_err {
+        if offset != 0
+            && let Some(err) = state.invalidated_err
+        {
             return Err(err);
         }
 
         let needs_refresh = state.record.is_none() || offset == 0 || offset != state.read_pos;
         if needs_refresh {
             match self.ops.read_record() {
-                Ok(record) => state.record = Some(record),
+                Ok(record) => {
+                    state.record = Some(record);
+                    state.invalidated_err = None;
+                }
                 Err(err) => {
-                    state.record = None;
-                    state.read_pos = 0;
+                    if err != VfsError::Interrupted {
+                        state.record = None;
+                        state.read_pos = 0;
+                    }
                     return Err(err);
                 }
             }
         } else if let Some(validation) = state.record.as_ref().and_then(SeqRecord::validation)
             && let Err(err) = self.ops.validate_record(validation)
         {
+            if err == VfsError::Interrupted {
+                // Retryable interruption delivered no bytes: preserve the
+                // cached record and `read_pos` so retrying at the same offset
+                // re-validates and resumes the same snapshot without splicing.
+                return Err(err);
+            }
             state.record = None;
             state.read_pos = 0;
-            if err != VfsError::Interrupted {
-                state.invalidated_err = Some(err);
-            }
+            state.invalidated_err = Some(err);
             return Err(err);
         }
 

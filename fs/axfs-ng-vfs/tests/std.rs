@@ -2400,8 +2400,11 @@ fn seq_object_per_open_cache_discontinuous_refresh_and_auth() {
     struct DynamicSeqOps {
         version: Arc<AtomicUsize>,
         generations: Arc<AtomicUsize>,
+        validations: Arc<AtomicUsize>,
         allowed: Arc<AtomicBool>,
         context_epoch: Arc<AtomicUsize>,
+        interrupt_next_validate: Arc<AtomicBool>,
+        interrupt_next_read: Arc<AtomicBool>,
     }
 
     impl SeqFileOps for DynamicSeqOps {
@@ -2410,6 +2413,9 @@ fn seq_object_per_open_cache_discontinuous_refresh_and_auth() {
         }
 
         fn read_record(&self) -> VfsResult<SeqRecord> {
+            if self.interrupt_next_read.swap(false, Ordering::AcqRel) {
+                return Err(VfsError::Interrupted);
+            }
             if !self.allowed.load(Ordering::Acquire) {
                 return Err(VfsError::OperationNotPermitted);
             }
@@ -2426,6 +2432,10 @@ fn seq_object_per_open_cache_discontinuous_refresh_and_auth() {
         }
 
         fn validate_record(&self, validation: &(dyn Any + Send + Sync)) -> VfsResult<()> {
+            self.validations.fetch_add(1, Ordering::AcqRel);
+            if self.interrupt_next_validate.swap(false, Ordering::AcqRel) {
+                return Err(VfsError::Interrupted);
+            }
             if !self.allowed.load(Ordering::Acquire) {
                 return Err(VfsError::OperationNotPermitted);
             }
@@ -2441,13 +2451,19 @@ fn seq_object_per_open_cache_discontinuous_refresh_and_auth() {
 
     let version = Arc::new(AtomicUsize::new(0));
     let generations = Arc::new(AtomicUsize::new(0));
+    let validations = Arc::new(AtomicUsize::new(0));
     let allowed = Arc::new(AtomicBool::new(true));
     let context_epoch = Arc::new(AtomicUsize::new(1));
+    let interrupt_next_validate = Arc::new(AtomicBool::new(false));
+    let interrupt_next_read = Arc::new(AtomicBool::new(false));
     let template = SeqObject::new(DynamicSeqOps {
         version: version.clone(),
         generations: generations.clone(),
+        validations: validations.clone(),
         allowed: allowed.clone(),
         context_epoch: context_epoch.clone(),
+        interrupt_next_validate: interrupt_next_validate.clone(),
+        interrupt_next_read: interrupt_next_read.clone(),
     });
 
     // Two independent opens get isolated per-open state.
@@ -2551,4 +2567,65 @@ fn seq_object_per_open_cache_discontinuous_refresh_and_auth() {
     let n_fresh = fd4.read_at(&mut buf, 0).unwrap();
     assert_eq!(&buf[..n_fresh], b"beta-99999\n");
     assert_eq!(generations.load(Ordering::Acquire), 10);
+
+    // Retryable Interrupted during validate_record must preserve the cached record and
+    // read_pos so retrying at the same offset re-validates and serves the original tail
+    // without regenerating or splicing a newer record.
+    version.store(0, Ordering::Release);
+    let fd5 = template.open(OpenAccess::READ).unwrap().unwrap();
+    assert_eq!(fd5.read_at(&mut buf[..6], 0).unwrap(), 6);
+    assert_eq!(&buf[..6], b"alpha-");
+    assert_eq!(generations.load(Ordering::Acquire), 11);
+    version.store(1, Ordering::Release);
+    let val_before = validations.load(Ordering::Acquire);
+    interrupt_next_validate.store(true, Ordering::Release);
+    assert_eq!(fd5.read_at(&mut buf, 6), Err(VfsError::Interrupted));
+    assert_eq!(validations.load(Ordering::Acquire), val_before + 1);
+    assert_eq!(generations.load(Ordering::Acquire), 11);
+    // Retrying at offset 6 re-runs validation and delivers the cached version 0 tail.
+    let n_resumed = fd5.read_at(&mut buf, 6).unwrap();
+    assert_eq!(&buf[..n_resumed], b"12345\n");
+    assert_eq!(validations.load(Ordering::Acquire), val_before + 2);
+    assert_eq!(generations.load(Ordering::Acquire), 11);
+    assert_eq!(fd5.read_at(&mut buf, 12).unwrap(), 0);
+    assert_eq!(generations.load(Ordering::Acquire), 11);
+
+    // Interrupted followed by authorization revocation / context switch:
+    // the interrupted attempt preserves state, then the retry re-validates, fails with
+    // OperationNotPermitted, discards the record, rejects subsequent non-zero retries
+    // (even after an interrupted offset-0 attempt), and recovers cleanly at offset 0.
+    version.store(0, Ordering::Release);
+    let fd6 = template.open(OpenAccess::READ).unwrap().unwrap();
+    assert_eq!(fd6.read_at(&mut buf[..6], 0).unwrap(), 6);
+    assert_eq!(&buf[..6], b"alpha-");
+    assert_eq!(generations.load(Ordering::Acquire), 12);
+    version.store(1, Ordering::Release);
+    interrupt_next_validate.store(true, Ordering::Release);
+    assert_eq!(fd6.read_at(&mut buf, 6), Err(VfsError::Interrupted));
+    assert_eq!(generations.load(Ordering::Acquire), 12);
+    // Revoke access before retry: retry re-validates, rejects, and invalidates the record.
+    allowed.store(false, Ordering::Release);
+    assert_eq!(
+        fd6.read_at(&mut buf, 6),
+        Err(VfsError::OperationNotPermitted)
+    );
+    assert_eq!(generations.load(Ordering::Acquire), 12);
+    // Even after restoring access, non-zero offset stays rejected (no splicing).
+    allowed.store(true, Ordering::Release);
+    assert_eq!(
+        fd6.read_at(&mut buf, 6),
+        Err(VfsError::OperationNotPermitted)
+    );
+    // An interrupted offset-0 refresh must not clear invalidated_err for non-zero reads.
+    interrupt_next_read.store(true, Ordering::Release);
+    assert_eq!(fd6.read_at(&mut buf, 0), Err(VfsError::Interrupted));
+    assert_eq!(
+        fd6.read_at(&mut buf, 6),
+        Err(VfsError::OperationNotPermitted)
+    );
+    assert_eq!(generations.load(Ordering::Acquire), 12);
+    // Successful offset-0 read recovers with a fresh snapshot.
+    let n_recovered2 = fd6.read_at(&mut buf, 0).unwrap();
+    assert_eq!(&buf[..n_recovered2], b"beta-99999\n");
+    assert_eq!(generations.load(Ordering::Acquire), 13);
 }
