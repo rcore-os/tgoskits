@@ -8,6 +8,9 @@ const STATE_MASK: usize = 0b11;
 const STATE_IDLE: usize = 0;
 const STATE_SENDING: usize = 1;
 const STATE_ARMED: usize = 2;
+// A synchronous publisher coalesced behind a failed send must be able to
+// distinguish that failure from a claim by the target.
+const STATE_FAILED: usize = 3;
 const EPOCH_STEP: usize = STATE_MASK + 1;
 
 /// Result of publishing one physical IPI notification edge.
@@ -47,8 +50,9 @@ impl DeliveryEdge {
 
         loop {
             match observed & STATE_MASK {
-                STATE_IDLE => {
-                    let sending = observed | STATE_SENDING;
+                STATE_IDLE | STATE_FAILED => {
+                    let epoch = observed & !STATE_MASK;
+                    let sending = epoch | STATE_SENDING;
                     match state.compare_exchange_weak(
                         observed,
                         sending,
@@ -60,7 +64,7 @@ impl DeliveryEdge {
                                 Ok(()) => {
                                     let _ = state.compare_exchange(
                                         sending,
-                                        observed | STATE_ARMED,
+                                        epoch | STATE_ARMED,
                                         Ordering::Release,
                                         Ordering::Relaxed,
                                     );
@@ -69,7 +73,7 @@ impl DeliveryEdge {
                                 Err(error) => {
                                     let _ = state.compare_exchange(
                                         sending,
-                                        next_idle_epoch(observed),
+                                        next_idle_epoch(observed) | STATE_FAILED,
                                         Ordering::Release,
                                         Ordering::Relaxed,
                                     );
@@ -80,16 +84,24 @@ impl DeliveryEdge {
                         Err(actual) => observed = actual,
                     }
                 }
-                // Linux publishes the logical pending bit before its
-                // architecture IPI send and never waits behind another sender.
-                // Treat an in-flight controller operation as the same physical
-                // edge: this caller may be an IRQ which preempted that sender,
-                // so spinning here would prevent the owner from ever finishing.
-                STATE_SENDING => return Ok(IpiNotification::Coalesced),
-                STATE_ARMED => return Ok(IpiNotification::Coalesced),
+                // Publish before claim even when coalescing. If claim won the
+                // race, retry against the new epoch instead of losing the work.
+                STATE_SENDING | STATE_ARMED => match state.compare_exchange_weak(
+                    observed,
+                    observed,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return Ok(IpiNotification::Coalesced),
+                    Err(actual) => observed = actual,
+                },
                 _ => unreachable!("invalid IPI delivery edge state"),
             }
         }
+    }
+
+    pub(super) fn delivery_failed(&self) -> bool {
+        self.state.load(Ordering::Acquire) & STATE_MASK == STATE_FAILED
     }
 
     pub(crate) fn claim(&self) {

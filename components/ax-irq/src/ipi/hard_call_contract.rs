@@ -14,8 +14,9 @@ use std::{
 };
 
 use super::{
-    CpuEndpoint, IpiNotification, finish_hard_call,
+    CpuEndpoint, IpiNotification,
     hard_call::{HardCall, HardCallQueue},
+    submit_hard_call,
 };
 use crate::IrqError;
 
@@ -233,7 +234,8 @@ fn delivery_failure_cancels_a_published_stack_node_without_execution() {
     ));
     unsafe { queue.publish(call.as_ref()) };
 
-    assert!(queue.cancel_after_delivery_error(call.as_ref()));
+    // SAFETY: this is the request just enqueued on this queue.
+    assert!(unsafe { queue.cancel_after_delivery_error(call.as_ref()) });
     assert!(call.is_complete());
     assert_eq!(counter.load(Ordering::Relaxed), 0);
     assert_eq!(queue.drain(1).completed, 0);
@@ -265,14 +267,15 @@ fn failed_delivery_releases_its_caller_and_retries_the_coalesced_call() {
         let first = first.as_ref();
         scope.spawn(move || {
             // SAFETY: the owning test holds the pinned request through join.
-            unsafe { endpoint.hard_calls.publish(first) };
-            let result = finish_hard_call(endpoint, first, || {
-                endpoint.edge.notify(|| {
-                    first_sending.send(()).unwrap();
-                    fail_first_rx.recv().unwrap();
-                    Err(IrqError::Controller)
+            let result = unsafe {
+                submit_hard_call(endpoint, first, || {
+                    endpoint.edge.notify(|| {
+                        first_sending.send(()).unwrap();
+                        fail_first_rx.recv().unwrap();
+                        Err(IrqError::Controller)
+                    })
                 })
-            });
+            };
             first_finished.send(result).unwrap();
         });
         first_sending_rx.recv().unwrap();
@@ -280,18 +283,19 @@ fn failed_delivery_releases_its_caller_and_retries_the_coalesced_call() {
         let second = second.as_ref();
         let second_thread = scope.spawn(move || {
             // SAFETY: the owning test holds the pinned request through join.
-            unsafe { endpoint.hard_calls.publish(second) };
-            finish_hard_call(endpoint, second, || {
-                let result = endpoint.edge.notify(|| {
-                    retry_started.send(()).unwrap();
-                    complete_send_rx.recv().unwrap();
-                    Ok(())
-                });
-                if result == Ok(IpiNotification::Coalesced) {
-                    second_coalesced.send(()).unwrap();
-                }
-                result
-            })
+            unsafe {
+                submit_hard_call(endpoint, second, || {
+                    let result = endpoint.edge.notify(|| {
+                        retry_started.send(()).unwrap();
+                        complete_send_rx.recv().unwrap();
+                        Ok(())
+                    });
+                    if result == Ok(IpiNotification::Coalesced) {
+                        second_coalesced.send(()).unwrap();
+                    }
+                    result
+                })
+            }
         });
 
         let coalesced = second_coalesced_rx.recv_timeout(TIMEOUT);

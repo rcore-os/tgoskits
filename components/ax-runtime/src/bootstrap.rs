@@ -180,7 +180,12 @@ fn start_scheduler(cpu_id: usize, arg: usize) {
     {
         ax_irq::ipi::init();
         #[cfg(feature = "ipi")]
-        ax_irq::set_run_on_cpu_sync(crate::ipi_delivery::run_on_cpu_sync);
+        // SAFETY: only primary boot installs this provider. The IPI adapter
+        // completes the caller-owned hard call on its target CPU before it
+        // returns and leaves no deferred reference on error.
+        unsafe {
+            ax_irq::set_run_on_cpu_sync(crate::ipi_delivery::run_on_cpu_sync);
+        }
     }
     {
         info!("Initialize interrupt handlers...");

@@ -135,11 +135,13 @@ fn endpoint_delivery_ready(state: u8) -> Result<bool, u8> {
 /// ordering before calling this function. A delivery error does not consume or
 /// clear that owner state. [`IpiNotification::Coalesced`] means that a physical
 /// edge is already armed or its controller send is in flight, not that the
-/// caller's logical work has been drained. The in-flight case must remain
-/// wait-free because an IRQ may preempt the sender and publish more work for the
-/// same destination.
+/// caller's logical work has been drained. Publishers never wait for another
+/// CPU's in-flight controller operation.
 pub fn notify_cpu(cpu: CpuId) -> Result<IpiNotification, IrqError> {
     validate_target_cpu(cpu)?;
+    // An interrupt on the sending CPU may itself need a synchronous call
+    // to this destination. Do not let it preempt an unfinished send.
+    let _irq = ax_sync::IrqSaveGuard::new();
     endpoint(cpu)?.edge.notify(|| send_ipi_to_cpu(cpu, |_| {}))
 }
 
@@ -198,33 +200,53 @@ pub unsafe fn call_on_cpu(
     arg: *mut (),
 ) -> Result<(), IrqError> {
     validate_target_cpu(cpu)?;
-    if cpu.0 == this_cpu_id() {
-        unsafe { operation(arg) };
-        return Ok(());
+    {
+        let _guard = ax_sync::PreemptIrqSaveGuard::new();
+        if cpu.0 == this_cpu_id() {
+            // SAFETY: the caller supplies a hard-IRQ operation. The guard
+            // keeps this CPU current with local interrupts masked.
+            unsafe { operation(arg) };
+            return Ok(());
+        }
     }
 
     let call = pin!(HardCall::new(operation, arg));
     let endpoint = endpoint(cpu)?;
     // SAFETY: the request remains pinned on this stack and this function does
     // not return until the target or cancellation path marks it complete.
-    unsafe { endpoint.hard_calls.publish(call.as_ref()) };
-
-    finish_hard_call(endpoint, call.as_ref(), || notify_cpu(cpu))
+    unsafe { submit_hard_call(endpoint, call.as_ref(), || notify_cpu(cpu)) }
 }
 
-fn finish_hard_call(
+/// # Safety
+///
+/// The caller must provide a fresh pinned request whose argument remains
+/// valid for the target's hard-IRQ operation through this function's return.
+unsafe fn submit_hard_call(
     endpoint: &CpuEndpoint,
     call: Pin<&HardCall>,
-    notify: impl FnOnce() -> Result<IpiNotification, IrqError>,
+    mut notify: impl FnMut() -> Result<IpiNotification, IrqError>,
 ) -> Result<(), IrqError> {
-    if let Err(error) = notify()
-        && endpoint.hard_calls.cancel_after_delivery_error(call)
-    {
-        return Err(error);
+    // SAFETY: all return paths wait for completion or unlink this exact node.
+    unsafe { endpoint.hard_calls.publish(call) };
+    'send: loop {
+        if let Err(error) = notify() {
+            // SAFETY: this request was published once, on this endpoint.
+            return if unsafe { endpoint.hard_calls.cancel_after_delivery_error(call) } {
+                Err(error)
+            } else {
+                Ok(())
+            };
+        }
+        // A claim transfers responsibility to the target. Only a failed
+        // controller send permits a waiting publisher to rearm the edge.
+        while !call.is_complete() {
+            if endpoint.edge.delivery_failed() {
+                continue 'send;
+            }
+            core::hint::spin_loop();
+        }
+        return Ok(());
     }
-
-    call.wait();
-    Ok(())
 }
 
 /// Drains at most 64 caller-owned hard calls on the current CPU.

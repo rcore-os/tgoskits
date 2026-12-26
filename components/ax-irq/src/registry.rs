@@ -13,7 +13,7 @@ use irq_framework::{
 /// Raw synchronous cross-CPU call used by the IRQ registry.
 pub type RunOnCpuSync = unsafe fn(usize, unsafe fn(*mut ()), *mut ()) -> Result<(), IrqError>;
 
-static RUN_ON_CPU_SYNC: AtomicUsize = AtomicUsize::new(0);
+static RUN_ON_CPU_SYNC: OnceLock<RunOnCpuSync> = OnceLock::new();
 
 #[cfg(target_arch = "riscv64")]
 struct HostIrqReservations {
@@ -47,9 +47,35 @@ pub fn init_host_irq_reservations(
     }
 }
 
-/// Installs the runtime-provided synchronous cross-CPU call implementation.
-pub fn set_run_on_cpu_sync(run_on_cpu_sync: RunOnCpuSync) {
-    RUN_ON_CPU_SYNC.store(run_on_cpu_sync as usize, Ordering::Release);
+/// Installs the boot-lifetime synchronous cross-CPU call provider.
+///
+/// # Panics
+///
+/// Panics if a provider has already been installed.
+///
+/// # Safety
+///
+/// The provider must invoke the supplied thunk at most once on the specified
+/// CPU, with local IRQs masked. A successful return requires its completion.
+/// An error must leave no in-flight call, and the provider must retain neither
+/// the thunk nor its argument after returning.
+///
+/// ```compile_fail
+/// use ax_irq::{IrqError, set_run_on_cpu_sync};
+///
+/// unsafe fn unverified(_: usize, _: unsafe fn(*mut ()), _: *mut ()) -> Result<(), IrqError> {
+///     Ok(())
+/// }
+///
+/// set_run_on_cpu_sync(unverified);
+/// ```
+pub unsafe fn set_run_on_cpu_sync(run_on_cpu_sync: RunOnCpuSync) {
+    let mut installed = false;
+    RUN_ON_CPU_SYNC.call_once(|| {
+        installed = true;
+        run_on_cpu_sync
+    });
+    assert!(installed, "the IRQ cross-CPU call provider was already installed");
 }
 
 /// Runs a raw thunk synchronously on the requested CPU.
@@ -102,19 +128,20 @@ impl IrqOps for PlatIrqOps {
         f: unsafe fn(*mut ()),
         arg: *mut (),
     ) -> Result<(), IrqError> {
-        if cpu == self.current_cpu() {
-            unsafe { f(arg) };
-            Ok(())
-        } else {
-            let run_on_cpu_sync = RUN_ON_CPU_SYNC.load(Ordering::Acquire);
-            if run_on_cpu_sync == 0 {
-                return Err(IrqError::Unsupported);
+        {
+            let _guard = ax_sync::PreemptIrqSaveGuard::new();
+            if cpu == self.current_cpu() {
+                // SAFETY: the caller retains the argument and the guard keeps
+                // execution on the selected CPU with IRQs masked.
+                unsafe { f(arg) };
+                return Ok(());
             }
-            // SAFETY: installation stores only valid RunOnCpuSync addresses.
-            let run_on_cpu_sync =
-                unsafe { core::mem::transmute::<usize, RunOnCpuSync>(run_on_cpu_sync) };
-            unsafe { run_on_cpu_sync(cpu.0, f, arg) }
         }
+
+        let run_on_cpu_sync = RUN_ON_CPU_SYNC.get().ok_or(IrqError::Unsupported)?;
+        // SAFETY: the installed provider retains neither the operation nor
+        // its argument, which the caller keeps live until this return.
+        unsafe { run_on_cpu_sync(cpu.0, f, arg) }
     }
 
     fn set_enabled(&self, irq: IrqId, _cpu: Option<CpuId>, enabled: bool) -> Result<(), IrqError> {
@@ -341,27 +368,47 @@ pub fn is_cpu_online(cpu: usize) -> bool {
     cpu < usize::BITS as usize && (ONLINE_CPUS.load(Ordering::Acquire) & (1usize << cpu)) != 0
 }
 
-/// Dispatches actions registered in the dynamic IRQ framework on `cpu`.
+/// Dispatches actions with local IRQs masked on the caller's current CPU.
+///
+/// # Panics
+///
+/// Panics if `cpu` does not identify the caller's current CPU.
 pub fn dispatch_irq_on(irq: IrqId, cpu: CpuId, origin: IrqOrigin) -> IrqOutcome {
-    // SAFETY: IRQ dispatch runs with local interrupts disabled. The caller's
-    // explicit CPU identity and the installed current area must describe the
-    // same non-migrating owner for the complete action callback.
+    dispatch_current(irq, Some(cpu), origin, || {})
+}
+
+fn dispatch_current(
+    irq: IrqId,
+    expected_cpu: Option<CpuId>,
+    origin: IrqOrigin,
+    acknowledge_controller: impl FnOnce(),
+) -> IrqOutcome {
+    struct IrqContext<'a>(&'a AtomicU32);
+
+    impl Drop for IrqContext<'_> {
+        fn drop(&mut self) {
+            let previous = self.0.fetch_sub(1, Ordering::Relaxed);
+            assert_ne!(previous, 0, "IRQ action exit without a matching entry");
+        }
+    }
+
+    let _guard = ax_sync::PreemptIrqSaveGuard::new();
+    // SAFETY: the guard excludes migration for the complete callback and
+    // keeps local IRQs masked through controller acknowledgement.
     unsafe {
         ax_percpu::with_cpu_pin(|pin| {
-            assert_eq!(
-                ax_percpu::current_cpu_index(pin).as_usize(),
-                cpu.0,
-                "IRQ dispatch CPU must match the current CPU-local owner"
-            );
-            let depth =
-                IRQ_CONTEXT_DEPTH.with_current(pin, |depth| depth.fetch_add(1, Ordering::Relaxed));
-            assert_ne!(depth, u32::MAX, "IRQ action nesting overflow");
-            let outcome = registry().dispatch(irq, cpu, origin);
-            IRQ_CONTEXT_DEPTH.with_current(pin, |depth| {
-                let previous = depth.fetch_sub(1, Ordering::Relaxed);
-                assert_ne!(previous, 0, "IRQ action exit without a matching entry");
-            });
-            outcome
+            let cpu = CpuId(ax_percpu::current_cpu_index(pin).as_usize());
+            if let Some(expected_cpu) = expected_cpu {
+                assert_eq!(cpu, expected_cpu, "IRQ dispatch CPU must match the current CPU-local owner");
+            }
+            dispatch_with_controller_ack(acknowledge_controller, || {
+                IRQ_CONTEXT_DEPTH.with_current(pin, |depth| {
+                    let previous = depth.fetch_add(1, Ordering::Relaxed);
+                    assert_ne!(previous, u32::MAX, "IRQ action nesting overflow");
+                    let _context = IrqContext(depth);
+                    registry().dispatch(irq, cpu, origin)
+                })
+            })
         })
     }
     .expect("IRQ dispatch requires an installed current CPU-local area")
@@ -386,12 +433,12 @@ pub fn dispatch_ipi_irq_on(
     origin: IrqOrigin,
     acknowledge_controller: impl FnOnce(),
 ) -> IrqOutcome {
-    dispatch_with_controller_ack(acknowledge_controller, || dispatch_irq_on(irq, cpu, origin))
+    dispatch_current(irq, Some(cpu), origin, acknowledge_controller)
 }
 
-/// Dispatches actions registered in the dynamic IRQ framework.
+/// Dispatches actions on the current CPU with local IRQs masked.
 pub fn dispatch_irq(irq: IrqId, origin: IrqOrigin) -> IrqOutcome {
-    dispatch_irq_on(irq, PlatIrqOps.current_cpu(), origin)
+    dispatch_current(irq, None, origin, || {})
 }
 
 /// Tests one explicitly selected CPU's IRQ-action publication.
@@ -426,6 +473,7 @@ mod tests {
             TrapVector, send_ipi,
         },
     };
+    use ax_sync::interface::{CONTEXT_IRQSAVE, CONTEXT_PREEMPT_IRQSAVE, ContextState};
 
     use super::*;
 
@@ -433,15 +481,25 @@ mod tests {
     static FAIL_ENABLE: AtomicUsize = AtomicUsize::new(0);
     static FAIL_SEND_IPI: AtomicUsize = AtomicUsize::new(0);
 
+    std::thread_local! {
+        static IRQS_ENABLED: core::cell::Cell<bool> = const { core::cell::Cell::new(true) };
+    }
+
     struct TestContextOps;
 
     #[ax_crate_interface::impl_interface]
     impl ax_sync::interface::ContextOps for TestContextOps {
-        fn enter(_context: u8) -> ax_sync::interface::ContextState {
-            ax_sync::interface::ContextState::new(0, 0)
+        fn enter(context: u8) -> ContextState {
+            let irqs_enabled = matches!(context, CONTEXT_IRQSAVE | CONTEXT_PREEMPT_IRQSAVE)
+                && IRQS_ENABLED.replace(false);
+            ContextState::new(0, usize::from(irqs_enabled))
         }
 
-        fn exit(_context: u8, _state: ax_sync::interface::ContextState) {}
+        fn exit(context: u8, state: ContextState) {
+            if matches!(context, CONTEXT_IRQSAVE | CONTEXT_PREEMPT_IRQSAVE) {
+                IRQS_ENABLED.set(state.irq() != 0);
+            }
+        }
 
         fn irq_return_preempt_enter() -> usize {
             0
@@ -549,6 +607,7 @@ mod tests {
     fn checks_registration_without_enabling_the_line() {
         let irq = IrqId::new(IrqDomainId(0xff), HwIrq(1));
         let request = IrqRequest::new(|_| {
+            assert!(!IRQS_ENABLED.get());
             assert!(in_irq_context());
             IrqReturn::Handled
         })
@@ -561,7 +620,10 @@ mod tests {
         assert!(!irq_status(handle).unwrap().action_enabled);
         assert!(!in_irq_context());
         enable_irq(handle).unwrap();
+        assert!(IRQS_ENABLED.get());
         assert!(dispatch_irq_on(irq, CpuId(0), IrqOrigin::Kernel).handled);
+        assert!(dispatch_irq(irq, IrqOrigin::Kernel).handled);
+        assert!(IRQS_ENABLED.get());
         assert!(!in_irq_context());
 
         free_irq(handle).unwrap();

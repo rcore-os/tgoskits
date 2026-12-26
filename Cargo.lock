@@ -1219,6 +1219,7 @@ version = "0.7.0"
 dependencies = [
  "ax-crate-interface",
  "ax-lazyinit",
+ "ax-linked-list-r4l",
  "ax-percpu",
  "ax-plat",
  "ax-sync",

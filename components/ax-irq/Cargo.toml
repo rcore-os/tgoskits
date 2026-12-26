@@ -10,12 +10,13 @@ license.workspace = true
 [features]
 default = []
 smp = ["ax-percpu/smp", "ax-plat/smp"]
-ipi = ["dep:log"]
+ipi = ["dep:ax-linked-list-r4l", "dep:log"]
 host-test = ["ax-percpu/host-test", "ax-sync/host-test"]
 fault-injection = ["ipi"]
 
 [dependencies]
 ax-lazyinit.workspace = true
+ax-linked-list-r4l = { workspace = true, optional = true }
 ax-percpu.workspace = true
 ax-plat.workspace = true
 ax-sync.workspace = true
