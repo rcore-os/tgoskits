@@ -33,7 +33,7 @@
 | 场景 | 工作量 | 正式入口 |
 | --- | --- | --- |
 | [ivshmem](ivshmem/README.md) | Ubuntu 从既有 VirtIO 根盘启动，手动开始与 Zephyr 的四档共享内存往返测试 | `cargo xtask axvisor board`，由用例交互配置启动 |
-| [Orange Pi 5 Plus ivshmem 传输基准](../../../../benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/README.md) | Linux 发起、Zephyr 回显，四档各 100 次整块往返并全量核验 | `cargo xtask axvisor test board --board orangepi-5-plus-ivshmem-benchmark` |
+| [Orange Pi 5 Plus ivshmem 传输基准](../../../../benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/README.md) | Linux 发起、Zephyr 回显，四档各 100 次整块往返并全量核验 | `cargo xtask axvisor test board --board orangepi-5-plus --test-case ivshmem-benchmark` |
 | [task-switch](task-switch/README.md) | Zephyr 两个线程交替执行，10 组各 1 亿次切换 | 进入 Zephyr Shell 执行 `run_task_switch` |
 
 `task-switch` 通过 `ktest board` 启动专用板测程序，由测试程序设置宿主 vCPU 的 FIFO 策略，并提供人工 Shell 和自动执行入口。

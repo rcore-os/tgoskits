@@ -116,19 +116,35 @@ pub struct Ext4Error {
     context: Option<ErrorContext>,
 }
 
+#[cfg(feature = "verus")]
+verus! {
+    impl Ext4Error {
+        /// Verus view of the broad error category.
+        pub closed spec fn kind_spec(&self) -> Ext4ErrorKind {
+            self.kind
+        }
+    }
+}
+
 /// Convenience result type used by ext4 operations.
 pub type Ext4Result<T> = Result<T, Ext4Error>;
 
+#[cfg_attr(feature = "verus", verus_verify)]
 impl Ext4Error {
     /// Creates an error with the given kind and no contextual details.
-    #[cfg_attr(feature = "verus", verus_spec())]
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret => ensures ret.kind_spec() == kind)
+    )]
     pub const fn new(kind: Ext4ErrorKind) -> Self {
         Self {
             kind,
             context: None,
         }
     }
+}
 
+impl Ext4Error {
     /// Returns the broad error category.
     pub const fn kind(self) -> Ext4ErrorKind {
         self.kind

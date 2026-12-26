@@ -8513,6 +8513,8 @@ dependencies = [
  "uefi",
  "uefi-raw",
  "x86",
+ "yaxpeax-arch",
+ "yaxpeax-x86",
 ]
 
 [[package]]

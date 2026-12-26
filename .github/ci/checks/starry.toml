@@ -119,8 +119,9 @@ download_xtask_bin_artifact = false
 apk_region = ""
 resource_group = "orangepi-5-plus"
 timeout_minutes = 90
-command = "cargo xtask starry test board --board orangepi-5-plus"
+command = "cargo xtask starry test board --board orangepi-5-plus --test-case exec-cache,native-hardware-smoke,native-network-smoke,pwm-sysfs,rknpu-resources"
 
 [[check.suite]]
 kind = "starry-board"
 board = "orangepi-5-plus"
+cases = ["exec-cache", "native-hardware-smoke", "native-network-smoke", "pwm-sysfs", "rknpu-resources"]

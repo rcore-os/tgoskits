@@ -29,7 +29,7 @@ verus! {
 // ---------------------------------------------------------------------------
 
 pub open spec fn absolute_bn_raw(value: AbsoluteBN) -> nat {
-    value.raw_spec()
+    value.raw_spec() as nat
 }
 
 pub open spec fn absolute_bn_constructed(result: AbsoluteBN, raw: u64) -> bool {

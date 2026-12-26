@@ -35,11 +35,11 @@ sidebar_label: "容器发布"
 
 ### 2.1 base 镜像
 
-`container/Dockerfile` 基于 `ubuntu:24.04`，安装构建工具、用户态 QEMU、文件系统工具及交叉编译环境，并构建 `QEMU_VERSION` 指定的系统模拟器。Rust 工具链通过复制进镜像的 `rust-toolchain.toml` 准备，相关路径加入 `PATH`。
+`container/Dockerfile` 基于 `ubuntu:24.04`，安装构建工具、用户态 QEMU、文件系统工具及交叉编译环境，按成对指定的 `QEMU_VERSION` 与 `QEMU_SHA256` 校验并构建系统模拟器，并在 `/usr/local/lib/tgoskits/` 记录构建期安装收据（`qemu.version`、`qemu.source.sha256`、`qemu.sha256`）。Rust 工具链通过复制进镜像的 `rust-toolchain.toml` 准备，相关路径加入 `PATH`。
 
 镜像还准备 Node 24/npm 11、宿主 JDK 17、Go 1.26.3、Python pip、`mkimage/dtc`、`sfdisk`、`mtools`、LLD、Git LFS 和音视频工具。四种架构的 musl Rust target 与 `bpf-linker 0.13.0` 在构建时安装；HDL 工具版本复用 `setup-hdl-toolchain.sh` 的固定定义，Dockerfile 负责系统依赖。Go 的版本与校验和由 `container/install-go.sh` 维护，裸机应用准备也复用该入口。
 
-`container/check-env.sh` 在镜像构建末尾检查命令和版本，并交叉编译、运行四种架构的 C 与 Rust 程序。该检查不下载或安装软件，也可在镜像构建后断网重跑。`TGOSKITS_PREBUILT_CONTAINER=1` 标识已准备的宿主环境，供后续消费者将缺失工具视为镜像错误。
+`container/check-env.sh` 在镜像构建末尾先调用 `container/check-qemu.sh` 校验 QEMU 安装收据、实际 `PATH` 命中、四架构模拟器及 OpenSBI 固件摘要和版本输出，再检查其余命令版本并交叉编译、运行四种架构的 C 与 Rust 程序。默认模式只校验安装完整性，不限制版本是否进入热切换审查名单；需要热切换环境能力时显式执行 `bash /usr/local/lib/tgoskits/check-qemu.sh --require-warm-handoff`，要求版本、源码 `hw/nvram/fw_cfg.c` 摘要和 OpenSBI 固件同时命中 `container/check-qemu.sh` 内的 `WARM_HANDOFF_MATRIX`。该检查不下载或安装软件，也可在镜像构建后断网重跑。`TGOSKITS_PREBUILT_CONTAINER=1` 标识已准备的宿主环境，供后续消费者将缺失工具视为镜像错误。
 
 镜像名为 `ghcr.io/<repository>-container`，其中 repository 被转换为小写。主仓与 fork 使用各自的仓库命名空间，不把 fork 的镜像自动发布到主仓名下。
 

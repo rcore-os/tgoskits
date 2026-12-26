@@ -54,7 +54,7 @@ Zephyr 继续使用 TGOSImages 的标准构建入口：
 ## 构建与启动 AxVisor
 
 构建配置同时启用 `rockchip-sdhci` 和 `rockchip-dwmmc`，但当前只发布并验证 SD 板卡
-场景。板卡执行使用本目录的 `board-orangepi-5-plus-dualguest-robot.toml`。
+场景。板卡执行使用本目录的 `board-orangepi-5-plus.toml`。
 
 实际上传和启动由项目 CI 或部署环境的标准 board runner 完成。ostool 服务地址、端口和
 板卡租约属于运行环境配置，不写入仓库场景说明。启动前必须确认车轮架起且机械臂活动范围

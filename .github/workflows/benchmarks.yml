@@ -24,7 +24,6 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       revision: ${{ steps.revision.outputs.sha }}
-      prepare_matrix: ${{ steps.matrix.outputs.prepare_matrix }}
       arceos_performance_matrix: ${{ steps.matrix.outputs.arceos_performance_matrix }}
       axvisor_performance_matrix: ${{ steps.matrix.outputs.axvisor_performance_matrix }}
       starry_performance_matrix: ${{ steps.matrix.outputs.starry_performance_matrix }}
@@ -48,15 +47,6 @@ jobs:
           repository: ${{ github.repository }}
           repository-owner: ${{ github.repository_owner }}
           event-name: ${{ github.event_name }}
-
-  prepare:
-    name: Prepare
-    needs: plan
-    uses: ./.github/workflows/reusable-check-matrix.yml
-    with:
-      checkout_ref: ${{ needs.plan.outputs.revision }}
-      matrix_json: ${{ needs.plan.outputs.prepare_matrix }}
-      save_cache: ${{ github.event_name == 'schedule' }}
 
   arceos_performance:
     name: ArceOS Performance
@@ -82,11 +72,8 @@ jobs:
 
   starry_performance:
     name: Starry Performance
-    needs: [plan, prepare]
-    if: >-
-      always() &&
-      needs.plan.result == 'success' &&
-      needs.prepare.result == 'success'
+    needs: [plan]
+    if: always() && needs.plan.result == 'success'
     uses: ./.github/workflows/reusable-check-matrix.yml
     with:
       checkout_ref: ${{ needs.plan.outputs.revision }}
@@ -99,11 +86,8 @@ jobs:
 
   starry_board_performance:
     name: Starry Board Performance
-    needs: [plan, prepare]
-    if: >-
-      always() &&
-      needs.plan.result == 'success' &&
-      needs.prepare.result == 'success'
+    needs: [plan]
+    if: always() && needs.plan.result == 'success'
     uses: ./.github/workflows/reusable-check-matrix.yml
     with:
       checkout_ref: ${{ needs.plan.outputs.revision }}
@@ -119,7 +103,6 @@ jobs:
     if: always() && github.repository == 'rcore-os/tgoskits'
     needs:
       - plan
-      - prepare
       - arceos_performance
       - axvisor_performance
       - starry_performance
@@ -183,14 +166,12 @@ jobs:
           revision-label: ${{ github.event_name == 'schedule' && 'dev revision' || 'tested revision' }}
           stages: |
             Plan=${{ needs.plan.result }}
-            Prepare=${{ needs.prepare.result }}
             ArceOS performance=${{ needs.arceos_performance.result }}
             AxVisor performance=${{ needs.axvisor_performance.result }}
             Starry performance=${{ needs.starry_performance.result }}
             Starry board performance=${{ needs.starry_board_performance.result }}
           required-stages: |
             Plan
-            Prepare
             ArceOS performance
             AxVisor performance
             Starry performance
