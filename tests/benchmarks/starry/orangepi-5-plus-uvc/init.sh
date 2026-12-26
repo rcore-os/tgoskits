@@ -1,10 +1,76 @@
+#!/bin/sh
+
+bench_os=${TG_BENCH_OS:-}
+case "$bench_os" in
+  ''|linux|starry) ;;
+  *)
+    printf '\nUVC_SESSION_ASSET_FAILED\n'
+    exit 1
+    ;;
+esac
+bench_mode=0
+[ -z "$bench_os" ] || bench_mode=1
+
 url='${sessionFile:usr/bin/uvc-fps}'
-program=/tmp/uvc-fps
-download="${program}.part"
 download_attempts=12
 download_retry_seconds=5
+run_root=
+frames_dir=
+verdict_printed=0
 
-rm -f "$program" "$download"
+cleanup_run_root() {
+  if [ -n "$run_root" ]; then
+    rm -rf "$run_root"
+    cleanup_status=$?
+    run_root=
+    return "$cleanup_status"
+  fi
+  return 0
+}
+
+finish_run() {
+  status=$?
+  trap - EXIT HUP INT TERM
+  if [ "$verdict_printed" != 1 ]; then
+    if ! cleanup_run_root; then
+      printf '\nUVC_CLEANUP_FAILED\n'
+      status=1
+    fi
+    if [ "$verdict_printed" != 1 ]; then
+      printf '\nUVC_SESSION_ASSET_FAILED\n'
+      verdict_printed=1
+      [ "$status" -ne 0 ] || status=1
+    fi
+  fi
+  exit "$status"
+}
+
+fail_with_cleanup() {
+  failure_marker=$1
+  failure_status=$2
+  if ! cleanup_run_root; then
+    printf '\nUVC_CLEANUP_FAILED\n'
+  fi
+  verdict_printed=1
+  printf '\n%s\n' "$failure_marker"
+  exit "$failure_status"
+}
+
+if [ "$bench_mode" = 1 ]; then
+  trap finish_run EXIT
+  trap 'exit 1' HUP INT TERM
+  run_root=$(mktemp -d "${TMPDIR:-/tmp}/uvc-fps.XXXXXX") ||
+    fail_with_cleanup UVC_SESSION_ASSET_FAILED 1
+  program="${run_root%/}/uvc-fps"
+  download="${program}.part"
+  frames_dir="${run_root%/}/frames"
+else
+  program=/tmp/uvc-fps
+  download="${program}.part"
+  frames_dir=/root/uvc-frames
+  rm -f "$program" "$download"
+fi
+
 attempt=1
 download_ready=0
 while [ "$attempt" -le "$download_attempts" ]; do
@@ -27,27 +93,63 @@ while [ "$attempt" -le "$download_attempts" ]; do
 done
 if [ "$download_ready" = 0 ]; then
   rm -f "$download"
+  if [ "$bench_mode" = 1 ]; then
+    fail_with_cleanup UVC_SESSION_ASSET_FAILED 1
+  fi
   printf '\n%s%s\n' 'UVC_SESSION_ASSET_' 'FAILED'
   exit 1
 fi
-mv "$download" "$program" && chmod +x "$program" || {
+if ! mv "$download" "$program" || ! chmod +x "$program"; then
+  if [ "$bench_mode" = 1 ]; then
+    fail_with_cleanup UVC_SESSION_ASSET_FAILED 1
+  fi
   printf '\n%s%s\n' 'UVC_SESSION_ASSET_' 'FAILED'
   exit 1
-}
+fi
 
-rm -rf /root/uvc-frames
-mkdir -p /root/uvc-frames
+if [ "$bench_mode" = 1 ]; then
+  mkdir -p "$frames_dir" ||
+    fail_with_cleanup UVC_SESSION_ASSET_FAILED 1
+else
+  rm -rf /root/uvc-frames
+  mkdir -p /root/uvc-frames
+fi
 sleep 5
-"$program" --device 0 --format mjpeg --auto-min-data --interval-sec 1 --duration-sec 3 --restart-rounds 3 --save-dir /root/uvc-frames --save-last --max-saved 1 || {
-  status=$?
-  printf '\n%s%s exit=%s\n' 'UVC_HELPER_' 'FAILED' "$status"
-  exit "$status"
-}
-sync
-ls -l /root/uvc-frames
-set -- /root/uvc-frames/frame-*.jpg
+if "$program" --device 0 --format mjpeg --auto-min-data --interval-sec 1 \
+  --duration-sec 3 --restart-rounds 3 --save-dir "$frames_dir" --save-last \
+  --max-saved 1; then
+  helper_status=0
+else
+  helper_status=$?
+fi
+if [ "$helper_status" -ne 0 ]; then
+  if [ "$bench_mode" = 1 ]; then
+    fail_with_cleanup "UVC_HELPER_FAILED exit=$helper_status" "$helper_status"
+  fi
+  printf '\n%s%s exit=%s\n' 'UVC_HELPER_' 'FAILED' "$helper_status"
+  exit "$helper_status"
+fi
+if [ "$bench_mode" = 1 ]; then
+  sync || fail_with_cleanup UVC_CLEANUP_FAILED 1
+else
+  sync
+fi
+ls -l "$frames_dir"
+set -- "$frames_dir"/frame-*.jpg
 if [ "$#" -ne 1 ] || [ ! -s "$1" ]; then
+  if [ "$bench_mode" = 1 ]; then
+    fail_with_cleanup UVC_FRAME_VALIDATION_FAILED 1
+  fi
   printf '\n%s%s\n' 'UVC_FRAME_VALIDATION_' 'FAILED'
   exit 1
+fi
+
+if [ "$bench_mode" = 1 ]; then
+  if ! cleanup_run_root || ! sync; then
+    printf '\nUVC_CLEANUP_FAILED\n'
+    verdict_printed=1
+    exit 1
+  fi
+  verdict_printed=1
 fi
 printf '\n%s%s\n' 'UVC_ENDPOINT_' 'LIFECYCLE_OK'

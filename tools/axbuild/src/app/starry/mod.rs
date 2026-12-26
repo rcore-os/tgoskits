@@ -21,8 +21,25 @@ pub(crate) use selection::{missing_caps, print_apps, selected_apps};
 pub use types::StarryAppKind;
 pub(crate) use types::{StarryAppBoardCase, StarryAppCase, StarryAppQemuCase};
 
+/// Selects a Linux-only benchmark or a paired Linux and StarryOS comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinuxBaseline {
+    Compare,
+    Only,
+}
+
 #[cfg(test)]
 #[path = "tests/support.rs"]
 mod test_support;
 
 mod runner;
+
+/// Prints and flushes one ordered benchmark boundary line.
+pub(crate) fn print_benchmark_boundary(event: &str, os: &str, case: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "\nTG_BENCH_{event} os={os} case={case}")?;
+    stdout.flush()?;
+    Ok(())
+}

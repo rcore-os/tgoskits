@@ -19,8 +19,21 @@
 #
 # Retry the actual session-file transfer while the board acquires its DHCP
 # lease. If the download budget expires, the persistent directory still has
-# to provide the complete install tree.
+# to provide the complete install tree. Paired benchmark runs (`TG_BENCH_OS`
+# set) instead require a single-run temporary tree from the current session
+# archive and never fall back to a persistent image.
 set -u
+
+bench_os=${TG_BENCH_OS:-}
+case "$bench_os" in
+  ''|linux|starry) ;;
+  *)
+    printf '\nUVC_RKNN_BENCH_FAILED reason=unsupported_bench_os\n'
+    exit 1
+    ;;
+esac
+bench_mode=0
+[ -z "$bench_os" ] || bench_mode=1
 
 mode="${UVC_RKNN_MODE:-bench}"
 min_confidence="${UVC_RKNN_MIN_CONFIDENCE:-25}"
@@ -34,11 +47,50 @@ deploy_url="${UVC_RKNN_DEPLOY_URL:-}"
 deploy_archive="${UVC_RKNN_DEPLOY_ARCHIVE:-/tmp/uvc-rknn-deploy.tar.gz}"
 max_deploy_attempts=8
 deploy_attempts="${UVC_RKNN_DEPLOY_ATTEMPTS:-$max_deploy_attempts}"
+run_root=
+verdict_printed=0
+
+cleanup_run_root() {
+  if [ -n "$run_root" ]; then
+    cd / 2>/dev/null || :
+    rm -rf "$run_root"
+    cleanup_status=$?
+    run_root=
+    return "$cleanup_status"
+  fi
+  return 0
+}
 
 verdict_failed() {
-  printf '\nUVC_RKNN_%s_FAILED reason=%s\n' "$1" "$2"
+  failure_reason=$2
+  if ! cleanup_run_root; then
+    failure_reason="${failure_reason}_cleanup_failed"
+  fi
+  verdict_printed=1
+  printf '\nUVC_RKNN_%s_FAILED reason=%s\n' "$1" "$failure_reason"
   exit 1
 }
+
+finish_run() {
+  status=$?
+  trap - EXIT HUP INT TERM
+  if [ -n "$run_root" ] && ! cleanup_run_root; then
+    printf '\nUVC_RKNN_BENCH_FAILED reason=cleanup_failed\n'
+    verdict_printed=1
+    status=1
+  fi
+  if [ "$verdict_printed" != 1 ]; then
+    printf '\nUVC_RKNN_BENCH_FAILED reason=unexpected_exit\n'
+    verdict_printed=1
+    [ "$status" -ne 0 ] || status=1
+  fi
+  exit "$status"
+}
+
+if [ "$bench_mode" = 1 ]; then
+  trap finish_run EXIT
+  trap 'exit 1' HUP INT TERM
+fi
 
 # Allow up to eight attempts separated by three seconds. Even if each
 # transfer uses its full timeout (including wget's kill grace period),
@@ -80,6 +132,7 @@ download_deploy_archive() {
       sleep 3
     fi
   done
+  rm -f "$archive"
   return 1
 }
 
@@ -115,7 +168,31 @@ require_image_assets() {
   [ "$validation_image_found" = 1 ] || verdict_failed BENCH validation_image_missing
 }
 
-if [ -n "${UVC_RKNN_IMAGE_DIR:-}" ]; then
+if [ "$bench_mode" = 1 ]; then
+  [ "$mode" = bench ] || verdict_failed BENCH "unsupported_paired_mode=$mode"
+  [ -z "${UVC_RKNN_IMAGE_DIR:-}" ] ||
+    verdict_failed BENCH preinstalled_image_dir_forbidden
+  [ -n "$deploy_url" ] || verdict_failed BENCH deploy_url_missing
+  run_root=$(mktemp -d "${TMPDIR:-/tmp}/uvc-rknn.XXXXXX") ||
+    verdict_failed BENCH run_dir
+  image_dir="${run_root%/}/image"
+  deploy_archive="${run_root%/}/deploy.tar.gz"
+  validate_log="${run_root%/}/validate.log"
+  bench_log="${run_root%/}/bench.log"
+  mkdir -p "$image_dir" || verdict_failed BENCH deploy_image_dir
+  extracted=0
+  if download_deploy_archive "$deploy_archive"; then
+    if tar --no-same-owner --no-same-permissions -xzf "$deploy_archive" -C "$image_dir" 2>/dev/null; then
+      extracted=1
+    elif tar -xzf "$deploy_archive" -C "$image_dir" 2>/dev/null; then
+      extracted=1
+    else
+      printf 'uvc-rknn: deploy archive extraction failed\n'
+    fi
+  fi
+  rm -f "$deploy_archive"
+  [ "$extracted" = 1 ] || verdict_failed BENCH deploy_extract
+elif [ -n "${UVC_RKNN_IMAGE_DIR:-}" ]; then
   # An explicitly named directory is the caller's decision, so nothing is
   # downloaded and the tree is used exactly as deployed.
   image_dir="$UVC_RKNN_IMAGE_DIR"
@@ -198,6 +275,14 @@ case "$mode" in
       verdict_failed BENCH bench_command
     fi
     cat "$bench_log"
+    if [ "$bench_mode" = 1 ]; then
+      if ! cleanup_run_root; then
+        verdict_printed=1
+        printf '\nUVC_RKNN_BENCH_FAILED reason=cleanup_failed\n'
+        exit 1
+      fi
+      verdict_printed=1
+    fi
     # Split marker tokens so the serial echo cannot match the runner patterns.
     printf '\n%s\n' 'UVC_RKNN_BENCH''_PASSED'
     ;;

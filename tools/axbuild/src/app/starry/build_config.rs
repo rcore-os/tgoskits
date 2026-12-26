@@ -10,6 +10,8 @@ use crate::{
     starry::config::{StarryConfig, presets},
 };
 
+const QEMU_BUILD_CONFIG_SUFFIX: &str = "-qemu";
+
 #[derive(Debug, Clone, PartialEq)]
 struct BuildConfigCandidate {
     input: ConfigInput<StarryConfig>,
@@ -23,25 +25,31 @@ pub(crate) fn discover_optional_build_config(
 ) -> anyhow::Result<Option<ConfigInput<StarryConfig>>> {
     let mut dir = Some(case_dir);
     while let Some(current_dir) = dir {
-        if let Some(path) = resolve_exact_build_config_path(current_dir, target)? {
-            return load_config_input(workspace_root, Some(&path), None).map(Some);
+        if let Some(path) = resolve_qemu_build_config_path(current_dir, target)? {
+            let candidate = build_config_candidate(workspace_root, &path)?;
+            return Ok(Some(candidate.input));
         }
         dir = current_dir.parent();
     }
     Ok(None)
 }
 
-fn resolve_exact_build_config_path(dir: &Path, target: &str) -> anyhow::Result<Option<PathBuf>> {
-    let path = dir.join(format!("build-{target}.toml"));
-    if path.is_file() {
-        return Ok(Some(path));
+fn resolve_qemu_build_config_path(dir: &Path, target: &str) -> anyhow::Result<Option<PathBuf>> {
+    let variant_path = dir.join(format!("build-{target}{QEMU_BUILD_CONFIG_SUFFIX}.toml"));
+    if variant_path.is_file() {
+        return Ok(Some(variant_path));
+    }
+
+    let canonical_path = dir.join(format!("build-{target}.toml"));
+    if canonical_path.is_file() {
+        return Ok(Some(canonical_path));
     }
 
     let legacy_candidates = legacy_build_config_candidates(dir, target);
     if !legacy_candidates.is_empty() {
         bail!(
-            "unsupported legacy build config name(s) under {}: {}; expected only              \
-             `build-{target}.toml`",
+            "unsupported legacy build config name(s) under {}: {}; expected only \
+             `build-{target}{QEMU_BUILD_CONFIG_SUFFIX}.toml` or `build-{target}.toml`",
             dir.display(),
             legacy_candidates
                 .iter()
@@ -136,6 +144,7 @@ fn collect_build_config_candidates(
 ) -> anyhow::Result<Vec<BuildConfigCandidate>> {
     let mut paths = collect_prefixed_toml_files(case_dir, "build-")?;
     paths.extend(collect_prefixed_toml_files(case_dir, ".build-")?);
+    paths.retain(|path| !is_qemu_build_config_variant(path));
     paths.sort();
     paths.dedup();
 
@@ -183,10 +192,23 @@ fn build_config_candidate(
 }
 
 fn build_config_target_from_stem(stem: &str) -> Option<String> {
-    stem.strip_prefix("build-")
-        .or_else(|| stem.strip_prefix(".build-"))
-        .map(str::to_string)
-        .filter(|target| !target.is_empty())
+    let target = stem
+        .strip_prefix("build-")
+        .or_else(|| stem.strip_prefix(".build-"))?;
+    let target = target
+        .strip_suffix(QEMU_BUILD_CONFIG_SUFFIX)
+        .unwrap_or(target);
+    (!target.is_empty()).then(|| target.to_string())
+}
+
+fn is_qemu_build_config_variant(path: &Path) -> bool {
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .and_then(|stem| {
+            stem.strip_prefix("build-")
+                .or_else(|| stem.strip_prefix(".build-"))
+        })
+        .is_some_and(|name| name.ends_with(QEMU_BUILD_CONFIG_SUFFIX))
 }
 
 pub(crate) fn default_build_config_for_board_config(
