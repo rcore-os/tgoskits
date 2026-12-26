@@ -786,9 +786,11 @@ pub(crate) struct AxvmX86Vcpu(X86Vcpu<AxvmX86HostOps, control_memory::ControlPag
 
 // SAFETY: this private adapter transfers exclusively owned, stable ControlPages
 // between the VM control task and one vCPU owner. Every CPU-local VMCS/VMCB
-// binding is enclosed by AxVCpu::with_backend_bound_current_cpu, which unloads
-// before releasing its pin and aborts if retirement fails. No bound adapter is
-// published or transferred; reap_participants joins the old owner before reuse.
+// binding stays within `RunSession::run_once`. `PinnedBackend::with_pin`
+// keeps the same CPU pinned through unload. If retirement fails,
+// `PinnedBackend::retirement_failed` aborts before releasing the pin.
+// No bound adapter is published or transferred. `reap_participants` joins
+// the old owner before reuse.
 // Software registers and xstate/control leases are owned values; shared IRQ and
 // timer ports contain only synchronized run state. This does not make the
 // underlying CPU-bound Vmcs or this mutable adapter shareable through Sync.
