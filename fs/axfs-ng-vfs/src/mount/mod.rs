@@ -1146,8 +1146,8 @@ impl MetadataTransaction<'_> {
 impl InodeLock {
     /// Creates a new inode-owned metadata lock.
     #[track_caller]
-    pub const fn new() -> Self {
-        Self(ax_sync::Mutex::new(()))
+    pub fn new() -> Self {
+        Self(ax_sync::Mutex::new_initialized(()))
     }
 
     #[track_caller]
