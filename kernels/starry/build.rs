@@ -21,6 +21,10 @@ fn main() {
         // Host tests use the native linker rather than Starry's linker script,
         // which keeps the scope-local registry section for kernel images.
         println!("cargo::rustc-link-arg=-Wl,-z,nostart-stop-gc");
+        // Integration tests link the kernel library, including its module
+        // allocator. Use the host ELF image boundary in place of the symbol
+        // normally supplied by the platform linker script.
+        println!("cargo::rustc-link-arg-tests=-Wl,--defsym=_ekernel=_end");
         // The scripts that delimit the recovery tables, and the boot template
         // that publishes the TSS offset, are linker input for a kernel image
         // and are absent here. Name the symbols they would have defined so the
