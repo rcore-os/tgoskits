@@ -59,7 +59,21 @@ SMP = "2"
 
 [features]
 default = []
-runtime = ["dep:ax-runtime", "ax-runtime/ext4fs", "ax-runtime/fatfs", "ax-runtime/tls"]
+runtime = [
+  "dep:ax-alloc",
+  "dep:ax-driver",
+  "dep:ax-irq",
+  "dep:ax-log",
+  "dep:ax-mm",
+  "dep:ax-percpu",
+  "dep:ax-runtime",
+  "dep:ax-time",
+  "dep:cpu-local",
+  "ax-runtime/ext4fs",
+  "ax-runtime/fatfs",
+  "ax-runtime/tls",
+]
+fdt = ["ax-plat/fdt"]
 smp = ["runtime", "ax-runtime/smp", "ax-std?/smp"]
 std-compat = ["runtime", "dep:ax-std", "ax-std/std-compat"]
 axvm = [
@@ -68,7 +82,6 @@ axvm = [
   "ax-std/backtrace",
   "ax-std/hv",
   "ax-std/task-ext",
-  "dep:ax-percpu",
   "dep:ax-task",
   "dep:axvm",
   "dep:shlex",
@@ -87,7 +100,6 @@ rt-trace = ["axvm", "axvm/rt-trace"]
 web = [
   "net",
   "axum/ws",
-  "dep:ax-alloc",
   "dep:axum",
   "dep:futures-util",
   "dep:serde_json",
@@ -134,12 +146,18 @@ sha1-websocket = { workspace = true, optional = true, features = ["force-soft"] 
 tokio = { workspace = true, optional = true, features = ["macros", "net", "rt", "sync"] }
 
 # System dependent modules provided by ArceOS.
-ax-alloc = { workspace = true, optional = true }
+ax-alloc = { workspace = true, optional = true, features = ["buddy-slab"] }
+ax-driver = { workspace = true, optional = true }
+ax-irq = { workspace = true, optional = true }
+ax-log = { workspace = true, optional = true }
+ax-mm = { workspace = true, optional = true }
 ax-net = { workspace = true, optional = true }
 ax-percpu = { workspace = true, optional = true }
 ax-plat.workspace = true
 ax-runtime = { workspace = true, optional = true, features = ["drivers", "fs"] }
 ax-task = { workspace = true, optional = true }
+ax-time = { workspace = true, optional = true }
+cpu-local = { workspace = true, optional = true }
 ax-std = { workspace = true, default-features = false, optional = true, features = [
   "fs",
   "paging",
@@ -149,7 +167,6 @@ ax-std = { workspace = true, default-features = false, optional = true, features
 axvm = { workspace = true, default-features = false, optional = true, features = ["tls", "host-fs"] }
 
 [dev-dependencies]
-ax-time.workspace = true
 axfs-backends = { workspace = true, features = ["memory"] }
 axtest = { path = "../../components/axtest/axtest" }
 

@@ -2,6 +2,8 @@
 
 extern crate alloc;
 
+#[cfg(all(target_env = "musl", feature = "net"))]
+pub use ax_net as net;
 /// Hardware interfaces used by the kernel runtime.
 #[cfg(target_env = "musl")]
 pub use ax_plat as platform;
@@ -9,8 +11,16 @@ pub use ax_plat as platform;
 pub use ax_plat::boot::{PrimaryBoot, SecondaryBoot};
 #[cfg(all(target_env = "musl", feature = "smp"))]
 pub use ax_runtime::start_secondary;
+#[cfg(all(target_env = "musl", feature = "std-compat"))]
+pub use ax_std as std_compat;
 #[cfg(all(target_env = "musl", feature = "runtime"))]
-pub use ax_runtime::{task, terminate};
+pub use {
+    ax_alloc as memory, ax_driver as driver, ax_fs_ng as fs, ax_irq as irq,
+    ax_log::{ax_print, ax_println},
+    ax_mm as mm, ax_percpu as percpu,
+    ax_runtime::{console, diagnostics, emergency_console, serial, task, terminate, thread},
+    ax_time as time, cpu_local,
+};
 
 /// Starts the host runtime and runs an application that owns guest startup.
 ///

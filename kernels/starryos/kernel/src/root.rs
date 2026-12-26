@@ -4,6 +4,9 @@ extern crate ax_runtime;
 #[cfg(all(test, not(axtest)))]
 extern crate std;
 
+#[cfg(all(test, not(axtest), not(target_os = "none")))]
+extern crate axplat_arch as _;
+
 #[macro_use]
 extern crate ax_log;
 

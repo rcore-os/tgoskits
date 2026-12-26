@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use ax_runtime as _;
 use starry_signal::{
     SignalActionFlags, SignalDisposition, SignalInfo, Signo,
     api::{ProcessSignalManager, ThreadSignalManager},

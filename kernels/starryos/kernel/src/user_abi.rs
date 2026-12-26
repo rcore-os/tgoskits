@@ -3,11 +3,17 @@
 #[cfg(feature = "smp")]
 pub use ax_runtime::start_secondary as start_runtime_secondary;
 pub use ax_runtime::{
-    RootPolicy, start as start_runtime,
-    task::{sync::RawSpinLock, thread::TaskError},
+    RootPolicy,
+    address_space::{InstalledAddressSpace, InstalledAddressSpaceMode},
+    start as start_runtime,
+    task::{
+        sync::RawSpinLock,
+        thread::{PreparedThread, StagedThread, TaskError, ThreadBuilder, ThreadHandle, ThreadId},
+    },
     thread::{
-        TaskAddressSpace, UserContextOptions, UserExecutionContext, UserRegisterImage,
-        builder as thread_builder, prepare_user_thread,
+        AddressSpaceCpuState, AddressSpaceSwitchProof, SchedulerAddressSpaceActivation,
+        SchedulerAddressSpaceOwner, TaskAddressSpace, UserAddressSpaceOwner, UserContextOptions,
+        UserExecutionContext, UserRegisterImage, builder as thread_builder, prepare_user_thread,
     },
 };
 pub use starry_signal::{

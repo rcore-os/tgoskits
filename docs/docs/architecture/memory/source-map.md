@@ -43,7 +43,7 @@ sidebar_label: "源码结构"
 | `platforms/someboot/src/source/efi/memmap/mod.rs` | UEFI 启动 | 归一描述符的所有权与映射属性，保留 `FirmwareRuntime` 区间 |
 | `platforms/someboot/src/mem/` | 早期启动 | 选择线性分配区、分配启动对象、发布最终内存图 |
 | `platforms/axplat-dyn/src/mem.rs` | 动态平台 | 把启动描述符转换为固定容量平台内存区 |
-| `components/ax-plat/src/mem.rs` | ArceOS 硬件抽象 | 扣除保留区并进行基础页对齐 |
+| `components/ax-plat/src/mem.rs` | 平台内存契约 | 发布带有所有权和映射属性的物理内存清单 |
 | `components/ax-runtime/src/lib.rs` | ArceOS 运行时 | 初始化第一个 Buddy section，并加入其余不连续内存段 |
 | `memory/ax-mm/` | ArceOS 策略 | 内核和用户第一阶段地址空间、线性映射与按需分配后端 |
 | `kernels/starryos/kernel/src/mm/` | StarryOS 接线 | Linux 虚拟内存区域后端、文件系统、页缓存、系统调用和信号转换 |
@@ -96,8 +96,8 @@ firmware entry
   -> BootAllocations::claim_data()
   -> MappingPlan::build() / mem::finish_table_allocation()
   -> MemIf::phys_memory_regions()
-  -> axhal::mem::memory_regions()
-  -> axruntime::init_allocator()
+  -> ax_plat::mem::memory_regions()
+  -> ax_runtime::boot_memory::init_allocator()
   -> ax_alloc::global_init() + global_add_memory_compact()
   -> ax_alloc::init_percpu_slab(cpu_id)
 ```

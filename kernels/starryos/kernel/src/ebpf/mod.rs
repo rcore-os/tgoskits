@@ -9,8 +9,7 @@
 //! * rename the module to `ebpf` to align with PR #805 (which already
 //!   introduced `kernels/starryos/kernel/src/ebpf.rs` as a stub);
 //! * fix the `tansform` → `transform` typo, see commit message;
-//! * adapt all imports from `axhal/axalloc/...` to tgoskits' `ax_hal/
-//!   ax_alloc/...` package names (per `crate-fork-audit.md §6`).
+//! * use platform memory, clock and CPU-local services from TGOSKits.
 //!
 //! This module supersedes the single-file stub `sys_bpf` introduced in
 //! PR #805 (`feat/ebpf-observability`) — see the PR description.

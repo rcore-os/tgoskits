@@ -1,3 +1,5 @@
+//! Shared argument checks and result conversion for POSIX entry points.
+
 #![allow(dead_code)]
 #![allow(unused_macros)]
 
@@ -5,6 +7,11 @@ use core::ffi::{CStr, c_char};
 
 use crate::{PosixError, PosixResult};
 
+/// Decodes a C string supplied to a POSIX entry point.
+///
+/// A null pointer yields `EFAULT` and invalid UTF-8 yields `EINVAL`. For a
+/// non-null pointer the entry point must guarantee a readable, NUL-terminated
+/// buffer that stays immutable and valid for the returned borrow.
 pub fn char_ptr_to_str<'a>(str: *const c_char) -> PosixResult<&'a str> {
     if str.is_null() {
         Err(PosixError::EFAULT)
@@ -15,6 +22,7 @@ pub fn char_ptr_to_str<'a>(str: *const c_char) -> PosixResult<&'a str> {
     }
 }
 
+/// Returns `EFAULT` for null without checking readability or alignment.
 pub fn check_null_ptr<T>(ptr: *const T) -> PosixResult {
     if ptr.is_null() {
         Err(PosixError::EFAULT)
@@ -23,6 +31,7 @@ pub fn check_null_ptr<T>(ptr: *const T) -> PosixResult {
     }
 }
 
+/// Returns `EFAULT` for null without checking writability or alignment.
 pub fn check_null_mut_ptr<T>(ptr: *mut T) -> PosixResult {
     if ptr.is_null() {
         Err(PosixError::EFAULT)

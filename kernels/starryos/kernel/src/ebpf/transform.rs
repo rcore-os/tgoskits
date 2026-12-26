@@ -5,7 +5,7 @@
 //! `kernel/src/bpf/tansform.rs`. The original filename had a typo
 //! (`tansform`), corrected here to `transform.rs`. The behavioral changes
 //! are limited to:
-//! * package-name imports (`axhal` → `ax_runtime::hal`, `axalloc` → `ax_alloc`, etc.);
+//! * use of the platform memory contract and runtime kernel mapping API;
 //! * `StarryError`/`StarryResult` ↔ `kbpf_basic::BpfError`/`BpfResult` boundary;
 //! * use of tgoskits' `mm::{VmBytes, VmBytesMut, vm_load_string}` and the
 //!   in-tree frame allocator instead of the source `alloc_frame` helper.

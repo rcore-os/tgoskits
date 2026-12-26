@@ -9,9 +9,7 @@
 //! MVP completion criteria (`init_module`/`delete_module`/`finit_module`
 //! loading an empty module).
 //!
-//! Package-name imports adapted to tgoskits (`axhal` → `ax_runtime::hal`,
-//! `axalloc` → `ax_alloc`, `axmm` → `ax_mm`, `kspin` → `ax_sync`) per
-//! `crate-fork-audit.md §6`. KALLSYMS lookup goes through the target AXBT
+//! KALLSYMS lookup goes through the target AXBT
 //! map (`crate::pseudofs::proc::KALLSYMS`), the same table `perf::kprobe`
 //! resolves names against.
 

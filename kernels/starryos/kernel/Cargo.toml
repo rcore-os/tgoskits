@@ -33,7 +33,6 @@ linux = [
     "ax-runtime/vmap-task-stack",
     "ax-runtime/ipi",
     "dep:anyhow",
-    "dep:ax-alloc",
     "dep:ax-block",
     "dep:ax-cgroup",
     "dep:ax-cpu",
@@ -109,6 +108,7 @@ linux = [
     "dep:zeroize",
 ]
 smp = ["ax-runtime/smp", "ax-std?/smp"]
+fdt = ["ax-plat/fdt"]
 rtc = ["linux", "ax-runtime/rtc"]
 paging = ["ax-std?/paging", "ax-runtime/paging"]
 tls = ["ax-runtime/tls"]
@@ -162,7 +162,7 @@ alsa-pcm-uapi = { workspace = true, optional = true }
 rdif-audio = { workspace = true, optional = true }
 ax-block = { optional = true, workspace = true, features = ["cache"] }
 axtest = { workspace = true, optional = true }
-ax-alloc = { optional = true, workspace = true }
+ax-alloc = { workspace = true, features = ["buddy-slab"] }
 ax-display = { workspace = true, optional = true }
 ax-graphics = { workspace = true, optional = true }
 linux-drm-uapi = { workspace = true, optional = true }

@@ -1,6 +1,7 @@
 //! Platform interfaces for hosted tests.
 
 mod arch;
+mod paging;
 
 use ax_memory_addr::{pa, va};
 use ax_plat::{

@@ -1,6 +1,6 @@
 //! Source contracts for TLS setup that runs before ordinary task execution.
 
-const AXHAL_TLS: &str = include_str!("../../../components/ax-runtime/src/tls.rs");
+const TASK_TLS: &str = include_str!("../../../components/ax-runtime/src/tls.rs");
 const LOONGARCH_BOOT: &str = include_str!("../src/arch/loongarch64/mod.rs");
 
 fn function_body<'source>(source: &'source str, signature: &str) -> &'source str {
@@ -27,12 +27,12 @@ fn function_body<'source>(source: &'source str, signature: &str) -> &'source str
 
 #[test]
 fn task_tls_checks_oom_before_pointer_arithmetic() {
-    let allocate = function_body(AXHAL_TLS, "pub fn try_alloc() -> Option<Self>");
+    let allocate = function_body(TASK_TLS, "pub fn try_alloc() -> Option<Self>");
     let checked = allocate
         .find("NonNull::new(unsafe { alloc_zeroed(layout) })?")
         .expect("TLS allocation must reject OOM before pointer arithmetic");
     let arithmetic = allocate
-        .find("area_base.as_ptr().add(static_tls_offset())")
+        .find("base.as_ptr().add(block.image_offset)")
         .expect("TLS initialization must copy into the checked allocation");
     assert!(checked < arithmetic);
 }

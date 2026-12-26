@@ -9,6 +9,8 @@
 #[macro_use]
 extern crate log;
 extern crate alloc;
+#[cfg(all(test, not(target_os = "none")))]
+extern crate ax_runtime as _;
 
 #[cfg(all(feature = "native-abi", target_arch = "x86_64"))]
 pub use ax_cpu::registers::UserXstate;

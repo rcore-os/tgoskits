@@ -23,6 +23,10 @@
 #[macro_use]
 extern crate log;
 
+// The hosted MMU interprets the official processor's descriptors in memory.
+#[cfg(all(feature = "host-test", not(target_os = "none")))]
+extern crate axplat_arch as _;
+
 mod arch;
 mod architecture;
 pub mod boot;

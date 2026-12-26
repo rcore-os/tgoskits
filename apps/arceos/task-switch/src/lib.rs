@@ -18,17 +18,9 @@ compile_error!(
      aarch64-unknown-none-softfloat as described in guest-build.toml"
 );
 
-// On AArch64 without the `arceos` capability set (and outside `cfg(test)`) the
-// crate would build neither the board program nor the unit tests, so report the
-// supported configurations instead of leaving the crate without an entry point.
-#[cfg(all(target_arch = "aarch64", not(feature = "arceos"), not(test)))]
-compile_error!(
-    "task-switch's board program requires the `arceos` feature; without it only the `convert` \
-     unit tests build (cargo xtask cross-test --no-default-features)"
-);
-
-// Pure counter/time conversions, the only module built without `arceos`.
-mod convert;
+// Cargo also builds the non-test library when running the conversion tests.
+// Only the platform-selected board program requires the ArceOS feature.
+pub mod convert;
 
 // The board program and its hardware modules all need both the ArceOS
 // standard-library guest and the AArch64-only register dependencies, so a single

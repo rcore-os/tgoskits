@@ -1,6 +1,6 @@
 # StarryOS 用户执行接口的独立消费示例
 
-这是独立的 Cargo 工作区，唯一直接依赖是 `starryos`。平台契约可从 `starryos::platform` 取得。`run_user_image` 从已准备的用户任务调用运行时，将体系结构提供的寄存器映像绑定到当前调度上下文，再经统一检查进入用户态。`deliver_signal` 将信号帧的构造和恢复交给外部提供者。
+这是独立的 Cargo 工作区，唯一直接依赖是 `starryos`。平台契约可从 `starryos::platform` 取得。使用设备树的外部平台可启用 `starryos/fdt`，并通过 `BootIf` 提供设备树。`run_user_image` 从已准备的用户任务调用运行时，将体系结构提供的寄存器映像绑定到当前调度上下文，再经统一检查进入用户态。`deliver_signal` 将信号帧的构造和恢复交给外部提供者。
 
 默认配置使用 `starryos/linux`，由 `start` 为 StarryOS 注册外部系统调用处理器。`ExampleContext` 在两种配置下都使用数组实现寄存器和内存访问接口，让同一个处理器接收外部提供的上下文。
 

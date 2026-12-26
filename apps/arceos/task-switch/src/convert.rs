@@ -16,7 +16,7 @@ const NANOS_PER_SECOND: u64 = 1_000_000_000;
 /// Converts a System Counter tick count to nanoseconds using `freq_hz`.
 ///
 /// `freq_hz` is the counter frequency in Hz (`CNTFRQ_EL0` on the board, 24 MHz
-/// on RK3588). This is the single production time conversion: `main` and
+/// on RK3588). This is the single production time conversion: `run` and
 /// `Bencher::show` both route their tick counts through it. The product is
 /// formed in `u128` before the division so the scale fraction is kept and
 /// tick counts whose intermediate product exceeds `u64` are still converted.

@@ -46,8 +46,10 @@ required-features = ["axtest", "tls"]
 rt-trace = ["ax-std/rt-trace", "arm_vgic/rt-trace"]
 host-fs = ["dep:ax-driver"]
 host-test = [
+    "ax-plat/host-test",
     "ax-std/host-test",
     "axdevice/host-test",
+    "dep:axplat-arch",
     "dep:loom",
 ]
 axtest = ["ax-std/std-compat", "dep:axtest"]
@@ -147,6 +149,9 @@ rdif-clk.workspace = true
 
 [target.'cfg(any(target_arch = "x86_64", target_arch = "loongarch64"))'.dependencies]
 acpi_tables.workspace = true
+
+[target.'cfg(not(target_os = "none"))'.dependencies]
+axplat-arch = { workspace = true, optional = true }
 
 [dev-dependencies]
 axplat-dyn = {workspace = true, features = ["smp", "hv", "tls"]}

@@ -22,7 +22,7 @@ sidebar_label: "启动内存"
 | early allocator | `platforms/someboot/src/mem/ram.rs` | 引导处理器专用的线性 bump 分配器 |
 | 启动编排 | `platforms/someboot/src/mem/mod.rs` | KImage、架构保留区、已用 early 前缀和最终发布的 map |
 | 每 CPU 对象 | `platforms/someboot/src/smp/` | 全部 CPU 的 metadata、boot stack 和 linker data |
-| 运行时交接 | `axplat-dyn` → `axhal` → `axruntime` | 多个独立 Buddy section 和 CPU-local Slab |
+| 运行时交接 | `axplat-dyn` → `ax-plat` → `ax-runtime` | 多个独立 Buddy section 和 CPU-local Slab |
 
 这些阶段按单向所有权交接排列：前一阶段发布的范围分类成为后一阶段的可信输入，后续代码不能重新解释或直接使用已经标记为保留的启动字节。
 

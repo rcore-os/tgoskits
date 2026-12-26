@@ -53,7 +53,7 @@ impl FixedIrqWorkerSignal {
         let current = current_thread_handle()?;
         let waiter = self.waiter.call_once(|| FixedIrqWorkerWaiter {
             owner: current.id(),
-            #[cfg(feature = "fault-injection")]
+            #[cfg(all(feature = "drivers", feature = "fault-injection"))]
             thread: current.clone(),
             irq: IrqWorkerWaiter::new(current.wake_handle()),
         });
@@ -63,7 +63,7 @@ impl FixedIrqWorkerSignal {
         Ok(waiter)
     }
 
-    #[cfg(feature = "fault-injection")]
+    #[cfg(all(feature = "drivers", feature = "fault-injection"))]
     pub(crate) fn is_blocked_for_test(&self) -> bool {
         self.waiter.get().is_some_and(|waiter| {
             waiter.thread.state() == ax_task::thread::ThreadState::Blocked
@@ -71,7 +71,7 @@ impl FixedIrqWorkerSignal {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "drivers"))]
     pub(crate) fn is_pending(&self) -> bool {
         self.doorbell.is_pending()
     }
@@ -85,7 +85,7 @@ impl Default for FixedIrqWorkerSignal {
 
 struct FixedIrqWorkerWaiter {
     owner: ThreadId,
-    #[cfg(feature = "fault-injection")]
+    #[cfg(all(feature = "drivers", feature = "fault-injection"))]
     thread: ax_task::thread::ThreadHandle,
     irq: IrqWorkerWaiter,
 }

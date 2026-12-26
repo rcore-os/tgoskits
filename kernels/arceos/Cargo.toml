@@ -9,6 +9,7 @@ repository.workspace = true
 [features]
 default = []
 builtin-arch = ["dep:axplat-arch"]
+fdt = ["ax-plat/fdt"]
 drivers = ["ax-runtime/drivers", "dep:ax-driver"]
 std-compat = ["drivers", "dep:ax-std", "ax-std/std-compat"]
 smp = ["ax-runtime/smp"]

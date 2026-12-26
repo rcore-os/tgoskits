@@ -8,10 +8,11 @@ ax_plat::arch::bind_native_backend! {
     #[cfg(target_arch = "x86_64")]
     mod cpu_trap_storage;
     mod local;
-    mod stage_one;
     #[cfg(feature = "uspace")]
     mod user_mmu;
 }
+
+mod stage_one;
 
 pub mod context;
 pub use ax_cpu::registers;

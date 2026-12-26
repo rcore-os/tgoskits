@@ -6,7 +6,7 @@ use std::{
     },
 };
 
-use ax_runtime::task::sync::RawSpinLock;
+use ax_runtime::{self as _, task::sync::RawSpinLock};
 use starry_signal::api::{ProcessSignalManager, SignalActions, ThreadSignalManager};
 use starry_vm::{VmError, VmIo, VmResult};
 
