@@ -32,7 +32,6 @@ linux = [
     "ax-runtime/ext-ld",
     "ax-runtime/vmap-task-stack",
     "ax-runtime/ipi",
-    "dep:anyhow",
     "dep:ax-block",
     "dep:ax-cgroup",
     "dep:ax-cpu",
@@ -149,7 +148,7 @@ sg2002-cvi-usb-camera = [
     "dep:cvi-vdec-uapi",
     "dep:sg200x-jpu",
 ]
-uvc = ["linux", "usb", "dep:ax-media", "dep:media-uvc"]
+uvc = ["linux", "usb", "dep:anyhow", "dep:ax-media", "dep:media-uvc"]
 host-test = ["linux", "ax-runtime/host-test"]
 axtest = ["linux", "smp", "starry-signal/axtest", "ax-runtime/fault-injection", "ax-alloc/alloc-audit", "dep:axtest"]
 axtest-coverage = ["linux", "ax-alloc/alloc-audit", "dep:axtest", "axtest/coverage"]
@@ -238,7 +237,6 @@ lock_api = { workspace = true, optional = true }
 lz4_flex = { optional = true, version = "0.14", default-features = false, features = ["safe-encode", "safe-decode"] }
 ax-memory-addr = { optional = true, workspace = true }
 ax-memory-set = { optional = true, workspace = true }
-num_enum = { optional = true, version = "0.7", default-features = false }
 ouroboros = { optional = true, version = "0.18", default-features = false }
 ax-percpu = { optional = true, workspace = true }
 chacha20 = { optional = true, version = "0.10", default-features = false, features = ["rng", "zeroize"] }
@@ -303,6 +301,7 @@ required-features = ["axtest"]
 runtime = "starry"
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
+num_enum = { optional = true, version = "0.7", default-features = false }
 x86 = { version = "0.52", optional = true }
 
 [target.'cfg(any(target_arch = "riscv32", target_arch = "riscv64"))'.dependencies]

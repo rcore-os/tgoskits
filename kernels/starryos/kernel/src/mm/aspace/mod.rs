@@ -11,18 +11,11 @@ use ax_memory_addr::{
 };
 #[cfg(not(any(target_arch = "aarch64", target_arch = "loongarch64")))]
 use ax_mm::RootEntryShare;
-use ax_plat::mem::phys_to_virt;
-use ax_mm::paging::DeferredPageTableFrames;
-use ax_mm::paging::InstalledHugeSplit;
-use ax_mm::paging::MappingFlags;
-use ax_mm::paging::PageTable;
-use ax_mm::paging::PageTableEntry;
-use ax_mm::paging::PageTableMapDeposit;
-use ax_mm::paging::PageTableMapPlan;
-use ax_mm::paging::PageTableMovePlan;
-use ax_mm::paging::PagingAllocator;
-use ax_mm::paging::PagingError;
-use ax_plat::arch::trap::PageFaultFlags;
+use ax_mm::paging::{
+    DeferredPageTableFrames, InstalledHugeSplit, MappingFlags, PageTable, PageTableEntry,
+    PageTableMapDeposit, PageTableMapPlan, PageTableMovePlan, PagingAllocator, PagingError,
+};
+use ax_plat::{arch::trap::PageFaultFlags, mem::phys_to_virt};
 
 use crate::{
     StarryError, StarryResult,
@@ -1398,11 +1391,8 @@ impl AddrSpace {
             .take_huge_split_deposit()
             .ok_or(StarryError::BadState)?;
         if deposit.requires_tlb_confirmation() {
-            if ax_mm::cache::flush_tlb_range_all_cpus(
-                block_range.start,
-                block_range.size(),
-            )
-            .is_err()
+            if ax_mm::cache::flush_tlb_range_all_cpus(block_range.start, block_range.size())
+                .is_err()
             {
                 if old_slot.restore_huge_split_deposit(deposit).is_err() {
                     self.mutation_gate.mark_needs_repair();
@@ -1846,12 +1836,8 @@ impl AddrSpace {
                     .map_err(Self::map_tlb_shootdown_error)?;
             } else if live_targets != 0 {
                 for range in &request.ranges {
-                    ax_mm::cache::flush_tlb_range_on_cpus(
-                        live_targets,
-                        range.start,
-                        range.size,
-                    )
-                    .map_err(Self::map_tlb_shootdown_error)?;
+                    ax_mm::cache::flush_tlb_range_on_cpus(live_targets, range.start, range.size)
+                        .map_err(Self::map_tlb_shootdown_error)?;
                 }
             }
         }
@@ -2115,7 +2101,7 @@ impl AddrSpace {
         self.retired_mapping_batches.lock_irqsave().len()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, axtest))]
     fn pending_retired_page_table_reclaims(&self) -> usize {
         self.retired_mapping_batches
             .lock_irqsave()
@@ -6922,12 +6908,8 @@ impl AddrSpace {
         };
         let live_targets = self.tlb_targets.load(core::sync::atomic::Ordering::Acquire);
         if live_targets != 0
-            && ax_mm::cache::flush_tlb_range_on_cpus(
-                live_targets,
-                range.start,
-                range.size(),
-            )
-            .is_err()
+            && ax_mm::cache::flush_tlb_range_on_cpus(live_targets, range.start, range.size())
+                .is_err()
         {
             return false;
         }

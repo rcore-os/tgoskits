@@ -67,11 +67,7 @@ mod tests {
         let slot = AlarmSlot::new();
         let mut queue = AlarmQueue::new();
         let schedule = slot.replace(Some(ClockDeadline::Monotonic(Duration::from_nanos(10))));
-        let AlarmChange::Schedule {
-            deadline: deadline,
-            token,
-        } = schedule
-        else {
+        let AlarmChange::Schedule { deadline, token } = schedule else {
             unreachable!("armed slot must produce a schedule action")
         };
         queue.schedule(deadline, token, ());

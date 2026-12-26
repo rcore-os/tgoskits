@@ -558,7 +558,7 @@ type MmRegistry = BTreeMap<AddressSpaceId, Weak<MmInner>>;
 static MM_REGISTRY: Mutex<MmRegistry> = Mutex::new(BTreeMap::new());
 static LAZY_FREE_SCAN_CURSOR: AtomicU64 = AtomicU64::new(0);
 static SWAP_SCAN_CURSOR: AtomicU64 = AtomicU64::new(0);
-#[cfg(test)]
+#[cfg(all(test, axtest))]
 static RMAP_MM_REGISTRY_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
 
 fn next_registry_id_after<V>(
@@ -679,16 +679,16 @@ pub(crate) fn is_address_space_live(id: AddressSpaceId) -> bool {
     }
 }
 
-/// Resolves one rmap identity into a short-lived kernel pin.  A retiring MM is
-/// deliberately reported as Busy: an eviction must not assume that a missing
-/// new pin means its stale PTE has already disappeared.
-#[cfg(test)]
+#[cfg(all(test, axtest))]
 pub(super) fn rmap_mm_registry_lookup_count_for_test() -> usize {
     RMAP_MM_REGISTRY_LOOKUPS.load(Ordering::Relaxed)
 }
 
+/// Resolves one rmap identity into a short-lived kernel pin.  A retiring MM is
+/// deliberately reported as Busy: an eviction must not assume that a missing
+/// new pin means its stale PTE has already disappeared.
 pub(crate) fn pin_mm_for_rmap(id: AddressSpaceId) -> Result<MmPin, RmapMmLookupError> {
-    #[cfg(test)]
+    #[cfg(all(test, axtest))]
     RMAP_MM_REGISTRY_LOOKUPS.fetch_add(1, Ordering::Relaxed);
     let weak = registered_mm(id);
     let Some(weak) = weak else {
@@ -1018,10 +1018,9 @@ impl MmPin {
         match self.state() {
             MmState::Live => Ok(()),
             MmState::Freed => Err(RmapMmLookupError::Gone),
-            MmState::Retiring
-            | MmState::Retired
-            | MmState::Reclaiming
-            | MmState::NeedsRepair => Err(RmapMmLookupError::Busy),
+            MmState::Retiring | MmState::Retired | MmState::Reclaiming | MmState::NeedsRepair => {
+                Err(RmapMmLookupError::Busy)
+            }
         }
     }
 
@@ -1158,7 +1157,10 @@ impl MmPin {
             let mut aspace = self.0.aspace.lock();
             let outcome = aspace.apply_prepared_page_fault(&mut attempt);
             if under_pressure
-                && matches!(outcome, PageFaultApplyOutcome::Complete(FaultResult::Handled))
+                && matches!(
+                    outcome,
+                    PageFaultApplyOutcome::Complete(FaultResult::Handled)
+                )
             {
                 aspace.record_recent_fault_page(vaddr);
             }
@@ -1380,7 +1382,9 @@ impl ax_runtime::thread::SchedulerAddressSpaceOwner for MmInner {
     }
 }
 
-fn task_address_space(installed: InstalledAddressSpace) -> ax_runtime::address_space::InstalledAddressSpace {
+fn task_address_space(
+    installed: InstalledAddressSpace,
+) -> ax_runtime::address_space::InstalledAddressSpace {
     ax_runtime::address_space::InstalledAddressSpace::user(
         installed.space_id().get(),
         installed.root(),
@@ -2060,11 +2064,7 @@ mod tests {
         }
         let current_plan = pin
             .lock()
-            .plan_page_fault(
-                start + 4096,
-                write,
-                pin.0.transparent_huge_page_mode(),
-            )
+            .plan_page_fault(start + 4096, write, pin.0.transparent_huge_page_mode())
             .ok()
             .unwrap();
         let report_count = core::cell::Cell::new(0);
@@ -2350,7 +2350,8 @@ mod tests {
             assert_eq!(
                 space.swap_out_batch(64).unwrap(),
                 0,
-                "active anonymous working set must stay protected for its grace pass after file-backed faults"
+                "active anonymous working set must stay protected for its grace pass after \
+                 file-backed faults"
             );
             assert!(space.pt.query(a0).is_ok() && space.pt.query(a1).is_ok());
             // Subsequent background pass reclaims the now-aged anonymous pages.
@@ -2682,8 +2683,7 @@ mod tests {
                 .map(
                     start,
                     ax_memory_addr::PAGE_SIZE_4K,
-                    ax_mm::paging::MappingFlags::READ
-                        | ax_mm::paging::MappingFlags::USER,
+                    ax_mm::paging::MappingFlags::READ | ax_mm::paging::MappingFlags::USER,
                     false,
                     MappingOperation::new_alloc(
                         start,

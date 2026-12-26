@@ -1992,8 +1992,8 @@ mod tests {
             .unwrap();
         let first_tid = first.acquire_role::<Tid>().unwrap();
         let first_number = first.root_number();
-        first.mark_task_exited();
-        first_tid.release();
+        first.mark_task_exited().retain_tid(first_tid).complete();
+        assert!(root.lookup(first_number).is_none());
 
         let second = PidReservation::reserve(&root, PidReservationKind::Thread)
             .unwrap()
@@ -2001,8 +2001,7 @@ mod tests {
             .unwrap();
         let second_tid = second.acquire_role::<Tid>().unwrap();
         assert_eq!(second.root_number().get(), first_number.get() + 1);
-        second.mark_task_exited();
-        second_tid.release();
+        second.mark_task_exited().retain_tid(second_tid).complete();
     }
 
     #[cfg(all(test, not(axtest)))]

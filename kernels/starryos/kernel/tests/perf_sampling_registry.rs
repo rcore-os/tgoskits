@@ -6,14 +6,20 @@ mod sampling_registry;
 use sampling_registry::{RegisterError, SamplingRegistry, UnregisterError};
 
 #[test]
-fn stale_unregister_cannot_remove_a_reused_counter_slot() {
+fn stale_generation_cannot_change_a_reused_counter_slot() {
     let mut registry = SamplingRegistry::new();
     registry.register(3, 10, "old").unwrap();
     assert_eq!(registry.unregister(3, 10).unwrap(), "old");
     registry.register(3, 11, "new").unwrap();
 
+    assert_eq!(
+        registry.replace(3, 10, "stale"),
+        Err(UnregisterError::Stale)
+    );
     assert_eq!(registry.unregister(3, 10), Err(UnregisterError::Stale));
     assert_eq!(registry.get_mut(3).map(|value| *value), Some("new"));
+    assert_eq!(registry.replace(3, 11, "updated").unwrap(), "new");
+    assert_eq!(registry.unregister(3, 11).unwrap(), "updated");
 }
 
 #[test]

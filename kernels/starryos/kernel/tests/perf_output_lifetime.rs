@@ -78,6 +78,11 @@ fn detach_restores_the_events_own_ring() {
     assert!(is_redirected);
     assert_eq!(selected.ring_vaddr(), redirected.ring_vaddr());
 
+    assert_eq!(
+        route.effective_output().unwrap().ring_vaddr(),
+        redirected.ring_vaddr()
+    );
+
     route.detach();
     let (selected, is_redirected) = route.effective().unwrap();
     assert!(!is_redirected);

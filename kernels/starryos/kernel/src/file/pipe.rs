@@ -908,7 +908,7 @@ impl Drop for Pipe {
 }
 
 impl Pipe {
-    #[cfg(test)]
+    #[cfg(all(test, axtest))]
     pub fn new() -> (Pipe, Pipe) {
         Self::new_owned((0, 0)).expect("test pipe allocation failed")
     }
@@ -2096,9 +2096,15 @@ mod tests {
             .expect("nonblocking O_RDONLY reopen of an anonymous pipe must succeed");
         assert!(!blocking_reader.nonblocking());
         assert!(nonblocking_reader.nonblocking());
-        assert!(blocking_reader.poll().contains(IoEvents::IN | IoEvents::HUP));
         assert!(
-            nonblocking_reader.poll().contains(IoEvents::IN | IoEvents::HUP),
+            blocking_reader
+                .poll()
+                .contains(IoEvents::IN | IoEvents::HUP)
+        );
+        assert!(
+            nonblocking_reader
+                .poll()
+                .contains(IoEvents::IN | IoEvents::HUP),
             "anonymous pipe O_RDONLY|O_NONBLOCK reopen must not suppress POLLHUP"
         );
 
@@ -2140,8 +2146,16 @@ mod tests {
             .expect("nonblocking O_WRONLY reopen of an anonymous pipe must not return ENXIO");
         assert!(!blocking_writer.nonblocking());
         assert!(nonblocking_writer.nonblocking());
-        assert!(blocking_writer.poll().contains(IoEvents::ERR | IoEvents::OUT));
-        assert!(nonblocking_writer.poll().contains(IoEvents::ERR | IoEvents::OUT));
+        assert!(
+            blocking_writer
+                .poll()
+                .contains(IoEvents::ERR | IoEvents::OUT)
+        );
+        assert!(
+            nonblocking_writer
+                .poll()
+                .contains(IoEvents::ERR | IoEvents::OUT)
+        );
 
         assert!(matches!(
             write_bytes(&blocking_writer, b"a"),
@@ -2168,7 +2182,10 @@ mod tests {
         let reader = path
             .reopen(O_RDONLY)
             .expect("O_RDONLY reopen after both original ends drop must succeed");
-        assert_eq!(reader.stat().expect("reopened reader stat").ino, expected_ino);
+        assert_eq!(
+            reader.stat().expect("reopened reader stat").ino,
+            expected_ino
+        );
         assert!(reader.poll().contains(IoEvents::HUP));
         let mut buf = [0u8; 4];
         assert!(matches!(read_bytes(&reader, &mut buf), Ok(0)));
@@ -2177,7 +2194,10 @@ mod tests {
         let writer = path
             .reopen(O_WRONLY | O_NONBLOCK)
             .expect("O_WRONLY|O_NONBLOCK reopen after both original ends drop must succeed");
-        assert_eq!(writer.stat().expect("reopened writer stat").ino, expected_ino);
+        assert_eq!(
+            writer.stat().expect("reopened writer stat").ino,
+            expected_ino
+        );
         assert!(writer.poll().contains(IoEvents::ERR | IoEvents::OUT));
         assert!(matches!(
             write_bytes(&writer, b"x"),
@@ -2231,10 +2251,7 @@ mod tests {
             O_RDWR | O_DIRECT,
             O_ACCMODE,
         ] {
-            assert!(matches!(
-                path.reopen(flags),
-                Err(StarryError::InvalidInput)
-            ));
+            assert!(matches!(path.reopen(flags), Err(StarryError::InvalidInput)));
             assert_eq!(counts(), (1, 1));
         }
 
