@@ -10,8 +10,9 @@ someboot 的最终 ELF 导出 `x86_64_warm_entry` 符号。可信加载器须已
 record、栈和全部 ACPI 表位于 RESERVED 区域。空或无效记录直接拒绝，不退回冷启动。
 RSDP 的 OEM ID 含非 UTF-8 字节时仍可热启动，但必须通过完整的 ACPI 2.0 描述符校验和检查。
 RSDP 与 XSDT 的保留区、签名、长度和 XSDT 校验和检查仍然生效。
-x86_64 接收端暂不回收上一阶段的 BootReclaimable 内存。确认新栈、页表和异常环境均已接管前，
-不得将这些页交给新内核分配器。
+接收端在完成新栈、页表、异常向量及 CPU 本地区域接管后，才通过 `complete_boot_takeover()` 将
+`BootReclaimable` 转给分配器。冷启动跳过该步骤。固件保留区、MMIO、新镜像与当前初始内存盘均不得提前释放。
+`boot_memory_takeover` 只统计移交的物理区间，分配器可用量还需在用户态核实。
 
 ## StarryNixOS 块根初始化入口
 

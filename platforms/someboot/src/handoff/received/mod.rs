@@ -6,6 +6,9 @@ use crate::boot_cell::BootCell;
 pub(crate) mod loongarch64;
 
 #[cfg(any(target_arch = "x86_64", target_arch = "loongarch64"))]
+pub(crate) mod takeover;
+
+#[cfg(any(target_arch = "x86_64", target_arch = "loongarch64"))]
 use crate::{
     handoff::protocol::memory_kind,
     mem::{MemoryDescriptor, MemoryType, add_memory_descriptor},

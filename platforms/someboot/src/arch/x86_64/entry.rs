@@ -65,7 +65,10 @@ pub unsafe extern "C" fn x86_64_warm_entry_rust(pointer: *const HandoffRecord, r
         .unwrap_or_else(|_| reject("invalid command line"));
     // Publish only state that passed validation above.
     // SAFETY: the warm entry runs once on the boot CPU before SMP.
-    unsafe { crate::handoff::received::remember(record.metadata()) };
+    unsafe {
+        crate::handoff::received::remember(record.metadata());
+        crate::handoff::received::takeover::mark_warm();
+    }
     crate::acpi::set_rsdp(rsdp as *const core::ffi::c_void);
     if record.cmdline_len != 0 {
         crate::cmdline::set_cmdline(cmdline);
@@ -76,8 +79,7 @@ pub unsafe extern "C" fn x86_64_warm_entry_rust(pointer: *const HandoffRecord, r
         crate::boot_payload::stage_uefi(record.archive.start as usize, end as usize);
     }
     crate::entry::prepare_primary(info, None);
-    // Keep inherited BootReclaimable ranges reserved. x86 has no takeover
-    // step proving the old stack and page tables are no longer in use.
+    // BootReclaimable stays unavailable until complete_boot_takeover.
     crate::handoff::received::restore_inherited_memory_map(&map);
     enter_with_boot_state(crate::entry::direct_plan())
 }
