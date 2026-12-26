@@ -105,16 +105,27 @@ pub unsafe extern "C" fn _head() {
 
 /// Position-independent raw-image entry before any Rust execution.
 ///
-/// The direct-loader path cannot call even a small Rust relocation helper:
-/// its prologue or GOT loads may themselves require the still-unapplied dynamic
-/// relocations. This naked loop reaches the relocation table only through
-/// RIP-relative references, applies `R_X86_64_RELATIVE`, marks the path as
-/// non-UEFI, and only then transfers control to the ordinary Rust entry.
+/// Cold entry and the exported `x86_64_warm_entry` alias share one RIP-relative
+/// relocation loop, apply `R_X86_64_RELATIVE`, and clear DF before entering
+/// Rust. Cold entry clears the warm arguments; warm entry preserves SysV RDI/RSI
+/// for the Rust receiver, which rejects a null record without a cold fallback.
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".head.text.100.raw_entry")]
 pub unsafe extern "C" fn x86_64_raw_entry() -> ! {
     naked_asm!(
+        // Cold boot starts at x86_64_raw_entry and clears every warm argument.
+        "xor edi, edi",
+        "xor esi, esi",
+        "xor edx, edx",
+        "jmp 5f",
+        // Warm boot enters at the exported alias inside the same function so
+        // the relocation loop below stays single-copy.
+        ".globl x86_64_warm_entry",
+        ".type x86_64_warm_entry, @function",
+        ".set x86_64_warm_entry, .",
+        "mov edx, 1",
+        "5:",
         "lea r8, [rip + {head}]",
         "mov r9, {linked_base}",
         "sub r8, r9",
@@ -135,11 +146,15 @@ pub unsafe extern "C" fn x86_64_raw_entry() -> ! {
         "add r9, 24",
         "jmp 2b",
         "4:",
-        "xor edi, edi",
+        "cld",
+        "test edx, edx",
+        "jnz {warm_entry}",
         "jmp {rust_entry}",
+        ".size x86_64_warm_entry, . - x86_64_warm_entry",
         head = sym _head,
         linked_base = const KERNEL_BASE,
         relative_relocation = const 8_u32,
         rust_entry = sym super::entry::kernel_entry,
+        warm_entry = sym super::entry::x86_64_warm_entry_rust,
     )
 }

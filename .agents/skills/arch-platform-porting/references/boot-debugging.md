@@ -3,6 +3,17 @@
 核对热入口 ELF 时，检查 `Someboot` note 的名称、机器类型和入口偏移。名称含结尾零字节共 9 字节，不按目标操作系统名识别。
 接收端的链接基址为 `0xffff_ffff_8000_0000`，与加载端地址无关。RISC-V64 不接受搬迁后的低地址恒等映射镜像，否则目标映射会与原有物理内存直接映射冲突。
 
+## x86_64 ACPI 热启动入口
+
+someboot 的最终 ELF 导出 `x86_64_warm_entry` 符号。可信加载器须已验证重定位和映射，并在单核、关闭本地中断、恒等映射和 SysV `RSP % 16 == 8` 条件下进入。
+此时 RDI 为有效 post-EBS v4 且 `resource_count=0` 的 `HandoffRecord`，RSI 为 ACPI 2 RSDP 物理地址。
+record、栈和全部 ACPI 表位于 RESERVED 区域。空或无效记录直接拒绝，不退回冷启动。
+RSDP 的 OEM ID 含非 UTF-8 字节时仍可热启动，但必须通过完整的 ACPI 2.0 描述符校验和检查。
+RSDP 与 XSDT 的保留区、签名、长度和 XSDT 校验和检查仍然生效。
+接收端在完成新栈、页表、异常向量及 CPU 本地区域接管后，才通过 `complete_boot_takeover()` 将
+`BootReclaimable` 转给分配器。冷启动跳过该步骤。固件保留区、MMIO、新镜像与当前初始内存盘均不得提前释放。
+`boot_memory_takeover` 只统计移交的物理区间，分配器可用量还需在用户态核实。
+
 ## StarryNixOS 块根初始化入口
 
 `apps/starry/nixos/flake.nix` 的 `mkRootfs` 生成 `/init` 链接；块根默认候选
