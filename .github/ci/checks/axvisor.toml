@@ -239,9 +239,7 @@ cases = ["board/asus-nuc15crh/linux"]
 # resource_group = "tianhong-minipc-d3"
 # timeout_minutes = 45
 # download_xtask_bin_artifact = true
-# command = '''
-# target/debug/tg-xtask axvisor test board --test-case board/tianhong-minipc-d3/linux --board tianhong-minipc-d3
-# '''
+# command = "cargo xtask axvisor test board --board tianhong-minipc-d3 --test-case linux"
 
 # [[check.suite]]
 # kind = "axvisor-board"
