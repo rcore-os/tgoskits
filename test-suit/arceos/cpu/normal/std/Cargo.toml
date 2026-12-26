@@ -5,6 +5,9 @@ edition.workspace = true
 publish = false
 build = "../build.rs"
 
+[features]
+hv = ["axplat-dyn/hv", "cpu-tests/hv"]
+
 [[bin]]
 name = "arceos-cpu-normal-std"
 path = "../main.rs"

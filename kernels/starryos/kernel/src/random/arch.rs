@@ -14,9 +14,9 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use ax_irq::{CpuId, run_on_cpu_sync};
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use ax_percpu::cpu_num;
-use ax_irq::CpuId;
-use ax_irq::run_on_cpu_sync;
 
 /// Settles which random instructions every online CPU implements. Runs once at
 /// boot after the secondary CPUs are up; until then none is used.
