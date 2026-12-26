@@ -1,84 +1,28 @@
-<h1 align="center">ax-plat</h1>
+# ax-plat
 
-<p align="center">This crate provides a unified abstraction layer for diverse hardware platforms</p>
+本组件定义内核向平台请求硬件操作的接口。下游选择一个内核后，通过该内核的 `platform` 模块访问接口、参数类型和实现宏。每项必需的操作由最终镜像中的一个实现者提供。
 
-<div align="center">
+## 1. 平台如何接入
 
-[![Crates.io](https://img.shields.io/crates/v/ax-plat.svg)](https://crates.io/crates/ax-plat)
-[![Docs.rs](https://docs.rs/ax-plat/badge.svg)](https://docs.rs/ax-plat)
-[![Rust](https://img.shields.io/badge/edition-2024-orange.svg)](https://www.rust-lang.org/)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
-
-</div>
-
-[English](README.md) | 中文
-
-# 介绍
-
-`ax-plat` 提供了 This crate provides a unified abstraction layer for diverse hardware platforms。它是 TGOSKits 组件集合的一部分，可用于集成 ArceOS、AxVisor 及相关底层系统软件的 Rust 项目。
-
-
-> ax-plat 派生自 ArceOS 平台 crate 项目。
-
-## 快速开始
-
-### 添加依赖
-
-在 `Cargo.toml` 中加入：
-
-```toml
-[dependencies]
-ax-plat = "0.5.1"
-```
-
-### 检查与测试
-
-```bash
-# 进入 crate 目录
-cd components/ax-plat
-
-# 代码格式化
-cargo fmt --all
-
-# 运行 clippy
-cargo clippy --all-targets --all-features
-
-# 运行测试
-cargo test --all-features
-
-# 生成文档
-cargo doc --no-deps
-```
-
-## 集成方式
-
-### 示例
+板卡工程负责启动栈、内存范围、处理器本地存储和最终链接。以 ArceOS 为例，板卡通过内核提供的宏实现平台名称查询。
 
 ```rust
-use ax_plat as _;
+use arceos::platform::{impl_extern_trait, platform::PlatformInfoIf};
 
-fn main() {
-    // 在这里将 `ax-plat` 集成到你的项目中。
+struct Board;
+
+#[impl_extern_trait]
+impl PlatformInfoIf for Board {
+    fn platform_name() -> &'static str {
+        "static-virt"
+    }
 }
 ```
 
-### 文档
+启动所需的完整实现见[独立静态平台](../../platforms/examples/static)。已知硬件布局的开发板可以直接描述资源。依赖设备树或固件发现的项目可参考[官方动态平台](../../platforms/examples/axplat-dyn)。
 
-生成并查看 API 文档：
+## 2. 能力由谁负责
 
-```bash
-cargo doc --no-deps --open
-```
+平台提供启动参数、内存范围、串口、时钟和中断控制器。处理器后端提供寄存器、异常、上下文切换和页表项操作。主处理器完成硬件准备后交出 `PrimaryBoot`。启用多核时，每个从处理器分别交出 `SecondaryBoot`。
 
-在线文档：[docs.rs/ax-plat](https://docs.rs/ax-plat)
-
-# 贡献
-
-1. Fork 仓库并创建分支
-2. 在本地运行格式化与检查
-3. 运行与该 crate 相关的测试
-4. 提交 PR 并确保 CI 通过
-
-# 许可证
-
-本项目采用 Apache License 2.0 许可证。详情见 [LICENSE](./LICENSE)。
+公共组件分别负责中断登记和分派、时间换算、页表和跨核失效。板卡只需要实现所选能力对应的硬件操作。各项安全前提和启动顺序见[平台契约](../../docs/docs/architecture/platform/contract.md)。

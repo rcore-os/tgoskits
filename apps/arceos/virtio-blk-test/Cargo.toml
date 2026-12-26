@@ -6,7 +6,7 @@ publish = false
 
 [features]
 default = ["arceos"]
-arceos = ["dep:ax-plat", "dep:ax-std", "ax-std/arceos"]
+arceos = ["ax-plat/fdt", "dep:ax-plat", "dep:ax-std", "ax-std/arceos"]
 
 [dependencies]
 ax-plat = { workspace = true, optional = true }

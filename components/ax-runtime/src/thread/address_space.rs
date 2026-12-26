@@ -350,7 +350,7 @@ impl AddressSpaceCpuState {
                 // coalesced with another sender which subsequently failed.
                 // Report at most once per MM/CPU; the owner's retry worker may
                 // keep trying indefinitely after a permanent controller fault.
-                Err(error) => {
+                Err(_error) => {
                     if self
                         .lazy_reclaim_failures_reported
                         .fetch_or(1usize << cpu, Ordering::Relaxed)
@@ -365,7 +365,7 @@ impl AddressSpaceCpuState {
                     let _ = crate::serial::try_publish_deferred_record(
                         ax_log::RecordMeta::log(),
                         format_args!(
-                            "lazy MM reclaim notification to CPU {cpu} failed: {error:?}\n"
+                            "lazy MM reclaim notification to CPU {cpu} failed: {_error:?}\n"
                         ),
                     );
                 }

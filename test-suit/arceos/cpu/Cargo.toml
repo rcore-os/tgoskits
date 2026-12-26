@@ -14,11 +14,19 @@ default = []
 paging = ["dep:ax-runtime", "dep:someboot", "dep:ax-mm", "ax-std/paging", "ax-std/ipi"]
 fp-context = ["ax-cpu/fp-simd", "ax-std/fp-simd"]
 pmu = ["ax-cpu/pmu", "ax-std/ipi"]
-kernel-access = ["ax-cpu/exception-table", "ax-std/paging"]
-user-entry = ["kernel-access", "ax-cpu/uspace", "ax-cpu/pmu", "ax-std/uspace", "ax-std/ipi", "ax-std/smp"]
+kernel-access = ["dep:ax-mm", "ax-cpu/exception-table", "ax-std/paging"]
+user-entry = [
+    "kernel-access",
+    "ax-cpu/pmu",
+    "ax-cpu/uspace",
+    "ax-runtime/native-uspace",
+    "ax-std/uspace",
+    "ax-std/ipi",
+    "ax-std/smp",
+]
 hypervisor-probe = []
 virtualization-lifecycle = ["ax-cpu/virtualization", "ax-std/fp-simd"]
-guest-entry = ["ax-cpu/virtualization", "ax-std/fp-simd", "ax-std/paging"]
+guest-entry = ["dep:ax-mm", "ax-cpu/virtualization", "ax-std/fp-simd", "ax-std/paging"]
 trap-entry = ["ax-cpu/context"]
 unaligned-fixup = ["ax-cpu/exception-table"]
 cpufreq = ["pmu", "dep:ax-driver", "ax-driver/rk3588-cpufreq-thermal-test", "dep:ax-runtime"]

@@ -18,7 +18,7 @@ impl EmptyUserTable {
     pub fn install() -> Self {
         let table = ax_mm::paging::PageTable::new(ax_mm::paging::PagingAllocator).unwrap();
         let irq = IrqSaveGuard::new();
-        let mut saved_root = 0;
+        let saved_root: u64;
         // SAFETY: this CPU retains its complete TTBR0 value, including ASID, in
         // a register for the duration of the window. The empty table is owned
         // by the returned guard, which restores the value before releasing it.

@@ -68,7 +68,7 @@ struct UserProgram {
     hardware_tag: u16,
 }
 
-fn load_user_word(context: &mut thread::UserExecutionContext, entry: usize) -> usize {
+fn load_user_word(context: &mut thread::UserExecutionContext<UserContext>, entry: usize) -> usize {
     context.set_ip(entry);
     context.set_arg0(DATA);
     loop {
@@ -90,7 +90,7 @@ fn handle(_: ax_irq::IrqContext) -> ax_irq::IrqReturn {
     pmu.disable(CounterId::CYCLE).unwrap();
     pmu.disable_overflow_irq(CounterId::CYCLE).unwrap();
     let snapshot = ax_irq::interrupted_context().expect("PMU IRQ snapshot");
-    if snapshot.privilege == ax_cpu::trap::InterruptedPrivilege::Kernel {
+    if snapshot.privilege == ax_irq::InterruptedPrivilege::Kernel {
         let kernel = ax_plat::mem::virtual_address_space().unwrap().kernel();
         assert!(kernel.contains(snapshot.pc.into()));
         assert!(kernel.contains(snapshot.sp.into()));
@@ -103,7 +103,7 @@ fn handle(_: ax_irq::IrqContext) -> ax_irq::IrqReturn {
         KERNEL_IRQS.fetch_add(1, Ordering::Release);
         return ax_irq::IrqReturn::Handled;
     }
-    assert_eq!(snapshot.privilege, ax_cpu::trap::InterruptedPrivilege::User);
+    assert_eq!(snapshot.privilege, ax_irq::InterruptedPrivilege::User);
     assert_eq!(snapshot.sp, STACK_TOP);
     assert_eq!(snapshot.fp, STACK_TOP);
     assert!((CODE..CODE + 32).contains(&snapshot.pc));

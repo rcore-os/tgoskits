@@ -6,8 +6,7 @@ use core::ptr;
 use ax_std::println;
 use uefi_raw::{Status, table::system::SystemTable, time::Time};
 
-#[unsafe(no_mangle)]
-extern "C" fn main() {
+fn check_runtime_services() {
     const SV39_HIGH_START: usize = 0xffff_ffc0_0000_0000;
 
     let table = someboot::firmware_system_table()
@@ -37,5 +36,5 @@ extern "C" fn main() {
 axplat_dyn::entry!(start, arceos::start_secondary);
 
 fn start(boot: arceos::PrimaryBoot) -> ! {
-    arceos::start(boot, || main())
+    arceos::start(boot, check_runtime_services)
 }

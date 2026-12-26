@@ -6,7 +6,7 @@ publish = false
 
 [features]
 default = ["arceos"]
-arceos = ["dep:ax-mm", "dep:ax-std", "ax-std/arceos", "dep:fdt-parser"]
+arceos = ["ax-plat/fdt", "dep:ax-mm", "dep:ax-std", "ax-std/arceos", "dep:fdt-parser"]
 
 [dependencies]
 ax-plat.workspace = true

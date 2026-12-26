@@ -22,10 +22,7 @@ fn handle(_: ax_irq::IrqContext) -> ax_irq::IrqReturn {
         .unwrap();
     assert_eq!(pmu.overflow_status() & bit, 0);
     let snapshot = ax_irq::interrupted_context().expect("native IRQ snapshot");
-    assert_eq!(
-        snapshot.privilege,
-        ax_cpu::trap::InterruptedPrivilege::Kernel
-    );
+    assert_eq!(snapshot.privilege, ax_irq::InterruptedPrivilege::Kernel);
     assert_ne!(snapshot.pc, 0);
     assert_ne!(snapshot.sp, 0);
     PCS[cpu].store(snapshot.pc, Ordering::Relaxed);
