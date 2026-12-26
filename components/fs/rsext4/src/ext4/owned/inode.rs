@@ -423,6 +423,41 @@ where
         )
     }
 
+    /// Persists cached bytes without repeating logical write metadata changes.
+    pub fn writeback_inode(
+        &mut self,
+        number: InodeNumber,
+        offset: u64,
+        input: &[u8],
+    ) -> Ext4Result<()> {
+        self.ensure_writable("inode:writeback")?;
+        self.writes.ensure_inode_idle(number)?;
+        write_inode_data_with_policy(
+            &mut self.device,
+            &mut self.filesystem,
+            number,
+            offset,
+            input,
+            WriteMetadataPolicy::Preserve,
+        )
+    }
+
+    /// Records a logical write before the cache exposes modified data.
+    pub fn prepare_cached_write(&mut self, number: InodeNumber) -> Ext4Result<()> {
+        self.ensure_writable("inode:cached_write")?;
+        self.writes.ensure_inode_idle(number)?;
+        let mut inode = self.filesystem.get_inode_by_num(&mut self.device, number)?;
+        if inode.i_mode & Ext4Inode::S_IFMT != Ext4Inode::S_IFREG {
+            return Err(Ext4Error::invalid_input());
+        }
+        self.filesystem.finalize_inode_update(
+            &mut self.device,
+            number,
+            &mut inode,
+            Ext4InodeMetadataUpdate::write_access(),
+        )
+    }
+
     /// Resizes inode `number` to exactly `size` bytes.
     ///
     /// Extends the inode when growing and releases blocks made unreachable when

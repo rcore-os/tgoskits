@@ -8,6 +8,7 @@ pub(super) fn write_legacy_inode_data<B: BlockIo>(
     inode_num: InodeNumber,
     mut inode: Ext4Inode,
     write: WriteSlice<'_>,
+    policy: WriteMetadataPolicy,
 ) -> Ext4Result<()> {
     let original_inode = inode;
     let old_size = inode.size();
@@ -35,12 +36,7 @@ pub(super) fn write_legacy_inode_data<B: BlockIo>(
             inode.i_size_high = (write.end >> 32) as u32;
         }
         inode_update_attempted = true;
-        fs.finalize_inode_update(
-            device,
-            inode_num,
-            &mut inode,
-            Ext4InodeMetadataUpdate::write_access(),
-        )
+        fs.finalize_inode_update(device, inode_num, &mut inode, policy.metadata_update())
     })();
 
     match operation {

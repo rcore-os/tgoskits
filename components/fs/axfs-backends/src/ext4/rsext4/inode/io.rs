@@ -45,13 +45,19 @@ impl RegularFileOps for Inode {
     }
 
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
+        self.write_data(buf, offset, false)
+    }
+
+    fn writeback_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
+        self.write_data(buf, offset, true)
+    }
+
+    fn prepare_cached_write(&self) -> VfsResult<()> {
         let _inode = self.content_access().write()?;
         let (_operation, _) = self.admit_regular_data()?;
-        // Use inode-number-based write so open-unlinked regular files remain
-        // writable after their directory entry has been removed.
-        self.write_locked(buf, offset).map_err(into_vfs_err)?;
-        self.finish_metadata_change()?;
-        Ok(buf.len())
+        self.mutate(|ext4| ext4.prepare_cached_write(self.number()))
+            .map_err(into_vfs_err)?;
+        self.finish_metadata_change()
     }
 
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
@@ -59,7 +65,8 @@ impl RegularFileOps for Inode {
         // The chosen append offset is stable across log-space waits. Every
         // independently opened handle for this inode shares content-write exclusion.
         let (_operation, length) = self.admit_regular_data()?;
-        self.write_locked(buf, length).map_err(into_vfs_err)?;
+        self.write_locked(buf, length, false)
+            .map_err(into_vfs_err)?;
         self.finish_metadata_change()?;
         let end = length
             .checked_add(buf.len() as u64)
@@ -125,7 +132,16 @@ impl Inode {
         Ok((operation, inode.size))
     }
 
-    fn write_locked(&self, bytes: &[u8], offset: u64) -> rsext4::Ext4Result<()> {
+    fn write_data(&self, buf: &[u8], offset: u64, writeback: bool) -> VfsResult<usize> {
+        let _inode = self.content_access().write()?;
+        let (_operation, _) = self.admit_regular_data()?;
+        self.write_locked(buf, offset, writeback)
+            .map_err(into_vfs_err)?;
+        self.finish_metadata_change()?;
+        Ok(buf.len())
+    }
+
+    fn write_locked(&self, bytes: &[u8], offset: u64, writeback: bool) -> rsext4::Ext4Result<()> {
         if self
             .fs()
             .lock()
@@ -133,10 +149,10 @@ impl Inode {
             .inode_has_restartable_writes(self.number())?
         {
             self.fs()
-                .write_admitted_extent_inode(self.number(), offset, bytes)
+                .write_admitted_extent_inode(self.number(), offset, bytes, writeback)
         } else {
             self.fs()
-                .write_admitted_legacy_inode(self.number(), offset, bytes)
+                .write_admitted_legacy_inode(self.number(), offset, bytes, writeback)
         }
     }
 }

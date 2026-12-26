@@ -634,6 +634,47 @@ cleanup:
 	TEST_DONE();
 }
 
+static void test_writeback_and_cached_write_setid(const char *ext4_dir)
+{
+	TEST_START("writeback_and_cached_write_setid");
+	const struct timespec fixed_times[2] = {
+		{ 1600000000, 123456789 },
+		{ 1600000001, 987654321 },
+	};
+	struct stat st = { 0 };
+	char path[256];
+	int n = snprintf(path, sizeof(path), "%s/setid", ext4_dir);
+	CHECK(n > 0 && (size_t)n < sizeof(path), "build setid path");
+	if (fail_count)
+		TEST_DONE();
+
+	int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0755);
+	CHECK(fd >= 0, "create setid file");
+	if (fd < 0)
+		TEST_DONE();
+
+	CHECK_RET(write(fd, "hello", 5), 5, "dirty cached page");
+	CHECK_RET(fchmod(fd, 04755), 0, "chmod 04755");
+	CHECK_RET(syscall(SYS_utimensat, fd, NULL, fixed_times, 0), 0,
+		  "set fixed timestamps");
+	CHECK_RET(fsync(fd), 0, "flush dirty page");
+	CHECK_RET(fstat(fd, &st), 0, "fstat after fsync");
+	CHECK((st.st_mode & 07777) == 04755, "writeback preserves setuid");
+	CHECK(timespec_eq(st.st_mtim, fixed_times[1]), "writeback preserves mtime");
+
+	CHECK_RET(fchmod(fd, 06755), 0, "chmod 06755");
+	CHECK_RET(pwrite(fd, "", 0, 0), 0, "zero-length write");
+	CHECK_RET(fstat(fd, &st), 0, "fstat after zero-length write");
+	CHECK((st.st_mode & 07777) == 06755, "zero-length write preserves setid");
+	CHECK_RET(pwrite(fd, "world", 5, 0), 5, "overwrite cached page");
+	CHECK_RET(fstat(fd, &st), 0, "fstat after cached overwrite");
+	CHECK((st.st_mode & 07777) == 0755, "cached overwrite clears setid");
+
+	CHECK_CLEANUP(close(fd) == 0, "close setid file");
+	CHECK_CLEANUP(unlink(path) == 0, "unlink setid file");
+	TEST_DONE();
+}
+
 int main(void)
 {
 	printf("STARRY_GROUPED_TEST_START\n");
@@ -648,6 +689,7 @@ int main(void)
 		failed_tests++;
 	} else {
 		test_utimens_abi_on_dir("utimens_abi_ext4", ext4_dir, 1);
+		test_writeback_and_cached_write_setid(ext4_dir);
 		if (rmdir(ext4_dir) != 0) {
 			perror("FAIL:main: cleanup_failure rmdir ext4_dir");
 			cleanup_failures++;

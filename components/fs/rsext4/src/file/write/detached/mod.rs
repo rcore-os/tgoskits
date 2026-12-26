@@ -103,11 +103,12 @@ impl CompletedFileWrite {
         &mut self,
         device: &mut Jbd2Dev<B>,
         fs: &mut Ext4FileSystem,
+        policy: WriteMetadataPolicy,
     ) -> Ext4Result<()> {
         self.result?;
         device.discard_detached_data_image()?;
         if let Some(unwritten) = &mut self.metadata.unwritten {
-            return unwritten.finish_detached(device, fs, self.metadata.end);
+            return unwritten.finish_detached(device, fs, self.metadata.end, policy);
         }
         let number = self.metadata.inode;
         let mut inode = fs.get_inode_by_num(device, number)?;
@@ -115,11 +116,6 @@ impl CompletedFileWrite {
             inode.i_size_lo = self.metadata.end as u32;
             inode.i_size_high = (self.metadata.end >> 32) as u32;
         }
-        fs.finalize_inode_update(
-            device,
-            number,
-            &mut inode,
-            Ext4InodeMetadataUpdate::write_access(),
-        )
+        fs.finalize_inode_update(device, number, &mut inode, policy.metadata_update())
     }
 }

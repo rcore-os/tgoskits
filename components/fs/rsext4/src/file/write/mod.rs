@@ -39,6 +39,24 @@ pub fn write_inode_data<B: BlockIo>(
     offset: u64,
     data: &[u8],
 ) -> Ext4Result<()> {
+    write_inode_data_with_policy(
+        device,
+        fs,
+        inode_num,
+        offset,
+        data,
+        WriteMetadataPolicy::UpdateWriteAccess,
+    )
+}
+
+pub(crate) fn write_inode_data_with_policy<B: BlockIo>(
+    device: &mut Jbd2Dev<B>,
+    fs: &mut Ext4FileSystem,
+    inode_num: InodeNumber,
+    offset: u64,
+    data: &[u8],
+    policy: WriteMetadataPolicy,
+) -> Ext4Result<()> {
     if data.is_empty() {
         return Ok(());
     }
@@ -67,7 +85,7 @@ pub fn write_inode_data<B: BlockIo>(
 
     let write = WriteSlice { offset, end, data };
     if !inode.uses_extents() {
-        return write_legacy_inode_data(device, fs, inode_num, inode, write);
+        return write_legacy_inode_data(device, fs, inode_num, inode, write, policy);
     }
 
     if extent_write_needs_preparation(
@@ -86,6 +104,7 @@ pub fn write_inode_data<B: BlockIo>(
                 logical: start_lbn as u32..=end_lbn as u32,
             },
             &write,
+            policy,
         );
     }
 
@@ -130,12 +149,7 @@ pub fn write_inode_data<B: BlockIo>(
         inode.i_size_high = (end >> 32) as u32;
     }
 
-    fs.finalize_inode_update(
-        device,
-        inode_num,
-        &mut inode,
-        Ext4InodeMetadataUpdate::write_access(),
-    )?;
+    fs.finalize_inode_update(device, inode_num, &mut inode, policy.metadata_update())?;
 
     Ok(())
 }

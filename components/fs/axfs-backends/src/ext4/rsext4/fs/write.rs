@@ -33,6 +33,7 @@ impl Ext4Filesystem {
         inode: InodeNumber,
         offset: u64,
         input: &[u8],
+        writeback: bool,
     ) -> rsext4::Ext4Result<()> {
         let prepared = self.with_admitted_writeback_progress(|state| {
             state.ext4.prepare_inode_write(inode, offset, input)
@@ -44,11 +45,19 @@ impl Ext4Filesystem {
                     receipt: prepared.execute(),
                 };
                 self.with_admitted_writeback_progress(|state| {
-                    state.ext4.finish_inode_write(&mut completed.receipt)
+                    if writeback {
+                        state.ext4.finish_inode_writeback(&mut completed.receipt)
+                    } else {
+                        state.ext4.finish_inode_write(&mut completed.receipt)
+                    }
                 })
             }
             None => self.with_admitted_writeback_progress(|state| {
-                state.ext4.write_inode(inode, offset, input)
+                if writeback {
+                    state.ext4.writeback_inode(inode, offset, input)
+                } else {
+                    state.ext4.write_inode(inode, offset, input)
+                }
             }),
         }
     }
