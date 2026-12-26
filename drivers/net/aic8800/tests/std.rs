@@ -1,3 +1,6 @@
+#[path = "../build_support/firmware_download.rs"]
+mod firmware_download;
+
 use aic8800::{
     AicAction, AicDevice, AicInput, AicInputEvent, ChipVariant, MonotonicTime, SdioCompletion,
     SdioRequestKind, SdioResponse,
