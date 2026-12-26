@@ -157,13 +157,31 @@ impl Inotify {
             })
             .collect::<Vec<_>>();
 
-        if events.is_empty() {
+        // Linux retires every watch on the deleted object and queues IN_IGNORED
+        // for it, even when the caller did not request IN_DELETE_SELF. Without
+        // this a watcher that only asked for IN_MODIFY never learns that its
+        // watch is gone, and the stale entry keeps matching a later object that
+        // reuses the same path.
+        let retired = state
+            .watches
+            .iter()
+            .filter(|(_, watch)| watch.path == path)
+            .map(|(wd, _)| *wd)
+            .collect::<Vec<_>>();
+
+        if events.is_empty() && retired.is_empty() {
             return;
         }
+
         for (wd, mask, name) in events {
             Self::push_event(&mut state.queue, wd, mask, name.as_deref());
         }
-        state.watches.retain(|_, watch| watch.path != path);
+        if !retired.is_empty() {
+            state.watches.retain(|_, watch| watch.path != path);
+            for wd in retired {
+                Self::push_event(&mut state.queue, wd, IN_IGNORED, None);
+            }
+        }
         drop(state);
         // Delete events are queued before waking readers.
         unsafe { self.poll_rx.wake(IoEvents::IN) };
