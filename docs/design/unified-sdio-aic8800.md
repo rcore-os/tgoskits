@@ -320,7 +320,7 @@ Linux 为 `func`/`func_msg` 分别注册 handler 并 drain 两个 FIFO 的所有
 
 普通 WEXT 连接和编译期 station 启动事务都由 `ax-net` 在提交 owner transaction
 前从运行时 CSPRNG 补齐熵；显式 `connect_wpa2_pmk_with_entropy` 保持优先。CSPRNG 只能由
-`ax_hal::boot::boot_entropy()` 的
+`ax_plat::boot::boot_entropy()` 的
 可信 UEFI RNG 或精确 32 字节 FDT `/chosen/rng-seed` 初始化。板级 runner 为每次
 运行生成临时 DTB 副本并注入新 seed；静态 DTB、时间、计数器、地址和 MAC 都不是
 随机源。缺少可信 seed 时安全连接 fail closed。

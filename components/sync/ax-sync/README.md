@@ -58,4 +58,4 @@
 
 ### 3.2 兼容层隔离
 
-0.4 和 0.5 的 `lock_api` 类型不兼容。0.5 使用按值传递的实际关联 Guard，不能把较旧版本的 Guard 标记当成真实获取状态。仍依赖 0.4 的 StarryOS probe 适配保留在其 OS 集成模块，不使用 ax-sync 0.5 入口。
+0.4 和 0.5 的 `lock_api` 类型不兼容。0.5 使用按值传递的实际关联 Guard，不能把较旧版本的 Guard 标记当成真实获取状态。Starry 的[探针锁适配](../../../kernels/starry/src/compat/probe_locks.rs)仍依赖 0.4，单独维护在内核的兼容模块中。

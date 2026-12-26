@@ -59,17 +59,23 @@ from the same crate graph:
 
 ```toml
 [dependencies]
+ax-driver.workspace = true
+ax-runtime = { workspace = true, features = ["ext-ld"] }
+axplat-dyn = { workspace = true, optional = true }
+starry = { workspace = true, features = ["linux", "dev-log", "ext4"] }
+ax-std = { workspace = true, default-features = false, features = [
+  "alloc",
+  "fd",
+  "ext-ld",
+  "fs",
+] }
+
 kmod-tools.workspace = true
-starry-kernel = { workspace = true, features = [...] }
-ax-runtime = { workspace = true, features = [...] }
-ax-std = { workspace = true, features = [...] }
 ```
 
-Add lower-level ArceOS crates such as `ax-hal`, `ax-driver`, or `axplat-dyn`
-only when the module directly uses their APIs. Do not use module features to
-select a platform path; the kernel build always provides `axplat-dyn`.
+以上依赖取自 [hello 模块](hello/Cargo.toml)。由平台工程选择硬件实现。模块只在直接调用平台接口时引入对应依赖，使用 `axplat-dyn?` 转发功能不会主动启用动态平台。
 
-Do not depend on a different version of `starry-kernel`, `ax-std`, `ax-runtime`,
+Do not depend on a different version of `starry`, `ax-std`, `ax-runtime`,
 or platform crates. A Rust kmod may contain undefined Rust `core`/`alloc` and
 kernel symbols that must match the kernel ELF exactly.
 
@@ -81,14 +87,13 @@ be a subset of, or equal to, the kernel build's enabled capabilities; when in
 doubt, make the module package expose the same board and device features as
 `starry` and forward them to the same crates.
 
-The dynamic platform path is mandatory and comes from the kernel build context.
 Modules should only forward optional capabilities they actually need, for
 example SMP:
 
 ```toml
 [features]
 default = []
-smp = ["ax-runtime/smp", "ax-hal/smp"]
+smp = ["ax-runtime/smp", "axplat-dyn?/smp", "starry/smp"]
 ```
 
 Input and vsock kernel interfaces are always compiled. Hardware-dependent

@@ -34,7 +34,7 @@ x86 的 `paging::EptEntry` 与原生 `Pte` 分开。`EptFlags` 表达权限、�
 
 AArch64 的 `paging::Stage2Pte` 独立于 EL1/EL2 stage-1 格式，使用非 FWB 的 MemAttr 与 S2AP。读写权限分别由位 6 和位 7 表达，Normal Non-cacheable 的 MemAttr 为 `0b0101`。RISC-V G-stage、AMD NPT 和 LoongArch 客户机表通过原生描述符的显式标志复用相同位布局，分别保留上层的页表几何和属性策略。
 
-`mmu::flush_tlb_range` 在本地 IRQ 关闭期间覆盖范围触及的全部页面，非对齐边界也包括在内；溢出或超过架构阈值时执行本地全量失效。x86 全量失效包含 global 项，优先使用 INVPCID，否则在本核保护下翻转并恢复 PGE。`ax-hal` 保留跨核集合、发布代数与完成等待，直接消费者不再经过 HAL 的本地 CPU 转发接口。
+`mmu::flush_tlb_range` 在本地 IRQ 关闭期间覆盖范围触及的全部页面，非对齐边界也包括在内；溢出或超过架构阈值时执行本地全量失效。x86 全量失效包含 global 项，优先使用 INVPCID，否则在本核保护下翻转并恢复 PGE。[`ax-mm`](../../memory/ax-mm/src/cache.rs) 记录参与失效的处理器集合、发布代数并等待各核完成。
 
 `interrupt`、`cache`、`barrier`、`mmu` 和 `boot` 提供对应功能。`DEVICE` 与 `UNCACHED` 不保证在所有架构上具有不同编码：x86 当前均使用 UC；不带扩展的 RISC-V Sv 页表不含内存属性字段。
 
@@ -54,13 +54,13 @@ CPU 层定义需要外部提供的服务，最终系统通过 `trait-ffi` 绑定
 
 ### 2.1 异常诊断
 
-`trap::diagnostics::TrapDiagnostics` 接收 `BacktraceRegisters` 并格式化回溯。`ax-hal::cpu_diagnostics` 调用运行期栈展开器；CPU 层不依赖 `axbacktrace`。提供者必须适用于异常上下文，不得假设寄存器中的地址一定可读，也不能保存格式化器或栈内存引用。
+`trap::diagnostics::TrapDiagnostics` 接收 `BacktraceRegisters` 并格式化回溯。`axplat_arch::cpu_diagnostics` 调用运行期栈展开器；CPU 层不依赖 `axbacktrace`。提供者必须适用于异常上下文，不得假设寄存器中的地址一定可读，也不能保存格式化器或栈内存引用。
 
 `trap::fatal::FatalTrap` 由 `ax-runtime::panic_output` 静态提供，接收借用的格式化记录并终止系统。AArch64 客户机向量遇到不可恢复的当前 EL 同步异常或无效异常时，直接调用该服务，不经过 Rust panic hook。运行期先关中断，以 CPU-local 区域取得 panic 所有权，再通过 emergency console 输出；不会访问任务抢占状态或对异常栈作回溯。递归或并发故障直接关机，避免故障 CPU 持锁停驻后让其余 CPU 永久等待。
 
 ### 2.2 x86 描述符存储
 
-`boot::TrapStorageProvider` 为每个 CPU 交出一次 GDT、TSS 和双重故障栈顶。`ax-hal::cpu_trap_storage` 持有内存，CPU 层构造描述符并执行装载指令。存储在 CPU 关闭前必须保持固定、映射和专有；重复交接在指针返回前失败。
+`boot::TrapStorageProvider` 为每个 CPU 交出一次 GDT、TSS 和双重故障栈顶。`axplat_arch::cpu_trap_storage` 持有内存，CPU 层构造描述符并执行装载指令。存储在 CPU 关闭前必须保持固定、映射和专有；重复交接在指针返回前失败。
 
 系统调用汇编在取得宿主栈前，通过 `__CPU_LOCAL_TSS_OFFSET` 访问该提供者交出的同一 TSS。字段偏移来自 Rust `offset_of!`。这段入口不能通过 Rust 服务回调寻找栈或恢复 TLS。
 
@@ -120,7 +120,7 @@ ax-cpu 不提供宿主测试、伪寄存器、测试专用 feature 或 dev-depen
 
 ```sh
 cargo fmt
-cargo xtask clippy --package ax-cpu --package ax-hal
+cargo xtask clippy --package ax-cpu --package axplat-arch
 cargo xtask arceos test qemu --arch aarch64 --test-group cpu
 cargo xtask arceos test qemu --arch x86_64 --test-group cpu
 ```

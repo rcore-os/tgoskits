@@ -8,7 +8,7 @@
 
 ### 1.1 真实中断现场
 
-`ax_hal::irq::interrupted_context()` 只表示本次 IRQ 动态作用域内的真实 `InterruptedContext`。`pmu_overflow_handler()` 必须从这份值快照取得 PC 和 privilege，`PERF_RECORD_MISC_USER/KERNEL` 不能因事件配置而改标。用户 SP、FP 和 LR 必须来自真实保存的用户寄存器，不能从内核寄存器或猜测地址构造。
+`ax_irq::interrupted_context()` 只表示本次 IRQ 动态作用域内的真实 `InterruptedContext`。`pmu_overflow_handler()` 必须从这份值快照取得 PC 和 privilege，`PERF_RECORD_MISC_USER/KERNEL` 不能因事件配置而改标。用户 SP、FP 和 LR 必须来自真实保存的用户寄存器，不能从内核寄存器或猜测地址构造。
 
 现有 `unwind::user_callchain()` 在 no-fault 用户内存边界内回溯，`build_sample()` 按请求字段编码记录。没有真实用户现场时，不能通过伪造 `PERF_CONTEXT_USER`、LR 或 ABI_64 满足测试。
 

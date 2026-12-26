@@ -8,7 +8,7 @@ someboot 准备启动期内存并定义交接描述。平台接手后，由 some
 
 [`boot_resources`](../../boot/someboot/src/boot_resources/mod.rs) 的 `declare_boot_resources!` 将 `ResourceRequest` 数组写入保留的 `.someboot.resources` 链接节。请求包含资源 ID、容量、对齐、地址约束和可选的 `InitialContents`，不包含应用函数或静态指针。`prepare_static_plan()` 在退出 Boot Services 前校验整个计划、申请资源并初始化内容。失败时逆序归还本轮尚未发布的申请，EFI 启动层报告错误并终止启动。没有声明时不申请应用池。原生 UEFI 加载器通过 `someboot::boot_resources::reserve()` 申请 LoaderData 页。退出固件前需要执行的镜像通过 `reserve_image()` 申请 LoaderCode 页，避免依赖固件允许执行 LoaderData。axloader 的 ELF 加载器持有目标镜像的页分配，分配在 Boot Services 仍可用时释放。
 
-someboot 通过 `take_boot_arena()` 一次性移交 `BootResourceArena`。要使用该资源池，启动映像需启用 EFI 和 `someboot/boot-resources`。somehal 接收启动层交出的资源池，并用 `RawSpinLock` 管理分配、释放和快照。ArceOS 应用通过 `ax_hal::boot::boot_resources` 访问，未启用资源池时分配返回 `ResourceError::Unavailable`。`Allocation` 是分配的唯一所有者。资源池合计维护最多 128 个存活区间，槽位代际号防止陈旧句柄释放复用后的分配。分配从不可变前缀之后寻找不重叠的区间，容量或槽位不足时返回 `Capacity`。`snapshot()` 在同一次加锁中取得资源和存活分配记录。[somehal 资源池](../../platforms/common/somehal/src/boot_resources.rs) · [区间管理](../../boot/someboot/src/boot_resources/intervals.rs)
+someboot 通过 `take_boot_arena()` 一次性移交 `BootResourceArena`。要使用该资源池，启动映像需启用 EFI 和 `someboot/boot-resources`。somehal 接收启动层交出的资源池，并用 `RawSpinLock` 管理分配、释放和快照。ArceOS 应用通过 `axplat_dyn::boot_resources` 访问，未启用资源池时分配返回 `ResourceError::Unavailable`。`Allocation` 是分配的唯一所有者。资源池合计维护最多 128 个存活区间，槽位代际号防止陈旧句柄释放复用后的分配。分配从不可变前缀之后寻找不重叠的区间，容量或槽位不足时返回 `Capacity`。`snapshot()` 在同一次加锁中取得资源和存活分配记录。[somehal 资源池](../../platforms/common/somehal/src/boot_resources.rs) · [区间管理](../../boot/someboot/src/boot_resources/intervals.rs)
 
 继承目标依据自己的 `.someboot.resources` 静态计划保留资源 ID、容量和约束。没有计划时不继承应用池；请求较小容量时保留前缀容量，尾部扣除存活对象后可回收。资源容量与对象寿命分别表达：`HandoffSpec::image`、归档及 `preserve` 显式选择存活分配，旧 loader 的普通下载缓冲和已退役镜像不自动传给下一阶段。目标也是 axloader 时，仍保留它声明的等待下载容量，但祖先死亡的区间重新参与池内分配。
 
@@ -99,7 +99,7 @@ LoongArch 的目标会重用继承内存图中的空闲页；关闭 HTTP socket 
 | 交接 | 描述校验、ABI、应用元数据、事务 | 配置表与 LoadOptions/LoadFile2 |
 | 启动 | 校验目标及活动镜像不重叠 | EFI ABI、缓存、继承内存图 |
 
-只重命名旧 feature 无法移走固定三池和 OTA 字段；新增独立软件包则会拆散 someboot 已有的启动资源生命周期，因此采用现有软件包内的公共模块。所有功能转发已在 axstd、ax-runtime、ax-hal、axplat-dyn、somehal 和 axloader 同步迁移，删除旧入口而不建立兼容别名。
+只重命名旧 feature 无法移走固定三池和 OTA 字段；新增独立软件包则会拆散 someboot 已有的启动资源生命周期，因此采用现有软件包内的公共模块。动态平台通过 `axplat-dyn` 公开 `somehal` 的资源接口。[ArceOS 资源示例](../../apps/arceos/helloworld/src/resources.rs)展示分配和回收过程。
 
 ### 3.2 固件上下文与内核映射
 

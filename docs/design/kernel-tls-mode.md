@@ -6,7 +6,7 @@
 
 ### 1.1 功能选择
 
-`ax-cpu`、`cpu-local`、`ax-hal`、`ax-runtime` 和 `someboot` 的 `build.rs` 从 Cargo 传入的 feature 派生 `kernel_tls` cfg。只有 `tls` 开启且 `uspace` 关闭时输出该 cfg；源码使用 `cfg(kernel_tls)` 或其补集选择已有实现。此 cfg 是包内实现细节，不是用户配置入口。
+`ax-cpu`、`cpu-local`、`ax-runtime` 和 `someboot` 的 `build.rs` 从 Cargo 传入的 feature 派生 `kernel_tls` cfg。只有 `tls` 开启且 `uspace` 关闭时输出该 cfg；源码使用 `cfg(kernel_tls)` 或其补集选择已有实现。此 cfg 是包内实现细节，不是用户配置入口。
 
 | Cargo features | 内核 TLS | 当前任务与用户态行为 |
 | --- | --- | --- |

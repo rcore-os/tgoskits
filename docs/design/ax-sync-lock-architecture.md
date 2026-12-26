@@ -15,7 +15,7 @@
 成功标准是：
 
 1. TGOSKits 原生生产锁算法、执行上下文事务、PI 状态机和 lockdep 只有 `ax-task::sync` 一个实现所有者；
-2. `ax-sync` 不依赖 `ax-task`、`ax-hal`、`ax-runtime` 或其他 OS 组件；
+2. `ax-sync` 不依赖 `ax-task`、`ax-irq`、`ax-runtime` 或其他 OS 组件；
 3. OS 无关组件仍可使用固定布局、稳定 API 的 `ax-sync` 锁；
 4. `ax-runtime` 是 ArceOS 唯一的 `ax-sync` 生产 provider，同时重导 `ax-task` 原生锁；
 5. 本分支已有的 Linux-RT 风格 PI waiter、generation、donation、park/wake 和 handoff
@@ -58,7 +58,7 @@ Axvisor special contexts --------> ax_std::os::arceos::sync
   `ax_std::os::arceos::sync`。
 - `ax-log`、`ax-graphics`、`ax-input` 属于 ArceOS 内部基础模块，可直接使用
   `ax-task::sync` native API。
-- 为解除真实依赖环，`ax-hal`、`ax-mm`、`ax-ipi` 等比 `ax-task` 更低的模块可使用
+- 为解除真实依赖环，`ax-irq`、`ax-mm` 等比 `ax-task` 更低的模块可使用
   `ax-sync`。新增例外必须以 `cargo metadata` 证明依赖环，并在设计材料中记录理由与
   复核范围。
 - 不允许 `ax-kspin`、`ax-kernel-guard`、`ax-lockdep` 或第一方 crates.io `spin`
@@ -80,7 +80,7 @@ Axvisor special contexts --------> ax_std::os::arceos::sync
 native 路径直接使用本 crate 拥有的布局；bridge 路径把 `ax-sync` 的固定原子字段借用为
 external layout view。禁止 bridge 复制 owner、waiter、grant、donation 或 wake 状态。
 
-`ax-task` 不直接访问 `ax-hal`。IRQ、preempt、current-thread、scheduler entry、硬中断状态
+`ax-task` 不直接访问 `ax-irq`。IRQ、preempt、current-thread、scheduler entry、硬中断状态
 以及 lockdep 紧急诊断输出继续通过 `TaskRuntime` 能力边界取得。这样 native 锁属于调度层，
 但具体 OS/架构实现仍由 runtime 提供，Cargo 依赖方向不反转。
 

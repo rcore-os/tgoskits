@@ -3,7 +3,7 @@
  *
  * Source: `qemu-system-aarch64 -machine virt,gic-version=3,dumpdtb=...` from QEMU
  * 11.1.1 with exactly the arguments in
- * `test-suit/arceos/rust/cases/nvme-direct-dma/qemu-aarch64.toml`:
+ * `tests/system/arceos/rust/cases/nvme-direct-dma/qemu-aarch64.toml`:
  *
  *   -m 512M -cpu cortex-a72 -smp 4 -nic none
  *   -device nvme,drive=disk0,serial=tgoskits-direct,max_ioqpairs=4,msix_qsize=65

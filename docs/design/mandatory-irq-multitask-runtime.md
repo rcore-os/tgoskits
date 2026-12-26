@@ -24,7 +24,7 @@ Starry 与 Axvisor 构建都使用完整多任务运行时。裸 `irq`、`multit
 
 - `ax-plat` 固定依赖 `rdif-intc`，`ax-plat::irq`、`IrqIf` 和 console/time IRQ 方法
   始终公开；动态 x86_64、AArch64、RISC-V 与 LoongArch 平台继续提供真实后端。
-- `ax-hal::irq`、`ax-runtime::irq`、IRQ context、handler、EOI 与 domain 类型始终可用，
+- `ax-irq`、`ax-runtime::irq`、IRQ context、handler、EOI 与 domain 类型始终可用，
   不改变 `IrqId`、设备 binding 或错误语义。
 - `ax-task` 固定包含 scheduler、timer list、poll/wait、per-CPU task state 和同步依赖；
   timeout、sleep、IRQ notify 与 task timer API 始终使用调度器实现。
@@ -70,5 +70,5 @@ single-task 分支。两者都不能缩小平台契约和测试矩阵，因此�
 下游应直接删除 `irq`、`multitask` 及其 `crate/feature` 转发，不需要替换为新 feature。
 静态审计必须确认 Cargo metadata 不再暴露这两个顶层 feature，受管 build TOML 不再声明
 它们，Rust 中不存在对应 `cfg`、`cfg!` 或 `doc(cfg(...))`。host profile 使用
-`ax-hal/host-test` 与 `ax-task/host-test`，并精确检查 IRQ entry、task 初始化和 timer 测试
+`ax-irq/host-test` 与 `ax-task/host-test`，并精确检查 IRQ entry、task 初始化和 timer 测试
 发现。架构 QEMU、虚拟化扩展和物理板行为由现有 CI 矩阵验证。

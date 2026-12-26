@@ -107,7 +107,7 @@ ArceOS 复用保留的 `../ivshmem-mesh/guest-build.toml`，仍构建独立的
 
 Starry 内核和 initramfs 来自 `qemu-aarch64` 的 `ivshmem-mix/` 子树。生产方使用
 归档 provenance 记录的源码提交启用
-`starry-kernel/ivshmem` 和 `ax-driver/serial`，再用同一份
+`starry/ivshmem`（归档提交中为 `starry-kernel/ivshmem`）和 `ax-driver/serial`，再用同一份
 `client/pairwise.c` 与 `starry_ivshmem.c` 生成静态 `/init`。修改这些源码后必须在
 tgosimages 重新生成 bundle；TGOSKits 当前运行仍使用已发布资产。
 

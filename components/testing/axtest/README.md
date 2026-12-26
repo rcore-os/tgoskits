@@ -40,7 +40,6 @@ axtest = []
 
 [dev-dependencies]
 axtest = { path = "<relative-path>/components/testing/axtest/axtest" }
-ax-hal = { path = "<relative-path>/components/platform/ax-plat" }
 ax-std = { path = "<relative-path>/components/compat/ax-std" }
 
 [[test]]

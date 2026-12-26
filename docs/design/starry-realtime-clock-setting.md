@@ -99,7 +99,7 @@ The realtime lower bound is a separate check in `do_settimeofday64`, after
 
 ### One shared realtime adjustment
 
-`ax-plat` retains the platform epoch as an immutable boot reference and adds a
+[`ax-time`](../../components/runtime/ax-time/src/lib.rs) retains the platform epoch as an immutable boot reference and adds a
 single signed nanosecond adjustment:
 
 ```text
@@ -109,7 +109,7 @@ monotonic counter + platform epoch + realtime adjustment = wall clock
 `set_wall_time` validates the requested range and atomically publishes that
 adjustment with release ordering. `wall_time` observes it with acquire ordering.
 The monotonic counter is never modified. This location is intentionally below
-Starry: `ax-hal`, filesystem timestamp providers, and Starry syscall readers
+Starry: `ax-time`, filesystem timestamp providers, and Starry syscall readers
 then observe one coherent system clock instead of maintaining independent
 offsets.
 
@@ -226,7 +226,7 @@ state under the same mutex.
 ### Starry-only offset
 
 Rejected. `clock_gettime` could appear correct while filesystem timestamps and
-other `ax-hal` consumers still used the boot epoch. That split clock would not
+other `ax-time` consumers still used the boot epoch. That split clock would not
 fix Cargo's timestamp decisions in the BuildStorm workflow.
 
 ### Mutating each platform's epoch implementation

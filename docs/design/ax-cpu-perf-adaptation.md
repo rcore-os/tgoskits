@@ -1,5 +1,7 @@
 # ax-cpu 与 perf 消费接口迁移
 
+> 本文记录当时的接口。当前 [Starry 采样实现](../../kernels/starry/src/perf/sampling.rs)通过 `ax_irq::interrupted_context()` 读取中断现场，现场类型由 `ax-irq` 公开。
+
 本文对照 PR #2274 的精确提交 `535c98535bb241e85c7181e85aaa16c3e2d25577`，记录 CPU 重构后的接口对应关系。该提交在 2026-09-10 核对时仍未合入 dev。本次不整体引入该 PR 的事件组、复用、sysfs 或 Linux ABI 功能，也不修改其远端分支。
 
 ## 1. CPU 契约

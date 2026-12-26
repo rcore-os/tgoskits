@@ -203,7 +203,7 @@ sequenceDiagram
     VCPU-->>AXVM: X86VmExit::Nothing
 ```
 
-On x86, `ax_hal::irq::handle_irq()` resolves the trap vector into a platform
+On x86, `ax_irq::handle_irq()` resolves the trap vector into a platform
 `ActiveIrq`. Constructing that object does not acknowledge the LAPIC a second
 time; dropping it performs the required EOI before the IRQ-return preemption
 boundary. The callback is synchronous, so the vCPU cannot unbind or migrate
