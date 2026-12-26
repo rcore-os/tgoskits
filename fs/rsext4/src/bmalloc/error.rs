@@ -1,13 +1,27 @@
 //! Bitmap allocation error mapping helpers.
 
-use crate::{bitmap::BitmapError, error::Ext4Error};
+#[cfg(feature = "verus")]
+use vstd::prelude::*;
 
+use crate::{
+    bitmap::BitmapError,
+    error::{Ext4Error, Ext4ErrorKind},
+};
+
+#[cfg_attr(
+    feature = "verus",
+    verus_spec(ret =>
+        ensures
+            #[verifier::proof_note("block_allocator_scans_and_updates_bitmap")]
+            super::verification::map_bitmap_error_ensures(err, ret)
+    )
+)]
 pub(crate) fn map_bitmap_error(err: BitmapError) -> Ext4Error {
-    match err {
-        BitmapError::IndexOutOfRange => Ext4Error::invalid_input(),
-        BitmapError::AlreadyAllocated => Ext4Error::already_exists(),
-        BitmapError::AlreadyFree => Ext4Error::not_found(),
-    }
+    Ext4Error::new(match err {
+        BitmapError::IndexOutOfRange => Ext4ErrorKind::InvalidInput,
+        BitmapError::AlreadyAllocated => Ext4ErrorKind::AlreadyExists,
+        BitmapError::AlreadyFree => Ext4ErrorKind::NotFound,
+    })
 }
 
 #[cfg(test)]
