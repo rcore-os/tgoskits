@@ -45,23 +45,33 @@ pub type Pte = Rv32Pte;
 
 impl Rv32Pte {
     /// Physical page number field width: PTE bits 31:10.
-    const PPN_MASK: usize = (1 << 22) - 1;
+    const PPN_MASK: u64 = (1 << 22) - 1;
+    /// Physical page base field mask: PTE bits 31:10.
+    const PTE_PHYS_MASK: u32 = 0xffff_fc00;
 
     /// Returns the descriptor flags, excluding the physical page number.
     pub fn flags(self) -> DescriptorFlags {
         DescriptorFlags::from_bits_truncate(self.0)
     }
 
+    const fn encode_physical_page_base(paddr: u64) -> u32 {
+        (((paddr >> 12) & Self::PPN_MASK) << 10) as u32
+    }
+
+    const fn decode_physical_page_base(pte: u32) -> u64 {
+        ((pte & Self::PTE_PHYS_MASK) as u64) << 2
+    }
+
     fn physical_page_base(self) -> PhysAddr {
-        // PTE[31:10] is PA[33:12]; Sv32 uses 32-bit physical addresses.
-        PhysAddr::from_usize(((self.0 & 0x3fff_fc00) << 2) as usize)
+        // PTE[31:10] is PA[33:12]; Sv32 uses up to 34-bit physical addresses.
+        PhysAddr::from_usize(Self::decode_physical_page_base(self.0) as usize)
     }
 
     /// Encodes a physical page base and flags without selecting mapping policy.
     /// Low address bits are discarded; callers installing the descriptor must
     /// enforce the selected paging mode's alignment and reserved-bit rules.
     pub const fn from_parts(paddr: PhysAddr, flags: DescriptorFlags) -> Self {
-        Self(((((paddr.as_usize() >> 12) & Self::PPN_MASK) << 10) as u32) | flags.bits())
+        Self(Self::encode_physical_page_base(paddr.as_usize() as u64) | flags.bits())
     }
 
     fn leaf_flags(config: MappingFlags) -> DescriptorFlags {
@@ -140,6 +150,20 @@ impl PageTableEntry for Rv32Pte {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sv32_physical_page_base_roundtrips_full_ppn() {
+        for paddr in [0u64, 0x4000, 0x1_0000_0000, 0x3_ffff_f000] {
+            let pte = Rv32Pte::encode_physical_page_base(paddr);
+            assert_eq!(Rv32Pte::decode_physical_page_base(pte), paddr);
+        }
+        let pte = Rv32Pte::from_parts(PhysAddr::from_usize(0x1234_5000), DescriptorFlags::V);
+        assert_eq!(pte.paddr(false).as_usize(), 0x1234_5000);
+    }
+}
 impl core::fmt::Debug for Rv32Pte {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Rv32Pte")

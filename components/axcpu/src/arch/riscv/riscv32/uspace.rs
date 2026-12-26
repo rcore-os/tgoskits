@@ -71,6 +71,7 @@ impl UserContext {
 
     /// Normalizes a cloned user context so it can safely return to user mode.
     pub fn prepare_clone_child_return_state(&mut self) {
+        self.0.sstatus.set_sie(false);
         self.0.sstatus.set_spie(true);
         self.0.sstatus.set_sum(true);
         #[cfg(feature = "fp-simd")]
@@ -95,7 +96,10 @@ impl UserContext {
     /// Returns whether this register image can be restored as an interruptible
     /// user-mode context.
     pub fn has_interruptible_user_return_mode(&self) -> bool {
-        matches!(self.0.sstatus.spp(), riscv::register::sstatus::SPP::User) && self.0.sstatus.spie()
+        matches!(self.0.sstatus.spp(), riscv::register::sstatus::SPP::User)
+            // SIE must stay clear while trap.S restores the remaining registers.
+            && !self.0.sstatus.sie()
+            && self.0.sstatus.spie()
     }
 
     /// Enters user space without validating the runtime transition.
@@ -214,6 +218,35 @@ pub struct ExceptionInfo {
     pub stval: usize,
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user_context() -> UserContext {
+        UserContext::new(0x1000, VirtAddr::from_usize(0x8000), 0)
+    }
+
+    #[test]
+    fn user_return_requires_supervisor_interrupts_masked() {
+        let mut context = user_context();
+        assert!(context.has_interruptible_user_return_mode());
+        context.sstatus.set_sie(true);
+        assert!(!context.has_interruptible_user_return_mode());
+    }
+
+    #[test]
+    fn clone_child_return_state_clears_supervisor_interrupt_enable() {
+        let mut context = user_context();
+        context.sstatus.set_sie(true);
+        context.sstatus.set_spie(false);
+        context.sstatus.set_sum(false);
+        context.prepare_clone_child_return_state();
+        assert!(!context.sstatus.sie());
+        assert!(context.sstatus.spie());
+        assert!(context.sstatus.sum());
+        assert!(context.has_interruptible_user_return_mode());
+    }
+}
 impl ExceptionInfo {
     /// Returns the faulting virtual address when the CPU records one.
     pub const fn fault_addr(&self) -> Option<usize> {

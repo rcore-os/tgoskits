@@ -213,11 +213,25 @@ fn restore() {
         uctx.sstatus.set_sum(false);
         uctx.sstatus.bits()
     };
+    #[cfg(target_arch = "riscv32")]
+    let return_status = {
+        // A child cloned in the handler returns through the inherited signal frame.
+        assert!(uctx.has_interruptible_user_return_mode());
+        uctx.sstatus.set_sie(true);
+        assert!(!uctx.has_interruptible_user_return_mode());
+        uctx.prepare_clone_child_return_state();
+        assert!(!uctx.sstatus.sie());
+        assert!(uctx.has_interruptible_user_return_mode());
+
+        // Distinguish the live kernel state from the saved frame.
+        uctx.sstatus.set_sum(false);
+        uctx.sstatus.bits()
+    };
     thr.restore(&mut vm(), &mut uctx).unwrap();
 
     assert_eq!(uctx.ip(), initial.ip());
     assert_eq!(uctx.sp(), initial.sp());
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
     assert_eq!(uctx.sstatus.bits(), return_status);
 }
 
