@@ -13,6 +13,112 @@ use crate::{file::cache::CachedFile, io_error_to_vfs_error, vfs_error_to_io_erro
 /// Bounds the kernel copy of one write to a packet node.
 pub const MAX_PACKET_RECORD: usize = 1 << 17;
 
+/// Returns whether `flags` select a byte-stream node eligible for
+/// single-attempt staged stream writes (`STREAM` and neither `PACKET` nor
+/// `BLOCKING`).
+pub const fn is_staged_stream_flags(flags: NodeFlags) -> bool {
+    flags.contains(NodeFlags::STREAM)
+        && !flags.intersects(NodeFlags::PACKET.union(NodeFlags::BLOCKING))
+}
+
+/// Controls partial-write continuation, error reporting after committed
+/// progress, and zero-length probes for [`write_staged`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StagedWritePolicy {
+    /// Direct file/device writes: keep looping across partial writes,
+    /// propagate errors from `write_chunk` (callers may turn `WouldBlock`
+    /// after positive progress into `Ok(0)`), and return immediately for
+    /// empty sources without calling `write_chunk`.
+    Direct,
+    /// Progress-first byte-stream writes (such as TTYs):
+    /// - Empty sources invoke `write_chunk(&[])` once for terminal error
+    ///   checks (e.g. `EIO`) without reading `src` or waiting for room.
+    /// - Once `total > 0` input bytes have been committed, any subsequent
+    ///   source read error or backend error returns `Ok(total)`.
+    /// - When `nonblocking` is `true`, a short write within a staged chunk
+    ///   returns `Ok(total)` immediately, whereas a completely consumed
+    ///   chunk may continue to the next chunk.
+    StreamProgressFirst {
+        /// Return immediately after a partial chunk write.
+        nonblocking: bool,
+    },
+}
+
+/// Copies `src` into caller-supplied `scratch` in bounded chunks and feeds
+/// each uncommitted suffix to `write_chunk`.
+///
+/// # Contract
+/// - `src` is read at most once per chunk; retries inside `write_chunk` only
+///   observe `&scratch[offset..read]`.
+/// - `write_chunk` must return a byte count in `0..=slice.len()`. Returning a
+///   count larger than `slice.len()` is a backend contract violation and
+///   always fails with [`VfsError::InvalidInput`] without silent clamping.
+/// - Returning `Ok(0)` terminates the loop cleanly with `Ok(total)`.
+pub fn write_staged<S, E, F>(
+    src: &mut S,
+    scratch: &mut [u8],
+    policy: StagedWritePolicy,
+    mut write_chunk: F,
+) -> Result<usize, E>
+where
+    S: Read + IoBuf + ?Sized,
+    E: From<VfsError>,
+    F: FnMut(&[u8]) -> Result<usize, E>,
+{
+    let progress_first = matches!(policy, StagedWritePolicy::StreamProgressFirst { .. });
+    let nonblocking_short = matches!(
+        policy,
+        StagedWritePolicy::StreamProgressFirst { nonblocking: true }
+    );
+
+    if src.is_empty() {
+        if progress_first {
+            let written = write_chunk(&[])?;
+            if written > 0 {
+                return Err(VfsError::InvalidInput.into());
+            }
+        }
+        return Ok(0);
+    }
+    if scratch.is_empty() {
+        return Err(VfsError::InvalidInput.into());
+    }
+
+    let mut total = 0usize;
+    while !src.is_empty() {
+        let limit = src.remaining().min(scratch.len());
+        let read = match src.read(&mut scratch[..limit]) {
+            Ok(0) => break,
+            Ok(read) if read > limit => return Err(VfsError::InvalidInput.into()),
+            Ok(read) => read,
+            Err(_) if progress_first && total > 0 => return Ok(total),
+            Err(err) => return Err(io_error_to_vfs_error(err).into()),
+        };
+
+        let mut offset = 0usize;
+        while offset < read {
+            let remaining = &scratch[offset..read];
+            let written = match write_chunk(remaining) {
+                Ok(written) => written,
+                Err(_) if progress_first && total > 0 => return Ok(total),
+                Err(err) => return Err(err),
+            };
+            if written > remaining.len() {
+                return Err(VfsError::InvalidInput.into());
+            }
+            if written == 0 {
+                return Ok(total);
+            }
+            offset += written;
+            total += written;
+            if nonblocking_short && offset < read {
+                return Ok(total);
+            }
+        }
+    }
+    Ok(total)
+}
+
 /// I/O selected when an operating system opens a special inode.
 pub trait OpenedFileIo: Send + Sync {
     /// Captures an already established immutable data binding.
@@ -250,18 +356,20 @@ impl FileBackend {
     ///
     /// Only `STREAM`, non-`PACKET`, non-`BLOCKING` opened backends are accepted;
     /// other backends return [`VfsError::InvalidInput`] without falling back to
-    /// regular or record-oriented writes.
+    /// regular or record-oriented writes. Returning more bytes than `bytes.len()`
+    /// is rejected as a contract violation ([`VfsError::InvalidInput`]).
     pub fn write_stream_once(&self, bytes: &[u8]) -> VfsResult<usize> {
         let Self::Opened { io, .. } = self else {
             return Err(VfsError::InvalidInput);
         };
-        let flags = io.flags();
-        if !flags.contains(NodeFlags::STREAM)
-            || flags.intersects(NodeFlags::PACKET | NodeFlags::BLOCKING)
-        {
+        if !is_staged_stream_flags(io.flags()) {
             return Err(VfsError::InvalidInput);
         }
-        io.write_at(bytes, 0)
+        let written = io.write_at(bytes, 0)?;
+        if written > bytes.len() {
+            return Err(VfsError::InvalidInput);
+        }
+        Ok(written)
     }
 
     fn write_direct(
@@ -273,30 +381,24 @@ impl FileBackend {
             let record = Self::stage_record(src)?;
             return io.write_at(&record, offset);
         }
-        let mut total = 0;
         let mut buf = [0; ax_io::DEFAULT_BUF_SIZE];
-        while !src.is_empty() {
-            let limit = src.remaining().min(buf.len());
-            let read = src.read(&mut buf[..limit]).map_err(io_error_to_vfs_error)?;
-            if read == 0 {
-                break;
-            }
-            let mut chunk_written = 0;
-            while chunk_written < read {
-                let written = match io.write_at(&buf[chunk_written..read], offset) {
-                    Ok(written) => written,
-                    Err(VfsError::WouldBlock) if total > 0 => return Ok(total),
-                    Err(err) => return Err(err),
-                };
-                if written == 0 {
-                    return Ok(total);
+        let mut wrote_any = false;
+        write_staged(
+            &mut src,
+            &mut buf,
+            StagedWritePolicy::Direct,
+            |slice| match io.write_at(slice, offset) {
+                Ok(written) => {
+                    if written <= slice.len() {
+                        offset += written as u64;
+                        wrote_any |= written > 0;
+                    }
+                    Ok(written)
                 }
-                offset += written as u64;
-                total += written;
-                chunk_written += written;
-            }
-        }
-        Ok(total)
+                Err(VfsError::WouldBlock) if wrote_any => Ok(0),
+                Err(err) => Err(err),
+            },
+        )
     }
 
     /// Copies an entire record before its backend can change any state.

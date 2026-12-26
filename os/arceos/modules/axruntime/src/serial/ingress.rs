@@ -70,13 +70,25 @@ impl MpscFrameRing {
     }
 
     fn reserve(&self, requested: usize) -> Option<ReservedFrames<'_>> {
+        self.reserve_inner(requested, false)
+    }
+
+    fn reserve_exact(&self, requested: usize) -> Option<ReservedFrames<'_>> {
+        self.reserve_inner(requested, true)
+    }
+
+    fn reserve_inner(&self, requested: usize, exact: bool) -> Option<ReservedFrames<'_>> {
         debug_assert!(requested != 0);
         let mut tail = self.enqueue.load(Ordering::Relaxed);
         loop {
             let head = self.dequeue.load(Ordering::Acquire);
             let used = tail.wrapping_sub(head);
             debug_assert!(used <= TX_FRAME_CAPACITY);
-            let count = requested.min(TX_FRAME_CAPACITY - used);
+            let free = TX_FRAME_CAPACITY - used;
+            if exact && free < requested {
+                return None;
+            }
+            let count = requested.min(free);
             if count == 0 {
                 return None;
             }
@@ -181,6 +193,33 @@ impl TxIngress {
             accepting: AtomicBool::new(false),
             epoch: AtomicU64::new(0),
         }
+    }
+
+    pub(super) fn try_write_exact(&self, bytes: &[u8], notify: impl FnOnce()) -> bool {
+        if bytes.is_empty() {
+            return true;
+        }
+        if !self.accepting.load(Ordering::Acquire) {
+            return false;
+        }
+        let epoch = self.epoch.load(Ordering::Acquire);
+        if !self.accepting.load(Ordering::Acquire) {
+            return false;
+        }
+
+        let requested = bytes.len().div_ceil(TX_FRAME_BYTES);
+        let Some(reservation) = self.ring.reserve_exact(requested) else {
+            return false;
+        };
+        let mut accepted = 0;
+        for offset in 0..reservation.count() {
+            let end = (accepted + TX_FRAME_BYTES).min(bytes.len());
+            reservation.publish(offset, TxFrame::new(epoch, &bytes[accepted..end]));
+            accepted = end;
+        }
+        debug_assert_eq!(accepted, bytes.len());
+        notify();
+        true
     }
 
     pub(super) fn try_write(&self, bytes: &[u8], notify: impl FnOnce()) -> usize {

@@ -290,6 +290,9 @@ impl SerialWorker {
             startup_baudrate.map_or(0, NonZeroU32::get),
             core::sync::atomic::Ordering::Release,
         );
+        self.shared
+            .faulted
+            .store(false, core::sync::atomic::Ordering::Release);
         self.shared.ingress.start_accepting();
         self.shared.set_started(true);
         self.pending_rearm = SerialEventSet::RX;
@@ -338,12 +341,19 @@ impl SerialWorker {
     }
 
     fn stop_faulted_port(&mut self) {
+        self.shared
+            .faulted
+            .store(true, core::sync::atomic::Ordering::Release);
         self.shutdown_port();
         // SAFETY: the maintenance task is task context and publishes the
-        // stopped state before waking poll waiters.
+        // faulted/stopped state before broadcasting to all poll waiters.
         unsafe {
-            self.shared.rx_source.wake(IoEvents::ERR | IoEvents::HUP);
-            self.shared.tx_source.wake(IoEvents::ERR | IoEvents::HUP);
+            self.shared
+                .rx_source
+                .wake_all(IoEvents::ERR | IoEvents::HUP);
+            self.shared
+                .tx_source
+                .wake_all(IoEvents::OUT | IoEvents::ERR | IoEvents::HUP);
         }
         self.shared.tx_progress.notify_all();
     }

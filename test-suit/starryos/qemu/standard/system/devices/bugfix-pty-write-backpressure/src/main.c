@@ -1911,6 +1911,156 @@ static void test_tiocpkt_single_header_across_passive_refill(void) {
     close(m);
 }
 
+/* Case 17: Deterministic verification that a writer holding `Tty::write_lock`
+ * (blocked on `OPOST|ONLCR` `'\n'` with room == 1, while external `poll(POLLOUT)`
+ * is suppressed) still makes progress and finishes after a single 1-byte master
+ * read releases one more byte (`1 -> 2`), without any second read or poll. */
+static void test_lock_holder_progresses_on_single_space_release_while_pollout_suppressed(void) {
+    int m = -1, s = -1;
+    if (open_raw_pty(&m, &s) != 0) {
+        check(0, "case17_lock_holder_progresses_while_pollout_suppressed", "open_raw_pty failed");
+        return;
+    }
+
+    struct termios tio;
+    if (tcgetattr(s, &tio) != 0) {
+        close(s);
+        close(m);
+        check(0, "case17_lock_holder_progresses_while_pollout_suppressed", "tcgetattr failed");
+        return;
+    }
+    tio.c_oflag |= (OPOST | ONLCR);
+    if (tcsetattr(s, TCSANOW, &tio) != 0) {
+        close(s);
+        close(m);
+        check(0, "case17_lock_holder_progresses_while_pollout_suppressed", "tcsetattr failed");
+        return;
+    }
+
+    const char *sname = ptsname(m);
+    int s_nb = sname ? open(sname, O_RDWR | O_NOCTTY | O_NONBLOCK) : -1;
+    if (s_nb < 0) {
+        close(s);
+        close(m);
+        check(0, "case17_lock_holder_progresses_while_pollout_suppressed",
+              "open O_NONBLOCK slave failed");
+        return;
+    }
+
+    const size_t cap = 131072;
+    unsigned char *expected = malloc(cap);
+    unsigned char *drained = calloc(1, cap + 16);
+    if (!expected || !drained) {
+        free(expected);
+        free(drained);
+        close(s_nb);
+        close(s);
+        close(m);
+        check(0, "case17_lock_holder_progresses_while_pollout_suppressed", "malloc failed");
+        return;
+    }
+    /* Fill using non-newline bytes so input:output is 1:1 during prefill. */
+    for (size_t i = 0; i < cap; i++) {
+        expected[i] = (unsigned char)('a' + (i % 26));
+    }
+
+    size_t filled = fill_both_levels_pattern(m, s_nb, expected, cap - 4);
+    /* Drain exactly 1 byte on master so the lower PTY ring has room == 1:
+     * enough for an ordinary byte, NOT enough for OPOST|ONLCR "\r\n". */
+    ssize_t first_read = read(m, drained, 1);
+
+    fflush(stdout);
+    pid_t holder = fork();
+    if (holder < 0) {
+        free(expected);
+        free(drained);
+        close(s_nb);
+        close(s);
+        close(m);
+        check(0, "case17_lock_holder_progresses_while_pollout_suppressed", "fork failed");
+        return;
+    }
+    if (holder == 0) {
+        close(m);
+        close(s_nb);
+        const char nl = '\n';
+        ssize_t w = write(s, &nl, 1);
+        close(s);
+        _exit(w == 1 ? 0 : 2);
+    }
+
+    int holder_slept = (wait_child_sleeping(holder, 3000) == 0);
+
+    /* External POLLOUT must be suppressed while holder owns write_lock,
+     * and non-blocking write must fail with EAGAIN. */
+    struct pollfd pfd = {.fd = s_nb, .events = POLLOUT, .revents = 0};
+    int poll_locked = poll(&pfd, 1, 0);
+    errno = 0;
+    ssize_t nb_w = write(s_nb, "z", 1);
+    int nb_err = errno;
+    int still_blocked = (waitpid(holder, NULL, WNOHANG) == 0);
+
+    /* Release EXACTLY ONE more byte (room 1 -> 2) with NO subsequent read/poll
+     * until holder wakes and completes its 1-byte '\n' write. */
+    ssize_t second_read = read(m, drained + 1, 1);
+
+    int st = 0;
+    int holder_done = 0;
+    for (int elapsed = 0; elapsed < 2000; elapsed++) {
+        if (waitpid(holder, &st, WNOHANG) == holder) {
+            holder_done = 1;
+            break;
+        }
+        sleep_ms(1);
+    }
+    if (!holder_done) {
+        kill(holder, SIGKILL);
+        waitpid(holder, &st, 0);
+    }
+
+    /* Drain the rest and verify exact filler + "\r\n" tail. */
+    size_t expected_total = filled + 2;
+    size_t got = (first_read == 1 ? 1 : 0) + (second_read == 1 ? 1 : 0);
+    int drain_ok = (first_read == 1 && second_read == 1);
+    while (drain_ok && got < expected_total) {
+        struct pollfd mpfd = {.fd = m, .events = POLLIN, .revents = 0};
+        if (poll(&mpfd, 1, 3000) != 1 || !(mpfd.revents & POLLIN)) {
+            drain_ok = 0;
+            break;
+        }
+        ssize_t r = read(m, drained + got, expected_total - got);
+        if (r <= 0) {
+            drain_ok = 0;
+            break;
+        }
+        got += (size_t)r;
+    }
+
+    pfd.revents = 0;
+    int poll_unlocked = poll(&pfd, 1, 500);
+    int poll_unlocked_ok = (poll_unlocked == 1 && (pfd.revents & POLLOUT) != 0);
+    int data_ok = (drain_ok && got == expected_total &&
+                   memcmp(drained, expected, filled) == 0 &&
+                   drained[filled] == '\r' && drained[filled + 1] == '\n');
+    int holder_ok = (holder_done && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+
+    int ok = (filled > 0 && first_read == 1 && holder_slept &&
+              poll_locked == 0 && nb_w == -1 && (nb_err == EAGAIN || nb_err == EWOULDBLOCK) &&
+              still_blocked && second_read == 1 && holder_ok && data_ok && poll_unlocked_ok);
+    char msg[280];
+    snprintf(msg, sizeof(msg),
+             "filled=%zu slept=%d poll_locked=%d nb=(%zd,%d) blocked=%d done=%d st=0x%x got=%zu/%zu data=%d unlocked=%d",
+             filled, holder_slept, poll_locked, nb_w, nb_err, still_blocked,
+             holder_done, st, got, expected_total, data_ok, poll_unlocked_ok);
+    check(ok, "case17_lock_holder_progresses_while_pollout_suppressed", msg);
+
+    free(expected);
+    free(drained);
+    close(s_nb);
+    close(s);
+    close(m);
+}
+
 int main(void) {
 
     test_slave_blocking_large_write();
@@ -1929,6 +2079,7 @@ int main(void) {
     test_echo_backpressure_wakes_on_master_drain();
     test_passive_master_short_read_refills_and_wakes_writer();
     test_tiocpkt_single_header_across_passive_refill();
+    test_lock_holder_progresses_on_single_space_release_while_pollout_suppressed();
 
     if (failures != 0) {
         fprintf(stderr, "FAILED: %d check(s) failed\n", failures);
