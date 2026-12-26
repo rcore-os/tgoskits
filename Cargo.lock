@@ -2254,6 +2254,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "boot-resources"
+version = "0.1.0"
+dependencies = [
+ "vstd",
+]
+
+[[package]]
 name = "borrow-or-share"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8494,6 +8501,7 @@ dependencies = [
  "arrayvec",
  "ax-cpu",
  "bit_field",
+ "boot-resources",
  "byte-unit",
  "byteorder",
  "efi-boot",

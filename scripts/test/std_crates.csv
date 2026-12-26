@@ -62,6 +62,7 @@ some-serial
 virtio-snd
 ax-arm-pl031
 someboot
+boot-resources
 efi-boot
 ranges-ext
 somehal
