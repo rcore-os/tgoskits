@@ -49,18 +49,23 @@ trap_vector_base:
     lla     gp, __global_pointer$
     .option pop
 
-    andi    t2, t2, 1 << 8
-    beqz    t2, .Lexit_user
-
     // CLIC mode lowers the interrupt level only on sret, and only while scause
     // keeps bit 31 set. Return to the next instruction at level zero so a task
-    // switched inside the handler never runs with interrupts masked.
+    // switched inside the handler never runs with interrupts masked. Kernel
+    // and user traps both need this self-sret before entering Rust.
+    andi    t2, t2, 1 << 8
+    bnez    t2, .Lclic_kernel_return
+    la      t3, .Lexit_user
+    j       .Lclic_level_pop
+.Lclic_kernel_return:
+    la      t3, .Ltrap_dispatch
+.Lclic_level_pop:
     csrr    t0, stvec
     andi    t0, t0, 3
     li      t1, 3
-    bne     t0, t1, .Lclic_level_ready
+    bne     t0, t1, .Lclic_ready
     csrr    t0, scause
-    bgez    t0, .Lclic_level_ready
+    bgez    t0, .Lclic_ready
     li      t1, 0xff << 16
     not     t1, t1
     and     t0, t0, t1
@@ -72,11 +77,12 @@ trap_vector_base:
     li      t1, 1 << 8
     or      t0, t0, t1
     csrw    sstatus, t0
-    la      t0, .Lclic_level_ready
-    csrw    sepc, t0
+    csrw    sepc, t3
     sret
-.Lclic_level_ready:
+.Lclic_ready:
+    jr      t3
 
+.Ltrap_dispatch:
     mv      a0, sp
     la      ra, .Ltrap_return
     j       riscv_trap_handler
