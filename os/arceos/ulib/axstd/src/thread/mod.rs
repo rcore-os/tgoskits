@@ -7,6 +7,8 @@ use ax_api::task as api;
 pub use ax_api::task::{AxCpuMask, RtPriority, SchedulePolicy};
 pub use multi::*;
 
+pub use crate::time::periodic::{PeriodicSleepError, PeriodicSleepOutcome, sleep_periodic};
+
 /// Sets the scheduling policy and parameters of the current thread.
 ///
 /// See [`ax_api::task::ax_set_current_policy`] for context and error semantics.
