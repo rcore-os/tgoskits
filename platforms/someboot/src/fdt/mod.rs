@@ -248,11 +248,19 @@ fn is_cpu_node_available(node: &fdt_raw::Node<'_>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use alloc::{format, vec::Vec};
+    use std::sync::{Mutex, MutexGuard};
 
     use fdt_edit::{Fdt, Node, NodeId, Property};
 
     use super::*;
+
+    fn fdt_addr_test_lock() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     #[test]
     fn set_fdt_addr_phys_rejects_zero() {
@@ -291,6 +299,7 @@ mod tests {
 
     #[test]
     fn save_fdt_copies_validated_slice_length() {
+        let _guard = fdt_addr_test_lock();
         let fdt = minimal_cpu_fdt();
         let mut fdt_data = fdt.encode().as_ref().to_vec();
         let fdt_size = fdt_data.len();
@@ -359,6 +368,7 @@ mod tests {
 
     #[test]
     fn compatible_reg_skips_disabled_nodes_and_translates() {
+        let _guard = fdt_addr_test_lock();
         let mut fdt = Fdt::new();
         let root = fdt.root_id();
         fdt.node_mut(root)
@@ -413,6 +423,7 @@ mod tests {
 
     #[test]
     fn compatible_named_reg_selects_by_name_and_translates() {
+        let _guard = fdt_addr_test_lock();
         let mut fdt = Fdt::new();
         let root = fdt.root_id();
         fdt.node_mut(root)
