@@ -42,7 +42,7 @@ static int send(const char *token)
 
     char command_line[128];
     int length = snprintf(command_line, sizeof(command_line),
-                          "console=ttyAMA0 rdinit=/init -- receiver %s", token);
+                          "rdinit=/init -- receiver %s", token);
     if (length < 0 || (size_t)length >= sizeof(command_line))
         return 1;
 

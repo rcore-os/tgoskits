@@ -17,7 +17,7 @@ def boot(image, initramfs, mode, token, log):
         "-m", "512M", "-smp", "1", "-display", "none", "-monitor", "none",
         "-serial", "stdio", "-nic", "none", "-no-reboot", "-kernel", str(image),
         "-initrd", str(initramfs), "-append",
-        f"console=ttyAMA0 rdinit=/init {opt_in}-- {mode} {token}",
+        f"rdinit=/init {opt_in}-- {mode} {token}",
     ]
     print(shlex.join(command), flush=True)
     with log.open("wb") as output:
