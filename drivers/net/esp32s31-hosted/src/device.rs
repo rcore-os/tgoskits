@@ -410,10 +410,7 @@ impl IRxQueue for EspRxQueue {
         let mut buffer = self.posted.pop_front().expect("posted buffer checked");
         buffer.complete_for_cpu(buffer.capacity());
         buffer.write_with_cpu(|target| target[..frame_len].copy_from_slice(&frame));
-        Some(RxCompletion {
-            buffer,
-            packet_len: frame_len,
-        })
+        Some(RxCompletion::from_cpu(buffer, frame_len))
     }
 }
 
