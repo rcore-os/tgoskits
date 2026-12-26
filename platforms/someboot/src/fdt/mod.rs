@@ -17,7 +17,7 @@ use crate::mem::phys_to_virt;
 
 pub(crate) static mut FDT_ADDR: usize = 0;
 
-const MAX_FDT_SIZE: usize = 16 * 1024 * 1024;
+const MAX_FDT_SIZE: usize = fdt_validation::MAX_DTB_BYTES;
 
 /// Returns a virtual pointer to the retained flattened device tree, if one was
 /// recorded by the platform.
@@ -158,6 +158,17 @@ fn cpu_nodes_from_fdt<'a>(fdt: fdt_raw::Fdt<'a>) -> impl Iterator<Item = fdt_raw
         .filter(|node| is_cpu_node_available(node))
 }
 
+#[cfg(any(target_arch = "riscv64", test))]
+pub(crate) fn cpu_timebase_frequency(fdt: &fdt_raw::Fdt<'_>) -> Option<usize> {
+    let cpus = fdt.find_by_path("/cpus")?;
+    let prop = cpus.find_property("timebase-frequency")?;
+    match prop.len() {
+        4 => prop.as_u32().map(|value| value as usize),
+        8 => usize::try_from(prop.as_u64()?).ok(),
+        _ => None,
+    }
+}
+
 fn cpu_id_list_from_fdt<'a>(fdt: fdt_raw::Fdt<'a>) -> impl Iterator<Item = usize> + 'a {
     cpu_nodes_from_fdt(fdt).filter_map(|node| {
         node.reg()
@@ -258,6 +269,24 @@ mod tests {
 
         unsafe {
             FDT_ADDR = 0;
+        }
+    }
+
+    #[test]
+    fn timebase_accepts_both_cell_widths_without_falling_back() {
+        let mut fdt = minimal_cpu_fdt();
+        let cpus = fdt.get_by_path_id("/cpus").unwrap();
+        for (words, hz) in [
+            (&[24_000_000][..], Some(24_000_000)),
+            (&[0, 24_000_000][..], Some(24_000_000)),
+            (&[0, 1, 2][..], None),
+        ] {
+            fdt.node_mut(cpus)
+                .unwrap()
+                .set_property(prop_u32s("timebase-frequency", words));
+            let bytes = fdt.encode();
+            let raw = checked_memory_tree(bytes.as_ref()).unwrap();
+            assert_eq!(cpu_timebase_frequency(&raw), hz);
         }
     }
 

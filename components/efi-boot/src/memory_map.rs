@@ -19,6 +19,25 @@ impl<const N: usize> MemoryMapBuffer<N> {
         &mut self.0
     }
 
+    /// Reads the active EFI application's memory map into this buffer.
+    /// The snapshot does not track later allocations and must not be used
+    /// as the final map for ExitBootServices.
+    #[cfg(target_os = "uefi")]
+    pub fn snapshot(&mut self) -> core::result::Result<RawBootMemoryMap<'_>, Status> {
+        let system = uefi::table::system_table_raw().ok_or(Status::NOT_READY)?;
+        // SAFETY: the EFI application has initialized the system table. Its
+        // live Boot Services supply GetMemoryMap for this synchronous call,
+        // and the exclusive borrow keeps the output private until it returns.
+        unsafe {
+            let services = system
+                .as_ref()
+                .boot_services
+                .as_ref()
+                .ok_or(Status::NOT_READY)?;
+            read_memory_map(services.get_memory_map, self)
+        }
+    }
+
     pub(crate) fn view(&self, layout: MapLayout) -> RawBootMemoryMap<'_> {
         RawBootMemoryMap {
             bytes: &self.0[..layout.len],

@@ -1700,11 +1700,15 @@ dependencies = [
  "ax-net",
  "ax-std",
  "efi-boot",
+ "fdt-edit",
+ "fdt-validation",
+ "heapless",
  "httpboot-protocol",
  "object 0.40.0",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "smoltcp",
  "someboot",
  "thiserror 2.0.21",
  "uefi",
@@ -3750,6 +3754,14 @@ checksum = "91e6747052012035c3473585be1d706207893d8db73101825d8a3f75effa9843"
 dependencies = [
  "heapless",
  "log",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "fdt-validation"
+version = "0.1.0"
+dependencies = [
+ "fdt-raw",
  "thiserror 2.0.21",
 ]
 
@@ -8499,6 +8511,7 @@ dependencies = [
  "efi-boot",
  "fdt-edit",
  "fdt-raw",
+ "fdt-validation",
  "heapless",
  "kernutil",
  "libc",

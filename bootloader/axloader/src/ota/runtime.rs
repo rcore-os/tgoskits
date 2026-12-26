@@ -5,6 +5,7 @@ use alloc::{
     string::{String, ToString},
 };
 
+use efi_boot::files::{ImagePathError, loaded_image_path};
 use httpboot_protocol::{LoaderOtaState, OtaOutcome, OtaSource};
 use sha2::{Digest, Sha256};
 use uefi::{Status, boot, proto::loaded_image::LoadedImage};
@@ -19,43 +20,49 @@ pub struct OtaController {
 }
 
 impl OtaController {
-    pub fn open() -> Option<Self> {
-        let image = boot::open_protocol_exclusive::<LoadedImage>(boot::image_handle()).ok()?;
-        let file_path = image
-            .file_path()?
-            .to_string16(
-                uefi::proto::device_path::text::DisplayOnly(true),
-                uefi::proto::device_path::text::AllowShortcuts(false),
-            )
-            .ok()?
-            .to_string()
-            .to_ascii_uppercase();
-        let slot = if file_path.ends_with("A.EFI") {
-            Slot::A
-        } else if file_path.ends_with("B.EFI") {
-            Slot::B
-        } else {
-            return None;
+    /// Only a standalone image may fall back to booting a local kernel.
+    pub fn open() -> uefi::Result<Option<Self>> {
+        let image = boot::open_protocol_exclusive::<LoadedImage>(boot::image_handle())?;
+        let mut words = [0u16; 4096];
+        let path = match loaded_image_path(&image, &mut words) {
+            Ok(path) => path.to_string(),
+            Err(ImagePathError::Missing) => return Ok(None),
+            Err(ImagePathError::BufferTooSmall) => return Err(Status::BAD_BUFFER_SIZE.into()),
+            Err(ImagePathError::Invalid) => return Err(Status::COMPROMISED_DATA.into()),
         };
         drop(image);
-        let mut disk = OtaDisk::open().ok()?;
-        let (state, index) = disk.load().ok()?;
-        if slot != state.active && state.pending != Some(slot) {
-            return None;
+        let Some(slot) = [Slot::A, Slot::B]
+            .into_iter()
+            .find(|&slot| path.eq_ignore_ascii_case(&super::disk::slot_path(slot).to_string()))
+        else {
+            return Ok(None);
+        };
+        let mut disk = OtaDisk::open()?;
+        let (state, index) = disk.load()?;
+        // The launcher records the trial attempt before starting the image.
+        if slot != state.pending.unwrap_or(state.active)
+            || state.pending.is_some() != state.attempted
+        {
+            return Err(Status::COMPROMISED_DATA.into());
         }
-        if disk.hash_slot(slot).ok()? != *state.digest(slot) {
-            return None;
+        if disk.hash_slot(slot)? != *state.digest(slot) {
+            return Err(Status::CRC_ERROR.into());
         }
-        Some(Self {
+        Ok(Some(Self {
             state,
             slot,
             index,
             last_failure: None,
-        })
+        }))
     }
 
     pub fn trial(&self) -> bool {
         self.state.pending == Some(self.slot) && self.state.attempted
+    }
+
+    /// A committed inactive slot must be started even if its HTTP reply fails.
+    pub fn reboot_pending(&self) -> bool {
+        self.state.pending.is_some() && !self.trial()
     }
 
     pub fn record_failure(&mut self, reason: &'static str) {
@@ -69,7 +76,7 @@ impl OtaController {
             "active_slot": match self.state.active { Slot::A => "a", Slot::B => "b" },
             "active_sha256": hex(self.state.digest(self.state.active)),
             "pending_update_id": self.pending_id(),
-            "phase": if self.trial() { "awaiting_confirmation" } else if self.state.pending.is_some() { "staged" } else { "stable" },
+            "phase": if self.trial() { "awaiting_confirmation" } else if self.reboot_pending() { "staged" } else { "stable" },
             "version": self.state.version(),
             "trial": self.trial(),
             "source": self.state.source,

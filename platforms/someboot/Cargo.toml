@@ -83,6 +83,7 @@ bit_field.workspace = true
 byte-unit = { workspace = true }
 byteorder = { version = "1", default-features = false }
 fdt-raw.workspace = true
+fdt-validation.workspace = true
 heapless = "0.9"
 kernutil = { workspace = true }
 num-align.workspace = true

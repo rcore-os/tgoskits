@@ -41,7 +41,6 @@ impl BootExecution {
         })
     }
 
-    #[cfg(not(target_arch = "riscv64"))]
     pub(super) fn cancel(self) {
         if let Err(error) = self.handoff.finish() {
             let status = match error {

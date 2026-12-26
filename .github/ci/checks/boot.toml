@@ -18,14 +18,24 @@ command = "cargo xtask axloader test qemu --target x86_64-unknown-uefi"
 id = "test-axloader-riscv64-efi"
 impact_packages = ["axloader", "someboot", "arceos-riscv64-efi-test", "arceos-helloworld"]
 impact_targets = ["arceos:riscv64"]
-name = "UEFI riscv64 · AxLoader local ELF handoff"
+name = "UEFI riscv64 · AxLoader local ELF handoff, HTTP boot and OTA"
 runner = "ubuntu-base"
 command = "cargo xtask axloader test qemu --target riscv64-unknown-uefi"
 
 [[check]]
+id = "test-axloader-loongarch64-native-uefi"
+impact_packages = ["axloader", "someboot", "arceos-helloworld"]
+impact_targets = ["arceos:loongarch64"]
+name = "UEFI loongarch64 · AxLoader native HTTP boot and OTA"
+runner = "ubuntu-axvisor-lvz"
+cache_key = ""
+timeout_minutes = 90
+command = "cargo xtask axloader test qemu --target loongarch64-unknown-uefi"
+
+[[check]]
 id = "test-axloader-loongarch64-efi"
 impact_packages = ["axloader", "someboot"]
-name = "UEFI loongarch64 · AxLoader HTTP boot"
+name = "UEFI loongarch64 · AxLoader arceos-efi HTTP boot"
 runner = "ubuntu-axvisor-lvz"
 timeout_minutes = 90
 command = "cargo xtask axloader test qemu --target loongarch64-unknown-none-softfloat"

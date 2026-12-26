@@ -21,6 +21,7 @@ pub enum FileKind {
 /// A validated manifest and the immutable files received for it.
 pub struct BootJob {
     manifest: DeviceBootJob,
+    dtb: Option<DeviceBootImage>,
     kernel: Option<Vec<u8>>,
     initramfs: Option<Vec<u8>>,
     failure: Option<DeviceOperationError>,
@@ -30,6 +31,11 @@ impl BootJob {
     /// Returns the immutable manifest.
     pub fn manifest(&self) -> &DeviceBootJob {
         &self.manifest
+    }
+
+    /// Optional device tree that must be installed before allocating uploads.
+    pub fn dtb(&self) -> Option<&DeviceBootImage> {
+        self.dtb.as_ref()
     }
 
     /// Borrows the immutable kernel upload.
@@ -72,9 +78,43 @@ impl BootJobStore {
         max_kernel_bytes: usize,
         max_initramfs_bytes: usize,
     ) -> Result<bool, DeviceOperationError> {
+        self.create_inner(manifest, None, max_kernel_bytes, max_initramfs_bytes)
+    }
+
+    /// Decode the optional RISC-V extension to the published v7 schema.
+    #[cfg(any(test, all(target_arch = "riscv64", target_os = "uefi")))]
+    pub fn create_with_optional_dtb(
+        &mut self,
+        body: &[u8],
+        max_kernel_bytes: usize,
+        max_initramfs_bytes: usize,
+    ) -> Result<bool, DeviceOperationError> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Manifest {
+            dtb: Option<DeviceBootImage>,
+            #[serde(flatten)]
+            job: DeviceBootJob,
+        }
+        let Manifest { job, dtb } = serde_json::from_slice(body).map_err(|_| {
+            operation_error("invalid_boot_manifest", "invalid RISC-V boot manifest")
+        })?;
+        if let Some(tree) = &dtb {
+            validate_image(tree, fdt_validation::MAX_DTB_BYTES, "dtb")?;
+        }
+        self.create_inner(job, dtb, max_kernel_bytes, max_initramfs_bytes)
+    }
+
+    fn create_inner(
+        &mut self,
+        manifest: DeviceBootJob,
+        dtb: Option<DeviceBootImage>,
+        max_kernel_bytes: usize,
+        max_initramfs_bytes: usize,
+    ) -> Result<bool, DeviceOperationError> {
         validate_manifest(&manifest, max_kernel_bytes, max_initramfs_bytes)?;
         if let Some(job) = &self.job {
-            return if is_idempotent_boot_job(job.manifest(), &manifest) {
+            return if job.manifest == manifest && job.dtb == dtb {
                 Ok(false)
             } else {
                 Err(operation_error(
@@ -85,6 +125,7 @@ impl BootJobStore {
         }
         self.job = Some(BootJob {
             manifest,
+            dtb,
             kernel: None,
             initramfs: None,
             failure: None,
@@ -295,10 +336,6 @@ fn validate_image(
     Ok(())
 }
 
-fn is_idempotent_boot_job(existing: &DeviceBootJob, incoming: &DeviceBootJob) -> bool {
-    existing == incoming
-}
-
 fn file_name(kind: FileKind) -> &'static str {
     match kind {
         FileKind::Kernel => "kernel",
@@ -450,6 +487,34 @@ mod tests {
     }
 
     #[test]
+    fn dtb_is_bound_to_the_manifest_until_cancellation() {
+        let mut jobs = BootJobStore::default();
+        let mut request = serde_json::to_value(manifest("tree", &[7])).unwrap();
+        let plain = serde_json::to_vec(&request).unwrap();
+        request["dtb"] = serde_json::json!(image(b"tree"));
+        let body = serde_json::to_vec(&request).unwrap();
+        assert!(jobs.create_with_optional_dtb(&body, 1, 1).unwrap());
+        assert!(!jobs.create_with_optional_dtb(&body, 1, 1).unwrap());
+        assert_eq!(
+            jobs.create_with_optional_dtb(&plain, 1, 1)
+                .unwrap_err()
+                .code,
+            "boot_job_busy"
+        );
+        assert_eq!(jobs.job("tree").unwrap().dtb(), Some(&image(b"tree")));
+        jobs.cancel("tree").unwrap();
+        request["dtb"]["size"] = serde_json::json!(fdt_validation::MAX_DTB_BYTES + 1);
+        assert_eq!(
+            jobs.create_with_optional_dtb(&serde_json::to_vec(&request).unwrap(), 1, 1)
+                .unwrap_err()
+                .code,
+            "image_too_large"
+        );
+        assert!(jobs.create_with_optional_dtb(&plain, 1, 1).unwrap());
+        assert!(jobs.job("tree").unwrap().dtb().is_none());
+    }
+
+    #[test]
     fn v7_manifest_rejects_removed_arch_format_and_entry_fields() {
         for legacy_field in [
             r#""arch":"x86_64""#,
@@ -461,6 +526,11 @@ mod tests {
                 "00".repeat(32)
             );
             assert!(serde_json::from_str::<DeviceBootJob>(&json).is_err());
+            assert!(
+                BootJobStore::default()
+                    .create_with_optional_dtb(json.as_bytes(), 1, 1)
+                    .is_err()
+            );
         }
     }
 

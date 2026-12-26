@@ -5,11 +5,13 @@ sidebar_label: "Axloader"
 
 # Axloader
 
-`cargo xtask axloader` 支持 RISC-V 本地 ELF 启动和 x86_64、LoongArch64 网络启动。三种原生 UEFI 目标共用 ELF 装载与 someboot 交接。后两者共享固件网络、串口身份、HTTP v7、A/B OTA。客户端只上传实际文件；设备按本地 `TargetSpec` 检查 machine、EFI 符号和装载约束，并从本机符号约定选择入口。通用 legacy LoongArch axstd 后端仍保留，但不是新默认路径；LoongArch 原生路径直接加载目标 ArceOS ELF。
+`cargo xtask axloader` 为 x86_64、LoongArch64 和 RISC-V64 构建原生 UEFI 装载器。三种架构共享 SNP/smoltcp 网络、串口身份、HTTP v7、ELF 校验和 someboot 固件交接；EFI 入口与 launcher 产物按目标选择。
+
+客户端只上传实际文件；设备按本地 `TargetSpec` 检查 machine、EFI 符号和装载约束，并从本机符号约定选择入口。通用 legacy LoongArch axstd 后端仍保留，但不是新默认路径；LoongArch 原生路径直接加载目标 ArceOS ELF。
 
 ## 1. 构建入口
 
-本地入口由 `scripts/axbuild/src/axloader/mod.rs` 提供。网络启动目标为 `x86_64-unknown-uefi` 与 `loongarch64-unknown-uefi`，产物包含负责选择 A/B 槽的启动器和提供设备接口的装载器。LoongArch 和 RISC-V 使用自定义 ELF/PIC target，再由 `llvm-objcopy` 生成零 ImageBase、无 PE base relocation 的 EFI。
+本地入口由 `scripts/axbuild/src/axloader/mod.rs` 提供。网络启动目标为 `x86_64-unknown-uefi`、`loongarch64-unknown-uefi` 和 `riscv64-unknown-uefi`，产物包含负责选择 A/B 槽的启动器和提供设备接口的装载器。LoongArch 和 RISC-V 使用自定义 ELF/PIC target，再由 `llvm-objcopy` 生成零 ImageBase、无 PE base relocation 的 EFI。
 
 ### 1.1 命令
 
@@ -22,7 +24,7 @@ cargo xtask axloader <subcommand>
     qemu  执行宿主测试、UEFI 目标检查和对应架构的启动测试
 ```
 
-从工作区根目录执行对应架构的命令。RISC-V 使用本地 ESP，x86_64 和 LoongArch64 验证网络启动与 OTA。
+从工作区根目录执行对应架构的命令。三个目标均验证网络启动与 OTA，RISC-V 还验证本地 ESP。
 
 ```bash
 cargo xtask axloader build --target riscv64-unknown-uefi --release
@@ -37,7 +39,11 @@ cargo xtask axloader test qemu --target loongarch64-unknown-uefi \
 
 ### 1.2 产物与布局
 
-RISC-V 只生成 `target/riscv64-unknown-uefi/release/axloader.efi`。
+三种原生 UEFI 目标共用 ELF 装载与 `BootExecution`。通过 A/B 启动器进入已校验的槽位时，装载器使用 HTTP，忽略 ESP 上遗留的 `kernel.elf`。槽位状态、试启动标记或镜像摘要校验失败时，装载器将错误返回给启动器或固件，避免误启动旧内核。
+
+直接执行主映像时，优先读取 `EFI/BOOT/kernel.elf`。没有文件系统或找不到该文件时启动 HTTP 服务，读取出错或内核无效时返回固件。直接执行主映像不启用槽位 OTA。网络启动仅用于可信隔离网络。
+
+RISC-V 本地启动时使用 `target/riscv64-unknown-uefi/release/axloader.efi`。
 将它作为 `EFI/BOOT/BOOTRISCV64.EFI`，在同一 ESP 的 `EFI/BOOT/` 放置
 保留符号表的 `kernel.elf`，按需添加 `cmdline.txt` 和 `initramfs.cpio`。
 固件启动装载器后，装载器解析 ELF 的 `efi_pe_entry`，由目标内核退出 Boot Services。
@@ -47,19 +53,21 @@ RISC-V 和 LoongArch64 原生加载器都要求保留 `__rela_dyn_begin` 和
 
 RISC-V 测试默认通过 ostool 获取 EDK II，缓存目录可用 `TGOS_OVMF_DIR` 指定。
 也可用 `--firmware-code` 和 `--firmware-vars` 指定一对本地固件文件。
-每次启动使用独立的变量文件副本，默认超时为 90 秒，可用 `AXBUILD_TEST_TIMEOUT_SCALE` 放大。
+两份模板都可以是只读文件。请使用固件随附的原始 VARS 模板，旧虚拟机保留的
+启动项可能与网络测试的磁盘路径不匹配，导致 EDK II 直接进入 Shell。
+本地 ESP 每次启动使用独立的变量文件副本，默认超时为 90 秒，可用 `AXBUILD_TEST_TIMEOUT_SCALE` 放大。
 RISC-V 测试内核和配置位于 `bootloader/axloader/test-payloads/riscv64-efi/`。
 `build-flat.toml` 构建平坦地址的 Hello World，
 `build-runtime.toml` 构建高地址的运行时服务测试内核。
 拒绝用例复用第二次构建的 ELF，只修改内存副本中的一条重定位记录。
 测试日志保存在目标目录下的 `axbuild/arceos-riscv64-uefi/run-*/serial.log`。
 
-x86_64 和 LoongArch64 的 `run_loader_build()` 生成两个 EFI 文件。安装后的 ESP 由固定启动器选择装载器槽，普通 OTA 只写非活动槽。
+`run_loader_build()` 为三种原生架构生成两个 EFI 文件，安装后的 ESP 由固定启动器选择装载器槽，普通 OTA 只写非活动槽。
 
 | 产物 | ESP 位置 | 职责 |
 | --- | --- | --- |
-| `axloader-launcher.efi` | `EFI/BOOT/BOOTX64.EFI` 或 `EFI/BOOT/BOOTLOONGARCH64.EFI` | 校验双状态记录和槽摘要，选择 A/B 槽，处理未确认试运行的回滚 |
-| `axloader.efi` | `EFI/AXLOADER/A.EFI` 或 `B.EFI` | 广播设备、提供 HTTP 启动和 OTA 接口、交接目标内核 |
+| `axloader-launcher.efi` | `EFI/BOOT/BOOTX64.EFI`、`BOOTLOONGARCH64.EFI` 或 `BOOTRISCV64.EFI` | 校验双状态记录和槽摘要，选择 A/B 槽，处理未确认试运行的回滚 |
+| `axloader.efi` | `EFI/AXLOADER/A.EFI` 或 `B.EFI` | 主映像，广播设备并提供启动与 OTA 接口 |
 
 `axloader::ota::State` 保存稳定槽、待试槽、摘要、升级 ID、来源和结果；`axloader::ota::OtaDisk` 负责 `STATE0.BIN`、`STATE1.BIN` 与槽文件的 Flush 和读回校验。两份状态都损坏或没有可信槽时，启动器停止并要求外部介质恢复。
 
@@ -165,9 +173,75 @@ EFI 文件系统启动，源文件不超过 32 MiB，来源不可用或必需资
 继承阶段保留同一份固件来源文件，当前槽身份以持久状态为准，缺失状态时拒绝建档。
 非 EFI LoongArch、UHI FDT handoff 和 AArch64 EFI 镜像生成不在本阶段。
 
+### 1.5 RISC-V 原生 EFI
+
+RISC-V 使用仓库自定义的 `riscv64-unknown-uefi`，`src/arch/riscv64/mod.rs` 内联固件入口汇编，在进入 Rust 前完成自身相对重定位和指令同步。`target::RISCV64_EFI` 接收 `EM_RISCV` ELF64，目标内核入口为 `efi_pe_entry`。
+
+主映像和启动器在重定位后都切换到各自的 128 KiB 私有栈。进入网络循环时，
+`Fdt::prepare()` 只使用 EFI 配置表中的设备树。先验证头部和整个设备树的内存覆盖，
+再检查结构、计时频率与保留区。树位于启动服务数据页时，将它复制到 ACPI 可回收页，
+直到内核接管或应用返回。缺少有效固件树时，axloader 在启动网络前报告
+`loader_fdt_unavailable` 并退出。ESP 中遗留的 `EFI/BOOT/board.dtb` 会被忽略。
+
+仓库锁定的 `ostool 0.32.1` 可用
+`ostool axloader run --device http://192.0.2.1:2999 --kernel kernel.elf` 直连，
+此时内核沿用固件树。该版本没有 `--dtb` 参数。若需替换设备树，客户端必须支持第 2.2 节的
+`dtb` 清单扩展和上传接口。只有在 `ostool axloader run --help` 列出 `--dtb` 时才可追加
+`--dtb board.dtb`。通过服务端下发时，同样需要确认部署的 ostool-server 支持预设 DTB。
+
+网络下发的 DTB 仅替换本次启动的 EFI 配置表项，不写入 ESP。
+它必须与固件树的 `/cpus/timebase-frequency` 一致，并通过固件 DT Fixup 与保留区校验。
+固件没有提供 DT Fixup 协议时，`Fixup::open()` 返回 `NOT_FOUND`，上传接口返回
+`422 dtb_prepare_failed`。取消该任务后，仍可创建使用固件树的新任务。
+网络树的保留区与装载器已分配的页面冲突时，当前任务失败。需要在网络启动前保护的区域
+应由固件提前预留，网络下发无法恢复已经被覆盖的内容。
+
+若平坦地址内核的链接区间只有一部分被标记为 `no-map`，即使 EFI 已将镜像挪到其他物理页，
+内核的链接地址仍可能与剩余 RAM 的恒等映射冲突。排查时应同时比对 `elf_loaded` 的物理范围、
+内核链接地址和 `no-map` 区间。HTTP 202 仅确认加载器开始交接，仍须检查实际内核串口输出。
+
+固件树的普通静态保留区必须由 EFI 完整保护。固件树中的 `no-map` 可以描述 EFI 内存图
+空洞中的设备地址。它与 EFI 描述符重叠的部分只允许未标记 `RUNTIME` 的 `RESERVED` 页。
+固件装载 axloader 映像、执行文件系统服务和分配内存时都可能使用 `CONVENTIONAL` 页。
+需要跨这些阶段保留的数据必须由固件提前预留。
+
+RISC-V 主映像的零初始化段为 DTB 预留 16 MiB，为 EFI 内存图预留 128 KiB，计入装载时的内存占用。
+axloader 在接收网络树前取得内存图，在映像内读取、校验结构和执行 DT Fixup。
+固件请求扩容时，装载器在原缓冲区内扩大可写范围。修正完成后，axloader 逐项解析静态保留区，
+与内存图求交并在私有栈上合并重叠的申请范围。最多记录 512 段，超限时停止启动。装载器
+用 `AllocateAddress` 将涉及的空闲页申请为 `EfiLoaderData`。全部申请成功后才为最终设备树
+分配独立的 `ACPI_RECLAIM` 页，复制有效内容并安装配置表。
+这是 axloader 与 someboot 配合的兼容路径。它只能阻止固件再次分配这些页，
+无法替固件补齐[设备树规范 §3.5.4](https://devicetree-specification.readthedocs.io/en/latest/chapter3-devicenodes.html#reserved-memory-and-uefi) 要求的 EFI 内存类型。
+EFI 内存图未描述的部分保留在树中，不会据此新增可分配 RAM。遇到运行时内存、
+其他不兼容的占用或申请失败时，释放已申请的页并停止启动。内核接管后，
+someboot 在分配内存前按树中的保留区和 `no-map` 约束处理这些页。
+
+`snp::Network` 独占一个固件 SNP，由 smoltcp 提供 DHCP、IPv4、UDP 发现与 TCP，
+广播和 HTTP 共用同一地址。RISC-V 计时使用 FDT 的 `/cpus/timebase-frequency`，
+固件 RNG 不可用时停止发布身份。
+
+产物为 `target/riscv64-unknown-uefi/release/axloader.efi` 和 `axloader-launcher.efi`。RISC-V 的两个映像共用入口重定位与链接脚本；launcher 复用共享 A/B 状态机。按第 1.2 节部署 A/B 时，`EFI/BOOT/BOOTRISCV64.EFI` 必须是 launcher，主映像位于 A/B 槽。直接执行主映像可以网络启动内核，但不启用槽位 OTA。
+
+BananaPi 使用独立测试 U 盘的 FAT ESP，保留板载系统的启动文件。若 K3 固件树缺少串口中断、监管者 APLIC 或保留区描述，请先准备匹配的运行时 DTB，并确认客户端或服务端支持下发设备树。
+
+DTB 的 UART 类型也必须准确。K3 控制台节点应包含 `compatible = "spacemit,k3-uart", "intel,xscale-uart"`、`reg-shift = <2>` 和 `reg-io-width = <4>`，与 [Linux K3 设备树](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/arch/riscv/boot/dts/spacemit/k3.dtsi) 一致。`ax-driver` 依此选择 `UartVariant::XScale` 并保持 IER.UUE 端口使能位。
+
+仅声明为 `ns16550` 会选择标准 UART 行为，清除 IER 时可能关闭实际的 XScale 端口。`Fdt::prepare()` 的结构校验不验证设备描述与硬件是否一致，不能据此认定串口配置正确。
+
+1. 使用第 1.1 节的 RISC-V 构建命令生成两个映像，按第 3 节的 `--fresh --target riscv64-unknown-uefi` 安装 A/B 布局，同步并卸载测试盘。
+2. 通过 F2 Boot Manager 进入 UEFI Shell，执行 `map -r` 确认测试盘编号，再执行该盘的 `\EFI\BOOT\BOOTRISCV64.EFI`。
+3. 确认 `loader_snp_dhcp` 后释放调试串口，由 ostool 会话完成身份绑定与文件传输。下发 DTB 时，检查 `loader_fdt_installed: source=http`，再按第 3.2 节核对目标输出。
+
+无人值守启动和 OTA 重启要求固件优先启动测试 U 盘。先用 `map -r`、`vol` 确认 AXLOADER 测试盘，再用 `bcfg boot dump -v` 找到对应 USB 启动项，将其当前索引通过 `bcfg boot mv <USB索引> 0` 移到首位，保留板载 Linux 和 Shell 启动项。索引随枚举变化；配置后可通过断电重启检查启动项是否持久化，以及固件能否自动进入 USB launcher。
+
 ## 2. 设备控制
 
-v7 把控制面放在设备上。`network::NetworkInterface` 要求同一 UEFI 控制器同时提供 SNP、IP4、UDP4 和 TCP4；`network::Announcer` 向 UDP `2998` 单向广播带 `serial_id` 与 `serial_ready` 的 `LoaderAnnouncement`，`direct::Listener` 在 TCP `2999` 接受请求。设备不发现、轮询或下载 ostool-server 的资源，也不维护旧 discovery、poll 或 OTA 兼容入口。
+v7 把控制面放在设备上。三个原生 UEFI 目标通过共享 `snp::run()` 和 `snp::Network`
+独占一个固件 SNP，由 smoltcp 提供 DHCP、IPv4、UDP 发现与 TCP。UDP `2998`
+单向广播带 `serial_id` 与 `serial_ready` 的 `LoaderAnnouncement`，TCP `2999`
+接受 HTTP 请求；MAC、公告和 HTTP 共用同一网卡与 DHCP 地址。设备不发现、
+轮询或下载 ostool-server 的资源，也不维护旧 discovery、poll 或 OTA 兼容入口。
 
 ### 2.1 发现与代次
 
@@ -189,50 +263,65 @@ sequenceDiagram
 
 ### 2.2 启动事务
 
-`boot_server::BootServer` 保存单个内存事务，并使用 v7 `DeviceBootJob`、`DeviceBootImage` 和 `DeviceBootStatus`。`DeviceBootJob` 只有 `boot_id`、`kernel`、可选 `initramfs` 与可选 `cmdline`；`arch`、`image_format` 和 `entry_symbol` 不属于请求，携带这些字段的 JSON 因 `deny_unknown_fields` 被拒绝。同一启动 ID 与相同清单重试返回当前状态；冲突清单或并发事务返回 `409 boot_job_busy`。
+`boot_server::BootServer` 保存单个内存事务，并使用 v7 `DeviceBootJob`、`DeviceBootImage` 和 `DeviceBootStatus`。基础清单包括 `boot_id`、`kernel`、可选 `initramfs` 与可选 `cmdline`。原生 RISC-V 还接受可选 `dtb`，由长度 `size` 和摘要 `sha256` 组成。`arch`、`image_format` 和 `entry_symbol` 不属于请求，携带这些字段的 JSON 因 `deny_unknown_fields` 被拒绝。同一启动 ID 与相同清单重试返回当前状态；冲突清单或并发事务返回 `409 boot_job_busy`。
 
 | 接口 | 行为 |
 | --- | --- |
-| `POST /api/v1/boot/jobs` | 提交启动 ID、内核长度和 SHA-256，以及可选 cmdline/initramfs；不传架构、格式或入口 |
+| `POST /api/v1/boot/jobs` | 提交启动 ID、内核长度和 SHA-256，以及可选 dtb、cmdline 和 initramfs；不传架构、格式或入口 |
 | `GET /api/v1/boot/jobs/{id}` | 查询接收、ready 或 failed 状态及首个错误 |
+| `PUT /api/v1/boot/jobs/{id}/dtb` | 仅原生 RISC-V 支持，在内核和归档前安装已声明的 DTB |
 | `PUT /api/v1/boot/jobs/{id}/kernel` | 定长上传内核并核对 `X-Image-Sha256` |
 | `PUT /api/v1/boot/jobs/{id}/initramfs` | 上传清单声明的可选归档 |
 | `POST /api/v1/serial/continue` | 携带 `X-Boot-Epoch`、`serial_id`、`binding_id` 和 `bound/direct`；相同请求幂等，`bound` 需要当前串口身份就绪 |
 | `DELETE /api/v1/serial/bindings/{binding_id}` | 撤销当前启动的绑定令牌并恢复身份帧 |
 | `DELETE /api/v1/boot/jobs/{id}` | 释放当前事务；failed 事务同样可通过 DELETE 释放 |
-| `POST /api/v1/boot/jobs/{id}/start` | 在本机唯一解析实际 ELF，核对 `X-Serial-Binding`，成功写完 `202 ready_to_handoff` 后才交接 |
+| `POST /api/v1/boot/jobs/{id}/start` | 在本机唯一解析实际 ELF，核对 `X-Serial-Binding`，完整发送 `202 ready_to_handoff` 并确认后才交接 |
 
-x86_64 的本地目标使用 machine `62` 和 `__x86_64_efi_pe_entry`，原生 LoongArch64 使用 machine `258` 和 `efi_pe_entry`。这些值由设备 `TargetSpec` 持有，状态 `arch` 只用于显示和诊断；主机不据此做准入。网络启动支持 x86_64 UEFI 和 LoongArch64 的 `arceos-efi` 与原生 UEFI。RISC-V 本地启动使用 machine `243` 和 `efi_pe_entry`，不处理 HTTP 请求。原生加载器通过 `someboot::handoff::PreparedHandoff` 安装带 NUL 的 UCS-2 EFI LoadOptions，并为可选 initramfs 注册 Linux EFI `EFI_LOAD_FILE2_PROTOCOL` 提供者。启动文件单个上限 256 MiB，请求头上限 4 KiB，只接受定长 body。上传、GET 状态和 OTA 状态不受串口门禁限制；没有隧道需求的调用方必须显式使用 `direct` continue。
+`POST /api/v1/boot/jobs` 的 JSON 正文由 `MAX_BOOT_MANIFEST_BYTES` 单独限制为 9214 字节。
+命令行最多包含 4095 字节可打印 ASCII 字符。引号和反斜杠在 JSON 中转义后各占两个字节，
+其余空间用于启动 ID 和文件描述符。HTTP 请求头仍限制为 4 KiB。
+
+声明 `dtb` 后，先传内核或归档会返回 `409 dtb_not_uploaded`。上传设备树也要设置
+`X-Image-Sha256`。相同内容重传不重复申请页。树无效、时基不符或预留冲突时返回
+`422 dtb_prepare_failed`，不能继续用旧树启动该任务。任务取消或进入失败状态时，axloader 恢复原表并释放
+本次申请的页。恢复失败时保留仍可能在使用的页并阻止新任务。
+
+x86_64 的本地目标使用 machine `62` 和 `__x86_64_efi_pe_entry`，原生 LoongArch64 使用 machine `258` 和 `efi_pe_entry`，RISC-V64 使用 machine `243` 和 `efi_pe_entry`。这些值由设备 `TargetSpec` 持有，状态 `arch` 只用于显示和诊断；主机不据此做准入。当前提供三种原生 UEFI 前端，并保留 LoongArch64 `arceos-efi` 前端。`someboot::handoff::PreparedHandoff` 将 cmdline 编码为带 NUL 的 UCS-2 EFI LoadOptions，并为可选 initramfs 注册 Linux EFI `EFI_LOAD_FILE2_PROTOCOL` 提供者。内核与归档各限 256 MiB，DTB 上限 16 MiB，请求头上限 4 KiB，只接受定长 body。上传、GET 状态和 OTA 状态不受串口门禁限制；没有隧道需求的调用方必须显式使用 `direct` continue。
 
 LoongArch 原生请求只传文件字节。`target::LOONGARCH64_UEFI` 提供本机 machine、
 `efi_pe_entry`、装载/链接地址与允许的 `R_LARCH_RELATIVE` 策略。
 `ElfImage::parse()` 在 start 中只执行一次，拒绝错误 machine、缺失或不可执行入口、
-重叠或溢出的 `PT_LOAD` 以及不支持的重定位格式，并把 machine 实际值与期望值、本地要求的
+重叠/溢出 `PT_LOAD` 和不支持的 RELA/RELR，并把 machine 实际值与期望值、本地要求的
 符号写入错误消息。复制前清零完整分配范围，复制后刷新 LoongArch 指令缓存。目标入口
 仍须自行应用重定位并调用 `ExitBootServices`。
 
-固件必须由同一控制器提供 SNP、IP4Config2、UDP4 service binding 和 TCP4
-service binding。串口身份要求能从 ConOut 唯一选择 UEFI SerialIo 并读取线路参数。
-没有网络协议时 ConOut 输出 `loader_net_controller[...]` 与
-`loader_tcp4_listen_failed`；没有 SerialIo、参数或唯一匹配时输出
-`loader_serial_probe` 和 `loader_serial_unavailable`，状态保持 `ready=false`，
-不得伪造 115200 串口。
+原生 RISC-V 与 LoongArch 的 ELF 保留 `__rela_dyn_begin` 和 `__rela_dyn_end`
+边界符号。`ElfImage::parse()` 按这两个符号预检所声明的已装载 RELA 字节，检查完整记录、
+类型、符号索引、可写目标及表自身保护；缺少边界或范围无效时拒绝启动。
+section header 的重定位节检查同时保留。符号表属于输入元数据，不能代替执行端的
+检查：someboot 按 PC 相对指令取得的 linker 地址重新检查实际表，目标必须落在
+运行中的数据/RELRO 范围且不覆盖表，并排除启动栈及启动记录，整表通过后才写入。元数据与实际表不一致时，
+仍不能绕过该检查；非法表从 EFI 入口返回 `LOAD_ERROR`。
 
-Loong QEMU profile 添加 `virtio-rng-pci`，因为 `DxeNetLib` 的 DEPEX 要求
-RNG 协议；Virtio 网卡和 RNG 都使用空 `romfile`，由 Loong 固件提供驱动。
-`TcpDxe` 还需要 `Hash2DxeCrypto`，若所选固件没有该生产者，应报告固件依赖
-缺口，不能用 loader 自带网络栈或私有网卡绕过。
+原生网络只要求固件提供可用 SNP，不需要固件 IP4、UDP4 或 TCP4 协议。
+`Network::open()` 按候选网卡获取 DHCP 地址，每卡最多等待 30 秒；失败时先完成
+NIC 停稳，再尝试下一卡。整轮遇到 DHCP 超时或无链路时，间隔 2 秒重新轮选，
+收发失败时停止该卡的通信，继续回收发送缓冲并执行 `Shutdown` 和 `Stop`。
+确认停稳后可继续轮选。缓冲归属不明、回收超时或停卡失败时保留缓冲并复位。
+选定接口后创建启动身份，服务期间不自动搬移事务。
+`loader_snp_open` 报告实际网卡，`loader_snp_dhcp` 报告 smoltcp 取得的地址。
+串口身份要求能从 ConOut 唯一选择 UEFI SerialIo 并读取线路参数；没有 SerialIo、参数或唯一匹配时输出
+`loader_serial_probe` 和 `loader_serial_unavailable`，状态保持 `ready=false`，
+不得伪造 115200 串口。三个目标都优先使用固件 RNG；x86_64、LoongArch64
+在缺失时保留平台身份回退，RISC-V 则停止发布身份。
+
+Loong QEMU profile 添加 `virtio-rng-pci`，供固件提供 RNG；Virtio 网卡和 RNG
+都使用空 `romfile`，由 Loong 固件提供驱动。smoltcp 通过 SNP 收发以太网帧，
+不依赖固件 `TcpDxe` 或 Hash2 生产者。
 
 测试可通过成对的 `--firmware-code`、`--firmware-vars` 指定临时固件；缺一项
 立即报错。Loong CODE/VARS 会复制到本次 artifact 目录并按需补零到 16 MiB，
 源文件不变。
-
-`cargo xtask axloader build --target loongarch64-unknown-uefi --release` 是 native
-LoongArch EFI 的构建入口，执行 custom target 构建、ELF 转换和最终 PE 校验；
-当前 CI 未将该命令设为独立步骤。现有 LoongArch HTTP CI 仍执行旧 axstd 后端的
-`loong-qemu-smoke.py`。默认 `Prebuilt::LATEST` 的 Loong 固件当前可能缺少 Hash2；
-完整 native Loong QEMU 验收必须显式提供包含 Hash2、SNP/IP4/UDP4/TCP4 和
-SerialIO 的 CODE/VARS 对。
 
 v7 设备必须与发送 v7 头和 `X-Serial-Binding` 的 ostool CLI/server 配套，板卡
 ESP/U 盘中的 `axloader.efi` 也要更新到同一版本。启动返回
@@ -251,14 +340,21 @@ failed 状态依次检查。旧 epoch 即使指向 failed job 也先返回
 声明长度、摘要并读取/分配 body。
 
 `BootServer::prepare()` 返回拥有装载镜像和 handoff 载荷的 `BootExecution`。
-只有 `202 ready_to_handoff` 完整写出后才进入终结 `Boot` 分支；响应写失败会析构
-本次 execution，保留 ready job 供同一 ID 重试。成功写出后不再处理第二个控制
-请求：UEFI 路径在进入目标前释放 `BootServer`、OTA、监听器、广播和串口 beacon，
-Loong axstd 路径在 runtime 停稳及 seal 前释放普通 heap 上的 server/OTA/连接对象，
-只保留 execution 持有的装载和 handoff 资源。`202` 只表示准备完成，不表示内核
+原生 UEFI 路径只有在 `202 ready_to_handoff` 完整发送并收到 TCP ACK 后才进入
+终结 `Boot` 分支。`snp::connection::Connection::finish()` 在入口及每次推进网络后，
+先确认 DHCP 地址有效、TCP 状态为 `Established` 或 `CloseWait`，再判断发送队列为空。
+正常半关闭连接可以继续接收并确认响应；RST、租约丢失或发送超时会显式撤销本次交接，
+保留 ready job 供同一 ID 重试。响应确认后才进行有界 FIN 交换，不以 FIN 是否完成
+代替 ACK 证明。LoongArch axstd/arceos-efi 前端保持其运行时发送与交接流程。
+
+确认响应后，原生 UEFI 装载器停止接收请求，停稳 SNP，释放网络对象、串口计时器和
+`BootServer` 持有的上传缓冲区。`BootExecution` 持有目标映像和交接租约，直至内核接管或返回。
+LoongArch axstd 路径在运行时停稳前释放服务器、OTA 和连接对象。`202` 只表示准备完成，不表示内核
 已经成功运行。
 
 ### 2.3 OTA 事务
+
+本节的 launcher/A/B 部署适用于 x86_64、LoongArch64 和 RISC-V64。`OtaDisk` 按设备本地 `TargetSpec` 检查 EFI machine，RISC-V 为 `0x5064`；不接受其他架构的 EFI 映像。
 
 OTA 实现集中在 `bootloader/axloader/src/ota/`。`state.rs` 维护纯状态机与记录编解码，`disk.rs` 独占 ESP 文件访问，`runtime.rs` 的 `OtaController` 负责当前运行槽、上传失败原因和确认操作。该分层让宿主测试可以验证状态机，同时把 UEFI I/O 限制在目标专用模块。
 
@@ -272,8 +368,9 @@ EFI 镜像上限 32 MiB。待试槽确认前拒绝内核启动；启动失败、
 
 ## 3. 安装与本地验证
 
-RISC-V 按第 1.2 节把装载器和内核放在同一 ESP 的 `EFI/BOOT/` 下。
-`build-install-efi.sh` 支持为 x86_64 和 LoongArch64 全新安装 A/B 启动器，旧布局迁移仅适用于 x86_64。
+三种原生架构均支持全新安装，只有 x86_64 支持从旧布局迁移。
+文中的 `target/` 是默认产物目录。安装脚本按 Cargo 元数据定位本次构建的
+装载器和启动器，支持 `CARGO_TARGET_DIR` 和 `build.target-dir`。
 
 ```bash
 # 全新安装：不要求 ESP 中存在旧 BOOTX64.EFI
@@ -284,6 +381,10 @@ RISC-V 按第 1.2 节把装载器和内核放在同一 ESP 的 `EFI/BOOT/` 下�
 ./bootloader/axloader/scripts/build-install-efi.sh \
   --fresh --device /dev/sdb1 --target loongarch64-unknown-uefi
 
+# RISC-V64 全新安装，K3 的运行时 DTB 可通过 HTTP Boot 下发
+./bootloader/axloader/scripts/build-install-efi.sh \
+  --fresh --device /dev/sdb1 --target riscv64-unknown-uefi
+
 # 迁移已有装载器：把旧 BOOTX64.EFI 保存为 A
 ./bootloader/axloader/scripts/build-install-efi.sh \
   --device /dev/sdb1
@@ -291,32 +392,34 @@ RISC-V 按第 1.2 节把装载器和内核放在同一 ESP 的 `EFI/BOOT/` 下�
 
 `--fresh` 在 ESP 上创建 `EFI/AXLOADER/A.EFI`、`B.EFI`、两份状态记录和
 当前架构的 `EFI/BOOT` launcher。x86_64 使用 `BOOTX64.EFI`，LoongArch64
-使用 `BOOTLOONGARCH64.EFI`。A、B 初始是同一份新装载器，A 稳定启动，
+使用 `BOOTLOONGARCH64.EFI`，RISC-V64 使用 `BOOTRISCV64.EFI`。A、B 初始是同一份新装载器，A 稳定启动，
 首次启动不需要试运行确认。ESP 中若已有当前架构的 EFI/BOOT launcher，脚本只把它保存为
 同名的 `.PREVIOUS.EFI`，不纳入自动回滚。迁移模式要求旧 launcher，将其保存为
 同名的 `.ORIGINAL.EFI`，并让 B 首次作为待试槽。
 两种模式都拒绝覆盖已有 `EFI/AXLOADER` 文件；首次替换 launcher 仍须准备外部
 恢复介质。
 
-从 legacy ArceOS LoongArch loader 迁移到 native loader 必须使用 `--fresh`。
+LoongArch64 与 RISC-V64 的首次原生安装必须使用 `--fresh`。从 legacy ArceOS LoongArch loader 迁移到 native loader 时，
 A/B 均写入 native loader，旧 `BOOTLOONGARCH64.EFI` 只保存为
 `BOOTLOONGARCH64.PREVIOUS.EFI`，不进入 OTA 回退槽。
 
-x86_64 和 LoongArch64 的 QEMU 验证使用真实 FAT 磁盘、OVMF VARS 和 SLiRP `hostfwd`。`scripts/axbuild/src/test/ota/ota_qemu.rs` 负责创建 ESP、启动 QEMU、调用设备 HTTP 接口并跨多次启动复用同一磁盘。
+QEMU 验证使用真实 FAT 磁盘、OVMF VARS 和 SLiRP `hostfwd`。`scripts/axbuild/src/test/ota/ota_qemu.rs` 属于宿主测试编排层，负责创建 ESP、启动 QEMU、调用设备 HTTP 接口并跨多次启动复用同一磁盘。
 
 ### 3.1 执行链
 
 `test qemu` 先运行 axloader 宿主测试，检查 UEFI 目标并构建 release 产物。RISC-V 的 `esp_qemu::test()` 为每次启动创建独立的只读 ESP 和可写的固件变量副本，关闭虚拟网卡，由 EDK II 启动 `BOOTRISCV64.EFI`。
 
-x86_64 和 LoongArch64 的 `test_direct_ota()` 在构建后执行网络启动测试。
+三种架构的 `test_direct_ota()` 在构建后执行网络启动测试。加上 `--server-only` 时，
+测试只走服务端指定升级 ID 的 A/B 升级与确认流程，跳过本地 ELF 和内核上传。
+请求由 `axbuild` 直接发给虚拟机，无需运行 ostool-server。
 
 1. 准备 ArceOS 命令行和 initramfs 测试内核。x86_64 还准备 StarryOS、AxVisor guest ELF 与归档。
 2. 把启动器、A/B 槽和双状态记录写入真实 FAT 镜像。
 3. 用 `hostfwd` 调用客户机 TCP `2999`，先读取状态并完成 `bound/direct` continue，再覆盖直连启动、OTA、重启确认和回滚。真实 UDP 广播需要隔离 TAP 或实机验证。
 4. 在五种可选载荷组合中观察启动后的内核输出。
-5. x86_64 继续上传 StarryOS 和 AxVisor guest 载荷。LoongArch64 直接启动 ArceOS 内核。
+5. x86_64 继续上传 StarryOS 和 AxVisor guest 载荷。LoongArch64 和 RISC-V64 直接启动 ArceOS 内核。
 
-该流程不会安装 systemd 服务，不会修改 runner、板卡配置或实体设备。x86_64 需要 `qemu-system-x86_64`、KVM；LoongArch 使用 `qemu-system-loongarch64`、`virt`、`la464`、TCG、Loong UEFI CODE/VARS 和 `BOOTLOONGARCH64.EFI`。两种架构都由宿主侧 fatfs 创建真实 FAT ESP，不需要 mtools。
+该流程不会安装 systemd 服务，不会修改 runner、板卡配置或实体设备。x86_64 需要 `qemu-system-x86_64`、KVM；LoongArch 使用 `qemu-system-loongarch64`、`virt`、`la464`、TCG、Loong UEFI CODE/VARS 和 `BOOTLOONGARCH64.EFI`。RISC-V 使用 `qemu-system-riscv64`、`virt,acpi=off` 和 EDK II。三种架构的网络测试都由宿主侧 `fatfs` 创建真实 FAT ESP。
 
 ### 3.2 成功判据
 
@@ -324,34 +427,38 @@ RISC-V 的 `check_serial()` 检查完整串口记录，任何一次内核 panic 
 
 网络启动测试必须到达目标内核，`ready_to_handoff` 只表示 axloader 已准备交接。五种组合分别验证无附加载荷、仅 cmdline、仅 initramfs、两者都有和 ESP initramfs 回退。
 
+原生 QEMU 测试通过 `qemu-snp-receive-error` 在隔离网卡的首次接收时注入一次
+`DEVICE_ERROR`。测试要求同一次启动中出现真实的 DHCP 超时，并在恢复链路后通过
+另一张网卡读取 OTA 状态。LoongArch CI 还保留独立的 `arceos-efi` 脚本测试。
+
 202 资源所有权回归使用仅 QEMU 测试构建启用的 `qemu-fail-202-write` feature。
-它只对固定测试 boot ID 的首次真实 prepare 结果注入一次提交错误，生产构建完全
-编译掉该分支且 HTTP 不能开启。测试要求不进入目标，并确认原 ready job 仍可 GET
-和用同一 ID 再次 start。x86_64 与原生
-LoongArch QEMU 还分别上传错误 machine、缺失本地 EFI 符号、不可执行入口和坏段范围
+它对固定测试 boot ID 的前两次真实 prepare 结果分别注入响应写失败，以及响应确认前的
+smoltcp socket 复位；测试要求已关闭的连接拒绝交接并保留 ready job。
+随后使用同一 ID，在请求发送后通过 `shutdown(Write)` 正常半关闭客户端，检查响应
+确认后目标能够执行。生产构建完全编译掉注入分支且 HTTP 不能开启。三种架构的网络测试还分别上传
+错误 machine、缺失本地 EFI 符号、不可执行入口和坏段范围
 的 ELF，要求 `422`、failed 可 GET，以及后续 PUT/start 重放首错；随后正确 ELF
 仍须完成真实启动。
 
 - 基础场景输出 `Hello, world!`。
 - cmdline 场景输出精确的 `HOST_CMDLINE`。
 - initramfs 场景输出 `HOST_INITRAMFS_PASSED`。
-- initramfs 回退场景验证 ESP 上的 Linux EFI initrd provider。
+- initramfs 回退场景不上传归档，验证已校验槽位忽略 ESP 中遗留的 `kernel.elf`，同时仍能读取 `EFI/BOOT/initramfs.cpio`。RISC-V 还会放入无效的 `board.dtb`，验证该文件不影响网络启动。
+- RISC-V 的 `check_dtb_rejection()` 要求内核先于已声明的 DTB 上传时返回 `409`，无效树返回 `422`。后续内核上传须重放原错误，取消后才能继续启动新任务。
 - StarryOS 必须运行归档中的 shell 脚本，检查 cmdline 参数并完成文件写读，输出完整行 `STARRY_AXLOADER_USERSPACE_PASSED`。
 - AxVisor 必须消费宿主归档中的 builtin 配置和 Linux 镜像，按宿主参数 `axvisor.vm_start=1` 启动客体；测试等待管理 shell 后执行 `vm console 1`，客体脚本完成同样检查后输出完整行 `AXVISOR_GUEST_AXLOADER_USERSPACE_PASSED`。
 - LoongArch 必须从 HTTP loader 直接进入 ArceOS，并观察目标执行输出；`ready_to_handoff`、loader 网络状态或 AxVisor 宿主 banner 都不能替代目标结果。
-- OTA 场景跨 QEMU 启动验证坏摘要、短请求、未确认复位回滚、确认持久化和再次启动。
+- OTA 场景复用既有上传和启动轮次，验证坏摘要、短请求、提交后响应写入失败或连接复位仍自动试启动、未确认复位回滚、确认持久化和再次启动。
 
 `ota_qemu::payloads::OsPayloads` 只负责准备 OS 载荷，复用 `boot_smoke()` 的真实 HTTP 上传、校验和串口门禁。构建在 `AXBUILD_NO_SNAPSHOT=1` 子进程中调用现有 `cargo xtask starry/axvisor build`，前后逐字节核对保存的命令快照，保留用户默认选择；不修改多线程父进程的全局环境。成功行不出现在 cmdline 原文中，命令行回显不能替代实际执行。每次运行在 `target/axbuild/axloader/qemu/x86-*` 保留 ESP、VARS、历次串口和 stderr；提前退出或超时也保留。测试应根据具体失败阶段报告 HTTP、网络、磁盘或内核交接错误，不能用重试掩盖确定性失败。
 
-`cargo xtask axloader build --target loongarch64-unknown-uefi --release` 是 native
-LoongArch EFI 的构建入口，执行 custom target 构建、ELF 转换和最终 PE 校验；
-当前 CI 未将该命令设为独立步骤。现有 LoongArch HTTP CI 仍执行旧 axstd 后端的
-`loong-qemu-smoke.py`。完整
-`cargo xtask axloader test qemu --target loongarch64-unknown-uefi` 尚不是自动 CI
-门禁，因为默认 Loong 固件可能缺 Hash2；运行它必须显式提供完整 CODE/VARS
-对。该 QEMU 场景才验证 HTTP v7、真实 FAT、OTA 回滚/确认、ArceOS
-`HOST_CMDLINE`/`HOST_INITRAMFS_PASSED`。标准 QEMU 不需要 QEMU-LVZ 或 AxVisor
-宿主配置。
+`cargo xtask axloader build --target loongarch64-unknown-uefi --release` 使用自定义目标构建
+LoongArch 原生 EFI 镜像，转换 ELF 并校验最终的 PE 文件。
+CI 的 `test-axloader-loongarch64-native-uefi` 与本地验证使用同一条命令
+`cargo xtask axloader test qemu --target loongarch64-unknown-uefi`。该测试使用支持 SNP
+的 Loong UEFI CODE/VARS 固件，验证 HTTP v7、真实 FAT、OTA 回滚与确认，并检查
+ArceOS 输出的 `HOST_CMDLINE` 和 `HOST_INITRAMFS_PASSED`。标准 QEMU 即可运行。
+旧版 `arceos-efi` 后端由独立的 `test-axloader-loongarch64-efi` 调用 `loong-qemu-smoke.py` 验证。
 
 legacy `scripts/loong-qemu-smoke.py` 继续保留用于旧 axstd loader 回归，但不再
 代表 native loader 的 CI/验收入口。SLiRP `hostfwd` 只证明 HTTP；真实 UDP 广播
@@ -365,9 +472,39 @@ cargo xtask arceos test board \
   --board loongson-3a6000-ll --test-case http-boot
 ```
 
+RISC-V QEMU 用例使用 `qemu-system-riscv64` 和 EDK II 的 CODE/VARS 固件。可用
+`--firmware-code` 和 `--firmware-vars` 指定本地固件。网络用例直接使用固件配置表中的设备树，
+并在同一块 FAT 镜像上验证内核启动、升级试运行、未确认回滚和确认持久化。
+带响应故障注入的构建产物隔离在 `target/axbuild/axloader/qemu-build`，
+正式安装只使用 `cargo xtask axloader build` 生成的文件。
+
+RISC-V 使用共享 SNP/smoltcp 启动接口。检查内核交接时，结合
+`loader_snp_open`、`loader_snp_dhcp` 日志确认网卡与地址，再核对启动资源、命令行、initramfs
+和目标程序输出。ArceOS smoke 的对应标记为 `BOOT_RESOURCES_PASSED`、
+`HOST_CMDLINE: axloader.cmdline=qemu-direct`、`HOST_INITRAMFS_PASSED` 和 `Hello, world!`。
+StarryOS 的用户态验证方法见本节的归档脚本与成功行说明。
+
+RISC-V 复用 `ota::State` 和 `OtaController` 的 A/B 升级流程。可通过上传非活动槽、
+确认待试槽后重启，以及未确认时重启，分别检查升级、确认持久化和回滚；结合
+升级 ID 与稳定槽摘要确认实际启动的映像。错误摘要、无效 EFI、错误 machine
+和短请求体用于检查上传拒绝路径。短请求必须收到 `422 image_receive_failed`，
+状态中的 `last_failure_reason` 必须为 `short_image_upload`，稳定槽不变且没有待试升级。RISC-V 和 LoongArch 的原生装载器自行重定位，
+OTA 在提交待试记录前要求 `ImageBase` 为零且 PE 基址重定位目录为空。
+即使摘要正确，不满足此要求的镜像也会收到 `422 invalid_ota_image`。
+`OtaController::finish_update()` 持久提交升级后，
+`snp::run()` 通过 `reboot_pending()` 保证重启；HTTP `202` 的写入或确认失败不撤销
+提交。上传方未收到完整响应时，应等待新 `boot_epoch`，核对升级 ID、运行摘要及
+`trial`，再确认试运行，不能仅凭连接中断判定上传失败并重复下发。
+
+验证 ostool-server 自动调度时，通过管理接口上传镜像并创建板卡升级任务，
+由服务端执行镜像下发和确认。正常升级的任务状态依次为
+`queued → downloading → staged → confirming → succeeded`；设备的升级 ID、
+稳定槽摘要及重启后的状态可用于核对结果。普通 session 占用板卡期间会暂停下发，
+无人值守重启按第 1.5 节配置 USB 启动项。
+
 ### 3.3 升级到 v7
 
-v7 是破坏性切换，运行时不接受 v2–v6 manifest、旧 discovery/poll 路由或旧
+v7 是破坏性切换，运行时不接受 v2 至 v6 manifest、旧 discovery/poll 路由或旧
 arch/format/entry 字段，也不提供“仅用于 OTA 升级”的桥接。切换前先暂停新 session
 和 OTA 任务，完成或取消活动旧 OTA 并确认设备退出 pending/trial；随后停止旧
 server，按部署要求人工整理旧配置和 OTA 观测缓存，备份后安装新的 v7 axloader，
@@ -388,16 +525,23 @@ server，按部署要求人工整理旧配置和 OTA 观测缓存，备份后安
 
 | 现象 | 优先检查 |
 | --- | --- |
-| `loader_tcp4_unavailable` | 同一网卡是否同时发布 SNP、IP4、UDP4、TCP4 service binding |
-| `loader_tcp4_listen_failed` | 固件能否在 TCP `2999` 建立被动监听，端口是否已占用 |
-| `loader_broadcast_error` | UDP `2998` 的广播地址和载荷大小；公告是可选发现路径，有设备 IP 时仍可直连 |
+| `loader_snp_candidate_open_failed` | 候选 SNP 是否可打开，并检查对应的 start、initialize 或 receive filters 错误；初始化后不会仅凭 `MediaPresent` 跳过 DHCP，以便等待 PHY 协商 |
+| `loader_snp_retry` | 本轮候选存在 DHCP 超时或无链路，稍后重新轮选；检查链路和 DHCP 服务 |
+| `loader_snp_unavailable` | 初始化未能取得可用网卡，且不能按临时网络故障重试；检查时钟和候选网卡错误 |
+| 没有 `loader_snp_dhcp` | SNP 链路、DHCP 服务和网络隔离配置；地址由 smoltcp 获取 |
+| `loader_snp_dhcp_lost` | DHCP 租约与链路，当前连接会取消，地址恢复后重新访问 |
+| `loader_http_response_failed` | 响应写入、TCP 状态和 ACK 是否完成；RST、租约丢失或超时后可用同一 ready job 重试 |
+| `loader_snp_stop_failed` | NIC 和已提交发送缓冲是否停稳；失败时 loader 保留所有者并复位 |
+| UDP 公告不可达 | UDP `2998` 的广播路由；公告是可选发现路径，有设备 IP 时仍可直连 |
 | `serial_binding_required` | 先读取当前 `serial_id`，通过 `POST /api/v1/serial/continue` 完成 `bound` 或显式 `direct` continue，再在启动请求中携带返回的绑定令牌 |
 | `serial` 为 `ready=false` | 检查 UEFI `ConOut` 或 axstd EFI console 是否可用，再读取新的 `serial_id` 和 `boot_epoch` |
 | `409 boot_epoch_mismatch` | 重新读取 `/api/v1/status` 并使用新的启动代次 |
 | 上传被拒绝 | `Content-Length`、`X-Image-Sha256`、清单长度和当前事务 ID |
 
-设备回复准备交接后，`direct::Listener`、TCP 子句柄、事件和 UDP 广播对象必须先析构。退出 Boot Services 后不能继续调用固件网络或控制台服务。
-HTTP `CloseToken` 只进行有界轮询；超时后必须调用 TCP4 `Configure(NULL)` 中止 pending Close、重置实例，不能把 Close token 传给 `Cancel()`。Accept token 可在有界等待中调用合法 `Cancel()`，receive/transmit 超时取消也遵循同一有界 reset 契约，随后仍须 `Configure(NULL)`。若 reset 后 token 仍未完成或固件拒绝 reset，loader 记录诊断并冷复位，不能释放仍可能被固件引用的 token。交接路径输出一次性 `handoff_stage`，依次标记 HTTP close 开始/完成、listener 完成、其余资源完成和 target entry。
+原生 UEFI 交接前，`snp::Network::close()` 必须停稳 NIC。`snp::device::Device`
+保留固件已提交的发送缓冲，直到 `GetStatus` 返回原指针；关闭失败时保留所有者并复位。
+网络对象和串口 beacon 在目标入口前释放，Boot Services 仍保持存活，由目标自行退出。
+退出 Boot Services 后不能继续调用固件网络或控制台服务。
 
 ### 4.2 启动与恢复
 
@@ -411,7 +555,6 @@ HTTP `CloseToken` 只进行有界轮询；超时后必须调用 TCP4 `Configure(
 | 两份状态均无效 | 停止自动启动，使用备份的原装载器和外部介质恢复 |
 
 当前 OTA 只用 SHA-256 检查传输一致性，适用于可信隔离实验网。MAC 绑定不构成认证；以后引入内核验签时，应先让两槽执行同一验签策略并验证拒绝路径。
-
 
 LoongArch 交接的资源容量与存活对象分开管理。等待下载的 axloader 继续保有声明容量；
 普通目标没有资源计划时，只保留当前镜像、未消费归档及显式存活分配。旧镜像、栈、
