@@ -1170,6 +1170,39 @@ int main(void)
         }
     }
 
+    // 18b. The FMODE_PREAD capability is tested before any user-buffer import
+    //      (fs/read_write.c), so an unreadable iovec must still report ESPIPE
+    //      on a tty -- not EFAULT.  This is the ordering pair for the stream
+    //      devices: /dev/random with the same bad pointer reports EFAULT,
+    //      because its capability is open and the fault belongs to the copy.
+    drain();
+    {
+        if (set_cc(3, 2) != 0) {
+            check("pread64_tty_bad_ptr_still_espipe", 0, "tcsetattr failed");
+        } else if (write(master_fd, "y", 1) != 1) {
+            check("pread64_tty_bad_ptr_still_espipe", 0, "master write failed");
+        } else {
+            int err = 0;
+            usleep(100 * 1000);
+            ssize_t ret = timed_pread((void *)0x10, 8, 42, &elapsed,
+                                      &interrupted, &err);
+            // The queued byte must survive: the capability gate rejects the
+            // call before the iovec is ever looked at.
+            char follow = 0;
+            long follow_ms = 0;
+            int follow_int = 0;
+            ssize_t got = timed_read(1, &follow, &follow_ms, &follow_int);
+            char detail[192];
+            snprintf(detail, sizeof detail,
+                     "ret=%zd err=%d got=%zd follow=%d elapsed=%ldms", ret,
+                     err, got, got > 0 ? (unsigned char)follow : -1, elapsed);
+            check("pread64_tty_bad_ptr_still_espipe",
+                  !interrupted && ret == -1 && err == ESPIPE && got == 1 &&
+                      follow == 'y',
+                  detail);
+        }
+    }
+
     // 19. preadv with a non-negative offset is the same positioned read and
     //     must report ESPIPE on a tty.  preadv2 with offset -1 is not
     //     positioned and keeps the plain readv semantics (it reads at the
