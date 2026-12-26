@@ -12,7 +12,8 @@ use core::{
 
 use axpoll::{IoEvents, Source};
 use linux_raw_sys::general::{
-    ECHOCTL, ECHOK, ICRNL, IGNCR, ISIG, ONLCR, OPOST, VEOF, VERASE, VKILL, VMIN, VTIME,
+    ECHOCTL, ECHOE, ECHOK, ECHOKE, ICRNL, IGNCR, INLCR, ISIG, IXON, ONLCR, OPOST, VEOF, VERASE,
+    VKILL, VLNEXT, VMIN, VREPRINT, VSTART, VSTOP, VTIME, VWERASE,
 };
 use ringbuf::{
     CachingCons, CachingProd,
@@ -262,36 +263,73 @@ impl<R: TtyRead, W: TtyWrite> InputReader<R, W> {
                 if term.has_iflag(ICRNL) {
                     ch = b'\n';
                 }
+            } else if ch == b'\n' && term.has_iflag(INLCR) {
+                ch = b'\r';
+            }
+
+            // Linux n_tty_receive_char_special() consumes IXON flow-control
+            // characters (VSTART/VSTOP) before echo or buffering in both
+            // canonical and non-canonical modes.
+            if term.has_iflag(IXON)
+                && (term.matches_special(VSTART, ch) || term.matches_special(VSTOP, ch))
+            {
+                continue;
             }
 
             let signaled = self.check_send_signal(&term, ch);
-
-            let eof = term.canonical() && ch == term.special_char(VEOF);
-            if term.echo() && !eof {
-                Self::append_echo_char(&term, ch, &mut echo);
+            let canonical = term.canonical();
+            let eof = !signaled && canonical && term.matches_special(VEOF, ch);
+            let kill = !signaled && canonical && term.matches_special(VKILL, ch);
+            let erase = !signaled && canonical && term.matches_special(VERASE, ch);
+            // Linux n_tty_set_termios() marks WERASE/LNEXT (and REPRINT when
+            // ECHO is set) as special canonical characters under IEXTEN.
+            // Consume them instead of delivering them as ordinary payload bytes.
+            let unhandled_iexten = !signaled
+                && canonical
+                && term.contains_iexten()
+                && (term.matches_special(VWERASE, ch)
+                    || term.matches_special(VLNEXT, ch)
+                    || (term.echo() && term.matches_special(VREPRINT, ch)));
+            // Match Linux n_tty.c::eraser(): KILL and ERASE produce no echo
+            // when the current canonical line is already empty.
+            let suppress_echo =
+                eof || unhandled_iexten || ((kill || erase) && self.line_buf.is_empty());
+            if term.echo() && !suppress_echo {
+                if kill && term.has_lflag(ECHOK) && term.has_lflag(ECHOKE) && term.has_lflag(ECHOE)
+                {
+                    Self::append_visual_erase_line(&term, &self.line_buf, &mut echo);
+                } else {
+                    Self::append_echo_char(&term, ch, &mut echo);
+                    if kill && term.has_lflag(ECHOK) {
+                        Self::append_echo_char(&term, b'\n', &mut echo);
+                    }
+                }
             }
             if signaled {
                 self.line_buf.clear();
                 self.line_read = None;
                 continue;
             }
-            if !term.canonical() {
+            if !canonical {
                 self.buf_tx.try_push(ch).unwrap();
                 sent += 1;
                 continue;
             }
 
             // Canonical mode
-            if term.has_lflag(ECHOK) && ch == term.special_char(VKILL) {
+            if kill {
                 self.line_buf.clear();
                 continue;
             }
-            if ch == term.special_char(VERASE) {
+            if erase {
                 self.line_buf.pop();
                 continue;
             }
+            if unhandled_iexten {
+                continue;
+            }
 
-            if ch == term.special_char(VEOF) {
+            if eof {
                 if self.line_buf.is_empty() {
                     self.eof_ready.store(true, Ordering::Release);
                     sent += 1;
@@ -307,10 +345,7 @@ impl<R: TtyRead, W: TtyWrite> InputReader<R, W> {
                 continue;
             }
 
-            if ch == b'\t' || !ch.is_ascii_control() {
-                self.line_buf.push(ch);
-                continue;
-            }
+            self.line_buf.push(ch);
         }
 
         if !echo.is_empty() {
@@ -341,6 +376,21 @@ impl<R: TtyRead, W: TtyWrite> InputReader<R, W> {
         }
     }
 
+    fn append_visual_erase_line(term: &Termios2, line_buf: &[u8], out: &mut Vec<u8>) {
+        for &byte in line_buf.iter().rev() {
+            let cols = if byte.is_ascii_control() && byte != b'\t' && byte != b'\n' {
+                if term.has_lflag(ECHOCTL) { 2 } else { 0 }
+            } else if byte == b' ' || byte.is_ascii_graphic() || !byte.is_ascii() {
+                1
+            } else {
+                0
+            };
+            for _ in 0..cols {
+                out.extend_from_slice(b"\x08 \x08");
+            }
+        }
+    }
+
     fn append_echo_char(term: &Termios2, ch: u8, out: &mut Vec<u8>) {
         match ch {
             b'\n' if term.has_oflag(OPOST) && term.has_oflag(ONLCR) => {
@@ -348,7 +398,9 @@ impl<R: TtyRead, W: TtyWrite> InputReader<R, W> {
             }
             b'\n' => out.push(b'\n'),
             b'\t' => out.push(b'\t'),
-            ch if ch == term.special_char(VERASE) => out.extend_from_slice(b"\x08 \x08"),
+            ch if term.canonical() && term.matches_special(VERASE, ch) => {
+                out.extend_from_slice(b"\x08 \x08");
+            }
             ch if ch == b' ' || ch.is_ascii_graphic() || !ch.is_ascii() => {
                 out.push(ch);
             }
@@ -1430,5 +1482,207 @@ mod tests {
             },
         );
         assert!(passive_ldisc.on_termios_updated().is_none());
+    }
+
+    struct RecordingWriter {
+        written: Arc<crate::sync::RawSpinLock<Vec<u8>>>,
+    }
+
+    impl TtyWrite for RecordingWriter {
+        fn write(&self, buf: &[u8]) {
+            self.written.lock_irqsave().extend_from_slice(buf);
+        }
+
+        fn try_write(&self, buf: &[u8]) -> usize {
+            self.write(buf);
+            buf.len()
+        }
+    }
+
+    fn drain_with_termios(term: super::Termios2, input: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let terminal = Arc::new(Terminal::default());
+        *terminal.termios.lock_irqsave() = Arc::new(term);
+        let written = Arc::new(crate::sync::RawSpinLock::new(Vec::new()));
+        let (buf_tx, mut rx) = ReadBuf::default().split();
+        let mut reader = InputReader {
+            terminal,
+            reader: MockReader::new(input.to_vec()),
+            echo: EchoQueue::new(RecordingWriter {
+                written: written.clone(),
+            }),
+            buf_tx,
+            read_buf: [0; BUF_SIZE],
+            read_range: 0..0,
+            line_buf: Vec::new(),
+            line_read: None,
+            eof_ready: Arc::new(AtomicBool::new(false)),
+        };
+
+        while reader.drain_source_into_line_buffer() {}
+        reader.echo.drain_available();
+
+        let mut out = vec![0u8; rx.occupied_len()];
+        let n = ringbuf::traits::Consumer::pop_slice(&mut rx, &mut out);
+        out.truncate(n);
+        let echoed = written.lock_irqsave().clone();
+        (out, echoed)
+    }
+
+    #[test]
+    fn inlcr_icrnl_and_igncr_input_translation() {
+        use linux_raw_sys::general::{ICANON, ICRNL, IGNCR, INLCR};
+
+        let noncanon_inlcr = super::Termios2::default().with_iflag(INLCR).with_lflag(0);
+        let (out, _) = drain_with_termios(noncanon_inlcr, b"a\nb\rc");
+        assert_eq!(out, b"a\rb\rc");
+
+        let noncanon_both = super::Termios2::default()
+            .with_iflag(INLCR | ICRNL)
+            .with_lflag(0);
+        let (out, _) = drain_with_termios(noncanon_both, b"\r\n");
+        assert_eq!(out, b"\n\r");
+
+        let noncanon_igncr = super::Termios2::default()
+            .with_iflag(INLCR | IGNCR)
+            .with_lflag(0);
+        let (out, _) = drain_with_termios(noncanon_igncr, b"\r\n");
+        assert_eq!(out, b"\r");
+
+        // In canonical mode with INLCR|ICRNL, '\n' becomes '\r' and stays in the
+        // line buffer until '\r' is translated to '\n' and terminates the line.
+        let canon_both = super::Termios2::default()
+            .with_iflag(INLCR | ICRNL)
+            .with_lflag(ICANON);
+        let (out, _) = drain_with_termios(canon_both, b"a\nb\r");
+        assert_eq!(out, b"a\rb\n");
+    }
+
+    #[test]
+    fn canonical_vkill_clears_line_without_echok_and_echoes_newline_with_echok() {
+        use linux_raw_sys::general::{ECHO, ECHOCTL, ECHOE, ECHOK, ECHOKE, ICANON};
+
+        // VKILL must clear the canonical line even when ECHO and ECHOK are cleared.
+        let silent_kill = super::Termios2::default().with_lflag(ICANON);
+        let (out, echoed) = drain_with_termios(silent_kill, b"abc\x15xyz\n");
+        assert_eq!(out, b"xyz\n");
+        assert!(echoed.is_empty());
+
+        // With ECHO|ECHOCTL and without ECHOK, VKILL echoes ^U with no newline.
+        let echo_no_echok = super::Termios2::default().with_lflag(ICANON | ECHO | ECHOCTL);
+        let (out, echoed) = drain_with_termios(echo_no_echok, b"ab\x15z\n");
+        assert_eq!(out, b"z\n");
+        assert_eq!(echoed, b"ab^Uz\r\n");
+
+        // ECHOE|ECHOKE without ECHOK also echoes ^U with no newline.
+        let echo_no_echok_ke =
+            super::Termios2::default().with_lflag(ICANON | ECHO | ECHOE | ECHOKE | ECHOCTL);
+        let (out, echoed) = drain_with_termios(echo_no_echok_ke, b"ab\x15z\n");
+        assert_eq!(out, b"z\n");
+        assert_eq!(echoed, b"ab^Uz\r\n");
+
+        // With ECHOK set and without ECHOE|ECHOKE, VKILL appends CRLF after ^U.
+        let echo_with_echok =
+            super::Termios2::default().with_lflag(ICANON | ECHO | ECHOCTL | ECHOK);
+        let (out, echoed) = drain_with_termios(echo_with_echok, b"ab\x15z\n");
+        assert_eq!(out, b"z\n");
+        assert_eq!(echoed, b"ab^U\r\nz\r\n");
+
+        // Default Termios2 has ECHO|ECHOE|ECHOK|ECHOKE|ECHOCTL: Linux erases the
+        // line visually without echoing ^U or a trailing newline.
+        let default_term = super::Termios2::default();
+        let (out, echoed) = drain_with_termios(default_term, b"ab\x15z\n");
+        assert_eq!(out, b"z\n");
+        assert_eq!(echoed, b"ab\x08 \x08\x08 \x08z\r\n");
+
+        let (out, echoed) = drain_with_termios(default_term, b"a\x01\x15z\n");
+        assert_eq!(out, b"z\n");
+        assert_eq!(echoed, b"a^A\x08 \x08\x08 \x08\x08 \x08z\r\n");
+
+        let (out, echoed) = drain_with_termios(default_term, b"\x15z\n");
+        assert_eq!(out, b"z\n");
+        assert_eq!(echoed, b"z\r\n");
+
+        // On an empty canonical line, neither VKILL nor VERASE produces any echo.
+        let (out, echoed) = drain_with_termios(echo_with_echok, b"\x15\x7fz\n");
+        assert_eq!(out, b"z\n");
+        assert_eq!(echoed, b"z\r\n");
+
+        // A second VKILL or VERASE after the line becomes empty also stays silent.
+        let (out, echoed) = drain_with_termios(echo_with_echok, b"ab\x15\x15z\n");
+        assert_eq!(out, b"z\n");
+        assert_eq!(echoed, b"ab^U\r\nz\r\n");
+
+        let (out, echoed) = drain_with_termios(echo_with_echok, b"a\x7f\x7fz\n");
+        assert_eq!(out, b"z\n");
+        assert_eq!(echoed, b"a\x08 \x08z\r\n");
+    }
+
+    #[test]
+    fn ixon_and_iexten_special_chars_are_not_delivered_as_data() {
+        use linux_raw_sys::general::{ICANON, IXON, VSTART, VSTOP, VWERASE};
+
+        // Default termios enables IXON and IEXTEN: VSTOP/VSTART/VWERASE/VLNEXT/VREPRINT
+        // must be consumed rather than leaked into the canonical read buffer.
+        let default_term = super::Termios2::default();
+        let (out, echoed) = drain_with_termios(default_term, b"\x13\x11\x17\x12a\x13\x11\x16b\n");
+        assert_eq!(out, b"ab\n");
+        assert_eq!(echoed, b"ab\r\n");
+
+        // Non-canonical mode with IXON also consumes VSTOP/VSTART.
+        let noncanon_ixon = super::Termios2::default().with_iflag(IXON).with_lflag(0);
+        let (out, _) = drain_with_termios(noncanon_ixon, b"a\x13\x11b");
+        assert_eq!(out, b"ab");
+
+        // Disabling IXON and IEXTEN delivers those control bytes as ordinary data.
+        let raw_ctrl = super::Termios2::default().with_iflag(0).with_lflag(ICANON);
+        let (out, _) = drain_with_termios(raw_ctrl, b"a\x13\x11\x17\x16\x12b\n");
+        assert_eq!(out, b"a\x13\x11\x17\x16\x12b\n");
+
+        // Disabling VSTOP/VSTART/VWERASE with _POSIX_VDISABLE (0) preserves NUL.
+        let disabled_ixon_iexten = super::Termios2::default()
+            .with_cc(VSTOP, 0)
+            .with_cc(VSTART, 0)
+            .with_cc(VWERASE, 0);
+        let (out, _) = drain_with_termios(disabled_ixon_iexten, b"a\0b\n");
+        assert_eq!(out, b"a\0b\n");
+    }
+
+    #[test]
+    fn posix_vdisable_zero_never_matches_nul_bytes() {
+        use linux_raw_sys::general::{
+            ECHO, ECHOCTL, ICANON, IEXTEN, ISIG, VEOF, VEOL, VEOL2, VERASE, VINTR, VKILL, VQUIT,
+            VSUSP,
+        };
+
+        let term = super::Termios2::default()
+            .with_lflag(ICANON | IEXTEN | ISIG)
+            .with_cc(VEOL, 0)
+            .with_cc(VEOL2, 0)
+            .with_cc(VEOF, 0)
+            .with_cc(VKILL, 0)
+            .with_cc(VERASE, 0)
+            .with_cc(VINTR, 0)
+            .with_cc(VQUIT, 0)
+            .with_cc(VSUSP, 0);
+
+        assert!(!term.is_eol(0));
+        assert_eq!(term.signo_for(0), None);
+        assert!(!term.matches_special(VKILL, 0));
+        assert!(!term.matches_special(VERASE, 0));
+        assert!(!term.matches_special(VEOF, 0));
+
+        // Partial line containing NUL must not complete before '\n'.
+        let (out, _) = drain_with_termios(term, b"a\0b");
+        assert!(out.is_empty());
+
+        // Once '\n' arrives, the NUL byte is preserved verbatim in the line.
+        let (out, _) = drain_with_termios(term, b"a\0b\n");
+        assert_eq!(out, b"a\0b\n");
+
+        // Disabled VERASE must not echo backspace-space-backspace on NUL.
+        let echo_term = term.with_lflag(ICANON | ECHO | ECHOCTL);
+        let (out, echoed) = drain_with_termios(echo_term, b"a\0b\n");
+        assert_eq!(out, b"a\0b\n");
+        assert!(!echoed.windows(3).any(|w| w == b"\x08 \x08"));
     }
 }
