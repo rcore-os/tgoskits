@@ -1,6 +1,6 @@
 # CI 容器环境
 
-`Dockerfile` 提供 ArceOS、StarryOS、AxVisor 及宿主检查使用的公共环境，不含形式化验证器。`Dockerfile.axvisor-lvz` 和 `formal-verification/Dockerfile` 分别从公共镜像派生，按需提供 LoongArch LVZ 模拟器或 Kani、Verus。完整发布条件见[容器发布说明](../docs/docs/ci/publishing/containers.md)。
+`Dockerfile` 提供 ArceOS、StarryOS、AxVisor 及宿主检查使用的公共环境，不含形式化验证器。`Dockerfile.axvisor-lvz` 和 `formal-verification/Dockerfile` 分别从公共镜像派生，按需提供 LoongArch LVZ 模拟器或 Verus。完整发布条件见[容器发布说明](../docs/docs/ci/publishing/containers.md)。
 
 ## 1. 镜像准备
 
@@ -66,17 +66,23 @@ image=ghcr.io/rcore-os/tgoskits-container-formal-verification:latest
 docker pull "$image"
 ```
 
-任选上述一种方式准备 `image`。构建时已执行专用环境检查，拉取后可断网复查。挂载仓库运行证明时需要联网获取源码依赖，编译产物保留在临时容器内。
+任选上述一种方式准备 `image`。构建时已执行专用环境检查，拉取后可断网复查。运行证明时需要联网获取源码依赖。检查器会比对求解前后的 Git 提交和本地修改，因此普通仓库和 `git worktree` 都要让容器能读到 Git 元数据。链接工作树的 `.git` 文件通常指向仓库外的绝对路径，不能只把源码挂载到 `/workspace`。
 
 ```bash
 docker run --rm --network none "$image" \
   bash /usr/local/lib/tgoskits/formal-verification/check-env.sh
-docker run --rm -v "$PWD:/workspace" -w /workspace -e CARGO_TARGET_DIR=/tmp/target \
-  "$image" bash -ec '
-    python3 scripts/test/check_kani.py -p ax-memory-addr
-    python3 scripts/test/check_kani.py -p rsext4
-    python3 scripts/test/check_verus.py -p ax-memory-set
-  '
+
+repo=$(git rev-parse --show-toplevel)
+common=$(git rev-parse --path-format=absolute --git-common-dir)
+reports="$repo/target/formal-verification"
+mkdir -p "$reports"
+docker run --rm --user "$(id -u):$(id -g)" \
+  -v "$repo:$repo:ro" -v "$common:$common:ro" -v "$reports:$reports" \
+  -w "$repo" -e HOME=/tmp -e GIT_OPTIONAL_LOCKS=0 \
+  -e CARGO_HOME=/tmp/cargo -e CARGO_TARGET_DIR=/tmp/target \
+  "$image" bash -ec 'cargo xtask verify --all'
 ```
 
-按包运行时只保留对应命令。脚本核对当次报告，成功时输出 `KANI_CHECK_PASSED` 或 `VERUS_CHECK_PASSED`；缺少必需证明、覆盖条件未满足或验证未完成时返回非零。
+示例在原路径只读挂载源码和 Git 公共目录，用宿主用户身份读取工作树，避免修改 Git 的全局信任设置。`cargo xtask verify` 为每个包使用独立构建目录，并将报告写入挂载的 `target/formal-verification/`。使用无根 Podman 时，改用 `podman run --userns=keep-id` 保持用户映射。依赖缓存和编译目录随容器删除；宿主的 `target/formal-verification/` 保留各次运行的 `report.json` 和工具日志。
+
+也可以用 `cargo xtask verify -p ax-memory-addr`、`-p ax-memory-set`、`-p rsext4` 或 `--since <ref>` 缩小范围。命令在任一必需证明缺失、验证未完成、源码变化或配置校验失败时返回非零。

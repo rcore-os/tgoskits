@@ -45,7 +45,7 @@ pub fn selected(args: &[String]) -> bool {
                 )
             })
         }
-        Some("test" | "clippy" | "ktest" | "cross-test") => true,
+        Some("test" | "clippy" | "ktest" | "cross-test" | "verify") => true,
         _ => false,
     }
 }

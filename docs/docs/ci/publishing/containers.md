@@ -49,7 +49,7 @@ sidebar_label: "容器发布"
 
 ### 2.3 形式化验证镜像
 
-`container/formal-verification/Dockerfile` 为 Linux x86_64 安装 Kani 0.68.0（CBMC 6.11.0、Rust `nightly-2026-08-21`）和 Verus 0.2026.12.20.7c69201（Z3 4.16.0、Rust 1.100.1）。构建时先校验两个发行包的 SHA256，再将 `/opt/verification` 下的工具加入 `PATH`，执行同目录的 `check-env.sh` 检查版本和命令入口。
+`container/formal-verification/Dockerfile` 为 Linux x86_64 安装 Verus 0.2026.12.20.7c69201（Z3 4.16.0、Rust 1.100.1）。构建时先校验发行包的 SHA256，再将 `/opt/verification` 下的工具加入 `PATH`，执行同目录的 `check-env.sh` 检查版本和命令入口。
 
 主仓发布为 `ghcr.io/rcore-os/tgoskits-container-formal-verification:latest`。本地构建、拉取、挂载仓库和按包验证的命令见[容器使用说明](https://github.com/rcore-os/tgoskits/blob/dev/container/README.md#23-形式化验证)。公共镜像不安装验证器，普通 `cargo xtask test`、`cargo xtask clippy` 和 `no_std` 构建不依赖求解器。日常 CI 不拉取专用镜像，也不运行证明。若将来接入，应先评估耗时，并复用现有增量选择机制。
 

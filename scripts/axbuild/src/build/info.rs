@@ -790,7 +790,10 @@ pub(crate) fn resolve_std_cargo_config(
     let fake_lib_dir = std_fake_lib_dir(axbuild_dir, &std_target.target_name, files);
     let wrapper =
         std_linker_wrapper_path(axbuild_dir, &std_target.target_name, &fake_lib_dir, files)?;
-    let extra_rustflags = std::mem::take(&mut config.rustflags);
+    // Mark target links in the active rustflags source, even when an
+    // environment override supersedes the generated target configuration.
+    let mut extra_rustflags = std::mem::take(&mut config.rustflags);
+    extra_rustflags.insert(0, format!("-Clink-args=-T{ARCEOS_LINKER_SCRIPT}"));
     let mut cargo = into_base_cargo_config(
         config,
         package.to_string(),
