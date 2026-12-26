@@ -61,14 +61,16 @@ pub(crate) struct LoongArchVcpu<H: LoongArchHostOps> {
 
 // SAFETY: `LoongArchVcpu` is a crate-private policy wrapper. Its only `!Send`
 // field is `ax_cpu::virtualization::Vcpu`, whose `PhantomData<*mut ()>` marker
-// exists solely to forbid moving an *active* LVZ binding between CPUs. AxVM
-// never moves a bound backend: the only safe bind/unbind callers are this
-// crate's `VmArchVcpuOps` adapter and `AxVCpu::BackendBinding`, and
-// `AxVCpu::with_exclusive_scope` runs them inside one `PreemptGuard` + CPU pin,
-// unloading with `BackendBinding::finish` or aborting in its `Drop` before that
-// pin is released. The value therefore crosses threads only while unbound, and
-// no safe caller can transfer it while bound. Every other field is plain `Send`
-// state once the associated host timer handle is `Send`; the shared
+// guards against moving an active LVZ binding between CPUs. AxVM transfers
+// this value only while unbound. Crate code must never move or replace the
+// bound backend. `AxVCpu::with_engine_scope` calls `RunSession::run_once`.
+// Its call to `PinnedBackend::with_pin` holds a `PreemptGuard` and CPU pin
+// across `Bindings::try_begin` and `axvm_execution::with_bound`.
+// `PinnedBackend` forwards load and unload through `VmArchVcpuOps` to
+// `LoongArchVcpu::bind` and `LoongArchVcpu::unbind`. After a successful bind,
+// cleanup runs on the same CPU even on error or unwind. If unloading fails,
+// `PinnedBackend::retirement_failed` aborts before the CPU pin is released.
+// All other fields are `Send` when `H::TimerHandle: Send`, and the shared
 // `Arc<LoongArchIocsrState>` provides its own independent `Send + Sync`.
 unsafe impl<H: LoongArchHostOps> Send for LoongArchVcpu<H> where H::TimerHandle: Send {}
 

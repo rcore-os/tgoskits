@@ -2,10 +2,7 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
 };
 
 use crate::{
@@ -64,7 +61,7 @@ struct RunState {
     ports: Arc<DevicePorts>,
     services: Arc<RunServices>,
     architecture: Arc<<CurrentArch as ArchOps>::Entry>,
-    admission: Arc<AtomicBool>,
+    admission: Arc<axvm_execution::Vm>,
     /// Sole source of committed RAM, BAR views and the published revision.
     committed: CommittedMappings,
     decode: Arc<DecodeMemory>,
@@ -465,7 +462,7 @@ impl Owner {
             // binding is released once the run is closed.
             run.ports.retire_cpu_freq_hints();
             run.failure.get_or_insert(error);
-            run.admission.store(false, Ordering::Release);
+            run.admission.close();
             run.signals.close_interrupts();
             for member in run.participants.values().filter(|member| !member.returned) {
                 member.port.signals.close_entry();

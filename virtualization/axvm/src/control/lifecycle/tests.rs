@@ -1,7 +1,10 @@
 //! Real-kernel lifecycle regressions sharing the vCPU runtime QEMU boot.
 
 use std::{
-    sync::{Mutex, Weak, atomic::AtomicUsize},
+    sync::{
+        Mutex, Weak,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
