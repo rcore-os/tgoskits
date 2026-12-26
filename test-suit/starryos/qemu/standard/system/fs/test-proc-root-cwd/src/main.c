@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -1150,6 +1151,141 @@ static int check_proc_continuation(void)
     return 0;
 }
 
+static int check_seq_file_seek_semantics(void)
+{
+    int failed = 1;
+    int maps_fd = -1, devices_fd = -1, tmp_fd = -1, maps_fd2 = -1, maps_dup = -1;
+    void *mmap_addr = MAP_FAILED;
+    static char maps_buf[65536];
+    char buf[4096];
+    char tmp_path[] = "/tmp/test-seek-end-XXXXXX";
+    ssize_t n;
+    off_t pos;
+    size_t total;
+
+    /* 1. Open /proc/self/maps, chunked read, SEEK_END -> EINVAL */
+    maps_fd = open("/proc/self/maps", O_RDONLY);
+    FIXTURE_CHECK(maps_fd >= 0);
+
+    /* Read 64 bytes */
+    n = read(maps_fd, buf, 64);
+    FIXTURE_CHECK(n > 0);
+    pos = lseek(maps_fd, 0, SEEK_CUR);
+    FIXTURE_CHECK(pos == n);
+
+    /* SEEK_END must fail with EINVAL */
+    errno = 0;
+    FIXTURE_CHECK(lseek(maps_fd, 0, SEEK_END) == -1 && errno == EINVAL);
+
+    /* Position must be unchanged after failed SEEK_END */
+    FIXTURE_CHECK(lseek(maps_fd, 0, SEEK_CUR) == pos);
+
+    /* Negative resulting SEEK_CUR must fail with EINVAL, offset unchanged */
+    errno = 0;
+    FIXTURE_CHECK(lseek(maps_fd, -(pos + 1), SEEK_CUR) == -1 && errno == EINVAL);
+    FIXTURE_CHECK(lseek(maps_fd, 0, SEEK_CUR) == pos);
+
+    /* Continue reading to EOF */
+    while (1) {
+        n = read(maps_fd, buf, 64);
+        FIXTURE_CHECK(n >= 0);
+        if (n == 0) break;
+    }
+
+    /* 2. mmap a region, rewind maps, verify new content appears */
+    mmap_addr = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    FIXTURE_CHECK(mmap_addr != MAP_FAILED);
+
+    /* Seek to 0 and re-read maps with a large buffer so the mmap'd region
+     * is never missed by truncation. */
+    FIXTURE_CHECK(lseek(maps_fd, 0, SEEK_SET) == 0);
+    total = 0;
+    while (total < sizeof(maps_buf) - 1) {
+        n = read(maps_fd, maps_buf + total, sizeof(maps_buf) - 1 - total);
+        if (n <= 0) break;
+        total += (size_t)n;
+    }
+    maps_buf[total] = '\0';
+
+    /* Look for the mmap'd address in the output */
+    char addr_str[32];
+    snprintf(addr_str, sizeof(addr_str), "%lx", (unsigned long)mmap_addr);
+    FIXTURE_CHECK(strstr(maps_buf, addr_str) != NULL);
+
+    /* 3. Independent open vs dup() */
+    maps_fd2 = open("/proc/self/maps", O_RDONLY);
+    FIXTURE_CHECK(maps_fd2 >= 0);
+
+    /* Read from fd2: independent position */
+    n = read(maps_fd2, buf, 32);
+    FIXTURE_CHECK(n > 0);
+    off_t pos2 = lseek(maps_fd2, 0, SEEK_CUR);
+    FIXTURE_CHECK(pos2 == n);
+
+    /* maps_fd position is still at total (from the SEEK_SET + full read above) */
+    off_t pos1 = lseek(maps_fd, 0, SEEK_CUR);
+    FIXTURE_CHECK(pos1 != pos2 || pos1 == 0);
+
+    /* Reading maps_fd2 from offset 0 while maps_fd is mid-read must not
+     * alter maps_fd's offset or subsequent chunked reads. */
+    FIXTURE_CHECK(lseek(maps_fd2, 0, SEEK_SET) == 0);
+    n = read(maps_fd2, buf, sizeof(buf));
+    FIXTURE_CHECK(n > 0);
+    FIXTURE_CHECK(lseek(maps_fd, 0, SEEK_CUR) == pos1);
+
+    /* dup() of maps_fd: shares position */
+    maps_dup = dup(maps_fd);
+    FIXTURE_CHECK(maps_dup >= 0);
+    FIXTURE_CHECK(lseek(maps_dup, 0, SEEK_CUR) == lseek(maps_fd, 0, SEEK_CUR));
+
+    /* Read from dup advances both */
+    n = read(maps_dup, buf, 16);
+    FIXTURE_CHECK(n >= 0);
+    FIXTURE_CHECK(lseek(maps_dup, 0, SEEK_CUR) == lseek(maps_fd, 0, SEEK_CUR));
+
+    /* 4. /proc/devices: SEEK_END -> EINVAL, chunked read + rewind */
+    devices_fd = open("/proc/devices", O_RDONLY);
+    FIXTURE_CHECK(devices_fd >= 0);
+
+    errno = 0;
+    FIXTURE_CHECK(lseek(devices_fd, 0, SEEK_END) == -1 && errno == EINVAL);
+
+    /* Chunked read */
+    total = 0;
+    while (total < sizeof(buf) - 1) {
+        n = read(devices_fd, buf + total, sizeof(buf) - 1 - total);
+        if (n <= 0) break;
+        total += (size_t)n;
+    }
+    FIXTURE_CHECK(total > 0);
+
+    /* Rewind and re-read */
+    FIXTURE_CHECK(lseek(devices_fd, 0, SEEK_SET) == 0);
+    n = read(devices_fd, buf, 64);
+    FIXTURE_CHECK(n > 0);
+
+    /* 5. Regular file in /tmp: SEEK_END must succeed */
+    tmp_fd = mkstemp(tmp_path);
+    FIXTURE_CHECK(tmp_fd >= 0);
+    FIXTURE_CHECK(write(tmp_fd, "hello world", 11) == 11);
+    pos = lseek(tmp_fd, 0, SEEK_END);
+    FIXTURE_CHECK(pos == 11);
+
+    failed = 0;
+    printf("INFO: seq_file seek semantics verified\n");
+
+cleanup:
+    if (maps_dup >= 0) close(maps_dup);
+    if (maps_fd2 >= 0) close(maps_fd2);
+    if (tmp_fd >= 0) close(tmp_fd);
+    if (tmp_fd >= 0) unlink(tmp_path);
+    if (devices_fd >= 0) close(devices_fd);
+    if (maps_fd >= 0) close(maps_fd);
+    if (mmap_addr != MAP_FAILED) munmap(mmap_addr, 4096);
+    return failed;
+}
+
 int main(void)
 {
     TEST_START("test-proc-root-cwd");
@@ -1218,6 +1354,7 @@ int main(void)
     failed |= check_magic_pipe();
     failed |= check_proc_links_and_permissions();
     failed |= check_live_proc_inodes();
+    failed |= check_seq_file_seek_semantics();
     printf("INFO: checking AF_UNIX magic-link paths\n");
     failed |= check_unix_magic_paths();
     if (failed || __cleanup_failure)

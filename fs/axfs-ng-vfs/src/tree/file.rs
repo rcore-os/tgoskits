@@ -337,6 +337,14 @@ pub trait DirectRwFsFileOps: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// Returns whether `SEEK_END` is accepted for this file.
+    ///
+    /// Sequential files (e.g. Linux `seq_file`) reject `SEEK_END` with
+    /// `EINVAL`; the default is `true`.
+    fn supports_seek_end(&self) -> bool {
+        true
+    }
+
     /// Reads a number of bytes starting from a given offset.
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
     /// Writes a number of bytes starting from a given offset.
@@ -401,6 +409,10 @@ impl<T: DirectRwFsFileOps> RegularFileOps for SpecialFsFile<T> {
         }))))
     }
 
+    fn supports_seek_end(&self) -> bool {
+        self.ops.supports_seek_end()
+    }
+
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         self.ops.read_at(buf, offset)
     }
@@ -431,6 +443,14 @@ pub struct SeqObject {
 }
 
 impl DirectRwFsFileOps for SeqObject {
+    fn open(&self, access: OpenAccess) -> VfsResult<Option<Self>> {
+        Ok(access.contains(OpenAccess::READ).then(|| self.new_open()))
+    }
+
+    fn supports_seek_end(&self) -> bool {
+        false
+    }
+
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         let mut cache = self.content_cache.lock();
         if cache.is_none() || offset == 0 {
@@ -458,6 +478,16 @@ impl SeqObject {
         Self {
             content_cache: Mutex::new(None),
             ops: Arc::new(ops),
+        }
+    }
+
+    /// Creates a per-open instance sharing the same content provider but with
+    /// an independent, empty cache. Two independent `open()` calls get
+    /// isolated caches; duplicated file handles (`dup()`) share one.
+    fn new_open(&self) -> Self {
+        Self {
+            ops: self.ops.clone(),
+            content_cache: Mutex::new(None),
         }
     }
 }
