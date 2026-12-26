@@ -21,7 +21,8 @@ tls = ["axplat-arch/tls", "somehal/tls", "ax-cpu/tls", "cpu-local/tls"]
 # Enable userspace support without kernel TLS, including when `tls` is enabled.
 # User-space TLS remains available through the userspace context APIs.
 uspace = ["axplat-arch/uspace", "somehal/uspace", "ax-cpu/uspace", "cpu-local/uspace"]
-hv = ["somehal/hv", "axplat-arch/hv"]
+# Hypervisor context switches save FP state from the first task switch.
+hv = ["fp-simd", "somehal/hv", "axplat-arch/hv"]
 thead-mae = ["somehal/thead-mae", "ax-cpu/riscv-thead-mae"]
 
 [dependencies]

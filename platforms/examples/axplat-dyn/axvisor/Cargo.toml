@@ -32,7 +32,7 @@ net = ["axvisor/net"]
 web = ["axvisor/web", "net"]
 web-ui = ["axvisor/web-ui", "web"]
 ram-aperture-test = ["axvisor/ram-aperture-test"]
-rtc = ["axvisor/rtc"]
+rtc = ["axvisor/rtc", "axplat-dyn/rtc"]
 rt-trace = ["axvisor/rt-trace"]
 sstc = ["axvisor/sstc"]
 

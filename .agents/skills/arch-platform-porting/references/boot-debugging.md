@@ -718,7 +718,7 @@ docker run --rm -v "$PWD:/workspace" -w /workspace \
 - 在容器内构建并运行 `cargo xtask`。宿主构建的 `target/debug/tg-xtask` 可能固化容器中不存在的 `CARGO_MANIFEST_DIR`。
 - 只借用容器的 QEMU 时，可由宿主 `cargo xtask arceos test qemu --arch loongarch64 --test-group cpu` 通过 PATH 包装器执行容器内的 QEMU；将工作区产物与 `/tmp/ostool` 按相同绝对路径挂载。此模式不运行容器内的 `xtask`，因此不存在固化工作区路径错配。不要直接复制 QEMU 到宿主运行：容器二进制可能要求宿主缺失的 GLIBC 或 libslirp 符号版本。
 - ArceOS CPU 用例或独立 ktest 包不能假设 Axvisor 专用的 `AXBUILD_QEMU_SYSTEM_LOONGARCH64` 自动选择逻辑同样生效。核对 `context` 的实际包选择分支；使用容器包装器时，把名为 `qemu-system-loongarch64` 的入口目录放到 PATH 最前，并保留实际模拟器命令、版本与容器身份。若普通宿主 QEMU 在进入客户机前就失败于 LVZ 能力断言，这只是环境选择错误，不能计作客户机入口的回归失败。
-- LVZ 在 EFI 交接后看似停止时，先用 QEMU `-d int,guest_errors` 核对是否已进入高地址内核。若在 FP 保存指令触发 Floating Point Disabled，检查 `hv` 是否同时启用了运行期 `fp-simd` 与平台 FP 初始化；不能通过关闭状态保存绕过故障。
+- LVZ 在 EFI 交接后看似停止时，先用 QEMU `-d int,guest_errors` 核对是否已进入高地址内核。若中断初始化后出现 `FloatingPointUnavailable`，先解码 `BADI`。例如 `0x2bc00080` 是保存浮点寄存器的 `fst.d`。处理器后端会在切换任务时保存浮点状态，`axplat-dyn/hv` 也要启用本包的 `fp-simd`，确保主核和从核首次切换前都已开启硬件。用 `cargo tree -p axplat-dyn-axvisor --target loongarch64-unknown-linux-musl -e features -i axplat-dyn --depth 1` 核对平台开关。保留状态保存逻辑和异常检查。
 - 认定内核错误前检查 `/opt/qemu-lvz/bin/qemu-system-loongarch64`、`/tmp/ostool/ovmf/loongarch64` 下固件和 musl 工具链。
 - 输出到 `Exiting UEFI boot services...` 后停止时，在 `ExitBootServices`、内存映射交接、退出后第一次控制台调用和内存管理单元或陷阱设置前后立即插桩。
 - 容器通过后，如果持续集成或开发流程依赖该映像，仍需编写与宿主无关的文档。
@@ -1479,7 +1479,9 @@ x86_64 httpboot 用例）可以只含 selector；axbuild 不向板卡环境
 
 CPU测试实现集中在test-suit/arceos/cpu/src，normal/suite.toml声明实际架构、特权级、CPU型号和启动批次。先用cargo xtask arceos test qemu --arch <arch> --test-group cpu --plan核对所选std/freestanding入口、SMP、features和配置，再运行；板端使用board-orangepi-5-plus/suite.toml统一登记两批：kernel复用Rust标准库入口及runner顺序执行PMU/IPI/cpufreq，pmu-user复用CPU normal/main.rs的freestanding构建；不保留功能专属包装包或boot重复启动。增改删规则见cpu/README.md，避免凭目录名推断架构或把逻辑项数当启动数。
 
-共享库启用AXCPU fp-simd/context时，入口的HAL/runtime浮点能力必须同步。CPU测试库的guest-entry、virtualization-lifecycle与fp-context能力同步启用ax-std/fp-simd，防止EL1在测试开始前因上下文保存访问FP寄存器而异常；入口不预先编入无关测试能力。不要通过关闭断言或改变QEMU语义处理这类装配错误。ARM EL0批次继续使用freestanding/uspace且无kernel TLS；RISC-V和Loong的无TLSnofault入口保留，不等同于真实进入用户态。预期boot异常独立启动，按专用诊断验收；普通批次只在全部成员返回后输出整批完成。
+共享库启用 `ax-cpu/fp-simd` 时，运行时和平台入口都要启用浮点能力。处理器测试库的 `guest-entry`、`virtualization-lifecycle` 与 `fp-context` 同步启用 `ax-std/fp-simd`，防止 EL1 在测试开始前因保存浮点寄存器而异常。入口只编入所需能力，保留断言和 QEMU 的检查条件。
+
+ARM EL0 批次继续使用 `freestanding/uspace`，关闭内核线程局部存储。RISC-V 和 LoongArch 保留无线程局部存储的 `nofault` 入口，进入用户态需要单独验证。预期启动异常独立运行，按专用诊断验收。普通批次只在全部成员返回后输出整批完成。
 
 SMP 的 `task-stack-guard-page` 保留跨核创建与迁移，但按 QEMU profile 的串口
 所有权在主核 0 触发故障。先用 `ax_console_flush()` 排空说明输出，再屏蔽该核
