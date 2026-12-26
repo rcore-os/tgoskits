@@ -1314,12 +1314,23 @@ fn destroy_context(context: Arc<AioContext>) {
     warn!("sys_io_destroy: waiting for inflight to drain");
     wait_for_inflight_drain(&context);
     warn!("sys_io_destroy: all inflight drained");
+}
 
-    let mut aspace = context.aspace.lock();
-    if let Err(err) = aspace.unmap(context.ring_vaddr, context.ring_size) {
-        warn!("sys_io_destroy: failed to unmap ring buffer: {:?}", err);
+// Release the user ring only once the last kernel reference is gone.
+//
+// io_destroy() removes the context from the global table, but a thread that
+// already obtained an Arc via lookup_context() may still be running
+// io_getevents()/io_submit() against it. Unmapping the ring eagerly here would
+// make that in-flight operation read an unmapped page and report EFAULT
+// instead of observing destroying and returning normally.
+impl Drop for AioContext {
+    fn drop(&mut self) {
+        let mut aspace = self.aspace.lock();
+        if let Err(err) = aspace.unmap(self.ring_vaddr, self.ring_size) {
+            warn!("sys_io_destroy: failed to unmap ring buffer: {:?}", err);
+        }
+        debug!("sys_io_destroy: success");
     }
-    debug!("sys_io_destroy: success");
 }
 
 // Destroy all AIO contexts owned by a process during last-thread exit.
