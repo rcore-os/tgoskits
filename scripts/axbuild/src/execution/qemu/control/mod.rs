@@ -44,10 +44,20 @@ pub(crate) fn request_qmp_quit(socket: &Path) -> anyhow::Result<()> {
         os::unix::net::UnixStream,
     };
 
-    for _ in 0..QMP_QUIT_RETRIES {
+    for attempt in 0..QMP_QUIT_RETRIES {
         let stream = connect_with_retries(socket)?;
         let mut stream = match begin_quit(stream) {
             Ok(stream) => stream,
+            // A busy guest can delay the greeting during reboot. Reconnect within
+            // the existing quit budget, without retrying protocol rejections.
+            Err(error)
+                if attempt + 1 < QMP_QUIT_RETRIES
+                    && error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|err| err.kind() == ErrorKind::TimedOut) =>
+            {
+                continue;
+            }
             // An earlier quit may have closed the listener during negotiation.
             Err(_) if UnixStream::connect(socket).is_err() => return Ok(()),
             Err(error) => return Err(error.context("failed to send QMP quit")),

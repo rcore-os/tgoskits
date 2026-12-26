@@ -189,7 +189,13 @@ mod unix {
                 "QMP command cancelled"
             );
             let remaining = self.deadline.saturating_duration_since(Instant::now());
-            ensure!(!remaining.is_zero(), "QMP command deadline expired");
+            if remaining.is_zero() {
+                return Err(std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    "QMP command deadline expired",
+                )
+                .into());
+            }
             Ok(remaining)
         }
     }
