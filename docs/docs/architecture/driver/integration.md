@@ -5,36 +5,38 @@ sidebar_label: "系统集成"
 
 # 系统启动与驱动集成
 
-系统集成连接平台初始化、设备发现和领域服务。ArceOS 的 `ax-runtime` 组织主要宿主启动流程，StarryOS 提供用户态设备语义，Axvisor 区分宿主资源与 guest 模型。集成层不重新实现设备描述符或领域调度算法。
+系统集成连接平台初始化、设备发现和领域服务。三个内核共用的 `ax-runtime` 组织主要宿主启动流程，StarryOS 提供用户态设备语义，Axvisor 区分宿主资源与 guest 模型。集成层不重新实现设备描述符或领域调度算法。
 
 ## 1. 启动依赖
 
-`components/ax-runtime/src/lib.rs` 的 `ax_runtime::start()` 是主启动顺序的依据。内存、平台 IRQ 和调度基础设施需要在相应消费者使用之前就绪。
+`components/ax-runtime/src/bootstrap.rs` 的 `ax_runtime::start()` 是主启动顺序的依据。内存、平台 IRQ 和调度基础设施需要在相应消费者使用之前就绪。
 
 ### 1.1 早期与平台初始化
 
-`ax_runtime::start()` 先调用 `ax_plat::init::init_early()`，完成内存相关初始化后调用 `ax_plat::init::init_later()`。若 `rdrive` 已初始化，随后装载链接器注册项并调用 `ax_irq::init_boot_irqs()`；未初始化时记录跳过相应阶段的警告。
+早期硬件初始化后，运行时依次准备调度时钟、内存和主核调度器，再调用 `ax_plat::init::init_later()`。使用驱动且 `rdrive` 已初始化时，运行时装载链接器注册项。随后无论是否使用设备框架，运行时都会调用 `ax_irq::init_boot_irqs()`。
 
 `registers.rs` 的 `append_linker_registers()` 读取注册项链接区间，不能把它及全部早期 probe 都笼统归入平台 `init_later()`。早期资源发现与具体 HAL 路径见[探测与初始化](probe.md)。
 
 ### 1.2 调度与普通设备
 
-平台准备后初始化调度器，释放 bootstrap 抢占状态，按 feature 安装 IPI 跨 CPU 同步回调，再初始化中断处理并执行 `devices::probe_all_devices()`。
+运行时按需安装跨核同步回调，注册中断处理程序并发布主核在线状态。主核开放本地中断、解除启动阶段的抢占限制后，启用驱动的配置才会执行 `devices::probe_all_devices()`。
 
 ```mermaid
 sequenceDiagram
-    participant Main as rust_main
+    participant Main as ax_runtime
     participant HAL as ax_plat
     participant Registry as rdrive
     participant Tasks as 调度与跨 CPU 支持
     participant Domain as 领域初始化
     Main->>HAL: init_early
-    Main->>Main: 分配及内存管理
+    Main->>Main: 调度时钟和内存管理
+    Main->>Tasks: 初始化调度器
     Main->>HAL: init_later
     Main->>Registry: 装载链接器注册项
     Main->>HAL: init_boot_irqs
-    Main->>Tasks: 初始化调度器及配置的 IPI
+    Main->>Tasks: 按需配置处理器间中断
     Main->>HAL: 安装中断处理
+    Main->>Tasks: 发布主核在线状态并开放中断
     Main->>Registry: probe_all(false)
     Main->>Domain: 按 feature 建立领域服务
 ```

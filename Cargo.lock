@@ -1771,7 +1771,6 @@ dependencies = [
 name = "axplat-dyn"
 version = "0.10.4"
 dependencies = [
- "anyhow",
  "ax-cpu",
  "ax-driver",
  "ax-irq",
@@ -1788,7 +1787,6 @@ dependencies = [
  "rdrive",
  "someboot",
  "somehal",
- "thiserror 2.0.21",
 ]
 
 [[package]]

@@ -7,9 +7,7 @@
 #![no_std]
 
 extern crate alloc;
-extern crate ax_driver as _;
 extern crate axplat_arch as _;
-extern crate somehal;
 
 #[macro_use]
 extern crate ax_plat;
@@ -19,8 +17,7 @@ extern crate log;
 mod boot;
 mod console;
 mod cpu;
-/// Device probing and discovery for the dynamic platform.
-pub mod drivers;
+mod drivers;
 mod generic_timer;
 mod init;
 mod irq;
@@ -37,8 +34,3 @@ pub mod __entry {
 }
 
 pub use somehal::boot_resources;
-
-/// Returns the framework IRQ number used for inter-processor interrupts.
-pub fn ipi_irq() -> ax_plat::irq::IrqId {
-    somehal::irq::ipi_irq()
-}

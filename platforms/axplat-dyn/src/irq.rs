@@ -126,11 +126,7 @@ impl IrqIf for IrqIfImpl {
             let parent = somehal::irq::aarch64_gic_irq_id_checked(hwirq)?;
             Ok(somehal::irq::resolve_irq_route(parent))
         }
-        #[cfg(any(target_arch = "loongarch64", target_arch = "x86_64"))]
-        {
-            Ok(IrqId::new(somehal::irq::CPU_LOCAL_IRQ_DOMAIN, hwirq))
-        }
-        #[cfg(target_arch = "riscv64")]
+        #[cfg(not(target_arch = "aarch64"))]
         {
             Ok(IrqId::new(somehal::irq::CPU_LOCAL_IRQ_DOMAIN, hwirq))
         }

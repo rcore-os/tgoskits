@@ -7,40 +7,11 @@ sidebar_label: "设备发现"
 
 平台选择和设备发现是两件事。平台 crate 负责实现 `ax-plat`；设备发现则通过 `rdrive` 和各类 probe 来源把硬件注册成上层可消费的设备能力。
 
-## 入口：`rdrive_setup`
+## 初始化与探测
 
-`somehal` 是仓库内默认的设备发现驱动器。其唯一入口在 `platforms/somehal/src/driver.rs`：
+动态平台的后期初始化通过 `somehal::post_paging()` 调用 `platforms/somehal/src/driver.rs` 的 `rdrive_setup()`。该函数优先使用设备树，其次使用 ACPI 根指针。两者均不可用时会记录警告并跳过初始化。固定硬件平台可以自行调用 `rdrive::init(rdrive::Platform::Static)` 并注册静态设备。
 
-```rust
-pub fn rdrive_setup() {
-    if let Some(addr) = someboot::fdt_addr() {
-        rdrive::init(rdrive::Platform::Fdt {
-            addr: NonNull::new(addr).unwrap(),
-        }).unwrap();
-    } else if let Some(rsdp) = someboot::rsdp_addr_phys() {
-        rdrive::init(rdrive::Platform::Acpi(
-            rdrive::probe::acpi::AcpiRoot::new(rsdp, someboot::mem::phys_to_virt)
-        ));
-    } else {
-        warn!("No FDT or ACPI RSDP found; skip rdrive initialization");
-    }
-}
-```
-
-`rdrive_setup()` 由 `axplat-dyn` 的 `init_later` 经 `somehal::post_paging()` 间接调用（见 [dynamic.md](dynamic.md)）。外部平台也可以自行调用 `rdrive::init(rdrive::Platform::Static)`，由平台代码注册静态设备。
-
-随后 `platforms/axplat-dyn/src/drivers/mod.rs` 调用：
-
-```rust
-pub fn probe_all_devices() -> Result<(), PlatformProbeError> {
-    if !rdrive::is_initialized() {
-        warn!("rdrive is not initialized; skip platform device probe");
-        return Ok(());
-    }
-    rdrive::probe_all(false)?;
-    Ok(())
-}
-```
+启用驱动的运行时会在平台完成初始化后装载链接器注册项。中断与调度器就绪后，`components/ax-runtime/src/devices.rs` 的 `probe_all_devices()` 统一触发探测。未初始化设备框架时跳过探测，发现后端返回错误时终止启动。平台无需再次触发探测。
 
 ## Probe 来源
 

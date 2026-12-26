@@ -3,7 +3,7 @@ name = "axplat-dyn"
 version = "0.10.4"
 authors = ["周睿 <zrufo747@outlook.com>"]
 categories.workspace = true
-description = "A dynamic platform module for ArceOS, providing runtime platform detection and configuration"
+description = "Boot and hardware discovery for the TGOSKits dynamic platform examples"
 edition.workspace = true
 keywords.workspace = true
 license.workspace = true
@@ -25,7 +25,6 @@ hv = ["somehal/hv", "axplat-arch/hv"]
 thead-mae = ["somehal/thead-mae", "ax-cpu/riscv-thead-mae"]
 
 [dependencies]
-anyhow = { workspace = true }
 ax-cpu.workspace = true
 cpu-local.workspace = true
 ax-driver.workspace = true
@@ -42,7 +41,6 @@ ax-percpu.workspace = true
 rdrive.workspace = true
 someboot.workspace = true
 somehal.workspace = true
-thiserror.workspace = true
 
 [package.metadata.axplat]
 platform = "dyn"
