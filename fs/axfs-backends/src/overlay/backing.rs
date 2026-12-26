@@ -193,6 +193,62 @@ impl LowerAliasState {
         count
     }
 
+    fn visible_upper_nlink(native_upper_nlink: u64, has_private_backing: bool) -> u64 {
+        native_upper_nlink.saturating_sub(u64::from(has_private_backing))
+    }
+
+    fn remaining_lower_count(&self, fallback_initial: Option<u64>) -> u64 {
+        if !self.origin_is_lower {
+            return 0;
+        }
+        let initial = self.initial_nlink.or(fallback_initial).unwrap_or(0);
+        initial.saturating_sub(self.consumed_lower_count())
+    }
+
+    fn logical_nlink(&self, native_nlink: u64, has_upper: bool, has_private_backing: bool) -> u64 {
+        if has_upper {
+            Self::visible_upper_nlink(native_nlink, has_private_backing)
+                .saturating_add(self.remaining_lower_count(None))
+        } else if self.origin_is_lower {
+            self.remaining_lower_count(Some(native_nlink))
+        } else {
+            native_nlink
+        }
+    }
+
+    fn has_pending_lower_accounting(&self) -> bool {
+        if !self.origin_is_lower {
+            return false;
+        }
+        let consumed = self.consumed_lower_count();
+        if consumed == 0 {
+            return false;
+        }
+        match self.initial_nlink {
+            Some(initial) => consumed < initial,
+            None => true,
+        }
+    }
+
+    fn needs_private_backing(&self, initial_nlink: u64, lower_slot: Option<&LowerSlotKey>) -> bool {
+        if !self.origin_is_lower {
+            return false;
+        }
+        let consumed = self.consumed_lower_count();
+        let additional = lower_slot.map_or(0, |key| {
+            u64::from(!self.copied_slots.contains_key(key) && !self.removed_slots.contains_key(key))
+        });
+        consumed.saturating_add(additional) < initial_nlink
+    }
+
+    fn is_zero_links(&self, visible_upper_nlink: u64) -> Option<bool> {
+        if !self.origin_is_lower {
+            return Some(visible_upper_nlink == 0);
+        }
+        let initial_nlink = self.initial_nlink?;
+        Some(visible_upper_nlink == 0 && self.consumed_lower_count() >= initial_nlink)
+    }
+
     fn drain_tokens(&mut self, out: &mut Vec<Option<InodeIdentityToken>>) {
         for (_, token) in core::mem::take(&mut self.copied_slots) {
             out.push(token);
@@ -268,18 +324,28 @@ impl OverlayIdentity {
         self.state.lock_irqsave().private_backing.is_some()
     }
 
-    fn install_private_backing(&self, fs: &OverlayFs, locator: PrivateBackingLocator) {
-        let registered = {
-            let mut state = self.state.lock_irqsave();
-            if state.private_backing.is_none() && !state.retired {
-                state.private_backing = Some(locator.clone());
-                Some(locator)
-            } else {
-                None
-            }
-        };
-        if let Some(locator) = registered {
-            fs.register_private_backing(locator);
+    pub(super) fn private_backing_locator(&self) -> Option<PrivateBackingLocator> {
+        self.state.lock_irqsave().private_backing.clone()
+    }
+
+    pub(super) fn needs_mount_retention(&self) -> bool {
+        let state = self.state.lock_irqsave();
+        if state.retired {
+            return false;
+        }
+        state.private_backing.is_some() || state.lower_aliases.has_pending_lower_accounting()
+    }
+
+    fn install_private_backing(
+        &self,
+        locator: PrivateBackingLocator,
+    ) -> Result<(), PrivateBackingLocator> {
+        let mut state = self.state.lock_irqsave();
+        if state.private_backing.is_none() && !state.retired {
+            state.private_backing = Some(locator);
+            Ok(())
+        } else {
+            Err(locator)
         }
     }
 
@@ -338,17 +404,12 @@ impl OverlayIdentity {
         };
         let need = {
             let state = self.state.lock_irqsave();
-            if !state.lower_aliases.origin_is_lower || state.private_backing.is_some() {
+            if state.private_backing.is_some() {
                 false
             } else {
-                let consumed = state.lower_aliases.consumed_lower_count();
-                let additional = lower_slot.as_ref().map_or(0, |slot| {
-                    u64::from(
-                        !state.lower_aliases.copied_slots.contains_key(&slot.key)
-                            && !state.lower_aliases.removed_slots.contains_key(&slot.key),
-                    )
-                });
-                consumed.saturating_add(additional) < initial_nlink
+                state
+                    .lower_aliases
+                    .needs_private_backing(initial_nlink, lower_slot.as_ref().map(|s| &s.key))
             }
         };
         drop(lower_slot);
@@ -400,19 +461,15 @@ impl OverlayIdentity {
             .last_known_upper_nlink
     }
 
-    fn logical_nlink_adjustment(&self) -> (bool, u64) {
+    fn logical_nlink(&self, native_nlink: u64, has_upper: bool) -> u64 {
         let state = self.state.lock_irqsave();
+        if state.retired {
+            return 0;
+        }
         let has_private = state.private_backing.is_some();
-        let remaining_lower = if state.lower_aliases.origin_is_lower {
-            state
-                .lower_aliases
-                .initial_nlink
-                .unwrap_or(0)
-                .saturating_sub(state.lower_aliases.consumed_lower_count())
-        } else {
-            0
-        };
-        (has_private, remaining_lower)
+        state
+            .lower_aliases
+            .logical_nlink(native_nlink, has_upper, has_private)
     }
 
     fn has_copied_lower_slot(&self, slot: &LowerSlotKey) -> bool {
@@ -813,7 +870,10 @@ impl InodeOwner {
         let has_private = self.identity.has_private_backing();
         if let Ok(meta) = installed_upper.metadata() {
             self.identity
-                .record_upper_nlink(meta.nlink.saturating_sub(u64::from(has_private)));
+                .record_upper_nlink(LowerAliasState::visible_upper_nlink(
+                    meta.nlink,
+                    has_private,
+                ));
         }
     }
 
@@ -847,7 +907,7 @@ impl InodeOwner {
         let visible_upper_nlink = match upper_loc {
             Some(upper) => match upper.metadata() {
                 Ok(meta) => {
-                    let visible = meta.nlink.saturating_sub(u64::from(has_private));
+                    let visible = LowerAliasState::visible_upper_nlink(meta.nlink, has_private);
                     self.identity.record_upper_nlink(visible);
                     visible
                 }
@@ -860,70 +920,81 @@ impl InodeOwner {
                     self.identity.record_upper_nlink(0);
                     0
                 }
-                Err(_) => return,
+                Err(_) => {
+                    fs.sync_retained_identity(&self.identity);
+                    return;
+                }
             },
             None => self.identity.last_known_upper_nlink(),
         };
 
-        let (origin_is_lower, cached_initial_nlink, consumed_lower) = {
-            let state = self.identity.state.lock_irqsave();
-            (
-                state.lower_aliases.origin_is_lower,
-                state.lower_aliases.initial_nlink,
-                state.lower_aliases.consumed_lower_count(),
-            )
-        };
-
-        let zero_links = if !origin_is_lower {
-            visible_upper_nlink == 0
-        } else {
-            let initial_nlink = match cached_initial_nlink {
-                Some(nlink) => nlink,
+        let zero_links = {
+            let initial_known = self
+                .identity
+                .state
+                .lock_irqsave()
+                .lower_aliases
+                .is_zero_links(visible_upper_nlink);
+            match initial_known {
+                Some(zero) => zero,
                 None if !self.origin_is_upper => match self.origin.as_ref().map(Location::metadata)
                 {
                     Some(Ok(meta)) => {
-                        self.identity
-                            .state
-                            .lock_irqsave()
+                        let mut state = self.identity.state.lock_irqsave();
+                        state.lower_aliases.initial_nlink = Some(meta.nlink);
+                        state
                             .lower_aliases
-                            .initial_nlink = Some(meta.nlink);
-                        meta.nlink
+                            .is_zero_links(visible_upper_nlink)
+                            .unwrap_or(false)
                     }
-                    Some(Err(_)) | None => return,
+                    Some(Err(_)) | None => {
+                        fs.sync_retained_identity(&self.identity);
+                        return;
+                    }
                 },
-                None => return,
-            };
-            visible_upper_nlink == 0 && consumed_lower >= initial_nlink
+                None => {
+                    fs.sync_retained_identity(&self.identity);
+                    return;
+                }
+            }
         };
 
         if zero_links {
             let private_backing = self.identity.mark_retired_and_detach(fs);
+            fs.transition_retired_binding(&self.identity, private_backing.clone());
             if let Some(locator) = private_backing {
-                fs.remove_private_backing_in(txn, &locator);
+                fs.remove_private_backing_in(txn, self.identity.inode(), &locator);
             }
+        } else {
+            fs.sync_retained_identity(&self.identity);
         }
     }
 
     pub(super) fn copied(
         self: &Arc<Self>,
+        txn: &mut NamespaceWrite<'_>,
         fs: &OverlayFs,
         upper: &Location,
         lower: Option<Location>,
         private_backing: Option<PrivateBackingLocator>,
     ) {
         let lower_slot = lower.as_ref().and_then(LowerSlotBinding::from_location);
-        if let Some(locator) = private_backing {
-            self.identity.install_private_backing(fs, locator);
+        if let Some(locator) = private_backing
+            && let Err(unused) = self.identity.install_private_backing(locator)
+        {
+            let cleanup_id = fs.register_cleanup_pending(unused.clone());
+            fs.remove_private_backing_in(txn, cleanup_id, &unused);
         }
         let has_private = self.identity.has_private_backing();
         let visible_upper_nlink = upper
             .metadata()
             .ok()
-            .map(|meta| meta.nlink.saturating_sub(u64::from(has_private)));
+            .map(|meta| LowerAliasState::visible_upper_nlink(meta.nlink, has_private));
         self.attach_upper(upper);
         self.identity.bind_location(fs, upper, true);
         self.identity
             .record_copy_up(lower_slot, visible_upper_nlink);
+        fs.sync_retained_identity(&self.identity);
     }
 }
 
@@ -996,15 +1067,8 @@ impl NodeOps for OverlayFile {
     fn metadata(&self) -> VfsResult<Metadata> {
         let mut metadata = self.current().metadata()?;
         metadata.inode = self.inode();
-        if self.owner.upper().is_some() {
-            let (has_private, remaining_lower) = self.owner.identity.logical_nlink_adjustment();
-            if has_private {
-                metadata.nlink = metadata
-                    .nlink
-                    .saturating_sub(1)
-                    .saturating_add(remaining_lower);
-            }
-        }
+        let has_upper = self.owner.upper().is_some();
+        metadata.nlink = self.owner.identity.logical_nlink(metadata.nlink, has_upper);
         Ok(metadata)
     }
 

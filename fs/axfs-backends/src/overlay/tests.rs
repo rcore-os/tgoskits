@@ -3207,7 +3207,7 @@ fn overlay_private_backing_cleanup_verifies_inode_and_retries_after_failure() {
         merged.unlink("a", false).unwrap();
         merged.unlink("b", false).unwrap();
         assert!(
-            overlay_fs.private_backings.lock().is_empty(),
+            overlay_fs.retained_bindings.lock().is_empty(),
             "confirmed replacement must remove stale private backing registration"
         );
         drop(node_b);
@@ -3243,7 +3243,7 @@ fn overlay_private_backing_cleanup_verifies_inode_and_retries_after_failure() {
             "injected unlink fault must have been exercised by normal retirement"
         );
         assert_eq!(
-            overlay_fs.private_backings.lock().len(),
+            overlay_fs.retained_bindings.lock().len(),
             1,
             "temporary unlink failure must retain registration for unmount retry"
         );
@@ -3280,7 +3280,7 @@ fn overlay_private_backing_cleanup_verifies_inode_and_retries_after_failure() {
             "injected lookup fault must have been exercised by normal retirement"
         );
         assert_eq!(
-            overlay_fs.private_backings.lock().len(),
+            overlay_fs.retained_bindings.lock().len(),
             1,
             "temporary lookup failure must retain registration for unmount retry"
         );
@@ -3315,7 +3315,7 @@ fn overlay_private_backing_cleanup_verifies_inode_and_retries_after_failure() {
             overlay_fs.private_backing_remove_fault.lock().is_none(),
             "injected unlink fault must have been exercised by normal retirement"
         );
-        assert_eq!(overlay_fs.private_backings.lock().len(), 1);
+        assert_eq!(overlay_fs.retained_bindings.lock().len(), 1);
 
         work.unlink(&backing_name, false).unwrap();
         let replacement = work
@@ -3343,5 +3343,350 @@ fn overlay_private_backing_cleanup_verifies_inode_and_retries_after_failure() {
             Ok(12)
         );
         assert_eq!(&buf, b"retry-keep!!");
+    }
+}
+
+#[test]
+fn overlay_hardlink_recovery_without_watch_token_and_pure_lower_hide() {
+    #[derive(Clone, Copy, Debug)]
+    enum TokenMode {
+        NoToken,
+        DropBeforeEvict,
+        HoldToken,
+    }
+
+    let _pages = lock_test_page_provider();
+    let root = isolated_root();
+    let domain = root.mountpoint().domain();
+
+    let list_work_backings = |work: &Location| -> Vec<String> {
+        let mut names = Vec::new();
+        work.read_dir(DirectoryCursor::START, &mut |name: &[u8], _, _, _| {
+            if let Ok(name) = core::str::from_utf8(name)
+                && name.starts_with(".overlay-backing-")
+            {
+                names.push(String::from(name));
+            }
+            true
+        })
+        .unwrap();
+        names
+    };
+
+    let make_overlay = |tag: &str| {
+        let lower = Mountpoint::new_root(&tmpfs_in(domain, None)).root_location();
+        let f = lower.create("a", CreateSpec::Regular, ATTR).unwrap();
+        assert_eq!(
+            open_write(f.clone())
+                .unwrap()
+                .write_at(b"orig".as_slice(), 0),
+            Ok(4)
+        );
+        lower.link("b", &f).unwrap();
+        lower.mountpoint().set_readonly(true).unwrap();
+
+        let upper = root
+            .create(&alloc::format!("{tag}_upper"), CreateSpec::Directory, ATTR)
+            .unwrap();
+        let work = root
+            .create(&alloc::format!("{tag}_work"), CreateSpec::Directory, ATTR)
+            .unwrap();
+        let fs = new_overlayfs(
+            domain,
+            OverlayOptions {
+                lower_dirs: alloc::vec![lower],
+                upper_dir: Some(upper),
+                work_dir: Some(work.clone()),
+            },
+        )
+        .unwrap();
+        let mount = Mountpoint::new_root(&fs);
+        let merged = mount.root_location();
+        (fs, mount, merged, work)
+    };
+
+    // 1. Copy-up `a` to "ul01", unlink `a`, evict caches, lookup `b` across all 3 token modes.
+    for (idx, mode) in [
+        TokenMode::NoToken,
+        TokenMode::DropBeforeEvict,
+        TokenMode::HoldToken,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (fs, mount, merged, work) = make_overlay(&alloc::format!("unlink_a_{idx}"));
+        let node_a = merged.lookup_no_follow("a").unwrap();
+        let ino = node_a.inode();
+        let old_owner = Arc::downgrade(&node_a.entry().downcast::<OverlayFile>().unwrap().owner);
+        let token = match mode {
+            TokenMode::NoToken => None,
+            TokenMode::DropBeforeEvict | TokenMode::HoldToken => {
+                Some(node_a.entry().retain_inode_identity().unwrap())
+            }
+        };
+        assert_eq!(
+            open_write(node_a).unwrap().write_at(b"ul01".as_slice(), 0),
+            Ok(4)
+        );
+        merged.unlink("a", false).unwrap();
+        let held_token = match mode {
+            TokenMode::NoToken => None,
+            TokenMode::DropBeforeEvict => {
+                drop(token);
+                None
+            }
+            TokenMode::HoldToken => token,
+        };
+        merged.entry().as_dir().unwrap().clear_cached_entries();
+        assert!(
+            old_owner.upgrade().is_none(),
+            "[{mode:?}] old InodeOwner must be evicted after cache clear"
+        );
+
+        let loc_b = merged.lookup_no_follow("b").unwrap();
+        let mut buf = [0u8; 4];
+        assert_eq!(
+            open_read(loc_b.clone())
+                .unwrap()
+                .read_at(buf.as_mut_slice(), 0),
+            Ok(4)
+        );
+        assert_eq!(
+            &buf, b"ul01",
+            "[{mode:?}] lower alias `b` must read copied-up `ul01` after `a` unlink + eviction"
+        );
+        assert_eq!(
+            loc_b.inode(),
+            ino,
+            "[{mode:?}] lower alias `b` must keep logical inode after eviction"
+        );
+        assert_eq!(
+            loc_b.metadata().unwrap().nlink,
+            1,
+            "[{mode:?}] logical nlink of `b` must be 1 (excluding private backing link)"
+        );
+
+        // Further write + evict must stay consistent.
+        assert_eq!(
+            open_write(loc_b).unwrap().write_at(b"ul02".as_slice(), 0),
+            Ok(4)
+        );
+        merged.entry().as_dir().unwrap().clear_cached_entries();
+        let loc_b2 = merged.lookup_no_follow("b").unwrap();
+        assert_eq!(
+            open_read(loc_b2.clone())
+                .unwrap()
+                .read_at(buf.as_mut_slice(), 0),
+            Ok(4)
+        );
+        assert_eq!(
+            &buf, b"ul02",
+            "[{mode:?}] second write must survive eviction"
+        );
+        assert_eq!(loc_b2.metadata().unwrap().nlink, 1);
+        drop(loc_b2);
+
+        merged.unlink("b", false).unwrap();
+        assert!(
+            list_work_backings(&work).is_empty(),
+            "[{mode:?}] private backing link must be removed once last logical link disappears"
+        );
+        drop(held_token);
+        drop(merged);
+        drop(mount);
+        drop(fs);
+    }
+
+    // 2. Keep `a` linked, copy-up `a` to "ul01", evict caches, check both upper-first and lower-first
+    //    reconstructions across all 3 token modes.
+    for (idx, mode) in [
+        TokenMode::NoToken,
+        TokenMode::DropBeforeEvict,
+        TokenMode::HoldToken,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for lower_first in [false, true] {
+            let (fs, mount, merged, work) =
+                make_overlay(&alloc::format!("keep_a_{idx}_{}", usize::from(lower_first)));
+            let node_a = merged.lookup_no_follow("a").unwrap();
+            let ino = node_a.inode();
+            let old_owner =
+                Arc::downgrade(&node_a.entry().downcast::<OverlayFile>().unwrap().owner);
+            let token = match mode {
+                TokenMode::NoToken => None,
+                TokenMode::DropBeforeEvict | TokenMode::HoldToken => {
+                    Some(node_a.entry().retain_inode_identity().unwrap())
+                }
+            };
+            assert_eq!(
+                open_write(node_a).unwrap().write_at(b"ul01".as_slice(), 0),
+                Ok(4)
+            );
+            let held_token = match mode {
+                TokenMode::NoToken => None,
+                TokenMode::DropBeforeEvict => {
+                    drop(token);
+                    None
+                }
+                TokenMode::HoldToken => token,
+            };
+            merged.entry().as_dir().unwrap().clear_cached_entries();
+            assert!(
+                old_owner.upgrade().is_none(),
+                "[{mode:?} lower_first={lower_first}] old owner must be dropped"
+            );
+
+            let (loc_a, loc_b) = if lower_first {
+                let b = merged.lookup_no_follow("b").unwrap();
+                let mut buf = [0u8; 4];
+                assert_eq!(
+                    open_read(b.clone()).unwrap().read_at(buf.as_mut_slice(), 0),
+                    Ok(4)
+                );
+                assert_eq!(&buf, b"ul01");
+                let a = merged.lookup_no_follow("a").unwrap();
+                (a, b)
+            } else {
+                let a = merged.lookup_no_follow("a").unwrap();
+                let b = merged.lookup_no_follow("b").unwrap();
+                (a, b)
+            };
+            assert_eq!(loc_a.inode(), ino);
+            assert_eq!(loc_b.inode(), ino);
+            assert_eq!(loc_a.metadata().unwrap().nlink, 2);
+            assert_eq!(loc_b.metadata().unwrap().nlink, 2);
+
+            let mut buf = [0u8; 4];
+            assert_eq!(
+                open_write(loc_b.clone())
+                    .unwrap()
+                    .write_at(b"ul02".as_slice(), 0),
+                Ok(4)
+            );
+            assert_eq!(
+                open_read(loc_a.clone())
+                    .unwrap()
+                    .read_at(buf.as_mut_slice(), 0),
+                Ok(4)
+            );
+            assert_eq!(&buf, b"ul02");
+            drop(loc_a);
+            drop(loc_b);
+            merged.unlink("a", false).unwrap();
+            merged.unlink("b", false).unwrap();
+            assert!(list_work_backings(&work).is_empty());
+            drop(held_token);
+            drop(merged);
+            drop(mount);
+            drop(fs);
+        }
+    }
+
+    // 3. Pure-lower hide `a` (without copy-up), evict caches, then write `b`:
+    //    consumed lower slot `a` must not be forgotten, so writing `b` must not create
+    //    an unnecessary private backing link.
+    {
+        let (fs, mount, merged, work) = make_overlay("pure_lower_hide");
+        let node_a = merged.lookup_no_follow("a").unwrap();
+        let old_owner = Arc::downgrade(&node_a.entry().downcast::<OverlayFile>().unwrap().owner);
+        drop(node_a);
+        merged.unlink("a", false).unwrap();
+        merged.entry().as_dir().unwrap().clear_cached_entries();
+        assert!(
+            old_owner.upgrade().is_none(),
+            "old owner must be evicted after pure-lower hide + cache clear"
+        );
+
+        let loc_b = merged.lookup_no_follow("b").unwrap();
+        assert_eq!(
+            loc_b.metadata().unwrap().nlink,
+            1,
+            "pure-lower alias `b` must report nlink=1 after sibling `a` was hidden and evicted"
+        );
+        assert_eq!(
+            open_write(loc_b.clone())
+                .unwrap()
+                .write_at(b"solo".as_slice(), 0),
+            Ok(4)
+        );
+        assert!(
+            list_work_backings(&work).is_empty(),
+            "writing sole remaining lower alias after sibling was hidden must not create a \
+             private backing link"
+        );
+        let overlay_fs = merged.entry().downcast::<OverlayDir>().unwrap().fs.clone();
+        assert!(
+            overlay_fs.retained_bindings.lock().is_empty(),
+            "once all lower aliases are consumed without a private backing link, Active retention \
+             must be released"
+        );
+        drop(overlay_fs);
+        drop(loc_b);
+        merged.unlink("b", false).unwrap();
+        assert!(list_work_backings(&work).is_empty());
+        drop(merged);
+        drop(mount);
+        drop(fs);
+    }
+
+    // 4. Plain lookups, unmodified multi-link files, and single-link normal copy-up
+    //    must not accumulate permanent mount-scoped Active retention entries.
+    {
+        let lower = Mountpoint::new_root(&tmpfs_in(domain, None)).root_location();
+        let single = lower.create("single", CreateSpec::Regular, ATTR).unwrap();
+        assert_eq!(
+            open_write(single).unwrap().write_at(b"one!".as_slice(), 0),
+            Ok(4)
+        );
+        let pair = lower.create("p1", CreateSpec::Regular, ATTR).unwrap();
+        assert_eq!(
+            open_write(pair.clone())
+                .unwrap()
+                .write_at(b"two!".as_slice(), 0),
+            Ok(4)
+        );
+        lower.link("p2", &pair).unwrap();
+        lower.mountpoint().set_readonly(true).unwrap();
+
+        let upper = root
+            .create("no_retain_upper", CreateSpec::Directory, ATTR)
+            .unwrap();
+        let work = root
+            .create("no_retain_work", CreateSpec::Directory, ATTR)
+            .unwrap();
+        let fs = new_overlayfs(
+            domain,
+            OverlayOptions {
+                lower_dirs: alloc::vec![lower],
+                upper_dir: Some(upper),
+                work_dir: Some(work.clone()),
+            },
+        )
+        .unwrap();
+        let mount = Mountpoint::new_root(&fs);
+        let merged = mount.root_location();
+        let overlay_fs = merged.entry().downcast::<OverlayDir>().unwrap().fs.clone();
+
+        // Plain lookup of unmodified single-link and multi-link files.
+        let _ = merged.lookup_no_follow("single").unwrap();
+        let _ = merged.lookup_no_follow("p1").unwrap();
+        let _ = merged.lookup_no_follow("p2").unwrap();
+        assert!(overlay_fs.retained_bindings.lock().is_empty());
+
+        // Single-link normal copy-up must not retain Active or create a private link.
+        let s = merged.lookup_no_follow("single").unwrap();
+        assert_eq!(
+            open_write(s).unwrap().write_at(b"edit".as_slice(), 0),
+            Ok(4)
+        );
+        assert!(overlay_fs.retained_bindings.lock().is_empty());
+        assert!(list_work_backings(&work).is_empty());
+
+        drop(overlay_fs);
+        drop(merged);
+        drop(mount);
+        drop(fs);
     }
 }

@@ -58,7 +58,7 @@ impl OverlayDir {
             let result = copy_to_slot(txn, &self.fs, &lower, &upper, &name);
             if let InstallEffect::Installed(entry) = &result.effect {
                 let installed = Location::new(upper.mountpoint().clone(), entry.clone());
-                child.owner.copied(&self.fs, &installed, None, None);
+                child.owner.copied(txn, &self.fs, &installed, None, None);
                 let mut backing = child.backing.lock();
                 let OverlayBacking::Directory { upper: slot, .. } = &mut *backing else {
                     unreachable!("directory backing");
@@ -130,17 +130,18 @@ impl OverlayFile {
                         work_name: Arc::from(private.name),
                         upper_key: NativeInode::of(&installed, true),
                     });
-                    self.record_upper(
-                        txn.access(),
-                        installed.clone(),
-                        Some(lower.clone()),
-                        locator,
-                    );
+                    self.record_upper(txn, installed.clone(), Some(lower.clone()), locator);
                     Some(installed)
                 }
                 _ => {
                     if let Some(private) = private_backing {
-                        private.discard(txn);
+                        let locator = PrivateBackingLocator {
+                            work_name: Arc::from(private.name),
+                            upper_key: NativeInode::of(&private.location, true),
+                        };
+                        txn.access().defer_drop(private.location);
+                        let cleanup_id = self.fs.register_cleanup_pending(locator.clone());
+                        self.fs.remove_private_backing_in(txn, cleanup_id, &locator);
                     }
                     None
                 }
@@ -167,25 +168,20 @@ impl OverlayFile {
         } else {
             (copy_into_orphan(txn, &self.fs, lower)?, None)
         };
-        self.record_upper(
-            txn.access(),
-            upper.clone(),
-            Some(lower.clone()),
-            private_backing,
-        );
+        self.record_upper(txn, upper.clone(), Some(lower.clone()), private_backing);
         Ok(upper)
     }
 
     fn record_upper(
         &self,
-        access: NamespaceAccess<'_>,
+        txn: &mut NamespaceWrite<'_>,
         location: Location,
         lower: Option<Location>,
         private_backing: Option<PrivateBackingLocator>,
     ) {
         self.owner
-            .copied(&self.fs, &location, lower, private_backing);
-        access.defer_drop(core::mem::replace(
+            .copied(txn, &self.fs, &location, lower, private_backing);
+        txn.access().defer_drop(core::mem::replace(
             &mut *self.binding.lock(),
             OverlayBacking::leaf(location, true),
         ));
