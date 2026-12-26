@@ -357,14 +357,13 @@ impl SocketOps for UdpSocket {
     }
 
     fn shutdown(&self, _how: Shutdown) -> NetResult {
-        // TODO(mivik): shutdown
+        // Linux accepts shutdown() only on a connected UDP socket; a created
+        // or bound-only socket fails with ENOTCONN and is left untouched.
+        if self.peer_addr.lock().is_none() {
+            return Err(NetError::NotConnected);
+        }
         request_poll();
-
-        self.with_smol_socket(|socket| {
-            debug!("UDP socket {}: shutting down", self.receiver.handle());
-            socket.close();
-            self.receiver.close();
-        });
+        self.close_protocol();
         Ok(())
     }
 }
@@ -460,6 +459,16 @@ impl UdpSocket {
             self.receiver.arm(socket);
             result
         })
+    }
+
+    /// Closes the protocol socket and its receive queue. Shared by the
+    /// connected-socket `shutdown` path and by `Drop`.
+    fn close_protocol(&self) {
+        self.with_smol_socket(|socket| {
+            debug!("UDP socket {}: shutting down", self.receiver.handle());
+            socket.close();
+            self.receiver.close();
+        });
     }
 
     /// Returns the connected peer and cached source address.
@@ -641,7 +650,7 @@ impl Drop for UdpSocket {
         // is not lost (Linux keeps the datagram in the peer's receive buffer).
         // smoltcp's `close()` drops the send buffer, so this must run before it.
         flush_egress();
-        self.shutdown(Shutdown::Both).ok();
+        self.close_protocol();
         self.clear_tracked_egress_ip_tos();
         SOCKET_SET.remove(self.receiver.handle());
     }
