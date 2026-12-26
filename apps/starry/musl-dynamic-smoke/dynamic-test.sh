@@ -25,5 +25,20 @@ rc=$?
 echo "LOCALE_TEST_DONE RC=$rc"
 [ "$rc" -ne 0 ] && overall_rc=1
 
+echo "=== LOADER ADVANCED TEST ==="
+/usr/bin/loader-advanced-test
+rc=$?
+echo "LOADER_ADVANCED_TEST_DONE RC=$rc"
+[ "$rc" -ne 0 ] && overall_rc=1
+
+echo "=== LD_PRELOAD + RTLD_NEXT TEST ==="
+LD_PRELOAD=/usr/lib/musl-adv/libpreload_hook.so \
+STARRY_PRELOAD_PROBE=real-val \
+STARRY_PRELOAD_PASSTHROUGH=keep-me \
+/usr/bin/loader-advanced-test --preload-check
+rc=$?
+echo "LD_PRELOAD_TEST_DONE RC=$rc"
+[ "$rc" -ne 0 ] && overall_rc=1
+
 echo "DYNAMIC_MUSL_TEST_DONE RC=$overall_rc"
 exit "$overall_rc"

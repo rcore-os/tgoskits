@@ -43,6 +43,37 @@ rc=$?
 echo "LOCALE_TEST_DONE RC=$rc"
 [ "$rc" -ne 0 ] && overall_rc=1
 
+echo "=== LOADER ADVANCED TEST ==="
+/usr/bin/loader-advanced-test
+rc=$?
+echo "LOADER_ADVANCED_TEST_DONE RC=$rc"
+[ "$rc" -ne 0 ] && overall_rc=1
+
+echo "=== LD_PRELOAD + RTLD_NEXT TEST ==="
+LD_PRELOAD=/usr/lib/glibc-adv/libpreload_hook.so \
+STARRY_PRELOAD_PROBE=real-val \
+STARRY_PRELOAD_PASSTHROUGH=keep-me \
+/usr/bin/loader-advanced-test --preload-check
+rc=$?
+echo "LD_PRELOAD_TEST_DONE RC=$rc"
+[ "$rc" -ne 0 ] && overall_rc=1
+
+echo "=== CXX EXCEPTION + RTTI TEST ==="
+/usr/bin/cxx-exception-test
+rc=$?
+echo "CXX_EXCEPTION_TEST_DONE RC=$rc"
+[ "$rc" -ne 0 ] && overall_rc=1
+
+echo "=== UTF8 LOCALE + ICONV TEST ==="
+if [ -x /usr/bin/utf8-iconv-test ]; then
+    /usr/bin/utf8-iconv-test
+    rc=$?
+    echo "UTF8_ICONV_TEST_DONE RC=$rc"
+    [ "$rc" -ne 0 ] && overall_rc=1
+else
+    echo "UTF8_ICONV_TEST_SKIPPED: target C.utf8 or gconv module unavailable"
+fi
+
 if [ "$overall_rc" -eq 0 ]; then
     echo "=== ALL TESTS COMPLETED ==="
 else

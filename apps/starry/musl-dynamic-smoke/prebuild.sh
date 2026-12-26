@@ -28,6 +28,10 @@ case "$STARRY_ARCH" in
         MUSL_TARGET="x86_64-linux-musl"
         MUSL_ARCH="x86_64"
         ;;
+    loongarch64)
+        MUSL_TARGET="loongarch64-linux-musl"
+        MUSL_ARCH="loongarch64"
+        ;;
     *)
         echo "ERROR: unsupported arch: $STARRY_ARCH" >&2
         exit 1
@@ -78,12 +82,16 @@ ensure_host_packages
 # shipped in current Alpine libc.so.
 lld_linker="$(resolve_lld_linker)"
 
-# Build into a temp directory so the compiled ELF never lands inside the
-# application source tree. The trap cleans both sysroot and build_dir on exit.
+# Extract only the musl sysroot subdirectories needed for compiling and
+# staging the dynamic loader (/usr/include, /usr/lib, /lib) instead of dumping
+# unrelated large trees such as /opt/ltp.
 sysroot="$(mktemp -d)"
 build_dir="$(mktemp -d)"
 trap 'rm -rf "$sysroot" "$build_dir"' EXIT
-debugfs -R "rdump / $sysroot" "$base_rootfs" >/dev/null 2>&1
+mkdir -p "$sysroot/usr"
+debugfs -R "rdump /usr/include $sysroot/usr" "$base_rootfs" >/dev/null 2>&1
+debugfs -R "rdump /usr/lib $sysroot/usr" "$base_rootfs" >/dev/null 2>&1
+debugfs -R "rdump /lib $sysroot" "$base_rootfs" >/dev/null 2>&1
 
 if command -v clang >/dev/null 2>&1 && [[ -n "$lld_linker" ]]; then
     CC="clang"
@@ -140,7 +148,50 @@ build_musl_exe "$build_dir/dlopen-tls-test" "$common_dir/dlopen-tls-test.c" \
 build_musl_exe "$build_dir/signal-test" "$common_dir/signal-test.c"
 build_musl_exe "$build_dir/locale-test" "$app_dir/locale-test.c"
 
-INTERP=$(readelf -l "$build_dir/dynamic-test" | sed -n 's/.*Requesting program interpreter: \(.*\)]/\1/p')
+# Advanced dynamic loader, $ORIGIN multi-level chain, LD_PRELOAD/RTLD_NEXT, and pthread_atfork
+$CC $CC_FLAGS -Wall -Wextra -Werror -fPIC -shared \
+    "$common_dir/libchain_b.c" \
+    -L"$sysroot/usr/lib" \
+    "$sysroot/usr/lib/crti.o" -lc "$sysroot/usr/lib/crtn.o" \
+    -o "$build_dir/libchain_b.so"
+
+$CC $CC_FLAGS -Wall -Wextra -Werror -fPIC -shared \
+    "$common_dir/libchain_a.c" \
+    -L"$build_dir" -lchain_b -Wl,-rpath,'$ORIGIN' \
+    -L"$sysroot/usr/lib" \
+    "$sysroot/usr/lib/crti.o" -lc "$sysroot/usr/lib/crtn.o" \
+    -o "$build_dir/libchain_a.so"
+
+$CC $CC_FLAGS -Wall -Wextra -Werror -fPIC -shared \
+    "$common_dir/libmissing_sym.c" \
+    -L"$sysroot/usr/lib" \
+    "$sysroot/usr/lib/crti.o" -lc "$sysroot/usr/lib/crtn.o" \
+    -o "$build_dir/libmissing_sym.so"
+
+$CC $CC_FLAGS -Wall -Wextra -Werror -fPIC -shared \
+    "$common_dir/libnodelete.c" \
+    -L"$sysroot/usr/lib" \
+    "$sysroot/usr/lib/crti.o" -lc "$sysroot/usr/lib/crtn.o" \
+    -o "$build_dir/libnodelete.so"
+
+$CC $CC_FLAGS -Wall -Wextra -Werror -fPIC -shared \
+    "$common_dir/libpreload_hook.c" \
+    -L"$sysroot/usr/lib" \
+    "$sysroot/usr/lib/crti.o" -lc "$sysroot/usr/lib/crtn.o" \
+    -o "$build_dir/libpreload_hook.so"
+
+$CC $CC_FLAGS -Wall -Wextra -Werror -fPIE -pie -Wl,--export-dynamic \
+    '-DADV_LIB_DIR_DEFAULT="/usr/lib/musl-adv"' \
+    "$common_dir/loader-advanced-test.c" \
+    -L"$sysroot/usr/lib" \
+    -Wl,--library-path="$sysroot/usr/lib" \
+    "$sysroot/usr/lib/Scrt1.o" \
+    "$sysroot/usr/lib/crti.o" \
+    -lc \
+    "$sysroot/usr/lib/crtn.o" \
+    -o "$build_dir/loader-advanced-test"
+
+INTERP=$(LC_ALL=C readelf -l "$build_dir/dynamic-test" | sed -n 's/.*Requesting program interpreter: \(.*\)]/\1/p')
 echo "INTERP path: $INTERP"
 [[ -n "$INTERP" ]] || { echo "ERROR: no PT_INTERP found" >&2; exit 1; }
 
@@ -156,5 +207,11 @@ install -Dm0755 "$build_dir/dlopen-tls-test" "$overlay_dir/usr/bin/dlopen-tls-te
 install -Dm0755 "$build_dir/signal-test" "$overlay_dir/usr/bin/signal-test"
 install -Dm0755 "$build_dir/locale-test" "$overlay_dir/usr/bin/locale-test"
 install -Dm0755 "$build_dir/libdynplug.so" "$overlay_dir/usr/lib/libdynplug.so"
+install -Dm0755 "$build_dir/loader-advanced-test" "$overlay_dir/usr/bin/loader-advanced-test"
+install -Dm0755 "$build_dir/libchain_b.so" "$overlay_dir/usr/lib/musl-adv/libchain_b.so"
+install -Dm0755 "$build_dir/libchain_a.so" "$overlay_dir/usr/lib/musl-adv/libchain_a.so"
+install -Dm0755 "$build_dir/libmissing_sym.so" "$overlay_dir/usr/lib/musl-adv/libmissing_sym.so"
+install -Dm0755 "$build_dir/libnodelete.so" "$overlay_dir/usr/lib/musl-adv/libnodelete.so"
+install -Dm0755 "$build_dir/libpreload_hook.so" "$overlay_dir/usr/lib/musl-adv/libpreload_hook.so"
 install -Dm0755 "$MUSL_LD" "$overlay_dir/$INTERP"
 install -Dm0755 "$app_dir/dynamic-test.sh" "$overlay_dir/usr/bin/dynamic-test.sh"
