@@ -2061,6 +2061,199 @@ static void test_lock_holder_progresses_on_single_space_release_while_pollout_su
     close(m);
 }
 
+/* Case 18: Linux UNIX98 PTY slave close & reopen semantics on master writes.
+ * Matches Linux drivers/tty/pty.c (pty_common_install keeps slave->count >= 1
+ * while master is open; pty_close sets TTY_OTHER_CLOSED on master and wakes
+ * master read_wait & write_wait without vhangup):
+ * 1) After last slave closes while buffer has room, poll(master, POLLOUT)
+ *    reports POLLOUT|POLLHUP and non-blocking write(master) succeeds (not EIO);
+ *    reopening the slave clears POLLHUP and delivers the buffered bytes.
+ * 2) When a blocking master writer fills master->slave and sleeps, closing the
+ *    last slave wakes poll(master, POLLOUT) with POLLHUP (without POLLOUT),
+ *    leaves the blocked master write alive (no spurious EIO), and reopening the
+ *    slave drains all bytes so the blocked master write completes cleanly. */
+static void test_slave_close_and_reopen_preserves_master_write_and_pollhup(void) {
+    int m = -1, s = -1;
+    if (open_raw_pty(&m, &s) < 0) {
+        check(0, "case18_slave_close_and_reopen_preserves_master_write_and_pollhup",
+              "open_raw_pty failed");
+        return;
+    }
+    const char *sname_ptr = ptsname(m);
+    if (!sname_ptr) {
+        close(s);
+        close(m);
+        check(0, "case18_slave_close_and_reopen_preserves_master_write_and_pollhup",
+              "ptsname failed");
+        return;
+    }
+    char sname[128];
+    snprintf(sname, sizeof(sname), "%s", sname_ptr);
+
+    /* Part 1: close slave while master->slave has room. */
+    close(s);
+    s = -1;
+
+    int fl = fcntl(m, F_GETFL, 0);
+    fcntl(m, F_SETFL, fl | O_NONBLOCK);
+    struct pollfd pfd = {.fd = m, .events = POLLOUT, .revents = 0};
+    int poll_closed_rc = poll(&pfd, 1, 0);
+    int poll_closed_rev = pfd.revents;
+
+    errno = 0;
+    ssize_t w_after_close = write(m, "HI", 2);
+    int w_after_close_err = errno;
+
+    /* Reopen slave: POLLHUP clears and slave reads the buffered "HI". */
+    int s2 = open(sname, O_RDWR | O_NOCTTY);
+    int poll_reopen_rc = -1;
+    int poll_reopen_rev = 0;
+    char hi_buf[8] = {0};
+    ssize_t hi_read = -1;
+    if (s2 >= 0) {
+        struct termios t;
+        if (tcgetattr(s2, &t) == 0) {
+            cfmakeraw(&t);
+            tcsetattr(s2, TCSANOW, &t);
+        }
+        pfd.revents = 0;
+        poll_reopen_rc = poll(&pfd, 1, 0);
+        poll_reopen_rev = pfd.revents;
+        struct pollfd spfd = {.fd = s2, .events = POLLIN, .revents = 0};
+        if (poll(&spfd, 1, 2000) == 1 && (spfd.revents & POLLIN)) {
+            hi_read = read(s2, hi_buf, 2);
+        }
+    }
+
+    /* Part 2: blocking master writer fills buffer while s2 stays silent, then
+     * s2 closes (waking POLLHUP on master without EIO), then s3 reopens & drains. */
+    fcntl(m, F_SETFL, fl & ~O_NONBLOCK);
+    const size_t total = 32768;
+    unsigned char *payload = malloc(total);
+    if (!payload || s2 < 0) {
+        free(payload);
+        if (s2 >= 0) close(s2);
+        close(m);
+        check(0, "case18_slave_close_and_reopen_preserves_master_write_and_pollhup",
+              "setup failed");
+        return;
+    }
+    memset(payload, 'Z', total);
+
+    fflush(stdout);
+    pid_t child = fork();
+    if (child < 0) {
+        free(payload);
+        close(s2);
+        close(m);
+        check(0, "case18_slave_close_and_reopen_preserves_master_write_and_pollhup",
+              "fork failed");
+        return;
+    }
+    if (child == 0) {
+        close(s2);
+        size_t off = 0;
+        while (off < total) {
+            ssize_t n = write(m, payload + off, total - off);
+            if (n <= 0) {
+                free(payload);
+                close(m);
+                _exit(2);
+            }
+            off += (size_t)n;
+        }
+        free(payload);
+        close(m);
+        _exit(0);
+    }
+    free(payload);
+
+    int child_slept = (wait_child_sleeping(child, 3000) == 0);
+    pfd.revents = 0;
+    int poll_full_before_close = poll(&pfd, 1, 0);
+
+    /* Close last slave fd while master write is blocked on full buffer. */
+    close(s2);
+    s2 = -1;
+
+    pfd.revents = 0;
+    int poll_full_after_close = poll(&pfd, 1, 2000);
+    int poll_full_after_rev = pfd.revents;
+    int child_still_alive = (waitpid(child, NULL, WNOHANG) == 0);
+
+    /* Reopen slave and drain all 32 KiB: blocked master writer must complete. */
+    int s3 = open(sname, O_RDWR | O_NOCTTY | O_NONBLOCK);
+    size_t drained = 0;
+    int bytes_ok = 1;
+    int child_done = 0;
+    int st = 0;
+    if (s3 >= 0) {
+        struct termios t;
+        if (tcgetattr(s3, &t) == 0) {
+            cfmakeraw(&t);
+            tcsetattr(s3, TCSANOW, &t);
+        }
+        unsigned char sink[1024];
+        for (int i = 0; i < 600; i++) {
+            for (;;) {
+                ssize_t r = read(s3, sink, sizeof(sink));
+                if (r <= 0) break;
+                for (ssize_t k = 0; k < r; k++) {
+                    if (sink[k] != 'Z') bytes_ok = 0;
+                }
+                drained += (size_t)r;
+            }
+            if (!child_done && waitpid(child, &st, WNOHANG) == child) {
+                child_done = 1;
+            }
+            if (child_done && drained >= total) {
+                break;
+            }
+            sleep_ms(5);
+        }
+        for (;;) {
+            ssize_t r = read(s3, sink, sizeof(sink));
+            if (r <= 0) break;
+            for (ssize_t k = 0; k < r; k++) {
+                if (sink[k] != 'Z') bytes_ok = 0;
+            }
+            drained += (size_t)r;
+        }
+        close(s3);
+    }
+    if (!child_done) {
+        kill(child, SIGKILL);
+        waitpid(child, &st, 0);
+    }
+
+    int part1_ok = (poll_closed_rc == 1 &&
+                    (poll_closed_rev & (POLLOUT | POLLHUP)) == (POLLOUT | POLLHUP) &&
+                    w_after_close == 2 &&
+                    poll_reopen_rc == 1 &&
+                    (poll_reopen_rev & POLLOUT) != 0 &&
+                    (poll_reopen_rev & POLLHUP) == 0 &&
+                    hi_read == 2 && memcmp(hi_buf, "HI", 2) == 0);
+    int part2_ok = (child_slept &&
+                    poll_full_before_close == 0 &&
+                    poll_full_after_close == 1 &&
+                    (poll_full_after_rev & POLLHUP) != 0 &&
+                    (poll_full_after_rev & POLLOUT) == 0 &&
+                    child_still_alive &&
+                    child_done && WIFEXITED(st) && WEXITSTATUS(st) == 0 &&
+                    drained == total && bytes_ok);
+    char msg[320];
+    snprintf(msg, sizeof(msg),
+             "p1=(poll:%d/0x%x w:%zd/%d reopen:%d/0x%x hi:%zd) p2=(slept:%d pre:%d post:%d/0x%x alive:%d done:%d/0x%x drained:%zu/%zu ok:%d)",
+             poll_closed_rc, poll_closed_rev, w_after_close, w_after_close_err,
+             poll_reopen_rc, poll_reopen_rev, hi_read,
+             child_slept, poll_full_before_close, poll_full_after_close, poll_full_after_rev,
+             child_still_alive, child_done, st, drained, total, bytes_ok);
+    check(part1_ok && part2_ok,
+          "case18_slave_close_and_reopen_preserves_master_write_and_pollhup", msg);
+
+    close(m);
+}
+
 int main(void) {
 
     test_slave_blocking_large_write();
@@ -2080,6 +2273,7 @@ int main(void) {
     test_passive_master_short_read_refills_and_wakes_writer();
     test_tiocpkt_single_header_across_passive_refill();
     test_lock_holder_progresses_on_single_space_release_while_pollout_suppressed();
+    test_slave_close_and_reopen_preserves_master_write_and_pollhup();
 
     if (failures != 0) {
         fprintf(stderr, "FAILED: %d check(s) failed\n", failures);

@@ -319,6 +319,16 @@ impl PtyEndpoint {
         self.side == PtySide::Master
     }
 
+    /// Matches Linux UNIX98 PTY write semantics (`drivers/tty/pty.c:415-416`
+    /// `pty_common_install`, `pty.c:54-78` `pty_close`, and
+    /// `drivers/tty/n_tty.c:2360` `n_tty_write`):
+    /// - Closing the last master fd drops `master->count` to 0 and runs
+    ///   `tty_vhangup(slave)`, so slave writes fail permanently with `EIO`.
+    /// - Closing the last slave fd drops `slave->count` from 2 to 1 (the
+    ///   master retains the initial link count) and does NOT `vhangup` the
+    ///   master: master reports `POLLHUP` via `TTY_OTHER_CLOSED` while
+    ///   continuing to buffer writes up to capacity so a later slave reopen
+    ///   (`PtyLink::opening`) can drain them without spurious `EIO`.
     fn slave_peer_gone(&self) -> bool {
         !self.master() && self.peer_closed.load(Ordering::Acquire)
     }
@@ -551,19 +561,24 @@ impl TtyWrite for PtyWriter {
     fn close(&self) {
         // `Tty::close` invokes this only on the final close (`open_count` 1 -> 0),
         // after `closing()` published hangup under `PtyLink`.
-        // Wake every peer reader so all blocked readers observe EOF/POLLHUP.
-        // Only the master final close is a permanent terminal transition for
-        // slave writers (EIO); slave final close keeps master writable for
-        // future slave reopen.
+        // Match Linux `pty_close()` (`drivers/tty/pty.c:66-67`): wake both
+        // `read_wait` and `write_wait` on the peer in BOTH directions.
+        // - Master final close is permanent (`EIO` for slave writers; wake with
+        //   `OUT|HUP` so all blocked slave writers exit with `EIO`).
+        // - Slave final close publishes `TTY_OTHER_CLOSED` (`POLLHUP`) on the
+        //   master while keeping master writable for a future slave reopen
+        //   (`slave->count` stays 1 in Linux UNIX98 PTYs); waking `peer_writable`
+        //   with `HUP` notifies TX-only poll/epoll observers immediately.
         unsafe {
             self.endpoint
                 .peer_readable
                 .wake_all(IoEvents::IN | IoEvents::HUP);
-            if self.endpoint.master() {
-                self.endpoint
-                    .peer_writable
-                    .wake_all(IoEvents::OUT | IoEvents::HUP);
-            }
+            let tx_events = if self.endpoint.master() {
+                IoEvents::OUT | IoEvents::HUP
+            } else {
+                IoEvents::HUP
+            };
+            self.endpoint.peer_writable.wake_all(tx_events);
         }
     }
 }
@@ -884,6 +899,80 @@ mod tests {
         state.open(false).unwrap();
         assert_eq!(state.close(false), SlotAction::Keep);
         assert_eq!(state.close(true), SlotAction::Release);
+    }
+
+    #[test]
+    fn slave_final_close_wakes_master_tx_observers_and_preserves_reopen() {
+        use core::task::Waker;
+
+        use axpoll::{IoEvents, PollRegistrar, SharedObserver};
+
+        use super::{
+            PTY_BUF_SIZE, build_pty_pair_configs,
+            super::terminal::ldisc::{TtyRead, TtyWrite, write_tty_output},
+        };
+
+        struct FlagWaker(AtomicBool);
+        impl alloc::task::Wake for FlagWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let (master_cfg, mut slave_cfg, link) = build_pty_pair_configs();
+        master_cfg.writer.opened().unwrap();
+        link.set_slave_locked(false);
+        slave_cfg.writer.opened().unwrap();
+
+        let master_tx = master_cfg.writer.tx_poll_source().unwrap();
+        let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let waker = Waker::from(flag.clone());
+        let mut reg = PollRegistrar::<SharedObserver>::new(&waker);
+        unsafe { reg.register(master_tx.as_ref(), IoEvents::OUT | IoEvents::HUP) };
+
+        // Final slave close wakes master TX observers with HUP (matching Linux
+        // `pty_close()` line 67) while preserving master buffering until reopen.
+        slave_cfg.writer.closing();
+        slave_cfg.writer.close();
+        assert!(flag.0.load(Ordering::Acquire));
+        assert!(master_cfg.writer.peer_closed());
+        assert!(master_cfg.writer.poll_write());
+        assert_eq!(
+            write_tty_output(&master_cfg.writer, None, b"HI").unwrap(),
+            2
+        );
+
+        // Reopening the slave clears `peer_closed` and delivers buffered input.
+        slave_cfg.writer.opened().unwrap();
+        assert!(!master_cfg.writer.peer_closed());
+        let mut buf = [0u8; 8];
+        assert_eq!(slave_cfg.reader.read(&mut buf), 2);
+        assert_eq!(&buf[..2], b"HI");
+
+        // Even when master->slave buffer is completely full, slave close wakes
+        // master TX observers with HUP and returns WouldBlock (not EIO).
+        let filler = alloc::vec![b'x'; PTY_BUF_SIZE];
+        assert_eq!(
+            write_tty_output(&master_cfg.writer, None, &filler).unwrap(),
+            PTY_BUF_SIZE
+        );
+        assert!(!master_cfg.writer.poll_write());
+        flag.0.store(false, Ordering::Release);
+        let mut reg2 = PollRegistrar::<SharedObserver>::new(&waker);
+        unsafe { reg2.register(master_tx.as_ref(), IoEvents::OUT | IoEvents::HUP) };
+
+        slave_cfg.writer.closing();
+        slave_cfg.writer.close();
+        assert!(flag.0.load(Ordering::Acquire));
+        assert!(master_cfg.writer.peer_closed());
+        assert!(!master_cfg.writer.poll_write());
+        assert!(matches!(
+            write_tty_output(&master_cfg.writer, None, b"y"),
+            Err(crate::StarryError::WouldBlock)
+        ));
     }
 
     #[test]
