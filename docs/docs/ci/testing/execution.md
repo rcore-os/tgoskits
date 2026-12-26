@@ -95,13 +95,13 @@ KVM 行检查 `/dev/kvm` 的读写权限；容器行确认 `TGOSKITS_PREBUILT_CO
 
 `SINCE_REF`、`STARRY_APK_REGION` 等通过环境变量传入。Wi-Fi 凭据仅在 `wifi_secrets=true` 的矩阵行提供；其他行显式取消这两个变量。调试时不要打印凭据，也不要把是否获得 secrets 当作机器隔离的证明。
 
-### 2.3 artifact 与缓存
+### 2.3 任务工具制品与缓存
 
-`run-sync-lint` 成功后，把 `target/debug/tg-xtask` 打包成 `tg-xtask-bin` artifact。声明 `download_xtask_bin_artifact` 的后续行下载、解包并检查可执行文件；这与 `Swatinem/rust-cache` 的依赖缓存不是同一个机制。
+普通检查由 `run-sync-lint` 在当前提交上编译一次 `tg-xtask`。这次宿主工具构建关闭调试信息和增量编译，减少上传体积与临时文件。目标内核仍按各自的构建配置生成回溯信息。
 
-当消费者命令是单行 `cargo xtask ...` 时，执行器可以改写为 `target/debug/tg-xtask ...`。Std 和 Clippy 的共享脚本通过 `USE_XTASK_BIN` 使用已下载的二进制。多行命令由消费者显式调用 artifact 中的二进制，例如 Starry 清单中的部分检查。
+声明 `download_xtask_bin_artifact` 的任务下载并校验同一轮的 `tg-xtask-bin` 制品。执行器通过临时脚本把 `cargo xtask` 转交给其中的可执行文件，其他 Cargo 命令仍由原工具链处理。ArceOS 的常规 QEMU 任务共享该制品，板卡任务保持原有构建流程。
 
-exclusive 套件行禁用 artifact 依赖并直接调用 `cargo xtask`。自托管行的 `cache_key` 始终为空；只有显式非空键才启用 Rust cache，主 CI 只在 `main` 或 `dev` 的 push 下允许保存该缓存。
+只改动测试套件时，精确选择的任务可以跳过预检，此时执行器直接调用 `cargo xtask`。自托管任务的 `cache_key` 始终为空。只有显式指定非空键才会启用 Rust 缓存，主工作流只在推送到 `main` 或 `dev` 时允许保存该缓存。
 
 ## 3. 从命令到用例
 

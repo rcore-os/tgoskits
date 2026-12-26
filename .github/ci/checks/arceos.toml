@@ -3,6 +3,10 @@ phase = "test"
 group = "ArceOS"
 default_runner = "qcs"
 
+[defaults]
+# Suite-only plans without preflight turn off the artifact in ci_plan.py.
+download_xtask_bin_artifact = true
+
 [[check]]
 id = "test-arceos-x86-64-qemu"
 impact_targets = ["arceos:x86_64"]
@@ -150,6 +154,7 @@ id = "test-arceos-cpu-orangepi-5-plus"
 impact_targets = ["arceos:aarch64"]
 name = "Board OrangePi 5 Plus · kernel and user-mode"
 runner = "board"
+download_xtask_bin_artifact = false
 resource_group = "orangepi-5-plus"
 timeout_minutes = 30
 command = "cargo xtask arceos test board --board orangepi-5-plus --test-case kernel,pmu-user"

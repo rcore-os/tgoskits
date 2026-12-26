@@ -18,5 +18,7 @@ name = "Synchronization lint"
 fetch_depth = "full"
 upload_xtask_bin_artifact = true
 command = '''
+# These settings apply only to the host tool built for this run.
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 \
 cargo xtask sync-lint --since "$SINCE_REF"
 '''
