@@ -106,14 +106,13 @@ pub(crate) fn load_c_app_cargo_config(
 // The CLI selects an application. A workspace can opt into the official image
 // by declaring an app feature on its platform package. Independently supplied
 // binaries, test harnesses and C links keep their own target.
-fn select_platform_application(cargo: &mut Cargo, metadata: &cargo_metadata::Metadata) {
-    const PLATFORM: &str = "axplat-dyn-arceos";
+pub(crate) fn select_platform_application(cargo: &mut Cargo, metadata: &cargo_metadata::Metadata) {
     let app = &cargo.package;
     let selector = format!("app-{app}");
     let Some(platform) = metadata
         .workspace_packages()
         .into_iter()
-        .find(|p| p.name == PLATFORM)
+        .find(|p| p.name == super::PLATFORM)
     else {
         return;
     };
@@ -138,7 +137,7 @@ fn select_platform_application(cargo: &mut Cargo, metadata: &cargo_metadata::Met
         }
     }
     cargo.features = features;
-    cargo.package = PLATFORM.into();
+    cargo.package = super::PLATFORM.into();
     if !cargo.args.iter().any(|arg| arg == "--no-default-features") {
         cargo.args.push("--no-default-features".into());
     }

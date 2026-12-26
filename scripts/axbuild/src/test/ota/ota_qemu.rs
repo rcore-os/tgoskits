@@ -336,14 +336,16 @@ async fn build_boot_kernels(
             ..CommonConfig::default()
         };
         let runtime = ax_config::resolve_runtime(info.max_cpu_num, info.runtime, &runtime_env)?;
-        crate::build::into_prepared_std_cargo_config_with_metadata(
+        let mut cargo = crate::build::into_prepared_std_cargo_config_with_metadata(
             info,
             "arceos-helloworld",
             target,
             workspace.metadata(),
             &workspace.axbuild_artifact_dir(),
             runtime,
-        )
+        )?;
+        crate::arceos::build::select_platform_application(&mut cargo, workspace.metadata());
+        anyhow::Ok(cargo)
     };
     let output = app
         .build(build(cmdline_feature)?, build_config.clone())

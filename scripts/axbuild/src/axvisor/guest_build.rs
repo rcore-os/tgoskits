@@ -113,8 +113,7 @@ pub(crate) async fn prepare_with_env(
         let cargo = crate::arceos::build::load_cargo_config(&request, app.workspace_context())?;
         ensure!(cargo.to_bin, "source guest build must enable to_bin");
         println!("prepare source guest: {}", request.package);
-        app.build(cargo, request.config_path().map(Path::to_path_buf))
-            .await?;
+        crate::arceos::build::build_application(app, &request, cargo).await?;
     }
     for spec in builds.arceos_builds {
         let config = resolve_workspace_config(directory, app.workspace_root(), &spec.config)?;
@@ -139,11 +138,9 @@ pub(crate) async fn prepare_with_env(
         ensure!(cargo.to_bin, "source guest build must enable to_bin");
         apply_build_env(&mut cargo.env, &spec.env, &spec.env_defaults);
         println!("prepare source guest: {}", request.package);
-        let output = app
-            .build(cargo, request.config_path().map(Path::to_path_buf))
-            .await?;
+        let elf = crate::arceos::build::build_application(app, &request, cargo).await?;
         if let Some(output_bin) = &spec.output_bin {
-            let source_bin = output.elf_path().with_extension("bin");
+            let source_bin = elf.with_extension("bin");
             ensure!(
                 source_bin.is_file(),
                 "expected built guest binary at {}",
