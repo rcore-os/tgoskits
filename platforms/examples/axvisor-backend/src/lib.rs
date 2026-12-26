@@ -49,6 +49,16 @@ impl GuestBackend for ExampleBackend {
     }
 
     fn control_guest(&self, id: usize, operation: GuestOperation) -> GuestResult<()> {
+        if operation == GuestOperation::Start && !self.guests.borrow().contains_key(&id) {
+            let config = {
+                let catalog = self.catalog.borrow();
+                let guest = catalog
+                    .get(id)
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+                GuestConfig::from_toml(guest.toml())?
+            };
+            self.create_guest(&config)?;
+        }
         let mut guests = self.guests.borrow_mut();
         let state = match operation {
             GuestOperation::Start | GuestOperation::Resume => "running",

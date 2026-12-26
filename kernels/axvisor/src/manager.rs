@@ -285,6 +285,10 @@ impl AxvmManager {
     /// allocates a VM or reserves a console lane.
     pub fn ensure_vm(&self, vm_id: VMId) -> Result<VmHandle> {
         let _lifecycle = self.lifecycle.lock_unpoisoned();
+        self.ensure_vm_locked(vm_id)
+    }
+
+    fn ensure_vm_locked(&self, vm_id: VMId) -> Result<VmHandle> {
         if let Some(vm) = self.get(vm_id) {
             return Ok(vm);
         }
@@ -405,6 +409,10 @@ impl AxvmManager {
 
     pub fn start_vm(&self, vm_id: VMId) -> Result<()> {
         let _lifecycle = self.lifecycle.lock_unpoisoned();
+        self.start_vm_locked(vm_id)
+    }
+
+    fn start_vm_locked(&self, vm_id: VMId) -> Result<()> {
         self.require_vm(vm_id)?
             .start()?
             .wait()
@@ -543,7 +551,13 @@ impl GuestBackend for AxvmManager {
 
     fn control_guest(&self, id: usize, operation: GuestOperation) -> Result<()> {
         match operation {
-            GuestOperation::Start => self.start_vm(id),
+            GuestOperation::Start => {
+                let _lifecycle = self.lifecycle.lock_unpoisoned();
+                if self.builtin_catalog().get(id).is_some() {
+                    self.ensure_vm_locked(id)?;
+                }
+                self.start_vm_locked(id)
+            }
             GuestOperation::Pause => self.pause_vm(id),
             GuestOperation::Resume => self.resume_vm(id),
             GuestOperation::Stop => self.stop_vm(id),

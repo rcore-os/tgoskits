@@ -5,13 +5,13 @@ use alloc::{
     format,
     rc::Rc,
     string::String,
-    sync::Arc,
     vec::Vec,
 };
 use core::cell::RefCell;
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use ax_block::os::sync::Mutex;
 #[cfg(any(target_os = "none", target_env = "musl"))]
 use ax_fs_ng::current_fs_context;
 use ax_fs_ng::{
@@ -36,7 +36,10 @@ pub const BUILTIN_WEB_UI_DIR: &str = "/guest/builtin/web-ui";
 /// out of that registry leaves it anchored at the detached initramfs mount;
 /// the mount owns an immutable memory filesystem and is independent of the
 /// block filesystem released for passthrough.
-static RETAINED_BOOT_CONTEXT: OnceLock<Arc<ax_block::os::sync::Mutex<FsContext>>> = OnceLock::new();
+static RETAINED_BOOT_CONTEXT: OnceLock<Mutex<FsContext>> = OnceLock::new();
+
+#[cfg(any(target_os = "none", target_env = "musl"))]
+static ROOT_COMMIT_ATTEMPTED: Mutex<bool> = Mutex::new(false);
 
 /// Retains an isolated copy of the initramfs root for builtin boot assets.
 ///
@@ -46,6 +49,9 @@ static RETAINED_BOOT_CONTEXT: OnceLock<Arc<ax_block::os::sync::Mutex<FsContext>>
 /// preserving it. Returns an error if cloning the root context or isolating
 /// its mount namespace fails.
 pub fn retain_boot_context(context: &FsContext) -> Result<()> {
+    if RETAINED_BOOT_CONTEXT.get().is_some() {
+        return Ok(());
+    }
     let mut retained = FsContext::new(context.root_dir().clone()).context("retain boot root")?;
     // A copied `FsContext` still points into the active mount namespace. Clone
     // that namespace before the root switch so detaching the old root cannot
@@ -54,8 +60,7 @@ pub fn retain_boot_context(context: &FsContext) -> Result<()> {
     retained
         .unshare_mount_namespace()
         .context("isolate retained initramfs mount namespace")?;
-    let retained = Arc::new(ax_block::os::sync::Mutex::new(retained));
-    RETAINED_BOOT_CONTEXT.get_or_init(|| retained);
+    RETAINED_BOOT_CONTEXT.get_or_init(|| Mutex::new(retained));
     Ok(())
 }
 
@@ -243,21 +248,32 @@ impl BuiltinCatalog {
 }
 
 /// Installs archive assets before an explicitly requested disk root is committed.
+/// An already mounted disk root keeps its mount identity and is revalidated.
 #[cfg(any(target_os = "none", target_env = "musl"))]
 pub fn prepare_root() -> Result<()> {
+    use ax_fs_ng::root::{RootKind, root_kind};
+
+    let mut commit_attempted = ROOT_COMMIT_ATTEMPTED.lock();
+    let kind = root_kind().context("Axvisor host root is not initialized")?;
+    let source = current_fs_context().lock().clone();
+    if kind == RootKind::Block {
+        return validate_builtin_assets(&source, BUILTIN_GUEST_DIR, Some(&source));
+    }
+    ensure!(
+        !*commit_attempted,
+        "Axvisor disk root commit did not complete"
+    );
     let bootargs = ax_plat::boot::bootargs();
     let has_root = ax_fs_ng::bootargs::tokens(bootargs.unwrap_or(""))
         .into_iter()
         .take_while(|arg| arg != "--")
         .any(|arg| arg.starts_with("root="));
-    let source_handle = current_fs_context();
-    let source = source_handle.lock().clone();
     let has_block_devices = ax_block::block::runtime::BlockRuntime::installed_devices()
         .is_some_and(|devices| !devices.is_empty());
     if !has_root || !has_block_devices {
         log::info!("Axvisor uses initramfs root; disk root unavailable or not requested");
-        retain_boot_context(&source)?;
         validate_builtin(&source, BUILTIN_GUEST_DIR)?;
+        retain_boot_context(&source)?;
         return Ok(());
     }
     let prepared =
@@ -270,6 +286,8 @@ pub fn prepare_root() -> Result<()> {
     // Release the copied archive context before committing; the runtime's root
     // and task contexts are replaced by commit and are then the last old owners.
     drop(source);
+    // A failed commit may have published a mount before reporting an error.
+    *commit_attempted = true;
     prepared.commit().context("commit Axvisor disk root")
 }
 
@@ -308,14 +326,13 @@ pub fn install_builtin(source: &FsContext, target: &FsContext) -> Result<bool> {
     Ok(report.migrated != 0)
 }
 
-fn config_files(context: &FsContext, directory: &str) -> Result<Vec<String>> {
-    Ok(config_files_with_paths(context, directory)?
-        .into_iter()
-        .map(|(_, content)| content)
-        .collect())
+struct ParsedGuestConfig {
+    path: String,
+    raw: String,
+    config: GuestConfig,
 }
 
-fn config_files_with_paths(context: &FsContext, directory: &str) -> Result<Vec<(String, String)>> {
+fn read_guest_configs(context: &FsContext, directory: &str) -> Result<Vec<ParsedGuestConfig>> {
     let entries = match context.read_dir(directory) {
         Ok(entries) => entries,
         Err(VfsError::NotFound) => return Ok(Vec::new()),
@@ -335,18 +352,18 @@ fn config_files_with_paths(context: &FsContext, directory: &str) -> Result<Vec<(
     paths
         .into_iter()
         .map(|path| {
-            let content = context
+            let raw = context
                 .read_to_string(&path)
                 .with_context(|| format!("read guest config {path}"))?;
-            if content.trim().is_empty() {
+            if raw.trim().is_empty() {
                 bail!("guest config {path} is empty");
             }
-            let config = GuestConfig::from_toml(&content)
+            let config = GuestConfig::from_toml(&raw)
                 .with_context(|| format!("invalid guest config {path}"))?;
             if !ids.insert(config.base.id) {
                 bail!("duplicate VM ID {} in {directory}", config.base.id);
             }
-            Ok((path, content))
+            Ok(ParsedGuestConfig { path, raw, config })
         })
         .collect()
 }
@@ -354,21 +371,17 @@ fn config_files_with_paths(context: &FsContext, directory: &str) -> Result<Vec<(
 /// Loads and validates the builtin catalog without creating any VM.
 pub fn load_catalog(context: &FsContext) -> Result<BuiltinCatalog> {
     let directory = format!("{BUILTIN_GUEST_DIR}/configs");
-    let entries = config_files_with_paths(context, &directory)
-        .context("load built-in guest configuration")?;
+    let entries =
+        read_guest_configs(context, &directory).context("load built-in guest configuration")?;
     let mut catalog = BuiltinCatalog::default();
-    for (path, raw) in entries {
-        let config =
-            GuestConfig::from_toml(&raw).with_context(|| format!("invalid guest config {path}"))?;
+    for ParsedGuestConfig { path, raw, config } in entries {
         let guest = BuiltinGuest {
             id: config.base.id,
             name: config.base.name,
             path,
             raw,
         };
-        if catalog.entries.insert(guest.id, guest).is_some() {
-            unreachable!("config_files_with_paths rejects duplicate builtin IDs");
-        }
+        catalog.entries.insert(guest.id, guest);
     }
     Ok(catalog)
 }
@@ -410,8 +423,9 @@ fn validate_builtin_assets(
     context
         .resolve(format!("{staged}/configs"))?
         .check_is_dir()?;
-    for content in config_files(context, &format!("{staged}/configs"))? {
-        let config = GuestConfig::from_toml(&content)?;
+    for ParsedGuestConfig { config, .. } in
+        read_guest_configs(context, &format!("{staged}/configs"))?
+    {
         for path in config.kernel.boot_image_paths() {
             let resource = if let Some(suffix) = path
                 .strip_prefix(BUILTIN_GUEST_DIR)

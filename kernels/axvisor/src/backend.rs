@@ -62,7 +62,7 @@ pub trait GuestBackend {
 
 /// Validates host startup arguments before publishing the guest catalog.
 pub fn prepare_builtin_guests(
-    backend: &impl GuestBackend,
+    backend: &(impl GuestBackend + ?Sized),
     catalog: BuiltinCatalog,
     bootargs: Option<&str>,
 ) -> GuestResult<StartupSelection> {
@@ -74,10 +74,11 @@ pub fn prepare_builtin_guests(
 /// Prepares the host root, loads the configured guest catalog, and runs startup.
 ///
 /// Call from the platform application entry after the runtime initializes the
-/// host filesystem with deferred root selection. Retain `backend` afterwards
-/// to dispatch management operations and observe the guests.
+/// host filesystem. A backend failure may occur after root selection and catalog
+/// installation. Retain `backend` to inspect the result and issue lifecycle
+/// requests without repeating catalog installation.
 #[cfg(target_env = "musl")]
-pub fn boot_guests(backend: &impl GuestBackend) -> GuestResult<()> {
+pub fn boot_guests(backend: &(impl GuestBackend + ?Sized)) -> GuestResult<()> {
     crate::builtin::prepare_root()?;
     let catalog = crate::builtin::load_catalog(&ax_fs_ng::current_fs_context().lock())?;
     let selection = prepare_builtin_guests(backend, catalog, ax_plat::boot::bootargs())?;

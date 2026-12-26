@@ -75,7 +75,10 @@ pub unsafe fn set_run_on_cpu_sync(run_on_cpu_sync: RunOnCpuSync) {
         installed = true;
         run_on_cpu_sync
     });
-    assert!(installed, "the IRQ cross-CPU call provider was already installed");
+    assert!(
+        installed,
+        "the IRQ cross-CPU call provider was already installed"
+    );
 }
 
 /// Runs a raw thunk synchronously on the requested CPU.
@@ -399,7 +402,10 @@ fn dispatch_current(
         ax_percpu::with_cpu_pin(|pin| {
             let cpu = CpuId(ax_percpu::current_cpu_index(pin).as_usize());
             if let Some(expected_cpu) = expected_cpu {
-                assert_eq!(cpu, expected_cpu, "IRQ dispatch CPU must match the current CPU-local owner");
+                assert_eq!(
+                    cpu, expected_cpu,
+                    "IRQ dispatch CPU must match the current CPU-local owner"
+                );
             }
             dispatch_with_controller_ack(acknowledge_controller, || {
                 IRQ_CONTEXT_DEPTH.with_current(pin, |depth| {
