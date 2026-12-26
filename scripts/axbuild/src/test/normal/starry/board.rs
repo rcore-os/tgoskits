@@ -36,6 +36,7 @@ pub(crate) fn collect_board_test_groups(
 ) -> anyhow::Result<Vec<StarryBoardTestGroup>> {
     let mut groups = Vec::new();
     for info in board_test::discover_board_case_build_infos(test_suite_dir, "Starry")? {
+        info.validate_board_selector(test_suite_dir)?;
         let build_input = crate::build::load_config_input::<crate::starry::config::StarryConfig>(
             _workspace_root,
             Some(&info.build_config_path),

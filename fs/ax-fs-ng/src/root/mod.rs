@@ -982,12 +982,12 @@ mod tests {
         }
     }
 
-    use core::{any::Any, time::Duration};
+    use core::any::Any;
 
     use axfs_ng_vfs::{
-        DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, FileNode, Filesystem, FilesystemOps,
-        Metadata, MetadataUpdate, NodeFlags, NodeOps, Reference, RegularFileOps, StatFs, VfsResult,
-        WeakDirEntry,
+        DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, FileNode, FileTime, Filesystem,
+        FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, Reference, RegularFileOps,
+        StatFs, VfsResult, WeakDirEntry,
     };
     use rdif_block::DeviceInfo;
 
@@ -1191,9 +1191,9 @@ mod tests {
                 block_size: 0,
                 blocks: 0,
                 rdev: DeviceId::default(),
-                atime: Duration::ZERO,
-                mtime: Duration::ZERO,
-                ctime: Duration::ZERO,
+                atime: FileTime::ZERO,
+                mtime: FileTime::ZERO,
+                ctime: FileTime::ZERO,
             })
         }
 
@@ -1292,9 +1292,9 @@ mod tests {
                 block_size: 0,
                 blocks: 0,
                 rdev: DeviceId::default(),
-                atime: Duration::ZERO,
-                mtime: Duration::ZERO,
-                ctime: Duration::ZERO,
+                atime: FileTime::ZERO,
+                mtime: FileTime::ZERO,
+                ctime: FileTime::ZERO,
             })
         }
 

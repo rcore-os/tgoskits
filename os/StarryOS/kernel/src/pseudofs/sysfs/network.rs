@@ -1,12 +1,11 @@
 //! Read-only sysfs projection of the live interfaces in the mounted network view.
 
 use alloc::{borrow::Cow, boxed::Box, format, string::String, sync::Arc};
-use core::time::Duration;
 
 use ax_memory_addr::PAGE_SIZE_4K;
 use ax_net::{InterfaceFlags, InterfaceId, InterfaceInfo, InterfaceKind};
 use axfs_ng_vfs::{
-    DirEntry, NamespaceAccess, NodePermission, VfsError, VfsResult,
+    DirEntry, FileTime, NamespaceAccess, NodePermission, VfsError, VfsResult,
     tree::{RwFile, SimpleFileOperation},
 };
 
@@ -218,9 +217,9 @@ impl Attribute {
             NodePermission::from_bits_truncate(mode),
             0,
             0,
-            Duration::ZERO,
-            Duration::ZERO,
-            Duration::ZERO,
+            FileTime::ZERO,
+            FileTime::ZERO,
+            FileTime::ZERO,
         );
         file.set_fixed_size(PAGE_SIZE_4K as u64);
         file

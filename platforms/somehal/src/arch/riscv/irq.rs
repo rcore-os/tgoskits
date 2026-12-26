@@ -1,4 +1,7 @@
 //! RISC-V trap transactions, local IRQ inputs, and SBI IPI delivery.
+#[cfg(target_arch = "riscv64")]
+use core::num::NonZeroU32;
+
 use ax_lazyinit::OnceLock;
 use rdrive::probe::OnProbeError;
 use riscv::register::{sie, sip};
@@ -16,7 +19,7 @@ use crate::{
 };
 
 pub(super) enum ExternalIrqBackend {
-    Plic(RiscvPlicIrqHandler),
+    Plic(&'static RiscvPlicIrqHandler),
     #[cfg(target_arch = "riscv64")]
     AplicImsic(&'static AplicController),
 }
@@ -52,6 +55,23 @@ enum Completion {
     Aplic(super::aia::AplicClaim),
 }
 
+/// Controller-specific completion owned exclusively by SomeHAL.
+#[cfg(target_arch = "riscv64")]
+#[derive(Debug)]
+pub(crate) enum ExternalIrqClaim {
+    Plic { context: usize, source: NonZeroU32 },
+    Aplic { source: NonZeroU32 },
+}
+
+#[cfg(target_arch = "riscv64")]
+impl ExternalIrqClaim {
+    pub(crate) const fn source(&self) -> u32 {
+        match self {
+            Self::Plic { source, .. } | Self::Aplic { source } => source.get(),
+        }
+    }
+}
+
 pub struct ActiveIrq {
     id: IrqId,
     completion: Completion,
@@ -62,12 +82,21 @@ impl ActiveIrq {
         self.id
     }
 
-    pub(super) fn take_plic_claim(&mut self) -> Option<super::plic::PlicClaim> {
-        let Completion::Plic(claim) = self.completion else {
-            return None;
+    #[cfg(target_arch = "riscv64")]
+    pub(super) fn take_external_claim(&mut self) -> Option<crate::irq::RiscvExternalIrqClaim> {
+        let claim = match &self.completion {
+            Completion::Plic(claim) if claim.guest_owned => {
+                let (context, source) = (*claim).into_parts();
+                ExternalIrqClaim::Plic { context, source }
+            }
+            #[cfg(target_arch = "riscv64")]
+            Completion::Aplic(claim) => ExternalIrqClaim::Aplic {
+                source: claim.defer()?,
+            },
+            _ => return None,
         };
         self.completion = Completion::None;
-        Some(claim)
+        Some(crate::irq::RiscvExternalIrqClaim::new(claim))
     }
 }
 

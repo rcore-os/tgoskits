@@ -1,4 +1,7 @@
 //! Block group descriptor definition and descriptor-local helpers.
+#[cfg(feature = "verus")]
+use vstd::prelude::*;
+
 use crate::{
     checksum::{ext4_block_bitmap_csum32, ext4_group_desc_csum16_zeroed, ext4_inode_bitmap_csum32},
     crc32c::crc32c::ext4_superblock_has_metadata_csum,
@@ -8,6 +11,7 @@ use crate::{
 
 /// On-disk ext4 block group descriptor.
 #[repr(C)]
+#[cfg_attr(feature = "verus", verus_verify)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Ext4GroupDesc {
     /// Low 32 bits of the block-bitmap block number.
@@ -60,10 +64,12 @@ pub struct Ext4GroupDesc {
 
 impl Ext4GroupDesc {
     /// Legacy ext2/ext3-compatible descriptor size.
-    pub const GOOD_OLD_DESC_SIZE: usize = 32;
+    #[cfg_attr(feature = "verus", verus_verify)]
+    pub const GOOD_OLD_DESC_SIZE: usize = crate::config::GROUP_DESC_SIZE_OLD as usize;
 
     /// 64-bit ext4 descriptor size.
-    pub const EXT4_DESC_SIZE_64BIT: usize = 64;
+    #[cfg_attr(feature = "verus", verus_verify)]
+    pub const EXT4_DESC_SIZE_64BIT: usize = crate::config::GROUP_DESC_SIZE as usize;
 
     /// Inode table and inode bitmap are uninitialized.
     pub const EXT4_BG_INODE_UNINIT: u16 = 0x0001;
@@ -178,6 +184,14 @@ impl Ext4GroupDesc {
     }
 
     /// Returns the 32-bit free block count.
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret =>
+            ensures
+                ret == ((self.bg_free_blocks_count_hi as u32) << 16
+                    | self.bg_free_blocks_count_lo as u32)
+        )
+    )]
     pub fn free_blocks_count(&self) -> u32 {
         (self.bg_free_blocks_count_hi as u32) << 16 | self.bg_free_blocks_count_lo as u32
     }

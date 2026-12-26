@@ -328,6 +328,133 @@ fn hardlink_metadata_updates_remain_visible_without_global_lock_after_unlink() {
     }
 }
 
+#[test]
+fn hardlink_aliases_share_inode_lock_mutual_exclusion() {
+    use std::sync::mpsc;
+
+    let (_, root, _) = super::sync_policy::background_mount();
+    let input = root
+        .create(
+            "input",
+            CreateSpec::Regular,
+            CreateAttr::new(NodePermission::default(), 0, 0),
+        )
+        .unwrap();
+    let alias = root.link("alias", &input).unwrap();
+    let other = root
+        .create(
+            "other",
+            CreateSpec::Regular,
+            CreateAttr::new(NodePermission::default(), 0, 0),
+        )
+        .unwrap();
+
+    // Hard-link aliases share one canonical inode-owned lock; distinct inodes do not.
+    let input_lock = input
+        .entry()
+        .as_file()
+        .unwrap()
+        .inner()
+        .metadata_lock()
+        .unwrap();
+    let alias_lock = alias
+        .entry()
+        .as_file()
+        .unwrap()
+        .inner()
+        .metadata_lock()
+        .unwrap();
+    let other_lock = other
+        .entry()
+        .as_file()
+        .unwrap()
+        .inner()
+        .metadata_lock()
+        .unwrap();
+    assert!(core::ptr::eq(input_lock, alias_lock));
+    assert!(!core::ptr::eq(input_lock, other_lock));
+    *input.entry().user_data() = axfs_ng_vfs::TypeMap::new();
+    assert!(core::ptr::eq(
+        input
+            .entry()
+            .as_file()
+            .unwrap()
+            .inner()
+            .metadata_lock()
+            .unwrap(),
+        alias
+            .entry()
+            .as_file()
+            .unwrap()
+            .inner()
+            .metadata_lock()
+            .unwrap(),
+    ));
+
+    std::thread::scope(|scope| {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let input_ref = &input;
+
+        let holder = scope.spawn(move || {
+            input_ref
+                .with_metadata_transaction(|tx| -> VfsResult<()> {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    tx.update(MetadataUpdate {
+                        mode: Some(NodePermission::from_bits_truncate(0o640)),
+                        ..Default::default()
+                    })
+                })
+                .unwrap();
+        });
+
+        entered_rx.recv().unwrap();
+
+        // A distinct inode transaction must not be blocked by `input`.
+        other
+            .with_metadata_transaction(|tx| -> VfsResult<()> {
+                tx.update(MetadataUpdate {
+                    mode: Some(NodePermission::from_bits_truncate(0o600)),
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+        assert_eq!(other.metadata().unwrap().mode.bits(), 0o600);
+
+        // `alias` serializes behind `input` and observes the committed mode.
+        let alias_ref = &alias;
+        let waiter = scope.spawn(move || {
+            alias_ref
+                .with_metadata_transaction(|tx| -> VfsResult<()> {
+                    assert_eq!(tx.metadata()?.mode.bits(), 0o640);
+                    tx.update(MetadataUpdate {
+                        mode: Some(NodePermission::from_bits_truncate(0o644)),
+                        ..Default::default()
+                    })
+                })
+                .unwrap();
+        });
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        waiter.join().unwrap();
+    });
+    assert_eq!(input.metadata().unwrap().mode.bits(), 0o644);
+
+    // Error exit releases the lock cleanly.
+    assert_eq!(
+        input.with_metadata_transaction(|_| -> VfsResult<()> { Err(VfsError::PermissionDenied) }),
+        Err(VfsError::PermissionDenied)
+    );
+    assert_eq!(
+        alias
+            .with_metadata_transaction(|tx| -> VfsResult<u16> { Ok(tx.metadata()?.mode.bits()) })
+            .unwrap(),
+        0o644
+    );
+}
+
 #[cfg(feature = "vfs")]
 #[test]
 fn scoped_create_follows_the_retained_ordinary_ext4_link() {

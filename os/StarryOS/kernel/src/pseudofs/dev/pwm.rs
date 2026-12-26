@@ -1,8 +1,7 @@
 use alloc::{borrow::Cow, boxed::Box, format, sync::Arc, vec::Vec};
-use core::time::Duration;
 
 use ax_lazyinit::LazyLock;
-use axfs_ng_vfs::{DirEntry, NamespaceAccess, NodePermission, VfsError, VfsResult};
+use axfs_ng_vfs::{DirEntry, FileTime, NamespaceAccess, NodePermission, VfsError, VfsResult};
 use rdif_pwm::{Pwm, PwmError, PwmPolarity, PwmState};
 
 use crate::{
@@ -203,9 +202,9 @@ impl SimpleDirOps for PwmChipDir {
                     NodePermission::from_bits_truncate(0o444),
                     0,
                     0,
-                    Duration::ZERO,
-                    Duration::ZERO,
-                    Duration::ZERO,
+                    FileTime::ZERO,
+                    FileTime::ZERO,
+                    FileTime::ZERO,
                 );
                 Ok(file.into())
             }

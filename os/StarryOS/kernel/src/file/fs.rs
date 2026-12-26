@@ -758,9 +758,7 @@ impl Pollable for Directory {
 }
 #[cfg(all(test, not(axtest)))]
 fn metadata_to_kstat_conversion_rules_hold_for_test() -> bool {
-    use core::time::Duration;
-
-    use axfs_ng_vfs::{DeviceId, Metadata};
+    use axfs_ng_vfs::{DeviceId, FileTime, Metadata};
 
     // Create a Metadata with known values.
     let meta = Metadata {
@@ -775,9 +773,9 @@ fn metadata_to_kstat_conversion_rules_hold_for_test() -> bool {
         block_size: 512,
         blocks: 8,
         rdev: DeviceId::default(),
-        atime: Duration::from_secs(1000),
-        mtime: Duration::from_millis(2000500),
-        ctime: Duration::from_nanos(3000999999000),
+        atime: FileTime::from_secs(1000),
+        mtime: FileTime::new(2000, 500_000_000).unwrap(),
+        ctime: FileTime::new(-1, 999_000_000).unwrap(),
     };
 
     let kstat = metadata_to_kstat(&meta);
@@ -791,6 +789,7 @@ fn metadata_to_kstat_conversion_rules_hold_for_test() -> bool {
         && kstat.size == 4096
         && kstat.blksize == 512
         && kstat.blocks == 8
+        && kstat.ctime == FileTime::new(-1, 999_000_000).unwrap()
         // mode should have type bits (S_IFREG=0100000) OR'd with 0644.
         && (kstat.mode >> 12) == (axfs_ng_vfs::NodeType::RegularFile as u32)
 }

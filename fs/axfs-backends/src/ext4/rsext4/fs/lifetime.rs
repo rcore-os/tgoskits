@@ -2,10 +2,13 @@
 
 use alloc::sync::Arc;
 
-use axfs_ng_vfs::VfsResult;
+use axfs_ng_vfs::{InodeLock, VfsResult};
 use rsext4::InodeNumber;
 
-use super::{AccessGate, Ext4Filesystem, Ext4State, into_vfs_err, namespace::NamespaceChange};
+use super::{
+    AccessGate, Ext4Filesystem, Ext4State, InodeAccessState, into_vfs_err,
+    namespace::NamespaceChange,
+};
 
 /// A registered reference to one allocated inode on one mount. This owner can
 /// exist before its VFS wrapper: an independent metadata read must not rely on
@@ -16,7 +19,7 @@ use super::{AccessGate, Ext4Filesystem, Ext4State, into_vfs_err, namespace::Name
 pub(crate) struct InodeLifetime {
     filesystem: Arc<Ext4Filesystem>,
     number: InodeNumber,
-    access: Arc<AccessGate>,
+    access: Arc<InodeAccessState>,
 }
 
 /// An authoritative namespace result with an already retained allocation.
@@ -46,7 +49,7 @@ impl Ext4State {
         filesystem: &Arc<Ext4Filesystem>,
         number: InodeNumber,
     ) -> InodeLifetime {
-        let access = filesystem.inode_access(number);
+        let access = filesystem.inode_access_state(number);
         self.lifetimes.inc_ref(number);
         InodeLifetime {
             filesystem: filesystem.clone(),
@@ -147,7 +150,11 @@ impl InodeLifetime {
     }
 
     pub(crate) fn content_access(&self) -> &Arc<AccessGate> {
-        &self.access
+        &self.access.content
+    }
+
+    pub(crate) fn mutation_lock(&self) -> &InodeLock {
+        &self.access.mutation
     }
 }
 

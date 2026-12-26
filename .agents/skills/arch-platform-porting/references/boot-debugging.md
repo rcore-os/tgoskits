@@ -582,52 +582,19 @@ IMSIC 文件，再打开外部中断输入。中断入口按已选后端完成�
 
 ### StarryOS 原生启动
 
-`test-suit/starryos/board/bananapi-k3/boot/board-bananapi-k3.toml` 使用
-`target/axbuild/board-assets/bananapi-k3` 下的两个本地输入：
+`test-suit/starryos/board/bananapi-k3/boot/board-bananapi-k3.toml` 省略 `dtb_file`，由
+`ostool-server` 提供租用板卡的设备树。服务端的 BPI-SM10 设备树应保留 16 核拓扑，
+UART0 节点 `/soc/serial@d4017000` 的 `interrupts = <42 4>`（电平高），
+`interrupt-parent` 指向 `0xe0804000` 的监管者 APLIC。
 
-- `board.dtb` 来自板卡实际使用的 BPI-SM10 设备树。监管者 APLIC 位于
-  `0xe0804000`。确认 UART0 节点 `/soc/serial@d4017000` 具有
-  `interrupts = <42 4>`（电平高）和指向该 APLIC 的 `interrupt-parent`。
-  若原树缺少这两个属性，在副本补上，保持原树中的控制器 phandle 和 CPU 拓扑。
-- `root.cpio.gz` 是从 FIT 装载的 RISC-V 内存根文件系统。归档提供
-  `/bin/busybox`，`/init` 启动提示符为 `starry-bpi> ` 的交互 shell。
-
-从仓库根目录运行下列命令。`K3_DTB` 指向从该板固件获得的设备树，
-`K3_BUSYBOX` 指向包含 `sh`、`uname` 和 `cat` 的静态链接 RISC-V BusyBox。
-板测还通过 BusyBox 的 `awk` 从 `/sys/kernel/debug/serial_irq` 读取串口 RX 中断计数。
-这里用 `fdtget` 核对控制器的中断单元数量，再由 `fdtput` 更新设备树副本。
+从仓库根目录拉取 RISC-V BusyBox 内存根。显式指定解压目录以匹配用例的
+`initramfs` 路径，切换 Cargo 构建目录后仍可复用。FIT 通过 `rdinit=/init`
+进入交互 shell。BusyBox 的 `/init` 会重新挂载 sysfs，遮住内核预先挂载的 debugfs。
+若 `/sys/kernel/debug/serial_irq` 不可读，测例会先挂载 debugfs，再用
+`/bin/busybox awk` 核对四次短输入前后的串口接收中断计数。
 
 ```bash
-assets="$PWD/target/axbuild/board-assets/bananapi-k3"
-uart=/soc/serial@d4017000
-aplic=/soc/interrupt-controller@e0804000
-test "$(fdtget -t u "$K3_DTB" "$aplic" '#interrupt-cells')" = 2
-phandle=$(fdtget -t x "$K3_DTB" "$aplic" phandle)
-mkdir -p "$assets"
-cp "$K3_DTB" "$assets/board.dtb"
-fdtput -t x "$assets/board.dtb" "$uart" interrupt-parent "$phandle"
-fdtput -t x "$assets/board.dtb" "$uart" interrupts 2a 4
-
-root=$(mktemp -d)
-mkdir -p "$root/bin" "$root/dev" "$root/proc" "$root/sys" "$root/tmp"
-install -m 755 "$K3_BUSYBOX" "$root/bin/busybox"
-ln -s busybox "$root/bin/sh"
-cat > "$root/init" <<'EOF'
-#!/bin/sh
-export PATH=/bin
-export PS1='starry-bpi> '
-exec /bin/sh -i
-EOF
-chmod 755 "$root/init"
-(cd "$root" && find . -print0 | cpio --null -o -H newc --owner=0:0) |
-    gzip -n > "$assets/root.cpio.gz"
-rm -r "$root"
-```
-
-StarryOS 在启动用户程序前挂载 `/proc` 和 `/sys`。上述 `init` 只负责进入
-交互 shell。
-
-```bash
+cargo xtask image pull initramfs-riscv64-busybox.cpio.gz --extract-dir target/axbuild/images
 cargo xtask starry test board --board bananapi-k3 --list
 cargo xtask starry test board --board bananapi-k3 --server <板卡服务地址> --port <端口>
 ```
@@ -1097,7 +1064,9 @@ OUT2 与所需 IER 来源，不能为此调用完整 startup 或重设波特率�
   排空并屏蔽串口，最后关闭本核 IRQ、抢占和 clockevent。VirtIO 网卡必须完成
   状态零的 reset 读回；仅关闭 socket、屏蔽中断或隔离旧 backing 都不能证明目标
   可重用原堆。任一步失败或目标返回都复位，不恢复已经退出的运行时。
-  `runtime_handoff_devices_stopped` 是设备停稳后的同步控制台记录，真实目标的
+  `runtime_handoff_devices_stopped` 在块设备、网络和非控制台串口停运后同步写出，
+  此时控制台仍需工作线程和中断完成排空。若出现 `runtime_handoff_failed`，按后面的
+  阶段和错误定位；只有停运标记不能证明目标已接管。真实目标的
   cmdline/initramfs 与执行输出仍是必需后置条件。
   封存被拒输出 `efi_handoff_seal_failed`，目标返回非 SUCCESS 输出
   `efi_handoff_entry_failed`，协作目标成功返回输出 `efi_handoff_entry_returned: SUCCESS`。

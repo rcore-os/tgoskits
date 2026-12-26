@@ -101,7 +101,7 @@ impl TunShared {
             rx: TunQueue::new(),
             tx: TunQueue::new(),
             readers: Arc::new(PollSet::new()),
-            attach: RawSpinLock::new(AttachState::Free),
+            attach: RawSpinLock::new_initialized(AttachState::Free),
             persist: AtomicBool::new(false),
             up: AtomicBool::new(false),
             frame_limit: AtomicUsize::new(STANDARD_MTU + header_len),

@@ -41,29 +41,35 @@ pub unsafe fn enter(enter: impl FnOnce(ax_hal::boot::ExecutionSnapshot)) -> ! {
         reset_with_error("unsupported runtime handoff configuration");
     }
 
+    // ArceOS owns the mounts and must finish writeback while block I/O works.
     #[cfg(feature = "fs")]
-    {
-        if let Err(error) = ax_fs_ng::shutdown_filesystems() {
-            reset_with_error(error);
-        }
-        if let Err(error) = ax_block::block::runtime::release_block_irqs_for_passthrough() {
-            reset_with_error(error);
-        }
+    if let Err(error) = ax_fs_ng::shutdown_filesystems() {
+        reset_with_error(format_args!("filesystem: {error}"));
+    }
+
+    // SAFETY: the configuration check excludes other CPUs and unsupported
+    // devices. The application has stopped its producers and owns the target
+    // under the entry contract above; filesystem shutdown is complete.
+    unsafe { enter_terminal(|| enter(active_execution())) }
+}
+
+/// Quiesces devices and transfers control once. No failure after this point
+/// can return to the caller.
+///
+/// # Safety
+/// The caller must admit only a single CPU and devices covered by this
+/// shutdown sequence. It must finish its filesystem policy and exclude new
+/// work from application or user tasks throughout shutdown. IRQs and kernel
+/// workers must remain available to drain outstanding device work. The target
+/// and callback must satisfy the execution and return requirements of [`enter`].
+unsafe fn enter_terminal(enter: impl FnOnce()) -> ! {
+    #[cfg(feature = "fs")]
+    if let Err(error) = ax_block::block::runtime::release_block_irqs_for_passthrough() {
+        reset_with_error(format_args!("block: {error}"));
     }
     #[cfg(feature = "net")]
     if let Err(error) = ax_net::shutdown_network() {
-        reset_with_error(error);
-    }
-
-    // Use the output transaction rather than enqueueing a log record which
-    // could still be awaiting extraction when serial ownership is stopped.
-    if let Ok(output) = crate::console::output() {
-        if let Err(error) = output.write_text_all(b"runtime_handoff_devices_stopped\n") {
-            reset_with_error(error);
-        }
-        if let Err(error) = output.drain() {
-            reset_with_error(error);
-        }
+        reset_with_error(format_args!("network: {error}"));
     }
     let console = crate::serial::active_console();
     for runtime in crate::serial::runtimes() {
@@ -71,7 +77,18 @@ pub unsafe fn enter(enter: impl FnOnce(ax_hal::boot::ExecutionSnapshot)) -> ! {
             continue;
         }
         if let Err(error) = runtime.shutdown() {
-            reset_with_error(error);
+            reset_with_error(format_args!("serial: {error}"));
+        }
+    }
+
+    // Report success only after every non-console serial worker has stopped.
+    // The console still needs its worker and IRQs to flush the final output.
+    if let Ok(output) = crate::console::output() {
+        if let Err(error) = output.write_text_all(b"runtime_handoff_devices_stopped\n") {
+            reset_with_error(format_args!("console write: {error}"));
+        }
+        if let Err(error) = output.drain() {
+            reset_with_error(format_args!("console drain: {error}"));
         }
     }
 
@@ -87,6 +104,11 @@ pub unsafe fn enter(enter: impl FnOnce(ax_hal::boot::ExecutionSnapshot)) -> ! {
         console.fail_console_closed();
     }
     crate::clock_event_runtime::take_current_clock_event_offline();
+    enter();
+    crate::hal::power::system_reset()
+}
+
+fn active_execution() -> ax_hal::boot::ExecutionSnapshot {
     let mut context = ax_hal::boot::ExecutionSnapshot::new();
     if let Err(error) = crate::thread::snapshot_current_execution(&mut context) {
         reset_with_error(error);
@@ -101,8 +123,7 @@ pub unsafe fn enter(enter: impl FnOnce(ax_hal::boot::ExecutionSnapshot)) -> ! {
         Ok(Ok(())) => {}
         _ => reset_with_error("cannot snapshot active table frames"),
     }
-    enter(context);
-    crate::hal::power::system_reset()
+    context
 }
 
 fn reset_with_error(error: impl core::fmt::Display) -> ! {

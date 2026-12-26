@@ -19,6 +19,8 @@ fn workspace_root_from(cwd: &std::path::Path) -> Option<std::path::PathBuf> {
 
 #[cfg(any(windows, unix))]
 mod studio;
+#[cfg(any(windows, unix))]
+mod verify;
 
 #[cfg(any(windows, unix))]
 #[tokio::main]
@@ -57,6 +59,12 @@ async fn main() -> anyhow::Result<()> {
     let Some(command) = args.next() else {
         return axbuild::run().await;
     };
+    #[cfg(any(windows, unix))]
+    if command.to_str() == Some("verify") {
+        let cwd = std::env::current_dir()?;
+        let root = workspace_root_from(&cwd).unwrap_or(cwd);
+        return verify::run(&root, &args.collect::<Vec<_>>());
+    }
     if command != "hardware" && command != "studio" && command != "experiment" {
         return axbuild::run().await;
     }

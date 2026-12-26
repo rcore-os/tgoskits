@@ -19,6 +19,8 @@ on:
       - ".github/actions/ci-result/**"
       - ".github/ci/**"
       - ".github/workflows/container-publish.yml"
+      - ".github/workflows/container-prepare.yml"
+      - ".github/actions/load-container/**"
       - ".github/workflows/ci.yml"
       - ".github/workflows/reusable-check-matrix.yml"
       - ".github/workflows/starry-apps.yml"
@@ -61,15 +63,12 @@ env:
   CARGO_TERM_COLOR: always
   CI_INCREMENTAL_FETCH_DEPTH: '50'
 
+# PR refs are refs/pull/<number>/merge for both local and fork PRs.
+# Keep the existing main/dev groups shared by pushes and manual runs.
 concurrency:
-  group: >-
-    ${{
-      github.event_name != 'pull_request'
-      && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
-      && format('ci-{0}-{1}', github.workflow, github.ref)
-      || format('ci-{0}-{1}', github.workflow, github.run_id)
-    }}
-  queue: max
+  group: ci-${{ github.workflow }}-${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && github.ref || format('{0}-{1}', github.event_name, github.ref) }}
+  queue: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && 'max' || 'single' }}
+  cancel-in-progress: ${{ !(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') }}
 
 jobs:
   plan_ci:
@@ -80,7 +79,7 @@ jobs:
       github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     permissions:
-      actions: write
+      actions: read
       contents: read
       pull-requests: read
     outputs:
@@ -88,6 +87,7 @@ jobs:
       since_ref: ${{ steps.since.outputs.since_ref }}
       save_cache: ${{ steps.since.outputs.save_cache }}
       workspace_packages: ${{ steps.matrix.outputs.workspace_packages }}
+      images: ${{ steps.images.outputs.images }}
       static_matrix: ${{ steps.matrix.outputs.static_matrix }}
       static_required: ${{ steps.matrix.outputs.static_required }}
       workspace_matrix: ${{ steps.matrix.outputs.workspace_matrix }}
@@ -181,6 +181,7 @@ jobs:
                         --jq '.jobs[] | select(
                           .name != "Plan CI"
                           and .name != "CI Configuration"
+                          and (.name | startswith("Images / ") | not)
                           and .conclusion != "skipped"
                           and .conclusion != "cancelled"
                         ) | .id' 2>&1
@@ -222,86 +223,6 @@ jobs:
           fi
           echo "should_run=${should_run}" >> "$GITHUB_OUTPUT"
 
-      - name: Cancel older queued or running runs
-        if: >-
-          (github.event_name == 'pull_request' &&
-           github.event.pull_request.head.repo.full_name == github.repository) ||
-          (github.event_name != 'pull_request' &&
-           github.ref != 'refs/heads/main' && github.ref != 'refs/heads/dev')
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CURRENT_RUN_NUMBER: ${{ github.run_number }}
-          EVENT_NAME: ${{ github.event_name }}
-          PR_HEAD_REF: ${{ github.event.pull_request.head.ref || '' }}
-          PR_HEAD_REPOSITORY_ID: ${{ github.event.pull_request.head.repo.id || '' }}
-          REF_NAME: ${{ github.ref_name }}
-          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
-        run: |
-          set -uo pipefail
-
-          statuses=(queued in_progress waiting requested)
-
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            selector='select(
-              .run_number < (env.CURRENT_RUN_NUMBER | tonumber)
-              and .event == "pull_request"
-              and (
-                any(.pull_requests[]?; .number == (env.PR_NUMBER | tonumber))
-                or (
-                  (.pull_requests | length) == 0
-                  and env.PR_HEAD_REF != ""
-                  and env.PR_HEAD_REPOSITORY_ID != ""
-                  and .head_branch == env.PR_HEAD_REF
-                  and .head_repository.id == (env.PR_HEAD_REPOSITORY_ID | tonumber)
-                )
-              )
-            )'
-          else
-            selector='select(
-              .run_number < (env.CURRENT_RUN_NUMBER | tonumber)
-              and .head_branch == env.REF_NAME
-              and .event == env.EVENT_NAME
-            )'
-          fi
-
-          for status in "${statuses[@]}"; do
-            if ! runs="$(
-              gh api \
-                --paginate \
-                "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?status=${status}&per_page=100" \
-                --jq ".workflow_runs[] | ${selector} | [.id, .run_number, .html_url] | @tsv" 2>&1
-            )"; then
-              echo "::warning::Failed to query stale CI runs with status '${status}': ${runs}"
-              continue
-            fi
-
-            while IFS=$'\t' read -r run_id run_number run_url; do
-              if [ -z "$run_id" ]; then
-                continue
-              fi
-              if ! gh api \
-                --method POST \
-                "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/cancel" >/dev/null; then
-                echo "::warning::Failed to cancel stale CI run #${run_number}: ${run_url}"
-              fi
-              sleep 2
-              if ! run_status="$(
-                gh api \
-                  --method GET \
-                  "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}" \
-                  --jq '.status' 2>&1
-              )"; then
-                echo "::warning::Failed to recheck stale CI run #${run_number}: ${run_status}"
-                continue
-              fi
-              if [ "$run_status" != "completed" ] && ! gh api \
-                --method POST \
-                "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/force-cancel" >/dev/null; then
-                echo "::warning::Failed to force-cancel stale CI run #${run_number}: ${run_url}"
-              fi
-            done <<< "$runs"
-          done
-
       - name: Checkout code
         if: steps.route.outputs.should_run == 'true'
         uses: actions/checkout@v6
@@ -335,6 +256,145 @@ jobs:
           head-repository: ${{ github.event.pull_request.head.repo.full_name || '' }}
           base-ref: ${{ github.base_ref }}
           since-ref: ${{ steps.since.outputs.since_ref }}
+
+      - name: Resolve pinned images
+        id: images
+        if: steps.route.outputs.should_run == 'true'
+        run: python3 scripts/test/ci_images.py >> "$GITHUB_OUTPUT"
+
+  publish_base:
+    name: Images / publish / base
+    needs: plan_ci
+    if: >-
+      !cancelled() && needs.plan_ci.result == 'success' && needs.plan_ci.outputs.should_run == 'true' &&
+      (github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main')) &&
+      contains(fromJSON(needs.plan_ci.outputs.images).missing, 'base')
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/container-prepare.yml
+    with:
+      group: base
+      images: ${{ needs.plan_ci.outputs.images }}
+      publish: true
+
+  prepare_base:
+    name: Images / prepare / base
+    needs: plan_ci
+    if: >-
+      !cancelled() && needs.plan_ci.result == 'success' && needs.plan_ci.outputs.should_run == 'true' &&
+      !(github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main')) &&
+      contains(fromJSON(needs.plan_ci.outputs.images).missing, 'base')
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/container-prepare.yml
+    with:
+      group: base
+      images: ${{ needs.plan_ci.outputs.images }}
+      publish: false
+
+  publish_starry:
+    name: Images / publish / starry
+    needs: [plan_ci, publish_base, prepare_base]
+    if: >-
+      !cancelled() && needs.plan_ci.result == 'success' && needs.plan_ci.outputs.should_run == 'true' &&
+      needs.publish_base.result != 'failure' && needs.prepare_base.result != 'failure' &&
+      (github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main')) &&
+      fromJSON(needs.plan_ci.outputs.images).starry[0] != null
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/container-prepare.yml
+    with:
+      group: starry
+      images: ${{ needs.plan_ci.outputs.images }}
+      publish: true
+
+  prepare_starry:
+    name: Images / prepare / starry
+    needs: [plan_ci, publish_base, prepare_base]
+    if: >-
+      !cancelled() && needs.plan_ci.result == 'success' && needs.plan_ci.outputs.should_run == 'true' &&
+      needs.publish_base.result != 'failure' && needs.prepare_base.result != 'failure' &&
+      !(github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main')) &&
+      fromJSON(needs.plan_ci.outputs.images).starry[0] != null
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/container-prepare.yml
+    with:
+      group: starry
+      images: ${{ needs.plan_ci.outputs.images }}
+      publish: false
+
+  publish_axvisor_lvz:
+    name: Images / publish / axvisor-lvz
+    needs: [plan_ci, publish_base, prepare_base]
+    if: >-
+      !cancelled() && needs.plan_ci.result == 'success' && needs.plan_ci.outputs.should_run == 'true' &&
+      needs.publish_base.result != 'failure' && needs.prepare_base.result != 'failure' &&
+      (github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main')) &&
+      contains(fromJSON(needs.plan_ci.outputs.images).missing, 'axvisor-lvz')
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/container-prepare.yml
+    with:
+      group: axvisor-lvz
+      images: ${{ needs.plan_ci.outputs.images }}
+      publish: true
+
+  prepare_axvisor_lvz:
+    name: Images / prepare / axvisor-lvz
+    needs: [plan_ci, publish_base, prepare_base]
+    if: >-
+      !cancelled() && needs.plan_ci.result == 'success' && needs.plan_ci.outputs.should_run == 'true' &&
+      needs.publish_base.result != 'failure' && needs.prepare_base.result != 'failure' &&
+      !(github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main')) &&
+      contains(fromJSON(needs.plan_ci.outputs.images).missing, 'axvisor-lvz')
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/container-prepare.yml
+    with:
+      group: axvisor-lvz
+      images: ${{ needs.plan_ci.outputs.images }}
+      publish: false
+
+  publish_formal_verification:
+    name: Images / publish / formal-verification
+    needs: [plan_ci, publish_base, prepare_base]
+    if: >-
+      !cancelled() && needs.plan_ci.result == 'success' && needs.plan_ci.outputs.should_run == 'true' &&
+      needs.publish_base.result != 'failure' && needs.prepare_base.result != 'failure' &&
+      (github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main')) &&
+      contains(fromJSON(needs.plan_ci.outputs.images).missing, 'formal-verification')
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/container-prepare.yml
+    with:
+      group: formal-verification
+      images: ${{ needs.plan_ci.outputs.images }}
+      publish: true
+
+  prepare_formal_verification:
+    name: Images / prepare / formal-verification
+    needs: [plan_ci, publish_base, prepare_base]
+    if: >-
+      !cancelled() && needs.plan_ci.result == 'success' && needs.plan_ci.outputs.should_run == 'true' &&
+      needs.publish_base.result != 'failure' && needs.prepare_base.result != 'failure' &&
+      !(github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main')) &&
+      contains(fromJSON(needs.plan_ci.outputs.images).missing, 'formal-verification')
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/container-prepare.yml
+    with:
+      group: formal-verification
+      images: ${{ needs.plan_ci.outputs.images }}
+      publish: false
 
   ci_configuration:
     name: CI Configuration
@@ -387,12 +447,15 @@ jobs:
 
   static_checks:
     name: Preflight
-    needs: plan_ci
+    needs: [plan_ci, publish_base, prepare_base]
     if: >-
+      !cancelled() && needs.plan_ci.result == 'success' &&
+      needs.publish_base.result != 'failure' && needs.prepare_base.result != 'failure' &&
       needs.plan_ci.outputs.should_run == 'true' &&
       needs.plan_ci.outputs.static_required == 'true'
     uses: ./.github/workflows/reusable-check-matrix.yml
     with:
+      images: ${{ needs.plan_ci.outputs.images }}
       matrix_json: ${{ needs.plan_ci.outputs.static_matrix }}
       fail_fast: true
       save_cache: ${{ needs.plan_ci.outputs.save_cache == 'true' }}
@@ -404,8 +467,14 @@ jobs:
       - plan_ci
       - ci_configuration
       - static_checks
+      - publish_base
+      - prepare_base
+      - publish_axvisor_lvz
+      - prepare_axvisor_lvz
     if: >-
       !cancelled() &&
+      needs.publish_base.result != 'failure' && needs.prepare_base.result != 'failure' &&
+      needs.publish_axvisor_lvz.result != 'failure' && needs.prepare_axvisor_lvz.result != 'failure' &&
       needs.plan_ci.result == 'success' &&
       needs.ci_configuration.result == 'success' &&
       needs.plan_ci.outputs.should_run == 'true' &&
@@ -414,6 +483,7 @@ jobs:
        needs.static_checks.result == 'skipped')
     uses: ./.github/workflows/reusable-check-matrix.yml
     with:
+      images: ${{ needs.plan_ci.outputs.images }}
       matrix_json: ${{ needs.plan_ci.outputs.workspace_matrix }}
       fail_fast: false
       save_cache: ${{ needs.plan_ci.outputs.save_cache == 'true' }}
@@ -425,8 +495,14 @@ jobs:
       - plan_ci
       - ci_configuration
       - static_checks
+      - publish_base
+      - prepare_base
+      - publish_axvisor_lvz
+      - prepare_axvisor_lvz
     if: >-
       !cancelled() &&
+      needs.publish_base.result != 'failure' && needs.prepare_base.result != 'failure' &&
+      needs.publish_axvisor_lvz.result != 'failure' && needs.prepare_axvisor_lvz.result != 'failure' &&
       needs.plan_ci.result == 'success' &&
       needs.ci_configuration.result == 'success' &&
       needs.plan_ci.outputs.should_run == 'true' &&
@@ -435,6 +511,7 @@ jobs:
        needs.static_checks.result == 'skipped')
     uses: ./.github/workflows/reusable-check-matrix.yml
     with:
+      images: ${{ needs.plan_ci.outputs.images }}
       matrix_json: ${{ needs.plan_ci.outputs.arceos_matrix }}
       fail_fast: false
       save_cache: ${{ needs.plan_ci.outputs.save_cache == 'true' }}
@@ -446,8 +523,14 @@ jobs:
       - plan_ci
       - ci_configuration
       - static_checks
+      - publish_base
+      - prepare_base
+      - publish_starry
+      - prepare_starry
     if: >-
       !cancelled() &&
+      needs.publish_base.result != 'failure' && needs.prepare_base.result != 'failure' &&
+      needs.publish_starry.result != 'failure' && needs.prepare_starry.result != 'failure' &&
       needs.plan_ci.result == 'success' &&
       needs.ci_configuration.result == 'success' &&
       needs.plan_ci.outputs.should_run == 'true' &&
@@ -456,6 +539,7 @@ jobs:
        needs.static_checks.result == 'skipped')
     uses: ./.github/workflows/reusable-check-matrix.yml
     with:
+      images: ${{ needs.plan_ci.outputs.images }}
       matrix_json: ${{ needs.plan_ci.outputs.starry_matrix }}
       # Keep independent QEMU and board evidence when one hardware case fails.
       fail_fast: false
@@ -471,8 +555,14 @@ jobs:
       - plan_ci
       - ci_configuration
       - static_checks
+      - publish_base
+      - prepare_base
+      - publish_axvisor_lvz
+      - prepare_axvisor_lvz
     if: >-
       !cancelled() &&
+      needs.publish_base.result != 'failure' && needs.prepare_base.result != 'failure' &&
+      needs.publish_axvisor_lvz.result != 'failure' && needs.prepare_axvisor_lvz.result != 'failure' &&
       needs.plan_ci.result == 'success' &&
       needs.ci_configuration.result == 'success' &&
       needs.plan_ci.outputs.should_run == 'true' &&
@@ -481,6 +571,7 @@ jobs:
        needs.static_checks.result == 'skipped')
     uses: ./.github/workflows/reusable-check-matrix.yml
     with:
+      images: ${{ needs.plan_ci.outputs.images }}
       matrix_json: ${{ needs.plan_ci.outputs.axvisor_matrix }}
       # Independent board and QEMU targets must retain their own failure evidence.
       fail_fast: false

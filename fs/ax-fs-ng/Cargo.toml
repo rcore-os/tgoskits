@@ -11,7 +11,7 @@ license.workspace = true
 host-test = ["native-resident", "ax-block/host-test", "ax-sync/host-test", "axfs-ng-vfs/host-test"]
 native-resident = ["dep:axfs-ramfs"]
 native-block = ["ax-block/cache", "ax-block/write-zeroes"]
-vfs = ["ax-sync/sleep", "ax-block/reclaim"]
+vfs = ["ax-sync/mutex", "ax-block/reclaim"]
 
 [dependencies]
 ax-block.workspace = true
@@ -20,7 +20,7 @@ axfs-ramfs = { workspace = true, optional = true }
 ax-io = { workspace = true, features = ["alloc"] }
 ax-lazyinit.workspace = true
 axpoll.workspace = true
-ax-sync = { workspace = true, features = ["sleep"] }
+ax-sync = { workspace = true, features = ["context", "rwlock", "spin"] }
 bitflags.workspace = true
 heapless.workspace = true
 irq-framework = { workspace = true }
@@ -34,7 +34,7 @@ scope-local = { workspace = true }
 [target.'cfg(not(target_os = "none"))'.dev-dependencies]
 axfs-ramfs.workspace = true
 ax-block = { workspace = true, features = ["host-test"] }
-ax-sync = { workspace = true, features = ["host-test"] }
+ax-sync = { workspace = true, features = ["context", "rwlock", "spin", "host-test"] }
 # Runtime integration is tested from the workspace. A published version here
 # would form a release-order cycle with ax-runtime's filesystem dependency.
 ax-runtime = { path = "../../os/arceos/modules/axruntime", features = ["host-test"] }

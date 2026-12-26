@@ -1,0 +1,90 @@
+name: Container Images
+
+on:
+  workflow_call:
+    inputs:
+      target:
+        type: string
+      images:
+        type: string
+      group:
+        type: string
+      publish:
+        required: true
+        type: boolean
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    if: inputs.group != '' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev'
+    permissions:
+      contents: read
+    outputs:
+      refs: ${{ steps.plan.outputs.refs }}
+      base: ${{ steps.plan.outputs.base }}
+      deps: ${{ steps.plan.outputs.deps }}
+      leaves: ${{ steps.plan.outputs.leaves }}
+      publish: ${{ steps.plan.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          TARGET: ${{ inputs.target }}
+          IMAGES: ${{ inputs.images }}
+          GROUP: ${{ inputs.group }}
+          PUBLISH: ${{ inputs.publish }}
+        run: python3 scripts/test/ci_images.py --jobs >> "$GITHUB_OUTPUT"
+
+  base:
+    needs: plan
+    if: needs.plan.outputs.base == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/publish-container
+        with:
+          name: base
+          publish: ${{ needs.plan.outputs.publish }}
+
+  deps:
+    needs: [plan, base]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      needs.plan.outputs.deps == 'true' && needs.base.result != 'failure'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/publish-container
+        with:
+          name: starry-deps
+          parent: base
+          parent_ref: ${{ fromJSON(needs.plan.outputs.refs).base }}
+          publish: ${{ needs.plan.outputs.publish }}
+
+  derived:
+    needs: [plan, base, deps]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      needs.plan.outputs.leaves != '[]' &&
+      needs.base.result != 'failure' && needs.deps.result != 'failure'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.leaves) }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/publish-container
+        with:
+          name: ${{ matrix.name }}
+          parent: ${{ matrix.parent }}
+          parent_ref: ${{ fromJSON(needs.plan.outputs.refs)[matrix.parent] }}
+          publish: ${{ needs.plan.outputs.publish }}

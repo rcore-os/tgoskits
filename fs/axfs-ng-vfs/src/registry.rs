@@ -79,7 +79,7 @@ pub struct FilesystemRegistry<C: 'static = Box<dyn MountConfigContext>> {
 impl<C> Default for FilesystemRegistry<C> {
     fn default() -> Self {
         Self {
-            types: Mutex::new(BTreeMap::new()),
+            types: Mutex::new_initialized(BTreeMap::new()),
         }
     }
 }

@@ -29,15 +29,18 @@ profile 是可复用的调度配置，不是一台机器。多个 profile 可以
 
 ### 1.2 环境含义
 
-`_container_image()` 根据当前执行仓库生成镜像名称。`ubuntu-base` 和 `ubuntu-host` 虽然都请求 `ubuntu-latest`，但前者在 job 容器中运行命令，后者直接使用宿主环境。
+`_normalize_check()` 选择镜像类型，`ci_images.py` 按输入和父镜像摘要解析具体版本。`ubuntu-base` 和 `ubuntu-host` 虽然都请求 `ubuntu-latest`，但前者在 job 容器中运行命令，后者直接使用宿主环境。
 
 | 环境 | job 容器 | 需要准备的内容 |
 | --- | --- | --- |
+| `starry-<arch>` | 运行器用 `docker run --network none` 启动 | 预置该架构的磁盘、工具链和离线依赖 |
 | `host` | 不设置容器镜像 | 自托管机器预装依赖，或由托管 job 自行准备 |
-| `base` | `ghcr.io/<repository>-container:latest` | 当前仓库的 base 镜像及读取权限 |
-| `axvisor-lvz` | `ghcr.io/<repository>-container-axvisor-lvz:latest` | 当前仓库的 AxVisor LoongArch LVZ 镜像及读取权限 |
+| `base` | `ghcr.io/<repository>-container@sha256:…` | 当前仓库的 base 镜像及读取权限 |
+| `axvisor-lvz` | `ghcr.io/<repository>-container-axvisor-lvz@sha256:…` | 当前仓库的 AxVisor LoongArch LVZ 镜像及读取权限 |
 
 QEMU 的目标架构不等于 runner 的宿主架构。例如 AArch64 测试可以由交叉编译和模拟器执行，`linux` 标签也不等价于 `x64` 标签。配置没有声明的 CPU 架构、核数和内存，需要从实际机器核实。
+
+上游的 `std tests` 和增量 Clippy 直接在 `qcs` 宿主机执行。该主机无需 Docker。前置检查把校验过的 AIC8800 固件随 `tg-xtask` 一起打包。主机按当前提交的驱动清单核对摘要，再将 `AIC8800_FIRMWARE_DIR` 设为本次工作目录中的固件目录。
 
 ### 1.3 不经过 profile 的 job
 
@@ -49,7 +52,7 @@ QEMU 的目标架构不等于 runner 的宿主架构。例如 AArch64 测试可�
 | `starry-apps.yml / plan` | 定时或手动应用矩阵规划 | 应用矩阵之前执行 |
 | `axvisor-nightly.yml / plan` | AxVisor 非性能 nightly 矩阵规划 | nightly 矩阵之前执行 |
 | `benchmarks.yml / plan` | 统一性能清单的 ArceOS、AxVisor、Starry QEMU 和 Starry 板卡矩阵规划 | 性能矩阵之前执行 |
-| `container-publish.yml / publish` | 构建并发布测试容器 | 独立工作流，不是主 CI 的前置 job |
+| `container-prepare.yml` | 构建受影响的镜像 | 主 CI 等待依赖镜像，手动发布由 `container-publish.yml` 调用 |
 | `docs.yml / build` | 构建文档并上传 Pages artifact | 文档工作流的构建阶段 |
 | `docs.yml / deploy` | 部署 Pages artifact | 等待文档构建成功 |
 | `release-plz.yml / release-plz-release` | 发布符合条件的软件包及相关发布资产 | 独立于主 CI 和 release PR job |

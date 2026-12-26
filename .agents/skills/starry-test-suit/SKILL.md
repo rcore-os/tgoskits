@@ -67,6 +67,10 @@ ArceOS Rust QEMU 的发现与 runner 契约见 `arceos-test-adapter`。
 - 单步成员保留命令预算并累加整批上限；多步只能作为首成员、后继必须为单步且预算不超过首成员，整批沿用首成员总截止时间，保留原步骤超时，不逐步重置成员总预算。后继命令同时受自己的上限与整批剩余预算约束，这会比各自独立启动的总时间预算更严格。没有明确末步成功、存在被动步骤或第二个多步成员时保持独立。
 - 上传文件同名不同内容必须占板前失败；完整批次成功后才报告成员通过，失败中止同批后项。普通OrangePi五项、虚拟robot-flow/UVC各一次，保留原CI命令与1/8CPU构建；真实机器人nightly不启用共享。缺环境只跳过对应成员。
 
+- 只测试根进程生命周期时，参考 `qemu/standard/pid1`，用 `host-initramfs.toml` 的 `init_project` 从独立 CMake 目录安装静态 `/init`。它与 `init_source` 互斥。保留磁盘、OpenRC 和文件系统测试的真实设备条件。
+- 并发功能与长压力测试共用源码，通过 `STARRY_TEST_ROUNDS` 选择轮次。功能测试必须证明实际重叠和清理成功。完整轮次用 `cargo xtask starry app qemu -t stress/system-concurrency --arch <arch>`，测量性能用 `benchmark/`。
+- 主测试容器通过 `TGOS_PREBUILT_ASSETS_DIR` 启用离线模式。新增下载依赖同时更新 `container/starry` 中对应架构清单或软件包准备脚本，并在断网容器验证。
+
 ## QEMU 文件处理流水线
 
 每个 QEMU 用例最多选择一种流水线：

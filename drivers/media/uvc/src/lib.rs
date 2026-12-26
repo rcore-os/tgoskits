@@ -357,7 +357,7 @@ impl<H: UvcHandle, M: VbMemOps + 'static> UvcDevice<H, M> {
             vc_iface_num: parsed.vc_iface_num,
             uvc_version: parsed.uvc_version,
             stream_control_len: stream_control_len(parsed.uvc_version),
-            ctrls: Arc::new(Mutex::new(ax_media::CtrlHandler::new())),
+            ctrls: Arc::new(Mutex::new_initialized(ax_media::CtrlHandler::new())),
             vc_units: parsed.vc_units.clone(),
             formats: parsed.formats,
             alt_settings: parsed.alt_settings,
@@ -365,9 +365,9 @@ impl<H: UvcHandle, M: VbMemOps + 'static> UvcDevice<H, M> {
             active_alt_setting: 0,
             probed_control: None,
             pool: Arc::new(VbPool::new(allocator, 2, 8, monotonic_nanos)),
-            stream: Mutex::new(None),
-            events: Arc::new(Mutex::new(Vec::new())),
-            cur_frame_interval: Mutex::new(initial_interval),
+            stream: Mutex::new_initialized(None),
+            events: Arc::new(Mutex::new_initialized(Vec::new())),
+            cur_frame_interval: Mutex::new_initialized(initial_interval),
             bus_info: bus_info_bytes,
         };
 

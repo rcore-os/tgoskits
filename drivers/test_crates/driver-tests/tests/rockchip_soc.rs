@@ -20,7 +20,7 @@ mod tests {
     static INIT: OnceLock<RawSpinLock<Cru>> = OnceLock::new();
 
     pub fn initclk(clk: Cru) {
-        INIT.call_once(|| RawSpinLock::new(clk));
+        INIT.call_once(|| RawSpinLock::new_initialized(clk));
     }
 
     #[test]

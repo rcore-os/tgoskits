@@ -17,10 +17,43 @@ vstd = { version = "=0.0.0-2026-12-20-0236", default-features = false, features 
 
 [features]
 default = []
-verus = ["dep:vstd"]
+verus = ["dep:vstd", "ax-memory-addr/verus"]
 
 [package.metadata.verus]
 verify = true
+
+[package.metadata.tgoskits.verification]
+features = ["verus"]
+exclusions = ["ax_memory_set::gaps::search::GapSearch::in_tree"]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "gap_search_request_validation"
+production = ["ax_memory_set::gaps::search::GapSearch::new"]
+proofs = [
+    "ax_memory_set::gaps::verification::gap_search_new_accepts_exactly_valid_requests",
+    "ax_memory_set::gaps::verification::request_is_valid",
+    "ax_memory_set::gaps::search::is_power_of_two",
+]
+note = "gap_search_request_validation"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "gap_search_returns_lowest_candidate"
+production = ["ax_memory_set::gaps::search::GapSearch::in_gap"]
+proofs = [
+    "ax_memory_set::gaps::verification::gap_search_returns_lowest_candidate",
+    "ax_memory_set::gaps::verification::in_gap_candidate",
+    "ax_memory_set::gaps::verification::lemma_next_multiple_props",
+]
+note = "gap_search_returns_lowest_candidate"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "gap_search_none_implies_no_candidate"
+production = ["ax_memory_set::gaps::search::GapSearch::in_gap"]
+proofs = [
+    "ax_memory_set::gaps::verification::gap_search_none_implies_no_candidate",
+    "ax_memory_set::gaps::verification::in_gap_candidate",
+]
+note = "gap_search_none_implies_no_candidate"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }

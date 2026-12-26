@@ -174,6 +174,21 @@ fn kernel_page_table_root() -> PhysAddr {
     KERNEL_ASPACE.lock_irqsave().page_table_root()
 }
 
+/// Switches this CPU to the global kernel root and invalidates local translations.
+///
+/// # Safety
+/// The kernel address space must be initialized. The caller must exclude
+/// context switches and ensure all live code, stack and data remain mapped
+/// across the switch, including until the local invalidation completes.
+unsafe fn install_kernel_page_table() {
+    let root = kernel_page_table_root();
+    // SAFETY: the global address space retains the root for the kernel's
+    // lifetime. The caller keeps the execution mappings valid across the
+    // switch, and the local flush removes translations from the previous root.
+    unsafe { ax_hal::KernelMmu::write_kernel_page_table(root) };
+    ax_hal::KernelMmu::flush_tlb(None);
+}
+
 /// Initializes virtual memory management.
 ///
 /// It mainly sets up the kernel virtual memory address space and recreate a
@@ -183,19 +198,17 @@ pub fn init_memory_management() {
 
     let kernel_aspace = new_kernel_aspace().expect("failed to initialize kernel address space");
     debug!("kernel address space init OK: {kernel_aspace:#x?}");
-    KERNEL_ASPACE.init_once(RawSpinLock::new(kernel_aspace));
-    unsafe {
-        ax_hal::KernelMmu::write_kernel_page_table(kernel_page_table_root());
-        ax_hal::KernelMmu::flush_tlb(None);
-    }
+    KERNEL_ASPACE.init_once(RawSpinLock::new_initialized(kernel_aspace));
+    // SAFETY: before scheduler startup, the new kernel address space retains
+    // the boot mappings needed by the primary CPU, including its stack.
+    unsafe { install_kernel_page_table() };
 }
 
 /// Initializes kernel paging for secondary CPUs.
 pub fn init_memory_management_secondary() {
-    unsafe {
-        ax_hal::KernelMmu::write_kernel_page_table(kernel_page_table_root());
-        ax_hal::KernelMmu::flush_tlb(None);
-    }
+    // SAFETY: the primary published the kernel mappings before starting this
+    // CPU. Its boot stack and kernel code are mapped before scheduling starts.
+    unsafe { install_kernel_page_table() };
 }
 
 /// Maps a physical memory region to virtual address space for device access.
