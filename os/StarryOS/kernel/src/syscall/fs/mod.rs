@@ -87,6 +87,16 @@ impl Cred {
 }
 
 impl AccessPolicy for Cred {
+    fn check_reparent(&self, source: &Location, destination: &Location) -> VfsResult<()> {
+        let current = crate::task::try_current_user_task().map_err(|_| VfsError::BadState)?;
+        if current.is_some_and(|task| task.as_thread().landlock_domain().is_some())
+            && !source.ptr_eq(destination)
+        {
+            return Err(VfsError::CrossesDevices);
+        }
+        Ok(())
+    }
+
     fn check_access(&self, location: &Location, required: NodePermission) -> VfsResult<()> {
         if self.bypasses_mode(location.is_dir(), required) {
             return Ok(());

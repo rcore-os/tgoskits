@@ -94,7 +94,7 @@ pub enum InodeKey {
 }
 
 impl InodeKey {
-    fn for_location(location: &Location) -> Self {
+    pub(crate) fn for_location(location: &Location) -> Self {
         Self::Filesystem {
             filesystem: location.mountpoint().filesystem_id(),
             inode: location.entry().inode(),

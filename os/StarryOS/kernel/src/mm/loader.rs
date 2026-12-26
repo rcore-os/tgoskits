@@ -933,7 +933,7 @@ fn check_executable_access(loc: &Location, cred: &Cred) -> StarryResult<()> {
     };
     // CAP_DAC_OVERRIDE may bypass DAC only if some execute bit is set.
     if selected & 1 != 0 || (mode & 0o111 != 0 && cred.has_cap_dac_override()) {
-        Ok(())
+        crate::landlock::check_execute(loc)
     } else {
         Err(StarryError::PermissionDenied)
     }
