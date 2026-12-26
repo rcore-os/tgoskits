@@ -64,12 +64,12 @@ cargo xtask starry test board --board orangepi-5-plus -c exec-cache,pwm-sysfs --
 
 DTB优先使用测试环境预设：普通OrangePi五项全部省略`dtb_file`，由板卡服务提供当前会话DTB，共启动一次。需要验证指定设备树时才显式设置；缺省与显式DTB仍不自动视为等价，不能放宽合同比较来强行归批。
 
-当前两个OrangePi选择器分别运行一次：
+OrangePi 5 Plus 的普通 CI 和虚拟机器人 CI 各启动一次。使用 `--board orangepi-5-plus` 和下列各组的用例名，多个用例用逗号分隔。真实机器人单独使用 `--test-case robot-real`。
 
 ```text
 orangepi-5-plus             原单核构建，环境预设DTB
 └── exec-cache → native-hardware-smoke → native-network-smoke → pwm-sysfs → rknpu-resources
-orangepi-5-plus-robot       原CPU上限8的构建，环境预设DTB
+虚拟机器人                 原CPU上限8的构建，环境预设DTB
 └── robot-flow（保留原四步）→ uvc-v4l2
 ```
 

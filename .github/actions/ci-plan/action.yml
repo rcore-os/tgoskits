@@ -80,9 +80,6 @@ outputs:
   starry_apps_matrix:
     description: Starry Apps matrix JSON.
     value: ${{ steps.plan.outputs.starry_apps_matrix }}
-  prepare_matrix:
-    description: Benchmark preparation matrix JSON.
-    value: ${{ steps.plan.outputs.prepare_matrix }}
   arceos_performance_matrix:
     description: ArceOS performance matrix JSON.
     value: ${{ steps.plan.outputs.arceos_performance_matrix }}

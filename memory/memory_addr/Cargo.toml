@@ -11,8 +11,237 @@ categories = ["os", "memory-management", "no-std"]
 license = "Apache-2.0"
 
 [dependencies]
+vstd = { version = "=0.0.0-2026-12-20-0236", default-features = false, features = ["alloc"], optional = true }
 
 [features]
+default = []
+verus = ["dep:vstd"]
+
+[package.metadata.verus]
+verify = true
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
+
+[package.metadata.tgoskits.verification]
+features = ["verus"]
+external_trait_specifications = ["ax_memory_addr::verification::ExMemoryAddr"]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "alignment_helpers_match_u128_quotient_and_remainder"
+production = [
+    "ax_memory_addr::align_offset",
+    "ax_memory_addr::align_down",
+    "ax_memory_addr::is_aligned",
+]
+proofs = [
+    "ax_memory_addr::verification::alignment_helpers_match_u128_quotient_and_remainder",
+    "ax_memory_addr::verification::align_offset_matches_remainder",
+    "ax_memory_addr::verification::align_down_matches_remainder",
+    "ax_memory_addr::verification::is_aligned_matches_remainder_zero",
+    "ax_memory_addr::verification::alignment_offset",
+    "ax_memory_addr::verification::align_down_value",
+    "ax_memory_addr::verification::lemma_align_mask_mod",
+    "ax_memory_addr::verification::lemma_align_down_mask",
+]
+note = "alignment_helpers_match_u128_quotient_and_remainder"
+witnesses = [
+    "ax_memory_addr::verification::witness_a1_aligned_remainder_zero",
+    "ax_memory_addr::verification::witness_a1_unaligned_remainder_nonzero",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "align_up_matches_ceiling_when_representable"
+production = ["ax_memory_addr::align_up"]
+proofs = [
+    "ax_memory_addr::verification::align_up_matches_ceiling_when_representable",
+    "ax_memory_addr::verification::align_up_value",
+    "ax_memory_addr::verification::align_up_safe",
+    "ax_memory_addr::verification::lemma_align_up_mask",
+    "ax_memory_addr::verification::lemma_align_up_safe_from_ceiling",
+    "ax_memory_addr::verification::lemma_align_power_of_two_divides_max_plus_one",
+    "ax_memory_addr::verification::lemma_next_multiple_props",
+    "ax_memory_addr::verification::alignment_offset",
+]
+note = "align_up_matches_ceiling_when_representable"
+witnesses = [
+    "ax_memory_addr::verification::witness_a2_round_up_when_unaligned",
+    "ax_memory_addr::verification::witness_a2_highest_aligned_address_unchanged",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "align_up_highest_aligned_address_is_unchanged"
+production = ["ax_memory_addr::align_up"]
+proofs = [
+    "ax_memory_addr::verification::align_up_highest_aligned_address_is_unchanged",
+    "ax_memory_addr::verification::highest_aligned_address",
+    "ax_memory_addr::verification::lemma_align_up_highest_unchanged",
+]
+note = "align_up_highest_aligned_address_is_unchanged"
+witnesses = [
+    "ax_memory_addr::verification::witness_a3_align_up_highest_aligned_unchanged",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "addr_range_try_new_matches_endpoint_order"
+production = ["ax_memory_addr::range::AddrRange::try_new"]
+proofs = [
+    "ax_memory_addr::verification::addr_range_try_new_matches_endpoint_order",
+    "ax_memory_addr::verification::lemma_usize_addr_laws",
+    "ax_memory_addr::verification::addr_ordering_consistent",
+    "ax_memory_addr::verification::lemma_addr_le_matches",
+]
+note = "addr_range_try_new_matches_endpoint_order"
+witnesses = [
+    "ax_memory_addr::verification::witness_a4_start_before_end",
+    "ax_memory_addr::verification::witness_a4_empty_range",
+    "ax_memory_addr::verification::witness_a4_start_after_end",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "addr_range_try_from_start_size_checks_overflow"
+production = ["ax_memory_addr::range::AddrRange::try_from_start_size"]
+proofs = [
+    "ax_memory_addr::verification::addr_range_try_from_start_size_accepts",
+    "ax_memory_addr::verification::lemma_usize_addr_laws",
+    "ax_memory_addr::verification::addr_range_try_from_start_size_end",
+    "ax_memory_addr::verification::addr_conversion_consistent",
+    "ax_memory_addr::verification::usize_to_addr",
+]
+note = "addr_range_try_from_start_size_checks_overflow"
+witnesses = [
+    "ax_memory_addr::verification::witness_a5_max_start_zero_size",
+    "ax_memory_addr::verification::witness_a5_max_start_one_size_overflow",
+    "ax_memory_addr::verification::witness_a5_small_start_size_overflow",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "addr_range_membership_and_overlap_match_set_semantics"
+production = [
+    "ax_memory_addr::range::AddrRange::contains",
+    "ax_memory_addr::range::AddrRange::overlaps",
+]
+proofs = [
+    "ax_memory_addr::verification::addr_range_contains_matches_membership",
+    "ax_memory_addr::verification::lemma_usize_addr_laws",
+    "ax_memory_addr::verification::addr_range_overlaps_matches_set_semantics",
+    "ax_memory_addr::verification::lemma_addr_le_matches",
+    "ax_memory_addr::verification::lemma_addr_lt_matches",
+]
+note = "addr_range_membership_and_overlap_match_set_semantics"
+witnesses = [
+    "ax_memory_addr::verification::witness_a6_empty_range_inside_nonempty_range",
+    "ax_memory_addr::verification::witness_a6_endpoints_touch",
+    "ax_memory_addr::verification::witness_a6_overlapping_ranges",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "page_iter_4k_construction_and_one_step"
+production = [
+    "ax_memory_addr::iter::PageIter::new",
+    "ax_memory_addr::iter::PageIter::next",
+]
+proofs = [
+    "ax_memory_addr::verification::page_iter_new_accepts",
+    "ax_memory_addr::verification::lemma_usize_addr_laws",
+    "ax_memory_addr::verification::page_iter_step",
+    "ax_memory_addr::verification::page_iter_next_postcondition",
+    "ax_memory_addr::verification::page_iter_state_valid",
+    "ax_memory_addr::verification::page_iter_next_preserves_state",
+    "ax_memory_addr::verification::lemma_next_page_fits",
+    "ax_memory_addr::verification::lemma_aligned_add_page_preserves_alignment",
+]
+note = "page_iter_4k_construction_and_one_step"
+witnesses = [
+    "ax_memory_addr::verification::witness_a7_nonempty_aligned_range",
+    "ax_memory_addr::verification::witness_a7_empty_aligned_range",
+    "ax_memory_addr::verification::witness_a7_unaligned_bounds",
+    "ax_memory_addr::verification::witness_exhausted_reads_twice",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "page_iter_2m_construction_and_one_step"
+production = [
+    "ax_memory_addr::iter::PageIter::new",
+    "ax_memory_addr::iter::PageIter::next",
+]
+proofs = [
+    "ax_memory_addr::verification::page_iter_new_accepts",
+    "ax_memory_addr::verification::lemma_usize_addr_laws",
+    "ax_memory_addr::verification::page_iter_step",
+    "ax_memory_addr::verification::page_iter_next_postcondition",
+    "ax_memory_addr::verification::page_iter_state_valid",
+    "ax_memory_addr::verification::page_iter_next_preserves_state",
+    "ax_memory_addr::verification::lemma_next_page_fits",
+    "ax_memory_addr::verification::lemma_aligned_add_page_preserves_alignment",
+]
+note = "page_iter_2m_construction_and_one_step"
+witnesses = [
+    "ax_memory_addr::verification::witness_a8_nonempty_aligned_range",
+    "ax_memory_addr::verification::witness_a8_empty_aligned_range",
+    "ax_memory_addr::verification::witness_a8_unaligned_bounds",
+    "ax_memory_addr::verification::witness_exhausted_reads_twice",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "page_iter_1g_construction_and_one_step"
+production = [
+    "ax_memory_addr::iter::PageIter::new",
+    "ax_memory_addr::iter::PageIter::next",
+]
+proofs = [
+    "ax_memory_addr::verification::page_iter_new_accepts",
+    "ax_memory_addr::verification::lemma_usize_addr_laws",
+    "ax_memory_addr::verification::page_iter_step",
+    "ax_memory_addr::verification::page_iter_next_postcondition",
+    "ax_memory_addr::verification::page_iter_state_valid",
+    "ax_memory_addr::verification::page_iter_next_preserves_state",
+    "ax_memory_addr::verification::lemma_next_page_fits",
+    "ax_memory_addr::verification::lemma_aligned_add_page_preserves_alignment",
+]
+note = "page_iter_1g_construction_and_one_step"
+witnesses = [
+    "ax_memory_addr::verification::witness_a9_nonempty_aligned_range",
+    "ax_memory_addr::verification::witness_a9_empty_aligned_range",
+    "ax_memory_addr::verification::witness_a9_unaligned_bounds",
+    "ax_memory_addr::verification::witness_exhausted_reads_twice",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "page_iter_rejects_invalid_page_sizes"
+production = ["ax_memory_addr::iter::PageIter::new"]
+proofs = [
+    "ax_memory_addr::verification::page_iter_new_accepts",
+    "ax_memory_addr::verification::lemma_usize_addr_laws",
+    "ax_memory_addr::verification::is_power_of_two",
+    "ax_memory_addr::verification::lemma_is_not_power_of_two_3",
+    "ax_memory_addr::verification::lemma_is_not_power_of_two_4097",
+]
+note = "page_iter_rejects_invalid_page_sizes"
+witnesses = [
+    "ax_memory_addr::verification::witness_a10_rejects_invalid_page_sizes",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "dyn_page_iter_construction_and_one_step"
+production = [
+    "ax_memory_addr::iter::DynPageIter::new",
+    "ax_memory_addr::iter::DynPageIter::next",
+]
+proofs = [
+    "ax_memory_addr::verification::page_iter_new_accepts",
+    "ax_memory_addr::verification::lemma_usize_addr_laws",
+    "ax_memory_addr::verification::page_iter_step",
+    "ax_memory_addr::verification::page_iter_next_postcondition",
+    "ax_memory_addr::verification::page_iter_state_valid",
+    "ax_memory_addr::verification::page_iter_next_preserves_state",
+    "ax_memory_addr::verification::lemma_next_page_fits",
+    "ax_memory_addr::verification::lemma_aligned_add_page_preserves_alignment",
+]
+note = "dyn_page_iter_construction_and_one_step"
+witnesses = [
+    "ax_memory_addr::verification::witness_a11_valid_nonempty_aligned_range",
+    "ax_memory_addr::verification::witness_a11_invalid_page_size",
+    "ax_memory_addr::verification::witness_a11_one_byte_page_nonempty",
+    "ax_memory_addr::verification::witness_exhausted_reads_twice",
+]

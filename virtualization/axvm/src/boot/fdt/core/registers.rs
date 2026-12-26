@@ -56,7 +56,8 @@ pub(super) fn cpu_pci_ranges(fdt: &Fdt, id: NodeId) -> AxVmResult<Vec<PciRange>>
         .address_cells()
         .unwrap_or(2);
     let size = node.size_cells().unwrap_or(2);
-    if !matches!(address, 1 | 2)
+    if super::references::cell_count(fdt, id, "#address-cells", Some(3))? != 3
+        || !matches!(address, 1 | 2)
         || !matches!(size, 1 | 2)
         || !property
             .data
@@ -116,14 +117,23 @@ fn translate_bus(
     for [child, parent, length] in entries(ranges, cells)? {
         let window = checked_range(child, length)?;
         checked_range(parent, length)?;
-        if window.start <= range.start && range.end <= window.end {
-            let start = parent.checked_add(range.start - child).ok_or_else(|| {
-                AxVmError::invalid_config("FDT translated register address overflows")
-            })?;
-            let candidate = checked_range(start, range.end - range.start)?;
-            if translated.replace(candidate).is_some() {
-                return Err(AxVmError::invalid_config("ambiguous FDT ranges mapping"));
-            }
+        // Even a partial overlap can redirect part of the register block
+        // through a different window in a first-match firmware decoder.
+        if window.is_empty() || window.end <= range.start || range.end <= window.start {
+            continue;
+        }
+        if window.start > range.start || range.end > window.end {
+            return Err(AxVmError::invalid_config(
+                "FDT register crosses a ranges window",
+            ));
+        }
+
+        let start = parent.checked_add(range.start - child).ok_or_else(|| {
+            AxVmError::invalid_config("FDT translated register address overflows")
+        })?;
+        let candidate = checked_range(start, range.end - range.start)?;
+        if translated.replace(candidate).is_some() {
+            return Err(AxVmError::invalid_config("ambiguous FDT ranges mapping"));
         }
     }
     translated.ok_or_else(|| {

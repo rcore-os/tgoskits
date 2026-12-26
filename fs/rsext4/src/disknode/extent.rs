@@ -1,6 +1,12 @@
+#[cfg(feature = "verus")]
+use vstd::prelude::*;
+
+use crate::endian::{read_u16_le, read_u32_le};
+
 /// Extent tree header.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "verus", verus_verify)]
 pub struct Ext4ExtentHeader {
     /// Extent-tree magic value, always [`Ext4ExtentHeader::EXT4_EXT_MAGIC`] on
     /// disk.
@@ -41,6 +47,7 @@ impl Ext4ExtentHeader {
 /// Extent tree index entry.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "verus", verus_verify)]
 pub struct Ext4ExtentIdx {
     /// First logical block covered by the referenced child subtree.
     pub ei_block: u32,
@@ -55,6 +62,7 @@ pub struct Ext4ExtentIdx {
 /// Extent tree leaf entry.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "verus", verus_verify)]
 pub struct Ext4Extent {
     /// First logical block covered by this extent.
     pub ee_block: u32,
@@ -79,14 +87,6 @@ impl Default for Ext4Extent {
 }
 
 impl Ext4Extent {
-    /// Maximum initialized extent length in filesystem blocks.
-    pub const EXT_INIT_MAX_LEN: u16 = 32768;
-    /// Maximum unwritten extent length in filesystem blocks.
-    pub const EXT_UNINIT_MAX_LEN: u16 = 32767;
-    /// High-bit marker added to unwritten lengths. The value `0x8000` itself
-    /// encodes an initialized extent of 32768 blocks.
-    pub const EXT_UNWRITTEN_FLAG: u16 = 0x8000;
-
     /// Constructs an extent record packing `len` blocks starting at
     /// `logic_start` and mapping to `start_phy_block`.
     ///
@@ -110,16 +110,6 @@ impl Ext4Extent {
         let mut extent = Self::new(logic_start, start_phy_block, 1);
         extent.ee_len = Self::encode_len(len, true)?;
         Some(extent)
-    }
-
-    /// Returns the 48-bit physical block number where this extent starts.
-    pub fn start_block(&self) -> u64 {
-        (self.ee_start_hi as u64) << 32 | self.ee_start_lo as u64
-    }
-
-    /// Returns the logical length encoded by ext4's initialized/unwritten extent format.
-    pub fn len(&self) -> u32 {
-        Self::decode_len(self.ee_len)
     }
 
     /// Returns whether the extent length decodes to zero.
@@ -163,18 +153,103 @@ impl Ext4Extent {
         }
     }
 
-    /// Decodes an ext4 extent length field into a logical block count.
+    /// Encodes a new length using this extent's initialized or unwritten state.
+    pub fn build_len_like(&self, len: u32) -> Option<u16> {
+        Self::encode_len(len, self.is_unwritten())
+    }
+}
+
+#[cfg_attr(feature = "verus", verus_verify)]
+impl Ext4ExtentHeader {
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret =>
+            requires bytes@.len() >= 12,
+            ensures
+                #[verifier::proof_note("extent_records_decode_reads_only_twelve_bytes")]
+                super::verification::header_decode_matches(bytes@, ret)
+        )
+    )]
+    pub(crate) fn decode_disk_bytes(bytes: &[u8]) -> Self {
+        Self {
+            eh_magic: read_u16_le(&bytes[0..2]),
+            eh_entries: read_u16_le(&bytes[2..4]),
+            eh_max: read_u16_le(&bytes[4..6]),
+            eh_depth: read_u16_le(&bytes[6..8]),
+            eh_generation: read_u32_le(&bytes[8..12]),
+        }
+    }
+}
+
+#[cfg_attr(feature = "verus", verus_verify)]
+impl Ext4ExtentIdx {
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret =>
+            requires bytes@.len() >= 12,
+            ensures
+                #[verifier::proof_note("extent_records_decode_reads_only_twelve_bytes")]
+                super::verification::idx_decode_matches(bytes@, ret)
+        )
+    )]
+    pub(crate) fn decode_disk_bytes(bytes: &[u8]) -> Self {
+        Self {
+            ei_block: read_u32_le(&bytes[0..4]),
+            ei_leaf_lo: read_u32_le(&bytes[4..8]),
+            ei_leaf_hi: read_u16_le(&bytes[8..10]),
+            ei_unused: read_u16_le(&bytes[10..12]),
+        }
+    }
+}
+
+#[cfg_attr(feature = "verus", verus_verify)]
+impl Ext4Extent {
+    /// Maximum initialized extent length in filesystem blocks.
+    pub const EXT_INIT_MAX_LEN: u16 = 32768;
+    /// Maximum unwritten extent length in filesystem blocks.
+    pub const EXT_UNINIT_MAX_LEN: u16 = 32767;
+    /// High-bit marker added to unwritten lengths. The value `0x8000` itself
+    /// encodes an initialized extent of 32768 blocks.
+    pub const EXT_UNWRITTEN_FLAG: u16 = 0x8000;
+
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret =>
+            requires bytes@.len() >= 12,
+            ensures
+                #[verifier::proof_note("extent_records_decode_reads_only_twelve_bytes")]
+                super::verification::extent_decode_matches(bytes@, ret)
+        )
+    )]
+    pub(crate) fn decode_disk_bytes(bytes: &[u8]) -> Self {
+        Self {
+            ee_block: read_u32_le(&bytes[0..4]),
+            ee_len: read_u16_le(&bytes[4..6]),
+            ee_start_hi: read_u16_le(&bytes[6..8]),
+            ee_start_lo: read_u32_le(&bytes[8..12]),
+        }
+    }
+}
+
+#[cfg_attr(feature = "verus", verus_verify)]
+impl Ext4Extent {
+    #[cfg_attr(feature = "verus", verus_spec(ret => ensures true))]
+    pub fn start_block(&self) -> u64 {
+        (self.ee_start_hi as u64) << 32 | self.ee_start_lo as u64
+    }
+
+    #[cfg_attr(feature = "verus", verus_spec(ret => ensures true))]
+    pub fn len(&self) -> u32 {
+        Self::decode_len(self.ee_len)
+    }
+
+    #[cfg_attr(feature = "verus", verus_spec(ret => ensures true))]
     pub fn decode_len(raw_len: u16) -> u32 {
         if raw_len == Self::EXT_INIT_MAX_LEN {
             Self::EXT_INIT_MAX_LEN as u32
         } else {
             (raw_len & !Self::EXT_UNWRITTEN_FLAG) as u32
         }
-    }
-
-    /// Encodes a new length using this extent's initialized or unwritten state.
-    pub fn build_len_like(&self, len: u32) -> Option<u16> {
-        Self::encode_len(len, self.is_unwritten())
     }
 }
 

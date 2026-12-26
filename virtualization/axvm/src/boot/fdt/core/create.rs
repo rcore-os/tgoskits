@@ -41,7 +41,19 @@ use crate::{
 pub(crate) struct ProtectedPowerProjection<'a> {
     pub(crate) protected_paths: &'a [String],
     pub(crate) mediated_voltage_domains: Option<&'a [NativeVoltageDomainResource]>,
-    pub(crate) assigned_voltage_domains: &'a mut Vec<NativeVoltageDomainResource>,
+}
+
+/// Stable identities are scoped to the encoded tree that owns these providers.
+#[derive(Debug, Default)]
+pub(super) struct ProjectedPower {
+    pub(super) domains: Vec<NativeVoltageDomainResource>,
+    pub(super) gpio_phandles: Vec<u32>,
+}
+
+#[derive(Debug)]
+pub(super) struct ProjectedFdt {
+    pub(super) bytes: Vec<u8>,
+    pub(super) power: ProjectedPower,
 }
 
 #[cfg(test)]
@@ -52,7 +64,6 @@ pub(crate) fn create_guest_fdt(
     excluded_device_paths: &[String],
     native_power_grant: Option<&NativePowerGrant>,
 ) -> AxVmResult<Vec<u8>> {
-    let mut assigned = Vec::new();
     create_guest_fdt_with_protected_providers(
         fdt,
         passthrough_device_names,
@@ -62,19 +73,19 @@ pub(crate) fn create_guest_fdt(
         ProtectedPowerProjection {
             protected_paths: &[],
             mediated_voltage_domains: None,
-            assigned_voltage_domains: &mut assigned,
         },
     )
+    .map(|fdt| fdt.bytes)
 }
 
-pub(crate) fn create_guest_fdt_with_protected_providers(
+pub(super) fn create_guest_fdt_with_protected_providers(
     fdt: &Fdt,
     passthrough_device_names: &[String],
     crate_config: &GuestConfig,
     excluded_device_paths: &[String],
     native_power_grant: Option<&NativePowerGrant>,
     projection: ProtectedPowerProjection<'_>,
-) -> AxVmResult<Vec<u8>> {
+) -> AxVmResult<ProjectedFdt> {
     let phys_cpu_ids = crate_config
         .base
         .phys_cpu_ids
@@ -128,12 +139,12 @@ pub(crate) fn create_guest_fdt_with_protected_providers(
     project_cpu_power_dependencies(&mut guest_tree, native_power_grant)?;
     prune_cpu_references(fdt, &mut guest_tree)?;
     super::disabled::apply(&mut guest_tree, crate_config)?;
-    let assigned = project_protected_power_providers(
+    let power = project_protected_power_providers(
         &mut guest_tree,
+        Some(fdt),
         projection.protected_paths,
         projection.mediated_voltage_domains,
     )?;
-    *projection.assigned_voltage_domains = assigned;
     // With vCPU over-subscription (more guest vCPUs than host physical CPUs)
     // the host FDT does not carry a CPU node for every guest virtual CPU id,
     // so clone the missing ones to keep the guest SMP bootstrap functional.
@@ -141,7 +152,10 @@ pub(crate) fn create_guest_fdt_with_protected_providers(
     if let Some(grant) = native_power_grant {
         validate_granted_cpu_power(&guest_tree, grant)?;
     }
-    Ok(guest_tree.finish())
+    Ok(ProjectedFdt {
+        bytes: guest_tree.finish(),
+        power,
+    })
 }
 
 /// Removes access resources from host-owned power providers and their
@@ -161,9 +175,10 @@ pub(crate) fn create_guest_fdt_with_protected_providers(
 /// instead of silently downgrading the guest hardware description.
 fn project_protected_power_providers(
     guest: &mut FdtTree,
+    host: Option<&Fdt>,
     protected_paths: &[String],
     mediated_voltage_domains: Option<&[NativeVoltageDomainResource]>,
-) -> AxVmResult<Vec<NativeVoltageDomainResource>> {
+) -> AxVmResult<ProjectedPower> {
     const STRIPPED_PROPERTIES: &[&str] = &[
         "arm,smc-id",
         "assigned-clock-rates",
@@ -214,7 +229,7 @@ fn project_protected_power_providers(
     protected_phandles.sort_unstable();
     protected_phandles.dedup();
     if protected_phandles.is_empty() {
-        return Ok(Vec::new());
+        return Ok(ProjectedPower::default());
     }
     let mut removals = Vec::new();
     let mut vqmmc_consumers = Vec::new();
@@ -270,7 +285,7 @@ fn project_protected_power_providers(
         }
     }
     if vqmmc_consumers.is_empty() {
-        return Ok(Vec::new());
+        return Ok(ProjectedPower::default());
     }
     let mut assigned = Vec::new();
     for (_, domain) in &vqmmc_consumers {
@@ -283,10 +298,21 @@ fn project_protected_power_providers(
     }
     assigned.sort_by_key(|domain| domain.domain_id);
     let mut regulators = Vec::new();
+    let mut gpio_phandles = Vec::with_capacity(assigned.len());
     for (index, domain) in assigned.iter().enumerate() {
-        let gpio_phandle = guest.allocate_phandle()?;
         let base = mediated_regulator_gpio_base(index);
         let gpio_path = std::format!("/host-mediated-gpio@{base:x}");
+        let regulator_path = std::format!("/host-mediated-vqmmc-{}", domain.domain_id);
+        for path in [&gpio_path, &regulator_path] {
+            if guest.inner().get_by_path_id(path).is_some()
+                || host.is_some_and(|tree| tree.get_by_path_id(path).is_some())
+            {
+                return Err(AxVmError::invalid_config(std::format!(
+                    "mediated power provider conflicts with existing firmware node {path}"
+                )));
+            }
+        }
+        let gpio_phandle = guest.allocate_phandle()?;
         let gpio = guest.ensure_path(&gpio_path)?;
         guest.set_property(gpio, prop_string("compatible", "wd,mbl-gpio"))?;
         guest.set_property(gpio, prop_string("reg-names", "dat"))?;
@@ -299,8 +325,8 @@ fn project_protected_power_providers(
         guest.set_property(gpio, u32_property("#gpio-cells", 2))?;
         guest.set_property(gpio, u32_property("phandle", gpio_phandle))?;
 
+        gpio_phandles.push(gpio_phandle);
         let regulator_phandle = guest.allocate_phandle()?;
-        let regulator_path = std::format!("/host-mediated-vqmmc-{}", domain.domain_id);
         let regulator = guest.ensure_path(&regulator_path)?;
         guest.set_property(regulator, prop_string("compatible", "regulator-gpio"))?;
         guest.set_property(regulator, prop_string("regulator-name", &domain.name))?;
@@ -344,7 +370,10 @@ fn project_protected_power_providers(
         supply.set_u32_ls(&[phandle]);
         node.set_property(supply);
     }
-    Ok(assigned)
+    Ok(ProjectedPower {
+        domains: assigned,
+        gpio_phandles,
+    })
 }
 
 const CPU_POWER_PROPERTIES: &[&str] = &[
@@ -554,10 +583,11 @@ fn is_cpu_power_node(fdt: &Fdt, node_id: NodeId) -> bool {
 /// Applies the same CPU power stripping and protected-provider projection to
 /// a provided guest tree that host-derived firmware receives. Physical CPU
 /// power bindings never grant authority from an untrusted firmware image.
-pub(crate) fn sanitize_provided_guest_fdt(
+pub(super) fn sanitize_provided_guest_fdt(
     bytes: &[u8],
-    vm_cfg: &mut crate::config::AxVMConfig,
-) -> AxVmResult<Vec<u8>> {
+    vm_cfg: &crate::config::AxVMConfig,
+    host: Option<&Fdt>,
+) -> AxVmResult<ProjectedFdt> {
     if vm_cfg.native_power_grant().is_some() {
         return Err(AxVmError::invalid_config(
             "native CPU DVFS cannot verify a supplied DTB; use host-derived firmware",
@@ -576,7 +606,7 @@ pub(crate) fn sanitize_provided_guest_fdt(
             }
         }
     }
-    let mut assigned_voltage_domains = Vec::new();
+    let mut power = ProjectedPower::default();
     if let Some(manifest) = rdif_cpufreq::native::native_power_resources() {
         manifest
             .validate_structure()
@@ -606,14 +636,17 @@ pub(crate) fn sanitize_provided_guest_fdt(
         } else {
             None
         };
-        assigned_voltage_domains = project_protected_power_providers(
+        power = project_protected_power_providers(
             &mut tree,
+            host,
             &paths,
             mediated_voltage_domains.as_deref(),
         )?;
     }
-    vm_cfg.set_mediated_voltage_domains(assigned_voltage_domains);
-    Ok(tree.finish())
+    Ok(ProjectedFdt {
+        bytes: tree.finish(),
+        power,
+    })
 }
 
 struct GeneratedNodePolicy<'a> {
@@ -1663,7 +1696,7 @@ mod tests {
             excluded_devices: std::vec![std::vec!["/soc/pci@30000000".into()]],
             ..Default::default()
         });
-        let passthrough_devices = find_all_passthrough_devices(&vm_cfg, &host).unwrap();
+        let passthrough_devices = find_all_passthrough_devices(&vm_cfg, &host, &[]).unwrap();
         let excluded_device_paths = vm_cfg
             .excluded_devices()
             .iter()
@@ -1781,6 +1814,7 @@ mod tests {
             &mut vm_cfg,
             &GuestConfig::default(),
             fdt.encode().as_ref(),
+            None,
         )
         .unwrap();
         assert!(
@@ -1919,7 +1953,7 @@ mod tests {
             }],
             ..Default::default()
         });
-        let passthrough_devices = find_all_passthrough_devices(&vm_cfg, &host).unwrap();
+        let passthrough_devices = find_all_passthrough_devices(&vm_cfg, &host, &[]).unwrap();
         let cfg = GuestConfig {
             base: axvmconfig::VMBaseConfig {
                 phys_cpu_ids: Some(std::vec![0]),
@@ -1931,7 +1965,7 @@ mod tests {
         let dtb = super::create_guest_fdt(&host, &passthrough_devices, &cfg, &[], None).unwrap();
         let guest = Fdt::from_bytes(&dtb).unwrap();
         // Resource extraction reparses the filtered firmware before installing devices.
-        find_all_passthrough_devices(&vm_cfg, &guest).unwrap();
+        find_all_passthrough_devices(&vm_cfg, &guest, &[]).unwrap();
         let cpu = guest.get_by_path("/cpus/cpu@0").unwrap().as_node();
 
         for property_name in [
@@ -2059,7 +2093,7 @@ mod tests {
         }
         let _guard = crate::native_power::test_serial_guard();
         rdif_cpufreq::native::reset_host_state_for_test();
-        let mut config = AxVMConfig::default_for_test(1, "provided");
+        let config = AxVMConfig::default_for_test(1, "provided");
         let mut fdt = Fdt::new();
         let root = fdt.root_id();
         let cpu = fdt.add_node(root, Node::new("cpu@0"));
@@ -2071,8 +2105,8 @@ mod tests {
         compatible.set_string("arm,scmi-smc");
         fdt.node_mut(scmi).unwrap().set_property(compatible);
         validate_provided_native_power(&fdt, &config).unwrap();
-        let sanitized = sanitize_provided_guest_fdt(fdt.encode().as_ref(), &mut config).unwrap();
-        let sanitized_fdt = Fdt::from_bytes(&sanitized).unwrap();
+        let sanitized = sanitize_provided_guest_fdt(fdt.encode().as_ref(), &config, None).unwrap();
+        let sanitized_fdt = Fdt::from_bytes(&sanitized.bytes).unwrap();
         let cpu = sanitized_fdt.get_by_path("/cpu@0").unwrap().as_node();
         assert!(cpu.get_property("cpu-supply").is_none());
 
@@ -2085,7 +2119,7 @@ mod tests {
         ));
         let error = validate_provided_native_power(&fdt, &native_config).unwrap_err();
         assert!(error.to_string().contains("supplied DTB"), "{error}");
-        assert!(sanitize_provided_guest_fdt(fdt.encode().as_ref(), &mut native_config).is_err());
+        assert!(sanitize_provided_guest_fdt(fdt.encode().as_ref(), &native_config, None).is_err());
     }
 
     #[test]
@@ -2113,11 +2147,12 @@ mod tests {
 
         let assigned = super::project_protected_power_providers(
             &mut tree,
+            None,
             &[String::from("/pmic")],
             Some(std::slice::from_ref(&domain)),
         )
         .unwrap();
-        assert_eq!(assigned, std::vec![domain]);
+        assert_eq!(assigned.domains, std::vec![domain]);
 
         let mmc = tree.inner().get_by_path("/mmc").unwrap().as_node();
         for name in ["sd-uhs-sdr104", "mmc-hs200-1_8v", "cap-sd-highspeed"] {
@@ -2175,6 +2210,7 @@ mod tests {
             .map(|property| property.get_u32_iter().collect::<Vec<_>>())
             .unwrap();
         assert_eq!(gpios.len(), 3);
+        assert_eq!(assigned.gpio_phandles, [gpios[0]]);
         assert_eq!(gpios[1..], [0, 0]);
         let gpio = tree
             .inner()
@@ -2204,9 +2240,13 @@ mod tests {
         let mmc = tree.add_node(root, Node::new("mmc"));
         tree.set_property(mmc, prop_u32("vqmmc-supply", 0x10))
             .unwrap();
-        let error =
-            super::project_protected_power_providers(&mut tree, &[String::from("/pmic")], None)
-                .unwrap_err();
+        let error = super::project_protected_power_providers(
+            &mut tree,
+            None,
+            &[String::from("/pmic")],
+            None,
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("vqmmc"), "{error}");
     }
 
@@ -2243,8 +2283,7 @@ mod tests {
             provider_path: "/spi@feb20000/rk806single@0/regulators/PLDO_REG5".into(),
             levels_uv: std::vec![1_800_000, 3_300_000],
         };
-        let mut assigned = Vec::new();
-        let dtb = super::create_guest_fdt_with_protected_providers(
+        let projected = super::create_guest_fdt_with_protected_providers(
             &host,
             &selected,
             &cfg,
@@ -2253,11 +2292,11 @@ mod tests {
             super::ProtectedPowerProjection {
                 protected_paths: &protected,
                 mediated_voltage_domains: Some(std::slice::from_ref(&domain)),
-                assigned_voltage_domains: &mut assigned,
             },
         )
         .unwrap();
-        assert_eq!(assigned, std::vec![domain]);
+        assert_eq!(projected.power.domains, std::vec![domain]);
+        let dtb = projected.bytes;
         FdtTree::from_bytes(&dtb)
             .unwrap()
             .validate_phandles()

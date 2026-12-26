@@ -14,18 +14,167 @@ license = "Apache-2.0"
 bitflags.workspace = true
 ax-sync = { workspace = true, features = ["sleep"] }
 thiserror.workspace = true
+vstd = { version = "=0.0.0-2026-12-20-0236", default-features = false, features = ["alloc"], optional = true }
 
 [features]
 default = ["USE_MULTILEVEL_CACHE"]
 host-test = ["std"]
 std = []
 USE_MULTILEVEL_CACHE = [] #启用多级缓存
+verus = ["dep:vstd"]
 
-# `cfg(kani)` is set by the Kani model checker, which proves this crate's harnesses.
+[package.metadata.verus]
+verify = true
+
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
 unsafe_op_in_unsafe_fn = "deny"
 
 [lints.clippy]
 missing_safety_doc = "deny"
 undocumented_unsafe_blocks = "deny"
+
+[package.metadata.tgoskits.verification]
+features = ["verus"]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "directory_entry_parse_is_total"
+production = ["rsext4::entries::iterator::Ext4DirEntryInfo::parse_from_bytes"]
+proofs = ["rsext4::entries::verification::directory_entry_parse_is_total"]
+note = "directory_entry_parse_is_total"
+witnesses = ["rsext4::entries::verification::witness_entry_parse_succeeds"]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "directory_block_walk_ends_inside_its_block"
+production = ["rsext4::entries::iterator::DirEntryIterator::next"]
+proofs = ["rsext4::entries::verification::directory_block_walk_ends_inside_its_block"]
+note = "directory_block_walk_ends_inside_its_block"
+witnesses = [
+  "rsext4::entries::verification::witness_walk_yields_multiple_entries",
+  "rsext4::entries::verification::witness_two_twelve_byte_records",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "directory_block_yields_two_twelve_byte_records"
+production = ["rsext4::entries::iterator::DirEntryIterator::next"]
+proofs = ["rsext4::entries::verification::directory_block_yields_two_twelve_byte_records"]
+note = "directory_block_yields_two_twelve_byte_records"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "group_descriptor_decode_is_total_and_stays_in_its_record"
+production = ["rsext4::blockgroup_description::desc::Ext4GroupDesc::decode_checked"]
+proofs = ["rsext4::blockgroup_description::verification::group_descriptor_decode_is_total_and_stays_in_its_record"]
+note = "group_descriptor_decode_is_total_and_stays_in_its_record"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "extent_records_decode_reads_only_twelve_bytes"
+production = [
+  "rsext4::disknode::extent::Ext4ExtentHeader::decode_disk_bytes",
+  "rsext4::disknode::extent::Ext4ExtentIdx::decode_disk_bytes",
+  "rsext4::disknode::extent::Ext4Extent::decode_disk_bytes",
+]
+proofs = ["rsext4::disknode::verification::extent_records_decode_reads_only_twelve_bytes"]
+note = "extent_records_decode_reads_only_twelve_bytes"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "extent_node_parse_is_total"
+production = ["rsext4::extents_tree::root::ExtentTree::parse_node"]
+proofs = ["rsext4::extents_tree::verification::extent_node_parse_is_total"]
+note = "extent_node_parse_is_total"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "superblock_decode_reads_only_its_record"
+production = [
+  "rsext4::superblock::types::Ext4Superblock::decode_disk_bytes",
+  "rsext4::superblock::types::Ext4Superblock::disk_size_verified",
+]
+proofs = ["rsext4::superblock::verification::superblock_decode_reads_only_its_record"]
+note = "superblock_decode_reads_only_its_record"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "software_crc32c_tail_step_equals_bitwise_definition"
+production = [
+  "rsext4::crc32c::crc32c::crc32c_update",
+  "rsext4::crc32c::crc32c::crc32c_init",
+  "rsext4::crc32c::crc32c::crc32c_finalize",
+]
+proofs = ["rsext4::crc32c::crc32c::verification::software_crc32c_tail_step_equals_bitwise_definition"]
+note = "software_crc32c_tail_step_equals_bitwise_definition"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "software_crc32c_tables_equal_bitwise_definition"
+production = ["rsext4::crc32c::crc32c::crc32c_update"]
+proofs = ["rsext4::crc32c::crc32c::verification::software_crc32c_tables_equal_bitwise_definition"]
+note = "software_crc32c_tables_equal_bitwise_definition"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "block_bitmap_queries_match_readable_view"
+production = [
+  "rsext4::bitmap::block::BlockBitmap::is_allocated",
+  "rsext4::bitmap::block::BlockBitmap::is_free",
+  "rsext4::bitmap::block::BlockBitmap::find_first_free",
+  "rsext4::bitmap::block::BlockBitmap::find_contiguous_free",
+  "rsext4::bitmap::block::BlockBitmap::count_free",
+  "rsext4::bitmap::block::BlockBitmap::count_allocated",
+]
+proofs = ["rsext4::bitmap::verification::block_bitmap_queries_match_readable_view"]
+note = "block_bitmap_queries_match_readable_view"
+witnesses = [
+  "rsext4::bitmap::verification::witness_no_contiguous_solution",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "block_bitmap_single_updates_commit_or_leave_bytes"
+production = [
+  "rsext4::bitmap::block::BlockBitmap::allocate",
+  "rsext4::bitmap::block::BlockBitmap::free",
+]
+proofs = [
+  "rsext4::bitmap::verification::block_bitmap_single_updates_commit_or_leave_bytes",
+]
+note = "block_bitmap_single_updates_commit_or_leave_bytes"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "block_bitmap_batch_updates_commit_or_leave_bytes"
+production = [
+  "rsext4::bitmap::block::BlockBitmap::allocate_range",
+  "rsext4::bitmap::block::BlockBitmap::free_range",
+]
+proofs = [
+  "rsext4::bitmap::verification::block_bitmap_batch_updates_commit_or_leave_bytes",
+]
+note = "block_bitmap_batch_updates_commit_or_leave_bytes"
+witnesses = [
+  "rsext4::bitmap::verification::witness_cross_byte_allocation",
+  "rsext4::bitmap::verification::witness_out_of_range_after_prefix",
+  "rsext4::bitmap::verification::witness_conflict_before_out_of_range",
+  "rsext4::bitmap::verification::witness_u32_max_boundary_requests",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "block_allocator_scans_and_updates_bitmap"
+production = [
+  "rsext4::bmalloc::block::BlockAllocator::alloc_block_in_group",
+  "rsext4::bmalloc::block::BlockAllocator::alloc_contiguous_blocks",
+  "rsext4::bmalloc::block::BlockAllocator::free_block",
+  "rsext4::bmalloc::block::BlockAllocator::free_blocks",
+  "rsext4::bmalloc::block::BlockAllocator::block_to_global",
+  "rsext4::bmalloc::error::map_bitmap_error",
+  "rsext4::bmalloc::BGIndex::absolute_block",
+  "rsext4::bitmap::ops::is_allocated_bitmap",
+  "rsext4::bitmap::ops::find_first_free_bitmap",
+  "rsext4::bitmap::ops::find_contiguous_free_bitmap",
+  "rsext4::bitmap::ops::allocate_bitmap",
+  "rsext4::bitmap::ops::free_bitmap",
+  "rsext4::bitmap::ops::allocate_range_bitmap",
+  "rsext4::bitmap::ops::free_range_bitmap",
+]
+proofs = [
+  "rsext4::bmalloc::verification::block_allocator_scans_and_updates_bitmap",
+]
+note = "block_allocator_scans_and_updates_bitmap"
+witnesses = [
+  "rsext4::bmalloc::verification::witness_allocator_cross_byte_allocation",
+  "rsext4::bmalloc::verification::witness_allocator_no_solution",
+  "rsext4::bmalloc::verification::witness_allocator_zero_count_rejected",
+]

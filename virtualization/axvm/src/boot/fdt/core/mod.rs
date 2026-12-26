@@ -101,8 +101,36 @@ pub fn prepare_dtb_guest(
     }
 
     let guest_dtb = build_guest_dtb(vm_config, vm_create_config, provided_dtb, host_fdt_bytes)?;
-    enrich_guest_config(vm_config, vm_create_config, guest_dtb.as_ref())?;
-    Ok(guest_dtb)
+    let Some(guest) = guest_dtb else {
+        clear_unresolved_dtb_config(vm_config, vm_create_config);
+        return Ok(None);
+    };
+    guest
+        .resolve_passthrough(vm_config, vm_create_config, host_fdt_bytes)
+        .map(Some)
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+impl create::ProjectedFdt {
+    /// Consume the projection with its own phandles before publishing the voltage domains.
+    fn resolve_passthrough(
+        self,
+        vm_config: &mut AxVMConfig,
+        vm_create_config: &GuestConfig,
+        host_dtb: Option<&[u8]>,
+    ) -> AxVmResult<GuestDtbImage> {
+        validate_reserved_memory(&self.bytes)?;
+        parser::resolve_projected_passthrough(
+            vm_config,
+            vm_create_config,
+            &self.bytes,
+            host_dtb,
+            &self.power.gpio_phandles,
+        )?;
+        reject_mutable_native_power_overlap(vm_config)?;
+        vm_config.set_mediated_voltage_domains(self.power.domains);
+        Ok(GuestDtbImage::new(self.bytes))
+    }
 }
 
 /// Applies the console-source priority to the machine serial profile.
@@ -338,10 +366,10 @@ fn skip_guest_dtb(vm_config: &mut AxVMConfig, vm_create_config: &mut GuestConfig
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 fn build_guest_dtb(
     vm_config: &mut AxVMConfig,
-    vm_create_config: &mut GuestConfig,
+    vm_create_config: &GuestConfig,
     provided_dtb: Option<Vec<u8>>,
     host_fdt_bytes: Option<&'static [u8]>,
-) -> AxVmResult<Option<GuestDtbImage>> {
+) -> AxVmResult<Option<create::ProjectedFdt>> {
     match (host_fdt_bytes, provided_dtb) {
         (Some(host_bytes), Some(provided)) => {
             let host_fdt = parse_host_fdt(host_bytes)?;
@@ -349,13 +377,29 @@ fn build_guest_dtb(
             info!("VM[{}] found DTB, parsing...", vm_config.id());
             let provided_fdt = parse_host_fdt(&provided)?;
             create::validate_provided_native_power(&provided_fdt, vm_config)?;
+            if vm_config.uses_host_profile() {
+                // Physical holes belong to the host, even when the supplied
+                // firmware omits a controller or selects a different console.
+                if selected_guest_fdt_policy().require_host_resources {
+                    reserve_excluded_device_ranges(vm_config, vm_create_config, host_bytes)?;
+                } else {
+                    parser::reserve_host_interrupt_controllers(
+                        vm_config,
+                        vm_create_config,
+                        &host_fdt,
+                    )?;
+                }
+            }
             reserve_excluded_device_ranges(vm_config, vm_create_config, &provided)?;
             let updated = update_provided_fdt(&provided, Some(host_bytes), vm_create_config)?;
-            let updated = create::sanitize_provided_guest_fdt(&updated, vm_config)?;
+            let updated =
+                create::sanitize_provided_guest_fdt(&updated, vm_config, Some(&host_fdt))?;
             crate::boot::fdt::core::parser::configure_explicit_scmi_whitelist(
-                &host_fdt, &updated, vm_config,
+                &host_fdt,
+                &updated.bytes,
+                vm_config,
             )?;
-            Ok(Some(GuestDtbImage::new(updated)))
+            Ok(Some(updated))
         }
         (Some(host_bytes), None) => {
             let host_fdt = parse_host_fdt(host_bytes)?;
@@ -364,9 +408,7 @@ fn build_guest_dtb(
                 "VM[{}] DTB not found, generating from the VM configuration",
                 vm_config.id()
             );
-            setup_guest_fdt_from_vmm(host_bytes, vm_config, vm_create_config)
-                .map(GuestDtbImage::new)
-                .map(Some)
+            setup_guest_fdt_from_vmm(host_bytes, vm_config, vm_create_config).map(Some)
         }
         (None, Some(provided)) => {
             info!("VM[{}] found DTB, parsing...", vm_config.id());
@@ -374,8 +416,8 @@ fn build_guest_dtb(
             create::validate_provided_native_power(&provided_fdt, vm_config)?;
             reserve_excluded_device_ranges(vm_config, vm_create_config, &provided)?;
             let updated = update_provided_fdt(&provided, None, vm_create_config)?;
-            let updated = create::sanitize_provided_guest_fdt(&updated, vm_config)?;
-            Ok(Some(GuestDtbImage::new(updated)))
+            let updated = create::sanitize_provided_guest_fdt(&updated, vm_config, None)?;
+            Ok(Some(updated))
         }
         (None, None) => {
             warn!(
@@ -408,25 +450,6 @@ fn select_guest_machine_resources(
 fn parse_host_fdt(host_fdt_bytes: &[u8]) -> AxVmResult<fdt_edit::Fdt> {
     fdt_edit::Fdt::from_bytes(host_fdt_bytes)
         .map_err(|err| ax_err_type!(InvalidData, format!("Failed to parse host FDT: {err:#?}")))
-}
-
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-fn enrich_guest_config(
-    vm_config: &mut AxVMConfig,
-    vm_create_config: &mut GuestConfig,
-    guest_dtb: Option<&GuestDtbImage>,
-) -> AxVmResult {
-    let Some(dtb) = guest_dtb.map(GuestDtbImage::as_bytes) else {
-        clear_unresolved_dtb_config(vm_config, vm_create_config);
-        return Ok(());
-    };
-
-    validate_reserved_memory(dtb)?;
-    // Interrupt discovery needs the original FDT selectors. Address resolution
-    // replaces them with MMIO mappings whose names need not be node paths.
-    parse_vm_interrupt(vm_config, vm_create_config, dtb)?;
-    parse_passthrough_devices_address(vm_config, vm_create_config, dtb)?;
-    reject_mutable_native_power_overlap(vm_config)
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]

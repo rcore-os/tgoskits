@@ -37,8 +37,9 @@ fn phdr(file: &mut [u8], at: usize, kind: u32, flags: u32, fields: [u64; 5]) {
 /// PT_NOTE, PT_DYNAMIC, two relocations and the linker's symbol pair.
 fn valid_file(arch: Architecture) -> Vec<u8> {
     let (machine, relative, instruction) = match arch {
-        Riscv64 => (243, 3, 0x0001),         // c.nop
-        Aarch64 => (183, 1027, 0xd503_201f), // nop
+        Riscv64 => (243, 3, 0x0001),             // c.nop
+        Aarch64 => (183, 1027, 0xd503_201f),     // nop
+        Architecture::X86_64 => (62, 8, 0x9066), // 2-byte nop
     };
     let mut file = vec![0; 0x2000];
     file[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
@@ -136,8 +137,13 @@ fn copied_image(layout: &Layout, file: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn accepts_both_architectures_and_uses_the_hot_entry_at_the_actual_base() {
-    for arch in [Riscv64, Aarch64] {
+fn accepts_all_architectures_and_uses_the_hot_entry_at_the_actual_base() {
+    for arch in [
+        Riscv64,
+        Aarch64,
+        #[cfg(feature = "x86_64-elf")]
+        Architecture::X86_64,
+    ] {
         let file = valid_file(arch);
         let layout = parse(&file, arch).unwrap();
         assert_eq!(layout.span(), 0x600);
@@ -354,6 +360,43 @@ fn first_instruction_must_fit_in_the_same_executable_file_range() {
         assert!(matches!(
             probe_layout(&arm.as_slice(), Aarch64),
             Err(ImageError::Invalid(InvalidImage::Entry))
+        ));
+    }
+}
+
+#[cfg(feature = "x86_64-elf")]
+#[test]
+fn x86_64_decodes_the_first_instruction_within_its_executable_file_range() {
+    let mut file = valid_file(Architecture::X86_64);
+    Le::write_u64(&mut file[DESC + 12..], 0x1ff);
+    file[TEXT + 0x1ff] = 0x90;
+    let layout = parse(&file, Architecture::X86_64).unwrap();
+    let mut image = copied_image(&layout, &file);
+    assert_eq!(
+        layout.validate_image_bytes(&image, PHYS).unwrap().entry,
+        PHYS + 0x1ff
+    );
+    image[0x1ff] = 0x66;
+    assert_eq!(
+        layout.validate_image_bytes(&image, PHYS),
+        Err(InvalidImage::Entry)
+    );
+    file[TEXT + 0x1ff] = 0x66;
+    file[DATA] = 0x90;
+    assert!(matches!(
+        probe_layout(&file.as_slice(), Architecture::X86_64),
+        Err(ImageError::Invalid(InvalidImage::Entry))
+    ));
+}
+
+#[cfg(not(feature = "x86_64-elf"))]
+#[test]
+fn rejects_x86_64_when_decoding_is_disabled() {
+    let valid = valid_file(Architecture::X86_64);
+    for file in [valid.as_slice(), &[]] {
+        assert!(matches!(
+            probe_layout(&file, Architecture::X86_64),
+            Err(ImageError::Invalid(InvalidImage::UnsupportedArchitecture))
         ));
     }
 }
