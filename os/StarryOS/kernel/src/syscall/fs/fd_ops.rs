@@ -190,10 +190,14 @@ impl OpaquePath {
         add_file_like(Arc::new(path), cloexec)
     }
 
-    fn reopen(&self, current: &crate::task::UserTaskRef, flags: u32) -> StarryResult<i32> {
+    fn reopen(
+        &self,
+        current: &crate::task::UserTaskRef,
+        flags: u32,
+    ) -> StarryResult<i32> {
         match self {
             Self::Pipe(pipe) => reopen_proc_pipe(current, pipe, flags),
-            Self::Namespace(ns) => open_namespace(ns.clone(), flags),
+            Self::Namespace(ns) => open_namespace(ns.clone(), flags, &current.as_thread().cred()),
             Self::Metadata { stat, .. } => unsupported_opaque_open(*stat),
         }
     }
@@ -255,9 +259,9 @@ fn open_proc_target(
         return OpaquePath::open(target, flags);
     }
     match target {
-        ProcTerminal::Namespace(ns) => open_namespace(ns, flags),
+        ProcTerminal::Namespace(ns) => open_namespace(ns, flags, &current.as_thread().cred()),
         ProcTerminal::Descriptor(file) => match file.downcast_arc::<NsFd>() {
-            Ok(ns) => open_namespace(ns, flags),
+            Ok(ns) => open_namespace(ns, flags, &current.as_thread().cred()),
             Err(file) => {
                 if let Some(pipe) = file.downcast_ref::<Pipe>() {
                     let path = pipe.anonymous_path();
@@ -281,9 +285,13 @@ fn unsupported_opaque_open(stat: Kstat) -> StarryResult<i32> {
     })
 }
 
-fn open_namespace(ns: Arc<NsFd>, flags: u32) -> StarryResult<i32> {
-    if flags & O_ACCMODE != O_RDONLY || flags & O_TRUNC != 0 {
-        return Err(StarryError::OperationNotPermitted);
+fn open_namespace(ns: Arc<NsFd>, flags: u32, cred: &Cred) -> StarryResult<i32> {
+    // nsfs inodes are S_IRUGO (0444), so Linux's may_open requires
+    // CAP_DAC_OVERRIDE for a write access mode or O_TRUNC and rejects
+    // unprivileged callers with EACCES.
+    let requests_write = flags & O_ACCMODE != O_RDONLY || flags & O_TRUNC != 0;
+    if requests_write && !cred.has_cap_dac_override() {
+        return Err(StarryError::PermissionDenied);
     }
     add_file_like(ns, flags & O_CLOEXEC != 0)
 }
