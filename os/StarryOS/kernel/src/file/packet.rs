@@ -211,8 +211,11 @@ impl PacketSocket {
                     let mut state = self.state.lock();
                     state.pending.take().ok_or(crate::StarryError::WouldBlock)?
                 };
+                // A short return is a capacity truncation: the caller raises
+                // MSG_TRUNC, matching Linux `packet_recvmsg`.
+                let full = data.len();
                 let written = dst.write(&data)?;
-                Ok((written, from))
+                Ok((written, from, written < full))
             }),
         )
         .into_result()?
