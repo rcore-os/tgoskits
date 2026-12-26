@@ -16,6 +16,12 @@ struct FaultAfter {
     copied: usize,
 }
 
+/// Target that declines a non-empty copy with `Ok(0)` — the shape the real
+/// `AspaceCopyTarget` used to have for a zero-delivery fault (review
+/// 6478772524: `Ok(0)` made AIO reads report res = 0, indistinguishable
+/// from EOF).
+struct ZeroDelivery;
+
 impl CopyTarget for FaultAfter {
     fn copy_out(&mut self, _addr: VirtAddr, buf: &[u8]) -> Result<usize, starry_vm::VmError> {
         if self.copied >= self.ok_bytes {
@@ -25,6 +31,12 @@ impl CopyTarget for FaultAfter {
         let n = room.min(buf.len());
         self.copied += n;
         Ok(n)
+    }
+}
+
+impl CopyTarget for ZeroDelivery {
+    fn copy_out(&mut self, _addr: VirtAddr, _buf: &[u8]) -> Result<usize, starry_vm::VmError> {
+        Ok(0)
     }
 }
 
@@ -111,6 +123,50 @@ fn write_partial_zero_progress_fault_is_error() {
     let err = cursor.write_partial(b"x").unwrap_err();
     assert!(matches!(err, starry_vm::VmError::BadAddress));
     assert_eq!(cursor.remaining_mut(), 8);
+}
+
+#[test]
+fn write_partial_zero_delivery_ok_zero_is_error() {
+    // Same contract when the backend signals the zero-delivery fault as
+    // `Ok(0)` instead of `Err` (the real AspaceCopyTarget shape): zero
+    // delivery with data available must be BadAddress, never a silent 0
+    // (Linux `filemap_read`: `already_read ? already_read : error`).
+    let segs = [CopySegment {
+        addr: VirtAddr::from_usize(0),
+        len: 8,
+    }];
+    let mut cursor = CopyCursor::new(&segs, ZeroDelivery);
+    let err = cursor.write_partial(b"x").unwrap_err();
+    assert!(matches!(err, starry_vm::VmError::BadAddress));
+    assert_eq!(cursor.remaining_mut(), 8);
+}
+
+#[test]
+fn write_partial_empty_request_stays_ok_zero() {
+    // The zero-length request completes with 0 and must not become an error
+    // (probe Z4/Z5), even against a zero-delivery backend.
+    let segs = [CopySegment {
+        addr: VirtAddr::from_usize(0),
+        len: 8,
+    }];
+    let mut cursor = CopyCursor::new(&segs, ZeroDelivery);
+    assert_eq!(cursor.write_partial(b"").unwrap(), 0);
+}
+
+#[test]
+fn write_partial_later_segment_zero_delivery_keeps_prefix() {
+    // Once bytes landed, a zero-delivery fault on a later segment stops the
+    // transfer at the delivered prefix instead of erroring (probe Z3).
+    let segs = segs();
+    let mut cursor = CopyCursor::new(&segs, FaultAfter {
+        ok_bytes: 4,
+        copied: 0,
+    });
+    // 8 bytes into two 4-byte segments: the first segment fills, the second
+    // faults at its first byte — 4 bytes are delivered, no error.
+    let n = cursor.write_partial(b"abcdefgh").unwrap();
+    assert_eq!(n, 4);
+    assert_eq!(cursor.remaining_mut(), 4);
 }
 
 #[test]

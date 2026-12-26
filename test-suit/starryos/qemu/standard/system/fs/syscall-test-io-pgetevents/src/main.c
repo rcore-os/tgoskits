@@ -135,11 +135,192 @@ static void test_aio_torn_read_short_counts(void)
     munmap(area, (size_t)page * 2);
 }
 
+/* Linux import_ubuf clamps the request length to MAX_RW_COUNT
+ * (0x7ffff000) before any transfer, and fs/aio.c aio_read streams through
+ * the user iterator: probe H1/H5 show a huge aio_nbytes is accepted and
+ * completes with the clamped/file-sized count — never a giant kernel
+ * allocation (review 6478772524 blocker 1). */
+static void test_aio_import_clamps_huge_nbytes(void)
+{
+    static const char expected[] = "aio-data";
+    const size_t expected_len = sizeof(expected) - 1;
+    int fd = (int)syscall(SYS_memfd_create, "aio-huge-nbytes", 0);
+    CHECK(fd >= 0, "create huge-nbytes read source");
+    if (fd < 0)
+        return;
+    CHECK_RET(write(fd, expected, expected_len), (ssize_t)expected_len,
+              "initialize huge-nbytes read source");
+    static char buffer[8];
+    aio_context_t ctx = 0;
+    CHECK_RET(syscall(SYS_io_setup, 4, &ctx), 0, "create huge-nbytes context");
+    if (ctx != 0) {
+        struct iocb cb = {0};
+        cb.aio_data = 0x7788;
+        cb.aio_lio_opcode = 0; /* IOCB_CMD_PREAD */
+        cb.aio_fildes = (uint32_t)fd;
+        cb.aio_buf = (uint64_t)(uintptr_t)buffer;
+        cb.aio_nbytes = (uint64_t)1 << 40;
+        struct iocb *requests[] = {&cb};
+        long submitted = syscall(SYS_io_submit, ctx, 1, requests);
+        CHECK(submitted == 1, "huge aio_nbytes is accepted at submit");
+        if (submitted == 1) {
+            struct io_event event = {0};
+            struct timespec timeout = {2, 0};
+            CHECK_RET(syscall(SYS_io_getevents, ctx, 1, 1, &event, &timeout), 1,
+                      "huge aio_nbytes completes without a giant allocation");
+            CHECK(event.res == (ssize_t)expected_len && event.res2 == 0,
+                  "huge aio_nbytes transfers the clamped file-sized count");
+            CHECK(memcmp(buffer, expected, expected_len) == 0,
+                  "huge aio_nbytes filled the user buffer");
+        }
+        /* The clamp boundary itself: MAX_RW_COUNT + 1 behaves the same. */
+        memset(buffer, 0, sizeof(buffer));
+        memset(&cb, 0, sizeof(cb));
+        cb.aio_data = 0x7799;
+        cb.aio_lio_opcode = 0; /* IOCB_CMD_PREAD */
+        cb.aio_fildes = (uint32_t)fd;
+        cb.aio_buf = (uint64_t)(uintptr_t)buffer;
+        cb.aio_nbytes = 0x7ffff000ULL + 1;
+        cb.aio_offset = 0;
+        submitted = syscall(SYS_io_submit, ctx, 1, requests);
+        CHECK(submitted == 1, "MAX_RW_COUNT + 1 is accepted at submit");
+        if (submitted == 1) {
+            struct io_event event = {0};
+            struct timespec timeout = {2, 0};
+            CHECK_RET(syscall(SYS_io_getevents, ctx, 1, 1, &event, &timeout), 1,
+                      "MAX_RW_COUNT + 1 completes");
+            CHECK(event.res == (ssize_t)expected_len && event.res2 == 0,
+                  "MAX_RW_COUNT + 1 transfers the clamped file-sized count");
+        }
+        CHECK_RET(syscall(SYS_io_destroy, ctx), 0, "retire huge-nbytes context");
+    }
+    close(fd);
+}
+
+/* Linux access_ok rejects kernel-segment addresses at import — probe H7:
+ * io_submit itself fails with EFAULT (a mapping fault on a user-range
+ * address is the deferred case, probe A2/Z2). */
+static void test_aio_import_rejects_kernel_range_at_submit(void)
+{
+    int fd = (int)syscall(SYS_memfd_create, "aio-kernel-range", 0);
+    CHECK(fd >= 0, "create kernel-range read source");
+    if (fd < 0)
+        return;
+    static const char expected[] = "aio-data";
+    CHECK_RET(write(fd, expected, sizeof(expected) - 1), (ssize_t)(sizeof(expected) - 1),
+              "initialize kernel-range read source");
+    aio_context_t ctx = 0;
+    CHECK_RET(syscall(SYS_io_setup, 4, &ctx), 0, "create kernel-range context");
+    if (ctx != 0) {
+        struct iocb cb = {0};
+        cb.aio_data = 0x77aa;
+        cb.aio_lio_opcode = 0; /* IOCB_CMD_PREAD */
+        cb.aio_fildes = (uint32_t)fd;
+        cb.aio_buf = 0xffff800000000000ULL;
+        cb.aio_nbytes = 8;
+        struct iocb *requests[] = {&cb};
+        CHECK_ERR(syscall(SYS_io_submit, ctx, 1, requests), EFAULT,
+                  "kernel-segment destination is rejected at submit");
+        /* A wrapping range is rejected the same way (probe H8). */
+        cb.aio_buf = ~0ULL - 4;
+        cb.aio_nbytes = 0x7ffff000ULL;
+        CHECK_ERR(syscall(SYS_io_submit, ctx, 1, requests), EFAULT,
+                  "wrapping destination range is rejected at submit");
+        /* A zero-length request with a kernel-segment buffer is rejected
+         * too (probe Z6). */
+        cb.aio_buf = 0xffff800000000000ULL;
+        cb.aio_nbytes = 0;
+        CHECK_ERR(syscall(SYS_io_submit, ctx, 1, requests), EFAULT,
+                  "kernel-segment buffer is rejected even for zero length");
+        CHECK_RET(syscall(SYS_io_destroy, ctx), 0, "retire kernel-range context");
+    }
+    close(fd);
+}
+
+/* Linux filemap_read returns `already_read ? already_read : error`: zero
+ * delivery with data available is -EFAULT, while EOF and zero-length
+ * requests complete with 0 (probes Z1b/Z2/Z4). */
+static void test_aio_zero_delivery_is_efault(void)
+{
+    static const char expected[] = "aio-data";
+    const size_t expected_len = sizeof(expected) - 1;
+    int fd = (int)syscall(SYS_memfd_create, "aio-zero-delivery", 0);
+    CHECK(fd >= 0, "create zero-delivery read source");
+    if (fd < 0)
+        return;
+    CHECK_RET(write(fd, expected, expected_len), (ssize_t)expected_len,
+              "initialize zero-delivery read source");
+    aio_context_t ctx = 0;
+    CHECK_RET(syscall(SYS_io_setup, 4, &ctx), 0, "create zero-delivery context");
+    if (ctx != 0) {
+        /* Fully unmapped user-range destination: nothing can land. */
+        struct iocb cb = {0};
+        cb.aio_data = 0x77bb;
+        cb.aio_lio_opcode = 0; /* IOCB_CMD_PREAD */
+        cb.aio_fildes = (uint32_t)fd;
+        cb.aio_buf = 0x10;
+        cb.aio_nbytes = 8;
+        struct iocb *requests[] = {&cb};
+        long submitted = syscall(SYS_io_submit, ctx, 1, requests);
+        CHECK(submitted == 1, "unmapped user-range destination still submits");
+        if (submitted == 1) {
+            struct io_event event = {0};
+            struct timespec timeout = {1, 0};
+            CHECK_RET(syscall(SYS_io_getevents, ctx, 1, 1, &event, &timeout), 1,
+                      "zero-delivery read completes");
+            CHECK(event.res == -EFAULT && event.res2 == 0,
+                  "zero delivery with data available reports -EFAULT, not 0");
+        }
+        /* EOF zero delivery is success 0 (probe Z1b): read at the end of
+         * the source with the same unmapped destination. */
+        memset(&cb, 0, sizeof(cb));
+        cb.aio_data = 0x77cc;
+        cb.aio_lio_opcode = 0; /* IOCB_CMD_PREAD */
+        cb.aio_fildes = (uint32_t)fd;
+        cb.aio_buf = 0x10;
+        cb.aio_nbytes = 8;
+        cb.aio_offset = (int64_t)expected_len;
+        submitted = syscall(SYS_io_submit, ctx, 1, requests);
+        CHECK(submitted == 1, "EOF read with bad destination still submits");
+        if (submitted == 1) {
+            struct io_event event = {0};
+            struct timespec timeout = {1, 0};
+            CHECK_RET(syscall(SYS_io_getevents, ctx, 1, 1, &event, &timeout), 1,
+                      "EOF read completes");
+            CHECK(event.res == 0 && event.res2 == 0,
+                  "EOF zero delivery completes with 0");
+        }
+        /* A zero-length request completes with 0 even against a bad
+         * destination (probe Z4). */
+        memset(&cb, 0, sizeof(cb));
+        cb.aio_data = 0x77dd;
+        cb.aio_lio_opcode = 0; /* IOCB_CMD_PREAD */
+        cb.aio_fildes = (uint32_t)fd;
+        cb.aio_buf = 0x10;
+        cb.aio_nbytes = 0;
+        submitted = syscall(SYS_io_submit, ctx, 1, requests);
+        CHECK(submitted == 1, "zero-length read with bad destination submits");
+        if (submitted == 1) {
+            struct io_event event = {0};
+            struct timespec timeout = {1, 0};
+            CHECK_RET(syscall(SYS_io_getevents, ctx, 1, 1, &event, &timeout), 1,
+                      "zero-length read completes");
+            CHECK(event.res == 0 && event.res2 == 0,
+                  "zero-length read completes with 0");
+        }
+        CHECK_RET(syscall(SYS_io_destroy, ctx), 0, "retire zero-delivery context");
+    }
+    close(fd);
+}
+
 int main(void)
 {
     TEST_START("io_pgetevents syscall semantics");
     test_aio_read_completion_after_fd_close();
     test_aio_torn_read_short_counts();
+    test_aio_import_clamps_huge_nbytes();
+    test_aio_import_rejects_kernel_range_at_submit();
+    test_aio_zero_delivery_is_efault();
 
     aio_context_t ctx = 0;
     CHECK_RET(syscall(SYS_io_setup, 4, &ctx), 0,

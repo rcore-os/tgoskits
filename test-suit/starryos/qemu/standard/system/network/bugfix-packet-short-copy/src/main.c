@@ -210,36 +210,11 @@ int main(void)
     check((msg.msg_flags & MSG_TRUNC) != 0,
           "recvmsg raises MSG_TRUNC on capacity truncation");
 
-    /* 4. recvmmsg, the third receive entry point, follows the same rules:
-     * a torn copy reports EFAULT and consumes the frame, and the next clean
-     * receive sees the following reply. */
-    check(send_marked_request(fd, &local, &peer, gateway_ip, 207),
-          "queue reply tag 207 for the recvmmsg torn copy");
-    struct mmsghdr mmsg;
-    struct iovec miov[2];
-    miov[0].iov_base = area + page - 2;
-    miov[0].iov_len = 2;
-    miov[1].iov_base = area + page;
-    miov[1].iov_len = 64;
-    memset(&mmsg, 0, sizeof(mmsg));
-    mmsg.msg_hdr.msg_iov = miov;
-    mmsg.msg_hdr.msg_iovlen = 2;
-    errno = 0;
-    ret = recvmmsg(fd, &mmsg, 1, 0, NULL);
-    check(ret == -1 && errno == EFAULT,
-          "recvmmsg torn copy reports -1/EFAULT");
-    check(send_marked_request(fd, &local, &peer, gateway_ip, 208),
-          "queue reply tag 208 after the recvmmsg torn copy");
-    unsigned char clean[64];
-    struct iovec clean_iov;
-    clean_iov.iov_base = clean;
-    clean_iov.iov_len = sizeof(clean);
-    memset(&mmsg, 0, sizeof(mmsg));
-    mmsg.msg_hdr.msg_iov = &clean_iov;
-    mmsg.msg_hdr.msg_iovlen = 1;
-    ret = recvmmsg(fd, &mmsg, 1, 0, NULL);
-    check(ret == 1 && clean[27] == 208,
-          "recvmmsg consumes the torn frame and receives the next reply");
+    /* 4. recvmmsg parity for these semantics lives in the
+     * bugfix-recvmmsg-netlink-packet suite: the fix that lets recvmmsg
+     * accept AF_NETLINK/AF_PACKET is extracted to its own PR, and without it
+     * recvmmsg rejects the fd ENOTSOCK before any copy. Keeping the
+     * assertions there ties them to the change they exercise. */
 
     close(fd);
     printf("RESULT: %d passed / %d failed\n", passed, failed);
