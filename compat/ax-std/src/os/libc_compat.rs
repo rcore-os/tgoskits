@@ -3155,8 +3155,11 @@ mod net_stubs {
 #[cfg(not(feature = "net"))]
 pub use net_stubs::*;
 
-#[unsafe(no_mangle)]
-pub extern "C" fn __axstd_std_check_entry() {
+/// Enters the platform binary's compiler-generated main with an empty argument list.
+///
+/// The platform calls this once, after the runtime has initialized the file
+/// descriptor layer and before any application code runs.
+pub fn run_main() {
     unsafe extern "C" {
         safe fn main(argc: c_int, argv: *const *const c_char) -> c_int;
     }

@@ -40,6 +40,7 @@ impl EventFd {
     /// That saturated state reports POLLERR until userspace consumes it; the
     /// completion must not be discarded merely because userspace filled the
     /// counter. Call only from task/deferred context for poll fan-out.
+    #[cfg(feature = "graphics")]
     pub(crate) fn signal_kernel_saturating(&self, value: u64) {
         if value == 0 {
             return;

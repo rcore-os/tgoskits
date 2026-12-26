@@ -1,0 +1,36 @@
+//! Select the application library linked by this platform.
+
+#[cfg(feature = "app-arceos-arce-agent")]
+pub use arceos_arce_agent::run;
+#[cfg(feature = "app-arceos-axtest-sg2002-usb-msc")]
+pub use arceos_axtest_sg2002_usb_msc::run;
+#[cfg(feature = "app-arceos-component-bench")]
+pub use arceos_component_bench::run;
+#[cfg(feature = "app-arceos-helloworld")]
+pub use arceos_helloworld::run;
+#[cfg(feature = "app-arceos-httpclient")]
+pub use arceos_httpclient::run;
+#[cfg(feature = "app-arceos-httpserver")]
+pub use arceos_httpserver::run;
+#[cfg(feature = "app-arceos-io-test")]
+pub use arceos_io_test::run;
+#[cfg(feature = "app-arceos-ivshmem-publisher")]
+pub use arceos_ivshmem_publisher::run;
+#[cfg(feature = "app-arceos-ivshmem-subscriber")]
+pub use arceos_ivshmem_subscriber::run;
+#[cfg(feature = "app-arceos-pci-memory-test")]
+pub use arceos_pci_memory_test::run;
+#[cfg(feature = "app-arceos-scheduler-latency-bench")]
+pub use arceos_scheduler_latency_bench::run;
+#[cfg(feature = "app-arceos-shell")]
+pub use arceos_shell::run;
+#[cfg(feature = "app-arceos-thread-test")]
+pub use arceos_thread_test::run;
+#[cfg(feature = "app-arceos-tokio-test")]
+pub use arceos_tokio_test::run;
+#[cfg(feature = "app-arceos-virtio-blk-test")]
+pub use arceos_virtio_blk_test::run;
+#[cfg(feature = "app-arceos-virtio-net-peer")]
+pub use arceos_virtio_net_peer::run;
+#[cfg(feature = "app-task-switch")]
+pub use task_switch::run;

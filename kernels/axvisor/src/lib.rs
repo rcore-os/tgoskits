@@ -5,6 +5,28 @@ extern crate alloc;
 /// Hardware interfaces used by the kernel runtime.
 #[cfg(target_env = "musl")]
 pub use ax_plat as platform;
+#[cfg(target_env = "musl")]
+pub use ax_plat::boot::{PrimaryBoot, SecondaryBoot};
+#[cfg(all(target_env = "musl", feature = "smp"))]
+pub use ax_runtime::start_secondary;
+#[cfg(all(target_env = "musl", feature = "runtime"))]
+pub use ax_runtime::{task, terminate};
+
+/// Starts the host runtime and runs an application that owns guest startup.
+///
+/// The application can initialize its backend and then call
+/// [`backend::boot_guests`] before entering its management loop. Returning
+/// from the application shuts down the platform.
+#[cfg(all(target_env = "musl", feature = "runtime"))]
+pub fn start(boot: PrimaryBoot, application: impl FnOnce()) -> ! {
+    ax_runtime::start(boot, ax_runtime::RootPolicy::Deferred, application)
+}
+
+/// Initializes the host runtime and dispatches the platform binary's Rust entry.
+#[cfg(all(target_env = "musl", feature = "std-compat"))]
+pub fn start_std(boot: PrimaryBoot) -> ! {
+    start(boot, ax_std::os::libc_compat::run_main)
+}
 
 /// Bootstrap and management interfaces for a platform-supplied guest backend.
 pub mod backend;
@@ -41,8 +63,7 @@ cfg_select! {
         mod sync;
         mod vm_pool;
 
-        pub use ax_runtime::start_secondary;
-        pub use run::{run, start_std};
+        pub use run::run;
     }
     _ => {}
 }

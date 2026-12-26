@@ -4,12 +4,17 @@
 pub use ax_runtime::start_secondary as start_runtime_secondary;
 pub use ax_runtime::{
     RootPolicy, start as start_runtime,
-    task::thread::TaskError,
-    thread::{UserExecutionContext, UserRegisterImage},
+    task::{sync::RawSpinLock, thread::TaskError},
+    thread::{
+        TaskAddressSpace, UserContextOptions, UserExecutionContext, UserRegisterImage,
+        builder as thread_builder, prepare_user_thread,
+    },
 };
 pub use starry_signal::{
-    RestoredSignalFrame, SignalFrameBackend, SignalHandlerFrame, SignalInfo, SignalOSAction,
-    VmError, VmIo, VmResult, api::ThreadSignalManager,
+    RestoredSignalFrame, SignalAction, SignalActionFlags, SignalDisposition, SignalError,
+    SignalFrameBackend, SignalHandlerFrame, SignalInfo, SignalOSAction, SignalResult, SignalSet,
+    SignalStack, Signo, VmError, VmIo, VmResult,
+    api::{GroupExit, ProcessSignalManager, SignalActions, ThreadSignalManager},
 };
 
 /// Whether an interrupted syscall result may be restarted by `SA_RESTART`.

@@ -157,49 +157,15 @@ devices and boot arguments.
 
 ## How to write ArceOS apps
 
-Rust applications selected by the root `xtask` are Cargo workspace packages.
-C applications may remain outside the workspace and use the compatibility Make
-flow. The current example is
-[`apps/arceos/helloworld`](../../apps/arceos/helloworld); the upstream
-[app-helloworld](https://github.com/arceos-org/app-helloworld) and
-[arceos-apps](https://github.com/arceos-org/arceos-apps) repositories provide
-additional references.
-
 ### Rust
 
-1. Create a package under `apps/arceos` and add it to the root workspace
-   `members` list. Use a unique Cargo package name; commands select the
-   application with `--package`.
-2. Add `ax-std` and its application feature to `Cargo.toml`:
+An application is a library. The platform calls its public `run` function after the kernel and standard library have initialized. See [Hello World](../../apps/arceos/helloworld) and the [platform binary](../../platforms/examples/axplat-dyn/arceos).
 
-    ```toml
-    [package]
-    name = "my-arceos-app"
-    version = "0.1.0"
-    edition.workspace = true
-
-    [features]
-    default = ["arceos"]
-    arceos = ["dep:ax-std", "ax-std/arceos"]
-
-    [dependencies]
-    ax-std = { workspace = true, optional = true, features = ["default"] }
-    ```
-
-3. Call library functions from `ax-std` in your code, just like the Rust [std](https://doc.rust-lang.org/std/) library.
-
-    Current applications use an ordinary `fn main()`. The `std` PIE build path
-    does not require `no_std`, `no_main`, or `#[unsafe(no_mangle)]`; see the
-    [hello-world entry point](../../apps/arceos/helloworld/src/main.rs).
-
-4. Build and run the package through the root `xtask`. Add `--config <path>`
-   when a custom build config is needed, and `--qemu-config <path>` to select
-   devices or boot arguments:
-
-    ```bash
-    cargo xtask arceos build --package my-arceos-app --arch aarch64
-    cargo xtask arceos qemu --package my-arceos-app --arch aarch64
-    ```
+```rust
+pub fn run() {
+    println!("Hello, world!");
+}
+```
 
 ### C
 
@@ -248,14 +214,9 @@ You may need to select the corresponding device drivers by setting the
 `FEATURES` variable. For x86_64 QEMU builds, prefer the `cargo xtask`
 `axplat-dyn` flow instead of the removed in-tree static PC platform.
 
-## How to reuse ArceOS modules in your own project
+## How to integrate a platform
 
-```toml
-# In Cargo.toml
- [dependencies]
-ax-alloc = { git = "https://github.com/arceos-org/arceos.git", tag = "v0.2.0" } # ax-alloc
-ax-hal = { git = "https://github.com/arceos-org/arceos.git", tag = "v0.2.0" } # components/ax-plat
-```
+Depend on `arceos` and implement the traits exported through `arceos::platform`. The [standalone platform](../../platforms/examples/static) shows both an existing architecture with `builtin-arch` and a platform-supplied CPU backend. See the [kernel manifest](Cargo.toml) for optional capabilities.
 
 ## Design
 

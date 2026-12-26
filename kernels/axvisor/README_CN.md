@@ -98,9 +98,9 @@ Tab 通过 `shell::completion::complete_line` 补全命令和子命令；启用�
 
 AxVisor 使用 xtask 工具进行构建管理，支持多种硬件平台和配置选项。快速构建及运行 AxVisor，请参见配置套文档中的[快速上手](https://arceos-hypervisor.github.io/axvisorbook/docs/quickstart)章节。
 
-`axvisor` 软件包提供内核库。官方动态平台由 `axplat-dyn-axvisor` 软件包装配，产物名为 `axvisor`。该装配以 `net` 功能启用宿主网络，以 `web` 功能启用网页管理接口。关闭默认功能时仍可从本地文件系统加载客户机并通过串口管理。
+`axvisor` 软件包提供内核库。官方动态平台由 `axplat-dyn-axvisor` 软件包装配，产物名为 `axvisor`。该装配以 `net` 功能启用宿主网络，以 `web` 功能启用网页管理接口。在构建配置中设置 `no_default_features = true` 可关闭默认的宿主网络，同时保留本地文件系统加载客户机和串口管理。
 
-仓库外平台可以关闭 `axvisor` 的默认功能，提供自己的 `axvisor::backend::GuestBackend`。平台初始化宿主文件系统后调用 `boot_guests`，复用归档根切换、客户机目录索引和 `axvisor.vm_start` / `axvisor.vm_prepare` 参数验证。后端负责创建和运行客户机、处理生命周期请求，并提供状态快照。官方动态平台显式启用 `axvm` 功能，现有串口及网页管理功能由这个实现提供。
+仓库外平台可通过 `runtime` 功能和 `axvisor::start` 初始化宿主，并在应用入口创建自己的 `axvisor::backend::GuestBackend`。使用 Rust 标准库入口时可通过 `std-compat` 功能绑定 `axvisor::start_std`，多核平台通过 `smp` 功能绑定 `axvisor::start_secondary`。应用调用 `boot_guests`，复用归档根切换、客户机目录索引和 `axvisor.vm_start` / `axvisor.vm_prepare` 参数验证。后端负责创建和运行客户机、处理生命周期请求，并提供状态快照。官方动态平台通过 `axvm` 功能启用内置后端及其串口和网页管理接口。
 
 1. **查看内置预设**：使用 `cargo xtask axvisor config ls` 查看 Rust 静态配方的名称、板卡和 target，`config show --preset <name>` 展示解析结果。
 

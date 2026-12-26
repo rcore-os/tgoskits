@@ -5,7 +5,7 @@ sidebar_label: "页表分层"
 
 # 页表分层与实现
 
-页表不再由一个同时识别全部架构和执行阶段的 crate 统一实现。代码按执行上下文归属：`page-table-generic` 提供不含 `target_arch` 分支的递归 engine、页帧能力接口和中性页表项配置；主机第一阶段页表同样复用该 engine，由 `ax-hal` 组装成 `PageTable<ArchPagingMeta, PagingAllocator>`，`axcpu` 只提供主机架构事实（`MappingFlags`、`ArchPagingMeta` 与各架构页表项类型）；`axvm` 拥有客户机第二阶段页表适配，`someboot` 拥有启动页表适配。Virtual Memory Area（虚拟内存区域，VMA）和物理页回收策略仍由上层持有。
+公共页表算法位于 `page-table-generic`。`ax-mm` 组装运行时的第一级页表，借助 `ax-plat` 取得架构参数和页表项操作。官方实现由 `axplat-arch` 连接到 `ax-cpu`。仓库外平台可以自行实现同一组接口。客户机第二阶段页表归 `axvm` 管理，启动页表归 `someboot` 管理。
 
 ## 1. 组件结构
 
@@ -17,8 +17,8 @@ sidebar_label: "页表分层"
 
 | 所有者 | 主要源码 | 主要类型 | 消费者 |
 | --- | --- | --- | --- |
-| `page-table-generic` | `memory/page-table-generic/src/` | `FrameAllocator`、`PageTable`、`TableMeta`、`PageTableEntry`、`PteConfigOf` | `axcpu`、`ax-hal`、`axvm`、`someboot` |
-| `axcpu` | `components/ax-cpu/src/paging.rs`、`src/{aarch64,riscv,x86_64,loongarch64}/paging.rs` | `MappingFlags`、`ArchPagingMeta`（TableMeta 实现）、`A64Pte`/`Rv64Pte`/`X64Pte`/`La64Pte` | `ax-hal`、`ax-mm`、StarryOS |
+| `page-table-generic` | `memory/page-table-generic/src/` | `FrameAllocator`、`PageTable`、`TableMeta`、`PageTableEntry`、`PteConfigOf` | `ax-cpu`、`ax-mm`、`axvm`、`someboot` |
+| `axplat-arch` | `platforms/arch/src/`、`components/ax-cpu/src/arch/` | 官方架构页表项编码、寄存器和本地失效操作 | `ax-mm` 通过 `ax-plat` 调用 |
 | `axvm` | `virtualization/axvm/src/arch/*/`、`src/npt.rs` | 第二阶段页表项、几何、失效实现、`GenericNestedPageTable` | Axvisor、`axaddrspace` adapter |
 | `someboot` | `platforms/someboot/src/arch/*/paging*` | 启动页表项、几何、寄存器启用流程 | 动态平台启动 |
 
@@ -26,7 +26,7 @@ sidebar_label: "页表分层"
 
 ### 1.2 依赖边界
 
-公共算法只依赖地址类型和固定开销容器，不依赖 `ax-alloc`。启动 provider 使用 bump arena，主机运行时 provider 使用 Buddy，第二阶段 provider 使用 AxVM 的主机页能力，测试使用模拟 frame source。地址转换后备缓冲区失效是 `TableMeta::flush()` 的必需方法，由各架构 adapter 注入本 CPU 指令；多核远端失效由 `ax-hal` 的 shootdown 基础设施另行提供，不进入公共核心接口。
+公共算法只依赖地址类型和固定开销容器，不依赖 `ax-alloc`。启动 provider 使用 bump arena，主机运行时 provider 使用 Buddy，第二阶段 provider 使用 AxVM 的主机页能力，测试使用模拟 frame source。地址转换后备缓冲区失效是 `TableMeta::flush()` 的必需方法，由各架构 adapter 注入本 CPU 指令；多核远端失效由 `ax-mm` 的 shootdown 基础设施另行提供，不进入公共核心接口。
 
 ![页表机制与执行上下文分层](./images/page-table-architecture.svg)
 
@@ -34,7 +34,7 @@ frame provider 是能力注入，不是 allocator facade。页表层收到 `None
 
 ## 2. 公共类型
 
-公共类型只描述共享算法所需的 frame ownership、页表项中性配置、几何和失效能力。主机专用权限位和架构页表项属于 `axcpu::paging`。
+公共类型只描述共享算法所需的 frame ownership、页表项中性配置、几何和失效能力。主机专用权限位和架构页表项属于 `ax_cpu::paging`。
 
 ### 2.1 页帧来源
 
@@ -54,14 +54,14 @@ pub trait FrameAllocator: Clone + Sync + Send + 'static {
 
 ### 2.2 页表项配置与错误
 
-`PteConfig` 是公共 walker 使用的中性配置，`PageTableEntry` 把它转换为第二阶段或启动期的硬件条目。主机第一阶段直接使用架构页表项类型（如 `A64Pte`）实现 `PageTableEntry`，权限语义用 `axcpu::paging::MappingFlags` 表达，不要求公共核心理解主机页表位布局。
+`PteConfig` 是公共 walker 使用的中性配置，`PageTableEntry` 把它转换为第二阶段或启动期的硬件条目。主机第一阶段直接使用架构页表项类型（如 `A64Pte`）实现 `PageTableEntry`，权限语义用 `page_table_generic::MappingFlags` 表达，不要求公共核心理解主机页表位布局。
 
 | 类型 | 表达内容 | 不表达的内容 |
 | --- | --- | --- |
 | `MemoryCache` | Normal、Device、Uncached | DMA coherence 协议 |
 | `PteConfig` | read/writable/executable/lower/dirty/global 与内存属性 | frame allocation policy；paddr 与 huge 由 `PageTableEntry::new_page(paddr, config, is_huge)` 参数表达 |
 | `PagingError` | NoMemory、NotMapped、alignment、conflict、hierarchy 等 | syscall errno 与 signal |
-| `axcpu::paging::MappingFlags` | 主机页表 read/write/execute/user/device/uncached 位 | 虚拟内存区域 pathname、写时复制 owner |
+| `page_table_generic::MappingFlags` | 主机页表 read/write/execute/user/device/uncached 位 | 虚拟内存区域 pathname、写时复制 owner |
 
 上层在 OS 边界把 `PagingError` 转为 `AxError` 或领域错误。页表实现不直接返回 Linux errno，也不记录虚拟内存区域 metadata。
 
@@ -84,13 +84,13 @@ pub struct PteConfig {
 
 ## 3. 主机页表
 
-主机第一阶段不维护独立的页表 engine：`memory/ax-mm/src/paging.rs` 定义 `pub type PageTable = page_table_generic::PageTable<ArchPagingMeta, PagingAllocator>`，几何、页表项格式和失效指令全部来自 `components/ax-cpu` 的 `ArchPagingMeta` 与架构页表项类型。`MappingFlags` 定义主机权限位（READ/WRITE/EXECUTE/USER/DEVICE/UNCACHED）。
+`memory/ax-mm/src/paging.rs` 使用 `ArchPagingMeta` 和 `PagingAllocator` 组装 `PageTable`。`StageOneEntry` 将硬件页表项的操作交给平台，映射权限使用 `page_table_generic::MappingFlags`。
 
 ### 3.1 架构元数据
 
-`ArchPagingMeta`（`components/ax-cpu/src/paging.rs`）为当前目标架构实现 `TableMeta`，其常量来自各架构目录的 paging 模块。当前没有 32 位 ARM 主机支持，RISC-V 主机只实现 Sv39 几何（`satp` 写入硬编码 `Mode::Sv39`；Sv48x4 只存在于第二阶段）。
+官方后端按目标架构选择页表几何和失效操作。表格列出内置实现。独立的 ARMv7-A 短描述符示例位于 `platforms/examples/static/src/armv7_paging.rs`。
 
-| 架构（axcpu 源文件） | 层数/地址形态 | 本地失效指令 |
+| 架构（ax-cpu 源文件） | 层数/地址形态 | 本地失效指令 |
 | --- | --- | --- |
 | AArch64（`src/aarch64/paging.rs`） | 4 层、48-bit 虚拟地址/物理地址，支持 1 GiB block | 本地 `tlbi vaae1` / `tlbi vmalle1`，配 DSB/ISB |
 | RISC-V 64（`src/riscv/paging.rs`） | 3 层 Sv39、39-bit 虚拟地址，支持 2 MiB megapage | `sfence.vma` |
@@ -130,7 +130,7 @@ pub struct PteConfig {
 
 ## 4. 地址转换后备缓冲区一致性
 
-页表项修改与地址转换后备缓冲区 shootdown 是同一个正确性协议的两部分。公共接口描述 invalidator scope，`axcpu` 提供本地架构操作，系统层负责保证所有可能运行该地址空间的 CPU 都观察到失效。
+页表项修改与地址转换后备缓冲区 shootdown 是同一个正确性协议的两部分。公共接口描述 invalidator scope，`ax-cpu` 提供本地架构操作，系统层负责保证所有可能运行该地址空间的 CPU 都观察到失效。
 
 ### 4.1 失效入口
 
@@ -151,7 +151,7 @@ pub struct PteConfig {
 
 | 运行配置 | 远端失效方式 |
 | --- | --- |
-| 四架构 + `ax-hal/ipi` | `flush_tlb_range_all_cpus()` / `flush_tlb_range_on_cpus()` 软件 shootdown，每个目标 CPU 执行本地失效 |
+| 四架构 + `ax-irq/ipi` | `flush_tlb_range_all_cpus()` / `flush_tlb_range_on_cpus()` 软件 shootdown，每个目标 CPU 执行本地失效 |
 | 无处理器间中断、CPU 数大于 1 | 无系统级保证，调用方必须避免跨核共享映射失效 |
 
 该基础设施保证 flush 请求送达已 ready 的 CPU，但每个共享地址空间的具体 shootdown 时序仍由调用方负责。
@@ -165,7 +165,7 @@ pub struct PteConfig {
 | secondary 尚未 ready | shootdown 只作用于已 ready CPU，未 ready CPU 被跳过 | secondary 在装载 kernel root 前不运行 runtime address space |
 | secondary 调用 `mark_current_cpu_ready()` 之后 | Release 发布 ready，后续 shootdown 同步通知该 CPU | secondary 在发布 ready 前先装载 kernel root 并执行全量本地失效 |
 
-ready 状态用 Release 发布、Acquire 读取。已 ready CPU 的处理器间中断错误是不可恢复的一致性故障；尚未 ready 或已下线 CPU 返回 `CpuOffline` 时可以跳过。`paging` 启用的内核任务栈 guard 页 shootdown 使用同一套机制并带确认计数与超时 panic；多核构建仍必须通过 `smp` 提供 `wake-ipi`/`ax-hal/ipi`，单核只执行本地刷新，见[栈管理](./stacks.md)。AArch64 与其他架构一样通过该软件边界选择目标 CPU；`axcpu` 不再用 `*is` TLBI 绕过 active mask。
+ready 状态用 Release 发布、Acquire 读取。已 ready CPU 的处理器间中断错误是不可恢复的一致性故障；尚未 ready 或已下线 CPU 返回 `CpuOffline` 时可以跳过。`paging` 启用的内核任务栈 guard 页 shootdown 使用同一套机制并带确认计数与超时 panic；多核构建仍必须通过 `smp` 提供 `wake-ipi`/`ax-irq/ipi`，单核只执行本地刷新，见[栈管理](./stacks.md)。AArch64 与其他架构一样通过该软件边界选择目标 CPU；`ax-cpu` 不再用 `*is` TLBI 绕过 active mask。
 
 ## 5. AArch64 内存属性
 
@@ -182,11 +182,11 @@ AArch64 页表项的 `AttrIndx` 必须与对应执行级的 Memory Attribute Ind
 | Normal non-cacheable | 2 | `0x44` | uncached mapping |
 | （仅启动布局）Normal write-through transient | 3 | — | 启动阶段写入，页表项当前不引用 |
 
-axcpu 侧 `MAIR_VALUE` 由 `MAIR_EL1::Attr0/1/2` 字段值在 const 块中计算，结果为 `0x44ff04`。`A64Pte` 从 `MappingFlags::DEVICE` 或 `UNCACHED` 选择对应 index，并为 Normal 类型添加 shareability bits。
+ax-cpu 侧 `MAIR_VALUE` 由 `MAIR_EL1::Attr0/1/2` 字段值在 const 块中计算，结果为 `0x44ff04`。`A64Pte` 从 `MappingFlags::DEVICE` 或 `UNCACHED` 选择对应 index，并为 Normal 类型添加 shareability bits。
 
 ### 5.2 写寄存器与编码消费
 
-运行时寄存器写入和运行时页表项引用 `axcpu` 内的同一个布局；启动寄存器写入和启动页表项引用 `someboot` 内的同一个布局。修改 slot 时必须同时验证两个执行上下文，但不能为了共享三个常量而让 `someboot` 依赖完整 `axcpu`。
+运行时寄存器写入和运行时页表项引用 `ax-cpu` 内的同一个布局；启动寄存器写入和启动页表项引用 `someboot` 内的同一个布局。修改 slot 时必须同时验证两个执行上下文，但不能为了共享三个常量而让 `someboot` 依赖完整 `ax-cpu`。
 
 | 消费位置 | 使用内容 |
 | --- | --- |
@@ -256,7 +256,7 @@ boot provider 的 deallocation no-op 意味着递归 Drop 不会把页面返回�
 
 | 执行路径 | 所有者 | Provider/adapter |
 | --- | --- | --- |
-| ArceOS / StarryOS Host | `ax-hal::paging::PageTable`（`ArchPagingMeta` 来自 `axcpu`） | `PagingAllocator` → `ax-alloc` |
+| ArceOS / StarryOS Host | `ax-mm::paging::PageTable`（`ArchPagingMeta` 来自 `ax-cpu`） | `PagingAllocator` → `ax-alloc` |
 | StarryOS fork/copy | `page-table-generic` 的 `copy-from` feature | Host runtime page provider |
 | 动态平台启动 | `someboot` | `Ram` early bump provider |
 | Axvisor Guest | `axvm` | `PagingHandler` / nested ops adapter |
@@ -311,7 +311,7 @@ ArceOS/Starry production tree 不应直接依赖 `axvm` 的第二阶段实现；
 | Provider | 分配动作 | `dealloc_frame()` | 生命周期 |
 | --- | --- | --- | --- |
 | `someboot::mem::ram::Ram` | early bump | no-op | used prefix 整体 Reserved |
-| `ax-hal::PagingAllocator` | `Normal × PageTable` | 返回 `ax-alloc` | Stage-1 table owner |
+| `ax-mm::PagingAllocator` | `Normal × PageTable` | 返回 `ax-alloc` | Stage-1 table owner |
 | AxVM 主机页提供者 | 主机页 API | 返回主机分配器 | 虚拟机或嵌套页表所有者 |
 
 因此 boot table 的 Drop 不能用于判断物理页已回收到 Buddy；相反，runtime provider 的 owned `PageTable` 若未对称释放每个子表 frame 就是泄漏。

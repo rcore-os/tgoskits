@@ -59,7 +59,20 @@ SMP = "2"
 
 [features]
 default = []
-axvm = ["dep:ax-percpu", "dep:ax-runtime", "dep:ax-std", "dep:ax-task", "dep:axvm", "dep:shlex"]
+runtime = ["dep:ax-runtime", "ax-runtime/ext4fs", "ax-runtime/fatfs", "ax-runtime/tls"]
+smp = ["runtime", "ax-runtime/smp", "ax-std?/smp"]
+std-compat = ["runtime", "dep:ax-std", "ax-std/std-compat"]
+axvm = [
+  "smp",
+  "std-compat",
+  "ax-std/backtrace",
+  "ax-std/hv",
+  "ax-std/task-ext",
+  "dep:ax-percpu",
+  "dep:ax-task",
+  "dep:axvm",
+  "dep:shlex",
+]
 lockdep = ["axvm", "ax-std/lockdep"]
 net = ["axvm", "ax-std/net", "dep:ax-net"]
 rtc = ["axvm", "ax-std/rtc"]
@@ -128,17 +141,8 @@ ax-plat.workspace = true
 ax-runtime = { workspace = true, optional = true, features = ["drivers", "fs"] }
 ax-task = { workspace = true, optional = true }
 ax-std = { workspace = true, default-features = false, optional = true, features = [
-  "ext4fs",
-  "fatfs",
-  "alloc",
-  "fd",
+  "fs",
   "paging",
-  "task-ext",
-  "smp",
-  "hv",
-  "tls",
-  "std-compat",
-  "backtrace",
 ] }
 # System dependent modules provided by ArceOS-Hypervisor (bare-metal only)
 # ax-runtime = { version = "=0.3.0-preview.1", features = ["alloc", "paging", "smp"] }

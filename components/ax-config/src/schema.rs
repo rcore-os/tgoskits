@@ -14,6 +14,9 @@ pub struct CommonConfig {
     pub target: Option<String>,
     /// Ordered Cargo feature names to enable.
     pub features: Vec<String>,
+    /// Suppress the selected package's default Cargo features.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_default_features: bool,
     /// Complete rustc arguments retained in order.
     pub rustflags: Vec<String>,
     /// Environment overrides keyed by variable name.
@@ -70,6 +73,7 @@ impl Default for CommonConfig {
         Self {
             target: None,
             features: Vec::new(),
+            no_default_features: false,
             rustflags: Vec::new(),
             env: BTreeMap::new(),
             log: CommonDefaults::DEFAULT.log,

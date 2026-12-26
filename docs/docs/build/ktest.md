@@ -8,7 +8,7 @@ sidebar_label: "内核测试"
 `cargo xtask ktest` 为 workspace 中声明为 `harness = false` 的 Cargo `[[test]]` target 提供统一的 QEMU 和板卡执行路径。它不是 host 端的 `cargo test`：测试目标会作为 ArceOS、StarryOS 或 Axvisor 内核镜像构建，并在目标运行环境输出 axtest 标记。只有依赖目标架构、内核运行时、真实设备或板卡的测例才使用 axtest；可在宿主确定性运行的算法、状态机、格式化和参数校验测试统一使用普通 `#[test]`。完整契约见仓库文档 `docs/design/axtest-cargo-integration.md`。
 
 axtest target 由拥有完整运行时的上层 consumer（例如 `starryos`、Axvisor）或专用板卡
-测试包持有。`ax-runtime`、`ax-hal`、`ax-task`、`axbacktrace`、`ax-fs-ng` 等启动依赖库不
+测试包持有。`ax-runtime`、`ax-plat`、`ax-task`、`axbacktrace`、`ax-fs-ng` 等启动依赖库不
 单独创建 target：其私有纯逻辑使用 std 单元测试，需要真实 ArceOS 的行为放入
 `test-suit/arceos/rust`，并且只调用生产公开 API。
 

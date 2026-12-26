@@ -102,7 +102,7 @@ ArceOS 提供页、DMA、IRQ、任务和时间 provider，StarryOS 提供 file d
 | --- | --- |
 | `fs/ax-fs-ng/src/os/` | 保存 page 与 entropy provider，转发块层能力并启动文件缓存工作者 |
 | `fs/ax-block/src/os/` | 定义并保存唯一的 DMA、IRQ、task、time provider 和同步能力 |
-| `components/ax-runtime/src/fs/block.rs` | 用 `ax-alloc`、`ax-hal`、`ax-task`、`axklib::dma` 实现 capability；收集 rdif 设备 |
+| `components/ax-runtime/src/fs/block.rs` | 用 `ax-alloc`、`ax-plat`、`ax-task`、`axklib::dma` 实现 capability；收集 rdif 设备 |
 | `components/ax-runtime/src/fs/mod.rs` | 按 `fs` feature 调用初始化和 SMP online |
 | `compat/ax-api/` | ArceOS API facade |
 | `compat/ax-posix-api/` | POSIX fd 和文件 API 适配 |
@@ -152,7 +152,7 @@ flowchart LR
 | 禁止方向 | 原因 | 正确边界 |
 | --- | --- | --- |
 | `axfs-ng-vfs -> ax-fs-ng` | VFS 机制不能依赖页缓存、磁盘或任务策略 | 由 `ax-fs-ng` 组合 VFS |
-| `ax-fs-ng -> ax-hal/ax-task/ax-alloc` | 公共 crate 会绑定 ArceOS runtime | `ax-fs-ng::os` capability 注入 |
+| `ax-fs-ng -> ax-plat/ax-task/ax-alloc` | 公共 crate 会绑定 ArceOS runtime | `ax-fs-ng::os` capability 注入 |
 | ext4/FAT adapter -> `rdrive` | 磁盘格式不负责设备发现 | 经 `VolumeLease` 提供的 `BlockDevice` |
 | block runtime -> VFS node/path | 设备运行时不能解释文件语义 | owned block request 与 completion |
 | `rsext4 -> StarryOS` | 格式实现必须可独立 host-test | adapter 将 ext4 错误转换为 `VfsError` |

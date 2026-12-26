@@ -5,10 +5,11 @@ use starryos::user_abi::{
     UserExecutionContext, UserRegisterImage, VmIo,
 };
 
-#[cfg(feature = "starryos-app")]
 mod syscall_example;
+pub use starryos::platform;
 #[cfg(feature = "starryos-app")]
-pub use syscall_example::{ExampleContext, HANDLER, dispatch_example, start};
+pub use syscall_example::start;
+pub use syscall_example::{ExampleContext, HANDLER, READ_ONE_BYTE, dispatch_example};
 
 /// Enters the externally supplied user register image on a prepared task.
 pub fn run_user_image<R: UserRegisterImage>(image: R) -> Result<R::Exit, TaskError> {

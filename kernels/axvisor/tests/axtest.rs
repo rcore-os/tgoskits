@@ -22,9 +22,11 @@ use axvm as _;
 axplat_dyn::entry!(start_primary, ax_runtime::start_secondary);
 
 fn start_primary(boot: ax_plat::boot::PrimaryBoot) -> ! {
-    ax_runtime::start(boot, ax_runtime::RootPolicy::Deferred, || {
-        ax_std::os::libc_compat::__axstd_std_check_entry();
-    })
+    ax_runtime::start(
+        boot,
+        ax_runtime::RootPolicy::Deferred,
+        ax_std::os::libc_compat::run_main,
+    )
 }
 
 // Compile the production guest-console mux with narrow host/manager adapters

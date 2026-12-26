@@ -121,6 +121,13 @@ fn add_to_fd(
                         let redirected = driver_at(file.location())?;
                         (file, redirected)
                     }
+                    #[cfg(any(
+                        feature = "audio",
+                        feature = "graphics",
+                        feature = "input",
+                        feature = "net",
+                        feature = "usb"
+                    ))]
                     DeviceOpenAction::Session(file) => return install_open_file(file, flags),
                 };
                 let device = DeviceOpen::new(driver, flags & O_EXCL != 0)?;

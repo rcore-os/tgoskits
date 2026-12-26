@@ -20,7 +20,7 @@ usb-msc = [
     "axplat-dyn/thead-mae",
 ]
 
-axtest = ["usb-msc", "dep:arceos", "axplat-dyn/tls"]
+axtest = ["usb-msc", "dep:arceos", "arceos/smp", "axplat-dyn/smp", "axplat-dyn/tls"]
 arceos = ["usb-msc", "ax-std/arceos"]
 
 [lints.rust]

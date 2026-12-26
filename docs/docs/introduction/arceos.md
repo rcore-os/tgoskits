@@ -19,7 +19,7 @@ ArceOS 的运行时、系统 API 和应用库分别由 `kernels/arceos/modules/`
 flowchart TD
     apps["apps/arceos · 应用"] --> ulib["应用库 · ax-std、ax-libc"]
     ulib --> api["系统 API · ax-api、ax-posix-api"]
-    ulib --> modules["内核模块 · ax-runtime、ax-hal、ax-mm"]
+    ulib --> modules["内核模块 · ax-runtime、ax-irq、ax-mm"]
     api --> modules
     api --> shared["共享组件 · ax-fs-ng、ax-net"]
     modules --> shared

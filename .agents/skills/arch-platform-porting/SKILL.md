@@ -17,6 +17,8 @@ Starry 发行版调试涉及串口登录、交互日志或从串口启动 Waylan
 
 迁移前先确定最终二进制的所有者。三个官方动态入口位于 `platforms/examples/axplat-dyn/{arceos,starryos,axvisor}`，依赖内核库和 `axplat-dyn`。新增板卡可直接使用内核重新导出的平台契约。先阅读[平台契约](../../../docs/docs/architecture/platform/contract.md)，检查 `PrimaryBoot`、`SecondaryBoot` 的唯一交接条件，以及每个 `trait-ffi` 符号只有一个提供者。
 
+仓库外的 Axvisor 后端通过 `axvisor` 的 `runtime` 功能使用 `axvisor::start`，并在运行时入口初始化 `GuestBackend` 后调用 `backend::boot_guests`。客户机目录和启动筛选由 Axvisor 负责，设备和虚拟处理器由后端负责。多核平台启用 `smp` 并绑定 `axvisor::start_secondary`。目标支持仓库的标准库兼容层时，可启用 `std-compat` 并绑定 `axvisor::start_std`。内置后端由官方平台选择 `axvm` 功能。
+
 - 处理器指令放在 `ax-cpu` 或外部后端。官方 `axplat-arch` 实现公共硬件契约。固定板卡不得被迫链接设备树、ACPI、驱动发现或虚拟化后端。
 - 公共中断与处理器间调用归 `ax-irq`，时间换算归 `ax-time`，地址转换缓存同步归 `ax-mm`。平台提供底层操作，内核选择启动策略，公共运行时在调度器建立后才开始设备发现。
 - 验证应先看最终镜像的功能和实际链接，再核对早期控制台、任务切换、定时器唤醒和从核上线。外部接口的编译验证不能替代用户进程或客户机启动。独立导出方法见[验证与调试](../../../docs/docs/architecture/platform/testing.md)。

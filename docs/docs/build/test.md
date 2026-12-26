@@ -106,12 +106,11 @@ CSV 文件首行可能包含 UTF-8 BOM（`\u{feff}`），常见于 Windows 编�
 ```text
 cargo test -p starryos
 cargo test -p ax-fs-ng
-cargo test -p ax-hal --features host-test
+cargo test -p ax-irq --features host-test,ipi
 cargo test -p ax-task --features host-test
 ```
 
-`ax-hal` 等关键 profile 先用同一参数追加 `-- --list`，并把发现到的测试名与静态预期集合
-精确比较。这样 feature 改名或 cfg 漂移导致的“命令成功但实际运行 0 个关键测试”会直接失败。该机制用于确认必需功能实际运行，不是要求为每个测试名、参数或 profile 新增固定断言；清理测试时仍需保持发现和零测试拒绝有效。
+登记的软件包需要在宿主环境中实际运行测试。中断组件的配置包含 `ipi`，因此会同时运行跨核通知相关测试。修改功能开关后要核对实际运行的测试数量。
 
 关键设计决策：
 

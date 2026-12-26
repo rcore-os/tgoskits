@@ -30,7 +30,7 @@ flowchart LR
     starryPackage["StarryPackage: platforms/examples/axplat-dyn/starryos"]
     kernelCore["KernelCore: entry syscall task mm file pseudofs time trap"]
     starryComponents["StarryComponents: starry-signal starry-vm"]
-    arceosModules["ArceosModules: ax-hal ax-task ax-mm ax-fs ax-net ax-sync"]
+    arceosModules["ArceosModules: ax-plat ax-task ax-mm ax-fs ax-net ax-sync"]
     sharedCrates["SharedCrates: components/*"]
     platformLayer["PlatformLayer: axplat-* + platforms/*"]
 
@@ -75,7 +75,7 @@ StarryOS 内核按职责划分为 10 个子系统，覆盖从启动入口到 sys
 | mm | `kernel/src/mm/*` | 地址空间管理、ELF 装载、brk/mmap/mprotect、COW 后端 | `starry-vm`、`ax-mm` |
 | file | `kernel/src/file/*` | FD 表、文件/目录/管道/epoll/eventfd/signalfd/pidfd 操作 | `ax-fs`、`pseudofs` |
 | pseudofs | `kernel/src/pseudofs/*` | `/dev`、`/proc`、`/tmp`、`/dev/shm`、`/sys` 等伪文件系统 | `file` |
-| time | `kernel/src/time.rs` | 时间格式转换与时钟相关 syscall 支持 | `ax-task`、`ax-hal` |
+| time | `kernel/src/time.rs` | 时间格式转换与时钟相关 syscall 支持 | `ax-task`、`ax-time` |
 | trap | `kernel/src/trap.rs` | 异常/陷入处理，从用户态进入内核态的入口分发 | `syscall`、`task` |
 | config | `kernel/src/config` | 内核构建配置与常量 | 全局 |
 
@@ -84,7 +84,7 @@ StarryOS 内核按职责划分为 10 个子系统，覆盖从启动入口到 sys
 StarryOS 的 Linux 兼容语义中，有一部分抽象足够稳定，被拆为 `kernels/starryos/` 下的独立 crate。这些 crate 与 `kernel/` 同属 StarryOS，但仍保留各自的 Cargo 包名、版本和独立发布能力。进程拓扑、PID namespace 和稳定 PID identity 需要共享同一生命周期与 publication transaction，因此归入 `starryos`，不再作为独立 crate。
 
 - **starry-signal**（`kernels/starryos/signal`）— 信号处理框架，提供 `ProcessSignalManager` 和 `ThreadSignalManager`。
-- **starry-vm**（`kernels/starryos/vm`）— 虚拟地址空间抽象（`AddrSpace`），通过 `ax-hal` 使用 `page-table-generic`，并由 `ax-cpu` 提供当前架构的 stage-1 页表格式。
+- **starry-vm**（`kernels/starryos/vm`）— 虚拟地址空间抽象（`AddrSpace`），通过 `ax-mm` 使用 `page-table-generic`，并由 `ax-cpu` 提供当前架构的 stage-1 页表格式。
 
 ## 进程与线程模型
 

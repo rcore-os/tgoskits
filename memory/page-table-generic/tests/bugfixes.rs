@@ -4,7 +4,7 @@
 
 use page_table_generic::*;
 mod mocks;
-use mocks::*;
+use mocks::{MappingFlags, *};
 
 #[derive(Clone, Copy, Debug)]
 struct AddressOnlyDirectoryPte(PteImpl);

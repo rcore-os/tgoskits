@@ -52,7 +52,7 @@ flowchart TB
     BootMap --> BootObjects["登记 DTB 和逐核区域"]
     BootObjects --> Bump["按预算建表"]
     Bump --> Handoff["登记已用页表页并排序"]
-    Handoff --> Platform["axplat-dyn / ax-hal\nnormalized memory_regions"]
+    Handoff --> Platform["axplat-dyn / ax-plat\nnormalized memory_regions"]
     Platform --> Alloc["ax-runtime::init_allocator\nax-alloc"]
     Alloc --> Buddy["multi-section Buddy"]
     Alloc --> Slab["per-CPU Slab"]

@@ -44,7 +44,7 @@ cargo xtask axvisor test qemu --arch x86_64
 
 ## 调试建议
 
-- 先确认最后一个可靠输出点：固件入口、退出 UEFI、开启 MMU、进入 `ax_plat::call_main()`、`init_early()`、`init_later()`。
+- 先确认最后一个可靠输出点：固件入口、退出 UEFI、开启 MMU、进入 `axplat_dyn::entry!`、`init_early()`、`init_later()`。
 - 早期启动问题优先用物理地址标记或最小串口输出，不要依赖完整日志系统。
 - 检查最终链接镜像的符号和段布局，确认运行时地址而不只是编译期地址。
 - QEMU 可加 `-d int,cpu_reset,guest_errors` 或 debug stub，但临时调试参数不要留在提交中。

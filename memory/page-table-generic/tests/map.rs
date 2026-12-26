@@ -9,7 +9,7 @@ use page_table_generic::*;
 
 mod mocks;
 
-use mocks::*;
+use mocks::{MappingFlags, *};
 
 fn test_high<T: TableMeta<P = PteImpl>, A: FrameAllocator>(
     pte: PteConfig,

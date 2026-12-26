@@ -27,6 +27,8 @@
 // would duplicate trap handlers, allocators, and runtime state.
 /// Interfaces for entering user mode and handling user traps.
 pub mod user_abi;
+/// Platform contracts used by the generic and Linux startup paths.
+pub use ax_plat as platform;
 pub use ax_plat::boot::PrimaryBoot;
 #[cfg(feature = "smp")]
 pub use ax_plat::boot::SecondaryBoot;

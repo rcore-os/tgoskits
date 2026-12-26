@@ -13,7 +13,14 @@ tls = ["ax-cpu/tls", "cpu-local/tls"]
 uspace = ["ax-cpu/uspace", "cpu-local/uspace"]
 fp-simd = ["ax-cpu/fp-simd"]
 hv = ["fp-simd", "ax-cpu/virtualization"]
-pmu = ["ax-cpu/pmu"]
+pmu = [
+    "ax-cpu/pmu",
+    "ax-plat/fdt",
+    "dep:ax-irq",
+    "dep:ax-lazyinit",
+    "dep:ax-percpu",
+    "dep:heapless",
+]
 
 [dependencies]
 ax-cpu = { workspace = true, features = ["context", "exception-table"] }
@@ -27,8 +34,7 @@ ax-percpu.workspace = true
 cpu-local = { workspace = true, features = ["cpu-owned-preemption"] }
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]
-ax-percpu.workspace = true
-ax-irq.workspace = true
-ax-lazyinit.workspace = true
-ax-plat = { workspace = true, features = ["fdt"] }
-heapless = "0.9"
+ax-irq = { workspace = true, optional = true }
+ax-lazyinit = { workspace = true, optional = true }
+ax-percpu = { workspace = true, optional = true }
+heapless = { version = "0.9", optional = true }

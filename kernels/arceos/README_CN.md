@@ -6,27 +6,24 @@ ArceOS 是集成在 TGOSKits 根工作区 `kernels/arceos` 下的组件化 Unike
 
 ## 1. 工作区定位
 
-ArceOS 通过 Cargo feature 在编译期装配运行时、硬件抽象、内存、任务、文件系统、网络和图形能力。它不仅提供独立的 Unikernel，也向 StarryOS 和 Axvisor 提供可复用的底层 crate。
+应用提供一个库函数，平台负责启动硬件并把应用交给内核。板卡工程可以只依赖 `arceos`，从 `arceos::platform` 取得平台接口和实现宏。StarryOS 和 Axvisor 分别使用自己的内核库，三个内核复用公共组件。
 
 ### 1.1 源码目录
 
-`kernels/arceos` 保存 ArceOS 专属源码，通用领域 crate 仍分布在根工作区的其他目录。
+下列路径从仓库根目录算起。
 
 | 目录 | 职责 |
 | --- | --- |
-| `api/` | `arceos_api` 与 POSIX API 聚合层 |
-| `configs/` | 板级构建配置 |
-| `doc/` | ArceOS 子系统说明 |
-| `modules/` | ArceOS 内建运行时模块 |
-| `scripts/` | ArceOS 专用辅助脚本 |
-| `tools/` | 板卡与调试工具 |
-| `ulib/` | `axstd`、`axlibc` 等用户库 |
+| `kernels/arceos/src` | 内核入口和面向平台的公开接口 |
+| `apps/arceos` | 提供 `run` 函数的 Rust 应用库和 C 应用 |
+| `platforms/examples/axplat-dyn/arceos` | 选择应用、提供可执行入口和板卡配置 |
+| `platforms/examples/static` | 独立的静态平台，演示自带处理器实现和复用内置实现两种方式 |
+| `components/ax-runtime` | 内存、调度、中断和设备初始化顺序 |
+| `compat` | Rust 标准库及 C 接口适配 |
 
-ArceOS 示例应用位于仓库根目录的 `apps/arceos/`。内建运行时模块位于 `kernels/arceos/modules/`；通用任务、分配器、驱动、文件系统和网络 crate 分别位于 `components/`、`memory/`、`drivers/`、`fs/` 和 `net/`，不能把 `kernels/arceos/modules/` 当作全部能力的清单。
+### 1.2 能力选择
 
-### 1.2 模块与 feature
-
-`ax-runtime` 的 `Cargo.toml` 是运行时能力装配的直接依据。`paging` 引入 `ax-mm`，`fs` 引入 `ax-fs-ng` 与块设备驱动，`net` 引入 `ax-net`，`display` 引入 `ax-graphics`，`input` 引入 `ax-input`。`ax-hal`、`ax-log`、`ax-task`、`ax-sync`、`ax-alloc` 和带串口能力的 `ax-driver` 构成运行时基线；具体 feature 组合仍以应用和构建配置为准。
+默认配置保留启动、分配器、任务调度、中断和时钟。按需启用 `builtin-arch`、`paging`、`smp`、`drivers`、`fs` 或 `net`。具体依赖关系见[内核清单](Cargo.toml)。接入方式见[平台契约](../../docs/docs/architecture/platform/contract.md)。
 
 ## 2. 快速开始
 

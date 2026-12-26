@@ -18,7 +18,7 @@ cargo check --target armv7a-none-eabi -Z build-std=core,alloc --features armv7-p
 
 ## 链接与启动验收
 
-仓库任务工具目前未提供面向独立 Cargo 工作区的静态平台入口。获得运行授权后，在示例目录使用固定工具链执行以下命令。
+在示例目录使用固定工具链执行以下命令。仓库任务工具只装配工作区中的平台。
 
 ```sh
 cargo build --release --target aarch64-unknown-none-softfloat
@@ -37,4 +37,4 @@ timeout 20s qemu-system-arm -machine virt,gic-version=2,secure=off,virtualizatio
   -kernel target/armv7a-none-eabi/release/static-virt
 ```
 
-各命令应观察到应用的定时唤醒与任务切换完成消息，且 QEMU 通过关机返回成功。当前交付仅执行编译检查。
+以上三种配置均已用 QEMU 10.2.2 验证。验收时检查串口完成消息和 QEMU 退出状态 0。启用 ARMv7-A 分页时，启动日志还应显示虚拟内存管理初始化。

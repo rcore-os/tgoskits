@@ -2,7 +2,7 @@
 
 mod mocks;
 
-use mocks::*;
+use mocks::{MappingFlags, *};
 use page_table_generic::*;
 
 const PAGE_SIZE: usize = 0x1000;

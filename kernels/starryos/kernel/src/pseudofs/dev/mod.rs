@@ -26,6 +26,7 @@ pub mod event;
 mod fb;
 #[cfg(feature = "sg2002")]
 pub mod ion;
+#[cfg(any(feature = "audio", feature = "input", feature = "k230-kpu", test))]
 mod irq_service;
 mod kmsg;
 #[cfg(feature = "k230-kpu")]

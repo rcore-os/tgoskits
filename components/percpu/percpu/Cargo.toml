@@ -1,5 +1,6 @@
 [package]
 name = "ax-percpu"
+links = "ax_percpu"
 description = "Define and access per-CPU data structures"
 version = "0.4.24"
 repository = "https://github.com/rcore-os/tgoskits"

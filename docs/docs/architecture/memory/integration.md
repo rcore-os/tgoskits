@@ -13,13 +13,13 @@ sidebar_label: "系统集成"
 
 ### 1.1 引导处理器路径
 
-动态平台的引导处理器从 `someboot` 已交接的内存图进入 `ax-runtime::rust_main()`。固件解析、early bump 和每 CPU 区域构造见[启动内存发现与交接](./boot-memory.md#13-完整启动流程)，这里从所有权交接点开始。
+动态平台的引导处理器从 `someboot` 已交接的内存图进入 `ax-runtime::ax_runtime::start()`。固件解析、early bump 和每 CPU 区域构造见[启动内存发现与交接](./boot-memory.md#13-完整启动流程)，这里从所有权交接点开始。
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant Boot as someboot
-    participant Hal as ax-hal / axplat-dyn
+    participant Hal as ax-plat / axplat-dyn
     participant Alloc as ax-alloc
     participant Mm as ax-mm
     participant Rt as ax-runtime
@@ -61,7 +61,7 @@ ArceOS 是公共 runtime 和 Host Stage-1 的主要集成者。它使用统一 a
 | 资源 | ArceOS 路径 | Usage |
 | --- | --- | --- |
 | Rust heap/object | `GlobalAlloc` → Slab/Buddy | `RustHeap` |
-| Stage-1 page table | `ax-hal::paging::PagingAllocator` → Normal pages | `PageTable` |
+| Stage-1 page table | `ax-mm::paging::PagingAllocator` → Normal pages | `PageTable` |
 | allocation-backed 虚拟内存区域 | `ax-mm::Backend::Alloc` | `VirtMem` |
 | kernel task stack | `StackHandle` → `RuntimeStack` → heap / `KernelVirtualAllocation` | `RustHeap` 或 `TaskStack` |
 | MMIO 虚拟地址 | `ax-mm::iomap` → Linear backend | 不拥有物理 RAM |
@@ -92,7 +92,7 @@ Starry kernel 的 `AddrSpace` 与 ArceOS `ax-mm::AddrSpace` 并列，不在后�
 | 能力 | 公共机制 | Starry 专属策略 |
 | --- | --- | --- |
 | 虚拟地址 range container | `ax-memory-set` | Linux mmap/mprotect/mremap 的区域查找与拆分 |
-| 页表项 | `ax-hal::paging::PageTable`（`ArchPagingMeta` 来自 `axcpu`） | Cow/Shared/File/Linear backend |
+| 页表项 | `ax-mm::paging::PageTable`（`ArchPagingMeta` 来自 `ax-mm`） | Cow/Shared/File/Linear backend |
 | physical pages | `ax-alloc` | 常驻内存集大小 category、写时复制 refs、page cache owner |
 | 内存不足 | allocator 释放内部锁后调用有界 clean-page reclaim 并重试 | `FaultResult` 区分成功、暂态重试、权限错误、未映射和 SIGBUS |
 | admission | 无公共 allocator policy | syscall/resource 层处理 `RLIMIT_AS`；`Committed_AS` 当前展示为 0 |

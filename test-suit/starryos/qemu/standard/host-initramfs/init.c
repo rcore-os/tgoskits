@@ -65,11 +65,50 @@ static int same_text(const char *left, const char *right)
     return *left == *right;
 }
 
+static int check_minimal_devices(void)
+{
+    enum {
+        sys_close = 57,
+        sys_socket = 198,
+        sys_socketpair = 199,
+        af_unix = 1,
+        af_inet = 2,
+        af_inet6 = 10,
+        af_packet = 17,
+        af_vsock = 40,
+        sock_stream = 1,
+        sock_raw = 3,
+        enoent = 2,
+        eafnosupport = 97,
+    };
+    static const char *const omitted_paths[] = {
+        "/dev/dri", "/dev/input", "/dev/ttyUSB0", "/dev/net", "/sys/bus/usb",
+    };
+    int sockets[2];
+    if (syscall4(sys_socketpair, af_unix, sock_stream, 0, (long)sockets) != 0)
+        return 0;
+    for (unsigned long i = 0; i < sizeof(sockets) / sizeof(sockets[0]); i++) {
+        if (syscall3(sys_close, sockets[i], 0, 0) != 0)
+            return 0;
+    }
+    if (syscall3(sys_socket, af_inet, sock_stream, 0) != -eafnosupport ||
+        syscall3(sys_socket, af_inet6, sock_stream, 0) != -eafnosupport ||
+        syscall3(sys_socket, af_packet, sock_raw, 0) != -eafnosupport ||
+        syscall3(sys_socket, af_vsock, sock_stream, 0) != -eafnosupport)
+        return 0;
+    for (unsigned long i = 0; i < sizeof(omitted_paths) / sizeof(omitted_paths[0]); i++) {
+        if (syscall4(56, -100, (long)omitted_paths[i], 0, 0) != -enoent)
+            return 0;
+    }
+    return 1;
+}
+
 long init_main(unsigned long *stack)
 {
     static const char issue_path[] = "/etc/issue";
     static const char issue_text[] = "TGOS host initramfs\n";
     static const char success[] = "STARRY_INITRAMFS_PASSED\n";
+    static const char minimal_success[] = "STARRY_INITRAMFS_MINIMAL_PASSED\n";
     static const char failure[] = "STARRY_INITRAMFS_FAILED\n";
     char issue[sizeof(issue_text)] = {0};
     long argc = (long)stack[0];
@@ -79,21 +118,30 @@ long init_main(unsigned long *stack)
     int env_found = 0;
     int unsupported_kernel_env_found = 0;
     int kernel_env_absent = 1;
+    int minimal = 0;
     for (char **env = envp; *env; env++) {
         if (same_text(*env, "HOST_ENV=ready")) env_found = 1;
+        if (same_text(*env, "MINIMAL_PROFILE=1")) minimal = 1;
         if (same_text(*env, "memmap=exactmap")) unsupported_kernel_env_found = 1;
         if (same_text(*env, "nr_cpus=1") || same_text(*env, "earlyprintk=serial") ||
             same_text(*env, "oops=panic")) kernel_env_absent = 0;
     }
     long fd = syscall4(56, -100, (long)issue_path, 0, 0);
     long read_size = fd < 0 ? -1 : syscall3(63, fd, (long)issue, sizeof(issue));
-    valid = valid && env_found && unsupported_kernel_env_found && kernel_env_absent &&
+    valid = valid && syscall3(172, 0, 0, 0) == 1 &&
+            env_found && unsupported_kernel_env_found && kernel_env_absent &&
             read_size == sizeof(issue_text) - 1;
     for (unsigned long i = 0; valid && i < sizeof(issue_text) - 1; i++) {
         valid = issue[i] == issue_text[i];
     }
-    const char *message = valid ? success : failure;
-    unsigned long size = valid ? sizeof(success) - 1 : sizeof(failure) - 1;
+    if (valid && minimal)
+        valid = check_minimal_devices();
+    const char *message = failure;
+    unsigned long size = sizeof(failure) - 1;
+    if (valid) {
+        message = minimal ? minimal_success : success;
+        size = minimal ? sizeof(minimal_success) - 1 : sizeof(success) - 1;
+    }
     syscall3(64, 1, (long)message, size);
     syscall3(81, 0, 0, 0);
     syscall4(142, 0xfee1dead, 672274793, 0x4321fedc, 0);

@@ -28,7 +28,7 @@ sidebar_label: "测试"
 | 12 GiB 固件保留区 | 启动内存图只增加一个区间描述符，不按 4 KiB 展开 |
 | RAM、MMIO 与地址空洞分类 | 只有 Free RAM 进入 Buddy；设备区使用设备属性；不可访问区不误作普通 RAM |
 
-板级启动日志应保存固件输入、someboot memory map、ax-hal normalized regions和 Buddy managed sections，逐层核对丢失的 bytes 属于哪类 metadata或对齐。
+板级启动日志应保存固件输入、someboot memory map、ax-plat normalized regions和 Buddy managed sections，逐层核对丢失的 bytes 属于哪类 metadata或对齐。
 
 ### 1.2 页与小对象分配
 
@@ -388,4 +388,4 @@ software undo log: none
 
 这些断言分别对应 `memory/memory_set/src/set.rs` 和 `memory/page-table-generic/src/table.rs::map_region()` 的当前控制流。若测试仍引用 `MappingPlan`、`previous.len()` 或 `previous.try_reserve()`，它验证的是已经删除的实现模型，应当改写而不是保留兼容 fixture。
 
-系统级 QEMU 回归还要使用真实固件内存清单复现原始 12 GiB 保留区。日志至少记录该区间的 `MemoryType`、是否进入 `ax-hal::memory_regions()`、是否进入 `new_kernel_aspace()`、实际页尺寸计数和页表 frame 总量。若区间属于固件私有窗口，正确结果是排除分配且不建立普通直接映射；若属于必须访问的保留 RAM，才比较大页与基础页映射成本。
+系统级 QEMU 回归还要使用真实固件内存清单复现原始 12 GiB 保留区。日志至少记录该区间的 `MemoryType`、是否进入 `ax-plat::memory_regions()`、是否进入 `new_kernel_aspace()`、实际页尺寸计数和页表 frame 总量。若区间属于固件私有窗口，正确结果是排除分配且不建立普通直接映射；若属于必须访问的保留 RAM，才比较大页与基础页映射成本。

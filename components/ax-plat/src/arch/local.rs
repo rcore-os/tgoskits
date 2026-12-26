@@ -19,7 +19,10 @@ pub enum CurrentContextSource {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CpuLocalRegisterError {
     /// The active execution mode does not support the installed kernel backend.
-    UnsupportedHostLevel { level: usize },
+    UnsupportedHostLevel {
+        /// Execution level observed by the backend.
+        level: usize,
+    },
     /// The current register does not identify a bound execution context.
     CurrentContextMismatch,
 }

@@ -9,8 +9,11 @@ pub use page_table_generic::{MappingFlags, PagingResult};
 /// descriptors. Index widths are ordered from the root through the leaf.
 #[derive(Clone, Copy, Debug)]
 pub struct StageOneGeometry {
+    /// Index widths from the root table to the final page level.
     pub level_bits: &'static [usize],
+    /// Highest level permitting a block mapping, counting the leaf as level one.
     pub max_block_level: usize,
+    /// Whether to reject addresses outside the width covered by the table.
     pub strict_address_width: bool,
 }
 

@@ -1,3 +1,10 @@
+#[cfg(any(
+    feature = "audio",
+    feature = "graphics",
+    feature = "input",
+    feature = "net",
+    feature = "usb"
+))]
 use alloc::sync::Arc;
 
 use axfs_ng_vfs::{Location, NodeFlags, VfsError, VfsResult};
@@ -10,6 +17,13 @@ pub enum DeviceOpenAction {
     /// Open a different device inode selected by this driver.
     Redirect(ax_fs_ng::File),
     /// The driver allocated a per-open session with its own operations.
+    #[cfg(any(
+        feature = "audio",
+        feature = "graphics",
+        feature = "input",
+        feature = "net",
+        feature = "usb"
+    ))]
     Session(Arc<dyn crate::file::FileLike>),
 }
 

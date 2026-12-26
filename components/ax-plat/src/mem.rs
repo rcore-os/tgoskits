@@ -442,6 +442,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec::Vec;
+
     #[test]
     fn check_sorted_ranges_overlap() {
         use super::check_sorted_ranges_overlap as f;

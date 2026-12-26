@@ -46,10 +46,10 @@ flowchart LR
 
 | Capability | 文件系统用途 | ArceOS 实现 |
 | --- | --- | --- |
-| `FsPageProvider` | 页缓存 frame 与地址转换 | `ax-alloc` + `ax-hal::virt_to_phys` |
-| `BlockRuntimeOps` | 当前 CPU、在线 CPU 数、是否可阻塞、notification、fixed-CPU thread | `ax-task` / `ax-hal::percpu` |
+| `FsPageProvider` | 页缓存 frame 与地址转换 | `ax-alloc` + `ax-plat::mem::virt_to_phys` |
+| `BlockRuntimeOps` | 当前 CPU、在线 CPU 数、是否可阻塞、notification、fixed-CPU thread | `ax-task` / `ax-percpu` |
 | `DmaOp` | owned DMA allocation/map/sync | `axklib::dma` |
-| `BlockIrqRegistrar` | 固定 CPU shared IRQ 注册和同步释放 | `ax-hal::irq` |
+| `BlockIrqRegistrar` | 固定 CPU shared IRQ 注册和同步释放 | `ax-irq` |
 | `BlockTimeProvider` | controller transition timeout | monotonic time |
 
 provider 未安装时返回 `BadState`/`RuntimeUnavailable` 类错误，不回退到假地址、轮询或默认 IRQ。

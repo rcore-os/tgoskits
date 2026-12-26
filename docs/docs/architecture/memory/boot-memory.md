@@ -123,7 +123,7 @@ pub enum MemoryType {
 }
 ```
 
-`RangeOp` 按 `MemoryType` 与 `MemoryMapping` 一同判断区间能否合并。常规 RAM、不可缓存 RAM 和设备映射保留各自的属性。动态平台在 `MemIf::phys_memory_regions()` 发布一份带分配与映射标志的有序清单，`ax-hal` 直接遍历这份清单。分配器只选 `FREE`，正式页表跳过 `NO_MAP`，并按同一条记录设置设备、缓存和访问权限。
+`RangeOp` 按 `MemoryType` 与 `MemoryMapping` 一同判断区间能否合并。常规 RAM、不可缓存 RAM 和设备映射保留各自的属性。动态平台在 `MemIf::phys_memory_regions()` 发布一份带分配与映射标志的有序清单，`ax-plat` 直接遍历这份清单。分配器只选 `FREE`，正式页表跳过 `NO_MAP`，并按同一条记录设置设备、缓存和访问权限。
 
 ### 2.2 区间合并与冲突
 
@@ -211,7 +211,7 @@ boot 页表引擎不依赖 `ax-alloc`，从而避免“建立运行时页表之�
 
 ### 5.1 平台内存区规范化
 
-动态平台将 someboot 定稿的描述符一次转换为 `PhysMemRegion`，并对可分配页做对齐。静态平台直接报告同一类型。 `ax-hal::mem::memory_regions()` 借用 `MemIf::phys_memory_regions()` 的权威清单。分配器消费 `FREE` 区间，正式页表跳过 `NO_MAP` 并使用同一记录的缓存与访问权限。
+动态平台将 someboot 定稿的描述符一次转换为 `PhysMemRegion`，并对可分配页做对齐。静态平台直接报告同一类型。 `ax-plat::mem::memory_regions()` 借用 `MemIf::phys_memory_regions()` 的权威清单。分配器消费 `FREE` 区间，正式页表跳过 `NO_MAP` 并使用同一记录的缓存与访问权限。
 
 ### 5.2 多段内存进入页分配器
 
@@ -236,7 +236,7 @@ flowchart LR
 ```text
 someboot::MemoryDescriptor
   -> MemIf::phys_memory_regions
-  -> ax-hal::mem::memory_regions
+  -> ax-plat::mem::memory_regions
   -> ax-mm::new_kernel_aspace
 ```
 

@@ -11,7 +11,7 @@ path = "../main.rs"
 
 [dependencies]
 axplat-dyn = { workspace = true, features = ["smp", "uspace", "fp-simd"] }
-arceos.workspace = true
+arceos = { workspace = true, features = ["smp"] }
 cpu-tests = { package = "arceos-cpu-tests", path = "../.." }
 ax-std = { workspace = true, default-features = false, features = ["alloc", "paging", "uspace", "ipi", "smp"] }
 ax-alloc = { workspace = true, features = ["global-allocator"] }

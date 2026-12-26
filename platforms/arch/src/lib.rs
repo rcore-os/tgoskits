@@ -2,17 +2,20 @@
 
 #![no_std]
 
-mod capabilities;
-mod cpu_diagnostics;
-#[cfg(target_arch = "x86_64")]
-mod cpu_trap_storage;
-mod local;
-mod stage_one;
-#[cfg(feature = "uspace")]
-mod user_mmu;
+ax_plat::arch::bind_native_backend! {
+    mod capabilities;
+    mod cpu_diagnostics;
+    #[cfg(target_arch = "x86_64")]
+    mod cpu_trap_storage;
+    mod local;
+    mod stage_one;
+    #[cfg(feature = "uspace")]
+    mod user_mmu;
+}
 
 pub mod context;
 pub use ax_cpu::registers;
+#[cfg(all(target_arch = "aarch64", feature = "pmu"))]
 pub mod pmu;
 pub mod trap;
 

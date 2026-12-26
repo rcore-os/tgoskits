@@ -79,3 +79,16 @@ impl GuestBackend for ExampleBackend {
 pub fn boot_example(backend: &ExampleBackend) -> GuestResult<()> {
     axvisor::backend::boot_guests(backend)
 }
+
+/// Starts an Axvisor system with the example backend and a management entry.
+#[cfg(target_env = "musl")]
+pub fn start_example(boot: axvisor::PrimaryBoot, manage: impl FnOnce(ExampleBackend)) -> ! {
+    axvisor::start(boot, || {
+        let backend = ExampleBackend::default();
+        boot_example(&backend).expect("start example guests");
+        manage(backend);
+    })
+}
+
+#[cfg(target_env = "musl")]
+pub use axvisor::start_secondary;

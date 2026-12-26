@@ -1,4 +1,6 @@
-//! Dummy implementation of platform-related interfaces defined in [`axplat`].
+//! Platform interfaces for hosted tests.
+
+mod arch;
 
 use ax_memory_addr::{pa, va};
 use ax_plat::{

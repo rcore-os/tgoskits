@@ -109,17 +109,9 @@ pub fn run(root: &Path, arguments: impl Iterator<Item = OsString>) -> Result<()>
     copy_sources(root, dest, packages.keys())?;
     write_workspace(dest, &mut workspace, &entry, &packages, &inherited)?;
     if let Some(app) = &app {
-        let main = dest.join(&entry).join("src/main.rs");
-        let source = fs::read_to_string(&main)?;
-        let (entrypoint, _) = source
-            .split_once("#[cfg(feature = \"app-")
-            .context("missing application selection")?;
         fs::write(
-            main,
-            format!(
-                "{entrypoint}use {} as application;\n",
-                app.replace('-', "_")
-            ),
+            dest.join(&entry).join("src/application.rs"),
+            format!("pub use {}::run;\n", app.replace('-', "_")),
         )?;
     }
     fs::rename(dest, &output)?;

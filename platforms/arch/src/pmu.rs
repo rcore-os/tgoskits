@@ -1,59 +1,29 @@
 //! Performance-monitoring capability helpers.
 
-#[cfg(all(target_arch = "aarch64", feature = "pmu"))]
 pub use ax_cpu::pmu::{CounterId, EventConfig, EventSupport, Pmu, PmuError, PmuInfo};
 
-#[cfg(not(all(target_arch = "aarch64", feature = "pmu")))]
-/// Information probed from a CPU PMU.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PmuInfo {
-    /// Number of programmable event counters.
-    pub num_counters: usize,
-}
-
-/// Returns PMU information when the current architecture/runtime supports it.
+/// Returns the capability information of the current CPU's PMU.
 pub fn info() -> Option<PmuInfo> {
-    #[cfg(all(target_arch = "aarch64", feature = "pmu"))]
-    {
-        // SAFETY: copying immutable capabilities does not alter CPU ownership.
-        unsafe { with_current(|pmu| pmu.info()) }
-    }
-    #[cfg(not(all(target_arch = "aarch64", feature = "pmu")))]
-    {
-        None
-    }
+    // SAFETY: copying immutable capabilities does not alter CPU ownership.
+    unsafe { with_current(|pmu| pmu.info()) }
 }
 
 /// Returns the raw CPU identification register used by PMU tooling.
 pub fn cpu_id_raw() -> Option<u64> {
-    #[cfg(target_arch = "aarch64")]
-    {
-        Some(ax_cpu::capability::read_midr_el1())
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        None
-    }
+    Some(ax_cpu::capability::read_midr_el1())
 }
 
 /// Returns the platform IRQ id used for PMU overflows.
 pub fn irq() -> Result<ax_plat::irq::IrqId, ax_plat::irq::IrqError> {
-    #[cfg(target_arch = "aarch64")]
-    {
-        static IRQ: ax_lazyinit::OnceLock<ax_plat::irq::IrqId> = ax_lazyinit::OnceLock::new();
-        if let Some(irq) = IRQ.get() {
-            return Ok(*irq);
-        }
-        if ax_irq::in_irq_context() {
-            return Err(ax_plat::irq::IrqError::InIrqContext);
-        }
-        let discovered = discover_pmu_ppi()?;
-        Ok(*IRQ.call_once(|| discovered))
+    static IRQ: ax_lazyinit::OnceLock<ax_plat::irq::IrqId> = ax_lazyinit::OnceLock::new();
+    if let Some(irq) = IRQ.get() {
+        return Ok(*irq);
     }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        Err(ax_plat::irq::IrqError::Unsupported)
+    if ax_irq::in_irq_context() {
+        return Err(ax_plat::irq::IrqError::InIrqContext);
     }
+    let discovered = discover_pmu_ppi()?;
+    Ok(*IRQ.call_once(|| discovered))
 }
 
 /// Runs a bounded PMU operation on the pinned, IRQ-excluded current CPU.
@@ -61,7 +31,6 @@ pub fn irq() -> Result<ax_plat::irq::IrqId, ax_plat::irq::IrqError> {
 /// # Safety
 /// The operation must not block, enable interrupts, recursively access the PMU,
 /// or retain hardware access. The caller owns the affected counter slots.
-#[cfg(all(target_arch = "aarch64", feature = "pmu"))]
 pub unsafe fn with_current<R>(operation: impl FnOnce(&mut Pmu) -> R) -> Option<R> {
     struct Irqs(bool);
     impl Drop for Irqs {
@@ -90,7 +59,6 @@ pub unsafe fn with_current<R>(operation: impl FnOnce(&mut Pmu) -> R) -> Option<R
 }
 
 /// Resolves the supported common-PPI firmware topology before IRQ registration.
-#[cfg(target_arch = "aarch64")]
 fn discover_pmu_ppi() -> Result<ax_plat::irq::IrqId, ax_plat::irq::IrqError> {
     use ax_plat::irq::{HwIrq, IrqError, IrqTrigger};
     let fdt = ax_plat::boot::get_fdt().ok_or(IrqError::Unsupported)?;

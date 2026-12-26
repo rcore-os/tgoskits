@@ -43,5 +43,5 @@ pub fn start(boot: PrimaryBoot, application: impl FnOnce()) -> ! {
 /// Its Rust `main` invokes the application library after standard library setup.
 #[cfg(feature = "std-compat")]
 pub fn start_std(boot: PrimaryBoot) -> ! {
-    start(boot, || ax_std::os::libc_compat::__axstd_std_check_entry())
+    start(boot, ax_std::os::libc_compat::run_main)
 }

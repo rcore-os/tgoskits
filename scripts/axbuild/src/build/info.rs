@@ -666,9 +666,12 @@ pub(crate) fn into_base_cargo_config(
     config: CommonConfig,
     package: String,
     target: String,
-    args: Vec<String>,
+    mut args: Vec<String>,
     runtime: RuntimeValues,
 ) -> Cargo {
+    if config.no_default_features {
+        args.push("--no-default-features".to_owned());
+    }
     let mut env: HashMap<_, _> = config.env.into_iter().collect();
     env.insert("AX_LOG".into(), format!("{:?}", config.log).to_lowercase());
     env.insert("SMP".into(), runtime.cpu_capacity.to_string());
@@ -779,7 +782,7 @@ pub(crate) fn resolve_std_cargo_config(
         package,
         metadata,
         &config.features,
-        include_default_features,
+        include_default_features && !config.no_default_features,
     )?;
     config.validate()?;
     validate_features(&config)?;
@@ -888,7 +891,7 @@ pub(crate) fn into_prepared_no_std_cargo_config_with_metadata_and_defaults(
         package,
         metadata,
         &config.features,
-        include_default_features,
+        include_default_features && !config.no_default_features,
     )?;
     config.validate()?;
     validate_features(&config)?;

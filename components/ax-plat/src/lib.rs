@@ -5,9 +5,11 @@
 #![doc = include_str!("../README.md")]
 
 extern crate alloc;
-#[cfg(feature = "host-test")]
+#[cfg(all(feature = "host-test", not(target_os = "none")))]
 extern crate self as ax_plat;
-#[cfg(feature = "host-test")]
+#[cfg(all(feature = "host-test", not(target_os = "none")))]
+extern crate std;
+#[cfg(all(feature = "host-test", not(target_os = "none")))]
 mod host;
 
 pub mod arch;

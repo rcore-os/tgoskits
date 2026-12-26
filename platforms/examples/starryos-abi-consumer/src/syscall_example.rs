@@ -1,15 +1,15 @@
 use core::ops::Range;
 
-use starryos::{
-    PrimaryBoot, StarryError, StarryResult,
-    user_abi::{
-        SyscallHandler, SyscallRestart, UserMemoryAccess, UserSyscallContext, VmError, VmResult,
-    },
+use starryos::user_abi::{
+    SyscallHandler, SyscallRestart, UserMemoryAccess, UserSyscallContext, VmError, VmResult,
 };
 
-const READ_ONE_BYTE: usize = 0x7000;
+pub const READ_ONE_BYTE: usize = 0x7000;
+const EFAULT: isize = 14;
+const EINVAL: isize = 22;
 
-pub fn start(boot: PrimaryBoot) -> ! {
+#[cfg(feature = "starryos-app")]
+pub fn start(boot: starryos::PrimaryBoot) -> ! {
     starryos::start_with_syscall_handler(boot, HANDLER)
 }
 
@@ -19,21 +19,19 @@ fn read_one_byte(context: &mut dyn UserSyscallContext) -> Option<SyscallRestart>
     if context.syscall_number() != READ_ONE_BYTE {
         return None;
     }
-    let result = read_argument_byte(context);
-    context.set_syscall_result(match result {
-        Ok(byte) => usize::from(byte),
-        Err(error) => (-(error.linux_errno().into_raw() as isize)) as usize,
-    });
+    context.set_syscall_result(read_argument_byte(context) as usize);
     Some(SyscallRestart::Suppressed)
 }
 
-fn read_argument_byte(context: &dyn UserSyscallContext) -> StarryResult<u8> {
-    let address = context
-        .syscall_argument(0)
-        .ok_or(StarryError::InvalidInput)?;
+fn read_argument_byte(context: &dyn UserSyscallContext) -> isize {
+    let Some(address) = context.syscall_argument(0) else {
+        return -EINVAL;
+    };
     let mut value = [0u8];
-    context.read_user_memory(address, &mut value)?;
-    Ok(value[0])
+    match context.read_user_memory(address, &mut value) {
+        Ok(()) => isize::from(value[0]),
+        Err(_) => -EFAULT,
+    }
 }
 
 pub struct ExampleContext {

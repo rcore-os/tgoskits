@@ -63,6 +63,7 @@ fn guest_resources_do_not_change_cargo_build_identity() {
         &config_path,
         r#"
 features = []
+no_default_features = true
 log = "Info"
 "#,
     )
@@ -104,6 +105,7 @@ log = "Info"
     assert_eq!(cargo.args, other.args);
     assert_eq!(cargo.bin.as_deref(), Some(AXVISOR_BIN));
     assert!(cargo.features.is_empty());
+    assert!(cargo.args.iter().any(|arg| arg == "--no-default-features"));
     let extra_config = cargo.extra_config.as_ref().expect("std cargo config");
     assert!(
         fs::read_to_string(extra_config)

@@ -10,7 +10,7 @@ use core::{
 };
 
 use ax_task::sync::RawSpinLock;
-use linux_raw_sys::general::kernel_sigaction;
+use linux_raw_sys::general::{kernel_sigaction, kernel_sigset_t};
 use starry_vm::{VmIo, VmPtr, vm_write_slice};
 
 use crate::{
@@ -464,44 +464,39 @@ fn write_kernel_sigaction<I: VmIo>(
     Ok(())
 }
 
-#[cfg(sa_restorer)]
-fn kernel_sigaction_words(action: kernel_sigaction) -> [usize; 4] {
-    [
-        action
-            .sa_handler_kernel
-            .map_or(0, |handler| handler as usize),
-        action.sa_flags as usize,
-        action.sa_restorer.map_or(0, |restorer| restorer as usize),
-        action.sa_mask.sig[0] as usize,
-    ]
+const SIGACTION_WORDS: usize = size_of::<kernel_sigaction>() / size_of::<usize>();
+const SIGACTION_MASK_WORD: usize = offset_of!(kernel_sigaction, sa_mask) / size_of::<usize>();
+
+fn kernel_sigaction_words(action: kernel_sigaction) -> [usize; SIGACTION_WORDS] {
+    let mut words = [0; SIGACTION_WORDS];
+    words[0] = action
+        .sa_handler_kernel
+        .map_or(0, |handler| handler as usize);
+    words[1] = action.sa_flags as usize;
+    #[cfg(sa_restorer)]
+    {
+        words[2] = action.sa_restorer.map_or(0, |restorer| restorer as usize);
+    }
+    for (word, mask) in words[SIGACTION_MASK_WORD..]
+        .iter_mut()
+        .zip(action.sa_mask.sig)
+    {
+        *word = mask as usize;
+    }
+    words
 }
 
-#[cfg(not(sa_restorer))]
-fn kernel_sigaction_words(action: kernel_sigaction) -> [usize; 3] {
-    [
-        action
-            .sa_handler_kernel
-            .map_or(0, |handler| handler as usize),
-        action.sa_flags as usize,
-        action.sa_mask.sig[0] as usize,
-    ]
-}
-
-#[cfg(sa_restorer)]
 const _: () = {
-    assert!(size_of::<kernel_sigaction>() == 4 * size_of::<usize>());
+    let header_words = if cfg!(sa_restorer) { 3 } else { 2 };
     assert!(offset_of!(kernel_sigaction, sa_handler_kernel) == 0);
     assert!(offset_of!(kernel_sigaction, sa_flags) == size_of::<usize>());
+    #[cfg(sa_restorer)]
     assert!(offset_of!(kernel_sigaction, sa_restorer) == 2 * size_of::<usize>());
-    assert!(offset_of!(kernel_sigaction, sa_mask) == 3 * size_of::<usize>());
-};
-
-#[cfg(not(sa_restorer))]
-const _: () = {
-    assert!(size_of::<kernel_sigaction>() == 3 * size_of::<usize>());
-    assert!(offset_of!(kernel_sigaction, sa_handler_kernel) == 0);
-    assert!(offset_of!(kernel_sigaction, sa_flags) == size_of::<usize>());
-    assert!(offset_of!(kernel_sigaction, sa_mask) == 2 * size_of::<usize>());
+    assert!(offset_of!(kernel_sigaction, sa_mask) == header_words * size_of::<usize>());
+    assert!(
+        size_of::<kernel_sigaction>()
+            == header_words * size_of::<usize>() + size_of::<kernel_sigset_t>()
+    );
 };
 
 fn reserve_empty_child_slots(slots: &mut Vec<(u32, Weak<ThreadSignalManager>)>, required: usize) {

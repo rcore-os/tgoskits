@@ -355,6 +355,10 @@ axbuild 在运行前用 clang/lld 编译 `/init`、构建 `newc` 归档，再交
 运行配置不要再写固定 `initramfs` 路径。内存根用例不接磁盘，磁盘回退用例
 显式配置主 rootfs drive；两者分别检查 `/init` 优先和无 `/init` 时的 `root=`。
 
+`cargo xtask starry test qemu --arch aarch64 --test-case qemu/minimal/host-initramfs-minimal` 使用同一个
+`/init` 验证关闭默认功能的构建。首个用户进程读取内存根文件、创建本地套接字，并检查网络套接字
+和网络、图形、输入、USB 设备入口均不可用。成功时输出 `STARRY_INITRAMFS_MINIMAL_PASSED`。
+
 `python3 scripts/test/starry_openrc_boot.py --arch <arch> --output <目录>` 另外在私有镜像副本上
 通过 `cargo xtask starry qemu` 连续启动两次，检查服务注册持久化、正常关机及重启的 QMP
 事件。它不修改 test-suit 的 discard 策略；单纯匹配服务停止日志不能替代电源终态证明。

@@ -93,6 +93,7 @@ impl CommonPreset {
         CommonConfig {
             target: Some(self.board.target.to_owned()),
             features,
+            no_default_features: false,
             rustflags: self
                 .rustflags
                 .iter()

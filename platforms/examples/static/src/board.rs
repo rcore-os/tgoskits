@@ -218,13 +218,17 @@ fn psci(function: u32) -> ! {
 
 #[cfg(target_arch = "arm")]
 fn psci(function: u32) -> ! {
-    // SAFETY: the QEMU virt board advertises the PSCI HVC conduit.
+    // SAFETY: the PSCI HVC conduit uses integer registers. The soft-float
+    // kernel does not expose VFP registers to this assembly boundary.
     unsafe {
         asm!(
             ".arch_extension virt",
             "hvc #0",
             inlateout("r0") function => _,
-            clobber_abi("C"),
+            lateout("r1") _,
+            lateout("r2") _,
+            lateout("r3") _,
+            lateout("r12") _,
         );
     }
     power_call_returned()

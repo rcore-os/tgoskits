@@ -31,7 +31,7 @@ Cargo feature 决定哪些 transport 和集成适配会进入编译结果，并�
 
 ```toml
 [features]
-host-test = ["ax-hal/host-test", "axpoll/host-test", "ax-sync/host-test", "ax-task/host-test"]
+host-test = ["ax-plat/host-test", "axpoll/host-test", "ax-sync/host-test", "ax-task/host-test"]
 vsock = ["dep:rdif-vsock"]
 ```
 

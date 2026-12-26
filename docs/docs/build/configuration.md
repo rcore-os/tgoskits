@@ -211,7 +211,7 @@ axbuild 的 `validate_features()` 在 Cargo 配置生成前检查所有 Build Co
 ArceOS 默认 Rust app 和 Axvisor 使用 `into_prepared_base_cargo_config_with_metadata()`；StarryOS 使用共享裸机 JSON 和 `into_prepared_no_std_cargo_config_with_metadata()`，构建 core/alloc 的 PIE 镜像，不启用内核 TLS。标准库路径按以下步骤装配：
 
 1. 验证 `max_cpu_num` 和 feature。
-2. 将 `ax-std/foo` 规范成逻辑能力 `foo`，保留 `ax-hal/*`、`ax-driver/*`、`ax-runtime/*` 边界。
+2. 将 `ax-std/foo` 规范成逻辑能力 `foo`，保留 `axplat-dyn/*`、`ax-driver/*`、`ax-runtime/*` 边界。
 3. 根据应用 package 和 `ax-std` 的 Cargo metadata，仅把实际存在的 feature 分发到应用或 `ax-std`。
 4. 将裸机 target 映射到 musl PIE JSON target，并启用 `build-std = ["std", "panic_abort"]`。
 5. 生成 `<target_directory>/axbuild/std-libs/` 下的占位库和 linker wrapper，避免宿主静态库污染内核链接。
@@ -225,7 +225,7 @@ Build Config 中 `[env]` 的以下键会补充 Rust 工具链选项：
 | `BACKTRACE=y/yes/1/true/on` | `-Cforce-frame-pointers=yes` |
 | Cargo 特性图可到达 `ax-runtime/paging`；常见入口包括 `paging`、`ax-std/paging`、`ax-runtime/paging`、`ax-libc/paging`、`axlibc/paging`，以及会转发 `paging` 的 `ax-std/uspace`、`ax-runtime/uspace`、`ax-std/hv` | `-Zstack-protector=strong` |
 
-`ax-runtime/uspace`、`ax-std/uspace` 和 `ax-std/hv` 若启用底层 `ax-hal` 的 MMU，均传递本地 `paging`；因此直接选择这些入口也会获得动态任务栈保护和同一 compiler rustflag。仅启用 `ax-hal/paging`、`ax-hal/uspace` 或 `ax-hal/hv` 不会到达 `ax-runtime/paging`，不会单独追加该标志。`paging` 不隐式增加 `ipi`，多核仍由 `smp -> wake-ipi` 提供远端 TLB 刷新。
+`ax-runtime/uspace`、`ax-std/uspace` 和 `ax-std/hv` 若启用底层 `ax-mm` 的分页能力，均传递本地 `paging`；因此直接选择这些入口也会获得动态任务栈保护和同一 compiler rustflag。仅启用 `ax-hal/paging`、`ax-hal/uspace` 或 `ax-hal/hv` 不会到达 `ax-runtime/paging`，不会单独追加该标志。`paging` 不隐式增加 `ipi`，多核仍由 `smp -> wake-ipi` 提供远端 TLB 刷新。
 
 ### 3.4 运行参数
 

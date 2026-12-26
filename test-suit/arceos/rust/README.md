@@ -8,7 +8,7 @@
 
 ### 1.1 标准库与 libc
 
-`std` 必须指向工具链提供的标准库，不能通过 `extern crate ax_std as std` 替换。`ax_std` 作为运行时链接依赖提供 libc 符号；`axbuild` 的 `RustStd` 路径选择 musl 目标、链接 ArceOS，并经 `__axstd_std_check_entry` 进入 Rust 标准启动流程。
+`std` 必须指向工具链提供的标准库，不能通过 `extern crate ax_std as std` 替换。`ax_std` 作为运行时链接依赖提供 libc 符号；`axbuild` 的 `RustStd` 路径选择 musl 目标、链接 ArceOS，并经 `run_main` 进入 Rust 标准启动流程。
 
 `task/mutex.rs` 使用 `std::sync::{Mutex, Condvar, Barrier, mpsc}` 检查互斥、通知和数据发布，futex错误优先级并入同一组。`task/tls.rs` 使用 `thread_local!` 检查线程隔离和退出析构，`mem/test.rs` 的对齐分配通过 `std::alloc`，文件、网络、时间及普通线程分别使用 `std::fs`、`std::net`、`std::time` 和 `std::thread`。
 

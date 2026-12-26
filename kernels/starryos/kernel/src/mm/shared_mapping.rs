@@ -1,9 +1,13 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use core::{any::Any, borrow::Borrow};
+use core::any::Any;
+#[cfg(feature = "graphics")]
+use core::borrow::Borrow;
 
+#[cfg(any(feature = "graphics", all(test, not(axtest))))]
 use ax_alloc::PageSegment;
 use ax_fs_ng::vfs::{CachedFile, FileFlags};
 use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, PhysAddr, PhysAddrRange, VirtAddr};
+#[cfg(feature = "graphics")]
 use ax_mm::SharedBuffer;
 use ax_mm::paging::MappingFlags;
 use dma_api::CpuMemoryType;
@@ -112,6 +116,7 @@ impl SharedMapping {
 
     /// Bind the mapped address, extent and memory type to the same owner.
     /// The anchor survives VMA splits, fd close and page-table retirement.
+    #[cfg(feature = "graphics")]
     pub(crate) fn shared_buffer<T: Borrow<SharedBuffer> + Send + Sync + 'static>(
         owner: Arc<T>,
         mode: OffsetMode,
@@ -237,6 +242,7 @@ impl SharedMapping {
 /// nothing here widens either of them, so a window can neither leave the run,
 /// reach padding beyond the backing, nor start at a frame the page table cannot
 /// install.
+#[cfg(any(feature = "graphics", all(test, not(axtest))))]
 fn shared_window(
     segment: PageSegment,
     extent: usize,

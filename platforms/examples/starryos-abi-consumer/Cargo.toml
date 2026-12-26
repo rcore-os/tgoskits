@@ -9,6 +9,11 @@ publish = false
 [features]
 default = ["starryos-app"]
 starryos-app = ["starryos/linux"]
+armv7-probe = []
 
 [dependencies]
 starryos = { path = "../../../kernels/starryos/kernel", default-features = false }
+
+[[example]]
+name = "armv7_abi"
+required-features = ["armv7-probe"]

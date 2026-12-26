@@ -134,6 +134,8 @@ fn select_platform_application(cargo: &mut Cargo, metadata: &cargo_metadata::Met
     }
     cargo.features = features;
     cargo.package = PLATFORM.into();
-    cargo.args.push("--no-default-features".into());
+    if !cargo.args.iter().any(|arg| arg == "--no-default-features") {
+        cargo.args.push("--no-default-features".into());
+    }
     cargo.bin = Some("arceos".into());
 }

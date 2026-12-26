@@ -13,7 +13,7 @@ sidebar_label: "迁移约束"
 
 ### 1.1 发现路径
 
-`init_sources()` 建立 Static、FDT 或 ACPI 来源，注册项描述 probe，PCI 枚举依赖已发布主控制器。平台启动和运行时装载注册项的位置由 HAL 与 `rust_main()` 共同决定。
+`init_sources()` 建立 Static、FDT 或 ACPI 来源，注册项描述 probe，PCI 枚举依赖已发布主控制器。平台启动和运行时装载注册项的位置由 HAL 与 `ax_runtime::start()` 共同决定。
 
 | 旧假设 | 当前边界 | 迁移影响 |
 | --- | --- | --- |

@@ -126,6 +126,6 @@ USB `disconnect_port()` 维护子树断开，注册表增加对象不等于全�
 
 ### 6.2 系统与构建配置
 
-`rust_main()` 组织 HAL、链接注册项、调度器、中断和领域初始化，系统差异保留在外围适配。Cargo feature 控制实现与 probe 的链接，实际固件描述决定设备匹配，二者都不能替代运行期资源校验。
+`ax_runtime::start()` 组织 HAL、链接注册项、调度器、中断和领域初始化，系统差异保留在外围适配。Cargo feature 控制实现与 probe 的链接，实际固件描述决定设备匹配，二者都不能替代运行期资源校验。
 
 [系统集成](integration.md)、[构建配置](features.md)和[迁移约束](migration.md)分别维护启动调用、构建选择及旧合同转换。[USB 实现专题](usb/overview.md)补充具体设备代码，不构成公共架构的另一套主线。

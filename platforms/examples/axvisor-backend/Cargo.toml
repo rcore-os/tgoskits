@@ -7,4 +7,4 @@ publish = false
 [workspace]
 
 [dependencies]
-axvisor = { path = "../../../kernels/axvisor", default-features = false }
+axvisor = { path = "../../../kernels/axvisor", default-features = false, features = ["runtime", "smp"] }

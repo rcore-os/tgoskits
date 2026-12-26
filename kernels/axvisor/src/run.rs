@@ -28,13 +28,6 @@ use crate::{
     banner, builtin, guest_console, manager, shell, vm_pool,
 };
 
-/// Initializes the host runtime and dispatches the platform binary's Rust entry.
-pub fn start_std(boot: ax_plat::boot::PrimaryBoot) -> ! {
-    ax_runtime::start(boot, ax_runtime::RootPolicy::Deferred, || {
-        ax_std::os::libc_compat::__axstd_std_check_entry();
-    })
-}
-
 /// Axvisor kernel entry point.
 ///
 /// The startup sequence is:

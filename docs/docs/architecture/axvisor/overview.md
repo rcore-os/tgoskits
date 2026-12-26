@@ -28,7 +28,7 @@ Axvisor 的运行结构可概括为"ArceOS 作为宿主运行时 + 虚拟化组�
 ```mermaid
 flowchart LR
     hardware["Hardware: QEMU 或真实开发板"]
-    arceosBase["ArceosBase: ax-std ax-hal ax-alloc ax-task ax-sync"]
+    arceosBase["ArceosBase: ax-std ax-plat ax-alloc ax-task ax-sync"]
     virtComponents["VirtComponents: axvm axvm-types *_vcpu axdevice axaddrspace"]
     apiBridge["ApiBridge: axvisor_api + hal impl"]
     axvisorRuntime["AxvisorRuntime: main hal vmm task shell driver"]
@@ -58,7 +58,7 @@ Axvisor 从底部宿主运行时到顶部 Guest 系统，依次经过五层。�
 
 | 层次 | 目录 | 职责 |
 | --- | --- | --- |
-| 宿主运行时层 | `ax-std`、`ax-hal`、`ax-alloc`、`ax-task` | 提供宿主机上的调度、内存、时间、控制台与硬件抽象 |
+| 宿主运行时层 | `ax-std`、`ax-plat`、`ax-alloc`、`ax-task` | 提供宿主机上的调度、内存、时间、控制台与硬件抽象 |
 | 虚拟化能力层 | `virtualization/axvm`、`axvm-types`、各架构 `*_vcpu`、`axdevice`、`axaddrspace` | 抽象 VM、vCPU、设备模拟/直通与客户机地址空间 |
 | API 注入层 | `virtualization/axvisor_api`、`src/hal` 中的 `api_mod_impl` | 将 ArceOS 的能力注入到更底层虚拟化组件 |
 | Axvisor 编排层 | `kernels/axvisor/src/*` | 初始化、VMM、shell、任务组织、Guest 启停 |

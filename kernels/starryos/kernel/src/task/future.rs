@@ -277,6 +277,7 @@ pub async fn poll_shared<T>(
 }
 
 /// Waits on consumptive readiness sources using exclusive registrations.
+#[cfg(any(feature = "audio", feature = "usb"))]
 pub async fn poll_exclusive<T>(
     check: impl FnMut() -> Poll<T>,
     register: impl FnMut(&mut PollRegistrar<ExclusiveConsumer>),

@@ -4,15 +4,24 @@ use bitflags::bitflags;
 pub use rdif_serial::SerialAddress;
 /// Stable identity of a serial device, assigned by its discovery provider.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ConsoleDeviceId(pub u64);
+pub struct ConsoleDeviceId(
+    /// Provider-assigned identity, stable for the lifetime of the device.
+    pub u64,
+);
 
 /// A platform device or a port number assigned by the serial runtime.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConsoleSelection {
     /// Match the resolved firmware device.
-    Device(ConsoleDeviceId),
+    Device(
+        /// Identity published by the device provider.
+        ConsoleDeviceId,
+    ),
     /// Match the registered ttyS number.
-    TtyS(usize),
+    TtyS(
+        /// Zero-based serial port number.
+        usize,
+    ),
 }
 
 /// Why the platform could not provide a hardware console device id.

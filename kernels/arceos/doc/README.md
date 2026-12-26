@@ -8,30 +8,9 @@ Crates are **OS-agnostic** components that can be reused in other OS or system s
 
 See [arceos-crates](https://github.com/arceos-org/arceos-crates) for crates used by ArceOS.
 
-## Modules
+## Kernel and platform
 
-Modules are **OS-related** components that are tightly bound to the design principles of a specific OS and have relatively poor reusability. It may need to be redesigned when it is ported to another OS.
-
-ArceOS separates its in-tree runtime modules in `modules/` from shared domain crates that live elsewhere in the TGOSKits workspace. The runtime entry in `modules/axruntime` selects optional capabilities through Cargo features; shared allocator, task, driver, filesystem, and network crates remain in their own workspace directories.
-
-* [ax-runtime](../modules/axruntime/): Bootstrapping from the bare-metal environment, and initialization.
-* [ax-hal](../modules/axhal/): Hardware abstraction layer, provides unified APIs for cross-platform.
-* [ax-log](../modules/axlog/): Multi-level formatted logging.
-
-The following shared crates and runtime modules are selected by `axruntime/Cargo.toml`:
-
-| Modules | Feature integration | Description |
-|-|-|-|
-| [ax-alloc](../../../memory/ax-alloc) | Runtime dependency | ArceOS global memory allocator. |
-| [ax-display](../modules/axdisplay) | `display` (API layer) | Display facade over the shared GPU runtime. |
-| [ax-fs-ng](../../../fs/ax-fs-ng) | `fs` | File access, page cache and root volume selection. |
-| [axfs-backends](../../../fs/axfs-backends) | `fs`, `ext4fs`, `fatfs` | Memory, ext4 (`rsext4`) and VFAT (`starry-fatfs`) backends. |
-| [ax-net](../../../net/ax-net) | `net`, `vsock` | Network stack. |
-| [ax-driver](../../../drivers/ax-driver) | `serial` baseline; `block`, `gpu`, `net`, `input`, `rtc`, `vsock` | Device drivers. |
-| [ax-task](../../../components/ax-task) | Runtime dependency; `smp` | OS-independent task scheduling core; ArceOS integration lives in `ax-runtime::task`. |
-| [ax-sync](../modules/axsync) | Runtime dependency | ArceOS synchronization primitives. |
-
-See [arceos-apps](https://github.com/arceos-org/arceos-apps) for example applications and their required modules and features.
+The [kernel library](../src/lib.rs) assembles shared runtime components. A platform owns the executable, the boot handoff and the choice of application. See the [official platform](../../../platforms/examples/axplat-dyn/arceos) and the [standalone static platform](../../../platforms/examples/static) for both integration paths.
 
 ## Rustdoc
 
