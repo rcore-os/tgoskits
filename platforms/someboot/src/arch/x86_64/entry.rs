@@ -76,6 +76,8 @@ pub unsafe extern "C" fn x86_64_warm_entry_rust(pointer: *const HandoffRecord, r
         crate::boot_payload::stage_uefi(record.archive.start as usize, end as usize);
     }
     crate::entry::prepare_primary(info, None);
+    // Keep inherited BootReclaimable ranges reserved. x86 has no takeover
+    // step proving the old stack and page tables are no longer in use.
     crate::handoff::received::restore_inherited_memory_map(&map);
     enter_with_boot_state(crate::entry::direct_plan())
 }

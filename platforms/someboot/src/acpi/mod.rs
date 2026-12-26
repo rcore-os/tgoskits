@@ -132,11 +132,20 @@ pub(crate) unsafe fn validate_warm_acpi(
     // SAFETY: the full RSDP lies in original RESERVED firmware memory and the
     // loader guarantees the retained pages are mapped readable and immutable.
     let rsdp = unsafe { read_rsdp(pointer, rsdp, &(0..0)) }?;
-    if rsdp.revision() != 2
-        || rsdp.length() as usize != size_of::<Rsdp>()
-        || rsdp.validate().is_err()
-    {
+    if rsdp.revision() != 2 || rsdp.length() as usize != size_of::<Rsdp>() {
         return None;
+    }
+    match rsdp.validate() {
+        Ok(()) => {}
+        // The library checks the signature first, but returns on invalid
+        // OEM text before checking the full ACPI 2.0 descriptor checksum.
+        Err(AcpiError::RsdpInvalidOemId) => {
+            // SAFETY: the full descriptor was checked above and remains
+            // mapped and immutable under the warm boot contract.
+            let bytes = unsafe { pointer.cast::<[u8; size_of::<Rsdp>()]>().as_ref() };
+            valid_checksum(bytes)?;
+        }
+        Err(_) => return None,
     }
     let xsdt = rsdp.xsdt_address() as usize;
     if xsdt == 0 || !reserved(xsdt, size_of::<SdtHeader>()) {
@@ -153,6 +162,11 @@ pub(crate) unsafe fn validate_warm_acpi(
     // SAFETY: the reserved check and `read_sdt` cover the whole root table,
     // which the loader guarantees is mapped readable and immutable.
     let bytes = unsafe { core::slice::from_raw_parts(phys_to_virt(xsdt).cast_const(), len) };
+    valid_checksum(bytes)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn valid_checksum(bytes: &[u8]) -> Option<()> {
     (bytes.iter().fold(0u8, |sum, &byte| sum.wrapping_add(byte)) == 0).then_some(())
 }
 
