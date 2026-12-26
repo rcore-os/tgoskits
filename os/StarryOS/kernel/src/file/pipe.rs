@@ -24,7 +24,7 @@ use ringbuf::{
 };
 use starry_signal::{SignalInfo, Signo};
 
-use super::{File, FileLike, InodeKey, Kstat, StatfsIdentity};
+use super::{AnonInodeMeta, File, FileLike, InodeKey, Kstat, StatfsIdentity};
 use crate::{
     StarryError, StarryResult,
     file::{IoDst, IoSrc},
@@ -541,9 +541,10 @@ impl Drop for PipeWaitSet {
 
 struct AnonymousPipeInode {
     ino: u64,
-    uid: u32,
-    gid: u32,
-    mode: u32,
+    /// Mode and owner of the pipe inode, shared by both ends and committed by
+    /// `fchmod`/`fchown` under one lock like Linux's pipe inode under the
+    /// inode lock.
+    meta: Mutex<AnonInodeMeta>,
 }
 
 struct Shared {
@@ -864,11 +865,12 @@ fn anonymous_pipe_stat(shared: &Shared) -> Kstat {
         .anonymous_inode
         .as_ref()
         .expect("anonymous pipe inode");
+    let meta = inode.meta.lock();
     Kstat {
         ino: inode.ino,
-        mode: inode.mode,
-        uid: inode.uid,
-        gid: inode.gid,
+        mode: meta.mode(),
+        uid: meta.uid(),
+        gid: meta.gid(),
         ..Default::default()
     }
 }
@@ -920,9 +922,7 @@ impl Pipe {
         state.add_endpoint(PipeAccess::ReadWrite);
         let inode = AnonymousPipeInode {
             ino: NEXT_PIPE_INODE.fetch_add(1, Ordering::Relaxed),
-            uid,
-            gid,
-            mode: S_IFIFO | 0o600,
+            meta: Mutex::new(AnonInodeMeta::new(S_IFIFO | 0o600, uid, gid)),
         };
         let shared = Arc::new(Shared::new(state, Some(inode)));
         let read_end = Pipe {
@@ -1436,6 +1436,31 @@ impl FileLike for Pipe {
             return file.stat();
         }
         Ok(anonymous_pipe_stat(&self.shared))
+    }
+
+    fn update_inode_metadata(
+        &self,
+        mode: Option<u32>,
+        owner: Option<(Option<u32>, Option<u32>)>,
+        authorize: &dyn Fn(u32, u32, u32) -> StarryResult<()>,
+    ) -> StarryResult<()> {
+        // Named FIFOs persist on their filesystem inode through the regular
+        // location path; only anonymous pipes use the shared inode state.
+        if self.named.is_some() {
+            return Err(StarryError::OperationNotSupported);
+        }
+        // One lock spans authorization and the whole request: the permission
+        // decision is taken against the metadata this commit replaces, so a
+        // concurrent `fchown` through another shared fd cannot authorize a
+        // request against an owner it has already changed, and a concurrent
+        // `fchmod` cannot be lost between the mode update and the owner commit.
+        let inode = self
+            .shared
+            .anonymous_inode
+            .as_ref()
+            .expect("anonymous pipe inode");
+        let mut meta = inode.meta.lock();
+        meta.update_authorized(authorize, S_IFIFO, mode, owner)
     }
 
     fn inode_key(&self) -> Option<InodeKey> {
