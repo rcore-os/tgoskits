@@ -1,0 +1,470 @@
+//! Pure overlay inode identities and weak native-key indexing.
+//!
+//! `OverlayIdentity` holds no `Location`, `DirEntry`, `InodeOwner`, or strong
+//! `OverlayFs` reference. Explicit retirement and `Drop` share one pointer-
+//! verified table detach helper; `Drop` performs no VFS I/O and never emits
+//! retirement notifications.
+
+use alloc::{
+    collections::BTreeMap,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
+
+use ax_sync::RawSpinLock;
+use axfs_ng_vfs::{
+    FilesystemId, InodeIdentityReservation, InodeIdentityToken, Location, NamespaceAccess,
+    VfsError, VfsResult,
+};
+
+use super::{
+    OverlayFs,
+    alias::{LowerAliasState, LowerSlotBinding, LowerSlotKey},
+    directory::lookup_native,
+};
+
+/// Inode equality is meaningful only inside one native filesystem.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct NativeInode {
+    filesystem: FilesystemId,
+    inode: u64,
+    upper: bool,
+}
+
+impl NativeInode {
+    pub(super) fn of(location: &Location, upper: bool) -> Self {
+        Self {
+            filesystem: location.mountpoint().filesystem_id(),
+            inode: location.inode(),
+            upper,
+        }
+    }
+}
+
+/// Native inode key paired with any pure identity reservation required by its
+/// backing filesystem (e.g. FAT's slab-backed inode allocator).
+struct NativeKeyBinding {
+    key: NativeInode,
+    reservation: Option<InodeIdentityToken>,
+}
+
+impl NativeKeyBinding {
+    fn from_location(location: &Location, upper: bool) -> Self {
+        Self {
+            key: NativeInode::of(location, upper),
+            reservation: location.entry().retain_inode_identity(),
+        }
+    }
+}
+
+/// Pure metadata locator for an overlay-owned stable private backing link
+/// inside `OverlayFs::work_dir`.
+///
+/// Created only when a multi-link lower-origin file is promoted to upper while
+/// unpromoted lower hardlink peers remain. Holds no `Location`, `DirEntry`,
+/// `Mountpoint`, or `InodeOwner` strong references, and is unaffected by
+/// visible renames, parent directory moves, visible upper unlinks, or cache
+/// eviction.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct PrivateBackingLocator {
+    pub(super) work_name: Arc<str>,
+    pub(super) upper_key: NativeInode,
+}
+
+struct IdentityState {
+    keys: BTreeMap<NativeInode, Option<InodeIdentityToken>>,
+    lower_aliases: LowerAliasState,
+    private_backing: Option<PrivateBackingLocator>,
+    retired: bool,
+    retirement_notified: bool,
+    live_owners: usize,
+}
+
+/// Pure identity reservation for a merged overlay node (file or directory).
+pub(super) struct OverlayIdentity {
+    fs: Weak<OverlayFs>,
+    inode: u64,
+    state: RawSpinLock<IdentityState>,
+}
+
+impl InodeIdentityReservation for OverlayIdentity {}
+
+impl OverlayIdentity {
+    fn new(
+        fs: &Arc<OverlayFs>,
+        keys: BTreeMap<NativeInode, Option<InodeIdentityToken>>,
+        lower_aliases: LowerAliasState,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            fs: Arc::downgrade(fs),
+            inode: fs.allocate_inode(),
+            state: RawSpinLock::new(IdentityState {
+                keys,
+                lower_aliases,
+                private_backing: None,
+                retired: false,
+                retirement_notified: false,
+                live_owners: 0,
+            }),
+        })
+    }
+
+    pub(super) fn inode(&self) -> u64 {
+        self.inode
+    }
+
+    pub(super) fn bind_location(
+        self: &Arc<Self>,
+        fs: &OverlayFs,
+        location: &Location,
+        upper: bool,
+    ) {
+        let binding = NativeKeyBinding::from_location(location, upper);
+        let replaced = {
+            let mut table = fs.identities.0.lock_irqsave();
+            let mut state = self.state.lock_irqsave();
+            let prev = state.keys.insert(binding.key, binding.reservation);
+            table.insert(binding.key, Arc::downgrade(self));
+            prev
+        };
+        // Drop any displaced backing reservation outside both registry locks.
+        drop(replaced);
+    }
+
+    pub(super) fn has_private_backing(&self) -> bool {
+        self.state.lock_irqsave().private_backing.is_some()
+    }
+
+    pub(super) fn private_backing_locator(&self) -> Option<PrivateBackingLocator> {
+        self.state.lock_irqsave().private_backing.clone()
+    }
+
+    pub(super) fn needs_mount_retention(&self) -> bool {
+        let state = self.state.lock_irqsave();
+        if state.retired {
+            return false;
+        }
+        state.private_backing.is_some() || state.lower_aliases.has_pending_lower_accounting()
+    }
+
+    pub(super) fn install_private_backing(
+        &self,
+        locator: PrivateBackingLocator,
+    ) -> Result<(), PrivateBackingLocator> {
+        let mut state = self.state.lock_irqsave();
+        if state.private_backing.is_none() && !state.retired {
+            state.private_backing = Some(locator);
+            Ok(())
+        } else {
+            Err(locator)
+        }
+    }
+
+    /// Resolves the overlay-owned private upper backing from `work_dir` and
+    /// verifies its `NativeInode`.
+    ///
+    /// Returns `Err(VfsError::Io)` if the promoted backing link is missing or
+    /// points to an unexpected native inode (never silently falls back to lower).
+    pub(super) fn recover_private_backing(
+        &self,
+        fs: &OverlayFs,
+        access: NamespaceAccess<'_>,
+    ) -> VfsResult<Option<Location>> {
+        let locator = {
+            let state = self.state.lock_irqsave();
+            if state.retired {
+                return Ok(None);
+            }
+            match &state.private_backing {
+                Some(locator) => locator.clone(),
+                None => return Ok(None),
+            }
+        };
+        let work_dir = fs.work_dir.as_ref().ok_or(VfsError::Io)?;
+        let Some(found) = lookup_native(access, work_dir, &locator.work_name)? else {
+            return Err(VfsError::Io);
+        };
+        if NativeInode::of(&found, true) != locator.upper_key {
+            access.defer_drop(found);
+            return Err(VfsError::Io);
+        }
+        Ok(Some(found))
+    }
+
+    pub(super) fn needs_private_backing_on_copy_up(&self, lower: &Location) -> VfsResult<bool> {
+        let lower_slot = LowerSlotBinding::from_location(lower);
+        let initial_nlink = {
+            let state = self.state.lock_irqsave();
+            if !state.lower_aliases.origin_is_lower() || state.private_backing.is_some() {
+                drop(state);
+                drop(lower_slot);
+                return Ok(false);
+            }
+            state.lower_aliases.initial_nlink()
+        };
+        let initial_nlink = match initial_nlink {
+            Some(nlink) => nlink,
+            None => {
+                let nlink = lower.metadata()?.nlink;
+                self.state
+                    .lock_irqsave()
+                    .lower_aliases
+                    .set_initial_nlink(nlink);
+                nlink
+            }
+        };
+        let need = {
+            let state = self.state.lock_irqsave();
+            if state.private_backing.is_some() {
+                false
+            } else {
+                state
+                    .lower_aliases
+                    .needs_private_backing(initial_nlink, lower_slot.as_ref().map(|s| &s.key))
+            }
+        };
+        drop(lower_slot);
+        Ok(need)
+    }
+
+    pub(super) fn record_copy_up(
+        &self,
+        lower_slot: Option<LowerSlotBinding>,
+        visible_upper_nlink: Option<u64>,
+    ) {
+        let replaced = self
+            .state
+            .lock_irqsave()
+            .lower_aliases
+            .record_copied(lower_slot, visible_upper_nlink);
+        drop(replaced);
+    }
+
+    pub(super) fn record_removed_lower_slot(&self, lower_slot: LowerSlotBinding) {
+        let replaced = self
+            .state
+            .lock_irqsave()
+            .lower_aliases
+            .record_removed(lower_slot);
+        drop(replaced);
+    }
+
+    pub(super) fn record_upper_nlink(&self, visible_upper_nlink: u64) {
+        self.state
+            .lock_irqsave()
+            .lower_aliases
+            .set_last_known_upper_nlink(visible_upper_nlink);
+    }
+
+    pub(super) fn last_known_upper_nlink(&self) -> u64 {
+        self.state
+            .lock_irqsave()
+            .lower_aliases
+            .last_known_upper_nlink()
+    }
+
+    pub(super) fn is_zero_links(&self, visible_upper_nlink: u64) -> Option<bool> {
+        self.state
+            .lock_irqsave()
+            .lower_aliases
+            .is_zero_links(visible_upper_nlink)
+    }
+
+    pub(super) fn cache_initial_lower_nlink_and_check_zero(
+        &self,
+        initial_nlink: u64,
+        visible_upper_nlink: u64,
+    ) -> bool {
+        let mut state = self.state.lock_irqsave();
+        state.lower_aliases.set_initial_nlink(initial_nlink);
+        state
+            .lower_aliases
+            .is_zero_links(visible_upper_nlink)
+            .unwrap_or(false)
+    }
+
+    pub(super) fn logical_nlink(&self, native_nlink: u64, has_upper: bool) -> u64 {
+        let state = self.state.lock_irqsave();
+        if state.retired {
+            return 0;
+        }
+        let has_private = state.private_backing.is_some();
+        state
+            .lower_aliases
+            .logical_nlink(native_nlink, has_upper, has_private)
+    }
+
+    fn has_copied_lower_slot(&self, slot: &LowerSlotKey) -> bool {
+        self.state
+            .lock_irqsave()
+            .lower_aliases
+            .has_copied_slot(slot)
+    }
+
+    pub(super) fn register_live_owner(&self) {
+        let mut state = self.state.lock_irqsave();
+        state.live_owners = state
+            .live_owners
+            .checked_add(1)
+            .expect("overlay live owner count overflow");
+    }
+
+    pub(super) fn unregister_live_owner_and_claim_retirement(&self) -> bool {
+        let mut state = self.state.lock_irqsave();
+        state.live_owners = state
+            .live_owners
+            .checked_sub(1)
+            .expect("overlay live owner count underflow");
+        if state.live_owners == 0 && state.retired && !state.retirement_notified {
+            state.retirement_notified = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn mark_retired_and_detach(&self, fs: &OverlayFs) -> Option<PrivateBackingLocator> {
+        let (detached_tokens, private_backing) = {
+            let mut table = fs.identities.0.lock_irqsave();
+            let mut state = self.state.lock_irqsave();
+            if state.retired {
+                return None;
+            }
+            state.retired = true;
+            let private_backing = state.private_backing.take();
+            let tokens = detach_state_keys(&mut state, Some(&mut table), self);
+            (tokens, private_backing)
+        };
+        // Release backing identity tokens outside all overlay registry locks.
+        drop(detached_tokens);
+        private_backing
+    }
+}
+
+impl Drop for OverlayIdentity {
+    fn drop(&mut self) {
+        let this: *const Self = self;
+        let state = self.state.get_mut();
+        let tokens = if let Some(fs) = self.fs.upgrade() {
+            let mut table = fs.identities.0.lock_irqsave();
+            detach_state_keys(state, Some(&mut table), this)
+        } else {
+            detach_state_keys(state, None, this)
+        };
+        // Drop all backing identity tokens outside the overlay registry lock.
+        drop(tokens);
+    }
+}
+
+fn detach_state_keys(
+    state: &mut IdentityState,
+    mut table: Option<&mut BTreeMap<NativeInode, Weak<OverlayIdentity>>>,
+    owner: *const OverlayIdentity,
+) -> Vec<Option<InodeIdentityToken>> {
+    let keys = core::mem::take(&mut state.keys);
+    let mut tokens = Vec::with_capacity(keys.len());
+    for (key, token) in keys {
+        if let Some(table) = table.as_deref_mut()
+            && table
+                .get(&key)
+                .is_some_and(|existing| core::ptr::eq(existing.as_ptr(), owner))
+        {
+            table.remove(&key);
+        }
+        tokens.push(token);
+    }
+    state.lower_aliases.drain_tokens(&mut tokens);
+    tokens
+}
+
+enum IdentityLookup {
+    Existing(Arc<OverlayIdentity>),
+    Rejected(Arc<OverlayIdentity>),
+    Created(Arc<OverlayIdentity>),
+}
+
+#[derive(Default)]
+pub(super) struct IdentityRegistry(RawSpinLock<BTreeMap<NativeInode, Weak<OverlayIdentity>>>);
+
+impl IdentityRegistry {
+    pub(super) fn get_or_create_for_dir(
+        &self,
+        fs: &Arc<OverlayFs>,
+        location: &Location,
+        upper: bool,
+    ) -> Arc<OverlayIdentity> {
+        let (identity, _) =
+            self.resolve_or_create(fs, location, upper, LowerAliasState::default(), |_| false);
+        identity
+    }
+
+    pub(super) fn get_or_create_for_file(
+        &self,
+        fs: &Arc<OverlayFs>,
+        location: &Location,
+        upper: bool,
+        lower_slot: Option<&LowerSlotKey>,
+    ) -> (Arc<OverlayIdentity>, bool) {
+        let initial_lower_nlink = (!upper)
+            .then(|| location.metadata().ok().map(|meta| meta.nlink))
+            .flatten();
+        self.resolve_or_create(
+            fs,
+            location,
+            upper,
+            LowerAliasState::new_for_file(!upper, initial_lower_nlink),
+            |existing| {
+                !upper && lower_slot.is_some_and(|slot| existing.has_copied_lower_slot(slot))
+            },
+        )
+    }
+
+    pub(super) fn create_unindexed(&self, fs: &Arc<OverlayFs>) -> Arc<OverlayIdentity> {
+        OverlayIdentity::new(fs, BTreeMap::new(), LowerAliasState::default())
+    }
+
+    fn resolve_or_create(
+        &self,
+        fs: &Arc<OverlayFs>,
+        location: &Location,
+        upper: bool,
+        lower_aliases: LowerAliasState,
+        should_reject: impl Fn(&OverlayIdentity) -> bool,
+    ) -> (Arc<OverlayIdentity>, bool) {
+        let binding = NativeKeyBinding::from_location(location, upper);
+        let key = binding.key;
+        let mut unused_reservation = binding.reservation;
+        let lookup = {
+            let mut table = self.0.lock_irqsave();
+            if let Some(existing) = table.get(&key).and_then(Weak::upgrade) {
+                if should_reject(&existing) {
+                    // Move `existing` out of the spinlock scope before dropping
+                    // it; dropping the last strong Arc would re-enter
+                    // `identities.0` via `OverlayIdentity::drop`.
+                    IdentityLookup::Rejected(existing)
+                } else {
+                    IdentityLookup::Existing(existing)
+                }
+            } else {
+                let mut keys = BTreeMap::new();
+                keys.insert(key, unused_reservation.take());
+                let identity = OverlayIdentity::new(fs, keys, lower_aliases);
+                table.insert(key, Arc::downgrade(&identity));
+                IdentityLookup::Created(identity)
+            }
+        };
+        // Drop any unused native reservation outside the registry lock.
+        drop(unused_reservation);
+        match lookup {
+            IdentityLookup::Existing(identity) | IdentityLookup::Created(identity) => {
+                (identity, true)
+            }
+            IdentityLookup::Rejected(rejected) => {
+                #[cfg(all(test, feature = "host-test"))]
+                fs.run_identity_rejected_drop_hook();
+                drop(rejected);
+                (self.create_unindexed(fs), false)
+            }
+        }
+    }
+}

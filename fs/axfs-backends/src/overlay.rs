@@ -24,15 +24,18 @@ use axfs_ng_vfs::{
     NodeType, StatFs, VfsDomain, VfsError, VfsResult, WeakDirEntry, tree::dummy_stat_fs,
 };
 
+mod alias;
 mod backing;
 mod copy_up;
 mod directory;
+mod identity;
 mod mutation;
+mod owner;
 
-use backing::{
-    IdentityRegistry, InodeOwners, NativeInode, OverlayFile, OverlayIdentity, PrivateBackingLocator,
-};
+use backing::OverlayFile;
 use directory::{OverlayDir, lookup_native};
+use identity::{IdentityRegistry, NativeInode, OverlayIdentity, PrivateBackingLocator};
+use owner::InodeOwners;
 
 const OVERLAY_MAGIC: u32 = 0x794c7630;
 const WHITEOUT_DEVICE: DeviceId = DeviceId::new(0, 0);

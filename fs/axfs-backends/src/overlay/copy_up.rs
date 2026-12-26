@@ -12,8 +12,9 @@ use axfs_ng_vfs::{
 
 use super::{
     OverlayFs,
-    backing::{NativeInode, OverlayBacking, OverlayFile, PrivateBackingLocator},
+    backing::{OverlayBacking, OverlayFile},
     directory::{OverlayDir, lookup_native},
+    identity::{NativeInode, PrivateBackingLocator},
 };
 
 impl OverlayDir {

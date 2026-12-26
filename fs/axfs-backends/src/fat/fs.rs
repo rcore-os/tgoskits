@@ -69,6 +69,26 @@ impl FatIdentityTable {
     fn release_inode(&mut self, ino: u64) {
         self.inode_allocator.remove(ino as usize - 1);
     }
+
+    /// Removes `(parent, name)` from `by_slot` only when the slot still points
+    /// to `owner`, returning `parent` so the caller can drop it outside
+    /// `fs.identities` without recursive re-locking.
+    fn remove_if_owned(
+        &mut self,
+        slot: Option<(Arc<FatIdentity>, String)>,
+        owner: *const FatIdentity,
+    ) -> Option<Arc<FatIdentity>> {
+        let (parent, name) = slot?;
+        let key = (parent.inode, name);
+        if self
+            .by_slot
+            .get(&key)
+            .is_some_and(|existing| core::ptr::eq(existing.as_ptr(), owner))
+        {
+            self.by_slot.remove(&key);
+        }
+        Some(parent)
+    }
 }
 
 /// Canonical inode identity retained by live FAT nodes and optional VFS
@@ -89,23 +109,12 @@ impl FatIdentity {
 
 impl Drop for FatIdentity {
     fn drop(&mut self) {
+        let this: *const Self = self;
         let detached_parent = {
             let slot = self.slot.get_mut().take();
             if let Some(fs) = self.fs.upgrade() {
                 let mut table = fs.identities.lock_irqsave();
-                let parent = if let Some((parent, name)) = slot {
-                    let key = (parent.inode, name);
-                    if table
-                        .by_slot
-                        .get(&key)
-                        .is_some_and(|existing| core::ptr::eq(existing.as_ptr(), self))
-                    {
-                        table.by_slot.remove(&key);
-                    }
-                    Some(parent)
-                } else {
-                    None
-                };
+                let parent = table.remove_if_owned(slot, this);
                 table.release_inode(self.inode);
                 parent
             } else {
@@ -261,46 +270,25 @@ impl FatFilesystem {
             let mut table = self.identities.lock_irqsave();
             let mut slot = identity.slot.lock_irqsave();
             let old = slot.replace((new_parent.clone(), String::from(new_name)));
-            let old_parent =
-                if let Some((old_parent, old_name)) = old {
-                    let old_key = (old_parent.inode, old_name);
-                    if table.by_slot.get(&old_key).is_some_and(|existing| {
-                        core::ptr::eq(existing.as_ptr(), Arc::as_ptr(identity))
-                    }) {
-                        table.by_slot.remove(&old_key);
-                    }
-                    Some(old_parent)
-                } else {
-                    None
-                };
+            let old_parent = table.remove_if_owned(old, Arc::as_ptr(identity));
             table.by_slot.insert(
                 (new_parent.inode, String::from(new_name)),
                 Arc::downgrade(identity),
             );
             old_parent
         };
+        // Drop any displaced parent outside `self.identities` to prevent recursive re-locking.
         drop(old_parent);
     }
 
     /// Detaches a removed FAT identity from the namespace slot index so a
     /// newly created entry with the same name receives a fresh inode number.
     pub(super) fn detach_identity(&self, identity: &Arc<FatIdentity>) {
-        let old_parent =
-            {
-                let mut table = self.identities.lock_irqsave();
-                let slot = identity.slot.lock_irqsave().take();
-                if let Some((parent, name)) = slot {
-                    let key = (parent.inode, name);
-                    if table.by_slot.get(&key).is_some_and(|existing| {
-                        core::ptr::eq(existing.as_ptr(), Arc::as_ptr(identity))
-                    }) {
-                        table.by_slot.remove(&key);
-                    }
-                    Some(parent)
-                } else {
-                    None
-                }
-            };
+        let old_parent = {
+            let mut table = self.identities.lock_irqsave();
+            let slot = identity.slot.lock_irqsave().take();
+            table.remove_if_owned(slot, Arc::as_ptr(identity))
+        };
         drop(old_parent);
     }
 

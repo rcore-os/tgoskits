@@ -18,8 +18,9 @@ use axfs_ng_vfs::{
 
 use super::{
     OPAQUE_MARKER_NAME, OverlayFs, WHITEOUT_DEVICE,
-    backing::{InodeOwner, OverlayBacking, OverlayFile},
+    backing::{OverlayBacking, OverlayFile},
     copy_up::apply_upper_metadata_raw,
+    owner::InodeOwner,
 };
 
 pub(super) struct OverlayDir {
