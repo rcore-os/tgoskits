@@ -228,13 +228,13 @@ pub fn mount_block_filesystem_readonly(
     region: BlockRegion,
 ) -> VfsResult<Filesystem> {
     let backend = lookup(kind).ok_or(VfsError::NoSuchDevice)?;
+    let access = BlockFilesystemAccess::file(true, Arc::new(VolumeAccess::ReadOnly))?;
     backend.mount(
         crate::filesystem_domain(),
         device,
         region,
-        true,
+        access,
         page_cache_host(),
-        None,
     )
 }
 

@@ -210,7 +210,11 @@ impl PlatOp for Plat {
         if clic::is_active() {
             let input = raw & 0x0fff;
             match input {
-                crate::irq_routing::RISCV_S_TIMER_CAUSE | RISCV_S_SOFT_CAUSE => clic::ack(input),
+                crate::irq_routing::RISCV_S_SOFT_CAUSE | 16 => {
+                    clic::ack(input);
+                    return Some(irq::clic_soft_active());
+                }
+                crate::irq_routing::RISCV_S_TIMER_CAUSE => clic::ack(input),
                 input if riscv_cpu_local_hwirq_is_clic_external(HwIrq(input as u32)) => {
                     return Some(irq::clic_external_irq(input));
                 }

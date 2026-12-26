@@ -34,7 +34,7 @@ PY
 
 ## partition-table.csv / partition-table.bin
 
-板级 `linux` 分区从厂商 4 MiB 扩展为 5 MiB，`rootfs` 与 `data` 随之后移：
+板级 `linux` 分区从厂商 4 MiB 扩展为 6 MiB，`rootfs` 与 `data` 随之后移：
 
 | 分区 | 偏移 | 大小 |
 |---|---|---|
@@ -42,9 +42,9 @@ PY
 | phy_init | `0xF000` | 4 KiB |
 | opensbi | `0x10000` | 256 KiB |
 | factory（loader） | `0x50000` | 1792 KiB |
-| linux | `0x210000` | 5 MiB |
-| linux manifest | `0x70F000` | 分区末 4 KiB |
-| rootfs | `0x710000` | 8 MiB |
+| linux | `0x210000` | 6 MiB |
+| linux manifest | `0x80F000` | 分区末 4 KiB |
+| rootfs | `0x810000` | 7 MiB |
 | data | `0xF10000` | 960 KiB |
 
 `partition-table.bin` 为 ESP-IDF 二进制格式（3072 字节，条目后的 MD5 条目为
@@ -53,7 +53,7 @@ PY
 `partition-table.csv` 是分区布局的唯一来源：`layout.py` 从该 CSV 导出偏移、分区大小与
 清单大小，供 `pack.py`、`board-test.py` 与 `extract-userland.sh` 共用。
 
-分区表变化后，厂商 `rootfs.squashfs` 必须移动到 `0x710000`；`data` 分区首次启动会重新格式化。
+分区表变化后，厂商 `rootfs.squashfs` 必须移动到 `0x810000`；`data` 分区首次启动会重新格式化。
 
 重新生成：
 
@@ -87,12 +87,12 @@ PORT=/dev/ttyUSB0
 FLASH=~/.cargo/bin/espflash
 
 $FLASH write-bin -c esp32s31 -p $PORT -B 921600 0x8000   partition-table.bin
-$FLASH write-bin -c esp32s31 -p $PORT -B 921600 0x710000 rootfs.squashfs
+$FLASH write-bin -c esp32s31 -p $PORT -B 921600 0x810000 rootfs.squashfs
 $FLASH write-bin -c esp32s31 -p $PORT -B 921600 0x210000 Image
-$FLASH write-bin -c esp32s31 -p $PORT -B 921600 0x70F000 linux.size   # 最后写入
+$FLASH write-bin -c esp32s31 -p $PORT -B 921600 0x80F000 linux.size   # 最后写入
 ```
 
-仅更新内核时只写 `Image`（`0x210000`）与清单（`0x70F000`），清单最后写。
+仅更新内核时只写 `Image`（`0x210000`）与清单（`0x80F000`），清单最后写。
 
 ## pack.py（构建后打包）
 
@@ -103,7 +103,7 @@ $FLASH write-bin -c esp32s31 -p $PORT -B 921600 0x70F000 linux.size   # 最后�
 |---|---|---|
 | `AXBUILD_POST_BUILD_ELF` | axbuild | 构建产出的 ELF |
 | `AXBUILD_POST_BUILD_TARGET_DIR` | axbuild | cargo target 目录 |
-| `ESP32S31_PARTITION_SIZE` | 可选环境变量 | 覆盖 `linux` 分区大小（字节），默认取 `partition-table.csv` 的 `0x500000` |
+| `ESP32S31_PARTITION_SIZE` | 可选环境变量 | 覆盖 `linux` 分区大小（字节），默认取 `partition-table.csv` 的 `0x600000` |
 | `ESP32S31_OUT_SUBDIR` | 预设 | 未设置 `ESP32S31_OUT_DIR` 时的子目录，默认 `esp32s31`；`esp32s31` 预设为 `esp32s31-arceos` |
 | `ESP32S31_OUT_DIR` | 可选 | 显式输出目录，覆盖 `<target>/<ESP32S31_OUT_SUBDIR>` |
 
@@ -130,8 +130,8 @@ $FLASH write-bin -c esp32s31 -p $PORT -B 921600 0x70F000 linux.size   # 最后�
 ```bash
 # 从原厂 squashfs / 整片 flash 提取 busybox 与 libc
 ./scripts/esp32s31/extract-userland.sh rootfs.squashfs 0 out/userland
-# 或从整片镜像的 rootfs 分区（本仓库布局为 0x710000）提取
-./scripts/esp32s31/extract-userland.sh flash.bin 0x710000 out/userland
+# 或从整片镜像的 rootfs 分区（本仓库布局为 0x810000）提取
+./scripts/esp32s31/extract-userland.sh flash.bin 0x810000 out/userland
 
 ./scripts/esp32s31/make-ext2-rootfs.sh out/userland out/rootfs.ext2 0x200000
 ```
@@ -146,7 +146,7 @@ $FLASH write-bin -c esp32s31 -p $PORT -B 921600 0x70F000 linux.size   # 最后�
 烧写 rootfs 分区：
 
 ```bash
-espflash write-bin -c esp32s31 -p PORT -B 921600 0x710000 out/rootfs.ext2
+espflash write-bin -c esp32s31 -p PORT -B 921600 0x810000 out/rootfs.ext2
 ```
 
 不需要重新烧写内核；`/dev/console` 仍由 UART0 `ttyS0` 提供，输出走 HAL console，
@@ -158,10 +158,10 @@ espflash write-bin -c esp32s31 -p PORT -B 921600 0x710000 out/rootfs.ext2
 
 1. 可选执行 `cargo xtask starry build --preset esp32s31`；
 2. 首次烧写前校验串口可打开、波特率可解析、`espflash` 可执行、日志路径可写；
-3. 校验 `Image` 的 RISC-V 头 magic、span、载荷上限（`<= 0x500000 - 4096`，即分区减去
+3. 校验 `Image` 的 RISC-V 头 magic、span、载荷上限（`<= 0x600000 - 4096`，即分区减去
    4 KiB 清单），以及 `linux.size` 恰好 4096 字节、magic、镜像大小与 CRC32；任一失败在烧写前拒绝；
 4. 按顺序烧写分区表（可选）、rootfs（可选）、`Image`（`0x210000`）、
-   清单 `linux.size`（`0x70F000`，最后写入）；
+   清单 `linux.size`（`0x80F000`，最后写入）；
 5. 通过 CP210x 的 DTR/RTS 线复位进入正常启动，捕获 115200 8N1 串口日志；
 6. 检查 StarryOS RV32 banner、内核初始化日志、内置 initramfs、ext2 只读根挂载
    与用户态 init 标记 `STARRY_RV32_BOARD_INIT_PASSED`；

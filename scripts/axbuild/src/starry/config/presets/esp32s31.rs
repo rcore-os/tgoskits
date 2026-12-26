@@ -12,7 +12,7 @@ pub(super) static ESP32S31: StarryPreset = StarryPreset {
             ..CommonDefaults::DEFAULT
         },
     )
-    // The board's 5 MiB linux partition holds the kernel next to the manifest;
+    // The board's 6 MiB linux partition holds the kernel next to the manifest;
     // the default `opt-level=3` build does not fit, so the board recipe trades
     // code size for speed.
     .with_rustflags(&["-Copt-level=z"])

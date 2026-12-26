@@ -4,7 +4,7 @@
 #
 # Usage: make-ext2-rootfs.sh <userland-dir> [output] [size]
 #   userland-dir contains busybox and libc.so from extract-userland.sh.
-#   size defaults to 0x200000 and must fit inside the 8 MiB rootfs partition.
+#   size defaults to 0x200000 and must fit inside the 7 MiB rootfs partition.
 set -euo pipefail
 
 if [ -z "${FAKEROOTKEY:-}" ] && command -v fakeroot >/dev/null 2>&1; then
@@ -27,8 +27,8 @@ else
     exit 1
 fi
 size=$((SIZE))
-if (( size > 0x800000 )); then
-    echo "error: rootfs size $SIZE exceeds the 8 MiB partition" >&2
+if (( size > 0x700000 )); then
+    echo "error: rootfs size $SIZE exceeds the 7 MiB partition" >&2
     exit 1
 fi
 
