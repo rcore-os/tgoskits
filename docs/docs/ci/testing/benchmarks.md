@@ -229,9 +229,9 @@ python3 tools/ci/ci_perf_report.py --summary --mode call --log target/arceos-com
 
 ### 3.2 历史发布
 
-`benchmark-updates` 由 `tools/ci/ci_perf_updates.py` 将各来源的非空指标数组分别写入 `arceos.json`、`axvisor.json` 和 `starry.json`；ArceOS 目录包含组件与运行时内存各 check 的 JSON，指标名仍保留对应用例前缀。定时工作流在上传前额外检查 `arceos.json` 非空；如果 ArceOS 报告缺失或没有指标，即使其他来源有数据，也不会上传增量或触发发布。收集成功后，job 上传保留 30 天的 `benchmark-updates` artifact，为 docs-pages 排队或短暂部署故障保留恢复窗口，并执行 `gh workflow run docs.yml --ref dev`，携带 benchmark run ID、固定 revision 和 UTC 日期。
+`benchmark-updates` 只处理定时运行且 `plan` 与四个性能矩阵全部成功的本轮结果。`tools/ci/ci_perf_updates.py` 使用本轮计划逐来源核对 ArceOS、AxVisor 和 Starry，其中 Starry 合并 QEMU 与板卡两个矩阵。计划内的每个 check 都必须产出一个非空、有效的 JSON 报告，Starry 的每项指标还必须存在同名、同单位的 `linux/<name>` 对照。任一 check、JSON 或 `linux/` 对照缺失时，不分发 `benchmark-updates` artifact，也不触发 Pages 更新。校验通过后将三个来源分别写入 `arceos.json`、`axvisor.json` 和 `starry.json`，保留 30 天 artifact，并触发 `docs.yml` 携带 benchmark run ID、固定 revision 和 UTC 日期。
 
-`ci_perf_pages.py` 按 `BENCHMARK_SOURCES` 读取三个来源的增量，兼容旧的双来源 artifact 和早期仅含 AxVisor 的历史数组。某个来源没有增量时保留它的原有历史；带 benchmark run ID 的派发如果找不到任何有效增量，或增量格式错误，构建失败，不发布部分合并结果。ArceOS 使用 `SOURCE_TITLES` 中的 `arceos` 来源，组件基准与运行时内存用例写入同一来源，页面按用例分别展示。
+`ci_perf_pages.py` 按 `BENCHMARK_SOURCES` 分别读取三个来源的增量，兼容旧的双来源 artifact 和早期仅含 AxVisor 的历史数组。某个来源没有增量时保留它的原有历史，自身不按本轮计划逐项检查缺项。带 benchmark run ID 的派发如果找不到任何有效增量，或增量格式错误，构建失败，不发布部分合并结果。非严格的本地汇总与 Pages 读取历史兼容继续保留。ArceOS 使用 `SOURCE_TITLES` 中的 `arceos` 来源，组件基准与运行时内存用例写入同一来源，页面按用例分别展示。
 
 `docs.yml` 是唯一 Pages publisher。`Prepare performance dashboard` 步骤只准备环境变量并调用 `tools/ci/ci_perf_pages.py`，该脚本通过 `actions/configure-pages` 的 `base_url` 读取线上 `benchmark/history.json`，并在脚本内复用 `ci_perf_dashboard.py` 的 `load_history`/`update_history` 合并增量。页面本身属于 Docusaurus 站点（`docs/src/pages/benchmark/`），由同一次 `yarn build` 生成，脚本只维护 `benchmark/history.json`，不再写出 `index.html`。history 存在时只使用 Pages 内容；仅当它返回 404 时，才一次性只读 `perf-data` 分支中的 `history.json` 作为 bootstrap。该 bootstrap 必须完整成功，普通文档发布才复制遗留 history；fetch 失败、文件缺失或为空都会阻止 Pages 部署。benchmark dispatch 还必须拿到线上或遗留 history 作为 seed，否则构建失败，避免空历史覆盖累计数据。随后脚本按原 schema 合并本次增量，并为新增条目记录产生它的 benchmark run ID，生成的 `history.json` 仍经现有 Pages artifact 与 deploy job 发布。线上读取使用 `Cache-Control: no-cache` 请求头和 cache-buster；线上读取的网络错误或非预期状态会阻止部署。首次 Pages 发布成功后，唯一持久历史是 Pages，`perf-data` 分支冻结且不再被任何 workflow 写入、推送或部署。
 

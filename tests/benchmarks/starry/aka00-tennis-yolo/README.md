@@ -120,30 +120,27 @@ akars_tennis/
 
 ## Starry benchmark 交付
 
-`board-aka-00-sg2002.toml` 声明了 `session_files`，因此板端 benchmark 不需要
-预先安装 `/akars_tennis`，也不会执行 rootfs 里预装的旧 validator：
+`board-aka-00-sg2002.toml` 声明了 `session_files`，板端 benchmark 必须使用本轮生成的归档，不执行 rootfs 中预装的旧 validator：
 
-1. 先运行 `scripts/setup.sh` 准备 Xuantie musl 工具链与 TPU SDK；
+1. 先运行 `scripts/setup.sh` 准备 Xuantie musl 工具链与 TPU SDK。
 2. 再运行 `build-validator.sh` 编译当前源码的 validator 并生成
-   `akars_tennis-deploy.tar`；
-3. `cargo xtask starry app board` 会把这个归档上传到会话 HTTP 端点，并在
-   `shell_cmd` 里把 `${sessionFile:...}` 展开成板子可访问的 URL；
+   `akars_tennis-deploy.tar`。
+3. 统一性能入口会把这个归档上传到会话 HTTP 端点，并在 `shell_cmd` 中把
+   `${sessionFile:...}` 展开为板端可访问的 URL。
 4. `init.sh` 下载并解包归档到临时目录，用
    `--warmup 1 --repeat 5` 运行 validator，然后按验证标记和汇总标记给出
    最终判定。
 
-板端会话需要网络才能下载归档，因此该 benchmark 使用 `wifi_secrets`
-复用仓库中的 WiFi 凭据。缺少归档、下载失败、解包失败、验证标记缺失或
-汇总标记缺失都会输出失败标记，而不是退回到预装二进制继续跑。
+该手工用例可用，但未在 CI 注册，也没有分配 `wifi_secrets`。`wifi_secrets` 是 CI check 的传递开关，不是 TOML 板配置项。手工构建时如需 WiFi 配网，调用环境必须同时提供 `STARRY_WIFI_SSID` 和 `STARRY_WIFI_PASSWORD`，缺少任一变量时无法配网。凭据值不得写入仓库、文件或输出。
 
-通过统一性能入口测量时，命令为 `cargo xtask bench --os starry --test aka00-tennis-yolo --board-type AKA-00-SG2002`。运行前需按上文准备部署归档，并预置串口自动登录的默认 Linux 和可用 TPU；两端会话脚本需要网络下载本轮资产，并依赖 `sha256sum`、`mktemp`。离线板不能以旧持久化程序参与配对；默认 Linux 出现登录提示时，流程会安全停止。
+运行前需预置串口自动登录的默认 Linux 和可用 TPU。两端会话脚本需要网络下载本轮归档，并依赖 `sha256sum`、`mktemp`，Starry 端通过 `wlan0` 访问下载，不能使用预装二进制替代本轮资产。缺少归档、网络或所需工具时无法完成验证，默认 Linux 出现登录提示时会安全停止。正式测试统一通过会话脚本运行，避免长串口行带来的问题。
 
-该手工用例当前未激活 CI。一次完整的构建与板端功能验证是：
+手工构建与运行命令：
 
 ```bash
-tests/benchmarks/starry/aka00-tennis-yolo/scripts/setup.sh
-tests/benchmarks/starry/aka00-tennis-yolo/build-validator.sh
-cargo xtask starry app board -t benchmark/aka00-tennis-yolo -b AKA-00-SG2002
+benchmarks/starry/aka00-tennis-yolo/scripts/setup.sh
+benchmarks/starry/aka00-tennis-yolo/build-validator.sh
+cargo xtask bench --os starry --test aka00-tennis-yolo
 ```
 
 ## 板端运行
