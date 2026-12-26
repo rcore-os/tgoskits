@@ -1,10 +1,11 @@
 #!/bin/sh
 
+bench_error='block-rw-bench: err''or:'
 bench_os=${TG_BENCH_OS:-}
 case "$bench_os" in
   ''|linux|starry) ;;
   *)
-    printf 'block-rw-bench: error: unsupported TG_BENCH_OS=%s\n' "$bench_os" >&2
+    printf '%s unsupported TG_BENCH_OS=%s\n' "$bench_error" "$bench_os" >&2
     exit 1
     ;;
 esac
@@ -28,10 +29,13 @@ verdict_printed=0
 export BLOCK_RW_BENCH_ROOT_DEVICE="${BLOCK_RW_BENCH_ROOT_DEVICE:-}"
 export BLOCK_RW_BENCH_CONTROLLER="${BLOCK_RW_BENCH_CONTROLLER:-}"
 if [ "$bench_mode" = 1 ] && [ -z "${BLOCK_RW_BENCH_SUCCESS_MARKER:-}" ]; then
-  printf 'block-rw-bench: error: BLOCK_RW_BENCH_SUCCESS_MARKER is required\n' >&2
+  printf '%s BLOCK_RW_BENCH_SUCCESS_MARKER is required\n' "$bench_error" >&2
   exit 1
 fi
-export BLOCK_RW_BENCH_SUCCESS_MARKER="${BLOCK_RW_BENCH_SUCCESS_MARKER:-BLOCK_RW_BENCH_PASSED}"
+if [ -z "${BLOCK_RW_BENCH_SUCCESS_MARKER:-}" ]; then
+  BLOCK_RW_BENCH_SUCCESS_MARKER='BLOCK_RW_BENCH_''PASSED'
+fi
+export BLOCK_RW_BENCH_SUCCESS_MARKER
 export BLOCK_RW_BENCH_MAX_TRANSFER_BYTES="${BLOCK_RW_BENCH_MAX_TRANSFER_BYTES:-}"
 marker="${BLOCK_RW_BENCH_SUCCESS_MARKER%_PASSED}_SESSION"
 
@@ -48,7 +52,7 @@ finish_run() {
   trap - EXIT HUP INT TERM
   if [ "$verdict_printed" != 1 ]; then
     if ! cleanup_run_root; then
-      printf 'block-rw-bench: error: failed to clean benchmark run directory\n' >&2
+      printf '%s failed to clean benchmark run directory\n' "$bench_error" >&2
     fi
     printf '\n%s\n' "${marker}_FAILED"
     verdict_printed=1
@@ -94,15 +98,15 @@ resolve_verified_root_alias() {
 
 if [ "$bench_mode" = 1 ]; then
   [ -n "$BLOCK_RW_BENCH_CONTROLLER" ] || {
-    printf 'block-rw-bench: error: BLOCK_RW_BENCH_CONTROLLER is required\n' >&2
+    printf '%s BLOCK_RW_BENCH_CONTROLLER is required\n' "$bench_error" >&2
     exit 1
   }
   [ -n "$BLOCK_RW_BENCH_MAX_TRANSFER_BYTES" ] || {
-    printf 'block-rw-bench: error: BLOCK_RW_BENCH_MAX_TRANSFER_BYTES is required\n' >&2
+    printf '%s BLOCK_RW_BENCH_MAX_TRANSFER_BYTES is required\n' "$bench_error" >&2
     exit 1
   }
   [ -n "$BLOCK_RW_BENCH_ROOT_DEVICE" ] || {
-    printf 'block-rw-bench: error: BLOCK_RW_BENCH_ROOT_DEVICE is required\n' >&2
+    printf '%s BLOCK_RW_BENCH_ROOT_DEVICE is required\n' "$bench_error" >&2
     exit 1
   }
   trap finish_run EXIT
@@ -120,37 +124,37 @@ if [ "$bench_mode" = 1 ]; then
     case "$home_dir" in
       /*) ;;
       *)
-        printf 'block-rw-bench: error: HOME must be an absolute path\n' >&2
+        printf '%s HOME must be an absolute path\n' "$bench_error" >&2
         exit 1
         ;;
     esac
     [ -d "$home_dir" ] && [ -w "$home_dir" ] || {
-      printf 'block-rw-bench: error: HOME %s is not a writable directory\n' "$home_dir" >&2
+      printf '%s HOME %s is not a writable directory\n' "$bench_error" "$home_dir" >&2
       exit 1
     }
     root_device_id=$(stat -c %d / 2>/dev/null) || {
-      printf 'block-rw-bench: error: failed to inspect root filesystem\n' >&2
+      printf '%s failed to inspect root filesystem\n' "$bench_error" >&2
       exit 1
     }
     home_device_id=$(stat -c %d "$home_dir" 2>/dev/null) || {
-      printf 'block-rw-bench: error: failed to inspect HOME filesystem\n' >&2
+      printf '%s failed to inspect HOME filesystem\n' "$bench_error" >&2
       exit 1
     }
     [ "$home_device_id" = "$root_device_id" ] || {
-      printf 'block-rw-bench: error: HOME %s is not on the Linux root filesystem\n' \
-        "$home_dir" >&2
+      printf '%s HOME %s is not on the Linux root filesystem\n' \
+        "$bench_error" "$home_dir" >&2
       exit 1
     }
     run_root=$(mktemp -d "${home_dir%/}/block-rw-bench.XXXXXX") || {
-      printf 'block-rw-bench: error: failed to create an exclusive directory under HOME\n' >&2
+      printf '%s failed to create an exclusive directory under HOME\n' "$bench_error" >&2
       exit 1
     }
     run_device_id=$(stat -c %d "$run_root" 2>/dev/null) || {
-      printf 'block-rw-bench: error: failed to inspect benchmark directory\n' >&2
+      printf '%s failed to inspect benchmark directory\n' "$bench_error" >&2
       exit 1
     }
     [ "$run_device_id" = "$root_device_id" ] || {
-      printf 'block-rw-bench: error: benchmark directory is not on the root filesystem\n' >&2
+      printf '%s benchmark directory is not on the root filesystem\n' "$bench_error" >&2
       exit 1
     }
   else
@@ -158,16 +162,16 @@ if [ "$bench_mode" = 1 ]; then
     case "$run_parent" in
       /*) ;;
       *)
-        printf 'block-rw-bench: error: benchmark workdir must be absolute\n' >&2
+        printf '%s benchmark workdir must be absolute\n' "$bench_error" >&2
         exit 1
         ;;
     esac
     mkdir -p "$run_parent" || {
-      printf 'block-rw-bench: error: failed to create %s\n' "$run_parent" >&2
+      printf '%s failed to create %s\n' "$bench_error" "$run_parent" >&2
       exit 1
     }
     run_root=$(mktemp -d "${run_parent%/}/block-rw-bench.XXXXXX") || {
-      printf 'block-rw-bench: error: failed to create benchmark run directory\n' >&2
+      printf '%s failed to create benchmark run directory\n' "$bench_error" >&2
       exit 1
     }
   fi
@@ -259,7 +263,7 @@ if [ "$bench_mode" = 1 ]; then
     exit 0
   fi
   if [ "$cleanup_failed" = 1 ]; then
-    printf 'block-rw-bench: error: failed to clean benchmark run directory\n' >&2
+    printf '%s failed to clean benchmark run directory\n' "$bench_error" >&2
   fi
   verdict_printed=1
   printf '\n%s\n' "${marker}_FAILED"

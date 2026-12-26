@@ -1,10 +1,12 @@
 #!/bin/sh
 
+network_failed='STARRY_NETWORK_BENCH_''FAILED'
+network_passed='STARRY_NETWORK_BENCH_''PASSED'
 bench_os=${TG_BENCH_OS:-}
 case "$bench_os" in
   ''|linux|starry) ;;
   *)
-    echo STARRY_NETWORK_BENCH_FAILED
+    echo "$network_failed"
     exit 1
     ;;
 esac
@@ -21,14 +23,14 @@ finish_run() {
   trap - EXIT HUP INT TERM
   if [ -n "$work_root" ]; then
     if ! rm -rf "$work_root"; then
-      printf '\nSTARRY_NETWORK_BENCH_FAILED\n'
+      printf '\n%s\n' "$network_failed"
       verdict_printed=1
       status=1
     fi
     work_root=
   fi
   if [ "$verdict_printed" != 1 ]; then
-    printf '\nSTARRY_NETWORK_BENCH_FAILED\n'
+    printf '\n%s\n' "$network_failed"
     verdict_printed=1
     [ "$status" -ne 0 ] || status=1
   fi
@@ -37,11 +39,11 @@ finish_run() {
 
 if [ "$bench_mode" = 1 ]; then
   [ -n "$bootstrap_url" ] || {
-    echo STARRY_NETWORK_BENCH_FAILED
+    echo "$network_failed"
     exit 1
   }
   work_root=$(mktemp -d "${TMPDIR:-/tmp}/network-bench.XXXXXX") || {
-    echo STARRY_NETWORK_BENCH_FAILED
+    echo "$network_failed"
     exit 1
   }
   bootstrap="${work_root%/}/bootstrap.sh"
@@ -69,7 +71,7 @@ if [ "$bench_mode" = 0 ]; then
   if [ "$ready" = 1 ]; then
     sh "$bootstrap"
   else
-    echo STARRY_NETWORK_BENCH_FAILED
+    echo "$network_failed"
   fi
   exit $?
 fi
@@ -84,9 +86,9 @@ rm -rf "$work_root" || cleanup_failed=1
 work_root=
 if [ "$run_status" -eq 0 ] && [ "$cleanup_failed" -eq 0 ] && sync; then
   verdict_printed=1
-  printf '\nSTARRY_NETWORK_BENCH_PASSED\n'
+  printf '\n%s\n' "$network_passed"
   exit 0
 fi
 verdict_printed=1
-printf '\nSTARRY_NETWORK_BENCH_FAILED\n'
+printf '\n%s\n' "$network_failed"
 exit 1

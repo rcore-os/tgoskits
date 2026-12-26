@@ -24,11 +24,12 @@
 # archive and never fall back to a persistent image.
 set -u
 
+bench_failed='UVC_RKNN_BENCH_''FAILED'
 bench_os=${TG_BENCH_OS:-}
 case "$bench_os" in
   ''|linux|starry) ;;
   *)
-    printf '\nUVC_RKNN_BENCH_FAILED reason=unsupported_bench_os\n'
+    printf '\n%s reason=unsupported_bench_os\n' "$bench_failed"
     exit 1
     ;;
 esac
@@ -75,12 +76,12 @@ finish_run() {
   status=$?
   trap - EXIT HUP INT TERM
   if [ -n "$run_root" ] && ! cleanup_run_root; then
-    printf '\nUVC_RKNN_BENCH_FAILED reason=cleanup_failed\n'
+    printf '\n%s reason=cleanup_failed\n' "$bench_failed"
     verdict_printed=1
     status=1
   fi
   if [ "$verdict_printed" != 1 ]; then
-    printf '\nUVC_RKNN_BENCH_FAILED reason=unexpected_exit\n'
+    printf '\n%s reason=unexpected_exit\n' "$bench_failed"
     verdict_printed=1
     [ "$status" -ne 0 ] || status=1
   fi
@@ -278,7 +279,7 @@ case "$mode" in
     if [ "$bench_mode" = 1 ]; then
       if ! cleanup_run_root; then
         verdict_printed=1
-        printf '\nUVC_RKNN_BENCH_FAILED reason=cleanup_failed\n'
+        printf '\n%s reason=cleanup_failed\n' "$bench_failed"
         exit 1
       fi
       verdict_printed=1

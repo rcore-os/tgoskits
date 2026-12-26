@@ -7,6 +7,7 @@ case "$bench_os" in
 esac
 bench_mode=0
 [ -z "$bench_os" ] || bench_mode=1
+done_marker='SYSBENCH_''DONE'
 
 work=$(mktemp -d /tmp/sysbench.XXXXXX)
 trap 'if [ -n "$work" ]; then rm -rf "$work"; fi' EXIT
@@ -30,13 +31,13 @@ if [ "$bench_mode" = 1 ]; then
         run_status=$?
     fi
     emit_run_log() {
-        grep -Fvx 'SYSBENCH_DONE' "$work/run.log" || true
+        grep -Fvx "$done_marker" "$work/run.log" || true
     }
     [ "$run_status" -eq 0 ] || {
         emit_run_log
         exit "$run_status"
     }
-    done_count=$(grep -Fxc 'SYSBENCH_DONE' "$work/run.log" || true)
+    done_count=$(grep -Fxc "$done_marker" "$work/run.log" || true)
     [ "$done_count" -eq 1 ] || {
         emit_run_log
         exit 1
@@ -44,7 +45,7 @@ if [ "$bench_mode" = 1 ]; then
     emit_run_log
     rm -rf "$work" || exit 1
     work=
-    printf 'SYSBENCH_DONE\n'
+    printf '%s\n' "$done_marker"
 else
     sh "$work/tools/run.sh" board
 fi
