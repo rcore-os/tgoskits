@@ -40,6 +40,7 @@ mod ipc;
 mod kexec;
 mod kmod;
 pub mod kprobe;
+mod landlock;
 mod mm;
 mod namespace;
 mod perf;
