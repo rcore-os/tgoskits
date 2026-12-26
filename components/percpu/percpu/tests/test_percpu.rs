@@ -350,3 +350,44 @@ fn align_up(value: usize, alignment: usize) -> usize {
     let mask = alignment - 1;
     value.checked_add(mask).unwrap() & !mask
 }
+
+#[test]
+fn remote_symbol_ptr_accepts_a_valid_offset() {
+    let _layout = host_test::initialize(NonZeroU32::new(4).unwrap()).unwrap();
+    let cpu0 = area(CpuIndex::try_from(0).unwrap()).unwrap();
+    let offset = 8;
+    let ptr = ax_percpu::__priv::remote_symbol_ptr::<u8>(cpu0, offset);
+    assert_eq!(ptr.as_ptr() as usize, cpu0.runtime_base() + offset);
+}
+
+#[test]
+#[should_panic(expected = "per-CPU symbol offset out of range")]
+fn remote_symbol_ptr_rejects_an_overflowing_offset() {
+    let _layout = host_test::initialize(NonZeroU32::new(4).unwrap()).unwrap();
+    let cpu0 = area(CpuIndex::try_from(0).unwrap()).unwrap();
+    let offset = usize::MAX - cpu0.runtime_base() + 1;
+    let _ = ax_percpu::__priv::remote_symbol_ptr::<u8>(cpu0, offset);
+}
+
+#[test]
+#[should_panic(expected = "per-CPU symbol offset out of range")]
+fn current_symbol_ptr_rejects_an_overflowing_offset() {
+    let _layout = host_test::initialize(NonZeroU32::new(4).unwrap()).unwrap();
+    let cpu0 = area(CpuIndex::try_from(0).unwrap()).unwrap();
+
+    // SAFETY: this host test thread models offline CPU 0 and the host-test
+    // allocation remains live until process shutdown.
+    unsafe { cpu_local::install_cpu_area(cpu0.cpu_area().unwrap()) }.unwrap();
+
+    // SAFETY: the modeled host CPU cannot migrate while this callback runs.
+    unsafe {
+        with_cpu_pin(|pin| {
+            let base = pin.area().base();
+            let offset = 8;
+            let ptr = ax_percpu::__priv::current_symbol_ptr::<u8>(pin, offset);
+            assert_eq!(ptr.as_ptr() as usize, base + offset);
+            let _ = ax_percpu::__priv::current_symbol_ptr::<u8>(pin, usize::MAX - base + 1);
+        })
+    }
+    .unwrap();
+}

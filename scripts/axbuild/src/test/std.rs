@@ -478,6 +478,7 @@ fn package_feature_profiles(package: &str) -> Option<&'static [PackageFeaturePro
         "ax-config" => Some(AX_CONFIG_FEATURE_PROFILES),
         "someboot" => Some(SOMEBOOT_FEATURE_PROFILES),
         "virtio-gpu" => Some(VIRTIO_GPU_FEATURE_PROFILES),
+        "ax-percpu" => Some(HOST_TEST_FEATURE_PROFILES),
         _ => None,
     }
 }
