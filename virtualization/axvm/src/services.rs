@@ -96,6 +96,8 @@ impl VcpuInterruptPort {
 
 /// Routes and task capabilities are sealed before any vCPU can enter the guest.
 pub(crate) struct RunServices {
+    #[cfg(target_arch = "riscv64")]
+    pub(crate) console_buffers: crate::arch::current::ConsoleBuffers,
     run: RunId,
     devices: Arc<DeviceRuntime>,
     memory: GuestMemoryPort,
@@ -110,6 +112,8 @@ impl RunServices {
         signals: Arc<RunSignals>,
     ) -> Self {
         Self {
+            #[cfg(target_arch = "riscv64")]
+            console_buffers: crate::arch::current::ConsoleBuffers::new(signals.vcpu_count()),
             run,
             devices,
             memory,

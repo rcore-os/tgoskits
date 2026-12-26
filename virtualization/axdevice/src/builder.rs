@@ -1,6 +1,6 @@
 //! Unsealed runtime construction controlled by each architecture.
 
-use alloc::sync::Arc;
+use alloc::{format, sync::Arc};
 
 use axdevice_base::DeviceId;
 
@@ -72,9 +72,49 @@ impl DeviceRuntimeBuilder {
         self.runtime.register_graph_bundle(node, bundle)
     }
 
+    /// Builds all resolved graph nodes in order.
+    ///
+    /// If a later node cannot be built, every lifecycle-capable device already
+    /// registered into the unsealed runtime is stopped in reverse registration
+    /// order before the original error is returned. A rollback failure is
+    /// combined with the build error so preparation cannot report a clean
+    /// failure while device resources remain unconfirmed.
+    pub fn build_graph_nodes<'a>(
+        &mut self,
+        nodes: impl IntoIterator<Item = &'a ResolvedDeviceNode>,
+        plan: &VmResourcePlan,
+    ) -> DeviceManagerResult {
+        for node in nodes {
+            if let Err(error) = self.build_graph_node(node, plan) {
+                return Err(match self.runtime.stop_lifecycle_devices() {
+                    Ok(()) => error,
+                    Err(rollback) => DeviceManagerError::InvalidState {
+                        operation: "roll back unsealed device runtime",
+                        detail: format!(
+                            "device build failed with {error}; lifecycle rollback failed with \
+                             {rollback}"
+                        ),
+                    },
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Verifies all claims, seals the topology, and returns the runtime.
     pub fn finish(mut self, plan: &VmResourcePlan) -> DeviceManagerResult<DeviceRuntime> {
-        plan.verify_consumed()?;
+        if let Err(error) = plan.verify_consumed() {
+            return Err(match self.runtime.stop_lifecycle_devices() {
+                Ok(()) => error,
+                Err(rollback) => DeviceManagerError::InvalidState {
+                    operation: "roll back unsealed device runtime",
+                    detail: format!(
+                        "resource plan verification failed with {error}; lifecycle rollback \
+                         failed with {rollback}"
+                    ),
+                },
+            });
+        }
         self.runtime.seal();
         Ok(self.runtime)
     }

@@ -378,10 +378,17 @@ dependencies = [
  "acpica-interpreter",
  "arceos-test-build",
  "ax-alloc",
+ "ax-crate-interface",
  "ax-driver",
  "ax-hal",
+ "ax-mm",
+ "ax-plat",
  "ax-runtime",
  "ax-std",
+ "ax-sync",
+ "rdrive",
+ "somehal",
+ "virtio-drivers",
 ]
 
 [[package]]
@@ -1259,6 +1266,9 @@ dependencies = [
 [[package]]
 name = "ax-memory-addr"
 version = "0.7.1"
+dependencies = [
+ "vstd",
+]
 
 [[package]]
 name = "ax-memory-set"
@@ -1946,11 +1956,13 @@ dependencies = [
  "fdt-raw",
  "irq-framework",
  "log",
+ "loom",
  "mmio-api",
  "page-table-generic",
  "paste",
  "raw-cpuid 11.6.0",
  "rdif-clk",
+ "rdif-cpufreq",
  "rdif-intc",
  "rdrive",
  "riscv",
@@ -7129,6 +7141,8 @@ dependencies = [
 name = "rdif-cpufreq"
 version = "0.1.0"
 dependencies = [
+ "ax-crate-interface",
+ "ax-sync",
  "rdif-base",
  "thiserror 2.0.21",
 ]
@@ -7636,6 +7650,7 @@ dependencies = [
  "ax-sync",
  "bitflags 2.13.2",
  "thiserror 2.0.21",
+ "vstd",
 ]
 
 [[package]]
@@ -8519,6 +8534,8 @@ dependencies = [
  "uefi",
  "uefi-raw",
  "x86",
+ "yaxpeax-arch",
+ "yaxpeax-x86",
 ]
 
 [[package]]
@@ -9255,9 +9272,15 @@ version = "0.5.11"
 dependencies = [
  "anyhow",
  "axbuild",
+ "clap",
  "ostool-service",
+ "proc-macro2",
  "rustix",
+ "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "syn 3.0.10",
+ "tempfile",
  "tokio",
  "uuid",
 ]

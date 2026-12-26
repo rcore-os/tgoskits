@@ -42,6 +42,36 @@ impl PreparedGuestBoot {
     }
 }
 
+/// Resolves the final vCPU-to-pCPU affinity placement from the trusted host
+/// firmware without materializing guest firmware or device resources. Native
+/// power planning uses this pure phase so an omitted `phys_cpu_sets` field is
+/// derived from `phys_cpu_ids` before the grant contract is checked.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+pub fn prepare_guest_cpu_placement(
+    vm_config: &mut AxVMConfig,
+    config: &GuestConfig,
+) -> AxVmResult<()> {
+    let Some(host_bytes) = crate::boot::fdt::core::try_get_host_fdt() else {
+        return Ok(());
+    };
+    let host_fdt = fdt_edit::Fdt::from_bytes(host_bytes).map_err(|error| {
+        crate::ax_err_type!(
+            InvalidData,
+            format!("Failed to parse host FDT for CPU placement: {error:#?}")
+        )
+    })?;
+    crate::boot::fdt::core::set_phys_cpu_sets(vm_config, &host_fdt, config)
+}
+
+/// Non-FDT architectures have no host firmware affinity table to resolve.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
+pub fn prepare_guest_cpu_placement(
+    _vm_config: &mut AxVMConfig,
+    _config: &GuestConfig,
+) -> AxVmResult<()> {
+    Ok(())
+}
+
 /// Applies architecture boot preparation and returns a typed load request.
 ///
 /// # Errors

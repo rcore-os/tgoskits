@@ -1,12 +1,12 @@
 use alloc::{string::String, sync::Arc, vec::Vec};
-use core::{any::Any, mem, ops::Deref, time::Duration};
+use core::{any::Any, mem, ops::Deref};
 
 use axfs_ng_vfs::{
     CanonicalSlot, CreateAttr, CreateSpec, DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps,
-    DirectoryCursor, FilesystemOps, InstallEffect, Metadata, MetadataUpdate, NameKey,
-    NamespaceAccess, NamespaceDirMutOps, NamespaceOutcome, NamespaceWrite, NativeNameResolver,
-    NodeFlags, NodeOps, NodePermission, NodeType, Reference, RemoveEffect, RenameEffect,
-    RenameOptions, SlotAfter, VfsError, VfsResult, WeakDirEntry, path::ValidatedName,
+    DirectoryCursor, FileTime, FilesystemOps, InodeLock, InstallEffect, Metadata, MetadataUpdate,
+    NameKey, NamespaceAccess, NamespaceDirMutOps, NamespaceOutcome, NamespaceWrite,
+    NativeNameResolver, NodeFlags, NodeOps, NodePermission, NodeType, Reference, RemoveEffect,
+    RenameEffect, RenameOptions, SlotAfter, VfsError, VfsResult, WeakDirEntry, path::ValidatedName,
 };
 
 use super::{
@@ -21,6 +21,10 @@ pub struct FatDirNode {
     inner: FsRef<ff::Dir<'static>>,
     inode: u64,
     this: WeakDirEntry,
+    // FAT uses NamespaceLookupPolicy::Permanent without hard links and caches
+    // one canonical root/child DirEntry per live directory, so FatDirNode is
+    // the sole canonical owner of its inode metadata lock.
+    metadata_lock: InodeLock,
 }
 
 impl FatDirNode {
@@ -37,6 +41,7 @@ impl FatDirNode {
             inner: FsRef::new(unsafe { mem::transmute::<ff::Dir, ff::Dir>(dir) }),
             inode,
             this,
+            metadata_lock: InodeLock::new(),
         }))
     }
 
@@ -99,9 +104,9 @@ impl NodeOps for FatDirNode {
             block_size,
             blocks: 1,
             rdev: DeviceId::default(),
-            atime: Duration::default(),
-            mtime: Duration::default(),
-            ctime: Duration::default(),
+            atime: FileTime::ZERO,
+            mtime: FileTime::ZERO,
+            ctime: FileTime::ZERO,
         })
     }
 
@@ -124,6 +129,10 @@ impl NodeOps for FatDirNode {
 
     fn flags(&self) -> NodeFlags {
         NodeFlags::BLOCKING
+    }
+
+    fn metadata_lock(&self) -> Option<&InodeLock> {
+        Some(&self.metadata_lock)
     }
 }
 

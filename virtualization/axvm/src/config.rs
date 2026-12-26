@@ -24,8 +24,13 @@ pub use axvm_types::{
 };
 pub use axvmconfig::GuestProfile;
 use axvmconfig::VirtualDeviceRequest;
+/// Electrical trigger semantics retained for physical-controller activation.
+pub use rdif_intc::Trigger as ControllerIrqTrigger;
 
-use crate::{arch::current::CurrentArch, architecture::MachinePlatform, machine::*};
+use crate::{
+    arch::current::CurrentArch, architecture::MachinePlatform, machine::*,
+    native_power::NativePowerGrant,
+};
 
 /// Policy used by AxVM when deriving runtime guest boot image addresses.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -79,8 +84,13 @@ pub struct VMImageConfig {
 pub struct PassthroughInterrupt {
     /// Architecture-local physical interrupt source number.
     pub source: u32,
+    /// Phandle of the source's interrupt controller in the host DTB.
+    #[cfg(target_arch = "riscv64")]
+    pub host_controller: u32,
     /// Trigger mode declared by firmware for the physical device.
     pub trigger: InterruptTriggerMode,
+    /// Electrical trigger retained from the physical controller firmware.
+    pub controller_trigger: Option<ControllerIrqTrigger>,
 }
 
 /// Runtime configuration for one VM.
@@ -99,6 +109,7 @@ pub struct AxVMConfig {
     reserved_address_ranges: Vec<ReservedAddressConfig>,
     pass_through_ports: Vec<HostPortAssignment>,
     guest_profile: GuestProfile,
+    native_power_grant: Option<NativePowerGrant>,
     memory_regions: Vec<GuestRamRequest>,
     boot_policy: GuestBootPolicy,
     // Physical interrupt sources forwarded to the guest in passthrough mode.
@@ -113,6 +124,8 @@ pub struct AxVMConfig {
     virtual_device_requests: Vec<VirtualDeviceRequest>,
     virtual_device_catalog: Arc<crate::ConfiguredDeviceCatalog>,
     ivshmem_link_registry: Option<Arc<crate::IvshmemLinkRegistry>>,
+    scmi_allowed_clock_ids: Vec<u32>,
+    mediated_voltage_domains: Vec<rdif_cpufreq::native::NativeVoltageDomainResource>,
 }
 
 /// Parameters used to build an [`AxVMConfig`].
@@ -140,6 +153,8 @@ pub struct AxVMConfigParams {
     pub pass_through_ports: Vec<HostPortAssignment>,
     /// Discovery profile used to select the guest machine and devices.
     pub guest_profile: GuestProfile,
+    /// Validated native CPU DVFS grant attached by host policy enforcement.
+    pub native_power_grant: Option<NativePowerGrant>,
     /// Configured guest RAM requests describing the guest memory regions.
     pub memory_regions: Vec<GuestRamRequest>,
     /// Policy for deriving runtime kernel load addresses.
@@ -154,6 +169,11 @@ pub struct AxVMConfigParams {
     pub virtual_device_catalog: Arc<crate::ConfiguredDeviceCatalog>,
     /// Process-level ivshmem link registry shared by every VM of this AxVisor.
     pub ivshmem_link_registry: Option<Arc<crate::IvshmemLinkRegistry>>,
+    /// Clock resource identifiers referenced by this guest's assigned devices.
+    pub scmi_allowed_clock_ids: Vec<u32>,
+    /// Host voltage domains projected to this guest through mediated GPIO
+    /// regulator controls.
+    pub mediated_voltage_domains: Vec<rdif_cpufreq::native::NativeVoltageDomainResource>,
 }
 
 impl AxVMConfig {
@@ -178,6 +198,7 @@ impl AxVMConfig {
             reserved_address_ranges: params.reserved_address_ranges,
             pass_through_ports: params.pass_through_ports,
             guest_profile: params.guest_profile,
+            native_power_grant: params.native_power_grant,
             memory_regions: params.memory_regions,
             boot_policy: params.boot_policy,
             passthrough_irq_list: Vec::new(),
@@ -193,6 +214,8 @@ impl AxVMConfig {
             virtual_device_requests: params.virtual_device_requests,
             virtual_device_catalog: params.virtual_device_catalog,
             ivshmem_link_registry: params.ivshmem_link_registry,
+            scmi_allowed_clock_ids: params.scmi_allowed_clock_ids,
+            mediated_voltage_domains: params.mediated_voltage_domains,
         }
     }
 
@@ -296,7 +319,39 @@ impl AxVMConfig {
     }
 
     /// Adds a guest address range reserved from default passthrough mapping.
-    pub fn add_reserved_address_range(&mut self, range: ReservedAddressConfig) {
+    /// Coalesces overlapping or adjacent reservations from multiple firmware
+    /// sources. Invalid ranges remain intact for address-layout validation.
+    pub fn add_reserved_address_range(&mut self, mut range: ReservedAddressConfig) {
+        let Some(mut end) = range
+            .base_gpa
+            .checked_add(range.length)
+            .filter(|_| range.length != 0)
+        else {
+            self.reserved_address_ranges.push(range);
+            return;
+        };
+        let mut index = 0;
+        while index < self.reserved_address_ranges.len() {
+            let existing = &self.reserved_address_ranges[index];
+            let Some(existing_end) = existing
+                .base_gpa
+                .checked_add(existing.length)
+                .filter(|_| existing.length != 0)
+            else {
+                index += 1;
+                continue;
+            };
+            if existing.base_gpa > end || range.base_gpa > existing_end {
+                index += 1;
+                continue;
+            }
+            range.base_gpa = range.base_gpa.min(existing.base_gpa);
+            end = end.max(existing_end);
+            self.reserved_address_ranges.swap_remove(index);
+            // Merging can connect earlier, unsorted reservations as well.
+            index = 0;
+        }
+        range.length = end - range.base_gpa;
         self.reserved_address_ranges.push(range);
     }
 
@@ -350,21 +405,41 @@ impl AxVMConfig {
         self.pass_through_devices.clear();
     }
 
-    /// Adds a physical interrupt source forwarded to the guest.
-    pub fn add_pass_through_irq(&mut self, source: u32, trigger: InterruptTriggerMode) {
-        if self.excluded_passthrough_irq_sources.contains(&source) {
-            return;
+    /// Adds a batch of physical routes, rejecting conflicting descriptions.
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", test))]
+    pub(crate) fn add_pass_through_irqs(
+        &mut self,
+        routes: impl IntoIterator<Item = PassthroughInterrupt>,
+    ) -> crate::AxVmResult {
+        let mut pending = Vec::new();
+        for route in routes {
+            if self
+                .excluded_passthrough_irq_sources
+                .contains(&route.source)
+            {
+                continue;
+            }
+            match self
+                .passthrough_irq_list
+                .iter()
+                .chain(&pending)
+                .find(|existing| existing.source == route.source)
+            {
+                Some(existing) if *existing != route => {
+                    return Err(crate::AxVmError::resource_conflict(
+                        "passthrough IRQ",
+                        std::format!(
+                            "source {:#x} has conflicting routes: {existing:?} and {route:?}",
+                            route.source
+                        ),
+                    ));
+                }
+                Some(_) => {}
+                None => pending.push(route),
+            }
         }
-        let route = PassthroughInterrupt { source, trigger };
-        if let Some(existing) = self
-            .passthrough_irq_list
-            .iter_mut()
-            .find(|existing| existing.source == source)
-        {
-            *existing = route;
-        } else {
-            self.passthrough_irq_list.push(route);
-        }
+        self.passthrough_irq_list.extend(pending);
+        Ok(())
     }
 
     /// Returns the physical interrupt sources forwarded to the guest.
@@ -389,6 +464,48 @@ impl AxVMConfig {
     /// Returns whether device selection starts from the host machine.
     pub fn uses_host_profile(&self) -> bool {
         self.guest_profile == GuestProfile::Passthrough
+    }
+
+    /// Returns SCMI clock resource identifiers referenced by this guest's
+    /// assigned devices. The host proxy permits only these identifiers and
+    /// never a host-protected clock.
+    pub fn scmi_allowed_clock_ids(&self) -> &[u32] {
+        &self.scmi_allowed_clock_ids
+    }
+
+    /// Stores the host-derived SCMI clock whitelist for this guest.
+    pub fn set_scmi_allowed_clock_ids(&mut self, clock_ids: Vec<u32>) {
+        self.scmi_allowed_clock_ids = clock_ids;
+    }
+
+    /// Returns host voltage domains mediated to this guest through projected
+    /// GPIO-controlled regulators.
+    pub fn mediated_voltage_domains(&self) -> &[rdif_cpufreq::native::NativeVoltageDomainResource] {
+        &self.mediated_voltage_domains
+    }
+
+    /// Stores the host voltage domains projected to this guest.
+    pub fn set_mediated_voltage_domains(
+        &mut self,
+        domains: Vec<rdif_cpufreq::native::NativeVoltageDomainResource>,
+    ) {
+        self.mediated_voltage_domains = domains;
+    }
+
+    /// Returns the validated native CPU DVFS grant, if this VM is the
+    /// explicitly authorized builtin owner.
+    pub fn native_power_grant(&self) -> Option<&NativePowerGrant> {
+        self.native_power_grant.as_ref()
+    }
+
+    /// Attaches a grant produced by the host-level native power planner.
+    pub fn set_native_power_grant(&mut self, grant: Option<NativePowerGrant>) {
+        self.native_power_grant = grant;
+    }
+
+    /// Returns whether the guest uses the host passthrough profile.
+    pub fn uses_passthrough_address_space(&self) -> bool {
+        self.uses_host_profile()
     }
 
     /// Returns the machine-owned virtual serial resources.

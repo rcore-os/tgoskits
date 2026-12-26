@@ -3499,7 +3499,7 @@ writer 先把完整 snapshot 放入生命周期 owner，再以 Release 发布同
 dev 的性能目标与回归范围，保留本分支更强的单一 publication owner，不新增第二状态源，
 也继续沿用 syscall entry 传入的 `UserTaskRef`，不重新读取 `ax_task::current()`。合并后的
 `cargo xtask clippy --package starry-kernel` 为 26/26，x86_64
-`qemu/system/syscall-test-seccomp` 在真实 guest 中完成全部 strict/filter、fork inheritance、
+历史用例 `qemu/system/syscall-test-seccomp`（现已退出）当时在真实 guest 中完成全部 strict/filter、fork inheritance、
 TSYNC、KILL_THREAD/KILL_PROCESS 与 action precedence 检查，xtask 为 1/1。
 
 四架构 current-head 的 `task-ipi` 与 `task-kernel-timer` 已经逐项串行验证，x86_64、

@@ -147,6 +147,7 @@ impl NodeOps for ProcMagicLink {
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()>;
     fn filesystem(&self) -> &dyn FilesystemOps;
     fn sync(&self, data_only: bool) -> VfsResult<()>;
+    fn metadata_lock(&self) -> Option<&axfs_ng_vfs::InodeLock>;
 
     fn metadata(&self) -> VfsResult<Metadata> {
         let mut metadata = self.node.metadata()?;

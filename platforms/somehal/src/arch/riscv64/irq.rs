@@ -1,4 +1,6 @@
 //! RISC-V trap transactions, local IRQ inputs, and SBI IPI delivery.
+use core::num::NonZeroU32;
+
 use ax_lazyinit::OnceLock;
 use rdrive::probe::OnProbeError;
 use riscv::register::{sie, sip};
@@ -14,7 +16,7 @@ use crate::{
 };
 
 pub(super) enum ExternalIrqBackend {
-    Plic(RiscvPlicIrqHandler),
+    Plic(&'static RiscvPlicIrqHandler),
     AplicImsic(&'static AplicController),
 }
 
@@ -47,6 +49,21 @@ enum Completion {
     Aplic(super::aia::AplicClaim),
 }
 
+/// Controller-specific completion owned exclusively by SomeHAL.
+#[derive(Debug)]
+pub(crate) enum ExternalIrqClaim {
+    Plic { context: usize, source: NonZeroU32 },
+    Aplic { source: NonZeroU32 },
+}
+
+impl ExternalIrqClaim {
+    pub(crate) const fn source(&self) -> u32 {
+        match self {
+            Self::Plic { source, .. } | Self::Aplic { source } => source.get(),
+        }
+    }
+}
+
 pub struct ActiveIrq {
     id: IrqId,
     completion: Completion,
@@ -57,12 +74,19 @@ impl ActiveIrq {
         self.id
     }
 
-    pub(super) fn take_plic_claim(&mut self) -> Option<super::plic::PlicClaim> {
-        let Completion::Plic(claim) = self.completion else {
-            return None;
+    pub(super) fn take_external_claim(&mut self) -> Option<crate::irq::RiscvExternalIrqClaim> {
+        let claim = match self.completion {
+            Completion::Plic(claim) if claim.guest_owned => {
+                let (context, source) = claim.into_parts();
+                ExternalIrqClaim::Plic { context, source }
+            }
+            Completion::Aplic(ref claim) => ExternalIrqClaim::Aplic {
+                source: claim.defer()?,
+            },
+            _ => return None,
         };
         self.completion = Completion::None;
-        Some(claim)
+        Some(crate::irq::RiscvExternalIrqClaim::new(claim))
     }
 }
 

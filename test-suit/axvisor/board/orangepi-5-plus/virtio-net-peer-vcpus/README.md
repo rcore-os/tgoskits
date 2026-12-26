@@ -9,7 +9,7 @@
 | 文件 | 作用 |
 | --- | --- |
 | `build-aarch64-unknown-none-softfloat.toml` | 宿主构建、8个宿主CPU及24份生成的客户机配置 |
-| `board-orangepi-5-plus-virtio-net-peer-vcpus.toml` | 板卡启动、3600秒预算、失败条件和检查引用 |
+| `board-orangepi-5-plus.toml` | 板卡启动、3600秒预算、失败条件和检查引用 |
 | `tests/network-vcpus.toml` | 原48条串口检查，执行顺序不变 |
 | `guest-builds.toml` | 声明标准运行入口需要先准备客户机资源 |
 | `orangepi-arceos-virtio-net-test.sh` | 生成描述、逐个构建带独立身份的客户机、提供手动入口 |
@@ -22,7 +22,7 @@
 
 ```sh
 cargo xtask axvisor test board \
-  --board orangepi-5-plus-virtio-net-peer-vcpus \
+  --board orangepi-5-plus --test-case virtio-net-peer-vcpus \
   --server <HOST> --port <PORT>
 ```
 
@@ -30,7 +30,7 @@ cargo xtask axvisor test board \
 
 ```sh
 cargo xtask axvisor test board \
-  --board orangepi-5-plus-virtio-net-peer-vcpus --list
+  --board orangepi-5-plus --test-case virtio-net-peer-vcpus --list
 ```
 
 脚本保留以下诊断入口：

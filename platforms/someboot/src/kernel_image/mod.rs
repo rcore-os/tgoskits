@@ -5,6 +5,8 @@
 //! layout, fills caller-owned storage and validates the copy. Keep its owner
 //! and bytes unchanged through transfer. This checks structure, not authenticity,
 //! and neither applies relocations nor publishes the destination image.
+//! `Architecture::X86_64` is always available. Validating an x86_64 image
+//! requires `x86_64-elf`, regardless of the loader's target architecture.
 
 use alloc::vec::Vec;
 
@@ -13,7 +15,7 @@ mod rela;
 
 pub use probe::{Probe, probe_layout};
 
-/// Link base of a high-half AArch64 or RISC-V64 receiver, not the loader.
+/// Link base of a high-half receiver, not the loader.
 /// A low-linked loader must not accept a relocated identity-mapped target.
 pub const LINK_BASE: u64 = 0xffff_ffff_8000_0000;
 
@@ -37,6 +39,8 @@ pub const NOTE_FLAG_HOT_ENTRY: u16 = 1;
 pub const MACHINE_AARCH64: u16 = 183;
 /// ELF machine identifier for RISC-V64.
 pub const MACHINE_RISCV64: u16 = 243;
+/// ELF machine identifier for x86_64.
+pub const MACHINE_X86_64: u16 = 62;
 /// The hot-entry note assembles its vendor string as a literal. Keep that
 /// spelling identical to [`NOTE_NAME`] when either copy changes.
 const _: () = {
@@ -57,6 +61,9 @@ pub enum Architecture {
     Aarch64,
     /// RV64GC with compressed instructions and `R_RISCV_RELATIVE`.
     Riscv64,
+    /// x86_64 with variable-length instructions of at most 15 bytes and
+    /// `R_X86_64_RELATIVE`.
+    X86_64,
 }
 
 impl Architecture {
@@ -64,6 +71,7 @@ impl Architecture {
         match self {
             Self::Aarch64 => MACHINE_AARCH64,
             Self::Riscv64 => MACHINE_RISCV64,
+            Self::X86_64 => MACHINE_X86_64,
         }
     }
 
@@ -71,6 +79,7 @@ impl Architecture {
         match self {
             Self::Aarch64 => 4,
             Self::Riscv64 => 2,
+            Self::X86_64 => 1,
         }
     }
 
@@ -78,6 +87,7 @@ impl Architecture {
         match self {
             Self::Aarch64 => 1027,
             Self::Riscv64 => 3,
+            Self::X86_64 => 8,
         }
     }
 
@@ -87,6 +97,16 @@ impl Architecture {
             Self::Riscv64 if prefix[0] & 3 != 3 => Ok(2),
             Self::Riscv64 if prefix[0] & 0x1f != 0x1f => Ok(4),
             Self::Riscv64 => Err(InvalidImage::Entry),
+            #[cfg(not(feature = "x86_64-elf"))]
+            Self::X86_64 => Err(InvalidImage::UnsupportedArchitecture),
+            #[cfg(feature = "x86_64-elf")]
+            Self::X86_64 => {
+                use yaxpeax_arch::LengthedInstruction;
+                yaxpeax_x86::amd64::InstDecoder::default()
+                    .decode_slice(prefix)
+                    .map(|inst| inst.len().to_const() as usize)
+                    .map_err(|_| InvalidImage::Entry)
+            }
         }
     }
 }
@@ -114,6 +134,9 @@ pub enum InvalidImage {
     /// The ELF header or program header table is unsupported or malformed.
     #[error("unsupported ELF header or program header table")]
     Header,
+    /// The requested image architecture is not supported by this build.
+    #[error("unsupported image architecture")]
+    UnsupportedArchitecture,
     /// One or more `PT_LOAD` segments have an invalid layout, alignment, or range.
     #[error("invalid kernel segment layout")]
     Segment,

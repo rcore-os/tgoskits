@@ -1,0 +1,21 @@
+[base]
+id = 3
+name = "k3-mmio-contender"
+guest_type = "virtualized"
+cpu_num = 1
+phys_cpu_ids = [1]
+phys_cpu_sets = [0x2]
+[kernel]
+# Identity placement relocates these offsets to the allocated RAM base.
+entry_point = 0x0020_0000
+kernel_path = "../../../../../target/axbuild/board-assets/bananapi-k3/passthrough/Image"
+kernel_load_addr = 0x0020_0000
+dtb_path = "../../../../../target/axbuild/board-assets/bananapi-k3/passthrough/ufs.dtb"
+dtb_load_addr = 0x0400_0000
+ramdisk_path = "../../../../../target/axbuild/board-assets/bananapi-k3/passthrough/initramfs.cpio.gz"
+ramdisk_load_addr = 0x0800_0000
+cmdline = "earlycon=sbi console=ttyS0,115200 rdinit=/init clk_ignore_unused pd_ignore_unused"
+memory_regions = [{ size = 0x20000000, placement = "identity" }]
+[devices]
+# This syscon is assigned to both primary test guests and has no physical IRQ.
+passthrough = [{ path = "/soc/system-controller@d4050000" }]

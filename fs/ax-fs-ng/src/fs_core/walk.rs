@@ -95,11 +95,21 @@ impl WalkIntent {
     }
 }
 
+/// Why an in-flight path observation could not be admitted without retrying.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChangeReason {
+    /// Global namespace epoch advanced during optimistic resolution or admission.
+    EpochChanged,
+    /// A concurrent same-slot race (e.g., a symlink installed or directory
+    /// removed in a racing `O_CREAT` slot) requires a fresh lookup.
+    SlotRace,
+}
+
 /// Only an invalidated observation can restart a walk. A filesystem, policy
 /// or resolver returning WouldBlock must propagate its own error unchanged.
 #[derive(Debug)]
 pub(crate) enum WalkError {
-    Changed,
+    Changed(ChangeReason),
     Failure(VfsError),
 }
 
@@ -108,7 +118,7 @@ pub(crate) type WalkResult<T> = Result<T, WalkError>;
 impl WalkError {
     pub(crate) fn epoch(error: VfsError) -> Self {
         match error {
-            VfsError::WouldBlock => Self::Changed,
+            VfsError::WouldBlock => Self::Changed(ChangeReason::EpochChanged),
             other => Self::Failure(other),
         }
     }
@@ -123,19 +133,56 @@ impl From<VfsError> for WalkError {
 impl From<WalkError> for VfsError {
     fn from(error: WalkError) -> Self {
         match error {
-            WalkError::Changed => Self::WouldBlock,
+            WalkError::Changed(_) => Self::WouldBlock,
             WalkError::Failure(error) => error,
         }
     }
 }
 
+/// Number of optimistic epoch-checked attempts before switching to
+/// namespace-locked resolution for non-scoped walks.
+const OPTIMISTIC_WALK_ATTEMPTS: usize = 2;
+
+/// Bounded retry cap for guarded re-walks triggered by a concurrent same-slot
+/// race, preventing starvation or unbounded spinning.
+const MAX_GUARDED_RETRIES: usize = 8;
+
+/// Controls whether path resolution requires one unchanged global namespace
+/// epoch (`Optimistic`) or validates each step under blocking namespace locks
+/// (`Guarded`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WalkMode {
+    Optimistic,
+    Guarded,
+}
+
+impl ResolveFlags {
+    /// Whether these flags require a single unchanged namespace epoch to prove
+    /// containment under the starting directory (`BENEATH` / `IN_ROOT`).
+    ///
+    /// Non-scoped restrictions (`NO_XDEV`, `NO_SYMLINKS`, `NO_MAGICLINKS`) are
+    /// enforced per component in both optimistic and guarded modes.
+    pub(crate) const fn requires_single_epoch(self) -> bool {
+        self.intersects(Self::BENEATH.union(Self::IN_ROOT))
+    }
+}
+
 pub(crate) fn retry_walk<R>(
     flags: ResolveFlags,
-    mut attempt: impl FnMut() -> WalkResult<R>,
+    mut attempt: impl FnMut(WalkMode) -> WalkResult<R>,
 ) -> VfsResult<R> {
-    for _ in 0..8 {
-        match attempt() {
-            Err(WalkError::Changed) if flags.is_empty() => continue,
+    if flags.requires_single_epoch() {
+        return attempt(WalkMode::Optimistic).map_err(Into::into);
+    }
+    for _ in 0..OPTIMISTIC_WALK_ATTEMPTS {
+        match attempt(WalkMode::Optimistic) {
+            Err(WalkError::Changed(_)) => continue,
+            result => return result.map_err(Into::into),
+        }
+    }
+    for _ in 0..MAX_GUARDED_RETRIES {
+        match attempt(WalkMode::Guarded) {
+            Err(WalkError::Changed(ChangeReason::SlotRace)) => continue,
             result => return result.map_err(Into::into),
         }
     }
@@ -159,21 +206,23 @@ pub(crate) struct PreparedPath<T = Infallible> {
     pub start: Location,
     pub effective_root: Location,
     pub flags: ResolveFlags,
-    pub epoch: u64,
+    pub epoch: Option<u64>,
     pub target: WalkTarget<T>,
 }
 
 impl<T> PreparedPath<T> {
-    /// Validates held bindings and scope with the caller's namespace access.
-    /// The caller must first acquire read_if_epoch/write_if_epoch(self.epoch).
-    pub(crate) fn validate_in(&self, access: NamespaceAccess<'_>) -> VfsResult<()> {
+    /// Validates the held walk origin and effective root under `access`.
+    pub(crate) fn validate_origins_in(&self, access: NamespaceAccess<'_>) -> VfsResult<()> {
         self.start.validate_namespace_origin_in(access)?;
         if !self.start.ptr_eq(&self.effective_root) {
             self.effective_root.validate_namespace_origin_in(access)?;
         }
-        let scoped = self
-            .flags
-            .intersects(ResolveFlags::BENEATH | ResolveFlags::IN_ROOT);
+        Ok(())
+    }
+
+    /// Validates the selected target binding and scoped containment under `access`.
+    pub(crate) fn validate_target_in(&self, access: NamespaceAccess<'_>) -> VfsResult<()> {
+        let scoped = self.flags.requires_single_epoch();
         let target = match &self.target {
             WalkTarget::Existing(location) => {
                 if scoped {
@@ -193,6 +242,15 @@ impl<T> PreparedPath<T> {
             return Err(VfsError::CrossesDevices);
         }
         Ok(())
+    }
+
+    /// Validates held bindings and scope with the caller's namespace access.
+    /// The caller must first acquire `read_if_epoch`/`write_if_epoch(epoch)`
+    /// when `self.epoch` is `Some(epoch)`, or `read_namespace`/`write_namespace`
+    /// when `self.epoch` is `None`.
+    pub(crate) fn validate_in(&self, access: NamespaceAccess<'_>) -> VfsResult<()> {
+        self.validate_origins_in(access)?;
+        self.validate_target_in(access)
     }
 }
 
@@ -299,25 +357,34 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
             return Ok(ControlFlow::Continue(selected));
         }
         let followed = self.followed;
-        let target = retry_walk(self.flags, || {
+        let target = retry_walk(self.flags, |mode| {
             self.followed = followed;
-            let (start, epoch, target) = self.select(path, WalkIntent::lookup(follow_final))?;
+            let (start, epoch, target) =
+                self.select(path, WalkIntent::lookup(follow_final), mode)?;
             // Only ordinary positive lookups can finish optimistically.
             // Open, scoped walks and typed jumps keep their full admission.
             let domain = start.mountpoint().domain();
-            if self.flags.is_empty()
-                && self.followed == followed
-                && self.stable_prefix
-                && matches!(target, WalkTarget::Existing(_))
-                && domain.confirms_epoch(epoch)
-            {
-                return Ok(target);
+            if let Some(epoch) = epoch {
+                if self.flags.is_empty()
+                    && self.followed == followed
+                    && self.stable_prefix
+                    && matches!(target, WalkTarget::Existing(_))
+                    && domain.confirms_epoch(epoch)
+                {
+                    return Ok(target);
+                }
+                let prepared = self.hold(start, Some(epoch), target);
+                let read = domain.read_if_epoch(epoch).map_err(WalkError::epoch)?;
+                prepared.validate_in(read.access())?;
+                drop(read);
+                Ok(prepared.target)
+            } else {
+                let prepared = self.hold(start, None, target);
+                let read = domain.read_namespace();
+                prepared.validate_in(read.access())?;
+                drop(read);
+                Ok(prepared.target)
             }
-            let prepared = self.hold(start, epoch, target);
-            let read = domain.read_if_epoch(epoch).map_err(WalkError::epoch)?;
-            prepared.validate_in(read.access())?;
-            drop(read);
-            Ok(prepared.target)
         })?;
         match target {
             WalkTarget::Existing(location) => Ok(ControlFlow::Continue(location)),
@@ -330,13 +397,14 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
         &mut self,
         path: &Path,
         intent: WalkIntent,
+        mode: WalkMode,
     ) -> WalkResult<PreparedPath<T>> {
-        let (start, epoch, target) = self.select(path, intent)?;
+        let (start, epoch, target) = self.select(path, intent, mode)?;
         Ok(self.hold(start, epoch, target))
     }
 
     // Only admissions that outlive selection need their own origin references.
-    fn hold(&self, start: &Location, epoch: u64, target: WalkTarget<T>) -> PreparedPath<T> {
+    fn hold(&self, start: &Location, epoch: Option<u64>, target: WalkTarget<T>) -> PreparedPath<T> {
         PreparedPath {
             start: start.clone(),
             effective_root: self.root().clone(),
@@ -350,7 +418,8 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
         &mut self,
         path: &Path,
         intent: WalkIntent,
-    ) -> WalkResult<(&'ctx Location, u64, WalkTarget<T>)> {
+        mode: WalkMode,
+    ) -> WalkResult<(&'ctx Location, Option<u64>, WalkTarget<T>)> {
         if path.as_str().is_empty() {
             return Err(VfsError::NotFound.into());
         }
@@ -365,18 +434,34 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
             self.context.current_dir()
         };
         let domain = start.mountpoint().domain();
-        let sampled = domain.stable_epoch();
-        self.stable_prefix = start.has_stable_origin(domain, sampled)
-            && (start.ptr_eq(self.root()) || self.root().has_stable_origin(domain, sampled));
-        let epoch = if self.stable_prefix {
-            sampled
-        } else {
-            let read = domain.read_namespace();
-            start.validate_namespace_origin_in(read.access())?;
-            if !start.ptr_eq(self.root()) {
-                self.root().validate_namespace_origin_in(read.access())?;
+        let epoch = match mode {
+            WalkMode::Optimistic => {
+                let sampled = domain.stable_epoch();
+                self.stable_prefix = start.has_stable_origin(domain, sampled)
+                    && (start.ptr_eq(self.root())
+                        || self.root().has_stable_origin(domain, sampled));
+                let epoch = if self.stable_prefix {
+                    sampled
+                } else {
+                    let read = domain.read_namespace();
+                    start.validate_namespace_origin_in(read.access())?;
+                    if !start.ptr_eq(self.root()) {
+                        self.root().validate_namespace_origin_in(read.access())?;
+                    }
+                    read.epoch()
+                };
+                Some(epoch)
             }
-            read.epoch()
+            WalkMode::Guarded => {
+                debug_assert!(!self.scoped());
+                self.stable_prefix = false;
+                let read = domain.read_namespace();
+                start.validate_namespace_origin_in(read.access())?;
+                if !start.ptr_eq(self.root()) {
+                    self.root().validate_namespace_origin_in(read.access())?;
+                }
+                None
+            }
         };
         let mut tail = WalkTail::initial(intent.follow_final && !intent.exclusive);
         if intent.require_directory {
@@ -393,8 +478,8 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
         let target = match result {
             Err(WalkError::Failure(
                 VfsError::NotFound | VfsError::NotADirectory | VfsError::CrossesDevices,
-            )) if self.scoped() && domain.namespace_epoch() != epoch => {
-                return Err(WalkError::Changed);
+            )) if self.scoped() && epoch.is_some_and(|e| domain.namespace_epoch() != e) => {
+                return Err(WalkError::Changed(ChangeReason::EpochChanged));
             }
             other => other?,
         };
@@ -406,7 +491,7 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
         mut location: Location,
         mut segment: Segment<'_>,
         intent: WalkIntent,
-        epoch: u64,
+        epoch: Option<u64>,
     ) -> WalkResult<WalkTarget<T>> {
         // This is the original iterative suffix engine. Only pending suffixes
         // are stacked; a chain of terminal links replaces the active segment.
@@ -437,7 +522,14 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
                         self.stable_prefix = false;
                         self.search(&location)?;
                         let domain = location.mountpoint().domain().clone();
-                        let read = domain.read_if_epoch(epoch).map_err(WalkError::epoch)?;
+                        let read = match epoch {
+                            Some(epoch) => domain.read_if_epoch(epoch).map_err(WalkError::epoch)?,
+                            None => {
+                                let read = domain.read_namespace();
+                                location.validate_namespace_origin_in(read.access())?;
+                                read
+                            }
+                        };
                         let parent = if FsContext::at_lookup_root(&location, self.root()) {
                             if self.flags.contains(ResolveFlags::BENEATH) {
                                 return Err(VfsError::CrossesDevices.into());
@@ -446,9 +538,11 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
                         } else {
                             location.lookup_no_follow_in(read.access(), "..")?
                         };
-                        self.check_mount(&location, &parent)?;
-                        self.check_containment(&parent)?;
+                        let check = self
+                            .check_mount(&location, &parent)
+                            .and_then(|()| self.check_containment(&parent));
                         drop(read);
+                        check?;
                         location = parent;
                     }
                     Component::Normal(name) => {
@@ -459,12 +553,23 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
                         let terminal_component = final_component && segment.tail.terminal;
                         let domain = location.mountpoint().domain();
                         location.prepare_namespace_lookup(name)?;
-                        let selected = if let Some(hit) = location.lookup_cached_at(name, epoch) {
-                            Ok(hit)
-                        } else {
-                            self.stable_prefix = false;
-                            let read = domain.read_if_epoch(epoch).map_err(WalkError::epoch)?;
-                            location.lookup_no_follow_in(read.access(), name)
+                        let selected = match epoch {
+                            Some(epoch) => {
+                                if let Some(hit) = location.lookup_cached_at(name, epoch) {
+                                    Ok(hit)
+                                } else {
+                                    self.stable_prefix = false;
+                                    let read =
+                                        domain.read_if_epoch(epoch).map_err(WalkError::epoch)?;
+                                    location.lookup_no_follow_in(read.access(), name)
+                                }
+                            }
+                            None => {
+                                self.stable_prefix = false;
+                                let read = domain.read_namespace();
+                                location.validate_namespace_origin_in(read.access())?;
+                                location.lookup_no_follow_in(read.access(), name)
+                            }
                         };
                         let next = match selected {
                             Ok(next) => next,
@@ -505,9 +610,12 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
                                 }
                                 FollowTarget::Jump(target) => {
                                     {
-                                        let read = domain
-                                            .read_if_epoch(epoch)
-                                            .map_err(WalkError::epoch)?;
+                                        let read = match epoch {
+                                            Some(epoch) => domain
+                                                .read_if_epoch(epoch)
+                                                .map_err(WalkError::epoch)?,
+                                            None => domain.read_namespace(),
+                                        };
                                         // A jump selects an object even when its name is gone.
                                         // Directory requirements belong to suffix processing.
                                         target.validate_namespace_object_in(read.access())?;
@@ -627,35 +735,43 @@ impl PathWalk<'_, '_> {
         }
         let parent = self.context.current_dir().clone();
         let domain = parent.mountpoint().domain().clone();
-        let epoch = {
-            let read = domain.read_namespace();
-            parent.validate_namespace_origin_in(read.access())?;
-            link.validate_namespace_origin_in(read.access())?;
-            read.epoch()
-        };
-        let tail = WalkTail::initial(true).nested();
-        let target = match self.follow_link(&parent, &link, tail, true)? {
-            FollowTarget::Path(text) => self.resolve_core(
-                parent.clone(),
-                Segment::new(Cow::Owned(text), tail),
-                WalkIntent::lookup(true),
+        let followed = self.followed;
+        let target = retry_walk(self.flags, |mode| {
+            self.followed = followed;
+            let epoch = {
+                let read = domain.read_namespace();
+                parent.validate_namespace_origin_in(read.access())?;
+                link.validate_namespace_origin_in(read.access())?;
+                (mode == WalkMode::Optimistic).then(|| read.epoch())
+            };
+            let tail = WalkTail::initial(true).nested();
+            let target = match self.follow_link(&parent, &link, tail, true)? {
+                FollowTarget::Path(text) => self.resolve_core(
+                    parent.clone(),
+                    Segment::new(Cow::Owned(text), tail),
+                    WalkIntent::lookup(true),
+                    epoch,
+                )?,
+                FollowTarget::Jump(target) => WalkTarget::Existing(target),
+                FollowTarget::Terminal(never) => match never {},
+            };
+            let prepared = PreparedPath {
+                start: parent.clone(),
+                effective_root: self.root().clone(),
+                flags: self.flags,
                 epoch,
-            )?,
-            FollowTarget::Jump(target) => WalkTarget::Existing(target),
-            FollowTarget::Terminal(never) => match never {},
-        };
-        let prepared = PreparedPath {
-            start: parent,
-            effective_root: self.root().clone(),
-            flags: self.flags,
-            epoch,
-            target,
-        };
-        {
-            let read = domain.read_if_epoch(epoch)?;
-            prepared.validate_in(read.access())?;
-        }
-        match prepared.target {
+                target,
+            };
+            {
+                let read = match epoch {
+                    Some(epoch) => domain.read_if_epoch(epoch).map_err(WalkError::epoch)?,
+                    None => domain.read_namespace(),
+                };
+                prepared.validate_in(read.access())?;
+            }
+            Ok(prepared.target)
+        })?;
+        match target {
             WalkTarget::Existing(location) => Ok(location),
             WalkTarget::Missing { .. } => Err(VfsError::NotFound),
             WalkTarget::Terminal(never) => match never {},

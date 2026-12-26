@@ -95,7 +95,7 @@ impl MountConfigContext for MemoryMount {
             }
             MemoryStorage::Ramfs { mode } => {
                 let filesystem = memory::ramfs();
-                filesystem.root_dir().update_metadata(MetadataUpdate {
+                filesystem.root_dir().apply_metadata_raw(MetadataUpdate {
                     mode: Some(mode),
                     owner: Some((0, 0)),
                     ..Default::default()
@@ -176,7 +176,7 @@ impl TmpfsRootOptions {
     }
 
     fn initialize(&self, filesystem: &Filesystem) -> VfsResult {
-        filesystem.root_dir().update_metadata(MetadataUpdate {
+        filesystem.root_dir().apply_metadata_raw(MetadataUpdate {
             mode: Some(self.mode),
             owner: Some((self.uid, self.gid)),
             ..Default::default()

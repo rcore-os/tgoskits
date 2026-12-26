@@ -107,11 +107,19 @@ phytium-mci = [
     "dep:sdmmc-protocol",
     "sdmmc-protocol/rdif",
 ]
+rockchip-scmi = [
+    "rockchip-soc",
+    "dep:arm-scmi-rs",
+    "dep:rdif-cpufreq",
+    "rdif-cpufreq/native-power-protection",
+]
 rockchip-dwmmc = [
     "block",
     "rockchip-pm",
     "rockchip-soc",
+    "rockchip-scmi",
     "dep:arm-scmi-rs",
+    "dep:rdif-cpufreq",
     "dep:dwmmc-host",
     "dep:rdif-clk",
     "dep:sdmmc-protocol",
@@ -152,7 +160,13 @@ rockchip-soc = [
     "dep:rockchip-soc",
 ]
 # RK3588 CPU DVFS hardware driver and shared RDIF registration.
-rk3588-cpufreq = ["rockchip-soc", "dep:arm-scmi-rs", "dep:rdif-cpufreq", "dep:smccc"]
+rk3588-cpufreq = [
+    "rockchip-scmi",
+    "rockchip-soc",
+    "dep:arm-scmi-rs",
+    "dep:rdif-cpufreq",
+    "dep:smccc",
+]
 # Test-only additive thermal constraints; real TSADC faults and limits still win.
 rk3588-cpufreq-thermal-test = ["rk3588-cpufreq"]
 rockchip-pm = ["rockchip-soc", "dep:rdif-power", "dep:rockchip-pm"]

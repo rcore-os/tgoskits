@@ -133,7 +133,6 @@ pub(super) fn align_rail_voltages_to_opp() {
              unavailable"
         ),
     }
-
     // The runtime may start only after both big-cluster rails are confirmed.
     // A55 remains unavailable independently if its RK806 rail readback failed.
     if a76_aligned {

@@ -29,7 +29,7 @@ Linux 基准是 `8cd9520d35a6c38db6567e97dd93b1f11f185dc6`。arm64 的 [`__set_p
 | `857f05f59c`，未修复 | `expected=99 actual=42`；`STARRY_EXEC_CACHE_FAILED errno=0` | 会话 `21987e27-2ad2-4e17-852a-9e0a09da4c08` |
 | 本次缓存修复 | `expected=99 actual=99`；`STARRY_EXEC_CACHE_OK errno=0` | 会话 `43e6431f-b5c3-425d-8086-2399519f6a31` |
 
-板卡用例通过会话文件下发静态程序。Orange Pi CI 命令 `cargo xtask starry test board --board orangepi-5-plus` 自动发现 [`exec-cache`](../../test-suit/starryos/board/orangepi-5-plus/exec-cache/board-orangepi-5-plus.toml)。QEMU 门禁迁移到 LTP 后由 `mmap01`、`mmap02` 和 `mmap06` 覆盖通用文件映射。物理上重新映射可执行页的指令缓存行为由板测验证。
+板卡用例通过会话文件下发静态程序。Orange Pi CI 命令 `cargo xtask starry test board --board orangepi-5-plus --test-case exec-cache,native-hardware-smoke,native-network-smoke,pwm-sysfs,rknpu-resources` 自动发现 [`exec-cache`](../../test-suit/starryos/board/orangepi-5-plus/exec-cache/board-orangepi-5-plus.toml)。QEMU 门禁迁移到 LTP 后由 `mmap01`、`mmap02` 和 `mmap06` 覆盖通用文件映射。物理上重新映射可执行页的指令缓存行为由板测验证。
 
 ### 2.2 原始停滞与未证明事项
 
