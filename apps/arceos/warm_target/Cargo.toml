@@ -1,0 +1,22 @@
+[package]
+name = "arceos-warm-target"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+ax-hal.workspace = true
+ax-runtime = { workspace = true, features = ["uspace", "smp"] }
+ax-std = { workspace = true, features = ["alloc", "uspace"] }
+someboot = { workspace = true, features = ["boot-resources"] }
+
+[package.metadata.docs.rs]
+targets = ["aarch64-unknown-none-softfloat", "riscv64gc-unknown-none-elf"]
+
+[[package.metadata.clippy.configurations]]
+name = "aarch64-warm-target"
+target = "aarch64-unknown-linux-musl"
+
+[[package.metadata.clippy.configurations]]
+name = "riscv64-warm-target"
+target = "riscv64gc-unknown-linux-musl"

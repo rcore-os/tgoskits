@@ -24,6 +24,12 @@ impl<const N: usize> BootMap<N> {
         }
     }
     pub fn from_regions(regions: &[MemoryRegion]) -> Result<Self, HandoffError> {
+        Self::from_iter(regions.iter().copied())
+    }
+
+    pub(crate) fn from_iter(
+        regions: impl IntoIterator<Item = MemoryRegion>,
+    ) -> Result<Self, HandoffError> {
         let mut map = Self::new();
         for region in regions {
             if region.range.len == 0
@@ -32,7 +38,7 @@ impl<const N: usize> BootMap<N> {
             {
                 return Err(HandoffError::InvalidProtocol);
             }
-            map.push(*region)?;
+            map.push(region)?;
         }
         map.regions[..map.len].sort_unstable_by_key(|r| r.range.start);
         // Physical zero is valid in a memory map, unlike an allocation.
@@ -66,6 +72,18 @@ impl<const N: usize> BootMap<N> {
     /// adds at most two boundaries, even when it spans many existing regions.
     /// Build a candidate first: overflow or a protected overlap leaves self intact.
     pub fn assign(&mut self, range: PhysicalRange, kind: u32) -> Result<(), HandoffError> {
+        self.assign_if(range, kind, |source| {
+            !matches!(source, RESERVED | MMIO | RAM)
+        })
+    }
+
+    /// Transactionally reclassifies a fully covered range with explicit ownership.
+    pub(crate) fn assign_if(
+        &mut self,
+        range: PhysicalRange,
+        kind: u32,
+        owned: impl Fn(u32) -> bool,
+    ) -> Result<(), HandoffError> {
         if !range.valid()
             || !range.start.is_multiple_of(PAGE_SIZE)
             || !range.len.is_multiple_of(PAGE_SIZE)
@@ -84,14 +102,15 @@ impl<const N: usize> BootMap<N> {
             }
             let lo = a.max(range.start);
             let hi = b.min(end);
-            // Only a late BootData receipt may directly publish Free pages.
-            // Pending stage memory instead passes through complete_takeover.
-            if lo != cursor
+            if !owned(region.kind)
+                || lo != cursor
                 || matches!(region.kind, RESERVED | MMIO | RAM)
                 || (kind == FREE && region.kind != memory_kind::BOOT_DATA)
             {
                 return Err(HandoffError::InvalidProtocol);
             }
+            // Only a late BootData receipt may directly publish Free pages.
+            // Pending stage memory instead passes through complete_takeover.
             cursor = hi;
             next.push(MemoryRegion {
                 range: PhysicalRange::new(a, lo - a),

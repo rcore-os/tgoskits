@@ -22,7 +22,7 @@ mod tlb;
 
 use ax_hal::{
     mem::{IomapAttrs, IomapDecision, IomapError, MemRegionFlags, phys_to_virt},
-    paging::{MappingFlags, PageTableRef, PagingAllocator, PagingError},
+    paging::{MapConfig, MappingFlags, PageTable, PageTableRef, PagingAllocator, PagingError},
 };
 use ax_lazyinit::LazyInit;
 use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, PhysAddr, VirtAddr, VirtAddrRange};
@@ -320,4 +320,137 @@ pub fn visit_active_table_frames<E>(
         return Err(MmError::BadState("active kernel page-table root differs"));
     }
     Ok(aspace.visit_table_frames(visit))
+}
+
+/// Private page-table frames for the last execution context of this kernel.
+/// Leaf storage is borrowed: only mappings kept alive by the caller may be used.
+pub struct HandoffPageTable(PageTable);
+
+impl HandoffPageTable {
+    /// Copies the kernel mappings without sharing intermediate frames.
+    ///
+    /// Workers draining devices can still change the live table after this
+    /// returns. On a unified root the trampoline also needs an identity
+    /// translation; split-root callers install their own low-half table
+    /// separately.
+    pub fn prepare(trampoline: PhysAddr) -> MmResult<Self> {
+        let mut table = PageTable::new(PagingAllocator).map_err(|_| MmError::NoMemory)?;
+        {
+            let mut kernel = kernel_aspace().lock_irqsave();
+            let (base, size) = (kernel.base(), kernel.size());
+            table
+                .clone_missing_root_entries_from(kernel.page_table_mut(), base, size)
+                .map_err(|error| match error {
+                    PagingError::NoMemory => MmError::NoMemory,
+                    _ => MmError::BadState("cannot copy terminal kernel mappings"),
+                })?;
+        }
+        if ax_hal::mem::user_aspace_needs_kernel_mappings() {
+            let vaddr = VirtAddr::from_usize(trampoline.as_usize());
+            let rx = MappingFlags::READ | MappingFlags::EXECUTE;
+            let mapping_error = |error| match error {
+                PagingError::NoMemory => MmError::NoMemory,
+                _ => MmError::BadState("cannot map terminal trampoline"),
+            };
+            // A low identity-mapped kernel already maps the allocation as data.
+            // Split only the private copy; never make adjacent data executable.
+            loop {
+                match table.query(vaddr) {
+                    Ok((frame, ..)) if frame != trampoline => {
+                        return Err(MmError::BadState(
+                            "terminal trampoline aliases kernel mapping",
+                        ));
+                    }
+                    Ok((_, _, PAGE_SIZE_4K)) => {
+                        table.protect_page(vaddr, rx).map_err(mapping_error)?;
+                        break;
+                    }
+                    Ok(_) => {
+                        table.split_huge_page(vaddr).map_err(mapping_error)?;
+                    }
+                    Err(PagingError::NotMapped) => {
+                        table
+                            .map(&MapConfig {
+                                vaddr,
+                                paddr: trampoline,
+                                size: PAGE_SIZE_4K,
+                                pte: rx,
+                                allow_huge: false,
+                                flush: false,
+                            })
+                            .map_err(mapping_error)?;
+                        break;
+                    }
+                    Err(error) => return Err(mapping_error(error)),
+                }
+            }
+        }
+        Ok(Self(table))
+    }
+
+    /// Visits exactly the root and intermediate frames that `install` retains.
+    pub fn visit_table_frames<E>(
+        &self,
+        visit: impl FnMut(PhysAddr, usize) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.0.visit_table_frames(visit)
+    }
+
+    /// Transfers ownership of the active table frames to the receiving kernel.
+    ///
+    /// # Safety
+    /// Only the last CPU may install this table, with IRQs and preemption off.
+    /// All mappings used until transfer (including the executing stack) must
+    /// remain valid from preparation through entry. Do not resume the runtime.
+    pub unsafe fn install(self) {
+        let root = self.0.root_paddr();
+        core::mem::forget(self);
+        // SAFETY: the caller guarantees live execution mappings and exclusive
+        // CPU access. The table cannot be freed by the outgoing kernel.
+        unsafe { ax_hal::KernelMmu::write_kernel_page_table(root) };
+        ax_hal::KernelMmu::flush_tlb(None);
+    }
+}
+
+/// Builds a dedicated low-half page table that maps one trampoline page at its
+/// physical address.
+///
+/// The kernel address space already owns unrelated vmap allocations in the
+/// low half, so mapping the trampoline into the kernel root can conflict. The
+/// returned root is installed into TTBR0 only at the terminal handoff. Its
+/// page-table frames stay allocated until the old image stops executing.
+#[cfg(target_arch = "aarch64")]
+pub struct KexecIdentityPage {
+    aspace: AddrSpace,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl KexecIdentityPage {
+    /// Returns the root installed into TTBR0 only at the terminal handoff.
+    pub fn root(&self) -> PhysAddr {
+        self.aspace.page_table_root()
+    }
+
+    /// Visits the page-table frames owned by this table so the receiver can
+    /// reclaim them after the old image stops executing.
+    pub fn visit_table_frames<E>(
+        &self,
+        visit: impl FnMut(PhysAddr, usize) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.aspace.visit_table_frames(visit)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+pub fn prepare_kexec_identity_page(paddr: PhysAddr) -> MmResult<KexecIdentityPage> {
+    let page = paddr.align_down_4k();
+    let vaddr = VirtAddr::from_usize(page.as_usize());
+    let mut aspace = AddrSpace::new_empty(vaddr, PAGE_SIZE_4K)?;
+    aspace.map_linear(
+        vaddr,
+        page,
+        PAGE_SIZE_4K,
+        MappingFlags::READ | MappingFlags::EXECUTE,
+    )?;
+    Ok(KexecIdentityPage { aspace })
 }

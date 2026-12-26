@@ -23,6 +23,8 @@ pub const LINK_BASE: u64 = 0xffff_ffff_8000_0000;
 pub const RECORD_ABI: u32 = 1;
 /// Vendor name including the terminating NUL, without alignment padding.
 pub const NOTE_NAME: &[u8] = b"Someboot\0";
+/// Length of [`NOTE_NAME`] in bytes, including the terminating NUL.
+pub const NOTE_NAME_LEN: u32 = NOTE_NAME.len() as u32;
 /// ELF note type identifying the hot-entry descriptor.
 pub const NOTE_TYPE: u32 = 0x5354_4b58;
 /// Hot-entry descriptor format version.
@@ -33,6 +35,24 @@ pub const NOTE_DESC_SIZE: u16 = 24;
 pub const NOTE_MAGIC: u32 = 0x4b45_5843;
 /// The only flag supported and required by version 1.
 pub const NOTE_FLAG_HOT_ENTRY: u16 = 1;
+/// ELF machine identifier for AArch64.
+pub const MACHINE_AARCH64: u16 = 183;
+/// ELF machine identifier for RISC-V64.
+pub const MACHINE_RISCV64: u16 = 243;
+/// ELF machine identifier for x86_64.
+pub const MACHINE_X86_64: u16 = 62;
+/// The hot-entry note assembles its vendor string as a literal. Keep that
+/// spelling identical to [`NOTE_NAME`] when either copy changes.
+const _: () = {
+    let expected = b"Someboot";
+    assert!(NOTE_NAME.len() == expected.len() + 1);
+    assert!(NOTE_NAME[expected.len()] == 0);
+    let mut index = 0;
+    while index < expected.len() {
+        assert!(NOTE_NAME[index] == expected[index]);
+        index += 1;
+    }
+};
 
 /// Expected image architecture, selected by the loader, never inferred from input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,9 +69,9 @@ pub enum Architecture {
 impl Architecture {
     fn machine(self) -> u16 {
         match self {
-            Self::Aarch64 => 183,
-            Self::Riscv64 => 243,
-            Self::X86_64 => 62,
+            Self::Aarch64 => MACHINE_AARCH64,
+            Self::Riscv64 => MACHINE_RISCV64,
+            Self::X86_64 => MACHINE_X86_64,
         }
     }
 

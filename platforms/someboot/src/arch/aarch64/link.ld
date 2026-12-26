@@ -9,18 +9,35 @@ PHDRS {
 	text PT_LOAD FLAGS(7);	/* RWX */
 ${tls_phdr}
 	note PT_NOTE FLAGS(4);	/* R__ */
+	dynamic PT_DYNAMIC FLAGS(6);	/* RW_ */
 }
 
 SECTIONS
 {
     . = VM_LOAD_ADDRESS;
-    .head.text :  {
+    .head.text : ALIGN(4) {
         KEEP(*(.head.text))
+        KEEP(*(.kexec.entry))
     }
 ${ld_text}
 ${ld_rodata}
 ${ld_data}
 ${ld_rela_dyn}
+    .dynamic : ALIGN(8) {
+        *(.dynamic)
+    } :dynamic
+    .dynsym : ALIGN(8) {
+        *(.dynsym)
+    } :dynamic
+    .dynstr : ALIGN(1) {
+        *(.dynstr)
+    } :dynamic
+    .hash : ALIGN(8) {
+        *(.hash)
+    } :dynamic
+    .gnu.hash : ALIGN(8) {
+        *(.gnu.hash)
+    } :dynamic
 
     .init_array : ALIGN(8) {
         __init_array_start = .;
@@ -29,6 +46,11 @@ ${ld_rela_dyn}
         __init_array_end = .;
     }
 
+_kexec_entry_offset = ABSOLUTE(_kexec_entry - VM_LOAD_ADDRESS);
+
+    .kexec.note : ALIGN(4) {
+        KEEP(*(.kexec.note))
+    } :text :note
 ${ld_bss}
 
 ${ld_debug}

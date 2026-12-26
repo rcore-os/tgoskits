@@ -7,7 +7,18 @@ mod resources;
 #[cfg(all(feature = "loong-efi-smoke", target_arch = "loongarch64"))]
 mod reclaimed;
 
+#[cfg(all(
+    feature = "warm-loader",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+))]
+mod warm;
+
 fn main() {
+    #[cfg(all(
+        feature = "warm-loader",
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    ))]
+    warm::run();
     #[cfg(feature = "boot-resources-smoke")]
     resources::exercise();
     #[cfg(any(feature = "cmdline-smoke", feature = "initramfs-smoke"))]

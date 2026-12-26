@@ -1,0 +1,28 @@
+args = [
+    "-machine",
+    "virt",
+    "-m",
+    "512M",
+    "-smp",
+    "1",
+    "-display",
+    "none",
+    "-serial",
+    "mon:stdio",
+]
+uefi = false
+to_bin = true
+fail_regex = ["(?i)\\bpanic(?:ked)?\\b", "WARM_TARGET_FAIL"]
+timeout = 180
+
+[[shell_check_steps]]
+success_regex = ["WARM_LOADER_READY"]
+
+[[shell_check_steps]]
+success_regex = ["runtime_handoff_devices_stopped"]
+
+[[shell_check_steps]]
+success_regex = ["WARM_TARGET_OK ranges=[1-9][0-9]*"]
+
+[[shell_check_steps]]
+success_regex = ["Hello, world!"]
