@@ -459,7 +459,7 @@ impl RunSignals {
     pub(crate) fn kick(&self, vcpu_id: usize) -> Result<(), SignalError> {
         #[cfg(all(target_arch = "aarch64", feature = "rt-trace"))]
         {
-            use ax_std::os::arceos::modules::ax_runtime::rt_trace::{Event, record};
+            use ax_runtime::rt_trace::{Event, record};
             record(
                 Event::VcpuKick,
                 self.run_id().vm().vm_id() as u64,
@@ -507,7 +507,7 @@ impl RunSignals {
         signals.request_unblock();
         signals.publish_exit_request();
         if let Some(cpu_id) = signals.request_exit(crate::host::task::current_cpu_id()) {
-            // ax-ipi::notify_cpu is non-blocking even if an IRQ interrupted
+            // ax_irq::ipi::notify_cpu is non-blocking even if an IRQ interrupted
             // another sender. No raw state guard reaches this doorbell.
             crate::host::task::send_ipi(cpu_id);
         }

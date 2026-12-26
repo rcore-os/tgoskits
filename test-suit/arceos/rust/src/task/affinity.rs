@@ -3,10 +3,8 @@ use std::{
     thread,
 };
 
-use ax_std::os::arceos::{
-    api::task::{AxCpuMask, ax_set_current_affinity},
-    modules::ax_hal::percpu::this_cpu_id,
-};
+use ax_percpu::this_cpu_id;
+use ax_std::os::arceos::api::task::{AxCpuMask, ax_set_current_affinity};
 
 const NUM_TASKS: usize = 8;
 const NUM_TIMES: usize = 32;

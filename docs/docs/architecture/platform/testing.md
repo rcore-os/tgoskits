@@ -7,35 +7,19 @@ sidebar_label: "验证与调试"
 
 平台层改动会影响启动、内存、IRQ、timer、console 和设备发现。验证应从最小编译检查开始，再逐步到 QEMU 或板卡 bring-up。
 
-## 最小检查
+## 1. 独立构建
 
-平台模板或平台选择变更后，先运行：
-
-```bash
-cargo fmt --check
-cargo metadata --locked --no-deps --format-version 1
-cargo test -p axbuild --lib
-cargo xtask clippy --package axbuild
-```
-
-外部平台应在自己的 workspace 和本地 `ax-hal` 增加对应 package / optional dependency / feature，然后再运行：
+从仓库根目录运行导出命令。输出目录必须不存在。导出工具按依赖关系复制选中的平台、应用、内核和本地依赖，保留目标描述文件和独立的构建入口。三个示例分别使用自己的目录。
 
 ```bash
-cargo check -p axplat-myplat --features smp
-AX_PLATFORM_CRATE=axplat_myplat cargo check -p ax-hal --features axplat-myplat,smp
+cargo xtask platform export --platform axplat-dyn --kernel arceos --package arceos-helloworld --output /tmp/platform-arceos
+cargo xtask platform export --kernel starryos --output /tmp/platform-starry
+cargo xtask platform export --kernel axvisor --output /tmp/platform-axvisor
 ```
 
-外部平台即使只运行单核配置，也必须实现 IRQ framework、timer IRQ 与 dispatcher；
-没有设备 IRQ 是合法的设备状态，不等于平台可以省略 IRQ 能力。
+进入各自输出目录，使用对应的 `cargo xtask arceos build`、`cargo xtask starry build` 或 `cargo xtask axvisor build`。外部静态平台使用 `platforms/examples/static` 的独立清单。即使只运行一个处理器，也要覆盖定时器中断、任务调度和异常返回。
 
-如果修改了具体平台 crate，还应对该 crate 运行 targeted clippy：
-
-```bash
-cargo xtask clippy --package axplat-myplat
-cargo xtask clippy --package ax-hal
-```
-
-## QEMU 验证
+## 2. QEMU 验证
 
 动态平台路径优先使用 `cargo xtask`：
 

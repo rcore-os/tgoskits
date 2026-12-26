@@ -181,11 +181,11 @@ mod tests {
 
     const AKA_00_DTB: &[u8] = include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../os/StarryOS/configs/board/aka-00-sg2002.dtb"
+        "/../../platforms/examples/axplat-dyn/starryos/configs/board/aka-00-sg2002.dtb"
     ));
     const LICHEERV_NANO_DTB: &[u8] = include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../os/StarryOS/configs/board/licheerv-nano-sg2002.dtb"
+        "/../../platforms/examples/axplat-dyn/starryos/configs/board/licheerv-nano-sg2002.dtb"
     ));
 
     #[test]

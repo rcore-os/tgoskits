@@ -7,13 +7,14 @@ publish = false
 
 [features]
 default = ["arceos"]
-arceos = ["dep:ax-std", "ax-std/arceos", "dep:ax-hal", "dep:ax-mm"]
+arceos = ["dep:ax-std", "ax-std/arceos", "dep:ax-cpu", "dep:ax-plat", "dep:ax-mm"]
 call-only = ["dep:ax-crate-interface"]
 
 [dependencies]
+ax-cpu = { workspace = true, optional = true }
+ax-plat = { workspace = true, optional = true }
 ax-crate-interface = { workspace = true, optional = true }
 ax-std = { workspace = true, optional = true, features = ["default"] }
-ax-hal = { workspace = true, optional = true }
 ax-mm = { workspace = true, optional = true }
 # Only the no_std, unaligned ELF reader, not object’s default compression stack.
 object = { version = "0.40", default-features = false, features = ["read_core", "elf", "unaligned"] }

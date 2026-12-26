@@ -63,7 +63,7 @@ take 成功后注册包装可能为空，原 `Device<T>` 不再代表可以取�
 
 ### 3.1 串口与控制台
 
-`os/arceos/modules/axruntime/src/serial/mod.rs` 提供串口运行时发送和订阅相关对象，`serial/worker.rs` 处理实际收发与日志。软件输出屏障、控制命令和 RX 订阅分别有状态，写入接口接受字节不等于发送器已经空闲。
+`components/ax-runtime/src/serial/mod.rs` 提供串口运行时发送和订阅相关对象，`serial/worker.rs` 处理实际收发与日志。软件输出屏障、控制命令和 RX 订阅分别有状态，写入接口接受字节不等于发送器已经空闲。
 
 早期控制台与运行时控制台交接需要配置恢复及输出归属，`console::activate_before_smp()` 的结果决定继续使用哪条输出路径。紧急输出不作为普通 tty 控制接口暴露。
 
@@ -87,7 +87,7 @@ take 成功后注册包装可能为空，原 `Device<T>` 不再代表可以取�
 
 `USBHost::probe_devices()` 返回连接和断开集合，`Core` 维护拓扑，`open_device()` 获取实际设备对象。hub、普通外设、主机控制器是不同层次，不能都当作一个 `rdrive` 注册条目。
 
-StarryOS 的 `os/StarryOS/kernel/src/pseudofs/usbfs/manager.rs` 管理主机，`tree.rs` 保存系统视图，`irq.rs` 接入事件。该管理路径可以查询注册主机，但不会因此授权普通请求在硬 IRQ 中遍历全局注册表。
+StarryOS 的 `kernels/starryos/kernel/src/pseudofs/usbfs/manager.rs` 管理主机，`tree.rs` 保存系统视图，`irq.rs` 接入事件。该管理路径可以查询注册主机，但不会因此授权普通请求在硬 IRQ 中遍历全局注册表。
 
 ## 5. provider 与消费策略
 

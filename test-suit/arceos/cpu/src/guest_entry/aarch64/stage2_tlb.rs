@@ -39,13 +39,13 @@ unsafe extern "C" {
 fn pin(cpu: usize) {
     use std::os::arceos::api::task::{AxCpuMask, ax_set_current_affinity};
     ax_set_current_affinity(AxCpuMask::one_shot(cpu)).unwrap();
-    while ax_hal::percpu::this_cpu_id() != cpu {
+    while ax_percpu::this_cpu_id() != cpu {
         std::thread::yield_now();
     }
 }
 
 fn physical(address: usize) -> PhysAddr {
-    ax_hal::mem::virt_to_phys(VirtAddr::from_usize(address))
+    ax_plat::mem::virt_to_phys(VirtAddr::from_usize(address))
 }
 
 /// Allocates one zeroed page that only this test owns.
@@ -67,7 +67,7 @@ fn block(pages: &OwnedPages) -> PageSegment {
 
 pub fn run() {
     pin(0);
-    while !ax_hal::irq::is_cpu_online(1) {
+    while !ax_irq::is_cpu_online(1) {
         std::thread::yield_now();
     }
     let root = page();

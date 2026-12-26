@@ -25,7 +25,7 @@ rdif-block.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(not(target_os = "none"))'.dev-dependencies]
-ax-runtime = { path = "../../os/arceos/modules/axruntime", features = ["host-test"] }
+ax-runtime = { path = "../../components/ax-runtime", features = ["host-test"] }
 ax-sync = { workspace = true, features = ["host-test"] }
 
 [lints.rust]

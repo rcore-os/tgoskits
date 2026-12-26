@@ -48,7 +48,7 @@ guest 内核 panic 时直接失败。
   是新 run 从 0 开始的新鲜计数。
 
 详细契约、字段与错误码见
-`os/axvisor/doc/http-control-plane-quickstart.md`。
+`kernels/axvisor/doc/http-control-plane-quickstart.md`。
 
 ## 未覆盖的真实限制
 

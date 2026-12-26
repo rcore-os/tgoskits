@@ -169,7 +169,7 @@ tftpboot ${loadaddr} tftp-smoke.txt
 
 ### 3.2 运行与分阶段判定
 
-OrangePi 的 Linux VM 配置 `os/axvisor/configs/vms/orangepi-5-plus/linux-smp1.toml` 至少需要两项客户机资源：
+OrangePi 的 Linux VM 配置 `platforms/examples/axplat-dyn/axvisor/configs/vms/orangepi-5-plus/linux-smp1.toml` 至少需要两项客户机资源：
 
 - `${env:AXVISOR_GUEST_ASSETS}/linux/orangepi-5-plus`：Linux 客户机内核；
 - `${env:AXVISOR_GUEST_ASSETS}/linux/initramfs.cpio`：客户机 initramfs。

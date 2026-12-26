@@ -256,7 +256,7 @@ fn package_mmu_feature_marker(
     if package.features.contains_key("paging") {
         return Ok(Some("paging".to_string()));
     }
-    for dependency in ["ax-std", "ax-runtime", "ax-hal", "ax-libc", "axlibc"] {
+    for dependency in ["arceos", "ax-std", "ax-runtime", "ax-libc", "axlibc"] {
         if package
             .dependencies
             .iter()

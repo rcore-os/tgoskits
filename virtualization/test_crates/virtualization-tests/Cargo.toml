@@ -9,7 +9,7 @@ repository.workspace = true
 [dependencies]
 
 [dev-dependencies]
-ax-plat = { path = "../../../platforms/ax-plat" }
+ax-plat = { path = "../../../components/ax-plat" }
 axdevice = { path = "../../axdevice" }
 axdevice_base = { path = "../../axdevice_base" }
 axvm = { path = "../../axvm", features = ["host-test"] }

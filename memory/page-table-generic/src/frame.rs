@@ -79,14 +79,21 @@ where
     T: TableMeta,
     A: FrameAllocator,
 {
-    pub(crate) const PT_INDEX_SHIFT: usize = T::PAGE_SIZE.trailing_zeros() as usize;
-    pub(crate) const PT_INDEX_BITS: usize = cal_index_bits::<T>();
-    pub(crate) const PT_VALID_BITS: usize = Self::PT_INDEX_BITS + Self::PT_INDEX_SHIFT;
-    pub(crate) const LEN: usize = T::PAGE_SIZE / core::mem::size_of::<T::P>();
-    pub(crate) const ROOT_LEN: usize = 1usize << T::LEVEL_BITS[0];
-    pub(crate) const ROOT_FRAMES: usize =
-        (Self::ROOT_LEN * core::mem::size_of::<T::P>()).div_ceil(T::PAGE_SIZE);
-    pub(crate) const PT_LEVEL: usize = T::LEVEL_BITS.len();
+    pub(crate) const STATIC_VALID_BITS: usize =
+        static_index_bits::<T>() + T::PAGE_SIZE.trailing_zeros() as usize;
+
+    pub(crate) fn valid_bits() -> usize {
+        T::level_bits().iter().sum::<usize>() + T::PAGE_SIZE.trailing_zeros() as usize
+    }
+
+    pub(crate) fn table_levels() -> usize {
+        T::level_bits().len()
+    }
+
+    pub(crate) fn root_frames() -> usize {
+        let root_len = 1usize << T::level_bits()[0];
+        (root_len * core::mem::size_of::<T::P>()).div_ceil(T::PAGE_SIZE)
+    }
 
     /// 创建新的页表帧（分配并清零）
     pub(crate) fn new(allocator: A) -> PagingResult<Self> {
@@ -106,19 +113,20 @@ where
 
     /// 创建新的根页表帧。
     pub(crate) fn new_root(allocator: A) -> PagingResult<Self> {
-        let align = T::PAGE_SIZE * Self::ROOT_FRAMES;
+        let frames = Self::root_frames();
+        let size = T::PAGE_SIZE * frames;
         let paddr = allocator
-            .alloc_frames(Self::ROOT_FRAMES, align)
+            .alloc_frames(frames, size)
             .ok_or(PagingError::NoMemory)?;
         unsafe {
             let vaddr = allocator.phys_to_virt(paddr);
-            core::ptr::write_bytes(vaddr, 0, T::PAGE_SIZE * Self::ROOT_FRAMES);
+            core::ptr::write_bytes(vaddr, 0, size);
         }
 
         Ok(Self {
             paddr,
             allocator,
-            frames: Self::ROOT_FRAMES,
+            frames,
             _marker: core::marker::PhantomData,
         })
     }
@@ -138,7 +146,7 @@ where
         Self {
             paddr,
             allocator,
-            frames: Self::ROOT_FRAMES,
+            frames: Self::root_frames(),
             _marker: core::marker::PhantomData,
         }
     }
@@ -163,7 +171,7 @@ where
     /// Returns the number of page-table entry slots across all frames in this
     /// frame range.
     pub fn len(&self) -> usize {
-        self.frames * Self::LEN
+        self.frames * (T::PAGE_SIZE / core::mem::size_of::<T::P>())
     }
 
     /// Returns whether this frame range contains no page-table entries.
@@ -182,8 +190,8 @@ where
         }
         // 从最后一级开始累加位数，直到当前级别的前一级
         // 例如：对于 4 级页表 [9,9,9,9]，level=3 时，累加 LEVEL_BITS[3] (即最后一级 9 位)
-        let total_levels = T::LEVEL_BITS.len();
-        let shift = T::LEVEL_BITS
+        let total_levels = T::level_bits().len();
+        let shift = T::level_bits()
             .iter()
             .skip(total_levels - level + 1)
             .sum::<usize>();
@@ -193,8 +201,12 @@ where
     /// 计算指定级别的页表索引
     /// 从虚拟地址中提取对应级别的索引位
     pub fn virt_to_index(vaddr: VirtAddr, level: usize) -> usize {
-        if level == 0 || level > Self::PT_LEVEL {
-            panic!("Invalid level: {} (valid: 1..={})", level, Self::PT_LEVEL);
+        if level == 0 || level > Self::table_levels() {
+            panic!(
+                "Invalid level: {} (valid: 1..={})",
+                level,
+                Self::table_levels()
+            );
         }
 
         // 计算需要跳过的位数（页面偏移 + 低级别索引位）
@@ -203,28 +215,28 @@ where
         // Level 3: shift = page_shift + LEVEL_BITS[最后一级] + LEVEL_BITS[倒数第二级]
         // Level N: shift = page_shift + sum(LEVEL_BITS[N+1..end])
         let page_shift = T::PAGE_SIZE.trailing_zeros() as usize;
-        let total_levels = T::LEVEL_BITS.len();
+        let total_levels = T::level_bits().len();
 
         // 累加从最后一级到当前级别之后的所有位数
         let shift = if level == 1 {
             page_shift
         } else {
             page_shift
-                + T::LEVEL_BITS
+                + T::level_bits()
                     .iter()
                     .skip(total_levels - level + 1)
                     .sum::<usize>()
         };
 
         // 当前级别的索引位数
-        let level_index_bits = T::LEVEL_BITS[total_levels - level];
+        let level_index_bits = T::level_bits()[total_levels - level];
         let mask = (1 << level_index_bits) - 1;
 
         (vaddr.as_usize() >> shift) & mask
     }
 
     pub(crate) fn level_for_page_size(page_size: usize) -> Option<usize> {
-        (1..=Self::PT_LEVEL).find(|level| Self::level_size(*level) == page_size)
+        (1..=Self::table_levels()).find(|level| Self::level_size(*level) == page_size)
     }
 
     /// Updates the configuration of the occupied leaf or huge block covering
@@ -798,7 +810,7 @@ where
     }
 }
 
-const fn cal_index_bits<T: TableMeta>() -> usize {
+const fn static_index_bits<T: TableMeta>() -> usize {
     let mut bits = 0;
     let len = T::LEVEL_BITS.len();
     let mut i = 0;

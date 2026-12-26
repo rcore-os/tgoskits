@@ -646,7 +646,7 @@ fn run_owner(
             }
             #[cfg(all(target_arch = "aarch64", feature = "rt-trace"))]
             {
-                use ax_std::os::arceos::modules::ax_runtime::rt_trace::{Event, record};
+                use ax_runtime::rt_trace::{Event, record};
                 let cpu = crate::host::task::current_cpu_id();
                 let vm = port.instance.run.vm().vm_id() as u64;
                 let vcpu = port.instance.vcpu_id as u64;
@@ -698,7 +698,7 @@ fn run_owner(
                 let vcpu_id = port.instance.vcpu_id;
                 #[cfg(all(target_arch = "aarch64", feature = "rt-trace"))]
                 {
-                    use ax_std::os::arceos::modules::ax_runtime::rt_trace::{Event, record};
+                    use ax_runtime::rt_trace::{Event, record};
                     record(
                         Event::WfiPark,
                         port.instance.run.vm().vm_id() as u64,

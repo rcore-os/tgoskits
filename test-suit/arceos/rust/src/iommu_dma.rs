@@ -1,7 +1,7 @@
 use std::fs;
 
 use ax_driver::pci::PciIommuFault;
-use ax_hal::mem::{VirtAddr, virt_to_phys};
+use ax_plat::mem::{VirtAddr, virt_to_phys};
 use dma_api::{DmaConstraints, DmaDomainId, DmaError};
 use mmio_api::{MmioAddr, MmioRaw};
 use rdif_iommu::{Iommu, IommuError, StreamId};

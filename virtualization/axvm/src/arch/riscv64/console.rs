@@ -193,7 +193,7 @@ fn legacy_console(extension: usize, argument: usize) -> usize {
 #[cfg(all(feature = "fault-injection", not(feature = "host-test")))]
 #[axtest::axtest]
 fn dbcn_frame_is_released_with_the_run_buffers() {
-    use ax_std::os::arceos::modules::ax_alloc::{UsageKind, global_allocator};
+    use ax_alloc::{UsageKind, global_allocator};
 
     // This kernel suite runs serially without other guest RAM allocations.
     let ram_bytes = || global_allocator().usages().get(UsageKind::VirtMem);

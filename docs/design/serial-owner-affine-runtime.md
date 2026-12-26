@@ -347,13 +347,13 @@ emergency 永久接管与超过 1 KiB 的 fatal record 流式输出，以及 ter
 递归发布、UTF-8 截断、日志 flood 与 TTY 容量隔离。
 
 mailbox 状态机的 host 确定性测试位于
-`os/arceos/modules/axruntime/src/serial/log_mailbox.rs`，日志与 TTY 容量隔离的旧实现失败
+`components/ax-runtime/src/serial/log_mailbox.rs`，日志与 TTY 容量隔离的旧实现失败
 回归位于同目录的 `ingress.rs`。真实 SMP 探针由 Starry `axtest_kernel` 调用，只在
 `cfg(axtest)` 下编译：四个固定 CPU 的 producer 同时发布包含 CPU、本核 sequence 和
 checksum 的 record，测试 reader 验证 round-robin、核内 FIFO、完整性、零 gap 与零丢失，
 并确认日志 ring 已占用时独立 TTY ingress 仍可接受完整容量。`axtest_kernel` 的 Cargo
 test target 通过 `required-features` 启用 `smp`，四架构都由 package 目录中的
-`os/StarryOS/kernel/qemu-<arch>.toml` 默认配置明确使用 SMP=4，例如：
+`kernels/starryos/kernel/qemu-<arch>.toml` 默认配置明确使用 SMP=4，例如：
 
 ```bash
 cargo xtask ktest qemu -p starry-kernel --test axtest_kernel \

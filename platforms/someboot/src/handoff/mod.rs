@@ -198,67 +198,6 @@ pub use crate::arch::efi::handoff::{
     SealedHandoff, current_image, flush_instruction_cache, physical_address,
 };
 
-/// Physical backing still reachable by the stopped caller's execution context.
-/// Construction and insertion do not allocate. Adjacent ranges are coalesced.
-pub struct ExecutionSnapshot {
-    ranges: [PhysicalRange; protocol::MAX_REGIONS],
-    len: usize,
-}
-impl Default for ExecutionSnapshot {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-impl ExecutionSnapshot {
-    /// Creates an empty snapshot of the caller's retained physical backing.
-    pub const fn new() -> Self {
-        Self {
-            ranges: [PhysicalRange::new(0, 0); protocol::MAX_REGIONS],
-            len: 0,
-        }
-    }
-    /// Adds a physical range that remains live until target takeover.
-    ///
-    /// The range is expanded to complete 4 KiB pages and coalesced with
-    /// existing entries. Returns [`HandoffError::InvalidProtocol`] if the range
-    /// is invalid, overflows, or exceeds the snapshot's region capacity.
-    pub fn protect(&mut self, range: PhysicalRange) -> Result<(), HandoffError> {
-        let start = range.start & !4095;
-        let end = range
-            .end()
-            .and_then(|v| v.checked_add(4095))
-            .ok_or(HandoffError::InvalidProtocol)?
-            & !4095;
-        if start == 0 || end <= start {
-            return Err(HandoffError::InvalidProtocol);
-        }
-        let mut merged = PhysicalRange::new(start, end - start);
-        let mut i = 0;
-        while i < self.len {
-            let r = self.ranges[i];
-            if r.start <= merged.end().unwrap() && merged.start <= r.end().unwrap() {
-                let a = r.start.min(merged.start);
-                let b = r.end().unwrap().max(merged.end().unwrap());
-                merged = PhysicalRange::new(a, b - a);
-                self.len -= 1;
-                self.ranges[i] = self.ranges[self.len];
-            } else {
-                i += 1;
-            }
-        }
-        if self.len == self.ranges.len() {
-            return Err(HandoffError::InvalidProtocol);
-        }
-        self.ranges[self.len] = merged;
-        self.len += 1;
-        Ok(())
-    }
-    /// Returns the coalesced physical ranges retained by this snapshot.
-    pub fn ranges(&self) -> &[PhysicalRange] {
-        &self.ranges[..self.len]
-    }
-}
-
 /// Accounting only: these pages have already been transferred to normal RAM.
 /// The ranges do not grant ownership or permission to access their contents.
 #[derive(Clone, Copy, Debug)]

@@ -10,6 +10,8 @@ name = "arceos-cpu-normal-std"
 path = "../main.rs"
 
 [dependencies]
+axplat-dyn = { workspace = true, features = ["smp", "tls", "fp-simd"] }
+arceos.workspace = true
 cpu-tests = { package = "arceos-cpu-tests", path = "../.." }
 ax-std = { workspace = true, features = ["default", "arceos"] }
 ax-alloc = { workspace = true, features = ["global-allocator"] }

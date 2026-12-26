@@ -78,7 +78,7 @@ target = "aarch64-unknown-none-softfloat"
 config = "tmp/axbuild/config/arceos-httpserver/build-aarch64-unknown-none-softfloat.toml"
 
 [qemu]
-qemu_config = "os/arceos/configs/qemu/qemu-aarch64.toml"
+qemu_config = "platforms/examples/axplat-dyn/arceos/configs/qemu/qemu-aarch64.toml"
 ```
 
 该快照只展示可复用的选择器。下一次请求是否继承它仍由 CLI 是否显式切换 package、arch、target 或 config 决定。

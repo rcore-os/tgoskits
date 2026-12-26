@@ -17,7 +17,7 @@ const AXVISOR_TARGETS: &[&str] = &[
 const TLS_CHAIN: &[&str] = &[
     "ax-std",
     "ax-runtime",
-    "ax-hal",
+    "axplat-arch",
     "cpu-local",
     "axplat-dyn",
     "somehal",
@@ -29,7 +29,7 @@ fn axvisor_final_images_select_the_complete_unikernel_tls_chain() {
     let workspace = workspace_root();
 
     for target in AXVISOR_TARGETS {
-        let feature_graph = resolved_features(&workspace, "axvisor", target);
+        let feature_graph = resolved_features(&workspace, "axplat-dyn-axvisor", target);
         for package in TLS_CHAIN {
             assert_has_feature(&feature_graph, package, "tls", "Axvisor", target);
         }
@@ -42,7 +42,7 @@ fn starry_final_images_leave_kernel_tls_disabled() {
     let workspace = workspace_root();
 
     for target in STARRY_TARGETS {
-        let feature_graph = resolved_features(&workspace, "starryos", target);
+        let feature_graph = resolved_features(&workspace, "axplat-dyn-starryos", target);
         for package in TLS_CHAIN {
             assert_lacks_feature(&feature_graph, package, "tls", "StarryOS", target);
         }

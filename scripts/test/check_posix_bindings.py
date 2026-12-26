@@ -21,7 +21,7 @@ def main():
     parser.add_argument("--target", help="Rust target for generated binding ABI checks")
     args = parser.parse_args()
     root = args.workspace.resolve()
-    source = root / "os/arceos/api/arceos_posix_api"
+    source = root / "compat/ax-posix-api"
     files = subprocess.check_output(
         ["cargo", "package", "--list", "--allow-dirty", "-p", "ax-posix-api"],
         cwd=root, text=True,

@@ -12,7 +12,7 @@ pub(super) static VISIONFIVE2: StarryPreset = StarryPreset {
         },
     )
     .with_feature_sets(&[&[
-        "ax-runtime/rtc",
+        "rtc",
         "ax-driver/rtc",
         "ax-driver/serial",
         "ax-driver/starfive-jh7110-dwmmc",

@@ -25,9 +25,9 @@ use core::{
 };
 
 use async_channel::TryRecvError;
-use ax_hal::time::wall_time;
 use ax_io::{Read, Write};
 use ax_sync::{RawSpinLock, RawSpinRwLock};
+use ax_time::wall_time;
 use axpoll::{ExclusiveRegistrationSink, IoEvents, Pollable, SharedRegistrationSink};
 use axpoll_set::PollSet;
 

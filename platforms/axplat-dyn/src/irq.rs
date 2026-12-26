@@ -1,6 +1,6 @@
+use ax_irq::{dispatch_ipi_irq_on, dispatch_irq_on, is_cpu_online};
 use ax_plat::irq::{
     CpuId, IrqAffinity, IrqError, IrqId, IrqIf, IrqOrigin, IrqSource, IrqTrigger, TrapVector,
-    dispatch_ipi_irq_on, dispatch_irq_on,
 };
 
 #[cfg(all(target_arch = "loongarch64", feature = "hv"))]
@@ -18,7 +18,7 @@ impl IrqIf for IrqIfImpl {
 
     fn init_boot_irqs(cpu_id: usize) -> Result<(), IrqError> {
         #[cfg(target_arch = "riscv64")]
-        ax_plat::irq::init_host_irq_reservations(
+        ax_irq::init_host_irq_reservations(
             somehal::irq::claim_host_external_line,
             somehal::irq::release_host_external_line,
         )?;
@@ -100,10 +100,10 @@ impl IrqIf for IrqIfImpl {
         let target = match target {
             ax_plat::irq::IpiTarget::Current => somehal::irq::IpiTarget::Current,
             ax_plat::irq::IpiTarget::Cpu(cpu) => {
-                if cpu.0 >= ax_plat::power::cpu_num() {
+                if cpu.0 >= ax_percpu::cpu_num() {
                     return Err(IrqError::InvalidCpu);
                 }
-                if !ax_plat::irq::is_cpu_online(cpu.0) {
+                if !is_cpu_online(cpu.0) {
                     return Err(IrqError::CpuOffline);
                 }
                 somehal::irq::IpiTarget::Cpu(somehal::irq::CpuId(cpu.0))
@@ -138,7 +138,7 @@ impl IrqIf for IrqIfImpl {
 }
 
 fn current_irq_cpu() -> CpuId {
-    CpuId(ax_plat::percpu::this_cpu_id())
+    CpuId(ax_percpu::this_cpu_id())
 }
 
 #[cfg(any(all(target_arch = "riscv64", feature = "hv"), test))]

@@ -412,7 +412,7 @@ fn rootfs_patch_mode(cargo: &Cargo) -> RootfsPatchMode {
     if cargo.features.iter().any(|feature| {
         matches!(
             feature.as_str(),
-            "plat-dyn" | "ax-std/plat-dyn" | "starry-kernel/plat-dyn"
+            "plat-dyn" | "ax-std/plat-dyn" | "starryos/plat-dyn"
         )
     }) {
         RootfsPatchMode::ReplaceDriveOnly
@@ -615,7 +615,8 @@ mod tests {
             let Some(root) = env::var_os(CHILD_ROOT) else {
                 let workspace = tempdir().unwrap();
                 let root = workspace.path();
-                fs::create_dir_all(root.join("os/StarryOS/starryos/rootfs")).unwrap();
+                fs::create_dir_all(root.join("platforms/examples/axplat-dyn/starryos/rootfs"))
+                    .unwrap();
                 let image = root.join(IMAGE);
                 seed_managed_rootfs_image(&image);
                 let original = Sha256::digest(fs::read(&image).unwrap());
@@ -712,7 +713,8 @@ url = "https://example.invalid/fixture.tar.gz"
 
             let root = tempdir().unwrap();
             let workspace = root.path().join("workspace");
-            fs::create_dir_all(workspace.join("os/StarryOS/starryos/rootfs")).unwrap();
+            fs::create_dir_all(workspace.join("platforms/examples/axplat-dyn/starryos/rootfs"))
+                .unwrap();
             let image = root.path().join("rootfs.img");
             seed_managed_rootfs_image(&image);
 

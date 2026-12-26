@@ -118,7 +118,7 @@ fn parallel_fail_fast_does_not_dispatch_remaining_checks() {
 fn aarch64_clippy_rejects_unapproved_current_future_incompat_report() {
     let root = tempfile::tempdir().unwrap();
     let check = ClippyCheck {
-        package: "starry-kernel".into(),
+        package: "starryos".into(),
         kind: ClippyCheckKind::Base,
         target: Some("aarch64-unknown-none-softfloat".into()),
         env: Vec::new(),

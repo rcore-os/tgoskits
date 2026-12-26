@@ -1,0 +1,39 @@
+[package]
+name = "axplat-dyn-arceos-c"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "axplat_c"
+crate-type = ["staticlib"]
+test = false
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-none", "aarch64-unknown-none-softfloat", "riscv64gc-unknown-none-elf", "loongarch64-unknown-none-softfloat"]
+
+[dependencies]
+arceos.workspace = true
+ax-libc.workspace = true
+axplat-dyn.workspace = true
+ax-driver.workspace = true
+ax-runtime.workspace = true
+
+[features]
+default = []
+smp = ["ax-libc/smp", "axplat-dyn/smp", "arceos/smp"]
+fp-simd = ["ax-libc/fp-simd", "axplat-dyn/fp-simd", "arceos/fp-simd"]
+alloc = ["ax-libc/alloc"]
+paging = ["ax-libc/paging"]
+tls = ["ax-libc/tls", "axplat-dyn/tls", "arceos/tls"]
+lockdep = ["ax-libc/lockdep"]
+fs = ["ax-libc/fs"]
+ext4fs = ["ax-libc/ext4fs"]
+fatfs = ["ax-libc/fatfs"]
+net = ["ax-libc/net"]
+fd = ["ax-libc/fd"]
+pipe = ["ax-libc/pipe"]
+select = ["ax-libc/select"]
+poll = ["ax-libc/poll"]
+epoll = ["ax-libc/epoll"]

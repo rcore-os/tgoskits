@@ -109,7 +109,7 @@ cargo starry qemu --arch aarch64
 
 ### 3.1 编译 StarryOS 内核
 
-内核用 `--preset` 选择 Rust 静态板卡配方，位于 `scripts/axbuild/src/starry/config/presets/`。RK3588 用 `orangepi-5-plus`，SG2002 根据板子形态选一个：裸板用 `licheerv-nano-sg2002`，带 WiFi 的版本用 `licheerv-nano-sg2002-wifi`，AKA-00 车板用 `aka-00-sg2002`。保留在 `os/StarryOS/configs/board/` 下的是运行配置、设备树和 ITS，不再存放编译预设 TOML。
+内核用 `--preset` 选择 Rust 静态板卡配方，位于 `scripts/axbuild/src/starry/config/presets/`。RK3588 用 `orangepi-5-plus`，SG2002 根据板子形态选一个：裸板用 `licheerv-nano-sg2002`，带 WiFi 的版本用 `licheerv-nano-sg2002-wifi`，AKA-00 车板用 `aka-00-sg2002`。保留在 `platforms/examples/axplat-dyn/starryos/configs/board/` 下的是运行配置、设备树和 ITS，不再存放编译预设 TOML。
 
 ```bash
 # 先写入板卡配置（会持久化一份到 tmp/axbuild 下）
@@ -130,7 +130,7 @@ docker run --rm -v "$PWD":/work -w /work \
   'cargo xtask starry build --preset aka-00-sg2002'
 ```
 
-SG2002 的产物在 `target/riscv64gc-unknown-none-elf/release/starryos.uimg`，另外还需要一份设备树。设备树由运行配置里的 `dtb_file` 指定：车板的 `aka-00-sg2002-board.toml` 和 `aka-00-sg2002-uboot.toml` 都指向 `os/StarryOS/configs/board/aka-00-sg2002.dtb`，荔枝派的两份指向同目录下的 `licheerv-nano-sg2002.dtb`。编译预设不提供 `dtb_file`，不要根据预设名称猜同名设备树。三份 SG2002 预设都带 `ax-driver/serial` 和 `ax-driver/cv181x-sdhci`；`ax-driver/aic8800-wifi` 在 `licheerv-nano-sg2002-wifi` 和 `aka-00-sg2002` 中；摄像头所需的 `starry-kernel/sg2002-cvi-usb-camera` 和 `ax-driver/sg2002-dwc2` 只有 `aka-00-sg2002` 带。这份指南里的推理和遥控都要用摄像头，所以车板一律选择 `--preset aka-00-sg2002`；对应 ITS 由配方显式关联。
+SG2002 的产物在 `target/riscv64gc-unknown-none-elf/release/starryos.uimg`，另外还需要一份设备树。设备树由运行配置里的 `dtb_file` 指定：车板的 `aka-00-sg2002-board.toml` 和 `aka-00-sg2002-uboot.toml` 都指向 `platforms/examples/axplat-dyn/starryos/configs/board/aka-00-sg2002.dtb`，荔枝派的两份指向同目录下的 `licheerv-nano-sg2002.dtb`。编译预设不提供 `dtb_file`，不要根据预设名称猜同名设备树。三份 SG2002 预设都带 `ax-driver/serial` 和 `ax-driver/cv181x-sdhci`；`ax-driver/aic8800-wifi` 在 `licheerv-nano-sg2002-wifi` 和 `aka-00-sg2002` 中；摄像头所需的 `starryos/sg2002-cvi-usb-camera` 和 `ax-driver/sg2002-dwc2` 只有 `aka-00-sg2002` 带。这份指南里的推理和遥控都要用摄像头，所以车板一律选择 `--preset aka-00-sg2002`；对应 ITS 由配方显式关联。
 
 SG2002 的产物编译完必须校验一次加载地址：
 
@@ -289,14 +289,14 @@ docker run --rm -v "$PWD":/workspace -w /workspace ubuntu:22.04 bash -c '
 
 ```bash
 scp target/aarch64-unknown-none-softfloat/release/starryos-legacy.uimg \
-    os/StarryOS/configs/board/orangepi-5-plus.dtb ubuntu@<板子IP>:/tmp/
+    platforms/examples/axplat-dyn/starryos/configs/board/orangepi-5-plus.dtb ubuntu@<板子IP>:/tmp/
 
 ssh ubuntu@<板子IP> 'sudo mkdir -p /boot/starry && \
   sudo mv /tmp/starryos-legacy.uimg /tmp/orangepi-5-plus.dtb /boot/starry/ && \
   sync && ls -l /boot/starry/'
 ```
 
-`sync` 不能省，理由见 4.1 第一条；换内核之前把 `/boot/starry/` 里旧的那份改名留一份，对应 4.1 第三条。设备树用的是仓库里 `os/StarryOS/configs/board/orangepi-5-plus.dtb` 这一份，它同时也是 `orangepi-5-plus-uboot.toml` 里 `dtb_file` 指向的文件，两份不要混。
+`sync` 不能省，理由见 4.1 第一条；换内核之前把 `/boot/starry/` 里旧的那份改名留一份，对应 4.1 第三条。设备树用的是仓库里 `platforms/examples/axplat-dyn/starryos/configs/board/orangepi-5-plus.dtb` 这一份，它同时也是 `orangepi-5-plus-uboot.toml` 里 `dtb_file` 指向的文件，两份不要混。
 
 这里的 ext4 写入是板子上运行着的 Linux 在写自己的 rootfs，和 4.3 里"开发机不碰 ext4 分区"不矛盾：那一条说的是开发机直接往卡上的 ext4 分区里塞文件，两者不是同一回事。
 
@@ -306,7 +306,7 @@ ssh ubuntu@<板子IP> 'sudo mkdir -p /boot/starry && \
 
 SG2002 的卡上分两个区：第一个区是 FAT，放 `fip.bin`、设备树和内核；第二个区是 ext4，放 rootfs。
 
-这两个区之间有一条写入界线：**第一个 FAT 分区可以由开发机直接写，第二个 ext4 分区不行。** 仓库在自编译 rootfs 的实践中记过这件事，出处是 `os/StarryOS/docs/starryos-self-compilation.md`：在宿主机侧挂载并写入 rootfs 之后，`rsext4` 会读不回来，表现为 `Block num already free!` 或 `Input/output error`。那份记录给出的操作结论是 ext4 的写入尽量交给运行中的 StarryOS，宿主机只负责用 `mkfs.ext4` 建空文件系统，把宿主机侧的修改压到最少。
+这两个区之间有一条写入界线：**第一个 FAT 分区可以由开发机直接写，第二个 ext4 分区不行。** 仓库在自编译 rootfs 的实践中记过这件事，出处是 `kernels/starryos/docs/starryos-self-compilation.md`：在宿主机侧挂载并写入 rootfs 之后，`rsext4` 会读不回来，表现为 `Block num already free!` 或 `Input/output error`。那份记录给出的操作结论是 ext4 的写入尽量交给运行中的 StarryOS，宿主机只负责用 `mkfs.ext4` 建空文件系统，把宿主机侧的修改压到最少。
 
 那份记录后来在「根因分析（2026-05-25 更新）」里修正过归因：`rsext4` 本身不是根因，实际原因是宿主机侧的写法——`debugfs -w` 写裸块时不计算 `metadata_csum` 的校验和、`debugfs -w` 写出的目录项不可靠，以及反复 mount/unmount/e2fsck 累积损坏。归因变了，操作结论没变：宿主机侧的 ext4 写入越少越好。
 
@@ -350,11 +350,11 @@ xz -dc sd_licheervnano_with_AKA00_v0_5.img.xz | sudo dd of=/dev/sdX bs=4M conv=f
 
 ```bash
 cp target/riscv64gc-unknown-none-elf/release/starryos.uimg \
-   os/StarryOS/configs/board/aka-00-sg2002.dtb /Volumes/<第一个分区>/
+   platforms/examples/axplat-dyn/starryos/configs/board/aka-00-sg2002.dtb /Volumes/<第一个分区>/
 sync    # 写完先把数据落到盘上，再弹出
 ```
 
-挂载点按平台替换：macOS 上是 `/Volumes/` 下的那个卷，Linux 上是 `mount` 里看到的那个挂载点。内核产物在 `target/riscv64gc-unknown-none-elf/release/` 下，编译出来的名字就是 `starryos.uimg`，和 3.1 里 `mkimage -l` 用的是同一个文件；设备树（`aka-00-sg2002.dtb`）在 `os/StarryOS/configs/board/` 下，`aka-00-sg2002-uboot.toml` 里的 `dtb_file` 指的就是它。换内核之前先把分区里那份旧的改名留一份备份，对应 4.1 第三条；FAT 分区结构简单，这一步在开发机上做没有问题。
+挂载点按平台替换：macOS 上是 `/Volumes/` 下的那个卷，Linux 上是 `mount` 里看到的那个挂载点。内核产物在 `target/riscv64gc-unknown-none-elf/release/` 下，编译出来的名字就是 `starryos.uimg`，和 3.1 里 `mkimage -l` 用的是同一个文件；设备树（`aka-00-sg2002.dtb`）在 `platforms/examples/axplat-dyn/starryos/configs/board/` 下，`aka-00-sg2002-uboot.toml` 里的 `dtb_file` 指的就是它。换内核之前先把分区里那份旧的改名留一份备份，对应 4.1 第三条；FAT 分区结构简单，这一步在开发机上做没有问题。
 
 第三步，上电并从第一个分区引导，命令见 5.2。
 
@@ -397,12 +397,12 @@ stat -f %z fip.bin && shasum fip.bin
 
 ```bash
 cargo starry board \
-  --board-config os/StarryOS/configs/board/aka-00-sg2002-board.toml \
+  --board-config platforms/examples/axplat-dyn/starryos/configs/board/aka-00-sg2002-board.toml \
   --server "${OSTOOL_SERVER:?set OSTOOL_SERVER}" \
   --port "${OSTOOL_PORT:?set OSTOOL_PORT}"
 ```
 
-车板用 `aka-00-sg2002-board.toml`，荔枝派 Nano 把 `--board-config` 换成 `os/StarryOS/configs/board/licheerv-nano-sg2002-board.toml`。板级测试的写法是 `cargo starry test board --board aka-00-sg2002`，荔枝派对应 `--board licheerv-nano-sg2002`，配置分别在 `test-suit/starryos/board/aka-00-sg2002` 和 `test-suit/starryos/board/licheerv-nano-sg2002` 下。两份板卡的 `shell_prefix` 都是 `root@starry:`，和 5.2 里的提示符一致。
+车板用 `aka-00-sg2002-board.toml`，荔枝派 Nano 把 `--board-config` 换成 `platforms/examples/axplat-dyn/starryos/configs/board/licheerv-nano-sg2002-board.toml`。板级测试的写法是 `cargo starry test board --board aka-00-sg2002`，荔枝派对应 `--board licheerv-nano-sg2002`，配置分别在 `test-suit/starryos/board/aka-00-sg2002` 和 `test-suit/starryos/board/licheerv-nano-sg2002` 下。两份板卡的 `shell_prefix` 都是 `root@starry:`，和 5.2 里的提示符一致。
 
 和 6.3 里 `cargo xtask starry app board -t benchmark/aka00-tennis-yolo -b AKA-00-SG2002` 那条应用级测试是两回事：这里跑的是内核启动验证，那里跑的是用户程序。
 
@@ -464,11 +464,11 @@ bootm    0x82200000 - 0x83000000
 bootm 0x82200000 - $fdtcontroladdr
 ```
 
-两条路径里的设备树文件名要和手上这块板对应，车板是 `aka-00-sg2002.dtb`，荔枝派 Nano 是 `licheerv-nano-sg2002.dtb`，都在 `os/StarryOS/configs/board/` 下。
+两条路径里的设备树文件名要和手上这块板对应，车板是 `aka-00-sg2002.dtb`，荔枝派 Nano 是 `licheerv-nano-sg2002.dtb`，都在 `platforms/examples/axplat-dyn/starryos/configs/board/` 下。
 
 这块板子没有保存环境变量的地方，所以**每次重启都要重新敲这几条命令**。"重启之后又回到旧系统了"不是故障，是这条默认链路本身的行为。
 
-使用项目准备的 Starry 磁盘根时，启动成功的标志是串口出现 shell 提示符 `root@starry:~#`；`/etc/profile.d/starry.sh` 设置了 `PS1`。板级测试匹配其前缀 `root@starry:`，车板的 `os/StarryOS/configs/board/aka-00-sg2002-board.toml` 里的 `shell_prefix` 也是这个前缀。自定义磁盘根或内存根可以使用不同的 shell 配置，不能据此推断启动失败。
+使用项目准备的 Starry 磁盘根时，启动成功的标志是串口出现 shell 提示符 `root@starry:~#`；`/etc/profile.d/starry.sh` 设置了 `PS1`。板级测试匹配其前缀 `root@starry:`，车板的 `platforms/examples/axplat-dyn/starryos/configs/board/aka-00-sg2002-board.toml` 里的 `shell_prefix` 也是这个前缀。自定义磁盘根或内存根可以使用不同的 shell 配置，不能据此推断启动失败。
 
 ### 5.3 登录、配网与传文件
 
@@ -751,7 +751,7 @@ SG2002 上则要关注摄像头采集帧率和每帧的分段耗时，`akars` �
 
 ### 9.2 实机上的坑
 
-**底盘和机械臂那两路串口在 StarryOS 下没有设备节点。** 这块板的内核设备树（`os/StarryOS/configs/board/orangepi-5-plus.dtb`）里九条 uart 只有 `uart9` 是 `okay`，其余全是 `disabled`，连控制台走的那一条也是——控制台是内核按 bootargs 里的 `console=` 单独初始化的，不经过设备树枚举。驱动枚举会跳过 `disabled` 的节点（`drivers/rdrive/tests/fdt_probe.rs` 里有测试钉住这个行为），所以按 1.3 记下的那两路串口在 StarryOS 里打不开。想在 StarryOS 下真正驱动车轮和机械臂，要先把这两个节点在设备树里打开，那涉及 pinctrl 和时钟，属于仓库改动；在那之前，动作部分在 Linux 侧验证，StarryOS 侧先跑推理那一段。
+**底盘和机械臂那两路串口在 StarryOS 下没有设备节点。** 这块板的内核设备树（`platforms/examples/axplat-dyn/starryos/configs/board/orangepi-5-plus.dtb`）里九条 uart 只有 `uart9` 是 `okay`，其余全是 `disabled`，连控制台走的那一条也是——控制台是内核按 bootargs 里的 `console=` 单独初始化的，不经过设备树枚举。驱动枚举会跳过 `disabled` 的节点（`drivers/rdrive/tests/fdt_probe.rs` 里有测试钉住这个行为），所以按 1.3 记下的那两路串口在 StarryOS 里打不开。想在 StarryOS 下真正驱动车轮和机械臂，要先把这两个节点在设备树里打开，那涉及 pinctrl 和时钟，属于仓库改动；在那之前，动作部分在 Linux 侧验证，StarryOS 侧先跑推理那一段。
 
 **StarryOS 下板载网卡不稳。** 运行中会打印 `realtek-rtl8125: transmit failed: Again`，SSH 会话会断。跑耗时较长的命令时把结果从串口读，不要指望 SSH 撑到结束。
 

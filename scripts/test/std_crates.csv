@@ -1,6 +1,8 @@
 package
 ax-net
-ax-hal
+ax-plat
+ax-irq
+ax-time
 ax-alloc
 ax-memory-addr
 ax-percpu
@@ -95,7 +97,7 @@ media-uvc
 sg2002-tpu
 sg200x-jpu
 intel-itco-watchdog
-starry-kernel
+starryos
 starry-signal
 starry-vm
 axbuild

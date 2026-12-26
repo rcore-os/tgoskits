@@ -23,7 +23,7 @@ flowchart TD
 未传 `--qemu-config` 时，默认路径为：
 
 ```text
-os/arceos/configs/qemu/qemu-<arch>.toml
+platforms/examples/axplat-dyn/arceos/configs/qemu/qemu-<arch>.toml
 ```
 
 典型配置明确给出：

@@ -1,0 +1,26 @@
+//! Hardware contracts consumed by TGOSKits kernels and implemented by platforms.
+
+#![no_std]
+#![cfg_attr(docsrs, feature(doc_cfg))]
+#![doc = include_str!("../README.md")]
+
+extern crate alloc;
+#[cfg(feature = "host-test")]
+extern crate self as ax_plat;
+#[cfg(feature = "host-test")]
+mod host;
+
+pub mod arch;
+pub mod boot;
+pub mod console;
+pub mod cpu;
+pub mod init;
+pub mod irq;
+pub mod mem;
+pub mod platform;
+pub mod power;
+pub mod time;
+
+pub use trait_ffi::{
+    def_extern_trait, impl_extern_trait, impl_extern_trait as impl_plat_interface,
+};

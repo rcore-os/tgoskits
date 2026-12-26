@@ -1,6 +1,6 @@
 //! Source contracts for TLS setup that runs before ordinary task execution.
 
-const AXHAL_TLS: &str = include_str!("../../../os/arceos/modules/axhal/src/tls.rs");
+const AXHAL_TLS: &str = include_str!("../../../components/ax-runtime/src/tls.rs");
 const LOONGARCH_BOOT: &str = include_str!("../src/arch/loongarch64/mod.rs");
 
 fn function_body<'source>(source: &'source str, signature: &str) -> &'source str {

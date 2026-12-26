@@ -1,7 +1,7 @@
 # Venus face on the portable GPU stack (`card0`)
 
 > 实现状态：本设计最初对应旧 `card0`。同步 Venus 主线后，设备相关实现已迁至
-> `os/arceos/modules/axdrm/src/backend/{virtgpu,host_blob,gem}.rs`，公共同步与映射分别
+> `kernels/arceos/modules/axdrm/src/backend/{virtgpu,host_blob,gem}.rs`，公共同步与映射分别
 > 归共享 DRM 核心和 Starry 文件/VMA 适配。旧路径不再并存；当前所有权契约见
 > [Starry DRM 兼容层](shared-drm.md)。下文的旧文件定位作为原始设计背景保留。
 
@@ -46,7 +46,7 @@ submission crosses; each box names the module that owns that stage.
 ```mermaid
 flowchart TD
     mesa["Mesa venus ICD (DRM ioctls)"] --> card0
-    subgraph kernel ["os/StarryOS/kernel/src/pseudofs/dev"]
+    subgraph kernel ["kernels/starryos/kernel/src/pseudofs/dev"]
         card0["card0.rs — GEM/KMS/lifecycle, BAR slots, blob mmap routing"]
         virtgpu["card0/virtgpu.rs — VIRTGPU_* handlers, venus branch"]
         syncobj["card0/syncobj.rs — syncobj family + retire pump"]
@@ -60,7 +60,7 @@ flowchart TD
         dev --> ctrl --> wire
     end
     kernel -- "axgpu::with_gpu → GpuDevice::virgl() → &mut dyn VirglOps" --> rdifimpl
-    rdifimpl -- "MAIN_GPU, wait-queue outside lock (os/arceos/modules/axgpu)" --> host["virtio device / host renderer"]
+    rdifimpl -- "MAIN_GPU, wait-queue outside lock (kernels/arceos/modules/axgpu)" --> host["virtio device / host renderer"]
 ```
 
 ### 2.1 Driver crate
@@ -84,7 +84,7 @@ host `map_info` cache bits), `unmap_blob`, `attach_hostmem` and
 
 `drivers/interface/rdif-gpu/src/lib.rs` defines the `VirglOps` trait and
 `HostMemoryRegion`; every venus addition is a default method, so
-out-of-tree implementors keep compiling. `os/arceos/modules/axgpu`
+out-of-tree implementors keep compiling. `kernels/arceos/modules/axgpu`
 publishes the one registered device behind `MAIN_GPU` (`with_gpu`,
 `wait_gpu_condition` + `GPU_WAIT_QUEUE` for sleeps outside the device
 lock, `service_irq_work`). `drivers/ax-driver/src/pci/mod.rs::
@@ -95,7 +95,7 @@ before registration, so plain 2D devices degrade to "no mappable blobs".
 
 ### 2.3 Kernel card0
 
-`os/StarryOS/kernel/src/pseudofs/dev/card0.rs` (+ `card0/`) implements
+`kernels/starryos/kernel/src/pseudofs/dev/card0.rs` (+ `card0/`) implements
 per-fd GEM handles, KMS and lifecycle. `GpuResource` carries
 `mapped_blob: Option<MappedBlobBar>`; PRIME exports wrap the same `Arc`
 (`HostResourceDmaBuf`) and same-device imports alias it under

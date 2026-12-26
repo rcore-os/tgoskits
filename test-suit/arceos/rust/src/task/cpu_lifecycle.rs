@@ -16,7 +16,7 @@ use std::{
 
 pub fn run() -> crate::TestResult {
     assert!(
-        ax_hal::cpu_num() >= 3,
+        ax_percpu::cpu_num() >= 3,
         "CPU lifecycle requires at least three CPUs"
     );
     let _reaper_affinity = isolate_reaper_from_offline_targets();
@@ -54,7 +54,7 @@ impl Drop for ReaperMigrationCallback {
         while !self.0.release.load(Ordering::Acquire) {
             self.0
                 .observed_cpu
-                .store(ax_hal::percpu::this_cpu_id(), Ordering::Release);
+                .store(ax_percpu::this_cpu_id(), Ordering::Release);
             if started.elapsed() >= Duration::from_secs(3) {
                 // Report through the probe instead of panicking inside the
                 // production reaper while it owns execution reclamation.
@@ -78,7 +78,7 @@ fn isolate_reaper_from_offline_targets() -> ReaperAffinity {
         original: reaper.affinity().unwrap(),
         thread: reaper,
     };
-    let mut target = CpuSet::empty(ax_hal::cpu_num());
+    let mut target = CpuSet::empty(ax_percpu::cpu_num());
     target.insert(CpuId::new(1));
     saved.thread.set_affinity_and_wait(target).unwrap();
     let probe = Arc::new(ReaperMigrationProbe {
@@ -100,7 +100,7 @@ fn isolate_reaper_from_offline_targets() -> ReaperAffinity {
     // Execution reclamation and join do not park the background service. Linux
     // CPU hotplug moves workers before sched_cpu_wait_empty(); this final-owner
     // probe likewise needs a persistent exclusion, not a transient idle sample.
-    let mut housekeeping = CpuSet::empty(ax_hal::cpu_num());
+    let mut housekeeping = CpuSet::empty(ax_percpu::cpu_num());
     housekeeping.insert(CpuId::new(0));
     saved.thread.set_affinity_and_wait(housekeeping).unwrap();
     wait_for_reaper_cpu(&probe, 0);
@@ -144,10 +144,10 @@ fn idle_polling_ends_before_task_execution() {
         .unwrap()
         .affinity()
         .unwrap();
-    let mut coordinator = CpuSet::empty(ax_hal::cpu_num());
+    let mut coordinator = CpuSet::empty(ax_percpu::cpu_num());
     coordinator.insert(CpuId::new(0));
     current::set_current_thread_affinity(coordinator).unwrap();
-    let mut target = CpuSet::empty(ax_hal::cpu_num());
+    let mut target = CpuSet::empty(ax_percpu::cpu_num());
     target.insert(CpuId::new(1));
     let wakee = ax_runtime::thread::builder("idle-polling-wake".into())
         .affinity(target)
@@ -213,10 +213,10 @@ fn idle_cpu_reservation_round_trip() {
         .unwrap()
         .affinity()
         .unwrap();
-    let mut coordinator = CpuSet::empty(ax_hal::cpu_num());
+    let mut coordinator = CpuSet::empty(ax_percpu::cpu_num());
     coordinator.insert(CpuId::new(0));
     current::set_current_thread_affinity(coordinator).unwrap();
-    let mut target = CpuSet::empty(ax_hal::cpu_num());
+    let mut target = CpuSet::empty(ax_percpu::cpu_num());
     target.insert(CpuId::new(1));
     offline_waits_for_owner_publication(&target);
     for activate in [false, true] {
@@ -248,7 +248,7 @@ fn idle_cpu_reservation_round_trip() {
         let resumed = ax_runtime::thread::builder("after-reonline".into())
             .affinity(target.clone())
             .spawn(|| {
-                assert_eq!(ax_hal::percpu::this_cpu_id(), 1);
+                assert_eq!(ax_percpu::this_cpu_id(), 1);
                 thread::sleep(Duration::from_millis(2));
             })
             .unwrap();
@@ -293,7 +293,7 @@ fn offline_does_not_lock_global_mm() {
     let release = Arc::new(AtomicBool::new(false));
     let holder_ready = Arc::clone(&held);
     let holder_release = Arc::clone(&release);
-    let mut affinity = CpuSet::empty(ax_hal::cpu_num());
+    let mut affinity = CpuSet::empty(ax_percpu::cpu_num());
     affinity.insert(CpuId::new(2));
     let holder = ax_runtime::thread::builder("global-mm-lock-holder".into())
         .affinity(affinity)
@@ -417,14 +417,13 @@ fn offline_waits_for_owner_publication(target: &ax_task::sched::CpuSet) {
 
 #[cfg(target_arch = "aarch64")]
 fn dispatch_after_reonline() {
-    use ax_hal::irq::{
-        self, DeferredActivation, IrqAffinity, IrqRequest, IrqReturn, ThreadedRoute,
-    };
+    use ax_irq as irq;
+    use ax_irq::{DeferredActivation, IrqAffinity, IrqRequest, IrqReturn, ThreadedRoute};
     use ax_task::sched::{CpuId, CpuSet};
 
     // Start last: a live, pinned dispatcher itself vetoes CPU offline.
     ax_runtime::irq::start_threaded_irqs(|_| panic!("message has no active token")).unwrap();
-    let mut target = CpuSet::empty(ax_hal::cpu_num());
+    let mut target = CpuSet::empty(ax_percpu::cpu_num());
     target.insert(CpuId::new(1));
     ax_runtime::thread::creation_probe::request_idle_cpu_round_trip(1).unwrap();
     assert!(
@@ -437,7 +436,7 @@ fn dispatch_after_reonline() {
     // the same deferred queue used by the GIC top half.
     let id = irq::resolve_irq_source(irq::IrqSource::AcpiGsi(100)).unwrap();
     let request = IrqRequest::new(move |_| {
-        handler.store(ax_hal::percpu::this_cpu_id(), Ordering::Release);
+        handler.store(ax_percpu::this_cpu_id(), Ordering::Release);
         IrqReturn::Handled
     })
     .affinity(IrqAffinity::Fixed(irq::CpuId(1)));
@@ -484,20 +483,20 @@ fn exclusive_donor_keeps_its_lease() {
         .exclusive_permit(lease.permit().unwrap())
         .policy(policy)
         .spawn(move || {
-            assert_eq!(ax_hal::percpu::this_cpu_id(), 3);
+            assert_eq!(ax_percpu::this_cpu_id(), 3);
             // Finite waits park even while the remote owner is still running.
             let until = ax_std::os::arceos::api::time::ax_monotonic_time() + Duration::from_secs(5);
             let _guard = contested
                 .lock_until(MonotonicDeadline::from_duration(until))
                 .unwrap();
-            assert_eq!(ax_hal::percpu::this_cpu_id(), 3);
+            assert_eq!(ax_percpu::this_cpu_id(), 3);
         })
         .unwrap();
     wait_for(|| waiter.state() == ThreadState::Blocked);
     assert_eq!(owner.effective_policy(), policy);
     assert_eq!(owner.base_policy(), original);
     assert_eq!(owner.affinity().unwrap(), placement);
-    assert_eq!(ax_hal::percpu::this_cpu_id(), 0);
+    assert_eq!(ax_percpu::this_cpu_id(), 0);
     assert_eq!(lease.release(), Err(TaskError::ThreadBusy));
     drop(guard);
     assert_eq!(waiter.join().unwrap(), 0);

@@ -2,10 +2,7 @@
 
 use core::{alloc::Layout, ptr::NonNull};
 use std::os::arceos::{
-    api::{
-        mem::{ax_alloc, ax_dealloc},
-        modules::ax_runtime::kernel_mapping::{map_kernel_pages, unmap_kernel_range},
-    },
+    api::mem::{ax_alloc, ax_dealloc},
     sync::IrqSaveGuard,
 };
 
@@ -13,10 +10,9 @@ use ax_cpu::{
     PhysAddr, VirtAddr,
     paging::{ArchPagingMeta, DescriptorFlags, MappingFlags, PageTableEntry, Pte, TableMeta},
 };
-use ax_hal::{
-    mem::{virt_to_phys, virtual_address_space},
-    paging::PagingAllocator,
-};
+use ax_mm::paging::PagingAllocator;
+use ax_plat::mem::{virt_to_phys, virtual_address_space};
+use ax_runtime::kernel_mapping::{map_kernel_pages, unmap_kernel_range};
 use someboot::PageTableRef;
 
 const PAGE_SIZE: usize = 4096;
@@ -29,8 +25,13 @@ struct ExplicitFlush<const GLOBAL: bool>;
 impl<const GLOBAL: bool> TableMeta for ExplicitFlush<GLOBAL> {
     type P = TestEntry<GLOBAL>;
     const PAGE_SIZE: usize = ArchPagingMeta::PAGE_SIZE;
-    const LEVEL_BITS: &'static [usize] = ArchPagingMeta::LEVEL_BITS;
-    const MAX_BLOCK_LEVEL: usize = ArchPagingMeta::MAX_BLOCK_LEVEL;
+    fn level_bits() -> &'static [usize] {
+        ArchPagingMeta::level_bits()
+    }
+
+    fn max_block_level() -> usize {
+        ArchPagingMeta::max_block_level()
+    }
 
     fn flush(_address: Option<VirtAddr>) {}
 }

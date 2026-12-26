@@ -1,7 +1,6 @@
-use ax_std::os::arceos::{
-    modules::{ax_hal::cpu::interrupt::irqs_enabled, ax_runtime::emergency_console},
-    sync::{Mutex, RawSpinLock, RawSpinRwLock, RwSemaphore},
-};
+use ax_cpu::interrupt::irqs_enabled;
+use ax_runtime::emergency_console;
+use ax_std::os::arceos::sync::{Mutex, RawSpinLock, RawSpinRwLock, RwSemaphore};
 
 pub fn run() -> crate::TestResult {
     failed_attempts_preserve_the_owner();

@@ -18,7 +18,7 @@ cargo xtask ktest qemu
 cargo xtask ktest qemu --workspace --arch x86_64
 
 # StarryOS kernel
-cargo xtask ktest qemu -p starry-kernel --test axtest_kernel --arch x86_64
+cargo xtask ktest qemu -p starryos --test axtest_kernel --arch x86_64
 
 # Axvisor
 cargo xtask ktest qemu -p axvisor --test axtest --arch x86_64
@@ -40,8 +40,8 @@ axtest = []
 
 [dev-dependencies]
 axtest = { path = "<relative-path>/components/axtest/axtest" }
-ax-hal = { path = "<relative-path>/os/arceos/modules/axhal" }
-ax-std = { path = "<relative-path>/os/arceos/ulib/axstd" }
+ax-hal = { path = "<relative-path>/components/ax-plat" }
+ax-std = { path = "<relative-path>/compat/ax-std" }
 
 [[test]]
 name = "axtest"
@@ -290,7 +290,7 @@ The `ktest` command builds kernel/QEMU/board tests as Cargo `[[test]]` targets w
 It discovers workspace packages through a direct axtest dev-dependency, expands each selected test target into one QEMU run per supported architecture, and injects `--cfg axtest` via `CARGO_ENCODED_RUSTFLAGS`:
 
 ```bash
-cargo xtask ktest qemu -p starry-kernel --test axtest_kernel --arch x86_64
+cargo xtask ktest qemu -p starryos --test axtest_kernel --arch x86_64
 cargo xtask ktest qemu -p axvisor --test axtest --arch x86_64
 ```
 
@@ -313,13 +313,13 @@ QEMU's monitor interface.
 Pass `--coverage` to `ktest qemu`:
 
 ```bash
-cargo xtask ktest qemu -p starry-kernel --test axtest_kernel --arch x86_64 --coverage
+cargo xtask ktest qemu -p starryos --test axtest_kernel --arch x86_64 --coverage
 ```
 
 Pass `--out-fmt html` together with `--coverage` to generate an HTML report automatically:
 
 ```bash
-cargo xtask ktest qemu -p starry-kernel --test axtest_kernel --arch x86_64 --coverage --out-fmt html
+cargo xtask ktest qemu -p starryos --test axtest_kernel --arch x86_64 --coverage --out-fmt html
 ```
 
 The build tool will automatically:

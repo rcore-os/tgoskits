@@ -22,9 +22,9 @@ TGOSKits 的边界不是单一操作系统发行版，而是系统软件组件�
 
 | 系统                     | 定位                              | 系统源码         | 应用与场景        | 系统测试                |
 | ------------------------ | --------------------------------- | ---------------- | ----------------- | ----------------------- |
-| [ArceOS](./arceos.md)     | 可组合的模块化操作系统            | `os/arceos/`   | `apps/arceos/`  | `test-suit/arceos/`   |
-| [StarryOS](./starryos.md) | 面向 Linux 应用兼容的多进程系统   | `os/StarryOS/` | `apps/starry/`  | `test-suit/starryos/` |
-| [Axvisor](./axvisor.md)   | 支持多 Guest 的 Type-I Hypervisor | `os/axvisor/`  | `apps/axvisor/` | `test-suit/axvisor/`  |
+| [ArceOS](./arceos.md)     | 可组合的模块化操作系统            | `kernels/arceos/`   | `apps/arceos/`  | `test-suit/arceos/`   |
+| [StarryOS](./starryos.md) | 面向 Linux 应用兼容的多进程系统   | `kernels/starryos/` | `apps/starry/`  | `test-suit/starryos/` |
+| [Axvisor](./axvisor.md)   | 支持多 Guest 的 Type-I Hypervisor | `kernels/axvisor/`  | `apps/axvisor/` | `test-suit/axvisor/`  |
 
 ### 1.2 工作区模型
 

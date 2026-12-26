@@ -21,7 +21,7 @@ features = [
 ]
 log = "Info"
 target = "aarch64-unknown-none-softfloat"
-vm_configs = ["os/axvisor/configs/vms/qemu/aarch64/linux-virtio-blk-fs.toml"]
+vm_configs = ["platforms/examples/axplat-dyn/axvisor/configs/vms/qemu/aarch64/linux-virtio-blk-fs.toml"]
 
 # Bind contract: the probe reaches the in-guest listener through QEMU hostfwd, so
 # the listener has to accept connections from the QEMU network.

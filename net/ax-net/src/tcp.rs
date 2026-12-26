@@ -1000,7 +1000,7 @@ impl Drop for TcpSocket {
         if should_orphan {
             // Keep the smoltcp socket alive after the user-facing handle is gone.
             let timestamp = smoltcp::time::Instant::from_micros_const(
-                (ax_hal::time::monotonic_time_nanos() / 1_000) as i64,
+                (ax_time::monotonic_time_nanos() / 1_000) as i64,
             );
             crate::orphan::add_orphan(self.handle, timestamp);
         } else {

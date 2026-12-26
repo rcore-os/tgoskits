@@ -3,7 +3,7 @@
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use ax_std::os::arceos::modules::ax_hal::irq as host_irq;
+use ax_irq as host_irq;
 
 pub(crate) type IrqContext = host_irq::IrqContext;
 pub(crate) type IrqError = host_irq::IrqError;

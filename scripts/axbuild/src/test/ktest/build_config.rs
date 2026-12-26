@@ -148,11 +148,7 @@ impl KtestBuildConfig {
                     qemu_config: None,
                     uboot_config: None,
                 };
-                arceos::build::load_cargo_config_with_default_features(
-                    &request,
-                    workspace,
-                    !no_default_features,
-                )
+                arceos::build::load_test_cargo_config(&request, workspace, !no_default_features)
             }
             OsConfig::Starry(_) => {
                 let request = self.starry_request(unit.package, unit.arch, unit.target)?;
@@ -218,7 +214,7 @@ impl KtestBuildConfig {
         )?;
         Ok(ResolvedAxvisorRequest {
             package: unit.package.to_string(),
-            axvisor_dir: workspace_root.join("os/axvisor"),
+            axvisor_dir: workspace_root.join("kernels/axvisor"),
             arch: unit.arch.to_string(),
             target: unit.target.to_string(),
             smp: None,

@@ -108,7 +108,7 @@ sidebar_label: "平台实现"
 | Axvisor | `target/aarch64-unknown-linux-musl/debug/axvisor` |
 | StarryOS | `target/aarch64-unknown-none-softfloat/debug/starryos` |
 
-Axvisor 的 `Build` 与 `Start` 任务都显式使用 `--preset qemu-aarch64`，QEMU 命令同时固定 `os/axvisor/configs/qemu/qemu-aarch64.toml`。该静态预设包含 `target = "aarch64-unknown-none-softfloat"` 与 `vm_configs = []`，显式选择也会切断旧快照，因此调试入口不会继承 x86_64 target 或旧设备配置。
+Axvisor 的 `Build` 与 `Start` 任务都显式使用 `--preset qemu-aarch64`，QEMU 命令同时固定 `platforms/examples/axplat-dyn/axvisor/configs/qemu/qemu-aarch64.toml`。该静态预设包含 `target = "aarch64-unknown-none-softfloat"` 与 `vm_configs = []`，显式选择也会切断旧快照，因此调试入口不会继承 x86_64 target 或旧设备配置。
 
 随后通过：
 
@@ -142,11 +142,11 @@ Axvisor 的 `Build` 与 `Start` 任务都显式使用 `--preset qemu-aarch64`，
 | 配置 | 断点策略 | 典型命中位置 |
 |------|---------|-------------|
 | ArceOS Main | 单个软件断点 + `continue` | `apps/arceos/helloworld/src/main.rs` |
-| ArceOS Boot | 多个符号/行号断点（不自动 continue） | `ax_plat::call_main`、`os/arceos/modules/axruntime/src/lib.rs`、`apps/arceos/helloworld/src/main.rs` |
-| Axvisor Main | 单个软件断点 + `continue` | `os/axvisor/src/main.rs` |
-| Axvisor Boot | 多个行号断点（不自动 continue） | `platforms/axplat-dyn/src/boot.rs`、`os/axvisor/src/main.rs` |
-| StarryOS Main | **单个硬件断点** + `continue` | `os/StarryOS/starryos/src/main.rs` |
-| StarryOS Boot | 混合符号/行号断点（不自动 continue） | `ax_plat::call_main`、`os/arceos/modules/axruntime/src/lib.rs`、`starry_kernel::entry::init`、`os/StarryOS/starryos/src/main.rs` |
+| ArceOS Boot | 多个符号/行号断点（不自动 continue） | `ax_plat::call_main`、`components/ax-runtime/src/lib.rs`、`apps/arceos/helloworld/src/main.rs` |
+| Axvisor Main | 单个软件断点与 `continue` | `axvisor::run::run` |
+| Axvisor Boot | 多个软件断点，手动继续 | `axplat_dyn::boot::start_primary`、`axvisor::run::run` |
+| StarryOS Main | **单个硬件断点** + `continue` | `platforms/examples/axplat-dyn/starryos/src/main.rs` |
+| StarryOS Boot | 混合符号/行号断点（不自动 continue） | `ax_plat::call_main`、`components/ax-runtime/src/lib.rs`、`starryos::entry::init`、`platforms/examples/axplat-dyn/starryos/src/main.rs` |
 
 #### StarryOS 硬件断点
 
@@ -301,7 +301,7 @@ StarryOS Main 与 Boot 对 `#[unsafe(no_mangle)] extern "C" fn main()` 入口使
 
 ```json
 "env": {
-  "TGOS_DEBUG_COMMAND": "cargo xtask axvisor qemu --debug --preset qemu-aarch64 --qemu-config os/axvisor/configs/qemu/qemu-aarch64.toml",
+  "TGOS_DEBUG_COMMAND": "cargo xtask axvisor qemu --debug --preset qemu-aarch64 --qemu-config platforms/examples/axplat-dyn/axvisor/configs/qemu/qemu-aarch64.toml",
   "TGOS_DEBUG_PORT": "1234",
   "TGOS_DEBUG_SESSION": "axvisor",
   "TGOS_DEBUG_STATE_DIR": "${workspaceFolder}/target/qemu-debug"

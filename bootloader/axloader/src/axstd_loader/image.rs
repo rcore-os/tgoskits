@@ -2,8 +2,8 @@
 use alloc::string::ToString;
 use core::ptr::NonNull;
 
-use ax_std::os::arceos::api::modules::ax_hal::boot::boot_resources::{Allocation, allocate};
 use axloader::{boot_job::operation_error, efi_image, elf::ElfImage};
+use axplat_dyn::boot_resources::{Allocation, allocate};
 use httpboot_protocol::DeviceOperationError;
 use someboot::boot_resources::ResourceId;
 

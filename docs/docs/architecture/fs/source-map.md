@@ -102,15 +102,15 @@ ArceOS 提供页、DMA、IRQ、任务和时间 provider，StarryOS 提供 file d
 | --- | --- |
 | `fs/ax-fs-ng/src/os/` | 保存 page 与 entropy provider，转发块层能力并启动文件缓存工作者 |
 | `fs/ax-block/src/os/` | 定义并保存唯一的 DMA、IRQ、task、time provider 和同步能力 |
-| `os/arceos/modules/axruntime/src/fs/block.rs` | 用 `ax-alloc`、`ax-hal`、`ax-task`、`axklib::dma` 实现 capability；收集 rdif 设备 |
-| `os/arceos/modules/axruntime/src/fs/mod.rs` | 按 `fs` feature 调用初始化和 SMP online |
-| `os/arceos/api/arceos_api/` | ArceOS API facade |
-| `os/arceos/api/arceos_posix_api/` | POSIX fd 和文件 API 适配 |
-| `os/arceos/ulib/axstd/src/fs/` | Rust `std::fs` 风格用户接口 |
-| `os/StarryOS/kernel/src/file/` | Linux file-like 对象与 VFS file adapter |
-| `os/StarryOS/kernel/src/syscall/fs/` | open/mount/stat/io/xattr/lock/event 等 Linux ABI |
-| `os/StarryOS/kernel/src/pseudofs/` | tmpfs、procfs、sysfs、devfs、overlay、mqueue、cgroup 等节点实现 |
-| `os/StarryOS/kernel/src/mm/aspace/backend/file.rs` | file-backed mmap 与 `CachedFile` listener 协调 |
+| `components/ax-runtime/src/fs/block.rs` | 用 `ax-alloc`、`ax-hal`、`ax-task`、`axklib::dma` 实现 capability；收集 rdif 设备 |
+| `components/ax-runtime/src/fs/mod.rs` | 按 `fs` feature 调用初始化和 SMP online |
+| `compat/ax-api/` | ArceOS API facade |
+| `compat/ax-posix-api/` | POSIX fd 和文件 API 适配 |
+| `compat/ax-std/src/fs/` | Rust `std::fs` 风格用户接口 |
+| `kernels/starryos/kernel/src/file/` | Linux file-like 对象与 VFS file adapter |
+| `kernels/starryos/kernel/src/syscall/fs/` | open/mount/stat/io/xattr/lock/event 等 Linux ABI |
+| `kernels/starryos/kernel/src/pseudofs/` | tmpfs、procfs、sysfs、devfs、overlay、mqueue、cgroup 等节点实现 |
+| `kernels/starryos/kernel/src/mm/aspace/backend/file.rs` | file-backed mmap 与 `CachedFile` listener 协调 |
 
 ### 3.2 依赖方向
 

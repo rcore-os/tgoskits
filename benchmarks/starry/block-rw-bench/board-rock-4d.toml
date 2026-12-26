@@ -1,5 +1,5 @@
 board_type = "Rock-4D"
-dtb_file = "os/StarryOS/configs/board/rock-4d.dtb"
+dtb_file = "platforms/examples/axplat-dyn/starryos/configs/board/rock-4d.dtb"
 fail_regex = [
   '(?i)\bpanic(?:ked)?\b',
   '(?m)^ROCK4D_BLOCK_RW_BENCH_SESSION_FAILED\s*$',

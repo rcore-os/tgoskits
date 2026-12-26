@@ -30,7 +30,7 @@ IRQ binding 解析属于基础资源适配，不存在要求调用方额外启�
 
 ### 1.2 镜像与运行实例
 
-`os/arceos/modules/axruntime/src/registers.rs` 装载链接器注册项；`devices.rs` 在探测之后接管设备。相同镜像在不同 FDT 或 ACPI 环境中可以得到不同设备集合。
+`components/ax-runtime/src/registers.rs` 装载链接器注册项；`devices.rs` 在探测之后接管设备。相同镜像在不同 FDT 或 ACPI 环境中可以得到不同设备集合。
 
 ```mermaid
 flowchart LR
@@ -128,7 +128,7 @@ feature 选择依赖，注册模块选择实际 probe。硬件核心与绑定可
 
 ### 4.1 平台与领域入口
 
-`drivers/ax-driver/src/usb/dwc.rs` 绑定 Rockchip DWC3 资源，`drivers/usb/usb-host/src/backend/kmod/` 保存 USB 核心和后端；`drivers/serial/some-serial/` 保存串口实现，运行时位于 `os/arceos/modules/axruntime/src/serial/`。块接管位于 `drivers/ax-driver/src/block/binding.rs`，运行时与卷在 `fs/ax-fs-ng/`。
+`drivers/ax-driver/src/usb/dwc.rs` 绑定 Rockchip DWC3 资源，`drivers/usb/usb-host/src/backend/kmod/` 保存 USB 核心和后端；`drivers/serial/some-serial/` 保存串口实现，运行时位于 `components/ax-runtime/src/serial/`。块接管位于 `drivers/ax-driver/src/block/binding.rs`，运行时与卷在 `fs/ax-fs-ng/`。
 
 显示输入使用各自 `rdif` 能力与 ArceOS 包装，没有独立 runtime crate 也不表示缺少运行时职责。
 

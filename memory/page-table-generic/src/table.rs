@@ -711,7 +711,7 @@ pub struct PageTable<T: TableMeta, A: FrameAllocator> {
 impl<T: TableMeta, A: FrameAllocator> PageTable<T, A> {
     /// Number of significant low virtual-address bits represented by a PTE,
     /// including the page offset and all page-table index fields.
-    pub const VALID_BITS: usize = Frame::<T, A>::PT_VALID_BITS;
+    pub const VALID_BITS: usize = Frame::<T, A>::STATIC_VALID_BITS;
 
     /// 创建一个新的页表
     pub fn new(allocator: A) -> PagingResult<Self> {
@@ -778,7 +778,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTable<T, A> {
         }
         self.inner.retained_root_entries = Some(span);
 
-        let root_entry_size = Frame::<T, A>::level_size(Frame::<T, A>::PT_LEVEL);
+        let root_entry_size = Frame::<T, A>::level_size(Frame::<T, A>::table_levels());
         let first_entry_vaddr = start_vaddr.align_down(root_entry_size);
         for (entry_offset, index) in entries.enumerate() {
             let current = self.inner.root.as_slice()[index];
@@ -830,7 +830,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTable<T, A> {
         self.detached = true;
         self.inner
             .root
-            .detach_recursive(Frame::<T, A>::PT_LEVEL, &mut release);
+            .detach_recursive(Frame::<T, A>::table_levels(), &mut release);
     }
 
     /// Releases the owning table exactly once.  `PageTableRef` remains a
@@ -844,7 +844,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTable<T, A> {
         // caller has exclusive access to the page-table tree.
         self.inner
             .root
-            .deallocate_recursive(Frame::<T, A>::PT_LEVEL);
+            .deallocate_recursive(Frame::<T, A>::table_levels());
         self.detached = true;
     }
 
@@ -996,7 +996,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTable<T, A> {
             return Ok(());
         };
 
-        let root_level = Frame::<T, A>::PT_LEVEL;
+        let root_level = Frame::<T, A>::table_levels();
         let mut changed = false;
         for index in entries {
             changed |= self
@@ -1039,7 +1039,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTable<T, A> {
         let Some(entries) = Self::root_entry_range(start_vaddr, size)? else {
             return Ok(());
         };
-        let root_level = Frame::<T, A>::PT_LEVEL;
+        let root_level = Frame::<T, A>::table_levels();
 
         for index in entries.clone() {
             self.inner.root.dealloc_entry_recursive(index, root_level);
@@ -1083,7 +1083,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTable<T, A> {
             .as_usize()
             .checked_add(size)
             .ok_or_else(|| PagingError::address_overflow("root_entry_range"))?;
-        let root_level = Frame::<T, A>::PT_LEVEL;
+        let root_level = Frame::<T, A>::table_levels();
         let start_index = Frame::<T, A>::virt_to_index(start_vaddr, root_level);
         let end_index =
             Frame::<T, A>::virt_to_index(VirtAddr::from_usize(end_vaddr - 1), root_level) + 1;
@@ -1164,8 +1164,8 @@ where
                 "root_paddr",
                 &format_args!("{:#x}", self.root.paddr.as_usize()),
             )
-            .field("table_levels", &T::LEVEL_BITS.len())
-            .field("max_block_level", &T::MAX_BLOCK_LEVEL)
+            .field("table_levels", &T::level_bits().len())
+            .field("max_block_level", &T::max_block_level())
             .field("page_size", &format_args!("{:#x}", T::PAGE_SIZE))
             .finish()
     }
@@ -1265,7 +1265,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
                 "Page size is not represented by the page-table levels",
             ));
         };
-        if level > 1 && level > T::MAX_BLOCK_LEVEL {
+        if level > 1 && level > T::max_block_level() {
             return Err(PagingError::invalid_size(
                 "Page size exceeds the architecture's block-mapping level",
             ));
@@ -1470,7 +1470,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
         let range = leaf.vaddr..end.into();
         self.validate_owned_unmap_range(&range)?;
         self.root
-            .clear_occupied_leaf(leaf.vaddr, Frame::<T, A>::PT_LEVEL)?;
+            .clear_occupied_leaf(leaf.vaddr, Frame::<T, A>::table_levels())?;
         T::flush_leaf_batch(core::slice::from_ref(&leaf.vaddr));
         Ok((leaf.paddr, leaf.config, leaf.size))
     }
@@ -1525,7 +1525,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
     pub fn peek_huge_block(&self, vaddr: VirtAddr) -> Option<(PhysAddr, PteConfigOf<T>, usize)> {
         let (pte, level) = self
             .root
-            .find_occupied_leaf(vaddr, Frame::<T, A>::PT_LEVEL)
+            .find_occupied_leaf(vaddr, Frame::<T, A>::table_levels())
             .ok()?;
         let is_dir = level > 1;
         pte.huge(is_dir).then(|| {
@@ -1553,7 +1553,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
                 "Page size is not represented by the page-table levels",
             ));
         };
-        if target_level > 1 && target_level > T::MAX_BLOCK_LEVEL {
+        if target_level > 1 && target_level > T::max_block_level() {
             return Err(PagingError::invalid_size(
                 "Page size exceeds the architecture's block-mapping level",
             ));
@@ -1566,7 +1566,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
         Self::validate_address_width(vaddr, page_size, "plan_map_page")?;
 
         let mut parent = self.root.clone();
-        let mut level = Frame::<T, A>::PT_LEVEL;
+        let mut level = Frame::<T, A>::table_levels();
         loop {
             let index = Frame::<T, A>::virt_to_index(vaddr, level);
             let entry = parent.as_slice()[index];
@@ -1617,7 +1617,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
         }
 
         let mut parent = self.root.clone();
-        let mut level = Frame::<T, A>::PT_LEVEL;
+        let mut level = Frame::<T, A>::table_levels();
         while level > deposit.plan.attach_level {
             let index = Frame::<T, A>::virt_to_index(deposit.plan.vaddr, level);
             let entry = parent.as_slice()[index];
@@ -1680,7 +1680,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
         }
 
         let mut parent = self.root.clone();
-        let mut level = Frame::<T, A>::PT_LEVEL;
+        let mut level = Frame::<T, A>::table_levels();
         while level > deposit.plan.attach_level {
             let index = Frame::<T, A>::virt_to_index(deposit.plan.vaddr, level);
             let entry = parent.as_slice()[index];
@@ -1716,16 +1716,16 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
 
     /// Captures the exact occupied leaf covering `vaddr` without allocating.
     pub fn plan_unmap_page(&self, vaddr: VirtAddr) -> PagingResult<PageTableLeafPlan<T>> {
-        if T::STRICT_ADDRESS_WIDTH && !Self::is_addr_in_width(vaddr.as_usize()) {
+        if T::strict_address_width() && !Self::is_addr_in_width(vaddr.as_usize()) {
             return Err(PagingError::address_overflow("plan_unmap_page"));
         }
         let (pte, level) = self
             .root
-            .find_occupied_leaf(vaddr, Frame::<T, A>::PT_LEVEL)?;
+            .find_occupied_leaf(vaddr, Frame::<T, A>::table_levels())?;
         let page_size = Frame::<T, A>::level_size(level);
         let leaf_vaddr = vaddr.align_down(page_size);
         let mut parent = self.root.clone();
-        let mut current_level = Frame::<T, A>::PT_LEVEL;
+        let mut current_level = Frame::<T, A>::table_levels();
         while current_level > level {
             let index = Frame::<T, A>::virt_to_index(leaf_vaddr, current_level);
             let entry = parent.as_slice()[index];
@@ -1798,7 +1798,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
             return Err(stale());
         }
         let mut parent = self.root.clone();
-        let mut level = Frame::<T, A>::PT_LEVEL;
+        let mut level = Frame::<T, A>::table_levels();
         while level > plan.level {
             let index = Frame::<T, A>::virt_to_index(plan.vaddr, level);
             let entry = parent.as_slice()[index];
@@ -1829,7 +1829,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
             return Err(stale());
         }
         let mut parent = self.root.clone();
-        let mut level = Frame::<T, A>::PT_LEVEL;
+        let mut level = Frame::<T, A>::table_levels();
         while level > plan.target_level {
             let index = Frame::<T, A>::virt_to_index(plan.vaddr, level);
             let entry = parent.as_slice()[index];
@@ -2018,7 +2018,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
         let frame = deposit.table.frame();
         let (block_paddr, block_config, block_size) = match self.root.split_huge_page_recursive(
             deposit.block_vaddr,
-            Frame::<T, A>::PT_LEVEL,
+            Frame::<T, A>::table_levels(),
             frame,
             fill,
         ) {
@@ -2101,7 +2101,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
             installed.block_config,
             installed.block_size,
             installed.child_table_paddr,
-            Frame::<T, A>::PT_LEVEL,
+            Frame::<T, A>::table_levels(),
         )?;
         Ok(HugeSplitDeposit {
             table: ReservedTable {
@@ -2135,7 +2135,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
     pub fn protect_page(&mut self, vaddr: VirtAddr, config: PteConfigOf<T>) -> PagingResult<usize> {
         let (page_size, requires_bbm) =
             self.root
-                .protect_recursive(vaddr, config, Frame::<T, A>::PT_LEVEL)?;
+                .protect_recursive(vaddr, config, Frame::<T, A>::table_levels())?;
         if requires_bbm {
             T::complete_replaced_leaf(vaddr);
         } else {
@@ -2161,12 +2161,15 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
 
         // Linux splits only block mappings crossed by a protection boundary.
         // Interior blocks remain large mappings and can be updated as a unit.
-        self.root
-            .split_leaf_for_boundary(start_vaddr, start_vaddr, Frame::<T, A>::PT_LEVEL)?;
+        self.root.split_leaf_for_boundary(
+            start_vaddr,
+            start_vaddr,
+            Frame::<T, A>::table_levels(),
+        )?;
         self.root.split_leaf_for_boundary(
             VirtAddr::from_usize(end - 1),
             VirtAddr::from_usize(end),
-            Frame::<T, A>::PT_LEVEL,
+            Frame::<T, A>::table_levels(),
         )?;
 
         let mut vaddr = start_vaddr;
@@ -2210,7 +2213,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
     ) -> PagingResult<usize> {
         let (page_size, replaced) =
             self.root
-                .remap_recursive(vaddr, paddr, config, Frame::<T, A>::PT_LEVEL)?;
+                .remap_recursive(vaddr, paddr, config, Frame::<T, A>::table_levels())?;
         if replaced {
             T::complete_replaced_leaf(vaddr);
         } else {
@@ -2237,10 +2240,11 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
     /// page-table operations. Callers must not use a successful result as
     /// proof that the virtual address is currently accessible.
     pub fn query_occupied(&self, vaddr: VirtAddr) -> PagingResult<(T::P, usize)> {
-        if T::STRICT_ADDRESS_WIDTH && !Self::is_addr_in_width(vaddr.as_usize()) {
+        if T::strict_address_width() && !Self::is_addr_in_width(vaddr.as_usize()) {
             return Err(PagingError::address_overflow("query_occupied"));
         }
-        self.root.find_occupied_leaf(vaddr, Frame::<T, A>::PT_LEVEL)
+        self.root
+            .find_occupied_leaf(vaddr, Frame::<T, A>::table_levels())
     }
 
     /// Queries descriptor ownership, including a non-present leaf.
@@ -2303,7 +2307,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
         self.root.unmap_range_recursive(UnmapRecursiveConfig {
             start_vaddr,
             end_vaddr,
-            level: Frame::<T, A>::PT_LEVEL,
+            level: Frame::<T, A>::table_levels(),
             flush: true, // 默认刷新TLB确保一致性
             retained_root_entries: self
                 .retained_root_entries
@@ -2334,7 +2338,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
         self.root.unmap_range_recursive(UnmapRecursiveConfig {
             start_vaddr: config.start_vaddr,
             end_vaddr,
-            level: Frame::<T, A>::PT_LEVEL,
+            level: Frame::<T, A>::table_levels(),
             flush: config.flush,
             retained_root_entries: self
                 .retained_root_entries
@@ -2380,7 +2384,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
         &self,
         mut visit: impl FnMut(PhysAddr, usize) -> Result<(), E>,
     ) -> Result<(), E> {
-        visit(self.root.paddr, T::PAGE_SIZE * Frame::<T, A>::ROOT_FRAMES)?;
+        visit(self.root.paddr, T::PAGE_SIZE * Frame::<T, A>::root_frames())?;
         for info in self.walk_all(WalkConfig {
             start_vaddr: 0.into(),
             end_vaddr: usize::MAX.into(),
@@ -2446,7 +2450,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
 
     /// Returns the mapping size represented by one page-table level.
     pub fn mapping_size_for_level(&self, level: usize) -> Option<usize> {
-        (level != 0 && level <= T::LEVEL_BITS.len()).then(|| Frame::<T, A>::level_size(level))
+        (level != 0 && level <= T::level_bits().len()).then(|| Frame::<T, A>::level_size(level))
     }
 
     fn mapping_config(
@@ -2491,7 +2495,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
             start_vaddr: vaddr,
             start_paddr: paddr,
             end_vaddr: VirtAddr::from_usize(vaddr.as_usize() + size),
-            level: Frame::<T, A>::PT_LEVEL,
+            level: Frame::<T, A>::table_levels(),
             allow_huge,
             flush,
             pte_template: pte,
@@ -2503,7 +2507,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
         size: usize,
         operation: &'static str,
     ) -> PagingResult<()> {
-        if !T::STRICT_ADDRESS_WIDTH {
+        if !T::strict_address_width() {
             return Ok(());
         }
         let Some(end) = start_vaddr.as_usize().checked_add(size) else {
@@ -2524,14 +2528,14 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
     }
 
     /// Returns the number of page-table levels.
-    pub const fn table_levels() -> usize {
-        T::LEVEL_BITS.len()
+    pub fn table_levels() -> usize {
+        T::level_bits().len()
     }
 
     /// Returns the number of significant low virtual-address bits represented
     /// by a page-table entry.
-    pub const fn valid_bits() -> usize {
-        Frame::<T, A>::PT_VALID_BITS
+    pub fn valid_bits() -> usize {
+        Frame::<T, A>::valid_bits()
     }
 
     fn is_addr_in_width(addr: usize) -> bool {
@@ -2560,13 +2564,13 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
 
     /// Translates a virtual address and returns the matched PTE level.
     pub fn translate_with_level(&self, vaddr: VirtAddr) -> PagingResult<(PhysAddr, T::P, usize)> {
-        if T::STRICT_ADDRESS_WIDTH && !Self::is_addr_in_width(vaddr.as_usize()) {
+        if T::strict_address_width() && !Self::is_addr_in_width(vaddr.as_usize()) {
             return Err(PagingError::address_overflow("translate"));
         }
 
         let (pte, level) = self
             .root
-            .translate_recursive_with_level(vaddr, Frame::<T, A>::PT_LEVEL)?;
+            .translate_recursive_with_level(vaddr, Frame::<T, A>::table_levels())?;
 
         let is_huge = pte.huge(level > 1);
         let pte_paddr = pte.paddr(level > 1);
@@ -2635,7 +2639,7 @@ fn largest_page_size<T: TableMeta, A: FrameAllocator>(
     remaining: usize,
     max_leaf_size: Option<usize>,
 ) -> usize {
-    let max_level = Frame::<T, A>::PT_LEVEL.min(T::MAX_BLOCK_LEVEL);
+    let max_level = Frame::<T, A>::table_levels().min(T::max_block_level());
     for level in (2..=max_level).rev() {
         let page_size = Frame::<T, A>::level_size(level);
         if max_leaf_size.is_some_and(|max_leaf_size| page_size > max_leaf_size) {
@@ -2770,7 +2774,7 @@ fn collect_whole_leaves<T: TableMeta, A: FrameAllocator>(
         }
         let entry_end = entry_base.checked_add(level_size);
         if vacant || level == 1 || entry.huge(is_dir) {
-            if restoring && (!vacant || level > T::MAX_BLOCK_LEVEL.max(1)) {
+            if restoring && (!vacant || level > T::max_block_level().max(1)) {
                 return Err(PagingError::hierarchy_error(
                     "Withdrawn leaf slot is occupied or its directory is missing",
                 ));
@@ -2876,7 +2880,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
         let mut cursor = range.start_vaddr;
         if let Err(error) = collect_whole_leaves(
             &mut self.root,
-            Frame::<T, A>::PT_LEVEL,
+            Frame::<T, A>::table_levels(),
             range,
             range.end_vaddr,
             &mut cursor,
@@ -3100,7 +3104,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
         let mut cursor = revoked.vaddr;
         collect_whole_leaves(
             &mut self.root,
-            Frame::<T, A>::PT_LEVEL,
+            Frame::<T, A>::table_levels(),
             &range,
             range.end_vaddr,
             &mut cursor,

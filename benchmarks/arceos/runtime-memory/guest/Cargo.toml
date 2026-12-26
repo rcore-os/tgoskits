@@ -8,7 +8,9 @@ publish = false
 
 [features]
 default = ["arceos"]
-arceos = ["dep:ax-std", "ax-std/arceos"]
+arceos = ["dep:arceos", "dep:axplat-dyn", "dep:ax-std", "ax-std/arceos"]
 
 [dependencies]
+arceos = { workspace = true, optional = true, features = ["std-compat", "smp"] }
+axplat-dyn = { workspace = true, optional = true, features = ["tls", "smp", "fp-simd"] }
 ax-std = { workspace = true, optional = true, features = ["default"] }

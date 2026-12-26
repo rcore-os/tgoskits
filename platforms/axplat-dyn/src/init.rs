@@ -14,7 +14,7 @@ impl InitIf for InitIfImpl {
         somehal::timer::enable();
         // SAFETY: platform entry binds this CPU-local area before ax-runtime
         // calls init_early, and the scheduler and local IRQs are still offline.
-        unsafe { ax_plat::time::init_scheduler_clock(cpu_id) }
+        unsafe { ax_time::init_scheduler_clock(cpu_id) }
             .unwrap_or_else(|error| panic!("failed to initialize scheduler clock: {error}"));
     }
 
@@ -25,7 +25,7 @@ impl InitIf for InitIfImpl {
         somehal::timer::enable();
         // SAFETY: secondary early initialization precedes scheduler
         // publication and local IRQ enablement on this bound CPU.
-        unsafe { ax_plat::time::init_scheduler_clock(cpu_id) }
+        unsafe { ax_time::init_scheduler_clock(cpu_id) }
             .unwrap_or_else(|error| panic!("failed to initialize scheduler clock: {error}"));
     }
 

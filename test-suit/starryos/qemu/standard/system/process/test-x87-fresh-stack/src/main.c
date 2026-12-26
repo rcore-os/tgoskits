@@ -3,7 +3,7 @@
  * x87 register stack, not a "full" one.
  *
  * 回归背景 (为什么写这个测例):
- *   components/axcpu x86_64 ExtendedState::default() 此前把 FXSAVE 区的 abridged
+ *   components/ax-cpu x86_64 ExtendedState::default() 此前把 FXSAVE 区的 abridged
  *   x87 tag word(ftw)播种成 0xFFFF, 其低字节 0xFF = 八个 x87 寄存器全部标记为
  *   occupied -> "满栈"。在 FXSAVE-fallback 路径(无 XSAVE 的 CPU/VM, 典型 qemu64)
  *   上, 每个新任务 FXRSTOR 回来都带着满栈, 第一条 fld/fild 即栈溢出 -> x87 不定值

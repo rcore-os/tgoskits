@@ -32,7 +32,7 @@ Optional probe-only override:
 The probe drives the whole `/api/vms` lifecycle contract in one boot —
 error mapping and the pause/resume cycles, the Stopped→start
 restart, and the destroy-then-recreate resource re-acquire regression —
-mirroring `os/axvisor/doc/http-control-plane-quickstart.md`:
+mirroring `kernels/axvisor/doc/http-control-plane-quickstart.md`:
 
     GET    /api/vms            -> 200 []         (startup registry is empty)
     GET    /api/vms/1          -> 404            (builtin is indexed, not created)
@@ -70,7 +70,7 @@ mirroring `os/axvisor/doc/http-control-plane-quickstart.md`:
     POST   /api/vms/1/stop     -> 200 -> stopped
     DELETE /api/vms/1          -> 204 -> 404     (cleanup)
 
-Completion semantics (grounded in `os/axvisor/src/control/transport/api/vm.rs`
+Completion semantics (grounded in `kernels/axvisor/src/control/transport/api/vm.rs`
 and the `virtualization/axvm/src/control.rs` owner):
 
   * Every lifecycle action waits for its manager operation to complete before responding,

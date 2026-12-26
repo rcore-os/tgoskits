@@ -5,11 +5,11 @@ use fdt_edit::Fdt;
 
 pub(super) struct MaintenanceInterrupt {
     intid: u32,
-    line: ax_std::os::arceos::modules::ax_hal::irq::IrqId,
+    line: ax_irq::IrqId,
 }
 
 pub(super) fn discover() -> BackendResult<MaintenanceInterrupt> {
-    use ax_std::os::arceos::modules::ax_hal::irq;
+    use ax_irq as irq;
 
     let intid = discover_host_maintenance_intid()?;
     let line = irq::resolve_percpu_irq(irq::HwIrq(intid)).map_err(map_irq_error)?;
@@ -51,13 +51,13 @@ fn discover_host_maintenance_intid() -> BackendResult<u32> {
 }
 
 fn set_enabled(interrupt: &MaintenanceInterrupt, enabled: bool) -> BackendResult {
-    use ax_std::os::arceos::modules::ax_hal::irq;
+    use ax_irq as irq;
 
     irq::set_enable(interrupt.line, enabled).map_err(map_irq_error)
 }
 
-fn map_irq_error(error: ax_std::os::arceos::modules::ax_hal::irq::IrqError) -> BackendError {
-    use ax_std::os::arceos::modules::ax_hal::irq::IrqError;
+fn map_irq_error(error: ax_irq::IrqError) -> BackendError {
+    use ax_irq::IrqError;
 
     match error {
         IrqError::InvalidIrq | IrqError::InvalidCpu => BackendError::InvalidInput,

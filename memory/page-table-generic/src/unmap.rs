@@ -33,7 +33,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
         if range.is_empty() {
             return Ok(0);
         }
-        if Frame::<T, A>::PT_LEVEL > crate::table::MAX_DEFERRED_PAGE_TABLE_LEVELS {
+        if Frame::<T, A>::table_levels() > crate::table::MAX_DEFERRED_PAGE_TABLE_LEVELS {
             return Err(PagingError::hierarchy_error(
                 "Page-table depth exceeds deferred reclaim capacity",
             ));
@@ -47,7 +47,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
         let result = remove_range(
             &mut self.root,
             range,
-            Frame::<T, A>::PT_LEVEL,
+            Frame::<T, A>::table_levels(),
             retained,
             &mut removed,
             &mut gather,

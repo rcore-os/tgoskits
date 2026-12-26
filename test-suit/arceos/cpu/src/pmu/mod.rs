@@ -138,31 +138,27 @@ fn check_current_cpu() -> ax_cpu::pmu::PmuInfo {
 }
 
 fn pin_to(cpu: usize) {
-    use std::os::arceos::{
-        api::task::{AxCpuMask, ax_set_current_affinity},
-        modules::ax_hal,
-    };
+    use std::os::arceos::api::task::{AxCpuMask, ax_set_current_affinity};
     for _ in 0..300 {
-        if ax_hal::irq::is_cpu_online(cpu) {
+        if ax_irq::is_cpu_online(cpu) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    assert!(ax_hal::irq::is_cpu_online(cpu), "CPU did not become online");
+    assert!(ax_irq::is_cpu_online(cpu), "CPU did not become online");
     ax_set_current_affinity(AxCpuMask::one_shot(cpu)).unwrap();
     for _ in 0..256 {
-        if ax_hal::percpu::this_cpu_id() == cpu {
+        if ax_percpu::this_cpu_id() == cpu {
             return;
         }
         std::thread::yield_now();
     }
-    assert_eq!(ax_hal::percpu::this_cpu_id(), cpu);
+    assert_eq!(ax_percpu::this_cpu_id(), cpu);
 }
 
 /// Checks PMU counter ownership, per-CPU state and overflow interrupts.
 pub fn run() {
-    use std::os::arceos::modules::ax_hal;
-    let cpus = ax_hal::cpu_num();
+    let cpus = ax_percpu::cpu_num();
     for cpu in 0..cpus {
         pin_to(cpu);
         let identity = ax_cpu::capability::Midr::read();

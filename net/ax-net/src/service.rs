@@ -64,8 +64,8 @@ use core::{
     time::Duration,
 };
 
-use ax_hal::time::{NANOS_PER_MICROS, monotonic_time_nanos, wall_time_nanos};
 use ax_sync::RawSpinRwLock;
+use ax_time::{NANOS_PER_MICROS, monotonic_time_nanos, wall_time_nanos};
 use smoltcp::{
     iface::{Interface, PollIngressSingleResult, PollResult, SocketSet},
     phy::ChecksumCapabilities,

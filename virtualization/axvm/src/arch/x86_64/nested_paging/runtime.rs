@@ -210,7 +210,7 @@ pub(crate) fn invalidate_translations(
             //
             // Retirement is therefore deferred to that entry and is *enforced*,
             // not merely assumed, by axcpu's SVM entry path: `Vcpu::run`
-            // (`components/axcpu/src/arch/x86_64/virtualization/vcpu.rs`)
+            // (`components/ax-cpu/src/arch/x86_64/virtualization/vcpu.rs`)
             // unconditionally writes `VmcbTlbControl::FlushAll` and clears
             // `clean_bits` before *every* `VMRUN`. `FlushAll` is AMD's
             // `TLB_CONTROL_FLUSH_ALL_ASID`: it invalidates the entire local TLB,

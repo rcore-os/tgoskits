@@ -1,6 +1,6 @@
 features = [
-  "ax-runtime/display",
-  "ax-runtime/rtc",
+  "graphics",
+  "rtc",
   "ax-driver/serial",
   "ax-driver/nvme",
   "ax-driver/virtio-net",
@@ -8,7 +8,7 @@ features = [
   "ax-driver/virtio-input",
   "ax-driver/virtio-socket",
   "ax-driver/xhci-pci",
-  "ax-runtime/tls",
+  "tls",
 ]
 max_cpu_num = 4
 log = "Warn"

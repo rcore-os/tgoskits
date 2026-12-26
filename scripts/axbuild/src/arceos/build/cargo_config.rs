@@ -11,10 +11,12 @@ pub(crate) fn load_cargo_config(
     request: &ResolvedBuildRequest,
     workspace: &WorkspaceContext,
 ) -> anyhow::Result<Cargo> {
-    load_cargo_config_with_default_features(request, workspace, true)
+    let (cargo, files) = resolve_cargo_config(request, workspace)?;
+    files.materialize()?;
+    Ok(cargo)
 }
 
-pub(crate) fn load_cargo_config_with_default_features(
+pub(crate) fn load_test_cargo_config(
     request: &ResolvedBuildRequest,
     workspace: &WorkspaceContext,
     include_default_features: bool,
@@ -29,7 +31,9 @@ pub(crate) fn resolve_cargo_config(
     request: &ResolvedBuildRequest,
     workspace: &WorkspaceContext,
 ) -> anyhow::Result<(Cargo, build::BuildFiles)> {
-    resolve_cargo_config_with_defaults(request, workspace, true)
+    let (mut cargo, files) = resolve_cargo_config_with_defaults(request, workspace, true)?;
+    select_platform_application(&mut cargo, workspace.metadata());
+    Ok((cargo, files))
 }
 
 fn resolve_cargo_config_with_defaults(
@@ -97,4 +101,39 @@ pub(crate) fn load_c_app_cargo_config(
     )?;
     cargo.to_bin = to_bin;
     Ok(cargo)
+}
+
+// The CLI selects an application. A workspace can opt into the official image
+// by declaring an app feature on its platform package. Independently supplied
+// binaries, test harnesses and C links keep their own target.
+fn select_platform_application(cargo: &mut Cargo, metadata: &cargo_metadata::Metadata) {
+    const PLATFORM: &str = "axplat-dyn-arceos";
+    let app = &cargo.package;
+    let selector = format!("app-{app}");
+    let Some(platform) = metadata
+        .workspace_packages()
+        .into_iter()
+        .find(|p| p.name == PLATFORM)
+    else {
+        return;
+    };
+    if !platform.features.contains_key(&selector) {
+        return;
+    }
+    let mut features = vec![selector];
+    for feature in &cargo.features {
+        match feature.as_str() {
+            "arceos" | "ax-std" => continue,
+            "ax-std/efi" | "ax-std/efi-handoff" | "ax-std/fp-simd" | "ax-std/rtc" => {
+                features.push(feature.trim_start_matches("ax-std/").to_owned());
+                features.push(feature.clone());
+            }
+            other if other.contains('/') => features.push(feature.clone()),
+            other => features.push(format!("{app}/{other}")),
+        }
+    }
+    cargo.features = features;
+    cargo.package = PLATFORM.into();
+    cargo.args.push("--no-default-features".into());
+    cargo.bin = Some("arceos".into());
 }

@@ -9,18 +9,15 @@ mod managed;
 
 #[cfg(target_arch = "aarch64")]
 fn pin_to(cpu: usize) {
-    use std::os::arceos::{
-        api::task::{AxCpuMask, ax_set_current_affinity},
-        modules::ax_hal,
-    };
+    use std::os::arceos::api::task::{AxCpuMask, ax_set_current_affinity};
     ax_set_current_affinity(AxCpuMask::one_shot(cpu)).unwrap();
     for _ in 0..256 {
-        if ax_hal::percpu::this_cpu_id() == cpu {
+        if ax_percpu::this_cpu_id() == cpu {
             return;
         }
         std::thread::yield_now();
     }
-    assert_eq!(ax_hal::percpu::this_cpu_id(), cpu);
+    assert_eq!(ax_percpu::this_cpu_id(), cpu);
 }
 
 /// Checks nofault recovery and tagged ARM EL0 execution through the real runtime.

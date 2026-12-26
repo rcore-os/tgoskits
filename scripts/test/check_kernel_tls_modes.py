@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify the compiled TLS mode and feature propagation from cpu-local into ax-cpu.
+"""Verify the compiled TLS mode and feature propagation from axplat-arch into cpu-local and ax-cpu.
 
 Cargo's resolved features and build-script output must agree: adding uspace to
 an existing TLS build must stop selecting kernel TLS in both ax-cpu and cpu-local.
@@ -12,7 +12,7 @@ import subprocess
 
 def check_profile(root: Path, features: str, expected: bool) -> None:
     """Build one feature profile and verify both crates expose the same cfg."""
-    args = ["--locked", "-p", "cpu-local", "--lib", "--no-default-features"]
+    args = ["--locked", "-p", "axplat-arch", "--lib", "--no-default-features"]
     if features:
         args += ["--features", features]
     subprocess.run(["cargo", "check", *args], cwd=root, check=True)

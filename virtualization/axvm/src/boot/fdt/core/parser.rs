@@ -3084,7 +3084,7 @@ mod tests {
             // Zephyr uses UART6, which is disabled in the OrangePi host DTB.
             let host = include_bytes!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../../os/axvisor/configs/board/orangepi-5-plus.dtb"
+                "/../../platforms/examples/axplat-dyn/axvisor/configs/board/orangepi-5-plus.dtb"
             ));
             let mut guest = Fdt::from_bytes(&dtb).unwrap();
             let uart = guest.add_node(guest.root_id(), Node::new("serial@feb90000"));

@@ -81,7 +81,7 @@ fn query(ws: &Workspace, args: &[&str]) -> Result<Value> {
 fn system(os: &str) -> Result<&str> {
     match os {
         "arceos" | "axvisor" => Ok(os),
-        "starry" => Ok("StarryOS"),
+        "starry" => Ok("starryos"),
         _ => bail!("未知系统"),
     }
 }
@@ -493,7 +493,10 @@ fn sources(ws: &Workspace, os: &str) -> Result<Value> {
     let mut out = vec![];
     visit(
         &ws.root,
-        &ws.root.join("os").join(system(os)?).join("configs"),
+        &ws.root
+            .join("platforms/examples/axplat-dyn")
+            .join(system(os)?)
+            .join("configs"),
         os,
         &mut out,
     )?;

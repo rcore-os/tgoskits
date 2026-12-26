@@ -29,4 +29,4 @@ ax-sync = { workspace = true, features = ["sleep"] }
 
 [dev-dependencies]
 ax-crate-interface = { workspace = true }
-ax-sync = { path = "../../os/arceos/modules/axsync", features = ["host-test"] }
+ax-sync = { path = "../../components/ax-sync", features = ["host-test"] }

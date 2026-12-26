@@ -1,3 +1,16 @@
+// Keep the existing command-line spelling for callers with saved test commands.
+fn ktest_package(name: &str) -> Result<String, String> {
+    if name.is_empty() {
+        return Err("expected a kernel test package".into());
+    }
+    Ok(if name == "starry-kernel" {
+        "starryos"
+    } else {
+        name
+    }
+    .into())
+}
+
 mod build_config;
 mod qemu;
 use qemu::*;
@@ -77,11 +90,11 @@ pub(crate) struct ArgsKtestQemu {
     pub(crate) workspace: bool,
 
     /// Cargo package(s) that own test targets
-    #[arg(short = 'p', long = "package", value_name = "PACKAGE")]
+    #[arg(short = 'p', long = "package", value_name = "PACKAGE", value_parser = ktest_package)]
     pub(crate) packages: Vec<String>,
 
     /// Exclude package(s) from workspace selection
-    #[arg(long = "exclude", value_name = "PACKAGE")]
+    #[arg(long = "exclude", value_name = "PACKAGE", value_parser = ktest_package)]
     pub(crate) excludes: Vec<String>,
 
     /// Cargo test target name(s); otherwise run every harness=false test target
@@ -166,7 +179,7 @@ pub(crate) enum KtestCoverageOutFmt {
 #[derive(Args, Debug, Clone)]
 pub(crate) struct ArgsKtestBoard {
     /// Cargo package that owns the test target
-    #[arg(short = 'p', long = "package", value_name = "PACKAGE")]
+    #[arg(short = 'p', long = "package", value_name = "PACKAGE", value_parser = ktest_package)]
     pub(crate) package: String,
 
     /// Cargo test target name

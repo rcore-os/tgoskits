@@ -10,9 +10,9 @@ const groups = {
   fs: ['文件系统', '/docs/architecture/fs/overview'],
   net: ['网络协议', '/docs/architecture/net/overview'],
   platforms: ['平台适配', '/docs/architecture/platform/overview'],
-  'os/arceos': ['ArceOS 组件', '/docs/architecture/arceos'],
-  'os/StarryOS': ['StarryOS 组件', '/docs/architecture/starryos'],
-  'os/axvisor': ['Axvisor 组件', '/docs/architecture/axvisor'],
+  'kernels/arceos': ['ArceOS 组件', '/docs/architecture/arceos'],
+  'kernels/starryos': ['StarryOS 组件', '/docs/architecture/starryos'],
+  'kernels/axvisor': ['Axvisor 组件', '/docs/architecture/axvisor'],
 };
 const ignored = new Set(['target', '.git', 'node_modules', 'test_crates', 'tests', 'examples', 'xtask']);
 const sourceBase = 'https://github.com/rcore-os/tgoskits/tree/main/';

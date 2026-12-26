@@ -54,8 +54,8 @@ axtest = []
 
 [dev-dependencies]
 axtest = { path = "<relative-path>/components/axtest/axtest" }
-ax-hal = { path = "<relative-path>/os/arceos/modules/axhal" }
-ax-std = { path = "<relative-path>/os/arceos/ulib/axstd" }
+ax-hal = { path = "<relative-path>/components/ax-hal" }
+ax-std = { path = "<relative-path>/compat/ax-std" }
 
 [[test]]
 name = "axtest"

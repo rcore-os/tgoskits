@@ -49,7 +49,7 @@ APACHE_RUNNER_FAILED
    Apache/APR 建立监听 socket 时（`make_sock`）按 `AcceptFilter` 对 listen fd 调用
    `setsockopt(IPPROTO_TCP, TCP_DEFER_ACCEPT, ...)`。
 4. 旧内核把 `(PROTO_TCP, TCP_DEFER_ACCEPT)` 标为未实现
-   （`os/StarryOS/kernel/src/syscall/net/opt.rs` 的 TODO 列表），`sys_setsockopt`
+   （`kernels/starryos/kernel/src/syscall/net/opt.rs` 的 TODO 列表），`sys_setsockopt`
    落到默认分支返回 `ENOPROTOOPT`（errno 92），与日志中的 `(92)Protocol not available`
    吻合。
 

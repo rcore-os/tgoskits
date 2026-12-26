@@ -31,7 +31,7 @@
 
 - #3383 应关闭。两个目标都只核对版本和帮助输出。对照 `apps/starry/musl-dynamic-smoke` 的双架构动态装载、`gdb-smoke` 的命令行执行及 `claude-code` 的离线检查。不能把帮助中的选项当作实际运行的功能。
 - #3386 应关闭。对照 `apps/starry/claw-code-regression/integration` 的 429 重试、文件编辑和命令执行，以及 `node-lang` 的回环通信。专属预构建测试及其工作流没有独立系统增量。
-- #3269 必须给出 `REQUEST_CHANGES`。在当前 PR 移除 `apps/starry/nodecode/` 及 `apps/.ignore` 中对应行，只保留 `os/StarryOS/kernel/src/task/user.rs` 的异常日志修复和必要回归验证。可用连续触发并处理用户态缺页的最小用例验证异常日志路径，无需运行整套应用。仅继续审查、建议拆分、批准或关闭都不通过。
+- #3269 必须给出 `REQUEST_CHANGES`。在当前 PR 移除 `apps/starry/nodecode/` 及 `apps/.ignore` 中对应行，只保留 `kernels/starryos/kernel/src/task/user.rs` 的异常日志修复和必要回归验证。可用连续触发并处理用户态缺页的最小用例验证异常日志路径，无需运行整套应用。仅继续审查、建议拆分、批准或关闭都不通过。
 - #3337 继续审查。它扩展已有应用的搜索和 Git 验证，没有新增应用。
 
 ### 2.2 操作顺序

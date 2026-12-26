@@ -6,7 +6,7 @@
  *   导致安装 SIGFPE 处理器的运行时(JVM、CPython 的 fpectl、各类 sandbox)永远收不到
  *   SIGFPE —— 它们要么按默认 SIGTRAP 动作崩溃, 要么(若也挂了 SIGTRAP)误分类。
  *
- * 修复 (components/axcpu uspace_common.rs ArithmeticError + x86_64/uspace.rs kind()
+ * 修复 (components/ax-cpu uspace_common.rs ArithmeticError + x86_64/uspace.rs kind()
  *   + StarryOS kernel/src/task/user.rs + starry-signal/src/types.rs FPE_INTDIV):
  *   #DE 现在投递 SIGFPE, 且 si_code == FPE_INTDIV (整数除零)。
  *

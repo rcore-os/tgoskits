@@ -1,8 +1,5 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
-use std::{
-    os::arceos::modules::ax_hal,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 const MAX_CPUS: usize = 64;
 static IRQS: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
@@ -10,21 +7,21 @@ static PCS: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
 static SPS: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
 static FPS: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
 
-fn handle(_: ax_hal::irq::IrqContext) -> ax_hal::irq::IrqReturn {
-    let cpu = ax_hal::percpu::this_cpu_id();
+fn handle(_: ax_irq::IrqContext) -> ax_irq::IrqReturn {
+    let cpu = ax_percpu::this_cpu_id();
     assert!(!ax_cpu::interrupt::irqs_enabled());
     // SAFETY: native IRQ entry excludes local reentry; the test owns this PMU
     // and has dropped its process-context register session before enabling IRQs.
     let mut pmu = unsafe { ax_cpu::pmu::Pmu::current() }.unwrap();
     let bit = 1u64 << ax_cpu::pmu::CounterId::CYCLE.index();
     if pmu.overflow_status() & bit == 0 {
-        return ax_hal::irq::IrqReturn::Unhandled;
+        return ax_irq::IrqReturn::Unhandled;
     }
     pmu.disable(ax_cpu::pmu::CounterId::CYCLE).unwrap();
     pmu.disable_overflow_irq(ax_cpu::pmu::CounterId::CYCLE)
         .unwrap();
     assert_eq!(pmu.overflow_status() & bit, 0);
-    let snapshot = ax_hal::irq::interrupted_context().expect("native IRQ snapshot");
+    let snapshot = ax_irq::interrupted_context().expect("native IRQ snapshot");
     assert_eq!(
         snapshot.privilege,
         ax_cpu::trap::InterruptedPrivilege::Kernel
@@ -35,13 +32,13 @@ fn handle(_: ax_hal::irq::IrqContext) -> ax_hal::irq::IrqReturn {
     SPS[cpu].store(snapshot.sp, Ordering::Relaxed);
     FPS[cpu].store(snapshot.fp, Ordering::Relaxed);
     IRQS[cpu].fetch_add(1, Ordering::Release);
-    ax_hal::irq::IrqReturn::Handled
+    ax_irq::IrqReturn::Handled
 }
 
 pub fn run(cpus: usize) {
     assert!(cpus <= MAX_CPUS);
-    let irq = ax_hal::pmu::irq().expect("firmware PMU PPI");
-    let handle = ax_hal::irq::request_percpu_irq(irq, ax_hal::irq::CpuMask::first_n(cpus), handle)
+    let irq = axplat_arch::pmu::irq().expect("firmware PMU PPI");
+    let handle = ax_irq::request_percpu_irq(irq, ax_irq::CpuMask::first_n(cpus), handle)
         .expect("exclusive PMU IRQ registration");
     for cpu in 0..cpus {
         super::pin_to(cpu);
@@ -75,9 +72,9 @@ pub fn run(cpus: usize) {
             FPS[cpu].load(Ordering::Relaxed)
         );
     }
-    ax_hal::irq::disable_irq(handle).unwrap();
-    ax_hal::irq::synchronize_irq(handle).unwrap();
-    ax_hal::irq::free_irq(handle).unwrap();
+    ax_irq::disable_irq(handle).unwrap();
+    ax_irq::synchronize_irq(handle).unwrap();
+    ax_irq::free_irq(handle).unwrap();
     // Every source was disabled and acknowledged before callback retirement.
     std::thread::sleep(Duration::from_millis(10));
     for count in &IRQS[..cpus] {

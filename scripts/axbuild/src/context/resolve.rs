@@ -503,7 +503,7 @@ impl AppContext {
         };
         let request = ResolvedAxvisorRequest {
             package: crate::axvisor::build::AXVISOR_PACKAGE.to_owned(),
-            axvisor_dir: self.workspace_root().join("os/axvisor"),
+            axvisor_dir: self.workspace_root().join("kernels/axvisor"),
             arch,
             target,
             smp,

@@ -660,7 +660,10 @@ mod tests {
 
     #[test]
     fn board_manifest_is_structurally_complete_and_fails_closed_for_native() {
-        let bytes = include_bytes!("../../../../../os/axvisor/configs/board/orangepi-5-plus.dtb");
+        let bytes = include_bytes!(
+            "../../../../../platforms/examples/axplat-dyn/axvisor/configs/board/orangepi-5-plus.\
+             dtb"
+        );
         let fdt = Fdt::from_bytes(bytes).unwrap();
         let manifest = build_manifest(PlatformManifestInput {
             fdt: &fdt,

@@ -21,7 +21,7 @@
 # one ext4 image and corrupt it; a read-only mount is enough to run a shell.
 #
 # The machine model is the one
-# `os/axvisor/configs/vms/qemu/aarch64/linux-virtio-blk.toml` boots:
+# `platforms/examples/axplat-dyn/axvisor/configs/vms/qemu/aarch64/linux-virtio-blk.toml` boots:
 # virtualized (no device passthrough), 1G of guest RAM, and vCPU 0 pinned to host
 # CPU 1 so host CPU 0 stays free for the hypervisor's own console.
 [base]

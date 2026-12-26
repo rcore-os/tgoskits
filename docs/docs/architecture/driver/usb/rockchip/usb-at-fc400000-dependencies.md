@@ -5,7 +5,7 @@ sidebar_label: "usb@fc400000 依赖"
 
 # usb@fc400000 节点与资源依赖
 
-`usb@fc400000` 将 DWC3 控制器连接到时钟、复位、中断和 PHY 资源。具体示例来自 `os/axvisor/configs/vms/rk3588/linux-smp8.dts`；该文件是仓库中的 guest 配置，不能直接当作每次宿主启动实际收到的 FDT。当前宿主解析规则来自 `drivers/ax-driver/src/usb/dwc.rs`。
+`usb@fc400000` 将 DWC3 控制器连接到时钟、复位、中断和 PHY 资源。具体示例来自 `platforms/examples/axplat-dyn/axvisor/configs/vms/rk3588/linux-smp8.dts`；该文件是仓库中的 guest 配置，不能直接当作每次宿主启动实际收到的 FDT。当前宿主解析规则来自 `drivers/ax-driver/src/usb/dwc.rs`。
 
 该节点实例补充公共[平台资源](../../resources.md)，IRQ specifier 的域解析由[中断与事件](../../irq.md)维护。
 

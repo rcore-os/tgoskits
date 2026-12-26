@@ -8,7 +8,7 @@ use super::{
     check::{ClippyCheck, ClippyCheckKind},
     configurations::package_clippy_configurations,
     env::{clippy_env, feature_clippy_env},
-    targets::{docs_rs_targets, feature_requires_host_target, feature_supported_on_clippy_target},
+    targets::{docs_rs_targets, feature_requires_host_target},
 };
 
 pub(super) fn expand_clippy_checks(
@@ -71,9 +71,6 @@ pub(super) fn expand_clippy_checks(
             });
 
             for feature in &features {
-                if !feature_supported_on_clippy_target(package, feature, target.as_deref()) {
-                    continue;
-                }
                 let feature_env = feature_clippy_env(package, feature, env.clone(), metadata)
                     .with_context(|| {
                         format!(

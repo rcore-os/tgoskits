@@ -15,7 +15,7 @@ features = [
   # The robot and UVC board cases share this superset kernel.  The UVC case
   # keeps its own board TOML and session asset, so this feature does not merge
   # their runtime workload.
-  "starry-kernel/uvc",
+  "starryos/uvc",
 ]
 log = "Warn"
 max_cpu_num = 8

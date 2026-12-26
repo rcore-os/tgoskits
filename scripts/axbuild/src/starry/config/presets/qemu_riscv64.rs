@@ -6,8 +6,8 @@ pub(super) static QEMU_RISCV64: StarryPreset = StarryPreset {
     name: "qemu-riscv64",
     common: CommonPreset::new(&boards::QEMU_RISCV64, CommonDefaults::DEFAULT).with_feature_sets(&[
         &[
-            "ax-runtime/display",
-            "ax-runtime/rtc",
+            "graphics",
+            "rtc",
             "ax-driver/serial",
             "ax-driver/nvme",
             "ax-driver/virtio-net",

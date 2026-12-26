@@ -2,12 +2,9 @@
 
 use core::{hint::black_box, mem::transmute, slice};
 
-use ax_hal::{
-    cpu::cache::{CacheRange, clean_dcache_range_to_pou, flush_icache_all},
-    mem::{VirtAddr, VirtAddrRange},
-    paging::MappingFlags as Flags,
-};
-use ax_mm::kernel_aspace;
+use ax_cpu::cache::{CacheRange, clean_dcache_range_to_pou, flush_icache_all};
+use ax_mm::{kernel_aspace, paging::MappingFlags as Flags};
+use ax_plat::mem::{VirtAddr, VirtAddrRange};
 
 use crate::{
     benchmark::Module,

@@ -1,0 +1,28 @@
+//! Official implementations of the TGOSKits processor contracts.
+
+#![no_std]
+
+mod capabilities;
+mod cpu_diagnostics;
+#[cfg(target_arch = "x86_64")]
+mod cpu_trap_storage;
+mod local;
+mod stage_one;
+#[cfg(feature = "uspace")]
+mod user_mmu;
+
+pub mod context;
+pub use ax_cpu::registers;
+pub mod pmu;
+pub mod trap;
+
+// Target-specific interfaces used at architecture-sensitive kernel boundaries.
+#[cfg(all(target_arch = "aarch64", feature = "hv"))]
+pub use ax_cpu::mmu::El2 as KernelMmu;
+#[cfg(not(all(target_arch = "aarch64", feature = "hv")))]
+pub use ax_cpu::mmu::Native as KernelMmu;
+#[cfg(feature = "uspace")]
+pub use ax_cpu::user;
+#[cfg(feature = "hv")]
+pub use ax_cpu::virtualization;
+pub use ax_cpu::{MemoryAddr, PhysAddr, VirtAddr, capability, kernel_access, mmu, paging};

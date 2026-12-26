@@ -70,7 +70,7 @@ stateDiagram-v2
 
 FIFO 的 `try_down` 和 `up` 保留中断能力。硬中断摘取的生产者引用交给当前 `TaskSystem` 的 `RetiredWaiters`，由 [回收线程](../../components/ax-task/src/runtime/service/reclaim.rs)分批释放。优先队列操作只允许任务上下文。需要从中断发放多个许可时，设备应保存有容量上限的完成记录，使用 `IrqWaitCell` 通知固定线程。通知可合并，完成记录必须逐项确认。此接口不提供同步的优先级中断交接。
 
-`KernelStop` 禁止一般资源等待，但 CPU 停机服务必须能在没有命令时休眠。[CpuStopper](../../os/StarryOS/kernel/src/stop_machine.rs)独占一个事件单元，由固定的 `IrqWorkerWaiter` 消费。命令先写入再通知。该路径保留调度上下文校验，不向普通队列开放停机线程。
+`KernelStop` 禁止一般资源等待，但 CPU 停机服务必须能在没有命令时休眠。[CpuStopper](../../kernels/starryos/kernel/src/stop_machine.rs)独占一个事件单元，由固定的 `IrqWorkerWaiter` 消费。命令先写入再通知。该路径保留调度上下文校验，不向普通队列开放停机线程。
 
 执行器、StarryOS 用户任务和固定中断工作线程都有自己的通知来源。[直接等待](../../components/ax-task/src/thread/current/park.rs)先校验阻塞条件，再准备 park 并复查通知状态。准备前到达的通知由复查捕获，准备后到达的通知由当前代次接收。该路径不创建临时条件队列。工作线程在计时器安装失败时也撤销中断登记。
 
@@ -117,7 +117,7 @@ FIFO 的 `try_down` 和 `up` 保留中断能力。硬中断摘取的生产者引
 
 | 被测路径 | 被测提交 | 基线 → 被测值（ns） | 归因边界 |
 | --- | --- | ---: | --- |
-| 普通线程同核 futex | `94d5989be5` | 30,515 → 31,354 | [StarryOS futex](../../os/StarryOS/kernel/src/task/futex.rs) 用自己的桶登记和选人，不经过 Priority 树 |
+| 普通线程同核 futex | `94d5989be5` | 30,515 → 31,354 | [StarryOS futex](../../kernels/starryos/kernel/src/task/futex.rs) 用自己的桶登记和选人，不经过 Priority 树 |
 | 普通线程同核绝对定时唤醒 | `94d5989be5` | 61,059 → 63,919 | 包含系统调用和重新调度，尚无分段耗时 |
 | 无竞争 FIFO 信号量获取与释放 | `d94b3f8f58` | 917 → 863 | `Permits::assign` 通过排队人数跳过空索引，优化仅适用于信号量 |
 

@@ -189,6 +189,7 @@ impl ExecutionContextHeader {
         NonNull::from(self.get_ref())
     }
 
+    #[cfg(any(test, not(feature = "cpu-owned-preemption"), feature = "host-test"))]
     pub(crate) const fn preemption_state(&self) -> &PreemptionState {
         &self.preemption_state
     }

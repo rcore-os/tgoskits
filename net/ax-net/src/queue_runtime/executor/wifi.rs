@@ -42,7 +42,7 @@ pub(super) fn process_wifi_requests(
 ) -> bool {
     let mut handled = false;
     for slot in wifi {
-        let now_nanos = ax_hal::time::monotonic_time_nanos();
+        let now_nanos = ax_time::monotonic_time_nanos();
         if let Some(active) = slot.active.take() {
             if !active.wait.is_ready(&groups[slot.group_index], now_nanos) {
                 slot.active = Some(active);
@@ -98,7 +98,7 @@ fn run_wifi_step(
     let rearm = group
         .group
         .irq_control
-        .rearm_and_check(ax_hal::time::monotonic_time_nanos());
+        .rearm_and_check(ax_time::monotonic_time_nanos());
     match (progress, rearm) {
         (Ok(progress), Ok(NetRearmResult::Idle)) => Ok((progress, false)),
         (Ok(progress), Ok(NetRearmResult::WorkPending(_))) => Ok((progress, true)),

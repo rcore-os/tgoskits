@@ -131,12 +131,12 @@ fn write_minimal_workspace_package(path: &Path, name: &str) {
 }
 
 pub(super) fn prepare_starry_workspace(root: &Path) {
-    let starry_dir = root.join("os/StarryOS/starryos");
+    let starry_dir = root.join("platforms/examples/axplat-dyn/starryos");
     fs::create_dir_all(&starry_dir).unwrap();
     write_minimal_workspace_package(&starry_dir.join("Cargo.toml"), STARRY_PACKAGE);
     fs::write(
         root.join("Cargo.toml"),
-        "[workspace]\nmembers = [\"os/StarryOS/starryos\"]\n",
+        "[workspace]\nmembers = [\"platforms/examples/axplat-dyn/starryos\"]\n",
     )
     .unwrap();
 }

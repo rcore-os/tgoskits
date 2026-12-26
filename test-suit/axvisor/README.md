@@ -34,7 +34,7 @@ axvisor/
 | `guests/<角色>/guest.toml` | 多客机或多变体的配置；同类多个实例用不同角色目录 |
 | `host-initramfs.toml` | 原客机包、BusyBox与固件准备输入，和客户机配置不同 |
 
-测试自有的启动客机配置统一叫`guest.toml`。复用`os/axvisor/configs/vms`的生产配置保留原路径；动态生成的24客机配置及`sh/pool-*.toml`测试输入保持原文件名，避免改变原测试命令/断言。`starry-guest-build.toml`是构建配方，不改成客机配置名。
+测试自有的启动客机配置统一叫`guest.toml`。复用`platforms/examples/axplat-dyn/axvisor/configs/vms`的生产配置保留原路径；动态生成的24客机配置及`sh/pool-*.toml`测试输入保持原文件名，避免改变原测试命令/断言。`starry-guest-build.toml`是构建配方，不改成客机配置名。
 
 ## 唯一执行入口
 

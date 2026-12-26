@@ -52,7 +52,7 @@ pub struct ArgsKmodBuild {
     #[arg(short = 'm', long, value_name = "PATH")]
     pub module: Vec<PathBuf>,
 
-    /// Build every module crate under `os/StarryOS/lkm/`.
+    /// Build every module crate under `kernels/starryos/lkm/`.
     #[arg(long, conflicts_with = "module")]
     pub all: bool,
 
@@ -83,7 +83,7 @@ impl Starry {
         let metadata = self.app.workspace_metadata();
         let cargo_target_dir = self.app.target_dir().to_path_buf();
 
-        let linker_script = workspace_root.join("os/StarryOS/scripts/kmod-linker.ld");
+        let linker_script = workspace_root.join("kernels/starryos/scripts/kmod-linker.ld");
         if !linker_script.exists() {
             bail!(
                 "kmod linker script not found at {}",
@@ -148,7 +148,7 @@ struct RustModuleBuildContext<'a> {
 
 fn collect_modules(workspace_root: &Path, args: &ArgsKmodBuild) -> Result<Vec<ModuleSpec>> {
     if args.all || args.module.is_empty() {
-        let modules_dir = workspace_root.join("os/StarryOS/lkm");
+        let modules_dir = workspace_root.join("kernels/starryos/lkm");
         if !modules_dir.exists() {
             return Ok(Vec::new());
         }

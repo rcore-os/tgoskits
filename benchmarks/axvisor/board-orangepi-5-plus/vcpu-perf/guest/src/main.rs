@@ -106,3 +106,6 @@ fn main() {
         std::thread::park();
     }
 }
+
+#[cfg(feature = "arceos")]
+axplat_dyn::entry!(arceos::start_std, arceos::start_secondary);

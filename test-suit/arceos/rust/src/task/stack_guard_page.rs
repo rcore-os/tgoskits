@@ -1,12 +1,11 @@
 use core::{arch::asm, hint::black_box, ptr};
 use std::{println, thread};
 
-use ax_std::os::arceos::{
-    api::{
-        stdio::ax_console_flush,
-        task::{AxCpuMask, ax_set_current_affinity},
-    },
-    modules::ax_hal::{cpu::interrupt::disable_irqs, percpu::this_cpu_id},
+use ax_cpu::interrupt::disable_irqs;
+use ax_percpu::this_cpu_id;
+use ax_std::os::arceos::api::{
+    stdio::ax_console_flush,
+    task::{AxCpuMask, ax_set_current_affinity},
 };
 
 // These QEMU profiles assign the runtime console to the boot CPU.

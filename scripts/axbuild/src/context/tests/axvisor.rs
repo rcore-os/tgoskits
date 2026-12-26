@@ -127,7 +127,7 @@ fn prepare_axvisor_request_prefers_cli_over_snapshot() {
         root.path(),
         AXVISOR_SNAPSHOT_FILE,
         r#"
-config = "os/axvisor/.build.toml"
+config = "kernels/axvisor/.build.toml"
 arch = "riscv64"
 target = "riscv64gc-unknown-none-elf"
 vmconfigs = ["tmp/snapshot-vm.toml"]
@@ -225,7 +225,7 @@ fn prepare_axvisor_request_uses_snapshot_when_cli_omits_values() {
         root.path(),
         AXVISOR_SNAPSHOT_FILE,
         r#"
-config = "os/axvisor/.build.toml"
+config = "kernels/axvisor/.build.toml"
 arch = "aarch64"
 target = "aarch64-unknown-none-softfloat"
 vmconfigs = ["tmp/vm1.toml", "tmp/vm2.toml"]
@@ -246,7 +246,7 @@ uboot_config = "configs/uboot.toml"
     let error = prepare_axvisor_request(&app, AxvisorCliArgs::default(), None, None).unwrap_err();
     assert!(format!("{error:#}").contains("--preset"), "{error:#}");
     assert_eq!(fs::read(&saved_path).unwrap(), saved);
-    let restored_file = root.path().join("os/axvisor/.build.toml");
+    let restored_file = root.path().join("kernels/axvisor/.build.toml");
     fs::create_dir_all(restored_file.parent().unwrap()).unwrap();
     fs::write(&restored_file, "").unwrap();
     let (request, snapshot) =
@@ -291,7 +291,7 @@ uboot_config = "configs/uboot.toml"
     assert_eq!(reused.config.vm_configs, request.vmconfigs);
     assert_eq!(
         snapshot.config,
-        Some(PathBuf::from("os/axvisor/.build.toml"))
+        Some(PathBuf::from("kernels/axvisor/.build.toml"))
     );
     assert_eq!(snapshot.arch.as_deref(), Some(DEFAULT_AXVISOR_ARCH));
     assert_eq!(snapshot.target.as_deref(), Some(DEFAULT_AXVISOR_TARGET));
@@ -312,7 +312,7 @@ fn prepare_axvisor_request_cli_arch_drops_stale_runtime_paths() {
         root.path(),
         AXVISOR_SNAPSHOT_FILE,
         r#"
-config = "os/axvisor/.build.toml"
+config = "kernels/axvisor/.build.toml"
 arch = "aarch64"
 target = "aarch64-unknown-none-softfloat"
 vmconfigs = ["tmp/snapshot-vm.toml"]
@@ -359,16 +359,16 @@ fn prepare_axvisor_request_cli_arch_ignores_stale_snapshot_config_target() {
         root.path(),
         AXVISOR_SNAPSHOT_FILE,
         r#"
-config = "os/axvisor/.build-loongarch64-unknown-none-softfloat.toml"
+config = "kernels/axvisor/.build-loongarch64-unknown-none-softfloat.toml"
 arch = "loongarch64"
 target = "loongarch64-unknown-none-softfloat"
 "#,
     )
     .unwrap();
-    fs::create_dir_all(root.path().join("os/axvisor")).unwrap();
+    fs::create_dir_all(root.path().join("kernels/axvisor")).unwrap();
     fs::write(
         root.path()
-            .join("os/axvisor/.build-loongarch64-unknown-none-softfloat.toml"),
+            .join("kernels/axvisor/.build-loongarch64-unknown-none-softfloat.toml"),
         r#"
 target = "loongarch64-unknown-none-softfloat"
 "#,
@@ -417,7 +417,7 @@ target = "x86_64-unknown-none"
 features = []
 log = "Info"
 max_cpu_num = 2
-vm_configs = ["os/axvisor/configs/vms/qemu/x86_64/arceos-smp1.toml"]
+vm_configs = ["platforms/examples/axplat-dyn/axvisor/configs/vms/qemu/x86_64/arceos-smp1.toml"]
 [runtime]
 task_stack_size = 0x50000
 scheduler_tick_ms = 5
@@ -431,7 +431,7 @@ scheduler_tick_ms = 5
 arch = "x86_64"
 target = "x86_64-unknown-none"
 smp = 8
-vmconfigs = ["os/axvisor/configs/vms/qemu/x86_64/linux-smp1.toml"]
+vmconfigs = ["platforms/examples/axplat-dyn/axvisor/configs/vms/qemu/x86_64/linux-smp1.toml"]
 "#,
     )
     .unwrap();

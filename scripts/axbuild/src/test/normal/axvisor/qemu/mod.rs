@@ -445,7 +445,7 @@ impl Axvisor {
     ) -> anyhow::Result<ResolvedAxvisorRequest> {
         let mut request = case.request.clone();
         request.vmconfigs = match explicit_vmconfigs {
-            Some(paths) => build::resolve_vmconfigs(&request, paths, workspace)?,
+            Some(paths) => build::resolve_vmconfigs(paths, workspace)?,
             None => build::load_vmconfigs(&request, workspace)?,
         };
         Ok(request)

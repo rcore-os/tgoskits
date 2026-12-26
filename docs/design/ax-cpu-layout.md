@@ -11,7 +11,7 @@ CPU 公共表面按功能组织，当前目标由 `src/arch/mod.rs` 的 `core::c
 本清单列出 CPU 的实现来源。汇编位于各目标的 `entry`，启动和客户机入口复用实际保存恢复片段，不能从上层 crate 再引入一份同语义汇编。
 
 ```text
-components/axcpu/
+components/ax-cpu/
 ├── .github/
 │   └── workflows/
 │       └── ci.yml

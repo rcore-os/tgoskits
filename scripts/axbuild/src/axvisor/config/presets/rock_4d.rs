@@ -13,5 +13,5 @@ pub(super) static ROCK_4D: AxvisorPreset = AxvisorPreset {
         },
     )
     .with_feature_sets(&[&["ax-driver/rockchip-dwmmc"]]),
-    vm_configs: &["os/axvisor/configs/vms/rock-4d/linux-smp1.toml"],
+    vm_configs: &["platforms/examples/axplat-dyn/axvisor/configs/vms/rock-4d/linux-smp1.toml"],
 };

@@ -9,7 +9,7 @@ sidebar_label: "页表分层"
 
 ## 1. 组件结构
 
-主机页表与 CPU 寄存器、页表项格式和地址转换后备缓冲区失效指令直接相关，这些架构事实位于 `components/axcpu`；主机 Stage-1 的具体 `PageTable` 类型在 `os/arceos/modules/axhal/src/paging.rs` 中通过公共泛型组装。第二阶段页表只服务虚拟机，位于 `virtualization/axvm`。启动页表依赖 early bump 和启动地址布局，位于 `platforms/someboot`。只有递归建表、遍历、映射和页帧来源约束可被三个上下文复用。
+主机页表与 CPU 寄存器、页表项格式和地址转换后备缓冲区失效指令直接相关，这些架构事实位于 `components/ax-cpu`；主机 Stage-1 的具体 `PageTable` 类型在 `memory/ax-mm/src/paging.rs` 中通过公共泛型组装。第二阶段页表只服务虚拟机，位于 `virtualization/axvm`。启动页表依赖 early bump 和启动地址布局，位于 `platforms/someboot`。只有递归建表、遍历、映射和页帧来源约束可被三个上下文复用。
 
 ### 1.1 所有权边界
 
@@ -18,7 +18,7 @@ sidebar_label: "页表分层"
 | 所有者 | 主要源码 | 主要类型 | 消费者 |
 | --- | --- | --- | --- |
 | `page-table-generic` | `memory/page-table-generic/src/` | `FrameAllocator`、`PageTable`、`TableMeta`、`PageTableEntry`、`PteConfigOf` | `axcpu`、`ax-hal`、`axvm`、`someboot` |
-| `axcpu` | `components/axcpu/src/paging.rs`、`src/{aarch64,riscv,x86_64,loongarch64}/paging.rs` | `MappingFlags`、`ArchPagingMeta`（TableMeta 实现）、`A64Pte`/`Rv64Pte`/`X64Pte`/`La64Pte` | `ax-hal`、`ax-mm`、StarryOS |
+| `axcpu` | `components/ax-cpu/src/paging.rs`、`src/{aarch64,riscv,x86_64,loongarch64}/paging.rs` | `MappingFlags`、`ArchPagingMeta`（TableMeta 实现）、`A64Pte`/`Rv64Pte`/`X64Pte`/`La64Pte` | `ax-hal`、`ax-mm`、StarryOS |
 | `axvm` | `virtualization/axvm/src/arch/*/`、`src/npt.rs` | 第二阶段页表项、几何、失效实现、`GenericNestedPageTable` | Axvisor、`axaddrspace` adapter |
 | `someboot` | `platforms/someboot/src/arch/*/paging*` | 启动页表项、几何、寄存器启用流程 | 动态平台启动 |
 
@@ -50,7 +50,7 @@ pub trait FrameAllocator: Clone + Sync + Send + 'static {
 }
 ```
 
-运行时 `os/arceos/modules/axhal/src/paging.rs::PagingAllocator` 通过 `allocate_pages(PageRequest)` 取得 `UsageKind::PageTable` 的页，再按 `FrameAllocator` 契约显式移交和归还裸页。启动期 `Ram` provider 从 early bump 分配且不逐 frame 释放。AxVM 的 `GenericFrameAllocator` 则把调用转交给 `PagingHandler`。
+运行时 `memory/ax-mm/src/paging.rs::PagingAllocator` 通过 `allocate_pages(PageRequest)` 取得 `UsageKind::PageTable` 的页，再按 `FrameAllocator` 契约显式移交和归还裸页。启动期 `Ram` provider 从 early bump 分配且不逐 frame 释放。AxVM 的 `GenericFrameAllocator` 则把调用转交给 `PagingHandler`。
 
 ### 2.2 页表项配置与错误
 
@@ -84,11 +84,11 @@ pub struct PteConfig {
 
 ## 3. 主机页表
 
-主机第一阶段不维护独立的页表 engine：`os/arceos/modules/axhal/src/paging.rs` 定义 `pub type PageTable = page_table_generic::PageTable<ArchPagingMeta, PagingAllocator>`，几何、页表项格式和失效指令全部来自 `components/axcpu` 的 `ArchPagingMeta` 与架构页表项类型。`MappingFlags` 定义主机权限位（READ/WRITE/EXECUTE/USER/DEVICE/UNCACHED）。
+主机第一阶段不维护独立的页表 engine：`memory/ax-mm/src/paging.rs` 定义 `pub type PageTable = page_table_generic::PageTable<ArchPagingMeta, PagingAllocator>`，几何、页表项格式和失效指令全部来自 `components/ax-cpu` 的 `ArchPagingMeta` 与架构页表项类型。`MappingFlags` 定义主机权限位（READ/WRITE/EXECUTE/USER/DEVICE/UNCACHED）。
 
 ### 3.1 架构元数据
 
-`ArchPagingMeta`（`components/axcpu/src/paging.rs`）为当前目标架构实现 `TableMeta`，其常量来自各架构目录的 paging 模块。当前没有 32 位 ARM 主机支持，RISC-V 主机只实现 Sv39 几何（`satp` 写入硬编码 `Mode::Sv39`；Sv48x4 只存在于第二阶段）。
+`ArchPagingMeta`（`components/ax-cpu/src/paging.rs`）为当前目标架构实现 `TableMeta`，其常量来自各架构目录的 paging 模块。当前没有 32 位 ARM 主机支持，RISC-V 主机只实现 Sv39 几何（`satp` 写入硬编码 `Mode::Sv39`；Sv48x4 只存在于第二阶段）。
 
 | 架构（axcpu 源文件） | 层数/地址形态 | 本地失效指令 |
 | --- | --- | --- |
@@ -147,7 +147,7 @@ pub struct PteConfig {
 
 ### 4.2 多核远端失效
 
-公共页表与 `ax_mm::init_memory_management()` 都不做多核 capability 校验：后者只创建内核地址空间、写根寄存器并 flush。远端失效由 `os/arceos/modules/axhal/src/cache.rs::flush_tlb_range_all_cpus()` 提供，它经 `axipi` 向 ready 的远端 CPU 发送 flush 请求并等待确认，跳过当前 CPU 与尚未 ready/已下线的 CPU（`CpuOffline`）。当前调用点是 `axruntime::kernel_mapping` 与 StarryOS `mm::access` 中解除共享内核映射的路径。
+公共页表与 `ax_mm::init_memory_management()` 都不做多核 capability 校验：后者只创建内核地址空间、写根寄存器并 flush。远端失效由 `memory/ax-mm/src/cache.rs::flush_tlb_range_all_cpus()` 提供，它经 `axipi` 向 ready 的远端 CPU 发送 flush 请求并等待确认，跳过当前 CPU 与尚未 ready/已下线的 CPU（`CpuOffline`）。当前调用点是 `axruntime::kernel_mapping` 与 StarryOS `mm::access` 中解除共享内核映射的路径。
 
 | 运行配置 | 远端失效方式 |
 | --- | --- |
@@ -169,7 +169,7 @@ ready 状态用 Release 发布、Acquire 读取。已 ready CPU 的处理器间�
 
 ## 5. AArch64 内存属性
 
-AArch64 页表项的 `AttrIndx` 必须与对应执行级的 Memory Attribute Indirection Register（内存属性间接寄存器，MAIR）slot 完全一致。运行时布局位于 `components/axcpu/src/arch/aarch64/paging.rs`（私有 `A64MemAttr` 枚举与 `pub(super) const MAIR_VALUE`），启动布局位于 `someboot` 的 AArch64 paging 模块；两者不建立反向 crate 依赖。
+AArch64 页表项的 `AttrIndx` 必须与对应执行级的 Memory Attribute Indirection Register（内存属性间接寄存器，MAIR）slot 完全一致。运行时布局位于 `components/ax-cpu/src/arch/aarch64/paging.rs`（私有 `A64MemAttr` 枚举与 `pub(super) const MAIR_VALUE`），启动布局位于 `someboot` 的 AArch64 paging 模块；两者不建立反向 crate 依赖。
 
 ### 5.1 属性槽位
 
@@ -190,11 +190,11 @@ axcpu 侧 `MAIR_VALUE` 由 `MAIR_EL1::Attr0/1/2` 字段值在 const 块中计算
 
 | 消费位置 | 使用内容 |
 | --- | --- |
-| `components/axcpu/src/arch/aarch64/init.rs` | 写 `MAIR_EL1` |
+| `components/ax-cpu/src/arch/aarch64/init.rs` | 写 `MAIR_EL1` |
 | `platforms/someboot/src/arch/aarch64/el1/mod.rs` | boot EL1 MAIR（4 个 slot） |
 | `platforms/someboot/src/arch/aarch64/el2/mod.rs` | boot EL2 MAIR（4 个 slot） |
 | `platforms/someboot/src/arch/aarch64/paging/pte.rs` | boot 页表项 index encode/decode（index 0/1/2） |
-| `components/axcpu/src/arch/aarch64/paging.rs` | Stage-1 `A64Pte` encode/decode 与 `MAIR_VALUE` |
+| `components/ax-cpu/src/arch/aarch64/paging.rs` | Stage-1 `A64Pte` encode/decode 与 `MAIR_VALUE` |
 
 DMA cache maintenance 不能仅靠把页表项改为 uncached 代替。coherent/streaming ownership 和同步时序属于 `dma-api` 与平台 cache adapter。
 
@@ -271,11 +271,11 @@ ArceOS/Starry production tree 不应直接依赖 `axvm` 的第二阶段实现；
 | 源码 | 审计重点 |
 | --- | --- |
 | `memory/page-table-generic/src/lib.rs`、`src/def.rs`、`src/frame.rs` | `FrameAllocator`、`PagingError`、frame/root 所有权 |
-| `components/axcpu/src/paging.rs` | `MappingFlags`、`ArchPagingMeta`、flush 接线 |
-| `components/axcpu/src/{aarch64,riscv,x86_64,loongarch64}/paging.rs` | 主机架构位布局和 `MappingFlags` round-trip |
+| `components/ax-cpu/src/paging.rs` | `MappingFlags`、`ArchPagingMeta`、flush 接线 |
+| `components/ax-cpu/src/{aarch64,riscv,x86_64,loongarch64}/paging.rs` | 主机架构位布局和 `MappingFlags` round-trip |
 | `memory/page-table-generic/src/map.rs`、`src/table.rs`、`src/walk.rs` | 递归 map/unmap/protect、区域映射与页尺寸选择、批量 flush 阈值、copy-from |
-| `os/arceos/modules/axhal/src/paging.rs` | runtime provider（`PagingAllocator`）与主机 Stage-1 `PageTable` 类型 |
-| `os/arceos/modules/axhal/src/cache.rs` | 多核 TLB shootdown 与 `CpuOffline` 处理 |
+| `memory/ax-mm/src/paging.rs` | runtime provider（`PagingAllocator`）与主机 Stage-1 `PageTable` 类型 |
+| `memory/ax-mm/src/cache.rs` | 多核 TLB shootdown 与 `CpuOffline` 处理 |
 | `virtualization/axvm/src/arch/*/` | 第二阶段 geometry、entry 和失效实现 |
 | `platforms/someboot/src/arch/*/paging*` | boot geometry、entry 和启用时序 |
 
@@ -330,7 +330,7 @@ PageTable::drop    不 flush，只递归释放页表 frame
 
 固定阈值避免页表修改为了记录 flush 又申请 heap。批量记录只存在于 `map_region()` 内部；调用方不能依赖 protect 或 unmap 的批量行为。
 
-四架构都是 local-only 实现，shared kernel mapping 的 unmap 还需要 `ax_hal::cache::flush_tlb_range_all_cpus()` 等待远端 CPU 完成失效。AArch64 门面先用 `dsb ishst` 发布发起 CPU 的页表写入，再向 active mask 中每个目标 CPU 发出同步软件 shootdown；目标 CPU 以 `dsb nshst → TLBI → dsb nsh → isb` 完成本地失效。
+四架构都是 local-only 实现，shared kernel mapping 的 unmap 还需要 `ax_mm::cache::flush_tlb_range_all_cpus()` 等待远端 CPU 完成失效。AArch64 门面先用 `dsb ishst` 发布发起 CPU 的页表写入，再向 active mask 中每个目标 CPU 发出同步软件 shootdown；目标 CPU 以 `dsb nshst → TLBI → dsb nsh → isb` 完成本地失效。
 
 ### 8.4 客户机映射实例
 

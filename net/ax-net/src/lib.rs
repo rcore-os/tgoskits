@@ -194,7 +194,7 @@ impl WifiEntropy {
 
 fn next_wifi_connection_entropy() -> NetResult<[u8; 32]> {
     if WIFI_ENTROPY.get().is_none() {
-        let seed = ax_hal::boot::boot_entropy().ok_or(NetError::EntropyUnavailable)?;
+        let seed = ax_plat::boot::boot_entropy().ok_or(NetError::EntropyUnavailable)?;
         WIFI_ENTROPY.call_once(|| Mutex::new(WifiEntropy::from_seed(seed)));
     }
     Ok(WIFI_ENTROPY
@@ -735,11 +735,11 @@ pub fn init_vsock(
 fn poll_protocol_until_idle(budget: &mut ProtocolPollBudget) {
     loop {
         let more = get_service().poll(&mut SOCKET_SET.inner.lock(), &SOCKET_SET.udp_ingress);
-        if let Some(reason) = budget.consume(ax_hal::time::monotonic_time_nanos()) {
+        if let Some(reason) = budget.consume(ax_time::monotonic_time_nanos()) {
             // The protocol executor runs on the protocol owner CPU, and the
             // executor thread is pinned there, so the current CPU is its owner.
             observe::report_proto_yield(observe::ProtoYieldReport {
-                owner_cpu: ax_hal::percpu::this_cpu_id(),
+                owner_cpu: ax_percpu::this_cpu_id(),
                 reason,
                 work_pending: more,
             });
@@ -747,7 +747,7 @@ fn poll_protocol_until_idle(budget: &mut ProtocolPollBudget) {
             // readiness and release CPU ownership with all network locks dropped.
             drain_deferred_poll_wakes();
             yield_network_thread();
-            budget.reset(ax_hal::time::monotonic_time_nanos());
+            budget.reset(ax_time::monotonic_time_nanos());
         }
         if !more || PROTOCOL_POLL.stopped() {
             return;
@@ -990,7 +990,7 @@ fn next_poll_delay() -> Option<Duration> {
         service.next_poll_at(&sockets)
     };
     let next = next?;
-    let now_micros = ax_hal::time::monotonic_time_nanos() / 1_000;
+    let now_micros = ax_time::monotonic_time_nanos() / 1_000;
     let next_micros = next.total_micros().max(0) as u64;
     if next_micros <= now_micros {
         Some(Duration::ZERO)
@@ -1001,7 +1001,7 @@ fn next_poll_delay() -> Option<Duration> {
 
 fn start_protocol_executor(owner_cpu: usize) {
     PROTOCOL_AFFINITY_STATUS.store(0, Ordering::Release);
-    let mut affinity = ax_task::sched::CpuSet::empty(ax_hal::cpu_num());
+    let mut affinity = ax_task::sched::CpuSet::empty(ax_percpu::cpu_num());
     assert!(
         affinity.insert(ax_task::sched::CpuId::new(owner_cpu as u32)),
         "network protocol owner CPU {owner_cpu} is outside the runtime topology"
@@ -1009,7 +1009,7 @@ fn start_protocol_executor(owner_cpu: usize) {
     let worker = ax_task::thread::ThreadBuilder::new("net-protocol".to_owned())
         .affinity(affinity)
         .spawn(move || {
-            if ax_hal::percpu::this_cpu_id() != owner_cpu {
+            if ax_percpu::this_cpu_id() != owner_cpu {
                 PROTOCOL_AFFINITY_STATUS.store(2, Ordering::Release);
                 return;
             }
@@ -1030,7 +1030,7 @@ fn start_protocol_executor(owner_cpu: usize) {
 }
 
 fn protocol_executor_main() {
-    let mut budget = ProtocolPollBudget::new(ax_hal::time::monotonic_time_nanos());
+    let mut budget = ProtocolPollBudget::new(ax_time::monotonic_time_nanos());
     loop {
         if let Some(delay) = next_poll_delay() {
             let _ = PROTOCOL_POLL.wait_timeout(delay);
@@ -1140,7 +1140,7 @@ impl DnsSocketGuard {
             StartQueryError::NameTooLong => NetError::InvalidInput,
         })?;
 
-        let start_time = ax_hal::time::monotonic_time_nanos();
+        let start_time = ax_time::monotonic_time_nanos();
         let timeout_ns = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
         let deadline = start_time.saturating_add(timeout_ns);
 
@@ -1158,7 +1158,7 @@ impl DnsSocketGuard {
                     return Ok(addrs.into_iter().map(IpAddr::from).collect());
                 }
                 Err(NetError::WouldBlock) => {
-                    if ax_hal::time::monotonic_time_nanos() >= deadline {
+                    if ax_time::monotonic_time_nanos() >= deadline {
                         return Err(NetError::TimedOut);
                     }
                     yield_network_thread();

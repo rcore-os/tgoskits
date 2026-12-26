@@ -182,10 +182,10 @@ LS2K1000 启动链路由早期引导、动态平台、中断控制器、设备�
 | 类型 | crates | feature 或实现位置 | 作用 |
 | --- | --- | --- | --- |
 | 早期启动 | `someboot` | `platforms/someboot/src/arch/loongarch64/` | 解析 U-Boot 传入的 FDT，建立页表并启动 SMP |
-| CPU 与动态平台 | `ax-cpu`、`axplat-dyn`、`ax-hal` | `components/axcpu/src/arch/loongarch64/`、`platforms/axplat-dyn/` | 提供 LoongArch64 上下文、陷阱和动态平台接口 |
+| CPU 与动态平台 | `ax-cpu`、`axplat-dyn`、`ax-hal` | `components/ax-cpu/src/arch/loongarch64/`、`platforms/axplat-dyn/` | 提供 LoongArch64 上下文、陷阱和动态平台接口 |
 | 中断控制器 | `loongarch-intc-driver`、`somehal`、`rdif-intc`、`irq-framework` | `drivers/intc/loongarch-intc-driver/`；`platforms/somehal/src/arch/loongarch64/` | OS 无关 crate 驱动 EIOINTC、PCH-PIC 与 LIOINTC；`somehal` 负责 FDT/ACPI、映射、domain、注册和级联 |
 | 驱动发现 | `rdrive`、`ax-driver` | `drivers/ax-driver/` | 根据 FDT 探测并注册板载设备 |
-| 虚拟地址布局 | `someboot`、`axplat-dyn`、`starry-kernel` | CPUCFG `VALEN`、`VirtualAddressSpaceLayout`、`UserVirtualAddressLayout` | 启动时按硬件位宽发布 canonical lower/upper half；每个 Starry MM 固化裁剪后的 Linux 风格 `TASK_SIZE`，不使用板卡 feature |
+| 虚拟地址布局 | `someboot`、`axplat-dyn`、`starryos` | CPUCFG `VALEN`、`VirtualAddressSpaceLayout`、`UserVirtualAddressLayout` | 启动时按硬件位宽发布 canonical lower/upper half；每个 Starry MM 固化裁剪后的 Linux 风格 `TASK_SIZE`，不使用板卡 feature |
 | 串口 | `ax-driver`、`some-serial`、`rdif-serial` | `ax-driver` feature `serial`；`drivers/ax-driver/src/serial/ns16550.rs` | 驱动 NS16550，并注册运行期 `ttyS0` |
 | RTC | `ax-driver` | `ax-driver` feature `rtc`；`drivers/ax-driver/src/time/loongson.rs` | 探测 `loongson,ls2k1000-rtc` |
 | SATA | `ax-driver`、`dma-api`、`rdif-block` | `ax-driver` feature `ls2k1000-ahci`；`drivers/ax-driver/src/block/ahci/` | 通过 IRQ 驱动的单槽硬件队列向文件系统提供 block device |
@@ -302,7 +302,7 @@ SG2002 路径需要 someboot 完成固件交接，并由板级支持、串口和
 | --- | --- | --- | --- |
 | 早期启动 | `someboot` | `platforms/someboot/src/arch/riscv64/` | 接收 U-Boot 传入的 FDT，建立页表并进入内核 |
 | CPU 与动态平台 | `ax-cpu`、`axplat-dyn`、`ax-hal` | `axplat-dyn` feature `thead-mae` | 提供玄铁 C906/RISC-V 上下文、陷阱和动态平台接口 |
-| 板级支持 | `starry-kernel`、`sg200x-bsp` | `starry-kernel` feature `sg2002` | 提供 SG2002 板级设备和用户态支持 |
+| 板级支持 | `starryos`、`sg200x-bsp` | `starryos` feature `sg2002` | 提供 SG2002 板级设备和用户态支持 |
 | 驱动发现 | `rdrive`、`ax-driver` | `drivers/ax-driver/` | 根据 FDT 探测并注册板载设备 |
 | 串口 | `ax-driver`、`some-serial`、`rdif-serial` | `ax-driver` feature `serial` | 注册运行期硬件控制台和 TTY |
 | SG2002 SD | `ax-driver`、`cv181x-sdhci`、`sdhci-host`、`sdmmc-protocol`、`rdif-block` | `ax-driver` feature `cv181x-sdhci` | 使用 CV181x SDHCI、ADMA2 和 IRQ 驱动的 block runtime |
@@ -371,11 +371,11 @@ picocom -b 115200 /dev/ttyUSB0
 
 看到 U-Boot 输出后，按 `Ctrl+A`，松开后按 `Ctrl+X` 退出 `picocom`。运行 `cargo starry uboot` 前必须关闭它，否则两个程序会争用同一个串口。然后运行下面的命令，并按工具提示给板卡复位或重新上电，等待它进入 U-Boot 交互阶段。
 
-本地串口启动使用 `uboot` 子命令。默认配置来自 `os/StarryOS/configs/board/licheerv-nano-sg2002-uboot.toml`，串口是 `/dev/ttyUSB0`，波特率为 `115200`：
+本地串口启动使用 `uboot` 子命令。默认配置来自 `platforms/examples/axplat-dyn/starryos/configs/board/licheerv-nano-sg2002-uboot.toml`，串口是 `/dev/ttyUSB0`，波特率为 `115200`：
 
 ```bash
 cargo starry uboot \
-  --uboot-config os/StarryOS/configs/board/licheerv-nano-sg2002-uboot.toml
+  --uboot-config platforms/examples/axplat-dyn/starryos/configs/board/licheerv-nano-sg2002-uboot.toml
 ```
 
 这条路径会构建 `riscv64gc-unknown-none-elf` 目标，并根据 SG2002 的 ITS 模板生成 FIT image，随后通过 U-Boot 的 `loady` 串口传输到 `fit_load_addr = 0x82200000`，再执行 `bootm 0x82200000`。内核入口地址为 `kernel_load_addr = 0x80200000`。
@@ -416,7 +416,7 @@ cargo xtask board ls \
 
 ```bash
 cargo starry board \
-  --board-config os/StarryOS/configs/board/licheerv-nano-sg2002-board.toml \
+  --board-config platforms/examples/axplat-dyn/starryos/configs/board/licheerv-nano-sg2002-board.toml \
   --server "$OSTOOL_SERVER" \
   --port "$OSTOOL_PORT"
 ```
@@ -448,7 +448,7 @@ cargo starry test board \
 
 这个入口读取 `test-suit/starryos/board/licheerv-nano-sg2002` 下的测试配置；当前目标板启动用例的通过标志是独立一行的 `STARRY_SG2002_BOOT_OK`，同时应看到 StarryOS 的 `root@starry:` 提示符。
 
-常规远端启动使用 `os/StarryOS/configs/board` 下的配置；板测使用 `test-suit/starryos/board/licheerv-nano-sg2002` 下的配置。若启动停在根设备探测阶段，请确认 SD 卡第二分区存在可挂载的 ext4 根文件系统。
+常规远端启动使用 `platforms/examples/axplat-dyn/starryos/configs/board` 下的配置；板测使用 `test-suit/starryos/board/licheerv-nano-sg2002` 下的配置。若启动停在根设备探测阶段，请确认 SD 卡第二分区存在可挂载的 ext4 根文件系统。
 
 ### 3.3 尚未公开的板级块设备路径
 
@@ -521,7 +521,7 @@ sudo chown -R "$(id -u):$(id -g)" tmp
 可以先做一次只验证内核、SD 卡 rootfs 和串口的最小 shell 启动。保留默认配置不动，复制一份本地临时配置：
 
 ```bash
-cp os/StarryOS/configs/board/licheerv-nano-sg2002-uboot.toml \
+cp platforms/examples/axplat-dyn/starryos/configs/board/licheerv-nano-sg2002-uboot.toml \
   tmp/sg2002-serial-shell-check.toml
 ```
 
@@ -541,4 +541,4 @@ cargo starry uboot \
 
 成功时应出现 `root@starry:~#` 提示符，并看到工具执行的 `echo STARRY_SG2002_BOOT_OK` 输出。
 
-这个办法只用于判断内核、SD 卡 rootfs、串口和最小 shell 是否正常。`init=/bin/sh` 会绕过 SD 卡上的原厂初始化脚本和厂商服务，不是日常正常启动的替代方案；不要直接改写默认的 `os/StarryOS/configs/board/licheerv-nano-sg2002-uboot.toml`，也不要提交 `tmp/` 下的临时文件。如果要在原厂 init 下正常进入完整系统，仍需单独处理厂商脚本和内核模块的兼容问题。
+这个办法只用于判断内核、SD 卡 rootfs、串口和最小 shell 是否正常。`init=/bin/sh` 会绕过 SD 卡上的原厂初始化脚本和厂商服务，不是日常正常启动的替代方案；不要直接改写默认的 `platforms/examples/axplat-dyn/starryos/configs/board/licheerv-nano-sg2002-uboot.toml`，也不要提交 `tmp/` 下的临时文件。如果要在原厂 init 下正常进入完整系统，仍需单独处理厂商脚本和内核模块的兼容问题。

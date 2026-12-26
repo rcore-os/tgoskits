@@ -1,7 +1,7 @@
-use ax_plat::irq::{
+use ax_irq::{
     self as host_irq, AutoEnable, HwIrq, IrqError, IrqId, IrqRequest, IrqReturn, ShareMode,
-    riscv64_hv as hv,
 };
+use ax_plat::irq::{ControllerIrqTrigger, riscv64_hv as hv};
 use somehal::irq::{self, IrqAffinity, IrqDomainKind, rdif_intc::IrqTranslation};
 use virtio_drivers::{
     device::rng::VirtIORng,
@@ -39,10 +39,7 @@ pub fn run() {
     assert_eq!(
         hv::activate_guest_external_sources(
             domain,
-            &[(
-                guest.hwirq.0,
-                Some(host_irq::ControllerIrqTrigger::EdgeRising)
-            )],
+            &[(guest.hwirq.0, Some(ControllerIrqTrigger::EdgeRising))],
             0,
         ),
         Err(IrqError::Unsupported),
@@ -149,7 +146,7 @@ fn verify_retirement(
     let base = ax_mm::iomap(address.into(), 0x210000).unwrap().as_usize();
     rng.enable_interrupts();
     let _irq = ax_sync::IrqSaveGuard::new();
-    let cpu = ax_hal::percpu::this_cpu_id();
+    let cpu = arceos::percpu::this_cpu_id();
     hv::activate_guest_external_sources(domain, &[(source, None)], cpu).unwrap();
 
     let word = source as usize / 32 * 4;

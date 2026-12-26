@@ -35,19 +35,19 @@ impl GuestBootPlatform for Riscv64Arch {
 }
 
 pub(crate) fn host_fdt_bootarg() -> Option<usize> {
-    ax_std::os::arceos::modules::ax_hal::dtb::try_get_bootarg()
+    ax_plat::boot::try_get_bootarg()
 }
 
 pub(crate) fn host_phys_to_virt(paddr: ax_memory_addr::PhysAddr) -> ax_memory_addr::VirtAddr {
-    ax_std::os::arceos::modules::ax_hal::mem::phys_to_virt(paddr)
+    ax_plat::mem::phys_to_virt(paddr)
 }
 
 pub(super) fn resolve_cpu_index(hardware_cpu_id: usize) -> Option<usize> {
-    ax_std::os::arceos::modules::ax_hal::topology::resolve_cpu_index(hardware_cpu_id)
+    ax_plat::cpu::resolve_cpu_index(hardware_cpu_id)
 }
 
 pub(super) fn host_cpu_count() -> usize {
-    ax_std::os::arceos::modules::ax_hal::cpu_num()
+    ax_percpu::cpu_num()
 }
 
 pub(super) fn decode_external_source(

@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use arm_vgic::{GicV3Native, IntId, VcpuInterruptBinding};
 #[cfg(feature = "rt-trace")]
-use ax_std::os::arceos::modules::ax_runtime::rt_trace;
+use ax_runtime::rt_trace;
 use axvm_types::{VmBackendError as BackendError, VmBackendResult as BackendResult, *};
 
 use crate::{

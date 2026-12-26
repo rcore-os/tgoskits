@@ -43,12 +43,12 @@ pub fn pin_to_boot_cpu() {
     use std::os::arceos::api::task::{AxCpuMask, ax_set_current_affinity};
     ax_set_current_affinity(AxCpuMask::one_shot(0)).unwrap();
     for _ in 0..256 {
-        if ax_hal::percpu::this_cpu_id() == 0 {
+        if ax_percpu::this_cpu_id() == 0 {
             return;
         }
         std::thread::yield_now();
     }
-    assert_eq!(ax_hal::percpu::this_cpu_id(), 0);
+    assert_eq!(ax_percpu::this_cpu_id(), 0);
 }
 
 #[cfg(all(feature = "kernel-access", target_arch = "aarch64"))]

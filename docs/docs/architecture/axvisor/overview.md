@@ -61,12 +61,12 @@ Axvisor 从底部宿主运行时到顶部 Guest 系统，依次经过五层。�
 | 宿主运行时层 | `ax-std`、`ax-hal`、`ax-alloc`、`ax-task` | 提供宿主机上的调度、内存、时间、控制台与硬件抽象 |
 | 虚拟化能力层 | `virtualization/axvm`、`axvm-types`、各架构 `*_vcpu`、`axdevice`、`axaddrspace` | 抽象 VM、vCPU、设备模拟/直通与客户机地址空间 |
 | API 注入层 | `virtualization/axvisor_api`、`src/hal` 中的 `api_mod_impl` | 将 ArceOS 的能力注入到更底层虚拟化组件 |
-| Axvisor 编排层 | `os/axvisor/src/*` | 初始化、VMM、shell、任务组织、Guest 启停 |
+| Axvisor 编排层 | `kernels/axvisor/src/*` | 初始化、VMM、shell、任务组织、Guest 启停 |
 | 配置与镜像层 | `configs/board/*`、`configs/vms/*`、`tmp/*`、镜像仓库 | 控制"构建什么"和"启动哪个 Guest" |
 
 ## 运行时模块
 
-Axvisor 运行时由 6 个模块组成，均位于 `os/axvisor/src/` 下。`main.rs` 负责总控，`hal` 和 `vmm` 承担大部分核心逻辑，`shell` 和 `driver` 提供交互和设备支持。
+Axvisor 运行时由 6 个模块组成，均位于 `kernels/axvisor/src/` 下。`main.rs` 负责总控，`hal` 和 `vmm` 承担大部分核心逻辑，`shell` 和 `driver` 提供交互和设备支持。
 
 | 模块 | 目录 | 职责 |
 | --- | --- | --- |
@@ -83,24 +83,11 @@ Axvisor 的核心设计围绕四个机制展开：简洁的运行时主线与复
 
 ### 运行时主线
 
-`os/axvisor/src/main.rs` 实现非常简洁：
-
-```rust
-fn main() {
-    logo::print_logo();
-    info!("Starting virtualization...");
-    ensure_hardware_support();
-    hal::enable_virtualization();
-    manager.init_builtin_catalog()?; // index builtin configs only
-    let ids = startup::selected_vm_ids(ax_hal::boot::bootargs(), manager.builtin_catalog())?;
-    manager.start_selected_vms(&ids)?;
-    shell::console_init();
-}
-```
-
-运行时主线可概括为：检查硬件支持 → 使能虚拟化 → 准备根文件系统 → 索引
-`/guest/builtin/configs` → 解析宿主 `axvisor.vm_start=<id>[,<id>...]` →
-按序创建并启动选中的 VM → 进入并发运行的管理 shell。缺少该参数时保持零个
+动态平台二进制绑定 `axvisor::start_std` 和 `axvisor::start_secondary`。初始化完成后，
+Rust 主函数调用 [`axvisor::run`](../../../../kernels/axvisor/src/run.rs)，先准备根文件系统，
+再启用宿主硬件虚拟化。内核索引 `/guest/builtin/configs`，校验宿主参数
+`axvisor.vm_start` 和 `axvisor.vm_prepare`，随后按筛选结果创建和启动客户机。
+没有指定需要创建的客户机时，内核保留零个
 已创建 VM；Web 或 shell 的 start 命令随后按 ID 延迟创建。`GuestConsoleMux` 是
 宿主控制台的唯一输入读取者。客户机输出先进入各自的有界缓存，管理 shell 保持前台；
 执行 `vm console <VM_ID>` 后才处理目标客户机的缓存。交互附着后，`Ctrl+X` 后输入
@@ -108,7 +95,7 @@ fn main() {
 
 ### 架构适配
 
-`hal/arch/` 提供四套宿主接入，AxVM 内部再为每种目标架构实现运行、机器、客户机启动、镜像装载和宿主时间等共同能力。通用虚拟处理器循环只依赖统一架构入口；处理器启动这类只有部分架构具备的动作由独立能力接口约束，没有该能力的架构无法误用。
+官方 `axvm` 功能为四种内置目标架构提供运行、机器、客户机启动、镜像装载和宿主时间等能力。外部平台可实现 `axvisor::backend::GuestBackend`，由外部实现拥有虚拟处理器执行和设备资源，并沿用 Axvisor 的根文件系统、客户机目录和宿主启动参数处理。
 
 这种分层不依靠在通用代码中反复判断架构名称。架构目录根只负责选择四个目标模块，“当前目标”命名空间集中内部类型别名和转发；AxVM 不向 Axvisor 导出架构模块或架构专用函数。宿主文件系统释放、块设备直通准备和中断路由注册都通过架构无关的宿主服务入口完成，龙芯客户机中断路由随虚拟机注册与注销自动挂接和拆除。
 

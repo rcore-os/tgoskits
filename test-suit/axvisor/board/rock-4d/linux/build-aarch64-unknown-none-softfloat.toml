@@ -5,4 +5,4 @@ features = [
 log = "Info"
 max_cpu_num = 8
 target = "aarch64-unknown-none-softfloat"
-vm_configs = ["os/axvisor/configs/vms/rock-4d/linux-smp1.toml"]
+vm_configs = ["platforms/examples/axplat-dyn/axvisor/configs/vms/rock-4d/linux-smp1.toml"]

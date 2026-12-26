@@ -25,7 +25,7 @@ TGOSKits 在 x86_64、AArch64、RISC-V 64 和 LoongArch64 上共享内存图、�
 | 设备内存属性 | 禁用缓存和写穿透页表位 | `MAIR_ELx` + `AttrIndx` | 标准页表位；玄铁扩展提供缓存/强序属性 | `MAT` 编码 |
 | DMA 缓存维护 | 无缓存维护，执行 `mfence` 序列化屏障 | 显式 clean/invalidate 与屏障 | 由平台能力决定 | 当前以数据屏障保证顺序 |
 
-失效经 `TableMeta::flush()` 进入各架构本 CPU 指令；公共层没有 Local/HardwareBroadcast 一类的范围声明类型。多 CPU 地址空间在发布页表修改前，必须由操作系统通过处理器间中断或架构提供的远程 fence 覆盖其他 CPU（`ax_hal::cache::flush_tlb_range_all_cpus()`）。AArch64 也使用软件 CPU mask 和确认协议：发起 CPU 先发布页表写入，每个目标 CPU 再执行不带 `IS` 后缀的本地 TLBI。
+失效经 `TableMeta::flush()` 进入各架构本 CPU 指令；公共层没有 Local/HardwareBroadcast 一类的范围声明类型。多 CPU 地址空间在发布页表修改前，必须由操作系统通过处理器间中断或架构提供的远程 fence 覆盖其他 CPU（`ax_mm::cache::flush_tlb_range_all_cpus()`）。AArch64 也使用软件 CPU mask 和确认协议：发起 CPU 先发布页表写入，每个目标 CPU 再执行不带 `IS` 后缀的本地 TLBI。
 
 ### 1.2 源码坐标
 
@@ -35,8 +35,8 @@ TGOSKits 在 x86_64、AArch64、RISC-V 64 和 LoongArch64 上共享内存图、�
 | --- | --- |
 | `platforms/someboot/src/lib.rs` + `src/arch/*/mod.rs` | `ArchTrait` 定义与各架构实现：地址转换、页表根、缓存和 CPU 启动 |
 | `platforms/someboot/src/arch/*/paging.rs`（AArch64 为 `paging/` 目录） | 启动页表格式和寄存器切换 |
-| `components/axcpu/src/paging.rs` | `MappingFlags`、`ArchPagingMeta` 与 `TableMeta::flush` 接线 |
-| `components/axcpu/src/{aarch64,riscv,x86_64,loongarch64}/paging.rs` | 架构页表项标志、级数、地址宽度和本地失效实现 |
+| `components/ax-cpu/src/paging.rs` | `MappingFlags`、`ArchPagingMeta` 与 `TableMeta::flush` 接线 |
+| `components/ax-cpu/src/{aarch64,riscv,x86_64,loongarch64}/paging.rs` | 架构页表项标志、级数、地址宽度和本地失效实现 |
 | `memory/page-table-generic/src/` | 可变页大小与层级的无架构递归实现 |
 | `components/axklib/src/dma.rs` | 架构无关 DMA owner 到平台缓存操作的接线 |
 
@@ -62,9 +62,9 @@ all remaining Free descriptors -> independent Buddy sections
 
 ### 2.2 页表与一致性
 
-`ArchPagingMeta` 的 x86_64 常量来自 `components/axcpu/src/arch/x86_64/paging/native.rs`，配置 4 级、48 位虚拟地址和最多 52 位物理地址。`X64Pte` 把公共读、写、执行、用户和设备属性转换为 `PRESENT`、`WRITABLE`、`NO_EXECUTE`、`USER`、`NO_CACHE` 与 `WRITE_THROUGH`。独立的 `paging/ept.rs` 拥有 Intel EPT 描述符及内存类型，VM 侧保留映射策略与几何。
+`ArchPagingMeta` 的 x86_64 常量来自 `components/ax-cpu/src/arch/x86_64/paging/native.rs`，配置 4 级、48 位虚拟地址和最多 52 位物理地址。`X64Pte` 把公共读、写、执行、用户和设备属性转换为 `PRESENT`、`WRITABLE`、`NO_EXECUTE`、`USER`、`NO_CACHE` 与 `WRITE_THROUGH`。独立的 `paging/ept.rs` 拥有 Intel EPT 描述符及内存类型，VM 侧保留映射策略与几何。
 
-`ArchPagingMeta::flush()` 经 `ax_cpu::mmu::flush_tlb` 执行本 CPU 的单页或全量失效。全量操作使用 INVPCID，或翻转并恢复 CR4.PGE，包含 global 项。因此共享内核映射被其他 CPU 使用时，上层必须先完成页表写入，再经 `ax_hal::cache::flush_tlb_range_all_cpus()` 发起远程失效，并在所有目标 CPU 确认后才释放被替换的物理页。
+`ArchPagingMeta::flush()` 经 `ax_cpu::mmu::flush_tlb` 执行本 CPU 的单页或全量失效。全量操作使用 INVPCID，或翻转并恢复 CR4.PGE，包含 global 项。因此共享内核映射被其他 CPU 使用时，上层必须先完成页表写入，再经 `ax_mm::cache::flush_tlb_range_all_cpus()` 发起远程失效，并在所有目标 CPU 确认后才释放被替换的物理页。
 
 ## 3. AArch64
 
@@ -78,7 +78,7 @@ AArch64 同时存在异常级别和内存属性寄存器差异。启动页表和
 
 ### 3.2 内存属性与失效
 
-`components/axcpu/src/arch/aarch64/paging.rs` 中的私有 `A64MemAttr` 枚举与 `pub(super) const MAIR_VALUE` 是页表项 `AttrIndx` 和 `MAIR_ELx` 的运行时事实来源。当前槽位为 Device-nGnRE、Normal write-back 和 Normal non-cacheable；`MAIR_VALUE` 由 `MAIR_EL1::Attr0/1/2` 字段值在 const 块中计算，结果为 `0x44ff04`。启动侧额外写入第四个 WriteThrough transient 槽位（见[页表分层](./page-table.md#5-aarch64-内存属性)）。
+`components/ax-cpu/src/arch/aarch64/paging.rs` 中的私有 `A64MemAttr` 枚举与 `pub(super) const MAIR_VALUE` 是页表项 `AttrIndx` 和 `MAIR_ELx` 的运行时事实来源。当前槽位为 Device-nGnRE、Normal write-back 和 Normal non-cacheable；`MAIR_VALUE` 由 `MAIR_EL1::Attr0/1/2` 字段值在 const 块中计算，结果为 `0x44ff04`。启动侧额外写入第四个 WriteThrough transient 槽位（见[页表分层](./page-table.md#5-aarch64-内存属性)）。
 
 第一阶段按地址失效在 EL1 使用 `tlbi vaae1`、在 EL2 使用 `tlbi vae2`；全量失效分别使用 `tlbi vmalle1` 和 `tlbi alle2`。这些指令都只处理目标 CPU，并以 `dsb nshst`、`dsb nsh` 和 `isb` 包住本地失效。跨 CPU 路径由发起 CPU 的 `dsb ishst` 先发布页表写入，再通过软件 shootdown mask 让每个目标 CPU 执行本地序列并等待确认；不能把地址级硬件广播和软件确认混用为两个所有者。
 
@@ -130,4 +130,4 @@ Buddy、Slab、统计和 `PageRequest` 在四个架构上使用同一控制流�
 
 新增架构时先实现物理地址规范化、普通 RAM 与设备窗口转换、当前 CPU 定位、页表项编码、页表根切换、地址转换缓存失效和 DMA 缓存维护，再接入公共 allocator。不能以“先让 Buddy 工作”为由假设内核虚拟地址等于物理地址；该假设会在重定位、受限页分配和设备访问路径中产生不同结果。
 
-页表失效能力通过 `TableMeta::flush()` 提供本核指令。若架构没有硬件广播（或只有地址级广播），多 CPU 系统必须在解除共享映射的路径接入 `ax_hal::cache::flush_tlb_range_all_cpus()` 一类的远程失效能力；不能在构建成功后才由某个调用点临时判断是否需要处理器间中断。
+页表失效能力通过 `TableMeta::flush()` 提供本核指令。若架构没有硬件广播（或只有地址级广播），多 CPU 系统必须在解除共享映射的路径接入 `ax_mm::cache::flush_tlb_range_all_cpus()` 一类的远程失效能力；不能在构建成功后才由某个调用点临时判断是否需要处理器间中断。

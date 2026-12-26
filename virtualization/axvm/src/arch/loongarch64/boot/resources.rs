@@ -1,6 +1,6 @@
 use std::{format, string::String, vec::Vec};
 
-use ax_std::os::arceos::{driver as ax_driver, modules::ax_hal};
+use ax_std::os::arceos::driver as ax_driver;
 use axvmconfig::GuestConfig;
 
 use super::UEFI_FIRMWARE_FDT_BASE;
@@ -149,8 +149,8 @@ fn acpi_passthrough_ranges(
         )?;
     }
 
-    for (index, region) in ax_hal::mem::memory_regions()
-        .filter(|region| region.flags.contains(ax_hal::mem::MemRegionFlags::DEVICE))
+    for (index, region) in ax_plat::mem::memory_regions()
+        .filter(|region| region.flags.contains(ax_plat::mem::MemRegionFlags::DEVICE))
         .enumerate()
     {
         add_acpi_passthrough_range(

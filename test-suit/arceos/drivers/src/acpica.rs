@@ -11,7 +11,7 @@ use acpica_interpreter::{
     ALREADY_EXISTS, Engine, Mode, NO_MEMORY, OK, SUPPORT, Status, aml_error_count,
     backend::{Backend, BackendRegistration, IrqHandler, PciId, Work},
 };
-use ax_hal::mem::{VirtAddr, virt_to_phys};
+use ax_plat::mem::{VirtAddr, virt_to_phys};
 
 static NOTIFY_ENTERED: AtomicBool = AtomicBool::new(false);
 static RELEASE_NOTIFY: AtomicBool = AtomicBool::new(false);
@@ -184,7 +184,7 @@ unsafe impl Backend for GuestBackend {
     }
 
     fn timer_100ns(&self) -> u64 {
-        ax_hal::time::monotonic_time_nanos() / 100
+        ax_time::monotonic_time_nanos() / 100
     }
 
     fn sleep(&self, millis: u64) -> bool {
@@ -193,7 +193,7 @@ unsafe impl Backend for GuestBackend {
     }
 
     fn stall(&self, micros: u32) {
-        ax_hal::time::busy_wait(Duration::from_micros(u64::from(micros)));
+        ax_time::busy_wait(Duration::from_micros(u64::from(micros)));
     }
 
     fn thread_id(&self) -> u64 {
@@ -201,14 +201,14 @@ unsafe impl Backend for GuestBackend {
     }
 
     fn irq_save(&self) -> usize {
-        let was_enabled = ax_hal::cpu::interrupt::irqs_enabled();
-        ax_hal::cpu::interrupt::disable_irqs();
+        let was_enabled = ax_cpu::interrupt::irqs_enabled();
+        ax_cpu::interrupt::disable_irqs();
         usize::from(was_enabled)
     }
 
     fn irq_restore(&self, flags: usize) {
         if flags != 0 {
-            ax_hal::cpu::interrupt::enable_irqs();
+            ax_cpu::interrupt::enable_irqs();
         }
     }
 

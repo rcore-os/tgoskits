@@ -41,10 +41,10 @@ fn qemu_build_groups_preserve_distinct_executable_artifacts() {
     fs::write(
         &source_c,
         format!(
-            "target = '{target}'\nfeatures = ['ax-driver/virtio-net']\nlog = 'Debug'\nrustflags = \
-             ['--cfg=case_c']\nmax_cpu_num = 2\nvm_configs = {}\n[runtime]\ntask_stack_size = \
-             0x60000\nscheduler_tick_ms = 5\n[env]\nINPUT_MODE = 'c'\nCARGO_ENCODED_RUSTFLAGS = \
-             '--cfg=base'\n",
+            "target = '{target}'\nfeatures = ['ax-driver/virtio-net', 'ax-std/net', \
+             'ax-runtime/lockdep']\nlog = 'Debug'\nrustflags = ['--cfg=case_c']\nmax_cpu_num = \
+             2\nvm_configs = {}\n[runtime]\ntask_stack_size = 0x60000\nscheduler_tick_ms = \
+             5\n[env]\nINPUT_MODE = 'c'\nCARGO_ENCODED_RUSTFLAGS = '--cfg=base'\n",
             vm_list(&vm_c),
         ),
     )
@@ -61,7 +61,7 @@ fn qemu_build_groups_preserve_distinct_executable_artifacts() {
     let mut request = ResolvedAxvisorRequest {
         source: crate::build::ConfigSource::Custom,
         package: crate::axvisor::build::AXVISOR_PACKAGE.to_string(),
-        axvisor_dir: root.path().join("os/axvisor"),
+        axvisor_dir: root.path().join("kernels/axvisor"),
         arch: "aarch64".to_string(),
         target: target.to_string(),
         smp: None,
@@ -137,13 +137,20 @@ fn qemu_build_groups_preserve_distinct_executable_artifacts() {
         !cases[0]
             .cargo
             .features
-            .contains(&"ax-std/virtio-net".to_string())
+            .contains(&"ax-driver/virtio-net".to_string())
     );
     assert!(
         cases[2]
             .cargo
             .features
-            .contains(&"ax-std/virtio-net".to_string())
+            .contains(&"ax-driver/virtio-net".to_string())
+    );
+    assert!(cases[2].cargo.features.contains(&"net".to_string()));
+    assert!(cases[2].cargo.features.contains(&"lockdep".to_string()));
+    assert!(
+        cases[2].cargo.features.iter().all(|feature| {
+            !feature.starts_with("ax-std/") && !feature.starts_with("ax-runtime/")
+        })
     );
     assert!(
         cases[2]

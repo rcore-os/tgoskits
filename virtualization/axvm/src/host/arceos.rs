@@ -11,7 +11,7 @@ use std::{
 use ax_memory_addr::PAGE_SIZE_4K;
 #[cfg(all(feature = "host-test", not(target_os = "none")))]
 use ax_memory_addr::PhysAddrRange;
-use ax_std::os::arceos::{api, modules, task as runtime_task};
+use ax_std::os::arceos::{api, task as runtime_task};
 use axvm_types::{GuestRamAccess, HostPhysAddr, HostVirtAddr};
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
@@ -46,7 +46,7 @@ pub(crate) fn exclude_allocator_ram(base: usize, size: usize) -> AxVmResult<()> 
     #[cfg(all(feature = "host-test", not(target_os = "none")))]
     let mut ranges = core::iter::empty::<(usize, usize)>();
     #[cfg(not(all(feature = "host-test", not(target_os = "none"))))]
-    let mut ranges = modules::ax_hal::mem::phys_ram_ranges();
+    let mut ranges = ax_plat::mem::phys_ram_ranges();
     let end = base
         .checked_add(size)
         .ok_or_else(|| AxVmError::invalid_config("host range wraps"))?;
@@ -76,13 +76,9 @@ impl HostMemory for ArceOsHost {
     }
 
     fn alloc_frame(&self) -> Option<HostPhysAddr> {
-        let request = modules::ax_alloc::PageRequest::contiguous(
-            NonZeroUsize::MIN,
-            modules::ax_alloc::UsageKind::PageTable,
-        );
-        let pages = modules::ax_alloc::global_allocator()
-            .allocate_pages(request)
-            .ok()?;
+        let request =
+            ax_alloc::PageRequest::contiguous(NonZeroUsize::MIN, ax_alloc::UsageKind::PageTable);
+        let pages = ax_alloc::global_allocator().allocate_pages(request).ok()?;
         // One page is one real block, and the host interface can only carry
         // its address, so the block moves into the segment it was served from.
         let Ok(segment) = pages.into_raw_contiguous() else {
@@ -92,7 +88,7 @@ impl HostMemory for ArceOsHost {
     }
 
     fn dealloc_frame(&self, paddr: HostPhysAddr) {
-        let segment = modules::ax_alloc::PageSegment {
+        let segment = ax_alloc::PageSegment {
             physical_start: paddr,
             virtual_start: self.phys_to_virt(paddr),
             page_count: NonZeroUsize::MIN,
@@ -105,8 +101,8 @@ impl HostMemory for ArceOsHost {
         // parent entry and completed invalidation, so no translation can still
         // reference the frame. The requested page count stays one.
         unsafe {
-            modules::ax_alloc::global_allocator()
-                .release_raw_contiguous(segment, modules::ax_alloc::UsageKind::PageTable);
+            ax_alloc::global_allocator()
+                .release_raw_contiguous(segment, ax_alloc::UsageKind::PageTable);
         }
     }
 
@@ -120,13 +116,10 @@ impl HostMemory for ArceOsHost {
         // aligned to the requested size, and the direct map is page-aligned,
         // so the same byte alignment keeps the virtual view faithful.
         let alignment = frame_align.max(PAGE_SIZE_4K);
-        let mut request =
-            modules::ax_alloc::PageRequest::contiguous(count, modules::ax_alloc::UsageKind::Dma);
+        let mut request = ax_alloc::PageRequest::contiguous(count, ax_alloc::UsageKind::Dma);
         request.physical_alignment = alignment;
         request.virtual_alignment = alignment;
-        let pages = modules::ax_alloc::global_allocator()
-            .allocate_pages(request)
-            .ok()?;
+        let pages = ax_alloc::global_allocator().allocate_pages(request).ok()?;
         // A contiguous request is one real block; the host interface carries
         // its address only, so the block moves into its segment.
         let Ok(segment) = pages.into_raw_contiguous() else {
@@ -139,7 +132,7 @@ impl HostMemory for ArceOsHost {
         let Some(page_count) = NonZeroUsize::new(num_frames) else {
             return;
         };
-        let segment = modules::ax_alloc::PageSegment {
+        let segment = ax_alloc::PageSegment {
             physical_start: paddr,
             virtual_start: self.phys_to_virt(paddr),
             page_count,
@@ -152,8 +145,7 @@ impl HostMemory for ArceOsHost {
         // ceased. The requested page count is the one recorded by the owner,
         // so the original block and its accounting are restored.
         unsafe {
-            modules::ax_alloc::global_allocator()
-                .release_raw_contiguous(segment, modules::ax_alloc::UsageKind::Dma);
+            ax_alloc::global_allocator().release_raw_contiguous(segment, ax_alloc::UsageKind::Dma);
         }
     }
 
@@ -165,7 +157,7 @@ impl HostMemory for ArceOsHost {
             HostVirtAddr::from_usize(paddr.as_usize())
         }
         #[cfg(not(all(feature = "host-test", not(target_os = "none"))))]
-        modules::ax_hal::mem::phys_to_virt(paddr)
+        ax_plat::mem::phys_to_virt(paddr)
     }
 
     #[cfg(any(target_arch = "x86_64", target_arch = "loongarch64"))]
@@ -175,17 +167,17 @@ impl HostMemory for ArceOsHost {
             HostPhysAddr::from_usize(vaddr.as_usize())
         }
         #[cfg(not(all(feature = "host-test", not(target_os = "none"))))]
-        modules::ax_hal::mem::virt_to_phys(vaddr)
+        ax_plat::mem::virt_to_phys(vaddr)
     }
 }
 
-impl RamOwner for modules::ax_alloc::OwnedPages {}
+impl RamOwner for ax_alloc::OwnedPages {}
 
 #[cfg(all(feature = "host-test", not(target_os = "none")))]
 impl RamOwner for StdRamOwner {}
 
 #[cfg(target_arch = "aarch64")]
-impl RamOwner for std::sync::Mutex<modules::ax_mm::LoanablePages> {
+impl RamOwner for std::sync::Mutex<ax_mm::LoanablePages> {
     fn host_accessible(&self) -> bool {
         use crate::sync::MutexExt;
         self.lock_unpoisoned().host_accessible()
@@ -214,24 +206,24 @@ impl RamOwner for std::sync::Mutex<modules::ax_mm::LoanablePages> {
 /// owner and verify both address sequences before publishing one extent.
 #[cfg(not(all(feature = "host-test", not(target_os = "none"))))]
 fn allocate_arceos_ram(request: HostRamRequest, access: GuestRamAccess) -> Option<HostRam> {
-    let mut page_request = modules::ax_alloc::PageRequest::contiguous(
+    let mut page_request = ax_alloc::PageRequest::contiguous(
         request.pages(),
         // Guest RAM is ordinary memory owned by a guest, not a DMA buffer.
-        modules::ax_alloc::UsageKind::VirtMem,
+        ax_alloc::UsageKind::VirtMem,
     );
     page_request.physical_alignment = request.physical_alignment();
     page_request.virtual_alignment = request.virtual_alignment();
     let length = request.pages().get().checked_mul(PAGE_SIZE_4K)?;
     if let Some(range) = request.physical_range() {
-        page_request.placement = modules::ax_alloc::Placement::Within(range);
+        page_request.placement = ax_alloc::Placement::Within(range);
         if range.size() == length {
-            page_request.layout = modules::ax_alloc::PageLayout::Scatter;
+            page_request.layout = ax_alloc::PageLayout::Scatter;
             // Alignment constrains the start of the extent, not each block.
             page_request.physical_alignment = PAGE_SIZE_4K;
             page_request.virtual_alignment = PAGE_SIZE_4K;
         }
     }
-    let mut pages = modules::ax_alloc::global_allocator()
+    let mut pages = ax_alloc::global_allocator()
         .allocate_pages(page_request)
         .ok()?;
     let segment = pages.linear_extent()?;
@@ -252,7 +244,7 @@ fn allocate_arceos_ram(request: HostRamRequest, access: GuestRamAccess) -> Optio
         GuestRamAccess::HostShared => Box::new(pages),
         #[cfg(target_arch = "aarch64")]
         GuestRamAccess::GuestExclusive => Box::new(std::sync::Mutex::new(
-            modules::ax_mm::LoanablePages::new(pages).ok()?,
+            ax_mm::LoanablePages::new(pages).ok()?,
         )),
         #[cfg(not(target_arch = "aarch64"))]
         GuestRamAccess::GuestExclusive => return None,
@@ -331,7 +323,7 @@ impl Drop for StdRamOwner {
 
 impl HostTime for ArceOsHost {
     fn monotonic_time(&self) -> Duration {
-        modules::ax_hal::time::monotonic_time()
+        ax_time::monotonic_time()
     }
 }
 
@@ -440,30 +432,30 @@ impl HostTimer for ArceOsHost {
 
 /// Returns the platform IRQ reserved for the physical host console.
 #[cfg(target_arch = "x86_64")]
-pub(crate) fn host_console_irq() -> Option<modules::ax_hal::irq::IrqId> {
-    modules::ax_hal::console::irq_num()
+pub(crate) fn host_console_irq() -> Option<ax_irq::IrqId> {
+    ax_plat::console::irq_num()
 }
 
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn dispatch_host_irq(vector: usize) {
-    modules::ax_hal::irq::handle_irq(vector, modules::ax_hal::irq::TrapOrigin::Kernel);
+    ax_irq::handle_irq(vector, ax_irq::TrapOrigin::Kernel);
 }
 
 impl HostCpu for ArceOsHost {
     type CpuMask = api::task::AxCpuMask;
 
     fn cpu_count(&self) -> usize {
-        modules::ax_hal::cpu_num()
+        ax_percpu::cpu_num()
     }
 
     fn this_cpu_id(&self) -> usize {
-        modules::ax_hal::percpu::this_cpu_id()
+        ax_percpu::this_cpu_id()
     }
 }
 
 pub(crate) type ArceOsThreadHandle = runtime_task::thread::ThreadHandle;
 pub(crate) type ArceOsThreadWakeHandle = runtime_task::thread::ThreadWakeHandle;
-pub(crate) type ArceOsIrqError = modules::ax_hal::irq::IrqError;
+pub(crate) type ArceOsIrqError = ax_irq::IrqError;
 pub(crate) type ArceOsWaitQueueHandle = api::task::AxWaitQueueHandle;
 use runtime_task::time::MonotonicDeadline as ArceOsMonotonicDeadline;
 pub(crate) use runtime_task::{
@@ -549,7 +541,7 @@ pub(crate) fn current_thread() -> ArceOsThreadHandle {
 }
 
 pub(crate) fn cpu_set_from_raw_bits(bits: usize) -> ArceOsCpuSet {
-    let cpu_count = modules::ax_hal::cpu_num();
+    let cpu_count = ax_percpu::cpu_num();
     let mut affinity = ArceOsCpuSet::empty(cpu_count);
     for cpu_id in 0..cpu_count.min(usize::BITS as usize) {
         if bits & (1usize << cpu_id) != 0 {
@@ -560,7 +552,7 @@ pub(crate) fn cpu_set_from_raw_bits(bits: usize) -> ArceOsCpuSet {
 }
 
 pub(crate) fn cpu_set_one(cpu_id: usize) -> ArceOsCpuSet {
-    let mut affinity = ArceOsCpuSet::empty(modules::ax_hal::cpu_num());
+    let mut affinity = ArceOsCpuSet::empty(ax_percpu::cpu_num());
     assert!(
         affinity.insert(ArceOsCpuId::new(cpu_id as u32)),
         "AxVM task CPU {cpu_id} is outside the runtime topology"
@@ -569,7 +561,7 @@ pub(crate) fn cpu_set_one(cpu_id: usize) -> ArceOsCpuSet {
 }
 
 pub(crate) fn current_cpu_id() -> usize {
-    modules::ax_hal::percpu::this_cpu_id()
+    ax_percpu::this_cpu_id()
 }
 
 pub(crate) fn yield_now() {
@@ -588,7 +580,7 @@ pub(crate) fn wait_queue_wake(queue: &api::task::AxWaitQueueHandle, count: u32) 
 }
 
 pub(crate) fn send_ipi(cpu_id: usize) {
-    if modules::ax_hal::percpu::this_cpu_id() == cpu_id {
+    if ax_percpu::this_cpu_id() == cpu_id {
         return;
     }
     ax_std::os::arceos::irq::notify_cpu(cpu_id)
@@ -601,22 +593,22 @@ pub(crate) fn run_on_cpu_sync(
     arg: *mut (),
 ) -> Result<(), ArceOsIrqError> {
     // SAFETY: the caller guarantees that `arg` stays valid until the target CPU
-    // has executed `f`; `ax_hal` provides the synchronous completion boundary.
-    unsafe { modules::ax_hal::irq::run_on_cpu_sync(modules::ax_hal::irq::CpuId(cpu_id), f, arg) }
+    // has executed `f`; `ax_irq` provides the synchronous completion boundary.
+    unsafe { ax_irq::run_on_cpu_sync(ax_irq::CpuId(cpu_id), f, arg) }
 }
 
 fn send_ipi_to_all_except_current(cpu_num: usize) {
     if cpu_num <= 1 {
         return;
     }
-    let cpu_id = modules::ax_hal::percpu::this_cpu_id();
+    let cpu_id = ax_percpu::this_cpu_id();
     for target_cpu in 0..cpu_num {
         if target_cpu == cpu_id {
             continue;
         }
-        modules::ax_hal::irq::send_ipi(
-            modules::ax_hal::irq::ipi_irq(),
-            modules::ax_hal::irq::IpiTarget::Cpu(modules::ax_hal::irq::CpuId(target_cpu)),
+        ax_irq::send_ipi(
+            ax_irq::ipi_irq(),
+            ax_irq::IpiTarget::Cpu(ax_irq::CpuId(target_cpu)),
         )
         .unwrap_or_else(|err| {
             panic!("failed to deliver AxVM broadcast IPI to CPU {target_cpu}: {err:?}")
@@ -625,7 +617,7 @@ fn send_ipi_to_all_except_current(cpu_num: usize) {
 }
 
 pub fn shutdown_host_filesystems() -> AxVmResult {
-    modules::ax_fs_ng::shutdown_filesystems()
+    ax_fs_ng::shutdown_filesystems()
         .map_err(|error| AxVmError::host("shut down host filesystems", error))?;
     let released = ax_block::block::runtime::release_block_irqs_for_passthrough()
         .map_err(|error| AxVmError::host("release host filesystem block IRQs", error))?;
@@ -679,8 +671,8 @@ pub(crate) fn qemu_block_passthrough_pci_info() -> ax_driver::probe::pci::PciInf
 #[cfg(all(feature = "host-fs", target_arch = "x86_64"))]
 pub(crate) fn resolve_binding_irq(
     binding: ax_driver::BindingIrq,
-) -> Result<modules::ax_hal::irq::IrqId, modules::ax_hal::irq::IrqError> {
-    use modules::ax_hal::irq;
+) -> Result<ax_irq::IrqId, ax_irq::IrqError> {
+    use ax_irq as irq;
 
     if let Some(irq) = binding.irq_id() {
         return Ok(irq);
@@ -698,12 +690,8 @@ pub(crate) fn intx_forwarding_trigger(
     match binding {
         ax_driver::BindingIrq::Source(ax_driver::BindingIrqSource::AcpiGsiRoute(route)) => {
             match route.trigger {
-                modules::ax_hal::irq::AcpiIrqTrigger::Edge => {
-                    crate::InterruptTriggerMode::EdgeTriggered
-                }
-                modules::ax_hal::irq::AcpiIrqTrigger::Level => {
-                    crate::InterruptTriggerMode::LevelTriggered
-                }
+                ax_irq::AcpiIrqTrigger::Edge => crate::InterruptTriggerMode::EdgeTriggered,
+                ax_irq::AcpiIrqTrigger::Level => crate::InterruptTriggerMode::LevelTriggered,
             }
         }
         _ => crate::InterruptTriggerMode::LevelTriggered,

@@ -77,7 +77,7 @@ cd /tmp/tgoskits-syscall-hunt/repo
 git config user.name 'StarryOS Codex Syscall Hunt'
 git config user.email 'codex-syscall-hunt@example.invalid'
 test -f AGENTS.md
-test -d os/StarryOS/kernel
+test -d kernels/starryos/kernel
 test -d test-suit/starryos
 git status --short
 echo "STARRY_TGOSKITS_SYSCALL_HUNT_REPO_READY"

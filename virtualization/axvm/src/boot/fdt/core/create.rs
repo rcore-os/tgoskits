@@ -1942,7 +1942,7 @@ mod tests {
     fn orangepi_5_plus_guest_fdt_does_not_expose_host_cpu_power_controls() {
         let host = Fdt::from_bytes(include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../os/axvisor/configs/board/orangepi-5-plus.dtb"
+            "/../../platforms/examples/axplat-dyn/axvisor/configs/board/orangepi-5-plus.dtb"
         )))
         .unwrap();
         let vm_cfg = AxVMConfig::new(AxVMConfigParams {
@@ -2253,7 +2253,8 @@ mod tests {
     #[test]
     fn root_baseline_strips_host_owned_power_providers_without_dangling_dependencies() {
         let host = Fdt::from_bytes(include_bytes!(
-            "../../../../../../os/axvisor/configs/board/orangepi-5-plus.dtb"
+            "../../../../../../platforms/examples/axplat-dyn/axvisor/configs/board/\
+             orangepi-5-plus.dtb"
         ))
         .unwrap();
         let selectors = std::vec!["/".into()];

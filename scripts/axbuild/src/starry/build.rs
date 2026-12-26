@@ -20,7 +20,7 @@ use crate::{
     support::process::{ProcessExt, find_optional_host_binary},
 };
 
-const STARRY_MMU_FEATURE: &str = "ax-std/paging";
+const STARRY_MMU_FEATURE: &str = "starryos/paging";
 const STARRY_SYMBOLIZATION_RUSTFLAGS: &[&str] = &[
     "-Cdebuginfo=2",
     "-Cstrip=none",
@@ -70,7 +70,11 @@ fn patch_starry_cargo_config(
     metadata: &Metadata,
 ) -> anyhow::Result<()> {
     cargo.package = request.package.clone();
-    ensure_starry_bin_arg(&mut cargo.args, &request.package, metadata)?;
+    if request.package == crate::context::STARRY_PACKAGE {
+        cargo.bin = Some("starryos".into());
+    } else {
+        ensure_starry_bin_arg(&mut cargo.args, &request.package, metadata)?;
+    }
     apply_starry_bin_override(cargo)?;
     cargo
         .env
@@ -466,8 +470,7 @@ fn apply_starry_bin_override(cargo: &mut Cargo) -> anyhow::Result<()> {
         }
         args.push(arg.clone());
     }
-    args.push("--bin".to_string());
-    args.push(bin);
+    cargo.bin = Some(bin);
     cargo.args = args;
     Ok(())
 }

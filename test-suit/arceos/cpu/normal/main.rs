@@ -10,3 +10,9 @@ fn main() {
     run_selected_batch();
     std::process::exit(0);
 }
+
+axplat_dyn::entry!(start, arceos::start_secondary);
+
+fn start(boot: arceos::PrimaryBoot) -> ! {
+    arceos::start(boot, || main())
+}

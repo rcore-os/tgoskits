@@ -244,6 +244,25 @@ fn complete_range_invalidation<T: TableMeta>(vaddr: VirtAddr, page_size: usize) 
     }
 }
 
+bitflags::bitflags! {
+    /// Runtime stage-1 mapping permissions and memory attributes.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct MappingFlags: usize {
+        /// The memory is readable.
+        const READ = 1 << 0;
+        /// The memory is writable.
+        const WRITE = 1 << 1;
+        /// The memory is executable.
+        const EXECUTE = 1 << 2;
+        /// The memory is accessible from a lower-privileged context.
+        const USER = 1 << 3;
+        /// The memory is device memory.
+        const DEVICE = 1 << 4;
+        /// The memory is uncached.
+        const UNCACHED = 1 << 5;
+    }
+}
+
 /// Architecture-specific page-table geometry and TLB cooperation contract.
 pub trait TableMeta: Sync + Send + Clone + Copy + 'static {
     /// Page-table entry representation used at every level.
@@ -252,14 +271,33 @@ pub trait TableMeta: Sync + Send + Clone + Copy + 'static {
     /// 页面大小（支持4KB、16KB、64KB等）
     const PAGE_SIZE: usize;
 
-    /// 各级索引位数数组，从最高级到最低级
-    const LEVEL_BITS: &[usize];
+    /// Index widths for tables with compile-time geometry, from root to leaf.
+    ///
+    /// Link-time providers must implement [`Self::level_bits`] instead.
+    const LEVEL_BITS: &[usize] = panic!("page-table geometry is supplied by the linked backend");
 
-    /// 大页最高支持的级别
-    const MAX_BLOCK_LEVEL: usize;
+    /// Highest block level for tables with compile-time geometry.
+    ///
+    /// Link-time providers must implement [`Self::max_block_level`] instead.
+    const MAX_BLOCK_LEVEL: usize = panic!("block geometry is supplied by the linked backend");
 
-    /// Whether addresses must fit the address width described by [`LEVEL_BITS`].
+    /// Whether addresses must fit the address width described by the levels.
     const STRICT_ADDRESS_WIDTH: bool = false;
+
+    /// Returns index widths from root to leaf.
+    fn level_bits() -> &'static [usize] {
+        Self::LEVEL_BITS
+    }
+
+    /// Returns the highest level that accepts a block descriptor.
+    fn max_block_level() -> usize {
+        Self::MAX_BLOCK_LEVEL
+    }
+
+    /// Reports whether the walker must reject addresses outside the geometry.
+    fn strict_address_width() -> bool {
+        Self::STRICT_ADDRESS_WIDTH
+    }
 
     /// Converts an address reconstructed from page-table indexes into the
     /// architecture's virtual-address representation.

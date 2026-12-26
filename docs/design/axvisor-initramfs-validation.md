@@ -78,8 +78,8 @@ CI 规划器检查使用 `uv run --python 3.13 --no-project python3 -m unittest 
 
 ```bash
 cargo xtask ktest qemu -p axvisor --test axtest --arch aarch64 \
-  --config os/axvisor/tests/build-memory-root-aarch64.toml \
-  --qemu-config os/axvisor/tests/qemu-memory-root-aarch64.toml
+  --config kernels/axvisor/tests/build-memory-root-aarch64.toml \
+  --qemu-config kernels/axvisor/tests/qemu-memory-root-aarch64.toml
 ```
 
 Axvisor HTTP 日志分别记录切根后 `releasing decoded ramfs filesystem (53532221 file bytes)`；客户机重建使用已经安装的配置与镜像。SVM Smoke 同时检查宿主 NVMe 读写和双 VM 可写磁盘隔离。内核测试工具会自动接测试盘，因此无驱动用例证明驱动不可用的分支；SVM direct ACPI 使用编入 NVMe 驱动但未接宿主盘、继承 `root=/dev/nvme0n1 rw` 的配置，证明无宿主设备分支。

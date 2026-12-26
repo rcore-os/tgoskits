@@ -93,7 +93,7 @@ somehal 的架构后端通过 `rdrive::module_driver!` 注册一系列内置 dri
 - FDT interrupt specifier 保留 controller owner 和原始 cells。
 - ACPI PCI INTx route 保留 trigger、polarity、controller 和 input。
 - PCI fallback 的 legacy interrupt line 只作为兼容路径。
-- 运行时注册 handler 时使用 `ax_hal::irq::resolve_irq_source(...)` 或平台等价 resolver。
+- 运行时注册 handler 时使用 `ax_irq::resolve_irq_source(...)` 或平台等价 resolver。
 
 `ax_plat::irq::IrqSource` 是源码侧的判别枚举，区分 legacy、ACPI GSI、PCI INTx、CPU-local、percpu 等。平台 resolver 不应通过向量加减、固定偏移或裸数字猜测 IRQ。缺失、malformed 或不支持的 source 应返回错误，具体 resolver 行为见 [somehal.md](somehal.md) 中各架构 `PlatOp::resolve_irq_source` 的实现。
 

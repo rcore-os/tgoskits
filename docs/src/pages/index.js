@@ -92,7 +92,7 @@ const iconLibrary = {
 /* ── Component Workspace Diagram ─────────────────────────── */
 function ComponentWorkspaceDiagram() {
   const repos = [
-    { name: 'axcpu', path: 'components/axcpu', tone: 'memory' },
+    { name: 'axcpu', path: 'components/ax-cpu', tone: 'memory' },
     { name: 'arm_vgic', path: 'virtualization/arm_vgic', tone: 'virtualization' },
     { name: 'rockchip-npu', path: 'drivers/npu/rockchip-npu', tone: 'driver' },
   ];

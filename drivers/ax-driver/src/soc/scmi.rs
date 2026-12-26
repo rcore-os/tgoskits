@@ -514,7 +514,9 @@ mod tests {
 
     #[test]
     fn protected_clock_ids_guard_cpu_memory_and_console_consumers() {
-        let bytes = include_bytes!("../../../../os/axvisor/configs/board/orangepi-5-plus.dtb");
+        let bytes = include_bytes!(
+            "../../../../platforms/examples/axplat-dyn/axvisor/configs/board/orangepi-5-plus.dtb"
+        );
         let fdt = fdt_edit::Fdt::from_bytes(bytes).unwrap();
         let protocol_phandle = fdt
             .get_by_path_id("/firmware/scmi/protocol@14")

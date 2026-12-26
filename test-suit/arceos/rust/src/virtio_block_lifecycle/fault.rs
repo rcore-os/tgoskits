@@ -186,10 +186,8 @@ impl Transport for ResetFaultTransport {
         assert!(!self.reset_requested, "doorbell after reset started");
         if matches!(self.fault, Fault::None) {
             let (descriptors, driver, size) = self.queue_memory.expect("configured queue");
-            let ram = |address: PhysAddr| {
-                ax_std::os::arceos::modules::ax_hal::mem::phys_to_virt((address as usize).into())
-                    .as_ptr()
-            };
+            let ram =
+                |address: PhysAddr| ax_plat::mem::phys_to_virt((address as usize).into()).as_ptr();
             // SAFETY: This hook runs under the queue owner's publication lock.
             // queue_set supplied live, aligned split-ring RAM. The driver has
             // published one request and retains it until completion; the device

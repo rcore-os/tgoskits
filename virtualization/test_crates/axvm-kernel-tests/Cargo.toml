@@ -27,7 +27,8 @@ tls = ["axvm/tls"]
 axvm.workspace = true
 
 [dev-dependencies]
+axplat-dyn = {workspace = true, features = ["smp", "hv", "tls"]}
+ax-plat.workspace = true
 axtest.workspace = true
-ax-hal.workspace = true
-ax-runtime = { workspace = true, features = ["deferred-rootfs"] }
+ax-runtime = { workspace = true, features = ["fs"] }
 ax-std = { workspace = true, features = ["alloc"] }

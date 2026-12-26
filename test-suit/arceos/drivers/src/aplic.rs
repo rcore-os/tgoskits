@@ -1,11 +1,7 @@
-extern crate ax_std as std;
-
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use ax_plat::irq::{
-    self as host, AutoEnable, ControllerIrqTrigger, HwIrq, IrqError, IrqId, IrqRequest, IrqReturn,
-    ShareMode, riscv64_hv as hv,
-};
+use ax_irq::{self as host, AutoEnable, HwIrq, IrqError, IrqId, IrqRequest, IrqReturn, ShareMode};
+use ax_plat::irq::{ControllerIrqTrigger, riscv64_hv as hv};
 
 // QEMU virt leaves source 42 unwired; this test exclusively owns it.
 const SOURCE: u32 = 42;
@@ -21,7 +17,7 @@ pub(super) fn publish_physical_external_claim(source: u32) -> bool {
     if source != SOURCE {
         return false;
     }
-    IRQ_CPU.store(ax_hal::percpu::this_cpu_id(), Ordering::Relaxed);
+    IRQ_CPU.store(arceos::percpu::this_cpu_id(), Ordering::Relaxed);
     RECEIVED.fetch_add(1, Ordering::Release);
     true
 }
@@ -41,10 +37,10 @@ fn wait(expected: usize) {
     );
 }
 pub fn run() {
-    assert_eq!(std::os::arceos::modules::ax_hal::cpu_num(), 2);
+    assert_eq!(arceos::percpu::cpu_num(), 2);
     use std::os::arceos::api::task::{AxCpuMask, ax_set_current_affinity};
     ax_set_current_affinity(AxCpuMask::one_shot(0)).unwrap();
-    while ax_hal::percpu::this_cpu_id() != 0 {
+    while arceos::percpu::this_cpu_id() != 0 {
         std::thread::yield_now();
     }
     let (address, controller, other_controller) = rdrive::with_fdt(|tree| {
@@ -274,7 +270,7 @@ pub fn run() {
         // completion for a guest that did not accept the claim.
         inject(44);
         assert_eq!(
-            host::handle(
+            ax_plat::irq::handle(
                 host::TrapVector((1usize << 63) | 9),
                 host::IrqOrigin::Kernel
             ),

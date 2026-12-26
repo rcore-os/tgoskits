@@ -295,7 +295,7 @@ pub(super) fn pass_std_build_nested_features(
 
 pub(super) fn axstd_feature_name(feature: &str) -> &str {
     feature
-        .strip_prefix("ax-hal/")
+        .strip_prefix("axplat-dyn/")
         .or_else(|| feature.strip_prefix("ax-driver/"))
         .unwrap_or(feature)
 }

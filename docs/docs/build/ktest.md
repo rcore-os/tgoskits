@@ -7,7 +7,7 @@ sidebar_label: "内核测试"
 
 `cargo xtask ktest` 为 workspace 中声明为 `harness = false` 的 Cargo `[[test]]` target 提供统一的 QEMU 和板卡执行路径。它不是 host 端的 `cargo test`：测试目标会作为 ArceOS、StarryOS 或 Axvisor 内核镜像构建，并在目标运行环境输出 axtest 标记。只有依赖目标架构、内核运行时、真实设备或板卡的测例才使用 axtest；可在宿主确定性运行的算法、状态机、格式化和参数校验测试统一使用普通 `#[test]`。完整契约见仓库文档 `docs/design/axtest-cargo-integration.md`。
 
-axtest target 由拥有完整运行时的上层 consumer（例如 `starry-kernel`、Axvisor）或专用板卡
+axtest target 由拥有完整运行时的上层 consumer（例如 `starryos`、Axvisor）或专用板卡
 测试包持有。`ax-runtime`、`ax-hal`、`ax-task`、`axbacktrace`、`ax-fs-ng` 等启动依赖库不
 单独创建 target：其私有纯逻辑使用 std 单元测试，需要真实 ArceOS 的行为放入
 `test-suit/arceos/rust`，并且只调用生产公开 API。
@@ -16,7 +16,7 @@ axtest target 由拥有完整运行时的上层 consumer（例如 `starry-kernel
 
 `qemu` 从 Cargo metadata 建立 workspace 执行计划；`board` 显式选择一个 package 和 test target。两种模式都只接收明确的 `harness = false` target，避免误把 host 测试当作内核测试执行。
 
-Starry 的主 CI 矩阵在四个架构的普通 QEMU 套件后追加 `starry-kernel` 测例。AArch64
+Starry 的主 CI 矩阵在四个架构的普通 QEMU 套件后追加 `starryos` 测例。AArch64
 行通过 `--config test-suit/starryos/qemu/standard/build-aarch64-unknown-none-softfloat.toml` 复用
 普通 QEMU 的 RGA 与 kernel-TLS 配置，避免执行默认无 RGA 的 kernel 构建。普通 QEMU 的
 C/LTP 与 `axtest_kernel` 仍是两条独立的运行时断言链。
@@ -108,9 +108,9 @@ runtime = "arceos" # starry | axvisor | board
 
 | 运行时 | Build Config | QEMU Config |
 | --- | --- | --- |
-| ArceOS | package `build-<target>.toml`，否则对应静态 QEMU 预设 | package `qemu-<arch>.toml`，否则 `os/arceos/configs/qemu/qemu-<arch>.toml` |
-| StarryOS | 对应静态 QEMU 预设 | `os/StarryOS/configs/qemu/qemu-<arch>.toml` |
-| Axvisor | 对应静态 QEMU 预设 | `os/axvisor/configs/qemu/qemu-<arch>.toml` |
+| ArceOS | package `build-<target>.toml`，否则对应静态 QEMU 预设 | package `qemu-<arch>.toml`，否则 `platforms/examples/axplat-dyn/arceos/configs/qemu/qemu-<arch>.toml` |
+| StarryOS | 对应静态 QEMU 预设 | `platforms/examples/axplat-dyn/starryos/configs/qemu/qemu-<arch>.toml` |
+| Axvisor | 对应静态 QEMU 预设 | `platforms/examples/axplat-dyn/axvisor/configs/qemu/qemu-<arch>.toml` |
 
 StarryOS 会准备其 managed rootfs；Axvisor 会准备当前 arch 的 managed rootfs。随后 QEMU drive 被替换为该镜像，并追加以下判定标记：
 
@@ -138,7 +138,7 @@ cargo xtask ktest qemu
 cargo xtask ktest qemu --workspace --arch x86_64
 
 # 显式 package/target
-cargo xtask ktest qemu -p starry-kernel --test axtest_kernel --arch x86_64
+cargo xtask ktest qemu -p starryos --test axtest_kernel --arch x86_64
 
 # 显式 TOML 与覆盖率捕获
 cargo xtask ktest qemu -p axvisor --test axtest \

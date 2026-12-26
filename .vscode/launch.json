@@ -44,7 +44,7 @@
       "postRunCommands": [
         // "breakpoint set --file ${workspaceFolder}/platforms/axplat-dyn/src/boot.rs --line 8",
         "breakpoint set --name ax_plat::call_main",
-        "breakpoint set --file ${workspaceFolder}/os/arceos/modules/axruntime/src/lib.rs --line 141",
+        "breakpoint set --file ${workspaceFolder}/components/ax-runtime/src/lib.rs --line 141",
         "breakpoint set --file ${workspaceFolder}/apps/arceos/helloworld/src/main.rs --line 30"
       ],
       "sourceLanguages": [
@@ -69,7 +69,7 @@
         "gdb-remote 127.0.0.1:1234"
       ],
       "postRunCommands": [
-        "breakpoint set --file ${workspaceFolder}/os/axvisor/src/main.rs --line 65",
+        "breakpoint set --name axvisor::run::run",
         "continue"
       ],
       "sourceLanguages": [
@@ -94,8 +94,8 @@
         "gdb-remote 127.0.0.1:1234"
       ],
       "postRunCommands": [
-        "breakpoint set --file ${workspaceFolder}/platforms/axplat-dyn/src/boot.rs --line 8",
-        "breakpoint set --file ${workspaceFolder}/os/axvisor/src/main.rs --line 65"
+        "breakpoint set --name axplat_dyn::boot::start_primary",
+        "breakpoint set --name axvisor::run::run"
       ],
       "sourceLanguages": [
         "rust"
@@ -144,7 +144,7 @@
       "postRunCommands": [
         // "breakpoint set --file ${workspaceFolder}/platforms/axplat-dyn/src/boot.rs --line 8",
         "breakpoint set --name ax_plat::call_main",
-        "breakpoint set --file ${workspaceFolder}/os/arceos/modules/axruntime/src/lib.rs --line 141",
+        "breakpoint set --file ${workspaceFolder}/components/ax-runtime/src/lib.rs --line 141",
         "breakpoint set --name starry_kernel::entry::init",
         "breakpoint set --hardware true --name main"
       ],

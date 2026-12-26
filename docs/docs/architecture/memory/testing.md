@@ -312,7 +312,7 @@ no operation-sized snapshot or plan allocation
 
 ### 8.3 Starry MM 事务与 ownership 用例
 
-Starry 没有独立 `starry-mm` crate；可纯状态验证的生命周期、receipt、rmap 和 tag allocator 测试位于 `starry-kernel` axtest，真实 PTE、fault 与 syscall 语义由 grouped QEMU system case 覆盖。每个故障注入都要在旧实现上确定性失败，再由同一用例证明修复。
+Starry 没有独立 `starry-mm` crate；可纯状态验证的生命周期、receipt、rmap 和 tag allocator 测试位于 `starryos` axtest，真实 PTE、fault 与 syscall 语义由 grouped QEMU system case 覆盖。每个故障注入都要在旧实现上确定性失败，再由同一用例证明修复。
 
 | 检查对象 | 注入或交错 | 必须保持的不变量 |
 | --- | --- | --- |
@@ -328,7 +328,7 @@ Starry 没有独立 `starry-mm` crate；可纯状态验证的生命周期、rece
 
 ```sh
 cargo xtask ktest qemu \
-  -p starry-kernel \
+  -p starryos \
   --test axtest_kernel \
   --arch x86_64
 ```

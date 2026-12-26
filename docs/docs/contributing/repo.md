@@ -142,7 +142,7 @@ url,branch,target_dir,category,description
 |------|:----:|------|------|
 | `url` | 是 | 组件仓库 URL | `https://github.com/arceos-org/ax-cpu` |
 | `branch` | 否 | 建议跟踪的分支；留空时由 `repo.py` 自动检测 | `dev` |
-| `target_dir` | 是 | 组件在主仓库中的路径 | `components/axcpu` |
+| `target_dir` | 是 | 组件在主仓库中的路径 | `components/ax-cpu` |
 | `category` | 否 | 组件分类 | `ArceOS` |
 | `description` | 否 | 备注描述 | `CPU abstraction component` |
 

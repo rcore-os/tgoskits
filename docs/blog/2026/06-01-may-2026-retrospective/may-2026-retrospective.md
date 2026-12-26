@@ -92,7 +92,7 @@ CI 方面，本月继续围绕 release、fork、hosted Axvisor 测试和 runner 
 
 ### Rust std 支持
 
-本月 ArceOS Rust 标准库支持正式进入工作区。相关工作先通过 PR #374 合入，随后因集成风险通过 PR #548 回滚；在完成接口命名、构建脚本、POSIX/hermit ABI 支撑和示例配置调整后，最终由 PR #561 重新合入。当前源码位于 `os/arceos/ulib/arceos-rust`，并包含 `arceos-rust-interface`、std 示例应用和多架构测试配置。后续 PR 继续补齐 linker script 路径、发布元数据，以及 I/O、线程和 Tokio 等测试覆盖。
+本月 ArceOS Rust 标准库支持正式进入工作区。相关工作先通过 PR #374 合入，随后因集成风险通过 PR #548 回滚；在完成接口命名、构建脚本、POSIX/hermit ABI 支撑和示例配置调整后，最终由 PR #561 重新合入。当前源码位于 `kernels/arceos/ulib/arceos-rust`，并包含 `arceos-rust-interface`、std 示例应用和多架构测试配置。后续 PR 继续补齐 linker script 路径、发布元数据，以及 I/O、线程和 Tokio 等测试覆盖。
 
 - [PR #374](https://github.com/rcore-os/tgoskits/pull/374) — ArceOS Rust standard library 支持首次合入（eternalcomet）
 - [PR #548](https://github.com/rcore-os/tgoskits/pull/548) — 回滚 #374 以处理集成风险（周睿）

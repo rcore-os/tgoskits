@@ -1,0 +1,16 @@
+args = [
+  "-machine",
+  "k230",
+  "-smp",
+  "1",
+  "-m",
+  "2G",
+  "-nographic",
+  "-dtb",
+  "${workspace}/platforms/examples/axplat-dyn/starryos/configs/board/k230-canmv.dtb",
+  "-drive",
+  "if=sd,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-riscv64-alpine.img",
+]
+uefi = false
+to_bin = true
+fail_regex = ["(?i)\\bpanic(?:ked)?\\b"]

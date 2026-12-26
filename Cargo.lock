@@ -298,6 +298,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "arceos"
+version = "0.1.0"
+dependencies = [
+ "ax-alloc",
+ "ax-driver",
+ "ax-fs-ng",
+ "ax-irq",
+ "ax-log",
+ "ax-mm",
+ "ax-net",
+ "ax-percpu",
+ "ax-plat",
+ "ax-runtime",
+ "ax-std",
+ "ax-time",
+ "axplat-arch",
+ "cpu-local",
+]
+
+[[package]]
 name = "arceos-arce-agent"
 version = "0.2.0"
 dependencies = [
@@ -313,10 +333,12 @@ dependencies = [
 name = "arceos-axtest-sg2002-usb-msc"
 version = "0.1.0"
 dependencies = [
+ "arceos",
  "ax-driver",
- "ax-hal",
+ "ax-irq",
  "ax-runtime",
  "ax-std",
+ "ax-time",
  "axplat-dyn",
  "axtest",
  "crab-usb",
@@ -327,9 +349,10 @@ dependencies = [
 name = "arceos-component-bench"
 version = "0.1.0"
 dependencies = [
+ "ax-cpu",
  "ax-crate-interface",
- "ax-hal",
  "ax-mm",
+ "ax-plat",
  "ax-std",
  "object 0.40.0",
 ]
@@ -338,10 +361,12 @@ dependencies = [
 name = "arceos-cpu-normal-freestanding"
 version = "0.1.0"
 dependencies = [
+ "arceos",
  "arceos-cpu-tests",
  "arceos-test-build",
  "ax-alloc",
  "ax-std",
+ "axplat-dyn",
  "toml",
 ]
 
@@ -349,10 +374,12 @@ dependencies = [
 name = "arceos-cpu-normal-std"
 version = "0.1.0"
 dependencies = [
+ "arceos",
  "arceos-cpu-tests",
  "arceos-test-build",
  "ax-alloc",
  "ax-std",
+ "axplat-dyn",
  "toml",
 ]
 
@@ -363,10 +390,14 @@ dependencies = [
  "ax-alloc",
  "ax-cpu",
  "ax-driver",
- "ax-hal",
+ "ax-irq",
  "ax-mm",
+ "ax-percpu",
+ "ax-plat",
  "ax-runtime",
  "ax-std",
+ "ax-time",
+ "axplat-arch",
  "someboot",
  "trait-ffi",
 ]
@@ -376,16 +407,19 @@ name = "arceos-driver-tests"
 version = "0.1.0"
 dependencies = [
  "acpica-interpreter",
+ "arceos",
  "arceos-test-build",
  "ax-alloc",
- "ax-crate-interface",
+ "ax-cpu",
  "ax-driver",
- "ax-hal",
+ "ax-irq",
  "ax-mm",
  "ax-plat",
  "ax-runtime",
  "ax-std",
  "ax-sync",
+ "ax-time",
+ "axplat-dyn",
  "rdrive",
  "somehal",
  "virtio-drivers",
@@ -397,8 +431,9 @@ version = "0.1.0"
 dependencies = [
  "ax-alloc",
  "ax-fs-ng",
- "ax-hal",
+ "ax-plat",
  "ax-std",
+ "axplat-dyn",
  "some-serial",
  "someboot",
 ]
@@ -429,6 +464,7 @@ name = "arceos-ivshmem-pci"
 version = "0.1.0"
 dependencies = [
  "ax-mm",
+ "ax-plat",
  "ax-std",
  "axivshmem",
  "fdt-parser",
@@ -440,6 +476,7 @@ name = "arceos-ivshmem-publisher"
 version = "0.1.0"
 dependencies = [
  "arceos-ivshmem-pci",
+ "ax-plat",
  "ax-std",
 ]
 
@@ -448,6 +485,7 @@ name = "arceos-ivshmem-subscriber"
 version = "0.1.0"
 dependencies = [
  "arceos-ivshmem-pci",
+ "ax-plat",
  "ax-std",
  "ivshmem-demo-protocol",
 ]
@@ -457,6 +495,7 @@ name = "arceos-pci-memory-test"
 version = "0.1.0"
 dependencies = [
  "ax-mm",
+ "ax-plat",
  "ax-std",
  "fdt-parser",
 ]
@@ -465,8 +504,10 @@ dependencies = [
 name = "arceos-riscv64-efi-test"
 version = "0.1.0"
 dependencies = [
+ "arceos",
  "ax-alloc",
  "ax-std",
+ "axplat-dyn",
  "someboot",
  "uefi-raw",
 ]
@@ -475,7 +516,9 @@ dependencies = [
 name = "arceos-runtime-memory-bench"
 version = "0.1.0"
 dependencies = [
+ "arceos",
  "ax-std",
+ "axplat-dyn",
 ]
 
 [[package]]
@@ -506,6 +549,7 @@ dependencies = [
 name = "arceos-test-suit"
 version = "0.3.1"
 dependencies = [
+ "arceos",
  "arceos-cpu-tests",
  "arceos-test-build",
  "ax-alloc",
@@ -514,19 +558,23 @@ dependencies = [
  "ax-driver",
  "ax-fs-ng",
  "ax-graphics",
- "ax-hal",
- "ax-ipi",
+ "ax-irq",
  "ax-lock-api",
  "ax-memory-addr",
  "ax-mm",
+ "ax-net",
+ "ax-percpu",
+ "ax-plat",
  "ax-runtime",
  "ax-std",
  "ax-sync",
  "ax-task",
+ "ax-time",
  "axbacktrace",
  "axfs-ng-vfs",
  "axfs-ramfs",
  "axklib",
+ "axplat-dyn",
  "dma-api",
  "intel-itco-watchdog",
  "libc",
@@ -558,7 +606,9 @@ dependencies = [
 name = "arceos-vcpu-perf"
 version = "0.1.0"
 dependencies = [
+ "arceos",
  "ax-std",
+ "axplat-dyn",
  "toml",
 ]
 
@@ -567,7 +617,7 @@ name = "arceos-virtio-blk-test"
 version = "0.1.0"
 dependencies = [
  "ax-driver",
- "ax-hal",
+ "ax-plat",
  "ax-std",
  "virtio-drivers",
 ]
@@ -584,7 +634,9 @@ dependencies = [
 name = "arceos-vm-shell"
 version = "0.1.0"
 dependencies = [
+ "arceos",
  "ax-std",
+ "axplat-dyn",
 ]
 
 [[package]]
@@ -888,18 +940,14 @@ dependencies = [
  "ax-cpumask",
  "ax-display",
  "ax-fs-ng",
- "ax-hal",
  "ax-io",
- "ax-ipi",
  "ax-lazyinit",
  "ax-log",
- "ax-mm",
  "ax-net",
+ "ax-percpu",
  "ax-runtime",
- "ax-task",
- "axklib",
+ "ax-time",
  "axpoll",
- "dma-api",
  "thiserror 2.0.21",
 ]
 
@@ -1129,11 +1177,11 @@ name = "ax-graphics"
 version = "0.1.0"
 dependencies = [
  "ax-driver",
- "ax-hal",
  "ax-lazyinit",
  "ax-memory-addr",
  "ax-mm",
  "ax-task",
+ "ax-time",
  "axklib",
  "dma-api",
  "irq-framework",
@@ -1142,31 +1190,6 @@ dependencies = [
  "rdif-image",
  "thiserror 2.0.21",
  "virtio-gpu",
-]
-
-[[package]]
-name = "ax-hal"
-version = "0.8.4"
-dependencies = [
- "ax-alloc",
- "ax-config",
- "ax-cpu",
- "ax-lazyinit",
- "ax-memory-addr",
- "ax-percpu",
- "ax-plat",
- "ax-sync",
- "axbacktrace",
- "axplat-dyn",
- "cfg-if",
- "cpu-local",
- "fdt-parser",
- "heapless",
- "log",
- "page-table-generic",
- "quote",
- "rdrive",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1191,11 +1214,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "ax-ipi"
-version = "0.6.5"
+name = "ax-irq"
+version = "0.7.0"
 dependencies = [
- "ax-hal",
+ "ax-crate-interface",
  "ax-lazyinit",
+ "ax-percpu",
+ "ax-plat",
+ "ax-sync",
+ "irq-framework",
  "log",
 ]
 
@@ -1208,7 +1235,6 @@ name = "ax-libc"
 version = "0.5.41"
 dependencies = [
  "ax-driver",
- "ax-hal",
  "ax-io",
  "ax-posix-api",
  "ax-runtime",
@@ -1271,11 +1297,12 @@ name = "ax-mm"
 version = "0.8.4"
 dependencies = [
  "ax-alloc",
- "ax-cpu",
- "ax-hal",
+ "ax-irq",
  "ax-lazyinit",
  "ax-memory-addr",
  "ax-memory-set",
+ "ax-percpu",
+ "ax-plat",
  "ax-sync",
  "dma-api",
  "log",
@@ -1289,12 +1316,14 @@ version = "0.13.6"
 dependencies = [
  "async-channel",
  "async-trait",
- "ax-hal",
  "ax-io",
  "ax-lazyinit",
+ "ax-percpu",
+ "ax-plat",
  "ax-runtime",
  "ax-sync",
  "ax-task",
+ "ax-time",
  "axpoll",
  "axpoll-set",
  "bitflags 2.13.2",
@@ -1321,6 +1350,7 @@ version = "0.4.24"
 dependencies = [
  "ax-lazyinit",
  "ax-percpu-macros",
+ "ax-sync",
  "cpu-local",
  "thiserror 2.0.21",
 ]
@@ -1336,30 +1366,18 @@ dependencies = [
 
 [[package]]
 name = "ax-plat"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
- "ax-crate-interface",
- "ax-lazyinit",
  "ax-memory-addr",
- "ax-percpu",
- "ax-plat-macros",
- "ax-sync",
  "bitflags 2.13.2",
- "const-str",
+ "fdt-parser",
  "irq-framework",
+ "log",
+ "page-table-generic",
  "rdif-intc",
  "rdif-serial",
- "rdrive",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "ax-plat-macros"
-version = "0.3.10"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
+ "trait-ffi",
 ]
 
 [[package]]
@@ -1369,13 +1387,15 @@ dependencies = [
  "ax-alloc",
  "ax-api",
  "ax-fs-ng",
- "ax-hal",
  "ax-io",
  "ax-lazyinit",
  "ax-log",
  "ax-net",
+ "ax-percpu",
+ "ax-plat",
  "ax-runtime",
  "ax-task",
+ "ax-time",
  "axpoll",
  "bindgen 0.73.2",
  "flatten_objects",
@@ -1398,15 +1418,13 @@ dependencies = [
  "ax-alloc",
  "ax-block",
  "ax-config",
- "ax-cpu",
  "ax-crate-interface",
  "ax-ctor-bare",
  "ax-driver",
  "ax-fs-ng",
  "ax-graphics",
- "ax-hal",
  "ax-input",
- "ax-ipi",
+ "ax-irq",
  "ax-lazyinit",
  "ax-log",
  "ax-memory-addr",
@@ -1416,11 +1434,13 @@ dependencies = [
  "ax-plat",
  "ax-sync",
  "ax-task",
+ "ax-time",
  "axbacktrace",
  "axfs-backends",
  "axfs-ng-vfs",
  "axklib",
  "axpanic",
+ "axplat-arch",
  "axpoll",
  "axpoll-set",
  "cfg-if",
@@ -1453,12 +1473,12 @@ dependencies = [
  "ax-alloc",
  "ax-api",
  "ax-driver",
- "ax-hal",
  "ax-io",
  "ax-lazyinit",
  "ax-percpu",
  "ax-posix-api",
  "ax-runtime",
+ "ax-time",
  "axbacktrace",
  "libc",
  "syscalls",
@@ -1483,6 +1503,16 @@ dependencies = [
  "sbi-rt",
  "thiserror 2.0.21",
  "trait-ffi",
+]
+
+[[package]]
+name = "ax-time"
+version = "0.1.0"
+dependencies = [
+ "ax-lazyinit",
+ "ax-percpu",
+ "ax-plat",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1697,8 +1727,12 @@ name = "axloader"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arceos",
  "ax-net",
+ "ax-plat",
+ "ax-runtime",
  "ax-std",
+ "axplat-dyn",
  "efi-boot",
  "httpboot-protocol",
  "object 0.40.0",
@@ -1716,17 +1750,35 @@ name = "axpanic"
 version = "0.1.1"
 
 [[package]]
+name = "axplat-arch"
+version = "0.1.0"
+dependencies = [
+ "ax-cpu",
+ "ax-irq",
+ "ax-lazyinit",
+ "ax-percpu",
+ "ax-plat",
+ "axbacktrace",
+ "cpu-local",
+ "heapless",
+ "page-table-generic",
+]
+
+[[package]]
 name = "axplat-dyn"
 version = "0.10.4"
 dependencies = [
  "anyhow",
  "ax-cpu",
  "ax-driver",
+ "ax-irq",
  "ax-lazyinit",
  "ax-memory-addr",
  "ax-percpu",
  "ax-plat",
+ "ax-time",
  "axklib",
+ "axplat-arch",
  "cpu-local",
  "heapless",
  "log",
@@ -1735,6 +1787,68 @@ dependencies = [
  "someboot",
  "somehal",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "axplat-dyn-arceos"
+version = "0.5.16"
+dependencies = [
+ "arceos",
+ "arceos-arce-agent",
+ "arceos-axtest-sg2002-usb-msc",
+ "arceos-component-bench",
+ "arceos-helloworld",
+ "arceos-httpclient",
+ "arceos-httpserver",
+ "arceos-io-test",
+ "arceos-ivshmem-publisher",
+ "arceos-ivshmem-subscriber",
+ "arceos-pci-memory-test",
+ "arceos-scheduler-latency-bench",
+ "arceos-shell",
+ "arceos-thread-test",
+ "arceos-tokio-test",
+ "arceos-virtio-blk-test",
+ "arceos-virtio-net-peer",
+ "ax-driver",
+ "ax-runtime",
+ "ax-std",
+ "axplat-dyn",
+ "task-switch",
+]
+
+[[package]]
+name = "axplat-dyn-arceos-c"
+version = "0.5.16"
+dependencies = [
+ "arceos",
+ "ax-driver",
+ "ax-libc",
+ "ax-runtime",
+ "axplat-dyn",
+]
+
+[[package]]
+name = "axplat-dyn-axvisor"
+version = "0.5.16"
+dependencies = [
+ "ax-driver",
+ "axplat-dyn",
+ "axvisor",
+]
+
+[[package]]
+name = "axplat-dyn-starryos"
+version = "0.5.39"
+dependencies = [
+ "anyhow",
+ "ax-driver",
+ "axbuild",
+ "axplat-arch",
+ "axplat-dyn",
+ "clap",
+ "starryos",
+ "tokio",
 ]
 
 [[package]]
@@ -1874,20 +1988,23 @@ name = "axvisor"
 version = "0.8.2"
 dependencies = [
  "anyhow",
- "ax-api",
+ "ax-alloc",
  "ax-block",
- "ax-driver",
  "ax-fs-ng",
- "ax-hal",
+ "ax-net",
+ "ax-percpu",
+ "ax-plat",
  "ax-runtime",
  "ax-std",
+ "ax-task",
+ "ax-time",
  "axbuild",
  "axfs-backends",
  "axfs-ng-vfs",
+ "axplat-dyn",
  "axtest",
  "axum",
  "axvm",
- "axvm-types",
  "axvmconfig",
  "clap",
  "futures-util",
@@ -1911,24 +2028,30 @@ dependencies = [
  "anyhow",
  "arm-gic-driver",
  "arm_vgic",
+ "ax-alloc",
  "ax-api",
  "ax-block",
  "ax-cpu",
  "ax-cpumask",
  "ax-crate-interface",
  "ax-driver",
- "ax-hal",
+ "ax-fs-ng",
+ "ax-irq",
  "ax-memory-addr",
  "ax-memory-set",
+ "ax-mm",
+ "ax-percpu",
  "ax-plat",
  "ax-runtime",
  "ax-std",
  "ax-sync",
+ "ax-time",
  "axaddrspace",
  "axdevice",
  "axdevice_base",
  "axhvc",
  "axklib",
+ "axplat-dyn",
  "axtest",
  "axvirtio-blk",
  "axvirtio-common",
@@ -1939,6 +2062,7 @@ dependencies = [
  "bitflags 2.13.2",
  "byte-unit",
  "cpu-local",
+ "dma-api",
  "fdt-edit",
  "fdt-raw",
  "irq-framework",
@@ -1973,9 +2097,10 @@ dependencies = [
 name = "axvm-kernel-tests"
 version = "0.1.0"
 dependencies = [
- "ax-hal",
+ "ax-plat",
  "ax-runtime",
  "ax-std",
+ "axplat-dyn",
  "axtest",
  "axvm",
 ]
@@ -2008,9 +2133,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "ax-driver",
+ "ax-plat",
  "ax-runtime",
  "ax-std",
  "ax-sync",
+ "axplat-dyn",
  "axtest",
  "axvisor",
  "axvm",
@@ -2661,12 +2788,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
-name = "const-str"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "18f12cc9948ed9604230cdddc7c86e270f9401ccbe3c2e98a4378c5e7632212f"
-
-[[package]]
 name = "const_fn"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2740,7 +2861,7 @@ dependencies = [
 name = "cpu-local"
 version = "0.4.3"
 dependencies = [
- "ax-cpu",
+ "ax-plat",
  "thiserror 2.0.21",
 ]
 
@@ -4255,12 +4376,11 @@ name = "hello"
 version = "0.5.16"
 dependencies = [
  "ax-driver",
- "ax-hal",
  "ax-runtime",
  "ax-std",
  "axplat-dyn",
  "kmod-tools",
- "starry-kernel",
+ "starryos",
 ]
 
 [[package]]
@@ -5138,14 +5258,13 @@ name = "kprobe_test"
 version = "0.5.16"
 dependencies = [
  "ax-driver",
- "ax-hal",
  "ax-log",
  "ax-runtime",
  "ax-std",
  "axplat-dyn",
  "kmod-tools",
  "kprobe",
- "starry-kernel",
+ "starryos",
 ]
 
 [[package]]
@@ -8653,7 +8772,34 @@ dependencies = [
 ]
 
 [[package]]
-name = "starry-kernel"
+name = "starry-signal"
+version = "0.10.5"
+dependencies = [
+ "ax-cpu",
+ "ax-runtime",
+ "ax-task",
+ "bitflags 2.13.2",
+ "bytemuck",
+ "cfg-if",
+ "derive_more",
+ "extern-trait",
+ "linux-raw-sys",
+ "log",
+ "starry-vm",
+ "strum 0.28.0",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "starry-vm"
+version = "0.6.0"
+dependencies = [
+ "bytemuck",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "starryos"
 version = "0.12.1"
 dependencies = [
  "alsa-pcm-uapi",
@@ -8666,9 +8812,9 @@ dependencies = [
  "ax-driver",
  "ax-fs-ng",
  "ax-graphics",
- "ax-hal",
  "ax-input",
  "ax-io",
+ "ax-irq",
  "ax-lazyinit",
  "ax-log",
  "ax-media",
@@ -8677,16 +8823,19 @@ dependencies = [
  "ax-mm",
  "ax-net",
  "ax-percpu",
+ "ax-plat",
  "ax-runtime",
  "ax-std",
  "ax-sync",
  "ax-task",
+ "ax-time",
  "ax-tracepoint",
  "axbacktrace",
  "axfs-backends",
  "axfs-ng-vfs",
  "axivshmem",
  "axklib",
+ "axplat-arch",
  "axplat-dyn",
  "axpoll",
  "axpoll-set",
@@ -8757,50 +8906,6 @@ dependencies = [
  "xmas-elf",
  "zerocopy",
  "zeroize",
-]
-
-[[package]]
-name = "starry-signal"
-version = "0.10.5"
-dependencies = [
- "ax-cpu",
- "ax-runtime",
- "bitflags 2.13.2",
- "bytemuck",
- "cfg-if",
- "derive_more",
- "event-listener",
- "extern-trait",
- "linux-raw-sys",
- "log",
- "starry-vm",
- "strum 0.28.0",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "starry-vm"
-version = "0.6.0"
-dependencies = [
- "bytemuck",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "starryos"
-version = "0.5.39"
-dependencies = [
- "anyhow",
- "ax-driver",
- "ax-fs-ng",
- "ax-hal",
- "ax-runtime",
- "ax-std",
- "axbuild",
- "axplat-dyn",
- "clap",
- "starry-kernel",
- "tokio",
 ]
 
 [[package]]
@@ -9269,6 +9374,7 @@ dependencies = [
  "syn 3.0.10",
  "tempfile",
  "tokio",
+ "toml",
  "uuid",
 ]
 

@@ -75,10 +75,10 @@ TGOSKits 的组件按职责分布在不同目录中，正式添加组件应该�
 | 你的目标 | 修改位置 |
 | --- | --- |
 | 通用基础能力（错误、锁、容器等） | `components/` |
-| ArceOS 内核模块 | `os/arceos/modules/` |
-| ArceOS API / 用户库 | `os/arceos/api/` 或 `os/arceos/ulib/` |
-| StarryOS 内核 | `os/StarryOS/kernel/` |
-| Axvisor 运行时 | `os/axvisor/src/` |
+| ArceOS 内核模块 | `kernels/arceos/modules/` |
+| ArceOS API / 用户库 | `kernels/arceos/api/` 或 `kernels/arceos/ulib/` |
+| StarryOS 内核 | `kernels/starryos/kernel/` |
+| Axvisor 运行时 | `kernels/axvisor/src/` |
 | 平台适配 | `platforms/` |
 
 为了同时演示新增和修改组件，`examples/tgmath` 本身已经存在了。对于新增组件的演示，请先删除 `examples/tgmath` 后执行后续步骤！

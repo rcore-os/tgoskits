@@ -12,10 +12,14 @@ pub(super) static QEMU_AARCH64_VCPUS: AxvisorPreset = AxvisorPreset {
         },
     ),
     vm_configs: &[
-        "os/axvisor/configs/vms/qemu/aarch64/vcpus/arceos-multi-vcpu-vm1.toml",
-        "os/axvisor/configs/vms/qemu/aarch64/vcpus/arceos-multi-vcpu-vm2.toml",
-        "os/axvisor/configs/vms/qemu/aarch64/vcpus/arceos-multi-vcpu-vm3.toml",
-        "os/axvisor/configs/vms/qemu/aarch64/vcpus/arceos-multi-vcpu-vm4.toml",
+        "platforms/examples/axplat-dyn/axvisor/configs/vms/qemu/aarch64/vcpus/\
+         arceos-multi-vcpu-vm1.toml",
+        "platforms/examples/axplat-dyn/axvisor/configs/vms/qemu/aarch64/vcpus/\
+         arceos-multi-vcpu-vm2.toml",
+        "platforms/examples/axplat-dyn/axvisor/configs/vms/qemu/aarch64/vcpus/\
+         arceos-multi-vcpu-vm3.toml",
+        "platforms/examples/axplat-dyn/axvisor/configs/vms/qemu/aarch64/vcpus/\
+         arceos-multi-vcpu-vm4.toml",
     ],
 };
 
@@ -29,7 +33,10 @@ pub(super) static QEMU_AARCH64_VIRTIO_BLK_TEST: AxvisorPreset = AxvisorPreset {
         },
     )
     .with_feature_sets(&[&["ax-driver/nvme"]]),
-    vm_configs: &["os/axvisor/configs/vms/qemu/aarch64/arceos-virtio-blk-test.toml"],
+    vm_configs: &[
+        "platforms/examples/axplat-dyn/axvisor/configs/vms/qemu/aarch64/arceos-virtio-blk-test.\
+         toml",
+    ],
 };
 
 pub(super) static QEMU_AARCH64_VIRTIO_NET_PEER: AxvisorPreset = AxvisorPreset {
@@ -42,10 +49,14 @@ pub(super) static QEMU_AARCH64_VIRTIO_NET_PEER: AxvisorPreset = AxvisorPreset {
         },
     ),
     vm_configs: &[
-        "os/axvisor/configs/vms/qemu/aarch64/virtio-net/arceos-virtio-net-peer-vm1.toml",
-        "os/axvisor/configs/vms/qemu/aarch64/virtio-net/arceos-virtio-net-peer-vm2.toml",
-        "os/axvisor/configs/vms/qemu/aarch64/virtio-net/arceos-virtio-net-peer-vm3.toml",
-        "os/axvisor/configs/vms/qemu/aarch64/virtio-net/arceos-virtio-net-peer-vm4.toml",
+        "platforms/examples/axplat-dyn/axvisor/configs/vms/qemu/aarch64/virtio-net/\
+         arceos-virtio-net-peer-vm1.toml",
+        "platforms/examples/axplat-dyn/axvisor/configs/vms/qemu/aarch64/virtio-net/\
+         arceos-virtio-net-peer-vm2.toml",
+        "platforms/examples/axplat-dyn/axvisor/configs/vms/qemu/aarch64/virtio-net/\
+         arceos-virtio-net-peer-vm3.toml",
+        "platforms/examples/axplat-dyn/axvisor/configs/vms/qemu/aarch64/virtio-net/\
+         arceos-virtio-net-peer-vm4.toml",
     ],
 };
 

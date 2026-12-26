@@ -211,7 +211,7 @@ fn rt_spin_lock_remains_preemptible() {
     let current = ax_std::os::arceos::task::thread::current::current_thread_handle().unwrap();
     let original_affinity = current.affinity().unwrap();
     pin_current_to_cpu(0);
-    let mut affinity = CpuSet::empty(ax_hal::cpu_num());
+    let mut affinity = CpuSet::empty(ax_percpu::cpu_num());
     affinity.insert(CpuId::new(0));
     let gate = Arc::new(WaitQueue::new());
     let released = Arc::new(AtomicBool::new(false));
@@ -274,7 +274,7 @@ fn rt_lock_preserves_outer_timeout() {
     let restored = Arc::new(AtomicBool::new(false));
     let finished = Arc::new(AtomicBool::new(false));
     let on_cpu = |cpu| {
-        let mut mask = CpuSet::empty(ax_hal::cpu_num());
+        let mut mask = CpuSet::empty(ax_percpu::cpu_num());
         mask.insert(CpuId::new(cpu));
         mask
     };
@@ -354,7 +354,7 @@ fn rt_lock_preserves_outer_timeout() {
 
 fn cpu_mask(cpu: u32) -> ax_std::os::arceos::task::sched::CpuSet {
     use ax_std::os::arceos::task::sched::{CpuId, CpuSet};
-    let mut mask = CpuSet::empty(ax_hal::cpu_num());
+    let mut mask = CpuSet::empty(ax_percpu::cpu_num());
     mask.insert(CpuId::new(cpu));
     mask
 }

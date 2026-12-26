@@ -5,6 +5,8 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+axplat-dyn = { workspace = true, features = ["efi", "uspace"] }
+arceos.workspace = true
 ax-alloc = { workspace = true, features = ["global-allocator"] }
 ax-std = { workspace = true, default-features = false, features = ["efi", "uspace"] }
 someboot = { workspace = true, features = ["efi"] }

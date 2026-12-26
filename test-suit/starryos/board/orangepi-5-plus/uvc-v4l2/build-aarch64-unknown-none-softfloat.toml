@@ -12,7 +12,7 @@ features = [
   "ax-driver/rockchip-dwmmc",
   "ax-driver/rk3588-cpufreq",
   "rknpu",
-  "starry-kernel/uvc",
+  "starryos/uvc",
 ]
 log = "Warn"
 max_cpu_num = 8

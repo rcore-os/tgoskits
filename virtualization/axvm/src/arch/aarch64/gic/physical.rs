@@ -313,7 +313,8 @@ pub(super) fn route_acknowledged_host_irq(token: usize) -> Result<(), GicV3Backe
     if published {
         return Ok(());
     }
-    use ax_std::os::arceos::modules::{ax_hal::irq, ax_runtime};
+    use ax_irq as irq;
+
     let activation = match intid {
         32..1020 | 4096..5120 => irq::DeferredActivation::Active(token),
         8192.. => irq::DeferredActivation::Message,
@@ -351,10 +352,8 @@ pub(super) fn route_acknowledged_host_irq(token: usize) -> Result<(), GicV3Backe
     }
 }
 
-fn finish_unclaimed(
-    activation: ax_std::os::arceos::modules::ax_hal::irq::DeferredActivation,
-) -> Result<(), GicV3BackendError> {
-    use ax_std::os::arceos::modules::ax_hal::irq::DeferredActivation;
+fn finish_unclaimed(activation: ax_irq::DeferredActivation) -> Result<(), GicV3BackendError> {
+    use ax_irq::DeferredActivation;
     match activation {
         DeferredActivation::Active(token) => super::complete_local_irq(token),
         // GIC LPIs have no active state after priority drop.

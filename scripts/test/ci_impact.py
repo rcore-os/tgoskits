@@ -16,10 +16,10 @@ ARCH_TARGETS = {
 }
 OS_ROOT_PACKAGES = {
     "arceos": "arceos-test-suit",
-    "starry": "starryos",
-    "axvisor": "axvisor",
+    "starry": "axplat-dyn-starryos",
+    "axvisor": "axplat-dyn-axvisor",
 }
-ARCEOS_KTEST_EXCLUDED_PACKAGES = {"starry-kernel", "axvisor"}
+ARCEOS_KTEST_EXCLUDED_PACKAGES = {"starryos", "axvisor"}
 
 FULL_PATHS = {
     Path("Cargo.toml"),
@@ -34,8 +34,8 @@ FULL_PREFIXES = (
     Path("scripts/axbuild"),
     Path("scripts/test"),
     Path("xtask"),
-    Path("os/StarryOS/starryos/xtask"),
-    Path("os/axvisor/xtask"),
+    Path("platforms/examples/axplat-dyn/starryos/xtask"),
+    Path("kernels/axvisor/xtask"),
 )
 IGNORED_APP_PREFIX = Path("apps")
 TEST_SUITE_PATHS = (
@@ -61,9 +61,9 @@ TEST_SUITE_PATHS = (
     (Path("apps/arceos/component-bench"), "arceos"),
 )
 KNOWN_OS_CONFIG_PATHS = (
-    (Path("os/arceos/configs"), "arceos"),
-    (Path("os/StarryOS/configs"), "starry"),
-    (Path("os/axvisor/configs"), "axvisor"),
+    (Path("platforms/examples/axplat-dyn/arceos/configs"), "arceos"),
+    (Path("platforms/examples/axplat-dyn/starryos/configs"), "starry"),
+    (Path("platforms/examples/axplat-dyn/axvisor/configs"), "axvisor"),
 )
 CI_OWNED_APP_INPUTS = (
     (Path("apps/arceos/virtio-blk-test"), "axvisor:qemu:aarch64"),
@@ -83,8 +83,8 @@ CI_OWNED_APP_INPUTS = (
 # QEMU guests. Their other Cargo consumers also need normal package routing.
 STARRY_IVSHMEM_DEVICE_INPUTS = frozenset(
     {
-        Path("os/StarryOS/kernel/src/pseudofs/dev/ivshmem.rs"),
-        Path("os/StarryOS/kernel/src/pseudofs/dev/ivshmem_session.rs"),
+        Path("kernels/starryos/kernel/src/pseudofs/dev/ivshmem.rs"),
+        Path("kernels/starryos/kernel/src/pseudofs/dev/ivshmem_session.rs"),
     }
 )
 

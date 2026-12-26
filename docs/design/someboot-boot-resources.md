@@ -77,7 +77,7 @@ axloader 的 [`http_control`](../../bootloader/axloader/src/http_control.rs) 统
 
 ### 2.4 运行时退出
 
-LoongArch 的目标会重用继承内存图中的空闲页；关闭 HTTP socket 不能证明旧网络设备已停止 DMA。退出由 [`ax-runtime::handoff::enter`](../../os/arceos/modules/axruntime/src/handoff.rs) 编排，someboot 不依赖网络、文件系统或任务：应用完成 OTA 状态提交、释放连接并准备好交接事务后，调用终结性的运行时交接入口。当前入口只接受一个运行处理器且不支持用户地址空间交接，应用必须先停止自己创建的任务及 I/O；多处理器退出不在本阶段能力内。
+LoongArch 的目标会重用继承内存图中的空闲页；关闭 HTTP socket 不能证明旧网络设备已停止 DMA。退出由 [`ax-runtime::handoff::enter`](../../components/ax-runtime/src/handoff.rs) 编排，someboot 不依赖网络、文件系统或任务：应用完成 OTA 状态提交、释放连接并准备好交接事务后，调用终结性的运行时交接入口。当前入口只接受一个运行处理器且不支持用户地址空间交接，应用必须先停止自己创建的任务及 I/O；多处理器退出不在本阶段能力内。
 
 退出顺序为文件系统同步与封存、块控制器停止及 IRQ 同步、网络协议任务退出并 join、网络 IRQ 同步及队列任务停止并 join、控制台排空和串口屏蔽，最后关闭本核 IRQ、抢占与 clockevent，再调用目标。块设备复用 `release_block_irqs_for_passthrough()` 已有的完整停稳契约。网络需要把 IRQ 同步、任务 join 与 DMA 停稳结果逐层返回；任何隔离保留只能保护当前内核，不能作为交接成功的证据。VirtIO 网络写入设备状态零后读取状态零，按 VirtIO 1.2 §2.4 确认设备不再访问旧队列，才允许释放队列 backing。
 
@@ -138,7 +138,7 @@ someboot 宿主 profile `boot-resources` 验证计划校验、部分申请回退
 
 ### 4.2 不可返回的接管
 
-[`ax-runtime::handoff::enter`](../../os/arceos/modules/axruntime/src/handoff.rs) 负责文件系统、IRQ、任务与 DMA 的停稳，随后在 IRQ 和抢占关闭的无分配窗口中形成 `ExecutionSnapshot`。[`page-table-generic::visit_table_frames`](../../memory/page-table-generic/src/table.rs) 只读遍历根表完整跨度及中间表帧，不包括叶数据页；[`ax-mm`](../../os/arceos/modules/axmm/src/lib.rs) 持有活动地址空间锁并核对硬件根表。栈与 TLS 由资源所有者报告真实 backing，虚拟栈逐物理页报告，bootstrap 栈使用平台提供的边界。
+[`ax-runtime::handoff::enter`](../../components/ax-runtime/src/handoff.rs) 负责文件系统、IRQ、任务与 DMA 的停稳，随后在 IRQ 和抢占关闭的无分配窗口中形成 `ExecutionSnapshot`。[`page-table-generic::visit_table_frames`](../../memory/page-table-generic/src/table.rs) 只读遍历根表完整跨度及中间表帧，不包括叶数据页；[`ax-mm`](../../memory/ax-mm/src/lib.rs) 持有活动地址空间锁并核对硬件根表。栈与 TLS 由资源所有者报告真实 backing，虚拟栈逐物理页报告，bootstrap 栈使用平台提供的边界。
 
 交接时必须先保护旧执行环境，再让目标建立自己的环境。准备阶段仍允许分配和失败回退；设备退出后不再恢复旧运行时，封存失败或目标返回都复位。
 
@@ -163,7 +163,7 @@ sequenceDiagram
     T->>T: freeze platform lists, initialize allocator
 ```
 
-[`axplat-dyn::boot::main`](../../platforms/axplat-dyn/src/boot.rs) 在主 CPU 绑定成功后、`call_main` 前调用完成入口。此时 someboot 已安装本镜像的页表、异常入口和栈，`bind_current_cpu` 又替换了 CPU-local。此后旧代码、栈与表页才成为普通 RAM；返回旧 EFI 调用帧已不合法。原生 x86 UEFI 仍遵循活动固件与返回式调用的生命周期，不执行这条后 EBS 回收路径。
+[`axplat_dyn::boot::start_primary`](../../platforms/axplat-dyn/src/boot.rs) 在绑定主核后完成启动内存接管，再以 `PrimaryBoot` 调用平台二进制绑定的内核回调。此时 someboot 已安装本镜像的页表、异常入口和栈，`bind_current_cpu` 已切换逐核状态。旧代码、栈与表页在接管后才能进入普通内存池。原生 x86 UEFI 仍遵循活动固件和返回式调用的生命周期。
 
 ### 4.3 后期归还与验证
 

@@ -1,8 +1,8 @@
 //! Existing read/write sampling shared by both execution entry points.
 use alloc::vec;
 
-use ax_hal::time::monotonic_time_nanos;
 use ax_std as std;
+use ax_time::monotonic_time_nanos;
 use crab_usb::EndpointHandle;
 
 use super::{

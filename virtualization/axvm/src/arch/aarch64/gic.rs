@@ -613,9 +613,7 @@ pub(super) fn complete_local_irq(token: usize) -> Result<(), GicV3BackendError> 
 /// Dispatches an already acknowledged IRQ through the host dynamic framework.
 pub(crate) fn dispatch_acknowledged_host_irq(token: usize) {
     let raw = host_irq_intid(token);
-    let irq = match ax_std::os::arceos::modules::ax_hal::irq::resolve_percpu_irq(
-        ax_std::os::arceos::modules::ax_hal::irq::HwIrq(raw),
-    ) {
+    let irq = match ax_irq::resolve_percpu_irq(ax_irq::HwIrq(raw)) {
         Ok(irq) => irq,
         Err(error) => {
             warn!("Cannot resolve acknowledged host IRQ {raw}: {error:?}");
@@ -623,7 +621,7 @@ pub(crate) fn dispatch_acknowledged_host_irq(token: usize) {
             return;
         }
     };
-    let outcome = ax_std::os::arceos::modules::ax_hal::irq::handle_acknowledged_irq(irq, || {
+    let outcome = ax_irq::handle_acknowledged_irq(irq, || {
         deactivate_host_irq(token);
     });
     if !outcome.handled {

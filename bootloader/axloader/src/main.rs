@@ -25,6 +25,13 @@ mod handoff_lease;
 #[cfg(all(target_arch = "loongarch64", feature = "arceos-efi"))]
 mod axstd_loader;
 
+#[cfg(all(
+    target_arch = "loongarch64",
+    not(target_os = "uefi"),
+    feature = "arceos-efi"
+))]
+axplat_dyn::entry!(arceos::start_std, arceos::start_secondary);
+
 #[cfg(all(target_arch = "loongarch64", feature = "arceos-efi"))]
 fn main() {
     axstd_loader::run();

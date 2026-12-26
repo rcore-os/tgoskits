@@ -39,7 +39,7 @@ pub(super) fn prepare_in_place(workspace: &Path, image: &Path) -> anyhow::Result
 }
 
 fn prepare_overlay(workspace: &Path, image: &Path) -> anyhow::Result<Option<tempfile::TempDir>> {
-    let assets = workspace.join("os/StarryOS/starryos/rootfs");
+    let assets = workspace.join("platforms/examples/axplat-dyn/starryos/rootfs");
     let installed = inject::read_text_file(image, "/lib/apk/db/installed")?
         .context("prebuilt Alpine image has no installed package database")?;
     check_preinstalled_packages(&installed)?;

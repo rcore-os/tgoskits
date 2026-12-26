@@ -74,9 +74,9 @@ flowchart TD
 
 | 层次 | 代表目录 | 职责 |
 | --- | --- | --- |
-| 系统入口 | `apps/arceos/`、`os/StarryOS/starryos/`、`os/axvisor/` | 启动 ArceOS 应用、StarryOS 用户态或 Axvisor 管理程序 |
-| 系统能力 | `os/arceos/modules/`、`os/StarryOS/kernel/`、`os/axvisor/src/` | 运行时、调度、系统调用与虚拟机管理 |
-| 平台与硬件抽象 | `platforms/`、`components/axcpu/` | 固件交接、CPU 与平台适配 |
+| 系统入口 | `apps/arceos/`、`platforms/examples/axplat-dyn/starryos/`、`kernels/axvisor/` | 启动 ArceOS 应用、StarryOS 用户态或 Axvisor 管理程序 |
+| 系统能力 | `kernels/arceos/modules/`、`kernels/starryos/kernel/`、`kernels/axvisor/src/` | 运行时、调度、系统调用与虚拟机管理 |
+| 平台与硬件抽象 | `platforms/`、`components/ax-cpu/` | 固件交接、CPU 与平台适配 |
 | 设备驱动实现 | `drivers/blk/`、`drivers/net/`、`drivers/intc/` 等 | 控制实体或模拟设备 |
 | 共享组件 | `components/`、`fs/`、`memory/`、`net/`、`virtualization/`、`drivers/interface/` | 提供共享实现与设备接口 |
 

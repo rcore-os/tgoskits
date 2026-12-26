@@ -67,7 +67,6 @@ reject_runtime_calls! {
     fn update_address_space_membarrier_state( _address_space: AddressSpaceHandle, _registration: MembarrierRegistration, _phase: MembarrierRegistrationPhase, ) -> AddressSpaceMembarrierState;
     fn synchronize_membarrier_cpu( _cpu: RuntimeCpuId, _action: RuntimeMembarrierAction, ) -> RuntimeStatus;
     [unsafe] fn switch_context(_plan: RuntimeSwitchPlan);
-    fn flush_tlb_local(_start: usize, _size: usize);
     fn trace_sched_switch(_record: SchedSwitchRecord) -> Option<fn()>;
     fn emergency_console_write(_message: &str);
     fn fatal_invariant(_code: u32, _argument: usize) -> !;

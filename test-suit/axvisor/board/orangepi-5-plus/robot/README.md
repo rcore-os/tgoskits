@@ -26,13 +26,13 @@ Linux 使用 `/guest/rootfs-aarch64-orangepi-jammy-0.img`，StarryOS 使用
 写入版本目录后卸载，再启动客户机。
 
 单客户机和原生 StarryOS 的板级设备树基于 `common/orangepi-5-plus-robot-uart6.dtb`。
-它以 `os/axvisor/configs/board/orangepi-5-plus.dtb` 为基线，将 UART6 标为启用。
+它以 `platforms/examples/axplat-dyn/axvisor/configs/board/orangepi-5-plus.dtb` 为基线，将 UART6 标为启用。
 AxVisor 的 Linux 和 StarryOS 单客户机在根级直通基线上显式选择 UART6，
 并用各自的排除项保留宿主设备。
 
 ```sh
 dtb=test-suit/axvisor/board/orangepi-5-plus/robot/common/orangepi-5-plus-robot-uart6.dtb
-cp os/axvisor/configs/board/orangepi-5-plus.dtb "$dtb"
+cp platforms/examples/axplat-dyn/axvisor/configs/board/orangepi-5-plus.dtb "$dtb"
 fdtput -t s "$dtb" /serial@feb90000 status okay
 ```
 

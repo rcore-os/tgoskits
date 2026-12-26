@@ -4,7 +4,7 @@ const {layoutCatalog} = require('./graph-layout');
 
 test('full graph preserves isolated nodes, cyclic and cross-domain dependencies without overlapping nodes', () => {
   const make = (name, group, dependencies = []) => ({name, group, category: group, route: `/components/${name}`, dependencies: dependencies.map(name => ({name, route: `/components/${name}`}))});
-  const entries = [make('runtime', 'os/arceos', ['helper']), make('helper', 'components', ['runtime']),
+  const entries = [make('runtime', 'kernels/arceos', ['helper']), make('helper', 'components', ['runtime']),
     make('isolated', 'platforms'), ...Array.from({length: 11}, (_, index) => make(`device-${index}`, 'drivers', ['helper']))];
   const graph = layoutCatalog(entries);
   assert.deepEqual(graph.nodes.map(node => node.route).sort(), entries.map(entry => entry.route).sort());

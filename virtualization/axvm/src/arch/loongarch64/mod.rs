@@ -683,7 +683,7 @@ impl LoongArchHostOps for AxvmLoongArchHostOps {
     }
 
     fn ticks_to_nanos(ticks: u64) -> u64 {
-        ax_std::os::arceos::modules::ax_hal::time::ticks_to_nanos(ticks)
+        ax_time::ticks_to_nanos(ticks)
     }
 
     fn register_timer(

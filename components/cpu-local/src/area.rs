@@ -1,9 +1,7 @@
-#[cfg(not(all(target_arch = "aarch64", not(feature = "host-test"))))]
-use core::sync::atomic::Ordering;
 use core::{
     mem::{MaybeUninit, align_of, offset_of, size_of},
     ptr::NonNull,
-    sync::atomic::AtomicUsize,
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use crate::{CpuIndex, CpuLocalError, ExecutionContextHeader, preempt::PreemptionState};
@@ -23,17 +21,8 @@ pub struct CpuRuntimeAnchor {
 
 impl CpuRuntimeAnchor {
     const fn for_boot_context(boot_context: usize) -> Self {
-        let current_context = if cfg!(all(target_arch = "x86_64", not(feature = "host-test")))
-            || cfg!(all(
-                kernel_tls,
-                not(all(target_arch = "aarch64", not(feature = "host-test")))
-            )) {
-            boot_context
-        } else {
-            0
-        };
         Self {
-            current_context: AtomicUsize::new(current_context),
+            current_context: AtomicUsize::new(boot_context),
             architecture_state: [const { AtomicUsize::new(0) }; 5],
             preemption_state: PreemptionState::bootstrap_disabled(),
             reserved: [0; runtime_anchor_reserved_size()],
@@ -41,17 +30,15 @@ impl CpuRuntimeAnchor {
     }
 
     /// Acquires the context pointer in an anchor-backed image mode.
-    #[cfg(not(all(target_arch = "aarch64", not(feature = "host-test"))))]
     pub(crate) fn current_context_raw(&self) -> usize {
         self.current_context.load(Ordering::Acquire)
     }
 
-    #[cfg(not(all(target_arch = "aarch64", not(feature = "host-test"))))]
     pub(crate) const fn current_context_slot(&self) -> &AtomicUsize {
         &self.current_context
     }
 
-    #[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+    #[cfg(all(feature = "cpu-owned-preemption", not(feature = "host-test")))]
     pub(crate) const fn preemption_state(&self) -> &PreemptionState {
         &self.preemption_state
     }

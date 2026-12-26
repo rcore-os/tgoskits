@@ -39,7 +39,7 @@ impl PreemptionSnapshot {
 /// Linear proof of one entered preemption exclusion.
 #[must_use = "every entered preemption token must be finished exactly once"]
 pub struct PreemptionToken {
-    #[cfg(any(test, not(target_arch = "x86_64"), feature = "host-test"))]
+    #[cfg(any(test, not(feature = "cpu-owned-preemption"), feature = "host-test"))]
     owner: NonNull<PreemptionState>,
     _not_send_or_sync: PhantomData<*mut ()>,
 }
@@ -93,31 +93,15 @@ impl PreemptionState {
         self.0.fetch_or(PREEMPT_NO_PENDING, Ordering::Relaxed);
     }
 
-    #[cfg(all(test, target_arch = "x86_64", not(feature = "host-test")))]
-    pub(crate) fn as_mut_ptr(&self) -> *mut u32 {
-        self.0.as_ptr()
-    }
-
-    #[cfg(any(test, not(target_arch = "x86_64"), feature = "host-test"))]
+    #[cfg(any(test, not(feature = "cpu-owned-preemption"), feature = "host-test"))]
     #[inline(always)]
     fn compare_exchange_local(&self, current: u32, next: u32) -> bool {
-        #[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
-        {
-            // SAFETY: a live token retains positive depth on this exact
-            // CPU-owned word. No remote CPU may update it; a local interrupt
-            // can update it only before or after the single instruction.
-            unsafe { crate::register::compare_exchange_x86_preemption_state(self, current, next) }
-        }
-
-        #[cfg(any(not(target_arch = "x86_64"), feature = "host-test"))]
-        {
-            self.0
-                .compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-        }
+        self.0
+            .compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
     }
 
-    #[cfg(any(not(target_arch = "x86_64"), feature = "host-test"))]
+    #[cfg(any(not(feature = "cpu-owned-preemption"), feature = "host-test"))]
     fn enter(&self) {
         let previous = self.0.fetch_add(1, Ordering::Relaxed);
         assert_ne!(
@@ -127,7 +111,7 @@ impl PreemptionState {
         );
     }
 
-    #[cfg(any(test, not(target_arch = "x86_64"), feature = "host-test"))]
+    #[cfg(any(test, not(feature = "cpu-owned-preemption"), feature = "host-test"))]
     fn finish(&self) -> PreemptionExit {
         loop {
             let state = self.0.load(Ordering::Relaxed);
@@ -177,7 +161,10 @@ impl PreemptionState {
         }
     }
 
-    #[cfg(any(all(target_arch = "x86_64", not(feature = "host-test")), test))]
+    #[cfg(any(
+        all(feature = "cpu-owned-preemption", not(feature = "host-test")),
+        test
+    ))]
     fn release_initial_switch(&self) -> bool {
         loop {
             let state = self.0.load(Ordering::Relaxed);
@@ -208,7 +195,7 @@ impl PreemptionState {
 }
 
 impl PreemptionToken {
-    #[cfg(any(test, not(target_arch = "x86_64"), feature = "host-test"))]
+    #[cfg(any(test, not(feature = "cpu-owned-preemption"), feature = "host-test"))]
     fn new(owner: &PreemptionState) -> Self {
         Self {
             owner: NonNull::from(owner),
@@ -216,7 +203,7 @@ impl PreemptionToken {
         }
     }
 
-    #[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+    #[cfg(all(feature = "cpu-owned-preemption", not(feature = "host-test")))]
     fn new_current() -> Self {
         Self {
             _not_send_or_sync: PhantomData,
@@ -227,12 +214,12 @@ impl PreemptionToken {
     /// guard state as one machine word.
     #[doc(hidden)]
     pub fn into_raw(self) -> usize {
-        #[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+        #[cfg(all(feature = "cpu-owned-preemption", not(feature = "host-test")))]
         {
             let _token = ManuallyDrop::new(self);
             1
         }
-        #[cfg(any(not(target_arch = "x86_64"), feature = "host-test"))]
+        #[cfg(any(not(feature = "cpu-owned-preemption"), feature = "host-test"))]
         {
             let token = ManuallyDrop::new(self);
             token.owner.as_ptr() as usize
@@ -247,11 +234,11 @@ impl PreemptionToken {
     /// preemption owner, and be reconstructed and finished exactly once.
     #[doc(hidden)]
     pub unsafe fn from_raw(raw: usize) -> Option<Self> {
-        #[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+        #[cfg(all(feature = "cpu-owned-preemption", not(feature = "host-test")))]
         {
             (raw == 1).then(Self::new_current)
         }
-        #[cfg(any(not(target_arch = "x86_64"), feature = "host-test"))]
+        #[cfg(any(not(feature = "cpu-owned-preemption"), feature = "host-test"))]
         {
             if !raw.is_multiple_of(core::mem::align_of::<PreemptionState>()) {
                 return None;
@@ -263,21 +250,24 @@ impl PreemptionToken {
         }
     }
 
-    #[cfg(any(test, not(target_arch = "x86_64"), feature = "host-test"))]
+    #[cfg(any(test, not(feature = "cpu-owned-preemption"), feature = "host-test"))]
     fn state(&self) -> &PreemptionState {
         // SAFETY: construction and raw reconstruction require the selected
         // owner to remain live through this token's single finish operation.
         unsafe { self.owner.as_ref() }
     }
 
-    #[cfg(any(all(target_arch = "x86_64", not(feature = "host-test")), test))]
+    #[cfg(any(
+        all(feature = "cpu-owned-preemption", not(feature = "host-test")),
+        test
+    ))]
     fn handoff_after_context_switch(self, resumed_owner: &PreemptionState) -> Self {
-        #[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+        #[cfg(all(feature = "cpu-owned-preemption", not(feature = "host-test")))]
         {
             let _ = resumed_owner;
             self
         }
-        #[cfg(any(not(target_arch = "x86_64"), feature = "host-test"))]
+        #[cfg(any(not(feature = "cpu-owned-preemption"), feature = "host-test"))]
         {
             if self.owner == NonNull::from(resumed_owner) {
                 self
@@ -309,15 +299,15 @@ impl PendingPreemption {
 /// Enters preemption exclusion on the owner selected by this architecture.
 #[inline(always)]
 pub fn enter_preemption() -> PreemptionToken {
-    #[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+    #[cfg(all(feature = "cpu-owned-preemption", not(feature = "host-test")))]
     {
-        // Increment through GS before resolving the token owner. Once the
+        // Increment through the local register before resolving the token owner. Once the
         // increment is visible this execution cannot migrate away from it.
-        unsafe { crate::register::enter_x86_preemption() };
+        unsafe { crate::register::enter_cpu_owned_preemption() };
         PreemptionToken::new_current()
     }
 
-    #[cfg(any(not(target_arch = "x86_64"), feature = "host-test"))]
+    #[cfg(any(not(feature = "cpu-owned-preemption"), feature = "host-test"))]
     {
         let current = unsafe { crate::current_context_unpinned() }
             .unwrap_or_else(|_| crate::register::fatal_register_invariant());
@@ -365,44 +355,42 @@ pub fn clear_preemption_pending(pin: &CpuPin<'_>) -> Result<(), CpuLocalError> {
 /// Finishes the exact owner captured by [`enter_preemption`].
 #[inline(always)]
 pub fn finish_preemption(token: PreemptionToken) -> PreemptionExit {
-    #[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+    #[cfg(all(feature = "cpu-owned-preemption", not(feature = "host-test")))]
     {
         let _token = ManuallyDrop::new(token);
-        finish_current_x86_preemption()
+        finish_cpu_owned_preemption()
     }
-    #[cfg(any(not(target_arch = "x86_64"), feature = "host-test"))]
+    #[cfg(any(not(feature = "cpu-owned-preemption"), feature = "host-test"))]
     {
         token.state().finish()
     }
 }
 
-#[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+#[cfg(all(feature = "cpu-owned-preemption", not(feature = "host-test")))]
 #[inline(always)]
-fn finish_current_x86_preemption() -> PreemptionExit {
-    // SAFETY: the consumed token proves a positive depth on the GS-selected
-    // word until this transition completes.
-    let state = unsafe { crate::register::read_current_x86_preemption_state_raw() };
-    let depth = state & PREEMPT_DEPTH_MASK;
-    assert!(depth > 0, "unbalanced preemption exit");
+fn finish_cpu_owned_preemption() -> PreemptionExit {
+    loop {
+        // SAFETY: the consumed token proves a positive depth on the selected
+        // CPU word until this transition completes.
+        let state = unsafe { crate::register::read_cpu_owned_preemption_state_raw() };
+        let depth = state & PREEMPT_DEPTH_MASK;
+        assert!(depth > 0, "unbalanced preemption exit");
 
-    if depth == 1 {
+        if depth > 1 {
+            // SAFETY: a nested depth stays positive after the local update.
+            unsafe { crate::register::decrement_cpu_owned_preemption_state() };
+            return PreemptionExit::Nested;
+        }
         if state & PREEMPT_NO_PENDING == 0 {
-            // SAFETY: the retained final depth still pins the current owner.
-            let owner = unsafe { crate::register::current_x86_preemption_state() };
+            // SAFETY: the reserved final depth still pins this exact owner.
+            let owner = unsafe { crate::register::current_cpu_owned_preemption_state() };
             return PreemptionExit::Pending(PendingPreemption::new(owner));
         }
-        return if unsafe {
-            crate::register::compare_exchange_current_x86_preemption_state(state, state - 1)
-        } {
-            PreemptionExit::Enabled
-        } else {
-            finish_current_x86_preemption()
-        };
+        if unsafe { crate::register::compare_exchange_cpu_owned_preemption_state(state, state - 1) }
+        {
+            return PreemptionExit::Enabled;
+        }
     }
-
-    // SAFETY: a nested depth remains positive after the single local update.
-    unsafe { crate::register::decrement_current_x86_preemption_state() };
-    PreemptionExit::Nested
 }
 
 /// Transfers a CPU-owned switch exclusion to the CPU where its context resumed.
@@ -426,12 +414,12 @@ pub fn handoff_preemption_after_context_switch(
     token: PreemptionToken,
 ) -> Result<PreemptionToken, CpuLocalError> {
     let owner = selected_state(pin)?;
-    #[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+    #[cfg(all(feature = "cpu-owned-preemption", not(feature = "host-test")))]
     {
         Ok(token.handoff_after_context_switch(owner))
     }
 
-    #[cfg(any(not(target_arch = "x86_64"), feature = "host-test"))]
+    #[cfg(any(not(feature = "cpu-owned-preemption"), feature = "host-test"))]
     {
         assert_eq!(
             token.owner,
@@ -461,12 +449,12 @@ pub fn release_bootstrap_preemption(pin: &CpuPin<'_>) -> Result<(), CpuLocalErro
 /// new header begins enabled.
 #[doc(hidden)]
 pub fn release_initial_context_preemption(pin: &CpuPin<'_>) -> Result<bool, CpuLocalError> {
-    #[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+    #[cfg(all(feature = "cpu-owned-preemption", not(feature = "host-test")))]
     {
         Ok(selected_state(pin)?.release_initial_switch())
     }
 
-    #[cfg(any(not(target_arch = "x86_64"), feature = "host-test"))]
+    #[cfg(any(not(feature = "cpu-owned-preemption"), feature = "host-test"))]
     {
         let snapshot = selected_state(pin)?.snapshot();
         assert_eq!(
@@ -480,12 +468,12 @@ pub fn release_initial_context_preemption(pin: &CpuPin<'_>) -> Result<bool, CpuL
 
 #[inline(always)]
 fn selected_state(pin: &CpuPin<'_>) -> Result<&'static PreemptionState, CpuLocalError> {
-    #[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+    #[cfg(all(feature = "cpu-owned-preemption", not(feature = "host-test")))]
     {
         Ok(pin.area().runtime_anchor().preemption_state())
     }
 
-    #[cfg(any(not(target_arch = "x86_64"), feature = "host-test"))]
+    #[cfg(any(not(feature = "cpu-owned-preemption"), feature = "host-test"))]
     {
         let current = crate::current_context(pin)?;
         // SAFETY: current publication keeps the pinned context live, and the

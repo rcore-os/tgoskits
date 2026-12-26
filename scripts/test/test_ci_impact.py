@@ -26,9 +26,10 @@ class CiImpactTests(unittest.TestCase):
             "axtest": "components/axtest/axtest",
             "ktest-only": "components/ktest-only",
             "arceos-test-suit": "test-suit/arceos/rust",
-            "starryos": "os/StarryOS/starryos",
-            "starry-kernel": "os/StarryOS/kernel",
-            "axvisor": "os/axvisor",
+            "axplat-dyn-starryos": "platforms/examples/axplat-dyn/starryos",
+            "starryos": "kernels/starryos/kernel",
+            "axplat-dyn-axvisor": "platforms/examples/axplat-dyn/axvisor",
+            "axvisor": "kernels/axvisor",
         }
         self.packages = []
         for package, relative_dir in package_dirs.items():
@@ -68,8 +69,9 @@ class CiImpactTests(unittest.TestCase):
         arm_vgic = self.package_ids["arm-vgic"]
         dependency_names = {
             "arceos-test-suit": ["shared"],
-            "starryos": ["shared", "starry-kernel"],
-            "starry-kernel": ["axivshmem"],
+            "axplat-dyn-starryos": ["shared", "starryos"],
+            "starryos": ["axivshmem"],
+            "axplat-dyn-axvisor": ["axvisor"],
             "axvisor": ["shared"] + (["arm-vgic"] if arch == "aarch64" else []),
             "ktest-only": ["axtest"],
         }
@@ -102,7 +104,7 @@ class CiImpactTests(unittest.TestCase):
         self.assertEqual(impact.changed_packages, ("shared",))
         self.assertEqual(
             impact.affected_packages,
-            ("arceos-test-suit", "axvisor", "shared", "starryos"),
+            ("arceos-test-suit", "axplat-dyn-axvisor", "axplat-dyn-starryos", "axvisor", "shared"),
         )
         self.assertEqual(
             set(impact.targets),
@@ -264,12 +266,12 @@ class CiImpactTests(unittest.TestCase):
     def test_extra_device_inputs_keep_package_and_add_declared_selection(
         self,
     ) -> None:
-        device_file = Path("os/StarryOS/kernel/src/pseudofs/dev/synthetic_dev.rs")
+        device_file = Path("kernels/starryos/kernel/src/pseudofs/dev/synthetic_dev.rs")
         with mock.patch.object(
             ci_impact, "STARRY_IVSHMEM_DEVICE_INPUTS", frozenset({device_file})
         ):
             for path, package in (
-                (device_file, "starry-kernel"),
+                (device_file, "starryos"),
                 (Path("virtualization/axivshmem/src/lib.rs"), "axivshmem"),
             ):
                 with self.subTest(path=path):
@@ -287,7 +289,7 @@ class CiImpactTests(unittest.TestCase):
 
             unrelated = ci_impact.analyze_changed_paths(
                 self.workspace_root,
-                [Path("os/StarryOS/kernel/src/pseudofs/dev/unrelated.rs")],
+                [Path("kernels/starryos/kernel/src/pseudofs/dev/unrelated.rs")],
                 self.metadata_by_arch,
             )
             self.assertEqual(unrelated.input_selections, ())
@@ -296,7 +298,7 @@ class CiImpactTests(unittest.TestCase):
     def test_os_specific_config_without_arch_hint_selects_all_os_arches(self) -> None:
         impact = ci_impact.analyze_changed_paths(
             self.workspace_root,
-            [Path("os/arceos/configs/defconfig.toml")],
+            [Path("platforms/examples/axplat-dyn/arceos/configs/defconfig.toml")],
             self.metadata_by_arch,
         )
 
@@ -414,7 +416,7 @@ class CiImpactTests(unittest.TestCase):
                 "changed_paths_since",
                 return_value=[
                     Path("Cargo.lock"),
-                    Path("os/axvisor/configs/qemu/aarch64.toml"),
+                    Path("platforms/examples/axplat-dyn/axvisor/configs/qemu/aarch64.toml"),
                 ],
             ),
             mock.patch.object(ci_impact, "load_metadata_by_arch") as load_metadata,

@@ -32,8 +32,8 @@ Starry 的 Rust 预设为 build/qemu/kmod 提供 target 与能力基线，用户
 
 ```text
 scripts/axbuild/src/starry/config/presets/  # Rust 构建配方
-os/StarryOS/configs/board/                 # 保留 ITS/DTB 和板卡运行 TOML
-os/StarryOS/configs/qemu/                  # QEMU 启动 TOML
+platforms/examples/axplat-dyn/starryos/configs/board/                 # 保留 ITS/DTB 和板卡运行 TOML
+platforms/examples/axplat-dyn/starryos/configs/qemu/                  # QEMU 启动 TOML
 ```
 
 ### 2.2 默认配置

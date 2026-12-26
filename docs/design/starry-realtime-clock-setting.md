@@ -18,13 +18,13 @@ output timestamps.
 
 This was a syscall-dispatch gap rather than a platform RTC read failure. On the
 base revision, Starry's
-[`time` dispatch group](https://github.com/rcore-os/tgoskits/blob/7c5bbd13320bae42110f83e9418b4167e4dd7943/os/StarryOS/kernel/src/syscall/mod.rs)
+[`time` dispatch group](https://github.com/rcore-os/tgoskits/blob/7c5bbd13320bae42110f83e9418b4167e4dd7943/kernels/starryos/kernel/src/syscall/mod.rs)
 contained the realtime readers but neither `clock_settime` nor
 `settimeofday`. Its
-[`time.rs`](https://github.com/rcore-os/tgoskits/blob/7c5bbd13320bae42110f83e9418b4167e4dd7943/os/StarryOS/kernel/src/syscall/time.rs)
+[`time.rs`](https://github.com/rcore-os/tgoskits/blob/7c5bbd13320bae42110f83e9418b4167e4dd7943/kernels/starryos/kernel/src/syscall/time.rs)
 likewise contained no setter. Both syscall numbers are valid entries in the
 `syscalls` crate, so they reached the dispatch match and fell through to the
-[`Unimplemented syscall` fallback](https://github.com/rcore-os/tgoskits/blob/7c5bbd13320bae42110f83e9418b4167e4dd7943/os/StarryOS/kernel/src/syscall/mod.rs),
+[`Unimplemented syscall` fallback](https://github.com/rcore-os/tgoskits/blob/7c5bbd13320bae42110f83e9418b4167e4dd7943/kernels/starryos/kernel/src/syscall/mod.rs),
 which maps `StarryError::Unsupported` to Linux `ENOSYS`.
 
 The board reproduced that path for both calls: BusyBox `date -s` first reached

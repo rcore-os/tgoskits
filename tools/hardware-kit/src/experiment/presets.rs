@@ -68,7 +68,11 @@ pub(super) fn generate(ws: &Workspace, dir: &Path, os: &str, name: &str) -> Resu
         .into_iter()
         .find(|p| p.name == name)
         .context("找不到模板")?;
-    let base = ws.root.join("os").join(system(os)?).join("configs");
+    let base = ws
+        .root
+        .join("platforms/examples/axplat-dyn")
+        .join(system(os)?)
+        .join("configs");
     let kind = preset.kind();
     let shell = os == "starry" && kind == "qemu";
     let build = dir.join("build.toml");

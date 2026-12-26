@@ -15,7 +15,7 @@ const systems = [
   {
     id: 'arceos', name: 'ArceOS', summary: '按需组合系统能力', type: '组件化 Unikernel',
     description: '通过 Rust crate、Cargo feature 和目标配置组合系统能力。应用与选定的运行时组件一起构建成镜像，同时为 StarryOS 和 AxVisor 提供可复用的基础运行能力。',
-    diagram: ArceOSArchitecture, source: 'os/arceos',
+    diagram: ArceOSArchitecture, source: 'kernels/arceos',
     features: [
       ['应用接口', 'Rust 应用使用 ax-std，C 应用通过 ax-libc 接入；ax-api 与 ax-posix-api 聚合所需的系统接口。'],
       ['运行时装配', 'ax-runtime 组织初始化和任务运行能力，按配置组合内存、文件系统、网络、显示和输入等服务。'],
@@ -25,7 +25,7 @@ const systems = [
   {
     id: 'axvisor', name: 'AxVisor', summary: '管理虚拟机与 Guest', type: '组件化 Type-I Hypervisor',
     description: '在 ArceOS 宿主运行能力之上组合虚拟机、地址空间和虚拟设备。由配置描述客户机资源，通过统一管理入口控制 Guest 的创建、运行与退出。',
-    diagram: AxVisorArchitecture, source: 'os/axvisor',
+    diagram: AxVisorArchitecture, source: 'kernels/axvisor',
     features: [
       ['客户机编排', 'AxvmManager 负责应用层策略，通过 AxvmRuntime 管理虚拟机；shell 和可选 HTTP 接口提供控制入口。'],
       ['虚拟化组件', 'axvm 组合 axaddrspace、axdevice、axvmconfig 及虚拟 I/O 能力，ax-cpu 提供架构相关的 vCPU 执行后端。'],
@@ -35,7 +35,7 @@ const systems = [
   {
     id: 'starry', name: 'Starry', summary: '运行 Linux 用户态应用', type: 'Linux 兼容操作系统 · StarryOS',
     description: '面向 Linux 用户态程序提供系统调用与进程环境。StarryOS 在 ArceOS 基础能力之上实现文件、内存、信号、网络及资源管理语义，通过 Rootfs 装载并运行应用。',
-    diagram: StarryArchitecture, source: 'os/StarryOS', docs: 'starryos',
+    diagram: StarryArchitecture, source: 'kernels/starryos', docs: 'starryos',
     features: [
       ['用户态入口', 'ELF 程序和 libc 位于用户态，系统调用与异常由 starry-kernel 的 syscall、trap 等入口接收和处理。'],
       ['内核子系统', 'task、mm、file、ipc、pseudofs、namespace 和 cgroup 等模块维护 Linux 语义；starry-signal 与 starry-vm 提供领域抽象。'],

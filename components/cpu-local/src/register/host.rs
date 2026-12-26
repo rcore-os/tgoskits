@@ -7,9 +7,9 @@ pub(super) const CURRENT_MODEL: ArchitectureCurrentModel = ArchitectureCurrentMo
     unikernel_tls: CurrentContextSource::RuntimeAnchor,
 };
 
-pub(super) struct Backend;
-
-impl ArchitectureRegisterBackend for Backend {}
+pub(super) fn current_context_source() -> CurrentContextSource {
+    CURRENT_MODEL.current_context_source(cfg!(kernel_tls))
+}
 
 std::thread_local! {
     static CPU_BASE: Cell<usize> = const { Cell::new(0) };
@@ -23,13 +23,21 @@ std::thread_local! {
     static MIGRATION_TARGET: Cell<usize> = const { Cell::new(0) };
 }
 
-pub(super) fn validate_environment() -> Result<(), CpuLocalError> {
-    Ok(())
+pub(super) unsafe fn read_cpu_index() -> Option<u32> {
+    None
 }
 
-pub(super) unsafe fn install_cpu_base(area_base: usize, boot_context: usize) {
+pub(super) unsafe fn read_anchor_current(area: CpuAreaRef) -> usize {
+    unsafe { read_current_context(area.base()) }
+}
+
+pub(super) unsafe fn install_cpu_base(
+    area_base: usize,
+    boot_context: usize,
+) -> Result<(), CpuLocalError> {
     CPU_BASE.set(area_base);
     ARCHITECTURE_CURRENT.set(if cfg!(kernel_tls) { 0 } else { boot_context });
+    Ok(())
 }
 
 pub(super) unsafe fn read_cpu_base() -> Result<usize, CpuLocalError> {

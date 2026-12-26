@@ -15,7 +15,7 @@ fn request(path: PathBuf, arch: &str, target: &str) -> ResolvedAxvisorRequest {
     let workspace_root = path.parent().unwrap_or_else(|| Path::new("."));
     let input = crate::build::load_config_input::<AxvisorConfig>(workspace_root, Some(&path), None)
         .unwrap();
-    request_from_input(input, arch, target, workspace_root.join("os/axvisor"))
+    request_from_input(input, arch, target, workspace_root.join("kernels/axvisor"))
 }
 
 fn request_from_input(
@@ -102,13 +102,7 @@ log = "Info"
     assert_eq!(cargo.env, other.env);
     assert_eq!(cargo.features, other.features);
     assert_eq!(cargo.args, other.args);
-    assert_eq!(
-        cargo
-            .args
-            .windows(2)
-            .find_map(|window| (window[0] == "--bin").then_some(window[1].as_str())),
-        Some("axvisor")
-    );
+    assert_eq!(cargo.bin.as_deref(), Some(AXVISOR_BIN));
     assert!(cargo.features.is_empty());
     let extra_config = cargo.extra_config.as_ref().expect("std cargo config");
     assert!(
@@ -157,7 +151,7 @@ fn load_cargo_config_uses_static_preset_without_materializing_a_toml() {
     let root = tempdir().unwrap();
     let path = root
         .path()
-        .join("os/axvisor/.build-x86_64-unknown-none.toml");
+        .join("kernels/axvisor/.build-x86_64-unknown-none.toml");
     let input =
         crate::build::load_config_input::<AxvisorConfig>(root.path(), None, Some("qemu-x86_64"))
             .unwrap();
@@ -165,11 +159,15 @@ fn load_cargo_config_uses_static_preset_without_materializing_a_toml() {
         input,
         "x86_64",
         "x86_64-unknown-none",
-        root.path().join("os/axvisor"),
+        root.path().join("kernels/axvisor"),
     );
-    let cargo = load_cargo_config(&request, &workspace()).unwrap();
+    let workspace = workspace();
+    let cargo = load_cargo_config(&request, &workspace).unwrap();
 
     assert!(!path.exists());
+    assert!(
+        super::super::default_qemu_config_template_path(workspace.root(), &request.arch).is_file()
+    );
     assert!(!cargo.features.contains(&"fs".to_string()));
     assert!(!cargo.features.contains(&"vmx".to_string()));
     assert!(!cargo.features.contains(&"plat-dyn".to_string()));

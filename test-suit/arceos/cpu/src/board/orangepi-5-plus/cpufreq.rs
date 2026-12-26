@@ -1,8 +1,5 @@
 use std::{
-    os::arceos::{
-        api::task::{AxCpuMask, ax_set_current_affinity},
-        modules::ax_hal,
-    },
+    os::arceos::api::task::{AxCpuMask, ax_set_current_affinity},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -19,15 +16,15 @@ const SAMPLE_TICKS_MS: u64 = 40;
 const MAX_DEVIATION_PERCENT: u64 = 12;
 
 fn pin_to(cpu: usize) {
-    assert!(ax_hal::irq::is_cpu_online(cpu), "CPU {cpu} is offline");
+    assert!(ax_irq::is_cpu_online(cpu), "CPU {cpu} is offline");
     ax_set_current_affinity(AxCpuMask::one_shot(cpu)).unwrap();
     for _ in 0..256 {
-        if ax_hal::percpu::this_cpu_id() == cpu {
+        if ax_percpu::this_cpu_id() == cpu {
             return;
         }
         std::thread::yield_now();
     }
-    assert_eq!(ax_hal::percpu::this_cpu_id(), cpu, "affinity failed");
+    assert_eq!(ax_percpu::this_cpu_id(), cpu, "affinity failed");
 }
 
 fn measure_delivered_hz(cpu: usize) -> u64 {
@@ -147,7 +144,7 @@ fn assert_domain_membership(domains: &[DomainInfo]) {
         for &cpu in &domain.cpu_ids {
             assert!(cpu < seen.len(), "domain {domain:?} has invalid CPU {cpu}");
             assert!(!seen[cpu], "CPU {cpu} appears in multiple domains");
-            assert!(ax_hal::irq::is_cpu_online(cpu), "CPU {cpu} is offline");
+            assert!(ax_irq::is_cpu_online(cpu), "CPU {cpu} is offline");
             pin_to(cpu);
             let part = ax_cpu::capability::Midr::read().part_number();
             assert!(
@@ -326,7 +323,7 @@ fn assert_controlled_thermal_limits(domains: &[&DomainInfo]) {
 
 /// Checks RK3588 frequency transitions and the existing thermal-control contract.
 pub fn run() {
-    assert_eq!(ax_hal::cpu_num(), 8, "all RK3588 CPUs must be online");
+    assert_eq!(ax_percpu::cpu_num(), 8, "all RK3588 CPUs must be online");
     let domains = cpufreq::domains().unwrap();
     assert_domain_membership(&domains);
     let first_performance = cpufreq::set_governor(Governor::Performance);

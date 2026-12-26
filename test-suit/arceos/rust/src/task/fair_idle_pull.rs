@@ -9,9 +9,9 @@ use std::{
     vec::Vec,
 };
 
+use ax_percpu::this_cpu_id;
 use ax_std::os::arceos::{
     api::task::{AxCpuMask, ax_set_current_affinity},
-    modules::ax_hal::percpu::this_cpu_id,
     task as scheduler,
     task::{
         sched::{CpuId, CpuSet},

@@ -12,9 +12,14 @@ virtio-snd = ["ax-driver/virtio-snd"]
 plic-retirement = ["dep:virtio-drivers", "ax-driver/virtio-core"]
 
 [dependencies]
+axplat-dyn = { workspace = true, features = [] }
+arceos.workspace = true
+ax-cpu.workspace = true
+ax-irq.workspace = true
+ax-plat.workspace = true
+ax-time.workspace = true
 ax-alloc = { workspace = true, features = ["global-allocator"] }
 ax-driver = { workspace = true, features = ["list-pci-devices"] }
-ax-hal.workspace = true
 ax-runtime.workspace = true
 ax-std = { workspace = true, optional = true, default-features = false, features = ["alloc", "ipi", "paging"] }
 
@@ -25,9 +30,7 @@ acpica-interpreter = { workspace = true, optional = true }
 
 [target.'cfg(target_arch = "riscv64")'.dependencies]
 ax-std = { workspace = true, optional = true, default-features = false, features = ["hv", "smp"] }
-ax-crate-interface.workspace = true
 ax-mm.workspace = true
-ax-plat.workspace = true
 ax-sync.workspace = true
 rdrive.workspace = true
 somehal.workspace = true

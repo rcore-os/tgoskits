@@ -1,6 +1,7 @@
-os/arceos/modules
-os/axvisor
-os/StarryOS
+kernels/arceos
+compat
+kernels/axvisor
+kernels/starryos
 components
 drivers
 fs

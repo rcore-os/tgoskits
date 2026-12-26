@@ -119,7 +119,7 @@ owner 通过 `Pausing`、`Stopping` 表达尚未收齐参与者确认的操作�
 
 ## 4. 控制面适配
 
-Axvisor 在 `os/axvisor/src/manager.rs` 持有实例化 `VmManager`，将 TOML 和镜像来源转换为
+Axvisor 在 `kernels/axvisor/src/manager.rs` 持有实例化 `VmManager`，将 TOML 和镜像来源转换为
 `VmCreatePlan`。Shell 与 HTTP 通过同一 `VmHandle` 提交生命周期命令。
 
 ### 4.1 同步任务入口

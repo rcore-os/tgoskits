@@ -104,7 +104,7 @@ CSV 文件首行可能包含 UTF-8 BOM（`\u{feff}`），常见于 Windows 编�
 `run_std_test_command` 是 CLI 入口（`Commands::Test` → `test::std::run_std_test_command()`）。加载白名单后，`run_std_tests` 对普通 package 执行默认命令；对需要特定正式 host adapter 的 package 执行静态定义的 profile。例如：
 
 ```text
-cargo test -p starry-kernel
+cargo test -p starryos
 cargo test -p ax-fs-ng
 cargo test -p ax-hal --features host-test
 cargo test -p ax-task --features host-test

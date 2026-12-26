@@ -2,7 +2,7 @@
 
 use std::{format, sync::OnceLock, vec::Vec};
 
-use ax_std::os::arceos::modules::ax_hal::irq;
+use ax_irq as irq;
 
 use crate::{
     AxVmError, AxVmResult,

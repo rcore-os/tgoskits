@@ -241,11 +241,7 @@ fn qemu_group_build_context_uses_dynamic_group_platform_over_default_request() {
 
     assert!(!cargo.features.contains(&"plat-dyn".to_string()));
     assert!(!cargo.features.contains(&"ax-std/plat-dyn".to_string()));
-    assert!(
-        !cargo
-            .features
-            .contains(&"starry-kernel/plat-dyn".to_string())
-    );
+    assert!(!cargo.features.contains(&"starryos/plat-dyn".to_string()));
     assert_eq!(cargo.features, vec!["ax-driver/virtio-net".to_string()]);
     assert_eq!(
         cargo.target,

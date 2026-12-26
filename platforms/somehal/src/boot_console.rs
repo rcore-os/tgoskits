@@ -17,7 +17,7 @@ pub fn device_id() -> ax_plat::console::ConsoleDeviceIdResult {
     match device_id_from_bootargs(someboot::cmdline()) {
         Err(ConsoleDeviceIdError::NotSpecified) => device_id_from_acpi_spcr()
             .or_else(device_id_from_fdt_stdout)
-            .map(ConsoleSelection::Device)
+            .map(|id| ConsoleSelection::Device(ax_plat::console::ConsoleDeviceId(id.into())))
             .ok_or(ConsoleDeviceIdError::NotSpecified),
         explicit => explicit,
     }
@@ -50,7 +50,7 @@ fn device_id_from_bootargs_with(
         ConsoleSpec::VirtualTty => return Err(ConsoleDeviceIdError::NoHardwareDevice),
     };
     device
-        .map(ConsoleSelection::Device)
+        .map(|id| ConsoleSelection::Device(ax_plat::console::ConsoleDeviceId(id.into())))
         .ok_or(ConsoleDeviceIdError::DeviceNotFound)
 }
 
@@ -277,7 +277,9 @@ mod tests {
                 |_| None,
                 |_| None,
             ),
-            Ok(ConsoleSelection::Device(serial3_device))
+            Ok(ConsoleSelection::Device(ax_plat::console::ConsoleDeviceId(
+                serial3_device.into()
+            )))
         );
     }
 
@@ -316,7 +318,9 @@ mod tests {
                 |index| (index == 0).then_some(fiq_device),
                 |_| None,
             ),
-            Ok(ConsoleSelection::Device(fiq_device))
+            Ok(ConsoleSelection::Device(ax_plat::console::ConsoleDeviceId(
+                fiq_device.into()
+            )))
         );
     }
 
@@ -365,7 +369,9 @@ mod tests {
                     }
                 },
             ),
-            Ok(ConsoleSelection::Device(acpi_device))
+            Ok(ConsoleSelection::Device(ax_plat::console::ConsoleDeviceId(
+                acpi_device.into()
+            )))
         );
         assert_eq!(
             device_id_from_bootargs_with(

@@ -58,7 +58,7 @@ cargo doc -p axvm --no-deps
 
 使用 AxVisor 时，在客户机 TOML 的 `[devices]` 中填写 `passthrough`。例如，[K3 网卡配置](../../test-suit/axvisor/board/bananapi-k3/passthrough/linux-gmac.toml) 用 `{ path = "/soc/ethernet@cac82000" }` 选择网卡，并列出板上所需的时钟、引脚等依赖。RISC-V 直通需要宿主 DTB 提供物理资源，客户机 PLIC 的中断源号须与宿主逐项一致。
 
-下面的示例适用于显式指定直通设备路径的配置。若 `guest_type = "passthrough"` 且设备列表为空，[AxVisor 的配置构造流程](../../os/axvisor/src/config.rs) 会在机器提供默认路径时补入该路径。AArch64 和 RISC-V 的[默认路径](src/machine/mod.rs)为根节点 `/`。直接集成 AxVM 时，`unresolved_host_devices()` 只转换显式路径，需要调用方自行补入默认路径才能复现这一行为。
+下面的示例适用于显式指定直通设备路径的配置。若 `guest_type = "passthrough"` 且设备列表为空，[AxVisor 的配置构造流程](../../kernels/axvisor/src/config.rs) 会在机器提供默认路径时补入该路径。AArch64 和 RISC-V 的[默认路径](src/machine/mod.rs)为根节点 `/`。直接集成 AxVM 时，`unresolved_host_devices()` 只转换显式路径，需要调用方自行补入默认路径才能复现这一行为。
 
 示例假定 `guest` 是已解析的 `axvmconfig::GuestConfig`，`params` 是已填好其他字段的可变 `AxVMConfigParams`，`provider` 是 `&dyn axvm::boot::BootImageProvider`。启动准备成功后，从 `vm_config` 读取路由。
 

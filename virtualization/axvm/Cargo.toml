@@ -63,6 +63,15 @@ tls = ["ax-std/tls", "cpu-local/tls"]
 
 [dependencies]
 rdif-intc.workspace = true
+ax-alloc.workspace = true
+ax-fs-ng.workspace = true
+dma-api.workspace = true
+ax-irq.workspace = true
+ax-mm.workspace = true
+ax-percpu.workspace = true
+ax-plat.workspace = true
+ax-runtime.workspace = true
+ax-time.workspace = true
 ax-block.workspace = true
 rdif-cpufreq.workspace = true
 axtest = { workspace = true, optional = true }
@@ -117,14 +126,12 @@ x86_vlapic = { workspace = true }
 [target.'cfg(target_arch = "riscv64")'.dependencies]
 riscv = { workspace = true, features = ["s-mode"] }
 ax-cpu = { workspace = true, features = ["virtualization"] }
-ax-plat = { workspace = true }
 riscv-decode = "0.2.3"
 rustsbi = { version = "0.4.0", features = ["forward"] }
 sbi-rt = { workspace = true, features = ["integer-impls"] }
 sbi-spec = { version = "0.0.9", features = ["legacy"] }
 riscv_vplic = { workspace = true }
 [target.'cfg(target_arch = "loongarch64")'.dependencies]
-ax-plat = { workspace = true }
 ax-cpu = { workspace = true, features = ["virtualization"] }
 tock-registers.workspace = true
 [target.'cfg(target_arch = "aarch64")'.dependencies]
@@ -145,14 +152,14 @@ rdif-clk.workspace = true
 acpi_tables.workspace = true
 
 [dev-dependencies]
+axplat-dyn = {workspace = true, features = ["smp", "hv", "tls"]}
+ax-plat.workspace = true
 trait-ffi.workspace = true
 acpi_tables.workspace = true
 rdif-clk = { path = "../../drivers/interface/rdif-clk" }
 
 axtest.workspace = true
 anyhow.workspace = true
-ax-hal.workspace = true
-ax-runtime = { workspace = true, features = ["deferred-rootfs"] }
 ax-driver.workspace = true
 ax-std = { workspace = true, features = ["alloc"] }
 

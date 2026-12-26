@@ -25,7 +25,7 @@ AxVisor 通过 `qemu,virtual-cpufreq` 为 Linux 客户机提供归一化性能�
 
 ### 1.2 宿主聚合策略
 
-`os/arceos/modules/axruntime/src/cpufreq.rs` 保存 guest hint 表，并在原有唯一策略线程中合并。每个 host domain 取所有有效 VM 请求的最大归一化值，再和宿主 governor 目标取较大值；每轮仍先刷新 `available_opps` 和 thermal/DSU 限制，最终由驱动选择并确认安全 OPP。guest MMIO 不调用 `set_fixed_frequency`，也不绕过 `rdif-cpufreq`。
+`components/ax-runtime/src/cpufreq.rs` 保存 guest hint 表，并在原有唯一策略线程中合并。每个 host domain 取所有有效 VM 请求的最大归一化值，再和宿主 governor 目标取较大值；每轮仍先刷新 `available_opps` 和 thermal/DSU 限制，最终由驱动选择并确认安全 OPP。guest MMIO 不调用 `set_fixed_frequency`，也不绕过 `rdif-cpufreq`。
 
 ```mermaid
 sequenceDiagram

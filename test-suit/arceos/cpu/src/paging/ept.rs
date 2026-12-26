@@ -4,7 +4,7 @@ use ax_cpu::{
     PhysAddr, VirtAddr,
     paging::{EptEntry, EptFlags, EptMemoryType, PageTableEntry, TableMeta},
 };
-use ax_hal::paging::{MapConfig, PagingAllocator};
+use ax_mm::paging::{MapConfig, PagingAllocator};
 
 #[derive(Clone, Copy)]
 struct DetachedEpt;

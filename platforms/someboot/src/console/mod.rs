@@ -421,9 +421,12 @@ pub(crate) fn report_initialization_failure(reason: EarlyUartInitError) {
 
 /// Returns a diagnostic that needs an independently initialized runtime console.
 #[doc(hidden)]
-pub fn deferred_boot_console_failure() -> Option<impl fmt::Display> {
+pub fn deferred_boot_console_failure() -> Option<&'static (dyn fmt::Display + Sync)> {
     if boot_console_transferred() {
-        BOOT_CONSOLE.deferred_failure.as_ref()
+        BOOT_CONSOLE
+            .deferred_failure
+            .as_ref()
+            .map(|failure| failure as &(dyn fmt::Display + Sync))
     } else {
         None
     }

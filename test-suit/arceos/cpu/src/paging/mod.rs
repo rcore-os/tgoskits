@@ -13,7 +13,7 @@ pub fn run() {
         PhysAddr, VirtAddr,
         paging::{MappingFlags, PageTableEntry, Pte},
     };
-    use ax_hal::paging::MapConfig;
+    use ax_mm::paging::MapConfig;
     let mut flags = MappingFlags::READ | MappingFlags::WRITE;
     if !cfg!(all(target_arch = "aarch64", feature = "hv")) {
         flags |= MappingFlags::USER;
@@ -23,7 +23,7 @@ pub fn run() {
     let address = VirtAddr::from_usize(0x4000_0000);
     // Exercise the CPU descriptor through the real generic walker and the
     // runtime allocator, including releasing the allocated intermediate tables.
-    let mut table = ax_hal::paging::PageTable::new(ax_hal::paging::PagingAllocator).unwrap();
+    let mut table = ax_mm::paging::PageTable::new(ax_mm::paging::PagingAllocator).unwrap();
     table
         .map(&MapConfig {
             vaddr: address,
@@ -242,7 +242,7 @@ fn check_native_regime() {
         }
     }
     assert_eq!(
-        ax_hal::KernelMmu::read_kernel_page_table().as_usize(),
+        ax_mm::KernelMmu::read_kernel_page_table().as_usize(),
         (root & 0x0000_ffff_ffff_f000) as usize
     );
     let tcr: u64;
@@ -282,7 +282,7 @@ fn check_native_regime() {
     );
     if cfg!(feature = "hv") {
         assert_eq!(
-            ax_hal::paging::ArchPagingMeta::canonicalize_vaddr(address),
+            ax_mm::paging::ArchPagingMeta::canonicalize_vaddr(address),
             address
         );
     }
@@ -332,7 +332,7 @@ pub fn boot_trap() {
     unsafe {
         ax_cpu::boot::install_boot_vectors(
             ax_cpu::boot::boot_vector(),
-            ax_hal::mem::virt_to_phys(ax_cpu::boot::tlb_refill_entry().into()),
+            ax_plat::mem::virt_to_phys(ax_cpu::boot::tlb_refill_entry().into()),
         );
         core::arch::asm!("break 0", options(nostack));
     }

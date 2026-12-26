@@ -230,7 +230,7 @@ backend 额外状态：常数
 
 ### 7.1 ArceOS ax-mm
 
-`os/arceos/modules/axmm/src/backend/` 提供线性与分配型两类 backend；其中分配型 eager populate 已为当前操作实现前缀回滚，懒分配则在缺页时补充单页。
+`memory/ax-mm/src/backend/` 提供线性与分配型两类 backend；其中分配型 eager populate 已为当前操作实现前缀回滚，懒分配则在缺页时补充单页。
 
 - `Linear`：虚拟地址按固定差值换算为物理地址；
 - `Alloc`：立即填充或缺页时分配物理页。
@@ -241,7 +241,7 @@ backend 额外状态：常数
 
 ### 7.2 StarryOS
 
-`os/StarryOS/kernel/src/mm/aspace/` 保留 Linux 专属状态。`VmaMap` 是 VMA metadata 的 publication owner，`PageObject`/`FrameLease`/`MappingSlot`/`RmapSet` 共同表达 resident ownership，`MutationReceipt` 把页表变化、统计 generation 与 TLB retirement 关联起来。
+`kernels/starryos/kernel/src/mm/aspace/` 保留 Linux 专属状态。`VmaMap` 是 VMA metadata 的 publication owner，`PageObject`/`FrameLease`/`MappingSlot`/`RmapSet` 共同表达 resident ownership，`MutationReceipt` 把页表变化、统计 generation 与 TLB retirement 关联起来。
 
 - 写时复制；
 - anonymous、file、shared mapping；
@@ -285,8 +285,8 @@ StarryOS 不再把通用 `MemorySet` 的直接 backend 调用当作 VMA 事实�
 | `memory/memory_set/src/area.rs` | 虚拟内存区域、权限和 split/shrink/grow |
 | `memory/memory_set/src/set.rs` | `BTreeMap` 索引和 map/unmap/protect |
 | `memory/memory_set/src/backend.rs` | 直接 backend 能力边界 |
-| `os/arceos/modules/axmm/src/backend/` | ArceOS Linear/Alloc backend |
-| `os/StarryOS/kernel/src/mm/aspace/` | StarryOS Linux 虚拟内存策略和专用恢复 |
+| `memory/ax-mm/src/backend/` | ArceOS Linear/Alloc backend |
+| `kernels/starryos/kernel/src/mm/aspace/` | StarryOS Linux 虚拟内存策略和专用恢复 |
 | `virtualization/axaddrspace/src/address_space/` | 客户机地址空间策略 |
 
 相关测试需要同时覆盖 `memory_set` 的区域操作和具体 backend 的资源回滚；只运行公共容器测试无法证明系统页帧已经对称释放。

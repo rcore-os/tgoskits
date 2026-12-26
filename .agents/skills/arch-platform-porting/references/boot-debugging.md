@@ -78,7 +78,7 @@ SVM 当前对 guest 隐藏 MTRR、EXTAPIC 和 IBS。`setup_msr_bitmap()` 拦截 
 | 构建编排 | `scripts/axbuild/src/{build.rs,context,test/qemu.rs,*}` | 体系结构到目标映射、功能、统一可扩展固件接口模式、QEMU 命令、根文件系统映像 |
 | 测试数据 | `test-suit/{arceos,starryos,axvisor}/**` | 运行与构建 TOML、匹配规则、处理器数量、固件模式 |
 | 启动加载器 | `platforms/someboot/src/**` | 入口二进制接口、重定位、内存映射、分页、陷阱、对称多处理、电源 |
-| 处理器运行时 | `components/axcpu/src/arch/<arch>/**` | 陷阱帧布局、上下文切换、浮点或向量、用户返回、页表格式和地址转换缓存语义 |
+| 处理器运行时 | `components/ax-cpu/src/arch/<arch>/**` | 陷阱帧布局、上下文切换、浮点或向量、用户返回、页表格式和地址转换缓存语义 |
 | 动态平台 | `platforms/{axplat-dyn,somehal}/**` | 从固件取得的运行时内存、中断、定时器和电源事实 |
 | 驱动 | `drivers/**`、`patches/virtio-drivers/**` | 设备资源映射、直接内存访问、外围部件互连总线命令位、虚拟输入输出传输 |
 
@@ -278,9 +278,9 @@ RISC-V H 扩展的异常探测由 `ax_cpu::capability::has_hypervisor_extension`
 ## AArch64 Axvisor 异常级 2 检查
 
 - `ax_cpu::virtualization::PerCpu` 替换当前物理处理器正在使用的 `VBAR_EL2` 时，先发布当前异常级宿主中断处理函数，再写入 `VBAR_EL2` 并执行指令同步屏障，随后更新 `HCR_EL2` 并再次执行指令同步屏障。否则异常可能观察到从未设计为同时生效的向量、处理函数和控制寄存器组合。当前异常级同步异常的内核恐慌报告至少包含 `ESR_EL2`、`FAR_EL2`、`ELR_EL2`、`SPSR_EL2` 和 `HCR_EL2`，以便把偶发宿主地址转换错误追溯到第一次无效访问，而不是只根据综合征分类。
-- 保持 `ax-hal/hv -> axplat-dyn/hv -> somehal/hv` 的平台交接链。AArch64 的 `ax-hal::KernelMmu` 在该模式选择 `ax_cpu::mmu::El2`，页表选择 `El2PagingMeta`，向量安装调用 `boot::El2::init_trap`。CPU 同时提供 EL1/EL2 类型，没有 `arm-el2` feature；不得恢复以全包 feature 改变 PTE 编码的方式。
+- 保持 `axplat-dyn/hv -> somehal/hv` 的平台交接链。AArch64 的 `ax_plat::arch::paging::KernelMmu` 在该模式选择 `ax_cpu::mmu::El2`，页表选择 `El2PagingMeta`，向量安装调用 `boot::El2::init_trap`。CPU 同时提供 EL1/EL2 类型，没有 `arm-el2` feature；不得恢复以全包 feature 改变 PTE 编码的方式。
 - 异常级 2 映像若编译了异常级 1 页表路径，`ax-mm` 可能看似成功初始化，却把新页表根写入 `TTBR1_EL1`。活动 `TTBR0_EL2` 仍指向 someboot 页表，第一次访问动态映射设备时就会错误或挂起。PhytiumPi 的典型停点是 `rdrive` 扁平设备树初始化消息后的第一次 GIC 分发器读取。
-- 确认运行时报告 `EL: 2`，检查 `ax-hal::KernelMmu`、页表元数据与向量安装均选择 EL2，并在插桩驱动前验证 `ioremap` 后的设备访问。
+- 确认运行时报告 `EL: 2`，检查 `ax_plat::arch::paging::KernelMmu`、页表元数据与向量安装均选择 EL2，并在插桩驱动前验证 `ioremap` 后的设备访问。
 - Axvisor QEMU 和板卡用例独占处理器数量契约。测试请求必须丢弃交互快照中的 `smp`，否则陈旧 `tmp/axbuild/.axvisor.toml` 会静默缩小宿主。Phytium 客户机分配逻辑处理器 2 时会退回处理器 0，并可能停在第一次虚拟定时中断，即使虚拟处理器切换本身正确。
 
 ## AArch64 客户机启动内存缓存发布
@@ -306,7 +306,7 @@ StarryOS 的 x86_64 裸机产物是位置无关可执行映像，不带 QEMU 直
 - 动态平台表示平台事实由 `someboot`、`somehal` 和 `axplat-dyn` 从固件或运行时发现，不表示可以省略体系结构特定页表、陷阱、定时器、中断和电源代码。
 - 调试时分离页表阶段：`someboot` 负责启动页表和内存管理单元交接；`ax-cpu` 负责运行时第一阶段页表项与地址转换缓存；虚拟化组件负责第二阶段。三者可以使用 `page-table-generic` 执行通用操作，但该软件包不能选择活动体系结构。
 - 先对齐 x86_64 动态路径中的固件磁盘布局、`to_bin`、闪存或 OVMF 和交接预期。
-- 动态平台功能在 `ax-std`、`ax-hal`、`ax-driver`、axvm 和操作系统软件包间保持一致。部分 `plat-dyn` 功能常能编译，却在设备或内存初始化后失败。
+- 动态平台功能在 `ax-std`、`ax-runtime`、`ax-driver`、axvm 和操作系统软件包间保持一致。部分 `plat-dyn` 功能常能编译，却在设备或内存初始化后失败。
 - 标准库或 musl 目标优先从已知 Rust 目标派生 JSON，再最小调整二进制接口、链接器、重定位和软浮点。`none-softfloat` 通过不能证明 musl 或标准库二进制接口正确。
 - 优先使用运行时内存映射，少用板卡常量。`phys_to_virt` 等早期辅助函数必须适用于调用时所在阶段。
 
@@ -340,6 +340,8 @@ RISC-V 主核直接入口 `kernel_entry` 在目标启用 F 扩展时，先在汇
 排查外部初始内存文件系统归还时，先区分 `mem::complete_boot_takeover()` 在分配器初始化前释放的旧阶段内存和解包后的归档页。归档页移交有三种终态：待移交只由唯一的 `InitramfsReclaim` 凭证持有，尚未提交时 `reclaimed_initramfs()` 返回 `None`；分配器返回非零管理量后，`complete()` 一次性消费凭证，退役原资源池分配成功才记录 `Transferred` 回执（区间与管理量）并使 `reclaimed_initramfs()` 返回该区间；退役时发现先前已验证的分配记录缺失属于不可恢复的内部不变量失败，返回错误且不记录终态或成功回执，启动方不得继续。整段留在接收方保留容量内时，`from_pages()` 退役原分配并记录 `ReturnedToPool`，公开回执仍为 `None`；`archive_tail()` 或该退役操作发现记录缺失同样按内部不变量失败中止，不记录 `Retained`。分配器拒绝、`retain()` 或丢弃凭证记录 `Retained`，原资源池分配保持存活且不退役。该启动阶段只尝试一次，不重试，也没有从存活资源池记录重建凭证的入口；保留记录用于追踪归属、阻止复用并作为存活分配进入下一次交接，不是重试凭证。若日志显示 `host initramfs pages retained`，检查保留容量、分配记录和分配器错误，不要把这些页再次加入堆。`host initramfs returned to resource arena` 表示整段已归还资源池但未向普通分配器发布回执；`host initramfs reclaimed` 记录管理量与转移区间大小。验证边界必须区分：somehal 宿主测试以真实 `BootResourceArena` 夹具验证资源池归还、普通分配器接纳后的退役与回执、拒收后保留及已验证记录缺失时不发布终态；隔离的 buddy-slab 分配器测试只证明分配器接纳后能重新分配和复用；QEMU axloader 交接用例的 `HANDOFF_INITRAMFS_RECLAIM_PASSED` 证明该 QEMU 路径的真实接管和写读；EFI 固件路径尚未通过，这些结果都不能标为 EFI 固件验证。
 
 主核跳转到 `__someboot_main` 后，`somehal` 使用预留区域直接调用 `ax_percpu::initialize_layout()`，随后 someboot 冻结逐处理器数量和启动记录。在启动任何次核前，主核补齐 `PerCpuMeta` 的页表根并清理对应记录的缓存。次核读取物理启动记录并开启分页，从 `__someboot_secondary` 进入 somehal 的握手，再绑定逐处理器区域和内核页表。
+
+使用动态平台的最终二进制通过 `axplat_dyn::entry!(primary, secondary)` 绑定入口。主核回调接收 `ax_plat::boot::PrimaryBoot`，次核回调接收 `SecondaryBoot`。动态平台未启用对称多处理时可省略次核回调。动态平台继续负责移交早期控制台、启动资源和启动内存，完成后才调用主核回调。内核通过 `ax_plat::boot` 查询启动信息和领取初始内存文件系统，通过 `ax_plat::mem` 查询启动栈与内存映射。资源池操作保留在动态平台，由需要装载下一阶段的二进制显式调用。
 
 ### 早期串口的资源登记与重定位
 
@@ -463,7 +465,7 @@ FDT 静态 `reg` 中长度为零的元组是空占位，不占用 RAM；非空�
 并与已有内存图合并，容量以最终描述符计。`no-map` 排除区仍独立检查，普通保留区不会把相邻的
 排除区之间的地址变成 `no-map` 页。统一内存清单记录完整的 `no-map` 区间，包括原始清单的空洞，使平台固定 RAM 和 MMIO 补齐条目时保留这些排除区。
 检查运行期物理内存清单时，一段 RAM 中的 128 个独立排除区可留下 129 个片段。
-`axplat-dyn` 和 `ax-hal` 的容量按裁剪后的内存图及平台固定 RAM、MMIO 边界计算。
+`axplat-dyn` 和 `ax-runtime` 的容量按裁剪后的内存图及平台固定 RAM、MMIO 边界计算。
 直接启动的 `/memory/reg` 同样可能包含 U-Boot 未使用的 RAM bank，
 `append_fdt_ram()` 通过 `fdt_ram()` 读取内存段，跳过空范围和溢出的区间；
 启动内存规划在建立页表前扣除 `no-map` 页。
@@ -606,8 +608,8 @@ cargo xtask starry test board --board bananapi-k3 --server <板卡服务地址> 
 
 维护中的 ROCK 4D 使用仓库设备树和能通过板卡运行器加载 StarryOS 映像及设备树的 U-Boot 固件。固件必须实现设备树声明的 PSCI 1.0 `smc`，否则即使映像和处理器拓扑正确也无法释放次处理器。
 
-- 使用 `os/StarryOS/configs/board/rock-4d.dtb`，根兼容为 `radxa,rock-4d` 和 `rockchip,rk3576`。不得静默换成其他 RK3576 板卡的 U-Boot 驻留设备树。
-- 控制台为 `serial0`，UART0 地址 `0x2ad4_0000`，波特率 1,500,000，8-N-1。本地模板 `os/StarryOS/configs/board/rock-4d-uboot.toml` 使用 `/dev/ttyUSB0`；转接器枚举变化时只调整宿主串口路径。
+- 使用 `platforms/examples/axplat-dyn/starryos/configs/board/rock-4d.dtb`，根兼容为 `radxa,rock-4d` 和 `rockchip,rk3576`。不得静默换成其他 RK3576 板卡的 U-Boot 驻留设备树。
+- 控制台为 `serial0`，UART0 地址 `0x2ad4_0000`，波特率 1,500,000，8-N-1。本地模板 `platforms/examples/axplat-dyn/starryos/configs/board/rock-4d-uboot.toml` 使用 `/dev/ttyUSB0`；转接器枚举变化时只调整宿主串口路径。
 - 设备树描述八个 PSCI 处理器：Cortex-A53 MPIDR `0x0..0x3`，Cortex-A72 MPIDR `0x100..0x103`。硬件标识与连续逻辑索引分离。维护中的单处理器和八处理器启动均已验证。
 - GICv2 处理器目标位是固件或控制器接口标识，不是逻辑索引。逐处理器初始化扫描 32 个私有 `GICD_ITARGETSR` 字节，把唯一单位置位掩码记录到共享路由表，供共享外设中断亲和性、AxVM 分配物理中断和软件生成中断使用。只有 `GICD_TYPER.CPUNumber` 明确为单处理器且目标寄存器读零写忽略时，零掩码才有效；运行时处理器上限不足以证明。此时不改共享外设中断目标，软件生成中断使用自身过滤。找不到唯一目标位时，多处理器发现失败。
 - AArch64 QEMU 保留 DTB GICv2 四核启动回归。`cargo xtask arceos test qemu --arch aarch64 --test-group rust --test-case task-ipi` 使用 EFI ACPI GICv2 四核，验证各核定时器回调、自身软件生成中断和定向跨核回调。GICv2 单处理器读零写忽略路由由独立单元回归验证。
@@ -638,7 +640,7 @@ cargo xtask starry test board \
 cargo xtask starry board \
   --preset rock-4d \
   --smp 8 \
-  --board-config os/StarryOS/configs/board/rock-4d-board.toml \
+  --board-config platforms/examples/axplat-dyn/starryos/configs/board/rock-4d-board.toml \
   -b Rock-4D
 ```
 
@@ -728,7 +730,7 @@ exec QEMU，旁路观察者随该 PID 退出，保留原串口、退出码、SMP
 这些无暂停采样用于定位运行期停顿，不计入性能比较，也不作为缺陷已修复的证明。
 
 LVZ 客户机运行时，宿主 clockevent 必须能独立于客户机中断屏蔽触发退出。
-`components/axcpu/src/arch/loongarch64/entry/guest.S::PREPARE_GUEST_ENTRY` 保留宿主
+`components/ax-cpu/src/arch/loongarch64/entry/guest.S::PREPARE_GUEST_ENTRY` 保留宿主
 `ECFG.LIE`，并设置 `PRMD.PIE`，使 `ertn` 恢复 root mode 的中断响应；客户机自己的
 IE 来自 `GCSR_CRMD`。不能在整个客户机运行区间屏蔽宿主 timer，也不能在同步退出时
 仅因保存的 `ESTAT` 含 TI 就提前清除 timer。对照 Linux v7.1
@@ -1080,7 +1082,7 @@ OUT2 与所需 IER 来源，不能为此调用完整 startup 或重设波特率�
   要求先出现相应返回诊断，再观察复位后的新 epoch 和未改变的稳定 OTA 状态。
 - LoongArch 的 `axloader::axstd_loader::handoff` 持有租约、归档和待发布记录。
   someboot 在退出固件服务前安装记录槽，平台接手后由 somehal 管理预留资源池。加载器从
-  `ax_hal::boot::boot_resources::snapshot()` 一次取得资源和存活分配记录。
+  `axplat_dyn::boot_resources::snapshot()` 一次取得资源和存活分配记录。
   设备停稳、IRQ 和抢占关闭后，`ExecutionSnapshot` 由 ax-mm 的只读表帧遍历、栈与 TLS
   所有者形成，须包含根表跨度和全部中间表帧。someboot 的 `SealedHandoff::publish` 投影内存图并
   无分配地发布 v4 记录，随后由 someboot 调用目标 EFI 入口。目标返回时 `SealedHandoff` 先清除
@@ -1413,7 +1415,7 @@ CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/axbuild/aarch64-efi-acpi" \
   FEATURES=boot-resources-smoke cargo xtask arceos qemu -p arceos-helloworld --arch aarch64 --smp 1 \
   --qemu-config apps/arceos/helloworld/qemu-aarch64-efi-acpi-el2.toml
 cargo xtask arceos qemu --arch aarch64 --smp 4 \
-  --qemu-config os/arceos/configs/qemu/qemu-aarch64-gicv2-boot.toml
+  --qemu-config platforms/examples/axplat-dyn/arceos/configs/qemu/qemu-aarch64-gicv2-boot.toml
 cargo xtask arceos test qemu --arch aarch64 --test-group rust --test-case task-ipi
 ```
 

@@ -1,21 +1,22 @@
 //! LoongArch CPU-anchor ownership contract.
 
-const REGISTER: &str = include_str!("../src/register/loongarch64.rs");
+const REGISTER: &str = include_str!("../../ax-cpu/src/arch/loongarch64/registers.rs");
+const BACKEND: &str = include_str!("../../../platforms/arch/src/local/loongarch64.rs");
 
 #[test]
 fn current_anchor_verifies_the_live_r21_against_ks3() {
     assert!(
-        REGISTER.contains("csrrd {shadow}, 0x33"),
-        "reading the CPU anchor must also read the KS3 area-base mirror"
+        REGISTER.contains("move {base}, $r21")
+            && REGISTER.contains("csrrd {shadow}, {scratch}")
+            && REGISTER.contains("scratch = const 0x30 + KSAVE_PERCPU")
+            && REGISTER.contains("KSAVE_PERCPU: usize = 3"),
+        "the CPU instruction wrapper must read the live r21 and its KS3 area-base mirror"
     );
-    let semantic = REGISTER.split_whitespace().collect::<String>();
+    let semantic = BACKEND.split_whitespace().collect::<String>();
     assert!(
-        semantic.contains("ifarea_base!=shadow{")
-            && semantic.contains("super::fatal_register_invariant();"),
-        "a mismatched live r21 and KS3 must be a fatal CPU-local invariant"
-    );
-    assert!(
-        !REGISTER.contains("cpu_area_header_link_address") && !REGISTER.contains(".relocate("),
-        "reading r21 must return the direct runtime area base"
+        semantic.contains("let(area_base,shadow)=registers::read_cpu_anchor();")
+            && semantic.contains("assert_eq!(area_base,shadow,")
+            && semantic.contains("Ok(area_base)"),
+        "the runtime provider must reject inconsistent anchors before returning the area base"
     );
 }

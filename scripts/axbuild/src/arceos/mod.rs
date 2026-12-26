@@ -613,5 +613,7 @@ impl ArceOS {
 }
 
 pub(crate) fn default_qemu_config_template_path(workspace_root: &Path, arch: &str) -> PathBuf {
-    workspace_root.join(format!("os/arceos/configs/qemu/qemu-{arch}.toml"))
+    workspace_root.join(format!(
+        "platforms/examples/axplat-dyn/arceos/configs/qemu/qemu-{arch}.toml"
+    ))
 }

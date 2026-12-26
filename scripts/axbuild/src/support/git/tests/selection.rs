@@ -217,7 +217,7 @@ fn runtime_config_selects_no_clippy_packages() {
         &metadata,
         &workspace_packages,
         [PathBuf::from(
-            "os/StarryOS/configs/board/rock-4d-board.toml",
+            "platforms/examples/axplat-dyn/starryos/configs/board/rock-4d-board.toml",
         )],
     )
     .unwrap();
@@ -239,7 +239,9 @@ fn runtime_config_does_not_hide_package_changes() {
         &metadata,
         &workspace_packages,
         [
-            PathBuf::from("os/StarryOS/configs/board/rock-4d-board.toml"),
+            PathBuf::from(
+                "platforms/examples/axplat-dyn/starryos/configs/board/rock-4d-board.toml",
+            ),
             PathBuf::from("crates/beta/src/lib.rs"),
         ],
     )

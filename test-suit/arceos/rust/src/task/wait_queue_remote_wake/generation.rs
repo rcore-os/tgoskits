@@ -8,9 +8,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ax_percpu::this_cpu_id;
 use ax_std::os::arceos::{
     api::time::ax_monotonic_time,
-    modules::ax_hal::percpu::this_cpu_id,
     task::{
         sched::{CpuId, CpuSet, SchedulePolicy, cpu_topology_len},
         sync::{WaitQueue, WaitQueueRegistration, WaitQueueWakeOutcome, wait_until_registered},

@@ -19,7 +19,7 @@ API配方中的BusyBox initramfs等资产仍须按自动套件的构建条件准
 
 ### 1.2 三客户机控制台
 
-`browser-console-3vm/`保留普通与`intlog`两套构建/运行配置，分别使用匹配的`build-*.toml`和`qemu-*.toml`。二者复用`os/axvisor/configs/vms/qemu/aarch64/arceos-fs-guest{1,2,3}.toml`，启动命令行显式选择三个客户机。客户机可以打印后退出，人工检查关注独立控制台与输出归属，不是持续三客户机压力。
+`browser-console-3vm/`保留普通与`intlog`两套构建/运行配置，分别使用匹配的`build-*.toml`和`qemu-*.toml`。二者复用`platforms/examples/axplat-dyn/axvisor/configs/vms/qemu/aarch64/arceos-fs-guest{1,2,3}.toml`，启动命令行显式选择三个客户机。客户机可以打印后退出，人工检查关注独立控制台与输出归属，不是持续三客户机压力。
 
 普通变体有NVMe、4GiB；intlog变体为2GiB、无NVMe，并开启QEMU中断/guest_errors日志。迁移保留了这些差异，未将intlog改成普通配置加日志。其磁盘与文件系统资产条件需要使用者在运行时核对，本次未实跑，不声明两个变体都可用。
 

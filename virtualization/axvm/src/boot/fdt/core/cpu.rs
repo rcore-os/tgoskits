@@ -133,7 +133,8 @@ mod tests {
     #[test]
     fn projected_cpu_preserves_guest_identity_without_host_power_dependencies() {
         let host = Fdt::from_bytes(include_bytes!(
-            "../../../../../../os/axvisor/configs/board/orangepi-5-plus.dtb"
+            "../../../../../../platforms/examples/axplat-dyn/axvisor/configs/board/\
+             orangepi-5-plus.dtb"
         ))
         .unwrap();
         let mut guest = FdtTree::new();

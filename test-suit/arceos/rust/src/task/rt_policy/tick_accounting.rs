@@ -8,9 +8,12 @@ use std::{
     time::Instant,
 };
 
+use ax_percpu::this_cpu_id;
 use ax_std::os::arceos::{
-    api::task::{self as api, AxCpuMask, AxWaitQueueHandle, ax_set_current_affinity},
-    modules::ax_hal::percpu::this_cpu_id,
+    api::{
+        task as api,
+        task::{AxCpuMask, AxWaitQueueHandle, ax_set_current_affinity},
+    },
     sync::Mutex,
     task::{
         runtime::service::{SchedulerTickCpuTime, SchedulerTickGate},

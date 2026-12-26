@@ -18,6 +18,8 @@ fn workspace_root_from(cwd: &std::path::Path) -> Option<std::path::PathBuf> {
 }
 
 #[cfg(any(windows, unix))]
+mod platform;
+#[cfg(any(windows, unix))]
 mod studio;
 #[cfg(any(windows, unix))]
 mod verify;
@@ -59,6 +61,11 @@ async fn main() -> anyhow::Result<()> {
     let Some(command) = args.next() else {
         return axbuild::run().await;
     };
+    #[cfg(any(windows, unix))]
+    if command == "platform" {
+        let cwd = std::env::current_dir()?;
+        return platform::run(&workspace_root_from(&cwd).unwrap_or(cwd), args);
+    }
     #[cfg(any(windows, unix))]
     if command.to_str() == Some("verify") {
         let cwd = std::env::current_dir()?;

@@ -15,7 +15,7 @@ sidebar_label: "探测与初始化"
 
 `init()` 将单个 `Platform` 转为 `init_sources()` 输入。FDT 来源携带映射后的树地址，ACPI 来源携带根表信息，Static 来源用于没有可枚举固件节点的显式回调。平台地址的有效性必须在进入解析器前满足，不能把任意物理地址直接视为可解引用指针。
 
-`os/arceos/modules/axruntime/src/registers.rs` 的 `append_linker_registers()` 读取 `__sdriver_register` 与 `__edriver_register` 之间的注册项，构造 `DriverRegisterSlice` 并调用 `register_append()`。feature 控制哪些回调进入最终镜像，平台来源控制哪些回调有匹配对象，两者是不同条件。
+`components/ax-runtime/src/registers.rs` 的 `append_linker_registers()` 读取 `__sdriver_register` 与 `__edriver_register` 之间的注册项，构造 `DriverRegisterSlice` 并调用 `register_append()`。feature 控制哪些回调进入最终镜像，平台来源控制哪些回调有匹配对象，两者是不同条件。
 
 ### 1.2 探测与运行时启动
 
@@ -114,7 +114,7 @@ PCI 路径在平台探测之后执行，因为枚举需要先取得 `rdif-pcie` 
 | 回调其他错误且停止策略关闭 | 警告后继续 | 其余设备仍可尝试初始化 |
 | 后端外层 `ProbeError` | 直接返回 | 不能由 `false` 屏蔽 |
 
-`os/arceos/modules/axruntime/src/devices.rs` 的 `probe_all_devices()` 使用 `probe_all(false)`，但仍会处理其返回错误。文档和日志必须区分“个别设备不可用”和“全局探测阶段返回失败”。
+`components/ax-runtime/src/devices.rs` 的 `probe_all_devices()` 使用 `probe_all(false)`，但仍会处理其返回错误。文档和日志必须区分“个别设备不可用”和“全局探测阶段返回失败”。
 
 ### 4.2 发布边界
 

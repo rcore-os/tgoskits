@@ -35,7 +35,7 @@ yolov8n_320.kmodel
 
 ## 2. 代码与资源组成
 
-K230 NNCase runtime 路径横跨 app、QEMU case、Starry devfs、portable KPU driver crate 和 K230 DTB。用户态 compat 层和 `/dev/kpu` ABI 必须和 `drivers/npu/k230-kpu`、`os/StarryOS/kernel/src/pseudofs/dev/kpu.rs` 保持一致。
+K230 NNCase runtime 路径横跨 app、QEMU case、Starry devfs、portable KPU driver crate 和 K230 DTB。用户态 compat 层和 `/dev/kpu` ABI 必须和 `drivers/npu/k230-kpu`、`kernels/starryos/kernel/src/pseudofs/dev/kpu.rs` 保持一致。
 
 ### 2.1 源码入口
 
@@ -53,8 +53,8 @@ K230 NNCase runtime 路径横跨 app、QEMU case、Starry devfs、portable KPU d
 | `apps/starry/k230-kpu-nncase/c/src/run-nncase-runtime-demo.sh` | guest 内顺序运行两个 demo 并打印总 PASS |
 | `apps/starry/k230-qemu/qemu-k230/kpu-nncase-runtime/` | 迁移后的 K230 QEMU case wrapper |
 | `drivers/npu/k230-kpu/src/lib.rs` | KPU 寄存器、ioctl、mmap offset 和 UAPI 常量 |
-| `os/StarryOS/kernel/src/pseudofs/dev/kpu.rs` | Starry devfs `/dev/kpu` 和 `/dev/kpu0` 实现 |
-| `os/StarryOS/configs/board/k230-canmv.dts` | K230 KPU FDT 节点和 runtime scratch reserved-memory |
+| `kernels/starryos/kernel/src/pseudofs/dev/kpu.rs` | Starry devfs `/dev/kpu` 和 `/dev/kpu0` 实现 |
+| `platforms/examples/axplat-dyn/starryos/configs/board/k230-canmv.dts` | K230 KPU FDT 节点和 runtime scratch reserved-memory |
 
 这些文件共同定义 guest 设备可见性、用户态 command 提交流程、rootfs 安装内容和 K230 QEMU 启动入口。任何一处改变，都应同步检查 compat shim 常量、`KPU_MMAP_*` offset 和对应 QEMU 配置。
 
@@ -107,7 +107,7 @@ kpu: kpu@80400000 {
 
 ### 3.2 ioctl 接口
 
-UAPI 常量定义在 `drivers/npu/k230-kpu/src/lib.rs`，当前值是手写稳定值，不是 Linux `_IOC()` 宏编码。`os/StarryOS/kernel/src/pseudofs/dev/kpu.rs` 在 `DeviceOps::ioctl()` 中按这些值分派到 `Kpu::status()`、`Kpu::run_command()`、`Kpu::wait_done()` 和 `copy_to_user()` 等实现。
+UAPI 常量定义在 `drivers/npu/k230-kpu/src/lib.rs`，当前值是手写稳定值，不是 Linux `_IOC()` 宏编码。`kernels/starryos/kernel/src/pseudofs/dev/kpu.rs` 在 `DeviceOps::ioctl()` 中按这些值分派到 `Kpu::status()`、`Kpu::run_command()`、`Kpu::wait_done()` 和 `copy_to_user()` 等实现。
 
 | ioctl | 值 | 参数 | 作用 |
 | --- | ---: | --- | --- |
@@ -394,7 +394,7 @@ PATH="$PWD/target/qemu-k230-docker-build:$PATH" \
 -machine k230
 -smp 2
 -m 2G
--dtb os/StarryOS/configs/board/k230-canmv.dtb
+-dtb platforms/examples/axplat-dyn/starryos/configs/board/k230-canmv.dtb
 -drive if=sd,format=raw,file=target/axbuild/rootfs/rootfs-riscv64-alpine.img
 timeout = 300
 

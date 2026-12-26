@@ -31,7 +31,7 @@ import sys
 
 workspace, output = map(Path, sys.argv[1:])
 board = 'licheerv-nano-sg2002'
-template = workspace / 'os/StarryOS/configs/board' / f'{board}-board.toml'
+template = workspace / 'platforms/examples/axplat-dyn/starryos/configs/board' / f'{board}-board.toml'
 names = ('board_type', 'dtb_file', 'kernel_load_addr', 'fit_load_addr', 'bootm_addr')
 settings = {
     key.strip(): json.loads(value)

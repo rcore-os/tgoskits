@@ -3,20 +3,16 @@
 use alloc::{boxed::Box, format};
 use core::alloc::Layout;
 
-use ax_std::os::arceos::api::modules::{
-    ax_hal::boot::{
-        boot_resources::{Allocation, allocate, snapshot},
-        reclaimed_initramfs,
-    },
-    ax_runtime::{emergency_console, handoff},
-};
+use ax_plat::boot::{ExecutionSnapshot, reclaimed_initramfs};
+use ax_runtime::{emergency_console, handoff};
 use axloader::boot_job::operation_error;
+use axplat_dyn::boot_resources::{Allocation, allocate, snapshot};
 use httpboot_protocol::DeviceOperationError;
 use someboot::{
     boot_resources::{PAGE_SIZE, PhysicalRange, ResourceError},
     handoff::{
-        self as platform, ApplicationMetadata, ExecutionSnapshot, HandoffError, HandoffGuard,
-        HandoffSpec, protocol::HandoffRecord,
+        self as platform, ApplicationMetadata, HandoffError, HandoffGuard, HandoffSpec,
+        protocol::HandoffRecord,
     },
 };
 
@@ -188,16 +184,21 @@ fn allocate_record(record: HandoffRecord) -> Result<Box<HandoffRecord>, HandoffE
 /// commit persistent writes. The image must own the validated EFI entry. A
 /// returning target must preserve the caller's execution context.
 pub(super) unsafe fn enter_prepared<I>(prepared: PreparedHandoff, entry: u64, image: I) -> ! {
-    let reclaimed_archive = reclaimed_initramfs();
+    let reclaimed_archive =
+        reclaimed_initramfs().map(|range| PhysicalRange::new(range.start, range.len));
     let enter = move |execution: ExecutionSnapshot| {
         let _image = image;
         let PreparedHandoff { mut record, guard } = prepared;
+        let ranges = execution
+            .ranges()
+            .iter()
+            .map(|range| PhysicalRange::new(range.start, range.len));
         // SAFETY: the runtime has quiesced its services, masked interrupts
         // and captured the execution backing. The guard owns the outgoing
         // archive. somehal reports only incoming pages already transferred
         // to the general allocator.
         let sealed = match unsafe {
-            platform::SealedHandoff::publish(&mut record, &execution, reclaimed_archive, guard)
+            platform::SealedHandoff::publish(&mut record, ranges, reclaimed_archive, guard)
         } {
             Ok(sealed) => sealed,
             Err(error) => {

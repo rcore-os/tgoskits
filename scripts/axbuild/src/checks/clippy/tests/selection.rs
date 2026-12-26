@@ -136,7 +136,7 @@ fn unsupported_packages_are_filtered_from_generic_clippy() {
     let filtered = skip_unsupported_packages(resolved);
 
     assert!(filtered.iter().any(|package| package.name == "alpha"));
-    assert!(filtered.iter().all(|package| package.name != "axvisor"));
+    assert!(filtered.iter().any(|package| package.name == "axvisor"));
     assert!(filtered.iter().all(|package| package.name != "mingo"));
 }
 

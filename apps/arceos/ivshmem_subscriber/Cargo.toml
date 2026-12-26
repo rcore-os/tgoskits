@@ -16,6 +16,7 @@ arceos = [
 ]
 
 [dependencies]
+ax-plat.workspace = true
 ax-std = { workspace = true, optional = true, features = ["default"] }
 arceos-ivshmem-pci = { path = "../ivshmem-pci", default-features = false }
 ivshmem-demo-protocol = { path = "../../common/ivshmem/demo-protocol" }

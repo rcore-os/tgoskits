@@ -69,7 +69,7 @@ Release-plz 通过关联 PR 的分支前缀识别发布 PR，仓库使用默认�
 
 包级覆盖使用 [Release-plz 官方支持的配置](https://release-plz.dev/docs/config#the-semver_check-field)。修复当前代码不会改写已经发布的基线。先发布这批手动递增的版本，再对 registry 基线完成真实比较后删除对应的 `semver_check=false`。`tls` 与 `uspace` 的互斥检查继续保留。
 
-`ax-posix-api 0.6.1` 将 C 头文件统一放在 `os/arceos/api/arceos_posix_api/include`，随 crate 发布；`build.rs` 始终按目标与功能配置，在 `OUT_DIR` 生成 `ax_pthread_mutex.h` 和 `ctypes_gen.rs`。`tm`、`jmp_buf` 也由该生成器统一产出，`ax-libc` 直接使用 `ax_posix_api::ctypes`，不再保留第二套 bindgen 构建脚本。ArceOS C 构建入口 `build_c_app()` 使用同一份头文件，不维护预生成 Rust 绑定的回退副本。这遵循 [Cargo 的构建产物目录约定](https://doc.rust-lang.org/cargo/reference/build-scripts.html#outputs-of-the-build-script)。
+`ax-posix-api 0.6.1` 将 C 头文件统一放在 `compat/ax-posix-api/include`，随 crate 发布；`build.rs` 始终按目标与功能配置，在 `OUT_DIR` 生成 `ax_pthread_mutex.h` 和 `ctypes_gen.rs`。`tm`、`jmp_buf` 也由该生成器统一产出，`ax-libc` 直接使用 `ax_posix_api::ctypes`，不再保留第二套 bindgen 构建脚本。ArceOS C 构建入口 `build_c_app()` 使用同一份头文件，不维护预生成 Rust 绑定的回退副本。这遵循 [Cargo 的构建产物目录约定](https://doc.rust-lang.org/cargo/reference/build-scripts.html#outputs-of-the-build-script)。
 
 `axbuild 0.6.1` 的 review-bench 模板是静态输入，保存在包内的 `src/agent_review_bench/assets`。静态输入应随包发布，不依赖构建时从仓库外复制进 `OUT_DIR`。
 

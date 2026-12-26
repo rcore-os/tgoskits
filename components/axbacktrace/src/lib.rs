@@ -88,19 +88,23 @@ pub enum MapArchitecture {
 impl MapArchitecture {
     /// Returns the architecture tag used by this target.
     pub fn current() -> Self {
+        Self::for_target().expect("unsupported target architecture")
+    }
+
+    const fn for_target() -> Option<Self> {
         cfg_if::cfg_if! {
             if #[cfg(target_arch = "x86_64")] {
-                Self::X86_64
+                Some(Self::X86_64)
             } else if #[cfg(target_arch = "aarch64")] {
-                Self::Aarch64
+                Some(Self::Aarch64)
             } else if #[cfg(target_arch = "riscv64")] {
-                Self::Riscv64
+                Some(Self::Riscv64)
             } else if #[cfg(target_arch = "riscv32")] {
-                Self::Riscv32
+                Some(Self::Riscv32)
             } else if #[cfg(target_arch = "loongarch64")] {
-                Self::LoongArch64
+                Some(Self::LoongArch64)
             } else {
-                panic!("unsupported target architecture")
+                None
             }
         }
     }
@@ -737,7 +741,7 @@ fn validate_text_range(parsed: &SymbolMap<'_>) -> Result<(), MapError> {
 /// Installs the first valid, target-architecture AXBT map.
 pub fn install_symbol_map(bytes: &'static [u8]) -> Result<(), MapError> {
     let parsed = SymbolMap::parse(bytes)?;
-    if parsed.architecture != MapArchitecture::current() {
+    if Some(parsed.architecture) != MapArchitecture::for_target() {
         return Err(MapError::ArchitectureMismatch);
     }
     validate_text_range(&parsed)?;
@@ -753,7 +757,7 @@ pub fn install_symbol_map(bytes: &'static [u8]) -> Result<(), MapError> {
 pub fn install_symbol_map_owned(bytes: Box<[u8]>) -> Result<(), MapError> {
     let layout = {
         let parsed = SymbolMap::parse(&bytes)?;
-        if parsed.architecture != MapArchitecture::current() {
+        if Some(parsed.architecture) != MapArchitecture::for_target() {
             return Err(MapError::ArchitectureMismatch);
         }
         validate_text_range(&parsed)?;
@@ -789,7 +793,7 @@ pub fn lookup_symbol(address: usize) -> Option<Symbol<'static>> {
 pub fn install_kernel_symbol_map_owned(bytes: Box<[u8]>) -> Result<(), MapError> {
     let layout = {
         let parsed = KernelSymbolMap::parse(&bytes)?;
-        if parsed.architecture != MapArchitecture::current() {
+        if Some(parsed.architecture) != MapArchitecture::for_target() {
             return Err(MapError::ArchitectureMismatch);
         }
         parsed.layout()
@@ -913,6 +917,17 @@ impl Frame {
     /// Adjusts the return address for LoongArch64 interval lookup.
     pub fn adjust_ip(&self) -> usize {
         self.ip.wrapping_sub(4) // fixed 4-byte instructions
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_arch = "loongarch64"
+    )))]
+    /// Reports the recorded address when the target has no call-site decoder.
+    pub fn adjust_ip(&self) -> usize {
+        self.ip
     }
 }
 
@@ -1124,23 +1139,31 @@ pub fn max_depth() -> usize {
 }
 
 fn current_frame_pointer() -> Option<usize> {
-    use core::arch::asm;
-
-    let fp: usize;
     cfg_if::cfg_if! {
-        if #[cfg(target_arch = "x86_64")] {
-            unsafe { asm!("mov {ptr}, rbp", ptr = out(reg) fp) };
-        } else if #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))] {
-            unsafe { asm!("addi {ptr}, s0, 0", ptr = out(reg) fp) };
-        } else if #[cfg(target_arch = "aarch64")] {
-            unsafe { asm!("mov {ptr}, x29", ptr = out(reg) fp) };
-        } else if #[cfg(target_arch = "loongarch64")] {
-            unsafe { asm!("move {ptr}, $fp", ptr = out(reg) fp) };
+        if #[cfg(any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "loongarch64"
+        ))] {
+            let fp: usize;
+            // SAFETY: these instructions only copy the active frame pointer.
+            unsafe {
+                #[cfg(target_arch = "x86_64")]
+                core::arch::asm!("mov {ptr}, rbp", ptr = out(reg) fp);
+                #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
+                core::arch::asm!("addi {ptr}, s0, 0", ptr = out(reg) fp);
+                #[cfg(target_arch = "aarch64")]
+                core::arch::asm!("mov {ptr}, x29", ptr = out(reg) fp);
+                #[cfg(target_arch = "loongarch64")]
+                core::arch::asm!("move {ptr}, $fp", ptr = out(reg) fp);
+            }
+            Some(fp)
         } else {
-            return None;
+            None
         }
     }
-    Some(fp)
 }
 
 /// An allocation-free, streaming stack backtrace.
@@ -1220,7 +1243,7 @@ impl fmt::Display for RawBacktrace {
 
 /// Returns whether the backtrace feature is enabled.
 pub const fn is_enabled() -> bool {
-    cfg!(feature = "alloc")
+    cfg!(feature = "alloc") && MapArchitecture::for_target().is_some()
 }
 
 #[allow(dead_code)]

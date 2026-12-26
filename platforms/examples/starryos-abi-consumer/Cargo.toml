@@ -1,0 +1,14 @@
+[package]
+name = "starryos-abi-consumer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+default = ["starryos-app"]
+starryos-app = ["starryos/linux"]
+
+[dependencies]
+starryos = { path = "../../../kernels/starryos/kernel", default-features = false }

@@ -921,7 +921,7 @@ pub(crate) fn model(
 
 struct RiscvPhysicalExternalIngress;
 
-#[ax_crate_interface::impl_interface]
+#[ax_plat::impl_extern_trait]
 impl ax_plat::irq::riscv64_hv::RiscvHvIrqSink for RiscvPhysicalExternalIngress {
     fn publish_physical_external_claim(source: u32) -> bool {
         physical::publish_physical_claim_from_irq(source)

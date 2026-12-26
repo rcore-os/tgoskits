@@ -2,9 +2,7 @@
 
 use std::{hint::black_box, time::Instant};
 
-use arceos_component_bench::{inline_operation, run_operation};
-
-use crate::ROUNDS;
+use crate::{ROUNDS, inline_operation, run_operation};
 
 const ITERATIONS: u64 = 100_000;
 const WARMUP_ITERATIONS: u64 = 10_000;
@@ -34,7 +32,7 @@ struct BatchResult {
 
 #[inline(always)]
 fn component_operation(value: u64) -> u64 {
-    ax_crate_interface::call_interface!(arceos_component_bench::ComponentOperation::run, value)
+    ax_crate_interface::call_interface!(crate::ComponentOperation::run, value)
 }
 
 #[inline]

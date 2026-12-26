@@ -5,7 +5,7 @@ use ax_cpu::{
     registers::{self, FpuState},
     virtualization::{EntryAddresses, ExitKind, PerCpu, Vcpu, entry_addresses},
 };
-use ax_hal::paging::{MapConfig, MappingFlags, PageTable, PagingAllocator};
+use ax_mm::paging::{MapConfig, MappingFlags, PageTable, PagingAllocator};
 
 core::arch::global_asm!(
     ".section .text.cpu_test_guest, \"ax\"",
@@ -50,7 +50,7 @@ unsafe extern "C" {
 }
 
 fn direct_alias(address: VirtAddr) -> VirtAddr {
-    VirtAddr::from_usize(0x9000_0000_0000_0000 | ax_hal::mem::virt_to_phys(address).as_usize())
+    VirtAddr::from_usize(0x9000_0000_0000_0000 | ax_plat::mem::virt_to_phys(address).as_usize())
 }
 
 #[repr(C, align(4096))]
@@ -69,7 +69,7 @@ fn timer_irq_enabled() -> bool {
 pub fn run() {
     assert!(ax_cpu::capability::has_hypervisor_extension());
     let guest_address = VirtAddr::from_usize(0x10000);
-    let code = ax_hal::mem::virt_to_phys(VirtAddr::from_usize(
+    let code = ax_plat::mem::virt_to_phys(VirtAddr::from_usize(
         cpu_test_lvz_guest as *const () as usize,
     ));
     let mut table = PageTable::new(PagingAllocator).unwrap();
@@ -94,7 +94,7 @@ pub fn run() {
     state.context.gcsr_euen = 1;
     state.context.x[21] = 0xfeed;
     let entries = entry_addresses();
-    let refill_phys = ax_hal::mem::virt_to_phys(entries[1]);
+    let refill_phys = ax_plat::mem::virt_to_phys(entries[1]);
     let entries = entries.map(direct_alias);
     let state_address = direct_alias(VirtAddr::from_usize((&raw mut *state) as usize));
     let irq = interrupt::irqs_enabled();
@@ -232,7 +232,7 @@ pub fn run() {
         table
             .map(&MapConfig {
                 vaddr: refill_address,
-                paddr: ax_hal::mem::virt_to_phys(VirtAddr::from_usize(
+                paddr: ax_plat::mem::virt_to_phys(VirtAddr::from_usize(
                     (&raw const *first) as usize,
                 )),
                 size: 4096,
@@ -262,7 +262,7 @@ pub fn run() {
             table
                 .map(&MapConfig {
                     vaddr: data_address,
-                    paddr: ax_hal::mem::virt_to_phys(VirtAddr::from_usize(
+                    paddr: ax_plat::mem::virt_to_phys(VirtAddr::from_usize(
                         (&raw const **page) as usize,
                     )),
                     size: 4096,
@@ -380,7 +380,7 @@ pub fn run() {
             .context
             .set_a1((ax_cpu::timer::counter_frequency() / 20) as usize);
         interrupt::set_timer_irq_enabled(true);
-        ax_hal::time::set_oneshot_timer(ax_hal::time::monotonic_time_nanos() + 1_000_000);
+        ax_time::set_oneshot_timer(ax_time::monotonic_time_nanos() + 1_000_000);
         let exit = state.run(1, state_address).unwrap();
         assert_eq!(
             exit.kind,
@@ -423,7 +423,7 @@ pub fn run() {
             !timer_irq_enabled(),
             "HVCL exit must preserve the masked host clockevent line"
         );
-        ax_hal::time::cancel_oneshot_timer();
+        ax_time::cancel_oneshot_timer();
         // The host owns ECFG.LIE. Its mask applied after bind must survive
         // unbind as well as exit; the binding returns only the borrowed VS.
         state.unbind().unwrap();

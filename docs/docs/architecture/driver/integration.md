@@ -9,11 +9,11 @@ sidebar_label: "系统集成"
 
 ## 1. 启动依赖
 
-`os/arceos/modules/axruntime/src/lib.rs` 的 `rust_main()` 是主启动顺序的依据。内存、平台 IRQ 和调度基础设施需要在相应消费者使用之前就绪。
+`components/ax-runtime/src/lib.rs` 的 `rust_main()` 是主启动顺序的依据。内存、平台 IRQ 和调度基础设施需要在相应消费者使用之前就绪。
 
 ### 1.1 早期与平台初始化
 
-`rust_main()` 先调用 `ax_hal::init_early()`，完成内存相关初始化后调用 `ax_hal::init_later()`。若 `rdrive` 已初始化，随后装载链接器注册项并调用 `ax_hal::irq::init_boot_irqs()`；未初始化时记录跳过相应阶段的警告。
+`rust_main()` 先调用 `ax_hal::init_early()`，完成内存相关初始化后调用 `ax_hal::init_later()`。若 `rdrive` 已初始化，随后装载链接器注册项并调用 `ax_irq::init_boot_irqs()`；未初始化时记录跳过相应阶段的警告。
 
 `registers.rs` 的 `append_linker_registers()` 读取注册项链接区间，不能把它及全部早期 probe 都笼统归入平台 `init_later()`。早期资源发现与具体 HAL 路径见[探测与初始化](probe.md)。
 
@@ -63,7 +63,7 @@ sequenceDiagram
 
 ### 2.2 资源与默认策略
 
-HAL IRQ 适配位于 `os/arceos/modules/axruntime/src/irq.rs`，把领域注册要求映射为平台 action。网络适配明确提供固定 CPU 合同，USB 与串口有自己的事件 handler 和 bridge，不能互相替换。
+HAL IRQ 适配位于 `components/ax-runtime/src/irq.rs`，把领域注册要求映射为平台 action。网络适配明确提供固定 CPU 合同，USB 与串口有自己的事件 handler 和 bridge，不能互相替换。
 
 当前网络 `parse_network_config()` 返回默认配置，TX 选择 64 帧有界 FIFO；无物理网卡时建立空端口协议服务。显示输入也有空设备输入路径。根文件系统、控制台和网络配置的选择是不同策略，不由 `rdrive` 决定。
 
@@ -73,7 +73,7 @@ HAL IRQ 适配位于 `os/arceos/modules/axruntime/src/irq.rs`，把领域注册�
 
 ### 3.1 StarryOS
 
-StarryOS 复用宿主绑定和领域模块，在内核系统层提供文件描述符、设备节点与相应 ABI。USBFS 的 `manager.rs`、`tree.rs` 和 `irq.rs` 位于 `os/StarryOS/kernel/src/pseudofs/usbfs/`，管理主机、枚举视图和事件接入。
+StarryOS 复用宿主绑定和领域模块，在内核系统层提供文件描述符、设备节点与相应 ABI。USBFS 的 `manager.rs`、`tree.rs` 和 `irq.rs` 位于 `kernels/starryos/kernel/src/pseudofs/usbfs/`，管理主机、枚举视图和事件接入。
 
 块卷与文件系统、输入事件与用户读取、显示帧缓冲与用户映射分别存在适配边界。硬件核心不直接操作 Linux 文件描述符，系统也不为同一资源另建竞争的注册身份。
 

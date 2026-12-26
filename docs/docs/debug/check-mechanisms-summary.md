@@ -49,12 +49,12 @@ sidebar_label: "检查机制总览"
 - `components/ax-task/src/facade.rs`
 - `components/ax-task/src/wait_queue.rs`
 - `components/ax-task/src/runtime.rs`
-- `os/arceos/modules/axruntime/src/guard.rs`
-- `os/arceos/modules/axruntime/src/task.rs`
-- `os/arceos/modules/axsync/src/mutex.rs`
-- `os/arceos/modules/axhal/src/irq.rs`
-- `platforms/ax-plat/src/irq.rs`
-- `os/StarryOS/kernel/src/mm/access.rs`
+- `components/ax-runtime/src/guard.rs`
+- `components/ax-runtime/src/task.rs`
+- `components/ax-sync/src/mutex.rs`
+- `components/ax-irq/src/lib.rs`
+- `components/ax-plat/src/irq.rs`
+- `kernels/starryos/kernel/src/mm/access.rs`
 
 默认 CI 的 `Test with std` job 会通过 `cargo xtask test` 运行 `ax-task` 的
 `host-test` profile，并精确校验 task 初始化、timer 与 `might_sleep` 测试确实被发现；
@@ -111,7 +111,7 @@ task stack canary 用来发现任务栈溢出或栈底被破坏。
 
 `ax-task` 的基础多任务实现会启用 `stack canary`。启用运行时 `paging` 能力后，`axruntime::thread::resources::allocate_runtime_stack()` 会为动态任务栈保留一页未映射的 guard page，并在栈向下越界触达该页时触发 page fault 诊断。`paging` 是运行时 MMU 能力；平台启动层的 `somehal/mmu` 只负责底层启动实现，不是 axbuild 的公共能力名称。
 
-`stack-guard-page` 和 `stack-protector` 已从 `ax-runtime`、`ax-std`、`ax-libc`、`starry-kernel`、Starry 与 AxVisor 的 feature 图中删除。ArceOS、Starry 和 AxVisor 的软件包清单声明或转发 `paging`；axbuild 根据最终 Cargo 特性图生成编译器栈保护标志，不改写调用方的 feature 列表。旧名称会在 axbuild 配置校验阶段报迁移错误。
+`stack-guard-page` 和 `stack-protector` 已从 `ax-runtime`、`ax-std`、`ax-libc`、`starryos`、Starry 与 AxVisor 的 feature 图中删除。ArceOS、Starry 和 AxVisor 的软件包清单声明或转发 `paging`；axbuild 根据最终 Cargo 特性图生成编译器栈保护标志，不改写调用方的 feature 列表。旧名称会在 axbuild 配置校验阶段报迁移错误。
 
 canary 覆盖范围包括：
 
@@ -166,9 +166,9 @@ guard：x86_64、riscv64、aarch64 可结合各自 percpu / thread pointer /
 
 主要入口：
 
-- `os/arceos/modules/axruntime/src/task.rs`
+- `components/ax-runtime/src/task.rs`
 - `components/ax-task/src/system/task_system.rs`
-- `os/arceos/modules/axruntime/src/mp.rs`
+- `components/ax-runtime/src/mp.rs`
 - `platforms/axplat-dyn/src/boot.rs`
 
 后续改进方向：
@@ -199,8 +199,8 @@ panic/oops 递归保护用于提升异常路径健壮性，避免主故障之后
 主要入口：
 
 - `components/axpanic/src/lib.rs`
-- `os/arceos/modules/axruntime/src/lang_items.rs`
-- `os/arceos/modules/axlog/src/lib.rs`
+- `components/ax-runtime/src/lang_items.rs`
+- `components/ax-log/src/lib.rs`
 - `components/axbacktrace/src/lib.rs`
 - [`docs/docs/design/debug/panic-recursion-guards.md`](./panic-recursion-guards.md)
 
@@ -251,9 +251,9 @@ held-lock stack。lock class 与 lock instance 仍分别表示锁顺序关系和
 - `components/lockdep/src/state.rs`
 - `components/lockdep/src/trace.rs`
 - `components/kspin/src/lockdep.rs`
-- `os/arceos/modules/axsync/src/lockdep.rs`
+- `components/ax-sync/src/lockdep.rs`
 - `components/ax-task/src/facade.rs`
-- `os/arceos/modules/axruntime/src/guard.rs`
+- `components/ax-runtime/src/guard.rs`
 - [`test-suit/arceos/rust/task/lockdep/`](https://github.com/rcore-os/tgoskits/tree/dev/test-suit/arceos/rust/task/lockdep)
 
 后续改进方向：

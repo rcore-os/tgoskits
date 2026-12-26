@@ -100,7 +100,7 @@ CPU0 在 allocator、完整页表和 per-CPU 映射可用之前就需要栈。�
 
 ## 4. 普通内核任务栈
 
-`components/ax-task` 只持有运行时提供的 opaque `StackHandle`；分配策略和地址空间操作属于 `os/arceos/modules/axruntime/src/task/resources.rs::RuntimeStack`。普通任务创建先分配 stack/TLS/context，再把三个 handle 作为一个 `ThreadResources` bundle 转交给 scheduler；线程退出后由 resource reaper 按相反顺序销毁。
+`components/ax-task` 只持有运行时提供的 opaque `StackHandle`；分配策略和地址空间操作属于 `components/ax-runtime/src/task/resources.rs::RuntimeStack`。普通任务创建先分配 stack/TLS/context，再把三个 handle 作为一个 `ThreadResources` bundle 转交给 scheduler；线程退出后由 resource reaper 按相反顺序销毁。
 
 ### 4.1 普通分配
 
@@ -142,7 +142,7 @@ backing 的 `Vec`、`Arc` 和 data frame 在 kernel address-space 锁外准备�
 
 `components/ax-task` 负责线程资源生命周期，`ax-runtime` 负责消费 `StackHandle`，`ax-mm` 负责 VMA/PTE/backing。调度切换不运行虚拟栈最终释放；普通资源准备会先重试一批退休区间，再申请新栈。
 
-这与 Linux `vunmap_pte_range()` 保留页表目录、`finish_task_switch()` 在 runqueue 解锁后安排 MM 释放的责任划分一致。具体目标 CPU 的选择、上线同步和确认仍由 `ax_hal::cache::flush_tlb_range_all_cpus()` 负责。
+这与 Linux `vunmap_pte_range()` 保留页表目录、`finish_task_switch()` 在 runqueue 解锁后安排 MM 释放的责任划分一致。具体目标 CPU 的选择、上线同步和确认仍由 `ax_mm::cache::flush_tlb_range_all_cpus()` 负责。
 
 ## 6. Starry 用户栈
 
@@ -150,7 +150,7 @@ Starry 用户栈属于用户虚拟地址空间，不是 runtime `StackHandle`。
 
 ### 6.1 虚拟区与驻留页
 
-用户栈的虚拟范围计入虚拟内存大小，只有已映射的匿名页计入常驻内存集大小。`os/StarryOS/kernel/src/mm/stats.rs::ProcessMemStats` 通过 `[stack]` 名称或进程 stack range 将虚拟内存区域分类到 `stack_pages`。
+用户栈的虚拟范围计入虚拟内存大小，只有已映射的匿名页计入常驻内存集大小。`kernels/starryos/kernel/src/mm/stats.rs::ProcessMemStats` 通过 `[stack]` 名称或进程 stack range 将虚拟内存区域分类到 `stack_pages`。
 
 | 指标 | 用户栈含义 | 物理占用关系 |
 | --- | --- | --- |
@@ -184,9 +184,9 @@ Starry 用户栈属于用户虚拟地址空间，不是 runtime `StackHandle`。
 | 配置 | 当前默认 | 源码入口 |
 | --- | --- | --- |
 | someboot `STACK_SIZE` | `0x40000` | `platforms/someboot/src/ld/defaults.ld` |
-| ax-runtime task stack | `0x40000` | `os/arceos/modules/axruntime/build.rs`；作为 `StackRequest` 传给 runtime allocator |
+| ax-runtime task stack | `0x40000` | `components/ax-runtime/build.rs`；作为 `StackRequest` 传给 runtime allocator |
 | API exposed task stack | `0x40000` | `arceos_api` / `arceos_posix_api` config |
-| user pthread compatibility default | 2 MiB | `os/arceos/ulib/axstd/src/os/libc_compat.rs` |
+| user pthread compatibility default | 2 MiB | `compat/ax-std/src/os/libc_compat.rs` |
 
 修改一个默认值时必须同步生成的 build info、公开 API 和实际 task creation 参数，避免文档或 resource limit 仍报告旧值。
 
@@ -199,12 +199,12 @@ Starry 用户栈属于用户虚拟地址空间，不是 runtime `StackHandle`。
 | `platforms/someboot/src/ld/bss.ld` | CPU0 linker stack 是否位于 KImage |
 | `platforms/someboot/src/smp/layout.rs` | 每 CPU offset、stride、总大小和 checked arithmetic |
 | `platforms/someboot/src/smp/mod.rs` | typed layout 初始化、CPU metadata 发布与 cache maintenance |
-| `platforms/axplat-dyn/src/boot.rs` | `boot_stack_bounds()` 元数据来源 |
-| `os/arceos/modules/axruntime/src/task/bootstrap.rs` | bootstrap thread 如何保留外部 boot stack owner |
+| `platforms/axplat-dyn/src/mem.rs` | `boot_stack_bounds()` 元数据来源 |
+| `components/ax-runtime/src/task/bootstrap.rs` | bootstrap thread 如何保留外部 boot stack owner |
 | `components/ax-task/src/thread/spec.rs` | scheduler 如何持有并一次性释放 opaque resource handles |
-| `os/arceos/modules/axruntime/src/task/resources.rs` | heap/virtual stack 分配与回收 |
-| `os/arceos/modules/axmm/src/kernel_alloc.rs` | reservation、逐页安装、退休和全 CPU TLB shootdown |
-| `os/StarryOS/kernel/src/mm/stats.rs` | 用户 stack 虚拟内存区域统计分类 |
+| `components/ax-runtime/src/task/resources.rs` | heap/virtual stack 分配与回收 |
+| `memory/ax-mm/src/kernel_alloc.rs` | reservation、逐页安装、退休和全 CPU TLB shootdown |
+| `kernels/starryos/kernel/src/mm/stats.rs` | 用户 stack 虚拟内存区域统计分类 |
 
 容量计算应包含每 CPU 固定 stack 总开销、最大 task 数乘以配置栈大小、guard page 的虚拟地址开销以及 Starry 用户 stack 的虚拟内存大小/常驻内存集大小差异。
 

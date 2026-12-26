@@ -36,7 +36,8 @@ fn prepare_build_groups_reuses_equal_cargo_identity_across_runtime_configs() {
         },
     ];
     let cargo = Cargo {
-        package: "axvisor".into(),
+        package: crate::axvisor::build::AXVISOR_PACKAGE.into(),
+        bin: Some(crate::axvisor::build::AXVISOR_BIN.into()),
         target: "x86_64-unknown-none".into(),
         ..Cargo::default()
     };

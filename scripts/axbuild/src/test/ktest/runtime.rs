@@ -98,8 +98,8 @@ pub(super) fn default_board_run_config(
 
 pub(super) fn runtime_config_root(workspace_root: &Path, runtime: KtestRuntime) -> PathBuf {
     match runtime {
-        KtestRuntime::Arceos | KtestRuntime::Board => workspace_root.join("os/arceos"),
-        KtestRuntime::Starry => workspace_root.join("os/StarryOS"),
-        KtestRuntime::Axvisor => workspace_root.join("os/axvisor"),
+        KtestRuntime::Arceos | KtestRuntime::Board => workspace_root.join("kernels/arceos"),
+        KtestRuntime::Starry => workspace_root.join("kernels/starryos"),
+        KtestRuntime::Axvisor => workspace_root.join(crate::axvisor::build::AXVISOR_PLATFORM_DIR),
     }
 }

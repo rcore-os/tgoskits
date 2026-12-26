@@ -36,7 +36,7 @@ Machine 事实、设备计划、地址布局和固件 composer 分处不同模�
 
 ### 1.2 profile 的消费点
 
-`current_machine_profile()` 不只在 `AxVMConfig::new()` 中使用。除了初始化 config，它还为 app/config 侧查询、FDT host interrupt resolution、串口 fallback 和 FDT composer 的默认中断编码提供当前架构事实；`os/axvisor` 的 `build_axvm_config()` 在转换配置时也会先调用它，以取得默认串口和 `default_passthrough_device_path`。因此 `MachineProfile` 是平台 fallback 的入口，不是仅在构造函数中被拆散后就失去作用的临时值。
+`current_machine_profile()` 不只在 `AxVMConfig::new()` 中使用。除了初始化 config，它还为 app/config 侧查询、FDT host interrupt resolution、串口 fallback 和 FDT composer 的默认中断编码提供当前架构事实；`kernels/axvisor` 的 `build_axvm_config()` 在转换配置时也会先调用它，以取得默认串口和 `default_passthrough_device_path`。因此 `MachineProfile` 是平台 fallback 的入口，不是仅在构造函数中被拆散后就失去作用的临时值。
 
 ## 2. Machine、host snapshot 与用户 console0
 

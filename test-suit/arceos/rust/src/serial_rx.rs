@@ -1,7 +1,7 @@
 //! Receive bursts through the runtime-owned interrupt console, including a
 //! second transaction after the first subscription has been drained.
 
-use ax_std::os::arceos::modules::ax_runtime::{RuntimeError, console, serial};
+use ax_runtime::{RuntimeError, console, serial};
 
 pub fn run() -> crate::TestResult {
     let runtime = serial::runtimes()

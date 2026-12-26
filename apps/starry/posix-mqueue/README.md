@@ -98,7 +98,7 @@ The subsystem lives in the StarryOS kernel:
 - `kernel/src/syscall/ipc/mqueue.rs` - the six syscalls and their ABI glue.
 - `kernel/src/pseudofs/mqueue.rs` - the `/dev/mqueue` mqueuefs (real inode
   mode/uid/gid/timestamps per queue).
-- `os/StarryOS/kernel/src/pseudofs/proc/sysctl.rs` - the writable `/proc/sys/fs/mqueue/*` tunables.
+- `kernels/starryos/kernel/src/pseudofs/proc/sysctl.rs` - the writable `/proc/sys/fs/mqueue/*` tunables.
 
 Limits follow Linux defaults: `msg_default`=10, `msgsize_default`=8192,
 `msg_max`=10, `msgsize_max`=8192, `queues_max`=256, with a privileged caller

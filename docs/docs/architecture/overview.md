@@ -68,9 +68,9 @@ TGOSKits 包含三套独立的系统实现，它们共享同一套组件基础�
 
 ArceOS 是组件化 Unikernel，同时充当三个角色：独立运行时、示例应用平台和共享能力提供者。它通过 Cargo feature 做编译期装配，只链接被选中的子系统，避免不需要的运行时负担。StarryOS 和 Axvisor 均复用其 HAL、调度、内存、驱动等基础能力。
 
-- 17 个内核模块（`os/arceos/modules/`）
-- 3 个 API crate（`os/arceos/api/`）
-- 2 个用户库（`os/arceos/ulib/`）
+- 17 个内核模块（`kernels/arceos/modules/`）
+- 3 个 API crate（`kernels/arceos/api/`）
+- 2 个用户库（`kernels/arceos/ulib/`）
 - 9 个 Rust std 应用（`apps/arceos/`）
 
 → 详细架构见 [ArceOS 架构](./arceos)
@@ -79,9 +79,9 @@ ArceOS 是组件化 Unikernel，同时充当三个角色：独立运行时、示
 
 StarryOS 是建立在 ArceOS 基础能力之上的组件化宏内核系统，引入了更接近 Linux 的进程、线程、syscall、文件系统和 rootfs 语义。它并非简单地为 ArceOS 增加一个 shell，而是将进程、地址空间、syscall 分发、伪文件系统、信号、资源限制等内核机制系统化地组合起来。
 
-- 10 个内核子系统（`os/StarryOS/kernel/src/`）
+- 10 个内核子系统（`kernels/starryos/kernel/src/`）
 - 12 个 syscall 功能域
-- 3 个可独立发布的 StarryOS 子 crate（`os/StarryOS/{process,signal,vm}`）
+- 3 个可独立发布的 StarryOS 子 crate（`kernels/starryos/{process,signal,vm}`）
 
 → 详细架构见 [StarryOS 架构](./starryos)
 
@@ -105,9 +105,7 @@ Axvisor 是基于 ArceOS 的统一组件化 Type-I Hypervisor，建立在 ArceOS
 
 ## 平台层架构
 
-平台层位于 `platforms/`，把启动入口、内存布局、时钟、中断、控制台、电源、SMP 和设备发现事实接入 `ax-plat` / `ax-hal`。当前默认路径是 `axplat-dyn + somehal + someboot`，外部平台可以通过独立 `ax-plat` 实现接入，但需要自己维护启动、链接、IRQ、timer 和设备发现 glue。
-
-→ 详细设计见 [平台层架构](./platform/overview)
+平台工程选择内核和应用，提供最终入口并完成链接。通用动态平台复用 `someboot` 和 `somehal`，固定硬件可以单独实现 `ax-plat` 契约。公共运行时使用 `ax-irq`、`ax-time`、`ax-percpu` 和可选的 `ax-mm`。参见[平台工程和内核库](platform/overview.md)。
 
 ## 网络栈架构
 
@@ -128,12 +126,12 @@ TGOSKits 按职责将 crate 组织为七个核心层次和一个辅助层，每�
 | 层次 | 路径 | 角色 | 规模 |
 |------|------|------|------|
 | 共享组件 | `components/` | 独立可复用 crate：架构组件、内存管理、设备抽象、同步原语、工具库 | 54 个目录，77 个 crate |
-| ArceOS 内核 | `os/arceos/modules/` | ArceOS 内核模块：HAL、调度、内存、驱动、文件系统、网络 | 17 个模块 |
-| ArceOS API | `os/arceos/api/` | Feature 聚合与 API 封装 | 3 个 crate |
-| ArceOS 用户库 | `os/arceos/ulib/` | 应用开发接口 | 2 个 crate |
-| StarryOS 领域 crate | `os/StarryOS/{process,signal,vm}` | 可独立发布的进程、信号与虚拟内存抽象 | 3 个 crate |
-| StarryOS 内核 | `os/StarryOS/kernel/` | 宏内核逻辑：syscall、进程、信号、内存管理、文件系统 | 10 个子系统 |
-| Axvisor 运行时 | `os/axvisor/` | Hypervisor 运行时：HAL 适配、VMM、shell、配置 | 6 个模块 |
+| ArceOS 内核 | `kernels/arceos/modules/` | ArceOS 内核模块：HAL、调度、内存、驱动、文件系统、网络 | 17 个模块 |
+| ArceOS API | `kernels/arceos/api/` | Feature 聚合与 API 封装 | 3 个 crate |
+| ArceOS 用户库 | `kernels/arceos/ulib/` | 应用开发接口 | 2 个 crate |
+| StarryOS 领域 crate | `kernels/starryos/{process,signal,vm}` | 可独立发布的进程、信号与虚拟内存抽象 | 3 个 crate |
+| StarryOS 内核 | `kernels/starryos/kernel/` | 宏内核逻辑：syscall、进程、信号、内存管理、文件系统 | 10 个子系统 |
+| Axvisor 运行时 | `kernels/axvisor/` | Hypervisor 运行时：HAL 适配、VMM、shell、配置 | 6 个模块 |
 
 辅助层：
 
@@ -181,7 +179,7 @@ flowchart LR
 | `components/` → Axvisor runtime | 虚拟化组件（axvm、axvm-types、架构 vCPU 后端、axvisor_api）被 Axvisor 直接使用 |
 | ArceOS modules → StarryOS kernel | StarryOS 复用 ArceOS 的 HAL、调度、内存、驱动等基础能力 |
 | ArceOS modules → Axvisor runtime | Axvisor 复用 ArceOS 的 std、HAL、alloc、task、sync |
-| `platforms/` → 三个系统 | 平台实现通过 ax-hal 注入各系统 |
+| `platforms/` → 三个系统 | 由平台工程依赖内核库并绑定硬件契约 |
 
 ## 改动影响评估
 
@@ -190,8 +188,8 @@ flowchart LR
 | 改动位置 | 影响范围 | 验证策略 |
 |----------|---------|---------|
 | `components/` | 跨系统基础设施，三个系统都可能受影响 | 至少验证 ArceOS + 一个上游系统 |
-| `os/StarryOS/{process,signal,vm}` | StarryOS 领域抽象及其独立 crate 使用者 | 验证对应 crate，并验证 StarryOS kernel 集成 |
-| `os/arceos/modules/` | ArceOS 本身 + StarryOS/Axvisor 的复用路径 | 不要只测 ArceOS，补跑上游系统最小用例 |
-| `os/StarryOS/kernel/` | 仅 StarryOS | 重点关注 rootfs 和 Linux 兼容行为 |
-| `os/axvisor/` | 仅 Axvisor | 代码、配置和 Guest 镜像要一起验证 |
+| `kernels/starryos/{process,signal,vm}` | StarryOS 领域抽象及其独立 crate 使用者 | 验证对应 crate，并验证 StarryOS kernel 集成 |
+| `kernels/arceos/modules/` | ArceOS 本身 + StarryOS/Axvisor 的复用路径 | 不要只测 ArceOS，补跑上游系统最小用例 |
+| `kernels/starryos/kernel/` | 仅 StarryOS | 重点关注 rootfs 和 Linux 兼容行为 |
+| `kernels/axvisor/` | 仅 Axvisor | 代码、配置和 Guest 镜像要一起验证 |
 | `platforms/` | 所有使用该平台的系统 | 至少验证对应架构的 ArceOS 基础启动 |

@@ -16,7 +16,7 @@ pub(super) fn c_config_features(features: &[String]) -> BTreeSet<String> {
             if feature.starts_with(C_DEFINE_FEATURE_PREFIX) {
                 return None;
             }
-            if feature.starts_with("ax-hal/")
+            if feature.starts_with("axplat-dyn/")
                 || feature.starts_with("ax-driver/")
                 || feature.starts_with("ax-runtime/")
             {
@@ -85,7 +85,7 @@ pub(super) fn map_c_app_features(
             .strip_prefix("ax-std/")
             .or_else(|| feature.strip_prefix("ax-libc/"))
             .unwrap_or(feature);
-        if feature.starts_with("ax-hal/")
+        if feature.starts_with("axplat-dyn/")
             || feature.starts_with("ax-driver/")
             || feature.starts_with("ax-runtime/")
         {
@@ -118,7 +118,7 @@ pub(super) fn map_c_app_features(
             .strip_prefix("ax-std/")
             .or_else(|| feature.strip_prefix("ax-libc/"))
             .unwrap_or(feature);
-        if feature.starts_with("ax-hal/")
+        if feature.starts_with("axplat-dyn/")
             || feature.starts_with("ax-driver/")
             || feature.starts_with("ax-runtime/")
         {

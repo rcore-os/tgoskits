@@ -8,7 +8,7 @@ pub(super) fn normalize_std_feature(feature: &str) -> String {
             .map(|(_, feature)| feature.to_string())
             .unwrap_or_else(|| feature.to_string()),
         feature
-            if feature.starts_with("ax-hal/")
+            if feature.starts_with("axplat-dyn/")
                 || feature.starts_with("ax-driver/")
                 || feature.starts_with("ax-runtime/") =>
         {
@@ -24,7 +24,7 @@ pub(super) fn is_removed_dynamic_platform_feature(feature: &str) -> bool {
         "dyn-plat"
             | "plat-dyn"
             | "axplat-dyn"
-            | "ax-hal/plat-dyn"
+            | "axplat-dyn/plat-dyn"
             | "ax-std/plat-dyn"
             | "axvm/plat-dyn"
             | "ax-driver/plat-dyn"
@@ -40,20 +40,20 @@ pub(super) fn is_removed_stack_hardening_feature(feature: &str) -> bool {
             | "ax-std/stack-protector"
             | "ax-runtime/stack-guard-page"
             | "ax-runtime/stack-protector"
-            | "ax-hal/stack-guard-page"
-            | "ax-hal/stack-protector"
+            | "axplat-dyn/stack-guard-page"
+            | "axplat-dyn/stack-protector"
             | "ax-libc/stack-guard-page"
             | "ax-libc/stack-protector"
             | "axlibc/stack-guard-page"
             | "axlibc/stack-protector"
-            | "starry-kernel/stack-guard-page"
-            | "starry-kernel/stack-protector"
+            | "starryos/stack-guard-page"
+            | "starryos/stack-protector"
     )
 }
 
 pub(super) fn is_axstd_std_check_feature(feature: &str) -> bool {
     matches!(feature, "ax-std")
-        || feature.starts_with("ax-hal/")
+        || feature.starts_with("axplat-dyn/")
         || feature.starts_with("ax-driver/")
         || feature.starts_with("ax-runtime/")
         || is_known_axstd_feature(feature)

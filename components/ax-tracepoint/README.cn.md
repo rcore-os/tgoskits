@@ -136,4 +136,4 @@ cargo run -p ax-tracepoint --example usage
 ## 参考项目
 
 - DragonOS: <https://github.com/DragonOS-Community/DragonOS/blob/master/kernel/src/debug/tracing/mod.rs>
-- TGOSKits StarryOS: <https://github.com/rcore-os/tgoskits/tree/dev/os/StarryOS>
+- TGOSKits StarryOS: <https://github.com/rcore-os/tgoskits/tree/dev/kernels/starryos>

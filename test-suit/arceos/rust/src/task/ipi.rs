@@ -4,18 +4,12 @@ use core::{
 };
 use std::{boxed::Box, println, sync::Arc, thread, time::Duration, vec::Vec};
 
+use ax_irq::{CpuId, IpiTarget, ipi::IpiNotification};
+use ax_percpu::this_cpu_id;
 use ax_std::os::arceos::{
     api::{
         task::{AxCpuMask, ax_set_current_affinity},
         time::ax_monotonic_time,
-    },
-    modules::{
-        ax_hal::{
-            irq::{CpuId, IpiTarget},
-            percpu::this_cpu_id,
-        },
-        ax_ipi,
-        ax_ipi::IpiNotification,
     },
     task::{
         sync::WaitQueue,
@@ -156,14 +150,14 @@ fn exercise_irq_masked_idle_wake(target_cpu: usize, sender_cpu: usize) {
             thread::yield_now();
         }
         IDLE_IPI_ARMED.store(true, Ordering::Release);
-        ax_ipi::notify_cpu(CpuId(target_cpu)).expect("idle-wake IPI notification failed");
+        ax_irq::ipi::notify_cpu(CpuId(target_cpu)).expect("idle-wake IPI notification failed");
         // SAFETY: the callback uses only static atomics and performs bounded
         // hard-IRQ work. The handshake is published before the physical
         // notification, and the target's masked wait handles either ordering
         // between the notification and entering WFI. `call_on_cpu` verifies
         // that the target claims that edge and drains logical work.
         unsafe {
-            ax_ipi::call_on_cpu(CpuId(target_cpu), idle_wake_callback, core::ptr::null_mut())
+            ax_irq::ipi::call_on_cpu(CpuId(target_cpu), idle_wake_callback, core::ptr::null_mut())
         }
         .expect("idle-wake hard call failed");
         assert!(
@@ -232,7 +226,7 @@ fn verify_wait_queue_deadlines_during_ipi(target_cpu: usize) {
     // SAFETY: call_on_cpu is synchronous and the stack-local CPU id remains
     // borrowed until the bounded hard-IRQ callback completes.
     unsafe {
-        ax_ipi::call_on_cpu(
+        ax_irq::ipi::call_on_cpu(
             CpuId(target_cpu),
             counting_hard_call,
             core::ptr::from_ref(&target_cpu).cast_mut().cast(),
@@ -282,7 +276,7 @@ fn wait_for_counter_or_stall(counter: &AtomicUsize, expected: usize) -> bool {
 
 fn wait_for_fresh_self_ipi(cpu_id: usize) -> bool {
     for _ in 0..STALL_POLLS {
-        match ax_ipi::notify_cpu(CpuId(cpu_id)).expect("failed to send self IPI") {
+        match ax_irq::ipi::notify_cpu(CpuId(cpu_id)).expect("failed to send self IPI") {
             IpiNotification::Sent => return true,
             IpiNotification::Coalesced => {
                 thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
@@ -325,7 +319,7 @@ fn run_concurrent_hard_calls(target_cpu: usize, sender_cpus: &[usize]) {
             // SAFETY: call_on_cpu is synchronous, so the stack-local target
             // remains borrowed until the bounded hard-IRQ callback returns.
             unsafe {
-                ax_ipi::call_on_cpu(
+                ax_irq::ipi::call_on_cpu(
                     CpuId(target_cpu),
                     counting_hard_call,
                     core::ptr::from_ref(&target_cpu).cast_mut().cast(),
@@ -355,7 +349,7 @@ fn run_concurrent_hard_calls(target_cpu: usize, sender_cpus: &[usize]) {
 fn verify_fixed_ipi_preserves_local_irq_state(sender_cpu: usize, target_cpu: usize) {
     pin_current_to_cpu(target_cpu);
     let mut selected_target = None;
-    ax_ipi::send_ipi_with_before_send_for_test(CpuId(target_cpu), |target| {
+    ax_irq::ipi::send_ipi_with_before_send_for_test(CpuId(target_cpu), |target| {
         selected_target = Some((target, this_cpu_id()));
         // Keep the real controller send after migration: a fixed logical CPU
         // must not become relative to the sender's new execution context.
@@ -389,7 +383,7 @@ fn verify_fixed_ipi_preserves_local_irq_state(sender_cpu: usize, target_cpu: usi
     // SAFETY: the call is synchronous and the stack-local target remains valid
     // until the bounded hard-IRQ callback completes on the remote CPU.
     unsafe {
-        ax_ipi::call_on_cpu(
+        ax_irq::ipi::call_on_cpu(
             CpuId(target_cpu),
             counting_hard_call,
             core::ptr::from_ref(&target_cpu).cast_mut().cast(),
@@ -408,7 +402,7 @@ fn verify_fixed_ipi_preserves_local_irq_state(sender_cpu: usize, target_cpu: usi
     // SAFETY: the same synchronous hard-IRQ-safe callback contract applies;
     // the sender intentionally enters the LAPIC path with local IRQs disabled.
     unsafe {
-        ax_ipi::call_on_cpu(
+        ax_irq::ipi::call_on_cpu(
             CpuId(target_cpu),
             counting_hard_call,
             core::ptr::from_ref(&target_cpu).cast_mut().cast(),
@@ -442,7 +436,7 @@ pub fn run() -> crate::TestResult {
         let before = EXECUTED_HARD_CALLS.load(Ordering::Acquire);
         // SAFETY: synchronous bounded callback; destination lives until it returns.
         unsafe {
-            ax_ipi::call_on_cpu(
+            ax_irq::ipi::call_on_cpu(
                 CpuId(destination),
                 counting_hard_call,
                 core::ptr::from_ref(&destination).cast_mut().cast(),
@@ -476,7 +470,7 @@ pub fn run() -> crate::TestResult {
     // SAFETY: call_on_cpu is synchronous, so target_cpu remains borrowed until
     // the hard-IRQ-safe counting callback completes on the target.
     unsafe {
-        ax_ipi::call_on_cpu(
+        ax_irq::ipi::call_on_cpu(
             CpuId(target_cpu),
             counting_hard_call,
             core::ptr::from_ref(&target_cpu).cast_mut().cast(),

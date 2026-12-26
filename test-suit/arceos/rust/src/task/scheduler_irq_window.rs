@@ -8,16 +8,16 @@ use std::{
     vec::Vec,
 };
 
+use ax_runtime::{
+    diagnostics::qperf_runtime_scheduler_metrics_snapshot,
+    task::{
+        runtime::config::DEFAULT_BATCH_LIMIT,
+        sched::{CpuId, CpuSet, FairMode, Nice, RtPriority, SchedulePolicy, cpu_topology_len},
+        thread::{ThreadState, current::current_thread_id},
+    },
+};
 use ax_std::os::arceos::{
     api::task::{AxCpuMask, ax_set_current_affinity},
-    modules::ax_runtime::{
-        diagnostics::qperf_runtime_scheduler_metrics_snapshot,
-        task::{
-            runtime::config::DEFAULT_BATCH_LIMIT,
-            sched::{CpuId, CpuSet, FairMode, Nice, RtPriority, SchedulePolicy, cpu_topology_len},
-            thread::{ThreadState, current::current_thread_id},
-        },
-    },
     thread::{builder, default_task_stack_size},
 };
 
@@ -96,12 +96,10 @@ pub fn run() -> crate::TestResult {
                 for worker in worker_ids {
                     // This case deliberately leaves reconciliation to IRQ return.
                     drop(
-                    ax_std::os::arceos::modules::ax_runtime::task::thread::ThreadHandle::lookup(
-                        worker,
-                    )
-                    .and_then(|thread| thread.request_affinity(cpu1.clone()))
-                    .expect("remote affinity update must publish owner work"),
-                );
+                        ax_runtime::task::thread::ThreadHandle::lookup(worker)
+                            .and_then(|thread| thread.request_affinity(cpu1.clone()))
+                            .expect("remote affinity update must publish owner work"),
+                    );
                 }
                 owner_work_published.store(true, Ordering::Release);
             })

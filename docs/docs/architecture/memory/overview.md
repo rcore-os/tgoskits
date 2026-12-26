@@ -32,7 +32,7 @@ TGOSKits 的内存管理采用“启动期事实发现、运行期统一分配�
 
 ### 1.2 唯一入口
 
-同一种资源只有一个公共入口：物理页和内核堆进入 `ax-alloc`，页表帧由 `FrameAllocator` 注入，虚拟区域由 `MemorySet` 持有，StarryOS 的 Linux 兼容虚拟内存状态由 `os/StarryOS/kernel/src/mm` 维护，DMA 和内存映射输入输出分别进入其设备能力接口。
+同一种资源只有一个公共入口：物理页和内核堆进入 `ax-alloc`，页表帧由 `FrameAllocator` 注入，虚拟区域由 `MemorySet` 持有，StarryOS 的 Linux 兼容虚拟内存状态由 `kernels/starryos/kernel/src/mm` 维护，DMA 和内存映射输入输出分别进入其设备能力接口。
 
 `buddy-slab-allocator` 只是 `ax-alloc` 的算法实现，不能成为普通消费者的第二入口；StarryOS `AddrSpace` 也不是 ArceOS `ax-mm` 的包装层。具体依赖方向和禁止的反向依赖只在[内存管理源码结构](./source-map.md#2-依赖方向)维护。
 

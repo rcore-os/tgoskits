@@ -764,7 +764,7 @@ cargo xtask starry test board -c boot --board rock-4d -b Rock-4D
 cargo xtask starry board \
   --preset rock-4d \
   --smp 8 \
-  --board-config os/StarryOS/configs/board/rock-4d-board.toml \
+  --board-config platforms/examples/axplat-dyn/starryos/configs/board/rock-4d-board.toml \
   -b Rock-4D
 ```
 

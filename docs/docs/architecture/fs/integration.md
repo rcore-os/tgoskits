@@ -38,9 +38,9 @@ ArceOS 上层接口按内核 facade、Rust API、POSIX API 和 std-like 用户�
 | 层 | 路径 | 角色 |
 | --- | --- | --- |
 | 内核 facade | `ax-fs-ng::api` | 全局 cwd、create/remove/rename/metadata |
-| Rust API | `os/arceos/api/arceos_api` | feature-gated ArceOS 能力 |
-| POSIX API | `os/arceos/api/arceos_posix_api` | fd table、flags 和 C ABI |
-| Rust std-like | `os/arceos/ulib/axstd/src/fs` | `File`、`OpenOptions`、`read_dir` 等 |
+| Rust API | `compat/ax-api` | feature-gated ArceOS 能力 |
+| POSIX API | `compat/ax-posix-api` | fd table、flags 和 C ABI |
+| Rust std-like | `compat/ax-std/src/fs` | `File`、`OpenOptions`、`read_dir` 等 |
 
 上层通过 `FsContext` 和 `File` 操作，不能直接取得 `DirNodeOps` 或块 handle。POSIX 层负责把 open flag 和错误转换到 ABI，公共文件系统继续使用 `VfsError`。
 

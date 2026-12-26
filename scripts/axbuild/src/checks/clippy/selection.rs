@@ -14,16 +14,10 @@ const INCREMENTAL_CLIPPY_OS_ROOT_PACKAGES: &[&str] = &[
     crate::context::STARRY_PACKAGE,
 ];
 
-const UNSUPPORTED_CLIPPY_PACKAGES: &[(&str, &str)] = &[
-    (
-        "axvisor",
-        "requires an Axvisor target/build configuration; use the axvisor xtask flow",
-    ),
-    (
-        "mingo",
-        "requires the chainloader Makefile target, BSP features, and custom RUSTFLAGS",
-    ),
-];
+const UNSUPPORTED_CLIPPY_PACKAGES: &[(&str, &str)] = &[(
+    "mingo",
+    "requires the chainloader Makefile target, BSP features, and custom RUSTFLAGS",
+)];
 
 pub(super) fn clippy_metadata_needs_deps(args: &crate::ClippyArgs) -> bool {
     args.since.is_some() && args.packages.is_empty() && !args.all

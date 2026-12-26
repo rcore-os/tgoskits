@@ -167,13 +167,11 @@ fn test_release_all_runtime_tasks() {
 }
 
 fn test_wake_before_admission() {
-    use ax_std::os::arceos::{
-        guard::PreemptGuard,
-        modules::ax_runtime::task::{
-            sched::{CpuId, CpuSet},
-            thread::{ThreadState, current::CurrentParkStart},
-        },
+    use ax_runtime::task::{
+        sched::{CpuId, CpuSet},
+        thread::{ThreadState, current::CurrentParkStart},
     };
+    use ax_std::os::arceos::guard::PreemptGuard;
 
     let owner = ax_std::os::arceos::task::thread::current::current_thread_id().unwrap();
     let old_affinity = ax_std::os::arceos::task::thread::ThreadHandle::lookup(owner)
@@ -239,14 +237,12 @@ fn test_wake_before_admission() {
 fn test_deadline_wait() {
     use std::time::Instant;
 
-    use ax_std::os::arceos::{
-        modules::ax_hal::percpu::this_cpu_id,
-        task::{
-            sched::{CpuSet, DeadlineFlags, DeadlinePolicy, SchedulePolicy, active_cpu_set},
-            thread::{
-                ThreadState,
-                current::{current_thread_handle, set_current_thread_affinity},
-            },
+    use ax_percpu::this_cpu_id;
+    use ax_std::os::arceos::task::{
+        sched::{CpuSet, DeadlineFlags, DeadlinePolicy, SchedulePolicy, active_cpu_set},
+        thread::{
+            ThreadState,
+            current::{current_thread_handle, set_current_thread_affinity},
         },
     };
 

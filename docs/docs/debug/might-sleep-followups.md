@@ -13,7 +13,7 @@ sidebar_label: "might_sleep 后续计划"
 `WaitQueue::wait*`、`ax_runtime::task::block_on`、`ax_sync::Mutex::lock`、
 Starry 用户内存访问和 page fault slow path。核心调度入口通过
 `TaskRuntime::validate_schedule_context()` 校验 sleepability，ArceOS 实现位于
-`os/arceos/modules/axruntime/src/guard.rs`，当前主要把以下状态视为原子上下文：
+`components/ax-runtime/src/guard.rs`，当前主要把以下状态视为原子上下文：
 
 - IRQ 已关闭。
 - 显式 IRQ context。
@@ -28,12 +28,12 @@ Starry 用户内存访问和 page fault slow path。核心调度入口通过
 - `components/ax-task/src/facade.rs`
 - `components/ax-task/src/wait_queue.rs`
 - `components/ax-task/src/runtime.rs`
-- `os/arceos/modules/axruntime/src/guard.rs`
-- `os/arceos/modules/axruntime/src/task.rs`
-- `os/arceos/modules/axsync/src/mutex.rs`
-- `os/arceos/modules/axhal/src/irq.rs`
-- `platforms/ax-plat/src/irq.rs`
-- `os/StarryOS/kernel/src/mm/access.rs`
+- `components/ax-runtime/src/guard.rs`
+- `components/ax-runtime/src/task.rs`
+- `components/ax-sync/src/mutex.rs`
+- `components/ax-irq/src/lib.rs`
+- `components/ax-plat/src/irq.rs`
+- `kernels/starryos/kernel/src/mm/access.rs`
 
 当前需要保留的语义：
 
@@ -42,13 +42,13 @@ Starry 用户内存访问和 page fault slow path。核心调度入口通过
 - `SpinNoIrq` / `SpinNoPreempt` / `SpinRaw` / `RawSpinRwLock` 自身不睡眠，但持有这些锁时进入睡眠路径应被发现。
 - async future 本身不直接阻塞；ArceOS 由 `ax_runtime::task::block_on()` 接入
   核心 `LocalExecutor`，StarryOS 的 signal interruption 包装保留在
-  `os/StarryOS/kernel/src/task/future.rs`。
+  `kernels/starryos/kernel/src/task/future.rs`。
 
 ## 计划清单
 
 | 编号 | 优先级 | 项目 | 当前问题 | 讨论状态 |
 | --- | --- | --- | --- | --- |
-| MS-1 | P0 | 纳入显式 IRQ context | 已通过 `ax_hal::irq::in_irq_context()` 纳入 `might_sleep()` / `in_atomic_context()` 判定。 | 已完成 |
+| MS-1 | P0 | 纳入显式 IRQ context | 已通过 `ax_irq::in_irq_context()` 纳入 `might_sleep()` / `in_atomic_context()` 判定。 | 已完成 |
 | MS-2 | P0 | 识别 held non-sleep lock | Phase 1 已在 lockdep build 下输出 held-lock stack；直接把 held non-sleep lock 作为触发条件仍待 Phase 2。 | Phase 1 已完成 |
 | MS-3 | P0 | 改进 panic 诊断 | Phase A/B 已输出 caller、reason、IRQ context、preempt count、CPU、task id、task state、held locks；preempt-disable 来源待后续阶段。 | Phase A/B 已完成 |
 | MS-4 | P1 | 增加 `might_fault()` 注解 | 用户内存访问和 page fault slow path 已手动调用 `might_sleep()`，但缺少表达“这里可能 fault”的独立注解。 | 方向已确认 |
@@ -62,26 +62,26 @@ Starry 用户内存访问和 page fault slow path。核心调度入口通过
 
 平台 IRQ 框架已经维护显式 IRQ 上下文：
 
-- `platforms/ax-plat/src/irq.rs` 中 `IN_IRQ_CONTEXT` 记录当前 CPU 是否正在 IRQ dispatch。
+- `components/ax-plat/src/irq.rs` 中 `IN_IRQ_CONTEXT` 记录当前 CPU 是否正在 IRQ dispatch。
 - `dispatch_irq()` 进入时置位，返回前恢复。
 - `IrqOps::in_irq_context()` 已被 IRQ 注册、释放、同步等路径使用。
 
-建议后续暴露一个 `ax_hal::irq::in_irq_context()` 或等价接口，并在 runtime
+建议后续暴露一个 `ax_irq::in_irq_context()` 或等价接口，并在 runtime
 的 schedule-context 校验中纳入判断。
 
 实现状态：
 
-- 已在 `platforms/ax-plat/src/irq.rs` 暴露 `in_irq_context()`。
-- 已在 `os/arceos/modules/axhal/src/irq.rs` re-export。
-- 已在 `os/arceos/modules/axruntime/src/guard.rs` 的
+- 已在 `components/ax-plat/src/irq.rs` 暴露 `in_irq_context()`。
+- 已在 `components/ax-irq/src/lib.rs` re-export。
+- 已在 `components/ax-runtime/src/guard.rs` 的
   `TaskRuntime::validate_schedule_context()` 判定中纳入显式 IRQ context。
 
 已确认方向：
 
-- 在 `platforms/ax-plat/src/irq.rs` 暴露 `in_irq_context()`，返回当前 CPU 的 `IN_IRQ_CONTEXT` 状态。
-- 在 `os/arceos/modules/axhal/src/irq.rs` re-export 该接口，保持 task runtime 只依赖 `ax-hal` 边界。
+- 在 `components/ax-plat/src/irq.rs` 暴露 `in_irq_context()`，返回当前 CPU 的 `IN_IRQ_CONTEXT` 状态。
+- 在 `components/ax-irq/src/lib.rs` re-export 该接口，保持 task runtime 只依赖 `ax-hal` 边界。
 - 在新 `components/ax-task` 的 schedule-context 校验路径中纳入必选的
-  `ax_hal::irq::in_irq_context()` runtime capability。
+  `ax_irq::in_irq_context()` runtime capability。
 - `might_sleep()` panic 信息同步打印显式 IRQ context。
 - 不用 `NoPreempt` 语义替代 IRQ context；`NoPreempt` 只是当前 IRQ handler 外层实现细节。
 
@@ -200,7 +200,7 @@ Starry 用户内存访问和 page fault slow path 目前直接调用 `might_slee
 
 适合接入的路径：
 
-- `os/StarryOS/kernel/src/mm/access.rs`
+- `kernels/starryos/kernel/src/mm/access.rs`
 - 用户态 copy helper。
 - page fault slow path。
 
@@ -372,7 +372,7 @@ rg -n "RawSpinLock|RawSpinRwLock|lock_irqsave\(|lock_raw\(" \
   os components drivers net memory virtualization --glob '*.rs'
 
 rg -n "access_user_memory|handle_page_fault|vm_read|vm_write|IoDst::write" \
-  os/StarryOS/kernel/src --glob '*.rs'
+  kernels/starryos/kernel/src --glob '*.rs'
 ```
 
 完成标准：

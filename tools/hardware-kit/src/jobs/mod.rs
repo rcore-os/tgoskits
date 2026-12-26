@@ -113,10 +113,10 @@ pub(crate) fn inspect(ws: &Workspace, preset: &str) -> Result<Value> {
                 }));
                 if name == "uvc-v4l2" {
                     for build in &builds {
-                        if fs::read_to_string(ws.root.join(build))?.contains("starry-kernel/uvc") {
+                        if fs::read_to_string(ws.root.join(build))?.contains("starryos/uvc") {
                             catalog["uvc"] = json!({
                                 "route": "R0",
-                                "feature": "starry-kernel/uvc",
+                                "feature": "starryos/uvc",
                                 "evidence": config,
                                 "device_verified": false
                             });

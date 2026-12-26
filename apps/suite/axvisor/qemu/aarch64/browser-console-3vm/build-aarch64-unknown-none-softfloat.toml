@@ -13,9 +13,9 @@ features = [
 log = "Info"
 target = "aarch64-unknown-none-softfloat"
 vm_configs = [
-    "os/axvisor/configs/vms/qemu/aarch64/arceos-fs-guest1.toml",
-    "os/axvisor/configs/vms/qemu/aarch64/arceos-fs-guest2.toml",
-    "os/axvisor/configs/vms/qemu/aarch64/arceos-fs-guest3.toml",
+    "platforms/examples/axplat-dyn/axvisor/configs/vms/qemu/aarch64/arceos-fs-guest1.toml",
+    "platforms/examples/axplat-dyn/axvisor/configs/vms/qemu/aarch64/arceos-fs-guest2.toml",
+    "platforms/examples/axplat-dyn/axvisor/configs/vms/qemu/aarch64/arceos-fs-guest3.toml",
 ]
 
 [env]

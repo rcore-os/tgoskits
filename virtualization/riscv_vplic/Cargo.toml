@@ -22,7 +22,7 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 ax-crate-interface = { workspace = true }
-ax-sync = { path = "../../os/arceos/modules/axsync", features = ["host-test"] }
+ax-sync = { path = "../../components/ax-sync", features = ["host-test"] }
 
 [package.metadata.docs.rs]
 default-target = ["riscv64gc-unknown-none-elf"]

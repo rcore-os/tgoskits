@@ -110,7 +110,7 @@ impl<C: Copy> MapRecursiveConfig<C> {
             let covered = remaining.min(entry_remaining);
             let huge = self.level > 1
                 && self.allow_huge
-                && self.level <= T::MAX_BLOCK_LEVEL
+                && self.level <= T::max_block_level()
                 && covered == level_size
                 && paddr.as_usize().is_multiple_of(level_size);
 

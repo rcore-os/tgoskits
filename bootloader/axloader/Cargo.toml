@@ -23,6 +23,9 @@ qemu-fail-202-write = []
 arceos = ["dep:ax-std", "dep:ax-net", "ax-std/arceos", "ax-std/net"]
 arceos-efi = [
     "arceos",
+    "dep:arceos",
+    "dep:ax-plat", "dep:ax-runtime",
+    "dep:axplat-dyn",
     "ax-std/efi-handoff",
     "ax-std/fs",
     "ax-std/fatfs",
@@ -48,8 +51,12 @@ efi-boot.workspace = true
 someboot = { workspace = true, features = ["efi-handoff"] }
 
 [target.'cfg(all(target_arch = "loongarch64", not(target_os = "uefi")))'.dependencies]
+arceos = { workspace = true, optional = true, features = ["smp", "std-compat", "tls"] }
 ax-std = { workspace = true, optional = true, features = ["default"] }
 ax-net = { workspace = true, optional = true }
+ax-plat = { workspace = true, optional = true }
+ax-runtime = { workspace = true, optional = true }
+axplat-dyn = { workspace = true, optional = true, features = ["efi-handoff", "smp", "tls"] }
 someboot = { workspace = true, optional = true, features = ["efi-handoff"] }
 uefi = { workspace = true, features = ["alloc"] }
 

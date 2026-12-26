@@ -12,7 +12,7 @@ use crate::{
     boot_cell::BootCell,
     boot_resources::{self, PhysicalRange},
     handoff::{
-        ExecutionSnapshot, HandoffError, HandoffGuard,
+        HandoffError, HandoffGuard,
         protocol::{HANDOFF_GUID, HandoffRecord, memory_kind::RECLAIMABLE},
         received::loongarch64 as inherited,
     },
@@ -175,13 +175,14 @@ impl<G> SealedHandoff<G> {
     /// # Safety
     /// Other CPUs, tasks, interrupts and devices capable of accessing the
     /// record or changing the memory map must be stopped. The execution
-    /// snapshot must cover all backing that stays live until takeover. The
+    /// ranges must cover all backing that stays live until takeover, and the
+    /// iterator must run without allocating or calling runtime services. The
     /// supplied guard must also retain any archive referenced by the record.
     /// If supplied, `reclaimed_archive` must be the complete pages from this
     /// image's boot archive already returned to its general allocator.
     pub unsafe fn publish(
         record: &mut HandoffRecord,
-        execution: &ExecutionSnapshot,
+        execution: impl IntoIterator<Item = PhysicalRange>,
         reclaimed_archive: Option<PhysicalRange>,
         guard: HandoffGuard<G>,
     ) -> Result<Self, HandoffError> {
@@ -226,12 +227,12 @@ impl<G> Drop for SealedHandoff<G> {
 /// current stage's general allocator.
 fn project_memory_map(
     record: &mut HandoffRecord,
-    execution: &ExecutionSnapshot,
+    execution: impl IntoIterator<Item = PhysicalRange>,
     reclaimed_archive: Option<PhysicalRange>,
 ) -> Result<(), HandoffError> {
     let mut map = inherited::export_map(reclaimed_archive)?;
-    for range in execution.ranges() {
-        map.assign(*range, RECLAIMABLE)?;
+    for range in execution {
+        map.assign(range, RECLAIMABLE)?;
     }
     record.memory_map = map.regions;
     record.memory_map_len = map.len as u32;

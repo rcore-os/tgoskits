@@ -65,13 +65,13 @@ GitHub 的 264 个合并 PR 中，除 262 个 `dev` PR 外，还有 [PR #2208](h
 
 ### 工作区按分层重组
 
-8 月上半月完成了一轮工作区目录重组，使 crate 位置与 TGOSKits 分层约定一致：可复用的文件系统、内存和驱动软件包分别迁入 `fs/`、`memory/` 与 `drivers/`，StarryOS 专属的 `starry-process`、`starry-signal` 和 `starry-vm` 回到 `os/StarryOS`；两个旧分配器被整体删除，页表实现统一收敛到 `page-table-generic` 并改用通用命名。工作区依赖与锁原语同步统一：所有 crate 共享同一份依赖表，锁实现收敛进 `ax-sync` 并由 `ax-task` 复用，跨模块错误改为各领域自有的类型边界。
+8 月上半月完成了一轮工作区目录重组，使 crate 位置与 TGOSKits 分层约定一致：可复用的文件系统、内存和驱动软件包分别迁入 `fs/`、`memory/` 与 `drivers/`，StarryOS 专属的 `starry-process`、`starry-signal` 和 `starry-vm` 回到 `kernels/starryos`；两个旧分配器被整体删除，页表实现统一收敛到 `page-table-generic` 并改用通用命名。工作区依赖与锁原语同步统一：所有 crate 共享同一份依赖表，锁实现收敛进 `ax-sync` 并由 `ax-task` 复用，跨模块错误改为各领域自有的类型边界。
 
 - [PR #1867](https://github.com/rcore-os/tgoskits/pull/1867) — 文件系统 crate 迁入 `fs/`
 - [PR #1868](https://github.com/rcore-os/tgoskits/pull/1868)、[PR #1878](https://github.com/rcore-os/tgoskits/pull/1878) — `axalloc` 迁入 `memory/ax-alloc`，删除 `ax-allocator` 与 `bitmap-allocator`
 - [PR #1911](https://github.com/rcore-os/tgoskits/pull/1911)、[PR #1937](https://github.com/rcore-os/tgoskits/pull/1937) — 页表执行统一到 `page-table-generic` 并改为通用命名
 - [PR #1951](https://github.com/rcore-os/tgoskits/pull/1951) — 块设备与网络驱动 crate 迁入 `drivers/`
-- [PR #1974](https://github.com/rcore-os/tgoskits/pull/1974) — `starry-process`、`starry-signal`、`starry-vm` 迁入 `os/StarryOS`
+- [PR #1974](https://github.com/rcore-os/tgoskits/pull/1974) — `starry-process`、`starry-signal`、`starry-vm` 迁入 `kernels/starryos`
 - [PR #1860](https://github.com/rcore-os/tgoskits/pull/1860)、[PR #1956](https://github.com/rcore-os/tgoskits/pull/1956)、[PR #1962](https://github.com/rcore-os/tgoskits/pull/1962) — 统一工作区依赖，锁原语收敛到 `ax-sync` 并移入 `ax-task`
 - [PR #2024](https://github.com/rcore-os/tgoskits/pull/2024) — 引入领域自有的错误边界
 

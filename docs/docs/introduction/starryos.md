@@ -5,11 +5,11 @@ sidebar_label: "StarryOS"
 
 # StarryOS 简介
 
-StarryOS 是一个以 Linux 用户态兼容为目标的多进程操作系统。它复用 ArceOS 的运行时与平台能力，由 `starry-kernel` 实现系统调用、进程、地址空间和文件等 Linux 接口，在合适的根文件系统上运行 Linux 用户态程序。
+StarryOS 是一个以 Linux 用户态兼容为目标的多进程操作系统。它复用 ArceOS 的运行时与平台能力，由 `starryos` 实现系统调用、进程、地址空间和文件等 Linux 接口，在合适的根文件系统上运行 Linux 用户态程序。
 
 ## 1. 系统组成
 
-`os/StarryOS/starryos/` 提供系统启动入口，`os/StarryOS/kernel/` 负责用户态兼容行为。运行应用需要为目标架构准备根文件系统及其用户态程序。
+`platforms/examples/axplat-dyn/starryos/` 提供系统启动入口，`kernels/starryos/kernel/` 负责用户态兼容行为。运行应用需要为目标架构准备根文件系统及其用户态程序。
 
 ### 1.1 内核与共享组件
 
@@ -17,11 +17,11 @@ StarryOS 是一个以 Linux 用户态兼容为目标的多进程操作系统。�
 
 ### 1.2 用户态启动
 
-运行时建立根文件系统后，系统入口解析 `rdinit=` 或 `init=` 等启动参数，并用 `starry_kernel::entry::init_candidates()` 选择第一个用户程序。默认 QEMU 流程可使用按架构准备的 Alpine rootfs，`apps/starry/` 中的应用用例进一步验证实际用户态负载。 [StarryOS 架构](../architecture/starryos/overview.md) · [StarryOS 应用命令](../build/starry/app.md)
+运行时建立根文件系统后，系统入口解析 `rdinit=` 或 `init=` 等启动参数，并用 `starryos::entry::init_candidates()` 选择第一个用户程序。默认 QEMU 流程可使用按架构准备的 Alpine rootfs，`apps/starry/` 中的应用用例进一步验证实际用户态负载。 [StarryOS 架构](../architecture/starryos/overview.md) · [StarryOS 应用命令](../build/starry/app.md)
 
 ## 2. 架构与平台
 
-`scripts/axbuild/src/starry/config/presets/` 定义目标和内核构建能力，`os/StarryOS/configs/qemu/` 与板测目录分别保存模拟和实机启动配置。系统级回归覆盖内核启动、系统调用兼容性和设备运行。
+`scripts/axbuild/src/starry/config/presets/` 定义目标和内核构建能力，`platforms/examples/axplat-dyn/starryos/configs/qemu/` 与板测目录分别保存模拟和实机启动配置。系统级回归覆盖内核启动、系统调用兼容性和设备运行。
 
 ### 2.1 QEMU
 

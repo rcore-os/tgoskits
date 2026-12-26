@@ -243,7 +243,7 @@ fn vsock_worker_main(
     let current = ax_task::thread::current::current_thread_handle()
         .unwrap_or_else(|error| panic!("vsock IRQ worker has no scheduler thread: {error}"));
     let waiter = IrqWorkerWaiter::new(current.wake_handle());
-    if ax_hal::percpu::this_cpu_id() != control.owner_cpu {
+    if ax_percpu::this_cpu_id() != control.owner_cpu {
         control
             .affinity_status
             .store(STATUS_FAILED, Ordering::Release);

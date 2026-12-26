@@ -28,7 +28,7 @@ members = [
     "components/ax-task",
     "components/ax-lock-api",
     "components/axbacktrace",
-    "components/axcpu",
+    "components/ax-cpu",
     "components/axio",
     "components/axklib",
     "components/axpanic",
@@ -49,8 +49,8 @@ members = [
     "components/linked_list_r4l",
     "components/scope-local",
     "components/timer_list",
-    "platforms/ax-plat",
-    "platforms/ax-plat-macros",
+    "components/ax-plat",
+    "platforms/arch",
     "platforms/axplat-dyn",
     "platforms/someboot",
     "platforms/somehal",
@@ -107,25 +107,28 @@ members = [
     "drivers/usb/usb-serial",
     "drivers/usb/utils/*",
 
-    "os/StarryOS/kernel",
-    "os/StarryOS/signal",
-    "os/StarryOS/starryos",
-    "os/StarryOS/vm",
-    "os/arceos/api/*",
-    "os/arceos/modules/axdisplay",
-    "os/arceos/modules/axgraphics",
-    "os/arceos/modules/axhal",
-    "os/arceos/modules/axinput",
-    "os/arceos/modules/axipi",
-    "os/arceos/modules/axlog",
-    "os/arceos/modules/axmm",
+    "kernels/starryos/kernel",
+    "kernels/starryos/signal",
+    "platforms/examples/axplat-dyn/starryos",
+    "platforms/examples/axplat-dyn/axvisor",
+    "platforms/examples/axplat-dyn/arceos",
+    "platforms/examples/axplat-dyn/arceos-c",
+    "kernels/starryos/vm",
+    "compat/*",
+    "components/ax-display",
+    "components/ax-graphics",
+    "components/ax-input",
+    "components/ax-irq",
+    "components/ax-time",
+    "components/ax-log",
+    "memory/ax-mm",
     "net/ax-net",
-    "os/arceos/modules/axruntime",
-    "os/arceos/modules/axsync",
-    "os/arceos/tools/bwbench_client",
-    "os/arceos/tools/raspi4/chainloader",
-    "os/arceos/ulib/*",
-    "os/axvisor",
+    "components/ax-runtime",
+    "components/ax-sync",
+    "kernels/arceos/tools/bwbench_client",
+    "kernels/arceos/tools/raspi4/chainloader",
+    "kernels/axvisor",
+    "kernels/arceos",
     "scripts/axbuild",
     "test-suit/arceos/build-support",
     "test-suit/arceos/cpu",
@@ -147,10 +150,10 @@ members = [
     "tools/qperf",
     "tools/qperf/analyzer",
     "xtask",
-    "os/StarryOS/lkm/*",
+    "kernels/starryos/lkm/*",
 ]
 exclude = [
-    "os/StarryOS/lkm/linux-hello",
+    "kernels/starryos/lkm/linux-hello",
     "virtualization/test_crates",
 ]
 
@@ -166,18 +169,18 @@ alsa-pcm-uapi = { version = "0.1", path = "drivers/interface/alsa-pcm-uapi" }
 arm-scmi-rs = { version = "0.1", path = "drivers/firmware/arm-scmi-rs" }
 arm_vgic = { version = "0.6", path = "virtualization/arm_vgic" }
 ax-alloc = { version = "0.9", path = "memory/ax-alloc", default-features = false }
-ax-api = { version = "0.9", path = "os/arceos/api/arceos_api" }
+ax-api = { version = "0.9", path = "compat/ax-api" }
 ax-arm-pl031 = { version = "0.4", path = "drivers/rtc/arm_pl031" }
 cpu-local = { version = "0.4.3", path = "components/cpu-local" }
-ax-cpu = { version = "0.10.3", path = "components/axcpu" }
+ax-cpu = { version = "0.10.3", path = "components/ax-cpu" }
 ax-cpumask = { version = "0.4", path = "components/cpumask" }
 ax-config = { version = "0.1", path = "components/ax-config" }
 ax-crate-interface = { version = "0.5", path = "components/crate_interface" }
 ax-cgroup = { version = "0.3", path = "components/ax-cgroup" }
 ax-ctor-bare = { version = "0.4", path = "components/ctor_bare/ctor_bare" }
 ax-ctor-bare-macros = { version = "0.4", path = "components/ctor_bare/ctor_bare_macros" }
-ax-display = { version = "0.7", path = "os/arceos/modules/axdisplay" }
-ax-graphics = { version = "0.1", path = "os/arceos/modules/axgraphics" }
+ax-display = { version = "0.7", path = "components/ax-display" }
+ax-graphics = { version = "0.1", path = "components/ax-graphics" }
 linux-drm-uapi = { version = "0.1", path = "components/linux-drm-uapi" }
 ax-driver = { version = "0.18", path = "drivers/ax-driver" }
 virtio-drivers = { version = "0.13.0", default-features = false }
@@ -187,30 +190,31 @@ ax-block = { version = "0.1", path = "fs/ax-block" }
 ax-fs-ng = { version = "0.11", path = "fs/ax-fs-ng" }
 axfs-backends = { version = "0.1", path = "fs/axfs-backends" }
 axfs-ramfs = { version = "0.1", path = "fs/axfs-backends/ramfs" }
-ax-hal = { version = "0.8.4", path = "os/arceos/modules/axhal" }
 irq-framework = { version = "0.5", path = "components/irq-framework" }
-ax-input = { version = "0.7", path = "os/arceos/modules/axinput" }
+ax-input = { version = "0.7", path = "components/ax-input" }
 ax-io = { version = "0.7", path = "components/axio" }
-ax-ipi = { version = "0.6", path = "os/arceos/modules/axipi" }
+ax-irq = { version = "0.7", path = "components/ax-irq" }
+ax-time = { version = "0.1", path = "components/ax-time" }
 ax-lazyinit = { version = "0.5", path = "components/ax-lazyinit" }
 libc = { version = "0.2.18", default-features = false }
 ax-linked-list-r4l = { version = "0.5", path = "components/linked_list_r4l" }
-ax-log = { version = "0.6", path = "os/arceos/modules/axlog" }
+ax-log = { version = "0.6", path = "components/ax-log" }
 ax-memory-addr = { version = "0.7", path = "memory/memory_addr" }
 ax-memory-set = { version = "0.8", path = "memory/memory_set" }
 axpanic = { version = "0.1", path = "components/axpanic" }
 axpoll-set = { version = "0.1", path = "components/axpoll-set" }
-ax-mm = { version = "0.8", path = "os/arceos/modules/axmm" }
+ax-mm = { version = "0.8", path = "memory/ax-mm" }
 ax-net = { version = "0.13", path = "net/ax-net" }
 ax-percpu = { version = "0.4", path = "components/percpu/percpu" }
 ax-percpu-macros = { version = "0.4", path = "components/percpu/percpu_macros" }
-ax-plat = { version = "0.15", path = "platforms/ax-plat" }
-ax-plat-macros = { version = "0.3", path = "platforms/ax-plat-macros" }
-ax-posix-api = { version = "0.6.8", path = "os/arceos/api/arceos_posix_api" }
+ax-plat = { version = "0.16", path = "components/ax-plat" }
+axplat-arch = { version = "0.1", path = "platforms/arch" }
+ax-posix-api = { version = "0.6.8", path = "compat/ax-posix-api" }
 ax-riscv-plic = { version = "0.4", path = "drivers/intc/riscv_plic" }
-ax-runtime = { version = "0.13.5", path = "os/arceos/modules/axruntime" }
-ax-std = { version = "0.7.5", path = "os/arceos/ulib/axstd", default-features = false }
-ax-sync = { version = "0.7", path = "os/arceos/modules/axsync" }
+ax-runtime = { version = "0.13.5", path = "components/ax-runtime" }
+ax-libc = { version = "0.5.41", path = "compat/ax-libc" }
+ax-std = { version = "0.7.5", path = "compat/ax-std", default-features = false }
+ax-sync = { version = "0.7", path = "components/ax-sync" }
 ax-lock-api = { version = "0.1", path = "components/ax-lock-api" }
 ax-task = { version = "0.9", path = "components/ax-task" }
 ax-tracepoint = { version = "0.6", path = "components/ax-tracepoint" }
@@ -311,9 +315,11 @@ sdhci-host = { version = "0.5", path = "drivers/blk/sdhci-host", default-feature
 sdmmc-protocol = { version = "0.5", path = "drivers/blk/sdmmc-protocol", default-features = false }
 starfive-jh7110-dwmmc = { version = "0.1", path = "drivers/blk/starfive-jh7110-dwmmc", default-features = false }
 smoltcp = { version = "0.13.1", default-features = false }
-starry-kernel = { version = "0.12", path = "os/StarryOS/kernel" }
-starry-signal = { version = "0.10", path = "os/StarryOS/signal" }
-starry-vm = { version = "0.6", path = "os/StarryOS/vm" }
+starryos = { version = "0.12", path = "kernels/starryos/kernel", default-features = false }
+axvisor = { version = "0.8.2", path = "kernels/axvisor", default-features = false }
+arceos = { version = "0.1", path = "kernels/arceos", default-features = false }
+starry-signal = { version = "0.10", path = "kernels/starryos/signal", default-features = false }
+starry-vm = { version = "0.6", path = "kernels/starryos/vm" }
 httpboot-protocol = { version = "0.6.0", default-features = false, features = ["alloc", "json"] }
 x86_vlapic = { version = "0.5", path = "virtualization/x86_vlapic" }
 page-table-generic = { version = "0.9", path = "memory/page-table-generic" }
@@ -422,5 +428,5 @@ private-lock-types = ["KprobeLock", "BpfMapLock", "MutexBackend", "RwSemaphoreBa
 
 [workspace.metadata.axbuild.sync-lint.lock-adapters]
 "components/ax-lock-api/src/lib.rs" = ["SleepingMutexAdapter"]
-"os/StarryOS/kernel/src/compat/probe_locks.rs" = ["KprobeLock", "BpfMapLock"]
+"kernels/starryos/kernel/src/compat/probe_locks.rs" = ["KprobeLock", "BpfMapLock"]
 "test-suit/arceos/rust/src/lockdep/detect.rs" = []

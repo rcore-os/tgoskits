@@ -11,14 +11,14 @@ sidebar_label: "系统集成"
 
 | 源码 | 集成职责 |
 | --- | --- |
-| `os/arceos/modules/axruntime/src/devices.rs` | 一次性消费全部物理设备、准备 DMA/IRQ source、构造 `NetworkRuntimeBuilder`、`init_network()`、vsock 初始化 |
-| `os/arceos/modules/axruntime/src/irq.rs` | 将 platform IRQ 注册能力适配为 fixed-affinity `PinnedNetIrqRegistrar` |
-| `os/arceos/modules/axruntime/src/unix_ns.rs` | 将 ArceOS 文件系统命名空间适配为 Unix socket namespace |
-| `os/StarryOS/kernel/src/file/net.rs` | Linux `ifreq`/`SIOCGIF*`/`FIONREAD` 等网络 ioctl 适配 |
-| `os/StarryOS/kernel/src/file/packet.rs` | `AF_PACKET`、`sockaddr_ll`、packet socket ioctl 和模拟 ARP reply |
-| `os/StarryOS/kernel/src/file/netlink.rs` | `RTM_GETLINK/GETADDR/GETROUTE` 查询和 IPv4 `RTM_NEWADDR/DELADDR` 更新 |
-| `os/StarryOS/kernel/src/syscall/net/opt.rs` | `getsockopt()`/`setsockopt()`，包括 `SO_BINDTODEVICE` |
-| `os/StarryOS/kernel/src/pseudofs/proc/system.rs` | `/proc/net/arp`、`/proc/net/dev` 等 procfs 视图 |
+| `components/ax-runtime/src/devices.rs` | 一次性消费全部物理设备、准备 DMA/IRQ source、构造 `NetworkRuntimeBuilder`、`init_network()`、vsock 初始化 |
+| `components/ax-runtime/src/irq.rs` | 将 platform IRQ 注册能力适配为 fixed-affinity `PinnedNetIrqRegistrar` |
+| `components/ax-runtime/src/unix_ns.rs` | 将 ArceOS 文件系统命名空间适配为 Unix socket namespace |
+| `kernels/starryos/kernel/src/file/net.rs` | Linux `ifreq`/`SIOCGIF*`/`FIONREAD` 等网络 ioctl 适配 |
+| `kernels/starryos/kernel/src/file/packet.rs` | `AF_PACKET`、`sockaddr_ll`、packet socket ioctl 和模拟 ARP reply |
+| `kernels/starryos/kernel/src/file/netlink.rs` | `RTM_GETLINK/GETADDR/GETROUTE` 查询和 IPv4 `RTM_NEWADDR/DELADDR` 更新 |
+| `kernels/starryos/kernel/src/syscall/net/opt.rs` | `getsockopt()`/`setsockopt()`，包括 `SO_BINDTODEVICE` |
+| `kernels/starryos/kernel/src/pseudofs/proc/system.rs` | `/proc/net/arp`、`/proc/net/dev` 等 procfs 视图 |
 | `net/ax-net/src/lib.rs` | `init_network()`、唯一 protocol executor、Wi-Fi transaction、`init_vsock()`、public facade |
 | `net/ax-net/src/config.rs` | `NetworkConfig`、`InterfaceInfo`、`InterfaceId`、`DeviceBinding` 等跨系统数据模型 |
 
@@ -50,7 +50,7 @@ ArceOS runtime 负责把平台发现、驱动 parts、物理 IRQ binding 和文�
 `ax-runtime` 的设备初始化是物理网卡进入 `ax-net` 的唯一入口。它先注册 Unix namespace，消费全部 `TakenNetDevice`，解析每个 typed IRQ source，准备 DMA，再构造 queue runtime。只有 builder 全部成功后才发布 protocol service。
 
 ```rust
-// os/arceos/modules/axruntime/src/devices.rs, 简化示意
+// components/ax-runtime/src/devices.rs, 简化示意
 register_unix_namespace();
 
 let config = parse_network_config();
@@ -261,7 +261,7 @@ StarryOS 的 rtnetlink 与 procfs 都应从 `ax-net` 的接口、路由、ARP �
 
 ## 5. Axvisor 接入
 
-当前 `os/axvisor/Cargo.toml` 没有直接依赖 `ax-net`；`web` feature 通过 `ax-std/net` 启用 ArceOS socket API，用于管理 HTTP 服务。Axvisor 本身没有单独构造 `NetworkConfig`、选择 VM 服务面 route 或直接调用 `bind_device()` 的集成代码。因此网络状态仍由承载 Axvisor 的 ArceOS runtime 初始化，不能把“Axvisor 管理面/服务面策略”描述成已实现能力。
+当前 `kernels/axvisor/Cargo.toml` 没有直接依赖 `ax-net`；`web` feature 通过 `ax-std/net` 启用 ArceOS socket API，用于管理 HTTP 服务。Axvisor 本身没有单独构造 `NetworkConfig`、选择 VM 服务面 route 或直接调用 `bind_device()` 的集成代码。因此网络状态仍由承载 Axvisor 的 ArceOS runtime 初始化，不能把“Axvisor 管理面/服务面策略”描述成已实现能力。
 
 ## 6. 集成约束
 

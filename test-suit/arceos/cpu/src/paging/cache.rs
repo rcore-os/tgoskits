@@ -2,14 +2,12 @@
 
 use core::{alloc::Layout, ptr::NonNull};
 use std::os::arceos::{
-    api::{
-        mem::{ax_alloc, ax_dealloc},
-        modules::ax_runtime::kernel_mapping::{map_kernel_pages, unmap_kernel_range},
-    },
+    api::mem::{ax_alloc, ax_dealloc},
     sync::IrqSaveGuard,
 };
 
 use ax_cpu::{VirtAddr, cache::CacheRange, paging::MappingFlags};
+use ax_runtime::kernel_mapping::{map_kernel_pages, unmap_kernel_range};
 
 struct ExecutablePage {
     backing: NonNull<u8>,
@@ -37,8 +35,11 @@ pub(super) fn run() {
         alias: None,
     };
     let writable = VirtAddr::from_usize(backing.as_ptr() as usize);
-    let physical = ax_hal::mem::virt_to_phys(writable);
-    let base = ax_hal::mem::virtual_address_space().unwrap().kernel().start;
+    let physical = ax_plat::mem::virt_to_phys(writable);
+    let base = ax_plat::mem::virtual_address_space()
+        .unwrap()
+        .kernel()
+        .start;
     let alias = map_kernel_pages(
         base,
         &[physical],

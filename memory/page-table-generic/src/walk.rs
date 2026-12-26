@@ -65,10 +65,10 @@ impl<'a, T: TableMeta, A: FrameAllocator> PageTableWalker<'a, T, A> {
         if walker.config.start_vaddr < walker.config.end_vaddr {
             let root_state = WalkState {
                 frame: page_table.root.clone(),
-                level: Frame::<T, A>::PT_LEVEL,
+                level: Frame::<T, A>::table_levels(),
                 index: Frame::<T, A>::virt_to_index(
                     walker.config.start_vaddr,
-                    Frame::<T, A>::PT_LEVEL,
+                    Frame::<T, A>::table_levels(),
                 ),
                 base_vaddr: VirtAddr::from_usize(0),
                 end_index: page_table.root.len(),

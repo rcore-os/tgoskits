@@ -10,11 +10,11 @@ Linux 基准是 `8cd9520d35a6c38db6567e97dd93b1f11f185dc6`。arm64 的 [`__set_p
 
 ### 1.2 页所有者承担同步
 
-[`PageObject::prepare_executable_mapping`](../../os/StarryOS/kernel/src/mm/aspace/objects.rs) 借用现有 `FrameLease`，验证待映射物理范围属于该页，缺页/预填充事务保留拥有型页框或文件缓存 pin，mprotect 的 MappingSlot 与 MM 变更锁排除驱逐，直到缓存维护完成。借用型 FrameLease 本身不承担外部页缓存的生命周期证明。普通 RAM 的可执行映射执行 `clean_dcache_range_to_pou`，随后执行 `flush_icache_all`；非执行映射和 DEVICE/UNCACHED 映射不进入该路径。不增加页面引用计数或缓存完成标志，因而没有新的失效状态需要与文件写入协调。
+[`PageObject::prepare_executable_mapping`](../../kernels/starryos/kernel/src/mm/aspace/objects.rs) 借用现有 `FrameLease`，验证待映射物理范围属于该页，缺页/预填充事务保留拥有型页框或文件缓存 pin，mprotect 的 MappingSlot 与 MM 变更锁排除驱逐，直到缓存维护完成。借用型 FrameLease 本身不承担外部页缓存的生命周期证明。普通 RAM 的可执行映射执行 `clean_dcache_range_to_pou`，随后执行 `flush_icache_all`；非执行映射和 DEVICE/UNCACHED 映射不进入该路径。不增加页面引用计数或缓存完成标志，因而没有新的失效状态需要与文件写入协调。
 
-[`AddrSpace::apply_prepared_page_fault`](../../os/StarryOS/kernel/src/mm/aspace/mod.rs) 在 PTE 前像复核通过后、安装或替换 PTE 前同步。同步依据最终 PTE 的 EXECUTE 权限，不能只依据本次缺页是否属于取指；用户可能先读可执行文件页，再执行它。COW、文件和共享内存的预填充与克隆发布也在写 PTE 前同步；mprotect 使用已捕获的叶子前像和现有 MappingSlot 页所有者，在授予执行权限前同步。取消或安装失败可以留下无害的缓存维护结果，不发布未完成的 PTE。
+[`AddrSpace::apply_prepared_page_fault`](../../kernels/starryos/kernel/src/mm/aspace/mod.rs) 在 PTE 前像复核通过后、安装或替换 PTE 前同步。同步依据最终 PTE 的 EXECUTE 权限，不能只依据本次缺页是否属于取指；用户可能先读可执行文件页，再执行它。COW、文件和共享内存的预填充与克隆发布也在写 PTE 前同步；mprotect 使用已捕获的叶子前像和现有 MappingSlot 页所有者，在授予执行权限前同步。取消或安装失败可以留下无害的缓存维护结果，不发布未完成的 PTE。
 
-[`AArch64::flush_icache_all`](../../components/axcpu/src/arch/aarch64/asm.rs) 使用 `ic ialluis; dsb ish; isb`。这与 Linux arm64 的 Inner Shareable 指令缓存失效范围一致；其他 CPU 返回用户态时的异常返回提供 context synchronization。它不使用 IPI 回调，因此不在页表临界区等待需要取得该锁的远端任务。RISC-V 保留其原有的每次返回用户态 `fence.i`；本次没有将 VisionFive2 的停滞归因于 AArch64 的缓存机制。
+[`AArch64::flush_icache_all`](../../components/ax-cpu/src/arch/aarch64/asm.rs) 使用 `ic ialluis; dsb ish; isb`。这与 Linux arm64 的 Inner Shareable 指令缓存失效范围一致；其他 CPU 返回用户态时的异常返回提供 context synchronization。它不使用 IPI 回调，因此不在页表临界区等待需要取得该锁的远端任务。RISC-V 保留其原有的每次返回用户态 `fence.i`；本次没有将 VisionFive2 的停滞归因于 AArch64 的缓存机制。
 
 ## 2. 缺陷证据与边界
 

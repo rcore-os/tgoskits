@@ -39,7 +39,7 @@ impl Owner {
         let placement = self.vm.resources.vcpu_placements[id].placement;
         #[cfg(all(target_arch = "aarch64", feature = "rt-trace"))]
         {
-            use ax_std::os::arceos::modules::ax_runtime::rt_trace::{Event, record};
+            use ax_runtime::rt_trace::{Event, record};
             record(Event::VcpuPlacement, id as u64, placement.affinity() as u64);
         }
         if placement.exclusive_cpu() != lease.map(|lease| lease.cpu().as_usize()) {

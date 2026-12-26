@@ -87,7 +87,7 @@ cargo xtask arceos test qemu --arch x86_64 --test-group rust --test-case task-st
 
 ### 3.2 系统配置
 
-Starry 的 `paging` 由 `starryos`、`starry-kernel` 和 axbuild 构建入口统一传递；不再设置单独的栈保护 feature。默认 Starry 构建已经包含 guard 分配、fault 诊断和编译器栈保护。
+Starry 的 `paging` 由 `starryos`、`starryos` 和 axbuild 构建入口统一传递；不再设置单独的栈保护 feature。默认 Starry 构建已经包含 guard 分配、fault 诊断和编译器栈保护。
 
 ```bash
 cargo xtask starry test qemu --arch x86_64 -c qemu/system

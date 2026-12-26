@@ -13,3 +13,6 @@ fn main() {
          test qemu"
     );
 }
+
+#[cfg(feature = "ax-std")]
+axplat_dyn::entry!(arceos::start_std, arceos::start_secondary);

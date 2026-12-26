@@ -20,7 +20,7 @@
 
 功能分类只决定源码位置；ARM的perf等启动分配仍由`system/qemu-aarch64.toml`中的`grouped_qemu_profiles`按项目ID前缀指定。放进`perf/`不等于自动进入icount环境。
 
-宿主适配在`scripts/axbuild/src/test/normal/starry`，共用构建/注入/QEMU在`execution`。内核内部axtest仍由`os/StarryOS/kernel`和`cargo xtask ktest`负责，不能用宿主编译或用户态成功替代。
+宿主适配在`scripts/axbuild/src/test/normal/starry`，共用构建/注入/QEMU在`execution`。内核内部axtest仍由`kernels/starryos/kernel`和`cargo xtask ktest`负责，不能用宿主编译或用户态成功替代。
 
 ## 发现与选择
 

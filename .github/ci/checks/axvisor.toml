@@ -20,8 +20,8 @@ cargo xtask axvisor test qemu --arch aarch64 \
   --test-case qemu/aarch64/general,qemu/aarch64/virtio-blk-test,qemu/aarch64/virtio-net-peer-vcpus,qemu/aarch64/pci-memory-test,qemu/aarch64/memory-web,qemu/aarch64/http-control-plane,qemu/aarch64/ivshmem-smoke,qemu/aarch64/ivshmem-mesh,qemu/aarch64/ivshmem-mix || status=1
 echo "==> axvisor aarch64 axtest"
 cargo xtask ktest qemu -p axvisor --test axtest --arch aarch64 \
-  --config os/axvisor/tests/build-memory-root-aarch64.toml \
-  --qemu-config os/axvisor/tests/qemu-memory-root-aarch64.toml || status=1
+  --config kernels/axvisor/tests/build-memory-root-aarch64.toml \
+  --qemu-config kernels/axvisor/tests/qemu-memory-root-aarch64.toml || status=1
 echo "==> axvm aarch64 two-vCPU guest runtime axtest"
 # The guest and its resources are prepared by the adjacent `guest-builds.toml`
 # `host_prepare` entry; the case needs no host root disk.
@@ -50,6 +50,14 @@ cases = [
 ]
 
 [[check.suite]]
+kind = "ktest-qemu"
+package = "axvisor"
+test = "axtest"
+arch = "aarch64"
+config = "kernels/axvisor/tests/build-memory-root-aarch64.toml"
+qemu_config = "kernels/axvisor/tests/qemu-memory-root-aarch64.toml"
+
+[[check.suite]]
 # The two-vCPU runtime case is a ktest execution unit of its own: the AxVM
 # `vcpu_runtime` test target owns the guest resources instead of the AxVisor
 # `test qemu` case tree, so it registers the package, target, arch and configs
@@ -70,7 +78,7 @@ node_version = "24"
 command = '''
 echo "==> axvisor web UI typecheck, unit tests, and bundle"
 (
-  cd os/axvisor/web-ui
+  cd kernels/axvisor/web-ui
   npm ci
   npm test
   npm run build

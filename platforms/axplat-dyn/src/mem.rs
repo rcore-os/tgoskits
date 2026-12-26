@@ -1,8 +1,11 @@
 use ax_lazyinit::OnceLock;
-use ax_plat::mem::{
-    CpuSharedMemoryModel, DCacheOp, IomapAttrs, IomapDecision, IomapError, MemIf, MemRegionFlags,
-    PhysAddr, PhysMemRegion, StageOneTlbDomain, VirtAddr, VirtAddrRange, VirtualAddressSpaceError,
-    VirtualAddressSpaceLayout,
+use ax_plat::{
+    impl_plat_interface,
+    mem::{
+        CpuSharedMemoryModel, DCacheOp, IomapAttrs, IomapDecision, IomapError, MemIf,
+        MemRegionFlags, PhysAddr, PhysMemRegion, StageOneTlbDomain, VirtAddr, VirtAddrRange,
+        VirtualAddressSpaceError, VirtualAddressSpaceLayout,
+    },
 };
 use heapless::Vec;
 use someboot::{
@@ -195,6 +198,21 @@ impl MemIf for MemIfImpl {
 
     fn dcache_range(op: DCacheOp, addr: VirtAddr, size: usize) {
         somehal::cache::dcache_range(to_somehal_dcache_op(op), addr.as_usize() as *const u8, size);
+    }
+
+    fn boot_stack_bounds(cpu_id: usize) -> (VirtAddr, usize) {
+        let meta = somehal::smp::cpu_meta(cpu_id)
+            .unwrap_or_else(|| panic!("missing somehal PerCpuMeta for cpu_id {cpu_id}"));
+        let stack_size = somehal::mem::stack_size();
+        (VirtAddr::from(meta.stack_top_virt - stack_size), stack_size)
+    }
+
+    fn has_dma_cache_maintenance() -> bool {
+        // Other platforms only perform a fence for these maintenance requests.
+        cfg!(any(
+            target_arch = "aarch64",
+            all(target_arch = "riscv64", feature = "thead-mae")
+        ))
     }
 }
 

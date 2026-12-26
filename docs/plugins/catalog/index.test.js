@@ -8,7 +8,7 @@ const catalogPlugin = require('./index');
 test('catalog discovers layered packages and resolves declared local dependencies without test-only or external edges', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tgoskits-catalog-'));
   t.after(() => fs.rmSync(root, {recursive: true, force: true}));
-  for (const folder of ['components', 'drivers', 'memory', 'virtualization', 'fs', 'net', 'platforms', 'os/arceos', 'os/StarryOS', 'os/axvisor', 'apps']) {
+  for (const folder of ['components', 'drivers', 'memory', 'virtualization', 'fs', 'net', 'platforms', 'kernels/arceos', 'kernels/starryos', 'kernels/axvisor', 'apps']) {
     fs.mkdirSync(path.join(root, folder), {recursive: true});
   }
   function write(file, content) {
@@ -27,8 +27,8 @@ renamed = { package = "storage-core", path = "memory/storage" }
   pkg('fs/volume', 'volume-core');
   pkg('components/dev-helper', 'dev-helper');
   pkg('components/test_crates/hidden', 'hidden-test');
-  pkg('os/arceos/xtask', 'hidden-tool');
-  pkg('os/StarryOS/kernel', 'system-core', `[dependencies]
+  pkg('kernels/arceos/xtask', 'hidden-tool');
+  pkg('kernels/starryos/kernel', 'system-core', `[dependencies]
 renamed = { workspace = true, optional = true }
 external = "1.0"
 [dev-dependencies]

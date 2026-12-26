@@ -9,17 +9,16 @@ use ostool::variables::{VariableScope, expand_path_variables};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
-use crate::context::ResolvedAxvisorRequest;
+use super::AXVISOR_PLATFORM_DIR;
 
 pub(super) fn resolve_vmconfigs(
-    request: &ResolvedAxvisorRequest,
     configured_paths: &[PathBuf],
     workspace: &crate::context::WorkspaceContext,
 ) -> anyhow::Result<Vec<PathBuf>> {
     let workspace_root = workspace.root().to_path_buf();
     let scope = VariableScope::new(
         workspace_root.clone(),
-        request.axvisor_dir.clone(),
+        workspace_root.join(AXVISOR_PLATFORM_DIR),
         std::env::temp_dir(),
     );
     let output_dir = workspace
@@ -188,7 +187,7 @@ mod tests {
     fn resolves_all_image_paths_from_one_variable_scope() {
         let root = tempdir().unwrap();
         let workspace = root.path();
-        let package = workspace.join("os/axvisor");
+        let package = workspace.join(AXVISOR_PLATFORM_DIR);
         fs::write(workspace.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
         let custom_target = workspace.join("custom-target");
         let context = WorkspaceContext::from_root(workspace, Some(&custom_target)).unwrap();
@@ -208,29 +207,7 @@ ramdisk_path = "../images/initramfs.cpio"
 "#,
         )
         .unwrap();
-        let request = ResolvedAxvisorRequest {
-            source: crate::build::ConfigSource::Custom,
-            package: "axvisor".into(),
-            axvisor_dir: package.clone(),
-            arch: "aarch64".into(),
-            target: "aarch64-unknown-none-softfloat".into(),
-            smp: None,
-            debug: false,
-            config: crate::axvisor::config::AxvisorConfig::default(),
-            runtime: ax_config::resolve_runtime(
-                None,
-                ax_config::RuntimeOptions::default(),
-                &ax_config::RuntimeEnv::default(),
-            )
-            .unwrap(),
-            runtime_env: ax_config::RuntimeEnv::default(),
-            environment_features: Vec::new(),
-            qemu_config: None,
-            uboot_config: None,
-            vmconfigs: vec![],
-        };
         let outputs = resolve_vmconfigs(
-            &request,
             &[PathBuf::from("target/axbuild/guests/guest.toml")],
             &context,
         )

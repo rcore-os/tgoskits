@@ -12,13 +12,15 @@ pub(super) static LICHEERV_NANO_SG2002_WIFI: StarryPreset = StarryPreset {
         },
     )
     .with_feature_sets(&[&[
-        "starry-kernel/sg2002",
+        "starryos/sg2002",
         "ax-driver/aic8800-wifi",
         "axplat-dyn/thead-mae",
         "ax-driver/serial",
         "ax-driver/cv181x-sdhci",
     ]]),
-    fit_its: Some("os/StarryOS/configs/board/licheerv-nano-sg2002-wifi.its"),
+    fit_its: Some(
+        "platforms/examples/axplat-dyn/starryos/configs/board/licheerv-nano-sg2002-wifi.its",
+    ),
 };
 
 pub(super) static LICHEERV_NANO_SG2002: StarryPreset = StarryPreset {
@@ -31,10 +33,10 @@ pub(super) static LICHEERV_NANO_SG2002: StarryPreset = StarryPreset {
         },
     )
     .with_feature_sets(&[&[
-        "starry-kernel/sg2002",
+        "starryos/sg2002",
         "axplat-dyn/thead-mae",
         "ax-driver/serial",
         "ax-driver/cv181x-sdhci",
     ]]),
-    fit_its: Some("os/StarryOS/configs/board/licheerv-nano-sg2002.its"),
+    fit_its: Some("platforms/examples/axplat-dyn/starryos/configs/board/licheerv-nano-sg2002.its"),
 };

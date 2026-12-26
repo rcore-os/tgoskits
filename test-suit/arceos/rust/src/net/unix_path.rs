@@ -2,16 +2,14 @@
 
 use std::{sync::Arc, thread, time::Duration};
 
-use ax_std::os::arceos::{
-    modules::ax_net::{
-        ConnectStatus, NetError, NetResult, RecvOptions, SendOptions, SocketAddrEx, SocketOps,
-        unix::{
-            BindSlot, DgramTransport, StreamTransport, UnixNamespace, UnixSocket, UnixSocketAddr,
-            register_unix_namespace,
-        },
+use ax_net::{
+    ConnectStatus, NetError, NetResult, RecvOptions, SendOptions, SocketAddrEx, SocketOps,
+    unix::{
+        BindSlot, DgramTransport, StreamTransport, UnixNamespace, UnixSocket, UnixSocketAddr,
+        register_unix_namespace,
     },
-    task::thread::current::validate_blocking_context,
 };
+use ax_std::os::arceos::task::thread::current::validate_blocking_context;
 
 struct SleepableNamespace(Arc<BindSlot>);
 

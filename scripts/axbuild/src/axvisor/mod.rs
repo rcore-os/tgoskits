@@ -514,7 +514,7 @@ pub(crate) async fn prepare_ktest_guest_payload(
 ) -> anyhow::Result<()> {
     let inputs = bundle::case_inputs(sidecar_dir)?;
     request.vmconfigs = match &inputs.vm_configs {
-        Some(configs) => build::resolve_vmconfigs(request, configs, app.workspace_context())?,
+        Some(configs) => build::resolve_vmconfigs(configs, app.workspace_context())?,
         None => build::load_vmconfigs(request, app.workspace_context())?,
     };
     attach_guest_payload(
@@ -554,8 +554,10 @@ async fn attach_guest_payload(
     )
 }
 
-fn default_qemu_config_template_path(axvisor_dir: &Path, arch: &str) -> PathBuf {
-    axvisor_dir.join(format!("configs/qemu/qemu-{arch}.toml"))
+fn default_qemu_config_template_path(workspace_root: &Path, arch: &str) -> PathBuf {
+    workspace_root
+        .join(build::AXVISOR_PLATFORM_DIR)
+        .join(format!("configs/qemu/qemu-{arch}.toml"))
 }
 
 #[cfg(test)]

@@ -8,20 +8,18 @@ use std::{
 };
 
 use ax_memory_addr::{MemoryAddr, VirtAddr};
+use ax_mm::paging::MappingFlags;
+use ax_percpu::this_cpu_id;
+use ax_plat::{
+    arch::trap::{PageFaultFlags, set_page_fault_handler},
+    mem::{virt_to_phys, virtual_address_space},
+};
+use ax_runtime::kernel_mapping::{
+    map_kernel_pages, map_kernel_range, protect_kernel_range, query_kernel_mapping,
+    unmap_kernel_range,
+};
 use ax_std::os::arceos::api::{
     mem::{ax_alloc, ax_dealloc},
-    modules::{
-        ax_hal::{
-            mem::{virt_to_phys, virtual_address_space},
-            paging::MappingFlags,
-            percpu::this_cpu_id,
-            trap::{PageFaultFlags, set_page_fault_handler},
-        },
-        ax_runtime::kernel_mapping::{
-            map_kernel_pages, map_kernel_range, protect_kernel_range, query_kernel_mapping,
-            unmap_kernel_range,
-        },
-    },
     task::{AxCpuMask, ax_set_current_affinity},
 };
 

@@ -1,0 +1,42 @@
+[package]
+name = "axplat-dyn-axvisor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "axvisor"
+path = "src/main.rs"
+test = false
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-musl"]
+
+[[package.metadata.clippy.configurations]]
+name = "x86_64-web-ui"
+target = "x86_64-unknown-linux-musl"
+features = ["web-ui"]
+
+[package.metadata.clippy.configurations.env]
+AX_ARCH = "x86_64"
+AX_TARGET = "x86_64-unknown-linux-musl"
+CARGO_CFG_HTTPARSE_DISABLE_SIMD = "1"
+SMP = "2"
+
+[features]
+default = ["net"]
+efi = ["axplat-dyn/efi"]
+lockdep = ["axvisor/lockdep"]
+net = ["axvisor/net"]
+web = ["axvisor/web", "net"]
+web-ui = ["axvisor/web-ui", "web"]
+ram-aperture-test = ["axvisor/ram-aperture-test"]
+rtc = ["axvisor/rtc"]
+rt-trace = ["axvisor/rt-trace"]
+sstc = ["axvisor/sstc"]
+
+[dependencies]
+ax-driver.workspace = true
+axplat-dyn = { workspace = true, features = ["hv", "smp", "tls"] }
+axvisor = { workspace = true, features = ["axvm"] }

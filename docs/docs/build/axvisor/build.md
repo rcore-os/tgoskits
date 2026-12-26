@@ -21,7 +21,9 @@ sidebar_label: "构建"
 
 `load_cargo_config()` 固定 package/binary 为 `axvisor`，写入 `AX_ARCH` 和原始裸机 `AX_TARGET`，合并 `FEATURES` 后排序去重并验证平台边界。裸机 target 映射到工作区 musl PIE target，链接方式与交叉 C 环境由 axbuild 的共享适配函数维护。
 
-直接构建产出 ELF；QEMU 读取实际 TOML 后按 `to_bin` 决定是否转换为 BIN。VM 配置不会写入 Cargo 环境，也不会作为 `os/axvisor/build.rs` 的输入。
+工具构建 `axplat-dyn-axvisor` 软件包的 `axvisor` 目标并产出 ELF。QEMU 读取实际 TOML 后按 `to_bin` 决定是否转换为 BIN。客户机配置进入宿主启动归档，由 Axvisor 在运行时读入。
+
+配置中的 `ax-driver/*` 直接选择平台驱动。`net`、`lockdep`、`rtc`、`rt-trace` 与 `efi` 由平台软件包转发。文件系统和对称多处理由官方装配启用。`vm_configs` 相对工作区根目录解析，配置内的相对镜像路径以其 TOML 所在目录为基准，`${package}` 指向官方动态平台目录。
 
 `runtime.task_stack_size` 和 `runtime.scheduler_tick_ms` 通过本次 Cargo 子进程环境进入 runtime/HAL 的共同 helper。host facts 的容量使用 `ax_runtime::CPU_CAPACITY`，物理 CPU 数和 shell 的 SMP 展示使用实际在线数量；不再读取 `AX_SMP`。参数优先级和旧 env 迁移见[运行参数](../configuration#34-运行参数)。
 
@@ -49,5 +51,5 @@ CLI 的 `--vmconfig <PATH>` 可重复，`--vmconfigs` 为兼容别名；非空 C
 cargo xtask axvisor build --arch aarch64
 cargo xtask axvisor build --preset qemu-x86_64
 cargo xtask axvisor build --arch x86_64 \
-  --vmconfig os/axvisor/configs/vms/qemu/x86_64/linux-smp1.toml
+  --vmconfig platforms/examples/axplat-dyn/axvisor/configs/vms/qemu/x86_64/linux-smp1.toml
 ```

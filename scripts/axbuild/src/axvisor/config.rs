@@ -80,7 +80,7 @@ pub(crate) fn write_defconfig(
     let arch = crate::context::arch_for_target_checked(target)?;
     let path = crate::build::default_build_info_path_in_workspace(
         workspace_root,
-        crate::axvisor::build::AXVISOR_PACKAGE,
+        crate::axvisor::build::AXVISOR_BIN,
         target,
     );
     let previous_snapshot = crate::context::AxvisorCommandSnapshot::load(workspace_root)?;
@@ -129,6 +129,7 @@ mod tests {
         .unwrap();
 
         let path = write_defconfig(root.path(), "qemu-aarch64").unwrap();
+        assert!(path.ends_with("config/axvisor/build-aarch64-unknown-none-softfloat.toml"));
         let exported: AxvisorConfig = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(
             exported.common.target.as_deref(),

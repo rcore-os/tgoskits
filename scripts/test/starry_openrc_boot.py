@@ -61,7 +61,7 @@ def boot(arch, image, directory, second_boot):
     qmp_path = directory / "qmp.sock"
     for path in (serial_path, qmp_path):
         path.unlink(missing_ok=True)
-    config = tomllib.loads((WORKSPACE / f"os/StarryOS/configs/qemu/qemu-{arch}.toml").read_text())
+    config = tomllib.loads((WORKSPACE / f"platforms/examples/axplat-dyn/starryos/configs/qemu/qemu-{arch}.toml").read_text())
     args = [arg for arg in config["args"] if arg != "-nographic"]
     args += ["-display", "none", "-monitor", "none", "-no-reboot", "-serial",
              f"unix:{serial_path},server=on,wait=off", "-qmp",

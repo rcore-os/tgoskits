@@ -530,5 +530,7 @@ impl Starry {
 }
 
 pub(crate) fn default_qemu_config_template_path(workspace_root: &Path, arch: &str) -> PathBuf {
-    workspace_root.join(format!("os/StarryOS/configs/qemu/qemu-{arch}.toml"))
+    workspace_root.join(format!(
+        "platforms/examples/axplat-dyn/starryos/configs/qemu/qemu-{arch}.toml"
+    ))
 }

@@ -60,5 +60,5 @@ impl DeviceModel for X86AcpiPmTimerModel {
 }
 
 fn monotonic_time_nanos() -> u64 {
-    ax_std::os::arceos::modules::ax_hal::time::monotonic_time_nanos()
+    ax_time::monotonic_time_nanos()
 }

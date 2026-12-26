@@ -20,8 +20,8 @@ pub const DEFAULT_AXVISOR_TARGET: &str = ax_config::boards::TARGET_AARCH64;
 pub const STARRY_SNAPSHOT_FILE: &str = ".starry.toml";
 pub const DEFAULT_STARRY_ARCH: &str = "riscv64";
 pub const DEFAULT_STARRY_TARGET: &str = ax_config::boards::TARGET_RISCV64;
-pub const STARRY_PACKAGE: &str = "starryos";
-pub const STARRY_KERNEL_PACKAGE: &str = "starry-kernel";
+pub const STARRY_PACKAGE: &str = "axplat-dyn-starryos";
+pub const STARRY_KERNEL_PACKAGE: &str = "starryos";
 
 /// Environment captured before an application discovers and decodes its input.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -11,14 +11,14 @@ bench = false
 
 [features]
 default = []
-paging = ["ax-hal/paging", "dep:someboot", "dep:ax-mm", "ax-std/paging", "ax-std/ipi"]
+paging = ["dep:ax-runtime", "dep:someboot", "dep:ax-mm", "ax-std/paging", "ax-std/ipi"]
 fp-context = ["ax-cpu/fp-simd", "ax-std/fp-simd"]
 pmu = ["ax-cpu/pmu", "ax-std/ipi"]
-kernel-access = ["ax-cpu/exception-table", "ax-std/paging", "ax-hal/paging"]
+kernel-access = ["ax-cpu/exception-table", "ax-std/paging"]
 user-entry = ["kernel-access", "ax-cpu/uspace", "ax-cpu/pmu", "ax-std/uspace", "ax-std/ipi", "ax-std/smp"]
 hypervisor-probe = []
 virtualization-lifecycle = ["ax-cpu/virtualization", "ax-std/fp-simd"]
-guest-entry = ["ax-cpu/virtualization", "ax-std/fp-simd", "ax-hal/paging", "ax-std/paging"]
+guest-entry = ["ax-cpu/virtualization", "ax-std/fp-simd", "ax-std/paging"]
 trap-entry = ["ax-cpu/context"]
 unaligned-fixup = ["ax-cpu/exception-table"]
 cpufreq = ["pmu", "dep:ax-driver", "ax-driver/rk3588-cpufreq-thermal-test", "dep:ax-runtime"]
@@ -31,16 +31,20 @@ expect-no-sstc = ["sstc"]
 boot-trap = ["paging"]
 
 [dependencies]
+ax-runtime = {workspace = true, optional = true}
+ax-irq.workspace = true
+ax-percpu.workspace = true
+ax-plat.workspace = true
+ax-time.workspace = true
 ax-alloc.workspace = true
 ax-cpu.workspace = true
-ax-hal.workspace = true
 ax-std = { workspace = true, default-features = false, features = ["alloc"] }
 ax-mm = { workspace = true, optional = true }
 someboot = { workspace = true, optional = true }
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 ax-driver = { workspace = true, optional = true }
-ax-runtime = { workspace = true, optional = true }
+axplat-arch = { workspace = true, features = ["pmu"] }
 trait-ffi.workspace = true
 
 [package.metadata.docs.rs]

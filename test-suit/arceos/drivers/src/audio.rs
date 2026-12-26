@@ -60,7 +60,7 @@ pub struct AudioRig {
     pub groups: Vec<Box<dyn DataGroup>>,
     pub streams: Box<[StreamInfo]>,
     irqs: Vec<RegisteredIrq>,
-    irq_handles: Vec<ax_hal::irq::IrqHandle>,
+    irq_handles: Vec<ax_irq::IrqHandle>,
 }
 
 impl AudioRig {
@@ -93,20 +93,20 @@ impl AudioRig {
 
             // PCI INTx is shared. The platform's shared action serializes this
             // FnMut handler; it only acknowledges hardware and publishes atomics.
-            let request = ax_hal::irq::IrqRequest::new(move |_| {
+            let request = ax_irq::IrqRequest::new(move |_| {
                 let ack = handler.ack();
                 irq_work.publish(ack);
                 if ack.handled {
-                    ax_hal::irq::IrqReturn::Handled
+                    ax_irq::IrqReturn::Handled
                 } else {
-                    ax_hal::irq::IrqReturn::Unhandled
+                    ax_irq::IrqReturn::Unhandled
                 }
             })
-            .share_mode(ax_hal::irq::ShareMode::Shared)
-            .scope(ax_hal::irq::IrqScope::Global)
-            .execution(ax_hal::irq::IrqExecution::NonReentrant)
-            .affinity(ax_hal::irq::IrqAffinity::Any);
-            let handle = ax_hal::irq::request_irq(irq, request).expect("register shared audio IRQ");
+            .share_mode(ax_irq::ShareMode::Shared)
+            .scope(ax_irq::IrqScope::Global)
+            .execution(ax_irq::IrqExecution::NonReentrant)
+            .affinity(ax_irq::IrqAffinity::Any);
+            let handle = ax_irq::request_irq(irq, request).expect("register shared audio IRQ");
             rig.irq_handles.push(handle);
             rig.irqs.push(RegisteredIrq {
                 work,
@@ -121,7 +121,7 @@ impl AudioRig {
     }
 
     pub fn wait_and_service(&mut self) {
-        let deadline = ax_hal::time::monotonic_time_nanos().saturating_add(TIMEOUT_NS);
+        let deadline = ax_time::monotonic_time_nanos().saturating_add(TIMEOUT_NS);
         loop {
             let mut did_work = false;
             for irq in &self.irqs {
@@ -150,7 +150,7 @@ impl AudioRig {
                 return;
             }
             assert!(
-                ax_hal::time::monotonic_time_nanos() < deadline,
+                ax_time::monotonic_time_nanos() < deadline,
                 "no real audio IRQ work arrived"
             );
             std::thread::yield_now();
@@ -191,7 +191,7 @@ impl AudioRig {
         name: &str,
         mut operation: impl FnMut(&mut dyn Control) -> Result<ControlStep<T>, Error>,
     ) -> T {
-        let deadline = ax_hal::time::monotonic_time_nanos().saturating_add(TIMEOUT_NS);
+        let deadline = ax_time::monotonic_time_nanos().saturating_add(TIMEOUT_NS);
         loop {
             let step = operation(self.control.as_mut())
                 .unwrap_or_else(|error| panic!("audio {name} failed: {error:?}"));
@@ -200,7 +200,7 @@ impl AudioRig {
                 ControlStep::WaitIrq => self.wait_and_service(),
                 ControlStep::RetryAfter(delay) => {
                     assert!(
-                        ax_hal::time::monotonic_time_nanos() < deadline,
+                        ax_time::monotonic_time_nanos() < deadline,
                         "audio {name} timed out"
                     );
                     // Control may have asked a group to publish buffers before
@@ -211,7 +211,7 @@ impl AudioRig {
                             .service()
                             .unwrap_or_else(|error| panic!("audio {name} data service: {error:?}"));
                     }
-                    ax_hal::time::busy_wait(delay);
+                    ax_time::busy_wait(delay);
                 }
             }
         }
@@ -223,7 +223,7 @@ impl AudioRig {
         driver_case = "virtio-snd-aarch64",
     ))]
     pub fn wait_frames(&mut self, group: GroupId, run: Run, frames: u64) -> Progress {
-        let deadline = ax_hal::time::monotonic_time_nanos().saturating_add(TIMEOUT_NS);
+        let deadline = ax_time::monotonic_time_nanos().saturating_add(TIMEOUT_NS);
         loop {
             let progress = self
                 .progress(group, run)
@@ -232,7 +232,7 @@ impl AudioRig {
                 return progress;
             }
             assert!(
-                ax_hal::time::monotonic_time_nanos() < deadline,
+                ax_time::monotonic_time_nanos() < deadline,
                 "audio hardware frame progress timed out"
             );
             self.wait_and_service();
@@ -242,11 +242,11 @@ impl AudioRig {
     pub fn shutdown(mut self) {
         self.control.quiesce_irqs().expect("mask audio device IRQs");
         for handle in self.irq_handles.drain(..) {
-            ax_hal::irq::disable_irq(handle).expect("disable platform audio IRQ action");
-            ax_hal::irq::synchronize_irq(handle).expect("synchronize platform audio IRQ action");
-            ax_hal::irq::free_irq(handle).expect("free platform audio IRQ action");
+            ax_irq::disable_irq(handle).expect("disable platform audio IRQ action");
+            ax_irq::synchronize_irq(handle).expect("synchronize platform audio IRQ action");
+            ax_irq::free_irq(handle).expect("free platform audio IRQ action");
         }
-        let deadline = ax_hal::time::monotonic_time_nanos().saturating_add(TIMEOUT_NS);
+        let deadline = ax_time::monotonic_time_nanos().saturating_add(TIMEOUT_NS);
         loop {
             match self
                 .control
@@ -257,10 +257,10 @@ impl AudioRig {
                 ControlStep::WaitIrq => {
                     self.control.service().expect("service audio shutdown work");
                 }
-                ControlStep::RetryAfter(delay) => ax_hal::time::busy_wait(delay),
+                ControlStep::RetryAfter(delay) => ax_time::busy_wait(delay),
             }
             assert!(
-                ax_hal::time::monotonic_time_nanos() < deadline,
+                ax_time::monotonic_time_nanos() < deadline,
                 "audio shutdown timed out"
             );
         }

@@ -3,7 +3,7 @@
 //! axbuild is the build orchestrator, so — following the Tauri/Trunk pattern —
 //! the React bundle is produced here, before cargo runs, and then packed into
 //! the host initramfs by [`super::bundle`]. npm always runs against a copy of
-//! `os/axvisor/web-ui` under the workspace target directory: `node_modules`
+//! `kernels/axvisor/web-ui` under the workspace target directory: `node_modules`
 //! and `dist` never touch the source tree, and a clean checkout needs no
 //! manual frontend step.
 
@@ -98,13 +98,13 @@ fn check_toolchain() -> anyhow::Result<()> {
     ensure!(
         node.map(|major| major >= MIN_NODE_MAJOR).unwrap_or(false),
         "node >= {MIN_NODE_MAJOR} is required to build the `web-ui` dashboard (see \
-         os/axvisor/web-ui/package.json); install it or drop the feature"
+         kernels/axvisor/web-ui/package.json); install it or drop the feature"
     );
     let npm = tool_major("npm")?;
     ensure!(
         npm.map(|major| major >= MIN_NPM_MAJOR).unwrap_or(false),
         "npm >= {MIN_NPM_MAJOR} is required to build the `web-ui` dashboard (see \
-         os/axvisor/web-ui/package.json); install it or drop the feature"
+         kernels/axvisor/web-ui/package.json); install it or drop the feature"
     );
     Ok(())
 }

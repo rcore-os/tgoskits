@@ -1,7 +1,7 @@
 features = [
-  "starry-kernel/fat",
-  "ax-runtime/display",
-  "ax-runtime/rtc",
+  "starryos/fat",
+  "graphics",
+  "rtc",
   "ax-driver/serial",
   "ax-driver/nvme",
   "ax-driver/virtio-blk",
@@ -11,7 +11,7 @@ features = [
   "ax-driver/virtio-socket",
   "ax-driver/xhci-pci",
   "rga",
-  "ax-runtime/tls",
+  "tls",
 ]
 max_cpu_num = 4
 log = "Warn"

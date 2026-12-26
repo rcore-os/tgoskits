@@ -174,3 +174,8 @@ mod host_unit_tests {
         );
     }
 }
+
+#[cfg(feature = "arceos")]
+mod app;
+#[cfg(feature = "arceos")]
+pub use app::run;

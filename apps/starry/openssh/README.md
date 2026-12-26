@@ -57,8 +57,8 @@ flowchart LR
 | `prebuild.sh` | `STARRY_OVERLAY_DIR` | 以 `0755` 权限将 `openssh-test.sh` 安装到 overlay 的 `/usr/bin/openssh-test.sh` |
 | `openssh-test.sh` | `allocate_ports`、`run_case`、`cleanup` | 生成隔离密钥与 `sshd_config`，顺序运行 14 项场景并统计 `PASS` / `FAIL` |
 | `build-x86_64-unknown-none.toml` | `ax-driver/nvme`、`ax-driver/virtio-net` | 定义 x86_64 目标三元组、日志级别与驱动特性 |
-| `build-aarch64-unknown-none-softfloat.toml` | `ax-runtime/display`、`ax-driver/virtio-net` | 定义 aarch64 目标与显示、块设备、网络驱动特性 |
-| `build-riscv64gc-unknown-none-elf.toml` | `ax-driver/serial`、`ax-runtime/rtc` | 定义 riscv64 目标与串口、时钟及 VirtIO 驱动特性 |
+| `build-aarch64-unknown-none-softfloat.toml` | `graphics`、`ax-driver/virtio-net` | 定义 aarch64 目标与显示、块设备、网络驱动特性 |
+| `build-riscv64gc-unknown-none-elf.toml` | `ax-driver/serial`、`rtc` | 定义 riscv64 目标与串口、时钟及 VirtIO 驱动特性 |
 | `build-loongarch64-unknown-none-softfloat.toml` | `axplat-dyn/efi`、`ax-driver/virtio-net` | 定义 loongarch64 目标并启用动态平台 UEFI 交接特性 |
 | `qemu-x86_64.toml` | `uefi = true`、`to_bin = true`、`timeout = 600` | 通过 OVMF 引导 x86_64 客户机并触发 `/usr/bin/openssh-test.sh` |
 | `qemu-loongarch64.toml` | `uefi = true`、`to_bin = true`、`timeout = 600` | 通过 OVMF 引导 loongarch64 客户机并触发 `/usr/bin/openssh-test.sh` |

@@ -782,7 +782,7 @@ upload_xtask_bin_artifact = true
         impact = ci_plan.CiImpact(
             full=False,
             reason="must be ignored outside pull requests",
-            changed_paths=("components/axcpu/src/arch/aarch64/mod.rs",),
+            changed_paths=("components/ax-cpu/src/arch/aarch64/mod.rs",),
             targets=("axvisor:aarch64",),
         )
         for event_name in ("push", "workflow_dispatch"):
@@ -1077,7 +1077,7 @@ command = "true"
             impact=ci_plan.CiImpact(
                 full=False,
                 reason="fixture",
-                changed_paths=("os/StarryOS/configs/board/future-board-board.toml",),
+                changed_paths=("platforms/examples/axplat-dyn/starryos/configs/board/future-board-board.toml",),
                 input_selections=("starry:board:future-board",),
             ),
         )

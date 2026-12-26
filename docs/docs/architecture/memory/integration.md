@@ -43,7 +43,7 @@ sequenceDiagram
 | 顺序 | 操作 | 保证条件 |
 | --- | --- | --- |
 | 1 | 超出编译 CPU capacity 的 hart 停驻 | 不索引越界 per-CPU storage |
-| 2 | `ax_hal::percpu::init_secondary(cpu_id)` | 本 CPU per-CPU address 有效 |
+| 2 | `ax_percpu::init_secondary(cpu_id)` | 本 CPU per-CPU address 有效 |
 | 3 | `ax_alloc::init_percpu_slab(cpu_id)` | scheduler/中断请求前 local Slab ready |
 | 4 | `ax_mm::init_memory_management_secondary()` | 加载共享 kernel root 并 local flush |
 | 5 | scheduler/处理器间中断/中断请求 init | 此后运行正常并发路径 |

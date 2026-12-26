@@ -176,15 +176,20 @@ pub fn print_supported_platforms(workspace_root: &Path) {
 }
 
 pub fn orangepi_uboot_config_path(workspace_root: &Path) -> PathBuf {
-    workspace_root.join("os/StarryOS/configs/board/orangepi-5-plus-uboot.toml")
+    workspace_root
+        .join("platforms/examples/axplat-dyn/starryos/configs/board/orangepi-5-plus-uboot.toml")
 }
 
 pub fn sg2002_board_config_path(workspace_root: &Path) -> PathBuf {
-    workspace_root.join("os/StarryOS/configs/board/licheerv-nano-sg2002-board.toml")
+    workspace_root.join(
+        "platforms/examples/axplat-dyn/starryos/configs/board/licheerv-nano-sg2002-board.toml",
+    )
 }
 
 pub fn sg2002_uboot_config_path(workspace_root: &Path) -> PathBuf {
-    workspace_root.join("os/StarryOS/configs/board/licheerv-nano-sg2002-uboot.toml")
+    workspace_root.join(
+        "platforms/examples/axplat-dyn/starryos/configs/board/licheerv-nano-sg2002-uboot.toml",
+    )
 }
 
 pub fn tmp_config_dir(workspace_root: &Path) -> PathBuf {
@@ -203,7 +208,7 @@ pub fn tmp_sg2002_uboot_config_path(workspace_root: &Path) -> PathBuf {
 }
 
 pub fn default_orangepi_dtb_path(workspace_root: &Path) -> PathBuf {
-    workspace_root.join("os/StarryOS/configs/board/orangepi-5-plus.dtb")
+    workspace_root.join("platforms/examples/axplat-dyn/starryos/configs/board/orangepi-5-plus.dtb")
 }
 
 fn copy_template(src: &Path, dst: &Path) -> anyhow::Result<()> {

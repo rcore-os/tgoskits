@@ -1,13 +1,10 @@
 //! Real page-table ownership retained across scheduler activation leases.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
-use std::{
-    os::arceos::{modules::ax_hal, thread},
-    sync::Arc,
-};
+use std::{os::arceos::thread, sync::Arc};
 
 struct Mapping<T> {
-    installed: ax_hal::context::InstalledAddressSpace,
+    installed: ax_runtime::address_space::InstalledAddressSpace,
     active: Arc<AtomicUsize>,
     _backing: T,
 }
@@ -68,7 +65,7 @@ unsafe impl<T: Send + Sync + 'static> thread::UserAddressSpaceOwner for MappingO
 /// `backing` must own `installed.root()`, all reachable table frames, and every mapped
 /// backing page. They must remain valid and at stable addresses until dropped.
 pub(super) unsafe fn new<T: Send + Sync + 'static>(
-    installed: ax_hal::context::InstalledAddressSpace,
+    installed: ax_runtime::address_space::InstalledAddressSpace,
     backing: T,
 ) -> (thread::TaskAddressSpace, Arc<thread::AddressSpaceCpuState>) {
     assert!(installed.is_user());

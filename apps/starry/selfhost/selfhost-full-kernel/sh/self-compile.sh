@@ -25,13 +25,13 @@ cd /opt/starryos
 # This block exists for backward compatibility with older rootfs images
 # that still carry ext_linker.ld. On current dev the file is absent and
 # this block is a safe no-op.
-if [ -f os/StarryOS/starryos/ext_linker.ld ] && ! grep -q 'PROVIDE(_ex_table_start' os/StarryOS/starryos/ext_linker.ld 2>/dev/null; then
-    sed -i '1i PROVIDE(_ex_table_start = 0);\nPROVIDE(_ex_table_end = 0);\n' os/StarryOS/starryos/ext_linker.ld
+if [ -f platforms/examples/axplat-dyn/starryos/ext_linker.ld ] && ! grep -q 'PROVIDE(_ex_table_start' platforms/examples/axplat-dyn/starryos/ext_linker.ld 2>/dev/null; then
+    sed -i '1i PROVIDE(_ex_table_start = 0);\nPROVIDE(_ex_table_end = 0);\n' platforms/examples/axplat-dyn/starryos/ext_linker.ld
 fi
 echo "LINKER_FIXED"
 
 echo "CARGO_BUILD_START"
-cargo build -p starryos --target riscv64gc-unknown-none-elf --features ax-runtime/display,ax-driver/nvme,ax-driver/virtio-net,ax-driver/virtio-gpu,ax-driver/virtio-input,ax-driver/virtio-socket --offline 2>&1
+cargo build -p starryos --target riscv64gc-unknown-none-elf --features graphics,ax-driver/nvme,ax-driver/virtio-net,ax-driver/virtio-gpu,ax-driver/virtio-input,ax-driver/virtio-socket --offline 2>&1
 echo "CARGO_BUILD_PASSED"
 
 BINARY=/tmp/build/target/riscv64gc-unknown-none-elf/debug/starryos

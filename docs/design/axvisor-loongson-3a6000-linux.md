@@ -17,7 +17,7 @@ direct loader 已有 QEMU 消费者，本次首先复用这些实现。QEMU 用�
 相关实现入口是
 [`arch/loongarch64`](../../virtualization/axvm/src/arch/loongarch64/mod.rs)、
 [`boot/linux.rs`](../../virtualization/axvm/src/arch/loongarch64/boot/linux.rs) 和
-[`virtualization`](../../components/axcpu/src/arch/loongarch64/virtualization/mod.rs)。
+[`virtualization`](../../components/ax-cpu/src/arch/loongarch64/virtualization/mod.rs)。
 这些代码的存在不表示已经通过本机 LVZ 或客户机验证。
 
 ### 1.2 首轮范围

@@ -276,7 +276,7 @@ rootfs 参数补全按 `-device` 的 `netdev=net0` 连接关系识别已有网�
 
 它不校验身份取值（单网卡下发现序与发布序同为 0，取值不可区分），也不区分多设备下的
 接口归属；身份配对、接口映射与计数口径由 `ax-net` 的 crate 单元测试在构造的运行时上
-验证，渲染列序由 `starry-kernel` 的 `net_queue_tests` 验证。builder 写入身份与
+验证，渲染列序由 `starryos` 的 `net_queue_tests` 验证。builder 写入身份与
 `init_network` 产出发布序这两处取值目前没有自动证据，只有真实的多设备运行时才能暴露
 错位。
 

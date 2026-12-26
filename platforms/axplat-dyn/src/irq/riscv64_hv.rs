@@ -79,7 +79,7 @@ impl RiscvHvIrqIf for IrqIfImpl {
         if domain != active_external_domain()? {
             return Err(IrqError::Unsupported);
         }
-        if !ax_plat::irq::is_cpu_online(target_cpu) {
+        if !ax_irq::is_cpu_online(target_cpu) {
             return Err(IrqError::CpuOffline);
         }
         if somehal::irq::domain_is_kind(domain, somehal::irq::IrqDomainKind::RiscvAplic) {

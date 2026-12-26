@@ -52,7 +52,7 @@ pub fn run() {
         cpu.enable(guest_vector()).unwrap();
     }
     let mut guest = Vcpu::default();
-    guest.context.elr = ax_hal::mem::virt_to_phys(ax_cpu::VirtAddr::from_usize(
+    guest.context.elr = ax_plat::mem::virt_to_phys(ax_cpu::VirtAddr::from_usize(
         cpu_test_arm_guest as *const () as usize,
     ))
     .as_usize() as u64;

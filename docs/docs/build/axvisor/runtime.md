@@ -38,7 +38,7 @@ flowchart TD
 默认 QEMU 模板位于：
 
 ```text
-os/axvisor/configs/qemu/qemu-<arch>.toml
+platforms/examples/axplat-dyn/axvisor/configs/qemu/qemu-<arch>.toml
 ```
 
 QEMU TOML 拥有 machine、CPU、accelerator、firmware、device、UEFI 和 `to_bin`。x86 VMX、SVM、UEFI 等场景分别通过对应 test case 的 build/QEMU TOML 表达。
@@ -124,7 +124,7 @@ guest UEFI firmware 的路径属于 VM config（例如 `boot_protocol = "uefi"` 
 
 ### 1.4 网页管理台
 
-带管理台的运行不需要任何手工前端步骤：构建配置的 features 含 `web-ui` 时，axbuild 会先把 `os/axvisor/web-ui` 源码复制到工作区 target 目录的暂存区并在那里执行 `npm ci && npm run build`（需要 Node ≥ 24、npm ≥ 11），再把生成的 `dist` 打进宿主 initramfs 的 builtin 包（`/guest/builtin/web-ui`）。内核运行时从活动根读取该目录——无盘启动用 initramfs 内存根，有盘启动由 builtin 安装逻辑把包安装到磁盘根后读取——`node_modules/` 与 `dist/` 都不进源码树、不进仓库。
+带管理台的运行不需要任何手工前端步骤：构建配置的 features 含 `web-ui` 时，axbuild 会先把 `kernels/axvisor/web-ui` 源码复制到工作区 target 目录的暂存区并在那里执行 `npm ci && npm run build`（需要 Node ≥ 24、npm ≥ 11），再把生成的 `dist` 打进宿主 initramfs 的 builtin 包（`/guest/builtin/web-ui`）。内核运行时从活动根读取该目录——无盘启动用 initramfs 内存根，有盘启动由 builtin 安装逻辑把包安装到磁盘根后读取——`node_modules/` 与 `dist/` 都不进源码树、不进仓库。
 
 `web` 特性启用管理面与终端网关，`web-ui` 在其上增加仪表盘静态资源。在宿主
 QEMU 或板卡命令行加入 `axvisor.vm_start=<id>[,<id>...]` 才会开机创建并启动对应
@@ -230,12 +230,12 @@ cat /etc/alpine-release
 ```bash
 # aarch64 QEMU guest
 cargo xtask axvisor qemu \
-  --vmconfigs os/axvisor/configs/vms/qemu/aarch64/linux-smp1.toml
+  --vmconfigs platforms/examples/axplat-dyn/axvisor/configs/vms/qemu/aarch64/linux-smp1.toml
 
 # x86 UEFI/VMX case 验证宿主启动与宿主 NVMe 文件读写
 cargo xtask axvisor test qemu --arch x86_64 --test-case qemu/x86_64/vmx/smoke
 
 # LoongArch LVZ
 cargo xtask axvisor qemu --arch loongarch64 \
-  --vmconfigs os/axvisor/configs/vms/qemu/loongarch64/linux-rootfs-smp1.toml
+  --vmconfigs platforms/examples/axplat-dyn/axvisor/configs/vms/qemu/loongarch64/linux-rootfs-smp1.toml
 ```

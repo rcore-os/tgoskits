@@ -12,7 +12,7 @@ fn rejects_legacy_and_removed_platform_features() {
         "ax-runtime/stack-guard-page",
         "ax-libc/stack-guard-page",
         "axlibc/stack-protector",
-        "starry-kernel/stack-protector",
+        "starryos/stack-protector",
     ] {
         let info = CommonConfig {
             features: vec![feature.to_string()],
@@ -44,7 +44,7 @@ fn stack_hardening_features_are_absent_from_public_package_graph() {
         "ax-runtime",
         "ax-std",
         "ax-libc",
-        "starry-kernel",
+        "starryos",
         "starryos",
         "axvisor",
     ];

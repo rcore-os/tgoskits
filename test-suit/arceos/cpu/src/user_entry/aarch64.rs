@@ -8,8 +8,7 @@ use core::{
 };
 use std::{
     os::arceos::{
-        api::task::{self as task_api, AxWaitQueueHandle},
-        modules::ax_hal,
+        api::{task as task_api, task::AxWaitQueueHandle},
         thread,
     },
     sync::Arc,
@@ -81,18 +80,18 @@ fn load_user_word(context: &mut thread::UserExecutionContext, entry: usize) -> u
     }
 }
 
-fn handle(_: ax_hal::irq::IrqContext) -> ax_hal::irq::IrqReturn {
+fn handle(_: ax_irq::IrqContext) -> ax_irq::IrqReturn {
     // SAFETY: the affine test owns this PMU, and its user-entry register
     // session ended before IRQs could be taken. Native IRQ entry excludes reentry.
     let mut pmu = unsafe { Pmu::current() }.unwrap();
     if pmu.overflow_status() & CYCLE_OVERFLOW == 0 {
-        return ax_hal::irq::IrqReturn::Unhandled;
+        return ax_irq::IrqReturn::Unhandled;
     }
     pmu.disable(CounterId::CYCLE).unwrap();
     pmu.disable_overflow_irq(CounterId::CYCLE).unwrap();
-    let snapshot = ax_hal::irq::interrupted_context().expect("PMU IRQ snapshot");
+    let snapshot = ax_irq::interrupted_context().expect("PMU IRQ snapshot");
     if snapshot.privilege == ax_cpu::trap::InterruptedPrivilege::Kernel {
-        let kernel = ax_hal::mem::virtual_address_space().unwrap().kernel();
+        let kernel = ax_plat::mem::virtual_address_space().unwrap().kernel();
         assert!(kernel.contains(snapshot.pc.into()));
         assert!(kernel.contains(snapshot.sp.into()));
         // EL0-only counting does not guarantee EL0 IRQ delivery. The stopped
@@ -102,14 +101,14 @@ fn handle(_: ax_hal::irq::IrqContext) -> ax_hal::irq::IrqReturn {
         pmu.enable_overflow_irq(CounterId::CYCLE).unwrap();
         pmu.enable(CounterId::CYCLE).unwrap();
         KERNEL_IRQS.fetch_add(1, Ordering::Release);
-        return ax_hal::irq::IrqReturn::Handled;
+        return ax_irq::IrqReturn::Handled;
     }
     assert_eq!(snapshot.privilege, ax_cpu::trap::InterruptedPrivilege::User);
     assert_eq!(snapshot.sp, STACK_TOP);
     assert_eq!(snapshot.fp, STACK_TOP);
     assert!((CODE..CODE + 32).contains(&snapshot.pc));
     USER_IRQ_PC.store(snapshot.pc, Ordering::Release);
-    ax_hal::irq::IrqReturn::Handled
+    ax_irq::IrqReturn::Handled
 }
 
 fn user_thread(program: UserProgram, cpu: usize, root: ax_cpu::PhysAddr) {
@@ -173,13 +172,10 @@ fn user_thread(program: UserProgram, cpu: usize, root: ax_cpu::PhysAddr) {
         }
     }
     assert_eq!(context.ip(), CODE + 4);
-    let irq = ax_hal::pmu::irq().unwrap();
-    let handle = ax_hal::irq::request_percpu_irq(
-        irq,
-        ax_hal::irq::CpuMask::from_cpu(ax_hal::irq::CpuId(cpu)),
-        handle,
-    )
-    .unwrap();
+    let irq = axplat_arch::pmu::irq().unwrap();
+    let handle =
+        ax_irq::request_percpu_irq(irq, ax_irq::CpuMask::from_cpu(ax_irq::CpuId(cpu)), handle)
+            .unwrap();
     ax_cpu::interrupt::disable_irqs();
     // SAFETY: this affine task owns the local PMU. IRQs stay masked through
     // configuration and software overflow; the session ends before unmasking.
@@ -223,9 +219,9 @@ fn user_thread(program: UserProgram, cpu: usize, root: ax_cpu::PhysAddr) {
     while USER_IRQ_PC.load(Ordering::Acquire) == 0 {
         assert!(matches!(context.enter().unwrap(), ReturnReason::Interrupt));
     }
-    ax_hal::irq::disable_irq(handle).unwrap();
-    ax_hal::irq::synchronize_irq(handle).unwrap();
-    ax_hal::irq::free_irq(handle).unwrap();
+    ax_irq::disable_irq(handle).unwrap();
+    ax_irq::synchronize_irq(handle).unwrap();
+    ax_irq::free_irq(handle).unwrap();
 }
 
 /// Allocates `count` zeroed, physically contiguous pages that only the
@@ -286,7 +282,7 @@ fn run_cpu(cpu: usize, hardware_tag: u16) {
         );
     }
     ax_cpu::cache::flush_icache_all();
-    let mut table = ax_hal::paging::PageTable::new(ax_hal::paging::PagingAllocator).unwrap();
+    let mut table = ax_mm::paging::PageTable::new(ax_mm::paging::PagingAllocator).unwrap();
     for (virtual_address, physical, flags) in [
         (
             CODE,
@@ -305,7 +301,7 @@ fn run_cpu(cpu: usize, hardware_tag: u16) {
         ),
     ] {
         table
-            .map(&ax_hal::paging::MapConfig {
+            .map(&ax_mm::paging::MapConfig {
                 vaddr: virtual_address.into(),
                 paddr: physical,
                 size: 4096,
@@ -324,11 +320,11 @@ fn run_cpu(cpu: usize, hardware_tag: u16) {
         replacement,
     )));
     let mode = if hardware_tag == 0 {
-        ax_hal::context::InstalledAddressSpaceMode::FullFlush
+        ax_runtime::address_space::InstalledAddressSpaceMode::FullFlush
     } else {
-        ax_hal::context::InstalledAddressSpaceMode::Tagged
+        ax_runtime::address_space::InstalledAddressSpaceMode::Tagged
     };
-    let installed = ax_hal::context::InstalledAddressSpace::user(
+    let installed = ax_runtime::address_space::InstalledAddressSpace::user(
         cpu as u64 * 2 + u64::from(hardware_tag) + 1,
         root,
         hardware_tag,
@@ -374,8 +370,8 @@ fn run_cpu(cpu: usize, hardware_tag: u16) {
         assert_eq!(lazy.hardware_tag(), 0);
     }
     assert_ne!(cpu_state.active_mask() & (1usize << cpu), 0);
-    assert!(ax_hal::cpu_num() > 1);
-    super::pin_to((cpu + 1) % ax_hal::cpu_num());
+    assert!(ax_percpu::cpu_num() > 1);
+    super::pin_to((cpu + 1) % ax_percpu::cpu_num());
     {
         let mut backing = owner.lock_irqsave();
         let replacement = backing
@@ -395,7 +391,7 @@ fn run_cpu(cpu: usize, hardware_tag: u16) {
             )
             .unwrap();
     }
-    ax_hal::cache::flush_tlb_range_on_cpus(cpu_state.active_mask(), DATA.into(), 4096).unwrap();
+    ax_mm::cache::flush_tlb_range_on_cpus(cpu_state.active_mask(), DATA.into(), 4096).unwrap();
     RESUME.store(true, Ordering::Release);
     assert_eq!(task_api::ax_wait_queue_wake(&PARK, 1), 1);
     assert_eq!(task.join().unwrap(), 0);
@@ -408,14 +404,14 @@ fn run_cpu(cpu: usize, hardware_tag: u16) {
 }
 
 pub fn run() {
-    for cpu in 0..ax_hal::cpu_num() {
+    for cpu in 0..ax_percpu::cpu_num() {
         for _ in 0..300 {
-            if ax_hal::irq::is_cpu_online(cpu) {
+            if ax_irq::is_cpu_online(cpu) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert!(ax_hal::irq::is_cpu_online(cpu));
+        assert!(ax_irq::is_cpu_online(cpu));
         // Both installation modes must survive the same real lazy-mm transition.
         for hardware_tag in [0, 1] {
             run_cpu(cpu, hardware_tag);

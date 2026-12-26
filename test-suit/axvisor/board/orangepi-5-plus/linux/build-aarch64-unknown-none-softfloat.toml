@@ -6,4 +6,4 @@ features = [
 ]
 log = "Info"
 target = "aarch64-unknown-none-softfloat"
-vm_configs = ["os/axvisor/configs/vms/orangepi-5-plus/linux-smp1.toml"]
+vm_configs = ["platforms/examples/axplat-dyn/axvisor/configs/vms/orangepi-5-plus/linux-smp1.toml"]

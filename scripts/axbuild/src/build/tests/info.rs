@@ -194,7 +194,11 @@ fn duplicate_mmu_capabilities_add_only_one_stack_protector_rustflag() {
 fn package_metadata_resolves_mmu_capability_through_defaults_and_aliases() {
     let metadata = repo_metadata();
 
-    for package in ["arceos-helloworld", "starryos", "axvisor"] {
+    for package in [
+        "arceos-helloworld",
+        "axplat-dyn-starryos",
+        "axplat-dyn-axvisor",
+    ] {
         assert!(
             package_enables_mmu(package, &metadata, &[]).unwrap(),
             "{package} must resolve a paging-enabled dependency"
@@ -204,7 +208,7 @@ fn package_metadata_resolves_mmu_capability_through_defaults_and_aliases() {
     assert!(package_enables_mmu("ax-libc", &metadata, &["paging".into()]).unwrap());
     assert!(package_enables_mmu("ax-std", &metadata, &["dns".into()]).unwrap());
     assert!(package_enables_mmu("ax-runtime", &metadata, &["vmap-task-stack".into()]).unwrap());
-    assert!(!package_enables_mmu("ax-hal", &metadata, &["uspace".into()]).unwrap());
+    assert!(!package_enables_mmu("arceos", &metadata, &[]).unwrap());
     assert!(!package_enables_mmu("ax-runtime", &metadata, &[]).unwrap());
     assert!(package_enables_mmu_with_defaults("arceos-helloworld", &metadata, &[], true,).unwrap());
     assert!(

@@ -698,7 +698,7 @@ impl X86VlapicHostOps for AxvmX86HostOps {
     }
 
     fn current_time_nanos() -> u64 {
-        ax_std::os::arceos::modules::ax_hal::time::monotonic_time_nanos()
+        ax_time::monotonic_time_nanos()
     }
 
     fn unbound_runtime(vm_id: X86VmId, vcpu_id: X86VcpuId) -> Self::Runtime {
@@ -792,7 +792,7 @@ enum PitInterruptSource {
 
 impl X86HostOps for AxvmX86HostOps {
     fn nanos_to_ticks(nanos: u64) -> u64 {
-        ax_std::os::arceos::modules::ax_hal::time::nanos_to_ticks(nanos)
+        ax_time::nanos_to_ticks(nanos)
     }
 
     fn service_pending_host_interrupt() {

@@ -1,5 +1,5 @@
 preset = "orangepi-5-plus"
 features_add = [
-  "starry-kernel/ivshmem",
+  "starryos/ivshmem",
 ]
 log = "Error"

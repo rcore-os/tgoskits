@@ -32,7 +32,7 @@ The binary has unresolved PLT relocations (from `readelf -r`):
 - `.rela.plt`: `R_RISCV_JUMP_SLOT` for `puts` and `__libc_start_main`
 - `.rela.dyn`: `R_RISCV_RELATIVE` entries for data pointers
 
-The StarryOS ELF loader (`os/StarryOS/kernel/src/mm/loader.rs`) maps segments
+The StarryOS ELF loader (`kernels/starryos/kernel/src/mm/loader.rs`) maps segments
 and jumps to entry, but does NOT process `.rela.dyn` or `.rela.plt` relocations.
 The unresolved PLT entries cause a jump to 0x3b0 (PLT stub) which segfaults.
 

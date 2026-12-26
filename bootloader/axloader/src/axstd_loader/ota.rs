@@ -7,11 +7,11 @@ use std::{
     vec::Vec,
 };
 
-use ax_std::os::arceos::api::modules::ax_hal::boot::boot_resources;
 use axloader::{
     http_control::parse_update_id,
     ota::{self, Outcome, Slot, State},
 };
+use axplat_dyn::boot_resources;
 use httpboot_protocol::{LoaderOtaState, OtaOutcome, OtaSource};
 use sha2::{Digest, Sha256};
 use someboot::handoff::ApplicationMetadata;

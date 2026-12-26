@@ -2,5 +2,5 @@ features = ["ax-driver/nvme"]
 log = "Info"
 target = "aarch64-unknown-none-softfloat"
 vm_configs = [
-    "os/axvisor/configs/vms/qemu/aarch64/arceos-virtio-blk-test.toml",
+    "platforms/examples/axplat-dyn/axvisor/configs/vms/qemu/aarch64/arceos-virtio-blk-test.toml",
 ]

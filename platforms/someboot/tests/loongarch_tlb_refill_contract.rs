@@ -4,8 +4,8 @@
 //! fatal; the former per-vector execute-access reporter no longer exists.
 
 const REFILL: &str =
-    include_str!("../../../components/axcpu/src/arch/loongarch64/entry/tlb_refill.S");
-const WALKER: &str = include_str!("../../../components/axcpu/src/arch/loongarch64/entry/walker.S");
+    include_str!("../../../components/ax-cpu/src/arch/loongarch64/entry/tlb_refill.S");
+const WALKER: &str = include_str!("../../../components/ax-cpu/src/arch/loongarch64/entry/walker.S");
 
 #[test]
 fn missing_page_table_level_installs_an_invalid_entry_pair() {

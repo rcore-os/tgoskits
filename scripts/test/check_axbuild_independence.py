@@ -117,9 +117,9 @@ def main():
         changed += subprocess.check_output(["git", "ls-files", "--others", "--exclude-standard"], cwd=root, text=True).splitlines()
         boundaries = [Path(p["manifest_path"]).parent.relative_to(root) for p in packages.values()]
         boundaries += [Path("xtask"), Path("test-suit/arceos"), Path("scripts/test"),
-                       Path(".github/ci"), Path("os/axvisor/xtask"), Path("os/StarryOS/starryos/xtask")]
-        manifests = {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "os/axvisor/Cargo.toml",
-                     "os/StarryOS/starryos/Cargo.toml"}
+                       Path(".github/ci"), Path("kernels/axvisor/xtask"), Path("platforms/examples/axplat-dyn/starryos/xtask")]
+        manifests = {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "kernels/axvisor/Cargo.toml",
+                     "platforms/examples/axplat-dyn/starryos/Cargo.toml"}
         if not any(name in manifests or any(Path(name).is_relative_to(p) for p in boundaries)
                    for name in changed):
             print("AXBUILD_INDEPENDENCE_NOT_APPLICABLE: no boundary inputs changed")

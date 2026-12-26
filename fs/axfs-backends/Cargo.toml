@@ -30,7 +30,7 @@ rsext4 = { workspace = true, optional = true }
 
 [target.'cfg(not(target_os = "none"))'.dev-dependencies]
 ax-block = { workspace = true, features = ["host-test", "write-zeroes"] }
-ax-runtime = { path = "../../os/arceos/modules/axruntime", features = ["host-test"] }
+ax-runtime = { path = "../../components/ax-runtime", features = ["host-test"] }
 
 [dependencies.lru]
 workspace = true

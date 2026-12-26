@@ -47,7 +47,7 @@ RTL8125 当前以硬件的 all-unicast 能力实现 `Normal`/`AllUnicast`，并�
 
 ### 2.2 接口选择
 
-`os/axvisor/src/net_uplink.rs` 先筛选带 MAC 的 `InterfaceKind::Ethernet`，再逐接口请求 `NetRxMode::AllUnicast`。请求成功的接口才会被 `UplinkRuntime` 绑定并登记宿主 MAC；TAP、TUN、loopback 以及没有该能力的物理设备不会被选为 L2 下层。
+`kernels/axvisor/src/net_uplink.rs` 先筛选带 MAC 的 `InterfaceKind::Ethernet`，再逐接口请求 `NetRxMode::AllUnicast`。请求成功的接口才会被 `UplinkRuntime` 绑定并登记宿主 MAC；TAP、TUN、loopback 以及没有该能力的物理设备不会被选为 L2 下层。
 
 ## 3. 启动与错误处理
 

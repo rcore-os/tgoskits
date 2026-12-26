@@ -15,12 +15,12 @@ copy-from = []
 
 [dependencies]
 ax-memory-addr.workspace = true
+bitflags.workspace = true
 heapless = "0.9"
 log.workspace = true
 num-align.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-bitflags.workspace = true
 env_logger = "0.11"
 tock-registers.workspace = true

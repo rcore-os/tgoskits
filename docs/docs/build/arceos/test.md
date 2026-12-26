@@ -181,7 +181,7 @@ flowchart TD
 
 构建步骤：
 1. **构建 ax-libc**：先编译 `ax-libc` Rust 包，生成 `libax_libc.a` 静态库和 `linker.x` 链接脚本
-2. **编译 C 运行时**：将 `os/arceos/ulib/axlibc/c/` 下的 C 源码（如 `libc.c`）交叉编译为 `.o` 文件并归档为 `libc.a`
+2. **编译 C 运行时**：将 `compat/ax-libc/c/` 下的 C 源码（如 `libc.c`）交叉编译为 `.o` 文件并归档为 `libc.a`
 3. **编译用户 C 源码**：将用户 C 源码目录下的文件交叉编译为 `.o` 文件
 4. **链接**：将 Rust 静态库、C 运行时库、用户程序和链接脚本合并为 ELF 可执行文件
 5. **Strip**：去除调试信息生成最终二进制

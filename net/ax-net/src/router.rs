@@ -43,8 +43,8 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use ax_hal::time::{NANOS_PER_MICROS, monotonic_time_nanos};
 use ax_sync::RawSpinRwLock;
+use ax_time::{NANOS_PER_MICROS, monotonic_time_nanos};
 use smoltcp::{
     iface::SocketSet,
     phy::{DeviceCapabilities, Medium, PacketMeta},

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Guard the layered edges of the Axvisor control plane.
 
-`os/axvisor/src/control` has four layers: `capability` (which request paths
+`kernels/axvisor/src/control` has four layers: `capability` (which request paths
 exist), `transport` (the handlers behind them), `web` (the bundle the handlers
 serve) and `domain` (the VM registry and HTTP-facing domain operations). The
 shared configuration pool is `src/vm_pool.rs` at the crate root so the shell
@@ -13,9 +13,8 @@ on control-plane layers. The permitted edges are one-way and few:
 
 Nothing else in the toolchain can check that. The edges are `pub(crate)`, so
 every sibling module can reach every other one and a wrong direction compiles;
-`cargo fmt`, `cargo clippy` and every host test stay green either way; and
-`axvisor` is a bare-metal kernel that the host toolchain never builds. Only
-reading the sources shows who names whom.
+`cargo fmt`, `cargo clippy` and host tests do not enforce the direction of
+those references. The source scan checks who names whom.
 
 Two deliberate relaxations, both about what a token *means* rather than about
 which file it sits in:
@@ -35,9 +34,9 @@ both).
 This file is only as strong as the command that runs it. It is wired into the
 always-run static check (`.github/ci/checks/static.toml`) on purpose: the
 incremental `cargo xtask test --since` derives its package set from changed
-paths, a change under `os/axvisor/src` selects `axvisor`, and `axvisor` cannot
-host a host-side test at all. `check_scan_coverage` closes the other half of
-that hole by asserting that the path gate read every Rust file of the crate, so
+paths, while the static check covers the control-plane source tree regardless
+of the target or Cargo features. `check_scan_coverage` asserts that the path
+gate read every Rust file of the crate, so
 a rename or a new module fails the check instead of quietly escaping it.
 """
 
@@ -48,13 +47,12 @@ import sys
 from pathlib import Path
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
-AXVISOR = WORKSPACE_ROOT / "os" / "axvisor"
+AXVISOR = WORKSPACE_ROOT / "kernels" / "axvisor"
 
-# `xtask/` next to these is a separate helper package for the Axvisor CLI, not
-# part of the kernel crate this check guards, so it stays out of the gates.
-CRATE_SOURCES = ("build.rs", "src", "tests")
+# `xtask/` is the host CLI. The platform binary is in its own package.
+CRATE_SOURCES = ("src", "tests")
 
-# (rule, owner directories relative to os/axvisor, module paths that may not be
+# (rule, owner directories relative to kernels/axvisor, module paths that may not be
 #  named in code). Owners are disjoint from every other gate's owners, so a
 #  finding has exactly one explanation.
 CODE_EDGES = (
@@ -63,6 +61,7 @@ CODE_EDGES = (
         ("src/control/transport", "src/control/web"),
         (
             "crate::control::capability",
+            "axvisor::control::capability",
             "super::capability",
             "super::super::capability",
         ),
@@ -74,6 +73,9 @@ CODE_EDGES = (
             "crate::control::capability",
             "crate::control::transport",
             "crate::control::web",
+            "axvisor::control::capability",
+            "axvisor::control::transport",
+            "axvisor::control::web",
             "super::capability",
             "super::transport",
             "super::web",
@@ -86,11 +88,14 @@ CODE_EDGES = (
             "crate::control::capability",
             "crate::control::transport",
             "crate::control::web",
+            "axvisor::control::capability",
+            "axvisor::control::transport",
+            "axvisor::control::web",
         ),
     ),
 )
 
-# (rule, scanned roots relative to os/axvisor, directories allowed to declare
+# (rule, scanned roots relative to kernels/axvisor, directories allowed to declare
 #  paths, literal prefixes that mean "this is a request path"). The capability
 #  layer is the single place that knows a URL, which is what lets the router
 #  and the manifest be built from the same table.
@@ -407,12 +412,12 @@ def check_bootstrap_pair(errors: list[str]) -> None:
     for relative, pattern in sides:
         source = AXVISOR / relative
         if not source.is_file():
-            errors.append(f"{rule}: os/axvisor/{relative} is gone")
+            errors.append(f"{rule}: kernels/axvisor/{relative} is gone")
             return
         text = source.read_text(encoding="utf-8")
         found = pattern.search(code_only(text) if relative.endswith(".rs") else text)
         if not found:
-            errors.append(f"{rule}: os/axvisor/{relative} no longer declares it")
+            errors.append(f"{rule}: kernels/axvisor/{relative} no longer declares it")
             return
         declared.append(found.group(1))
     if len(set(declared)) != 1:
@@ -425,26 +430,26 @@ def check_scan_coverage(errors: list[str], seen: set[Path], seen_web: set[Path])
         for owner in owners:
             target = AXVISOR / owner
             if not target.exists():
-                errors.append(f"{rule}: os/axvisor/{owner} is gone")
+                errors.append(f"{rule}: kernels/axvisor/{owner} is gone")
             elif not sources(owner):
-                errors.append(f"{rule}: os/axvisor/{owner} holds no Rust source")
+                errors.append(f"{rule}: kernels/axvisor/{owner} holds no Rust source")
     for rule, roots, allowed, _ in PATH_LITERALS:
         for root in roots:
             if not (AXVISOR / root).exists():
-                errors.append(f"{rule}: os/axvisor/{root} is gone")
+                errors.append(f"{rule}: kernels/axvisor/{root} is gone")
         for directory in allowed:
             if not (AXVISOR / directory).is_dir():
-                errors.append(f"{rule}: os/axvisor/{directory} is gone")
+                errors.append(f"{rule}: kernels/axvisor/{directory} is gone")
     for uncovered in sorted(crate_sources() - seen):
         errors.append(
-            "the path gate did not read os/axvisor/"
+            "the path gate did not read kernels/axvisor/"
             f"{uncovered.relative_to(AXVISOR).as_posix()}: add it to CRATE_SOURCES"
         )
     if not (AXVISOR / WEBUI_ROOT).is_dir():
-        errors.append(f"the dashboard source tree is gone: os/axvisor/{WEBUI_ROOT}")
+        errors.append(f"the dashboard source tree is gone: kernels/axvisor/{WEBUI_ROOT}")
     for uncovered in sorted(set(webui_sources(WEBUI_ROOT)) - seen_web):
         errors.append(
-            "the frontend path gate did not read os/axvisor/"
+            "the frontend path gate did not read kernels/axvisor/"
             f"{uncovered.relative_to(AXVISOR).as_posix()}"
         )
     allowed_read = [

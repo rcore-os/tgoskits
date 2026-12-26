@@ -518,9 +518,6 @@ pub trait TaskRuntime {
     #[cfg(feature = "current-thread-exit-hook")]
     fn on_current_thread_exit(_thread: ThreadId) {}
 
-    /// Flushes the current address space's local translation cache.
-    fn flush_tlb_local(start: usize, size: usize);
-
     /// Captures a context-switch trace record without allocation or rq reentry.
     ///
     /// The outgoing rq lock may remain held. An optional returned notification

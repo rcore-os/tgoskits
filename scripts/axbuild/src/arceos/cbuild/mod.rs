@@ -60,10 +60,9 @@ pub(crate) fn build_c_app(
     let dynamic_pie = dynamic_pie_for_c_app(&cargo.features);
     let mode = if request.debug { "debug" } else { "release" };
     let arch = request.arch.as_str();
-    let arceos_dir = workspace_root.join("os/arceos");
-    let axlibc_dir = arceos_dir.join("ulib/axlibc");
+    let axlibc_dir = workspace_root.join("compat/ax-libc");
     let c_source_dir = axlibc_dir.join("c");
-    let include_dir = arceos_dir.join("api/arceos_posix_api/include");
+    let include_dir = workspace_root.join("compat/ax-posix-api/include");
     let obj_root = input
         .target_dir
         .join("arceos-c")
@@ -91,7 +90,7 @@ pub(crate) fn build_c_app(
         .target_dir
         .join(&request.target)
         .join(mode)
-        .join("libax_libc.a");
+        .join("libaxplat_c.a");
     ensure!(
         rust_lib.is_file(),
         "expected ax-libc static library at {}",

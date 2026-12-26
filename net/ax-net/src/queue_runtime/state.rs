@@ -177,7 +177,7 @@ impl PollGroupState {
     }
 
     pub(super) fn schedule_irq(&self) {
-        let cpu = ax_hal::percpu::this_cpu_id();
+        let cpu = ax_percpu::this_cpu_id();
         self.stats.irq.fetch_add(1, Ordering::Relaxed);
         self.stats.last_irq_cpu.store(cpu, Ordering::Release);
         if self.startup_absent() {
@@ -208,7 +208,7 @@ impl PollGroupState {
         waiter: &ax_task::sync::irq::IrqWorkerWaiter,
         deadline_nanos: u64,
     ) {
-        let now = ax_hal::time::monotonic_time_nanos();
+        let now = ax_time::monotonic_time_nanos();
         if deadline_nanos > now {
             let duration = core::time::Duration::from_nanos(deadline_nanos - now);
             self.notify.wait_timeout(waiter, duration);
@@ -265,7 +265,7 @@ impl PollGroupState {
     }
 
     pub(super) fn claim(&self) -> bool {
-        let current_cpu = ax_hal::percpu::this_cpu_id();
+        let current_cpu = ax_percpu::this_cpu_id();
         if current_cpu != self.identity.owner_cpu {
             self.disable();
             return false;

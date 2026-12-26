@@ -125,7 +125,7 @@ pub(crate) async fn load_patched_qemu_config(
     explicit_rootfs: Option<&Path>,
 ) -> anyhow::Result<QemuConfig> {
     let config_path = request.qemu_config.clone().unwrap_or_else(|| {
-        super::default_qemu_config_template_path(&request.axvisor_dir, &request.arch)
+        super::default_qemu_config_template_path(axvisor.app.workspace_root(), &request.arch)
     });
     // External checks are axbuild data: never silently pass references to
     // ostool. Host probes require the test entry that owns their lifecycle.
@@ -557,7 +557,7 @@ mod tests {
         .unwrap();
         ResolvedAxvisorRequest {
             package: crate::axvisor::build::AXVISOR_PACKAGE.to_string(),
-            axvisor_dir: root.join("os/axvisor"),
+            axvisor_dir: root.join("kernels/axvisor"),
             arch: "aarch64".to_string(),
             target: target.to_string(),
             smp: None,

@@ -149,7 +149,7 @@ fn prepare_starry_request_explicit_config_target_overrides_snapshot_target() {
         r#"
 target = "riscv64gc-unknown-none-elf"
 features = [
-    "starry-kernel/sg2002",
+    "starryos/sg2002",
     "axplat-dyn/thead-mae",
 ]
 log = "Info"
@@ -270,7 +270,7 @@ target = "aarch64-unknown-none-softfloat"
 smp = 1
 
 [qemu]
-qemu_config = "os/StarryOS/starryos/.qemu-aarch64.toml"
+qemu_config = "platforms/examples/axplat-dyn/starryos/.qemu-aarch64.toml"
 
 [uboot]
 uboot_config = "configs/uboot-aarch64.toml"

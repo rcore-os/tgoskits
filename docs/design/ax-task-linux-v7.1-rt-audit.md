@@ -4980,7 +4980,7 @@ collect_futex_wakes (0xffffffff800171e0)
 该 Linux 语义差异，避免为 RT/Fair 做一次无意义的 detached `Box` ownership 往返。x86 的
 `cpu_local::current_cpu_index()`（`components/cpu-local/src/register/x86_64.rs`）通过 GS
 标量读取 CPU index，`ArceOsTaskRuntime::current_cpu_id()`（
-`os/arceos/modules/axruntime/src/task/runtime_impl.rs`）不再构造 `CpuPin` 快照。
+`components/ax-runtime/src/task/runtime_impl.rs`）不再构造 `CpuPin` 快照。
 
 同一 `q35,accel=tcg,-cpu max,-smp 2,-m 512M` 配置下，release ELF
 `target/x86_64-unknown-none/release/starryos` 的 SHA-256 为
@@ -5075,7 +5075,7 @@ Linux 的 `hrtimer_interrupt()` 只在当前 IRQ 确实把物理 comparator 留�
 当前实现此前在 `finish_scheduler_cpu_transaction()` 和
 `context_preempt_exit_irq_return()` 中无条件进入 `LocalClockEvent` 的独占 per-CPU 访问，
 即使 phase 不是 `Deferred` 也要走一次 accessor。现在由
-`os/arceos/modules/axruntime/src/clock_event_runtime.rs` 的
+`components/ax-runtime/src/clock_event_runtime.rs` 的
 `DEFERRED_REARM_PENDING` 保存同一 CPU 的 deferred edge：`ClockEventFiringTransaction::finish`
 和 `finish_early` 发布该位，scheduler/IRQ-return 尾部先以原子读取判断，只有命中时才获取
 clockevent 独占状态并清除该位。phase 状态机、IRQ 关闭范围、物理 rearm 顺序和 stale-edge

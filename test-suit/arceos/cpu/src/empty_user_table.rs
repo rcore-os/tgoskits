@@ -1,6 +1,6 @@
 //! An empty user page table, installed for as long as the guard lives.
 
-use std::os::arceos::{modules::ax_hal, sync::IrqSaveGuard};
+use std::os::arceos::sync::IrqSaveGuard;
 
 /// Empty user page table installed on the current CPU.
 ///
@@ -11,12 +11,12 @@ use std::os::arceos::{modules::ax_hal, sync::IrqSaveGuard};
 pub struct EmptyUserTable {
     saved_root: u64,
     _irq: IrqSaveGuard,
-    _table: ax_hal::paging::PageTable,
+    _table: ax_mm::paging::PageTable,
 }
 
 impl EmptyUserTable {
     pub fn install() -> Self {
-        let table = ax_hal::paging::PageTable::new(ax_hal::paging::PagingAllocator).unwrap();
+        let table = ax_mm::paging::PageTable::new(ax_mm::paging::PagingAllocator).unwrap();
         let irq = IrqSaveGuard::new();
         let mut saved_root = 0;
         // SAFETY: this CPU retains its complete TTBR0 value, including ASID, in

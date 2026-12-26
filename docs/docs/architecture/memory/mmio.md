@@ -112,7 +112,7 @@ flowchart TD
 
 ## 4. 地址空间映射
 
-`ax-mm::iomap()` 是 ArceOS 的实际地址空间入口。它先检查零长度与地址加法溢出，再让 `ax_hal::mem::prepare_iomap()` 决定使用平台已有映射还是进入通用页表路径。
+`ax-mm::iomap()` 是 ArceOS 的实际地址空间入口。它先检查零长度与地址加法溢出，再让 `ax_plat::mem::prepare_iomap()` 决定使用平台已有映射还是进入通用页表路径。
 
 ### 4.1 平台决策
 
@@ -253,8 +253,8 @@ Base Address Register（基址寄存器，BAR）只描述设备窗口的位置�
 | `memory/mmio-api/src/lib.rs` | 全局能力初始化、`MmioRaw` 安全契约、易失性访问和 `Mmio::drop()` |
 | `components/axklib/src/mmio.rs` | 零长度检查、错误转换和 `KlibMmio` 适配 |
 | `components/axklib/src/lib.rs` | `Klib::mem_iomap()` 能力边界 |
-| `os/arceos/modules/axruntime/src/klib.rs` | 分页能力检查与 `ax_mm::iomap()` 接线 |
-| `os/arceos/modules/axmm/src/lib.rs` | 平台决策、受检地址计算、页对齐和设备属性 |
+| `components/ax-runtime/src/klib.rs` | 分页能力检查与 `ax_mm::iomap()` 接线 |
+| `memory/ax-mm/src/lib.rs` | 平台决策、受检地址计算、页对齐和设备属性 |
 | `platforms/somehal/src/setup.rs` | 动态平台 `KernelOp` 注册顺序 |
 | `platforms/somehal/src/common.rs` | 启动阶段物理地址规范化和裸映射 |
 | `drivers/ax-driver/src/pci/msi.rs` | Message Signaled Interrupts Extension（消息信号中断扩展，MSI-X）表映射所有权 |

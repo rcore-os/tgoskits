@@ -41,7 +41,7 @@ sidebar_label: "锁与并发"
 | `Mutex<AddrSpace>` | Starry `kernel/src/mm/aspace` | 单个 MM 的短期 mutation serialization | 生命周期由 `MmHandle`/`MmPin`/`ActivationLease` 表达；锁不代表 CPU root 已失活 |
 | VM 控制任务拥有值，发布与访问状态使用 `std::sync::Mutex` | `axvm/src/control/mod.rs`、`guest_memory.rs` | 生命周期资源、翻译根更新和访问租约 | 在任务上下文准备新根；全部 owner 静默、访问结束和翻译失效确认后才退休旧资源 |
 | `PageObject::mapping_graph` | Starry `kernel/src/mm/aspace/objects.rs` | `MappingSlot`、rmap 与 mapping reference 的同一次变更 | 不在 graph lock 内发布 VMA、发 TLB IPI 或执行文件 I/O |
-| `ResidentWatermark` | `os/StarryOS/kernel/src/mm/aspace/accounting.rs` | 已发布 `MappingSlot` 派生出的历史 RSS 峰值 | 不保存当前 RSS 或按 VA charge map |
+| `ResidentWatermark` | `kernels/starryos/kernel/src/mm/aspace/accounting.rs` | 已发布 `MappingSlot` 派生出的历史 RSS 峰值 | 不保存当前 RSS 或按 VA charge map |
 | `AtomicU64/AtomicI64` | Starry kernel mm stat/accounting | VSS、commit 与历史统计 | 当前 RSS 从 slot graph 派生；当前 `/proc/meminfo` 的 `Committed_AS` 固定展示 0 |
 
 表中的同步对象保护不同层级状态，不能组成一个长期持有的全局锁链。尤其是 allocator、地址空间和文件 backend 之间需要在资源准备与状态提交阶段缩短临界区。
@@ -159,7 +159,7 @@ sequenceDiagram
 7. 全部确认后退休 receipt，才允许释放旧 owner 或复用 frame。
 ```
 
-四架构的 `TableMeta::flush()` 都只处理本 CPU。多 CPU consumer 解除共享内核映射时必须使用 `ax_hal::cache::flush_tlb_range_all_cpus()` 一类的软件 shootdown（基于 `axipi` 的 ready 状态机）。AArch64 发起 CPU 在发送任何 IPI 前执行 `dsb ishst` 发布 PTE 写入，目标 CPU 再执行 `dsb nshst → TLBI → dsb nsh → isb`；仅在远端 CPU 上补屏障不能排序发起 CPU 的写入。缺少有效 shootdown 或写入发布边时，确认返回也不能作为 frame/VA 回收依据。
+四架构的 `TableMeta::flush()` 都只处理本 CPU。多 CPU consumer 解除共享内核映射时必须使用 `ax_mm::cache::flush_tlb_range_all_cpus()` 一类的软件 shootdown（基于 `axipi` 的 ready 状态机）。AArch64 发起 CPU 在发送任何 IPI 前执行 `dsb ishst` 发布 PTE 写入，目标 CPU 再执行 `dsb nshst → TLBI → dsb nsh → isb`；仅在远端 CPU 上补屏障不能排序发起 CPU 的写入。缺少有效 shootdown 或写入发布边时，确认返回也不能作为 frame/VA 回收依据。
 
 ## 5. StarryOS 并发
 

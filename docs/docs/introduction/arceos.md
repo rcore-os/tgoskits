@@ -9,7 +9,7 @@ ArceOS 是一个模块化 Unikernel。应用与所需内核组件链接成一个
 
 ## 1. 系统组成
 
-ArceOS 的运行时、系统 API 和应用库分别由 `os/arceos/modules/`、`os/arceos/api/` 和 `os/arceos/ulib/` 维护。应用通过 `ax-std` 或 `ax-libc` 接入这些接口，根据 Cargo feature 选择所需能力。
+ArceOS 的运行时、系统 API 和应用库分别由 `kernels/arceos/modules/`、`kernels/arceos/api/` 和 `kernels/arceos/ulib/` 维护。应用通过 `ax-std` 或 `ax-libc` 接入这些接口，根据 Cargo feature 选择所需能力。
 
 ### 1.1 应用与系统接口
 
@@ -31,7 +31,7 @@ flowchart TD
 
 ## 2. 架构与平台
 
-`scripts/axbuild/src/arceos/config/presets/` 提供目标和默认应用选择，`os/arceos/configs/qemu/` 中的 TOML 决定模拟器参数、启动方式和运行设备。更换应用时可以用 `--package` 指定同一平台上的其他包。
+`scripts/axbuild/src/arceos/config/presets/` 提供目标和默认应用选择，`platforms/examples/axplat-dyn/arceos/configs/qemu/` 中的 TOML 决定模拟器参数、启动方式和运行设备。更换应用时可以用 `--package` 指定同一平台上的其他包。
 
 ### 2.1 QEMU
 
@@ -55,4 +55,4 @@ cargo xtask arceos qemu
 
 ### 2.2 实体板卡
 
-`cargo xtask arceos test board --list` 列出从 `test-suit/arceos/` 下各测试分组发现的用例。OrangePi 5 Plus 通过 `board-orangepi-5-plus/suite.toml` 声明内核态和用户态 PMU 测试批次，龙芯 3A6000 LL 则在 `board-loongson-3a6000-ll/http-boot/` 中以板卡配置验证 `axloader` 加载 ArceOS。常规板卡预设由 `config ls` 列出，运行配置位于 `os/arceos/configs/`。 [ArceOS 测试](../build/arceos/test.md)
+`cargo xtask arceos test board --list` 列出从 `test-suit/arceos/` 下各测试分组发现的用例。OrangePi 5 Plus 通过 `board-orangepi-5-plus/suite.toml` 声明内核态和用户态 PMU 测试批次，龙芯 3A6000 LL 则在 `board-loongson-3a6000-ll/http-boot/` 中以板卡配置验证 `axloader` 加载 ArceOS。常规板卡预设由 `config ls` 列出，运行配置位于 `platforms/examples/axplat-dyn/arceos/configs/`。 [ArceOS 测试](../build/arceos/test.md)

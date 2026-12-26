@@ -1,7 +1,7 @@
 // bugfix-recvmmsg-netlink-packet: sys_recvmmsg accepts netlink and AF_PACKET
 // descriptors.
 //
-// Regression for os/StarryOS/kernel/src/syscall/net/io.rs. The old
+// Regression for kernels/starryos/kernel/src/syscall/net/io.rs. The old
 // Socket::from_fd pre-check rejected the two protocol families with
 // ENOTSOCK even though recvmsg handles them, while Linux do_recvmmsg only
 // looks the descriptor up (net/socket.c:2992) and lets each family's

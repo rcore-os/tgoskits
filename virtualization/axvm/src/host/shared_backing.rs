@@ -3,15 +3,13 @@
 use core::{mem::ManuallyDrop, num::NonZeroUsize};
 use std::{format, sync::Arc};
 
-use ax_api::modules::{
-    ax_alloc::{PageRequest, UsageKind},
-    ax_mm::{MmError, SharedBuffer},
-    dma_api::CpuMemoryType,
-};
+use ax_alloc::{PageRequest, UsageKind};
 use ax_memory_addr::PAGE_SIZE_4K;
+use ax_mm::{MmError, SharedBuffer};
 use axdevice::{
     IvshmemError, SharedMemory, SharedMemoryProvider, SharedMemoryRequest, SharedMemoryType,
 };
+use dma_api::CpuMemoryType;
 
 struct PlatformSharedMemoryProvider;
 
@@ -69,7 +67,7 @@ unsafe impl SharedMemoryProvider for PlatformSharedMemoryProvider {
     }
 }
 
-fn retirement_error(error: ax_api::modules::ax_mm::MmError) -> IvshmemError {
+fn retirement_error(error: ax_mm::MmError) -> IvshmemError {
     IvshmemError::InvalidBacking {
         detail: format!("ivshmem retirement failed: {error}"),
     }

@@ -9,6 +9,10 @@ extern crate self as ax_percpu;
 
 mod alignment;
 mod area;
+mod cpu;
+mod execution;
+pub use cpu::*;
+pub use execution::*;
 mod descriptor;
 mod error;
 #[cfg(feature = "host-test")]

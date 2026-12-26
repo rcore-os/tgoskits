@@ -6,7 +6,7 @@ publish = false
 
 [features]
 default = []
-ax-std = ["dep:ax-hal", "dep:ax-runtime", "dep:ax-std"]
+ax-std = ["dep:ax-irq", "dep:ax-time", "dep:ax-runtime", "dep:ax-std"]
 usb-msc = [
     "ax-std",
     "dep:ax-driver",
@@ -20,20 +20,17 @@ usb-msc = [
     "axplat-dyn/thead-mae",
 ]
 
-axtest = ["usb-msc"]
+axtest = ["usb-msc", "dep:arceos", "axplat-dyn/tls"]
 arceos = ["usb-msc", "ax-std/arceos"]
-
-[[bin]]
-name = "arceos-axtest-sg2002-usb-msc"
-path = "src/main.rs"
-required-features = ["arceos"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(axtest)'] }
 
 [dependencies]
+arceos = {workspace = true, features = ["std-compat"], optional = true}
+ax-irq = { workspace = true, optional = true }
+ax-time = { workspace = true, optional = true }
 ax-driver = { workspace = true, optional = true }
-ax-hal = { workspace = true, optional = true }
 ax-runtime = { workspace = true, optional = true }
 ax-std = { workspace = true, optional = true, features = ["default"] }
 axplat-dyn = { workspace = true, optional = true }

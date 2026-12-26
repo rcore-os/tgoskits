@@ -9,10 +9,10 @@ board-cpu-tests = ["task-runtime", "dep:cpu-tests"]
 default = []
 # Every kernel test reaches ax-std through this feature, so it owns the ArceOS
 # baseline instead of relying on axbuild to add it for the selected test case.
-ax-std = ["dep:ax-cpu", "dep:ax-driver", "dep:ax-hal", "dep:ax-std", "ax-std/arceos"]
-efi = ["ax-std", "ax-std/efi"]
+ax-std = ["dep:arceos", "dep:ax-runtime", "dep:axplat-dyn", "dep:ax-cpu", "dep:ax-driver", "dep:ax-percpu", "dep:ax-plat", "dep:ax-time", "dep:ax-std", "ax-std/arceos"]
+efi = ["ax-std", "ax-std/efi", "axplat-dyn/efi"]
 memtest = ["ax-std", "ax-std/alloc"]
-mem-stage1-transition = ["task-runtime", "ax-std/alloc", "ax-std/ipi", "ax-std/paging"]
+mem-stage1-transition = ["dep:ax-mm", "task-runtime", "ax-std/alloc", "ax-std/ipi", "ax-std/paging"]
 task-runtime = ["ax-std"]
 cpu-capacity = ["task-runtime"]
 serial-rx = ["task-runtime", "dep:ax-runtime", "ax-runtime/fault-injection", "ax-runtime/lockdep"]
@@ -24,7 +24,7 @@ task-fair-idle-pull = ["task-runtime", "ax-std/alloc"]
 task-fair-wake-idle-sibling = ["task-runtime"]
 task-wait-queue = ["dep:ax-task", "task-runtime", "dep:ax-runtime", "ax-runtime/fault-injection", "ax-std/tls"]
 task-wait-queue-remote-wake = ["dep:ax-task", "ax-task/fault-injection", "task-runtime", "ax-std/ipi"]
-task-ipi = ["task-runtime", "ax-std/alloc", "ax-std/ipi", "dep:ax-ipi", "ax-ipi/fault-injection"]
+task-ipi = ["task-runtime", "ax-std/alloc", "ax-std/ipi", "ax-irq/ipi", "ax-irq/fault-injection"]
 task-irq = ["task-runtime"]
 task-kernel-timer = ["task-runtime"]
 task-nohz-full = ["task-runtime", "ax-std/ipi"]
@@ -41,7 +41,7 @@ task-stack-guard-page = ["task-runtime", "ax-std/paging"]
 task-mutex = ["task-runtime", "ax-std/alloc", "dep:libc"]
 net-http = ["ax-std", "ax-driver/virtio-net", "ax-std/net", "dep:libc"]
 # Owns the Unix namespace provider; run separately from the filesystem suite.
-net-unix-path = ["task-runtime", "ax-driver/virtio-net", "ax-std/net"]
+net-unix-path = ["dep:ax-net", "task-runtime", "ax-driver/virtio-net", "ax-std/net"]
 # Owns raw block controllers; must run outside the filesystem-enabled general kernel.
 virtio-block-lifecycle = [
     "dep:ax-runtime",
@@ -117,6 +117,12 @@ lockdep-detect = [
 ]
 
 [dependencies]
+ax-net = {workspace = true, optional = true}
+arceos = { workspace = true, optional = true, features = ["std-compat", "smp"] }
+axplat-dyn = { workspace = true, optional = true, features = ["tls", "smp", "fp-simd"] }
+ax-percpu = { workspace = true, optional = true }
+ax-plat = { workspace = true, optional = true }
+ax-time = { workspace = true, optional = true }
 ax-lock-api = { workspace = true, optional = true }
 cpu-tests = { package = "arceos-cpu-tests", path = "../cpu", optional = true }
 ax-alloc = { workspace = true, optional = true }
@@ -135,8 +141,7 @@ ax-driver = { workspace = true, optional = true }
 ax-graphics = { workspace = true, optional = true }
 ax-fs-ng = { workspace = true, optional = true }
 ax-block = { workspace = true, optional = true, features = ["cache"] }
-ax-hal = { workspace = true, optional = true }
-ax-ipi = { workspace = true, optional = true }
+ax-irq.workspace = true
 ax-memory-addr.workspace = true
 ax-std = { workspace = true, optional = true, features = ["default"] }
 axbacktrace = { workspace = true, optional = true }

@@ -29,7 +29,7 @@ Axvisor 命令在固定 hypervisor package 上叠加 VM 描述选择；Build Con
 host 构建配方、QEMU 配置与 guest VM 配置分别维护，使 target 能力、host 启动和 guest 引导协议可独立演进。`axvisor/config/presets/` 的静态 registry 替代旧 board 文件扫描，`ConfigSource` 记录来源而不是伪造文件路径。
 
 ```text
-os/axvisor/configs/
+platforms/examples/axplat-dyn/axvisor/configs/
 ├── qemu/                  # host QEMU boot contract
 │   └── qemu-x86_64.toml
 └── vms/                   # guest VM 描述，按 qemu/或具体板卡组织
@@ -43,7 +43,7 @@ Axvisor board Build Config 的额外字段为：
 ```toml
 target = "x86_64-unknown-none"
 features = ["ax-driver/nvme"]
-vm_configs = ["os/axvisor/configs/vms/qemu/x86_64/linux-smp1.toml"]
+vm_configs = ["platforms/examples/axplat-dyn/axvisor/configs/vms/qemu/x86_64/linux-smp1.toml"]
 ```
 
 ### 2.2 VM 选择
@@ -83,7 +83,7 @@ tmp/axbuild/config/axvisor/build-<target>.toml
 ```bash
 # 默认 aarch64，指定 QEMU guest 描述
 cargo xtask axvisor qemu \
-  --vmconfigs os/axvisor/configs/vms/qemu/aarch64/linux-smp1.toml
+  --vmconfigs platforms/examples/axplat-dyn/axvisor/configs/vms/qemu/aarch64/linux-smp1.toml
 
 # x86 VMX 和 SVM smoke 验证宿主 NVMe 与双 VM 磁盘隔离
 cargo xtask axvisor test qemu --arch x86_64 --test-case qemu/x86_64/vmx/smoke

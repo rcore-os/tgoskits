@@ -31,7 +31,6 @@ pub(super) const AXSTD_STD_PACKAGE: &str = "ax-std";
 pub(super) const AXSTD_STD_DEFAULT_FEATURE: &str = "default";
 pub(super) const AXSTD_STD_CLIPPY_FEATURES: &str = "std-compat,fs,net";
 pub(super) const AXSTD_STD_CLIPPY_TARGET: &str = "x86_64-unknown-none";
-pub(super) const AX_HAL_PACKAGE: &str = "ax-hal";
 
 pub(crate) fn run_workspace_clippy_command(args: &crate::ClippyArgs) -> anyhow::Result<()> {
     validate_clippy_args(args)?;

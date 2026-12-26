@@ -119,11 +119,11 @@ gdb -q /abs/path/starryos \
 
 | 阶段 | 当前定义与调用点 | 观测边界 |
 | --- | --- | --- |
-| futex 选择 | `os/StarryOS/kernel/src/syscall/sync/futex.rs` 的 `sys_futex`；`os/StarryOS/kernel/src/task/futex.rs` 的 `ResolvedFutex::wake`、`collect_futex_wakes`、`wake_batch` | bucket 锁下选择 waiter，释放锁后提交唤醒批次 |
+| futex 选择 | `kernels/starryos/kernel/src/syscall/sync/futex.rs` 的 `sys_futex`；`kernels/starryos/kernel/src/task/futex.rs` 的 `ResolvedFutex::wake`、`collect_futex_wakes`、`wake_batch` | bucket 锁下选择 waiter，释放锁后提交唤醒批次 |
 | 普通线程唤醒 | `components/ax-task/src/thread/handle/wake_batch.rs` 的 `ThreadWakeBatch::wake_all`；`thread/handle/mod.rs` 的 `ThreadWakeHandle::wake`；`runtime/context.rs` 的 `wake_thread_from_current_cpu` | 包装函数可能内联；只有源码命中时不能宣称断点可用 |
 | 调度唤醒事务 | `components/ax-task/src/sched/system/task_system/dispatch/wake/request.rs` 的 `TaskSystem::wake_thread_from_current_cpu`、`wake_thread_source`；同目录 `activation.rs` 的 `activate_waking_thread_locked` | 确认实际走入激活分支；已有通知或仍在运行的任务不一定立即入队或切换 |
 | 执行切换 | `components/ax-task/src/runtime/switch/dispatch.rs` 的 `execute_switch_plan` | 消费已提交的切换计划，继续到切换完成阶段；不是每次唤醒都会经过此点 |
-| 用户返回 | `os/StarryOS/kernel/src/syscall/mod.rs` 的 `handle_syscall`；`os/arceos/modules/axruntime/src/thread/user_entry.rs` 的 `UserExecutionContext::enter`；`guard/mod.rs` 的 `prepare_user_return` | `enter` 先准备用户返回，再消费私有 `PreparedUserEntry`；按当前调用链定位验证边界 |
+| 用户返回 | `kernels/starryos/kernel/src/syscall/mod.rs` 的 `handle_syscall`；`components/ax-runtime/src/thread/user_entry.rs` 的 `UserExecutionContext::enter`；`guard/mod.rs` 的 `prepare_user_return` | `enter` 先准备用户返回，再消费私有 `PreparedUserEntry`；按当前调用链定位验证边界 |
 
 下面给出完整名称候选。先与本轮 `nm -C`/`info functions` 输出逐字核对，只设置已确认存在的断点；优化后缺少某个包装符号时，改查它的实际调用者或对应指令，不用近似同名函数替代。
 

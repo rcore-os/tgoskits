@@ -1,17 +1,18 @@
 use std::{thread, vec::Vec};
 
+use ax_percpu::this_cpu_id;
+use ax_plat::cpu::cpu_capacity;
 use ax_std::os::arceos::{
     api::task::{AxCpuMask, ax_set_current_affinity},
-    modules::ax_hal::{percpu::this_cpu_id, topology::cpu_capacity},
     task::sched::cpu_topology_len,
 };
 
 pub fn run() -> crate::TestResult {
     let cpu_num = cpu_topology_len().expect("runtime topology must be published");
-    let runtime_capacity = ax_std::os::arceos::modules::ax_runtime::CPU_CAPACITY;
+    let runtime_capacity = ax_runtime::CPU_CAPACITY;
     assert_eq!(
         cpu_num,
-        ax_std::os::arceos::modules::ax_hal::cpu_num(),
+        ax_percpu::cpu_num(),
         "runtime topology and HAL CPU count differ"
     );
     assert!(

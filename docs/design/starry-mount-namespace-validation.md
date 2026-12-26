@@ -240,7 +240,7 @@ KVM用例统一使用 `cargo xtask starry test qemu --arch x86_64 -c qemu/system
 | `detaching_releases_propagation_owners_after_topology_unlock` | 传播关系临时引用在拓扑解锁后释放 |
 | `detached_file_mount_propagates_only_after_all_targets_are_validated` | 所有目标验证通过后才传播文件挂载 |
 
-表中六项均位于 `fs/axfs-ng-vfs`。`os/StarryOS/kernel/src/pseudofs/dev/loop.rs` 中的 `prepared_loop_stack_retains_real_opens_and_revokes_old_snapshots` 另行检查叠加 loop 的实际打开引用、只读状态传播和旧快照撤销。
+表中六项均位于 `fs/axfs-ng-vfs`。`kernels/starryos/kernel/src/pseudofs/dev/loop.rs` 中的 `prepared_loop_stack_retains_real_opens_and_revokes_old_snapshots` 另行检查叠加 loop 的实际打开引用、只读状态传播和旧快照撤销。
 
 ### 3.3 仍未覆盖的行为
 

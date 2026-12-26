@@ -5,7 +5,7 @@ function layoutCatalog(entries) {
   const margin = 36;
   const groupWidth = (width - margin * 2 - gap * 2) / 3;
   const rows = [
-    ['os/arceos', 'os/StarryOS', 'os/axvisor'],
+    ['kernels/arceos', 'kernels/starryos', 'kernels/axvisor'],
     ['components', 'memory', 'virtualization'],
     ['drivers'],
     ['fs', 'net', 'platforms'],

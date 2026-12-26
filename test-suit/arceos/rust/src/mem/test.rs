@@ -16,12 +16,11 @@ use std::{
     vec::Vec,
 };
 
+use ax_percpu::this_cpu_id;
 #[cfg(target_arch = "loongarch64")]
-use ax_std::os::arceos::api::modules::ax_hal::mem::{phys_to_virt, virtual_address_space};
-use ax_std::os::arceos::{
-    api::task::{AxCpuMask, ax_set_current_affinity},
-    modules::ax_hal::percpu::this_cpu_id,
-};
+use ax_plat::mem::phys_to_virt;
+use ax_plat::mem::virtual_address_space;
+use ax_std::os::arceos::api::task::{AxCpuMask, ax_set_current_affinity};
 
 const SLAB_LAYOUT_CASES: [LayoutCase; 9] = [
     LayoutCase::new(1, 1),

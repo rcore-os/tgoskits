@@ -126,7 +126,7 @@ pub fn run() {
                 drop(stream);
                 drop(listener);
                 drop(server);
-                ax_std::os::arceos::api::modules::ax_hal::power::system_reset();
+                ax_plat::power::system_reset();
             }
             Ok(Action::Boot {
                 execution,
@@ -189,7 +189,7 @@ fn report_memory_image() {
         image.start,
         image.len
     );
-    let output = ax_std::os::arceos::api::modules::ax_runtime::console::output()
+    let output = ax_runtime::console::output()
         .unwrap_or_else(|error| panic!("loader memory console unavailable: {error}"));
     output
         .write_text_all(record.as_bytes())
@@ -927,9 +927,9 @@ fn load_loong_execution(job: &BootJob) -> Result<BootExecution, DeviceOperationE
 }
 
 fn active_serial_parameters() -> Option<SerialParameters> {
-    let runtime = std::os::arceos::modules::ax_runtime::serial::runtimes()
+    let runtime = ax_runtime::serial::runtimes()
         .iter()
-        .find(|runtime| std::os::arceos::modules::ax_runtime::console::is_active(runtime))?;
+        .find(|runtime| ax_runtime::console::is_active(runtime))?;
     let baud_rate = runtime
         .startup_baudrate()
         .map_or(runtime.info().initial_baudrate, core::num::NonZeroU32::get);

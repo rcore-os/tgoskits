@@ -84,7 +84,7 @@ QEMU 的目标架构不等于 runner 的宿主架构。例如 AArch64 测试可�
 ArceOS 的四个架构聚合检查使用 QCS。AxVisor 的 AArch64 检查覆盖常规启动、客户机设备与 axtest，HTTP 检查连同 `ivshmem-mesh` 和 `ivshmem-mix` 运行，另一个 RISC-V 检查覆盖 smoke、IPI 与 panic 模式。`static.toml` 中 formatting/publish 预检与 Axvisor 控制面分层检查使用 QCS，sync-lint 走托管 base 环境。
 
 Starry 的四个架构 QEMU 套件使用托管 base 环境，并在普通 QEMU 套件后追加
-`starry-kernel` 的 `ktest`。AArch64 的 ktest 显式使用普通 QEMU build TOML，因此带有
+`starryos` 的 `ktest`。AArch64 的 ktest 显式使用普通 QEMU build TOML，因此带有
 RGA 与 kernel-TLS 配置，不会退回默认无 RGA 的 kernel 构建。不能因为它们运行内核就推断
 必须申请自托管 runner。
 

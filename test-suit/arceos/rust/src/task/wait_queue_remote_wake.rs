@@ -7,12 +7,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ax_percpu::this_cpu_id;
 use ax_std::os::arceos::{
     api::{
         task as api,
         task::{AxCpuMask, AxWaitQueueHandle, ax_set_current_affinity},
     },
-    modules::ax_hal::percpu::this_cpu_id,
     task::{
         sched::{CpuId, CpuSet, FairMode, Nice, RtPriority, SchedulePolicy},
         thread::{

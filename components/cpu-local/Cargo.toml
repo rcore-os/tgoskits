@@ -14,19 +14,20 @@ license.workspace = true
 # retain Linux current semantics; TP-aliased backends publish current through
 # the CPU runtime anchor while TP carries the TLS base, and their HAL adapter
 # excludes local IRQs across each unpinned current/preemption operation.
-tls = ["ax-cpu/tls"]
+tls = []
 
 # Select userspace register ownership, overriding `tls` when both are enabled.
 # User-space TLS itself is managed by the architecture user-context APIs.
-uspace = ["ax-cpu/uspace"]
+uspace = []
 
 # Use a thread-local register model for host-side tests.
 host-test = []
 
-# Record per-CPU pin construction for scheduler qperf diagnostics.
+# Select the processor backend's CPU-owned preemption capability.
+cpu-owned-preemption = []
 
 [dependencies]
-ax-cpu.workspace = true
+ax-plat.workspace = true
 thiserror.workspace = true
 
 [package.metadata.docs.rs]

@@ -48,7 +48,7 @@ impl ControlPages {
         // block start the allocator reports.
         for offset in (0..count * 4096).step_by(4096) {
             assert_eq!(
-                ax_hal::mem::virt_to_phys(segment.virtual_start + offset),
+                ax_plat::mem::virt_to_phys(segment.virtual_start + offset),
                 physical + offset
             );
         }

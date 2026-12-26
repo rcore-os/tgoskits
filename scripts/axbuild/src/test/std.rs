@@ -24,12 +24,6 @@ struct PackageFeatureProfile {
     features: &'static [&'static str],
 }
 
-const AX_HAL_FEATURE_PROFILES: &[PackageFeatureProfile] = &[PackageFeatureProfile {
-    name: "host-test",
-    no_default_features: false,
-    features: &["host-test"],
-}];
-
 const AX_DRIVER_FEATURE_PROFILES: &[PackageFeatureProfile] = &[
     PackageFeatureProfile {
         name: "host-test+rtc+serial+starfive-jh7110-dwmmc",
@@ -450,7 +444,6 @@ fn package_feature_profiles(package: &str) -> Option<&'static [PackageFeaturePro
         | "scope-local"
         | "ax-sync"
         | "ax-input"
-        | "ax-ipi"
         | "ax-log"
         | "ax-task"
         | "ax-runtime"
@@ -467,7 +460,12 @@ fn package_feature_profiles(package: &str) -> Option<&'static [PackageFeaturePro
         "axfs-backends" => Some(AXFS_BACKEND_FEATURE_PROFILES),
         "ax-block" => Some(AX_BLOCK_FEATURE_PROFILES),
         "ax-io" | "axbacktrace" => Some(ALLOC_FEATURE_PROFILES),
-        "ax-hal" => Some(AX_HAL_FEATURE_PROFILES),
+        "ax-irq" => Some(&[PackageFeatureProfile {
+            name: "host-test",
+            no_default_features: false,
+            features: &["host-test", "ipi"],
+        }]),
+        "ax-plat" | "ax-time" => Some(HOST_TEST_FEATURE_PROFILES),
         "ax-driver" => Some(AX_DRIVER_FEATURE_PROFILES),
         "nvme-driver" => Some(NVME_FEATURE_PROFILES),
         "crab-usb" => Some(CRAB_USB_FEATURE_PROFILES),
@@ -564,7 +562,7 @@ mod tests {
     use super::*;
 
     fn known_packages() -> HashSet<String> {
-        HashSet::from(["ax-api".to_string(), "ax-hal".to_string()])
+        HashSet::from(["ax-api".to_string(), "ax-plat".to_string()])
     }
 
     struct FakeCargoRunner {
@@ -614,14 +612,16 @@ mod tests {
     #[test]
     fn parses_valid_std_csv() {
         let packages =
-            parse_std_crates_csv("package\nax-api\nax-hal\n", &known_packages()).unwrap();
+            parse_std_crates_csv("package\nax-api\nax-plat\n", &known_packages()).unwrap();
 
-        assert_eq!(packages, vec!["ax-api".to_string(), "ax-hal".to_string()]);
+        assert_eq!(packages, vec!["ax-api".to_string(), "ax-plat".to_string()]);
     }
 
     #[test]
     fn incremental_selection_keeps_affected_whitelist_order() {
-        let packages = ["ax-api", "ax-hal", "ax-task"].map(str::to_string).to_vec();
+        let packages = ["ax-api", "ax-plat", "ax-task"]
+            .map(str::to_string)
+            .to_vec();
         let selection = IncrementalPackageSelection::Packages {
             changed: vec!["ax-task".to_string()],
             affected: vec!["ax-task".to_string(), "ax-api".to_string()],

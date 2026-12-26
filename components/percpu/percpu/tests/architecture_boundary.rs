@@ -22,7 +22,7 @@ fn architecture_register_code_is_owned_by_cpu_local() {
 
     let manifest = read(&percpu_dir.join("Cargo.toml"));
     assert!(manifest.contains("cpu-local"));
-    for forbidden_dependency in ["ax-task", "ax-runtime", "ax-hal"] {
+    for forbidden_dependency in ["ax-task", "ax-runtime", "axplat-dyn", "ax-cpu"] {
         assert!(
             !manifest.contains(forbidden_dependency),
             "ax-percpu must not depend on {forbidden_dependency}"

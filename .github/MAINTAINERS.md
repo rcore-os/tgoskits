@@ -13,11 +13,11 @@ Field meanings:
 
 M: @ZR233
 R: @ZR233
-F: os/arceos/
-F: os/axvisor/
+F: kernels/arceos/
+F: kernels/axvisor/
 F: virtualization/axvm/
 F: drivers/
-F: components/axcpu/
+F: components/ax-cpu/
 K: `arceos`, `axvisor`, VM, guest boot, driver, VirtIO, PCI, MMIO, DMA, IRQ, USB, camera, robot, platform, boot, SMP, trap/context, architecture, aarch64, loongarch
 
 ## CI, Tests, Rootfs, And Repository Workflow
@@ -35,7 +35,7 @@ K: CI, tests, `test-suit`, QEMU runner, rootfs, distro, `axbuild`, repo maintena
 
 M: @Josen-B
 R: @Josen-B
-F: components/axcpu/src/arch/x86_64/virtualization/
+F: components/ax-cpu/src/arch/x86_64/virtualization/
 F: virtualization/axvm/src/arch/x86_64/
 F: virtualization/x86_vlapic/
 F: fs/
@@ -54,9 +54,9 @@ F: drivers/blk/dwmmc-host/
 F: drivers/blk/cv181x-sdhci/
 F: drivers/blk/starfive-jh7110-dwmmc/
 F: drivers/ax-driver/src/block/
-F: os/arceos/api/arceos_posix_api/
-F: os/arceos/ulib/axlibc/
-F: components/axcpu/src/arch/riscv64/
+F: compat/ax-posix-api/
+F: compat/ax-libc/
+F: components/ax-cpu/src/arch/riscv64/
 F: virtualization/axvm/src/arch/riscv64/
 F: virtualization/riscv_vplic/
 F: virtualization/riscv-h/
@@ -69,10 +69,10 @@ K: SD/MMC, SDHCI, DWMMC, `sdmmc`, `k230-sdhci`, `rockchip-sdhci`, `starfive-jh71
 M: @bullhh
 R: @bullhh
 F: memory/
-F: os/arceos/modules/axmm/
-F: os/arceos/modules/axalloc/
+F: memory/ax-mm/
+F: kernels/arceos/modules/axalloc/
 F: virtualization/axaddrspace/
 F: virtualization/axvm/src/layout.rs
-F: components/axcpu/src/arch/x86_64/paging/
+F: components/ax-cpu/src/arch/x86_64/paging/
 F: platforms/
 K: memory management, address space, page table, paging, `ax-mm`, `axaddrspace`, `page-table-generic`, `ax-memory-set`, `ax-memory-addr`, `axalloc`, `AddrSpace`, `KERNEL_ASPACE`, `PageTable`, `PageTableCursor`, `FrameAllocator`, `PagingHandlerImpl`, `MappingFlags`, `MemRegionFlags`, `Backend::Allocation`, `mmap`, `munmap`, `mprotect`, `brk`, user memory, EPT/NPT, Stage-2, nested page table, `NestedPagingConfig`, GPA/GVA

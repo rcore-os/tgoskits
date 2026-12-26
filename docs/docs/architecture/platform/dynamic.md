@@ -28,7 +28,7 @@ dynamic  = true
 | `efi` | ✗ | `somehal/efi` → UEFI 启动路径 |
 | `fp-simd` | ✗ | `ax-cpu/fp-simd`，aarch64/loongarch64 启用 FP/SIMD |
 | `uspace` | ✗ | `somehal/uspace` + 用户态地址空间 |
-| `hv` | ✗ | `somehal/hv`；AArch64 平台交接到 EL2，`ax-hal::KernelMmu` 选择 `ax_cpu::mmu::El2` |
+| `hv` | ✗ | `somehal/hv`；AArch64 平台交接到 EL2，`ax_plat::arch::paging::KernelMmu` 选择 `ax_cpu::mmu::El2` |
 | `thead-mae` | ✗ | T-Head 扩展；`somehal/thead-mae` + `ax-cpu/riscv-thead-mae` |
 
 依赖：`anyhow`、`ax-cpu`、`cpu-local`、`ax-driver`、`ax-lazyinit`、`axklib`（`buddy-slab`）、`ax-plat`、`heapless`、`log`、`ax-memory-addr`、`ax-percpu`、`rdrive`、`someboot`、`somehal`、`thiserror`。
@@ -76,7 +76,7 @@ IRQ 是动态平台的基础契约，不再出现在 feature 表中。四个真�
 | `someboot`（`platforms/someboot`） | 固件入口、UEFI/FDT 获取、重定位、早期页表、BSS、boot stack、SMP 启动准备 |
 | `somehal`（`platforms/somehal`） | 运行时平台事实：内存图、console、timer、IRQ、power、CPU 拓扑；架构后端实现 `PlatOp` |
 | `axplat-dyn` | 将 `somehal` 能力实现为 `ax-plat` 接口；接入 `rdrive` 设备发现；提供链接脚本 |
-| `ax-hal` | 对上提供稳定 HAL facade |
+| `ax-plat` | 定义硬件接口，供内核库重新导出 |
 
 `axplat-dyn` 默认假设更早的架构级 bring-up 已由 `someboot` / `somehal` 完成。它主要完成接口适配和运行时后期初始化，不重新实现最早期的 CPU 模式切换、固件退出和页表建立。
 
@@ -89,24 +89,24 @@ flowchart TD
     Firmware["UEFI / FDT / QEMU"] --> Someboot["someboot early boot"]
     Someboot --> Somehal["somehal runtime facts"]
     Somehal --> AxplatDyn["axplat-dyn InitIf"]
-    AxplatDyn --> AxHal["ax-hal"]
-    AxHal --> Runtime["ax-runtime"]
+    AxplatDyn --> AxPlat["ax-plat"]
+    AxPlat --> Runtime["ax-runtime"]
 ```
 
 ## boot.rs — 入口与 boot stack
 
-`#[somehal::entry(Kernel)]` 在进入主核函数体前构造逐核数据、接收早期控制台并安装平台回调。`platforms/axplat-dyn/src/boot.rs` 按以下顺序完成资源和内存交接，此时本地 IRQ 保持屏蔽。
+平台二进制用 `axplat_dyn::entry!(primary, secondary)` 绑定回调。动态平台构造逐核数据、接收早期控制台并安装平台回调，然后完成主核的资源和内存交接。此时本地中断保持屏蔽。
 
 1. `bind_current_cpu()` 将主核的逐核区安装到 `cpu_local`，供后续平台锁使用。
 2. `somehal::initialize_boot_resources()` 接收启动资源池和 initramfs。
 3. `somehal::mem::complete_boot_takeover()` 在运行时分配器启动前完成内存接管。LoongArch 继承启动在此回收上一镜像的临时内存。
-4. `ax_plat::call_main()` 把主核逻辑编号和 FDT 物理地址交给运行时。没有 FDT 时传 `0`。
+4. 主核回调接收 `ax_plat::boot::PrimaryBoot`，其中包含主核逻辑编号和设备树物理地址。没有设备树时，启动参数为 `0`。
 
-启用 SMP 时，`platforms/somehal/src/lib.rs` 的 `secondary_entry()` 负责次核报到、等待放行、绑定逐核区、切换内核页表并初始化本地 IRQ。`#[somehal::secondary_entry]` 的函数体随后用 `meta.cpu_idx` 调用 `ax_plat::call_secondary_main()`。
+启用对称多处理时，`somehal` 负责次核报到、等待放行、绑定逐核区、切换内核页表并初始化本地中断。次核回调随后接收含逻辑编号的 `ax_plat::boot::SecondaryBoot`。
 
-`Kernel` 实现 `KernelOp` 和 `MmioOp`。`current_cpu_idx()` 通过 `ax_plat::percpu::this_cpu_id()` 读取已绑定的逻辑编号，MMIO 映射由 `axklib::mmio::op()` 提供。
+`Kernel` 实现 `KernelOp` 和 `MmioOp`。`current_cpu_idx()` 通过 `ax_percpu::this_cpu_id()` 读取已绑定的逻辑编号，内存映射输入输出由 `axklib::mmio::op()` 提供。
 
-`boot_stack_bounds(cpu_idx)` 查询 `somehal::smp::cpu_meta(cpu_idx)`，返回 `(stack_top_virt - stack_size, stack_size)`，供 `ax-percpu` 与 stack overflow 检查使用。
+`ax_plat::mem::boot_stack_bounds(cpu_idx)` 查询 `somehal::smp::cpu_meta(cpu_idx)`，返回 `(stack_top_virt - stack_size, stack_size)`，供启动栈边界检查使用。
 
 `bootargs()` 通过 `somehal::bootargs()` 读取已保存的启动参数。
 
@@ -243,7 +243,7 @@ pub fn probe_all_devices() -> Result<(), PlatformProbeError> {
 
 - `INCLUDE "link.x"` 引入 somehal/someboot 提供的脚本。
 - 定义 `boot_stack`、`boot_stack_top`，启动栈保持启动层所有权。
-- runtime 与 HAL 的容量由 `ax-config` 构建 helper 统一校验，实际 CPU 拓扑与 CPU-local 区域仍由固件发现结果决定，见[分层配置契约](https://github.com/rcore-os/tgoskits/blob/dev/docs/design/layered-build-config.md)。
+- 运行时与平台 的容量由 `ax-config` 构建 helper 统一校验，实际 CPU 拓扑与 CPU-local 区域仍由固件发现结果决定，见[分层配置契约](https://github.com/rcore-os/tgoskits/blob/dev/docs/design/layered-build-config.md)。
 - CPU-local 输出节和中性边界符号由 include 的 someboot 脚本统一提供；x86 trap 通过 `__CPU_LOCAL_TSS_OFFSET` 取得相对 CPU-area prefix 的 TSS 偏移。
 
 ## 约束

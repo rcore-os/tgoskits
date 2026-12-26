@@ -287,7 +287,7 @@ fn interactive_presets_and_application_checks_keep_separate_run_configs() {
     fs::create_dir_all(&case).unwrap();
     let original = case.join("qemu-x86_64.toml");
     fs::write(&original, "timeout=30").unwrap();
-    let templates = root.join("os/StarryOS/configs/qemu");
+    let templates = root.join("platforms/examples/axplat-dyn/starryos/configs/qemu");
     fs::create_dir_all(&templates).unwrap();
     let system = templates.join("qemu-x86_64.toml");
     let settings = r#"args=["-nographic"]

@@ -1,7 +1,7 @@
 target = "aarch64-unknown-none-softfloat"
 log = "Warn"
 features = [
-  "ax-runtime/display",
+  "graphics",
   "ax-driver/nvme",
   "ax-driver/virtio-net",
   "ax-driver/virtio-gpu",

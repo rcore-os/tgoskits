@@ -52,3 +52,6 @@ pub extern "C" fn _start() {}
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     loop {}
 }
+
+#[cfg(all(feature = "axtest", axtest))]
+axplat_dyn::entry!(arceos::start_std, arceos::start_secondary);

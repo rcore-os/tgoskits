@@ -32,7 +32,7 @@ sidebar_label: "运行时分配器"
 
 ### 1.1 多区段初始化
 
-`os/arceos/modules/axruntime/src/boot_memory.rs::init_allocator()` 以最大的 `Free` 区间调用 `ax_alloc::global_init()`，其余区间逐个调用 `global_add_memory_compact()`。接线层在注册区段时传入真实 PA；Buddy 的区段排序与 PA 筛选不会把 VA 当物理地址。
+`components/ax-runtime/src/boot_memory.rs::init_allocator()` 以最大的 `Free` 区间调用 `ax_alloc::global_init()`，其余区间逐个调用 `global_add_memory_compact()`。接线层在注册区段时传入真实 PA；Buddy 的区段排序与 PA 筛选不会把 VA 当物理地址。
 
 | 入口 | 使用场景 | 失败条件 |
 | --- | --- | --- |

@@ -24,9 +24,13 @@ axtest = []
 anyhow.workspace = true
 axtest.workspace = true
 ax-driver.workspace = true
-ax-runtime = { workspace = true, features = ["deferred-rootfs"] }
+ax-runtime = { workspace = true, features = ["fs"] }
 ax-std = { workspace = true, features = ["std-compat"] }
 ax-sync = { workspace = true, features = ["sleep"] }
 axvm = { workspace = true, features = ["tls", "host-fs"] }
 axvmconfig.workspace = true
-axvisor = { path = "../../../../../../../os/axvisor", default-features = false }
+axvisor = { path = "../../../../../../../kernels/axvisor", default-features = false }
+
+[dev-dependencies]
+axplat-dyn = {workspace = true, features = ["smp", "hv", "tls"]}
+ax-plat.workspace = true

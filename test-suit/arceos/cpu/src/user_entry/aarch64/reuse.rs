@@ -3,8 +3,7 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::{
     os::arceos::{
-        api::task::{self as task_api, AxWaitQueueHandle},
-        modules::ax_hal,
+        api::{task as task_api, task::AxWaitQueueHandle},
         task::{
             sched::{CpuId, CpuSet, RtPriority, SchedulePolicy},
             thread::ThreadState,
@@ -30,7 +29,7 @@ pub(super) fn run() {
     // Equal-priority FIFO tasks switch directly to each other: an intervening
     // kernel task would clear TTBR0 and hide missing incoming-ASID invalidation.
     super::super::pin_to(0);
-    let mut affinity = CpuSet::empty(ax_hal::cpu_num());
+    let mut affinity = CpuSet::empty(ax_percpu::cpu_num());
     assert!(affinity.insert(CpuId::new(0)));
     let alternation = Arc::new(Alternation {
         turn: AtomicUsize::new(2),
@@ -131,7 +130,7 @@ fn address_space(index: usize, word: usize) -> thread::TaskAddressSpace {
         );
     }
     ax_cpu::cache::flush_icache_all();
-    let mut table = ax_hal::paging::PageTable::new(ax_hal::paging::PagingAllocator).unwrap();
+    let mut table = ax_mm::paging::PageTable::new(ax_mm::paging::PagingAllocator).unwrap();
     for (virtual_address, physical, flags) in [
         (
             CODE,
@@ -150,7 +149,7 @@ fn address_space(index: usize, word: usize) -> thread::TaskAddressSpace {
         ),
     ] {
         table
-            .map(&ax_hal::paging::MapConfig {
+            .map(&ax_mm::paging::MapConfig {
                 vaddr: virtual_address.into(),
                 paddr: physical,
                 size: 4096,
@@ -160,13 +159,13 @@ fn address_space(index: usize, word: usize) -> thread::TaskAddressSpace {
             })
             .unwrap();
     }
-    let installed = ax_hal::context::InstalledAddressSpace::user(
+    let installed = ax_runtime::address_space::InstalledAddressSpace::user(
         100 + index as u64,
         table.root_paddr(),
         1,
         index as u64,
         0,
-        ax_hal::context::InstalledAddressSpaceMode::Tagged,
+        ax_runtime::address_space::InstalledAddressSpaceMode::Tagged,
     )
     .unwrap();
     // SAFETY: all reachable tables and mapped pages move into the runtime owner.

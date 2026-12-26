@@ -124,7 +124,7 @@ fn check_owned_vector_state(bytes: usize) {
     .unwrap();
     assert_eq!(state.vector_register_bytes(), bytes);
     state.initialize_supervisor();
-    state.guest_regs.sepc = ax_hal::mem::virt_to_phys(ax_cpu::VirtAddr::from_usize(
+    state.guest_regs.sepc = ax_plat::mem::virt_to_phys(ax_cpu::VirtAddr::from_usize(
         cpu_test_vector_guest as *const () as usize,
     ))
     .as_usize();
@@ -212,7 +212,7 @@ fn check_vsstage_fence() {
             .expect("a contiguous request is served by one real block")
     };
     let physical =
-        |address| ax_hal::mem::virt_to_phys(ax_cpu::VirtAddr::from_usize(address)).as_usize();
+        |address| ax_plat::mem::virt_to_phys(ax_cpu::VirtAddr::from_usize(address)).as_usize();
     let root = page();
     let middle = page();
     let leaf = page();
@@ -289,7 +289,7 @@ pub fn run() {
     );
     let mut state: Vcpu = Vcpu::default();
     state.initialize_supervisor();
-    state.guest_regs.sepc = ax_hal::mem::virt_to_phys(ax_cpu::VirtAddr::from_usize(
+    state.guest_regs.sepc = ax_plat::mem::virt_to_phys(ax_cpu::VirtAddr::from_usize(
         cpu_test_guest as *const () as usize,
     ))
     .as_usize();

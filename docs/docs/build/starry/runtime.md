@@ -23,7 +23,7 @@ flowchart TD
 未给出 `--qemu-config` 时，默认路径为：
 
 ```text
-os/StarryOS/configs/qemu/qemu-<arch>.toml
+platforms/examples/axplat-dyn/starryos/configs/qemu/qemu-<arch>.toml
 ```
 
 启动 TOML 中的 `args` 提供 machine、CPU 和设备拓扑，`--smp` 可以替换或追加 `-smp`。根盘准备会按平台更新 `-drive`，并可补齐缺失的根盘或用户网络参数。配置启用 `uefi` 后，ostool 会为当前架构准备 OVMF 和启动用的 EFI 系统分区。
@@ -70,7 +70,7 @@ cargo xtask starry qemu
 # 指定 rootfs 与启动配置
 cargo xtask starry qemu --arch aarch64 \
   --rootfs rootfs-aarch64-alpine.img \
-  --qemu-config os/StarryOS/configs/qemu/qemu-aarch64.toml --smp 4
+  --qemu-config platforms/examples/axplat-dyn/starryos/configs/qemu/qemu-aarch64.toml --smp 4
 
 # U-Boot 与板卡
 cargo xtask starry uboot --uboot-config path/to/uboot.toml

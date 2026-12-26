@@ -25,7 +25,7 @@ pub(super) fn build_axlibc_staticlib(
         .current_dir(workspace_root)
         .arg("build")
         .arg("-p")
-        .arg(&cargo.package)
+        .arg("axplat-dyn-arceos-c")
         .arg("--target")
         .arg(&cargo.target)
         .arg("-Z")

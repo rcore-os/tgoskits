@@ -40,7 +40,7 @@ cargo xtask arceos qemu
 ```text
 scripts/axbuild/src/arceos/config/presets/  # 静态构建配方
 components/ax-config/src/boards/          # 公共板卡身份
-os/arceos/configs/qemu/                   # QEMU 启动 TOML
+platforms/examples/axplat-dyn/arceos/configs/qemu/                   # QEMU 启动 TOML
 ```
 
 `defconfig` 将指定预设展开后原子写入：

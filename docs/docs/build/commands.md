@@ -78,7 +78,7 @@ cargo xtask test
 
 ```bash
 cargo xtask ktest qemu --workspace --arch x86_64
-cargo xtask ktest qemu -p starry-kernel --test axtest_kernel --arch x86_64
+cargo xtask ktest qemu -p starryos --test axtest_kernel --arch x86_64
 # 程序已归入apps/arceos/sg2002-usb-msc，保留板卡测试目标
 cargo xtask ktest board -p arceos-axtest-sg2002-usb-msc --test axtest -b aka-00-sg2002
 ```
@@ -400,7 +400,7 @@ cargo xtask starry kmod build [--arch <A>] [--target <T>] [--config <P>] [--smp 
 | 参数 | 说明 |
 |------|------|
 | `-m/--module <PATH>`（可重复） | 模块 crate 路径（自动查找深度 ≤ 10） |
-| `--all` | 构建 `os/StarryOS/lkm/` 下所有模块（与 `--module` 互斥） |
+| `--all` | 构建 `kernels/starryos/lkm/` 下所有模块（与 `--module` 互斥） |
 | `--rootfs <IMAGE>` | 把产物注入到此 rootfs 的 `/modules/` |
 
 **其他命令**：
@@ -472,9 +472,9 @@ cargo xtask starry kmod build [--arch <ARCH>] [--target <TARGET>] [--config <PAT
                               [-m/--module <PATH>... | --all] [--rootfs <IMAGE>]
 ```
 
-模块从 `os/StarryOS/lkm/` 目录或 `--module` 显式指定的路径发现（支持目录深度 ≤ 10 的自动查找）。Rust 模块复用 StarryOS 内核构建配置的 Cargo 环境，使用独立链接脚本 `os/StarryOS/scripts/kmod-linker.ld` 把 rlib 部分链接为 ET_REL `.ko`；Linux Kbuild C 模块仅在所选架构与 host 架构相同时调用模块目录自带的 Makefile。`--rootfs` 指定时，所有产物会通过 `debugfs` 注入到镜像的 `/modules/` 目录下。
+模块从 `kernels/starryos/lkm/` 目录或 `--module` 显式指定的路径发现（支持目录深度 ≤ 10 的自动查找）。Rust 模块复用 StarryOS 内核构建配置的 Cargo 环境，使用独立链接脚本 `kernels/starryos/scripts/kmod-linker.ld` 把 rlib 部分链接为 ET_REL `.ko`；Linux Kbuild C 模块仅在所选架构与 host 架构相同时调用模块目录自带的 Makefile。`--rootfs` 指定时，所有产物会通过 `debugfs` 注入到镜像的 `/modules/` 目录下。
 
-`--all` 与 `--module` 互斥；两者都未提供时默认扫描 `os/StarryOS/lkm/`。
+`--all` 与 `--module` 互斥；两者都未提供时默认扫描 `kernels/starryos/lkm/`。
 
 ---
 
@@ -525,6 +525,6 @@ Axvisor 的平台与 x86 虚拟化后端由 Build Config 的 feature 声明，QE
 
 ```bash
 cargo xtask axvisor build
-cargo xtask axvisor qemu --vmconfigs os/axvisor/configs/vms/qemu/aarch64/linux-smp1.toml
+cargo xtask axvisor qemu --vmconfigs platforms/examples/axplat-dyn/axvisor/configs/vms/qemu/aarch64/linux-smp1.toml
 cargo xtask axvisor test uboot --board OrangePi-5-Plus
 ```

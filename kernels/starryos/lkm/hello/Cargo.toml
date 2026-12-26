@@ -1,0 +1,35 @@
+[package]
+name = "hello"
+edition.workspace = true
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = false
+
+[dependencies]
+ax-driver.workspace = true
+ax-runtime = { workspace = true, features = ["ext-ld"] }
+axplat-dyn = { workspace = true, optional = true }
+starryos = { workspace = true, features = ["linux", "dev-log", "ext4"] }
+ax-std = { workspace = true, default-features = false, features = [
+  "alloc",
+  "fd",
+  "ext-ld",
+  "fs",
+] }
+
+kmod-tools.workspace = true
+
+[features]
+default = []
+smp = ["ax-runtime/smp", "axplat-dyn?/smp", "starryos/smp"]
+
+k230 = [
+  "starryos/k230-kpu",
+  "axplat-dyn?/thead-mae",
+  "ax-driver/serial",
+]
+rknpu = ["ax-driver/rknpu", "starryos/rknpu"]

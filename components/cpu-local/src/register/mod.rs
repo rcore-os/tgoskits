@@ -2,60 +2,34 @@
 
 use core::{pin::Pin, ptr::NonNull, sync::atomic::Ordering};
 
-#[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+use ax_plat::arch::local::CurrentContextSource;
+#[cfg(all(feature = "cpu-owned-preemption", not(feature = "host-test")))]
+use ax_plat::arch::local::cpu_owned_preemption;
+
+#[cfg(all(feature = "cpu-owned-preemption", not(feature = "host-test")))]
 use crate::preempt::PreemptionState;
 use crate::{
     ContextSwitchError, CpuAreaRef, CpuIndex, CpuLocalError, CpuPin, ExecutionContextHeader,
     preempt::PreemptionSnapshot,
 };
 
-#[cfg(all(not(feature = "host-test"), target_arch = "aarch64"))]
-mod aarch64;
 #[cfg(feature = "host-test")]
 mod host;
-#[cfg(all(not(feature = "host-test"), target_arch = "loongarch64"))]
-mod loongarch64;
-#[cfg(all(not(feature = "host-test"), target_arch = "riscv64"))]
-mod riscv;
-#[cfg(all(not(feature = "host-test"), target_arch = "x86_64"))]
-mod x86_64;
-
-#[cfg(all(not(feature = "host-test"), target_arch = "aarch64"))]
-use aarch64 as imp;
 #[cfg(feature = "host-test")]
 use host as imp;
-#[cfg(all(not(feature = "host-test"), target_arch = "loongarch64"))]
-use loongarch64 as imp;
-#[cfg(all(not(feature = "host-test"), target_arch = "riscv64"))]
-use riscv as imp;
-#[cfg(all(not(feature = "host-test"), target_arch = "x86_64"))]
-use x86_64 as imp;
+#[cfg(not(feature = "host-test"))]
+mod target;
+#[cfg(not(feature = "host-test"))]
+use target as imp;
 
-#[cfg(all(
-    not(feature = "host-test"),
-    not(any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        target_arch = "riscv64",
-        target_arch = "loongarch64"
-    ))
-))]
-compile_error!("cpu-local supports x86_64, AArch64, RISC-V, and LoongArch64 only");
-
+#[cfg(feature = "host-test")]
 #[derive(Clone, Copy, Debug)]
-pub(super) struct ArchitectureCurrentModel {
-    pub(super) linux_current: CurrentContextSource,
-    pub(super) unikernel_tls: CurrentContextSource,
+struct ArchitectureCurrentModel {
+    linux_current: CurrentContextSource,
+    unikernel_tls: CurrentContextSource,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum CurrentContextSource {
-    #[cfg(any(not(target_arch = "x86_64"), feature = "host-test"))]
-    ArchitectureRegister,
-    #[cfg(not(all(target_arch = "aarch64", not(feature = "host-test"))))]
-    RuntimeAnchor,
-}
-
+#[cfg(feature = "host-test")]
 impl ArchitectureCurrentModel {
     const fn current_context_source(self, tls_enabled: bool) -> CurrentContextSource {
         if tls_enabled {
@@ -66,27 +40,6 @@ impl ArchitectureCurrentModel {
     }
 }
 
-/// Architecture register boundary for current-state observations.
-///
-/// The execution-context implementation is the portable default. Backends may
-/// override it only when their current preemption owner has a cheaper native
-/// representation, while preserving the same advisory snapshot semantics.
-pub(super) trait ArchitectureRegisterBackend {
-    #[inline(always)]
-    fn current_cpu_index() -> Result<CpuIndex, CpuLocalError> {
-        default_current_cpu_index()
-    }
-
-    #[inline(always)]
-    fn current_preemption_snapshot() -> Result<PreemptionSnapshot, CpuLocalError> {
-        default_current_preemption_snapshot()
-    }
-}
-
-fn default_current_cpu_index() -> Result<CpuIndex, CpuLocalError> {
-    Ok(current_area()?.cpu_index())
-}
-
 /// Installs the final area of an offline CPU.
 ///
 /// # Safety
@@ -95,11 +48,10 @@ fn default_current_cpu_index() -> Result<CpuIndex, CpuLocalError> {
 /// traps disabled, and no previous area may be installed on this physical CPU.
 #[doc(hidden)]
 pub unsafe fn install_cpu_area(area: CpuAreaRef) -> Result<(), CpuLocalError> {
-    imp::validate_environment()?;
     let boot_context = area.prefix().boot_context().header();
     let boot_pointer = boot_context as *const ExecutionContextHeader as usize;
     // SAFETY: the caller owns the offline register installation boundary.
-    unsafe { imp::install_cpu_base(area.base(), boot_pointer) };
+    unsafe { imp::install_cpu_base(area.base(), boot_pointer) }?;
     if unsafe { imp::read_cpu_base()? } != area.base() {
         fatal_register_invariant();
     }
@@ -125,7 +77,11 @@ pub(crate) fn current_area() -> Result<CpuAreaRef, CpuLocalError> {
 /// area stable for the complete observation.
 #[inline(always)]
 pub unsafe fn current_cpu_index() -> Result<CpuIndex, CpuLocalError> {
-    imp::Backend::current_cpu_index()
+    // SAFETY: the caller has pinned the installed area.
+    match unsafe { imp::read_cpu_index() } {
+        Some(index) => CpuIndex::from_u32(index).ok_or(CpuLocalError::AreaIdentityMismatch),
+        None => Ok(current_area()?.cpu_index()),
+    }
 }
 
 /// Reads the architecture CPU-area base without validating current context.
@@ -148,17 +104,21 @@ pub(crate) unsafe fn current_cpu_area_base() -> Result<usize, CpuLocalError> {
 
 #[inline(always)]
 pub(crate) fn current_preemption_snapshot() -> Result<PreemptionSnapshot, CpuLocalError> {
-    imp::Backend::current_preemption_snapshot()
-}
+    #[cfg(all(feature = "cpu-owned-preemption", not(feature = "host-test")))]
+    {
+        // SAFETY: the runtime has already installed the current CPU area.
+        return Ok(PreemptionSnapshot::from_raw(unsafe {
+            cpu_owned_preemption::read_preemption_state()
+        }));
+    }
 
-#[inline(always)]
-fn default_current_preemption_snapshot() -> Result<PreemptionSnapshot, CpuLocalError> {
-    let current = unsafe { current_context_unpinned()? };
-    // SAFETY: the architecture current source identifies this executing
-    // context. An interrupt may migrate it before the dereference, but this
-    // instruction stream can resume only as the same live context, whose
-    // preemption word migrates with it.
-    Ok(unsafe { current.as_ref() }.preemption_state().snapshot())
+    #[cfg(any(not(feature = "cpu-owned-preemption"), feature = "host-test"))]
+    {
+        let current = unsafe { current_context_unpinned()? };
+        // SAFETY: migration can resume this instruction stream only in the
+        // same live context, whose preemption word follows it.
+        Ok(unsafe { current.as_ref() }.preemption_state().snapshot())
+    }
 }
 
 /// Commits the current-context source before the architecture switch tail.
@@ -167,19 +127,17 @@ fn default_current_preemption_snapshot() -> Result<PreemptionSnapshot, CpuLocalE
 ///
 /// The caller must own the final IRQ-disabled context-switch boundary. `value`
 /// must identify the prepared pinned header and remain alive while current.
-pub(crate) unsafe fn commit_current_context(_area: CpuAreaRef, _value: usize) {
-    match imp::CURRENT_MODEL.current_context_source(cfg!(kernel_tls)) {
-        #[cfg(not(all(target_arch = "aarch64", not(feature = "host-test"))))]
-        CurrentContextSource::RuntimeAnchor => _area
+pub(crate) unsafe fn commit_current_context(area: CpuAreaRef, value: usize) {
+    match imp::current_context_source() {
+        CurrentContextSource::RuntimeAnchor | CurrentContextSource::CpuSelectedAnchor => area
             .runtime_anchor()
             .current_context_slot()
-            .store(_value, Ordering::Release),
-        #[cfg(any(not(target_arch = "x86_64"), feature = "host-test"))]
+            .store(value, Ordering::Release),
         CurrentContextSource::ArchitectureRegister => {
             core::sync::atomic::compiler_fence(Ordering::Release);
             #[cfg(feature = "host-test")]
             unsafe {
-                imp::write_current_context(_value)
+                imp::write_current_context(value)
             };
         }
     }
@@ -192,13 +150,11 @@ pub(crate) unsafe fn commit_current_context(_area: CpuAreaRef, _value: usize) {
 /// that published invariant while the caller's pin prevents migration.
 pub fn current_context(pin: &CpuPin<'_>) -> Result<NonNull<ExecutionContextHeader>, CpuLocalError> {
     let area = pin.area();
-    let raw = match imp::CURRENT_MODEL.current_context_source(cfg!(kernel_tls)) {
-        #[cfg(any(not(target_arch = "x86_64"), feature = "host-test"))]
-        CurrentContextSource::ArchitectureRegister => unsafe {
-            imp::read_current_context(area.base())
-        },
-        #[cfg(not(all(target_arch = "aarch64", not(feature = "host-test"))))]
-        CurrentContextSource::RuntimeAnchor => area.runtime_anchor().current_context_raw(),
+    let raw = match imp::current_context_source() {
+        CurrentContextSource::ArchitectureRegister => unsafe { imp::read_current_context(0) },
+        CurrentContextSource::RuntimeAnchor | CurrentContextSource::CpuSelectedAnchor => {
+            area.runtime_anchor().current_context_raw()
+        }
     };
     validated_context_pointer(raw)
 }
@@ -211,37 +167,22 @@ pub fn current_context(pin: &CpuPin<'_>) -> Result<NonNull<ExecutionContextHeade
 /// dereference the result after a context switch.
 #[doc(hidden)]
 pub unsafe fn current_context_unpinned() -> Result<NonNull<ExecutionContextHeader>, CpuLocalError> {
-    match imp::CURRENT_MODEL.current_context_source(cfg!(kernel_tls)) {
-        #[cfg(any(not(target_arch = "x86_64"), feature = "host-test"))]
-        CurrentContextSource::ArchitectureRegister => {
-            // The architecture current source does not require a sampled CPU
-            // area. Reading one first would race migration because this
-            // function is itself used to construct the preemption guard.
+    match imp::current_context_source() {
+        CurrentContextSource::ArchitectureRegister | CurrentContextSource::CpuSelectedAnchor => {
+            // A single register operation identifies the executing context.
+            // If interrupted, this instruction stream resumes as that same
+            // context even when its processor has changed.
             let register = unsafe { imp::read_current_context(0) };
             validated_context_pointer(register)
         }
-        #[cfg(not(all(target_arch = "aarch64", not(feature = "host-test"))))]
-        CurrentContextSource::RuntimeAnchor => {
-            #[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
-            {
-                // GS selects the CPU-owned current slot, but the value names
-                // the pinned execution context. An interrupt may migrate this
-                // instruction stream after the read; when it resumes, the
-                // same context and immutable publication are still live.
-                validated_context_pointer(unsafe { imp::read_current_context(0) })
+        CurrentContextSource::RuntimeAnchor => loop {
+            let area = current_area()?;
+            let register = unsafe { imp::read_anchor_current(area) };
+            if unsafe { imp::read_cpu_base()? } != area.base() {
+                continue;
             }
-            #[cfg(not(all(target_arch = "x86_64", not(feature = "host-test"))))]
-            loop {
-                // Other anchor-backed architectures require the sampled area
-                // to remain stable until their current slot has been read.
-                let area = current_area()?;
-                let register = unsafe { imp::read_current_context(area.base()) };
-                if unsafe { imp::read_cpu_base()? } != area.base() {
-                    continue;
-                }
-                return validated_context_pointer(register);
-            }
-        }
+            return validated_context_pointer(register);
+        },
     }
 }
 
@@ -355,7 +296,7 @@ mod tests {
         let first_boot = first.prefix().boot_context().header();
 
         // SAFETY: this host thread serially owns both leaked CPU fixtures.
-        unsafe { imp::install_cpu_base(first.base(), first_boot as *const _ as usize) };
+        unsafe { imp::install_cpu_base(first.base(), first_boot as *const _ as usize) }.unwrap();
         imp::migrate_on_next_current_read(second.base());
 
         assert_eq!(
@@ -389,7 +330,7 @@ mod tests {
         let runtime_context = Box::pin(ExecutionContextHeader::new());
 
         // SAFETY: this host thread serially owns the leaked CPU fixture.
-        unsafe { imp::install_cpu_base(area.base(), boot as *const _ as usize) };
+        unsafe { imp::install_cpu_base(area.base(), boot as *const _ as usize) }.unwrap();
 
         assert!(boot.is_permanent_boot_context());
         assert!(!runtime_context.is_permanent_boot_context());
@@ -406,7 +347,7 @@ mod tests {
         let boot = area.prefix().boot_context().header();
 
         // SAFETY: this host thread serially owns the leaked CPU fixture.
-        unsafe { imp::install_cpu_base(area.base(), boot as *const _ as usize) };
+        unsafe { imp::install_cpu_base(area.base(), boot as *const _ as usize) }.unwrap();
         host_test::reset_register_read_counts();
 
         assert_eq!(current_area(), Ok(area));
@@ -428,7 +369,7 @@ mod tests {
         let boot = area.prefix().boot_context().header();
 
         // SAFETY: this host thread serially owns the leaked CPU fixture.
-        unsafe { imp::install_cpu_base(area.base(), boot as *const _ as usize) };
+        unsafe { imp::install_cpu_base(area.base(), boot as *const _ as usize) }.unwrap();
         host_test::reset_register_read_counts();
 
         // SAFETY: the host fixture cannot migrate or switch during the call.
@@ -457,7 +398,7 @@ mod tests {
         let boot = area.prefix().boot_context().header();
 
         // SAFETY: this host thread serially owns the leaked CPU fixture.
-        unsafe { imp::install_cpu_base(area.base(), boot as *const _ as usize) };
+        unsafe { imp::install_cpu_base(area.base(), boot as *const _ as usize) }.unwrap();
 
         let snapshot = current_preemption_snapshot()
             .expect("host backend default should observe its boot context");
@@ -474,7 +415,7 @@ mod tests {
 
         // SAFETY: this host thread serially owns the modeled CPU and both
         // process-lifetime context headers.
-        unsafe { imp::install_cpu_base(area.base(), boot as *const _ as usize) };
+        unsafe { imp::install_cpu_base(area.base(), boot as *const _ as usize) }.unwrap();
         unsafe {
             crate::with_cpu_pin(|pin| {
                 let next_epoch = next.as_ref().bind_cpu(area).unwrap();
@@ -503,12 +444,10 @@ pub unsafe fn install_bootstrap_context(
 ) -> Result<(), ContextSwitchError> {
     let epoch = unsafe { header.bind_cpu(pin.area()) }?;
     let pointer = header.as_non_null().as_ptr() as usize;
-    match imp::CURRENT_MODEL.current_context_source(cfg!(kernel_tls)) {
-        #[cfg(not(all(target_arch = "aarch64", not(feature = "host-test"))))]
-        CurrentContextSource::RuntimeAnchor => unsafe {
+    match imp::current_context_source() {
+        CurrentContextSource::RuntimeAnchor | CurrentContextSource::CpuSelectedAnchor => unsafe {
             commit_current_context(pin.area(), pointer)
         },
-        #[cfg(any(not(target_arch = "x86_64"), feature = "host-test"))]
         CurrentContextSource::ArchitectureRegister => unsafe {
             imp::write_current_context(pointer)
         },
@@ -546,58 +485,38 @@ pub(crate) fn fatal_register_invariant() -> ! {
     panic!("CPU-local register commit did not retain the validated state")
 }
 
-#[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+#[cfg(all(feature = "cpu-owned-preemption", not(feature = "host-test")))]
 #[inline(always)]
-pub(crate) unsafe fn enter_x86_preemption() {
-    unsafe { imp::enter_preemption() };
+pub(crate) unsafe fn enter_cpu_owned_preemption() {
+    unsafe { cpu_owned_preemption::enter_preemption() };
 }
 
-#[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+#[cfg(all(feature = "cpu-owned-preemption", not(feature = "host-test")))]
 #[inline(always)]
-pub(crate) unsafe fn current_x86_preemption_state() -> &'static PreemptionState {
-    // SAFETY: the caller has already incremented the GS-selected preemption
-    // word and retains that exclusion through the returned reference.
-    unsafe { imp::current_preemption_state() }
+pub(crate) unsafe fn current_cpu_owned_preemption_state() -> &'static PreemptionState {
+    // SAFETY: positive depth pins the CPU and gives the returned reference
+    // the lifetime of the CPU area's shutdown-lifetime storage.
+    unsafe {
+        cpu_owned_preemption::current_preemption_word()
+            .cast()
+            .as_ref()
+    }
 }
 
-/// Compares one CPU-owned preemption transition without cross-CPU locking.
-///
-/// # Safety
-///
-/// `state` must be the live owner retained by a positive preemption depth on
-/// the current CPU. No remote CPU may access the word during this operation.
-#[cfg(all(test, target_arch = "x86_64", not(feature = "host-test")))]
+#[cfg(all(feature = "cpu-owned-preemption", not(feature = "host-test")))]
 #[inline(always)]
-pub(crate) unsafe fn compare_exchange_x86_preemption_state(
-    state: &PreemptionState,
-    current: u32,
-    next: u32,
-) -> bool {
-    // SAFETY: the caller supplies the CPU-local ownership contract forwarded
-    // by this architecture boundary.
-    unsafe { imp::compare_exchange_preemption_state(state, current, next) }
+pub(crate) unsafe fn read_cpu_owned_preemption_state_raw() -> u32 {
+    unsafe { cpu_owned_preemption::read_preemption_state() }
 }
 
-#[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+#[cfg(all(feature = "cpu-owned-preemption", not(feature = "host-test")))]
 #[inline(always)]
-pub(crate) unsafe fn read_current_x86_preemption_state_raw() -> u32 {
-    // SAFETY: forwarded by the caller's live preemption token.
-    unsafe { imp::read_preemption_state() }
+pub(crate) unsafe fn compare_exchange_cpu_owned_preemption_state(current: u32, next: u32) -> bool {
+    unsafe { cpu_owned_preemption::compare_exchange_preemption_state(current, next) }
 }
 
-#[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+#[cfg(all(feature = "cpu-owned-preemption", not(feature = "host-test")))]
 #[inline(always)]
-pub(crate) unsafe fn compare_exchange_current_x86_preemption_state(
-    current: u32,
-    next: u32,
-) -> bool {
-    // SAFETY: forwarded by the caller's positive local preemption depth.
-    unsafe { imp::compare_exchange_current_preemption_state(current, next) }
-}
-
-#[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
-#[inline(always)]
-pub(crate) unsafe fn decrement_current_x86_preemption_state() {
-    // SAFETY: forwarded by the caller's nested local preemption depth.
-    unsafe { imp::decrement_current_preemption_state() }
+pub(crate) unsafe fn decrement_cpu_owned_preemption_state() {
+    unsafe { cpu_owned_preemption::decrement_preemption_state() }
 }

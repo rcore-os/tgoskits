@@ -4,9 +4,9 @@ use std::{
     vec::Vec,
 };
 
+use ax_percpu::this_cpu_id;
 use ax_std::os::arceos::{
     api::task::{AxCpuMask, ax_set_current_affinity, ax_set_current_priority},
-    modules::ax_hal::percpu::this_cpu_id,
     task::{
         sched::{FairMode, Nice, SchedulePolicy},
         thread::current::current_thread_id,

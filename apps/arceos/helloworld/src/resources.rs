@@ -1,5 +1,5 @@
 //! A resource-only application: no networking, OTA, or handoff producer.
-use ax_std::os::arceos::api::modules::ax_hal::boot::boot_resources;
+use axplat_dyn::boot_resources;
 use someboot::boot_resources::{PhysicalRange, Placement, ResourceId, ResourceRequest};
 const SCRATCH: ResourceId = ResourceId(0x5343_5241_5443_4801);
 someboot::declare_boot_resources! {

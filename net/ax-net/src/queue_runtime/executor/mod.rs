@@ -521,21 +521,21 @@ impl QueueGroupExecutor {
         waiter: impl Fn() -> &'waiter ax_task::sync::irq::IrqWorkerWaiter,
     ) -> Result<(), NetError> {
         if let Some(mut startup) = self.group.owner_startup.take() {
-            let mut progress = startup.start(ax_hal::time::monotonic_time_nanos());
+            let mut progress = startup.start(ax_time::monotonic_time_nanos());
             loop {
                 progress = match progress {
                     Ok(NetOwnerStartupProgress::Ready) => break,
                     Ok(NetOwnerStartupProgress::WaitForInterrupt) => {
                         self.shared.wait_startup_irq(waiter());
-                        startup.advance(ax_hal::time::monotonic_time_nanos())
+                        startup.advance(ax_time::monotonic_time_nanos())
                     }
                     Ok(NetOwnerStartupProgress::WaitForInterruptUntil { deadline_nanos }) => {
                         self.shared.wait_startup_deadline(waiter(), deadline_nanos);
-                        startup.advance(ax_hal::time::monotonic_time_nanos())
+                        startup.advance(ax_time::monotonic_time_nanos())
                     }
                     Ok(NetOwnerStartupProgress::RetryAt { deadline_nanos }) => {
                         self.shared.wait_startup_deadline(waiter(), deadline_nanos);
-                        startup.advance(ax_hal::time::monotonic_time_nanos())
+                        startup.advance(ax_time::monotonic_time_nanos())
                     }
                     Err(NetError::DeviceNotPresent) => {
                         startup.cancel()?;
@@ -563,7 +563,7 @@ impl QueueGroupExecutor {
         let pending = match self
             .group
             .irq_control
-            .rearm_and_check(ax_hal::time::monotonic_time_nanos())?
+            .rearm_and_check(ax_time::monotonic_time_nanos())?
         {
             NetRearmResult::Idle => false,
             NetRearmResult::WorkPending(_) => true,
@@ -812,7 +812,7 @@ impl QueueGroupExecutor {
         match self
             .group
             .irq_control
-            .rearm_and_check(ax_hal::time::monotonic_time_nanos())
+            .rearm_and_check(ax_time::monotonic_time_nanos())
         {
             Ok(NetRearmResult::Idle) => {}
             Ok(NetRearmResult::WorkPending(_)) => {
@@ -910,7 +910,7 @@ pub(super) fn queue_executor_main(
     let current = ax_task::thread::current::current_thread_handle()
         .unwrap_or_else(|error| panic!("network queue executor has no scheduler thread: {error}"));
     let waiter = ax_task::sync::irq::IrqWorkerWaiter::new(current.wake_handle());
-    if ax_hal::percpu::this_cpu_id() != control.owner_cpu {
+    if ax_percpu::this_cpu_id() != control.owner_cpu {
         control
             .affinity_status
             .store(STATUS_FAILED, Ordering::Release);
@@ -996,7 +996,7 @@ pub(super) fn queue_executor_main(
             return;
         }
 
-        let now_nanos = ax_hal::time::monotonic_time_nanos();
+        let now_nanos = ax_time::monotonic_time_nanos();
         for group in &mut groups {
             group.schedule_elapsed_retry(now_nanos);
         }
@@ -1029,7 +1029,7 @@ pub(super) fn queue_executor_main(
             crate::yield_network_thread();
             continue;
         }
-        let now_nanos = ax_hal::time::monotonic_time_nanos();
+        let now_nanos = ax_time::monotonic_time_nanos();
         if !wifi
             .iter()
             .any(|slot| slot.has_runnable_work(&groups, now_nanos))
@@ -1044,7 +1044,7 @@ pub(super) fn queue_executor_main(
                 .filter_map(WifiExecutorSlot::deadline)
                 .chain(groups.iter().filter_map(|group| group.retry_at))
                 .min();
-            match executor_wait(ax_hal::time::monotonic_time_nanos(), deadline_nanos) {
+            match executor_wait(ax_time::monotonic_time_nanos(), deadline_nanos) {
                 ExecutorWait::Notification => control.notify.wait(&waiter),
                 ExecutorWait::Deadline(duration) => {
                     control.notify.wait_timeout(&waiter, duration);

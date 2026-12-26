@@ -9,7 +9,7 @@ Axvisor 是构建在 ArceOS 运行时基础设施之上的 Type-I Hypervisor。�
 
 ## 1. 系统组成
 
-`os/axvisor/src/` 负责管理界面、客户机启动和设备编排。虚拟机监视器（VMM）通过 `virtualization/` 下的可复用组件管理虚拟 CPU、内存和设备。
+`kernels/axvisor/src/` 负责管理界面、客户机启动和设备编排。虚拟机监视器（VMM）通过 `virtualization/` 下的可复用组件管理虚拟 CPU、内存和设备。
 
 ### 1.1 虚拟机执行
 
@@ -17,11 +17,11 @@ Axvisor 是构建在 ArceOS 运行时基础设施之上的 Type-I Hypervisor。�
 
 ### 1.2 宿主与客户机配置
 
-宿主预设由 `scripts/axbuild/src/axvisor/config/presets/` 维护。客户机配置位于 `os/axvisor/configs/vms/` 或应用场景目录，描述内存、vCPU、镜像和虚拟设备。构建配置中的 `vm_configs` 负责打包客户机资源，宿主启动参数 `axvisor.vm_start=` 则选择随宿主启动的客户机。 [客户机配置](../architecture/axvisor/guest-configuration.md)
+宿主预设由 `scripts/axbuild/src/axvisor/config/presets/` 维护。客户机配置位于 `platforms/examples/axplat-dyn/axvisor/configs/vms/` 或应用场景目录，描述内存、vCPU、镜像和虚拟设备。构建配置中的 `vm_configs` 负责打包客户机资源，宿主启动参数 `axvisor.vm_start=` 则选择随宿主启动的客户机。 [客户机配置](../architecture/axvisor/guest-configuration.md)
 
 ## 2. 架构与平台
 
-宿主预设定义架构与虚拟化能力，`os/axvisor/configs/qemu/` 中的模板再选择模拟器、固件和运行设备。QEMU 中的客户机启动用例位于 `test-suit/axvisor/qemu/`。
+宿主预设定义架构与虚拟化能力，`platforms/examples/axplat-dyn/axvisor/configs/qemu/` 中的模板再选择模拟器、固件和运行设备。QEMU 中的客户机启动用例位于 `test-suit/axvisor/qemu/`。
 
 ### 2.1 QEMU
 

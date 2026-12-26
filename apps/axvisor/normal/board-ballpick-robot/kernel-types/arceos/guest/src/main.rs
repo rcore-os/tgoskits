@@ -79,3 +79,6 @@ fn run_command(command: &str) {
         _ => println!("Unknown command: {command}"),
     }
 }
+
+#[cfg(feature = "arceos")]
+axplat_dyn::entry!(arceos::start_std, arceos::start_secondary);

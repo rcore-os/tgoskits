@@ -55,7 +55,7 @@ flowchart TB
 | `fs/rsext4`、`fs/fatfs` | 磁盘格式、空间分配、目录及文件读写 | VFS 挂载策略、设备驱动 |
 | `fs/ax-block` | 物理块运行时、块缓存、卷扫描与块 OS capability 接口 | VFS 节点、路径、文件镜像、文件系统格式 |
 
-`axfs-ng-vfs` 是纯 `no_std` 机制层。`ax-fs-ng` 同样默认 `no_std`，但通过 `os/` 下的小能力接口取得页、DMA、时间、任务通知和 IRQ 注册能力。ArceOS 的适配位于 `os/arceos/modules/axruntime/src/fs/`，因此公共文件系统 crate 不依赖 `ax-hal`、`ax-task` 或 `ax-alloc`。
+`axfs-ng-vfs` 是纯 `no_std` 机制层。`ax-fs-ng` 同样默认 `no_std`，但通过 `os/` 下的小能力接口取得页、DMA、时间、任务通知和 IRQ 注册能力。ArceOS 的适配位于 `components/ax-runtime/src/fs/`，因此公共文件系统 crate 不依赖 `ax-hal`、`ax-task` 或 `ax-alloc`。
 
 ### 1.3 核心对象
 
