@@ -76,6 +76,14 @@ impl Termios {
         self.c_cc[index as usize]
     }
 
+    /// Returns whether `ch` matches the configured `c_cc[index]` control
+    /// character. Linux defines `_POSIX_VDISABLE` as `0`, so a zero entry
+    /// disables that special character and must never match NUL bytes.
+    pub fn matches_special(&self, index: u32, ch: u8) -> bool {
+        let cc = self.special_char(index);
+        cc != 0 && ch == cc
+    }
+
     pub fn has_iflag(&self, flag: u32) -> bool {
         self.c_iflag & flag != 0
     }
@@ -140,11 +148,11 @@ impl Termios {
     }
 
     pub fn is_eol(&self, ch: u8) -> bool {
-        if ch == b'\n' || ch == self.special_char(VEOL) {
+        if ch == b'\n' || self.matches_special(VEOL, ch) {
             return true;
         }
 
-        if self.contains_iexten() && ch == self.special_char(VEOL2) {
+        if self.contains_iexten() && self.matches_special(VEOL2, ch) {
             return true;
         }
 
@@ -152,12 +160,15 @@ impl Termios {
     }
 
     pub fn signo_for(&self, ch: u8) -> Option<Signo> {
-        Some(match ch {
-            ch if ch == self.special_char(VINTR) => Signo::SIGINT,
-            ch if ch == self.special_char(VQUIT) => Signo::SIGQUIT,
-            ch if ch == self.special_char(VSUSP) => Signo::SIGTSTP,
-            _ => return None,
-        })
+        if self.matches_special(VINTR, ch) {
+            Some(Signo::SIGINT)
+        } else if self.matches_special(VQUIT, ch) {
+            Some(Signo::SIGQUIT)
+        } else if self.matches_special(VSUSP, ch) {
+            Some(Signo::SIGTSTP)
+        } else {
+            None
+        }
     }
 }
 
@@ -247,6 +258,24 @@ impl Termios2 {
     pub(crate) fn with_vmin_vtime(mut self, vmin: u8, vtime: u8) -> Self {
         self.termios.c_cc[linux_raw_sys::general::VMIN as usize] = vmin;
         self.termios.c_cc[linux_raw_sys::general::VTIME as usize] = vtime;
+        self
+    }
+
+    #[cfg(all(test, not(axtest)))]
+    pub(crate) fn with_iflag(mut self, iflag: tcflag_t) -> Self {
+        self.termios.c_iflag = iflag;
+        self
+    }
+
+    #[cfg(all(test, not(axtest)))]
+    pub(crate) fn with_lflag(mut self, lflag: tcflag_t) -> Self {
+        self.termios.c_lflag = lflag;
+        self
+    }
+
+    #[cfg(all(test, not(axtest)))]
+    pub(crate) fn with_cc(mut self, index: u32, ch: u8) -> Self {
+        self.termios.c_cc[index as usize] = ch;
         self
     }
 }
