@@ -663,7 +663,7 @@ pub fn sys_msgsnd(
     // read message from user space
     let mtype_ptr = unsafe { core::ptr::addr_of!((*msgp).mtype) };
     let mtype_long: __kernel_long_t = mtype_ptr.vm_read(current)?;
-    let mtype = i64::from(mtype_long);
+    let mtype = mtype_long as i64;
 
     if mtype <= 0 {
         return Err(StarryError::from(Errno::EINVAL)); // EINVAL - invalid message type
