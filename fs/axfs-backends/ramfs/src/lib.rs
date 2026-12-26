@@ -870,6 +870,20 @@ impl RegularFileOps for MemoryNode {
         self.inode.storage()?.read(self.file_node()?, buf, offset)
     }
 
+    fn prepare_cached_write(&self) -> VfsResult<()> {
+        let now = self.fs.current_file_time();
+        let mut metadata = self.inode.metadata.lock_irqsave();
+        let setid = NodePermission::SET_UID | NodePermission::SET_GID;
+        if metadata.node_type == NodeType::RegularFile && metadata.mode.intersects(setid) {
+            metadata.mode.remove(setid);
+            if let Some(now) = now {
+                metadata.mtime = now;
+                metadata.ctime = now;
+            }
+        }
+        Ok(())
+    }
+
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
         self.inode.storage()?.write(self.file_node()?, buf, offset)
     }

@@ -67,7 +67,7 @@ pub use read_plan::{CompletedFileRead, PreparedFileRead};
 pub(crate) use read_plan::{FileBlockRead, FileReadMapping, MAX_READ_BYTES};
 pub use rename::{RenameEffect, RenameMutationEffect, RenameOptions, RenameOutcome, rename};
 pub(crate) use rename::{RenameEntryRequest, rename_inode_at_with_effect};
-pub(crate) use write::{CompletedFileWrite, PreparedFileWrite};
+pub(crate) use write::{CompletedFileWrite, PreparedFileWrite, write_inode_data_with_policy};
 pub use write::{write_file, write_inode_data};
 pub use xattr::{XattrName, XattrNamespace, XattrSetMode};
 pub(crate) use xattr::{get_inode_xattr, list_inode_xattrs, remove_inode_xattr, set_inode_xattr};
@@ -77,12 +77,20 @@ pub(crate) use crate::dir::ParentDirEntry;
 /// Controls whether a block-data or range operation applies logical write
 /// metadata (`mtime`/`ctime` advancement and set-id clearing).
 ///
-/// `Preserve` is reserved for pre-publication staging (such as unwritten-write
-/// preparation) where no visible data or size change has been published yet.
+/// `Preserve` covers internal staging and physical cache writeback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WriteMetadataPolicy {
     UpdateWriteAccess,
     Preserve,
+}
+
+impl WriteMetadataPolicy {
+    fn metadata_update(self) -> Ext4InodeMetadataUpdate {
+        match self {
+            Self::UpdateWriteAccess => Ext4InodeMetadataUpdate::write_access(),
+            Self::Preserve => Ext4InodeMetadataUpdate::preserve_write_metadata(),
+        }
+    }
 }
 
 /// Returns the directory-entry type Linux derives from a recognized inode mode.
