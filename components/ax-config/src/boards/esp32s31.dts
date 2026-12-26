@@ -24,10 +24,12 @@
         reg = <0x50000000 0x00e78000>;
     };
 
-    interrupt-controller@10a01000 {
-        compatible = "riscv,clic";
-        reg = <0x10a01000 0x00001000>;
+    interrupt-controller@10a00000 {
+        #address-cells = <0>;
+        #interrupt-cells = <3>;
+        compatible = "esp,esp32s31-clic";
+        reg = <0x10a00000 0x00020000>, <0x20585000 0x00001000>;
+        reg-names = "clic", "intmatrix";
         interrupt-controller;
-        #interrupt-cells = <1>;
     };
 };

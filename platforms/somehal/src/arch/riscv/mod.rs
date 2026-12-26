@@ -15,10 +15,23 @@ mod clic;
 #[cfg(target_arch = "riscv64")]
 pub(crate) use irq::ExternalIrqClaim;
 
+#[cfg(target_arch = "riscv32")]
+use crate::irq_routing::riscv_cpu_local_hwirq_is_clic_external;
 use crate::irq_routing::{
-    RISCV_S_SOFT_CAUSE, riscv_cpu_local_hwirq_is_runtime_irq, riscv_local_irq_raw,
+    RISCV_S_SOFT_CAUSE, riscv_cpu_local_hwirq_is_valid, riscv_local_irq_raw,
     riscv_resolve_controller_line,
 };
+
+fn clic_active() -> bool {
+    #[cfg(target_arch = "riscv32")]
+    {
+        clic::is_active()
+    }
+    #[cfg(not(target_arch = "riscv32"))]
+    {
+        false
+    }
+}
 
 /// RISC-V platform operations used by the generic IRQ framework.
 pub struct Plat;
@@ -145,7 +158,7 @@ fn cpu_hart_from_intc(
 }
 
 fn checked_cpu_local_irq(hwirq: HwIrq) -> Result<IrqId, IrqError> {
-    if riscv_cpu_local_hwirq_is_runtime_irq(hwirq) {
+    if riscv_cpu_local_hwirq_is_valid(hwirq, clic_active()) {
         Ok(IrqId::new(CPU_LOCAL_IRQ_DOMAIN, hwirq))
     } else {
         Err(IrqError::InvalidIrq)
@@ -157,6 +170,12 @@ impl PlatOp for Plat {
 
     fn irq_set_enable(irq: IrqId, enable: bool) -> Result<(), IrqError> {
         if irq.domain == CPU_LOCAL_IRQ_DOMAIN {
+            checked_cpu_local_irq(irq.hwirq)?;
+            #[cfg(target_arch = "riscv32")]
+            if clic::is_active() && riscv_cpu_local_hwirq_is_clic_external(irq.hwirq) {
+                ax_cpu::boot::set_clic_input_enabled(irq.hwirq.0 as usize, enable);
+                return Ok(());
+            }
             return irq::local_irq_set_enable(riscv_local_irq_raw(irq)?, enable);
         }
         external_backend_for(irq.domain)?;
@@ -165,6 +184,18 @@ impl PlatOp for Plat {
 
     fn irq_set_affinity(irq: IrqId, affinity: crate::irq::IrqAffinity) -> Result<(), IrqError> {
         if irq.domain == CPU_LOCAL_IRQ_DOMAIN {
+            #[cfg(target_arch = "riscv32")]
+            if clic::is_active() && riscv_cpu_local_hwirq_is_clic_external(irq.hwirq) {
+                return match affinity {
+                    crate::irq::IrqAffinity::Any => Ok(()),
+                    crate::irq::IrqAffinity::Fixed { cpu_id }
+                        if crate::cpu::current_cpu_idx() == Some(cpu_id) =>
+                    {
+                        Ok(())
+                    }
+                    crate::irq::IrqAffinity::Fixed { .. } => Err(IrqError::Unsupported),
+                };
+            }
             return Err(IrqError::Unsupported);
         }
         match external_backend_for(irq.domain)? {
@@ -180,6 +211,9 @@ impl PlatOp for Plat {
             let input = raw & 0x0fff;
             match input {
                 crate::irq_routing::RISCV_S_TIMER_CAUSE | RISCV_S_SOFT_CAUSE => clic::ack(input),
+                input if riscv_cpu_local_hwirq_is_clic_external(HwIrq(input as u32)) => {
+                    return Some(irq::clic_external_irq(input));
+                }
                 other => {
                     clic::ack(other);
                     warn!("CLIC input {other} is not routed");
@@ -203,13 +237,17 @@ impl PlatOp for Plat {
     }
 
     fn resolve_irq_source(source: IrqSource) -> Result<IrqId, IrqError> {
-        riscv_resolve_controller_line(source, || {
-            matches!(
-                source,
-                IrqSource::ControllerLine { domain, .. }
-                    if external_backend_for(domain).is_ok()
-            )
-        })?;
+        riscv_resolve_controller_line(
+            source,
+            || {
+                matches!(
+                    source,
+                    IrqSource::ControllerLine { domain, .. }
+                        if external_backend_for(domain).is_ok()
+                )
+            },
+            clic_active(),
+        )?;
         match source {
             IrqSource::ControllerLine { domain, hwirq } if domain == CPU_LOCAL_IRQ_DOMAIN => {
                 checked_cpu_local_irq(hwirq)

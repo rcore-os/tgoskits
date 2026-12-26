@@ -150,6 +150,10 @@ pub(crate) const RISCV_S_TIMER_CAUSE: usize = 5;
 #[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 pub(crate) const RISCV_S_EXT_CAUSE: usize = 9;
 #[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
+pub(crate) const RISCV_CLIC_EXT_INPUT_MIN: usize = 16;
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
+pub(crate) const RISCV_CLIC_EXT_INPUT_MAX: usize = 48;
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 pub(crate) const RISCV_S_SOFT_IRQ: usize = RISCV_INTERRUPT_BIT | RISCV_S_SOFT_CAUSE;
 #[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 pub(crate) const RISCV_S_TIMER_IRQ: usize = RISCV_INTERRUPT_BIT | RISCV_S_TIMER_CAUSE;
@@ -183,7 +187,7 @@ pub(crate) fn classify_riscv_trap(raw: usize) -> RiscvTrapIrq {
 }
 
 #[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
-pub(crate) fn riscv_cpu_local_hwirq_is_runtime_irq(hwirq: HwIrq) -> bool {
+pub(crate) const fn riscv_cpu_local_hwirq_is_runtime_irq(hwirq: HwIrq) -> bool {
     matches!(
         hwirq.0 as usize,
         RISCV_S_TIMER_CAUSE | RISCV_S_SOFT_CAUSE | RISCV_S_EXT_CAUSE
@@ -191,8 +195,27 @@ pub(crate) fn riscv_cpu_local_hwirq_is_runtime_irq(hwirq: HwIrq) -> bool {
 }
 
 #[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
+pub(crate) const fn riscv_cpu_local_hwirq_is_clic_external(hwirq: HwIrq) -> bool {
+    let input = hwirq.0 as usize;
+    input >= RISCV_CLIC_EXT_INPUT_MIN && input < RISCV_CLIC_EXT_INPUT_MAX
+}
+
+/// Central CPU-local hardware line validation for both trap models.
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
+pub(crate) fn riscv_cpu_local_hwirq_is_valid(hwirq: HwIrq, clic_active: bool) -> bool {
+    if clic_active {
+        matches!(hwirq.0 as usize, RISCV_S_TIMER_CAUSE | RISCV_S_SOFT_CAUSE)
+            || riscv_cpu_local_hwirq_is_clic_external(hwirq)
+    } else {
+        riscv_cpu_local_hwirq_is_runtime_irq(hwirq)
+    }
+}
+
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 pub(crate) fn riscv_cpu_local_irq_from_raw(raw: usize) -> Option<IrqId> {
-    let cause = raw & !RISCV_INTERRUPT_BIT;
+    // CLIC mode keeps the interrupt level in bits 23:16 and the input id in
+    // bits 11:0; direct mode leaves the cause in bits 11:0.
+    let cause = raw & 0x0fff;
     let hwirq = HwIrq(u32::try_from(cause).ok()?);
     riscv_cpu_local_hwirq_is_runtime_irq(hwirq).then_some(IrqId::new(CPU_LOCAL_IRQ_DOMAIN, hwirq))
 }
@@ -233,10 +256,11 @@ pub(crate) fn riscv_source_from_plic_hwirq(
 pub(crate) fn riscv_resolve_controller_line(
     source: IrqSource,
     is_plic_domain: impl FnOnce() -> bool,
+    clic_active: bool,
 ) -> Result<(), IrqError> {
     match source {
         IrqSource::ControllerLine { domain, hwirq } if domain == CPU_LOCAL_IRQ_DOMAIN => {
-            if riscv_cpu_local_hwirq_is_runtime_irq(hwirq) {
+            if riscv_cpu_local_hwirq_is_valid(hwirq, clic_active) {
                 Ok(())
             } else {
                 Err(IrqError::InvalidIrq)
@@ -410,6 +434,51 @@ mod tests {
     }
 
     #[test]
+    fn riscv_clic_hwirq_validation_accepts_external_inputs() {
+        for input in [RISCV_CLIC_EXT_INPUT_MIN, 32, RISCV_CLIC_EXT_INPUT_MAX - 1] {
+            assert!(riscv_cpu_local_hwirq_is_valid(HwIrq(input as u32), true));
+        }
+        assert!(riscv_cpu_local_hwirq_is_valid(
+            HwIrq(RISCV_S_SOFT_CAUSE as u32),
+            true
+        ));
+        assert!(riscv_cpu_local_hwirq_is_valid(
+            HwIrq(RISCV_S_TIMER_CAUSE as u32),
+            true
+        ));
+        assert!(!riscv_cpu_local_hwirq_is_valid(HwIrq(15), true));
+        assert!(!riscv_cpu_local_hwirq_is_valid(
+            HwIrq(RISCV_CLIC_EXT_INPUT_MAX as u32),
+            true
+        ));
+        assert!(!riscv_cpu_local_hwirq_is_valid(
+            HwIrq(RISCV_S_EXT_CAUSE as u32),
+            true
+        ));
+        assert!(!riscv_cpu_local_hwirq_is_valid(
+            HwIrq(RISCV_CLIC_EXT_INPUT_MIN as u32),
+            false
+        ));
+        assert!(riscv_cpu_local_hwirq_is_valid(
+            HwIrq(RISCV_S_EXT_CAUSE as u32),
+            false
+        ));
+    }
+
+    #[test]
+    fn riscv_cpu_local_irq_from_raw_ignores_clic_status_bits() {
+        let raw = RISCV_INTERRUPT_BIT | (1 << 29) | (7 << 16) | RISCV_S_SOFT_CAUSE;
+
+        assert_eq!(
+            riscv_cpu_local_irq_from_raw(raw),
+            Some(IrqId::new(
+                CPU_LOCAL_IRQ_DOMAIN,
+                HwIrq(RISCV_S_SOFT_CAUSE as u32)
+            ))
+        );
+    }
+
+    #[test]
     fn riscv_plic_sources_are_nonzero_and_bounded() {
         assert_eq!(riscv_plic_hwirq_from_source(1, 8), Ok(HwIrq(1)));
         assert_eq!(riscv_plic_hwirq_from_source(8, 8), Ok(HwIrq(8)));
@@ -471,14 +540,30 @@ mod tests {
             hwirq: HwIrq(10),
         };
 
-        assert_eq!(riscv_resolve_controller_line(cpu_local, || false), Ok(()));
         assert_eq!(
-            riscv_resolve_controller_line(invalid_cpu_local, || false),
+            riscv_resolve_controller_line(cpu_local, || false, false),
+            Ok(())
+        );
+        assert_eq!(
+            riscv_resolve_controller_line(invalid_cpu_local, || false, false),
             Err(IrqError::InvalidIrq)
         );
-        assert_eq!(riscv_resolve_controller_line(plic, || true), Ok(()));
+        assert_eq!(riscv_resolve_controller_line(plic, || true, false), Ok(()));
         assert_eq!(
-            riscv_resolve_controller_line(other, || false),
+            riscv_resolve_controller_line(other, || false, false),
+            Err(IrqError::InvalidIrq)
+        );
+
+        let clic_external = IrqSource::ControllerLine {
+            domain: CPU_LOCAL_IRQ_DOMAIN,
+            hwirq: HwIrq(RISCV_CLIC_EXT_INPUT_MIN as u32),
+        };
+        assert_eq!(
+            riscv_resolve_controller_line(clic_external, || false, true),
+            Ok(())
+        );
+        assert_eq!(
+            riscv_resolve_controller_line(clic_external, || false, false),
             Err(IrqError::InvalidIrq)
         );
     }

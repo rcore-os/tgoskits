@@ -1,8 +1,22 @@
 //! CLIC S-mode window discovery for the ESP32-S31 SoC family.
 //!
 //! The CLIC register block belongs to the CPU trap interface owned by
-//! `ax_cpu`; this module only finds the window described by the firmware or
-//! embedded FDT and hands it over.
+//! `ax_cpu`; this module only finds the per-input window described by the
+//! firmware or embedded FDT and hands it over.
+
+/// Offset of the S-mode per-input window inside the CLIC register block.
+const CLIC_PER_INPUT_OFFSET: usize = 0x1000;
+/// Size of one hart's S-mode per-input window.
+const CLIC_PER_INPUT_WINDOW: usize = 0x1000;
+
+fn per_input_window() -> Option<core::ops::Range<usize>> {
+    if let Some(reg) = someboot::fdt_compatible_named_reg(&["esp,esp32s31-clic"], "clic") {
+        let start = reg.start.checked_add(CLIC_PER_INPUT_OFFSET)?;
+        let end = start.checked_add(CLIC_PER_INPUT_WINDOW)?;
+        return (end <= reg.end).then_some(start..end);
+    }
+    someboot::fdt_compatible_reg(&["riscv,clic"])
+}
 
 /// Maps the CLIC window and switches the local trap vector into CLIC mode.
 ///
@@ -13,7 +27,7 @@ pub(crate) fn init() {
     if ax_cpu::boot::clic_initialized() {
         return;
     }
-    let Some(reg) = someboot::fdt_compatible_reg(&["riscv,clic", "esp,esp32s31-clic"]) else {
+    let Some(reg) = per_input_window() else {
         return;
     };
     match crate::common::ioremap(reg.start as u64, reg.len()) {

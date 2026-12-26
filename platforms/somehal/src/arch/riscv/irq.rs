@@ -160,6 +160,14 @@ pub(super) fn systick_irq() -> IrqId {
     riscv_cpu_local_irq_from_raw(RISCV_S_TIMER_IRQ).expect("supervisor timer IRQ")
 }
 
+#[cfg(target_arch = "riscv32")]
+pub(super) fn clic_external_irq(input: usize) -> ActiveIrq {
+    ActiveIrq {
+        id: IrqId::new(crate::irq::CPU_LOCAL_IRQ_DOMAIN, HwIrq(input as u32)),
+        completion: Completion::None,
+    }
+}
+
 pub(super) fn local_irq_set_enable(raw: usize, enable: bool) -> Result<(), IrqError> {
     #[cfg(target_arch = "riscv32")]
     if super::clic::is_active() {
