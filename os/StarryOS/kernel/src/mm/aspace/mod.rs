@@ -42,6 +42,10 @@ mod accounting;
 mod swap;
 pub(crate) use swap::{swap_free_bytes, swap_usage};
 mod advice;
+#[cfg(target_arch = "x86_64")]
+mod pin;
+#[cfg(target_arch = "x86_64")]
+pub use self::pin::{PinnedUserPage, pin_user_pages};
 mod backend;
 pub(crate) mod domain;
 pub mod lifecycle;

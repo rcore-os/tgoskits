@@ -215,6 +215,9 @@ runtime = "starry"
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 x86 = "0.52"
+ax-cpu = { workspace = true, features = ["virtualization"] }
+page-table-generic = { workspace = true }
+x86_vlapic = { workspace = true }
 
 [target.'cfg(any(target_arch = "riscv32", target_arch = "riscv64"))'.dependencies]
 riscv.workspace = true

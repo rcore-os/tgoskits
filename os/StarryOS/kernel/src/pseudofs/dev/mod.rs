@@ -21,6 +21,8 @@ mod fb;
 pub mod ion;
 mod irq_service;
 mod kmsg;
+#[cfg(target_arch = "x86_64")]
+mod kvm;
 #[cfg(feature = "k230-kpu")]
 mod kpu;
 #[cfg(feature = "dev-log")]
@@ -781,6 +783,8 @@ fn builder(
         })
         .expect("loop control metadata");
     root.add("loop-control", control.into_ops());
+    #[cfg(target_arch = "x86_64")]
+    kvm::register_dev_node(&fs, &mut root);
 
     // Input devices
     root.add(
