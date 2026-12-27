@@ -25,8 +25,8 @@ bit = "0.1.1"
 # `ax_sync::Mutex`: registering or cancelling a host timer may allocate or wait,
 # so task serialization must not use a non-sleeping raw lock. The hard-timer
 # callback itself only touches the registration's short IRQ-safe arm state.
-ax-sync = { workspace = true, features = ["sleep"] }
+ax-sync = { workspace = true, features = ["context", "mutex", "spin"] }
 
 [dev-dependencies]
 ax-crate-interface = { workspace = true }
-ax-sync = { path = "../../os/arceos/modules/axsync", features = ["host-test"] }
+ax-sync = { path = "../../components/ax-sync", default-features = false, features = ["context", "mutex", "spin", "host-test"] }

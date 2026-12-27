@@ -3794,7 +3794,10 @@ mod tests {
             false,
         )
         .unwrap();
-        aspace.lock().map(start, size, flags, false, operation.clone()).unwrap();
+        aspace
+            .lock()
+            .map(start, size, flags, false, operation.clone())
+            .unwrap();
 
         let pin = owner.pin().unwrap();
         let before = rmap_mm_registry_lookup_count_for_test();
@@ -3837,7 +3840,11 @@ mod tests {
         let before_populate = rmap_mm_registry_lookup_count_for_test();
         aspace
             .lock()
-            .populate_area(start + PAGE_SIZE_4K * 3, PAGE_SIZE_4K * 3, MappingFlags::READ)
+            .populate_area(
+                start + PAGE_SIZE_4K * 3,
+                PAGE_SIZE_4K * 3,
+                MappingFlags::READ,
+            )
             .unwrap();
         assert_eq!(
             rmap_mm_registry_lookup_count_for_test() - before_populate,

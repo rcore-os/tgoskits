@@ -237,9 +237,9 @@ impl MemoryFs {
             used_bytes: AtomicU64::new(0),
             inode_limit,
             used_inodes: AtomicU64::new(0),
-            inodes: RawSpinLock::new(Slab::new()),
-            root: RawSpinLock::new(None),
-            mount_lease: RawSpinLock::new(Weak::new()),
+            inodes: RawSpinLock::new_initialized(Slab::new()),
+            root: RawSpinLock::new_initialized(None),
+            mount_lease: RawSpinLock::new_initialized(Weak::new()),
         });
         let root_ino = Inode::new(
             &handle,
@@ -438,7 +438,7 @@ struct DirContent {
 impl Default for DirContent {
     fn default() -> Self {
         Self {
-            entries: RawSpinLock::new(DirectoryNames::default()),
+            entries: RawSpinLock::new_initialized(DirectoryNames::default()),
             next_cookie: AtomicU64::new(3),
         }
     }
@@ -535,11 +535,11 @@ impl Inode {
         let result = Arc::new(Self {
             fs: Arc::downgrade(fs),
             ino,
-            metadata: RawSpinLock::new(metadata),
+            metadata: RawSpinLock::new_initialized(metadata),
             metadata_lock: InodeLock::new(),
             content,
-            user_data: axfs_ng_vfs::RawSpinLock::new(user_data),
-            xattrs: Mutex::new(BTreeMap::new()),
+            user_data: axfs_ng_vfs::RawSpinLock::new_initialized(user_data),
+            xattrs: Mutex::new_initialized(BTreeMap::new()),
         });
         entry.insert(result.clone());
         drop(inodes);
