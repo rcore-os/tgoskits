@@ -1,7 +1,11 @@
+#[cfg(feature = "verus")]
+use vstd::prelude::*;
+
 use super::*;
 
 /// In-memory extent-tree node representation.
 #[derive(Clone)]
+#[cfg_attr(feature = "verus", verus_verify)]
 pub enum ExtentNode {
     /// Leaf node with `eh_depth == 0` followed by `Ext4Extent` entries.
     Leaf {

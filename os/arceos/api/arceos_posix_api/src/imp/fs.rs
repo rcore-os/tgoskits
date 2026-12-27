@@ -2,10 +2,12 @@ use alloc::sync::Arc;
 use core::{
     ffi::{c_char, c_int},
     mem::size_of,
-    time::Duration,
 };
 
-use ax_fs_ng::fops::{DirHandle, OpenEntry, OpenOptions};
+use ax_fs_ng::{
+    FileTime, TimeUpdate,
+    fops::{DirHandle, OpenEntry, OpenOptions},
+};
 use ax_io::{PollState, SeekFrom};
 
 use super::fd_ops::{FileLike, get_file_like};
@@ -105,16 +107,16 @@ fn metadata_to_stat(metadata: ax_fs_ng::fops::FileAttr) -> ctypes::stat {
         st_size: metadata.size as _,
         st_blksize: metadata.block_size as _,
         st_blocks: metadata.blocks as _,
-        st_atime: duration_to_timespec(metadata.atime),
-        st_mtime: duration_to_timespec(metadata.mtime),
-        st_ctime: duration_to_timespec(metadata.ctime),
+        st_atime: file_time_to_timespec(metadata.atime),
+        st_mtime: file_time_to_timespec(metadata.mtime),
+        st_ctime: file_time_to_timespec(metadata.ctime),
     }
 }
 
-fn duration_to_timespec(duration: Duration) -> ctypes::timespec {
+fn file_time_to_timespec(time: FileTime) -> ctypes::timespec {
     ctypes::timespec {
-        tv_sec: duration.as_secs() as _,
-        tv_nsec: duration.subsec_nanos() as _,
+        tv_sec: time.sec() as _,
+        tv_nsec: time.nsec() as _,
     }
 }
 
@@ -392,45 +394,30 @@ pub unsafe fn sys_futimens(fd: c_int, times: *const ctypes::timespec) -> c_int {
     syscall_body!(sys_futimens, {
         let file = File::from_fd(fd)?;
         let (atime, mtime) = unsafe { futimens_times(times)? };
-        if atime.is_none() && mtime.is_none() {
-            return Ok(0);
-        }
         file.inner.lock().set_times(atime, mtime)?;
         Ok(0)
     })
 }
 
-unsafe fn futimens_times(
-    times: *const ctypes::timespec,
-) -> PosixResult<(Option<Duration>, Option<Duration>)> {
-    let now = ax_hal::time::wall_time();
+unsafe fn futimens_times(times: *const ctypes::timespec) -> PosixResult<(TimeUpdate, TimeUpdate)> {
     if times.is_null() {
-        return Ok((Some(now), Some(now)));
+        return Ok((TimeUpdate::Now, TimeUpdate::Now));
     }
 
     let times = unsafe { core::slice::from_raw_parts(times, 2) };
     Ok((
-        file_time_from_timespec(times[0], now)?,
-        file_time_from_timespec(times[1], now)?,
+        time_update_from_timespec(times[0])?,
+        time_update_from_timespec(times[1])?,
     ))
 }
 
-fn file_time_from_timespec(
-    timespec: ctypes::timespec,
-    now: Duration,
-) -> PosixResult<Option<Duration>> {
+fn time_update_from_timespec(timespec: ctypes::timespec) -> PosixResult<TimeUpdate> {
     match timespec.tv_nsec {
-        UTIME_NOW => Ok(Some(now)),
-        UTIME_OMIT => Ok(None),
-        nanoseconds
-            if (0..=u32::MAX as i64).contains(&timespec.tv_sec)
-                && (0..1_000_000_000).contains(&nanoseconds) =>
-        {
-            Ok(Some(Duration::new(
-                timespec.tv_sec as u64,
-                nanoseconds as u32,
-            )))
-        }
+        UTIME_NOW => Ok(TimeUpdate::Now),
+        UTIME_OMIT => Ok(TimeUpdate::Omit),
+        nanoseconds if (0..1_000_000_000).contains(&nanoseconds) => Ok(TimeUpdate::Set(
+            FileTime::new(timespec.tv_sec, nanoseconds as u32).ok_or(PosixError::EINVAL)?,
+        )),
         _ => Err(PosixError::EINVAL),
     }
 }
@@ -612,9 +599,9 @@ mod tests {
             block_size: 4096,
             blocks: 16,
             rdev: Default::default(),
-            atime: Duration::new(10, 11),
-            mtime: Duration::new(12, 13),
-            ctime: Duration::new(14, 15),
+            atime: FileTime::new(-10, 11).unwrap(),
+            mtime: FileTime::new(12, 13).unwrap(),
+            ctime: FileTime::new(14, 15).unwrap(),
         };
 
         let stat = metadata_to_stat(metadata);
@@ -628,7 +615,7 @@ mod tests {
         assert_eq!(stat.st_size, 4097);
         assert_eq!(stat.st_blksize, 4096);
         assert_eq!(stat.st_blocks, 16);
-        assert_eq!(stat.st_atime.tv_sec, 10);
+        assert_eq!(stat.st_atime.tv_sec, -10);
         assert_eq!(stat.st_atime.tv_nsec, 11);
         assert_eq!(stat.st_mtime.tv_sec, 12);
         assert_eq!(stat.st_mtime.tv_nsec, 13);
@@ -637,63 +624,44 @@ mod tests {
     }
 
     #[test]
-    fn file_time_from_timespec_handles_linux_special_values() {
-        let now = Duration::new(30, 40);
-
+    fn time_update_from_timespec_handles_linux_special_values_and_pre_epoch() {
         assert_eq!(
-            file_time_from_timespec(
-                ctypes::timespec {
-                    tv_sec: 0,
-                    tv_nsec: UTIME_NOW as _,
-                },
-                now,
-            ),
-            Ok(Some(now))
+            time_update_from_timespec(ctypes::timespec {
+                tv_sec: -99,
+                tv_nsec: UTIME_NOW as _,
+            }),
+            Ok(TimeUpdate::Now)
         );
         assert_eq!(
-            file_time_from_timespec(
-                ctypes::timespec {
-                    tv_sec: 0,
-                    tv_nsec: UTIME_OMIT as _,
-                },
-                now,
-            ),
-            Ok(None)
+            time_update_from_timespec(ctypes::timespec {
+                tv_sec: -99,
+                tv_nsec: UTIME_OMIT as _,
+            }),
+            Ok(TimeUpdate::Omit)
+        );
+        assert_eq!(
+            time_update_from_timespec(ctypes::timespec {
+                tv_sec: -1,
+                tv_nsec: 250_000_000,
+            }),
+            Ok(TimeUpdate::Set(FileTime::new(-1, 250_000_000).unwrap()))
         );
     }
 
     #[test]
-    fn file_time_from_timespec_rejects_invalid_values() {
-        let now = Duration::ZERO;
-
+    fn time_update_from_timespec_rejects_invalid_subseconds() {
         assert_eq!(
-            file_time_from_timespec(
-                ctypes::timespec {
-                    tv_sec: -1,
-                    tv_nsec: 0,
-                },
-                now,
-            ),
+            time_update_from_timespec(ctypes::timespec {
+                tv_sec: 0,
+                tv_nsec: -1,
+            }),
             Err(PosixError::EINVAL)
         );
         assert_eq!(
-            file_time_from_timespec(
-                ctypes::timespec {
-                    tv_sec: 0,
-                    tv_nsec: 1_000_000_000,
-                },
-                now,
-            ),
-            Err(PosixError::EINVAL)
-        );
-        assert_eq!(
-            file_time_from_timespec(
-                ctypes::timespec {
-                    tv_sec: u32::MAX as i64 + 1,
-                    tv_nsec: 0,
-                },
-                now,
-            ),
+            time_update_from_timespec(ctypes::timespec {
+                tv_sec: 0,
+                tv_nsec: 1_000_000_000,
+            }),
             Err(PosixError::EINVAL)
         );
     }

@@ -23,6 +23,20 @@ pub enum PiWaitStateError {
     WaiterAlreadyBlocked,
 }
 
+/// Errors changing one priority field of a thread's current base policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum SetPriorityError {
+    /// The value is outside the current scheduling class's range.
+    #[error("priority outside the current scheduling class's range")]
+    OutOfRange,
+    /// Deadline and kernel stopper tasks have no numeric priority to set.
+    #[error("the current scheduling class has no numeric priority")]
+    Unsupported,
+    /// The scheduler rejected the transaction.
+    #[error(transparent)]
+    Task(#[from] TaskError),
+}
+
 /// Errors produced by task-system operations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum TaskError {

@@ -21,6 +21,7 @@ rdif-block
 aic8800
 rdif-eth
 ax-runtime
+ax-std
 ax-block
 ax-fs-ng
 ax-io
@@ -85,6 +86,7 @@ axvirtio-blk
 axvirtio-common
 axvirtio-net
 axvm
+axvm-execution
 axvmconfig
 riscv-h
 virtualization-tests
@@ -103,3 +105,4 @@ arceos-test-build
 tg-studio
 claude-code-runner
 starry-harness-terminal
+tg-xtask

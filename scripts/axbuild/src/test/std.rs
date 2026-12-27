@@ -191,11 +191,18 @@ const AX_CONFIG_FEATURE_PROFILES: &[PackageFeatureProfile] = &[PackageFeaturePro
     features: &["toml", "schema"],
 }];
 
-const SOMEBOOT_FEATURE_PROFILES: &[PackageFeatureProfile] = &[PackageFeatureProfile {
-    name: "boot-resources",
-    no_default_features: false,
-    features: &["boot-resources"],
-}];
+const SOMEBOOT_FEATURE_PROFILES: &[PackageFeatureProfile] = &[
+    PackageFeatureProfile {
+        name: "boot-resources",
+        no_default_features: false,
+        features: &["boot-resources"],
+    },
+    PackageFeatureProfile {
+        name: "boot-resources+x86_64-elf",
+        no_default_features: false,
+        features: &["boot-resources", "x86_64-elf"],
+    },
+];
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct CargoTestInvocation {
     package: String,
@@ -447,6 +454,7 @@ fn package_feature_profiles(package: &str) -> Option<&'static [PackageFeaturePro
         | "ax-log"
         | "ax-task"
         | "ax-runtime"
+        | "ax-std"
         | "ax-api"
         | "ax-posix-api"
         | "rdrive"

@@ -203,11 +203,11 @@ fn new_overlayfs(domain: &Arc<VfsDomain>, mut options: OverlayOptions) -> VfsRes
     let fs = Arc::new(OverlayFs {
         domain: domain.clone(),
         work_dir: options.work_dir,
-        root: RawSpinLock::new(None),
+        root: RawSpinLock::new_initialized(None),
         next_inode: AtomicU64::new(1),
         owners: InodeOwners::default(),
         #[cfg(all(test, feature = "host-test"))]
-        fault: ax_sync::Mutex::new(None),
+        fault: ax_sync::Mutex::new_initialized(None),
     });
     let root = OverlayDir::entry(
         fs.clone(),

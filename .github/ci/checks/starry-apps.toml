@@ -62,3 +62,29 @@ docker run --rm \
       cargo xtask starry app qemu -t nixos --arch x86_64 --cap nix
   '
 '''
+
+# apps/.ignore excludes stress workloads from --all. Run this batch independently.
+
+[[check]]
+id = "starry-concurrency-stress-x86-64"
+name = "QEMU x86_64 · System concurrency stress"
+events = ["schedule"]
+command = "cargo xtask starry app qemu -t stress/system-concurrency --arch x86_64"
+
+[[check]]
+id = "starry-concurrency-stress-aarch64"
+name = "QEMU aarch64 · System concurrency stress"
+events = ["schedule"]
+command = "cargo xtask starry app qemu -t stress/system-concurrency --arch aarch64"
+
+[[check]]
+id = "starry-concurrency-stress-riscv64"
+name = "QEMU riscv64 · System concurrency stress"
+events = ["schedule"]
+command = "cargo xtask starry app qemu -t stress/system-concurrency --arch riscv64"
+
+[[check]]
+id = "starry-concurrency-stress-loongarch64"
+name = "QEMU loongarch64 · System concurrency stress"
+events = ["schedule"]
+command = "cargo xtask starry app qemu -t stress/system-concurrency --arch loongarch64"

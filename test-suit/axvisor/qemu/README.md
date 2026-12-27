@@ -70,7 +70,7 @@ Orange Pi 原生 benchmark 的入口与输入说明见 [`ivshmem-benchmark/READM
 
 ```sh
 cargo xtask axvisor test board \
-  --board orangepi-5-plus-ivshmem-benchmark \
+  --board orangepi-5-plus --test-case ivshmem-benchmark \
   --board-type OrangePi-5-Plus
 ```
 

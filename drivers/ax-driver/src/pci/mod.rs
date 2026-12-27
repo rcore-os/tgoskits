@@ -1717,7 +1717,7 @@ impl EndpointConfigAccess {
     fn new(bdf: DeviceFunction, endpoint: Endpoint) -> Self {
         Self {
             bdf,
-            endpoint: Arc::new(RawSpinLock::new(endpoint)),
+            endpoint: Arc::new(RawSpinLock::new_initialized(endpoint)),
         }
     }
 

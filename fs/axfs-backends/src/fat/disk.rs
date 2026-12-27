@@ -60,7 +60,7 @@ impl SeekableDisk {
         let read_buffer = vec![0u8; block_size].into_boxed_slice();
         let write_buffer = vec![0u8; block_size].into_boxed_slice();
         Self {
-            state: Arc::new(Mutex::new(SeekableDiskState {
+            state: Arc::new(Mutex::new_initialized(SeekableDiskState {
                 dev: RegionBlockDevice::new(dev, region),
                 directory_writes: VecDeque::new(),
                 directory_start: None,

@@ -399,19 +399,19 @@ impl PciRootBinding {
             host,
             root,
             router: Arc::new(EndpointRouter::new()),
-            lifecycle: Mutex::new(LifecycleSlot::new()),
-            operation_complete: Mutex::new(()),
-            pending_irq_withdrawals: Mutex::new(Vec::new()),
+            lifecycle: Mutex::new_initialized(LifecycleSlot::new()),
+            operation_complete: Mutex::new_initialized(()),
+            pending_irq_withdrawals: Mutex::new_initialized(Vec::new()),
             #[cfg(test)]
-            reset_handoff_hook: Mutex::new(None),
+            reset_handoff_hook: Mutex::new_initialized(None),
             #[cfg(test)]
-            deferred_withdrawal_hook: Mutex::new(None),
+            deferred_withdrawal_hook: Mutex::new_initialized(None),
             #[cfg(test)]
-            admission_open_hook: Mutex::new(None),
+            admission_open_hook: Mutex::new_initialized(None),
             #[cfg(test)]
-            completion_closing_hook: Mutex::new(None),
+            completion_closing_hook: Mutex::new_initialized(None),
             #[cfg(test)]
-            config_commit_hook: Mutex::new(None),
+            config_commit_hook: Mutex::new_initialized(None),
         }
     }
 

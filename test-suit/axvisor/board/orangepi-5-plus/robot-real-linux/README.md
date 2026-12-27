@@ -20,10 +20,10 @@ Linux 单客户机的两个启动配置加载 [共用 UART6 设备树](../robot/
 按测试要求架空车轮并留出机械臂活动空间。从工作站的 TGOSKits 仓库根目录执行：
 
 ```sh
-cargo xtask axvisor test board --board orangepi-5-plus-robot-real-linux
+cargo xtask axvisor test board --board orangepi-5-plus --test-case robot-real-linux
 ```
 
-AxVisor Nightly通过 [板卡用例](smoke/board-orangepi-5-plus-robot-real-linux.toml) 执行。两个
+AxVisor Nightly通过 [板卡用例](smoke/board-orangepi-5-plus.toml) 执行。两个
 10 秒性能窗口均须达到 28 FPS，三轮双向反馈须成功。模拟到球后执行一次抓取，
 随后在 2.5 秒内收臂并连续三次确认关节反馈落在容差内。完成最终停车后，
 脚本输出 `[ROBOT_CI] RESULT=PASS attempts=1`，板卡用例在同步完成后检查

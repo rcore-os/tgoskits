@@ -1,3 +1,4 @@
+cmdline = "quiet"
 args = [
     "-nographic",
     "-m",

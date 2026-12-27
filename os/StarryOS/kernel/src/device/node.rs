@@ -34,7 +34,7 @@ impl DeviceNode {
             node,
             ops,
             kind,
-            inode_data: RawSpinLock::new(inode_data),
+            inode_data: RawSpinLock::new_initialized(inode_data),
         })
     }
 
@@ -58,6 +58,8 @@ impl NodeOps for DeviceNode {
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()>;
 
     fn filesystem(&self) -> &dyn FilesystemOps;
+
+    fn metadata_lock(&self) -> Option<&axfs_ng_vfs::InodeLock>;
 
     fn sync(&self, data_only: bool) -> VfsResult<()> {
         self.ops.sync(data_only)

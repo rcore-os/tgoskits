@@ -39,11 +39,13 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       revision: ${{ steps.revision.outputs.sha }}
+      images: ${{ steps.matrix.outputs.images }}
       matrix: ${{ steps.matrix.outputs.starry_apps_matrix }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
         with:
+          persist-credentials: false
           # Scheduled checks follow dev; manual checks test the dispatched commit.
           ref: ${{ github.event_name == 'schedule' && 'dev' || github.sha }}
 
@@ -69,6 +71,7 @@ jobs:
     uses: ./.github/workflows/reusable-check-matrix.yml
     with:
       checkout_ref: ${{ needs.plan.outputs.revision }}
+      images: ${{ needs.plan.outputs.images }}
       matrix_json: ${{ needs.plan.outputs.matrix }}
       fail_fast: false
       save_cache: ${{ github.event_name == 'schedule' }}

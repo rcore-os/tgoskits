@@ -41,15 +41,17 @@ fn guest_fdt_policy() -> core::GuestFdtPolicy {
 #[cfg(all(test, not(any(target_arch = "aarch64", target_arch = "riscv64"))))]
 fn guest_fdt_policy() -> core::GuestFdtPolicy {
     core::GuestFdtPolicy {
+        require_host_resources: false,
         patch_provided: test_provided_patch,
-        decode_interrupt: |specifier| {
-            specifier
+        decode_interrupt: |_, specifier| {
+            Ok(specifier
                 .first()
                 .copied()
                 .map(|source| core::DecodedInterrupt {
                     source,
                     trigger: axdevice_base::InterruptTriggerMode::LevelTriggered,
-                })
+                    controller_trigger: None,
+                }))
         },
         guest_cpu_execution_property: core::tree::is_guest_cpu_execution_property,
     }

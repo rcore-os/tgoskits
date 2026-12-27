@@ -127,7 +127,7 @@ impl VirtualSwitch {
     /// port registry, the uplink worker and every guest delivery worker.
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            registry: Mutex::new(SwitchRegistry::default()),
+            registry: Mutex::new_initialized(SwitchRegistry::default()),
             stats: SwitchStats::default(),
         })
     }
@@ -503,7 +503,7 @@ mod tests {
                 id,
                 mac,
                 active: AtomicBool::new(true),
-                delivered: Mutex::new(alloc::vec::Vec::new()),
+                delivered: Mutex::new_initialized(alloc::vec::Vec::new()),
                 accept: AtomicUsize::new(usize::MAX),
                 notifications: AtomicUsize::new(0),
             })
