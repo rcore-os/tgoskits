@@ -19,6 +19,16 @@
       "owner": "harness-suite",
       "arches": ["x86_64"],
       "caps": ["D1_FS", "D2_SHELL", "D3_SEARCH", "D4_GIT", "D5_NET"]
+    },
+    {
+      "id": "codex-cli",
+      "adapter": "adapters/codex-cli/adapter.json",
+      "protocol": "openai_responses",
+      "tier": "required",
+      "status": "open-pr",
+      "owner": "harness-suite",
+      "arches": ["x86_64"],
+      "caps": ["D1_FS", "D2_SHELL", "D3_SEARCH", "D4_GIT", "D5_NET"]
     }
   ]
 }
