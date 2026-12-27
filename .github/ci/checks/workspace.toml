@@ -56,7 +56,7 @@ impact_packages = ["ax-task", "ax-sync", "rdrive", "irq-framework"]
 command = '''
 cargo check -p ax-task --target riscv32imac-unknown-none-elf -Z build-std=core,alloc --features rv32-single-hart
 cargo check -p ax-task --target riscv32imac-unknown-none-elf -Z build-std=core,alloc --features rv32-single-hart,fault-injection,lockdep,qperf-metrics,current-thread-exit-hook
-cargo check -p ax-sync --target riscv32imac-unknown-none-elf -Z build-std=core,alloc --features rv32-single-hart,sleep
+cargo check -p ax-sync --target riscv32imac-unknown-none-elf -Z build-std=core,alloc --features rv32-single-hart,mutex,spin,rwlock,context
 cargo check -p rdrive --target riscv32imac-unknown-none-elf -Z build-std=core,alloc --no-default-features --features ax-sync/rv32-single-hart
 '''
 
