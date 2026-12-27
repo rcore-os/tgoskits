@@ -318,7 +318,7 @@ fn new_serial_tty(number: usize, runtime: SerialRuntimeHandle) -> StarryResult<S
         port,
         input,
         is_console,
-        lifecycle_lock: Mutex::new(()),
+        lifecycle_lock: Mutex::new_initialized(()),
         started: AtomicBool::new(is_console),
     });
 
@@ -396,7 +396,7 @@ pub(super) fn new_test_serial_writer(
         port,
         input: SerialInput::Empty,
         is_console: false,
-        lifecycle_lock: Mutex::new(()),
+        lifecycle_lock: Mutex::new_initialized(()),
         started: AtomicBool::new(started),
     });
     SerialWriter { backend }

@@ -309,7 +309,7 @@ fn new_usb_serial_backend(
         index,
         provider,
         spawner,
-        session: Mutex::new(SessionState::new()),
+        session: Mutex::new_initialized(SessionState::new()),
         next_session_gen: AtomicU64::new(0),
         baudrate: AtomicU32::new(USB_SERIAL_DEFAULT_BAUDRATE),
         started: AtomicBool::new(false),
@@ -319,7 +319,7 @@ fn new_usb_serial_backend(
         dropped_rx: AtomicUsize::new(0),
         input_source: Arc::new(PollSet::new()),
         output_source: Arc::new(PollSet::new()),
-        output_lock: Mutex::new(()),
+        output_lock: Mutex::new_initialized(()),
         #[cfg(all(test, not(axtest)))]
         on_before_fail_tx: std::sync::Mutex::new(None),
         #[cfg(all(test, not(axtest)))]

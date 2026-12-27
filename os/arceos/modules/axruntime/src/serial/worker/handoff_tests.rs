@@ -146,7 +146,7 @@ fn fixture() -> (SerialRuntimeHandle, SerialWorker, Arc<Wire>) {
         rx_progress: WaitQueue::new(),
         console_progress: WaitQueue::new(),
         tx_progress: WaitQueue::new(),
-        tty_output_lock: SleepMutex::new(()),
+        tty_output_lock: SleepMutex::new_initialized(()),
         tty_output_contended: AtomicBool::new(false),
         log_barriers: AtomicUsize::new(0),
         lifecycle: RuntimeLifecycle::new(),
