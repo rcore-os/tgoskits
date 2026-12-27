@@ -2383,10 +2383,12 @@ fn namespace_lookup_prepares_outside_the_guard_and_checks_the_held_owner() {
     worker.join().unwrap();
 }
 
-#[test]
-fn seq_object_per_open_cache_discontinuous_refresh_and_auth() {
-    use alloc::borrow::Cow;
-    use core::{any::Any, sync::atomic::AtomicBool};
+mod seq_object_tests {
+    use alloc::{borrow::Cow, sync::Arc};
+    use core::{
+        any::Any,
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
 
     use axfs_ng_vfs::{
         OpenAccess, VfsError, VfsResult,
@@ -2448,183 +2450,311 @@ fn seq_object_per_open_cache_discontinuous_refresh_and_auth() {
         }
     }
 
-    let version = Arc::new(AtomicUsize::new(0));
-    let generations = Arc::new(AtomicUsize::new(0));
-    let validations = Arc::new(AtomicUsize::new(0));
-    let allowed = Arc::new(AtomicBool::new(true));
-    let context_epoch = Arc::new(AtomicUsize::new(1));
-    let interrupt_next_validate = Arc::new(AtomicBool::new(false));
-    let interrupt_next_read = Arc::new(AtomicBool::new(false));
-    let template = SeqObject::new(DynamicSeqOps {
-        version: version.clone(),
-        generations: generations.clone(),
-        validations: validations.clone(),
-        allowed: allowed.clone(),
-        context_epoch: context_epoch.clone(),
-        interrupt_next_validate: interrupt_next_validate.clone(),
-        interrupt_next_read: interrupt_next_read.clone(),
-    });
+    struct SeqFixture {
+        version: Arc<AtomicUsize>,
+        generations: Arc<AtomicUsize>,
+        validations: Arc<AtomicUsize>,
+        allowed: Arc<AtomicBool>,
+        context_epoch: Arc<AtomicUsize>,
+        interrupt_next_validate: Arc<AtomicBool>,
+        interrupt_next_read: Arc<AtomicBool>,
+        template: SeqObject,
+    }
 
-    // Two independent opens get isolated per-open state.
-    let fd1 = Arc::new(template.open(OpenAccess::READ).unwrap().unwrap());
-    let fd1_dup = Arc::clone(&fd1);
-    let fd2 = Arc::new(template.open(OpenAccess::READ).unwrap().unwrap());
+    impl SeqFixture {
+        fn new(initial_version: usize) -> Self {
+            let version = Arc::new(AtomicUsize::new(initial_version));
+            let generations = Arc::new(AtomicUsize::new(0));
+            let validations = Arc::new(AtomicUsize::new(0));
+            let allowed = Arc::new(AtomicBool::new(true));
+            let context_epoch = Arc::new(AtomicUsize::new(1));
+            let interrupt_next_validate = Arc::new(AtomicBool::new(false));
+            let interrupt_next_read = Arc::new(AtomicBool::new(false));
+            let template = SeqObject::new(DynamicSeqOps {
+                version: version.clone(),
+                generations: generations.clone(),
+                validations: validations.clone(),
+                allowed: allowed.clone(),
+                context_epoch: context_epoch.clone(),
+                interrupt_next_validate: interrupt_next_validate.clone(),
+                interrupt_next_read: interrupt_next_read.clone(),
+            });
+            Self {
+                version,
+                generations,
+                validations,
+                allowed,
+                context_epoch,
+                interrupt_next_validate,
+                interrupt_next_read,
+                template,
+            }
+        }
 
-    let mut buf = [0u8; 32];
-    // Ordinary zero-length read must not generate content or change cursor state.
-    assert_eq!(fd1.read_at(&mut [], 0).unwrap(), 0);
-    assert_eq!(generations.load(Ordering::Acquire), 0);
+        fn open(&self) -> Arc<SeqObject> {
+            Arc::new(self.template.open(OpenAccess::READ).unwrap().unwrap())
+        }
 
-    assert_eq!(fd1.read_at(&mut buf[..6], 0).unwrap(), 6);
-    assert_eq!(&buf[..6], b"alpha-");
-    assert_eq!(generations.load(Ordering::Acquire), 1);
+        fn generations(&self) -> usize {
+            self.generations.load(Ordering::Acquire)
+        }
 
-    // Advance underlying source within the SAME security context before continuing
-    // fd1 via dup and before opening fd2's first read.
-    version.store(1, Ordering::Release);
+        fn validations(&self) -> usize {
+            self.validations.load(Ordering::Acquire)
+        }
+    }
 
-    // Independent fd2 reads fresh version 1 without disturbing fd1's cached record.
-    let n2 = fd2.read_at(&mut buf, 0).unwrap();
-    assert_eq!(&buf[..n2], b"beta-99999\n");
-    assert_eq!(generations.load(Ordering::Acquire), 2);
+    #[test]
+    fn seq_object_shared_description_isolation_zero_len_and_discontinuous_refresh() {
+        let fx = SeqFixture::new(0);
+        let fd1 = fx.open();
+        let fd1_dup = Arc::clone(&fd1);
+        let fd2 = fx.open();
+        let mut buf = [0u8; 32];
 
-    // Dup handle shares fd1's open description and finishes the cached version 0 record + EOF
-    // without regenerating because the security context has not changed.
-    let n_tail = fd1_dup.read_at(&mut buf, 6).unwrap();
-    assert_eq!(&buf[..n_tail], b"12345\n");
-    assert_eq!(fd1.read_at(&mut buf, 12).unwrap(), 0);
-    assert_eq!(generations.load(Ordering::Acquire), 2);
+        // Zero-length read must not generate content or change cursor state.
+        assert_eq!(fd1.read_at(&mut [], 0).unwrap(), 0);
+        assert_eq!(fx.generations(), 0);
 
-    // Discontinuous non-zero pread (offset 5 != read_pos 12) must regenerate instead of reusing stale cache.
-    let n_jump = fd1.read_at(&mut buf, 5).unwrap();
-    assert_eq!(&buf[..n_jump], b"99999\n");
-    assert_eq!(generations.load(Ordering::Acquire), 3);
+        assert_eq!(fd1.read_at(&mut buf[..6], 0).unwrap(), 6);
+        assert_eq!(&buf[..6], b"alpha-");
+        assert_eq!(fx.generations(), 1);
 
-    // Past-EOF logical offset cursor semantics (Linux seq_read_iter):
-    // Generate len-8 record, pread at offset 10 -> 0 with read_pos = 10 (NOT clamped to 8).
-    // Even after underlying source grows to len 20:
-    //  - repeating pread at offset 10 is contiguous -> stays EOF without regenerating;
-    //  - moving to old EOF offset 8 is discontinuous (8 != 10) -> regenerates and reads grown tail!
-    let fd_eof = template.open(OpenAccess::READ).unwrap().unwrap();
-    version.store(2, Ordering::Release);
-    assert_eq!(fd_eof.read_at(&mut buf, 10).unwrap(), 0);
-    assert_eq!(generations.load(Ordering::Acquire), 4);
-    version.store(3, Ordering::Release);
-    assert_eq!(fd_eof.read_at(&mut buf, 10).unwrap(), 0);
-    assert_eq!(generations.load(Ordering::Acquire), 4);
-    let n_grown = fd_eof.read_at(&mut buf, 8).unwrap();
-    assert_eq!(&buf[..n_grown], b"89abcdefghij");
-    assert_eq!(generations.load(Ordering::Acquire), 5);
-    // Unconvertible / huge offset returns 0 and keeps read_pos at that logical offset.
-    assert_eq!(fd_eof.read_at(&mut buf, u64::MAX).unwrap(), 0);
-    assert_eq!(generations.load(Ordering::Acquire), 6);
-    assert_eq!(fd_eof.read_at(&mut buf, u64::MAX).unwrap(), 0);
-    assert_eq!(generations.load(Ordering::Acquire), 6);
+        // Advance source within the same security context.
+        fx.version.store(1, Ordering::Release);
 
-    // Revoking authorization rejects a cached tail read, discards the stale cache,
-    // and keeps rejecting non-zero offsets (no splicing!) until the caller restarts at offset 0.
-    version.store(4, Ordering::Release);
-    let fd3 = template.open(OpenAccess::READ).unwrap().unwrap();
-    assert_eq!(fd3.read_at(&mut buf[..2], 0).unwrap(), 2);
-    assert_eq!(&buf[..2], b"sh");
-    assert_eq!(generations.load(Ordering::Acquire), 7);
-    version.store(3, Ordering::Release);
-    allowed.store(false, Ordering::Release);
-    assert_eq!(
-        fd3.read_at(&mut buf, 2),
-        Err(VfsError::OperationNotPermitted)
-    );
-    allowed.store(true, Ordering::Release);
-    assert_eq!(
-        fd3.read_at(&mut buf, 2),
-        Err(VfsError::OperationNotPermitted)
-    );
-    assert_eq!(generations.load(Ordering::Acquire), 7);
-    let n_recovered = fd3.read_at(&mut buf, 0).unwrap();
-    assert_eq!(&buf[..n_recovered], b"0123456789abcdefghij");
-    assert_eq!(generations.load(Ordering::Acquire), 8);
+        // Independent open reads fresh version 1 without disturbing fd1's cache.
+        let n2 = fd2.read_at(&mut buf, 0).unwrap();
+        assert_eq!(&buf[..n2], b"beta-99999\n");
+        assert_eq!(fx.generations(), 2);
 
-    // Security-context switch while reader remains authorized: cached record is rejected
-    // and discarded on non-zero continuation, retries at non-zero offset still fail (no splice),
-    // and restarting from offset 0 generates a fresh record for the new context.
-    version.store(0, Ordering::Release);
-    let fd4 = template.open(OpenAccess::READ).unwrap().unwrap();
-    assert_eq!(fd4.read_at(&mut buf[..6], 0).unwrap(), 6);
-    assert_eq!(&buf[..6], b"alpha-");
-    assert_eq!(generations.load(Ordering::Acquire), 9);
-    version.store(1, Ordering::Release);
-    context_epoch.store(2, Ordering::Release);
-    assert_eq!(
-        fd4.read_at(&mut buf, 6),
-        Err(VfsError::OperationNotPermitted)
-    );
-    assert_eq!(
-        fd4.read_at(&mut buf, 6),
-        Err(VfsError::OperationNotPermitted)
-    );
-    assert_eq!(generations.load(Ordering::Acquire), 9);
-    let n_fresh = fd4.read_at(&mut buf, 0).unwrap();
-    assert_eq!(&buf[..n_fresh], b"beta-99999\n");
-    assert_eq!(generations.load(Ordering::Acquire), 10);
+        // Shared open description finishes version 0 and EOF without regenerating.
+        let val_before = fx.validations();
+        let n_tail = fd1_dup.read_at(&mut buf, 6).unwrap();
+        assert_eq!(&buf[..n_tail], b"12345\n");
+        assert_eq!(fd1.read_at(&mut buf, 12).unwrap(), 0);
+        assert_eq!(fx.generations(), 2);
+        assert_eq!(fx.validations() - val_before, 2);
 
-    // Retryable Interrupted during validate_record must preserve the cached record and
-    // read_pos so retrying at the same offset re-validates and serves the original tail
-    // without regenerating or splicing a newer record.
-    version.store(0, Ordering::Release);
-    let fd5 = template.open(OpenAccess::READ).unwrap().unwrap();
-    assert_eq!(fd5.read_at(&mut buf[..6], 0).unwrap(), 6);
-    assert_eq!(&buf[..6], b"alpha-");
-    assert_eq!(generations.load(Ordering::Acquire), 11);
-    version.store(1, Ordering::Release);
-    let val_before = validations.load(Ordering::Acquire);
-    interrupt_next_validate.store(true, Ordering::Release);
-    assert_eq!(fd5.read_at(&mut buf, 6), Err(VfsError::Interrupted));
-    assert_eq!(validations.load(Ordering::Acquire), val_before + 1);
-    assert_eq!(generations.load(Ordering::Acquire), 11);
-    // Retrying at offset 6 re-runs validation and delivers the cached version 0 tail.
-    let n_resumed = fd5.read_at(&mut buf, 6).unwrap();
-    assert_eq!(&buf[..n_resumed], b"12345\n");
-    assert_eq!(validations.load(Ordering::Acquire), val_before + 2);
-    assert_eq!(generations.load(Ordering::Acquire), 11);
-    assert_eq!(fd5.read_at(&mut buf, 12).unwrap(), 0);
-    assert_eq!(generations.load(Ordering::Acquire), 11);
+        // Discontinuous non-zero pread regenerates version 1.
+        let n_jump = fd1.read_at(&mut buf, 5).unwrap();
+        assert_eq!(&buf[..n_jump], b"99999\n");
+        assert_eq!(fx.generations(), 3);
+    }
 
-    // Interrupted followed by authorization revocation / context switch:
-    // the interrupted attempt preserves state, then the retry re-validates, fails with
-    // OperationNotPermitted, discards the record, rejects subsequent non-zero retries
-    // (even after an interrupted offset-0 attempt), and recovers cleanly at offset 0.
-    version.store(0, Ordering::Release);
-    let fd6 = template.open(OpenAccess::READ).unwrap().unwrap();
-    assert_eq!(fd6.read_at(&mut buf[..6], 0).unwrap(), 6);
-    assert_eq!(&buf[..6], b"alpha-");
-    assert_eq!(generations.load(Ordering::Acquire), 12);
-    version.store(1, Ordering::Release);
-    interrupt_next_validate.store(true, Ordering::Release);
-    assert_eq!(fd6.read_at(&mut buf, 6), Err(VfsError::Interrupted));
-    assert_eq!(generations.load(Ordering::Acquire), 12);
-    // Revoke access before retry: retry re-validates, rejects, and invalidates the record.
-    allowed.store(false, Ordering::Release);
-    assert_eq!(
-        fd6.read_at(&mut buf, 6),
-        Err(VfsError::OperationNotPermitted)
-    );
-    assert_eq!(generations.load(Ordering::Acquire), 12);
-    // Even after restoring access, non-zero offset stays rejected (no splicing).
-    allowed.store(true, Ordering::Release);
-    assert_eq!(
-        fd6.read_at(&mut buf, 6),
-        Err(VfsError::OperationNotPermitted)
-    );
-    // An interrupted offset-0 refresh must not clear invalidated_err for non-zero reads.
-    interrupt_next_read.store(true, Ordering::Release);
-    assert_eq!(fd6.read_at(&mut buf, 0), Err(VfsError::Interrupted));
-    assert_eq!(
-        fd6.read_at(&mut buf, 6),
-        Err(VfsError::OperationNotPermitted)
-    );
-    assert_eq!(generations.load(Ordering::Acquire), 12);
-    // Successful offset-0 read recovers with a fresh snapshot.
-    let n_recovered2 = fd6.read_at(&mut buf, 0).unwrap();
-    assert_eq!(&buf[..n_recovered2], b"beta-99999\n");
-    assert_eq!(generations.load(Ordering::Acquire), 13);
+    #[test]
+    fn seq_object_first_nonzero_eof_and_huge_offset() {
+        let fx = SeqFixture::new(2);
+        let fd = fx.open();
+        let mut buf = [0u8; 32];
+
+        // First non-zero pread past EOF generates once and keeps logical read_pos = 10.
+        assert_eq!(fd.read_at(&mut buf, 10).unwrap(), 0);
+        assert_eq!(fx.generations(), 1);
+
+        // Growing the source keeps contiguous offset 10 at EOF without regenerating.
+        fx.version.store(3, Ordering::Release);
+        assert_eq!(fd.read_at(&mut buf, 10).unwrap(), 0);
+        assert_eq!(fx.generations(), 1);
+
+        // Moving to offset 8 is discontinuous (8 != 10) and regenerates the grown record.
+        let n_grown = fd.read_at(&mut buf, 8).unwrap();
+        assert_eq!(&buf[..n_grown], b"89abcdefghij");
+        assert_eq!(fx.generations(), 2);
+
+        // Huge offset returns 0 and stays contiguous on repeat.
+        assert_eq!(fd.read_at(&mut buf, u64::MAX).unwrap(), 0);
+        assert_eq!(fx.generations(), 3);
+        assert_eq!(fd.read_at(&mut buf, u64::MAX).unwrap(), 0);
+        assert_eq!(fx.generations(), 3);
+    }
+
+    #[test]
+    fn seq_object_continuation_validation_denial_and_context_switch() {
+        // 1. Authorization denial on continuation invalidates non-zero reads until offset 0.
+        let fx_auth = SeqFixture::new(4);
+        let fd = fx_auth.open();
+        let mut buf = [0u8; 32];
+
+        assert_eq!(fd.read_at(&mut buf[..2], 0).unwrap(), 2);
+        assert_eq!(&buf[..2], b"sh");
+        assert_eq!(fx_auth.generations(), 1);
+
+        fx_auth.version.store(3, Ordering::Release);
+        fx_auth.allowed.store(false, Ordering::Release);
+        assert_eq!(fd.read_at(&mut buf, 2), Err(VfsError::OperationNotPermitted));
+        assert_eq!(fx_auth.validations(), 1);
+
+        fx_auth.allowed.store(true, Ordering::Release);
+        assert_eq!(fd.read_at(&mut buf, 2), Err(VfsError::OperationNotPermitted));
+        assert_eq!(fx_auth.generations(), 1);
+
+        let n_recovered = fd.read_at(&mut buf, 0).unwrap();
+        assert_eq!(&buf[..n_recovered], b"0123456789abcdefghij");
+        assert_eq!(fx_auth.generations(), 2);
+
+        // 2. Security-context switch while reader remains authorized.
+        let fx_ctx = SeqFixture::new(0);
+        let fd_ctx = fx_ctx.open();
+
+        assert_eq!(fd_ctx.read_at(&mut buf[..6], 0).unwrap(), 6);
+        assert_eq!(&buf[..6], b"alpha-");
+        assert_eq!(fx_ctx.generations(), 1);
+
+        fx_ctx.version.store(1, Ordering::Release);
+        fx_ctx.context_epoch.store(2, Ordering::Release);
+        assert_eq!(
+            fd_ctx.read_at(&mut buf, 6),
+            Err(VfsError::OperationNotPermitted)
+        );
+        assert_eq!(
+            fd_ctx.read_at(&mut buf, 6),
+            Err(VfsError::OperationNotPermitted)
+        );
+        assert_eq!(fx_ctx.generations(), 1);
+
+        let n_fresh = fd_ctx.read_at(&mut buf, 0).unwrap();
+        assert_eq!(&buf[..n_fresh], b"beta-99999\n");
+        assert_eq!(fx_ctx.generations(), 2);
+    }
+
+    #[test]
+    fn seq_object_interrupted_continuation_preserves_record_and_revalidates() {
+        // 1. Interrupted continuation preserves state and resumes original tail on retry.
+        let fx_ok = SeqFixture::new(0);
+        let fd_ok = fx_ok.open();
+        let mut buf = [0u8; 32];
+
+        assert_eq!(fd_ok.read_at(&mut buf[..6], 0).unwrap(), 6);
+        assert_eq!(&buf[..6], b"alpha-");
+        assert_eq!(fx_ok.generations(), 1);
+
+        fx_ok.version.store(1, Ordering::Release);
+        fx_ok.interrupt_next_validate.store(true, Ordering::Release);
+        assert_eq!(fd_ok.read_at(&mut buf, 6), Err(VfsError::Interrupted));
+        assert_eq!(fx_ok.validations(), 1);
+        assert_eq!(fx_ok.generations(), 1);
+
+        let n_resumed = fd_ok.read_at(&mut buf, 6).unwrap();
+        assert_eq!(&buf[..n_resumed], b"12345\n");
+        assert_eq!(fx_ok.validations(), 2);
+        assert_eq!(fx_ok.generations(), 1);
+        assert_eq!(fd_ok.read_at(&mut buf, 12).unwrap(), 0);
+        assert_eq!(fx_ok.generations(), 1);
+
+        // 2. Interrupted continuation followed by revocation invalidates non-zero retries.
+        let fx_rev = SeqFixture::new(0);
+        let fd_rev = fx_rev.open();
+
+        assert_eq!(fd_rev.read_at(&mut buf[..6], 0).unwrap(), 6);
+        assert_eq!(&buf[..6], b"alpha-");
+        assert_eq!(fx_rev.generations(), 1);
+
+        fx_rev.version.store(1, Ordering::Release);
+        fx_rev
+            .interrupt_next_validate
+            .store(true, Ordering::Release);
+        assert_eq!(fd_rev.read_at(&mut buf, 6), Err(VfsError::Interrupted));
+        assert_eq!(fx_rev.generations(), 1);
+
+        fx_rev.allowed.store(false, Ordering::Release);
+        assert_eq!(
+            fd_rev.read_at(&mut buf, 6),
+            Err(VfsError::OperationNotPermitted)
+        );
+        assert_eq!(fx_rev.generations(), 1);
+
+        fx_rev.allowed.store(true, Ordering::Release);
+        assert_eq!(
+            fd_rev.read_at(&mut buf, 6),
+            Err(VfsError::OperationNotPermitted)
+        );
+
+        fx_rev.interrupt_next_read.store(true, Ordering::Release);
+        assert_eq!(fd_rev.read_at(&mut buf, 0), Err(VfsError::Interrupted));
+        assert_eq!(
+            fd_rev.read_at(&mut buf, 6),
+            Err(VfsError::OperationNotPermitted)
+        );
+        assert_eq!(fx_rev.generations(), 1);
+
+        let n_recovered = fd_rev.read_at(&mut buf, 0).unwrap();
+        assert_eq!(&buf[..n_recovered], b"beta-99999\n");
+        assert_eq!(fx_rev.generations(), 2);
+    }
+
+    #[test]
+    fn seq_object_refresh_failure_invalidates_protected_record_against_splicing() {
+        // 1. Denied offset=0 refresh on a shared open description must invalidate
+        //    the previously cached prefix so a later read at offset 6 cannot splice
+        //    the tail of a newly generated record after authorization returns.
+        let fx = SeqFixture::new(0);
+        let fd1 = fx.open();
+        let fd1_dup = Arc::clone(&fd1);
+        let fd_independent = fx.open();
+        let mut buf = [0u8; 32];
+
+        assert_eq!(fd1.read_at(&mut buf[..6], 0).unwrap(), 6);
+        assert_eq!(&buf[..6], b"alpha-");
+        assert_eq!(fx.generations(), 1);
+
+        fx.allowed.store(false, Ordering::Release);
+        assert_eq!(
+            fd1_dup.read_at(&mut buf, 0),
+            Err(VfsError::OperationNotPermitted)
+        );
+
+        fx.allowed.store(true, Ordering::Release);
+        fx.version.store(1, Ordering::Release);
+        assert_eq!(
+            fd1.read_at(&mut buf, 6),
+            Err(VfsError::OperationNotPermitted)
+        );
+        assert_eq!(fx.generations(), 1);
+
+        // An independent open description must remain unaffected.
+        let n_ind = fd_independent.read_at(&mut buf, 0).unwrap();
+        assert_eq!(&buf[..n_ind], b"beta-99999\n");
+        assert_eq!(fx.generations(), 2);
+
+        // Interrupted offset=0 refresh while invalidated must keep non-zero reads
+        // rejected; only a successful offset=0 read recovers.
+        fx.interrupt_next_read.store(true, Ordering::Release);
+        assert_eq!(fd1.read_at(&mut buf, 0), Err(VfsError::Interrupted));
+        assert_eq!(
+            fd1.read_at(&mut buf, 6),
+            Err(VfsError::OperationNotPermitted)
+        );
+        assert_eq!(fx.generations(), 2);
+
+        let n_rec = fd1.read_at(&mut buf, 0).unwrap();
+        assert_eq!(&buf[..n_rec], b"beta-99999\n");
+        assert_eq!(fx.generations(), 3);
+
+        // 2. Denied discontinuous non-zero refresh on a Ready protected record
+        //    must also transition to Invalidated and block later non-zero reads.
+        let fx2 = SeqFixture::new(0);
+        let fd2 = fx2.open();
+        assert_eq!(fd2.read_at(&mut buf[..6], 0).unwrap(), 6);
+        assert_eq!(&buf[..6], b"alpha-");
+        assert_eq!(fx2.generations(), 1);
+
+        fx2.allowed.store(false, Ordering::Release);
+        assert_eq!(
+            fd2.read_at(&mut buf, 2),
+            Err(VfsError::OperationNotPermitted)
+        );
+
+        fx2.allowed.store(true, Ordering::Release);
+        fx2.version.store(1, Ordering::Release);
+        assert_eq!(
+            fd2.read_at(&mut buf, 6),
+            Err(VfsError::OperationNotPermitted)
+        );
+        assert_eq!(fx2.generations(), 1);
+
+        let n_rec2 = fd2.read_at(&mut buf, 0).unwrap();
+        assert_eq!(&buf[..n_rec2], b"beta-99999\n");
+        assert_eq!(fx2.generations(), 2);
+    }
 }
