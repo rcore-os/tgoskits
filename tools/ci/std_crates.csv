@@ -16,6 +16,8 @@ trait-ffi
 irq-framework
 rdif-base
 rdif-cpufreq
+rdif-intc
+rdif-msi
 rdrive
 mmio-api
 axbacktrace
@@ -58,6 +60,7 @@ intel-hda
 motorcomm-yt6801
 nvme-driver
 dwmac
+pcie
 realtek-rtl8125
 rockchip-jpeg
 rockchip-npu

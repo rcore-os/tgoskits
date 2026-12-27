@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! glue: probe MADT -> ioremap -> IoApicIntc::new(&infos)
-//!     -> alloc_irq_domain -> dev.register(rdif_intc::Intc::new(domain, intc))
+//!     -> register_root -> dev.register(rdif_intc::Intc::new(domain, intc))
 //! ```
 //!
 //! Firmware route resolution (ACPI GSI -> controller/input/trigger lookup)
@@ -181,6 +181,18 @@ impl DriverGeneric for IoApicIntc {
 }
 
 impl Interface for IoApicIntc {
+    fn validate_irq(&self, hwirq: HwIrq) -> Result<(), IrqError> {
+        if self
+            .ioapics
+            .iter()
+            .any(|ioapic| ioapic.contains_gsi(hwirq.0))
+        {
+            Ok(())
+        } else {
+            Err(IrqError::InvalidIrq)
+        }
+    }
+
     fn supports_acpi_gsi(&self, route: &AcpiGsiRoute) -> bool {
         route.controller == AcpiGsiController::IoApic
             && self

@@ -1,7 +1,6 @@
 //! x86_64 platform integration for IOAPIC, LAPIC, MSI, and timer interrupts.
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
 
 use ax_lazyinit::OnceLock;
 use rdif_intc::{AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger};
@@ -28,15 +27,15 @@ mod vector;
 #[cfg(test)]
 use vector::{APIC_ERROR_VECTOR, APIC_IPI_VECTOR, APIC_TIMER_VECTOR, ioapic_gsi_irq_id};
 use vector::{
-    SPURIOUS_VECTOR, lapic_ipi_irq_id, lapic_timer_irq_id, local_vector_irq_id,
-    validate_external_vector,
+    SPURIOUS_VECTOR, VectorClaim, X86IoApicCpuInterface, lapic_ipi_irq_id, lapic_timer_irq_id,
+    local_vector_irq_id,
 };
-
-const IRQ_ROUTE_VALID: u64 = 1 << 63;
 
 static IOAPIC_CPU_IF: X86IoApicCpuInterface = X86IoApicCpuInterface::new();
 // Publish during probe: hard-IRQ masking must not look up either registry.
-static IOAPIC_INTC: OnceLock<rdrive::Device<rdif_intc::Intc>> = OnceLock::new();
+// The controller handle carries its own domain identity so control paths can
+// validate an IRQ without querying the domain registry.
+static IOAPIC_INTC: OnceLock<(IrqDomainId, rdrive::Device<rdif_intc::Intc>)> = OnceLock::new();
 
 /// x86_64 platform operations used by the generic IRQ framework.
 pub struct Plat;
@@ -54,57 +53,6 @@ module_driver!(
     }],
 );
 
-struct X86IoApicCpuInterface {
-    vector_routes: [AtomicU64; 256],
-}
-
-impl X86IoApicCpuInterface {
-    const fn new() -> Self {
-        Self {
-            vector_routes: [const { AtomicU64::new(0) }; 256],
-        }
-    }
-
-    fn remember_vector_route(&self, vector: usize, irq: IrqId) -> Result<u8, IrqError> {
-        let vector_u8 = validate_external_vector(vector)?;
-        let encoded = encode_irq_id(irq);
-        let slot = &self.vector_routes[usize::from(vector_u8)];
-
-        match slot.compare_exchange(0, encoded, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => Ok(vector_u8),
-            Err(existing) if existing == encoded => Ok(vector_u8),
-            Err(_) => Err(IrqError::Busy),
-        }
-    }
-
-    fn irq_for_vector(&self, vector: usize) -> Option<IrqId> {
-        let vector = u8::try_from(vector).ok()?;
-        decode_irq_id(self.vector_routes[usize::from(vector)].load(Ordering::Acquire))
-    }
-
-    fn forget_vector_route(&self, vector: usize, irq: IrqId) -> Result<(), IrqError> {
-        let vector = validate_external_vector(vector)?;
-        self.vector_routes[usize::from(vector)]
-            .compare_exchange(encode_irq_id(irq), 0, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| ())
-            .map_err(|_| IrqError::InvalidIrq)
-    }
-}
-
-fn encode_irq_id(irq: IrqId) -> u64 {
-    IRQ_ROUTE_VALID | ((u64::from(irq.domain.0)) << 32) | u64::from(irq.hwirq.0)
-}
-
-fn decode_irq_id(encoded: u64) -> Option<IrqId> {
-    if encoded & IRQ_ROUTE_VALID == 0 {
-        return None;
-    }
-
-    let domain = IrqDomainId(((encoded >> 32) & u64::from(u16::MAX)) as u16);
-    let hwirq = HwIrq((encoded & u64::from(u32::MAX)) as u32);
-    Some(IrqId::new(domain, hwirq))
-}
-
 fn probe_ioapic(probe: ProbeAcpi<'_>) -> Result<(), OnProbeError> {
     let (info, dev) = probe.into_parts();
     let ioapics = info.root.routing().io_apics();
@@ -113,7 +61,7 @@ fn probe_ioapic(probe: ProbeAcpi<'_>) -> Result<(), OnProbeError> {
     }
 
     let owner = dev.descriptor.device_id();
-    let domain = crate::irq::alloc_irq_domain(owner, crate::irq::IrqDomainKind::X86IoApic)
+    let domain = crate::irq::register_root(owner, crate::irq::IrqDomainKind::X86IoApic, None)
         .map_err(|err| OnProbeError::other(format!("failed to register IOAPIC domain: {err:?}")))?;
     let infos: Vec<IoApicInfo> = ioapics
         .iter()
@@ -131,7 +79,7 @@ fn probe_ioapic(probe: ProbeAcpi<'_>) -> Result<(), OnProbeError> {
     let intc = unsafe { IoApicIntc::new(&infos) };
     dev.register(rdif_intc::Intc::new(domain, intc));
     IOAPIC_INTC
-        .get_or_try_init(|| rdrive::get::<rdif_intc::Intc>(owner))
+        .get_or_try_init(|| rdrive::get::<rdif_intc::Intc>(owner).map(|device| (domain, device)))
         .map_err(|err| {
             OnProbeError::other(format!("failed to publish IOAPIC controller: {err:?}"))
         })?;
@@ -147,7 +95,9 @@ impl PlatOp for Plat {
 
     fn irq_set_enable(irq: IrqId, enable: bool) -> Result<(), IrqError> {
         if irq.domain == CPU_LOCAL_IRQ_DOMAIN {
-            return Ok(());
+            return (irq == Self::ipi_irq())
+                .then_some(())
+                .ok_or(IrqError::InvalidIrq);
         }
 
         if irq.domain == X86_LAPIC_DOMAIN {
@@ -162,44 +112,47 @@ impl PlatOp for Plat {
             return Err(IrqError::InvalidIrq);
         }
 
-        if crate::irq::domain_is_kind(irq.domain, crate::irq::IrqDomainKind::X86IoApic) {
-            let intc = IOAPIC_INTC.get().ok_or(IrqError::Unsupported)?;
+        if let Some((ioapic_domain, intc)) = IOAPIC_INTC.get()
+            && *ioapic_domain == irq.domain
+        {
             let mut intc = intc.try_lock().map_err(|_| IrqError::Busy)?;
-            return match intc.set_enabled(irq.hwirq, enable) {
+            return match intc.set_enabled(irq, enable) {
                 // The GSI was never routed through configure_acpi; resolve
                 // its firmware routes on demand.
                 Err(IrqError::NotFound) => enable_unconfigured_gsi(&mut intc, irq.hwirq.0, enable),
                 other => other,
             };
         }
-        if crate::irq::domain_is_kind(irq.domain, crate::irq::IrqDomainKind::X86Msi) {
-            // MSI-X source masking is owned by the PCI endpoint table. The
-            // parent domain only validates that the allocated vector exists.
-            return IOAPIC_CPU_IF
-                .irq_for_vector(irq.hwirq.0 as usize)
-                .filter(|registered| *registered == irq)
-                .map(|_| ())
-                .ok_or(IrqError::InvalidIrq);
-        }
 
-        Err(IrqError::InvalidIrq)
+        // PCI owns MSI-X masking. Verify the complete vector identity.
+        crate::irq::route::with_control_target(irq, |parent| {
+            IOAPIC_CPU_IF
+                .irq_for_vector(parent.hwirq.0 as usize)
+                .filter(|registered| *registered == parent)
+                .map(|_| ())
+                .ok_or(IrqError::InvalidIrq)
+        })
     }
 
     fn irq_set_affinity(irq: IrqId, affinity: crate::irq::IrqAffinity) -> Result<(), IrqError> {
         if irq.domain == X86_LAPIC_DOMAIN || irq.domain == CPU_LOCAL_IRQ_DOMAIN {
             return Err(IrqError::Unsupported);
         }
-        if crate::irq::domain_is_kind(irq.domain, crate::irq::IrqDomainKind::X86Msi) {
-            return msi::set_irq_affinity(irq, affinity);
-        }
-        if !crate::irq::domain_is_kind(irq.domain, crate::irq::IrqDomainKind::X86IoApic) {
-            return Err(IrqError::InvalidIrq);
+        if IOAPIC_INTC
+            .get()
+            .is_none_or(|(domain, _)| *domain != irq.domain)
+        {
+            // The MSI provider owns affinity for vectors below the IOAPIC
+            // domain and rejects unrelated domains itself.
+            return crate::irq::route::with_control_target(irq, |parent| {
+                msi::set_irq_affinity(parent, affinity)
+            });
         }
 
         let dest = match affinity {
             crate::irq::IrqAffinity::Any => 0,
-            crate::irq::IrqAffinity::Fixed { cpu_id } => {
-                let Some(apic_id) = someboot::smp::cpu_idx_to_id(cpu_id) else {
+            crate::irq::IrqAffinity::Fixed(cpu) => {
+                let Some(apic_id) = someboot::smp::cpu_idx_to_id(cpu.0) else {
                     return Err(IrqError::InvalidCpu);
                 };
                 u8::try_from(apic_id).map_err(|_| IrqError::InvalidCpu)?
@@ -237,16 +190,23 @@ impl PlatOp for Plat {
         }
 
         if let Some(irq) = local_vector_irq_id(raw) {
-            return Some(ActiveIrq::new(irq));
+            return Some(ActiveIrq::new(ActiveLine::Local(irq)));
         }
 
-        match ioapic_irq_for_vector(raw) {
-            Some(irq) => Some(ActiveIrq::new(irq)),
+        match IOAPIC_CPU_IF.claim_vector(raw) {
+            Some(claim) => Some(ActiveIrq::new(ActiveLine::External(claim))),
             None => {
                 warn!("unrouted x86 interrupt vector {raw:#x}");
                 lapic::eoi();
                 None
             }
+        }
+    }
+
+    fn resolve_active_irq(physical: IrqId) -> Option<crate::irq::route::ResolvedIrq> {
+        match msi::MSI_ROUTES.get() {
+            Some(routes) => routes.resolve(physical),
+            None => Some(crate::irq::route::ResolvedIrq::direct(physical)),
         }
     }
 
@@ -267,20 +227,27 @@ impl PlatOp for Plat {
             IrqSource::AcpiGsi(gsi) => resolve_acpi_gsi(gsi),
             IrqSource::AcpiGsiRoute(route) => resolve_acpi_route(route),
             IrqSource::ControllerLine { domain, hwirq }
-                if crate::irq::domain_is_kind(domain, crate::irq::IrqDomainKind::X86IoApic) =>
+                if IOAPIC_INTC
+                    .get()
+                    .is_some_and(|(ioapic_domain, _)| *ioapic_domain == domain) =>
             {
-                Ok(IrqId::new(domain, hwirq))
+                let irq = IrqId::new(domain, hwirq);
+                crate::irq::validate_controller_irq(irq)?;
+                Ok(irq)
             }
-            IrqSource::ControllerLine { domain, hwirq } if domain == X86_LAPIC_DOMAIN => {
-                Ok(IrqId::new(domain, hwirq))
-            }
+            IrqSource::ControllerLine {
+                domain: X86_LAPIC_DOMAIN,
+                hwirq: HwIrq(0),
+            } => Ok(lapic_timer_irq_id()),
             IrqSource::ControllerLine { .. } => Err(IrqError::InvalidIrq),
         }
     }
 
     fn secondary_init() {}
 
-    fn init_boot_irq_cpu(_cpu_idx: usize, _role: crate::irq::CpuBootRole) {}
+    fn init_boot_irq_cpu(_cpu_idx: usize, _role: crate::irq::CpuBootRole) -> Result<(), IrqError> {
+        Ok(())
+    }
 
     fn send_ipi_to_cpu(cpu_id: usize) -> Result<(), IrqError> {
         Self::send_ipi(
@@ -292,21 +259,29 @@ impl PlatOp for Plat {
 
 /// An acknowledged LAPIC interrupt whose EOI is deferred until completion.
 pub struct ActiveIrq {
-    irq: IrqId,
+    line: ActiveLine,
     completion_pending: bool,
 }
 
+enum ActiveLine {
+    Local(IrqId),
+    External(VectorClaim<'static>),
+}
+
 impl ActiveIrq {
-    const fn new(irq: IrqId) -> Self {
+    const fn new(line: ActiveLine) -> Self {
         Self {
-            irq,
+            line,
             completion_pending: true,
         }
     }
 
     /// Returns the framework IRQ identifier of this active interrupt.
     pub fn id(&self) -> IrqId {
-        self.irq
+        match &self.line {
+            ActiveLine::Local(irq) => *irq,
+            ActiveLine::External(claim) => claim.irq,
+        }
     }
 
     fn complete(&mut self) {
@@ -334,10 +309,11 @@ fn resolve_acpi_gsi(gsi: u32) -> Result<IrqId, IrqError> {
 
 fn resolve_acpi_route(route: irq_framework::AcpiGsiRoute) -> Result<IrqId, IrqError> {
     let route = route_to_rdif(route);
-    let domain = crate::irq::domain_by_kind_fast(crate::irq::IrqDomainKind::X86IoApic)
-        .ok_or(IrqError::Unsupported)?;
-    let intc = crate::irq::intc_by_domain(domain)?;
-    let mut intc = intc.lock().map_err(|_| IrqError::Controller)?;
+    let (domain, intc) = IOAPIC_INTC.get().ok_or(IrqError::Unsupported)?;
+    let mut intc = intc.try_lock().map_err(|_| IrqError::Busy)?;
+    if intc.domain() != *domain {
+        return Err(IrqError::Controller);
+    }
 
     if !intc.supports_acpi_gsi(&route) {
         return Err(IrqError::Unsupported);
@@ -346,11 +322,13 @@ fn resolve_acpi_route(route: irq_framework::AcpiGsiRoute) -> Result<IrqId, IrqEr
     let translation = intc.translate_acpi(&route)?;
     // Pin the vector route in the dispatch cache before programming hardware
     // so a conflicting route cannot claim an entry the cache already owns.
-    IOAPIC_CPU_IF.remember_vector_route(route.vector, translation.id)?;
+    let inserted = IOAPIC_CPU_IF.remember_vector_route(route.vector, translation.id)?;
     match intc.configure_acpi(&translation, &route) {
         Ok(()) => Ok(translation.id),
         Err(err) => {
-            let _ = IOAPIC_CPU_IF.forget_vector_route(route.vector, translation.id);
+            if inserted {
+                IOAPIC_CPU_IF.forget_vector_route(route.vector, translation.id)?;
+            }
             Err(err)
         }
     }
@@ -440,8 +418,12 @@ fn set_ioapic_gsi_destination(
     gsi: u32,
     dest: u8,
 ) -> Result<bool, IrqError> {
-    let intc = crate::irq::intc_by_domain(domain)?;
+    let (ioapic_domain, intc) = IOAPIC_INTC.get().ok_or(IrqError::Unsupported)?;
+    if *ioapic_domain != domain {
+        return Err(IrqError::InvalidIrq);
+    }
     let mut intc = intc.try_lock().map_err(|_| IrqError::Busy)?;
+    intc.validate_irq(IrqId::new(domain, HwIrq(gsi)))?;
     let ioapic = intc
         .typed_mut::<IoApicIntc>()
         .ok_or(IrqError::Unsupported)?;
@@ -455,10 +437,6 @@ fn set_ioapic_gsi_destination(
         applied |= ioapic.set_route_destination(route, dest);
     }
     Ok(applied)
-}
-
-fn ioapic_irq_for_vector(vector: usize) -> Option<IrqId> {
-    IOAPIC_CPU_IF.irq_for_vector(vector)
 }
 
 #[cfg(all(test, any(unix, windows)))]
@@ -501,14 +479,42 @@ mod tests {
     }
 
     #[test]
+    fn a_selected_vector_cannot_be_recycled_before_logical_resolution() {
+        let cpu_if = X86IoApicCpuInterface::new();
+        let vector = 0x88;
+        let parent = IrqId::new(IrqDomainId(8), HwIrq(vector as u32));
+        cpu_if.remember_vector_route(vector, parent).unwrap();
+
+        // Pause an interrupt after the local vector lookup, before the
+        // dynamic route can supply its normal logical reader.
+        let pending = cpu_if.claim_vector(vector).unwrap();
+        assert_eq!(pending.irq, parent);
+        assert_eq!(cpu_if.close_vector_route(vector, parent), Ok(false));
+        assert!(cpu_if.claim_vector(vector).is_none());
+        assert_eq!(
+            cpu_if.forget_vector_route(vector, parent),
+            Err(IrqError::Busy)
+        );
+        assert_eq!(
+            cpu_if.remember_vector_route(vector, parent),
+            Err(IrqError::Busy)
+        );
+        drop(pending);
+        assert_eq!(cpu_if.close_vector_route(vector, parent), Ok(true));
+        cpu_if.forget_vector_route(vector, parent).unwrap();
+        assert_eq!(cpu_if.remember_vector_route(vector, parent), Ok(true));
+        assert_eq!(cpu_if.claim_vector(vector).unwrap().irq, parent);
+    }
+
+    #[test]
     fn ioapic_cpu_interface_rejects_vector_conflicts() {
         let vector = rdrive::probe::acpi::PCI_INTX_VECTOR_BASE + 6;
         let irq = ioapic_gsi_irq_id(22);
         let conflicting = ioapic_gsi_irq_id(23);
         let cpu_if = X86IoApicCpuInterface::new();
 
-        assert_eq!(cpu_if.remember_vector_route(vector, irq), Ok(vector as u8));
-        assert_eq!(cpu_if.remember_vector_route(vector, irq), Ok(vector as u8));
+        assert_eq!(cpu_if.remember_vector_route(vector, irq), Ok(true));
+        assert_eq!(cpu_if.remember_vector_route(vector, irq), Ok(false));
         assert_eq!(
             cpu_if.remember_vector_route(vector, conflicting),
             Err(IrqError::Busy)
@@ -563,7 +569,7 @@ mod tests {
             cpu_if.remember_vector_route(vector, ioapic_gsi_irq_id(8)),
             Err(IrqError::Busy)
         );
-        assert_eq!(cpu_if.remember_vector_route(vector, irq), Ok(vector as u8));
+        assert_eq!(cpu_if.remember_vector_route(vector, irq), Ok(false));
     }
 
     #[test]

@@ -15,6 +15,11 @@ impl DriverGeneric for super::v2::Gic {
 }
 
 impl Interface for super::v2::Gic {
+    fn validate_irq(&self, hwirq: HwIrq) -> Result<(), IrqError> {
+        checked_rdif_intid(hwirq.0, self.max_intid())?;
+        Ok(())
+    }
+
     fn translate_fdt(&self, irq_prop: &[u32]) -> Result<ControllerIrqTranslation, IrqError> {
         let config = fdt_parse_irq_config(irq_prop).map_err(|_| IrqError::InvalidIrq)?;
         Ok(ControllerIrqTranslation::with_trigger(
@@ -46,6 +51,11 @@ impl DriverGeneric for super::v3::Gic {
 }
 
 impl Interface for super::v3::Gic {
+    fn validate_irq(&self, hwirq: HwIrq) -> Result<(), IrqError> {
+        checked_rdif_intid(hwirq.0, self.max_intid())?;
+        Ok(())
+    }
+
     fn translate_fdt(&self, irq_prop: &[u32]) -> Result<ControllerIrqTranslation, IrqError> {
         let config = fdt_parse_irq_config(irq_prop).map_err(|_| IrqError::InvalidIrq)?;
         Ok(ControllerIrqTranslation::with_trigger(

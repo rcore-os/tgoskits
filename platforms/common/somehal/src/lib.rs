@@ -32,6 +32,9 @@ pub mod irq;
 mod irq_routing;
 /// Platform identification helpers.
 pub mod platform;
+#[cfg(any(test, target_arch = "riscv64"))]
+#[path = "arch/riscv64/plic_control.rs"]
+mod plic_control;
 /// Secondary CPU startup and platform power controls.
 pub mod power;
 #[cfg(any(test, target_arch = "riscv64"))]
@@ -252,7 +255,12 @@ fn secondary_entry() {
     #[cfg(not(target_arch = "aarch64"))]
     someboot::set_kernel_page_table_paddr(meta.primary_table_paddr);
     arch::Plat::secondary_init();
-    irq::init_secondary_boot_irqs(meta.cpu_idx);
+    irq::init_secondary_boot_irqs(meta.cpu_idx).unwrap_or_else(|error| {
+        panic!(
+            "secondary CPU {} failed to initialize boot IRQs: {error:?}",
+            meta.cpu_idx
+        )
+    });
 
     unsafe extern "C" {
         fn __somehal_secondary(meta: &crate::smp::PerCpuMeta);

@@ -1,6 +1,4 @@
-use core::sync::atomic::{AtomicBool, Ordering};
-
-use kernutil::StaticCell;
+use ax_lazyinit::OnceLock;
 use loongarch_intc_driver::{
     EioIntcConfig, EioIntcCpuInterface, EioIntcParts, EioVector, NativeIocsr,
 };
@@ -20,13 +18,12 @@ struct EioRuntime {
     cpu_interface: CpuInterface,
 }
 
-static RUNTIME: StaticCell<EioRuntime> = StaticCell::uninit();
-static REGISTERED: AtomicBool = AtomicBool::new(false);
+static RUNTIME: OnceLock<EioRuntime> = OnceLock::new();
 
 module_driver!(
     name: "Loongson EIOINTC",
     level: ProbeLevel::PreKernel,
-    priority: ProbePriority::INTC,
+    priority: ProbePriority(ProbePriority::INTC.0 - 1),
     probe_kinds: &[
         ProbeKind::Fdt {
             compatibles: &[
@@ -51,6 +48,12 @@ pub fn set_vector_enabled(vector: EioVector, enabled: bool) -> Result<(), rdif_i
     )
 }
 
+pub(super) fn enable_cascade() {
+    if runtime().is_some() {
+        super::boot_irq_set_enable(someboot::irq::IrqId::new(EIOINTC_CPU_IRQ), true);
+    }
+}
+
 pub fn claim_irq() -> Option<EioVector> {
     runtime().and_then(|runtime| runtime.cpu_interface.claim())
 }
@@ -61,8 +64,12 @@ pub fn irq_id(vector: EioVector) -> Option<crate::irq::IrqId> {
     })
 }
 
+pub(super) fn domain() -> Option<crate::irq::IrqDomainId> {
+    runtime().map(|runtime| runtime.domain)
+}
+
 fn runtime() -> Option<&'static EioRuntime> {
-    REGISTERED.load(Ordering::Acquire).then(|| &*RUNTIME)
+    RUNTIME.get()
 }
 
 fn probe_eiointc_fdt(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
@@ -77,7 +84,9 @@ fn probe_eiointc_acpi(probe: ProbeAcpi<'_>) -> Result<(), OnProbeError> {
 }
 
 fn register_eiointc(dev: PlatformDevice) -> Result<(), OnProbeError> {
-    if REGISTERED.load(Ordering::Acquire) {
+    // The public domain registry owns controller-instance identity. The
+    // private runtime below only keeps the single hard-IRQ CPU interface.
+    if !crate::irq::domains_by_kind(crate::irq::IrqDomainKind::LoongArchEioIntc).is_empty() {
         return Err(OnProbeError::other(
             "Loongson EIOINTC is already registered",
         ));
@@ -90,22 +99,19 @@ fn register_eiointc(dev: PlatformDevice) -> Result<(), OnProbeError> {
         cpu_interface,
     } = EioIntcParts::new(NativeIocsr, config)
         .map_err(|error| OnProbeError::other(format!("failed to initialize EIOINTC: {error}")))?;
-    let domain = crate::irq::alloc_irq_domain(
+    let domain = crate::irq::register_root(
         dev.descriptor.device_id(),
         crate::irq::IrqDomainKind::LoongArchEioIntc,
+        None,
     )
     .map_err(|error| {
         OnProbeError::other(format!("failed to register EIOINTC domain: {error:?}"))
     })?;
 
     dev.register(rdif_intc::Intc::new(domain, controller));
-    RUNTIME.init(EioRuntime {
+    let _ = RUNTIME.call_once(|| EioRuntime {
         domain,
         cpu_interface,
     });
-    // Publish controller, domain, and CPU interface before enabling the CPU
-    // cascade line that makes hard IRQ dispatch reachable.
-    REGISTERED.store(true, Ordering::Release);
-    super::boot_irq_set_enable(someboot::irq::IrqId::new(EIOINTC_CPU_IRQ), true);
     Ok(())
 }

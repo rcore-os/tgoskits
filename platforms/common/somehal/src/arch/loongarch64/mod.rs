@@ -5,13 +5,14 @@ use rdif_intc::{AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger
 
 use crate::{
     common::PlatOp,
-    irq::{CPU_LOCAL_IRQ_DOMAIN, HwIrq, IrqError, IrqId, IrqSource},
+    irq::{CPU_LOCAL_IRQ_DOMAIN, CpuId, HwIrq, IrqDomainKind, IrqError, IrqId, IrqSource},
 };
 
 mod eiointc;
 mod ipi_command;
 mod liointc;
 mod pch_pic;
+pub(crate) use pch_pic::parent_irq_for_leaf;
 
 use crate::irq_routing::{RawIrq, classify_cpu_irq, cpu_local_hwirq_is_runtime_irq};
 
@@ -73,6 +74,24 @@ fn resolve_acpi_route(route: AcpiGsiRoute) -> Result<IrqId, IrqError> {
         AcpiGsiController::LioPic => liointc::resolve_acpi_route(&route),
         AcpiGsiController::IoApic => Err(IrqError::Unsupported),
     }
+}
+
+fn configure_acpi_gsi(kind: IrqDomainKind, route: &AcpiGsiRoute) -> Result<IrqId, IrqError> {
+    if !rdrive::is_initialized() {
+        return Err(IrqError::Controller);
+    }
+    let candidates = crate::irq::domains_by_kind(kind).into_iter().map(|domain| {
+        crate::irq::with_intc_by_domain(domain.id, |intc| {
+            Ok(intc.supports_acpi_gsi(route).then_some(domain.id))
+        })
+    });
+    crate::irq_routing::with_unique_gsi_owner(candidates, |domain| {
+        crate::irq::with_intc_by_domain(domain, |intc| {
+            let translation = intc.translate_acpi(route)?;
+            intc.configure_acpi(&translation, route)?;
+            Ok(translation.id)
+        })
+    })
 }
 
 fn route_to_rdif(route: irq_framework::AcpiGsiRoute) -> AcpiGsiRoute {
@@ -140,9 +159,15 @@ impl PlatOp for Plat {
         if !is_loongarch_external_domain(irq.domain) {
             return Err(IrqError::InvalidIrq);
         }
+        crate::irq::validate_controller_irq(irq)?;
+        // The EIOINTC driver routes every external vector group to CPU0
+        // (`REG_ROUTE` bytes select bit 0), and LIOINTC only exposes CPU0 as
+        // its route bit. CPU0 is therefore the controller's actual single
+        // destination, not a silently accepted arbitrary target. `Any` means
+        // "keep that fixed set"; any other CPU is reported unsupported.
         match affinity {
-            crate::irq::IrqAffinity::Any | crate::irq::IrqAffinity::Fixed { cpu_id: 0 } => Ok(()),
-            crate::irq::IrqAffinity::Fixed { .. } => Err(IrqError::Unsupported),
+            crate::irq::IrqAffinity::Any | crate::irq::IrqAffinity::Fixed(CpuId(0)) => Ok(()),
+            crate::irq::IrqAffinity::Fixed(_) => Err(IrqError::Unsupported),
         }
     }
 
@@ -169,7 +194,8 @@ impl PlatOp for Plat {
                 debug!("Spurious LoongArch LIOINTC interrupt");
                 return None;
             };
-            return Some(ActiveIrq::new(irq, Completion::LioIntc { irq }));
+            // LIOINTC inputs are not part of the vEIO forwarding contract.
+            return Some(ActiveIrq::new(irq, Completion::LioIntc { irq }, false));
         }
 
         match classify_cpu_irq(
@@ -184,28 +210,21 @@ impl PlatOp for Plat {
                 // afterwards can drop a newly-arrived timer edge and strand
                 // timer-based sleeps.
                 crate::timer::ack();
-                Some(ActiveIrq::new(cpu_local_irq(raw), Completion::None))
+                Some(ActiveIrq::new(cpu_local_irq(raw), Completion::None, false))
             }
             RawIrq::Ipi => {
                 let _status = ack_pending_ipi();
-                Some(ActiveIrq::new(cpu_local_irq(raw), Completion::None))
+                Some(ActiveIrq::new(cpu_local_irq(raw), Completion::None, false))
             }
             RawIrq::External => {
                 let Some(external) = eiointc::claim_irq() else {
                     debug!("Spurious LoongArch EIOINTC interrupt");
                     return None;
                 };
-                let irq = if let Some(irq) = pch_pic::irq_for_external_vector(external) {
-                    irq
-                } else if let Some(irq) = eiointc::irq_id(external) {
-                    irq
-                } else {
-                    warn!("EIOINTC vector {external:?} arrived before domain publication");
-                    return None;
-                };
+                let irq = eiointc::irq_id(external)?;
                 // EIOINTC claim already acknowledged this latched event. A
                 // deferred clear could discard a new event during dispatch.
-                Some(ActiveIrq::new(irq, Completion::None))
+                Some(ActiveIrq::new(irq, Completion::None, true))
             }
             RawIrq::Unknown => {
                 warn!("unrouted LoongArch CPU interrupt line {raw}");
@@ -214,8 +233,18 @@ impl PlatOp for Plat {
         }
     }
 
+    fn resolve_active_irq(physical: IrqId) -> Option<crate::irq::route::ResolvedIrq> {
+        Some(crate::irq::route::ResolvedIrq::direct(pch_pic::resolve(
+            physical,
+        )))
+    }
+
     fn active_irq_id(active: &Self::ActiveIrq) -> IrqId {
         active.id()
+    }
+
+    fn active_irq_is_guest_forwardable(active: &Self::ActiveIrq) -> bool {
+        active.guest_forwardable
     }
 
     fn acknowledge_ipi(_active: &mut Self::ActiveIrq) {
@@ -230,7 +259,9 @@ impl PlatOp for Plat {
     fn resolve_irq_source(source: IrqSource) -> Result<IrqId, IrqError> {
         match source {
             IrqSource::ControllerLine { domain, hwirq } if is_loongarch_external_domain(domain) => {
-                Ok(IrqId::new(domain, hwirq))
+                let irq = IrqId::new(domain, hwirq);
+                crate::irq::validate_controller_irq(irq)?;
+                Ok(irq)
             }
             IrqSource::ControllerLine { domain, hwirq } if domain == CPU_LOCAL_IRQ_DOMAIN => {
                 checked_cpu_local_irq(hwirq)
@@ -243,7 +274,13 @@ impl PlatOp for Plat {
 
     fn secondary_init() {}
 
-    fn init_boot_irq_cpu(_cpu_idx: usize, _role: crate::irq::CpuBootRole) {}
+    fn init_boot_irq_cpu(_cpu_idx: usize, role: crate::irq::CpuBootRole) -> Result<(), IrqError> {
+        if role == crate::irq::CpuBootRole::Primary {
+            eiointc::enable_cascade();
+            liointc::enable_cascades();
+        }
+        Ok(())
+    }
 
     fn send_ipi_to_cpu(cpu_id: usize) -> Result<(), IrqError> {
         if cpu_id >= someboot::smp::cpu_count() {
@@ -268,11 +305,16 @@ enum Completion {
 pub struct ActiveIrq {
     irq: IrqId,
     completion: Completion,
+    guest_forwardable: bool,
 }
 
 impl ActiveIrq {
-    const fn new(irq: IrqId, completion: Completion) -> Self {
-        Self { irq, completion }
+    const fn new(irq: IrqId, completion: Completion, guest_forwardable: bool) -> Self {
+        Self {
+            irq,
+            completion,
+            guest_forwardable,
+        }
     }
 
     /// Returns the framework IRQ identifier of this active interrupt.

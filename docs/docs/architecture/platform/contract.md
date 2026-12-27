@@ -102,6 +102,10 @@ fn secondary_main(boot: SecondaryBoot) -> ! {
 
 三个内核都从根模块导出 `platform`、`percpu`、`cpu_local` 和 `irq`，其中 Axvisor 需启用 `runtime`。Starry 的内存管理和时钟分别通过 `paging`、`clock` 提供，关闭 `linux` 后这些底层接口仍然可用。ArceOS 分别在 `display` 和 `input` 启用时导出 `graphics` 和 `input`。
 
+`components/platform/ax-plat/src/irq.rs` 保留兼容域 `LEGACY_IRQ_DOMAIN`（0）、本地 APIC 域 `X86_LAPIC_DOMAIN`（1）和处理器本地域 `CPU_LOCAL_IRQ_DOMAIN`（`u16::MAX`）。外部控制器由 `somehal` 在探测时分配域号。相同类型的两个控制器可以各自拥有同一个来源号，因此调用方要保存完整的 `IrqId`。
+
+迁移已有平台时，设备从固件绑定解析出所属域。确实只能接受单实例的调用方用 `unique_domain` 并处理缺失及歧义。旧的外部控制器常量与枚举顺序均不能用来推断域号。域的注册和分发规则见 [SomeHAL](somehal.md)。
+
 ### 2.2 处理器接口
 
 `ax-plat/src/arch` 规定中断屏蔽、异常向量、处理器本地寄存器、内存屏障和上下文切换契约。`ax-cpu` 提供已有处理器的底层指令，`platforms/common/axplat-arch` 将这些指令接到公共契约。

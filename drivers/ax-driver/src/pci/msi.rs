@@ -79,16 +79,24 @@ impl PciIrqLease {
         let mut provider = provider
             .lock()
             .map_err(|_| OnProbeError::other("failed to lock MSI provider"))?;
-        let mut allocation = Some(
-            provider
-                .allocate(MsiRequest::new(target.device, vector_count))
-                .map_err(|err| {
-                    OnProbeError::other(format!(
-                        "failed to allocate {vector_count} MSI-X vectors for {}: {err:?}",
-                        info.address
-                    ))
-                })?,
-        );
+        // A provider may publish new dispatch routes during allocation.
+        // No event may reach them until table programming and handler setup.
+        let previous_mask = endpoint.msix_function_mask().map_err(msix_probe_error)?;
+        endpoint
+            .set_msix_function_mask(true)
+            .map_err(msix_probe_error)?;
+        let mut allocation = match provider.allocate(MsiRequest::new(target.device, vector_count)) {
+            Ok(allocation) => Some(allocation),
+            Err(err) => {
+                endpoint
+                    .set_msix_function_mask(previous_mask)
+                    .map_err(msix_probe_error)?;
+                return Err(OnProbeError::other(format!(
+                    "failed to allocate {vector_count} MSI-X vectors for {}: {err:?}",
+                    info.address
+                )));
+            }
+        };
 
         #[cfg(feature = "arm-smmu-v3")]
         let mut msi_mappings = Vec::new();
@@ -98,9 +106,6 @@ impl PciIrqLease {
             let table =
                 unsafe { MsixTableRegion::new(table_mmio.as_nonnull_ptr(), table_info.entries) };
 
-            endpoint
-                .set_msix_function_mask(true)
-                .map_err(msix_probe_error)?;
             {
                 let allocation_ref = allocation
                     .as_ref()
@@ -158,21 +163,16 @@ impl PciIrqLease {
         if setup.is_err() {
             let masked = endpoint.set_msix_function_mask(true).is_ok();
             let disabled = endpoint.set_msix_enabled(false).is_ok();
-            let freed = if let Some(allocation) = allocation.take() {
-                match provider.free(allocation) {
-                    Ok(()) => true,
-                    Err(err) => {
-                        warn!(
-                            "failed to roll back MSI-X allocation for {} after setup error: \
-                             {err:?}",
-                            info.address
-                        );
-                        false
-                    }
-                }
-            } else {
-                true
-            };
+            if !masked && !disabled {
+                warn!("cannot stop MSI-X writes after setup failure, retaining routes");
+            } else if let Some(allocation) = allocation.take()
+                && let Err(err) = provider.free(allocation)
+            {
+                warn!(
+                    "failed to roll back MSI-X allocation for {}: {err:?}",
+                    info.address
+                );
+            }
             #[cfg(feature = "arm-smmu-v3")]
             {
                 // A posted MSI may still be in flight after the function is
@@ -180,10 +180,6 @@ impl PciIrqLease {
                 // doorbell translations for the domain lifetime.
                 core::mem::forget(msi_mappings);
             }
-            #[cfg(not(feature = "arm-smmu-v3"))]
-            let _ = (masked, disabled, freed);
-            #[cfg(feature = "arm-smmu-v3")]
-            let _ = (masked, disabled, freed);
         }
         setup
     }
@@ -340,6 +336,33 @@ impl PciIrqLease {
         disabled
     }
 
+    // Do not spin under a provider/device lock. An interrupt already in
+    // progress may need that lock to complete. On timeout the provider
+    // retains the closed routes and their vector numbers cannot be reused.
+    fn release_masked(&self, allocation: MsiAllocation) -> bool {
+        const MAX_DRAIN_POLLS: usize = 65_536;
+        let Ok(provider) = rdrive::get::<Msi>(self.provider) else {
+            return false;
+        };
+        for _ in 0..MAX_DRAIN_POLLS {
+            {
+                let Ok(mut guard) = provider.lock() else {
+                    return false;
+                };
+                match guard.quiesce(&allocation) {
+                    Ok(true) => return guard.free(allocation).is_ok(),
+                    Ok(false) => {}
+                    Err(error) => {
+                        warn!("failed to close MSI-X routes: {error:?}");
+                        return false;
+                    }
+                }
+            }
+            core::hint::spin_loop();
+        }
+        false
+    }
+
     fn vectors(&self) -> &[rdif_msi::MsiVector] {
         self.allocation
             .as_ref()
@@ -388,22 +411,12 @@ impl crate::IrqBindingLease for PciIrqLease {
 
 impl Drop for PciIrqLease {
     fn drop(&mut self) {
-        let mut stopped = self.disable_checked();
+        let stopped = self.disable_checked();
         let Some(allocation) = self.allocation.take() else {
             return;
         };
-        if let Ok(provider) = rdrive::get::<Msi>(self.provider)
-            && let Ok(mut provider) = provider.lock()
-        {
-            if let Err(err) = provider.free(allocation) {
-                warn!("failed to free MSI-X allocation: {err:?}");
-                stopped = false;
-            }
-        } else {
-            stopped = false;
-        }
-        if !stopped {
-            warn!("MSI-X teardown could not stop every vector");
+        if !stopped || !self.release_masked(allocation) {
+            warn!("MSI-X teardown incomplete, retaining affected vectors");
         }
         #[cfg(feature = "arm-smmu-v3")]
         {

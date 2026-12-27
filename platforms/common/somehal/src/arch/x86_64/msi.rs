@@ -9,6 +9,9 @@ use rdrive::DeviceId;
 use x86_apic_driver::msi::compose_msi_message;
 
 use super::IOAPIC_CPU_IF;
+use crate::irq::route::{DynamicRoutes, RouteOwner};
+
+pub(super) static MSI_ROUTES: ax_lazyinit::OnceLock<DynamicRoutes> = ax_lazyinit::OnceLock::new();
 
 // Keep MSI vectors separate from QEMU's legacy I/O APIC range and from the
 // runtime-reserved local APIC vectors at the top of the vector table.
@@ -19,6 +22,9 @@ const MSI_VECTOR_END: u8 = 0xf2;
 struct MsiRoute {
     leaf_irq: IrqId,
     destination: u8,
+    // The PCI lease owns the actual MSI-X table. Once armed, changing only
+    // the message composer would leave hardware on the old destination.
+    armed: bool,
 }
 
 pub(super) struct X86MsiProvider {
@@ -31,12 +37,16 @@ pub(super) struct X86MsiProvider {
 
 impl X86MsiProvider {
     pub(super) fn new(owner: DeviceId) -> Result<Self, IrqError> {
-        let parent_domain = crate::irq::alloc_irq_domain(owner, crate::irq::IrqDomainKind::X86Msi)?;
-        let msix_domain = crate::irq::alloc_child_irq_domain(
+        let parent_domain =
+            crate::irq::register_root(owner, crate::irq::IrqDomainKind::X86Msi, None)?;
+        let msix_domain = crate::irq::register_child(
             owner,
             parent_domain,
             crate::irq::IrqDomainKind::PciMsix,
+            None,
         )?;
+        let routes = DynamicRoutes::for_provider(parent_domain, msix_domain)?;
+        MSI_ROUTES.call_once(|| routes);
         Ok(Self {
             owner,
             parent_domain,
@@ -63,8 +73,8 @@ impl X86MsiProvider {
         for vector in available_vectors(&self.routes) {
             let parent_irq = IrqId::new(self.parent_domain, HwIrq(u32::from(vector)));
             match IOAPIC_CPU_IF.remember_vector_route(usize::from(vector), parent_irq) {
-                Ok(_) => return Ok((vector, parent_irq)),
-                Err(IrqError::Busy) => continue,
+                Ok(true) => return Ok((vector, parent_irq)),
+                Ok(false) | Err(IrqError::Busy) => continue,
                 Err(error) => return Err(error),
             }
         }
@@ -92,22 +102,21 @@ impl X86MsiProvider {
             return Err(IrqError::InvalidIrq);
         }
         let vector = u8::try_from(parent_irq.hwirq.0).map_err(|_| IrqError::InvalidIrq)?;
-        let destination = Self::destination(match affinity {
-            crate::irq::IrqAffinity::Any => IrqAffinity::Any,
-            crate::irq::IrqAffinity::Fixed { cpu_id } => {
-                IrqAffinity::Fixed(irq_framework::CpuId(cpu_id))
-            }
-        })?;
-        self.routes
-            .get_mut(&vector)
-            .ok_or(IrqError::InvalidIrq)?
-            .destination = destination;
+        let destination = Self::destination(affinity)?;
+        let route = self.routes.get_mut(&vector).ok_or(IrqError::InvalidIrq)?;
+        if route.armed && route.destination != destination {
+            return Err(IrqError::Busy);
+        }
+        route.destination = destination;
         Ok(())
     }
 
     fn release_vector(&mut self, vector: &MsiVector) -> Result<(), IrqError> {
         let (raw, _) = self.route_for(vector)?;
-        crate::irq::unmap_irq_route(vector.parent_irq, vector.irq)?;
+        if !self.quiesce_vector(vector)? {
+            return Err(IrqError::Busy);
+        }
+        self.unbind_irq_route(vector.parent_irq, vector.irq)?;
         IOAPIC_CPU_IF.forget_vector_route(usize::from(raw), vector.parent_irq)?;
         self.routes.remove(&raw);
         Ok(())
@@ -132,7 +141,33 @@ impl rdif_msi::DriverGeneric for X86MsiProvider {
     }
 }
 
+impl RouteOwner for X86MsiProvider {
+    fn validate_route(&self, physical: IrqId, logical: IrqId) -> Result<(), IrqError> {
+        let vector = u8::try_from(physical.hwirq.0).map_err(|_| IrqError::InvalidIrq)?;
+        if physical.domain != self.parent_domain
+            || logical.domain != self.msix_domain
+            || !(MSI_VECTOR_START..=MSI_VECTOR_END).contains(&vector)
+            || IOAPIC_CPU_IF.irq_for_vector(usize::from(vector)) != Some(physical)
+            || !self.routes.contains_key(&vector)
+            || !self.routes.values().any(|entry| entry.leaf_irq == logical)
+        {
+            return Err(IrqError::InvalidIrq);
+        }
+        Ok(())
+    }
+}
+
 impl Interface for X86MsiProvider {
+    fn quiesce_vector(&mut self, vector: &MsiVector) -> Result<bool, IrqError> {
+        let (raw, route) = self.route_for(vector)?;
+        if route.armed {
+            return Err(IrqError::Busy);
+        }
+        let physical = IOAPIC_CPU_IF.close_vector_route(usize::from(raw), vector.parent_irq)?;
+        let logical = self.close_irq_route(vector.parent_irq, vector.irq)?;
+        Ok(physical && logical)
+    }
+
     fn allocate_vectors(&mut self, request: &MsiRequest) -> Result<Vec<MsiVector>, IrqError> {
         if request.vector_count == 0 {
             return Err(IrqError::InvalidIrq);
@@ -161,20 +196,22 @@ impl Interface for X86MsiProvider {
                 }
             };
             let leaf_irq = IrqId::new(self.msix_domain, HwIrq(leaf_hwirq));
-            if let Err(error) = crate::irq::map_irq_route(parent_irq, leaf_irq) {
+            self.routes.insert(
+                raw,
+                MsiRoute {
+                    leaf_irq,
+                    destination,
+                    armed: false,
+                },
+            );
+            if let Err(error) = self.bind_irq_route(parent_irq, leaf_irq) {
+                self.routes.remove(&raw);
                 let _ = IOAPIC_CPU_IF.forget_vector_route(usize::from(raw), parent_irq);
                 for vector in vectors.iter().rev() {
                     let _ = self.release_vector(vector);
                 }
                 return Err(error);
             }
-            self.routes.insert(
-                raw,
-                MsiRoute {
-                    leaf_irq,
-                    destination,
-                },
-            );
             vectors.push(MsiVector::with_parent(
                 MsiVectorIndex(index),
                 MsiEventId(u32::from(raw)),
@@ -190,8 +227,10 @@ impl Interface for X86MsiProvider {
         Ok(msi_message(raw, route.destination))
     }
 
-    fn set_vector_enabled(&mut self, vector: &MsiVector, _enabled: bool) -> Result<(), IrqError> {
-        self.route_for(vector).map(|_| ())
+    fn set_vector_enabled(&mut self, vector: &MsiVector, enabled: bool) -> Result<(), IrqError> {
+        let (raw, _) = self.route_for(vector)?;
+        self.routes.get_mut(&raw).ok_or(IrqError::InvalidIrq)?.armed = enabled;
+        Ok(())
     }
 
     fn set_vector_affinity(
@@ -199,12 +238,8 @@ impl Interface for X86MsiProvider {
         vector: &MsiVector,
         affinity: IrqAffinity,
     ) -> Result<(), IrqError> {
-        let (raw, _) = self.route_for(vector)?;
-        self.routes
-            .get_mut(&raw)
-            .ok_or(IrqError::InvalidIrq)?
-            .destination = Self::destination(affinity)?;
-        Ok(())
+        self.route_for(vector)?;
+        self.set_parent_affinity(vector.parent_irq, affinity)
     }
 
     fn free_vectors(&mut self, allocation: MsiAllocation) -> Result<(), IrqError> {
@@ -255,6 +290,7 @@ mod tests {
             MsiRoute {
                 leaf_irq: IrqId::new(IrqDomainId(9), HwIrq(0)),
                 destination: 0,
+                armed: false,
             },
         );
 

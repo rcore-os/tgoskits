@@ -34,7 +34,8 @@ pub(super) fn get() -> Option<&'static RiscvImsic> {
 
 fn probe_imsic(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     let info = probe.info();
-    if !is_supervisor(&info.node)? {
+    let cells = interrupt_cells(&info.node)?;
+    if !supervisor_cells(&cells)? {
         return Ok(());
     }
     if IMSIC.is_init() {
@@ -42,10 +43,23 @@ fn probe_imsic(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
             "multiple supervisor IMSIC instances are unsupported",
         ));
     }
-    let imsic = parse_imsic(info)?;
+    let imsic = parse_imsic(info, &cells)?;
+    // Every CPU has a target here. Keep the boot diagnostic indexed by
+    // logical CPU independently of the endpoint table's internal layout.
+    let targets = core::fmt::from_fn(|f| {
+        f.debug_list()
+            .entries(
+                imsic
+                    .topology
+                    .target_by_cpu
+                    .iter()
+                    .map(|(_, target)| target),
+            )
+            .finish()
+    });
     info!(
         "RISC-V IMSIC registered: num_ids={}, target_by_cpu={:?}",
-        imsic.topology.num_ids, imsic.topology.target_by_cpu
+        imsic.topology.num_ids, targets
     );
     IMSIC.init(imsic);
     Ok(())
@@ -53,7 +67,10 @@ fn probe_imsic(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
 
 /// Only the S-level external interrupt file belongs to this driver.
 pub(super) fn is_supervisor(node: &NodeType<'_>) -> Result<bool, OnProbeError> {
-    let cells = interrupt_cells(node)?;
+    supervisor_cells(&interrupt_cells(node)?)
+}
+
+fn supervisor_cells(cells: &[u32]) -> Result<bool, OnProbeError> {
     let cause = cells[1];
     if !matches!(cause, 9 | 11) || cells.as_chunks::<2>().0.iter().any(|pair| pair[1] != cause) {
         return Err(OnProbeError::other(
@@ -74,12 +91,11 @@ fn interrupt_cells(node: &NodeType<'_>) -> Result<Vec<u32>, OnProbeError> {
     Ok(property.get_u32_iter().collect())
 }
 
-fn parse_imsic(info: &FdtInfo<'_>) -> Result<RiscvImsic, OnProbeError> {
+fn parse_imsic(info: &FdtInfo<'_>, cells: &[u32]) -> Result<RiscvImsic, OnProbeError> {
     let num_ids = property(info, "riscv,num-ids")?
         .filter(|n| (63..=2047).contains(n) && (n + 1) % 64 == 0)
         .ok_or_else(|| OnProbeError::other("IMSIC num-ids must be 64*N-1 between 63 and 2047"))?
         as usize;
-    let cells = interrupt_cells(&info.node)?;
     let files = cells.len() / 2;
     let hart_bits = property(info, "riscv,hart-index-bits")?
         .unwrap_or(usize::BITS - (files - 1).leading_zeros());
@@ -98,11 +114,14 @@ fn parse_imsic(info: &FdtInfo<'_>) -> Result<RiscvImsic, OnProbeError> {
             &mut addresses,
         )
         .map_err(|err| OnProbeError::other(format!("invalid IMSIC file ranges: {err:?}")))?;
-    let mut target_by_cpu = vec![None; someboot::smp::cpu_count()];
+    let mut targets = crate::irq::endpoint::CpuEndpointsBuilder::new(someboot::smp::cpu_count());
     let mut seen_targets = Vec::new();
     let mut seen_harts = Vec::new();
     for (pair, address) in cells.as_chunks::<2>().0.iter().zip(addresses) {
-        let hart = crate::arch::cpu_hart_from_intc(info, Phandle::from(pair[0]))?;
+        let intc = info
+            .get_by_phandle(Phandle::from(pair[0]))
+            .ok_or_else(|| OnProbeError::other("RISC-V CPU interrupt controller is missing"))?;
+        let hart = crate::arch::cpu_hart_from_intc(intc)?;
         let target = layout
             .target(address)
             .map_err(|err| OnProbeError::other(format!("invalid IMSIC target: {err:?}")))?;
@@ -112,20 +131,17 @@ fn parse_imsic(info: &FdtInfo<'_>) -> Result<RiscvImsic, OnProbeError> {
         seen_targets.push(target);
         seen_harts.push(hart);
         if let Some(cpu) = someboot::smp::cpu_id_to_idx(hart) {
-            let slot = target_by_cpu
-                .get_mut(cpu)
-                .ok_or_else(|| OnProbeError::other("IMSIC CPU index exceeds boot CPU count"))?;
-            if slot.replace(target).is_some() {
-                return Err(OnProbeError::other(
-                    "duplicate IMSIC file for one logical CPU",
-                ));
-            }
+            targets.bind(cpu, target).map_err(|error| {
+                OnProbeError::other(format!("invalid supervisor IMSIC CPU binding: {error:?}"))
+            })?;
         }
     }
-    let target_by_cpu = target_by_cpu
-        .into_iter()
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| OnProbeError::other("a selected boot CPU has no supervisor IMSIC file"))?;
+    let target_by_cpu = targets.freeze();
+    if target_by_cpu.iter().count() != target_by_cpu.len() {
+        return Err(OnProbeError::other(
+            "a selected boot CPU has no supervisor IMSIC file",
+        ));
+    }
     let phandle = info
         .node
         .as_node()

@@ -179,6 +179,16 @@ pub trait Interface: DriverGeneric {
         Err(IrqError::Unsupported)
     }
 
+    /// Prevents new dispatches after the caller has masked this vector.
+    /// Return false while a previously admitted interrupt is still active.
+    /// Implementations must not wait while holding the provider lock.
+    fn quiesce_vector(&mut self, vector: &MsiVector) -> Result<bool, IrqError> {
+        if vector.irq != vector.parent_irq {
+            return Err(IrqError::Unsupported);
+        }
+        Ok(true)
+    }
+
     /// Releases a previously allocated vector set.
     fn free_vectors(&mut self, allocation: MsiAllocation) -> Result<(), IrqError>;
 }
@@ -243,6 +253,19 @@ impl Msi {
         affinity: IrqAffinity,
     ) -> Result<(), IrqError> {
         self.inner.set_vector_affinity(vector, affinity)
+    }
+
+    /// Closes all routes of a masked allocation. On false, release the
+    /// provider lock before retrying so in-flight handlers can finish.
+    pub fn quiesce(&mut self, allocation: &MsiAllocation) -> Result<bool, IrqError> {
+        if allocation.provider != self.provider {
+            return Err(IrqError::InvalidIrq);
+        }
+        let mut drained = true;
+        for vector in allocation.vectors() {
+            drained &= self.inner.quiesce_vector(vector)?;
+        }
+        Ok(drained)
     }
 
     /// Releases `allocation` after verifying that it belongs to this provider.

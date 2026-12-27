@@ -26,8 +26,7 @@ pub use ax_plat::irq::{IpiTarget, ipi_irq, send_ipi};
 pub use ax_plat::{
     arch::trap::{InterruptedContext, InterruptedPrivilege, TrapOrigin},
     irq::{
-        AARCH64_GIC_DOMAIN, CPU_LOCAL_IRQ_DOMAIN, LEGACY_IRQ_DOMAIN, LOONGARCH_EIOINTC_DOMAIN,
-        LOONGARCH_PCH_PIC_DOMAIN, RISCV_PLIC_DOMAIN, X86_IOAPIC_DOMAIN, X86_LAPIC_DOMAIN,
+        CPU_LOCAL_IRQ_DOMAIN, LEGACY_IRQ_DOMAIN, X86_LAPIC_DOMAIN,
         init_boot_irqs, resolve_percpu as resolve_percpu_irq, resolve_source as resolve_irq_source,
         set_enable, set_trigger,
     },

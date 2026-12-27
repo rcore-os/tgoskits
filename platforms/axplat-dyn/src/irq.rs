@@ -8,7 +8,7 @@ mod loongarch64_hv;
 #[cfg(any(all(target_arch = "riscv64", feature = "hv"), test))]
 mod riscv64_hv;
 #[cfg(any(all(target_arch = "riscv64", feature = "hv"), test))]
-const RISCV_EXTERNAL_SOURCE_COUNT: usize = 1024;
+use ax_riscv_plic::SOURCE_COUNT as RISCV_PLIC_SOURCE_COUNT;
 
 /// Discovered interrupt controllers and IRQ routing.
 pub struct InterruptController;
@@ -35,8 +35,7 @@ impl IrqIf for InterruptController {
 
     #[cfg(feature = "smp")]
     fn init_secondary_boot_irqs(cpu_id: usize) -> Result<(), IrqError> {
-        somehal::irq::init_secondary_boot_irqs(cpu_id);
-        Ok(())
+        somehal::irq::init_secondary_boot_irqs(cpu_id)
     }
 
     /// Enables or disables the given IRQ.
@@ -61,10 +60,6 @@ impl IrqIf for InterruptController {
     }
 
     fn set_affinity(irq: IrqId, affinity: IrqAffinity) -> Result<(), IrqError> {
-        let affinity = match affinity {
-            IrqAffinity::Any => somehal::irq::IrqAffinity::Any,
-            IrqAffinity::Fixed(cpu) => somehal::irq::IrqAffinity::Fixed { cpu_id: cpu.0 },
-        };
         somehal::irq::irq_set_affinity(irq, affinity)
     }
 
@@ -73,10 +68,24 @@ impl IrqIf for InterruptController {
         let irq = {
             let mut active = somehal::irq::begin_irq(vector.0)?;
             let irq = active.id();
+            #[cfg(any(
+                all(target_arch = "riscv64", feature = "hv"),
+                all(target_arch = "loongarch64", feature = "hv")
+            ))]
+            let guest_forwardable = active.is_guest_forwardable();
 
             #[cfg(all(target_arch = "riscv64", feature = "hv"))]
-            if riscv64_hv::forward_guest_claim(&mut active, irq) {
-                return Some(irq);
+            let mut deferred_claim = None;
+
+            #[cfg(all(target_arch = "riscv64", feature = "hv"))]
+            if guest_forwardable && let Some(claim) = active.defer_riscv_plic_completion() {
+                // Either the guest binding took over the one real claim, or
+                // the claim is kept here and completed when this handler
+                // returns.
+                match riscv64_hv::publish_claim(claim) {
+                    Ok(()) => return Some(irq),
+                    Err(claim) => deferred_claim = Some(claim),
+                }
             }
 
             let cpu = current_irq_cpu();
@@ -87,9 +96,7 @@ impl IrqIf for InterruptController {
             };
             if !outcome.handled {
                 #[cfg(all(target_arch = "loongarch64", feature = "hv"))]
-                if is_loongarch_guest_forwardable(irq)
-                    && loongarch64_hv::inject_virtual_irq(irq.hwirq.0 as usize)
-                {
+                if guest_forwardable && loongarch64_hv::inject_virtual_irq(irq.hwirq.0 as usize) {
                     return Some(irq);
                 }
 
@@ -99,6 +106,12 @@ impl IrqIf for InterruptController {
                     debug!("Spurious IRQ {irq:?}");
                 }
             }
+
+            // The hypervisor ingress refused the claim, so host dispatch runs
+            // first and the original PLIC context is completed afterwards.
+            #[cfg(all(target_arch = "riscv64", feature = "hv"))]
+            drop(deferred_claim);
+
             irq
         };
         Some(irq)
@@ -143,39 +156,4 @@ impl IrqIf for InterruptController {
 
 fn current_irq_cpu() -> CpuId {
     CpuId(ax_percpu::this_cpu_id())
-}
-
-#[cfg(any(all(target_arch = "riscv64", feature = "hv"), test))]
-fn external_source_index(irq: IrqId, active: Option<somehal::irq::IrqDomainId>) -> Option<usize> {
-    let source = irq.hwirq.0 as usize;
-    (Some(irq.domain) == active && (1..RISCV_EXTERNAL_SOURCE_COUNT).contains(&source))
-        .then_some(source)
-}
-
-#[cfg(all(target_arch = "loongarch64", feature = "hv"))]
-fn is_loongarch_guest_forwardable(irq: IrqId) -> bool {
-    somehal::irq::domain_is_kind(irq.domain, somehal::irq::IrqDomainKind::LoongArchEioIntc)
-        || somehal::irq::domain_is_kind(irq.domain, somehal::irq::IrqDomainKind::LoongArchPchPic)
-}
-
-#[cfg(test)]
-mod tests {
-    use ax_plat::irq::{CPU_LOCAL_IRQ_DOMAIN, HwIrq, IrqDomainId, IrqId};
-
-    #[test]
-    fn only_real_plic_sources_have_virtual_irq_source_index() {
-        let domain = IrqDomainId(1);
-        let irq = IrqId::new(domain, HwIrq(2));
-        let index = |irq| super::external_source_index(irq, Some(domain));
-        assert_eq!(super::external_source_index(irq, None), None);
-        assert_eq!(index(IrqId::new(CPU_LOCAL_IRQ_DOMAIN, HwIrq(2))), None);
-        assert_eq!(index(IrqId::new(IrqDomainId(2), HwIrq(2))), None);
-        assert_eq!(index(irq), Some(2));
-
-        let reserved = IrqId::new(irq.domain, HwIrq(0));
-        assert_eq!(index(reserved), None);
-
-        let out_of_range = IrqId::new(irq.domain, HwIrq(super::RISCV_EXTERNAL_SOURCE_COUNT as u32));
-        assert_eq!(index(out_of_range), None);
-    }
 }

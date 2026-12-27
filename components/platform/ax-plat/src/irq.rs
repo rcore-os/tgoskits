@@ -26,20 +26,7 @@ pub const CPU_LOCAL_IRQ_DOMAIN: IrqDomainId = IrqDomainId(u16::MAX);
 /// x86 local APIC interrupt domain.
 pub const X86_LAPIC_DOMAIN: IrqDomainId = IrqDomainId(1);
 
-/// x86 I/O APIC interrupt domain.
-pub const X86_IOAPIC_DOMAIN: IrqDomainId = IrqDomainId(2);
-
-/// AArch64 GIC interrupt domain.
-pub const AARCH64_GIC_DOMAIN: IrqDomainId = IrqDomainId(3);
-
-/// RISC-V PLIC interrupt domain.
-pub const RISCV_PLIC_DOMAIN: IrqDomainId = IrqDomainId(4);
-
-/// LoongArch EIOINTC interrupt domain.
-pub const LOONGARCH_EIOINTC_DOMAIN: IrqDomainId = IrqDomainId(5);
-
-/// LoongArch PCH-PIC interrupt domain.
-pub const LOONGARCH_PCH_PIC_DOMAIN: IrqDomainId = IrqDomainId(6);
+// External controller domains are assigned when the controller is registered.
 
 /// Target specification for one inter-processor interrupt (IPI) delivery.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

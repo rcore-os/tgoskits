@@ -121,11 +121,6 @@ fn register_gic(
             "failed to discover boot GICv2 CPU target: {error:?}"
         ))
     })?;
-    let domain = crate::irq::alloc_irq_domain(
-        dev.descriptor.device_id(),
-        crate::irq::IrqDomainKind::AArch64Gic,
-    )
-    .map_err(|err| OnProbeError::other(format!("failed to register GICv2 domain: {err:?}")))?;
     let cpu = gic.cpu_interface();
     let trap = cpu.trap_operations();
     CPU_IF.init(cpu);
@@ -134,9 +129,22 @@ fn register_gic(
 
     let cpu_idx = crate::cpu::current_cpu_idx()
         .unwrap_or_else(|| panic!("current logical CPU index is not available for GICv2 init"));
-    init_cpu(cpu_idx);
 
+    let domain = crate::irq::register_root(
+        dev.descriptor.device_id(),
+        crate::irq::IrqDomainKind::AArch64Gic,
+        None,
+    )
+    .map_err(|err| OnProbeError::other(format!("failed to register GICv2 domain: {err:?}")))?;
     dev.register(rdif_intc::Intc::new(domain, gic));
+    super::publish_domain(domain).map_err(|existing| {
+        OnProbeError::other(format!(
+            "AArch64 GIC domain is already published as {existing:?}"
+        ))
+    })?;
+    // Enable this CPU's GIC interface only after the controller identity and
+    // rdrive registration are visible.
+    init_cpu(cpu_idx);
 
     Ok(())
 }
@@ -229,11 +237,7 @@ pub fn irq_set_enable(irq: IrqId, enable: bool) -> Result<(), crate::irq::IrqErr
         return Ok(());
     }
 
-    super::with_gic_domain::<Gic, _>(irq.domain, |gic| {
-        let intid = checked_runtime_intid(irq.hwirq.0, gic.max_intid())?;
-        gic.set_irq_enable(intid, enable);
-        Ok(())
-    })?
+    crate::irq::set_controller_irq_enabled(irq, enable)
 }
 
 pub fn irq_set_trigger(irq: IrqId, trigger: Trigger) -> Result<(), crate::irq::IrqError> {
@@ -246,11 +250,11 @@ pub fn irq_set_trigger(irq: IrqId, trigger: Trigger) -> Result<(), crate::irq::I
             Ok(())
         },
         |raw| {
-            super::with_gic_domain::<Gic, _>(irq.domain, |gic| {
+            super::with_gic_line::<Gic, _>(irq, |gic| {
                 let intid = checked_runtime_intid(raw, gic.max_intid())?;
                 gic.set_cfg(intid, trigger);
                 Ok(())
-            })?
+            })
         },
         || crate::irq::IrqError::Unsupported,
     )
@@ -263,16 +267,15 @@ pub fn irq_set_affinity(
     if irq.hwirq.0 < 32 {
         return Err(crate::irq::IrqError::Unsupported);
     }
-    let crate::irq::IrqAffinity::Fixed { cpu_id } = affinity else {
-        return Ok(());
+    let crate::irq::IrqAffinity::Fixed(cpu) = affinity else {
+        return crate::irq::validate_controller_irq(irq);
     };
-    let target_cpu = cpu_target(cpu_id).ok_or(crate::irq::IrqError::InvalidIrq)?;
-    super::with_gic_domain::<Gic, _>(irq.domain, |gic| {
+    let target_cpu = cpu_target(cpu.0).ok_or(crate::irq::IrqError::InvalidIrq)?;
+    super::with_gic_line::<Gic, _>(irq, |gic| {
         let intid = checked_runtime_intid(irq.hwirq.0, gic.max_intid())?;
         gic.route_interrupt_to_cpu(intid, target_cpu);
         Ok::<(), crate::irq::IrqError>(())
-    })??;
-    Ok(())
+    })
 }
 
 fn checked_private_intid(raw: u32) -> Result<IntId, crate::irq::IrqError> {
