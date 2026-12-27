@@ -33,7 +33,7 @@ profile 是可复用的调度配置，不是一台机器。多个 profile 可以
 
 | 环境 | job 容器 | 需要准备的内容 |
 | --- | --- | --- |
-| `starry-<arch>` | 运行器用 `docker run --network none` 启动 | 预置该架构的磁盘、工具链和离线依赖 |
+| `starry-<arch>` | 已发布版本按摘要启动，同次构建的版本用 `docker run` 启动 | 预装该架构的磁盘、工具链、固件和测试资源，Cargo 可联网补齐依赖 |
 | `host` | 不设置容器镜像 | 自托管机器预装依赖，或由托管 job 自行准备 |
 | `base` | `ghcr.io/<repository>-container@sha256:…` | 当前仓库的 base 镜像及读取权限 |
 | `axvisor-lvz` | `ghcr.io/<repository>-container-axvisor-lvz@sha256:…` | 当前仓库的 AxVisor LoongArch LVZ 镜像及读取权限 |

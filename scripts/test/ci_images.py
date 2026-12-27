@@ -14,7 +14,7 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parents[2]
 ARCHES = ("aarch64", "loongarch64", "riscv64", "x86_64")
 STARRY = tuple(f"starry-{arch}" for arch in ARCHES)
-# Entries are topologically ordered. The first path is always the Dockerfile.
+# Every image except base derives from base. The first path is its Dockerfile.
 IMAGES = {
     "base": (None, ("container/Dockerfile", "rust-toolchain.toml",
                     "apps/starry/hdl-lang/setup-hdl-toolchain.sh", "container/install-go.sh",
@@ -23,10 +23,8 @@ IMAGES = {
     "axvisor-lvz": ("base", ("container/Dockerfile.axvisor-lvz",)),
     "formal-verification": ("base", ("container/formal-verification/Dockerfile",
                                       "container/formal-verification/check-env.sh")),
-    "starry-deps": ("base", ("container/starry/Dockerfile.deps",
-                             "container/starry/Dockerfile.deps.dockerignore", "Cargo.lock")),
-    **{name: ("starry-deps", ("container/starry/Dockerfile", "container/starry/prepare.sh",
-                              "container/starry/packages.sh", f"container/starry/{arch}.toml"))
+    **{name: ("base", ("container/starry/Dockerfile", "container/starry/prepare.sh",
+                       "container/starry/packages.sh", f"container/starry/{arch}.toml"))
        for name, arch in zip(STARRY, ARCHES)},
 }
 
@@ -75,55 +73,49 @@ def lookup(name, parent):
     return f"{image}@{digest}"
 
 
-def resolve(target, lookup_image=lookup, *, allow_temporary_base=False):
-    choices = {"auto": set(IMAGES), "all": set(IMAGES), "both": {"base", "axvisor-lvz"},
-               "starry": set(STARRY), "nightly": {"base"}}
-    selected = choices.get(target, {target})
+def matrix_images(rows, changed_paths):
+    # Build a directly edited image even if no check consumes it (e.g. Verus).
+    changed = set(changed_paths)
+    selected = {row["container_image"] for row in rows if row["container_image"]}
+    selected.update(name for name, (_, files) in IMAGES.items()
+                    if not changed.isdisjoint(files))
+    return sorted(selected)
+
+
+def resolve(target, lookup_image=lookup, *, requested=None, allow_temporary_base=False):
+    choices = {"auto": IMAGES if requested is None else requested, "all": IMAGES,
+               "both": {"base", "axvisor-lvz"}, "starry": STARRY, "nightly": {"base"}}
+    selected = set(choices.get(target, {target}))
+    if unknown := selected.difference(IMAGES):
+        raise ValueError(f"unknown CI images: {sorted(unknown)}")
     refresh = selected if target not in ("auto", "nightly") else set()
-    required = set(selected)
-    for name, (parent, _) in reversed(IMAGES.items()):
-        if name in required and parent:
-            required.add(parent)
     refs = {}
-    # Sibling images have independent manifests. Query one level at a time.
-    with ThreadPoolExecutor(max_workers=len(ARCHES)) as pool:
-        while required:
-            pending = {}
-            for name, (parent, _) in IMAGES.items():
-                if name not in required or (parent and parent not in refs):
-                    continue
-                if name in refresh or (parent and not refs[parent]):
-                    refs[name] = ""
-                else:
-                    pending[name] = pool.submit(lookup_image, name, refs.get(parent, ""))
-            refs.update((name, query.result()) for name, query in pending.items())
-            required.difference_update(refs)
+    if selected:
+        refs["base"] = "" if "base" in refresh else lookup_image("base", "")
+    # Every derived image is independent once the base digest is known.
+    derived = [name for name in IMAGES if name in selected and name != "base"]
+    with ThreadPoolExecutor(max_workers=len(IMAGES)) as pool:
+        pending = {name: pool.submit(lookup_image, name, refs["base"])
+                   for name in derived if refs["base"] and name not in refresh}
+        for name in derived:
+            refs[name] = pending[name].result() if name in pending else ""
     if target == "nightly" and not refs["base"] and not allow_temporary_base:
         raise RuntimeError("base image for this revision has not been published")
     missing = [name for name, ref in refs.items() if not ref]
-    return {"refs": refs, "missing": missing, "starry": [n for n in STARRY if n in missing]}
+    return {"refs": refs, "missing": missing, "starry": [n for n in STARRY if n in missing],
+            "derived": [n for n in missing if n != "base"]}
 
 
-def jobs(env):
-    group = env.get("GROUP")
-    manual = not group
-    if manual and env["GITHUB_EVENT_NAME"] != "workflow_dispatch":
-        raise ValueError("manual image selection requires a dispatch")
-    publish = manual or env["PUBLISH"] == "true"
-    if publish and (env["GITHUB_REF"] not in ("refs/heads/main", "refs/heads/dev")
-                    or env["GITHUB_EVENT_NAME"] not in ("push", "workflow_dispatch")):
+def build_config(name, env):
+    if env.get("PUBLISH") == "true" and (
+        env["GITHUB_REF"] not in ("refs/heads/main", "refs/heads/dev")
+        or env["GITHUB_EVENT_NAME"] not in ("push", "workflow_dispatch")
+    ):
         raise ValueError("untrusted image publication")
-    plan = resolve(env["TARGET"]) if manual else json.loads(env["IMAGES"])
-    missing = plan["missing"]
-    if group == "starry":
-        missing = [n for n in missing if n.startswith("starry-")]
-    elif group:
-        missing = [n for n in missing if n == group]
-    leaves = [{"name": n, "parent": IMAGES[n][0]} for n in missing
-              if n not in ("base", "starry-deps")]
-    return {"refs": json.dumps(plan["refs"]), "base": json.dumps("base" in missing),
-            "deps": json.dumps("starry-deps" in missing), "leaves": json.dumps(leaves),
-            "publish": json.dumps(publish)}
+    parent = env.get("PARENT_REF", "")
+    return {"image": repository(name), "prefix": f"{name}-" if name in STARRY else "",
+            "tag": image_tag(name, parent), "dockerfile": IMAGES[name][1][0],
+            "arch": name[7:] if name in STARRY else ""}
 
 
 def main():
@@ -131,20 +123,22 @@ def main():
     parser.add_argument("--target", choices=[*IMAGES, "auto", "both", "starry", "all", "nightly"],
                         default="auto")
     parser.add_argument("--build", choices=IMAGES)
-    parser.add_argument("--jobs", action="store_true")
     args = parser.parse_args()
-    if args.jobs:
-        outputs = jobs(os.environ)
-    elif args.build:
-        name = args.build
-        parent = os.environ.get("PARENT_REF", "")
-        prefix = f"{name}-" if name.startswith("starry-") else ""
-        outputs = {"image": repository(name), "prefix": prefix, "tag": image_tag(name, parent),
-                   "dockerfile": IMAGES[name][1][0], "arch": name[7:] if name in STARRY else ""}
+    if args.build:
+        outputs = build_config(args.build, os.environ)
     else:
         preview = (os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
                    and os.environ.get("GITHUB_REF") not in ("refs/heads/main", "refs/heads/dev"))
-        plan = resolve(args.target, allow_temporary_base=preview)
+        plan = resolve(args.target, requested=json.loads(os.environ.get("MATRIX_IMAGES", "null")),
+                       allow_temporary_base=preview)
+        if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+            with open(summary, "a", encoding="utf-8") as output:
+                print("### 容器镜像\n", file=output)
+                for name, ref in plan["refs"].items():
+                    action = f"复用 `{ref}`" if ref else "本次构建"
+                    print(f"- `{name}` {action}", file=output)
+                if not plan["refs"]:
+                    print("本次检查无需容器镜像。", file=output)
         outputs = {"images": json.dumps(plan, separators=(",", ":"))}
     for key, value in outputs.items():
         print(f"{key}={value}")

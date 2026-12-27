@@ -19,14 +19,13 @@ sidebar_label: "容器发布"
 flowchart TD
     base[公共工具链] --> lvz[AxVisor LVZ]
     base --> formal[形式化验证]
-    base --> deps[Starry Rust 离线依赖]
-    deps --> rv[riscv64]
-    deps --> arm[aarch64]
-    deps --> la[loongarch64]
-    deps --> x86[x86_64]
+    base --> rv[riscv64]
+    base --> arm[aarch64]
+    base --> la[loongarch64]
+    base --> x86[x86_64]
 ```
 
-变更 `Cargo.lock` 会更新共享依赖和四个 Starry 镜像。变更一个架构的磁盘清单仅更新对应的镜像。内核和测试程序从本次检出的源码构建。夜间应用和性能测试按本次检出的版本查找公共镜像，定时运行缺少已发布版本会报错。手动验证普通分支时可在本次运行内临时构建缺失的公共镜像。
+四架构 Starry 镜像分别从公共镜像构建。工具链由 `rust-toolchain.toml` 固定，项目的 `Cargo.lock` 不参与镜像版本计算。变更一个架构的磁盘清单仅更新对应的镜像。内核和测试程序从本次检出的源码构建。夜间应用和性能测试按本次检出的版本查找公共镜像，定时运行缺少已发布版本会报错。手动验证普通分支时可在本次运行内临时构建缺失的公共镜像。
 
 ### 1.2 手动选择
 
@@ -58,15 +57,15 @@ flowchart TD
 
 主仓发布为 `ghcr.io/rcore-os/tgoskits-container-formal-verification:latest`。本地构建、拉取、挂载仓库和按包验证的命令见[容器使用说明](https://github.com/rcore-os/tgoskits/blob/dev/container/README.md#23-形式化验证)。公共镜像不安装验证器，普通 `cargo xtask test`、`cargo xtask clippy` 和 `no_std` 构建不依赖求解器。日常 CI 不拉取专用镜像，也不运行证明。若将来接入，应先评估耗时，并复用现有增量选择机制。
 
-### 2.4 Starry 离线镜像
+### 2.4 Starry 预装测试镜像
 
-`container/starry/Dockerfile.deps` 预取工作区和 Rust 标准库锁定的依赖。四个架构共享此层，`GUEST_ARCH` 决定最终镜像使用哪份磁盘和软件包。构建时校验压缩包摘要和 LTP 版本，提取交叉编译所需的目录，使用客户机自己的包管理器和签名密钥验证软件源及依赖。x86_64 和 LoongArch64 还预置 `ostool` 所需的 UEFI 固件。
+`GUEST_ARCH` 决定最终镜像使用哪份磁盘和软件包。构建时校验压缩包摘要和 LTP 版本，提取交叉编译所需的目录，使用客户机自己的包管理器和签名密钥验证软件源及依赖。x86_64 和 LoongArch64 还预置 `ostool` 所需的 UEFI 固件。
 
 `TGOS_PREBUILT_ASSETS_DIR` 启用本地资源目录。运行时校验磁盘副本，依据当前提交注入启动程序和测试文件。仓库清单、磁盘或软件包缺失应修复对应镜像。先前制品仍可通过内容摘要取回。
 
 ## 3. 发布链路
 
-`ci.yml` 为公共镜像、Starry、LVZ 和形式化验证分别建立依赖。需要使用同一父镜像的任务可以并行执行。测试矩阵按 `container_image` 选择对应制品。
+`ci.yml` 为公共镜像、Starry、LVZ 和形式化验证分别建立依赖。需要使用同一父镜像的任务可以并行执行。主流程在 `Plan CI` 中一次性计算所需镜像。普通分支和拉取请求只检查测试矩阵中 `container_image` 指定的镜像、直接修改了构建输入的镜像和它们的父镜像。推送到 `dev`、`main` 时检查全部镜像，补齐缺失版本。
 
 ### 3.1 正式镜像
 
@@ -76,6 +75,6 @@ flowchart TD
 
 普通分支和拉取请求仅在本次运行内传递镜像。构建任务导出压缩归档、摘要和镜像标识。`load-container` 下载同次运行的制品，校验并加载后启动容器。临时镜像随托管运行器销毁，工作流制品保留一天。缺少镜像或校验失败会阻止对应测试执行。
 
-### 3.3 离线验证
+### 3.3 测试时的依赖获取
 
-运行器先完成代码检出、工具制品获取和镜像准备。四架构 Starry 功能测试与内核测试在 `docker run --network none` 中顺序执行，允许虚拟机通过 QEMU 用户网络访问容器内的回环服务。板卡、自托管检查和其他系统沿用各自的网络条件。
+已发布的镜像按摘要直接用作任务容器。本次运行生成的镜像通过制品传递后用 `docker run` 启动。两条路径都要求预装目录包含资源清单。四架构 Starry 功能测试和内核测试顺序执行，共用同一容器的 Cargo 缓存。缺失的 Rust 依赖由 Cargo 联网获取，测试结束后检查 `Cargo.lock` 未被改写。

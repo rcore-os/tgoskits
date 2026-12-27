@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-import json
+import tempfile
 import unittest
+from pathlib import Path
 
-from ci_images import IMAGES, STARRY, image_tag, jobs, resolve
+from ci_images import IMAGES, STARRY, build_config, image_tag, matrix_images, resolve
 from ci_plan import PlanContext, build_main_plan
 
 
@@ -15,10 +16,30 @@ class ContainerTests(unittest.TestCase):
 
         self.assertEqual(missing(), set())
         self.assertEqual(missing("base"), set(IMAGES))
-        self.assertEqual(missing("starry-deps"), {"starry-deps", *STARRY})
         self.assertEqual(missing("starry-x86_64"), {"starry-x86_64"})
         self.assertEqual(missing("axvisor-lvz"), {"axvisor-lvz"})
         self.assertNotEqual(image_tag("starry-aarch64", "one"), image_tag("starry-aarch64", "two"))
+
+    def test_workspace_dependency_changes_reuse_published_images(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for _, files in IMAGES.values():
+                for path in files:
+                    (root / path).parent.mkdir(parents=True, exist_ok=True)
+                    (root / path).touch()
+
+            def tag(name, parent):
+                return image_tag(name, parent, root)
+
+            published = resolve("auto", tag)["refs"]
+            (root / "Cargo.lock").write_text("version = 4\n")
+
+            def lookup(name, parent):
+                return published[name] if tag(name, parent) == published[name] else ""
+
+            self.assertEqual(resolve("auto", lookup)["missing"], [])
+            (root / "container/starry/aarch64.toml").write_text("revision = 2\n")
+            self.assertEqual(resolve("auto", lookup)["missing"], ["starry-aarch64"])
 
     def test_manual_selection_and_missing_parent(self):
         for target, expected in (
@@ -32,27 +53,33 @@ class ContainerTests(unittest.TestCase):
                 plan = resolve(target, lambda name, _: name)
                 self.assertEqual(set(plan["missing"]), expected)
         self.assertEqual(resolve("starry-riscv64", lambda *_: "")["missing"],
-                         ["base", "starry-deps", "starry-riscv64"])
+                         ["base", "starry-riscv64"])
         self.assertEqual(resolve("nightly", lambda *_: "", allow_temporary_base=True)["missing"], ["base"])
         with self.assertRaises(RuntimeError):
             resolve("nightly", lambda *_: "")
 
-    def test_untrusted_builds_cannot_publish(self):
-        plan = resolve("auto", lambda *_: "")
-        inputs = dict(IMAGES=json.dumps(plan), GROUP="starry", PUBLISH="true")
-        for ref, event in (("refs/heads/dev", "pull_request"), ("refs/heads/topic", "push")):
-            env = dict(inputs, GITHUB_REF=ref, GITHUB_EVENT_NAME=event)
-            with self.assertRaises(ValueError):
-                jobs(env)
-            result = jobs(dict(env, PUBLISH="false"))
-            self.assertEqual(result["publish"], "false")
-            self.assertEqual(result["deps"], "true")
-            self.assertEqual({row["name"] for row in json.loads(result["leaves"])}, set(STARRY))
-        for branch in ("dev", "main"):
-            result = jobs(dict(inputs, GITHUB_REF="refs/heads/" + branch, GITHUB_EVENT_NAME="push"))
-            self.assertEqual(result["publish"], "true")
+    def test_only_consumed_or_edited_images_are_prepared(self):
+        rows = [{"container_image": ""}, {"container_image": "base"}]
+        requested = matrix_images(rows, ["Cargo.lock"])
+        self.assertEqual(resolve("auto", lambda *_: "", requested=requested)["missing"], ["base"])
+        rows.append({"container_image": "starry-riscv64"})
+        requested = matrix_images(rows, ["container/formal-verification/check-env.sh"])
+        plan = resolve("auto", lambda *_: "", requested=requested)
+        self.assertEqual(plan["starry"], ["starry-riscv64"])
+        self.assertEqual(set(plan["derived"]), {"formal-verification", "starry-riscv64"})
+        self.assertEqual(resolve("auto", lambda *_: "", requested=[])["missing"], [])
 
-    def test_guest_architecture_selects_offline_environment(self):
+    def test_untrusted_builds_cannot_publish(self):
+        for ref, event in (("refs/heads/dev", "pull_request"), ("refs/heads/topic", "push")):
+            env = dict(GITHUB_REF=ref, GITHUB_EVENT_NAME=event)
+            with self.assertRaises(ValueError):
+                build_config("base", dict(env, PUBLISH="true"))
+            build_config("base", dict(env, PUBLISH="false"))
+        for branch in ("dev", "main"):
+            build_config("base", dict(PUBLISH="true", GITHUB_REF="refs/heads/" + branch,
+                                      GITHUB_EVENT_NAME="push"))
+
+    def test_guest_architecture_selects_prebuilt_environment(self):
         plan = build_main_plan(PlanContext(repository="rcore-os/tgoskits",
                                            repository_owner="rcore-os", event_name="push"))
         images = {row["container_image"] for row in plan["starry_matrix"]["include"]
