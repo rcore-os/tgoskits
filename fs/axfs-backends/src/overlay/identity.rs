@@ -18,9 +18,8 @@ use axfs_ng_vfs::{
 };
 
 use super::{
-    OverlayFs,
+    OverlayFs, PrivateBackingStatus,
     alias::{LowerAliasState, LowerSlotBinding, LowerSlotKey},
-    directory::lookup_native,
 };
 
 /// Inode equality is meaningful only inside one native filesystem.
@@ -71,10 +70,22 @@ pub(super) struct PrivateBackingLocator {
     pub(super) upper_key: NativeInode,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct PrivateBackingState {
+    /// Locator required for cache-eviction recovery (fail-closed) and verified
+    /// cleanup. Retained even after absence/replacement so recovery never falls
+    /// back to stale lower data.
+    locator: PrivateBackingLocator,
+    /// Whether `work_dir/<work_name>` is currently believed or verified to
+    /// point to `locator.upper_key` and therefore contributes 1 hidden link to
+    /// the native upper inode's `nlink`.
+    link_present: bool,
+}
+
 struct IdentityState {
     keys: BTreeMap<NativeInode, Option<InodeIdentityToken>>,
     lower_aliases: LowerAliasState,
-    private_backing: Option<PrivateBackingLocator>,
+    private_backing: Option<PrivateBackingState>,
     retired: bool,
     retirement_notified: bool,
     live_owners: usize,
@@ -131,12 +142,16 @@ impl OverlayIdentity {
         drop(replaced);
     }
 
-    pub(super) fn has_private_backing(&self) -> bool {
+    pub(super) fn has_private_backing_locator(&self) -> bool {
         self.state.lock_irqsave().private_backing.is_some()
     }
 
     pub(super) fn private_backing_locator(&self) -> Option<PrivateBackingLocator> {
-        self.state.lock_irqsave().private_backing.clone()
+        self.state
+            .lock_irqsave()
+            .private_backing
+            .as_ref()
+            .map(|backing| backing.locator.clone())
     }
 
     pub(super) fn needs_mount_retention(&self) -> bool {
@@ -153,11 +168,51 @@ impl OverlayIdentity {
     ) -> Result<(), PrivateBackingLocator> {
         let mut state = self.state.lock_irqsave();
         if state.private_backing.is_none() && !state.retired {
-            state.private_backing = Some(locator);
+            state.private_backing = Some(PrivateBackingState {
+                locator,
+                link_present: true,
+            });
             Ok(())
         } else {
             Err(locator)
         }
+    }
+
+    fn set_private_backing_link_present(&self, expected: &PrivateBackingLocator, present: bool) {
+        let mut state = self.state.lock_irqsave();
+        if let Some(backing) = state.private_backing.as_mut()
+            && backing.locator == *expected
+        {
+            backing.link_present = present;
+        }
+    }
+
+    /// Verifies inside the caller's namespace transaction (and outside all
+    /// overlay table locks) whether the recorded `work_dir` private backing
+    /// link still points to `locator.upper_key`.
+    ///
+    /// Updates `link_present` when confirmed matching, absent, or replaced,
+    /// while keeping `locator` intact so recovery never falls back to lower.
+    /// Lookup errors leave state unchanged and are propagated to the caller.
+    pub(super) fn verify_private_backing_in(
+        &self,
+        fs: &OverlayFs,
+        access: NamespaceAccess<'_>,
+    ) -> VfsResult<bool> {
+        let locator = {
+            let state = self.state.lock_irqsave();
+            if state.retired {
+                return Ok(false);
+            }
+            match &state.private_backing {
+                Some(backing) => backing.locator.clone(),
+                None => return Ok(false),
+            }
+        };
+        let status = fs.inspect_private_backing_in(access, &locator)?;
+        let present = matches!(status, PrivateBackingStatus::Matching);
+        self.set_private_backing_link_present(&locator, present);
+        Ok(present)
     }
 
     /// Resolves the overlay-owned private upper backing from `work_dir` and
@@ -176,18 +231,26 @@ impl OverlayIdentity {
                 return Ok(None);
             }
             match &state.private_backing {
-                Some(locator) => locator.clone(),
+                Some(backing) => backing.locator.clone(),
                 None => return Ok(None),
             }
         };
         let work_dir = fs.work_dir.as_ref().ok_or(VfsError::Io)?;
-        let Some(found) = lookup_native(access, work_dir, &locator.work_name)? else {
-            return Err(VfsError::Io);
+        let found = match fs.lookup_private_backing_for_verify(access, work_dir, &locator.work_name)
+        {
+            Ok(Some(found)) => found,
+            Ok(None) | Err(VfsError::NotFound) => {
+                self.set_private_backing_link_present(&locator, false);
+                return Err(VfsError::Io);
+            }
+            Err(error) => return Err(error),
         };
         if NativeInode::of(&found, true) != locator.upper_key {
             access.defer_drop(found);
+            self.set_private_backing_link_present(&locator, false);
             return Err(VfsError::Io);
         }
+        self.set_private_backing_link_present(&locator, true);
         Ok(Some(found))
     }
 
@@ -288,10 +351,13 @@ impl OverlayIdentity {
         if state.retired {
             return 0;
         }
-        let has_private = state.private_backing.is_some();
+        let has_live_private = state
+            .private_backing
+            .as_ref()
+            .is_some_and(|backing| backing.link_present);
         state
             .lower_aliases
-            .logical_nlink(native_nlink, has_upper, has_private)
+            .logical_nlink(native_nlink, has_upper, has_live_private)
     }
 
     fn has_copied_lower_slot(&self, slot: &LowerSlotKey) -> bool {
@@ -307,6 +373,11 @@ impl OverlayIdentity {
             .live_owners
             .checked_add(1)
             .expect("overlay live owner count overflow");
+    }
+
+    #[cfg(all(test, feature = "host-test"))]
+    pub(super) fn live_owner_count(&self) -> usize {
+        self.state.lock_irqsave().live_owners
     }
 
     pub(super) fn unregister_live_owner_and_claim_retirement(&self) -> bool {
@@ -331,7 +402,7 @@ impl OverlayIdentity {
                 return None;
             }
             state.retired = true;
-            let private_backing = state.private_backing.take();
+            let private_backing = state.private_backing.take().map(|backing| backing.locator);
             let tokens = detach_state_keys(&mut state, Some(&mut table), self);
             (tokens, private_backing)
         };

@@ -46,8 +46,10 @@
 //! - **Lock ordering**: VFS `NamespaceWrite` / `NamespaceAccess` is outermost.
 //!   When both spinlocks are needed, acquire `IdentityRegistry` before
 //!   `OverlayIdentity::state`. `retained_bindings` and `InodeOwners` are never
-//!   nested with those spinlocks. No VFS I/O, observer callbacks, waits, or
-//!   final `Arc` drops happen while holding any table lock.
+//!   nested with those spinlocks (`publish_owner` pre-registers `live_owners`
+//!   outside `InodeOwners` and rolls back outside `InodeOwners` if a racing
+//!   lookup already published an owner). No VFS I/O, observer callbacks,
+//!   waits, or final `Arc` drops happen while holding any table lock.
 
 use alloc::{boxed::Box, collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 use core::{
@@ -393,8 +395,19 @@ enum RetainedBinding {
     CleanupPending(PrivateBackingLocator),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PrivateBackingStatus {
+    /// `work_dir/<work_name>` exists and its `NativeInode` matches
+    /// `locator.upper_key`.
+    Matching,
+    /// `work_dir` is unavailable, or `work_dir/<work_name>` is absent or
+    /// replaced by a different native inode.
+    AbsentOrReplaced,
+}
+
 #[cfg(all(test, feature = "host-test"))]
 enum PrivateBackingRemoveFault {
+    VerifyLookup(VfsError),
     Lookup(VfsError),
     Unlink(VfsError),
 }
@@ -481,6 +494,48 @@ impl OverlayFs {
             .insert(key, RetainedBinding::CleanupPending(locator));
         drop(displaced);
         key
+    }
+
+    pub(super) fn lookup_private_backing_for_verify(
+        &self,
+        access: NamespaceAccess<'_>,
+        work: &Location,
+        name: &str,
+    ) -> VfsResult<Option<Location>> {
+        #[cfg(all(test, feature = "host-test"))]
+        if let Some(err) = self.take_private_backing_verify_lookup_fault() {
+            return Err(err);
+        }
+        lookup_native(access, work, name)
+    }
+
+    pub(super) fn inspect_private_backing_in(
+        &self,
+        access: NamespaceAccess<'_>,
+        locator: &PrivateBackingLocator,
+    ) -> VfsResult<PrivateBackingStatus> {
+        let Some(work) = self.work_dir.as_ref() else {
+            return Ok(PrivateBackingStatus::AbsentOrReplaced);
+        };
+        match self.lookup_private_backing_for_verify(access, work, &locator.work_name) {
+            Ok(Some(found)) => {
+                let matches = NativeInode::of(&found, true) == locator.upper_key;
+                access.defer_drop(found);
+                Ok(if matches {
+                    PrivateBackingStatus::Matching
+                } else {
+                    PrivateBackingStatus::AbsentOrReplaced
+                })
+            }
+            Ok(None) | Err(VfsError::NotFound) => Ok(PrivateBackingStatus::AbsentOrReplaced),
+            Err(error) => {
+                log::warn!(
+                    "cannot verify overlay private backing {}: {error:?}",
+                    locator.work_name
+                );
+                Err(error)
+            }
+        }
     }
 
     fn lookup_private_backing(
@@ -613,6 +668,17 @@ impl OverlayFs {
                 );
             }
         }
+    }
+
+    #[cfg(all(test, feature = "host-test"))]
+    fn take_private_backing_verify_lookup_fault(&self) -> Option<VfsError> {
+        let mut guard = self.private_backing_remove_fault.lock();
+        if matches!(*guard, Some(PrivateBackingRemoveFault::VerifyLookup(_)))
+            && let Some(PrivateBackingRemoveFault::VerifyLookup(err)) = guard.take()
+        {
+            return Some(err);
+        }
+        None
     }
 
     #[cfg(all(test, feature = "host-test"))]

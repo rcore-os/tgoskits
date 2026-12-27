@@ -679,3 +679,156 @@ fn overlay_copied_slot_rejection_drops_last_identity_outside_registry_lock() {
     );
     assert_eq!(&buf, b"lower-data");
 }
+
+#[test]
+fn overlay_concurrent_owner_publication_shares_single_owner_and_retires_once() {
+    let _pages = lock_test_page_provider();
+    let root = isolated_root();
+    let domain = root.mountpoint().domain();
+    let observer = RecordingObserver::register(domain);
+
+    let lower = Mountpoint::new_root(&tmpfs_in(domain, None)).root_location();
+    let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
+    let work = root.create("work", CreateSpec::Directory, ATTR).unwrap();
+    let lower_a = lower.create("shared_a", CreateSpec::Regular, ATTR).unwrap();
+    assert_eq!(
+        open_write(lower_a.clone())
+            .unwrap()
+            .write_at(b"race".as_slice(), 0),
+        Ok(4)
+    );
+    lower.link("shared_b", &lower_a).unwrap();
+    lower.mountpoint().set_readonly(true).unwrap();
+
+    let fs = new_overlayfs(
+        domain,
+        OverlayOptions {
+            lower_dirs: alloc::vec![lower],
+            upper_dir: Some(upper),
+            work_dir: Some(work),
+        },
+    )
+    .unwrap();
+    let mount = Mountpoint::new_root(&fs);
+    let merged = mount.root_location();
+    let fs_id = merged.mountpoint().filesystem_id();
+    let overlay_fs = merged.entry().downcast::<OverlayDir>().unwrap().fs.clone();
+
+    // Seed identity, keep it alive via a watch token, then evict the cached
+    // dentry/owner so concurrent threads race to publish the replacement owner.
+    let initial = merged.lookup_no_follow("shared_a").unwrap();
+    let ino = initial.inode();
+    let token = initial.entry().retain_inode_identity().unwrap();
+    let identity = {
+        let file = initial.entry().downcast::<OverlayFile>().unwrap();
+        let binding = file.binding.lock().clone();
+        let loc = binding.selected().unwrap().clone();
+        let (identity, registered) =
+            overlay_fs
+                .identities
+                .get_or_create_for_file(&overlay_fs, &loc, false, None);
+        assert!(registered);
+        (identity, loc)
+    };
+    let (identity, origin_loc) = identity;
+    drop(initial);
+    merged.entry().as_dir().unwrap().clear_cached_entries();
+    assert_eq!(identity.live_owner_count(), 0);
+
+    // 1. Race 4 threads directly on `InodeOwners::publish_owner` to guarantee
+    //    the pre-registration + unlock rollback path executes concurrently.
+    let barrier = std::sync::Barrier::new(4);
+    let published: Vec<Arc<owner::InodeOwner>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let overlay_fs = overlay_fs.clone();
+                let identity = identity.clone();
+                let origin_loc = origin_loc.clone();
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    overlay_fs.owners.publish_owner(
+                        &overlay_fs,
+                        None,
+                        identity,
+                        true,
+                        Some(origin_loc),
+                        false,
+                        None,
+                    )
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for owner in &published[1..] {
+        assert!(
+            Arc::ptr_eq(&published[0], owner),
+            "concurrent publish_owner must share a single live InodeOwner"
+        );
+    }
+    assert_eq!(
+        identity.live_owner_count(),
+        1,
+        "losing concurrent pre-registrations must roll back live_owners to 1"
+    );
+    drop(published);
+    assert_eq!(identity.live_owner_count(), 0);
+    assert!(observer.take_for(fs_id).is_empty());
+
+    // 2. Concurrent merged lookups across both hardlink aliases must also
+    //    converge on a single InodeOwner and retire exactly once after unlinks.
+    let lookup_barrier = std::sync::Barrier::new(4);
+    let looked_up: Vec<Location> = std::thread::scope(|scope| {
+        let names = ["shared_a", "shared_b", "shared_a", "shared_b"];
+        let handles: Vec<_> = names
+            .into_iter()
+            .map(|name| {
+                let merged = merged.clone();
+                let barrier = &lookup_barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    merged.lookup_no_follow(name).unwrap()
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let first_owner = looked_up[0]
+        .entry()
+        .downcast::<OverlayFile>()
+        .unwrap()
+        .owner
+        .clone();
+    for loc in &looked_up {
+        assert_eq!(loc.inode(), ino);
+        let owner = loc.entry().downcast::<OverlayFile>().unwrap().owner.clone();
+        assert!(
+            Arc::ptr_eq(&first_owner, &owner),
+            "concurrent lookups across aliases must share one InodeOwner"
+        );
+    }
+    assert_eq!(identity.live_owner_count(), 1);
+
+    merged.unlink("shared_a", false).unwrap();
+    merged.unlink("shared_b", false).unwrap();
+    assert!(
+        observer.take_for(fs_id).is_empty(),
+        "retirement must wait until all live owner references drop"
+    );
+    drop(first_owner);
+    drop(looked_up);
+    assert_eq!(
+        observer.take_for(fs_id),
+        alloc::vec![InodeId::new(ino)],
+        "concurrently looked-up inode must notify retirement exactly once"
+    );
+    assert_eq!(identity.live_owner_count(), 0);
+
+    drop(identity);
+    drop(overlay_fs);
+    drop(merged);
+    drop(mount);
+    drop(fs);
+    drop(token);
+}

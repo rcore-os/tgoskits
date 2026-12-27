@@ -69,6 +69,9 @@ impl InodeOwners {
             if upper {
                 owner.attach_upper(location);
             }
+            if identity.has_private_backing_locator() {
+                identity.verify_private_backing_in(fs, access)?;
+            }
             return Ok(owner);
         }
 
@@ -77,6 +80,9 @@ impl InodeOwners {
         let recovered_upper = if !upper && registered {
             identity.recover_private_backing(fs, access)?
         } else {
+            if upper && registered && identity.has_private_backing_locator() {
+                identity.verify_private_backing_in(fs, access)?;
+            }
             None
         };
 
@@ -143,7 +149,7 @@ impl InodeOwners {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn publish_owner(
+    pub(super) fn publish_owner(
         &self,
         fs: &Arc<OverlayFs>,
         access: Option<NamespaceAccess<'_>>,
@@ -153,35 +159,65 @@ impl InodeOwners {
         origin_is_upper: bool,
         initial_upper: Option<Location>,
     ) -> Arc<InodeOwner> {
-        let mut owners = self.0.lock();
-        if registered && let Some(owner) = owners.get(&identity.inode()).and_then(Weak::upgrade) {
-            drop(owners);
-            if let Some(upper) = initial_upper {
-                owner.attach_upper(&upper);
-                if let Some(access) = access {
-                    access.defer_drop(upper);
-                }
-            }
-            return owner;
+        // Pre-register outside `self.0` so `InodeOwners` never nests with
+        // `OverlayIdentity::state`. If a racing lookup already published an
+        // owner, undo this reservation after dropping `self.0`.
+        identity.register_live_owner();
+
+        if !registered {
+            return Arc::new(InodeOwner {
+                fs: Arc::downgrade(fs),
+                identity,
+                user_data: RawSpinLock::default(),
+                metadata_lock: InodeLock::new(),
+                origin,
+                origin_is_upper,
+                registered,
+                state: Mutex::new_initialized(InodeState {
+                    upper: initial_upper,
+                }),
+            });
         }
 
-        identity.register_live_owner();
-        let owner = Arc::new(InodeOwner {
-            fs: Arc::downgrade(fs),
-            identity,
-            user_data: RawSpinLock::default(),
-            metadata_lock: InodeLock::new(),
-            origin,
-            origin_is_upper,
-            registered,
-            state: Mutex::new_initialized(InodeState {
-                upper: initial_upper,
-            }),
-        });
-        if registered {
-            owners.insert(owner.identity.inode(), Arc::downgrade(&owner));
+        let existing = {
+            let mut owners = self.0.lock();
+            if let Some(owner) = owners.get(&identity.inode()).and_then(Weak::upgrade) {
+                Some(owner)
+            } else {
+                let owner = Arc::new(InodeOwner {
+                    fs: Arc::downgrade(fs),
+                    identity,
+                    user_data: RawSpinLock::default(),
+                    metadata_lock: InodeLock::new(),
+                    origin,
+                    origin_is_upper,
+                    registered,
+                    state: Mutex::new_initialized(InodeState {
+                        upper: initial_upper,
+                    }),
+                });
+                owners.insert(owner.identity.inode(), Arc::downgrade(&owner));
+                return owner;
+            }
+        };
+
+        let owner = existing.expect("winning branch returned above");
+        let should_notify = identity.unregister_live_owner_and_claim_retirement();
+        debug_assert!(!should_notify);
+        if should_notify {
+            fs.notify_inode_retired(identity.inode());
         }
-        drop(owners);
+        if let Some(upper) = initial_upper {
+            owner.attach_upper(&upper);
+            if let Some(access) = access {
+                access.defer_drop(upper);
+            }
+        }
+        if let Some(origin) = origin
+            && let Some(access) = access
+        {
+            access.defer_drop(origin);
+        }
         owner
     }
 }
@@ -215,12 +251,27 @@ impl InodeOwner {
         self.identity.logical_nlink(native_nlink, has_upper)
     }
 
+    pub(super) fn verify_private_backing_in(
+        &self,
+        fs: &OverlayFs,
+        access: NamespaceAccess<'_>,
+    ) -> VfsResult<bool> {
+        self.identity.verify_private_backing_in(fs, access)
+    }
+
     pub(super) fn needs_private_backing_on_copy_up(&self, lower: &Location) -> VfsResult<bool> {
         self.identity.needs_private_backing_on_copy_up(lower)
     }
 
-    pub(super) fn record_upper_link_created(&self, installed_upper: &Location) {
-        let has_private = self.identity.has_private_backing();
+    pub(super) fn record_upper_link_created(
+        &self,
+        access: NamespaceAccess<'_>,
+        fs: &OverlayFs,
+        installed_upper: &Location,
+    ) {
+        let Ok(has_private) = self.identity.verify_private_backing_in(fs, access) else {
+            return;
+        };
         if let Ok(meta) = installed_upper.metadata() {
             self.identity
                 .record_upper_nlink(LowerAliasState::visible_upper_nlink(
@@ -238,8 +289,8 @@ impl InodeOwner {
     /// Updates persistent overlay lifecycle state after one merged namespace
     /// binding (via unlink or rename overwrite) has definitively disappeared.
     ///
-    /// Metadata I/O errors are treated as indeterminate and never trigger
-    /// premature retirement.
+    /// Metadata and private-backing verification I/O errors are treated as
+    /// indeterminate and never trigger premature retirement.
     pub(super) fn record_binding_removed(
         &self,
         txn: &mut NamespaceWrite<'_>,
@@ -252,7 +303,9 @@ impl InodeOwner {
             self.identity.record_removed_lower_slot(lower_slot);
         }
 
-        let Some(visible_upper_nlink) = self.refresh_visible_upper_nlink(removed_binding) else {
+        let Some((visible_upper_nlink, has_live_private)) =
+            self.refresh_visible_upper_nlink(txn.access(), fs, removed_binding)
+        else {
             fs.sync_retained_identity(&self.identity);
             return;
         };
@@ -264,8 +317,9 @@ impl InodeOwner {
 
         if zero_links {
             let private_backing = self.identity.mark_retired_and_detach(fs);
-            fs.transition_retired_binding(&self.identity, private_backing.clone());
-            if let Some(locator) = private_backing {
+            let cleanup_locator = has_live_private.then_some(private_backing).flatten();
+            fs.transition_retired_binding(&self.identity, cleanup_locator.clone());
+            if let Some(locator) = cleanup_locator {
                 fs.remove_private_backing_in(txn, self.identity.inode(), &locator);
             }
         } else {
@@ -288,11 +342,16 @@ impl InodeOwner {
             let cleanup_id = fs.register_cleanup_pending(unused.clone());
             fs.remove_private_backing_in(txn, cleanup_id, &unused);
         }
-        let has_private = self.identity.has_private_backing();
-        let visible_upper_nlink = upper
-            .metadata()
+        let visible_upper_nlink = self
+            .identity
+            .verify_private_backing_in(fs, txn.access())
             .ok()
-            .map(|meta| LowerAliasState::visible_upper_nlink(meta.nlink, has_private));
+            .and_then(|has_private| {
+                upper
+                    .metadata()
+                    .ok()
+                    .map(|meta| LowerAliasState::visible_upper_nlink(meta.nlink, has_private))
+            });
         self.attach_upper(upper);
         self.identity.bind_location(fs, upper, true);
         self.identity
@@ -300,15 +359,23 @@ impl InodeOwner {
         fs.sync_retained_identity(&self.identity);
     }
 
-    fn refresh_visible_upper_nlink(&self, removed_binding: &OverlayBacking) -> Option<u64> {
-        let has_private = self.identity.has_private_backing();
+    fn refresh_visible_upper_nlink(
+        &self,
+        access: NamespaceAccess<'_>,
+        fs: &OverlayFs,
+        removed_binding: &OverlayBacking,
+    ) -> Option<(u64, bool)> {
+        let has_private = match self.identity.verify_private_backing_in(fs, access) {
+            Ok(present) => present,
+            Err(_) => return None,
+        };
         let upper_loc = removed_binding.upper().cloned().or_else(|| self.upper());
         match upper_loc {
             Some(upper) => match upper.metadata() {
                 Ok(meta) => {
                     let visible = LowerAliasState::visible_upper_nlink(meta.nlink, has_private);
                     self.identity.record_upper_nlink(visible);
-                    Some(visible)
+                    Some((visible, has_private))
                 }
                 // Backends without orphan storage (such as FAT) report NotFound
                 // once their sole directory record has been removed.
@@ -317,11 +384,11 @@ impl InodeOwner {
                         || self.identity.last_known_upper_nlink() == 0 =>
                 {
                     self.identity.record_upper_nlink(0);
-                    Some(0)
+                    Some((0, has_private))
                 }
                 Err(_) => None,
             },
-            None => Some(self.identity.last_known_upper_nlink()),
+            None => Some((self.identity.last_known_upper_nlink(), has_private)),
         }
     }
 

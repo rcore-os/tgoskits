@@ -355,11 +355,12 @@ impl DirNodeOps for OverlayDir {
             access.defer_drop(core::mem::replace(&mut *binding, actual));
             return Ok(true);
         }
-        Ok(expected
-            .downcast::<OverlayFile>()?
-            .binding
-            .lock()
-            .same_binding(&actual))
+        let file = expected.downcast::<OverlayFile>()?;
+        if !file.binding.lock().same_binding(&actual) {
+            return Ok(false);
+        }
+        file.owner.verify_private_backing_in(&self.fs, access)?;
+        Ok(true)
     }
 
     fn read_dir(&self, cursor: DirectoryCursor, sink: &mut dyn DirEntrySink) -> VfsResult<usize> {

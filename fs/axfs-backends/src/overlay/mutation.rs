@@ -228,7 +228,9 @@ impl OverlayDir {
         }
         if let InstallEffect::Installed(entry) = &result.effect {
             let installed = Location::new(upper.mountpoint().clone(), entry.clone());
-            overlay_source.owner.record_upper_link_created(&installed);
+            overlay_source
+                .owner
+                .record_upper_link_created(txn.access(), &self.fs, &installed);
         }
         Ok(self.publish_install(txn.access(), &upper, name, result))
     }
