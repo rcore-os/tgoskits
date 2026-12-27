@@ -15,6 +15,7 @@ if sys.version_info < (3, 11):
     raise SystemExit("ci_plan.py requires Python 3.11 or newer")
 
 import tomllib
+from ci_images import IMAGES, matrix_images
 from ci_impact import (
     ARCH_TARGETS,
     CiImpact,
@@ -289,6 +290,11 @@ def _build_main_plan(
         "static_required": bool(static_rows),
     }
     outputs.update(_build_test_group_outputs(test_rows))
+    outputs["container_images"] = (
+        matrix_images(static_rows + test_rows, context.impact.changed_paths)
+        if context.uses_change_verification and context.impact is not None
+        else sorted(IMAGES)
+    )
     return outputs
 
 

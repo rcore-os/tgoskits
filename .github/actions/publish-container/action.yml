@@ -29,6 +29,7 @@ runs:
       shell: bash
       env:
         IMAGE_NAME: ${{ inputs.name }}
+        PUBLISH: ${{ inputs.publish }}
         PARENT_REF: ${{ steps.parent.outputs.ref }}
       run: python3 tools/ci/ci_images.py --build "$IMAGE_NAME" >> "$GITHUB_OUTPUT"
 

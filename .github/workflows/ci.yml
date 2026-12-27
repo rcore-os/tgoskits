@@ -252,6 +252,8 @@ jobs:
       - name: Resolve pinned images
         id: images
         if: steps.route.outputs.should_run == 'true'
+        env:
+          MATRIX_IMAGES: ${{ steps.matrix.outputs.container_images }}
         run: python3 tools/ci/ci_images.py >> "$GITHUB_OUTPUT"
 
   publish_base:
@@ -266,8 +268,7 @@ jobs:
       packages: write
     uses: ./.github/workflows/container-prepare.yml
     with:
-      group: base
-      images: ${{ needs.plan_ci.outputs.images }}
+      names: '["base"]'
       publish: true
 
   prepare_base:
@@ -282,8 +283,7 @@ jobs:
       packages: read
     uses: ./.github/workflows/container-prepare.yml
     with:
-      group: base
-      images: ${{ needs.plan_ci.outputs.images }}
+      names: '["base"]'
       publish: false
 
   publish_starry:
@@ -299,8 +299,8 @@ jobs:
       packages: write
     uses: ./.github/workflows/container-prepare.yml
     with:
-      group: starry
-      images: ${{ needs.plan_ci.outputs.images }}
+      names: ${{ toJSON(fromJSON(needs.plan_ci.outputs.images).starry) }}
+      base_ref: ${{ fromJSON(needs.plan_ci.outputs.images).refs.base }}
       publish: true
 
   prepare_starry:
@@ -316,8 +316,8 @@ jobs:
       packages: read
     uses: ./.github/workflows/container-prepare.yml
     with:
-      group: starry
-      images: ${{ needs.plan_ci.outputs.images }}
+      names: ${{ toJSON(fromJSON(needs.plan_ci.outputs.images).starry) }}
+      base_ref: ${{ fromJSON(needs.plan_ci.outputs.images).refs.base }}
       publish: false
 
   publish_axvisor_lvz:
@@ -333,8 +333,8 @@ jobs:
       packages: write
     uses: ./.github/workflows/container-prepare.yml
     with:
-      group: axvisor-lvz
-      images: ${{ needs.plan_ci.outputs.images }}
+      names: '["axvisor-lvz"]'
+      base_ref: ${{ fromJSON(needs.plan_ci.outputs.images).refs.base }}
       publish: true
 
   prepare_axvisor_lvz:
@@ -350,8 +350,8 @@ jobs:
       packages: read
     uses: ./.github/workflows/container-prepare.yml
     with:
-      group: axvisor-lvz
-      images: ${{ needs.plan_ci.outputs.images }}
+      names: '["axvisor-lvz"]'
+      base_ref: ${{ fromJSON(needs.plan_ci.outputs.images).refs.base }}
       publish: false
 
   publish_formal_verification:
@@ -367,8 +367,8 @@ jobs:
       packages: write
     uses: ./.github/workflows/container-prepare.yml
     with:
-      group: formal-verification
-      images: ${{ needs.plan_ci.outputs.images }}
+      names: '["formal-verification"]'
+      base_ref: ${{ fromJSON(needs.plan_ci.outputs.images).refs.base }}
       publish: true
 
   prepare_formal_verification:
@@ -384,8 +384,8 @@ jobs:
       packages: read
     uses: ./.github/workflows/container-prepare.yml
     with:
-      group: formal-verification
-      images: ${{ needs.plan_ci.outputs.images }}
+      names: '["formal-verification"]'
+      base_ref: ${{ fromJSON(needs.plan_ci.outputs.images).refs.base }}
       publish: false
 
   ci_configuration:

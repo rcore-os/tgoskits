@@ -1,4 +1,4 @@
-ARG BASE_IMAGE=tgoskits-ci:starry-deps
+ARG BASE_IMAGE=tgoskits-ci:base
 FROM ${BASE_IMAGE}
 ARG GUEST_ARCH
 COPY tools/containers/starry/${GUEST_ARCH}.toml /opt/starry/images.toml

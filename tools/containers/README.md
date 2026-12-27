@@ -22,19 +22,18 @@ Node 24.11.1 自带 npm 11，宿主 JDK 17 编译 Java 测试资产，`tools/con
 
 其他系统和应用的 `npm ci`、Nix 开发环境和客户机安装流程仍按各自的配置运行。
 
-### 1.3 Starry 离线环境
+### 1.3 Starry 预装测试环境
 
 先构建公共镜像，再使用仓库根目录作为构建上下文。下面以 x86_64 为例，其他目标可将 `arch` 改成 `riscv64`、`aarch64` 或 `loongarch64`。
 
 ```bash
 arch=x86_64
-docker build -f tools/containers/starry/Dockerfile.deps --build-arg BASE_IMAGE=tgoskits-ci:base -t tgoskits-ci:starry-deps .
-docker build -f tools/containers/starry/Dockerfile --build-arg BASE_IMAGE=tgoskits-ci:starry-deps --build-arg GUEST_ARCH="$arch" -t "tgoskits-ci:starry-$arch" .
-docker run --rm --network none -v "$PWD:/workspace:ro" -v /workspace/target -v /workspace/.tgos \
+docker build -f tools/containers/starry/Dockerfile --build-arg BASE_IMAGE=tgoskits-ci:base --build-arg GUEST_ARCH="$arch" -t "tgoskits-ci:starry-$arch" .
+docker run --rm -v "$PWD:/workspace:ro" -v /workspace/target -v /workspace/.tgos \
   "tgoskits-ci:starry-$arch" cargo xtask starry test qemu --arch "$arch"
 ```
 
-`TGOS_PREBUILT_ASSETS_DIR=/opt/starry` 让 `axbuild` 读取本地目录、校验磁盘并生成工作副本。`CARGO_NET_OFFLINE=true` 限制 Cargo 只使用预取依赖。修改下载资源时更新对应架构的 TOML 清单和校验值。修改软件包时同步更新 `packages.sh`，保留测试执行时的本地安装步骤。不要用在线下载掩盖缺失的资源。
+`TGOS_PREBUILT_ASSETS_DIR=/opt/starry` 让 `axbuild` 读取本地目录、校验磁盘并生成工作副本。Cargo 按当前源码的 `Cargo.lock` 解析依赖，缓存缺失时可联网获取。更新项目依赖无需重建测试镜像。修改下载资源时更新对应架构的 TOML 清单和校验值。修改软件包时同步更新 `packages.sh`，保留测试执行时的本地安装步骤。不要用在线下载掩盖缺失的资源。
 
 ## 2. 本地使用
 
