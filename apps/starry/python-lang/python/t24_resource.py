@@ -57,7 +57,9 @@ def check_setrlimit_roundtrip():
         print("  FAIL NOFILE hard limit too tight to probe safely (capability missing)")
         FAILS.append("NOFILE hard limit too tight to probe safely (capability missing)")
         return
-    if soft < 24:
+    # RLIM_INFINITY is -1: without the guard this fires first and the
+    # infinity-safe target below becomes unreachable.
+    if soft != resource.RLIM_INFINITY and soft < 24:
         print("  FAIL NOFILE soft limit too tight to probe safely (capability missing)")
         FAILS.append("NOFILE soft limit too tight to probe safely (capability missing)")
         return

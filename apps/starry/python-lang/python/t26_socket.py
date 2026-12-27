@@ -96,12 +96,21 @@ def check_tcp_loopback():
 
                 # Negative probe: with the write end still open no EOF may
                 # arrive; the bounded recv must fail by deadline instead.
+                # Time it like the accept check so an immediate timeout
+                # cannot masquerade as a real wait.
+                conn.settimeout(0.4)
+                started = time.monotonic()
                 try:
                     conn.recv(16)
                     ok(False, "half-open connection times out instead of EOF")
                 except socket.timeout:
-                    ok(True,
-                       "half-open connection times out instead of EOF")
+                    elapsed = time.monotonic() - started
+                    ok(0.3 <= elapsed <= 3.0,
+                       "half-open connection times out instead of EOF "
+                       "(elapsed %.2fs)" % elapsed)
+                finally:
+                    # Restore the generous deadline for the FIN check below.
+                    conn.settimeout(3)
 
                 client.shutdown(socket.SHUT_WR)
                 try:
