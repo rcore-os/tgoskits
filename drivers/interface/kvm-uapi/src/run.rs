@@ -30,7 +30,7 @@ pub const KVM_EXIT_IRQ_WINDOW_OPEN: u32 = 7;
 pub const KVM_EXIT_SHUTDOWN: u32 = 8;
 /// Hardware rejected guest entry (`KvmExitFailEntry`).
 pub const KVM_EXIT_FAIL_ENTRY: u32 = 9;
-/// Interrupted by a pending host POSIX signal (`-EINTR`).
+/// Signal-interruption exit code constant (on x86, host signal interruption returns `-EINTR` from `KVM_RUN` rather than `0` with this `exit_reason`).
 pub const KVM_EXIT_INTR: u32 = 10;
 /// Guest TPR access trap.
 pub const KVM_EXIT_SET_TPR: u32 = 11;
@@ -97,51 +97,65 @@ pub const KVM_SYNC_X86_VALID_FIELDS: u64 =
 ///   memory-model synchronization against concurrent userspace threads or
 ///   guarantee an atomic multi-field snapshot.
 /// - Field ownership across the shared `vcpu_fd` mapping depends on the
-///   `KVM_RUN` execution phase rather than a fixed byte prefix:
-///   1. **Pre-entry copy-in & validation**: copy only the phase-relevant
-///      userspace inputs (`request_interrupt_window`, `kvm_dirty_regs` and
-///      `sync_regs` when `KVM_CAP_SYNC_REGS` is enabled, and pending
-///      `KVM_EXIT_IO_IN` / `KVM_EXIT_MMIO` read-completion bytes when resuming
-///      an in-flight I/O exit) into private kernel storage, then validate all
-///      single-field and cross-field bounds on that private copy against
-///      concurrent userspace TOCTOU mutation.
-///   2. **In-flight execution**: `immediate_exit` may be written asynchronously
-///      by userspace; polling it requires audited atomic/synchronization
-///      primitives over the shared host mapping whose platform memory
-///      preconditions are upheld by the device layer's shared-page abstraction.
-///   3. **Exit writeback**: write back only the kernel-owned fields valid for
-///      the active exit transition (`exit_reason`,
+///   `KVM_RUN` execution step rather than a fixed byte prefix:
+///   1. **Entry sampling, copy-in & validation**: sample `immediate_exit` once
+///      at the start of `KVM_RUN` via audited atomic/synchronization primitives
+///      over the shared host mapping (returning `-EINTR` immediately when
+///      `KVM_CAP_IMMEDIATE_EXIT` is supported and the byte is non-zero; Linux
+///      UAPI does not guarantee that asynchronously writing `immediate_exit`
+///      alone kicks an already-running guest vCPU without host signal delivery,
+///      and any extra checks at internal re-entry points are optional
+///      device-layer policy while concurrent userspace access still forbids
+///      `&KvmRun` / `&mut KvmRun` references). Copy only the phase-relevant
+///      userspace inputs (`request_interrupt_window`; `cr8` when in-kernel
+///      LAPIC is not active; `kvm_valid_regs`, `kvm_dirty_regs`, and the
+///      `sync_regs` subsets selected by `kvm_dirty_regs` when
+///      `KVM_CAP_SYNC_REGS` is supported; and pending `KVM_EXIT_IO_IN` /
+///      `KVM_EXIT_MMIO` read-completion bytes when resuming an in-flight I/O
+///      read) into private kernel storage, then validate all single-field and
+///      cross-field bounds on that private copy against TOCTOU mutation. Both
+///      `kvm_valid_regs` and `kvm_dirty_regs` are validated on entry, returning
+///      `-EINVAL` if either sets any bit outside [`KVM_SYNC_X86_VALID_FIELDS`].
+///   2. **Pre-guest dirty-register consumption**: when the validated
+///      `kvm_dirty_regs` mask is non-zero, load the requested `sync_regs`
+///      subsets (`regs`, `sregs`, `events`) into the vCPU and clear the
+///      consumed bits in shared `kvm_dirty_regs` so subsequent `KVM_RUN` calls
+///      do not replay stale `sync_regs` state.
+///   3. **Exit writeback**: write back only the kernel-produced fields valid
+///      for the active exit transition (`exit_reason`,
 ///      `ready_for_interrupt_injection`, `if_flag`, `flags`, `cr8`,
-///      `apic_base`, active `exit_payload` bytes, and `kvm_valid_regs` /
-///      `sync_regs` when advertised), without blindly overwriting
-///      `request_interrupt_window`, `immediate_exit`, `kvm_dirty_regs`, or
+///      `apic_base`, active `exit_payload` bytes, `KVM_EXIT_IO_OUT` PIO output
+///      bytes, and the `sync_regs` subsets requested by the entry-validated
+///      `kvm_valid_regs` mask when `KVM_CAP_SYNC_REGS` is supported, even when
+///      `kvm_dirty_regs` was `0`), without blindly overwriting
+///      `request_interrupt_window`, `immediate_exit`, `kvm_valid_regs`, or
 ///      unowned `sync_regs` and PIO regions.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct KvmRun {
     /// Userspace request to exit as soon as guest interrupts become unmasked.
     pub request_interrupt_window: u8,
-    /// Userspace flag polled on `KVM_RUN` entry to return `-EINTR` immediately.
+    /// Userspace flag sampled at the start of `KVM_RUN` (when `KVM_CAP_IMMEDIATE_EXIT` is supported) to return `-EINTR` immediately; kicking an already-running vCPU still relies on host signal delivery.
     pub immediate_exit: u8,
     /// Explicit alignment padding; must remain zeroed in kernel writes.
     pub padding1: [u8; 6],
     /// `KVM_EXIT_*` reason populated by the kernel on exit.
     pub exit_reason: u32,
-    /// Non-zero when userspace may inject an external interrupt immediately.
+    /// Non-zero when userspace irqchip mode (without in-kernel PIC) may inject an external interrupt immediately via `KVM_INTERRUPT`.
     pub ready_for_interrupt_injection: u8,
     /// Snapshot of guest `RFLAGS.IF` (`1` if interrupts enabled, `0` otherwise).
     pub if_flag: u8,
-    /// `KVM_RUN_X86_*` status flags (e.g. SMM state).
+    /// `KVM_RUN_X86_*` status flags (e.g. SMM state) populated by the kernel on exit.
     pub flags: u16,
-    /// Guest `CR8` (Task Priority Register) synchronized across `KVM_RUN`.
+    /// Guest `CR8` (Task Priority Register): read by the kernel on `KVM_RUN` entry when in-kernel LAPIC is not active, and written back on exit.
     pub cr8: u64,
-    /// Guest `IA32_APIC_BASE` MSR synchronized across `KVM_RUN`.
+    /// Guest `IA32_APIC_BASE` MSR snapshot written back by the kernel on exit.
     pub apic_base: u64,
     /// Fixed 256-byte union storage holding the active `KvmExit*` payload.
     pub exit_payload: [u8; 256],
-    /// Bitmask of `KVM_SYNC_X86_*` classes populated by the kernel on exit.
+    /// Userspace-supplied request bitmask of `KVM_SYNC_X86_*` classes validated on `KVM_RUN` entry (`-EINVAL` on bits outside `KVM_SYNC_X86_VALID_FIELDS`) and populated into `sync_regs` on exit.
     pub kvm_valid_regs: u64,
-    /// Bitmask of `KVM_SYNC_X86_*` classes modified by userspace before `KVM_RUN`.
+    /// Userspace-supplied bitmask of `KVM_SYNC_X86_*` classes modified in `sync_regs` before `KVM_RUN`; validated on entry (`-EINVAL` on unknown bits) and cleared by the kernel once consumed.
     pub kvm_dirty_regs: u64,
     /// Fixed 2048-byte union storage holding `KvmSyncRegs`.
     pub sync_regs: [u8; 2048],
@@ -215,7 +229,9 @@ pub struct KvmExitIo {
     /// Number of datum repetitions (`1` for scalar `IN`/`OUT`, `>= 1` for `REP INS`/`OUTS`).
     pub count: u32,
     /// Byte offset from the start of `KvmRun` to the PIO data buffer within
-    /// the `vcpu_fd` mapping (typically `KVM_PIO_PAGE_OFFSET * PAGE_SIZE`).
+    /// the `vcpu_fd` mapping (typically `KVM_PIO_PAGE_OFFSET * PAGE_SIZE`);
+    /// populated by the kernel on `KVM_EXIT_IO_OUT` exit and filled by
+    /// userspace before the next `KVM_RUN` when completing `KVM_EXIT_IO_IN`.
     pub data_offset: u64,
 }
 
@@ -225,7 +241,9 @@ pub struct KvmExitIo {
 pub struct KvmExitMmio {
     /// Guest physical address accessed by the faulted instruction.
     pub phys_addr: u64,
-    /// Little-endian data bytes transferred (`1..=8` valid bytes).
+    /// Little-endian data bytes (`data[..len]`, `1..=8` valid bytes): written
+    /// by the kernel on MMIO write exit (`is_write == 1`) and supplied by
+    /// userspace before the next `KVM_RUN` when completing an MMIO read (`is_write == 0`).
     pub data: [u8; 8],
     /// Access width in bytes (`1`, `2`, `4`, or `8`).
     pub len: u32,

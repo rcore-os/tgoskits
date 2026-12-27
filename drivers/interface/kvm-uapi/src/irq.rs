@@ -26,7 +26,7 @@ pub const KVM_APIC_REG_SIZE: usize = 0x400;
 pub struct KvmIrqLevel {
     /// GSI line number on input, or injection delivery status (`i32`) on `KVM_IRQ_LINE_STATUS` output.
     pub irq_or_status: u32,
-    /// Line level (`0` = deassert, `1` = assert).
+    /// Line level (`0` = deassert, `1` = assert; input on both `KVM_IRQ_LINE` and `KVM_IRQ_LINE_STATUS`).
     pub level: u32,
 }
 
@@ -90,11 +90,11 @@ pub struct KvmIoapicState {
 #[repr(C, align(8))]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct KvmIrqchip {
-    /// Target controller (`KVM_IRQCHIP_PIC_MASTER`, `KVM_IRQCHIP_PIC_SLAVE`, or `KVM_IRQCHIP_IOAPIC`).
+    /// Input target controller selector (`KVM_IRQCHIP_PIC_MASTER`, `KVM_IRQCHIP_PIC_SLAVE`, or `KVM_IRQCHIP_IOAPIC`) on both `KVM_GET_IRQCHIP` and `KVM_SET_IRQCHIP`.
     pub chip_id: u32,
     /// Explicit alignment padding.
     pub pad: u32,
-    /// 512-byte union storage holding `KvmPicState` or `KvmIoapicState`.
+    /// 512-byte union storage holding `KvmPicState` or `KvmIoapicState` (output on `KVM_GET_IRQCHIP`, input on `KVM_SET_IRQCHIP`).
     pub chip: [u8; 512],
 }
 
@@ -251,7 +251,7 @@ pub struct KvmIrqRoutingMsi {
     pub address_hi: u32,
     /// 32-bit MSI data payload (vector, delivery mode, trigger mode).
     pub data: u32,
-    /// Optional PCI device ID or padding.
+    /// Optional PCI device ID (valid when `KVM_MSI_VALID_DEVID` is set in `KvmIrqRoutingEntry::flags`) or padding.
     pub devid: u32,
 }
 
@@ -374,7 +374,7 @@ pub struct KvmIrqfd {
     pub gsi: u32,
     /// Bitmask of `KVM_IRQFD_FLAG_*`.
     pub flags: u32,
-    /// Optional `eventfd` signaled when the guest issues an EOI for `gsi`.
+    /// Optional `eventfd` signaled when the guest issues an EOI for `gsi` (used when `KVM_IRQFD_FLAG_RESAMPLE` is set in `flags`).
     pub resamplefd: u32,
     /// Explicit tail padding (`16` bytes).
     pub pad: [u8; 16],

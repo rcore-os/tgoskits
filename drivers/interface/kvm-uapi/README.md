@@ -20,9 +20,9 @@
 
 | 执行阶段 | 活跃字段范围 | 适配层同步与校验边界 |
 | --- | --- | --- |
-| 进入客户机前拷入 | `request_interrupt_window`、协商 `KVM_CAP_SYNC_REGS` 时的 `kvm_dirty_regs` 与 `sync_regs`、待续执行读退出的 `KvmExitMmio::data` 或 `KVM_PIO_PAGE_OFFSET` 数据区 | 仅将当前阶段允许的用户输入拷入内核私有缓冲，在私有副本上完成单字段与跨字段边界校验，防止用户态并发改写引发检查与使用竞争 |
-| 客户机运行中轮询 | `immediate_exit` | 用户线程或信号处理函数可能异步写入该标志；适配层必须通过满足宿主共享内存前置条件的原子同步原语按偏移读取，不得建立共享引用 |
-| 退出返回用户态前 | `exit_reason`、`ready_for_interrupt_injection`、`if_flag`、`flags`、`cr8`、`apic_base`、当前 `exit_payload` 有效字节、协商开启时的 `kvm_valid_regs` 与 `sync_regs` | 按输入输出完成状态机仅回写当前退出阶段由内核拥有的字段，不得覆盖 `request_interrupt_window`、`immediate_exit`、`kvm_dirty_regs` 或未接管的尾部缓冲 |
+| `KVM_RUN` 入口采样与拷入校验 | `immediate_exit`、`request_interrupt_window`、未启用内核态本地高级可编程中断控制器时的 `cr8`、协商 `KVM_CAP_SYNC_REGS` 时的 `kvm_valid_regs` 与 `kvm_dirty_regs` 及其置位组对应的 `sync_regs` 子结构、待续执行读退出的 `KvmExitMmio::data` 或 `KVM_PIO_PAGE_OFFSET` 数据区 | `immediate_exit` 在支持 `KVM_CAP_IMMEDIATE_EXIT` 时于 `KVM_RUN` 起始处经满足宿主共享内存前置条件的原子同步原语按偏移采样一次（非零直接返回 `-EINTR`；协议不承诺仅靠异步写该字节即可踢出已在客户机内运行的虚拟处理器，打断活跃运行仍依赖宿主信号投递，内部重入点的额外采样属设备层可选策略，且全程禁止构造共享引用）。其余当前阶段有效输入拷入内核私有缓冲并在私有副本上完成单字段与跨字段防竞争校验；`kvm_valid_regs` 与 `kvm_dirty_regs` 任一含 `KVM_SYNC_X86_VALID_FIELDS` 之外未知位时直接返回 `-EINVAL` |
+| 进入客户机前消费脏寄存器组 | `kvm_dirty_regs` 置位组对应的 `sync_regs`（`regs`、`sregs`、`events`）与共享页中的 `kvm_dirty_regs` | 当私有副本中的 `kvm_dirty_regs` 非零时，将对应 `sync_regs` 子结构加载至虚拟处理器，并清除共享页 `kvm_dirty_regs` 中已成功消费的位，避免后续 `KVM_RUN` 重复应用陈旧的 `sync_regs`，也不做无差别整段覆盖 |
+| 退出回填与局部写回 | `exit_reason`、`ready_for_interrupt_injection`、`if_flag`、`flags`、`cr8`、`apic_base`、当前退出的有效 `exit_payload` 字节、`KVM_EXIT_IO_OUT` 时的 `KVM_PIO_PAGE_OFFSET` 输出字节、协商 `KVM_CAP_SYNC_REGS` 时由入口 `kvm_valid_regs` 请求的 `sync_regs` 子结构 | 按输入输出完成状态机仅回写本次退出由内核产出的字段；即使入口 `kvm_dirty_regs` 为 `0`，只要入口已校验的 `kvm_valid_regs` 请求了对应 `KVM_SYNC_X86_*` 寄存器组，退出时就必须回填相应 `sync_regs` 子结构，且不得盲目覆盖 `request_interrupt_window`、`immediate_exit`、`kvm_valid_regs` 或未接管的缓冲区 |
 
 上表界定了本包与设备适配层之间的安全契约：本包仅提供 `KvmRun` 线协议布局与偏移基准，具体的共享内存同步原语、阶段状态机与并发回归测试由设备适配层的共享运行区实现负责。
 

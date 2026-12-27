@@ -23,7 +23,7 @@ pub struct KvmUserspaceMemoryRegion {
     pub guest_phys_addr: u64,
     /// Byte length of the slot (`0` deletes an existing slot).
     pub memory_size: u64,
-    /// Page-aligned host userspace virtual address backing this slot.
+    /// Page-aligned host userspace virtual address backing this slot (ignored when `memory_size == 0`).
     pub userspace_addr: u64,
 }
 
@@ -31,11 +31,11 @@ pub struct KvmUserspaceMemoryRegion {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct KvmDirtyLog {
-    /// Memory slot index to query.
+    /// Input memory slot index to query.
     pub slot: u32,
     /// Explicit alignment padding.
     pub padding1: u32,
-    /// Userspace virtual address of the destination dirty bitmap.
+    /// Input userspace virtual address of the destination dirty bitmap buffer written by the kernel.
     pub dirty_bitmap: u64,
 }
 
@@ -47,7 +47,7 @@ pub struct KvmCoalescedMmioZone {
     pub addr: u64,
     /// Byte size of the coalesced region.
     pub size: u32,
-    /// Non-zero when `addr` names an x86 I/O port rather than MMIO.
+    /// Non-zero when `addr` names an x86 I/O port rather than MMIO (requires `KVM_CAP_COALESCED_PIO`; otherwise must be `0`).
     pub pio: u32,
 }
 
@@ -67,12 +67,18 @@ pub struct KvmCoalescedMmio {
 
 /// Fixed 8-byte header of `struct kvm_coalesced_mmio_ring` at `vcpu_fd` page `2`
 /// (followed in the 4 KiB page by up to [`KVM_COALESCED_MMIO_MAX`] [`KvmCoalescedMmio`] entries).
+///
+/// Because this page is concurrently mapped writable into userspace, an OS
+/// device layer must never form `&KvmCoalescedMmioRingHeader` or `&mut`
+/// references directly over the live shared page, and must access and bounds-check
+/// `first` / `last` (`< KVM_COALESCED_MMIO_MAX`) via audited atomic/private-copy
+/// operations against concurrent userspace mutation.
 #[repr(C, align(8))]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct KvmCoalescedMmioRingHeader {
-    /// Producer/consumer ring head index updated by userspace.
+    /// Consumer ring index (`0..KVM_COALESCED_MMIO_MAX`) advanced by userspace.
     pub first: u32,
-    /// Producer/consumer ring tail index updated by the kernel.
+    /// Producer ring index (`0..KVM_COALESCED_MMIO_MAX`) advanced by the kernel.
     pub last: u32,
 }
 
@@ -294,19 +300,23 @@ pub struct KvmXcrs {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct KvmMsrEntry {
-    /// Architectural or model-specific 32-bit MSR index.
+    /// Input architectural or model-specific 32-bit MSR index.
     pub index: u32,
     /// Reserved; must be zero.
     pub reserved: u32,
-    /// 64-bit MSR value read or written.
+    /// 64-bit MSR value (output on `KVM_GET_MSRS`, input on `KVM_SET_MSRS`).
     pub data: u64,
 }
 
 /// Fixed 8-byte header of `struct kvm_msrs` (followed in userspace by `nmsrs` `KvmMsrEntry`s).
+///
+/// Both `KVM_GET_MSRS` and `KVM_SET_MSRS` read `nmsrs` as input and return the
+/// number of entries successfully processed (`0..=nmsrs`, stopping at the first
+/// unsupported or rejected MSR) as the positive `ioctl` return value.
 #[repr(C, align(8))]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct KvmMsrsHeader {
-    /// Number of `KvmMsrEntry` items following this header.
+    /// Input number of `KvmMsrEntry` items following this header.
     pub nmsrs: u32,
     /// Explicit alignment padding before `entries[]`.
     pub pad: u32,
@@ -316,7 +326,7 @@ pub struct KvmMsrsHeader {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct KvmMsrListHeader {
-    /// Capacity on input; actual number of MSR indices on output.
+    /// Entry capacity on input; required/populated MSR count written back on output (including `-E2BIG`).
     pub nmsrs: u32,
 }
 
@@ -351,14 +361,15 @@ pub struct KvmCpuidEntry2 {
 
 /// Fixed 8-byte header of `struct kvm_cpuid2` (followed in userspace by `nent` `KvmCpuidEntry2`s).
 ///
-/// Note that in Linux `KVM_GET_SUPPORTED_CPUID` and `KVM_GET_EMULATED_CPUID`
-/// return `-E2BIG` without modifying `nent` when the supplied capacity is too
-/// small, whereas `KVM_GET_MSR_INDEX_LIST` writes the required count back to
+/// Note that in Linux `KVM_GET_SUPPORTED_CPUID`, `KVM_GET_EMULATED_CPUID`, and
+/// `KVM_GET_CPUID2` return `-E2BIG` without modifying `nent` when the supplied
+/// capacity is too small, whereas `KVM_GET_MSR_INDEX_LIST` and
+/// `KVM_GET_MSR_FEATURE_INDEX_LIST` write the required count back to
 /// [`KvmMsrListHeader::nmsrs`] before returning `-E2BIG`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct KvmCpuid2Header {
-    /// Entry capacity on input; populated entry count on successful output.
+    /// Entry count on `KVM_SET_CPUID2` input, or capacity on `KVM_GET_*_CPUID*` input and populated entry count on `0` output.
     pub nent: u32,
     /// Explicit alignment padding.
     pub padding: u32,
@@ -475,7 +486,7 @@ pub struct KvmVcpuEvents {
     pub nmi: KvmVcpuNmiState,
     /// Legacy `SIPI` vector (`offset 16`).
     pub sipi_vector: u32,
-    /// Bitmask of `KVM_VCPUEVENT_VALID_*` (`offset 20`).
+    /// Bitmask of `KVM_VCPUEVENT_VALID_*` (`offset 20`; reports populated optional fields on `KVM_GET_VCPU_EVENTS` output and selects restored optional fields on `KVM_SET_VCPU_EVENTS` input).
     pub flags: u32,
     /// SMM state (`offset 24`).
     pub smi: KvmVcpuSmiState,
@@ -561,7 +572,7 @@ pub const KVM_CLOCK_TSC_STABLE: u32 = 2;
 pub struct KvmClockData {
     /// Guest `kvm-clock` elapsed nanoseconds.
     pub clock: u64,
-    /// Bitmask of `KVM_CLOCK_*` flags.
+    /// Bitmask of `KVM_CLOCK_*` flags (`KVM_CLOCK_TSC_STABLE` is reported on `KVM_GET_CLOCK` output and rejected on `KVM_SET_CLOCK` input).
     pub flags: u32,
     /// Explicit alignment padding.
     pub pad0: u32,
@@ -581,11 +592,11 @@ pub struct KvmTranslation {
     pub linear_address: u64,
     /// Output guest physical address when `valid != 0`.
     pub physical_address: u64,
-    /// `1` if translation succeeded, `0` otherwise.
+    /// Output: `1` if translation succeeded, `0` otherwise.
     pub valid: u8,
-    /// `1` if the translated page is writable.
+    /// Output: `1` if the translated page is writable.
     pub writeable: u8,
-    /// `1` if the translated page permits ring-3 access.
+    /// Output: `1` if the translated page permits ring-3 access.
     pub usermode: u8,
     /// Explicit tail padding.
     pub pad: [u8; 5],

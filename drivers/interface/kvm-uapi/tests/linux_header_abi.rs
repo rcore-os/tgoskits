@@ -1671,7 +1671,9 @@ fn matches_host_linux_kvm_headers() {
     // `<linux/version.h>`) directly to the host C compiler rather than pre-checking
     // `/usr/include/...` on the filesystem, so non-FHS environments (Nix, custom
     // `--sysroot`, `CPATH`, `C_INCLUDE_PATH`, `CPPFLAGS`, or `CFLAGS`) work while
-    // missing headers still fail compilation deterministically.
+    // missing headers still fail compilation deterministically. Note that `CC`,
+    // `HOST_CC`, `CPPFLAGS`, and `CFLAGS` are tokenized with `split_whitespace`
+    // and do not parse shell-quoted paths containing spaces.
     let (cc_bin, cc_extra_args) = ["CC", "HOST_CC"]
         .into_iter()
         .filter_map(|k| env::var(k).ok())

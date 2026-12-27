@@ -40,15 +40,15 @@ const fn iowr<T>(number: u8) -> u32 {
 
 // --- System-level ioctls (on /dev/kvm fd) ---
 
-/// Returns `KVM_API_VERSION` (`12`).
+/// Returns `KVM_API_VERSION` (`12`); requires scalar `arg == 0`.
 pub const KVM_GET_API_VERSION: u32 = io(0x00);
-/// Creates a new virtual machine and returns its anonymous file descriptor.
+/// Creates a new virtual machine (scalar `arg` = machine type, `0` on `x86_64`) and returns its anonymous file descriptor.
 pub const KVM_CREATE_VM: u32 = io(0x01);
 /// Fills `KvmMsrListHeader` and trailing `u32` MSR indices supported for guests.
 pub const KVM_GET_MSR_INDEX_LIST: u32 = iowr::<KvmMsrListHeader>(0x02);
-/// Queries whether a `KVM_CAP_*` extension is supported.
+/// Queries whether a `KVM_CAP_*` extension (passed as scalar `arg`) is supported.
 pub const KVM_CHECK_EXTENSION: u32 = io(0x03);
-/// Returns the byte length of the per-vCPU shared memory region to `mmap` on a `vcpu_fd`.
+/// Returns the byte length of the per-vCPU shared memory region to `mmap` on a `vcpu_fd` (requires scalar `arg == 0`).
 pub const KVM_GET_VCPU_MMAP_SIZE: u32 = io(0x04);
 /// Fills `KvmCpuid2Header` and trailing `KvmCpuidEntry2` entries supported by hardware.
 pub const KVM_GET_SUPPORTED_CPUID: u32 = iowr::<KvmCpuid2Header>(0x05);
@@ -59,15 +59,15 @@ pub const KVM_GET_MSR_FEATURE_INDEX_LIST: u32 = iowr::<KvmMsrListHeader>(0x0a);
 
 // --- VM-level ioctls (on vm_fd) ---
 
-/// Creates a vCPU with the given `vcpu_id` and returns its file descriptor.
+/// Creates a vCPU with the given scalar `vcpu_id` (`arg`) and returns its file descriptor.
 pub const KVM_CREATE_VCPU: u32 = io(0x41);
-/// Retrieves and clears the dirty page bitmap for a memory slot.
+/// Retrieves and clears the dirty page bitmap for a memory slot (encoded as `_IOW`; writes bitmap to `KvmDirtyLog::dirty_bitmap`).
 pub const KVM_GET_DIRTY_LOG: u32 = iow::<KvmDirtyLog>(0x42);
-/// Configures the shadow MMU page pool target size.
+/// Configures the shadow MMU page pool target size (scalar `arg`).
 pub const KVM_SET_NR_MMU_PAGES: u32 = io(0x44);
 /// Creates, modifies, or deletes a guest physical memory slot.
 pub const KVM_SET_USER_MEMORY_REGION: u32 = iow::<KvmUserspaceMemoryRegion>(0x46);
-/// Sets the 3-page TSS guest physical address required for legacy VMX real mode.
+/// Sets the 3-page TSS guest physical address (passed as scalar `arg`) required for legacy VMX real mode.
 pub const KVM_SET_TSS_ADDR: u32 = io(0x47);
 /// Sets the 1-page identity map address required for legacy VMX real mode.
 pub const KVM_SET_IDENTITY_MAP_ADDR: u32 = iow::<u64>(0x48);
@@ -89,13 +89,13 @@ pub const KVM_REGISTER_COALESCED_MMIO: u32 = iow::<KvmCoalescedMmioZone>(0x67);
 pub const KVM_UNREGISTER_COALESCED_MMIO: u32 = iow::<KvmCoalescedMmioZone>(0x68);
 /// Replaces the VM's GSI interrupt routing table.
 pub const KVM_SET_GSI_ROUTING: u32 = iow::<KvmIrqRoutingHeader>(0x6a);
-/// Configures PIT interrupt reinjection policy (encoded as `_IO` in Linux UAPI).
+/// Configures PIT interrupt reinjection policy (encoded as `_IO` in Linux UAPI, but `arg` is a userspace pointer to `KvmReinjectControl`).
 pub const KVM_REINJECT_CONTROL: u32 = io(0x71);
 /// Binds or unbinds an `eventfd` to a guest GSI (`KvmIrqfd`).
 pub const KVM_IRQFD: u32 = iow::<KvmIrqfd>(0x76);
 /// Instantiates the in-kernel 8254 PIT with `KvmPitConfig`.
 pub const KVM_CREATE_PIT2: u32 = iow::<KvmPitConfig>(0x77);
-/// Configures the bootstrap processor (BSP) `vcpu_id`.
+/// Configures the bootstrap processor (BSP) `vcpu_id` (passed as scalar `arg`).
 pub const KVM_SET_BOOT_CPU_ID: u32 = io(0x78);
 /// Binds or unbinds an `eventfd` to a guest MMIO or PIO doorbell address.
 pub const KVM_IOEVENTFD: u32 = iow::<KvmIoeventfd>(0x79);
@@ -107,12 +107,12 @@ pub const KVM_GET_CLOCK: u32 = ior::<KvmClockData>(0x7c);
 pub const KVM_GET_PIT2: u32 = ior::<KvmPitState2>(0x9f);
 /// Writes the 8254 PIT state (`KvmPitState2`).
 pub const KVM_SET_PIT2: u32 = iow::<KvmPitState2>(0xa0);
-/// Directly injects a PCI MSI/MSI-X message (`KvmMsi`).
+/// Directly injects a PCI MSI/MSI-X message (`KvmMsi`; returns `> 0` if delivered, `0` if masked/dropped, or negative errno).
 pub const KVM_SIGNAL_MSI: u32 = iow::<KvmMsi>(0xa5);
 
 // --- vCPU-level ioctls (on vcpu_fd) ---
 
-/// Enters guest execution until a userspace-visible exit or signal occurs.
+/// Enters guest execution until a userspace-visible exit or signal occurs (requires scalar `arg == 0`).
 pub const KVM_RUN: u32 = io(0x80);
 /// Reads general-purpose registers, `rip`, and `rflags` (`KvmRegs`).
 pub const KVM_GET_REGS: u32 = ior::<KvmRegs>(0x81);
@@ -162,7 +162,7 @@ pub const KVM_X86_SETUP_MCE: u32 = iow::<u64>(0x9c);
 pub const KVM_X86_GET_MCE_CAP_SUPPORTED: u32 = ior::<u64>(0x9d);
 /// Injects a virtual Machine Check Exception (`KvmX86Mce`).
 pub const KVM_X86_SET_MCE: u32 = iow::<KvmX86Mce>(0x9e);
-/// Reads pending/injected exception, interrupt, NMI, and SIP state (`KvmVcpuEvents`).
+/// Reads pending/injected exception, interrupt, NMI, and SIPI state (`KvmVcpuEvents`).
 pub const KVM_GET_VCPU_EVENTS: u32 = ior::<KvmVcpuEvents>(0x9f);
 /// Writes pending/injected exception, interrupt, NMI, and SIPI state (`KvmVcpuEvents`).
 pub const KVM_SET_VCPU_EVENTS: u32 = iow::<KvmVcpuEvents>(0xa0);
@@ -173,9 +173,9 @@ pub const KVM_SET_DEBUGREGS: u32 = iow::<KvmDebugregs>(0xa2);
 /// Selectively enables an optional capability (`KvmEnableCap`) on `vcpu_fd`,
 /// or on `vm_fd` when `KVM_CAP_ENABLE_CAP_VM` is advertised.
 pub const KVM_ENABLE_CAP: u32 = iow::<KvmEnableCap>(0xa3);
-/// Configures the guest virtual TSC frequency in kHz.
+/// Configures the guest virtual TSC frequency in kHz (passed as scalar `arg`).
 pub const KVM_SET_TSC_KHZ: u32 = io(0xa2);
-/// Queries the guest virtual TSC frequency in kHz.
+/// Queries the guest virtual TSC frequency in kHz (returned as positive `ioctl` result).
 pub const KVM_GET_TSC_KHZ: u32 = io(0xa3);
 /// Reads the 4096-byte `XSAVE` area (`KvmXsave`).
 pub const KVM_GET_XSAVE: u32 = ior::<KvmXsave>(0xa4);
