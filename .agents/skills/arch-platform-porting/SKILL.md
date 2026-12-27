@@ -15,6 +15,9 @@ Starry 发行版调试涉及串口登录、交互日志或从串口启动 Waylan
 
 ## 初步检查
 
+Starry 四架构 PID 1 测试由 `host-initramfs.toml` 的 `init_project` 安装静态 `/init`，AArch64、RISC-V 使用直接启动，x86_64、LoongArch64 使用 UEFI。RISC-V 的标准和串口配置共享带 VirtIO 块驱动的内核，启动阶段保留 Info 级设备注册日志。Starry 进入用户态前处理 `--` 之前的 `quiet`，将后续日志上限降至 Warn，不能以该选项替代串口注册和中断断言。
+
+
 Starry AArch64 Linux perf 的 `perf-*` 子用例通过 `grouped_qemu_profiles` 使用独立的 `perf-aarch64.toml`；该配置与 `apps/starry/linux-perf` 使用 `-icount shift=auto,align=off,sleep=on`，避免 QEMU PMU 定时器插入异常返回前后计数基线转换的空窗。不得把 icount 加到整个 system suite：普通时间与设备测试保留默认 MTTCG 配置。保留 guest SMP4，但不把 icount 结果解释成 MTTCG 宿主并行或真实 PMU 性能证明；计数跳变时检查 `docs/design/starry-aarch64-linux-perf.md` 的模拟器边界，不放宽组计数断言。
 
 Starry perf 使用 `ax_cpu::pmu::Pmu` 的有作用域会话；Linux event/cache 与 cluster 策略保留在 `perf::event_map`，不恢复已删除的 `ax_cpu::pmu::counter/cycles/overflow` 自由函数。IRQ 现场由 `ax_cpu::trap::InterruptedContext` 经 HAL 按值保留，AArch64 LR 必须来自入口保存的 x30，不能另建 PMU 专属逐核现场。计数器停止后先结算 pending wrap，再调用会清除标志的 `disable_overflow_irq()`。Starry 的 32 位软件扩展要求首次 reset 后、发布任何事件前选择短计数模式；其他 PMU 消费者继续使用自己的宽度策略。
@@ -33,6 +36,8 @@ AArch64 客户机请求固件服务时，PSCI 生命周期由虚拟机处理。�
 修改 DTB 继承或设备替换时遵循[设备树身份设计](../../../docs/design/axvisor-fdt-identity.md)。宿主 profile 中的 phandle 仅是来源树身份，不能覆盖已有客户机节点编号；新设备的引用必须从最终客户机树取得。跨树复制通过 `FdtTree::copy_subtree_from()` 的来源节点到目标节点对应表转换已知绑定，子树外依赖、未知属性绑定或歧义对应必须报错。显式 AArch64 客户机的 CPU 投影只继承执行属性，保留按硬件身份或唯一单 CPU 角色对应的客户机编号，不复制宿主调频、供电、idle-state 依赖或整机 `cpu-map`。ITS 多实例按 profile 路径或唯一寄存器区间对应，不按遍历顺序配对。 显式 CPU 投影后，`prune_cpu_references()` 按替换前客户机树的绑定布局删除失去 CPU cooling 能力的引用，保留非 CPU 条目与参数，删除空 cooling-map；保留 phandle 不代表保留调频能力。显式禁用检查通过 `is_architectural_timer_node()` 按完整 compatible 保护 ARM 架构定时器，不能用普通 `timer@...` 节点名扩大禁止范围；原有机器定时器安装与物理资源保护策略保持独立。
 
 `/reserved-memory` 只描述客户机内存，不能据 DTB 自动追加宿主身份映射。预检只检查格式，最终输出时以实际分配的 GPA 区间并集为准。静态节点的任意一段未被完整覆盖就移除整个节点，仍有启用设备引用时拒绝启动。动态保留区由客户机自行分配。格式错误和地址溢出继续报错。引用导入、依赖发现和禁用检查共用 `references::reference_offsets()`；specifier 参数不参与设备匹配，有 MMIO 的依赖需要显式选择。`devices.disabled` 同时约束提供与派生 DTB、物理资源和最终输出，启用消费者引用显式禁用 provider 或设备模型重建禁用路径时应失败。固件已有的 inactive graph endpoint 可保留身份，但不分配其 MMIO/IRQ。 机器中断 provider 由 `interrupt::is_machine_interrupt_provider()` 按受支持的完整 compatible 判断，不能按节点名前缀或子串扩大机器豁免。依赖闭包按绑定保留 regulator 状态和 OPP 条目，并解析 `required-opps`；不能盲目保留所有后代，描述性子节点涉及 MMIO/IRQ 时仍需显式授权。
+
+RISC-V 直通由 `GuestFdtPolicy` 要求宿主设备树确认物理资源。`resolve_passthrough()` 使用相同的设备选择结果核对中断源、寄存器和 PCI 窗口，拒绝部分重叠的总线翻译。APLIC 的触发方式来自宿主，客户机 PLIC 只声明来源号。先用 `cargo xtask axvisor test qemu --arch riscv64 --test-case qemu/riscv64/aplic-passthrough,qemu/riscv64/plic-passthrough` 核对磁盘读写、中断计数和关机后的资源保留，再按 [K3 板测说明](../../../test-suit/axvisor/board/bananapi-k3/README.md) 核对 GMAC、UFS 和跨 VM 占用冲突。客户机停止不能证明设备 DMA 已停稳，缺少回收证明时必须保留内存和设备租约。
 
 ## 对称多处理前的运行时控制台
 

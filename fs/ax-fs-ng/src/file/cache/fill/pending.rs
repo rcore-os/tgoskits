@@ -42,10 +42,10 @@ pub(super) struct FillOwner<'a> {
 }
 
 impl PendingFills {
-    pub(in super::super) const fn new() -> Self {
+    pub(in super::super) fn new() -> Self {
         Self {
-            fills: Mutex::new(Vec::new()),
-            capacity_waiters: TaskWaiters::new(),
+            fills: Mutex::new_initialized(Vec::new()),
+            capacity_waiters: TaskWaiters::new_initialized(),
         }
     }
 
@@ -85,8 +85,8 @@ impl PendingFills {
             file_len,
             valid: AtomicBool::new(true),
             complete: AtomicBool::new(false),
-            outcome: Mutex::new(None),
-            waiters: TaskWaiters::new(),
+            outcome: Mutex::new_initialized(None),
+            waiters: TaskWaiters::new_initialized(),
         });
         fills.push(Arc::clone(&fill));
         Ok(FillAdmission::Load(FillOwner {

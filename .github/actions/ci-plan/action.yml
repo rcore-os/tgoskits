@@ -44,6 +44,9 @@ inputs:
     default: ''
 
 outputs:
+  container_images:
+    description: CI images required by this revision.
+    value: ${{ steps.plan.outputs.container_images }}
   workspace_packages:
     description: Cargo member paths for configuration tests on the same commit.
     value: ${{ steps.plan.outputs.workspace_packages }}

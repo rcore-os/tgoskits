@@ -226,12 +226,12 @@ impl DgramTransport {
 
     fn new_typed(credentials: UnixCredentials, socket_type: i32) -> Self {
         DgramTransport {
-            data_rx: RawSpinLock::new(None),
-            connected: RawSpinRwLock::new(None),
-            local_addr: RawSpinRwLock::new(UnixSocketAddr::Unnamed),
-            peeked: RawSpinLock::new(None),
+            data_rx: RawSpinLock::new_initialized(None),
+            connected: RawSpinRwLock::new_initialized(None),
+            local_addr: RawSpinRwLock::new_initialized(UnixSocketAddr::Unnamed),
+            peeked: RawSpinLock::new_initialized(None),
             is_seqpacket: socket_type == 5,
-            conn_rx: RawSpinLock::new(None),
+            conn_rx: RawSpinLock::new_initialized(None),
             listening: Arc::new(AtomicBool::new(false)),
             poll_state: Arc::default(),
             general: GeneralOptions::new(socket_type, 1, 0),
@@ -250,12 +250,12 @@ impl DgramTransport {
         receive_credentials: Arc<AtomicBool>,
     ) -> Self {
         DgramTransport {
-            data_rx: RawSpinLock::new(Some(data_rx)),
-            connected: RawSpinRwLock::new(Some(connected)),
-            local_addr: RawSpinRwLock::new(UnixSocketAddr::Unnamed),
-            peeked: RawSpinLock::new(None),
+            data_rx: RawSpinLock::new_initialized(Some(data_rx)),
+            connected: RawSpinRwLock::new_initialized(Some(connected)),
+            local_addr: RawSpinRwLock::new_initialized(UnixSocketAddr::Unnamed),
+            peeked: RawSpinLock::new_initialized(None),
             is_seqpacket: socket_type == 5,
-            conn_rx: RawSpinLock::new(None),
+            conn_rx: RawSpinLock::new_initialized(None),
             listening: Arc::new(AtomicBool::new(false)),
             poll_state: Arc::default(),
             general: GeneralOptions::new(socket_type, 1, 0),

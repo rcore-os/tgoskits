@@ -265,7 +265,7 @@ impl RunSignals {
         self.epoch
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
     pub(crate) const fn vcpu_count(&self) -> usize {
         self.vcpu_count
     }

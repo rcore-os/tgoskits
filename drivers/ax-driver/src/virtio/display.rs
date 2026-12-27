@@ -339,7 +339,7 @@ struct GpuTransportCell<T: Transport + Send + 'static> {
 impl<T: Transport + Send + 'static> GpuTransportCell<T> {
     fn new(transport: T) -> Self {
         Self {
-            transport: RawSpinLock::new(transport),
+            transport: RawSpinLock::new_initialized(transport),
             ack_deferred: AtomicBool::new(false),
             pending_status: AtomicU32::new(0),
             shutting_down: AtomicBool::new(false),

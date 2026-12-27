@@ -17,7 +17,7 @@ unsafe impl<T> Send for IrqLock<T> where T: Send {}
 impl<T> IrqLock<T> {
     pub fn new(data: T, reg: Arc<RawSpinRwLock<XhciRegisters>>) -> Self {
         Self {
-            inner: RawSpinLock::new(()),
+            inner: RawSpinLock::new_initialized(()),
             reg,
             data: UnsafeCell::new(data),
         }

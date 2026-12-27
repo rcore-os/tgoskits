@@ -12,6 +12,14 @@ DTSpec v0.3 的 [phandle 定义](https://devicetree-specification.readthedocs.io
 
 `interrupt::phandle::controller_node()` 根据当前单一机器控制器角色选择 GIC 或 PLIC，多个候选直接报错。`phandle::install()` 保留所选客户机节点的编号，宿主 profile 的编号只作为缺少客户机编号时的分配提示。新设备的中断引用由 `fdt_interrupt_binding()` 从最终客户机树取得，运行时控制器 ID 仍由设备图校验。
 
+客户机调压器引用的虚拟 GPIO 只在当前设备树中有效。`project_protected_power_providers()` 在创建节点前检查宿主和客户机是否已占用调压器或 GPIO 路径，遇到冲突就拒绝配置。它将新建 GPIO 的 phandle 记录在 `ProjectedPower.gpio_phandles` 中。`resolve_device_paths()` 在重新解码的客户机树中查找这些 phandle，从直通选择和依赖遍历中排除对应节点。这样即使选择根节点直通，也不会为虚拟 GPIO 申请物理映射或中断。
+
+`resolve_projected_passthrough()` 按同一份路径集合计算中断路由与映射。两项校验都成功后才更新虚拟机配置。RISC-V 的 `GuestFdtPolicy` 要求物理 IRQ 和 MMIO 都有宿主 DTB 依据。`PassthroughFirmware::interrupts()` 按设备路径从宿主树解析中断，`decode_external_source()` 根据控制器类型校验说明符。PLIC 只接受一个源号，APLIC 还要求第二个单元指定触发方式。控制器类型与说明符不符时，虚拟机创建失败。
+
+客户机的单单元说明符无法表达 APLIC 的触发方式。`validate_guest_plic_sources()` 要求客户机引用已启用的 PLIC，源号在 `1..=riscv,ndev` 内，且与宿主源号逐项一致。`PassthroughFirmware::mappings()` 还会核对两棵树中对应设备的寄存器和 PCI 窗口，拒绝不一致的物理映射。
+
+物理匹配复用 `device::owns_device_resources()` 的资源判定。只有携带非空 `reg`、`ranges`、`interrupts` 或 `interrupts-extended` 的节点才进入该匹配，`/aliases` 等客户机独有描述节点不要求存在宿主同路径。`/cpus` 及其子节点描述客户机执行拓扑，由机器模型处理，不参与物理 IRQ 路径匹配。即使直通选择根节点，超额分配时合成的 CPU 节点也无需对应宿主节点。
+
 ITS 允许多实例。`its::install_registers()` 先按 profile 路径绑定；路径不同时，只接受唯一的相同寄存器区间，不按遍历顺序或相同 compatible 猜测。路径已被另一类设备占用、重复绑定或客户机 ITS 缺少对应实例均拒绝。`timer::install_machine_timer()` 通过唯一的 Arm architectural timer 角色保留客户机路径与 phandle，再更新宿主提供的定时器资源。串口继续使用已有 console identity 和 `replacement_phandle()`。
 
 ### 1.2 跨树导入
