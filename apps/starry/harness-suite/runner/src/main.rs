@@ -226,7 +226,7 @@ fn run_selftest(
         .to_path_buf();
 
     let base = workdir_base
-        .map(Path::to_path_buf)
+        .map(|path| absolutize(path))
         .unwrap_or_else(std::env::temp_dir);
     let root = unique_selftest_root(&base, agent_id);
     let workdir = root.join("work");
@@ -479,6 +479,21 @@ fn write_agent_json(
         .map_err(|err| format!("cannot write {}: {err}", path.display()))
 }
 
+/// Resolve a possibly-relative workdir base to an absolute path.
+///
+/// Placeholders such as `{home}` must expand to absolute paths: a relative
+/// base nests config seeds inside the workdir and hands agents trust keys
+/// that never match their real (absolute) cwd.
+fn absolutize(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
 fn run_agent_rows(
     agent_id: &str,
     registry_path: &Path,
@@ -529,7 +544,7 @@ fn run_agent_rows(
             .to_path_buf(),
     };
     let base = match workdir_base {
-        Some(path) => path.to_path_buf(),
+        Some(path) => absolutize(path),
         None => unique_run_root(&std::env::temp_dir(), agent_id),
     };
 

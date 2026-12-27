@@ -46,8 +46,8 @@
     "git": null,
     "fetch": null
   },
-  "ui": { "kind": "none", "cmd": [], "exit": "" },
-  "caps": ["D1_FS", "D2_SHELL", "D3_SEARCH", "D4_GIT", "D5_NET"],
+  "ui": { "kind": "tui", "cmd": ["{cli_dir}/claude"], "exit": "/exit" },
+  "caps": ["D1_FS", "D2_SHELL", "D3_SEARCH", "D4_GIT", "D5_NET", "D6_UI"],
   "markers": { "success": [], "exit_code": 0 },
   "timeouts": { "default_ms": 180000, "d6_ms": 120000 }
 }
