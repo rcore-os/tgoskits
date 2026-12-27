@@ -1,0 +1,10 @@
+cmake_minimum_required(VERSION 3.20)
+project(starry-system-concurrency C)
+
+include("${AXBUILD_HOST_ASSETS}/cmake/starry_system_test_runner.cmake")
+add_compile_definitions(STARRY_CONCURRENCY_STRESS)
+file(GLOB projects LIST_DIRECTORIES true "${AXBUILD_HOST_ASSETS}/projects/*")
+foreach(project IN LISTS projects)
+    get_filename_component(name "${project}" NAME)
+    add_subdirectory("${project}" "${name}")
+endforeach()

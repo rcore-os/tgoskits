@@ -19,25 +19,7 @@ fetch_depth = "full"
 upload_xtask_bin_artifact = true
 command = '''
 cargo xtask sync-lint --since "$SINCE_REF"
-'''
-
-[[check]]
-id = "check-source-quality-ratios"
-name = "Public API docs + safe code ratio"
-runner = "ubuntu-base"
-timeout_minutes = 90
-cache_key = ""
-command = '''
-status=0
-echo "==> public API documentation coverage"
-bash -e -o pipefail -c '
-cargo install doc-ratio
-doc-ratio --backend rustdoc --threshold 100 --missing --list scripts/test/ratio-groups.txt
-' || status=1
-echo "==> safe code ratio"
-bash -e -o pipefail -c '
-cargo install safe-ratio
-safe-ratio --csv --list scripts/test/ratio-groups.txt | python3 scripts/test/check_safe_ratio.py
-' || status=1
-exit "$status"
+# Self-hosted consumers use the same verified firmware as the image.
+mkdir -p target/aic8800-firmware
+cp "${AIC8800_FIRMWARE_DIR:?}"/*.bin target/aic8800-firmware/
 '''

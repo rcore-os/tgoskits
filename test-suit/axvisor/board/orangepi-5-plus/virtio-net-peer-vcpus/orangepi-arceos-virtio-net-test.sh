@@ -80,7 +80,7 @@ cpu_node_ids=(0x00 0x100 0x200 0x300 0x400 0x500 0x600 0x700)
 generated_dir="$workspace/target/axvisor-vcpus-gen"
 generated_prefix="target/axvisor-vcpus-gen"
 build_config="$case_dir/build-aarch64-unknown-none-softfloat.toml"
-board_config="$case_dir/board-orangepi-5-plus-virtio-net-peer-vcpus.toml"
+board_config="$case_dir/board-orangepi-5-plus.toml"
 guest_manifest="apps/arceos/build-aarch64-virtio-net-peer.toml"
 build_target="${AXBUILD_TARGET_DIR:-$workspace/target}"
 export CARGO_TARGET_DIR="$build_target"
@@ -250,13 +250,11 @@ build_axvisor() {
     log "installed hypervisor image: ${artifact_dir}/axvisor.bin ($(du -h "${artifact_dir}/axvisor.bin" | cut -f1), 24 staged guest images)"
 }
 
-# Build, upload and run on the board. The board name of this variant is
-# `orangepi-5-plus-virtio-net-peer-vcpus`: `<board>-<guest>` for the U-Boot flow,
-# `<board>` for the board-service flow.
+# Select the physical board separately from the guest workload.
 #
-# cargo xtask axvisor test board --board orangepi-5-plus-virtio-net-peer-vcpus
+# cargo xtask axvisor test board --board orangepi-5-plus --test-case virtio-net-peer-vcpus
 run_board() {
-    cargo xtask axvisor test board --board orangepi-5-plus-virtio-net-peer-vcpus "$@"
+    cargo xtask axvisor test board --board orangepi-5-plus --test-case virtio-net-peer-vcpus "$@"
 }
 
 mode="${1:-run}"

@@ -1,0 +1,19 @@
+args = [
+    "-smp", "4",
+    "-nographic",
+    "-m", "512M",
+    "-cpu", "cortex-a53",
+    "-device", "nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",
+    "-drive", "id=disk0,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-aarch64-alpine.img",
+    "-device", "virtio-net-pci,netdev=net0",
+    "-netdev", "user,id=net0",
+]
+uefi = false
+to_bin = true
+fail_regex = ['(?i)\bpanic(?:ked)?\b', '(?m)^lockdep fatal violation', '(?m)^STARRY_GROUPED_TEST_FAILED:']
+timeout = 1800
+
+[[shell_check_steps]]
+shell_prefix = "root@starry:"
+shell_cmd = "/usr/bin/starry-run-system-tests"
+success_regex = ['(?m)^STARRY_GROUPED_TESTS_PASSED\s*$']

@@ -310,7 +310,7 @@ impl SharedBuffer {
         Ok(Self {
             backing: Backing::NonCacheable {
                 segment,
-                owner: RawSpinLock::new(owner),
+                owner: RawSpinLock::new_initialized(owner),
             },
             len,
             access,

@@ -12,7 +12,7 @@ license = "Apache-2.0"
 
 [dependencies]
 bitflags.workspace = true
-ax-sync = { workspace = true, features = ["sleep"] }
+ax-sync = { workspace = true, default-features = false, features = ["mutex"] }
 thiserror.workspace = true
 vstd = { version = "=0.0.0-2026-12-20-0236", default-features = false, features = ["alloc"], optional = true }
 
@@ -20,6 +20,7 @@ vstd = { version = "=0.0.0-2026-12-20-0236", default-features = false, features 
 default = ["USE_MULTILEVEL_CACHE"]
 host-test = ["std"]
 std = []
+lock-api = ["ax-sync/lock-api"]
 USE_MULTILEVEL_CACHE = [] #启用多级缓存
 verus = ["dep:vstd"]
 
@@ -106,3 +107,75 @@ id = "software_crc32c_tables_equal_bitwise_definition"
 production = ["rsext4::crc32c::crc32c::crc32c_update"]
 proofs = ["rsext4::crc32c::crc32c::verification::software_crc32c_tables_equal_bitwise_definition"]
 note = "software_crc32c_tables_equal_bitwise_definition"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "block_bitmap_queries_match_readable_view"
+production = [
+  "rsext4::bitmap::block::BlockBitmap::is_allocated",
+  "rsext4::bitmap::block::BlockBitmap::is_free",
+  "rsext4::bitmap::block::BlockBitmap::find_first_free",
+  "rsext4::bitmap::block::BlockBitmap::find_contiguous_free",
+  "rsext4::bitmap::block::BlockBitmap::count_free",
+  "rsext4::bitmap::block::BlockBitmap::count_allocated",
+]
+proofs = ["rsext4::bitmap::verification::block_bitmap_queries_match_readable_view"]
+note = "block_bitmap_queries_match_readable_view"
+witnesses = [
+  "rsext4::bitmap::verification::witness_no_contiguous_solution",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "block_bitmap_single_updates_commit_or_leave_bytes"
+production = [
+  "rsext4::bitmap::block::BlockBitmap::allocate",
+  "rsext4::bitmap::block::BlockBitmap::free",
+]
+proofs = [
+  "rsext4::bitmap::verification::block_bitmap_single_updates_commit_or_leave_bytes",
+]
+note = "block_bitmap_single_updates_commit_or_leave_bytes"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "block_bitmap_batch_updates_commit_or_leave_bytes"
+production = [
+  "rsext4::bitmap::block::BlockBitmap::allocate_range",
+  "rsext4::bitmap::block::BlockBitmap::free_range",
+]
+proofs = [
+  "rsext4::bitmap::verification::block_bitmap_batch_updates_commit_or_leave_bytes",
+]
+note = "block_bitmap_batch_updates_commit_or_leave_bytes"
+witnesses = [
+  "rsext4::bitmap::verification::witness_cross_byte_allocation",
+  "rsext4::bitmap::verification::witness_out_of_range_after_prefix",
+  "rsext4::bitmap::verification::witness_conflict_before_out_of_range",
+  "rsext4::bitmap::verification::witness_u32_max_boundary_requests",
+]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "block_allocator_scans_and_updates_bitmap"
+production = [
+  "rsext4::bmalloc::block::BlockAllocator::alloc_block_in_group",
+  "rsext4::bmalloc::block::BlockAllocator::alloc_contiguous_blocks",
+  "rsext4::bmalloc::block::BlockAllocator::free_block",
+  "rsext4::bmalloc::block::BlockAllocator::free_blocks",
+  "rsext4::bmalloc::block::BlockAllocator::block_to_global",
+  "rsext4::bmalloc::error::map_bitmap_error",
+  "rsext4::bmalloc::BGIndex::absolute_block",
+  "rsext4::bitmap::ops::is_allocated_bitmap",
+  "rsext4::bitmap::ops::find_first_free_bitmap",
+  "rsext4::bitmap::ops::find_contiguous_free_bitmap",
+  "rsext4::bitmap::ops::allocate_bitmap",
+  "rsext4::bitmap::ops::free_bitmap",
+  "rsext4::bitmap::ops::allocate_range_bitmap",
+  "rsext4::bitmap::ops::free_range_bitmap",
+]
+proofs = [
+  "rsext4::bmalloc::verification::block_allocator_scans_and_updates_bitmap",
+]
+note = "block_allocator_scans_and_updates_bitmap"
+witnesses = [
+  "rsext4::bmalloc::verification::witness_allocator_cross_byte_allocation",
+  "rsext4::bmalloc::verification::witness_allocator_no_solution",
+  "rsext4::bmalloc::verification::witness_allocator_zero_count_rejected",
+]

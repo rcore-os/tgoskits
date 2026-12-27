@@ -1,0 +1,17 @@
+[[images]]
+name = "rootfs-aarch64-alpine.img"
+version = "0.0.19"
+released_at = "2026-12-09T13:33:47Z"
+description = "Alpine rootfs image for aarch64"
+sha256 = "4da7397cbb051c1e7059c6f58a53f8b20a003c8825a3d22c68a16be62c34b85f"
+arch = "aarch64"
+url = "https://github.com/rcore-os/tgosimages/releases/download/v0.0.19/rootfs-aarch64-alpine.img.tar.xz"
+
+[[images]]
+name = "rootfs-aarch64-busybox.img"
+version = "0.0.19"
+released_at = "2026-12-09T13:33:33Z"
+description = "BusyBox rootfs image for aarch64"
+sha256 = "8466da46f8be259ea956c049f1b078ddf5026e82a358d4e2fc0f6b5fda310ce5"
+arch = "aarch64"
+url = "https://github.com/rcore-os/tgosimages/releases/download/v0.0.19/rootfs-aarch64-busybox.img.tar.xz"

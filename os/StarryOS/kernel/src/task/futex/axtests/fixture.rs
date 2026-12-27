@@ -167,14 +167,15 @@ impl<T> ActiveUserWorker<T> {
                 drop(self.reservation);
                 panic!(
                     "user worker timed out at stage `{stage}` (recovered after timeout): \
-                     state={observed_state:?}, wait_phase={wait_phase}, wait_gen={wait_gen}, {extra}"
+                     state={observed_state:?}, wait_phase={wait_phase}, wait_gen={wait_gen}, \
+                     {extra}"
                 );
             }
 
             panic!(
                 "AXTEST_SUITE_FAIL: unrecoverable stranded worker at stage `{stage}`: \
-                 initial_state={observed_state:?}, final_state={:?}, \
-                 wait_phase={wait_phase}, wait_gen={wait_gen}, {extra}",
+                 initial_state={observed_state:?}, final_state={:?}, wait_phase={wait_phase}, \
+                 wait_gen={wait_gen}, {extra}",
                 self.task.state()
             );
         }
@@ -199,7 +200,8 @@ impl<T> ActiveUserWorker<T> {
             let extra = diagnostics();
             panic!(
                 "AXTEST_SUITE_FAIL: worker finished body at stage `{stage}` without reaching \
-                 ThreadState::Exited: state={:?}, wait_phase={wait_phase}, wait_gen={wait_gen}, {extra}",
+                 ThreadState::Exited: state={:?}, wait_phase={wait_phase}, wait_gen={wait_gen}, \
+                 {extra}",
                 self.task.state()
             );
         }

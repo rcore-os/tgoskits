@@ -184,6 +184,14 @@ impl Ext4GroupDesc {
     }
 
     /// Returns the 32-bit free block count.
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret =>
+            ensures
+                ret == ((self.bg_free_blocks_count_hi as u32) << 16
+                    | self.bg_free_blocks_count_lo as u32)
+        )
+    )]
     pub fn free_blocks_count(&self) -> u32 {
         (self.bg_free_blocks_count_hi as u32) << 16 | self.bg_free_blocks_count_lo as u32
     }

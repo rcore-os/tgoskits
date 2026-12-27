@@ -4,7 +4,9 @@
 
 ## 1. 镜像准备
 
-固定宿主依赖在 Dockerfile 构建时准备，源码依赖和客户机根文件系统仍由当前提交的构建配置决定。
+固定宿主依赖在 Dockerfile 构建时准备，Starry 四架构的 QEMU 系统测试与内核测试还会预置锁定依赖与客户机资源。
+
+公共镜像按照 [驱动清单](../drivers/net/aic8800/firmware.sha256) 下载并校验 AIC8800 固件，设置 `AIC8800_FIRMWARE_DIR=/opt/firmware/aic8800`。同步检查把固件与 `tg-xtask` 一起打包。标准库测试和静态检查在自托管主机上按同一清单验证固件，使用工作目录中的副本。更新固件时只需修改驱动清单，公共镜像及其派生镜像会随之更新。
 
 ### 1.1 工具链
 
@@ -18,7 +20,20 @@ Node 24.11.1 自带 npm 11，宿主 JDK 17 编译 Java 测试资产，`container
 
 容器任务要求 `TGOSKITS_PREBUILT_CONTAINER=1`。缺少宿主工具、Rust target 或 `bpf-linker` 时，预构建脚本返回错误并要求修复镜像，不尝试调用包管理器。直接运行在裸机上的任务保留原有准备路径；Node 的 `setup-node` 也仅用于裸机任务，容器使用预装版本。
 
-`npm ci`、Nix devShell、客机根文件系统内的 `apk` 准备和客机安装测试继续使用当前源码或目标系统的依赖。它们不属于固定宿主环境，不预制到镜像中。
+其他系统和应用的 `npm ci`、Nix 开发环境和客户机安装流程仍按各自的配置运行。
+
+### 1.3 Starry 预装测试环境
+
+先构建公共镜像，再使用仓库根目录作为构建上下文。下面以 x86_64 为例，其他目标可将 `arch` 改成 `riscv64`、`aarch64` 或 `loongarch64`。
+
+```bash
+arch=x86_64
+docker build -f container/starry/Dockerfile --build-arg BASE_IMAGE=tgoskits-ci:base --build-arg GUEST_ARCH="$arch" -t "tgoskits-ci:starry-$arch" .
+docker run --rm -v "$PWD:/workspace:ro" -v /workspace/target -v /workspace/.tgos \
+  "tgoskits-ci:starry-$arch" cargo xtask starry test qemu --arch "$arch"
+```
+
+`TGOS_PREBUILT_ASSETS_DIR=/opt/starry` 让 `axbuild` 读取本地目录、校验磁盘并生成工作副本。Cargo 按当前源码的 `Cargo.lock` 解析依赖，缓存缺失时可联网获取。更新项目依赖无需重建测试镜像。修改下载资源时更新对应架构的 TOML 清单和校验值。修改软件包时同步更新 `packages.sh`，保留测试执行时的本地安装步骤。不要用在线下载掩盖缺失的资源。
 
 ## 2. 本地使用
 
@@ -38,9 +53,18 @@ docker build -t tgoskits-ci:axvisor-lvz -f container/Dockerfile.axvisor-lvz \
 
 `check-env.sh` 在构建末尾执行工具检查和四架构 C/Rust 编译运行探针。可以断网重跑，确认固定环境完整。
 
+镜像构建阶段先校验 `QEMU_VERSION` 对应的上游归档 `QEMU_SHA256`，解包后在 `/usr/local/lib/tgoskits/` 写入安装收据：`qemu.source.sha256`（源码 `hw/nvram/fw_cfg.c` 摘要）、`qemu.version`（实际安装版本）和 `qemu.sha256`（四架构 `qemu-system-*` 模拟器与 `share/qemu/opensbi-riscv64-generic-fw_dynamic.bin` 固件摘要）。`check-qemu.sh` 提供两种检查模式：
+
+- **默认安装完整性模式**（`bash /usr/local/lib/tgoskits/check-qemu.sh`，`check-env.sh` 默认调用）：校验收据文件齐全、无符号链接篡改、`PATH` 命中 `/opt/qemu-<版本>/bin` 下的四架构系统模拟器、所有模拟器与 OpenSBI 固件摘要与收据逐行一致，且 `--version` 与收据版本一致。该模式不限制版本是否在热切换审查名单内，通用镜像可按需成对替换 `QEMU_VERSION` 和 `QEMU_SHA256` 构建。
+- **热切换环境能力模式**（`bash /usr/local/lib/tgoskits/check-qemu.sh --require-warm-handoff`）：在通过上述全部安装完整性校验后，进一步要求收据中的 QEMU 版本、构建期 `hw/nvram/fw_cfg.c` 摘要及当前安装的 OpenSBI 固件摘要同时命中 `container/check-qemu.sh` 中 `WARM_HANDOFF_MATRIX` 的已审查组合。
+
+普通升级只需在 `container/Dockerfile` 成对更新 `QEMU_VERSION` 与 `QEMU_SHA256`。若要让新版本通过 `--require-warm-handoff`，须重新核对 [fw_cfg 的同步 DMA 实现](https://github.com/qemu/qemu/blob/v11.1.1/hw/nvram/fw_cfg.c#L334-L465) 与同一上游发行包内的 `pc-bios/opensbi-riscv64-generic-fw_dynamic.bin`，再更新 `container/check-qemu.sh` 的 `WARM_HANDOFF_MATRIX`。脚本以基础镜像与构建期收据为信任边界，不自动下载或降级，也不检查具体用例的启动参数；需要该能力的调用方在其启动前置检查中显式调用 `--require-warm-handoff` 并独立校验启动参数。
+
 ```bash
 docker run --rm --network none tgoskits-ci:base \
   bash /usr/local/lib/tgoskits/check-env.sh
+docker run --rm --network none tgoskits-ci:base \
+  bash /usr/local/lib/tgoskits/check-qemu.sh --require-warm-handoff
 ```
 
 挂载源码后，通过项目任务入口运行对应目标；源码依赖下载仍需要网络。

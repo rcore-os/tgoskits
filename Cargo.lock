@@ -49,7 +49,7 @@ dependencies = [
  "bit_field",
  "bitflags 2.13.2",
  "byteorder",
- "lock_api",
+ "lock_api 0.4.14",
  "log",
  "pci_types",
  "smallvec",
@@ -378,10 +378,17 @@ dependencies = [
  "acpica-interpreter",
  "arceos-test-build",
  "ax-alloc",
+ "ax-crate-interface",
  "ax-driver",
  "ax-hal",
+ "ax-mm",
+ "ax-plat",
  "ax-runtime",
  "ax-std",
+ "ax-sync",
+ "rdrive",
+ "somehal",
+ "virtio-drivers",
 ]
 
 [[package]]
@@ -509,7 +516,6 @@ dependencies = [
  "ax-graphics",
  "ax-hal",
  "ax-ipi",
- "ax-lock-api",
  "ax-memory-addr",
  "ax-mm",
  "ax-runtime",
@@ -1213,14 +1219,6 @@ name = "ax-linked-list-r4l"
 version = "0.5.7"
 
 [[package]]
-name = "ax-lock-api"
-version = "0.1.0"
-dependencies = [
- "ax-sync",
- "lock_api",
-]
-
-[[package]]
 name = "ax-log"
 version = "0.6.1"
 dependencies = [
@@ -1460,9 +1458,10 @@ dependencies = [
 
 [[package]]
 name = "ax-sync"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
- "ax-crate-interface",
+ "lock_api 0.5.0",
+ "trait-ffi",
 ]
 
 [[package]]
@@ -1936,6 +1935,7 @@ dependencies = [
  "fdt-raw",
  "irq-framework",
  "log",
+ "loom",
  "mmio-api",
  "page-table-generic",
  "paste",
@@ -3112,7 +3112,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a3fb9d25e18b52da413e073e435a48078241cd5287b9f762cf1808a9618ee48"
 dependencies = [
  "function_name",
- "lock_api",
+ "lock_api 0.4.14",
  "static-keys",
 ]
 
@@ -5017,7 +5017,7 @@ dependencies = [
  "ax-errno",
  "bitflags 2.13.2",
  "int-enum",
- "lock_api",
+ "lock_api 0.4.14",
  "log",
  "lru 0.18.5",
  "printf-compat",
@@ -5119,7 +5119,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "58aa2f033d7576265cbdd2e98b902e9f10d4c3d7dc0e95f897dd59f2af9e480a"
 dependencies = [
  "cfg-if",
- "lock_api",
+ "lock_api 0.4.14",
  "log",
  "yaxpeax-arch",
  "yaxpeax-x86",
@@ -5301,6 +5301,15 @@ name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
+dependencies = [
+ "scopeguard",
+]
+
+[[package]]
+name = "lock_api"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65d91b22da179613dcf4d6ec8349563f52a363f6849e03b00dd0a185ec4a59af"
 dependencies = [
  "scopeguard",
 ]
@@ -6266,7 +6275,7 @@ version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
 dependencies = [
- "lock_api",
+ "lock_api 0.4.14",
  "parking_lot_core",
 ]
 
@@ -8513,6 +8522,8 @@ dependencies = [
  "uefi",
  "uefi-raw",
  "x86",
+ "yaxpeax-arch",
+ "yaxpeax-x86",
 ]
 
 [[package]]
@@ -8569,7 +8580,7 @@ version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9cf02766a1eb909bc7653557c66b384e44edc3ad979e6257c6173c65ea51bc7d"
 dependencies = [
- "lock_api",
+ "lock_api 0.4.14",
 ]
 
 [[package]]
@@ -8706,7 +8717,7 @@ dependencies = [
  "kprobe",
  "linux-drm-uapi",
  "linux-raw-sys",
- "lock_api",
+ "lock_api 0.4.14",
  "log",
  "loom",
  "lwprintf-rs",
@@ -8789,6 +8800,7 @@ dependencies = [
  "axbuild",
  "axplat-dyn",
  "clap",
+ "log",
  "starry-kernel",
  "tokio",
 ]
