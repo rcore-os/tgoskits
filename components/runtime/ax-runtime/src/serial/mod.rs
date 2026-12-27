@@ -12,7 +12,7 @@ pub(crate) mod spsc;
 mod state;
 mod worker;
 
-use alloc::{boxed::Box, string::String, sync::Arc, task::Wake, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, task::Wake, vec::Vec};
 use core::{
     fmt::{self, Write},
     num::NonZeroU32,
@@ -148,6 +148,8 @@ struct RuntimeIrqBridge {
     latch: SerialIrqLatch,
     rx_overflow: AtomicBool,
     register_retry: AtomicBool,
+    #[cfg(feature = "fault-injection")]
+    retry_rx_byte: AtomicU32,
     worker_signal: FixedIrqWorkerSignal,
 }
 
@@ -157,6 +159,8 @@ impl RuntimeIrqBridge {
             latch: SerialIrqLatch::new(),
             rx_overflow: AtomicBool::new(false),
             register_retry: AtomicBool::new(false),
+            #[cfg(feature = "fault-injection")]
+            retry_rx_byte: AtomicU32::new(u32::MAX),
             worker_signal: FixedIrqWorkerSignal::new(),
         }
     }
@@ -184,37 +188,13 @@ impl RuntimeIrqBridge {
     }
 }
 
-struct PendingIrqRegistration {
-    handle: ax_irq::IrqHandle,
-    device_name: String,
-    committed: bool,
-}
+// Only a successfully spawned worker may take permanent ownership.
+struct PendingIrqRegistration(ax_irq::IrqHandle);
 
 impl PendingIrqRegistration {
-    fn new(handle: ax_irq::IrqHandle, device_name: String) -> Self {
-        Self {
-            handle,
-            device_name,
-            committed: false,
-        }
-    }
-
-    fn commit(mut self) {
-        self.committed = true;
-    }
-}
-
-impl Drop for PendingIrqRegistration {
-    fn drop(&mut self) {
-        if self.committed {
-            return;
-        }
-        if let Err(error) = ax_irq::free_irq(self.handle) {
-            warn!(
-                "failed to roll back serial IRQ registration for {}: {error:?}",
-                self.device_name
-            );
-        }
+    fn rollback(self) -> RuntimeResult {
+        ax_irq::retire_irq(self.0)?;
+        Ok(())
     }
 }
 
@@ -264,6 +244,8 @@ struct RuntimeShared {
     lifecycle: RuntimeLifecycle,
     startup_baudrate: AtomicU32,
     irq_handle: OnceLock<ax_irq::IrqHandle>,
+    #[cfg(test)]
+    irq_disable_busy: AtomicBool,
 }
 
 struct ConsoleWake(Arc<RuntimeShared>);
@@ -352,7 +334,8 @@ impl RuntimeShared {
 
     fn fail_closed(&self) {
         self.lifecycle.fail_closed();
-        self.disable_irq();
+        // Emergency ownership must still be claimed if the route is busy.
+        let _ = self.disable_irq();
         // `FailedClosed` is not merely an API state. Terminally claim the
         // register gate so a final in-flight worker or IRQ transaction cannot
         // hand the UART back to a normal endpoint afterward. The lifecycle
@@ -391,16 +374,21 @@ impl RuntimeShared {
         })
     }
 
-    fn disable_irq(&self) {
+    fn disable_irq(&self) -> RuntimeResult {
+        #[cfg(test)]
+        if self.irq_disable_busy.load(Ordering::Relaxed) {
+            return Err(ax_irq::IrqError::Busy.into());
+        }
         let Some(handle) = self.irq_handle.get().copied() else {
-            return;
+            return Ok(());
         };
-        if let Err(err) = ax_irq::disable_irq(handle) {
+        ax_irq::disable_irq(handle).map_err(|error| {
             warn!(
-                "failed to disable serial IRQ for {}: {err:?}",
+                "failed to disable serial IRQ for {}: {error:?}",
                 self.info.name
             );
-        }
+            RuntimeError::from(error)
+        })
     }
 }
 
@@ -424,6 +412,44 @@ impl SerialRuntimeHandle {
     /// Returns the number of hardware IRQ callbacks reporting an RX source.
     pub fn rx_irq_count(&self) -> u64 {
         self.shared.stats.rx_irq_count()
+    }
+
+    /// Takes the last byte read directly from the UART while servicing
+    /// a register-gate miss. A TX retry alone never publishes a byte.
+    #[cfg(feature = "fault-injection")]
+    #[doc(hidden)]
+    pub fn take_retry_rx_byte_for_test(&self) -> Option<u8> {
+        self.shared
+            .bridge
+            .retry_rx_byte
+            .swap(u32::MAX, Ordering::AcqRel)
+            .try_into()
+            .ok()
+    }
+
+    /// Returns the registered IRQ identity without reconfiguring firmware
+    /// routing. Polling-only ports have no registration.
+    pub fn irq_id(&self) -> Option<ax_irq::IrqId> {
+        self.shared.irq_handle.get().map(|handle| handle.irq())
+    }
+
+    /// Pins hardware delivery to one CPU, or restores the worker preference
+    /// with None. The worker, its mailbox and its register gate never move.
+    /// A successful migration drains the previous IRQ producer first.
+    pub fn set_irq_cpu(&self, cpu: Option<ax_irq::CpuId>) -> Result<(), ax_irq::IrqError> {
+        use ax_irq::{CpuId, IrqError, IrqPlacement, set_affinity};
+
+        let handle = self
+            .shared
+            .irq_handle
+            .get()
+            .copied()
+            .ok_or(IrqError::Unsupported)?;
+        let policy = cpu.map_or(
+            IrqPlacement::Prefer(CpuId(self.shared.owner_cpu)),
+            IrqPlacement::Fixed,
+        );
+        set_affinity(handle, policy)
     }
 
     /// Returns immutable discovery metadata for this UART.
@@ -540,7 +566,9 @@ impl SerialRuntimeHandle {
     /// Stops the UART, disables its IRQ, and discards queued transmit work and
     /// worker-pending receive samples.
     ///
-    /// Stopping an already dormant runtime succeeds as a no-op.
+    /// If disabling the action fails, the UART still stops. A subsequent
+    /// shutdown retries only the unfinished disable. Otherwise stopping a
+    /// dormant runtime succeeds as a no-op.
     /// The runtime remains reusable for a later [`Self::start`] unless it has
     /// permanently failed closed.
     pub fn shutdown(&self) -> RuntimeResult {
@@ -1164,6 +1192,8 @@ fn build_runtime(
         lifecycle: RuntimeLifecycle::new(),
         startup_baudrate: AtomicU32::new(0),
         irq_handle: OnceLock::new(),
+        #[cfg(test)]
+        irq_disable_busy: AtomicBool::new(false),
     });
 
     let worker = SerialWorker::new(shared.clone(), irq_rx_consumer, rx_output_producer);
@@ -1174,8 +1204,7 @@ fn build_runtime(
         return Err(RuntimeError::InvalidCpu { cpu: primary_cpu });
     }
 
-    let mut pending_irq_registration = None;
-    if let Some(binding) = shared.info.irq.clone() {
+    let pending_irq_registration = if let Some(binding) = shared.info.irq.clone() {
         let irq_id = crate::irq::resolve_binding_irq(binding).map_err(|error| {
             warn!(
                 "failed to resolve serial IRQ for {}: {error:?}",
@@ -1219,26 +1248,25 @@ fn build_runtime(
             RuntimeError::from(error)
         })?;
         shared.irq_handle.call_once(|| handle);
-        pending_irq_registration = Some(PendingIrqRegistration::new(
-            handle,
-            shared.info.name.clone(),
-        ));
-    }
+        Some(PendingIrqRegistration(handle))
+    } else {
+        None
+    };
 
-    crate::thread::builder(alloc::format!("serial{index}-maint"))
+    if let Err(error) = crate::thread::builder(alloc::format!("serial{index}-maint"))
         .stack_size(crate::thread::default_task_stack_size())
         .policy(serial_worker_policy())
         .affinity(affinity)
         .spawn(move || worker.run())
-        .map_err(|error| {
-            warn!(
-                "failed to start serial maintenance worker for {}: {error}",
-                shared.info.name
-            );
-            RuntimeError::from(error)
-        })?;
-    if let Some(registration) = pending_irq_registration {
-        registration.commit();
+    {
+        warn!(
+            "failed to start serial maintenance worker for {}: {error}",
+            shared.info.name
+        );
+        if let Some(registration) = pending_irq_registration {
+            registration.rollback()?;
+        }
+        return Err(error.into());
     }
     info!(
         "serial runtime {} ready: cpu={}, irq={:?}, polling={}",
@@ -1247,13 +1275,14 @@ fn build_runtime(
     Ok(SerialRuntimeHandle { shared })
 }
 
-fn serial_irq_request(request: ax_irq::IrqRequest, primary_cpu: usize) -> ax_irq::IrqRequest {
+pub(crate) fn serial_irq_request(
+    request: ax_irq::IrqRequest,
+    owner_cpu: usize,
+) -> ax_irq::IrqRequest {
     request
         .hard_handler()
         .share_mode(ax_irq::ShareMode::Shared)
-        .placement(ax_irq::IrqPlacement::Fixed(ax_irq::CpuId(
-            primary_cpu,
-        )))
+        .placement(ax_irq::IrqPlacement::Prefer(ax_irq::CpuId(owner_cpu)))
         .auto_enable(ax_irq::AutoEnable::No)
 }
 
@@ -1743,15 +1772,105 @@ mod tests {
     }
 
     #[test]
-    fn serial_irq_stays_disabled_until_the_worker_starts_the_port() {
-        let request =
-            serial_irq_request(ax_irq::IrqRequest::new(|_| ax_irq::IrqReturn::Handled), 0);
+    fn serial_irq_defers_single_target_delivery_when_the_worker_is_unreachable() {
+        use irq_framework::{
+            CpuId, CpuMask, HwIrq, IrqAffinity, IrqDomainId, IrqError, IrqId, IrqLineState, IrqOps,
+            IrqRequest, IrqReturn, Registry, ShareMode,
+        };
 
-        assert_eq!(
-            request.auto_enable_mode(),
-            ax_irq::AutoEnable::No,
-            "the IRQ action must not run before the worker has configured the UART"
-        );
+        struct Controller(std::sync::Mutex<IrqLineState>);
+
+        impl IrqOps for Controller {
+            type LocalIrqState = ();
+
+            fn current_cpu(&self) -> CpuId {
+                CpuId(1)
+            }
+            fn cpu_online(&self, cpu: CpuId) -> bool {
+                cpu.0 < 3
+            }
+            fn in_irq_context(&self) -> bool {
+                false
+            }
+            fn local_irq_save(&self) {}
+            fn local_irq_restore(&self, _: ()) {}
+            fn relax(&self) {
+                std::thread::yield_now();
+            }
+
+            fn run_on_cpu_sync(
+                &self,
+                cpu: CpuId,
+                f: unsafe fn(*mut ()),
+                arg: *mut (),
+            ) -> Result<(), IrqError> {
+                assert!(matches!(cpu, CpuId(1 | 2)));
+                assert!(arg.is_null());
+                // SAFETY: this single-threaded fixture only receives the
+                // global entry barrier, which has no argument or CPU state.
+                unsafe { f(arg) };
+                Ok(())
+            }
+
+            fn reachable_cpus(&self, _: IrqId) -> Result<CpuMask, IrqError> {
+                CpuMask::try_from_cpus([CpuId(1), CpuId(2)])
+            }
+
+            fn global_state(&self, _: IrqId) -> Result<IrqLineState, IrqError> {
+                Ok(*self.0.lock().unwrap())
+            }
+
+            fn set_affinity(&self, _: IrqId, affinity: IrqAffinity) -> Result<(), IrqError> {
+                self.0.lock().unwrap().affinity = affinity;
+                Ok(())
+            }
+
+            fn set_enabled(
+                &self,
+                _: IrqId,
+                _: Option<CpuId>,
+                enabled: bool,
+            ) -> Result<(), IrqError> {
+                self.0.lock().unwrap().enabled = enabled;
+                Ok(())
+            }
+
+            fn is_enabled(&self, _: IrqId, _: Option<CpuId>) -> Result<bool, IrqError> {
+                Ok(self.0.lock().unwrap().enabled)
+            }
+
+            fn is_pending(&self, _: IrqId, _: Option<CpuId>) -> Result<bool, IrqError> {
+                Err(IrqError::Unsupported)
+            }
+
+            fn is_in_service(&self, _: IrqId, _: Option<CpuId>) -> Result<bool, IrqError> {
+                Err(IrqError::Unsupported)
+            }
+        }
+
+        let registry = Registry::new(Controller(std::sync::Mutex::new(IrqLineState {
+            affinity: IrqAffinity::Any,
+            enabled: false,
+        })));
+        let irq = IrqId::new(IrqDomainId(9), HwIrq(10));
+        let request = serial_irq_request(IrqRequest::new(|_| IrqReturn::Handled), 0);
+        let owner = registry.request(irq, request).unwrap();
+        assert_eq!(registry.affinity(owner), Ok(IrqAffinity::Fixed(CpuId(1))));
+        let status = registry.status(owner).unwrap();
+        assert!(!status.action_enabled && !status.line_enabled);
+        registry.enable(owner).unwrap();
+        let observer = registry
+            .request(
+                irq,
+                IrqRequest::new(|_| IrqReturn::Unhandled)
+                    .hard_handler()
+                    .share_mode(ShareMode::Shared),
+            )
+            .unwrap();
+        assert_eq!(registry.affinity(observer), registry.affinity(owner));
+        assert!(registry.status(owner).unwrap().line_enabled);
+        registry.free(observer).unwrap();
+        registry.free(owner).unwrap();
     }
 
     #[test]

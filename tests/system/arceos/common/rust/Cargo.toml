@@ -39,7 +39,7 @@ task-scheduler-tick-pause = ["task-runtime", "dep:ax-runtime", "ax-runtime/sched
 task-sleep = ["task-runtime"]
 task-stack-guard-page = ["task-runtime", "ax-std/paging"]
 task-mutex = ["task-runtime", "ax-std/alloc", "dep:libc"]
-net-http = ["ax-std", "ax-driver/virtio-net", "ax-std/net", "dep:libc"]
+net-http = ["dep:ax-net", "ax-net/irq-test", "ax-std", "ax-driver/virtio-net", "ax-std/net", "dep:libc"]
 # Owns the Unix namespace provider; run separately from the filesystem suite.
 net-unix-path = ["dep:ax-net", "task-runtime", "ax-driver/virtio-net", "ax-std/net"]
 # Owns raw block controllers; must run outside the filesystem-enabled general kernel.
@@ -70,6 +70,8 @@ virtio-block-lifecycle-legacy = [
     "dep:virtio-drivers",
     "dep:zerocopy",
 ]
+# A hardware console shared with a read-only IRQ observer.
+plic0-uart-rx = ["task-runtime", "dep:ax-runtime", "ax-runtime/fault-injection", "ax-std/alloc", "dep:someboot", "dep:somehal"]
 # Routes one VirtIO-MMIO block IRQ through the second of two QEMU PLICs.
 virtio-plic-routing = [
     "dep:ax-runtime",

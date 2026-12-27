@@ -27,6 +27,9 @@ pub mod serial_rx;
 ))]
 mod virtio_block_lifecycle;
 
+#[cfg(all(feature = "plic0-uart-rx", target_arch = "riscv64"))]
+mod plic0_uart_rx;
+
 #[cfg(all(feature = "virtio-plic-routing", target_arch = "riscv64"))]
 mod virtio_plic_routing;
 

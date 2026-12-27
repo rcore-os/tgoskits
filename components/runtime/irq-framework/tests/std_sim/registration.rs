@@ -105,23 +105,6 @@ fn deferred_action_keeps_a_previously_live_line_masked() {
 }
 
 #[test]
-fn irq_request_exposes_auto_enable_mode() {
-    let counter = Arc::new(AtomicUsize::new(0));
-
-    assert_eq!(count_request(&counter).auto_enable_mode(), AutoEnable::Yes);
-    assert_eq!(
-        count_request(&counter)
-            .auto_enable(AutoEnable::No)
-            .auto_enable_mode(),
-        AutoEnable::No
-    );
-    assert_eq!(
-        IrqRequest::new(|_| IrqReturn::Handled).auto_enable_mode(),
-        AutoEnable::Yes
-    );
-}
-
-#[test]
 fn shared_request_leaves_the_live_line_untouched() {
     let ops = MockOps::with_cpus(1);
     let registry = Registry::new(ops.clone());
