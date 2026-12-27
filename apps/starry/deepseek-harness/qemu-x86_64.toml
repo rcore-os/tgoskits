@@ -1,0 +1,26 @@
+args = [
+    "-machine",
+    "q35,accel=kvm:tcg",
+    # The musl Koffi addon uses SSE4.1.
+    "-cpu", "Nehalem",
+    "-nographic",
+    "-m",
+    "2G",
+    "-device",
+    "nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",
+    "-drive",
+    "id=disk0,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-x86_64-alpine.img",
+    "-device",
+    "virtio-net-pci,netdev=net0",
+    "-netdev",
+    "user,id=net0,restrict=on",
+]
+uefi = true
+to_bin = true
+fail_regex = ['(?i)\bpanic(?:ked)?\b', '(?m)^DSH_WEB_FAILED\s*$']
+timeout = 900
+
+[[shell_check_steps]]
+shell_prefix = "root@starry:"
+shell_cmd = "node /opt/deepseek-harness/web-smoke.mjs || echo DSH_WEB_FAILED"
+success_regex = ['(?m)^DSH_WEB_PASSED\s*$']
