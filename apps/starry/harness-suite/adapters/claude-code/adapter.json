@@ -14,12 +14,26 @@
       "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
       "DISABLE_AUTOUPDATER": "1",
       "DISABLE_ERROR_REPORTING": "1",
-      "DISABLE_TELEMETRY": "1"
+      "DISABLE_TELEMETRY": "1",
+      "IS_SANDBOX": "1",
+      "SHELL": "/bin/bash"
     }
   },
   "config_files": [
     {
       "path": "{home}/claude-home/settings.json",
+      "template": "settings.tmpl"
+    },
+    {
+      "path": "{home}/claude-home/.claude.json",
+      "template": "trust.tmpl"
+    },
+    {
+      "path": "{home}/.claude.json",
+      "template": "trust.tmpl"
+    },
+    {
+      "path": "{home}/.claude/settings.json",
       "template": "settings.tmpl"
     }
   ],
