@@ -134,6 +134,40 @@ struct UsbSerialSession {
     ops: Arc<dyn UsbSerialSessionOps>,
 }
 
+/// Lifecycle state of the attached USB hardware session, protected by
+/// `UsbSerialBackendState::session`.
+///
+/// Holding `Closing` across lock-external session drop prevents `ensure_session`
+/// from installing the next generation before the previous generation's RX
+/// queue, RX worker ownership, and fault state have finished committing.
+enum SessionSlot {
+    Detached,
+    Active(Arc<UsbSerialSession>),
+    Closing {
+        generation: u64,
+        session: Option<Arc<UsbSerialSession>>,
+        fault: TxFault,
+    },
+}
+
+struct SessionState {
+    slot: SessionSlot,
+    /// Generation owning the single active RX worker thread, if any.
+    rx_worker_gen: Option<u64>,
+}
+
+impl SessionState {
+    fn new() -> Self {
+        Self {
+            slot: SessionSlot::Detached,
+            rx_worker_gen: None,
+        }
+    }
+}
+
+#[cfg(all(test, not(axtest)))]
+type SessionHook = Box<dyn Fn(u64) + Send + Sync>;
+
 /// Producer-domain TX queue and session-scoped status protected by `tx_queue`.
 ///
 /// # Lock ordering
@@ -142,10 +176,12 @@ struct UsbSerialSession {
 /// 2. `Terminal::termios_update` (never acquired by `Tty::poll` or TX wakers;
 ///    `Tty::ldisc` is dropped before `discard_output`)
 /// 3. `UsbSerialBackendState::output_lock` (serializes `bulk_out`, `drain`,
-///    `discard_output`, and `update_termios`; never acquired by `with_tx` or
-///    `try_write`)
-/// 4. `UsbSerialBackendState::session` (session attach / identity check)
-/// 5. `UsbSerialBackendState::tx_queue` (innermost leaf spinlock; never held
+///    `discard_output`, and `update_termios`; never acquired by `with_tx`,
+///    `try_write`, or RX teardown)
+/// 4. `UsbSerialBackendState::session` (session lifecycle, generation checks,
+///    and RX worker ownership; never held across hardware drop or `wake_all`)
+/// 5. `UsbSerialBackendState::rx_queue` / `UsbSerialBackendState::tx_queue`
+///    (innermost leaf spinlocks; never nested with each other, and never held
 ///    across USB I/O, heap allocation, or `PollSet::wake`)
 #[derive(Clone, Copy)]
 enum TxFault {
@@ -224,15 +260,12 @@ pub(super) struct UsbSerialBackendState {
     index: usize,
     provider: Arc<dyn UsbSerialPortProvider>,
     spawner: Arc<dyn UsbWorkerSpawner>,
-    // Owns the usbfs lease and claimed interface. Keeping this behind the tty
-    // backend, instead of per open file, matches the current static devfs node
-    // model and lets the RX/TX workers share one hardware session.
-    session: Mutex<Option<Arc<UsbSerialSession>>>,
+    // Owns the usbfs lease, claimed interface, and generation lifecycle
+    // transitions (`Detached` / `Active(G)` / `Closing(G)` + `rx_worker_gen`).
+    session: Mutex<SessionState>,
     next_session_gen: AtomicU64,
     baudrate: AtomicU32,
     started: AtomicBool,
-    session_closing: AtomicBool,
-    rx_worker_started: AtomicBool,
     tx_worker_started: AtomicBool,
     rx_queue: RawSpinLock<VecDeque<u8>>,
     tx_queue: RawSpinLock<TxQueueState>,
@@ -240,6 +273,10 @@ pub(super) struct UsbSerialBackendState {
     input_source: Arc<PollSet>,
     output_source: Arc<PollSet>,
     output_lock: Mutex<()>,
+    #[cfg(all(test, not(axtest)))]
+    on_before_fail_tx: std::sync::Mutex<Option<SessionHook>>,
+    #[cfg(all(test, not(axtest)))]
+    on_after_take_closing: std::sync::Mutex<Option<SessionHook>>,
 }
 
 #[derive(Clone)]
@@ -272,12 +309,10 @@ fn new_usb_serial_backend(
         index,
         provider,
         spawner,
-        session: Mutex::new(None),
+        session: Mutex::new(SessionState::new()),
         next_session_gen: AtomicU64::new(0),
         baudrate: AtomicU32::new(USB_SERIAL_DEFAULT_BAUDRATE),
         started: AtomicBool::new(false),
-        session_closing: AtomicBool::new(false),
-        rx_worker_started: AtomicBool::new(false),
         tx_worker_started: AtomicBool::new(false),
         rx_queue: RawSpinLock::new(VecDeque::new()),
         tx_queue: RawSpinLock::new(TxQueueState::new(queue_cap)),
@@ -285,6 +320,10 @@ fn new_usb_serial_backend(
         input_source: Arc::new(PollSet::new()),
         output_source: Arc::new(PollSet::new()),
         output_lock: Mutex::new(()),
+        #[cfg(all(test, not(axtest)))]
+        on_before_fail_tx: std::sync::Mutex::new(None),
+        #[cfg(all(test, not(axtest)))]
+        on_after_take_closing: std::sync::Mutex::new(None),
     })
 }
 
@@ -322,8 +361,21 @@ pub(super) fn new_test_usb_serial_writer(
     provider: Arc<dyn UsbSerialPortProvider>,
     spawner: Arc<dyn UsbWorkerSpawner>,
 ) -> (UsbSerialWriter, Arc<UsbSerialBackendState>) {
+    let (_reader, writer, backend) = new_test_usb_serial_pair(queue_cap, provider, spawner);
+    (writer, backend)
+}
+
+#[cfg(all(test, not(axtest)))]
+pub(super) fn new_test_usb_serial_pair(
+    queue_cap: usize,
+    provider: Arc<dyn UsbSerialPortProvider>,
+    spawner: Arc<dyn UsbWorkerSpawner>,
+) -> (UsbSerialReader, UsbSerialWriter, Arc<UsbSerialBackendState>) {
     let backend = new_usb_serial_backend(0, queue_cap, provider, spawner);
     (
+        UsbSerialReader {
+            backend: backend.clone(),
+        },
         UsbSerialWriter {
             backend: backend.clone(),
         },
@@ -375,7 +427,7 @@ impl Drop for TxPauseGuard<'_> {
         let should_wake = {
             let mut st = self.backend.tx_queue.lock_irqsave();
             st.pause_count = st.pause_count.saturating_sub(1);
-            st.free_room() > 0 && !self.backend.session_closing.load(Ordering::Acquire)
+            st.free_room() > 0
         };
         if should_wake {
             // SAFETY: `tx_queue` spinlock and `output_lock` have been released,
@@ -398,9 +450,26 @@ enum PopTxOutcome {
 
 impl UsbSerialBackendState {
     fn ensure_started(self: &Arc<Self>) -> StarryResult<()> {
-        self.ensure_session()?;
-        self.started.store(true, Ordering::Release);
-        self.start_rx_worker();
+        let session = self.ensure_session()?;
+        let rx_to_spawn = {
+            let mut state = self.session.lock();
+            match &state.slot {
+                SessionSlot::Active(cur) if Arc::ptr_eq(cur, &session) => {
+                    self.started.store(true, Ordering::Release);
+                    if state.rx_worker_gen.is_none() {
+                        state.rx_worker_gen = Some(session.generation);
+                        Some(Arc::clone(&session))
+                    } else {
+                        None
+                    }
+                }
+                SessionSlot::Closing { .. } => return Err(StarryError::ResourceBusy),
+                _ => return Err(StarryError::Io),
+            }
+        };
+        if let Some(rx_session) = rx_to_spawn {
+            self.spawn_rx_worker(rx_session);
+        }
         Ok(())
     }
 
@@ -409,43 +478,35 @@ impl UsbSerialBackendState {
         if st.faulted {
             return Err(st.fault_error());
         }
-        if self.session_closing.load(Ordering::Acquire) {
-            return Err(StarryError::Io);
-        }
         Ok(())
     }
 
     // Attach lazily so the tty can exist before the adapter is plugged in. A
-    // closing session rejects new opens until the RX worker finishes deferred
-    // teardown.
+    // closing session rejects new opens with ResourceBusy until teardown
+    // finishes committing RX queue, RX worker ownership, and fault state.
     fn ensure_session(&self) -> StarryResult<Arc<UsbSerialSession>> {
-        if self.session_closing.load(Ordering::Acquire) {
-            return Err(StarryError::ResourceBusy);
-        }
-
-        let mut session = self.session.lock();
-        if let Some(session) = session.as_ref() {
-            return Ok(session.clone());
-        }
-
-        if self.session_closing.load(Ordering::Acquire) {
-            return Err(StarryError::ResourceBusy);
+        let mut state = self.session.lock();
+        match &state.slot {
+            SessionSlot::Active(session) => return Ok(Arc::clone(session)),
+            SessionSlot::Closing { .. } => return Err(StarryError::ResourceBusy),
+            SessionSlot::Detached => {}
         }
 
         let baudrate = self.baudrate.load(Ordering::Acquire);
         let ops = self.provider.attach(self.index, baudrate)?;
         let generation = self.next_session_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let new_session = Arc::new(UsbSerialSession { generation, ops });
-        *session = Some(new_session.clone());
+        state.slot = SessionSlot::Active(Arc::clone(&new_session));
         {
             let mut st = self.tx_queue.lock_irqsave();
             st.session_gen = generation;
             st.accepting = true;
             st.faulted = false;
             st.fault_err = None;
+            st.in_flight = false;
             st.queue.clear();
         }
-        drop(session);
+        drop(state);
         // SAFETY: session and queue locks are released; new session is ready.
         unsafe { self.output_source.wake(IoEvents::OUT) };
         Ok(new_session)
@@ -475,9 +536,6 @@ impl UsbSerialBackendState {
             if st.faulted {
                 return Err(st.fault_error());
             }
-            if self.session_closing.load(Ordering::Acquire) {
-                return Err(StarryError::Io);
-            }
             if !st.accepting {
                 return Err(StarryError::NoSuchDevice);
             }
@@ -497,21 +555,22 @@ impl UsbSerialBackendState {
     }
 
     fn poll_write(&self) -> bool {
-        if self.session_closing.load(Ordering::Acquire) {
-            return false;
-        }
         self.tx_queue.lock_irqsave().free_room() > 0
     }
 
     fn tx_faulted(&self) -> bool {
-        self.session_closing.load(Ordering::Acquire) || self.tx_queue.lock_irqsave().faulted
+        self.tx_queue.lock_irqsave().faulted
     }
 
     fn pop_tx_chunk_for_active_session(
         &self,
         buf: &mut [u8; USB_SERIAL_TX_CHUNK],
     ) -> PopTxOutcome {
-        let current_session = self.session.lock().clone();
+        let state = self.session.lock();
+        let current_session = match &state.slot {
+            SessionSlot::Active(s) => Some(Arc::clone(s)),
+            SessionSlot::Detached | SessionSlot::Closing { .. } => None,
+        };
         let mut st = self.tx_queue.lock_irqsave();
         if st.faulted {
             st.in_flight = false;
@@ -540,11 +599,11 @@ impl UsbSerialBackendState {
         PopTxOutcome::Chunk { session, len }
     }
 
-    fn is_session_current(&self, candidate: &Arc<UsbSerialSession>) -> bool {
-        self.session
-            .lock()
-            .as_ref()
-            .is_some_and(|cur| Arc::ptr_eq(cur, candidate))
+    fn is_session_active(&self, candidate: &Arc<UsbSerialSession>) -> bool {
+        matches!(
+            &self.session.lock().slot,
+            SessionSlot::Active(cur) if Arc::ptr_eq(cur, candidate)
+        )
     }
 
     fn clear_in_flight_if_generation(&self, generation: u64) {
@@ -554,36 +613,134 @@ impl UsbSerialBackendState {
         }
     }
 
-    /// Publishes a hardware TX fault ONLY if `failed_session` is still the
-    /// active session, clearing only that session's queued tail and broadcasting
-    /// to all waiters. A late failure from a superseded session cannot corrupt
-    /// or clear a newer session's queue.
-    fn fail_session_tx(&self, failed_session: &Arc<UsbSerialSession>, fault: TxFault) {
-        let is_current = {
-            let current = self.session.lock();
-            let matches = current
-                .as_ref()
-                .is_some_and(|cur| Arc::ptr_eq(cur, failed_session));
-            let mut st = self.tx_queue.lock_irqsave();
-            if st.session_gen == failed_session.generation {
+    fn fault_tx_queue_for_gen(&self, target_gen: u64, fault: TxFault, clear_in_flight: bool) {
+        let mut st = self.tx_queue.lock_irqsave();
+        if st.session_gen == target_gen {
+            if clear_in_flight {
                 st.in_flight = false;
-                if matches {
-                    st.accepting = false;
-                    st.faulted = true;
-                    st.fault_err = Some(fault);
-                    st.queue.clear();
-                }
             }
-            matches
-        };
+            st.accepting = false;
+            st.faulted = true;
+            st.fault_err.get_or_insert(fault);
+            st.queue.clear();
+        }
+    }
 
-        if is_current {
-            self.request_session_teardown(Some(failed_session), fault);
-            // SAFETY: fault state is published and all locks have been released
-            // before broadcasting to blocked writers and poll observers.
+    fn finalize_closing_slot(&self, target_gen: u64, clear_rx_worker: bool) -> bool {
+        let finalized = {
+            let mut state = self.session.lock();
+            if clear_rx_worker && state.rx_worker_gen == Some(target_gen) {
+                state.rx_worker_gen = None;
+            }
+            if matches!(
+                state.slot,
+                SessionSlot::Closing { generation, .. } if generation == target_gen
+            ) {
+                self.rx_queue.lock_irqsave().clear();
+                state.slot = SessionSlot::Detached;
+                true
+            } else {
+                false
+            }
+        };
+        if finalized {
+            // SAFETY: `session`, `rx_queue`, and `tx_queue` locks are released
+            // and `Detached` + fault state has been committed.
             unsafe {
+                self.input_source
+                    .wake_all(IoEvents::IN | IoEvents::ERR | IoEvents::HUP);
                 self.output_source
                     .wake_all(IoEvents::OUT | IoEvents::ERR | IoEvents::HUP);
+            }
+        }
+        finalized
+    }
+
+    /// Unified session fault/teardown entry for TX and control paths.
+    ///
+    /// Performs generation identity verification, `started = false`,
+    /// `SessionSlot::Closing(gen)` publication, and that generation's TX queue
+    /// fault/close atomically under the `session -> tx_queue` lock order.
+    /// Stale failures from superseded generations exit immediately without
+    /// modifying global state or waking observers of a newer generation.
+    fn fail_session_tx(&self, failed_session: &Arc<UsbSerialSession>, fault: TxFault) {
+        #[cfg(all(test, not(axtest)))]
+        self.invoke_before_fail_tx_hook(failed_session.generation);
+        self.begin_session_teardown(failed_session, fault, true);
+    }
+
+    fn begin_session_teardown(
+        &self,
+        target: &Arc<UsbSerialSession>,
+        fault: TxFault,
+        clear_in_flight: bool,
+    ) {
+        let target_gen = target.generation;
+        enum TeardownAction {
+            Stale,
+            DeferredToRx,
+            FinishNow(Option<Arc<UsbSerialSession>>),
+        }
+
+        let action = {
+            let mut state = self.session.lock();
+            match &state.slot {
+                SessionSlot::Active(cur) if Arc::ptr_eq(cur, target) => {
+                    self.started.store(false, Ordering::Release);
+                    self.fault_tx_queue_for_gen(target_gen, fault, clear_in_flight);
+                    if state.rx_worker_gen == Some(target_gen) {
+                        // Do not cancel an in-flight synchronous bulk IN from
+                        // here; keep `Closing(target_gen)` until that
+                        // generation's RX worker observes completion or error
+                        // and finishes teardown.
+                        state.slot = SessionSlot::Closing {
+                            generation: target_gen,
+                            session: Some(Arc::clone(target)),
+                            fault,
+                        };
+                        TeardownAction::DeferredToRx
+                    } else {
+                        self.rx_queue.lock_irqsave().clear();
+                        let old = match core::mem::replace(
+                            &mut state.slot,
+                            SessionSlot::Closing {
+                                generation: target_gen,
+                                session: None,
+                                fault,
+                            },
+                        ) {
+                            SessionSlot::Active(s) => Some(s),
+                            _ => None,
+                        };
+                        TeardownAction::FinishNow(old)
+                    }
+                }
+                _ => {
+                    if clear_in_flight {
+                        self.clear_in_flight_if_generation(target_gen);
+                    }
+                    TeardownAction::Stale
+                }
+            }
+        };
+
+        match action {
+            TeardownAction::Stale => {}
+            TeardownAction::DeferredToRx => {
+                // SAFETY: `session` and `tx_queue` locks have been released and
+                // fault/closing state is published before broadcasting.
+                unsafe {
+                    self.input_source
+                        .wake_all(IoEvents::IN | IoEvents::ERR | IoEvents::HUP);
+                    self.output_source
+                        .wake_all(IoEvents::OUT | IoEvents::ERR | IoEvents::HUP);
+                }
+            }
+            TeardownAction::FinishNow(dropped_session) => {
+                // Drop hardware session reference outside all locks while
+                // `Closing(target_gen)` holds off concurrent re-attach.
+                drop(dropped_session);
+                self.finalize_closing_slot(target_gen, false);
             }
         }
     }
@@ -610,7 +767,7 @@ impl UsbSerialBackendState {
 
             let mut offset = 0usize;
             while offset < len {
-                if offset > 0 && !self.is_session_current(&session) {
+                if offset > 0 && !self.is_session_active(&session) {
                     return Ok(());
                 }
                 let actual = match session.ops.bulk_out(&chunk[offset..len]) {
@@ -649,18 +806,24 @@ impl UsbSerialBackendState {
         count
     }
 
-    fn push_rx(&self, bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
-        }
+    /// Enqueues RX bytes ONLY if `session` is still the active generation,
+    /// returning `false` once teardown (`Closing` / `Detached`) has begun so
+    /// stale RX bytes cannot leak across a generation boundary.
+    fn push_rx_for_session(&self, session: &Arc<UsbSerialSession>, bytes: &[u8]) -> bool {
         let mut dropped = 0usize;
         {
-            let mut queue = self.rx_queue.lock_irqsave();
-            for &byte in bytes {
-                if queue.len() < USB_SERIAL_RX_QUEUE_CAP {
-                    queue.push_back(byte);
-                } else {
-                    dropped += 1;
+            let state = self.session.lock();
+            if !matches!(&state.slot, SessionSlot::Active(cur) if Arc::ptr_eq(cur, session)) {
+                return false;
+            }
+            if !bytes.is_empty() {
+                let mut queue = self.rx_queue.lock_irqsave();
+                for &byte in bytes {
+                    if queue.len() < USB_SERIAL_RX_QUEUE_CAP {
+                        queue.push_back(byte);
+                    } else {
+                        dropped += 1;
+                    }
                 }
             }
         }
@@ -670,150 +833,138 @@ impl UsbSerialBackendState {
                 warn!("usb-serial: ttyUSB{} RX queue full", self.index);
             }
         }
-        unsafe { self.input_source.wake(IoEvents::IN) };
-    }
-
-    fn request_session_teardown(
-        &self,
-        failed_session: Option<&Arc<UsbSerialSession>>,
-        fault_err: TxFault,
-    ) {
-        let matched_gen = {
-            let session = self.session.lock();
-            match (session.as_ref(), failed_session) {
-                (Some(current), Some(failed)) if Arc::ptr_eq(current, failed) => {
-                    Some(current.generation)
-                }
-                (Some(current), None) => Some(current.generation),
-                _ => None,
-            }
-        };
-
-        if let Some(target_gen) = matched_gen {
-            self.session_closing.store(true, Ordering::Release);
-            self.started.store(false, Ordering::Release);
-            {
-                let mut st = self.tx_queue.lock_irqsave();
-                if st.session_gen == target_gen {
-                    st.accepting = false;
-                    st.faulted = true;
-                    st.fault_err.get_or_insert(fault_err);
-                    st.queue.clear();
-                }
-            }
-            unsafe {
-                self.input_source.wake_all(IoEvents::IN | IoEvents::ERR | IoEvents::HUP);
-                self.output_source
-                    .wake_all(IoEvents::OUT | IoEvents::ERR | IoEvents::HUP);
-            }
-            // Do not cancel an in-flight RX transfer from here. The kmod xHCI
-            // backend does not yet provide a Stop Endpoint based cancellation
-            // path, so teardown is deferred until the RX worker observes a real
-            // USB completion or device error and can release the session.
-            if !self.rx_worker_started.load(Ordering::Acquire) {
-                self.finish_session_teardown(failed_session, fault_err);
-            }
+        if !bytes.is_empty() {
+            // SAFETY: `session` and `rx_queue` locks have been released and
+            // RX bytes are published before waking readers.
+            unsafe { self.input_source.wake(IoEvents::IN) };
         }
+        true
     }
 
+    /// Completes teardown for a specific `target` session generation.
+    ///
+    /// Keeps `SessionSlot::Closing(target_gen)` locked in place while dropping
+    /// the old hardware session reference outside locks, then verifies the
+    /// generation again before clearing `rx_worker_gen` and transitioning to
+    /// `Detached`. This guarantees `ensure_session` cannot install the next
+    /// generation until old RX queue, worker ownership, and fault state are
+    /// completely committed. Never touches `output_lock`.
     fn finish_session_teardown(
         &self,
-        failed_session: Option<&Arc<UsbSerialSession>>,
+        target: Arc<UsbSerialSession>,
         fault_err: TxFault,
+        from_rx_worker: bool,
     ) {
-        let dropped = {
-            let mut session = self.session.lock();
-            let should_clear = match (session.as_ref(), failed_session) {
-                (Some(current), Some(failed)) => Arc::ptr_eq(current, failed),
-                (Some(_), None) => true,
-                (None, _) => false,
+        let target_gen = target.generation;
+        let (matched, claimed_drop) = {
+            let mut state = self.session.lock();
+            let matches_gen = match &state.slot {
+                SessionSlot::Active(cur) => Arc::ptr_eq(cur, &target),
+                SessionSlot::Closing { generation, .. } => *generation == target_gen,
+                SessionSlot::Detached => false,
             };
-            should_clear.then(|| session.take()).flatten()
+            if !matches_gen {
+                if from_rx_worker && state.rx_worker_gen == Some(target_gen) {
+                    state.rx_worker_gen = None;
+                }
+                (false, None)
+            } else {
+                self.started.store(false, Ordering::Release);
+                self.rx_queue.lock_irqsave().clear();
+                self.fault_tx_queue_for_gen(target_gen, fault_err, false);
+                let prev = core::mem::replace(
+                    &mut state.slot,
+                    SessionSlot::Closing {
+                        generation: target_gen,
+                        session: None,
+                        fault: fault_err,
+                    },
+                );
+                let taken = match prev {
+                    SessionSlot::Active(s) => Some(s),
+                    SessionSlot::Closing {
+                        session,
+                        fault: prev_fault,
+                        ..
+                    } => {
+                        if let SessionSlot::Closing { fault, .. } = &mut state.slot {
+                            *fault = prev_fault;
+                        }
+                        session
+                    }
+                    SessionSlot::Detached => None,
+                };
+                (true, taken)
+            }
         };
 
-        if let Some(dropped_session) = dropped {
-            self.started.store(false, Ordering::Release);
-            self.rx_queue.lock_irqsave().clear();
-            {
-                let mut st = self.tx_queue.lock_irqsave();
-                if st.session_gen == dropped_session.generation {
-                    st.accepting = false;
-                    st.faulted = true;
-                    st.fault_err.get_or_insert(fault_err);
-                    st.queue.clear();
-                }
-            }
-            self.rx_worker_started.store(false, Ordering::Release);
-            self.session_closing.store(false, Ordering::Release);
-            unsafe {
-                self.input_source.wake_all(IoEvents::IN | IoEvents::ERR | IoEvents::HUP);
-                self.output_source
-                    .wake_all(IoEvents::OUT | IoEvents::ERR | IoEvents::HUP);
-            }
-        } else if failed_session.is_none() {
-            self.rx_worker_started.store(false, Ordering::Release);
-            self.session_closing.store(false, Ordering::Release);
-        }
-    }
+        // Drop both the slot's reference and the caller's owned handle outside
+        // locks so any hardware release runs lock-free while `Closing(gen)`
+        // still blocks concurrent re-attach.
+        drop(claimed_drop);
+        drop(target);
 
-    fn start_rx_worker(self: &Arc<Self>) {
-        if self
-            .rx_worker_started
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+        if !matched {
             return;
         }
 
-        let backend = self.clone();
-        let spawned = self.spawner.spawn_rx(Box::new(move || {
-            let mut buf = [0u8; USB_SERIAL_RX_CHUNK];
-            loop {
-                if backend.session_closing.load(Ordering::Acquire) {
-                    // RX worker is the only path that can safely complete
-                    // teardown while a synchronous bulk IN may be in flight.
-                    backend.finish_session_teardown(None, TxFault::Io);
-                    break;
-                }
+        #[cfg(all(test, not(axtest)))]
+        self.invoke_after_take_closing_hook(target_gen);
 
-                let session = match backend.ensure_session() {
-                    Ok(session) => session,
-                    Err(err) => {
-                        if backend.session_closing.load(Ordering::Acquire) {
-                            backend.finish_session_teardown(None, TxFault::from_starry(&err));
-                        } else {
-                            warn!(
-                                "usb-serial: ttyUSB{} RX worker failed to attach: {err:?}",
-                                backend.index
-                            );
-                            backend.rx_worker_started.store(false, Ordering::Release);
-                        }
-                        break;
-                    }
-                };
-                match session.ops.bulk_in(&mut buf) {
-                    Ok(0) => crate::task::yield_now(),
-                    Ok(actual) => {
-                        backend.push_rx(&buf[..actual.min(buf.len())]);
-                        if backend.session_closing.load(Ordering::Acquire) {
-                            backend.finish_session_teardown(Some(&session), TxFault::Io);
-                            break;
-                        }
-                    }
-                    Err(err) => {
-                        let fault = TxFault::from_starry(&err);
-                        backend.finish_session_teardown(Some(&session), fault);
-                        warn!(
-                            "usb-serial: ttyUSB{} RX worker stopped: {err:?}",
-                            backend.index
-                        );
-                        break;
-                    }
-                }
-            }
+        self.finalize_closing_slot(target_gen, from_rx_worker);
+    }
+
+    fn spawn_rx_worker(self: &Arc<Self>, session: Arc<UsbSerialSession>) {
+        let target_gen = session.generation;
+        let backend = self.clone();
+        let worker_session = Arc::clone(&session);
+        let spawned = self.spawner.spawn_rx(Box::new(move || {
+            backend.run_rx_worker(worker_session);
         }));
         if !spawned {
-            self.rx_worker_started.store(false, Ordering::Release);
+            let pending_fault = {
+                let mut state = self.session.lock();
+                if state.rx_worker_gen == Some(target_gen) {
+                    state.rx_worker_gen = None;
+                }
+                match state.slot {
+                    SessionSlot::Closing {
+                        generation, fault, ..
+                    } if generation == target_gen => Some(fault),
+                    _ => None,
+                }
+            };
+            if let Some(fault) = pending_fault {
+                self.finish_session_teardown(session, fault, false);
+            }
+        }
+    }
+
+    fn run_rx_worker(self: Arc<Self>, session: Arc<UsbSerialSession>) {
+        let mut buf = [0u8; USB_SERIAL_RX_CHUNK];
+        loop {
+            if !self.is_session_active(&session) {
+                self.finish_session_teardown(session, TxFault::Io, true);
+                break;
+            }
+            match session.ops.bulk_in(&mut buf) {
+                Ok(0) => crate::task::yield_now(),
+                Ok(actual) => {
+                    if !self.push_rx_for_session(&session, &buf[..actual.min(buf.len())]) {
+                        self.finish_session_teardown(session, TxFault::Io, true);
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let fault = TxFault::from_starry(&err);
+                    self.finish_session_teardown(session, fault, true);
+                    warn!(
+                        "usb-serial: ttyUSB{} RX worker stopped: {err:?}",
+                        self.index
+                    );
+                    break;
+                }
+            }
         }
     }
 
@@ -863,8 +1014,50 @@ impl UsbSerialBackendState {
 
     #[cfg(all(test, not(axtest)))]
     pub(super) fn trigger_rx_disconnect_for_test(&self, err: VfsError) {
-        let current = self.session.lock().clone();
-        self.finish_session_teardown(current.as_ref(), TxFault::from_vfs(err));
+        let current = match &self.session.lock().slot {
+            SessionSlot::Active(s) => Some(Arc::clone(s)),
+            SessionSlot::Closing { session, .. } => session.clone(),
+            SessionSlot::Detached => None,
+        };
+        if let Some(session) = current {
+            self.finish_session_teardown(session, TxFault::from_vfs(err), false);
+        }
+    }
+
+    #[cfg(all(test, not(axtest)))]
+    pub(super) fn rx_worker_gen_for_test(&self) -> Option<u64> {
+        self.session.lock().rx_worker_gen
+    }
+
+    #[cfg(all(test, not(axtest)))]
+    pub(super) fn input_source_for_test(&self) -> Arc<PollSet> {
+        Arc::clone(&self.input_source)
+    }
+
+    #[cfg(all(test, not(axtest)))]
+    pub(super) fn set_before_fail_tx_hook(&self, hook: Option<SessionHook>) {
+        *self.on_before_fail_tx.lock().unwrap() = hook;
+    }
+
+    #[cfg(all(test, not(axtest)))]
+    pub(super) fn set_after_take_closing_hook(&self, hook: Option<SessionHook>) {
+        *self.on_after_take_closing.lock().unwrap() = hook;
+    }
+
+    #[cfg(all(test, not(axtest)))]
+    fn invoke_before_fail_tx_hook(&self, generation: u64) {
+        let hook = self.on_before_fail_tx.lock().unwrap().take();
+        if let Some(f) = hook {
+            f(generation);
+        }
+    }
+
+    #[cfg(all(test, not(axtest)))]
+    fn invoke_after_take_closing_hook(&self, generation: u64) {
+        let hook = self.on_after_take_closing.lock().unwrap().take();
+        if let Some(f) = hook {
+            f(generation);
+        }
     }
 
     #[cfg(all(test, not(axtest)))]
@@ -1024,12 +1217,12 @@ mod tests {
 
     use super::{
         USB_SERIAL_TX_CHUNK, UsbSerialPortProvider, UsbSerialSessionOps, UsbWorkerSpawner,
-        new_test_usb_serial_writer,
+        new_test_usb_serial_pair, new_test_usb_serial_writer,
     };
     use crate::{
         StarryError, StarryResult,
         pseudofs::dev::tty::terminal::{
-            ldisc::{TtyWrite, write_tty_output},
+            ldisc::{TtyRead, TtyWrite, write_tty_output},
             termios::Termios2,
         },
     };
@@ -1067,26 +1260,66 @@ mod tests {
     }
 
     struct StdThreadSpawner {
+        enable_rx: bool,
         tx_spawns: AtomicUsize,
+        rx_spawns: AtomicUsize,
+        active_rx: Arc<AtomicUsize>,
     }
 
     impl StdThreadSpawner {
         fn new() -> Arc<Self> {
             Arc::new(Self {
+                enable_rx: false,
                 tx_spawns: AtomicUsize::new(0),
+                rx_spawns: AtomicUsize::new(0),
+                active_rx: Arc::new(AtomicUsize::new(0)),
             })
+        }
+
+        fn with_rx() -> Arc<Self> {
+            Arc::new(Self {
+                enable_rx: true,
+                tx_spawns: AtomicUsize::new(0),
+                rx_spawns: AtomicUsize::new(0),
+                active_rx: Arc::new(AtomicUsize::new(0)),
+            })
+        }
+
+        fn active_rx_workers(&self) -> usize {
+            self.active_rx.load(Ordering::Acquire)
         }
     }
 
     impl UsbWorkerSpawner for StdThreadSpawner {
-        fn spawn_rx(&self, _task: Box<dyn FnOnce() + Send + 'static>) -> bool {
-            false
+        fn spawn_rx(&self, task: Box<dyn FnOnce() + Send + 'static>) -> bool {
+            if !self.enable_rx {
+                return false;
+            }
+            self.rx_spawns.fetch_add(1, Ordering::AcqRel);
+            let active = self.active_rx.clone();
+            active.fetch_add(1, Ordering::AcqRel);
+            thread::spawn(move || {
+                struct ActiveGuard(Arc<AtomicUsize>);
+                impl Drop for ActiveGuard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                let _guard = ActiveGuard(active);
+                task();
+            });
+            true
         }
 
         fn spawn_tx(&self, task: Box<dyn FnOnce() + Send + 'static>) {
             self.tx_spawns.fetch_add(1, Ordering::AcqRel);
             thread::spawn(task);
         }
+    }
+
+    enum BulkInAction {
+        Data(Vec<u8>),
+        Error(VfsError),
     }
 
     enum BulkOutAction {
@@ -1103,6 +1336,9 @@ mod tests {
         actions: VecDeque<BulkOutAction>,
         sent: Vec<u8>,
         baud_updates: Vec<u32>,
+        rx_blocked: bool,
+        rx_calls: usize,
+        rx_actions: VecDeque<BulkInAction>,
     }
 
     struct FakeBlockingSession {
@@ -1120,9 +1356,42 @@ mod tests {
                     actions: actions.into_iter().collect(),
                     sent: Vec::new(),
                     baud_updates: Vec::new(),
+                    rx_blocked: false,
+                    rx_calls: 0,
+                    rx_actions: VecDeque::new(),
                 }),
                 cv: Condvar::new(),
             })
+        }
+
+        fn push_rx_action(&self, action: BulkInAction) {
+            let mut st = self.state.lock().unwrap();
+            st.rx_actions.push_back(action);
+            self.cv.notify_all();
+        }
+
+        fn set_rx_blocked(&self, blocked: bool) {
+            let mut st = self.state.lock().unwrap();
+            st.rx_blocked = blocked;
+            self.cv.notify_all();
+        }
+
+        fn wait_until_entered_bulk_in(&self, expected_calls: usize) {
+            let mut st = self.state.lock().unwrap();
+            let (guard, timeout) = self
+                .cv
+                .wait_timeout_while(st, Duration::from_secs(3), |s| s.rx_calls < expected_calls)
+                .unwrap();
+            st = guard;
+            assert!(
+                !timeout.timed_out(),
+                "timed out waiting for bulk_in call #{expected_calls} (saw {})",
+                st.rx_calls
+            );
+        }
+
+        fn bulk_out_calls(&self) -> usize {
+            self.state.lock().unwrap().bulk_out_calls
         }
 
         fn wait_until_entered_bulk_out(&self, expected_calls: usize) {
@@ -1171,8 +1440,25 @@ mod tests {
     }
 
     impl UsbSerialSessionOps for FakeBlockingSession {
-        fn bulk_in(&self, _buf: &mut [u8]) -> StarryResult<usize> {
-            Err(StarryError::Io)
+        fn bulk_in(&self, buf: &mut [u8]) -> StarryResult<usize> {
+            let mut st = self.state.lock().unwrap();
+            st.rx_calls += 1;
+            self.cv.notify_all();
+            while st.rx_blocked && st.rx_actions.is_empty() {
+                st = self.cv.wait(st).unwrap();
+            }
+            let action = st
+                .rx_actions
+                .pop_front()
+                .unwrap_or(BulkInAction::Error(VfsError::Io));
+            match action {
+                BulkInAction::Data(bytes) => {
+                    let n = bytes.len().min(buf.len());
+                    buf[..n].copy_from_slice(&bytes[..n]);
+                    Ok(n)
+                }
+                BulkInAction::Error(err) => Err(StarryError::from(err)),
+            }
         }
 
         fn bulk_out(&self, buf: &[u8]) -> StarryResult<usize> {
@@ -1596,5 +1882,260 @@ mod tests {
         assert_eq!(write_tty_output(&writer, None, b"AFTER_BAUD").unwrap(), 10);
         writer.drain().unwrap();
         assert!(session.sent().ends_with(b"AFTER_BAUD"));
+    }
+
+    /// Barrier 1: old TX already selected G1 and failed `bulk_out`, paused
+    /// right before committing teardown (`fail_session_tx`), while G1's RX
+    /// finishes tearing down G1 and a concurrent reopen installs G2.
+    ///
+    /// Releasing the stale G1 TX callback must have zero effect on G2:
+    /// G2 stays readable/writable, gets no spurious HUP/ERR wake, keeps its
+    /// queued RX data intact, keeps exactly one active RX worker, sends TX
+    /// once, and completes `drain()`.
+    #[test]
+    fn usb_barrier_stale_tx_fault_before_commit_does_not_disrupt_reopened_g2() {
+        let session1 = FakeBlockingSession::new(true, [BulkOutAction::Error(VfsError::Io)]);
+        session1.set_rx_blocked(true);
+        let session2 = FakeBlockingSession::new(false, []);
+        session2.set_rx_blocked(true);
+
+        let provider = SequenceProvider::new([session1.clone(), session2.clone()]);
+        let spawner = StdThreadSpawner::with_rx();
+        let (mut reader, writer, backend) =
+            new_test_usb_serial_pair(1024, provider, spawner.clone());
+
+        writer.open().unwrap();
+        let gen1 = backend.current_session_gen_for_test();
+        session1.wait_until_entered_bulk_in(1);
+        assert_eq!(spawner.active_rx_workers(), 1);
+        assert_eq!(backend.rx_worker_gen_for_test(), Some(gen1));
+
+        // Deterministic barrier pausing G1's TX worker right after `bulk_out`
+        // returned Err(Io) and right before `fail_session_tx` commits closing.
+        let gate = Arc::new((StdMutex::new((false, false)), Condvar::new()));
+        let gate_hook = gate.clone();
+        backend.set_before_fail_tx_hook(Some(Box::new(move |gen_id| {
+            assert_eq!(gen_id, gen1);
+            let (lock, cv) = &*gate_hook;
+            let mut st = lock.lock().unwrap();
+            st.0 = true;
+            cv.notify_all();
+            while !st.1 {
+                st = cv.wait(st).unwrap();
+            }
+        })));
+
+        // Start G1 TX -> fails -> hits barrier while STILL holding output_lock.
+        assert_eq!(write_tty_output(&writer, None, b"G1_FAIL").unwrap(), 7);
+        session1.wait_until_entered_bulk_out(1);
+        session1.set_blocked(false);
+        {
+            let (lock, cv) = &*gate;
+            let st = lock.lock().unwrap();
+            let (_guard, timeout) = cv
+                .wait_timeout_while(st, Duration::from_secs(3), |s| !s.0)
+                .unwrap();
+            assert!(!timeout.timed_out(), "G1 TX worker must reach fail barrier");
+        }
+
+        // While G1 TX is paused at the barrier (holding output_lock), G1 RX
+        // disconnects and completes teardown without waiting on output_lock.
+        session1.push_rx_action(BulkInAction::Error(VfsError::Io));
+        wait_until(
+            || spawner.active_rx_workers() == 0 && backend.rx_worker_gen_for_test().is_none(),
+            "G1 RX teardown must finish without waiting on G1 TX output_lock",
+        );
+
+        // Concurrent reopen installs G2 and spawns G2's single RX worker.
+        writer.open().unwrap();
+        let gen2 = backend.current_session_gen_for_test();
+        assert_ne!(gen2, gen1);
+        session2.wait_until_entered_bulk_in(1);
+        assert_eq!(spawner.active_rx_workers(), 1);
+        assert_eq!(backend.rx_worker_gen_for_test(), Some(gen2));
+
+        // Deliver G2 RX payload before releasing G1's stale TX callback.
+        session2.push_rx_action(BulkInAction::Data(b"G2_RX_INTACT".to_vec()));
+        session2.wait_until_entered_bulk_in(2);
+
+        // Register HUP/ERR observers on BOTH input and output PollSets for G2.
+        let in_source = backend.input_source_for_test();
+        let out_source = writer.tx_poll_source().unwrap();
+        let in_hup_flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let out_hup_flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let w_in = core::task::Waker::from(in_hup_flag.clone());
+        let w_out = core::task::Waker::from(out_hup_flag.clone());
+        let mut reg_in = PollRegistrar::<SharedObserver>::new(&w_in);
+        let mut reg_out = PollRegistrar::<SharedObserver>::new(&w_out);
+        unsafe {
+            reg_in.register(in_source.as_ref(), IoEvents::ERR | IoEvents::HUP);
+            reg_out.register(out_source.as_ref(), IoEvents::ERR | IoEvents::HUP);
+        }
+
+        // Enqueue G2 TX while G1 TX is still paused, then release Barrier 1.
+        assert_eq!(write_tty_output(&writer, None, b"G2_TX_ONCE").unwrap(), 10);
+        {
+            let (lock, cv) = &*gate;
+            let mut st = lock.lock().unwrap();
+            st.1 = true;
+            cv.notify_all();
+        }
+
+        // G2 TX drains cleanly once G1 releases output_lock, and stale G1
+        // teardown has ZERO effect on G2.
+        session2.wait_until_sent_len(10);
+        writer.drain().unwrap();
+
+        assert!(!writer.tx_faulted());
+        assert!(writer.poll_write());
+        assert!(writer.with_tx(|w| w.room() > 0).unwrap());
+        assert_eq!(backend.current_session_gen_for_test(), gen2);
+        assert!(
+            !in_hup_flag.0.load(Ordering::Acquire),
+            "stale G1 TX fault must not broadcast HUP/ERR to G2 input observers"
+        );
+        assert!(
+            !out_hup_flag.0.load(Ordering::Acquire),
+            "stale G1 TX fault must not broadcast HUP/ERR to G2 output observers"
+        );
+        assert_eq!(spawner.active_rx_workers(), 1);
+        assert_eq!(backend.rx_worker_gen_for_test(), Some(gen2));
+        assert_eq!(session2.sent(), b"G2_TX_ONCE");
+        assert_eq!(session2.bulk_out_calls(), 1);
+
+        // G2's RX bytes must remain intact and readable.
+        let mut rx_buf = [0u8; 32];
+        let n = reader.read(&mut rx_buf);
+        assert_eq!(&rx_buf[..n], b"G2_RX_INTACT");
+
+        // Cleanly shut down G2's RX thread before test exits.
+        session2.push_rx_action(BulkInAction::Error(VfsError::Io));
+        wait_until(|| spawner.active_rx_workers() == 0, "G2 RX worker exit");
+    }
+
+    /// Barrier 2: G1's RX worker has taken G1 out of the session slot into
+    /// `Closing(G1)` and dropped G1 outside locks, paused before finalizing
+    /// `Closing(G1) -> Detached`.
+    ///
+    /// Concurrent `open()` during `Closing(G1)` must be rejected with
+    /// `ResourceBusy` (retryable) rather than installing G2 early; once G1
+    /// finishes cleanup, retrying `open()` installs G2 cleanly with intact
+    /// RX/TX, no spurious HUP/ERR, a single RX worker, single TX send, and
+    /// working `drain()`.
+    #[test]
+    fn usb_barrier_closing_rejects_reopen_until_rx_cleanup_commits_then_g2_succeeds() {
+        let session1 = FakeBlockingSession::new(false, []);
+        session1.set_rx_blocked(true);
+        let session2 = FakeBlockingSession::new(false, []);
+        session2.set_rx_blocked(true);
+
+        let provider = SequenceProvider::new([session1.clone(), session2.clone()]);
+        let spawner = StdThreadSpawner::with_rx();
+        let (mut reader, writer, backend) =
+            new_test_usb_serial_pair(1024, provider, spawner.clone());
+
+        writer.open().unwrap();
+        let gen1 = backend.current_session_gen_for_test();
+        session1.wait_until_entered_bulk_in(1);
+        assert_eq!(spawner.active_rx_workers(), 1);
+
+        // Leave unread G1 RX bytes in rx_queue to verify teardown clears them.
+        session1.push_rx_action(BulkInAction::Data(b"STALE_G1_RX".to_vec()));
+        session1.wait_until_entered_bulk_in(2);
+
+        // Deterministic barrier pausing G1's RX worker right after taking G1
+        // out of `Closing(G1)` and before committing `Closing(G1) -> Detached`.
+        let gate = Arc::new((StdMutex::new((false, false)), Condvar::new()));
+        let gate_hook = gate.clone();
+        backend.set_after_take_closing_hook(Some(Box::new(move |gen_id| {
+            assert_eq!(gen_id, gen1);
+            let (lock, cv) = &*gate_hook;
+            let mut st = lock.lock().unwrap();
+            st.0 = true;
+            cv.notify_all();
+            while !st.1 {
+                st = cv.wait(st).unwrap();
+            }
+        })));
+
+        // Trigger G1 RX disconnect and wait until RX reaches Barrier 2.
+        session1.push_rx_action(BulkInAction::Error(VfsError::Io));
+        {
+            let (lock, cv) = &*gate;
+            let st = lock.lock().unwrap();
+            let (_guard, timeout) = cv
+                .wait_timeout_while(st, Duration::from_secs(3), |s| !s.0)
+                .unwrap();
+            assert!(
+                !timeout.timed_out(),
+                "G1 RX worker must reach Closing barrier"
+            );
+        }
+
+        // Concurrent reopen attempt while `Closing(G1)` is in progress MUST be
+        // rejected with `ResourceBusy` and must NOT attach session2 yet.
+        assert!(matches!(writer.open(), Err(StarryError::ResourceBusy)));
+        assert!(writer.tx_faulted());
+        assert!(!writer.poll_write());
+        assert_eq!(spawner.active_rx_workers(), 1);
+        assert_eq!(backend.rx_worker_gen_for_test(), Some(gen1));
+
+        // Release Barrier 2 so G1 finishes committing `Closing(G1) -> Detached`.
+        {
+            let (lock, cv) = &*gate;
+            let mut st = lock.lock().unwrap();
+            st.1 = true;
+            cv.notify_all();
+        }
+        wait_until(
+            || spawner.active_rx_workers() == 0 && backend.rx_worker_gen_for_test().is_none(),
+            "G1 RX worker must finish Closing -> Detached",
+        );
+
+        // Retry reopen now succeeds and installs G2 cleanly.
+        writer.open().unwrap();
+        let gen2 = backend.current_session_gen_for_test();
+        assert_ne!(gen2, gen1);
+        session2.wait_until_entered_bulk_in(1);
+        assert_eq!(spawner.active_rx_workers(), 1);
+        assert_eq!(backend.rx_worker_gen_for_test(), Some(gen2));
+
+        let in_source = backend.input_source_for_test();
+        let out_source = writer.tx_poll_source().unwrap();
+        let in_hup_flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let out_hup_flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let w_in = core::task::Waker::from(in_hup_flag.clone());
+        let w_out = core::task::Waker::from(out_hup_flag.clone());
+        let mut reg_in = PollRegistrar::<SharedObserver>::new(&w_in);
+        let mut reg_out = PollRegistrar::<SharedObserver>::new(&w_out);
+        unsafe {
+            reg_in.register(in_source.as_ref(), IoEvents::ERR | IoEvents::HUP);
+            reg_out.register(out_source.as_ref(), IoEvents::ERR | IoEvents::HUP);
+        }
+
+        // Deliver G2 RX and verify stale G1 RX bytes were cleared.
+        session2.push_rx_action(BulkInAction::Data(b"FRESH_G2_RX".to_vec()));
+        session2.wait_until_entered_bulk_in(2);
+        let mut rx_buf = [0u8; 32];
+        let n = reader.read(&mut rx_buf);
+        assert_eq!(&rx_buf[..n], b"FRESH_G2_RX");
+
+        // Verify G2 TX works once, drain completes, and no spurious HUP/ERR.
+        assert_eq!(write_tty_output(&writer, None, b"G2_TX_CLEAN").unwrap(), 11);
+        session2.wait_until_sent_len(11);
+        writer.drain().unwrap();
+
+        assert!(!writer.tx_faulted());
+        assert!(writer.poll_write());
+        assert!(!in_hup_flag.0.load(Ordering::Acquire));
+        assert!(!out_hup_flag.0.load(Ordering::Acquire));
+        assert_eq!(spawner.active_rx_workers(), 1);
+        assert_eq!(backend.rx_worker_gen_for_test(), Some(gen2));
+        assert_eq!(session2.sent(), b"G2_TX_CLEAN");
+        assert_eq!(session2.bulk_out_calls(), 1);
+
+        // Clean shutdown of G2's RX worker.
+        session2.push_rx_action(BulkInAction::Error(VfsError::Io));
+        wait_until(|| spawner.active_rx_workers() == 0, "G2 RX worker exit");
     }
 }
