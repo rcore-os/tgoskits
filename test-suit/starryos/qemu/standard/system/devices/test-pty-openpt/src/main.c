@@ -54,6 +54,33 @@ static int check_initial_termios(int slave)
     return 0;
 }
 
+/* Break ioctls must return 0 on both PTY ends; only the status matters here. */
+static int check_break_ioctls(int fd, const char *side)
+{
+    static const struct {
+        int cmd;
+        int arg;
+        const char *what;
+    } cases[] = {
+        { TCSBRK,  1, "TCSBRK 1"  },
+        { TCSBRK,  0, "TCSBRK 0"  },
+        { TCSBRKP, 0, "TCSBRKP 0" },
+        { TCSBRKP, 1, "TCSBRKP 1" },
+    };
+    int failed = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        if (syscall(SYS_ioctl, fd, cases[i].cmd, cases[i].arg) != 0) {
+            printf("PTY_FAIL: %s %s: syscall ioctl returned non-zero (errno=%d: %s)\n",
+                   side, cases[i].what, errno, strerror(errno));
+            failed = 1;
+        }
+    }
+    if (!failed) {
+        printf("PTY_PASS: %s break ioctls\n", side);
+    }
+    return failed;
+}
+
 static int packet_failures;
 #define PACKET_CHECK(ok, msg) do { \
     if (ok) { PASS(msg); } else { FAIL(msg); packet_failures++; } \
@@ -502,12 +529,14 @@ int main(void)
     }
 
     int settings_failed = check_initial_termios(slave);
+    int break_failed = check_break_ioctls(master, "master") |
+                       check_break_ioctls(slave, "slave");
     int packet_failed = test_packet_mode(master, slave);
     int lock_failed = check_pty_lock_state(master, slave_name, slave);
     int sid_failed = check_tiocgsid(master, slave);
     close(slave);
     close(master);
-    if (settings_failed || packet_failed || lock_failed || sid_failed) return 1;
+    if (settings_failed || break_failed || packet_failed || lock_failed || sid_failed) return 1;
     printf("PTY_ALL_PASSED\n");
     return 0;
 }
