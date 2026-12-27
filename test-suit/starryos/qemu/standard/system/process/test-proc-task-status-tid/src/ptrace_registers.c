@@ -123,7 +123,7 @@ static int step_to_syscall_entry(pid_t child, int fd, long target_nr, int requir
     return 1;
 }
 
-int run_ptrace_register_checks(void)
+static int check_ptrace_regset_consistency(void)
 {
     int result = 1;
     int fd = -1;
@@ -347,4 +347,182 @@ cleanup:
     close_fd(&fd);
     close_pipe(resume_pipe);
     return result;
+}
+
+static int check_entry_rewrite_survives_interrupt_restart(void)
+{
+    int result = 1;
+    int fd = -1;
+    int gate_pipe[2] = { -1, -1 };
+    int pipe_a[2] = { -1, -1 };
+    int pipe_b[2] = { -1, -1 };
+    unsigned char got = 0;
+
+    if (pipe(gate_pipe) < 0 || pipe(pipe_a) < 0 || pipe(pipe_b) < 0) {
+        close_pipe(gate_pipe);
+        close_pipe(pipe_a);
+        close_pipe(pipe_b);
+        return fail("create entry-rewrite restart pipes");
+    }
+    int pipe_a_rd = pipe_a[0];
+    int pipe_b_rd = pipe_b[0];
+
+    pid_t child = fork();
+    if (child == 0) {
+        close_fd(&gate_pipe[1]);
+        close_fd(&pipe_a[1]);
+        close_fd(&pipe_b[1]);
+        unsigned char go = 0;
+        if (read_byte_eintr(gate_pipe[0], &go, NULL, NULL) != 0) {
+            _exit(20);
+        }
+        close_fd(&gate_pipe[0]);
+        /* Intentionally invoke raw SYS_read on pipe_a[0] without user-space
+         * EINTR retry: the tracer rewrites arg0 to pipe_b[0] at entry stop,
+         * then interrupts with PTRACE_INTERRUPT and resumes signal-free.
+         * Kernel restart must re-enter SYS_read on pipe_b[0] (not pipe_a[0]). */
+        errno = 0;
+        long n = syscall(SYS_read, (long)pipe_a[0], &got, 1UL, 0x51UL, 0x52UL, 0x53UL);
+        if (n != 1 || got != 'B') {
+            fprintf(stderr, "entry-rewrite restart child failed: n=%ld got=%#x errno=%d\n",
+                    n, (unsigned)got, errno);
+            _exit(21);
+        }
+        _exit(0);
+    }
+    close_fd(&gate_pipe[0]);
+    close_fd(&pipe_a[0]);
+    close_fd(&pipe_b[0]);
+    if (child < 0) {
+        close_pipe(gate_pipe);
+        close_pipe(pipe_a);
+        close_pipe(pipe_b);
+        return fail("fork entry-rewrite restart child");
+    }
+
+    int status = 0;
+    char path[64], line[256];
+    snprintf(path, sizeof(path), "/proc/%ld/syscall", (long)child);
+    fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        fail("open entry-rewrite child /proc/<pid>/syscall");
+        goto kill_child;
+    }
+
+    /* Seize while child is blocked on gate_pipe, stop with PTRACE_INTERRUPT,
+     * release gate_pipe, then step to SYS_read(pipe_a_rd, ...). */
+    if (wait_for_blocked_read(child) != 0 ||
+        ptrace(PTRACE_SEIZE, child, NULL, (void *)(uintptr_t)PTRACE_O_TRACESYSGOOD) != 0 ||
+        ptrace(PTRACE_INTERRUPT, child, NULL, NULL) != 0 ||
+        waitpid_bounded(child, &status, 0, TEST_WAIT_TIMEOUT_MS) != 0 ||
+        !WIFSTOPPED(status) || ((status >> 16) != TEST_PTRACE_EVENT_STOP)) {
+        printf("FAIL: initial PTRACE_SEIZE+PTRACE_INTERRUPT failed (status=%#x errno=%d)\n",
+               status, errno);
+        goto kill_child;
+    }
+    if (write(gate_pipe[1], "g", 1) != 1) {
+        fail("release entry-rewrite gate pipe");
+        goto kill_child;
+    }
+    close_pipe(gate_pipe);
+
+    struct parsed_syscall snap;
+    if (step_to_syscall_entry(child, fd, SYS_read, 1, (unsigned long)pipe_a_rd,
+                              line, sizeof(line), &snap) != 0) {
+        goto kill_child;
+    }
+
+    /* Rewrite arg0 from pipe_a_rd to pipe_b_rd at the syscall-entry stop. */
+    struct arch_user_regs regs;
+    if (get_prstatus_regs(child, &regs) != 0) {
+        fail("PTRACE_GETREGSET at SYS_read entry");
+        goto kill_child;
+    }
+    regs_set_arg0(&regs, (unsigned long)pipe_b_rd);
+    if (set_prstatus_regs(child, &regs) != 0) {
+        fail("PTRACE_SETREGSET arg0 -> pipe_b at SYS_read entry");
+        goto kill_child;
+    }
+    if (read_syscall_snapshot_at0(fd, line, sizeof(line), &snap) != 0 ||
+        snap.is_running || snap.nr != SYS_read || snap.args[0] != (unsigned long)pipe_b_rd) {
+        printf("FAIL: entry arg0 rewrite not visible: line=%s want_fd=%d\n", line, pipe_b_rd);
+        goto kill_child;
+    }
+
+    /* Resume via PTRACE_CONT and confirm the first real block is on pipe_b_rd. */
+    if (ptrace(PTRACE_CONT, child, NULL, NULL) != 0) {
+        fail("PTRACE_CONT into rewritten SYS_read");
+        goto kill_child;
+    }
+    if (wait_until_blocked_read(fd, pipe_b_rd, (unsigned long)&got,
+                                0x51UL, 0x52UL, 0x53UL, line, sizeof(line), NULL) != 0) {
+        printf("FAIL: first block did not land on pipe_b (want_fd=%d last=%s)\n", pipe_b_rd, line);
+        goto kill_child;
+    }
+
+    /* Make pipe_a readable BEFORE interrupting: if kernel restart erroneously
+     * restores pre-edit saved_a0 (pipe_a_rd), the child will immediately read
+     * 'A' from pipe_a instead of staying blocked on pipe_b. */
+    if (write(pipe_a[1], "A", 1) != 1) {
+        fail("seed pipe_a sentinel byte");
+        goto kill_child;
+    }
+    close_pipe(pipe_a);
+
+    if (ptrace(PTRACE_INTERRUPT, child, NULL, NULL) != 0 ||
+        waitpid_bounded(child, &status, 0, TEST_WAIT_TIMEOUT_MS) != 0 ||
+        !WIFSTOPPED(status) || ((status >> 16) != TEST_PTRACE_EVENT_STOP)) {
+        printf("FAIL: PTRACE_INTERRUPT on rewritten blocked SYS_read failed (status=%#x errno=%d)\n",
+               status, errno);
+        goto kill_child;
+    }
+
+    /* Signal-free resume must restart SYS_read with the edited arg0 (pipe_b_rd). */
+    if (ptrace(PTRACE_CONT, child, NULL, NULL) != 0) {
+        fail("signal-free PTRACE_CONT after PTRACE_INTERRUPT");
+        goto kill_child;
+    }
+    if (wait_until_blocked_read(fd, pipe_b_rd, (unsigned long)&got,
+                                0x51UL, 0x52UL, 0x53UL, line, sizeof(line), NULL) != 0) {
+        printf("FAIL: restarted SYS_read did not remain blocked on pipe_b (want_fd=%d last=%s)\n",
+               pipe_b_rd, line);
+        goto kill_child;
+    }
+
+    /* Writing 'B' to pipe_b completes the restarted SYS_read and verifies the byte. */
+    if (write(pipe_b[1], "B", 1) != 1) {
+        fail("write 'B' to pipe_b");
+        goto kill_child;
+    }
+    close_pipe(pipe_b);
+
+    if (waitpid_bounded(child, &status, 0, TEST_WAIT_TIMEOUT_MS) != 0 ||
+        !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        printf("FAIL: entry-rewrite restart child exited unexpectedly (status=%#x)\n", status);
+        goto kill_child;
+    }
+
+    puts("PASS: entry SETREGSET arg0 rewrite survives PTRACE_INTERRUPT signal-free restart");
+    result = 0;
+    goto cleanup;
+
+kill_child:
+    kill_and_reap(child, &status);
+cleanup:
+    close_fd(&fd);
+    close_pipe(gate_pipe);
+    close_pipe(pipe_a);
+    close_pipe(pipe_b);
+    return result;
+}
+
+int run_ptrace_register_checks(void)
+{
+    if (check_ptrace_regset_consistency() != 0) {
+        return 1;
+    }
+    if (check_entry_rewrite_survives_interrupt_restart() != 0) {
+        return 1;
+    }
+    return 0;
 }

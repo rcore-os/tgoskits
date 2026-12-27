@@ -138,7 +138,9 @@ pub fn new_user_task(
 
             let saved_a0 = uctx.arg0();
             let saved_sysno = uctx.sysno();
-            let continuation_ip = uctx.ip();
+            let mut executed_a0 = saved_a0;
+            let mut executed_sysno = saved_sysno;
+            let mut executed_continuation_ip = uctx.ip();
             let is_syscall = matches!(reason, ReturnReason::Syscall);
             let mut trap_published = false;
             if !matches!(reason, ReturnReason::Interrupt) {
@@ -163,14 +165,19 @@ pub fn new_user_task(
                         enqueue_ptrace_syscall_resume_signal(thr, resume_signo);
                     }
 
-                    // The tracer may replace the syscall number and arguments
-                    // while the entry stop is active.
-                    let syscall_no = uctx.sysno();
-                    let syscall_arg0 = uctx.arg0();
-                    let address_space_replaced = syscall_no == Sysno::execve as usize
-                        || syscall_no == Sysno::execveat as usize;
+                    // The tracer may replace the syscall number, arguments, or
+                    // return PC while the entry stop is active. Capture the
+                    // actually-dispatched syscall metadata once before dispatch
+                    // so exit-stop metadata, restart eligibility, and
+                    // `SyscallRestartInfo` all observe the same registers.
+                    executed_sysno = uctx.sysno();
+                    executed_a0 = uctx.arg0();
+                    executed_continuation_ip = uctx.ip();
+                    let address_space_replaced = executed_sysno == Sysno::execve as usize
+                        || executed_sysno == Sysno::execveat as usize;
                     if ptrace_trace.is_some()
-                        && let Some(exit_code) = ptrace_exit_event_code(syscall_no, syscall_arg0)
+                        && let Some(exit_code) =
+                            ptrace_exit_event_code(executed_sysno, executed_a0)
                         && crate::syscall::ptrace_notify_exit(thr.tid(), exit_code)
                     {
                         let _ = ptrace_stop_current(thr, Signo::SIGTRAP, &mut uctx);
@@ -204,8 +211,8 @@ pub fn new_user_task(
                                 Signo::SIGTRAP,
                                 &mut uctx,
                                 super::PtraceSyscallPhase::Exit,
-                                syscall_no,
-                                syscall_arg0,
+                                executed_sysno,
+                                executed_a0,
                             );
                             enqueue_ptrace_syscall_resume_signal(thr, resume_signo.flatten());
                         }
@@ -234,12 +241,12 @@ pub fn new_user_task(
                 let restart = if is_syscall
                     && (uctx.retval() as isize) == eintr_code
                     && syscall_restart.is_allowed()
-                    && syscall_allows_signal_restart(saved_sysno)
+                    && syscall_allows_signal_restart(executed_sysno)
                 {
                     Some(SyscallRestartInfo {
-                        saved_a0,
-                        saved_sysno,
-                        continuation_ip,
+                        saved_a0: executed_a0,
+                        saved_sysno: executed_sysno,
+                        continuation_ip: executed_continuation_ip,
                         without_handler: syscall_restart.can_restart_without_handler(),
                     })
                 } else {

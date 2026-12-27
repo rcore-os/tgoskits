@@ -52,6 +52,11 @@ static inline void regs_set_sp(struct arch_user_regs *r, unsigned long v)
     r->rsp = (uint64_t)v;
 }
 
+static inline void regs_set_arg0(struct arch_user_regs *r, unsigned long v)
+{
+    r->rdi = (uint64_t)v;
+}
+
 static inline void regs_set_arg4(struct arch_user_regs *r, unsigned long v)
 {
     r->r8 = (uint64_t)v;
@@ -108,6 +113,11 @@ static inline int regs_check_entry_abi(const struct arch_user_regs *r)
 static inline void regs_set_sp(struct arch_user_regs *r, unsigned long v)
 {
     r->sp = (uint64_t)v;
+}
+
+static inline void regs_set_arg0(struct arch_user_regs *r, unsigned long v)
+{
+    r->regs[0] = (uint64_t)v;
 }
 
 static inline void regs_set_arg4(struct arch_user_regs *r, unsigned long v)
@@ -171,6 +181,11 @@ static inline void regs_set_sp(struct arch_user_regs *r, unsigned long v)
     r->sp = v;
 }
 
+static inline void regs_set_arg0(struct arch_user_regs *r, unsigned long v)
+{
+    r->a0 = v;
+}
+
 static inline void regs_set_arg4(struct arch_user_regs *r, unsigned long v)
 {
     r->a4 = v;
@@ -227,6 +242,12 @@ static inline int regs_check_entry_abi(const struct arch_user_regs *r)
 static inline void regs_set_sp(struct arch_user_regs *r, unsigned long v)
 {
     r->regs[3] = (uint64_t)v;
+}
+
+static inline void regs_set_arg0(struct arch_user_regs *r, unsigned long v)
+{
+    r->regs[4] = (uint64_t)v;
+    r->orig_a0 = (uint64_t)v;
 }
 
 static inline void regs_set_arg4(struct arch_user_regs *r, unsigned long v)
