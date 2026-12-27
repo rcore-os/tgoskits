@@ -479,16 +479,20 @@ fn builder(fs: Arc<SimpleFs>, observer: PidNamespaceRef) -> DirMaker {
     )
 }
 
-fn proc_sequence(
+fn proc_sequence<S: SeqFileOps>(
     fs: Arc<SimpleFs>,
-    source: impl SeqFileOps,
-) -> Arc<SpecialFsFile<ProcSequence>> {
-    SpecialFsFile::new_regular_with_perm(fs, ProcSequence(SeqObject::new(source)), mode(0o444))
+    source: S,
+) -> Arc<SpecialFsFile<ProcSequence<S>>> {
+    SpecialFsFile::new_regular_with_perm(
+        fs,
+        ProcSequence(SeqObject::from_ops(source)),
+        mode(0o444),
+    )
 }
 
-struct ProcSequence(SeqObject);
+struct ProcSequence<S: SeqFileOps>(SeqObject<S>);
 
-impl DirectRwFsFileOps for ProcSequence {
+impl<S: SeqFileOps> DirectRwFsFileOps for ProcSequence<S> {
     fn open(&self, access: OpenAccess) -> VfsResult<Option<Self>> {
         Ok(self.0.open(access)?.map(Self))
     }

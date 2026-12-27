@@ -23,11 +23,10 @@
 //!   authorized snapshot for the new security context.
 
 use alloc::{borrow::Cow, format, sync::Arc};
-use core::any::Any;
 
 use axfs_ng_vfs::{
     VfsError, VfsResult,
-    tree::{SeqFileOps, SeqObject, SeqRecord},
+    tree::{DirectRwFsFileOps, SeqErrorAction, SeqFileOps, SeqObject, SeqRecord},
 };
 use starry_signal::Signo;
 
@@ -37,8 +36,55 @@ use crate::task::{
     current_user_task, ptrace_authorize_context,
 };
 
+/// Creates the per-open-description sequential file backing
+/// `/proc/<pid>/syscall` and `/proc/<pid>/task/<tid>/syscall`.
+pub(super) fn proc_syscall_seq(task: WeakUserTaskRef) -> impl DirectRwFsFileOps {
+    SeqObject::from_ops(ProcSyscallOps { task })
+}
+
 struct ProcSyscallOps {
     task: WeakUserTaskRef,
+}
+
+impl SeqFileOps for ProcSyscallOps {
+    type Validation = PtraceTargetContext;
+
+    /// Captures a fresh authorized snapshot: locates the exact target under
+    /// `exec_lock`, authorizes `PTRACE_MODE_ATTACH_FSCREDS`, samples registers
+    /// with bounded stability retries, and binds the formatted record to the
+    /// verified [`PtraceTargetContext`].
+    fn read_record(&self) -> VfsResult<SeqRecord<PtraceTargetContext>> {
+        self.with_authorized_target(|current, target, ctx| {
+            let (trap, verified_ctx) = sample_stable_user_trap(current, target, ctx)?;
+            Ok(SeqRecord::with_validation(
+                format_user_trap(trap),
+                verified_ctx,
+            ))
+        })?
+    }
+
+    /// Re-verifies target liveness, current `PTRACE_MODE_ATTACH_FSCREDS`
+    /// authorization, and exact security-context stability against the
+    /// generation-time [`PtraceTargetContext`] bound to the cached record.
+    fn validate_record(&self, cached_ctx: &PtraceTargetContext) -> VfsResult<()> {
+        self.with_authorized_target(|_current, _target, current_ctx| {
+            if cached_ctx.same_security_context(&current_ctx) {
+                Ok(())
+            } else {
+                Err(VfsError::OperationNotPermitted)
+            }
+        })?
+    }
+
+    /// Keeps signal interruption and bounded sampling retries retryable while
+    /// invalidating cached records on authorization denial, target exit, or
+    /// security-context mismatch.
+    fn classify_error(&self, err: VfsError) -> SeqErrorAction {
+        match err {
+            VfsError::Interrupted | VfsError::WouldBlock => SeqErrorAction::Retry,
+            _ => SeqErrorAction::Invalidate,
+        }
+    }
 }
 
 impl ProcSyscallOps {
@@ -70,6 +116,31 @@ impl ProcSyscallOps {
     }
 }
 
+fn sample_stable_user_trap(
+    current: &UserTaskRef,
+    target: &UserTaskRef,
+    mut ctx: PtraceTargetContext,
+) -> VfsResult<(Option<UserTrapSnapshot>, PtraceTargetContext)> {
+    const MAX_STABLE_SAMPLE_ATTEMPTS: usize = 8;
+    for attempt in 0..MAX_STABLE_SAMPLE_ATTEMPTS {
+        let trap = target.sample_user_trap(current);
+        let after = PtraceTargetContext::capture(target);
+        if ctx.same_security_context(&after) {
+            return Ok((trap, ctx));
+        }
+        // Target credentials, dumpable, or exec image changed while sampling
+        // registers. Discard this sample and re-authorize against the newly
+        // observed state before retrying so a snapshot is never paired with a
+        // different security context.
+        if attempt + 1 == MAX_STABLE_SAMPLE_ATTEMPTS {
+            break;
+        }
+        ctx = ptrace_authorize_context(current, target, PtraceAccessMode::AttachFs)
+            .ok_or(VfsError::OperationNotPermitted)?;
+    }
+    Err(VfsError::WouldBlock)
+}
+
 fn format_user_trap(trap: Option<UserTrapSnapshot>) -> Cow<'static, [u8]> {
     match trap {
         Some(trap) => {
@@ -85,53 +156,4 @@ fn format_user_trap(trap: Option<UserTrapSnapshot>) -> Cow<'static, [u8]> {
         }
         None => Cow::Borrowed(b"running\n"),
     }
-}
-
-impl SeqFileOps for ProcSyscallOps {
-    fn read_all(&self) -> VfsResult<Cow<'static, [u8]>> {
-        self.read_record().map(SeqRecord::into_bytes)
-    }
-
-    fn read_record(&self) -> VfsResult<SeqRecord> {
-        const MAX_STABLE_SAMPLE_ATTEMPTS: usize = 8;
-        self.with_authorized_target(|current, target, mut ctx| {
-            for attempt in 0..MAX_STABLE_SAMPLE_ATTEMPTS {
-                let trap = target.sample_user_trap(current);
-                let after = PtraceTargetContext::capture(target);
-                if ctx.same_security_context(&after) {
-                    return Ok(SeqRecord::with_validation(format_user_trap(trap), ctx));
-                }
-                // Target credentials, dumpable, or exec image changed while
-                // sampling registers. Discard this sample and re-authorize
-                // against the newly observed state before retrying so a
-                // snapshot is never paired with a different security context.
-                if attempt + 1 == MAX_STABLE_SAMPLE_ATTEMPTS {
-                    break;
-                }
-                ctx = ptrace_authorize_context(current, target, PtraceAccessMode::AttachFs)
-                    .ok_or(VfsError::OperationNotPermitted)?;
-            }
-            Err(VfsError::WouldBlock)
-        })?
-    }
-
-    /// Re-verifies target liveness, current `PTRACE_MODE_ATTACH_FSCREDS`
-    /// authorization, and exact security-context stability against the
-    /// generation-time [`PtraceTargetContext`] bound to the cached record.
-    fn validate_record(&self, validation: &(dyn Any + Send + Sync)) -> VfsResult<()> {
-        let Some(cached_ctx) = validation.downcast_ref::<PtraceTargetContext>() else {
-            return Err(VfsError::OperationNotPermitted);
-        };
-        self.with_authorized_target(|_current, _target, current_ctx| {
-            if cached_ctx.same_security_context(&current_ctx) {
-                Ok(())
-            } else {
-                Err(VfsError::OperationNotPermitted)
-            }
-        })?
-    }
-}
-
-pub(super) fn proc_syscall_seq(task: WeakUserTaskRef) -> SeqObject {
-    SeqObject::new(ProcSyscallOps { task })
 }
