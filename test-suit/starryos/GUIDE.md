@@ -5,6 +5,8 @@
 
 测试设计统一遵循 [test-quality](../../.agents/skills/test-quality/SKILL.md)：优先复用或增强完整功能验证，错误输入的拒绝、状态保持和资源回收并入所属功能，不逐参数或 errno 拆测。本指南中的 case 选择、成功标记和 LTP 完成数量用于运行可信度，不因去重而削弱。
 
+四架构 QEMU 持续集成使用[预装测试镜像](../../container/README.md#13-starry-预装测试环境)。根文件系统、LTP、客户机软件包和固件由镜像提供，资源缺失时应修复镜像。项目 Rust 依赖由 Cargo 根据当前提交按需获取。
+
 ## 一次性外部 QEMU 运行
 
 需要运行已经准备好的独立 rootfs、但仍复用 Starry 构建、成功判定和覆盖率导出链路时，

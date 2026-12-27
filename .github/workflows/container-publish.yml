@@ -29,9 +29,37 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  publish:
+  plan:
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev'
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    outputs:
+      images: ${{ steps.plan.outputs.images }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          TARGET: ${{ inputs.target }}
+        run: python3 scripts/test/ci_images.py --target "$TARGET" >> "$GITHUB_OUTPUT"
+
+  base:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.images).missing, 'base')
     uses: ./.github/workflows/container-prepare.yml
     with:
-      target: ${{ inputs.target }}
+      names: '["base"]'
+      publish: true
+
+  derived:
+    needs: [plan, base]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' && needs.base.result != 'failure' &&
+      fromJSON(needs.plan.outputs.images).derived[0] != null
+    uses: ./.github/workflows/container-prepare.yml
+    with:
+      names: ${{ toJSON(fromJSON(needs.plan.outputs.images).derived) }}
+      base_ref: ${{ fromJSON(needs.plan.outputs.images).refs.base }}
       publish: true
