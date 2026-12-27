@@ -17,7 +17,11 @@ typedef unsigned int u32;
 typedef unsigned long long u64;
 
 #define SYS_FCNTL64 25
+#define SYS_STATFS64 43
+#define SYS_FSTATFS64 44
+#define SYS_OPENAT 56
 #define SYS_CLOSE 57
+#define SYS_LLSEEK 62
 #define SYS_WRITE 64
 #define SYS_PREADV 69
 #define SYS_PWRITEV 70
@@ -64,6 +68,11 @@ typedef unsigned long long u64;
 #define MFD_ALLOW_SEALING 2
 #define F_ADD_SEALS 1033
 #define F_SEAL_GROW 4
+
+#define AT_FDCWD (-100)
+#define O_RDONLY 0
+#define O_DIRECTORY 0x10000
+#define SEEK_SET 0
 
 #define PR_SET_NO_NEW_PRIVS 38
 #define SECCOMP_SET_MODE_FILTER 1
@@ -374,6 +383,63 @@ static void check_high_offset_vectors(void) {
     CHECK(sys1(SYS_CLOSE, fd) == 0);
 }
 
+struct abi_statfs64 {
+    u32 f_type;
+    u32 f_bsize;
+    u64 f_blocks;
+    u64 f_bfree;
+    u64 f_bavail;
+    u64 f_files;
+    u64 f_ffree;
+    u32 f_fsid[2];
+    u32 f_namelen;
+    u32 f_frsize;
+    u32 f_flags;
+    u32 f_spare[4];
+};
+
+_Static_assert(sizeof(struct abi_statfs64) == 88, "RV32 statfs64 ABI size");
+
+static void check_statfs64(void) {
+    struct abi_statfs64 buf;
+    struct abi_statfs64 fbuf;
+    const u32 words = sizeof(buf) / 4;
+    u32 *raw = (u32 *)&buf;
+
+    // Linux RV32 statfs64(path, size, buf) and fstatfs64(fd, size, buf) take
+    // the structure size in a1. A wrong size must return EINVAL before the
+    // path or fd is resolved and must not touch the output buffer.
+    for (u32 i = 0; i < words; i++) {
+        raw[i] = 0xA5A5A5A5u;
+    }
+    CHECK(sys3(SYS_STATFS64, (long)"/definitely-missing", 4, (long)&buf) == -22);
+    CHECK(sys3(SYS_STATFS64, (long)"/", sizeof(buf) + 4, (long)&buf) == -22);
+    CHECK(sys3(SYS_FSTATFS64, -1, sizeof(buf) + 4, (long)&buf) == -22);
+    for (u32 i = 0; i < words; i++) {
+        CHECK(raw[i] == 0xA5A5A5A5u);
+    }
+
+    CHECK(sys3(SYS_STATFS64, (long)"/", sizeof(buf), (long)&buf) == 0);
+    CHECK(buf.f_type != 0u);
+    CHECK(buf.f_bsize != 0u);
+
+    long fd = sys4(SYS_OPENAT, AT_FDCWD, (long)"/", O_RDONLY | O_DIRECTORY, 0);
+    CHECK(fd >= 0);
+    u32 *fraw = (u32 *)&fbuf;
+    for (u32 i = 0; i < words; i++) {
+        fraw[i] = 0xA5A5A5A5u;
+    }
+    CHECK(sys3(SYS_FSTATFS64, fd, sizeof(fbuf), (long)&fbuf) == 0);
+    CHECK(fbuf.f_type == buf.f_type);
+    CHECK(fbuf.f_bsize == buf.f_bsize);
+
+    // llseek error priority: an fd error wins over a null result pointer.
+    CHECK(sys5(SYS_LLSEEK, fd, 0, 0, 0, SEEK_SET) == -14);
+    CHECK(sys5(SYS_LLSEEK, -1, 0, 0, 0, SEEK_SET) == -9);
+    CHECK(sys5(SYS_LLSEEK, -1, 0, 0, (long)&buf, SEEK_SET) == -9);
+    CHECK(sys1(SYS_CLOSE, fd) == 0);
+}
+
 static void check_riscv_probes(void) {
     CHECK(sys3(SYS_RISCV_FLUSH_ICACHE, 0, 0, 0) == 0);
 
@@ -478,6 +544,7 @@ void __attribute__((noreturn)) _start(void) {
     CHECK(ds[9] == SHM_SIZE);
 
     check_high_offset_vectors();
+    check_statfs64();
     check_riscv_probes();
 
     // Numbers omitted from the RISC-V32 Linux syscall table return ENOSYS.

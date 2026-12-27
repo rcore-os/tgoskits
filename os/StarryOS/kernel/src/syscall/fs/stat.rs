@@ -406,6 +406,39 @@ pub fn sys_fstatfs(
     Ok(0)
 }
 
+/// Linux `statfs64(path, size, buf)` and `fstatfs64(fd, size, buf)` take the
+/// caller's structure size between the target and the output buffer. Reject
+/// any mismatch before touching the path or fd, matching Linux `do_statfs64`.
+#[cfg(target_pointer_width = "32")]
+fn check_statfs64_size(size: usize) -> crate::StarryResult<()> {
+    if size != size_of::<AbiStatFs>() {
+        return Err(StarryError::InvalidInput);
+    }
+    Ok(())
+}
+
+#[cfg(target_pointer_width = "32")]
+pub fn sys_statfs64(
+    current: &crate::task::UserTaskRef,
+    path: *const c_char,
+    size: usize,
+    buf: *mut AbiStatFs,
+) -> crate::StarryResult<isize> {
+    check_statfs64_size(size)?;
+    sys_statfs(current, path, buf)
+}
+
+#[cfg(target_pointer_width = "32")]
+pub fn sys_fstatfs64(
+    current: &crate::task::UserTaskRef,
+    fd: i32,
+    size: usize,
+    buf: *mut AbiStatFs,
+) -> crate::StarryResult<isize> {
+    check_statfs64_size(size)?;
+    sys_fstatfs(current, fd, buf)
+}
+
 fn write_stat(
     current: &crate::task::UserTaskRef,
     user: *mut AbiStat,

@@ -18,11 +18,11 @@ use ax_runtime::hal::cpu::user::UserContext;
 use starry_signal::{SeccompSignal, SignalInfo, Signo};
 use syscalls::Sysno;
 
+pub(crate) use self::abi::*;
 pub use self::{
     fs::*, io_mpx::*, ipc::*, mm::*, net::*, resources::*, signal::*, sync::*, sys::*, task::*,
     time::*,
 };
-pub(crate) use self::abi::*;
 use crate::{
     Errno, StarryError,
     task::{
@@ -477,7 +477,6 @@ pub fn handle_syscall(
             uctx.arg2() as _,
             uctx.arg3() as _,
         ),
-
 
         // fd ops
         #[cfg(target_arch = "x86_64")]
@@ -995,8 +994,9 @@ pub fn handle_syscall(
         #[cfg(not(target_pointer_width = "32"))]
         Sysno::timerfd_gettime => sys_timerfd_gettime(current, uctx.arg0() as _, uctx.arg1() as _),
         #[cfg(target_pointer_width = "32")]
-        Sysno::timerfd_gettime64 => sys_timerfd_gettime(current, uctx.arg0() as _, uctx.arg1() as _),
-
+        Sysno::timerfd_gettime64 => {
+            sys_timerfd_gettime(current, uctx.arg0() as _, uctx.arg1() as _)
+        }
 
         // pidfd
         Sysno::pidfd_open => sys_pidfd_open(current, uctx.arg0() as _, uctx.arg1() as _),
@@ -1072,12 +1072,22 @@ pub fn handle_syscall(
         #[cfg(not(target_pointer_width = "32"))]
         Sysno::statfs => sys_statfs(current, uctx.arg0() as _, uctx.arg1() as _),
         #[cfg(target_pointer_width = "32")]
-        Sysno::statfs64 => sys_statfs(current, uctx.arg0() as _, uctx.arg1() as _),
+        Sysno::statfs64 => sys_statfs64(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+        ),
 
         #[cfg(not(target_pointer_width = "32"))]
         Sysno::fstatfs => sys_fstatfs(current, uctx.arg0() as _, uctx.arg1() as _),
         #[cfg(target_pointer_width = "32")]
-        Sysno::fstatfs64 => sys_fstatfs(current, uctx.arg0() as _, uctx.arg1() as _),
+        Sysno::fstatfs64 => sys_fstatfs64(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+        ),
 
         Sysno::name_to_handle_at => sys_name_to_handle_at(
             current,
@@ -1904,15 +1914,13 @@ pub fn handle_syscall(
     debug!("Syscall {raw_sysno} return {result:?}");
     let restart = if matches!(&result, Err(StarryError::InterruptedNoRestart)) {
         SyscallRestart::Suppressed
-    } else if matches!(&result, Err(StarryError::Interrupted))
-        && {
-            #[cfg(not(target_pointer_width = "32"))]
-            let wait_family = matches!(sysno, Sysno::wait4 | Sysno::waitid);
-            #[cfg(target_pointer_width = "32")]
-            let wait_family = matches!(sysno, Sysno::waitid);
-            wait_family
-        }
-    {
+    } else if matches!(&result, Err(StarryError::Interrupted)) && {
+        #[cfg(not(target_pointer_width = "32"))]
+        let wait_family = matches!(sysno, Sysno::wait4 | Sysno::waitid);
+        #[cfg(target_pointer_width = "32")]
+        let wait_family = matches!(sysno, Sysno::waitid);
+        wait_family
+    } {
         // Linux do_wait() returns ERESTARTSYS. Other interrupted operations
         // may need restart-block state (for example a saved sleep deadline),
         // so do not infer the no-handler policy from EINTR alone.
