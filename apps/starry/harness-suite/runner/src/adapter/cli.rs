@@ -241,7 +241,14 @@ impl Adapter {
             .replace("{suite_bin_dir}", &self.suite_bin_dir.to_string_lossy())
             .replace("{workdir}", &self.workdir.to_string_lossy())
             .replace("{home}", &self.home.to_string_lossy())
+            .replace("{cli_dir}", &cli_dir())
     }
+}
+
+/// Directory holding the real harness CLIs; overridable so manifests stay
+/// machine-independent (`{cli_dir}/claude` instead of absolute host paths).
+fn cli_dir() -> String {
+    std::env::var("HARNESS_CLI_DIR").unwrap_or_else(|_| "/home/eightgod/harness-cli".into())
 }
 
 fn create_dir(path: &Path, what: &str) -> Result<(), String> {

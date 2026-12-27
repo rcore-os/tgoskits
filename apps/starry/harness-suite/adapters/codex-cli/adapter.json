@@ -5,7 +5,7 @@
   "protocol": "openai_responses",
   "launch": {
     "mode": "exec",
-    "cmd": ["/home/eightgod/harness-cli/codex", "exec", "--skip-git-repo-check", "{prompt}"],
+    "cmd": ["{cli_dir}/codex", "exec", "--skip-git-repo-check", "{prompt}"],
     "env": {
       "CODEX_HOME": "{home}/codex-home",
       "MOCK_KEY": "sk-mock"

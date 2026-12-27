@@ -5,7 +5,7 @@
   "protocol": "anthropic",
   "launch": {
     "mode": "exec",
-    "cmd": ["/home/eightgod/harness-cli/claude", "-p", "{prompt}", "--allowedTools", "Write Read Edit Bash"],
+    "cmd": ["{cli_dir}/claude", "-p", "{prompt}", "--allowedTools", "Write Read Edit Bash"],
     "env": {
       "ANTHROPIC_BASE_URL": "{mock_url}",
       "ANTHROPIC_API_KEY": "sk-mock",
