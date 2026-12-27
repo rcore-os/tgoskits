@@ -7,6 +7,8 @@ use ax_api::task as api;
 pub use ax_api::task::{AxCpuMask, RtPriority, SchedulePolicy};
 pub use multi::*;
 
+pub use crate::time::periodic::{PeriodicSleepError, PeriodicSleepOutcome, sleep_periodic};
+
 /// Changes the current thread's base priority without switching policies.
 ///
 /// For FIFO and RoundRobin, higher values in `1..=99` take precedence.
