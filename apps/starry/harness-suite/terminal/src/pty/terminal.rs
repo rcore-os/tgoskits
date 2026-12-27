@@ -32,6 +32,10 @@ impl QuerySummary {
     pub const fn has_kitty_keyboard(self) -> bool {
         (self.kinds_mask & QUERY_KIND_KITTY_KBD) != 0
     }
+
+    pub const fn has_cursor_position(self) -> bool {
+        (self.kinds_mask & QUERY_KIND_CPR) != 0
+    }
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]

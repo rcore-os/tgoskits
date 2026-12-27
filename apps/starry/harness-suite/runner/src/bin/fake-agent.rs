@@ -640,7 +640,7 @@ mod tests {
 /// killing the session, and `/exit` ending it cleanly.
 mod tui {
     use super::*;
-    use harness_suite::adapter::pty::ui as pty_ui;
+    use starry_harness_terminal::ui as pty_ui;
     use std::io::Read;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;

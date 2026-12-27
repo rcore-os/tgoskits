@@ -18,3 +18,4 @@ name = "fake-agent"
 path = "src/bin/fake-agent.rs"
 
 [dependencies]
+starry-harness-terminal = { path = "../terminal" }

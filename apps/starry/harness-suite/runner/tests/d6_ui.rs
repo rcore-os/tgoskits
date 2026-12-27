@@ -4,15 +4,13 @@
 
 use std::{path::Path, process::Command, time::Duration};
 
-use harness_suite::adapter::{
-    manifest::AgentManifest,
-    pty::{PtySession, has_exact_rule_width, slice_from_offset},
-};
+use harness_suite::adapter::manifest::AgentManifest;
 use harness_suite::core::{
     dimension::Status,
     runner::{RunOptions, run_agent},
 };
 use harness_suite::mock::json::Json;
+use starry_harness_terminal::{PtySession, has_exact_rule_width, slice_from_offset};
 
 fn fake_manifest() -> AgentManifest {
     let text = include_str!("../../adapters/fake/adapter.json");

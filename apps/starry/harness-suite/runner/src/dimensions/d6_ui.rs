@@ -9,11 +9,10 @@
 
 use std::time::Duration;
 
+use starry_harness_terminal::{PtySession, has_exact_rule_width, slice_from_offset};
+
 use crate::{
-    adapter::{
-        manifest::{AgentManifest, UiKind},
-        pty::{PtySession, has_exact_rule_width, slice_from_offset},
-    },
+    adapter::manifest::{AgentManifest, UiKind},
     core::{
         DimCtx,
         dimension::{DimResult, Dimension},
