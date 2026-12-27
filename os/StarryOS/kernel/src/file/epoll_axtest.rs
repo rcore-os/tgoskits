@@ -1830,8 +1830,7 @@ fn stale_ready_queue_walk_handles_many_dead_entries_for_test() -> bool {
 #[cfg(all(test, not(axtest)))]
 fn ready_queue_capacity_holds_every_recorded_interest_for_test() -> bool {
     let epoll = Epoll::new();
-    let targets: Vec<Arc<FlappingReadyFile>> =
-        (0..4).map(|_| FlappingReadyFile::new()).collect();
+    let targets: Vec<Arc<FlappingReadyFile>> = (0..4).map(|_| FlappingReadyFile::new()).collect();
     for (index, target) in targets.iter().enumerate() {
         let target_file: Arc<dyn FileLike> = target.clone();
         if epoll
@@ -2112,7 +2111,8 @@ impl FileLike for GatedReadyFile {
 impl Pollable for GatedReadyFile {
     fn poll(&self) -> IoEvents {
         let active = self.active_polls.fetch_add(1, Ordering::AcqRel) + 1;
-        self.max_concurrent_polls.fetch_max(active, Ordering::AcqRel);
+        self.max_concurrent_polls
+            .fetch_max(active, Ordering::AcqRel);
         self.gate.maybe_block();
         self.active_polls.fetch_sub(1, Ordering::AcqRel);
         if self.ready.load(Ordering::Acquire) {
@@ -2159,8 +2159,7 @@ impl CopyGate {
 
 #[cfg(all(test, not(axtest)))]
 fn dual_query_waits_for_inflight_candidate_for_test() -> bool {
-    use std::sync::mpsc;
-    use std::time::Duration;
+    use std::{sync::mpsc, time::Duration};
 
     let epoll = Arc::new(Epoll::new());
     let target = GatedReadyFile::new();
@@ -2201,8 +2200,7 @@ fn dual_query_waits_for_inflight_candidate_for_test() -> bool {
 
 #[cfg(all(test, not(axtest)))]
 fn query_waits_for_delivery_inflight_candidate_for_test() -> bool {
-    use std::sync::mpsc;
-    use std::time::Duration;
+    use std::{sync::mpsc, time::Duration};
 
     let epoll = Arc::new(Epoll::new());
     let target = GatedReadyFile::new();

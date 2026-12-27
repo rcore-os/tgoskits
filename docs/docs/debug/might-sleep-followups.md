@@ -30,7 +30,7 @@ Starry 用户内存访问和 page fault slow path。核心调度入口通过
 - `components/ax-task/src/runtime.rs`
 - `os/arceos/modules/axruntime/src/guard.rs`
 - `os/arceos/modules/axruntime/src/task.rs`
-- `os/arceos/modules/axsync/src/mutex.rs`
+- `components/ax-sync/src/mutex/mod.rs`
 - `os/arceos/modules/axhal/src/irq.rs`
 - `platforms/ax-plat/src/irq.rs`
 - `os/StarryOS/kernel/src/mm/access.rs`

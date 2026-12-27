@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "starry_test_rounds.h"
 #include "test_framework.h"
 
 #include <errno.h>
@@ -33,7 +34,7 @@
 
 #define NUM_WORKERS 2
 #define WAITERS_PER_ROUND 4
-#define ROUNDS_PER_MODE 32
+#define ROUNDS_PER_MODE STARRY_TEST_ROUNDS(8, 32)
 #define MAX_BURST_TICKS 64U
 #define WATCHDOG_MS 5000LL
 #define CLEANUP_REAP_MS 500LL

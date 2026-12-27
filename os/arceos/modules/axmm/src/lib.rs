@@ -198,7 +198,7 @@ pub fn init_memory_management() {
 
     let kernel_aspace = new_kernel_aspace().expect("failed to initialize kernel address space");
     debug!("kernel address space init OK: {kernel_aspace:#x?}");
-    KERNEL_ASPACE.init_once(RawSpinLock::new(kernel_aspace));
+    KERNEL_ASPACE.init_once(RawSpinLock::new_initialized(kernel_aspace));
     // SAFETY: before scheduler startup, the new kernel address space retains
     // the boot mappings needed by the primary CPU, including its stack.
     unsafe { install_kernel_page_table() };

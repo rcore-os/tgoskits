@@ -403,7 +403,7 @@ impl AsyncSchedule {
             .map_err(HostError::from)?;
         frame_list.write_with_cpu(1024, |entries| entries.fill(EHCI_LINK_TERMINATE));
         Ok(Self {
-            inner: Arc::new(RawSpinLock::new(AsyncScheduleInner {
+            inner: Arc::new(RawSpinLock::new_initialized(AsyncScheduleInner {
                 head,
                 active_qhs: BTreeMap::new(),
             })),
@@ -413,7 +413,7 @@ impl AsyncSchedule {
                 in_progress: AtomicBool::new(false),
                 waker: AtomicWaker::new(),
             }),
-            periodic: Arc::new(RawSpinLock::new(PeriodicScheduleInner {
+            periodic: Arc::new(RawSpinLock::new_initialized(PeriodicScheduleInner {
                 frame_list,
                 active_qhs: BTreeMap::new(),
             })),

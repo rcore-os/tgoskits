@@ -78,7 +78,7 @@ impl<B: BlockBackend, T: GuestMemoryAccessor + Clone> VirtioMmioBlockDevice<B, T
         Ok(Self {
             state,
             core: VirtioBlockRequestCore::new(block_backend, block_config),
-            pending_head: Mutex::new(None),
+            pending_head: Mutex::new_initialized(None),
             accessor,
         })
     }

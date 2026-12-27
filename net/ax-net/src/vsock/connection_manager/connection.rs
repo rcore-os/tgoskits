@@ -73,7 +73,7 @@ impl Connection {
         let rb = HeapRb::<u8>::new(VSOCK_RX_BUFFER_SIZE);
         let (rx_producer, rx_consumer) = rb.split();
         Arc::new(Self {
-            state: Mutex::new(ConnectionData {
+            state: Mutex::new_initialized(ConnectionData {
                 state,
                 local_addr,
                 peer_addr,

@@ -45,7 +45,7 @@ impl MembershipState {
 static STATE: LazyInit<RawSpinLock<MembershipState>> = LazyInit::new();
 
 pub(crate) fn init() {
-    STATE.init_once(RawSpinLock::new(MembershipState {
+    STATE.init_once(RawSpinLock::new_initialized(MembershipState {
         pending_tasks: BTreeMap::new(),
         tasks: BTreeMap::new(),
     }));

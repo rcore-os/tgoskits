@@ -275,7 +275,7 @@ fn probe_plic(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
             domain,
             context_by_cpu: contexts.clone(),
             sources: ndev,
-            states: RawSpinLock::new(vec![PlicSourceState::default(); ndev + 1]),
+            states: RawSpinLock::new_initialized(vec![PlicSourceState::default(); ndev + 1]),
         };
         PLIC_HANDLER.init(handler);
         let handler = &*PLIC_HANDLER;
