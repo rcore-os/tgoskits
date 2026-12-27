@@ -24,18 +24,28 @@ use riscv::{
 pub use crate::uspace_common::{ExceptionKind, ExceptionSyndrome, ReturnReason};
 use crate::{arch::current::context::TrapFrame, registers::GeneralRegisters, trap::PageFaultFlags};
 
+#[cfg(feature = "riscv-vector")]
+mod vector;
+
 /// Context to enter user space.
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
-pub struct UserContext(TrapFrame);
+pub struct UserContext(
+    TrapFrame,
+    #[cfg(feature = "riscv-vector")] vector::UserVector,
+);
 
 // SAFETY: `TrapFrame` is a contiguous C-layout register image containing only
-// integer-backed register values and has no padding.
+// integer-backed register values. The optional vector tail is also all words
+// with no padding, as checked below.
 unsafe impl bytemuck::NoUninit for UserContext {}
 
 const _: () = {
     assert!(size_of::<TrapFrame>() == 34 * size_of::<usize>());
+    #[cfg(not(feature = "riscv-vector"))]
     assert!(size_of::<UserContext>() == size_of::<TrapFrame>());
+    #[cfg(feature = "riscv-vector")]
+    assert!(size_of::<UserContext>() == size_of::<TrapFrame>() + 544);
 };
 
 impl UserContext {
@@ -63,15 +73,28 @@ impl UserContext {
             );
         }
 
-        Self(TrapFrame {
-            regs: GeneralRegisters {
-                a0: arg0,
-                sp: ustack_top.as_usize(),
-                ..Default::default()
+        Self(
+            TrapFrame {
+                regs: GeneralRegisters {
+                    a0: arg0,
+                    sp: ustack_top.as_usize(),
+                    ..Default::default()
+                },
+                sepc: entry,
+                sstatus,
             },
-            sepc: entry,
-            sstatus,
-        })
+            #[cfg(feature = "riscv-vector")]
+            vector::UserVector::RESET,
+        )
+    }
+
+    /// Restore only user-owned vector data from a signal frame. In particular,
+    /// the trap status and the decision to enable VS remain kernel-owned.
+    pub fn restore_signal_vector(&mut self, _saved: &Self) {
+        #[cfg(feature = "riscv-vector")]
+        {
+            self.1 = _saved.1;
+        }
     }
 
     /// Normalizes a cloned user context so it can safely return to user mode.
@@ -142,7 +165,15 @@ impl UserContext {
             self.has_interruptible_user_return_mode(),
             "raw user entry requires an interruptible user-mode register image"
         );
+        #[cfg(feature = "riscv-vector")]
+        // SAFETY: IRQs remain disabled on this hart through the matching save.
+        let vector_active = unsafe { self.1.restore(&mut self.0.sstatus) };
         unsafe { enter_user(self) };
+        #[cfg(feature = "riscv-vector")]
+        if vector_active {
+            // SAFETY: No IRQ dispatch or migration has occurred since restore.
+            unsafe { self.1.save() };
+        }
 
         let scause = scause::read();
         let ret = if let Ok(cause) = scause.cause().try_into::<I, E>() {

@@ -220,7 +220,7 @@ pub(crate) fn run_loader_check(
     command.exec()
 }
 
-fn run_loader_build(
+pub(crate) fn run_loader_build(
     workspace_root: &Path,
     target_dir: &Path,
     target: &str,

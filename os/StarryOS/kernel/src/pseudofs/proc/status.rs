@@ -156,8 +156,8 @@ fn render_task_status_fields(status: &TaskStatusFields<'_>) -> String {
         let observer = status.observer.lock_irqsave();
         (observer.uid_map_snapshot(), observer.gid_map_snapshot())
     };
-    let uid = |value| uid_map.project_kernel(value).unwrap_or(65534);
-    let gid = |value| gid_map.project_kernel(value).unwrap_or(65534);
+    let uid = |value| uid_map.project_kernel(value).unwrap_or(crate::namespace::UserNamespace::OVERFLOW_UID);
+    let gid = |value| gid_map.project_kernel(value).unwrap_or(crate::namespace::UserNamespace::OVERFLOW_GID);
     let groups = SupplementaryGroups { groups: &base.cred.groups, map: &gid_map };
     // NOTE: `Threads:\t<n>` is REQUIRED by psutil. `Process.num_threads()`
     // does `int(re.compile(br'Threads:\t(\d+)').findall(data)[0])`, which
@@ -226,7 +226,9 @@ impl core::fmt::Display for SupplementaryGroups<'_> {
             write!(
                 formatter,
                 "{}",
-                self.map.project_kernel(*group).unwrap_or(65534)
+                self.map
+                    .project_kernel(*group)
+                    .unwrap_or(crate::namespace::UserNamespace::OVERFLOW_GID)
             )?;
         }
         Ok(())

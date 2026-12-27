@@ -376,8 +376,12 @@ fn recv_impl(
                         let user_ns = credentials.user_namespace().lock_irqsave();
                         ucred {
                             pid: 0,
-                            uid: user_ns.project_kernel_uid(0).unwrap_or(65534),
-                            gid: user_ns.project_kernel_gid(0).unwrap_or(65534),
+                            uid: user_ns
+                                .project_kernel_uid(0)
+                                .unwrap_or(crate::namespace::UserNamespace::OVERFLOW_UID),
+                            gid: user_ns
+                                .project_kernel_gid(0)
+                                .unwrap_or(crate::namespace::UserNamespace::OVERFLOW_GID),
                         }
                     },
                     |credentials| {

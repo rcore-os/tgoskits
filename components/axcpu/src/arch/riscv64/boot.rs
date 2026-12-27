@@ -12,6 +12,8 @@ pub fn init_trap() {
         riscv::register::sstatus::set_sum();
         crate::asm::write_trap_vector_base(trap_vector_base as *const () as usize);
     }
+    #[cfg(feature = "riscv-zicboz")]
+    super::capability::enable_user_cbo_zero();
 }
 
 /// Returns the current running address of the supervisor boot vector.

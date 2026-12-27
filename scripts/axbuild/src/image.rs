@@ -18,9 +18,14 @@ use crate::{
 };
 
 pub mod config;
+mod initramfs;
+mod input;
+mod live;
+mod recipe;
 pub mod registry;
 pub mod spec;
 pub mod storage;
+mod ubuntu;
 
 use config::ImageConfig;
 use spec::ImageSpecRef;
@@ -62,20 +67,51 @@ impl ConfigOverrides {
 }
 
 #[derive(Subcommand)]
+pub enum RegistryCommand {
+    /// List published images.
+    Ls(ArgsLs),
+    /// Download and verify a registry archive.
+    Pull(ArgsPull),
+}
+
+#[derive(Subcommand)]
+pub enum RootfsCommand {
+    /// Build an Ubuntu Desktop memory root from a Live ISO or dedicated disk.
+    Build(ubuntu::RootfsArgs),
+    /// Grow an ext filesystem image.
+    Resize(ArgsResize),
+    /// Pack a directory as newc, optionally compressed with gzip.
+    Pack(ArgsPackInitramfs),
+}
+
+#[derive(Subcommand)]
 pub enum Command {
     /// Normalize external artwork into an early newc member.
     PackBootAssets(assets::Pack),
     /// Prefix a root archive without decompressing it.
     ComposeInitramfs(assets::Compose),
+    /// Browse and download published images.
+    #[command(subcommand)]
+    Registry(RegistryCommand),
+    /// Build, resize or pack a filesystem.
+    #[command(subcommand)]
+    Rootfs(RootfsCommand),
+    /// List and build StarryOS images.
+    #[command(subcommand)]
+    Starry(live::StarryCommand),
     /// List available images from rcore-os/tgosimages registry.
+    #[command(hide = true)]
     Ls(ArgsLs),
     /// Pull an image and verify its sha256 checksum.
+    #[command(hide = true)]
     Pull(ArgsPull),
     /// Resize an ext rootfs image, optionally copying it first.
+    #[command(hide = true)]
     Resize(ArgsResize),
     /// Print and optionally verify the sha256 of a local image.
     Check(ArgsCheck),
     /// Build a reproducible host newc archive from a directory.
+    #[command(hide = true)]
     PackInitramfs(ArgsPackInitramfs),
 }
 
@@ -143,10 +179,12 @@ pub(crate) async fn run(args: ImageArgs) -> anyhow::Result<()> {
 async fn execute(args: ImageArgs) -> anyhow::Result<()> {
     let app = AppContext::new()?;
     match args.command {
-        Command::Ls(ls) => {
+        Command::Starry(command) => live::starry(app, &args.overrides, command).await,
+        Command::Rootfs(RootfsCommand::Build(build)) => ubuntu::rootfs(&app, build),
+        Command::Registry(RegistryCommand::Ls(ls)) | Command::Ls(ls) => {
             list_images(app.workspace_root(), app.target_dir(), &args.overrides, ls).await
         }
-        Command::Pull(pull) => {
+        Command::Registry(RegistryCommand::Pull(pull)) | Command::Pull(pull) => {
             pull_image(
                 app.workspace_root(),
                 app.target_dir(),
@@ -155,7 +193,9 @@ async fn execute(args: ImageArgs) -> anyhow::Result<()> {
             )
             .await
         }
-        Command::Resize(resize) => resize_image(resize),
+        Command::Rootfs(RootfsCommand::Resize(resize)) | Command::Resize(resize) => {
+            resize_image(resize)
+        }
         Command::Check(check) => {
             let path = to_absolute_path(&check.image)?;
             let ok = check_image(&path, check.sha256.as_deref())?;
@@ -165,10 +205,47 @@ async fn execute(args: ImageArgs) -> anyhow::Result<()> {
                 anyhow::bail!("checksum mismatch for {}", path.display())
             }
         }
-        Command::PackInitramfs(pack) => pack_initramfs(pack),
         Command::PackBootAssets(pack) => pack.execute(),
         Command::ComposeInitramfs(compose) => compose.execute(),
+        Command::Rootfs(RootfsCommand::Pack(pack)) | Command::PackInitramfs(pack) => {
+            pack_initramfs(pack)
+        }
     }
+}
+
+fn copy_root(source: &Path, dest: &Path) -> anyhow::Result<()> {
+    let meta = source
+        .symlink_metadata()
+        .with_context(|| format!("cannot open {}", source.display()))?;
+    ensure!(
+        meta.is_file() && (1..=1 << 30).contains(&meta.len()),
+        "expected a regular initramfs of 1 byte to 1 GiB"
+    );
+    println!("using initramfs {}", source.display());
+    fs::copy(source, dest)?;
+    Ok(())
+}
+
+fn staging_dir(output: &Path) -> anyhow::Result<tempfile::TempDir> {
+    let absolute = to_absolute_path(output)?;
+    ensure!(
+        absolute.symlink_metadata().is_err(),
+        "output already exists: {}",
+        output.display()
+    );
+    let parent = absolute.parent().context("missing output directory")?;
+    fs::create_dir_all(parent)?;
+    Ok(tempfile::tempdir_in(parent)?)
+}
+
+fn publish(staged: &Path, output: &Path) -> anyhow::Result<()> {
+    let digest = file_sha256(staged)?;
+    let size = staged.metadata()?.len();
+    // Link only the finished file, atomically failing if another builder won.
+    fs::hard_link(staged, output)
+        .with_context(|| format!("cannot publish {}", output.display()))?;
+    println!("{} ({size} bytes) sha256={digest}", output.display());
+    Ok(())
 }
 
 fn pack_initramfs(args: ArgsPackInitramfs) -> anyhow::Result<()> {

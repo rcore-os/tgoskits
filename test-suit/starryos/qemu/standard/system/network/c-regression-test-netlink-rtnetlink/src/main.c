@@ -86,6 +86,11 @@ struct rtattr_inl {
 #define NLMSG_DONE    3
 #define RTM_GETLINK   18
 #define RTM_NEWADDR   20
+#define RTM_DELADDR   21
+#define NLM_F_ACK 4
+#define NLM_F_EXCL 0x200
+#define NLM_F_CREATE 0x400
+#define IFA_LOCAL 2
 #define RTM_GETADDR   22
 #define RTM_NEWLINK   16
 #define RTM_NEWROUTE  24
@@ -522,6 +527,58 @@ static void check_route_socket(int fd, int index, int visible) {
     check_getroute_dump(fd, &route);
 }
 
+static int route_ack(int fd, const struct nlmsghdr_inl *request) {
+    struct {
+        struct nlmsghdr_inl header;
+        int error;
+    } reply;
+    struct pollfd ready = {.fd = fd, .events = POLLIN};
+    if (send(fd, request, request->nlmsg_len, 0) != request->nlmsg_len ||
+        poll(&ready, 1, 2000) != 1 ||
+        recv(fd, &reply, sizeof(reply), MSG_DONTWAIT) != sizeof(reply) ||
+        reply.header.nlmsg_type != NLMSG_ERROR || reply.header.nlmsg_seq != request->nlmsg_seq)
+        return -EPROTO;
+    return reply.error;
+}
+
+static void check_private_loopback(int parent, int ip, int route) {
+    struct ifreq lo = {.ifr_name = "lo"};
+    CHECK_RET(ioctl(ip, SIOCGIFINDEX, &lo), 0, "find private loopback");
+    int index = lo.ifr_ifindex;
+    CHECK_RET(ioctl(ip, SIOCGIFFLAGS, &lo), 0, "read initial loopback flags");
+    CHECK(!(lo.ifr_flags & IFF_UP), "private loopback starts down");
+    CHECK_RET(dump_has_interface(route, RTM_GETADDR, index), 0, "private loopback starts empty");
+    struct {
+        struct nlmsghdr_inl nh;
+        unsigned char family, prefix, flags, scope;
+        unsigned int index;
+        struct rtattr_inl attr;
+        unsigned char local[4];
+    } addr = {
+        .nh = {sizeof(addr), RTM_NEWADDR, NLMSG_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL, 81, 0},
+        .family = AF_INET, .prefix = 8, .scope = 254, .index = index,
+        .attr = {8, IFA_LOCAL}, .local = {127, 0, 0, 1},
+    };
+    CHECK_RET(route_ack(route, &addr.nh), 0, "assign private loopback address");
+    CHECK_RET(route_ack(route, &addr.nh), -EEXIST, "exclusive duplicate address");
+    CHECK_RET(dump_has_interface(route, RTM_GETADDR, index), 1, "dump assigned address");
+    struct {
+        struct nlmsghdr_inl nh;
+        struct ifinfomsg_inl info;
+    } link = {
+        .nh = {sizeof(link), RTM_NEWLINK, NLMSG_REQUEST | NLM_F_ACK, 82, 0},
+        .info = {.ifi_index = index, .ifi_flags = IFF_UP, .ifi_change = IFF_UP},
+    };
+    CHECK_RET(route_ack(route, &link.nh), 0, "bring up private loopback");
+    CHECK_RET(ioctl(ip, SIOCGIFFLAGS, &lo), 0, "query updated flags");
+    CHECK(lo.ifr_flags & IFF_UP, "private loopback is up");
+    addr.nh.nlmsg_type = RTM_DELADDR;
+    addr.nh.nlmsg_flags = NLMSG_REQUEST | NLM_F_ACK;
+    CHECK_RET(route_ack(route, &addr.nh), 0, "remove private address");
+    CHECK_ERR(ioctl(ip, SIOCGIFADDR, &lo), EADDRNOTAVAIL, "private address removed");
+    CHECK_RET(ioctl(parent, SIOCGIFADDR, &lo), 0, "parent retains loopback address");
+}
+
 static void check_socket_namespace(int channel) {
     int old_ip = socket(AF_INET, SOCK_DGRAM, 0);
     int old_route = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
@@ -546,7 +603,9 @@ static void check_socket_namespace(int channel) {
     CHECK_ERR(ioctl(new_ip, SIOCGIFINDEX, &ifr), ENODEV, "new IP socket hides interface");
     CHECK_ERR(ioctl(new_ip, SIOCGIFADDR, &ifr), ENODEV, "new IP socket hides address");
     check_route_socket(old_route, index, 1);
-    check_route_socket(socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE), index, 0);
+    int route = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    check_route_socket(route, index, 0);
+    check_private_loopback(old_ip, new_ip, route);
     check_route_socket(transfer_fd(channel, -1), index, 1);
 }
 

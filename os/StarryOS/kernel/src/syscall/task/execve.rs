@@ -12,7 +12,7 @@ use core::{
 use ax_runtime::hal::cpu::user::UserContext;
 use axfs_ng_vfs::Location;
 use kernel_elf_parser::AuxType;
-use linux_raw_sys::general::{AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW};
+use linux_raw_sys::general::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW};
 use starry_signal::{SignalInfo, Signo};
 use starry_vm::VmError;
 
@@ -135,7 +135,7 @@ pub fn sys_execve(
     let cred = current.as_thread().cred();
     let loc =
         crate::file::current_fs_snapshot().resolve_checked(&path, |dir| cred.check_search(dir))?;
-    do_execve(current, uctx, loc, path, argv, envp)
+    do_execve(current, uctx, loc, path, None, argv, envp)
 }
 
 /// execveat(2) — like execve, but the program is identified by `dirfd` plus
@@ -156,21 +156,14 @@ pub fn sys_execveat(
 
     let path = vm_load_string(current, path)?;
 
-    // Resolve dirfd + path to the `Location` the loader reads from. A regular
-    // file yields its filesystem path as the display name; an anonymous memfd
-    // has no path but wraps a tmpfs-backed `Location` we can still load — this
-    // is systemd's `execveat(memfd, "", AT_EMPTY_PATH)` path. Other anonymous
-    // fds (sockets, eventfd, …) are not executable.
+    // Keep anonymous file display names separate from the invocation path.
     let (loc, disp_path) = match resolve_at(
         dirfd,
         Some(path.as_str()),
         flags,
         &current.as_thread().cred(),
     )? {
-        ResolveAtResult::File(loc) => {
-            let disp = loc.absolute_path().map(|p| p.to_string()).unwrap_or(path);
-            (loc, disp)
-        }
+        ResolveAtResult::File(loc) => (loc, None),
         ResolveAtResult::Other(f) => {
             let memfd = f.downcast_ref::<Memfd>().ok_or_else(|| {
                 warn!("sys_execveat: exec from non-memfd anonymous fd is not supported");
@@ -178,23 +171,30 @@ pub fn sys_execveat(
             })?;
             let loc = memfd.inner().inner().location().clone();
             let disp = format!("/memfd:{} (deleted)", memfd.name());
-            (loc, disp)
+            (loc, Some(disp))
         }
     };
 
-    do_execve(current, uctx, loc, disp_path, argv, envp)
+    let path = if dirfd == AT_FDCWD || path.starts_with('/') {
+        path
+    } else if path.is_empty() {
+        format!("/dev/fd/{dirfd}")
+    } else {
+        format!("/dev/fd/{dirfd}/{path}")
+    };
+    do_execve(current, uctx, loc, path, disp_path, argv, envp)
 }
 
 /// Shared execve core (Linux's `do_execveat_common` equivalent): both
 /// `sys_execve` and `sys_execveat` resolve the program to a `Location`, then
 /// funnel it plus the raw `argv` / `envp` user pointers here to be loaded once.
-/// `path` is the display name (used for argv0-independent `comm`/`exe_path` and
-/// the loader's shebang handling), not re-resolved against the FS.
+/// `path` is the invocation name for AT_EXECFN and shebang handling.
 pub(crate) fn do_execve(
     current: &crate::task::UserTaskRef,
     uctx: &mut UserContext,
     loc: Location,
     path: String,
+    display_name: Option<String>,
     argv: *const *const c_char,
     envp: *const *const c_char,
 ) -> StarryResult<isize> {
@@ -259,7 +259,7 @@ pub(crate) fn do_execve(
     let new_exe_path = loc
         .absolute_path()
         .map(|p| p.to_string())
-        .unwrap_or_else(|_| path.clone());
+        .unwrap_or_else(|_| display_name.unwrap_or_else(|| path.clone()));
 
     // Build the new address space entirely before committing.
     // Loading into a fresh aspace (rather than clearing the existing one)

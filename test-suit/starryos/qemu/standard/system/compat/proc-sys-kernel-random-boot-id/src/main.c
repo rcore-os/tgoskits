@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #define BOOT_ID_PATH "/proc/sys/kernel/random/boot_id"
+#define UUID_PATH "/proc/sys/kernel/random/uuid"
 #define BOOT_ID_LENGTH 37
 
 static int passed;
@@ -114,6 +115,9 @@ int main(void)
          * parent directory, so open(2) must fail with ENOENT.
          */
         expect_true(errno == ENOENT, "boot ID omitted without trusted entropy (ENOENT)");
+        second_fd = open(UUID_PATH, O_RDONLY | O_CLOEXEC);
+        expect_true(second_fd < 0 && errno == ENOENT, "UUID omitted without trusted entropy");
+        if (second_fd >= 0) close(second_fd);
 #endif
         goto out;
     }
@@ -162,6 +166,23 @@ int main(void)
     }
 
     close(fd);
+
+    fd = open(UUID_PATH, O_RDONLY | O_CLOEXEC);
+    expect_true(fd >= 0, "open random UUID proc file");
+    if (fd >= 0) {
+        expect_true(fstat(fd, &metadata) == 0 && S_ISREG(metadata.st_mode) &&
+                        (metadata.st_mode & 0777) == 0444,
+                    "random UUID is read-only");
+        expect_true(read_boot_id(fd, boot_id) == BOOT_ID_LENGTH &&
+                        has_canonical_boot_id_format(boot_id) &&
+                        read(fd, &extra, 1) == 0 &&
+                        lseek(fd, 0, SEEK_SET) == 0 &&
+                        read_boot_id(fd, repeated_boot_id) == BOOT_ID_LENGTH &&
+                        has_canonical_boot_id_format(repeated_boot_id) &&
+                        memcmp(boot_id, repeated_boot_id, BOOT_ID_LENGTH) != 0,
+                    "random UUID changes on reread unlike the boot ID");
+        close(fd);
+    }
 
 out:
     printf("=== Results: %d passed, %d failed ===\n", passed, failed);

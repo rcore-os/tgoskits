@@ -208,7 +208,7 @@ fn project_uid(current: &crate::task::UserTaskRef, id: u32) -> u32 {
         .user_namespace()
         .lock_irqsave()
         .project_kernel_uid(id)
-        .unwrap_or(65534)
+        .unwrap_or(crate::namespace::UserNamespace::OVERFLOW_UID)
 }
 
 fn project_gid(current: &crate::task::UserTaskRef, id: u32) -> u32 {
@@ -217,7 +217,7 @@ fn project_gid(current: &crate::task::UserTaskRef, id: u32) -> u32 {
         .user_namespace()
         .lock_irqsave()
         .project_kernel_gid(id)
-        .unwrap_or(65534)
+        .unwrap_or(crate::namespace::UserNamespace::OVERFLOW_GID)
 }
 
 fn resolve_uid(current: &crate::task::UserTaskRef, id: u32) -> crate::StarryResult<u32> {

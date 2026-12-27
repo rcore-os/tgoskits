@@ -79,6 +79,10 @@ pub struct UserNamespace {
 }
 
 impl UserNamespace {
+    /// IDs reported to userspace when the namespace has no mapping.
+    pub(crate) const OVERFLOW_UID: u32 = 65_534;
+    pub(crate) const OVERFLOW_GID: u32 = 65_534;
+
     pub fn new_root() -> Self {
         Self {
             id: NEXT_USER_NS_ID.fetch_add(1, Ordering::Relaxed),

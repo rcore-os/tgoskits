@@ -1,0 +1,49 @@
+# Paths are relative to the workspace. Each kernel must target its table's architecture.
+[targets.x86_64]
+boot = "direct-efi"
+kernel = "apps/starry/ubuntu-desktop/build-x86_64-unknown-none.toml"
+efi = "BOOTX64.EFI"
+pe_machine = 0x8664
+elf_machine = 62
+busybox = "initramfs-x86_64-busybox.cpio.gz"
+
+[targets.aarch64]
+boot = "direct-efi"
+kernel = "apps/starry/ubuntu-desktop/build-aarch64-unknown-none-softfloat.toml"
+efi = "BOOTAA64.EFI"
+pe_machine = 0xaa64
+elf_machine = 183
+busybox = "initramfs-aarch64-busybox.cpio.gz"
+
+[targets.riscv64]
+boot = "axloader"
+kernel = "scripts/images/kernels/riscv64.toml"
+efi = "BOOTRISCV64.EFI"
+pe_machine = 0x5064
+elf_machine = 243
+busybox = "initramfs-riscv64-busybox.cpio.gz"
+
+[targets.loongarch64]
+boot = "direct-efi"
+kernel = "scripts/images/kernels/loongarch64.toml"
+efi = "BOOTLOONGARCH64.EFI"
+pe_machine = 0x6264
+elf_machine = 258
+busybox = "initramfs-loongarch64-busybox.cpio.gz"
+
+[ubuntu]
+variant = "desktop"
+version = "26.04"
+installer_arch = "x86_64"
+
+[ubuntu.media.x86_64]
+url = "https://releases.ubuntu.com/26.04/ubuntu-26.04.1-desktop-amd64.iso"
+sha256 = "601e30fbf5d97759367c632e2c33630665039b7e2158fd068403da3ccf1bda1f"
+
+[ubuntu.media.aarch64]
+url = "https://cdimage.ubuntu.com/releases/26.04/release/ubuntu-26.04.1-desktop-arm64.iso"
+sha256 = "c54d196489d3c867975fb3bbb72ca52ec2e137456e305481f81096304e4d2517"
+
+[ubuntu.media.riscv64]
+url = "https://cdimage.ubuntu.com/releases/26.04/release/ubuntu-26.04.1-desktop-riscv64.iso"
+sha256 = "a7110f6c5e77e6f9d2dd1504a71c43d92c859fcee842bd0d51ca790e8afb5f21"

@@ -37,9 +37,10 @@ use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
 use linux_raw_sys::{
     general::{CAP_NET_ADMIN, O_RDWR, S_IFSOCK, SOCKFS_MAGIC},
-    net::AF_NETLINK,
+    net::{AF_NETLINK, net_device_flags::IFF_UP},
     netlink::{
-        NETLINK_GENERIC, NETLINK_KOBJECT_UEVENT, NETLINK_ROUTE, rtnetlink_groups, sockaddr_nl,
+        IFA_F_PERMANENT, IFA_FLAGS, NETLINK_GENERIC, NETLINK_KOBJECT_UEVENT, NETLINK_ROUTE,
+        rtnetlink_groups, sockaddr_nl,
     },
 };
 
@@ -585,7 +586,7 @@ impl NetlinkSocket {
         let mut response = Vec::new();
         match header.ty {
             RTM_GETLINK => {
-                let filter = parse_link_filter(request);
+                let filter = parse_link_filter(&request[size_of::<NlMsgHdr>()..message_len]);
                 let mut matched = false;
                 for link in link_infos(&self.network) {
                     if !filter.matches(&link) {
@@ -641,6 +642,14 @@ impl NetlinkSocket {
                         push_default_route_message(&mut response, header.seq, pid, &route);
                     }
                 }
+            }
+            RTM_NEWLINK if !self.network.is_root() => {
+                let payload = &request[size_of::<NlMsgHdr>()..message_len];
+                match update_loopback_link(&self.network, payload) {
+                    Ok(()) => push_nlmsg_error(&mut response, request, pid, 0),
+                    Err(err) => push_nlmsg_error_from_ax(&mut response, request, pid, err),
+                }
+                return Some(response);
             }
             RTM_NEWADDR | RTM_DELADDR => {
                 let payload = &request[size_of::<NlMsgHdr>()..message_len];
@@ -1031,12 +1040,15 @@ fn push_link_message(out: &mut Vec<u8>, seq: u32, pid: u32, link: &LinkInfo) {
 
 fn push_addr_message(out: &mut Vec<u8>, seq: u32, pid: u32, addr: &AddrInfo) {
     let mut body = Vec::new();
+    // ax-net exposes addresses without a finite kernel lifetime. Linux reports
+    // the low byte in ifaddrmsg and the full native-endian flags in IFA_FLAGS.
+    let flags = IFA_F_PERMANENT;
     push_struct(
         &mut body,
         &IfAddrMsg {
             family: AF_INET,
             prefix_len: addr.prefix_len,
-            flags: 0,
+            flags: flags as u8,
             scope: addr.scope,
             index: addr.index,
         },
@@ -1044,6 +1056,7 @@ fn push_addr_message(out: &mut Vec<u8>, seq: u32, pid: u32, addr: &AddrInfo) {
     push_attr(&mut body, IFA_ADDRESS, &addr.local);
     push_attr(&mut body, IFA_LOCAL, &addr.local);
     push_attr_string(&mut body, IFA_LABEL, &addr.label);
+    push_attr(&mut body, IFA_FLAGS as u16, &flags.to_ne_bytes());
     if let Some(broadcast) = addr.broadcast {
         push_attr(&mut body, IFA_BROADCAST, &broadcast);
     }
@@ -1133,17 +1146,51 @@ fn push_nlmsg_error_from_ax(out: &mut Vec<u8>, request_bytes: &[u8], pid: u32, e
     push_nlmsg_error(out, request_bytes, pid, -err.linux_errno().into_raw());
 }
 
+fn update_loopback_link(network: &NetNamespaceView, payload: &[u8]) -> StarryResult {
+    net::require_net_admin(network, &current_user_task())?;
+    let (info, attrs) = parse_link(payload).ok_or(StarryError::InvalidInput)?;
+    if info.index != InterfaceId::LOOPBACK.to_linux_ifindex() {
+        return Err(StarryError::NoSuchDevice);
+    }
+    if !attrs.is_empty() || info.change != IFF_UP as u32 {
+        return Err(StarryError::OperationNotSupported);
+    }
+    network.set_loopback_up(info.flags & IFF_UP as u32 != 0);
+    Ok(())
+}
+
 fn update_address(network: &NetNamespaceView, ty: u16, payload: &[u8]) -> StarryResult {
     net::require_net_admin(network, &current_user_task())?;
-    net::require_initial_network_control(network)?;
     let (addr, attrs) = parse_address(payload).ok_or(StarryError::InvalidInput)?;
     if addr.family != AF_INET {
         return Err(StarryError::from(Errno::EAFNOSUPPORT));
     }
 
+    let peer = parse_ipv4_attr(attrs, IFA_ADDRESS);
     let local = parse_ipv4_attr(attrs, IFA_LOCAL)
-        .or_else(|| parse_ipv4_attr(attrs, IFA_ADDRESS))
+        .or(peer)
         .ok_or(StarryError::InvalidInput)?;
+    if !network.is_root() {
+        if addr.index != InterfaceId::LOOPBACK.get() {
+            return Err(StarryError::NoSuchDevice);
+        }
+        // Only the loopback prefix routed by ax-net is supported.
+        let cidr = ax_net::Ipv4InterfaceConfig::LOOPBACK.address;
+        if addr.prefix_len > 32 {
+            return Err(StarryError::InvalidInput);
+        }
+        if local != cidr.address().octets()
+            || addr.prefix_len != cidr.prefix_len()
+            || peer.is_some_and(|ip| ip != local)
+        {
+            return Err(if ty == RTM_DELADDR {
+                Errno::EADDRNOTAVAIL.into()
+            } else {
+                StarryError::OperationNotSupported
+            });
+        }
+        return network.update_loopback_address(ty == RTM_NEWADDR);
+    }
     let update = if ty == RTM_NEWADDR {
         ax_net::set_interface_ipv4
     } else {
@@ -1217,23 +1264,17 @@ fn parse_route_request(request: &[u8], header: &NlMsgHdr) -> StarryResult<RouteD
     Ok(RouteDumpRequest { family, flags })
 }
 
-fn parse_link_filter(request: &[u8]) -> LinkFilter {
-    if request.len() < size_of::<NlMsgHdr>() + size_of::<IfInfoMsg>() {
+fn parse_link(payload: &[u8]) -> Option<(IfInfoMsg, &[u8])> {
+    let (bytes, attrs) = payload.split_at_checked(size_of::<IfInfoMsg>())?;
+    // SAFETY: The checked slice covers the integer-only header at any alignment.
+    let info = unsafe { bytes.as_ptr().cast::<IfInfoMsg>().read_unaligned() };
+    Some((info, attrs))
+}
+
+fn parse_link_filter(payload: &[u8]) -> LinkFilter {
+    let Some((info, attrs)) = parse_link(payload) else {
         return LinkFilter::default();
-    }
-    let header = unsafe { request.as_ptr().cast::<NlMsgHdr>().read_unaligned() };
-    let msg_len = (header.len as usize).min(request.len());
-    if msg_len < size_of::<NlMsgHdr>() + size_of::<IfInfoMsg>() {
-        return LinkFilter::default();
-    }
-    let info = unsafe {
-        request
-            .as_ptr()
-            .add(size_of::<NlMsgHdr>())
-            .cast::<IfInfoMsg>()
-            .read_unaligned()
     };
-    let attrs = &request[size_of::<NlMsgHdr>() + size_of::<IfInfoMsg>()..msg_len];
     LinkFilter {
         index: (info.index > 0).then_some(info.index),
         name: parse_string_attr(attrs, IFLA_IFNAME),

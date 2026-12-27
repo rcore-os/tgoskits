@@ -2245,7 +2245,7 @@ mod tests {
                 // signal delivery and exit paths own termination, not this fixture.
                 let mut context = UserContext::new(0, 0usize.into(), 0);
                 fail_next_exec_file_table_snapshot_for_test();
-                let result = do_execve(&task, &mut context, loc, path.into(), null(), null());
+                let result = do_execve(&task, &mut context, loc, path.into(), None, null(), null());
                 assert!(
                     matches!(result, Err(StarryError::NoMemory)),
                     "{name}: exec of {path} did not return the injected snapshot ENOMEM: \

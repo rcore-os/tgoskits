@@ -76,19 +76,53 @@ static int find_auxv_value(unsigned long key, unsigned long *value)
     return -1;
 }
 
-static void check_auxv_terminator(void)
+#ifndef PR_GET_AUXV
+#define PR_GET_AUXV 0x41555856
+#endif
+
+static void check_auxv_views(void)
 {
     const Elf64_auxv_t *auxv = initial_auxv();
-    int found = 0;
-
-    for (size_t i = 0; i < 128; i++) {
-        if (auxv[i].a_type == AT_NULL) {
-            found = 1;
-            break;
-        }
+    unsigned char buf[128 * sizeof(*auxv)];
+    size_t count = 0;
+    while (count < 128 && auxv[count].a_type != AT_NULL) {
+        count++;
+    }
+    CHECK(count < 128, "initial auxv contains AT_NULL within 128 entries");
+    if (count == 128) {
+        return;
+    }
+    size_t used = (count + 1) * sizeof(*auxv);
+    int fd = open("/proc/self/auxv", O_RDONLY);
+    CHECK(fd >= 0, "open process auxv");
+    if (fd >= 0) {
+        CHECK(read(fd, buf, sizeof(buf)) == (ssize_t)used &&
+              memcmp(buf, auxv, used) == 0, "proc matches the stack through AT_NULL");
+        close(fd);
     }
 
-    CHECK(found, "initial auxv contains AT_NULL terminator within 128 entries");
+    long size = syscall(SYS_prctl, PR_GET_AUXV, NULL, 0UL, 0UL, 0UL);
+    CHECK(size >= (long)used && size < (long)sizeof(buf), "query saved auxv size");
+    if (size >= (long)used && size < (long)sizeof(buf)) {
+        memset(buf, 0xff, sizeof(buf));
+        CHECK(syscall(SYS_prctl, PR_GET_AUXV, buf, sizeof(buf), 0UL, 0UL) == size &&
+              memcmp(buf, auxv, used) == 0 && buf[size] == 0xff,
+              "prctl copies the saved vector and respects its capacity");
+        size_t i = used;
+        while (i < (size_t)size && buf[i] == 0) {
+            i++;
+        }
+        CHECK(i == (size_t)size, "saved auxv padding is zero");
+        memset(buf, 0xff, sizeof(buf));
+        CHECK(syscall(SYS_prctl, PR_GET_AUXV, buf, 7UL, 0UL, 0UL) == size &&
+              memcmp(buf, auxv, 7) == 0 && buf[7] == 0xff, "short copy returns full size");
+    }
+    CHECK(syscall(SYS_prctl, PR_GET_AUXV, NULL, 1UL, 0UL, 0UL) == -1 &&
+          errno == EFAULT, "invalid output pointer");
+    CHECK(syscall(SYS_prctl, PR_GET_AUXV, NULL, 1UL, 1UL, 0UL) == -1 &&
+          errno == EINVAL, "reject arg4 before copying");
+    CHECK(syscall(SYS_prctl, PR_GET_AUXV, NULL, 1UL, 0UL, 1UL) == -1 &&
+          errno == EINVAL, "reject arg5 before copying");
 }
 
 static void check_getauxval_entry(unsigned long key, unsigned long expected,
@@ -101,7 +135,7 @@ static void check_getauxval_entry(unsigned long key, unsigned long expected,
 }
 
 /* Executes this binary again and collects the AT_RANDOM bytes it received. */
-static int child_at_random(const char *self, unsigned char *out)
+static int child_at_random(const char *self, unsigned char *out, int use_fd)
 {
     int fds[2];
     if (pipe(fds) != 0) {
@@ -112,7 +146,15 @@ static int child_at_random(const char *self, unsigned char *out)
     if (pid == 0) {
         close(fds[0]);
         dup2(fds[1], STDOUT_FILENO);
-        execl(self, self, PRINT_AT_RANDOM, (char *)NULL);
+        if (use_fd) {
+            int fd = open(self, O_PATH);
+            char filename[64];
+            snprintf(filename, sizeof(filename), "/dev/fd/%d", fd);
+            char *const args[] = {"alternate-name", (char *)PRINT_AT_RANDOM, filename, NULL};
+            syscall(SYS_execveat, fd, "", args, environ, AT_EMPTY_PATH);
+            _exit(127);
+        }
+        execl(self, "alternate-name", PRINT_AT_RANDOM, self, (char *)NULL);
         _exit(127);
     }
     close(fds[1]);
@@ -142,10 +184,10 @@ static void check_at_random(const char *self)
 
     unsigned char first[16];
     unsigned char second[16];
-    int first_ok = child_at_random(self, first);
-    int second_ok = child_at_random(self, second);
-    CHECK(first_ok, "first exec reports its AT_RANDOM bytes");
-    CHECK(second_ok, "second exec reports its AT_RANDOM bytes");
+    int first_ok = child_at_random(self, first, 0);
+    int second_ok = child_at_random(self, second, 1);
+    CHECK(first_ok, "execve preserves AT_EXECFN and reports AT_RANDOM");
+    CHECK(second_ok, "execveat preserves AT_EXECFN and reports AT_RANDOM");
     if (!first_ok || !second_ok) {
         return;
     }
@@ -173,7 +215,6 @@ static int check_current_identity(unsigned long expected_secure)
 {
     TEST_START("ELF auxiliary vector process identity ABI");
 
-    check_auxv_terminator();
 
     unsigned long secure = 1;
     int secure_found = find_auxv_value(AT_SECURE, &secure);
@@ -301,7 +342,11 @@ static void check_reexec_identity(const char *self, enum identity_case identity,
 
 int main(int argc, char **argv)
 {
-    if (argc == 2 && strcmp(argv[1], PRINT_AT_RANDOM) == 0) {
+    if (argc == 3 && strcmp(argv[1], PRINT_AT_RANDOM) == 0) {
+        const char *filename = (const char *)getauxval(AT_EXECFN);
+        if (!filename || strcmp(filename, argv[2]) != 0) {
+            return 2;
+        }
         const unsigned char *bytes = (const unsigned char *)getauxval(AT_RANDOM);
         return bytes != NULL && write(STDOUT_FILENO, bytes, 16) == 16 ? 0 : 1;
     }
@@ -315,6 +360,7 @@ int main(int argc, char **argv)
         TEST_DONE();
     }
     CHECK(check_current_identity(0) == 0, "initial root identity vector is valid");
+    check_auxv_views();
     check_extended_auxv(argv[0]);
     char self[4096];
     ssize_t length = readlink("/proc/self/exe", self, sizeof(self) - 1);

@@ -211,7 +211,13 @@ fn mapping_flags(flags: xmas_elf::program::Flags) -> MappingFlags {
     mapping_flags
 }
 
-fn app_stack_region(args: &[String], envs: &[String], auxv: &[AuxEntry], sp: usize) -> Vec<u8> {
+fn app_stack_region(
+    execfn: &str,
+    args: &[String],
+    envs: &[String],
+    auxv: &mut Vec<AuxEntry>,
+    sp: usize,
+) -> Vec<u8> {
     let mut data = VecDeque::new();
     let mut push = |src: &[u8]| -> usize {
         data.extend(src.iter().copied());
@@ -219,6 +225,9 @@ fn app_stack_region(args: &[String], envs: &[String], auxv: &[AuxEntry], sp: usi
         sp - data.len()
     };
 
+    // AT_EXECFN must survive changes to argv[0], including interpreter rewrites.
+    push(b"\0");
+    let filename = push(execfn.as_bytes());
     let mut random = [0; 16];
     crate::random::get_random_bytes(&mut random);
     let random_str_pos = push(&random);
@@ -249,20 +258,12 @@ fn app_stack_region(args: &[String], envs: &[String], auxv: &[AuxEntry], sp: usi
         push(padding_null.as_bytes());
     }
 
-    let has_random = auxv.iter().any(|entry| entry.get_type() == AuxType::RANDOM);
-    let has_execfn = auxv.iter().any(|entry| entry.get_type() == AuxType::EXECFN);
-
-    // `push` prepends bytes to the stack image. Push the terminator first so
-    // user memory presents auxv as: supplied entries, AT_RANDOM, AT_EXECFN,
-    // AT_NULL. Without AT_NULL, musl keeps parsing argv/env padding as auxv
-    // and can falsely enable AT_SECURE.
-    push(AuxEntry::new(AuxType::NULL, 0).as_bytes());
-    if !has_execfn {
-        push(AuxEntry::new(AuxType::EXECFN, argv_slice[0]).as_bytes());
-    }
-    if !has_random {
-        push(AuxEntry::new(AuxType::RANDOM, random_str_pos).as_bytes());
-    }
+    // Keep the exact stack vector for /proc/<pid>/auxv and PR_GET_AUXV.
+    auxv.extend([
+        AuxEntry::new(AuxType::RANDOM, random_str_pos),
+        AuxEntry::new(AuxType::EXECFN, filename),
+        AuxEntry::new(AuxType::NULL, 0),
+    ]);
     push(auxv.as_bytes());
 
     push(padding_null.as_bytes());
@@ -967,11 +968,17 @@ fn load_user_app_with_depth(
                 let line =
                     core::str::from_utf8(&head[..pos]).map_err(|_| StarryError::InvalidInput)?;
 
+                // Nested scripts use the previous interpreter as their script name.
+                let script = if interpreter_depth == 0 {
+                    path
+                } else {
+                    &args[0]
+                };
                 let new_args: Vec<String> = line
                     .trim()
                     .splitn(2, |c: char| c.is_ascii_whitespace())
                     .map(|s| s.trim_ascii().to_owned())
-                    .chain(iter::once(path.to_owned()))
+                    .chain(iter::once(script.to_owned()))
                     .chain(args.iter().skip(1).cloned())
                     .collect();
                 // Open the interpreter by path (Linux's `open_exec` on the
@@ -983,7 +990,7 @@ fn load_user_app_with_depth(
                 return load_user_app_with_depth(
                     uspace,
                     interp,
-                    &new_args[0],
+                    path,
                     &new_args,
                     envs,
                     context,
@@ -1003,20 +1010,23 @@ fn load_user_app_with_depth(
             .mount_options()
             .flags
             .contains(axfs_ng_vfs::MountFlags::NO_SUID);
+    let mut exec_gid = cred.egid;
     if !suppress_privilege {
         // Linux ignores set-ID metadata unless both owners map into this
         // credential namespace. A set-group-ID bit also needs group execute.
-        let changes_identity = {
+        let owners_mapped = {
             let namespace = cred.user_namespace().lock_irqsave();
-            let owners_mapped = namespace.project_kernel_uid(metadata.uid).is_some()
-                && namespace.project_kernel_gid(metadata.gid).is_some();
-            let mode = metadata.mode.bits();
-            owners_mapped
-                && ((mode & 0o4000 != 0 && metadata.uid != cred.euid)
-                    || (mode & 0o2010 == 0o2010 && metadata.gid != cred.egid))
+            namespace.project_kernel_uid(metadata.uid).is_some()
+                && namespace.project_kernel_gid(metadata.gid).is_some()
         };
-        if changes_identity {
-            return Err(StarryError::OperationNotSupported);
+        if owners_mapped {
+            let mode = metadata.mode.bits();
+            if mode & 0o4000 != 0 && metadata.uid != cred.euid {
+                return Err(StarryError::OperationNotSupported);
+            }
+            if mode & 0o2010 == 0o2010 {
+                exec_gid = metadata.gid;
+            }
         }
         match loc.entry().get_xattr(b"security.capability") {
             Err(
@@ -1026,23 +1036,23 @@ fn load_user_app_with_depth(
             Err(error) => return Err(error.into()),
         }
     }
-    let prepared_credentials = cred.prepare_ordinary_exec(no_new_privileges)?;
+    let prepared_credentials = cred.prepare_ordinary_exec(no_new_privileges, exec_gid)?;
     let credentials = &prepared_credentials.credentials;
     let (uid, euid, gid, egid) = {
         let namespace = credentials.user_namespace().lock_irqsave();
         (
             namespace
                 .project_kernel_uid(credentials.uid)
-                .unwrap_or(65534),
+                .unwrap_or(crate::namespace::UserNamespace::OVERFLOW_UID),
             namespace
                 .project_kernel_uid(credentials.euid)
-                .unwrap_or(65534),
+                .unwrap_or(crate::namespace::UserNamespace::OVERFLOW_UID),
             namespace
                 .project_kernel_gid(credentials.gid)
-                .unwrap_or(65534),
+                .unwrap_or(crate::namespace::UserNamespace::OVERFLOW_GID),
             namespace
                 .project_kernel_gid(credentials.egid)
-                .unwrap_or(65534),
+                .unwrap_or(crate::namespace::UserNamespace::OVERFLOW_GID),
         )
     };
     auxv.extend([
@@ -1071,7 +1081,7 @@ fn load_user_app_with_depth(
         MappingOperation::new_alloc(ustack_start, PAGE_SIZE_4K, "[stack]"),
     )?;
 
-    let stack_data = app_stack_region(args, envs, &auxv, ustack_top.into());
+    let stack_data = app_stack_region(path, args, envs, &mut auxv, ustack_top.into());
     let user_sp = ustack_top - stack_data.len();
     let user_sp_aligned = user_sp.align_down_4k();
     uspace.populate_area(

@@ -14,21 +14,30 @@
 
 已有 GPT 第二分区为 ext4 根分区的 Ubuntu Desktop raw 盘，可直接跳到第 2 节，使用原账号登录。其他分区布局要同步调整 `qemu-x86_64.toml` 的 `root=`。例如无分区的 ext4 镜像使用 `/dev/nvme0n1`。
 
-在 Ubuntu 宿主机安装 `curl`、`openssl`、`p7zip-full`、`genisoimage`、`qemu-utils`、`qemu-system-x86`、`qemu-system-gui` 和 `ovmf`。默认使用 `/usr/share/OVMF` 下的 `OVMF_CODE_4M.fd` 与 `OVMF_VARS_4M.fd`，其他位置可用 `OVMF_DIR` 指定。从仓库根目录运行：
+准备脚本与镜像命令共用[发行版配置](../../../scripts/images/recipes.toml)，读取配置需要 Python 3.11+ 或安装了 `tomli` 的 Python 3.9+。在 Ubuntu 宿主机安装 `curl`、`openssl`、`p7zip-full`、`genisoimage` 或 `xorriso`、`qemu-utils`、`qemu-system-x86`、`qemu-system-gui` 和 `ovmf`。默认使用 `/usr/share/OVMF` 下的 `OVMF_CODE_4M.fd` 与 `OVMF_VARS_4M.fd`，其他位置可用 `OVMF_DIR` 指定。从仓库根目录运行：
 
 ```bash
 apps/starry/ubuntu-desktop/prepare.sh install
 ```
 
-脚本从 [Ubuntu 24.04 发布目录](https://releases.ubuntu.com/24.04/) 下载 `ubuntu-24.04.5.1-desktop-amd64.iso`（约 5.8 GiB）。本地已有 ISO 时跳过下载，两种情况都按固定的 SHA-256 校验。校验失败会停止并保留已有文件。只准备 ISO 可用 `prepare.sh iso`。已有同版 ISO 可直接指定：
+脚本从 [Ubuntu 26.04 发布目录](https://releases.ubuntu.com/26.04/) 下载 `ubuntu-26.04.1-desktop-amd64.iso`（约 6.0 GiB）。本地已有 ISO 时跳过下载，两种情况都按固定的 SHA-256 校验。校验失败会停止并保留已有文件。只准备 ISO 可用 `prepare.sh iso`。已有同版 ISO 可直接指定：
 
 ```bash
-UBUNTU_DESKTOP_ISO=/path/to/ubuntu-24.04.5.1-desktop-amd64.iso apps/starry/ubuntu-desktop/prepare.sh install
+UBUNTU_DESKTOP_ISO=/path/to/ubuntu-26.04.1-desktop-amd64.iso apps/starry/ubuntu-desktop/prepare.sh install
 ```
 
 两条安装命令任选一条。安装器在无网络的 KVM 虚拟机里自动安装精简桌面，只能看到新建的 40 GiB 稀疏系统盘和两张只读光盘。安装完成后自动关机，脚本打印系统盘路径。默认目录是 `${XDG_CACHE_HOME:-$HOME/.cache}/tgoskits/ubuntu-desktop`。可先 `export UBUNTU_DESKTOP_DIR=/absolute/path` 指定其他目录，后续命令沿用该设置。已有 `vm` 目录时拒绝重装，另建测试盘请换目录。需要长期保留的盘请放在缓存目录以外。
 
 **新盘登录和解锁使用同一账号。** 登录界面显示 Desktop Test，用户名为 `desktop`，默认密码为 `123456`。这个公开密码仅供隔离的临时演示环境使用，不要用于真实数据或可被他人访问的环境。要自定义密码，可在安装前用 `read -rs UBUNTU_DESKTOP_PASSWORD` 输入并执行 `export UBUNTU_DESKTOP_PASSWORD`，安装后执行 `unset UBUNTU_DESKTOP_PASSWORD`。这不会修改已有系统盘的密码。
+
+制作 StarryOS Live 光盘时，安装[镜像构建依赖](../../../docs/docs/build/image.md)后可直接执行一条命令。首次构建会按需下载官方桌面 ISO 并提取内存根，无需运行安装器或虚拟机。只有版本、变体、架构和原盘摘要匹配的 Live 内存根才会自动复用。要从本节的演示盘导出，请显式指定 `--input raw:路径`。
+
+```bash
+# 也可使用 --arch aarch64 或 --arch riscv64 制作对应架构的光盘
+cargo xtask images starry build --arch x86_64 --rootfs ubuntu
+```
+
+Ubuntu 26.04.1 Live ISO 已在 x86_64、AArch64 和 RISC-V 64 上完成 GDM 登录及 GNOME 终端验证。跨架构启动参数见[在 QEMU 中从光盘启动 Ubuntu 桌面](../../../docs/docs/build/image.md#35-在-qemu-中从光盘启动-ubuntu-桌面)，启动耗时和已知限制见[验证记录](../../../docs/docs/build/image.md#3-starryos-live-iso)。
 
 ### 1.3 用 Ubuntu 自带内核完成首次登录
 

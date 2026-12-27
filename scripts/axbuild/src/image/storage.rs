@@ -578,7 +578,7 @@ fn archive_filename_from_url(url: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
-fn unpack_archive(
+pub(super) fn unpack_archive(
     archive_path: &Path,
     archive_file: &mut fs::File,
     extract_dir: &Path,

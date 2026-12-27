@@ -75,6 +75,17 @@ int main(void)
     check_uint_file("/proc/sys/fs/nr_open", 1);
     check_uint_file("/proc/sys/net/core/somaxconn", 1);
 
+    /* Unmapped namespace IDs use the Linux default on StarryOS. */
+    const char *overflow[] = {
+        "/proc/sys/kernel/overflowuid",
+        "/proc/sys/kernel/overflowgid",
+    };
+    for (size_t i = 0; i < sizeof(overflow) / sizeof(overflow[0]); ++i) {
+        char buf[32];
+        long n = slurp(overflow[i], buf, sizeof(buf));
+        CHECK(n == 6 && memcmp(buf, "65534\n", 6) == 0, overflow[i]);
+    }
+
     /* /proc/sys/kernel/ngroups_max: Linux exposes the setgroups(2) ceiling
      * here. Assert the bytes are exactly "65536\n" (rejecting leading
      * whitespace, a '+' sign or stray NUL padding that strtol would have

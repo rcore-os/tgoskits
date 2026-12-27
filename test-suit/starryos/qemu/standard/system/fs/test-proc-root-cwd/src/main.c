@@ -413,6 +413,10 @@ static int close_owned(int *fd)
     return value < 0 ? 0 : close(value);
 }
 
+#ifndef F_DUPFD_QUERY
+#define F_DUPFD_QUERY 1027
+#endif
+
 static int check_magic_target_identity(void)
 {
     char tmp[PATH_MAX];
@@ -447,6 +451,15 @@ static int check_magic_target_identity(void)
     struct stat st, expected;
     FIXTURE_CHECK(fstat(contents, &expected) == 0 && fstatat(AT_FDCWD, nested, &st, 0) == 0);
     FIXTURE_CHECK(st.st_ino == expected.st_ino && st.st_dev == expected.st_dev);
+    /* Reopening the same inode creates a new open file description. */
+    FIXTURE_CHECK(syscall(SYS_fcntl, contents, F_DUPFD_QUERY, reopened) == 0);
+    scoped = dup(contents);
+    FIXTURE_CHECK(scoped >= 0);
+    FIXTURE_CHECK(syscall(SYS_fcntl, contents, F_DUPFD_QUERY, scoped) == 1);
+    int closed_fd = scoped;
+    FIXTURE_CHECK(close_owned(&scoped) == 0);
+    FIXTURE_CHECK(syscall(SYS_fcntl, contents, F_DUPFD_QUERY, closed_fd) == -1 && errno == EBADF);
+    FIXTURE_CHECK(syscall(SYS_fcntl, closed_fd, F_DUPFD_QUERY, contents) == -1 && errno == EBADF);
 #ifdef SYS_statx
     /* The minimal sysroot does not ship the statx UAPI header. */
     struct { uint64_t prefix[4]; uint64_t inode; uint64_t rest[27]; } stx;
@@ -505,6 +518,7 @@ static int check_magic_target_identity(void)
         FIXTURE_CHECK(fstatat(procfd, nested, &st, AT_SYMLINK_NOFOLLOW) == 0);
         FIXTURE_CHECK(S_ISLNK(st.st_mode) && (st.st_mode & 0777) == permissions[i] && st.st_size == 64);
         if (access[i] == O_PATH) {
+            FIXTURE_CHECK(syscall(SYS_fcntl, mode_fd, F_DUPFD_QUERY, mode_fd) == 1);
             FIXTURE_CHECK(syscall(SYS_fchmod, mode_fd, 0600) == -1 && errno == EBADF);
             FIXTURE_CHECK(syscall(SYS_fchmodat2, mode_fd, "", 0600, AT_EMPTY_PATH) == 0);
             FIXTURE_CHECK(fstat(mode_fd, &st) == 0 && (st.st_mode & 0777) == 0600);

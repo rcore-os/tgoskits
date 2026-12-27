@@ -20,3 +20,6 @@ pub const USER_HEAP_SIZE_MAX: usize = 0x2000_0000;
 
 /// The address of signal trampoline (placed at top of user heap).
 pub const SIGNAL_TRAMPOLINE: usize = 0x6000_1000;
+
+/// Linux v6.12 AT_VECTOR_SIZE_ARCH for the native 64-bit ABI.
+pub(crate) const AT_VECTOR_SIZE_ARCH: usize = 10;

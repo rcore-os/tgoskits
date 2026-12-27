@@ -9,6 +9,7 @@ use core::mem::{offset_of, size_of};
 
 use ax_io::Read;
 use linux_raw_sys::general::{__user_cap_data_struct, __user_cap_header_struct, CAP_LAST_CAP};
+use zerocopy::IntoBytes;
 
 use crate::{
     StarryError, StarryResult,
@@ -445,6 +446,25 @@ pub fn sys_prctl(
     debug!("sys_prctl <= option: {option}, args: {arg2}, {arg3}, {arg4}, {arg5}");
 
     match option {
+        PR_GET_AUXV => {
+            if arg4 != 0 || arg5 != 0 {
+                return Err(StarryError::InvalidInput);
+            }
+            // Linux reserves 22 common entries, architecture entries and AT_NULL.
+            const SIZE: usize = (22 + crate::config::AT_VECTOR_SIZE_ARCH + 1)
+                * size_of::<kernel_elf_parser::AuxEntry>();
+            if arg3 != 0 {
+                let entries = current.as_thread().proc_data.auxv();
+                let bytes = entries.as_slice().as_bytes();
+                let mut saved = [0u8; SIZE];
+                let dst = saved
+                    .get_mut(..bytes.len())
+                    .ok_or(StarryError::InvalidInput)?;
+                dst.copy_from_slice(bytes);
+                vm_write_slice(current, arg2 as *mut u8, &saved[..arg3.min(SIZE)])?;
+            }
+            return Ok(SIZE as isize);
+        }
         PR_GET_TIMERSLACK => {
             let scheduling = current.as_thread().scheduling_state();
             return Ok(scheduling.timer_slack_ns().min(usize::MAX as u64) as isize);

@@ -781,6 +781,16 @@ pub fn sys_fcntl(
     match cmd as u32 {
         F_DUPFD => dup_fd_min(current, fd, arg as _, false),
         F_DUPFD_CLOEXEC => dup_fd_min(current, fd, arg as _, true),
+        F_DUPFD_QUERY => {
+            // Compare open file descriptions, including O_PATH, under one
+            // table read lock. Linux interprets the second fd as an int.
+            let table = current_fd_table();
+            let table = table.read();
+            let lookup = |fd: c_int| table.get(fd as usize).ok_or(StarryError::BadFileDescriptor);
+            let first = lookup(fd)?;
+            let other = lookup(arg as c_int)?;
+            Ok(Arc::ptr_eq(&first.inner, &other.inner) as isize)
+        }
         F_SETFL => {
             let f = get_file_like(fd)?;
             // linux-raw-sys exposes the O_ASYNC file status bit as FASYNC.

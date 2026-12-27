@@ -1,12 +1,11 @@
 //! Per-task memory views, mappings and direct /proc/<pid>/mem access.
 
 use alloc::{format, string::String, sync::Arc, vec::Vec};
-use core::{fmt::Write, mem::size_of};
+use core::fmt::Write;
 
 use ax_memory_addr::{MemoryAddr, VirtAddr};
 use ax_runtime::hal::paging::MappingFlags;
 use axfs_ng_vfs::{DeviceId, VfsError, VfsResult};
-use kernel_elf_parser::{AuxEntry, AuxType};
 use zerocopy::IntoBytes;
 
 use super::directory::{require_proc_task, upgrade_proc_task};
@@ -160,13 +159,12 @@ pub(super) fn render_thread_stat(task: &WeakUserTaskRef, view: &PidView) -> VfsR
 }
 
 pub(super) fn render_thread_auxv(task: &UserTaskRef) -> Vec<u8> {
-    let mut entries = task.as_thread().proc_data.auxv().to_vec();
-    entries.push(AuxEntry::new(AuxType::NULL, 0));
-    let mut bytes = Vec::with_capacity(entries.len() * size_of::<AuxEntry>());
-    for entry in entries {
-        bytes.extend_from_slice(entry.as_bytes());
-    }
-    bytes
+    task.as_thread()
+        .proc_data
+        .auxv()
+        .as_slice()
+        .as_bytes()
+        .to_vec()
 }
 
 pub(super) struct ProcMemFile {

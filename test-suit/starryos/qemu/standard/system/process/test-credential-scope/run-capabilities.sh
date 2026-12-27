@@ -7,5 +7,5 @@ fi
 "$program"
 # Supported cases inspect the new image instead of returning after observation.
 "$program" --ordinary-exec-boundary-check supported
-# Actual set-ID identity changes remain an explicit unsupported contract.
+# A set-user-ID transition to root remains unsupported.
 exec "$program" --ordinary-exec-boundary-check setid

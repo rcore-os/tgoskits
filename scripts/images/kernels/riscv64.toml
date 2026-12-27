@@ -1,0 +1,11 @@
+target = "riscv64gc-unknown-none-elf"
+log = "Warn"
+features = [
+    "starry-kernel/riscv-vector",
+    "starry-kernel/riscv-zicboz",
+    "axplat-dyn/efi",
+    "ax-driver/virtio-net",
+    "ax-driver/virtio-gpu",
+    "ax-driver/virtio-input",
+    "ax-runtime/display",
+]

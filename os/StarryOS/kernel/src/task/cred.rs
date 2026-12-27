@@ -216,15 +216,22 @@ impl Cred {
         Ok(super::allocation::try_arc(next)?)
     }
 
-    /// Normal executable transition; file set-ID and file capabilities are separate inputs.
+    /// Prepare the post-exec credential without modifying the calling thread.
     pub(crate) fn prepare_ordinary_exec(
         &self,
         no_new_privileges: bool,
+        exec_gid: u32,
     ) -> StarryResult<PreparedOrdinaryExec> {
+        // Until privileged file execution is supported, only accept a change
+        // the caller can already perform in the initial user namespace.
+        if exec_gid != self.egid && !self.has_cap(CAP_SETGID) {
+            return Err(StarryError::OperationNotSupported);
+        }
         let mut next = self.clone();
+        next.egid = exec_gid;
         // Linux compares the executable's effective group with the old
         // filesystem/supplementary groups even without a set-ID executable.
-        let group_changed = !self.in_group(self.egid);
+        let group_changed = !self.in_group(next.egid);
         if group_changed {
             next.cap_ambient = 0;
         }
@@ -248,8 +255,8 @@ impl Cred {
         };
         next.suid = self.euid;
         next.fsuid = self.euid;
-        next.sgid = self.egid;
-        next.fsgid = self.egid;
+        next.sgid = next.egid;
+        next.fsgid = next.egid;
         next.clear_exec_keep_capabilities();
         next.sanitize_capabilities();
         let secure_execution = group_changed || next.uid != next.euid || next.gid != next.egid;

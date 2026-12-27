@@ -620,7 +620,7 @@ fn register_loopback(router: &mut Router, interfaces: &mut Vec<NetInterface>) ->
     let lo_id = InterfaceId::LOOPBACK;
     let lo_dev = router.add_device(lo_id, Box::new(LoopbackDevice::new()));
 
-    let lo_ip = Ipv4Cidr::new(Ipv4Address::new(127, 0, 0, 1), 8);
+    let lo_ip = Ipv4InterfaceConfig::LOOPBACK.address;
     router.add_rule(Rule::new(
         lo_ip.into(),
         None,

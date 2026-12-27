@@ -244,8 +244,12 @@ impl Socket {
         let user_ns = receiver.user_namespace().lock_irqsave();
         UnixCredentials::from_parts(
             pid,
-            user_ns.project_kernel_uid(credentials.uid).unwrap_or(65534),
-            user_ns.project_kernel_gid(credentials.gid).unwrap_or(65534),
+            user_ns
+                .project_kernel_uid(credentials.uid)
+                .unwrap_or(crate::namespace::UserNamespace::OVERFLOW_UID),
+            user_ns
+                .project_kernel_gid(credentials.gid)
+                .unwrap_or(crate::namespace::UserNamespace::OVERFLOW_GID),
         )
     }
 
@@ -549,9 +553,7 @@ pub(super) fn require_net_admin(
     }
 }
 
-/// Mutable interface and route state still belongs to the initial namespace.
-/// A child namespace may observe loopback and repeat its existing flags, but
-/// must not use its local capabilities to change the shared network service.
+/// Child capabilities must never authorize changes to the shared network service.
 pub(super) fn require_initial_network_control(network: &NetNamespaceView) -> StarryResult<()> {
     if network.is_root() {
         Ok(())

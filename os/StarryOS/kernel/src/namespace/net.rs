@@ -1,10 +1,14 @@
 use alloc::sync::Arc;
 use core::sync::atomic::AtomicU64;
 
+use ax_net::{InterfaceFlags, InterfaceId, InterfaceInfo, Ipv4InterfaceConfig};
 use axfs_ng_vfs::WeakFilesystem;
 
 use super::{ROOT_USER_NS, UserNamespaceRef};
-use crate::sync::{Mutex, RawSpinLock};
+use crate::{
+    Errno, StarryError, StarryResult,
+    sync::{Mutex, RawSpinLock},
+};
 
 static NEXT_NET_NS_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -16,10 +20,12 @@ pub static ROOT_NET_NS: ax_lazyinit::LazyLock<Arc<RawSpinLock<NetNamespace>>> =
 /// Network namespace identity shared through `NsProxy`.
 ///
 /// Sockets and sysfs retain a view of their creating namespace.
-/// Interface and routing control state remains owned by the global `ax_net`
-/// service and control objects.
+/// Child namespaces retain their own loopback control state. Packet delivery
+/// and the initial namespace's interface configuration remain in ax-net.
 pub struct NetNamespace {
     pub ns_id: u64,
+    loopback_up: bool,
+    loopback_address: Option<Ipv4InterfaceConfig>,
     user_namespace: UserNamespaceRef,
     sysfs: Arc<Mutex<Option<WeakFilesystem>>>,
 }
@@ -27,6 +33,8 @@ pub struct NetNamespace {
 impl NetNamespace {
     pub fn new_root() -> Self {
         Self {
+            loopback_up: false,
+            loopback_address: None,
             ns_id: NEXT_NET_NS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             user_namespace: ROOT_USER_NS.clone(),
             sysfs: Arc::new(Mutex::new(None)),
@@ -35,6 +43,8 @@ impl NetNamespace {
 
     pub(crate) fn clone_ns(&self, user_namespace: UserNamespaceRef) -> Self {
         Self {
+            loopback_up: false,
+            loopback_address: None,
             ns_id: NEXT_NET_NS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             user_namespace,
             sysfs: Arc::new(Mutex::new(None)),
@@ -51,7 +61,7 @@ impl NetNamespace {
     }
 }
 
-/// A retained read-only interface view, independent of the reader's namespace.
+/// A retained interface view, independent of the reader's namespace.
 #[derive(Clone)]
 pub(crate) struct NetNamespaceView(Arc<RawSpinLock<NetNamespace>>);
 
@@ -78,29 +88,53 @@ impl NetNamespaceView {
         self.0.lock_irqsave().user_namespace().clone()
     }
 
-    fn visible(&self, id: ax_net::InterfaceId) -> bool {
-        self.is_root() || id == ax_net::InterfaceId::LOOPBACK
+    fn project(&self, mut info: InterfaceInfo) -> Option<InterfaceInfo> {
+        if self.is_root() {
+            return Some(info);
+        }
+        if info.id != InterfaceId::LOOPBACK {
+            return None;
+        }
+        let namespace = self.0.lock_irqsave();
+        info.ipv4 = namespace.loopback_address;
+        info.flags.set(
+            InterfaceFlags::UP | InterfaceFlags::RUNNING,
+            namespace.loopback_up,
+        );
+        Some(info)
     }
 
-    pub(crate) fn interfaces(&self) -> impl Iterator<Item = ax_net::InterfaceInfo> + '_ {
+    pub(crate) fn interfaces(&self) -> impl Iterator<Item = InterfaceInfo> + '_ {
         ax_net::interfaces()
             .into_iter()
-            .filter(|info| self.visible(info.id))
+            .filter_map(|info| self.project(info))
     }
 
-    pub(crate) fn interface_by_id(&self, id: ax_net::InterfaceId) -> Option<ax_net::InterfaceInfo> {
-        self.visible(id)
-            .then(|| ax_net::interface_by_id(id))
-            .flatten()
+    pub(crate) fn interface_by_id(&self, id: InterfaceId) -> Option<InterfaceInfo> {
+        self.project(ax_net::interface_by_id(id)?)
     }
 
-    pub(crate) fn interface_by_name(&self, name: &str) -> Option<ax_net::InterfaceInfo> {
-        ax_net::interface_by_name(name).filter(|info| self.visible(info.id))
+    pub(crate) fn interface_by_name(&self, name: &str) -> Option<InterfaceInfo> {
+        self.project(ax_net::interface_by_name(name)?)
+    }
+
+    pub(crate) fn set_loopback_up(&self, up: bool) {
+        self.0.lock_irqsave().loopback_up = up;
+    }
+
+    pub(crate) fn update_loopback_address(&self, add: bool) -> StarryResult {
+        let mut namespace = self.0.lock_irqsave();
+        match (add, namespace.loopback_address.is_some()) {
+            (true, true) => return Err(StarryError::AlreadyExists),
+            (false, false) => return Err(Errno::EADDRNOTAVAIL.into()),
+            _ => namespace.loopback_address = add.then_some(Ipv4InterfaceConfig::LOOPBACK),
+        }
+        Ok(())
     }
 
     pub(crate) fn default_routes(&self) -> impl Iterator<Item = ax_net::RouteInfo> + '_ {
         ax_net::default_routes()
             .into_iter()
-            .filter(|route| self.visible(route.interface_id))
+            .filter(|_| self.is_root())
     }
 }

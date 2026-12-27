@@ -175,6 +175,14 @@ pub struct Ipv4InterfaceConfig {
     pub gateway: Option<Ipv4Address>,
 }
 
+impl Ipv4InterfaceConfig {
+    /// Default IPv4 configuration of the loopback interface.
+    pub const LOOPBACK: Self = Self {
+        address: Ipv4Cidr::new(Ipv4Address::LOCALHOST, 8),
+        gateway: None,
+    };
+}
+
 /// DNS server origin.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum DnsSource {

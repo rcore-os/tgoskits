@@ -424,9 +424,20 @@ impl Starry {
     }
 
     async fn run_build_request(&mut self, request: ResolvedStarryRequest) -> anyhow::Result<()> {
+        self.build_kernel(request).await.map(|_| ())
+    }
+
+    pub(crate) async fn build_kernel(
+        &mut self,
+        request: ResolvedStarryRequest,
+    ) -> anyhow::Result<PathBuf> {
         self.app.set_debug_mode(request.debug)?;
         let cargo = build::load_cargo_config(&request, self.app.workspace_context())?;
-        self.build_artifact(&request, cargo).await.map(|_| ())
+        Ok(self
+            .build_artifact(&request, cargo)
+            .await?
+            .elf_path()
+            .to_owned())
     }
 
     async fn run_uboot_request(&mut self, request: ResolvedStarryRequest) -> anyhow::Result<()> {

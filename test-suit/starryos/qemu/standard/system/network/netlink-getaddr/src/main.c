@@ -36,6 +36,8 @@
 
 #define IFA_ADDRESS 1
 #define IFA_LOCAL 2
+#define IFA_FLAGS 8
+#define IFA_F_PERMANENT 0x80
 
 #define NLMSG_ALIGNTO 4U
 #define NLMSG_ALIGN(len) (((len) + NLMSG_ALIGNTO - 1) & ~(NLMSG_ALIGNTO - 1))
@@ -216,15 +218,31 @@ static int recv_addr_dump(int fd, int seq)
                 continue;
             }
 
+            if (hdr->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifaddrmsg))) {
+                check(0, "RTM_NEWADDR includes ifaddrmsg");
+                return -1;
+            }
             struct ifaddrmsg *ifa = NLMSG_DATA(hdr);
             int attr_len = IFA_PAYLOAD(hdr);
+            int is_loopback = 0, flags_count = 0;
+            uint32_t flags = 0;
             check(ifa->ifa_family == AF_INET, "RTM_NEWADDR uses AF_INET");
             for (struct rtattr *attr = IFA_RTA(ifa); RTA_OK(attr, attr_len);
                  attr = RTA_NEXT(attr, attr_len)) {
                 if (attr->rta_type == IFA_LOCAL || attr->rta_type == IFA_ADDRESS) {
-                    saw_loopback |= attr_contains_ipv4(attr, loopback);
+                    is_loopback |= attr_contains_ipv4(attr, loopback);
+                } else if (attr->rta_type == IFA_FLAGS) {
+                    ++flags_count;
+                    check(RTA_PAYLOAD(attr) == sizeof(flags), "IFA_FLAGS is a u32");
+                    if (RTA_PAYLOAD(attr) == sizeof(flags))
+                        memcpy(&flags, RTA_DATA(attr), sizeof(flags));
                 }
             }
+            check(flags_count == 1 && (uint8_t)flags == ifa->ifa_flags,
+                  "each IPv4 address carries IFA_FLAGS matching the header");
+            if (is_loopback)
+                check(flags & IFA_F_PERMANENT, "loopback address is permanent");
+            saw_loopback |= is_loopback;
         }
     }
 

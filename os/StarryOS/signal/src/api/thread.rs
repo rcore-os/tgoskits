@@ -571,7 +571,10 @@ impl ThreadSignalManager {
         // RISC-V mcontext restores every user-visible register. Preserve the
         // live kernel-owned sstatus instead of copying it from the user stack.
         #[cfg(target_arch = "riscv64")]
-        frame.ucontext.mcontext.restore(uctx);
+        {
+            frame.ucontext.mcontext.restore(uctx);
+            uctx.restore_signal_vector(&frame.uctx);
+        }
         #[cfg(not(target_arch = "riscv64"))]
         {
             // Validate the candidate before publishing any frame state.

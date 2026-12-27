@@ -34,9 +34,25 @@ pub fn has_hypervisor_extension() -> bool {
     with_detect_trap::<0x680>().0 == 0
 }
 
+/// Allow U-mode CBO.ZERO on this hart where the environment supports it.
+#[cfg(feature = "riscv-zicboz")]
+pub(super) fn enable_user_cbo_zero() {
+    const SENVCFG: usize = 0x10a;
+    const CBZE: usize = 1 << 7;
+    riscv::interrupt::supervisor::free(|| {
+        if with_detect_trap::<SENVCFG>().0 == 0 {
+            // SAFETY: The probe confirmed senvcfg on this hart. Set only
+            // CBZE, leaving other controls intact. Unsupported CBZE is WARL.
+            unsafe {
+                asm!("csrs {csr}, {mask}", csr = const SENVCFG, mask = in(reg) CBZE, options(nostack));
+            }
+        }
+    });
+}
+
 /// Returns this hart's standard vector register length in bytes, if available.
 /// The probe preserves the vector bank and the original supervisor status.
-#[cfg(feature = "virtualization")]
+#[cfg(any(feature = "virtualization", feature = "riscv-vector"))]
 pub fn vector_register_bytes() -> Option<usize> {
     riscv::interrupt::supervisor::free(|| {
         let saved = sstatus::read().bits();

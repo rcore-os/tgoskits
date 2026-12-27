@@ -8,6 +8,7 @@ use axfs_ng_vfs::VfsError;
 
 use super::proc_file;
 use crate::{
+    namespace::UserNamespace,
     pseudofs::{
         DirMaker, RwFile, SimpleFile, SimpleFileOperation, SimpleFs,
         static_dir::{StaticDir, StaticEntry, make_entry},
@@ -16,23 +17,10 @@ use crate::{
 };
 
 static BOOT_ID: LazyInit<String> = LazyInit::new();
-fn boot_id_proc_file(fs: Arc<SimpleFs>) -> Option<Arc<SimpleFile>> {
-    // Linux `proc_do_uuid()` draws boot_id from the CRNG. An unseeded CRNG
-    // would publish a predictable identifier, so the file stays absent.
-    if !crate::random::rng_is_initialized() {
-        return None;
-    }
-    let boot_id = BOOT_ID
-        .get_or_init(|| {
-            let mut random_bytes = [0; 16];
-            crate::random::get_random_bytes(&mut random_bytes);
-            format_boot_id(random_bytes)
-        })
-        .clone();
-    Some(proc_file(fs, 0o444, move || Ok(boot_id.clone())))
-}
 
-fn format_boot_id(mut random_bytes: [u8; 16]) -> String {
+fn random_uuid() -> String {
+    let mut random_bytes = [0; 16];
+    crate::random::get_random_bytes(&mut random_bytes);
     random_bytes[6] = (random_bytes[6] & 0x0f) | 0x40;
     random_bytes[8] = (random_bytes[8] & 0x3f) | 0x80;
 
@@ -202,7 +190,7 @@ macro_rules! sysctl_entry {
 }
 
 macro_rules! sysctl_readonly {
-    ($name:literal, $text:literal) => {
+    ($name:literal, $text:expr) => {
         sysctl_entry!($name, |fs| proc_file(fs.clone(), 0o444, || Ok($text)))
     };
 }
@@ -233,6 +221,9 @@ fn ngroups_max_proc_file(fs: &Arc<SimpleFs>) -> Arc<SimpleFile> {
 const SYSCTL_KERNEL: &[SysctlEntry] = &[
     sysctl_entry!("pid_max", |fs| unsupported_limit_sysctl_file(fs, "32768\n")),
     sysctl_entry!("ngroups_max", |fs| ngroups_max_proc_file(fs)),
+    // Overflow IDs are fixed until namespace projection supports changing them.
+    sysctl_readonly!("overflowuid", format!("{}\n", UserNamespace::OVERFLOW_UID)),
+    sysctl_readonly!("overflowgid", format!("{}\n", UserNamespace::OVERFLOW_GID)),
     sysctl_readonly!("osrelease", "6.6.0-starry\n"),
     sysctl_readonly!("ostype", "Linux\n"),
     sysctl_entry!("hostname", |fs| uts_name_proc_file(
@@ -249,13 +240,18 @@ const SYSCTL_KERNEL: &[SysctlEntry] = &[
     sysctl_readonly!("perf_event_max_sample_rate", "100000\n"),
 ];
 
-const SYSCTL_RANDOM: &[SysctlEntry] = &[StaticEntry {
-    name: "boot_id",
-    make: |fs, reference| {
-        let file = boot_id_proc_file(fs.clone()).ok_or(VfsError::NotFound)?;
-        Ok(make_entry(file.into(), reference))
-    },
-}];
+// Keep both identifiers unavailable until the kernel RNG has trusted entropy.
+fn uuid_proc_file(fs: &Arc<SimpleFs>, generate: fn() -> String) -> Result<Arc<SimpleFile>, VfsError> {
+    if !crate::random::rng_is_initialized() {
+        return Err(VfsError::NotFound);
+    }
+    Ok(proc_file(fs.clone(), 0o444, move || Ok(generate())))
+}
+
+const SYSCTL_RANDOM: &[SysctlEntry] = &[
+    sysctl_entry!("boot_id", |fs| uuid_proc_file(fs, || BOOT_ID.get_or_init(random_uuid).clone())?),
+    sysctl_entry!("uuid", |fs| uuid_proc_file(fs, random_uuid)?),
+];
 
 const SYSCTL_VM: &[SysctlEntry] = &[
     sysctl_readonly!("overcommit_memory", "0\n"),

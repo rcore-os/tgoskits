@@ -77,6 +77,7 @@ enum Commands {
         command: board::Command,
     },
     /// TGOS image management
+    #[command(name = "images", visible_alias = "image")]
     Image(image::ImageArgs),
     /// Fetch verified OVMF firmware and print its paths as JSON
     Ovmf(support::ovmf::OvmfArgs),

@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #define CAP_VERSION_3 0x20080522U
+#define SETGID_CAP (1ULL << 6)
 #define SERVICE_CAPS ((1ULL << 8) | (1ULL << 10) | (1ULL << 13))
 #define KEEP_CAPS_VALUE (1UL << 4)
 #define KEEP_CAPS_LOCKED (1UL << 5)
@@ -130,7 +131,8 @@ static int snapshot_read(struct exec_snapshot *state)
 
 static int root_fixture(const char *kind)
 {
-    return strcmp(kind, "root-suid") == 0 || strcmp(kind, "root-sgid") == 0 ||
+    return strcmp(kind, "root-sgid-change") == 0 ||
+           strcmp(kind, "root-suid") == 0 || strcmp(kind, "root-sgid") == 0 ||
            strcmp(kind, "root-sgid-noexec") == 0;
 }
 
@@ -154,6 +156,7 @@ int ordinary_exec_probe(int argc, char **argv)
     ino_t expected_namespace = (ino_t)strtoull(argv[8], NULL, 16);
     int mixed_ids = strcmp(kind, "ids") == 0;
     int namespaced = strcmp(kind, "namespace") == 0;
+    int change_group = strcmp(kind, "root-sgid-change") == 0 && !nnp;
     int active_setid = strcmp(kind, "setid") == 0;
     int root = root_fixture(kind);
     struct exec_snapshot state;
@@ -161,15 +164,15 @@ int ordinary_exec_probe(int argc, char **argv)
         perror("ordinary exec output snapshot");
         return 1;
     }
-    uint64_t expected_ambient = active_setid ? 0 : ambient;
+    uint64_t expected_ambient = active_setid || change_group ? 0 : ambient;
     uint64_t expected_permitted = root || active_setid
                                      ? bounding | inheritable | expected_ambient
                                      : expected_ambient;
     uid_t uid = namespaced ? 3000 : root ? 0 : 1000;
     uid_t euid = active_setid ? 0 : uid;
     gid_t gid = namespaced ? 4000 : root ? 0 : 1000;
-    gid_t egid = mixed_ids ? 1001 : gid;
-    int secure = mixed_ids || active_setid;
+    gid_t egid = mixed_ids || change_group ? 1001 : gid;
+    int secure = mixed_ids || active_setid || change_group;
     /* root-suid deliberately regains permitted bits. commit_creds revokes
      * dumpability/pdeath even though that root exec has AT_SECURE == 0. */
     int commit_revoke = active_setid || strcmp(kind, "root-suid") == 0;
@@ -285,10 +288,12 @@ static int ordinary_exec_child(const char *self, int use_execveat,
     const char *kind = scenario ? scenario : use_execveat ? "execveat" : "execve";
     int root = root_fixture(kind);
     char fixture[128];
-    if (root || strcmp(kind, "setid") == 0) {
+    int denied_group = strcmp(kind, "sgid-unsupported") == 0;
+    if (root || denied_group || strcmp(kind, "setid") == 0) {
+        int change_group = denied_group || strcmp(kind, "root-sgid-change") == 0;
         mode_t mode = strcmp(kind, "root-sgid-noexec") == 0 ? 02744
-                    : strcmp(kind, "root-sgid") == 0 ? 02755 : 04755;
-        gid_t group = strcmp(kind, "root-sgid-noexec") == 0 ? 1001 : 0;
+                    : change_group || strcmp(kind, "root-sgid") == 0 ? 02755 : 04755;
+        gid_t group = change_group || strcmp(kind, "root-sgid-noexec") == 0 ? 1001 : 0;
         if (copy_setid_fixture(self, fixture, sizeof(fixture), 0, group, mode) != 0) {
             perror("set-ID fixture");
             return 1;
@@ -394,7 +399,7 @@ static int ordinary_exec_child(const char *self, int use_execveat,
         close(fd);
     fprintf(stderr, "EXEC_REJECTED: kind=%s entry=%s ret=%ld errno=%d unchanged=%d\n",
             kind, use_execveat ? "execveat" : "execve", ret, error, unchanged);
-    return unchanged && strcmp(kind, "setid") == 0 ? error : 254;
+    return unchanged && (denied_group || strcmp(kind, "setid") == 0) ? error : 254;
 }
 
 static int run_child(const char *self, int entry, uint64_t ambient,
@@ -431,6 +436,17 @@ int ordinary_exec_cases(const char *self)
             if (result == 0) ++passed; else ++failed;
             printf("%s: ordinary exec entry=%u state=%u child_exit=%d\n",
                    result == 0 ? "PASS" : "FAIL", entry, i, result);
+        }
+        int rejection = run_child(self, entry, SERVICE_CAPS, 0, 0, "sgid-unsupported", NULL);
+        if (rejection == EOPNOTSUPP) ++passed; else ++failed;
+        printf("%s: unsupported group transition entry=%u child_exit=%d\n",
+               rejection == EOPNOTSUPP ? "PASS" : "FAIL", entry, rejection);
+        for (int nnp = 0; nnp <= 1; ++nnp) {
+            int result = run_child(self, entry, SERVICE_CAPS, SETGID_CAP, nnp,
+                                   "root-sgid-change", NULL);
+            if (result == 0) ++passed; else ++failed;
+            printf("%s: group transition entry=%u nnp=%d child_exit=%d\n",
+                   result == 0 ? "PASS" : "FAIL", entry, nnp, result);
         }
         for (unsigned i = 0; i < sizeof(fixtures) / sizeof(fixtures[0]); ++i) {
             int result = run_child(self, entry, SERVICE_CAPS, 0, 0, fixtures[i], NULL);
