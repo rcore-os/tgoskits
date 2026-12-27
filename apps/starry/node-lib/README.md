@@ -12,7 +12,8 @@ Each module is a self-contained carpet that exercises one library's public API s
 exact golden output computed from each library's documented behaviour at its pinned version —
 the library versions are locked by `assets/package-lock.json`). A
 module prints an anchored `*_DONE` marker only when its internal fail count is zero;
-`run-nlib.sh` runs every module and emits `TEST PASSED` only when all of them pass (no skip).
+`run-nlib.sh` runs every module and emits `TEST PASSED` after all seven pass and its
+temporary output directory has been removed.
 
 ## Run
 
@@ -34,6 +35,27 @@ npm registry at build time and injected into the overlay). A developer with a lo
 can point `NLIB_NPM_CACHE` or `NODE_DL_ROOT` at it (`--prefer-offline`, falls back to the
 network on a miss); optional offline apk fallback uses `NODE_APK_CACHE/<arch>-node<major>`
 (with legacy `<arch>/` fallback kept for Node 22).
+
+## Linux baseline
+
+On Linux with Node.js 22 and npm installed, use the same lockfile, test sources,
+and runner as the StarryOS app. Run these commands from the app directory.
+
+```sh
+(
+  set -e
+  test_dir=$(mktemp -d)
+  trap 'rm -r -- "$test_dir"' EXIT
+  trap 'exit 1' HUP INT TERM
+  cp assets/package.json assets/package-lock.json "$test_dir/"
+  cp -R programs/carpets "$test_dir/"
+  npm --prefix "$test_dir" ci --omit=optional --no-audit --no-fund
+  NODE_LIB_DIR="$test_dir" NODE_LIB_NODE="$(command -v node)" sh programs/run-nlib.sh
+)
+```
+
+A module passes when Node exits successfully and emits its exact `*_DONE` line.
+The example removes its test directory on exit, including when `npm ci` or the runner fails.
 
 ## Coverage
 

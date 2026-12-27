@@ -37,7 +37,7 @@ name = "global_allocator"
 [dependencies]
 ax-crate-interface = { workspace = true }
 ax-memory-addr = { workspace = true }
-ax-sync = { workspace = true }
+ax-sync = { workspace = true, default-features = false, features = ["spin"] }
 log.workspace = true
 
 [features]

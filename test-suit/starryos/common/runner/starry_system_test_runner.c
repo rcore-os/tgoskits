@@ -364,6 +364,74 @@ static void free_test_names(char **names, size_t count)
     free(names);
 }
 
+/* Only the sorted LTP suffix of the batch needs a runtest command. */
+static int index_ltp_commands(char **names, size_t count, char **commands)
+{
+    FILE *file = fopen("/opt/ltp/Version", "r");
+    if (!file) {
+        perror("open LTP version");
+        return -1;
+    }
+    char version[32];
+    int valid = fgets(version, sizeof(version), file) &&
+                strcspn(version, "\r\n") == 8 && !strncmp(version, "20260529", 8) &&
+                fgetc(file) == EOF && !ferror(file);
+    fclose(file);
+    if (!valid) {
+        fprintf(stderr, "expected LTP version 20260529\n");
+        return -1;
+    }
+
+    file = fopen("/opt/ltp/runtest/syscalls", "r");
+    if (!file) {
+        perror("open LTP syscall manifest");
+        return -1;
+    }
+    char *line = NULL;
+    size_t capacity = 0;
+    int result = -1;
+    while (getline(&line, &capacity, file) >= 0) {
+        char *rest = NULL;
+        char *id = strtok_r(line, " \t\r\n", &rest);
+        if (!id || *id == '#')
+            continue;
+        char name[CASE_PATH_CAPACITY];
+        int n = snprintf(name, sizeof(name), LTP_SYSCALLS_PREFIX "%s", id);
+        if (n < 0 || (size_t)n >= sizeof(name))
+            continue;
+        const char *key = name;
+        char **entry = bsearch(&key, names, count, sizeof(*names), compare_names);
+        if (!entry)
+            continue;
+
+        size_t index = entry - names;
+        if (rest) {
+            rest += strspn(rest, " \t");
+            rest[strcspn(rest, "\r\n")] = '\0';
+        }
+        if (commands[index] || !rest || !*rest) {
+            fprintf(stderr, "duplicate or empty LTP runtest entry: %s\n", id);
+            goto out;
+        }
+        commands[index] = strdup(rest);
+        if (!commands[index])
+            goto out;
+    }
+    if (!feof(file) || ferror(file))
+        goto out;
+    for (size_t i = 0; i < count; ++i) {
+        if (!commands[i]) {
+            fprintf(stderr, "missing LTP runtest entry: %s\n", names[i]);
+            goto out;
+        }
+    }
+    result = 0;
+out:
+    free(line);
+    fclose(file);
+    return result;
+}
+
 static int collect_test_names(char ***collected_names, size_t *count)
 {
     *collected_names = NULL;
@@ -557,6 +625,7 @@ int main(int argc, char **argv)
     enum test_phase current_phase = TEST_PHASE_NONE;
     struct timespec suite_start = monotonic_now();
 
+    char **commands = NULL;
     int fixture_failed = prepare_cgroup_fixture(names, name_count) != 0;
     int suite_status = fixture_failed ? STARRY_TEST_STATUS_CLEANUP_FAILED :
                                        STARRY_TEST_STATUS_PASS;
@@ -575,8 +644,21 @@ int main(int argc, char **argv)
             printf("STARRY_SYSTEM_PHASE_BEGIN: %s\n",
                    test_phase_name(current_phase));
             fflush(stdout);
+            if (next_phase == TEST_PHASE_LTP_SYSCALLS) {
+                commands = calloc(name_count, sizeof(*commands));
+                if (!commands || index_ltp_commands(names + index, name_count - index,
+                                                     commands + index) != 0) {
+                    suite_status = STARRY_TEST_STATUS_FAIL;
+                    break;
+                }
+            }
         }
 
+        if (commands && setenv("STARRY_LTP_COMMAND", commands[index], 1) != 0) {
+            perror("set LTP command");
+            suite_status = STARRY_TEST_STATUS_FAIL;
+            break;
+        }
         total += 1;
         struct timespec start = monotonic_now();
         printf("STARRY_SYSTEM_TEST_BEGIN: %s\n", path);
@@ -624,6 +706,8 @@ int main(int argc, char **argv)
             break;
         }
     }
+    if (commands)
+        free_test_names(commands, name_count);
     free_test_names(names, name_count);
     if (current_phase != TEST_PHASE_NONE) {
         printf("STARRY_SYSTEM_PHASE_END: %s\n", test_phase_name(current_phase));

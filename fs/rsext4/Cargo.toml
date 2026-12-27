@@ -12,7 +12,7 @@ license = "Apache-2.0"
 
 [dependencies]
 bitflags.workspace = true
-ax-sync = { workspace = true, features = ["sleep"] }
+ax-sync = { workspace = true, default-features = false, features = ["mutex"] }
 thiserror.workspace = true
 vstd = { version = "=0.0.0-2026-12-20-0236", default-features = false, features = ["alloc"], optional = true }
 
@@ -20,6 +20,7 @@ vstd = { version = "=0.0.0-2026-12-20-0236", default-features = false, features 
 default = ["USE_MULTILEVEL_CACHE"]
 host-test = ["std"]
 std = []
+lock-api = ["ax-sync/lock-api"]
 USE_MULTILEVEL_CACHE = [] #启用多级缓存
 verus = ["dep:vstd"]
 

@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, vec::Vec};
 
-use fdt_edit::{Fdt, NodeId, Property};
+use fdt_edit::{Fdt, NodeId, NodeType, Property};
 
 use super::tree::checked_node_phandle;
 use crate::{AxVmResult, ax_err_type};
@@ -24,6 +24,87 @@ pub(super) fn phandle_index(fdt: &Fdt) -> AxVmResult<BTreeMap<u32, NodeId>> {
         }
     }
     Ok(handles)
+}
+
+pub(super) struct InterruptRef {
+    pub(super) controller: NodeId,
+    pub(super) specifier: Vec<u32>,
+}
+
+// DTSpec 2.4.1.2: without an explicit interrupt-parent, follow the tree.
+// Stop at the first interrupt domain before following its own upstream IRQ.
+fn interrupt_parent(
+    source: &Fdt,
+    handles: &BTreeMap<u32, NodeId>,
+    node: NodeId,
+) -> AxVmResult<NodeId> {
+    let invalid = || invalid_reference(source, node, "interrupt-parent");
+    let mut current = node;
+    // A phandle can refer back to a previously visited node.
+    for _ in 0..source.node_count() {
+        let child = source.node(current).ok_or_else(invalid)?;
+        current = if let Some(parent) = child.get_property("interrupt-parent") {
+            if parent.data.len() != 4 {
+                return Err(invalid());
+            }
+            *handles
+                .get(&parent.get_u32().ok_or_else(invalid)?)
+                .ok_or_else(invalid)?
+        } else {
+            source.parent_of(current).ok_or_else(invalid)?
+        };
+        if source
+            .node(current)
+            .is_some_and(|n| n.get_property("#interrupt-cells").is_some())
+        {
+            return Ok(current);
+        }
+    }
+    Err(invalid())
+}
+
+/// Reads the effective interrupt references used by the device driver.
+pub(super) fn interrupts(
+    source: &Fdt,
+    handles: &BTreeMap<u32, NodeId>,
+    node: NodeType<'_>,
+) -> AxVmResult<Vec<InterruptRef>> {
+    let Some(property) = node.as_node().get_property("interrupts-extended") else {
+        let Some(interrupts) = node
+            .as_node()
+            .get_property("interrupts")
+            .filter(|p| !p.data.is_empty())
+        else {
+            return Ok(Vec::new());
+        };
+        let provider = interrupt_parent(source, handles, node.id())?;
+        let invalid = || invalid_reference(source, node.id(), "interrupts");
+        let cells = cell_count(source, provider, "#interrupt-cells", None)?;
+        if cells == 0 || !interrupts.data.len().is_multiple_of(cells * 4) {
+            return Err(invalid());
+        }
+        let mut data = interrupts.get_u32_iter();
+        return Ok((0..interrupts.data.len() / (cells * 4))
+            .map(|_| InterruptRef {
+                controller: provider,
+                specifier: data.by_ref().take(cells).collect(),
+            })
+            .collect());
+    };
+    // DTSpec 2.4.1.3 gives this property precedence over `interrupts`.
+    let offsets = reference_offsets(source, handles, node.id(), property)?
+        .expect("interrupts-extended uses provider argument cells");
+    let cells = property.get_u32_iter().collect::<Vec<_>>();
+    let end_offsets = offsets.iter().copied().skip(1).chain(Some(cells.len()));
+    Ok(offsets
+        .iter()
+        .copied()
+        .zip(end_offsets)
+        .map(|(start, end)| InterruptRef {
+            controller: handles[&cells[start]],
+            specifier: cells[start + 1..end].to_vec(),
+        })
+        .collect())
 }
 
 /// Returns only phandle positions, never provider-specific argument cells.
@@ -150,7 +231,12 @@ pub(super) fn reference_offsets(
     Ok(Some(offsets))
 }
 
-fn cell_count(fdt: &Fdt, node: NodeId, name: &str, default: Option<usize>) -> AxVmResult<usize> {
+pub(super) fn cell_count(
+    fdt: &Fdt,
+    node: NodeId,
+    name: &str,
+    default: Option<usize>,
+) -> AxVmResult<usize> {
     let property = fdt.node(node).and_then(|node| node.get_property(name));
     match property {
         Some(property) if property.data.len() == 4 => Ok(property.get_u32().unwrap() as usize),
