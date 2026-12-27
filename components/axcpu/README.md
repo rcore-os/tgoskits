@@ -86,7 +86,7 @@ CPU 层定义需要外部提供的服务，最终系统通过 `trait-ffi` 绑定
 
 ### 4.1 现场所有权
 
-`arch/riscv64/entry/guest.S` 是 RISC-V 客户机进入、退出的唯一汇编实现。整数寄存器使用共享 `GeneralRegisters`，FP 指令复用原生上下文的 `PUSH_FLOAT_REGS` 和 `POP_FLOAT_REGS`。宿主 FP、FCSR、TLS、scratch 和状态寄存器在返回 Rust 前恢复，退出 CSR 在同一窗口保存为按值现场。
+`arch/riscv/riscv64/entry/guest.S` 是 RISC-V 客户机进入、退出的唯一汇编实现。整数寄存器使用共享 `GeneralRegisters`，FP 指令复用原生上下文的 `PUSH_FLOAT_REGS` 和 `POP_FLOAT_REGS`。宿主 FP、FCSR、TLS、scratch 和状态寄存器在返回 Rust 前恢复，退出 CSR 在同一窗口保存为按值现场。
 
 `PerCpu` 不可跨线程传递，保存本 hart 启用前的 HEDELEG、HIDELEG、HCOUNTEREN、HVIP 和 HGATP。启用时探测支持的 G-stage 几何并恢复原根；关闭时恢复保存的寄存器。`VirtualizationError` 区分硬件不可用、不支持现有分页模式、重复启用和未启用。宿主物理 IRQ 来源使能由 AxVM 集成层保留。
 

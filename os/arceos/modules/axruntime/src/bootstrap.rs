@@ -1,6 +1,6 @@
 //! Primary CPU boot orchestration.
 
-use core::sync::atomic::Ordering;
+use ax_atomic::Ordering;
 
 const LOGO: &str = r#"
        d8888                            .d88888b.   .d8888b.
@@ -129,7 +129,7 @@ pub fn rust_main(cpu_id: usize, arg: usize) -> ! {
     crate::cpufreq::prepare_host_native_power_policy(ax_hal::boot::bootargs())
         .unwrap_or_else(|error| panic!("invalid host native CPU DVFS policy: {error}"));
 
-    #[cfg(feature = "std-compat")]
+    #[cfg(all(feature = "std-compat", not(target_os = "none")))]
     crate::panic_output::install_std_hook();
 
     #[cfg(kernel_tls)]

@@ -18,7 +18,7 @@ pub(super) fn find_enabled_node<'a, T>(
         }
         let parent_cells = buses.last().map_or(0, |parent| parent.address_cells);
         let _ = buses.push(Bus {
-            #[cfg(any(not(target_arch = "riscv64"), test))]
+            #[cfg(any(not(any(target_arch = "riscv32", target_arch = "riscv64")), test))]
             name: node.name(),
             ranges: node.find_property("ranges").map(|p| p.data()),
             address_cells: node.address_cells,
@@ -30,7 +30,7 @@ pub(super) fn find_enabled_node<'a, T>(
 }
 
 pub(super) struct Bus<'a> {
-    #[cfg(any(not(target_arch = "riscv64"), test))]
+    #[cfg(any(not(any(target_arch = "riscv32", target_arch = "riscv64")), test))]
     pub(super) name: &'a str,
     ranges: Option<fdt_raw::data::Bytes<'a>>,
     address_cells: u8,

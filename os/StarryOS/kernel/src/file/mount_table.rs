@@ -1,5 +1,5 @@
 use alloc::{borrow::Cow, string::String, sync::Arc};
-use core::sync::atomic::{AtomicU64, Ordering};
+use ax_atomic::{AtomicU64, Ordering};
 
 use ax_fs_ng::vfs::{FileBackend, FileFlags};
 use axfs_ng_vfs::{

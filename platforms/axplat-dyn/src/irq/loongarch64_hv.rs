@@ -1,5 +1,4 @@
-use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
-
+use ax_atomic::{AtomicPtr, AtomicUsize, Ordering};
 use ax_plat::irq::{IrqId, IrqSource, LoongArchHvIrqIf};
 
 use super::IrqIfImpl;

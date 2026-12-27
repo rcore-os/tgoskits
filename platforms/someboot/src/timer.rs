@@ -95,12 +95,17 @@ pub(crate) fn resume_masked_level_oneshot(
 }
 
 /// Keeps platform clock-event deadlines ahead of the current raw counter.
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", test))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "riscv32",
+    target_arch = "riscv64",
+    test
+))]
 pub(crate) fn next_cpu_timer_deadline(now: u64, requested: u64) -> u64 {
     requested.max(now.saturating_add(1))
 }
 
-#[cfg(any(target_arch = "riscv64", test))]
+#[cfg(any(target_arch = "riscv32", target_arch = "riscv64", test))]
 pub(crate) mod riscv64_interval {
     /// Returns the SBI comparator value used to disarm a one-shot timer.
     pub(crate) const fn stopped_deadline() -> u64 {
@@ -141,7 +146,7 @@ pub fn freq() -> usize {
 
 /// Get the current timer tick count.
 #[inline]
-pub fn ticks() -> usize {
+pub fn ticks() -> u64 {
     crate::arch::Arch::systimer_tick()
 }
 
@@ -155,13 +160,13 @@ pub fn scheduler_clock_stability() -> CounterStability {
 /// Convert ticks to Duration.
 #[inline]
 #[cfg(not(target_arch = "x86_64"))]
-pub fn ticks_to_duration(ticks: usize) -> Duration {
+pub fn ticks_to_duration(ticks: u64) -> Duration {
     ticks_to_duration_at_frequency(ticks, freq())
 }
 
 /// Converts ticks using the counter frequency supplied by its owner.
 #[inline]
-pub fn ticks_to_duration_at_frequency(ticks: usize, freq: usize) -> Duration {
+pub fn ticks_to_duration_at_frequency(ticks: u64, freq: usize) -> Duration {
     if freq == 0 {
         return Duration::ZERO;
     }
@@ -174,20 +179,20 @@ pub fn ticks_to_duration_at_frequency(ticks: usize, freq: usize) -> Duration {
 /// Convert Duration to ticks.
 #[inline]
 #[cfg(not(target_arch = "x86_64"))]
-pub fn duration_to_ticks(duration: Duration) -> usize {
+pub fn duration_to_ticks(duration: Duration) -> u64 {
     duration_to_ticks_at_frequency(duration, freq())
 }
 
 /// Converts a duration using the counter frequency supplied by its owner.
 #[inline]
-pub fn duration_to_ticks_at_frequency(duration: Duration, freq: usize) -> usize {
+pub fn duration_to_ticks_at_frequency(duration: Duration, freq: usize) -> u64 {
     if freq == 0 {
         return 0;
     }
     // duration.as_nanos() * freq / 1_000_000_000
     // Use u128 to avoid overflow
     let ticks = (duration.as_nanos() * freq as u128) / NANOS_PER_SEC as u128;
-    ticks as _
+    ticks as u64
 }
 
 /// Get the elapsed time since boot.
@@ -264,6 +269,15 @@ mod tests {
             usize::MAX & !3
         );
         assert_eq!(loongarch64_interval::stopped_ticks(), usize::MAX & !3);
+    }
+
+    #[test]
+    fn ticks_past_the_32_bit_boundary_keep_full_width() {
+        let freq = 320_000_000;
+        let boundary = 1u64 << 32;
+        let duration = ticks_to_duration_at_frequency(boundary, freq);
+        assert_eq!(duration.as_nanos(), 13_421_772_800);
+        assert_eq!(duration_to_ticks_at_frequency(duration, freq), boundary);
     }
 
     #[test]

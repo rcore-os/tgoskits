@@ -265,17 +265,17 @@ pub enum IdleOfflineRejection {
 }
 
 #[cfg(feature = "fault-injection")]
-static IDLE_OFFLINE_REJECTION: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+static IDLE_OFFLINE_REJECTION: ax_atomic::AtomicU8 = ax_atomic::AtomicU8::new(0);
 
 #[cfg(feature = "fault-injection")]
 pub(crate) fn record_idle_offline_rejection(reason: IdleOfflineRejection) {
-    IDLE_OFFLINE_REJECTION.store(reason as u8, core::sync::atomic::Ordering::Release);
+    IDLE_OFFLINE_REJECTION.store(reason as u8, ax_atomic::Ordering::Release);
 }
 
 /// Reads the last serial probe's rejection after its locks have been released.
 #[cfg(feature = "fault-injection")]
 pub fn idle_offline_rejection() -> IdleOfflineRejection {
-    match IDLE_OFFLINE_REJECTION.load(core::sync::atomic::Ordering::Acquire) {
+    match IDLE_OFFLINE_REJECTION.load(ax_atomic::Ordering::Acquire) {
         1 => IdleOfflineRejection::PlacementPublication,
         2 => IdleOfflineRejection::ThreadTarget,
         3 => IdleOfflineRejection::OwnerPublication,

@@ -1,0 +1,64 @@
+/dts-v1/;
+
+/ {
+    #address-cells = <1>;
+    #size-cells = <1>;
+    model = "ESP32-S31";
+    compatible = "espressif,esp32s31";
+
+    cpus {
+        #address-cells = <1>;
+        #size-cells = <0>;
+        timebase-frequency = <320000000>;
+
+        cpu@1 {
+            device_type = "cpu";
+            reg = <1>;
+            status = "okay";
+            compatible = "riscv";
+        };
+    };
+
+    chosen {
+        bootargs = "ro";
+    };
+
+    memory@50000000 {
+        device_type = "memory";
+        reg = <0x50000000 0x00e78000>;
+    };
+
+    flash-window {
+        compatible = "espressif,esp32s31-flash";
+    };
+
+    uart0: serial@2038a000 {
+        compatible = "esp,esp32s3-uart";
+        reg = <0x2038a000 0x1000>;
+        clock-frequency = <40000000>;
+        current-speed = <115200>;
+        status = "okay";
+    };
+
+    clic: interrupt-controller@10a00000 {
+        #address-cells = <0>;
+        #interrupt-cells = <3>;
+        compatible = "esp,esp32s31-clic";
+        reg = <0x10a00000 0x00020000>, <0x20585000 0x00001000>;
+        reg-names = "clic", "intmatrix";
+        interrupt-controller;
+    };
+
+    emac: ethernet@20350000 {
+        compatible = "esp,esp32s31-dwmac";
+        reg = <0x20350000 0x00004000>;
+        interrupt-parent = <&clic>;
+        interrupts = <36 98 4>;
+        status = "okay";
+    };
+
+    /*
+     * UART0 and the ESP-Hosted flash window shared block are fixed board
+     * resources accessed by the ESP32-S31 drivers, not described in this FDT.
+     */
+};

@@ -1,9 +1,8 @@
 //! Random number generator.
 
-use core::{
-    ffi::{c_int, c_long, c_uint},
-    sync::atomic::{AtomicU64, Ordering::SeqCst},
-};
+use core::ffi::{c_int, c_long, c_uint};
+
+use ax_atomic::{AtomicU64, Ordering::SeqCst};
 
 static SEED: AtomicU64 = AtomicU64::new(0xa2ce_a2ce);
 

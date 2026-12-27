@@ -157,6 +157,10 @@ fn build_info_source_from(
             "runtime.exclusive_cpu_pool currently requires AArch64 host IRQ routing",
         ));
     }
+    let thread_capacity = match config.thread_capacity {
+        Some(capacity) => quote! { Some(#capacity) },
+        None => quote! { None },
+    };
     if nohz_full_mask != 0 && arch != "aarch64" {
         return Err(Error::new(
             ErrorKind::InvalidInput,
@@ -173,6 +177,7 @@ fn build_info_source_from(
         pub const CPU_CAPACITY: usize = #cpu_capacity;
 
         pub const TASK_STACK_SIZE: usize = #task_stack_size;
+        pub const THREAD_CAPACITY: Option<usize> = #thread_capacity;
         pub const SCHEDULER_TICK_INTERVAL_NANOS: u64 = #scheduler_tick_interval_nanos;
         pub const NOHZ_FULL_MASK: u128 = #nohz_full_mask;
         pub const EXCLUSIVE_CPU_POOL: u128 = #exclusive_cpu_pool;

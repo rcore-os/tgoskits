@@ -1,10 +1,9 @@
 //! Immutable VMA descriptions and persistent snapshots.
 
 use alloc::{sync::Arc, vec::Vec};
-use core::{
-    fmt,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::{fmt};
+use ax_atomic::{AtomicU64, Ordering};
+
 
 use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
 use ax_runtime::hal::paging::MappingFlags;

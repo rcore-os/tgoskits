@@ -1,6 +1,6 @@
 //! Process-wide resource limits and compatibility policy.
 
-use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use ax_atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use linux_raw_sys::general::RLIM_NLIMITS;
 
@@ -164,7 +164,7 @@ impl ProcessData {
 #[cfg(axtest)]
 fn resource_limit_read_is_nonblocking_for_test() -> bool {
     use alloc::{string::String, sync::Arc};
-    use core::sync::atomic::{AtomicBool, Ordering};
+    use ax_atomic::{AtomicBool, Ordering};
 
     use linux_raw_sys::general::RLIMIT_RTTIME;
 

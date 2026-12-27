@@ -1,10 +1,15 @@
+#[cfg(not(target_arch = "riscv32"))]
 use ax_memory_addr::VirtAddr;
+#[cfg(not(target_arch = "riscv32"))]
 use ddebug::{ControlFile, DebugOps};
 
+#[cfg(not(target_arch = "riscv32"))]
 use crate::task::current_user_task;
 
+#[cfg(not(target_arch = "riscv32"))]
 pub struct DynamicDebugOps;
 
+#[cfg(not(target_arch = "riscv32"))]
 impl DebugOps for DynamicDebugOps {
     fn write_kernel_text(addr: *mut u8, data: &[u8]) {
         crate::mm::write_kernel_text(VirtAddr::from_mut_ptr_of(addr), data)
@@ -26,11 +31,21 @@ impl DebugOps for DynamicDebugOps {
 ///
 /// # Note
 /// This macro doesn't depend on the derive macro `#[ddebug::named]`, so the 'f' flag can't be used to print the function name.
-#[cfg(feature = "dynamic_debug")]
+#[cfg(all(feature = "dynamic_debug", not(target_arch = "riscv32")))]
 #[macro_export]
 macro_rules! debug {
     ($fmt:literal $(, $arg:expr)* $(,)?) => {{
         ddebug::pr_debug!($crate::dyn_debug::DynamicDebugOps, $fmt $(, $arg)*);
+    }};
+}
+
+/// On rv32 the dynamic-debug backend is unavailable; keep the same macro
+/// surface by forwarding to the normal log macro.
+#[cfg(all(feature = "dynamic_debug", target_arch = "riscv32"))]
+#[macro_export]
+macro_rules! debug {
+    ($fmt:literal $(, $arg:expr)* $(,)?) => {{
+        ax_log::debug!($fmt $(, $arg)*);
     }};
 }
 
@@ -40,11 +55,21 @@ macro_rules! debug {
 ///
 /// # Note
 /// This macro depends on the derive macro `#[ddebug::named]` to work, which will set the function name for the debug site.
-#[cfg(feature = "dynamic_debug")]
+#[cfg(all(feature = "dynamic_debug", not(target_arch = "riscv32")))]
 #[macro_export]
 macro_rules! debug_fn {
     ($fmt:literal $(, $arg:expr)* $(,)?) => {{
         ddebug::pr_debug_fn!($crate::dyn_debug::DynamicDebugOps, $fmt $(, $arg)*);
+    }};
+}
+
+/// On rv32 the dynamic-debug backend is unavailable; keep the same macro
+/// surface by forwarding to the normal log macro.
+#[cfg(all(feature = "dynamic_debug", target_arch = "riscv32"))]
+#[macro_export]
+macro_rules! debug_fn {
+    ($fmt:literal $(, $arg:expr)* $(,)?) => {{
+        ax_log::debug!($fmt $(, $arg)*);
     }};
 }
 
@@ -59,6 +84,7 @@ macro_rules! debug_fn {
 
 /// Initialize dynamic debug subsystem.
 /// This should be called after static keys are initialized, and before any dynamic debug site is hit.
+#[cfg(not(target_arch = "riscv32"))]
 pub fn dynamic_debug_init() -> ControlFile<DynamicDebugOps> {
     info!("debug_init: initializing dynamic debug sites");
     let ctl = ddebug::dynamic_debug_init::<DynamicDebugOps>();

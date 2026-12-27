@@ -90,7 +90,7 @@ RUN set -eux; \
     sha256sum hw/nvram/fw_cfg.c > /usr/local/lib/tgoskits/qemu.source.sha256; \
     ./configure \
       --prefix="/opt/qemu-${QEMU_VERSION}" \
-      --target-list=loongarch64-softmmu,loongarch64-linux-user,riscv64-softmmu,riscv64-linux-user,aarch64-softmmu,aarch64-linux-user,x86_64-softmmu,x86_64-linux-user \
+      --target-list=loongarch64-softmmu,loongarch64-linux-user,riscv32-softmmu,riscv64-softmmu,riscv64-linux-user,aarch64-softmmu,aarch64-linux-user,x86_64-softmmu,x86_64-linux-user \
       --enable-slirp \
       --disable-docs \
       --disable-gtk \

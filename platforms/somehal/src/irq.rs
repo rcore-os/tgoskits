@@ -565,7 +565,7 @@ pub fn irq_setup_by_fdt(irq_parent: DeviceId, irq_cell: &[u32]) -> Result<IrqId,
     setup_irq_by_fdt(irq_parent, irq_cell)
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
 /// Translates and configures an FDT IRQ descriptor through `irq_parent`.
 pub fn irq_setup_by_fdt(irq_parent: DeviceId, irq_cell: &[u32]) -> Result<IrqId, IrqError> {
     setup_irq_by_fdt(irq_parent, irq_cell)
@@ -579,7 +579,7 @@ pub fn irq_setup_by_fdt(irq_parent: DeviceId, irq_cell: &[u32]) -> Result<IrqId,
 
 #[cfg(not(any(
     target_arch = "aarch64",
-    target_arch = "riscv64",
+    any(target_arch = "riscv32", target_arch = "riscv64"),
     target_arch = "loongarch64"
 )))]
 /// Translates and configures an FDT IRQ descriptor through `irq_parent`.

@@ -39,7 +39,7 @@ host-test = [
 std-compat = ["ax-alloc/global-allocator", "ax-runtime/std-compat"]
 
 # Multicore
-smp = ["ax-runtime/smp", "ax-posix-api/smp"]
+smp = ["ax-atomic/smp", "ax-runtime/smp", "ax-posix-api/smp"]
 
 # Floating point/SIMD
 fp-simd = ["ax-hal/fp-simd", "ax-runtime/fp-simd"]
@@ -104,6 +104,7 @@ fd = [
 # Driver feature forwards used by std-aware apps that depend on `axstd` directly.
 nvme = ["ax-driver/nvme"]
 rk3588-cpufreq = ["ax-driver/rk3588-cpufreq"]
+esp32s31-dwmac = ["ax-driver/esp32s31-dwmac"]
 virtio-net = ["ax-driver/virtio-net"]
 virtio-gpu = ["ax-driver/virtio-gpu"]
 virtio-input = ["ax-driver/virtio-input"]
@@ -137,3 +138,12 @@ ax-runtime.workspace = true
 libc.workspace = true
 syscalls.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(target_has_atomic = "64")'.dependencies]
+ax-atomic.workspace = true
+
+[target.'cfg(all(not(target_has_atomic = "64"), any(target_os = "linux", target_os = "android")))'.dependencies]
+ax-atomic = { workspace = true, features = ["fallback"] }
+
+[target.'cfg(all(not(target_has_atomic = "64"), not(any(target_os = "linux", target_os = "android"))))'.dependencies]
+ax-atomic.workspace = true

@@ -220,6 +220,24 @@ pub(crate) fn probe_block(
     Ok(None)
 }
 
+/// Mounts a block filesystem read-only from an already registered backend.
+#[cfg(feature = "native-block")]
+pub fn mount_block_filesystem_readonly(
+    kind: BlockFilesystemType,
+    device: Box<dyn BlockDevice>,
+    region: BlockRegion,
+) -> VfsResult<Filesystem> {
+    let backend = lookup(kind).ok_or(VfsError::NoSuchDevice)?;
+    let access = BlockFilesystemAccess::file(true, Arc::new(VolumeAccess::ReadOnly))?;
+    backend.mount(
+        crate::filesystem_domain(),
+        device,
+        region,
+        access,
+        page_cache_host(),
+    )
+}
+
 /// Returns the cache services for a block backend mounted by this runtime.
 #[cfg(feature = "native-block")]
 pub fn page_cache_host() -> Arc<dyn CacheHost> {

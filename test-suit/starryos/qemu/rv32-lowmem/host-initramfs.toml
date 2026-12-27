@@ -1,0 +1,2 @@
+source = "test-suit/starryos/qemu/standard/rv32-initramfs/root"
+symbol_maps = false

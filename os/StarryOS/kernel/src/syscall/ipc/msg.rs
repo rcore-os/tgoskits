@@ -15,6 +15,30 @@ use crate::{
     task::{PidNamespaceId, PidSnapshot, WaitQueue as MsgWaitQueue},
 };
 
+/// A `msg_stime`/`msg_rtime`/`msg_ctime` field of Linux `msqid64_ds`.
+///
+/// 64-bit targets store one 64-bit scalar; 32-bit targets store the Linux
+/// low/high pair of `unsigned long` words, so the field stays 4-byte aligned
+/// and the struct has no 32-bit padding.
+#[cfg(target_pointer_width = "32")]
+pub type MsqidTime = [__kernel_ulong_t; 2];
+#[cfg(not(target_pointer_width = "32"))]
+pub type MsqidTime = __kernel_time_t;
+
+fn msqid_time_from_nanos(nanos: u64) -> MsqidTime {
+    #[cfg(target_pointer_width = "32")]
+    {
+        [
+            (nanos & 0xffff_ffff) as __kernel_ulong_t,
+            (nanos >> 32) as __kernel_ulong_t,
+        ]
+    }
+    #[cfg(not(target_pointer_width = "32"))]
+    {
+        nanos as MsqidTime
+    }
+}
+
 /// Data structure describing a message queue.
 #[repr(C)]
 #[derive(Clone, Copy, AnyBitPattern, bytemuck::NoUninit)]
@@ -23,11 +47,11 @@ pub struct msqid_ds {
     /// operation permission struct
     pub msg_perm: IpcPerm,
     /// time of last msgsnd()
-    pub msg_stime: __kernel_time_t,
+    pub msg_stime: MsqidTime,
     /// time of last msgrcv()
-    pub msg_rtime: __kernel_time_t,
+    pub msg_rtime: MsqidTime,
     /// time of last change by msgctl()
-    pub msg_ctime: __kernel_time_t,
+    pub msg_ctime: MsqidTime,
     /// current number of bytes on queue
     pub msg_cbytes: __kernel_size_t,
     /// number of messages in queue
@@ -38,6 +62,10 @@ pub struct msqid_ds {
     pub msg_lspid: __kernel_pid_t,
     /// pid of last msgrcv()
     pub msg_lrpid: __kernel_pid_t,
+    /// Trailing reserved field present in Linux `msqid64_ds` (`__unused4`).
+    pub __unused4: __kernel_ulong_t,
+    /// Trailing reserved field present in Linux `msqid64_ds` (`__unused5`).
+    pub __unused5: __kernel_ulong_t,
 }
 
 impl msqid_ds {
@@ -52,18 +80,21 @@ impl msqid_ds {
                 mode,
                 seq: 0,
                 pad: 0,
+                #[cfg(target_pointer_width = "64")]
                 alignment_pad: 0,
                 unused0: 0,
                 unused1: 0,
             },
-            msg_stime: 0,
-            msg_rtime: 0,
-            msg_ctime: monotonic_time_nanos() as __kernel_time_t,
+            msg_stime: msqid_time_from_nanos(0),
+            msg_rtime: msqid_time_from_nanos(0),
+            msg_ctime: msqid_time_from_nanos(monotonic_time_nanos()),
             msg_cbytes: 0,
             msg_qnum: 0,
             msg_qbytes: MSGMNB as __kernel_size_t,
             msg_lspid: 0,
             msg_lrpid: 0,
+            __unused4: 0,
+            __unused5: 0,
         }
     }
 }
@@ -431,8 +462,84 @@ bitflags::bitflags! {
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct UserMsgbuf {
-    pub mtype: i64,     // type of message
-    pub mtext: [u8; 0], // actual data, use zero-sized array to simulate flexible array
+    pub mtype: __kernel_long_t, // type of message
+    pub mtext: [u8; 0],         // actual data, use zero-sized array to simulate flexible array
+}
+
+// `struct msqid64_ds` (asm-generic): `ipc64_perm` + 3×time + 3×size + 2×pid +
+// 2× trailing reserved word. 32-bit targets split each time into low/high
+// `unsigned long` words and narrow the size/reserved fields, matching Linux's
+// 88-byte `compat_msqid64_ds`; 64-bit targets use one 64-bit time scalar and
+// give 120 bytes. `msgbuf.mtext` follows the native `long mtype`.
+const _: () = {
+    use core::mem::{offset_of, size_of};
+
+    assert!(offset_of!(msqid_ds, msg_perm) == 0);
+    assert!(offset_of!(UserMsgbuf, mtext) == size_of::<__kernel_long_t>());
+
+    #[cfg(target_pointer_width = "32")]
+    {
+        assert!(size_of::<msqid_ds>() == 88);
+        assert!(offset_of!(msqid_ds, msg_stime) == 36);
+        assert!(offset_of!(msqid_ds, msg_rtime) == 44);
+        assert!(offset_of!(msqid_ds, msg_ctime) == 52);
+        assert!(offset_of!(msqid_ds, msg_cbytes) == 60);
+        assert!(offset_of!(msqid_ds, msg_qnum) == 64);
+        assert!(offset_of!(msqid_ds, msg_qbytes) == 68);
+        assert!(offset_of!(msqid_ds, msg_lspid) == 72);
+        assert!(offset_of!(msqid_ds, msg_lrpid) == 76);
+        assert!(offset_of!(msqid_ds, __unused4) == 80);
+        assert!(offset_of!(msqid_ds, __unused5) == 84);
+    }
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert!(size_of::<msqid_ds>() == 120);
+        assert!(offset_of!(msqid_ds, msg_stime) == 48);
+        assert!(offset_of!(msqid_ds, msg_rtime) == 56);
+        assert!(offset_of!(msqid_ds, msg_ctime) == 64);
+        assert!(offset_of!(msqid_ds, msg_cbytes) == 72);
+        assert!(offset_of!(msqid_ds, msg_qnum) == 80);
+        assert!(offset_of!(msqid_ds, msg_qbytes) == 88);
+        assert!(offset_of!(msqid_ds, msg_lspid) == 96);
+        assert!(offset_of!(msqid_ds, msg_lrpid) == 100);
+        assert!(offset_of!(msqid_ds, __unused4) == 104);
+        assert!(offset_of!(msqid_ds, __unused5) == 112);
+    }
+};
+
+/// Widens the userspace `long mtype` field to the internal signed 64-bit type.
+fn mtype_from_long(mtype: __kernel_long_t) -> i64 {
+    #[cfg(target_pointer_width = "32")]
+    {
+        i64::from(mtype)
+    }
+    #[cfg(not(target_pointer_width = "32"))]
+    {
+        mtype
+    }
+}
+
+/// Decodes the userspace `long msgtyp` argument at the caller's ABI width.
+pub(crate) fn msgtyp_from_arg(arg: usize) -> i64 {
+    #[cfg(target_pointer_width = "32")]
+    {
+        arg as i32 as i64
+    }
+    #[cfg(not(target_pointer_width = "32"))]
+    {
+        arg as i64
+    }
+}
+
+fn msgtyp_is_long_min(msgtyp: i64) -> bool {
+    #[cfg(target_pointer_width = "32")]
+    {
+        msgtyp == i32::MIN as i64
+    }
+    #[cfg(not(target_pointer_width = "32"))]
+    {
+        msgtyp == i64::MIN
+    }
 }
 
 pub fn sys_msgget(
@@ -567,7 +674,8 @@ pub fn sys_msgsnd(
 
     // read message from user space
     let mtype_ptr = unsafe { core::ptr::addr_of!((*msgp).mtype) };
-    let mtype: i64 = mtype_ptr.vm_read(current)?;
+    let mtype_long: __kernel_long_t = mtype_ptr.vm_read(current)?;
+    let mtype = mtype_from_long(mtype_long);
 
     if mtype <= 0 {
         return Err(StarryError::from(Errno::EINVAL)); // EINVAL - invalid message type
@@ -587,7 +695,7 @@ pub fn sys_msgsnd(
         if !queue_would_exceed(&msg_queue, data_len) {
             msg_queue.enqueue_message(mtype, data_vec)?;
             msg_queue.last_sender = Some(sender);
-            msg_queue.msqid_ds.msg_stime = monotonic_time_nanos() as _;
+            msg_queue.msqid_ds.msg_stime = msqid_time_from_nanos(monotonic_time_nanos());
 
             let recv_wait_queue = msg_queue.recv_wait_queue.clone();
             drop(msg_queue);
@@ -648,7 +756,7 @@ pub fn sys_msgrcv(
             return Err(StarryError::from(Errno::EINVAL)); // EINVAL - MSG_COPY and MSG_EXCEPT are mutually exclusive
         }
     }
-    if msgtyp == i64::MIN {
+    if msgtyp_is_long_min(msgtyp) {
         return Err(StarryError::from(Errno::EINVAL)); // EINVAL - invalid msgtyp (abs overflow)
     }
     // Get the message queue
@@ -737,7 +845,7 @@ pub fn sys_msgrcv(
 
     // Write mtype
     let mtype_ptr = unsafe { core::ptr::addr_of_mut!((*msgp).mtype) };
-    mtype_ptr.vm_write(current, mtype)?;
+    mtype_ptr.vm_write(current, mtype as __kernel_long_t)?;
 
     // Write data part
     let data_ptr = unsafe { core::ptr::addr_of_mut!((*msgp).mtext) };
@@ -752,11 +860,11 @@ pub fn sys_msgrcv(
     // Update queue statistics (normal mode only)
     if should_remove {
         msg_queue.last_receiver = Some(receiver.clone());
-        msg_queue.msqid_ds.msg_rtime = monotonic_time_nanos() as _;
+        msg_queue.msqid_ds.msg_rtime = msqid_time_from_nanos(monotonic_time_nanos());
     } else {
         // MSG_COPY mode: only update last receiver info, do not update queue statistics
         msg_queue.last_receiver = Some(receiver);
-        msg_queue.msqid_ds.msg_rtime = monotonic_time_nanos() as _;
+        msg_queue.msqid_ds.msg_rtime = msqid_time_from_nanos(monotonic_time_nanos());
     }
 
     let send_wait_queue = msg_queue.send_wait_queue.clone();
@@ -863,6 +971,7 @@ pub fn sys_msgctl(
             mode: 0o600,
             pad: 0,
             seq: 0,
+            #[cfg(target_pointer_width = "64")]
             alignment_pad: 0,
             unused0: 0,
             unused1: 0,
@@ -870,14 +979,16 @@ pub fn sys_msgctl(
 
         let info_ds = msqid_ds {
             msg_perm,
-            msg_stime: 0,
-            msg_rtime: 0,
-            msg_ctime: 0,
-            msg_cbytes: ns_total_bytes as u64,
-            msg_qnum: ns_queues_count as u64,
-            msg_qbytes: MSGMNB as u64,
+            msg_stime: msqid_time_from_nanos(0),
+            msg_rtime: msqid_time_from_nanos(0),
+            msg_ctime: msqid_time_from_nanos(0),
+            msg_cbytes: ns_total_bytes as _,
+            msg_qnum: ns_queues_count as _,
+            msg_qbytes: MSGMNB as _,
             msg_lspid: 0,
             msg_lrpid: 0,
+            __unused4: 0,
+            __unused5: 0,
         };
 
         let ptr = buf as *mut msqid_ds;
@@ -963,14 +1074,14 @@ pub fn sys_msgctl(
         // Update queue size limit (requires privilege check)
         let old_qbytes = msg_queue.msqid_ds.msg_qbytes;
         if user_buf.msg_qbytes != old_qbytes {
-            if user_buf.msg_qbytes > MSGMNB as u64 && !is_privileged {
+            if user_buf.msg_qbytes > MSGMNB as __kernel_size_t && !is_privileged {
                 return Err(StarryError::from(Errno::EPERM)); // EPERM - requires privilege to exceed MSGMNB
             }
             msg_queue.msqid_ds.msg_qbytes = user_buf.msg_qbytes;
         }
 
         // Update modification time
-        msg_queue.msqid_ds.msg_ctime = monotonic_time_nanos() as _;
+        msg_queue.msqid_ds.msg_ctime = msqid_time_from_nanos(monotonic_time_nanos());
 
         if user_buf.msg_qbytes > old_qbytes {
             let send_wait_queue = msg_queue.send_wait_queue.clone();
@@ -982,7 +1093,7 @@ pub fn sys_msgctl(
     }
     if cmd == IPC_RMID {
         msg_queue.mark_removed = true;
-        msg_queue.msqid_ds.msg_ctime = monotonic_time_nanos() as _;
+        msg_queue.msqid_ds.msg_ctime = msqid_time_from_nanos(monotonic_time_nanos());
         // Note: Linux keeps queued messages until drained; we clear immediately.
         msg_queue.messages.clear();
         msg_queue.total_bytes = 0;
@@ -1005,4 +1116,35 @@ pub fn sys_msgctl(
     // operations are sufficient and these are not POSIX standard They can be
     // implemented later to support tools like ipcs
     Err(StarryError::from(Errno::EINVAL)) // EINVAL
+}
+
+#[cfg(all(test, not(axtest)))]
+fn msg_abi_rules_hold_for_test() -> bool {
+    use core::mem::{offset_of, size_of};
+
+    assert!(offset_of!(UserMsgbuf, mtext) == size_of::<__kernel_long_t>());
+    let time = msqid_time_from_nanos(0x1_2345_6789);
+    #[cfg(target_pointer_width = "32")]
+    {
+        assert!(size_of::<msqid_ds>() == 88);
+        assert!(time == [0x2345_6789, 0x1]);
+        assert!(msgtyp_from_arg(-1i32 as usize) == -1);
+        assert!(msgtyp_from_arg(i32::MIN as usize) == i32::MIN as i64);
+        assert!(msgtyp_is_long_min(i32::MIN as usize as i64));
+        assert!(!msgtyp_is_long_min(0));
+    }
+    #[cfg(not(target_pointer_width = "32"))]
+    assert!(time == 0x1_2345_6789);
+    assert!(msgtyp_from_arg(7) == 7);
+    assert!(msgtyp_is_long_min(i64::MIN));
+    assert!(!msgtyp_is_long_min(0));
+    true
+}
+
+#[cfg(all(test, not(axtest)))]
+mod tests {
+    #[test]
+    fn msg_abi_rules_hold() {
+        assert!(super::msg_abi_rules_hold_for_test());
+    }
 }

@@ -6,7 +6,7 @@ use alloc::{
     sync::Arc,
     vec::Vec,
 };
-use core::sync::atomic::{AtomicU64, Ordering};
+use ax_atomic::{AtomicU64, Ordering};
 
 use axfs_ng_vfs::{NodePermission, VfsError, VfsResult};
 use linux_raw_sys::netlink::NETLINK_KOBJECT_UEVENT;

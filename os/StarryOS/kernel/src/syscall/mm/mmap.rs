@@ -164,7 +164,7 @@ pub fn sys_mmap(
     prot: u32,
     flags: u32,
     fd: i32,
-    offset: isize,
+    offset: i64,
 ) -> StarryResult<isize> {
     if length == 0 {
         return Err(StarryError::InvalidInput);
@@ -415,7 +415,9 @@ pub fn sys_mmap(
             prot |= 2;
         }
         prot |= 4; // PROT_EXEC
+        #[cfg(not(target_arch = "riscv32"))]
         let path = file.path();
+        #[cfg(not(target_arch = "riscv32"))]
         crate::perf::task::on_mmap_sideband(
             curr.as_thread(),
             start.as_usize(),

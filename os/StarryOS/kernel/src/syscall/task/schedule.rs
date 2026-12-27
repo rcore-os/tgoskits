@@ -3,11 +3,15 @@ use alloc::{sync::Arc, vec, vec::Vec};
 use ax_runtime::hal::{self, time::TimeValue};
 use ax_std::os::arceos::task as scheduler;
 use bytemuck::{Pod, Zeroable};
-#[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "loongarch64",
+    target_pointer_width = "32"
+))]
 use linux_raw_sys::general::__kernel_timespec;
 use linux_raw_sys::general::{
     __kernel_clockid_t, CLOCK_MONOTONIC, CLOCK_REALTIME, PRIO_PGRP, PRIO_PROCESS, PRIO_USER,
-    RLIMIT_NICE, RLIMIT_RTPRIO, SCHED_RESET_ON_FORK, TIMER_ABSTIME, timespec,
+    RLIMIT_NICE, RLIMIT_RTPRIO, SCHED_RESET_ON_FORK, TIMER_ABSTIME,
 };
 
 use super::schedule_abi::{
@@ -15,8 +19,13 @@ use super::schedule_abi::{
     check_reset_on_fork_permission, linux_policy_number, linux_sched_priority, parse_sched_attr,
     parse_setscheduler, sched_attr_from_policy, scheduler_priority_max, scheduler_priority_min,
 };
-#[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "loongarch64",
+    target_pointer_width = "32"
+))]
 use crate::syscall::time::write_kernel_timespec;
+use crate::syscall::AbiTimespec;
 use crate::{
     StarryError,
     mm::{VmMutPtr, VmPtr, vm_load, vm_write_slice},
@@ -53,14 +62,18 @@ pub fn sys_sched_get_priority_max(policy: i32) -> crate::StarryResult<isize> {
 pub fn sys_sched_rr_get_interval(
     current: &crate::task::UserTaskRef,
     pid: i32,
-    user_interval: *mut timespec,
+    user_interval: *mut AbiTimespec,
 ) -> crate::StarryResult<isize> {
     let interval = TimeValue::from_nanos(scheduler_interval_ns(current, pid)?);
-    write_timespec(current, user_interval, timespec::from_time_value(interval))?;
+    write_timespec(current, user_interval, AbiTimespec::from_time_value(interval))?;
     Ok(0)
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "loongarch64",
+    target_pointer_width = "32"
+))]
 pub fn sys_sched_rr_get_interval_time64(
     current: &crate::task::UserTaskRef,
     pid: i32,
@@ -139,8 +152,8 @@ fn sleep_relative(
 /// Sleep some nanoseconds
 pub fn sys_nanosleep(
     current: &crate::task::UserTaskRef,
-    req: *const timespec,
-    rem: *mut timespec,
+    req: *const AbiTimespec,
+    rem: *mut AbiTimespec,
 ) -> crate::StarryResult<isize> {
     // FIXME: AnyBitPattern
     let req = unsafe { req.vm_read_uninit(current)?.assume_init() }.try_into_time_value()?;
@@ -154,7 +167,7 @@ pub fn sys_nanosleep(
             let diff = req.saturating_sub(actual);
             debug!("sys_nanosleep => rem: {diff:?}");
             if let Some(rem) = rem.nullable() {
-                write_timespec(current, rem, timespec::from_time_value(diff))?;
+                write_timespec(current, rem, AbiTimespec::from_time_value(diff))?;
             }
             Err(err)
         }
@@ -165,8 +178,8 @@ pub fn sys_clock_nanosleep(
     current: &crate::task::UserTaskRef,
     clock_id: __kernel_clockid_t,
     flags: u32,
-    req: *const timespec,
-    rem: *mut timespec,
+    req: *const AbiTimespec,
+    rem: *mut AbiTimespec,
 ) -> crate::StarryResult<isize> {
     let absolute_deadline = match clock_id as u32 {
         CLOCK_REALTIME => ClockDeadline::Realtime,
@@ -197,7 +210,7 @@ pub fn sys_clock_nanosleep(
                 let diff = req.saturating_sub(elapsed);
                 debug!("sys_clock_nanosleep => rem: {diff:?}");
                 if let Some(rem) = rem.nullable() {
-                    write_timespec(current, rem, timespec::from_time_value(diff))?;
+                    write_timespec(current, rem, AbiTimespec::from_time_value(diff))?;
                 }
             }
             Err(err)

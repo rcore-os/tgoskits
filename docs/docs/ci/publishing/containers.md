@@ -41,9 +41,9 @@ flowchart TD
 
 公共镜像根据 `drivers/net/aic8800/firmware.sha256` 预装 AIC8800 固件。自托管的标准库测试从同次运行的 `tg-xtask` 制品恢复固件，核对文件摘要后设置 `AIC8800_FIRMWARE_DIR`。缺失或损坏会在启动测试前报错。
 
-镜像还准备 Node 24/npm 11、宿主 JDK 17、Go 1.26.3、Python pip、`mkimage/dtc`、`sfdisk`、`mtools`、LLD、Git LFS 和音视频工具。四种架构的 musl Rust target 与 `bpf-linker 0.13.0` 在构建时安装；HDL 工具版本复用 `setup-hdl-toolchain.sh` 的固定定义，Dockerfile 负责系统依赖。Go 的版本与校验和由 `container/install-go.sh` 维护，裸机应用准备也复用该入口。
+镜像还准备 Node 24/npm 11、宿主 JDK 17、Go 1.26.3、Python pip、`mkimage/dtc`、`sfdisk`、`mtools`、LLD、Git LFS 和音视频工具。QEMU 系统模拟器覆盖 aarch64、riscv32、riscv64、loongarch64、x86_64 五种架构；RV32 内核与 Starry 目标使用自定义 JSON target 和 `-Z build-std`，依赖 `rust-src`，不额外安装 riscv32 rustup target。四种架构的 musl Rust target 与 `bpf-linker 0.13.0` 在构建时安装；HDL 工具版本复用 `setup-hdl-toolchain.sh` 的固定定义，Dockerfile 负责系统依赖。Go 的版本与校验和由 `container/install-go.sh` 维护，裸机应用准备也复用该入口。
 
-`container/check-env.sh` 在镜像构建末尾先调用 `container/check-qemu.sh` 校验 QEMU 安装收据、实际 `PATH` 命中、四架构模拟器及 OpenSBI 固件摘要和版本输出，再检查其余命令版本并交叉编译、运行四种架构的 C 与 Rust 程序。默认模式只校验安装完整性，不限制版本是否进入热切换审查名单；需要热切换环境能力时显式执行 `bash /usr/local/lib/tgoskits/check-qemu.sh --require-warm-handoff`，要求版本、源码 `hw/nvram/fw_cfg.c` 摘要和 OpenSBI 固件同时命中 `container/check-qemu.sh` 内的 `WARM_HANDOFF_MATRIX`。该检查不下载或安装软件，也可在镜像构建后断网重跑。`TGOSKITS_PREBUILT_CONTAINER=1` 标识已准备的宿主环境，供后续消费者将缺失工具视为镜像错误。
+`container/check-env.sh` 在镜像构建末尾先调用 `container/check-qemu.sh` 校验 QEMU 安装收据、实际 `PATH` 命中、四架构模拟器及 OpenSBI 固件摘要和版本输出，再检查其余命令版本、五种架构系统模拟器与 `rust-src`，并交叉编译、运行四种架构的 C 与 Rust 程序。默认模式只校验安装完整性，不限制版本是否进入热切换审查名单；需要热切换环境能力时显式执行 `bash /usr/local/lib/tgoskits/check-qemu.sh --require-warm-handoff`，要求版本、源码 `hw/nvram/fw_cfg.c` 摘要和 OpenSBI 固件同时命中 `container/check-qemu.sh` 内的 `WARM_HANDOFF_MATRIX`。该检查不下载或安装软件，也可在镜像构建后断网重跑。`TGOSKITS_PREBUILT_CONTAINER=1` 标识已准备的宿主环境，供后续消费者将缺失工具视为镜像错误。
 
 镜像名为 `ghcr.io/<repository>-container`，其中 repository 被转换为小写。主仓与 fork 使用各自的仓库命名空间，不把 fork 的镜像自动发布到主仓名下。
 

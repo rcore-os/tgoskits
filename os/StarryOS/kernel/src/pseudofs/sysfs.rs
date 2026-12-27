@@ -682,7 +682,11 @@ fn cpu_directory(fs: Arc<SimpleFs>, cpu: usize) -> DirMaker {
             })
         }),
     );
+    #[cfg(not(target_arch = "riscv32"))]
     let mut identification = DirSchema::new();
+    #[cfg(target_arch = "riscv32")]
+    let identification = DirSchema::new();
+    #[cfg(not(target_arch = "riscv32"))]
     identification.add(
         "midr_el1",
         sysfs_file(fs.clone(), move || {

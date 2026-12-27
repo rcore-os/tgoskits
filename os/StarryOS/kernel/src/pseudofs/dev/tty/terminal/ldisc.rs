@@ -737,9 +737,14 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
             return Err(StarryError::WouldBlock);
         }
 
+        // The input pump drains the source until it is empty or the ring is
+        // full. Only a read that frees space in a full ring can admit more
+        // source data, so avoid waking the pump on every short read.
+        let was_full = self.buf_rx.is_full();
         let read = self.buf_rx.pop_slice(buf);
-        // Buffer space was freed before waking the input pump.
-        unsafe { self.worker_source.wake(IoEvents::OUT) };
+        if was_full {
+            unsafe { self.worker_source.wake(IoEvents::OUT) };
+        }
         Ok(read)
     }
 }

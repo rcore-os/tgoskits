@@ -54,6 +54,7 @@ impl Starry {
             .transpose()?;
         let (request, cargo) =
             Self::qemu_group_build_context(&request, &input, self.app.workspace_context())?;
+        crate::context::ensure_qemu_system_available(&request.arch)?;
         let output = self
             .build_artifact(&request, cargo.clone())
             .await

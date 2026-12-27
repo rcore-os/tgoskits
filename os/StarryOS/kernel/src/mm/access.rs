@@ -1,12 +1,7 @@
 use alloc::{string::String, vec::Vec};
-use core::{
-    ffi::c_char,
-    hint::unlikely,
-    marker::PhantomData,
-    mem::{MaybeUninit, size_of, transmute},
-    ptr,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::{ffi::c_char, hint::unlikely, marker::PhantomData, mem::{MaybeUninit, size_of, transmute}, ptr};
+use ax_atomic::{AtomicU64, Ordering};
+
 
 use ax_io::prelude::*;
 use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr};
@@ -841,6 +836,7 @@ pub(crate) fn handle_page_fault(vaddr: VirtAddr, access_flags: PageFaultFlags) -
         return false;
     }
     PAGE_FAULT_COUNT.fetch_add(1, Ordering::Relaxed);
+    #[cfg(not(target_arch = "riscv32"))]
     crate::perf::sw::on_page_fault(thr, false);
     aspace_arc.handle_page_fault(vaddr, access_flags)
 }

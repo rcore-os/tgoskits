@@ -9,6 +9,7 @@ fn runtime_resolution_uses_only_each_winning_source() {
     let env = RuntimeEnv {
         smp: Some("0x_4".into()),
         task_stack_size: Some("0x_1_010".into()),
+        thread_capacity: Some("0x2_00".into()),
         scheduler_tick_ms: Some("2_0".into()),
         nohz_full: Some("0,2-3".into()),
         ..Default::default()
@@ -16,12 +17,14 @@ fn runtime_resolution_uses_only_each_winning_source() {
     let values = resolve_runtime(None, RuntimeOptions::default(), &env).unwrap();
     assert_eq!(values.cpu_capacity, 4);
     assert_eq!(values.task_stack_size, 0x1010);
+    assert_eq!(values.thread_capacity, Some(0x200));
     assert_eq!(values.scheduler_tick_interval_nanos().unwrap(), 20_000_000);
     assert_eq!(values.nohz_full.mask(), 0b1101);
 
     let malformed = RuntimeEnv {
         smp: Some("not-a-number".into()),
         task_stack_size: Some("not-a-number".into()),
+        thread_capacity: None,
         scheduler_tick_ms: Some("not-a-number".into()),
         nohz_full: Some("3-1".into()),
         ..Default::default()

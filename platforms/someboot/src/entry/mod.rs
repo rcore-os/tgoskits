@@ -12,9 +12,9 @@ type ArchConsole = <crate::arch::Arch as ArchTrait>::Console;
 
 enum ConsoleSource {
     CommandLine,
-    #[cfg(not(target_arch = "riscv64"))]
+    #[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
     Spcr,
-    #[cfg(not(target_arch = "riscv64"))]
+    #[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
     DeviceTree,
 }
 
@@ -143,7 +143,11 @@ pub(crate) fn execute_primary(plan: PrimaryBootPlan) -> crate::mem::BootMappingM
     if let Some(archive) = memory.archive {
         crate::boot_payload::publish(archive);
     }
-    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    #[cfg(any(
+        target_arch = "aarch64",
+        target_arch = "riscv32",
+        target_arch = "riscv64"
+    ))]
     let uart = match &console {
         Ok(ConsolePlan::Device { mmio, .. }) => mmio.clone(),
         _ => None,
@@ -153,7 +157,11 @@ pub(crate) fn execute_primary(plan: PrimaryBootPlan) -> crate::mem::BootMappingM
     }
     print_boot_location();
     let mappings = memory.activate_allocations();
-    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    #[cfg(any(
+        target_arch = "aarch64",
+        target_arch = "riscv32",
+        target_arch = "riscv64"
+    ))]
     let mappings = crate::mem::BootMappingMemory { uart, ..mappings };
     mappings
 }
@@ -175,7 +183,11 @@ pub(crate) enum ConsolePlan {
     Device {
         spec: ConsoleSpec,
         fallback_on_error: bool,
-        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+        #[cfg(any(
+            target_arch = "aarch64",
+            target_arch = "riscv32",
+            target_arch = "riscv64"
+        ))]
         mmio: Option<crate::mem::MemoryDescriptor>,
     },
 }
@@ -217,7 +229,11 @@ fn plan_console_memory(
         let plan = ConsolePlan::Device {
             spec,
             fallback_on_error,
-            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+            #[cfg(any(
+                target_arch = "aarch64",
+                target_arch = "riscv32",
+                target_arch = "riscv64"
+            ))]
             mmio: reservation.as_ref().map(|(region, _)| region.clone()),
         };
         let Some((region, authorization)) = reservation else {
@@ -283,14 +299,14 @@ fn console_candidate() -> Option<ConsoleCandidate> {
         spec,
         source: ConsoleSource::CommandLine,
     });
-    #[cfg(not(target_arch = "riscv64"))]
+    #[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
     let cmdline = cmdline.or_else(|| {
         discover_firmware_console(crate::fdt::fdt_base(), crate::acpi::earlycon::discover)
     });
     cmdline
 }
 
-#[cfg(not(target_arch = "riscv64"))]
+#[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
 fn discover_firmware_console(
     fdt: Option<fdt_raw::Fdt<'_>>,
     read_spcr: impl FnOnce() -> Option<Result<ConsoleSpec, EarlyUartInitError>>,
@@ -393,7 +409,7 @@ fn reserve_console_mmio(
         .map_err(|_| EarlyUartInitError::MemoryMapConflict)
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
 pub(crate) fn primary_init_early(params: PrimaryCpuInitInfo) -> crate::mem::BootMappingMemory {
     prepare_primary(params, None);
     execute_primary(direct_plan())
@@ -459,7 +475,7 @@ pub(crate) unsafe extern "C" fn secondary_entry(cpu_meta_paddr: usize) -> ! {
 mod tests {
     use super::*;
 
-    #[cfg(not(target_arch = "riscv64"))]
+    #[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
     #[test]
     fn firmware_console_follows_the_device_tree_when_both_tables_exist() {
         use fdt_edit::{Fdt, Node, Property};
@@ -507,7 +523,7 @@ mod tests {
     #[test]
     fn console_fallback_is_limited_to_x86_firmware_candidates() {
         assert!(!ConsoleSource::CommandLine.fallback_on_error());
-        #[cfg(not(target_arch = "riscv64"))]
+        #[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
         for source in [ConsoleSource::DeviceTree, ConsoleSource::Spcr] {
             assert_eq!(source.fallback_on_error(), cfg!(target_arch = "x86_64"));
         }
