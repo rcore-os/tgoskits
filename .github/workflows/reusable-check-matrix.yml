@@ -152,7 +152,7 @@ jobs:
           node-version: ${{ matrix.node_version }}
 
       - name: Bootstrap riscv32 QEMU
-        if: matrix.require_qemu_riscv32 && matrix.container_image != ''
+        if: matrix.require_qemu_riscv32 && matrix.container_image != '' && !steps.image.outputs.ref
         run: |
           set -euo pipefail
           if ! command -v qemu-system-riscv32 >/dev/null 2>&1; then
@@ -180,6 +180,7 @@ jobs:
           STARRY_WIFI_PASSWORD: ${{ matrix.wifi_secrets && secrets.STARRY_WIFI_PASSWORD || '' }}
           WIFI_SECRETS: ${{ matrix.wifi_secrets }}
           PERFORMANCE_REPORT: ${{ matrix.performance_report }}
+          MATRIX_REQUIRE_QEMU_RISCV32: ${{ matrix.require_qemu_riscv32 }}
           REUSABLE_COMMAND: ${{ matrix.command }}
           USE_XTASK_BIN: ${{ matrix.download_xtask_bin_artifact }}
         run: |
@@ -234,10 +235,24 @@ jobs:
               -v "$command_file:/run-check.sh:ro"
               -e GITHUB_WORKSPACE=/workspace -e RUNNER_TEMP=/tmp
               -e CI=true -e CARGO_TERM_COLOR -e SINCE_REF -e USE_XTASK_BIN -e OFFLINE
+              -e MATRIX_REQUIRE_QEMU_RISCV32
               -e STARRY_APK_REGION -e STARRY_APK_MIRROR
               "$PREPARED_IMAGE" bash -e -o pipefail -c '
                 test "$TGOSKITS_PREBUILT_CONTAINER" = 1
                 git config --global --add safe.directory /workspace
+                if [[ "${MATRIX_REQUIRE_QEMU_RISCV32:-false}" == true && "$OFFLINE" != true ]]; then
+                  if ! command -v qemu-system-riscv32 >/dev/null 2>&1; then
+                    apt-get update
+                    apt-get install -y --no-install-recommends qemu-system-misc
+                    command -v qemu-system-riscv32
+                  fi
+                  firmware_dir="${QEMU_BIOS_DIR:-/usr/share/qemu}"
+                  firmware="${firmware_dir}/opensbi-riscv32-generic-fw_dynamic.bin"
+                  if [ ! -f "${firmware}" ]; then
+                    mkdir -p "${firmware_dir}"
+                    curl --proto "=https" --tlsv1.2 -fsSL                       https://raw.githubusercontent.com/qemu/qemu/v8.2.2/pc-bios/opensbi-riscv32-generic-fw_dynamic.bin                       -o "${firmware}"
+                  fi
+                fi
                 if [[ "$OFFLINE" == true ]]; then
                   test "$CARGO_NET_OFFLINE" = true
                   test -s "$TGOS_PREBUILT_ASSETS_DIR/images.toml"

@@ -41,6 +41,11 @@ class ContainerTests(unittest.TestCase):
         ).read_text(encoding="utf-8")
         step = named_step_block(workflow, "Bootstrap riscv32 QEMU")
         self.assertIn("matrix.require_qemu_riscv32", step)
+        self.assertIn("!steps.image.outputs.ref", step)
+        docker_step = named_step_block(workflow, "Run command")
+        self.assertIn("-e MATRIX_REQUIRE_QEMU_RISCV32", docker_step)
+        self.assertIn("MATRIX_REQUIRE_QEMU_RISCV32: ${{ matrix.require_qemu_riscv32 }}", docker_step)
+        self.assertIn("opensbi-riscv32-generic-fw_dynamic.bin", docker_step)
         script = textwrap.dedent(step.split("        run: |\n", 1)[1])
 
         with tempfile.TemporaryDirectory() as temporary:
