@@ -407,8 +407,15 @@ fn ptrace_detach(current: &UserTaskRef, pid: PtraceTarget, data: usize) -> Starr
 fn ptrace_syscall(current: &UserTaskRef, pid: PtraceTarget, data: usize) -> StarryResult<isize> {
     let signo = ptrace_resume_signo(data)?;
     let (tracee, tid) = ptrace_stopped_tracee_with_tid(current, pid)?;
+    let is_syscall = match tracee.ptrace_stop_kind_for(tid) {
+        crate::task::PtraceStopObservation::Active(kind) => kind.is_syscall(),
+        crate::task::PtraceStopObservation::Resuming
+        | crate::task::PtraceStopObservation::Absent => {
+            return Err(StarryError::from(Errno::ESRCH));
+        }
+    };
     tracee.set_ptrace_singlestep_for(tid, false);
-    if tracee.ptrace_stop_is_syscall_for(tid) {
+    if is_syscall {
         tracee.advance_ptrace_syscall_trace_for(tid);
     } else {
         tracee.set_ptrace_syscall_trace_for(tid, true);
@@ -877,25 +884,17 @@ fn ptrace_setregset_prstatus(
     target_arch = "loongarch64",
     target_arch = "x86_64"
 ))]
-fn ptrace_read_stopped_user_regs(
-    current: &UserTaskRef,
-    pid: PtraceTarget,
-) -> StarryResult<ArchUserRegs> {
-    let (tracee, tid) = ptrace_stopped_tracee_with_tid(current, pid)?;
-    let uctx = tracee
-        .ptrace_stop_user_context_for(tid)
-        .ok_or_else(|| StarryError::from(Errno::ESRCH))?;
-    let regs = ArchUserRegs::from(&uctx);
+fn arch_user_regs_from_parts(
+    uctx: &ax_runtime::hal::cpu::user::UserContext,
+    kind: crate::task::PtraceStopKind,
+) -> ArchUserRegs {
+    let regs = ArchUserRegs::from(uctx);
     #[cfg(target_arch = "x86_64")]
     let regs = {
         let mut regs = regs;
-        if tracee.ptrace_stop_is_syscall_for(tid) {
-            regs.orig_rax = tracee
-                .ptrace_stop_syscall_number_for(tid)
-                .ok_or_else(|| StarryError::from(Errno::ESRCH))? as u64;
-            if tracee.ptrace_stop_syscall_phase_for(tid)
-                == Some(crate::task::PtraceSyscallPhase::Entry)
-            {
+        if let crate::task::PtraceStopKind::Syscall { phase, number, .. } = kind {
+            regs.orig_rax = number as u64;
+            if phase == crate::task::PtraceSyscallPhase::Entry {
                 // Linux exposes the incoming syscall number through `orig_rax` while
                 // presenting `-ENOSYS` in `rax` at a syscall-entry stop.
                 regs.rax = -(Errno::ENOSYS.into_raw() as i64) as u64;
@@ -906,12 +905,90 @@ fn ptrace_read_stopped_user_regs(
     #[cfg(target_arch = "loongarch64")]
     let regs = {
         let mut regs = regs;
-        if let Some(orig_a0) = tracee.ptrace_stop_syscall_arg0_for(tid) {
-            regs.orig_a0 = orig_a0 as u64;
+        if let crate::task::PtraceStopKind::Syscall { original_arg0, .. } = kind {
+            regs.orig_a0 = original_arg0 as u64;
         }
         regs
     };
-    Ok(regs)
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    let _ = kind;
+    regs
+}
+
+#[cfg(any(
+    target_arch = "riscv64",
+    target_arch = "aarch64",
+    target_arch = "loongarch64",
+    target_arch = "x86_64"
+))]
+fn apply_arch_user_regs_to_stop(
+    regs: &ArchUserRegs,
+    uctx: &mut ax_runtime::hal::cpu::user::UserContext,
+    kind: &mut crate::task::PtraceStopKind,
+) -> StarryResult<()> {
+    regs.write_to(uctx)?;
+    #[cfg(target_arch = "x86_64")]
+    if let crate::task::PtraceStopKind::Syscall {
+        phase,
+        number,
+        original_arg0,
+    } = kind
+    {
+        let updated_sysno = regs.orig_rax as usize;
+        if *phase == crate::task::PtraceSyscallPhase::Entry {
+            // `rax` is the synthetic syscall-entry return value. The tracer
+            // changes the syscall to execute through Linux's `orig_rax` field.
+            uctx.set_sysno(updated_sysno);
+        }
+        *number = updated_sysno;
+        // On x86_64, `rdi` (arg0) is distinct from `rax` (retval).
+        *original_arg0 = uctx.arg0();
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    if let crate::task::PtraceStopKind::Syscall {
+        phase: crate::task::PtraceSyscallPhase::Entry,
+        number,
+        original_arg0,
+    } = kind
+    {
+        *number = uctx.sysno();
+        *original_arg0 = uctx.arg0();
+    }
+    Ok(())
+}
+
+#[cfg(any(
+    target_arch = "riscv64",
+    target_arch = "aarch64",
+    target_arch = "loongarch64",
+    target_arch = "x86_64"
+))]
+fn ptrace_read_stopped_user_regs_for(
+    tracee: &ProcessData,
+    tid: TidNumber,
+) -> StarryResult<ArchUserRegs> {
+    let snap = match tracee.ptrace_stop_regs_snapshot_for(tid) {
+        crate::task::PtraceStopObservation::Active(snap) => snap,
+        crate::task::PtraceStopObservation::Resuming
+        | crate::task::PtraceStopObservation::Absent => {
+            return Err(StarryError::from(Errno::ESRCH));
+        }
+    };
+    Ok(arch_user_regs_from_parts(&snap.uctx, snap.kind))
+}
+
+#[cfg(any(
+    target_arch = "riscv64",
+    target_arch = "aarch64",
+    target_arch = "loongarch64",
+    target_arch = "x86_64"
+))]
+fn ptrace_read_stopped_user_regs(
+    current: &UserTaskRef,
+    pid: PtraceTarget,
+) -> StarryResult<ArchUserRegs> {
+    let (tracee, tid) = ptrace_stopped_tracee_with_tid(current, pid)?;
+    ptrace_read_stopped_user_regs_for(&tracee, tid)
 }
 
 #[cfg(any(
@@ -947,30 +1024,16 @@ fn ptrace_write_stopped_user_regs(
     regs: ArchUserRegs,
 ) -> StarryResult<isize> {
     let (tracee, tid) = ptrace_stopped_tracee_with_tid(current, pid)?;
-    let mut uctx = tracee
-        .ptrace_stop_user_context_for(tid)
-        .ok_or_else(|| StarryError::from(Errno::ESRCH))?;
-    regs.write_to(&mut uctx)?;
-    #[cfg(target_arch = "x86_64")]
-    let updated_syscall_no = if tracee.ptrace_stop_is_syscall_for(tid) {
-        if tracee.ptrace_stop_syscall_phase_for(tid) == Some(crate::task::PtraceSyscallPhase::Entry)
-        {
-            // `rax` is the synthetic syscall-entry return value. The tracer
-            // changes the syscall to execute through Linux's `orig_rax` field.
-            uctx.set_sysno(regs.orig_rax as usize);
-        }
-        Some(regs.orig_rax as usize)
-    } else {
-        None
-    };
-    #[cfg(target_arch = "x86_64")]
-    let updated = tracee.update_ptrace_stop_user_regs_for(tid, uctx, updated_syscall_no);
-    #[cfg(not(target_arch = "x86_64"))]
-    let updated = tracee.update_ptrace_stop_user_regs_for(tid, uctx);
-    if !updated {
-        return Err(StarryError::from(Errno::ESRCH));
+    match tracee.update_ptrace_stop_user_regs_for(tid, None, |uctx, kind| {
+        apply_arch_user_regs_to_stop(&regs, uctx, kind)
+    }) {
+        Ok(_) => Ok(0),
+        Err(
+            crate::task::PtraceStopUpdateError::NotActive
+            | crate::task::PtraceStopUpdateError::StaleStop,
+        ) => Err(StarryError::from(Errno::ESRCH)),
+        Err(crate::task::PtraceStopUpdateError::Invalid(err)) => Err(err),
     }
-    Ok(0)
 }
 
 #[cfg(any(
@@ -2625,15 +2688,25 @@ fn ptrace_pokeuser(
     if range.end > size_of::<X8664UserRegs>() {
         return Err(StarryError::from(Errno::EIO));
     }
-    let mut regs = ptrace_read_stopped_user_regs(current, pid)?;
-    let bytes = unsafe {
-        slice::from_raw_parts_mut(
-            (&mut regs as *mut ArchUserRegs).cast::<u8>(),
-            size_of::<ArchUserRegs>(),
-        )
-    };
-    bytes[range].copy_from_slice(&(data as u64).to_ne_bytes());
-    ptrace_write_stopped_user_regs(current, pid, regs)
+    let (tracee, tid) = ptrace_stopped_tracee_with_tid(current, pid)?;
+    match tracee.update_ptrace_stop_user_regs_for(tid, None, |uctx, kind| {
+        let mut regs = arch_user_regs_from_parts(uctx, *kind);
+        let bytes = unsafe {
+            slice::from_raw_parts_mut(
+                (&mut regs as *mut ArchUserRegs).cast::<u8>(),
+                size_of::<ArchUserRegs>(),
+            )
+        };
+        bytes[range].copy_from_slice(&(data as u64).to_ne_bytes());
+        apply_arch_user_regs_to_stop(&regs, uctx, kind)
+    }) {
+        Ok(_) => Ok(0),
+        Err(
+            crate::task::PtraceStopUpdateError::NotActive
+            | crate::task::PtraceStopUpdateError::StaleStop,
+        ) => Err(StarryError::from(Errno::ESRCH)),
+        Err(crate::task::PtraceStopUpdateError::Invalid(err)) => Err(err),
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2641,8 +2714,8 @@ fn ptrace_read_stopped_user_area_x86_64(
     current: &UserTaskRef,
     pid: PtraceTarget,
 ) -> StarryResult<[u8; X86_64_USER_AREA_SIZE]> {
-    let regs = ptrace_read_stopped_user_regs(current, pid)?;
-    let (tracee, _tid) = ptrace_stopped_tracee_with_tid(current, pid)?;
+    let (tracee, tid) = ptrace_stopped_tracee_with_tid(current, pid)?;
+    let regs = ptrace_read_stopped_user_regs_for(&tracee, tid)?;
     let mut user = [0u8; X86_64_USER_AREA_SIZE];
     let regs_bytes = unsafe {
         slice::from_raw_parts(

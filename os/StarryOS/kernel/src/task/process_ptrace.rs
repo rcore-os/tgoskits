@@ -1,7 +1,7 @@
 //! Ptrace ownership, stop records, and architecture register snapshots.
 
 use alloc::{collections::BTreeMap, string::String, sync::Arc};
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use ax_runtime::hal::cpu::user::UserContext;
 use axpoll::IoEvents;
@@ -182,6 +182,8 @@ pub(crate) enum PtraceAttachMode {
 }
 
 struct PtraceStopRecord {
+    stop_id: u64,
+    revision: u64,
     signo: Option<Signo>,
     uctx: UserContext,
     siginfo: Option<SignalInfo>,
@@ -214,21 +216,9 @@ pub(crate) enum PtraceSyscallPhase {
     Exit,
 }
 
-/// Three-state ptrace stop observation for one exact TID.
+/// Classification of one recorded ptrace stop, owned under `ptrace.stops`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PtraceStopSnapshot {
-    /// This TID currently owns an active ptrace stop (`signo.is_some()`).
-    Active(UserTrapSnapshot),
-    /// The tracer resumed this TID (`signo == None`), but the tracee has not
-    /// yet consumed its stop record; callers must report `running` instead of
-    /// falling back to any stale pre-stop trap snapshot.
-    Resuming,
-    /// This TID has no stop record in `ptrace.stops`.
-    Absent,
-}
-
-#[derive(Clone, Copy)]
-enum PtraceStopKind {
+pub(crate) enum PtraceStopKind {
     Signal,
     Syscall {
         phase: PtraceSyscallPhase,
@@ -238,7 +228,7 @@ enum PtraceStopKind {
 }
 
 impl PtraceStopKind {
-    fn syscall(phase: PtraceSyscallPhase, number: usize, original_arg0: usize) -> Self {
+    pub(crate) fn syscall(phase: PtraceSyscallPhase, number: usize, original_arg0: usize) -> Self {
         Self::Syscall {
             phase,
             number,
@@ -246,43 +236,77 @@ impl PtraceStopKind {
         }
     }
 
-    fn is_syscall(self) -> bool {
+    pub(crate) fn is_syscall(self) -> bool {
         matches!(self, Self::Syscall { .. })
     }
+}
 
-    #[cfg(target_arch = "x86_64")]
-    fn syscall_phase(self) -> Option<PtraceSyscallPhase> {
-        match self {
-            Self::Signal => None,
-            Self::Syscall { phase, .. } => Some(phase),
-        }
-    }
+/// Three-state ptrace stop observation for one exact TID.
+///
+/// Distinguishes an active stop (`signo.is_some()`), a tracer-resumed stop
+/// whose record has not yet been consumed by the tracee (`signo == None`), and
+/// the absence of any stop record in `ptrace.stops`, without ever falling back
+/// to the thread-group leader or any sibling thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PtraceStopObservation<T> {
+    /// This TID currently owns an active ptrace stop (`signo.is_some()`).
+    Active(T),
+    /// The tracer resumed this TID (`signo == None`), but the tracee has not
+    /// yet consumed its stop record; procfs reports `running` while active-stop
+    /// ptrace operations return `ESRCH`.
+    Resuming,
+    /// This TID has no stop record in `ptrace.stops`.
+    Absent,
+}
 
-    #[cfg(target_arch = "x86_64")]
-    fn syscall_number(self) -> Option<usize> {
-        match self {
-            Self::Signal => None,
-            Self::Syscall { number, .. } => Some(number),
-        }
-    }
+/// Compact trap-register observation projected for `/proc/<pid>/syscall`.
+pub(crate) type PtraceStopSnapshot = PtraceStopObservation<UserTrapSnapshot>;
 
-    #[cfg(target_arch = "loongarch64")]
-    fn syscall_arg0(self) -> Option<usize> {
-        match self {
-            Self::Signal => None,
-            Self::Syscall { original_arg0, .. } => Some(original_arg0),
-        }
-    }
+/// Identity and mutation revision of one active ptrace stop record.
+///
+/// Cross-lock register updates pass this token back to
+/// [`ProcessData::update_ptrace_stop_user_regs_for`] so a stale snapshot from
+/// before a resume, same-TID re-stop, or concurrent edit cannot overwrite a
+/// newer stop record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PtraceStopToken {
+    stop_id: u64,
+    revision: u64,
+}
+
+/// Full register context and stop classification captured in one `stops` lock
+/// acquisition for `PTRACE_GETREGS` / `PTRACE_GETREGSET` / `PTRACE_PEEKUSER`.
+#[derive(Clone, Copy)]
+pub(crate) struct PtraceStopRegsSnapshot {
+    #[cfg(all(test, axtest))]
+    pub token: PtraceStopToken,
+    pub uctx: UserContext,
+    pub kind: PtraceStopKind,
+}
+
+/// Failure outcome of an atomic ptrace stop register update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PtraceStopUpdateError<E> {
+    /// Target TID has no active ptrace stop (`Resuming` or `Absent`).
+    NotActive,
+    /// Target TID resumed, re-stopped, or was concurrently edited since the
+    /// caller's [`PtraceStopToken`] was captured.
+    StaleStop,
+    /// Pure register validation failed; the stored stop record was not mutated.
+    Invalid(E),
 }
 
 impl PtraceStopRecord {
     fn new(
+        stop_id: u64,
         signo: Signo,
         uctx: &UserContext,
         kind: PtraceStopKind,
         pending_event: Option<PtracePendingEvent>,
     ) -> Self {
         Self {
+            stop_id,
+            revision: 0,
             signo: Some(signo),
             uctx: *uctx,
             siginfo: Some(SignalInfo::new_kernel(signo)),
@@ -292,6 +316,37 @@ impl PtraceStopRecord {
             event_msg: pending_event
                 .as_ref()
                 .map_or(PtraceEventMessage::Value(0), |event| event.msg.clone()),
+        }
+    }
+
+    fn token(&self) -> PtraceStopToken {
+        PtraceStopToken {
+            stop_id: self.stop_id,
+            revision: self.revision,
+        }
+    }
+
+    fn trap_snapshot(&self) -> UserTrapSnapshot {
+        let syscall = match self.kind {
+            PtraceStopKind::Signal => None,
+            PtraceStopKind::Syscall {
+                number,
+                original_arg0,
+                ..
+            } => Some(SyscallTrapInfo {
+                number,
+                arg0: original_arg0,
+            }),
+        };
+        UserTrapSnapshot::from_context(&self.uctx, syscall)
+    }
+
+    fn regs_snapshot(&self) -> PtraceStopRegsSnapshot {
+        PtraceStopRegsSnapshot {
+            #[cfg(all(test, axtest))]
+            token: self.token(),
+            uctx: self.uctx,
+            kind: self.kind,
         }
     }
 }
@@ -380,6 +435,7 @@ pub(super) struct ProcessPtraceState {
     tracer_identity: Mutex<Option<Arc<PidIdentity>>>,
     traceme: AtomicBool,
     stops: Mutex<BTreeMap<TidNumber, PtraceStopRecord>>,
+    next_stop_id: AtomicU64,
     selected_tid: AtomicU32,
     stop_event: Arc<PollSet>,
     resume_signo: Mutex<BTreeMap<TidNumber, u32>>,
@@ -400,6 +456,7 @@ impl ProcessPtraceState {
             tracer_identity: Mutex::new(None),
             traceme: AtomicBool::new(false),
             stops: Mutex::new(BTreeMap::new()),
+            next_stop_id: AtomicU64::new(1),
             selected_tid: AtomicU32::new(0),
             stop_event: Arc::default(),
             resume_signo: Mutex::new(BTreeMap::new()),
@@ -424,31 +481,77 @@ impl ProcessPtraceState {
             PtraceStopKind::Signal => self.pending_events.remove(tid),
             PtraceStopKind::Syscall { .. } => None,
         };
-        let stop = PtraceStopRecord::new(signo, uctx, kind, pending_event);
+        let stop_id = self.next_stop_id.fetch_add(1, Ordering::Relaxed);
+        let stop = PtraceStopRecord::new(stop_id, signo, uctx, kind, pending_event);
         self.stops.lock().insert(tid, stop);
         self.selected_tid.store(tid.get(), Ordering::Release);
     }
 
-    fn stop_trap_snapshot_for(&self, tid: TidNumber) -> PtraceStopSnapshot {
+    /// Reads one exact TID's stop record under a single `stops` lock
+    /// acquisition and projects it via a module-private pure transform before
+    /// releasing the lock. Never falls back to the thread-group leader.
+    fn with_stop_snapshot<T>(
+        &self,
+        tid: TidNumber,
+        project: impl FnOnce(&PtraceStopRecord) -> T,
+    ) -> PtraceStopObservation<T> {
         let stops = self.stops.lock();
         let Some(stop) = stops.get(&tid) else {
-            return PtraceStopSnapshot::Absent;
+            return PtraceStopObservation::Absent;
         };
         if stop.signo.is_none() {
-            return PtraceStopSnapshot::Resuming;
+            return PtraceStopObservation::Resuming;
         }
-        let syscall = match stop.kind {
-            PtraceStopKind::Signal => None,
-            PtraceStopKind::Syscall {
-                number,
-                original_arg0,
-                ..
-            } => Some(SyscallTrapInfo {
-                number,
-                arg0: original_arg0,
-            }),
+        PtraceStopObservation::Active(project(stop))
+    }
+
+    fn stop_trap_snapshot_for(&self, tid: TidNumber) -> PtraceStopSnapshot {
+        self.with_stop_snapshot(tid, PtraceStopRecord::trap_snapshot)
+    }
+
+    fn stop_regs_snapshot_for(
+        &self,
+        tid: TidNumber,
+    ) -> PtraceStopObservation<PtraceStopRegsSnapshot> {
+        self.with_stop_snapshot(tid, PtraceStopRecord::regs_snapshot)
+    }
+
+    fn stop_kind_for(&self, tid: TidNumber) -> PtraceStopObservation<PtraceStopKind> {
+        self.with_stop_snapshot(tid, |stop| stop.kind)
+    }
+
+    /// Validates and commits a pure register and syscall-metadata update for
+    /// one exact active stop inside a single `stops` lock acquisition.
+    ///
+    /// When `expected` is provided, the commit verifies both stop identity and
+    /// revision so a stale read-modify-write can never overwrite a resumed,
+    /// re-stopped, or concurrently modified record. Validation runs on a local
+    /// copy first, guaranteeing zero partial commit on error.
+    fn update_active_stop_regs<E>(
+        &self,
+        tid: TidNumber,
+        expected: Option<PtraceStopToken>,
+        apply: impl FnOnce(&mut UserContext, &mut PtraceStopKind) -> Result<(), E>,
+    ) -> Result<PtraceStopToken, PtraceStopUpdateError<E>> {
+        let mut stops = self.stops.lock();
+        let Some(stop) = stops.get_mut(&tid) else {
+            return Err(PtraceStopUpdateError::NotActive);
         };
-        PtraceStopSnapshot::Active(UserTrapSnapshot::from_context(&stop.uctx, syscall))
+        if stop.signo.is_none() {
+            return Err(PtraceStopUpdateError::NotActive);
+        }
+        if let Some(expected) = expected
+            && stop.token() != expected
+        {
+            return Err(PtraceStopUpdateError::StaleStop);
+        }
+        let mut next_uctx = stop.uctx;
+        let mut next_kind = stop.kind;
+        apply(&mut next_uctx, &mut next_kind).map_err(PtraceStopUpdateError::Invalid)?;
+        stop.uctx = next_uctx;
+        stop.kind = next_kind;
+        stop.revision = stop.revision.wrapping_add(1);
+        Ok(stop.token())
     }
 
     /// Snapshots ptrace work for one syscall boundary.
@@ -638,33 +741,6 @@ impl ProcessData {
             .and_then(|stop| stop.signo)
     }
 
-    /// Returns whether `tid` stopped at a syscall boundary.
-    pub fn ptrace_stop_is_syscall_for(&self, tid: TidNumber) -> bool {
-        self.ptrace
-            .stops
-            .lock()
-            .get(&tid)
-            .is_some_and(|stop| stop.kind.is_syscall())
-    }
-
-    /// Returns the syscall boundary phase associated with an active syscall stop.
-    #[cfg(target_arch = "x86_64")]
-    pub(crate) fn ptrace_stop_syscall_phase_for(&self, tid: TidNumber) -> Option<PtraceSyscallPhase> {
-        self.ptrace.stops.lock().get(&tid)?.kind.syscall_phase()
-    }
-
-    /// Returns the original syscall number associated with a syscall stop.
-    #[cfg(target_arch = "x86_64")]
-    pub fn ptrace_stop_syscall_number_for(&self, tid: TidNumber) -> Option<usize> {
-        self.ptrace.stops.lock().get(&tid)?.kind.syscall_number()
-    }
-
-    /// Returns the preserved pre-execution first syscall argument for a syscall stop.
-    #[cfg(target_arch = "loongarch64")]
-    pub fn ptrace_stop_syscall_arg0_for(&self, tid: TidNumber) -> Option<usize> {
-        self.ptrace.stops.lock().get(&tid)?.kind.syscall_arg0()
-    }
-
     /// Captures and optionally consumes one report without retaining a lock
     /// across user-memory access. An explicit TID never falls back to a sibling.
     pub(crate) fn ptrace_wait_stop(
@@ -745,7 +821,7 @@ impl ProcessData {
         !self.ptrace.stops.lock().contains_key(&tid)
     }
 
-    /// Atomically observes the ptrace stop state for one exact TID.
+    /// Atomically observes the compact trap snapshot for one exact TID.
     ///
     /// Distinguishes an active stop (`Active`), a tracer-resumed stop whose
     /// record has not yet been consumed by the tracee (`Resuming`), and the
@@ -755,60 +831,40 @@ impl ProcessData {
         self.ptrace.stop_trap_snapshot_for(tid)
     }
 
-    pub fn ptrace_stop_user_context_for(&self, tid: TidNumber) -> Option<UserContext> {
-        self.ptrace.stops.lock().get(&tid).map(|stop| stop.uctx)
-    }
-
-    /// Atomically updates a stopped tracee's saved register context and any
-    /// syscall-stop metadata owned under `ptrace.stops`.
+    /// Atomically captures the full register context and stop classification
+    /// for one exact TID in a single `stops` lock acquisition.
     ///
-    /// At a syscall entry stop, updated syscall number and `arg0` take effect
-    /// immediately for subsequent observations and execution. At a syscall exit
-    /// stop on architectures where the return register overlaps `arg0`
-    /// (aarch64/riscv64/loongarch64), modifying the return value updates
-    /// `stop.uctx` without overwriting the preserved executed `number` or
-    /// `original_arg0`.
-    pub(crate) fn update_ptrace_stop_user_regs_for(
+    /// Callers perform architecture ABI conversion strictly outside the lock.
+    pub(crate) fn ptrace_stop_regs_snapshot_for(
         &self,
         tid: TidNumber,
-        uctx: UserContext,
-        #[cfg(target_arch = "x86_64")] syscall_no: Option<usize>,
-    ) -> bool {
-        let mut stops = self.ptrace.stops.lock();
-        let Some(stop) = stops.get_mut(&tid) else {
-            return false;
-        };
-        #[cfg(target_arch = "x86_64")]
-        match &mut stop.kind {
-            PtraceStopKind::Signal => {
-                if syscall_no.is_some() {
-                    return false;
-                }
-            }
-            PtraceStopKind::Syscall {
-                number,
-                original_arg0,
-                ..
-            } => {
-                if let Some(syscall_no) = syscall_no {
-                    *number = syscall_no;
-                }
-                // On x86_64, `rdi` (arg0) is distinct from `rax` (retval).
-                *original_arg0 = uctx.arg0();
-            }
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        if let PtraceStopKind::Syscall {
-            phase: PtraceSyscallPhase::Entry,
-            number,
-            original_arg0,
-        } = &mut stop.kind
-        {
-            *number = uctx.sysno();
-            *original_arg0 = uctx.arg0();
-        }
-        stop.uctx = uctx;
-        true
+    ) -> PtraceStopObservation<PtraceStopRegsSnapshot> {
+        self.ptrace.stop_regs_snapshot_for(tid)
+    }
+
+    /// Atomically observes the stop classification (`Signal` vs `Syscall`) for
+    /// one exact TID.
+    pub(crate) fn ptrace_stop_kind_for(
+        &self,
+        tid: TidNumber,
+    ) -> PtraceStopObservation<PtraceStopKind> {
+        self.ptrace.stop_kind_for(tid)
+    }
+
+    /// Atomically validates and commits a pure register and syscall-metadata
+    /// update for one exact active ptrace stop under a single `stops` lock.
+    ///
+    /// User-memory copies must complete outside this call. When `expected` is
+    /// `Some`, the commit additionally verifies stop identity and revision so
+    /// stale updates from before a resume, same-TID re-stop, or concurrent edit
+    /// are rejected without partial mutation.
+    pub(crate) fn update_ptrace_stop_user_regs_for<E>(
+        &self,
+        tid: TidNumber,
+        expected: Option<PtraceStopToken>,
+        apply: impl FnOnce(&mut UserContext, &mut PtraceStopKind) -> Result<(), E>,
+    ) -> Result<PtraceStopToken, PtraceStopUpdateError<E>> {
+        self.ptrace.update_active_stop_regs(tid, expected, apply)
     }
 
     pub fn resume_ptrace_stop_with_signal_for(&self, tid: TidNumber, signo: u32) {
@@ -820,6 +876,7 @@ impl ProcessData {
             stop.reported = false;
             stop.event = 0;
             stop.event_msg = PtraceEventMessage::Value(0);
+            stop.revision = stop.revision.wrapping_add(1);
         }
         // Ptrace stop state is updated before waking waiters.
         unsafe { self.ptrace.stop_event.wake(IoEvents::IN) };
@@ -1354,7 +1411,10 @@ mod axtests {
     use ax_runtime::hal::cpu::user::UserContext;
     use starry_signal::Signo;
 
-    use super::{ProcessPtraceState, PtraceStopKind, PtraceStopSnapshot, PtraceSyscallPhase};
+    use super::{
+        ProcessPtraceState, PtraceStopKind, PtraceStopObservation, PtraceStopSnapshot,
+        PtraceStopUpdateError, PtraceSyscallPhase,
+    };
     use crate::task::TidNumber;
 
     #[axtest::axtest]
@@ -1370,11 +1430,144 @@ mod axtests {
             PtraceStopKind::syscall(PtraceSyscallPhase::Entry, 39, 0x1234),
         );
 
-        let stops = state.stops.lock();
-        let stop = stops.get(&tid).unwrap();
-        assert!(stop.kind.is_syscall());
-        #[cfg(target_arch = "x86_64")]
-        assert_eq!(stop.kind.syscall_number(), Some(39));
+        let PtraceStopObservation::Active(snap) = state.stop_regs_snapshot_for(tid) else {
+            panic!("expected active syscall stop snapshot");
+        };
+        assert_eq!(
+            snap.kind,
+            PtraceStopKind::syscall(PtraceSyscallPhase::Entry, 39, 0x1234)
+        );
+    }
+
+    #[axtest::axtest]
+    fn ptrace_stop_lifecycle_and_same_tid_restop_reject_stale_writeback() {
+        let state = ProcessPtraceState::new();
+        let tid = TidNumber::try_from(20).unwrap();
+        let sibling = TidNumber::try_from(21).unwrap();
+
+        // Stop A: syscall entry stop for syscall 57 with distinct SP/PC/args.
+        let mut uctx_a = UserContext::new(0x401000, 0x7000_1000usize.into(), 0);
+        uctx_a.set_sysno(57);
+        uctx_a.set_arg0(0xaaaa);
+        uctx_a.set_arg1(0x1111);
+        let kind_a = PtraceStopKind::syscall(PtraceSyscallPhase::Entry, 57, 0xaaaa);
+        state.publish_stop(tid, Signo::SIGTRAP, &uctx_a, kind_a);
+
+        // Exact TID isolation: sibling must stay Absent on both projections.
+        assert!(matches!(
+            state.stop_trap_snapshot_for(sibling),
+            PtraceStopObservation::Absent
+        ));
+        assert!(matches!(
+            state.stop_regs_snapshot_for(sibling),
+            PtraceStopObservation::Absent
+        ));
+
+        let PtraceStopObservation::Active(snap_a) = state.stop_regs_snapshot_for(tid) else {
+            panic!("expected Active stop A");
+        };
+        assert_eq!(snap_a.kind, kind_a);
+        assert_eq!(snap_a.uctx.ip(), 0x401000);
+        assert_eq!(snap_a.uctx.sp(), 0x7000_1000);
+
+        // Active -> Resuming -> Absent on both projections; write-back rejected while Resuming/Absent.
+        state.stops.lock().get_mut(&tid).unwrap().signo = None;
+        assert_eq!(
+            state.stop_trap_snapshot_for(tid),
+            PtraceStopObservation::Resuming
+        );
+        assert!(matches!(
+            state.stop_regs_snapshot_for(tid),
+            PtraceStopObservation::Resuming
+        ));
+        assert_eq!(
+            state.update_active_stop_regs::<()>(tid, Some(snap_a.token), |_, _| Ok(())),
+            Err(PtraceStopUpdateError::NotActive)
+        );
+        assert_eq!(
+            state.update_active_stop_regs::<()>(tid, None, |_, _| Ok(())),
+            Err(PtraceStopUpdateError::NotActive)
+        );
+
+        state.stops.lock().remove(&tid);
+        assert_eq!(
+            state.stop_trap_snapshot_for(tid),
+            PtraceStopObservation::Absent
+        );
+        assert!(matches!(
+            state.stop_regs_snapshot_for(tid),
+            PtraceStopObservation::Absent
+        ));
+
+        // Same-TID re-stop B: distinct syscall 63, SP/PC, args, and stop_id.
+        let mut uctx_b = UserContext::new(0x402000, 0x7000_2000usize.into(), 0);
+        uctx_b.set_sysno(63);
+        uctx_b.set_arg0(0xbbbb);
+        uctx_b.set_arg1(0x2222);
+        let kind_b = PtraceStopKind::syscall(PtraceSyscallPhase::Exit, 63, 0xbbbb);
+        state.publish_stop(tid, Signo::SIGTRAP, &uctx_b, kind_b);
+
+        let PtraceStopObservation::Active(snap_b) = state.stop_regs_snapshot_for(tid) else {
+            panic!("expected Active stop B");
+        };
+        assert_ne!(snap_b.token, snap_a.token);
+        assert_eq!(snap_b.kind, kind_b);
+        assert_eq!(snap_b.uctx.ip(), 0x402000);
+        assert_eq!(snap_b.uctx.sp(), 0x7000_2000);
+
+        // Stale write-back carrying stop A's token MUST fail and leave stop B completely intact.
+        assert_eq!(
+            state.update_active_stop_regs::<()>(tid, Some(snap_a.token), |uctx, kind| {
+                *uctx = uctx_a;
+                *kind = kind_a;
+                Ok(())
+            }),
+            Err(PtraceStopUpdateError::StaleStop)
+        );
+        let PtraceStopObservation::Active(after_stale) = state.stop_regs_snapshot_for(tid) else {
+            panic!("stop B must remain Active after stale write rejection");
+        };
+        assert_eq!(after_stale.kind, kind_b);
+        assert_eq!(after_stale.uctx.ip(), 0x402000);
+        assert_eq!(after_stale.uctx.arg0(), 0xbbbb);
+
+        // Validation failure inside update_active_stop_regs must perform ZERO partial commit.
+        assert_eq!(
+            state.update_active_stop_regs(tid, Some(snap_b.token), |uctx, kind| {
+                uctx.set_arg0(0xdead);
+                *kind = PtraceStopKind::Signal;
+                Err(42u32)
+            }),
+            Err(PtraceStopUpdateError::Invalid(42u32))
+        );
+        let PtraceStopObservation::Active(after_invalid) = state.stop_regs_snapshot_for(tid) else {
+            panic!("stop B must remain Active after invalid write rejection");
+        };
+        assert_eq!(after_invalid.token, snap_b.token);
+        assert_eq!(after_invalid.kind, kind_b);
+        assert_eq!(after_invalid.uctx.arg0(), 0xbbbb);
+
+        // Valid write-back advances revision so a concurrent retry with snap_b.token is rejected.
+        let new_token = state
+            .update_active_stop_regs::<()>(tid, Some(snap_b.token), |uctx, _| {
+                uctx.set_retval(0x4242);
+                Ok(())
+            })
+            .unwrap();
+        assert_ne!(new_token, snap_b.token);
+        assert_eq!(
+            state.update_active_stop_regs::<()>(tid, Some(snap_b.token), |uctx, _| {
+                uctx.set_retval(0x9999);
+                Ok(())
+            }),
+            Err(PtraceStopUpdateError::StaleStop)
+        );
+        let PtraceStopObservation::Active(final_b) = state.stop_regs_snapshot_for(tid) else {
+            panic!("stop B must remain Active after valid update");
+        };
+        assert_eq!(final_b.token, new_token);
+        assert_eq!(final_b.uctx.retval(), 0x4242);
+        assert_eq!(final_b.kind, kind_b);
     }
 
     #[axtest::axtest]
