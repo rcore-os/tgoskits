@@ -12,7 +12,7 @@ use ax_mm::paging::MappingFlags;
 use ax_percpu::this_cpu_id;
 use ax_plat::{
     arch::trap::{PageFaultFlags, set_page_fault_handler},
-    mem::{virt_to_phys, virtual_address_space},
+    mem::{MemRegionFlags, memory_regions, phys_to_virt, virt_to_phys, virtual_address_space},
 };
 use ax_runtime::kernel_mapping::{
     map_kernel_pages, map_kernel_range, protect_kernel_range, query_kernel_mapping,
@@ -189,6 +189,23 @@ pub fn run() -> crate::TestResult {
     let kernel_range = virtual_address_space()
         .expect("platform virtual-address layout must be initialized")
         .kernel();
+    // The CPU area contains boot stacks and local data. Inspect the leaves
+    // installed by the runtime, excluding hardware direct-map windows.
+    let cpu_area = memory_regions()
+        .find(|region| region.flags.contains(MemRegionFlags::PER_CPU))
+        .expect("missing per-CPU memory");
+    let start = phys_to_virt(cpu_area.paddr);
+    if kernel_range.contains(start) {
+        for offset in (0..cpu_area.size).step_by(PAGE_SIZE) {
+            let (flags, _) = query_kernel_mapping(start + offset).expect("unmapped per-CPU page");
+            assert!(flags.contains(MappingFlags::READ | MappingFlags::WRITE));
+            assert!(
+                !flags.contains(MappingFlags::EXECUTE),
+                "executable per-CPU page"
+            );
+        }
+    }
+
     let kernel_size = kernel_range.size();
     assert!(
         kernel_size >= 4 * PAGE_SIZE,

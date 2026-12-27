@@ -1350,12 +1350,14 @@ name = "ax-mm"
 version = "0.8.4"
 dependencies = [
  "ax-alloc",
+ "ax-cpu",
  "ax-irq",
  "ax-lazyinit",
  "ax-memory-addr",
  "ax-memory-set",
  "ax-percpu",
  "ax-plat",
+ "ax-runtime",
  "ax-sync",
  "dma-api",
  "log",
