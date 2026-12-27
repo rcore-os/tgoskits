@@ -35,6 +35,54 @@ pub(crate) enum PtraceAccessMode {
     AttachReal,
 }
 
+/// Checks whether `caller` may inspect or attach to `target` under `mode`.
+///
+/// Ordinary callers (procfs magic links, `PTRACE_ATTACH`, `PTRACE_SEIZE`) only
+/// need the boolean decision and avoid capturing `exe_path` or `pid_identity`.
+pub(crate) fn ptrace_may_access(
+    caller: &UserTaskRef,
+    target: &UserTaskRef,
+    mode: PtraceAccessMode,
+) -> bool {
+    let caller_thread = caller.as_thread();
+    let target_thread = target.as_thread();
+    if Arc::ptr_eq(&caller_thread.proc_data, &target_thread.proc_data) {
+        return true;
+    }
+    let (target_cred, target_dumpable) = capture_target_access_facts(target_thread);
+    evaluate_foreign_ptrace_access(caller_thread, &target_cred, target_dumpable, mode)
+}
+
+/// Authorizes `caller` against `target` under `mode` and returns the exact
+/// [`PtraceTargetContext`] observation used to make that decision.
+///
+/// Reuses the exact `Arc<Cred>` and `dumpable` snapshot evaluated by the common
+/// authorization rule before attaching `target_identity` and `target_image`,
+/// without re-sampling credentials. Ptrace-relationship rules (such as
+/// rejecting self-attach or already-traced targets) belong to `ptrace(2)`
+/// itself and are intentionally excluded here so procfs readers only apply
+/// credential/dumpable/namespace authorization.
+pub(crate) fn ptrace_authorize_context(
+    caller: &UserTaskRef,
+    target: &UserTaskRef,
+    mode: PtraceAccessMode,
+) -> Option<PtraceTargetContext> {
+    let caller_thread = caller.as_thread();
+    let target_thread = target.as_thread();
+    let (target_cred, target_dumpable) = capture_target_access_facts(target_thread);
+    let allowed = Arc::ptr_eq(&caller_thread.proc_data, &target_thread.proc_data)
+        || evaluate_foreign_ptrace_access(caller_thread, &target_cred, target_dumpable, mode);
+    if !allowed {
+        return None;
+    }
+    Some(PtraceTargetContext {
+        target_identity: target_thread.pid_identity(),
+        target_cred,
+        target_dumpable,
+        target_image: target_thread.proc_data.exe_path(),
+    })
+}
+
 /// Observed security context of one exact target task at the instant
 /// [`ptrace_authorize_context`] evaluated authorization.
 ///
@@ -61,15 +109,12 @@ impl PtraceTargetContext {
     /// `dumpable == 0`.
     pub(crate) fn capture(target: &UserTaskRef) -> Self {
         let target_thread = target.as_thread();
-        let target_identity = target_thread.pid_identity();
-        let target_cred = target_thread.cred();
-        let target_dumpable = target_thread.proc_data.dumpable();
-        let target_image = target_thread.proc_data.exe_path();
+        let (target_cred, target_dumpable) = capture_target_access_facts(target_thread);
         Self {
-            target_identity,
+            target_identity: target_thread.pid_identity(),
             target_cred,
             target_dumpable,
-            target_image,
+            target_image: target_thread.proc_data.exe_path(),
         }
     }
 
@@ -82,57 +127,37 @@ impl PtraceTargetContext {
             && self.target_dumpable == other.target_dumpable
             && Arc::ptr_eq(&self.target_image, &other.target_image)
     }
-
-    fn authorizes(
-        &self,
-        caller: &UserTaskRef,
-        target: &UserTaskRef,
-        mode: PtraceAccessMode,
-    ) -> bool {
-        let caller_thread = caller.as_thread();
-        let target_thread = target.as_thread();
-        if Arc::ptr_eq(&caller_thread.proc_data, &target_thread.proc_data) {
-            return true;
-        }
-        let from = caller_thread.cred();
-        let same_user_ns = Arc::ptr_eq(from.user_namespace(), self.target_cred.user_namespace());
-        let has_cap_sys_ptrace = from.has_cap_in(
-            self.target_cred.user_namespace(),
-            linux_raw_sys::general::CAP_SYS_PTRACE,
-        );
-        ptrace_may_access_creds(
-            &from,
-            &self.target_cred,
-            same_user_ns,
-            has_cap_sys_ptrace,
-            self.target_dumpable,
-            mode,
-        )
-    }
 }
 
-/// Authorizes `caller` against `target` under `mode` and returns the exact
-/// [`PtraceTargetContext`] observation used to make that decision.
-///
-/// Ptrace-relationship rules (such as rejecting self-attach or already-traced
-/// targets) belong to `ptrace(2)` itself and are intentionally excluded here so
-/// procfs readers only apply credential/dumpable/namespace authorization.
-pub(crate) fn ptrace_authorize_context(
-    caller: &UserTaskRef,
-    target: &UserTaskRef,
-    mode: PtraceAccessMode,
-) -> Option<PtraceTargetContext> {
-    let ctx = PtraceTargetContext::capture(target);
-    ctx.authorizes(caller, target, mode).then_some(ctx)
+/// Captures target credentials BEFORE `dumpable()` (SeqCst) so any observer
+/// that sees newly published credentials also sees the cleared `dumpable`
+/// flag written beforehand by credential setters.
+fn capture_target_access_facts(target_thread: &super::Thread) -> (Arc<Cred>, i32) {
+    let target_cred = target_thread.cred();
+    let target_dumpable = target_thread.proc_data.dumpable();
+    (target_cred, target_dumpable)
 }
 
-/// Checks whether `caller` may inspect or attach to `target` under `mode`.
-pub(crate) fn ptrace_may_access(
-    caller: &UserTaskRef,
-    target: &UserTaskRef,
+fn evaluate_foreign_ptrace_access(
+    caller_thread: &super::Thread,
+    target_cred: &Cred,
+    target_dumpable: i32,
     mode: PtraceAccessMode,
 ) -> bool {
-    ptrace_authorize_context(caller, target, mode).is_some()
+    let from = caller_thread.cred();
+    let same_user_ns = Arc::ptr_eq(from.user_namespace(), target_cred.user_namespace());
+    let has_cap_sys_ptrace = from.has_cap_in(
+        target_cred.user_namespace(),
+        linux_raw_sys::general::CAP_SYS_PTRACE,
+    );
+    ptrace_may_access_creds(
+        &from,
+        target_cred,
+        same_user_ns,
+        has_cap_sys_ptrace,
+        target_dumpable,
+        mode,
+    )
 }
 
 fn ptrace_may_access_creds(
