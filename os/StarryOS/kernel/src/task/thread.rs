@@ -3,7 +3,7 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::{
     cell::UnsafeCell,
-    sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering, fence},
 };
 
 use ax_runtime::hal::{cpu::user::UserContext, percpu::CpuPin, time::TimeValue};
@@ -316,9 +316,132 @@ impl UserTrapSnapshot {
     }
 }
 
+const TRAP_EMPTY: i32 = i32::MIN;
+const TRAP_NON_SYSCALL: i32 = -1;
+
+/// Lock-free single-writer seqlock storing a thread's most recent userspace
+/// trap registers (`nr, args[0..6], sp, pc`).
+///
+/// Only the owning thread publishes updates (on trap entry, after ptrace
+/// resume, or after `execve`). Foreign observers read without taking a
+/// spinlock or issuing atomic RMWs, rejecting any concurrent update via the
+/// odd/even sequence counter.
+struct UserTrapSlot {
+    seq: AtomicUsize,
+    nr: AtomicI32,
+    args: [AtomicUsize; 6],
+    sp: AtomicUsize,
+    pc: AtomicUsize,
+}
+
+impl UserTrapSlot {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicUsize::new(0),
+            nr: AtomicI32::new(TRAP_EMPTY),
+            args: [
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+            ],
+            sp: AtomicUsize::new(0),
+            pc: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn publish_context(&self, context: &UserContext, in_syscall: bool) {
+        let prev = self.seq.load(Ordering::Relaxed);
+        self.seq.store(prev.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+        if in_syscall {
+            let nr = i32::try_from(context.sysno() as isize)
+                .ok()
+                .filter(|&nr| nr >= 0)
+                .unwrap_or(TRAP_NON_SYSCALL);
+            self.nr.store(nr, Ordering::Relaxed);
+            if nr >= 0 {
+                self.args[0].store(context.arg0(), Ordering::Relaxed);
+                self.args[1].store(context.arg1(), Ordering::Relaxed);
+                self.args[2].store(context.arg2(), Ordering::Relaxed);
+                self.args[3].store(context.arg3(), Ordering::Relaxed);
+                self.args[4].store(context.arg4(), Ordering::Relaxed);
+                self.args[5].store(context.arg5(), Ordering::Relaxed);
+            }
+        } else {
+            self.nr.store(TRAP_NON_SYSCALL, Ordering::Relaxed);
+        }
+        self.sp.store(context.sp(), Ordering::Relaxed);
+        self.pc.store(context.ip(), Ordering::Relaxed);
+        self.seq.store(prev.wrapping_add(2), Ordering::Release);
+    }
+
+    #[cfg(all(test, not(axtest)))]
+    fn publish_snapshot(&self, snapshot: UserTrapSnapshot) {
+        let prev = self.seq.load(Ordering::Relaxed);
+        self.seq.store(prev.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+        match snapshot.syscall {
+            Some((nr, args)) => {
+                self.nr.store(nr, Ordering::Relaxed);
+                for (slot, val) in self.args.iter().zip(args) {
+                    slot.store(val, Ordering::Relaxed);
+                }
+            }
+            None => {
+                self.nr.store(TRAP_NON_SYSCALL, Ordering::Relaxed);
+            }
+        }
+        self.sp.store(snapshot.sp, Ordering::Relaxed);
+        self.pc.store(snapshot.pc, Ordering::Relaxed);
+        self.seq.store(prev.wrapping_add(2), Ordering::Release);
+    }
+
+    fn load(&self) -> Option<UserTrapSnapshot> {
+        const MAX_READ_ATTEMPTS: usize = 4;
+        for _ in 0..MAX_READ_ATTEMPTS {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if (s1 & 1) != 0 {
+                return None;
+            }
+            let nr = self.nr.load(Ordering::Relaxed);
+            let snapshot = if nr == TRAP_EMPTY {
+                None
+            } else {
+                let syscall = (nr >= 0).then(|| {
+                    (
+                        nr,
+                        [
+                            self.args[0].load(Ordering::Relaxed),
+                            self.args[1].load(Ordering::Relaxed),
+                            self.args[2].load(Ordering::Relaxed),
+                            self.args[3].load(Ordering::Relaxed),
+                            self.args[4].load(Ordering::Relaxed),
+                            self.args[5].load(Ordering::Relaxed),
+                        ],
+                    )
+                });
+                Some(UserTrapSnapshot {
+                    syscall,
+                    sp: self.sp.load(Ordering::Relaxed),
+                    pc: self.pc.load(Ordering::Relaxed),
+                })
+            };
+            fence(Ordering::Acquire);
+            if self.seq.load(Ordering::Relaxed) == s1 {
+                return snapshot;
+            }
+        }
+        None
+    }
+}
+
 /// Probe, crash-dump, and PMU state observed from trap or scheduler context.
 struct ThreadTrace {
-    user_trap: RawSpinLock<Option<UserTrapSnapshot>>,
+    user_trap: UserTrapSlot,
     fault_dump_signo: AtomicU8,
     kretprobe_stack:
         RawSpinLock<BoundedStack<kprobe::retprobe::RetprobeInstance, KRETPROBE_STACK_CAPACITY>>,
@@ -329,7 +452,7 @@ struct ThreadTrace {
 impl ThreadTrace {
     fn new() -> Self {
         Self {
-            user_trap: RawSpinLock::new(None),
+            user_trap: UserTrapSlot::new(),
             fault_dump_signo: AtomicU8::new(0),
             kretprobe_stack: RawSpinLock::new(BoundedStack::new()),
             #[cfg(target_arch = "aarch64")]
@@ -345,8 +468,8 @@ impl UserTaskRef {
     /// `ptrace.stops` is the single source of truth so tracer register writes
     /// (`PTRACE_SETREGS`/`PTRACE_SETREGSET`) are visible immediately without
     /// maintaining a duplicate copy. Once no active stop exists for this TID,
-    /// observation falls back to the thread's last trap snapshot only while it
-    /// is blocked in the kernel (or sampling itself).
+    /// observation falls back to the thread's lock-free [`UserTrapSlot`] only
+    /// while it is blocked in the kernel (or sampling itself).
     pub(crate) fn sample_user_trap(&self, reader: &Self) -> Option<UserTrapSnapshot> {
         let thread = self.as_thread();
         let tid = thread.tid();
@@ -359,16 +482,9 @@ impl UserTaskRef {
         if !own_trap && self.state() != ThreadState::Blocked {
             return None;
         }
-        let snapshot = {
-            let guard = thread.trace.user_trap.lock();
-            if !own_trap && self.state() != ThreadState::Blocked {
-                return None;
-            }
-            *guard
-        };
-        // Recheck ptrace stop state (outside the `user_trap` spinlock) and
-        // scheduler state so a concurrent stop install/resume handoff cannot
-        // expose a stale pre-stop ordinary trap snapshot.
+        let snapshot = thread.trace.user_trap.load();
+        // Recheck ptrace stop state and scheduler state so a concurrent stop
+        // install/resume handoff or wakeup cannot expose a stale snapshot.
         match thread.proc_data.ptrace_stop_trap_snapshot_for(tid) {
             super::PtraceStopSnapshot::Active(active) => Some(active),
             super::PtraceStopSnapshot::Resuming => None,
@@ -464,15 +580,9 @@ pub struct Thread {
 }
 
 impl Thread {
+    #[inline]
     pub(crate) fn publish_user_trap(&self, context: &UserContext, in_syscall: bool) {
-        let syscall = in_syscall.then(|| SyscallTrapInfo {
-            number: context.sysno(),
-            arg0: context.arg0(),
-        });
-        let snapshot = UserTrapSnapshot::from_context(context, syscall);
-        // `user_trap` is accessed strictly from task context (never hard IRQ),
-        // so preemption-only locking avoids IRQ-mask overhead on syscall traps.
-        *self.trace.user_trap.lock() = Some(snapshot);
+        self.trace.user_trap.publish_context(context, in_syscall);
     }
 
     /// Prepares this unpublished child's MM-release completion.
@@ -1282,6 +1392,72 @@ mod tests {
         assert!(!thread_b.unblock());
         assert!(thread_a.unblock());
         assert!(!thread_a.unblock());
+    }
+
+    #[test]
+    fn user_trap_slot_preserves_consistent_snapshots_and_rejects_in_progress_writes() {
+        use alloc::sync::Arc;
+
+        use super::{UserTrapSlot, UserTrapSnapshot};
+
+        let slot = UserTrapSlot::new();
+        assert_eq!(slot.load(), None);
+
+        let snap_a = UserTrapSnapshot {
+            syscall: Some((0, [11, 12, 13, 14, 15, 16])),
+            sp: 0x7fff_0010,
+            pc: 0x4000_0010,
+        };
+        let snap_b = UserTrapSnapshot {
+            syscall: Some((39, [21, 22, 23, 24, 25, 26])),
+            sp: 0x7fff_0020,
+            pc: 0x4000_0020,
+        };
+        let snap_non_sys = UserTrapSnapshot {
+            syscall: None,
+            sp: 0x7fff_0030,
+            pc: 0x4000_0030,
+        };
+
+        slot.publish_snapshot(snap_a);
+        assert_eq!(slot.load(), Some(snap_a));
+        slot.publish_snapshot(snap_non_sys);
+        assert_eq!(slot.load(), Some(snap_non_sys));
+
+        // Simulate an in-progress update (odd sequence): reader must return None.
+        let prev = slot.seq.load(Ordering::Relaxed);
+        slot.seq.store(prev.wrapping_add(1), Ordering::Release);
+        assert_eq!(slot.load(), None);
+        slot.seq.store(prev.wrapping_add(2), Ordering::Release);
+        assert_eq!(slot.load(), Some(snap_non_sys));
+
+        // Concurrent writer/reader stress: every observed Some(snap) must be a
+        // complete snapshot (either snap_a or snap_b), never a torn mix.
+        let shared = Arc::new(UserTrapSlot::new());
+        let done = Arc::new(AtomicBool::new(false));
+        let w_slot = Arc::clone(&shared);
+        let w_done = Arc::clone(&done);
+        let writer = std::thread::spawn(move || {
+            for i in 0..200_000usize {
+                w_slot.publish_snapshot(if i & 1 == 0 { snap_a } else { snap_b });
+            }
+            w_done.store(true, Ordering::Release);
+        });
+
+        let mut observed = 0usize;
+        while !done.load(Ordering::Acquire) {
+            if let Some(got) = shared.load() {
+                assert!(
+                    got == snap_a || got == snap_b,
+                    "observed torn UserTrapSnapshot: {got:?}"
+                );
+                observed += 1;
+            }
+        }
+        writer.join().unwrap();
+        assert!(observed > 0);
+        let final_snap = shared.load().expect("final snapshot must be readable");
+        assert!(final_snap == snap_a || final_snap == snap_b);
     }
 }
 

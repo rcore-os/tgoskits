@@ -459,6 +459,7 @@ impl PtracePendingEvents {
 pub(super) struct ProcessPtraceState {
     tracer_identity: Mutex<Option<Arc<PidIdentity>>>,
     traceme: AtomicBool,
+    stops_present: AtomicBool,
     stops: Mutex<BTreeMap<TidNumber, PtraceStopRecord>>,
     next_stop_id: AtomicU64,
     selected_tid: AtomicU32,
@@ -480,6 +481,7 @@ impl ProcessPtraceState {
         Self {
             tracer_identity: Mutex::new(None),
             traceme: AtomicBool::new(false),
+            stops_present: AtomicBool::new(false),
             stops: Mutex::new(BTreeMap::new()),
             next_stop_id: AtomicU64::new(1),
             selected_tid: AtomicU32::new(0),
@@ -508,7 +510,11 @@ impl ProcessPtraceState {
         };
         let stop_id = self.next_stop_id.fetch_add(1, Ordering::Relaxed);
         let stop = PtraceStopRecord::new(stop_id, signo, uctx, kind, pending_event);
-        self.stops.lock().insert(tid, stop);
+        {
+            let mut stops = self.stops.lock();
+            stops.insert(tid, stop);
+            self.stops_present.store(true, Ordering::Release);
+        }
         self.selected_tid.store(tid.get(), Ordering::Release);
     }
 
@@ -520,6 +526,9 @@ impl ProcessPtraceState {
         tid: TidNumber,
         project: impl FnOnce(&PtraceStopRecord) -> T,
     ) -> PtraceStopObservation<T> {
+        if !self.stops_present.load(Ordering::Acquire) {
+            return PtraceStopObservation::Absent;
+        }
         let stops = self.stops.lock();
         let Some(stop) = stops.get(&tid) else {
             return PtraceStopObservation::Absent;
@@ -931,7 +940,14 @@ impl ProcessData {
     }
 
     pub fn take_ptrace_stop_user_context_for(&self, tid: TidNumber) -> Option<UserContext> {
-        let uctx = self.ptrace.stops.lock().remove(&tid).map(|stop| stop.uctx);
+        let uctx = {
+            let mut stops = self.ptrace.stops.lock();
+            let uctx = stops.remove(&tid).map(|stop| stop.uctx);
+            if stops.is_empty() {
+                self.ptrace.stops_present.store(false, Ordering::Release);
+            }
+            uctx
+        };
         if uctx.is_some() && self.ptrace.selected_tid.load(Ordering::Acquire) == tid.get() {
             self.ptrace.selected_tid.store(0, Ordering::Release);
         }
@@ -940,7 +956,11 @@ impl ProcessData {
 
     /// Cancel the current ptrace stop and discard its saved registers.
     pub fn clear_ptrace_stop(&self) {
-        self.ptrace.stops.lock().clear();
+        {
+            let mut stops = self.ptrace.stops.lock();
+            stops.clear();
+            self.ptrace.stops_present.store(false, Ordering::Release);
+        }
         self.ptrace.selected_tid.store(0, Ordering::Release);
         self.ptrace.resume_signo.lock().clear();
         self.ptrace.resume_signal_bypass.lock().clear();
@@ -1600,6 +1620,13 @@ mod axtests {
         let state = ProcessPtraceState::new();
         let leader = TidNumber::try_from(10).unwrap();
         let worker = TidNumber::try_from(11).unwrap();
+
+        // Untraced fast path: before any stop is recorded, `stops_present` is false.
+        assert!(!state.stops_present.load(core::sync::atomic::Ordering::Acquire));
+        assert_eq!(
+            state.stop_trap_snapshot_for(leader),
+            PtraceStopSnapshot::Absent
+        );
 
         // 1. Entry stop: nr and arg0 come from pre-execution values and update on SETREGSET.
         let mut entry_uctx = UserContext::new(0x401000, 0x7000_1000usize.into(), 0);
