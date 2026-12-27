@@ -65,7 +65,7 @@ flowchart TD
 
 ### 2.1 容器发布
 
-`container-publish.yml` 在 `main` 或 `dev` 上由 `container/Dockerfile`、`container/Dockerfile.axvisor-lvz` 或 `rust-toolchain.toml` 的变更触发，也可手动选择目标。工作流负责选择目标和登录 GHCR，`.github/actions/publish-container/action.yml` 负责单个镜像的名称规范化、标签生成、构建和推送，产出 base 与 AxVisor LVZ 两个 GHCR 镜像；这些镜像提供部分矩阵行的执行环境，但主 CI 直接消费镜像标签，不通过 `needs` 等待发布完成，详见[容器发布](publishing/containers.md)。
+主 CI 根据镜像输入和父镜像摘要选择构建目标。推送至 `dev`、`main` 时发布正式镜像，其他分支和拉取请求使用本次运行的临时镜像。测试等待对应镜像准备完成。手动刷新仍使用 `container-publish.yml`，详见[容器发布](publishing/containers.md)。
 
 ### 2.2 文档发布
 

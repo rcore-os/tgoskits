@@ -620,10 +620,10 @@ impl IvshmemLink {
             id,
             profile,
             layout,
-            state: RawSpinLock::new(LinkState::Inactive {
+            state: RawSpinLock::new_initialized(LinkState::Inactive {
                 generation: LinkGeneration::initial(),
             }),
-            peer_epochs: RawSpinLock::new([1; PEER_SLOT_CAPACITY]),
+            peer_epochs: RawSpinLock::new_initialized([1; PEER_SLOT_CAPACITY]),
             provider,
             ignored_doorbell: IgnoredDoorbellCounters::default(),
             table: Arc::downgrade(table),
@@ -1641,7 +1641,7 @@ impl IvshmemLinkRegistry {
     pub fn new(provider: Arc<dyn SharedMemoryProvider>) -> Self {
         Self {
             table: Arc::new(LinkTable {
-                links: RawSpinLock::new(BTreeMap::new()),
+                links: RawSpinLock::new_initialized(BTreeMap::new()),
             }),
             provider,
         }
@@ -2966,7 +2966,7 @@ mod tests {
     fn a_candidate_that_never_becomes_visible_returns_its_backing() {
         let provider = Arc::new(TestMemoryProvider::default());
         let table = Arc::new(LinkTable {
-            links: RawSpinLock::new(BTreeMap::new()),
+            links: RawSpinLock::new_initialized(BTreeMap::new()),
         });
         let provider_for_link: Arc<dyn SharedMemoryProvider> = provider.clone();
         let candidate = IvshmemLink::new(

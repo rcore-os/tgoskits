@@ -10,7 +10,7 @@ keywords = ["arm", "scmi", "no_std", "embedded", "clock"]
 categories = ["embedded", "hardware-support", "no-std", "os"]
 
 [dependencies]
-ax-sync = { workspace = true }
+ax-sync = { workspace = true, default-features = false, features = ["spin"] }
 bitflags.workspace = true
 log.workspace = true
 mbarrier = "0.1"
