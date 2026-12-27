@@ -12,6 +12,10 @@ inputs:
     required: false
     default: ""
     description: Parent digest, empty for a same-run parent
+  restored:
+    required: false
+    default: ""
+    description: Validated local image retagged for this run
   publish:
     required: true
     description: Only publish from dev or main
@@ -19,13 +23,14 @@ runs:
   using: composite
   steps:
     - id: parent
-      if: inputs.parent != ''
+      if: inputs.parent != '' && !inputs.restored
       uses: ./.github/actions/load-container
       with:
         name: ${{ inputs.parent }}
         ref: ${{ inputs.parent_ref }}
 
     - id: config
+      if: inputs.restored == ''
       shell: bash
       env:
         IMAGE_NAME: ${{ inputs.name }}
@@ -70,6 +75,7 @@ runs:
         DOCKERFILE: ${{ steps.config.outputs.dockerfile }}
         BASE_IMAGE: ${{ steps.parent.outputs.ref }}
         GUEST_ARCH: ${{ steps.config.outputs.arch }}
+        RESTORED: ${{ inputs.restored }}
       run: |
         set -euo pipefail
         out="$RUNNER_TEMP/image-handoff"
@@ -79,8 +85,13 @@ runs:
           echo "$IMAGE@$DIGEST" > "$out/ref"
         else
           ref="local/$NAME:$GITHUB_RUN_ID"
-          # The local Docker driver can consume an imported, unpublished parent.
-          docker build -t "$ref" -f "$DOCKERFILE" --build-arg BASE_IMAGE --build-arg GUEST_ARCH .
+          if [[ -n "$RESTORED" ]]; then
+            test "$RESTORED" = "$ref"
+            echo "Reusing verified image $ref"
+          else
+            # The local Docker driver can consume an imported, unpublished parent.
+            docker build -t "$ref" -f "$DOCKERFILE" --build-arg BASE_IMAGE --build-arg GUEST_ARCH .
+          fi
           docker image inspect --format '{{.Id}}' "$ref" > "$out/id"
           echo "$ref" > "$out/ref"
           cd "$out"

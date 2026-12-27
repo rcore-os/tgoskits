@@ -272,11 +272,13 @@ jobs:
       !(github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main')) &&
       contains(fromJSON(needs.plan_ci.outputs.images).missing, 'base')
     permissions:
+      actions: read
       contents: read
       packages: read
     uses: ./.github/workflows/container-prepare.yml
     with:
       names: '["base"]'
+      reuse: ${{ toJSON(fromJSON(needs.plan_ci.outputs.images).reuse) }}
       publish: false
 
   publish_starry:
@@ -305,12 +307,14 @@ jobs:
       !(github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main')) &&
       fromJSON(needs.plan_ci.outputs.images).starry[0] != null
     permissions:
+      actions: read
       contents: read
       packages: read
     uses: ./.github/workflows/container-prepare.yml
     with:
       names: ${{ toJSON(fromJSON(needs.plan_ci.outputs.images).starry) }}
       base_ref: ${{ fromJSON(needs.plan_ci.outputs.images).refs.base }}
+      reuse: ${{ needs.prepare_base.outputs.reuse || '{}' }}
       publish: false
 
   publish_axvisor_lvz:
@@ -339,12 +343,14 @@ jobs:
       !(github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main')) &&
       contains(fromJSON(needs.plan_ci.outputs.images).missing, 'axvisor-lvz')
     permissions:
+      actions: read
       contents: read
       packages: read
     uses: ./.github/workflows/container-prepare.yml
     with:
       names: '["axvisor-lvz"]'
       base_ref: ${{ fromJSON(needs.plan_ci.outputs.images).refs.base }}
+      reuse: ${{ needs.prepare_base.outputs.reuse || '{}' }}
       publish: false
 
   publish_formal_verification:
@@ -373,12 +379,14 @@ jobs:
       !(github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main')) &&
       contains(fromJSON(needs.plan_ci.outputs.images).missing, 'formal-verification')
     permissions:
+      actions: read
       contents: read
       packages: read
     uses: ./.github/workflows/container-prepare.yml
     with:
       names: '["formal-verification"]'
       base_ref: ${{ fromJSON(needs.plan_ci.outputs.images).refs.base }}
+      reuse: ${{ needs.prepare_base.outputs.reuse || '{}' }}
       publish: false
 
   ci_configuration:

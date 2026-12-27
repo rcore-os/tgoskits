@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Resolve the CI image graph against immutable input tags on public GHCR."""
+"""Resolve CI images against public GHCR and recent successful branch pushes."""
 
 import argparse
 import hashlib
 import json
 import os
 import re
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -82,6 +85,51 @@ def matrix_images(rows, changed_paths):
     return sorted(selected)
 
 
+def actions_api(path):
+    return json.loads(subprocess.check_output(
+        ["gh", "api", path], timeout=15, text=True, stderr=subprocess.PIPE))
+
+
+def inputs_unchanged(name, sha):
+    files = IMAGES[name][1]
+    paths = [*files, ".dockerignore", files[0] + ".dockerignore"]
+    return subprocess.run(["git", "diff", "--quiet", sha, "HEAD", "--", *paths]).returncode == 0
+
+
+def reusable_archives(missing, env):
+    """Find one matching temporary base and its children from an earlier branch push."""
+    ref = env.get("GITHUB_REF", "")
+    if ("base" not in missing or env.get("GITHUB_EVENT_NAME") != "push"
+            or not ref.startswith("refs/heads/") or ref in ("refs/heads/main", "refs/heads/dev")):
+        return {}
+    repo = env["GITHUB_REPOSITORY"]
+    branch = ref.removeprefix("refs/heads/")
+    actions = f"repos/{repo}/actions"
+    query = urlencode(dict(branch=branch, event="push", status="success", per_page=5))
+    try:
+        runs = actions_api(f"{actions}/workflows/ci.yml/runs?{query}")
+        for run in runs["workflow_runs"]:
+            if (run["event"] != "push" or run["conclusion"] != "success"
+                    or run["path"] != ".github/workflows/ci.yml" or run["head_branch"] != branch
+                    or (run["head_repository"] or {}).get("full_name") != repo
+                    or str(run["id"]) == env["GITHUB_RUN_ID"]):
+                continue
+            sha = run["head_sha"]
+            # A shallow checkout or a force-push may omit this revision.
+            if subprocess.run(["git", "merge-base", "--is-ancestor", sha, "HEAD"],
+                              stderr=subprocess.DEVNULL).returncode or not inputs_unchanged("base", sha):
+                continue
+            result = actions_api(f"{actions}/runs/{run['id']}/artifacts?per_page=100")
+            available = {a["name"] for a in result["artifacts"] if not a["expired"]}
+            if "ci-image-base" in available:
+                return {name: run["id"] for name in missing
+                        if f"ci-image-{name}" in available
+                        and (name == "base" or inputs_unchanged(name, sha))}
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
+        print(f"Image history unavailable ({type(error).__name__}), building locally", file=sys.stderr)
+    return {}
+
+
 def resolve(target, lookup_image=lookup, *, requested=None, allow_temporary_base=False):
     choices = {"auto": IMAGES if requested is None else requested, "all": IMAGES,
                "both": {"base", "axvisor-lvz"}, "starry": STARRY,
@@ -132,11 +180,15 @@ def main():
                    and os.environ.get("GITHUB_REF") not in ("refs/heads/main", "refs/heads/dev"))
         plan = resolve(args.target, requested=json.loads(os.environ.get("MATRIX_IMAGES", "null")),
                        allow_temporary_base=preview)
+        if args.target == "auto":
+            plan["reuse"] = reusable_archives(plan["missing"], os.environ)
         if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
             with open(summary, "a", encoding="utf-8") as output:
                 print("### 容器镜像\n", file=output)
                 for name, ref in plan["refs"].items():
                     action = f"复用 `{ref}`" if ref else "本次构建"
+                    if source := plan.get("reuse", {}).get(name):
+                        action = f"尝试复用运行 `{source}` 的临时镜像，校验失败则重建"
                     print(f"- `{name}` {action}", file=output)
                 if not plan["refs"]:
                     print("本次检查无需容器镜像。", file=output)

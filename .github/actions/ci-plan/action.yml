@@ -162,6 +162,7 @@ runs:
       env:
         MATRIX_IMAGES: ${{ steps.plan.outputs.container_images }}
         TARGET: ${{ inputs.mode == 'main' && 'auto' || 'nightly' }}
+        GH_TOKEN: ${{ inputs.mode == 'main' && github.event_name == 'push' && github.token || '' }}
       run: python3 tools/ci/ci_images.py --target "$TARGET" >> "$GITHUB_OUTPUT"
 
     - name: Prepare missing base for a manual branch run
