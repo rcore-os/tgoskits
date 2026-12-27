@@ -27,13 +27,14 @@ mod config_source;
 mod future_incompat;
 mod info;
 mod platform;
+pub(crate) mod post_build;
 mod std_build;
 pub(crate) mod symbol_map;
 
 pub(crate) use bare_build::{bare_build_target_for, freestanding_build_target_for};
 pub(crate) use config_file::{
-    BuildConfiguration, invalid_config_value, reject_extra_fields, validate_config_target,
-    validate_resource_path,
+    BuildConfiguration, invalid_config_value, reject_extra_fields, validate_config_arch,
+    validate_config_target, validate_resource_path,
 };
 #[cfg(test)]
 pub(crate) use config_file::{load_build_config, parse_build_config};

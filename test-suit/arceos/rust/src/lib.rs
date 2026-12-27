@@ -12,6 +12,9 @@
 #[cfg(feature = "cpu-capacity")]
 mod cpu_capacity;
 
+#[cfg(all(feature = "atomic64", feature = "ax-std"))]
+pub mod atomic64;
+
 #[cfg(feature = "ax-std")]
 use ax_std as _;
 

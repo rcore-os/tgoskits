@@ -85,7 +85,7 @@ fn pin_current_to_cpu(cpu_id: usize) {
 fn current_stack_pointer() -> usize {
     let sp: usize;
     unsafe {
-        #[cfg(target_arch = "riscv64")]
+        #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
         asm!("mv {}, sp", out(reg) sp, options(nomem, nostack));
 
         #[cfg(target_arch = "x86_64")]
