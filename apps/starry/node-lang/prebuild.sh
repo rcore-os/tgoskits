@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # prebuild.sh — provision a Node.js 24 (V8 + core API runtime) environment into
-# the app rootfs and stage the language carpet suite.
+# the app rootfs and stage the language carpet suite. NODE_LANG_WITH_BASH=1
+# adds Bash and its shared libraries for consumers that run shell commands.
 #
 # Portable model (mirrors the merged python-lang app): extract the base Alpine
 # rootfs to a staging tree, `apk add nodejs icu-data-full` INTO it via
@@ -43,6 +44,7 @@ source "$(cd "$app_dir/../node-provision-common" && pwd)/node-provision.sh"
 # NODE_LANG_NODE_MAJOR=22 to provision the previous Node 22 closure (Alpine
 # v3.22) and run the very same carpet against it for compatibility evidence.
 node_major="${NODE_LANG_NODE_MAJOR:-24}"
+with_bash="${NODE_LANG_WITH_BASH:-0}"
 alpine_branch="$(node_resolve_alpine_branch "$node_major" "NODE_LANG_NODE_MAJOR")" || exit $?
 
 # Optional offline apk cache (pre-fetched <branch>/main closure) — only used if the
@@ -107,11 +109,15 @@ extract_base_rootfs() {
 # Try the network first (apk add from v3.23 main+community); on failure, fall back
 # to the pre-fetched offline apk cache by unpacking each .apk over the tree.
 install_node() {
+    local -a packages=(nodejs icu-data-full)
+    if [[ "$with_bash" == 1 ]]; then
+        packages+=(bash)
+    fi
     [[ -f /etc/resolv.conf ]] && cp -f /etc/resolv.conf "$staging_root/etc/resolv.conf" || true
     local repo="https://dl-cdn.alpinelinux.org/alpine"
     printf '%s/%s/main\n%s/%s/community\n' "$repo" "$alpine_branch" "$repo" "$alpine_branch" \
         > "$staging_root/etc/apk/repositories"
-    echo "prebuild: apk add nodejs icu-data-full (Node $node_major LTS) from Alpine $alpine_branch via $qemu_runner..."
+    echo "prebuild: apk add ${packages[*]} (Node $node_major LTS) from Alpine $alpine_branch via $qemu_runner..."
     if QEMU_LD_PREFIX="$staging_root" \
        LD_LIBRARY_PATH="$staging_root/lib:$staging_root/usr/lib" \
         "$qemu_runner" -L "$staging_root" \
@@ -120,7 +126,7 @@ install_node() {
             --repositories-file "$staging_root/etc/apk/repositories" \
             --keys-dir "$staging_root/etc/apk/keys" \
             --update-cache --no-progress --no-scripts \
-            add nodejs icu-data-full
+            add "${packages[@]}"
     then
         echo "prebuild: provisioned nodejs via network apk"
     else
@@ -145,6 +151,9 @@ install_node_offline() {
         ada-libs simdjson simdutf sqlite-libs libcrypto3 libssl3 ca-certificates
         icu-libs icu-data-full nodejs
     )
+    if [[ "$with_bash" == 1 ]]; then
+        apks+=(ncurses-terminfo-base ncurses-libs readline bash)
+    fi
     local pkg f
     for pkg in "${apks[@]}"; do
         f="$(ls "$dir/${pkg}"-[0-9]*.apk 2>/dev/null | head -1 || true)"
@@ -215,6 +224,10 @@ stage_watch_service_scenario() {
 populate_overlay() {
     copy_to_overlay /usr/bin/node 0755
     copy_so_closure /usr/bin/node
+    if [[ "$with_bash" == 1 ]]; then
+        copy_to_overlay /bin/bash 0755
+        copy_so_closure /bin/bash
+    fi
 
     # Stage the ELF program interpreter (musl dynamic loader) under its REAL name.
     # DT_NEEDED only names libc.musl-<arch>.so.1 (a symlink to ld-musl-<arch>.so.1),
