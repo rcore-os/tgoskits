@@ -16,8 +16,8 @@ use crate::{
         dimension::{DimCtx, DimResult, Dimension},
     },
     dimensions::{
-        append_session_output, check_terminal_marker, check_tool_result, failure_reply, json_input,
-        tool_name,
+        append_session_output, check_terminal_marker, check_tool_result, expected_content,
+        failure_reply, json_input, tool_name,
     },
     protocol::{MockReply, ModelRequest, ToolCall},
 };
@@ -100,7 +100,8 @@ impl Dimension for D3Search {
                 1 => {
                     // The clean result was checked above; now prove the hit set
                     // is exactly the live symbol, never a decoy.
-                    if let Err(reason) = verify_search_output(&request.tool_results[0].content) {
+                    let content = expected_content(request, &format!("d3-{step}"));
+                    if let Err(reason) = verify_search_output(&content) {
                         failure = Some(reason.clone());
                         return failure_reply(FAILURE_PREFIX, &reason);
                     }

@@ -14,8 +14,8 @@ use crate::{
     adapter::manifest::AgentManifest,
     core::dimension::{DimCtx, DimResult, Dimension},
     dimensions::{
-        append_session_output, check_terminal_marker, check_tool_result, failure_reply, json_input,
-        tool_name,
+        append_session_output, check_terminal_marker, check_tool_result, expected_content,
+        failure_reply, json_input, tool_name,
     },
     mock::loopback_http::LoopbackHttp,
     protocol::{MockReply, ModelRequest, ToolCall},
@@ -126,7 +126,8 @@ impl Dimension for D5Net {
                     }])
                 }
                 1 => {
-                    if let Err(reason) = verify_health_output(&request.tool_results[0].content) {
+                    let content = expected_content(request, &format!("d5-{step}"));
+                    if let Err(reason) = verify_health_output(&content) {
                         failure = Some(reason.clone());
                         return failure_reply(FAILURE_PREFIX, &reason);
                     }
@@ -138,7 +139,8 @@ impl Dimension for D5Net {
                     }])
                 }
                 2 => {
-                    if let Err(reason) = verify_echo_output(&request.tool_results[0].content) {
+                    let content = expected_content(request, &format!("d5-{step}"));
+                    if let Err(reason) = verify_echo_output(&content) {
                         failure = Some(reason.clone());
                         return failure_reply(FAILURE_PREFIX, &reason);
                     }
