@@ -1,0 +1,27 @@
+# Opt-in deterministic non-interactive agent smoke. The host-side
+# tests/run.py starts an OpenAI-compatible mock API on 127.0.0.1 and makes it
+# reachable from the guest through QEMU user networking (10.0.2.2).
+args = [
+  "-machine", "q35",
+  "-nographic",
+  "-m", "2G",
+  "-device", "nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",
+  "-drive", "id=disk0,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-x86_64-alpine.img",
+  "-device", "virtio-net-pci,netdev=net0",
+  "-netdev", "user,id=net0",
+]
+uefi = true
+to_bin = true
+fail_regex = [
+  "(?i)\\bpanic(?:ked)?\\b",
+  "(?i)page fault",
+  "(?i)segmentation fault",
+  "(?m)^STARRY_PICOCLAW_AGENT_FAILED\\s*$",
+  "(?m)^STARRY_PICOCLAW_MOCK_AGENT_FAILED\\s*$",
+]
+timeout = 600
+
+[[shell_check_steps]]
+shell_prefix = "root@starry:"
+shell_cmd = "(. /etc/picoclaw-test-env && sh /usr/libexec/picoclaw-cli/agent-smoke.sh) || printf 'STARRY_PICOCLAW_MOCK_AGENT_%s\\n' FAILED"
+success_regex = ["(?m)^STARRY_PICOCLAW_AGENT_PASSED\\s*$"]
