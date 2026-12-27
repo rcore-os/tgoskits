@@ -1,24 +1,12 @@
 'use strict';
-// watch-service-target.cjs — watched entry for the `node --watch` persistent
-// service restart scenario (driven by node-watch-service-restart.sh).
-//
-// Runs an HTTP server on 127.0.0.1:$WATCH_SERVICE_PORT and answers every
-// request with "<MARKER>:<pid>:<runid>:<port>". The restart test flips
-// MARKER from 'V1' to 'V2' in this file while the service is listening,
-// then verifies the watcher replaced the child and the same port serves the
-// new marker from a different pid.
-//
-// The port comes from the environment so a watcher restart cannot silently
-// move the service to a different port; the response echoes the bound port so
-// the driver can assert it. A plain listen() does not enable SO_REUSEPORT, so
-// the old child must actually release the port before a new child can bind
-// it — port handoff and process exit are separate observations.
-
+// The service reports its identity over a private file before accepting requests.
+const fs = require('node:fs');
 const http = require('node:http');
 
 const MARKER = 'V1';
 const PORT = Number(process.env.WATCH_SERVICE_PORT || 0);
 const RUN_ID = process.env.WATCH_SERVICE_RUN_ID || 'norun';
+const RECORD_FILE = process.env.WATCHSRV_RECORD_FILE || '';
 
 if (!PORT) {
   console.error('WATCHSRV target: WATCH_SERVICE_PORT is required');
@@ -31,8 +19,55 @@ const server = http.createServer((req, res) => {
 });
 
 server.listen(PORT, '127.0.0.1', () => {
+  if (RECORD_FILE) {
+    const st = fs.readFileSync('/proc/self/stat', 'utf8');
+    const fields = st.slice(st.lastIndexOf(')') + 2).split(' ');
+    const record = {
+      kind: 'service',
+      marker: MARKER,
+      pid: process.pid,
+      ppid: process.ppid,
+      pgid: Number(fields[2]),
+      starttime: fields[19],
+      runid: RUN_ID,
+      port: PORT,
+      token: process.env.WATCHSRV_OWNER_TOKEN || '',
+      children: ownChildren(),
+    };
+    try {
+      fs.appendFileSync(RECORD_FILE, `${JSON.stringify(record)}\n`);
+    } catch (err) {
+      console.error(`WATCHSRV target: record write failed: ${err.code || ''} ${err.message}`);
+      process.exit(4);
+    }
+  }
   console.log(`LISTENING ${PORT} pid=${process.pid} marker=${MARKER}`);
 });
+
+// Own direct children, read from /proc/self/task/<tid>/children when the
+// kernel provides it, so the driver can reach a descendant it did not spawn
+// itself. Returns [] when unavailable — never guessed.
+function ownChildren() {
+  const kids = [];
+  try {
+    for (const tid of fs.readdirSync('/proc/self/task')) {
+      let raw = '';
+      try {
+        raw = fs.readFileSync(`/proc/self/task/${tid}/children`, 'utf8').trim();
+      } catch (err) {
+        continue;
+      }
+      for (const tok of raw.split(/\s+/)) {
+        const pid = Number(tok);
+        if (Number.isInteger(pid) && pid > 1) kids.push(pid);
+      }
+    }
+  } catch (err) {
+    return [];
+  }
+  return kids;
+}
+
 server.on('error', (err) => {
   console.error(`WATCHSRV target: listen failed: ${err.code || ''} ${err.message}`);
   process.exit(3);
