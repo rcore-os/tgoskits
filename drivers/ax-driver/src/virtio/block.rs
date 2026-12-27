@@ -160,7 +160,7 @@ impl<T: Transport> RawBlock<T> {
         device.read_only = features.contains(BlockFeatures::READ_ONLY);
         device.name = Some("virtio-blk");
         Ok(Self {
-            control: Arc::new(RawSpinLock::new(TransportControl {
+            control: Arc::new(RawSpinLock::new_initialized(TransportControl {
                 transport,
                 state: ResetState::Running,
             })),

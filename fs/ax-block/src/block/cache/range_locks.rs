@@ -27,8 +27,8 @@ pub(super) struct RangeLocks {
 impl RangeLocks {
     pub(super) fn new() -> Self {
         Self {
-            active: RawSpinLock::new(Vec::new()),
-            waiters: TaskWaiters::new(),
+            active: RawSpinLock::new_initialized(Vec::new()),
+            waiters: TaskWaiters::new_initialized(),
         }
     }
 

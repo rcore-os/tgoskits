@@ -77,6 +77,7 @@ fn test_storage(root: &Path, image_registry: ImageRegistry) -> Storage {
     fs::create_dir_all(&download_dir).unwrap();
     fs::create_dir_all(&extract_dir).unwrap();
     Storage {
+        prebuilt: None,
         download_dir,
         extract_dir,
         image_registry,
@@ -414,4 +415,28 @@ async fn ensure_managed_rootfs_accepts_locally_prepared_non_registry_image() {
     ensure_managed_rootfs(workspace.path(), &target_dir, "aarch64", &reference)
         .await
         .expect("locally prepared non-registry rootfs should be accepted");
+}
+
+#[test]
+fn offline_rootfs_prepares_private_copy_and_rejects_corruption() {
+    let dir = tempdir().unwrap();
+    let base = dir.path().join("base");
+    fs::create_dir(&base).unwrap();
+    let source = base.join("rootfs-test.img");
+    let target = dir.path().join("rootfs-test.img");
+    fs::write(&source, b"original").unwrap();
+    fs::write(
+        base.join("SHA256SUMS"),
+        format!("{:x}  rootfs-test.img\n", Sha256::digest(b"original")),
+    )
+    .unwrap();
+    publish_prebuilt_rootfs(&source, &target, |image| {
+        fs::write(image, b"private")?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(fs::read(&source).unwrap(), b"original");
+    fs::write(&source, b"corrupt").unwrap();
+    assert!(publish_prebuilt_rootfs(&source, &target, |_| panic!("must validate first")).is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"private");
 }

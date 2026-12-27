@@ -43,7 +43,7 @@ struct System {
 impl System {
     fn new() -> Self {
         Self {
-            probed_names: RawSpinLock::new(BTreeSet::new()),
+            probed_names: RawSpinLock::new_initialized(BTreeSet::new()),
         }
     }
 

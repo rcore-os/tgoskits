@@ -38,14 +38,14 @@ pub(crate) struct OperationGuard<'a>(&'a Admission);
 pub(super) struct AdmissionPause<'a>(&'a Admission);
 
 impl Admission {
-    pub(super) const fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
-            state: RawSpinLock::new(OperationCount {
+            state: RawSpinLock::new_initialized(OperationCount {
                 phase: AdmissionPhase::Open,
                 active: 0,
                 failure: None,
             }),
-            changed: TaskWaiters::new(),
+            changed: TaskWaiters::new_initialized(),
         }
     }
 

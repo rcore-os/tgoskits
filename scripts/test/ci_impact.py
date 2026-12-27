@@ -25,6 +25,8 @@ FULL_PATHS = {
     Path("Cargo.toml"),
     Path("rust-toolchain"),
     Path("rust-toolchain.toml"),
+    Path("drivers/net/aic8800/firmware.sha256"),
+    Path("apps/starry/hdl-lang/setup-hdl-toolchain.sh"),
 }
 SOFT_GLOBAL_PATHS = {Path("Cargo.lock")}
 FULL_PREFIXES = (
@@ -487,7 +489,7 @@ def _partition_ignored(
         rendered = path.as_posix()
         if path.suffix.casefold() == ".md":
             ignored_markdown.add(rendered)
-        elif _is_prefix(path, IGNORED_APP_PREFIX) and not any(
+        elif path not in FULL_PATHS and _is_prefix(path, IGNORED_APP_PREFIX) and not any(
             _is_prefix(path, prefix) for prefix in owned_app_roots
         ):
             ignored_apps.add(rendered)
@@ -742,6 +744,10 @@ def test_suite_os(path: Path) -> str | None:
 
 
 def _known_input_selections(path: Path) -> set[str]:
+    if _is_prefix(path, Path("container/starry")):
+        arches = {path.stem} if path.stem in ARCH_TARGETS else ARCH_TARGETS
+        return {f"starry:qemu:{arch}" for arch in arches}
+
     for prefix, selection in CI_OWNED_APP_INPUTS:
         if _is_prefix(path, prefix):
             return {selection}
