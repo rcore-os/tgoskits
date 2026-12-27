@@ -69,7 +69,7 @@ ArceOS Rust QEMU 的发现与 runner 契约见 `arceos-test-adapter`。
 
 - 只测试根进程生命周期时，参考 `qemu/standard/pid1`，用 `host-initramfs.toml` 的 `init_project` 从独立 CMake 目录安装静态 `/init`。它与 `init_source` 互斥。保留磁盘、OpenRC 和文件系统测试的真实设备条件。
 - 并发功能与长压力测试共用源码，通过 `STARRY_TEST_ROUNDS` 选择轮次。功能测试必须证明实际重叠和清理成功。完整轮次用 `cargo xtask starry app qemu -t stress/system-concurrency --arch <arch>`，测量性能用 `benchmark/`。
-- 主测试容器通过 `TGOS_PREBUILT_ASSETS_DIR` 启用离线模式。新增下载依赖同时更新 `container/starry` 中对应架构清单或软件包准备脚本，并在断网容器验证。
+- 主测试容器通过 `TGOS_PREBUILT_ASSETS_DIR` 使用预装资源。新增磁盘或客户机软件包时，同步更新 `container/starry` 中对应架构清单或准备脚本，验证测试从本地取用资源。项目 Rust 依赖由 Cargo 按锁文件获取，不随镜像预装。
 
 ## QEMU 文件处理流水线
 
