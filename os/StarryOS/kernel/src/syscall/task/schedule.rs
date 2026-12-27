@@ -6,8 +6,8 @@ use bytemuck::{Pod, Zeroable};
 #[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
 use linux_raw_sys::general::__kernel_timespec;
 use linux_raw_sys::general::{
-    __kernel_clockid_t, CLOCK_MONOTONIC, CLOCK_REALTIME, PRIO_PGRP, PRIO_PROCESS, PRIO_USER,
-    RLIMIT_NICE, RLIMIT_RTPRIO, SCHED_RESET_ON_FORK, TIMER_ABSTIME, timespec,
+    __kernel_clockid_t, CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_REALTIME, PRIO_PGRP, PRIO_PROCESS,
+    PRIO_USER, RLIMIT_NICE, RLIMIT_RTPRIO, SCHED_RESET_ON_FORK, TIMER_ABSTIME, timespec,
 };
 
 use super::schedule_abi::{
@@ -170,7 +170,9 @@ pub fn sys_clock_nanosleep(
 ) -> crate::StarryResult<isize> {
     let absolute_deadline = match clock_id as u32 {
         CLOCK_REALTIME => ClockDeadline::Realtime,
-        CLOCK_MONOTONIC => ClockDeadline::Monotonic,
+        // StarryOS does not track suspend time separately yet, so keep this
+        // consistent with clock_gettime and reuse the monotonic deadline.
+        CLOCK_MONOTONIC | CLOCK_BOOTTIME => ClockDeadline::Monotonic,
         _ => {
             warn!("Unsupported clock_id: {clock_id}");
             return Err(StarryError::InvalidInput);
