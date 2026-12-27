@@ -5,18 +5,22 @@
   "protocol": "anthropic",
   "launch": {
     "mode": "exec",
-    "cmd": ["{home}/harness-cli/claude", "-p", "{prompt}"],
+    "cmd": ["/home/eightgod/harness-cli/claude", "-p", "{prompt}", "--allowedTools", "Write Read Edit Bash"],
     "env": {
       "ANTHROPIC_BASE_URL": "{mock_url}",
       "ANTHROPIC_API_KEY": "sk-mock",
       "ANTHROPIC_SMALL_FAST_MODEL": "mock-model",
-      "CLAUDE_CONFIG_DIR": "{workdir}/.claude-home"
+      "CLAUDE_CONFIG_DIR": "{home}/claude-home",
+      "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+      "DISABLE_AUTOUPDATER": "1",
+      "DISABLE_ERROR_REPORTING": "1",
+      "DISABLE_TELEMETRY": "1"
     }
   },
   "config_files": [
     {
-      "path": ".claude/settings.json",
-      "template": "{\"permissions\":{\"allow\":[\"Read\",\"Write\",\"Edit\",\"Bash\"]},\"env\":{\"ANTHROPIC_BASE_URL\":\"{mock_url}\",\"ANTHROPIC_API_KEY\":\"sk-mock\"}}"
+      "path": "{home}/claude-home/settings.json",
+      "template": "settings.tmpl"
     }
   ],
   "tools": {

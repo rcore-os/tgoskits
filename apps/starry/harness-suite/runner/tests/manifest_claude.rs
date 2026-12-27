@@ -34,6 +34,23 @@ fn claude_manifest_fields() {
 }
 
 #[test]
+fn claude_config_templates_exist() {
+    // `config_files[].template` names a file beside adapter.json; an inline
+    // payload here only fails at run time (`read config template ...`).
+    let manifest = claude_manifest();
+    let adapter_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../adapters/claude-code");
+    assert!(!manifest.config_files.is_empty(), "expected a settings template");
+    for config in &manifest.config_files {
+        let template = std::path::Path::new(adapter_dir).join(&config.template);
+        assert!(
+            template.is_file(),
+            "config template {} does not exist",
+            template.display()
+        );
+    }
+}
+
+#[test]
 fn claude_template_remaps_abstract_keys() {
     let manifest = claude_manifest();
     let calls = translate_tool_calls(
