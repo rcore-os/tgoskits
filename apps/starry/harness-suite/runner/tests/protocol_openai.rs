@@ -127,14 +127,31 @@ fn encode_json_text_and_tool_calls() {
 }
 
 #[test]
-fn encode_sse_frames_created_then_completed() {
+fn encode_sse_frames_created_items_then_completed() {
     let proto = OpenAiResponsesProtocol;
 
     let text = String::from_utf8(proto.encode(&MockReply::Text("hi".into()), true)).unwrap();
-    assert!(text.contains("event: response.created"), "{text}");
-    assert!(text.contains("event: response.completed"), "{text}");
-    assert!(text.contains("data: {"), "{text}");
-    assert!(text.contains("hi"), "{text}");
+    // codex routes every SSE frame by its `data.type` tag, not the event line.
+    assert!(
+        text.contains("event: response.created")
+            && text.contains("data: {\"type\":\"response.created\",\"response\""),
+        "{text}"
+    );
+    // Output items are delivered through output_item.done events.
+    assert!(
+        text.contains("event: response.output_item.done")
+            && text.contains("{\"type\":\"message\"")
+            && text.contains("\"hi\""),
+        "{text}"
+    );
+    // The completed event wraps the response object; codex only accepts a
+    // usage block that carries total_tokens.
+    assert!(
+        text.contains("event: response.completed")
+            && text.contains("data: {\"type\":\"response.completed\",\"response\"")
+            && text.contains("\"total_tokens\":2"),
+        "{text}"
+    );
     assert!(text.ends_with("\n\n"), "{text:?}");
 
     let tools = String::from_utf8(
@@ -148,8 +165,17 @@ fn encode_sse_frames_created_then_completed() {
         ),
     )
     .unwrap();
-    assert!(tools.contains("event: response.completed"), "{tools}");
-    assert!(tools.contains("\"type\":\"function_call\""), "{tools}");
-    assert!(tools.contains("\"call_id\":\"tc_2\""), "{tools}");
+    assert!(
+        tools.contains("event: response.output_item.done")
+            && tools.contains("\"type\":\"function_call\"")
+            && tools.contains("\"call_id\":\"tc_2\"")
+            && tools.contains("\"name\":\"exec_command\"")
+            && tools.contains("\"status\":\"completed\""),
+        "{tools}"
+    );
+    assert!(
+        tools.contains("data: {\"type\":\"response.completed\",\"response\""),
+        "{tools}"
+    );
     assert!(tools.ends_with("\n\n"), "{tools:?}");
 }

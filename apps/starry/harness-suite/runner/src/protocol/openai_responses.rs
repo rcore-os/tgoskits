@@ -9,7 +9,7 @@
 
 use crate::{
     mock::{http::HttpRequest, json::Json},
-    protocol::{MockReply, ModelProtocol, ModelRequest, ToolResult},
+    protocol::{MockReply, ModelProtocol, ModelRequest, ToolCall, ToolResult},
 };
 
 /// Model name advertised in synthetic responses.
@@ -112,14 +112,7 @@ impl ModelProtocol for OpenAiResponsesProtocol {
             MockReply::Tools(calls) => calls
                 .iter()
                 .enumerate()
-                .map(|(index, call)| {
-                    format!(
-                        "{{\"type\":\"function_call\",\"id\":\"fc_{index}\",\"call_id\":{},\"name\":{},\"arguments\":{},\"status\":\"completed\"}}",
-                        quote(&call.id),
-                        quote(&call.name),
-                        quote(&call.input_json),
-                    )
-                })
+                .map(|(index, call)| function_call_item(index, call))
                 .collect(),
             MockReply::HttpError { message, .. } => {
                 let body = format!(
@@ -130,20 +123,45 @@ impl ModelProtocol for OpenAiResponsesProtocol {
             }
         };
         let response = format!(
-            "{{\"id\":\"resp_mock\",\"object\":\"response\",\"status\":\"completed\",\"model\":{},\"output\":[{}],\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}",
+            "{{\"id\":\"resp_mock\",\"object\":\"response\",\"status\":\"completed\",\"model\":{},\"output\":[{}],\"usage\":{{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}}",
             quote(MODEL),
             output_items.join(","),
         );
-        if stream {
-            let created = format!(
-                "event: response.created\ndata: {{\"id\":\"resp_mock\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":{},\"output\":[]}}\n\n",
-                quote(MODEL),
-            );
-            format!("{created}event: response.completed\ndata: {response}\n\n").into_bytes()
-        } else {
-            response.into_bytes()
+        if !stream {
+            return response.into_bytes();
         }
+        // codex routes every SSE frame by its `data.type` tag and takes output
+        // items only from `output_item.done` events (the completed event just
+        // reports status/usage). Without both it waits forever for the stream
+        // to "complete" and re-POSTs the request.
+        let mut out = format!(
+            "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_mock\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":{},\"output\":[]}}}}\n\n",
+            quote(MODEL),
+        );
+        for (index, item) in output_items.iter().enumerate() {
+            out.push_str(&format!(
+                "event: response.output_item.added\ndata: {{\"type\":\"response.output_item.added\",\"output_index\":{index},\"item\":{item}}}\n\n"
+            ));
+            out.push_str(&format!(
+                "event: response.output_item.done\ndata: {{\"type\":\"response.output_item.done\",\"output_index\":{index},\"item\":{item}}}\n\n"
+            ));
+        }
+        out.push_str(&format!(
+            "event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{response}}}\n\n"
+        ));
+        out.into_bytes()
     }
+}
+
+/// One `function_call` output item. The Responses API carries `arguments` as
+/// a string containing JSON, not as a parsed object (codex's model comment).
+fn function_call_item(index: usize, call: &ToolCall) -> String {
+    format!(
+        "{{\"type\":\"function_call\",\"id\":\"fc_{index}\",\"call_id\":{},\"name\":{},\"arguments\":{},\"status\":\"completed\"}}",
+        quote(&call.id),
+        quote(&call.name),
+        quote(&call.input_json),
+    )
 }
 
 /// One assistant message output item carrying final text.
