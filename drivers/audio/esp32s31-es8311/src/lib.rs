@@ -339,12 +339,8 @@ mod tests {
     }
 
     fn bus() -> FakeBus {
-        let mut registers = BTreeMap::from([(CHIP_ID_MSB, 0x83), (CHIP_ID_LSB, 0x11)]);
-        for write in INITIALIZATION_WRITES {
-            registers.insert(write.register, write.value);
-        }
         FakeBus {
-            registers,
+            registers: BTreeMap::from([(CHIP_ID_MSB, 0x83), (CHIP_ID_LSB, 0x11)]),
             ..Default::default()
         }
     }
@@ -388,15 +384,19 @@ mod tests {
     fn configure_mutes_and_unmutes_and_readback_is_checked() {
         let mut codec = Es8311Codec::probe(bus()).unwrap();
         codec.configure().unwrap();
-        assert_eq!(
-            codec.into_inner().writes.last(),
-            Some(&RegisterWrite {
-                register: OUTPUT_MUTE,
-                value: OUTPUT_MUTED,
-            })
-        );
+        codec.verify_configuration().unwrap();
 
-        let mut codec = Es8311Codec::probe(bus()).unwrap();
+        let mut expected_writes = INITIALIZATION_WRITES.to_vec();
+        expected_writes.push(RegisterWrite {
+            register: OUTPUT_MUTE,
+            value: OUTPUT_MUTED,
+        });
+        let configured_bus = codec.into_inner();
+        assert_eq!(configured_bus.writes, expected_writes);
+
+        let mut codec = Es8311Codec {
+            bus: configured_bus,
+        };
         codec.set_output_muted(false).unwrap();
         assert_eq!(
             codec.into_inner().writes.last(),
@@ -407,7 +407,7 @@ mod tests {
         );
 
         let mut codec = Es8311Codec::probe(bus()).unwrap();
-        codec.verify_configuration().unwrap();
+        codec.configure().unwrap();
         let mut bus = codec.into_inner();
         bus.registers.insert(0x32, 0);
         let mut codec = Es8311Codec { bus };
