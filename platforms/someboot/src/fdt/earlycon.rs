@@ -1,11 +1,11 @@
 use some_serial::ns16550;
 
 use super::resource::{Bus, find_enabled_node, translate_resource};
-#[cfg(any(not(target_arch = "riscv64"), test))]
+#[cfg(any(not(any(target_arch = "riscv32", target_arch = "riscv64")), test))]
 use crate::console::EarlyUartInitError;
 use crate::console::{MmioUart, UartKind};
 
-#[cfg(any(not(target_arch = "riscv64"), test))]
+#[cfg(any(not(any(target_arch = "riscv32", target_arch = "riscv64")), test))]
 pub(crate) fn stdout_registers(
     fdt: &fdt_raw::Fdt<'_>,
 ) -> Option<Result<MmioUart, EarlyUartInitError>> {
@@ -21,7 +21,7 @@ pub(crate) fn stdout_registers(
     )
 }
 
-#[cfg(any(not(target_arch = "riscv64"), test))]
+#[cfg(any(not(any(target_arch = "riscv32", target_arch = "riscv64")), test))]
 fn resolve_stdout_uart(fdt: &fdt_raw::Fdt<'_>, stdout: &str) -> Option<MmioUart> {
     let stdout = if stdout.starts_with('/') {
         stdout
@@ -162,7 +162,7 @@ fn ns16550_register_layout(
     variant.mmio_layout(read_property("reg-shift")?, width).ok()
 }
 
-#[cfg(any(not(target_arch = "riscv64"), test))]
+#[cfg(any(not(any(target_arch = "riscv32", target_arch = "riscv64")), test))]
 fn split_stdout_options(path: &str) -> &str {
     path.split_once(':').map_or(path, |(path, _)| path)
 }

@@ -6,14 +6,9 @@
 //! service thread instead of invoking `PollSet` callbacks directly.
 
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
-use core::{
-    fmt,
-    future::{Future, IntoFuture, poll_fn},
-    pin::{Pin, pin},
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    task::{Context, Poll, Waker},
-    time::Duration,
-};
+use core::{fmt, future::{Future, IntoFuture, poll_fn}, pin::{Pin, pin}, task::{Context, Poll, Waker}, time::Duration};
+use ax_atomic::{AtomicBool, AtomicU64, Ordering};
+
 
 use ax_lazyinit::OnceLock;
 use ax_runtime::hal::time::{TimeValue, monotonic_time};

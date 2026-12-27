@@ -6,8 +6,9 @@ use core::{
     fmt,
     marker::PhantomData,
     ops::{Deref, DerefMut},
-    sync::atomic::{AtomicUsize, Ordering},
 };
+
+use ax_atomic::{AtomicUsize, Ordering};
 
 use super::{RawSpinLock, mutex::MutexBackend};
 #[cfg(feature = "lockdep")]

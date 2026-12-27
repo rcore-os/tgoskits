@@ -1,10 +1,9 @@
 //! Owned perf ring destination shared by task and IRQ producers.
 
 use alloc::sync::{Arc, Weak};
-use core::{
-    any::Any,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
-};
+use core::any::Any;
+
+use ax_atomic::{AtomicBool, AtomicU64, Ordering};
 
 struct PerfRingState {
     ring_vaddr: usize,

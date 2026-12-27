@@ -411,12 +411,15 @@ unsafe fn futimens_times(times: *const ctypes::timespec) -> PosixResult<(TimeUpd
     ))
 }
 
+// `tv_nsec` is `i64` on 64-bit targets and `i32` on 32-bit targets.
+#[allow(clippy::useless_conversion)]
 fn time_update_from_timespec(timespec: ctypes::timespec) -> PosixResult<TimeUpdate> {
-    match timespec.tv_nsec {
+    match i64::from(timespec.tv_nsec) {
         UTIME_NOW => Ok(TimeUpdate::Now),
         UTIME_OMIT => Ok(TimeUpdate::Omit),
         nanoseconds if (0..1_000_000_000).contains(&nanoseconds) => Ok(TimeUpdate::Set(
-            FileTime::new(timespec.tv_sec, nanoseconds as u32).ok_or(PosixError::EINVAL)?,
+            FileTime::new(i64::from(timespec.tv_sec), nanoseconds as u32)
+                .ok_or(PosixError::EINVAL)?,
         )),
         _ => Err(PosixError::EINVAL),
     }

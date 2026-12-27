@@ -15,13 +15,9 @@ use alloc::{
     sync::Arc,
     vec::Vec,
 };
-use core::{
-    cell::UnsafeCell,
-    mem::MaybeUninit,
-    num::NonZero,
-    ops::Deref,
-    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-};
+use core::{cell::UnsafeCell, mem::MaybeUninit, num::NonZero, ops::Deref};
+use ax_atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
 
 use ax_lazyinit::LazyInit;
 use ax_runtime::hal::{percpu::this_cpu_id, time::monotonic_time_nanos};

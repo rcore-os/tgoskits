@@ -238,10 +238,12 @@ fn exercise_stop(
     true
 }
 
+#[cfg(feature = "virtio-block-lifecycle")]
 pub fn run_modern() -> crate::TestResult {
     run(fault::Layout::Modern)
 }
 
+#[cfg(feature = "virtio-block-lifecycle-legacy")]
 pub fn run_legacy() -> crate::TestResult {
     run(fault::Layout::Legacy)
 }
@@ -253,10 +255,12 @@ pub fn run_legacy() -> crate::TestResult {
 fn run(layout: fault::Layout) -> crate::TestResult {
     fault::assert_layout(layout);
     match layout {
+        #[cfg(feature = "virtio-block-lifecycle")]
         fault::Layout::Modern => fault::assert_rejection_checked(),
         // Legacy MMIO has no FEATURES_OK handshake, so this launch supplies no
         // device that hides it. That fixture asserts registration failure, so a
         // legacy launch carrying it fails instead of skipping the check.
+        #[cfg(feature = "virtio-block-lifecycle-legacy")]
         fault::Layout::Legacy => assert!(
             !fault::rejection_fixture_present(),
             "a legacy launch must not carry the FEATURES_OK rejection fixture"

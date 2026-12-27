@@ -168,6 +168,8 @@ impl Axvisor {
             return Ok(());
         }
 
+        crate::context::ensure_qemu_system_available(&arch)?;
+
         println!(
             "running {} qemu cases for arch: {} (target: {}, cases: {})",
             source.label(),

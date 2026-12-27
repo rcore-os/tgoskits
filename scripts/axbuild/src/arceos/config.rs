@@ -231,4 +231,33 @@ mod tests {
         assert!(err.contains("unknown ArceOS preset `missing`"));
         assert!(err.contains("orangepi-5-plus"));
     }
+
+    #[test]
+    fn write_defconfig_exports_riscv32_qemu_preset() {
+        let root = tempdir().unwrap();
+        let path = write_defconfig(root.path(), "qemu-riscv32").unwrap();
+
+        assert_eq!(
+            path,
+            root.path().join(
+                "tmp/axbuild/config/arceos-helloworld/build-riscv32imac-unknown-none-elf.toml"
+            )
+        );
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("package = \"arceos-helloworld\""));
+        assert!(written.contains("target = \"riscv32imac-unknown-none-elf\""));
+        assert!(written.contains("max_cpu_num = 1"));
+        assert!(written.contains("freestanding = true"));
+
+        let snapshot = ArceosCommandSnapshot::load(root.path()).unwrap();
+        assert_eq!(snapshot.arch.as_deref(), Some("riscv32"));
+        assert_eq!(
+            snapshot.target.as_deref(),
+            Some("riscv32imac-unknown-none-elf")
+        );
+        assert_eq!(
+            presets::default_qemu_preset("riscv32imac-unknown-none-elf").map(|preset| preset.name),
+            Some("qemu-riscv32")
+        );
+    }
 }

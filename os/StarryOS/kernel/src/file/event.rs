@@ -1,5 +1,7 @@
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt;
 use alloc::{borrow::Cow, sync::Arc};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use ax_atomic::{AtomicBool, AtomicU64, Ordering};
 
 use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;

@@ -1,8 +1,8 @@
 //! Materializing held backing objects within the caller's writer.
 
 use alloc::{format, string::String, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicU64, Ordering};
 
+use ax_atomic::{AtomicU64, Ordering};
 use ax_fs_ng::file::{File, FileDataHandle, OpenOptions};
 use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DentryPosition, InstallEffect, Location, MetadataUpdate,

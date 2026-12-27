@@ -37,6 +37,8 @@ use core::{
 
 #[cfg(feature = "qperf-metrics")]
 mod metrics;
+#[cfg(target_pointer_width = "32")]
+use linux_raw_sys::general::{F_GETLK64, F_SETLK64, F_SETLKW64};
 use linux_raw_sys::general::{
     F_GETLK, F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW, F_RDLCK, F_SETLK, F_SETLKW, F_UNLCK, F_WRLCK,
     LOCK_EX, LOCK_NB, LOCK_SH, LOCK_UN, O_ACCMODE, O_RDONLY, O_RDWR, O_WRONLY, SEEK_CUR, SEEK_END,
@@ -1187,6 +1189,12 @@ pub fn dispatch_fcntl(
 ) -> Option<crate::StarryResult<isize>> {
     let cmd = cmd as u32;
     Some(match cmd {
+        #[cfg(target_pointer_width = "32")]
+        F_GETLK64 => fcntl_getlk(current, fd, arg, false),
+        #[cfg(target_pointer_width = "32")]
+        F_SETLK64 => fcntl_setlk(current, fd, arg, false, false),
+        #[cfg(target_pointer_width = "32")]
+        F_SETLKW64 => fcntl_setlk(current, fd, arg, false, true),
         F_SETLK => fcntl_setlk(current, fd, arg, false, false),
         F_SETLKW => fcntl_setlk(current, fd, arg, false, true),
         F_OFD_SETLK => fcntl_setlk(current, fd, arg, true, false),

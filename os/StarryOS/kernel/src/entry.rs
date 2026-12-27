@@ -32,17 +32,22 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
 
     crate::stop_machine::init();
     crate::trap::init_handlers();
+    #[cfg(not(target_arch = "riscv32"))]
     static_keys::global_init();
     crate::cgroup::init();
 
     tracepoint_init().expect("Failed to initialize tracepoints");
 
+    #[cfg(not(target_arch = "riscv32"))]
     crate::ebpf::init_ebpf();
+    #[cfg(not(target_arch = "riscv32"))]
     crate::perf::perf_event_init();
+    #[cfg(not(target_arch = "riscv32"))]
     crate::kmod::init_kmod();
 
     // DRM uses the same Starry task, fd, user-memory and eventfd services
     // regardless of which GPU backend owns the device.
+    #[cfg(not(target_arch = "riscv32"))]
     crate::pseudofs::dev::init_drm();
 
     ax_runtime::configure_unix_pathnames(|| {

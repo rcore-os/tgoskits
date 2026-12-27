@@ -75,14 +75,22 @@ impl TableMeta for ArchPagingMeta {
     const MAX_BLOCK_LEVEL: usize = ARCH_MAX_BLOCK_LEVEL;
 
     fn canonicalize_vaddr(vaddr: VirtAddr) -> VirtAddr {
-        let address_bits = ARCH_PAGE_SIZE.trailing_zeros() as usize
-            + ARCH_LEVEL_BITS.iter().copied().sum::<usize>();
-        let mask = (1usize << address_bits) - 1;
-        let address = vaddr.as_usize() & mask;
-        if address & (1usize << (address_bits - 1)) == 0 {
-            VirtAddr::from_usize(address)
-        } else {
-            VirtAddr::from_usize(address | !mask)
+        #[cfg(target_pointer_width = "32")]
+        {
+            // Sv32 uses the full 32-bit virtual-address space.
+            vaddr
+        }
+        #[cfg(target_pointer_width = "64")]
+        {
+            let address_bits = ARCH_PAGE_SIZE.trailing_zeros() as usize
+                + ARCH_LEVEL_BITS.iter().copied().sum::<usize>();
+            let mask = (1usize << address_bits) - 1;
+            let address = vaddr.as_usize() & mask;
+            if address & (1usize << (address_bits - 1)) == 0 {
+                VirtAddr::from_usize(address)
+            } else {
+                VirtAddr::from_usize(address | !mask)
+            }
         }
     }
 
@@ -91,7 +99,7 @@ impl TableMeta for ArchPagingMeta {
     }
 
     fn flush_batch(vaddrs: &[VirtAddr]) {
-        #[cfg(target_arch = "riscv64")]
+        #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
         if !vaddrs.is_empty() {
             // A batch may unlink a non-leaf PTE. SFENCE.VMA with a virtual
             // address only orders leaf PTE changes on RISC-V.
@@ -99,18 +107,18 @@ impl TableMeta for ArchPagingMeta {
         }
         // Remote stage-1 shootdown and its completion receipt belong to the
         // runtime, not to architecture metadata's local flush operation.
-        #[cfg(not(target_arch = "riscv64"))]
+        #[cfg(not(any(target_arch = "riscv64", target_arch = "riscv32")))]
         for &vaddr in vaddrs {
             Self::flush(Some(vaddr));
         }
     }
 
     fn flush_leaf_batch(vaddrs: &[VirtAddr]) {
-        #[cfg(target_arch = "riscv64")]
+        #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
         for &vaddr in vaddrs {
             Self::flush(Some(vaddr));
         }
-        #[cfg(not(target_arch = "riscv64"))]
+        #[cfg(not(any(target_arch = "riscv64", target_arch = "riscv32")))]
         Self::flush_batch(vaddrs);
     }
 
@@ -136,14 +144,18 @@ impl TableMeta for ArchPagingMeta {
             let _ = vaddr;
             crate::asm::publish_new_mapping();
         }
-        #[cfg(target_arch = "riscv64")]
+        #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
         {
             let _ = vaddr;
             // An absent install can publish a complete new branch through a
             // formerly invalid non-leaf PTE, which requires rs1=x0.
             Self::flush(None);
         }
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
+        #[cfg(not(any(
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "riscv32"
+        )))]
         Self::flush_batch(core::slice::from_ref(&vaddr));
     }
 }

@@ -9,11 +9,9 @@
 //! section, so their physical location does not affect discovery.
 
 use alloc::{boxed::Box, vec::Vec};
-use core::{
-    cell::UnsafeCell,
-    mem::MaybeUninit,
-    sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
-};
+use core::{cell::UnsafeCell, mem::MaybeUninit};
+use ax_atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
 
 use ax_lazyinit::LazyInit;
 use ax_runtime::task::runtime::switch::SchedSwitchRecord;

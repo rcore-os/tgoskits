@@ -5,6 +5,7 @@ pub(crate) fn parse_test_target(
 ) -> anyhow::Result<(String, String)> {
     let supported_targets = [
         ax_config::boards::TARGET_AARCH64,
+        ax_config::boards::TARGET_RISCV32,
         ax_config::boards::TARGET_RISCV64,
         ax_config::boards::TARGET_LOONGARCH64,
         ax_config::boards::TARGET_X86_64,

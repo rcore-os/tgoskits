@@ -1,9 +1,6 @@
-use core::{
-    hint::spin_loop,
-    mem::{offset_of, size_of},
-    sync::atomic::{AtomicU8, AtomicU64, Ordering},
-    time::Duration,
-};
+use core::{hint::spin_loop, mem::{offset_of, size_of}, time::Duration};
+use ax_atomic::{AtomicU8, AtomicU64, Ordering};
+
 
 use ax_lazyinit::LazyInit;
 use ax_memory_addr::{PhysAddr, PhysAddrRange};

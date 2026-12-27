@@ -483,8 +483,8 @@ impl ArceOS {
                 let cargo = build::load_cargo_config(&request, self.app.workspace_context())?;
                 self.app
                     .build(cargo, request.config_path().map(Path::to_path_buf))
-                    .await
-                    .map(|_| ())
+                    .await?;
+                Ok(())
             }
             build::ArceosBuildMode::AppC { app_dir, app_name } => {
                 let cargo = build::load_c_app_cargo_config(&request, self.app.workspace_context())?;

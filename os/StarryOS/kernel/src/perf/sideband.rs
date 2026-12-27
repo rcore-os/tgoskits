@@ -28,7 +28,7 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use ax_atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use ax_lazyinit::LazyInit;
 

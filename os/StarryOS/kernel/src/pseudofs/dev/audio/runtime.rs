@@ -1,10 +1,9 @@
 //! Task-context owners for the control port and physical PCM queue groups.
 
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
-use core::{
-    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-    time::Duration,
-};
+use core::{time::Duration};
+use ax_atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
 
 use ax_driver::BindingInfo;
 use ax_runtime::hal::irq::{self, AutoEnable, IrqHandle, IrqRequest, IrqReturn, ShareMode};

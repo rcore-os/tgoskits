@@ -65,7 +65,7 @@ pub fn membarrier(
     let _pin = PreemptScope::enter();
 
     // Matches the full barrier before Linux scans rq->curr.
-    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    ax_atomic::fence(ax_atomic::Ordering::SeqCst);
     let targets = {
         let mut irq = RuntimeIrqGuard::enter();
         let mut cpu = runtime_current_cpu_mut(&mut irq)?;
@@ -80,7 +80,7 @@ pub fn membarrier(
     };
     synchronize_targets(targets.cpus(), RuntimeMembarrierAction::MemoryBarrier)?;
     // Matches the full barrier after Linux waits for the final target IPI.
-    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    ax_atomic::fence(ax_atomic::Ordering::SeqCst);
     Ok(())
 }
 

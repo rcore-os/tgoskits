@@ -3,12 +3,14 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use ax_lazyinit::LazyLock;
 use ax_runtime::{
-    console::{self, TaskConsoleInput},
+    console::{self, TaskConsoleInput, TaskConsoleOutput},
     serial::{
         Config, DataBits, Parity, RxItem, SerialRuntimeHandle, SerialRxSubscription,
         SerialTaskOutput, StopBits,
     },
 };
+#[cfg(target_arch = "riscv32")]
+use ax_runtime::{irq::FixedIrqWorkerSignal, serial::RxFlag};
 use axfs_ng_vfs::{VfsError, VfsResult};
 
 use super::{
@@ -25,6 +27,9 @@ pub type SerialTtyDriver = Tty<SerialReader, SerialWriter>;
 
 const SERIAL_RX_DRAIN_CHUNK: usize = 256;
 const SERIAL_SYNC_ECHO_LIMIT: usize = 256;
+#[cfg(target_arch = "riscv32")]
+const SERIAL_DEFAULT_BAUDRATE: u32 = ax_driver::serial::esp32_poll::CONSOLE_BAUDRATE;
+#[cfg(not(target_arch = "riscv32"))]
 const SERIAL_DEFAULT_BAUDRATE: u32 = 115_200;
 
 pub struct SerialTtyEntry {
@@ -48,12 +53,60 @@ struct SerialRegistry {
     console_index: Option<usize>,
 }
 
+/// Transmit path of a serial tty: a runtime UART or the platform HAL console.
+enum SerialOutput {
+    Runtime(SerialTaskOutput),
+    HalConsole(TaskConsoleOutput),
+}
+
+impl SerialOutput {
+    fn try_write(&self, buf: &[u8]) -> ax_runtime::RuntimeResult<usize> {
+        match self {
+            Self::Runtime(output) => output.try_write(buf),
+            Self::HalConsole(output) => output.try_write(buf),
+        }
+    }
+
+    fn write_all(&self, buf: &[u8]) -> ax_runtime::RuntimeResult<usize> {
+        match self {
+            Self::Runtime(output) => output.write_all(buf),
+            Self::HalConsole(output) => output.write_all(buf),
+        }
+    }
+
+    fn wait_idle(&self) -> ax_runtime::RuntimeResult {
+        match self {
+            Self::Runtime(output) => output.wait_idle(),
+            Self::HalConsole(output) => output.drain(),
+        }
+    }
+
+    fn discard_pending(&self) -> ax_runtime::RuntimeResult {
+        match self {
+            Self::Runtime(output) => output.discard_pending(),
+            Self::HalConsole(output) => output.discard_pending(),
+        }
+    }
+
+    fn reconfigure(
+        &self,
+        config: Option<Config>,
+        drain: bool,
+        publish: impl FnOnce(),
+    ) -> ax_runtime::RuntimeResult {
+        match self {
+            Self::Runtime(output) => output.reconfigure(config, drain, publish),
+            Self::HalConsole(output) => output.reconfigure(config, drain, publish),
+        }
+    }
+}
+
 struct SerialBackend {
     name: String,
     tty_name: String,
     number: usize,
-    runtime: SerialRuntimeHandle,
-    output: SerialTaskOutput,
+    runtime: Option<SerialRuntimeHandle>,
+    output: SerialOutput,
     input: SerialInput,
     is_console: bool,
     lifecycle_lock: Mutex<()>,
@@ -63,13 +116,45 @@ struct SerialBackend {
 enum SerialInput {
     Console(TaskConsoleInput),
     Port(SerialRxSubscription),
+    /// Polled UART receive FIFO whose poll source is woken by a kernel task.
+    #[cfg(target_arch = "riscv32")]
+    Uart {
+        source: Arc<axpoll_set::PollSet>,
+    },
+    /// No hardware input queue exists.
+    None,
 }
 
 impl SerialInput {
+    fn capability(&self) -> &'static str {
+        match self {
+            Self::Console(_) => "RX input",
+            Self::Port(_) => "RX input",
+            #[cfg(target_arch = "riscv32")]
+            Self::Uart { .. } => "UART RX IRQ input",
+            Self::None => "output only",
+        }
+    }
+
     fn drain(&self, out: &mut [RxItem]) -> usize {
         match self {
             Self::Console(input) => input.try_read(out),
             Self::Port(input) => input.drain(out),
+            #[cfg(target_arch = "riscv32")]
+            Self::Uart { .. } => {
+                let mut bytes = [0u8; SERIAL_RX_DRAIN_CHUNK];
+                let limit = out.len().min(bytes.len());
+                let count = ax_driver::serial::esp32_poll::read_rx(&mut bytes[..limit]);
+                for (slot, byte) in out.iter_mut().zip(&bytes[..count]) {
+                    *slot = RxItem::Byte {
+                        byte: *byte,
+                        flag: RxFlag::Normal,
+                    };
+                }
+                ax_driver::serial::esp32_poll::enable_rx_irq();
+                count
+            }
+            Self::None => 0,
         }
     }
 
@@ -77,6 +162,14 @@ impl SerialInput {
         match self {
             Self::Console(input) => input.discard_pending(),
             Self::Port(input) => input.discard_pending(),
+            #[cfg(target_arch = "riscv32")]
+            Self::Uart { .. } => {
+                ax_driver::serial::esp32_poll::disable_rx_irq();
+                ax_driver::serial::esp32_poll::discard_rx();
+                ax_driver::serial::esp32_poll::enable_rx_irq();
+                Ok(())
+            }
+            Self::None => Ok(()),
         }
     }
 
@@ -84,6 +177,9 @@ impl SerialInput {
         match self {
             Self::Console(input) => input.poll_source(),
             Self::Port(input) => input.poll_source(),
+            #[cfg(target_arch = "riscv32")]
+            Self::Uart { source } => source.clone(),
+            Self::None => Arc::new(axpoll_set::PollSet::new()),
         }
     }
 }
@@ -172,10 +268,36 @@ impl SerialRegistry {
         }
         entries.sort_by_key(|entry| entry.number);
 
-        let console_index = entries.iter().position(|entry| entry.backend.is_console);
+        let mut console_index = entries.iter().position(|entry| entry.backend.is_console);
+        if console_index.is_none() {
+            let number = entries
+                .iter()
+                .map(|entry| entry.number + 1)
+                .max()
+                .unwrap_or(0);
+            match new_hal_console_tty(number) {
+                Ok(entry) => {
+                    warn!(
+                        "No active runtime console; /dev/console uses the HAL console ({})",
+                        entry.backend.input.capability()
+                    );
+                    entries.push(entry);
+                    console_index = Some(entries.len() - 1);
+                }
+                Err(err) => warn!("HAL console fallback unavailable: {err:?}"),
+            }
+        }
         if let Some(index) = console_index {
-            let number = entries[index].number;
-            info!("/dev/console bound to runtime console ttyS{number}");
+            let entry = &entries[index];
+            let number = entry.number;
+            if entry.backend.runtime.is_some() {
+                info!("/dev/console bound to runtime console ttyS{number}");
+            } else {
+                info!(
+                    "/dev/console bound to HAL console ttyS{number} ({})",
+                    entry.backend.input.capability()
+                );
+            }
         } else {
             warn!("/dev/console has no serial TTY binding");
         }
@@ -201,29 +323,29 @@ fn new_serial_tty(number: usize, runtime: SerialRuntimeHandle) -> StarryResult<S
                 .ok_or(StarryError::BadState)?,
         )
     };
+    let input_capability = input.capability();
     let output = runtime.task_output();
     let input_source = input.poll_source();
     let output_source = output.poll_source();
+    let baudrate = if is_console {
+        runtime
+            .startup_baudrate()
+            .map_or(info.initial_baudrate, core::num::NonZeroU32::get)
+    } else {
+        startup_baudrate(info.initial_baudrate)
+    };
     let backend = Arc::new(SerialBackend {
         name,
         tty_name: tty_name.clone(),
         number,
-        runtime,
-        output,
+        runtime: Some(runtime),
+        output: SerialOutput::Runtime(output),
         input,
         is_console,
         lifecycle_lock: Mutex::new(()),
         started: AtomicBool::new(is_console),
     });
 
-    let baudrate = if is_console {
-        backend
-            .runtime
-            .startup_baudrate()
-            .map_or(info.initial_baudrate, core::num::NonZeroU32::get)
-    } else {
-        startup_baudrate(info.initial_baudrate)
-    };
     let terminal = Arc::new(if baudrate == 0 {
         Terminal::default()
     } else {
@@ -245,14 +367,130 @@ fn new_serial_tty(number: usize, runtime: SerialRuntimeHandle) -> StarryResult<S
         },
     );
     info!(
-        "{} registered: path={}, alias={:?}, paddr={:#x}, irq={:?}",
-        tty_name, info.firmware_path, info.alias_index, info.paddr, info.irq,
+        "{} registered: path={}, alias={:?}, paddr={:#x}, irq={:?}, input={}",
+        tty_name, info.firmware_path, info.alias_index, info.paddr, info.irq, input_capability,
     );
     Ok(SerialTtyEntry {
         number,
         tty,
         backend: entry_backend,
     })
+}
+
+fn new_hal_console_tty(number: usize) -> StarryResult<SerialTtyEntry> {
+    let output = console::output()?;
+    #[cfg(target_arch = "riscv32")]
+    let input = new_uart_irq_input();
+    #[cfg(not(target_arch = "riscv32"))]
+    let input = SerialInput::None;
+    let input_capability = input.capability();
+    let input_source = input.poll_source();
+    let output_source = output.poll_source();
+    let tty_name = format!("ttyS{number}");
+    let backend = Arc::new(SerialBackend {
+        name: String::from("hal-console"),
+        tty_name: tty_name.clone(),
+        number,
+        runtime: None,
+        output: SerialOutput::HalConsole(output),
+        input,
+        is_console: true,
+        lifecycle_lock: Mutex::new(()),
+        started: AtomicBool::new(true),
+    });
+    let terminal = Arc::new(Terminal::new(Termios2::default_with_baudrate(
+        SERIAL_DEFAULT_BAUDRATE,
+    )));
+    let entry_backend = backend.clone();
+    let tty = Tty::new(
+        terminal,
+        super::TtyOrigin::Hardware,
+        TtyConfig {
+            reader: SerialReader {
+                backend: backend.clone(),
+            },
+            writer: SerialWriter { backend },
+            process_mode: ProcessMode::InterruptDriven {
+                input: input_source,
+                output: Some(output_source),
+            },
+        },
+    );
+    info!("{tty_name} registered: path=hal-console, alias=None, input={input_capability}");
+    Ok(SerialTtyEntry {
+        number,
+        tty,
+        backend: entry_backend,
+    })
+}
+
+#[cfg(target_arch = "riscv32")]
+fn new_uart_irq_input() -> SerialInput {
+    use ax_runtime::hal::irq::{
+        CPU_LOCAL_IRQ_DOMAIN, HwIrq, IrqId, IrqReturn, enable_irq, free_irq, request_irq,
+    };
+
+    use ax_driver::serial::esp32_poll;
+
+    // Mask and clear UART0 before registering the CLIC input so stale FIFO
+    // status cannot fire the handler before the worker exists.
+    esp32_poll::mask_rx_irq();
+    let source = Arc::new(axpoll_set::PollSet::new());
+    let signal = Arc::new(FixedIrqWorkerSignal::new());
+    let irq_signal = signal.clone();
+    let request = uart_irq_request(move |_context| {
+        // Mask the UART source before notifying so the level-triggered CLIC
+        // input deasserts; the tty reader drains the FIFO and re-enables it.
+        esp32_poll::disable_rx_irq();
+        irq_signal.notify();
+        IrqReturn::Handled
+    });
+    let irq = IrqId::new(CPU_LOCAL_IRQ_DOMAIN, HwIrq(esp32_poll::RX_IRQ_LINE));
+    let handle = match request_irq(irq, request) {
+        Ok(handle) => handle,
+        Err(error) => {
+            warn!("failed to request UART RX IRQ: {error:?}");
+            return SerialInput::None;
+        }
+    };
+    // The UART source is still masked, so enabling the CLIC input cannot fire
+    // before the worker is spawned.
+    if let Err(error) = enable_irq(handle) {
+        warn!("failed to enable UART RX IRQ: {error:?}");
+        let _ = free_irq(handle);
+        return SerialInput::None;
+    }
+
+    let worker_source = source.clone();
+    let result =
+        crate::task::kernel_thread_builder(String::from("uart-rx-worker")).spawn(move || {
+            loop {
+                if signal.wait().is_err() {
+                    continue;
+                }
+                // SAFETY: task-context wake after the IRQ published RX readiness.
+                unsafe { worker_source.wake(axpoll::IoEvents::IN) };
+            }
+        });
+    if let Err(error) = result {
+        warn!("failed to spawn UART RX worker: {error:?}");
+        esp32_poll::disable_rx_irq();
+        let _ = free_irq(handle);
+        return SerialInput::None;
+    }
+    esp32_poll::enable_rx_irq();
+    SerialInput::Uart { source }
+}
+
+#[cfg(any(target_arch = "riscv32", test))]
+fn uart_irq_request(
+    handler: impl FnMut(ax_runtime::hal::irq::IrqContext) -> ax_runtime::hal::irq::IrqReturn
+    + Send
+    + 'static,
+) -> ax_runtime::hal::irq::IrqRequest {
+    use ax_runtime::hal::irq::{AutoEnable, IrqRequest};
+
+    IrqRequest::new(handler).auto_enable(AutoEnable::No)
 }
 
 impl SerialBackend {
@@ -264,9 +502,12 @@ impl SerialBackend {
         if self.started.load(Ordering::Acquire) {
             return Ok(());
         }
-        let result = self
-            .runtime
-            .start(Config::new().baudrate(startup_baudrate(self.runtime.info().initial_baudrate)));
+        let Some(runtime) = &self.runtime else {
+            self.started.store(true, Ordering::Release);
+            return Ok(());
+        };
+        let result = runtime
+            .start(Config::new().baudrate(startup_baudrate(runtime.info().initial_baudrate)));
         if let Err(err) = result {
             warn!(
                 "{} failed to start serial port {}: {:?}",
@@ -436,5 +677,13 @@ mod tests {
     fn zero_hardware_baudrate_uses_runtime_default() {
         assert_eq!(super::startup_baudrate(0), super::SERIAL_DEFAULT_BAUDRATE);
         assert_eq!(super::startup_baudrate(1_500_000), 1_500_000);
+    }
+
+    #[test]
+    fn uart_irq_request_waits_for_explicit_enable() {
+        use ax_runtime::hal::irq::{AutoEnable, IrqReturn};
+
+        let request = super::uart_irq_request(|_| IrqReturn::Handled);
+        assert_eq!(request.auto_enable_mode(), AutoEnable::No);
     }
 }

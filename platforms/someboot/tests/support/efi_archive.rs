@@ -12,27 +12,47 @@ pub(crate) struct EfiArchive {
 
 impl EfiArchive {
     pub(crate) fn build(target: &str, features: &str) -> Self {
+        Self::build_with_spec(target, None, features)
+    }
+
+    pub(crate) fn build_with_target_spec(target: &str, target_spec: &Path, features: &str) -> Self {
+        Self::build_with_spec(target, Some(target_spec), features)
+    }
+
+    fn build_with_spec(target: &str, target_spec: Option<&Path>, features: &str) -> Self {
         let directory = TemporaryDirectory::new(target);
         let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
         let workspace_manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
+        let target_argument = target_spec
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| target.to_string());
+        let mut command = Command::new(cargo);
+        command
+            .args([
+                "build",
+                "--quiet",
+                "--package",
+                "someboot",
+                "--lib",
+                "--target",
+            ])
+            .arg(&target_argument)
+            .args([
+                "--no-default-features",
+                "--features",
+                features,
+                "--target-dir",
+            ])
+            .arg(&directory.0)
+            .arg("--manifest-path")
+            .arg(workspace_manifest);
+        if target_spec.is_some() {
+            command
+                .args(["-Z", "json-target-spec", "-Z", "build-std=core,alloc"])
+                .env("CARGO_UNSTABLE_JSON_TARGET_SPEC", "true");
+        }
         run_output(
-            Command::new(cargo)
-                .args([
-                    "build",
-                    "--quiet",
-                    "--package",
-                    "someboot",
-                    "--lib",
-                    "--target",
-                    target,
-                    "--no-default-features",
-                    "--features",
-                    features,
-                    "--target-dir",
-                ])
-                .arg(&directory.0)
-                .arg("--manifest-path")
-                .arg(workspace_manifest),
+            &mut command,
             &format!("compile someboot for {target} with {features}"),
         );
         // Multiple feature configurations can export the same entry symbol.

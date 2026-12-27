@@ -5,6 +5,11 @@ pub use super::{
     memory::try_zero_page,
 };
 
+/// Invalidates instruction caches after publishing a modified text range.
+pub fn flush_icache_range(_address: usize, _size: usize) {
+    flush_icache_all();
+}
+
 /// Data-cache maintenance performed to the point of coherency.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DataCacheOperation {

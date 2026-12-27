@@ -78,6 +78,8 @@ const SECCOMP_RET_DATA: u32 = 0x0000_ffff;
 pub(crate) const SECCOMP_AUDIT_ARCH: u32 = 0xc000_003e;
 #[cfg(target_arch = "aarch64")]
 pub(crate) const SECCOMP_AUDIT_ARCH: u32 = 0xc000_00b7;
+#[cfg(target_arch = "riscv32")]
+pub(crate) const SECCOMP_AUDIT_ARCH: u32 = 0x4000_00f3;
 #[cfg(target_arch = "riscv64")]
 pub(crate) const SECCOMP_AUDIT_ARCH: u32 = 0xc000_00f3;
 #[cfg(target_arch = "loongarch64")]
@@ -85,6 +87,7 @@ pub(crate) const SECCOMP_AUDIT_ARCH: u32 = 0xc000_0102;
 #[cfg(not(any(
     target_arch = "x86_64",
     target_arch = "aarch64",
+    target_arch = "riscv32",
     target_arch = "riscv64",
     target_arch = "loongarch64"
 )))]

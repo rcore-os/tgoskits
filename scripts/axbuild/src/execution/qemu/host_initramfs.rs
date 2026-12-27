@@ -15,6 +15,27 @@ struct HostInitramfsFixture {
     #[serde(default)]
     init_source: Option<String>,
     init_project: Option<String>,
+    /// Append target symbol maps to the boot archive; memory-budget cases opt out.
+    #[serde(default = "default_symbol_maps")]
+    symbol_maps: bool,
+}
+
+fn default_symbol_maps() -> bool {
+    true
+}
+
+fn read_host_initramfs_fixture(case_dir: &Path) -> anyhow::Result<Option<HostInitramfsFixture>> {
+    let manifest = case_dir.join("host-initramfs.toml");
+    if !manifest.is_file() {
+        return Ok(None);
+    }
+    let fixture = toml::from_str(&fs::read_to_string(&manifest)?)
+        .with_context(|| format!("failed to parse {}", manifest.display()))?;
+    Ok(Some(fixture))
+}
+
+pub(crate) fn host_initramfs_symbol_maps_enabled(case_dir: &Path) -> anyhow::Result<bool> {
+    Ok(read_host_initramfs_fixture(case_dir)?.is_none_or(|fixture| fixture.symbol_maps))
 }
 
 /// Builds a test archive before its boot payload is handed to a runner.
@@ -29,12 +50,9 @@ pub(crate) fn prepare_host_initramfs_payload(
     arch: &str,
     boot: &mut BootPayloadConfig,
 ) -> anyhow::Result<bool> {
-    let manifest = case_dir.join("host-initramfs.toml");
-    if !manifest.is_file() {
+    let Some(fixture) = read_host_initramfs_fixture(case_dir)? else {
         return Ok(false);
-    }
-    let fixture: HostInitramfsFixture = toml::from_str(&fs::read_to_string(&manifest)?)
-        .with_context(|| format!("failed to parse {}", manifest.display()))?;
+    };
     ensure!(
         fixture.init_project.is_none() || fixture.init_source.is_none(),
         "init_project and init_source are mutually exclusive"
@@ -49,7 +67,7 @@ pub(crate) fn prepare_host_initramfs_payload(
     ensure!(
         boot.initramfs.is_none(),
         "{} must not also set an initramfs in the run configuration",
-        manifest.display()
+        case_dir.join("host-initramfs.toml").display()
     );
     let case_path = case_dir
         .strip_prefix(workspace_root)
@@ -130,8 +148,12 @@ pub(crate) fn prepare_target_initramfs_with_symbols(
     target_dir: &Path,
     target: &str,
     debug: bool,
+    case_dir: &Path,
     qemu: &QemuConfig,
 ) -> anyhow::Result<Option<NamedTempFile>> {
+    if !host_initramfs_symbol_maps_enabled(case_dir)? {
+        return Ok(None);
+    }
     let profile = if debug { "debug" } else { "release" };
     let map = target_dir.join(target).join(profile).join("starryos.axbt");
     prepare_qemu_initramfs_with_symbols(qemu, &map, target)
@@ -328,6 +350,19 @@ mod tests {
             .unwrap();
         assert_eq!(map_offset % 4, 0);
         assert_eq!(&bytes["gzip-member".len()..map_offset], b"\0");
+    }
+
+    #[test]
+    fn symbol_maps_follow_host_initramfs_opt_out() {
+        let root = tempdir().unwrap();
+        assert!(host_initramfs_symbol_maps_enabled(root.path()).unwrap());
+
+        let manifest = root.path().join("host-initramfs.toml");
+        fs::write(&manifest, "source = \"root\"\nsymbol_maps = false\n").unwrap();
+        assert!(!host_initramfs_symbol_maps_enabled(root.path()).unwrap());
+
+        fs::write(&manifest, "source = \"root\"\n").unwrap();
+        assert!(host_initramfs_symbol_maps_enabled(root.path()).unwrap());
     }
 }
 

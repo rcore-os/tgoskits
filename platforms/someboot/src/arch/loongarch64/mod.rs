@@ -105,8 +105,8 @@ impl ArchTrait for Arch {
         trap::per_cpu_trap_init(is_primary);
     }
 
-    fn systimer_tick() -> usize {
-        ax_cpu::timer::read_counter() as usize
+    fn systimer_tick() -> u64 {
+        ax_cpu::timer::read_counter()
     }
 
     fn shutdown() -> ! {
@@ -289,7 +289,7 @@ impl SystimerArch for Arch {
     }
 
     fn systimer_set_deadline(deadline_ticks: u64) {
-        let current_ticks = Self::systimer_tick() as u64;
+        let current_ticks = Self::systimer_tick();
         let interval_ticks = deadline_ticks.saturating_sub(current_ticks).max(1);
         let ticks = crate::timer::loongarch64_interval::aligned_ticks(
             usize::try_from(interval_ticks).unwrap_or(usize::MAX),

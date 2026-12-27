@@ -221,7 +221,7 @@ impl CpuRunQueueState {
                 Self::state_for_address_space(current.address_space())
             });
         self.membarrier_state = state;
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        ax_atomic::fence(ax_atomic::Ordering::SeqCst);
         state
     }
 

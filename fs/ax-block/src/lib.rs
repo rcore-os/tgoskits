@@ -15,7 +15,7 @@ pub use access::{DiskMaintenance, VolumeAccess, VolumeDescriptor, VolumeLease, V
 #[cfg(feature = "cache")]
 pub use block::RegionBlockDevice;
 pub use block::{
-    BlockDevice, BlockRegion,
+    BlockDevice, BlockRegion, ReadOnlyBlockDevice,
     runtime::{BlockIoStats, DeviceRef},
 };
 pub use error::{BlockError, BlockResult};

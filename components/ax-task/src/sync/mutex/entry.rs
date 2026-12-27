@@ -1,4 +1,4 @@
-use core::sync::atomic::{AtomicU64, Ordering};
+use ax_atomic::{AtomicU64, Ordering};
 
 /// Result of one owner-word PI-mutex fast attempt.
 pub(crate) enum FastLockAttempt {
