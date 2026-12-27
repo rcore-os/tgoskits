@@ -350,7 +350,11 @@ mod addressing_tests {
                 core::iter::once(entry),
                 retained.clone(),
                 RuntimeAddressing::Virtual,
-                |va, pa, _| va == __va(pa.start) as usize,
+                |va, pa, mapping| match mapping.cache() {
+                    Some(crate::mem::MemoryCache::Device) => va == __io(pa.start) as usize,
+                    Some(crate::mem::MemoryCache::Normal) => va == __va(pa.start) as usize,
+                    _ => false,
+                },
             )
         };
         assert_eq!(check(&map, entry), Ok(()));

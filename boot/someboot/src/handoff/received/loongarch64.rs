@@ -41,23 +41,22 @@ pub(crate) fn inherited_payload() -> Option<&'static HandoffRecord> {
     SNAPSHOT.as_ref()
 }
 
-fn receiver_map(payload: &HandoffRecord) -> crate::handoff::memory::BootMap {
+pub(crate) fn restore_inherited_memory_map() {
+    let Some(payload) = inherited_payload() else {
+        return;
+    };
     #[cfg(feature = "boot-resources")]
     let retained = crate::boot_resources::retained_resources(payload.resource_slice().unwrap())
         .expect("incompatible receiver resources");
     #[cfg(not(feature = "boot-resources"))]
     let retained = [];
-    payload
-        .receiver_map(&retained)
-        .expect("receiver memory map exceeds validated capacity")
-}
-
-pub(crate) fn restore_inherited_memory_map() {
-    let Some(payload) = inherited_payload() else {
-        return;
-    };
-    let map = receiver_map(payload);
-    crate::handoff::received::restore_inherited_memory_map(&map);
+    let map = super::takeover::receiver_map_with_resources(
+        payload,
+        &retained,
+        crate::mem::kimage_range(),
+    )
+    .expect("invalid inherited memory map");
+    super::restore_inherited_memory_map(&map);
 }
 
 /// Export the frozen startup map plus ownership transfers completed afterward.

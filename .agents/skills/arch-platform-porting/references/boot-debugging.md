@@ -8,6 +8,7 @@ AArch64 和 RISC-V64 的热入口由 `Someboot` ELF note 声明。核对热入�
 someboot 的最终 ELF 导出 `x86_64_warm_entry` 符号。可信加载器须已验证重定位和映射，并在单核、关闭本地中断、恒等映射和 SysV `RSP % 16 == 8` 条件下进入。
 `arch/x86_64/head.rs` 的冷、热入口共用重定位循环，进入 Rust 前清除 DF。热入口保留 RDI 和 RSI。
 `arch/x86_64/entry.rs` 负责 CPU 初始化和启动编排，`handoff/received/x86_64.rs` 校验并发布接收状态，`handoff/received/takeover.rs` 恢复内存图并在接管时回收旧页。
+x86_64 和 LoongArch 恢复继承内存图时，先校验镜像边界，再将当前内核实际占用的页登记为 `KImage`，保留分配区两端的填充页。启动布局检查要求镜像范围完整覆盖。
 RDI 为有效 post-EBS v5 且 `resource_count=0` 的 `HandoffRecord`，RSI 为 ACPI 2 RSDP 物理地址。
 record、栈和全部 ACPI 表位于 RESERVED 区域。空或无效记录直接拒绝，不退回冷启动。
 RSDP 的 OEM ID 含非 UTF-8 字节时仍可热启动，但前 20 字节和完整 36 字节的校验和必须分别为零。
